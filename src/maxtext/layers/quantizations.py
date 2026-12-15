@@ -1457,11 +1457,119 @@ _DECODER_LAYER_MODULE_PATH = r"decoder/(.*layers.*|cycles/.*|ple/.*)"
 _ROUTER_PROJ_MODULE_PATH = r".*/(gate(/linear)?|shared_expert_gate|router)$"
 
 
+FP8_QAT_ROUNDING_MODES = ("emulated", "barrier", "convert")
+
+
+def round_to_e4m3fn(y: Array) -> Array:
+  """Rounds float32 `y` (already clipped to [-448, 448]) to the nearest float8_e4m3fn value, in float32.
+
+  Bit-exact emulation of `y.astype(float8_e4m3fn).astype(float32)` built from ops XLA neither folds
+  nor refuses to fuse: normal values (|y| >= 2**-6) keep 3 mantissa bits with round-to-nearest-even
+  (`reduce_precision` with a 5-bit exponent, wide enough for the e4m3fn normal range), and subnormal
+  values snap to the 2**-9 grid with round-half-to-even.
+  """
+  normal = jax.lax.reduce_precision(y, exponent_bits=5, mantissa_bits=3)
+  subnormal = jnp.round(y * 512.0) / 512.0
+  return jnp.where(jnp.abs(y) < 2.0**-6, subnormal, normal)
+
+
+def fp8_e4m3_ste(x: Array, reduce_axes: Sequence[int], round_scale_bf16: bool, rounding: str = "emulated") -> Array:
+  """Fake-quantizes `x` to float8_e4m3fn with absmax scales and a straight-through gradient.
+
+  Matches FP8_DYNAMIC (compressed-tensors W8A8) inference: one scale per slice reduced over
+  `reduce_axes` (the contracting axes, i.e. per output channel for weights and per token for
+  activations), `scale = max(amax / 448, 1e-12)`, `q = clip(x / scale, -448, 448)` cast to FP8.
+  With `round_scale_bf16=True` (weights) the scale is rounded to bf16 and the division runs in
+  bf16, as in llm-compressor / vLLM weight PTQ; otherwise (dynamic activations) in float32.
+
+  Args:
+    x: The array to fake-quantize.
+    reduce_axes: Axes reduced into one scale. An empty sequence returns `x` unchanged.
+    round_scale_bf16: Whether to round the scale to bf16 and divide in bf16.
+    rounding: How the FP8 rounding is implemented:
+      "emulated" (default for this helper) rounds with `round_to_e4m3fn`, which XLA can fuse and
+      never folds; "barrier" casts to float8_e4m3fn behind an `optimization_barrier`; "convert"
+      casts to float8_e4m3fn and back with no barrier (the `weight_sparsity_fp8_qat_rounding`
+      config default). Under jit on TPU XLA may fold the "convert" pair (dropping part of the
+      rounding), and "emulated" and "barrier" are not guaranteed to be numerically identical
+      either, so keep one mode fixed per training run.
+
+  Returns:
+    The dequantized array in `x.dtype`; gradients pass through to `x` unchanged.
+  """
+  if rounding not in FP8_QAT_ROUNDING_MODES:
+    raise ValueError(f"Unknown FP8 QAT rounding {rounding!r}; expected one of {FP8_QAT_ROUNDING_MODES}.")
+  reduce_axes = tuple(int(a) % x.ndim for a in reduce_axes)
+  if not reduce_axes:
+    return x
+  x_bf16 = x.astype(jnp.bfloat16)
+  amax = jnp.max(jnp.abs(x_bf16.astype(jnp.float32)), axis=reduce_axes, keepdims=True)
+  scale = jnp.maximum(amax / 448.0, 1e-12)
+  scale = scale.astype(jnp.bfloat16) if round_scale_bf16 else scale.astype(jnp.float32)
+  y = jnp.clip(x_bf16.astype(scale.dtype) / scale, -448.0, 448.0)
+  if rounding == "emulated":
+    q32 = round_to_e4m3fn(y.astype(jnp.float32))
+  else:
+    q = y.astype(jnp.float8_e4m3fn)
+    if rounding == "barrier":
+      # Under jit, XLA may fold the -> fp8 -> f32 convert pair into a no-op, dropping the rounding.
+      q = jax.lax.optimization_barrier(q)
+    q32 = q.astype(jnp.float32)
+  dq = jax.lax.stop_gradient((q32 * scale.astype(jnp.float32)).astype(x.dtype))
+  # x - stop_gradient(x) is exactly zero, so the forward value is exactly dq.
+  return dq + (x - jax.lax.stop_gradient(x))
+
+
+def _fp8_qat_operands(
+    lhs: Array,
+    rhs: Array,
+    dimension_numbers: jax.lax.DotDimensionNumbers,
+    sparsity_rule: sparsity_utils.NMSparsityRule | None,
+    rounding: str = "emulated",
+) -> tuple[Array, Array]:
+  """Applies static N:M sparsity (weights only) and then W8A8 FP8 fake quantization to a dot_general.
+
+  The weight operand is the one `flax_util.find_param` resolves to an nnx.Param; it must be checked
+  on the raw operands before any jnp op. The weight is masked first and then quantized per output
+  channel (bf16 scale), mirroring PTQ of the pruned checkpoint; the activation is quantized per
+  token (float32 scale). Dots without exactly one weight operand are returned unchanged.
+  """
+  lhs_is_w = flax_util.find_param(lhs) is not None
+  rhs_is_w = flax_util.find_param(rhs) is not None
+  if lhs_is_w == rhs_is_w:
+    return lhs, rhs
+  (lhs_ca, rhs_ca), (lhs_ba, rhs_ba) = dimension_numbers
+  # Batch-only products with a parameter (e.g. per-expert scales) and 1-D params (e.g. RMSNorm scales) are not
+  # linear layers: leave them as is (never masked or quantized).
+  w = rhs if rhs_is_w else lhs
+  if (rhs_is_w and not rhs_ca) or (not rhs_is_w and not lhs_ca) or w.ndim < 2:
+    return lhs, rhs
+  if rhs_is_w:
+    if sparsity_rule is not None:
+      rhs = sparsity_utils.sparsify(rhs, sparsity_rule, dimension_numbers)
+    return (
+        fp8_e4m3_ste(lhs, lhs_ca, round_scale_bf16=False, rounding=rounding),
+        fp8_e4m3_ste(rhs, rhs_ca, round_scale_bf16=True, rounding=rounding),
+    )
+  if sparsity_rule is not None:
+    lhs = sparsity_utils.sparsify(lhs, sparsity_rule, ((rhs_ca, lhs_ca), (rhs_ba, lhs_ba)))
+  return (
+      fp8_e4m3_ste(lhs, lhs_ca, round_scale_bf16=True, rounding=rounding),
+      fp8_e4m3_ste(rhs, rhs_ca, round_scale_bf16=False, rounding=rounding),
+  )
+
+
 @dataclass(frozen=True, kw_only=True)
 class WeightSparsityRule(qwix.QtRule):
-  """Qwix rule carrying an N:M weight sparsity rule for `WeightSparsityProvider`."""
+  """Qwix rule carrying an N:M weight sparsity rule for `WeightSparsityProvider`.
+
+  With `fp8_qat=True`, matched dot_general/einsum (and, in `moe.py`, gmm) weights are masked by
+  `rhs_sparsity_rule` (if any) and then fake-quantized to FP8 together with their activations.
+  """
 
   rhs_sparsity_rule: sparsity_utils.NMSparsityRule | None = None
+  fp8_qat: bool = False
+  fp8_qat_rounding: str = "convert"
 
 
 def _apply_weight_sparsity_to_dot_operands(
@@ -1505,7 +1613,11 @@ class WeightSparsityProvider(qwix.QtProvider):
     """Applies N:M sparsity to the weight operand before delegating to `jax.lax.dot_general`."""
     rule, _ = self._get_current_rule_and_op_id("dot_general")
     sparsity_rule = getattr(rule, "rhs_sparsity_rule", None)
-    if sparsity_rule is not None:
+    if getattr(rule, "fp8_qat", False):
+      lhs, rhs = _fp8_qat_operands(
+          lhs, rhs, dimension_numbers, sparsity_rule, getattr(rule, "fp8_qat_rounding", "convert")
+      )
+    elif sparsity_rule is not None:
       lhs, rhs = _apply_weight_sparsity_to_dot_operands(lhs, rhs, dimension_numbers, sparsity_rule)
     return jax.lax.dot_general(
         lhs,
@@ -1534,7 +1646,8 @@ class WeightSparsityProvider(qwix.QtProvider):
     """
     rule, _ = self._get_current_rule_and_op_id("einsum")
     sparsity_rule = getattr(rule, "rhs_sparsity_rule", None)
-    if sparsity_rule is None:
+    fp8_qat = bool(getattr(rule, "fp8_qat", False))
+    if sparsity_rule is None and not fp8_qat:
       return jnp.einsum(
           einsum_str,
           *operands,
@@ -1555,7 +1668,13 @@ class WeightSparsityProvider(qwix.QtProvider):
         preferred_element_type=None,
         **dot_kwargs,
     ):
-      lhs, rhs = _apply_weight_sparsity_to_dot_operands(lhs, rhs, dimension_numbers, sparsity_rule)
+      """Applies FP8 QAT and/or masks whichever operand is a model parameter along its contracting axis."""
+      if fp8_qat:
+        lhs, rhs = _fp8_qat_operands(
+            lhs, rhs, dimension_numbers, sparsity_rule, getattr(rule, "fp8_qat_rounding", "convert")
+        )
+      elif sparsity_rule is not None:
+        lhs, rhs = _apply_weight_sparsity_to_dot_operands(lhs, rhs, dimension_numbers, sparsity_rule)
       return _dot_general(
           lhs,
           rhs,
@@ -1717,16 +1836,33 @@ def _get_weight_only_sparsity_rules(config: Config) -> list[WeightSparsityRule]:
   `weight_sparsity_update_step`) only apply to the fp8_full SparsityModule path.
   MoE expert kernels ("gmm") are masked in `moe.py`. The router and Per-Layer
   Embedding (PLE) projections are never sparsified.
+
+  With `weight_sparsity_fp8_qat`, every decoder-layer `mlp`/`self_attention`
+  matmul (sparse layers after masking, other layers dense) is additionally
+  fake-quantized to W8A8 FP8 (see `fp8_e4m3_ste`), so training sees the
+  FP8_DYNAMIC numerics used at inference. The router and PLE projections stay
+  unquantized, like in FP8_DYNAMIC checkpoints.
   """
   sparsity_rule = sparsity_utils.NMSparsityRule(
       n=config.weight_sparsity_n,
       m=config.weight_sparsity_m,
   )
+  fp8_qat = config.weight_sparsity_fp8_qat
+  fp8_qat_rounding = config.weight_sparsity_fp8_qat_rounding
   # DenseGeneral uses `dot_general` and MoE experts are masked via the `gmm` rule in
-  # `moe.py`; `einsum` is intentionally omitted here so activation-only einsums in
+  # `moe.py`; without FP8 QAT, `einsum` is omitted so activation-only einsums in
   # attention/MoE are not intercepted under `jax.disable_jit()`.
-  op_names = ("gmm",) if config.weight_sparsity_experts_only else ("dot_general", "gmm")
-  rules = [WeightSparsityRule(**dataclasses.asdict(_get_router_proj_unquantized_rule()))]
+  if config.weight_sparsity_experts_only:
+    op_names = ("gmm",)
+  elif fp8_qat:
+    op_names = ("dot_general", "einsum", "gmm")
+  else:
+    op_names = ("dot_general", "gmm")
+  attn_op_names = ("dot_general", "einsum") if fp8_qat else ("dot_general",)
+  router_rule = _get_router_proj_unquantized_rule()
+  if fp8_qat:
+    router_rule = dataclasses.replace(router_rule, op_names=("dot_general", "einsum"))
+  rules = [WeightSparsityRule(**dataclasses.asdict(router_rule))]
   if config.hidden_size_per_layer_input > 0:
     rules.append(
         WeightSparsityRule(  # pylint: disable=unexpected-keyword-arg
@@ -1748,6 +1884,8 @@ def _get_weight_only_sparsity_rules(config: Config) -> list[WeightSparsityRule]:
               act_qtype=None,
               bwd_qtype=None,
               rhs_sparsity_rule=sparsity_rule,
+              fp8_qat=fp8_qat,
+              fp8_qat_rounding=fp8_qat_rounding,
               op_names=op_names,
           )
       )
@@ -1760,13 +1898,14 @@ def _get_weight_only_sparsity_rules(config: Config) -> list[WeightSparsityRule]:
               act_qtype=None,
               bwd_qtype=None,
               rhs_sparsity_rule=sparsity_rule,
-              op_names=("dot_general",),
+              fp8_qat=fp8_qat,
+              fp8_qat_rounding=fp8_qat_rounding,
+              op_names=attn_op_names,
           )
       )
-    return rules
-  experts_only_indices = sparsity_utils.get_sparse_experts_only_layer_indices(config)
-  if experts_only_indices:
+  elif experts_only_indices := sparsity_utils.get_sparse_experts_only_layer_indices(config):
     whole_indices = sparsity_utils.get_sparse_layer_indices(config) or []
+    whole_op_names = ("dot_general", "einsum", "gmm") if fp8_qat else ("dot_general", "gmm")
     if whole_indices:
       rules.append(
           WeightSparsityRule(  # pylint: disable=unexpected-keyword-arg
@@ -1775,7 +1914,9 @@ def _get_weight_only_sparsity_rules(config: Config) -> list[WeightSparsityRule]:
               act_qtype=None,
               bwd_qtype=None,
               rhs_sparsity_rule=sparsity_rule,
-              op_names=("dot_general", "gmm"),
+              fp8_qat=fp8_qat,
+              fp8_qat_rounding=fp8_qat_rounding,
+              op_names=whole_op_names,
           )
       )
     rules.append(
@@ -1785,20 +1926,39 @@ def _get_weight_only_sparsity_rules(config: Config) -> list[WeightSparsityRule]:
             act_qtype=None,
             bwd_qtype=None,
             rhs_sparsity_rule=sparsity_rule,
+            fp8_qat=fp8_qat,
+            fp8_qat_rounding=fp8_qat_rounding,
             op_names=("gmm",),
         )
     )
-    return rules
-  rules.append(
-      WeightSparsityRule(  # pylint: disable=unexpected-keyword-arg
-          module_path=_decoder_layers_module_path(config),
-          weight_qtype=None,
-          act_qtype=None,
-          bwd_qtype=None,
-          rhs_sparsity_rule=sparsity_rule,
-          op_names=op_names,
-      )
-  )
+  else:
+    rules.append(
+        WeightSparsityRule(  # pylint: disable=unexpected-keyword-arg
+            module_path=_decoder_layers_module_path(config),
+            weight_qtype=None,
+            act_qtype=None,
+            bwd_qtype=None,
+            rhs_sparsity_rule=sparsity_rule,
+            fp8_qat=fp8_qat,
+            fp8_qat_rounding=fp8_qat_rounding,
+            op_names=op_names,
+        )
+    )
+  if fp8_qat:
+    # Dense (unpruned) decoder linears are FP8_DYNAMIC-quantized at inference as well.
+    submodules = "|".join(_MLP_SUBMODULE_NAMES + _ATTN_SUBMODULE_NAMES)
+    rules.append(
+        WeightSparsityRule(  # pylint: disable=unexpected-keyword-arg
+            module_path=rf"decoder/(?:.*layers.*|scanned_blocks(?:/[^/]+)?|cycles(?:/[^/]+)*)/(?:{submodules})(/.*)?",
+            weight_qtype=None,
+            act_qtype=None,
+            bwd_qtype=None,
+            rhs_sparsity_rule=None,
+            fp8_qat=True,
+            fp8_qat_rounding=fp8_qat_rounding,
+            op_names=("dot_general", "einsum", "gmm"),
+        )
+    )
   return rules
 
 

@@ -231,6 +231,11 @@ weight_sparsity_experts_only: False
 # MoE routed experts only (keeping shared_experts and self_attention dense), e.g. for hybrid
 # whole-layer (weight_sparsity_layers) + experts-only (weight_sparsity_experts_only_layers) MoE sparsity.
 weight_sparsity_experts_only_layers: ""
+# Also fake-quantize decoder mlp/self_attention matmuls to W8A8 FP8 during weight-only sparsity training.
+weight_sparsity_fp8_qat: False
+# FP8 QAT rounding implementation: "convert" (direct float8_e4m3fn cast; XLA may fold under jit),
+# "emulated" (bit-exact via reduce_precision/round, fusible, never folded), or "barrier" (cast behind optimization_barrier).
+weight_sparsity_fp8_qat_rounding: "convert"
 # Whether to use Transformer Engine's collective GEMM overlap algorithm with quantization in MLP layers. Note: only valid with tensor-sequence parallelism.
 # "disabled" means no overlap, "mlp" means to only overlap up and down projections in MLP layers,
 # and "full" means to overlap MLP projections as well as the QKV and output projection layers in attention.

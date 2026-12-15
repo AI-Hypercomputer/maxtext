@@ -724,6 +724,24 @@ class Quantization(BaseModel):
           "weight_sparsity_n/m, scan_layers=False, and num_experts > 1."
       ),
   )
+  weight_sparsity_fp8_qat: bool = Field(
+      False,
+      description=(
+          "If True, weight-only sparsity training also fake-quantizes every decoder-layer mlp/self_attention "
+          "matmul (incl. MoE experts) to W8A8 FP8 E4M3 with a straight-through gradient: weights per output "
+          "channel after N:M masking (bf16 scale), activations per token, matching FP8_DYNAMIC inference. "
+          "Requires weight_sparsity_n/m, quantization='', and moe_fake_quant_dtype='bf16'."
+      ),
+  )
+  weight_sparsity_fp8_qat_rounding: Literal["emulated", "barrier", "convert"] = Field(
+      "convert",
+      description=(
+          "FP8 E4M3 rounding implementation used by weight_sparsity_fp8_qat: 'convert' (default) casts "
+          "directly to float8_e4m3fn and back without a barrier (under jit on TPU, XLA may fold the convert "
+          "pair); 'emulated' uses bit-exact float32 emulation via jax.lax.reduce_precision and jnp.round that "
+          "XLA can fuse and never folds; 'barrier' wraps the float8_e4m3fn cast in jax.lax.optimization_barrier."
+      ),
+  )
 
   @field_validator(
       "weight_sparsity_layers",
@@ -6916,6 +6934,13 @@ def _validate_weight_sparsity(config: "MaxTextConfig | RLConfig") -> None:
   if (config.weight_sparsity_experts_only or has_experts_only_layers) and config.num_experts <= 1:
     raise ValueError(
         "weight_sparsity_experts_only and weight_sparsity_experts_only_layers require an MoE model (num_experts > 1)."
+    )
+  if config.weight_sparsity_fp8_qat and (config.quantization or not has_weight_sparsity):
+    raise ValueError("weight_sparsity_fp8_qat requires weight_sparsity_n/m and quantization=''.")
+  if config.weight_sparsity_fp8_qat and config.moe_fake_quant_dtype != MoEQuantDtype.BF16:
+    raise ValueError(
+        "weight_sparsity_fp8_qat cannot be combined with moe_fake_quant_dtype!='bf16' / fp8_moe_fake_quant=True "
+        "(would double fake-quantize routed MoE experts)."
     )
   if has_weight_sparsity and not config.quantization:
     if not config.use_qwix_quantization:

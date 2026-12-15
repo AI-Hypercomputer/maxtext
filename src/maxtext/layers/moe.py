@@ -9973,6 +9973,21 @@ class RoutedMoE(nnx.Module):
       _, w0_kernel = self.wi_0_sparsity_module(jnp.zeros_like(w0_kernel), w0_kernel)
       _, w1_kernel = self.wi_1_sparsity_module(jnp.zeros_like(w1_kernel), w1_kernel)
       _, wo_kernel = self.wo_sparsity_module(jnp.zeros_like(wo_kernel), wo_kernel)
+    if getattr(gmm_rule, "fp8_qat", False):
+      # FP8 QAT (`WeightSparsityRule.fp8_qat`): fake-quantize the (already N:M-masked) expert kernels per
+      # (expert, output channel), i.e. over their input axis 1, and the token inputs per token. Note: the
+      # intermediate SwiGLU/GeGLU activation entering `wo_kernel` inside sparse_matmul/dense_matmul stays in
+      # activation precision (not fake-quantized here).
+      rounding = getattr(gmm_rule, "fp8_qat_rounding", "convert")
+      if fused_kernel is not None:
+        fused_kernel = quantizations.fp8_e4m3_ste(fused_kernel, (1,), round_scale_bf16=True, rounding=rounding)
+      if w0_kernel is not None:
+        w0_kernel = quantizations.fp8_e4m3_ste(w0_kernel, (1,), round_scale_bf16=True, rounding=rounding)
+      if w1_kernel is not None:
+        w1_kernel = quantizations.fp8_e4m3_ste(w1_kernel, (1,), round_scale_bf16=True, rounding=rounding)
+      if wo_kernel is not None:
+        wo_kernel = quantizations.fp8_e4m3_ste(wo_kernel, (1,), round_scale_bf16=True, rounding=rounding)
+      inputs = quantizations.fp8_e4m3_ste(inputs, (-1,), round_scale_bf16=False, rounding=rounding)
     if cfg.mlp_bias:
       w0_bias = jnp.asarray(self.wi_0_bias[...], self.dtype)
       w1_bias = jnp.asarray(self.wi_1_bias[...], self.dtype)
@@ -10031,7 +10046,8 @@ class RoutedMoE(nnx.Module):
           image_mask=image_mask,
       )
     else:
-      output, lb_loss, bias_updates = self.dense_matmul(
+      dense_matmul = self.dense_matmul if gmm_rule is None else quantizations.without_qwix_interception(self.dense_matmul)
+      output, lb_loss, bias_updates = dense_matmul(
           inputs,
           gate_logits,
           pre_bias_logits,

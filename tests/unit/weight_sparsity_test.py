@@ -69,6 +69,8 @@ def _fake_config(**kwargs):
       "weight_sparsity_experts_only": False,
       "hidden_size_per_layer_input": 0,
       "weight_sparsity_experts_only_layers": "",
+      "weight_sparsity_fp8_qat": False,
+      "weight_sparsity_fp8_qat_rounding": "convert",
       "num_decoder_layers": 4,
       "decoder_block": "default",
   }
