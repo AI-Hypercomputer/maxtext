@@ -15,6 +15,7 @@
 """Unit tests for the Decoupled DiLoCo watermarked mailboxes and channels."""
 
 import ast
+import math
 import os
 import pathlib
 import subprocess
@@ -54,13 +55,17 @@ def _keys(mailbox):
 
 
 class _Payload:
-  """Releasable payload that counts how often it is released."""
+  """Releasable payload that counts its releases and optionally fails them."""
 
-  def __init__(self):
+  def __init__(self, name="payload", raise_on_release=False):
+    self.name = name
+    self.raise_on_release = raise_on_release
     self.release_count = 0
 
   def release(self):
     self.release_count += 1
+    if self.raise_on_release:
+      raise RuntimeError(f"release failed: {self.name}")
 
 
 class _Worker(threading.Thread):
@@ -83,23 +88,32 @@ class _Worker(threading.Thread):
     test_case.assertFalse(self.is_alive(), "worker thread is still blocked")
 
 
-class _FrozenClock:
-  """Fake clock frozen at 0 that signals once a waiter is about to block.
+class _ManualClock:
+  """Fake clock that only moves when `advance` is called, and counts its reads.
 
-  A waiter reads the clock once for its deadline and again, with the condition lock held, right before `wait()`. The
-  second read sets `about_to_wait`, so a notify issued after that event can only reach a thread already blocked in
-  `wait()`: the wakeup path is exercised deterministically, without sleeps.
+  A timed waiter reads the clock once for its deadline and again, with its condition lock held, right before each
+  `wait()`. Once `wait_for_reads(n)` returns, a notify can therefore only reach a thread already blocked in `wait()`,
+  which exercises the wakeup paths deterministically, without sleeps.
   """
 
   def __init__(self):
+    self._cond = threading.Condition()
+    self._now = 0.0
     self._reads = 0
-    self.about_to_wait = threading.Event()
 
   def __call__(self):
-    self._reads += 1
-    if self._reads >= 2:
-      self.about_to_wait.set()
-    return 0.0
+    with self._cond:
+      self._reads += 1
+      self._cond.notify_all()
+      return self._now
+
+  def advance(self, seconds):
+    with self._cond:
+      self._now += seconds
+
+  def wait_for_reads(self, count):
+    with self._cond:
+      return self._cond.wait_for(lambda: self._reads >= count, timeout=_JOIN_TIMEOUT_S)
 
 
 class _SteppingClock:
@@ -208,11 +222,13 @@ class StoreSemanticsTest(parameterized.TestCase):
     store.put(_envelope(6, {"w": 1.0}))  # Non-releasable payloads are simply dropped.
 
     self.assertEqual(store.advance_watermark(3), 3)
+    self.assertEqual(store.watermark, 3)
     self.assertEqual([p.release_count for p in payloads], [1, 1, 1, 0, 0, 0])
     self.assertEqual(_keys(store), [3, 4, 5, 6])
 
     self.assertEqual(store.advance_watermark(3), 0)  # Same watermark: no-op.
     self.assertEqual(store.advance_watermark(1), 0)  # The watermark never moves backwards.
+    self.assertEqual(store.watermark, 3)
     self.assertEqual(_keys(store), [3, 4, 5, 6])
 
     self.assertEqual(store.advance_watermark(10), 4)
@@ -233,6 +249,28 @@ class StoreSemanticsTest(parameterized.TestCase):
     self.assertEqual(on_time.release_count, 0)
     self.assertEqual(_keys(store), [4])
 
+  def test_raising_release_still_releases_every_payload(self, make_store):
+    for name, drop_all in (
+        ("advance_watermark", lambda store: store.advance_watermark(10)),
+        ("clear", lambda store: store.clear()),
+        ("reset", lambda store: store.reset()),
+    ):
+      with self.subTest(name):
+        store = make_store()
+        payloads = [
+            _Payload("ok0"),
+            _Payload("bad1", raise_on_release=True),
+            _Payload("ok2"),
+            _Payload("bad3", raise_on_release=True),
+        ]
+        for key, payload in enumerate(payloads):
+          store.put(_envelope(key, payload))
+        with self.assertRaisesRegex(RuntimeError, "release failed: bad1") as ctx:
+          drop_all(store)
+        self.assertIn("release failed: bad3", "\n".join(ctx.exception.__notes__))
+        self.assertEqual([p.release_count for p in payloads], [1, 1, 1, 1])
+        self.assertEqual(_keys(store), [])
+
   def test_has_evicted_since_distinguishes_contiguous_from_gap(self, make_store):
     store = make_store()
     self.assertFalse(store.has_evicted_since(-1))
@@ -245,19 +283,53 @@ class StoreSemanticsTest(parameterized.TestCase):
     self.assertTrue(store.has_evicted_since(4))
     self.assertTrue(store.has_evicted_since(-1))
 
-  def test_clear_releases_everything_and_resets_watermark(self, make_store):
+  def test_has_evicted_since_ignores_keys_that_were_never_sent(self, make_store):
+    store = make_store()
+    store.advance_watermark(0)
+    self.assertFalse(store.has_evicted_since(UNINITIALIZED_STEP))  # Nothing was ever put.
+    # The sender skipped keys 1..4, so evicting key 0 loses nothing for a reader that already saw it.
+    store.put(_envelope(0))
+    store.put(_envelope(5))
+    store.advance_watermark(5)
+    self.assertFalse(store.has_evicted_since(0))
+    self.assertTrue(store.has_evicted_since(-1))
+
+  def test_has_evicted_since_counts_rejected_puts(self, make_store):
+    store = make_store()
+    store.advance_watermark(5)
+    self.assertFalse(store.put(_envelope(3)))
+    self.assertTrue(store.has_evicted_since(2))
+    self.assertFalse(store.has_evicted_since(3))
+
+  def test_clear_releases_everything_but_keeps_watermark_and_history(self, make_store):
     store = make_store()
     payloads = [_Payload() for _ in range(4)]
     for key, payload in enumerate(payloads):
       store.put(_envelope(key, payload))
     store.advance_watermark(2)
-    self.assertTrue(store.has_evicted_since(0))
 
     store.clear()
     self.assertEqual([p.release_count for p in payloads], [1] * 4)
     self.assertIsNone(store.peek_latest())
-    self.assertFalse(store.has_evicted_since(0))
-    self.assertTrue(store.put(_envelope(0)))  # Accepted again: the watermark was reset.
+    self.assertEqual(store.watermark, 2)
+    self.assertTrue(store.has_evicted_since(2))  # Key 3 was cleared before a reader at key 2 saw it.
+    self.assertFalse(store.has_evicted_since(3))
+    self.assertFalse(store.put(_envelope(1)))
+    self.assertTrue(store.put(_envelope(4)))
+
+  def test_reset_releases_everything_and_forgets_watermark_and_history(self, make_store):
+    store = make_store()
+    payloads = [_Payload() for _ in range(4)]
+    for key, payload in enumerate(payloads):
+      store.put(_envelope(key, payload))
+    store.advance_watermark(2)
+
+    store.reset()
+    self.assertEqual([p.release_count for p in payloads], [1] * 4)
+    self.assertIsNone(store.peek_latest())
+    self.assertEqual(store.watermark, UNINITIALIZED_STEP)
+    self.assertFalse(store.has_evicted_since(-1))
+    self.assertTrue(store.put(_envelope(0)))
 
   def test_metadata_only_envelopes(self, make_store):
     store = make_store()
@@ -269,6 +341,9 @@ class StoreSemanticsTest(parameterized.TestCase):
     self.assertFalse(store.put(_envelope(0)))
     self.assertEqual(_keys(store), [2, 3])
     store.clear()
+    self.assertEqual(_keys(store), [])
+    store.put(_envelope(5))
+    store.reset()
     self.assertEqual(_keys(store), [])
 
 
@@ -285,10 +360,20 @@ class ChannelSurfaceTest(parameterized.TestCase):
     self.assertFalse(mailbox.wait_for_key(4, timeout=0.0))
     self.assertFalse(channel.to_learner[0].wait_for_key(-1, timeout=0.0))
 
-  def test_syncer_activity_counts_learner_puts_and_resets(self, make_channel):
+  def test_invalid_timeouts_raise(self, make_channel):
+    channel = make_channel(1)
+    for timeout in (math.inf, -1.0, math.nan):
+      with self.subTest(timeout=timeout):
+        with self.assertRaisesRegex(ValueError, "timeout must be None"):
+          channel.to_learner[0].wait_for_key(0, timeout=timeout)
+        with self.assertRaisesRegex(ValueError, "timeout must be None"):
+          channel.wait_for_syncer_wakeup(channel.syncer_activity, timeout=timeout)
+
+  def test_syncer_activity_counts_learner_puts_resets_and_notifications(self, make_channel):
     channel = make_channel(2)
     start = channel.syncer_activity
     channel.to_learner[0].put(_envelope(0))
+    channel.wake_waiters()
     self.assertEqual(channel.syncer_activity, start)
     self.assertFalse(channel.wait_for_syncer_wakeup(start, timeout=0.0))
 
@@ -299,6 +384,36 @@ class ChannelSurfaceTest(parameterized.TestCase):
 
     channel.reset_participant(0)
     self.assertEqual(channel.syncer_activity, start + 2)
+    channel.notify_syncer()  # E.g. a policy marks a learner offline.
+    self.assertEqual(channel.syncer_activity, start + 3)
+    self.assertTrue(channel.wait_for_syncer_wakeup(start + 2, timeout=0.0))
+
+  def test_put_wakes_syncer_even_if_releasing_the_replaced_payload_raises(self, make_channel):
+    channel = make_channel(2)
+    bad = _Payload("bad", raise_on_release=True)
+    channel.to_syncer[0].put(_envelope(5, bad))
+    start = channel.syncer_activity
+    replacement = _Payload("replacement")
+    with self.assertRaisesRegex(RuntimeError, "release failed: bad"):
+      channel.to_syncer[0].put(_envelope(5, replacement))
+    self.assertIs(channel.to_syncer[0].peek_latest().payload, replacement)
+    self.assertEqual(channel.syncer_activity, start + 1)
+    self.assertTrue(channel.wait_for_syncer_wakeup(start, timeout=0.0))
+
+  def test_reset_participant_completes_even_if_a_release_raises(self, make_channel):
+    for raising_side in ("to_syncer", "to_learner"):
+      with self.subTest(raising_side):
+        channel = make_channel(2)
+        payloads = {side: _Payload(side, raise_on_release=side == raising_side) for side in ("to_syncer", "to_learner")}
+        channel.to_syncer[1].put(_envelope(0, payloads["to_syncer"], sender_id=1))
+        channel.to_learner[1].put(_envelope(0, payloads["to_learner"]))
+        start = channel.syncer_activity
+        with self.assertRaisesRegex(RuntimeError, f"release failed: {raising_side}"):
+          channel.reset_participant(1)
+        self.assertEqual(_keys(channel.to_syncer[1]), [])
+        self.assertEqual(_keys(channel.to_learner[1]), [])
+        self.assertEqual({side: p.release_count for side, p in payloads.items()}, {"to_syncer": 1, "to_learner": 1})
+        self.assertEqual(channel.syncer_activity, start + 1)
 
   def test_reset_participant_clears_only_that_learner(self, make_channel):
     channel = make_channel(3)
@@ -308,20 +423,38 @@ class ChannelSurfaceTest(parameterized.TestCase):
         for key in range(3):
           payload = payloads[(direction, learner_id, key)] = _Payload()
           mailboxes[learner_id].put(_envelope(key, payload, sender_id=learner_id))
-    channel.to_learner[1].advance_watermark(2)
-    self.assertTrue(channel.to_learner[1].has_evicted_since(-1))
 
     channel.reset_participant(1)
 
     self.assertEqual(_keys(channel.to_syncer[1]), [])
     self.assertEqual(_keys(channel.to_learner[1]), [])
-    self.assertFalse(channel.to_learner[1].has_evicted_since(-1))
-    self.assertTrue(channel.to_learner[1].put(_envelope(0)))  # Watermark reset.
     for learner_id in (0, 2):
       self.assertEqual(_keys(channel.to_syncer[learner_id]), [0, 1, 2])
       self.assertEqual(_keys(channel.to_learner[learner_id]), [0, 1, 2])
+      self.assertFalse(channel.to_learner[learner_id].has_evicted_since(-1))
     for (direction, learner_id, key), payload in payloads.items():
       self.assertEqual(payload.release_count, 1 if learner_id == 1 else 0, (direction, learner_id, key))
+
+  def test_reset_participant_restarts_learner_keys_but_keeps_syncer_history(self, make_channel):
+    channel = make_channel(2)
+    for key in range(5):
+      channel.to_syncer[1].put(_envelope(key, sender_id=1))
+      channel.to_learner[1].put(_envelope(key, sender_id=2))
+    channel.to_syncer[1].advance_watermark(3)
+    channel.to_learner[1].advance_watermark(2)
+
+    channel.reset_participant(1)
+
+    # Learner -> syncer: the recovered learner's step numbering restarts below the old watermark.
+    self.assertEqual(channel.to_syncer[1].watermark, UNINITIALIZED_STEP)
+    self.assertFalse(channel.to_syncer[1].has_evicted_since(-1))
+    self.assertTrue(channel.to_syncer[1].put(_envelope(0, sender_id=1)))
+    # Syncer -> learner: syncer steps are global, so a donor older than a cleared update is detected.
+    self.assertEqual(channel.to_learner[1].watermark, 2)
+    self.assertTrue(channel.to_learner[1].has_evicted_since(3))
+    self.assertFalse(channel.to_learner[1].has_evicted_since(4))
+    self.assertFalse(channel.to_learner[1].put(_envelope(1, sender_id=2)))
+    self.assertTrue(channel.to_learner[1].put(_envelope(5, sender_id=2)))
 
   def test_abort_keeps_only_first_cause_and_fails_waits(self, make_channel):
     channel = make_channel(2)
@@ -361,17 +494,18 @@ class ChannelSurfaceTest(parameterized.TestCase):
     self.assertEqual(_keys(channel.to_learner[1]), [])
     self.assertEqual([p.release_count for p in payloads], [0, 0, 0])
 
-  def test_inject_replay_messages_rejects_invalid_envelopes(self, make_channel):
+  def test_inject_replay_messages_validates_the_whole_batch_first(self, make_channel):
     channel = make_channel(2)
     with self.assertRaisesRegex(ValueError, "sender 0 as learner 1"):
       channel.inject_replay_messages(1, [_envelope(1, sender_id=1), _envelope(2, sender_id=0)])
     self.assertEqual(_keys(channel.to_syncer[1]), [], "nothing may be injected when validation fails")
 
-    channel.to_syncer[1].advance_watermark(10)
-    late = _Payload()
-    with self.assertRaisesRegex(ValueError, "order_key=4 of learner 1 is below the mailbox watermark"):
-      channel.inject_replay_messages(1, [_envelope(4, late, sender_id=1)])
-    self.assertEqual(late.release_count, 1)
+    channel.to_syncer[1].advance_watermark(5)
+    payloads = [_Payload() for _ in range(3)]
+    with self.assertRaisesRegex(ValueError, "order_key=2 of learner 1 is below the mailbox watermark 5"):
+      channel.inject_replay_messages(1, [_envelope(k, p, sender_id=1) for k, p in zip((6, 2, 9), payloads)])
+    self.assertEqual(_keys(channel.to_syncer[1]), [])
+    self.assertEqual([p.release_count for p in payloads], [0, 0, 0], "the caller keeps ownership on failure")
 
   def test_invalid_learner_ids_raise(self, make_channel):
     channel = make_channel(2)
@@ -398,11 +532,9 @@ class ChannelSurfaceTest(parameterized.TestCase):
       syncer_ts = syncer_ts.elementwise_max(arrived.timestamp.vector_ts)
       self.assertEqual(channel.to_syncer[i].advance_watermark(arrived.order_key + 1), 1)
     syncer_ts = syncer_ts.increment(num_learners)
-    broadcast = _envelope(
-        syncer_ts.syncer_step, sender_id=num_learners, timestamp=CompositeTimestamp(syncer_ts, fragment_id=0)
-    )
     for i in range(num_learners):
-      channel.to_learner[i].put(broadcast)
+      update_ts = CompositeTimestamp(syncer_ts, fragment_id=0)
+      channel.to_learner[i].put(_envelope(syncer_ts.syncer_step, sender_id=num_learners, timestamp=update_ts))
 
     self.assertEqual(syncer_ts.vector, (0, 0, 0))
     for i in range(num_learners):
@@ -463,36 +595,65 @@ class InterThreadChannelConcurrencyTest(parameterized.TestCase):
       ("wait_for_key", lambda channel: channel.to_learner[0].wait_for_key(0, timeout=5.0)),
       ("wait_for_syncer_wakeup", lambda channel: channel.wait_for_syncer_wakeup(channel.syncer_activity, timeout=5.0)),
   )
-  def test_timeout_expires_on_injected_clock_without_real_waiting(self, wait):
+  def test_timeout_expires_on_self_advancing_clock_without_real_waiting(self, wait):
     channel = InterThreadChannel(num_learners=1, clock_fn=_SteppingClock(step=10.0))
     start = time.monotonic()
     self.assertFalse(wait(channel))
     # On the real clock this wait would last 5 s.
     self.assertLess(time.monotonic() - start, 1.0)
 
+  @parameterized.named_parameters(
+      ("wait_for_key", lambda channel: channel.to_learner[0].wait_for_key(0, timeout=30.0)),
+      ("wait_for_syncer_wakeup", lambda channel: channel.wait_for_syncer_wakeup(channel.syncer_activity, timeout=30.0)),
+  )
+  def test_virtual_timeout_expires_when_driver_advances_clock_and_wakes_waiters(self, wait):
+    clock = _ManualClock()
+    channel = InterThreadChannel(num_learners=1, clock_fn=clock)
+    self.addCleanup(channel.abort, None)
+    waiter = _Worker(lambda: wait(channel))
+    waiter.start()
+    self.assertTrue(clock.wait_for_reads(2))  # Blocked with 30 virtual (= real) seconds remaining.
+
+    channel.wake_waiters()  # Without a clock change the waiter re-checks and blocks again.
+    self.assertTrue(clock.wait_for_reads(3))
+    self.assertTrue(waiter.is_alive())
+
+    start = time.monotonic()
+    clock.advance(100.0)
+    channel.wake_waiters()
+    waiter.join_or_fail(self)
+    self.assertLess(time.monotonic() - start, _JOIN_TIMEOUT_S)
+    self.assertIsNone(waiter.error)
+    self.assertIs(waiter.result, False)
+
   def test_blocked_wait_for_key_is_woken_by_put(self):
-    clock = _FrozenClock()
+    clock = _ManualClock()
     channel = InterThreadChannel(num_learners=2, clock_fn=clock)
     self.addCleanup(channel.abort, None)
     mailbox = channel.to_learner[1]
     mailbox.put(_envelope(3))
     waiter = _Worker(lambda: mailbox.wait_for_key(3, timeout=_LONG_TIMEOUT_S))
     waiter.start()
-    self.assertTrue(clock.about_to_wait.wait(_JOIN_TIMEOUT_S))
+    self.assertTrue(clock.wait_for_reads(2))
     mailbox.put(_envelope(4))
     waiter.join_or_fail(self)
     self.assertIsNone(waiter.error)
     self.assertTrue(waiter.result)
 
-  def test_blocked_syncer_is_woken_by_learner_put(self):
-    clock = _FrozenClock()
+  @parameterized.named_parameters(
+      ("learner_put", lambda channel: channel.to_syncer[2].put(_envelope(0, sender_id=2))),
+      ("policy_notification", lambda channel: channel.notify_syncer()),
+      ("participant_reset", lambda channel: channel.reset_participant(1)),
+  )
+  def test_blocked_syncer_is_woken_by_activity(self, make_activity):
+    clock = _ManualClock()
     channel = InterThreadChannel(num_learners=3, clock_fn=clock)
     self.addCleanup(channel.abort, None)
     observed = channel.syncer_activity
     waiter = _Worker(lambda: channel.wait_for_syncer_wakeup(observed, timeout=_LONG_TIMEOUT_S))
     waiter.start()
-    self.assertTrue(clock.about_to_wait.wait(_JOIN_TIMEOUT_S))
-    channel.to_syncer[2].put(_envelope(0, sender_id=2))
+    self.assertTrue(clock.wait_for_reads(2))
+    make_activity(channel)
     waiter.join_or_fail(self)
     self.assertIsNone(waiter.error)
     self.assertTrue(waiter.result)
@@ -517,11 +678,11 @@ class InterThreadChannelConcurrencyTest(parameterized.TestCase):
       ),
   )
   def test_abort_wakes_blocked_waiter_with_first_cause(self, wait):
-    clock = _FrozenClock()
+    clock = _ManualClock()
     channel = InterThreadChannel(num_learners=2, clock_fn=clock)
     waiter = _Worker(lambda: wait(channel))
     waiter.start()
-    self.assertTrue(clock.about_to_wait.wait(_JOIN_TIMEOUT_S))
+    self.assertTrue(clock.wait_for_reads(2))
     first = ValueError("learner 1 crashed")
     channel.abort(first)
     channel.abort(RuntimeError("later failure"))

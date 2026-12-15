@@ -20,7 +20,11 @@ runtime.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import dataclasses
+import functools
+import numbers
+import types
 from typing import TypedDict
 
 UNINITIALIZED_STEP: int = -2  # The participant has not been heard from.
@@ -61,6 +65,11 @@ class VectorTimestamp:
   vector: tuple[int, ...]
 
   def __post_init__(self):
+    # Normalize to a tuple of Python ints (e.g. from lists or NumPy integers) so clocks hash, compare and serialize
+    # uniformly; non-integral entries are rejected rather than truncated.
+    if not all(isinstance(v, numbers.Integral) for v in self.vector):
+      raise TypeError(f"Vector clock entries must be integers, got {self.vector!r}.")
+    object.__setattr__(self, "vector", tuple(int(v) for v in self.vector))
     if len(self.vector) < 2:
       raise ValueError(f"A vector clock needs K >= 1 learner entries plus the syncer entry, got {self.vector!r}.")
 
@@ -124,12 +133,11 @@ class VectorTimestamp:
       raise ValueError(f"Vector clock length mismatch: {len(self.vector)} vs {len(other.vector)}.")
 
   def to_dict(self) -> VectorTimestampDict:
-    # int() turns NumPy integers (e.g. from the simulator) into JSON-serializable Python ints.
-    return {"vector": [int(v) for v in self.vector]}
+    return {"vector": list(self.vector)}
 
   @classmethod
   def from_dict(cls, data: VectorTimestampDict) -> VectorTimestamp:
-    return cls(tuple(int(v) for v in data["vector"]))
+    return cls(tuple(data["vector"]))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -142,7 +150,20 @@ class CompositeTimestamp:
   local_steps_since_sync: int = 0  # Local inner steps since `fragment_id` was last synced.
   cumulative_syncer_tokens: float = 0.0  # Global tokens integrated by the outer syncer.
   token_fraction: float = 1.0  # Within-learner elastic fraction (active_slices / total_slices).
-  metrics: dict[str, float] | None = None
+  # Stored as a read-only snapshot; excluded from the hash (but not from equality) so instances stay hashable.
+  metrics: Mapping[str, float] | None = dataclasses.field(default=None, hash=False)
+
+  def __post_init__(self):
+    if self.metrics is not None:
+      # Copy so later edits to the caller's dict cannot change a timestamp already shared with other threads.
+      object.__setattr__(self, "metrics", types.MappingProxyType(dict(self.metrics)))
+
+  def __reduce__(self):
+    # A mappingproxy can be neither pickled nor deep-copied, so copies are rebuilt from the field values with a plain
+    # `metrics` dict (re-wrapped by `__post_init__`).
+    kwargs = {field.name: getattr(self, field.name) for field in dataclasses.fields(self)}
+    kwargs["metrics"] = None if self.metrics is None else dict(self.metrics)
+    return functools.partial(CompositeTimestamp, **kwargs), ()
 
   def to_dict(self) -> CompositeTimestampDict:
     # Explicit int()/float() conversions keep the result JSON-serializable when fields hold NumPy scalars.
