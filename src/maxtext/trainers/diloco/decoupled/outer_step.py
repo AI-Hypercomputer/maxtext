@@ -241,8 +241,8 @@ def _tuple_step(
       }
       for i, fragment in enumerate(learner_fragments)
   ]
-  pseudo_grad = _merge(deltas, list(outer), weights, plan, _tuple_weighted_sum, _tuple_sq_norms)
-  return _update(outer, trace, pseudo_grad, jnp.any(active), learning_rate=learning_rate, momentum=momentum)
+  pseudo_grad, total = _merge(deltas, list(outer), weights, plan, _tuple_weighted_sum, _tuple_sq_norms)
+  return _update(outer, trace, pseudo_grad, total > 0.0, learning_rate=learning_rate, momentum=momentum)
 
 
 def _stacked_step(
@@ -265,8 +265,8 @@ def _stacked_step(
         value.astype(jnp.float32)[None] - stacked_learners[key].astype(jnp.float32),
         0.0,
     )
-  pseudo_grad = _merge(deltas, list(outer), weights, plan, _stacked_weighted_sum, _stacked_sq_norms)
-  return _update(outer, trace, pseudo_grad, jnp.any(active), learning_rate=learning_rate, momentum=momentum)
+  pseudo_grad, total = _merge(deltas, list(outer), weights, plan, _stacked_weighted_sum, _stacked_sq_norms)
+  return _update(outer, trace, pseudo_grad, total > 0.0, learning_rate=learning_rate, momentum=momentum)
 
 
 def _merge(
@@ -276,8 +276,13 @@ def _merge(
     plan: MergePlan,
     weighted_sum: _WeightedSum,
     sq_norms: _SqNorms,
-) -> TransferFragment:
-  """Float32 merged pseudo-gradient of per-learner `deltas` that are already zero in slots with `weights <= 0`."""
+) -> tuple[TransferFragment, jax.Array]:
+  """Float32 merged pseudo-gradient of per-learner `deltas` that are already zero in slots with `weights <= 0`.
+
+  Also returns the total positive weight. The step tests `total > 0` for "some learner takes part" rather than
+  `jnp.any(weights > 0)`: XLA reduces this sum in the same cross-cell all-reduce as the merged shards, whereas an OR
+  reduction cannot share it and would add a second all-reduce (a second round trip) to every stacked step.
+  """
   weights = jnp.where(weights > 0.0, weights, 0.0)
   total = jnp.sum(weights)
   # With no positive weight every delta is zero; dividing by 1 keeps the merge finite (the step then keeps its input).
@@ -291,16 +296,17 @@ def _merge(
   # (equal bit for bit when K is a power of two; otherwise XLA may turn its `/ K` into a multiplication).
   merged = {key: value / safe_total for key, value in weighted_sum(weights, deltas, mean_keys).items()}
   if rda_keys:
-    normalized = weights / safe_total
     norms = jnp.sqrt(sq_norms(deltas, rda_keys))
-    mean_norm = jnp.sum(normalized * norms)
+    mean_norm = jnp.sum(weights * norms) / safe_total
     has_direction = norms > 0.0
-    coeffs = jnp.where(has_direction, normalized / jnp.where(has_direction, norms, 1.0), 0.0)
+    # Unnormalized weights: the direction is rescaled to `mean_norm` below, so it does not depend on `total`, and
+    # XLA reduces it, `total` and the magnitude sum in one cross-cell all-reduce instead of waiting for `total` first.
+    coeffs = jnp.where(has_direction, weights / jnp.where(has_direction, norms, 1.0), 0.0)
     direction = weighted_sum(coeffs, deltas, rda_keys)
     direction_norm = jnp.sqrt(sum(jnp.sum(jnp.square(value)) for value in direction.values()))
     scale = jnp.where(direction_norm > 0.0, mean_norm / jnp.where(direction_norm > 0.0, direction_norm, 1.0), 0.0)
     merged.update({key: scale * value for key, value in direction.items()})
-  return merged
+  return merged, total
 
 
 def _update(

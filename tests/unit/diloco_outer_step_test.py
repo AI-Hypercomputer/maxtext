@@ -45,6 +45,7 @@ _UNIFORM = (1.0, 1.0, 1.0, 1.0)
 _NON_UNIFORM = (0.7, 0.2, 0.1, 0.5)  # Sums to 1.5: the step must normalize.
 _MISSING = (0.6, 0.0, 0.4, 0.0)
 _ALL_GATHER = re.compile(r"\ball-gather(?:-start)?\(")
+_ALL_REDUCE = re.compile(r"\ball-reduce(?:-start)?\(")  # A combined (tuple-shaped) all-reduce counts once.
 # The result shape (a tuple for combined collectives) of each all-reduce in compiled HLO.
 _ALL_REDUCE_RESULT = re.compile(r"=\s*(\([^)]*\)|\S+)\s+all-reduce(?:-start)?\(")
 
@@ -317,12 +318,19 @@ class WeightedOuterStepTest(parameterized.TestCase):
     for a, e in zip((new_outer, new_trace), _reference_step(self.outer, self.trace, learners_host, weights, _RDA)):
       _assert_close(_to_host(a), e)
 
-  @parameterized.parameters(*_METHODS)
-  def test_stacked_merge_all_reduces_leaf_shards_across_diloco(self, method):
+  # Between diloco cells (the WAN) the step must only all-reduce the merged shards, never all-gather the stacked
+  # learner tensors. The arithmetic mean needs exactly one all-reduce, which also carries the weight total; RDA adds
+  # two inside each cell (over fsdp), for the per-learner norms and the direction norm.
+  @parameterized.named_parameters(("arithmetic_mean", _AM, 1), ("radial_direction_average", _RDA, 3))
+  def test_stacked_merge_all_reduces_leaf_shards_across_diloco(self, method, max_all_reduces):
+    # Leaf "a" has 12 entries, so its shard over fsdp=2 is f32[6]: no other array in the step has that shape.
+    shapes = {"a": (12,), "b": (4,)}
     mesh = Mesh(_devices().reshape((2, 2)), ("diloco", "fsdp"))
     state_sharding = NamedSharding(mesh, P("fsdp"))
-    outer, trace = _put(self.outer, state_sharding, np.float32), _put(self.trace, state_sharding, np.float32)
-    stacked = {key: np.stack([learner[key] for learner in self.learners[:2]]) for key in _SHAPES}
+    rng = np.random.default_rng(3)
+    outer = _put(_fragment(rng, shapes=shapes), state_sharding, np.float32)
+    trace = _put(_fragment(rng, scale=0.1, shapes=shapes), state_sharding, np.float32)
+    stacked = {key: rng.normal(size=(2,) + shape).astype(np.float32) for key, shape in shapes.items()}
     jitted = outer_step._jit_step(  # pylint: disable=protected-access
         outer_step._stacked_step,  # pylint: disable=protected-access
         fragment_transfer.outer_step_shardings(outer, trace),
@@ -335,16 +343,18 @@ class WeightedOuterStepTest(parameterized.TestCase):
       learners = _put(stacked, NamedSharding(mesh, learner_spec), np.float32)
       return jitted.lower(outer, trace, learners, np.ones(2, np.float32)).compile().as_text()
 
-    # Each diloco cell reduces its own learner slot locally and the cells all-reduce the merged shard of leaf "a"
-    # (8 entries over fsdp=2, so f32[4] per device), rather than gathering the stacked learner tensors. RDA also
-    # all-reduces small norm arrays (f32[2] for K=2, hence matching on leaf "a"), so a collective alone proves little.
     learner_axis_sharded = hlo(P("diloco", "fsdp"))
     self.assertNotRegex(learner_axis_sharded, _ALL_GATHER)
-    self.assertIn("f32[4]", _all_reduced_shapes(learner_axis_sharded))
+    reduced = _all_reduced_shapes(learner_axis_sharded)
+    self.assertIn("f32[6]", reduced)
+    # The "some learner takes part" test must reuse the reduced weight total: a boolean any() would need its own
+    # all-reduce, one more round trip per step.
+    self.assertNotIn("pred[]", reduced)
+    self.assertLessEqual(len(_ALL_REDUCE.findall(learner_axis_sharded)), max_all_reduces)
     # Control: with every learner slot on every diloco cell, no leaf shard needs to cross cells.
     learner_axis_replicated = hlo(P(None, "fsdp"))
     self.assertNotRegex(learner_axis_replicated, _ALL_GATHER)
-    self.assertNotIn("f32[4]", _all_reduced_shapes(learner_axis_replicated))
+    self.assertNotIn("f32[6]", _all_reduced_shapes(learner_axis_replicated))
 
   def test_rejects_malformed_inputs(self):
     mesh = _mesh("tuple")
