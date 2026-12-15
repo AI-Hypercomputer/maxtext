@@ -11798,6 +11798,7 @@ class MaxTextConfig(
         DecoderBlockType.MUSE_SPARK,
         DecoderBlockType.KIMI_LINEAR,
         DecoderBlockType.MUIR,
+        DecoderBlockType.GLM5,
     ]:
       raise ValueError(
           "Muon dimension numbers haven't been tested for this model. Run this command first: "
