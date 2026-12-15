@@ -22,6 +22,7 @@ devices.
 import gc
 import threading
 from types import SimpleNamespace
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -34,10 +35,10 @@ from maxtext.trainers.diloco.decoupled.deferred_message import (
     EndpointMode,
     HostSnapshotStore,
     MaterializedMessage,
-    max_live_snapshots,
+    SnapshotReleasedError,
 )
 from maxtext.trainers.diloco.decoupled.mailbox import Envelope, InterThreadChannel
-from maxtext.trainers.diloco.decoupled.timestamps import CompositeTimestamp, VectorTimestamp
+from maxtext.trainers.diloco.decoupled.timestamps import CompositeTimestamp, INITIAL_STEP, VectorTimestamp
 from maxtext.trainers.diloco.utils.fragment_transfer import FragmentTransfer, move_fragment
 from maxtext.trainers.diloco.utils.fragmenter import FragmentedTreeManipulator
 
@@ -129,6 +130,10 @@ def _bytes_on(device_ids):
   return sum(buffers.values())
 
 
+def _tree_bytes(tree):
+  return sum(leaf.nbytes for leaf in jax.tree.leaves(tree))
+
+
 def _envelope(order_key, payload, timestamp=_TS):
   return Envelope(sender_id=0, order_key=order_key, timestamp=timestamp, payload=payload)
 
@@ -195,6 +200,22 @@ class DeferredMessageTest(parameterized.TestCase):
       next_params = transfer.apply(next_params, f, move_fragment(fragment, transfer.mesh))
       jax.tree.map(np.testing.assert_array_equal, next_params, reference)
 
+  @parameterized.named_parameters(("learner_mesh", 0), ("host_mesh", 1), ("target_mesh", 2))
+  def test_materialize_under_the_callers_mesh_context(self, context_index):
+    """Learner threads run under `jax.set_mesh(learner_mesh)`, and the syncer may run under its own mesh."""
+    placement = ((0, 1), (2, 3), (3,))
+    params, transfer, store = _learner(placement[0], placement[1])
+    target_mesh = _mesh(placement[2])
+    expected = _reference_fragments(transfer, params)
+    with jax.set_mesh(transfer.mesh):  # The learner stages under its own mesh (`Learner.on_mesh()`).
+      deferred = store.stage(1, params)
+      pushed = MaterializedMessage(2, move_fragment(transfer.extract(params, 2), _mesh(placement[1])))
+
+    with jax.set_mesh(_mesh(placement[context_index])):
+      for f in range(_NUM_FRAGMENTS):
+        self._assert_fragment(deferred.materialize(f, target_mesh), expected[f], target_mesh)
+      self._assert_fragment(pushed.materialize(2, target_mesh), expected[2], target_mesh)
+
   def test_async_copy_is_ordered_before_donation_of_large_params(self):
     learner_ids, host_ids, target_ids = _DISJOINT
     # 16 MiB of scanned weights, so the asynchronous host copy is still running when the donation is dispatched.
@@ -217,15 +238,23 @@ class DeferredMessageTest(parameterized.TestCase):
     target_mesh = _mesh(target_ids)
     expected = _reference_fragments(transfer, params)
     message = store.stage(1, params)
-    host_before, target_before = _bytes_on(host_ids), _bytes_on(target_ids)
+    target_before = _bytes_on(target_ids)
+    transferred = []  # Bytes passed to each explicit `jax.device_put`.
+    device_put = jax.device_put
 
-    fragment = message.materialize(fragment_id, target_mesh)
+    def spy(x, *args, **kwargs):
+      transferred.append(_tree_bytes(x))
+      return device_put(x, *args, **kwargs)
 
-    self._assert_fragment(fragment, expected[fragment_id], target_mesh)
+    # Explicit copies all go through the spy, and the guard rejects implicit device-to-device copies (e.g. a jit
+    # argument fetched from another mesh). The plain guard would also reject the fragment index's host-to-device copy.
+    with mock.patch.object(jax, "device_put", spy), jax.transfer_guard_device_to_device("disallow"):
+      fragment = message.materialize(fragment_id, target_mesh)
+
     fragment_bytes = sum(value.nbytes for value in expected[fragment_id].values())
+    self.assertEqual(transferred, [fragment_bytes])  # One copy of the fragment; the full tree never moves.
+    self._assert_fragment(fragment, expected[fragment_id], target_mesh)
     self.assertEqual(_bytes_on(target_ids) - target_before, fragment_bytes)
-    self.assertLess(fragment_bytes, _shard_bytes(jax.tree.leaves(params)) / 2)
-    self.assertEqual(_bytes_on(host_ids), host_before)  # Extraction temporaries on the host are gone.
 
   def test_watermark_eviction_and_reset_free_unpulled_snapshots(self):
     learner_ids, host_ids, target_ids = _DISJOINT
@@ -247,7 +276,7 @@ class DeferredMessageTest(parameterized.TestCase):
     self.assertEqual(store.size, 1)
     self.assertEqual(_bytes_on(host_ids) - host_before, snapshot_bytes)  # Their host memory is really freed.
     for step in (2, 4):
-      with self.assertRaisesRegex(RuntimeError, f"local step {step}: its snapshot was released"):
+      with self.assertRaises(SnapshotReleasedError):
         messages[step].materialize(1, _mesh(target_ids))
     self._assert_fragment(messages[6].materialize(1, _mesh(target_ids)), expected[1], _mesh(target_ids))
 
@@ -265,7 +294,7 @@ class DeferredMessageTest(parameterized.TestCase):
     mailbox.put(_envelope(2, first))
     mailbox.put(_envelope(2, second))  # Same key: the mailbox replaces `first` and releases it.
     self.assertEqual(store.size, 1)
-    with self.assertRaisesRegex(RuntimeError, "was released"):
+    with self.assertRaises(SnapshotReleasedError):
       first.materialize(0, _mesh(target_ids))
     self._assert_fragment(second.materialize(0, _mesh(target_ids)), expected[0], _mesh(target_ids))
 
@@ -291,31 +320,42 @@ class DeferredMessageTest(parameterized.TestCase):
     self._assert_fragment(third.materialize(0, _mesh(target_ids)), expected[0], _mesh(target_ids))
     del second
 
-  def test_overlap_throttle_bound_is_tight(self):
-    # Steps are staged every H = 2 inner steps with an overlap bound of tau = 2 sync periods.
-    tau, steps_between_syncs = 2, 2
+  def test_full_store_and_failed_copy_do_not_hold_extra_slots(self):
     learner_ids, host_ids, target_ids = _DISJOINT
-    params, _, store = _learner(learner_ids, host_ids, max_snapshots=max_live_snapshots(tau))
-    mailbox = InterThreadChannel(num_learners=1).to_syncer[0]
+    params, transfer, store = _learner(learner_ids, host_ids, max_snapshots=1)
+    expected = _reference_fragments(transfer, params)
+    copies = []
+    device_put = jax.device_put
 
-    mailbox.put(_envelope(2, store.stage(2, params)))
-    # The syncer consumes step 2: it advances the watermark to 2 (keeping that envelope) and acknowledges seen = 2.
-    mailbox.peek_latest().payload.materialize(0, _mesh(target_ids))
-    mailbox.advance_watermark(2)
-    seen = 2
-    for step in (4, 6):  # The throttle allows steps up to seen + tau * H = 6.
-      self.assertLessEqual(step - seen, tau * steps_between_syncs)
-      mailbox.put(_envelope(step, store.stage(step, params)))
-    self.assertEqual(store.size, max_live_snapshots(tau))  # Steps 2, 4 and 6: the bound is reached.
-    with self.assertRaisesRegex(RuntimeError, "max_snapshots=3"):
-      store.stage(8, params)  # Exactly what the throttle forbids (8 - seen > tau * H).
+    def counting_device_put(x, *args, **kwargs):
+      copies.append(_tree_bytes(x))
+      return device_put(x, *args, **kwargs)
+
+    def failing_device_put(x, *args, **kwargs):
+      raise RuntimeError("copy failed")
+
+    with mock.patch.object(jax, "device_put", failing_device_put):
+      with self.assertRaisesRegex(RuntimeError, "copy failed"):
+        store.stage(1, params)
+    self.assertEqual(store.size, 0)
+    staged = store.stage(2, params)  # The failed copy's reserved slot was given back.
+    with mock.patch.object(jax, "device_put", counting_device_put):
+      with self.assertRaisesRegex(RuntimeError, "max_snapshots=1"):
+        store.stage(3, params)
+    self.assertEqual(copies, [])  # A full store raises before dispatching another full copy.
+    self._assert_fragment(staged.materialize(1, _mesh(target_ids)), expected[1], _mesh(target_ids))
 
   @parameterized.parameters(1, 2)
   def test_concurrent_learner_and_syncer_stay_within_snapshot_bound(self, tau):
-    """A learner thread (donating steps, staging, throttled) races a syncer thread (evicting and pulling)."""
+    """A learner thread (donating steps, staging, throttled) races a syncer thread (evicting and pulling).
+
+    The throttle and eviction here are a test harness modelled on the M3 policies, which own them in the trainer: the
+    learner stages completed step `s` only if `s - max(seen, 0) <= tau * H`, and the syncer evicts older unpulled
+    envelopes before a pull and the pulled one after it, before acknowledging. Live snapshots then never exceed tau.
+    """
     steps_between_syncs, num_syncs = 2, 8
     learner_ids, host_ids, target_ids = _DISJOINT
-    params, transfer, store = _learner(learner_ids, host_ids, max_snapshots=max_live_snapshots(tau))
+    params, transfer, store = _learner(learner_ids, host_ids, max_snapshots=tau)
     target_mesh = _mesh(target_ids)
     expected = _reference_fragments(transfer, params)
     final_step = num_syncs * steps_between_syncs
@@ -325,10 +365,12 @@ class DeferredMessageTest(parameterized.TestCase):
     def learner():
       learner_params = params
       for step in range(steps_between_syncs, final_step + 1, steps_between_syncs):
-        while True:  # Overlap throttle on the step about to be staged (see `max_live_snapshots`).
+        while True:
           ack = channel.to_learner[0].peek_latest()
-          seen = 0 if ack is None else ack.timestamp.vector_ts.learner_step(0)
-          if step - seen <= tau * steps_between_syncs:
+          seen = INITIAL_STEP if ack is None else ack.timestamp.vector_ts.learner_step(0)
+          # max(seen, 0): from INITIAL_STEP, `step - seen` for the first update (H + 1) would exceed tau * H when
+          # tau == 1, and no acknowledgement can come before that first update.
+          if step - max(seen, 0) <= tau * steps_between_syncs:
             break
           if not channel.to_learner[0].wait_for_key(-1 if ack is None else ack.order_key, _LONG_TIMEOUT_S):
             raise TimeoutError("No acknowledgement from the syncer.")
@@ -346,6 +388,7 @@ class DeferredMessageTest(parameterized.TestCase):
         f = syncer_step % _NUM_FRAGMENTS
         self._assert_fragment(envelope.payload.materialize(f, target_mesh), expected[f], target_mesh, envelope.order_key)
         consumed = envelope.order_key
+        channel.to_syncer[0].advance_watermark(consumed + 1)  # Frees the pulled snapshot.
         pulled_steps.append(consumed)
         ack_ts = CompositeTimestamp(VectorTimestamp((consumed, syncer_step)))
         channel.to_learner[0].put(Envelope(sender_id=1, order_key=syncer_step, timestamp=ack_ts))
@@ -353,8 +396,6 @@ class DeferredMessageTest(parameterized.TestCase):
 
     _run_threads(channel, learner, syncer)  # The store raises in the learner thread if the bound is exceeded.
     self.assertEqual(pulled_steps[-1], final_step)
-    self.assertEqual(store.size, 1)  # Only the last consumed envelope is still in the mailbox.
-    channel.to_syncer[0].advance_watermark(final_step + 1)
     self.assertEqual(store.size, 0)
 
   def test_concurrent_materialize_release_and_stage(self):
@@ -379,7 +420,7 @@ class DeferredMessageTest(parameterized.TestCase):
         for f in range(_NUM_FRAGMENTS):
           try:
             outcomes.append((f, message.materialize(f, target_mesh)))
-          except RuntimeError as e:
+          except SnapshotReleasedError as e:
             outcomes.append((f, e))
 
     def resetter():  # E.g. a restarting learner's reset, which releases every queued message from its thread.
@@ -399,12 +440,10 @@ class DeferredMessageTest(parameterized.TestCase):
     self.assertEqual(store.size, 1)
     self.assertLen(outcomes, len(staged) * _NUM_FRAGMENTS)
     for f, outcome in outcomes:  # Each pull either completed with the right values or saw the release.
-      if isinstance(outcome, RuntimeError):
-        self.assertRegex(str(outcome), "its snapshot was released")
-      else:
+      if not isinstance(outcome, SnapshotReleasedError):
         self._assert_fragment(outcome, expected[f], target_mesh)
     for message in staged:
-      with self.assertRaisesRegex(RuntimeError, "its snapshot was released"):
+      with self.assertRaises(SnapshotReleasedError):
         message.materialize(0, target_mesh)
     self._assert_fragment(restaged[0].materialize(1, target_mesh), expected[1], target_mesh)
     restaged[0].release()
@@ -433,7 +472,7 @@ class DeferredMessageTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "carries fragment 0, not fragment 1"):
       replayed.materialize(1, host_mesh)
     channel.to_syncer[0].advance_watermark(5)
-    with self.assertRaisesRegex(RuntimeError, "released before it was pulled"):
+    with self.assertRaises(SnapshotReleasedError):
       replayed.materialize(0, host_mesh)
 
   def test_push_message_carries_the_eagerly_extracted_fragment(self):
@@ -444,6 +483,12 @@ class DeferredMessageTest(parameterized.TestCase):
     message = MaterializedMessage(1, move_fragment(transfer.extract(params, 1), _mesh(host_ids)))
     _train_step(params)
     self._assert_fragment(message.materialize(1, _mesh(target_ids)), expected[1], _mesh(target_ids))
+
+    # On the fragment's own mesh too, the caller owns the result: donating it leaves the message intact.
+    pulled = message.materialize(1, _mesh(host_ids))
+    jax.jit(lambda fragment: jax.tree.map(lambda x: x * 0.0, fragment), donate_argnums=0)(pulled)
+    self.assertTrue(all(value.is_deleted() for value in pulled.values()))
+    self._assert_fragment(message.materialize(1, _mesh(host_ids)), expected[1], _mesh(host_ids))
 
   def test_repeated_stage_and_materialize_do_not_recompile(self):
     learner_ids, host_ids, target_ids = _DISJOINT
@@ -478,6 +523,13 @@ class DeferredMessageTest(parameterized.TestCase):
       HostSnapshotStore(transfer, params, _mesh(host_ids), 0)
     with self.assertRaisesRegex(ValueError, "host_mesh must have the learner mesh's axis names and shape"):
       HostSnapshotStore(transfer, params, _mesh((3,)), 1)
+
+    class _Accelerator:  # Stand-in for a TPU device: snapshots must never be staged in HBM.
+      device_kind = "TPU v5p"
+
+    accelerator_mesh = Mesh(np.array([jax.devices()[2], _Accelerator()], dtype=object), ("fsdp",))
+    with self.assertRaisesRegex(ValueError, r"host_mesh must hold only CPU devices.*TPU v5p"):
+      HostSnapshotStore(transfer, params, accelerator_mesh, 1)
     unsharded = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), params)
     with self.assertRaisesRegex(ValueError, "Every parameter needs a NamedSharding"):
       HostSnapshotStore(transfer, unsharded, _mesh(host_ids), 1)
@@ -485,8 +537,6 @@ class DeferredMessageTest(parameterized.TestCase):
       store.stage(1, params["decoder"])
     with self.assertRaisesRegex(ValueError, "fragment_idx"):
       store.stage(1, params).materialize(_NUM_FRAGMENTS, _mesh(host_ids))
-    with self.assertRaisesRegex(ValueError, "max_overlap_steps must be >= 0"):
-      max_live_snapshots(-1)
     self.assertIs(EndpointMode("pull"), EndpointMode.PULL)  # Parsed from a config string.
 
 

@@ -24,7 +24,7 @@ eviction (`Releasable.release`) frees snapshots that were never pulled.
 
 The copy is what makes pulling possible at all: the train step donates the parameter buffers, so the arrays a learner
 holds after step t are deleted (and overwritten in place) by step t + 1. A snapshot must therefore be a separate buffer,
-dispatched before the next donating step.
+dispatched before the next donating step, which then starts only once the copy has read the buffers.
 """
 
 from __future__ import annotations
@@ -50,35 +50,22 @@ class EndpointMode(enum.Enum):
   PULL = "pull"  # Stage the whole tree to host memory; the syncer pulls only the fragment it merges.
 
 
+class SnapshotReleasedError(RuntimeError):
+  """Raised when pulling from a message that was already released (evicted, superseded or reset)."""
+
+
 class FragmentMessage(Protocol):
-  """Payload of a learner -> syncer envelope, in either endpoint mode. Also a mailbox `Releasable`."""
+  """Payload of a learner -> syncer envelope, in either endpoint mode. Also a mailbox `Releasable`.
+
+  `materialize` returns new buffers that the caller owns: it may donate them, and they stay valid after the message
+  is released. It raises `SnapshotReleasedError` once the message was released.
+  """
 
   def materialize(self, fragment_id: int, target_mesh: Mesh) -> TransferFragment:
     ...
 
   def release(self) -> None:
     ...
-
-
-def max_live_snapshots(max_overlap_steps: int) -> int:
-  """Most snapshots a PULL learner holds at once under an overlap bound of `max_overlap_steps` sync periods.
-
-  A learner stages one snapshot per sync-eligible step (every H = `steps_between_syncs` inner steps), so live keys are
-  H apart. A snapshot is live while its envelope is at or above the learner's `to_syncer` watermark. The syncer advances
-  that watermark to the key of the envelope it consumes (keeping that envelope, and evicting older ones) before it
-  acknowledges the step back to the learner, so the learner's last acknowledged step `seen` is at most the watermark.
-  The overlap throttle lets the learner stage step `s` only if `s - seen <= max_overlap_steps * H`. Live keys thus lie
-  in `[seen, seen + max_overlap_steps * H]`: at most `max_overlap_steps + 1` of them.
-
-  The throttle must be checked against the step about to be staged; checking the previously completed step instead
-  lets `s - seen` reach `max_overlap_steps * H + 1`, i.e. one more snapshot when H == 1.
-
-  Raises:
-    ValueError: If `max_overlap_steps` is negative.
-  """
-  if max_overlap_steps < 0:
-    raise ValueError(f"max_overlap_steps must be >= 0, got {max_overlap_steps}.")
-  return max_overlap_steps + 1
 
 
 class HostSnapshotStore:
@@ -97,20 +84,27 @@ class HostSnapshotStore:
     transfer: The learner's `FragmentTransfer`; its fragmenter is reused, and the host layout is checked against it.
     params: The learner's parameters (concrete, or abstract with concrete NamedShardings); only their structure,
       shapes, dtypes and shardings are read.
-    host_mesh: The host devices to stage on, normally `colocated_python.colocated_cpu_devices(learner_mesh)`. If they
+    host_mesh: CPU devices to stage on, normally `colocated_python.colocated_cpu_devices(learner_mesh)`. If they
       overlap the learner's devices (e.g. on a CPU-only backend, where `colocated_cpu_devices` returns its input),
       snapshots are still separate buffers.
-    max_snapshots: Most snapshots that may be live at once (see `max_live_snapshots`). Each holds a full copy of the
-      parameters in host memory.
+    max_snapshots: Most snapshots that may be live (staged, and not yet released by their mailbox) at once; each
+      holds a full copy of the parameters in host memory. The caller's overlap throttle and syncer eviction must keep
+      the live count within this bound: `stage` raises rather than exceed it.
 
   Raises:
-    ValueError: If `max_snapshots < 1`, a leaf of `params` has no NamedSharding, or `host_mesh` does not have the axis
-      names and shape of the learner mesh (so fragments extracted on it would not match the learner's layout).
+    ValueError: If `max_snapshots < 1`, `host_mesh` has a non-CPU device or not the axis names and shape of the learner
+      mesh (so fragments extracted on it would not match the learner's layout), or a leaf of `params` has no
+      NamedSharding.
   """
 
   def __init__(self, transfer: FragmentTransfer, params: ParamsTree, host_mesh: Mesh, max_snapshots: int):
     if max_snapshots < 1:
       raise ValueError(f"max_snapshots must be >= 1, got {max_snapshots}.")
+    # `device_kind`, as `colocated_cpu_devices` uses: `Device.platform` names the client's platform, which for CPU
+    # devices of a single-controller accelerator client (e.g. Pathways) is the accelerator's.
+    accelerators = sorted({d.device_kind for d in host_mesh.devices.flat} - {"cpu"})
+    if accelerators:
+      raise ValueError(f"host_mesh must hold only CPU devices, so snapshots stay out of HBM; found {accelerators}.")
     if host_mesh.shape != transfer.mesh.shape:
       raise ValueError(
           f"host_mesh must have the learner mesh's axis names and shape {dict(transfer.mesh.shape)}, got"
@@ -123,6 +117,7 @@ class HostSnapshotStore:
         raise ValueError(f"Every parameter needs a NamedSharding; {jax.tree_util.keystr(path)} has {leaf.sharding!r}.")
       self._host_shardings.append(NamedSharding(host_mesh, leaf.sharding.spec))
     abstract = [jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=s) for (_, x), s in zip(keyed, self._host_shardings)]
+    self._host_mesh = host_mesh
     self._host_transfer = FragmentTransfer(transfer.manipulator, jax.tree.unflatten(self._treedef, abstract))
     if not self._host_transfer.same_layout_as(transfer):
       raise ValueError("Fragments extracted on host_mesh would not have the learner's transfer layout.")
@@ -130,6 +125,7 @@ class HostSnapshotStore:
     self._lock = threading.Lock()
     # Live snapshots on the host mesh, keyed by their message (compared by identity).
     self._snapshots: dict[DeferredMessage, ParamsTree] = {}
+    self._num_copying = 0  # Slots reserved by `stage` calls whose copy is being dispatched.
 
   @property
   def size(self) -> int:
@@ -141,31 +137,40 @@ class HostSnapshotStore:
     """Copies `params` to the host devices and returns the handle to post for `local_step`.
 
     Call it after the train step that completed `local_step` and before the next train step, which donates (and
-    overwrites in place) the buffers of `params`. The copy is dispatched asynchronously and the learner does not wait
-    for it: the runtime orders the copy's reads of `params` before any later computation that donates them.
+    overwrites in place) the buffers of `params`. The copy is dispatched asynchronously, so `stage` itself returns
+    without waiting; but the runtime orders the copy's reads of `params` before any later computation that donates
+    them, so the next donating train step starts only once the copy has read its inputs and is delayed by the copy.
 
     Raises:
       ValueError: If `params` does not have the tree structure the store was built for.
-      RuntimeError: If `max_snapshots` snapshots are already live. The learner then ran further ahead of the syncer
-        than its overlap bound allows, or evicted messages were not released. Dropping an older snapshot instead would
-        make the syncer fail later, when it pulls from a message still in the mailbox.
+      RuntimeError: If `max_snapshots` snapshots are already live. The caller's overlap throttle then let the learner
+        run too far ahead of the syncer, or evicted messages were not released. Dropping an older snapshot instead
+        would make the syncer fail later, when it pulls from a message still in the mailbox.
     """
     leaves, treedef = jax.tree.flatten(params)
     if treedef != self._treedef:
       raise ValueError(f"params has tree structure {treedef}; this HostSnapshotStore was built for {self._treedef}.")
-    # `may_alias=False` forces a copy: with host devices equal to the learner's (and the same sharding), `device_put`
-    # would otherwise return `params` itself, and the next train step's donation would delete the "snapshot".
-    host_params = jax.tree.unflatten(treedef, jax.device_put(leaves, self._host_shardings, may_alias=False))
-    message = DeferredMessage(local_step, self)
-    with self._lock:
-      if len(self._snapshots) >= self._max_snapshots:
+    with self._lock:  # Reserve the slot first, so a full store does not pay for (and pin) one more full copy.
+      if len(self._snapshots) + self._num_copying >= self._max_snapshots:
         live_steps = sorted(m.local_step for m in self._snapshots)
         raise RuntimeError(
             f"Cannot stage local step {local_step}: max_snapshots={self._max_snapshots} snapshots are already live"
             f" (local steps {live_steps}). The learner ran past its overlap bound, or evicted messages were not"
             " released."
         )
-      self._snapshots[message] = host_params
+      self._num_copying += 1
+    try:
+      # `may_alias=False` forces a copy: with host devices equal to the learner's (and the same sharding), `device_put`
+      # would otherwise return `params` itself, and the next train step's donation would delete the "snapshot".
+      host_leaves = jax.device_put(leaves, self._host_shardings, may_alias=False)
+    except BaseException:
+      with self._lock:
+        self._num_copying -= 1
+      raise
+    message = DeferredMessage(local_step, self)
+    with self._lock:
+      self._num_copying -= 1
+      self._snapshots[message] = jax.tree.unflatten(treedef, host_leaves)
     return message
 
   def materialize(self, message: DeferredMessage, fragment_id: int, target_mesh: Mesh) -> TransferFragment:
@@ -173,20 +178,24 @@ class HostSnapshotStore:
 
     The result is new buffers that do not depend on the snapshot: it stays valid after the snapshot is released (e.g.
     for logging an in-flight update), and donating it does not affect the snapshot. A call that finds the snapshot
-    live completes even if the snapshot is released meanwhile.
+    live completes even if the snapshot is released meanwhile. Works under any `jax.set_mesh` context of the caller.
 
     Raises:
-      RuntimeError: If the snapshot was already released.
+      SnapshotReleasedError: If the snapshot was already released.
       ValueError: If `fragment_id` is out of range.
     """
     with self._lock:
       host_params = self._snapshots.get(message)
     if host_params is None:
-      raise RuntimeError(
+      raise SnapshotReleasedError(
           f"Cannot materialize fragment {fragment_id} of local step {message.local_step}: its snapshot was released"
           " (evicted below the mailbox watermark, superseded, or dropped by a participant reset) before it was pulled."
       )
-    return move_fragment(self._host_transfer.extract(host_params, fragment_id), target_mesh)
+    # The extraction jit runs on the host mesh, and jit rejects a different context mesh (e.g. a learner thread's
+    # `on_mesh()` or the syncer's mesh): enter the host mesh for it alone. The cross-mesh move needs no context.
+    with jax.set_mesh(self._host_mesh):
+      fragment = self._host_transfer.extract(host_params, fragment_id)
+    return move_fragment(fragment, target_mesh)
 
   def release(self, message: DeferredMessage) -> None:
     """Drops a snapshot so its host memory is freed once no `materialize` call still uses it.
@@ -229,18 +238,23 @@ class MaterializedMessage:
     self._fragment: TransferFragment | None = fragment
 
   def materialize(self, fragment_id: int, target_mesh: Mesh) -> TransferFragment:
-    """Copies the fragment onto `target_mesh` (a no-op if it is already there).
+    """Copies the fragment onto `target_mesh`, as new buffers the caller owns (see `FragmentMessage`).
 
     Raises:
       ValueError: If `fragment_id` is not the fragment this message carries.
-      RuntimeError: If the message was already released.
+      SnapshotReleasedError: If the message was already released.
     """
     if fragment_id != self.fragment_id:
       raise ValueError(f"This message carries fragment {self.fragment_id}, not fragment {fragment_id}.")
     fragment = self._fragment  # Read once: `release` may run concurrently on another thread.
     if fragment is None:
-      raise RuntimeError(f"Cannot materialize fragment {fragment_id}: the message was released before it was pulled.")
-    return move_fragment(fragment, target_mesh)
+      raise SnapshotReleasedError(
+          f"Cannot materialize fragment {fragment_id}: the message was released before it was pulled."
+      )
+    # `may_alias=False`: on its own mesh `move_fragment` would hand out the message's buffers, and a caller donating
+    # them (e.g. `concatenate_by_mesh_axis`) would leave this message unable to materialize again.
+    shardings = {key: NamedSharding(target_mesh, value.sharding.spec) for key, value in fragment.items()}
+    return jax.device_put(fragment, shardings, may_alias=False)
 
   def release(self) -> None:
     """Drops this message's reference to the fragment. Idempotent."""
