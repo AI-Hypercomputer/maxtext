@@ -4832,6 +4832,12 @@ class TrainingLoop(BaseModel):
       description="Total number of training steps. -1 defaults to learning_rate_schedule_steps.",
   )
   log_period: int = Field(100, description="Frequency (in steps) to log metrics and flush Tensorboard.")
+  skip_param_norm_logging: bool = Field(
+      False,
+      description=(
+          "Skip per-step full-model learning/param_norm L2 scan in train_step when log_step_diagnostics is False."
+      ),
+  )
   eval_start_step: int = Field(
       0,
       ge=0,

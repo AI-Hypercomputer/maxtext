@@ -820,8 +820,12 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
   # log_step_diagnostics: the updated router biases and this step's bias updates (see step_diagnostics).
   diag_bias_values, diag_bias_updates = [], []
 
+  raw_grad_norm_cached = None
+  grad_norm_cached = None
   if config.gradient_clipping_threshold > 0:
-    grads = maxtext_utils.apply_gradient_clipping(raw_grads, None, config.gradient_clipping_threshold)
+    grads, raw_grad_norm_cached, grad_norm_cached = maxtext_utils.apply_gradient_clipping_with_norm(
+        raw_grads, None, config.gradient_clipping_threshold
+    )
   else:
     grads = raw_grads
   if config.optimizer_memory_host_offload:
@@ -840,7 +844,7 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
     # The skip-step optimizer is a GradientTransformationExtraArgs that reads
     # loss/grad_norm to decide whether to zero the update on a spike. nnx
     # Optimizer.update forwards these kwargs to tx.update.
-    grad_norm = max_utils.l2norm_pytree(grads)
+    grad_norm = grad_norm_cached if grad_norm_cached is not None else max_utils.l2norm_pytree(grads)
     state.apply_gradients(grads, loss=loss, grad_norm=grad_norm, stochastic_rounding_seed=sr_seed)
   else:
     state.apply_gradients(grads, stochastic_rounding_seed=sr_seed)
@@ -963,16 +967,25 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
       scalar_metrics["learning/max_logits"] = global_max_logit
 
   if not config.optimizer_memory_host_offload:
-    scalar_metrics["learning/grad_norm"] = max_utils.l2norm_pytree(grads)
-    scalar_metrics["learning/raw_grad_norm"] = max_utils.l2norm_pytree(raw_grads)
-    model_params = nnx.state(new_state.model, nnx.Param)
-    scalar_metrics["learning/param_norm"] = max_utils.l2norm_pytree(model_params)
+    scalar_metrics["learning/grad_norm"] = (
+        grad_norm_cached if grad_norm_cached is not None else max_utils.l2norm_pytree(grads)
+    )
+    scalar_metrics["learning/raw_grad_norm"] = (
+        raw_grad_norm_cached if raw_grad_norm_cached is not None else max_utils.l2norm_pytree(raw_grads)
+    )
+    if not config.skip_param_norm_logging:
+      model_params = nnx.state(new_state.model, nnx.Param)
+      scalar_metrics["learning/param_norm"] = max_utils.l2norm_pytree(model_params)
 
   if getattr(config, "log_step_diagnostics", False):
     scalar_metrics.update(step_diagnostics(raw_grads, has_moe_overflow, diag_bias_values, diag_bias_updates))
     if "learning/raw_grad_norm" not in scalar_metrics:  # optimizer_memory_host_offload skips the norms above
-      scalar_metrics["learning/raw_grad_norm"] = max_utils.l2norm_pytree(raw_grads)
-      scalar_metrics["learning/grad_norm"] = max_utils.l2norm_pytree(grads)
+      scalar_metrics["learning/raw_grad_norm"] = (
+          raw_grad_norm_cached if raw_grad_norm_cached is not None else max_utils.l2norm_pytree(raw_grads)
+      )
+      scalar_metrics["learning/grad_norm"] = (
+          grad_norm_cached if grad_norm_cached is not None else max_utils.l2norm_pytree(grads)
+      )
       scalar_metrics["learning/param_norm"] = max_utils.l2norm_pytree(nnx.state(new_state.model, nnx.Param))
 
   # Surface skip-step rejections as a TB metric. The skip-step optimizer stores
