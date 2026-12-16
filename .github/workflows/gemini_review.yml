@@ -110,6 +110,8 @@ jobs:
           !.gemini/review_delta.md
           !.gemini/previous_threads.json
           !.gemini/other_findings.json
+          !.gemini/review_memory.md
+          !.gemini/do_not_flag.md
           !.agents/
           .agents/*
           !.agents/review/
@@ -123,7 +125,8 @@ jobs:
 
       - name: 'Decide review mode and gather earlier review state'
         # Writes .gemini/review_mode.json, review_delta.md,
-        # previous_threads.json, and other_findings.json for the prompt.
+        # previous_threads.json, other_findings.json, review_memory.md,
+        # and do_not_flag.md for the prompt.
         # Reads the PR only through the GitHub API; the script comes from the
         # checked-out base for `pull_request_target` runs. If the GitHub API
         # fails, explicit requests fall back to a full review and automatic
