@@ -42,7 +42,7 @@ from maxtext.trainers.diloco.decoupled.minimum_ready_policy import MinimumReadyS
 from maxtext.trainers.diloco.decoupled.timestamps import INITIAL_STEP
 from maxtext.trainers.pre_train.train import main as train_main
 from maxtext.utils import train_utils
-from tests.unit.threaded_diloco_test import _config, _in_thread, _RecordingMailbox, _train_argv
+from tests.unit.threaded_diloco_test import _colocated_syncer, _config, _in_thread, _RecordingMailbox, _train_argv
 
 _MINIMUM_READY = {
     "diloco_policy": "minimum_ready",
@@ -123,7 +123,7 @@ class QuorumSyncerTest(parameterized.TestCase):
     clock = _FakeClock()
     channel = InterThreadChannel(3, clock_fn=clock)
     channel.to_learner = tuple(_RecordingMailbox(mailbox) for mailbox in channel.to_learner)
-    syncer = threaded_diloco.OuterSyncer(config, meshes, channel, threaded_diloco.TransferLayoutCheck())
+    syncer = _colocated_syncer(config, meshes, channel, threaded_diloco.TransferLayoutCheck())
     _watchdog(self, channel)
 
     calls, jitted = [], set()
@@ -210,7 +210,7 @@ class QuorumSyncerTest(parameterized.TestCase):
     )
     channel = InterThreadChannel(2)
     channel.to_learner = tuple(_RecordingMailbox(mailbox) for mailbox in channel.to_learner)
-    syncer = threaded_diloco.OuterSyncer(config, meshes, channel, threaded_diloco.TransferLayoutCheck())
+    syncer = _colocated_syncer(config, meshes, channel, threaded_diloco.TransferLayoutCheck())
     _watchdog(self, channel)
     release, lead, calls, calls_lock = threading.Event(), [], [], threading.Lock()
     real_step = outer_step.weighted_nesterov_outer_step
@@ -283,7 +283,7 @@ class QuorumSyncerTest(parameterized.TestCase):
     channel = InterThreadChannel(2, clock_fn=clock)
     channel.to_learner = tuple(_RecordingMailbox(mailbox) for mailbox in channel.to_learner)
     layout_check = threaded_diloco.TransferLayoutCheck()
-    syncer = threaded_diloco.OuterSyncer(config, meshes, channel, layout_check)
+    syncer = _colocated_syncer(config, meshes, channel, layout_check)
     _watchdog(self, channel)
     seed = (2.0, 3.0)  # Learner 1's initial fragments.
     handshake = _handshake(channel, 1, [self._fragment(meshes[1], v) for v in seed])
@@ -451,7 +451,7 @@ class _QuorumRun:
       self.pulled.append((decision, [{i: _host(fragment) for i, fragment in p.items()} for p in pulled]))
       real_outer_step(syncer, decision, pulled)
       # Still under the fragment's lock: no later outer step of the fragment has run.
-      results = [_host(syncer._outer[(decision.fragment_id, t)]) for t in syncer.targets]  # pylint: disable=protected-access
+      results = [_host(syncer._outer[(decision.fragment_id, t)]) for t in range(len(syncer.target_meshes))]  # pylint: disable=protected-access
       self.outer_results.append((decision, results))
 
     def set_seed(check, learner_idx, transfer):
@@ -631,7 +631,7 @@ class QuorumEndToEndTest(parameterized.TestCase):
     self.assertTrue(all(step >= 0 for step in run.staged_steps))  # No snapshot is staged for a handshake.
     for handshake in run.handshakes:
       with self.assertRaises(SnapshotReleasedError):
-        handshake.materialize(0, run.loops[1].learner.cpu_mesh)
+        handshake.materialize(0, run.loops[1].learner.link.cpu_mesh)
 
   def test_iso_tokens_budget_ends_the_run(self):
     tokens_per_step = 2 * 64  # A learner's share of the global batch (1 sequence per device) * max_target_length.

@@ -1560,11 +1560,21 @@ use_sequential_layers: false
 diloco_bucketize_non_scanned: false
 num_communication_overlapping_steps: 0
 communication_overlapping_alpha: 0.0
-# Threaded (non-SPMD) streaming DiLoCo: one host thread per learner, outer step on colocated CPU devices.
+# Threaded (non-SPMD) streaming DiLoCo: one host thread per learner, outer step on the syncer devices below.
 # A threaded run does not checkpoint or export the outer parameters; eval uses each learner's inner parameters.
 enable_threaded_diloco: false
+# One outer step replica per learner: on each learner's colocated CPUs, or on one dedicated syncer cell per learner.
 threaded_diloco_replicate_outer_step: true
 threaded_diloco_transport_timeout_seconds: 3600.0
+# Threaded DiLoCo outer syncer devices: "colocated_cpu" (the CPUs colocated with the learners), or dedicated "tpu" or
+# "cpu" slices disjoint from the learners, listed in diloco_syncer_slice_indices: one slice shared by all learners
+# (threaded_diloco_replicate_outer_step=false), or one cell per learner (true). diloco_syncer_mesh_shape is each
+# dedicated slice's mesh shape over the learner mesh axes (mesh_axes without 'diloco'); empty uses the learner mesh
+# shape. Dedicated "tpu" slices are slices of the job: num_slices and the device count cover them, and MaxText
+# leaves them out of the learners' mesh and batch.
+diloco_syncer_device_type: "colocated_cpu"
+diloco_syncer_slice_indices: []
+diloco_syncer_mesh_shape: []
 
 
 # You may disable clipping by setting gradient_clipping_threshold to zero.

@@ -15,7 +15,7 @@
 """Threaded (non-SPMD) streaming DiLoCo.
 
 One Python thread per learner drives that learner's slice of the `diloco` mesh axis with the regular MaxText train
-step, and a syncer runs the outer optimizer on the learners' colocated CPU devices. Every `steps_between_syncs`
+step, and a syncer runs the outer optimizer on devices of its own (see below). Every `steps_between_syncs`
 steps each learner hands the syncer its parameters for one fragment; tau (`num_communication_overlapping_steps`)
 steps later, or as soon as it arrives, it applies the synced fragment. Transfers and the outer step run off the
 accelerators' critical path, so the train step only pays for the extract (or host copy) and apply kernels.
@@ -47,8 +47,15 @@ checking their transfer layout against the seed learner's (`TransferLayoutCheck`
 later starts then, and catches up from the newest P updates if it missed more than a sync cycle
 (`policy.startup_learner_timestamp`); like every learner, it runs its learning rate schedule from its own step 0.
 
-With `threaded_diloco_replicate_outer_step`, every learner's CPU devices run the same deterministic outer step, so each
-learner receives its result without a cross-host copy.
+Where the syncer runs (`diloco_syncer_device_type`, see `build_placement`):
+
+* `colocated_cpu`: on the learners' colocated CPU devices. With `threaded_diloco_replicate_outer_step`, every learner's
+  CPU devices run the same deterministic outer step, so each learner receives its result without a cross-host copy;
+  otherwise learner 0's do. A failure of learner 0's slice takes the syncer down.
+* `tpu` or `cpu`: on a dedicated slice, disjoint from every learner (the learners' mesh leaves it out), so a learner's
+  failure cannot take the outer state down. The process-wide default device is then a syncer device, so that no eager
+  work of the syncer depends on learner 0's devices; each learner keeps its own eager work on its devices. The slice
+  runs the outer step for every learner.
 
 A failure in any thread aborts the shared channel, which stops every other thread within about a second; the
 failure that caused the abort is the one re-raised. A run does not checkpoint or export the outer parameters.
@@ -63,13 +70,14 @@ import datetime
 import functools
 import threading
 import traceback
-from typing import Any, Callable, NamedTuple
+from typing import Any, Callable, NamedTuple, Sequence
 
 from flax import nnx
 from flax.linen import partitioning as nn_partitioning
 import jax
 from jax.experimental import colocated_python
 import jax.numpy as jnp
+from jax.sharding import Mesh
 
 from maxtext.common import metric_logger
 from maxtext.common import profiler
@@ -77,6 +85,7 @@ from maxtext.common.goodput import GoodputEvent, RECORD_JOB_END_TIME, maybe_reco
 from maxtext.configs.types import ProfilerType
 from maxtext.trainers.diloco.decoupled import outer_step
 from maxtext.trainers.diloco.decoupled import policy as policy_lib
+from maxtext.trainers.diloco.decoupled import syncer_mesh
 from maxtext.trainers.diloco.decoupled.deferred_message import EndpointMode, HostSnapshotStore, MaterializedMessage
 from maxtext.trainers.diloco.decoupled.deferred_message import SnapshotReleasedError
 from maxtext.trainers.diloco.decoupled.mailbox import Envelope, InterThreadChannel, MailboxAborted
@@ -154,9 +163,96 @@ def make_learner_config(config, learner_idx: int):
   return config.replace(**updates)
 
 
-def outer_step_targets(config) -> list[int]:
-  """Learners whose colocated CPU devices run the outer step."""
-  return list(range(config.num_diloco_replicas)) if config.threaded_diloco_replicate_outer_step else [0]
+class SyncerLink:
+  """Carries one learner's transfer fragments to the syncer, and the syncer's results back to the learner.
+
+  Fragments leave from the learner's colocated CPU devices (`cpu_mesh`), where it stages pushes and pull snapshots;
+  results arrive on its training mesh (`mesh`), with the PartitionSpecs of its transfer layout.
+  """
+
+  def __init__(self, mesh: Mesh, cpu_mesh: Mesh):
+    self.mesh = mesh
+    self.cpu_mesh = cpu_mesh
+
+  def to_syncer(self, fragment: fragment_transfer.TransferFragment, mesh: Mesh) -> fragment_transfer.TransferFragment:
+    """Copies `fragment`, on the learner's CPU devices, onto syncer `mesh` (another mesh: new buffers)."""
+    return fragment_transfer.move_fragment(fragment, mesh)
+
+  def to_learner(self, fragment: fragment_transfer.TransferFragment) -> fragment_transfer.TransferFragment:
+    """Copies a syncer result onto the learner's mesh."""
+    return fragment_transfer.move_fragment(fragment, self.mesh)
+
+
+def _cpu_devices_by_slice() -> dict[int, list[jax.Device]]:
+  """The default backend's CPU devices that have a slice index, by slice: candidates for dedicated CPU syncer slices.
+
+  Unverified on Cloud Pathways: CPU-only slices (`pathways_experimental_cpu_only_mxla`) are not in `jax.devices()`, so
+  they are looked for among all the devices of the default backend, where `colocated_python.colocated_cpu_devices`
+  finds the learners' CPU devices.
+
+  Raises:
+    ValueError: If no CPU device has a slice index.
+  """
+  slices = collections.defaultdict(list)
+  for device in jax.devices()[0].client._get_all_devices():  # pylint: disable=protected-access
+    if device.device_kind == "cpu" and hasattr(device, "slice_index"):
+      slices[device.slice_index].append(device)
+  if not slices:
+    raise ValueError(
+        "The default backend has no CPU devices with a slice index, so diloco_syncer_device_type='cpu' finds no"
+        " CPU-only syncer slice (those need pathways_experimental_cpu_only_mxla, unverified on Cloud Pathways)."
+    )
+  return dict(slices)
+
+
+def build_placement(config) -> tuple[list[SyncerLink], syncer_mesh.SyncerPlacement | None]:
+  """Each learner's `SyncerLink` (its meshes) and the placement of a dedicated syncer (None: colocated).
+
+  A dedicated syncer's slices are left out of the learners' mesh, which `num_slices` and `num_target_devices` then
+  describe (the config excludes dedicated TPU slices from both), and must be disjoint from every learner's devices
+  and colocated CPU devices.
+
+  Raises:
+    ValueError: If a syncer slice is unknown, the syncer shares a device with a learner, or has one cell per learner.
+  """
+  device_type = config.diloco_syncer_device_type
+  devices, slice_devices = jax.devices(), None
+  if device_type != "colocated_cpu":
+    slice_devices = syncer_mesh.tpu_devices_by_slice() if device_type == "tpu" else _cpu_devices_by_slice()
+    unknown = sorted(set(config.diloco_syncer_slice_indices) - set(slice_devices))
+    if unknown:
+      raise ValueError(f"Syncer slices {unknown} are not among the {device_type} slices {sorted(slice_devices)}.")
+    syncer_devices = {d for index in config.diloco_syncer_slice_indices for d in slice_devices[index]}
+    devices = [d for d in devices if d not in syncer_devices]
+  meshes = diloco_sharding.split_mesh_along_axis(maxtext_utils.get_mesh_from_config(config, devices), "diloco")
+  cpu_meshes = [colocated_python.colocated_cpu_devices(mesh) for mesh in meshes]
+  if device_type == "colocated_cpu":
+    return [SyncerLink(mesh, cpu) for mesh, cpu in zip(meshes, cpu_meshes)], None
+  placement = syncer_mesh.build_syncer_placement(  # Checks the syncer against the learners' own devices.
+      meshes,
+      device_type,
+      config.diloco_syncer_slice_indices,
+      config.diloco_syncer_mesh_shape,
+      slice_devices=slice_devices,
+  )
+  learner_cpus = {d for mesh in cpu_meshes for d in mesh.devices.flat}
+  shared = [d for cell in placement.per_learner_syncer_meshes for d in cell.devices.flat if d in learner_cpus]
+  if shared:
+    raise ValueError(f"Dedicated syncer devices {shared} are colocated CPU devices of learners; they must be disjoint.")
+  if placement.is_stacked:
+    raise ValueError("One syncer cell per learner is not supported yet; list one slice in diloco_syncer_slice_indices.")
+  return [SyncerLink(mesh, cpu_mesh) for mesh, cpu_mesh in zip(meshes, cpu_meshes)], placement
+
+
+@contextlib.contextmanager
+def _process_default_device(device: jax.Device):
+  """Sets the process-wide (not thread-local) default device for the duration; threads may still set their own."""
+  previous = jax.config.jax_default_device
+  jax.config.update("jax_default_device", device)
+  try:
+    yield
+  finally:
+    jax.config.update("jax_default_device", previous)
 
 
 class Policy(NamedTuple):
@@ -299,12 +395,16 @@ class TransferLayoutCheck:
 
 
 class OuterSyncer:
-  """Runs the outer steps its policy decides: the Nesterov outer step on colocated CPU devices.
+  """Runs the outer steps its policy decides: the Nesterov outer step on its target meshes.
+
+  Every target mesh holds a copy of the outer state and runs its own outer step: the learners' colocated CPU meshes
+  (every learner's with `threaded_diloco_replicate_outer_step`, else learner 0's), or the mesh of a dedicated syncer
+  slice.
 
   It first seeds the outer state of every target from the startup handshake of the learner the policy picks, and takes
   that learner's merge plans. The policy then decides each outer step from the learners' messages. The syncer
-  pulls the participants' fragments onto every target's CPU mesh, releases their envelopes and hands the outer step to
-  a worker, which updates the fragment's outer state on every target and sends every learner its result. Outer steps
+  pulls the participants' fragments onto every target, releases their envelopes and hands the outer step to a worker,
+  which updates the fragment's outer state on every target and sends every learner its result. Outer steps
   of one fragment run in order while those of different fragments may overlap, and each learner receives the results
   in outer-step order, as its policy reads them.
   """
@@ -312,27 +412,34 @@ class OuterSyncer:
   def __init__(
       self,
       config,
-      cpu_meshes: list[jax.sharding.Mesh],
+      links: Sequence[SyncerLink],
+      placement: syncer_mesh.SyncerPlacement | None,
       channel: InterThreadChannel,
       layout_check: TransferLayoutCheck,
   ):
     self.config = config
-    self.cpu_meshes = cpu_meshes
+    self.links = links
     self.channel = channel
     self.layout_check = layout_check  # Learners start once it holds the seed learner's transfer.
-    self.num_learners = len(cpu_meshes)
-    self.targets = outer_step_targets(config)
+    self.num_learners = len(links)
+    # Per target, the learners it delivers to.
+    if placement is None and config.threaded_diloco_replicate_outer_step:
+      self.target_meshes, self._receivers = [link.cpu_mesh for link in links], [[i] for i in range(len(links))]
+    elif placement is None:
+      self.target_meshes, self._receivers = [links[0].cpu_mesh], [list(range(len(links)))]
+    else:
+      self.target_meshes, self._receivers = [placement.per_learner_syncer_meshes[0]], [list(range(len(links)))]
     policy = select_policy(config)
     self.lockstep = policy.lockstep
     self.num_fragments = policy.cfg.num_fragments
     self.policy = policy.syncer(channel)
     self.timeout_seconds = wait_timeout(config)
-    self._outer = {}  # (fragment_idx, target) -> TransferFragment on cpu_meshes[target].
+    self._outer = {}  # (fragment_idx, target) -> TransferFragment on target_meshes[target].
     self._trace = {}
     self._merge_plans: tuple[outer_step.MergePlan, ...] = ()  # Per fragment, from the handshake.
     # fragment_idx -> (decision, per-target learner fragments) of the outer steps waiting for that fragment's lock.
     self._ready = collections.defaultdict(collections.deque)
-    self._undelivered = [{} for _ in cpu_meshes]  # learner -> {syncer_step: envelope} waiting for an earlier result.
+    self._undelivered = [{} for _ in links]  # learner -> {syncer_step: envelope} waiting for an earlier result.
     self._next_delivery = [0] * self.num_learners
     self._lock = threading.Lock()
     self._delivered = threading.Condition(self._lock)  # Notified whenever `_next_delivery` advances.
@@ -412,9 +519,9 @@ class OuterSyncer:
     handshake: Handshake = decision.handshakes[seed].payload
     self._merge_plans = handshake.merge_plans
     for fragment_idx in range(self.num_fragments):
-      local = handshake.materialize(fragment_idx, self.cpu_meshes[seed])
-      for target in self.targets:
-        outer = local if target == seed else fragment_transfer.move_fragment(local, self.cpu_meshes[target])
+      local = handshake.materialize(fragment_idx, self.links[seed].cpu_mesh)
+      for target, mesh in enumerate(self.target_meshes):
+        outer = self._onto(seed, local, mesh)
         self._outer[(fragment_idx, target)] = outer
         self._trace[(fragment_idx, target)] = _zeros_like(outer)
     # The seed learner's first train step, which starts once the seed is published, donates the parameters just read.
@@ -427,20 +534,23 @@ class OuterSyncer:
     """Per target, the participants' fragments of `decision` on its mesh, by learner (in lockstep, every learner).
 
     Each fragment is materialized once, on its learner's CPU devices (a pull extracts it from the staged snapshot
-    there), and copied to the other targets. Not owned: on its learner's own target it may be the learner's buffer, so
-    nothing here may donate it (the outer step donates only its momentum trace); the copies are new buffers.
+    there), and copied to the other targets. Not owned: on its learner's own colocated target it may be the learner's
+    buffer, so nothing here may donate it (the outer step donates only its momentum trace); the copies are new buffers.
     """
     local = {
-        learner: envelope.payload.materialize(decision.fragment_id, self.cpu_meshes[learner], owned=False)
+        learner: envelope.payload.materialize(decision.fragment_id, self.links[learner].cpu_mesh, owned=False)
         for learner, envelope in decision.participating_envelopes.items()
     }
     return [
-        {
-            learner: fragment if learner == target else fragment_transfer.move_fragment(fragment, self.cpu_meshes[target])
-            for learner, fragment in local.items()
-        }
-        for target in self.targets
+        {learner: self._onto(learner, fragment, mesh) for learner, fragment in local.items()}
+        for mesh in self.target_meshes
     ]
+
+  def _onto(
+      self, learner: int, fragment: fragment_transfer.TransferFragment, mesh: Mesh
+  ) -> fragment_transfer.TransferFragment:
+    """`fragment`, on learner `learner`'s CPU devices, on syncer `mesh`: itself if it already is there, else a copy."""
+    return fragment if mesh == self.links[learner].cpu_mesh else self.links[learner].to_syncer(fragment, mesh)
 
   def _drain(self, fragment_idx: int) -> None:
     """Runs fragment `fragment_idx`'s oldest pending outer step; its lock keeps the fragment's outer steps in order."""
@@ -457,32 +567,33 @@ class OuterSyncer:
       self, decision: policy_lib.QuorumDecision, pulled: list[dict[int, fragment_transfer.TransferFragment]]
   ) -> None:
     """Updates the decision's fragment on every target and sends the result to the learners."""
-    fragment_idx = decision.fragment_id
-    lr, momentum = self.config.diloco_outer_lr, self.config.diloco_outer_momentum
-    for target, fragments in zip(self.targets, pulled):
-      key = (fragment_idx, target)
-      outer, trace = self._outer[key], self._trace[key]
-      if self.lockstep:  # Kept apart: the weighted step's mean differs in the last bit for K not a power of two.
-        learner_fragments = [fragments[i] for i in range(self.num_learners)]
-        self._outer[key], self._trace[key] = fragment_transfer.nesterov_outer_step(
-            outer, trace, learner_fragments, learning_rate=lr, momentum=momentum
-        )
-      else:
-        # Arity K whatever the quorum: a missing learner's slot has weight 0 and holds the target's outer fragment
-        # (any value on the right devices would do), so changing quorums reuse one executable.
-        slots = [fragments[i] if i in fragments else outer for i in range(self.num_learners)]
-        self._outer[key], self._trace[key] = outer_step.weighted_nesterov_outer_step(
-            outer,
-            trace,
-            slots,
-            decision.weights,
-            learning_rate=lr,
-            momentum=momentum,
-            plan=self._merge_plans[fragment_idx],
-        )
-      receivers = [target] if self.config.threaded_diloco_replicate_outer_step else range(self.num_learners)
-      for learner in receivers:  # A plain fragment, not a mailbox `Releasable`: several mailboxes may hold it.
+    for target, fragments in enumerate(pulled):
+      key = (decision.fragment_id, target)
+      self._outer[key], self._trace[key] = self._tuple_step(decision, self._outer[key], self._trace[key], fragments)
+      for learner in self._receivers[
+          target
+      ]:  # A plain fragment, not a mailbox `Releasable`: several mailboxes may hold it.
         self._deliver(learner, decision.envelope_for(learner, self._outer[key]))
+
+  def _tuple_step(
+      self,
+      decision: policy_lib.QuorumDecision,
+      outer: fragment_transfer.TransferFragment,
+      trace: fragment_transfer.TransferFragment,
+      fragments: dict[int, fragment_transfer.TransferFragment],
+  ) -> tuple[fragment_transfer.TransferFragment, fragment_transfer.TransferFragment]:
+    """The outer step of one target, whose mesh holds every learner fragment."""
+    lr, momentum = self.config.diloco_outer_lr, self.config.diloco_outer_momentum
+    if self.lockstep:  # Kept apart: the weighted step's mean differs in the last bit for K not a power of two.
+      learner_fragments = [fragments[i] for i in range(self.num_learners)]
+      return fragment_transfer.nesterov_outer_step(outer, trace, learner_fragments, learning_rate=lr, momentum=momentum)
+    # Arity K whatever the quorum: a missing learner's slot has weight 0 and holds the target's outer fragment (any value
+    # on the right devices would do), so changing quorums reuse one executable.
+    slots = [fragments[i] if i in fragments else outer for i in range(self.num_learners)]
+    plan = self._merge_plans[decision.fragment_id]
+    return outer_step.weighted_nesterov_outer_step(
+        outer, trace, slots, decision.weights, learning_rate=lr, momentum=momentum, plan=plan
+    )
 
   def _deliver(self, learner_idx: int, envelope: Envelope) -> None:
     """Puts `envelope` in the learner's mailbox once every earlier outer step's result is there.
@@ -506,8 +617,7 @@ class Learner:
       self,
       learner_idx: int,
       config,
-      mesh: jax.sharding.Mesh,
-      cpu_mesh: jax.sharding.Mesh,
+      link: SyncerLink,
       channel: InterThreadChannel,
       recorder: Any,
       train_step: Callable[..., Any],
@@ -517,8 +627,8 @@ class Learner:
   ):
     self.learner_idx = learner_idx
     self.config = make_learner_config(config, learner_idx)
-    self.mesh = mesh
-    self.cpu_mesh = cpu_mesh
+    self.link = link  # The learner's meshes, and how its fragments reach the syncer.
+    self.mesh = link.mesh
     self.channel = channel
     policy = select_policy(config)
     self.policy_config = policy.cfg
@@ -545,7 +655,9 @@ class Learner:
   def run(self) -> None:
     """Initializes the learner, then trains until the syncer completes its budget; any failure aborts the channel."""
     try:
-      self._run()
+      # Thread-local: this learner's eager work stays on its own devices, whatever the process-wide default device.
+      with jax.default_device(self.mesh.devices.flat[0]):
+        self._run()
     except BaseException as e:
       _abort(self.channel, e)
       raise
@@ -585,7 +697,7 @@ class Learner:
       snapshots = None
       if self.endpoint_mode is EndpointMode.PULL:
         max_snapshots = self.policy_config.max_live_learner_messages
-        snapshots = HostSnapshotStore(transfer, params, self.cpu_mesh, max_snapshots)
+        snapshots = HostSnapshotStore(transfer, params, self.link.cpu_mesh, max_snapshots)
       start_ts = self._handshake(params, manipulator, transfer)
       logger = metric_logger.MetricLogger(config=config, learning_rate_schedule=lr_schedule)
       logger.write_setup_info_to_tensorboard(params)
@@ -644,13 +756,19 @@ class _UpdatePrefetcher:
   mailbox evicted it after the learner policy handed it out but before this thread read it.
   """
 
-  def __init__(self, channel: InterThreadChannel, learner_idx: int, mesh: jax.sharding.Mesh, capacity: int):
+  def __init__(
+      self,
+      channel: InterThreadChannel,
+      learner_idx: int,
+      move: Callable[[fragment_transfer.TransferFragment], fragment_transfer.TransferFragment],
+      capacity: int,
+  ):
     self._channel = channel
     self._mailbox = channel.to_learner[learner_idx]
-    self._mesh = mesh
+    self._move = move  # Copies an update onto the learner's devices.
     self._capacity = capacity
     self._cv = threading.Condition()
-    self._held: dict[int, fragment_transfer.TransferFragment] = {}  # Outer step -> its result on `mesh`.
+    self._held: dict[int, fragment_transfer.TransferFragment] = {}  # Outer step -> its result, moved.
     self._last_read = INITIAL_STEP  # The newest outer step read from the mailbox; only this thread writes it.
     self._stop = threading.Event()
 
@@ -673,7 +791,7 @@ class _UpdatePrefetcher:
         pending = self._mailbox.peek_all_since(self._last_read)
         if not pending:  # Evicted since the wait.
           continue
-        fragment = fragment_transfer.move_fragment(pending[0].payload, self._mesh)
+        fragment = self._move(pending[0].payload)
         with self._cv:
           self._held[pending[0].order_key] = fragment
           self._last_read = pending[0].order_key
@@ -702,7 +820,7 @@ class _UpdatePrefetcher:
         self._cv.wait(_POLL_SECONDS)
       fragment = self._held.pop(key, None)
     if fragment is None:  # Read past by the prefetch thread: evicted after the policy handed it out.
-      fragment = fragment_transfer.move_fragment(envelope.payload, self._mesh)
+      fragment = self._move(envelope.payload)
     return fragment
 
 
@@ -737,7 +855,7 @@ class _TrainLoop:
     self.start_ts = start_ts  # The learner's timestamp before its first step.
     # Holds up to tau syncer updates, already on the learner's devices, until they are applied.
     capacity = max(1, learner.policy_config.overlap_steps)
-    self.prefetcher = _UpdatePrefetcher(learner.channel, learner.learner_idx, learner.mesh, capacity)
+    self.prefetcher = _UpdatePrefetcher(learner.channel, learner.learner_idx, learner.link.to_learner, capacity)
     self.log_futures = collections.deque()
     # is_training -> (completion time, step) of the last logged step; only touched on the logging thread.
     self._last_completion: dict[bool, tuple[datetime.datetime, int]] = {}
@@ -814,7 +932,7 @@ class _TrainLoop:
     learner = self.learner
     if self.snapshots is None:
       f = policy_lib.fragment_for_syncer_step(self.num_sent, learner.policy_config.num_fragments)
-      fragment = fragment_transfer.move_fragment(self.transfer.extract(self._params(), f), learner.cpu_mesh)
+      fragment = fragment_transfer.move_fragment(self.transfer.extract(self._params(), f), learner.link.cpu_mesh)
       payload = MaterializedMessage(f, fragment)
     else:
       payload = self.snapshots.stage(self.ts.vector_ts.learner_step(learner.learner_idx), self._params())
@@ -911,25 +1029,34 @@ def run_threaded_diloco(config, recorder: Any, train_step: Callable[..., Any], e
   """
   if jax.process_count() != 1:
     raise ValueError(f"Threaded DiLoCo needs a single controller (e.g. Pathways), got {jax.process_count()} processes.")
-  tpu_meshes = diloco_sharding.split_mesh_along_axis(maxtext_utils.get_mesh_from_config(config), "diloco")
-  cpu_meshes = [colocated_python.colocated_cpu_devices(mesh) for mesh in tpu_meshes]
+  links, placement = build_placement(config)
   # Learner -> syncer payloads: a `Handshake`, then a `MaterializedMessage` (push) or a staged `DeferredMessage` (pull)
   # per send. Syncer -> learner payloads: outer fragments.
-  channel = InterThreadChannel(len(tpu_meshes))
+  channel = InterThreadChannel(len(links))
   layout_check = TransferLayoutCheck()
-  syncer = OuterSyncer(config, cpu_meshes, channel, layout_check)
+  syncer = OuterSyncer(config, links, placement, channel, layout_check)
   init_lock = threading.Lock()
   # Built before any thread starts, so that an invalid learner config fails without starting the others.
   learners = [
-      Learner(i, config, mesh, cpu_meshes[i], channel, recorder, train_step, eval_step, init_lock, layout_check)
-      for i, mesh in enumerate(tpu_meshes)
+      Learner(i, config, link, channel, recorder, train_step, eval_step, init_lock, layout_check)
+      for i, link in enumerate(links)
   ]
-  max_logging.log(f"Threaded DiLoCo: {len(tpu_meshes)} learners, outer step on learners {syncer.targets}.")
+  max_logging.log(
+      f"Threaded DiLoCo: {len(links)} learners; outer step on {config.diloco_syncer_device_type} meshes"
+      f" {[dict(mesh.shape) for mesh in syncer.target_meshes]}."
+  )
+  # A dedicated syncer outlives the learners' slices, so the process-wide default device (of eager work that has no
+  # device of its own) is one of its devices rather than learner 0's, `jax.devices()[0]`.
+  default_device = (
+      contextlib.nullcontext()
+      if placement is None
+      else _process_default_device(placement.per_learner_syncer_meshes[0].devices.flat[0])
+  )
 
   errors: list[tuple[str, BaseException]] = []
   train_utils.maybe_apply_dcn_throttling(config)
   try:
-    with concurrent.futures.ThreadPoolExecutor(len(tpu_meshes), thread_name_prefix="diloco_learner") as pool:
+    with default_device, concurrent.futures.ThreadPoolExecutor(len(links), thread_name_prefix="diloco_learner") as pool:
       try:
         futures = [pool.submit(learner.run) for learner in learners]
         try:

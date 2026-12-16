@@ -164,10 +164,11 @@ class ScheduleAndConfigTest(parameterized.TestCase):
     config = _config(threaded_diloco_transport_timeout_seconds=seconds)
     self.assertEqual(threaded_diloco.wait_timeout(config), expected)
 
-  @parameterized.parameters(True, False)
-  def test_outer_step_targets(self, replicate):
-    config = _config(threaded_diloco_replicate_outer_step=replicate)
-    self.assertEqual(threaded_diloco.outer_step_targets(config), [0, 1] if replicate else [0])
+  def test_colocated_syncer_runs_on_the_learners_cpus_and_leaves_them_every_device(self):
+    _skip_unless_two_devices(self)
+    links, placement = threaded_diloco.build_placement(_config())
+    self.assertIsNone(placement)
+    self.assertCountEqual([d for link in links for d in link.mesh.devices.flat], jax.devices())
 
   def test_learner_config(self):
     _skip_unless_two_devices(self)
@@ -308,6 +309,12 @@ def _assert_released(test, handshakes, mesh):
       handshake.materialize(0, mesh)
 
 
+def _colocated_syncer(config, meshes, channel, layout_check):
+  """The colocated syncer of learners on `meshes`, which on CPU are also their colocated CPU meshes."""
+  links = [threaded_diloco.SyncerLink(mesh, mesh) for mesh in meshes]
+  return threaded_diloco.OuterSyncer(config, links, None, channel, layout_check)
+
+
 def _in_thread(fn, channel):
   """Starts `fn` on a thread that aborts `channel` if `fn` fails; returns the thread."""
 
@@ -338,7 +345,7 @@ class OuterSyncerTest(parameterized.TestCase):
   def _syncer(self, **overrides):
     config = _config(**{"threaded_diloco_transport_timeout_seconds": 30, **overrides})  # Bounds the syncer's waits.
     channel = _recording_channel(2)
-    syncer = threaded_diloco.OuterSyncer(config, self.meshes, channel, threaded_diloco.TransferLayoutCheck())
+    syncer = _colocated_syncer(config, self.meshes, channel, threaded_diloco.TransferLayoutCheck())
     return config, channel, syncer, _Learners(channel, config)
 
   def _handshakes(self, learners, values=(1.0, 1.0)):
@@ -401,7 +408,7 @@ class OuterSyncerTest(parameterized.TestCase):
       self.assertEqual(trace_fragment["w"].sharding, NamedSharding(self.meshes[target], P("fsdp")))
     self._assert_results(config, channel, values)
     self.assertEqual(syncer.layout_check._seed, (0, learners.handshakes[0].transfer))  # pylint: disable=protected-access
-    self.assertLen(inputs, 2 * len(syncer.targets))
+    self.assertLen(inputs, 2 * len(syncer.target_meshes))
     for mesh, learner_fragments in inputs:  # A fragment already on the target's mesh is used without a copy.
       for learner, fragment in enumerate(learner_fragments):
         self.assertEqual(any(fragment["w"] is f["w"] for f in sent), self.meshes[learner] == mesh)
@@ -689,8 +696,9 @@ class TrainLoopTest(parameterized.TestCase):
   ):
     """The train loop of the only learner of a streaming policy, with a fake train step, transfer and copies.
 
-    Without `policy_config`, no sync falls within the run; without `start_ts`, the learner starts acknowledged. `events` records in order: ("write", step) per logged step,
-    ("eval", None) per eval and ("apply", step, fragment, fragment_id) per update applied after learner step `step`.
+    Without `policy_config`, no sync falls within the run; without `start_ts`, the learner starts acknowledged.
+    `events` records in order: ("write", step) per logged step, ("eval", None) per eval and
+    ("apply", step, fragment, fragment_id) per update applied after learner step `step`.
     """
     cfg = policy_config or StreamingConfig(1, 3, steps_between_syncs=steps + 1, overlap_steps=0, num_inner_steps=steps)
     channel = InterThreadChannel(1)
@@ -704,7 +712,7 @@ class TrainLoopTest(parameterized.TestCase):
         recorder=None,
         on_mesh=contextlib.nullcontext,
         mesh=None,
-        cpu_mesh=None,
+        link=types.SimpleNamespace(cpu_mesh=None),
     )
     config = types.SimpleNamespace(steps=steps, eval_interval=eval_interval, eval_start_step=eval_start_step)
     loop = _bare_train_loop(
@@ -714,7 +722,7 @@ class TrainLoopTest(parameterized.TestCase):
         rampup_manager=None,
         state=types.SimpleNamespace(model=None),
         snapshots=None,
-        prefetcher=threaded_diloco._UpdatePrefetcher(channel, 0, None, max(1, cfg.overlap_steps)),
+        prefetcher=threaded_diloco._UpdatePrefetcher(channel, 0, lambda x: x, max(1, cfg.overlap_steps)),
         start_ts=start_ts or policy_lib.startup_learner_timestamp(1, 0, cfg.num_fragments),
     )
     loop.p_train_step = mock.Mock(side_effect=lambda state, batch: (state, {"step": "metrics"}))
@@ -901,7 +909,10 @@ class UpdatePrefetcherTest(unittest.TestCase):
     return next(e for e in self.mailbox.peek_all_since(INITIAL_STEP - 1) if e.order_key == syncer_step)
 
   def _start(self, capacity):
-    prefetcher = threaded_diloco._UpdatePrefetcher(self.channel, 0, None, capacity)  # pylint: disable=protected-access
+    def move(payload):  # `move_fragment` is patched by the test.
+      return threaded_diloco.fragment_transfer.move_fragment(payload, None)
+
+    prefetcher = threaded_diloco._UpdatePrefetcher(self.channel, 0, move, capacity)  # pylint: disable=protected-access
     pool = concurrent.futures.ThreadPoolExecutor(1)
     future = pool.submit(prefetcher.run)
     self.addCleanup(pool.shutdown)
@@ -1229,14 +1240,114 @@ def _host_leaves(tree):
   return [(jax.tree_util.keystr(path), np.asarray(jax.device_get(leaf))) for path, leaf in leaves]
 
 
+def _run_with_replaced_update(output_dir, extra, learner_1_offset=0.0):
+  """Trains with the oracle's parameter update; returns per-learner initial/final params, fragment layouts and configs.
+
+  `learner_1_offset` is added to learner 1's parameters before anything reads them, so that the learners start
+  from different points.
+  """
+  initial, final, layouts, configs = {}, {}, {}, {}
+  real_jit = train_utils.jit_train_and_eval_step
+
+  def jit_train_and_eval_step(config, graphdef, mesh, state, *args, **kwargs):
+    p_train, p_eval = real_jit(config, graphdef, mesh, state, *args, **kwargs)
+    idx = config.data_replica_index
+    configs[idx] = config
+    shift = _shift(idx)
+    update = {}
+    if idx == 1 and learner_1_offset:
+      params = nnx.state(state.model, nnx.Param)
+      offset = jax.jit(lambda p: jax.tree.map(lambda x: x + learner_1_offset, p), out_shardings=_shardings(params))
+      nnx.update(state.model, offset(params))  # The learner's own `state`: seen by the outer seed and training.
+
+    def train(state, batch):
+      params = nnx.state(state.model, nnx.Param)
+      if not update:  # First step: the params after any re-layout, before any update.
+        initial[idx] = _host_leaves(params)
+        layouts[idx] = (threaded_diloco.FragmentedTreeManipulator.create(params, config), jax.tree.structure(params))
+        update["fn"] = jax.jit(functools.partial(_decay_and_shift, shift=shift), out_shardings=_shardings(params))
+      new_params = jax.block_until_ready(update["fn"](params))
+      state, metrics = p_train(state, batch)
+      nnx.update(state.model, new_params)
+      return state, metrics
+
+    return train, p_eval
+
+  original_train = threaded_diloco._TrainLoop._train  # pylint: disable=protected-access
+
+  def train_loop(loop, prof, prefetch_future):
+    original_train(loop, prof, prefetch_future)
+    final[loop.learner.learner_idx] = _host_leaves(loop._params())  # pylint: disable=protected-access
+
+  with mock.patch.object(threaded_diloco.train_utils, "jit_train_and_eval_step", jit_train_and_eval_step):
+    with mock.patch.object(threaded_diloco._TrainLoop, "_train", train_loop):  # pylint: disable=protected-access
+      train_main(_train_argv(output_dir, "threaded_diloco_transport_timeout_seconds=60", *extra))
+  return initial, final, layouts, configs
+
+
+def _assert_matches_streaming_reference(
+    test, run, *, steps, num_fragments, steps_between_syncs, tau, alpha, learner_1_offset=0.0
+):
+  """Checks a run of `_run_with_replaced_update` against a host reference of streaming DiLoCo.
+
+  The reference follows the SPMD streaming schedule (diloco.py `build_streaming_diloco_train_step`), with each
+  fragment's parameter elements taken from `FragmentedTreeManipulator.get_flat_fragment`.
+  """
+  initial, final, layouts, configs = run
+  period = num_fragments * steps_between_syncs
+  test.assertEqual(sorted(final), [0, 1])
+  keys = [k for k, _ in initial[0]]
+  for (key, value0), (_, value1) in zip(initial[0], initial[1]):
+    np.testing.assert_allclose(value1, value0 + learner_1_offset, rtol=1e-6, atol=1e-6, err_msg=f"start of {key}")
+
+  # Element ids of each fragment, as indices into the flattened parameter vector.
+  manipulator, treedef = layouts[0]
+  sizes = [v.size for _, v in initial[0]]
+  offsets = np.cumsum([0] + sizes[:-1])
+  ids = [np.arange(o, o + v.size, dtype=np.int32).reshape(v.shape) for o, (_, v) in zip(offsets, initial[0])]
+  id_tree = jax.tree.unflatten(treedef, ids)
+  fragment_ids = {}
+  for f in range(num_fragments):
+    flat = manipulator.get_flat_fragment(id_tree, f)
+    fragment_ids[f] = np.concatenate([np.asarray(v).reshape(-1) for v in flat.values()])
+  covered = np.sort(np.concatenate(list(fragment_ids.values())))
+  np.testing.assert_array_equal(covered, np.arange(sum(sizes)), err_msg="The fragments must partition the params.")
+
+  lr, momentum = np.float32(configs[0].diloco_outer_lr), np.float32(configs[0].diloco_outer_momentum)
+  theta = {i: np.concatenate([v.reshape(-1).astype(np.float32) for _, v in initial[i]]) for i in range(2)}
+  outer = {f: theta[0][i].copy() for f, i in fragment_ids.items()}
+  trace = {f: np.zeros_like(o) for f, o in outer.items()}
+  synced, applies = {}, 0
+  for completed in range(1, steps + 1):
+    for i in range(2):
+      theta[i] = theta[i] * np.float32(_DECAY) + np.float32(_shift(i))
+    if completed % steps_between_syncs == 0:
+      f = (completed % period) // steps_between_syncs
+      mean = (theta[0][fragment_ids[f]] + theta[1][fragment_ids[f]]) / np.float32(2)
+      pseudo_grad = outer[f] - mean
+      trace[f] = momentum * trace[f] + pseudo_grad
+      outer[f] = outer[f] - lr * (pseudo_grad + momentum * trace[f])
+      synced[completed] = (f, outer[f].copy())
+    if completed - tau > 0 and (completed - tau) % steps_between_syncs == 0:
+      f, value = synced[completed - tau]
+      for i in range(2):
+        current = theta[i][fragment_ids[f]]
+        theta[i][fragment_ids[f]] = np.float32(alpha) * current + np.float32(1 - alpha) * value
+      applies += 1
+  test.assertGreaterEqual(applies, 3)
+
+  for i in range(2):
+    test.assertEqual([k for k, _ in final[i]], keys)
+    got = np.concatenate([v.reshape(-1).astype(np.float32) for _, v in final[i]])
+    np.testing.assert_allclose(got, theta[i], rtol=1e-5, atol=1e-5, err_msg=f"learner {i}")
+
+
 class OracleTest(parameterized.TestCase):
   """Checks what threaded DiLoCo computes against a host-side reference of streaming DiLoCo.
 
   The real train step runs, but its parameter update is replaced by `params * _DECAY + _shift(learner)`, which is
   distinct per learner and easy to reproduce on the host. Everything else (when fragments are extracted, the outer
   state's seed, the outer step, routing, when and how synced fragments are applied) is the threaded trainer's own.
-  The reference follows the SPMD streaming schedule (diloco.py `build_streaming_diloco_train_step`), with each
-  fragment's parameter elements taken from `FragmentedTreeManipulator.get_flat_fragment`.
   """
 
   def setUp(self):
@@ -1245,50 +1356,6 @@ class OracleTest(parameterized.TestCase):
       self.skipTest("Needs 4 devices (e.g. XLA_FLAGS=--xla_force_host_platform_device_count=4).")
     self.output_dir = tempfile.mkdtemp()
     self.addCleanup(shutil.rmtree, self.output_dir, ignore_errors=True)
-
-  def _run(self, extra, learner_1_offset=0.0):
-    """Trains with the replaced parameter update; returns per-learner initial/final params and fragment layouts.
-
-    `learner_1_offset` is added to learner 1's parameters before anything reads them, so that the learners start
-    from different points.
-    """
-    initial, final, layouts, configs = {}, {}, {}, {}
-    real_jit = train_utils.jit_train_and_eval_step
-
-    def jit_train_and_eval_step(config, graphdef, mesh, state, *args, **kwargs):
-      p_train, p_eval = real_jit(config, graphdef, mesh, state, *args, **kwargs)
-      idx = config.data_replica_index
-      configs[idx] = config
-      shift = _shift(idx)
-      update = {}
-      if idx == 1 and learner_1_offset:
-        params = nnx.state(state.model, nnx.Param)
-        offset = jax.jit(lambda p: jax.tree.map(lambda x: x + learner_1_offset, p), out_shardings=_shardings(params))
-        nnx.update(state.model, offset(params))  # The learner's own `state`: seen by the outer seed and training.
-
-      def train(state, batch):
-        params = nnx.state(state.model, nnx.Param)
-        if not update:  # First step: the params after any re-layout, before any update.
-          initial[idx] = _host_leaves(params)
-          layouts[idx] = (threaded_diloco.FragmentedTreeManipulator.create(params, config), jax.tree.structure(params))
-          update["fn"] = jax.jit(functools.partial(_decay_and_shift, shift=shift), out_shardings=_shardings(params))
-        new_params = jax.block_until_ready(update["fn"](params))
-        state, metrics = p_train(state, batch)
-        nnx.update(state.model, new_params)
-        return state, metrics
-
-      return train, p_eval
-
-    original_train = threaded_diloco._TrainLoop._train  # pylint: disable=protected-access
-
-    def train_loop(loop, prof, prefetch_future):
-      original_train(loop, prof, prefetch_future)
-      final[loop.learner.learner_idx] = _host_leaves(loop._params())  # pylint: disable=protected-access
-
-    with mock.patch.object(threaded_diloco.train_utils, "jit_train_and_eval_step", jit_train_and_eval_step):
-      with mock.patch.object(threaded_diloco._TrainLoop, "_train", train_loop):  # pylint: disable=protected-access
-        train_main(_train_argv(self.output_dir, "threaded_diloco_transport_timeout_seconds=60", *extra))
-    return initial, final, layouts, configs
 
   @parameterized.named_parameters(
       ("overlap_1_replicated_outer_step", 1, 0.0, True, False, (), 0.0),
@@ -1308,12 +1375,12 @@ class OracleTest(parameterized.TestCase):
   )
   def test_matches_host_reference(self, tau, alpha, replicate, bucketize, extra, learner_1_offset):
     steps, num_fragments, steps_between_syncs = 8, 3, 2  # Period 6: fragment 1 syncs at steps 2 and 8.
-    period = num_fragments * steps_between_syncs
-    initial, final, layouts, configs = self._run(
+    run = _run_with_replaced_update(
+        self.output_dir,
         (
             f"steps={steps}",
             f"num_diloco_fragments={num_fragments}",
-            f"diloco_sync_period={period}",
+            f"diloco_sync_period={num_fragments * steps_between_syncs}",
             f"num_communication_overlapping_steps={tau}",
             f"communication_overlapping_alpha={alpha}",
             f"threaded_diloco_replicate_outer_step={str(replicate).lower()}",
@@ -1322,51 +1389,16 @@ class OracleTest(parameterized.TestCase):
         ),
         learner_1_offset=learner_1_offset,
     )
-    self.assertEqual(sorted(final), [0, 1])
-    keys = [k for k, _ in initial[0]]
-    for (key, value0), (_, value1) in zip(initial[0], initial[1]):
-      np.testing.assert_allclose(value1, value0 + learner_1_offset, rtol=1e-6, atol=1e-6, err_msg=f"start of {key}")
-
-    # Element ids of each fragment, as indices into the flattened parameter vector.
-    manipulator, treedef = layouts[0]
-    sizes = [v.size for _, v in initial[0]]
-    offsets = np.cumsum([0] + sizes[:-1])
-    ids = [np.arange(o, o + v.size, dtype=np.int32).reshape(v.shape) for o, (_, v) in zip(offsets, initial[0])]
-    id_tree = jax.tree.unflatten(treedef, ids)
-    fragment_ids = {}
-    for f in range(num_fragments):
-      flat = manipulator.get_flat_fragment(id_tree, f)
-      fragment_ids[f] = np.concatenate([np.asarray(v).reshape(-1) for v in flat.values()])
-    covered = np.sort(np.concatenate(list(fragment_ids.values())))
-    np.testing.assert_array_equal(covered, np.arange(sum(sizes)), err_msg="The fragments must partition the params.")
-
-    lr, momentum = np.float32(configs[0].diloco_outer_lr), np.float32(configs[0].diloco_outer_momentum)
-    theta = {i: np.concatenate([v.reshape(-1).astype(np.float32) for _, v in initial[i]]) for i in range(2)}
-    outer = {f: theta[0][i].copy() for f, i in fragment_ids.items()}
-    trace = {f: np.zeros_like(o) for f, o in outer.items()}
-    synced, applies = {}, 0
-    for completed in range(1, steps + 1):
-      for i in range(2):
-        theta[i] = theta[i] * np.float32(_DECAY) + np.float32(_shift(i))
-      if completed % steps_between_syncs == 0:
-        f = (completed % period) // steps_between_syncs
-        mean = (theta[0][fragment_ids[f]] + theta[1][fragment_ids[f]]) / np.float32(2)
-        pseudo_grad = outer[f] - mean
-        trace[f] = momentum * trace[f] + pseudo_grad
-        outer[f] = outer[f] - lr * (pseudo_grad + momentum * trace[f])
-        synced[completed] = (f, outer[f].copy())
-      if completed - tau > 0 and (completed - tau) % steps_between_syncs == 0:
-        f, value = synced[completed - tau]
-        for i in range(2):
-          current = theta[i][fragment_ids[f]]
-          theta[i][fragment_ids[f]] = np.float32(alpha) * current + np.float32(1 - alpha) * value
-        applies += 1
-    self.assertGreaterEqual(applies, 3)
-
-    for i in range(2):
-      self.assertEqual([k for k, _ in final[i]], keys)
-      got = np.concatenate([v.reshape(-1).astype(np.float32) for _, v in final[i]])
-      np.testing.assert_allclose(got, theta[i], rtol=1e-5, atol=1e-5, err_msg=f"learner {i}")
+    _assert_matches_streaming_reference(
+        self,
+        run,
+        steps=steps,
+        num_fragments=num_fragments,
+        steps_between_syncs=steps_between_syncs,
+        tau=tau,
+        alpha=alpha,
+        learner_1_offset=learner_1_offset,
+    )
 
 
 if __name__ == "__main__":

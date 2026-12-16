@@ -5213,16 +5213,47 @@ class DilocoParams(BaseModel):
   enable_threaded_diloco: bool = Field(
       False,
       description=(
-          "Run streaming DiLoCo with one host thread per learner and an outer optimizer on colocated CPU devices"
-          " (trainers/diloco/threaded_diloco.py) instead of one SPMD program. Requires a single controller."
-          " Does not checkpoint or export the outer parameters, and eval uses each learner's inner parameters."
+          "Run streaming DiLoCo with one host thread per learner and an outer optimizer on the syncer devices of"
+          " diloco_syncer_device_type (trainers/diloco/threaded_diloco.py) instead of one SPMD program. Requires a"
+          " single controller. Does not checkpoint or export the outer parameters, and eval uses each learner's inner"
+          " parameters."
       ),
   )
   threaded_diloco_replicate_outer_step: bool = Field(
       True,
       description=(
-          "Run the outer step on every learner's colocated CPU devices so each learner gets its result locally."
-          " If False, only learner 0's CPU devices run it and the result is copied to the other learners."
+          "Keep one replica of the outer state per learner, so each learner gets its result from its own replica:"
+          " with diloco_syncer_device_type='colocated_cpu', every learner's colocated CPU devices run the outer step"
+          " (if False, only learner 0's do, and the result is copied to the other learners); with a dedicated syncer,"
+          " it must be True for one syncer cell per learner and False for a single shared syncer slice."
+      ),
+  )
+  # The values of `syncer_mesh.SyncerDeviceType`.
+  diloco_syncer_device_type: Literal["colocated_cpu", "tpu", "cpu"] = Field(
+      "colocated_cpu",
+      description=(
+          "Devices of the threaded DiLoCo outer syncer. 'colocated_cpu' runs it on the CPU devices colocated with the"
+          " learners (a failure of learner 0's slice takes the syncer down). 'tpu' and 'cpu' run it on dedicated TPU"
+          " or CPU slices, disjoint from every learner, given by diloco_syncer_slice_indices ('cpu', for CPU-only"
+          " slices with pathways_experimental_cpu_only_mxla, is unverified on Cloud Pathways). Dedicated 'tpu' slices"
+          " are slices of the job: num_slices and the job's device count include them, and MaxText excludes them from"
+          " the learners' mesh, batch sizes and parallelism. Requires enable_threaded_diloco."
+      ),
+  )
+  diloco_syncer_slice_indices: list[NonNegativeInt] = Field(
+      default_factory=list,
+      description=(
+          "Slice indices of the dedicated syncer slices (diloco_syncer_device_type 'tpu' or 'cpu'): one index for a"
+          " single syncer slice shared by all learners, or one per learner (num_diloco_replicas) for one syncer cell"
+          " per learner, cell i on the i-th listed slice. Must be empty for 'colocated_cpu'."
+      ),
+  )
+  diloco_syncer_mesh_shape: list[PositiveInt] = Field(
+      default_factory=list,
+      description=(
+          "Mesh shape of each dedicated syncer slice, one size per learner mesh axis (mesh_axes without 'diloco');"
+          " its product must be the slice's device count. Empty uses the learner mesh shape. Use it for syncer slices"
+          " of another size than a learner. Must be empty for 'colocated_cpu'."
       ),
   )
   threaded_diloco_transport_timeout_seconds: PositiveFloat = Field(
@@ -9286,6 +9317,66 @@ class MaxTextConfig(
           " differentiates LoRAParam adapters only, which has not been verified with gather_scanned_kernels_once."
       )
 
+  def _exclude_dedicated_syncer_slices(self) -> None:
+    """Leaves dedicated TPU syncer slices out of num_slices and num_target_devices, which then count the learners'.
+
+    The learners' mesh, batch sizes and -1 parallelisms derive from these counts. A syncer slice has
+    prod(diloco_syncer_mesh_shape) devices, or as many as every slice of the job.
+    """
+    num_syncer_slices = len(self.diloco_syncer_slice_indices)
+    if not self.diloco_syncer_mesh_shape and self.num_target_devices % self.num_slices:
+      raise ValueError(
+          f"{self.num_target_devices} devices do not split into num_slices={self.num_slices} equal slices; set"
+          " diloco_syncer_mesh_shape to give the dedicated syncer slices' device count."
+      )
+    per_slice = prod(self.diloco_syncer_mesh_shape or [self.num_target_devices // self.num_slices])
+    learner_devices = self.num_target_devices - num_syncer_slices * per_slice
+    if self.num_slices <= num_syncer_slices or learner_devices <= 0:
+      raise ValueError(
+          f"num_slices={self.num_slices} slices and {self.num_target_devices} devices leave none for the learners"
+          f" next to {num_syncer_slices} dedicated syncer slices of {per_slice} devices; with"
+          " diloco_syncer_device_type='tpu' both count every slice of the job, the syncer slices included."
+      )
+    self.num_slices -= num_syncer_slices
+    self.num_target_devices = learner_devices
+
+  def _validate_diloco_syncer_placement(self) -> None:
+    """Validates the threaded DiLoCo syncer placement keys; needs num_diloco_replicas."""
+    slices, mesh_shape = self.diloco_syncer_slice_indices, self.diloco_syncer_mesh_shape
+    if self.diloco_syncer_device_type == "colocated_cpu":
+      if slices or mesh_shape:
+        raise ValueError(
+            "diloco_syncer_slice_indices and diloco_syncer_mesh_shape apply to dedicated syncer slices; they must be"
+            " empty with diloco_syncer_device_type='colocated_cpu'."
+        )
+      return
+    if not self.enable_threaded_diloco:
+      raise ValueError(
+          f"diloco_syncer_device_type={self.diloco_syncer_device_type!r} requires enable_threaded_diloco=True (SPMD"
+          " DiLoCo has no syncer)."
+      )
+    if len(slices) not in (1, self.num_diloco_replicas):
+      raise ValueError(
+          f"diloco_syncer_device_type={self.diloco_syncer_device_type!r} needs diloco_syncer_slice_indices with 1"
+          f" slice (shared by all learners) or num_diloco_replicas={self.num_diloco_replicas} (one per learner);"
+          f" got {slices}."
+      )
+    if len(set(slices)) != len(slices):
+      raise ValueError(f"diloco_syncer_slice_indices has duplicates: {slices}.")
+    # One cell per learner replicates the outer state; a shared slice holds its only copy.
+    if self.threaded_diloco_replicate_outer_step != (len(slices) > 1):
+      raise ValueError(
+          f"diloco_syncer_slice_indices {slices} with num_diloco_replicas={self.num_diloco_replicas} needs"
+          f" threaded_diloco_replicate_outer_step={len(slices) > 1}: a dedicated syncer replicates the outer step"
+          " exactly when it has one cell per learner."
+      )
+    learner_axes = [axis for axis in self.mesh_axes if axis != "diloco"]
+    if mesh_shape and len(mesh_shape) != len(learner_axes):
+      raise ValueError(
+          f"diloco_syncer_mesh_shape {mesh_shape} needs one size per learner mesh axis (mesh_axes without 'diloco'):"
+          f" {learner_axes}."
+      )
+
   @model_validator(mode="after")
   def set_derived_and_validate_values(self) -> "MaxTextConfig":
     """
@@ -9595,6 +9686,8 @@ class MaxTextConfig(
         "compile_topology_num_slices": self.compile_topology_num_slices,
     }
     self.num_slices = max_utils.get_num_slices(raw_keys_for_num_slices)
+    if self.enable_threaded_diloco and self.diloco_syncer_device_type == "tpu":
+      self._exclude_dedicated_syncer_slices()
 
     # Megablox Pallas Mosaic kernels are TPU-specific; automatically fall back to jax.lax.ragged_dot on CPU.
     if self.hardware == "cpu" and self.megablox:
@@ -11857,6 +11950,7 @@ class MaxTextConfig(
       for flag in ("enable_rampup_batch_size", "enable_mllog"):
         if getattr(self, flag):
           raise ValueError(f"enable_threaded_diloco=True does not support {flag}=True.")
+    self._validate_diloco_syncer_placement()
 
     # (b/496973624) use_tokamax_gmm is incompatible with enable_diloco: drjax.map_fn wraps
     # the train step in jax.vmap over the diloco axis, which causes JAX to batch through
