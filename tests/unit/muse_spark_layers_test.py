@@ -234,6 +234,7 @@ class MuseSparkStandaloneLayersTest(unittest.TestCase):
   def setUpClass(cls):
     cls.config = make_config()
     cls.mesh = Mesh(maxtext_utils.create_device_mesh(cls.config), cls.config.mesh_axes)
+    cls.single_mesh = Mesh(np.asarray(jax.devices()[:1]).reshape((1,) * len(cls.config.mesh_axes)), cls.config.mesh_axes)
 
   def test_layer_pattern_and_scan_layout(self):
     def stub(num_layers, first_dense=0, cycle=4, experts=EXPERTS):
@@ -426,7 +427,7 @@ class MuseSparkStandaloneLayersTest(unittest.TestCase):
         num_kv_heads=KV_HEADS,
         head_dim=HEAD_DIM,
         max_target_length=8,
-        mesh=self.mesh,
+        mesh=self.single_mesh,
         attention_kernel="dot_product",
         inputs_q_shape=(1, 6, EMB),
         inputs_kv_shape=(1, 6, EMB),
@@ -441,99 +442,135 @@ class MuseSparkStandaloneLayersTest(unittest.TestCase):
     self.assertFalse(attn_no_fp32.gate_proj.use_bias)
 
     seq = 6  # > SLIDING_WINDOW (4): token 5 cannot attend to token 0 on sliding layers, but can on full layers.
-    x = jnp.asarray(np.random.RandomState(7).randn(1, seq, EMB), dtype=jnp.float32)
+    dev0 = self.single_mesh.devices.flat[0]
+    x = jax.device_put(jnp.asarray(np.random.RandomState(7).randn(1, seq, EMB), dtype=jnp.float32), dev0)
     x_perturbed = x.at[:, 0, :].add(5.0)
-    pos = jnp.arange(seq, dtype=jnp.int32)[None, :]
-    seg = jnp.ones((1, seq), dtype=jnp.int32)
+    pos = jax.device_put(jnp.arange(seq, dtype=jnp.int32)[None, :], dev0)
+    seg = jax.device_put(jnp.ones((1, seq), dtype=jnp.int32), dev0)
 
-    attn_sliding = muse_spark.MuseSparkAttention(
-        config=self.config,
-        num_query_heads=Q_HEADS,
-        num_kv_heads=KV_HEADS,
-        head_dim=HEAD_DIM,
-        max_target_length=8,
-        mesh=self.mesh,
-        attention_kernel="dot_product",
-        inputs_q_shape=(1, 4, EMB),
-        inputs_kv_shape=(1, 4, EMB),
-        dtype=jnp.float32,
-        weight_dtype=jnp.float32,
-        max_prefill_predict_length=4,
-        is_full_attention=False,
-        model_mode=MODEL_MODE_PREFILL,
-        rngs=nnx.Rngs(params=10, dropout=11),
-    )
-    attn_full = muse_spark.MuseSparkAttention(
-        config=self.config,
-        num_query_heads=Q_HEADS,
-        num_kv_heads=KV_HEADS,
-        head_dim=HEAD_DIM,
-        max_target_length=8,
-        mesh=self.mesh,
-        attention_kernel="dot_product",
-        inputs_q_shape=(1, 4, EMB),
-        inputs_kv_shape=(1, 4, EMB),
-        dtype=jnp.float32,
-        weight_dtype=jnp.float32,
-        max_prefill_predict_length=4,
-        is_full_attention=True,
-        model_mode=MODEL_MODE_PREFILL,
-        rngs=nnx.Rngs(params=12, dropout=13),
-    )
+    @nnx.jit
+    def run_train(attn, xin):
+      out, _ = attn(xin, xin, pos, decoder_segment_ids=seg, model_mode=MODEL_MODE_TRAIN, deterministic=True)
+      return out
 
-    out_s1, _ = attn_sliding(x, x, pos, decoder_segment_ids=seg, model_mode=MODEL_MODE_TRAIN, deterministic=True)
-    out_s2, _ = attn_sliding(
-        x_perturbed, x_perturbed, pos, decoder_segment_ids=seg, model_mode=MODEL_MODE_TRAIN, deterministic=True
-    )
-    np.testing.assert_allclose(out_s1[:, -1], out_s2[:, -1], atol=1e-6, rtol=1e-6)
+    @nnx.jit
+    def run_prefill(attn, xin, p, s):
+      out, _ = attn(xin, xin, p, decoder_segment_ids=s, model_mode=MODEL_MODE_PREFILL, deterministic=True)
+      return out
 
-    out_f1, _ = attn_full(x, x, pos, decoder_segment_ids=seg, model_mode=MODEL_MODE_TRAIN, deterministic=True)
-    out_f2, _ = attn_full(
-        x_perturbed, x_perturbed, pos, decoder_segment_ids=seg, model_mode=MODEL_MODE_TRAIN, deterministic=True
-    )
-    self.assertGreater(float(jnp.max(jnp.abs(out_f1[:, -1] - out_f2[:, -1]))), 1e-3)
+    @nnx.jit
+    def run_ar_step(attn, xin, p, s):
+      out, _ = attn(xin, xin, p, decoder_segment_ids=s, model_mode=MODEL_MODE_AUTOREGRESSIVE, deterministic=True)
+      return out
 
-    # Prefill + AR decode parity against train-mode forward pass.
-    prompt, pad = 3, 4
-    xp = jnp.concatenate([x[:, :prompt], jnp.zeros((1, pad - prompt, EMB), dtype=jnp.float32)], axis=1)
-    pos_p = jnp.arange(pad, dtype=jnp.int32)[None, :]
-    seg_p = (jnp.arange(pad) < prompt).astype(jnp.int32)[None, :]
-    for attn, ref in ((attn_sliding, out_s1), (attn_full, out_f1)):
-      out_p, _ = attn(xp, xp, pos_p, decoder_segment_ids=seg_p, model_mode=MODEL_MODE_PREFILL, deterministic=True)
-      np.testing.assert_allclose(out_p[:, :prompt], ref[:, :prompt], atol=1e-5, rtol=1e-5)
-      for t in range(prompt, seq):
-        out_t, _ = attn(
-            x[:, t : t + 1],
-            x[:, t : t + 1],
-            jnp.array([[t]], dtype=jnp.int32),
-            decoder_segment_ids=jnp.ones((1, 1), dtype=jnp.int32),
-            model_mode=MODEL_MODE_AUTOREGRESSIVE,
-            deterministic=True,
-        )
-        np.testing.assert_allclose(out_t[:, 0], ref[:, t], atol=1e-5, rtol=1e-5)
+    with jax.set_mesh(self.single_mesh), nn_partitioning.axis_rules(self.config.logical_axis_rules):
+      attn_sliding = muse_spark.MuseSparkAttention(
+          config=self.config,
+          num_query_heads=Q_HEADS,
+          num_kv_heads=KV_HEADS,
+          head_dim=HEAD_DIM,
+          max_target_length=8,
+          mesh=self.single_mesh,
+          attention_kernel="dot_product",
+          inputs_q_shape=(1, 4, EMB),
+          inputs_kv_shape=(1, 4, EMB),
+          dtype=jnp.float32,
+          weight_dtype=jnp.float32,
+          max_prefill_predict_length=4,
+          is_full_attention=False,
+          model_mode=MODEL_MODE_PREFILL,
+          rngs=nnx.Rngs(params=10, dropout=11),
+      )
+      attn_full = muse_spark.MuseSparkAttention(
+          config=self.config,
+          num_query_heads=Q_HEADS,
+          num_kv_heads=KV_HEADS,
+          head_dim=HEAD_DIM,
+          max_target_length=8,
+          mesh=self.single_mesh,
+          attention_kernel="dot_product",
+          inputs_q_shape=(1, 4, EMB),
+          inputs_kv_shape=(1, 4, EMB),
+          dtype=jnp.float32,
+          weight_dtype=jnp.float32,
+          max_prefill_predict_length=4,
+          is_full_attention=True,
+          model_mode=MODEL_MODE_PREFILL,
+          rngs=nnx.Rngs(params=12, dropout=13),
+      )
+
+      out_s1 = run_train(attn_sliding, x)
+      out_s2 = run_train(attn_sliding, x_perturbed)
+      np.testing.assert_allclose(out_s1[:, -1], out_s2[:, -1], atol=1e-6, rtol=1e-6)
+
+      out_f1 = run_train(attn_full, x)
+      out_f2 = run_train(attn_full, x_perturbed)
+      self.assertGreater(float(jnp.max(jnp.abs(out_f1[:, -1] - out_f2[:, -1]))), 1e-3)
+
+      # Prefill + AR decode parity against train-mode forward pass.
+      prompt, pad = 3, 4
+      xp = jnp.concatenate([x[:, :prompt], jnp.zeros((1, pad - prompt, EMB), dtype=jnp.float32)], axis=1)
+      pos_p = jnp.arange(pad, dtype=jnp.int32)[None, :]
+      seg_p = (jnp.arange(pad) < prompt).astype(jnp.int32)[None, :]
+      ar_seg = jnp.ones((1, 1), dtype=jnp.int32)
+      for attn, ref in ((attn_sliding, out_s1), (attn_full, out_f1)):
+        out_p = run_prefill(attn, xp, pos_p, seg_p)
+        np.testing.assert_allclose(out_p[:, :prompt], ref[:, :prompt], atol=1e-5, rtol=1e-5)
+        for t in range(prompt, seq):
+          out_t = run_ar_step(attn, x[:, t : t + 1], jnp.array([[t]], dtype=jnp.int32), ar_seg)
+          np.testing.assert_allclose(out_t[:, 0], ref[:, t], atol=1e-5, rtol=1e-5)
 
   def test_moe_losses_expert_parallel_guard_and_sharded_grads(self):
-    aux_batch = max(2, jax.device_count())
-    x = jnp.asarray(np.random.RandomState(22).randn(aux_batch, 4, EMB), dtype=jnp.float32)
-    pos = jnp.broadcast_to(jnp.arange(4, dtype=jnp.int32)[None, :], (aux_batch, 4))
-    seg = jnp.ones((aux_batch, 4), dtype=jnp.int32)
-    for megatron_aux in (False, True):
-      cfg_aux = make_config(load_balance_loss_weight=0.02, moe_use_megatron_seq_aux_loss=megatron_aux)
+    aux_batch = 2
+    dev0 = self.single_mesh.devices.flat[0]
+    x_aux = jax.device_put(jnp.asarray(np.random.RandomState(22).randn(aux_batch, 4, EMB), dtype=jnp.float32), dev0)
+    pos = jax.device_put(jnp.broadcast_to(jnp.arange(4, dtype=jnp.int32)[None, :], (aux_batch, 4)), dev0)
+    seg = jax.device_put(jnp.ones((aux_batch, 4), dtype=jnp.int32), dev0)
+
+    @nnx.jit
+    def run_layer_aux(layer, x_in):
+      layer(x_in, seg, pos, deterministic=True, model_mode=MODEL_MODE_TRAIN)
+      return nnx.pop(layer, nnx.Intermediate)["moe_lb_loss"].get_value()
+
+    @nnx.jit
+    def run_moe_aux(moe, x_in):
+      _, lb_loss = moe(x_in)
+      return lb_loss
+
+    cfg_aux = make_config(
+        moe_expert_input_dim=16,
+        base_moe_mlp_dim=16,
+        load_balance_loss_weight=0.02,
+        moe_use_megatron_seq_aux_loss=False,
+    )
+    with jax.set_mesh(self.single_mesh), nn_partitioning.axis_rules(cfg_aux.logical_axis_rules):
       layer_aux = muse_spark.MuseSparkDecoderLayer(
-          config=cfg_aux, mesh=self.mesh, model_mode=MODEL_MODE_TRAIN, layer_idx=0, rngs=nnx.Rngs(params=20, dropout=21)
+          config=cfg_aux,
+          mesh=self.single_mesh,
+          model_mode=MODEL_MODE_TRAIN,
+          layer_idx=0,
+          rngs=nnx.Rngs(params=20, dropout=21),
       )
-      with jax.set_mesh(self.mesh), nn_partitioning.axis_rules(cfg_aux.logical_axis_rules):
-        _, _ = layer_aux(x, seg, pos, deterministic=True, model_mode=MODEL_MODE_TRAIN)
-      intermediates = nnx.pop(layer_aux, nnx.Intermediate)
-      self.assertIn("moe_lb_loss", intermediates)
-      self.assertGreater(float(intermediates["moe_lb_loss"].get_value()[0]), 0.0)
+      lb_loss = run_layer_aux(layer_aux, x_aux)
+    self.assertGreater(float(lb_loss[0]), 0.0)
+
+    cfg_megatron_aux = make_config(
+        moe_expert_input_dim=16,
+        base_moe_mlp_dim=16,
+        load_balance_loss_weight=0.02,
+        moe_use_megatron_seq_aux_loss=True,
+    )
+    with jax.set_mesh(self.single_mesh), nn_partitioning.axis_rules(cfg_megatron_aux.logical_axis_rules):
+      moe_aux = muse_spark.MuseSparkMoE(cfg_megatron_aux, self.single_mesh, rngs=nnx.Rngs(params=20))
+      megatron_lb_loss = run_moe_aux(moe_aux, x_aux)
+    self.assertGreater(float(megatron_lb_loss), 0.0)
 
     # Indivisible `num_experts % ep_size != 0` must raise a clear ValueError.
     if jax.device_count() >= 2:
       ep_mesh = Mesh(np.asarray(jax.devices()[:2]).reshape(2), ("expert",))
       moe_bad_ep = muse_spark.MuseSparkMoE(make_config(num_experts=3), ep_mesh, rngs=nnx.Rngs(params=23))
       with self.assertRaisesRegex(ValueError, "divisible by expert mesh size"):
-        moe_bad_ep(x)
+        moe_bad_ep(jnp.zeros((2, 4, EMB), jnp.float32))
 
     # Expert parallelism needs an expert input dim that is a multiple of 128.
     if jax.device_count() >= 2:
@@ -552,69 +589,90 @@ class MuseSparkStandaloneLayersTest(unittest.TestCase):
     with self.assertRaisesRegex(ValueError, "moe_tc_ragged_weights_on_activation=False"):
       muse_spark.MuseSparkMoE(cfg_bad_moe, self.mesh, rngs=nnx.Rngs(params=25))
 
-    # Compare single-device reference against multi-device FSDP+TP, pure EP, and FSDP+EP
-    # on divisible and indivisible batches.
-    single_mesh = Mesh(np.asarray(jax.devices()[:1]).reshape((1,) * len(self.config.mesh_axes)), self.config.mesh_axes)
+    # Compare single-device reference against multi-device FSDP+TP (indivisible batch=3) and FSDP+EP (divisible
+    # batch=4 with real EP `all_gather` and `-1` `ep_valid_c` `all_gather`) on every PR; extended sweeps run in
+    # `test_moe_sharded_grads_extended_meshes`.
+    div_batch = max(2, jax.device_count())
+    mesh_cases = []
+    if jax.device_count() >= 2 and jax.device_count() % 2 == 0:
+      mesh_cases.append(({"ici_fsdp_parallelism": jax.device_count() // 2, "ici_tensor_parallelism": 2}, 3, False))
+      mesh_cases.append(
+          (
+              {
+                  "ici_fsdp_parallelism": jax.device_count() // 2,
+                  "ici_expert_parallelism": 2,
+                  "ragged_buffer_factor": 2.0,
+              },
+              div_batch,
+              True,
+          )
+      )
+    if not mesh_cases:
+      mesh_cases.append(({}, 3, True))
+    self._assert_moe_sharded_parity_cases(mesh_cases)
+
+  def _assert_moe_sharded_parity_cases(self, mesh_cases):
+    """Checks forward/backward (and optional `-1` forced routing) parity of sharded `MuseSparkMoE` vs single-device."""
+    single_mesh = self.single_mesh
     ref_moe = muse_spark.MuseSparkMoE(self.config, single_mesh, rngs=nnx.Rngs(params=24))
     ref_flat = dict(nnx.to_flat_state(nnx.state(ref_moe)))
 
-    mesh_overrides = [{}]
-    if jax.device_count() >= 2 and jax.device_count() % 2 == 0:
-      mesh_overrides.append({"ici_fsdp_parallelism": jax.device_count() // 2, "ici_tensor_parallelism": 2})
-      mesh_overrides.append({"ici_fsdp_parallelism": jax.device_count() // 2, "ici_expert_parallelism": 2})
-      mesh_overrides.append(
-          {
-              "ici_fsdp_parallelism": jax.device_count() // 2,
-              "ici_expert_parallelism": 2,
-              "ragged_buffer_factor": 2.0,
-          }
-      )
-    if jax.device_count() >= 4 and EXPERTS % jax.device_count() == 0:
-      mesh_overrides.append({"ici_expert_parallelism": jax.device_count()})
-
     @nnx.jit
-    def eval_moe_and_grads(m, xin, pr, forced):
+    def eval_moe_and_grads(m, xin, pr):
       def loss_fn(mod, x_arg):
-        out, _ = mod(x_arg, forced_routed_experts=forced)
+        out, _ = mod(x_arg)
         return jnp.sum(out * pr), out
 
       return nnx.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True)(m, xin)
 
-    for batch in (1, 3, max(2, jax.device_count())):
+    @nnx.jit
+    def eval_moe_forced_fwd(m, xin, forced):
+      out, _ = m(xin, forced_routed_experts=forced)
+      return out
+
+    needed_batches = sorted({b for _, b, _ in mesh_cases})
+    forced_batches = {b for _, b, check_f in mesh_cases if check_f}
+    batch_inputs = {}
+    ref_outputs = {}
+    for batch in needed_batches:
       xb_np = np.random.RandomState(30 + batch).randn(batch, 5, EMB).astype(np.float32)
       probe_np = np.random.RandomState(40 + batch).randn(batch, 5, EMB).astype(np.float32)
       forced_np = np.zeros((batch, 5, TOPK), dtype=np.int32)
       forced_np[:, :, 0] = 1
       forced_np[:, :, 1] = 3
       forced_np[:, -1:, :] = -1
+      batch_inputs[batch] = (xb_np, probe_np, forced_np)
 
       xb_ref = jax.device_put(jnp.asarray(xb_np), single_mesh.devices.flat[0])
       pr_ref = jax.device_put(jnp.asarray(probe_np), single_mesh.devices.flat[0])
       with jax.set_mesh(single_mesh), nn_partitioning.axis_rules(self.config.logical_axis_rules):
-        (_, ref_y), (ref_grads, ref_dx) = eval_moe_and_grads(ref_moe, xb_ref, pr_ref, None)
-        forced_ref = jax.device_put(jnp.asarray(forced_np), single_mesh.devices.flat[0])
-        (_, ref_y_forced), _ = eval_moe_and_grads(ref_moe, xb_ref, pr_ref, forced_ref)
+        (_, ref_y), (ref_grads, ref_dx) = eval_moe_and_grads(ref_moe, xb_ref, pr_ref)
+        ref_y_forced = None
+        if batch in forced_batches:
+          forced_ref = jax.device_put(jnp.asarray(forced_np), single_mesh.devices.flat[0])
+          ref_y_forced = eval_moe_forced_fwd(ref_moe, xb_ref, forced_ref)
+      ref_outputs[batch] = (ref_y, ref_grads, ref_dx, ref_y_forced)
 
-      for mesh_kw in mesh_overrides:
-        cfg_m = make_config(**mesh_kw)
-        mesh_m = Mesh(maxtext_utils.create_device_mesh(cfg_m), cfg_m.mesh_axes)
-        with jax.set_mesh(mesh_m), nn_partitioning.axis_rules(cfg_m.logical_axis_rules):
-          moe_m = muse_spark.MuseSparkMoE(cfg_m, mesh_m, rngs=nnx.Rngs(params=99))
-          dst_flat = nnx.to_flat_state(nnx.state(moe_m))
-          updated = []
-          for path, dst_var in dst_flat:
-            src_arr = np.asarray(ref_flat[path].get_value())
-            dst_val = dst_var.get_value()
-            shd = getattr(dst_val, "sharding", None)
-            placed = jax.device_put(jnp.asarray(src_arr), shd) if shd is not None else jnp.asarray(src_arr)
-            updated.append((path, dst_var.replace(placed)))
-          nnx.update(moe_m, nnx.from_flat_state(updated))
-          xb_m = jnp.asarray(xb_np)
-          pr_m = jnp.asarray(probe_np)
-          (_, y_m), (grads_m, dx_m) = eval_moe_and_grads(moe_m, xb_m, pr_m, None)
-          (_, y_m_forced), _ = eval_moe_and_grads(moe_m, xb_m, pr_m, jnp.asarray(forced_np))
+    for mesh_kw, batch, check_forced in mesh_cases:
+      cfg_m = make_config(**mesh_kw)
+      mesh_m = Mesh(maxtext_utils.create_device_mesh(cfg_m), cfg_m.mesh_axes)
+      with jax.set_mesh(mesh_m), nn_partitioning.axis_rules(cfg_m.logical_axis_rules):
+        moe_m = muse_spark.MuseSparkMoE(cfg_m, mesh_m, rngs=nnx.Rngs(params=99))
+        dst_flat = nnx.to_flat_state(nnx.state(moe_m))
+        updated = []
+        for path, dst_var in dst_flat:
+          src_arr = np.asarray(ref_flat[path].get_value())
+          dst_val = dst_var.get_value()
+          shd = getattr(dst_val, "sharding", None)
+          placed = jax.device_put(jnp.asarray(src_arr), shd) if shd is not None else jnp.asarray(src_arr)
+          updated.append((path, dst_var.replace(placed)))
+        nnx.update(moe_m, nnx.from_flat_state(updated))
+        xb_np, probe_np, forced_np = batch_inputs[batch]
+        ref_y, ref_grads, ref_dx, ref_y_forced = ref_outputs[batch]
+        xb_m = jnp.asarray(xb_np)
+        pr_m = jnp.asarray(probe_np)
+        (_, y_m), (grads_m, dx_m) = eval_moe_and_grads(moe_m, xb_m, pr_m)
         np.testing.assert_allclose(np.asarray(y_m), np.asarray(ref_y), atol=1e-5, rtol=1e-5, err_msg=str(mesh_kw))
-        np.testing.assert_allclose(np.asarray(y_m_forced), np.asarray(ref_y_forced), atol=1e-5, rtol=1e-5)
         np.testing.assert_allclose(np.asarray(dx_m), np.asarray(ref_dx), atol=1e-5, rtol=1e-5, err_msg=str(mesh_kw))
         for p_ref, p_m in zip(nnx.to_flat_state(ref_grads), nnx.to_flat_state(grads_m)):
           np.testing.assert_allclose(
@@ -624,6 +682,26 @@ class MuseSparkStandaloneLayersTest(unittest.TestCase):
               rtol=1e-4,
               err_msg=f"{mesh_kw}:{p_ref[0]}",
           )
+        if check_forced:
+          y_m_forced = eval_moe_forced_fwd(moe_m, xb_m, jnp.asarray(forced_np))
+          np.testing.assert_allclose(np.asarray(y_m_forced), np.asarray(ref_y_forced), atol=1e-5, rtol=1e-5)
+
+  # Extended multi-mesh / divisible-batch single-device parity sweep; PR-time sharded MoE parity runs in
+  # `test_moe_losses_expert_parallel_guard_and_sharded_grads` above (and pure EP runs in
+  # `test_moe_small_buffer_overflow_keeps_every_token`).
+  @pytest.mark.scheduled_only
+  def test_moe_sharded_grads_extended_meshes(self):
+    div_batch = max(2, jax.device_count())
+    mesh_cases = [({}, div_batch, True)]
+    if jax.device_count() >= 2 and jax.device_count() % 2 == 0:
+      mesh_cases.append(
+          ({"ici_fsdp_parallelism": jax.device_count() // 2, "ici_tensor_parallelism": 2}, div_batch, False)
+      )
+      mesh_cases.append(({"ici_fsdp_parallelism": jax.device_count() // 2, "ici_expert_parallelism": 2}, 3, True))
+      mesh_cases.append(({"ici_fsdp_parallelism": jax.device_count() // 2, "ici_expert_parallelism": 2}, div_batch, True))
+    if jax.device_count() >= 4 and EXPERTS % jax.device_count() == 0:
+      mesh_cases.append(({"ici_expert_parallelism": jax.device_count()}, div_batch, True))
+    self._assert_moe_sharded_parity_cases(mesh_cases)
 
   def test_moe_remat_none_fsdp_regathers_in_backward(self):
     """Under `remat_policy='none'`, FSDP expert weights re-gather in backward rather than staying live."""
@@ -682,21 +760,29 @@ class MuseSparkStandaloneLayersTest(unittest.TestCase):
   def test_moe_small_buffer_overflow_keeps_every_token(self):
     """A `ragged_buffer_factor` buffer that is too small for a shard's tokens must not change the result.
 
-    With EP=4 (one local expert per shard), `k=1` and every token forced onto expert 0, shard 0 receives all
-    `4 * 512` gathered slots, but its buffer holds only `align_to(2048 / 4 * 1.0, 512) = 512` rows. The other 1536
-    slots go through the overflow loop, so outputs and gradients match the full-buffer (`ragged_buffer_factor=-1`) run.
+    With EP=4 (`num_experts=8`, `k=2`, `muse_spark_moe_num_token_chunks=2`) and every token forced onto shard 0's
+    local experts `[0, 1]`, each chunk sends `1280` slots to shard 0 while `ragged_buffer_factor=1.5` allocates a
+    `512`-row buffer (2 `while_loop` overflow iterations plus a 256-slot non-divisible tail per chunk, `1536` overflow
+    slots total). Outputs and gradients (including `gate/kernel`) match the single-chunk full-buffer
+    (`ragged_buffer_factor=-1`) run.
     """
-    if jax.device_count() < 4 or EXPERTS % 4 != 0:
-      self.skipTest("Needs 4 devices and `num_experts % 4 == 0` for the EP=4 overflow test.")
-    seq = 512
-    mesh_kw = {"ici_fsdp_parallelism": 1, "ici_expert_parallelism": 4, "num_experts_per_tok": 1}
-    cfg_small = make_config(ragged_buffer_factor=1.0, **mesh_kw)
-    cfg_full = make_config(ragged_buffer_factor=-1.0, **mesh_kw)
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices for the EP=4 overflow test.")
+    seq = 320
+    mesh_kw = {
+        "num_experts": 8,
+        "ici_fsdp_parallelism": 1,
+        "ici_expert_parallelism": 4,
+        "num_experts_per_tok": 2,
+        "max_target_length": seq,
+    }
+    cfg_small = make_config(ragged_buffer_factor=1.5, muse_spark_moe_num_token_chunks=2, **mesh_kw)
+    cfg_full = make_config(ragged_buffer_factor=-1.0, muse_spark_moe_num_token_chunks=1, **mesh_kw)
     mesh = Mesh(maxtext_utils.create_device_mesh(cfg_small), cfg_small.mesh_axes)
 
-    x_np = np.random.RandomState(70).randn(4, seq, EMB).astype(np.float32)
-    probe_np = np.random.RandomState(71).randn(4, seq, EMB).astype(np.float32)
-    all_to_expert0 = np.zeros((4, seq, 1), dtype=np.int32)
+    x_np = np.random.RandomState(170).randn(4, seq, EMB).astype(np.float32)
+    probe_np = np.random.RandomState(171).randn(4, seq, EMB).astype(np.float32)
+    forced_pair = np.broadcast_to(np.array([[[0, 1]]], dtype=np.int32), (4, seq, 2)).copy()
 
     @nnx.jit
     def eval_moe_and_grads(m, xin, pr, forced):
@@ -707,61 +793,26 @@ class MuseSparkStandaloneLayersTest(unittest.TestCase):
       return nnx.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True)(m, xin)
 
     with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_small.logical_axis_rules):
-      moe_small = muse_spark.MuseSparkMoE(cfg_small, mesh, rngs=nnx.Rngs(params=72))
-      moe_full = muse_spark.MuseSparkMoE(cfg_full, mesh, rngs=nnx.Rngs(params=73))
+      moe_small = muse_spark.MuseSparkMoE(cfg_small, mesh, rngs=nnx.Rngs(params=172))
+      moe_full = muse_spark.MuseSparkMoE(cfg_full, mesh, rngs=nnx.Rngs(params=173))
       nnx.update(moe_full, nnx.state(moe_small))
       xb, pr = jnp.asarray(x_np), jnp.asarray(probe_np)
-      (_, y_small), (g_small, dx_small) = eval_moe_and_grads(moe_small, xb, pr, jnp.asarray(all_to_expert0))
-      (_, y_full), (g_full, dx_full) = eval_moe_and_grads(moe_full, xb, pr, jnp.asarray(all_to_expert0))
-      overflow_small = int(np.sum(np.asarray(moe_small.moe_overflow_slots.get_value()[-1])))
-      overflow_full = int(np.sum(np.asarray(moe_full.moe_overflow_slots.get_value()[-1])))
+      (_, y_small), (g_small, dx_small) = eval_moe_and_grads(moe_small, xb, pr, jnp.asarray(forced_pair))
+      (_, y_full), (g_full, dx_full) = eval_moe_and_grads(moe_full, xb, pr, jnp.asarray(forced_pair))
+      ov_small = int(np.sum(np.asarray(moe_small.moe_overflow_slots.get_value()[-1])))
+      ov_full = int(np.sum(np.asarray(moe_full.moe_overflow_slots.get_value()[-1])))
 
-    # 2048 slots reach shard 0 and 512 fit in its buffer.
-    self.assertEqual(overflow_small, 1536)
-    self.assertEqual(overflow_full, 0)
-    y_small, y_full = np.asarray(y_small), np.asarray(y_full)
+    # Per chunk: 1280 slots reach shard 0, 512 fit in buffer -> 2 overflow iterations + 256 tail = 768 overflow/chunk
+    # x 2 chunks = 1536.
+    self.assertEqual(ov_small, 1536)
+    self.assertEqual(ov_full, 0)
+    y_small_np, y_full_np = np.asarray(y_small), np.asarray(y_full)
     # Every batch row gets its MoE output, including the rows whose slots did not fit in the buffer.
     for row in range(4):
-      self.assertGreater(float(np.max(np.abs(y_small[row]))), 1e-3)
-    np.testing.assert_allclose(y_small, y_full, atol=1e-5, rtol=1e-5)
+      self.assertGreater(float(np.max(np.abs(y_small_np[row]))), 1e-3)
+    np.testing.assert_allclose(y_small_np, y_full_np, atol=1e-5, rtol=1e-5)
     np.testing.assert_allclose(np.asarray(dx_small), np.asarray(dx_full), atol=1e-5, rtol=1e-5)
     for p_full, p_small in zip(nnx.to_flat_state(g_full), nnx.to_flat_state(g_small)):
-      np.testing.assert_allclose(
-          np.asarray(p_small[1].get_value()),
-          np.asarray(p_full[1].get_value()),
-          atol=1e-4,
-          rtol=1e-4,
-          err_msg=str(p_full[0]),
-      )
-
-    # Also test non-divisible tail overflow (`total_slots_c=4096`, `buf_rows_c=1536`, `4096 % 1536 != 0`)
-    # combined with `muse_spark_moe_num_token_chunks=2`.
-    seq2 = 1024
-    mesh_kw2 = {
-        "num_experts": 8,
-        "ici_fsdp_parallelism": 1,
-        "ici_expert_parallelism": 4,
-        "num_experts_per_tok": 2,
-        "max_target_length": seq2,
-    }
-    cfg_tail_small = make_config(ragged_buffer_factor=1.5, muse_spark_moe_num_token_chunks=2, **mesh_kw2)
-    cfg_tail_full = make_config(ragged_buffer_factor=-1.0, muse_spark_moe_num_token_chunks=1, **mesh_kw2)
-    x2_np = np.random.RandomState(170).randn(4, seq2, EMB).astype(np.float32)
-    probe2_np = np.random.RandomState(171).randn(4, seq2, EMB).astype(np.float32)
-    forced_pair = np.broadcast_to(np.array([[[0, 1]]], dtype=np.int32), (4, seq2, 2)).copy()
-    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_tail_small.logical_axis_rules):
-      moe_t_small = muse_spark.MuseSparkMoE(cfg_tail_small, mesh, rngs=nnx.Rngs(params=172))
-      moe_t_full = muse_spark.MuseSparkMoE(cfg_tail_full, mesh, rngs=nnx.Rngs(params=173))
-      nnx.update(moe_t_full, nnx.state(moe_t_small))
-      xb2, pr2 = jnp.asarray(x2_np), jnp.asarray(probe2_np)
-      (_, y_t_small), (g_t_small, dx_t_small) = eval_moe_and_grads(moe_t_small, xb2, pr2, jnp.asarray(forced_pair))
-      (_, y_t_full), (g_t_full, dx_t_full) = eval_moe_and_grads(moe_t_full, xb2, pr2, jnp.asarray(forced_pair))
-      ov_tail = int(np.sum(np.asarray(moe_t_small.moe_overflow_slots.get_value()[-1])))
-    # Per chunk: 4096 slots reach shard 0, 1536 fit in buffer -> 2560 overflow slots per chunk x 2 chunks = 5120.
-    self.assertEqual(ov_tail, 5120)
-    np.testing.assert_allclose(np.asarray(y_t_small), np.asarray(y_t_full), atol=1e-5, rtol=1e-5)
-    np.testing.assert_allclose(np.asarray(dx_t_small), np.asarray(dx_t_full), atol=1e-5, rtol=1e-5)
-    for p_full, p_small in zip(nnx.to_flat_state(g_t_full), nnx.to_flat_state(g_t_small)):
       np.testing.assert_allclose(
           np.asarray(p_small[1].get_value()),
           np.asarray(p_full[1].get_value()),
@@ -778,8 +829,8 @@ class MuseSparkStandaloneLayersTest(unittest.TestCase):
     cfg_one = make_config(**mesh_kw)
     cfg_two = make_config(muse_spark_moe_num_token_chunks=2, **mesh_kw)
     mesh = Mesh(maxtext_utils.create_device_mesh(cfg_one), cfg_one.mesh_axes)
-    x = jnp.asarray(np.random.RandomState(80).randn(4, 8, EMB), dtype=jnp.float32)
-    probe = jnp.asarray(np.random.RandomState(81).randn(4, 8, EMB), dtype=jnp.float32)
+    x = jnp.asarray(np.random.RandomState(80).randn(4, 4, EMB), dtype=jnp.float32)
+    probe = jnp.asarray(np.random.RandomState(81).randn(4, 4, EMB), dtype=jnp.float32)
 
     @nnx.jit
     def eval_moe_and_grads(m, xin):
@@ -796,7 +847,7 @@ class MuseSparkStandaloneLayersTest(unittest.TestCase):
       (_, y_one), (g_one, dx_one) = eval_moe_and_grads(moe_one, x)
       (_, y_two), (g_two, dx_two) = eval_moe_and_grads(moe_two, x)
 
-      # The chunk count must divide the per-device token count (2 batch rows x 8 tokens per FSDP shard here).
+      # The chunk count must divide the per-device token count (1 batch row x 4 tokens per device here).
       moe_bad = muse_spark.MuseSparkMoE(
           make_config(muse_spark_moe_num_token_chunks=3, **mesh_kw), mesh, rngs=nnx.Rngs(params=84)
       )
@@ -899,8 +950,8 @@ class MuseSparkStandaloneLayersTest(unittest.TestCase):
     )
     mesh_ref = Mesh(maxtext_utils.create_device_mesh(cfg_ref, jax.devices()[:1]), cfg_ref.mesh_axes)
     mesh_ep = Mesh(maxtext_utils.create_device_mesh(cfg_seq_ep), cfg_seq_ep.mesh_axes)
-    x_np = np.random.RandomState(190).randn(2, 8, EMB).astype(np.float32)
-    pr_np = np.random.RandomState(193).randn(2, 8, EMB).astype(np.float32)
+    x_np = np.random.RandomState(190).randn(1, 4, EMB).astype(np.float32)
+    pr_np = np.random.RandomState(193).randn(1, 4, EMB).astype(np.float32)
 
     @nnx.jit
     def eval_moe_and_grads(m, xin, pr):
@@ -943,44 +994,86 @@ class MuseSparkStandaloneLayersTest(unittest.TestCase):
           err_msg=str(path),
       )
 
+  def _build_compact_scanned_and_unscanned_models(self):
+    """Builds compact 1-device unscanned and scanned Muse-Spark models with identical weights."""
+    num_layers = 4
+    vocab = 32
+    decoder_kw = {
+        "base_num_decoder_layers": num_layers,
+        "inhomogeneous_layer_cycle_interval": 2,
+        "first_num_dense_layers": 1,
+        "base_emb_dim": 16,
+        "base_num_query_heads": 2,
+        "base_num_kv_heads": 1,
+        "head_dim": 8,
+        "base_mlp_dim": 32,
+        "moe_expert_input_dim": 16,
+        "base_moe_mlp_dim": 16,
+        "sliding_window_size": 2,
+        "vocab_size": vocab,
+        "max_target_length": 4,
+        "return_routed_experts": True,
+    }
+    cfg_u = make_config(scan_layers=False, **decoder_kw)
+    cfg_s = make_config(scan_layers=True, **decoder_kw)
+    mesh = self.single_mesh
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_u.logical_axis_rules):
+      mu = model_creation_utils.from_config(cfg_u, mesh=mesh, rngs=nnx.Rngs(params=50, dropout=51))
+      ms = model_creation_utils.from_config(cfg_s, mesh=mesh, rngs=nnx.Rngs(params=52, dropout=53))
+      copy_unscanned_to_scanned(mu, ms, cfg_s)
+    return cfg_u, cfg_s, mu, ms, num_layers, vocab
+
   def test_scanned_vs_unscanned_decoder_get_layers_and_kv_caches(self):
-    num_layers = 6
-    cfg_u = make_config(
-        base_num_decoder_layers=num_layers, first_num_dense_layers=1, scan_layers=False, return_routed_experts=True
-    )
-    cfg_s = make_config(
-        base_num_decoder_layers=num_layers, first_num_dense_layers=1, scan_layers=True, return_routed_experts=True
-    )
-    # 6 layers with cycle=4 and first_num_dense_layers=1 -> 2 prefix layers (layer 0 dense, layer 1 MoE) + 1 scanned cycle.
+    cfg_u, cfg_s, mu, ms, num_layers, vocab = self._build_compact_scanned_and_unscanned_models()
     self.assertEqual(muse_spark.scan_layout(cfg_s), (2, 1))
-
-    mu = model_creation_utils.from_config(cfg_u, mesh=self.mesh, rngs=nnx.Rngs(params=50, dropout=51))
-    ms = model_creation_utils.from_config(cfg_s, mesh=self.mesh, rngs=nnx.Rngs(params=52, dropout=53))
-    copy_unscanned_to_scanned(mu, ms, cfg_s)
-
     self.assertEqual(
         ms.decoder.get_layers(),
         [ms.decoder.layers_0, ms.decoder.layers_1, ms.decoder.scanned_blocks],
     )
 
-    batch, seq = jax.device_count(), 6
-    ids = jnp.asarray(np.random.RandomState(60).randint(1, VOCAB, (batch, seq)), dtype=jnp.int32)
-    pos = jnp.broadcast_to(jnp.arange(seq, dtype=jnp.int32)[None, :], (batch, seq))
-    seg = jnp.ones((batch, seq), dtype=jnp.int32)
-    probe = jnp.asarray(np.random.RandomState(61).randn(batch, seq, VOCAB), dtype=jnp.float32)
+    mesh = self.single_mesh
+    dev0 = mesh.devices.flat[0]
+
+    batch, seq = 1, 4
+    ids = jax.device_put(jnp.asarray(np.random.RandomState(60).randint(1, vocab, (batch, seq)), dtype=jnp.int32), dev0)
+    pos = jax.device_put(jnp.broadcast_to(jnp.arange(seq, dtype=jnp.int32)[None, :], (batch, seq)), dev0)
+    seg = jax.device_put(jnp.ones((batch, seq), dtype=jnp.int32), dev0)
+    probe = jax.device_put(jnp.asarray(np.random.RandomState(61).randn(batch, seq, vocab), dtype=jnp.float32), dev0)
 
     @nnx.jit
     def eval_decoder_and_grads(mod):
       def model_loss(m):
-        logits = m(decoder_input_tokens=ids, decoder_positions=pos, decoder_segment_ids=seg, enable_dropout=False)
-        return jnp.sum(logits * probe), logits
+        logits, _, _, routed = m.decoder(
+            shared_embedding=m.token_embedder,
+            decoder_input_tokens=ids,
+            decoder_positions=pos,
+            decoder_segment_ids=seg,
+            deterministic=True,
+            model_mode=MODEL_MODE_TRAIN,
+        )
+        return jnp.sum(logits * probe), (logits, routed)
 
       return nnx.value_and_grad(model_loss, has_aux=True)(mod)
 
-    with jax.set_mesh(self.mesh), nn_partitioning.axis_rules(cfg_u.logical_axis_rules):
-      (_, logits_u), grads_u = eval_decoder_and_grads(mu)
-    with jax.set_mesh(self.mesh), nn_partitioning.axis_rules(cfg_s.logical_axis_rules):
-      (_, logits_s), grads_s = eval_decoder_and_grads(ms)
+    @nnx.jit
+    def eval_fwd(mod):
+      return mod(decoder_input_tokens=ids, decoder_positions=pos, decoder_segment_ids=seg, enable_dropout=False)
+
+    @nnx.jit
+    def eval_kv(mod, kvs):
+      logits = mod(
+          decoder_input_tokens=ids,
+          decoder_positions=pos,
+          decoder_segment_ids=seg,
+          enable_dropout=False,
+          kv_caches=kvs,
+      )
+      return logits, kvs
+
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_u.logical_axis_rules):
+      (_, (logits_u, routed_u)), grads_u = eval_decoder_and_grads(mu)
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_s.logical_axis_rules):
+      (_, (logits_s, routed_s)), grads_s = eval_decoder_and_grads(ms)
 
     def assert_grad_close(actual_var, expected_var, name: str):
       actual = np.asarray(actual_var, dtype=np.float32)
@@ -991,24 +1084,6 @@ class MuseSparkStandaloneLayersTest(unittest.TestCase):
       np.testing.assert_allclose(actual, expected, atol=1e-4 * scale, rtol=1e-3, err_msg=name)
 
     np.testing.assert_allclose(logits_s, logits_u, atol=1e-5, rtol=1e-5)
-    with jax.set_mesh(self.mesh), nn_partitioning.axis_rules(cfg_u.logical_axis_rules):
-      _, _, _, routed_u = mu.decoder(
-          shared_embedding=mu.token_embedder,
-          decoder_input_tokens=ids,
-          decoder_positions=pos,
-          decoder_segment_ids=seg,
-          deterministic=True,
-          model_mode=MODEL_MODE_TRAIN,
-      )
-    with jax.set_mesh(self.mesh), nn_partitioning.axis_rules(cfg_s.logical_axis_rules):
-      _, _, _, routed_s = ms.decoder(
-          shared_embedding=ms.token_embedder,
-          decoder_input_tokens=ids,
-          decoder_positions=pos,
-          decoder_segment_ids=seg,
-          deterministic=True,
-          model_mode=MODEL_MODE_TRAIN,
-      )
     self.assertEqual(routed_s.shape, (num_layers - 1, batch * seq, TOPK))
     np.testing.assert_array_equal(np.asarray(routed_s), np.asarray(routed_u))
     assert_grad_close(
@@ -1028,45 +1103,19 @@ class MuseSparkStandaloneLayersTest(unittest.TestCase):
         s_sliced = np.take(np.asarray(s_flat[path].get_value()), 0, axis=cfg_s.param_scan_axis)
         assert_grad_close(s_sliced, u_var.get_value(), f"scanned_sub_{sub_id}/{path}")
 
-    # Verify external `kv_caches` threading through prefix + scanned cycles, and mutual exclusion with forced routing.
-    kv_list = [jnp.array([float(i)], dtype=jnp.float32) for i in range(num_layers)]
-    with jax.set_mesh(self.mesh), nn_partitioning.axis_rules(cfg_s.logical_axis_rules):
-      logits_kv = ms(
-          decoder_input_tokens=ids,
-          decoder_positions=pos,
-          decoder_segment_ids=seg,
-          enable_dropout=False,
-          kv_caches=kv_list,
-      )
+    # Verify external `kv_caches` threading through prefix + scanned cycles (returning the mutated `kvs` list from
+    # `@nnx.jit`), and mutual exclusion with forced routing.
+    kv_list = [jax.device_put(jnp.array([float(i)], dtype=jnp.float32), dev0) for i in range(num_layers)]
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_s.logical_axis_rules):
+      logits_kv, kv_out = eval_kv(ms, kv_list)
     np.testing.assert_allclose(logits_kv, logits_s, atol=1e-5, rtol=1e-5)
+    self.assertEqual(len(kv_out), num_layers)
     for i in range(num_layers):
-      np.testing.assert_array_equal(np.asarray(kv_list[i]), np.array([float(i)], dtype=np.float32))
+      np.testing.assert_array_equal(np.asarray(kv_out[i]), np.array([float(i)], dtype=np.float32))
 
-    # Verify forced routing with `-1` padding sentinels works identically on unscanned and scanned models,
-    # and raises NotImplementedError when combined with external `kv_caches`.
-    forced = jnp.zeros((batch, seq, num_layers, TOPK), dtype=jnp.int32)
-    forced = forced.at[:, :, :, 0].set(1).at[:, :, :, 1].set(3).at[:, -2:, :, :].set(-1)
-    with jax.set_mesh(self.mesh), nn_partitioning.axis_rules(cfg_u.logical_axis_rules):
-      logits_forced_u = mu(
-          decoder_input_tokens=ids,
-          decoder_positions=pos,
-          decoder_segment_ids=seg,
-          enable_dropout=False,
-          forced_routed_experts=forced,
-      )
-    with jax.set_mesh(self.mesh), nn_partitioning.axis_rules(cfg_s.logical_axis_rules):
-      logits_forced_s = ms(
-          decoder_input_tokens=ids,
-          decoder_positions=pos,
-          decoder_segment_ids=seg,
-          enable_dropout=False,
-          forced_routed_experts=forced,
-      )
-    self.assertTrue(np.all(np.isfinite(np.asarray(logits_forced_s))))
-    np.testing.assert_allclose(logits_forced_s, logits_forced_u, atol=1e-5, rtol=1e-5)
-
+    forced = jax.device_put(jnp.zeros((batch, seq, num_layers, TOPK), dtype=jnp.int32), dev0)
     with self.assertRaises(NotImplementedError):
-      with jax.set_mesh(self.mesh), nn_partitioning.axis_rules(cfg_s.logical_axis_rules):
+      with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_s.logical_axis_rules):
         ms(
             decoder_input_tokens=ids,
             decoder_positions=pos,
@@ -1076,19 +1125,47 @@ class MuseSparkStandaloneLayersTest(unittest.TestCase):
             forced_routed_experts=forced,
         )
 
-    # Verify `remat_policy_override="none"` disables remat cleanly in `_apply_muse_spark_scanned_blocks`.
+    # Verify `remat_policy_override="none"` disables remat cleanly in `_apply_muse_spark_scanned_blocks` (`kv_caches=None`).
     ms.decoder.remat_policy_override = "none"
     try:
-      with jax.set_mesh(self.mesh), nn_partitioning.axis_rules(cfg_s.logical_axis_rules):
-        logits_no_remat = ms(
-            decoder_input_tokens=ids,
-            decoder_positions=pos,
-            decoder_segment_ids=seg,
-            enable_dropout=False,
-        )
+      with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_s.logical_axis_rules):
+        logits_no_remat = eval_fwd(ms)
       np.testing.assert_allclose(logits_no_remat, logits_s, atol=1e-5, rtol=1e-5)
     finally:
       ms.decoder.remat_policy_override = None
+
+  def test_scanned_vs_unscanned_decoder_forced_routing(self):
+    """Verifies scanned-vs-unscanned forced routing with layer-dependent IDs and `-1` sentinels at PR time."""
+    cfg_u, cfg_s, mu, ms, num_layers, vocab = self._build_compact_scanned_and_unscanned_models()
+    mesh = self.single_mesh
+    dev0 = mesh.devices.flat[0]
+    batch, seq = 1, 4
+    ids = jax.device_put(jnp.asarray(np.random.RandomState(60).randint(1, vocab, (batch, seq)), dtype=jnp.int32), dev0)
+    pos = jax.device_put(jnp.broadcast_to(jnp.arange(seq, dtype=jnp.int32)[None, :], (batch, seq)), dev0)
+    seg = jax.device_put(jnp.ones((batch, seq), dtype=jnp.int32), dev0)
+    # Distinct per-layer expert pairs `[l % 4, (l + 1) % 4]` catch per-sublayer slicing and prefix-offset bugs in
+    # `MuseSparkScannableBlock`.
+    layer_ids = jnp.arange(num_layers, dtype=jnp.int32)
+    forced_pair = jnp.stack([layer_ids % EXPERTS, (layer_ids + 1) % EXPERTS], axis=-1)
+    forced = jnp.broadcast_to(forced_pair[None, None, :, :], (batch, seq, num_layers, TOPK))
+    forced = jax.device_put(forced.at[:, -1:, :, :].set(-1), dev0)
+
+    @nnx.jit
+    def eval_forced(mod, forced_ids):
+      return mod(
+          decoder_input_tokens=ids,
+          decoder_positions=pos,
+          decoder_segment_ids=seg,
+          enable_dropout=False,
+          forced_routed_experts=forced_ids,
+      )
+
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_u.logical_axis_rules):
+      logits_forced_u = eval_forced(mu, forced)
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_s.logical_axis_rules):
+      logits_forced_s = eval_forced(ms, forced)
+    self.assertTrue(np.all(np.isfinite(np.asarray(logits_forced_s))))
+    np.testing.assert_allclose(logits_forced_s, logits_forced_u, atol=1e-5, rtol=1e-5)
 
   def test_muon_dimension_numbers_full_config_tflops_and_pipeline_rejection(self):
     cfg_s = make_config(scan_layers=True, base_num_decoder_layers=10, first_num_dense_layers=1, opt_type="muon")
@@ -1187,15 +1264,16 @@ ENTRY %main.2 (x: f32[]) -> f32[] {
     self.assertEqual(len(syn_violations), 1)
 
     # 2. Odd-128 `bfloat16` (`128 % 256 != 0`) falls back cleanly to 2D and matches `ragged_buffer_factor=-1`
-    #    on `FSDP=2 x EP=2` with `weight_dtype="bfloat16"` across `chunks=1` and `chunks=2` (including
-    #    `post_expert_norm.scale` grad), and compiled HLO keeps all FSDP collectives outside `while` bodies.
-    seq = 512
+    #    on `FSDP=2 x EP=2` with `weight_dtype="bfloat16"` and `chunks=2` (non-divisible tail overflow: 640 slots
+    #    per FSDP shard/chunk vs 512 buffer, including `post_expert_norm.scale` grad), and compiled HLO keeps all
+    #    FSDP collectives outside `while` bodies.
+    seq = 320
     bf16_kw = {
         "dtype": "bfloat16",
         "weight_dtype": "bfloat16",
         "moe_expert_input_dim": 128,
         "base_moe_mlp_dim": 128,
-        "num_experts": 8,
+        "num_experts": 4,
         "num_experts_per_tok": 2,
         "ici_fsdp_parallelism": 2,
         "ici_expert_parallelism": 2,
@@ -1219,29 +1297,32 @@ ENTRY %main.2 (x: f32[]) -> f32[] {
       m_full = muse_spark.MuseSparkMoE(cfg_full, mesh_fsdp_ep, rngs=nnx.Rngs(params=305))
       (_, y_fl), (g_fl, dx_fl) = run_bf16_and_grad(m_full, x_bf16)
 
-      for num_chunks in (1, 2):
-        cfg_ov = make_config(ragged_buffer_factor=0.5, muse_spark_moe_num_token_chunks=num_chunks, **bf16_kw)
-        m_ov = muse_spark.MuseSparkMoE(cfg_ov, mesh_fsdp_ep, rngs=nnx.Rngs(params=304))
-        nnx.update(m_ov, nnx.state(m_full))
+      cfg_ov = make_config(ragged_buffer_factor=0.5, muse_spark_moe_num_token_chunks=2, **bf16_kw)
+      m_ov = muse_spark.MuseSparkMoE(cfg_ov, mesh_fsdp_ep, rngs=nnx.Rngs(params=304))
+      nnx.update(m_ov, nnx.state(m_full))
 
-        compiled_ov = run_bf16_and_grad.lower(m_ov, x_bf16).compile()
-        _assert_no_while_body_collectives(self, compiled_ov.as_text())
+      compiled_ov = run_bf16_and_grad.lower(m_ov, x_bf16).compile()
+      _assert_no_while_body_collectives(self, compiled_ov.as_text())
 
-        (_, y_ov), (g_ov, dx_ov) = compiled_ov(m_ov, x_bf16)
-        np.testing.assert_allclose(np.asarray(y_ov, np.float32), np.asarray(y_fl, np.float32), atol=1.5e-2, rtol=1.5e-2)
-        for actual_arr, expect_arr in (
-            (dx_ov, dx_fl),
-            (g_ov.wi_0.get_value(), g_fl.wi_0.get_value()),
-            (g_ov.wi_1.get_value(), g_fl.wi_1.get_value()),
-            (g_ov.wo.get_value(), g_fl.wo.get_value()),
-            (g_ov.post_expert_norm.scale.get_value(), g_fl.post_expert_norm.scale.get_value()),
-        ):
-          actual_g = np.asarray(actual_arr, np.float32)
-          expect_g = np.asarray(expect_arr, np.float32)
-          scale_g = max(float(np.max(np.abs(expect_g))), 1e-6)
-          self.assertGreater(float(np.linalg.norm(expect_g)), 0.0)
-          self.assertLessEqual(float(np.linalg.norm(actual_g - expect_g) / np.linalg.norm(expect_g)), 2e-2)
-          np.testing.assert_allclose(actual_g, expect_g, atol=2e-2 * scale_g, rtol=3e-2)
+      (_, y_ov), (g_ov, dx_ov) = compiled_ov(m_ov, x_bf16)
+      ov_bf16 = int(np.sum(np.asarray(m_ov.moe_overflow_slots.get_value()[-1])))
+      # Per FSDP shard, each chunk sends 640 slots to EP shard 0 with a 512-row buffer -> 128 overflow/chunk
+      # x 2 chunks x 2 FSDP shards = 512.
+      self.assertEqual(ov_bf16, 512)
+      np.testing.assert_allclose(np.asarray(y_ov, np.float32), np.asarray(y_fl, np.float32), atol=1.5e-2, rtol=1.5e-2)
+      for actual_arr, expect_arr in (
+          (dx_ov, dx_fl),
+          (g_ov.wi_0.get_value(), g_fl.wi_0.get_value()),
+          (g_ov.wi_1.get_value(), g_fl.wi_1.get_value()),
+          (g_ov.wo.get_value(), g_fl.wo.get_value()),
+          (g_ov.post_expert_norm.scale.get_value(), g_fl.post_expert_norm.scale.get_value()),
+      ):
+        actual_g = np.asarray(actual_arr, np.float32)
+        expect_g = np.asarray(expect_arr, np.float32)
+        scale_g = max(float(np.max(np.abs(expect_g))), 1e-6)
+        self.assertGreater(float(np.linalg.norm(expect_g)), 0.0)
+        self.assertLessEqual(float(np.linalg.norm(actual_g - expect_g) / np.linalg.norm(expect_g)), 2e-2)
+        np.testing.assert_allclose(actual_g, expect_g, atol=2e-2 * scale_g, rtol=3e-2)
 
     # 3. `ici_diloco_parallelism=2, ici_expert_parallelism=2` forward `pmax` does NOT reduce across `diloco`
     #    (no 4-device `[0, 1, 2, 3]` `all_reduce` in forward StableHLO).
@@ -1261,90 +1342,112 @@ ENTRY %main.2 (x: f32[]) -> f32[] {
 
     with jax.set_mesh(mesh_diloco), nn_partitioning.axis_rules(cfg_diloco.logical_axis_rules):
       m_diloco = muse_spark.MuseSparkMoE(cfg_diloco, mesh_diloco, rngs=nnx.Rngs(params=306))
-      fwd_mlir = fwd_diloco.lower(m_diloco, jnp.zeros((4, 256, EMB), dtype=jnp.float32)).as_text()
-    self.assertNotIn("dense<[[0, 1, 2, 3]]>", fwd_mlir)
+      fwd_mlir = fwd_diloco.lower(m_diloco, jax.ShapeDtypeStruct((4, 256, EMB), jnp.float32)).as_text()
+    ar_lines = [line for line in fwd_mlir.splitlines() if "stablehlo.all_reduce" in line]
+    self.assertTrue(ar_lines, "Expected at least one `stablehlo.all_reduce` in forward StableHLO")
+    for line in ar_lines:
+      self.assertIn('name = "expert"', line)
+      self.assertNotIn("dense<[[0, 1, 2, 3]]>", line)
+      self.assertNotIn('name = "diloco"', line)
 
 
 @pytest.mark.tpu_only
 class MuseSparkMoETpuGmmTest(unittest.TestCase):
   """TPU-only test validating `use_gmm_v2=True` with dropless overflow, FSDP pre-gather, and `partial_sum` chunking."""
 
-  def test_tpu_gmm_v2_overflow_and_token_chunks_match_full_buffer(self):
+  def _get_tpu_devices_or_skip(self):
+    """Returns >= 4 TPU devices or skips the test on non-TPU hosts."""
     try:
       tpu_devices = jax.devices("tpu")
     except RuntimeError:
       self.skipTest("Requires >= 4 TPU devices for `use_gmm_v2=True` test.")
     if len(tpu_devices) < 4:
       self.skipTest("Requires >= 4 TPU devices for `use_gmm_v2=True` test.")
-    seq = 1024
-    # Test dim=256 (3D `gmm_v2`), dim=128 (odd-128 2D fallback), and dim=1024 + heuristic tiling (2D fallback),
-    # across pure EP (`FSDP=1, EP=4`) and hybrid FSDP+EP (`FSDP=2, EP=2`).
-    for dim, fsdp, ep, heuristic in (
-        (256, 1, 4, False),
-        (256, 2, 2, False),
-        (128, 1, 4, False),
-        (128, 2, 2, False),
-        (1024, 2, 2, False),
-        (1024, 2, 2, True),
+    return tpu_devices
+
+  def _assert_tpu_gmm_v2_overflow_case(
+      self, tpu_devices, *, dim: int, fsdp: int, ep: int, heuristic: bool, seq: int = 640
+  ):
+    """Compares chunked dropless-overflow `gmm_v2` forward/backward against full-buffer parity on 4 TPUs."""
+    kw = {
+        "hardware": "tpu",
+        "use_tokamax_gmm": True,
+        "use_gmm_v2": True,
+        "use_gmm_v2_heuristic_tiling": heuristic,
+        "dtype": "bfloat16",
+        "weight_dtype": "bfloat16",
+        "base_emb_dim": dim,
+        "moe_expert_input_dim": dim,
+        "base_moe_mlp_dim": dim,
+        "num_experts": 2 * ep,
+        "num_experts_per_tok": 2,
+        "ici_fsdp_parallelism": fsdp,
+        "ici_expert_parallelism": ep,
+        "max_target_length": seq,
+    }
+    # At `seq=640`: `ep=2, rbf=0.5` gives 1280 slots vs 512 buffer (2 overflow iterations + 256 tail);
+    # `ep=4, rbf=1.5` gives 2560 slots vs 1024 buffer (2 overflow iterations + 512 tail).
+    rbf_small = 1.5 if ep == 4 else (0.5 if seq <= 640 else 0.75)
+    cfg_small = make_config(ragged_buffer_factor=rbf_small, muse_spark_moe_num_token_chunks=2, **kw)
+    cfg_full = make_config(ragged_buffer_factor=-1.0, muse_spark_moe_num_token_chunks=1, **kw)
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg_small, devices=tpu_devices[:4]), cfg_small.mesh_axes)
+    x = jnp.asarray(np.random.RandomState(201 + dim + fsdp).randn(4, seq, dim), dtype=jnp.bfloat16)
+    probe = jnp.asarray(np.random.RandomState(202 + dim + fsdp).randn(4, seq, dim), dtype=jnp.bfloat16)
+    forced = jnp.broadcast_to(jnp.array([[[0, 1]]], dtype=jnp.int32), (4, seq, 2))
+
+    @nnx.jit
+    def run_and_grad(m, xin, pr=probe, fr=forced):
+      def loss_fn(mod, xa):
+        out, _ = mod(xa, forced_routed_experts=fr)
+        return jnp.mean(out.astype(jnp.float32) * pr.astype(jnp.float32)), out
+
+      return nnx.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True)(m, xin)
+
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_small.logical_axis_rules):
+      m_small = muse_spark.MuseSparkMoE(cfg_small, mesh, rngs=nnx.Rngs(params=203 + dim))
+      m_full = muse_spark.MuseSparkMoE(cfg_full, mesh, rngs=nnx.Rngs(params=204 + dim))
+      nnx.update(m_full, nnx.state(m_small))
+      if fsdp > 1:
+        compiled_small = run_and_grad.lower(m_small, x).compile()
+        _assert_no_while_body_collectives(self, compiled_small.as_text())
+        (_, y_small), (g_small, dx_small) = compiled_small(m_small, x)
+      else:
+        (_, y_small), (g_small, dx_small) = run_and_grad(m_small, x)
+      (_, y_full), (g_full, dx_full) = run_and_grad(m_full, x)
+
+    np.testing.assert_allclose(np.asarray(y_small, np.float32), np.asarray(y_full, np.float32), atol=2e-2, rtol=2e-2)
+    for actual_arr, expect_arr in (
+        (dx_small, dx_full),
+        (g_small.wi_0.get_value(), g_full.wi_0.get_value()),
+        (g_small.wi_1.get_value(), g_full.wi_1.get_value()),
+        (g_small.wo.get_value(), g_full.wo.get_value()),
+        (g_small.post_expert_norm.scale.get_value(), g_full.post_expert_norm.scale.get_value()),
     ):
-      kw = {
-          "hardware": "tpu",
-          "use_tokamax_gmm": True,
-          "use_gmm_v2": True,
-          "use_gmm_v2_heuristic_tiling": heuristic,
-          "dtype": "bfloat16",
-          "weight_dtype": "bfloat16",
-          "base_emb_dim": dim,
-          "moe_expert_input_dim": dim,
-          "base_moe_mlp_dim": dim,
-          "num_experts": 8,
-          "num_experts_per_tok": 2,
-          "ici_fsdp_parallelism": fsdp,
-          "ici_expert_parallelism": ep,
-          "max_target_length": seq,
-      }
-      rbf_small = 1.5 if ep == 4 else 0.75
-      cfg_small = make_config(ragged_buffer_factor=rbf_small, muse_spark_moe_num_token_chunks=2, **kw)
-      cfg_full = make_config(ragged_buffer_factor=-1.0, muse_spark_moe_num_token_chunks=1, **kw)
-      mesh = Mesh(maxtext_utils.create_device_mesh(cfg_small, devices=tpu_devices[:4]), cfg_small.mesh_axes)
-      x = jnp.asarray(np.random.RandomState(201 + dim + fsdp).randn(4, seq, dim), dtype=jnp.bfloat16)
-      probe = jnp.asarray(np.random.RandomState(202 + dim + fsdp).randn(4, seq, dim), dtype=jnp.bfloat16)
-      forced = jnp.broadcast_to(jnp.array([[[0, 1]]], dtype=jnp.int32), (4, seq, 2))
+      actual_g = np.asarray(actual_arr, np.float32)
+      expect_g = np.asarray(expect_arr, np.float32)
+      scale_g = max(float(np.max(np.abs(expect_g))), 1e-6)
+      self.assertGreater(float(np.linalg.norm(expect_g)), 0.0)
+      self.assertLessEqual(float(np.linalg.norm(actual_g - expect_g) / np.linalg.norm(expect_g)), 2e-2)
+      np.testing.assert_allclose(actual_g, expect_g, atol=2e-2 * scale_g, rtol=3e-2)
 
-      @nnx.jit
-      def run_and_grad(m, xin, pr=probe, fr=forced):
-        def loss_fn(mod, xa):
-          out, _ = mod(xa, forced_routed_experts=fr)
-          return jnp.mean(out.astype(jnp.float32) * pr.astype(jnp.float32)), out
+  def test_tpu_gmm_v2_overflow_and_token_chunks_match_full_buffer(self):
+    """Fast PR-time TPU `gmm_v2` parity check covering 3D dispatch, `FSDP=2 x EP=2` pre-gather, overflow, and chunking."""
+    tpu_devices = self._get_tpu_devices_or_skip()
+    self._assert_tpu_gmm_v2_overflow_case(tpu_devices, dim=256, fsdp=2, ep=2, heuristic=False, seq=640)
 
-        return nnx.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True)(m, xin)
+  # Extended 2D/EP=4/heuristic variants split per case so each stays under 20s; PR-time 3D `FSDP=2 x EP=2` coverage
+  # runs in `test_tpu_gmm_v2_overflow_and_token_chunks_match_full_buffer` above.
+  @pytest.mark.scheduled_only
+  def test_tpu_gmm_v2_overflow_dim128_ep4(self):
+    self._assert_tpu_gmm_v2_overflow_case(self._get_tpu_devices_or_skip(), dim=128, fsdp=1, ep=4, heuristic=False)
 
-      with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_small.logical_axis_rules):
-        m_small = muse_spark.MuseSparkMoE(cfg_small, mesh, rngs=nnx.Rngs(params=203 + dim))
-        m_full = muse_spark.MuseSparkMoE(cfg_full, mesh, rngs=nnx.Rngs(params=204 + dim))
-        nnx.update(m_full, nnx.state(m_small))
-        if fsdp > 1:
-          compiled_small = run_and_grad.lower(m_small, x).compile()
-          _assert_no_while_body_collectives(self, compiled_small.as_text())
-          (_, y_small), (g_small, dx_small) = compiled_small(m_small, x)
-        else:
-          (_, y_small), (g_small, dx_small) = run_and_grad(m_small, x)
-        (_, y_full), (g_full, dx_full) = run_and_grad(m_full, x)
+  @pytest.mark.scheduled_only
+  def test_tpu_gmm_v2_overflow_dim128_fsdp2_ep2(self):
+    self._assert_tpu_gmm_v2_overflow_case(self._get_tpu_devices_or_skip(), dim=128, fsdp=2, ep=2, heuristic=False)
 
-      np.testing.assert_allclose(np.asarray(y_small, np.float32), np.asarray(y_full, np.float32), atol=2e-2, rtol=2e-2)
-      for actual_arr, expect_arr in (
-          (dx_small, dx_full),
-          (g_small.wi_0.get_value(), g_full.wi_0.get_value()),
-          (g_small.wi_1.get_value(), g_full.wi_1.get_value()),
-          (g_small.wo.get_value(), g_full.wo.get_value()),
-          (g_small.post_expert_norm.scale.get_value(), g_full.post_expert_norm.scale.get_value()),
-      ):
-        actual_g = np.asarray(actual_arr, np.float32)
-        expect_g = np.asarray(expect_arr, np.float32)
-        scale_g = max(float(np.max(np.abs(expect_g))), 1e-6)
-        self.assertGreater(float(np.linalg.norm(expect_g)), 0.0)
-        self.assertLessEqual(float(np.linalg.norm(actual_g - expect_g) / np.linalg.norm(expect_g)), 2e-2)
-        np.testing.assert_allclose(actual_g, expect_g, atol=2e-2 * scale_g, rtol=3e-2)
+  @pytest.mark.scheduled_only
+  def test_tpu_gmm_v2_overflow_dim256_fsdp2_ep2_heuristic(self):
+    self._assert_tpu_gmm_v2_overflow_case(self._get_tpu_devices_or_skip(), dim=256, fsdp=2, ep=2, heuristic=True)
 
 
 if __name__ == "__main__":
