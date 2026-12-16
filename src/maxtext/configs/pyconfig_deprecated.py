@@ -301,6 +301,9 @@ def validate_keys(keys):
   assert (
       keys["load_parameters_path"] == "" or keys["load_full_state_path"] == ""
   ), "At most one of `load_parameters_path` or `load_full_state_path` should be set"
+  assert keys["load_scanned_parameters_path"] == "" or (
+      keys["load_parameters_path"] == "" and keys["load_full_state_path"] == ""
+  ), "`load_scanned_parameters_path` cannot be combined with `load_parameters_path` or `load_full_state_path`"
 
   if keys["enable_multi_tier_checkpointing"]:
     assert keys[

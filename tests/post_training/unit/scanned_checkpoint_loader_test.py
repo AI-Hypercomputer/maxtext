@@ -30,11 +30,12 @@ if _IN_CHILD:
 else:
   os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
+import contextlib
+import dataclasses
 import re
 import subprocess
 import sys
 import types as pytypes
-from typing import NamedTuple
 import unittest
 from unittest import mock
 import warnings
@@ -82,7 +83,8 @@ scanned_checkpoint_loader = _import_scanned_checkpoint_loader()
 pytestmark = pytest.mark.post_training
 
 
-class _Group(NamedTuple):
+@dataclasses.dataclass(frozen=True)
+class _Group:
   """Minimal plan-entry / plan-group stub for hook orchestration unit tests."""
 
   op: str
@@ -135,10 +137,13 @@ class _FakeConverter:
   instances: list["_FakeConverter"] = []
   groups: tuple[_Group, ...] = (_WO_GROUP, _WI_GROUP)
   watched: jax.Array | None = None
+  scan_axis: int = 0
+  cycle: int = 3
 
   def __init__(self, **kwargs):
     self.kwargs = kwargs
     self.planned_sources = []
+    self.executed_groups = []
     self.watched_alive_during_fuse = None
     self.fuse_inputs = []
     _FakeConverter.instances.append(self)
@@ -152,6 +157,7 @@ class _FakeConverter:
   def _execute_group(self, group, src_flat, tgt_flat):
     """Executes a stub group while tracking source liveness during `fuse_moe`."""
     del tgt_flat
+    self.executed_groups.append(group)
     raw_sources = [src_flat[key] for key in group.source_keys]
     if group.op == "fuse_moe":
       self.fuse_inputs.append(tuple(raw_sources))
@@ -259,14 +265,89 @@ class _FakeTarget:
       jax.tree_util.tree_leaves(updated_weights["layers_0"]["wo"])[0].delete()
 
 
-class LoadAndConvertScannedCheckpointTest(absltest.TestCase):
+class _FakeCheckpointer:
+  """In-memory subset-restore stub matching Orbax `Checkpointer.restore` and `close`."""
+
+  def __init__(self, tree: dict):
+    self._tree = tree
+    self.restore_calls: list[dict] = []
+    self.closed = False
+
+  def restore(self, path, *, item, transforms, restore_args):
+    """Returns requested leaves placed on their configured sharding."""
+    del path
+    assert transforms == {}, f"expected empty transforms dict, got {transforms!r}"
+    flat_item = traverse_util.flatten_dict(item)
+    flat_args = traverse_util.flatten_dict(restore_args)
+    self.restore_calls.append({"keys": tuple(flat_item.keys()), "restore_args": dict(flat_args)})
+    flat_src = traverse_util.flatten_dict(self._tree)
+    out = {}
+    for key, arg in flat_args.items():
+      arr = flat_src[key]
+      sharding = getattr(arg, "sharding", None)
+      if sharding is not None and isinstance(arr, jax.Array) and arr.sharding != sharding:
+        arr = jax.device_put(arr, sharding)
+      out[key] = arr
+    return traverse_util.unflatten_dict(out)
+
+  def close(self) -> None:
+    self.closed = True
+
+
+def _make_abstract_model(model: nnx.Module, mesh=None) -> nnx.Module:
+  """Returns an abstract clone of `model` with `ShapeDtypeStruct` leaves and `.mesh` set."""
+  graphdef, state = nnx.split(model)
+  abs_state = jax.tree.map(
+      lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=getattr(a, "sharding", None)),
+      state,
+  )
+  abs_model = nnx.merge(graphdef, abs_state)
+  abs_model.mesh = contextlib.nullcontext() if mesh is None else mesh
+  return abs_model
+
+
+def _make_streaming_fixture(model: nnx.Module, *, wrap_base: bool = False, mesh=None):
+  """Builds `(abstract_model, ckptr, metadata)` for stubbing streaming `_load`."""
+  pure_params = nnx.to_pure_dict(nnx.state(model, nnx.Param))
+  root_tree = {"base": pure_params} if wrap_base else pure_params
+  meta_tree = jax.tree.map(
+      lambda a: ocp.metadata.ArrayMetadata(name="", directory=None, shape=a.shape, dtype=a.dtype, sharding=None),
+      root_tree,
+  )
+  metadata = pytypes.SimpleNamespace(item_metadata=pytypes.SimpleNamespace(tree=meta_tree))
+  return _make_abstract_model(model, mesh=mesh), _FakeCheckpointer(root_tree), metadata
+
+
+def _stub_cfg(path: str = "/ckpt/items", *, use_m3_model: bool = False):
+  return pytypes.SimpleNamespace(load_parameters_path=path, use_m3_model=use_m3_model)
+
+
+@contextlib.contextmanager
+def _patch_streaming_restore(model: nnx.Module, *, cfg=None, wrap_base: bool = False, mesh=None):
+  """Patches `create_nnx_abstract_model` and `_resolve_pretrained_restore_checkpointer_and_metadata`."""
+  if mesh is None:
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()), ("fsdp",))
+  abs_model, ckptr, metadata = _make_streaming_fixture(model, wrap_base=wrap_base, mesh=mesh)
+  mcu = scanned_checkpoint_loader.model_creation_utils
+  with (
+      mock.patch.object(mcu, "create_nnx_abstract_model", return_value=(lambda: abs_model, abs_model)) as create_abs,
+      mock.patch.object(
+          mcu, "_resolve_pretrained_restore_checkpointer_and_metadata", return_value=(ckptr, metadata)
+      ) as resolve_ckptr,
+      mock.patch.object(mcu, "_is_pathways_backend", return_value=False),
+      mock.patch.object(mcu, "from_pretrained", side_effect=AssertionError("from_pretrained must not be called")),
+  ):
+    yield create_abs, resolve_ckptr, ckptr, cfg
+
+
+class LoadAndConvertScannedCheckpointTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
     _FakeConverter.instances = []
 
-  def _load(self, model, target, converter_cls=_FakeConverter, **kwargs):
-    """Invokes `load_and_convert_scanned_checkpoint` with mocked config/restore."""
+  def _load(self, model, target, converter_cls=_FakeConverter, *, cfg=None, **kwargs):
+    """Invokes `load_and_convert_scanned_checkpoint` with mocked config and streaming restore."""
     args = {
         "mesh_tp": 2,
         "ckpt_prefuse_moe": False,
@@ -274,25 +355,14 @@ class LoadAndConvertScannedCheckpointTest(absltest.TestCase):
         "maxtext_config_overrides": {"model_name": "qwen3-test"},
     }
     args.update(kwargs)
+    scanned_cfg = _stub_cfg() if cfg is None else cfg
     with (
-        mock.patch.object(
-            scanned_checkpoint_loader.pyconfig,
-            "initialize",
-            return_value=mock.sentinel.scanned_cfg,
-        ) as init_cfg,
-        mock.patch.object(
-            scanned_checkpoint_loader.model_creation_utils,
-            "from_pretrained",
-            return_value=(model, mock.sentinel.mesh),
-        ) as from_pretrained,
-        mock.patch.object(
-            scanned_checkpoint_loader,
-            "MaxTextToMaxTextConverter",
-            converter_cls,
-        ),
+        mock.patch.object(scanned_checkpoint_loader.pyconfig, "initialize", return_value=scanned_cfg) as init_cfg,
+        _patch_streaming_restore(model, cfg=scanned_cfg) as (create_abs, _, ckptr, _),
+        mock.patch.object(scanned_checkpoint_loader, "MaxTextToMaxTextConverter", converter_cls),
     ):
       scanned_checkpoint_loader.load_and_convert_scanned_checkpoint("/ckpt/items", target, **args)
-    return init_cfg, from_pretrained
+    return init_cfg, create_abs, ckptr, scanned_cfg
 
   def test_loads_scanned_checkpoint_and_frees_sources(self):
     model = _ScannedModel(prefused=False)
@@ -306,9 +376,10 @@ class LoadAndConvertScannedCheckpointTest(absltest.TestCase):
     stat = target.state.to_pure_dict()["stat"]
 
     with mock.patch.object(jax, "clear_caches") as clear_caches:
-      init_cfg, from_pretrained = self._load(model, target)
+      init_cfg, create_abs, ckptr, scanned_cfg = self._load(model, target)
 
     clear_caches.assert_not_called()
+    self.assertTrue(ckptr.closed)
     init_args, init_kwargs = init_cfg.call_args
     self.assertEqual(init_args, (["", os.path.join(MAXTEXT_CONFIGS_DIR, "base.yml")],))
     self.assertEqual(
@@ -323,8 +394,8 @@ class LoadAndConvertScannedCheckpointTest(absltest.TestCase):
             "model_call_mode": "",
         },
     )
-    from_pretrained.assert_called_once_with(
-        mock.sentinel.scanned_cfg,
+    create_abs.assert_called_once_with(
+        scanned_cfg,
         devices=jax.devices(),
         model_mode=MODEL_MODE_AUTOREGRESSIVE,
     )
@@ -333,7 +404,7 @@ class LoadAndConvertScannedCheckpointTest(absltest.TestCase):
     self.assertEqual(
         converter.kwargs,
         {
-            "config": mock.sentinel.scanned_cfg,
+            "config": scanned_cfg,
             "tp": 2,
             "prefuse_moe_weights": True,
             "target_dtype": None,
@@ -365,16 +436,24 @@ class LoadAndConvertScannedCheckpointTest(absltest.TestCase):
     )
 
   def test_custom_base_config_path_is_forwarded(self):
-    init_cfg, _ = self._load(_ScannedModel(prefused=False), _FakeTarget(), base_config_path="/custom/base.yml")
+    init_cfg, _, _, _ = self._load(_ScannedModel(prefused=False), _FakeTarget(), base_config_path="/custom/base.yml")
     init_args, _ = init_cfg.call_args
     self.assertEqual(init_args, (["", "/custom/base.yml"],))
 
-  def test_prefused_moe_wi_stays_alive_until_its_group_ran(self):
+  def test_rejects_use_m3_model_before_freeing_target(self):
+    target = _FakeTarget()
+    placeholder = target.state.to_pure_dict()["layers_0"]["wo"]
+    with self.assertRaisesRegex(ValueError, "use_m3_model"):
+      self._load(_ScannedModel(prefused=False), target, cfg=_stub_cfg(use_m3_model=True))
+    self.assertEqual(target.calls, [])
+    self.assertFalse(placeholder.is_deleted())
+
+  def test_prefused_moe_wi_freed_immediately_after_flat_split(self):
     model = _ScannedModel(prefused=True)
     prefused_wi = nnx.state(model, nnx.Param).to_pure_dict()["layers"]["wi"]
     target = _FakeTarget()
     with mock.patch.object(_FakeConverter, "watched", prefused_wi):
-      init_cfg, _ = self._load(model, target, ckpt_prefuse_moe=True, mesh_tp=2)
+      init_cfg, _, _, _ = self._load(model, target, ckpt_prefuse_moe=True, mesh_tp=2)
 
     _, init_kwargs = init_cfg.call_args
     self.assertTrue(init_kwargs["prefuse_moe_weights"])
@@ -383,7 +462,8 @@ class LoadAndConvertScannedCheckpointTest(absltest.TestCase):
     self.assertNotIn(("layers", "wi"), converter.planned_sources)
     self.assertIn(("layers", "wi_0"), converter.planned_sources)
     self.assertIn(("layers", "wi_1"), converter.planned_sources)
-    self.assertTrue(converter.watched_alive_during_fuse)
+    # Single-use flat pre-fused `wi` is popped and freed right after slicing, before `_execute_group`.
+    self.assertFalse(converter.watched_alive_during_fuse)
     self.assertTrue(prefused_wi.is_deleted())
     self.assertLen(converter.fuse_inputs, 1)
     for sliced_half in converter.fuse_inputs[0]:
@@ -453,8 +533,9 @@ class LoadAndConvertScannedCheckpointTest(absltest.TestCase):
     self.assertNotIn(("layers", "local_layers", "wi"), converter.planned_sources)
     self.assertTrue(converter.watched_alive_during_fuse)
     self.assertLen(converter.fuse_inputs, 2)
-    self.assertIs(converter.fuse_inputs[0][0], converter.fuse_inputs[1][0])
-    self.assertIs(converter.fuse_inputs[0][1], converter.fuse_inputs[1][1])
+    # Each cycle slot is sliced independently (avoiding duplicating the full nested tensor).
+    self.assertIsNot(converter.fuse_inputs[0][0], converter.fuse_inputs[1][0])
+    self.assertEqual(converter.executed_groups[0].local_index, None)
     self.assertTrue(prefused_wi.is_deleted())
     self.assertTrue(scanned_wo.is_deleted())
     for sliced_pair in converter.fuse_inputs:
@@ -495,7 +576,7 @@ class LoadAndConvertScannedCheckpointTest(absltest.TestCase):
       self._load(model, target, ckpt_prefuse_moe=True, mesh_tp=2)
 
     converter = _FakeConverter.instances[0]
-    # `slot0_wi` is alive during slot 0's `fuse_moe`, then freed before slot 1's `fuse_moe`.
+    # Single-use flat `slot0_wi` is popped and freed right after splitting, before slot 0's `fuse_moe`.
     self.assertFalse(converter.watched_alive_during_fuse)
     for arr in (slot0_wi, slot0_wo, slot1_wi, slot1_wo):
       self.assertTrue(arr.is_deleted())
@@ -541,25 +622,25 @@ class LoadAndConvertScannedCheckpointTest(absltest.TestCase):
 
     seen_during_restore = []
 
-    def fake_from_pretrained(cfg, **kwargs):
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()), ("fsdp",))
+
+    def fake_create_abs(cfg, **kwargs):
       del cfg, kwargs
       current = scanned_checkpoint_loader.model_creation_utils.get_nnx_create_model_fn
       seen_during_restore.append(current)
-      return current()(), mock.sentinel.mesh
+      abs_model = _make_abstract_model(current()(), mesh=mesh)
+      return (lambda: abs_model), abs_model
 
+    model = _ScannedModel(prefused=False)
+    _, ckptr, metadata = _make_streaming_fixture(model, mesh=mesh)
+    mcu = scanned_checkpoint_loader.model_creation_utils
     with (
-        mock.patch.object(
-            scanned_checkpoint_loader.model_creation_utils,
-            "get_nnx_create_model_fn",
-            orig_get_create_fn,
-            create=True,
-        ),
-        mock.patch.object(scanned_checkpoint_loader.pyconfig, "initialize", return_value=mock.sentinel.scanned_cfg),
+        mock.patch.object(mcu, "get_nnx_create_model_fn", orig_get_create_fn, create=True),
+        mock.patch.object(scanned_checkpoint_loader.pyconfig, "initialize", return_value=_stub_cfg()),
+        mock.patch.object(mcu, "_resolve_pretrained_restore_checkpointer_and_metadata", return_value=(ckptr, metadata)),
         mock.patch.object(scanned_checkpoint_loader, "MaxTextToMaxTextConverter", _FakeConverter),
     ):
-      with mock.patch.object(
-          scanned_checkpoint_loader.model_creation_utils, "from_pretrained", side_effect=fake_from_pretrained
-      ):
+      with mock.patch.object(mcu, "create_nnx_abstract_model", side_effect=fake_create_abs):
         scanned_checkpoint_loader._load(  # pylint: disable=protected-access
             "/ckpt/items",
             _FakeTarget(),
@@ -572,16 +653,14 @@ class LoadAndConvertScannedCheckpointTest(absltest.TestCase):
         )
       self.assertLen(seen_during_restore, 1)
       self.assertIsNot(seen_during_restore[0], orig_get_create_fn)
-      self.assertIs(scanned_checkpoint_loader.model_creation_utils.get_nnx_create_model_fn, orig_get_create_fn)
+      self.assertIs(mcu.get_nnx_create_model_fn, orig_get_create_fn)
 
-      def failing_from_pretrained(cfg, **kwargs):
+      def failing_create_abs(cfg, **kwargs):
         del cfg, kwargs
-        self.assertIsNot(scanned_checkpoint_loader.model_creation_utils.get_nnx_create_model_fn, orig_get_create_fn)
+        self.assertIsNot(mcu.get_nnx_create_model_fn, orig_get_create_fn)
         raise RuntimeError("restore boom")
 
-      with mock.patch.object(
-          scanned_checkpoint_loader.model_creation_utils, "from_pretrained", side_effect=failing_from_pretrained
-      ):
+      with mock.patch.object(mcu, "create_nnx_abstract_model", side_effect=failing_create_abs):
         with self.assertRaisesRegex(RuntimeError, "restore boom"):
           scanned_checkpoint_loader._load(  # pylint: disable=protected-access
               "/ckpt/items",
@@ -593,7 +672,7 @@ class LoadAndConvertScannedCheckpointTest(absltest.TestCase):
               fp8_moe=False,
               unstack_local_layers=True,
           )
-      self.assertIs(scanned_checkpoint_loader.model_creation_utils.get_nnx_create_model_fn, orig_get_create_fn)
+      self.assertIs(mcu.get_nnx_create_model_fn, orig_get_create_fn)
 
   def test_freed_vllm_weight_fails_the_load(self):
     target = _FakeTarget(free_on_update=True)
@@ -620,6 +699,288 @@ class LoadAndConvertScannedCheckpointTest(absltest.TestCase):
         _FakeConverter._build_plan,  # pylint: disable=protected-access
     )
     self.assertEqual(target.calls, ["delete_cache"])
+
+  def test_failure_on_flat_split_prefused_wi_frees_slices_and_closes_ckptr(self):
+    class _RaisingFuseConverter(_FakeConverter):
+
+      def _execute_group(self, group, src_flat, tgt_flat):
+        self.fuse_inputs.append(tuple(src_flat[k] for k in group.source_keys))
+        raise ValueError("fuse boom")
+
+    model = _ScannedModel(prefused=True)
+    prefused_wi = nnx.state(model, nnx.Param).to_pure_dict()["layers"]["wi"]
+    target = _FakeTarget()
+    scanned_cfg = _stub_cfg()
+    with (
+        mock.patch.object(scanned_checkpoint_loader.pyconfig, "initialize", return_value=scanned_cfg),
+        _patch_streaming_restore(model, cfg=scanned_cfg) as (_, _, ckptr, _),
+        mock.patch.object(scanned_checkpoint_loader, "MaxTextToMaxTextConverter", _RaisingFuseConverter),
+        mock.patch.object(_RaisingFuseConverter, "groups", (_WI_GROUP, _WO_GROUP)),
+    ):
+      with self.assertRaisesRegex(ValueError, "fuse boom"):
+        scanned_checkpoint_loader.load_and_convert_scanned_checkpoint(
+            "/ckpt/items",
+            target,
+            mesh_tp=2,
+            ckpt_prefuse_moe=True,
+            fp8_moe=False,
+            maxtext_config_overrides={"model_name": "qwen3-test"},
+        )
+    self.assertTrue(prefused_wi.is_deleted())
+    self.assertTrue(ckptr.closed)
+    for half in _FakeConverter.instances[0].fuse_inputs[0]:
+      self.assertTrue(half.is_deleted())
+    self.assertIs(_FakeConverter.instances[0]._execute_group.__func__, _RaisingFuseConverter._execute_group)  # pylint: disable=protected-access
+
+  def test_failure_on_cpu_staged_nested_expert_frees_loaded_and_temps(self):
+    class _NestedExpertModel(nnx.Module):
+
+      def __init__(self):
+        self.layers = _TreeModule({"local_layers": {"wi": jnp.arange(float(2 * 2 * 2 * 4 * 8)).reshape(2, 2, 2, 4, 8)}})
+
+    class _RaisingNestedConverter(_FakeConverter):
+      """Stub converter that fails on the first nested group."""
+
+      scan_axis = 1
+      cycle = 3
+      groups = (
+          _Group("slice", (("layers", "local_layers", "wi"),), (("layers_0", "wi"),), local_index=0),
+          _Group("slice", (("layers", "local_layers", "wi"),), (("layers_1", "wi"),), local_index=1),
+      )
+
+      def _execute_group(self, group, src_flat, tgt_flat):
+        self.fuse_inputs.append(tuple(src_flat[k] for k in group.source_keys))
+        raise ValueError("nested boom")
+
+    model = _NestedExpertModel()
+    raw_wi = nnx.state(model, nnx.Param).to_pure_dict()["layers"]["local_layers"]["wi"]
+    target = _FakeTarget()
+    scanned_cfg = _stub_cfg()
+    with (
+        mock.patch.object(scanned_checkpoint_loader.pyconfig, "initialize", return_value=scanned_cfg),
+        _patch_streaming_restore(model, cfg=scanned_cfg) as (_, _, ckptr, _),
+        mock.patch.object(scanned_checkpoint_loader, "MaxTextToMaxTextConverter", _RaisingNestedConverter),
+    ):
+      with self.assertRaisesRegex(ValueError, "nested boom"):
+        scanned_checkpoint_loader.load_and_convert_scanned_checkpoint(
+            "/ckpt/items",
+            target,
+            mesh_tp=1,
+            ckpt_prefuse_moe=True,
+            fp8_moe=False,
+            maxtext_config_overrides={"model_name": "qwen3-test"},
+        )
+    self.assertTrue(raw_wi.is_deleted())
+    self.assertTrue(ckptr.closed)
+    self.assertTrue(_FakeConverter.instances[0].fuse_inputs[0][0].is_deleted())
+    self.assertIs(_FakeConverter.instances[0]._execute_group.__func__, _RaisingNestedConverter._execute_group)  # pylint: disable=protected-access
+
+  @parameterized.parameters(None, pytypes.SimpleNamespace(item_metadata=None))
+  def test_missing_metadata_leaves_target_untouched_and_closes_ckptr(self, bad_metadata):
+    model = _ScannedModel(prefused=False)
+    abs_model = _make_abstract_model(model)
+    ckptr = _FakeCheckpointer({})
+    target = _FakeTarget()
+    placeholder = target.state.to_pure_dict()["layers_0"]["wo"]
+    mcu = scanned_checkpoint_loader.model_creation_utils
+    with (
+        mock.patch.object(scanned_checkpoint_loader.pyconfig, "initialize", return_value=_stub_cfg()),
+        mock.patch.object(mcu, "create_nnx_abstract_model", return_value=(lambda: abs_model, abs_model)),
+        mock.patch.object(
+            mcu, "_resolve_pretrained_restore_checkpointer_and_metadata", return_value=(ckptr, bad_metadata)
+        ),
+    ):
+      with self.assertRaisesRegex(ValueError, "No valid Orbax checkpoint"):
+        scanned_checkpoint_loader.load_and_convert_scanned_checkpoint(
+            "/ckpt/items",
+            target,
+            mesh_tp=1,
+            ckpt_prefuse_moe=False,
+            fp8_moe=False,
+            maxtext_config_overrides={"model_name": "qwen3-test"},
+        )
+    self.assertEqual(target.calls, [])
+    self.assertFalse(placeholder.is_deleted())
+    self.assertTrue(ckptr.closed)
+
+  def test_invalid_nested_slot_axis_raises_conversion_plan_error(self):
+    class _BadSlotModel(nnx.Module):
+
+      def __init__(self):
+        # Expected cycle - 1 = 2 slots on axis 2, supply 4 instead.
+        self.layers = _TreeModule({"local_layers": {"wo": jnp.zeros((2, 2, 4, 4, 4))}})
+
+    class _BadSlotConverter(_FakeConverter):
+      scan_axis = 1
+      cycle = 3
+      groups = (_Group("slice", (("layers", "local_layers", "wo"),), (("layers_0", "wo"),), local_index=0),)
+
+    with self.assertRaises(scanned_checkpoint_loader.ConversionPlanError):
+      self._load(_BadSlotModel(), _FakeTarget(), converter_cls=_BadSlotConverter, ckpt_prefuse_moe=False, mesh_tp=1)
+
+  @parameterized.named_parameters(
+      {
+          "testcase_name": "qwen3_5_nested_unfused_uses_max_not_sum",
+          "leaves": {
+              "wi_0": jax.ShapeDtypeStruct((15, 3, 512, 4096, 1024), jnp.bfloat16),
+              "wi_1": jax.ShapeDtypeStruct((15, 3, 512, 4096, 1024), jnp.bfloat16),
+          },
+          "meta_dtype": None,
+          "configured_gb": 64,
+          "expected_gbs": [64, 194],
+      },
+      {
+          "testcase_name": "exact_boundary_equals_configured",
+          "leaves": {"wi_0": jax.ShapeDtypeStruct((1, 1, 1, 1000, 32_000_000), jnp.bfloat16)},
+          "meta_dtype": None,
+          "configured_gb": 64,
+          "expected_gbs": [64, 65],
+      },
+      {
+          "testcase_name": "one_byte_below_boundary_unchanged",
+          "leaves": {"wi_0": jax.ShapeDtypeStruct((1, 1, 1, 1, 63_999_999_999), jnp.uint8)},
+          "meta_dtype": None,
+          "configured_gb": 64,
+          "expected_gbs": [64],
+      },
+      {
+          "testcase_name": "wider_disk_metadata_dtype",
+          "leaves": {"wi_0": jax.ShapeDtypeStruct((15, 3, 512, 4096, 1024), jnp.bfloat16)},
+          "meta_dtype": jnp.float32,
+          "configured_gb": 256,
+          "expected_gbs": [256, 387],
+      },
+      {
+          "testcase_name": "caller_higher_limit_not_lowered",
+          "leaves": {
+              "wi_0": jax.ShapeDtypeStruct((15, 3, 512, 4096, 1024), jnp.bfloat16),
+              "wi_1": jax.ShapeDtypeStruct((15, 3, 512, 4096, 1024), jnp.bfloat16),
+          },
+          "meta_dtype": None,
+          "configured_gb": 256,
+          "expected_gbs": [256],
+      },
+  )
+  def test_cpu_staging_concurrent_gb_floor(self, leaves, meta_dtype, configured_gb, expected_gbs):
+    class _AbstractNestedModel(nnx.Module):
+
+      def __init__(self):
+        self.layers = _TreeModule({"local_layers": dict(leaves)})
+
+    class _NoopConverter(_FakeConverter):
+      groups = ()
+
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()), ("fsdp",))
+    abs_model = _make_abstract_model(_AbstractNestedModel(), mesh=mesh)
+    meta_tree = {
+        "layers": {
+            "local_layers": {
+                k: ocp.metadata.ArrayMetadata(
+                    name="", directory=None, shape=v.shape, dtype=meta_dtype or v.dtype, sharding=None
+                )
+                for k, v in leaves.items()
+            }
+        }
+    }
+    metadata = pytypes.SimpleNamespace(item_metadata=pytypes.SimpleNamespace(tree=meta_tree))
+    seen_gbs: list[int] = []
+    ckptrs: list[_FakeCheckpointer] = []
+    mcu = scanned_checkpoint_loader.model_creation_utils
+
+    def _init_cfg(_argv, **overrides):
+      return pytypes.SimpleNamespace(
+          load_parameters_path="/ckpt/items",
+          use_m3_model=False,
+          checkpoint_storage_concurrent_gb=overrides.get("checkpoint_storage_concurrent_gb", configured_gb),
+      )
+
+    def _resolve_ckptr(cfg, **_kwargs):
+      seen_gbs.append(cfg.checkpoint_storage_concurrent_gb)
+      ckptr = _FakeCheckpointer({})
+      ckptrs.append(ckptr)
+      return ckptr, metadata
+
+    with (
+        mock.patch.object(scanned_checkpoint_loader.pyconfig, "initialize", side_effect=_init_cfg),
+        mock.patch.object(mcu, "create_nnx_abstract_model", return_value=(lambda: abs_model, abs_model)),
+        mock.patch.object(mcu, "_resolve_pretrained_restore_checkpointer_and_metadata", side_effect=_resolve_ckptr),
+        mock.patch.object(mcu, "_is_pathways_backend", return_value=False),
+        mock.patch.object(jax, "process_count", return_value=1),
+        mock.patch.object(scanned_checkpoint_loader, "MaxTextToMaxTextConverter", _NoopConverter),
+    ):
+      scanned_checkpoint_loader._load(  # pylint: disable=protected-access
+          "/ckpt/items",
+          _FakeTarget(),
+          config_argv=["", "base.yml"],
+          restore_overrides={"checkpoint_storage_concurrent_gb": configured_gb},
+          split_keys=lambda _s, _t, _p: (),
+          tp=1,
+          fp8_moe=False,
+          unstack_local_layers=False,
+      )
+    self.assertEqual(seen_gbs, expected_gbs)
+    self.assertTrue(all(c.closed for c in ckptrs))
+
+  @parameterized.named_parameters(
+      ("flat_unstacked", (15, 3, 512, 4096, 1024), True, False, 1),
+      ("rank4_non_nested", (15, 512, 4096, 2048), False, False, 1),
+      ("pathways", (15, 3, 512, 4096, 1024), False, True, 1),
+      ("multihost", (15, 3, 512, 4096, 1024), False, False, 2),
+  )
+  def test_cpu_staging_concurrent_gb_unchanged_without_cpu_staging(
+      self, shape, unstack_local_layers, is_pathways, proc_count
+  ):
+    leaf = jax.ShapeDtypeStruct(shape, jnp.bfloat16)
+
+    class _AbstractModel(nnx.Module):
+
+      def __init__(self):
+        self.layers = _TreeModule({"local_layers": {"wi_0": leaf}})
+
+    class _NoopConverter(_FakeConverter):
+      groups = ()
+
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()), ("fsdp",))
+    abs_model = _make_abstract_model(_AbstractModel(), mesh=mesh)
+    meta_tree = {
+        "layers": {
+            "local_layers": {
+                "wi_0": ocp.metadata.ArrayMetadata(
+                    name="", directory=None, shape=leaf.shape, dtype=leaf.dtype, sharding=None
+                )
+            }
+        }
+    }
+    metadata = pytypes.SimpleNamespace(item_metadata=pytypes.SimpleNamespace(tree=meta_tree))
+    seen_gbs: list[int] = []
+    mcu = scanned_checkpoint_loader.model_creation_utils
+    cfg = pytypes.SimpleNamespace(
+        load_parameters_path="/ckpt/items", use_m3_model=False, checkpoint_storage_concurrent_gb=64
+    )
+
+    def _resolve_ckptr(resolved_cfg, **_kwargs):
+      seen_gbs.append(resolved_cfg.checkpoint_storage_concurrent_gb)
+      return _FakeCheckpointer({}), metadata
+
+    with (
+        mock.patch.object(scanned_checkpoint_loader.pyconfig, "initialize", return_value=cfg),
+        mock.patch.object(mcu, "create_nnx_abstract_model", return_value=(lambda: abs_model, abs_model)),
+        mock.patch.object(mcu, "_resolve_pretrained_restore_checkpointer_and_metadata", side_effect=_resolve_ckptr),
+        mock.patch.object(mcu, "_is_pathways_backend", return_value=is_pathways),
+        mock.patch.object(jax, "process_count", return_value=proc_count),
+        mock.patch.object(scanned_checkpoint_loader, "MaxTextToMaxTextConverter", _NoopConverter),
+    ):
+      scanned_checkpoint_loader._load(  # pylint: disable=protected-access
+          "/ckpt/items",
+          _FakeTarget(),
+          config_argv=["", "base.yml"],
+          restore_overrides={"checkpoint_storage_concurrent_gb": 64},
+          split_keys=lambda _s, _t, _p: (),
+          tp=1,
+          fp8_moe=False,
+          unstack_local_layers=unstack_local_layers,
+      )
+    self.assertEqual(seen_gbs, [64])
 
 
 class PrefusedWiKeysToSplitTest(absltest.TestCase):
@@ -889,12 +1250,11 @@ class ScannedCheckpointLoaderIntegrationTest(absltest.TestCase):
         target = _RolloutModelTarget(tgt_model_params, kv_cache)
         self.assertIsInstance(target, scanned_checkpoint_loader.ScannedCheckpointTarget)
 
+        cfg.load_parameters_path = "/ckpt/hybrid"
         with (
             mock.patch.object(scanned_checkpoint_loader.pyconfig, "initialize", return_value=cfg),
-            mock.patch.object(
-                scanned_checkpoint_loader.model_creation_utils,
-                "from_pretrained",
-                return_value=(scanned_model, mock.sentinel.mesh),
+            _patch_streaming_restore(
+                scanned_model, cfg=cfg, wrap_base=True, mesh=src_mesh if use_named_sharding else None
             ),
         ):
           scanned_checkpoint_loader.load_and_convert_scanned_checkpoint(
@@ -1124,7 +1484,13 @@ def _save(directory: str, params: dict, *, flavor: str, use_ocdbt: bool = True, 
 
 
 def _rollout_target(
-    maxtext_config: dict, *, prefuse: bool, shard_wi: bool, shard_wo: bool = False, sampler_reinit: bool = False
+    maxtext_config: dict,
+    *,
+    prefuse: bool,
+    shard_wi: bool,
+    shard_wo: bool = False,
+    sampler_reinit: bool = False,
+    fp8_moe: bool = False,
 ) -> "_RolloutModelTarget":
   """Builds a zero-filled unscanned rollout target of the model on a 2x2 CPU mesh.
 
@@ -1135,11 +1501,12 @@ def _rollout_target(
       weights are replicated unless `shard_wo` is set.
     shard_wo: Whether to shard each MoE `wo` 2 ways on its intermediate axis (axis 1).
     sampler_reinit: Whether to expose `reinitialize_cache` like `VllmSampler`.
+    fp8_moe: Whether to enable FP8 MoE weights and scales on the rollout target.
 
   Returns:
     The target.
   """
-  cfg = _pyconfig(maxtext_config, scan_layers=False, prefuse_moe_weights=prefuse)
+  cfg = _pyconfig(maxtext_config, scan_layers=False, prefuse_moe_weights=prefuse, fp8_moe=fp8_moe)
   _, abstract_model = scanned_checkpoint_loader.model_creation_utils.create_nnx_abstract_model(
       cfg, devices=jax.devices(), model_mode=MODEL_MODE_AUTOREGRESSIVE
   )
@@ -1265,7 +1632,7 @@ class LoadScannedCheckpointSubprocessTest(absltest.TestCase):
     self.assertEqual(result.returncode, 0, report)
     ran = _RAN.search(result.stdout)
     self.assertIsNotNone(ran, f"child did not report a completed run\n{report}")
-    self.assertEqual(int(ran.group(1)), 27, f"unexpected child test count\n{report}")
+    self.assertEqual(int(ran.group(1)), 46, f"unexpected child test count\n{report}")
 
 
 @unittest.skipUnless(_REAL_MODEL_CREATION, "needs the real `model_creation_utils` (TF/Orbax deps)")
@@ -1279,18 +1646,12 @@ class LoadScannedCheckpointTest(_CHILD_TEST_BASE):
     cls.qwen3_5_params = _random_scanned_params(_TINY_QWEN3_5_MOE)
 
   def _load(self, step_dir, target, maxtext_config):
-    """Loads `step_dir` into `target`, spying on `from_pretrained` and the split keys.
-
-    Returns:
-      `(restore_cfg, split_keys, was_unstacked)`: the config `from_pretrained`
-      restored with, the pre-fused `wi` keys the loader split, and whether
-      `get_nnx_create_model_fn` was wrapped for flat-cycle unstacking during
-      `from_pretrained`.
-    """
+    """Loads `step_dir` into `target`, spying on abstract creation and the split keys."""
     split_keys = []
     pick_split_keys = scanned_checkpoint_loader._prefused_wi_keys_to_split  # pylint: disable=protected-access
-    orig_get_fn = scanned_checkpoint_loader.model_creation_utils.get_nnx_create_model_fn
-    orig_from_pretrained = scanned_checkpoint_loader.model_creation_utils.from_pretrained
+    mcu = scanned_checkpoint_loader.model_creation_utils
+    orig_get_fn = mcu.get_nnx_create_model_fn
+    orig_create_abs = mcu.create_nnx_abstract_model
     was_unstacked = []
 
     def _spy_split(*args):
@@ -1298,22 +1659,19 @@ class LoadScannedCheckpointTest(_CHILD_TEST_BASE):
       split_keys.extend(keys)
       return keys
 
-    def _spy_from_pretrained(*args, **kwargs):
-      was_unstacked.append(scanned_checkpoint_loader.model_creation_utils.get_nnx_create_model_fn is not orig_get_fn)
-      return orig_from_pretrained(*args, **kwargs)
+    def _spy_create_abs(*args, **kwargs):
+      was_unstacked.append(mcu.get_nnx_create_model_fn is not orig_get_fn)
+      return orig_create_abs(*args, **kwargs)
 
     with (
-        mock.patch.object(
-            scanned_checkpoint_loader.model_creation_utils,
-            "from_pretrained",
-            side_effect=_spy_from_pretrained,
-        ) as from_pretrained,
+        mock.patch.object(mcu, "create_nnx_abstract_model", side_effect=_spy_create_abs) as create_abs,
+        mock.patch.object(mcu, "from_pretrained", side_effect=AssertionError("from_pretrained must not be called")),
         mock.patch.object(scanned_checkpoint_loader, "_prefused_wi_keys_to_split", _spy_split),
     ):
       scanned_checkpoint_loader.load_scanned_checkpoint(step_dir, target, maxtext_config)
-    from_pretrained.assert_called_once()
-    self.assertIs(scanned_checkpoint_loader.model_creation_utils.get_nnx_create_model_fn, orig_get_fn)
-    return from_pretrained.call_args.args[0], split_keys, was_unstacked[0]
+    self.assertGreaterEqual(create_abs.call_count, 2)
+    self.assertIs(mcu.get_nnx_create_model_fn, orig_get_fn)
+    return create_abs.call_args_list[-1].args[0], split_keys, was_unstacked[-1]
 
   def _assert_loaded(self, target, expected, *, expected_finish_call: str = "update_params"):
     loaded = traverse_util.flatten_dict(nnx.to_pure_dict(target.transformer_state))
@@ -1516,6 +1874,452 @@ class LoadScannedCheckpointTest(_CHILD_TEST_BASE):
           step_dir, target, {**_TINY_QWEN3_5_MOE, "prefuse_moe_weights": True}
       )
     self.assertEqual(target.calls, [])
+
+  @parameterized.named_parameters(
+      ("flat_prefused_bf16", True, True, False),
+      ("flat_prefused_fp8", True, True, True),
+      ("nested_unfused_bf16", False, False, False),
+      ("nested_unfused_fp8", False, False, True),
+  )
+  def test_bitwise_equivalence_with_eager_from_pretrained(self, flat_cycle, ckpt_prefused, fp8_moe):
+    bf16_cfg = {**_TINY_QWEN3_5_MOE, "dtype": "bfloat16", "weight_dtype": "bfloat16"}
+    base_params = jax.tree.map(lambda a: a.astype(jnp.bfloat16), self.qwen3_5_params)
+    params = _to_flat_cycle_params(base_params) if flat_cycle else base_params
+    if ckpt_prefused:
+      params = _prefuse(params)
+    step_dir = _save(
+        self.create_tempdir().full_path, params, flavor="nnx_rl_model_params", use_ocdbt=False, use_zarr3=False
+    )
+    eager_cfg = _pyconfig(
+        bf16_cfg,
+        scan_layers=True,
+        prefuse_moe_weights=ckpt_prefused,
+        fp8_moe=False,
+        moe_quant_dtype="bf16",
+        load_parameters_path=os.path.join(step_dir, "model_params"),
+        checkpoint_storage_use_ocdbt=False,
+        checkpoint_storage_use_zarr3=False,
+    )
+    eager_target = _rollout_target(bf16_cfg, prefuse=True, shard_wi=False, fp8_moe=fp8_moe)
+    with scanned_checkpoint_loader._unstacked_local_layers(flat_cycle):  # pylint: disable=protected-access
+      eager_model, _ = scanned_checkpoint_loader.model_creation_utils.from_pretrained(
+          eager_cfg, devices=jax.devices(), model_mode=MODEL_MODE_AUTOREGRESSIVE
+      )
+    eager_conv = scanned_checkpoint_loader.MaxTextToMaxTextConverter(
+        config=eager_cfg, tp=1, prefuse_moe_weights=True, target_dtype=None, fp8_moe=fp8_moe
+    )
+    eager_out = traverse_util.flatten_dict(
+        jax.tree.map(
+            lambda p: np.asarray(p[...]),
+            eager_conv.convert(nnx.state(eager_model, nnx.Param), target_state=eager_target.transformer_state),
+            is_leaf=lambda x: isinstance(x, nnx.Variable),
+        )
+    )
+    stream_target = _rollout_target(bf16_cfg, prefuse=True, shard_wi=False, fp8_moe=fp8_moe, sampler_reinit=True)
+    scanned_checkpoint_loader.load_scanned_checkpoint(
+        step_dir, stream_target, {**bf16_cfg, "prefuse_moe_weights": True, "fp8_moe": fp8_moe}
+    )
+    got = traverse_util.flatten_dict(nnx.to_pure_dict(stream_target.transformer_state))
+    got.pop(("model", "kv_cache"))
+    self.assertEqual(set(got), set(eager_out))
+    for key, want in eager_out.items():
+      np.testing.assert_array_equal(np.asarray(got[key]), want, err_msg=".".join(map(str, key)))
+
+  @parameterized.product(flavor=["linen", "nnx_rl_model_params"], ocdbt_zarr3=[False, True])
+  def test_subset_restore_round_trip_formats(self, flavor, ocdbt_zarr3):
+    step_dir = _save(
+        self.create_tempdir().full_path,
+        self.qwen3_5_params,
+        flavor=flavor,
+        use_ocdbt=ocdbt_zarr3,
+        use_zarr3=ocdbt_zarr3,
+    )
+    target = _rollout_target(_TINY_QWEN3_5_MOE, prefuse=True, shard_wi=False)
+    expected = _expected_weights(
+        _TINY_QWEN3_5_MOE, self.qwen3_5_params, _rollout_target(_TINY_QWEN3_5_MOE, prefuse=True, shard_wi=False)
+    )
+    restore_cfg, _, _ = self._load(step_dir, target, {**_TINY_QWEN3_5_MOE, "prefuse_moe_weights": True})
+    self.assertEqual(restore_cfg.checkpoint_storage_use_ocdbt, ocdbt_zarr3)
+    self.assertEqual(restore_cfg.checkpoint_storage_use_zarr3, ocdbt_zarr3)
+    self._assert_loaded(target, expected)
+
+  def test_linen_extra_collection_and_nnx_aux_restored(self):
+    flat = traverse_util.flatten_dict(self.params)
+    main_flat = dict(flat)
+    extra_key = ("decoder", "decoder_norm", "scale")
+    aux_key = ("token_embedder", "embedding")
+    extra_tree = traverse_util.unflatten_dict({extra_key: main_flat.pop(extra_key)})
+    aux_tree = traverse_util.unflatten_dict({aux_key: main_flat[aux_key]})
+    # Put stale sentinel in `params/params` for `aux_key` to confirm `nnx_aux/model` takes precedence.
+    main_flat[aux_key] = jnp.full_like(main_flat[aux_key], -999.0)
+    step_dir = self.create_tempdir().full_path
+    ocp.PyTreeCheckpointer(use_ocdbt=False, use_zarr3=False).save(
+        os.path.join(step_dir, "items"),
+        {
+            "params": {"params": traverse_util.unflatten_dict(main_flat), "extra_col": extra_tree},
+            "nnx_aux": {"model": aux_tree},
+        },
+        force=True,
+    )
+    target = _rollout_target(_TINY_MOE, prefuse=True, shard_wi=False)
+    expected = _expected_weights(_TINY_MOE, self.params, _rollout_target(_TINY_MOE, prefuse=True, shard_wi=False))
+    self._load(step_dir, target, {**_TINY_MOE, "prefuse_moe_weights": True})
+    self._assert_loaded(target, expected)
+
+  def test_linen_multicolumn_missing_leaf_fails_before_freeing(self):
+    flat = traverse_util.flatten_dict(self.params)
+    flat.pop(("decoder", "decoder_norm", "scale"))
+    step_dir = self.create_tempdir().full_path
+    ocp.PyTreeCheckpointer(use_ocdbt=False, use_zarr3=False).save(
+        os.path.join(step_dir, "items"),
+        {"params": {"params": traverse_util.unflatten_dict(flat), "extra_col": {"unused": jnp.zeros((1,))}}},
+        force=True,
+    )
+    target = _rollout_target(_TINY_MOE, prefuse=True, shard_wi=False)
+    placeholder = traverse_util.flatten_dict(nnx.to_pure_dict(target.transformer_state))[
+        ("model", "decoder", "decoder_norm", "scale")
+    ]
+    with self.assertRaisesRegex(ValueError, "missing 1 model leaves"):
+      scanned_checkpoint_loader.load_scanned_checkpoint(step_dir, target, {**_TINY_MOE, "prefuse_moe_weights": True})
+    self.assertEqual(target.calls, [])
+    self.assertFalse(placeholder.is_deleted())
+
+  def test_nnx_missing_leaf_fails_before_freeing(self):
+    flat = traverse_util.flatten_dict(self.params)
+    flat.pop(("decoder", "decoder_norm", "scale"))
+    step_dir = _save(
+        self.create_tempdir().full_path,
+        traverse_util.unflatten_dict(flat),
+        flavor="nnx_rl_model_params",
+        use_ocdbt=False,
+        use_zarr3=False,
+    )
+    target = _rollout_target(_TINY_MOE, prefuse=True, shard_wi=False)
+    placeholder = traverse_util.flatten_dict(nnx.to_pure_dict(target.transformer_state))[
+        ("model", "decoder", "decoder_norm", "scale")
+    ]
+    with self.assertRaisesRegex(ValueError, "missing 1 model leaves"):
+      scanned_checkpoint_loader.load_scanned_checkpoint(step_dir, target, {**_TINY_MOE, "prefuse_moe_weights": True})
+    self.assertEqual(target.calls, [])
+    self.assertFalse(placeholder.is_deleted())
+
+  @parameterized.named_parameters(("nested", False), ("flat", True))
+  def test_restore_order_and_call_count_qwen3_5(self, flat_cycle):
+    params = _prefuse(_to_flat_cycle_params(self.qwen3_5_params)) if flat_cycle else self.qwen3_5_params
+    step_dir = _save(
+        self.create_tempdir().full_path, params, flavor="nnx_rl_model_params", use_ocdbt=False, use_zarr3=False
+    )
+    target = _rollout_target(_TINY_QWEN3_5_MOE, prefuse=True, shard_wi=False)
+    mcu = scanned_checkpoint_loader.model_creation_utils
+    orig_resolve = mcu._resolve_pretrained_restore_checkpointer_and_metadata  # pylint: disable=protected-access
+    orig_exec = scanned_checkpoint_loader.MaxTextToMaxTextConverter._execute_group  # pylint: disable=protected-access
+    restore_key_batches: list[list[str]] = []
+    live_expert_arrays: list[jax.Array] = []
+    exec_order: list[tuple[tuple[str, ...], int | None]] = []
+
+    class _SpyCkptr:
+      """Checkpointer proxy recording restore batches and live arrays."""
+
+      def __init__(self, inner):
+        self._inner = inner
+
+      def restore(self, path, *, item, transforms, restore_args):
+        self_live = [a for a in live_expert_arrays if not a.is_deleted()]
+        assert not self_live, f"prior expert source still live before next restore ({len(self_live)} arrays)"
+        flat_keys = sorted(".".join(map(str, k)) for k in traverse_util.flatten_dict(item))
+        restore_key_batches.append(flat_keys)
+        out = self._inner.restore(path, item=item, transforms=transforms, restore_args=restore_args)
+        if all(any(tok in k for tok in (".wi.", ".wi_0.", ".wi_1.", ".wo.")) for k in flat_keys):
+          live_expert_arrays.extend(jax.tree_util.tree_leaves(out))
+        return out
+
+      def close(self):
+        if hasattr(self._inner, "close"):
+          self._inner.close()
+
+    def _spy_resolve(cfg, **kwargs):
+      ckptr, meta = orig_resolve(cfg, **kwargs)
+      return _SpyCkptr(ckptr), meta
+
+    def _spy_exec(conv_self, group, src_flat, tgt_flat):
+      if any(
+          k[-1] in ("wi", "wi_0", "wi_1", "wo") and len(k) >= 2 and k[-2] == "routed_experts" for k in group.source_keys
+      ):
+        exec_order.append((tuple(".".join(map(str, k[-3:])) for k in group.source_keys), group.local_index))
+      return orig_exec(conv_self, group, src_flat, tgt_flat)
+
+    with (
+        mock.patch.object(mcu, "_resolve_pretrained_restore_checkpointer_and_metadata", side_effect=_spy_resolve),
+        mock.patch.object(scanned_checkpoint_loader.MaxTextToMaxTextConverter, "_execute_group", _spy_exec),
+    ):
+      scanned_checkpoint_loader.load_scanned_checkpoint(
+          step_dir, target, {**_TINY_QWEN3_5_MOE, "prefuse_moe_weights": True}
+      )
+
+    if flat_cycle:
+      self.assertLen(restore_key_batches, 9)
+      self.assertEqual(
+          restore_key_batches[:8],
+          [[f"base.decoder.layers.layer_{i}.mlp.routed_experts.wi.value"] for i in range(4)]
+          + [[f"base.decoder.layers.layer_{i}.mlp.routed_experts.wo.value"] for i in range(4)],
+      )
+      self.assertGreater(len(restore_key_batches[8]), 1)
+    else:
+      self.assertLen(restore_key_batches, 5)
+      self.assertEqual(
+          restore_key_batches[:4],
+          [
+              [
+                  "base.decoder.layers.local_layers.mlp.routed_experts.wi_0.value",
+                  "base.decoder.layers.local_layers.mlp.routed_experts.wi_1.value",
+              ],
+              [
+                  "base.decoder.layers.global_layer.mlp.routed_experts.wi_0.value",
+                  "base.decoder.layers.global_layer.mlp.routed_experts.wi_1.value",
+              ],
+              ["base.decoder.layers.local_layers.mlp.routed_experts.wo.value"],
+              ["base.decoder.layers.global_layer.mlp.routed_experts.wo.value"],
+          ],
+      )
+      self.assertEqual(
+          [keys for keys, _ in exec_order],
+          [
+              ("mlp.routed_experts.wi_0", "mlp.routed_experts.wi_1"),
+              ("mlp.routed_experts.wi_0", "mlp.routed_experts.wi_1"),
+              ("mlp.routed_experts.wi_0", "mlp.routed_experts.wi_1"),
+              ("mlp.routed_experts.wi_0", "mlp.routed_experts.wi_1"),
+              ("mlp.routed_experts.wo",),
+              ("mlp.routed_experts.wo",),
+              ("mlp.routed_experts.wo",),
+              ("mlp.routed_experts.wo",),
+          ],
+      )
+      self.assertGreater(len(restore_key_batches[4]), 1)
+    self.assertTrue(all(a.is_deleted() for a in live_expert_arrays))
+
+  @parameterized.named_parameters(
+      ("unfused", False, False),
+      ("prefused_unsplit", True, False),
+      ("prefused_split_tp2", True, True),
+  )
+  def test_nested_local_layers_cpu_staging(self, ckpt_prefused, shard_wi):
+    params = _prefuse(self.qwen3_5_params) if ckpt_prefused else self.qwen3_5_params
+    step_dir = _save(
+        self.create_tempdir().full_path, params, flavor="nnx_rl_model_params", use_ocdbt=False, use_zarr3=False
+    )
+    target = _rollout_target(_TINY_QWEN3_5_MOE, prefuse=True, shard_wi=shard_wi)
+    expected = _expected_weights(
+        _TINY_QWEN3_5_MOE, self.qwen3_5_params, _rollout_target(_TINY_QWEN3_5_MOE, prefuse=True, shard_wi=shard_wi)
+    )
+    cpu_dev = jax.local_devices(backend="cpu")[0]
+    expected_cpu_sharding = jax.sharding.SingleDeviceSharding(cpu_dev)
+    mcu = scanned_checkpoint_loader.model_creation_utils
+    orig_resolve = mcu._resolve_pretrained_restore_checkpointer_and_metadata  # pylint: disable=protected-access
+    orig_exec = scanned_checkpoint_loader.MaxTextToMaxTextConverter._execute_group  # pylint: disable=protected-access
+    restore_records: list[tuple[dict, dict]] = []
+    local_wi_5d: list[jax.Array] = []
+    slot_staged_inputs: list[list[jax.Array]] = []
+    local_5d_alive_per_slot: list[bool] = []
+    local_indices_seen: list[int | None] = []
+
+    class _SpyCkptr:
+      """Checkpointer proxy recording restore args and staged 5D arrays."""
+
+      def __init__(self, inner):
+        self._inner = inner
+
+      def restore(self, path, *, item, transforms, restore_args):
+        out = self._inner.restore(path, item=item, transforms=transforms, restore_args=restore_args)
+        flat_args = traverse_util.flatten_dict(restore_args)
+        flat_out = traverse_util.flatten_dict(out)
+        restore_records.append((flat_args, flat_out))
+        for k, v in flat_out.items():
+          if "local_layers" in k and k[-2] in ("wi", "wi_0", "wi_1"):
+            local_wi_5d.append(v)
+        return out
+
+      def close(self):
+        if hasattr(self._inner, "close"):
+          self._inner.close()
+
+    def _spy_exec(conv_self, group, src_flat, tgt_flat):
+      if any("local_layers" in k and k[-1] in ("wi", "wi_0", "wi_1") for k in group.source_keys):
+        local_indices_seen.append(group.local_index)
+        for prev in slot_staged_inputs:
+          for arr in prev:
+            assert arr.is_deleted(), "previous slot staged slice was not freed"
+        local_5d_alive_per_slot.append(all(not a.is_deleted() for a in local_wi_5d))
+        slot_staged_inputs.append([src_flat[k] for k in group.source_keys])
+      return orig_exec(conv_self, group, src_flat, tgt_flat)
+
+    def _spy_resolve(cfg, **kwargs):
+      ckptr, meta = orig_resolve(cfg, **kwargs)
+      return _SpyCkptr(ckptr), meta
+
+    with (
+        mock.patch.object(mcu, "_resolve_pretrained_restore_checkpointer_and_metadata", side_effect=_spy_resolve),
+        mock.patch.object(scanned_checkpoint_loader.MaxTextToMaxTextConverter, "_execute_group", _spy_exec),
+        mock.patch.object(mcu, "_is_pathways_backend", return_value=False),
+        mock.patch.object(jax, "process_count", return_value=1),
+    ):
+      scanned_checkpoint_loader.load_scanned_checkpoint(
+          step_dir, target, {**_TINY_QWEN3_5_MOE, "prefuse_moe_weights": True}
+      )
+
+    self._assert_loaded(target, expected)
+    self.assertEqual(local_indices_seen, [None, None, None])
+    self.assertEqual(local_5d_alive_per_slot, [True, True, True])
+    self.assertTrue(all(a.is_deleted() for a in local_wi_5d))
+    self.assertTrue(all(a.is_deleted() for batch in slot_staged_inputs for a in batch))
+    # First batch is local_layers wi (or wi_0 + wi_1 together): staged on CPU with mesh/mesh_axes cleared.
+    local_wi_args = restore_records[0][0]
+    self.assertLen(local_wi_args, 1 if ckpt_prefused else 2)
+    for arg in local_wi_args.values():
+      self.assertEqual(arg.sharding, expected_cpu_sharding)
+      self.assertIsNone(arg.mesh)
+      self.assertIsNone(arg.mesh_axes)
+    # global_layer wi (batch 1) and all non-expert local_layers leaves (batch 4) stay mesh-sharded.
+    for arg in restore_records[1][0].values():
+      self.assertIsInstance(arg.sharding, jax.sharding.NamedSharding)
+    non_expert_local = [arg for k, arg in restore_records[4][0].items() if "local_layers" in k]
+    self.assertNotEmpty(non_expert_local)
+    for arg in non_expert_local:
+      self.assertIsInstance(arg.sharding, jax.sharding.NamedSharding)
+
+  @parameterized.named_parameters(("pathways", True, 1), ("multihost", False, 2))
+  def test_nested_local_layers_cpu_staging_bypassed(self, is_pathways, proc_count):
+    params = _prefuse(self.qwen3_5_params)
+    step_dir = _save(
+        self.create_tempdir().full_path, params, flavor="nnx_rl_model_params", use_ocdbt=False, use_zarr3=False
+    )
+    target = _rollout_target(_TINY_QWEN3_5_MOE, prefuse=True, shard_wi=True)
+    expected = _expected_weights(
+        _TINY_QWEN3_5_MOE, self.qwen3_5_params, _rollout_target(_TINY_QWEN3_5_MOE, prefuse=True, shard_wi=True)
+    )
+    mcu = scanned_checkpoint_loader.model_creation_utils
+    orig_resolve = mcu._resolve_pretrained_restore_checkpointer_and_metadata  # pylint: disable=protected-access
+    orig_exec = scanned_checkpoint_loader.MaxTextToMaxTextConverter._execute_group  # pylint: disable=protected-access
+    orig_is_pathways = mcu._is_pathways_backend  # pylint: disable=protected-access
+    orig_proc_count = jax.process_count
+    first_batch_args: list = []
+    local_indices_seen: list[int | None] = []
+
+    class _SpyCkptr:
+      """Checkpointer proxy capturing first-batch restore args."""
+
+      def __init__(self, inner):
+        self._inner = inner
+
+      def restore(self, path, *, item, transforms, restore_args):
+        if not first_batch_args:
+          first_batch_args.extend(traverse_util.flatten_dict(restore_args).values())
+        with (
+            mock.patch.object(mcu, "_is_pathways_backend", orig_is_pathways),
+            mock.patch.object(jax, "process_count", orig_proc_count),
+        ):
+          return self._inner.restore(path, item=item, transforms=transforms, restore_args=restore_args)
+
+      def close(self):
+        if hasattr(self._inner, "close"):
+          self._inner.close()
+
+    def _spy_resolve(cfg, **kwargs):
+      with (
+          mock.patch.object(mcu, "_is_pathways_backend", orig_is_pathways),
+          mock.patch.object(jax, "process_count", orig_proc_count),
+      ):
+        ckptr, meta = orig_resolve(cfg, **kwargs)
+      return _SpyCkptr(ckptr), meta
+
+    def _spy_exec(conv_self, group, src_flat, tgt_flat):
+      if any("local_layers" in k and k[-1] in ("wi_0", "wi_1") for k in group.source_keys):
+        local_indices_seen.append(group.local_index)
+      return orig_exec(conv_self, group, src_flat, tgt_flat)
+
+    with (
+        mock.patch.object(mcu, "_resolve_pretrained_restore_checkpointer_and_metadata", side_effect=_spy_resolve),
+        mock.patch.object(scanned_checkpoint_loader.MaxTextToMaxTextConverter, "_execute_group", _spy_exec),
+        mock.patch.object(mcu, "_is_pathways_backend", return_value=is_pathways),
+        mock.patch.object(jax, "process_count", return_value=proc_count),
+    ):
+      scanned_checkpoint_loader.load_scanned_checkpoint(
+          step_dir, target, {**_TINY_QWEN3_5_MOE, "prefuse_moe_weights": True}
+      )
+
+    self._assert_loaded(target, expected)
+    self.assertEqual(local_indices_seen, [None, None, None])
+    self.assertNotEmpty(first_batch_args)
+    for arg in first_batch_args:
+      self.assertIsInstance(arg.sharding, jax.sharding.NamedSharding)
+
+  def test_identity_group_preserves_alias_and_frees_cast_or_resharded(self):
+    devices = np.asarray(jax.devices()[:4])
+    mesh_1d = jax.sharding.Mesh(devices, ("fsdp",))
+    mesh_2d = jax.sharding.Mesh(devices.reshape(2, 2), ("data", "tensor"))
+    rep_1d = jax.sharding.NamedSharding(mesh_1d, jax.sharding.PartitionSpec())
+    rep_2d = jax.sharding.NamedSharding(mesh_2d, jax.sharding.PartitionSpec())
+    sharded_2d = jax.sharding.NamedSharding(mesh_2d, jax.sharding.PartitionSpec(None, "tensor"))
+
+    src_alias = jax.device_put(jnp.arange(8.0, dtype=jnp.float32).reshape(2, 4), rep_2d)
+    src_equiv = jax.device_put(jnp.arange(8.0, dtype=jnp.float32).reshape(2, 4), rep_1d)
+    src_cast = jax.device_put(jnp.arange(8.0, dtype=jnp.float32).reshape(2, 4), rep_2d)
+    src_reshard = jax.device_put(jnp.arange(8.0, dtype=jnp.float32).reshape(2, 4), sharded_2d)
+    model = _TreeModule({"alias": src_alias, "equiv": src_equiv, "cast": src_cast, "reshard": src_reshard})
+    tgt_params = {
+        "alias": jax.device_put(jnp.zeros((2, 4), dtype=jnp.float32), rep_2d),
+        "equiv": jax.device_put(jnp.zeros((2, 4), dtype=jnp.float32), rep_2d),
+        "cast": jax.device_put(jnp.zeros((2, 4), dtype=jnp.bfloat16), rep_2d),
+        "reshard": jax.device_put(jnp.zeros((2, 4), dtype=jnp.float32), rep_2d),
+    }
+    target = _RolloutModelTarget(tgt_params, jnp.ones((1,)))
+
+    class _IdentityConverter(_FakeConverter):
+      """Stub converter exercising identity-group aliasing and frees."""
+
+      groups = (
+          _Group("identity", (("alias",),), (("alias",),)),
+          _Group("identity", (("equiv",),), (("equiv",),)),
+          _Group("identity", (("cast",),), (("cast",),)),
+          _Group("identity", (("reshard",),), (("reshard",),)),
+      )
+
+      def _execute_group(self, group, src_flat, tgt_flat):
+        key = group.source_keys[0]
+        arr = src_flat[key]
+        if key == ("cast",):
+          return [(key, arr.astype(jnp.bfloat16))]
+        return [(key, arr)]
+
+      def convert(self, src_pytree, target_state):
+        src_flat = traverse_util.flatten_dict(src_pytree.to_pure_dict())
+        tgt_flat = traverse_util.flatten_dict(target_state.to_pure_dict()["model"])
+        result = {}
+        for group in self._build_plan(src_flat, tgt_flat, frozenset()):
+          result.update(self._execute_group(group, dict(src_flat), tgt_flat))
+        return {"model": jax.tree_util.tree_map(nnx.Param, traverse_util.unflatten_dict(result))}
+
+    scanned_cfg = _stub_cfg()
+    with (
+        mock.patch.object(scanned_checkpoint_loader.pyconfig, "initialize", return_value=scanned_cfg),
+        _patch_streaming_restore(model, cfg=scanned_cfg, mesh=mesh_2d),
+        mock.patch.object(scanned_checkpoint_loader, "MaxTextToMaxTextConverter", _IdentityConverter),
+    ):
+      scanned_checkpoint_loader.load_and_convert_scanned_checkpoint(
+          "/ckpt/items",
+          target,
+          mesh_tp=1,
+          ckpt_prefuse_moe=False,
+          fp8_moe=False,
+          maxtext_config_overrides={"model_name": "qwen3-test"},
+      )
+
+    self.assertFalse(src_alias.is_deleted())
+    self.assertFalse(src_equiv.is_deleted())
+    self.assertTrue(src_cast.is_deleted())
+    self.assertTrue(src_reshard.is_deleted())
+    loaded = target.transformer_state.to_pure_dict()["model"]
+    for name in ("alias", "equiv", "cast", "reshard"):
+      self.assertFalse(loaded[name].is_deleted())
 
 
 def _child_main(_argv):

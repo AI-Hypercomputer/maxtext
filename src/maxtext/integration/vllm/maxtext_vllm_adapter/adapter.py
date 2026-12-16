@@ -14,6 +14,7 @@
 
 """vLLM adapter for MaxText models."""
 
+import functools
 import os
 import weakref
 from flax import nnx
@@ -48,6 +49,7 @@ from maxtext.integration.vllm.hybrid_cache_utils import (
     tpu_inference_supports_jax_hybrid_models,
     validate_hybrid_detection,
 )
+from maxtext.integration.vllm import scanned_checkpoint_loader
 from maxtext.utils import lora_utils
 from maxtext.utils import max_logging
 from maxtext.utils import model_creation_utils
@@ -110,11 +112,10 @@ def generate_maxtext_config(vllm_config: VllmConfig, *, is_draft_model: bool = F
     overrides = {}
 
   if vllm_config.load_config.load_format == "dummy":
-    if overrides.get("load_parameters_path"):
-      max_logging.log(
-          "Warning: load_parameters_path is set when using dummy load format. Checkpoint loading will be skipped."
-      )
-      overrides["load_parameters_path"] = ""
+    for path_key in ("load_parameters_path", "load_scanned_parameters_path"):
+      if overrides.get(path_key):
+        max_logging.log(f"Warning: {path_key} is set when using dummy load format. Checkpoint loading will be skipped.")
+        overrides[path_key] = ""
 
   if overrides.get("attention") == "vllm_batched_rpa" or overrides.get("use_batched_rpa", False):
     os.environ["USE_BATCHED_RPA_KERNEL"] = "1"
@@ -228,6 +229,7 @@ def generate_maxtext_config(vllm_config: VllmConfig, *, is_draft_model: bool = F
     # Standalone MTP draft model builds only MultiTokenPredictionBlock (never restores trunk weights).
     overrides["mtp_num_layers"] = 1
     overrides["load_parameters_path"] = ""
+    overrides["load_scanned_parameters_path"] = ""
 
   maxtext_config = pyconfig.initialize(argv_list, **overrides)
   return maxtext_config
@@ -281,6 +283,31 @@ def _should_normalize_hidden_in_call(
     return False
   decoder = getattr(model, "decoder", None)
   return decoder is not None and (hasattr(decoder, "apply_decoder_norm") or hasattr(decoder, "decoder_norm"))
+
+
+# Runtime-only NNX variable types excluded from checkpoint restore in `model_creation_utils.from_pretrained`.
+_TRANSIENT_STATE_TYPES = (nnx.RngState, nnx.Cache, nnx.Intermediate, nnx.BatchStat)
+
+
+class _ScannedCheckpointModelTarget:
+  """Adapts an abstract MaxText NNX state to `scanned_checkpoint_loader`."""
+
+  def __init__(self, state: nnx.State) -> None:
+    self._state = state
+
+  @property
+  def transformer_state(self) -> nnx.State:
+    return self._state
+
+  def delete_cache(self) -> None:
+    """No-op because `load_weights` runs before `state_leaves` and KV-cache setup."""
+
+  def reinitialize_cache(self) -> None:
+    """No-op because `load_weights` updates `state` in place before KV-cache setup."""
+
+  def update_params(self, updated_weights: object) -> None:
+    del updated_weights
+    raise NotImplementedError("MaxTextForCausalLM updates nnx.State in place via reinitialize_cache().")
 
 
 class MaxTextForCausalLM(nnx.Module):
@@ -671,6 +698,71 @@ class MaxTextForCausalLM(nnx.Module):
       rng_key: A JAX random key for model initialization.
     """
     if self.model is not None:
+      return
+
+    if self.maxtext_config.load_scanned_parameters_path:
+      if self.maxtext_config.use_m3_model:
+        raise ValueError("load_scanned_parameters_path is not supported with use_m3_model=True in the vLLM adapter.")
+      if self.maxtext_config.lora.enable_lora:
+        raise NotImplementedError("LoRA is not supported with load_scanned_parameters_path in the vLLM adapter yet.")
+      raw_overrides = (
+          self.vllm_config.additional_config["maxtext_config"]
+          if "maxtext_config" in self.vllm_config.additional_config
+          else {}
+      )
+      loader_overrides = {
+          k: v for k, v in raw_overrides.items() if k not in ("load_scanned_parameters_path", "load_parameters_path")
+      }
+      # `generate_maxtext_config` loads `inference/vllm.yml` (`override_model_config: true`,
+      # `weight_dtype: bfloat16`), whereas `load_scanned_checkpoint` defaults to `base.yml`
+      # (`override_model_config: false`, `weight_dtype: "float32"`).
+      loader_overrides.setdefault("override_model_config", True)
+      loader_overrides.setdefault("weight_dtype", self.maxtext_config.weight_dtype.name)
+      init_fn, abstract_model = model_creation_utils.create_nnx_abstract_model(
+          self.maxtext_config, mesh=self.mesh, model_mode=self.model_mode, rng_key=rng_key
+      )
+      graphdef, state = nnx.split(abstract_model)
+      non_param_spec = state.filter(nnx.Not(nnx.Param))
+      unsupported = [
+          f"{'.'.join(map(str, path))} ({type(var).__name__})"
+          for path, var in non_param_spec.flat_state()
+          if not isinstance(var, _TRANSIENT_STATE_TYPES)
+      ]
+      if unsupported:
+        raise NotImplementedError(
+            "load_scanned_parameters_path does not support persistent non-Param state variables "
+            f"({len(unsupported)} found); first keys: {unsupported[:10]}"
+        )
+      if jax.tree_util.tree_leaves(non_param_spec):
+        non_param_shardings = jax.tree.map(lambda leaf: leaf.sharding, non_param_spec)
+
+        @functools.partial(jax.jit, out_shardings=non_param_shardings)
+        def _init_non_param() -> nnx.State:
+          return nnx.state(init_fn(), _TRANSIENT_STATE_TYPES)
+
+        with jax.set_mesh(self.mesh), logical_axis_rules(self.maxtext_config.logical_axis_rules):
+          nnx.update(state, _init_non_param())
+      # `tpu_inference`'s model loader enters vLLM's mesh before calling `load_weights`, whose axis names
+      # differ from MaxText's `base.yml` restore mesh (e.g. `autoregressive`). Clear the ambient mesh so
+      # `load_scanned_checkpoint` traces and restores on its own mesh, matching direct caller invocations.
+      with jax.set_mesh(None):
+        scanned_checkpoint_loader.load_scanned_checkpoint(
+            self.maxtext_config.load_scanned_parameters_path,
+            _ScannedCheckpointModelTarget(state),
+            loader_overrides,
+        )
+      unloaded = [
+          jax.tree_util.keystr(path)
+          for path, leaf in jax.tree_util.tree_leaves_with_path(state)
+          if isinstance(leaf, jax.ShapeDtypeStruct)
+      ]
+      if unloaded:
+        raise RuntimeError(
+            f"load_scanned_parameters_path left {len(unloaded)} abstract leaf/leaves unpopulated; "
+            f"first keys: {unloaded[:10]}"
+        )
+      self.model = nnx.data(nnx.merge(graphdef, state))
+      patch_raiden_worker_h2d()
       return
 
     if self.maxtext_config.use_m3_model and self.maxtext_config.lora.enable_lora:

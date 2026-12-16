@@ -15,6 +15,7 @@
 """Unit tests for the JAX compatibility patches and hybrid hooks of the MaxText vLLM adapter."""
 
 import gc
+import os
 import sys
 import tempfile
 import types
@@ -29,14 +30,18 @@ pytest.importorskip("tpu_inference")
 
 pytestmark = pytest.mark.post_training
 
+from flax import nnx
 import jax
 from jax import numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import numpy as np
 import torch
+from maxtext.common import checkpointing
+from maxtext.common.common_types import MODEL_MODE_AUTOREGRESSIVE
 from maxtext.integration.vllm import maxtext_vllm_adapter
 from maxtext.integration.vllm.maxtext_vllm_adapter import adapter
+from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
 
 _MISSING = object()
 
@@ -368,6 +373,331 @@ class MaxTextConfigCachingAndWiringTest(unittest.TestCase):
               "load_parameters_path is set when using dummy load format" in str(call) for call in mock_log.call_args_list
           )
           self.assertEqual(warned, expect_warning)
+
+  def test_generate_maxtext_config_scanned_parameters_path(self):
+    cases = (
+        ("dummy_non_empty", "dummy", False, "gs://bucket/10", "", True),
+        ("dummy_empty", "dummy", False, "", "", False),
+        ("dummy_omitted", "dummy", False, _MISSING, "", False),
+        ("auto_non_empty", "auto", False, "gs://bucket/10", "gs://bucket/10", False),
+        ("draft_clears", "auto", True, "gs://bucket/10", "", False),
+        ("none_normalizes", "auto", False, None, "", False),
+    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+      for name, load_format, is_draft, input_path, expected_path, expect_warning in cases:
+        with self.subTest(name=name):
+          caller_maxtext_config = {
+              "log_config": False,
+              "jax_cache_dir": "",
+              "base_output_directory": tmpdir,
+          }
+          if input_path is not _MISSING:
+            caller_maxtext_config["load_scanned_parameters_path"] = input_path
+          snapshot = dict(caller_maxtext_config)
+          vllm_config = SimpleNamespace(
+              additional_config={"maxtext_config": caller_maxtext_config},
+              load_config=SimpleNamespace(load_format=load_format),
+              sharding_config=SimpleNamespace(tp_size=1, expert_size=1, attn_dp_size=1, attn_dp_expert_size=1),
+              parallel_config=SimpleNamespace(enable_expert_parallel=False),
+              model_config=SimpleNamespace(
+                  is_hybrid=False,
+                  hf_config=SimpleNamespace(num_key_value_heads=4),
+              ),
+              cache_config=SimpleNamespace(
+                  enable_prefix_caching=False,
+                  block_size=16,
+                  mamba_block_size=None,
+              ),
+          )
+          with mock.patch.object(adapter.max_logging, "log") as mock_log:
+            cfg = adapter.generate_maxtext_config(vllm_config, is_draft_model=is_draft)
+          self.assertEqual(cfg.load_scanned_parameters_path, expected_path)
+          self.assertEqual(caller_maxtext_config, snapshot)
+          warned = any(
+              "load_scanned_parameters_path is set when using dummy load format" in str(call)
+              for call in mock_log.call_args_list
+          )
+          self.assertEqual(warned, expect_warning)
+
+  def test_load_scanned_parameters_path_mutual_exclusion(self):
+    base_yml = os.path.join(MAXTEXT_CONFIGS_DIR, "base.yml")
+    with tempfile.TemporaryDirectory() as tmpdir:
+      for other_key, extra in (
+          ("load_parameters_path", {}),
+          ("load_full_state_path", {"enable_checkpointing": True}),
+      ):
+        with self.subTest(other_key=other_key):
+          with self.assertRaisesRegex(ValueError, "load_scanned_parameters_path"):
+            adapter.pyconfig.initialize(
+                ["", base_yml],
+                log_config=False,
+                jax_cache_dir="",
+                base_output_directory=tmpdir,
+                load_scanned_parameters_path="gs://bucket/scanned/10",
+                **{other_key: "gs://bucket/other/10", **extra},
+            )
+
+
+class MaxTextForCausalLMScannedCheckpointTest(unittest.TestCase):
+  """Tests `MaxTextForCausalLM.load_weights` with `load_scanned_parameters_path`."""
+
+  def _make_stub_model(self, *, use_m3_model: bool = False, enable_lora: bool = False, extra_overrides=None):
+    """Builds a `MaxTextForCausalLM` configured with a scanned checkpoint path."""
+    maxtext_overrides = {"load_scanned_parameters_path": "/ckpt/10"}
+    if extra_overrides:
+      maxtext_overrides.update(extra_overrides)
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace()),
+        additional_config={"maxtext_config": maxtext_overrides},
+        load_config=SimpleNamespace(load_format="auto"),
+    )
+    maxtext_cfg = SimpleNamespace(
+        model_name="default",
+        decoder_block="default",
+        use_multimodal=False,
+        load_parameters_path="",
+        load_scanned_parameters_path="/ckpt/10",
+        use_m3_model=use_m3_model,
+        lora=SimpleNamespace(enable_lora=enable_lora),
+        logical_axis_rules=(),
+        weight_dtype=jnp.dtype("bfloat16"),
+    )
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()), ("data",))
+    with (
+        mock.patch.object(adapter, "_maxtext_config_for", return_value=maxtext_cfg),
+        mock.patch.object(adapter, "validate_hybrid_detection"),
+        mock.patch.object(adapter, "get_multimodal_handler", return_value=None),
+    ):
+      return adapter.MaxTextForCausalLM(vllm_config, jax.random.key(0), mesh)
+
+  def test_rejects_m3_and_lora(self):
+    with self.assertRaisesRegex(ValueError, "use_m3_model"):
+      self._make_stub_model(use_m3_model=True).load_weights(jax.random.key(0))
+    with self.assertRaisesRegex(NotImplementedError, "LoRA"):
+      self._make_stub_model(enable_lora=True).load_weights(jax.random.key(0))
+
+  def test_override_model_config_default_and_explicit(self):
+    sharding = jax.sharding.NamedSharding(
+        jax.sharding.Mesh(np.asarray(jax.devices()), ("data",)), jax.sharding.PartitionSpec()
+    )
+
+    class _TransientModel(nnx.Module):
+      """Minimal module holding a Param plus all supported transient NNX variable types."""
+
+      def __init__(self, abstract: bool):
+        val = jax.ShapeDtypeStruct((), jnp.float32, sharding=sharding) if abstract else jnp.array(1.0, jnp.float32)
+        self.weight = nnx.Param(val)
+        self.rng_key = nnx.RngKey(
+            jax.ShapeDtypeStruct((), jax.random.key(0).dtype, sharding=sharding) if abstract else jax.random.key(0)
+        )
+        self.cache = nnx.Cache(val)
+        self.intermediate = nnx.Intermediate(val)
+        self.batch_stat = nnx.BatchStat(val)
+
+    def _fake_load(_path, target, overrides):
+      del overrides
+      nnx.update(target.transformer_state, {"weight": jnp.array(2.0, jnp.float32)})
+      target.reinitialize_cache()
+
+    for extra, expected_override, expected_weight_dtype in (
+        ({}, True, "bfloat16"),
+        ({"override_model_config": False, "weight_dtype": "float32"}, False, "float32"),
+    ):
+      with self.subTest(expected_override=expected_override, expected_weight_dtype=expected_weight_dtype):
+        raw = {"model_name": "qwen3-0.6b", "base_num_decoder_layers": 2, **extra}
+        snapshot = dict(raw)
+        wrapper = self._make_stub_model(extra_overrides=raw)
+        with (
+            mock.patch.object(
+                adapter.model_creation_utils,
+                "create_nnx_abstract_model",
+                return_value=(lambda: _TransientModel(abstract=False), _TransientModel(abstract=True)),
+            ),
+            mock.patch.object(
+                adapter.scanned_checkpoint_loader, "load_scanned_checkpoint", side_effect=_fake_load
+            ) as mock_load,
+            mock.patch.object(adapter, "patch_raiden_worker_h2d"),
+        ):
+          wrapper.load_weights(jax.random.key(0))
+        _, _, passed_overrides = mock_load.call_args.args
+        self.assertIs(passed_overrides["override_model_config"], expected_override)
+        self.assertEqual(passed_overrides["weight_dtype"], expected_weight_dtype)
+        self.assertEqual(raw, snapshot)
+
+    base_yml = os.path.join(MAXTEXT_CONFIGS_DIR, "base.yml")
+    with tempfile.TemporaryDirectory() as tmpdir:
+      cfg_kwargs = {
+          "log_config": False,
+          "jax_cache_dir": "",
+          "base_output_directory": tmpdir,
+          "model_name": "qwen3-0.6b",
+          "base_num_decoder_layers": 2,
+          "scan_layers": True,
+          "attention": "dot_product",
+          "weight_dtype": "bfloat16",
+      }
+      with self.assertRaises(ValueError):
+        adapter.pyconfig.initialize(["", base_yml], override_model_config=False, **cfg_kwargs)
+      cfg = adapter.pyconfig.initialize(["", base_yml], override_model_config=True, **cfg_kwargs)
+      self.assertEqual(cfg.base_num_decoder_layers, 2)
+      self.assertTrue(cfg.scan_layers)
+      self.assertEqual(cfg.weight_dtype, jnp.dtype("bfloat16"))
+
+  def test_rejects_persistent_non_param_state(self):
+    sharding = jax.sharding.NamedSharding(
+        jax.sharding.Mesh(np.asarray(jax.devices()), ("data",)), jax.sharding.PartitionSpec()
+    )
+
+    class _PersistentVar(nnx.Variable):
+      """Mimics persistent non-Param state such as `MoEBiasVar` or `Tid2EidVar`."""
+
+    class _ModelWithPersistentVar(nnx.Module):
+      """Minimal module containing an unsupported persistent non-Param variable."""
+
+      def __init__(self):
+        self.weight = nnx.Param(jax.ShapeDtypeStruct((), jnp.float32, sharding=sharding))
+        self.router_bias = _PersistentVar(jax.ShapeDtypeStruct((4,), jnp.float32, sharding=sharding))
+
+    wrapper = self._make_stub_model()
+    with (
+        mock.patch.object(
+            adapter.model_creation_utils,
+            "create_nnx_abstract_model",
+            return_value=(_ModelWithPersistentVar, _ModelWithPersistentVar()),
+        ),
+        mock.patch.object(adapter.scanned_checkpoint_loader, "load_scanned_checkpoint") as mock_load,
+    ):
+      with self.assertRaisesRegex(NotImplementedError, r"router_bias \(_PersistentVar\)"):
+        wrapper.load_weights(jax.random.key(0))
+    mock_load.assert_not_called()
+
+  def test_load_weights_loads_real_scanned_checkpoint_without_from_pretrained(self):
+    devices = jax.devices()
+    mesh_axes = ("data", "attn_dp", "model", "expert", "attn_dp_expert", "dcp", "pcp")
+    mesh = jax.sharding.Mesh(np.asarray(devices).reshape(1, 1, 1, len(devices), 1, 1, 1), mesh_axes)
+    tiny_overrides = {
+        "decoder_block": "mixtral",
+        "base_num_decoder_layers": 2,
+        "base_emb_dim": 16,
+        "base_mlp_dim": 32,
+        "base_moe_mlp_dim": 32,
+        "base_num_query_heads": max(4, len(devices)),
+        "base_num_kv_heads": 2,
+        "head_dim": 8,
+        "vocab_size": 64,
+        "num_experts": max(4, len(devices)),
+        "num_experts_per_tok": 2,
+        "max_target_length": 16,
+        "max_prefill_predict_length": 8,
+        "per_device_batch_size": 1,
+        "dtype": "float32",
+        "weight_dtype": "float32",
+        "attention": "dot_product",
+        "skip_jax_distributed_system": True,
+        "enable_checkpointing": False,
+        "sparse_matmul": False,
+        "megablox": False,
+        "log_config": False,
+        "jax_cache_dir": "",
+    }
+    with tempfile.TemporaryDirectory() as tmpdir:
+      base_yml = os.path.join(MAXTEXT_CONFIGS_DIR, "base.yml")
+      scanned_cfg = adapter.pyconfig.initialize(
+          ["", base_yml],
+          base_output_directory=tmpdir,
+          scan_layers=True,
+          model_call_mode="",
+          prefuse_moe_weights=False,
+          **tiny_overrides,
+      )
+      scanned_model, _ = adapter.model_creation_utils.from_pretrained(
+          scanned_cfg, devices=devices, model_mode=MODEL_MODE_AUTOREGRESSIVE
+      )
+      scanned_params = nnx.to_pure_dict(nnx.state(scanned_model, nnx.Param))
+      step_dir = os.path.join(tmpdir, "step_10")
+      checkpointing.save_params_to_path(step_dir, {"params": scanned_params}, use_ocdbt=False, use_zarr3=False)
+
+      caller_maxtext_cfg = {
+          **tiny_overrides,
+          "base_output_directory": tmpdir,
+          "prefuse_moe_weights": True,
+          "load_scanned_parameters_path": step_dir,
+      }
+      snapshot = dict(caller_maxtext_cfg)
+      vllm_config = SimpleNamespace(
+          additional_config={"maxtext_config": caller_maxtext_cfg},
+          load_config=SimpleNamespace(load_format="auto"),
+          sharding_config=SimpleNamespace(tp_size=1, expert_size=len(devices), attn_dp_size=1, attn_dp_expert_size=1),
+          parallel_config=SimpleNamespace(enable_expert_parallel=len(devices) > 1),
+          model_config=SimpleNamespace(
+              is_hybrid=False,
+              hf_config=SimpleNamespace(num_key_value_heads=2, moe_intermediate_size=32),
+          ),
+          cache_config=SimpleNamespace(enable_prefix_caching=False, block_size=16, mamba_block_size=None),
+          speculative_config=None,
+      )
+      self.addCleanup(adapter._MAXTEXT_CONFIG_BY_VLLM_CONFIG.pop, id(vllm_config), None)  # pylint: disable=protected-access
+      rng = jax.random.key(0)
+      with jax.set_mesh(mesh):
+        wrapper = nnx.eval_shape(lambda: adapter.MaxTextForCausalLM(vllm_config, rng, mesh), graph_updates=False)
+      self.assertIsNone(wrapper.model)
+      orig_from_pretrained = adapter.model_creation_utils.from_pretrained
+      unscanned_from_pretrained_calls = []
+
+      def _spy_from_pretrained(cfg, *args, **kwargs):
+        if not cfg.scan_layers:
+          unscanned_from_pretrained_calls.append(cfg)
+        return orig_from_pretrained(cfg, *args, **kwargs)
+
+      with (
+          mock.patch.object(adapter.model_creation_utils, "from_pretrained", side_effect=_spy_from_pretrained),
+          mock.patch.object(adapter, "patch_raiden_worker_h2d") as mock_patch,
+      ):
+        with jax.set_mesh(mesh):
+          wrapper.load_weights(rng)
+          self.assertEqual(jax.sharding.get_mesh(), mesh)
+      self.assertEqual(unscanned_from_pretrained_calls, [])
+      mock_patch.assert_called_once_with()
+      self.assertEqual(caller_maxtext_cfg, snapshot)
+      self.assertIsNotNone(wrapper.model)
+      loaded_state = nnx.state(wrapper.model)
+      leaves = jax.tree_util.tree_leaves(loaded_state)
+      self.assertTrue(leaves)
+      self.assertFalse(any(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in leaves))
+      self.assertFalse(any(isinstance(leaf, jax.Array) and leaf.is_deleted() for leaf in leaves))
+      loaded_pure = nnx.to_pure_dict(nnx.state(wrapper.model, nnx.Param))
+      np.testing.assert_array_equal(
+          np.asarray(loaded_pure["token_embedder"]["embedding"]),
+          np.asarray(scanned_params["token_embedder"]["embedding"]),
+      )
+      decoder = loaded_pure["decoder"]
+      self.assertIn("layers_0", decoder)
+      self.assertIn("layers_1", decoder)
+      self.assertIn("wi", decoder["layers_0"]["MoeBlock_0"])
+      self.assertEqual(
+          decoder["layers_0"]["self_attention"]["query"]["kernel"].shape,
+          (16, max(4, len(devices)), 8),
+      )
+      np.testing.assert_array_equal(
+          np.asarray(decoder["layers_0"]["self_attention"]["query"]["kernel"]),
+          np.asarray(scanned_params["decoder"]["layers"]["self_attention"]["query"]["kernel"])[:, 0],
+      )
+      np.testing.assert_array_equal(
+          np.asarray(decoder["layers_1"]["self_attention"]["query"]["kernel"]),
+          np.asarray(scanned_params["decoder"]["layers"]["self_attention"]["query"]["kernel"])[:, 1],
+      )
+      if len(devices) == 4:
+        self.assertEqual(decoder["layers_0"]["self_attention"]["key"]["kernel"].shape[1], 4)
+
+      @nnx.jit(donate_argnums=(0,))
+      def _wrap_like_model_loader(m):
+        st = nnx.state(m)
+        nnx.update(m, st)
+        return m
+
+      with jax.set_mesh(mesh):
+        jitted = _wrap_like_model_loader(wrapper)
+      self.assertIsNotNone(jitted.model)
 
 
 if __name__ == "__main__":

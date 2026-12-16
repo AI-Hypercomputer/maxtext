@@ -31,14 +31,18 @@ normalization_layer_epsilon: 1.e-05 # epsilon value for rmsnorm, layernorm.
 # Checkpointing makes the following choices in the following order, starting with (1):
 #   (1) If there is already a checkpoint for this run_name, we load the latest entire checkpoint.
 #     This ensures if we're resuming a run after preemption or hardware failure we lose minimum state.
-#   (2) Same priority and mutually exclusive -- you can't set both!
+#   (2) Same priority and mutually exclusive -- you can't set more than one!
 #      * If load_parameters_path is set, we load a parameter only checkpoint from that path.
+#      * If load_scanned_parameters_path is set, the vLLM adapter loads a scanned checkpoint into an unscanned model.
 #      * If load_full_state_path is set, we load a full state checkpoint from that path.
 #   (3) We don't load a checkpoint and initialize state instead!
 
 # Loads a just parameters from a specific directory
 # e.g. gs://my-base-output-directory/my-previous-run-name/checkpoints/items/NUMBER or NUMBER/items
 load_parameters_path: ""
+# Scanned Orbax checkpoint step or param item directory loaded by MaxTextForCausalLM.load_weights (vLLM adapter)
+# into an unscanned serving model, auto-detecting layout and storage format.
+load_scanned_parameters_path: ""
 
 # LoRA adapter support configs
 lora_input_adapters_path: ""    # Input GCS path for a parent directory which has all the LoRA adapters (lora_id as subdir)

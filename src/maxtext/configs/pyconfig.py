@@ -352,6 +352,7 @@ def _prepare_for_pydantic(raw_keys: dict[str, Any], config_class: type[Any] = ty
             "dump_hlo_local_module_name",
             "dump_hlo_module_name",
             "load_parameters_path",
+            "load_scanned_parameters_path",
             "load_full_state_path",
         )
         and new_value is None

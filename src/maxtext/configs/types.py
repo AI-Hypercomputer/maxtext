@@ -353,6 +353,14 @@ class Checkpointing(BaseModel):
         load_parameters_path or base_output_directory",
   )
   load_parameters_path: PathStr = Field("", description="Loads only model parameters from a specific checkpoint path.")
+  load_scanned_parameters_path: PathStr = Field(
+      "",
+      description=(
+          "Scanned Orbax checkpoint step or param item directory loaded by MaxTextForCausalLM.load_weights "
+          "(vLLM adapter) into an unscanned serving model. Mutually exclusive with load_parameters_path and "
+          "load_full_state_path."
+      ),
+  )
   lora_input_adapters_path: PathStr = Field("", description="Input GCS path for LoRA adapters.")
   hf_lora_adapter_path: PathStr = Field(
       "",
@@ -10094,6 +10102,10 @@ class MaxTextConfig(
     # I. RUN ALL CROSS-FIELD VALIDATIONS
     if self.load_parameters_path and self.load_full_state_path:
       raise ValueError("At most one of `load_parameters_path` or `load_full_state_path` should be set.")
+    if self.load_scanned_parameters_path and (self.load_parameters_path or self.load_full_state_path):
+      raise ValueError(
+          "`load_scanned_parameters_path` cannot be combined with `load_parameters_path` or `load_full_state_path`."
+      )
     if self.source_checkpoint_layout == "safetensors_dynamic" and self.enable_single_controller:
       raise ValueError(
           "`source_checkpoint_layout='safetensors_dynamic'` is not supported"
