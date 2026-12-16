@@ -587,6 +587,10 @@ def _kernel_fwd(
         from maxtext.kernels.ragged import ragged_gather_tc as _tc_gather  # pylint: disable=g-import-not-at-top,import-outside-toplevel
 
         if isinstance(precomputed_reduce_meta, _tc_gather.RaggedGatherReduceMetadata):
+          if precomputed_reduce_meta.num_indices != size_c:
+            raise ValueError(
+                f"precomputed_reduce_meta.num_indices ({precomputed_reduce_meta.num_indices}) != size_c ({size_c})."
+            )
           reduce_meta = precomputed_reduce_meta
           y3d = _tc_gather.ragged_gather_reduce_tc(out3d, reduce_meta, num_out_tokens=num_tokens, top_k=p.top_k)
         elif valid_count is not None or size_c != num_tokens * p.top_k:
@@ -1357,15 +1361,23 @@ _fused_moe_experts_vjp.defvjp(_fused_fwd, _fused_bwd, optimize_remat=True)
 # -----------------------------------------------------------------------------
 
 
-def _prepare_ep(p: FusedGmm3dParams, x_local_3d, wi_local, wo_local, token_indices, ep_ag_fn):
+def _prepare_ep(p: FusedGmm3dParams, x_local_3d, wi_local, wo_local, coeffs, token_indices, group_sizes, ep_ag_fn):
   """Quantizes local 3D tokens, all-gathers over EP, and FSDP-gathers flat weights."""
   p.validate()
   if not p.use_gmm_linear_combine:
     raise ValueError("fused_moe_experts_ep requires use_gmm_linear_combine=True.")
+  size_e, size_d, size_f = p.num_experts, p.emb_dim, p.mlp_dim
+  if x_local_3d.ndim != 3 or x_local_3d.shape[1:] != (size_d // LANES, LANES):
+    raise ValueError(f"Bad x_local_3d shape {x_local_3d.shape}; expected [N_local, {size_d // LANES}, {LANES}].")
+  if wi_local.shape[-1] != 2 * size_f or wo_local.shape[-1] != size_d:
+    raise ValueError(f"Bad weight shapes: wi {wi_local.shape}, wo {wo_local.shape} for {p}.")
+  if group_sizes.shape != (size_e,):
+    raise ValueError(f"Expected group_sizes shape ({size_e},), got {group_sizes.shape}.")
   size_c = token_indices.shape[0]
+  if coeffs.size != size_c:
+    raise ValueError(f"Expected coeffs to have {size_c} elements (matching token_indices), got {coeffs.shape}.")
   if not p.use_reference and size_c % _SUBLANE_FP8:
     raise ValueError(f"The fused kernels need the slot count ({size_c}) to be a multiple of {_SUBLANE_FP8}.")
-  size_e, size_d, size_f = p.num_experts, p.emb_dim, p.mlp_dim
   if p.quantized:
     x_q_local = static_quantize(x_local_3d, p.act_qtype, p.act_scale)
   else:
@@ -1436,8 +1448,8 @@ def _fused_moe_experts_ep_vjp(
 ) -> jax.Array:
   """Primal implementation of `fused_moe_experts_ep`."""
   group_sizes = group_sizes.astype(jnp.int32)
-  x_q3d, w_gate_q, wo_q = _prepare_ep(p, x_local_3d, wi_local, wo_local, token_indices, ep_ag_fn)
-  coeffs_f32 = coeffs.reshape(-1, 1).astype(jnp.float32)
+  x_q3d, w_gate_q, wo_q = _prepare_ep(p, x_local_3d, wi_local, wo_local, coeffs, token_indices, group_sizes, ep_ag_fn)
+  coeffs_f32 = coeffs.reshape(token_indices.shape[0], 1).astype(jnp.float32)
   if p.use_reference:
     y2d, _, _ = _ref_fwd(p, x_q3d.reshape(-1, p.emb_dim), w_gate_q, wo_q, coeffs_f32, token_indices, group_sizes)
   else:
@@ -1472,8 +1484,8 @@ def _ep_fwd(
   """Forward pass of `_fused_moe_experts_ep_vjp`."""
   del ep_axis_name
   group_sizes = group_sizes.astype(jnp.int32)
-  x_q3d, w_gate_q, wo_q = _prepare_ep(p, x_local_3d, wi_local, wo_local, token_indices, ep_ag_fn)
-  coeffs_f32 = coeffs.reshape(-1, 1).astype(jnp.float32)
+  x_q3d, w_gate_q, wo_q = _prepare_ep(p, x_local_3d, wi_local, wo_local, coeffs, token_indices, group_sizes, ep_ag_fn)
+  coeffs_f32 = coeffs.reshape(token_indices.shape[0], 1).astype(jnp.float32)
   if p.use_reference:
     y2d, bank, reduce_meta = _ref_fwd(
         p, x_q3d.reshape(-1, p.emb_dim), w_gate_q, wo_q, coeffs_f32, token_indices, group_sizes
@@ -1499,8 +1511,8 @@ def _ep_fwd(
 def _ep_bwd(p, ep_axis_name, ep_ag_fn, res, dy3d):
   """Backward pass of `_fused_moe_experts_ep_vjp`."""
   x_local_3d, wi_local, wo_local, coeffs, token_indices, group_sizes, bank, reduce_meta = res
-  x_q3d, w_gate_q, wo_q = _prepare_ep(p, x_local_3d, wi_local, wo_local, token_indices, ep_ag_fn)
-  coeffs_f32 = coeffs.reshape(-1, 1).astype(jnp.float32)
+  x_q3d, w_gate_q, wo_q = _prepare_ep(p, x_local_3d, wi_local, wo_local, coeffs, token_indices, group_sizes, ep_ag_fn)
+  coeffs_f32 = coeffs.reshape(token_indices.shape[0], 1).astype(jnp.float32)
   dy2d = dy3d.reshape(-1, p.emb_dim)
   if p.use_reference:
     dx2d, dw_gate, dwo, dcoeffs = _ref_bwd(
