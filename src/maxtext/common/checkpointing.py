@@ -1509,7 +1509,16 @@ def _filter_lora_trainable_state(state):
   return _filter_dict(state)
 
 
-def save_checkpoint(checkpoint_manager, step, state, config=None, data_iterator=None, force=False, backup=False):
+def save_checkpoint(
+    checkpoint_manager,
+    step,
+    state,
+    config=None,
+    data_iterator=None,
+    force=False,
+    backup=False,
+    custom_metadata: dict[str, Any] | None = None,
+):
   """Wrapper for saving checkpoint.
 
   Args:
@@ -1523,7 +1532,13 @@ def save_checkpoint(checkpoint_manager, step, state, config=None, data_iterator=
       of the backup interval (e.g. at an epoch or phase boundary). Implies `force`. `save_checkpoint` is expected
       to be called at most once per step, and the request is attached to that save; calling it a second time for
       an already saved step with `backup=True` is not supported (Orbax raises `StepAlreadyExistsError`).
+    custom_metadata: Extra JSON entries for the step's Orbax custom metadata, committed with the step (Orbax v1
+      `Checkpointer` only).
   """
+  if custom_metadata and isinstance(
+      checkpoint_manager, (EmergencyCheckpointManager, EmergencyReplicatorCheckpointManager)
+  ):
+    raise ValueError("custom_metadata needs the Orbax v1 Checkpointer; emergency checkpoint managers do not store it.")
   if backup:
     if not isinstance(checkpoint_manager, EmergencyReplicatorCheckpointManager):
       raise ValueError("backup=True requires Multi-Tier Checkpointing (`enable_multi_tier_checkpointing=True`).")
@@ -1573,7 +1588,7 @@ def save_checkpoint(checkpoint_manager, step, state, config=None, data_iterator=
 
   # Record config properties needed to validate compatibility at load time
   # (e.g. proactive scan_layers verification, LoRA restore).
-  custom_metadata = {}
+  custom_metadata = dict(custom_metadata or {})
   if config:
     if hasattr(config, "scan_layers"):
       custom_metadata["scan_layers"] = config.scan_layers

@@ -30,7 +30,7 @@ sharding fall back to a global (row-major) reshape.
 import dataclasses
 import functools
 import math
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -198,6 +198,14 @@ class FragmentTransfer:
     self._apply_cache: dict[tuple[bool, Any, tuple[Any, ...]], Any] = {}
     self._extract_non_scanned = self._jit_extract(layer_fragment=False)
     self._extract_layer = self._jit_extract(layer_fragment=True)
+    # Conversions to and from the fragmenter's flat fragment, for layer_fragment False and True.
+    self._to_flat = {lf: self._jit_to_flat(layer_fragment=lf) for lf in (False, True)}
+    self._from_flat = {
+        lf: jax.jit(
+            functools.partial(self._from_flat_fragment, layer_fragment=lf), out_shardings=self._transfer_shardings(lf)
+        )
+        for lf in (False, True)
+    }
     if not self._has_unconstrained_params:
       params_shardings = jax.tree.map(lambda x: x.sharding, params)
       self._apply_non_scanned = self._jit_apply(layer_fragment=False, out_shardings=params_shardings)
@@ -222,6 +230,14 @@ class FragmentTransfer:
     """Jits `_extract`, pinning each 1-D output to its transfer sharding."""
     out_shardings = self._transfer_shardings(layer_fragment)
     return jax.jit(functools.partial(self._extract, layer_fragment=layer_fragment), out_shardings=out_shardings)
+
+  def _jit_to_flat(self, *, layer_fragment: bool):
+    """Jits `_to_flat_fragment`, pinning each entry to its leaf's PartitionSpec (replicated for a global reshape)."""
+    out_shardings = {
+        leaf.key: NamedSharding(self.mesh, PartitionSpec() if leaf.spec is None else leaf.spec)
+        for leaf in self._layout(layer_fragment)
+    }
+    return jax.jit(functools.partial(self._to_flat_fragment, layer_fragment=layer_fragment), out_shardings=out_shardings)
 
   def _jit_apply(self, *, layer_fragment: bool, out_shardings: Any):
     """Jits `_apply`, pinning outputs to `out_shardings` and donating `params`."""
@@ -355,6 +371,39 @@ class FragmentTransfer:
         value = alpha * self._get(leaves[i], leaf.key, fragment_idx).astype(jnp.float32) + (1.0 - alpha) * value
       leaves[i] = self._set(leaves[i], leaf.key, fragment_idx, value.astype(leaves[i].dtype))
     return jax.tree.unflatten(treedef, leaves)
+
+  def _to_flat_fragment(self, fragment: TransferFragment, *, layer_fragment: bool) -> dict[str, jax.Array]:
+    return {leaf.key: _unflatten(fragment[leaf.key], self.mesh, leaf) for leaf in self._layout(layer_fragment)}
+
+  def _from_flat_fragment(self, flat_fragment: dict[str, jax.Array], *, layer_fragment: bool) -> TransferFragment:
+    return {leaf.key: _flatten(flat_fragment[leaf.key], self.mesh, leaf.spec) for leaf in self._layout(layer_fragment)}
+
+  def to_flat_fragment(self, fragment_idx: int, fragment: TransferFragment) -> dict[str, jax.Array]:
+    """A transfer fragment as the fragmenter's flat fragment (`get_flat_fragment`): every entry in its slice shape.
+
+    Unlike the 1-D transfer order, a flat fragment does not depend on the mesh shape, so a transfer with the same
+    fragmenter on a mesh of another shape reads it back (`from_flat_fragment`), e.g. after a restart on another
+    topology.
+
+    Raises:
+      ValueError: If `fragment_idx` is out of range or `fragment` does not have this transfer's layout.
+    """
+    self._check_fragment_idx(fragment_idx)
+    self._check_fragment_layout(fragment_idx, fragment)
+    return self._to_flat[fragment_idx > 0](fragment)
+
+  def from_flat_fragment(self, fragment_idx: int, flat_fragment: Mapping[str, jax.Array]) -> TransferFragment:
+    """The transfer fragment, in this transfer's layout, of a flat fragment on this transfer's mesh.
+
+    Raises:
+      ValueError: If `fragment_idx` is out of range or an entry of `flat_fragment` is missing, extra or misshapen.
+    """
+    self._check_fragment_idx(fragment_idx)
+    expected = {leaf.key: leaf.shape for leaf in self._layout(fragment_idx > 0)}
+    got = {key: tuple(value.shape) for key, value in flat_fragment.items()}
+    if got != expected:
+      raise ValueError(f"Flat fragment {fragment_idx} has entries {got}; this transfer's layout needs {expected}.")
+    return self._from_flat[fragment_idx > 0](dict(flat_fragment))
 
   def same_layout_as(self, other: "FragmentTransfer") -> bool:
     """Whether `other` flattens fragments in the same 1-D order, so their transfer fragments can be averaged.
