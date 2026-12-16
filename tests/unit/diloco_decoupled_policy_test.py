@@ -27,6 +27,7 @@ import numpy as np
 
 from maxtext.trainers.diloco.decoupled import policy as policy_lib
 from maxtext.trainers.diloco.decoupled.mailbox import Envelope, InterThreadChannel, SingleThreadChannel
+from maxtext.trainers.diloco.decoupled.minimum_ready_policy import MinimumReadyConfig, MinimumReadyLearnerPolicy
 from maxtext.trainers.diloco.decoupled.policy import CompletionMode, ContinuationBudget, LearnerPolicyBase
 from maxtext.trainers.diloco.decoupled.policy import QuorumWait
 from maxtext.trainers.diloco.decoupled.streaming_policy import StreamingConfig, StreamingLearnerPolicy
@@ -150,6 +151,46 @@ class LearnerTimestampTest(absltest.TestCase):
     # A learner that survived (ahead of what was merged) keeps its own entry and total.
     ahead = dataclasses.replace(rejoined, vector_ts=VectorTimestamp((11, 4, 12)), total_tokens=(1100.0, 0.0))
     self.assertEqual(policy_lib.rejoin_timestamp(ahead, 0, syncer_ts), ahead)
+
+  def test_rejoin_from_peer_takes_the_peer_state_above_what_the_syncer_merged(self):
+    # Learner 0 of 3 copies learner 1, which has applied outer steps up to 11; the syncer merged learner 0's step 9.
+    donor = CompositeTimestamp(
+        VectorTimestamp((7, 20, 15, 11)),
+        fragment_tokens=(500.0, 0.0),
+        fragment_steps=(5, 0),
+        total_tokens=(700.0, 2000.0, 1500.0),
+    )
+    syncer_ts = CompositeTimestamp(VectorTimestamp((9, 19, 15, 12)), fragment_id=1, total_tokens=(900.0, 1900.0, 1500.0))
+    ts, seen = policy_lib.rejoin_from_peer(donor, 0, syncer_ts)
+    self.assertEqual(ts.vector_ts.vector, (9, 20, 15, 11))  # Its own entry from the syncer, the rest from the peer.
+    self.assertEqual(ts.total_tokens, (900.0, 2000.0, 1500.0))
+    self.assertEqual((ts.fragment_tokens, ts.fragment_steps), ((0.0, 0.0), (0, 0)))  # The peer's work is the peer's.
+    self.assertEqual(seen, 9)
+    self.assertEqual(policy_lib.learner_envelope(0, policy_lib.after_learner_step(ts, 0, 1.0)).order_key, 10)
+    never_merged, never_seen = policy_lib.rejoin_from_peer(donor, 0, policy_lib.initial_syncer_timestamp(3))
+    self.assertEqual((never_merged.vector_ts.learner_step(0), never_merged.total_tokens[0], never_seen), (-1, 0.0, -1))
+
+  def test_rejoined_learner_steps_at_once_without_a_buffered_update(self):
+    # With nothing in its mailbox, only the returned step tells the overlap bound what the syncer merged.
+    cfg = MinimumReadyConfig(
+        num_learners=2,
+        min_ready_learners=0,
+        num_fragments=2,
+        steps_between_syncs=1,
+        overlap_steps=1,
+        weighting_mode=policy_lib.WeightingMode.UNIFORM,
+        budget=_NO_END,
+        min_grace_window_seconds=0.0,
+        max_grace_window_seconds=0.0,
+        grace_slack_fraction=0.5,
+        ema_alpha=0.5,
+    )
+    learner = MinimumReadyLearnerPolicy(0, cfg, SingleThreadChannel(num_learners=2))
+    donor = dataclasses.replace(policy_lib.initial_learner_timestamp(2, 1, 2), vector_ts=VectorTimestamp((-2, 30, 6)))
+    syncer_ts = CompositeTimestamp(VectorTimestamp((12, 30, 6)), fragment_id=1, total_tokens=(1300.0, 3100.0))
+    ts, seen = policy_lib.rejoin_from_peer(donor, 0, syncer_ts)
+    self.assertTrue(learner.recv_syncer_updates(ts, seen).may_start_next_step)
+    self.assertFalse(learner.recv_syncer_updates(ts, INITIAL_STEP).may_start_next_step)
 
 
 class ReceiveTest(parameterized.TestCase):
