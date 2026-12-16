@@ -690,7 +690,7 @@ class MaybeQuantizeModelMTPTest(unittest.TestCase):
   """Qwix must forward dummy decoder targets so the MTP block's roll does not see None."""
 
   def _build(self, mtp_num_layers):
-    """Builds a tiny pure-NNX model with qwix int8 quantization configured."""
+    """Builds a tiny pure-NNX model with eager-init qwix quantization configured."""
     cfg = pyconfig.initialize(
         [None, get_test_config_path()],
         run_name="maybe_quantize_model_mtp_test",
@@ -705,7 +705,7 @@ class MaybeQuantizeModelMTPTest(unittest.TestCase):
         max_target_length=16,
         vocab_size=32,
         use_qwix_quantization=True,
-        quantization="int8",
+        quantization="fp8_full",
         enable_dropout=False,
     )
     mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
@@ -720,16 +720,27 @@ class MaybeQuantizeModelMTPTest(unittest.TestCase):
     TypeError during tracing.
     """
     cfg, mesh, model = self._build(mtp_num_layers=1)
-    with mesh:
+    with (
+        mesh,
+        mock.patch.object(_TransformerWithMTP, "__call__", autospec=True, wraps=_TransformerWithMTP.__call__) as spy,
+    ):
       quantized = quantizations.maybe_quantize_model(model, cfg)
     self.assertIsNotNone(quantized)
+    self.assertEqual(spy.call_count, 1)
+    self.assertIsNotNone(spy.call_args.kwargs.get("decoder_target_tokens"))
+    self.assertIsNotNone(spy.call_args.kwargs.get("decoder_target_mask"))
 
   def test_quantize_without_mtp_still_works(self):
     """The mtp_num_layers=0 path (no dummy targets needed) must remain unaffected."""
     cfg, mesh, model = self._build(mtp_num_layers=0)
-    with mesh:
+    with (
+        mesh,
+        mock.patch.object(_TransformerWithMTP, "__call__", autospec=True, wraps=_TransformerWithMTP.__call__) as spy,
+    ):
       quantized = quantizations.maybe_quantize_model(model, cfg)
     self.assertIsNotNone(quantized)
+    self.assertEqual(spy.call_count, 1)
+    self.assertNotIn("decoder_target_tokens", spy.call_args.kwargs)
 
 
 class MTPNormMainHiddenStateTest(unittest.TestCase):

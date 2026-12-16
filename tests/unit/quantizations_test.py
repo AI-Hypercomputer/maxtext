@@ -20,6 +20,7 @@ import os.path
 import sys
 from typing import Any
 import unittest
+from unittest import mock
 from absl import logging as absl_logging
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -561,7 +562,7 @@ class MaybeQuantizeModelTest(unittest.TestCase):
     config = pyconfig.initialize(
         [None, get_test_config_path()],
         enable_checkpointing=False,
-        quantization="int8",
+        quantization="fp8_full",
         use_qwix_quantization=True,
         use_batch_split_schedule=False,
         micro_batch_size_to_train_on=1,
@@ -580,18 +581,13 @@ class MaybeQuantizeModelTest(unittest.TestCase):
     model = DummyModel()
 
     # Verify that before quantizing, there are no intermediates sowed yet
-    _, state = nnx.split(model)
-    self.assertNotIn("intermediates", state.to_pure_dict())
+    self.assertEqual(len(nnx.to_flat_state(nnx.state(model, nnx.Intermediate))), 0)
 
     # 1. Run maybe_quantize_model (which runs Qwix tracing and then pops intermediates in-place)
     quantized_model = quantizations.maybe_quantize_model(model, config)
 
-    # 2. Extract state to check if intermediates exist
-    _, state = nnx.split(quantized_model)
-    state_dict = state.to_pure_dict()
-
-    # Assert that intermediates collection does not exist in the state
-    self.assertNotIn("intermediates", state_dict)
+    # 2. Extract nnx.Intermediate state to confirm all sowed intermediates were popped
+    self.assertEqual(len(nnx.to_flat_state(nnx.state(quantized_model, nnx.Intermediate))), 0)
 
   def test_nnx_abstract_state_has_no_intermediates(self):
     # Initialize a configuration with Qwix quantization enabled
@@ -1126,6 +1122,192 @@ class DisableChannelwiseAxesQwixRuleTest(unittest.TestCase):
       self.assertEqual(rule.bwd_qtype, jnp.float8_e5m2)
       self.assertEqual(rule.weight_calibration_method, "fixed,-224,224")
       self.assertEqual(rule.act_calibration_method, "fixed,-224,224")
+
+
+class _SkipNnxInitLayerBlock(nnx.Module):
+
+  def __init__(self, rngs: nnx.Rngs):
+    self.linear = nnx.Linear(4, 4, rngs=rngs)
+
+  def __call__(self, x):
+    return self.linear(x)
+
+
+class _SkipNnxInitDecoder(nnx.Module):
+
+  def __init__(self, rngs: nnx.Rngs):
+    self.layers = _SkipNnxInitLayerBlock(rngs)
+
+  def __call__(self, x):
+    return self.layers(x)
+
+
+class _SkipNnxInitModel(nnx.Module):
+  """Minimal NNX model whose `decoder/layers` path matches Qwix rules."""
+
+  def __init__(self, rngs: nnx.Rngs):
+    self.decoder = _SkipNnxInitDecoder(rngs)
+
+  def __call__(self, tokens, positions, segment_ids, enable_dropout=False):
+    self.sow(nnx.Intermediate, "probe", jnp.ones((1,)))
+    return self.decoder(tokens.astype(jnp.float32) * 0.25)
+
+
+class MaybeQuantizeModelSkipNnxInitTest(parameterized.TestCase):
+  """Tests `maybe_quantize_model` `skip_nnx_init` eligibility, safety, and parity."""
+
+  def _init_cfg(self, **overrides):
+    return pyconfig.initialize(
+        [None, get_test_config_path()],
+        base_output_directory=self.create_tempdir().full_path,
+        enable_checkpointing=False,
+        use_qwix_quantization=True,
+        use_batch_split_schedule=False,
+        micro_batch_size_to_train_on=1,
+        max_target_length=4,
+        **overrides,
+    )
+
+  def _quantize_spied(self, model, cfg):
+    with (
+        mock.patch.object(_SkipNnxInitModel, "__call__", autospec=True, wraps=_SkipNnxInitModel.__call__) as call_spy,
+        mock.patch.object(quantizations.qwix, "quantize_model", wraps=quantizations.qwix.quantize_model) as qwix_spy,
+    ):
+      qm = quantizations.maybe_quantize_model(model, cfg)
+    return qm, call_spy.call_count, qwix_spy.call_args
+
+  @parameterized.parameters("int8", "fp8", "fp8_e5m2", "int4", "fp4")
+  def test_stateless_recipes_skip_nnx_init_and_match_eager(self, recipe):
+    cfg = self._init_cfg(quantization=recipe)
+    qm_fast, calls, qwix_call = self._quantize_spied(_SkipNnxInitModel(nnx.Rngs(0)), cfg)
+    self.assertEqual(calls, 0)
+    self.assertEqual(len(qwix_call.args), 2)
+    self.assertTrue(qwix_call.kwargs.get("skip_nnx_init"))
+
+    tok = jnp.arange(1, 5, dtype=jnp.int32).reshape(1, 4)
+    pos = jnp.zeros((1, 4), dtype=jnp.int32)
+    seg = jnp.ones((1, 4), dtype=jnp.int32)
+    jaxpr_text = str(jax.make_jaxpr(lambda mod: mod(tok, pos, seg))(qm_fast))
+    self.assertIn("dot_general_qt_fwd", jaxpr_text)
+    expected_qtype = {"int4": "int4", "fp4": "float4_e2m1fn"}.get(recipe)
+    if expected_qtype is not None:
+      self.assertIn(f"new_dtype={expected_qtype}", jaxpr_text)
+
+    if recipe in ("int8", "fp8", "fp8_e5m2"):
+      # XLA CPU only executes byte-wide Qwix kernels; verify eager vs skip parity on CPU-runnable recipes.
+      @nnx.jit
+      def jit_fwd_and_grad(mod):
+        def loss_fn(x):
+          y = x(tok, pos, seg, enable_dropout=False)
+          return jnp.sum(y**2), y
+
+        (loss, y), grads = nnx.value_and_grad(loss_fn, has_aux=True)(mod)
+        return y, loss, grads
+
+      m_ref = _SkipNnxInitModel(nnx.Rngs(0))
+      qm_ref = qwix.quantize_model(m_ref, quantizations.get_qt_provider(cfg), tok, pos, seg, enable_dropout=False)
+      nnx.pop(qm_ref, nnx.Intermediate)
+      for _, val in nnx.graph.iter_graph(qm_ref):
+        if hasattr(val, "__dict__") and "qwix_rngs" in val.__dict__:
+          del val.qwix_rngs
+
+      y_fast, loss_fast, grads_fast = jit_fwd_and_grad(qm_fast)
+      y_ref, loss_ref, grads_ref = jit_fwd_and_grad(qm_ref)
+      y_float = _SkipNnxInitModel(nnx.Rngs(0))(tok, pos, seg)
+      self.assertEqual(jax.tree.structure(nnx.state(qm_fast)), jax.tree.structure(nnx.state(qm_ref)))
+      np.testing.assert_array_equal(np.asarray(y_fast), np.asarray(y_ref))
+      np.testing.assert_array_equal(np.asarray(loss_fast), np.asarray(loss_ref))
+      self.assertGreater(float(jnp.max(jnp.abs(y_fast - y_float))), 1e-4)
+      for gf, gr in zip(jax.tree.leaves(grads_fast), jax.tree.leaves(grads_ref), strict=True):
+        np.testing.assert_array_equal(np.asarray(gf), np.asarray(gr))
+
+  @parameterized.parameters(
+      ("fp8_full", {"quantization": "fp8_full"}),
+      ("multipass", {"quantization": "multipass", "qwix_multipass_mode": "three_pass_fp8"}),
+      ("fp8_gpu", {"quantization": "fp8_gpu"}),
+      ("fp8_nanoo", {"quantization": "fp8_nanoo"}),
+      ("sparsity", {"quantization": "", "weight_sparsity_n": 2, "weight_sparsity_m": 4}),
+  )
+  def test_stateful_or_override_configs_keep_eager_init(self, _, overrides):
+    qm, calls, qwix_call = self._quantize_spied(_SkipNnxInitModel(nnx.Rngs(0)), self._init_cfg(**overrides))
+    self.assertEqual(calls, 1)
+    self.assertFalse(qwix_call.kwargs.get("skip_nnx_init", False))
+    self.assertEmpty(nnx.to_flat_state(nnx.state(qm, nnx.Intermediate)))
+
+  def test_custom_and_stateful_provider_rules_keep_eager_init(self):
+    class _CustomProvider(qwix.QtProvider):
+      pass
+
+    class _CustomRule(qwix.QtRule):
+      pass
+
+    cfg = self._init_cfg(quantization="int8")
+    static_rule = qwix.QtRule(module_path=r"decoder/.*", weight_qtype=jnp.int8, act_qtype=jnp.int8, act_static_scale=True)
+    sr_rule = qwix.QtRule(
+        module_path=r"nonexistent/.*",
+        weight_qtype=jnp.int8,
+        act_qtype=jnp.int8,
+        bwd_qtype=jnp.int8,
+        bwd_stochastic_rounding="uniform",
+    )
+    for provider, expect_quant_stat in (
+        (qwix.QtProvider([static_rule]), True),
+        (qwix.QtProvider([sr_rule]), False),
+        (qwix.QtProvider([_CustomRule(module_path=r"decoder/.*", weight_qtype=jnp.int8)]), False),
+        (_CustomProvider([qwix.QtRule(module_path=r"decoder/.*", weight_qtype=jnp.int8)]), False),
+    ):
+      with mock.patch.object(quantizations, "get_qt_provider", return_value=provider):
+        qm, calls, qwix_call = self._quantize_spied(_SkipNnxInitModel(nnx.Rngs(0)), cfg)
+      self.assertEqual(calls, 1)
+      self.assertFalse(qwix_call.kwargs.get("skip_nnx_init", False))
+      if expect_quant_stat:
+        self.assertNotEmpty([v for _, v in nnx.to_flat_state(nnx.state(qm)) if isinstance(v, qwix.QuantStat)])
+
+    # Unrecognized non-default rule fields fall back to eager init; default (None/False) fields remain eligible.
+    reduced_fields = getattr(quantizations, "_STATELESS_QT_RULE_FIELDS") - {"tile_size"}
+    with mock.patch.object(quantizations, "_STATELESS_QT_RULE_FIELDS", reduced_fields):
+      with mock.patch.object(
+          quantizations,
+          "get_qt_provider",
+          return_value=qwix.QtProvider([qwix.QtRule(module_path=r"decoder/.*", tile_size=128)]),
+      ):
+        _, calls_tiled, _ = self._quantize_spied(_SkipNnxInitModel(nnx.Rngs(0)), cfg)
+      self.assertEqual(calls_tiled, 1)
+      with mock.patch.object(
+          quantizations,
+          "get_qt_provider",
+          return_value=qwix.QtProvider([qwix.QtRule(module_path=r"decoder/.*", tile_size=None)]),
+      ):
+        _, calls_untiled, _ = self._quantize_spied(_SkipNnxInitModel(nnx.Rngs(0)), cfg)
+      self.assertEqual(calls_untiled, 0)
+
+  def test_fail_closed_variable_tree_check_and_ignores_intermediates(self):
+    cfg = self._init_cfg(quantization="int8")
+    orig_quantize_model = quantizations.qwix.quantize_model
+
+    def inject_var(name, var_factory):
+      def _wrapped(model, provider, **kwargs):
+        qm = orig_quantize_model(model, provider, **kwargs)
+        setattr(qm, name, var_factory())
+        return qm
+
+      return _wrapped
+
+    with mock.patch.object(
+        quantizations.qwix,
+        "quantize_model",
+        side_effect=inject_var("injected_stat", lambda: qwix.QuantStat(jnp.zeros(()))),
+    ):
+      with self.assertRaisesRegex(RuntimeError, "injected_stat"):
+        quantizations.maybe_quantize_model(_SkipNnxInitModel(nnx.Rngs(0)), cfg)
+
+    with mock.patch.object(
+        quantizations.qwix,
+        "quantize_model",
+        side_effect=inject_var("injected_tmp", lambda: nnx.Intermediate(jnp.zeros(()))),
+    ):
+      qm = quantizations.maybe_quantize_model(_SkipNnxInitModel(nnx.Rngs(0)), cfg)
+    self.assertEmpty(nnx.to_flat_state(nnx.state(qm, nnx.Intermediate)))
 
 
 if __name__ == "__main__":
