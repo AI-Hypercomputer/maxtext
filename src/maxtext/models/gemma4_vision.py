@@ -779,10 +779,9 @@ class Gemma4VisionEncoderLayer(nnx.Module):
       pos = pos.astype(jnp.int32)
       is_pad = (pos == POSITIONS_PAD_VALUE).all(axis=-1)
 
-      # Zero padded patches before and after the projection, so NaN in them reaches neither valid patches nor gradients.
+      # Zero padded patches before the projection, so NaN in them reaches neither valid patches nor gradients.
       patches = jnp.where(is_pad[..., None], jnp.zeros_like(patches), patches)
       x, positions_xy = self.vision_entry(patches, positions_xy=pos)
-      x = jnp.where(is_pad[..., None], jnp.zeros_like(x), x)
 
       # Valid and padded patches are different segments, so they do not attend to each other.
       decoder_segment_ids = jnp.where(is_pad, 2, 1).astype(jnp.int32)
