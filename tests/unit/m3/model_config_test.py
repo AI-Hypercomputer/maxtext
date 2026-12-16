@@ -39,6 +39,9 @@ from maxtext.m3.models.glm5_3_flash.glm5_config import Glm5ModelConfig
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5Model
 from maxtext.m3.models.granitemoe.granitemoe_config import GraniteMoeModelConfig
 from maxtext.m3.models.granitemoe.modeling_granitemoe import GraniteMoeConfig
+from maxtext.m3.models.kimi_k3 import kimi_k3_flops
+from maxtext.m3.models.kimi_k3 import modeling_kimi_k3
+from maxtext.m3.models.kimi_k3.kimi_k3_config import KimiK3Config
 from maxtext.m3.models.llama3 import modeling_llama3
 from maxtext.m3.models.llama3.llama3_config import Llama3Config
 from maxtext.m3.models.model_config import ModelConfig, coerce_dtype
@@ -201,6 +204,7 @@ class ModelConfigTest(parameterized.TestCase):
         "deepseek3-tiny": modeling_deepseek_v3.create_deepseek_v3_model,
         "glm5.3-flash": m3_models.create_glm5_3_flash_model,
         "granitemoe": m3_models.create_granitemoe_model,
+        "kimi-k3": modeling_kimi_k3.create_kimi_k3_model,
         "llama3.1-8b": modeling_llama3.create_llama3_model,
         "qwen3-0.6b": modeling_qwen3.create_qwen3_model,
         "qwen3-30b-a3b": modeling_qwen3_moe.create_qwen3_moe_model,
@@ -225,7 +229,7 @@ class ModelConfigTest(parameterized.TestCase):
     self.assertNotIn("qwen3-vl-2b", m3_models.MODEL_VLLM_SERVING_SUPPORT)
     self.assertIn("granitemoe", m3_models.MODEL_SHARDED_RAGGED_DOT_SUPPORT)
     self.assertNotIn("glm5.3-flash", m3_models.MODEL_SHARDED_RAGGED_DOT_SUPPORT)
-    for name in ("deepseek3-tiny", "glm5.3-flash", "granitemoe", "qwen3-30b-a3b", "qwen3.8-flash-next"):
+    for name in ("deepseek3-tiny", "glm5.3-flash", "granitemoe", "kimi-k3", "qwen3-30b-a3b", "qwen3.8-flash-next"):
       self.assertIn(name, m3_models.MODEL_MOE_EXECUTOR_SUPPORT)
     for name in ("llama3.1-8b", "qwen3-0.6b", "qwen3-vl-2b"):
       self.assertNotIn(name, m3_models.MODEL_MOE_EXECUTOR_SUPPORT)
@@ -233,6 +237,7 @@ class ModelConfigTest(parameterized.TestCase):
     expected_flops = {
         "glm5.3-flash": m3_models.calculate_glm5_3_flash_tflops_per_device,
         "granitemoe": m3_models.calculate_granitemoe_tflops_per_device,
+        "kimi-k3": kimi_k3_flops.calculate_kimi_k3_tflops_per_device,
         "qwen3-0.6b": qwen3_flops.calculate_qwen3_tflops_per_device,
         "qwen3-vl-2b": qwen3_vl_flops.calculate_qwen3_vl_tflops_per_device,
         "qwen3.8-flash-next": qwen3_8_flops.calculate_qwen3_8_flash_next_tflops_per_device,
@@ -252,6 +257,7 @@ class ModelConfigTest(parameterized.TestCase):
         "glm5.3-flash": Glm5ModelConfig,
         "granite-3.0-1b-a400m": GraniteMoeModelConfig,
         "granitemoe": GraniteMoeModelConfig,
+        "kimi-k3": KimiK3Config,
         "qwen3-0.6b": Qwen3Config,
         "qwen3-vl-2b": Qwen3VLConfig,
         "qwen3.8-flash-next": Qwen3_8FlashNextConfig,
@@ -282,6 +288,7 @@ class ModelConfigTest(parameterized.TestCase):
     cases = [
         ("deepseek3-671b", "deepseek3-671b.yml"),
         ("deepseek3-tiny", "deepseek3-tiny.yml"),
+        ("kimi-k3", "kimi-k3.yml"),
         ("qwen3-0.6b", "qwen3-0.6b.yml"),
         ("qwen3-vl-2b", "qwen3-vl-2b.yml"),
         ("qwen3-30b-a3b", "qwen3-30b-a3b.yml"),

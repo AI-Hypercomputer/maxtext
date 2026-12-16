@@ -116,6 +116,32 @@ _TINY: dict[str, dict[str, Any]] = {
         "n_group": 4,
         "topk_group": 2,
     },
+    # 13 layers = prefix 0..3 (Layer 0 dense KDA, 1-2 MoE KDA, 3 MoE MLA) + 2 repeating
+    # [KDA, KDA, KDA, MLA] cycles (4..11) + suffix 12 (MoE MLA), exercising AttnRes commits at 0, 4, 8, 12.
+    "kimi-k3": {
+        "vocab_size": 256,
+        "hidden_size": 64,
+        "intermediate_size": 48,
+        "moe_intermediate_size": 24,
+        "routed_expert_hidden_size": 32,
+        "num_hidden_layers": 13,
+        "first_k_dense_replace": 1,
+        "inhomogeneous_layer_cycle_interval": 4,
+        "full_attn_layers": (3, 7, 11, 12),
+        "attn_res_block_size": 4,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "head_dim": 16,
+        "q_lora_rank": 32,
+        "kv_lora_rank": 16,
+        "qk_nope_head_dim": 16,
+        "qk_rope_head_dim": 8,
+        "v_head_dim": 16,
+        "n_routed_experts": 8,
+        "num_experts_per_tok": 2,
+        "n_shared_experts": 2,
+        "kda_chunk_size": 8,
+    },
     "qwen3-30b-a3b": {
         "vocab_size": 256,
         "hidden_size": 64,
@@ -153,6 +179,7 @@ _TINY_PYCONFIG: dict[str, dict[str, Any]] = {
     "qwen3-vl-2b": {"use_multimodal": False},
     # `megablox` off because m3 does not run the legacy Megablox kernel that `base.yml` defaults to.
     "deepseek3-tiny": {"megablox": False},
+    "kimi-k3": {"megablox": False},
     "qwen3-30b-a3b": {"megablox": False},
 }
 

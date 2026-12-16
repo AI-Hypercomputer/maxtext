@@ -96,6 +96,10 @@ MODEL_MOE_EXECUTOR_SUPPORT: frozenset[str] = frozenset(name for name, cfg in _PR
 MODEL_SHARDED_RAGGED_DOT_SUPPORT: frozenset[str] = frozenset(
     name for name, cfg in _PRESETS.items() if cfg.supports_sharded_ragged_dot()
 )
+# Models whose router explicitly implements `float32_gate_logits=True`.
+MODEL_FLOAT32_GATE_LOGITS_SUPPORT: frozenset[str] = frozenset(
+    name for name, cfg in _PRESETS.items() if cfg.supports_float32_gate_logits()
+)
 # Models whose `__call__` supports external paged `kv_caches` and `attention_metadata` for vLLM serving.
 MODEL_VLLM_SERVING_SUPPORT: frozenset[str] = frozenset(
     name for name, cfg in _PRESETS.items() if cfg.supports_vllm_serving()
@@ -139,6 +143,7 @@ def validate_model_moe_config(config, *, mesh=None) -> None:
       check_executor_backend=model_name in MODEL_MOE_EXECUTOR_SUPPORT,
       mesh=mesh,
       allow_sharded_ragged_dot=model_name in MODEL_SHARDED_RAGGED_DOT_SUPPORT,
+      allow_float32_gate_logits=model_name in MODEL_FLOAT32_GATE_LOGITS_SUPPORT,
   )
 
 
