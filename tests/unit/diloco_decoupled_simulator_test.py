@@ -14,6 +14,8 @@
 
 """Unit tests for the Decoupled DiLoCo virtual-time goodput simulator, which drives the production policies."""
 
+import dataclasses
+import json
 import os
 import tempfile
 
@@ -214,6 +216,19 @@ class ElasticTest(parameterized.TestCase):
     self.assertAlmostEqual(result.token_goodput, 1.0 - lost / (2 * cfg.duration_seconds), places=9)
     self.assertEqual(result.peer_recoveries, 0)
     self.assertEqual(result.learner_steps[1], 360)  # The other learner never noticed.
+    # The tape records the token fraction of learner 0's steps whenever it changes: half a batch from the downsize (at a
+    # step boundary), one step mixing half and full batches around the upsize, then full. Learner 1's never change.
+    events = [e for r in result.tape for e in r["learner_events"] if e["kind"] == "tokens"]
+    self.assertEqual({e["learner"] for e in events}, {0})
+    fraction_changes = [e["token_fraction"] for e in events]
+    self.assertEqual((len(fraction_changes), fraction_changes[0], fraction_changes[-1]), (3, 0.5, 1.0))
+    fractions = dict.fromkeys(range(result.learner_steps[0]), 1.0)
+    for event in events:
+      fractions.update(dict.fromkeys(range(event["learner_step"], result.learner_steps[0]), event["token_fraction"]))
+    merged = result.tape[-1]["syncer_ts"]
+    full_step_tokens = cfg.tokens_per_inner_step / 2 * 60
+    replayed_tokens = full_step_tokens * sum(fractions[k] for k in range(merged["vector_ts"]["vector"][0] + 1))
+    self.assertAlmostEqual(replayed_tokens / merged["total_tokens"][0], 1.0, places=9)
 
 
 class PeerRecoveryTest(parameterized.TestCase):
@@ -243,6 +258,13 @@ class PeerRecoveryTest(parameterized.TestCase):
     merged_steps = [r["syncer_ts"]["vector_ts"]["vector"][1] for r in result.tape]
     self.assertEqual(merged_steps, sorted(merged_steps))  # Its clock continued from what was merged before.
     self.assertGreater(merged_steps[-1], merged_steps[len(result.tape) - len(after) - 1])
+    # The tape records the loss and the rejoin from a peer, with the newest outer step decided by then.
+    offline, online = [e for r in result.tape for e in r["learner_events"] if e["learner"] == 1 and e["kind"] != "apply"]
+    self.assertEqual((offline["kind"], online["kind"]), ("offline", "online"))
+    self.assertEqual(offline["learner_step"], start // 60.0 - 1)  # Its last completed (0-based) policy step.
+    self.assertNotEqual(online["donor"], 1)
+    rejoin_record = next(r for r in result.tape if online in r["learner_events"])
+    self.assertEqual(online["merged_syncer_step"], rejoin_record["syncer_ts"]["vector_ts"]["vector"][-1] - 1)
     self.assertEqual(max(result.learner_blocked_seconds), 0.0)  # It resumed at once, and nobody waited for it.
     self.assertEqual(max(t.max_fragment_staleness_steps for t in result.telemetry if t.wall_clock_seconds >= rejoined), 0)
     # Lost: its downtime, and the 40 s of its step under way when it dropped (its previous step was merged).
@@ -294,6 +316,73 @@ class PeerRecoveryTest(parameterized.TestCase):
     self.assertAlmostEqual(result.token_goodput, (_HOUR - 60.0) / cfg.duration_seconds, places=9)
 
 
+class TokenFractionTest(parameterized.TestCase):
+  """Learners permanently on smaller batches (HETEROGENEOUS_TOKEN_FRACTION) at the same step time."""
+
+  _FRACTIONS = (1.0, 0.5, 0.25)
+  _TOKENS = 1000.0  # Per learner step at full batch.
+
+  def _run(self, fractions, weighting_mode=WeightingMode.FRAGMENT_TOKENS_SQUARED_PER_STEP, budget=None):
+    """Three learners at nominal speed for 200 one-second steps; every outer step waits for all three (quorum 0)."""
+    policy_cfg = dataclasses.replace(
+        _policy(3, steps_between_syncs=1, overlap_steps=2, num_fragments=4, max_grace_seconds=1.0),
+        min_ready_learners=0,
+        weighting_mode=weighting_mode,
+        budget=budget or ContinuationBudget(CompletionMode.SYNCER_STEPS, 10**9),
+    )
+    cfg = _fault_free(
+        num_pods=3,
+        inner_steps_per_policy_step=1,
+        duration_seconds=200.0,
+        tokens_per_inner_step=3 * self._TOKENS,
+        learner_token_fractions=fractions,
+    )
+    return simulator.simulate(cfg, policy_cfg)
+
+  @parameterized.named_parameters(
+      ("effective_tokens", WeightingMode.FRAGMENT_EFFECTIVE_TOKENS, 1),
+      ("tokens_squared_per_step", WeightingMode.FRAGMENT_TOKENS_SQUARED_PER_STEP, 2),
+  )
+  def test_weights_and_goodput_follow_the_token_fractions(self, weighting_mode, power):
+    result = self._run(self._FRACTIONS, weighting_mode)
+    self.assertLen(result.tape, 200)
+    for record in result.tape:
+      self.assertEqual(record["participants"], [0, 1, 2])
+      # Every learner trained the fragment for the same c steps since it last received it, so its weight is
+      # (f * tokens * c)^power / c^(power - 1) = f^power * tokens^power * c.
+      weights = np.array(record["weights"])
+      steps = weights[0] / self._TOKENS**power
+      self.assertIn(steps, range(1, 5))
+      np.testing.assert_array_equal(weights, np.power(self._FRACTIONS, power) * self._TOKENS**power * steps)
+      self.assertEqual(record["merged_tokens"], sum(self._FRACTIONS) * self._TOKENS * steps)
+    self.assertAlmostEqual(result.token_goodput, sum(self._FRACTIONS) / 3, places=12)
+    # Static fractions are in the tape's header; no step deviates from them.
+    self.assertEqual(result.tape_header["token_fractions"], list(self._FRACTIONS))
+    self.assertFalse(any(e["kind"] == "tokens" for r in result.tape for e in r["learner_events"]))
+
+  def test_iso_tokens_budget_runs_longer_on_smaller_batches(self):
+    # 175 full-batch learner steps of tokens: 100 steps of each learner at fractions summing to 1.75, against 58.3 (so
+    # 59) at full batches. With instant outer steps the budget completes when the step that reaches it ends.
+    target = 175 * self._TOKENS
+    budget = ContinuationBudget(CompletionMode.ISO_TOKENS, target)
+    smaller = self._run(self._FRACTIONS, budget=budget)
+    full = self._run((), budget=budget)
+    self.assertEqual((smaller.end_seconds, full.end_seconds), (100.0, 59.0))
+    self.assertEqual(smaller.telemetry[-1].cumulative_syncer_tokens, target)
+    self.assertEqual(smaller.learner_steps, (100, 100, 100))
+
+  @parameterized.named_parameters(("zero", 0.0), ("above_one", 1.5), ("nan", float("nan")))
+  def test_rejects_a_fraction_outside_zero_one(self, fraction):
+    with self.assertRaisesRegex(ValueError, r"token fraction must be in \(0, 1\]"):
+      simulator.SimulatorConfig(
+          total_chips=2 * _POD, interruptions_per_pod_per_day=0.0, learner_token_fractions=(1, fraction)
+      )
+
+  def test_rejects_fractions_for_other_learners(self):
+    with self.assertRaisesRegex(ValueError, "learner_token_fractions must have one entry per learner"):
+      self._run((1.0, 0.5))
+
+
 class LockstepTest(absltest.TestCase):
 
   def test_streaming_policy_merges_every_learner_until_its_budget(self):
@@ -309,7 +398,7 @@ class LockstepTest(absltest.TestCase):
     self.assertAlmostEqual(result.token_goodput, 1.0, places=12)
 
 
-class TapeTest(absltest.TestCase):
+class TapeTest(parameterized.TestCase):
 
   def _run(self, seed):
     cfg = simulator.SimulatorConfig(
@@ -330,9 +419,22 @@ class TapeTest(absltest.TestCase):
     self.assertLess(result.mean_quorum_ratio, 1.0)  # Interruptions left learners out of some outer steps.
     with tempfile.TemporaryDirectory() as tmp:
       path = os.path.join(tmp, "tape.jsonl")
-      simulator.save_tape_jsonl(result.tape, path)
-      loaded = simulator.load_tape_jsonl(path)
+      simulator.save_tape_jsonl(result.tape_header, result.tape, path)
+      header, loaded = simulator.load_tape_jsonl(path)
     self.assertEqual(loaded, list(result.tape))
+    self.assertEqual(
+        header,
+        {
+            "version": simulator.TAPE_VERSION,
+            "num_learners": 4,
+            "num_fragments": 4,
+            "steps_between_syncs": 120,  # Inner steps, like the policy config.
+            "overlap_steps": 120,
+            "inner_steps_per_policy_step": 120,
+            "token_fractions": [1.0] * 4,
+            "seed": 7,
+        },
+    )
     for record, telemetry in zip(loaded, result.telemetry):
       ts = CompositeTimestamp.from_dict(record["syncer_ts"])
       self.assertEqual(ts.to_dict(), record["syncer_ts"])
@@ -340,6 +442,18 @@ class TapeTest(absltest.TestCase):
       self.assertEqual(ts.cumulative_syncer_tokens, telemetry.cumulative_syncer_tokens)
       self.assertEqual(record["participants"], sorted(telemetry.fragment_staleness_steps))
       self.assertEqual(list(np.float32(record["weights"])), record["weights"])  # float32 weights survive JSON.
+
+  @parameterized.named_parameters(
+      ("records_without_header", [{"syncer_ts": {}, "participants": [0]}], "no header line"),
+      ("other_version", [{"version": 99}], "Unsupported tape version 99"),
+  )
+  def test_load_rejects_a_tape_of_another_version(self, lines, regex):
+    with tempfile.TemporaryDirectory() as tmp:
+      path = os.path.join(tmp, "tape.jsonl")
+      with open(path, "w", encoding="utf-8") as f:
+        f.writelines(json.dumps(line) + "\n" for line in lines)
+      with self.assertRaisesRegex(ValueError, regex):
+        simulator.load_tape_jsonl(path)
 
 
 if __name__ == "__main__":
