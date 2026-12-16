@@ -9,6 +9,7 @@ Reusable troubleshooting playbooks distilled from legacy Flax MaxText model brin
 | Blocker / Symptom | Playbook | Summary | Verified |
 | :--- | :--- | :--- | :--- |
 | Compile-time or runtime TPU HBM OOM when running verification / training smoke tests (single TPU VMs or multi-host TPU clusters) | [hbm_verification.md](hbm_verification.md) | 3-stage escalation ladder ("unoptimizing" throughput for minimal chips/HBM: config/sharding flags $\to$ sub-layer remat $\to$ host-RAM expert streaming) | 2026-12 |
+| Model missing from installed `transformers`, full-model FP32 weights exceed HBM, or BF16-vs-FP32 KL suspiciously high | [reference_parity.md](reference_parity.md) | Run the official upstream modeling file via an import overlay, gate FP32 parity with `forward_pass_logit_checker` on the CPU backend, and calibrate BF16 KL against the reference's own BF16 drift | 2026-12 |
 
 ## Wiki Protocol ("Read on Blocker, Distill on Wrap-up")
 
