@@ -117,6 +117,68 @@ class L2Norm(nnx.Module):
     return x * jax.lax.rsqrt(jnp.mean(x**2, axis=-1, keepdims=True) + self.eps)
 
 
+def image_block_rpa_inputs(
+    is_image: Array,
+    seq_lens: Array,
+    block_tables: Array,
+    query_start_loc: Array,
+    request_distribution: Array,
+) -> tuple[Array, Array, Array, Array, Array, Array]:
+  """Builds the inputs of a ragged paged attention call that covers only the image blocks of a step.
+
+  An image block is a run of consecutive image tokens of one request. Each block becomes a sequence of its own that
+  ends where the block ends, so a non-causal call lets every token of the block attend to the whole block and to the
+  context before it (within the sliding window, if the call has one), and to nothing after the block. The page table
+  of a block is that of its request, so the keys and values are read from the cache of the request.
+
+  Args:
+    is_image: bool[num_tokens], True for image tokens. The tokens are in the order of the causal call.
+    seq_lens: i32[max_num_seqs], the length of each request including the tokens of this step.
+    block_tables: i32[max_num_seqs * pages_per_seq], the page table of each request.
+    query_start_loc: i32[max_num_seqs + 1], the first token of each request in this step.
+    request_distribution: i32[3], whose last element is the number of requests in this step.
+
+  Returns:
+    order: i32[num_tokens], a permutation that moves the tokens of the image blocks to the front, block by block.
+    kv_lens, page_indices, cu_q_lens, distribution: the metadata of the blocks, with the shapes of the inputs.
+    in_block: bool[num_tokens], the tokens whose output the block call computes. At most max_num_seqs blocks fit;
+      the tokens of later blocks are left out and keep their causal output.
+  """
+  num_tokens = is_image.shape[0]
+  max_num_seqs = seq_lens.shape[0]
+  num_seqs = request_distribution[2]
+  token = jnp.arange(num_tokens, dtype=jnp.int32)
+  seq = jnp.arange(max_num_seqs, dtype=jnp.int32)
+
+  # The request of each token: the number of requests that end at or before it.
+  seq_ends = jnp.where(seq < num_seqs, query_start_loc[1:], jnp.iinfo(jnp.int32).max)
+  token_seq = jnp.minimum(jnp.searchsorted(seq_ends, token, side="right"), max_num_seqs - 1).astype(jnp.int32)
+  is_image = jnp.logical_and(is_image, token < query_start_loc[num_seqs])
+  # The position of each token in its request.
+  seq_q_lens = query_start_loc[1:] - query_start_loc[:-1]
+  position = seq_lens[token_seq] - seq_q_lens[token_seq] + token - query_start_loc[token_seq]
+
+  previous_is_image = jnp.concatenate([jnp.zeros((1,), dtype=bool), is_image[:-1]])
+  previous_seq = jnp.concatenate([jnp.full((1,), -1, dtype=jnp.int32), token_seq[:-1]])
+  starts_block = jnp.logical_and(is_image, jnp.logical_or(~previous_is_image, token_seq != previous_seq))
+  block = jnp.cumsum(starts_block) - 1
+  in_block = jnp.logical_and(is_image, block < max_num_seqs)
+  # Tokens outside the blocks go to an extra segment that is dropped.
+  segment = jnp.where(in_block, block, max_num_seqs)
+  block_q_lens = jax.ops.segment_sum(in_block.astype(jnp.int32), segment, num_segments=max_num_seqs + 1)[:-1]
+  has_block = block_q_lens > 0
+  block_ends = jax.ops.segment_max(position + 1, segment, num_segments=max_num_seqs + 1)[:-1]
+  block_seqs = jax.ops.segment_max(token_seq, segment, num_segments=max_num_seqs + 1)[:-1]
+
+  kv_lens = jnp.where(has_block, block_ends, 0).astype(seq_lens.dtype)
+  page_indices = block_tables.reshape(max_num_seqs, -1)[jnp.where(has_block, block_seqs, 0)].reshape(block_tables.shape)
+  cu_q_lens = jnp.concatenate([jnp.zeros((1,), dtype=jnp.int32), jnp.cumsum(block_q_lens)]).astype(query_start_loc.dtype)
+  num_blocks = jnp.sum(has_block).astype(request_distribution.dtype)
+  distribution = jnp.stack([jnp.zeros_like(num_blocks), jnp.zeros_like(num_blocks), num_blocks])
+  order = jnp.argsort(~in_block, stable=True).astype(jnp.int32)
+  return order, kv_lens, page_indices, cu_q_lens, distribution, in_block
+
+
 class Attention(nnx.Module):
   """Attention Module.
 
@@ -1245,8 +1307,13 @@ class Attention(nnx.Module):
       value: Array,
       rpa_kv_cache: list[Array] | None = None,
       rpa_metadata: dict[str, Any] | None = None,
+      bidirectional_mask: Array | None = None,
   ) -> tuple[Array, list[Array]]:
-    """Forward function for vLLM serving with RPA attention."""
+    """Forward function for vLLM serving with RPA attention.
+
+    With a bidirectional_mask (True for the tokens of an image), the tokens of one image block also attend to the
+    later tokens of that block, as MaxText's own attention does. See image_block_rpa_inputs.
+    """
     if self.config.attention == "vllm_batched_rpa":
       os.environ["USE_BATCHED_RPA_KERNEL"] = "1"
     try:
@@ -1284,8 +1351,13 @@ class Attention(nnx.Module):
     update_kv_cache = not self.share_kv_layer
 
     sinks = self.sinks.astype(jnp.float32) if self.sinks is not None else None
+    if bidirectional_mask is not None and self.config.attention == "vllm_batched_rpa":
+      raise NotImplementedError("Bidirectional image blocks are not supported with the batched RPA kernel.")
     if self.mesh is not None and "dcp" in self.mesh.shape and self.mesh.shape["dcp"] > 1:
       from tpu_inference.layers.common.cp_attention import dcp_forward  # pylint: disable=import-outside-toplevel # pytype: disable=import-error
+
+      if bidirectional_mask is not None:
+        raise NotImplementedError("Bidirectional image blocks are not supported with decode context parallelism.")
 
       kv_cache, output = dcp_forward(
           self.mesh,
@@ -1320,6 +1392,32 @@ class Attention(nnx.Module):
         v_scale,
         update_kv_cache=update_kv_cache,
     )
+    if bidirectional_mask is not None:
+      # The RPA kernel has one mask mode per call, so the image blocks get a second, non-causal call. It reads the
+      # keys and values that the causal call above has just written and writes nothing.
+      order, block_kv_lens, block_page_indices, block_cu_q_lens, block_distribution, in_block = image_block_rpa_inputs(
+          bidirectional_mask.reshape(-1), md.seq_lens, md.block_tables, md.query_start_loc, md.request_distribution
+      )
+      block_output, _ = rpa_ops(
+          self.mesh,
+          query[order],
+          key,
+          value,
+          kv_cache,
+          block_kv_lens,
+          block_page_indices,
+          block_cu_q_lens,
+          block_distribution,
+          sinks,
+          1.0,
+          attention_chunk_size,
+          q_scale,
+          k_scale,
+          v_scale,
+          update_kv_cache=False,
+          use_causal_mask=False,
+      )
+      output = jnp.where(in_block[:, None, None], block_output[jnp.argsort(order)], output)
     return output, kv_cache
 
   def _try_fused_qkv_kernel(
@@ -1827,7 +1925,12 @@ class Attention(nnx.Module):
     if self.config.attention in ("vllm_rpa", "vllm_batched_rpa") and model_mode != MODEL_MODE_TRAIN:
       batch, seq_len, num_heads, head_dim = query.shape
       attn_out, updated_kv = self.forward_serve_vllm(
-          query, key, value, rpa_kv_cache=kv_cache, rpa_metadata=attention_metadata
+          query,
+          key,
+          value,
+          rpa_kv_cache=kv_cache,
+          rpa_metadata=attention_metadata,
+          bidirectional_mask=bidirectional_mask,
       )
       out = attn_out.reshape(batch, seq_len, num_heads, head_dim)
       kv_cache = updated_kv

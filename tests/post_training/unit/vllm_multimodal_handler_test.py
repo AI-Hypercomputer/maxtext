@@ -324,7 +324,14 @@ class DeepstackEmbeddingsTest(unittest.TestCase):
     np.testing.assert_array_equal(padded[..., 4:], np.zeros((2, 3, 8), dtype=np.float32))
 
 
-def _adapter_around(model: nnx.Module, num_deepstack_layers: int, emb_dim: int = 4) -> adapter.MaxTextForCausalLM:
+def _adapter_around(
+    model: nnx.Module,
+    num_deepstack_layers: int,
+    emb_dim: int = 4,
+    *,
+    image_block_attention: bool = False,
+    placeholder_token_ids: list[int] | None = None,
+) -> adapter.MaxTextForCausalLM:
   """Builds a MaxTextForCausalLM around a stub model without loading a checkpoint, as vllm_decode_test does."""
   wrapper = object.__new__(adapter.MaxTextForCausalLM)
   object.__setattr__(wrapper, "model", model)
@@ -336,6 +343,11 @@ def _adapter_around(model: nnx.Module, num_deepstack_layers: int, emb_dim: int =
   )
   object.__setattr__(wrapper, "model_mode", "autoregressive")
   object.__setattr__(wrapper, "num_deepstack_layers", num_deepstack_layers)
+  object.__setattr__(wrapper, "image_block_attention", image_block_attention)
+  if placeholder_token_ids is not None:
+    handler = types.SimpleNamespace(placeholder_token_ids=lambda _hf_config: placeholder_token_ids)
+    object.__setattr__(wrapper, "multimodal_handler", handler)
+    object.__setattr__(wrapper, "cfg", types.SimpleNamespace(hf_config=types.SimpleNamespace()))
   return wrapper
 
 
@@ -426,6 +438,91 @@ class AdapterDeepstackTest(unittest.TestCase):
           None,
           types.SimpleNamespace(input_positions=jnp.arange(num_tokens, dtype=jnp.int32)),
           inputs_embeds=jnp.zeros((num_tokens, emb_dim * 2), dtype=jnp.float32),
+      )
+
+
+class AdapterImageBlockAttentionTest(unittest.TestCase):
+  """MaxTextForCausalLM carries the Gemma 4 image token mask alongside inputs_embeds."""
+
+  EMB_DIM = 4
+  IMAGE_TOKEN_ID = 7
+
+  def test_embed_input_ids_appends_image_token_mask_column(self):
+    table = jnp.arange(1, 1 + 10 * self.EMB_DIM, dtype=jnp.float32).reshape(10, self.EMB_DIM)
+    wrapper = _adapter_around(
+        _stub_decoder(table, {}),
+        num_deepstack_layers=0,
+        emb_dim=self.EMB_DIM,
+        image_block_attention=True,
+        placeholder_token_ids=[self.IMAGE_TOKEN_ID],
+    )
+    input_ids = jnp.array([3, self.IMAGE_TOKEN_ID, self.IMAGE_TOKEN_ID, 5], dtype=jnp.int32)
+
+    embeds = wrapper.embed_input_ids(input_ids)
+
+    self.assertEqual(embeds.shape, (4, self.EMB_DIM + 1))
+    np.testing.assert_array_equal(embeds[:, : self.EMB_DIM], table[input_ids])
+    np.testing.assert_array_equal(embeds[:, -1], np.array([0.0, 1.0, 1.0, 0.0], dtype=np.float32))
+
+  def test_call_strips_image_mask_column_and_forwards_bidirectional_mask(self):
+    num_tokens, emb_dim = 5, self.EMB_DIM
+    is_image_row = np.array([False, True, True, False, True])
+    token_embeds = np.arange(1, 1 + num_tokens * emb_dim, dtype=np.float32).reshape(num_tokens, emb_dim)
+    packed = np.concatenate([token_embeds, is_image_row[:, None].astype(np.float32)], axis=-1)
+    recorded = {}
+    wrapper = _adapter_around(
+        _stub_decoder(jnp.zeros((10, emb_dim)), recorded),
+        num_deepstack_layers=0,
+        emb_dim=emb_dim,
+        image_block_attention=True,
+    )
+
+    wrapper(
+        [jnp.zeros((2, 4), dtype=jnp.float32)],
+        None,
+        types.SimpleNamespace(input_positions=jnp.arange(num_tokens, dtype=jnp.int32)),
+        inputs_embeds=jnp.asarray(packed),
+    )
+
+    np.testing.assert_array_equal(recorded["decoder_input_embeddings"], token_embeds[:, None, :])
+    np.testing.assert_array_equal(recorded["deepstack_visual_mask"], is_image_row[:, None])
+
+  def test_call_passes_unpacked_inputs_embeds_through_when_image_block_attention_enabled(self):
+    num_tokens, emb_dim = 4, self.EMB_DIM
+    unpacked = np.arange(1, 1 + num_tokens * emb_dim, dtype=np.float32).reshape(num_tokens, emb_dim)
+    recorded = {}
+    wrapper = _adapter_around(
+        _stub_decoder(jnp.zeros((10, emb_dim)), recorded),
+        num_deepstack_layers=0,
+        emb_dim=emb_dim,
+        image_block_attention=True,
+    )
+
+    wrapper(
+        [jnp.zeros((2, 4), dtype=jnp.float32)],
+        None,
+        types.SimpleNamespace(input_positions=jnp.arange(num_tokens, dtype=jnp.int32)),
+        inputs_embeds=jnp.asarray(unpacked),
+    )
+
+    np.testing.assert_array_equal(recorded["decoder_input_embeddings"], unpacked[:, None, :])
+    self.assertNotIn("deepstack_visual_mask", recorded)
+
+  def test_call_rejects_unexpected_inputs_embeds_width_with_image_block_attention(self):
+    num_tokens, emb_dim = 4, self.EMB_DIM
+    wrapper = _adapter_around(
+        _stub_decoder(jnp.zeros((10, emb_dim)), {}),
+        num_deepstack_layers=0,
+        emb_dim=emb_dim,
+        image_block_attention=True,
+    )
+
+    with self.assertRaisesRegex(ValueError, "inputs_embeds"):
+      wrapper(
+          [jnp.zeros((2, 4), dtype=jnp.float32)],
+          None,
+          types.SimpleNamespace(input_positions=jnp.arange(num_tokens, dtype=jnp.int32)),
+          inputs_embeds=jnp.zeros((num_tokens, emb_dim + 2), dtype=jnp.float32),
       )
 
   def test_deepstack_process_adds_features_only_on_image_rows_in_the_vllm_layout(self):
