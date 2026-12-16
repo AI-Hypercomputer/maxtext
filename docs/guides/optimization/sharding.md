@@ -391,13 +391,23 @@ To achieve optimal performance, PP and FSDP/DP must be co-optimized. As a genera
 When using FSDP/DP combined with PP, MaxText supports three operational modes:
 
 1. **Default**
-2. **Per-Repeat All-Gather (`pipeline_fsdp_ag_per_repeat=True`):** All-gathers weights ahead of each pipeline repeat. *(Note: This is only supported when `num_layers_per_pipeline_stage=1`).*
+2. **Per-Repeat All-Gather (`pipeline_fsdp_ag_per_repeat=True`):** All-gathers weights ahead of each pipeline repeat. *(Note: This is only supported with one layer per stage, `num_layers_per_pipeline_stage=1`, or one attention cycle per stage for Qwen3-Next / Qwen3.5).*
 3. **Single All-Gather (`pipeline_fsdp_ag_once=True`):** All-gathers weights only once ahead of all pipeline repeats.
 
 Moving from Mode 1 to Mode 3 significantly improves computational performance, but at the cost of heavily increased memory usage.
 
 - **For small models:** We recommend starting with `pipeline_fsdp_ag_once=True` (Mode 3). This provides the most efficient pipeline parallelism and should yield the best performance.
 - **For large models:** Mode 3 is usually too memory-intensive. To strike the best balance between high performance and avoiding OOM, use `pipeline_fsdp_ag_per_repeat=True` (Mode 2).
+
+### Hybrid-attention models under pipeline parallelism
+
+For `decoder_block` `qwen3_next` and `qwen3_5` (e.g. Qwen3.8) the pipeline unit is one attention cycle: `inhomogeneous_layer_cycle_interval` layers (3 Gated DeltaNet layers and 1 full-attention layer). `num_layers_per_pipeline_stage` still counts decoder layers and must be a multiple of the cycle, so that every stage starts on a cycle boundary and all stages are identical; with `scan_layers=True`, `pipeline_parallel_layers` and the layers outside the pipeline must be whole cycles too. Each cycle block rematerializes its own sub-layers inside the pipeline as it does without it. This is also true under the pipeline's per-iteration remat (`set_remat_policy_on_pipeline_iterations`), whose policy saves every sub-layer's input, so the nesting adds no recompute and the backward pass holds one sub-layer's activations at a time.
+
+Caveats:
+
+- Pipeline weight prefetching (`pipeline_fsdp_ag_per_repeat`) works with one cycle per stage but does not fit in memory at Qwen3.8 scale with `per_device_batch_size=2`, since each repeat gathers a whole cycle of experts. `pipeline_fsdp_ag_once` does not fit either.
+- The tokamax `use_gmm_v2` MoE kernel is not supported under pipeline parallelism (it cannot be vmapped over the stages); use `megablox=True`.
+- Use `num_pipeline_microbatches = stages x 2^k` (8, 16, 32 for 8 stages). Other multiples of the stage count, e.g. 24, can make XLA replicate a stage's whole batch on every device.
 
 ### PP Arithmetic Intensity
 

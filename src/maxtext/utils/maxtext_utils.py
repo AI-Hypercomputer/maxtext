@@ -2039,8 +2039,19 @@ def collect_intermediates_by_suffix(intermediate_outputs, *suffix_keys: str, rav
   for path, val in jax.tree_util.tree_leaves_with_path(intermediate_outputs):
     path_keys = tuple(k.key for k in path if hasattr(k, "key"))
     if len(path_keys) >= n and path_keys[-n:] == suffix:
-      values.append(jnp.ravel(val) if ravel else val)
+      values.append(_ravel_sown_value(val) if ravel else val)
   return values
+
+
+def _ravel_sown_value(val):
+  """jnp.ravel, also for a value explicitly sharded on a minor dim, e.g. a pipeline's per-layer metrics.
+
+  The pipeline stacks what its layers sow [repeats, stages, ...] and, under shard_mode=explicit, keeps them sharded
+  over 'stage'; an explicitly sharded minor dim cannot be flattened in place, so such (small) values are replicated.
+  """
+  if any(dim is not None for dim in getattr(jax.typeof(val).sharding, "spec", ())):
+    return jnp.reshape(val, (-1,), out_sharding=jax.sharding.PartitionSpec())
+  return jnp.ravel(val)
 
 
 def get_intermediate_value(model, nested_key, default=None, clear=False):

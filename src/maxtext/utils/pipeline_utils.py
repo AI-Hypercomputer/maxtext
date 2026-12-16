@@ -57,6 +57,16 @@ def get_mesh_axis_dim_indices(physical_partition_spec, axis_name="fsdp"):
   return jax.tree.map(find_axis_index, physical_partition_spec)
 
 
+# Modules holding routed-expert weights, which keep their 'expert' sharding when the stage weights are all-gathered
+# (each device runs only its own experts): DeepSeek's RoutedMoE (MoeBlock_0) and Qwen3-Next / Qwen3.5's routed_experts.
+ROUTED_MOE_MODULE_NAMES = ("MoeBlock_0", "routed_experts")
+
+
+def is_routed_moe_path(path_keys):
+  """Whether a weight at `path_keys` (module/attribute names) belongs to a routed-expert block."""
+  return any(name in path_keys for name in ROUTED_MOE_MODULE_NAMES)
+
+
 def derive_stage_weight_partition_specs(physical_partition_spec, axes_to_remove):
   """Derives the physical partition specs for weights inside the scanned pipeline loop.
 
@@ -78,7 +88,7 @@ def derive_stage_weight_partition_specs(physical_partition_spec, axes_to_remove)
   def _process_pps(path, pps):
     # Safely extract string keys from the JAX KeyPath elements to identify the layer type
     path_keys = [getattr(p, "key", str(p)) for p in path]
-    is_moe_block_0 = "MoeBlock_0" in path_keys
+    is_moe_block_0 = is_routed_moe_path(path_keys)
 
     processed_pps = remove_gathered_mesh_axes(pps, is_moe_block_0, axes_to_remove=axes_to_remove)
 

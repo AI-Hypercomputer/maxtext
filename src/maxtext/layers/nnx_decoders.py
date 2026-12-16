@@ -21,7 +21,7 @@ import functools
 import inspect
 import re
 import types
-from typing import Any
+from typing import Any, Callable
 import warnings
 
 from flax import nnx
@@ -485,13 +485,16 @@ class NNXSequentialPipelineStage(nnx.Module):
       model_mode: str,
       *,
       rngs: nnx.Rngs,
+      layer_kwargs_fn: Callable[[int], dict[str, Any]] | None = None,
   ):
+    """`layer_kwargs_fn(i)`, if given, returns extra constructor kwargs for the stage's i-th layer."""
     self.config = config
     self.scan_layers = config.scan_layers
     self.num_layers = num_layers
     # Dynamically assign layers with explicit string names to ensure correct PyTree paths (layers_0)
     for i in range(num_layers):
-      layer = layer_cls(config=config, mesh=mesh, quant=quant, model_mode=model_mode, rngs=rngs)
+      layer_kwargs = layer_kwargs_fn(i) if layer_kwargs_fn is not None else {}
+      layer = layer_cls(config=config, mesh=mesh, quant=quant, model_mode=model_mode, rngs=rngs, **layer_kwargs)
       setattr(self, f"layers_{i}", layer)
 
   def __call__(
@@ -532,11 +535,14 @@ class NNXScannedPipelineStage(nnx.Module):
       model_mode: str,
       *,
       rngs: nnx.Rngs,
+      layer_kwargs: dict[str, Any] | None = None,
   ):
+    """`layer_kwargs`, if given, are extra constructor kwargs shared by every (stacked) layer of the stage."""
     self.config = config
+    layer_kwargs = layer_kwargs or {}
 
     def create_layer_fn(rng):
-      return layer_cls(config=config, mesh=mesh, quant=quant, model_mode=model_mode, rngs=rng)
+      return layer_cls(config=config, mesh=mesh, quant=quant, model_mode=model_mode, rngs=rng, **layer_kwargs)
 
     forked_rngs = rngs.fork(split=num_layers)
 
@@ -822,7 +828,20 @@ class NNXDecoder(nnx.Module):
     remaining_layers = config.num_decoder_layers - config.pipeline_parallel_layers
     if remaining_layers > 0:
       base_cls = decoder_block_classes[0]
-      if config.scan_layers:
+      if config.scan_layers and self.is_qwen3_hybrid:
+        # base_cls is the block of one attention cycle; build and apply it as _init_scanned_qwen3_hybrid does. The
+        # remaining layers are whole cycles (validated in configs/types.py).
+        cycle = config.inhomogeneous_layer_cycle_interval
+        self.layers_outside_pipeline = self._create_scanned_layers(
+            base_cls,
+            length=remaining_layers // cycle,
+            metadata_axis_name="layers_outside_pipeline",
+            rngs=rngs,
+            num_of_layers=cycle,
+            remat_policy_fn=self.get_remat_policy(),
+            apply_internal_remat=True,
+        )
+      elif config.scan_layers:
         self.layers_outside_pipeline = self._create_scanned_layers(
             base_cls,
             length=remaining_layers,
@@ -832,7 +851,9 @@ class NNXDecoder(nnx.Module):
       else:
         self.num_layers_outside_pipeline = remaining_layers
         for i in range(self.num_layers_outside_pipeline):
-          self._create_and_register_layer(base_cls, rngs, "layers_outside_pipeline", i)
+          # Qwen3-Next / Qwen3.5 layers derive their attention type from their (global) layer index.
+          layer_kwargs = {"layer_idx": config.pipeline_parallel_layers + i} if self.is_qwen3_hybrid else {}
+          self._create_and_register_layer(base_cls, rngs, "layers_outside_pipeline", i, **layer_kwargs)
 
   def _init_scanned_layers(self, decoder_block_classes, rngs, mesh):
     """Initializes decoder layers with scanning (non-pipeline)."""
@@ -1473,6 +1494,8 @@ class NNXDecoder(nnx.Module):
     base_stage_cls = decoder_blocks[1] if self.is_deepseek else decoder_blocks[0]
     stage_mesh = pipeline_utils.pipeline_stage_mesh(self.mesh, cfg.shard_mode)
 
+    if self.is_qwen3_hybrid:
+      return self._get_qwen3_hybrid_pipeline_stage_module(base_stage_cls, rngs, stage_mesh)
     if cfg.num_layers_per_pipeline_stage == 1:
       return self._create_single_layer(base_stage_cls, rngs, mesh=stage_mesh)
     elif cfg.scan_layers_per_stage:
@@ -1493,6 +1516,60 @@ class NNXDecoder(nnx.Module):
         self.quant,
         self.model_mode,
         rngs=rngs,
+    )
+
+  def _get_qwen3_hybrid_pipeline_stage_module(self, layer_cls, rngs, stage_mesh):
+    """Builds one pipeline stage of a Qwen3-Next / Qwen3.5 model: num_layers_per_pipeline_stage decoder layers.
+
+    That count is a multiple of the attention cycle (validated in configs/types.py), so every stage starts on a cycle
+    boundary and all stages are identical, as the vmap over stages requires. With scan_layers=True `layer_cls` is the
+    block of one cycle (its linear-attention layers scanned, then the full-attention layer), so a stage holds
+    num_layers_per_pipeline_stage / cycle blocks. With scan_layers=False it is one decoder layer; each gets its
+    stage-relative layer_idx, which selects the same attention type as its global index.
+    """
+    cfg = self.config
+    cycle = cfg.inhomogeneous_layer_cycle_interval
+    if not cfg.scan_layers:
+      return NNXSequentialPipelineStage(
+          layer_cls,
+          cfg.num_layers_per_pipeline_stage,
+          cfg,
+          stage_mesh,
+          self.quant,
+          self.model_mode,
+          rngs=rngs,
+          layer_kwargs_fn=lambda i: {"layer_idx": i},
+      )
+    # The pipeline rematerializes each iteration under set_remat_policy_on_pipeline_iterations, and always with weight
+    # prefetching. Its policy saves every sub-layer's input (decoder_layer_input), unless a custom policy remats it.
+    iteration_remat = cfg.set_remat_policy_on_pipeline_iterations or cfg.pipeline_fsdp_ag_per_repeat
+    iteration_saves_layer_inputs = not (cfg.remat_policy == "custom" and cfg.decoder_layer_input == "remat")
+    block_kwargs = {
+        "num_of_layers": cycle,
+        "remat_policy_fn": self.get_remat_policy(),
+        # Each sub-layer rematerializes on its own, as without the pipeline, so the backward pass holds one sub-layer's
+        # activations at a time instead of the whole block's (at qwen3.8 scale, fitting in HBM or not). Nested in the
+        # iteration remat this adds no FLOPs: with the sub-layer inputs saved, replaying an iteration needs none of the
+        # sub-layers' outputs, and each sub-layer is still recomputed once, by its own remat. Without them the replay
+        # would run every sub-layer as well, so the block then leaves remat to the iteration.
+        "apply_internal_remat": iteration_saves_layer_inputs or not iteration_remat,
+    }
+    num_blocks = cfg.num_layers_per_pipeline_stage // cycle
+    if num_blocks == 1:
+      return self._create_single_layer(layer_cls, rngs, mesh=stage_mesh, **block_kwargs)
+    if cfg.scan_layers_per_stage:
+      return NNXScannedPipelineStage(
+          layer_cls, num_blocks, cfg, stage_mesh, self.quant, self.model_mode, rngs=rngs, layer_kwargs=block_kwargs
+      )
+    return NNXSequentialPipelineStage(
+        layer_cls,
+        num_blocks,
+        cfg,
+        stage_mesh,
+        self.quant,
+        self.model_mode,
+        rngs=rngs,
+        layer_kwargs_fn=lambda _: block_kwargs,
     )
 
   def _create_and_register_layer(self, layer_cls, rngs, base_name, i, **layer_kwargs):
@@ -3020,7 +3097,21 @@ class NNXDecoder(nnx.Module):
               logical_axis_rules(logical_axis_rules_pp_as_dp),
           ):
             y = self._reshard_activations_to_rules(y)
-            if cfg.scan_layers and hasattr(self, "layers_outside_pipeline"):
+            if cfg.scan_layers and self.is_qwen3_hybrid and hasattr(self, "layers_outside_pipeline"):
+              # Blocks of one attention cycle that rematerialize their own sub-layers, applied as in
+              # _apply_qwen3_hybrid_scanned_blocks (no block-level remat on top).
+              self._sync_remat_policy_override(self.layers_outside_pipeline)
+              y, self.layers_outside_pipeline, _ = self._apply_layers_sequentially(
+                  self.layers_outside_pipeline,
+                  y,
+                  *layer_args,
+                  length=(cfg.num_decoder_layers - cfg.pipeline_parallel_layers)
+                  // cfg.inhomogeneous_layer_cycle_interval,
+                  skip_block_remat=True,
+                  metadata_axis_name="layers_outside_pipeline",
+                  **layer_kwargs,
+              )
+            elif cfg.scan_layers and hasattr(self, "layers_outside_pipeline"):
               remaining = cfg.num_decoder_layers - cfg.pipeline_parallel_layers
               y, self.layers_outside_pipeline, _ = self._apply_layers_sequentially(
                   self.layers_outside_pipeline,

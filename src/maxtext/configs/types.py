@@ -7162,6 +7162,45 @@ def _validate_remat_policy(
     )
 
 
+def _layers_per_pipeline_unit(config: Any) -> int:
+  """Decoder layers in one module the pipeline stacks: the attention-cycle block of a scanned Qwen3-Next/Qwen3.5."""
+  if config.decoder_block in (DecoderBlockType.QWEN3_NEXT, DecoderBlockType.QWEN3_5) and config.scan_layers:
+    return config.inhomogeneous_layer_cycle_interval
+  return 1
+
+
+def _validate_qwen3_hybrid_pipeline(config: Any) -> None:
+  """Qwen3-Next / Qwen3.5 pipeline stages must hold whole attention cycles, so that all stages are identical."""
+  cycle = config.inhomogeneous_layer_cycle_interval
+  name = config.decoder_block.value
+  pattern = f"one attention cycle = {cycle - 1} linear-attention layers then 1 full-attention layer"
+  if config.num_layers_per_pipeline_stage % cycle:
+    raise ValueError(
+        f"{name} with pipeline parallelism needs num_layers_per_pipeline_stage ({config.num_layers_per_pipeline_stage})"
+        f" to be a multiple of inhomogeneous_layer_cycle_interval ({cycle}; {pattern}): every stage must start on a"
+        " cycle boundary so that all stages are identical."
+    )
+  if config.pipeline_parallel_layers % cycle:
+    raise ValueError(
+        f"{name} with pipeline parallelism needs pipeline_parallel_layers ({config.pipeline_parallel_layers}) to be a"
+        f" multiple of inhomogeneous_layer_cycle_interval ({cycle}; {pattern})."
+    )
+  remaining = config.num_decoder_layers - config.pipeline_parallel_layers
+  if config.scan_layers and remaining % cycle:
+    raise ValueError(
+        f"{name} with pipeline parallelism and scan_layers=True builds the {remaining} layers outside the pipeline"
+        f" (num_decoder_layers minus the pipelined layers) as scanned attention-cycle blocks, so they must be a"
+        f" multiple of inhomogeneous_layer_cycle_interval ({cycle}); use scan_layers=False or change"
+        " pipeline_parallel_layers."
+    )
+  if not config.scan_layers and config.scan_layers_per_stage:
+    raise ValueError(
+        f"{name} with pipeline parallelism and scan_layers=False does not support scan_layers_per_stage=True: the"
+        " layers of a stage alternate between linear and full attention and cannot be stacked into one scan. Use"
+        " scan_layers=True, which scans one block per attention cycle."
+    )
+
+
 def _validate_batch_split(config: Any) -> None:
   """Validates `enable_batch_split=True` invariants and logs fallback compatibility warnings."""
   if not config.enable_batch_split:
@@ -9945,6 +9984,8 @@ class MaxTextConfig(
       if self.decoder_block == DecoderBlockType.MUSE_SPARK:
         raise ValueError("muse_spark does not support pipeline parallelism; do not enable pipeline parallelism.")
       num_stages = int(self.ici_pipeline_parallelism * self.dcn_pipeline_parallelism)
+      if self.decoder_block in (DecoderBlockType.QWEN3_NEXT, DecoderBlockType.QWEN3_5):
+        _validate_qwen3_hybrid_pipeline(self)
       if self.num_pipeline_repeats == -1:
         num_pipeline_repeats, remainder = divmod(
             self.pipeline_parallel_layers,
@@ -9969,9 +10010,10 @@ class MaxTextConfig(
               jax_reduced_compat.jax_supports_reduced_stage_weights()
           ), f"pipeline_unreduced_weight_grads needs jax>={jax_reduced_compat.MIN_JAX_VERSION}, got {jax.__version__}."
         assert self.num_pipeline_repeats > 1, "Pipeline weight prefetching only supports circular pipeline."
-        assert (
-            self.num_layers_per_pipeline_stage == 1
-        ), "Pipeline weight prefetching currently only supports one layer per pipeline stage."
+        assert self.num_layers_per_pipeline_stage == _layers_per_pipeline_unit(self), (
+            "Pipeline weight prefetching currently only supports one layer per pipeline stage (one attention cycle,"
+            " i.e. inhomogeneous_layer_cycle_interval layers, for qwen3_next/qwen3_5 with scan_layers=True)."
+        )
         assert (
             not self.pipeline_delay_activation_forwarding
         ), "Pipeline weight prefetching does not support pipeline delay."

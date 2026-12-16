@@ -94,6 +94,32 @@ class DeriveStageWeightPartitionSpecsTest(unittest.TestCase):
     )
 
 
+class RoutedMoePathTest(unittest.TestCase):
+
+  def test_qwen3_hybrid_routed_experts_keep_expert_sharding(self):
+    # Qwen3-Next / Qwen3.5 name their routed-expert block `routed_experts`: its weights keep 'expert' in the BSW, while
+    # the shared expert's are gathered over it like any non-MoE weight.
+    specs = {
+        "global_layer": {
+            "mlp": {
+                "routed_experts": {"wi_0": P(None, "stage", "expert", "fsdp", None)},
+                "shared_expert": {"wi_0": {"kernel": P(None, "stage", ("fsdp", "expert"), None)}},
+            }
+        }
+    }
+    self.assertEqual(
+        pipeline_utils.derive_stage_weight_partition_specs(specs, list(AXES_TO_REMOVE)),
+        {
+            "global_layer": {
+                "mlp": {
+                    "routed_experts": {"wi_0": P("stage", "expert", None, None)},
+                    "shared_expert": {"wi_0": {"kernel": P("stage", None, None)}},
+                }
+            }
+        },
+    )
+
+
 def _one_device_mesh(axis_types):
   return Mesh(np.asarray(jax.devices()[:1]).reshape((1, 1, 1)), ("data", "stage", "fsdp"), axis_types=axis_types)
 
