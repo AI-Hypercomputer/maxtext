@@ -711,60 +711,10 @@ def _split_inter_cotangents(g_inter):
   return tuple(diff_leaves), rebuild
 
 
-_MEMORY_SPACES = {
-    "pinned_host": jax.memory.Space.Host,
-    "device": jax.memory.Space.Device,
-}
-
-
-def _with_memory_kind(x, kind):
-  """`jax.device_put`s `x` to memory `kind` ("pinned_host" or "device"), keeping its sharding."""
-  if kind not in _MEMORY_SPACES:
-    raise ValueError(f"Unsupported memory kind {kind!r}; expected one of {sorted(_MEMORY_SPACES)}.")
-  s = jax.typeof(x).sharding
-  if not isinstance(s, NamedSharding):
-    return x
-  if s.mesh.are_all_axes_explicit:
-    return jax.device_put(x, s.with_memory_kind(kind))
-  # Outside fully explicit meshes, `s.spec` leaves auto axes as `None`, so passing `NamedSharding`
-  # to `device_put` emits a closed `sdy.sharding_constraint` that forces replication on GPU/TPU.
-  # Passing `jax.memory.Space` changes memory placement only and preserves sharding propagation.
-  return jax.device_put(x, _MEMORY_SPACES[kind])
-
-
-def _host_stack_buffer(y, n):
-  """An uninitialized `[n, *y.shape]` buffer in host memory, filled one slot at a time before reading.
-
-  Writing each offloaded input into it with a `dynamic_update_slice` (rather than stacking the inputs
-  as scan outputs, which `unroll=2` builds by concatenating pairs of inputs) is the pattern XLA's host
-  offloader lowers to an async device-to-host copy into a slice of the buffer, instead of host compute.
-
-  Each buffer broadcasts a fresh scalar `jax.lax.empty((), y.dtype)` rather than a zero constant so
-  XLA's CSE does not merge identical-shape host buffers (and their `pinned_host` annotations) onto a
-  single `AllocateBuffer`, which otherwise forces synchronous host-to-host copies to resolve write
-  aliasing across stacks. Using a scalar `empty` instead of a full-shape `empty` keeps SPMD
-  partitioning on `broadcast_in_dim`, since GPU SPMD does not partition sharded `AllocateBuffer`
-  directly.
-  """
-  s = jax.typeof(y).sharding
-  out_sharding = (
-      NamedSharding(s.mesh, jax.sharding.PartitionSpec(None, *s.spec))
-      if isinstance(s, NamedSharding) and not s.mesh.empty and not s.mesh.are_all_axes_auto
-      else None
-  )
-  buf = jax.lax.broadcast_in_dim(jax.lax.empty((), y.dtype), (n,) + y.shape, (), out_sharding=out_sharding)
-  return _with_memory_kind(buf, "pinned_host")
-
-
-def _host_stack_write(buf, y, idx):
-  """Writes `y` into slot `idx` of host buffer `buf`, expanding axis 0 on device before the host copy."""
-  return jax.lax.dynamic_update_slice(buf, _with_memory_kind(y[None], "pinned_host"), (idx,) + (0,) * y.ndim)
-
-
-def _host_stack_read(buf, idx):
-  """Reads slot `idx` from host buffer `buf` to device, squeezing axis 0 on device after the host copy."""
-  s = jax.lax.dynamic_slice(buf, (idx,) + (0,) * (buf.ndim - 1), (1,) + buf.shape[1:])
-  return jnp.squeeze(_with_memory_kind(s, "device"), axis=0)
+_with_memory_kind = fsdp_prefetch_common.with_memory_kind
+_host_stack_buffer = fsdp_prefetch_common.host_stack_buffer
+_host_stack_write = fsdp_prefetch_common.host_stack_write
+_host_stack_read = fsdp_prefetch_common.host_stack_read
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(0, 6, 7))
