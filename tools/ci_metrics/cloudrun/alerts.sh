@@ -14,29 +14,29 @@
 # limitations under the License.
 
 # Creates or updates the PoC's email alerts (run it through `deploy.sh alerts`):
-#   "mesa-ci-pulse-collector failed"       an execution ended with a non-zero exit
-#   "mesa-ci-pulse-collector silent 5h"    no execution succeeded for five hours (several missed hourly runs)
+#   "maxtext-ci-pulse-collector failed"       an execution ended with a non-zero exit
+#   "maxtext-ci-pulse-collector silent 5h"    no execution succeeded for five hours (several missed hourly runs)
 # Both read the Cloud Run job metric run.googleapis.com/job/completed_execution_count.
 
 set -euo pipefail
 
 # Only CI_PULSE_* variables are read; generic names like PROJECT are often set for other work.
 PROJECT="${CI_PULSE_PROJECT:-tpu-prod-env-multipod}"
-JOB="${CI_PULSE_JOB:-mesa-ci-pulse-collector}"
+JOB="${CI_PULSE_JOB:-maxtext-ci-pulse-collector}"
 # The account gcloud is signed in with, unless CI_PULSE_ALERT_EMAIL says otherwise.
 ALERT_EMAIL="${CI_PULSE_ALERT_EMAIL:-$(gcloud config get-value account 2>/dev/null || true)}"
 [[ -n "${ALERT_EMAIL}" ]] || { echo "Set CI_PULSE_ALERT_EMAIL, or sign in to gcloud, so the alerts have an address." >&2; exit 2; }
-SCHEDULER_JOB="${CI_PULSE_SCHEDULER_JOB:-mesa-ci-pulse-collector-4h}"
-# Longer than the 4-hour schedule plus a margin, so a single missed or failed run is noticed.
+SCHEDULER_JOB="${CI_PULSE_SCHEDULER_JOB:-maxtext-ci-pulse-collector-hourly}"
+# Several missed hourly runs in a row, so one slow or failed run does not trigger it.
 SILENT_HOURS="${CI_PULSE_SILENT_HOURS:-5}"
-CHANNEL_NAME="mesa-ci-pulse email"
+CHANNEL_NAME="maxtext-ci-pulse email"
 
 gc() { gcloud --project "${PROJECT}" --quiet "$@"; }
 
 channel="$(gc beta monitoring channels list --filter="displayName=\"${CHANNEL_NAME}\"" --format="value(name)" | head -n 1)"
 if [[ -z "${channel}" ]]; then
   channel="$(gc beta monitoring channels create --display-name="${CHANNEL_NAME}" --type=email \
-    --channel-labels="email_address=${ALERT_EMAIL}" --user-labels="app=ci-pulse,owner=mesakh,purpose=poc" \
+    --channel-labels="email_address=${ALERT_EMAIL}" --user-labels="app=ci-pulse,team=maxtext,purpose=poc" \
     --format="value(name)")"
 fi
 echo "channel: ${channel}"
@@ -88,7 +88,7 @@ json.dump({
     }],
     "alertStrategy": {"autoClose": "1800s"},
     "notificationChannels": [channel],
-    "userLabels": {"app": "ci-pulse", "owner": "mesakh", "purpose": "poc"},
+    "userLabels": {"app": "ci-pulse", "team": "maxtext", "purpose": "poc"},
     "severity": "WARNING",
 }, open(path, "w"), indent=2)
 EOF
@@ -119,7 +119,7 @@ json.dump({
         },
     }],
     "notificationChannels": [channel],
-    "userLabels": {"app": "ci-pulse", "owner": "mesakh", "purpose": "poc"},
+    "userLabels": {"app": "ci-pulse", "team": "maxtext", "purpose": "poc"},
     "severity": "WARNING",
 }, open(path, "w"), indent=2)
 EOF

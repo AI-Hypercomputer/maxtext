@@ -57,7 +57,7 @@ class EmailSettings:
 
   recipients: tuple[str, ...] = ()
   integration: str = ""
-  trigger_id: str = "api_trigger/mesa_ci_pulse_email"
+  trigger_id: str = "api_trigger/maxtext_ci_pulse_email"
   invoker_sa: str = ""
   interval_seconds: int = 27600
   force: bool = False
@@ -774,13 +774,13 @@ def build_report_email(
   """Builds the `(subject, html_body)` for one Cloud Run execution."""
   prefix = "[MaxText CI Pulse]"
   footer = (
-      "Sent by the MaxText CI Pulse Cloud Run collector (mesa-ci-pulse-collector in Google Cloud). "
+      "Sent by the MaxText CI Pulse Cloud Run collector (maxtext-ci-pulse-collector in Google Cloud). "
       "This digest goes out about every 8 hours; a failed collector run sends an alert right away."
   )
   code = int(facts.get("exit_code") or 0)
   elapsed = fmt_duration(float(facts.get("seconds") or 0.0))
   execution = str(facts.get("execution") or "local")
-  bucket = str(facts.get("bucket") or "mesa-ci-pulse")
+  bucket = str(facts.get("bucket") or "maxtext-ci-pulse")
 
   if code == 0 and new_meta:
     added = _new_prs(old_meta, new_meta)

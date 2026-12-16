@@ -24,7 +24,7 @@
 #   cloudrun/deploy.sh status     show what exists
 #   cloudrun/deploy.sh teardown   delete all of the above (asks first)
 #
-# Run it from tools/ci_metrics. Every name starts with "mesa-" so the PoC is easy to find.
+# Run it from tools/ci_metrics. Every name starts with "maxtext-ci-pulse" so the resources are easy to find.
 #
 # Settings can be overridden only through CI_PULSE_* variables (CI_PULSE_PROJECT, CI_PULSE_REGION,
 # CI_PULSE_BUCKET, ...). Generic names such as REGION or PROJECT are often exported by a shell
@@ -36,16 +36,16 @@ PROJECT="${CI_PULSE_PROJECT:-tpu-prod-env-multipod}"
 # Looked up from gcloud when it is needed (see project_number), so it is not written here.
 PROJECT_NUMBER="${CI_PULSE_PROJECT_NUMBER:-}"
 REGION="${CI_PULSE_REGION:-us-central1}"
-BUCKET="${CI_PULSE_BUCKET:-mesa-ci-pulse}"
-SA_NAME="${CI_PULSE_SA_NAME:-mesa-ci-pulse-collector}"
+BUCKET="${CI_PULSE_BUCKET:-maxtext-ci-pulse}"
+SA_NAME="${CI_PULSE_SA_NAME:-maxtext-ci-pulse-collector}"
 SA_EMAIL="${SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
-AR_REPO="${CI_PULSE_AR_REPO:-mesa-ci-pulse}"
+AR_REPO="${CI_PULSE_AR_REPO:-maxtext-ci-pulse}"
 IMAGE="${REGION}-docker.pkg.dev/${PROJECT}/${AR_REPO}/collector"
-JOB="${CI_PULSE_JOB:-mesa-ci-pulse-collector}"
+JOB="${CI_PULSE_JOB:-maxtext-ci-pulse-collector}"
 # Every hour at :20 UTC. Without a GitHub token one execution reads only about 20 runs (60 requests an hour),
 # and each execution starts with a fresh budget, so hourly runs keep up with MaxText's CI. :20 also lands soon
 # after MaxText's scheduled CI (0 */4 * * *) has started its jobs.
-SCHEDULER_JOB="${CI_PULSE_SCHEDULER_JOB:-mesa-ci-pulse-collector-4h}"
+SCHEDULER_JOB="${CI_PULSE_SCHEDULER_JOB:-maxtext-ci-pulse-collector-hourly}"
 SCHEDULE="${CI_PULSE_SCHEDULE:-20 * * * *}"
 # The scheduler needs run.jobs.run on the job. Granting roles/run.invoker on the job needs
 # run.jobs.setIamPolicy, which only a project admin has, so until one runs
@@ -58,7 +58,7 @@ SCHEDULER_SA="${CI_PULSE_SCHEDULER_SA:-}"
 # Who gets the alert emails, and the "Owner:" in descriptions: the account gcloud is signed in
 # with, unless CI_PULSE_ALERT_EMAIL says otherwise.
 ALERT_EMAIL="${CI_PULSE_ALERT_EMAIL:-$(gcloud config get-value account 2>/dev/null || true)}"
-LABELS="app=ci-pulse,owner=mesakh,purpose=poc"
+LABELS="app=ci-pulse,team=maxtext,purpose=poc"
 # No GitHub token: 60 requests an hour, no artifacts (401), so the tick needs these options.
 # When CI_PULSE_GITHUB_TOKEN_SECRET is set, override CI_PULSE_TICK_ARGS (e.g. "--backfill-days 3").
 TICK_ARGS="${CI_PULSE_TICK_ARGS:---skip-tests --rate-floor 15 --max-wait 30 --merge-checks list --defer-running --backfill-days 3}"
@@ -70,7 +70,7 @@ EMAIL_INTERVAL_SECONDS="${CI_PULSE_EMAIL_INTERVAL_SECONDS:-27600}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONTEXT="$(dirname "${HERE}")"
-STATE_DIR="${CI_PULSE_STATE_DIR:-${HOME}/.cache/mesa-ci-pulse}"
+STATE_DIR="${CI_PULSE_STATE_DIR:-${HOME}/.cache/maxtext-ci-pulse}"
 mkdir -p "${STATE_DIR}"
 
 gc() { gcloud --project "${PROJECT}" --quiet "$@"; }
@@ -94,7 +94,7 @@ infra() {
   gc storage buckets update "gs://${BUCKET}" --update-labels "${LABELS}"
 
   if ! gc iam service-accounts describe "${SA_EMAIL}" --format="value(email)" >/dev/null 2>&1; then
-    gc iam service-accounts create "${SA_NAME}" --display-name "mesa CI Pulse collector (PoC)" \
+    gc iam service-accounts create "${SA_NAME}" --display-name "MaxText CI Pulse collector (PoC)" \
       --description "Runs the ${JOB} Cloud Run job. Owner: ${ALERT_EMAIL}. Access: objectAdmin on gs://${BUCKET} only."
     sleep 10
   fi
@@ -103,7 +103,7 @@ infra() {
 
   if ! gc artifacts repositories describe "${AR_REPO}" --location "${REGION}" --format="value(name)" >/dev/null 2>&1; then
     gc artifacts repositories create "${AR_REPO}" --repository-format docker --location "${REGION}" \
-      --description "mesa CI Pulse collector images (PoC). Owner: ${ALERT_EMAIL}" --labels "${LABELS}"
+      --description "MaxText CI Pulse collector images (PoC). Owner: ${ALERT_EMAIL}" --labels "${LABELS}"
   fi
 }
 
@@ -187,13 +187,11 @@ teardown() {
   read -r -p "Delete ${SCHEDULER_JOB}, ${JOB}, the alert policies, ${AR_REPO}, gs://${BUCKET} and ${SA_EMAIL}? [y/N] " answer
   [[ "${answer}" == "y" ]] || exit 1
   gc scheduler jobs delete "${SCHEDULER_JOB}" --location "${REGION}" || true
-  # The first schedule ran hourly under this name; delete it too if it is still there.
-  gc scheduler jobs delete mesa-ci-pulse-collector-hourly --location "${REGION}" 2>/dev/null || true
   gc run jobs delete "${JOB}" --region "${REGION}" || true
-  for policy in $(gc monitoring policies list --filter='displayName~"^mesa-ci-pulse"' --format="value(name)" 2>/dev/null); do
+  for policy in $(gc monitoring policies list --filter='displayName~"^maxtext-ci-pulse"' --format="value(name)" 2>/dev/null); do
     gc monitoring policies delete "${policy}" || true
   done
-  for channel in $(gc beta monitoring channels list --filter='displayName="mesa-ci-pulse email"' --format="value(name)" 2>/dev/null); do
+  for channel in $(gc beta monitoring channels list --filter='displayName="maxtext-ci-pulse email"' --format="value(name)" 2>/dev/null); do
     gc beta monitoring channels delete "${channel}" || true
   done
   gc artifacts repositories delete "${AR_REPO}" --location "${REGION}" || true

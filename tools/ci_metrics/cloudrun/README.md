@@ -7,9 +7,9 @@ views live in a private GCS bucket instead of a branch. It is a proof of concept
 
 ```mermaid
 flowchart LR
-  S["Cloud Scheduler<br/>mesa-ci-pulse-collector-4h<br/>20 * * * * UTC"] --> J["Cloud Run job<br/>mesa-ci-pulse-collector"]
+  S["Cloud Scheduler<br/>maxtext-ci-pulse-collector-hourly<br/>20 * * * * UTC"] --> J["Cloud Run job<br/>maxtext-ci-pulse-collector"]
   J -- "anonymous GETs" --> G["api.github.com"]
-  J -- "lock, download, upload" --> B[("gs://mesa-ci-pulse<br/>data/ + views/")]
+  J -- "lock, download, upload" --> B[("gs://maxtext-ci-pulse<br/>data/ + views/")]
 ```
 
 ## What one execution does (`job.py`)
@@ -79,7 +79,7 @@ The PoC runs the tick with `--skip-tests --rate-floor 15 --max-wait 30 --merge-c
 
     # From tools/ci_metrics:
     python3 -B cloudrun/tests/job_test.py
-    CI_PULSE_LIVE_BUCKET=mesa-ci-pulse python3 -B cloudrun/tests/gcs_live_test.py   # needs google-cloud-storage
+    CI_PULSE_LIVE_BUCKET=maxtext-ci-pulse python3 -B cloudrun/tests/gcs_live_test.py   # needs google-cloud-storage
 
 ## What a token would change
 

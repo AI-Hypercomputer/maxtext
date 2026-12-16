@@ -622,10 +622,10 @@ class MainTest(unittest.TestCase):
     self.assertIn("CI_PULSE_BUCKET", printed.getvalue())
 
   def test_good_settings_open_the_bucket_and_run(self):
-    with mock.patch.dict(job.os.environ, {"CI_PULSE_BUCKET": "mesa-ci-pulse"}, clear=True):
+    with mock.patch.dict(job.os.environ, {"CI_PULSE_BUCKET": "maxtext-ci-pulse"}, clear=True):
       with mock.patch.object(job, "GcsObjectStore") as store_class, mock.patch.object(job, "run", return_value=0) as run:
         self.assertEqual(job.main([]), 0)
-    store_class.assert_called_once_with("mesa-ci-pulse")
+    store_class.assert_called_once_with("maxtext-ci-pulse")
     run.assert_called_once()
 
 
@@ -638,7 +638,7 @@ class EmailReportTest(unittest.TestCase):
     self.objects = MemoryObjects(clock=lambda: T0)
     self.email_cfg = email_report.EmailSettings(
         recipients=("a@example.com", "b@example.com"),
-        integration="projects/p/locations/us-central1/integrations/mesa-ci-pulse-email",
+        integration="projects/p/locations/us-central1/integrations/maxtext-ci-pulse-email",
         invoker_sa="invoker@p.iam.gserviceaccount.com",
         interval_seconds=27600,
     )
@@ -770,7 +770,7 @@ class EmailReportTest(unittest.TestCase):
         "exit_code": 0,
         "seconds": 125.0,
         "execution": "exec-9",
-        "bucket": "mesa-ci-pulse",
+        "bucket": "maxtext-ci-pulse",
         "uploaded": {"files": 5, "unchanged": 100},
         "tick_summary": "ci-metrics tick: ok | 2 run(s)",
         "tick_budget": "4900 of 5000",

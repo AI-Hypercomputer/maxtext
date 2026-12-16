@@ -14,7 +14,7 @@
 
 """Live check of `GcsObjectStore` against a real bucket; skipped unless CI_PULSE_LIVE_BUCKET is set.
 
-    CI_PULSE_LIVE_BUCKET=mesa-ci-pulse python3 cloudrun/tests/gcs_live_test.py
+    CI_PULSE_LIVE_BUCKET=maxtext-ci-pulse python3 cloudrun/tests/gcs_live_test.py
 
 It works under its own prefix, `live-test-<pid>/`, and deletes what it wrote, so it never touches
 the store. It needs google-cloud-storage and credentials that may write the bucket.

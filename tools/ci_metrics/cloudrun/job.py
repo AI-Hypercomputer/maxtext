@@ -249,8 +249,8 @@ class Config:
     email = email_report.EmailSettings(
         recipients=recipients,
         integration=env.get("CI_PULSE_EMAIL_INTEGRATION", "").strip(),
-        trigger_id=env.get("CI_PULSE_EMAIL_TRIGGER_ID", "api_trigger/mesa_ci_pulse_email").strip()
-        or "api_trigger/mesa_ci_pulse_email",
+        trigger_id=env.get("CI_PULSE_EMAIL_TRIGGER_ID", "api_trigger/maxtext_ci_pulse_email").strip()
+        or "api_trigger/maxtext_ci_pulse_email",
         invoker_sa=env.get("CI_PULSE_EMAIL_INVOKER_SA", "").strip(),
         interval_seconds=_positive_int(env, "CI_PULSE_EMAIL_INTERVAL_SECONDS", 27600),
         force=env.get("CI_PULSE_FORCE_EMAIL", "") == "1",

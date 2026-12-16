@@ -24,11 +24,11 @@
 set -euo pipefail
 
 # Only CI_PULSE_* variables are read; generic names like BUCKET are often set for other work.
-BUCKET="${CI_PULSE_BUCKET:-mesa-ci-pulse}"
+BUCKET="${CI_PULSE_BUCKET:-maxtext-ci-pulse}"
 PAGE_REF="${CI_PULSE_PAGE_REF:-origin/gh-pages}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-site="$(mktemp -d -t mesa-ci-pulse-preview-XXXXXX)"
+site="$(mktemp -d -t maxtext-ci-pulse-preview-XXXXXX)"
 trap 'rm -rf "${site}"' EXIT
 git -C "${HERE}" show "${PAGE_REF}:dev/bench/ci-pulse/index.html" >"${site}/index.html"
 mkdir -p "${site}/views"
