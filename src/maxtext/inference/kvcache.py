@@ -669,10 +669,10 @@ class KVCache(BaseCache):
         new_token_locations[ar_cache_batch_axis] = i
         return val.at[tuple(cache_locations)].set(one_token_value_shaped_for_cache[tuple(new_token_locations)])
 
-      cached_key[...] = jax.lax.fori_loop(0, one_token_key_shaped_for_cache.shape[0], key_body, cached_key[...], unroll=8)
-      cached_value[...] = jax.lax.fori_loop(
-          0, one_token_value_shaped_for_cache.shape[0], value_body, cached_value[...], unroll=8
-      )
+      # Loop over the batch axis, which is not the leading axis in every layout (e.g. the default (1, 2, 0, 3)).
+      batch_size = one_token_key_shaped_for_cache.shape[ar_cache_batch_axis]
+      cached_key[...] = jax.lax.fori_loop(0, batch_size, key_body, cached_key[...], unroll=8)
+      cached_value[...] = jax.lax.fori_loop(0, batch_size, value_body, cached_value[...], unroll=8)
 
     else:
       one_hot_indices = one_hot_indices.astype(int)
