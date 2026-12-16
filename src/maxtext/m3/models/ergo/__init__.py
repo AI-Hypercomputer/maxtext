@@ -18,13 +18,17 @@ from maxtext.m3.models.ergo.modeling_ergo import accumulate_moe_lb_stats
 from maxtext.m3.models.ergo.modeling_ergo import apply_ergo_rotary_pos_emb
 from maxtext.m3.models.ergo.modeling_ergo import compute_ergo_inv_freq
 from maxtext.m3.models.ergo.modeling_ergo import compute_ergo_rope_tables
+from maxtext.m3.models.ergo.modeling_ergo import create_ergo_model
 from maxtext.m3.models.ergo.modeling_ergo import ErgoAttention
 from maxtext.m3.models.ergo.modeling_ergo import ErgoConfig
 from maxtext.m3.models.ergo.modeling_ergo import ErgoDecoderLayer
 from maxtext.m3.models.ergo.modeling_ergo import ErgoExperts
+from maxtext.m3.models.ergo.modeling_ergo import ErgoForCausalLM
 from maxtext.m3.models.ergo.modeling_ergo import ErgoKVCache
 from maxtext.m3.models.ergo.modeling_ergo import ErgoMLP
 from maxtext.m3.models.ergo.modeling_ergo import ErgoMoE
+from maxtext.m3.models.ergo.modeling_ergo import ErgoModel
+from maxtext.m3.models.ergo.modeling_ergo import ErgoOutput
 from maxtext.m3.models.ergo.modeling_ergo import ErgoResidualGate
 from maxtext.m3.models.ergo.modeling_ergo import ErgoRMSNorm
 from maxtext.m3.models.ergo.modeling_ergo import ErgoRouterBias
@@ -42,9 +46,12 @@ __all__ = [
     "ErgoConfig",
     "ErgoDecoderLayer",
     "ErgoExperts",
+    "ErgoForCausalLM",
     "ErgoKVCache",
     "ErgoMLP",
     "ErgoMoE",
+    "ErgoModel",
+    "ErgoOutput",
     "ErgoRMSNorm",
     "ErgoResidualGate",
     "ErgoRouterBias",
@@ -56,6 +63,7 @@ __all__ = [
     "apply_ergo_rotary_pos_emb",
     "compute_ergo_inv_freq",
     "compute_ergo_rope_tables",
+    "create_ergo_model",
     "finalize_moe_lb_loss",
     "init_kv_cache",
     "init_moe_lb_stats",
