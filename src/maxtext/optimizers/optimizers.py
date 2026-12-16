@@ -15,23 +15,30 @@
 # pylint: disable=bare-except, consider-using-generator, too-many-positional-arguments
 """Utils that are only interesting to MaxText."""
 
+import math
 import re
+from typing import Any
+from flax import nnx
 import jax
 import jax.numpy as jnp
 
 import optax
+from optax.contrib._muon import MuonDimensionNumbers as optax_mdn
 from optax.contrib._muon import muon as optax_muon
-from maxtext.common.common_types import DecoderBlockType
-from maxtext.models import olmoe3_roles
-from maxtext.optimizers import completedp
-from maxtext.optimizers import mup
+from maxtext.common import train_state_nnx
+from maxtext.common.common_types import DecoderBlockType, UntrainableParam, VisionEncoderBlockType
+from maxtext.optimizers import reshape_utils
 from maxtext.optimizers.muon import muon as maxtext_muon
 from maxtext.utils import max_logging
+from maxtext.utils.muon_utils import NESTED_SCAN_AXIS_NAME
+from maxtext.utils.muon_utils import MOE_BLOCK_NAMES
 from maxtext.utils.muon_utils import get_muon_weight_dimension_numbers
+from maxtext.utils.muon_utils import get_scan_axes
+from maxtext.utils.muon_utils import get_split_output_chunks_tree
 from maxtext.utils.maxtext_muon_utils import get_maxtext_muon_weight_dimension_numbers
 
 
-def _get_path_mask_fn(patterns, match_returns_true=True):
+def get_path_mask_fn(patterns, match_returns_true=True):
   """Helper to create a mask function from a list of regex patterns."""
   if not patterns:
     return None
@@ -52,122 +59,54 @@ def _get_path_mask_fn(patterns, match_returns_true=True):
 
 def get_adamw_mask(config):
   """Create a mask function for AdamW optimizer to exclude certain parameters from weight decay."""
-  patterns = list(getattr(config, "adamw_mask", None) or [])
-  if getattr(config, "use_multimodal", False) and (
-      getattr(getattr(config, "vision_encoder_block", None), "value", str(getattr(config, "vision_encoder_block", "")))
-      == "olmo35"
-  ):
-    patterns.extend(["OLMo35VisionEncoder", "OLMo35VisionConnector"])
-  if getattr(config, "olmo_trainable_embedding_row_range", None) or getattr(config, "olmo_embedding_lr_scale", 1.0) != 1.0:
-    patterns.append("token_embedder")
-  return _get_path_mask_fn(patterns, match_returns_true=False)
+  return get_path_mask_fn(config.adamw_mask, match_returns_true=False)
 
 
-def _scale_olmo35_vision_updates(
-    vis_scale: float, conn_scale: float, emb_scale: float = 1.0
-) -> optax.GradientTransformation:
-  """Scales parameter updates for OLMo35VisionEncoder, OLMo35VisionConnector, and token_embedder (all wd=0)."""
-
-  def init_fn(params):
-    del params
-    return optax.EmptyState()
-
-  def update_fn(updates, state, params=None):
-    del params
-
-    def _scale_leaf(path, u):
-      if u is None:
-        return None
-      p_str = jax.tree_util.keystr(path, simple=True, separator="/")
-      if "OLMo35VisionConnector" in p_str:
-        return u if conn_scale == 1.0 else (u * jnp.asarray(conn_scale, dtype=u.dtype))
-      if "OLMo35VisionEncoder" in p_str:
-        return u if vis_scale == 1.0 else (u * jnp.asarray(vis_scale, dtype=u.dtype))
-      if "token_embedder" in p_str:
-        return u if emb_scale == 1.0 else (u * jnp.asarray(emb_scale, dtype=u.dtype))
-      return u
-
-    return jax.tree_util.tree_map_with_path(_scale_leaf, updates), state
-
-  return optax.GradientTransformation(init_fn, update_fn)
+def untrainable_paths(model):
+  """Paths ("a/b/c") of `model`'s UntrainableParam weights; empty unless `model` is an NNX module."""
+  if not isinstance(model, nnx.Module):
+    return frozenset()
+  untrainable = nnx.to_flat_state(nnx.state(model, UntrainableParam))
+  return frozenset("/".join(str(key) for key in path) for path, _ in untrainable)
 
 
-def _make_olmo35_cosine_schedule(
-    peak_lr: float,
-    alpha_f: float,
-    warmup_steps: int,
-    schedule_steps: int,
-    total_steps: int,
-    offset: int = 0,
-    hold_final_lr: bool = False,
-) -> optax.Schedule:
-  """Creates a warmup + cosine decay schedule matching OLMo-core ``CosWithWarmup``."""
-  final_lr = peak_lr * alpha_f
-  eff_offset = min(int(offset), int(warmup_steps))
-  eff_warmup = int(warmup_steps) - eff_offset
-  pieces = []
-  boundaries = []
-  if eff_warmup > 0:
-    pieces.append(
-        optax.linear_schedule(
-            init_value=peak_lr * eff_offset / (eff_warmup + eff_offset),
-            end_value=peak_lr,
-            transition_steps=eff_warmup,
-        )
-    )
-    boundaries.append(eff_warmup)
-  cos_steps = int(schedule_steps) - eff_warmup
-  if cos_steps > 0:
-
-    def _cos_fn(step, len_s=cos_steps, i_lr=peak_lr, f_lr=final_lr):
-      pct = step / (len_s - 1) if len_s > 1 else 1.0
-      a = 0.5 * (jnp.cos(jnp.pi * pct) + 1.0)
-      return i_lr * a + f_lr * (1.0 - a)
-
-    pieces.append(_cos_fn)
-    boundaries.append(eff_warmup + cos_steps)
-  if int(total_steps) > int(schedule_steps):
-    pieces.append(optax.constant_schedule(final_lr if hold_final_lr else 0.0))
-    boundaries.append(int(schedule_steps))
-  return optax.join_schedules(pieces, boundaries)
+def _path_str(path):
+  """A pytree key path as "a/b/c"."""
+  return jax.tree_util.keystr(path, simple=True, separator="/")
 
 
-def _scale_by_olmo35_group_schedules(
-    base_schedule: optax.Schedule,
-    vis_schedule: optax.Schedule,
-    conn_schedule: optax.Schedule,
-    emb_schedule: optax.Schedule,
-) -> optax.GradientTransformation:
-  """Per-group learning rate schedule scaling with ``ScaleByScheduleState`` matching ``optax.adamw``."""
+def _is_frozen(path, frozen_paths):
+  """True if `path` is the path of a weight in `frozen_paths`."""
+  return _path_str(path) in frozen_paths
 
-  def init_fn(params):
-    del params
-    return optax.ScaleByScheduleState(count=jnp.zeros([], jnp.int32))
 
-  def update_fn(updates, state, params=None):
-    del params
-    count = state.count
-    base_lr = -1.0 * (base_schedule(count) if callable(base_schedule) else base_schedule)
-    vis_lr = -1.0 * (vis_schedule(count) if callable(vis_schedule) else vis_schedule)
-    conn_lr = -1.0 * (conn_schedule(count) if callable(conn_schedule) else conn_schedule)
-    emb_lr = -1.0 * (emb_schedule(count) if callable(emb_schedule) else emb_schedule)
+def freeze_params(tx, frozen_paths):
+  """Wraps `tx` so the weights at `frozen_paths` get no update, weight decay or optimizer state."""
+  if frozen_paths:
 
-    def _apply_lr(path, u):
-      if u is None:
-        return None
-      p_str = jax.tree_util.keystr(path, simple=True, separator="/")
-      if "OLMo35VisionConnector" in p_str:
-        return u * jnp.asarray(conn_lr, dtype=u.dtype)
-      if "OLMo35VisionEncoder" in p_str:
-        return u * jnp.asarray(vis_lr, dtype=u.dtype)
-      if "token_embedder" in p_str:
-        return u * jnp.asarray(emb_lr, dtype=u.dtype)
-      return u * jnp.asarray(base_lr, dtype=u.dtype)
+    def labels(params):
+      # Stop at each frozen weight so `optax.masked` swaps all of it for one `MaskedNode`, both in `init`, where the
+      # weight is an `nnx.Variable`, and in `update`, where it is a plain value. A Variable left around the
+      # `MaskedNode` keeps its sharding metadata, for which `nnx.get_partition_spec` (used by Tunix's
+      # `PeftTrainer._shard_optimizer`) returns a `PartitionSpec` that matches no array.
+      return jax.tree_util.tree_map_with_path(
+          lambda path, _: "frozen" if _is_frozen(path, frozen_paths) else "trainable",
+          params,
+          is_leaf=lambda path, _: _is_frozen(path, frozen_paths),
+          is_leaf_takes_path=True,
+      )
 
-    new_updates = jax.tree_util.tree_map_with_path(_apply_lr, updates)
-    return new_updates, optax.ScaleByScheduleState(count=optax.safe_int32_increment(count))
+    tx = optax.multi_transform({"trainable": tx, "frozen": optax.set_to_zero()}, labels)
 
-  return optax.GradientTransformation(init_fn, update_fn)
+  def init(params):
+    # An optimizer built without the model would otherwise apply weight decay to these weights.
+    for path, variable in jax.tree_util.tree_leaves_with_path(params, is_leaf=lambda x: isinstance(x, nnx.Variable)):
+      name = _path_str(path)
+      if isinstance(variable, UntrainableParam) and name not in frozen_paths:
+        raise ValueError(f"UntrainableParam weights would be trained: {name}. Pass the model to get_optimizer.")
+    return tx.init(params)
+
+  return tx._replace(init=init)
 
 
 def _compute_rolling_stats(arr: jax.Array, count: jax.Array, interval: int):
@@ -185,19 +124,6 @@ def _compute_rolling_stats(arr: jax.Array, count: jax.Array, interval: int):
   return mean, std
 
 
-def _set_schedule_counts(inner_state, count):
-  """inner_state with every learning-rate schedule counter (optax.scale_by_schedule / scale_by_learning_rate and
-  inject_hyperparams states) set to `count`; Adam's and every other state are unchanged."""
-  schedule_states = (optax.ScaleByScheduleState, optax.InjectHyperparamsState)
-
-  def set_count(x):
-    if isinstance(x, schedule_states):
-      return x._replace(count=jnp.asarray(count, dtype=x.count.dtype))
-    return x
-
-  return jax.tree_util.tree_map(set_count, inner_state, is_leaf=lambda x: isinstance(x, schedule_states))
-
-
 def skip_step_on_spikes(
     inner_opt: optax.GradientTransformation, interval: int, scaling_factor: float
 ) -> optax.GradientTransformationExtraArgs:
@@ -208,12 +134,6 @@ def skip_step_on_spikes(
   and the gradient norm. If the current step's loss or gradient norm
   exceeds `mean + scaling_factor * std`, the update is zeroed and the
   optimizer state is not advanced, effectively skipping the step.
-
-  The learning-rate schedule still follows the training step, as in OLMo-core (whose scheduler sets the lr from the
-  trainer's global step, while Adam's own step count advances only on applied steps): every schedule counter in the
-  inner state is set to this wrapper's step count, which advances on every step. Without this a skipped step left the
-  schedule one step behind for the rest of the run (435 steps by the small hero's step 159,000), so a WSD decay never
-  reached its final lr. A checkpoint whose schedule counters already lag is re-synced on its first step.
 
   Reference implementation:
   https://github.com/allenai/OLMo-core/blob/c757b7c3c15197154c753d883330afbfa4869dcc/src/olmo_core/optim/skip_step_optimizer.py#L12
@@ -257,69 +177,59 @@ def skip_step_on_spikes(
     count = state["count"]
     losses = state["losses"]
     grad_norms = state["grad_norms"]
-    # The schedule reads the training step, skipped or not (see the docstring).
-    inner_state = _set_schedule_counts(state["inner_state"], count)
+
+    # Ensure non-finite metrics are never treated as valid
+    is_finite = jnp.isfinite(loss)
+    if grad_norm is not None:
+      is_finite = jnp.logical_and(is_finite, jnp.isfinite(grad_norm))
 
     # Compute rolling stats
     loss_mean, loss_std = _compute_rolling_stats(losses, count, interval)
     grad_norm_mean, grad_norm_std = _compute_rolling_stats(grad_norms, count, interval)
 
-    # Check if the current metrics are finite and within the allowed thresholds.
-    # Non-finite loss or grad_norm (e.g. fp32 norm overflow on untrained embedding rows) must
-    # ALWAYS be skipped even during warmup, and must never be written into the rolling buffers
-    # where `inf`/`nan` would poison `mean`/`std` for the next `interval` steps.
-    loss_f32 = jnp.asarray(loss, dtype=jnp.float32)
-    is_finite = jnp.isfinite(loss_f32)
-    is_loss_ok = (loss_f32 - loss_mean) <= scaling_factor * loss_std
+    # Check if the current metrics are within the allowed thresholds
+    is_loss_ok = (loss - loss_mean) <= scaling_factor * loss_std
     if grad_norm is not None:
-      gn_f32 = jnp.asarray(grad_norm, dtype=jnp.float32)
-      is_finite = jnp.logical_and(is_finite, jnp.isfinite(gn_f32))
-      is_grad_norm_ok = (gn_f32 - grad_norm_mean) <= scaling_factor * grad_norm_std
+      is_grad_norm_ok = (grad_norm - grad_norm_mean) <= scaling_factor * grad_norm_std
       is_ok = jnp.logical_and(is_loss_ok, is_grad_norm_ok)
     else:
-      gn_f32 = None
       is_ok = is_loss_ok
 
-    # Only enforce statistical spike skip if we have at least half the interval filled (or 2 elements minimum),
-    # but ALWAYS skip non-finite steps even during warmup.
+    # Only enforce skip if we have at least half the interval filled (or 2 elements minimum).
+    # Warmup permits normal variations before statistics stabilize, but never non-finite values.
     min_history = max(2, interval // 2)
-    is_warmup = count < min_history
+    is_warmup = (count + 1) < min_history
     is_ok = jnp.logical_and(is_finite, jnp.logical_or(is_warmup, is_ok))
 
     # Conditionally execute the inner optimizer to prevent momentum poisoning
     def do_update():
-      return inner_opt.update(updates, inner_state, params, **extra_args)
-
-    # The inner optimizer's updates can differ in dtype from the gradients (e.g. float32 updates from bf16 gradients
-    # under Zero-1 + gradient accumulation), and lax.cond needs both branches to match, so the skip branch's zeros
-    # take the shapes and dtypes the update branch produces.
-    update_avals = jax.eval_shape(do_update)[0]
-
+      return inner_opt.update(updates, state["inner_state"], params, **extra_args)
 
     def skip_update():
       # b/500923599: Investigate logging compatible with jax.jit, jax.lax.cond, and Pathway
-      inner_updates = jax.tree_util.tree_map(lambda a: jnp.zeros(a.shape, a.dtype), update_avals)
-      return inner_updates, inner_state
+      # Match the dtypes `do_update` returns (e.g. bf16 updates from bf16 params while
+      # gradients are float32), since both `jax.lax.cond` branches must agree.
+      update_avals = jax.eval_shape(lambda: do_update()[0])
+      inner_updates = jax.tree_util.tree_map(lambda u, a: jnp.zeros_like(u, dtype=a.dtype), updates, update_avals)
+      return inner_updates, state["inner_state"]
 
     inner_updates, new_inner_state = jax.lax.cond(is_ok, do_update, skip_update)
-    new_inner_state = _set_schedule_counts(new_inner_state, count + 1)
 
-    # Update rolling buffers only on finite steps (append finite spikes so regime shifts can adapt,
-    # while leaving rolling history and valid sample count untouched when `inf`/`nan` occurs).
+    # Update rolling buffers (append only finite values so spikes become the new baseline without NaN poisoning)
     idx = count % interval
-    safe_loss = jnp.where(is_finite, loss_f32, losses[idx])
-    new_losses = losses.at[idx].set(safe_loss)
+    new_losses = jnp.where(is_finite, losses.at[idx].set(loss), losses)
 
     new_grad_norms = grad_norms
-    if gn_f32 is not None:
-      safe_gn = jnp.where(is_finite, gn_f32, grad_norms[idx])
-      new_grad_norms = grad_norms.at[idx].set(safe_gn)
+    if grad_norm is not None:
+      new_grad_norms = jnp.where(is_finite, grad_norms.at[idx].set(grad_norm), grad_norms)
+
+    new_count = jnp.where(is_finite, count + 1, count)
 
     new_state = {
         "inner_state": new_inner_state,
         "losses": new_losses,
         "grad_norms": new_grad_norms,
-        "count": jnp.where(is_finite, count + 1, count),
+        "count": new_count,
         "is_skipped": jnp.logical_not(is_ok),
     }
     return inner_updates, new_state
@@ -327,74 +237,240 @@ def skip_step_on_spikes(
   return optax.GradientTransformationExtraArgs(init_fn, update_fn)
 
 
-def get_optimizer(config, learning_rate_schedule, model=None, mesh=None):
-  """Create optimizer."""
-  is_olmo_mm = getattr(config, "use_multimodal", False) and (
-      getattr(getattr(config, "vision_encoder_block", None), "value", str(getattr(config, "vision_encoder_block", "")))
-      == "olmo35"
-  )
-  vis_cos_alpha = float(getattr(config, "olmo_vision_lr_cosine_alpha_f", -1.0))
+def _resolve_mask_container(mask, tree):
+  """Matches `mask` container type (`nnx.State` vs `dict`) to `tree`."""
+  if isinstance(mask, nnx.State) and not isinstance(tree, nnx.State):
+    return nnx.to_pure_dict(mask)
+  return mask
 
-  if getattr(config, "completedp_base_model_name", ""):
-    completedp.check_supported(config)
-    base = olmoe3_roles.load_base_config(config.completedp_base_model_name)
-    base_opt = completedp.completedp_adamw(learning_rate_schedule, config, base, mask=get_adamw_mask(config))
-  elif getattr(config, "mup_base_model_name", ""):
-    mup.check_supported(config)
-    if config.olmo_init_method != "nanochat":
-      max_logging.warning(f"muP learning rates with olmo_init_method={config.olmo_init_method}; muP expects nanochat.")
-    base_opt = mup.mup_adamw(learning_rate_schedule, config, mup.load_base_config(config), mask=get_adamw_mask(config))
-  elif config.opt_type == "adamw" and is_olmo_mm and vis_cos_alpha >= 0.0:
-    vis_scale = float(getattr(config, "olmo_vision_lr_scale", 0.02))
-    conn_scale = float(getattr(config, "olmo_connector_lr_scale", 0.2))
-    emb_scale = float(getattr(config, "olmo_embedding_lr_scale", 0.2))
-    base_warmup = int(round(config.learning_rate_schedule_steps * config.warmup_steps_fraction))
-    conn_warmup = int(getattr(config, "olmo_connector_warmup_steps", -1))
-    if conn_warmup <= 0:
-      conn_warmup = base_warmup
-    has_row_range = bool(getattr(config, "olmo_trainable_embedding_row_range", None))
-    emb_warmup = conn_warmup if has_row_range else base_warmup
-    offset = int(getattr(config, "warmup_step_offset", 0))
-    hold_final = bool(getattr(config, "olmo_hold_final_lr", False))
-    vis_sched = _make_olmo35_cosine_schedule(
-        config.learning_rate * vis_scale,
-        vis_cos_alpha,
-        base_warmup,
-        config.learning_rate_schedule_steps,
-        config.steps,
-        offset=offset,
-        hold_final_lr=hold_final,
+
+def _is_split_spec_leaf(x) -> bool:
+  return x is None or (isinstance(x, tuple) and len(x) == 2 and all(isinstance(v, int) for v in x))
+
+
+def _extract_split_spec_tree(chunks_tree, dim_nums):
+  """Maps each split leaf to `(output_axis, num_chunks)` from `dim_nums`, or `None` otherwise."""
+  resolved_chunks = _resolve_mask_container(chunks_tree, dim_nums)
+
+  def _extract_spec(num_chunks: int, dim_num):
+    if num_chunks <= 1 or dim_num is None:
+      return None
+    out_ax = dim_num.output_axis
+    if isinstance(out_ax, int):
+      return (out_ax, num_chunks)
+    out_axes = tuple(out_ax)
+    if len(out_axes) != 1:
+      raise ValueError(f"split_output_chunks > 1 requires a single output_axis, got {out_axes}")
+    return (out_axes[0], num_chunks)
+
+  return jax.tree.map(
+      _extract_spec,
+      resolved_chunks,
+      dim_nums,
+      is_leaf=lambda c: isinstance(c, int) and not isinstance(c, bool),
+  )
+
+
+def _normalize_split_axis(axis: int, shape: tuple[int, ...]) -> int:
+  ndim = len(shape)
+  if not -ndim <= axis < ndim:
+    raise ValueError(f"split output axis {axis} out of range for shape {shape}.")
+  return axis % ndim
+
+
+def _get_explicit_sharding(a) -> jax.sharding.NamedSharding | None:
+  """Returns `a`'s `NamedSharding` if `a` uses Explicit mesh axes, else `None`."""
+  try:
+    sharding = jax.typeof(a).sharding
+  except (TypeError, AttributeError):
+    return None
+  if isinstance(sharding, jax.sharding.NamedSharding) and reshape_utils.is_explicit_axes(sharding):
+    return sharding
+  return None
+
+
+def _split_output_tree(split_specs, tree):
+  """Reshapes leaves with `k > 1` chunks from `(..., k * d, ...)` to `(..., k, d, ...)` along `output_axis`."""
+  if tree is None:
+    return None
+  resolved_specs = _resolve_mask_container(split_specs, tree)
+
+  def _split_leaf(spec: tuple[int, int] | None, leaf):
+    if spec is None or leaf is None:
+      return leaf
+    split_axis, k = spec
+
+    def _reshape_split(a):
+      norm_ax = _normalize_split_axis(split_axis, a.shape)
+      size = a.shape[norm_ax]
+      if size % k != 0:
+        raise ValueError(f"Split output axis {norm_ax} of size {size} is not divisible by {k} for shape {a.shape}.")
+      new_shape = (*a.shape[:norm_ax], k, size // k, *a.shape[norm_ax + 1 :])
+      sharding = _get_explicit_sharding(a)
+      if sharding is not None:
+        out_mesh_axes = reshape_utils.get_dim_mesh_axes(sharding, norm_ax)
+        out_shards = math.prod(sharding.mesh.shape.get(axis, 1) for axis in out_mesh_axes)
+        padded_spec = list(sharding.spec) + [None] * max(0, a.ndim - len(sharding.spec))
+        if out_shards > 1 and k % out_shards == 0:
+          split_spec = jax.sharding.PartitionSpec(
+              *(padded_spec[:norm_ax] + [padded_spec[norm_ax], None] + padded_spec[norm_ax + 1 :])
+          )
+        else:
+          if out_mesh_axes:
+            work_spec = jax.sharding.PartitionSpec(*(padded_spec[:norm_ax] + [None] + padded_spec[norm_ax + 1 :]))
+            a = jax.reshard(a, jax.sharding.NamedSharding(sharding.mesh, work_spec))
+          split_spec = jax.sharding.PartitionSpec(*(padded_spec[:norm_ax] + [None, None] + padded_spec[norm_ax + 1 :]))
+        return jnp.reshape(a, new_shape, out_sharding=jax.sharding.NamedSharding(sharding.mesh, split_spec))
+      return jnp.reshape(a, new_shape)
+
+    return jax.tree.map(_reshape_split, leaf)
+
+  return jax.tree.map(_split_leaf, resolved_specs, tree, is_leaf=_is_split_spec_leaf)
+
+
+class _SplitLeafShardings:
+  """Per-array pre-split Explicit shardings captured for a single split leaf."""
+
+  def __init__(self, shardings: tuple[jax.sharding.NamedSharding | None, ...]):
+    self.shardings = shardings
+
+
+def _extract_explicit_sharding_tree(split_specs, tree):
+  """Captures pre-split Explicit shardings for every split leaf in `tree`."""
+  if tree is None:
+    return None
+  resolved_specs = _resolve_mask_container(split_specs, tree)
+
+  def _extract_leaf(spec: tuple[int, int] | None, leaf):
+    if spec is None or leaf is None or isinstance(leaf, optax.MaskedNode):
+      return None
+    arr_leaves = jax.tree.leaves(leaf)
+    if not arr_leaves:
+      return None
+    return _SplitLeafShardings(tuple(_get_explicit_sharding(a) for a in arr_leaves))
+
+  return jax.tree.map(_extract_leaf, resolved_specs, tree, is_leaf=_is_split_spec_leaf)
+
+
+def _merge_output_tree(split_specs, tree, target_shardings=None):
+  """Reshapes split leaves `(..., k, d, ...)` back to `(..., k * d, ...)`."""
+  if tree is None:
+    return None
+  resolved_specs = _resolve_mask_container(split_specs, tree)
+  resolved_targets = _resolve_mask_container(target_shardings, tree) if target_shardings is not None else None
+
+  def _merge_leaf(spec: tuple[int, int] | None, leaf, target_leaf: _SplitLeafShardings | None = None):
+    if spec is None or leaf is None or isinstance(leaf, optax.MaskedNode):
+      return leaf
+    arr_leaves, treedef = jax.tree.flatten(leaf)
+    if not arr_leaves:
+      return leaf
+    split_axis, k = spec
+
+    def _reshape_merge(a, target_sharding: jax.sharding.NamedSharding | None = None):
+      orig_ndim = a.ndim - 1
+      norm_ax = _normalize_split_axis(split_axis, (0,) * orig_ndim)
+      new_shape = (*a.shape[:norm_ax], k * a.shape[norm_ax + 1], *a.shape[norm_ax + 2 :])
+      sharding = _get_explicit_sharding(a)
+      if sharding is not None:
+        padded_spec = list(sharding.spec) + [None] * max(0, a.ndim - len(sharding.spec))
+        if padded_spec[norm_ax + 1] is not None:
+          unshard_spec = jax.sharding.PartitionSpec(*(padded_spec[: norm_ax + 1] + [None] + padded_spec[norm_ax + 2 :]))
+          a = jax.reshard(a, jax.sharding.NamedSharding(sharding.mesh, unshard_spec))
+        merged_spec = jax.sharding.PartitionSpec(
+            *(padded_spec[:norm_ax] + [padded_spec[norm_ax]] + padded_spec[norm_ax + 2 :])
+        )
+        res = jnp.reshape(a, new_shape, out_sharding=jax.sharding.NamedSharding(sharding.mesh, merged_spec))
+        if target_sharding is not None and target_sharding != jax.typeof(res).sharding:
+          res = jax.reshard(res, target_sharding)
+        return res
+      return jnp.reshape(a, new_shape)
+
+    if target_leaf is not None:
+      if not isinstance(target_leaf, _SplitLeafShardings) or len(arr_leaves) != len(target_leaf.shardings):
+        raise ValueError(
+            "Target sharding structure mismatch when merging split output leaf: "
+            f"expected {len(target_leaf.shardings) if isinstance(target_leaf, _SplitLeafShardings) else target_leaf!r}"
+            f" array(s), got {len(arr_leaves)}."
+        )
+      return treedef.unflatten([_reshape_merge(a, sh) for a, sh in zip(arr_leaves, target_leaf.shardings)])
+    return treedef.unflatten([_reshape_merge(a) for a in arr_leaves])
+
+  if resolved_targets is not None:
+    return jax.tree.map(_merge_leaf, resolved_specs, tree, resolved_targets, is_leaf=_is_split_spec_leaf)
+  return jax.tree.map(_merge_leaf, resolved_specs, tree, is_leaf=_is_split_spec_leaf)
+
+
+def _map_opt_state_trees(fn, state):
+  """Applies `fn` to every parameter-shaped tree (`mu`, `nu`) inside an Optax Muon `PartitionState`."""
+  if isinstance(state, dict):
+    return type(state)((k, _map_opt_state_trees(fn, v)) for k, v in state.items())
+  if isinstance(state, tuple) and hasattr(state, "_fields"):
+    replacements = {
+        f: fn(getattr(state, f)) if f in ("mu", "nu") else _map_opt_state_trees(fn, getattr(state, f))
+        for f in state._fields
+    }
+    return state._replace(**replacements)
+  if isinstance(state, tuple):
+    return tuple(_map_opt_state_trees(fn, s) for s in state)
+  return state
+
+
+def _build_split_output_optax_muon(muon_kwargs: dict[str, Any], split_chunks_tree) -> optax.GradientTransformation:
+  """Wraps `optax_muon` so split output tensors (pre-fused MoE `wi`, per-head Q/K/V, MLA `wkv_b`) are
+  orthogonalized per chunk while keeping optimizer state in the original unsplit parameter shape."""
+  dim_nums = muon_kwargs["muon_weight_dimension_numbers"]
+  split_specs = _extract_split_spec_tree(split_chunks_tree, dim_nums)
+
+  def _shifted_dim_nums_fn(split_params):
+    resolved_specs = _resolve_mask_container(split_specs, split_params)
+    resolved_dims = _resolve_mask_container(dim_nums, split_params)
+
+    def _shift_leaf(spec, d, leaf):
+      if spec is None or d is None:
+        return d
+      arr_leaves = jax.tree.leaves(leaf)
+      if not arr_leaves:
+        return d
+      orig_ndim = arr_leaves[0].ndim - 1
+      out_ax, _ = spec
+      norm_out = out_ax % orig_ndim
+      red = (d.reduction_axis,) if isinstance(d.reduction_axis, int) else tuple(d.reduction_axis)
+      norm_red = tuple(ax % orig_ndim for ax in red)
+      shifted_red = tuple(ax + 1 if ax >= norm_out else ax for ax in norm_red)
+      return optax_mdn(reduction_axis=shifted_red, output_axis=(norm_out + 1,))
+
+    return jax.tree.map(_shift_leaf, resolved_specs, resolved_dims, split_params, is_leaf=_is_split_spec_leaf)
+
+  inner_kwargs = dict(muon_kwargs)
+  inner_kwargs["muon_weight_dimension_numbers"] = _shifted_dim_nums_fn
+  inner_opt = optax_muon(**inner_kwargs)  # pyrefly: ignore[bad-argument-type]
+
+  def init_fn(params):
+    param_shardings = _extract_explicit_sharding_tree(split_specs, params)
+    split_state = inner_opt.init(_split_output_tree(split_specs, params))
+    return _map_opt_state_trees(
+        lambda t: _merge_output_tree(split_specs, t, target_shardings=param_shardings), split_state
     )
-    conn_sched = _make_olmo35_cosine_schedule(
-        config.learning_rate * conn_scale,
-        vis_cos_alpha,
-        conn_warmup,
-        config.learning_rate_schedule_steps,
-        config.steps,
-        offset=offset,
-        hold_final_lr=hold_final,
+
+  def update_fn(updates, state, params=None):
+    update_shardings = _extract_explicit_sharding_tree(split_specs, updates)
+    ref_shardings = _extract_explicit_sharding_tree(split_specs, params) if params is not None else update_shardings
+    split_updates = _split_output_tree(split_specs, updates)
+    split_state = _map_opt_state_trees(lambda t: _split_output_tree(split_specs, t), state)
+    split_params = _split_output_tree(split_specs, params)
+    new_updates, new_state = inner_opt.update(split_updates, split_state, split_params)
+    return (
+        _merge_output_tree(split_specs, new_updates, target_shardings=update_shardings),
+        _map_opt_state_trees(lambda t: _merge_output_tree(split_specs, t, target_shardings=ref_shardings), new_state),
     )
-    emb_sched = _make_olmo35_cosine_schedule(
-        config.learning_rate * emb_scale,
-        vis_cos_alpha,
-        emb_warmup,
-        config.learning_rate_schedule_steps,
-        config.steps,
-        offset=offset,
-        hold_final_lr=hold_final,
-    )
-    base_opt = optax.chain(
-        optax.scale_by_adam(
-            b1=config.adam_b1,
-            b2=config.adam_b2,
-            eps=config.adam_eps,
-            eps_root=config.adam_eps_root,
-            mu_dtype=config.mu_dtype,
-        ),
-        optax.add_decayed_weights(config.adam_weight_decay, mask=get_adamw_mask(config)),
-        _scale_by_olmo35_group_schedules(learning_rate_schedule, vis_sched, conn_sched, emb_sched),
-    )
-  elif config.opt_type == "adamw":
+
+  return optax.GradientTransformation(init_fn, update_fn)
+
+
+def get_optimizer(config, learning_rate_schedule, model=None, mesh=None, frozen_paths=None):
+  """Create optimizer. `frozen_paths` overrides `untrainable_paths(model)`, for callers that run under jit."""
+  if config.opt_type == "adamw":
     # Create AdamW Optimizer following Llama2's training details, see https://arxiv.org/pdf/2307.09288.pdf section 2.2
     base_opt = optax.adamw(
         learning_rate_schedule,
@@ -415,6 +491,43 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None):
         epsilon_root=config.adam_eps_root,
         weight_decay=config.adam_weight_decay,
         mask=get_adamw_mask(config),
+    )
+  elif config.opt_type == "adam_pax_low_memory":
+    if isinstance(model, nnx.Module):
+      param_scan_axes = get_param_scan_axes(model)
+      if getattr(config, "using_pipeline_parallelism", False) and not param_scan_axes:
+        max_logging.warning(
+            "opt_type='adam_pax_low_memory' with pipeline parallelism found no layer-scan axes in the model's"
+            " parameter metadata, so RMS normalization of stacked parameters may reduce across layers."
+        )
+    elif config.scan_layers:
+      raise ValueError(
+          "opt_type='adam_pax_low_memory' with scan_layers=True needs the NNX `model` passed to get_optimizer to"
+          " find each parameter's layer-scan axes, so that RMS normalization stays within a layer. Pass `model`"
+          " or set scan_layers=False."
+      )
+    else:
+      param_scan_axes = None
+    if config.bf16_update_rounding != "nearest" and jnp.dtype(config.weight_dtype) != jnp.bfloat16:
+      max_logging.warning(
+          f"bf16_update_rounding={config.bf16_update_rounding!r} only affects bfloat16 parameters, but"
+          f" weight_dtype={config.weight_dtype}; non-bf16 parameters use plain updates."
+      )
+    # `mu_dtype` defaults to `weight_dtype` (see types.py); only an explicit, different value overrides the
+    # params' dtype for the first moment.
+    mu_dtype = config.mu_dtype if jnp.dtype(config.mu_dtype) != jnp.dtype(config.weight_dtype) else None
+    base_opt = adam_pax_low_memory(
+        learning_rate_schedule,
+        beta1=config.adam_b1,
+        epsilon=config.adam_eps,
+        epsilon_root=config.adam_eps_root,
+        weight_decay=config.adam_weight_decay,
+        mask=get_adamw_mask(config),
+        update_rounding=config.bf16_update_rounding,
+        stochastic_rounding_seed=config.stochastic_rounding_seed,
+        moe_expert_lr_multiplier=config.moe_expert_lr_multiplier,
+        mu_dtype=mu_dtype,
+        param_scan_axes=param_scan_axes,
     )
   elif config.opt_type == "sgd":
     base_opt = optax.sgd(learning_rate_schedule)
@@ -454,7 +567,11 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None):
       else:
         raise ValueError("Please specify model to extract muon dimension number.")
       muon_kwargs = muon_kwargs | {"muon_weight_dimension_numbers": muon_weight_dimension_numbers}
-      base_opt = optax_muon(**muon_kwargs)  # pyrefly: ignore[bad-argument-type]
+      split_chunks_tree = get_split_output_chunks_tree(model, config)
+      if split_chunks_tree is not None:
+        base_opt = _build_split_output_optax_muon(muon_kwargs, split_chunks_tree)
+      else:
+        base_opt = optax_muon(**muon_kwargs)  # pyrefly: ignore[bad-argument-type]
     elif muon_type in ("maxtext", "maxtext_muon"):
       if model is not None:
         muon_weight_dimension_numbers = get_maxtext_muon_weight_dimension_numbers(model, config, mesh=mesh)
@@ -474,50 +591,259 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None):
   else:
     raise ValueError(f"{config.opt_type=} is not a supported.")
 
-  if is_olmo_mm and not getattr(config, "completedp_base_model_name", "") and vis_cos_alpha < 0.0:
-    vis_scale = float(getattr(config, "olmo_vision_lr_scale", 0.1))
-    conn_scale = float(getattr(config, "olmo_connector_lr_scale", 2.0))
-    emb_scale = float(getattr(config, "olmo_embedding_lr_scale", 1.0))
-    if vis_scale != 1.0 or conn_scale != 1.0 or emb_scale != 1.0:
-      base_opt = optax.chain(base_opt, _scale_olmo35_vision_updates(vis_scale, conn_scale, emb_scale))
+  base_opt = freeze_params(base_opt, untrainable_paths(model) if frozen_paths is None else frozen_paths)
 
-  if getattr(config, "skip_step_on_spikes", False):
+  # Apply `trainable_parameters_mask` before `skip_step_on_spikes` so `skip_step_on_spikes`
+  # stays the outermost transformation: callers expect `opt_state` to be a top-level dict
+  # exposing `opt_state["is_skipped"]` (whereas `optax.multi_transform` wraps state in
+  # `PartitionState`), while `multi_transform` still forwards extra_args (`loss`, `grad_norm`)
+  # and avoids allocating optimizer state for frozen parameters (`MaskedNode` placeholders in
+  # the trainable branch's state and a single `EmptyState` for the frozen branch).
+  base_opt = apply_trainable_parameters_mask(base_opt, config)
+
+  if config.skip_step_on_spikes:
     base_opt = skip_step_on_spikes(
         base_opt,
         interval=config.skip_step_interval,
         scaling_factor=config.skip_step_scaling_factor,
     )
 
-  # Parameter freezing: support both whitelist (`trainable_parameters_mask`) and blacklist (`frozen_parameters_mask`,
-  # plus `OLMo35VisionEncoder` when `freeze_vision_encoder_params` is True).
-  trainable_patterns = list(getattr(config, "trainable_parameters_mask", None) or [])
-  frozen_patterns = list(getattr(config, "frozen_parameters_mask", None) or [])
-  if is_olmo_mm and getattr(config, "freeze_vision_encoder_params", False):
-    frozen_patterns.append("OLMo35VisionEncoder")
-
-  if trainable_patterns or frozen_patterns:
-    compiled_trainable = [re.compile(p) for p in trainable_patterns]
-    compiled_frozen = [re.compile(p) for p in frozen_patterns]
-
-    def _param_label_tree(params):
-      def _label(path, _):
-        p_str = jax.tree_util.keystr(path, simple=True, separator="/")
-        if compiled_trainable and not any(p.search(p_str) for p in compiled_trainable):
-          return "frozen"
-        if compiled_frozen and any(p.search(p_str) for p in compiled_frozen):
-          return "frozen"
-        return "trainable"
-
-      return jax.tree_util.tree_map_with_path(_label, params)
-
-    # Use optax.multi_transform to explicitly map frozen parameters to a stateless set_to_zero() optimizer
-    # so frozen parameters do not allocate momentum/variance state in HBM.
-    return optax.multi_transform(
-        {"trainable": base_opt, "frozen": optax.set_to_zero()},
-        _param_label_tree,
-    )
-
   return base_opt
+
+
+def apply_trainable_parameters_mask(base_opt, config):
+  """Freeze every parameter not matched by `config.trainable_parameters_mask`.
+
+  Returns `base_opt` unchanged when the mask is empty, so callers can apply this
+  unconditionally. Wrap only the optimizer itself, not a chain that includes
+  gradient clipping: in the `pre_train` loop, clipping sees the whole gradient
+  tree before updates are zeroed, whereas `MaxTextTrainingEngine` also stops
+  gradients on frozen parameters inside its forward-backward kernel so frozen
+  parameters are excluded from both gradient computation and `grad_norm`.
+  """
+  # Freeze non-matching leaves when trainable_parameters_mask is set, and freeze DeepSeek41VisionEncoder_0
+  # when use_multimodal and freeze_vision_encoder_params are active (avoiding AdamW decay and state allocation).
+  trainable_patterns = config.trainable_parameters_mask
+  freeze_mask_fn = get_path_mask_fn(trainable_patterns, match_returns_true=False)
+  vis_block = getattr(config, "vision_encoder_block", None)
+  vis_block_val = getattr(vis_block, "value", vis_block)
+  freeze_ds41_vit = (
+      bool(getattr(config, "use_multimodal", False))
+      and bool(getattr(config, "freeze_vision_encoder_params", False))
+      and vis_block_val == VisionEncoderBlockType.DEEPSEEK41.value
+  )
+  dec_block = config.decoder_block
+  dec_block_val = getattr(dec_block, "value", dec_block)
+  freeze_ds41_dspark = dec_block_val == DecoderBlockType.DEEPSEEK41.value and config.ds41_dspark_num_layers > 0
+  if freeze_mask_fn is None and not freeze_ds41_vit and not freeze_ds41_dspark:
+    return base_opt
+
+  has_logged = False
+
+  def _label_params(params):
+    """Labels every parameter array, and reports what the mask actually did.
+
+    `trainable_parameters_mask` is a whitelist, so expressing "freeze only X"
+    needs a negative pattern -- and a pattern that matches nothing freezes the
+    whole model. In the `pre_train` loop that failure is otherwise silent
+    (gradients are still computed and `grad_norm` looks normal, only the updates
+    are zeroed), while `MaxTextTrainingEngine` stops gradients on frozen leaves
+    up front. Log the counts once so the intent is checkable against the run log.
+    """
+    nonlocal has_logged
+    if freeze_mask_fn is not None:
+      mask_tree = freeze_mask_fn(params)
+    else:
+      mask_tree = jax.tree_util.tree_map(lambda _: False, params)
+    if freeze_ds41_vit:
+
+      def _mark_ds41_vit_frozen(path, is_frozen):
+        path_str = jax.tree_util.keystr(path, simple=True, separator="/")
+        is_vit = "DeepSeek41VisionEncoder_0/" in path_str or path_str.endswith("DeepSeek41VisionEncoder_0")
+        return bool(is_frozen or is_vit)
+
+      mask_tree = jax.tree_util.tree_map_with_path(_mark_ds41_vit_frozen, mask_tree)
+    if freeze_ds41_dspark:
+
+      def _mark_ds41_dspark_frozen(path, is_frozen):
+        is_dspark = any(getattr(k, "key", None) == "dspark_block" for k in path)
+        return bool(is_frozen or is_dspark)
+
+      mask_tree = jax.tree_util.tree_map_with_path(_mark_ds41_dspark_frozen, mask_tree)
+    labels = jax.tree_util.tree_map(lambda x: "frozen" if x else "trainable", mask_tree)
+    if not has_logged:
+      has_logged = True
+      leaves = jax.tree_util.tree_flatten_with_path(labels)[0]
+      frozen = [p for p, v in leaves if v == "frozen"]
+      reasons = []
+      if freeze_mask_fn is not None:
+        reasons.append(f"trainable_parameters_mask={trainable_patterns}")
+      if freeze_ds41_vit:
+        reasons.append("freeze_vision_encoder_params=True")
+      if freeze_ds41_dspark:
+        reasons.append("ds41_dspark_auto_freeze=True")
+      mask_desc = " + ".join(reasons)
+      max_logging.log(f"{mask_desc}: freezing {len(frozen)} of {len(leaves)} parameter arrays")
+      if not frozen:
+        max_logging.warning("trainable_parameters_mask froze nothing -- did the pattern match everything?")
+      elif len(frozen) == len(leaves):
+        max_logging.warning("trainable_parameters_mask froze EVERY parameter -- training is a no-op")
+      max_display = 50
+      for path in frozen[:max_display]:
+        max_logging.log(f"  frozen: {jax.tree_util.keystr(path, simple=True, separator='/')}")
+      if len(frozen) > max_display:
+        max_logging.log(f"  ... and {len(frozen) - max_display} more frozen parameter arrays")
+    return labels
+
+  # Use optax.multi_transform to explicitly map frozen parameters to a stateless set_to_zero() optimizer.
+  # If we simply wrapped base_opt in optax.masked() or chained it, Optax would still allocate
+  # massive states (momentum, variance) for the entire model before zeroing the updates.
+  # By using multi_transform, only the trainable parameters get states allocated.
+  return optax.multi_transform(
+      {"trainable": base_opt, "frozen": optax.set_to_zero()},
+      _label_params,
+  )
+
+
+def _stochastic_round_update(u, p, step_size, key):
+  """Returns a bf16 update d with p + d == SR_bf16(p + step_size * u) whenever |step| <= |p|.
+
+  Stochastic rounding keeps tiny updates (|lr * u| < half a bf16 ulp) from being
+  silently rounded away; E[p_new] equals the exact fp32 result. Zero weights
+  with a zero update (2:4-masked entries) stay exactly zero. The rounding itself
+  is `train_state_nnx.stochastic_round_to`, the helper behind
+  `param_update_stochastic_rounding`, so a non-finite result (e.g. a round-up
+  past the largest bf16) falls back to round-to-nearest.
+
+  The update is returned in bf16 so no param-sized float32 tree is materialized.
+  The bf16 delta is exact whenever the old and new weights are within a factor of
+  2 of each other (Sterbenz), which covers every sub-ULP or few-ULP step. Only a
+  step larger than the weight itself (|p| near 0) can land one bf16 ULP of the new
+  value away from the stochastically rounded target.
+  """
+  if p.dtype != jnp.bfloat16:
+    return (step_size * u).astype(u.dtype)
+  p32 = p.astype(jnp.float32)
+  new32 = p32 + jnp.asarray(step_size, jnp.float32) * u.astype(jnp.float32)
+  new_bf16 = train_state_nnx.stochastic_round_to(new32, jnp.bfloat16, key)
+  return (new_bf16.astype(jnp.float32) - p32).astype(p.dtype)
+
+
+def _kahan_residual_init(p):
+  """Returns the initial Kahan residual for a param leaf `p` (an array or an `nnx.Variable`).
+
+  A bf16 param gets zeros of its shape and dtype, inside the same `nnx.Variable` wrapper (if any) so the residual
+  keeps the param's metadata and is sharded like it. A frozen slot (`optax.MaskedNode`, including
+  `nnx.Param(MaskedNode())` produced by `optax.masked`) stays a bare `optax.MaskedNode()` placeholder. Any other
+  param gets a bare 0-d placeholder: wrapping the scalar in the param's Variable would carry over its rank >= 1
+  sharding metadata, which `nnx.Optimizer` then applies to the scalar (an error under eager sharding).
+  """
+  value = p.get_value() if isinstance(p, nnx.Variable) else p
+  if isinstance(value, optax.MaskedNode):
+    return optax.MaskedNode()
+  if value.dtype != jnp.bfloat16:
+    return jnp.zeros([], jnp.float32)
+  return jax.tree_util.tree_map(jnp.zeros_like, p)
+
+
+def _kahan_update(u, r, p, step_size):
+  """Returns (bf16 update, new residual) for a Kahan-compensated bf16 update of `p`.
+
+  The residual is computed from the weight `p + update` actually reaches when the
+  update is added in bf16 (as `optax.apply_updates` does), so nothing is lost even
+  when the bf16 delta cannot represent the exact step. Weights that are zero with a
+  zero update (e.g. N:M-masked entries) stay zero with a zero residual; any other
+  weight keeps carrying its residual.
+  """
+  p32 = p.astype(jnp.float32)
+  tot32 = r.astype(jnp.float32) + jnp.asarray(step_size, jnp.float32) * u.astype(jnp.float32)
+  update = ((p32 + tot32).astype(jnp.bfloat16).astype(jnp.float32) - p32).astype(p.dtype)
+  applied32 = (p + update).astype(p.dtype).astype(jnp.float32) - p32
+  new_r = (tot32 - applied32).astype(r.dtype)
+  masked = (p == 0) & (u == 0)
+  return jnp.where(masked, jnp.zeros_like(update), update), jnp.where(masked, jnp.zeros_like(new_r), new_r)
+
+
+_ROUTED_MOE_EXPERT_WEIGHT_NAMES = frozenset(("wi", "wi_0", "wi_1", "wo"))
+_SHARED_EXPERT_NAMES = frozenset(("shared_experts", "shared_expert"))
+
+
+def _key_names(path) -> tuple[str, ...]:
+  return tuple(str(getattr(k, "key", getattr(k, "name", getattr(k, "idx", k)))) for k in path)
+
+
+def _is_routed_moe_expert_path(path) -> bool:
+  """Returns True for routed MoE expert weights (`wi`, `wi_0`, `wi_1`, `wo` in a MoE block, not shared experts)."""
+  names = _key_names(path)
+  return (
+      any(n in MOE_BLOCK_NAMES for n in names)
+      and not any(n in _SHARED_EXPERT_NAMES for n in names)
+      and any(n in _ROUTED_MOE_EXPERT_WEIGHT_NAMES for n in names)
+  )
+
+
+def _dict_key_path(path) -> tuple[str, ...]:
+  """Returns the dict keys of a pytree key path, dropping attribute and sequence entries."""
+  return tuple(str(k.key) for k in path if isinstance(k, jax.tree_util.DictKey))
+
+
+# Logical axis names of the axes that stack layers rather than hold features: scanned layers and pipeline stages
+# ("layers"), the layers inside a pipeline stage ("layers_per_stage"), circular pipeline repeats
+# ("circular_repeats"), and nested block scans ("local_layers").
+_STACKED_LOGICAL_AXIS_NAMES = frozenset(("layers", "layers_per_stage", "circular_repeats", NESTED_SCAN_AXIS_NAME))
+
+
+def _logical_stack_axes(variable) -> tuple[int, ...]:
+  """Returns the axes of `variable` whose logical axis name marks a stack of layers.
+
+  `nnx.vmap` with `transform_metadata={nnx.PARTITION_NAME: ...}` (the pipeline's `NNXScannedPipelineStage` and its
+  stage / circular-repeat vmaps) inserts the partition name into the variable's logical axis names but, unlike
+  `nnx_scan`, records no `param_scan_axis`, so `get_scan_axes` misses those axes. They are found here by name. The
+  logical axis names are only trusted when there is one per array axis.
+  """
+  metadata = variable.get_metadata() if hasattr(variable, "get_metadata") else {}
+  ndim = getattr(variable.get_value(), "ndim", 0)
+  logical_axes = next(
+      (
+          axes
+          for key in ("sharding_names", "out_sharding", "sharding")
+          if isinstance(axes := metadata.get(key), (tuple, list))
+      ),
+      (),
+  )
+  if len(logical_axes) != ndim:
+    return ()
+  names = set(_STACKED_LOGICAL_AXIS_NAMES)
+  if partition_name := metadata.get(nnx.PARTITION_NAME):
+    names.add(partition_name)
+  return tuple(axis for axis, name in enumerate(logical_axes) if name in names)
+
+
+def get_param_scan_axes(model) -> dict[tuple[str, ...], tuple[int, ...]]:
+  """Maps the dict-key path of each scanned `nnx.Param` of `model` to its layer-scan axes.
+
+  The axes are the ones `get_scan_axes` reads from `param_scan_axis` metadata (`nnx_scan`) plus any axis whose
+  logical name marks a stack of layers (`nnx.vmap`, e.g. under pipeline parallelism).
+  """
+  _, abstract_params, _ = nnx.split(model, nnx.Param, ...)
+  leaves = jax.tree_util.tree_flatten_with_path(abstract_params, is_leaf=lambda x: isinstance(x, nnx.Variable))[0]
+  return {
+      _dict_key_path(path): axes
+      for path, variable in leaves
+      if (axes := tuple(sorted(set(get_scan_axes(variable)) | set(_logical_stack_axes(variable)))))
+  }
+
+
+def _rms_reduction_axis(ndim: int, scan_axes: tuple[int, ...]):
+  """Returns the axis the RMS is taken over: the last non-scan axis.
+
+  Scalars use their magnitude (None reduces over everything), and a stack of
+  scalars (only scan axes) normalizes each element by its own magnitude (`()`).
+  """
+  if ndim == 0:
+    return None
+  feature_axes = [axis for axis in range(ndim) if axis not in scan_axes]
+  return feature_axes[-1] if feature_axes else ()
 
 
 def adam_pax(
@@ -620,6 +946,161 @@ def adam_pax(
     step_size = -1.0 * (learning_rate_fn(count) if callable(learning_rate_fn) else learning_rate_fn)
     # Finally, fold in step size.
     updates = jax.tree_util.tree_map(lambda x: step_size * x, updates)
+
+    updated_states = optax.ScaleByAdamState(count=count + 1, mu=mu, nu=nu)
+    return updates, updated_states
+
+  return optax.GradientTransformation(init_fn, update_fn)
+
+
+def adam_pax_low_memory(
+    learning_rate_fn: optax.ScalarOrSchedule,
+    beta1: float,
+    epsilon: float,
+    epsilon_root: float,
+    weight_decay: float,
+    mask=None,
+    update_rounding: str = "nearest",
+    stochastic_rounding_seed: int = 0,
+    moe_expert_lr_multiplier: float = 1.0,
+    mu_dtype=None,
+    param_scan_axes: dict[tuple[str, ...], tuple[int, ...]] | None = None,
+) -> optax.GradientTransformation:
+  """Low-memory single-moment variant of `adam_pax` for bf16 parameters.
+
+  Instead of a per-parameter second moment, each gradient is normalized on the
+  fly by its RMS over its last feature axis (for MaxText `[in, out]` kernels this
+  is the output dimension, i.e. one scale per input row; 1-D params use one scale
+  per layer and scalars their magnitude). Layer-scan axes are never reduced over,
+  so scanned and unscanned layers are normalized the same way. Only the first
+  moment of the normalized gradient is kept. Optimizer state is the first moment
+  plus, for `update_rounding="kahan"`, a compensation residual with the bf16
+  params' shape and dtype.
+
+  The state is an `optax.ScaleByAdamState` so it checkpoints like `adam_pax`;
+  `nu` holds the Kahan residual (or 0-d placeholders where unused) rather than a
+  second moment.
+
+  Args:
+    learning_rate_fn: the learning rate, either a scalar or a callable that given
+      the current training step returns it.
+    beta1: decay rate to track the first moment.
+    epsilon: Small constant added to the RMS denominator (outside the sqrt).
+    epsilon_root: Small constant added inside the square root of the RMS.
+    weight_decay: If > 0, weight decay to apply.
+    mask: Optional weight decay mask (tree or callable).
+    update_rounding: How bf16 parameter updates are rounded: "nearest" (default
+      round-to-nearest), "kahan" (deterministic Kahan-compensated summation that
+      carries the sub-ULP residual in optimizer state), or "stochastic"
+      (unbiased stochastic rounding).
+    stochastic_rounding_seed: PRNG seed for `update_rounding="stochastic"`.
+    moe_expert_lr_multiplier: Multiplier on the learning rate of routed MoE
+      expert weights (`wi`, `wi_0`, `wi_1`, `wo` under a MoE block, excluding
+      shared experts), applied before rounding. 1.0 leaves all updates unchanged.
+    mu_dtype: Optional dtype for the first moment; defaults to each param's dtype.
+    param_scan_axes: Optional map from a param's dict-key path to its layer-scan
+      axes (see `get_param_scan_axes`); unlisted params have none.
+
+  Returns:
+    A `optax.GradientTransformation`.
+  """
+  if update_rounding not in ("nearest", "kahan", "stochastic"):
+    raise ValueError(f"Unsupported update_rounding: {update_rounding!r}")
+  use_kahan = update_rounding == "kahan"
+
+  def init_fn(params):
+    mu = jax.tree_util.tree_map(lambda p: jnp.zeros_like(p, dtype=mu_dtype), params)
+    if use_kahan:
+      # `nu` holds the Kahan compensation residual for bf16 params; other params never use it (see
+      # `_kahan_residual_init`). `is_leaf` stops at `nnx.Variable` wrappers so each leaf is handled as a whole.
+      nu = jax.tree_util.tree_map(_kahan_residual_init, params, is_leaf=lambda x: isinstance(x, nnx.Variable))
+    else:
+      nu = jnp.zeros([], jnp.float32)  # 0-d placeholder; no per-param state.
+    return optax.ScaleByAdamState(count=jnp.zeros([], jnp.int32), mu=mu, nu=nu)
+
+  def bias_corrected_decay(step: jnp.int32, decay: float):
+    t = step.astype(jnp.float32) + 1.0
+    return decay * (1.0 - jnp.power(decay, t - 1.0)) / (1.0 - jnp.power(decay, t))
+
+  def update_fn(updates, state, params=None):
+    if weight_decay > 0 or update_rounding != "nearest":
+      assert params is not None
+    count = state.count
+    num_scan_matches = 0
+
+    def _update_mu_rms(path, update, mu):
+      nonlocal num_scan_matches
+      scan_axes = ()
+      if param_scan_axes:
+        scan_axes = param_scan_axes.get(_dict_key_path(path), ())
+        num_scan_matches += bool(scan_axes)
+      u_f32 = update.astype(jnp.float32)
+      axis = _rms_reduction_axis(u_f32.ndim, scan_axes)
+      rms = jnp.sqrt(jnp.mean(jnp.square(u_f32), axis=axis, keepdims=True) + epsilon_root) + epsilon
+      # The EMA runs in float32 (a bf16 `beta1` is off by up to ~17% in `1 - beta1`); only `mu` is stored narrow.
+      beta1_decay = bias_corrected_decay(count, beta1)
+      return ((1.0 - beta1_decay) * (u_f32 / rms) + beta1_decay * mu.astype(jnp.float32)).astype(mu.dtype)
+
+    mu = jax.tree_util.tree_map_with_path(_update_mu_rms, updates, state.mu)
+    if param_scan_axes and not num_scan_matches:
+      max_logging.warning(
+          "adam_pax_low_memory: none of the model's scanned parameter paths (e.g."
+          f" {next(iter(param_scan_axes))}) match a trainable update, so no layer-scan axes were applied."
+      )
+    nu = state.nu
+    updates = mu
+
+    if weight_decay > 0:
+      if mask is not None:
+        mask_tree = mask(params) if callable(mask) else mask
+        updates = jax.tree_util.tree_map(
+            lambda x, v, m: x + weight_decay * v.astype(x.dtype) if m else x, updates, params, mask_tree
+        )
+      else:
+        updates = jax.tree_util.tree_map(lambda x, v: x + weight_decay * v.astype(x.dtype), updates, params)
+
+    step_size = -1.0 * (learning_rate_fn(count) if callable(learning_rate_fn) else learning_rate_fn)
+
+    u_paths_and_leaves, treedef = jax.tree_util.tree_flatten_with_path(updates)
+    u_leaves = [u for _, u in u_paths_and_leaves]
+    if moe_expert_lr_multiplier != 1.0:
+      is_expert = [_is_routed_moe_expert_path(path) for path, _ in u_paths_and_leaves]
+      if not any(is_expert):
+        max_logging.warning(
+            f"moe_expert_lr_multiplier={moe_expert_lr_multiplier} matched no routed MoE expert weights; it has no"
+            " effect."
+        )
+      step_sizes = [step_size * moe_expert_lr_multiplier if e else step_size for e in is_expert]
+    else:
+      step_sizes = [step_size] * len(u_leaves)
+
+    if update_rounding == "stochastic":
+      base_key = jax.random.fold_in(jax.random.PRNGKey(stochastic_rounding_seed), count)
+      p_leaves = treedef.flatten_up_to(params)
+      updates = jax.tree_util.tree_unflatten(
+          treedef,
+          [
+              _stochastic_round_update(u, p, s, jax.random.fold_in(base_key, i))
+              for i, (u, p, s) in enumerate(zip(u_leaves, p_leaves, step_sizes))
+          ],
+      )
+    elif use_kahan:
+      r_leaves = treedef.flatten_up_to(state.nu)
+      p_leaves = treedef.flatten_up_to(params)
+      new_u_leaves = []
+      new_r_leaves = []
+      for u, r, p, s in zip(u_leaves, r_leaves, p_leaves, step_sizes):
+        if p.dtype != jnp.bfloat16:
+          new_u_leaves.append((s * u).astype(u.dtype))
+          new_r_leaves.append(r)
+        else:
+          new_u, new_r = _kahan_update(u, r, p, s)
+          new_u_leaves.append(new_u)
+          new_r_leaves.append(new_r)
+      updates = jax.tree_util.tree_unflatten(treedef, new_u_leaves)
+      nu = jax.tree_util.tree_unflatten(treedef, new_r_leaves)
+    else:
+      updates = jax.tree_util.tree_unflatten(treedef, [(s * u).astype(u.dtype) for u, s in zip(u_leaves, step_sizes)])
 
     updated_states = optax.ScaleByAdamState(count=count + 1, mu=mu, nu=nu)
     return updates, updated_states

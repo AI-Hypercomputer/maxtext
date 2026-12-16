@@ -37,6 +37,7 @@ from absl import app
 from aqt.jax.v2 import aqt_tensor
 from flax import nnx
 from flax.core.spmd import logical_axis_rules
+from flax.nnx import variablelib
 import jax
 import jax.numpy as jnp
 from maxtext.common import common_types
@@ -205,7 +206,7 @@ class LayerwiseQuantization:
 
     max_logging.log("Building CONVERT-mode model (random init) and copying kernels in...")
     rngs = maxtext_utils_nnx.create_nnx_rngs(config, rng_key=self.rng)
-    with logical_axis_rules(config.logical_axis_rules):
+    with self._mesh, logical_axis_rules(config.logical_axis_rules):
       convert_model = model_creation_utils.from_config(
           config,
           mesh=self._mesh,
@@ -222,7 +223,7 @@ class LayerwiseQuantization:
     decoder_positions = jnp.arange(L, dtype=jnp.int32)[None, :]
     decoder_segment_ids = jnp.ones((1, L), dtype=jnp.int32)
     max_logging.log("Running CONVERT-mode forward to populate AQT scale factors...")
-    with logical_axis_rules(config.logical_axis_rules):
+    with self._mesh, logical_axis_rules(config.logical_axis_rules):
       _ = convert_model(
           decoder_input_tokens,
           decoder_positions,
@@ -243,6 +244,18 @@ class LayerwiseQuantization:
 
     if config.save_quantized_params_path:
       max_logging.log(f"Saving NNX-format quantized checkpoint to {config.save_quantized_params_path}")
+
+      # Ensure every jax.Array carries a NamedSharding (Orbax rejects SingleDeviceSharding
+      # when JAX distributed state is initialized on a single-device mesh).
+      replicated = jax.sharding.NamedSharding(self._mesh, jax.sharding.PartitionSpec())
+      serve_state = jax.tree.map(
+          lambda x: (
+              jax.device_put(x, replicated)
+              if isinstance(x, jax.Array) and not isinstance(x.sharding, jax.sharding.NamedSharding)
+              else x
+          ),
+          serve_state,
+      )
 
       # Wrap each leaf in `{"value": <array>}` so the on-disk shape matches what
       # `from_pretrained`'s NNX-detection branch reads back (it later does
@@ -266,45 +279,45 @@ class LayerwiseQuantization:
 
   @staticmethod
   def _copy_kernel_leaves_(dst_model, src_model):
-    """Copy the full-precision parameter leaves (kernel/embedding/scale/bias)
-    from src into dst, leaving dst's AQT and RNG variables untouched.
+    """Copy full-precision parameter leaves from src into dst, leaving dst's
+    AQT quantizer state and transient runtime variables untouched.
     """
-    src_dict = nnx.state(src_model).to_pure_dict()
+    aqt_var_type = variablelib.variable_type_from_name("aqt", allow_register=True)
+    src_flat = dict(nnx.state(src_model).flat_state())
     dst_state = nnx.state(dst_model)
-    dst_dict = dst_state.to_pure_dict()
-
-    def walk(d_node, s_node):
-      if not (isinstance(d_node, dict) and isinstance(s_node, dict)):
-        return
-      for key, d_child in d_node.items():
-        if key not in s_node:
-          continue
-        s_child = s_node[key]
-        if key in ("kernel", "embedding", "scale", "bias") and not isinstance(d_child, dict):
-          d_node[key] = s_child
-        elif isinstance(d_child, dict):
-          walk(d_child, s_child)
-
-    walk(dst_dict, src_dict)
-    nnx.replace_by_pure_dict(dst_state, dst_dict)
+    for path, dst_var in dst_state.flat_state():
+      if path not in src_flat:
+        continue
+      if isinstance(dst_var, (nnx.RngState, nnx.Cache, nnx.Intermediate, nnx.BatchStat, aqt_var_type)):
+        continue
+      if any(isinstance(k, str) and k.startswith(("AqtDotGeneral_", "AqtEinsum_", "quant_einsum")) for k in path):
+        continue
+      src_val = src_flat[path].get_value()
+      dst_val = dst_var.get_value()
+      if hasattr(dst_val, "shape") and hasattr(src_val, "shape"):
+        if dst_val.shape != src_val.shape:
+          raise ValueError(f"Shape mismatch copying {path}: src {src_val.shape} vs dst {dst_val.shape}")
+        dst_var.set_value(src_val)
     nnx.update(dst_model, dst_state)
 
   @staticmethod
   def _strip_kernels_at_quantized_paths(state_dict):
-    """Drop `kernel` keys at any node that has a sibling `AqtDotGeneral_0`.
+    """Drop full-precision weights at nodes that have quantized AQT state.
 
     In convert mode each quantized DenseGeneral keeps both the full-precision
-    `kernel` (an nnx.Param) and the AQT-quantized `AqtDotGeneral_0.qrhs.frozen`
-    side-by-side. Serve mode (the on-disk shape `from_pretrained` reads back)
-    only carries the latter; the kernel is recreated as a dummy zero in
-    `linears.DenseGeneral.__call__`.
+    `kernel` (an nnx.Param) and `AqtDotGeneral_0.qrhs.frozen`, while each
+    quantized RoutedMoE keeps `wi_0`/`wi_1`/`wo` (or prefused `wi`) alongside
+    `quant_einsum_wi_0`/`quant_einsum_wi_1`/`quant_einsum_wo`. Serve mode (the
+    on-disk shape `from_pretrained` reads back) only carries the quantized AQT
+    state; the full-precision kernels are recreated as dummy zeros.
     """
     if not isinstance(state_dict, dict):
       return state_dict
-    has_aqt = "AqtDotGeneral_0" in state_dict
+    has_aqt = bool(state_dict.get("AqtDotGeneral_0"))
+    has_fused_moe_aqt = bool(state_dict.get("quant_einsum_wi_0")) and bool(state_dict.get("quant_einsum_wi_1"))
     out = {}
     for k, v in state_dict.items():
-      if k == "kernel" and has_aqt:
+      if (k == "kernel" and has_aqt) or bool(state_dict.get(f"quant_einsum_{k}")) or (k == "wi" and has_fused_moe_aqt):
         continue
       out[k] = LayerwiseQuantization._strip_kernels_at_quantized_paths(v) if isinstance(v, dict) else v
     return out

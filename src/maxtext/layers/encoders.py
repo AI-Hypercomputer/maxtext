@@ -19,7 +19,7 @@ import jax
 from flax import nnx
 from jax.sharding import Mesh
 
-from maxtext.common.common_types import Config, VisionEncoderBlockType
+from maxtext.common.common_types import AudioDecoderBlockType, Config, VisionEncoderBlockType
 from maxtext.layers import linears
 
 
@@ -86,6 +86,13 @@ class VisionEncoder(nnx.Module):
           self, encoder_name, qwen3_vl_vision.Qwen3VLVisionEncoder(config=self.config, mesh=self.mesh, rngs=self.rngs)
       )
       setattr(self, projector_name, qwen3_vl_vision.Qwen3VLVisionProjector(config=self.config, rngs=self.rngs))
+    elif self.vision_encoder_block == VisionEncoderBlockType.DEEPSEEK41:
+      from maxtext.models import deepseek41_vision  # pylint: disable=import-outside-toplevel
+
+      encoder_name = "DeepSeek41VisionEncoder_0"
+      projector_name = "DeepSeek41VisionProjector_0"
+      setattr(self, encoder_name, deepseek41_vision.DeepSeek41VisionEncoder(config=self.config, rngs=self.rngs))
+      setattr(self, projector_name, deepseek41_vision.DeepSeek41VisionProjector(config=self.config, rngs=self.rngs))
     elif self.vision_encoder_block == VisionEncoderBlockType.OLMO35:
       from maxtext.models import olmoe3_vision  # pylint: disable=import-outside-toplevel
 
@@ -116,7 +123,14 @@ class VisionEncoder(nnx.Module):
 
     return encoder_name, projector_name
 
-  def __call__(self, input_images, input_masks=None, video_grid_thw=None, deterministic=False):
+  def __call__(
+      self,
+      input_images,
+      input_masks=None,
+      video_grid_thw=None,
+      deterministic=False,
+      image_grids=None,
+  ):
     cp_axis = getattr(self.config, "context_sharding", "context")
     cp_size = self.mesh.shape.get(cp_axis, 1) if self.mesh is not None else 1
     if (
@@ -157,9 +171,14 @@ class VisionEncoder(nnx.Module):
 
     # vision encoder output, frozen params in many cases
     encoder = getattr(self, self.encoder_name)
+    is_ds41_dynamic = self.vision_encoder_block == VisionEncoderBlockType.DEEPSEEK41 and image_grids is not None
     if self.vision_encoder_block.value.startswith("qwen3") and input_masks is not None:
       encoder_output = encoder(
           input_images, video_mask=input_masks, video_grid_thw=video_grid_thw, deterministic=deterministic
+      )
+    elif is_ds41_dynamic:
+      encoder_output = encoder(
+          input_images, deterministic=deterministic, image_grids=image_grids, image_masks=input_masks
       )
     else:
       encoder_output = encoder(input_images, deterministic=deterministic)
@@ -177,6 +196,8 @@ class VisionEncoder(nnx.Module):
 
     # vision embedder / projection layer, not frozen in most cases, trained / finetuned together with main model
     projector = getattr(self, self.projector_name)
+    if is_ds41_dynamic:
+      embeddings = projector(embeddings, image_grids=image_grids, image_masks=input_masks)
     if self.vision_encoder_block == VisionEncoderBlockType.OLMO35:
       embeddings = projector(embeddings, input_masks)
     else:
@@ -281,6 +302,14 @@ class AudioEncoder(nnx.Module):
       setattr(self, encoder_name, qwen3.Qwen3OmniAudioEncoder(config=self.config, mesh=self.mesh, rngs=self.rngs))
       setattr(self, projector_name, qwen3.Qwen3OmniAudioProjector(config=self.config, rngs=self.rngs))
       return encoder_name, projector_name
+    elif self.config.model_name in ["ming-3.0-audio-tiny"]:
+      from maxtext.models import ming  # pylint: disable=import-outside-toplevel
+
+      encoder_name = "MingWhisperEncoder_0"
+      projector_name = "MingAudioProjector_0"
+      setattr(self, encoder_name, ming.MingWhisperEncoder(config=self.config, mesh=self.mesh, rngs=self.rngs))
+      setattr(self, projector_name, ming.MingAudioProjector(config=self.config, rngs=self.rngs))
+      return encoder_name, projector_name
     else:
       raise ValueError(f"No AudioEncoder implemented for {self.config.model_name} yet")
 
@@ -294,6 +323,61 @@ class AudioEncoder(nnx.Module):
 
     # audio projector layer
     projector = getattr(self, self.projector_name)
-    embeddings = projector(embeddings)
+    if self.config.model_name in ["ming-3.0-audio-tiny"]:
+      # Ming encodes <=30 s chunks independently; the projector keeps only each chunk's valid frames.
+      embeddings = projector(embeddings, mel_length=input_audio.shape[1])
+    else:
+      embeddings = projector(embeddings)
 
     return embeddings
+
+
+class AudioDecoder(nnx.Module):
+  """Speech generation head driven by the text decoder: hidden states -> audio latents -> waveform.
+
+  Model-specific blocks (selected by `config.audio_decoder_block`) implement:
+    * `init_state(batch)`: the per-sequence carry (e.g. previous latents).
+    * `step(hidden, state, key)`: one generation step from the decoder's final-normed last hidden state
+      `[B, 1, emb]`; returns `(latent [B, P, latent_dim], next decoder input embedding [B, 1, emb],
+      done [B] bool, state)`.
+    * `decode_audio(latents [B, N, latent_dim], num_latents)`: the vocoder, `[B, N * samples_per_latent]`.
+    * `sample_rate`, `samples_per_latent`.
+  The generic generation loop lives in `maxtext.inference.audio_decode`.
+  """
+
+  def __init__(self, config: Config, mesh: Mesh, *, rngs: nnx.Rngs):
+    self.config = config
+    self.mesh = mesh
+    self.block_name = self._setup_audio_decoder_layers(rngs)
+
+  def _setup_audio_decoder_layers(self, rngs):
+    """Setup the audio decoder block specific to the model, instantiate NNX modules."""
+    if self.config.audio_decoder_block == AudioDecoderBlockType.MING_TALKER:
+      from maxtext.models import ming  # pylint: disable=import-outside-toplevel
+
+      block_name = "MingTalker_0"
+      setattr(self, block_name, ming.MingTalker(config=self.config, mesh=self.mesh, rngs=rngs))
+      return block_name
+    else:
+      raise ValueError(f"No AudioDecoder implemented for audio_decoder_block={self.config.audio_decoder_block} yet")
+
+  @property
+  def block(self):
+    return getattr(self, self.block_name)
+
+  @property
+  def sample_rate(self) -> int:
+    return self.block.sample_rate
+
+  @property
+  def samples_per_latent(self) -> int:
+    return self.block.samples_per_latent
+
+  def init_state(self, batch: int):
+    return self.block.init_state(batch)
+
+  def step(self, hidden, state, key):
+    return self.block.step(hidden, state, key)
+
+  def decode_audio(self, latents, num_latents=None):
+    return self.block.decode_audio(latents, num_latents)

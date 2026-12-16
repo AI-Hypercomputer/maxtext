@@ -22,7 +22,6 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from maxtext.configs import pyconfig
-from maxtext.common.gcloud_stub import is_decoupled
 from maxtext.common.common_types import AttentionType, DECODING_ACTIVE_SEQUENCE_INDICATOR, MODEL_MODE_PREFILL, MODEL_MODE_TRAIN, ShardMode
 from maxtext.layers.attention_mla import MLA
 from maxtext.utils import max_utils
@@ -55,14 +54,10 @@ class MLATestBase(parameterized.TestCase):
     """Initializes the configuration for each test"""
     super().setUp()
     config_args = dict(self.config_arguments)
-    if is_decoupled():  # TODO(gulsumgudukbay): remove this after jax is updated.
-      # Older/newer JAX versions may not recognize this flag; ignore if absent.
-      try:
-        jax.config.update("jax_remove_size_one_mesh_axis_from_type", True)
-      except AttributeError:
-        pass
-    else:
+    if hasattr(jax.config, "jax_remove_size_one_mesh_axis_from_type"):
+      previous_flag = jax.config.jax_remove_size_one_mesh_axis_from_type
       jax.config.update("jax_remove_size_one_mesh_axis_from_type", True)
+      self.addCleanup(jax.config.update, "jax_remove_size_one_mesh_axis_from_type", previous_flag)
 
     config = pyconfig.initialize(
         [sys.argv[0], get_test_config_path()],
@@ -183,8 +178,14 @@ def forward_with_context_expert_parallelism(
     lnx,
     decoder_segment_ids,
     decoder_positions,
+    *,
+    jit_indexer=False,
 ):
-  """Get logits from attention under context/expert parallelism."""
+  """Get logits from attention under context/expert parallelism.
+
+  NNX modules run under `jax.jit` unless `use_indexer` is enabled; `jit_indexer=True` jits those too (compare
+  against a jitted reference: jitting can perturb borderline `top_k` ties relative to an eager one).
+  """
   # If load balanced cp, shuffle along seq dim for input
   # This corresponds to the pre-shuffle step in training
   context_parallel_size = mesh_cp.shape.get(cfg_cp.context_sharding, 1)
@@ -222,14 +223,30 @@ def forward_with_context_expert_parallelism(
     decoder_segment_ids = jax.device_put(decoder_segment_ids, pos_sharding)
     decoder_positions = jax.device_put(decoder_positions, pos_sharding)
 
-    attention_cp_output, _ = attention_cp(
-        lnx,
-        lnx,
-        decoder_segment_ids=decoder_segment_ids,
-        inputs_positions=decoder_positions,
-        deterministic=True,
-        model_mode=MODEL_MODE_TRAIN,
-    )
+    # By default skip whole-module jit when `use_indexer` is enabled: XLA fusion of
+    # bfloat16-precision Indexer projections can perturb borderline `top_k`
+    # ties relative to the eager reference.
+    if isinstance(attention_cp, nnx.Module) and (jit_indexer or not cfg_cp.use_indexer):
+      graphdef, state = nnx.split(attention_cp)
+      attention_cp_output, _ = jax.jit(
+          lambda st, x, seg, pos: nnx.merge(graphdef, st)(
+              x,
+              x,
+              decoder_segment_ids=seg,
+              inputs_positions=pos,
+              deterministic=True,
+              model_mode=MODEL_MODE_TRAIN,
+          )
+      )(state, lnx, decoder_segment_ids, decoder_positions)
+    else:
+      attention_cp_output, _ = attention_cp(
+          lnx,
+          lnx,
+          decoder_segment_ids=decoder_segment_ids,
+          inputs_positions=decoder_positions,
+          deterministic=True,
+          model_mode=MODEL_MODE_TRAIN,
+      )
     attention_cp_output = attention_cp_output[0] if isinstance(attention_cp_output, tuple) else attention_cp_output
 
     # All-gather before re-shuffle to avoid re-order sharding confusion

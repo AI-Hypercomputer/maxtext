@@ -56,37 +56,39 @@ def get_maxtext_muon_weight_dimension_numbers(model, config=None, mesh=None, ver
       raise ValueError("Either mesh or config must be provided to get_maxtext_muon_weight_dimension_numbers.")
     mesh = maxtext_utils.get_mesh_from_config(config)
 
-  if config is not None:
-    logical_rules = getattr(config, "logical_axis_rules", ())
-  else:
-    logical_rules = ()
+  logical_rules = getattr(config, "logical_axis_rules", ()) if config is not None else ()
+  transform_kwargs = muon_utils.get_transform_kwargs(config)
 
   with jax.set_mesh(mesh), logical_axis_rules(logical_rules):
     # Extract abstract parameters from the NNX model hierarchy
     _, abstract_param, _ = nnx.split(model, nnx.Param, ...)
 
     # Resolve physical NamedSharding for each parameter under the active axis rules
+    # Keeps the Variable wrappers of abstract_param, so the two states map together leaf for leaf.
     named_sharding_state = sharding_lib.nnx_construct_named_sharding(abstract_param, mesh)
-    abstract_dict = nnx.to_pure_dict(abstract_param)
-    named_sharding_dict = nnx.to_pure_dict(named_sharding_state)
 
     def apply_transform_nnx(path: Tuple[jax.tree_util.KeyEntry, ...], leaf, abs_leaf):
       path_strings = tuple(p.key for p in path if isinstance(p, jax.tree_util.DictKey))
       abs_val = _get_leaf_value(abs_leaf)
       val_shape = getattr(abs_val, "shape", None)
-      dim_num = muon_utils.transform_logic(path_strings, shape=val_shape)
+      dim_num = muon_utils.get_stacked_dimension_numbers(
+          path_strings, val_shape, muon_utils.get_scan_axes(abs_leaf), **transform_kwargs
+      )
       if dim_num is not None:
         sharding = _extract_sharding(leaf)
+        split_chunks = muon_utils.get_split_output_chunks(path_strings, shape=val_shape, config=config)
         return smdn(
             reduction_axis=dim_num.reduction_axis,
             output_axis=dim_num.output_axis,
             sharding=sharding,
+            split_output_chunks=split_chunks,
         )
       return None
 
     # Walk the parameter tree to produce a matching nnx.State of ShardedMuonDimensionNumbers
-    muon_weight_dimension_numbers = jax.tree.map_with_path(apply_transform_nnx, named_sharding_dict, abstract_dict)
-    muon_weight_dimension_numbers = nnx.State(muon_weight_dimension_numbers)
+    muon_weight_dimension_numbers = jax.tree.map_with_path(
+        apply_transform_nnx, named_sharding_state, abstract_param, is_leaf=lambda x: isinstance(x, nnx.Variable)
+    )
 
     if verbose:
       _print_structure_debug(abstract_param, muon_weight_dimension_numbers)

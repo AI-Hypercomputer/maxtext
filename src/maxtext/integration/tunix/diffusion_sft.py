@@ -23,7 +23,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from maxtext.diffusion.block_diffusion import target_alignment
-from tunix.diffusion import types as diffusion_types
+from tunix.experimental.diffusion import types as diffusion_types
 
 
 _REQUIRED_FIELDS = (

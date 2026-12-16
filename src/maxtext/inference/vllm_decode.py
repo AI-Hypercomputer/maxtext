@@ -27,6 +27,9 @@ Example usage:
       decode_sampling_nucleus_p=1.0 \
       decode_sampling_top_k=0.0 \
       use_chat_template=True
+
+Add `use_m3_model=true` to serve the m3 implementation of a supported model
+(`maxtext.m3.models.MODEL_VLLM_SERVING_SUPPORT`, see `src/maxtext/m3/README.md`).
 """
 
 import os
@@ -41,6 +44,7 @@ from maxtext.common.common_types import Config
 from maxtext.configs import pyconfig
 from maxtext.integration.tunix.tunix_adapter import TunixMaxTextAdapter
 import maxtext.integration.vllm.maxtext_vllm_adapter as adapter
+from maxtext.integration.vllm.convert_utils import uses_maxtext_vllm_adapter
 from maxtext.multimodal import utils as mm_utils
 from maxtext.utils import lora_utils
 from maxtext.utils import max_logging
@@ -50,6 +54,7 @@ import transformers
 from tunix.rl.rollout import base_rollout
 from tunix.rl.rollout.vllm_rollout import VllmRollout
 from vllm import LLM
+
 # Force uses_mrope to False to disable 3D multimodal position IDs in text-only runs.
 # TODO(b/520142315): Class-level monkey patching is required here because ModelConfig.uses_mrope
 # is evaluated during the internal initialization of the LLM engine, making instance-level
@@ -109,6 +114,7 @@ def create_vllm_llm(config: Config, **overrides: Any) -> LLM:
       "additional_config": {
           "maxtext_config": {
               "model_name": config.model_name,
+              "use_m3_model": config.use_m3_model,
               "use_multimodal": config.use_multimodal,
               "weight_dtype": config.weight_dtype.name,
               "allow_split_physical_axes": True,
@@ -125,6 +131,14 @@ def create_vllm_llm(config: Config, **overrides: Any) -> LLM:
   }
 
   if config.load_parameters_path:
+    if not uses_maxtext_vllm_adapter(config):
+      # Only MaxTextForCausalLM reads load_parameters_path. vLLM's own model implementation loads the full
+      # Hugging Face checkpoint of `model` through host memory instead (e.g. ~40 GB for gpt-oss-20b in BF16).
+      max_logging.warning(
+          f"load_parameters_path={config.load_parameters_path} is ignored and vLLM will load the Hugging Face "
+          f"checkpoint of {config.tokenizer_path} instead, which can run out of host memory. Set "
+          "vllm_hf_overrides='{architectures: [\"MaxTextForCausalLM\"]}' to decode the MaxText checkpoint."
+      )
     vllm_args["additional_config"]["maxtext_config"]["load_parameters_path"] = config.load_parameters_path
   else:
     vllm_args["load_format"] = "dummy"
@@ -230,17 +244,9 @@ def decode_with_tunix(
     mesh: The JAX mesh for parallelism.
   """
   # Wrap the model for Tunix
-  use_no_op_mappings = False
-  if hasattr(config, "vllm_hf_overrides") and config.vllm_hf_overrides:
-    overrides = config.vllm_hf_overrides
-    if isinstance(overrides, str) and "MaxTextForCausalLM" in overrides:
-      use_no_op_mappings = True
-    elif isinstance(overrides, dict) and "MaxTextForCausalLM" in overrides.get("architectures", []):
-      use_no_op_mappings = True
-
   tunix_model = TunixMaxTextAdapter(
       base_model=model,
-      use_no_op_mappings=use_no_op_mappings,
+      use_no_op_mappings=uses_maxtext_vllm_adapter(config),
   )
 
   # Load the tokenizer
@@ -344,6 +350,9 @@ def main(argv: Sequence[str]) -> None:
   adapter.register(config)
 
   if FLAGS.use_tunix:
+    if config.use_m3_model:
+      # The Tunix rollout syncs weights through the legacy `TunixMaxTextAdapter` parameter layout.
+      raise NotImplementedError("--use_tunix is not supported with use_m3_model=true yet; run without --use_tunix.")
     maxtext_model, mesh = model_creation_utils.from_pretrained(config)
     if config.lora.enable_lora:
       maxtext_model = lora_utils.apply_lora_to_model(maxtext_model, mesh, config)

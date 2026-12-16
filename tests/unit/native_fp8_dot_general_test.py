@@ -25,6 +25,7 @@ Validates two things per tensor family:
      directly.
 """
 
+import types
 import unittest
 import pytest
 
@@ -312,6 +313,9 @@ class NativeFp8DotGeneralPerTensorTest(unittest.TestCase):
         dense_fsdp_use_two_stage_all_gather=False,
         dense_weight_grad_in_kernel_order=False,
         moe_flat_fsdp_weights=False,
+        te_moe_block=False,
+        use_random_routing=False,
+        use_te_grouped_gemm=False,
         debug_sharding=False,
         weight_block_size=128,
         emb_dim=16,
@@ -330,6 +334,8 @@ class NativeFp8DotGeneralPerTensorTest(unittest.TestCase):
         prefuse_moe_weights=False,
         mlp_bias=False,
         decoder_block="qwen3_5",
+        fp8_moe=False,
+        fp8_moe_fake_quant=False,
     )
     serve_quant = quantizations.ServeFp8WeightQuantization()
     self.assertIsNone(get_quant(cfg, "in_proj_ba", serve_quant))
@@ -637,7 +643,9 @@ class MoENativeFp8PerChannelTest(unittest.TestCase):
     )
 
     relerr = float(jnp.max(jnp.abs(out_native - out_baseline)) / (jnp.max(jnp.abs(out_baseline)) + 1e-12))
-    self.assertLess(relerr, 1e-4, f"MoE GMM v2 native vs dequant baseline relerr={relerr:.3e}")
+    # Upstream Tokamax pre-matmul dequant (when K < mxu_column_size, e.g. K=128 on v6e/TPU7x)
+    # casts rhs_scale to lhs.dtype (bf16) before multiplying, giving ~1 bf16 ULP (~5.3e-3) vs f32 dequant.
+    self.assertLess(relerr, 1e-2, f"MoE GMM v2 native vs dequant baseline relerr={relerr:.3e}")
 
 
 class NativeFp8StaticActScaleTest(unittest.TestCase):
@@ -778,6 +786,29 @@ class ServeFp8ActCalibrationModesTest(unittest.TestCase):
     quant = quantizations.ServeFp8WeightQuantization(act_calibration_method="fixed,-224,224")
     with self.assertRaisesRegex(ValueError, "w1_lhs_scale"):
       moe.fused_moe_lhs_scale_kwargs(quant, self._fused_moe_without_lhs_scales)
+
+  @staticmethod
+  def _fused_moe_with_quantize_lhs(hidden_states, quantize_lhs=True):
+    """Stands in for a tpu-inference fused_moe_func with the quantize_lhs option."""
+    del quantize_lhs
+    return hidden_states
+
+  def test_fused_moe_quantize_lhs_false_keeps_unquantized_expert_activations(self):
+    config = types.SimpleNamespace(fused_moe_quantize_lhs=False)
+    # MoE-only weight quantization (moe_quant_dtype 'fp8' / 'fp4') has no quant object; serve_fp8_weight has one.
+    for quant in (None, quantizations.ServeFp8WeightQuantization(act_calibration_method="fixed,-224,224")):
+      self.assertEqual(
+          moe.fused_moe_lhs_scale_kwargs(quant, self._fused_moe_with_quantize_lhs, config), {"quantize_lhs": False}
+      )
+
+  def test_fused_moe_quantize_lhs_default_keeps_kernel_default(self):
+    config = types.SimpleNamespace(fused_moe_quantize_lhs=True)
+    self.assertEqual(moe.fused_moe_lhs_scale_kwargs(None, self._fused_moe_with_quantize_lhs, config), {})
+
+  def test_fused_moe_quantize_lhs_false_with_old_tpu_inference_fails_loudly(self):
+    config = types.SimpleNamespace(fused_moe_quantize_lhs=False)
+    with self.assertRaisesRegex(ValueError, "quantize_lhs"):
+      moe.fused_moe_lhs_scale_kwargs(None, self._fused_moe_without_lhs_scales, config)
 
 
 if __name__ == "__main__":

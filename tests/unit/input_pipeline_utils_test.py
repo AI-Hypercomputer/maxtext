@@ -15,7 +15,9 @@
 """Unit tests for input_pipeline_utils."""
 
 import dataclasses
+import types
 import unittest
+from unittest import mock
 from types import SimpleNamespace
 
 import numpy as np
@@ -549,6 +551,163 @@ class PadOrTrimToMaxLengthMultimodalTest(unittest.TestCase):
     # None pixel_values raises ValueError
     with self.assertRaisesRegex(ValueError, "must have pixel_values"):
       unreg_transform._pad_image_and_mask(mm_utils.PreprocessorOutput(pixel_values=None))  # pylint: disable=protected-access
+
+
+class FixPadTokenIfNeededTest(unittest.TestCase):
+  """Tests for fix_pad_token_if_needed and SFT completion EOS loss masking."""
+
+  def test_remaps_ds4_pad_token_via_get_vocab(self):
+    vocab = {"<｜begin▁of▁sentence｜>": 0, "<｜end▁of▁sentence｜>": 1, "<｜▁pad▁｜>": 2}
+
+    class _DummyTokenizer:
+      """Dummy tokenizer with get_vocab."""
+
+      def __init__(self):
+        self._pad_token = "<｜end▁of▁sentence｜>"
+        self.pad_token_id = 1
+        self.eos_token_id = 1
+
+      @property
+      def pad_token(self):
+        return self._pad_token
+
+      @pad_token.setter
+      def pad_token(self, value):
+        self._pad_token = value
+        self.pad_token_id = vocab[value]
+
+      def get_vocab(self):
+        return vocab
+
+    tok = _DummyTokenizer()
+    self.assertTrue(input_pipeline_utils.fix_pad_token_if_needed(tok))
+    self.assertEqual(tok.pad_token, "<｜▁pad▁｜>")
+    self.assertEqual(tok.pad_token_id, 2)
+    self.assertEqual(tok.eos_token_id, 1)
+
+  def test_remaps_ds4_pad_token_via_convert_tokens_to_ids(self):
+    vocab = {"<｜begin▁of▁sentence｜>": 0, "<｜end▁of▁sentence｜>": 1, "<｜▁pad▁｜>": 2}
+
+    class _DummyTokenizerNoGetVocab:
+      """Dummy tokenizer with convert_tokens_to_ids only."""
+
+      def __init__(self):
+        self._pad_token = "<｜end▁of▁sentence｜>"
+        self.pad_token_id = 1
+        self.eos_token_id = 1
+
+      @property
+      def pad_token(self):
+        return self._pad_token
+
+      @pad_token.setter
+      def pad_token(self, value):
+        self._pad_token = value
+        self.pad_token_id = vocab[value]
+
+      def convert_tokens_to_ids(self, token):
+        return vocab.get(token)
+
+    tok = _DummyTokenizerNoGetVocab()
+    self.assertTrue(input_pipeline_utils.fix_pad_token_if_needed(tok))
+    self.assertEqual(tok.pad_token, "<｜▁pad▁｜>")
+    self.assertEqual(tok.pad_token_id, 2)
+
+  def test_tokenizer_without_ds4_pad_token_is_unchanged(self):
+    tok_pad_equals_eos = types.SimpleNamespace(
+        pad_token="<eos>",
+        pad_token_id=1,
+        eos_token="<eos>",
+        eos_token_id=1,
+        get_vocab=lambda: {"<bos>": 0, "<eos>": 1, "hello": 2},
+    )
+    self.assertFalse(input_pipeline_utils.fix_pad_token_if_needed(tok_pad_equals_eos))
+    self.assertEqual(tok_pad_equals_eos.pad_token, "<eos>")
+    self.assertEqual(tok_pad_equals_eos.pad_token_id, 1)
+
+    tok_standard = types.SimpleNamespace(
+        pad_token="<pad>",
+        pad_token_id=0,
+        eos_token="<eos>",
+        eos_token_id=1,
+        get_vocab=lambda: {"<pad>": 0, "<eos>": 1, "<｜▁pad▁｜>": 2},
+    )
+    self.assertFalse(input_pipeline_utils.fix_pad_token_if_needed(tok_standard))
+    self.assertEqual(tok_standard.pad_token, "<pad>")
+    self.assertEqual(tok_standard.pad_token_id, 0)
+
+    tok_unk_fallback = types.SimpleNamespace(
+        pad_token="<eos>",
+        pad_token_id=1,
+        eos_token="<eos>",
+        eos_token_id=1,
+        unk_token_id=0,
+        convert_tokens_to_ids=lambda _tok: 0,
+    )
+    self.assertFalse(input_pipeline_utils.fix_pad_token_if_needed(tok_unk_fallback))
+    self.assertEqual(tok_unk_fallback.pad_token, "<eos>")
+    self.assertEqual(tok_unk_fallback.pad_token_id, 1)
+
+  def test_completion_eos_is_weighted_only_when_pad_differs_from_eos(self):
+    # Prompt [BOS=0, 10, 11], completion [20, 21, EOS=1].
+    example = {"text": [[0, 10, 11], [20, 21, 1]], "is_prompt": [True, False]}
+    weighted_eos = {}
+    for pad_id in (1, 2):
+      masked = input_pipeline_utils.SFTPromptMasking(
+          text_column_name="text", completion_only=True, max_target_length=8, unk_id=pad_id
+      ).map(dict(example))
+      masked["targets_segmentation"] = np.ones_like(masked["targets"])
+      shifted = input_pipeline_utils.ShiftData(ignored_ids=[pad_id, 0], axis=0).map(masked)
+      weighted_eos[pad_id] = int(((shifted["targets"] == 1) & (shifted["targets_segmentation"] != 0)).sum())
+    # pad_id == eos_id drops the completion EOS from the loss; the remapped pad id keeps it.
+    self.assertEqual(weighted_eos, {1: 0, 2: 1})
+
+
+class GetDataloadingShardTest(unittest.TestCase):
+  """Tests for input_pipeline_utils.get_dataloading_shard."""
+
+  def _shard(self, process_index, process_indices, replicas=1, replica=0, **kwargs):
+    config = SimpleNamespace(num_data_replicas_per_process=replicas, data_replica_index=replica)
+    with mock.patch.object(input_pipeline_utils.jax, "process_index", return_value=process_index):
+      return input_pipeline_utils.get_dataloading_shard(config, process_indices, **kwargs)
+
+  def test_one_replica_matches_host_position(self):
+    self.assertEqual(self._shard(5, [1, 3, 5, 7]), (2, 4))
+
+  def test_replicas_split_the_host_shard(self):
+    shards = {self._shard(p, [0, 1], replicas=2, replica=r) for p in (0, 1) for r in (0, 1)}
+    self.assertEqual(shards, {(0, 4), (1, 4), (2, 4), (3, 4)})
+
+  def test_multiple_shards_per_host(self):
+    self.assertEqual(self._shard(1, [0, 1], replicas=2, replica=1, shard_offset=1, shards_per_host=3), (7, 12))
+
+  def test_config_without_replica_fields_loads_one_replica(self):
+    with mock.patch.object(input_pipeline_utils.jax, "process_index", return_value=3):
+      self.assertEqual(input_pipeline_utils.get_dataloading_shard(SimpleNamespace(), [1, 3]), (1, 2))
+
+  def test_rejects_replica_index_out_of_range(self):
+    for replicas, replica in ((2, 2), (2, -1), (0, 0)):
+      with self.subTest(replicas=replicas, replica=replica), self.assertRaisesRegex(ValueError, "data_replica_index"):
+        self._shard(0, [0], replicas=replicas, replica=replica)
+
+  def test_all_replicas_batch_size(self):
+    config = SimpleNamespace(num_data_replicas_per_process=4, data_replica_index=1)
+    self.assertEqual(input_pipeline_utils.get_all_replicas_batch_size(config, 6), 24)
+    self.assertEqual(input_pipeline_utils.get_all_replicas_batch_size(SimpleNamespace(), 6), 6)
+
+  def test_loading_host_shard_is_the_data_shard_without_the_replica_split(self):
+    with mock.patch.object(input_pipeline_utils.jax, "process_index", return_value=5):
+      self.assertEqual(input_pipeline_utils.get_loading_host_shard([1, 3, 5, 7]), (2, 4))
+      self.assertEqual(input_pipeline_utils.get_loading_host_shard([5], shard_offset=2, shards_per_host=3), (2, 3))
+    for replicas in (1, 2):
+      for replica in range(replicas):
+        with self.subTest(replicas=replicas, replica=replica):
+          with mock.patch.object(input_pipeline_utils.jax, "process_index", return_value=3):
+            host_shard, host_count = input_pipeline_utils.get_loading_host_shard([1, 3], 1, 2)
+          self.assertEqual(
+              self._shard(3, [1, 3], replicas=replicas, replica=replica, shard_offset=1, shards_per_host=2),
+              (host_shard * replicas + replica, host_count * replicas),
+          )
 
 
 if __name__ == "__main__":

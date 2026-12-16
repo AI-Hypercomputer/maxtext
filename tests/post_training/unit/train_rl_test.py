@@ -31,8 +31,10 @@ import pytest
 from types import SimpleNamespace
 import jax
 
+from maxtext.configs import pyconfig
 from maxtext.trainers.post_train.rl import train_rl
 from maxtext.trainers.post_train.rl import utils_rl
+from tests.utils.test_helpers import get_test_config_path
 
 pytestmark = [pytest.mark.post_training]
 from maxtext.configs import types
@@ -74,28 +76,121 @@ class TrainRLTest(unittest.TestCase):
     """Packing is off and the vLLM page size is backend-chosen unless set."""
     config = types.RLConfig(model_name="gemma4-26b")
 
-    self.assertEqual(config.max_seq_token_per_tpu, 0)
+    self.assertEqual(config.max_seq_tokens_per_device, 0)
     self.assertIsNone(config.vllm_block_size)
 
-    config = types.RLConfig(model_name="gemma4-26b", max_seq_token_per_tpu=12288, vllm_block_size=128)
-    self.assertEqual(config.max_seq_token_per_tpu, 12288)
+    config = types.RLConfig(model_name="gemma4-26b", max_seq_tokens_per_device=12288, vllm_block_size=128)
+    self.assertEqual(config.max_seq_tokens_per_device, 12288)
     self.assertEqual(config.vllm_block_size, 128)
 
-  def test_rl_config_num_slices_colocated_multislice_and_disaggregated(self):
-    """Colocated RL auto-detects multi-slice topology; disaggregated preserves explicit num_slices."""
-    mock_2slice_devices = _get_mock_devices(devices_per_slice=8, num_slices=2)
-    with mock.patch.object(jax, "devices", return_value=mock_2slice_devices):
-      coloc_auto = types.RLConfig(model_name="gemma4-26b")
-      self.assertEqual(coloc_auto.num_slices, 2)
+  def test_rl_config_deprecated_max_seq_token_per_tpu_alias(self):
+    """Deprecated `max_seq_token_per_tpu` maps to `max_seq_tokens_per_device` with one warning."""
+    with mock.patch.object(types.max_logging, "warning") as mock_warn:
+      config = types.RLConfig(model_name="gemma4-26b", max_seq_token_per_tpu=12288, vllm_block_size=128)
+    self.assertEqual(config.max_seq_tokens_per_device, 12288)
+    self.assertEqual(config.dataset.max_seq_tokens_per_device, 12288)
+    self.assertNotIn("max_seq_token_per_tpu", config.model_dump())
+    mock_warn.assert_called_once()
+    self.assertIn("max_seq_token_per_tpu", mock_warn.call_args.args[0])
+    self.assertIn("max_seq_tokens_per_device", mock_warn.call_args.args[0])
 
-      coloc_explicit = types.RLConfig(model_name="gemma4-26b", num_slices=4)
-      self.assertEqual(coloc_explicit.num_slices, 4)
+    # Loading via pyconfig.initialize with rl.yml (which sets max_seq_tokens_per_device=0).
+    with mock.patch.object(types.max_logging, "warning") as mock_warn:
+      hp = pyconfig.initialize(
+          [
+              "",
+              get_test_config_path("post_train/rl.yml"),
+              "model_name=gemma4-26b",
+              "override_model_config=True",
+              "max_seq_token_per_tpu=12288",
+              "vllm_block_size=128",
+          ],
+          config_class=types.RLConfig,
+      )
+    self.assertEqual(hp.max_seq_tokens_per_device, 12288)
+    self.assertNotIn("max_seq_token_per_tpu", hp.get_keys())
+    alias_warnings = [c.args[0] for c in mock_warn.call_args_list if "max_seq_token_per_tpu" in c.args[0]]
+    self.assertEqual(len(alias_warnings), 1)
+    self.assertIn("max_seq_tokens_per_device", alias_warnings[0])
 
-      disagg_parent = types.RLConfig(model_name="gemma4-26b", num_trainer_slices=1, num_samplers_slices=1)
-      self.assertEqual(disagg_parent.num_slices, -1)
+    # Loading a pre-CL YAML that sets `max_seq_token_per_tpu: 0` with CLI `max_seq_tokens_per_device=12288`
+    # treats the deprecated 0 as unset (emits one warning and preserves 12288 without raising a conflict).
+    with tempfile.TemporaryDirectory() as tmpdir:
+      with open(get_test_config_path("post_train/rl.yml"), encoding="utf-8") as src:
+        rl_yml_text = src.read()
+      self.assertIn("max_seq_tokens_per_device: 0", rl_yml_text)
+      legacy_yml_path = os.path.join(tmpdir, "legacy_rl.yml")
+      with open(legacy_yml_path, "w", encoding="utf-8") as dst:
+        dst.write(rl_yml_text.replace("max_seq_tokens_per_device: 0", "max_seq_token_per_tpu: 0", 1))
+      with mock.patch.object(types.max_logging, "warning") as mock_warn:
+        legacy_hp = pyconfig.initialize(
+            [
+                "",
+                legacy_yml_path,
+                "model_name=gemma4-26b",
+                "override_model_config=True",
+                "max_seq_tokens_per_device=12288",
+            ],
+            config_class=types.RLConfig,
+        )
+    self.assertEqual(legacy_hp.max_seq_tokens_per_device, 12288)
+    self.assertNotIn("max_seq_token_per_tpu", legacy_hp.get_keys())
+    legacy_warnings = [c.args[0] for c in mock_warn.call_args_list if "max_seq_token_per_tpu" in c.args[0]]
+    self.assertEqual(len(legacy_warnings), 1)
+    self.assertIn("max_seq_tokens_per_device", legacy_warnings[0])
 
-      disagg_sub = types.RLConfig(model_name="gemma4-26b", num_trainer_slices=2, num_samplers_slices=2, num_slices=2)
-      self.assertEqual(disagg_sub.num_slices, 2)
+    # Direct RLConfig with non-zero new key and deprecated alias=0 resolves to new key with one warning.
+    with mock.patch.object(types.max_logging, "warning") as mock_warn:
+      zero_alias_cfg = types.RLConfig(
+          model_name="gemma4-26b",
+          max_seq_tokens_per_device=8192,
+          max_seq_token_per_tpu=0,
+      )
+    self.assertEqual(zero_alias_cfg.max_seq_tokens_per_device, 8192)
+    self.assertEqual(zero_alias_cfg.dataset.max_seq_tokens_per_device, 8192)
+    mock_warn.assert_called_once()
+
+    # Nested dataset dict also resolves the alias once.
+    with mock.patch.object(types.max_logging, "warning") as mock_warn:
+      nested_cfg = types.RLConfig(model_name="gemma4-26b", dataset={"max_seq_token_per_tpu": 12288})
+    self.assertEqual(nested_cfg.dataset.max_seq_tokens_per_device, 12288)
+    mock_warn.assert_called_once()
+
+    # Matching values are accepted with a warning; conflicting non-zero values raise ValueError with repr values.
+    with mock.patch.object(types.max_logging, "warning") as mock_warn:
+      same_cfg = types.RLConfig(
+          model_name="gemma4-26b",
+          max_seq_tokens_per_device=12288,
+          max_seq_token_per_tpu=12288,
+      )
+    self.assertEqual(same_cfg.max_seq_tokens_per_device, 12288)
+    mock_warn.assert_called_once()
+
+    with self.assertRaisesRegex(ValueError, r"Conflicting values.*\(8192\).*\(12288\)"):
+      types.RLConfig(
+          model_name="gemma4-26b",
+          max_seq_tokens_per_device=8192,
+          max_seq_token_per_tpu=12288,
+          vllm_block_size=128,
+      )
+    with self.assertRaisesRegex(ValueError, r"Conflicting values.*\(12288\).*\('12288'\)"):
+      types.RLConfig(
+          model_name="gemma4-26b",
+          max_seq_tokens_per_device=12288,
+          max_seq_token_per_tpu="12288",
+      )
+    with self.assertRaisesRegex(ValueError, r"Conflicting values.*\(8192\).*\(-1\)"):
+      types.RLConfig(
+          model_name="gemma4-26b",
+          max_seq_tokens_per_device=8192,
+          max_seq_token_per_tpu=-1,
+      )
+
+    # Existing validation and bounds still fire when set via the deprecated alias.
+    with self.assertRaisesRegex(ValueError, "max_seq_tokens_per_device"):
+      types.RLConfig(model_name="gemma4-26b", max_target_length=4096, max_seq_token_per_tpu=2048)
+    with self.assertRaisesRegex(ValueError, "max_seq_tokens_per_device"):
+      types.RLConfig(model_name="gemma4-26b", max_seq_token_per_tpu=-1)
 
   def test_rl_config_tunix_knob_defaults(self):
     """The forwarded tunix knobs default to tunix's own defaults."""
@@ -235,7 +330,7 @@ class TrainRLTest(unittest.TestCase):
     """
     # pylint: disable=protected-access,import-outside-toplevel
     try:
-      from tunix.rl import reward_manager
+      from tunix.rl.algo import reward_manager
       from tunix.rl.grpo.grpo_learner import GrpoConfig
     except ImportError:
       self.skipTest("tunix reward_manager is not available")
@@ -265,7 +360,7 @@ class TrainRLTest(unittest.TestCase):
     """
     # pylint: disable=protected-access,import-outside-toplevel
     try:
-      from tunix.rl import reward_manager
+      from tunix.rl.algo import reward_manager
       from tunix.rl.grpo.grpo_learner import GrpoConfig
     except ImportError:
       self.skipTest("tunix reward_manager is not available")
@@ -419,13 +514,70 @@ class TrainRLTest(unittest.TestCase):
     # what it accepts, so it must pass everything through.
     self.assertEqual(train_rl._kwargs_supported_by(type, unknown=3), {"unknown": 3})
 
+  def test_build_rl_profiler_config_returns_none_when_not_xplane(self):
+    """build_rl_profiler_config returns None unless profiler='xplane'."""
+    config = types.RLConfig(model_name="qwen3-0.6b")
+    self.assertIsNone(train_rl.build_rl_profiler_config(config))
+
+  def _profile_config_kwargs_from_build_rl_profiler_config(self, profile_config_fields, **config_overrides):
+    """Runs build_rl_profiler_config with a signature-enforcing RLProfileConfig fake."""
+    received = {}
+
+    class FakeRLProfileConfig:
+
+      def __init__(self, **fields):
+        unknown = sorted(set(fields) - set(profile_config_fields))
+        if unknown:
+          raise TypeError(f"unexpected keyword arguments {unknown}")
+        received.update(fields)
+
+    FakeRLProfileConfig.__signature__ = inspect.Signature(
+        [inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=None) for name in sorted(profile_config_fields)]
+    )
+    trainer_config = types.RLConfig(
+        model_name="qwen3-0.6b",
+        profiler="xplane",
+        base_output_directory="/tmp/tb",
+        run_name="run1",
+        **config_overrides,
+    )
+    with mock.patch.object(train_rl.rl_cluster_lib, "RLProfileConfig", FakeRLProfileConfig):
+      prof_cfg = train_rl.build_rl_profiler_config(trainer_config)
+    self.assertIsInstance(prof_cfg, FakeRLProfileConfig)
+    return received
+
+  def test_build_rl_profiler_config_forwards_enable_continuous_profiling(self):
+    """enable_continuous_profiling on RLConfig reaches RLProfileConfig when supported."""
+    field = "enable_continuous_profiling"
+    declared = set(inspect.signature(train_rl.rl_cluster_lib.RLProfileConfig).parameters) | {field}
+    expected_tb_dir = "/tmp/tb/run1/tensorboard/"
+
+    for overrides, expected in (({}, False), ({"enable_continuous_profiling": True}, True)):
+      with self.subTest(overrides=overrides):
+        received = self._profile_config_kwargs_from_build_rl_profiler_config(declared, **overrides)
+        self.assertIs(received[field], expected)
+        self.assertNotIn("mldiagnostics_dir", received)
+        self.assertEqual(received["output_dir"], expected_tb_dir)
+
+  def test_build_rl_profiler_config_drops_enable_continuous_profiling_for_older_tunix(self):
+    """An older tunix RLProfileConfig must not receive (and choke on) the unknown kwarg."""
+    field = "enable_continuous_profiling"
+    declared = set(inspect.signature(train_rl.rl_cluster_lib.RLProfileConfig).parameters) - {field}
+    expected_tb_dir = "/tmp/tb/run1/tensorboard/"
+
+    for value in (False, True):
+      with self.subTest(enable_continuous_profiling=value):
+        received = self._profile_config_kwargs_from_build_rl_profiler_config(declared, enable_continuous_profiling=value)
+        self.assertNotIn(field, received)
+        self.assertEqual(received["output_dir"], expected_tb_dir)
+
   def test_rl_config_packing_budget_must_fit_a_maximal_sequence(self):
     """A packed row must hold prompt cap + generation cap (= max_target_length)."""
-    with self.assertRaisesRegex(ValueError, "max_seq_token_per_tpu"):
-      types.RLConfig(model_name="gemma4-26b", max_target_length=4096, max_seq_token_per_tpu=2048)
+    with self.assertRaisesRegex(ValueError, "max_seq_tokens_per_device"):
+      types.RLConfig(model_name="gemma4-26b", max_target_length=4096, max_seq_tokens_per_device=2048)
 
-    config = types.RLConfig(model_name="gemma4-26b", max_target_length=4096, max_seq_token_per_tpu=4096)
-    self.assertEqual(config.max_seq_token_per_tpu, 4096)
+    config = types.RLConfig(model_name="gemma4-26b", max_target_length=4096, max_seq_tokens_per_device=4096)
+    self.assertEqual(config.max_seq_tokens_per_device, 4096)
 
   @pytest.mark.cpu_only
   def test_rollout_prefix_caching_respects_config_for_attention_model(self):
@@ -1086,6 +1238,7 @@ class RLGoodputTest(unittest.TestCase):
         checkpoint_dir="/tmp/rl_ckpt",
         tensorboard_dir="/tmp/rl_tb",
         profiler="",
+        managed_mldiagnostics=False,
         steps=1,
         batch_size=1,
         num_batches=1,
@@ -1100,7 +1253,7 @@ class RLGoodputTest(unittest.TestCase):
         enable_single_controller=False,
         reward_functions_path="",
         reward_functions="",
-        rl=SimpleNamespace(use_agentic_rollout=False),
+        rl=SimpleNamespace(use_agentic_rollout=False, profiler_max_num_hosts=1),
     )
     sampler_config = SimpleNamespace(debug=SimpleNamespace(rl=False))
 
@@ -1161,66 +1314,55 @@ class RLGoodputTest(unittest.TestCase):
     mock_recorder = self._run_rl_train_with_goodput(enable_goodput_recording=False)
     self.assertEqual(len(mock_recorder.method_calls), 0)
 
-  @pytest.mark.cpu_only
-  def test_olmo35_rl_hf_stub_configs_valid(self):
-    """Verify checked-in OLMo 3.5 vLLM HF stub configs match expected geometries."""
-    import json
-    from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
+  def test_rl_config_rejects_load_balanced_cp(self):
+    with self.assertRaisesRegex(ValueError, "context_parallel_load_balance=False"):
+      types.RLConfig(
+          model_name="gemma4-26b",
+          ici_context_parallelism=2,
+          context_parallel_load_balance=True,
+      )
 
-    base_dir = os.path.join(MAXTEXT_CONFIGS_DIR, "post_train", "olmo35_rl")
-    expected = {
-        "hf_config_tiny_e256": (1024, 16, 2048, 256, 8),
-        "hf_config_tiny_e512": (1024, 16, 1024, 512, 16),
-        "hf_config_small_16l": (1536, 16, 3072, 256, 8),
-        "hf_config_small_40l": (1536, 40, 3072, 256, 8),
-    }
-    for subdir, (hidden, layers, moe_ff, n_exp, k_exp) in expected.items():
-      cfg_path = os.path.join(base_dir, subdir, "config.json")
-      with open(cfg_path, encoding="utf-8") as f:
-        cfg = json.load(f)
-      self.assertEqual(cfg["architectures"], ["MaxTextForCausalLM"])
-      self.assertEqual(cfg["hidden_size"], hidden)
-      self.assertEqual(cfg["num_hidden_layers"], layers)
-      self.assertEqual(cfg["moe_intermediate_size"], moe_ff)
-      self.assertEqual(cfg["num_experts"], n_exp)
-      self.assertEqual(cfg["num_experts_per_tok"], k_exp)
-      self.assertEqual(cfg["vocab_size"], 100352)
-
-  @pytest.mark.cpu_only
-  def test_olmo35_base_gsm8k_processor_formats_two_shot_prompt(self):
-    """Verify base-checkpoint 2-shot GSM8K processor and template format prompts cleanly."""
-    import importlib.util
-    import json
-    from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
-
-    base_dir = os.path.join(MAXTEXT_CONFIGS_DIR, "post_train", "olmo35_rl")
-    proc_path = os.path.join(base_dir, "olmo35_base_gsm8k_processor.py")
-    tmpl_path = os.path.join(base_dir, "olmo35_gsm8k_2shot.json")
-
-    spec = importlib.util.spec_from_file_location("olmo35_base_gsm8k_processor", proc_path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    with open(tmpl_path, encoding="utf-8") as f:
-      tmpl = json.load(f)
-
-    tmvp_cfg = SimpleNamespace(
-        reasoning_start_token="<reasoning>",
-        reasoning_end_token="</reasoning>",
-        solution_start_token="<answer>",
-        solution_end_token="</answer>",
+    cfg = types.RLConfig(
+        model_name="gemma4-26b",
+        ici_context_parallelism=2,
+        context_parallel_load_balance=False,
     )
-    out = mod.process_data(
-        "openai/gsm8k",
-        None,
-        tmpl,
-        tmvp_cfg,
-        {"question": "What is 6 * 7?", "answer": "Six times seven is 42.\n#### 42"},
+    self.assertFalse(cfg.context_parallel_load_balance)
+    self.assertEqual(cfg.ici_context_parallelism, 2)
+
+  def test_rl_train_rejects_resolved_cp_mesh_when_load_balance_enabled(self):
+    trainer_config = SimpleNamespace(
+        managed_mldiagnostics=False,
+        enable_goodput_recording=False,
+        monitor_goodput=False,
+        tokenizer_path="tok",
+        hf_access_token="",
+        context_parallel_load_balance=True,
+        ici_context_parallelism=-1,
+        dcn_context_parallelism=1,
+        context_sharding="context",
+        rl=SimpleNamespace(use_agentic_rollout=False, profiler_max_num_hosts=1),
     )
-    self.assertIn("Problem: What is 6 * 7?\nSolution:\n", out["prompts"])
-    self.assertIn("<reasoning>", out["prompts"])
-    self.assertIn("<answer>72</answer>", out["prompts"])
-    # utils_rl.process_answer returns [answer, answer] for non-MCQ questions.
-    self.assertEqual(json.loads(out["answer"]), ["42", "42"])
+    sampler_config = SimpleNamespace(debug=SimpleNamespace(rl=False))
+
+    with (
+        mock.patch.object(
+            train_rl.model_creation_utils,
+            "setup_configs_and_devices",
+            return_value=(trainer_config, sampler_config, [mock.MagicMock()], [mock.MagicMock()]),
+        ),
+        mock.patch.object(
+            train_rl.maxtext_utils,
+            "get_mesh_from_config",
+            return_value=SimpleNamespace(shape={"context": 2}),
+        ),
+        mock.patch.object(train_rl.AutoTokenizer, "from_pretrained") as mock_tokenizer,
+        mock.patch.object(train_rl.model_creation_utils, "create_models_and_meshes") as mock_create_models,
+    ):
+      with self.assertRaisesRegex(ValueError, "context_parallel_load_balance=False"):
+        train_rl.rl_train(["dummy"], {})
+      mock_tokenizer.assert_not_called()
+      mock_create_models.assert_not_called()
 
 
 if __name__ == "__main__":

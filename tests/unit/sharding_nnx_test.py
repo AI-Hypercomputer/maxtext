@@ -31,6 +31,7 @@ import optax
 @dataclass
 class _Cfg:
   shard_optimizer_over_data: bool = False
+  optimizer_memory_host_offload: bool = False
 
 
 class _LinearNNX(nnx.Module):

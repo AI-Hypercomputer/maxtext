@@ -15,7 +15,6 @@
 """Operations used by Grain"""
 
 import dataclasses
-import os
 import re
 import warnings
 from threading import current_thread
@@ -26,17 +25,18 @@ if TYPE_CHECKING:
   import tensorflow as tf
 
 import grain.python as grain
+import jax
 import numpy as np
 from grain._src.python.dataset.sources.tfrecord_dataset import _TFRecordReader, _TFRecordDatasetIterator  # pylint: disable=protected-access
 from grain.experimental import TFRecordIterDataset
 from maxtext.diffusion.block_diffusion import corruption as block_diffusion_corruption
 from maxtext.input_pipeline.protos import example_pb2
+from maxtext.input_pipeline import encoding_dsv4
 from maxtext.input_pipeline import tokenizer
 from maxtext.multimodal import processor as mm_processor
 from maxtext.multimodal import utils as mm_utils
 from maxtext.utils import gcs_utils
 from maxtext.utils import max_logging
-from transformers.utils import chat_template_utils
 
 Features = dict[str, Any]
 INPUT_TOKENS_KEY = "input_ids"
@@ -48,9 +48,11 @@ def normalize_features(x, column_name):
   return {"inputs": x[column_name], "targets": x[column_name]}
 
 
-def get_tokenizer(tokenizer_path, tokenizer_type, add_bos, add_eos, hf_access_token=None):
+def get_tokenizer(tokenizer_path, tokenizer_type, add_bos, add_eos, hf_access_token=None, trust_remote_code=False):
   # Load tokenizer
-  tokenizer_model = tokenizer.build_tokenizer(tokenizer_path, tokenizer_type, add_bos, add_eos, hf_access_token)
+  tokenizer_model = tokenizer.build_tokenizer(
+      tokenizer_path, tokenizer_type, add_bos, add_eos, hf_access_token, trust_remote_code=trust_remote_code
+  )
   return tokenizer_model
 
 
@@ -112,6 +114,7 @@ def reformat_prompt(
     image_placeholder,
     model_name,
     video_placeholder="<|video|>",
+    audio_placeholder="<|audio|>",
 ):
   """reformat prompt for multimodal SFT"""
   media = example.get("images")
@@ -128,6 +131,8 @@ def reformat_prompt(
       num_images=0 if contains_video else len(media),
       video_placeholder=video_placeholder,
       num_videos=len(media) if contains_video else 0,
+      audio_placeholder=audio_placeholder,
+      num_audios=int(example.get("audios") is not None),
   )
   return example
 
@@ -176,11 +181,33 @@ def pre_process_image_sft(example, image_column, config):
   return example
 
 
-def prepare_text_for_image_fusion(example, column_name, config):
-  """prepare text for image fusion for multimodal SFT"""
+def prepend_bos(example, column_name, bos_id):
+  """Prepends `bos_id` to the token ids in `example[column_name]` unless they already start with it.
+
+  Multimodal SFT tokenizes without BOS because `reformat_prompt` writes the chat format, so prompts whose format
+  leaves BOS to the token ids (see `mm_processor.reformatted_prompt_needs_bos`) get it here.
+  """
+  tokens = example[column_name]
+  if len(tokens) == 0 or tokens[0] != bos_id:
+    if isinstance(tokens, np.ndarray):
+      tokens = np.concatenate([np.asarray([bos_id], dtype=tokens.dtype), tokens])
+    else:
+      tokens = [bos_id, *tokens]
+  example[column_name] = tokens
+  return example
+
+
+def prepare_text_for_image_fusion(example, column_name, config, media_column="images"):
+  """prepare text for image (or audio, `media_column="audios"`) fusion for multimodal SFT"""
   example[column_name] = mm_processor.prepare_text_for_image_fusion(
-      tokens=example[column_name], config=config, processor_output=example["images"]
+      tokens=example[column_name], config=config, processor_output=example[media_column]
   )
+  return example
+
+
+def pre_process_audio_sft(example, config):
+  """Featurizes the "audios" clip into a static-shape `PreprocessorOutput` for audio SFT."""
+  example["audios"] = mm_processor.preprocess_audio_for_training(example["audios"], config)
   return example
 
 
@@ -254,345 +281,176 @@ def extract_token_ids(tokens):
     raise ValueError(f"Can't extract token_ids from type {type(tokens)}")
 
 
-_EMPTY_THINK_PREFIX = re.compile(r"^(?:<think>\s*</think>|<\|channel>thought\s*<channel\|>)\s*$")
+_DEEPSEEK_PAD_TOKEN = "<｜▁pad▁｜>"
 
 
-def _lcp_len(a, b):
-  """Length of the longest common prefix of two sequences."""
-  n = 0
-  for x, y in zip(a, b):
-    if x == y:
-      n += 1
-    else:
-      break
-  return n
+def fix_pad_token_if_needed(tokenizer_model) -> bool:
+  """Remaps pad_token to `<｜▁pad▁｜>` when the tokenizer shares one id for pad and EOS.
 
+  DeepSeek-V3, V3.2 and V4 tokenizers set pad_token == eos_token (id 1) while reserving
+  `<｜▁pad▁｜>` (id 2). SFT masks prompt targets with pad_id and drops targets equal to pad_id
+  from the loss, so a shared id also drops every completion EOS.
 
-def _assistant_span_is_clean(messages, message_idx, rendered, span_text):
-  """Whether a derived assistant span lines up with its message: it covers the content, does not
-  include the assistant role header or earlier messages, and does not run into later messages.
-  Reasoning traces (e.g. Gemma 4 `reasoning`, Qwen 3 `reasoning_content`, or empty `<think>` tags)
-  preceding `content` are allowed. Turns whose content the template rewrites are not checked.
-  Mirrors open-instruct's _verify_assistant_spans_cover_content."""
-  msg = messages[message_idx]
-  content = msg.get("content")
-  if not isinstance(content, str) or not content or content not in rendered:
-    return True
-  if content not in span_text:
+  Args:
+    tokenizer_model: A Hugging Face tokenizer; modified in place.
+
+  Returns:
+    True if pad_token was remapped.
+  """
+  pad_id = getattr(tokenizer_model, "pad_token_id", None)
+  eos_id = getattr(tokenizer_model, "eos_token_id", None)
+  if pad_id is None or pad_id != eos_id:
     return False
-  content_pos = span_text.rindex(content)
-  lead = span_text[:content_pos].lstrip()
-  if lead:
-    reasoning = msg.get("reasoning") or msg.get("reasoning_content")
-    if isinstance(reasoning, str) and reasoning and reasoning in lead:
-      if not (lead.startswith(reasoning) or lead.startswith("<think>")):
-        return False
-    elif not _EMPTY_THINK_PREFIX.match(lead):
-      return False
-  tail = span_text[content_pos + len(content) :]
-  return not any(
-      isinstance(m.get("content"), str) and m["content"].strip() and m["content"] in tail
-      for m in messages[message_idx + 1 :]
-  )
-
-
-def _char_offset_to_token_end(tokenizer_model, rendered, full_tokens, char_pos):
-  """Maps a character end-offset in `rendered` to the corresponding token end-index in `full_tokens`."""
-  if char_pos <= 0:
-    return 0
-  if char_pos >= len(rendered):
-    return len(full_tokens)
   try:
-    enc = tokenizer_model(rendered, add_special_tokens=False, return_offsets_mapping=True)
-    if enc["input_ids"] == full_tokens:
-      end_idx = 0
-      for i, (tok_start, tok_end) in enumerate(enc["offset_mapping"]):
-        if tok_end <= char_pos:
-          end_idx = i + 1
-        elif tok_start < char_pos:
-          if rendered[tok_start:char_pos].strip():
-            end_idx = i + 1
-          break
-        else:
-          break
-      return end_idx
-  except (TypeError, NotImplementedError, ValueError):
-    pass
-  prefix_tokens = extract_token_ids(tokenizer_model(rendered[:char_pos], add_special_tokens=False))
-  return _lcp_len(full_tokens, prefix_tokens)
-
-
-def _find_turn_end_char(tokenizer_model, conversation, idx, rendered):
-  """Finds the character end-offset of assistant message `idx` inside `rendered`."""
-  if idx == len(conversation) - 1:
-    return len(rendered)
-
-  def render(msgs):
-    return tokenizer_model.apply_chat_template(msgs, add_generation_prompt=False, tokenize=False)
-
-  r_thru = render(conversation[: idx + 1])
-  if rendered.startswith(r_thru):
-    return len(r_thru)
-
-  asst_content = conversation[idx].get("content")
-  next_content = conversation[idx + 1].get("content")
-  if (asst_content is not None and not isinstance(asst_content, str)) or (
-      next_content is not None and not isinstance(next_content, str)
-  ):
-    lcp_thru = _lcp_len(rendered, r_thru)
-    return lcp_thru if lcp_thru > 0 else len(r_thru)
-
-  marker = " __MAXTEXT_SPAN_PROBE_9f3a__ "
-  while marker in rendered:
-    marker += "x"
-
-  asst_probed = {**conversation[idx], "content": (asst_content or "") + marker}
-  c_asst = list(conversation)
-  c_asst[idx] = asst_probed
-  after_asst = _lcp_len(rendered, render(c_asst))
-
-  c_next = list(conversation)
-  c_next[idx + 1] = {**conversation[idx + 1], "content": marker + (next_content or "")}
-  before_next = _lcp_len(rendered, render(c_next))
-
-  if before_next < after_asst:
-    return after_asst
-  gap = rendered[after_asst:before_next]
-  if not gap:
-    return after_asst
-
-  # Candidate 1: turn closer from conversation[:idx + 1] (handles Qwen 3, Gemma 4, Llama 2, tool_calls).
-  c_short = list(conversation[:idx]) + [asst_probed]
-  short_closer = r_thru[_lcp_len(r_thru, render(c_short)) :]
-  if short_closer and gap.startswith(short_closer):
-    return after_asst + len(short_closer)
-
-  # Candidate 2: non-last closer from message idx - 1 (handles templates like OLMo-3 whose last message
-  # closes with `<|endoftext|>` instead of `<|im_end|>\n`).
-  if idx > 0:
-    prev_content = conversation[idx - 1].get("content")
-    if prev_content is None or isinstance(prev_content, str):
-      r_prev = render(conversation[:idx])
-      prev_end = _lcp_len(rendered, r_prev)
-      c_prev = list(conversation)
-      c_prev[idx - 1] = {**conversation[idx - 1], "content": (prev_content or "") + marker}
-      after_prev = _lcp_len(rendered, render(c_prev))
-      non_last_closer = rendered[after_prev:prev_end]
-      if non_last_closer and gap.startswith(non_last_closer):
-        return after_asst + len(non_last_closer)
-
-  lcp_thru = _lcp_len(rendered, r_thru)
-  if after_asst <= lcp_thru <= before_next:
-    return lcp_thru
-  return after_asst
-
-
-def _find_turn_start_char(tokenizer_model, conversation, idx, rendered):
-  """Fallback character start-offset of assistant message `idx` when an earlier turn diverged."""
-  asst_content = conversation[idx].get("content")
-  if asst_content is not None and not isinstance(asst_content, str):
-    return None
-  marker = " __MAXTEXT_SPAN_PROBE_9f3a__ "
-  while marker in rendered:
-    marker += "x"
-  candidates = []
-  c_content = list(conversation)
-  c_content[idx] = {**conversation[idx], "content": marker + (asst_content or "")}
-  candidates.append(
-      _lcp_len(rendered, tokenizer_model.apply_chat_template(c_content, add_generation_prompt=False, tokenize=False))
-  )
-  for key in ("reasoning", "reasoning_content"):
-    val = conversation[idx].get(key)
-    if isinstance(val, str) and val:
-      c_reason = list(conversation)
-      c_reason[idx] = {**conversation[idx], key: marker + val}
-      pos = _lcp_len(
-          rendered, tokenizer_model.apply_chat_template(c_reason, add_generation_prompt=False, tokenize=False)
-      )
-      if pos < len(rendered):
-        candidates.append(pos)
-  return min(candidates) if candidates else None
-
-
-def _segments_from_spans(full_tokens, spans):
-  """(token ids, is_prompt) runs covering `full_tokens`, with the token ranges in `spans` trained."""
-  segments = []
-  pos = 0
-  for start, end in spans:
-    start = max(start, pos)
-    if start > pos:
-      segments.append((list(full_tokens[pos:start]), True))
-    if end > start:
-      segments.append((list(full_tokens[start:end]), False))
-    pos = max(pos, end)
-  if pos < len(full_tokens):
-    segments.append((list(full_tokens[pos:]), True))
-  return segments
-
-
-_GENERATION_BLOCK = re.compile(r"\{%[-+]?\s*generation\s*[-+]?%\}")
-
-
-def _generation_block_segments(tokenizer_model, conversation, template):
-  """Segments for templates that mark assistant output with `{% generation %}` blocks, as open-instruct labels
-  them: render once with the generation character ranges, tokenize the rendering with offsets, and train every
-  token that overlaps a range (boundary merges included, zero-width offsets never). A conversation whose
-  end-of-turn or end-of-sequence token sits just outside its block is not trained (open-instruct drops it)."""
-  rendered_chats, generation_indices = chat_template_utils.render_jinja_template(
-      conversations=[conversation],
-      chat_template=template,
-      return_assistant_tokens_mask=True,
-      add_generation_prompt=False,
-      **tokenizer_model.special_tokens_map,
-  )
-  rendered, ranges = rendered_chats[0], [tuple(r) for r in generation_indices[0]]
-  enc = tokenizer_model(rendered, add_special_tokens=False, return_offsets_mapping=True)
-  full_tokens, offsets = enc["input_ids"], np.asarray(enc["offset_mapping"]).reshape(-1, 2)
-  if not any(start < end for start, end in ranges):
-    return [(list(full_tokens), True)] if any(m["role"] == "assistant" for m in conversation) else []
-  terminators = {t for t in (tokenizer_model.eos_token, "<|im_end|>") if t}
-  for start, end in ranges:
-    if start == end:
-      continue
-    t0 = end
-    while t0 < len(rendered) and rendered[t0].isspace():
-      t0 += 1
-    for terminator in terminators:
-      if rendered.startswith(terminator, t0):
-        covered = t0
-        for b0, b1 in sorted(ranges):
-          if b0 <= covered < b1:
-            covered = b1
-        if covered < t0 + len(terminator):
-          max_logging.log(f"Not training on a conversation whose {terminator!r} sits outside its generation block.")
-          return [(list(full_tokens), True)]
-  trained = np.zeros(len(full_tokens), dtype=bool)
-  for start, end in ranges:
-    if start < end:
-      trained |= (offsets[:, 1] > start) & (offsets[:, 0] < end)
-  trained &= offsets[:, 0] < offsets[:, 1]
-  spans, i = [], 0
-  while i < len(trained):
-    if trained[i]:
-      j = i
-      while j < len(trained) and trained[j]:
-        j += 1
-      spans.append((i, j))
-      i = j
+    if hasattr(tokenizer_model, "get_vocab"):
+      has_token = _DEEPSEEK_PAD_TOKEN in tokenizer_model.get_vocab()
+    elif hasattr(tokenizer_model, "convert_tokens_to_ids"):
+      token_id = tokenizer_model.convert_tokens_to_ids(_DEEPSEEK_PAD_TOKEN)
+      has_token = token_id is not None and token_id != getattr(tokenizer_model, "unk_token_id", None)
     else:
-      i += 1
-  return _segments_from_spans(full_tokens, spans)
+      has_token = False
+  except Exception:  # pylint: disable=broad-exception-caught
+    has_token = False
+  if not has_token:
+    return False
+  tokenizer_model.pad_token = _DEEPSEEK_PAD_TOKEN
+  max_logging.log(
+      f"Tokenizer pad_token_id == eos_token_id ({eos_id}); remapped pad_token to {_DEEPSEEK_PAD_TOKEN} "
+      f"(pad_id {tokenizer_model.pad_token_id}) so completion EOS tokens keep their loss weight."
+  )
+  return True
 
 
-def _split_conversation_into_segments(tokenizer_model, conversation):
-  """Splits a conversation into formatted (text, is_prompt) segments covering its whole rendering.
+def _split_turn_into_prompt_and_completion(tokenizer_model, round_msgs):
+  """Splits a conversational round (system + user + assistant) into prompt and completion formatted strings.
 
-  The conversation is templated once, as a whole, and every segment is cut from that rendering, so
-  turns appear exactly as the chat template renders the full conversation (one system prompt, no
-  extra end-of-sequence tokens between turns). Assistant turn i is trained from the token count of
-  the conversation before it rendered with the generation prompt, to the token count of the
-  conversation through it. When every such prefix renders as a literal prefix of the whole, a token
-  straddling the end of the generation prompt is trained too (open-instruct's char-offset spans);
-  otherwise, e.g. a template closing the last message with end-of-sequence instead of end-of-turn,
-  spans come from token counts alone and each is checked against its message. Messages after the
-  last assistant turn stay as untrained context.
-
-  If a checked span does not line up with its message's content (it would put header or later-message
-  tokens in the loss), no token of the conversation is trained. open-instruct drops such conversations.
+  Uses the longest-common-prefix between the full conversation tokens and the
+  generation-prompt tokens to locate where the prompt ends and completion begins.
 
   Args:
     tokenizer_model: The tokenizer instance.
-    conversation: The messages of one conversation.
+    round_msgs: Messages for the current conversational turn including the assistant response.
 
   Returns:
-    A list of (token ids, is_prompt) pairs. Token ids, not text: re-tokenizing a decoded slice need not give the
-    same tokens back.
+    A tuple of (prompt_str, completion_str).
   """
-
-  # A conversation of one `document` message is pretraining-style text (e.g. long-context replay): it is tokenized
-  # without the chat template, ends with one end-of-sequence token, and every token is trained. (The old line's
-  # docrole image layer, dra35420de; production SFT data carries such rows.)
-  if len(conversation) == 1 and conversation[0]["role"] == "document":
-    ids = extract_token_ids(tokenizer_model(conversation[0]["content"], add_special_tokens=False))
-    return [(list(ids) + [tokenizer_model.eos_token_id], False)]
-
-  # Which labelling rule to follow is the recipe's, not the template's: open-instruct main labels
-  # `{% generation %}` blocks (allenai/open-instruct#1879), while older branches (e.g. the Olmo 3.5 hero SFT
-  # runs) derive spans from rendered prefixes even when the template has blocks. They differ on templates whose
-  # generation prompt ends inside the block, e.g. Olmo 3.5's trailing <think>.
-  template = (
-      tokenizer_model.get_chat_template()
-      if hasattr(tokenizer_model, "get_chat_template")
-      else getattr(tokenizer_model, "chat_template", None)
-  )
-  use_blocks = os.environ.get("MAXTEXT_SFT_LABELS", "generation_blocks") == "generation_blocks"
-  if use_blocks and isinstance(template, str) and _GENERATION_BLOCK.search(template):
-    return _generation_block_segments(tokenizer_model, conversation, template)
-
   full_tokens = extract_token_ids(
-      tokenizer_model.apply_chat_template(conversation, add_generation_prompt=False, tokenize=True)
+      tokenizer_model.apply_chat_template(round_msgs, add_generation_prompt=False, tokenize=True)
   )
-  rendered = tokenizer_model.apply_chat_template(conversation, add_generation_prompt=False, tokenize=False)
-  decode = lambda tokens: tokenizer_model.decode(tokens, skip_special_tokens=False)
-  assistant_indices = [idx for idx, message in enumerate(conversation) if message["role"] == "assistant"]
-  if not assistant_indices:
-    return []
-  # Conversations whose prefixes render as literal prefixes of the whole need no check; the rest (e.g. a
-  # template closing the last message with end-of-sequence, stripping historical reasoning, or adding
-  # empty thinking channel tags to the generation prompt) are resolved via prefix LCP / marker probing
-  # and checked turn by turn, as in open-instruct.
-  prefix_stable = all(
-      rendered.startswith(
-          tokenizer_model.apply_chat_template(conversation[: idx + 1], add_generation_prompt=False, tokenize=False)
-      )
-      and (
-          idx == 0
-          or rendered.startswith(
-              tokenizer_model.apply_chat_template(conversation[:idx], add_generation_prompt=True, tokenize=False)
-          )
-      )
-      for idx in assistant_indices
+  prompt_tokens = extract_token_ids(
+      tokenizer_model.apply_chat_template(round_msgs[:-1], add_generation_prompt=True, tokenize=True)
   )
-  spans = []
-  prev_end = 0
-  for idx in assistant_indices:
-    if idx == 0:
-      start = 0
+
+  # Find the longest common prefix where prompt ends and completion begins
+  common_len = 0
+  for full_id, prompt_id in zip(full_tokens, prompt_tokens):
+    if full_id == prompt_id:
+      common_len += 1
     else:
-      # Longest common prefix handles both boundary-straddling tokens (open-instruct char-offset
-      # semantics) and templates whose generation prompt appends tags not present in the actual
-      # turn (e.g. Gemma 4's `<|channel>thought\n<channel|>` on non-thinking or thinking turns).
-      prompt_tokens = extract_token_ids(
-          tokenizer_model.apply_chat_template(conversation[:idx], add_generation_prompt=True, tokenize=True)
-      )
-      start = _lcp_len(full_tokens, prompt_tokens)
-      if start < prev_end:
-        start_char = _find_turn_start_char(tokenizer_model, conversation, idx, rendered)
-        if start_char is not None:
-          start = max(prev_end, _char_offset_to_token_end(tokenizer_model, rendered, full_tokens, start_char))
-    if idx == len(conversation) - 1:
-      end = len(full_tokens)
-    elif prefix_stable:
-      end_tokens = extract_token_ids(
-          tokenizer_model.apply_chat_template(conversation[: idx + 1], add_generation_prompt=False, tokenize=True)
-      )
-      end = min(len(end_tokens), len(full_tokens))
-    else:
-      end_char = _find_turn_end_char(tokenizer_model, conversation, idx, rendered)
-      end = _char_offset_to_token_end(tokenizer_model, rendered, full_tokens, end_char)
-    if (
-        not prefix_stable
-        and start < end
-        and not _assistant_span_is_clean(conversation, idx, rendered, decode(full_tokens[start:end]))
-    ):
-      max_logging.log(f"Not training on a conversation whose assistant span {idx} does not match its content.")
-      return [(list(full_tokens), True)]
-    spans.append((start, end))
-    prev_end = max(prev_end, end)
-  return _segments_from_spans(full_tokens, spans)
+      break
+
+  if common_len == 0:
+    raise ValueError(
+        "Chat template generation prompt mismatch: no common prefix tokens found.\n"
+        f"Full conversation tokens: {full_tokens} ('{tokenizer_model.decode(full_tokens)}')\n"
+        f"Generation prompt tokens: {prompt_tokens} ('{tokenizer_model.decode(prompt_tokens)}')\n"
+        "Cannot determine completion boundary."
+    )
+
+  prompt_str = tokenizer_model.decode(full_tokens[:common_len], skip_special_tokens=False)
+  completion_str = tokenizer_model.decode(full_tokens[common_len:], skip_special_tokens=False)
+  return prompt_str, completion_str
 
 
-def apply_chat_template(example, tokenizer_model, data_column_name):
+def _get_completion_in_chat_template(tokenizer_model, round_msgs):
+  """Calculates the completion part of a conversation turn formatted with a chat template."""
+  _, completion_str = _split_turn_into_prompt_and_completion(tokenizer_model, round_msgs)
+  return completion_str
+
+
+_DS4_TURN_RE = re.compile(
+    re.escape(encoding_dsv4.ASSISTANT_SP_TOKEN)
+    + f"({re.escape(encoding_dsv4.thinking_start_token)}|"
+    + f"{re.escape(encoding_dsv4.thinking_end_token)})"
+    + f"(?:{re.escape(encoding_dsv4.DS_TASK_SP_TOKENS['action'])})?"
+    + f"(.*?{re.escape(encoding_dsv4.eos_token)})",
+    re.DOTALL,
+)
+
+
+def _is_deepseek_v4(tokenizer_model, model_name=None) -> bool:
+  """Detects DeepSeek-V4 by model or tokenizer name.
+
+  Vocabulary checks are not used: the DeepSeek-V3.2 tokenizer has the same special tokens and
+  also ships without a chat template, but uses a different encoding.
+  """
+  for name in (model_name, getattr(tokenizer_model, "model_name", None), getattr(tokenizer_model, "name_or_path", None)):
+    if name and any(x in str(name).lower() for x in ("deepseek4", "deepseek-v4", "deepseek_v4")):
+      return True
+  return False
+
+
+def _format_conversations_dsv4(example, data_column_name):
+  """Formats DeepSeek-V4 conversational data using encoding_dsv4.encode_messages."""
+  raw_messages = example[data_column_name]
+  for idx, message in enumerate(raw_messages):
+    if message.get("role") == "system" and idx != 0:
+      raise ValueError(f"System message found at index {idx}. System messages must be at index 0.")
+
+  assistants = [m for m in raw_messages if m.get("role") == "assistant"]
+  if not assistants:
+    example["is_prompt"] = []
+    example[data_column_name] = []
+    return example
+
+  last_assistant_idx = max(i for i, m in enumerate(raw_messages) if m.get("role") == "assistant")
+  messages_to_encode = list(raw_messages[: last_assistant_idx + 1])
+  if example.get("tools") and not any(m.get("tools") for m in messages_to_encode):
+    target_idx = next(
+        (i for i, m in enumerate(messages_to_encode) if m.get("role") in ("system", "developer")),
+        None,
+    )
+    if target_idx is not None:
+      messages_to_encode[target_idx] = {**messages_to_encode[target_idx], "tools": example["tools"]}
+    else:
+      messages_to_encode.insert(0, {"role": "system", "content": "", "tools": example["tools"]})
+  thinking_mode = "thinking" if any(m.get("reasoning_content") for m in messages_to_encode) else "chat"
+  has_tools = bool(example.get("tools")) or any(
+      m.get("tools") or m.get("tool_calls") or m.get("role") == "tool" for m in messages_to_encode
+  )
+  text = encoding_dsv4.encode_messages(messages_to_encode, thinking_mode=thinking_mode, drop_thinking=not has_tools)
+  matches = list(_DS4_TURN_RE.finditer(text))
+  if len(matches) != len(assistants):
+    raise ValueError(
+        f"Mismatch between number of assistant messages ({len(assistants)}) "
+        f"and encoded turns ({len(matches)}). Encoded text: {text!r}"
+    )
+
+  messages = []
+  is_prompt = []
+  cursor = 0
+  for match in matches:
+    # In thinking mode, encode_messages drops the reasoning of assistant turns before the last user
+    # message and renders them after `</think>`. Keep those turns in the prompt so that only turns
+    # with their reasoning are trained.
+    if thinking_mode == "thinking" and match.group(1) == encoding_dsv4.thinking_end_token:
+      continue
+    messages.extend([text[cursor : match.start(2)], match.group(2)])
+    is_prompt.extend([True, False])
+    cursor = match.end(2)
+
+  if cursor != len(text):
+    raise ValueError(
+        f"Encoded text length ({len(text)}) does not match final completion boundary ({cursor}); "
+        f"the final assistant turn was not matched as a trainable completion: {text[cursor:]!r}"
+    )
+
+  example["is_prompt"] = is_prompt
+  example[data_column_name] = messages
+  return example
+
+
+def apply_chat_template(example, tokenizer_model, data_column_name, model_name=None):
   """Formats conversational data by applying the tokenizer's chat template
   and identifying prompt/completion segments for SFT masking.
 
@@ -603,64 +461,55 @@ def apply_chat_template(example, tokenizer_model, data_column_name):
       which contains the specific chat template.
     data_column_name: The name of the column in the `example` dictionary
       that contains the list of messages.
+    model_name: Optional model name used as a fallback to identify models
+      that use a custom chat encoder when `tokenizer_model.chat_template` is None.
 
   Returns:
     The modified `example` dictionary.
       - The `data_column_name` column will be updated to a list of
-        messages, each formatted according to the tokenizer's chat template
-        (as strings whenever re-tokenizing preserves exact token boundaries,
-        or as pre-tokenized integer ID lists for `document` rows and
-        boundary-merged segments).
+        messages, each formatted according to the tokenizer's chat template.
       - A new column "is_prompt" is added, where `True` indicates the
         tokens contain the system message, user message, and generation
         prompt (if applicable). `False` indicates the expected LLM
         completion, excluding the assistant's start tokens.
   """
-  conversation = list(example[data_column_name])
+  messages = []
+  is_prompt = []
+  round_msgs = []
   try:
-    for idx, message in enumerate(conversation):
-      if message["role"] == "system" and idx != 0:
-        raise ValueError(f"System message found at index {idx}. System messages must be at index 0.")
-    segments = _split_conversation_into_segments(tokenizer_model, conversation)
+    if getattr(tokenizer_model, "chat_template", None) is None and _is_deepseek_v4(tokenizer_model, model_name):
+      return _format_conversations_dsv4(example, data_column_name)
+    for idx, message in enumerate(example[data_column_name]):
+      if message["role"] == "system":
+        if idx != 0:
+          raise ValueError(f"System message found at index {idx}. System messages must be at index 0.")
+        round_msgs.append(message)
+      elif message["role"] == "user":
+        round_msgs.append(message)
+      elif message["role"] == "assistant":
+        round_msgs.append(message)
+        prompt_str, completion_str = _split_turn_into_prompt_and_completion(tokenizer_model, round_msgs)
+        messages.extend([prompt_str, completion_str])
+        is_prompt.extend([True, False])
+        # Round ended, clearing the buffer.
+        round_msgs.clear()
   except ValueError as e:
     max_logging.log(f"Unable to apply chat template: {e}")
     raise e
-  example["is_prompt"] = [is_prompt for _, is_prompt in segments]
-  is_document = len(conversation) == 1 and conversation[0]["role"] == "document"
-  if not is_document and segments:
-    decoded = [tokenizer_model.decode(ids, skip_special_tokens=False) for ids, _ in segments]
-    try:
-      roundtrip_ok = all(
-          extract_token_ids(tokenizer_model(text, add_special_tokens=False)) == ids
-          for text, (ids, _) in zip(decoded, segments)
-      )
-    except (TypeError, ValueError):
-      roundtrip_ok = False
-    example[data_column_name] = decoded if roundtrip_ok else [ids for ids, _ in segments]
-  else:
-    example[data_column_name] = [ids for ids, _ in segments]
+  example["is_prompt"] = is_prompt
+  example[data_column_name] = messages
   return example
-
-
-def _tokenize_entry(entry, hf_tokenizer, truncation, max_length):
-  """Tokenizes a string or (possibly nested) list of strings, passing pre-tokenized ID lists through."""
-  if isinstance(entry, str):
-    return hf_tokenizer(entry, truncation=truncation, max_length=max_length)["input_ids"]
-  if isinstance(entry, list):
-    if not entry:
-      return entry
-    if all(isinstance(x, str) for x in entry):
-      return hf_tokenizer(entry, truncation=truncation, max_length=max_length)["input_ids"]
-    if all(isinstance(x, int) for x in entry):
-      return entry
-    return [_tokenize_entry(sub, hf_tokenizer, truncation, max_length) for sub in entry]
-  return entry
 
 
 def tokenization(example, hf_tokenizer, truncation, max_length, column_names):
   """Tokenize a HuggingFace dataset"""
   for column_name in column_names:
-    example[column_name] = _tokenize_entry(example[column_name], hf_tokenizer, truncation, max_length)
+    if isinstance(example[column_name], list):
+      example[column_name] = [
+          hf_tokenizer(x, truncation=truncation, max_length=max_length)["input_ids"] for x in example[column_name]
+      ]
+    elif isinstance(example[column_name], str):
+      example[column_name] = hf_tokenizer(example[column_name], truncation=truncation, max_length=max_length)["input_ids"]
   return example
 
 
@@ -716,15 +565,17 @@ class SFTPromptMasking(grain.MapTransform):
 
 @dataclasses.dataclass
 class SFTPromptMaskingVision(grain.MapTransform):
-  """SFT prompt masking for multimodal"""
+  """SFT prompt masking for multimodal. Preserves any media columns (e.g. 'images', 'audios')."""
 
-  def __init__(self, query_column, response_column, max_target_length, pad_id):
+  def __init__(self, query_column, response_column, max_target_length, pad_id, media_columns=("images",)):
     self.query_column = query_column
     self.response_column = response_column
     self.max_target_length = max_target_length
     self.pad_id = pad_id
+    self.media_columns = (media_columns,) if isinstance(media_columns, str) else tuple(media_columns)
 
   def map(self, element):
+    """Concatenates query and response tokens, masking query tokens from targets."""
     inputs = np.concatenate((element[self.query_column], element[self.response_column]))
     targets = np.concatenate(
         (
@@ -732,11 +583,14 @@ class SFTPromptMaskingVision(grain.MapTransform):
             element[self.response_column],
         )
     )
-    return {
+    out = {
         "inputs": np.asarray(inputs[: self.max_target_length], dtype=np.int32),
         "targets": np.asarray(targets[: self.max_target_length], dtype=np.int32),
-        "images": element["images"],
     }
+    for col in self.media_columns:
+      if col in element:
+        out[col] = element[col]
+    return out
 
 
 @dataclasses.dataclass
@@ -1022,6 +876,19 @@ class NormalizeFeatures(grain.MapTransform):
 
 
 @dataclasses.dataclass
+class AddDefaultPromptIfMissing(grain.MapTransform):
+  """Populates `prompt_column` with `default_prompt` when absent from a dict element."""
+
+  prompt_column: str
+  default_prompt: str
+
+  def map(self, element: dict[str, Any]) -> dict[str, Any]:
+    if isinstance(element, dict) and self.prompt_column not in element:
+      return {**element, self.prompt_column: self.default_prompt}
+    return element
+
+
+@dataclasses.dataclass
 class KeepFeatures(grain.MapTransform):
   """Filter dataset elements to specified features for parquet and other non-proto formats.
 
@@ -1098,27 +965,6 @@ class ReformatPacking(grain.MapTransform):
       ret[f"{col}_segmentation"] = element[1][col]
       ret[f"{col}_position"] = element[2][col]
     return ret
-
-
-@dataclasses.dataclass
-class ExpandToLoadedRows(grain.MapTransform):
-  """Place a batch of the trained rows at their positions in the loaded batch; the other rows are zeros.
-
-  Zero rows have zero segmentation, so they carry no loss weight; the loss slices them off anyway.
-  """
-
-  def __init__(self, keep):
-    self.keep = np.asarray(keep, dtype=bool)
-
-  def map(self, element):
-    out = {}
-    for k, v in element.items():
-      v = np.asarray(v)
-      assert v.shape[0] == self.keep.sum(), (k, v.shape, int(self.keep.sum()))
-      full = np.zeros((len(self.keep),) + v.shape[1:], dtype=v.dtype)
-      full[self.keep] = v
-      out[k] = full
-    return out
 
 
 @dataclasses.dataclass
@@ -1201,6 +1047,25 @@ class PadOrTrimToMaxLength(grain.MapTransform):
           f"registered in `PadOrTrimToMaxLength`. Qwen models use native dynamic grids and must be "
           f"registered to bypass image padding."
       )
+    elif vision_block == "deepseek41":
+      max_num_items = self.max_num_images_per_example if self.max_num_images_per_example > 0 else 1
+
+      def _pad_ds41(tensor: np.ndarray, label: str) -> np.ndarray:
+        if tensor.shape[0] > max_num_items:
+          raise ValueError(f"Number of {label} ({tensor.shape[0]}) exceeds the maximum allowed ({max_num_items}).")
+        if tensor.shape[0] < max_num_items:
+          pad_shape = (max_num_items - tensor.shape[0],) + tensor.shape[1:]
+          pad_arr = np.zeros(pad_shape, dtype=tensor.dtype)
+          tensor = np.concatenate([tensor, pad_arr], axis=0) if tensor.size > 0 else pad_arr
+        return tensor
+
+      preprocessed_image.pixel_values = _pad_ds41(preprocessed_image.pixel_values, "images")
+      if preprocessed_image.pixel_mask is not None:
+        preprocessed_image.pixel_mask = _pad_ds41(preprocessed_image.pixel_mask, "masks")
+      image_grids = getattr(preprocessed_image, "image_grids", None)
+      if image_grids is not None:
+        preprocessed_image.image_grids = _pad_ds41(image_grids, "image_grids")  # type: ignore[attr-defined]
+      return preprocessed_image
 
     # Determine the maximum number of images/masks allowed.
     image_offsets = mm_processor.get_image_offsets(self.config, preprocessed_image)
@@ -1260,9 +1125,9 @@ class PadOrTrimToMaxLength(grain.MapTransform):
         self.config is not None and getattr(self.config, "training_objective", "causal_lm") == "block_diffusion"
     )
     for data_column in data_columns:
-      if data_column not in ("images", "completion_mask"):
+      if data_column not in ("images", "audios", "completion_mask"):
         if isinstance(element[data_column], mm_utils.PreprocessorOutput):
-          raise TypeError("Only 'images' column can be of type PreprocessorOutput.")
+          raise TypeError("Only 'images' and 'audios' columns can be of type PreprocessorOutput.")
 
         if preserve_pad_valued_tokens:
           element[f"{data_column}_segmentation"] = np.ones(
@@ -1295,6 +1160,8 @@ class PadOrTrimToMaxLength(grain.MapTransform):
 
         element["images"] = self._pad_image_and_mask(element["images"])  # pyrefly: ignore[bad-argument-type]
 
+      elif key == "audios":
+        pass  # already a static-shape PreprocessorOutput (see `ExtractAudios`)
       elif key == "completion_mask" or (preserve_pad_valued_tokens and key.endswith(("_segmentation", "_position"))):
         element[key] = self._pad_text(element[key], self.max_length, 0)  # pyrefly: ignore[bad-argument-type]
       elif "true_length" not in key:
@@ -1342,8 +1209,27 @@ class ExtractImagesAndMasks(grain.MapTransform):
     pixel_grid_thw = getattr(preprocessed_image, "pixel_grid_thw", None)
     if pixel_grid_thw is not None:
       output["image_grid_thw"] = pixel_grid_thw
+    image_grids = getattr(preprocessed_image, "image_grids", None)
+    if image_grids is not None:
+      output["image_grids"] = image_grids
 
     return output
+
+
+@dataclasses.dataclass
+class ExtractAudios(grain.MapTransform):
+  """Replaces the "audios" `PreprocessorOutput` with its `[T_mel, n_mels]` features (one clip per example).
+
+  The clip length is already encoded as the number of audio placeholder tokens in "inputs".
+  """
+
+  def map(self, element: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    audios = element.get("audios")
+    if audios is None:
+      return element
+    if not isinstance(audios, mm_utils.PreprocessorOutput):
+      raise TypeError(f"'audios' must be of type PreprocessorOutput, but got {type(audios)}")
+    return {**element, "audios": np.asarray(audios.audio_values[0], dtype=np.float32)}
 
 
 @dataclasses.dataclass
@@ -1363,10 +1249,11 @@ class FoldImagesIntoBatch(grain.MapTransform):
   """
 
   model_name: str | None = None
+  config: Any = None
 
   def __post_init__(self):
     """Initializes the target shape after the dataclass is created."""
-    self.target_shape = mm_processor.get_dummy_image_shape_for_init(self.model_name)
+    self.target_shape = mm_processor.get_dummy_image_shape_for_init(self.model_name, config=self.config)
 
   def map(self, element: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
     """Applies the folding transformation to the 'images' field if present."""
@@ -1384,6 +1271,16 @@ class FoldImagesIntoBatch(grain.MapTransform):
       second_per_grids = element.get("second_per_grids")
       if second_per_grids is not None:
         element["second_per_grids"] = second_per_grids.reshape(-1)
+      return element
+
+    image_grids = element.get("image_grids")
+    if image_grids is not None:
+      if images.ndim > 4:
+        element["images"] = images.reshape(-1, *images.shape[-3:])
+        image_masks = element.get("image_masks")
+        if image_masks is not None and image_masks.ndim > 2:
+          element["image_masks"] = image_masks.reshape(-1, image_masks.shape[-1])
+        element["image_grids"] = image_grids.reshape(-1, *image_grids.shape[-2:])
       return element
 
     # If ndim is greater than the expected ndim for a batched image tensor,
@@ -1907,3 +1804,55 @@ class ComputeQwen3OmniPositions(grain.MapTransform):
       element.pop("second_per_grids", None)
 
     return element
+
+
+def get_data_replica(config) -> tuple[int, int]:
+  """Returns `(data_replica_index, num_data_replicas_per_process)` of the data replica `config` loads for.
+
+  Configs without these fields (e.g. duck-typed test configs) load for a single replica.
+
+  Raises:
+    ValueError: If the index is not in `[0, num_data_replicas_per_process)`.
+  """
+  num_replicas = getattr(config, "num_data_replicas_per_process", 1)
+  replica_index = getattr(config, "data_replica_index", 0)
+  if num_replicas < 1 or not 0 <= replica_index < num_replicas:
+    raise ValueError(
+        f"data_replica_index ({replica_index}) must be in [0, num_data_replicas_per_process ({num_replicas}))."
+    )
+  return replica_index, num_replicas
+
+
+def get_all_replicas_batch_size(config, batch_size: int) -> int:
+  """Returns the per-step batch of all `num_data_replicas_per_process` replicas, given one replica's `batch_size`.
+
+  A config's global batch sizes (e.g. `global_batch_size_to_load`) are those of its own replica, but the shards of
+  `get_dataloading_shard` cover all replicas. Anything sized for the whole shard set, such as ElasticIterator's
+  global batch or the mmap_npy sample budget, must use this total.
+  """
+  return batch_size * get_data_replica(config)[1]
+
+
+def get_loading_host_shard(process_indices: list[int], shard_offset: int = 0, shards_per_host: int = 1):
+  """Returns `(host_shard_index, host_shard_count)` of this process among the processes that load real data.
+
+  Loading host `h` (its position in `process_indices`) owns host shards `shard_offset * num_hosts + h` for
+  `shard_offset < shards_per_host`. Unlike `get_dataloading_shard`, the result does not split a host shard among
+  data replicas. When every process loads data and `shards_per_host == 1`, it is
+  `(jax.process_index(), jax.process_count())`.
+  """
+  num_hosts = len(process_indices)
+  return shard_offset * num_hosts + process_indices.index(jax.process_index()), num_hosts * shards_per_host
+
+
+def get_dataloading_shard(config, process_indices: list[int], shard_offset: int = 0, shards_per_host: int = 1):
+  """Returns `(shard_index, shard_count)` of the data this process and data replica should load.
+
+  Loading host `h` (its position in `process_indices`) owns shards `shard_offset * num_hosts + h` for
+  `shard_offset < shards_per_host`; each of those is further split among the process's
+  `num_data_replicas_per_process` replicas. Consumers that size batches or sample budgets for all
+  `shard_count` shards must scale the replica's batch with `get_all_replicas_batch_size`.
+  """
+  replica_index, num_replicas = get_data_replica(config)
+  host_shard, host_shard_count = get_loading_host_shard(process_indices, shard_offset, shards_per_host)
+  return host_shard * num_replicas + replica_index, host_shard_count * num_replicas

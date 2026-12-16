@@ -14,7 +14,8 @@
 
 """Tests for the Megatron-LM MoE aux loss and expert-bias update of RoutedMoE.
 
-Sigmoid routers use Megatron-LM's seq_aux_loss, computed once per full sequence,
+Sigmoid and Sqrt(Softplus) (DeepSeek-V4) routers use Megatron-LM's seq_aux_loss,
+computed once per full sequence,
 and the loss-free-balancing bias update is one sign() over the full batch. Also
 covers the moe_log_max_load_ratio debug metric. The reference functions below
 are line-by-line ports of Megatron-LM (TopKRouter._apply_seq_aux_loss,
@@ -22,6 +23,7 @@ compute_routing_scores_for_aux_loss, switch_load_balancing_loss_func and
 get_updated_expert_bias) for a single rank without padding.
 """
 
+import functools
 from types import SimpleNamespace
 import unittest
 
@@ -31,6 +33,7 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 import numpy as np
+import pytest
 
 from maxtext.configs import pyconfig
 from maxtext.layers import moe
@@ -135,10 +138,11 @@ class MegatronSeqAuxLossTest(unittest.TestCase):
       )
 
     self.assertTrue(moe.uses_megatron_seq_aux_loss(config("sigmoid")))
+    self.assertTrue(moe.uses_megatron_seq_aux_loss(config("sqrtsoftplus")))
     self.assertFalse(moe.uses_megatron_seq_aux_loss(config("sigmoid", moe_use_megatron_seq_aux_loss=False)))
     # Missing attribute on a stub config defaults to False.
     self.assertFalse(moe.uses_megatron_seq_aux_loss(SimpleNamespace(routed_score_func="sigmoid")))
-    for score_func in ("softmax", "sqrtsoftplus", ""):
+    for score_func in ("softmax", ""):
       self.assertFalse(moe.uses_megatron_seq_aux_loss(config(score_func)), score_func)
     # TransformerEngine's MoEBlock computes its own aux loss.
     self.assertFalse(moe.uses_megatron_seq_aux_loss(config("sigmoid", te_moe_block=True)))
@@ -245,12 +249,14 @@ class MaxLoadRatioTest(unittest.TestCase):
     self.assertTrue(cfg.moe_log_max_load_ratio)
 
 
-def _run_routed_moe(cfg, params=None):
-  """Runs RoutedMoE forward and backward on fixed random inputs.
+def _run_routed_moe(cfg, params=None, forward_only=False):
+  """Runs RoutedMoE forward (and backward unless `forward_only`) on fixed random inputs.
 
   Args:
     cfg: The config to build the RoutedMoE block and its mesh from.
     params: Optional parameters; freshly initialized when None.
+    forward_only: Skip the backward pass (grads is None). Callers that only read forward outputs use this, since on
+      CPU the backward pass doubles the cost of the (interpreted) megablox kernels.
 
   Returns:
     ((output, lb_loss, bias_updates, intermediates), grads, params, inputs).
@@ -274,13 +280,16 @@ def _run_routed_moe(cfg, params=None):
   )
   with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
     if params is None:
-      params = model.init({"params": rng_model, "dropout": rng_model}, inputs)["params"]
+      params = linen_wrappers.init_variables(model, {"params": rng_model, "dropout": rng_model})["params"]
 
     def loss_fn(params):
       (out, lb_loss, bias_updates), mutated = model.apply({"params": params}, inputs, mutable=["intermediates"])
       return jnp.mean(out**2) + lb_loss, (out, lb_loss, bias_updates, mutated)
 
-    (_, aux), grads = jax.jit(jax.value_and_grad(loss_fn, has_aux=True))(params)
+    if forward_only:
+      (_, aux), grads = jax.jit(loss_fn)(params), None
+    else:
+      (_, aux), grads = jax.jit(jax.value_and_grad(loss_fn, has_aux=True))(params)
   return aux, grads, params, inputs
 
 
@@ -296,23 +305,22 @@ class RoutedMoeLossTest(unittest.TestCase):
 
   def test_sparse_and_dense_losses_match_megatron_reference(self):
     sparse_cfg = _tiny_deepseek_config("loss_sparse")
-    (_, lb_sparse, _, _), _, params, inputs = _run_routed_moe(sparse_cfg)
-    (_, lb_dense, _, _), _, _, _ = _run_routed_moe(_tiny_deepseek_config("loss_dense", sparse_matmul=False), params)
+    (_, lb_sparse, _, _), _, params, inputs = _run_routed_moe(sparse_cfg, forward_only=True)
+    (_, lb_dense, _, _), _, _, _ = _run_routed_moe(
+        _tiny_deepseek_config("loss_dense", sparse_matmul=False), params, forward_only=True
+    )
     reference = _reference_loss(sparse_cfg, params, inputs)
     np.testing.assert_allclose(lb_sparse, reference, rtol=1e-5)
     np.testing.assert_allclose(lb_dense, lb_sparse, rtol=1e-6)
 
   def test_softmax_router_keeps_switch_loss(self):
-    """Non-sigmoid routers are unchanged: the Switch-style loss of the dispatch top-k."""
-    cfg = _tiny_deepseek_config("loss_softmax", routed_score_func="softmax")
-    (_, lb_loss, _, _), _, params, inputs = _run_routed_moe(cfg)
-    self.assertFalse(moe.uses_megatron_seq_aux_loss(cfg))
-    self.assertFalse(np.allclose(lb_loss, _reference_loss(cfg, params, inputs), rtol=1e-3))
+    """Non-sigmoid routers are unchanged: the Switch-style loss of the dispatch top-k.
 
-  def test_sigmoid_router_can_disable_megatron_seq_aux_loss(self):
-    """Setting moe_use_megatron_seq_aux_loss=False falls back to the Switch-style loss."""
-    cfg = _tiny_deepseek_config("loss_sigmoid_switch", moe_use_megatron_seq_aux_loss=False)
-    (_, lb_loss, _, _), _, params, inputs = _run_routed_moe(cfg)
+    The loss branch depends only on uses_megatron_seq_aux_loss, so this also covers a sigmoid router with
+    moe_use_megatron_seq_aux_loss=False (that predicate case is checked in MegatronSeqAuxLossTest).
+    """
+    cfg = _tiny_deepseek_config("loss_softmax", routed_score_func="softmax")
+    (_, lb_loss, _, _), _, params, inputs = _run_routed_moe(cfg, forward_only=True)
     self.assertFalse(moe.uses_megatron_seq_aux_loss(cfg))
     self.assertFalse(np.allclose(lb_loss, _reference_loss(cfg, params, inputs), rtol=1e-3))
 
@@ -378,26 +386,43 @@ class RingOfExpertsIntegrationTest(unittest.TestCase):
     if jax.device_count() < 2 or jax.device_count() % 2:
       self.skipTest("Needs an even number (>= 2) of devices for expert parallelism 2.")
 
-  def _run(self, params=None, **overrides):
+  def _run(self, params=None, forward_only=False, **overrides):
     cfg = _tiny_deepseek_config(
         "roe_" + "_".join(f"{k}{v}" for k, v in sorted(overrides.items())),
         ici_expert_parallelism=2,
         use_ring_of_experts=True,
         **overrides,
     )
-    return cfg, _run_routed_moe(cfg, params)
+    return cfg, _run_routed_moe(cfg, params, forward_only=forward_only)
 
-  def test_loss_and_bias_update_are_chunk_invariant(self):
-    cfg, ((out1, lb1, bias1, _), grads1, params, inputs) = self._run(num_moe_token_chunks=1)
-    _, ((out2, lb2, bias2, _), grads2, _, _) = self._run(params, num_moe_token_chunks=2)
-    np.testing.assert_allclose(out2, out1, rtol=1e-5, atol=1e-6)
+  def _check_loss_and_bias_update_are_chunk_invariant(self, out_tol=(1e-5, 1e-6), grad_tol=(1e-4, 1e-6), **overrides):
+    """Runs the layer with 1 and 2 token chunks and checks outputs, loss, grads and bias update agree."""
+    cfg, ((out1, lb1, bias1, _), grads1, params, inputs) = self._run(num_moe_token_chunks=1, **overrides)
+    _, ((out2, lb2, bias2, _), grads2, _, _) = self._run(params, num_moe_token_chunks=2, **overrides)
+    np.testing.assert_allclose(out2, out1, rtol=out_tol[0], atol=out_tol[1])
     np.testing.assert_allclose(lb2, lb1, rtol=1e-6)
     np.testing.assert_allclose(lb1, _reference_loss(cfg, params, inputs), rtol=1e-5)
     np.testing.assert_array_equal(bias2, bias1)
     for g2, g1 in zip(jax.tree_util.tree_leaves(grads2), jax.tree_util.tree_leaves(grads1)):
-      np.testing.assert_allclose(g2, g1, rtol=1e-4, atol=1e-6)
+      np.testing.assert_allclose(g2, g1, rtol=grad_tol[0], atol=grad_tol[1])
     # Full-batch update: every entry is exactly -rate, 0 or +rate.
     np.testing.assert_array_equal(jnp.isin(jnp.abs(bias2), jnp.array([0.0, 1e-3], jnp.float32)), True)
+
+  def test_loss_and_bias_update_are_chunk_invariant(self):
+    """Chunking the MoE tokens must not change the output, loss, gradients or bias update."""
+    self._check_loss_and_bias_update_are_chunk_invariant()
+
+  def test_loss_and_bias_update_are_chunk_invariant_ragged_sort(self):
+    """Same as above on the ring-of-experts ragged-sort path (ring_ragged_sort / ring_ragged_unsort)."""
+    # The chunked ragged-sort output is bf16-rounded (~1e-3 relative) even in this float32 config, so outputs and
+    # grads use bf16-level tolerances; the loss and bias update must still match exactly.
+    self._check_loss_and_bias_update_are_chunk_invariant(
+        out_tol=(1e-2, 1e-4),
+        grad_tol=(1e-2, 1e-4),
+        use_ragged_sort=True,
+        ragged_gather_fallback=True,
+        ragged_gather_reduce_fallback=True,
+    )
 
   def test_gradient_accumulation_matches_single_step(self):
     """GA=2 matches GA=1 for total loss, logged moe_lb_loss, full-batch bias updates, and router gradients."""
@@ -436,16 +461,23 @@ class RingOfExpertsIntegrationTest(unittest.TestCase):
         "inputs_segmentation": seg,
         "targets_segmentation": seg,
     }
-    _, params1, _ = nnx.split(model1, nnx.Param, ...)
+    graphdef1, params1, rest1 = nnx.split(model1, nnx.Param, ...)
+    graphdef2, params2, rest2 = nnx.split(model2, nnx.Param, ...)
     pshardings = jax.tree.map(lambda v: NamedSharding(mesh, PartitionSpec()), params1)
 
+    @jax.jit
+    def run_ga1(p1, r1, batch):
+      m1 = nnx.merge(graphdef1, p1, r1)
+      return nnx.value_and_grad(train.loss_fn, argnums=0, has_aux=True)(m1, cfg1, dict(batch), None, None, is_train=True)
+
+    @jax.jit
+    def run_ga2(p2, r2, batch):
+      m2 = nnx.merge(graphdef2, p2, r2)
+      return gradient_accumulation_loss_and_grad(train.loss_fn, cfg2, m2, None, pshardings, dict(batch), None)
+
     with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg1.logical_axis_rules):
-      (loss1, aux1), grads1 = nnx.value_and_grad(train.loss_fn, argnums=0, has_aux=True)(
-          model1, cfg1, dict(data), None, None, is_train=True
-      )
-      loss2, aux2, grads2 = gradient_accumulation_loss_and_grad(
-          train.loss_fn, cfg2, model2, None, pshardings, dict(data), None
-      )
+      (loss1, aux1), grads1 = run_ga1(params1, rest1, data)
+      loss2, aux2, grads2 = run_ga2(params2, rest2, data)
 
     np.testing.assert_allclose(loss2, loss1, rtol=1e-5)
     np.testing.assert_allclose(aux2["moe_lb_loss"], aux1["moe_lb_loss"], rtol=1e-5)
@@ -465,23 +497,174 @@ class RingOfExpertsIntegrationTest(unittest.TestCase):
         "moe_log_max_load_ratio": True,
     }
 
-    def ratio_and_overflow(ragged_buffer_factor):
-      _, ((_, _, _, mutated), _, _, _) = self._run(ragged_buffer_factor=ragged_buffer_factor, **ragged)
+    def ratio_and_overflow(ragged_buffer_factor, params=None):
+      # Only sown forward intermediates are read, so skip the backward pass.
+      _, ((_, _, _, mutated), _, params, _) = self._run(
+          params, forward_only=True, ragged_buffer_factor=ragged_buffer_factor, **ragged
+      )
       ratios = maxtext_utils.collect_intermediates_by_suffix(mutated, "moe_max_load_ratio")
       overflow = maxtext_utils.collect_intermediates_by_suffix(mutated, "moe_has_overflow")
       self.assertTrue(ratios, "Expected a moe_max_load_ratio intermediate to be sown.")
-      return float(jnp.max(jnp.concatenate(ratios))), bool(jnp.any(jnp.concatenate(overflow)))
+      return float(jnp.max(jnp.concatenate(ratios))), bool(jnp.any(jnp.concatenate(overflow))), params
 
-    ratio, overflow = ratio_and_overflow(-1.0)  # dropless: no truncated buffer
+    ratio, overflow, params = ratio_and_overflow(-1.0)  # dropless: no truncated buffer
     self.assertFalse(overflow)
     self.assertGreater(ratio, 1.0)
-    # The routing does not depend on the buffer, so the ratio is the same and decides the overflow.
-    ratio_small, overflow_small = ratio_and_overflow(0.97 * ratio)
-    ratio_large, overflow_large = ratio_and_overflow(1.03 * ratio)
+    # The routing does not depend on the buffer, so the ratio is the same and decides the overflow. The buffer factor
+    # does not change parameter shapes and init is seeded identically, so reusing the first run's params is equivalent
+    # to re-initializing.
+    ratio_small, overflow_small, _ = ratio_and_overflow(0.97 * ratio, params)
+    ratio_large, overflow_large, _ = ratio_and_overflow(1.03 * ratio, params)
     self.assertAlmostEqual(ratio_small, ratio, places=6)
     self.assertAlmostEqual(ratio_large, ratio, places=6)
     self.assertTrue(overflow_small)
     self.assertFalse(overflow_large)
+
+
+def _sqrt_softplus(u):
+  return np.sqrt(np.logaddexp(0.0, u))
+
+
+def reference_sqrtsoftplus_seq_aux_loss(u, alpha, k):
+  """Returns (loss, dloss/du) for router logits u of shape (batch, seq, experts), in float64."""
+  u = np.asarray(u, np.float64)
+  batch, seq, num_experts = u.shape
+  s = _sqrt_softplus(u)
+  topk = np.argsort(-s, axis=-1, kind="stable")[..., :k]
+  counts = np.zeros((batch, num_experts))
+  for b in range(batch):
+    counts[b] = np.bincount(topk[b].ravel(), minlength=num_experts)
+  f = num_experts / (k * seq) * counts
+  s_sum = np.sum(s, axis=-1, keepdims=True)
+  p = np.mean(s / s_sum, axis=1)
+  loss = alpha * np.mean(np.sum(f * p, axis=-1))
+  # f is an indicator count (zero gradient); the gradient flows through P only.
+  f_b = f[:, None, :]
+  dl_ds = alpha / (batch * seq) * (f_b / s_sum - np.sum(f_b * s, axis=-1, keepdims=True) / s_sum**2)
+  # d sqrt(softplus(u)) / du = sigmoid(u) / (2 s).
+  dl_du = dl_ds / (1.0 + np.exp(-u)) / (2.0 * s)
+  return loss, dl_du
+
+
+def _tiny_v4_config(run_name, **overrides):
+  """Returns a float32 deepseek4-tiny config on CPU; `overrides` replace the defaults below."""
+  kwargs = {
+      "run_name": run_name,
+      "enable_checkpointing": False,
+      "model_name": "deepseek4-tiny",
+      "attention": "dot_product",
+      "override_model_config": True,
+      "dtype": "float32",
+      "weight_dtype": "float32",
+      "matmul_precision": "highest",
+      "float32_gate_logits": True,
+      # The seq aux loss is a function of the gate logits only, so the expert GMM backend is irrelevant here. On CPU
+      # megablox would run its Pallas kernels in interpret mode (very slow); sparse_matmul keeps the dropless
+      # sparse path via jax.lax.ragged_dot instead.
+      "megablox": False,
+      "sparse_matmul": True,
+      "per_device_batch_size": 2,
+      "max_target_length": 16,
+  }
+  kwargs.update(overrides)
+  return pyconfig.initialize([None, get_test_config_path()], **kwargs)
+
+
+def _run_routed_moe_lb_loss(cfg):
+  """Returns (lb_loss, d lb_loss / d gate kernel, gate kernel, inputs) of one routed (non-hash) MoE block."""
+  mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+  model = linen_wrappers.to_linen(
+      moe.RoutedMoE,
+      name="MoeBlock",
+      config=cfg,
+      num_experts=cfg.num_experts,
+      num_experts_per_tok=cfg.num_experts_per_tok,
+      mesh=mesh,
+      kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+      kernel_axes=("embed", "mlp"),
+      intermediate_dim=cfg.moe_mlp_dim,
+      dtype=cfg.dtype,
+  )
+  rng_model, rng_inputs = jax.random.split(jax.random.PRNGKey(11))
+  inputs = jax.random.normal(
+      rng_inputs, (cfg.per_device_batch_size * jax.device_count(), cfg.max_target_length, cfg.base_emb_dim)
+  )
+  with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+    params = linen_wrappers.init_variables(model, {"params": rng_model, "dropout": rng_model})["params"]
+
+    def loss_fn(params):
+      (_, lb_loss, _), _ = model.apply({"params": params}, inputs, mutable=["intermediates"])
+      return lb_loss
+
+    lb_loss, grads = jax.jit(jax.value_and_grad(loss_fn))(params)
+  gate_kernel = np.asarray(params["gate"]["kernel"].value, np.float64)
+  gate_grad = np.asarray(grads["gate"]["kernel"].value, np.float64)
+  return float(lb_loss), gate_grad, gate_kernel, np.asarray(inputs, np.float64)
+
+
+@functools.lru_cache(maxsize=None)
+def _sqrtsoftplus_fixture():
+  """MaxText seq aux loss/gradient for deepseek4-tiny and its float64 reference, computed once per process."""
+  cfg = _tiny_v4_config("ds4_aux_spec")
+  lb_loss, gate_grad, gate_kernel, inputs = _run_routed_moe_lb_loss(cfg)
+  logits = np.einsum("bse,ex->bsx", inputs, gate_kernel)
+  ref_loss, dl_du = reference_sqrtsoftplus_seq_aux_loss(logits, cfg.load_balance_loss_weight, cfg.num_experts_per_tok)
+  return SimpleNamespace(
+      cfg=cfg,
+      lb_loss=lb_loss,
+      gate_grad=gate_grad,
+      logits=logits,
+      ref_loss=ref_loss,
+      ref_gate_grad=np.einsum("bse,bsx->ex", inputs, dl_du),
+  )
+
+
+# Keeps the class on one xdist worker so the cached fixture is computed once.
+@pytest.mark.xdist_group("SqrtSoftplusSeqAuxLossTest")
+class SqrtSoftplusSeqAuxLossTest(unittest.TestCase):
+  """deepseek4-tiny RoutedMoE seq aux loss with Sqrt(Softplus) scores vs a float64 reference.
+
+  DeepSeek-V4 keeps the DeepSeek-V3 sequence-wise balance loss (V3 Eqs 17-20) with
+  Sqrt(Softplus) affinities s:
+    L = alpha * sum_i f_i * P_i,
+    f_i = N / (K * T) * #{t : s_{i,t} in Topk(s_{:,t}, K)} (unbiased scores),
+    P_i = mean_t s_{i,t} / sum_j s_{j,t}.
+  The reference is float64 numpy written from the paper, independent of MaxText.
+  """
+
+  def test_config_matches_spec(self):
+    # Config-only check: build the config directly instead of paying for the model fixture.
+    cfg = _tiny_v4_config("ds4_aux_spec")
+    self.assertEqual(cfg.routed_score_func, "sqrtsoftplus")
+    self.assertAlmostEqual(cfg.load_balance_loss_weight, 1e-4)
+    self.assertTrue(moe.uses_megatron_seq_aux_loss(cfg))
+
+  def test_loss_value_matches_spec(self):
+    fx = _sqrtsoftplus_fixture()
+    rel = abs(fx.lb_loss - fx.ref_loss) / abs(fx.ref_loss)
+    self.assertLessEqual(rel, 1e-5, f"maxtext={fx.lb_loss!r} spec={fx.ref_loss!r}")
+
+  def test_router_gradient_matches_spec(self):
+    fx = _sqrtsoftplus_fixture()
+    rel_l2 = np.linalg.norm(fx.gate_grad - fx.ref_gate_grad) / np.linalg.norm(fx.ref_gate_grad)
+    cosine = np.sum(fx.gate_grad * fx.ref_gate_grad) / (np.linalg.norm(fx.gate_grad) * np.linalg.norm(fx.ref_gate_grad))
+    self.assertLessEqual(rel_l2, 1e-4)
+    self.assertGreaterEqual(cosine, 0.99999)
+
+  def test_score_gradient_matches_spec(self):
+    """Gradient w.r.t. the pre-bias router logits of the loss on Sqrt(Softplus) scores."""
+    fx = _sqrtsoftplus_fixture()
+    router = _RouterStub(fx.cfg.num_experts, fx.cfg.num_experts_per_tok, fx.cfg.load_balance_loss_weight)
+
+    def loss(u):
+      return router.megatron_seq_aux_loss(jnp.sqrt(jax.nn.softplus(u)))
+
+    got = np.asarray(jax.grad(loss)(jnp.asarray(fx.logits, jnp.float32)), np.float64)
+    _, want = reference_sqrtsoftplus_seq_aux_loss(fx.logits, fx.cfg.load_balance_loss_weight, fx.cfg.num_experts_per_tok)
+    rel_l2 = np.linalg.norm(got - want) / np.linalg.norm(want)
+    cosine = np.sum(got * want) / (np.linalg.norm(got) * np.linalg.norm(want))
+    self.assertLessEqual(rel_l2, 1e-4)
+    self.assertGreaterEqual(cosine, 0.99999)
 
 
 if __name__ == "__main__":

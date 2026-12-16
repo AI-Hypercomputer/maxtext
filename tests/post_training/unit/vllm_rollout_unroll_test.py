@@ -18,20 +18,25 @@ import inspect
 from types import SimpleNamespace
 import unittest
 from unittest import mock
+from flax.traverse_util import unflatten_dict
 import numpy as np
 import pytest
 
 from maxtext.integration.vllm.maxtext_vllm_rollout import (
+    _create_model_converter,
     MaxTextVllmRollout,
+    MaxTextVllmSampler,
     prepare_direct_sync_additional_config,
     requires_maxtext_scanned_weight_unroll,
-    unroll_gemma_scanned_weights,
-    unroll_qwen_scanned_weights,
+    unroll_layers_n_blocks,
+    unroll_nested_block_scan,
+    unroll_scanned_block_weights,
     uses_maxtext_vllm_adapter,
     validate_direct_sync_layer_coverage,
 )
+from maxtext.integration.vllm.weight_converter import WeightConverter
 
-from tunix.generate.vllm_sampler import VllmConfig
+from tunix.generate.vllm_sampler import VllmConfig, VllmSampler
 from tunix.rl.rollout import base_rollout
 
 pytestmark = pytest.mark.post_training
@@ -48,12 +53,12 @@ class MockWeights:
 
 
 class GemmaScannedWeightsUnrollTest(unittest.TestCase):
-  """Verify the correctness of the unroll_gemma_scanned_weights utility."""
+  """Verify the correctness of the unroll_layers_n_blocks utility."""
 
   def test_bypasses_non_pytree_weights(self):
     """If the weights object doesn't have `to_pure_dict`, it should be returned unchanged."""
     raw_weights = {"dummy": np.ones(5)}
-    result = unroll_gemma_scanned_weights(raw_weights)
+    result = unroll_layers_n_blocks(raw_weights)
     self.assertIs(result, raw_weights)
 
   def test_bypasses_non_scanned_checkpoints(self):
@@ -67,7 +72,7 @@ class GemmaScannedWeightsUnrollTest(unittest.TestCase):
         }
     }
     weights = MockWeights(pure_dict)
-    result = unroll_gemma_scanned_weights(weights)
+    result = unroll_layers_n_blocks(weights)
     self.assertIs(result, weights)
 
   def test_correctly_unrolls_gemma_scanned_weights(self):
@@ -112,7 +117,7 @@ class GemmaScannedWeightsUnrollTest(unittest.TestCase):
         }
     }
     weights = MockWeights(pure_dict)
-    unrolled = unroll_gemma_scanned_weights(weights)
+    unrolled = unroll_layers_n_blocks(weights)
 
     # Check unrolled structure
     decoder_dict = unrolled["decoder"]
@@ -174,7 +179,7 @@ class GemmaScannedWeightsUnrollTest(unittest.TestCase):
         }
     }
     weights = MockWeights(pure_dict)
-    unrolled = unroll_gemma_scanned_weights(weights)
+    unrolled = unroll_layers_n_blocks(weights)
 
     decoder_dict = unrolled["decoder"]
     self.assertIn("layers_0", decoder_dict)
@@ -209,7 +214,7 @@ class QwenScannedWeightsUnrollTest(unittest.TestCase):
         }
     )
 
-    unrolled = unroll_qwen_scanned_weights(weights)
+    unrolled = unroll_nested_block_scan(weights)
 
     decoder = unrolled["base"]["decoder"]
     for layer_idx in range(4):
@@ -227,6 +232,99 @@ class QwenScannedWeightsUnrollTest(unittest.TestCase):
         }
     }
     self.assertEqual(validate_direct_sync_layer_coverage(unrolled, target), 4)
+
+  @pytest.mark.cpu_only
+  def test_unrolls_the_nested_local_and_global_block_scan(self):
+    """Nested `local_layers` plus `global_layer` unroll to a dense `layers_{global_idx}` run."""
+    num_blocks, num_local = 2, 3
+    cycle = num_local + 1
+    local_probe = np.zeros((2, num_blocks, num_local, 1), dtype=np.float32)
+    global_probe = np.zeros((2, num_blocks, 1), dtype=np.float32)
+    for block in range(num_blocks):
+      for slot in range(num_local):
+        local_probe[:, block, slot, :] = block * cycle + slot
+      global_probe[:, block, :] = block * cycle + num_local
+    weights = MockWeights(
+        {
+            "base": {
+                "decoder": {
+                    "layers": {
+                        "local_layers": {"probe": local_probe},
+                        "global_layer": {"probe": global_probe},
+                    },
+                    "decoder_norm": {"scale": np.ones(2)},
+                }
+            }
+        }
+    )
+
+    unrolled = unroll_nested_block_scan(weights)
+
+    decoder = unrolled["base"]["decoder"]
+    for layer_idx in range(num_blocks * cycle):
+      self.assertIn(f"layers_{layer_idx}", decoder)
+      np.testing.assert_array_equal(
+          decoder[f"layers_{layer_idx}"]["probe"],
+          np.full((2, 1), layer_idx, dtype=np.float32),
+      )
+    np.testing.assert_array_equal(decoder["decoder_norm"]["scale"], np.ones(2))
+    target = {
+        "model": {
+            "decoder": {
+                f"layers_{layer_idx}": {"probe": np.zeros((2, 1), dtype=np.float32)}
+                for layer_idx in range(num_blocks * cycle)
+            }
+        }
+    }
+    self.assertEqual(validate_direct_sync_layer_coverage(unrolled, target), num_blocks * cycle)
+
+  @pytest.mark.cpu_only
+  def test_nested_block_scan_honors_an_explicit_pattern_length(self):
+    """The global layer is the last slot of `pattern_length`, which `local_layers` must fill up to."""
+    num_blocks, num_local = 2, 3
+    weights = MockWeights(
+        {
+            "decoder": {
+                "layers": {
+                    "local_layers": {"probe": np.zeros((2, num_blocks, num_local, 1), dtype=np.float32)},
+                    "global_layer": {"probe": np.ones((2, num_blocks, 1), dtype=np.float32)},
+                }
+            }
+        }
+    )
+
+    unrolled = unroll_nested_block_scan(weights, pattern_length=num_local + 1)
+    for block in range(num_blocks):
+      np.testing.assert_array_equal(unrolled["decoder"][f"layers_{block * 4 + 3}"]["probe"], np.ones((2, 1)))
+
+    with self.assertRaisesRegex(ValueError, "hold 3 cycle slots, but pattern_length 5"):
+      unroll_nested_block_scan(weights, pattern_length=num_local + 2)
+
+  @pytest.mark.cpu_only
+  def test_rejects_the_nested_block_scan_remainder(self):
+    """Layers past the last whole cycle live in `layers_remainder`, which must not be dropped silently."""
+    weights = MockWeights(
+        {
+            "decoder": {
+                "layers": {
+                    "local_layers": {"probe": np.zeros((2, 2, 3, 1), dtype=np.float32)},
+                    "global_layer": {"probe": np.zeros((2, 2, 1), dtype=np.float32)},
+                },
+                "layers_remainder": {"local_layers": {"probe": np.zeros((2, 2, 1), dtype=np.float32)}},
+            }
+        }
+    )
+
+    with self.assertRaisesRegex(ValueError, "layers_remainder"):
+      unroll_nested_block_scan(weights)
+
+  @pytest.mark.cpu_only
+  def test_rejects_nested_local_layers_without_a_cycle_slot_axis(self):
+    """A `local_layers` tensor missing its slot axis must not be read as flat."""
+    weights = MockWeights({"decoder": {"layers": {"local_layers": {"probe": np.ones((2, 2))}}}})
+
+    with self.assertRaisesRegex(ValueError, "has no scan axis"):
+      unroll_nested_block_scan(weights)
 
   @pytest.mark.cpu_only
   def test_correctly_unrolls_homogeneous_scanned_weights(self):
@@ -249,7 +347,7 @@ class QwenScannedWeightsUnrollTest(unittest.TestCase):
         }
     )
 
-    unrolled = unroll_qwen_scanned_weights(weights)
+    unrolled = unroll_nested_block_scan(weights)
 
     decoder = unrolled["base"]["decoder"]
     for layer_idx in range(4):
@@ -283,14 +381,14 @@ class QwenScannedWeightsUnrollTest(unittest.TestCase):
     )
 
     with self.assertRaisesRegex(ValueError, "disagree on scan length"):
-      unroll_qwen_scanned_weights(weights)
+      unroll_nested_block_scan(weights)
 
   @pytest.mark.cpu_only
   def test_invalid_scan_axis_formats_non_string_parameter_path(self):
     weights = MockWeights({"decoder": {"layers": {"layer_0": {0: np.ones((2, 1))}}}})
 
     with self.assertRaisesRegex(ValueError, r"decoder\.layers\.layer_0\.0"):
-      unroll_qwen_scanned_weights(weights, scan_axis=2, pattern_length=1)
+      unroll_nested_block_scan(weights, scan_axis=2, pattern_length=1)
 
   @pytest.mark.cpu_only
   def test_supports_nondefault_axis_and_sparse_slots(self):
@@ -300,7 +398,7 @@ class QwenScannedWeightsUnrollTest(unittest.TestCase):
     )
     weights = MockWeights({"decoder": {"layers": {"layer_1": {"probe": slot_1}}}})
 
-    unrolled = unroll_qwen_scanned_weights(weights, scan_axis=0, pattern_length=2)
+    unrolled = unroll_nested_block_scan(weights, scan_axis=0, pattern_length=2)
 
     self.assertNotIn("layers_0", unrolled["decoder"])
     np.testing.assert_array_equal(unrolled["decoder"]["layers_1"]["probe"], np.full((2, 1), 1))
@@ -348,6 +446,143 @@ class QwenScannedWeightsUnrollTest(unittest.TestCase):
     target = {"model": {"decoder": {"layers_0": {"mlp": {"routed_experts": {"wi": np.zeros((2, 3, 8))}}}}}}
 
     self.assertEqual(validate_direct_sync_layer_coverage(source, target), 1)
+
+
+class ScannedBlockUnrollDispatchTest(unittest.TestCase):
+  """Verify `unroll_scanned_block_weights` picks the unroll from the tree structure, not the model name."""
+
+  @pytest.mark.cpu_only
+  def test_unrolls_moe_blocks_without_an_mlp_wi_0(self):
+    """b/584148200: GPT-OSS and Llama 4 blocks have no `mlp.wi_0`, which the scan length was read from."""
+    num_blocks, block_length = 3, 2
+    # `wo[j][:, i, :]` is layer `j` of block `i`, i.e. physical layer `i * block_length + j`.
+    wo = [
+        np.stack([np.full((4, 2), i * block_length + j) for i in range(num_blocks)], axis=1) for j in range(block_length)
+    ]
+    weights = {"decoder": {"layers": {f"layers_{j}": {"GptOssMlp": {"wo": wo[j]}} for j in range(block_length)}}}
+
+    decoder = unroll_scanned_block_weights(weights)["decoder"]
+
+    self.assertCountEqual(decoder, [f"layers_{n}" for n in range(num_blocks * block_length)])
+    for n in range(num_blocks * block_length):
+      np.testing.assert_array_equal(decoder[f"layers_{n}"]["GptOssMlp"]["wo"], np.full((4, 2), n))
+
+  @pytest.mark.cpu_only
+  def test_unrolls_the_nested_block_scan_under_scanned_blocks(self):
+    """b/584148367: Gemma 4 nests Qwen 3.5's `local_layers`/`global_layer` scan under `scanned_blocks`."""
+    num_blocks, num_local = 2, 2
+    cycle = num_local + 1
+    local_probe = np.zeros((2, num_blocks, num_local, 1), dtype=np.float32)
+    global_probe = np.zeros((2, num_blocks, 1), dtype=np.float32)
+    for block in range(num_blocks):
+      for slot in range(num_local):
+        local_probe[:, block, slot, :] = block * cycle + slot
+      global_probe[:, block, :] = block * cycle + num_local
+    weights = {
+        "decoder": {
+            "scanned_blocks": {
+                "local_layers": {"probe": local_probe},
+                "global_layer": {"probe": global_probe},
+            }
+        }
+    }
+
+    decoder = unroll_scanned_block_weights(weights)["decoder"]
+
+    self.assertCountEqual(decoder, [f"layers_{n}" for n in range(num_blocks * cycle)])
+    for n in range(num_blocks * cycle):
+      np.testing.assert_array_equal(decoder[f"layers_{n}"]["probe"], np.full((2, 1), n, dtype=np.float32))
+
+  @pytest.mark.cpu_only
+  def test_leaves_a_homogeneous_stack_for_tunix(self):
+    weights = {"decoder": {"layers": {"mlp": {"wo": np.zeros((4, 3, 2))}}}}
+    self.assertIs(unroll_scanned_block_weights(weights), weights)
+
+  @pytest.mark.cpu_only
+  def test_rejects_scanned_blocks_after_unscanned_layers(self):
+    """Ming and HY4 keep unscanned layers before their scanned blocks, which must not overwrite them."""
+    weights = {
+        "decoder": {
+            "layers_0": {"mlp": {"wo": np.zeros((4, 2))}},
+            "scanned_blocks": {"layers_0": {"mlp": {"wo": np.ones((4, 3, 2))}}},
+        }
+    }
+    with self.assertRaisesRegex(ValueError, "would overwrite unscanned layers"):
+      unroll_scanned_block_weights(weights)
+
+
+class ScannedSourceLayerCoverageTest(unittest.TestCase):
+  """Verify the coverage check accepts scanned sources that Tunix unrolls itself.
+
+  MaxText unrolls scanned blocks before the direct sync; a homogeneous scan
+  (e.g. Llama) keeps `decoder.layers.*` stacked on the scan axis and Tunix's
+  `transfer_state_directly` slices layer N out for `layers_N`.
+  """
+
+  _PER_LAYER_PARAMS = (
+      ("mlp", "wi_0", "kernel"),
+      ("mlp", "wo", "kernel"),
+      ("pre_self_attention_layer_norm", "scale"),
+      ("self_attention", "query", "kernel"),
+  )
+
+  def _scanned_llama_trees(self, num_layers, drop_from_source=()):
+    """Builds a Llama-style scanned source and the matching unscanned rollout target."""
+    source_flat = {("base", "decoder", "decoder_norm", "scale"): np.ones((2,))}
+    target_flat = {("model", "decoder", "decoder_norm", "scale"): np.zeros((2,))}
+    for param in self._PER_LAYER_PARAMS:
+      if param not in drop_from_source:
+        # param_scan_axis=1: the layer axis sits after the leading feature dim.
+        source_flat[("base", "decoder", "layers") + param] = np.ones((2, num_layers, 3))
+      for i in range(num_layers):
+        target_flat[("model", "decoder", f"layers_{i}") + param] = np.zeros((2, 3))
+    return unflatten_dict(source_flat), unflatten_dict(target_flat)
+
+  @pytest.mark.cpu_only
+  def test_accepts_homogeneous_scanned_source(self):
+    source, target = self._scanned_llama_trees(num_layers=3)
+
+    self.assertEqual(validate_direct_sync_layer_coverage(source, target), 3 * len(self._PER_LAYER_PARAMS))
+
+  @pytest.mark.cpu_only
+  def test_rejects_scanned_source_missing_a_target_parameter(self):
+    source, target = self._scanned_llama_trees(num_layers=2, drop_from_source=(("mlp", "wo", "kernel"),))
+
+    with self.assertRaisesRegex(ValueError, r"matched 6/8 target layer parameters.*decoder\.layers_0\.mlp\.wo\.kernel"):
+      validate_direct_sync_layer_coverage(source, target)
+
+  @pytest.mark.cpu_only
+  def test_accepts_implicitly_stacked_source(self):
+    source = {"base": {"decoder": {"probe": np.ones((2, 2, 3))}}}
+    target = {"model": {"decoder": {"layers_0": {"probe": np.zeros((2, 3))}, "layers_1": {"probe": np.zeros((2, 3))}}}}
+
+    self.assertEqual(validate_direct_sync_layer_coverage(source, target), 2)
+
+  @pytest.mark.cpu_only
+  def test_accepts_scanned_split_moe_weights_for_prefused_target(self):
+    experts = {"wi_0": np.ones((4, 2, 3, 5)), "wi_1": np.ones((4, 2, 3, 5))}
+    source = {"base": {"decoder": {"layers": {"mlp": {"routed_experts": experts}}}}}
+    target = {
+        "model": {"decoder": {f"layers_{i}": {"mlp": {"routed_experts": {"wi": np.zeros((4, 3, 10))}}} for i in range(2)}}
+    }
+
+    self.assertEqual(validate_direct_sync_layer_coverage(source, target), 2)
+
+  @pytest.mark.cpu_only
+  def test_sampler_leaves_scanned_llama_weights_for_tunix(self):
+    """Regression: llama3.1-70b direct sync failed with `matched 0/720 target layer parameters`."""
+    sampler = object.__new__(MaxTextVllmSampler)
+    sampler._direct_maxtext_sync = True  # pylint: disable=protected-access
+    sampler._is_qwen = False  # pylint: disable=protected-access
+    source, target = self._scanned_llama_trees(num_layers=2)
+
+    with (
+        mock.patch.object(MaxTextVllmSampler, "transformer_state", new_callable=mock.PropertyMock, return_value=target),
+        mock.patch.object(VllmSampler, "update_params") as tunix_update_params,
+    ):
+      sampler.update_params(source, filter_types=None)
+
+    tunix_update_params.assert_called_once_with(source, None)
 
 
 class DirectSyncRolloutConfigTest(unittest.TestCase):
@@ -565,3 +800,60 @@ class MaxTextAdapterSelectionTest(unittest.TestCase):
 
     self.assertFalse(requires_maxtext_scanned_weight_unroll(native_config))
     self.assertFalse(requires_maxtext_scanned_weight_unroll(unscanned_config))
+
+  @pytest.mark.cpu_only
+  def test_qwen35_direct_weight_converter_selection(self):
+    cfg = SimpleNamespace(
+        model_name="qwen3.5-35b-a3b",
+        rollout_tensor_parallelism=8,
+        num_decoder_layers=8,
+        inhomogeneous_layer_cycle_interval=4,
+        param_scan_axis=1,
+        kv_tp_size=1,
+        moe_mlp_tp_size=1,
+        fp8_moe=False,
+        rollout_fp8_moe=False,
+        dtype="bfloat16",
+    )
+    conv = _create_model_converter(
+        "qwen3.5-35b-a3b",
+        config=cfg,
+        mesh=None,
+        use_hf_mapping=False,
+        use_weight_converter=True,
+    )
+    self.assertIsInstance(conv, WeightConverter)
+    self.assertIsNone(conv.rules)
+
+  @pytest.mark.cpu_only
+  def test_sampler_preserves_user_sharding_strategy(self):
+    sampler = object.__new__(MaxTextVllmSampler)
+    mesh = SimpleNamespace(
+        shape={"data": 1, "model": 8},
+        device_ids=np.arange(8).reshape(1, 8),
+    )
+    config = VllmConfig(
+        init_with_random_weights=True,
+        hbm_utilization=0.35,
+        lora_config=None,
+        mesh=mesh,
+        tensor_parallel_size=8,
+        data_parallel_size=1,
+        expert_parallel_size=1,
+        enable_dp_attention=False,
+        additional_config={
+            "sharding": {
+                "sharding_strategy": {
+                    "enable_dp_attention": False,
+                    "tensor_parallelism": 4,
+                    "expert_parallelism": 2,
+                }
+            }
+        },
+    )
+    args = sampler._vllm_config(config)  # pylint: disable=protected-access
+    strategy = args["additional_config"]["sharding"]["sharding_strategy"]
+    self.assertEqual(strategy["tensor_parallelism"], 4)
+    self.assertEqual(strategy["expert_parallelism"], 2)
+    self.assertFalse(strategy["enable_dp_attention"])
+    self.assertEqual(strategy["device_indexes"], list(range(8)))

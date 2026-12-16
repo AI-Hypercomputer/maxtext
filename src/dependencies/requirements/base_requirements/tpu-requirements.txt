@@ -1,2 +1,4 @@
 -r requirements.txt
-flax>=0.12.10
+diffusers>=0.42.1
+flax>=0.12.12
+tokamax>=0.0.18,!=0.1.0

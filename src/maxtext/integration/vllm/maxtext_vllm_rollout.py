@@ -22,22 +22,25 @@ converters and scanned MaxText-to-MaxText state unrolling. The converters handle
   - Layer-norm and LM-head transposes
 """
 
-import ast
 import contextlib
 import copy
 import inspect
-import json
 import logging
 import re
 import time
 import traceback
-from typing import Any, Optional, Tuple
+from typing import Any, NamedTuple, Optional, Tuple
 
 from flax import nnx
 from flax.traverse_util import flatten_dict, unflatten_dict
 import jax
 import jax.numpy as jnp
-from maxtext.integration.vllm.convert_utils import MOE_MLP_WEIGHTS, _sharding_summary
+from maxtext.integration.vllm.convert_utils import (
+    MOE_MLP_WEIGHTS,
+    _as_dict,
+    _sharding_summary,
+    uses_maxtext_vllm_adapter,
+)
 from maxtext.integration.vllm.torchax_converter.gemma4_moe import Gemma4MaxTextToVLLMConverter
 from maxtext.integration.vllm.torchax_converter.qwen35_moe import Qwen35MaxTextToVLLMConverter
 from maxtext.integration.vllm.torchax_converter.qwen3_moe import Qwen3MaxTextToVLLMConverter
@@ -85,135 +88,6 @@ def _patch_tunix_moe_weight_keys() -> None:
 _patch_tunix_moe_weight_keys()
 
 
-# Maps id(rollout_array) -> id(source_array) from the most recent direct sync so
-# `_delete_target_buffers` can skip deleting rollout arrays that may still alias
-# an unchanged source buffer on Pathways (where `unsafe_buffer_pointer()` is
-# unavailable and `sidechannel_reshard` can return a new `jax.Array` wrapper
-# backed by the same IFRT buffer when source/target shardings match).
-_SYNCED_TGT_TO_SRC_ID: dict[int, int] = {}
-
-
-def _leaf_array_ids(tree: Any) -> tuple[int, ...]:
-  """Returns ordered Python ids of array-like leaves in a PyTree / NNX state."""
-  ids = []
-  for leaf in jax.tree_util.tree_leaves(tree):
-    arr = leaf.value if hasattr(leaf, "value") else leaf
-    if hasattr(arr, "shape"):
-      ids.append(id(arr))
-  return tuple(ids)
-
-
-def _patch_tunix_delete_target_buffers() -> None:
-  """Protects source-aliased rollout buffers when unsafe_buffer_pointer is unavailable (Pathways).
-
-  Tunix's `tunix.generate.utils._delete_target_buffers` skips alias detection
-  whenever `_collect_src_buffer_ids` returns `None` (Pathways does not expose
-  PjRt `unsafe_buffer_pointer()`). On colocated Pathways runs where initial
-  `load_checkpoint` zero-copy aliases same-sharding leaves from `actor_model`
-  into vLLM state (potentially wrapped in a new `jax.Array` handle by
-  `sidechannel_reshard`), a subsequent `update_params` before those actor
-  buffers are replaced (e.g., Pre-RL evaluation when `num_test_batches > 0`,
-  or frozen base weights) deletes live `actor_model` buffers and aborts
-  `pathways-proxy` with `Check failed: !args[i]->IsDeleted()`.
-  """
-  orig_fn = getattr(tunix_utils, "_delete_target_buffers", None)  # pylint: disable=protected-access
-  if orig_fn is None or getattr(orig_fn, "_maxtext_alias_safe_patched", False):
-    return
-
-  def _alias_safe_delete_target_buffers(spec_flat, src_flat):
-    src_obj_ids = {id(val.value if hasattr(val, "value") else val) for val in src_flat.values()}
-    safe_spec_flat = {}
-    skipped = 0
-    for key, tgt_val in spec_flat.items():
-      tgt_arr = tgt_val.value if hasattr(tgt_val, "value") else tgt_val
-      tgt_id = id(tgt_arr)
-      origin_src_id = _SYNCED_TGT_TO_SRC_ID.get(tgt_id)
-      if tgt_id in src_obj_ids or (origin_src_id is not None and origin_src_id in src_obj_ids):
-        skipped += 1
-        continue
-      safe_spec_flat[key] = tgt_val
-    if skipped:
-      logging.debug(
-          "MaxTextVllmRollout: preserved %d source-aliased rollout buffers during weight sync.",
-          skipped,
-      )
-    return orig_fn(safe_spec_flat, src_flat)
-
-  _alias_safe_delete_target_buffers._maxtext_alias_safe_patched = True  # pylint: disable=protected-access
-  tunix_utils._delete_target_buffers = _alias_safe_delete_target_buffers  # pylint: disable=protected-access
-  logging.info("Patched tunix _delete_target_buffers with origin-tracked alias protection for Pathways.")
-
-
-def _patch_tpu_inference_sampling_transforms(sampling_module: Any = None) -> bool:
-  """Skips binary-search top-k/top-p masks in tpu_inference when disabled for the batch.
-
-  Upstream `tpu_inference.layers.jax.sample.sampling._apply_sampling_transforms`
-  executes both 32-step `topk_mask` and 33-step `topp_mask` full-vocabulary
-  binary searches unconditionally and discards disabled branches via `jnp.where`.
-  Guarding each mask with `jax.lax.cond` preserves bitwise-identical logits for
-  every `(temperature, top_k, top_p)` combination while avoiding 65 full-vocab
-  reductions per decode token during pure-temperature RL sampling
-  (`top_k <= 0`, `top_p >= 1.0`).
-  """
-  if sampling_module is None:
-    try:
-      from tpu_inference.layers.jax.sample import sampling as sampling_module  # pylint: disable=import-outside-toplevel
-    except ImportError:
-      return False
-
-  orig_fn = getattr(sampling_module, "_apply_sampling_transforms", None)
-  topk_mask_fn = getattr(sampling_module, "topk_mask", None)
-  topp_mask_fn = getattr(sampling_module, "topp_mask", None)
-  if orig_fn is None or topk_mask_fn is None or topp_mask_fn is None:
-    return False
-  if getattr(orig_fn, "_maxtext_cond_patched", False):
-    return False
-
-  def _cond_apply_sampling_transforms(logits: jax.Array, tpu_sampling_metadata: Any) -> jax.Array:
-    if not tpu_sampling_metadata.do_sampling:
-      return logits
-
-    temperatures = tpu_sampling_metadata.temperature.astype(logits.dtype)
-    temperatures = jnp.expand_dims(temperatures, axis=-1)
-    logits = logits / temperatures
-
-    top_k = tpu_sampling_metadata.top_k
-    logits = jax.lax.cond(
-        jnp.any(top_k > 0),
-        lambda op: jnp.where(
-            jnp.expand_dims(op[1] > 0, axis=-1),
-            topk_mask_fn(op[0], op[1], replace_val=-1e12),
-            op[0],
-        ),
-        lambda op: op[0],
-        (logits, top_k),
-    )
-
-    top_p = tpu_sampling_metadata.top_p
-    logits = jax.lax.cond(
-        jnp.any(top_p < 1.0),
-        lambda op: jnp.where(
-            jnp.expand_dims(op[1] < 1.0, axis=-1),
-            topp_mask_fn(op[0], op[1], replace_val=-1e12),
-            op[0],
-        ),
-        lambda op: op[0],
-        (logits, top_p),
-    )
-    return logits
-
-  _cond_apply_sampling_transforms._maxtext_cond_patched = True  # pylint: disable=protected-access
-  sampling_module._apply_sampling_transforms = _cond_apply_sampling_transforms  # pylint: disable=protected-access
-  logging.info(
-      "Patched tpu_inference _apply_sampling_transforms to short-circuit disabled top-k/top-p masks via jax.lax.cond."
-  )
-  return True
-
-
-_patch_tunix_delete_target_buffers()
-_patch_tpu_inference_sampling_transforms()
-
-
 def _rule_table_for(model_name: str):
   """Maps a MaxText model name to its torchax rule table.
 
@@ -222,6 +96,8 @@ def _rule_table_for(model_name: str):
   """
   if model_name == "qwen3-0.6b":
     return MODEL_TO_CONVERSION_RULES["qwen3"]
+  if model_name.startswith("qwen3.5"):
+    return None
   return _NO_RULE_TABLE
 
 
@@ -283,40 +159,6 @@ def _create_model_converter(
   return None
 
 
-def _as_dict(value: Any) -> dict:
-  """Coerces a config blob to a dict; it arrives as JSON, a repr, or a DictConfig."""
-  if isinstance(value, dict):
-    return value
-  if isinstance(value, str):
-    for parse in (json.loads, ast.literal_eval):
-      try:
-        parsed = parse(value)
-      except (ValueError, SyntaxError):
-        continue
-      if isinstance(parsed, dict):
-        return parsed
-    logging.warning("Could not parse vllm_additional_config: %.120s", value)
-    return {}
-  if type(value).__name__ == "DictConfig":
-    from omegaconf import OmegaConf  # pylint: disable=import-outside-toplevel
-
-    return OmegaConf.to_container(value, resolve=True)
-  return {}
-
-
-def uses_maxtext_vllm_adapter(config: Any) -> bool:
-  """Returns whether vLLM is configured to instantiate MaxTextForCausalLM."""
-  overrides = getattr(config, "vllm_hf_overrides", None)
-  if isinstance(overrides, str):
-    return "MaxTextForCausalLM" in overrides
-  if isinstance(overrides, dict):
-    architectures = overrides.get("architectures", ())
-    if isinstance(architectures, str):
-      architectures = (architectures,)
-    return "MaxTextForCausalLM" in architectures
-  return False
-
-
 def requires_maxtext_scanned_weight_unroll(config: Any) -> bool:
   """Returns whether direct MaxText-to-MaxText sync needs a custom unroll."""
   return bool(getattr(config, "scan_layers", False) and uses_maxtext_vllm_adapter(config))
@@ -338,7 +180,7 @@ def prepare_direct_sync_additional_config(
   Tunix's direct-sync MoE fusion builds the required per-shard layout once at
   weight-load time when the target exposes a prefused ``wi`` parameter.
   """
-  if not direct_maxtext_sync or num_experts <= 1:
+  if not direct_maxtext_sync or num_experts <= 1 or tensor_parallel_size <= 1:
     return additional_config
 
   prepared = copy.deepcopy(additional_config) if additional_config is not None else {}
@@ -346,19 +188,12 @@ def prepare_direct_sync_additional_config(
   if not isinstance(maxtext_overrides, dict):
     raise ValueError("vLLM additional_config.maxtext_config must be a dictionary for direct MaxText sync.")
 
-  if tensor_parallel_size > 1:
-    if not maxtext_overrides.get("prefuse_moe_weights", False):
-      logging.info(
-          "MaxTextVllmRollout: enabling prefuse_moe_weights for correct MoE gate/up layout with TP=%d.",
-          tensor_parallel_size,
-      )
-    maxtext_overrides["prefuse_moe_weights"] = True
-  elif "prefuse_moe_weights" not in maxtext_overrides:
+  if not maxtext_overrides.get("prefuse_moe_weights", False):
     logging.info(
-        "MaxTextVllmRollout: enabling prefuse_moe_weights by default for MoE rollout (TP=1) to avoid "
-        "per-step wi_0/wi_1 concatenation."
+        "MaxTextVllmRollout: enabling prefuse_moe_weights for correct MoE gate/up layout with TP=%d.",
+        tensor_parallel_size,
     )
-    maxtext_overrides["prefuse_moe_weights"] = True
+  maxtext_overrides["prefuse_moe_weights"] = True
   return prepared
 
 
@@ -372,12 +207,15 @@ def _find_scanned_layer_idx(key_tuple, container_names=("layers", "scanned_block
 
 
 def validate_direct_sync_layer_coverage(source, target) -> int:
-  """Fail if an unrolled source would leave MaxText target layers untouched.
+  """Fail if a direct-sync source would leave MaxText target layers untouched.
 
   Tunix intentionally intersects direct-sync trees. For heterogeneous Qwen
   scans, a schema error can therefore skip every transformer layer without an
   exception. This check runs on the initial full-parameter load and requires
-  every unscanned target-layer parameter path to exist in the source.
+  every unscanned target-layer parameter path to be reachable from the source:
+  either directly (sources MaxText already unrolled, e.g. Gemma and Qwen) or
+  through the scanned-layer lookup of Tunix's `transfer_state_directly`, which
+  unrolls the homogeneous scans MaxText leaves stacked (e.g. Llama).
   """
 
   def to_pure_params(state):
@@ -402,21 +240,33 @@ def validate_direct_sync_layer_coverage(source, target) -> int:
   source_flat = flatten_dict(source)
   target_flat = flatten_dict(target)
 
-  def is_unscanned_layer_path(path):
-    return any(isinstance(part, str) and re.fullmatch(r"layers_\d+", part) for part in path)
+  def unscanned_layer_index(path):
+    """Position of the first `layers_N` component of `path`, or -1."""
+    for i, part in enumerate(path):
+      if isinstance(part, str) and re.fullmatch(r"layers_\d+", part):
+        return i
+    return -1
 
-  source_layer_keys = {key for key in source_flat if is_unscanned_layer_path(key)}
-  target_layer_keys = {key for key in target_flat if is_unscanned_layer_path(key)}
+  source_keys = set(source_flat)
+  target_layer_keys = {key for key in target_flat if unscanned_layer_index(key) != -1}
 
-  def source_covers(target_key):
-    if target_key in source_layer_keys:
-      return True
+  def has_split_wi(key):
     # Tunix fuses split training weights into the inference-only prefused
     # parameter before transfer. Treat the pair as coverage for target `wi`.
-    if target_key and target_key[-1] == "wi":
-      prefix = target_key[:-1]
-      return prefix + ("wi_0",) in source_layer_keys and prefix + ("wi_1",) in source_layer_keys
-    return False
+    return key[-1] == "wi" and key[:-1] + ("wi_0",) in source_keys and key[:-1] + ("wi_1",) in source_keys
+
+  def source_covers(target_key):
+    if target_key in source_keys or has_split_wi(target_key):
+      return True
+    if target_key and str(target_key[-1]).endswith("_scale"):
+      return source_covers(target_key[:-1] + (str(target_key[-1])[:-6],))
+    # Mirror the fallback of Tunix's `transfer_state_directly`: a target
+    # `layers_N` is slice N of a scanned `layers` container (standard MaxText)
+    # or of an implicit stack without one. Only the former fuses split MoE.
+    idx = unscanned_layer_index(target_key)
+    scanned_key = target_key[:idx] + ("layers",) + target_key[idx + 1 :]
+    implicit_key = target_key[:idx] + target_key[idx + 1 :]
+    return scanned_key in source_keys or implicit_key in source_keys or has_split_wi(scanned_key)
 
   missing = {key for key in target_layer_keys if not source_covers(key)}
   if not target_layer_keys or missing:
@@ -434,25 +284,49 @@ def validate_direct_sync_layer_coverage(source, target) -> int:
   return len(target_layer_keys)
 
 
-def _find_qwen_scanned_layer_idx(key_tuple):
-  """Finds a Qwen scanned block path like `layers.layer_0` or `layers.moe_block`."""
+_NESTED_LOCAL = "local_layers"
+_NESTED_GLOBAL = "global_layer"
+
+
+class _NestedScanRef(NamedTuple):
+  """Where a nested block scan parameter sits, and how it maps onto cycle slots."""
+
+  container_idx: int
+  slot_idx: Optional[int]
+  consumed: int
+  nested: bool
+  trailing: bool
+
+
+_NO_NESTED_SCAN = _NestedScanRef(-1, -1, 0, False, False)
+
+
+def _find_nested_scanned_layer_idx(key_tuple) -> _NestedScanRef:
+  """Finds a scanned block path like `layers.local_layers`, `layers.layer_0` or `scanned_blocks.global_layer`."""
   for i in range(len(key_tuple) - 1):
-    if key_tuple[i] != "layers" or not isinstance(key_tuple[i + 1], str):
+    if key_tuple[i] not in ("layers", "scanned_blocks") or not isinstance(key_tuple[i + 1], str):
       continue
-    if key_tuple[i + 1].startswith("layers_"):
+    name = key_tuple[i + 1]
+    if name == _NESTED_LOCAL:
+      return _NestedScanRef(i, None, 2, True, False)
+    if name == _NESTED_GLOBAL:
+      return _NestedScanRef(i, None, 2, False, True)
+    # Under `scanned_blocks`, only Gemma 4's nested local/global scan is this layout.
+    if key_tuple[i] != "layers" or name.startswith("layers_"):
       continue
-    match = re.fullmatch(r"layer_(\d+)", key_tuple[i + 1])
+    match = re.fullmatch(r"layer_(\d+)", name)
     if match:
-      return i, int(match.group(1)), 2
-    return i, 0, 1
-  return -1, -1, 0
+      return _NestedScanRef(i, int(match.group(1)), 2, False, False)
+    return _NestedScanRef(i, 0, 1, False, False)
+  return _NO_NESTED_SCAN
 
 
-def unroll_qwen_scanned_weights(weights, scan_axis: int = 1, pattern_length: Optional[int] = None):
-  """Unroll Qwen's heterogeneous or homogeneous scanned blocks for an unscanned MaxText target.
+def unroll_nested_block_scan(weights, scan_axis: int = 1, pattern_length: Optional[int] = None):
+  """Unroll nested (Qwen 3 Next/3.5, Gemma 4) or homogeneous (Qwen 3) scanned blocks for an unscanned MaxText target.
 
-  Qwen 3 Next/3.5 training stores a repeating layer cycle as
-  `decoder.layers.layer_{slot}`, with repetitions stacked on `scan_axis`.
+  Qwen 3 Next/3.5 training nests two scans: `decoder.layers.local_layers` holds the cycle's linear-attention
+  layers with the slot on `scan_axis + 1`, and `decoder.layers.global_layer` holds the trailing full-attention layer.
+  Gemma 4 nests the same two scans (sliding-window layers, then the global layer) under `decoder.scanned_blocks`.
   Qwen 3 base training stores homogeneous layers as `decoder.layers.*` stacked on `scan_axis`.
   The inference model stores every layer as a direct decoder attribute named
   `layers_{global_index}`. Tunix's generic direct-sync mapper cannot bridge
@@ -479,53 +353,91 @@ def unroll_qwen_scanned_weights(weights, scan_axis: int = 1, pattern_length: Opt
   scanned_keys = []
   slot_indices = set()
   scan_lengths = set()
+  local_widths = set()
+  has_trailing = False
   for key, value in flat_w.items():
-    container_idx, slot_idx, consumed = _find_qwen_scanned_layer_idx(key)
-    if container_idx == -1 or "dropout" in key or "rngs" in key:
+    if "layers_remainder" in key and "dropout" not in key and "rngs" not in key:
+      # Like MaxTextToMaxTextConverter and raiden_unscan, which reject such a layer count up front.
+      raise ValueError(
+          f"Nested block scan parameter {'.'.join(map(str, key))} is in `layers_remainder`: unrolling the layers past "
+          "the last whole cycle is not supported, so num_decoder_layers must be a multiple of the cycle."
+      )
+    ref = _find_nested_scanned_layer_idx(key)
+    if ref.container_idx == -1 or "dropout" in key or "rngs" in key:
       continue
-    if not hasattr(value, "shape") or len(value.shape) <= scan_axis:
-      raise ValueError(f"Qwen scanned parameter {'.'.join(map(str, key))} has no scan axis {scan_axis}: {value!r}")
-    scanned_keys.append((key, value, container_idx, slot_idx, consumed))
-    slot_indices.add(slot_idx)
+    min_ndim = scan_axis + 2 if ref.nested else scan_axis + 1
+    if not hasattr(value, "shape") or len(value.shape) < min_ndim:
+      raise ValueError(f"Nested block scan parameter {'.'.join(map(str, key))} has no scan axis {scan_axis}: {value!r}")
+    scanned_keys.append((key, value, ref))
     scan_lengths.add(value.shape[scan_axis])
+    if ref.nested:
+      local_widths.add(value.shape[scan_axis + 1])
+      slot_indices.update(range(value.shape[scan_axis + 1]))
+    elif ref.trailing:
+      has_trailing = True
+    else:
+      slot_indices.add(ref.slot_idx)
 
   if not scanned_keys:
     return weights
+
+  if len(local_widths) > 1:
+    raise ValueError(f"Nested `local_layers` parameters disagree on cycle width: {sorted(local_widths)}")
+  if pattern_length is None:
+    trailing_slot = (max(slot_indices) + 1) if slot_indices else 0
+  else:
+    if local_widths and local_widths != {pattern_length - 1}:
+      raise ValueError(
+          f"Nested `local_layers` hold {local_widths.pop()} cycle slots, but pattern_length {pattern_length} "
+          f"leaves {pattern_length - 1} before the global layer"
+      )
+    trailing_slot = pattern_length - 1
+  if has_trailing:
+    slot_indices.add(trailing_slot)
 
   if pattern_length is None:
     expected_slots = set(range(max(slot_indices) + 1))
     if slot_indices != expected_slots:
       raise ValueError(
-          f"Qwen scanned layer slots must be contiguous when pattern_length is omitted; found {sorted(slot_indices)}"
+          f"Scanned layer slots must be contiguous when pattern_length is omitted; found {sorted(slot_indices)}"
       )
     pattern_length = len(slot_indices)
   elif pattern_length <= max(slot_indices):
-    raise ValueError(f"Qwen scanned layer slot {max(slot_indices)} is outside configured pattern length {pattern_length}")
+    raise ValueError(f"Scanned layer slot {max(slot_indices)} is outside configured pattern length {pattern_length}")
   if len(scan_lengths) != 1:
-    raise ValueError(f"Qwen scanned parameters disagree on scan length: {sorted(scan_lengths)}")
+    raise ValueError(f"Nested block scan parameters disagree on scan length: {sorted(scan_lengths)}")
 
   scan_length = scan_lengths.pop()
-  scanned_key_paths = {key for key, _, _, _, _ in scanned_keys}
+  scanned_key_paths = {key for key, _, _ in scanned_keys}
   new_flat_w = {key: value for key, value in flat_w.items() if key not in scanned_key_paths}
 
-  for key, value, container_idx, slot_idx, consumed in scanned_keys:
-    prefix = key[:container_idx]
-    suffix = key[container_idx + consumed :]
+  for key, value, ref in scanned_keys:
+    prefix = key[: ref.container_idx]
+    suffix = key[ref.container_idx + ref.consumed :]
+    if ref.nested:
+      slots = tuple(range(value.shape[scan_axis + 1]))
+    else:
+      slots = (trailing_slot if ref.trailing else ref.slot_idx,)
     for repetition in range(scan_length):
-      global_idx = repetition * pattern_length + slot_idx
-      new_key = prefix + (f"layers_{global_idx}",) + suffix
-      new_flat_w[new_key] = jnp.take(value, repetition, axis=scan_axis)
+      block = jax.lax.index_in_dim(value, repetition, axis=scan_axis, keepdims=False)
+      for local_idx, slot_idx in enumerate(slots):
+        global_idx = repetition * pattern_length + slot_idx
+        new_key = prefix + (f"layers_{global_idx}",) + suffix
+        # Taking the block collapsed `scan_axis`, so the nested slot axis has shifted down into it.
+        new_flat_w[new_key] = (
+            jax.lax.index_in_dim(block, local_idx, axis=scan_axis, keepdims=False) if ref.nested else block
+        )
 
   logging.info(
-      "MaxTextVllmSampler: unrolled %d Qwen tensor components across %d layers for direct MaxText weight sync.",
+      "MaxTextVllmSampler: unrolled %d nested block scan components across %d layers for direct MaxText weight sync.",
       len(scanned_key_paths),
       scan_length * pattern_length,
   )
   return unflatten_dict(new_flat_w)
 
 
-def unroll_gemma_scanned_weights(weights):
-  """Workaround for tunix unstacking bug with Gemma 3/4 scanned blocks.
+def unroll_layers_n_blocks(weights):
+  """Unrolls block scans whose layers are named `layers_N` (Gemma 3, OLMo 3, GPT-OSS, Llama 4).
 
   tunix fails to map nested layers like `layers.layers_0` to `layers_X`
   if the target expects integer keys (as in nnx.List).
@@ -545,13 +457,13 @@ def unroll_gemma_scanned_weights(weights):
 
   logging.debug("MaxTextVllmSampler: First 5 keys in flat_w: %s", list(flat_w.keys())[:5])
 
-  # Check if this is actually a scanned Gemma 3/4 checkpoint
+  # Check if this is actually a scanned `layers_N` block structure
   is_gemma_scanned = any(_find_scanned_layer_idx(k)[0] != -1 for k in flat_w)
 
   if not is_gemma_scanned:
     return weights
 
-  logging.info("MaxTextVllmSampler: Detected Gemma scanned weights structure. Unrolling along axis 1...")
+  logging.info("MaxTextVllmSampler: Detected scanned `layers_N` blocks. Unrolling along axis 1...")
 
   # Determine attention pattern length and scan length
   pattern_keys = set()
@@ -561,14 +473,15 @@ def unroll_gemma_scanned_weights(weights):
     if container_idx != -1 and name != "layers_remainder":
       layer_sub_idx = int(k[container_idx + 1].split("layers_")[1])
       pattern_keys.add(layer_sub_idx)
-      if hasattr(v, "shape") and len(v.shape) >= 2:
-        if "mlp" in k and "wi_0" in k:
-          scan_length = max(scan_length, v.shape[1])
+      # Every parameter of a scanned block is stacked on axis 1. Read the scan length from all of them: MoE blocks
+      # have no `mlp.wi_0` (GPT-OSS names its MLP `GptOssMlp`, Llama 4 `Llama4MoEBlock_0`).
+      if hasattr(v, "shape") and len(v.shape) >= 2 and "dropout" not in k and "rngs" not in k:
+        scan_length = max(scan_length, v.shape[1])
 
   pattern_length = max(pattern_keys) + 1 if pattern_keys else 0
   logging.info("MaxTextVllmSampler: Discovered scan_length=%d, pattern_length=%d", scan_length, pattern_length)
 
-  unrolled_count = 0
+  unrolled_keys = []
   for k, v in flat_w.items():
     if "dropout" in k or "rngs" in k:
       continue
@@ -590,7 +503,7 @@ def unroll_gemma_scanned_weights(weights):
         global_idx = i * pattern_length + layer_sub_idx
         new_k = prefix + (f"layers_{global_idx}",) + suffix
         new_flat_w[new_k] = unstacked[i]
-        unrolled_count += 1
+        unrolled_keys.append(new_k)
 
     elif container_idx != -1 and container_name == "layers_remainder":
       layer_sub_idx = int(k[container_idx + 1].split("layers_")[1])
@@ -600,18 +513,52 @@ def unroll_gemma_scanned_weights(weights):
       global_idx = scan_length * pattern_length + layer_sub_idx
       new_k = prefix + (f"layers_{global_idx}",) + suffix
       new_flat_w[new_k] = v
-      unrolled_count += 1
+      unrolled_keys.append(new_k)
     else:
       new_flat_w[k] = v
 
-  if unrolled_count <= 0:
+  if not unrolled_keys:
     raise ValueError("MaxTextVllmSampler: Detected scanned structure, but failed to unroll any layers!")
+  # Some decoders (Ming, HY4) keep unscanned `layers_N` before their scanned blocks. Numbering the blocks from layer 0
+  # would overwrite those layers with the wrong weights.
+  # TODO: Offset the block numbering by the number of unscanned prefix layers instead of rejecting these decoders.
+  clashes = [k for k in unrolled_keys if k in flat_w]
+  if clashes:
+    raise ValueError(
+        "MaxTextVllmSampler: unrolling the scanned blocks would overwrite unscanned layers, e.g. "
+        f"{'.'.join(map(str, clashes[0]))}. Scanned blocks after unscanned layers are not supported."
+    )
 
   logging.info(
       "MaxTextVllmSampler: Successfully unrolled %d scanned tensor components into vLLM-compatible nnx.List format.",
-      unrolled_count,
+      len(unrolled_keys),
   )
   return unflatten_dict(new_flat_w)
+
+
+def unroll_scanned_block_weights(weights):
+  """Unrolls scanned decoder blocks for an unscanned MaxText target, picking the unroll from the tree structure.
+
+  The model name does not tell how a decoder is scanned: OLMo 3, GPT-OSS and Llama 4 scan the same `layers.layers_N`
+  blocks as Gemma 3, and Gemma 4 nests the same local/global scan as Qwen 3.5. A homogeneous `layers` stack (Llama 3,
+  Mixtral) is returned unchanged, since Tunix's `transfer_state_directly` slices it itself.
+  """
+  if hasattr(weights, "to_pure_dict"):
+    pure_dict = weights.to_pure_dict()
+  elif hasattr(weights, "to_dict"):
+    pure_dict = weights.to_dict()
+  elif isinstance(weights, dict):
+    pure_dict = weights
+  else:
+    return weights
+
+  keys = flatten_dict(pure_dict)
+  # A `local_layers`, `global_layer` or `layer_N` level consumes two path components; a homogeneous stack only one.
+  if any(_find_nested_scanned_layer_idx(key).consumed == 2 for key in keys):
+    return unroll_nested_block_scan(weights)
+  if any(_find_scanned_layer_idx(key)[0] != -1 for key in keys):
+    return unroll_layers_n_blocks(weights)
+  return weights
 
 
 def _accepts_kwarg(cls: Any, name: str) -> bool:
@@ -653,45 +600,20 @@ class MaxTextVllmSampler(VllmSampler):
     self._direct_maxtext_sync = direct_maxtext_sync
     engine_kwargs = getattr(config, "engine_kwargs", {}) or {}
     self._model_name = model_name or getattr(config, "model", "") or engine_kwargs.get("model", "") or ""
-    self._is_gemma = "gemma" in str(self._model_name).lower()
-    self._last_synced_src_ids: Optional[tuple[int, ...]] = None
-    self._last_synced_tgt_ids: Optional[tuple[int, ...]] = None
-    self._tracked_tgt_ids: list[int] = []
+    self._is_qwen = "qwen" in str(self._model_name).lower()
 
-  def _record_synced_origins(self, src_weights: Any) -> None:
-    """Records direct-sync (tgt_id -> src_id) origin pairs for Pathways alias protection."""
-    for old_id in self._tracked_tgt_ids:
-      _SYNCED_TGT_TO_SRC_ID.pop(old_id, None)
-    self._tracked_tgt_ids = []
-
-    def _to_pure(tree: Any) -> Any:
-      if hasattr(tree, "to_pure_dict"):
-        return tree.to_pure_dict()
-      if hasattr(tree, "to_dict"):
-        return tree.to_dict()
-      return tree
-
-    src_pure = _to_pure(src_weights)
-    while isinstance(src_pure, dict) and "base" in src_pure:
-      src_pure = src_pure["base"]
-    tgt_pure = _to_pure(self.transformer_state)
-    while isinstance(tgt_pure, dict) and "model" in tgt_pure:
-      tgt_pure = tgt_pure["model"]
-    if not isinstance(src_pure, dict) or not isinstance(tgt_pure, dict):
-      return
-
-    src_flat = flatten_dict(src_pure)
-    tgt_flat = flatten_dict(tgt_pure)
-    for key, tgt_val in tgt_flat.items():
-      src_val = src_flat.get(key)
-      if src_val is None:
-        continue
-      src_arr = src_val.value if hasattr(src_val, "value") else src_val
-      tgt_arr = tgt_val.value if hasattr(tgt_val, "value") else tgt_val
-      if hasattr(src_arr, "shape") and hasattr(tgt_arr, "shape"):
-        tgt_id = id(tgt_arr)
-        _SYNCED_TGT_TO_SRC_ID[tgt_id] = id(src_arr)
-        self._tracked_tgt_ids.append(tgt_id)
+  def _vllm_config(self, config: VllmConfig):
+    """Builds vLLM engine arguments while preserving user-specified sharding_strategy."""
+    user_sharding_strategy = copy.deepcopy(
+        ((config.additional_config or {}).get("sharding") or {}).get("sharding_strategy") or {}
+    )
+    args = super()._vllm_config(config)
+    if user_sharding_strategy:
+      additional_config = args.setdefault("additional_config", {})
+      sharding = additional_config.setdefault("sharding", {})
+      sharding_strategy = sharding.setdefault("sharding_strategy", {})
+      sharding_strategy.update(user_sharding_strategy)
+    return args
 
   def update_params(
       self,
@@ -699,26 +621,20 @@ class MaxTextVllmSampler(VllmSampler):
       filter_types: Optional[Tuple[Any, ...]] = None,
   ):
     """Update the vLLM runner weights from a MaxText state tree."""
-    if self._direct_maxtext_sync and self._is_gemma:
-      updated_weights = unroll_gemma_scanned_weights(updated_weights)
-
+    converter = getattr(self, "converter", getattr(self, "_converter", None))
     if self._direct_maxtext_sync:
-      src_ids = _leaf_array_ids(updated_weights)
-      tgt_ids = _leaf_array_ids(self.transformer_state)
-      if (
-          src_ids
-          and self._last_synced_src_ids == src_ids
-          and self._last_synced_tgt_ids == tgt_ids
-      ):
-        logging.info(
-            "MaxTextVllmSampler.update_params: all %d source weight buffers are unchanged since last sync; "
-            "skipping redundant reshard.",
-            len(src_ids),
-        )
-        return None
-
+      if converter is not None:
+        updated_weights = converter.convert(updated_weights, target_state=self.transformer_state)
+        while isinstance(updated_weights, dict) and "model" in updated_weights:
+          updated_weights = updated_weights["model"]
+      elif self._is_qwen:
+        # Qwen also unrolls its homogeneous Qwen 3 stack here, which other models leave to Tunix.
+        updated_weights = unroll_nested_block_scan(updated_weights)
+      else:
+        updated_weights = unroll_scanned_block_weights(updated_weights)
+      validate_direct_sync_layer_coverage(updated_weights, self.transformer_state)
     try:
-      result = super().update_params(updated_weights, filter_types)
+      return super().update_params(updated_weights, filter_types)
     except BaseException:
       # A device-addressability failure here takes the whole Pathways JobSet
       # down, and the teardown races the normal exception propagation -- the
@@ -726,12 +642,6 @@ class MaxTextVllmSampler(VllmSampler):
       # logs. Force it out before re-raising.
       _log_and_flush_traceback("MaxTextVllmSampler.update_params failed")
       raise
-
-    if self._direct_maxtext_sync:
-      self._last_synced_src_ids = _leaf_array_ids(updated_weights)
-      self._last_synced_tgt_ids = _leaf_array_ids(self.transformer_state)
-      self._record_synced_origins(updated_weights)
-    return result
 
 
 class MaxTextVllmRollout(vllm_rollout.VllmRollout):

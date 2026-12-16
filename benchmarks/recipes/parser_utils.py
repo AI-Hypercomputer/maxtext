@@ -1,4 +1,4 @@
-# Copyright 2023–2025 Google LLC
+# Copyright 2023–2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -13,11 +13,13 @@
 # limitations under the License.
 
 """
-This module provides utility functions for custom argument parsing 
+This module provides utility functions for custom argument parsing
 and defines a comprehensive set of command-line arguments for configuring a machine learning workload.
 """
 
 import argparse
+from collections.abc import Callable
+import re
 
 
 def parse_int_list(arg):
@@ -34,12 +36,62 @@ def str2bool(v):
   """Parses a string representation of a boolean value into a Python boolean."""
   if isinstance(v, bool):
     return v
-  if v.lower() in ("true"):
+  if v.lower() in ("true", "1", "yes"):
     return True
-  elif v.lower() in ("false"):
+  elif v.lower() in ("false", "0", "no"):
     return False
   else:
     raise argparse.ArgumentTypeError("Boolean value expected (e.g., True or False).")
+
+
+# (MaxText key, argparse type, help). Each entry becomes a `--<key>` CLI flag and a
+# UserConfig field. None (the default) means "don't emit", so the model config /
+# base.yml value applies.
+MAXTEXT_FLAG_SPECS: tuple[tuple[str, Callable, str], ...] = (
+    # Elastic training
+    ("elastic_enabled", str2bool, "Enable elastic training (Pathways)."),
+    ("enable_single_controller", str2bool, "Enable single-controller mode."),
+    ("elastic_min_slice_count", int, "Min slices to keep training; -1 = pause-resume, 1 = replica-resize."),
+    # Goodput
+    ("enable_pathways_goodput", str2bool, "Enable Pathways goodput."),
+    ("enable_goodput_recording", str2bool, "Record goodput events."),
+    ("goodput_upload_interval_seconds", int, "Goodput upload interval in seconds."),
+    ("monitor_goodput", str2bool, "Run the goodput monitor."),
+    # Checkpointing
+    ("enable_checkpointing", str2bool, "Enable checkpointing."),
+    ("async_checkpointing", str2bool, "Use async checkpointing."),
+    ("enable_checkpoint_cloud_logger", str2bool, "Enable checkpoint cloud logger."),
+    ("checkpoint_period", int, "Checkpoint every N steps."),
+    # Colocated Python data input / dataset
+    ("colocated_python_data_input", str2bool, "Use colocated Python for data input (Pathways)."),
+    ("tokenizer_path", str, "Tokenizer path."),
+    ("dataset_type", str, "Dataset type, e.g. synthetic, grain, tfds, hf."),
+    ("grain_train_files", str, "Grain train file pattern, e.g. gs://bucket/*.array_record."),
+)
+MAXTEXT_FLAG_NAMES = tuple(spec[0] for spec in MAXTEXT_FLAG_SPECS)
+
+# MaxText keys the runner always writes after the overrides (maxtext_ctk_runner.RUNNER_ALWAYS_SET_KEYS), mapped to
+# the recipe flag that controls each one. --maxtext_override rejects them because the override would be ignored.
+RUNNER_MANAGED_OVERRIDE_HINTS = {
+    "steps": "--benchmark_steps",
+    "model_name": "--selected_model_names",
+    "base_output_directory": "--base_output_directory",
+    "run_name": "--workload_id",
+}
+
+_OVERRIDE_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
+
+
+class _KeyValueAction(argparse.Action):
+  """Repeatable KEY=VALUE flag merged into a dict. An empty VALUE maps to None (unset)."""
+
+  def __call__(self, parser, namespace, values, option_string=None):
+    key, sep, value = values.partition("=")
+    if not sep or not _OVERRIDE_KEY_RE.fullmatch(key):
+      parser.error(f"{option_string} expects KEY=VALUE, got {values!r}")
+    merged = dict(getattr(namespace, self.dest, None) or {})  # copy; never mutate the default
+    merged[key] = value if value != "" else None
+    setattr(namespace, self.dest, merged)
 
 
 def add_arguments(parser: argparse.ArgumentParser):
@@ -54,37 +106,57 @@ def add_arguments(parser: argparse.ArgumentParser):
   parser.add_argument(
       "--cluster_name",
       type=str,
-      default="test-v5e-32-cluster",
+      default="v6e-256-cluster",
       help="Name of the TPU cluster.",
   )
-  parser.add_argument("--project", type=str, default="cloud-tpu-cluster", help="GCP project ID.")
-  parser.add_argument("--zone", type=str, default="us-south1-a", help="GCP zone for the cluster.")
+  parser.add_argument("--project", type=str, default="tpu-prod-env-cluster", help="GCP project ID.")
+  parser.add_argument(
+      "--zone",
+      type=str,
+      default="us-east5-b",
+      help="GCP zone for the cluster (e.g., us-east5-b). For regional GKE clusters, pass the region via --location.",
+  )
+  parser.add_argument(
+      "--location",
+      type=str,
+      default=None,
+      help=(
+          "GCP location (zone or region) for the cluster (e.g., us-central2 for regional clusters or us-south1-a for"
+          " zonal clusters)."
+      ),
+  )
   parser.add_argument(
       "--device_type",
       type=str,
-      default="v5litepod-32",
-      help="Type of TPU device (e.g., v5litepod-32).",
+      default="v6e-256",
+      help="Type of TPU device (e.g., v6e-256).",
   )
   parser.add_argument(
       "--priority",
       type=str,
-      choices=["low", "medium", "high", "very high"],
+      choices=["very-low", "low", "medium", "high", "very-high"],
       default="medium",
       help="Priority of the job.",
+  )
+  parser.add_argument(
+      "--base_output_directory",
+      type=str,
+      default=None,
+      help="GCS bucket path for benchmark outputs.",
   )
 
   # Image Configuration
   parser.add_argument(
       "--server_image",
       type=str,
-      default="us-docker.pkg.dev/cloud-tpu-v2-images/pathways/server",
-      help="Docker image for the proxy server.",
+      default="us-docker.pkg.dev/cloud-tpu-v2-images/cloud-pathways/server",
+      help="Docker image for the server.",
   )
   parser.add_argument(
       "--proxy_image",
       type=str,
-      default="us-docker.pkg.dev/cloud-tpu-v2-images/pathways/proxy_serve",
-      help="Docker image for the server.",
+      default="us-docker.pkg.dev/cloud-tpu-v2-images/cloud-pathways/proxy_server",
+      help="Docker image for the proxy server.",
   )
   parser.add_argument(
       "--runner",
@@ -119,8 +191,8 @@ def add_arguments(parser: argparse.ArgumentParser):
   parser.add_argument(
       "--selected_model_names",
       type=parse_str_list,
-      default=["llama3_1_8b_8192_v5e_256"],
-      help="List of model names (e.g., llama3_1_8b_8192_v5e_256, llama2-7b-v5e-256)",
+      default=["llama3_1_8b_8192"],
+      help="List of model names (e.g., llama3_1_8b_8192, llama2-7b-v5e-256)",
   )
   parser.add_argument(
       "--num_slices_list",
@@ -155,12 +227,35 @@ def add_arguments(parser: argparse.ArgumentParser):
       "--skip-validation",
       action="store_true",
       default=False,
-      help="Skip xpk health checks and system dependency validation during workload execution",
+      help="Skip gcluster prerequisite and dependency validation during workload execution",
+  )
+
+  # MaxText training overrides (elastic training, goodput, checkpointing, data input)
+  overrides_group = parser.add_argument_group("MaxText training overrides")
+  for name, arg_type, help_text in MAXTEXT_FLAG_SPECS:
+    overrides_group.add_argument(f"--{name}", type=arg_type, default=None, help=help_text)
+  overrides_group.add_argument(
+      "--maxtext_override",
+      dest="maxtext_overrides",
+      action=_KeyValueAction,
+      default={},
+      metavar="KEY=VALUE",
+      help=(
+          "Extra MaxText key=value override (repeatable). An empty VALUE removes the key, e.g. 'profiler='."
+          " These keys are set by the runner and cannot be overridden: "
+          + ", ".join(f"{key} (use {flag})" for key, flag in RUNNER_MANAGED_OVERRIDE_HINTS.items())
+          + "."
+      ),
   )
 
   # Other configurations
-  parser.add_argument("--xpk_path", type=str, default="~/xpk", help="Path to xpk.")
+  parser.add_argument(
+      "--xpk_path",
+      type=str,
+      default=None,
+      help="Deprecated (no-op): retained for backward compatibility.",
+  )
   parser.add_argument("--delete", action="store_true", help="Delete the cluster workload")
   parser.add_argument("--max_restarts", type=int, default=0, help="Maximum number of restarts")
   parser.add_argument("--temp_key", type=str, default=None, help="Temporary placeholder code")
-  parser.add_argument("--workload_id", type=str, default=None, help="Optional custom name for the XPK workload.")
+  parser.add_argument("--workload_id", type=str, default=None, help="Optional custom name for the workload.")

@@ -43,7 +43,7 @@ import jax
 # rather than redefined. Do not "fix" this by declaring local copies.
 #
 # `training_engine` is driven by Tunix's TrainerWorker, so a Tunix loss function
-# (e.g. `tunix.rl.algo_core.grpo_loss_fn`) returns a `tunix.sft.utils.LossOutput`.
+# (e.g. `tunix.rl.algo.algo_core.grpo_loss_fn`) returns a `tunix.sft.utils.LossOutput`.
 # MaxText previously declared its own field-identical `LossOutput`/`WeightedMetric`,
 # which made every `isinstance` check in `maxtext_engine.diff_wrapper` miss on a
 # Tunix loss and fail with "Unsupported return type from loss function". Sharing
@@ -62,16 +62,16 @@ import jax
 # avoid the concatenation: that is the duplicate-class problem described above, and it
 # drifts the moment Tunix changes a field.
 #
-# WeightedMetric must come from `tunix.sft.utils`, NOT from
-# `tunix.experimental.metrics.metrics` -- the latter declares a same-named class
-# whose `compute()` and `compute_scale()` raise NotImplementedError.
+# WeightedMetric must come from `tunix.sft.utils`, NOT from a same-named class
+# elsewhere in Tunix whose `compute()` and `compute_scale()` raise
+# NotImplementedError.
 #
 # `__all__` below declares them part of this module's public surface, which is what
 # keeps pylint from reporting them as unused imports. Do not use the redundant-alias
 # form (`X as X`) instead: MaxText's pylint config does not recognise that convention
 # and reports `C0414 useless-import-alias` for every one of them.
-from tunix.experimental.common.datatypes import RLTrainerPayload
-from tunix.experimental.common.datatypes import TrainerPayload
+from tunix.rl.common.datatypes import RLTrainerPayload
+from tunix.rl.common.datatypes import TrainerPayload
 from tunix.sft.utils import LossOutput
 from tunix.sft.utils import WeightedMetric
 
@@ -122,7 +122,7 @@ class TrainingConfig:
 
 
 class AbstractTrainingEngine(abc.ABC):
-  """Core trainer interface executing model updates and Multi-Tier Checkpointing.
+  """Core trainer interface executing model updates and checkpointing.
 
   The Trainer owns the model weights in accelerator HBM and executes forward/
   backward passes, weight updates, evaluation steps, and checkpoint saving/
@@ -172,72 +172,91 @@ class AbstractTrainingEngine(abc.ABC):
     """
 
   @abc.abstractmethod
-  def fwd_bwd(self, payload: TrainerPayload, **kwargs: Any) -> None:
+  def fwd_bwd(self, payload: TrainerPayload) -> jax.Array:
     """Executes forward and backward passes.
 
     Metrics are cached to overlap train steps.
 
     Args:
       payload: Packed micro-batch payload for training.
-      **kwargs: Implementation-specific options.
+
+    Returns:
+      An un-donated scalar on-device array tracking completion of this pass.
     """
 
   @abc.abstractmethod
-  def update(self, **kwargs: Any) -> int:
+  def update(self) -> int:
     """Executes a model weight update step using accumulated gradients.
-
-    Args:
-      **kwargs: Implementation-specific options.
 
     Returns:
       The train step count after the update.
     """
 
   @abc.abstractmethod
-  def eval_step(self, payload: TrainerPayload, **kwargs: Any) -> None:
+  def eval_step(self, payload: TrainerPayload) -> None:
     """Executes one evaluation step on the given payload.
 
     Args:
       payload: Packed micro-batch payload for evaluation.
-      **kwargs: Additional evaluation keyword arguments.
     """
 
   @abc.abstractmethod
-  def fwd_only(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-    """Read-only.
-
-    Runs a forward pass with the trainer model and caller-supplied function.
-
-    The engine owns model access and shards `args`/`kwargs` on its data axis;
-    `fn` owns the computation and must not mutate the model.
+  def with_fwd_only_fn(self, fn: Callable[..., Any]) -> "AbstractTrainingEngine":
+    """Sets the read-only callback `fwd_only` runs; the forward-only counterpart of `with_loss_fn`.
 
     Args:
-      fn: Called as `fn(model, *args, **kwargs)`.
-      *args: Positional arguments forwarded to `fn` after sharding.
-      **kwargs: Keyword arguments forwarded to `fn` after sharding.
+      fn: Called as `fn(model, payload)` under `jax.jit`, where `model` is a
+        read-only copy of the trainer model on which `model.eval()` has been
+        called (setting `nnx.Dropout.deterministic=True` unless overridden by
+        the model's call-time flags) and `payload` is the input payload with
+        host `metadata` stripped and array leaves sharded on the engine's data
+        axis. Must return a pytree of arrays.
 
     Returns:
-      Whatever `fn` returns.
+      self, for chaining.
     """
 
   @abc.abstractmethod
-  def save_checkpoint(self, metadata: Any, **kwargs: Any) -> None:
+  def fwd_only(self, payload: TrainerPayload) -> Any:
+    """Read-only.
+
+    Runs the registered `with_fwd_only_fn` callback on a read-only `eval()`-mode
+    model copy and sharded `payload`.
+
+    The engine owns model access, JIT compilation/caching, and sharding on its
+    data axis; `fn` owns the computation and must not mutate trainer state.
+    Committed `jax.Array` leaves in `payload` whose sharding differs from the
+    engine's data sharding raise `ValueError` at the `jax.jit` boundary.
+
+    Args:
+      payload: The input payload to prepare and shard.
+
+    Returns:
+      The pytree of arrays returned by `fn`.
+
+    Raises:
+      ValueError: If `with_fwd_only_fn` has not been called.
+    """
+
+  @abc.abstractmethod
+  def save_checkpoint(self, metadata: Any = None, *, step: int | None = None, force: bool = False) -> None:
     """Forces the trainer to serialize its state (model + optimizer).
 
     Args:
       metadata: Checkpoint identifier or UUID metadata pytree.
-      **kwargs: Additional checkpointing keyword arguments.
+      step: Step to save under. If None, the implementation derives it.
+      force: Save even if the checkpoint policy would skip this step.
     """
 
   @abc.abstractmethod
-  def restore_checkpoint(self, **kwargs: Any) -> Any:
-    """Restores state from latest checkpoint and returns the metadata pytree.
+  def restore_checkpoint(self, *, step: int | None = None) -> Any:
+    """Restores state from a checkpoint and returns the metadata pytree.
 
     The returned metadata (e.g., global_step) matches what was stored in
     save_checkpoint.
 
     Args:
-      **kwargs: Additional restoration keyword arguments.
+      step: Checkpoint step to restore. If None, restores the latest checkpoint.
 
     Returns:
       The metadata PyTree stored with the checkpoint.
@@ -245,29 +264,35 @@ class AbstractTrainingEngine(abc.ABC):
 
   @abc.abstractmethod
   def get_metrics(self, clear_cache: bool = True) -> MetricsBuffer:
-    """Returns cached metrics and optionally clears the metrics cache.
+    """Returns cached metrics on host and optionally clears the metrics cache.
 
     Args:
       clear_cache: Whether to reset cached metrics after retrieval.
 
     Returns:
-      The accumulated on-device MetricsBuffer.
+      The accumulated MetricsBuffer materialized on the host (NumPy arrays and
+      a plain `str` mode) so RPC/wire callers do not need framework-specific
+      device-to-host transfers.
     """
 
   @abc.abstractmethod
-  def prepare_weight_sync(self, **kwargs: Any) -> Any:
+  def prepare_weight_sync(self, *, sync_request: Any = None) -> Any:
     """Stages weights for transfer and returns metadata/coordinates.
 
     Args:
-      **kwargs: Weight staging configuration parameters.
+      sync_request: The round's request from Tunix's `WeightSyncCoordinator`.
 
     Returns:
       Synchronization endpoints or file coordinates for weight transfer.
     """
 
   @abc.abstractmethod
-  def release_weight_sync(self, **kwargs: Any) -> Any:
-    """Releases staged weight buffers after transfer completion."""
+  def release_weight_sync(self, *, sync_request: Any = None) -> Any:
+    """Releases staged weight buffers after transfer completion.
+
+    Args:
+      sync_request: The round's request from Tunix's `WeightSyncCoordinator`.
+    """
 
   @property
   @abc.abstractmethod

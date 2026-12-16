@@ -16,6 +16,8 @@
 
 import unittest
 from unittest import mock
+import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
@@ -26,13 +28,24 @@ from maxtext.checkpoint_conversion.to_maxtext import (
     _build_multi_axis_stacked_tensor,
     _build_single_axis_stacked_tensor,
 )
+from maxtext.checkpoint_conversion.utils import hf_model_configs
 from maxtext.checkpoint_conversion.utils import hf_shape
 from maxtext.checkpoint_conversion.utils import param_mapping
+from maxtext.checkpoint_conversion.utils import tensor_handling
 from maxtext.checkpoint_conversion.utils import utils
 from maxtext.checkpoint_conversion.utils.utils import process_maxtext_param
+from maxtext.utils import globals as maxtext_globals
 
 
 class ParamMappingTest(unittest.TestCase):
+
+  def test_every_hf_model_config_has_mapping_and_hooks(self):
+    # to_maxtext and safetensors_dynamic look up these tables with the same model_name, and to_maxtext rejects a
+    # model that has no HF_IDS entry.
+    configs = set(hf_model_configs.HF_MODEL_CONFIGS)
+    self.assertEqual(configs - set(param_mapping.PARAM_MAPPING), set())
+    self.assertEqual(configs - set(param_mapping.HOOK_FNS), set())
+    self.assertEqual(configs - set(maxtext_globals.HF_IDS), set())
 
   def test_gemma3_mapping_unscanned(self):
     config = {
@@ -105,13 +118,179 @@ class ParamMappingTest(unittest.TestCase):
     for scanned in (False, True):
       with self.subTest(scan_layers=scanned):
         mapping = param_mapping.PARAM_MAPPING["qwen3.5-9b"](config, maxtext_config, scan_layers=scanned)
-        for index in range(4 if scanned else 8):
-          prefix = f"params-decoder-layers-layer_{index}" if scanned else f"params-decoder-layers_{index}"
-          indices = range(index, 8, 4) if scanned else [index]
-          for mt_name, hf_name in (("wi_0", "gate_proj"), ("wi_1", "up_proj"), ("wo", "down_proj")):
-            expected = [f"model.language_model.layers.{i}.mlp.{hf_name}.weight" for i in indices]
-            self.assertEqual(mapping[f"{prefix}-mlp-{mt_name}-kernel"], expected if scanned else expected[0])
+        for mt_name, hf_name in (("wi_0", "gate_proj"), ("wi_1", "up_proj"), ("wo", "down_proj")):
+
+          def hf_key(layer, hf_name=hf_name):
+            return f"model.language_model.layers.{layer}.mlp.{hf_name}.weight"
+
+          if scanned:
+            # The nested block scan stacks local layers [block][local] and the global layer [block].
+            self.assertEqual(
+                mapping[f"params-decoder-layers-local_layers-mlp-{mt_name}-kernel"],
+                [[hf_key(b * 4 + p) for p in range(3)] for b in range(2)],
+            )
+            self.assertEqual(
+                mapping[f"params-decoder-layers-global_layer-mlp-{mt_name}-kernel"],
+                [hf_key(b * 4 + 3) for b in range(2)],
+            )
+          else:
+            for index in range(8):
+              self.assertEqual(mapping[f"params-decoder-layers_{index}-mlp-{mt_name}-kernel"], hf_key(index))
         self.assertFalse(any("routed_experts" in str(key) or "shared_expert" in str(key) for key in mapping))
+
+  def test_deepseek4_284b_mapping_unscanned(self):
+    config = {
+        "num_hidden_layers": 43,
+        "n_routed_experts": 256,
+        "num_hash_layers": 3,
+        "num_experts_per_tok": 6,
+        "compress_ratios": [0, 0, 4, 128] + [4, 128] * 19 + [0],
+    }
+    maxtext_config = mock.Mock()
+    maxtext_config.num_experts = 256
+    maxtext_config.base_num_decoder_layers = 43
+    maxtext_config.first_num_hash_layers = 3
+    maxtext_config.mtp_num_layers = 0
+    mapping = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers=False)
+    self.assertIn("params-token_embedder-embedding", mapping)
+    self.assertIn("params-decoder-layers_0-self_attention-wq_a-kernel", mapping)
+
+  def test_deepseek4_284b_mapping_scanned(self):
+    config = {
+        "num_hidden_layers": 43,
+        "n_routed_experts": 256,
+        "num_hash_layers": 3,
+        "num_experts_per_tok": 6,
+        "compress_ratios": [0, 0, 4, 128] + [4, 128] * 19 + [0],
+    }
+    maxtext_config = mock.Mock()
+    maxtext_config.num_experts = 256
+    maxtext_config.base_num_decoder_layers = 43
+    maxtext_config.first_num_hash_layers = 3
+    maxtext_config.mtp_num_layers = 0
+    mapping = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers=True)
+    self.assertIn("params-token_embedder-embedding", mapping)
+    self.assertIn("params-decoder-scanned_blocks-layers_0-self_attention-wq_a-kernel", mapping)
+
+  def test_deepseek4_1600b_mapping_unscanned(self):
+    config = hf_model_configs.deepseek4_1600b_dict
+    maxtext_config = mock.Mock()
+    maxtext_config.num_experts = config["n_routed_experts"]
+    maxtext_config.base_num_decoder_layers = config["num_hidden_layers"]
+    maxtext_config.first_num_hash_layers = config.get("num_hash_layers", 3)
+    maxtext_config.mtp_num_layers = config.get("num_nextn_predict_layers", 0)
+    maxtext_config.compress_ratios = config.get("compress_ratios")
+    mapping = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers=False)
+
+    self.assertIn("params-token_embedder-embedding", mapping)
+    self.assertIn("params-decoder-decoder_norm-scale", mapping)
+    self.assertIn("params-decoder-logits_dense-kernel", mapping)
+    self.assertIn("params-decoder-hc_head-hc_fn", mapping)
+    self.assertIn("params-decoder-hc_head-hc_base", mapping)
+    self.assertIn("params-decoder-hc_head-hc_scale", mapping)
+
+    for i in range(3):
+      self.assertIn(f"Tid2EidVar-decoder-layers_{i}-mlp-MoeBlock_0-tid2eid", mapping)
+      self.assertNotIn(f"MoEBiasVar-decoder-layers_{i}-mlp-MoeBlock_0-gate-bias", mapping)
+    for i in range(3, 61):
+      self.assertIn(f"MoEBiasVar-decoder-layers_{i}-mlp-MoeBlock_0-gate-bias", mapping)
+      self.assertNotIn(f"Tid2EidVar-decoder-layers_{i}-mlp-MoeBlock_0-tid2eid", mapping)
+
+    # Validate 1600B shapes
+    shapes = hf_shape.DEEPSEEKV4_HF_WEIGHTS_TO_SHAPE(config)
+    self.assertEqual(shapes["embed.weight"], [129280, 7168])
+    self.assertEqual(shapes["norm.weight"], [7168])
+    self.assertEqual(shapes["head.weight"], [129280, 7168])
+    self.assertEqual(shapes["hc_head_fn"], [4, 28672])
+    self.assertEqual(shapes["hc_head_base"], [4])
+    self.assertEqual(shapes["hc_head_scale"], [1])
+    self.assertEqual(shapes["layers.0.attn.wq_a.weight"], [1536, 7168])
+    self.assertEqual(shapes["layers.0.attn.wq_b.weight"], [128 * 512, 1536])
+    self.assertEqual(shapes["layers.0.attn.wo_a.weight"], [16384, (128 * 512) // 16])
+    self.assertEqual(shapes["layers.0.attn.wo_b.weight"], [7168, 16384])
+    self.assertEqual(shapes["layers.0.ffn.gate.weight"], [384, 7168])
+    self.assertEqual(shapes["layers.0.ffn.gate.tid2eid"], [129280, 6])
+    self.assertEqual(shapes["layers.3.ffn.gate.bias"], [384])
+    self.assertEqual(shapes["layers.0.ffn.experts.0.w1.weight"], [3072, 7168])
+    self.assertEqual(shapes["layers.0.ffn.experts.0.w2.weight"], [7168, 3072])
+    self.assertEqual(shapes["layers.0.ffn.experts.0.w3.weight"], [3072, 7168])
+    self.assertEqual(shapes["layers.0.ffn.shared_experts.w1.weight"], [3072, 7168])
+    self.assertEqual(shapes["layers.0.ffn.shared_experts.w2.weight"], [7168, 3072])
+    self.assertEqual(shapes["layers.0.ffn.shared_experts.w3.weight"], [3072, 7168])
+    self.assertEqual(shapes["layers.0.attn.compressor.wgate.weight"], [512, 7168])
+    self.assertEqual(shapes["layers.2.attn.compressor.wgate.weight"], [1024, 7168])
+    self.assertEqual(shapes["layers.2.attn.indexer.compressor.wgate.weight"], [256, 7168])
+    self.assertEqual(shapes["layers.2.attn.indexer.weights_proj.weight"], [64, 7168])
+    self.assertEqual(shapes["layers.2.attn.indexer.wq_b.weight"], [8192, 1536])
+
+    # Bijective mapping verification against HF_SHAPE
+    mapped_hf_keys = []
+
+    def collect_keys(v):
+      if v is None:
+        return
+      if isinstance(v, str):
+        mapped_hf_keys.append(v)
+      elif isinstance(v, (list, tuple)):
+        for item in v:
+          collect_keys(item)
+
+    for hf_v in mapping.values():
+      collect_keys(hf_v)
+
+    mapped_set = set(mapped_hf_keys)
+    # Composite tuple keys (e.g. the MTP e_proj/h_proj pair) only serve to_huggingface.
+    hf_keys = {k for k in shapes if isinstance(k, str)}
+    self.assertEqual(mapped_set - hf_keys, set(), "Mapping contains unknown HF keys")
+    hash_bias_keys = {f"layers.{i}.ffn.gate.bias" for i in range(config["num_hash_layers"])}
+    self.assertEqual((hf_keys - mapped_set) - hash_bias_keys, set(), "HF keys not covered by mapping")
+
+  def test_deepseek4_1600b_mapping_scanned(self):
+    config = hf_model_configs.deepseek4_1600b_dict
+    maxtext_config = mock.Mock()
+    maxtext_config.num_experts = config["n_routed_experts"]
+    maxtext_config.base_num_decoder_layers = config["num_hidden_layers"]
+    maxtext_config.first_num_hash_layers = config.get("num_hash_layers", 3)
+    maxtext_config.mtp_num_layers = config.get("num_nextn_predict_layers", 0)
+    maxtext_config.compress_ratios = config.get("compress_ratios")
+    mapping = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers=True)
+
+    self.assertIn("params-token_embedder-embedding", mapping)
+    self.assertIn("params-decoder-decoder_norm-scale", mapping)
+    self.assertIn("params-decoder-logits_dense-kernel", mapping)
+    self.assertIn("params-decoder-hc_head-hc_fn", mapping)
+
+    for i in range(3):
+      self.assertIn(f"Tid2EidVar-decoder-layers_{i}-mlp-MoeBlock_0-tid2eid", mapping)
+      self.assertNotIn(f"MoEBiasVar-decoder-layers_{i}-mlp-MoeBlock_0-gate-bias", mapping)
+
+    self.assertIn("MoEBiasVar-decoder-scanned_blocks-layers_0-mlp-MoeBlock_0-gate-bias", mapping)
+    self.assertIn("MoEBiasVar-decoder-scanned_blocks-layers_1-mlp-MoeBlock_0-gate-bias", mapping)
+    self.assertIn("params-decoder-scanned_blocks-layers_0-self_attention-hca_compressor-gate_proj-kernel", mapping)
+    self.assertIn("params-decoder-scanned_blocks-layers_1-self_attention-csa_compressor-gate_proj-kernel", mapping)
+
+    # Bijective mapping verification against HF_SHAPE
+    shapes = hf_shape.DEEPSEEKV4_HF_WEIGHTS_TO_SHAPE(config)
+    mapped_hf_keys = []
+
+    def collect_keys(v):
+      if v is None:
+        return
+      if isinstance(v, str):
+        mapped_hf_keys.append(v)
+      elif isinstance(v, (list, tuple)):
+        for item in v:
+          collect_keys(item)
+
+    for hf_v in mapping.values():
+      collect_keys(hf_v)
+
+    mapped_set = set(mapped_hf_keys)
+    # Composite tuple keys (e.g. the MTP e_proj/h_proj pair) only serve to_huggingface.
+    hf_keys = {k for k in shapes if isinstance(k, str)}
+    self.assertEqual(mapped_set - hf_keys, set(), "Mapping contains unknown HF keys")
+    hash_bias_keys = {f"layers.{i}.ffn.gate.bias" for i in range(config["num_hash_layers"])}
+    self.assertEqual((hf_keys - mapped_set) - hash_bias_keys, set(), "HF keys not covered by mapping")
 
   def test_qwen3_next_mapping(self):
     config = {
@@ -163,6 +342,239 @@ class ParamMappingTest(unittest.TestCase):
     global_experts = mapping[f"{global_prefix}-mlp-routed_experts-wi_0"]
     self.assertEqual(len(global_experts), num_experts)
     self.assertEqual(len(global_experts[0]), num_blocks)
+
+  def test_qwen3_5_mapping_scanned(self):
+    """Qwen3.5 reuses Qwen3-Next's nested block scan, but stores its routed experts fused."""
+    num_layers, cycle = 8, 4
+    config = {"text_config": {"num_hidden_layers": num_layers}}
+    maxtext_config = mock.Mock(num_decoder_layers=num_layers, num_experts=4, weight_dtype="bfloat16")
+    maxtext_config.inhomogeneous_layer_cycle_interval = cycle
+    maxtext_config.use_multimodal = False
+    mapping = param_mapping.QWEN3_5_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers=True)
+
+    num_blocks, num_local = num_layers // cycle, cycle - 1
+    local_prefix = "params-decoder-layers-local_layers"
+    global_prefix = "params-decoder-layers-global_layer"
+    self.assertIn(f"{local_prefix}-attention-in_proj_qkvz-kernel", mapping)
+    self.assertIn(f"{global_prefix}-attention-attention-query-kernel", mapping)
+    self.assertNotIn(f"{global_prefix}-attention-in_proj_qkvz-kernel", mapping)
+    self.assertNotIn(f"{local_prefix}-attention-attention-query-kernel", mapping)
+
+    local_val = mapping[f"{local_prefix}-attention-in_proj_qkvz-kernel"]
+    self.assertEqual(len(local_val), num_blocks)
+    self.assertEqual(len(local_val[0]), num_local)
+    self.assertEqual(
+        local_val[0][0],
+        (
+            "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+            "model.language_model.layers.0.linear_attn.in_proj_z.weight",
+        ),
+    )
+    global_val = mapping[f"{global_prefix}-attention-attention-query-kernel"]
+    self.assertEqual(len(global_val), num_blocks)
+    self.assertEqual(global_val[0], f"model.language_model.layers.{cycle - 1}.self_attn.q_proj.weight")
+
+    fused_local = mapping[(f"{local_prefix}-mlp-routed_experts-wi_0", f"{local_prefix}-mlp-routed_experts-wi_1")]
+    self.assertEqual(len(fused_local), num_blocks)
+    self.assertEqual(len(fused_local[0]), num_local)
+    self.assertEqual(fused_local[0][0], "model.language_model.layers.0.mlp.experts.gate_up_proj")
+    fused_global = mapping[(f"{global_prefix}-mlp-routed_experts-wi_0", f"{global_prefix}-mlp-routed_experts-wi_1")]
+    self.assertEqual(len(fused_global), num_blocks)
+
+  def test_qwen3_5_fp8_mapping_scanned(self):
+    """FP8 checkpoints store each routed expert separately, which nests one level deeper."""
+    num_layers, cycle, num_experts = 8, 4, 3
+    config = {"text_config": {"num_hidden_layers": num_layers, "num_experts": num_experts}}
+    maxtext_config = mock.Mock(
+        num_decoder_layers=num_layers,
+        num_experts=num_experts,
+        inhomogeneous_layer_cycle_interval=cycle,
+        weight_dtype="float8_e4m3fn",
+        use_multimodal=False,
+    )
+    mapping = param_mapping.QWEN3_5_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers=True)
+    linear_attn_dims = {
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 4,
+        "linear_key_head_dim": 8,
+        "linear_value_head_dim": 8,
+    }
+    hooks = param_mapping.QWEN3_5_MAXTEXT_TO_HF_PARAM_HOOK_FN(
+        {"text_config": {**config["text_config"], **linear_attn_dims}}, maxtext_config, scan_layers=True
+    )
+
+    num_blocks, num_local = num_layers // cycle, cycle - 1
+    local_prefix = "params-decoder-layers-local_layers"
+    global_prefix = "params-decoder-layers-global_layer"
+    self.assertFalse(any("layers-layer_" in str(key) for key in mapping))
+    # [expert][block][local] on the local layers, [expert][block] on the global one.
+    local_wo_scale = mapping[f"{local_prefix}-mlp-routed_experts-wo_scale"]
+    self.assertEqual(
+        (len(local_wo_scale), len(local_wo_scale[0]), len(local_wo_scale[0][0])), (num_experts, num_blocks, num_local)
+    )
+    self.assertEqual(
+        local_wo_scale[2][1][0], f"model.language_model.layers.{cycle}.mlp.experts.2.down_proj.weight_scale_inv"
+    )
+    global_wi_0 = mapping[f"{global_prefix}-mlp-routed_experts-wi_0"]
+    self.assertEqual((len(global_wi_0), len(global_wi_0[0])), (num_experts, num_blocks))
+    self.assertEqual(global_wi_0[1][1], f"model.language_model.layers.{2 * cycle - 1}.mlp.experts.1.gate_proj.weight")
+    # Per-expert checkpoints have no fused gate_up_proj.
+    self.assertNotIn((f"{local_prefix}-mlp-routed_experts-wi_0", f"{local_prefix}-mlp-routed_experts-wi_1"), mapping)
+    # Attention and shared-expert scales follow their kernels' layout.
+    self.assertEqual(
+        mapping[f"{local_prefix}-attention-in_proj_qkvz-kernel_scale"][0][num_local - 1],
+        (
+            f"model.language_model.layers.{num_local - 1}.linear_attn.in_proj_qkv.weight_scale_inv",
+            f"model.language_model.layers.{num_local - 1}.linear_attn.in_proj_z.weight_scale_inv",
+        ),
+    )
+    self.assertEqual(
+        mapping[f"{global_prefix}-attention-attention-out-kernel_scale"],
+        [f"model.language_model.layers.{b * cycle + cycle - 1}.self_attn.o_proj.weight_scale_inv" for b in range(2)],
+    )
+    self.assertEqual(len(mapping[f"{global_prefix}-mlp-shared_expert-wo-kernel_scale"]), num_blocks)
+    # The hooks are registered under the same nested prefixes as the mapping.
+    for key in (
+        f"{local_prefix}-attention-in_proj_qkvz-kernel_scale",
+        f"{local_prefix}-mlp-routed_experts-wo_scale",
+        f"{global_prefix}-attention-attention-out-kernel_scale",
+        f"{global_prefix}-mlp-routed_experts-wi_0",
+    ):
+      self.assertIn(key, mapping)
+      self.assertIn(key, hooks)
+
+  def test_qwen3_5_composite_key_uses_the_nested_scan_axes(self):
+    """A composite (tuple) MaxText key must still be recognised as a nested block scan."""
+    cfg = mock.Mock()
+    cfg.param_scan_axis = 1
+    local_key = "params-decoder-layers-local_layers-mlp-routed_experts-wi_0"
+    self.assertEqual(
+        tensor_handling.stacked_axes((local_key, local_key.replace("wi_0", "wi_1")), cfg, depth=2),
+        tensor_handling.stacked_axes(local_key, cfg, depth=2),
+    )
+
+  def test_qwen3_5_hooks_keep_jax_arrays_as_jax_arrays(self):
+    """The HF->MaxText Qwen3.5 hooks that split or join tensors use jnp on `jax.Array`s.
+
+    The HF streaming loader passes sharded `jax.Array`s, which on several hosts can't be copied
+    to host numpy. Each hook must give a `jax.Array` with the same values as for numpy inputs,
+    also when only one tensor of a fused pair is a `jax.Array`.
+    """
+    text_config = {
+        "num_hidden_layers": 4,
+        "num_experts": 3,
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 4,
+        "linear_key_head_dim": 8,
+        "linear_value_head_dim": 8,
+    }
+
+    def hook(weight_dtype, key):
+      maxtext_config = mock.Mock(
+          num_decoder_layers=4,
+          num_experts=3,
+          inhomogeneous_layer_cycle_interval=4,
+          weight_dtype=weight_dtype,
+          weight_block_size=4,
+          use_multimodal=False,
+      )
+      hooks = param_mapping.QWEN3_5_MAXTEXT_TO_HF_PARAM_HOOK_FN(
+          {"text_config": text_config}, maxtext_config, scan_layers=True
+      )
+      return hooks[key]
+
+    local = "params-decoder-layers-local_layers"
+    rng = np.random.default_rng(0)
+    cases = {
+        # gate_up_proj (experts, 2 * mlp, emb) -> (wi_0, wi_1) stacked on a new last axis.
+        "gate_up": (
+            hook("bfloat16", (f"{local}-mlp-routed_experts-wi_0", f"{local}-mlp-routed_experts-wi_1")),
+            rng.standard_normal((3, 10, 6)).astype(np.float32),
+        ),
+        # (in_proj_qkv, in_proj_z): 2 * H_k * D_k + H_v * D_v and H_v * D_v rows.
+        "qkvz": (
+            hook("bfloat16", f"{local}-attention-in_proj_qkvz-kernel"),
+            (rng.standard_normal((64, 6)).astype(np.float32), rng.standard_normal((32, 6)).astype(np.float32)),
+        ),
+        # Their FP8 block scales, with 4-wide blocks.
+        "qkvz_scale": (
+            hook("float8_e4m3fn", f"{local}-attention-in_proj_qkvz-kernel_scale"),
+            (rng.standard_normal((16, 3)).astype(np.float32), rng.standard_normal((8, 3)).astype(np.float32)),
+        ),
+        # (in_proj_b, in_proj_a): H_v rows each.
+        "ba": (
+            hook("bfloat16", f"{local}-attention-in_proj_ba-kernel"),
+            (rng.standard_normal((4, 6)).astype(np.float32), rng.standard_normal((4, 6)).astype(np.float32)),
+        ),
+    }
+    for name, (hook_fn, x) in cases.items():
+      with self.subTest(name):
+        want = hook_fn(x, None)
+        self.assertIsInstance(want, np.ndarray)
+        inputs = {"all jax": jax.tree.map(jnp.asarray, x)}
+        if isinstance(x, tuple):
+          inputs["second jax"] = (x[0], jnp.asarray(x[1]))
+        for kind, x_jax in inputs.items():
+          got = hook_fn(x_jax, None)
+          self.assertIsInstance(got, jax.Array, kind)
+          np.testing.assert_array_equal(np.asarray(got), want, err_msg=kind)
+
+  def test_qwen3_hybrid_mappings_cover_the_scan_remainder(self):
+    """Layers past the last whole cycle live in `layers_remainder`, whose local layers stack [local] alone."""
+    num_layers, cycle, num_experts = 10, 4, 2
+    remainder_layers = [8, 9]
+    prefix = "params-decoder-layers_remainder-local_layers"
+
+    next_config = {"num_hidden_layers": num_layers, "num_experts": num_experts}
+    next_mt_config = mock.Mock(inhomogeneous_layer_cycle_interval=cycle)
+    mapping = param_mapping.QWEN3_NEXT_MAXTEXT_TO_HF_PARAM_MAPPING(next_config, next_mt_config, scan_layers=True)
+    self.assertEqual(
+        mapping[f"{prefix}-attention-in_proj_qkvz-kernel"],
+        [f"model.layers.{i}.linear_attn.in_proj_qkvz.weight" for i in remainder_layers],
+    )
+    self.assertEqual(
+        mapping[f"{prefix}-mlp-routed_experts-wo"],
+        [[f"model.layers.{i}.mlp.experts.{e}.down_proj.weight" for i in remainder_layers] for e in range(num_experts)],
+    )
+    # The remainder starts on a cycle boundary, so it never holds the full-attention layer.
+    self.assertNotIn(f"{prefix}-attention-attention-query-kernel", mapping)
+    hooks = param_mapping.QWEN3_NEXT_MAXTEXT_TO_HF_PARAM_HOOK_FN(next_config, next_mt_config, scan_layers=True)
+    for subkey in ("attention-in_proj_qkvz-kernel", "attention-conv1d-kernel", "mlp-routed_experts-wo"):
+      self.assertIn(f"{prefix}-{subkey}", mapping)
+      self.assertIn(f"{prefix}-{subkey}", hooks)
+
+    qwen3_5_config = {"text_config": {"num_hidden_layers": num_layers, "num_experts": num_experts}}
+    qwen3_5_mt_config = mock.Mock(
+        num_decoder_layers=num_layers,
+        num_experts=num_experts,
+        inhomogeneous_layer_cycle_interval=cycle,
+        weight_dtype="bfloat16",
+        use_multimodal=False,
+    )
+    mapping = param_mapping.QWEN3_5_MAXTEXT_TO_HF_PARAM_MAPPING(qwen3_5_config, qwen3_5_mt_config, scan_layers=True)
+    hf = "model.language_model.layers"
+    self.assertEqual(
+        mapping[f"{prefix}-attention-in_proj_ba-kernel"],
+        [(f"{hf}.{i}.linear_attn.in_proj_b.weight", f"{hf}.{i}.linear_attn.in_proj_a.weight") for i in remainder_layers],
+    )
+    self.assertEqual(
+        mapping[(f"{prefix}-mlp-routed_experts-wi_0", f"{prefix}-mlp-routed_experts-wi_1")],
+        [f"{hf}.{i}.mlp.experts.gate_up_proj" for i in remainder_layers],
+    )
+
+    # A whole number of cycles leaves no remainder block to map.
+    qwen3_5_mt_config.num_decoder_layers = 8
+    qwen3_5_config["text_config"]["num_hidden_layers"] = 8
+    mapping = param_mapping.QWEN3_5_MAXTEXT_TO_HF_PARAM_MAPPING(qwen3_5_config, qwen3_5_mt_config, scan_layers=True)
+    self.assertFalse(any("layers_remainder" in str(key) for key in mapping))
+
+  def test_nested_scan_expert_axes_need_a_nonzero_param_scan_axis(self):
+    """With param_scan_axis=0 the expert axis no longer leads a nested block scan's routed experts."""
+    cfg = mock.Mock(param_scan_axis=0)
+    local_key = "params-decoder-layers-local_layers-mlp-routed_experts-wi_0"
+    self.assertEqual(tensor_handling.stacked_axes(local_key, cfg, depth=2), (0, 1))
+    with self.assertRaisesRegex(ValueError, "param_scan_axis >= 1"):
+      tensor_handling.stacked_axes(local_key, cfg, depth=3)
 
   @staticmethod
   def _indices_from_name(name):
@@ -265,6 +677,25 @@ class ParamMappingTest(unittest.TestCase):
     for e in range(num_experts):
       for b in range(num_blocks):
         np.testing.assert_array_equal(stacked[e, b], value_of(e, b))
+
+  def test_qwen3_next_remainder_experts_stack_unstack_roundtrip(self):
+    """The remainder block is not inside the block scan, so its routed experts take the plain
+    scanned-MoE layout, (experts, local), even though their key names `local_layers`."""
+    num_experts, num_local = 2, 3
+    slice_shape = (4, 3)
+    cfg = self._qwen3_next_conversion_config()
+    mt_key = "params-decoder-layers_remainder-local_layers-mlp-routed_experts-wi_0"
+
+    def value_of(e, l):
+      return np.full(slice_shape, e * 100 + l, dtype=np.float32)
+
+    hf_names = [[f"e{e}_l{l}" for l in range(num_local)] for e in range(num_experts)]
+    target_shape = (num_experts, num_local, *slice_shape)
+
+    stacked = self._assert_stack_unstack_roundtrip(mt_key, hf_names, target_shape, slice_shape, value_of, cfg)
+    for e in range(num_experts):
+      for l in range(num_local):
+        np.testing.assert_array_equal(stacked[e, l], value_of(e, l))
 
   def test_weaver_text_mapping(self):
     config = {
@@ -530,6 +961,67 @@ class ParamMappingTest(unittest.TestCase):
         np.testing.assert_array_equal(out[f"b{b}_l{l}"], value_of(b, l))
 
   # Specific tests with assertions
+  def test_deepseek4_mhc_reshaped_hooks(self):
+    config = {"num_hidden_layers": 1, "n_routed_experts": 2}
+    maxtext_config = mock.Mock()
+    maxtext_config.mtp_num_layers = 0
+    maxtext_config.mhc_split_axis_contraction = True
+    prefix = "params-decoder-layers_0-mhc_attention"
+    keys = tuple(f"{prefix}-{name}_alpha" for name in ("pre", "post", "res"))
+    hf_weight = np.arange(24 * 8, dtype=np.float32).reshape(24, 8)
+
+    from_hf = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config)
+    split_weights = (
+        from_hf[keys[0]](hf_weight, (4, 2, 4)),
+        from_hf[keys[1]](hf_weight, (4, 2, 4)),
+        from_hf[keys[2]](hf_weight, (4, 2, 16)),
+    )
+    self.assertEqual([w.shape for w in split_weights], [(4, 2, 4), (4, 2, 4), (4, 2, 16)])
+
+    to_hf = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, saving_to_hf=True)
+    np.testing.assert_array_equal(to_hf[keys](split_weights, hf_weight.shape), hf_weight)
+
+  def test_deepseek4_mhc_flat_alpha_hooks_round_trip(self):
+    """Without the split flag the alphas stay flat (k * dim, n) and round-trip unchanged."""
+    config = {"num_hidden_layers": 1, "n_routed_experts": 2}
+    maxtext_config = mock.Mock()
+    maxtext_config.mtp_num_layers = 0
+    maxtext_config.mhc_split_axis_contraction = False
+    prefix = "params-decoder-layers_0-mhc_attention"
+    keys = tuple(f"{prefix}-{name}_alpha" for name in ("pre", "post", "res"))
+    hf_weight = np.arange(24 * 8, dtype=np.float32).reshape(24, 8)
+
+    from_hf = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config)
+    flat_weights = (
+        from_hf[keys[0]](hf_weight, (8, 4)),
+        from_hf[keys[1]](hf_weight, (8, 4)),
+        from_hf[keys[2]](hf_weight, (8, 16)),
+    )
+    self.assertEqual([w.shape for w in flat_weights], [(8, 4), (8, 4), (8, 16)])
+
+    to_hf = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, saving_to_hf=True)
+    np.testing.assert_array_equal(to_hf[keys](flat_weights, hf_weight.shape), hf_weight)
+
+  def test_deepseek4_mhc_beta_hooks_keep_layout_with_split(self):
+    """The split flag only re-lays out the alphas; beta (k, k, k*k) still splits and reshapes as before."""
+    config = {"num_hidden_layers": 1, "n_routed_experts": 2}
+    maxtext_config = mock.Mock()
+    maxtext_config.mtp_num_layers = 0
+    maxtext_config.mhc_split_axis_contraction = True
+    prefix = "params-decoder-layers_0-mhc_attention"
+    keys = tuple(f"{prefix}-{name}_beta" for name in ("pre", "post", "res"))
+    k = 4
+    hf_beta = np.arange(k + k + k * k, dtype=np.float32)
+
+    from_hf = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config)
+    target_shapes = ((k,), (k,), (k, k))
+    betas = tuple(from_hf[key](hf_beta, shape) for key, shape in zip(keys, target_shapes))
+    self.assertEqual([b.shape for b in betas], list(target_shapes))
+    np.testing.assert_array_equal(betas[2], hf_beta[2 * k :].reshape(k, k))
+
+    to_hf = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, saving_to_hf=True)
+    np.testing.assert_array_equal(to_hf[keys](betas, hf_beta.shape), hf_beta)
+
   def test_reshape_kernel_hook(self):
     config = {
         "text_config": {"num_hidden_layers": 2, "hidden_size": 256},
@@ -719,6 +1211,7 @@ class ParamMappingTest(unittest.TestCase):
     maxtext_config.base_num_decoder_layers = 4
     maxtext_config.first_num_hash_layers = 2
     maxtext_config.mtp_num_layers = 0
+    maxtext_config.mhc_split_axis_contraction = False
     hooks_to_mt = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN(
         config, maxtext_config, scan_layers=False, saving_to_hf=False
     )
@@ -746,6 +1239,7 @@ class ParamMappingTest(unittest.TestCase):
     maxtext_config.first_num_hash_layers = 3
     maxtext_config.compress_ratios = [0, 0, 4, 128, 4]
     maxtext_config.mtp_num_layers = 1
+    maxtext_config.mhc_split_axis_contraction = False
     return config, maxtext_config
 
   def test_deepseek_v4_mtp_mapping(self):
@@ -956,23 +1450,25 @@ class ParamMappingTest(unittest.TestCase):
         )
 
         if scan_layers:
-          gdn_prefix = "params-decoder-layers-layer_0"
-          attn_prefix = "params-decoder-layers-layer_3"
+          # Local layers stack [block][local], the global layer [block].
+          local_prefix = "params-decoder-layers-local_layers"
+          global_prefix = "params-decoder-layers-global_layer"
+          local_blocks = ([0, 1, 2], [4, 5, 6])
           self.assertEqual(
-              mapping[f"{gdn_prefix}-attention-in_proj_qkvz-kernel"],
+              mapping[f"{local_prefix}-attention-in_proj_qkvz-kernel"],
               [
-                  (
-                      "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
-                      "model.language_model.layers.0.linear_attn.in_proj_z.weight",
-                  ),
-                  (
-                      "model.language_model.layers.4.linear_attn.in_proj_qkv.weight",
-                      "model.language_model.layers.4.linear_attn.in_proj_z.weight",
-                  ),
+                  [
+                      (
+                          f"model.language_model.layers.{i}.linear_attn.in_proj_qkv.weight",
+                          f"model.language_model.layers.{i}.linear_attn.in_proj_z.weight",
+                      )
+                      for i in block
+                  ]
+                  for block in local_blocks
               ],
           )
           self.assertEqual(
-              mapping[f"{attn_prefix}-attention-attention-query-kernel"],
+              mapping[f"{global_prefix}-attention-attention-query-kernel"],
               [
                   "model.language_model.layers.3.self_attn.q_proj.weight",
                   "model.language_model.layers.7.self_attn.q_proj.weight",
@@ -980,30 +1476,24 @@ class ParamMappingTest(unittest.TestCase):
           )
           if weight_dtype == "float8_e4m3fn":
             self.assertEqual(
-                mapping[f"{gdn_prefix}-mlp-routed_experts-wo_scale"],
+                mapping[f"{local_prefix}-mlp-routed_experts-wo_scale"],
                 [
                     [
-                        "model.language_model.layers.0.mlp.experts.0.down_proj.weight_scale_inv",
-                        "model.language_model.layers.4.mlp.experts.0.down_proj.weight_scale_inv",
-                    ],
-                    [
-                        "model.language_model.layers.0.mlp.experts.1.down_proj.weight_scale_inv",
-                        "model.language_model.layers.4.mlp.experts.1.down_proj.weight_scale_inv",
-                    ],
+                        [f"model.language_model.layers.{i}.mlp.experts.{e}.down_proj.weight_scale_inv" for i in block]
+                        for block in local_blocks
+                    ]
+                    for e in range(2)
                 ],
             )
           else:
             self.assertEqual(
                 mapping[
                     (
-                        f"{gdn_prefix}-mlp-routed_experts-wi_0",
-                        f"{gdn_prefix}-mlp-routed_experts-wi_1",
+                        f"{local_prefix}-mlp-routed_experts-wi_0",
+                        f"{local_prefix}-mlp-routed_experts-wi_1",
                     )
                 ],
-                [
-                    "model.language_model.layers.0.mlp.experts.gate_up_proj",
-                    "model.language_model.layers.4.mlp.experts.gate_up_proj",
-                ],
+                [[f"model.language_model.layers.{i}.mlp.experts.gate_up_proj" for i in block] for block in local_blocks],
             )
         else:
           self.assertEqual(
@@ -1124,17 +1614,21 @@ class ParamMappingTest(unittest.TestCase):
     mapping = param_mapping.QWEN3_8_MAXTEXT_TO_HF_PARAM_MAPPING(text_cfg, mt_cfg, scan_layers=True)
     mapping_fp8 = param_mapping.QWEN3_8_MAXTEXT_TO_HF_PARAM_MAPPING(text_cfg, mt_cfg_fp8, scan_layers=True)
 
-    expected_layer_groups = {
-        0: [0, 4],
-        1: [1, 5],
-        2: [2, 6],
-        3: [3, 7],
-    }
-    for block_idx, hf_indices in expected_layer_groups.items():
-      prefix = f"params-decoder-layers-layer_{block_idx}"
+    # Layers 0-2 of each cycle are the local layers, nested [block][local];
+    # layer 3 is the global layer, flat over blocks.
+    def local_layers(suffix):
+      return [[f"model.layers.{i}.{suffix}" for i in block] for block in ([0, 1, 2], [4, 5, 6])]
+
+    def global_layer(suffix):
+      return [f"model.layers.{i}.{suffix}" for i in (3, 7)]
+
+    for prefix, stacked in (
+        ("params-decoder-layers-local_layers", local_layers),
+        ("params-decoder-layers-global_layer", global_layer),
+    ):
       self.assertEqual(
           mapping[f"{prefix}-input_layernorm-scale"],
-          [f"model.layers.{i}.input_layernorm.weight" for i in hf_indices],
+          stacked("input_layernorm.weight"),
       )
       scanned_wi_key = (
           f"{prefix}-mlp-routed_experts-wi_0",
@@ -1142,14 +1636,11 @@ class ParamMappingTest(unittest.TestCase):
       )
       self.assertEqual(
           mapping[scanned_wi_key],
-          [f"model.layers.{i}.mlp.experts.gate_up_proj" for i in hf_indices],
+          stacked("mlp.experts.gate_up_proj"),
       )
       self.assertEqual(
           mapping_fp8[f"{prefix}-mlp-routed_experts-wi_0"],
-          [
-              [f"model.layers.{i}.mlp.experts.0.gate_proj.weight" for i in hf_indices],
-              [f"model.layers.{i}.mlp.experts.1.gate_proj.weight" for i in hf_indices],
-          ],
+          [stacked(f"mlp.experts.{e}.gate_proj.weight") for e in range(2)],
       )
 
   def test_qwen3_5_and_qwen3_8_namespace_boundaries_and_config_forms(self):

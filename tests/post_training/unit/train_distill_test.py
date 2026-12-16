@@ -15,6 +15,7 @@
 
 """Unit tests for the Distillation Trainer."""
 
+import json
 import os
 import pytest
 
@@ -23,6 +24,7 @@ pytestmark = [pytest.mark.tpu_only, pytest.mark.post_training]
 
 import shutil
 import tempfile
+from types import SimpleNamespace  # pylint: disable=no-name-in-module
 import unittest
 from typing import Literal
 from unittest import mock
@@ -33,13 +35,18 @@ import numpy as np
 import optax
 import orbax.checkpoint as ocp
 from absl.testing import absltest
+from etils import epath
+from jax.sharding import Mesh
 
 # Import the module under test
+from maxtext.common.common_types import UntrainableParam
 from maxtext.trainers.post_train.distillation import train_distill
 from maxtext.trainers.post_train.distillation import distillation_utils
+from maxtext.trainers.post_train.distillation import lti_utils
 from maxtext.configs import pyconfig
+from maxtext.configs import types as config_types
+from maxtext.utils import sharding
 from tests.utils.test_helpers import get_test_config_path
-
 
 DEFAULT_DATA_SHARDING = [
     "data",
@@ -130,6 +137,547 @@ class TrainDistillTest(unittest.TestCase):
     self.assertIsNone(tunix_input.decoder_segment_ids)
     self.assertTrue(np.all(tunix_input.input_mask))
 
+  def test_maxtext_to_tunix_iterator_max_steps(self):
+    """Verifies max_steps bounds the adapter and can be lowered while iterating."""
+    batch = {"inputs": np.array([[1]]), "inputs_position": np.array([[0]]), "targets": np.array([[2]])}
+    self.assertEqual(len(list(distillation_utils.MaxTextToTunixIterator(iter([batch] * 5), max_steps=3))), 3)
+    self.assertEqual(len(list(distillation_utils.MaxTextToTunixIterator(iter([batch] * 5)))), 5)
+
+    adapter = distillation_utils.MaxTextToTunixIterator(iter([batch] * 5), max_steps=4)
+    next(adapter)
+    next(adapter)
+    adapter.stop_after_yielded()
+    with self.assertRaises(StopIteration):
+      next(adapter)
+    self.assertEqual(adapter.num_yielded, 2)
+
+  def test_offline_grpo_batches(self):
+    """Caches len(advantages) // batch batches with step-0 log-probs and per-sequence advantages, then cycles."""
+    adv_path = os.path.join(self.test_dir, "adv.npy")
+    np.save(adv_path, np.array([1.0, -1.0, 0.5, -0.5, 9.0], np.float32))  # 2 full batches of 2; the tail is dropped.
+    config = mock.Mock(distill_offline_grpo_advantages_path=adv_path, global_batch_size_to_load=2, data_shuffle_seed=0)
+    batches = [
+        {
+            "inputs": jnp.full((2, 3), i, jnp.int32),
+            "inputs_position": jnp.tile(jnp.arange(3), (2, 1)),
+            "targets": jnp.full((2, 3), i + 1, jnp.int32),
+        }
+        for i in range(4)
+    ]
+    strategy = mock.Mock()
+    strategy.student_forward_fn = lambda model, input_tokens, **kwargs: distillation_utils.DistillationForwardOutput(
+        logits=jnp.zeros(input_tokens.shape + (8,))
+    )
+    strategy.target_logprobs = lambda output, targets: jnp.full(targets.shape, -2.0)
+    student = nnx.Linear(2, 2, rngs=nnx.Rngs(0))
+    it = train_distill._offline_grpo_batches(config, strategy, student, iter(batches))
+
+    first_epoch = [next(it) for _ in range(2)]
+    for i, b in enumerate(first_epoch):
+      np.testing.assert_array_equal(np.asarray(b["inputs"]), np.full((2, 3), i))
+      np.testing.assert_allclose(np.asarray(b["old_logprobs"]), np.full((2, 3), -2.0))
+    np.testing.assert_allclose(np.asarray(first_epoch[0]["advantages"]), [[1.0] * 3, [-1.0] * 3])
+    np.testing.assert_allclose(np.asarray(first_epoch[1]["advantages"]), [[0.5] * 3, [-0.5] * 3])
+    second_epoch = sorted(int(next(it)["inputs"][0, 0]) for _ in range(2))
+    self.assertEqual(second_epoch, [0, 1])  # Only the cached batches are replayed.
+
+    large_batch = [
+        {
+            "inputs": jnp.zeros((8, 3), jnp.int32),
+            "inputs_position": jnp.tile(jnp.arange(3), (8, 1)),
+            "targets": jnp.ones((8, 3), jnp.int32),
+        }
+    ]
+    with self.assertRaisesRegex(ValueError, r"at least one yielded batch \(8\)"):
+      train_distill._offline_grpo_batches(config, strategy, student, iter(large_batch))
+
+  def test_offline_grpo_fast_forward_matches_step_by_step_without_device_transfer(self):
+    """fast_forward matches step-by-step replay across epochs without invoking _host_to_global."""
+    adv_path = os.path.join(self.test_dir, "adv_ff.npy")
+    np.save(adv_path, np.array([1.0, -1.0, 0.5, -0.5, 0.25, -0.25], np.float32))  # 3 batches of 2.
+    config = mock.Mock(distill_offline_grpo_advantages_path=adv_path, global_batch_size_to_load=2, data_shuffle_seed=7)
+    batches = [
+        {
+            "inputs": jnp.full((2, 3), i, jnp.int32),
+            "inputs_position": jnp.tile(jnp.arange(3), (2, 1)),
+            "targets": jnp.full((2, 3), i + 1, jnp.int32),
+        }
+        for i in range(3)
+    ]
+    strategy = mock.Mock()
+    strategy.student_forward_fn = lambda model, input_tokens, **kwargs: distillation_utils.DistillationForwardOutput(
+        logits=jnp.zeros(input_tokens.shape + (8,))
+    )
+    strategy.target_logprobs = lambda output, targets: jnp.full(targets.shape, -1.5)
+    student = nnx.Linear(2, 2, rngs=nnx.Rngs(0))
+
+    ref_it = train_distill._offline_grpo_batches(config, strategy, student, iter(batches))
+    ref_seq = [int(next(ref_it)["inputs"][0, 0]) for _ in range(10)]
+
+    for skip_steps in (0, 1, 3, 5, 7):
+      with self.subTest(skip_steps=skip_steps):
+        it = train_distill._offline_grpo_batches(config, strategy, student, iter(batches))
+        with mock.patch.object(train_distill, "_host_to_global", wraps=train_distill._host_to_global) as mock_h2g:
+          it.fast_forward(skip_steps)
+          self.assertEqual(mock_h2g.call_count, 0)
+        got = [int(next(it)["inputs"][0, 0]) for _ in range(10 - skip_steps)]
+        self.assertEqual(got, ref_seq[skip_steps:])
+
+  def test_offline_grpo_batches_restores_train_mode_and_validates_inputs(self):
+    """0-D advantages and exhausted iterators raise ValueError and restore student_model.train()."""
+    scalar_adv_path = os.path.join(self.test_dir, "scalar_adv.npy")
+    np.save(scalar_adv_path, np.array(1.0, np.float32))
+    config = mock.Mock(
+        distill_offline_grpo_advantages_path=scalar_adv_path, global_batch_size_to_load=2, data_shuffle_seed=0
+    )
+    strategy = mock.Mock()
+    student = nnx.Dropout(rate=0.1, deterministic=False, rngs=nnx.Rngs(0))
+    with self.subTest(name="scalar_advantages"):
+      with self.assertRaisesRegex(ValueError, "1-D vector"):
+        train_distill._offline_grpo_batches(config, strategy, student, iter([]))
+
+    adv_path = os.path.join(self.test_dir, "adv_short.npy")
+    np.save(adv_path, np.array([1.0, -1.0, 0.5, -0.5], np.float32))
+    config.distill_offline_grpo_advantages_path = adv_path
+    with self.subTest(name="short_iterator_restores_train_mode"):
+      with self.assertRaisesRegex(ValueError, "exhausted after 0 of 2 batches"):
+        train_distill._offline_grpo_batches(config, strategy, student, iter([]))
+      self.assertFalse(student.deterministic)
+
+  def test_offline_grpo_batches_uses_yielded_microbatch_size(self):
+    """When Tunix grad-accum yields micro-batches smaller than global_batch_size_to_load, advantages stay aligned."""
+    adv_path = os.path.join(self.test_dir, "adv_ga.npy")
+    advantages = np.array([1.0, -1.0, 0.5, -0.5, 0.25, -0.25], np.float32)
+    np.save(adv_path, advantages)
+    # Simulate global_batch_size_to_load=4 with gradient_accumulation_steps=2 yielding 3 micro-batches of 2.
+    config = mock.Mock(
+        distill_offline_grpo_advantages_path=adv_path,
+        global_batch_size_to_load=4,
+        data_shuffle_seed=0,
+    )
+    batches = [
+        {
+            "inputs": jnp.full((2, 3), i, jnp.int32),
+            "inputs_position": jnp.tile(jnp.arange(3), (2, 1)),
+            "targets": jnp.full((2, 3), i + 1, jnp.int32),
+        }
+        for i in range(3)
+    ]
+    strategy = mock.Mock()
+    strategy.student_forward_fn = lambda model, input_tokens, **kwargs: distillation_utils.DistillationForwardOutput(
+        logits=jnp.zeros(input_tokens.shape + (8,))
+    )
+    strategy.target_logprobs = lambda output, targets: jnp.full(targets.shape, -1.5)
+    student = nnx.Linear(2, 2, rngs=nnx.Rngs(0))
+
+    replay_iter = train_distill._offline_grpo_batches(config, strategy, student, iter(batches))
+    got_advs = [np.asarray(next(replay_iter)["advantages"])[:, 0] for _ in range(3)]
+    np.testing.assert_allclose(np.concatenate(got_advs), advantages)
+
+  def test_offline_grpo_multihost_helpers(self):
+    """Verifies deduplicated addressable-shard transfer and multi-host advantage indexing."""
+    dev_a, dev_b, dev_c, dev_d = mock.Mock(name="d0"), mock.Mock(name="d1"), mock.Mock(name="d2"), mock.Mock(name="d3")
+    # 2 hosts (global_batch=4, local_batch=2): host 1 owns global rows [2:4] across 4 local devices (2-way replicated).
+    indices_map = {
+        dev_a: (slice(2, 3), slice(None)),
+        dev_b: (slice(2, 3), slice(None)),
+        dev_c: (slice(3, 4), slice(None)),
+        dev_d: (slice(3, 4), slice(None)),
+    }
+    fake_sharding = mock.Mock(
+        is_fully_addressable=False,
+        addressable_devices=[dev_a, dev_b, dev_c, dev_d],
+        addressable_devices_indices_map=mock.Mock(return_value=indices_map),
+    )
+    row2 = jnp.array([[20, 21, 22]], jnp.int32)
+    row3 = jnp.array([[30, 31, 32]], jnp.int32)
+    # Intentionally pass shards out of ascending row order and duplicated across replicated devices.
+    fake_arr = mock.Mock(
+        is_fully_addressable=False,
+        shape=(4, 3),
+        sharding=fake_sharding,
+        addressable_shards=[
+            mock.Mock(device=dev_c, index=(slice(3, 4), slice(None)), data=row3),
+            mock.Mock(device=dev_a, index=(slice(2, 3), slice(None)), data=row2),
+            mock.Mock(device=dev_d, index=(slice(3, 4), slice(None)), data=row3),
+            mock.Mock(device=dev_b, index=(slice(2, 3), slice(None)), data=row2),
+        ],
+    )
+    host_np = train_distill._addressable_to_host(fake_arr)  # pylint: disable=protected-access
+    np.testing.assert_array_equal(host_np, [[20, 21, 22], [30, 31, 32]])
+
+    with (
+        mock.patch.object(jax, "device_put", side_effect=lambda x, d: (np.asarray(x), d)),
+        mock.patch.object(jax, "make_array_from_single_device_arrays", return_value="global_arr") as mock_make,
+    ):
+      out = train_distill._host_to_global(host_np, (4, 3), fake_sharding)  # pylint: disable=protected-access
+      self.assertEqual(out, "global_arr")
+      self.assertEqual(mock_make.call_args[0][0], (4, 3))
+      self.assertIs(mock_make.call_args[0][1], fake_sharding)
+      placed_shards = mock_make.call_args[0][2]
+      self.assertEqual(len(placed_shards), 4)
+      np.testing.assert_array_equal(placed_shards[0][0], [[20, 21, 22]])
+      np.testing.assert_array_equal(placed_shards[1][0], [[20, 21, 22]])
+      np.testing.assert_array_equal(placed_shards[2][0], [[30, 31, 32]])
+      np.testing.assert_array_equal(placed_shards[3][0], [[30, 31, 32]])
+
+    # Single-shard HF dataset on 2 hosts: split_dataset_by_node interleaves rows round-robin (host 1 -> 1, 3, ...).
+    rr_iter = mock.Mock(
+        dataloader=mock.Mock(_data_source=mock.Mock(dataloading_host_index=1, dataset=mock.Mock(num_shards=1)))
+    )
+    rr_indices = train_distill._host_advantage_indices(  # pylint: disable=protected-access
+        rr_iter, 8, batch_idx=1, global_batch=4, local_batch=2
+    )
+    np.testing.assert_array_equal(rr_indices, [5, 7])
+    # HF dataset with num_shards == num_hosts and uneven remainder (9 items across 2 hosts -> host 1 starts at 5).
+    contig_iter = mock.Mock(
+        dataloader=mock.Mock(_data_source=mock.Mock(dataloading_host_index=1, dataset=mock.Mock(num_shards=2)))
+    )
+    contig_indices = train_distill._host_advantage_indices(  # pylint: disable=protected-access
+        contig_iter, 9, batch_idx=1, global_batch=4, local_batch=2
+    )
+    np.testing.assert_array_equal(contig_indices, [7, 8])
+    # Default non-elastic Grain shards round-robin across hosts.
+    grain_iter = mock.Mock(dataloader=mock.Mock(_data_source=mock.Mock(dataloading_host_index=1, dataset=None)))
+    grain_rr = train_distill._host_advantage_indices(  # pylint: disable=protected-access
+        grain_iter,
+        9,
+        batch_idx=1,
+        global_batch=4,
+        local_batch=2,
+        config=SimpleNamespace(dataset_type="grain", grain_use_elastic_iterator=False),
+    )
+    np.testing.assert_array_equal(grain_rr, [5, 7])
+    # Elastic Grain with packing=False shards round-robin across hosts (shard_index::shard_count).
+    grain_elastic = train_distill._host_advantage_indices(  # pylint: disable=protected-access
+        grain_iter,
+        9,
+        batch_idx=1,
+        global_batch=4,
+        local_batch=2,
+        config=SimpleNamespace(
+            dataset_type="grain",
+            grain_file_type="arrayrecord",
+            grain_use_elastic_iterator=True,
+            grain_elastic_num_shards=0,
+        ),
+    )
+    np.testing.assert_array_equal(grain_elastic, [5, 7])
+    # olmo_grain uses ShardOptions(drop_remainder=True) -> host_idx * (num_advantages // num_hosts).
+    olmo_grain = train_distill._host_advantage_indices(  # pylint: disable=protected-access
+        grain_iter,
+        9,
+        batch_idx=1,
+        global_batch=4,
+        local_batch=2,
+        config=SimpleNamespace(dataset_type="olmo_grain", grain_use_elastic_iterator=False),
+    )
+    np.testing.assert_array_equal(olmo_grain, [6, 7])
+    # Unsupported multi-host dataset_type / grain_file_type / mixture / elastic virtual shards are rejected.
+    for label, bad_cfg, pattern in [
+        ("tfds", SimpleNamespace(dataset_type="tfds"), "does not support dataset_type='tfds'"),
+        (
+            "grain_tfrecord",
+            SimpleNamespace(dataset_type="grain", grain_file_type="tfrecord"),
+            "only supports grain_file_type='arrayrecord'",
+        ),
+        (
+            "grain_parquet",
+            SimpleNamespace(dataset_type="grain", grain_file_type="parquet"),
+            "only supports grain_file_type='arrayrecord'",
+        ),
+        (
+            "grain_mixture",
+            SimpleNamespace(dataset_type="grain", grain_file_type="arrayrecord", grain_train_files="a;b"),
+            "does not support Grain dataset mixtures",
+        ),
+        (
+            "grain_elastic_virtual_shards",
+            SimpleNamespace(
+                dataset_type="grain",
+                grain_file_type="arrayrecord",
+                grain_use_elastic_iterator=True,
+                grain_elastic_num_shards=4,
+            ),
+            "grain_elastic_num_shards=0",
+        ),
+    ]:
+      with self.subTest(case=label):
+        with self.assertRaisesRegex(ValueError, pattern):
+          train_distill._host_advantage_indices(  # pylint: disable=protected-access
+              grain_iter, 9, batch_idx=1, global_batch=4, local_batch=2, config=bad_cfg
+          )
+    # Multi-shard HF with num_shards != 1 and != num_hosts is rejected rather than silently misaligned.
+    bad_hf_iter = mock.Mock(
+        dataloader=mock.Mock(_data_source=mock.Mock(dataloading_host_index=1, dataset=mock.Mock(num_shards=4)))
+    )
+    with self.assertRaisesRegex(ValueError, "1 or num_hosts"):
+      train_distill._host_advantage_indices(  # pylint: disable=protected-access
+          bad_hf_iter, 8, batch_idx=1, global_batch=4, local_batch=2
+      )
+
+  def test_offline_grpo_prepare_inputs_and_train_step_forward_to_strategy(self):
+    """Verifies _prepare_inputs preserves GRPO fields and _train_step forwards them to strategy.compute_loss."""
+
+    class _DummyLinear(nnx.Module):
+
+      def __init__(self):
+        self.linear = nnx.Linear(2, 2, rngs=nnx.Rngs(0))
+
+      def __call__(self, x):
+        return self.linear(x)
+
+    student = _DummyLinear()
+    teacher = _DummyLinear()
+    bundle = train_distill.ModelBundle(teacher_model=teacher, student_model=student)
+    opt = nnx.Optimizer(student, optax.sgd(0.1), wrt=nnx.Param)
+    # pylint: disable=no-value-for-parameter
+    trainer = train_distill.MaxTextDistillationTrainer.__new__(train_distill.MaxTextDistillationTrainer)
+    trainer.strategy = mock.Mock()
+    trainer.wrt_filter = nnx.Param
+    trainer._tunix_expects_grad_norm = False
+
+    old_lp = jnp.array([[-0.5, -0.2]], dtype=jnp.float32)
+    adv = jnp.array([[1.0, 1.0]], dtype=jnp.float32)
+    # pylint: disable=unexpected-keyword-arg
+    raw_input = distillation_utils.MaxTextTrainingInput(
+        input_tokens=jnp.ones((1, 2), dtype=jnp.float32),
+        input_mask=jnp.ones((1, 2), dtype=jnp.bool_),
+        targets=jnp.array([[0, 1]], dtype=jnp.int32),
+        old_logprobs=old_lp,
+        advantages=adv,
+    )
+    prepared = trainer._prepare_inputs(raw_input)
+    np.testing.assert_array_equal(prepared.old_logprobs, old_lp)
+    np.testing.assert_array_equal(prepared.advantages, adv)
+
+    trainer.gen_model_input_fn = lambda b: {
+        "input_tokens": b.input_tokens,
+        "positions": b.positions,
+        "attention_mask": b.input_mask,
+        "decoder_segment_ids": b.decoder_segment_ids,
+        "targets": b.targets,
+        "targets_segmentation": b.targets_segmentation,
+        "old_logprobs": b.old_logprobs,
+        "advantages": b.advantages,
+    }
+    trainer.strategy.student_forward_fn.side_effect = lambda model, **kw: model(kw["input_tokens"])
+    trainer.strategy.teacher_forward_fn.side_effect = lambda model, **kw: model(kw["input_tokens"])
+    trainer.strategy.create_labels.return_value = "labels"
+    received_kwargs = {}
+
+    def _fake_compute_loss(s_out, t_out, labels, step=None, **kw):
+      del t_out, labels, step
+      received_kwargs.update(kw)
+      return jnp.sum(s_out), {"distill/grpo_policy_loss": (jnp.array(0.0), jnp.array(1.0))}
+
+    trainer.strategy.compute_loss.side_effect = _fake_compute_loss
+    trainer._train_step(bundle, opt, None, prepared)
+    self.assertIn("old_logprobs", received_kwargs)
+    self.assertIn("advantages", received_kwargs)
+    np.testing.assert_array_equal(received_kwargs["old_logprobs"], old_lp)
+    np.testing.assert_array_equal(received_kwargs["advantages"], adv)
+
+  def test_train_distill_offline_grpo_caches_step0_before_restore_and_fast_forwards(self):
+    """_train_distill_impl reads step-0 data with checkpointing off, caches before restore, and fast-forwards."""
+    call_order = []
+    student_cfg = mock.Mock()
+    student_cfg.mesh_axes = ("data",)
+    student_cfg.logical_axis_rules = []
+    student_cfg.load_parameters_path = "gs://student"
+    student_cfg.student_params_to_update = []
+    student_cfg.distill_weights_copy_map = {}
+    student_cfg.distill_student_weights_share_map = {}
+    student_cfg.distill_share_frozen_teacher_weights = False
+    student_cfg.distill_save_trainable_params_only = False
+    student_cfg.distill_offline_grpo_advantages_path = "/tmp/adv.npy"
+    student_cfg.packing = False
+    student_cfg.enable_data_shuffling = False
+    student_cfg.dataset_type = "olmo_grain"
+    student_cfg.steps = 10
+    student_cfg.gradient_accumulation_steps = 2
+    student_cfg.eval_interval = 0
+    student_cfg.learn_to_init_mode = False
+    student_cfg.save_checkpoint_on_completion = False
+    student_cfg.enable_goodput_recording = False
+    student_cfg.get_keys.return_value = {}
+    iter_cfg_no_ckpt = mock.Mock(name="iter_cfg_no_ckpt")
+    student_cfg.replace.return_value = iter_cfg_no_ckpt
+
+    teacher_cfg = mock.Mock()
+    teacher_cfg.load_parameters_path = "gs://teacher"
+
+    mock_student = mock.Mock()
+    mock_teacher = mock.Mock()
+    mock_cached_iter = mock.Mock()
+    mock_cached_iter.fast_forward.side_effect = lambda steps: call_order.append(("fast_forward", steps))
+    mock_trainer = mock.Mock()
+    mock_trainer._train_steps = 3
+    mock_trainer.iter_steps = 6
+    mock_trainer.setup_checkpoint_manager_and_restore.side_effect = lambda it, cfg: call_order.append(
+        ("restore", it, cfg)
+    )
+    mock_trainer.with_gen_model_input_fn.return_value = mock_trainer
+
+    def _fake_cache(cfg, strategy, model, raw_it):
+      del cfg, strategy, model, raw_it
+      call_order.append(("cache",))
+      return mock_cached_iter
+
+    with (
+        mock.patch.object(train_distill.maxtext_utils, "create_device_mesh", return_value=np.array(jax.devices()[:1])),
+        mock.patch.object(train_distill, "validate_config"),
+        mock.patch.object(train_distill, "get_maxtext_model", side_effect=[mock_teacher, mock_student]),
+        mock.patch.object(train_distill.lti_utils, "prepare_student_weights"),
+        mock.patch.object(train_distill.quantizations, "apply_initial_weight_sparsity"),
+        mock.patch.object(
+            train_distill, "build_training_components", return_value=(mock.Mock(), mock.Mock(), mock.Mock())
+        ),
+        mock.patch.object(train_distill, "MaxTextDistillationTrainer", return_value=mock_trainer),
+        mock.patch.object(
+            train_distill.input_pipeline_interface, "create_data_iterator", return_value=(mock.Mock(), None)
+        ) as mock_create_iter,
+        mock.patch.object(train_distill, "_offline_grpo_batches", side_effect=_fake_cache),
+    ):
+      train_distill._train_distill_impl(student_cfg, teacher_cfg, is_offline=False)
+
+    student_cfg.replace.assert_called_once_with(enable_checkpointing=False)
+    mock_create_iter.assert_called_once_with(iter_cfg_no_ckpt, mock.ANY)
+    self.assertEqual(call_order, [("cache",), ("restore", None, student_cfg), ("fast_forward", 6)])
+
+  def test_kl_soft_stop_monitor(self):
+    """Verifies windowing, relative-improvement patience, and min_step gating of the KL soft stop."""
+    monitor = distillation_utils.KLSoftStopMonitor(window=2, patience=2, rel_tol=0.1, min_step=6, metric="raw_kl")
+    # Step 4 (0.98) improves by 2% (< 10%) before min_step=6: advances best without counting as bad.
+    # Step 6 (0.50) improves by 49%; steps 8 and 10 improve by < 10% and trigger SOFT_STOP at step 10.
+    window_kls = [1.0, 0.98, 0.5, 0.49, 0.48]
+    records = []
+    for w, kl in enumerate(window_kls):
+      self.assertIsNone(monitor.update(2 * w + 1, kl, 2.0))
+      records.append(monitor.update(2 * w + 2, kl, 2.0))
+    statuses = [(r["step"], r["bad_windows"], r["status"]) for r in records]
+    self.assertEqual(
+        statuses, [(2, 0, "CONTINUE"), (4, 0, "CONTINUE"), (6, 0, "CONTINUE"), (8, 1, "CONTINUE"), (10, 2, "SOFT_STOP")]
+    )
+    self.assertAlmostEqual(records[1]["best_indicator"], 0.98)
+    self.assertAlmostEqual(records[-1]["best_indicator"], 0.5)
+    self.assertEqual(records[-1]["best_step"], 6)
+    self.assertAlmostEqual(records[0]["norm_kl"], 0.5)
+    self.assertTrue(monitor.should_stop)
+
+  def test_kl_soft_stop_monitor_cumulative_improvement_and_nan_guard(self):
+    """Non-ratcheting best_indicator lets cumulative progress reset patience; NaN never poisons best."""
+    monitor = distillation_utils.KLSoftStopMonitor(window=1, patience=2, rel_tol=0.1, min_step=2, metric="raw_kl")
+    self.assertEqual(monitor.update(1, 1.0, 2.0)["best_indicator"], 1.0)
+    # 6% drop (< 10%) -> bad window 1, best stays 1.0.
+    r2 = monitor.update(2, 0.94, 2.0)
+    self.assertEqual(r2["bad_windows"], 1)
+    self.assertAlmostEqual(r2["best_indicator"], 1.0)
+    # Another 6% drop -> cumulative 12% vs best 1.0 resets bad_windows and advances best.
+    r3 = monitor.update(3, 0.88, 2.0)
+    self.assertEqual(r3["bad_windows"], 0)
+    self.assertAlmostEqual(r3["best_indicator"], 0.88)
+    # Non-finite indicator counts as a bad window without overwriting best_indicator.
+    r4 = monitor.update(4, float("nan"), 2.0)
+    self.assertEqual(r4["bad_windows"], 1)
+    self.assertAlmostEqual(r4["best_indicator"], 0.88)
+
+  def test_kl_soft_stop_monitor_norm_kl_and_validation(self):
+    """norm_kl divides by teacher NLL; improving window resets patience; invalid args raise ValueError."""
+    monitor = distillation_utils.KLSoftStopMonitor(window=1, patience=2, rel_tol=0.1, min_step=0, metric="norm_kl")
+    self.assertAlmostEqual(monitor.update(1, 1.0, 2.0)["indicator"], 0.5)
+    self.assertEqual(monitor.update(2, 1.0, 2.0)["bad_windows"], 1)
+    # Same KL but a harder batch for the teacher: norm_kl improves by 50%.
+    self.assertEqual(monitor.update(3, 1.0, 4.0)["bad_windows"], 0)
+    self.assertFalse(monitor.should_stop)
+    with self.assertRaisesRegex(ValueError, "1-based positive"):
+      monitor.update(0, 1.0, 2.0)
+    invalid_cases = [
+        ("metric", {"window": 1, "patience": 1, "rel_tol": 0.0, "min_step": 0, "metric": "bogus"}, "metric"),
+        ("window", {"window": 0, "patience": 1, "rel_tol": 0.0, "min_step": 0, "metric": "raw_kl"}, "window"),
+        ("patience", {"window": 1, "patience": 0, "rel_tol": 0.0, "min_step": 0, "metric": "raw_kl"}, "patience"),
+        ("rel_tol", {"window": 1, "patience": 1, "rel_tol": -0.1, "min_step": 0, "metric": "raw_kl"}, "rel_tol"),
+        ("min_step", {"window": 1, "patience": 1, "rel_tol": 0.0, "min_step": -1, "metric": "raw_kl"}, "min_step"),
+    ]
+    for name, kwargs, pattern in invalid_cases:
+      with self.subTest(name=name):
+        with self.assertRaisesRegex(ValueError, pattern):
+          distillation_utils.KLSoftStopMonitor(**kwargs)
+
+  def test_kl_soft_stop_config_validation(self):
+    """distill_kl_early_stop_* rejects offline_data_dir and invalid ranges on MaxTextConfig and RLConfig."""
+    config_path = get_test_config_path()
+    with self.subTest(name="maxtext_offline_rejected"):
+      with self.assertRaisesRegex(ValueError, "distill_kl_early_stop_enable"):
+        pyconfig.initialize(
+            [
+                "train_distill.py",
+                config_path,
+                "skip_jax_distributed_system=True",
+                "distill_kl_early_stop_enable=True",
+                "offline_data_dir=/tmp/offline",
+            ]
+        )
+    with self.subTest(name="maxtext_bad_window_rejected"):
+      with self.assertRaisesRegex(ValueError, "distill_kl_early_stop_window"):
+        pyconfig.initialize(
+            [
+                "train_distill.py",
+                config_path,
+                "skip_jax_distributed_system=True",
+                "distill_kl_early_stop_window=0",
+            ]
+        )
+    with self.subTest(name="rl_config_offline_rejected"):
+      with self.assertRaisesRegex(ValueError, "distill_kl_early_stop_enable"):
+        config_types.RLConfig(
+            run_name="rl_kl_stop_test",
+            model_name="qwen3-4b",
+            distill_kl_early_stop_enable=True,
+            offline_data_dir="/tmp/offline",
+        )
+
+  def test_post_process_train_step_kl_soft_stop(self):
+    """The trainer feeds the monitor once per optimizer step and stops the train iterator when it fires."""
+    # pylint: disable=no-value-for-parameter
+    trainer = train_distill.MaxTextDistillationTrainer.__new__(train_distill.MaxTextDistillationTrainer)
+    trainer._buffered_train_metrics = mock.Mock(additional_metrics={})
+    trainer.config = mock.Mock()
+    trainer.config.get_with_default.return_value = 2  # gradient_accumulation_steps
+    trainer.kl_soft_stop = distillation_utils.KLSoftStopMonitor(
+        window=1, patience=1, rel_tol=0.5, min_step=0, metric="raw_kl"
+    )
+    trainer.kl_soft_stop_output_dir = self.test_dir
+    trainer._kl_soft_stop_micro_kls = []
+    trainer._kl_soft_stop_micro_nlls = []
+    batch = {"inputs": np.array([[1]]), "inputs_position": np.array([[0]]), "targets": np.array([[2]])}
+    trainer.train_iterator = distillation_utils.MaxTextToTunixIterator(iter([batch] * 100), max_steps=100)
+    for _ in range(6):
+      next(trainer.train_iterator)
+    # Micro-step 1 has KL=1.0, micro-step 2 has KL=3.0 -> optimizer step 1 averages to 2.0.
+    # Step 2 averages to 2.0 (no improvement) -> stop.
+    micro_aux = [
+        {
+            distillation_utils.METRIC_KL_DIV_T1: (jnp.array(1.0), jnp.array(1.0)),
+            distillation_utils.METRIC_TEACHER_LOSS: (jnp.array(4.0), jnp.array(2.0)),
+        },
+        {
+            distillation_utils.METRIC_KL_DIV_T1: (jnp.array(3.0), jnp.array(1.0)),
+            distillation_utils.METRIC_TEACHER_LOSS: (jnp.array(4.0), jnp.array(2.0)),
+        },
+    ]
+    for iter_steps in (1, 2, 3, 4):
+      trainer._iter_steps = iter_steps
+      trainer._post_process_train_step(micro_aux[(iter_steps - 1) % 2])
+    self.assertTrue(trainer.kl_soft_stop.should_stop)
+    self.assertEqual(trainer.train_iterator.max_steps, 6)
+    with self.assertRaises(StopIteration):
+      next(trainer.train_iterator)
+    history = (epath.Path(self.test_dir) / "kl_soft_stop_history.jsonl").read_text().splitlines()
+    self.assertEqual([json.loads(line)["step"] for line in history], [1, 2])
+    self.assertAlmostEqual(json.loads(history[0])["mean_kl"], 2.0)
+    self.assertEqual(json.loads(history[-1])["status"], "SOFT_STOP")
+
   def test_prepare_inputs_logic(self):
     """Verifies the filtering in the custom trainer."""
     # 1. Initialize Trainer (bypass init)
@@ -192,11 +740,11 @@ class TrainDistillTest(unittest.TestCase):
     optimizer, inputs = mock.Mock(), mock.Mock()
 
     # 4. Configure nnx.split/merge/update mocks
-    mock_graphdef, mock_diff_params, mock_rest = mock.Mock(), mock.Mock(), mock.Mock()
-    mock_split.return_value = (mock_graphdef, mock_diff_params, mock_rest)
+    mock_graphdef, mock_diff_params, mock_frozen_params, mock_rest = mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock()
+    mock_split.return_value = (mock_graphdef, mock_diff_params, mock_frozen_params, mock_rest)
 
     # 5. Configure mocked jax.value_and_grad
-    # _train_step uses: (loss, (aux, new_rest)), grads = grad_fn(diff_params, rest)
+    # _train_step uses: (loss, (aux, new_rest)), grads = grad_fn(diff_params, frozen_params, rest)
     mock_loss, mock_aux, mock_grads = mock.Mock(), {}, mock.Mock()
     mock_grad_fn = mock.Mock(return_value=((mock_loss, (mock_aux, mock.Mock())), mock_grads))
     mock_value_and_grad.return_value = mock_grad_fn
@@ -206,8 +754,8 @@ class TrainDistillTest(unittest.TestCase):
     # 6. Execute outer function & trigger inner loss_wrapper_pure
     trainer._train_step(model_bundle, optimizer, None, inputs)
     loss_wrapper = mock_value_and_grad.call_args[0][0]
-    # loss_wrapper_pure signature is (diff_params, rest), not (student, teacher, batch)
-    loss_wrapper(mock_diff_params, mock_rest)
+    # loss_wrapper_pure signature is (diff_params, frozen_params, rest), not (student, teacher, batch)
+    loss_wrapper(mock_diff_params, mock_frozen_params, mock_rest)
 
     # 7. Assertions
     trainer.strategy.teacher_forward_fn.assert_not_called()
@@ -255,11 +803,11 @@ class TrainDistillTest(unittest.TestCase):
     optimizer, inputs = mock.Mock(), mock.Mock()
 
     # 4. Configure nnx.split/merge/update mocks
-    mock_graphdef, mock_diff_params, mock_rest = mock.Mock(), mock.Mock(), mock.Mock()
-    mock_split.return_value = (mock_graphdef, mock_diff_params, mock_rest)
+    mock_graphdef, mock_diff_params, mock_frozen_params, mock_rest = mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock()
+    mock_split.return_value = (mock_graphdef, mock_diff_params, mock_frozen_params, mock_rest)
 
     # 5. Configure mocked jax.value_and_grad
-    # _train_step uses: (loss, (aux, new_rest)), grads = grad_fn(diff_params, rest)
+    # _train_step uses: (loss, (aux, new_rest)), grads = grad_fn(diff_params, frozen_params, rest)
     mock_loss, mock_aux, mock_grads = mock.Mock(), {}, mock.Mock()
     mock_grad_fn = mock.Mock(return_value=((mock_loss, (mock_aux, mock.Mock())), mock_grads))
     mock_value_and_grad.return_value = mock_grad_fn
@@ -270,8 +818,8 @@ class TrainDistillTest(unittest.TestCase):
     # 6. Execute outer function & trigger inner loss_wrapper_pure
     train_step_out = trainer._train_step(model_bundle, optimizer, None, inputs)
     loss_wrapper = mock_value_and_grad.call_args[0][0]
-    # loss_wrapper_pure signature is (diff_params, rest), not (student, teacher, batch)
-    loss_wrapper(mock_diff_params, mock_rest)
+    # loss_wrapper_pure signature is (diff_params, frozen_params, rest), not (student, teacher, batch)
+    loss_wrapper(mock_diff_params, mock_frozen_params, mock_rest)
 
     # 7. Assertions
     # Teacher forward is called OUTSIDE value_and_grad in _train_step
@@ -344,11 +892,11 @@ class TrainDistillTest(unittest.TestCase):
     optimizer, inputs = mock.Mock(), mock.Mock()
 
     # 4. Configure nnx.split/merge/update mocks
-    mock_graphdef, mock_diff_params, mock_rest = mock.Mock(), mock.Mock(), mock.Mock()
-    mock_split.return_value = (mock_graphdef, mock_diff_params, mock_rest)
+    mock_graphdef, mock_diff_params, mock_frozen_params, mock_rest = mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock()
+    mock_split.return_value = (mock_graphdef, mock_diff_params, mock_frozen_params, mock_rest)
 
     # 5. Configure mocked jax.value_and_grad
-    # _train_step uses: (loss, (aux, new_rest)), grads = grad_fn(diff_params, rest)
+    # _train_step uses: (loss, (aux, new_rest)), grads = grad_fn(diff_params, frozen_params, rest)
     mock_grad_fn = mock.Mock(return_value=((mock.Mock(), ({}, mock.Mock())), mock.Mock()))
     mock_value_and_grad.return_value = mock_grad_fn
     mock_global_norm.return_value = mock.Mock()
@@ -357,8 +905,8 @@ class TrainDistillTest(unittest.TestCase):
     # 6. Execute outer function & trigger inner loss_wrapper_pure
     trainer._train_step(model_bundle, optimizer, None, inputs)
     loss_wrapper = mock_value_and_grad.call_args[0][0]
-    # loss_wrapper_pure signature is (diff_params, rest), not (student, teacher, batch)
-    loss_wrapper(mock_diff_params, mock_rest)
+    # loss_wrapper_pure signature is (diff_params, frozen_params, rest), not (student, teacher, batch)
+    loss_wrapper(mock_diff_params, mock_frozen_params, mock_rest)
 
     # 7. Assertions
     trainer.strategy.create_labels.assert_called_once_with(
@@ -389,19 +937,22 @@ class TrainDistillTest(unittest.TestCase):
 
   def test_optimizer_factory(self):
     """Verifies the optimizer factory injects hyperparams and handles configs."""
-    # Mock config
-    config = mock.Mock(spec=pyconfig.HyperParameters)
-    config.learning_rate = 1e-3
-    config.opt_type = "adamw"
-    config.adam_b1 = 0.9
-    config.adam_b2 = 0.99
-    config.adam_eps = 1e-8
-    config.adam_eps_root = 0.0
-    config.adam_weight_decay = 0.0
-    config.mu_dtype = "float32"
-    config.gradient_clipping_threshold = 1.0
-    config.warmup_steps_fraction = 0.1
-    config.learning_rate_final_fraction = 0.1
+    config = pyconfig.initialize(
+        ["", get_test_config_path()],
+        base_output_directory=self.test_dir,
+        run_name="optimizer_factory_test",
+        learning_rate=1e-3,
+        opt_type="adamw",
+        adam_b1=0.9,
+        adam_b2=0.99,
+        adam_eps=1e-8,
+        adam_eps_root=0.0,
+        adam_weight_decay=0.0,
+        mu_dtype="float32",
+        gradient_clipping_threshold=1.0,
+        warmup_steps_fraction=0.1,
+        learning_rate_final_fraction=0.1,
+    )
 
     # 1. Test Valid Creation
     opt = train_distill.get_distillation_optimizer(config, max_train_steps=100)
@@ -419,9 +970,36 @@ class TrainDistillTest(unittest.TestCase):
     self.assertIn("learning_rate", state.hyperparams)
 
     # 2. Test Muon Rejection
-    config.opt_type = "muon"
+    muon_config = pyconfig.initialize(
+        ["", get_test_config_path()],
+        base_output_directory=self.test_dir,
+        run_name="optimizer_factory_muon_test",
+        opt_type="muon",
+    )
     with self.assertRaisesRegex(ValueError, "Muon optimizer is not currently supported"):
-      train_distill.get_distillation_optimizer(config, max_train_steps=100)
+      train_distill.get_distillation_optimizer(muon_config, max_train_steps=100)
+
+  def test_optimizer_weight_decay_skips_untrainable_params(self):
+    """Zero gradients leave weight decay as the only force, which must not reach an UntrainableParam."""
+    config = pyconfig.initialize(
+        ["", get_test_config_path()],
+        base_output_directory=self.test_dir,
+        run_name="optimizer_untrainable_test",
+        learning_rate=1.0,
+        opt_type="adamw",
+        adam_weight_decay=0.5,
+        gradient_clipping_threshold=0.0,
+        warmup_steps_fraction=0.0,
+        learning_rate_final_fraction=0.1,
+    )
+    model = nnx.Dict(kernel=nnx.Param(jnp.ones(3)), bound=UntrainableParam(jnp.ones(3)))
+    tx = train_distill.get_distillation_optimizer(config, max_train_steps=100, model=model)
+    optimizer = nnx.Optimizer(model, tx, wrt=nnx.Param)
+
+    optimizer.update(model, jax.tree_util.tree_map(jnp.zeros_like, nnx.state(model, nnx.Param)))
+
+    self.assertFalse(jnp.array_equal(model.kernel[...], jnp.ones(3)))
+    self.assertTrue(jnp.array_equal(model.bound[...], jnp.ones(3)))
 
   def test_monitored_strategy(self):
     self._test_monitored_strategy(sft_mode=False, feature_loss_type="cosine")
@@ -455,9 +1033,8 @@ class TrainDistillTest(unittest.TestCase):
         out_projection_activations=jnp.ones((32, 1, 1, 8)),
     )
 
-    # Labels must be One-Hot Encoded to match logits shape (1, 2, 4)
-    labels_indices = jnp.array([[0, 1]])
-    labels = jax.nn.one_hot(labels_indices, 4)
+    # Integer labels (batch=1, seq=2) with every position valid.
+    labels = distillation_utils.Labels(targets=jnp.array([[0, 1]], dtype=jnp.int32), mask=jnp.ones((1, 2)))
 
     # Run calculation
     _, metrics = strategy.compute_loss(student_output, teacher_output, labels)
@@ -507,7 +1084,7 @@ class TrainDistillTest(unittest.TestCase):
     logits = distillation_utils.DistillationForwardOutput(
         logits=jnp.array([[[10.0, 0.0]]]), out_projection_activations=np.ones((32, 1, 1, 8))
     )
-    labels = jnp.array([[[1.0, 0.0]]])
+    labels = distillation_utils.Labels(targets=jnp.array([[0]], dtype=jnp.int32), mask=jnp.ones((1, 1)))
 
     loss, aux = strategy.compute_eval_loss(logits, labels)
     self.assertTrue(isinstance(loss, jax.Array))
@@ -517,7 +1094,7 @@ class TrainDistillTest(unittest.TestCase):
     logits = distillation_utils.DistillationForwardOutput(
         logits=jnp.array([[[10.0, 0.0]]]), out_projection_activations=None
     )
-    labels = jnp.array([[[1.0, 0.0]]])
+    labels = distillation_utils.Labels(targets=jnp.array([[0]], dtype=jnp.int32), mask=jnp.ones((1, 1)))
 
     loss, aux = strategy.compute_eval_loss(logits, labels)
     self.assertTrue(isinstance(loss, jax.Array))
@@ -591,6 +1168,8 @@ class TrainDistillTest(unittest.TestCase):
     config = mock.Mock()
     config.dataset_type = "grain"
     config.checkpoint_dir = self.test_dir
+    config.distill_save_trainable_params_only = False
+    config.distill_skip_optimizer_checkpoint = False
 
     # Use real options to avoid Orbax validation errors caused by Mocks
     train_config = mock.Mock()
@@ -718,11 +1297,12 @@ class TrainDistillTest(unittest.TestCase):
     mock_trainer.optimizer = mock.Mock()
     mock_trainer._lora_enabled = False
 
-    mock_iter = object()  # No save method
+    mock_iter = iter(range(20))  # No save method
 
     config = mock.Mock()
     config.dataset_type = "synthetic"  # Not grain
     config.checkpoint_dir = self.test_dir
+    config.distill_save_trainable_params_only = False
 
     # Use real options
     train_config = mock.Mock()
@@ -731,9 +1311,12 @@ class TrainDistillTest(unittest.TestCase):
     train_config.checkpointing_options = ocp.CheckpointManagerOptions(max_to_keep=1, create=True)
     mock_trainer.config = train_config
 
-    with mock.patch(
-        "maxtext.trainers.post_train.distillation.distillation_utils.MaxTextCheckpointManager.maybe_restore"
-    ) as mock_restore:
+    with (
+        mock.patch(
+            "maxtext.trainers.post_train.distillation.distillation_utils.MaxTextCheckpointManager.maybe_restore"
+        ) as mock_restore,
+        mock.patch.object(train_distill, "_set_optimizer_step_counters") as mock_set_counters,
+    ):
       mock_restore.return_value = (10, {})
 
       result = train_distill.MaxTextDistillationTrainer.setup_checkpoint_manager_and_restore(
@@ -742,14 +1325,141 @@ class TrainDistillTest(unittest.TestCase):
 
     # Should still swap manager (to MaxTextCheckpointManager) but with None iterator
     self.assertIsInstance(mock_trainer.checkpoint_manager, distillation_utils.MaxTextCheckpointManager)
-    # Result should be original iterator
-    self.assertEqual(result, mock_iter)
+    # Result should be original iterator, advanced past the 10 batches consumed before the checkpoint.
+    self.assertIs(result, mock_iter)
+    self.assertEqual(next(result), 10)
+    # The (mocked) restore did not restore an optimizer state, so the step counters are set.
+    mock_set_counters.assert_called_once_with(mock_trainer.optimizer, 10, grad_accum_steps=1)
+
+  def test_resume_with_restored_optimizer_keeps_counters(self):
+    """When the optimizer state is restored, its step counters are left untouched."""
+    mock_trainer = mock.Mock()
+    mock_manager = mock.Mock()
+    mock_manager.maybe_restore.return_value = (3, {})
+    mock_manager.restored_optimizer_state = True
+    train_config = mock.Mock()
+    train_config.get_with_default.return_value = 2
+    mock_trainer.config = train_config
+    config = mock.Mock()
+    config.dataset_type = "synthetic"
+    config.distill_share_frozen_teacher_weights = False
+    raw_iter = iter(range(10))
+    with (
+        mock.patch.object(distillation_utils, "MaxTextCheckpointManager", return_value=mock_manager),
+        mock.patch.object(train_distill, "_set_optimizer_step_counters") as mock_set_counters,
+    ):
+      result = train_distill.MaxTextDistillationTrainer.setup_checkpoint_manager_and_restore(
+          mock_trainer, raw_iter, config
+      )
+    mock_set_counters.assert_not_called()
+    # 3 steps x 2 gradient accumulation micro-batches were skipped.
+    self.assertEqual(next(result), 6)
+
+  def test_setup_checkpoint_manager_forwards_filter_and_skips_reshare_when_trainable_only(self):
+    """Forwards wrt_filter and skips detach/re-share of frozen params only when trainable-only is active."""
+    for trainable_only in (True, False):
+      with self.subTest(trainable_only=trainable_only):
+        # pylint: disable=no-value-for-parameter
+        trainer = train_distill.MaxTextDistillationTrainer.__new__(train_distill.MaxTextDistillationTrainer)
+        trainer.checkpoint_manager = None
+        trainer.wrt_filter = mock.Mock(name="wrt_filter")
+        trainer._student_freeze_param_filter = mock.Mock(name="freeze_filter")
+        trainer.config = mock.Mock(checkpointing_options=None)
+        trainer.config.get_with_default.return_value = 1
+        trainer.model = mock.Mock(student_model=mock.Mock(), teacher_model=mock.Mock())
+        trainer.optimizer = mock.Mock()
+        cfg = mock.Mock(
+            dataset_type="synthetic",
+            enable_checkpointing=True,
+            checkpoint_dir=self.test_dir,
+            distill_share_frozen_teacher_weights=True,
+            distill_save_trainable_params_only=trainable_only,
+        )
+        mock_manager = mock.Mock()
+        mock_manager.latest_step.return_value = 5
+        mock_manager.maybe_restore.return_value = (5, {})
+        mock_manager.restored_optimizer_state = True
+        with (
+            mock.patch.object(distillation_utils, "MaxTextCheckpointManager", return_value=mock_manager) as mock_mgr_cls,
+            mock.patch.object(train_distill.lti_utils, "detach_shared_params") as mock_detach,
+            mock.patch.object(train_distill.lti_utils, "share_frozen_params") as mock_share,
+        ):
+          trainer.setup_checkpoint_manager_and_restore(iter(range(10)), cfg)
+        self.assertIs(mock_mgr_cls.call_args.kwargs["trainable_param_filter"], trainer.wrt_filter)
+        if trainable_only:
+          mock_detach.assert_not_called()
+          mock_share.assert_not_called()
+        else:
+          mock_detach.assert_called_once_with(trainer.model.student_model, trainer.model.teacher_model)
+          mock_share.assert_called_once_with(
+              trainer.model.student_model, trainer.model.teacher_model, trainer._student_freeze_param_filter
+          )
+
+  def test_set_optimizer_step_counters(self):
+    """Advances schedule/accumulation counters while keeping Adam bias-correction and spike counters at 0."""
+    schedule = optax.schedules.warmup_cosine_decay_schedule(
+        init_value=0.0, peak_value=1e-2, warmup_steps=5, decay_steps=20, end_value=1e-4
+    )
+    expected_lr = float(schedule(7))
+
+    with self.subTest(name="single_step_with_schedule_and_spike_dict"):
+      model = nnx.Linear(2, 2, rngs=nnx.Rngs(0))
+      tx = optax.inject_hyperparams(optax.adam)(learning_rate=schedule)
+      optimizer = nnx.Optimizer(model, tx, wrt=nnx.Param)
+      # Wrap an extra dict matching skip_step_on_spikes's {"count": 0} state to ensure it is left at 0.
+      spike_count = nnx.optimizer.OptArray(jnp.array(0, dtype=jnp.int32))
+      optimizer.opt_state = ({"count": spike_count}, optimizer.opt_state)
+      train_distill._set_optimizer_step_counters(optimizer, 7, grad_accum_steps=1)
+      inject_state = optimizer.opt_state[1]
+      adam_state = inject_state.inner_state[0]
+      self.assertEqual(int(optimizer.step.get_value()), 7)
+      self.assertEqual(int(inject_state.count.get_value()), 7)
+      self.assertEqual(int(inject_state.hyperparams_states["learning_rate"].count.get_value()), 7)
+      self.assertEqual(int(adam_state.count.get_value()), 0)
+      self.assertEqual(int(spike_count.get_value()), 0)
+      # Unwrap spike_count dict before running optimizer.update to verify resumed LR schedule.
+      optimizer.opt_state = inject_state
+      grads = jax.tree.map(jnp.ones_like, nnx.state(model, nnx.Param))
+      optimizer.update(model, grads)
+      self.assertAlmostEqual(float(optimizer.opt_state.hyperparams["learning_rate"].get_value()), expected_lr, places=7)
+      self.assertEqual(int(optimizer.opt_state.inner_state[0].count.get_value()), 1)
+
+    with self.subTest(name="multisteps_grad_accum_window"):
+      model = nnx.Linear(2, 2, rngs=nnx.Rngs(0))
+      tx = optax.MultiSteps(optax.inject_hyperparams(optax.adam)(learning_rate=schedule), every_k_schedule=4)
+      optimizer = nnx.Optimizer(model, tx, wrt=nnx.Param)
+      grads = jax.tree.map(jnp.ones_like, nnx.state(model, nnx.Param))
+      # Put MultiSteps in the middle of an accumulation window before setting counters.
+      optimizer.update(model, grads)
+      train_distill._set_optimizer_step_counters(optimizer, 7, grad_accum_steps=4)
+      ms_state = optimizer.opt_state
+      inject_state = ms_state.inner_opt_state
+      adam_state = inject_state.inner_state[0]
+      self.assertEqual(int(optimizer.step.get_value()), 28)
+      self.assertEqual(int(ms_state.gradient_step.get_value()), 7)
+      self.assertEqual(int(ms_state.mini_step.get_value()), 0)
+      self.assertEqual(int(inject_state.count.get_value()), 7)
+      self.assertEqual(int(inject_state.hyperparams_states["learning_rate"].count.get_value()), 7)
+      self.assertEqual(int(adam_state.count.get_value()), 0)
+      # First 3 micro-steps accumulate without updating weights; the 4th emits at schedule(7).
+      init_kernel = np.array(model.kernel.get_value())
+      for _ in range(3):
+        optimizer.update(model, grads)
+        np.testing.assert_array_equal(np.array(model.kernel.get_value()), init_kernel)
+      optimizer.update(model, grads)
+      self.assertFalse(np.array_equal(np.array(model.kernel.get_value()), init_kernel))
+      self.assertAlmostEqual(
+          float(optimizer.opt_state.inner_opt_state.hyperparams["learning_rate"].get_value()), expected_lr, places=7
+      )
+      self.assertEqual(int(optimizer.opt_state.gradient_step.get_value()), 8)
+      self.assertEqual(int(optimizer.opt_state.inner_opt_state.inner_state[0].count.get_value()), 1)
 
   def test_post_process_train_step(self):
     """Verifies metrics are moved from aux dict to the trainer buffer."""
     # pylint: disable=no-value-for-parameter
     trainer = train_distill.MaxTextDistillationTrainer.__new__(train_distill.MaxTextDistillationTrainer)
     trainer.wrt_filter = lambda path, x: True  # type: ignore
+    trainer.kl_soft_stop = None
 
     # Setup MetricsBuffer mock
     mock_buffer = mock.Mock()
@@ -844,10 +1554,8 @@ class TrainDistillTest(unittest.TestCase):
     with self.assertRaises(AssertionError, msg="Weights should have updated on the second pass."):
       np.testing.assert_allclose(student.linear.kernel.get_value(), initial_weights)
 
-  @pytest.mark.skip(reason="Hangs indefinitely on synthetic datasets")
-  @mock.patch("clu.metric_writers.create_default_writer")
   @mock.patch("maxtext.trainers.post_train.distillation.train_distill.tokenizer.build_tokenizer")
-  def test_train_save_and_resume(self, mock_build_tokenizer, mock_writer):
+  def test_train_save_and_resume(self, mock_build_tokenizer):
     """Verifies that the trainer can save a checkpoint and resume from it."""
     # Provide a dummy tokenizer
     mock_tok = mock.Mock()
@@ -960,6 +1668,8 @@ class TrainDistillTest(unittest.TestCase):
     config.checkpoint_dir = self.test_dir
     config.dataset_type = "synthetic"
     config.lora_enabled = False
+    config.distill_save_trainable_params_only = False
+    config.distill_skip_optimizer_checkpoint = False
 
     # pylint: disable=import-outside-toplevel
     from tunix.sft import peft_trainer
@@ -978,7 +1688,7 @@ class TrainDistillTest(unittest.TestCase):
         strategy=strategy,
         optimizer=optimizer1,
         training_config=train_config,
-        student_config=mock.Mock(),
+        student_config=mock.Mock(distill_kl_early_stop_enable=False),
         teacher_config=mock.Mock(),
     )
     trainer1._lora_enabled = False
@@ -1037,7 +1747,7 @@ class TrainDistillTest(unittest.TestCase):
         strategy=strategy,
         optimizer=optimizer2,
         training_config=train_config,
-        student_config=mock.Mock(),
+        student_config=mock.Mock(distill_kl_early_stop_enable=False),
         teacher_config=mock.Mock(),
     )
     trainer2._lora_enabled = False
@@ -1081,6 +1791,7 @@ class TrainDistillTest(unittest.TestCase):
     mock_global.offline_data_dir = "gs://bucket/data"  # Triggers offline mode
     mock_global.base_output_directory = ""
     mock_global.run_name = ""
+    mock_global.distill_fused_lm_head = False
 
     mock_student_cfg = mock.Mock()
     mock_student_cfg.vocab_size = 32000
@@ -1106,6 +1817,7 @@ class TrainDistillTest(unittest.TestCase):
     mock_student_cfg.distill_beta = 0.0
     mock_student_cfg.distill_layer_indices = None
     mock_student_cfg.distill_feature_loss_type = "cosine"
+    mock_student_cfg.distill_fused_lm_head = False
     mock_student_cfg.use_sft = False
     mock_student_cfg.enable_dropout = False
 
@@ -1123,6 +1835,14 @@ class TrainDistillTest(unittest.TestCase):
     mock_student_cfg.distill_temperature_schedule = "constant"
     mock_student_cfg.distill_beta_end = None
     mock_student_cfg.distill_beta_schedule = "constant"
+    mock_student_cfg.distill_reverse_kl_weight = 0.0
+    mock_student_cfg.distill_grpo_clip_eps = 0.2
+    mock_student_cfg.distill_grpo_kl_weight = 0.25
+    mock_student_cfg.distill_grpo_pos_only_kl = True
+    mock_student_cfg.distill_grpo_seq_norm = True
+    mock_student_cfg.distill_grpo_neg_tail_tokens = 128
+    mock_student_cfg.distill_grpo_stop_token_ids = [1, 106]
+    mock_student_cfg.distill_offline_grpo_advantages_path = ""
 
     # Add dummy variables for Checkpointer and Logger
     mock_student_cfg.max_num_checkpoints_to_keep = 1
@@ -1141,12 +1861,14 @@ class TrainDistillTest(unittest.TestCase):
     mock_student_cfg.gradient_accumulation_steps = 1
     mock_student_cfg.enable_goodput_recording = False
     mock_student_cfg.monitor_goodput = False
+    mock_student_cfg.optimizer_device_resident_gib = 0.0
 
     mock_teacher_cfg = mock.Mock()
     mock_teacher_cfg.vocab_size = 32000
     mock_teacher_cfg.per_device_batch_size = 1
     mock_teacher_cfg.max_target_length = 16
     mock_teacher_cfg.gradient_accumulation_steps = 1
+    mock_teacher_cfg.distill_fused_lm_head = False
     mock_pyconfig_init.side_effect = [mock_global, mock_student_cfg, mock_teacher_cfg]
 
     # 2. Model Loading
@@ -1193,6 +1915,7 @@ class TrainDistillTest(unittest.TestCase):
     mock_global.offline_data_dir = None  # Triggers online mode
     mock_global.base_output_directory = ""
     mock_global.run_name = ""
+    mock_global.distill_fused_lm_head = False
 
     mock_student_cfg = mock.Mock()
     mock_student_cfg.vocab_size = 32000
@@ -1218,6 +1941,7 @@ class TrainDistillTest(unittest.TestCase):
     mock_student_cfg.distill_beta = 0.0
     mock_student_cfg.distill_layer_indices = None
     mock_student_cfg.distill_feature_loss_type = "cosine"
+    mock_student_cfg.distill_fused_lm_head = False
     mock_student_cfg.use_sft = False
     mock_student_cfg.enable_dropout = False
 
@@ -1235,6 +1959,14 @@ class TrainDistillTest(unittest.TestCase):
     mock_student_cfg.distill_temperature_schedule = "constant"
     mock_student_cfg.distill_beta_end = None
     mock_student_cfg.distill_beta_schedule = "constant"
+    mock_student_cfg.distill_reverse_kl_weight = 0.0
+    mock_student_cfg.distill_grpo_clip_eps = 0.2
+    mock_student_cfg.distill_grpo_kl_weight = 0.25
+    mock_student_cfg.distill_grpo_pos_only_kl = True
+    mock_student_cfg.distill_grpo_seq_norm = True
+    mock_student_cfg.distill_grpo_neg_tail_tokens = 128
+    mock_student_cfg.distill_grpo_stop_token_ids = [1, 106]
+    mock_student_cfg.distill_offline_grpo_advantages_path = ""
 
     # Add dummy variables for Checkpointer and Logger
     mock_student_cfg.max_num_checkpoints_to_keep = 1
@@ -1253,12 +1985,14 @@ class TrainDistillTest(unittest.TestCase):
     mock_student_cfg.gradient_accumulation_steps = 1
     mock_student_cfg.enable_goodput_recording = False
     mock_student_cfg.monitor_goodput = False
+    mock_student_cfg.optimizer_device_resident_gib = 0.0
 
     mock_teacher_cfg = mock.Mock()
     mock_teacher_cfg.vocab_size = 32000
     mock_teacher_cfg.per_device_batch_size = 1
     mock_teacher_cfg.max_target_length = 16
     mock_teacher_cfg.gradient_accumulation_steps = 1
+    mock_teacher_cfg.distill_fused_lm_head = False
     mock_pyconfig_init.side_effect = [mock_global, mock_student_cfg, mock_teacher_cfg]
 
     mock_student_model = mock.Mock()
@@ -1282,18 +2016,375 @@ class TrainDistillTest(unittest.TestCase):
     self.assertIs(model_bundle.student_model, mock_student_model)
     self.assertIs(model_bundle.teacher_model, mock_teacher_model)
 
+  def test_teacher_argv_forwards_only_batch_shape_flags(self):
+    """Student-only CLI flags must not reach the teacher config; batch-shape flags must."""
+    argv = [
+        "train_distill.py",
+        "config.yml",
+        "per_device_batch_size=2",
+        "max_target_length=64",
+        "--max_prefill_predict_length=32",
+        "gradient_accumulation_steps=4",
+        "weight_sparsity_n=2",
+        "weight_sparsity_m=4",
+        "student_params_to_update=[decoder/layers_0/]",
+        "num_query_heads=16",
+        "load_parameters_path=gs://student",
+    ]
+    with self.subTest(name="with_yaml_and_mixed_flags"):
+      self.assertEqual(
+          train_distill._teacher_argv(argv),
+          [
+              "train_distill.py",
+              "config.yml",
+              "per_device_batch_size=2",
+              "max_target_length=64",
+              "--max_prefill_predict_length=32",
+              "gradient_accumulation_steps=4",
+          ],
+      )
+    with self.subTest(name="script_only"):
+      self.assertEqual(train_distill._teacher_argv(["train_distill.py"]), ["train_distill.py"])
+    with self.subTest(name="without_yaml"):
+      self.assertEqual(
+          train_distill._teacher_argv(["train_distill.py", "weight_sparsity_n=2", "max_target_length=64"]),
+          ["train_distill.py", "max_target_length=64"],
+      )
+    with self.subTest(name="empty"):
+      self.assertEqual(train_distill._teacher_argv([]), [])
+
+  def test_jit_train_and_eval_step_shards_optimizer_on_maxtext_mesh(self):
+    """jit_train_and_eval_step shards the optimizer on maxtext_mesh before deferring to Tunix."""
+    # pylint: disable=no-value-for-parameter
+    trainer = train_distill.MaxTextDistillationTrainer.__new__(train_distill.MaxTextDistillationTrainer)
+    trainer.maxtext_mesh = mock.Mock()
+    trainer._jitted_train_step_fn = None
+    trainer._shard_optimizer = mock.Mock()
+    with mock.patch.object(
+        train_distill.peft_trainer.PeftTrainer, "jit_train_and_eval_step", return_value="ok"
+    ) as mock_super:
+      result = trainer.jit_train_and_eval_step(skip_jit=False, cache_nnx_graph=False)
+    self.assertEqual(result, "ok")
+    trainer._shard_optimizer.assert_called_once_with(trainer.maxtext_mesh)
+    mock_super.assert_called_once_with(skip_jit=False, cache_nnx_graph=False)
+
+  def test_jit_train_and_eval_step_skips_resharding_when_not_needed(self):
+    """_shard_optimizer is skipped when skip_jit=True, already jitted, or maxtext_mesh is None."""
+    cases = [
+        ("skip_jit", True, None, mock.Mock()),
+        ("already_jitted", False, mock.Mock(), mock.Mock()),
+        ("no_mesh", False, None, None),
+    ]
+    for name, skip_jit, cached_fn, mesh in cases:
+      with self.subTest(name=name):
+        # pylint: disable=no-value-for-parameter
+        trainer = train_distill.MaxTextDistillationTrainer.__new__(train_distill.MaxTextDistillationTrainer)
+        trainer.maxtext_mesh = mesh
+        trainer._jitted_train_step_fn = cached_fn
+        trainer._shard_optimizer = mock.Mock()
+        with mock.patch.object(
+            train_distill.peft_trainer.PeftTrainer, "jit_train_and_eval_step", return_value="ok"
+        ) as mock_super:
+          result = trainer.jit_train_and_eval_step(skip_jit=skip_jit, cache_nnx_graph=False)
+        self.assertEqual(result, "ok")
+        trainer._shard_optimizer.assert_not_called()
+        mock_super.assert_called_once_with(skip_jit=skip_jit, cache_nnx_graph=False)
+
+  def test_setup_checkpoint_manager_root_directory_respects_enable_checkpointing(self):
+    """root_directory is None when enable_checkpointing is False, and checkpoint_dir when True."""
+    for enabled, expected_dir in [(False, None), (True, "/tmp/ckpts")]:
+      with self.subTest(enable_checkpointing=enabled):
+        # pylint: disable=no-value-for-parameter
+        trainer = train_distill.MaxTextDistillationTrainer.__new__(train_distill.MaxTextDistillationTrainer)
+        trainer.checkpoint_manager = None
+        trainer.config = mock.Mock(checkpointing_options=None)
+        trainer.config.get_with_default.return_value = 1
+        trainer.model = mock.Mock()
+        trainer.optimizer = mock.Mock()
+        cfg = mock.Mock(enable_checkpointing=enabled, checkpoint_dir="/tmp/ckpts")
+        with mock.patch.object(distillation_utils, "MaxTextCheckpointManager") as mock_mgr_cls:
+          mock_mgr = mock_mgr_cls.return_value
+          mock_mgr.maybe_restore.return_value = (0, {})
+          trainer.setup_checkpoint_manager_and_restore(iter([]), cfg)
+        self.assertEqual(mock_mgr_cls.call_args.kwargs["root_directory"], expected_dir)
+
+  @mock.patch.object(train_distill, "train_distill")
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  @mock.patch.object(pyconfig, "initialize")
+  def test_main_isolates_teacher_from_student_cli_flags(self, mock_pyconfig_init, _mock_pathways, mock_train):
+    """main() builds the teacher config without student-only CLI flags."""
+    mock_global = mock.Mock()
+    mock_global.student_overrides = {"weight_sparsity_n": 2}
+    mock_global.teacher_overrides = {"load_parameters_path": "gs://teacher"}
+    mock_global.offline_data_dir = None
+    mock_global.base_output_directory = ""
+    mock_global.run_name = ""
+    mock_global.distill_beta = 0.0
+    mock_global.distill_layer_indices = None
+    mock_global.distill_fused_lm_head = False
+    batch_cfg = {
+        "per_device_batch_size": 2,
+        "max_target_length": 64,
+        "gradient_accumulation_steps": 1,
+        "distill_beta": 0.0,
+        "distill_fused_lm_head": False,
+    }
+    mock_student_cfg = mock.Mock(**batch_cfg)
+    mock_teacher_cfg = mock.Mock(**batch_cfg)
+    mock_pyconfig_init.side_effect = [mock_global, mock_student_cfg, mock_teacher_cfg]
+
+    argv = [
+        "train_distill.py",
+        "config.yml",
+        "per_device_batch_size=2",
+        "max_target_length=64",
+        "weight_sparsity_n=2",
+        "student_params_to_update=[decoder/layers_0/]",
+        "load_parameters_path=gs://student",
+    ]
+    train_distill.main(argv)
+
+    student_call, teacher_call = mock_pyconfig_init.call_args_list[1:]
+    self.assertEqual(student_call.args[0], argv)
+    self.assertEqual(student_call.kwargs, {"weight_sparsity_n": 2})
+    self.assertEqual(
+        teacher_call.args[0], ["train_distill.py", "config.yml", "per_device_batch_size=2", "max_target_length=64"]
+    )
+    self.assertEqual(
+        teacher_call.kwargs,
+        {
+            "load_parameters_path": "gs://teacher",
+            "distill_beta": 0.0,
+            "distill_fused_lm_head": False,
+            "distill_share_frozen_teacher_weights": False,
+            "distill_save_trainable_params_only": False,
+            "distill_skip_optimizer_checkpoint": False,
+            "distill_offline_grpo_advantages_path": "",
+        },
+    )
+    mock_train.assert_called_once_with(mock_student_cfg, mock_teacher_cfg, False, None)
+
+  @staticmethod
+  def _make_fused_main_mocks(
+      *,
+      global_fused: bool,
+      student_fused: bool,
+      teacher_fused: bool,
+      chunks: int = 8,
+      student_overrides: dict[str, object] | None = None,
+      teacher_overrides: dict[str, object] | None = None,
+  ):
+    """Builds mocked (global, student, teacher) configs for train_distill.main fused-LM-head tests."""
+    mock_global = mock.Mock(
+        student_overrides=student_overrides or {},
+        teacher_overrides=teacher_overrides or {"load_parameters_path": "gs://teacher"},
+        offline_data_dir=None,
+        base_output_directory="",
+        run_name="",
+        distill_beta=0.0,
+        distill_layer_indices=None,
+        distill_fused_lm_head=global_fused,
+        distill_lm_head_chunks=chunks,
+    )
+    batch_cfg = {
+        "per_device_batch_size": 2,
+        "max_target_length": 64,
+        "gradient_accumulation_steps": 1,
+        "distill_beta": 0.0,
+    }
+    mock_student_cfg = mock.Mock(**batch_cfg, distill_fused_lm_head=student_fused)
+    mock_teacher_cfg = mock.Mock(**batch_cfg, distill_fused_lm_head=teacher_fused)
+    return mock_global, mock_student_cfg, mock_teacher_cfg
+
+  @mock.patch.object(train_distill, "train_distill")
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  @mock.patch.object(pyconfig, "initialize")
+  def test_main_forwards_fused_lm_head_to_teacher(self, mock_pyconfig_init, unused_mock_pathways, mock_train):
+    """main() forwards distill_fused_lm_head and distill_lm_head_chunks to teacher_overrides."""
+    mock_global, mock_student_cfg, mock_teacher_cfg = self._make_fused_main_mocks(
+        global_fused=True, student_fused=True, teacher_fused=True, chunks=8
+    )
+    mock_pyconfig_init.side_effect = [mock_global, mock_student_cfg, mock_teacher_cfg]
+
+    train_distill.main(["train_distill.py", "config.yml", "distill_fused_lm_head=True", "distill_lm_head_chunks=8"])
+
+    teacher_call = mock_pyconfig_init.call_args_list[2]
+    self.assertEqual(
+        teacher_call.kwargs,
+        {
+            "load_parameters_path": "gs://teacher",
+            "distill_beta": 0.0,
+            "distill_fused_lm_head": True,
+            "distill_lm_head_chunks": 8,
+            "distill_share_frozen_teacher_weights": False,
+            "distill_save_trainable_params_only": False,
+            "distill_skip_optimizer_checkpoint": False,
+            "distill_offline_grpo_advantages_path": "",
+        },
+    )
+    mock_train.assert_called_once_with(mock_student_cfg, mock_teacher_cfg, False, None)
+
+  @mock.patch.object(train_distill, "train_distill")
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  @mock.patch.object(pyconfig, "initialize")
+  def test_main_forwards_cli_false_fused_lm_head_override_to_teacher(
+      self, mock_pyconfig_init, unused_mock_pathways, mock_train
+  ):
+    """CLI distill_fused_lm_head=False is forwarded to teacher_overrides so YAML True is overridden."""
+    mock_global, mock_student_cfg, mock_teacher_cfg = self._make_fused_main_mocks(
+        global_fused=False, student_fused=False, teacher_fused=False
+    )
+    mock_pyconfig_init.side_effect = [mock_global, mock_student_cfg, mock_teacher_cfg]
+
+    train_distill.main(["train_distill.py", "config.yml", "distill_fused_lm_head=False"])
+
+    teacher_call = mock_pyconfig_init.call_args_list[2]
+    self.assertEqual(
+        teacher_call.kwargs,
+        {
+            "load_parameters_path": "gs://teacher",
+            "distill_beta": 0.0,
+            "distill_fused_lm_head": False,
+            "distill_share_frozen_teacher_weights": False,
+            "distill_save_trainable_params_only": False,
+            "distill_skip_optimizer_checkpoint": False,
+            "distill_offline_grpo_advantages_path": "",
+        },
+    )
+    mock_train.assert_called_once_with(mock_student_cfg, mock_teacher_cfg, False, None)
+
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  @mock.patch.object(pyconfig, "initialize")
+  def test_main_rejects_mismatched_fused_lm_head(self, mock_pyconfig_init, unused_mock_pathways):
+    """main() rejects mismatched distill_fused_lm_head between student and teacher."""
+    mock_global, mock_student_cfg, mock_teacher_cfg = self._make_fused_main_mocks(
+        global_fused=False,
+        student_fused=True,
+        teacher_fused=False,
+        student_overrides={"distill_fused_lm_head": True},
+        teacher_overrides={"load_parameters_path": "gs://teacher", "distill_fused_lm_head": False},
+    )
+    mock_pyconfig_init.side_effect = [mock_global, mock_student_cfg, mock_teacher_cfg]
+
+    with self.assertRaisesRegex(ValueError, "distill_fused_lm_head must match"):
+      train_distill.main(["train_distill.py", "config.yml"])
+
+  @mock.patch.object(train_distill, "train_distill")
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  @mock.patch.object(pyconfig, "initialize")
+  def test_main_forwards_distill_layer_indices_to_teacher(self, mock_pyconfig_init, unused_mock_pathways, mock_train):
+    """main() forwards global_config.distill_layer_indices to teacher_overrides when not overridden."""
+    mock_global, mock_student_cfg, mock_teacher_cfg = self._make_fused_main_mocks(
+        global_fused=False, student_fused=False, teacher_fused=False
+    )
+    mock_global.distill_beta = 0.1
+    mock_global.distill_layer_indices = [0, 2]
+    mock_student_cfg.distill_beta = 0.1
+    mock_student_cfg.scan_layers = False
+    mock_teacher_cfg.scan_layers = False
+    mock_pyconfig_init.side_effect = [mock_global, mock_student_cfg, mock_teacher_cfg]
+
+    train_distill.main(["train_distill.py", "config.yml"])
+
+    teacher_call = mock_pyconfig_init.call_args_list[2]
+    self.assertEqual(
+        teacher_call.kwargs,
+        {
+            "load_parameters_path": "gs://teacher",
+            "distill_beta": 0.1,
+            "distill_layer_indices": [0, 2],
+            "distill_fused_lm_head": False,
+            "distill_share_frozen_teacher_weights": False,
+            "distill_save_trainable_params_only": False,
+            "distill_skip_optimizer_checkpoint": False,
+            "distill_offline_grpo_advantages_path": "",
+        },
+    )
+    mock_train.assert_called_once_with(mock_student_cfg, mock_teacher_cfg, False, None)
+
+  @mock.patch.object(train_distill, "train_distill")
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  @mock.patch.object(pyconfig, "initialize")
+  def test_main_preserves_explicit_teacher_distill_layer_indices(
+      self, mock_pyconfig_init, unused_mock_pathways, mock_train
+  ):
+    """main() preserves an explicit teacher_overrides['distill_layer_indices'] instead of overwriting it."""
+    mock_global, mock_student_cfg, mock_teacher_cfg = self._make_fused_main_mocks(
+        global_fused=False,
+        student_fused=False,
+        teacher_fused=False,
+        teacher_overrides={"load_parameters_path": "gs://teacher", "distill_layer_indices": [1, 3]},
+    )
+    mock_global.distill_beta = 0.1
+    mock_global.distill_layer_indices = [0, 2]
+    mock_student_cfg.distill_beta = 0.1
+    mock_student_cfg.scan_layers = False
+    mock_teacher_cfg.scan_layers = False
+    mock_pyconfig_init.side_effect = [mock_global, mock_student_cfg, mock_teacher_cfg]
+
+    train_distill.main(["train_distill.py", "config.yml"])
+
+    teacher_call = mock_pyconfig_init.call_args_list[2]
+    self.assertEqual(teacher_call.kwargs["distill_layer_indices"], [1, 3])
+    mock_train.assert_called_once_with(mock_student_cfg, mock_teacher_cfg, False, None)
+
+  @mock.patch.object(train_distill, "train_distill")
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  @mock.patch.object(pyconfig, "initialize")
+  def test_main_rejects_feature_distillation_with_mixed_scan_layers(
+      self, mock_pyconfig_init, unused_mock_pathways, mock_train
+  ):
+    """Scanned and unscanned models produce different feature kinds, so mixing them is rejected."""
+    mock_global = mock.Mock()
+    mock_global.student_overrides = {}
+    mock_global.teacher_overrides = {"load_parameters_path": "gs://teacher"}
+    mock_global.offline_data_dir = None
+    mock_global.base_output_directory = ""
+    mock_global.run_name = ""
+    mock_global.distill_layer_indices = None
+    mock_global.distill_fused_lm_head = False
+    batch_cfg = {
+        "per_device_batch_size": 1,
+        "max_target_length": 16,
+        "gradient_accumulation_steps": 1,
+        "distill_fused_lm_head": False,
+    }
+    mock_student_cfg = mock.Mock(distill_beta=0.1, scan_layers=False, **batch_cfg)
+    mock_teacher_cfg = mock.Mock(scan_layers=True, **batch_cfg)
+    mock_pyconfig_init.side_effect = [mock_global, mock_student_cfg, mock_teacher_cfg]
+    with self.assertRaisesRegex(ValueError, "same scan_layers"):
+      train_distill.main(["train_distill.py", "config.yml"])
+    mock_train.assert_not_called()
+
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  @mock.patch.object(pyconfig, "initialize")
+  def test_main_requires_teacher_checkpoint_path_online(self, mock_pyconfig_init, _mock_pathways):
+    """A CLI load_parameters_path (the student's) does not satisfy the teacher checkpoint requirement."""
+    mock_global = mock.Mock()
+    mock_global.student_overrides = {}
+    mock_global.teacher_overrides = {}
+    mock_global.offline_data_dir = None
+    mock_global.base_output_directory = ""
+    mock_global.run_name = ""
+    mock_pyconfig_init.side_effect = [mock_global, mock.Mock()]
+    with self.assertRaisesRegex(ValueError, "Teacher model path is missing"):
+      train_distill.main(["train_distill.py", "config.yml", "load_parameters_path=gs://student"])
+
   @mock.patch.object(distillation_utils, "calculate_distillation_tflops_per_device", return_value=(0.0, 0.0, 0.0))
   def test_student_freeze_param_filter(self, _mock_tflops):
     """Verifies that student_freeze_param_filter correctly freezes specified parameters."""
 
     # 1. Setup a dummy model with multiple layers
     class DummyModel(nnx.Module):
+      """Minimal two-layer module with a non-param state counter."""
 
       def __init__(self):
         self.layer1 = nnx.Linear(in_features=2, out_features=2, rngs=nnx.Rngs(0))
         self.layer2 = nnx.Linear(in_features=2, out_features=2, rngs=nnx.Rngs(1))
+        self.forward_calls = nnx.BatchStat(jnp.array(0, dtype=jnp.int32))
 
       def __call__(self, input_tokens, **kwargs):
+        self.forward_calls.set_value(self.forward_calls.get_value() + 1)
         # Apply layers
         return self.layer2(self.layer1(input_tokens))
 
@@ -1337,7 +2428,7 @@ class TrainDistillTest(unittest.TestCase):
         strategy=strategy,
         optimizer=optax.sgd(0.1),
         training_config=train_config,
-        student_config=mock.Mock(),
+        student_config=mock.Mock(distill_kl_early_stop_enable=False),
         teacher_config=mock.Mock(),
         student_freeze_param_filter=freeze_filter,
     )
@@ -1367,9 +2458,10 @@ class TrainDistillTest(unittest.TestCase):
         err_msg="layer1 weights should be frozen and remain unchanged.",
     )
 
-    # Verify layer2 has changed (trained)
+    # Verify layer2 has changed (trained) and non-param state (forward_calls) propagated.
     is_layer2_unchanged = np.allclose(student.layer2.kernel.get_value(), initial_layer2_weights)
     self.assertFalse(is_layer2_unchanged, msg="layer2 weights should have updated.")
+    self.assertEqual(int(student.forward_calls.get_value()), 1)
 
   def test_save_run_manifest_writes_files(self):
     """Verifies _save_run_manifest copies the source YAML and writes command.sh."""
@@ -1432,6 +2524,7 @@ class TrainDistillTest(unittest.TestCase):
     mock_student_cfg.distill_beta = 0.0
     mock_student_cfg.distill_layer_indices = None
     mock_student_cfg.distill_feature_loss_type = "cosine"
+    mock_student_cfg.distill_fused_lm_head = False
     mock_student_cfg.use_sft = False
     mock_student_cfg.enable_dropout = False
     mock_student_cfg.learn_to_init_mode = False
@@ -1445,6 +2538,14 @@ class TrainDistillTest(unittest.TestCase):
     mock_student_cfg.distill_temperature_schedule = "constant"
     mock_student_cfg.distill_beta_end = None
     mock_student_cfg.distill_beta_schedule = "constant"
+    mock_student_cfg.distill_reverse_kl_weight = 0.0
+    mock_student_cfg.distill_grpo_clip_eps = 0.2
+    mock_student_cfg.distill_grpo_kl_weight = 0.25
+    mock_student_cfg.distill_grpo_pos_only_kl = True
+    mock_student_cfg.distill_grpo_seq_norm = True
+    mock_student_cfg.distill_grpo_neg_tail_tokens = 128
+    mock_student_cfg.distill_grpo_stop_token_ids = [1, 106]
+    mock_student_cfg.distill_offline_grpo_advantages_path = ""
     mock_student_cfg.max_num_checkpoints_to_keep = 1
     mock_student_cfg.async_checkpointing = False
     mock_student_cfg.profiler = "none"
@@ -1457,9 +2558,11 @@ class TrainDistillTest(unittest.TestCase):
     mock_student_cfg.monitor_goodput = False
     mock_student_cfg.goodput_job_name = "test-distill-job"
     mock_student_cfg.run_name = "test-distill-run"
+    mock_student_cfg.optimizer_device_resident_gib = 0.0
 
     mock_teacher_cfg = mock.Mock()
     mock_teacher_cfg.vocab_size = 32000
+    mock_teacher_cfg.distill_fused_lm_head = False
 
     def fake_create_recorder(cfg):
       return mock_recorder if cfg.enable_goodput_recording else None
@@ -1507,6 +2610,601 @@ class TrainDistillTest(unittest.TestCase):
     """Verifies train_distill with enable_goodput_recording=False performs zero recorder calls."""
     mock_recorder = self._run_train_distill_with_goodput(enable_goodput_recording=False)
     self.assertEqual(len(mock_recorder.method_calls), 0)
+
+  def test_train_distill_rejects_student_optimizer_device_resident_gib(self):
+    student_cfg = SimpleNamespace(optimizer_device_resident_gib=0.5)
+    with self.assertRaisesRegex(ValueError, "Distillation does not support optimizer_device_resident_gib"):
+      train_distill.train_distill(student_cfg, SimpleNamespace())
+
+  def test_validate_config_rejects_load_balanced_cp(self):
+
+    def _cfg(**overrides):
+      defaults = {
+          "context_parallel_load_balance": True,
+          "ici_context_parallelism": 1,
+          "dcn_context_parallelism": 1,
+          "context_sharding": "context",
+          "optimizer_device_resident_gib": 0.0,
+      }
+      return SimpleNamespace(**{**defaults, **overrides})
+
+    train_distill.validate_config(_cfg(), _cfg(), is_offline=False)
+    train_distill.validate_config(
+        _cfg(context_parallel_load_balance=False, ici_context_parallelism=2),
+        _cfg(context_parallel_load_balance=False, ici_context_parallelism=2),
+        is_offline=False,
+    )
+    with self.assertRaisesRegex(ValueError, "context_parallel_load_balance=False"):
+      train_distill.validate_config(_cfg(ici_context_parallelism=2), _cfg(), is_offline=False)
+    with self.assertRaisesRegex(ValueError, "context_parallel_load_balance=False"):
+      train_distill.validate_config(_cfg(), _cfg(ici_context_parallelism=2), is_offline=False)
+    # Offline mode skips teacher validation.
+    train_distill.validate_config(_cfg(), _cfg(ici_context_parallelism=2), is_offline=True)
+    # Post-mesh auto CP (-1) > 1 raises.
+    with self.assertRaisesRegex(ValueError, "context_parallel_load_balance=False"):
+      train_distill.validate_config(
+          _cfg(ici_context_parallelism=-1),
+          _cfg(),
+          is_offline=True,
+          mesh=SimpleNamespace(shape={"context": 2}),
+      )
+
+    # End-to-end: train_distill fails after mesh setup before loading any models.
+    student_cfg = _cfg(
+        vocab_size=32000,
+        enable_goodput_recording=False,
+        monitor_goodput=False,
+        mesh_axes=("context",),
+        ici_context_parallelism=2,
+    )
+    teacher_cfg = _cfg(vocab_size=32000)
+    fake_devices = [mock.Mock(), mock.Mock()]
+    with (
+        mock.patch.object(train_distill.jax, "devices", return_value=fake_devices),
+        mock.patch.object(train_distill.maxtext_utils, "create_device_mesh", return_value=np.array(fake_devices)),
+        mock.patch.object(train_distill.jax.sharding, "Mesh", return_value=SimpleNamespace(shape={"context": 2})),
+        mock.patch.object(train_distill, "get_maxtext_model") as mock_get_model,
+    ):
+      with self.assertRaisesRegex(ValueError, "context_parallel_load_balance=False"):
+        train_distill.train_distill(student_cfg, teacher_cfg, is_offline=False)
+      mock_get_model.assert_not_called()
+
+  def test_build_training_components_uses_2d_input_data_sharding(self):
+    config_path = get_test_config_path("post_train/distillation.yml")
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      student_cfg = pyconfig.initialize(
+          [
+              "train_distill.py",
+              config_path,
+              f"base_output_directory={tmp_dir}",
+              "run_name=test_sharding",
+              "skip_jax_distributed_system=True",
+              "steps=10",
+          ]
+      )
+      teacher_cfg = pyconfig.initialize(
+          [
+              "train_distill.py",
+              config_path,
+              f"base_output_directory={tmp_dir}",
+              "run_name=test_sharding",
+              "skip_jax_distributed_system=True",
+              "steps=10",
+          ]
+      )
+      if jax.device_count() >= 4:
+        mesh = Mesh(np.array(jax.devices()[:4]).reshape(2, 2), ("fsdp", "context"))
+        expected_spec = ("fsdp", "context")
+      else:
+        mesh = Mesh(np.array(jax.devices()[:1]), ("data",))
+        expected_spec = tuple(sharding.get_input_data_sharding(student_cfg, mesh).spec)
+
+      with mock.patch.object(train_distill.tokenizer, "build_tokenizer", return_value=mock.Mock(pad_id=0)):
+        _, _, train_cfg = train_distill.build_training_components(student_cfg, teacher_cfg, mesh=mesh)
+      self.assertEqual(train_cfg.data_sharding_axis, expected_spec)
+
+  def test_reverse_kl_weight_config_validation(self):
+    """distill_reverse_kl_weight rejects offline_data_dir and out-of-range values on MaxTextConfig and RLConfig."""
+    config_path = get_test_config_path()
+    with self.subTest(name="maxtext_offline_rejected"):
+      with self.assertRaisesRegex(ValueError, "distill_reverse_kl_weight"):
+        pyconfig.initialize(
+            [
+                "train_distill.py",
+                config_path,
+                "skip_jax_distributed_system=True",
+                "distill_reverse_kl_weight=0.5",
+                "offline_data_dir=/tmp/offline",
+            ]
+        )
+    with self.subTest(name="maxtext_out_of_range_rejected"):
+      with self.assertRaisesRegex(ValueError, "distill_reverse_kl_weight"):
+        pyconfig.initialize(
+            [
+                "train_distill.py",
+                config_path,
+                "skip_jax_distributed_system=True",
+                "distill_reverse_kl_weight=1.5",
+            ]
+        )
+    with self.subTest(name="rl_config_offline_rejected"):
+      with self.assertRaisesRegex(ValueError, "distill_reverse_kl_weight"):
+        config_types.RLConfig(
+            run_name="rl_reverse_kl_test",
+            model_name="qwen3-4b",
+            distill_reverse_kl_weight=0.5,
+            offline_data_dir="/tmp/offline",
+        )
+
+
+class ShareFrozenParamsTest(unittest.TestCase):
+  """Tests for lti_utils.share_frozen_params."""
+
+  class _Model(nnx.Module):
+
+    def __init__(self, seed):
+      self.frozen_a = nnx.Linear(2, 2, rngs=nnx.Rngs(seed))
+      self.frozen_b = nnx.Linear(2, 2, rngs=nnx.Rngs(seed + 1))
+      self.trainable = nnx.Linear(2, 2, rngs=nnx.Rngs(seed + 2))
+
+  @staticmethod
+  def _is_frozen(path):
+    return path[0] != "trainable"
+
+  def test_shares_identical_frozen_params_only(self):
+    teacher = self._Model(0)
+    student = self._Model(0)  # Same seeds -> identical values.
+    num_shared = lti_utils.share_frozen_params(student, teacher, self._is_frozen)
+    # frozen_a/{kernel,bias} and frozen_b/{kernel,bias}; trainable params are never shared.
+    self.assertEqual(num_shared, 4)
+    self.assertIs(student.frozen_a.kernel, teacher.frozen_a.kernel)
+    self.assertIs(student.frozen_b.bias, teacher.frozen_b.bias)
+    self.assertIsNot(student.trainable.kernel, teacher.trainable.kernel)
+    # Updating the teacher's shared Variable is visible from the student.
+    teacher.frozen_a.kernel.set_value(jnp.ones((2, 2)))
+    np.testing.assert_array_equal(student.frozen_a.kernel.get_value(), np.ones((2, 2)))
+
+  def test_skips_mismatched_dtype_shape_and_values(self):
+    teacher = self._Model(0)
+    student = self._Model(0)
+    student.frozen_a.kernel.set_value(student.frozen_a.kernel.get_value().astype(jnp.bfloat16))  # dtype differs
+    student.frozen_b.kernel.set_value(jnp.zeros((2, 3)))  # shape differs
+    student.frozen_b.bias.set_value(student.frozen_b.bias.get_value() + 1.0)  # values differ
+    self.assertEqual(lti_utils.share_frozen_params(student, teacher, self._is_frozen), 1)  # frozen_a/bias only.
+    self.assertIs(student.frozen_a.bias, teacher.frozen_a.bias)
+    self.assertIsNot(student.frozen_a.kernel, teacher.frozen_a.kernel)
+    self.assertIsNot(student.frozen_b.kernel, teacher.frozen_b.kernel)
+
+    different = self._Model(10)  # Different kernels; the zero-initialized biases are still identical.
+    self.assertEqual(lti_utils.share_frozen_params(different, teacher, self._is_frozen), 2)
+    self.assertIsNot(different.frozen_a.kernel, teacher.frozen_a.kernel)
+    self.assertIsNot(different.frozen_b.kernel, teacher.frozen_b.kernel)
+
+  def test_shares_nnx_list_and_detach_protects_teacher_on_update(self):
+    """share_frozen_params handles integer-indexed nnx.List; detach_shared_params protects teacher on nnx.update."""
+
+    class _ListModel(nnx.Module):
+
+      def __init__(self, seed):
+        self.layers = nnx.List([nnx.Linear(2, 2, rngs=nnx.Rngs(seed)), nnx.Linear(2, 2, rngs=nnx.Rngs(seed + 1))])
+
+    teacher = _ListModel(0)
+    teacher.layers[0].kernel.set_metadata("sharding_tag", ("embed", "mlp"))
+    student = _ListModel(0)
+    self.assertEqual(lti_utils.share_frozen_params(student, teacher, lambda path: path[1] == 0), 2)
+    self.assertIs(student.layers[0].kernel, teacher.layers[0].kernel)
+
+    # Detaching before nnx.update preserves Variable metadata and ensures restoring student weights never mutates teacher.
+    orig_teacher = np.asarray(teacher.layers[0].kernel.get_value()).copy()
+    self.assertEqual(lti_utils.detach_shared_params(student, teacher), 2)
+    self.assertIsNot(student.layers[0].kernel, teacher.layers[0].kernel)
+    self.assertEqual(student.layers[0].kernel.get_metadata().get("sharding_tag"), ("embed", "mlp"))
+    nnx.update(student, jax.tree.map(lambda x: x + 5.0, nnx.state(student, nnx.Param)))
+    np.testing.assert_array_equal(np.asarray(teacher.layers[0].kernel.get_value()), orig_teacher)
+
+  def test_shared_frozen_params_work_with_nnx_jit_train_step(self):
+    """nnx.split/merge + nnx.jit updates only trainable params while leaving shared frozen teacher params intact."""
+    teacher = self._Model(0)
+    student = self._Model(0)
+    lti_utils.share_frozen_params(student, teacher, self._is_frozen)
+    bundle = train_distill.ModelBundle(teacher_model=teacher, student_model=student)
+    orig_frozen = np.asarray(teacher.frozen_a.kernel.get_value()).copy()
+    orig_trainable = np.asarray(student.trainable.kernel.get_value()).copy()
+
+    def wrt_filter(path, x):
+      return isinstance(x, nnx.Param) and not self._is_frozen(path)
+
+    @nnx.jit
+    def step(m, x):
+      graphdef, diff, frozen, rest = nnx.split(m.student_model, wrt_filter, nnx.Param, ...)
+
+      def loss_fn(d):
+        s = nnx.merge(graphdef, d, frozen, rest, copy=True)
+        return jnp.sum(s.trainable(s.frozen_a(x)) ** 2)
+
+      grads = jax.grad(loss_fn)(diff)
+      nnx.update(m.student_model, jax.tree.map(lambda p, g: p - 0.1 * g, diff, grads))
+
+    step(bundle, jnp.ones((1, 2)))
+    np.testing.assert_array_equal(np.asarray(teacher.frozen_a.kernel.get_value()), orig_frozen)
+    self.assertIs(student.frozen_a.kernel, teacher.frozen_a.kernel)
+    self.assertFalse(np.allclose(np.asarray(student.trainable.kernel.get_value()), orig_trainable))
+
+  def test_sharing_requires_trainable_subset_config(self):
+    with self.assertRaisesRegex(ValueError, "student_params_to_update"):
+      pyconfig.initialize(
+          ["", get_test_config_path(), "skip_jax_distributed_system=True", "distill_share_frozen_teacher_weights=True"]
+      )
+    with self.assertRaisesRegex(ValueError, "offline_data_dir"):
+      pyconfig.initialize(
+          [
+              "",
+              get_test_config_path(),
+              "skip_jax_distributed_system=True",
+              "distill_share_frozen_teacher_weights=True",
+              "student_params_to_update=['decoder/layers_0/']",
+              "offline_data_dir=/tmp/offline",
+          ]
+      )
+    with self.assertRaisesRegex(ValueError, "offline_data_dir"):
+      config_types.RLConfig(
+          run_name="rl_share_test",
+          model_name="qwen3-4b",
+          distill_share_frozen_teacher_weights=True,
+          student_params_to_update=["decoder/layers_0/"],
+          offline_data_dir="/tmp/offline",
+      )
+
+  def test_sharing_accepts_student_params_in_student_overrides(self):
+    config = pyconfig.initialize(
+        ["", get_test_config_path(), "skip_jax_distributed_system=True", "distill_share_frozen_teacher_weights=True"],
+        student_overrides={"student_params_to_update": ["decoder/layers_0/"]},
+    )
+    self.assertTrue(config.distill_share_frozen_teacher_weights)
+
+  def test_sharing_rejects_empty_student_params_in_student_overrides(self):
+    with self.assertRaisesRegex(ValueError, "student_params_to_update"):
+      pyconfig.initialize(
+          ["", get_test_config_path(), "skip_jax_distributed_system=True", "distill_share_frozen_teacher_weights=True"],
+          student_overrides={"student_params_to_update": []},
+      )
+
+  @mock.patch.object(train_distill, "train_distill")
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  def test_main_disables_sharing_on_teacher_with_yaml_flag_and_cli_params(self, unused_mock_pathways, mock_train):
+    """YAML distill_share_frozen_teacher_weights=True with CLI student_params_to_update passes teacher init."""
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yml", delete=False) as tmp:
+      tmp.write(
+          f"base_config: {get_test_config_path()}\n"
+          "skip_jax_distributed_system: true\n"
+          "distill_share_frozen_teacher_weights: true\n"
+          "teacher_overrides:\n"
+          "  load_parameters_path: gs://teacher\n"
+      )
+      yml_path = tmp.name
+    try:
+      train_distill.main(
+          [
+              "train_distill.py",
+              yml_path,
+              "student_params_to_update=['decoder/layers_0/']",
+          ]
+      )
+    finally:
+      os.unlink(yml_path)
+    student_cfg, teacher_cfg, is_offline, offline_dir = mock_train.call_args.args
+    with self.subTest(name="student_enabled"):
+      self.assertTrue(student_cfg.distill_share_frozen_teacher_weights)
+    with self.subTest(name="student_params"):
+      self.assertEqual(student_cfg.student_params_to_update, ["decoder/layers_0/"])
+    with self.subTest(name="teacher_disabled"):
+      self.assertFalse(teacher_cfg.distill_share_frozen_teacher_weights)
+    with self.subTest(name="online_mode"):
+      self.assertFalse(is_offline)
+      self.assertIsNone(offline_dir)
+
+  @mock.patch.object(train_distill, "train_distill")
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  def test_main_accepts_sharing_with_student_overrides_params(self, unused_mock_pathways, mock_train):
+    """CLI distill_share_frozen_teacher_weights=True with student_overrides.student_params_to_update succeeds."""
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yml", delete=False) as tmp:
+      tmp.write(
+          f"base_config: {get_test_config_path()}\n"
+          "skip_jax_distributed_system: true\n"
+          "student_overrides:\n"
+          "  student_params_to_update: ['decoder/layers_0/']\n"
+          "teacher_overrides:\n"
+          "  load_parameters_path: gs://teacher\n"
+      )
+      yml_path = tmp.name
+    try:
+      train_distill.main(
+          [
+              "train_distill.py",
+              yml_path,
+              "distill_share_frozen_teacher_weights=True",
+          ]
+      )
+    finally:
+      os.unlink(yml_path)
+    student_cfg, teacher_cfg, _, _ = mock_train.call_args.args
+    with self.subTest(name="student_enabled"):
+      self.assertTrue(student_cfg.distill_share_frozen_teacher_weights)
+    with self.subTest(name="student_params"):
+      self.assertEqual(student_cfg.student_params_to_update, ["decoder/layers_0/"])
+    with self.subTest(name="teacher_disabled"):
+      self.assertFalse(teacher_cfg.distill_share_frozen_teacher_weights)
+
+  def test_validate_config_rejects_sharing_without_student_params(self):
+    base = {
+        "context_parallel_load_balance": False,
+        "ici_context_parallelism": 1,
+        "dcn_context_parallelism": 1,
+        "context_sharding": "context",
+        "distill_share_frozen_teacher_weights": True,
+        "student_overrides": {"student_params_to_update": ["decoder/layers_0/"]},
+        "offline_data_dir": "",
+    }
+    with self.subTest(name="empty_student_params"):
+      with self.assertRaisesRegex(ValueError, "student_params_to_update"):
+        train_distill.validate_config(SimpleNamespace(**base, student_params_to_update=[]), is_offline=False)
+    with self.subTest(name="offline_mode"):
+      with self.assertRaisesRegex(ValueError, "offline_data_dir"):
+        train_distill.validate_config(
+            SimpleNamespace(**base, student_params_to_update=["decoder/layers_0/"]), is_offline=True
+        )
+
+
+class DistillationConfigValidationTest(unittest.TestCase):
+  """Validators for the distillation memory/efficiency config fields."""
+
+  def _init(self, *overrides):
+    return pyconfig.initialize(["", get_test_config_path(), "skip_jax_distributed_system=True", *overrides])
+
+  def test_fused_lm_head_requires_tied_embedding(self):
+    with self.assertRaisesRegex(ValueError, "logits_via_embedding"):
+      self._init("distill_fused_lm_head=True", "logits_via_embedding=False")
+
+  def test_fused_lm_head_requires_divisible_chunks(self):
+    with self.assertRaisesRegex(ValueError, "distill_lm_head_chunks"):
+      self._init(
+          "distill_fused_lm_head=True", "logits_via_embedding=True", "max_target_length=60", "distill_lm_head_chunks=8"
+      )
+
+  def test_fused_lm_head_rejects_parameter_host_offload(self):
+    with self.assertRaisesRegex(ValueError, "parameter_memory_host_offload"):
+      self._init("distill_fused_lm_head=True", "logits_via_embedding=True", "parameter_memory_host_offload=True")
+
+  def test_fused_lm_head_rejects_vocab_tiling(self):
+    with self.assertRaisesRegex(ValueError, "num_vocab_tiling"):
+      self._init("distill_fused_lm_head=True", "logits_via_embedding=True", "num_vocab_tiling=2")
+
+  def test_fused_lm_head_rejects_mtp_and_offline(self):
+    with self.assertRaisesRegex(ValueError, "mtp_num_layers"):
+      self._init("distill_fused_lm_head=True", "logits_via_embedding=True", "mtp_num_layers=1")
+    with self.assertRaisesRegex(ValueError, "offline_data_dir"):
+      self._init("distill_fused_lm_head=True", "logits_via_embedding=True", "offline_data_dir=/tmp/offline")
+
+  def test_fused_lm_head_rejects_explicit_sharding_and_m3(self):
+    with self.assertRaisesRegex(ValueError, "shard_mode='explicit'"):
+      self._init("distill_fused_lm_head=True", "logits_via_embedding=True", "shard_mode=explicit")
+    with self.assertRaisesRegex(ValueError, "use_m3_model"):
+      self._init("distill_fused_lm_head=True", "logits_via_embedding=True", "use_m3_model=True")
+
+  def test_fused_lm_head_rl_config_validation(self):
+    with self.assertRaisesRegex(ValueError, "logits_via_embedding"):
+      config_types.RLConfig(
+          run_name="rl_fused_test",
+          model_name="qwen3-4b",
+          distill_fused_lm_head=True,
+          logits_via_embedding=False,
+      )
+
+  def test_fused_lm_head_valid_config(self):
+    config = self._init(
+        "distill_fused_lm_head=True", "logits_via_embedding=True", "max_target_length=64", "distill_lm_head_chunks=8"
+    )
+    self.assertTrue(config.distill_fused_lm_head)
+
+  def test_save_trainable_params_only_requires_student_params_to_update(self):
+    with self.assertRaisesRegex(ValueError, "student_params_to_update"):
+      self._init("distill_save_trainable_params_only=True")
+    with self.assertRaisesRegex(ValueError, "student_params_to_update"):
+      config_types.RLConfig(
+          run_name="rl_ckpt_test",
+          model_name="qwen3-4b",
+          distill_save_trainable_params_only=True,
+      )
+
+  @mock.patch.object(train_distill, "train_distill")
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  def test_main_disables_trainable_only_ckpt_on_teacher_with_yaml_flag_and_cli_params(
+      self, unused_mock_pathways, mock_train
+  ):
+    """YAML distill_save_trainable_params_only=True with CLI student_params_to_update passes teacher init."""
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yml", delete=False) as tmp:
+      tmp.write(
+          f"base_config: {get_test_config_path()}\n"
+          "skip_jax_distributed_system: true\n"
+          "distill_save_trainable_params_only: true\n"
+          "distill_skip_optimizer_checkpoint: true\n"
+          "teacher_overrides:\n"
+          "  load_parameters_path: gs://teacher\n"
+      )
+      yml_path = tmp.name
+    try:
+      train_distill.main(
+          [
+              "train_distill.py",
+              yml_path,
+              "student_params_to_update=['decoder/layers_0/']",
+          ]
+      )
+    finally:
+      os.unlink(yml_path)
+    student_cfg, teacher_cfg, _, _ = mock_train.call_args.args
+    with self.subTest(name="student_enabled"):
+      self.assertTrue(student_cfg.distill_save_trainable_params_only)
+      self.assertTrue(student_cfg.distill_skip_optimizer_checkpoint)
+    with self.subTest(name="student_params"):
+      self.assertEqual(student_cfg.student_params_to_update, ["decoder/layers_0/"])
+    with self.subTest(name="teacher_disabled"):
+      self.assertFalse(teacher_cfg.distill_save_trainable_params_only)
+      self.assertFalse(teacher_cfg.distill_skip_optimizer_checkpoint)
+
+  @mock.patch.object(train_distill, "train_distill")
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  def test_main_accepts_trainable_only_ckpt_with_student_overrides_params(self, unused_mock_pathways, mock_train):
+    """CLI distill_save_trainable_params_only=True with student_overrides.student_params_to_update succeeds."""
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yml", delete=False) as tmp:
+      tmp.write(
+          f"base_config: {get_test_config_path()}\n"
+          "skip_jax_distributed_system: true\n"
+          "student_overrides:\n"
+          "  student_params_to_update: ['decoder/layers_0/']\n"
+          "teacher_overrides:\n"
+          "  load_parameters_path: gs://teacher\n"
+      )
+      yml_path = tmp.name
+    try:
+      train_distill.main(
+          [
+              "train_distill.py",
+              yml_path,
+              "distill_save_trainable_params_only=True",
+          ]
+      )
+    finally:
+      os.unlink(yml_path)
+    student_cfg, teacher_cfg, _, _ = mock_train.call_args.args
+    with self.subTest(name="student_enabled"):
+      self.assertTrue(student_cfg.distill_save_trainable_params_only)
+    with self.subTest(name="student_params"):
+      self.assertEqual(student_cfg.student_params_to_update, ["decoder/layers_0/"])
+    with self.subTest(name="teacher_disabled"):
+      self.assertFalse(teacher_cfg.distill_save_trainable_params_only)
+
+  def test_validate_config_rejects_trainable_only_ckpt_without_student_params(self):
+    cfg = SimpleNamespace(
+        context_parallel_load_balance=False,
+        ici_context_parallelism=1,
+        dcn_context_parallelism=1,
+        context_sharding="context",
+        distill_save_trainable_params_only=True,
+        student_params_to_update=[],
+    )
+    with self.assertRaisesRegex(ValueError, "student_params_to_update"):
+      train_distill.validate_config(cfg, is_offline=False)
+
+  def test_train_distill_forwards_grpo_shaping_config_to_strategy(self):
+    """Verifies build_training_components plumbs GRPO shaping fields into CombinedDistillationStrategy."""
+    student_cfg = self._init(
+        "distill_grpo_pos_only_kl=False",
+        "distill_grpo_seq_norm=False",
+        "distill_grpo_neg_tail_tokens=64",
+        "distill_grpo_stop_token_ids=[2,99]",
+    )
+    teacher_cfg = self._init()
+    with (
+        mock.patch.object(train_distill.tokenizer, "build_tokenizer", return_value=mock.Mock(pad_id=0)),
+        mock.patch.object(train_distill, "get_distillation_optimizer", return_value=mock.Mock()),
+    ):
+      strategy, _, _ = train_distill.build_training_components(student_cfg, teacher_cfg, is_offline=True)
+    self.assertFalse(strategy.grpo_pos_only_kl)
+    self.assertFalse(strategy.grpo_seq_norm)
+    self.assertEqual(strategy.grpo_neg_tail_tokens, 64)
+    self.assertEqual(strategy.grpo_stop_token_ids, (2, 99))
+
+  @mock.patch.object(train_distill, "train_distill")
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  def test_main_disables_offline_grpo_on_teacher_with_yaml_path_and_cli_flags(self, unused_mock_pathways, mock_train):
+    """YAML distill_offline_grpo_advantages_path with CLI packing/shuffling=False passes teacher init."""
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yml", delete=False) as tmp:
+      tmp.write(
+          f"base_config: {get_test_config_path()}\n"
+          "skip_jax_distributed_system: true\n"
+          "distill_offline_grpo_advantages_path: gs://bucket/adv.npy\n"
+          "teacher_overrides:\n"
+          "  load_parameters_path: gs://teacher\n"
+      )
+      yml_path = tmp.name
+    try:
+      train_distill.main(
+          [
+              "train_distill.py",
+              yml_path,
+              "packing=False",
+              "enable_data_shuffling=False",
+          ]
+      )
+    finally:
+      os.unlink(yml_path)
+    student_cfg, teacher_cfg, _, _ = mock_train.call_args.args
+    with self.subTest(name="student_enabled"):
+      self.assertEqual(student_cfg.distill_offline_grpo_advantages_path, "gs://bucket/adv.npy")
+    with self.subTest(name="teacher_disabled"):
+      self.assertEqual(teacher_cfg.distill_offline_grpo_advantages_path, "")
+
+  @mock.patch.object(train_distill, "train_distill")
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  def test_main_accepts_offline_grpo_with_student_overrides_packing_and_shuffling(self, unused_mock_pathways, mock_train):
+    """CLI distill_offline_grpo_advantages_path with student_overrides packing/shuffling=False succeeds."""
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yml", delete=False) as tmp:
+      tmp.write(
+          f"base_config: {get_test_config_path()}\n"
+          "skip_jax_distributed_system: true\n"
+          "student_overrides:\n"
+          "  packing: false\n"
+          "  enable_data_shuffling: false\n"
+          "teacher_overrides:\n"
+          "  load_parameters_path: gs://teacher\n"
+      )
+      yml_path = tmp.name
+    try:
+      train_distill.main(
+          [
+              "train_distill.py",
+              yml_path,
+              "distill_offline_grpo_advantages_path=gs://bucket/adv.npy",
+          ]
+      )
+    finally:
+      os.unlink(yml_path)
+    student_cfg, teacher_cfg, _, _ = mock_train.call_args.args
+    with self.subTest(name="student_enabled"):
+      self.assertEqual(student_cfg.distill_offline_grpo_advantages_path, "gs://bucket/adv.npy")
+      self.assertFalse(student_cfg.packing)
+      self.assertFalse(student_cfg.enable_data_shuffling)
+    with self.subTest(name="teacher_disabled"):
+      self.assertEqual(teacher_cfg.distill_offline_grpo_advantages_path, "")
+
+  def test_validate_config_rejects_invalid_offline_grpo_settings(self):
+    base = {
+        "context_parallel_load_balance": False,
+        "ici_context_parallelism": 1,
+        "dcn_context_parallelism": 1,
+        "context_sharding": "context",
+        "distill_offline_grpo_advantages_path": "gs://bucket/adv.npy",
+        "offline_data_dir": "",
+        "packing": False,
+        "enable_data_shuffling": False,
+    }
+    with self.subTest(name="offline_mode"):
+      with self.assertRaisesRegex(ValueError, "offline_data_dir"):
+        train_distill.validate_config(SimpleNamespace(**base), is_offline=True)
+    with self.subTest(name="packing_true"):
+      with self.assertRaisesRegex(ValueError, "packing=False"):
+        train_distill.validate_config(SimpleNamespace(**{**base, "packing": True}), is_offline=False)
+    with self.subTest(name="shuffling_true"):
+      with self.assertRaisesRegex(ValueError, "enable_data_shuffling=False"):
+        train_distill.validate_config(SimpleNamespace(**{**base, "enable_data_shuffling": True}), is_offline=False)
+    with self.subTest(name="multihost_synthetic_rejected"):
+      with mock.patch.object(jax, "process_count", return_value=2):
+        with self.assertRaisesRegex(ValueError, "dataset_type='synthetic'"):
+          train_distill.validate_config(SimpleNamespace(**{**base, "dataset_type": "synthetic"}), is_offline=False)
+    with self.subTest(name="singlehost_synthetic_allowed"):
+      with mock.patch.object(jax, "process_count", return_value=1):
+        train_distill.validate_config(SimpleNamespace(**{**base, "dataset_type": "synthetic"}), is_offline=False)
 
 
 if __name__ == "__main__":

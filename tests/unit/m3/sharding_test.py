@@ -20,10 +20,10 @@ rather than on "it ran".
 
 Device-count note: the mesh arithmetic lives in `_resolve_axis_sizes`, which
 takes its target as a plain integer and is therefore fully testable on a
-single CPU. Only the tests that need a real multi-device mesh are marked
-`tpu_only`. That marker matters -- the repo conftest auto-marks unmarked tests
-`cpu_only` and skips them on accelerator testbeds, so a multi-device test
-without it would silently never run anywhere it matters.
+single CPU. The multi-device mesh tests run on CPU CI (`cpu-unit` sets
+`XLA_FLAGS=--xla_force_host_platform_device_count=4`) and size their meshes
+and expectations from `jax.device_count()` rather than assuming eight, while
+gracefully skipping on single-device local runs.
 
 Slice-count note: no testbed here spans more than one slice, and a device's
 slice membership comes from an attribute jax sets, so the multi-slice tests
@@ -39,39 +39,49 @@ from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 
+from flax import nnx
 import jax
 import jax.numpy as jnp
+from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 import numpy as np
-import pytest
 
 from maxtext.m3.core import sharding as sharding_lib
+from maxtext.m3.core.sharding import DefaultSharding
+from maxtext.m3.core.sharding import EPasCP
 from maxtext.m3.core.sharding import MESH_AXIS_NAMES
+from maxtext.m3.core.sharding import ServingSharding
 from maxtext.m3.core.sharding import Sharding
 from maxtext.m3.core.sharding import TensorType
-from maxtext.m3.core.sharding import _ambient_mesh_is_explicit
+from maxtext.m3.core.sharding import ambient_mesh_is_explicit
 from maxtext.m3.core.sharding import _count_slices
 from maxtext.m3.core.sharding import _resolve_axis_sizes
 from maxtext.m3.core.sharding import create_mesh
+from maxtext.m3.core.sharding import project_spec_to_mesh
+from maxtext.m3.core.sharding import sharding_from_config
 
 
 class _ExampleSharding(Sharding):
-  """A representative rule set, shaped like one a real model would ship."""
+  """A small rule set for exercising the ABC, independent of `DefaultSharding`.
+
+  Kept separate so the mechanics tests below keep passing if the default rules
+  change; `DefaultShardingTest` pins those rules on their own.
+  """
 
   def map_axis(self, axis, tensor_name, tensor_type):
     match axis, tensor_type:
       case "batch", TensorType.ACTIVATION:
-        return ("dp", "fsdp")
+        return ("data", "fsdp")
       case "embed", TensorType.WEIGHT:
         return "fsdp"
       case "embed", TensorType.ACTIVATION:
         return None
       case ("heads" | "kv_heads"), _:
-        return "tp"
+        return "tensor"
       case "head_dim", _:
         return None
       case "mlp", _:
-        return "tp"
+        return "tensor"
       case "length", _:
         return None
       case _:
@@ -79,10 +89,10 @@ class _ExampleSharding(Sharding):
 
 
 class _BadSharding(Sharding):
-  """Returns a mesh axis that does not exist, e.g. legacy's name for `tp`."""
+  """Returns a mesh axis that does not exist: the abbreviation for `tensor`."""
 
   def map_axis(self, axis, tensor_name, tensor_type):
-    return "tensor"
+    return "tp"
 
 
 class ResolveAxisSizesTest(parameterized.TestCase):
@@ -94,44 +104,45 @@ class ResolveAxisSizesTest(parameterized.TestCase):
   """
 
   @parameterized.named_parameters(
-      ("all_explicit", (1, 4, 2, 1), 8, (1, 4, 2, 1)),
-      ("auto_fsdp", (1, -1, 1, 1), 8, (1, 8, 1, 1)),
-      ("auto_fsdp_with_tp", (1, -1, 2, 1), 8, (1, 4, 2, 1)),
-      ("auto_dp", (-1, 2, 2, 1), 8, (2, 2, 2, 1)),
-      ("auto_expert", (1, 2, 1, -1), 8, (1, 2, 1, 4)),
-      ("single_device", (1, -1, 1, 1), 1, (1, 1, 1, 1)),
+      ("all_explicit", (1, 1, 4, 2, 1), 8, (1, 1, 4, 2, 1)),
+      ("auto_fsdp", (1, 1, -1, 1, 1), 8, (1, 1, 8, 1, 1)),
+      ("auto_fsdp_with_tp", (1, 1, -1, 2, 1), 8, (1, 1, 4, 2, 1)),
+      ("auto_fsdp_with_stages", (1, 2, -1, 1, 1), 8, (1, 2, 4, 1, 1)),
+      ("auto_data", (-1, 1, 2, 2, 1), 8, (2, 1, 2, 2, 1)),
+      ("auto_expert", (1, 1, 2, 1, -1), 8, (1, 1, 2, 1, 4)),
+      ("single_device", (1, 1, -1, 1, 1), 1, (1, 1, 1, 1, 1)),
   )
   def test_resolves(self, sizes, target, expected):
     self.assertEqual(_resolve_axis_sizes(sizes, target, "ICI", "per-slice device count"), expected)
 
   @parameterized.named_parameters(
-      ("auto_dp_over_slices", (-1, 1, 1, 1), 4, (4, 1, 1, 1)),
-      ("explicit_split", (2, 2, 1, 1), 4, (2, 2, 1, 1)),
-      ("one_slice", (-1, 1, 1, 1), 1, (1, 1, 1, 1)),
+      ("auto_data_over_slices", (-1, 1, 1, 1, 1), 4, (4, 1, 1, 1, 1)),
+      ("explicit_split", (2, 1, 2, 1, 1), 4, (2, 1, 2, 1, 1)),
+      ("one_slice", (-1, 1, 1, 1, 1), 1, (1, 1, 1, 1, 1)),
   )
   def test_resolves_dcn_against_slice_count(self, sizes, num_slices, expected):
     self.assertEqual(_resolve_axis_sizes(sizes, num_slices, "DCN", "slice count"), expected)
 
   def test_rejects_multiple_auto_axes(self):
     with self.assertRaisesRegex(ValueError, "At most one ICI mesh axis may be -1"):
-      _resolve_axis_sizes((-1, -1, 1, 1), 8, "ICI", "per-slice device count")
+      _resolve_axis_sizes((-1, 1, -1, 1, 1), 8, "ICI", "per-slice device count")
 
   @parameterized.named_parameters(
-      ("zero", (0, 1, 1, 1)),
-      ("negative", (1, -2, 1, 1)),
+      ("zero", (0, 1, 1, 1, 1)),
+      ("negative", (1, 1, -2, 1, 1)),
   )
   def test_rejects_invalid_sizes(self, sizes):
     with self.assertRaisesRegex(ValueError, "must be >= 1"):
       _resolve_axis_sizes(sizes, 8, "ICI", "per-slice device count")
 
   def test_rejects_indivisible_auto_axis(self):
-    """8 devices cannot be split with tp=3."""
+    """8 devices cannot be split with tensor=3."""
     with self.assertRaisesRegex(ValueError, "not divisible"):
-      _resolve_axis_sizes((1, -1, 3, 1), 8, "ICI", "per-slice device count")
+      _resolve_axis_sizes((1, 1, -1, 3, 1), 8, "ICI", "per-slice device count")
 
   @parameterized.named_parameters(
-      ("too_few", (1, 2, 1, 1), 8),
-      ("too_many", (2, 8, 1, 1), 8),
+      ("too_few", (1, 1, 2, 1, 1), 8),
+      ("too_many", (2, 1, 8, 1, 1), 8),
   )
   def test_rejects_product_mismatch(self, sizes, target):
     with self.assertRaisesRegex(ValueError, "does not match"):
@@ -145,9 +156,9 @@ class ResolveAxisSizesTest(parameterized.TestCase):
     magnitude.
     """
     with self.assertRaisesRegex(ValueError, r"ICI mesh axes .* per-slice device count \(8\)"):
-      _resolve_axis_sizes((1, 2, 1, 1), 8, "ICI", "per-slice device count")
+      _resolve_axis_sizes((1, 1, 2, 1, 1), 8, "ICI", "per-slice device count")
     with self.assertRaisesRegex(ValueError, r"DCN mesh axes .* slice count \(2\)"):
-      _resolve_axis_sizes((1, 1, 1, 1), 2, "DCN", "slice count")
+      _resolve_axis_sizes((1, 1, 1, 1, 1), 2, "DCN", "slice count")
 
 
 class CountSlicesTest(parameterized.TestCase):
@@ -186,7 +197,7 @@ class ShardingRulesTest(parameterized.TestCase):
 
   def test_weight_spec(self):
     spec = self.sharding("q_proj", ("embed", "heads", "head_dim"))
-    self.assertEqual(spec, P("fsdp", "tp", None))
+    self.assertEqual(spec, P("fsdp", "tensor", None))
 
   def test_defaults_to_weight_tensor_type(self):
     """Omitting `tensor_type` must not silently produce activation rules."""
@@ -203,12 +214,12 @@ class ShardingRulesTest(parameterized.TestCase):
   def test_multi_axis_mapping(self):
     """A logical axis may consume several mesh axes."""
     spec = self.sharding("x", ("batch", "length", "embed"), TensorType.ACTIVATION)
-    self.assertEqual(spec, P(("dp", "fsdp"), None, None))
+    self.assertEqual(spec, P(("data", "fsdp"), None, None))
 
   def test_none_axis_is_replicated_without_consulting_rules(self):
     """An unnamed dimension bypasses `map_axis` entirely."""
     spec = self.sharding("scale", (None, "mlp"))
-    self.assertEqual(spec, P(None, "tp"))
+    self.assertEqual(spec, P(None, "tensor"))
 
   def test_unmapped_axis_raises(self):
     """An unrecognized logical axis must fail loudly, not replicate silently.
@@ -259,12 +270,12 @@ class MeshAxisConflictTest(parameterized.TestCase):
     self.assertIn("'mlp'", str(ctx.exception))
 
   def test_conflict_within_a_multi_axis_mapping_is_caught(self):
-    """`("dp", "fsdp")` on one dimension still consumes both axes."""
+    """`("data", "fsdp")` on one dimension still consumes both axes."""
 
     class _Overlapping(Sharding):
 
       def map_axis(self, axis, tensor_name, tensor_type):
-        return ("dp", "fsdp") if axis == "batch" else "fsdp"
+        return ("data", "fsdp") if axis == "batch" else "fsdp"
 
     with self.assertRaisesRegex(ValueError, "mesh axis 'fsdp'"):
       _Overlapping()("x", ("batch", "embed"))
@@ -278,6 +289,7 @@ class _RecordingSharding(_ExampleSharding):
   """Records every `map_axis` call so the `tensor_type` argument is observable."""
 
   def __init__(self):
+    super().__init__()
     self.calls = []
 
   def map_axis(self, axis, tensor_name, tensor_type):
@@ -349,6 +361,19 @@ def _as_explicit(mesh: jax.sharding.Mesh) -> jax.sharding.Mesh:
   )
 
 
+def _require_multi_device(test: absltest.TestCase) -> int:
+  """Skips `test` unless the testbed has an even device count of at least four; returns the count.
+
+  Even, because the meshes below split `tensor=2`; at least four, because the
+  expert-axis case needs `fsdp=2` times `expert>=2`. That admits the four-chip
+  TPU runner CI uses, eight-chip hosts, and eight forced host-CPU devices alike.
+  """
+  n = jax.device_count()
+  if n < 4 or n % 2:
+    test.skipTest(f"needs an even device count of at least 4, found {n}")
+  return n
+
+
 class ShardModeTest(parameterized.TestCase):
   """`constrain` must pick the API that matches the mesh's sharding mode.
 
@@ -360,12 +385,12 @@ class ShardModeTest(parameterized.TestCase):
   def test_auto_mesh_is_not_explicit(self):
     mesh = create_mesh(devices=jax.devices()[:1])
     with jax.sharding.set_mesh(mesh):
-      self.assertFalse(_ambient_mesh_is_explicit())
+      self.assertFalse(ambient_mesh_is_explicit())
 
   def test_explicit_mesh_is_detected(self):
     mesh = _as_explicit(create_mesh(devices=jax.devices()[:1]))
     with jax.sharding.set_mesh(mesh):
-      self.assertTrue(_ambient_mesh_is_explicit())
+      self.assertTrue(ambient_mesh_is_explicit())
 
   def test_mixed_axis_types_are_rejected(self):
     """No single API is right for a spec spanning both kinds of axis."""
@@ -373,11 +398,11 @@ class ShardModeTest(parameterized.TestCase):
     mixed = jax.sharding.Mesh(
         base.devices,
         MESH_AXIS_NAMES,
-        axis_types=(jax.sharding.AxisType.Explicit, jax.sharding.AxisType.Auto) * 2,
+        axis_types=(jax.sharding.AxisType.Explicit,) + (jax.sharding.AxisType.Auto,) * (len(MESH_AXIS_NAMES) - 1),
     )
     with jax.sharding.set_mesh(mixed):
       with self.assertRaisesRegex(ValueError, "mixes explicit and non-explicit"):
-        _ambient_mesh_is_explicit()
+        ambient_mesh_is_explicit()
 
   def test_constrain_works_under_an_explicit_mesh(self):
     """Regression test: this raised `AssertionError` before the dispatch existed."""
@@ -403,45 +428,392 @@ class ShardModeTest(parameterized.TestCase):
       self.assertEqual(tensor_type, TensorType.ACTIVATION, f"axis {axis!r} was resolved with the wrong tensor type")
 
 
+class DefaultShardingTest(parameterized.TestCase):
+  """`DefaultSharding` pinned against the tensors in the design doc's Llama.
+
+  Exact specs rather than "it resolved": a rule that lands on the wrong axis
+  still trains, just slower, and nothing else would notice.
+  """
+
+  def setUp(self):
+    super().setUp()
+    # Flax eager sharding is a process-global flag, and other code sharing the
+    # test process can turn it off. Without it, `*_metadata` sharding is neither
+    # enforced nor applied.
+    self.enter_context(nnx.use_eager_sharding(True))
+    self.sharding = DefaultSharding()
+
+  @parameterized.named_parameters(
+      (
+          "q_proj",
+          "q_proj",
+          ("embed", "heads", "head_dim"),
+          P(("fsdp", "fsdp_transpose", "context", "expert"), ("tensor", "tensor_sequence"), None),
+      ),
+      (
+          "k_proj",
+          "k_proj",
+          ("embed", "kv_heads", "head_dim"),
+          P(("fsdp", "fsdp_transpose", "context", "expert"), ("tensor", "tensor_sequence"), None),
+      ),
+      (
+          "o_proj",
+          "o_proj",
+          ("heads", "head_dim", "embed"),
+          P(("tensor", "tensor_sequence"), None, ("fsdp", "fsdp_transpose", "context", "expert")),
+      ),
+      (
+          "gate",
+          "gate",
+          ("embed", "mlp"),
+          P(("fsdp", "fsdp_transpose", "context", "expert"), ("tensor", "tensor_sequence")),
+      ),
+      (
+          "down",
+          "down",
+          ("mlp", "embed"),
+          P(("tensor", "tensor_sequence"), ("fsdp", "fsdp_transpose", "context", "expert")),
+      ),
+      (
+          "embedding",
+          "embed",
+          ("vocab", "embed"),
+          P(("tensor", "tensor_sequence"), ("fsdp", "fsdp_transpose", "context", "expert")),
+      ),
+      ("norm_scale", "attn_norm", ("norm",), P(None)),
+      ("depthwise_conv", "conv1d", (None, None, "conv_channels"), P(None, None, ("fsdp", "fsdp_transpose", "expert"))),
+      (
+          "ngram_table",
+          "ngram_embedding",
+          ("ngram_vocab", None),
+          P(("fsdp", "fsdp_transpose", "context", "expert"), None),
+      ),
+  )
+  def test_weight_specs(self, tensor_name, axes, expected):
+    self.assertEqual(self.sharding(tensor_name, axes), expected)
+
+  @parameterized.named_parameters(
+      (
+          "query",
+          "query",
+          ("batch", "length", "heads", "head_dim"),
+          P(("data", "fsdp", "fsdp_transpose", "expert"), "context", ("tensor", "tensor_sequence"), None),
+      ),
+      (
+          "key",
+          "key",
+          ("batch", "kv_length", "kv_heads", "head_dim"),
+          P(("data", "fsdp", "fsdp_transpose", "expert"), None, ("tensor", "tensor_sequence"), None),
+      ),
+      (
+          "residual",
+          "post_attn",
+          ("batch", "norm_length", "embed"),
+          P(("data", "fsdp", "fsdp_transpose", "expert"), ("context", "tensor_sequence"), None),
+      ),
+      (
+          "mlp_mid",
+          "mlp_mid",
+          ("batch", "length", "mlp"),
+          P(("data", "fsdp", "fsdp_transpose", "expert"), "context", ("tensor", "tensor_sequence")),
+      ),
+      (
+          "logits",
+          "logits",
+          ("batch", "length", "vocab"),
+          P(("data", "fsdp", "fsdp_transpose", "expert"), "context", ("tensor", "tensor_sequence")),
+      ),
+  )
+  def test_activation_specs(self, tensor_name, axes, expected):
+    self.assertEqual(self.sharding(tensor_name, axes, TensorType.ACTIVATION), expected)
+
+  def test_default_sharding_projection_over_tensor_and_tensor_sequence_meshes(self):
+    """Verifies `DefaultSharding` projections over `tensor` and `tensor_sequence` mesh axes."""
+    spec_norm = self.sharding("norm_in", ("batch", "norm_length", "embed"), TensorType.ACTIVATION)
+    spec_weight = self.sharding("heads_in", ("embed", "heads", "head_dim"))
+
+    # tensor=2, tensor_sequence=1: weights split over tensor, norm_length un-sharded along sequence.
+    m_tp_only = create_mesh(ici={"tensor": 2, "tensor_sequence": 1, "fsdp": 1}, devices=jax.devices()[:2], explicit=True)
+    self.assertEqual(project_spec_to_mesh(spec_weight, m_tp_only), P(None, "tensor", None))
+    self.assertEqual(project_spec_to_mesh(spec_norm, m_tp_only), P(None, None, None))
+
+    # tensor=1, tensor_sequence=2: weights split over tensor_sequence, norm_length sharded over tensor_sequence.
+    m_sp_only = create_mesh(ici={"tensor": 1, "tensor_sequence": 2, "fsdp": 1}, devices=jax.devices()[:2], explicit=True)
+    self.assertEqual(project_spec_to_mesh(spec_weight, m_sp_only), P(None, "tensor_sequence", None))
+    self.assertEqual(project_spec_to_mesh(spec_norm, m_sp_only), P(None, "tensor_sequence", None))
+
+  def test_sequence_parallel_norm_length_axis_mixed_tp_sp(self):
+    if len(jax.devices()) < 4:
+      self.skipTest("Requires >= 4 devices")
+    spec_norm = self.sharding("norm_in", ("batch", "norm_length", "embed"), TensorType.ACTIVATION)
+    spec_weight = self.sharding("heads_in", ("embed", "heads", "head_dim"))
+    m_tp_sp = create_mesh(ici={"tensor": 2, "tensor_sequence": 2, "fsdp": 1}, devices=jax.devices()[:4], explicit=True)
+    self.assertEqual(project_spec_to_mesh(spec_weight, m_tp_sp), P(None, ("tensor", "tensor_sequence"), None))
+    self.assertEqual(project_spec_to_mesh(spec_norm, m_tp_sp), P(None, "tensor_sequence", None))
+
+  def test_mesh_from_config_reads_tensor_sequence_parallelism(self):
+    if len(jax.devices()) < 2:
+      self.skipTest("Requires >= 2 devices")
+    from maxtext.m3.configs import config as m3_config  # pylint: disable=import-outside-toplevel
+
+    cfg = m3_config.DeviceConfig(
+        ici_fsdp_parallelism=1,
+        ici_tensor_sequence_parallelism=2,
+    )
+    mesh = sharding_lib.mesh_from_config(cfg, devices=jax.devices()[:2])
+    self.assertEqual(mesh.shape["tensor_sequence"], 2)
+    self.assertEqual(mesh.shape["fsdp"], 1)
+
+  def test_ep_as_cp_activation_specs(self):
+    """`EPasCP` moves the `expert` axis from the batch to the sequence and leaves every weight where it was."""
+    ecp = EPasCP()
+    self.assertEqual(
+        ecp("tokens", ("batch", "length", "embed"), TensorType.ACTIVATION),
+        P(("data", "fsdp", "fsdp_transpose"), ("context", "expert"), None),
+    )
+    self.assertEqual(
+        ecp("norm_in", ("batch", "norm_length", "embed"), TensorType.ACTIVATION),
+        P(("data", "fsdp", "fsdp_transpose"), ("context", "expert", "tensor_sequence"), None),
+    )
+    # Keys and values are still gathered along the sequence.
+    self.assertEqual(
+        ecp("kv", ("batch", "kv_length", "kv_heads", "head_dim"), TensorType.ACTIVATION),
+        P(("data", "fsdp", "fsdp_transpose"), None, ("tensor", "tensor_sequence"), None),
+    )
+    self.assertEqual(
+        ecp("attn_in", ("batch", "length", "heads", "head_dim"), TensorType.ACTIVATION),
+        P(("data", "fsdp", "fsdp_transpose"), ("context", "expert"), ("tensor", "tensor_sequence"), None),
+    )
+    # Depthwise conv kernels leave `expert` so they do not compete with the sequence.
+    self.assertEqual(
+        ecp("conv", ("conv_channels",), TensorType.WEIGHT),
+        P(("fsdp", "fsdp_transpose")),
+    )
+    for tensor_name, axes in (
+        ("q_proj", ("embed", "heads", "head_dim")),
+        ("down", ("mlp", "embed")),
+        ("wi_0", ("experts", "expert_embed", "expert_mlp")),
+        ("ple_embed", ("ngram_vocab", None)),
+    ):
+      self.assertEqual(ecp(tensor_name, axes), self.sharding(tensor_name, axes))
+
+  def test_sharding_from_config_reads_the_strategy_preset(self):
+    self.assertEqual(sharding_from_config(SimpleNamespace()), DefaultSharding())
+    self.assertEqual(sharding_from_config(SimpleNamespace(sharding_preset="default")), DefaultSharding())
+    self.assertEqual(sharding_from_config(SimpleNamespace(sharding_preset="ep_as_cp")), EPasCP())
+    self.assertEqual(sharding_from_config(SimpleNamespace(sharding_preset="ep-as-cp")), EPasCP())
+    self.assertEqual(
+        sharding_from_config(SimpleNamespace(attention="vllm_rpa", sharding_preset="ep_as_cp")),
+        ServingSharding(),
+    )
+
+  @parameterized.parameters(
+      "embed",
+      "heads",
+      "kv_heads",
+      "head_dim",
+      "mlp",
+      "vocab",
+      "norm",
+      "length",
+      "norm_length",
+      "kv_length",
+      "conv_channels",
+      "ngram_vocab",
+  )
+  def test_logical_axes_resolve_for_both_tensor_types(self, axis):
+    """Each logical axis a model may pass has a rule for both tensor types.
+
+    `batch` is the deliberate exception -- activation-only, pinned by
+    `test_batch_is_not_a_weight_axis` below.
+    """
+    for tensor_type in TensorType:
+      self.sharding("t", (axis,), tensor_type)
+
+  def test_unknown_axis_raises(self):
+    with self.assertRaisesRegex(KeyError, "embedding"):
+      self.sharding("tok_embed", ("embedding", "embed"))
+
+  def test_batch_is_not_a_weight_axis(self):
+    """A weight annotated with `batch` is a model bug, not a replicated dimension."""
+    with self.assertRaises(KeyError):
+      self.sharding("w", ("batch", "embed"))
+
+  def test_no_doc_tensor_conflicts(self):
+    """The conflict check in `__call__` must stay silent for every tensor the doc's Llama declares."""
+    weights = [("embed", "heads", "head_dim"), ("heads", "head_dim", "embed"), ("embed", "mlp"), ("vocab", "embed")]
+    activations = [("batch", "length", "heads", "head_dim"), ("batch", "length", "embed"), ("batch", "length", "vocab")]
+    for axes in weights:
+      self.sharding("w", axes)
+    for axes in activations:
+      self.sharding("a", axes, TensorType.ACTIVATION)
+
+  def test_construction_outside_a_mesh_raises(self):
+    """Pins the protocol: construct under `set_mesh`, even on one device.
+
+    Flax resolves `kernel_metadata={"out_sharding": ...}` eagerly against the mesh
+    in scope and raises when there is none, rather than storing the spec and
+    leaving the parameter replicated. So the single-device path is "a trivial
+    mesh", never "no mesh". `set_mesh(None)` clears any mesh another test may
+    have left in scope; eager sharding is pinned on in `setUp`.
+    """
+    spec = self.sharding("gate", ("embed", "mlp"))
+    with jax.sharding.set_mesh(None):
+      with self.assertRaisesRegex(ValueError, "mesh"):
+        nnx.Linear(4, 8, use_bias=False, kernel_metadata={"out_sharding": spec}, rngs=nnx.Rngs(0))
+
+  def test_construction_under_a_trivial_mesh_succeeds(self):
+    """The other half of the protocol: a one-device mesh is enough."""
+    spec = self.sharding("gate", ("embed", "mlp"))
+    with jax.sharding.set_mesh(create_mesh(devices=jax.devices()[:1])):
+      layer = nnx.Linear(4, 8, use_bias=False, kernel_metadata={"out_sharding": spec}, rngs=nnx.Rngs(0))
+    self.assertEqual(layer.kernel[...].shape, (4, 8))
+
+
+class DefaultShardingMultiDeviceTest(parameterized.TestCase):
+  """`DefaultSharding` driving real parameter placement through NNX metadata.
+
+  Sizes come from the device count `n` (four virtual host devices on CPU CI):
+  `tensor=2` leaves `fsdp = n/2`, and the expert case uses `fsdp=2, expert = n/2`.
+  Tensor dimensions are chosen as multiples of those so every expected shard
+  shape is an exact integer.
+  """
+
+  def setUp(self):
+    super().setUp()
+    self.n = _require_multi_device(self)
+    self.enter_context(nnx.use_eager_sharding(True))  # See `DefaultShardingTest.setUp`.
+    self.sharding = DefaultSharding()
+    self.devices = jax.devices()
+
+  def test_parameters_are_placed_at_construction(self):
+    """`*_metadata={"out_sharding": ...}` plus an ambient mesh is the whole parameter-sharding mechanism.
+
+    Asserted via per-device shard shape, which does not depend on how the
+    realized spec is normalized.
+    """
+    s = self.sharding
+    fsdp = self.n // 2
+    embed_dim = 4 * fsdp
+    mesh = create_mesh(ici={"fsdp": -1, "tensor": 2}, devices=self.devices)
+
+    with jax.sharding.set_mesh(mesh):
+      gate = nnx.Linear(
+          embed_dim, 32, use_bias=False, kernel_metadata={"out_sharding": s("gate", ("embed", "mlp"))}, rngs=nnx.Rngs(0)
+      )
+      embed = nnx.Embed(
+          64, embed_dim, embedding_metadata={"out_sharding": s("embed", ("vocab", "embed"))}, rngs=nnx.Rngs(0)
+      )
+      norm = nnx.RMSNorm(embed_dim, scale_metadata={"out_sharding": s("norm", ("norm",))}, rngs=nnx.Rngs(0))
+
+    # embed over fsdp (4 per device), mlp 32 over tensor=2.
+    self.assertEqual(gate.kernel[...].sharding.shard_shape((embed_dim, 32)), (4, 16))
+    # vocab 64 over tensor=2, embed over fsdp.
+    self.assertEqual(embed.embedding[...].sharding.shard_shape((64, embed_dim)), (32, 4))
+    # norm scale replicated.
+    self.assertEqual(norm.scale[...].sharding.shard_shape((embed_dim,)), (embed_dim,))
+
+  def test_mesh_shape_decides_which_axes_are_live(self):
+    """Same rules, two meshes: the strategy does not change, the combination does.
+
+    With `tensor=1` the `tensor` entries shard nothing and the spec is
+    equivalent to pure FSDP; with `tensor=2` it is not. This is the property
+    that lets one rule set serve every combination of the axes it names.
+    """
+    spec = self.sharding("gate", ("embed", "mlp"))  # P(("fsdp", "expert"), "tensor")
+    pure_fsdp = P("fsdp", None)
+
+    mesh = create_mesh(ici={"fsdp": -1}, devices=self.devices)
+    self.assertTrue(NamedSharding(mesh, spec).is_equivalent_to(NamedSharding(mesh, pure_fsdp), 2))
+
+    mesh = create_mesh(ici={"fsdp": -1, "tensor": 2}, devices=self.devices)
+    self.assertFalse(NamedSharding(mesh, spec).is_equivalent_to(NamedSharding(mesh, pure_fsdp), 2))
+
+  def test_expert_axis_shards_dense_tensors(self):
+    """On a mesh that splits `expert`, dense weights and the batch are sharded across it.
+
+    This is why `expert` sits in the `batch` and `embed` unions. With `embed`
+    on `fsdp` alone, a dense weight would be replicated once per `expert`
+    shard -- `expert` times the memory -- and the batch would not be split over
+    those devices at all. The single-axis spec is evaluated alongside to show
+    the difference rather than assert it from memory.
+    """
+    s = self.sharding
+    n = self.n
+    embed_dim = 2 * n
+    mesh = create_mesh(ici={"fsdp": 2, "expert": -1}, devices=self.devices)
+    self.assertEqual(mesh.shape["expert"], n // 2)
+
+    with jax.sharding.set_mesh(mesh):
+      gate = nnx.Linear(
+          embed_dim, 32, use_bias=False, kernel_metadata={"out_sharding": s("gate", ("embed", "mlp"))}, rngs=nnx.Rngs(0)
+      )
+      residual = jax.jit(lambda x: s.constrain(x, "post_attn", ("batch", "length", "embed")))(
+          jnp.zeros((n, 2, embed_dim))
+      )
+
+    # embed over fsdp x expert = n devices, 2 rows each; mlp 32 over tensor = 1.
+    self.assertEqual(gate.kernel[...].sharding.shard_shape((embed_dim, 32)), (2, 32))
+    # batch n over data x fsdp x expert = n.
+    self.assertEqual(residual.sharding.shard_shape(residual.shape), (1, 2, embed_dim))
+    # The rule this replaces: `fsdp` alone leaves each device holding `expert` times as much.
+    self.assertEqual(NamedSharding(mesh, P("fsdp", None)).shard_shape((embed_dim, 32)), (n, 32))
+
+  def test_activation_constraints_apply(self):
+    s = self.sharding
+    fsdp = self.n // 2
+    mesh = create_mesh(ici={"fsdp": -1, "tensor": 2}, devices=self.devices)
+
+    with jax.sharding.set_mesh(mesh):
+      logits = jax.jit(lambda x: s.constrain(x, "logits", ("batch", "length", "vocab")))(jnp.zeros((fsdp, 2, 16)))
+      residual = jax.jit(lambda x: s.constrain(x, "post_attn", ("batch", "length", "embed")))(jnp.zeros((fsdp, 2, 16)))
+
+    # batch over fsdp; vocab 16 over tensor=2; embed replicated.
+    self.assertEqual(logits.sharding.shard_shape(logits.shape), (1, 2, 8))
+    self.assertEqual(residual.sharding.shard_shape(residual.shape), (1, 2, 16))
+
+
 class CreateMeshTest(parameterized.TestCase):
   """Mesh construction. Single-device cases run anywhere."""
 
   def test_axis_names_are_stable(self):
     """Model rules reference these by name; reordering silently rewires sharding."""
-    self.assertEqual(MESH_AXIS_NAMES, ("dp", "fsdp", "tp", "ep"))
+    self.assertEqual(
+        MESH_AXIS_NAMES, ("data", "stage", "fsdp", "fsdp_transpose", "context", "tensor", "tensor_sequence", "expert")
+    )
 
   def test_single_device_mesh_is_trivial(self):
     """Defaults must work on one device so there is no special-case code path."""
     mesh = create_mesh(devices=jax.devices()[:1])
     self.assertEqual(mesh.axis_names, MESH_AXIS_NAMES)
-    self.assertEqual(mesh.shape["dp"], 1)
+    self.assertEqual(mesh.shape["data"], 1)
     self.assertEqual(mesh.shape["fsdp"], 1)
     self.assertEqual(mesh.devices.size, 1)
 
   def test_rejects_bad_axis_sizes(self):
     with self.assertRaises(ValueError):
-      create_mesh(ici={"dp": -1, "fsdp": -1}, devices=jax.devices()[:1])
+      create_mesh(ici={"data": -1, "fsdp": -1}, devices=jax.devices()[:1])
 
   def test_dcn_defaults_are_inert_on_one_slice(self):
-    """`dcn_dp_parallelism=-1` must resolve to 1, not compete with the ICI shape.
+    """`dcn={"data": -1}` must resolve to 1, not compete with the ICI shape.
 
     The DCN defaults are always applied, including on the single-slice runs
     that are by far the most common, so they have to disappear cleanly there.
     """
     mesh = create_mesh(devices=jax.devices()[:1])
     self.assertEqual(mesh.devices.size, 1)
-    self.assertEqual(mesh.shape["dp"], 1)
+    self.assertEqual(mesh.shape["data"], 1)
 
   def test_ici_and_dcn_may_each_be_auto(self):
     """One `-1` per shape is legal, because they resolve against different totals."""
-    mesh = create_mesh(ici={"fsdp": -1}, dcn={"dp": -1}, devices=jax.devices()[:1])
+    mesh = create_mesh(ici={"fsdp": -1}, dcn={"data": -1}, devices=jax.devices()[:1])
     self.assertEqual(mesh.devices.size, 1)
 
   @parameterized.named_parameters(
       # An explicit `-1` with nothing left for it to absorb: fails auto-sizing.
-      ("with_auto_dp", {"dcn": {"dp": -1, "tp": 2}}, "Cannot auto-size the -1 DCN mesh axis"),
+      ("with_auto_data", {"dcn": {"data": -1, "tensor": 2}}, "Cannot auto-size the -1 DCN mesh axis"),
       # Fully specified, so it reaches the product check instead.
-      ("fully_specified", {"dcn": {"dp": 1, "tp": 2}}, r"DCN mesh axes .* slice count \(1\)"),
+      ("fully_specified", {"dcn": {"data": 1, "tensor": 2}}, r"DCN mesh axes .* slice count \(1\)"),
   )
   def test_rejects_dcn_request_that_exceeds_the_slice_count(self, kwargs, message):
     """Asking for cross-slice parallelism on a one-slice job must fail loudly.
@@ -455,7 +827,7 @@ class CreateMeshTest(parameterized.TestCase):
 
   def test_rejects_multiple_dcn_auto_axes(self):
     with self.assertRaisesRegex(ValueError, "At most one DCN mesh axis"):
-      create_mesh(dcn={"dp": -1, "fsdp": -1}, devices=jax.devices()[:1])
+      create_mesh(dcn={"data": -1, "fsdp": -1}, devices=jax.devices()[:1])
 
   def test_unnamed_axes_default_to_one(self):
     """Naming only what you split is the point of the mapping form.
@@ -489,57 +861,168 @@ class CreateMeshTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "zero devices"):
       create_mesh(devices=[])
 
+  def test_custom_axis_names(self):
+    """A model with its own mesh axes (Wan's `context`) names them; sizes resolve against those axes."""
+    axes = ("data", "fsdp", "context", "tensor")
+    mesh = create_mesh(ici={"context": -1}, dcn={"context": -1}, devices=jax.devices()[:1], axis_names=axes)
+    self.assertEqual(mesh.axis_names, axes)
+    self.assertEqual(mesh.devices.shape, (1, 1, 1, 1))
+    # The defaults still apply when their axes are on the mesh.
+    self.assertEqual(create_mesh(devices=jax.devices()[:1], axis_names=axes).axis_names, axes)
 
-@pytest.mark.tpu_only
+  def test_custom_axis_names_reject_names_outside_them(self):
+    with self.assertRaisesRegex(ValueError, r"Unknown ICI mesh axes \['expert'\]"):
+      create_mesh(ici={"expert": -1}, devices=jax.devices()[:1], axis_names=("data", "fsdp", "context", "tensor"))
+
+  @parameterized.named_parameters(
+      ("ici", {"dcn": {"redundant": -1}}, "default ICI layout puts every device on 'fsdp'"),
+      ("dcn", {"ici": {"redundant": -1}}, "default DCN layout puts every device on 'data'"),
+  )
+  def test_defaults_require_their_axis(self, kwargs, message):
+    """`ici` / `dcn` must be given when the default's axis is not on the mesh, rather than guessed."""
+    with self.assertRaisesRegex(ValueError, message):
+      create_mesh(devices=jax.devices()[:1], axis_names=("redundant", "vae_spatial"), **kwargs)
+
+  def test_project_spec_to_four_axis_mesh_and_explicit_size_one_axes(self):
+    mesh_4ax = create_mesh(ici={"fsdp": 1}, devices=jax.devices()[:1], axis_names=("data", "fsdp", "tensor", "expert"))
+    spec = DefaultSharding()("x", ("embed", "heads", "head_dim"))
+    self.assertEqual(project_spec_to_mesh(spec, mesh_4ax), P(("fsdp", "expert"), "tensor", None))
+    with self.assertRaisesRegex(ValueError, "unknown mesh axis"):
+      project_spec_to_mesh(P("tp"), mesh_4ax)
+
+    abs_exp_mesh = jax.sharding.AbstractMesh(
+        tuple(2 if a in ("fsdp", "tensor") else 1 for a in MESH_AXIS_NAMES),
+        MESH_AXIS_NAMES,
+        axis_types=(jax.sharding.AxisType.Explicit,) * len(MESH_AXIS_NAMES),
+    )
+    self.assertEqual(project_spec_to_mesh(spec, abs_exp_mesh), P("fsdp", "tensor", None))
+
+  def test_tpu_v6e_without_coords_and_default_device_config(self):
+    from maxtext.m3.configs import config as m3_config  # pylint: disable=import-outside-toplevel
+
+    class _NoCoordsV6e:
+
+      def __init__(self, idx):
+        self.id = idx
+        self.device_kind = "TPU v6 lite"
+
+    no_coords = [_NoCoordsV6e(i) for i in range(8)]
+    with mock.patch.object(sharding_lib.mesh_utils, "create_device_mesh") as create_dm:
+      create_dm.side_effect = lambda shape, devs, **kw: np.array(devs, dtype=object).reshape(shape)
+      m_no_coords = create_mesh(ici={"fsdp": 8}, devices=no_coords, optimize_mesh_for_tpu_v6e=True)
+      self.assertEqual(list(m_no_coords.devices.reshape(-1)), no_coords)
+
+    m_cfg = sharding_lib.mesh_from_config(m3_config.DeviceConfig(), devices=jax.devices()[:1])
+    self.assertEqual(m_cfg.axis_names, MESH_AXIS_NAMES)
+
+  def test_custom_mesh_and_tpu_v6e_ring_match_legacy_max_utils_without_linen(self):
+    from maxtext.utils import max_utils  # pylint: disable=import-outside-toplevel
+
+    class _FakeDev:
+
+      def __init__(self, idx, slice_idx=0, coords=(0, 0, 0), kind="TPU v5"):
+        self.id = idx
+        self.slice_index = slice_idx
+        self.process_index = slice_idx
+        self.coords = coords
+        self.device_kind = kind
+
+    fake_256 = [_FakeDev(i, slice_idx=0) for i in range(256)]
+    fake_512 = [_FakeDev(i, slice_idx=i // 256) for i in range(512)]
+
+    def fake_cdm(shape, devs, **_):
+      return np.array(devs, dtype=object).reshape(shape)
+
+    with (
+        mock.patch.object(sharding_lib.mesh_utils, "create_device_mesh", side_effect=fake_cdm),
+        mock.patch.object(max_utils.mesh_utils, "create_device_mesh", side_effect=fake_cdm),
+    ):
+      for strategy, ici_map in (
+          ("hybrid_ring_64x4", {"fsdp": 64, "tensor": 4}),
+          ("hybrid_ring_64x4", {"fsdp": 64, "context": 4}),
+          ("hybrid_ring_32x8", {"fsdp": 32, "tensor": 8}),
+          ("hybrid_ring_32x8", {"fsdp": 32, "expert": 8}),
+      ):
+        m_1s = create_mesh(ici=ici_map, devices=fake_256, custom_mesh=strategy)
+        ici_shape = tuple(m_1s.shape[a] for a in MESH_AXIS_NAMES)
+        ref_1s = max_utils.create_custom_device_mesh(ici_shape, (1,) * len(MESH_AXIS_NAMES), fake_256, strategy)
+        self.assertTrue(np.array_equal(m_1s.devices, ref_1s))
+
+        m_2s = create_mesh(ici=ici_map, dcn={"data": 2}, devices=fake_512, custom_mesh=strategy)
+        dcn_2s = tuple(2 if a == "data" else 1 for a in MESH_AXIS_NAMES)
+        ref_2s = max_utils.create_custom_device_mesh(ici_shape, dcn_2s, fake_512, strategy)
+        self.assertTrue(np.array_equal(m_2s.devices, ref_2s))
+
+      with self.assertRaisesRegex(ValueError, "supported strategies"):
+        create_mesh(ici={"fsdp": 64, "tensor": 4}, devices=fake_256, custom_mesh="unknown_ring")
+      with self.assertRaisesRegex(ValueError, "Invalid custom_mesh"):
+        create_mesh(ici={"fsdp": 8}, devices=fake_256[:8], custom_mesh="hybrid_ring_64x4")
+      # Reversed axis order (4x64 instead of 64x4) and extra non-unit axes must fail closed.
+      with self.assertRaisesRegex(ValueError, "ordered non-unit axes"):
+        create_mesh(ici={"fsdp": 4, "tensor": 64}, devices=fake_256, custom_mesh="hybrid_ring_64x4")
+      with self.assertRaisesRegex(ValueError, "ordered non-unit axes"):
+        create_mesh(ici={"fsdp": 8, "tensor": 32}, devices=fake_256, custom_mesh="hybrid_ring_32x8")
+      fake_1024 = [_FakeDev(i, slice_idx=0) for i in range(1024)]
+      with self.assertRaisesRegex(ValueError, "ordered non-unit axes"):
+        create_mesh(ici={"data": 4, "fsdp": 64, "tensor": 4}, devices=fake_1024, custom_mesh="hybrid_ring_64x4")
+
+      v6e_devs = [_FakeDev(i, coords=(i // 4, i % 4, 0), kind="TPU v6 lite") for i in range(8)]
+      m_v6e = create_mesh(ici={"fsdp": 8}, devices=v6e_devs, optimize_mesh_for_tpu_v6e=True)
+      raw_v6e = np.array(v6e_devs, dtype=object).reshape(tuple(8 if a == "fsdp" else 1 for a in MESH_AXIS_NAMES))
+      ref_v6e = max_utils.optimize_mesh_for_tpu_v6e(raw_v6e, v6e_devs)
+      self.assertTrue(np.array_equal(m_v6e.devices, ref_v6e))
+
+    # Confirm sharding_lib does not import numpy or flax.linen.
+    self.assertNotIn("np", vars(sharding_lib))
+    self.assertNotIn("numpy", vars(sharding_lib))
+    self.assertFalse(any(k == "linen" for k in vars(sharding_lib)))
+
+
 class CreateMeshMultiDeviceTest(parameterized.TestCase):
-  """Cases that need a real multi-device mesh.
-
-  Marked `tpu_only` deliberately: unmarked tests are auto-marked `cpu_only` by
-  the repo conftest and skipped on accelerator testbeds, which is exactly where
-  these need to run.
-  """
+  """Cases that need a multi-device mesh (run on 4 forced host CPU devices in CI)."""
 
   def setUp(self):
     super().setUp()
-    self.num_devices = jax.device_count()
-    if self.num_devices < 8:
-      self.skipTest(f"needs at least 8 devices, found {self.num_devices}")
+    self.n = _require_multi_device(self)
+    self.devices = jax.devices()
 
   def test_auto_fsdp_absorbs_all_devices(self):
-    mesh = create_mesh(devices=jax.devices()[:8])
-    self.assertEqual(mesh.shape["fsdp"], 8)
-    self.assertEqual(mesh.shape["tp"], 1)
+    mesh = create_mesh(devices=self.devices)
+    self.assertEqual(mesh.shape["fsdp"], self.n)
+    self.assertEqual(mesh.shape["tensor"], 1)
 
   def test_tensor_parallelism_splits_with_fsdp(self):
-    mesh = create_mesh(ici={"fsdp": -1, "tp": 2}, devices=jax.devices()[:8])
-    self.assertEqual(mesh.shape["fsdp"], 4)
-    self.assertEqual(mesh.shape["tp"], 2)
+    mesh = create_mesh(ici={"fsdp": -1, "tensor": 2}, devices=self.devices)
+    self.assertEqual(mesh.shape["fsdp"], self.n // 2)
+    self.assertEqual(mesh.shape["tensor"], 2)
 
   def test_constrain_shards_activations_across_mesh(self):
     """End to end: logical axes actually split data across devices.
 
     Asserted via per-device shard shape rather than the `PartitionSpec`. With
-    tp=2 the mesh is dp=1, fsdp=4, tp=2, and XLA drops the size-1 `dp` from the
-    realized spec -- so `("batch", ...)` comes back as `P("fsdp", ...)` rather
-    than `P(("dp", "fsdp"), ...)`. Shard shape states the property we actually
-    care about and does not move when the mesh does.
+    `tensor=2` the mesh is `data=1, fsdp=n/2, tensor=2`, and XLA drops the
+    size-1 `data` from the realized spec -- so `("batch", ...)` comes back as
+    `P("fsdp", ...)` rather than `P(("data", "fsdp"), ...)`. Shard shape states
+    the property we actually care about and does not move when the mesh does.
     """
     sharding = _ExampleSharding()
-    mesh = create_mesh(ici={"fsdp": -1, "tp": 2}, devices=jax.devices()[:8])
+    fsdp = self.n // 2
+    mesh = create_mesh(ici={"fsdp": -1, "tensor": 2}, devices=self.devices)
 
     with jax.sharding.set_mesh(mesh):
-      out = jax.jit(lambda x: sharding.constrain(x, "mlp_mid", ("batch", "length", "mlp")))(jnp.zeros((4, 2, 16)))
+      out = jax.jit(lambda x: sharding.constrain(x, "mlp_mid", ("batch", "length", "mlp")))(jnp.zeros((fsdp, 2, 16)))
 
-    # batch 4 over fsdp=4, length replicated, mlp 16 over tp=2.
+    # batch over fsdp, length replicated, mlp 16 over tensor=2.
     self.assertEqual(out.sharding.shard_shape(out.shape), (1, 2, 8))
 
   def test_replicated_axes_are_not_sharded(self):
     """A rule returning None must leave the dimension whole on every device."""
     sharding = _ExampleSharding()
-    mesh = create_mesh(ici={"fsdp": -1, "tp": 2}, devices=jax.devices()[:8])
+    fsdp = self.n // 2
+    mesh = create_mesh(ici={"fsdp": -1, "tensor": 2}, devices=self.devices)
 
     with jax.sharding.set_mesh(mesh):
-      out = jax.jit(lambda x: sharding.constrain(x, "hidden", ("batch", "length", "embed")))(jnp.zeros((4, 2, 16)))
+      out = jax.jit(lambda x: sharding.constrain(x, "hidden", ("batch", "length", "embed")))(jnp.zeros((fsdp, 2, 16)))
 
     # `embed` is unconstrained for activations, so the last dim stays at 16.
     self.assertEqual(out.sharding.shard_shape(out.shape), (1, 2, 16))
@@ -552,19 +1035,19 @@ class CreateMeshMultiDeviceTest(parameterized.TestCase):
     wrong API goes unnoticed; with real shards it raises.
 
     The realized spec also differs between modes -- explicit meshes keep the
-    size-1 `dp` that auto normalizes away -- so this asserts shard shape, which
+    size-1 `data` that auto normalizes away -- so this asserts shard shape, which
     is the property that has to match.
     """
     sharding = _ExampleSharding()
-    mesh = _as_explicit(create_mesh(ici={"fsdp": -1, "tp": 2}, devices=jax.devices()[:8]))
+    fsdp = self.n // 2
+    mesh = _as_explicit(create_mesh(ici={"fsdp": -1, "tensor": 2}, devices=self.devices))
 
     with jax.sharding.set_mesh(mesh):
-      out = jax.jit(lambda x: sharding.constrain(x, "mlp_mid", ("batch", "length", "mlp")))(jnp.zeros((4, 2, 16)))
+      out = jax.jit(lambda x: sharding.constrain(x, "mlp_mid", ("batch", "length", "mlp")))(jnp.zeros((fsdp, 2, 16)))
 
     self.assertEqual(out.sharding.shard_shape(out.shape), (1, 2, 8))
 
 
-@pytest.mark.tpu_only
 class CreateMeshMultiSliceTest(parameterized.TestCase):
   """The DCN branch, with the pieces m3 does not own stubbed out.
 
@@ -581,8 +1064,8 @@ class CreateMeshMultiSliceTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
-    if jax.device_count() < 8:
-      self.skipTest(f"needs at least 8 devices, found {jax.device_count()}")
+    self.n = _require_multi_device(self)
+    self.devices = jax.devices()
 
   def test_ici_resolves_per_slice_and_dcn_across_slices(self):
     recorded = {}
@@ -594,14 +1077,15 @@ class CreateMeshMultiSliceTest(parameterized.TestCase):
 
     with mock.patch.object(sharding_lib, "_count_slices", return_value=2):
       with mock.patch.object(sharding_lib.mesh_utils, "create_hybrid_device_mesh", side_effect=fake_hybrid):
-        mesh = create_mesh(devices=jax.devices()[:8])
+        mesh = create_mesh(devices=self.devices)
 
-    # 8 devices across 2 slices is 4 per slice. The default `ici_fsdp=-1` must
-    # absorb 4, not 8 -- absorbing 8 is the bug this test exists to catch.
-    self.assertEqual(recorded["ici"], (1, 4, 1, 1))
-    self.assertEqual(recorded["dcn"], (2, 1, 1, 1))
-    self.assertEqual(mesh.shape["dp"], 2)
-    self.assertEqual(mesh.shape["fsdp"], 4)
+    # n devices across 2 slices is n/2 per slice. The default `fsdp=-1` must
+    # absorb n/2, not n -- absorbing n is the bug this test exists to catch.
+    per_slice = self.n // 2
+    self.assertEqual(recorded["ici"], (1, 1, per_slice, 1, 1, 1, 1, 1))
+    self.assertEqual(recorded["dcn"], (2, 1, 1, 1, 1, 1, 1, 1))
+    self.assertEqual(mesh.shape["data"], 2)
+    self.assertEqual(mesh.shape["fsdp"], per_slice)
 
   def test_single_slice_does_not_take_the_hybrid_path(self):
     """`create_hybrid_device_mesh` raises on devices without a `slice_index`.
@@ -610,19 +1094,90 @@ class CreateMeshMultiSliceTest(parameterized.TestCase):
     collapsed into an unconditional hybrid call. This pins that.
     """
     with mock.patch.object(sharding_lib.mesh_utils, "create_hybrid_device_mesh") as hybrid:
-      create_mesh(devices=jax.devices()[:8])
+      create_mesh(devices=self.devices)
     hybrid.assert_not_called()
 
   def test_dcn_shape_must_match_the_slice_count(self):
     with mock.patch.object(sharding_lib, "_count_slices", return_value=2):
       with self.assertRaisesRegex(ValueError, r"DCN mesh axes .* slice count \(2\)"):
-        create_mesh(dcn={"dp": 4}, devices=jax.devices()[:8])
+        create_mesh(dcn={"data": 2 * self.n}, devices=self.devices)
 
   def test_rejects_devices_that_do_not_divide_into_slices(self):
     """Integer division would silently drop devices; that must raise instead."""
-    with mock.patch.object(sharding_lib, "_count_slices", return_value=3):
+    non_divisor = next(k for k in range(2, self.n + 2) if self.n % k)
+    with mock.patch.object(sharding_lib, "_count_slices", return_value=non_divisor):
       with self.assertRaisesRegex(ValueError, "do not divide evenly"):
-        create_mesh(devices=jax.devices()[:8])
+        create_mesh(devices=self.devices)
+
+
+class ShardingDecouplingAndCheckMeshTest(parameterized.TestCase):
+  """Verifies `m3.core.sharding` has zero `m3.models` imports and `check_mesh` accepts 4-axis meshes."""
+
+  def test_sharding_module_has_zero_m3_models_imports_and_supports_validator_hook(self):
+    import ast  # pylint: disable=import-outside-toplevel
+    import inspect  # pylint: disable=import-outside-toplevel
+
+    tree = ast.parse(inspect.getsource(sharding_lib))
+    imported_modules = []
+    for node in ast.walk(tree):
+      if isinstance(node, ast.Import):
+        imported_modules.extend(alias.name for alias in node.names)
+      elif isinstance(node, ast.ImportFrom) and node.module:
+        imported_modules.append(node.module)
+        imported_modules.extend(f"{node.module}.{alias.name}" for alias in node.names)
+    self.assertFalse(
+        any("m3.models" in mod for mod in imported_modules),
+        f"m3/core/sharding.py must not import m3.models (Bazel strict_deps cycle): {imported_modules}",
+    )
+
+    prev = sharding_lib._MODEL_MESH_VALIDATOR  # pylint: disable=protected-access
+    try:
+      sharding_lib.register_model_mesh_validator(lambda cfg: {"custom_flag": True} if cfg.model_name == "toy" else {})
+      self.assertEqual(sharding_lib.unsupported_mesh_settings(SimpleNamespace(model_name="toy")), {"custom_flag": True})
+      self.assertEqual(sharding_lib.unsupported_mesh_settings(SimpleNamespace(model_name="other")), {})
+    finally:
+      sharding_lib._MODEL_MESH_VALIDATOR = prev  # pylint: disable=protected-access
+
+  def test_check_mesh_accepts_four_axis_mesh_when_optional_axes_are_listed(self):
+    mesh_4ax = SimpleNamespace(
+        axis_names=("data", "fsdp", "tensor", "expert"),
+        shape={"data": 1, "fsdp": 2, "tensor": 1, "expert": 2},
+    )
+    sharding_lib.check_mesh(mesh_4ax, ("data", "fsdp", "fsdp_transpose", "tensor", "expert"))
+    with self.assertRaisesRegex(ValueError, r"lacks mesh axes \['expert'\]"):
+      sharding_lib.check_mesh(
+          SimpleNamespace(axis_names=("data", "fsdp", "tensor"), shape={"data": 1, "fsdp": 2, "tensor": 2}),
+          ("data", "fsdp", "fsdp_transpose", "tensor", "expert"),
+      )
+
+
+class DefaultShardingMoERulesTest(parameterized.TestCase):
+  """Verifies routed-expert logical axis rules and `param_metadata` eager sharding."""
+
+  def test_routed_expert_weight_and_activation_rules(self):
+    sharding = DefaultSharding()
+    exp_emb = ("fsdp", "fsdp_transpose", "context")
+    tp_sp = ("tensor", "tensor_sequence")
+    self.assertEqual(sharding("wi_0", ("experts", "expert_embed", "expert_mlp")), P("expert", exp_emb, tp_sp))
+    self.assertEqual(sharding("wo", ("experts", "expert_mlp", "expert_embed")), P("expert", tp_sp, exp_emb))
+    self.assertEqual(sharding("gate_up_3d", ("experts", "expert_embed", None)), P("expert", exp_emb, None))
+    self.assertEqual(
+        sharding("gate_up_4d", ("experts", "expert_embed", None, "expert_mlp")), P("expert", exp_emb, None, tp_sp)
+    )
+    self.assertEqual(
+        sharding("act", ("experts", "expert_embed", "expert_mlp"), TensorType.ACTIVATION), P("expert", None, tp_sp)
+    )
+    with self.assertRaisesRegex(ValueError, "expert"):
+      sharding("bad_routed", ("experts", "embed", "mlp"))
+
+    devices = jax.devices()
+    if len(devices) < 4:
+      self.skipTest(f"Requires >= 4 devices, got {len(devices)}")
+    mesh_1d_explicit = create_mesh(ici={"fsdp": 2, "expert": 2}, devices=devices[:4], explicit=True)
+    with jax.set_mesh(mesh_1d_explicit):
+      # Weight metadata stays identical across auto and explicit modes; explicit out_sharding drops unit axes.
+      self.assertEqual(sharding("wi_0", ("experts", "expert_embed", "expert_mlp")), P("expert", exp_emb, tp_sp))
+      self.assertEqual(sharding.out_sharding("act", ("experts", "expert_embed", "expert_mlp")), P("expert", None, None))
 
 
 if __name__ == "__main__":

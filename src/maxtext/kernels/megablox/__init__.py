@@ -13,4 +13,9 @@
 # limitations under the License.
 """Megablox kernel"""
 
-from maxtext.kernels.megablox.ops import TcUnsortCfg, gmm, tokamax_ragged_dot_v1
+from maxtext.kernels.megablox.ops import gmm
+from maxtext.kernels.megablox.ops import gmm_dswiglu
+from maxtext.kernels.megablox.ops import gmm_dswiglu_bwd
+from maxtext.kernels.megablox.ops import gmm_silu
+from maxtext.kernels.megablox.ops import TcUnsortCfg
+from maxtext.kernels.megablox.ops import tokamax_ragged_dot_v1

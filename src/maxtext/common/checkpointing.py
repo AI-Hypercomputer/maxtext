@@ -17,7 +17,6 @@
 
 import collections
 import contextlib
-import dataclasses
 import importlib
 import os
 import time
@@ -25,7 +24,6 @@ from typing import Any
 
 from etils import epath
 from flax import nnx
-from flax.nnx import variablelib
 from flax import struct
 
 
@@ -36,8 +34,11 @@ import jax.numpy as jnp
 from maxtext.checkpoint_conversion.utils import load_dynamic
 from maxtext.common import checkpoint_context
 from maxtext.common import emergency_checkpointing
+from maxtext.common.goodput import get_goodput_job_name
 from maxtext.common import grain_utility
+from maxtext.common import snapshotting
 from maxtext.common import train_state_nnx
+from maxtext.common.common_types import variable_collection_name
 from maxtext.input_pipeline import multihost_dataloading
 from maxtext.input_pipeline import synthetic_data_processing
 from maxtext.layers import quantizations
@@ -342,7 +343,7 @@ def _load_linen_checkpoint_into_nnx(
   """Restores a Linen-layout checkpoint into an NNX state.
 
   Restores a Linen-shape target that includes `nnx_aux`, then reshapes back via
-  `_restored_linen_to_nnx`. rngs/dropout/batch stats come from `items/nnx_aux` when
+  `restored_linen_to_nnx`. rngs/dropout/batch stats come from `items/nnx_aux` when
   present, else keep their fresh init value. A genuinely-missing weight raises.
   """
   max_logging.log(f"Restoring Linen-layout checkpoint into NNX state at {path}")
@@ -377,14 +378,23 @@ def _load_linen_checkpoint_into_nnx(
     restored = ocp.load(
         root, linen_abstract, checkpointable_name=checkpointable_name
     )  # pyrefly: ignore[bad-argument-type]
-  return _restored_linen_to_nnx(restored, abstract_nnx_state, config=config)
+  return restored_linen_to_nnx(restored, abstract_nnx_state, config=config)
 
 
-def _restored_linen_to_nnx(restored_linen, abstract_nnx_state, config=None):
+def restored_linen_to_nnx(restored_linen, abstract_nnx_state, config=None):
   """Reshapes a restored Linen-layout tree into the NNX state.
 
   Raises if the checkpoint is missing a weight. Every NNX restore path ends here: the load
-  itself is the Linen one, since MaxText reads and writes the Linen on-disk layout.
+  itself is the Linen one, since MaxText reads and writes the Linen on-disk layout. The
+  in-memory snapshot restore (`snapshotting.py`) uses it too.
+
+  Args:
+    restored_linen: The restored `items` tree, in the Linen on-disk layout.
+    abstract_nnx_state: The abstract NNX state to reshape it into.
+    config: Optional MaxText config, passed on to the weight check.
+
+  Returns:
+    The NNX state. Leaves the checkpoint doesn't hold, e.g. caches, stay `jax.ShapeDtypeStruct`s.
   """
   _raise_on_weight_mismatch(*_expected_and_restored_params(abstract_nnx_state, restored_linen), config=config)
   return _linen_items_to_nnx(restored_linen, abstract_nnx_state)
@@ -516,7 +526,7 @@ def _load_full_state_from_path(
     # The conversion fn returns MaxText's on-disk (Linen) layout, which is what NNX reads,
     # so NNX needs the same reshape as every other restore. An NNX state passes through.
     if isinstance(abstract_unboxed_pre_state, nnx.State) and not isinstance(state, nnx.State):
-      state = _restored_linen_to_nnx(state, abstract_unboxed_pre_state, config=maxtext_config)
+      state = restored_linen_to_nnx(state, abstract_unboxed_pre_state, config=maxtext_config)
     return state
 
   raise ocp.errors.InvalidLayoutError(f"Unknown checkpoint layout: {source_checkpoint_layout}")
@@ -539,6 +549,7 @@ def create_orbax_checkpoint_manager(
     todelete_full_path: str | None = None,
     ocdbt_target_data_file_size_bytes: int | None = None,
     colocated_python_checkpointing: bool = False,
+    async_checkpointing_timeout_secs: int | None = None,
 ):
   """Returns an Orbax v1 training ``Checkpointer``, or None if checkpointing is disabled."""
   if not enable_checkpointing:
@@ -570,6 +581,7 @@ def create_orbax_checkpoint_manager(
       todelete_subdir=todelete_subdir,
       partial_load=True,
       colocated_python_checkpointing=colocated_python_checkpointing,
+      async_checkpointing_timeout_secs=async_checkpointing_timeout_secs,
   )
 
   manager = ocp.training.Checkpointer(
@@ -583,84 +595,13 @@ def create_orbax_checkpoint_manager(
       preservation_policy=checkpoint_context.build_preservation_policy(
           max_to_keep=max_num_checkpoints_to_keep,
       ),
+      logger=orbax_logger,
   )
   # Necessary bridge to support v0 backward compatibility.
   manager.use_async = use_async  # pyrefly: ignore[missing-attribute]
-  if orbax_logger is not None:
-    _attach_checkpoint_logger(manager, orbax_logger)
 
   max_logging.log("Checkpoint manager created!")
   return manager
-
-
-def _attach_checkpoint_logger(manager: ocp.training.Checkpointer, orbax_logger: Any) -> None:
-  """Routes Orbax checkpoint step statistics to `orbax_logger` (e.g. Goodput).
-
-  The Orbax v1 `Checkpointer` does not expose a `logger` argument and builds its
-  internal v0 `CheckpointManager` with the default `StandardLogger`, so save
-  statistics never reach Cloud Logging. Attach the logger to the internal
-  manager so v0-compatible save step statistics are emitted again.
-
-  TODO: b/529622681 - Pass the logger via the public v1 API once Orbax supports it.
-
-  Args:
-    manager: The Orbax v1 training `Checkpointer`.
-    orbax_logger: An Orbax `AbstractLogger`, e.g. `ocp_logging.CloudLogger`.
-  """
-  internal_manager = getattr(manager, "_manager", None)
-  if internal_manager is None or not hasattr(internal_manager, "_logger"):
-    max_logging.warning(
-        "Could not attach checkpoint logger: Orbax v1 Checkpointer internals changed."
-        " Checkpoint save/restore statistics will not be sent to Cloud Logging."
-    )
-    return
-  try:
-    internal_manager._logger = orbax_logger  # pylint: disable=protected-access
-    # v1 `load_checkpointables` bypasses the internal manager's restore logging,
-    # so keep a handle to log restore statistics from `load_state_if_possible`.
-    manager.orbax_logger = orbax_logger  # pyrefly: ignore[missing-attribute]
-  except AttributeError as e:
-    max_logging.warning(
-        f"Could not attach checkpoint logger: {e}."
-        " Checkpoint save/restore statistics will not be sent to Cloud Logging."
-    )
-    return
-  max_logging.log("Attached checkpoint logger to Orbax v1 Checkpointer.")
-
-
-def _load_checkpointables_with_logging(
-    checkpoint_manager: ocp.training.Checkpointer,
-    step: int,
-    abstract_checkpointables: dict[str, Any],
-) -> dict[str, Any]:
-  """Loads checkpointables and logs v0-compatible restore step statistics."""
-  orbax_logger = getattr(checkpoint_manager, "orbax_logger", None)
-  if orbax_logger is None:
-    return checkpoint_manager.load_checkpointables(step, abstract_checkpointables)
-
-  # Logging is auxiliary: failures here must never block the restore itself.
-  step_stats = None
-  try:
-    step_stats = ocp_logging.step_statistics.RestoreStepStatistics()
-    step_stats.step = step
-    step_stats.directory = str(checkpoint_manager.directory)
-  except Exception as e:  # pylint: disable=broad-exception-caught
-    max_logging.warning(f"Failed to initialize checkpoint restore statistics: {e}")
-
-  start_time = time.time()
-  restored = checkpoint_manager.load_checkpointables(step, abstract_checkpointables)
-  end_time = time.time()
-
-  if step_stats is not None:
-    try:
-      step_stats.checkpoint_manager_start_time = start_time
-      step_stats.checkpointer_start_time = start_time
-      step_stats.checkpointer_duration_secs = end_time - start_time
-      step_stats.checkpoint_manager_duration_secs = end_time - start_time
-      orbax_logger.log_entry(dataclasses.asdict(step_stats))
-    except Exception as e:  # pylint: disable=broad-exception-caught
-      max_logging.warning(f"Failed to log checkpoint restore statistics: {e}")
-  return restored
 
 
 def print_save_message(step, async_checkpointing):
@@ -692,6 +633,13 @@ def wait_until_finished(checkpoint_manager):
     checkpoint_manager.wait_until_finished()
   else:
     checkpoint_manager.wait()
+
+
+def is_saving_in_progress(checkpoint_manager) -> bool:
+  """Whether an async save is still running. The v0 emergency managers don't report it, so they count as idle."""
+  if isinstance(checkpoint_manager, (EmergencyCheckpointManager, EmergencyReplicatorCheckpointManager)):
+    return False
+  return checkpoint_manager.is_saving_in_progress()
 
 
 def reached_preemption(checkpoint_manager, step: int) -> bool:
@@ -727,6 +675,7 @@ def load_state_if_possible(
     source_checkpoint_layout="orbax",
     expansion_factor_real_data: int = -1,
     maxtext_config: Any | None = None,
+    snapshotter: ocp.training.pathways.Snapshotter | None = None,
 ):
   """Loads TrainState as possible from the inputs.
 
@@ -746,6 +695,9 @@ def load_state_if_possible(
     checkpoint_conversion_fn: function for converting checkpoint to Orbax v1.
     source_checkpoint_layout: Optional checkpoint context to use for loading,
       provided in string format with the default being "orbax".
+    snapshotter: Optional `snapshotting.Snapshotter` of an elastic run in snapshot mode. When it holds a snapshot
+      that is at least as recent as the latest checkpoint, the state and the data iterator position are restored
+      from it instead of from the checkpoint.
 
   Returns:
     A tuple of (train_state, train_state_params) where full_train_state captures
@@ -768,6 +720,16 @@ def load_state_if_possible(
   # does: the NNX abstract is converted to that layout going in, and what comes back is reshaped
   # into the NNX state on the way out.
   is_nnx = isinstance(abstract_unboxed_pre_state, (nnx.State, train_state_nnx.TrainStateNNX))
+
+  if snapshotting.should_restore_snapshot(snapshotter, checkpoint_manager):
+    snapshot_state = snapshotting.load_snapshot(snapshotter, abstract_unboxed_pre_state, maxtext_config, data_iterator)
+    if snapshot_state is not None:
+      # Match the return shape of the checkpoint restore branches below: emergency managers return a bare state
+      # (Case 1), while `ocp.training.Checkpointer` wraps it under `"items"` (Case 2).
+      if isinstance(checkpoint_manager, (EmergencyCheckpointManager, EmergencyReplicatorCheckpointManager)):
+        return (snapshot_state, None)
+      return ({"items": snapshot_state}, None)
+    max_logging.log("In-memory snapshot restore failed; falling back to checkpoint restore.")
 
   if checkpoint_manager is not None:
     max_logging.log("checkpoint manager exists so trying to load this run's existing checkpoint")
@@ -802,7 +764,7 @@ def load_state_if_possible(
               restored, abstract_unboxed_pre_state, config=maxtext_config
           )
         elif is_nnx:
-          restored = _restored_linen_to_nnx(restored, abstract_unboxed_pre_state, config=maxtext_config)
+          restored = restored_linen_to_nnx(restored, abstract_unboxed_pre_state, config=maxtext_config)
         return (restored, None)
 
       # Case 2: standard v1 Checkpointer, restoring the grain iterator in place when
@@ -818,14 +780,14 @@ def load_state_if_possible(
         abstract_checkpointables["iter"] = grain_utility.for_restore(
             checkpoint_manager, step, data_iterator, expansion_factor_real_data
         )
-      restored = _load_checkpointables_with_logging(checkpoint_manager, step, abstract_checkpointables)
+      restored = checkpoint_manager.load_checkpointables(step, abstract_checkpointables)
       if is_diloco:
         restored_items = diloco_checkpoint_utils.from_diloco_checkpoint_dict(
             restored["items"], abstract_unboxed_pre_state, config=maxtext_config
         )
         restored = {"items": restored_items}
       elif is_nnx:
-        restored_items = _restored_linen_to_nnx(restored["items"], abstract_unboxed_pre_state, config=maxtext_config)
+        restored_items = restored_linen_to_nnx(restored["items"], abstract_unboxed_pre_state, config=maxtext_config)
         restored = {"items": restored_items}
       return (restored, None)
 
@@ -885,7 +847,8 @@ def setup_checkpoint_logger(config) -> Any | None:  # pytype: disable=attribute-
     config: MaxText config.
 
   Returns:
-    An Orbax `CloudLogger` writing to the `goodput_<run_name>` log if
+    An Orbax `CloudLogger` writing to the `goodput_<job_name>` log (where
+    `job_name` is resolved via `get_goodput_job_name(config)`) if
     `enable_checkpoint_cloud_logger` is set, otherwise None.
   """
   if not config.enable_checkpoint_cloud_logger:
@@ -899,11 +862,10 @@ def setup_checkpoint_logger(config) -> Any | None:  # pytype: disable=attribute-
         " (is google-cloud-logging installed?). Checkpoint logs are disabled."
     )
     return None
-  logger_name = f"goodput_{config.run_name}"
+  job_name = get_goodput_job_name(config)
+  logger_name = f"goodput_{job_name}"
   try:
-    orbax_cloud_logger = cloud_logger_cls(
-        options=cloud_logger_options_cls(job_name=config.run_name, logger_name=logger_name)
-    )
+    orbax_cloud_logger = cloud_logger_cls(options=cloud_logger_options_cls(job_name=job_name, logger_name=logger_name))
   except Exception as e:  # pylint: disable=broad-exception-caught
     max_logging.warning(f"Failed to initialize Orbax CloudLogger: {e}. Checkpoint logs are disabled.")
     return None
@@ -1199,6 +1161,7 @@ def load_params_from_path(
       )
 
   aliased_collections = {}
+  aux_collections = {}
   if restore_key in ("model_params", "model"):
     params_collection = want
   elif is_nnx and restore_key == "params":
@@ -1214,7 +1177,7 @@ def load_params_from_path(
     collection_leaves = collections.defaultdict(dict)
     for path_tuple, leaf in nnx.to_flat_state(abstract_unboxed_params):
       if isinstance(leaf, nnx.Variable):
-        col = variablelib.variable_name_from_type(leaf.type, allow_register=True)
+        col = variable_collection_name(leaf.type)
         val = leaf.get_value() if hasattr(leaf, "get_value") else leaf
       else:
         col = "params"
@@ -1242,11 +1205,14 @@ def load_params_from_path(
     # Anything the checkpoint is KNOWN not to hold genuinely is not there; keep dropping it
     # so Orbax's partial_load does not hand back unmaterialized leaves. When the collection
     # set is unknown, request everything and let the post-load mismatch check adjudicate.
-    params_collection = {
+    # Train-state checkpoints keep non-Param NNX variables (e.g. the MoE router bias, `MoEBiasVar`)
+    # under `nnx_aux/model/...` instead of `params/<collection>/...`; those are fetched from there below.
+    aux_collections = {
         col: tree
         for col, tree in params_collection.items()
-        if stored_collections is None or col in stored_collections or col == "params"
+        if stored_collections is not None and col not in stored_collections and col != "params"
     }
+    params_collection = {col: tree for col, tree in params_collection.items() if col not in aux_collections}
   else:
     # Only reachable when `is_nnx` is False: `restore_key` is normalized to one of three
     # values above, and the preceding branches claim both the non-"params" keys and every
@@ -1268,6 +1234,14 @@ def load_params_from_path(
       enable_single_replica_ckpt_restoring=enable_single_replica_ckpt_restoring,
       colocated_python_checkpointing=colocated_python_checkpointing,
   )
+  stored_aux = stored.get("nnx_aux") if isinstance(stored, dict) else None
+  load_request = {restore_key: params_collection}
+  if aux_collections and isinstance(stored_aux, dict) and isinstance(stored_aux.get("model"), dict):
+    aux_want = {}
+    for col_tree in aux_collections.values():
+      aux_want = _deep_merge_dicts(aux_want, col_tree)
+    load_request["nnx_aux"] = {"model": aux_want}
+
   # Dispatch on the on-disk layout instead of assuming a step root: callers pass step roots,
   # v0-style pytree dirs (normalized above), and v0 flat params-only checkpoints
   # (save_params_to_path wrote the pytree directly at the directory).
@@ -1292,7 +1266,7 @@ def load_params_from_path(
       _raise_weight_problems(_weight_mismatches(want, stored_collection, check_missing=False))
     restored = ocp.load(
         path,
-        {restore_key: params_collection},
+        load_request,
         checkpointable_name=checkpointable_name,  # pyrefly: ignore[bad-argument-type]
     )
   restored_collection = restored[restore_key]  # pyrefly: ignore[bad-index]
@@ -1327,6 +1301,10 @@ def load_params_from_path(
     # remaining weights up a level, so the mismatch check reports the entire model
     # as missing. Only the NNX branch above needs per-collection flattening.
     restored_weights = restored_collection
+
+  if "nnx_aux" in load_request:
+    restored_weights = _deep_merge_dicts(restored_weights, restored["nnx_aux"]["model"])  # pyrefly: ignore[bad-index]
+    max_logging.log(f"Loaded collections {sorted(aux_collections)} from nnx_aux/model of {path}")
 
   # Convert the restored 3D/4D routed-expert weights to the flat layout the model expects.
   for wpath, (flat_sds, stored_sds) in flat_moe_plan.items():
@@ -1588,8 +1566,25 @@ def _filter_lora_trainable_state(state):
   return _filter_dict(state)
 
 
-def save_checkpoint(checkpoint_manager, step, state, config=None, data_iterator=None, force=False):
-  """Wrapper for saving checkpoint."""
+def save_checkpoint(checkpoint_manager, step, state, config=None, data_iterator=None, force=False, backup=False):
+  """Wrapper for saving checkpoint.
+
+  Args:
+    checkpoint_manager: The checkpoint manager.
+    step: The training step.
+    state: The train state to save.
+    config: The MaxText config.
+    data_iterator: The data iterator, saved alongside the state with grain.
+    force: Save even if no checkpoint is due at this step.
+    backup: Multi-Tier Checkpointing only: ask for this step to be backed up to persistent storage, regardless
+      of the backup interval (e.g. at an epoch or phase boundary). Implies `force`. `save_checkpoint` is expected
+      to be called at most once per step, and the request is attached to that save; calling it a second time for
+      an already saved step with `backup=True` is not supported (Orbax raises `StepAlreadyExistsError`).
+  """
+  if backup:
+    if not isinstance(checkpoint_manager, EmergencyReplicatorCheckpointManager):
+      raise ValueError("backup=True requires Multi-Tier Checkpointing (`enable_multi_tier_checkpointing=True`).")
+    force = True
   # Allow struct.PyTreeNode so Flax dataclass states (e.g. DiLoCoTrainState) aren't cleared to empty dicts ({})
   if not isinstance(state, (dict, nnx.State, train_state.TrainState, struct.PyTreeNode)):
     if isinstance(state, train_state_nnx.TrainStateNNX):
@@ -1602,7 +1597,9 @@ def save_checkpoint(checkpoint_manager, step, state, config=None, data_iterator=
   elif config:
     # Save in the Linen on-disk layout so NNX and Linen checkpoints are interchangeable.
     if isinstance(state, nnx.State):
-      state = train_state_nnx.to_checkpoint_dict(state)
+      # Full-state resume already restores custom non-Param model variables (e.g. `MoEBiasVar`) from
+      # `nnx_aux`; `to_checkpoint_dict_for_save` also mirrors them under `params/<col>` for params-only loaders.
+      state = train_state_nnx.to_checkpoint_dict_for_save(state)
 
   if config and getattr(config, "enable_checkpointing", False):
     if (
@@ -1629,7 +1626,7 @@ def save_checkpoint(checkpoint_manager, step, state, config=None, data_iterator=
 
   # Emergency / replicator managers keep the v0 save path.
   if isinstance(checkpoint_manager, (EmergencyCheckpointManager, EmergencyReplicatorCheckpointManager)):
-    return emergency_checkpointing.save(checkpoint_manager, step, state, config, force)
+    return emergency_checkpointing.save(checkpoint_manager, step, state, config, force, backup=backup)
 
   # Record config properties needed to validate compatibility at load time
   # (e.g. proactive scan_layers verification, LoRA restore).
@@ -1647,7 +1644,7 @@ def save_checkpoint(checkpoint_manager, step, state, config=None, data_iterator=
       and getattr(config, "dataset_type", None) == "grain"
       and not isinstance(data_iterator, PlaceHolderDataIterator)
   ):
-    checkpointables["iter"] = grain_utility.for_save(step, data_iterator, config.expansion_factor_real_data)
+    checkpointables["iter"] = grain_utility.for_save(data_iterator, config.expansion_factor_real_data)
   # The v1 Checkpointer raises for an already-existing step BEFORE consulting the
   # save decision policy; v0 silently skipped such saves (should_save ran first).
   # Preserve v0 semantics: e.g. resuming from a non-latest step into a directory

@@ -73,8 +73,8 @@ hardware-specific pre-training files, not in `requirements.txt`. The
 post-training requirements include `requirements.txt` and are resolved against
 their own JAX seed before the post-training overrides apply, so a floor that
 needs a newer JAX than that seed makes the post-training regeneration fail. For
-example, `flax>=0.12.10` needs `jax>=0.11.1`, but the post-training seed pins
-`jaxlib==0.11.0`.
+example, `tokamax>=0.0.18` needs `jax>=0.12.0`, while the post-training seed pins
+`jaxlib==0.11.2`.
 
 ## Step 2: Find the JAX build commit hash
 
@@ -88,7 +88,7 @@ overrides. You will need to do this separately for the TPU and GPU environments.
 
 ### TPU Pre-Training
 
-> **Note:** The current `src/dependencies/requirements/generated_requirements/tpu-requirements.txt` in the repository was generated using JAX build commit hash: [ab4c9b943c70bcb42baf4d379036a19c8aa2689d](https://github.com/jax-ml/jax/commit/ab4c9b943c70bcb42baf4d379036a19c8aa2689d). When regenerating the requirements, either use the same commit hash or update this hash if you use a different one.
+> **Note:** The current `src/dependencies/requirements/generated_requirements/tpu-requirements.txt` in the repository was generated using JAX build commit hash: [74605ad12c1e8ddc718d7719512b1c43dec52472](https://github.com/jax-ml/jax/commit/74605ad12c1e8ddc718d7719512b1c43dec52472). When regenerating the requirements, either use the same commit hash or update this hash if you use a different one.
 
 If you have made changes to TPU pre-training dependencies in `src/dependencies/requirements/base_requirements/tpu-requirements.txt`, you need to regenerate the pinned pre-training requirements in `generated_requirements/` directory. Run the following command, replacing `<jax-build-commit-hash>` with the hash you copied in the previous step:
 
@@ -97,7 +97,7 @@ bash src/dependencies/scripts/generate_requirements.sh \
 --base-requirements src/dependencies/requirements/base_requirements/tpu-requirements.txt \
 --generated-requirements tpu-requirements.txt \
 --override-requirements src/dependencies/extra_deps/tpu_overrides.txt \
---seed-commit ab4c9b943c70bcb42baf4d379036a19c8aa2689d
+--seed-commit 74605ad12c1e8ddc718d7719512b1c43dec52472
 
 # Copy generated requirements to src/dependencies/requirements/generated_requirements
 mv generated_artifacts/python3_12/tpu-requirements.txt \
@@ -106,7 +106,7 @@ mv generated_artifacts/python3_12/tpu-requirements.txt \
 
 ### TPU Post-Training
 
-> **Note:** The current `src/dependencies/requirements/generated_requirements/tpu-post-train-requirements.txt` in the repository was generated using JAX build commit hash: [52d5cb3893727451d0f695bfa6f8206cdd9492c7](https://github.com/jax-ml/jax/commit/52d5cb3893727451d0f695bfa6f8206cdd9492c7). When regenerating the requirements, either use the same commit hash or update this hash if you use a different one.
+> **Note:** The current `src/dependencies/requirements/generated_requirements/tpu-post-train-requirements.txt` in the repository was generated using JAX build commit hash: [4f1e40d3ab063353167468c8a809c89c94a1b6a4](https://github.com/jax-ml/jax/commit/4f1e40d3ab063353167468c8a809c89c94a1b6a4). When regenerating the requirements, either use the same commit hash or update this hash if you use a different one.
 
 If you have made changes to the post-training dependencies in `src/dependencies/requirements/base_requirements/tpu-post-train-requirements.txt`, you need to regenerate the pinned post-training requirements in `generated_requirements/` directory. Run the following command, replacing `<jax-build-commit-hash>` with the hash you copied in the previous step:
 
@@ -116,7 +116,7 @@ bash src/dependencies/scripts/generate_requirements.sh \
 --base-requirements src/dependencies/requirements/base_requirements/tpu-post-train-requirements.txt \
 --generated-requirements tpu-post-train-requirements.txt \
 --override-requirements src/dependencies/extra_deps/tpu_post_train_overrides.txt \
---seed-commit 52d5cb3893727451d0f695bfa6f8206cdd9492c7
+--seed-commit 4f1e40d3ab063353167468c8a809c89c94a1b6a4
 
 # Copy generated requirements to src/dependencies/requirements/generated_requirements
 mv generated_artifacts/python3_12/tpu-post-train-requirements.txt \
@@ -125,7 +125,7 @@ mv generated_artifacts/python3_12/tpu-post-train-requirements.txt \
 
 ### GPU Pre-Training
 
-> **Note:** The current `src/dependencies/requirements/generated_requirements/cuda12-requirements.txt` in the repository was generated using JAX build commit hash: [ab4c9b943c70bcb42baf4d379036a19c8aa2689d](https://github.com/jax-ml/jax/commit/ab4c9b943c70bcb42baf4d379036a19c8aa2689d). When regenerating the requirements, either use the same commit hash or update this hash if you use a different one.
+> **Note:** The current `src/dependencies/requirements/generated_requirements/cuda12-requirements.txt` in the repository was generated using JAX build commit hash: [74605ad12c1e8ddc718d7719512b1c43dec52472](https://github.com/jax-ml/jax/commit/74605ad12c1e8ddc718d7719512b1c43dec52472). When regenerating the requirements, either use the same commit hash or update this hash if you use a different one.
 
 If you have made changes to the GPU pre-training dependencies in `src/dependencies/requirements/base_requirements/cuda12-requirements.txt`, you need to regenerate the pinned pre-training requirements in `generated_requirements/` directory. Run the following command, replacing `<jax-build-commit-hash>` with the hash you copied in the previous step:
 
@@ -133,7 +133,7 @@ If you have made changes to the GPU pre-training dependencies in `src/dependenci
 bash src/dependencies/scripts/generate_requirements.sh \
 --base-requirements src/dependencies/requirements/base_requirements/cuda12-requirements.txt \
 --generated-requirements cuda12-requirements.txt \
---seed-commit ab4c9b943c70bcb42baf4d379036a19c8aa2689d \
+--seed-commit 74605ad12c1e8ddc718d7719512b1c43dec52472 \
 --override-requirements src/dependencies/extra_deps/cuda12_overrides.txt \
 --hardware cuda12
 
@@ -151,6 +151,8 @@ python3 src/dependencies/scripts/generate_decoupled_requirements.py
 ```
 
 The `decoupled-requirements` pre-commit hook fails when a change under `src/dependencies/requirements/` leaves this file stale.
+
+This file has no base or override file of its own, so a change to a pre-training base file (for example, raising the `flax` floor in `base_requirements/cuda12-requirements.txt`) also changes it.
 
 ### Optional TensorFlow and JetStream dependencies
 

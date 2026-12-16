@@ -123,6 +123,7 @@ BASE_CONFIGS = [
     os.path.join(CONFIGS_DIR, "post_train", "sft.yml"),
     os.path.join(CONFIGS_DIR, "post_train", "sft-vision-chartqa.yml"),
     os.path.join(CONFIGS_DIR, "post_train", "sft-vision-slidevqa.yml"),
+    os.path.join(CONFIGS_DIR, "post_train", "sft-vision-synthetic.yml"),
     os.path.join(CONFIGS_DIR, "tpu/tpu_smoke_test.yml"),
 ]
 
@@ -135,11 +136,11 @@ def test_base_configs(config_file):
 # --- Test Group 2: Gemma Model Family ---
 
 GEMMA_CONFIGS = [
-    os.path.join(CONFIGS_DIR, "models", "gemma-2b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "gemma-7b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "gemma2-2b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "gemma2-9b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "gemma2-27b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "gemma-2b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "gemma-7b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "gemma2-2b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "gemma2-9b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "gemma2-27b.yml"),
     os.path.join(CONFIGS_DIR, "models", "gemma3-4b.yml"),
     os.path.join(CONFIGS_DIR, "models", "gemma3-12b.yml"),
     os.path.join(CONFIGS_DIR, "models", "gemma3-27b.yml"),
@@ -161,12 +162,12 @@ LLAMA_CONFIGS = [
     os.path.join(CONFIGS_DIR, "gpu", "models", "llama3_8b.yml"),
     os.path.join(CONFIGS_DIR, "gpu", "models", "llama3_70b.yml"),
     os.path.join(CONFIGS_DIR, "gpu", "models", "llama3.1_405b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "llama2-7b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "llama2-13b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "llama2-70b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "llama3-8b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "llama3-70b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "llama3-405b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "llama2-7b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "llama2-13b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "llama2-70b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "llama3-8b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "llama3-70b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "llama3-405b.yml"),
     os.path.join(CONFIGS_DIR, "models", "llama3.1-8b.yml"),
     os.path.join(CONFIGS_DIR, "models", "llama3.1-70b.yml"),
     os.path.join(CONFIGS_DIR, "models", "llama3.1-405b.yml"),
@@ -184,10 +185,10 @@ def test_llama_configs(config_file):
 # --- Test Group 4: GPT Model Family ---
 
 GPT_CONFIGS = [
-    os.path.join(CONFIGS_DIR, "models", "gpt3-52k.yml"),
-    os.path.join(CONFIGS_DIR, "models", "gpt3-6b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "gpt3-22b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "gpt3-175b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "gpt3-52k.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "gpt3-6b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "gpt3-22b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "gpt3-175b.yml"),
     os.path.join(CONFIGS_DIR, "models", "gpt-oss-20b.yml"),
     os.path.join(CONFIGS_DIR, "models", "gpt-oss-120b.yml"),
 ]
@@ -201,12 +202,15 @@ def test_gpt_configs(config_file):
 # --- Test Group 5: DeepSeek Model Family ---
 
 DEEPSEEK_CONFIGS = [
-    os.path.join(CONFIGS_DIR, "models", "deepseek2-16b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "deepseek2-236b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "deepseek2-16b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "deepseek2-236b.yml"),
     os.path.join(CONFIGS_DIR, "models", "deepseek3-test.yml"),
     os.path.join(CONFIGS_DIR, "models", "deepseek3-671b.yml"),
     os.path.join(CONFIGS_DIR, "models", "deepseek3-671b-2dfsdp.yml"),
     os.path.join(CONFIGS_DIR, "models", "deepseek3-671b-batchsplit.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deepseek4-tiny.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deepseek4-284b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deepseek4-1600b.yml"),
 ]
 
 
@@ -218,9 +222,9 @@ def test_deepseek_configs(config_file):
 # --- Test Group 6: Mistral & Mixtral Model Family ---
 
 MISTRAL_CONFIGS = [
-    os.path.join(CONFIGS_DIR, "models", "mistral-7b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "mixtral-8x7b.yml"),
-    os.path.join(CONFIGS_DIR, "models", "mixtral-8x22b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "mistral-7b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "mixtral-8x7b.yml"),
+    os.path.join(CONFIGS_DIR, "models", "deprecated", "mixtral-8x22b.yml"),
     os.path.join(CONFIGS_DIR, "gpu", "models", "mixtral_8x1b.yml"),
     os.path.join(CONFIGS_DIR, "gpu", "models", "mixtral_8x2b.yml"),
     os.path.join(CONFIGS_DIR, "gpu", "models", "mixtral_8x7b.yml"),
@@ -263,6 +267,7 @@ def test_qwen_configs(config_file):
 
 KIMI_CONFIGS = [
     os.path.join(CONFIGS_DIR, "models", "kimi-k2-1t.yml"),
+    os.path.join(CONFIGS_DIR, "models", "kimi-k3.yml"),
 ]
 
 
@@ -305,3 +310,100 @@ INFERENCE_CONFIGS = [
 @pytest.mark.parametrize("config_file", INFERENCE_CONFIGS)
 def test_inference_configs(config_file):
   run_config_validation(config_file)
+
+
+# --- Test Group: use_weight_planner validation ---
+
+
+def _base_config_with(**overrides):
+  config_dict = deepcopy(load_and_merge_yamls(os.path.join(CONFIGS_DIR, "base.yml")))
+  config_dict = {key: None if value == "None" else value for key, value in config_dict.items()}
+  config_dict.update(overrides)
+  return pydantic_types.MaxTextConfig(**config_dict)
+
+
+def test_weight_planner_flags_default_off():
+  config = _base_config_with()
+  assert config.use_weight_planner is False
+  assert config.weight_sync_manifest_check is False
+
+
+def test_weight_planner_accepts_default_rollout():
+  assert _base_config_with(use_weight_planner=True, weight_sync_manifest_check=True).use_weight_planner is True
+
+
+WEIGHT_PLANNER_UNSUPPORTED = [
+    ({"rollout_backend": "vllm_torchax"}, "rollout_backend != 'maxtext'"),
+    ({"fp8_moe": True}, "fp8_moe"),
+    ({"rollout_fp8_moe": True}, "rollout_fp8_moe"),
+    ({"weight_dtype": "float8_e4m3fn"}, "weight_dtype='float8_e4m3fn'"),
+]
+
+
+def _rl_config_with(**overrides):
+  return pydantic_types.RLConfig(model_name="gemma4-26b", **overrides)
+
+
+# RL training builds an RLConfig, which does not inherit MaxTextConfig's validator.
+@pytest.mark.parametrize("make_config", [_base_config_with, _rl_config_with])
+@pytest.mark.parametrize("overrides, named", WEIGHT_PLANNER_UNSUPPORTED)
+def test_weight_planner_rejects_unsupported(make_config, overrides, named):
+  # Each combination is valid without the planner, so the planner check is what rejects it.
+  make_config(**overrides)
+  with pytest.raises(ValidationError, match=f"does not yet support: {named}\\."):
+    make_config(use_weight_planner=True, **overrides)
+
+
+# The legacy fp8 MoE bools and the MoE dtype enums are kept in sync on both config classes; RLConfig does not
+# inherit MaxTextConfig's validator, so it calls the shared helpers itself.
+@pytest.mark.parametrize("make_config", [_base_config_with, _rl_config_with])
+@pytest.mark.parametrize(
+    "overrides, expected",
+    [
+        ({"moe_quant_dtype": "fp8"}, {"fp8_moe": True, "fp8_moe_fake_quant": False, "rollout_fp8_moe": False}),
+        ({"moe_fake_quant_dtype": "fp8"}, {"fp8_moe": False, "fp8_moe_fake_quant": True, "rollout_fp8_moe": False}),
+        ({"rollout_moe_dtype": "fp8"}, {"fp8_moe": False, "fp8_moe_fake_quant": False, "rollout_fp8_moe": True}),
+        ({"fp8_moe": True}, {"moe_quant_dtype": "fp8"}),
+        ({"rollout_fp8_moe": True}, {"rollout_moe_dtype": "fp8"}),
+        ({"rollout_moe_dtype": "fp4"}, {"rollout_fp8_moe": False, "rollout_moe_dtype": "fp4"}),
+    ],
+)
+def test_moe_dtype_aliases_resolve(make_config, overrides, expected):
+  config = make_config(**overrides)
+  for key, value in expected.items():
+    assert getattr(config, key) == value, key
+
+
+@pytest.mark.parametrize("make_config", [_base_config_with, _rl_config_with])
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"fp8_moe": True, "moe_quant_dtype": "fp4"},
+        {"fp8_moe_fake_quant": True, "moe_fake_quant_dtype": "fp4"},
+        {"rollout_fp8_moe": True, "rollout_moe_dtype": "fp4"},
+    ],
+)
+def test_moe_dtype_alias_conflicts_rejected(make_config, overrides):
+  with pytest.raises(ValidationError, match="conflicts with"):
+    make_config(**overrides)
+
+
+@pytest.mark.parametrize(
+    "overrides, match",
+    [
+        ({"moe_fake_quant_dtype": "fp4", "moe_quant_dtype": "fp4"}, "moe_fake_quant_dtype='fp4'"),
+        ({"moe_fake_quant_dtype": "fp8", "moe_weight_block_size": 128}, "moe_fake_quant_dtype='fp8'"),
+        ({"rollout_moe_dtype": "fp8", "moe_weight_block_size": 128}, "rollout_fp8_moe requires"),
+    ],
+)
+def test_rl_config_moe_quant_cross_field_checks(overrides, match):
+  _rl_config_with(num_experts=8)
+  with pytest.raises(ValidationError, match=match):
+    _rl_config_with(num_experts=8, **overrides)
+
+
+@pytest.mark.parametrize("make_config", [_base_config_with, _rl_config_with])
+def test_weight_planner_rejects_rollout_moe_dtype_fp8(make_config):
+  # `rollout_moe_dtype='fp8'` reaches the planner check as `rollout_fp8_moe` once the alias is resolved.
+  with pytest.raises(ValidationError, match="does not yet support: rollout_fp8_moe"):
+    make_config(use_weight_planner=True, rollout_moe_dtype="fp8")

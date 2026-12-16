@@ -14,12 +14,14 @@
 
 """Quantization library."""
 
+import dataclasses
 import functools
 import json
 import math
 import qwix.pallas as qpl
 import re
-from typing import ClassVar, Tuple, Sequence, Callable
+import warnings
+from typing import Any, ClassVar, Tuple, Sequence, Callable
 from dataclasses import dataclass
 
 from aqt.jax.v2 import config as aqt_config
@@ -31,6 +33,7 @@ from aqt.jax.v2 import calibration
 import qwix
 from qwix._src.core import numerics
 from qwix._src.core import dot_general_qt
+from qwix._src.core import qarray
 from qwix._src.core import sparsity
 from qwix._src import interception as qwix_interception
 
@@ -43,6 +46,7 @@ from flax.linen import fp8_ops
 import flax.linen as nn
 from flax import nnx
 from flax.nnx import variablelib
+
 # Support different packaging structures across environments even within
 # the same Qwix version identifier (imports from _src.utils vs _src).
 try:
@@ -66,10 +70,11 @@ except (NameError, AttributeError):
   pass
 from maxtext.layers import nnx_wrappers
 
-from maxtext.configs.types import TeCommGemmOverlapPolicy
+from maxtext.configs.types import JAX_MX_QUANTIZATIONS, TeCommGemmOverlapPolicy
 from maxtext.common.common_types import Array, DType, Config, is_fp8_dtype, get_weight_dtype
 from maxtext.inference.kvcache import KVQuant
 from maxtext.utils import max_logging
+from maxtext.utils import sparsity_utils
 
 # Params used to define mixed precision quantization configs
 DEFAULT = "__default__"  # default config
@@ -146,6 +151,97 @@ def dequantize_weight(
   return w_c * scale_c
 
 
+def _is_4bit_dtype(dtype: DType) -> bool:
+  """Whether `dtype` is a 4-bit (FP4 or INT4) weight dtype."""
+  d = jnp.dtype(dtype)
+  return (jnp.iinfo(d) if jnp.issubdtype(d, jnp.integer) else jnp.finfo(d)).bits == 4
+
+
+def quantize_weight_per_channel(
+    w: Any,
+    channel_axis: int = 2,
+    weight_dtype: DType = jnp.float8_e4m3fn,
+    block_size: int | None = None,
+) -> Tuple[Any, Any]:
+  """Per-channel (or K-block) absmax quantization of an (num_experts, in_dim, out_dim) MoE expert weight.
+
+  Keeps one absmax scale per expert (axis 0) and channel (`channel_axis`), reducing over the other
+  axes, so the scale has w's rank with the reduced axes set to 1. The fused MoE kernel applies such
+  per-output-channel scales after its matmul. With `block_size` (3D weight, channel_axis=2), the
+  contracting axis 1 is instead tiled into `in_dim // block_size` blocks with one scale each, giving
+  an `(E, in_dim // block_size, out_dim)` scale. Accepts a jax.ShapeDtypeStruct for shape inference.
+
+  `weight_dtype` is float8_e4m3fn (moe_quant_dtype='fp8'), float4_e2m1fn ('fp4'), or an integer dtype (rounded).
+  4-bit dtypes compute the scale from the float32-upcast weight; FP8 keeps the weight's own dtype.
+
+  float4_e2m1fn follows vllm-torchtpu's `quantize_to_native_fp4_kmajor` exactly, for byte parity
+  between the trainer's FP4 fake quantization, MaxText's rollout conversion and the vLLM rollout's own
+  on-load requantization: scale = absmax / 6 in float32 (0 for an all-zero channel or block), values
+  multiplied by the reciprocal scale (0 when the scale is 0), clipped and cast. FP8 and integer dtypes
+  keep dividing by a scale floored at 1e-12.
+
+  Returns:
+    (quantized weight in `weight_dtype`, float32 scale).
+  """
+  dtype = jnp.dtype(weight_dtype)
+  if block_size:
+    if w.ndim != 3 or channel_axis != 2:
+      raise ValueError(f"K-block quantization needs a 3D (E, in, out) weight with channel_axis=2, got {w.shape}.")
+    num_experts, in_dim, out_dim = w.shape
+    if in_dim % block_size != 0:
+      raise ValueError(f"MoE contracting dim {in_dim} must be divisible by moe_weight_block_size {block_size}.")
+    work_shape = (num_experts, in_dim // block_size, block_size, out_dim)
+    reduce_axes = (2,)
+    scale_shape = (num_experts, in_dim // block_size, out_dim)
+  else:
+    work_shape = w.shape
+    reduce_axes = tuple(d for d in range(w.ndim) if d not in (0, channel_axis))
+    scale_shape = tuple(1 if d in reduce_axes else size for d, size in enumerate(w.shape))
+  if isinstance(w, jax.ShapeDtypeStruct):
+    return jax.ShapeDtypeStruct(w.shape, dtype), jax.ShapeDtypeStruct(scale_shape, jnp.float32)
+
+  is_int = jnp.issubdtype(dtype, jnp.integer)
+  qmax = float(jnp.iinfo(dtype).max if is_int else jnp.finfo(dtype).max)
+  w_c = (w.astype(jnp.float32) if _is_4bit_dtype(dtype) else w).reshape(work_shape)
+  max_val = jnp.max(jnp.abs(w_c), axis=reduce_axes, keepdims=True)
+  if dtype == jnp.dtype(jnp.float4_e2m1fn):
+    # vLLM-torchtpu parity (see docstring): no floor, reciprocal multiply, zero scale for zero blocks.
+    scale = (max_val / qmax).astype(jnp.float32)
+    scale_inv = jnp.where(scale == 0, 0.0, 1.0 / scale)
+    q_w = jnp.clip(w_c * scale_inv, -qmax, qmax).astype(dtype).reshape(w.shape)
+    return q_w, scale.reshape(scale_shape)
+  scale = jnp.maximum(max_val / qmax, 1e-12).astype(jnp.float32)
+  scaled = jnp.round(w_c / scale) if is_int else w_c / scale
+  q_w = jnp.clip(scaled, -qmax, qmax).astype(dtype).reshape(w.shape)
+  return q_w, scale.reshape(scale_shape)
+
+
+def fake_quantize_weight_per_channel(
+    w: Array,
+    channel_axis: int = 2,
+    weight_dtype: DType = jnp.float8_e4m3fn,
+    block_size: int | None = None,
+) -> Array:
+  """Rounds `w` to the grid of `quantize_weight_per_channel(w, ...)`, with a straight-through gradient.
+
+  The forward value is the dequantized weight in `w.dtype`, i.e. the weight a quantized (rollout_moe_dtype
+  'fp8' / 'fp4') rollout holding `quantize_weight_per_channel(w, ...)` computes with. The backward pass
+  treats the rounding as the identity, so gradients reach the high-precision `w`.
+  """
+  q, scale = quantize_weight_per_channel(w, channel_axis, weight_dtype=weight_dtype, block_size=block_size)
+  # Under jit, XLA folds the f32 -> fp8 -> f32 convert pair into a no-op, dropping the rounding.
+  q = jax.lax.optimization_barrier(q)
+  # FP8 dequantizes in float32 then casts; 4-bit dequantizes directly in w.dtype, as the FP4 rollout does.
+  w_q = (
+      dequantize_weight(q, scale, compute_dtype=w.dtype)
+      if _is_4bit_dtype(weight_dtype)
+      else dequantize_weight(q, scale, compute_dtype=jnp.float32).astype(w.dtype)
+  )
+  w_q = jax.lax.stop_gradient(w_q)
+  # w - stop_gradient(w) is exactly zero, so the forward value is exactly w_q.
+  return w_q + (w - jax.lax.stop_gradient(w))
+
+
 @dataclass
 class Quantization:
   """Base class for quantization configurations"""
@@ -160,6 +256,91 @@ class Quantization:
 
   def einsum(self, dtype: DType = jnp.float32):
     """Placeholder for einsum implementation in subclasses."""
+
+
+class JaxBlockScaledDotGeneral(nnx.Module):
+  """Stateless OCP MX dot_general: `jax.nn.scaled_dot_general` with one config for both operands and one for the gradient.
+
+  `mode` and `gradient_mode` are `jax.nn.get_scaled_dot_general_config` names, "mxfp8" or "mxfp4" (mxfp4 needs
+  jax>=0.12.0); the matching MaxText `quantization` value is the same name with a `jax_` prefix.
+  """
+
+  def __init__(self, mode: str, gradient_mode: str | None = None):
+    gradient_mode = gradient_mode or mode
+    # Reject a mode this JAX lacks here, not at trace time.
+    for name in (mode, gradient_mode):
+      try:
+        jax.nn.get_scaled_dot_general_config(name)
+      except (AttributeError, ValueError) as e:
+        raise ValueError(
+            f"quantization=jax_{mode} needs a JAX with scaled_dot_general mode '{name}' (mxfp4: jax>=0.12.0)"
+        ) from e
+    self.mode = mode
+    self.gradient_mode = gradient_mode
+
+  def __call__(
+      self,
+      lhs: jax.Array,
+      rhs: jax.Array,
+      dimension_numbers: jax.lax.DotDimensionNumbers,
+      precision: jax.lax.PrecisionLike = None,
+      preferred_element_type: jax.typing.DTypeLike | None = None,
+  ) -> jax.Array:
+    # jax.nn.scaled_dot_general takes no precision argument.
+    del precision
+    output_dtype = jnp.result_type(lhs, rhs) if preferred_element_type is None else preferred_element_type
+    config = jax.nn.get_scaled_dot_general_config(self.mode)
+    gradient_config = jax.nn.get_scaled_dot_general_config(self.gradient_mode)
+    self._check_contracting_dims(lhs, rhs, dimension_numbers, config.block_size)
+    return jax.nn.scaled_dot_general(
+        lhs, rhs, dimension_numbers, preferred_element_type=output_dtype, configs=[config, config, gradient_config]
+    )
+
+  def _check_contracting_dims(
+      self, lhs: jax.Array, rhs: jax.Array, dimension_numbers: jax.lax.DotDimensionNumbers, block: int
+  ) -> None:
+    """Checks that the contracting dims are a whole number of blocks.
+
+    Three GEMMs are checked here:
+    - forward, y = x @ W
+    - backward, dx = g @ W^T
+    - backward, dW = x^T @ g
+    """
+    (lhs_contract, rhs_contract), (lhs_batch, rhs_batch) = dimension_numbers
+    lhs_free = [d for d in range(lhs.ndim) if d not in lhs_contract and d not in lhs_batch]
+    rhs_free = [d for d in range(rhs.ndim) if d not in rhs_contract and d not in rhs_batch]
+    contracting_sizes = {
+        "forward (y = x @ W)": math.prod(lhs.shape[d] for d in lhs_contract),
+        "input gradient (dx = g @ W^T)": math.prod(rhs.shape[d] for d in rhs_free),
+        "weight gradient (dW = x^T @ g)": math.prod(lhs.shape[d] for d in lhs_free),
+    }
+    for gemm, k in contracting_sizes.items():
+      if k < block or k % block != 0:
+        raise ValueError(
+            f"quantization=jax_{self.mode}: the {gemm} GEMM contracts over {k} elements, which must be at least"
+            f" {block} and a multiple of {block}; lhs {lhs.shape}, rhs {rhs.shape}, dimension_numbers"
+            f" {dimension_numbers}."
+        )
+
+
+@dataclass
+class JaxBlockScaledQuantization(Quantization):
+  """Configures OCP MX quantization through `jax.nn.scaled_dot_general`."""
+
+  # MX scales are the per-block amax of the data; no RNG is used at apply time.
+  needs_apply_rngs: ClassVar[bool] = False
+
+  quant_mode = "train"
+  mode: str
+  gradient_mode: str | None = None
+
+  def dot_general_cls(self, mesh_axes: Tuple[str, ...] = ()):
+    del mesh_axes
+    return functools.partial(JaxBlockScaledDotGeneral, mode=self.mode, gradient_mode=self.gradient_mode)
+
+  def einsum(self, *args, **kwargs):
+    del args, kwargs
+    raise ValueError(f"quantization='jax_{self.mode}' does not support einsum.")
 
 
 def infer_scale_granularity(scale_shape: Tuple[int, ...]) -> Tuple[str, int | None]:
@@ -895,6 +1076,8 @@ def _get_quant_config(config):
   """Set quantization params based on user configuration."""
   if not config.quantization or config.quantization == "":
     return None
+  if config.quantization in JAX_MX_QUANTIZATIONS:
+    return config.quantization
   if config.quantization == "int8":
     return _get_int8_quant_config(config)
   if config.quantization == "intmp":
@@ -955,7 +1138,12 @@ def configure_quantization(config: Config, quant_mode_str: str = "train"):
     return None
   quant_cfg = _get_quant_config(config)
   if quant_cfg:
-    if quant_cfg == "fp8":
+    if quant_cfg in JAX_MX_QUANTIZATIONS:
+      mode = quant_cfg.removeprefix("jax_")
+      if quant_mode_str != "train":
+        raise ValueError(f"quantization='jax_{mode}' supports quant_mode 'train' only, got '{quant_mode_str}'.")
+      return JaxBlockScaledQuantization(mode=mode, gradient_mode=config.jax_mx_gradient_mode or None)
+    elif quant_cfg == "fp8":
       return Fp8Quantization()
     elif quant_cfg == "nanoo_fp8":
       return NANOOFp8Quantization()
@@ -1070,7 +1258,31 @@ def make_dot_general(quant, kernel_axes: Tuple[str, ...], rngs: nnx.Rngs) -> tup
   return name, dot_general
 
 
-def apply_einsum_in_nnx(parent: nnx.Module, op_id: str, einsum, mutable: Sequence[str], *args):
+def init_einsum_in_nnx(parent: nnx.Module, op_id: str, einsum, *args, quant: Any = None) -> None:
+  """Pre-initializes a bridged Linen einsum on `parent` without running apply.
+
+  Mirrors `DenseGeneral.__init__` and `create_fp8_einsum`: registering
+  `quant_einsum_<op_id>` during module construction keeps the `GraphDef` fixed
+  before scanned/remat decoder loops (`nnx.update`) and provisions the
+  `qrhs.frozen` variable shape needed by `from_pretrained(quant_mode_str="serve")`.
+  """
+  linen_einsum = einsum.func if isinstance(einsum, functools.partial) else einsum
+  if not isinstance(linen_einsum, nn.Module):
+    return
+
+  # The name must not start with an underscore: NNX treats such attributes as static,
+  # which cannot hold the bridged module's variables.
+  attr_name = f"quant_einsum_{op_id}"
+  if getattr(parent, attr_name, None) is None:
+    wrapper = nnx_wrappers.ToNNX(linen_einsum, rngs=parent.rngs)
+    wrapper.lazy_init(*args)
+    resolved_quant = quant if quant is not None else getattr(parent, "quant", None)
+    if not getattr(resolved_quant, "needs_apply_rngs", True):
+      wrapper.release_rngs()
+    setattr(parent, attr_name, wrapper)
+
+
+def apply_einsum_in_nnx(parent: nnx.Module, op_id: str, einsum, mutable: Sequence[str], *args, quant: Any = None):
   """Applies a quantized Linen einsum from within an NNX parent module.
 
   A Linen module cannot be called unbound, which is all an `nnx.Module` can offer it, so the
@@ -1085,20 +1297,16 @@ def apply_einsum_in_nnx(parent: nnx.Module, op_id: str, einsum, mutable: Sequenc
     einsum: The einsum returned by a `Quantization`, either a Linen module or a callable.
     mutable: Variable collections the einsum writes to.
     *args: Arguments forwarded to the einsum.
+    quant: Optional quantization config providing `needs_apply_rngs`.
   """
   linen_einsum = einsum.func if isinstance(einsum, functools.partial) else einsum
   if not isinstance(linen_einsum, nn.Module):
     return einsum(*args)
 
-  # The name must not start with an underscore: NNX treats such attributes as static,
-  # which cannot hold the bridged module's variables.
   attr_name = f"quant_einsum_{op_id}"
-  wrapper = getattr(parent, attr_name, None)
-  if wrapper is None:
-    wrapper = nnx_wrappers.ToNNX(linen_einsum, rngs=parent.rngs)
-    wrapper.lazy_init(*args)
-    setattr(parent, attr_name, wrapper)
-  return wrapper(*args, mutable=list(mutable))
+  if getattr(parent, attr_name, None) is None:
+    init_einsum_in_nnx(parent, op_id, einsum, *args, quant=quant)
+  return getattr(parent, attr_name)(*args, mutable=list(mutable))
 
 
 class NvidaFp8Provider(qwix.QtProvider):
@@ -1128,17 +1336,260 @@ class NANOOFp8Provider(qwix.QtProvider):
     return _apply_fp8_op_in_nnx(NANOOFp8DotGeneralOp, op_id, *args, **kwargs)
 
 
+_QWIX_MULTIPASS_MODE_KEYS = ("multipass_mode", "dlhs_multipass_mode", "drhs_multipass_mode")
+
+
+class MultipassQtProvider(qwix.QtProvider):
+  """`qwix.QtProvider` for `quantization=multipass`.
+
+  A multi-pass rule sets no `weight_qtype`: the mode in `additional_qt_config`
+  picks the pass dtypes and consumes unquantized operands. Upstream `QtProvider`
+  skips such rules, so `dot_general` also dispatches on the multi-pass modes
+  here, and `einsum` only quantizes weight contractions (see its docstring).
+
+  TODO(b/582860484): Remove the `dot_general` override once the Qwix releases
+  MaxText supports run multi-pass rules themselves.
+  """
+
+  @staticmethod
+  def _has_multipass_mode(rule: qwix.QtRule) -> bool:
+    modes = rule.additional_qt_config or {}
+    return any(modes.get(k) for k in _QWIX_MULTIPASS_MODE_KEYS)
+
+  def _is_passthrough(self, rule: qwix.QtRule | None) -> bool:
+    return rule is None or (rule.weight_qtype is None and not self._has_multipass_mode(rule))
+
+  def dot_general(
+      self,
+      lhs: jax.Array,
+      rhs: jax.Array,
+      dimension_numbers: jax.lax.DotDimensionNumbers,
+      precision: jax.lax.PrecisionLike = None,
+      preferred_element_type: jax.typing.DTypeLike | None = None,
+      *,
+      out_sharding=None,
+      **kwargs,
+  ) -> jax.Array:
+    """Routes weight-contraction multi-pass rules to `dot_general_qt`; else matches `QtProvider`.
+
+    Extra keyword arguments from newer JAX versions (e.g. `reduction_order`) are
+    forwarded on the unquantized path.
+    """
+    rule, op_id = self._get_current_rule_and_op_id("dot_general")
+    (lhs_contracting, _), _ = dimension_numbers
+    # Some blocks (e.g. linear attention) call `dot_general` on activation-only
+    # states inside a matched module; only multi-pass weight contractions.
+    if (
+        self._is_passthrough(rule)
+        or not lhs_contracting
+        or (flax_util.find_param(lhs) is not None) == (flax_util.find_param(rhs) is not None)
+    ):
+      return jax.lax.dot_general(
+          lhs,
+          rhs,
+          dimension_numbers,
+          precision=precision,
+          preferred_element_type=preferred_element_type,
+          out_sharding=out_sharding,
+          **kwargs,
+      )
+    config = self._create_dot_general_qt_config(rule, op_id, lhs, rhs)
+    return dot_general_qt.dot_general_qt(lhs, rhs, dimension_numbers, config)
+
+  def einsum(
+      self,
+      einsum_str: str,
+      *operands: jax.Array,
+      precision: jax.lax.PrecisionLike = None,
+      preferred_element_type: jax.typing.DTypeLike | None = None,
+      _dot_general: Callable[..., jax.Array] = jax.lax.dot_general,  # pylint: disable=invalid-name
+      out_sharding=None,
+  ) -> jax.Array:
+    """Multi-passes an einsum only when contracting a parameter and activation.
+
+    MaxText also writes activation-only products (attention scores, MoE
+    dispatch/combine, routing-weight sums) and the contraction-free RMSNorm
+    scaling as `jnp.einsum`. A module-path rule cannot tell them from the expert
+    weight einsums of the dense MoE path, and `QtProvider.einsum` would quantize
+    them all.
+    """
+    rule, op_id = self._get_current_rule_and_op_id("einsum")
+    if self._is_passthrough(rule) or len(operands) != 2:
+      return jnp.einsum(
+          einsum_str,
+          *operands,
+          precision=precision,
+          preferred_element_type=preferred_element_type,
+          _dot_general=_dot_general,
+          out_sharding=out_sharding,
+      )
+
+    def custom_dot_general(lhs, rhs, dimension_numbers, precision, preferred_element_type, **kwargs):
+      (lhs_contracting, _), _ = dimension_numbers
+      # einsum may swap lhs and rhs, so look the parameter up here.
+      operands_are_params = (flax_util.find_param(lhs) is not None, flax_util.find_param(rhs) is not None)
+      if not lhs_contracting or operands_are_params.count(True) != 1:
+        return jax.lax.dot_general(
+            lhs, rhs, dimension_numbers, precision=precision, preferred_element_type=preferred_element_type, **kwargs
+        )
+      # Same as QtProvider.einsum: dot_general_qt takes neither precision nor
+      # preferred_element_type.
+      config = self._create_dot_general_qt_config(rule, op_id, lhs, rhs)
+      return dot_general_qt.dot_general_qt(lhs, rhs, dimension_numbers, config)
+
+    with jax.disable_jit():
+      return jnp.einsum(
+          einsum_str,
+          *operands,
+          precision=precision,
+          preferred_element_type=preferred_element_type,
+          _dot_general=custom_dot_general,
+          out_sharding=out_sharding,
+      )
+
+
+# Matches decoder layer stacks: legacy (`decoder/.*layers.*`), m3 unscanned
+# (`decoder/layers_<i>/...` or `decoder/layers/<i>/...`), and m3 cycle-scanned decoders
+# (`decoder/cycles/.*` plus top-level `decoder/ple/.*`). `MultipassQtProvider` skips
+# activation-only `dot_general` calls inside matched modules. `model.mtp` is not matched.
+_DECODER_LAYER_MODULE_PATH = r"decoder/(.*layers.*|cycles/.*|ple/.*)"
+# Canonical regex for MoE routers and shared-expert gate projections kept unquantized/dense.
+_ROUTER_PROJ_MODULE_PATH = r".*/(gate(/linear)?|shared_expert_gate|router)$"
+
+
+@dataclass(frozen=True, kw_only=True)
+class WeightSparsityRule(qwix.QtRule):
+  """Qwix rule carrying an N:M weight sparsity rule for `WeightSparsityProvider`."""
+
+  rhs_sparsity_rule: sparsity_utils.NMSparsityRule | None = None
+
+
+def _apply_weight_sparsity_to_dot_operands(
+    lhs: jax.Array,
+    rhs: jax.Array,
+    dimension_numbers: jax.lax.DotDimensionNumbers,
+    sparsity_rule: sparsity_utils.NMSparsityRule,
+) -> tuple[jax.Array, jax.Array]:
+  """Masks whichever dot operand is a model parameter along its contracting axis."""
+  (lhs_contracting, _), _ = dimension_numbers
+  lhs_is_param = flax_util.find_param(lhs) is not None
+  rhs_is_param = flax_util.find_param(rhs) is not None
+  if rhs_is_param and not lhs_is_param:
+    rhs = sparsity_utils.sparsify(rhs, sparsity_rule, dimension_numbers)
+  elif lhs_is_param and not rhs_is_param and lhs_contracting:
+    lhs_axis = max(dim % lhs.ndim for dim in lhs_contracting)
+    lhs = sparsity_utils.sparsify(lhs, sparsity_rule, axis=lhs_axis)
+  return lhs, rhs
+
+
+class WeightSparsityProvider(qwix.QtProvider):
+  """Qwix provider that masks weights with N:M sparsity along their contracting axis."""
+
+  def _init_rule(self, rule: qwix.QuantizationRule) -> WeightSparsityRule:
+    rule = super()._init_rule(rule)
+    if not isinstance(rule, WeightSparsityRule):
+      rule = WeightSparsityRule(**dataclasses.asdict(rule))
+    return rule
+
+  def dot_general(
+      self,
+      lhs: jax.Array,
+      rhs: jax.Array,
+      dimension_numbers: jax.lax.DotDimensionNumbers,
+      precision: jax.lax.PrecisionLike = None,
+      preferred_element_type: jax.typing.DTypeLike | None = None,
+      *,
+      out_sharding=None,
+      **kwargs: Any,
+  ) -> jax.Array:
+    """Applies N:M sparsity to the weight operand before delegating to `jax.lax.dot_general`."""
+    rule, _ = self._get_current_rule_and_op_id("dot_general")
+    sparsity_rule = getattr(rule, "rhs_sparsity_rule", None)
+    if sparsity_rule is not None:
+      lhs, rhs = _apply_weight_sparsity_to_dot_operands(lhs, rhs, dimension_numbers, sparsity_rule)
+    return jax.lax.dot_general(
+        lhs,
+        rhs,
+        dimension_numbers,
+        precision=precision,
+        preferred_element_type=preferred_element_type,
+        out_sharding=out_sharding,
+        **kwargs,
+    )
+
+  def einsum(
+      self,
+      einsum_str: str,
+      *operands: jax.Array,
+      precision: jax.lax.PrecisionLike = None,
+      preferred_element_type: jax.typing.DTypeLike | None = None,
+      _dot_general: Callable[..., jax.Array] = jax.lax.dot_general,  # pylint: disable=invalid-name
+      out_sharding=None,
+      **kwargs: Any,
+  ) -> jax.Array:
+    """Applies N:M sparsity to the weight operand of a two-operand `jnp.einsum`.
+
+    Overrides `qwix.QtProvider.einsum` so rules opting into `op_names=("einsum",)`
+    mask model-parameter operands without invoking quantized dot-general kernels.
+    """
+    rule, _ = self._get_current_rule_and_op_id("einsum")
+    sparsity_rule = getattr(rule, "rhs_sparsity_rule", None)
+    if sparsity_rule is None:
+      return jnp.einsum(
+          einsum_str,
+          *operands,
+          precision=precision,
+          preferred_element_type=preferred_element_type,
+          _dot_general=_dot_general,
+          out_sharding=out_sharding,
+          **kwargs,
+      )
+    if len(operands) != 2:
+      raise ValueError(f"Unsupported einsum format: {einsum_str=} {operands=}")
+
+    def custom_dot_general(
+        lhs,
+        rhs,
+        dimension_numbers,
+        precision=None,
+        preferred_element_type=None,
+        **dot_kwargs,
+    ):
+      lhs, rhs = _apply_weight_sparsity_to_dot_operands(lhs, rhs, dimension_numbers, sparsity_rule)
+      return _dot_general(
+          lhs,
+          rhs,
+          dimension_numbers,
+          precision=precision,
+          preferred_element_type=preferred_element_type,
+          **dot_kwargs,
+      )
+
+    with jax.disable_jit():
+      return jnp.einsum(
+          einsum_str,
+          *operands,
+          precision=precision,
+          preferred_element_type=preferred_element_type,
+          _dot_general=custom_dot_general,
+          out_sharding=out_sharding,
+          **kwargs,
+      )
+
+
 def _get_router_proj_unquantized_rule() -> qwix.QtRule:
-  """Returns a Qwix rule that keeps the MoE router (gate) projection unquantized.
+  """Returns a Qwix rule that keeps MoE router and shared-expert gate projections unquantized.
 
   Setting all qtypes to None bypasses quantization, falling back to standard
-  unquantized jax.lax.dot_general for both forward and backward passes.
+  unquantized jax.lax.dot_general for both forward and backward passes. Covers
+  legacy `.../gate`, wrapped m3 routers (`.../gate/linear`), `.../router`, and
+  `.../shared_expert_gate`.
 
   Note: Because Qwix rules are evaluated in a first-match way, this rule must be
-  placed before broader layer catch-all rules (e.g., 'decoder/.*layers.*').
+  placed before broader layer catch-all rules (e.g., `_DECODER_LAYER_MODULE_PATH`).
   """
   return qwix.QtRule(
-      module_path=r".*/gate$",
+      module_path=_ROUTER_PROJ_MODULE_PATH,
       weight_qtype=None,
       act_qtype=None,
       bwd_qtype=None,
@@ -1150,6 +1601,148 @@ def _drhs_grad_calibration_override(config: Config) -> dict:
   """Qwix DotGeneralQtConfig override for the weight-gradient arm's cotangent calibration (see types.py)."""
   m = getattr(config, "drhs_grad_quantization_calibration_method", None)
   return {"drhs_grad_calibration_method": m} if m else {}
+
+
+def _decoder_layers_module_path(config: Config) -> str:
+  """Returns the Qwix module path regex for the decoder layers selected by `weight_sparsity_layers`.
+
+  Covers both legacy unscanned layers (`decoder/layers_<i>/...`) and m3
+  unscanned layers (`decoder/layers/<i>/...`). When `weight_sparsity_layers` is
+  empty, matches decoder layer stacks while excluding top-level `decoder/ple/...`.
+  """
+  sparse_indices = sparsity_utils.get_sparse_layer_indices(config)
+  if sparse_indices is None:
+    return "decoder/.*layers.*"
+  return f"decoder/layers[_/]({'|'.join(str(i) for i in sparse_indices)})/.*"
+
+
+def _get_weight_only_sparsity_rules(config: Config) -> list[WeightSparsityRule]:
+  """Returns Qwix rules for weight-only N:M sparsity without quantization.
+
+  Weights of the selected decoder layers are masked along their contracting
+  axis on every forward pass (see `WeightSparsityRule.rhs_sparsity_rule`); the
+  step schedule fields (`weight_sparsity_start_step` and
+  `weight_sparsity_update_step`) only apply to the fp8_full SparsityModule path.
+  MoE expert kernels ("gmm") are masked in `moe.py`. The router is never
+  sparsified.
+  """
+  sparsity_rule = sparsity_utils.NMSparsityRule(
+      n=config.weight_sparsity_n,
+      m=config.weight_sparsity_m,
+  )
+  # DenseGeneral uses `dot_general` and MoE experts are masked via the `gmm` rule in
+  # `moe.py`; `einsum` is intentionally omitted here so activation-only einsums in
+  # attention/MoE are not intercepted under `jax.disable_jit()`.
+  op_names = ("gmm",) if config.weight_sparsity_experts_only else ("dot_general", "gmm")
+  return [
+      WeightSparsityRule(**dataclasses.asdict(_get_router_proj_unquantized_rule())),
+      WeightSparsityRule(  # pylint: disable=unexpected-keyword-arg
+          module_path=_decoder_layers_module_path(config),
+          weight_qtype=None,
+          act_qtype=None,
+          bwd_qtype=None,
+          rhs_sparsity_rule=sparsity_rule,
+          op_names=op_names,
+      ),
+  ]
+
+
+@functools.lru_cache(maxsize=64)
+def _get_cached_sparsify_jit(
+    rule: sparsity_utils.NMSparsityRule,
+    axis: int,
+    out_sharding: jax.sharding.Sharding | None,
+) -> Callable[[jax.Array], jax.Array]:
+  """Returns a cached jitted N:M sparsifier keyed by `(rule, axis, out_sharding)`."""
+  fn = functools.partial(sparsity_utils.sparsify, how=rule, axis=axis)
+  if out_sharding is None:
+    return jax.jit(fn)
+  return jax.jit(fn, out_shardings=out_sharding)
+
+
+def apply_initial_weight_sparsity(model: nnx.Module, config: Config) -> int:
+  """Zeroes pruned weights of an unscanned model in place with N:M sparsity.
+
+  Applies the same masks as weight-only sparsity training
+  (`_get_weight_only_sparsity_rules`): dense kernels of the selected decoder
+  layers are masked along their innermost contracting axis, 3D MoE expert
+  kernels ([E, in, out]) along axis 1, and routers/shared-expert gates are
+  skipped. Starting from pruned weights keeps the masks stable early in
+  training. Only call this for the model being trained (e.g. the distillation
+  student), never for a frozen teacher.
+
+  Args:
+    model: The model whose weights are sparsified in place.
+    config: The model's config.
+
+  Returns:
+    The number of sparsified kernels.
+  """
+  if config.quantization or not (config.weight_sparsity_n and config.weight_sparsity_m):
+    return 0
+  if config.scan_layers:
+    max_logging.log(
+        "Skipping initial weight sparsification for scanned layers; weights are still masked in every forward pass."
+    )
+    return 0
+  sparse_indices = sparsity_utils.get_sparse_layer_indices(config)
+  rule = sparsity_utils.NMSparsityRule(n=config.weight_sparsity_n, m=config.weight_sparsity_m)
+  router_re = re.compile(_ROUTER_PROJ_MODULE_PATH)
+
+  def _sparsify_param(param: nnx.Param, axis: int) -> None:
+    value = param.get_value()
+    raw_sharding = getattr(value, "sharding", None)
+    sharding = raw_sharding if isinstance(raw_sharding, jax.sharding.Sharding) else None
+    sparsified = _get_cached_sparsify_jit(rule, axis, sharding)(value)
+    param.set_value(sparsified)
+
+  count = 0
+  for path, module in nnx.iter_graph(model):
+    module_path = "/".join(str(p) for p in path)
+    match = re.search(r"(^|/)decoder/layers[_/](\d+)(/|$)", module_path)
+    if match is None or (sparse_indices is not None and int(match.group(2)) not in sparse_indices):
+      continue
+    if router_re.search(module_path):
+      continue
+    expert_params = [getattr(module, name, None) for name in ("wi_0", "wi_1", "wo")]
+    prefused_expert_params = [getattr(module, name, None) for name in ("wi", "wo")]
+    if all(isinstance(p, nnx.Param) for p in expert_params):
+      for param in expert_params:
+        if param.get_value().ndim != 3:
+          raise ValueError(
+              f"Expected 3D [E, in, out] expert kernel at {module_path}, got shape {param.get_value().shape}."
+          )
+        _sparsify_param(param, axis=1)
+        count += 1
+    elif all(isinstance(p, nnx.Param) for p in prefused_expert_params):
+      for param in prefused_expert_params:
+        if param.get_value().ndim != 3:
+          raise ValueError(
+              f"Expected 3D [E, in, out] expert kernel at {module_path}, got shape {param.get_value().shape}."
+          )
+        _sparsify_param(param, axis=1)
+        count += 1
+    elif not config.weight_sparsity_experts_only and isinstance(getattr(module, "kernel", None), nnx.Param):
+      contracting_axes = getattr(module, "axis", None)
+      if contracting_axes is None:
+        if not isinstance(module, nnx.Linear):
+          continue
+        axis = 0
+      else:
+        axis = (len(contracting_axes) if isinstance(contracting_axes, (tuple, list)) else 1) - 1
+      _sparsify_param(module.kernel, axis=axis)
+      count += 1
+  if count == 0:
+    warnings.warn(
+        f"apply_initial_weight_sparsity matched 0 kernels for "
+        f"weight_sparsity_layers={config.weight_sparsity_layers!r}, "
+        f"weight_sparsity_experts_only={config.weight_sparsity_experts_only}.",
+        stacklevel=2,
+    )
+  max_logging.log(
+      f"Applied initial {config.weight_sparsity_n}:{config.weight_sparsity_m} weight sparsity to {count} kernels."
+  )
+  return count
 
 
 def get_fp8_full_qwix_rule_w_sparsity(config: Config):
@@ -1190,7 +1783,7 @@ def get_fp8_full_qwix_rule_w_sparsity(config: Config):
         )
     )
 
-  paths = ["decoder/.*layers.*"]  # Main transformer layers
+  paths = [_DECODER_LAYER_MODULE_PATH]  # Main transformer layers
   if config.quantize_mtp:
     paths.append("mtp_block/.*")  # Multi-token prediction block
   # Disjunct regex paths, e.g. "(path1|path2|...)"
@@ -1206,45 +1799,52 @@ def get_fp8_full_qwix_rule_w_sparsity(config: Config):
             weight_calibration_method=config.weight_quantization_calibration_method,
             act_calibration_method=config.act_quantization_calibration_method,
             bwd_calibration_method=config.bwd_quantization_calibration_method,
+            disable_channelwise_axes=False,
             additional_qt_config={"sparsity_rule": sparsity_rule},
             op_names=("dot_general",),
         )
     )
 
-  rules.append(
-      qwix.QtRule(
-          module_path=module_path,
-          weight_qtype=jnp.float8_e4m3fn,
-          act_qtype=jnp.float8_e4m3fn,
-          bwd_qtype=jnp.float8_e5m2,
-          weight_calibration_method=config.weight_quantization_calibration_method,
-          act_calibration_method=config.act_quantization_calibration_method,
-          bwd_calibration_method=config.bwd_quantization_calibration_method,
-          additional_qt_config={"sparsity_rule": sparsity_rule, **_drhs_grad_calibration_override(config)},
-          op_names=("dot_general", "gmm", "ragged_dot"),
-      )
-  )
+  base_rule_kwargs = {
+      "module_path": module_path,
+      "weight_qtype": jnp.float8_e4m3fn,
+      "act_qtype": jnp.float8_e4m3fn,
+      "bwd_qtype": jnp.float8_e5m2,
+      "weight_calibration_method": config.weight_quantization_calibration_method,
+      "act_calibration_method": config.act_quantization_calibration_method,
+      "bwd_calibration_method": config.bwd_quantization_calibration_method,
+      "additional_qt_config": {"sparsity_rule": sparsity_rule, **_drhs_grad_calibration_override(config)},
+  }
+  if bool(getattr(config, "qwix_disable_channelwise_axes", False)):
+    rules.append(qwix.QtRule(**base_rule_kwargs, disable_channelwise_axes=False, op_names=("dot_general", "ragged_dot")))
+    rules.append(qwix.QtRule(**base_rule_kwargs, disable_channelwise_axes=True, op_names=("gmm",)))
+  else:
+    rules.append(
+        qwix.QtRule(**base_rule_kwargs, disable_channelwise_axes=False, op_names=("dot_general", "gmm", "ragged_dot"))
+    )
   return rules
 
 
 def get_quantization_rule(config: Config):
   """Returns a list of qwix.QtRule from `dtype`."""
 
-  def make_qt_rule(dtype) -> list[qwix.QtRule]:
+  def make_qt_rule(dtype, tile_size=None, additional_qt_config=None, op_names=("dot_general",)) -> list[qwix.QtRule]:
     rules = []
     if not config.quantize_router_proj:
       rules.append(_get_router_proj_unquantized_rule())
     rules.append(
         qwix.QtRule(
-            module_path="decoder/.*layers.*",
+            module_path=_DECODER_LAYER_MODULE_PATH,
             weight_qtype=dtype,
             act_qtype=dtype,
             bwd_qtype=dtype,
+            tile_size=tile_size,
             bwd_weight_grad_tile_size=(
                 1 / config.qwix_bwd_weight_grad_tile_count if config.qwix_bwd_weight_grad_tile_count > 1 else None
             ),
             disable_channelwise_axes=False,
-            op_names=("dot_general",),
+            additional_qt_config=additional_qt_config,
+            op_names=op_names,
         )
     )
     return rules
@@ -1269,7 +1869,28 @@ def get_quantization_rule(config: Config):
       return get_fp8_full_qwix_rule_w_sparsity(config)
     case "fp8_gpu":
       return make_qt_rule(jnp.float8_e4m3fn)
+
+    case "multipass":
+      # The mode quantizes inside qwix's multipass_dot, so the rule sets no
+      # qtype; an unset mode leaves that matmul in full precision. Covers the
+      # decoder-layer dot_general projections and weight einsums (MoE experts on
+      # the dense sparse_matmul=False path). Grouped matmuls (gmm/ragged_dot)
+      # stay unquantized: qwix has no multi-pass kernel.
+      modes = {
+          "multipass_mode": config.qwix_multipass_mode,
+          "dlhs_multipass_mode": config.qwix_dlhs_multipass_mode,
+          "drhs_multipass_mode": config.qwix_drhs_multipass_mode,
+      }
+      return make_qt_rule(
+          None,
+          tile_size=config.qwix_multipass_tile_size,
+          additional_qt_config={k: v for k, v in modes.items() if v},
+          op_names=("dot_general", "einsum"),
+      )
+
     case "":
+      if getattr(config, "weight_sparsity_n", None) and getattr(config, "weight_sparsity_m", None):
+        return _get_weight_only_sparsity_rules(config)
       return None
 
 
@@ -1278,17 +1899,23 @@ def get_qt_provider(config):
   match config.quantization:
     case "int4" | "int8" | "fp4" | "fp4_e2m1" | "fp8" | "fp8_e5m2" | "fp8_e4m3" | "fp8_full":
       return qwix.QtProvider(get_quantization_rule(config))
+    case "multipass":
+      return MultipassQtProvider(get_quantization_rule(config))
     case "fp8_gpu":
       return NvidaFp8Provider(get_quantization_rule(config))
     case "fp8_nanoo":
       return NANOOFp8Provider(get_quantization_rule(config))
+    case "":
+      if getattr(config, "weight_sparsity_n", None) and getattr(config, "weight_sparsity_m", None):
+        return WeightSparsityProvider(get_quantization_rule(config))
   return None
 
 
 def maybe_quantize_model(model, config):
   """Quantize the model if quantization is enabled."""
   # Batch split is not using Qwix's interception feature but manual plumbing
-  if config.quantization and config.use_qwix_quantization and not config.use_batch_split_schedule:
+  has_sparsity = bool(getattr(config, "weight_sparsity_n", None) and getattr(config, "weight_sparsity_m", None))
+  if (config.quantization or has_sparsity) and config.use_qwix_quantization and not config.use_batch_split_schedule:
     quantization_provider = get_qt_provider(config)
     if quantization_provider:
       input_shape = (config.micro_batch_size_to_train_on, config.max_target_length)
@@ -1322,7 +1949,12 @@ def maybe_quantize_model(model, config):
 # Quantized weight dtypes that tpu-inference's fused MoE kernel (gmm_v2) takes with
 # per-block scales and dequantizes in-kernel. Any other qtype keeps the expert weights
 # unquantized on the fused path.
-FUSED_MOE_KERNEL_WEIGHT_QTYPES = (jnp.dtype(jnp.float8_e4m3fn), jnp.dtype(jnp.int8))
+FUSED_MOE_KERNEL_WEIGHT_QTYPES = (
+    jnp.dtype(jnp.float8_e4m3fn),
+    jnp.dtype(jnp.int8),
+    jnp.dtype(jnp.float4_e2m1fn),
+    jnp.dtype(jnp.int4),
+)
 
 
 def get_fused_moe_rule() -> qwix.QuantizationRule | None:
@@ -1388,11 +2020,21 @@ def without_qwix_interception(fn: Callable) -> Callable:
 
 
 def _cast_reduced_from(arr, reduced_arr):
+  """Casts `arr` to be reduced along the same mesh axes as `reduced_arr`.
+
+  Inside shard_map this uses `pcast(..., to="reduced")`; outside it reshards to
+  `reduced_arr`'s sharding. Axes `arr` is already reduced along are skipped, as
+  `pcast` rejects a reduced -> reduced cast.
+  """
   aval = jax.typeof(reduced_arr)
   # In shard map
   if aval.sharding.mesh.axis_types[0] == jax.sharding.AxisType.Manual:
+    # With JAX's unreduced (HiJAX) lowering, `jnp.full_like(reduced_arr, ...)`
+    # already carries the reduced axes.
+    already_reduced = jax.typeof(arr).mat.reduced
     for axis in aval.mat.reduced:
-      arr = jax.lax.pcast(arr, axis, to="reduced")
+      if axis not in already_reduced:
+        arr = jax.lax.pcast(arr, axis, to="reduced")
     return arr
   # Outside shard map
   return jax.reshard(arr, aval.sharding)
@@ -1428,9 +2070,8 @@ def get_static_scale(qtype: jax.typing.DTypeLike, calibration_method: str) -> fl
   qmax = numerics.get_symmetric_bound(qtype)
   scale_val = args[1] / qmax
 
-  # Prevent scale from being 0
-  tiny_sqrt = jnp.finfo(jnp.float32).tiny ** 0.5
-  if scale_val < tiny_sqrt:
+  # Replace zero or subnormal scales with 1.0, like qwix's replace_subnormal_scale.
+  if scale_val < float(jnp.finfo(jnp.float32).tiny):
     scale_val = 1.0
 
   return scale_val
@@ -1467,6 +2108,58 @@ def manual_quantize(tensor: jax.Array, dtype: jax.typing.DTypeLike, calibration_
   scale_tensor_qpl = jnp.full(scale_shape, scale, dtype=tensor.dtype)
   # wrap in QArray
   return qpl.QArray(qvalue=q_tensor, scale=scale_tensor_qpl)
+
+
+def is_dynamic_qwag_calibration(calibration_method: str | None) -> bool:
+  """Whether `calibration_method` is dynamic (exactly absmax) QWAG weight calibration."""
+  return bool(calibration_method) and calibration_method.lower() == "absmax"
+
+
+def qwag_amax_reduce_axes(granularity: str, ndim: int) -> tuple[int, ...]:
+  """Axes of an [E, K, N] (flat: [E * K, N]) weight that the QWAG amax reduces for `granularity`."""
+  if granularity == "per_tensor":
+    return tuple(range(ndim))
+  if granularity == "per_channel":
+    return tuple(range(ndim - 1))
+  if granularity == "per_expert_channel":
+    if ndim != 3:
+      raise ValueError(f"per_expert_channel QWAG weight scales need a 3D [E, K, N] weight, got rank {ndim}.")
+    return (1,)
+  raise ValueError(f"Unknown moe_weight_quantization_granularity: {granularity!r}.")
+
+
+def qwag_amax_kept_axes(granularity: str, ndim: int) -> tuple[int, ...]:
+  """Axes of an [E, K, N] (flat: [E*K, N]) weight that the QWAG amax keeps for `granularity`."""
+  reduced = qwag_amax_reduce_axes(granularity, ndim)
+  return tuple(a for a in range(ndim) if a not in reduced)
+
+
+def qwag_weight_amax(
+    weights: Sequence[jax.Array], dtype: DType, granularity: str, layer_axis: int | None = None
+) -> tuple[jax.Array, ...]:
+  """Per-`granularity` amax of each weight (keepdims, no grad); `layer_axis` is a kept scan axis.
+
+  Taken before the cast to `dtype`: same result (rounding is monotonic), no cast copy.
+  """
+  amaxes = []
+  for w in weights:
+    axes = qwag_amax_reduce_axes(granularity, w.ndim if layer_axis is None else w.ndim - 1)
+    if layer_axis is not None:
+      axes = tuple(a + (a >= layer_axis) for a in axes)
+    amaxes.append(jax.lax.stop_gradient(jnp.max(jnp.abs(w), axis=axes, keepdims=True).astype(dtype)))
+  return tuple(amaxes)
+
+
+def quantize_with_amax(tensor: jax.Array, qtype: jax.typing.DTypeLike, amax: jax.Array) -> qpl.QArray:
+  """Symmetric quantization with a given broadcastable amax, matching qwix absmax calibration.
+
+  So quantizing each shard with its slice of the whole-weight amax and gathering equals quantizing after the gather.
+  """
+  amax = jnp.asarray(amax, tensor.dtype)
+  amax = jnp.reshape(amax, (1,) * (tensor.ndim - amax.ndim) + amax.shape)
+  # Reuse qwix's scale math and guard so this always matches qpl.quantize for the installed qwix.
+  scale, zero_point = qarray.compute_scale_zero_point({"absmax": amax}, qtype)
+  return qarray.quantize_with_scale_zero_point(tensor, qtype, scale, zero_point)
 
 
 class TransformerEngineQuantization(Quantization):
@@ -1587,7 +2280,7 @@ class TransformerEngineQuantization(Quantization):
         return super().generate_quantizer_set(  # pytype: disable=wrong-keyword-args
             postfix=postfix,
             variable_collection=OVERWRITE_WITH_GRADIENT,
-            quantization_checkpoint_name="quantization",
+            quantization_checkpoint_name="te_quantized_operands",
             fp8_recipe=fp8_recipe,
             n_groups=n_groups,  # pyrefly: ignore[bad-argument-type]
         )
@@ -1651,8 +2344,8 @@ class TransformerEngineQuantization(Quantization):
     # quant.einsum is only required for MoE or for inference with KVCache.
     raise ValueError("Einsum is not yet supported for TransformerEngine quantization.")
 
+  @staticmethod
   def get_moe_block_quantizer_set(
-      self,
       te_gmm_quantization_recipe_name: str,
       n_token_groups: int,
       n_expert_groups: int,
@@ -1694,15 +2387,15 @@ class TransformerEngineQuantization(Quantization):
         dgrad=token_quantizer_set.dgrad,
     )
 
+  @staticmethod
   def get_moe_block_quantizer_sets(
-      self,
       te_gmm_quantization_recipe_name: str,
       n_token_groups: int,
       n_expert_groups: int,
   ):
     """Create independent FC1 and FC2 quantizer sets for TE's MoE custom VJP."""
     return tuple(
-        self.get_moe_block_quantizer_set(
+        TransformerEngineQuantization.get_moe_block_quantizer_set(
             te_gmm_quantization_recipe_name,
             n_token_groups=n_token_groups,
             n_expert_groups=n_expert_groups,

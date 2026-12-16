@@ -26,6 +26,7 @@ from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
+from etils import epath
 import jax
 from jax.experimental import mesh_utils
 import jax.experimental.colocated_python
@@ -80,6 +81,54 @@ class MockDataloader:
     return MockIterator(self.mesh_size)
 
 
+class MockElasticIterator:
+  """Mock of grain's ElasticIterator: batch `i` is filled with `i`, and the state is the index of the next example."""
+
+  def __init__(self, global_batch_size):
+    self.global_batch_size = global_batch_size
+    self.global_next_index = 0
+
+  def __next__(self):
+    batch = np.full((self.global_batch_size, 1), self.global_next_index // self.global_batch_size, dtype=np.int32)
+    self.global_next_index += self.global_batch_size
+    return batch
+
+  def get_state(self) -> dict[str, int]:
+    return {"global_next_index": self.global_next_index}
+
+  def set_state(self, state: dict[str, int]):
+    self.global_next_index = state["global_next_index"]
+
+
+class MockElasticDataloader:
+  """Mock dataloader that yields a MockElasticIterator."""
+
+  def __init__(self, global_batch_size):
+    self.global_batch_size = global_batch_size
+
+  def __iter__(self) -> MockElasticIterator:
+    return MockElasticIterator(self.global_batch_size)
+
+
+class _FakeDevice:
+  """A device of a colocated host, for the data shard logic."""
+
+  def __init__(self, process_index):
+    self.process_index = process_index
+
+
+def _fake_mesh_array(mesh_processes, local_process, value=0):
+  """Returns a stand-in for an array on a CPU mesh of 4 devices per process, as one colocated process sees it."""
+  devices = []
+  for process in mesh_processes:
+    devices.extend(_FakeDevice(process) for _ in range(4))
+  sharding = mock.Mock(
+      device_set=set(devices),
+      addressable_devices={d for d in devices if d.process_index == local_process},
+  )
+  return mock.Mock(sharding=sharding, shape=(len(devices),), addressable_data=lambda unused_index: np.array(value))
+
+
 def _get_test_mesh_shapes_named():
   return [
       ("1_device", (1, 1)),
@@ -122,6 +171,14 @@ class MultihostDataloadingTest(parameterized.TestCase):
     sec_batch = next(self.multihost_gen)
     self.assertFalse(np.array_equal(first_batch, sec_batch, equal_nan=True))
 
+  def test_checkpoint_shard(self):
+    self.assertIsNone(self.multihost_gen.checkpoint_shard)
+    it = multihost_dataloading.MultiHostDataLoadIterator(iter([]), self.mesh, checkpoint_shard=(1, 2))
+    self.assertEqual(it.checkpoint_shard, (1, 2))
+    for bad in ((2, 2), (-1, 2)):
+      with self.subTest(checkpoint_shard=bad), self.assertRaisesRegex(ValueError, "0 <= index < count"):
+        multihost_dataloading.MultiHostDataLoadIterator(iter([]), self.mesh, checkpoint_shard=bad)
+
   @parameterized.named_parameters(*_get_test_mesh_shapes_named())
   def test_remote_iterator_wrapper_save_state(self, mesh_shape):
     if jax.default_backend() == "gpu":
@@ -158,13 +215,14 @@ class MultihostDataloadingTest(parameterized.TestCase):
       # Advance state once so the value is 1
       next(wrapper)
 
-      wrapper.save_state(step=5)
+      directory = pathlib.Path(tmpdir) / "5" / "iter"
+      directory.mkdir(parents=True)  # Orbax creates the directory before the hosts write into it.
+      wrapper.save_state(directory)
 
-      # Verify that a file was written in the tempdir containing {"state": 1}
+      # Verify that the only file written is in that directory and contains {"state": 1}
       json_files = list(pathlib.Path(tmpdir).glob("**/*.json"))
-      self.assertEqual(len(json_files), 1, f"Expected 1 JSON file, found: {json_files}")
-      written_content = json_files[0].read_text()
-      self.assertEqual(json.loads(written_content), {"state": 1})
+      self.assertEqual(json_files, [directory / "process_0-of-1.json"])
+      self.assertEqual(json.loads(json_files[0].read_text()), {"state": 1})
 
   @parameterized.named_parameters(*_get_test_mesh_shapes_named())
   def test_remote_iterator_wrapper_restore_state(self, mesh_shape):
@@ -206,11 +264,262 @@ class MultihostDataloadingTest(parameterized.TestCase):
           elastic=False,
       )
 
-      wrapper.restore_state(step=5)
+      wrapper.restore_state(state_dir)
       val = next(wrapper)
 
       # Next value should be 11 (state 10 + 1)
       self.assertEqual(val.addressable_data(0)[0], 11)
+
+  @parameterized.named_parameters(*_get_test_mesh_shapes_named())
+  def test_remote_iterator_wrapper_get_and_set_state(self, mesh_shape):
+    if jax.default_backend() == "gpu":
+      self.skipTest("Skipping colocated python tests on GPU")
+    mesh_size = mesh_shape[0] * mesh_shape[1]
+    if mesh_size > len(jax.devices()):
+      self.skipTest(f"Needs {mesh_size} devices for mesh shape {mesh_shape}, got {len(jax.devices())}.")
+    mesh = Mesh(mesh_utils.create_device_mesh(mesh_shape, jax.devices()[:mesh_size]), ("x", "y"))
+    wrapper = multihost_dataloading.RemoteIteratorWrapper(
+        get_ds_fn=lambda dataloading_host_index, dataloading_host_count: MockElasticDataloader(mesh_size),
+        preprocessing_fn=lambda dataset, shard_index, shard_count: dataset,
+        global_mesh=mesh,
+        global_shape=(mesh_size, 1),
+        elastic=True,
+    )
+
+    self.assertEqual(wrapper.get_state(), {"global_next_index": 0})
+    next(wrapper)
+    self.assertEqual(wrapper.get_state(), {"global_next_index": mesh_size})
+
+    wrapper.set_state({"global_next_index": 3 * mesh_size})
+    self.assertEqual(wrapper.get_state(), {"global_next_index": 3 * mesh_size})
+    np.testing.assert_array_equal(np.asarray(next(wrapper)), np.full((mesh_size, 1), 3, dtype=np.int32))
+
+    # Position above 2^31 - 1 survives round-trip even with jax_enable_x64=False.
+    large_index = (3 << 32) + 5 * mesh_size
+    wrapper.set_state({"global_next_index": large_index})
+    self.assertEqual(wrapper.get_state(), {"global_next_index": large_index})
+
+    wrapper.elastic = False
+    with self.assertRaisesRegex(ValueError, "elastic=True"):
+      wrapper.get_state()
+    with self.assertRaisesRegex(ValueError, "elastic=True"):
+      wrapper.set_state({"global_next_index": 0})
+
+  @parameterized.named_parameters(("elastic", True), ("not_elastic", False))
+  def test_remote_iterator_reads_its_shard_of_the_mesh(self, elastic):
+    """After a slice-down, the remaining hosts shard the data among themselves, not among all processes."""
+    get_ds_fn = mock.Mock(return_value="dataset")
+    preprocessing_fn = mock.Mock(return_value=MockElasticDataloader(4))
+    remote_iterator = multihost_dataloading.RemoteIterator(
+        get_ds_fn=get_ds_fn,
+        preprocessing_fn=preprocessing_fn,
+        global_shape=(32, 1),
+        checkpoint_path="",
+        elastic=elastic,
+    )
+
+    # Only the second slice (processes 8-15) is left; this is process 12.
+    remote_iterator.build(_fake_mesh_array(range(8, 16), local_process=12))
+
+    get_ds_fn.assert_called_once_with(dataloading_host_index=4, dataloading_host_count=8)
+    if elastic:
+      preprocessing_fn.assert_called_once_with(dataset="dataset", shard_index=4, shard_count=8)
+    else:
+      preprocessing_fn.assert_called_once_with(dataset="dataset")
+
+  def test_remote_iterator_build_rejects_an_array_this_host_does_not_address(self):
+    """The shard comes from the one host of the mesh whose devices this process addresses."""
+    get_ds_fn = mock.Mock()
+    remote_iterator = multihost_dataloading.RemoteIterator(
+        get_ds_fn=get_ds_fn,
+        preprocessing_fn=mock.Mock(),
+        global_shape=(32, 1),
+        checkpoint_path="",
+        elastic=True,
+    )
+
+    # An array on the mesh of the second slice (processes 8-15), as process 3 of the first slice would see it.
+    with self.assertRaisesRegex(ValueError, r"exactly one host of the mesh.*processes \[\]"):
+      remote_iterator.build(_fake_mesh_array(range(8, 16), local_process=3))
+    get_ds_fn.assert_not_called()
+
+  def test_remote_iterator_wrapper_passes_the_directory_and_waits_for_the_colocated_calls(self):
+    """Colocated calls run asynchronously: the state must be written before Orbax commits the checkpoint, and a
+    failed restore must raise."""
+    wrapper = multihost_dataloading.RemoteIteratorWrapper.__new__(multihost_dataloading.RemoteIteratorWrapper)
+    wrapper.cpu_mesh = Mesh(np.array(jax.devices()[:1]), ("x",))
+    wrapper.elastic = True
+    wrapper.local_iterator = mock.Mock()
+    directory = "gs://bucket/checkpoints/5/iter"
+
+    wrapper.save_state(directory)
+    wrapper.restore_state(directory)
+    wrapper.set_state({"global_next_index": 7})
+
+    for colocated_call in (wrapper.local_iterator.save_state, wrapper.local_iterator.restore_state):
+      (directory_array,) = colocated_call.call_args.args
+      self.assertEqual(multihost_dataloading._state_file(directory_array), epath.Path(directory) / "process_0-of-1.json")
+      colocated_call.return_value.block_until_ready.assert_called_once()
+    wrapper.local_iterator.set_state.return_value.block_until_ready.assert_called_once()
+
+  def test_remote_iterator_wrapper_exchanges_shard_counts_including_int64(self):
+    if jax.default_backend() == "gpu":
+      self.skipTest("Skipping colocated python tests on GPU")
+    mesh = Mesh(np.array(jax.devices()[:1]), ("x",))
+    large_count = (3 << 32) + 7
+    received = []
+
+    class _CountingLoader:
+
+      def count_local_shards(self, shard_index, shard_count):
+        if (shard_index, shard_count) != (0, 1):
+          raise ValueError(f"Unexpected shard: {(shard_index, shard_count)}")
+        return 2, 1, 99, [large_count, 13]
+
+      def set_shard_counts(self, counts):
+        received.append(counts)
+
+      def __call__(self, dataloading_host_index, dataloading_host_count):
+        del dataloading_host_index, dataloading_host_count
+        return MockElasticDataloader(1)
+
+    wrapper = multihost_dataloading.RemoteIteratorWrapper(
+        get_ds_fn=_CountingLoader(),
+        preprocessing_fn=lambda dataset, shard_index, shard_count: dataset,
+        global_mesh=mesh,
+        global_shape=(1, 1),
+        elastic=True,
+        count_shards=True,
+    )
+    self.addCleanup(wrapper.close)
+    self.assertEqual(received, [[large_count, 13]])
+
+  def test_int64_round_trip(self):
+    rows = np.array([[0, -1, (3 << 32) + 7]], dtype=np.int64)
+    packed = multihost_dataloading.pack_int64_rows(rows)
+    self.assertEqual(packed.dtype, np.int32)
+    self.assertEqual(packed.shape, (1, 3, 2))
+    np.testing.assert_array_equal(multihost_dataloading.unpack_int64_rows(packed), rows)
+
+  def test_combine_shard_count_rows_uses_host_label(self):
+    # 2 loading hosts counting 5 shards: host 0 has shards 0, 2, 4; host 1 has shards 1, 3.
+    rows = np.array([[5, 2, 12345, 0, 2, 10, 30, 50], [5, 2, 12345, 1, 2, 20, 40, -1]], dtype=np.int64)
+    counts, num_patterns = multihost_dataloading.combine_shard_count_rows(rows, host_label="loading hosts")
+    self.assertEqual(counts.tolist(), [10, 20, 30, 40, 50])
+    self.assertEqual(num_patterns, 2)
+
+    rows[1, 2] = 99999
+    with self.assertRaisesRegex(ValueError, "Loading hosts resolved inconsistent shard file lists"):
+      multihost_dataloading.combine_shard_count_rows(rows, host_label="loading hosts")
+
+  def test_exchange_shard_counts_combines_multi_host_slices_and_detects_mismatch(self):
+    wrapper = multihost_dataloading.RemoteIteratorWrapper.__new__(multihost_dataloading.RemoteIteratorWrapper)
+    wrapper.cpu_mesh = Mesh(np.array(jax.devices()[:1]), ("x",))
+    # A Pathways controller sees every device of the mesh as process 0.
+    wrapper.dummy_array = _fake_mesh_array([0, 0, 0], local_process=0)
+    wrapper.local_iterator = mock.Mock()
+
+    # 3 colocated hosts (4 CPU devices per host = 12 rows) counting 5 shards: [10, 20, 30, 40, 50].
+    host_rows = [
+        [5, 2, 12345, 0, 3, 10, 40],
+        [5, 2, 12345, 1, 3, 20, 50],
+        [5, 2, 12345, 2, 3, 30, -1],
+    ]
+    raw = np.repeat(np.array(host_rows, dtype=np.int64), 4, axis=0).view(np.int32).reshape((12, 7, 2))
+    wrapper.local_iterator.count_shards.return_value = raw
+    counts_array = wrapper._exchange_shard_counts()
+
+    received = []
+
+    class _HostLoader:
+
+      def set_shard_counts(self, counts):
+        received.append(counts)
+
+      def __call__(self, **_kwargs):
+        return MockElasticDataloader(4)
+
+    remote_it = multihost_dataloading.RemoteIterator(
+        get_ds_fn=_HostLoader(),
+        preprocessing_fn=lambda dataset, shard_index, shard_count: dataset,
+        global_shape=(12, 1),
+        checkpoint_path="",
+        elastic=True,
+    )
+    remote_it.build(_fake_mesh_array([8, 9, 10], local_process=9), counts_array)
+    self.assertEqual(received, [[10, 20, 30, 40, 50]])
+
+    missing_host = np.array(host_rows[:2], dtype=np.int64).view(np.int32).reshape((2, 7, 2))
+    wrapper.local_iterator.count_shards.return_value = missing_host
+    with self.assertRaisesRegex(ValueError, "Expected shard counts from 3 colocated hosts"):
+      wrapper._exchange_shard_counts()
+
+    mixed_counts = np.array([[5, 1, 12345, 0, 2, 10, 30], [5, 1, 12345, 1, 3, 20, 40]], dtype=np.int64)
+    wrapper.local_iterator.count_shards.return_value = mixed_counts.view(np.int32).reshape((2, 7, 2))
+    with self.assertRaisesRegex(ValueError, "different host counts"):
+      wrapper._exchange_shard_counts()
+
+    bad_rows = np.array([[5, 1, 12345, 0, 2, 10], [5, 1, 99999, 1, 2, 20]], dtype=np.int64)
+    wrapper.local_iterator.count_shards.return_value = bad_rows.view(np.int32).reshape((2, 6, 2))
+    with self.assertRaisesRegex(ValueError, "inconsistent shard file lists"):
+      wrapper._exchange_shard_counts()
+
+  def test_shard_counts_round_trip_with_pathways_controller(self):
+    """Hosts count their shards in `count_shards` and the controller combines them, though it sees one process."""
+    file_counts = [10, 20, 30, 40, 50]
+
+    class _HostLoader:
+
+      def __init__(self):
+        self.received = []
+
+      def count_local_shards(self, shard_index, shard_count):
+        return len(file_counts), 1, 12345, file_counts[shard_index::shard_count]
+
+      def set_shard_counts(self, counts):
+        self.received.append(counts)
+
+      def __call__(self, **_kwargs):
+        return MockElasticDataloader(4)
+
+    mesh_processes = [8, 9, 10]
+    loaders = [_HostLoader() for _ in mesh_processes]
+    remote_iterators = [
+        multihost_dataloading.RemoteIterator(
+            get_ds_fn=loader,
+            preprocessing_fn=lambda dataset, shard_index, shard_count: dataset,
+            global_shape=(12, 1),
+            checkpoint_path="",
+            elastic=True,
+        )
+        for loader in loaders
+    ]
+    # Each host puts its row on its 4 CPU devices; the controller reads the rows of all hosts as one array.
+    with (
+        mock.patch.object(jax, "device_put", lambda arrays, devices: arrays),
+        mock.patch.object(
+            jax, "make_array_from_single_device_arrays", lambda shape, sharding, arrays: np.concatenate(arrays)
+        ),
+    ):
+      raw = np.concatenate(
+          [
+              remote_it.count_shards(_fake_mesh_array(mesh_processes, local_process=process))
+              for remote_it, process in zip(remote_iterators, mesh_processes)
+          ]
+      )
+
+    wrapper = multihost_dataloading.RemoteIteratorWrapper.__new__(multihost_dataloading.RemoteIteratorWrapper)
+    wrapper.cpu_mesh = Mesh(np.array(jax.devices()[:1]), ("x",))
+    # A Pathways controller sees every device of the mesh as process 0.
+    wrapper.dummy_array = _fake_mesh_array([0, 0, 0], local_process=0)
+    wrapper.local_iterator = mock.Mock()
+    wrapper.local_iterator.count_shards.return_value = raw
+    counts_array = wrapper._exchange_shard_counts()
+
+    for remote_it, process in zip(remote_iterators, mesh_processes):
+      remote_it.build(_fake_mesh_array(mesh_processes, local_process=process), counts_array)
+    self.assertEqual([loader.received for loader in loaders], [[file_counts]] * len(mesh_processes))
+    self.assertEqual([(it.shard_index, it.shard_count) for it in remote_iterators], [(0, 3), (1, 3), (2, 3)])
 
   def test_singleton_object_store_cleanup_preserves_mtc_objects(self):
     """Verifies that RemoteIterator initialization preserves MTC objects in SINGLETON_OBJECT_STORE."""

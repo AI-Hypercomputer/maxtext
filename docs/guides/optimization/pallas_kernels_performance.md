@@ -102,7 +102,7 @@ For hard cases, inspect compiler dumps (e.g., LLO) to understand schedules, memo
 
 ### 3. Systematic tuning
 
-Performance is a function of interacting hyperparameters, chiefly block shapes (via [`BlockSpec`](https://docs.jax.dev/en/latest/_autosummary/jax.experimental.pallas.BlockSpec.html)). Build a small test script (a "harness") to systematically run the kernel with different block sizes. **Record the throughput and latency** for each run, and let data, not rules of thumb, pick the winners.
+Performance is a function of interacting hyperparameters, chiefly block shapes (via [`BlockSpec`](https://docs.jax.dev/en/latest/_autosummary/jax.pallas.BlockSpec.html)). Build a small test script (a "harness") to systematically run the kernel with different block sizes. **Record the throughput and latency** for each run, and let data, not rules of thumb, pick the winners.
 For a more automated approach, consider using libraries like [tune-jax](https://github.com/rdyro/tune-jax).
 
 ## ⚙️ Understanding TPU memory & compute
@@ -130,7 +130,7 @@ These are the common techniques used in MaxText's Pallas kernels.
 
 ## ✍️ Writing & integrating a kernel
 
-A Pallas kernel is a Python function that operates on Refs (references to array tiles). When this function is passed to [`pl.pallas_call`](https://docs.jax.dev/en/latest/_autosummary/jax.experimental.pallas.pallas_call.html), it will be compiled and scheduled by Pallas.
+A Pallas kernel is a Python function that operates on Refs (references to array tiles). When this function is passed to [`pl.pallas_call`](https://docs.jax.dev/en/latest/_autosummary/jax.pallas.pallas_call.html), it will be compiled and scheduled by Pallas.
 
 ### Example 1: Minimal elementwise add
 
