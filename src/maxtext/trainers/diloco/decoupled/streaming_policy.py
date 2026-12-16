@@ -26,14 +26,15 @@ Stdlib only (no JAX).
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import dataclasses
 
 from maxtext.trainers.diloco.decoupled.mailbox import Envelope, MailboxChannel
 from maxtext.trainers.diloco.decoupled.policy import CompletionMode, ContinuationBudget, LearnerPolicyBase
 from maxtext.trainers.diloco.decoupled.policy import PolicyConfig, QuorumDecision, QuorumWait, SyncerPolicyBase
 from maxtext.trainers.diloco.decoupled.policy import ToLearnerT
-from maxtext.trainers.diloco.decoupled.policy import ToSyncerT, WeightingMode
+from maxtext.trainers.diloco.decoupled.policy import ToSyncerT, WeightingMode, completed_steps
+from maxtext.trainers.diloco.decoupled.snapshot import ReplayItem
 from maxtext.trainers.diloco.decoupled.timestamps import CompositeTimestamp, INITIAL_STEP
 
 
@@ -109,6 +110,27 @@ class StreamingSyncerPolicy(SyncerPolicyBase[ToSyncerT, ToLearnerT]):
     super().__init__(cfg.num_learners, cfg.num_fragments, cfg.budget, channel)
     self._cfg = cfg
 
+  def restore(self, syncer_ts: CompositeTimestamp, replays: Mapping[int, Sequence[ReplayItem[ToSyncerT]]]) -> None:
+    """`SyncerPolicyBase.restore`, for a lockstep run: every outer step merges every learner's scheduled envelope.
+
+    So a learner's replay covers the outer steps right after S at their scheduled keys, and `_poll`, which takes each
+    learner's oldest unmerged envelope, merges every item in its quorum.
+
+    Raises:
+      ValueError: as `SyncerPolicyBase.restore`, or if an item is off the lockstep schedule.
+    """
+    first = completed_steps(syncer_ts.vector_ts.syncer_step)
+    for learner_id, items in replays.items():
+      for offset, item in enumerate(items):
+        step = first + offset
+        if (item.consumed_at_syncer_step, item.envelope.order_key) != (step, self._cfg.send_learner_step(step)):
+          raise ValueError(
+              f"Learner {learner_id}'s replay of key {item.envelope.order_key} at outer step"
+              f" {item.consumed_at_syncer_step} is off the lockstep schedule, which merges key"
+              f" {self._cfg.send_learner_step(step)} at outer step {step}."
+          )
+    super().restore(syncer_ts, replays)
+
   def _poll(self, syncer_ts: CompositeTimestamp, now: float) -> QuorumDecision[ToSyncerT] | QuorumWait:
     """Merges every learner's envelope of the scheduled step, once all of them have arrived."""
     expected_key = self._cfg.send_learner_step(syncer_ts.vector_ts.syncer_step + 1)
@@ -127,7 +149,8 @@ class StreamingSyncerPolicy(SyncerPolicyBase[ToSyncerT, ToLearnerT]):
       if learner_id in offline or not pending:
         return QuorumWait(deadline=None)
       chosen[learner_id] = pending[0]
-    return self._decide(syncer_ts, chosen, WeightingMode.UNIFORM, grace_wait_seconds=0.0)
+    # Read after the mailboxes, as `MinimumReadySyncerPolicy` does.
+    return self._decide(syncer_ts, chosen, WeightingMode.UNIFORM, 0.0, self.membership_epochs)
 
 
 class StreamingLearnerPolicy(LearnerPolicyBase[ToSyncerT, ToLearnerT]):

@@ -36,7 +36,10 @@ Learner checkpoint contract (the trainer and the restore path rely on it):
   * The checkpoint stores the learner's timestamp and `syncer_seen_learner_step` as of `s_ckpt`, not merged with later
     syncer updates; otherwise the restored learner ignores the re-broadcast syncer steps after `s_ckpt`. It also stores
     `last_sent_order_key`, the order key of the last envelope the learner sent before checkpointing
-    (`UNINITIALIZED_STEP` if none), which `replay_schedule` checks against the log.
+    (`UNINITIALIZED_STEP` if none), which `replay_schedule` checks against the log. `policy.LearnerCheckpointSchedule`
+    implements this rule. A learner catching up from the newest updates after evictions never holds the state as of a
+    step the catch-up skips: it saves such a step with its state before the catch-up, which the restore brings to
+    `s_ckpt` (`policy.restored_learner_state`).
   * Every peer recovery, after a crash or not (including a straggler's `needs_peer_recovery`), is reported as
     `mark_learner_failed` before the learner adopts the donor's state and `mark_learner_rejoined` after; the save rule
     is not applied across the recovery jump. The syncer runs `start_snapshot(s)` before processing any rejoin that
@@ -576,8 +579,8 @@ def replay_schedule(
   in its mailbox (never consumed) has `last_sent_order_key` above its last logged key, which is valid.
 
   The restore path must deliver each item's envelope to quorum `consumed_at_syncer_step`, which syncs `fragment_id`:
-  inject it with `channel.inject_replay_messages` into a fresh or reset `to_syncer[learner_id]` before that quorum
-  forms, and have the policy consume it there. Injecting every item up front lets a latest-wins policy skip earlier
+  pass every learner's schedule to `policy.SyncerPolicyBase.restore`, which injects the envelopes into a fresh channel
+  and has each quorum merge its items. Injecting every item up front without it lets a latest-wins policy skip earlier
   items, and lets any policy feed a fragment's data to a quorum that syncs another fragment. The envelopes own their
   payloads once injected, so build the log from payloads loaded at restore (`LoggedInflightUpdate.from_dict`), not
   from a live `CausalSnapshot` that would release them too.
