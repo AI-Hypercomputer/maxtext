@@ -33,6 +33,9 @@ from maxtext.utils import max_utils
 from maxtext.utils.sharding import create_sharding, get_logical_axis_rules, maybe_shard_with_logical, with_logical_constraint
 
 
+# Pad token of the tokenizer; image placeholder rows look it up in the per-layer embedding, as in Hugging Face.
+PAD_TOKEN_ID = 0
+
 # E2B repeats 4 sliding + 1 global (period 5); E4B repeats 5 sliding + 1 global
 # (period 6). E4B is also used as the default for unrecognized model names.
 GEMMA4_E2B_ATTENTION_PATTERN = (
@@ -453,7 +456,6 @@ class Gemma4SmallDecoderLayer(nnx.Module):
       previous_chunk=None,
       page_state=None,
       slot=None,
-      bidirectional_mask=None,
       kv_cache=None,
       attention_metadata=None,
       per_layer_input: jax.Array | None = None,
@@ -467,11 +469,6 @@ class Gemma4SmallDecoderLayer(nnx.Module):
     inputs = self._maybe_shard_with_logical(inputs, self.activation_axis_names)
     inputs = checkpoint_name(inputs, "decoder_layer_input")
 
-    # Bidirectional image-token mask is only meaningful in local-sliding
-    # layers (matches gemma4.py).
-    if self.attention_type != AttentionType.LOCAL_SLIDING:
-      bidirectional_mask = None
-
     residual = inputs
     h = self.pre_self_attention_norm(inputs, out_sharding=self.out_sharding)
     h = self._maybe_shard_with_logical(h, self.activation_axis_names)
@@ -483,7 +480,6 @@ class Gemma4SmallDecoderLayer(nnx.Module):
         decoder_segment_ids=decoder_segment_ids,
         deterministic=deterministic,
         model_mode=model_mode,
-        bidirectional_mask=bidirectional_mask,
         out_sharding=self.out_sharding,
         kv_cache=kv_cache,
         attention_metadata=attention_metadata,

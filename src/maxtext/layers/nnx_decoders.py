@@ -3084,7 +3084,6 @@ class NNXDecoder(nnx.Module):
             attention_metadata=attention_metadata,
             previous_chunk=previous_chunk,
             slot=slot,
-            shared_embedding=shared_embedding,
         )
       elif cfg.scan_layers and not self.is_kimi_linear:  # Kimi-K3 scans inside _apply_kimi_layers.
         if self.is_deepseek:
@@ -4211,33 +4210,23 @@ class NNXDecoder(nnx.Module):
       attention_metadata=None,
       previous_chunk=None,
       slot=None,
-      shared_embedding=None,
   ):
-    """Apply Gemma 4 small (E2B/E4B) decoder layers (pure-NNX)."""
+    """Apply Gemma 4 small (E2B/E4B) decoder layers (pure-NNX).
+
+    As in Hugging Face, image tokens attend causally, so the layers get no bidirectional mask.
+    """
     cfg = self.config
-    bidirectional_mask_value = multimodal_input.bidirectional_mask if multimodal_input is not None else None
-    if not cfg.use_bidirectional_image_attn:
-      bidirectional_mask_value = None
 
     per_layer_inputs = None
     if cfg.hidden_size_per_layer_input > 0 and cfg.vocab_size_per_layer_input > 0:
       ple_tokens = decoder_input_tokens
-      ple_context = y
 
       # As in Hugging Face, image placeholder rows look up the pad token in the per-layer embedding.
-      if cfg.ple_pad_substitute_image_rows and multimodal_input is not None:
-        tokens = decoder_input_tokens.astype(jnp.int32)
+      if multimodal_input is not None and multimodal_input.bidirectional_mask is not None:
         is_image_row = multimodal_input.bidirectional_mask
-        ple_tokens = jnp.where(is_image_row, cfg.ple_pad_token_id, tokens)
+        ple_tokens = jnp.where(is_image_row, gemma4_small.PAD_TOKEN_ID, decoder_input_tokens.astype(jnp.int32))
 
-        if cfg.ple_pad_mode == "both":
-          if shared_embedding is None:
-            raise ValueError("ple_pad_mode='both' requires shared_embedding.")
-
-          pad_embeddings = shared_embedding(jnp.full_like(tokens, cfg.ple_pad_token_id), model_mode=model_mode)
-          ple_context = jnp.where(is_image_row[..., None], pad_embeddings, y)
-
-      per_layer_inputs = self.per_layer_embedder(ple_tokens, ple_context)
+      per_layer_inputs = self.per_layer_embedder(ple_tokens, y)
 
     layer_types = gemma4_small.build_layer_types(cfg.num_decoder_layers, cfg.model_name)
     num_kv_shared = cfg.num_kv_shared_layers
@@ -4291,7 +4280,6 @@ class NNXDecoder(nnx.Module):
             model_mode=model_mode,
             previous_chunk=previous_chunk,
             slot=slot,
-            bidirectional_mask=bidirectional_mask_value,
             kv_cache=kv_cache,
             attention_metadata=attention_metadata,
             per_layer_input=ple_slice,
@@ -4307,7 +4295,6 @@ class NNXDecoder(nnx.Module):
             model_mode,
             previous_chunk=previous_chunk,
             slot=slot,
-            bidirectional_mask=bidirectional_mask_value,
             kv_cache=kv_cache,
             attention_metadata=attention_metadata,
             per_layer_input=ple_slice,

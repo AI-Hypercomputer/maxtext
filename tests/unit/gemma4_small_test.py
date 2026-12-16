@@ -258,7 +258,7 @@ class Gemma4SmallDecoderRematTest(unittest.TestCase):
         nnx.state(grad_remat),
     )
 
-  def test_image_rows_look_up_the_pad_token_in_the_per_layer_embedding(self):
+  def _decoder_and_embedding(self):
     cfg = self._build_jax_config()
     mesh = Mesh(np.array(jax.devices()), axis_names=("x",))
     rngs = nnx.Rngs(0)
@@ -266,21 +266,49 @@ class Gemma4SmallDecoderRematTest(unittest.TestCase):
     embed = embeddings.Embed(
         num_embeddings=cfg.vocab_size, num_features=cfg.emb_dim, dtype=cfg.dtype, config=cfg, mesh=mesh, rngs=rngs
     )
+    return decoder, embed
+
+  def _decode(self, decoder, embed, tokens, multimodal_input):
+    logits, *_ = decoder(
+        embed,
+        tokens,
+        decoder_positions=jnp.arange(tokens.shape[1])[None, :],
+        deterministic=True,
+        model_mode=common_types.MODEL_MODE_TRAIN,
+        multimodal_input=multimodal_input,
+    )
+    return logits
+
+  def test_image_rows_look_up_the_pad_token_in_the_per_layer_embedding(self):
+    decoder, embed = self._decoder_and_embedding()
     tokens = jnp.array([[5, 7, 7, 9]])
     image_rows = jnp.array([[False, True, True, False]])
 
     with mock.patch.object(decoder, "per_layer_embedder", wraps=decoder.per_layer_embedder) as per_layer_embedder:
-      decoder(
-          embed,
-          tokens,
-          decoder_positions=jnp.arange(4)[None, :],
-          deterministic=True,
-          model_mode=common_types.MODEL_MODE_TRAIN,
-          multimodal_input=common_types.MultimodalInput(bidirectional_mask=image_rows),
-      )
+      self._decode(decoder, embed, tokens, common_types.MultimodalInput(bidirectional_mask=image_rows))
 
-    pad = cfg.ple_pad_token_id
+    pad = gemma4_small.PAD_TOKEN_ID
     np.testing.assert_array_equal(per_layer_embedder.call_args.args[0], [[5, pad, pad, 9]])
+
+  def test_input_without_an_image_mask_keeps_its_tokens_in_the_per_layer_embedding(self):
+    decoder, embed = self._decoder_and_embedding()
+    tokens = jnp.array([[5, 7, 7, 9]])
+
+    with mock.patch.object(decoder, "per_layer_embedder", wraps=decoder.per_layer_embedder) as per_layer_embedder:
+      self._decode(decoder, embed, tokens, common_types.MultimodalInput())
+
+    np.testing.assert_array_equal(per_layer_embedder.call_args.args[0], tokens)
+
+  def test_image_rows_attend_causally(self):
+    decoder, embed = self._decoder_and_embedding()
+    multimodal_input = common_types.MultimodalInput(bidirectional_mask=jnp.array([[False, True, True, False]]))
+
+    logits = self._decode(decoder, embed, jnp.array([[5, 7, 7, 9]]), multimodal_input)
+    other_logits = self._decode(decoder, embed, jnp.array([[5, 7, 8, 9]]), multimodal_input)
+
+    # Only the second image row differs, so the rows before it keep their logits.
+    np.testing.assert_allclose(logits[:, :2], other_logits[:, :2], rtol=1e-6, atol=1e-6)
+    self.assertFalse(np.allclose(logits[:, 2:], other_logits[:, 2:], rtol=1e-6, atol=1e-6))
 
 
 class Gemma4LayerScalarTest(unittest.TestCase):
@@ -385,19 +413,6 @@ class Gemma4MmContractGateTest(unittest.TestCase):
     self.assertEqual(cfg.model_name, "gemma4-e2b")
     self.assertTrue(cfg.use_multimodal)
     self.assertTrue(cfg.use_clipped_linears_for_vit)
-    self.assertEqual(str(cfg.ple_pad_mode), "identity")
-
-  def test_unknown_ple_pad_mode_hard_fails(self):
-    with self.assertRaises(Exception):
-      _init_gate_config(["ple_pad_mode=bogus"])
-
-  def test_both_ple_pad_mode_is_valid_ablation_enum(self):
-    cfg = _init_gate_config(["ple_pad_mode=both"])
-    self.assertEqual(str(cfg.ple_pad_mode), "both")
-
-  def test_bidirectional_image_attn_hard_fails(self):
-    with self.assertRaises(Exception):
-      _init_gate_config(["use_bidirectional_image_attn=true"])
 
   def test_fused_qkv_hard_fails(self):
     with self.assertRaises(Exception):

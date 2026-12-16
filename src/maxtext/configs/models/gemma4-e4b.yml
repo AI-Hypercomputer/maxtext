@@ -60,8 +60,3 @@ num_attention_heads_for_vit: 12
 image_placeholder: "<|image|>"
 vision_output_length: 280
 num_position_embeddings_for_vit: 10240
-# Image handling in the decoder: causal image tokens, pad token in the per-layer embedding on image rows.
-use_bidirectional_image_attn: False
-ple_pad_substitute_image_rows: True
-ple_pad_mode: "identity"
-ple_pad_token_id: 0
