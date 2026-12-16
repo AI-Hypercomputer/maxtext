@@ -40,6 +40,9 @@ from maxtext.m3.models.ergo.modeling_ergo import finalize_moe_lb_loss
 from maxtext.m3.models.ergo.modeling_ergo import init_kv_cache
 from maxtext.m3.models.ergo.modeling_ergo import init_moe_lb_stats
 from maxtext.m3.models.ergo.modeling_ergo import rotate_half_interleaved
+from maxtext.m3.models.ergo.utils_ergo import calculate_ergo_tflops_per_device
+from maxtext.m3.models.ergo.utils_ergo import configure_ergo_engine
+from maxtext.m3.models.ergo.utils_ergo import ergo_engine_loss_fn
 
 __all__ = [
     "ErgoAttention",
@@ -61,9 +64,12 @@ __all__ = [
     "ErgoTopkRouter",
     "accumulate_moe_lb_stats",
     "apply_ergo_rotary_pos_emb",
+    "calculate_ergo_tflops_per_device",
     "compute_ergo_inv_freq",
     "compute_ergo_rope_tables",
+    "configure_ergo_engine",
     "create_ergo_model",
+    "ergo_engine_loss_fn",
     "finalize_moe_lb_loss",
     "init_kv_cache",
     "init_moe_lb_stats",
