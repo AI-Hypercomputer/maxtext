@@ -1683,19 +1683,25 @@ class Qwen3_8QSAAttentionTest(_SingleDeviceMeshTestCase):
     pos = np.tile(np.arange(s), (b, 1))
 
     pt_cos, pt_sin = pt_rope(torch.from_numpy(x), torch.from_numpy(pos))
-    mask = torch.tril(torch.ones((b, 1, s, s), dtype=torch.bool))
-    pt_float_mask = torch.where(mask, torch.zeros((), dtype=torch.float32), torch.finfo(torch.float32).min)
+    if hasattr(modeling_qwen4_exp, "create_compression_mask"):
+      pt_attn_mask = torch.arange(s + 1, dtype=torch.long).unsqueeze(0).expand(b, -1)
+    else:
+      mask = torch.tril(torch.ones((b, 1, s, s), dtype=torch.bool))
+      pt_attn_mask = torch.where(mask, torch.zeros((), dtype=torch.float32), torch.finfo(torch.float32).min)
 
-    pt_out, _ = pt_attn(torch.from_numpy(x), (pt_cos, pt_sin), attention_mask=pt_float_mask)
+    pt_out, _ = pt_attn(torch.from_numpy(x), (pt_cos, pt_sin), attention_mask=pt_attn_mask)
     jax_out, jax_blocks = jax_attn(jnp.array(x), position_ids=jnp.array(pos), return_selected_blocks=True)
 
-    pt_tok_mask = pt_attn.indexer(torch.from_numpy(x), (pt_cos, pt_sin), pt_float_mask, None)
+    pt_tok_mask = pt_attn.indexer(torch.from_numpy(x), (pt_cos, pt_sin), pt_attn_mask, None)
     pt_tok_mask_arr = pt_tok_mask.detach().cpu().numpy()
-    pt_tok_mask_np = pt_tok_mask_arr if pt_tok_mask_arr.dtype == np.bool_ else (pt_tok_mask_arr == 0.0)
     for q_idx in range(s):
       n_complete = (q_idx + 1) // 4
       if n_complete > 0:
-        hf_sel = {m for m in range(n_complete) if np.all(pt_tok_mask_np[0, 0, q_idx, m * 4 : (m + 1) * 4])}
+        if pt_tok_mask_arr.ndim == 3:
+          hf_sel = {int(t) // 4 for t in pt_tok_mask_arr[0, q_idx] if 0 <= int(t) < n_complete * 4}
+        else:
+          pt_tok_mask_np = pt_tok_mask_arr if pt_tok_mask_arr.dtype == np.bool_ else (pt_tok_mask_arr == 0.0)
+          hf_sel = {m for m in range(n_complete) if np.all(pt_tok_mask_np[0, 0, q_idx, m * 4 : (m + 1) * 4])}
         jax_sel = {int(idx) for idx in np.array(jax_blocks[0, q_idx]) if idx >= 0}
         self.assertEqual(hf_sel, jax_sel)
     np.testing.assert_allclose(np.array(jax_out), pt_out.detach().cpu().numpy(), rtol=1e-5, atol=1e-5)
@@ -1723,17 +1729,27 @@ class Qwen3_8QSAAttentionTest(_SingleDeviceMeshTestCase):
       pt_rope, pt_attn, _ = self._make_pt_and_jax(seed=1, token_budget=8)
       _copy_weights(pt_attn, jax_attn)
 
-      pt_cos, pt_sin = pt_rope(torch.from_numpy(x), torch.from_numpy(pos))
-      same = (seg_ids[:, :, None] == seg_ids[:, None, :]) & (seg_ids[:, :, None] != 0)
-      pt_valid = same & np.tril(np.ones((s, s), dtype=bool))[None, :, :]
-      pt_float_mask = torch.where(
-          torch.from_numpy(pt_valid[:, None, :, :]), torch.zeros((), dtype=torch.float32), torch.finfo(torch.float32).min
-      )
-
-      pt_out, _ = pt_attn(torch.from_numpy(x), (pt_cos, pt_sin), attention_mask=pt_float_mask)
-      pt_tok_mask = pt_attn.indexer(torch.from_numpy(x), (pt_cos, pt_sin), pt_float_mask, None)
-      pt_tok_mask_arr = pt_tok_mask.detach().cpu().numpy()
-      pt_tok_mask_np = pt_tok_mask_arr if pt_tok_mask_arr.dtype == np.bool_ else (pt_tok_mask_arr == 0.0)
+      if hasattr(modeling_qwen4_exp, "create_compression_mask"):
+        pt_x_packed = torch.from_numpy(x[:, :25])
+        pt_cos, pt_sin = pt_rope(pt_x_packed, torch.from_numpy(pos[:, :25]))
+        cu_seq_lens = torch.tensor([0, 8, 25], dtype=torch.int32)
+        pt_comp_mask = modeling_qwen4_exp.create_compression_mask(
+            pt_attn.config, pt_x_packed, attention_mask=None, group_size=4, cu_seq_lens_q=cu_seq_lens
+        )
+        pt_out, _ = pt_attn(pt_x_packed, (pt_cos, pt_sin), attention_mask=pt_comp_mask)
+        pt_tok_mask = pt_attn.indexer(pt_x_packed, (pt_cos, pt_sin), pt_comp_mask, None)
+        pt_tok_mask_np = pt_tok_mask.detach().cpu().numpy()
+      else:
+        pt_cos, pt_sin = pt_rope(torch.from_numpy(x), torch.from_numpy(pos))
+        same = (seg_ids[:, :, None] == seg_ids[:, None, :]) & (seg_ids[:, :, None] != 0)
+        pt_valid = same & np.tril(np.ones((s, s), dtype=bool))[None, :, :]
+        pt_float_mask = torch.where(
+            torch.from_numpy(pt_valid[:, None, :, :]), torch.zeros((), dtype=torch.float32), torch.finfo(torch.float32).min
+        )
+        pt_out, _ = pt_attn(torch.from_numpy(x), (pt_cos, pt_sin), attention_mask=pt_float_mask)
+        pt_tok_mask = pt_attn.indexer(torch.from_numpy(x), (pt_cos, pt_sin), pt_float_mask, None)
+        pt_tok_mask_arr = pt_tok_mask.detach().cpu().numpy()
+        pt_tok_mask_np = pt_tok_mask_arr if pt_tok_mask_arr.dtype == np.bool_ else (pt_tok_mask_arr == 0.0)
 
     jax_out, jax_blocks = jax_attn(
         jnp.array(x), position_ids=jnp.array(pos), segment_ids=jnp.array(seg_ids), return_selected_blocks=True
@@ -1757,7 +1773,10 @@ class Qwen3_8QSAAttentionTest(_SingleDeviceMeshTestCase):
     self.assertEqual(selected_jax_blocks, jax_active_blocks)
 
     if _HAS_QWEN4_EXP:
-      hf_active_blocks = {m for m in range(num_blocks) if np.all(pt_tok_mask_np[0, 0, 20, m * 4 : (m + 1) * 4])}
+      if pt_tok_mask_np.ndim == 3:
+        hf_active_blocks = {int(t) // 4 for t in pt_tok_mask_np[0, 20] if 8 <= int(t) < 20}
+      else:
+        hf_active_blocks = {m for m in range(num_blocks) if np.all(pt_tok_mask_np[0, 0, 20, m * 4 : (m + 1) * 4])}
       self.assertEqual(jax_active_blocks, hf_active_blocks)
       np.testing.assert_allclose(np.array(jax_out)[:, :25], pt_out[:, :25].detach().cpu().numpy(), rtol=1e-5, atol=1e-5)
 
@@ -3730,9 +3749,13 @@ class Qwen3_8BackboneTest(_SingleDeviceMeshTestCase):
         np.testing.assert_array_equal(np.array(aux[i]["router_indices"]), topk)
     for l_idx in (3, 7):
       mask, jax_b = hf_masks[l_idx].detach().cpu().numpy(), np.array(au[l_idx]["selected_block_indices"])
-      mask = mask if mask.dtype == bool else (mask == 0.0)
       for b, q in ((b, q) for b in range(2) for q in range(3, 8)):
-        hf_sel = {m for m in range((q + 1) // 4) if np.all(mask[b, 0, q, m * 4 : (m + 1) * 4])}
+        n_complete = (q + 1) // 4
+        if mask.ndim == 3:
+          hf_sel = {int(t) // 4 for t in mask[b, q] if 0 <= int(t) < n_complete * 4}
+        else:
+          bool_mask = mask if mask.dtype == bool else (mask == 0.0)
+          hf_sel = {m for m in range(n_complete) if np.all(bool_mask[b, 0, q, m * 4 : (m + 1) * 4])}
         self.assertEqual(hf_sel, {int(idx) for idx in jax_b[b, q] if idx >= 0})
 
   def test_kernel_path_flags_match_defaults_end_to_end(self):
@@ -3971,8 +3994,11 @@ class Qwen3_8MTPLossTest(_SingleDeviceMeshTestCase):
     cos, sin = modeling_qwen4_exp.Qwen4ExpTextRotaryEmbedding(hf_cfg)(
         pt_mtp_in, torch.arange(s).unsqueeze(0).expand(b, -1)
     )
-    mask = torch.tril(torch.ones((b, 1, s, s), dtype=torch.bool))
-    pt_mask = torch.where(mask, torch.zeros((), dtype=torch.float32), torch.finfo(torch.float32).min)
+    if hasattr(modeling_qwen4_exp, "create_compression_mask"):
+      pt_mask = torch.arange(s + 1, dtype=torch.long).unsqueeze(0).expand(b, -1)
+    else:
+      mask = torch.tril(torch.ones((b, 1, s, s), dtype=torch.bool))
+      pt_mask = torch.where(mask, torch.zeros((), dtype=torch.float32), torch.finfo(torch.float32).min)
     pt_out = pt_mixer(pt_layer(pt_mtp_in, position_embeddings=(cos, sin), attention_mask=pt_mask)).detach().cpu().numpy()
 
     jx_out = np.array(
