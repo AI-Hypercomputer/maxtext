@@ -33,6 +33,7 @@ Architecture Overview:
    a standard interface (call signature) that the Tunix `DistillationTrainer` expects.
 """
 
+import functools
 import inspect
 import itertools
 import json
@@ -43,6 +44,7 @@ from etils import epath
 from flax import nnx
 from flax.core.spmd import logical_axis_rules
 import jax
+from jax.interpreters import pxla
 import jax.numpy as jnp
 import numpy as np
 import optax
@@ -50,6 +52,7 @@ import re
 import os
 import pathwaysutils
 from orbax import checkpoint
+from orbax.checkpoint import v1 as ocp_v1
 
 # MaxText Imports
 from maxtext.configs import pyconfig
@@ -265,6 +268,10 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
     self.checkpoint_manager: distillation_utils.MaxTextCheckpointManager = None  # pyrefly: ignore[bad-assignment]
     # Mesh used to shard the optimizer state before jitting the train step (see `jit_train_and_eval_step`).
     self.maxtext_mesh: jax.sharding.Mesh | None = None
+    # Donate the model buffers to the jitted train step (`distill_donate_model`, see `jit_train_and_eval_step`).
+    self.donate_model = getattr(student_config, "distill_donate_model", False) is True
+    # Skip `optax.global_norm(grads)` in the train step (`distill_skip_grad_norm`).
+    self.skip_grad_norm = getattr(student_config, "distill_skip_grad_norm", False) is True
     # Optional KL soft stop (`distill_kl_early_stop_enable`): stops training by bounding `train_iterator`.
     self.kl_soft_stop: distillation_utils.KLSoftStopMonitor | None = None
     self.kl_soft_stop_output_dir: str | None = None
@@ -378,17 +385,49 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
       max_logging.log(f"_shard_optimizer: resharded {len(resharded)} multi-host arrays on device, e.g. {resharded[:4]}")
 
   def jit_train_and_eval_step(self, skip_jit: bool = False, cache_nnx_graph: bool = False):
-    """Shards the optimizer state onto `maxtext_mesh`, then defers to Tunix.
+    """Returns (train_step, eval_step), jitted once with sharded optimizer state.
 
     Tunix shards the optimizer state on `pxla.thread_resources.env.physical_mesh`,
     which is empty under `jax.set_mesh(...)` (how MaxText activates its mesh), so
-    the optimizer state would otherwise stay unsharded. Sharding it here first
-    makes the Tunix call a no-op re-shard; jitting and buffer donation are
-    unchanged.
+    the optimizer state is sharded onto `maxtext_mesh` here first.
+
+    When `distill_donate_model=True`, the model buffers are donated to the
+    train step together with the optimizer and gradient-accumulator buffers so
+    updated student parameters reuse their HBM buffers. With
+    `distill_donate_model=False` (the default) this defers to Tunix unchanged.
     """
-    if not skip_jit and self._jitted_train_step_fn is None and self.maxtext_mesh is not None:
-      self._shard_optimizer(self.maxtext_mesh)
-    return super().jit_train_and_eval_step(skip_jit=skip_jit, cache_nnx_graph=cache_nnx_graph)
+    if not getattr(self, "donate_model", False):
+      if (
+          not skip_jit
+          and self._jitted_train_step_fn is None  # pylint: disable=access-member-before-definition
+          and self.maxtext_mesh is not None
+      ):
+        self._shard_optimizer(self.maxtext_mesh)
+      return super().jit_train_and_eval_step(skip_jit=skip_jit, cache_nnx_graph=cache_nnx_graph)
+
+    train_step = self.create_train_step_fn()
+    eval_step = self.create_eval_step_fn()
+    if skip_jit:
+      return train_step, eval_step
+    if self._jitted_train_step_fn is None:  # pylint: disable=access-member-before-definition
+      mesh = self.maxtext_mesh or pxla.thread_resources.env.physical_mesh
+      if mesh is not None and not mesh.empty:
+        self._shard_optimizer(mesh)
+      donate = ("model", "optimizer", "grad_accumulator")
+      max_logging.log(f"jit_train_and_eval_step: donate_argnames={donate}")
+      self._jitted_train_step_fn = nnx.jit(train_step, donate_argnames=donate)
+      self._jitted_eval_step_fn = nnx.jit(eval_step)
+
+      def maybe_cache_and_partial(f, *args):
+        if cache_nnx_graph:
+          return functools.partial(nnx.cached_partial(f, *args))
+        return functools.partial(f, *args)
+
+      self._jitted_train_step_fn = maybe_cache_and_partial(
+          self._jitted_train_step_fn, self.model, self.optimizer, self.grad_accumulator
+      )
+      self._jitted_eval_step_fn = maybe_cache_and_partial(self._jitted_eval_step_fn, self.model)
+    return self._jitted_train_step_fn, self._jitted_eval_step_fn
 
   def _train_step(
       self,
@@ -465,7 +504,12 @@ class MaxTextDistillationTrainer(peft_trainer.PeftTrainer):
 
     # Compute the gradient norm before the optimizer update so `grads` need not stay live after it.
     tunix_expects_grad_norm = getattr(self, "_tunix_expects_grad_norm", True)
-    grad_norm = optax.global_norm(grads) if tunix_expects_grad_norm else None
+    if not tunix_expects_grad_norm:
+      grad_norm = None
+    elif getattr(self, "skip_grad_norm", False):
+      grad_norm = jnp.zeros((), dtype=jnp.float32)
+    else:
+      grad_norm = optax.global_norm(grads)
 
     optimizer.update(student, grads)
 
@@ -1360,12 +1404,35 @@ def build_training_components(
   # Prepare optimizer
   optimizer = get_distillation_optimizer(student_config, student_config.steps, model=student_model)
 
-  checkpointing_options = checkpoint.CheckpointManagerOptions(
-      save_interval_steps=student_config.checkpoint_period,
-      max_to_keep=student_config.max_num_checkpoints_to_keep,
-      enable_async_checkpointing=student_config.async_checkpointing,
-      create=True,
+  raw_ckpt_steps = getattr(student_config, "distill_checkpoint_steps", None)
+  ckpt_steps = (
+      sorted({int(s) for s in raw_ckpt_steps}) if isinstance(raw_ckpt_steps, (list, tuple, set, frozenset)) else []
   )
+  if ckpt_steps:
+    max_to_keep = student_config.max_num_checkpoints_to_keep
+    if isinstance(max_to_keep, int) and 0 <= max_to_keep < len(ckpt_steps):
+      max_logging.warning(
+          f"max_num_checkpoints_to_keep ({max_to_keep}) is smaller than len(distill_checkpoint_steps) "
+          f"({len(ckpt_steps)}); earlier step-selected checkpoints will be evicted."
+      )
+    preservation_policy = (
+        ocp_v1.training.preservation_policies.PreserveAll()
+        if max_to_keep is None
+        else ocp_v1.training.preservation_policies.LatestN(n=max_to_keep)
+    )
+    checkpointing_options = checkpoint.CheckpointManagerOptions(
+        save_decision_policy=ocp_v1.training.save_decision_policies.SpecificStepsPolicy(ckpt_steps),
+        preservation_policy=preservation_policy,
+        enable_async_checkpointing=student_config.async_checkpointing,
+        create=True,
+    )
+  else:
+    checkpointing_options = checkpoint.CheckpointManagerOptions(
+        save_interval_steps=student_config.checkpoint_period,
+        max_to_keep=student_config.max_num_checkpoints_to_keep,
+        enable_async_checkpointing=student_config.async_checkpointing,
+        create=True,
+    )
 
   profiler_options = None
   if student_config.profiler == "xplane":
@@ -1641,7 +1708,7 @@ def _train_distill_impl(
 
   # 9. Final Save (Conditional)
   if student_config.save_checkpoint_on_completion:
-    should_save = student_config.steps % student_config.checkpoint_period
+    should_save = _should_save_final_checkpoint(student_config, trainer.train_steps)
 
     if should_save:
       max_logging.log(f"Saving final checkpoint to {student_config.checkpoint_dir}...")
@@ -1702,14 +1769,31 @@ def _save_run_manifest(argv: Sequence[str], config: pyconfig.HyperParameters) ->
     max_logging.log(f"Warning: could not save run manifest: {e}")
 
 
+def _should_save_final_checkpoint(student_config, train_steps: int) -> bool:
+  """Returns whether the final step still needs a forced checkpoint on completion."""
+  ckpt_steps = getattr(student_config, "distill_checkpoint_steps", None)
+  if isinstance(ckpt_steps, (list, tuple, set, frozenset)) and ckpt_steps:
+    return train_steps not in set(ckpt_steps)
+  return bool(student_config.steps % student_config.checkpoint_period)
+
+
 # CLI flags forwarded to the teacher config: the teacher consumes batches from the student-driven input
-# pipeline, so the batch shape must match (validated in `main`).
+# pipeline and shares runtime/infra/checkpointing settings, so these flags must agree across both configs.
 _TEACHER_SHARED_CLI_KEYS = frozenset(
     {
         "per_device_batch_size",
         "max_target_length",
         "max_prefill_predict_length",
         "gradient_accumulation_steps",
+        "skip_jax_distributed_system",
+        "jax_cache_dir",
+        "base_output_directory",
+        "checkpoint_storage_concurrent_gb",
+        "checkpoint_storage_use_ocdbt",
+        "enable_goodput_recording",
+        "monitor_goodput",
+        "enable_checkpoint_cloud_logger",
+        "log_config",
     }
 )
 
@@ -1769,6 +1853,9 @@ def main(argv: Sequence[str]) -> None:
   teacher_overrides["distill_offload_unshared_teacher_params"] = False
   teacher_overrides["distill_save_trainable_params_only"] = False
   teacher_overrides["distill_skip_optimizer_checkpoint"] = False
+  teacher_overrides["distill_checkpoint_steps"] = []
+  teacher_overrides["distill_donate_model"] = False
+  teacher_overrides["distill_skip_grad_norm"] = False
   teacher_overrides["distill_offline_grpo_advantages_path"] = ""
 
   # Ensure load_parameters_path is set in overrides

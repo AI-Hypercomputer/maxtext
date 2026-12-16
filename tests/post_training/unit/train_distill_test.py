@@ -2161,6 +2161,9 @@ class TrainDistillTest(unittest.TestCase):
             "distill_offload_unshared_teacher_params": False,
             "distill_save_trainable_params_only": False,
             "distill_skip_optimizer_checkpoint": False,
+            "distill_checkpoint_steps": [],
+            "distill_donate_model": False,
+            "distill_skip_grad_norm": False,
             "distill_offline_grpo_advantages_path": "",
         },
     )
@@ -2222,6 +2225,9 @@ class TrainDistillTest(unittest.TestCase):
             "distill_offload_unshared_teacher_params": False,
             "distill_save_trainable_params_only": False,
             "distill_skip_optimizer_checkpoint": False,
+            "distill_checkpoint_steps": [],
+            "distill_donate_model": False,
+            "distill_skip_grad_norm": False,
             "distill_offline_grpo_advantages_path": "",
         },
     )
@@ -2252,6 +2258,9 @@ class TrainDistillTest(unittest.TestCase):
             "distill_offload_unshared_teacher_params": False,
             "distill_save_trainable_params_only": False,
             "distill_skip_optimizer_checkpoint": False,
+            "distill_checkpoint_steps": [],
+            "distill_donate_model": False,
+            "distill_skip_grad_norm": False,
             "distill_offline_grpo_advantages_path": "",
         },
     )
@@ -2302,6 +2311,9 @@ class TrainDistillTest(unittest.TestCase):
             "distill_offload_unshared_teacher_params": False,
             "distill_save_trainable_params_only": False,
             "distill_skip_optimizer_checkpoint": False,
+            "distill_checkpoint_steps": [],
+            "distill_donate_model": False,
+            "distill_skip_grad_norm": False,
             "distill_offline_grpo_advantages_path": "",
         },
     )
@@ -4033,6 +4045,336 @@ class DistillationConfigValidationTest(parameterized.TestCase):
       self.assertTrue(student_cfg.distill_offload_unshared_teacher_params)
     with self.subTest(name="teacher_disabled"):
       self.assertFalse(teacher_cfg.distill_offload_unshared_teacher_params)
+
+  def test_distill_checkpoint_steps_rejects_negative_steps(self):
+    with self.assertRaisesRegex(ValueError, "distill_checkpoint_steps"):
+      self._init("distill_checkpoint_steps=[1,-5]")
+
+  def test_rl_config_rejects_negative_distill_checkpoint_steps(self):
+    with self.assertRaisesRegex(ValueError, "distill_checkpoint_steps"):
+      config_types.RLConfig(
+          run_name="test",
+          model_name="qwen3-4b",
+          distill_checkpoint_steps=[1, -5],
+      )
+
+  def test_distill_checkpoint_steps_builds_specific_steps_policy(self):
+    student_cfg = self._init("distill_checkpoint_steps=[150,50,150,500]", "max_num_checkpoints_to_keep=5")
+    teacher_cfg = self._init()
+    with (
+        mock.patch.object(train_distill.tokenizer, "build_tokenizer", return_value=mock.Mock(pad_id=0)),
+        mock.patch.object(train_distill, "get_distillation_optimizer", return_value=mock.Mock()),
+    ):
+      _, _, train_cfg = train_distill.build_training_components(student_cfg, teacher_cfg, is_offline=True)
+    save_policy = train_cfg.checkpointing_options.save_decision_policy
+    preserve_policy = train_cfg.checkpointing_options.preservation_policy
+    with self.subTest(name="config_list"):
+      self.assertEqual(student_cfg.distill_checkpoint_steps, [150, 50, 150, 500])
+    with self.subTest(name="specific_steps_policy_type_and_steps"):
+      self.assertIsInstance(save_policy, train_distill.ocp_v1.training.save_decision_policies.SpecificStepsPolicy)
+      self.assertEqual(list(save_policy.steps), [50, 150, 500])
+    with self.subTest(name="explicit_max_to_keep_policy"):
+      self.assertIsInstance(preserve_policy, train_distill.ocp_v1.training.preservation_policies.LatestN)
+      self.assertEqual(preserve_policy.n, 5)
+
+  def test_distill_checkpoint_steps_default_max_to_keep_preserves_all(self):
+    """Leaving max_num_checkpoints_to_keep=None preserves all step-selected checkpoints (>3)."""
+    student_cfg = self._init("distill_checkpoint_steps=[10,20,30,40,50]")
+    teacher_cfg = self._init()
+    with (
+        mock.patch.object(train_distill.tokenizer, "build_tokenizer", return_value=mock.Mock(pad_id=0)),
+        mock.patch.object(train_distill, "get_distillation_optimizer", return_value=mock.Mock()),
+    ):
+      _, _, train_cfg = train_distill.build_training_components(student_cfg, teacher_cfg, is_offline=True)
+    save_policy = train_cfg.checkpointing_options.save_decision_policy
+    with self.subTest(name="specific_steps"):
+      self.assertIsInstance(save_policy, train_distill.ocp_v1.training.save_decision_policies.SpecificStepsPolicy)
+      self.assertEqual(list(save_policy.steps), [10, 20, 30, 40, 50])
+    with self.subTest(name="preserve_all_policy"):
+      self.assertIsInstance(
+          train_cfg.checkpointing_options.preservation_policy,
+          train_distill.ocp_v1.training.preservation_policies.PreserveAll,
+      )
+    with self.subTest(name="max_to_keep_unset"):
+      self.assertIsNone(train_cfg.checkpointing_options.max_to_keep)
+
+  @parameterized.named_parameters(
+      ("smaller_positive", 2),
+      ("zero", 0),
+  )
+  def test_distill_checkpoint_steps_warns_when_max_to_keep_too_small(self, max_to_keep):
+    student_cfg = self._init("distill_checkpoint_steps=[50,100,150]", f"max_num_checkpoints_to_keep={max_to_keep}")
+    teacher_cfg = self._init()
+    with (
+        mock.patch.object(train_distill.tokenizer, "build_tokenizer", return_value=mock.Mock(pad_id=0)),
+        mock.patch.object(train_distill, "get_distillation_optimizer", return_value=mock.Mock()),
+        mock.patch.object(train_distill.max_logging, "warning") as mock_warn,
+    ):
+      train_distill.build_training_components(student_cfg, teacher_cfg, is_offline=True)
+    mock_warn.assert_called_once()
+
+  def test_distill_donate_model_defaults_to_false(self):
+    cfg = self._init()
+    self.assertFalse(cfg.distill_donate_model)
+
+  def test_should_save_final_checkpoint_skips_step_already_in_checkpoint_steps(self):
+    cfg = SimpleNamespace(distill_checkpoint_steps=[50, 100], steps=100, checkpoint_period=30)
+    self.assertFalse(train_distill._should_save_final_checkpoint(cfg, train_steps=100))  # pylint: disable=protected-access
+
+  def test_should_save_final_checkpoint_saves_step_not_in_checkpoint_steps(self):
+    cfg = SimpleNamespace(distill_checkpoint_steps=[50, 100], steps=100, checkpoint_period=100)
+    self.assertTrue(train_distill._should_save_final_checkpoint(cfg, train_steps=75))  # pylint: disable=protected-access
+
+  def test_should_save_final_checkpoint_uses_period_when_checkpoint_steps_empty(self):
+    cfg = SimpleNamespace(distill_checkpoint_steps=[], steps=100, checkpoint_period=30)
+    self.assertTrue(train_distill._should_save_final_checkpoint(cfg, train_steps=100))  # pylint: disable=protected-access
+
+  def test_teacher_argv_forwards_runtime_infra_and_checkpointing_flags(self):
+    argv = [
+        "train_distill.py",
+        "config.yml",
+        "skip_jax_distributed_system=True",
+        "jax_cache_dir=/tmp/cache",
+        "base_output_directory=gs://out",
+        "checkpoint_storage_concurrent_gb=32",
+        "checkpoint_storage_use_ocdbt=True",
+        "enable_goodput_recording=False",
+        "monitor_goodput=False",
+        "enable_checkpoint_cloud_logger=False",
+        "log_config=False",
+        "weight_sparsity_n=2",
+        "distill_donate_model=True",
+    ]
+    forwarded = train_distill._teacher_argv(argv)  # pylint: disable=protected-access
+    self.assertEqual(
+        forwarded,
+        [
+            "train_distill.py",
+            "config.yml",
+            "skip_jax_distributed_system=True",
+            "jax_cache_dir=/tmp/cache",
+            "base_output_directory=gs://out",
+            "checkpoint_storage_concurrent_gb=32",
+            "checkpoint_storage_use_ocdbt=True",
+            "enable_goodput_recording=False",
+            "monitor_goodput=False",
+            "enable_checkpoint_cloud_logger=False",
+            "log_config=False",
+        ],
+    )
+
+  @mock.patch.object(train_distill, "train_distill")
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  def test_main_resets_student_only_distill_flags_on_teacher(self, unused_mock_pathways, mock_train):
+    """YAML distill_checkpoint_steps/donate_model/skip_grad_norm stay on student and reset on teacher."""
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yml", delete=False) as tmp:
+      tmp.write(
+          f"base_config: {get_test_config_path()}\n"
+          "skip_jax_distributed_system: true\n"
+          "distill_checkpoint_steps: [10, 20]\n"
+          "distill_donate_model: true\n"
+          "distill_skip_grad_norm: true\n"
+          "teacher_overrides:\n"
+          "  load_parameters_path: gs://teacher\n"
+      )
+      yml_path = tmp.name
+    try:
+      train_distill.main(["train_distill.py", yml_path])
+    finally:
+      os.unlink(yml_path)
+    student_cfg, teacher_cfg, _, _ = mock_train.call_args.args
+    with self.subTest(name="student_enabled"):
+      self.assertEqual(student_cfg.distill_checkpoint_steps, [10, 20])
+      self.assertTrue(student_cfg.distill_donate_model)
+      self.assertTrue(student_cfg.distill_skip_grad_norm)
+    with self.subTest(name="teacher_reset"):
+      self.assertEqual(teacher_cfg.distill_checkpoint_steps, [])
+      self.assertFalse(teacher_cfg.distill_donate_model)
+      self.assertFalse(teacher_cfg.distill_skip_grad_norm)
+
+  def _make_mock_jit_trainer(self, donate_model: bool):
+    """Constructs a minimal trainer stub for testing `jit_train_and_eval_step`."""
+    # pylint: disable=no-value-for-parameter,protected-access
+    trainer = train_distill.MaxTextDistillationTrainer.__new__(train_distill.MaxTextDistillationTrainer)
+    trainer.donate_model = donate_model
+    trainer.maxtext_mesh = None
+    trainer._jitted_train_step_fn = None
+    trainer._jitted_eval_step_fn = None
+    trainer.model = mock.Mock()
+    trainer.optimizer = mock.Mock()
+    trainer.grad_accumulator = mock.Mock()
+    trainer.create_train_step_fn = mock.Mock(return_value=lambda *a, **kw: None)
+    trainer.create_eval_step_fn = mock.Mock(return_value=lambda *a, **kw: None)
+    return trainer
+
+  def test_jit_train_and_eval_step_donates_model_when_enabled(self):
+    trainer = self._make_mock_jit_trainer(donate_model=True)
+    with mock.patch.object(nnx, "jit", side_effect=lambda fn, **kw: fn) as mock_jit:
+      trainer.jit_train_and_eval_step(skip_jit=False, cache_nnx_graph=False)
+    self.assertEqual(mock_jit.call_args_list[0].kwargs["donate_argnames"], ("model", "optimizer", "grad_accumulator"))
+
+  def test_jit_train_and_eval_step_defers_to_super_when_donate_disabled(self):
+    trainer = self._make_mock_jit_trainer(donate_model=False)
+    with mock.patch.object(
+        train_distill.peft_trainer.PeftTrainer, "jit_train_and_eval_step", return_value=("t", "e")
+    ) as mock_super:
+      res = trainer.jit_train_and_eval_step(skip_jit=False, cache_nnx_graph=False)
+    with self.subTest(name="delegated"):
+      mock_super.assert_called_once_with(skip_jit=False, cache_nnx_graph=False)
+    with self.subTest(name="return_value"):
+      self.assertEqual(res, ("t", "e"))
+
+  def test_jit_train_step_with_donate_model_runs_two_real_steps(self):
+    """Unmocked 2-step nnx.jit(..., donate_argnames=('model', 'optimizer', 'grad_accumulator')) updates student."""
+    # pylint: disable=no-value-for-parameter,protected-access
+    teacher = nnx.Linear(2, 2, rngs=nnx.Rngs(1))
+    student = nnx.Linear(2, 2, rngs=nnx.Rngs(0))
+    init_student_kernel = np.array(student.kernel.get_value(), copy=True)
+    init_teacher_kernel = np.array(teacher.kernel.get_value(), copy=True)
+    bundle = train_distill.ModelBundle(teacher_model=teacher, student_model=student)
+    opt = nnx.Optimizer(student, optax.sgd(0.1), wrt=nnx.Param)
+    trainer = train_distill.MaxTextDistillationTrainer.__new__(train_distill.MaxTextDistillationTrainer)
+    trainer.donate_model = True
+    trainer.skip_grad_norm = False
+    trainer.wrt_filter = nnx.Param
+    trainer._tunix_expects_grad_norm = True
+    trainer.maxtext_mesh = None
+    trainer._jitted_train_step_fn = None
+    trainer._jitted_eval_step_fn = None
+    trainer.model = bundle
+    trainer.optimizer = opt
+    trainer.grad_accumulator = None
+    trainer.gen_model_input_fn = lambda x: x
+    trainer.strategy = mock.Mock()
+    trainer.strategy.student_forward_fn = lambda model, input_tokens, **kw: model(input_tokens)
+    trainer.strategy.teacher_forward_fn = lambda model, input_tokens, **kw: model(input_tokens)
+    trainer.strategy.create_labels = lambda targets, **kw: targets
+    trainer.strategy.compute_loss = lambda s_out, t_out, labels, **kw: (jnp.sum((s_out - t_out) ** 2), {})
+    trainer.create_train_step_fn = lambda: trainer._train_step
+    trainer.create_eval_step_fn = lambda: lambda model, batch: (jnp.array(0.0), {})
+    batch = {
+        "input_tokens": jnp.ones((1, 2), dtype=jnp.float32),
+        "positions": None,
+        "targets": jnp.ones((1, 2), dtype=jnp.float32),
+    }
+    jitted_train, _ = trainer.jit_train_and_eval_step(skip_jit=False, cache_nnx_graph=False)
+    loss_1, _, _ = jitted_train(batch)
+    loss_2, _, _ = jitted_train(batch)
+    with self.subTest(name="loss_decreased"):
+      self.assertLess(float(loss_2), float(loss_1))
+    with self.subTest(name="student_updated"):
+      self.assertFalse(np.allclose(np.asarray(student.kernel.get_value()), init_student_kernel))
+    with self.subTest(name="teacher_unchanged"):
+      np.testing.assert_array_equal(np.asarray(teacher.kernel.get_value()), init_teacher_kernel)
+
+  def test_jit_train_step_with_donate_model_cached_graph_shared_params_and_eval(self):
+    """Unmocked 2-step donate_model with `cache_nnx_graph=True`, shared frozen params, and interleaved eval."""
+    # pylint: disable=no-value-for-parameter,protected-access
+
+    class _TwoLayer(nnx.Module):
+
+      def __init__(self, seed):
+        self.frozen = nnx.Linear(2, 2, rngs=nnx.Rngs(seed))
+        self.trainable = nnx.Linear(2, 2, rngs=nnx.Rngs(seed + 1))
+
+      def __call__(self, x):
+        return self.trainable(self.frozen(x))
+
+    teacher = _TwoLayer(0)
+    student = _TwoLayer(0)
+    student.trainable.kernel.set_value(student.trainable.kernel.get_value() + 1.0)
+    shared_count = lti_utils.share_frozen_params(student, teacher, lambda path: path[0] == "frozen")
+    init_frozen = np.array(teacher.frozen.kernel.get_value(), copy=True)
+    init_student_trainable = np.array(student.trainable.kernel.get_value(), copy=True)
+    init_teacher_trainable = np.array(teacher.trainable.kernel.get_value(), copy=True)
+
+    def _trainable_filter(path, val):
+      return isinstance(val, nnx.Param) and path[0] == "trainable"
+
+    bundle = train_distill.ModelBundle(teacher_model=teacher, student_model=student)
+    opt = nnx.Optimizer(student, optax.sgd(0.1), wrt=_trainable_filter)
+    trainer = train_distill.MaxTextDistillationTrainer.__new__(train_distill.MaxTextDistillationTrainer)
+    trainer.donate_model = True
+    trainer.skip_grad_norm = False
+    trainer.wrt_filter = _trainable_filter
+    trainer._tunix_expects_grad_norm = True
+    trainer.maxtext_mesh = None
+    trainer._jitted_train_step_fn = None
+    trainer._jitted_eval_step_fn = None
+    trainer.model = bundle
+    trainer.optimizer = opt
+    trainer.grad_accumulator = None
+    trainer.gen_model_input_fn = lambda x: x
+    trainer.strategy = mock.Mock()
+    trainer.strategy.student_forward_fn = lambda model, input_tokens, **kw: model(input_tokens)
+    trainer.strategy.teacher_forward_fn = lambda model, input_tokens, **kw: model(input_tokens)
+    trainer.strategy.create_labels = lambda targets, **kw: targets
+    trainer.strategy.compute_loss = lambda s_out, t_out, labels, **kw: (jnp.sum((s_out - t_out) ** 2), {})
+    trainer.strategy.compute_eval_loss = lambda s_out, labels: (jnp.sum((s_out - labels) ** 2), {})
+    trainer.create_train_step_fn = lambda: trainer._train_step
+    trainer.create_eval_step_fn = lambda: trainer._eval_step
+    input_tokens = jnp.ones((1, 2), dtype=jnp.float32)
+    batch = {
+        "input_tokens": input_tokens,
+        "positions": None,
+        "targets": jnp.asarray(teacher(input_tokens)),
+    }
+    jitted_train, jitted_eval = trainer.jit_train_and_eval_step(skip_jit=False, cache_nnx_graph=True)
+    loss_1, _, _ = jitted_train(batch)
+    eval_1, _ = jitted_eval(batch)
+    loss_2, _, _ = jitted_train(batch)
+    eval_2, _ = jitted_eval(batch)
+    with self.subTest(name="shared_frozen_params"):
+      self.assertGreater(shared_count, 0)
+      self.assertIs(student.frozen.kernel, teacher.frozen.kernel)
+    with self.subTest(name="losses_decrease_across_interleaved_eval"):
+      self.assertLess(float(loss_2), float(loss_1))
+      self.assertLess(float(eval_2), float(eval_1))
+    with self.subTest(name="trainable_updated_and_frozen_preserved"):
+      self.assertFalse(np.allclose(np.asarray(student.trainable.kernel.get_value()), init_student_trainable))
+      np.testing.assert_array_equal(np.asarray(teacher.trainable.kernel.get_value()), init_teacher_trainable)
+      np.testing.assert_array_equal(np.asarray(teacher.frozen.kernel.get_value()), init_frozen)
+
+  def _make_train_step_fixture(self, skip_grad_norm: bool):
+    """Builds a minimal offline `_train_step` fixture for testing `distill_skip_grad_norm`."""
+    # pylint: disable=no-value-for-parameter,protected-access
+    student = nnx.Linear(2, 2, rngs=nnx.Rngs(0))
+    bundle = train_distill.ModelBundle(teacher_model=None, student_model=student)
+    opt = nnx.Optimizer(student, optax.sgd(0.1), wrt=nnx.Param)
+    trainer = train_distill.MaxTextDistillationTrainer.__new__(train_distill.MaxTextDistillationTrainer)
+    trainer.wrt_filter = nnx.Param
+    trainer._tunix_expects_grad_norm = True
+    trainer.skip_grad_norm = skip_grad_norm
+    trainer.gen_model_input_fn = lambda x: x
+    trainer.strategy = mock.Mock()
+    trainer.strategy.student_forward_fn = lambda model, input_tokens, **kw: model(input_tokens)
+    trainer.strategy.create_labels = lambda targets, **kw: targets
+    trainer.strategy.compute_loss = lambda s_out, t_out, labels, **kw: (jnp.sum(s_out**2), {})
+    batch = {
+        "input_tokens": jnp.ones((1, 2), dtype=jnp.float32),
+        "positions": None,
+        "targets": jnp.ones((1, 2), dtype=jnp.float32),
+        "teacher_output": jnp.zeros((1, 2), dtype=jnp.float32),
+    }
+    return trainer, bundle, opt, batch
+
+  def test_train_step_skip_grad_norm_true_returns_zero(self):
+    trainer, bundle, opt, batch = self._make_train_step_fixture(skip_grad_norm=True)
+    with mock.patch.object(optax, "global_norm", wraps=optax.global_norm) as mock_gn:
+      _, _, grad_norm = trainer._train_step(bundle, opt, None, batch)  # pylint: disable=protected-access
+    with self.subTest(name="global_norm_not_called"):
+      mock_gn.assert_not_called()
+    with self.subTest(name="grad_norm_zero"):
+      self.assertEqual(float(grad_norm), 0.0)
+
+  def test_train_step_skip_grad_norm_false_computes_norm(self):
+    trainer, bundle, opt, batch = self._make_train_step_fixture(skip_grad_norm=False)
+    with mock.patch.object(optax, "global_norm", wraps=optax.global_norm) as mock_gn:
+      _, _, grad_norm = trainer._train_step(bundle, opt, None, batch)  # pylint: disable=protected-access
+    with self.subTest(name="global_norm_called"):
+      mock_gn.assert_called_once()
+    with self.subTest(name="grad_norm_positive"):
+      self.assertGreater(float(grad_norm), 0.0)
 
   def test_train_distill_forwards_grpo_shaping_config_to_strategy(self):
     """Verifies build_training_components plumbs GRPO shaping fields into CombinedDistillationStrategy."""

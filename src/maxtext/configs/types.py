@@ -4633,6 +4633,27 @@ class Distillation(BaseModel):
           "are moved to pinned host memory and staged to device per layer during the teacher forward pass."
       ),
   )
+  distill_donate_model: bool = Field(
+      False,
+      description=(
+          "If True, the jitted distillation train step donates the model buffers alongside optimizer and "
+          "gradient-accumulator buffers so updated student parameters reuse their HBM buffers."
+      ),
+  )
+  distill_skip_grad_norm: bool = Field(
+      False,
+      description=(
+          "If True, skip computing `optax.global_norm(grads)` in the distillation train step (reporting 0.0) "
+          "to avoid keeping full gradients live across the norm reduction."
+      ),
+  )
+  distill_checkpoint_steps: list[int] = Field(
+      default_factory=list,
+      description=(
+          "Optional explicit list of non-negative training steps at which to save distillation checkpoints "
+          "(via Orbax SpecificStepsPolicy); empty falls back to checkpoint_period."
+      ),
+  )
   distill_lm_head_chunks: PositiveInt = Field(
       8,
       description=(
@@ -4808,6 +4829,8 @@ class Distillation(BaseModel):
       raise ValueError("distill_save_trainable_params_only requires student_params_to_update.")
     if self.distill_offload_unshared_teacher_params and self.offline_data_dir:
       raise ValueError("distill_offload_unshared_teacher_params requires online distillation (offline_data_dir unset).")
+    if any(step < 0 for step in self.distill_checkpoint_steps):
+      raise ValueError(f"distill_checkpoint_steps entries must be non-negative, got {self.distill_checkpoint_steps}.")
     return self
 
 

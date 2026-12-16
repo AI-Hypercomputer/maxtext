@@ -1381,6 +1381,10 @@ class MaxTextCheckpointManager(tunix_checkpoint_manager.CheckpointManager):
     if self._checkpointer is None:
       return False
 
+    ckpt_steps = getattr(self.student_config, "distill_checkpoint_steps", None)
+    if not force and isinstance(ckpt_steps, (list, tuple, set, frozenset)) and ckpt_steps and step not in ckpt_steps:
+      return False
+
     # Standard Tunix Logic for Model/Optimizer.
     # Accept either a ModelBundle (common path) or a plain nnx module.
     target_model = getattr(model, "student_model", model)
