@@ -1513,8 +1513,13 @@ diloco_outer_merge_embeddings_arithmetic: true
 # `steps`; `steps` still sets the inner learning rate schedule's horizon, past which the final learning rate holds. A
 # learner that exhausts a finite dataset ends the whole run before the budget. With diloco_min_ready_learners below
 # num_diloco_replicas, training starts once that many learners are set up: a learner that finishes setting up later
-# joins late, catching up with the outer state, and runs its own learning rate schedule from step 0.
+# joins late, catching up with the outer state, and runs its own learning rate schedule from step 0. "replay" (same
+# requirements as "minimum_ready", no checkpointing) has the threaded learners and syncer replay the quorums, merge
+# weights, learner failures and rejoins of a decoupled.simulator tape, whatever the timing.
 diloco_policy: "streaming"
+# Local path of the tape (decoupled.simulator.save_tape_jsonl) "replay" replays; only for "replay". Its header must
+# match num_diloco_replicas, num_diloco_fragments, the steps between syncs and num_communication_overlapping_steps.
+diloco_replay_tape_path: ""
 # Minimum quorum of "minimum_ready", at most num_diloco_replicas (K); 0 waits for every online learner. Must be 0 or
 # K with "streaming".
 diloco_min_ready_learners: 0
@@ -1538,7 +1543,7 @@ diloco_completion_mode: "steps"
 diloco_target_tokens: 0
 # How a threaded DiLoCo learner hands its parameters to the outer syncer: "push" (after each sync step, the fragment
 # the lockstep schedule merges) or "pull" (a host copy of its whole parameters, from which the syncer pulls the
-# fragment it merges; required by "minimum_ready"). "pull" requires enable_threaded_diloco.
+# fragment it merges; required by "minimum_ready" and "replay"). "pull" requires enable_threaded_diloco.
 diloco_endpoint_mode: "push"
 # DCN bandwidth throttling parameters (used for simulating slow networks).
 # If dcn_bandwidth_limit is empty, no throttling is applied. **Per-VM** throughput limit. Example: 10gbit.

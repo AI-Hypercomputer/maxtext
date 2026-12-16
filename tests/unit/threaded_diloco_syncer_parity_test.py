@@ -130,8 +130,8 @@ def _train(name):
     real_train(loop, prefetch_future)
     final[loop.learner.learner_idx] = _host_leaves(loop._params())  # pylint: disable=protected-access
 
-  def init(syncer, config, syncer_links, *args):
-    real_init(syncer, config, syncer_links, *args)
+  def init(syncer, config, policy, syncer_links, *args):
+    real_init(syncer, config, policy, syncer_links, *args)
     links.extend(syncer_links)
 
   def apply(transfer, params, fragment_idx, fragment):

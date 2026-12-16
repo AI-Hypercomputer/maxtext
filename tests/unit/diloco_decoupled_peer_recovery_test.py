@@ -478,5 +478,65 @@ class PeerRecoveryHandshakeTest(parameterized.TestCase):
       coordinator.recover(self.policy, self.target, lambda: self.syncer_ts, timeout=-1.0, raise_if_aborted=lambda: None)
 
 
+class ScheduledHandOverTest(parameterized.TestCase):
+  """A recovery scheduled in advance: the donor stages its state as it passes the scheduled step boundary."""
+
+  def setUp(self):
+    """Donor 0 holds a one-device state; learner 2 recovers onto two other devices."""
+    super().setUp()
+    _skip_unless_devices()
+    d = jax.devices()
+    self.channel = InterThreadChannel(3)
+    self.host_mesh = Mesh(np.asarray(d[:1]), ("fsdp",))  # Donor 0's device, also its host on a CPU backend.
+    self.state = {"w": jax.device_put(jnp.arange(4.0), NamedSharding(self.host_mesh, P("fsdp")))}
+    self.target = {"w": NamedSharding(Mesh(np.asarray(d[2:4]), ("fsdp",)), P("fsdp"))}
+    self.donor_ts = _learner_ts(3, 0, syncer_step=4)
+    self.pool = self.enter_context(concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="recovering"))
+    self.addCleanup(self.channel.abort, None)  # Runs first: stops a recovery still waiting if the test fails.
+
+  def _take(self, coordinator, key, **kwargs):
+    kwargs = {"timeout": 60.0, **kwargs}
+    return self.pool.submit(
+        coordinator.take_hand_over, key, 2, self.target, raise_if_aborted=self.channel.raise_if_aborted, **kwargs
+    )
+
+  @parameterized.named_parameters(("handed_over_first", True), ("taken_first", False))
+  def test_learner_copies_the_state_handed_over_for_its_recovery(self, hand_over_first):
+    coordinator = PeerRecoveryCoordinator(3, use_pathways=False)
+    copies = []
+    self.enter_context(_spy_on_copy(copies))
+    expected = np.asarray(self.state["w"])
+    if not hand_over_first:
+      future = self._take(coordinator, "recovery")
+      time.sleep(0.05)
+      self.assertFalse(future.done())  # It waits for the donor.
+    coordinator.hand_over("recovery", 0, self.donor_ts, 7, self.state, self.host_mesh)
+    # The donor moves on at once: its next step donates the buffers the host copy was dispatched from.
+    jax.jit(lambda state: jax.tree.map(lambda x: x + 1.0, state), donate_argnums=0)(self.state)
+    if hand_over_first:
+      future = self._take(coordinator, "recovery")
+    snapshot = future.result(timeout=60)
+    self.assertEqual((snapshot.donor_id, snapshot.donor_ts, snapshot.step), (0, self.donor_ts, 7))
+    np.testing.assert_array_equal(np.asarray(snapshot.train_state["w"]), expected)
+    self.assertEqual(snapshot.train_state["w"].sharding, self.target["w"])
+    self.assertLen(copies, 1)  # Copied on the recovering learner's thread, then released.
+    self.assertTrue(copies[0][0].startswith("recovering"), copies[0][0])
+    self.assertTrue(_all_deleted(copies[0][1]))
+
+  def test_hand_overs_are_per_recovery(self):
+    coordinator = PeerRecoveryCoordinator(3, use_pathways=False)
+    coordinator.hand_over("another recovery", 0, self.donor_ts, 7, self.state, self.host_mesh)
+    with self.assertRaisesRegex(RecoveryTimeoutError, "No state was handed over to learner 2"):
+      self._take(coordinator, "recovery", timeout=0.05).result(timeout=60)
+    with self.assertRaisesRegex(ValueError, "already handed over for another recovery"):
+      coordinator.hand_over("another recovery", 0, self.donor_ts, 7, self.state, self.host_mesh)
+
+  def test_abort_ends_the_wait(self):
+    future = self._take(PeerRecoveryCoordinator(3, use_pathways=False), "recovery")
+    self.channel.abort(RuntimeError("elsewhere"))
+    with self.assertRaisesRegex(MailboxAborted, "elsewhere"):
+      future.result(timeout=60)
+
+
 if __name__ == "__main__":
   absltest.main()

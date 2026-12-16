@@ -5020,24 +5020,33 @@ class DilocoParams(BaseModel):
       raise ValueError("diloco_completion_mode='iso_tokens' requires diloco_target_tokens > 0.")
     if self.diloco_endpoint_mode == "pull" and not self.enable_threaded_diloco:
       raise ValueError("diloco_endpoint_mode='pull' requires enable_threaded_diloco=True (SPMD DiLoCo has no syncer).")
-    if self.diloco_policy == "minimum_ready":
+    if self.diloco_policy in ("minimum_ready", "replay"):
+      policy = f"diloco_policy='{self.diloco_policy}'"
       if not self.enable_threaded_diloco:
         # Only the threaded trainer coordinates its learners through a policy; SPMD DiLoCo runs in lockstep.
-        raise ValueError("diloco_policy='minimum_ready' requires enable_threaded_diloco=True.")
+        raise ValueError(f"{policy} requires enable_threaded_diloco=True.")
       if self.diloco_endpoint_mode != "pull":
         # A quorum merges whichever send of a learner is its latest when it fires, so the learner cannot know which
         # fragment its send will be merged for.
         raise ValueError(
-            "diloco_policy='minimum_ready' requires diloco_endpoint_mode='pull' (learners cannot know which fragment"
-            f" a send is merged for), got '{self.diloco_endpoint_mode}'."
+            f"{policy} requires diloco_endpoint_mode='pull' (learners cannot know which fragment a send is merged"
+            f" for), got '{self.diloco_endpoint_mode}'."
         )
       if self.communication_overlapping_alpha != 0.0:
         # A learner that fell more than a sync cycle behind catches up from the newest P updates alone, which is
         # exact only when every update overwrites its fragment.
         raise ValueError(
-            "diloco_policy='minimum_ready' requires communication_overlapping_alpha=0 (learners overwrite fragments),"
+            f"{policy} requires communication_overlapping_alpha=0 (learners overwrite fragments),"
             f" got {self.communication_overlapping_alpha}."
         )
+    if self.diloco_policy == "replay" and not self.diloco_replay_tape_path:
+      raise ValueError("diloco_policy='replay' requires diloco_replay_tape_path (a decoupled.simulator tape).")
+    if self.diloco_replay_tape_path and self.diloco_policy != "replay":
+      raise ValueError(
+          f"diloco_replay_tape_path is only read by diloco_policy='replay', got diloco_policy='{self.diloco_policy}'."
+      )
+    if self.diloco_replay_tape_path and not os.path.isfile(self.diloco_replay_tape_path):
+      raise ValueError(f"diloco_replay_tape_path='{self.diloco_replay_tape_path}' is not a file.")
     if self.diloco_policy == "streaming":
       # The lockstep policy merges every learner with equal weights for config.steps steps; reject keys it would ignore.
       if self.diloco_weighting_mode != "uniform":
@@ -5079,7 +5088,7 @@ class DilocoParams(BaseModel):
           " the layer fragments carry; RDA then runs over the scanned layer parameters only."
       ),
   )
-  diloco_policy: Literal["streaming", "minimum_ready"] = Field(
+  diloco_policy: Literal["streaming", "minimum_ready", "replay"] = Field(
       "streaming",
       description=(
           "Decoupled DiLoCo coordination policy. 'streaming': lockstep streaming DiLoCo, every outer step waits for"
@@ -5091,6 +5100,17 @@ class DilocoParams(BaseModel):
           " a finite dataset ends the whole run before the budget. With diloco_min_ready_learners below"
           " num_diloco_replicas, training starts once that many learners are set up: a learner that finishes setting up"
           " later joins late, catching up with the outer state, and runs its own learning rate schedule from step 0."
+          " 'replay': the threaded learners and syncer replay the quorums, merge weights, learner failures and rejoins"
+          " a decoupled.simulator tape recorded (diloco_replay_tape_path), whatever the timing; same requirements as"
+          " 'minimum_ready', and no coordinated checkpoints."
+      ),
+  )
+  diloco_replay_tape_path: str = Field(
+      "",
+      description=(
+          "Local path of the JSONL tape (decoupled.simulator.save_tape_jsonl) that diloco_policy='replay' replays; set"
+          " for that policy only. Its header must match num_diloco_replicas, num_diloco_fragments, the steps between"
+          " syncs and num_communication_overlapping_steps."
       ),
   )
   diloco_min_ready_learners: NonNegativeInt = Field(
@@ -5163,7 +5183,7 @@ class DilocoParams(BaseModel):
           "How a threaded DiLoCo learner hands its parameters to the outer syncer. 'push': after each sync step it"
           " sends the fragment the lockstep schedule merges. 'pull': it stages a copy of its whole parameters in host"
           " memory and the syncer pulls the fragment it merges, which a learner that cannot know that fragment needs;"
-          " diloco_policy='minimum_ready' requires it. 'pull' requires enable_threaded_diloco."
+          " diloco_policy='minimum_ready' and 'replay' require it. 'pull' requires enable_threaded_diloco."
       ),
   )
   dcn_bandwidth_limit: str = Field(
@@ -11991,6 +12011,9 @@ class MaxTextConfig(
       if self.enable_checkpointing:
         # Coordinated checkpoints (trainers/diloco/decoupled/coordinated_checkpointing.py), taken every
         # checkpoint_period outer steps with the Orbax v1 Checkpointer.
+        if self.diloco_policy == "replay":
+          # A restart would replay from the tape's start: a snapshot does not record where the learners are in it.
+          raise ValueError("diloco_policy='replay' cannot checkpoint; set enable_checkpointing=False.")
         if self.checkpoint_period < 1:
           raise ValueError(f"enable_threaded_diloco=True needs checkpoint_period >= 1, got {self.checkpoint_period}.")
         if self.enable_emergency_checkpoint or self.enable_multi_tier_checkpointing:

@@ -241,7 +241,7 @@ class QuorumSyncerTest(parameterized.TestCase):
     writer = _RecordingSummaryWriter()
     self.enter_context(mock.patch.object(threaded_diloco.max_utils, "initialize_summary_writer", lambda *a: writer))
     run_outputs = threaded_diloco.RunOutputs(config, 3)
-    telemetry = threaded_diloco.OuterTelemetry(run_outputs, 2, channel)
+    telemetry = threaded_diloco.OuterTelemetry(run_outputs, 2, channel, replay=False)
     syncer = _colocated_syncer(config, meshes, channel, threaded_diloco.TransferLayoutCheck(), telemetry)
     _watchdog(self, channel)
     decisions, real_select = [], MinimumReadySyncerPolicy.select_next_quorum
@@ -587,9 +587,9 @@ class _QuorumRun:
       self.staged_steps.append(local_step)
       return real_stage(store, local_step, params, metrics)
 
-    def write_outer_step(outputs, telemetry):
+    def write_outer_step(outputs, telemetry, learner_merged_tokens=None):
       self.telemetry.append(telemetry)  # Only the telemetry thread writes.
-      return real_write_outer_step(outputs, telemetry)
+      return real_write_outer_step(outputs, telemetry, learner_merged_tokens)
 
     def weighted_step(outer, trace, learner_fragments, weights, **kwargs):
       placeholders = [fragment is outer for fragment in learner_fragments]

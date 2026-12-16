@@ -14,6 +14,9 @@
 
 """Unit tests for the Decoupled DiLoCo policy config keys and the policy factories that read them."""
 
+import os
+import shutil
+import tempfile
 import typing
 
 from absl.testing import absltest
@@ -166,6 +169,59 @@ class PolicyConfigTest(parameterized.TestCase):
   def test_rejects_invalid_policy_configs(self, overrides, message):
     with self.assertRaisesRegex(ValueError, message):
       self._config(**{**_POLICY_DILOCO_ARGS, **overrides})
+
+
+class ReplayConfigTest(parameterized.TestCase):
+  """`diloco_policy="replay"` and its tape path; the tape itself is checked against the run by `select_policy`."""
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    cls.tape_dir = tempfile.mkdtemp()
+    cls.tape_path = os.path.join(cls.tape_dir, "tape.jsonl")
+    with open(cls.tape_path, "w", encoding="utf-8") as f:
+      f.write("{}\n")
+
+  @classmethod
+  def tearDownClass(cls):
+    shutil.rmtree(cls.tape_dir, ignore_errors=True)
+    super().tearDownClass()
+
+  def _config(self, **overrides):
+    replay = {
+        **_POLICY_DILOCO_ARGS,
+        "diloco_policy": "replay",
+        "diloco_endpoint_mode": "pull",
+        "diloco_replay_tape_path": self.tape_path,
+    }
+    return pyconfig.initialize(
+        [None, get_test_config_path()], skip_jax_distributed_system=True, **{**replay, **overrides}
+    )
+
+  def test_replay_reads_its_tape_path(self):
+    config = self._config()
+    self.assertEqual((config.diloco_policy, config.diloco_replay_tape_path), ("replay", self.tape_path))
+
+  def test_tape_path_defaults_to_empty(self):
+    config = pyconfig.initialize([None, get_test_config_path()], skip_jax_distributed_system=True)
+    self.assertEqual(config.diloco_replay_tape_path, "")
+
+  @parameterized.named_parameters(
+      (
+          "without_threaded_diloco",
+          {"enable_threaded_diloco": False, "diloco_endpoint_mode": "push"},
+          "'replay' requires enable_threaded_diloco",
+      ),
+      ("pushing", {"diloco_endpoint_mode": "push"}, "'replay' requires diloco_endpoint_mode='pull'"),
+      ("with_alpha", {"communication_overlapping_alpha": 0.5}, "'replay' requires communication_overlapping_alpha=0"),
+      ("without_tape", {"diloco_replay_tape_path": ""}, "'replay' requires diloco_replay_tape_path"),
+      ("missing_tape", {"diloco_replay_tape_path": "/nonexistent/tape.jsonl"}, "is not a file"),
+      ("tape_without_replay", {"diloco_policy": "minimum_ready"}, "only read by diloco_policy='replay'"),
+      ("checkpointing", {"enable_checkpointing": True}, "'replay' cannot checkpoint"),
+  )
+  def test_rejects_invalid_replay_configs(self, overrides, message):
+    with self.assertRaisesRegex(ValueError, message):
+      self._config(**overrides)
 
 
 if __name__ == "__main__":

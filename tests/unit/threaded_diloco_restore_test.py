@@ -411,9 +411,9 @@ class _Run:
     """Trains with `argv` (by default the test argv) plus `extra`; returns self."""
     real_learner_init = threaded_diloco.Learner.__init__
 
-    def learner_init(learner, learner_idx, config, link, channel, recorder, train_step, eval_step, init_lock, *args):
-      self._init_lock = init_lock
-      real_learner_init(learner, learner_idx, config, link, channel, recorder, train_step, eval_step, init_lock, *args)
+    def learner_init(learner, *args):
+      real_learner_init(learner, *args)
+      self._init_lock = learner.init_lock
 
     with contextlib.ExitStack() as stack:
       stack.enter_context(mock.patch.object(threaded_diloco.Learner, "__init__", learner_init))
@@ -784,6 +784,7 @@ class RecoveredLearnerSaveTest(parameterized.TestCase):
         timeout_seconds=5.0,
         learner_idx=learner,
         coordinator=None,
+        replay=False,
         checkpointer=types.SimpleNamespace(save=save),
         saved_through=4,
     )

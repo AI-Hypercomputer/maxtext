@@ -253,7 +253,8 @@ class DedicatedSyncerTest(parameterized.TestCase):
     clock = _FakeClock()
     channel = InterThreadChannel(2, clock_fn=clock)
     channel.to_learner = tuple(_RecordingMailbox(mailbox) for mailbox in channel.to_learner)
-    syncer = threaded_diloco.OuterSyncer(config, links, placement, channel, threaded_diloco.TransferLayoutCheck())
+    policy = threaded_diloco.select_policy(config)
+    syncer = threaded_diloco.OuterSyncer(config, policy, links, placement, channel, threaded_diloco.TransferLayoutCheck())
     _watchdog(self, channel)
     return config, clock, channel, syncer
 

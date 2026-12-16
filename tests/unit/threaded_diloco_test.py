@@ -320,7 +320,8 @@ def _assert_released(test, handshakes, mesh):
 def _colocated_syncer(config, meshes, channel, layout_check, telemetry=None):
   """The colocated syncer of learners on `meshes`, which on CPU are also their colocated CPU meshes."""
   links = [threaded_diloco.SyncerLink(mesh, mesh, mesh, use_pathways=False) for mesh in meshes]
-  return threaded_diloco.OuterSyncer(config, links, None, channel, layout_check, telemetry=telemetry)
+  policy = threaded_diloco.select_policy(config)
+  return threaded_diloco.OuterSyncer(config, policy, links, None, channel, layout_check, telemetry=telemetry)
 
 
 def _in_thread(fn, channel):
@@ -723,6 +724,7 @@ class TrainLoopTest(parameterized.TestCase):
         mesh=None,
         link=types.SimpleNamespace(cpu_mesh=None),
         coordinator=None,
+        replay=False,
         run_outputs=mock.Mock(**{"claim.return_value": None, "must_release.return_value": False}),  # Not its role.
     )
     config = types.SimpleNamespace(steps=steps, eval_interval=eval_interval, eval_start_step=eval_start_step)

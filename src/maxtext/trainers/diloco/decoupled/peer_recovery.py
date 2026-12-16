@@ -38,6 +38,10 @@ while the other learners and the syncer keep going. `PeerRecoveryCoordinator` ru
 
 A request that is never served (timeout, abort) is taken back, and a copy staged for it is released.
 
+A recovery scheduled in advance, e.g. by a replayed tape (`replay_policy`), names its donor and the donor's state:
+the donor stages that state as it reaches it (`hand_over`), and the recovering learner copies it whenever it gets to
+it (`take_hand_over`), as in steps 3 and 4.
+
 Data: a learner keeps its own controller-side iterator by default. It reads a disjoint shard and outlives the
 learner's slices, so taking the donor's position would only skip or repeat data. A learner without an iterator (e.g.
 built from scratch) asks for the donor's grain `ElasticIterator` cursor instead (`copy_data_cursor=True`).
@@ -45,7 +49,7 @@ built from scratch) asks for the donor's grain `ElasticIterator` cursor instead 
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Hashable
 import dataclasses
 import math
 import threading
@@ -170,6 +174,7 @@ class PeerRecoveryCoordinator:
     self._version = 0  # Counts publications and withdrawals, so a waiting learner never misses one.
     self._published: dict[int, tuple[CompositeTimestamp, int]] = {}  # Learner -> (timestamp, step) at its last boundary.
     self._requests: dict[int, list[_Request]] = {}  # Donor -> requests it has not taken yet.
+    self._handed_over: dict[Hashable, PeerStateSnapshot] = {}  # Scheduled recovery -> its staged donor state.
 
   def _check_learner_id(self, learner_id: int) -> None:
     if not 0 <= learner_id < self._num_learners:
@@ -234,6 +239,67 @@ class PeerRecoveryCoordinator:
         self._cv.notify_all()
     return len(requests)
 
+  def hand_over(
+      self,
+      key: Hashable,
+      learner_id: int,
+      timestamp: CompositeTimestamp,
+      step: int,
+      train_state: PyTree,
+      host_mesh: Mesh,
+  ) -> None:
+    """Stages learner `learner_id`'s train state for the scheduled recovery `key`, which `take_hand_over` collects.
+
+    Call it from the donor's thread as `serve` (same arguments), at the step boundary whose state the recovery names.
+    It returns without waiting for the copy, and the donor may move on at once.
+
+    Raises:
+      ValueError: If a state was already handed over for `key`.
+    """
+    self._check_learner_id(learner_id)
+    staged = PeerStateSnapshot(learner_id, timestamp, step, _stage_on_host(train_state, host_mesh), None)
+    with self._cv:
+      duplicate = key in self._handed_over
+      if not duplicate:
+        self._handed_over[key] = staged
+        self._cv.notify_all()
+    if duplicate:
+      _release(staged)
+      raise ValueError(f"A state was already handed over for {key}.")
+
+  def take_hand_over(
+      self,
+      key: Hashable,
+      learner_id: int,
+      target_shardings: PyTree,
+      *,
+      timeout: float | None,
+      raise_if_aborted: Callable[[], None],
+  ) -> PeerStateSnapshot:
+    """The state handed over for the scheduled recovery `key`, copied onto learner `learner_id`'s devices.
+
+    Waits for `hand_over(key, ...)`, then copies and releases the staged state as `recover` does.
+
+    Args:
+      key: The recovery.
+      learner_id: The recovering learner.
+      target_shardings: As in `recover`.
+      timeout: Longest wait in seconds for the state to be handed over and to arrive, per `clock_fn`; None waits
+        however long it takes.
+      raise_if_aborted: As in `recover`.
+
+    Raises:
+      RecoveryTimeoutError: If the state was not handed over or did not arrive within `timeout`.
+      ValueError: If the target shardings share devices with the staged copy.
+      Exception: A failure of the copy onto the learner's devices.
+    """
+    deadline = self._deadline(timeout)
+    if not self._wait(lambda: key in self._handed_over, deadline, raise_if_aborted):
+      raise RecoveryTimeoutError(f"No state was handed over to learner {learner_id} for {key} within {timeout} s.")
+    with self._cv:
+      staged = self._handed_over.pop(key)
+    return self._copy_staged(staged, learner_id, target_shardings, deadline, raise_if_aborted, timeout)
+
   def withdraw(self, learner_id: int) -> None:
     """Stops offering learner `learner_id` as a donor, e.g. once it failed or finished.
 
@@ -279,11 +345,9 @@ class PeerRecoveryCoordinator:
       ValueError: If the target shardings share devices with the donor's staged copy, or the donor has no data cursor.
       Exception: A failure of the copy onto the learner's devices, e.g. one of its slices going down again.
     """
-    if timeout is not None and not (math.isfinite(timeout) and timeout >= 0):
-      raise ValueError(f"timeout must be None (wait forever) or a finite number >= 0, got {timeout!r}.")
     learner_id = policy.learner_id
+    deadline = self._deadline(timeout)
     self.withdraw(learner_id)
-    deadline = None if timeout is None else self._clock_fn() + timeout
     while True:
       donor_id = self._wait_for_donor(policy, latest_syncer_ts, deadline, raise_if_aborted, timeout)
       request = _Request(copy_data_cursor)
@@ -303,7 +367,26 @@ class PeerRecoveryCoordinator:
         raise request.error
       if request.staged is not None:
         break
-    staged = request.staged
+    snapshot = self._copy_staged(request.staged, learner_id, target_shardings, deadline, raise_if_aborted, timeout)
+    timestamp, seen = policy_lib.rejoin_from_peer(snapshot.donor_ts, learner_id, latest_syncer_ts())
+    return PeerRecoveryResult(snapshot, timestamp, seen)
+
+  def _deadline(self, timeout: float | None) -> float | None:
+    if timeout is not None and not (math.isfinite(timeout) and timeout >= 0):
+      raise ValueError(f"timeout must be None (wait forever) or a finite number >= 0, got {timeout!r}.")
+    return None if timeout is None else self._clock_fn() + timeout
+
+  def _copy_staged(
+      self,
+      staged: PeerStateSnapshot,
+      learner_id: int,
+      target_shardings: PyTree,
+      deadline: float | None,
+      raise_if_aborted: Callable[[], None],
+      timeout: float | None,
+  ) -> PeerStateSnapshot:
+    """`staged`, a donor's state on its host CPUs, copied onto the recovering learner's devices; releases `staged`."""
+    donor_id = staged.donor_id
     try:
       overlap = _devices(staged.train_state) & _devices(target_shardings)
       if overlap:  # The copy could share buffers with the staged state, which is released below.
@@ -315,8 +398,7 @@ class PeerRecoveryCoordinator:
       jax.block_until_ready(train_state)  # Returns at once; raises if the transfer failed.
     finally:
       _release(staged)
-    timestamp, seen = policy_lib.rejoin_from_peer(staged.donor_ts, learner_id, latest_syncer_ts())
-    return PeerRecoveryResult(dataclasses.replace(staged, train_state=train_state), timestamp, seen)
+    return dataclasses.replace(staged, train_state=train_state)
 
   def _cancel(self, donor_id: int, request: _Request) -> None:
     """Gives up on `request`: takes it back if untaken, and releases a copy already staged for it."""

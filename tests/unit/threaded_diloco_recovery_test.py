@@ -835,6 +835,7 @@ class TrainLoopFailureTest(parameterized.TestCase):
         timeout_seconds=30.0,
         learner_idx=0,
         coordinator=None,
+        replay=False,
     )
     loop = _bare_train_loop(learner=learner, ts=ts, seen=0)
     loop._check_logging = lambda wait=False: None  # pylint: disable=protected-access
@@ -1029,6 +1030,7 @@ class SendScheduleTest(parameterized.TestCase):
         goodput_recorder=None,
         on_mesh=contextlib.nullcontext,
         coordinator=None,
+        replay=False,
         run_outputs=mock.Mock(**{"claim.return_value": None, "must_release.return_value": False}),
     )
     rejoined = policy_lib.after_learner_step(policy_lib.startup_learner_timestamp(1, 0, 3), 0, 1.0)  # Clock entry 0.

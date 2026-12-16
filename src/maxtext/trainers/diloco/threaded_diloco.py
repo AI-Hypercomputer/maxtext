@@ -28,10 +28,13 @@ Learners and syncer coordinate through the Decoupled DiLoCo policy layer, over t
   `diloco_min_ready_learners`, after an adaptive grace window) with their policy weights. The outer step keeps arity K
   (a missing learner's slot holds the outer fragment with weight 0), so changing quorums never recompile. A learner
   applies every update as it arrives, catching up from the newest P after falling behind.
+* `replay`: replays a tape of the virtual-time simulator (`decoupled.replay_policy`): every outer step merges the
+  learner steps it recorded with its recorded weights, and learners apply updates, lose their state and rejoin from a
+  peer's state where it recorded, whatever the timing. See "Replaying a simulator tape" below.
 
 `diloco_endpoint_mode` selects how a learner hands over its parameters: `push` sends the fragment the lockstep schedule
-merges; `pull` (required by `minimum_ready`, whose learners cannot know which fragment will merge a send) stages the
-parameters on the learner's CPU devices and the syncer pulls the fragment it merges.
+merges; `pull` (required by `minimum_ready` and `replay`, whose learners cannot know which fragment will merge a send)
+stages the parameters on the learner's CPU devices and the syncer pulls the fragment it merges.
 
 Either way a learner stops once the syncer has completed its budget, never on its own step count. Under
 `minimum_ready` a fast learner therefore runs past `steps` (its learning rate holds its final value), and a learner
@@ -100,6 +103,24 @@ attaches its step's loss to its sends), the realized quorum M / K, the grace wai
 staleness and the merged and cumulative tokens, as `outer/*` scalars by outer step in the run's own TensorBoard
 directory; it reads the losses on a thread of its own, so neither the syncer nor a learner waits for them.
 
+Replaying a simulator tape (`replay`, arXiv:2604.21428 §3.3): a few learners train on exactly the sequence of merges
+a simulated large cluster made under failures. Simulate with the run's K, P, steps between syncs (H) and tau, one pod
+per learner and full batches, and save the tape:
+
+    policy_cfg = MinimumReadyConfig(num_learners=K, num_fragments=P, steps_between_syncs=H, overlap_steps=tau, ...)
+    sim_cfg = simulator.SimulatorConfig(total_chips=K * 8192, interruptions_per_pod_per_day=1.33, ...)
+    result = simulator.simulate(sim_cfg, policy_cfg)
+    simulator.save_tape_jsonl(result.tape_header, result.tape, "/tmp/tape.jsonl")
+
+then train with `diloco_policy=replay diloco_replay_tape_path=/tmp/tape.jsonl diloco_endpoint_mode=pull` (alpha = 0,
+no checkpointing). `select_policy` reads and checks the tape once; the syncer and the learners share it. The run ends
+after the tape's last outer step (`steps` only sets the learning rate horizon), and its telemetry's token counts are
+the tape's (`OuterTelemetry`). A learner whose tape loses its state drops its unmerged sends but keeps its updates, goes
+offline, and rejoins from the copy of its donor's state the donor handed over as it passed through it
+(`PeerRecoveryCoordinator.hand_over`), with the tape's step count and timestamp. Not replayable, and refused before any
+thread starts: tapes whose learners train on part of their batch (elastic downsizes, `learner_token_fractions`), and
+checkpointing. Failures the tape does not record stop the run, as under `streaming`.
+
 All learners and the syncer live in one process, i.e. this needs a single controller such as Pathways.
 """
 
@@ -109,6 +130,7 @@ import contextlib
 import dataclasses
 import datetime
 import functools
+import math
 import threading
 import time
 import traceback
@@ -130,6 +152,7 @@ from maxtext.configs.types import ProfilerType
 from maxtext.trainers.diloco.decoupled import coordinated_checkpointing
 from maxtext.trainers.diloco.decoupled import outer_step
 from maxtext.trainers.diloco.decoupled import policy as policy_lib
+from maxtext.trainers.diloco.decoupled import simulator
 from maxtext.trainers.diloco.decoupled import snapshot as snapshot_lib
 from maxtext.trainers.diloco.decoupled import syncer_mesh
 from maxtext.trainers.diloco.decoupled import weighted_metrics
@@ -140,7 +163,8 @@ from maxtext.trainers.diloco.decoupled.elastic_learner import is_recoverable_sli
 from maxtext.trainers.diloco.decoupled.mailbox import Envelope, InterThreadChannel, MailboxAborted
 from maxtext.trainers.diloco.decoupled.minimum_ready_policy import MinimumReadyConfig, MinimumReadyLearnerPolicy
 from maxtext.trainers.diloco.decoupled.minimum_ready_policy import MinimumReadySyncerPolicy
-from maxtext.trainers.diloco.decoupled.peer_recovery import PeerRecoveryCoordinator
+from maxtext.trainers.diloco.decoupled.peer_recovery import PeerRecoveryCoordinator, PeerRecoveryResult
+from maxtext.trainers.diloco.decoupled.replay_policy import ReplayConfig, ReplayLearnerPolicy, ReplaySyncerPolicy
 from maxtext.trainers.diloco.decoupled.streaming_policy import StreamingConfig, StreamingLearnerPolicy
 from maxtext.trainers.diloco.decoupled.streaming_policy import StreamingSyncerPolicy
 from maxtext.trainers.diloco.decoupled.timestamps import CompositeTimestamp, INITIAL_STEP, UNINITIALIZED_STEP
@@ -335,7 +359,7 @@ def _process_default_device(device: jax.Device):
 class Policy(NamedTuple):
   """The coordination policy `diloco_policy` selects; the syncer and every learner build their sides from it."""
 
-  cfg: StreamingConfig | MinimumReadyConfig
+  cfg: StreamingConfig | MinimumReadyConfig | ReplayConfig
   syncer_cls: type[policy_lib.SyncerPolicyBase]
   learner_cls: type[policy_lib.LearnerPolicyBase]
 
@@ -343,6 +367,11 @@ class Policy(NamedTuple):
   def lockstep(self) -> bool:
     """Every outer step merges every learner with equal weights, and a learner knows which fragment each send carries."""
     return isinstance(self.cfg, StreamingConfig)
+
+  @property
+  def replay(self) -> bool:
+    """The policy replays a tape: its learners lose their state and rejoin where the tape says (`replay_policy`)."""
+    return isinstance(self.cfg, ReplayConfig)
 
   def syncer(self, channel: InterThreadChannel) -> policy_lib.SyncerPolicyBase:
     return self.syncer_cls(self.cfg, channel)
@@ -352,12 +381,48 @@ class Policy(NamedTuple):
 
 
 def select_policy(config) -> Policy:
-  """The policy of `diloco_policy`, sending on the SPMD streaming DiLoCo schedule (`get_streaming_schedule`)."""
+  """The policy of `diloco_policy`, sending on the SPMD streaming DiLoCo schedule (`get_streaming_schedule`).
+
+  Call it once per run and share the result: under `replay` it reads and checks the whole tape.
+
+  Raises:
+    ValueError: Under `replay`, the tape does not fit the run (`ReplayConfig.from_tape`), or trains a learner on part
+      of its batch.
+  """
   steps_between_syncs, _ = get_streaming_schedule(config)
   if config.diloco_policy == "minimum_ready":
     cfg = MinimumReadyConfig.from_config(config, steps_between_syncs)
     return Policy(cfg, MinimumReadySyncerPolicy, MinimumReadyLearnerPolicy)
+  if config.diloco_policy == "replay":
+    header, tape = simulator.load_tape_jsonl(config.diloco_replay_tape_path)
+    cfg = ReplayConfig.from_tape(
+        header,
+        tape,
+        config.num_diloco_replicas,
+        config.num_diloco_fragments,
+        steps_between_syncs,
+        config.num_communication_overlapping_steps,
+    )
+    _check_full_batches(cfg)
+    return Policy(cfg, ReplaySyncerPolicy, ReplayLearnerPolicy)
   return Policy(StreamingConfig.from_config(config, steps_between_syncs), StreamingSyncerPolicy, StreamingLearnerPolicy)
+
+
+def _check_full_batches(cfg: ReplayConfig) -> None:
+  """Raises ValueError if the tape trains a learner on part of its batch, which a learner here cannot do.
+
+  A learner's train step has a fixed batch, so it cannot replay the simulator's elastic downsizes (a learner on fewer
+  pods steps on a proportionally smaller batch) or static token fractions; it would train on more tokens than the tape.
+  """
+  for learner_id, lives in enumerate(cfg.lives):
+    for life in lives:
+      partial = [f for f in (life.start_fraction, *life.fractions) if not math.isclose(f, 1.0, rel_tol=1e-9)]
+      if partial:
+        raise ValueError(
+            f"The tape trains learner {learner_id} on token fractions {partial} of its batch, which threaded DiLoCo"
+            " cannot replay (a learner's train step has a fixed batch). Simulate one pod per learner"
+            " (total_chips = num_learners * chips_per_pod) without learner_token_fractions."
+        )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -625,8 +690,16 @@ class RunOutputs:
     """Writes one step's train metrics, ready on the host, to the run-level outputs; called by the role holder."""
     self._logger.write_metrics(metrics, run_step)
 
-  def write_outer_step(self, telemetry: weighted_metrics.OuterStepTelemetry) -> None:
-    """Writes one outer step's telemetry as `outer/*` scalars by outer step; called by the telemetry thread only."""
+  def write_outer_step(
+      self, telemetry: weighted_metrics.OuterStepTelemetry, learner_merged_tokens: float | None = None
+  ) -> None:
+    """Writes one outer step's telemetry as `outer/*` scalars by outer step; called by the telemetry thread only.
+
+    Args:
+      telemetry: The outer step's telemetry.
+      learner_merged_tokens: Under a replay, the tokens the participants' envelopes counted on the fragment (the
+        telemetry's token counts are the tape's); None otherwise.
+    """
     scalars = {
         "outer/fragment_id": telemetry.fragment_id,
         "outer/wall_clock_seconds": telemetry.wall_clock_seconds,
@@ -640,6 +713,8 @@ class RunOutputs:
       scalars["outer/mean_fragment_staleness_steps"] = telemetry.mean_fragment_staleness_steps
     if telemetry.weighted_loss is not None:
       scalars["outer/weighted_loss"] = telemetry.weighted_loss
+    if learner_merged_tokens is not None:
+      scalars["outer/learner_merged_tokens"] = learner_merged_tokens
     if self._outer_writer is None:
       self._outer_writer = max_utils.initialize_summary_writer(*self._outer_writer_args)
     for name, value in scalars.items():
@@ -667,16 +742,21 @@ class OuterTelemetry:
   participant's loss (an update replayed from a checkpoint, or a participant whose host was lost) has none. Outer steps
   are written in order. The outer-delta RMS is not measured (it would need a device reduction per outer step).
 
+  Under `diloco_policy="replay"` a decision's token counts are the tape's, in simulated units: the tokens the
+  participants' envelopes counted are written as well.
+
   Args:
     run_outputs: The run's outputs (`RunOutputs.write_outer_step`).
     num_fragments: P.
     channel: The run's channel; a failure of the telemetry thread aborts it, and nothing is written once it is aborted.
+    replay: Whether the run replays a tape.
   """
 
-  def __init__(self, run_outputs: RunOutputs, num_fragments: int, channel: InterThreadChannel):
+  def __init__(self, run_outputs: RunOutputs, num_fragments: int, channel: InterThreadChannel, *, replay: bool):
     self._run_outputs = run_outputs
     self._num_fragments = num_fragments
     self._channel = channel
+    self._replay = replay
     self._writer = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="diloco_telemetry")
 
   def record(self, decision: policy_lib.QuorumDecision, wall_clock_seconds: float) -> None:
@@ -698,7 +778,11 @@ class OuterTelemetry:
     telemetry = weighted_metrics.outer_step_telemetry(
         self._with_losses(decision), wall_clock_seconds, self._num_fragments
     )
-    self._run_outputs.write_outer_step(telemetry)
+    learner_tokens = None
+    if self._replay:
+      envelopes = decision.participating_envelopes.values()
+      learner_tokens = math.fsum(e.timestamp.fragment_tokens[decision.fragment_id] for e in envelopes)
+    self._run_outputs.write_outer_step(telemetry, learner_tokens)
 
   def _with_losses(self, decision: policy_lib.QuorumDecision) -> policy_lib.QuorumDecision:
     """`decision` whose merged envelopes report their senders' losses on the host, if every one of them has one."""
@@ -982,6 +1066,7 @@ class OuterSyncer:
   def __init__(
       self,
       config,
+      policy: Policy,
       links: Sequence[SyncerLink],
       placement: syncer_mesh.SyncerPlacement | None,
       channel: InterThreadChannel,
@@ -1004,7 +1089,6 @@ class OuterSyncer:
     else:
       self.target_meshes = [placement.stacked_syncer_mesh if self.stacked else placement.per_learner_syncer_meshes[0]]
       self._receivers = [list(range(len(links)))]
-    policy = select_policy(config)
     self.lockstep = policy.lockstep
     self.num_fragments = policy.cfg.num_fragments
     self.policy = policy.syncer(channel)
@@ -1433,13 +1517,16 @@ class Learner:
 
   Under `minimum_ready` it recovers from a peer, while the other learners keep going, after a slice-down of its own
   devices (with `elastic_enabled`), once its mailbox can no longer bring it up to date, or once the syncer took it
-  offline (see the module docstring).
+  offline (see the module docstring). Under `replay` it follows the replay protocol of `replay_policy` instead: it
+  loses its state and rejoins from the donor state where its tape says, and hands its own state over where the tape
+  has a peer rejoin from it.
   """
 
   def __init__(
       self,
       learner_idx: int,
       config,
+      policy: Policy,
       link: SyncerLink,
       channel: InterThreadChannel,
       recorder: Any,
@@ -1457,9 +1544,11 @@ class Learner:
     self.link = link  # The learner's meshes, and how its fragments reach the syncer.
     self.mesh = link.mesh
     self.channel = channel
-    policy = select_policy(config)
     self.policy_config = policy.cfg
     self.policy = policy.learner(learner_idx, channel)
+    # It loses its state and rejoins where its tape says (`replay_policy`), never on its own; whatever its own
+    # failures, it does not recover (`elastic` is None).
+    self.replay = policy.replay
     self.endpoint_mode = EndpointMode(config.diloco_endpoint_mode)
     # A step's tokens, which drive token weights and the iso_tokens budget: this learner's share of the global batch,
     # padding included (counting real tokens would sync every step's batch to the host); with batch rampup (which
@@ -1516,11 +1605,17 @@ class Learner:
     """Takes this learner out of the run until it recovers, without stopping the others.
 
     Called right after `withdraw`: then quorums stop waiting for it, and its unmerged sends are dropped (a decision
-    that still merges one does without it, see `OuterSyncer._pull`); its mailbox keeps its watermark.
+    that still merges one does without it, see `OuterSyncer._pull`); its mailbox keeps its watermark. Under a replay
+    its updates stay in its mailbox, as it applies them after rejoining, and its sends are dropped first: the replay
+    syncer, which merges the tape's envelopes by key, counts the failure only once its old life's envelopes are gone.
     """
     max_logging.log(f"Threaded DiLoCo: learner {self.learner_idx} goes offline to recover from {type(cause).__name__}.")
-    self.syncer.take_offline(self.learner_idx)
-    self.channel.reset_participant(self.learner_idx)
+    if self.replay:
+      self.channel.to_syncer[self.learner_idx].reset()
+      self.syncer.take_offline(self.learner_idx)
+    else:
+      self.syncer.take_offline(self.learner_idx)
+      self.channel.reset_participant(self.learner_idx)
     self.run_outputs.set_healthy(self.learner_idx, False)  # It releases the role once its loop has stopped.
 
   def _rejoin(self) -> None:
@@ -1716,22 +1811,28 @@ class Learner:
     peer onto its mesh and rejoins from it: its train step count, and a timestamp above everything the syncer merged
     from it. It keeps its data iterator and logger; its snapshot store and prefetch thread are new.
 
+    Under a replay it rejoins from the donor state of its tape instead (`_replayed_recovery`).
+
     Raises:
       _RunComplete: The syncer decided its last outer step meanwhile.
       RecoveryTimeoutError: Its slices or a donor did not come back in time.
     """
-    if not isinstance(failure, _PeerRecoveryNeeded):
-      timeout = float(self.config.elastic_timeout_seconds)
-      self.elastic.wait_for_slices(timeout=timeout, raise_if_aborted=self._raise_if_stopped)
+    if self.replay:
+      result = self._replayed_recovery()
+    else:
+      if not isinstance(failure, _PeerRecoveryNeeded):
+        timeout = float(self.config.elastic_timeout_seconds)
+        self.elastic.wait_for_slices(timeout=timeout, raise_if_aborted=self._raise_if_stopped)
+      with self.on_mesh():
+        result = self.coordinator.recover(
+            self.policy,
+            self._state_shardings,
+            self.syncer.latest_syncer_ts,
+            timeout=self.timeout_seconds,
+            raise_if_aborted=self._raise_if_stopped,
+        )
+    state = result.snapshot.train_state
     with self.on_mesh():
-      result = self.coordinator.recover(
-          self.policy,
-          self._state_shardings,
-          self.syncer.latest_syncer_ts,
-          timeout=self.timeout_seconds,
-          raise_if_aborted=self._raise_if_stopped,
-      )
-      state = result.snapshot.train_state
       snapshots = self._snapshot_store(loop.transfer, nnx.state(state.model, nnx.Param))
     self._rejoin()
     max_logging.log(
@@ -1755,6 +1856,38 @@ class Learner:
         start_seen=result.syncer_seen_learner_step,
         start_last_sent=UNINITIALIZED_STEP,  # A new incarnation, whose order keys restart.
     )
+
+  def _replayed_recovery(self) -> PeerRecoveryResult:
+    """Under a replay: the donor state the tape rejoins this learner from, once its donor handed it over.
+
+    A learner the tape never rejoins waits for the end of training instead. Unlike a live recovery, it needs no healthy
+    peer meanwhile: its donor handed (or will hand) its state over as it passed through it.
+
+    Raises:
+      _RunComplete: The syncer decided its last outer step.
+      MailboxAborted: The run was aborted.
+      RecoveryTimeoutError: The donor did not hand its state over within the transport timeout.
+    """
+
+    def raise_if_stopped():
+      self.channel.raise_if_aborted()
+      if self.syncer.policy.is_complete(self.syncer.latest_syncer_ts()):
+        raise _RunComplete()
+
+    recovery = self.policy.scheduled_recovery
+    while recovery is None:  # The tape never rejoins it: it is done once training completes.
+      raise_if_stopped()
+      time.sleep(_POLL_SECONDS)
+    with self.on_mesh():
+      snapshot = self.coordinator.take_hand_over(
+          recovery,
+          self.learner_idx,
+          self._state_shardings,
+          timeout=self.timeout_seconds,
+          raise_if_aborted=raise_if_stopped,
+      )
+    timestamp, seen = self.policy.rejoin(snapshot.donor_ts)
+    return PeerRecoveryResult(snapshot, timestamp, seen)
 
   def _handshake(
       self, params, manipulator: FragmentedTreeManipulator, transfer: fragment_transfer.FragmentTransfer
@@ -2075,9 +2208,19 @@ class _TrainLoop:
     self._check_logging()
 
   def _serve(self) -> None:
-    """Offers the learner's state, which its timestamp describes, to recovering peers (`PeerRecoveryCoordinator`)."""
+    """Offers the learner's state, which its timestamp describes, to recovering peers (`PeerRecoveryCoordinator`).
+
+    Under a replay, hands it over to each peer its tape rejoins from this state instead; the policy holds the learner
+    here (no step, no update) until then.
+    """
     learner = self.learner
-    if learner.coordinator is not None:
+    if learner.replay:
+      for recovery in learner.policy.donations_due(self.ts):
+        learner.coordinator.hand_over(
+            recovery, learner.learner_idx, self.ts, self.steps_run, self.state, learner.link.cpu_mesh
+        )
+        learner.policy.donation_complete(recovery)
+    elif learner.coordinator is not None:
       learner.coordinator.serve(learner.learner_idx, self.ts, self.steps_run, self.state, learner.link.cpu_mesh)
 
   def _send(self, step_metrics: StepMetrics) -> None:
@@ -2248,8 +2391,8 @@ def run_threaded_diloco(config, recorder: Any, train_step: Callable[..., Any], e
   channel = InterThreadChannel(len(links))
   layout_check = TransferLayoutCheck()
   run_outputs = RunOutputs(config, len(links))
-  telemetry = OuterTelemetry(run_outputs, policy.cfg.num_fragments, channel)
-  syncer = OuterSyncer(config, links, placement, channel, layout_check, restore, telemetry)
+  telemetry = OuterTelemetry(run_outputs, policy.cfg.num_fragments, channel, replay=policy.replay)
+  syncer = OuterSyncer(config, policy, links, placement, channel, layout_check, restore, telemetry)
   init_lock = threading.Lock()
   # A learner under a lockstep policy cannot rejoin (it would break the send schedule every learner follows).
   coordinator = (
@@ -2260,6 +2403,7 @@ def run_threaded_diloco(config, recorder: Any, train_step: Callable[..., Any], e
       Learner(
           i,
           config,
+          policy,
           link,
           channel,
           recorder,
