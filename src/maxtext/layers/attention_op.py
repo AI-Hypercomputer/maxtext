@@ -2901,15 +2901,9 @@ class AttentionOp(nnx.Module):
       if _has_sa_quant_modes(self.config):
         fwd_qk_mode, fwd_pv_mode, bwd_dp_mode, _, bwd_dq_mode, bwd_dk_mode = _resolve_sa_quant_modes(self.config)
         quant_strategy_cls = tokamax_splash_kernel.QuantizationStrategy
-        if (
-            use_tokamax_ring
-            or use_ulysses
-            or use_usp
-            or indexer_mask is not None
-            or (cp_size > 1 and load_balanced_context_parallel)
-        ):
+        if use_tokamax_ring or use_ulysses or use_usp or indexer_mask is not None:
           raise NotImplementedError(
-              "Splash Attention sa_*_quant_mode is not supported with ring/ulysses/usp/load-balanced CP or indexer masks."
+              "Splash Attention sa_*_quant_mode is not supported with ring/ulysses/usp or indexer masks."
           )
         if self.attention_type == AttentionType.COMPRESSED and self.num_kv_heads == 1:
           raise NotImplementedError("Splash Attention sa_*_quant_mode does not support MQA compressed attention.")
@@ -3055,11 +3049,42 @@ class AttentionOp(nnx.Module):
         )
         return attention_output, None
 
-      # The load-balanced all-gather path restores K/V to contiguous order
+      # The load-balanced all-gather path restores K/V (and any KV-side
+      # sequence-aligned quantization operands/scales) to contiguous order
       # before calling Splash attention.
       if cp_size > 1 and load_balanced_context_parallel:
         key = max_utils.reorder_sequence(tensor=key, cp_size=cp_size, seq_dim=2, to_contiguous=True)
         value = max_utils.reorder_sequence(tensor=value, cp_size=cp_size, seq_dim=2, to_contiguous=True)
+
+        if any(x is not None for x in quant_args):
+          (
+              q_scales_in,
+              k_scales_in,
+              v_scales_in,
+              q_dk_in,
+              q_dk_scales_in,
+              k_dq_in,
+              k_dq_scales_in,
+              v_dp_in,
+              v_dp_scales_in,
+          ) = quant_args
+
+          def _maybe_reorder_kv(arr):
+            if arr is None or arr.shape[2] != key.shape[2]:
+              return arr
+            return max_utils.reorder_sequence(tensor=arr, cp_size=cp_size, seq_dim=2, to_contiguous=True)
+
+          quant_args = (
+              q_scales_in,
+              _maybe_reorder_kv(k_scales_in),
+              _maybe_reorder_kv(v_scales_in),
+              q_dk_in,
+              q_dk_scales_in,
+              _maybe_reorder_kv(k_dq_in),
+              _maybe_reorder_kv(k_dq_scales_in),
+              _maybe_reorder_kv(v_dp_in),
+              _maybe_reorder_kv(v_dp_scales_in),
+          )
 
         decoder_segment_ids_unpermuted = max_utils.reorder_sequence(
             tensor=decoder_segment_ids_kv,

@@ -192,12 +192,18 @@ class ConfigTest(absltest.TestCase):
         (["attention=dot_product", "sa_quant_mode=cast"], "use_tokamax_splash=True and attention='flash'"),
         (["use_tokamax_splash=False", "sa_fwd_qk_quant_mode=per_axis"], "use_tokamax_splash=True and attention='flash'"),
         (
-            ["ici_context_parallelism=2", "sa_quant_mode=cast"],
-            "load-balanced context parallelism",
-        ),
-        (
             ["sa_q_prescaled_log2e=True", "sa_fwd_qk_quant_mode=cast"],
             "sa_q_prescaled_log2e cannot be combined",
+        ),
+        (
+            [
+                "hardware=tpu",
+                "ici_context_parallelism=2",
+                "context_parallel_strategy=ring",
+                "context_parallel_load_balance=True",
+                "sa_quant_mode=per_axis",
+            ],
+            "context_parallel_strategy 'ring'",
         ),
         (
             [
@@ -215,6 +221,29 @@ class ConfigTest(absltest.TestCase):
         with self.subTest(overrides=overrides):
           with self.assertRaisesRegex(ValueError, regex):
             pyconfig.initialize(common + overrides)
+
+      # Load-balanced all_gather CP (both global and attention-local) with quantization is allowed.
+      cfg_all_gather_lb = pyconfig.initialize(
+          common
+          + [
+              "context_parallel_strategy=all_gather",
+              "context_parallel_load_balance=True",
+              "ici_context_parallelism=2",
+              "sa_quant_mode=per_axis",
+          ]
+      )
+      self.assertEqual(cfg_all_gather_lb.sa_quant_mode, "per_axis")
+      cfg_all_gather_attn_lb = pyconfig.initialize(
+          common
+          + [
+              "context_parallel_strategy=all_gather",
+              "context_parallel_load_balance=False",
+              "context_parallel_attention_load_balance=True",
+              "ici_context_parallelism=2",
+              "sa_quant_mode=per_axis",
+          ]
+      )
+      self.assertEqual(cfg_all_gather_attn_lb.sa_quant_mode, "per_axis")
 
     # Unquantized fwd_qk with sa_q_prescaled_log2e=True is allowed (BF16 prescaling path).
     cfg_bf16 = pyconfig.initialize(common + ["sa_q_prescaled_log2e=True", "sa_bwd_dv_quant_mode=per_tensor"])

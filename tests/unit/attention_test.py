@@ -44,6 +44,7 @@ from maxtext.common.gcloud_stub import is_decoupled
 from maxtext.common.common_types import (
     AttentionType,
     DECODING_ACTIVE_SEQUENCE_INDICATOR,
+    LENGTH,
     MODEL_MODE_AUTOREGRESSIVE,
     MODEL_MODE_PREFILL,
     MODEL_MODE_TRAIN,
@@ -2073,6 +2074,161 @@ class TokamaxAllGatherKernelSpecTest(parameterized.TestCase):
     for mask_info in (kernel_specs[0].fwd_mask_info, kernel_specs[0].dkv_mask_info):
       self.assertEqual(mask_info.partial_mask_blocks, PartitionSpec())
       self.assertEqual(mask_info.block_mask, q_seq_spec)
+
+  @unittest.skipUnless(
+      hasattr(attention_op.tokamax_splash_kernel, "SplashQuantConfig"),
+      "Requires Tokamax with SplashQuantConfig",
+  )
+  @parameterized.named_parameters(
+      ("per_axis", {"sa_quant_mode": "per_axis"}),
+      ("per_tensor_and_cast", {"sa_quant_mode": "per_tensor", "sa_fwd_qk_quant_mode": "cast"}),
+  )
+  def test_load_balanced_all_gather_reorders_kv_quant_operands(self, quant_overrides):
+    """Verifies KV sequence-aligned quant operands/scales are restored to contiguous order."""
+    cp_size = 2
+    if len(jax.devices()) < cp_size:
+      self.skipTest(f"Requires at least {cp_size} devices for a context mesh.")
+    seq_len = 16
+    tokens = jnp.arange(1, seq_len + 1, dtype=jnp.float32)
+    q_contig = jnp.broadcast_to((tokens * 0.25)[None, :, None, None], (1, seq_len, 2, 8)).astype(jnp.bfloat16)
+    k_contig = (
+        jnp.broadcast_to((tokens * 0.5)[None, :, None, None], (1, seq_len, 2, 8))
+        .at[:, :, :, 1]
+        .set((tokens**2 * 0.5)[None, :, None])
+        .astype(jnp.bfloat16)
+    )
+    v_contig = (
+        jnp.broadcast_to((tokens * 0.75)[None, :, None, None], (1, seq_len, 2, 8))
+        .at[:, :, :, 1]
+        .set((tokens**2 * 0.75)[None, :, None])
+        .astype(jnp.bfloat16)
+    )
+    q_lb = max_utils.reorder_sequence(q_contig, cp_size=cp_size, seq_dim=1)
+    k_lb = max_utils.reorder_sequence(k_contig, cp_size=cp_size, seq_dim=1)
+    v_lb = max_utils.reorder_sequence(v_contig, cp_size=cp_size, seq_dim=1)
+
+    block_names = ("q", "kv", "kv_compute", "q_dkv", "kv_dkv", "kv_dkv_compute", "q_dq", "kv_dq")
+    cfg = pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        run_name="test_tokamax_all_gather_quant_reorder",
+        enable_checkpointing=False,
+        skip_jax_distributed_system=True,
+        hardware="cpu",
+        per_device_batch_size=1.0,
+        attention="flash",
+        use_tokamax_splash=True,
+        use_jax_splash=False,
+        sa_use_base2_exp=True,
+        use_max_logit_estimate=False,
+        dtype="bfloat16",
+        context_parallel_strategy="all_gather",
+        ici_context_parallelism=cp_size,
+        context_parallel_load_balance=True,
+        max_target_length=seq_len,
+        base_emb_dim=16,
+        base_num_query_heads=2,
+        base_num_kv_heads=2,
+        head_dim=8,
+        shard_mode="auto",
+        debug_sharding=False,
+        **{f"sa_block_{name}": 128 for name in block_names},
+        **quant_overrides,
+    )
+    mesh = Mesh(np.array(jax.devices()[:cp_size]), ("context",))
+    op = AttentionOp(
+        config=cfg,
+        mesh=mesh,
+        attention_kernel="flash",
+        max_target_length=seq_len,
+        num_query_heads=2,
+        num_kv_heads=2,
+        attention_type=AttentionType.GLOBAL,
+    )
+    is_per_axis = quant_overrides["sa_quant_mode"] == "per_axis"
+
+    @jax.tree_util.register_pytree_node_class
+    class _OrderCaptureKernel:
+      """Packs received KV/Q quant operands into output channels so token order is observable."""
+
+      def __call__(self, q, k, v, d, sinks=None, **kwargs):
+        del d, sinks
+        shard_idx = jax.lax.axis_index("context")
+        shard_len = q.shape[1]
+        assert shard_len == seq_len // cp_size
+
+        def kv_slice(x):
+          return jax.lax.dynamic_slice_in_dim(x, shard_idx * shard_len, shard_len, axis=1)
+
+        if is_per_axis:
+          assert kwargs["v_scales"].shape == (2, 1, 8)
+          assert kwargs["q_dk_scales"].shape == (2, 1, 8)
+          assert kwargs["k_dq_scales"].shape == (2, 1, 8)
+          return jnp.stack(
+              [
+                  kv_slice(k)[:, :, 0].astype(jnp.bfloat16),
+                  kv_slice(v)[:, :, 0].astype(jnp.bfloat16),
+                  kv_slice(kwargs["k_scales"])[:, :, 0].astype(jnp.bfloat16),
+                  kv_slice(kwargs["k_dq"])[:, :, 0].astype(jnp.bfloat16),
+                  kv_slice(kwargs["v_dp"])[:, :, 0].astype(jnp.bfloat16),
+                  kv_slice(kwargs["v_dp_scales"])[:, :, 0].astype(jnp.bfloat16),
+                  kwargs["q_scales"][:, :, 0].astype(jnp.bfloat16),
+                  kwargs["q_dk"][:, :, 0].astype(jnp.bfloat16),
+              ],
+              axis=-1,
+          )
+        assert kwargs["q_scales"] is None
+        assert kwargs["k_scales"] is None
+        assert kwargs["v_scales"].shape == (2, 1, 1)
+        assert kwargs["k_dq_scales"].shape == (2, 1, 1)
+        assert kwargs["v_dp_scales"].shape == (2, 1, 1)
+        return jnp.broadcast_to(kv_slice(kwargs["k_dq"])[:, :, :1].astype(jnp.bfloat16), q.shape)
+
+      def manual_sharding_spec(self, sharding_spec):
+        del sharding_spec
+        return self
+
+      def tree_flatten(self):
+        return (), self
+
+      @classmethod
+      def tree_unflatten(cls, aux_data, children):
+        del children
+        return aux_data
+
+    with (
+        mock.patch.object(
+            AttentionOp,
+            "_logical_to_mesh_axes",
+            side_effect=lambda names: PartitionSpec(*("context" if n in (LENGTH, Q_LENGTH) else None for n in names)),
+        ),
+        mock.patch.object(attention_op.tokamax_splash_kernel, "make_splash_mha", return_value=_OrderCaptureKernel()),
+    ):
+      out, _ = op.tpu_flash_attention(q_lb, k_lb, v_lb, decoder_segment_ids=None, model_mode=MODEL_MODE_TRAIN)
+
+    fp8 = jnp.float8_e4m3fn
+    qs = attention_op.tokamax_splash_kernel.QuantizationStrategy
+    apply_q = attention_op.tokamax_splash_kernel.base.apply_quantization
+    k_c_t = jnp.transpose(k_contig, (0, 2, 1, 3))
+    v_c_t = jnp.transpose(v_contig, (0, 2, 1, 3))
+    out_np = np.asarray(out, dtype=np.float32)
+    if is_per_axis:
+      q_lb_t = jnp.transpose(q_lb, (0, 2, 1, 3))
+      exp_k, exp_k_scales = apply_q(k_c_t, fp8, qs.PER_AXIS, contract_axis=-1)
+      exp_v, _ = apply_q(v_c_t, fp8, qs.PER_AXIS, contract_axis=-2)
+      exp_k_dq, _ = apply_q(k_c_t, fp8, qs.PER_AXIS, contract_axis=-2)
+      exp_v_dp, exp_v_dp_scales = apply_q(v_c_t, fp8, qs.PER_AXIS, contract_axis=-1)
+      _, exp_q_scales = apply_q(q_lb_t, fp8, qs.PER_AXIS, contract_axis=-1, apply_log2e_scaling=True)
+      exp_q_dk, _ = apply_q(q_lb_t, fp8, qs.PER_AXIS, contract_axis=-2)
+      for ch, expected in enumerate(
+          (exp_k, exp_v, exp_k_scales, exp_k_dq, exp_v_dp, exp_v_dp_scales, exp_q_scales, exp_q_dk)
+      ):
+        assert expected is not None
+        np.testing.assert_array_equal(
+            out_np[0, :, 0, ch], np.asarray(expected[0, 0, :, 0].astype(jnp.bfloat16), np.float32)
+        )
+    else:
+      exp_k_dq, _ = apply_q(k_c_t, fp8, qs.PER_TENSOR, contract_axis=-2)
+      np.testing.assert_array_equal(out_np[0, :, 0, 0], np.asarray(exp_k_dq[0, 0, :, 0].astype(jnp.bfloat16), np.float32))
 
 
 class AttentionTypeResolutionTest(unittest.TestCase):
@@ -4961,6 +5117,156 @@ class AttentionTest(parameterized.TestCase):
         msg="Input gradients from generic dot product and flash attention + all-gather context parallelism are not "
         "close. " + test_case,
     )
+
+  @unittest.skipUnless(
+      hasattr(attention_op.tokamax_splash_kernel, "SplashQuantConfig"),
+      "Requires Tokamax with SplashQuantConfig",
+  )
+  @parameterized.named_parameters(
+      {
+          "testcase_name": "cp2_lb_packed_per_axis",
+          "ici_context_parallelism": 2,
+          "context_parallel_load_balance": True,
+          "context_parallel_attention_load_balance": False,
+          "packing": True,
+          "quant_overrides": {"sa_quant_mode": "per_axis"},
+      },
+      {
+          "testcase_name": "cp4_lb_selective_per_axis",
+          "ici_context_parallelism": 4,
+          "context_parallel_load_balance": True,
+          "context_parallel_attention_load_balance": False,
+          "packing": False,
+          "quant_overrides": {
+              "sa_quant_mode": "per_axis",
+              "sa_fwd_pv_quant_mode": "unquantized",
+              "sa_bwd_dp_quant_mode": "unquantized",
+          },
+      },
+      {
+          "testcase_name": "cp4_attn_lb_per_axis",
+          "ici_context_parallelism": 4,
+          "context_parallel_load_balance": False,
+          "context_parallel_attention_load_balance": True,
+          "packing": False,
+          "quant_overrides": {"sa_quant_mode": "per_axis"},
+      },
+      {
+          "testcase_name": "cp4_lb_per_tensor_and_cast",
+          "ici_context_parallelism": 4,
+          "context_parallel_load_balance": True,
+          "context_parallel_attention_load_balance": False,
+          "packing": False,
+          "quant_overrides": {
+              "sa_quant_mode": "per_tensor",
+              "sa_fwd_qk_quant_mode": "cast",
+          },
+      },
+  )
+  @pytest.mark.tpu_only
+  def test_tpu_flash_attention_all_gather_quantized_grad(
+      self,
+      ici_context_parallelism,
+      context_parallel_load_balance,
+      context_parallel_attention_load_balance,
+      packing,
+      quant_overrides,
+  ):
+    """Tests output and input-gradient parity for quantized load-balanced all-gather CP."""
+    if jax.device_count() < ici_context_parallelism:
+      self.skipTest(f"Requires at least {ici_context_parallelism} TPU devices.")
+    gqa_overrides = {"base_num_kv_heads": 2}
+    lnx, decoder_segment_ids, decoder_positions, generic_state, ref_out, ref_grad = self._get_cp_generic_ref(
+        "bfloat16",
+        self.max_target_length,
+        packing=packing,
+        need_grad=True,
+        **gqa_overrides,
+    )
+    common_flash = {
+        **self.config_arguments,
+        **gqa_overrides,
+        "attention": "flash",
+        "context_parallel_strategy": "all_gather",
+        "use_tokamax_splash": True,
+        "use_jax_splash": False,
+        "sa_use_base2_exp": True,
+        "use_max_logit_estimate": False,
+        "packing": packing,
+        "dtype": "bfloat16",
+        **quant_overrides,
+    }
+    cfg_cp = pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        **common_flash,
+        ici_context_parallelism=ici_context_parallelism,
+        context_parallel_load_balance=context_parallel_load_balance,
+        context_parallel_attention_load_balance=context_parallel_attention_load_balance,
+    )
+    cfg_single = pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        **common_flash,
+        ici_context_parallelism=1,
+        context_parallel_load_balance=False,
+        context_parallel_attention_load_balance=False,
+    )
+
+    def _run_flash(cfg, reorder_input):
+      mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+      with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+        attn = Attention(
+            config=cfg,
+            num_query_heads=cfg.num_query_heads,
+            num_kv_heads=cfg.num_kv_heads,
+            head_dim=cfg.head_dim,
+            max_target_length=cfg.max_target_length,
+            max_prefill_predict_length=cfg.max_prefill_predict_length,
+            inputs_q_shape=lnx.shape,
+            inputs_kv_shape=lnx.shape,
+            mesh=mesh,
+            attention_kernel="flash",
+            dtype=cfg.dtype,
+            dropout_rate=cfg.dropout_rate,
+            model_mode=MODEL_MODE_TRAIN,
+            rngs=self.nnx_rng,
+        )
+      nnx.update(attn, generic_state)
+      gdef, state = nnx.split(attn)
+
+      def _loss(state_in, x_in, seg_in, pos_in):
+        if reorder_input:
+          x_in, seg_in, pos_in = (
+              max_utils.reorder_sequence(t, cp_size=cfg.ici_context_parallelism) for t in (x_in, seg_in, pos_in)
+          )
+        output, _ = nnx.merge(gdef, state_in)(
+            x_in,
+            x_in,
+            decoder_segment_ids=seg_in,
+            inputs_positions=pos_in,
+            deterministic=True,
+            model_mode=MODEL_MODE_TRAIN,
+        )
+        return jnp.mean(output.astype(jnp.float32) ** 2), output
+
+      with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+        (_, out), grad = jax.jit(jax.value_and_grad(_loss, argnums=1, has_aux=True))(
+            state, lnx, decoder_segment_ids, decoder_positions
+        )
+      if reorder_input and cfg.ici_context_parallelism > 1:
+        out = max_utils.reorder_sequence(tensor=out, cp_size=cfg.ici_context_parallelism, seq_dim=1, to_contiguous=True)
+      return np.asarray(jax.device_get(out), dtype=np.float32), np.asarray(jax.device_get(grad), dtype=np.float32)
+
+    cp_out, cp_grad = _run_flash(cfg_cp, reorder_input=context_parallel_load_balance)
+    single_out, single_grad = _run_flash(cfg_single, reorder_input=False)
+    ref_out_np = np.asarray(ref_out, dtype=np.float32)
+    ref_grad_np = np.asarray(ref_grad, dtype=np.float32)
+
+    self.assertTrue(np.all(np.isfinite(cp_out)))
+    self.assertTrue(np.all(np.isfinite(cp_grad)))
+    self.assertLess(float(np.linalg.norm(cp_out - ref_out_np) / np.linalg.norm(ref_out_np)), 0.05)
+    self.assertLess(float(np.linalg.norm(cp_grad - ref_grad_np) / np.linalg.norm(ref_grad_np)), 0.08)
+    self.assertLess(float(np.linalg.norm(cp_out - single_out) / np.linalg.norm(single_out)), 0.015)
+    self.assertLess(float(np.linalg.norm(cp_grad - single_grad) / np.linalg.norm(single_grad)), 0.025)
 
   @parameterized.named_parameters(
       {"testcase_name": "no_load_balance", "context_parallel_load_balance": False, "packing": False},

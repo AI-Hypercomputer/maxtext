@@ -11555,14 +11555,6 @@ class MaxTextConfig(
             "Splash Attention sa_*_quant_mode flags are not supported with context_parallel_strategy"
             f" '{self.context_parallel_strategy}'; use 'all_gather'."
         )
-      if context_parallel_size > 1 and (
-          self.context_parallel_load_balance or self.context_parallel_attention_load_balance
-      ):
-        raise ValueError(
-            "Splash Attention sa_*_quant_mode flags are not supported with load-balanced context parallelism"
-            f" (context_parallel_size={context_parallel_size}); set context_parallel_load_balance=False and"
-            " context_parallel_attention_load_balance=False."
-        )
       if self.local_context_parallel_strategy.lower() == "halo":
         raise ValueError(
             "Splash Attention sa_*_quant_mode flags are not supported with local_context_parallel_strategy='halo'."
