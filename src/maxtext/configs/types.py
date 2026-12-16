@@ -5210,7 +5210,7 @@ class Muon(BaseModel):
 
   muon_type: str = Field(
       "optax_muon",
-      description=("Type of Muon optimizer: 'optax_muon' (or 'optax') vs 'maxtext_muon' (or 'maxtext')."),
+      description=("Type of Muon optimizer: 'optax_muon' (or 'optax'), 'maxtext_muon' (or 'maxtext'), or 'split_muon'."),
   )
   muon_beta: float = Field(0.95, description="Decay rate for the exponentially weighted average of grads.")
   muon_weight_decay: float = Field(
@@ -5244,6 +5244,81 @@ class Muon(BaseModel):
           " scaling, so enabling `use_qk_norm` is recommended)."
       ),
   )
+  muon_adam_nesterov: bool = Field(True, description="Use Nesterov momentum in the AdamW branch of split_muon.")
+  muon_adam_eps_placement: Literal["optax", "megatron"] = Field(
+      "optax",
+      description=(
+          "Where the AdamW branch of split_muon adds adam_eps. 'optax': m_hat / (sqrt(v_hat) + eps). 'megatron': "
+          "Megatron-LM's Muon, m / (sqrt(v) + eps) before the bias corrections, "
+          "i.e. eps / sqrt(1 - adam_b2^t) in place of eps."
+      ),
+  )
+  muon_use_adamw_mask: bool = Field(
+      False,
+      description="Apply `adamw_mask` (parameters excluded from weight decay) to both branches of split_muon.",
+  )
+  muon_momentum_style: Literal["optax", "megatron"] = Field(
+      "optax",
+      description=(
+          "'optax': EMA momentum with bias correction. 'megatron': Megatron-LM's buf = muon_beta * buf + grad, "
+          "orthogonalizing grad + muon_beta * buf."
+      ),
+  )
+  muon_ns_dtype: Literal["", "float32", "bfloat16"] = Field(
+      "",
+      description="Newton-Schulz compute dtype for split_muon, e.g. 'bfloat16'. Empty: the momentum dtype.",
+  )
+  muon_ns_eps: float | None = Field(
+      None,
+      description="Newton-Schulz normalization eps for split_muon, X / (||X||_F + eps). None: adam_eps.",
+  )
+  muon_ns_eps_in_float32: bool = Field(
+      False,
+      description=(
+          "Add muon_ns_eps to the Newton-Schulz norm in float32 and round the sum to muon_ns_dtype once, as torch "
+          "adds a Python float to a bfloat16 tensor. False: eps is a muon_ns_dtype constant."
+      ),
+  )
+  muon_ns_shard_batch: bool = Field(
+      True,
+      description=(
+          "Shard the stacked matrices of a parameter (layers, experts, heads) over the whole mesh during "
+          "split_muon Newton-Schulz instead of replicating their Gram matrices."
+      ),
+  )
+  muon_batch_orthogonalize: bool = Field(
+      False,
+      description="Stack identically shaped split_muon momentum leaves into batched Newton-Schulz orthogonalization.",
+  )
+  muon_batch_max_merged: int = Field(
+      65536,
+      ge=1,
+      description="Maximum stacked batch dimension when merging split_muon leaves for Newton-Schulz.",
+  )
+
+  @model_validator(mode="after")
+  def _validate_split_muon_options(self) -> "Muon":
+    """Validates split_muon-specific configuration flags."""
+    if self.muon_type == "split_muon":
+      if self.muon_use_all_to_all:
+        raise ValueError("split_muon does not support muon_use_all_to_all.")
+      return self
+    split_only_defaults = {
+        "muon_adam_nesterov": True,
+        "muon_adam_eps_placement": "optax",
+        "muon_use_adamw_mask": False,
+        "muon_momentum_style": "optax",
+        "muon_ns_dtype": "",
+        "muon_ns_eps": None,
+        "muon_ns_eps_in_float32": False,
+        "muon_ns_shard_batch": True,
+        "muon_batch_orthogonalize": False,
+        "muon_batch_max_merged": 65536,
+    }
+    non_default = [name for name, default in split_only_defaults.items() if getattr(self, name) != default]
+    if non_default:
+      raise ValueError(f"{', '.join(non_default)} require muon_type='split_muon', got muon_type={self.muon_type!r}.")
+    return self
 
 
 class PositionalEmbedding(BaseModel):

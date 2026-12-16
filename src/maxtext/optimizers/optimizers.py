@@ -19,6 +19,7 @@ import math
 import re
 from typing import Any
 from flax import nnx
+from flax.core.spmd import logical_axis_rules
 import jax
 import jax.numpy as jnp
 
@@ -29,7 +30,9 @@ from maxtext.common import train_state_nnx
 from maxtext.common.common_types import DecoderBlockType, UntrainableParam
 from maxtext.optimizers import reshape_utils
 from maxtext.optimizers.muon import muon as maxtext_muon
+from maxtext.optimizers.split_muon import split_muon
 from maxtext.utils import max_logging
+from maxtext.utils import sharding as sharding_lib
 from maxtext.utils.muon_utils import NESTED_SCAN_AXIS_NAME
 from maxtext.utils.muon_utils import MOE_BLOCK_NAMES
 from maxtext.utils.muon_utils import get_muon_weight_dimension_numbers
@@ -559,7 +562,62 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None, frozen_
         "adam_weight_decay": config.adam_weight_decay,
     }
 
-    if muon_type in ("optax", "optax_muon"):
+    if muon_type == "split_muon":
+      if model is None:
+        raise ValueError("Please specify model to extract muon dimension number.")
+      if config.muon_use_all_to_all:
+        raise ValueError("split_muon does not support muon_use_all_to_all.")
+      if get_split_output_chunks_tree(model, config) is not None:
+        raise ValueError(
+            "split_muon does not yet support split_output_chunks (e.g. prefuse_moe_weights or muon_per_head_qkv)."
+        )
+      muon_weight_dimension_numbers = get_muon_weight_dimension_numbers(model, config)
+      # Extract physical PartitionSpec per parameter so split_muon pins orthogonalized
+      # updates back to each parameter's native sharding before casting back to master dtype.
+      _, abs_params, _ = nnx.split(model, nnx.Param, ...)
+      param_mesh = mesh if mesh is not None else getattr(model, "mesh", None)
+      logical_rules = getattr(config, "logical_axis_rules", None)
+      if param_mesh is not None and logical_rules is not None:
+        with logical_axis_rules(logical_rules):
+          named_shardings = nnx.to_pure_dict(sharding_lib.nnx_construct_named_sharding(abs_params, param_mesh))
+        param_pspecs = nnx.State(
+            jax.tree.map(
+                lambda ns: ns.spec if isinstance(ns, jax.sharding.NamedSharding) else None,
+                named_shardings,
+                is_leaf=lambda x: isinstance(x, jax.sharding.NamedSharding) or x is None,
+            )
+        )
+      else:
+        param_pspecs = None
+      wd_mask = get_adamw_mask(config) if config.muon_use_adamw_mask else None
+      base_opt = split_muon(
+          learning_rate_schedule,
+          muon_weight_dimension_numbers,
+          ns_coeffs=ns_coeffs,
+          ns_steps=ns_steps,
+          beta=config.muon_beta,
+          eps=config.adam_eps,
+          weight_decay=config.muon_weight_decay,
+          weight_decay_mask=wd_mask,
+          mu_dtype=config.mu_dtype,
+          momentum_style=config.muon_momentum_style,
+          consistent_rms=config.muon_consistent_rms,
+          adam_b1=config.adam_b1,
+          adam_b2=config.adam_b2,
+          adam_eps_root=config.adam_eps_root,
+          adam_weight_decay=config.adam_weight_decay,
+          adam_nesterov=config.muon_adam_nesterov,
+          adam_weight_decay_mask=wd_mask,
+          adam_eps_placement=config.muon_adam_eps_placement,
+          ns_dtype=config.muon_ns_dtype or None,
+          ns_eps=config.muon_ns_eps,
+          ns_shard_batch=config.muon_ns_shard_batch,
+          ns_eps_in_float32=config.muon_ns_eps_in_float32,
+          param_pspecs=param_pspecs,
+          batch_orthogonalize=config.muon_batch_orthogonalize,
+          batch_max_merged=config.muon_batch_max_merged,
+      )
+    elif muon_type in ("optax", "optax_muon"):
       assert not getattr(
           config, "muon_use_all_to_all", False
       ), "all-to-all communication in muon is only supported with maxtext_muon, not optax_muon."
@@ -587,7 +645,8 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None, frozen_
       base_opt = maxtext_muon(**muon_kwargs)  # pyrefly: ignore[bad-argument-type]
     else:
       raise ValueError(
-          f"Unsupported muon_type: {muon_type}. Must be 'optax_muon' (or 'optax') or 'maxtext_muon' (or 'maxtext')."
+          f"Unsupported muon_type: {muon_type}. Must be 'optax_muon' (or 'optax'), 'maxtext_muon' (or 'maxtext'),"
+          " or 'split_muon'."
       )
   else:
     raise ValueError(f"{config.opt_type=} is not a supported.")
