@@ -4626,6 +4626,13 @@ class Distillation(BaseModel):
           "fresh, with its step counters set to the restored step so the learning-rate schedule continues."
       ),
   )
+  distill_offload_unshared_teacher_params: bool = Field(
+      False,
+      description=(
+          "If True (online distillation only), after optional frozen-weight sharing, unshared teacher parameters "
+          "are moved to pinned host memory and staged to device per layer during the teacher forward pass."
+      ),
+  )
   distill_lm_head_chunks: PositiveInt = Field(
       8,
       description=(
@@ -4799,6 +4806,8 @@ class Distillation(BaseModel):
         self.student_params_to_update or student_overrides.get("student_params_to_update")
     ):
       raise ValueError("distill_save_trainable_params_only requires student_params_to_update.")
+    if self.distill_offload_unshared_teacher_params and self.offline_data_dir:
+      raise ValueError("distill_offload_unshared_teacher_params requires online distillation (offline_data_dir unset).")
     return self
 
 

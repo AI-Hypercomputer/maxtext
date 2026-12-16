@@ -2158,6 +2158,7 @@ class TrainDistillTest(unittest.TestCase):
             "distill_beta": 0.0,
             "distill_fused_lm_head": False,
             "distill_share_frozen_teacher_weights": False,
+            "distill_offload_unshared_teacher_params": False,
             "distill_save_trainable_params_only": False,
             "distill_skip_optimizer_checkpoint": False,
             "distill_offline_grpo_advantages_path": "",
@@ -2218,6 +2219,7 @@ class TrainDistillTest(unittest.TestCase):
             "distill_fused_lm_head": True,
             "distill_lm_head_chunks": 8,
             "distill_share_frozen_teacher_weights": False,
+            "distill_offload_unshared_teacher_params": False,
             "distill_save_trainable_params_only": False,
             "distill_skip_optimizer_checkpoint": False,
             "distill_offline_grpo_advantages_path": "",
@@ -2247,6 +2249,7 @@ class TrainDistillTest(unittest.TestCase):
             "distill_beta": 0.0,
             "distill_fused_lm_head": False,
             "distill_share_frozen_teacher_weights": False,
+            "distill_offload_unshared_teacher_params": False,
             "distill_save_trainable_params_only": False,
             "distill_skip_optimizer_checkpoint": False,
             "distill_offline_grpo_advantages_path": "",
@@ -2296,6 +2299,7 @@ class TrainDistillTest(unittest.TestCase):
             "distill_layer_indices": [0, 2],
             "distill_fused_lm_head": False,
             "distill_share_frozen_teacher_weights": False,
+            "distill_offload_unshared_teacher_params": False,
             "distill_save_trainable_params_only": False,
             "distill_skip_optimizer_checkpoint": False,
             "distill_offline_grpo_advantages_path": "",
@@ -3432,8 +3436,320 @@ class ShareFrozenParamsTest(unittest.TestCase):
             SimpleNamespace(**base, student_params_to_update=["decoder/layers_0/"]), is_offline=True
         )
 
+  def test_offload_unshared_params_skips_shared_and_enables_post_decoder_offload(self):
+    """offload_unshared_params moves unshared params to pinned_host and only flags post-decoder submodules."""
 
-class DistillationConfigValidationTest(unittest.TestCase):
+    class _OffloadableSubmodule(nnx.Module):
+
+      def __init__(self, seed):
+        self.scale = nnx.Param(jax.random.normal(jax.random.key(seed), (2,)))
+        self.parameter_memory_host_offload = False
+
+    class _ModelWithSubmodules(nnx.Module):
+
+      def __init__(self, seed):
+        self.frozen_a = nnx.Linear(2, 2, rngs=nnx.Rngs(seed))
+        self.trainable = nnx.Linear(2, 2, rngs=nnx.Rngs(seed + 1))
+        self.in_proj_qkvz = _OffloadableSubmodule(seed + 2)
+        self.decoder_norm = _OffloadableSubmodule(seed + 3)
+        self.logits_dense = _OffloadableSubmodule(seed + 4)
+
+    teacher = _ModelWithSubmodules(0)
+    student = _ModelWithSubmodules(0)
+    lti_utils.share_frozen_params(student, teacher, lambda path: path[0] == "frozen_a")
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",))
+    named = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    for _, node in nnx.graph.iter_graph(teacher):
+      if isinstance(node, nnx.Param):
+        node.set_value(jax.device_put(node.get_value(), named))
+
+    offloaded = lti_utils.offload_unshared_params(teacher, student)
+    # trainable/{kernel,bias} + in_proj_qkvz/scale + decoder_norm/scale + logits_dense/scale = 5 unshared params.
+    with self.subTest(name="offload_count"):
+      self.assertEqual(offloaded, 5)
+    with self.subTest(name="unshared_in_pinned_host"):
+      self.assertEqual(teacher.trainable.kernel.get_value().sharding.memory_kind, "pinned_host")
+      self.assertEqual(teacher.decoder_norm.scale.get_value().sharding.memory_kind, "pinned_host")
+    with self.subTest(name="shared_stays_on_device"):
+      self.assertNotEqual(teacher.frozen_a.kernel.get_value().sharding.memory_kind, "pinned_host")
+    with self.subTest(name="post_decoder_flags_enabled"):
+      self.assertTrue(teacher.decoder_norm.parameter_memory_host_offload)
+      self.assertTrue(teacher.logits_dense.parameter_memory_host_offload)
+    with self.subTest(name="internal_layer_flag_unchanged"):
+      self.assertFalse(teacher.in_proj_qkvz.parameter_memory_host_offload)
+
+  def test_offload_unshared_params_skips_token_embedder_when_requested(self):
+    """Skipping `token_embedder` keeps unshared embeddings on device for `distill_fused_lm_head`."""
+
+    class _Embed(nnx.Module):
+
+      def __init__(self, seed):
+        self.embedding = nnx.Param(jax.random.normal(jax.random.key(seed), (4, 2)))
+        self.parameter_memory_host_offload = False
+
+    class _Model(nnx.Module):
+
+      def __init__(self, seed):
+        self.token_embedder = _Embed(seed)
+        self.trainable = nnx.Linear(2, 2, rngs=nnx.Rngs(seed + 1))
+
+    teacher = _Model(0)
+    student = _Model(10)
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",))
+    named = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    for _, node in nnx.graph.iter_graph(teacher):
+      if isinstance(node, nnx.Param):
+        node.set_value(jax.device_put(node.get_value(), named))
+
+    offloaded = lti_utils.offload_unshared_params(teacher, student, skip_submodules=("token_embedder",))
+    with self.subTest(name="offloaded_only_non_embedder"):
+      self.assertEqual(offloaded, 2)
+      self.assertEqual(teacher.trainable.kernel.get_value().sharding.memory_kind, "pinned_host")
+    with self.subTest(name="embedder_stays_on_device"):
+      self.assertNotEqual(teacher.token_embedder.embedding.get_value().sharding.memory_kind, "pinned_host")
+      self.assertFalse(teacher.token_embedder.parameter_memory_host_offload)
+
+  def test_offload_unshared_params_real_decoder_pinned_host_forward_parity(self):
+    """Real NNXDecoder with offloaded pinned_host params produces identical logits to device reference."""
+    # pylint: disable=import-outside-toplevel
+    from maxtext.common.common_types import DECODING_ACTIVE_SEQUENCE_INDICATOR, MODEL_MODE_TRAIN
+    from maxtext.layers.embeddings import Embed
+    from maxtext.layers.nnx_decoders import NNXDecoder
+
+    cfg = pyconfig.initialize(
+        ["", get_test_config_path()],
+        override_model_config=True,
+        per_device_batch_size=1.0,
+        run_name="offload_real_decoder_test",
+        enable_checkpointing=False,
+        base_num_decoder_layers=2,
+        attention="dot_product",
+        max_target_length=8,
+        base_emb_dim=32,
+        base_num_query_heads=2,
+        base_num_kv_heads=2,
+        base_mlp_dim=64,
+        head_dim=16,
+        vocab_size=64,
+        scan_layers=False,
+        remat_policy="full",
+        dtype="float32",
+        weight_dtype="float32",
+        matmul_precision="highest",
+        skip_jax_distributed_system=True,
+    )
+    mesh = jax.sharding.Mesh(train_distill.maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    named = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+
+    def _build_pair():
+      dec = NNXDecoder(config=cfg, mesh=mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(params=0, dropout=1))
+      emb = Embed(
+          num_embeddings=cfg.vocab_size,
+          num_features=cfg.emb_dim,
+          dtype=cfg.dtype,
+          embedding_init=jax.nn.initializers.normal(stddev=1.0),
+          config=cfg,
+          mesh=mesh,
+          rngs=nnx.Rngs(0),
+      )
+      return dec, emb
+
+    teacher_dec, teacher_emb = nnx.jit(_build_pair)()
+    student_dec, _ = nnx.jit(_build_pair)()
+    for _, node in nnx.graph.iter_graph(teacher_dec):
+      if isinstance(node, nnx.Param):
+        node.set_value(jax.device_put(node.get_value(), named))
+
+    ids = jax.random.randint(jax.random.PRNGKey(0), (1, cfg.max_target_length), 0, cfg.vocab_size)
+    seg = jnp.full((1, cfg.max_target_length), DECODING_ACTIVE_SEQUENCE_INDICATOR)
+    pos = jnp.broadcast_to(jnp.arange(cfg.max_target_length)[None], (1, cfg.max_target_length))
+
+    @nnx.jit
+    def _fwd(dec, emb):
+      return dec(emb, ids, pos, decoder_segment_ids=seg, deterministic=True, model_mode=MODEL_MODE_TRAIN)[0]
+
+    ref_logits = np.asarray(_fwd(teacher_dec, teacher_emb))
+    offloaded = lti_utils.offload_unshared_params(teacher_dec, student_dec)
+    cfg.get_keys()["parameter_memory_host_offload"] = True
+    offload_logits = np.asarray(_fwd(teacher_dec, teacher_emb))
+    with self.subTest(name="offloaded_params"):
+      self.assertGreater(offloaded, 0)
+      self.assertEqual(teacher_dec.decoder_norm.scale.get_value().sharding.memory_kind, "pinned_host")
+    with self.subTest(name="logits_parity"):
+      np.testing.assert_allclose(offload_logits, ref_logits, rtol=1e-5, atol=1e-5)
+
+  def test_offload_unshared_params_fused_lm_head_keeps_embedder_on_device_and_matches_forward(self):
+    """Real pinned_host offload with `skip_submodules=('token_embedder',)` runs fused LM head cleanly."""
+    # pylint: disable=import-outside-toplevel
+    from maxtext.common.common_types import DECODING_ACTIVE_SEQUENCE_INDICATOR, MODEL_MODE_TRAIN
+    from maxtext.layers.embeddings import Embed
+    from maxtext.layers.nnx_decoders import NNXDecoder
+
+    class _TeacherWrapper(nnx.Module):
+
+      def __init__(self, token_embedder, decoder):
+        self.token_embedder = token_embedder
+        self.decoder = decoder
+
+    cfg = pyconfig.initialize(
+        ["", get_test_config_path()],
+        override_model_config=True,
+        per_device_batch_size=1.0,
+        run_name="offload_fused_lm_head_test",
+        enable_checkpointing=False,
+        base_num_decoder_layers=2,
+        attention="dot_product",
+        max_target_length=8,
+        base_emb_dim=32,
+        base_num_query_heads=2,
+        base_num_kv_heads=2,
+        base_mlp_dim=64,
+        head_dim=16,
+        vocab_size=64,
+        logits_via_embedding=True,
+        scan_layers=False,
+        remat_policy="full",
+        dtype="float32",
+        weight_dtype="float32",
+        matmul_precision="highest",
+        skip_jax_distributed_system=True,
+    )
+    mesh = jax.sharding.Mesh(train_distill.maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    named = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+
+    def _build_model():
+      emb = Embed(
+          num_embeddings=cfg.vocab_size,
+          num_features=cfg.emb_dim,
+          dtype=cfg.dtype,
+          embedding_init=jax.nn.initializers.normal(stddev=1.0),
+          config=cfg,
+          mesh=mesh,
+          rngs=nnx.Rngs(0),
+      )
+      dec = NNXDecoder(config=cfg, mesh=mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(params=0, dropout=1))
+      return _TeacherWrapper(emb, dec)
+
+    teacher = nnx.jit(_build_model)()
+    student = nnx.jit(_build_model)()
+    for _, node in nnx.graph.iter_graph(teacher):
+      if isinstance(node, nnx.Param):
+        node.set_value(jax.device_put(node.get_value(), named))
+
+    ids = jax.random.randint(jax.random.PRNGKey(0), (1, cfg.max_target_length), 0, cfg.vocab_size)
+    seg = jnp.full((1, cfg.max_target_length), DECODING_ACTIVE_SEQUENCE_INDICATOR)
+    pos = jnp.broadcast_to(jnp.arange(cfg.max_target_length)[None], (1, cfg.max_target_length))
+
+    @nnx.jit
+    def _fused_forward(model):
+      _, hidden, _ = model.decoder(
+          model.token_embedder,
+          ids,
+          pos,
+          decoder_segment_ids=seg,
+          deterministic=True,
+          model_mode=MODEL_MODE_TRAIN,
+      )
+      # Fused LM head multiplies hidden states directly against `token_embedder.embedding`.
+      return jnp.einsum("bsd,vd->bsv", hidden, model.token_embedder.embedding.get_value())
+
+    ref_logits = np.asarray(_fused_forward(teacher))
+    offloaded = lti_utils.offload_unshared_params(teacher, student, skip_submodules=("token_embedder",))
+    cfg.get_keys()["parameter_memory_host_offload"] = True
+    offload_logits = np.asarray(_fused_forward(teacher))
+    with self.subTest(name="decoder_offloaded"):
+      self.assertGreater(offloaded, 0)
+      self.assertEqual(teacher.decoder.decoder_norm.scale.get_value().sharding.memory_kind, "pinned_host")
+    with self.subTest(name="embedder_kept_on_device"):
+      self.assertNotEqual(teacher.token_embedder.embedding.get_value().sharding.memory_kind, "pinned_host")
+    with self.subTest(name="fused_logits_parity"):
+      np.testing.assert_allclose(offload_logits, ref_logits, rtol=1e-5, atol=1e-5)
+
+  def test_train_distill_impl_wires_teacher_offload_and_effective_config(self):
+    """_train_distill_impl validates teacher_model.config, passes skip_submodules, and flips both configs."""
+    student_cfg = mock.Mock()
+    student_cfg.mesh_axes = ("data",)
+    student_cfg.logical_axis_rules = []
+    student_cfg.load_parameters_path = "gs://student"
+    student_cfg.student_params_to_update = []
+    student_cfg.distill_weights_copy_map = {}
+    student_cfg.distill_student_weights_share_map = {}
+    student_cfg.distill_share_frozen_teacher_weights = False
+    student_cfg.distill_offload_unshared_teacher_params = True
+    student_cfg.distill_fused_lm_head = True
+    student_cfg.distill_save_trainable_params_only = False
+    student_cfg.distill_offline_grpo_advantages_path = ""
+    student_cfg.steps = 1
+    student_cfg.eval_interval = 0
+    student_cfg.learn_to_init_mode = False
+    student_cfg.save_checkpoint_on_completion = False
+    student_cfg.enable_goodput_recording = False
+    student_cfg.get_keys.return_value = {}
+
+    teacher_keys = {}
+    effective_keys = {}
+    teacher_cfg = mock.Mock()
+    teacher_cfg.load_parameters_path = "gs://teacher"
+    teacher_cfg.get_keys.return_value = teacher_keys
+    effective_teacher_cfg = SimpleNamespace(
+        decoder_block="gemma4",
+        scan_layers=True,
+        param_scan_axis=0,
+        num_decoder_layers=12,
+        using_pipeline_parallelism=False,
+        engram_layers=[],
+        get_keys=lambda: effective_keys,
+    )
+    mock_teacher = mock.Mock()
+    mock_teacher.config = effective_teacher_cfg
+    mock_student = mock.Mock()
+    mock_trainer = mock.Mock()
+    mock_trainer._train_steps = 0
+    mock_trainer.train_steps = 0
+    mock_trainer.iter_steps = 0
+    mock_trainer.with_gen_model_input_fn.return_value = mock_trainer
+
+    with (
+        mock.patch.object(train_distill.maxtext_utils, "create_device_mesh", return_value=np.array(jax.devices()[:1])),
+        mock.patch.object(train_distill, "validate_config"),
+        mock.patch.object(train_distill, "get_maxtext_model", side_effect=[mock_teacher, mock_student]),
+        mock.patch.object(train_distill.lti_utils, "prepare_student_weights"),
+        mock.patch.object(train_distill.quantizations, "apply_initial_weight_sparsity"),
+        mock.patch.object(train_distill.lti_utils, "offload_unshared_params", return_value=4) as mock_offload,
+        mock.patch.object(
+            train_distill, "build_training_components", return_value=(mock.Mock(), mock.Mock(), mock.Mock())
+        ),
+        mock.patch.object(train_distill, "MaxTextDistillationTrainer", return_value=mock_trainer),
+        mock.patch.object(
+            train_distill.input_pipeline_interface, "create_data_iterator", return_value=(mock.Mock(), None)
+        ),
+    ):
+      train_distill._train_distill_impl(student_cfg, teacher_cfg, is_offline=False)
+
+    with self.subTest(name="offload_skips_token_embedder"):
+      mock_offload.assert_called_once_with(mock_teacher, mock_student, skip_submodules=("token_embedder",))
+    with self.subTest(name="effective_config_updated"):
+      self.assertTrue(effective_keys.get("parameter_memory_host_offload"))
+    with self.subTest(name="outer_teacher_config_updated"):
+      self.assertTrue(teacher_keys.get("parameter_memory_host_offload"))
+
+  def test_offload_unshared_params_warns_when_zero_offloaded(self):
+    """Logs a warning if unshared teacher params existed but none had NamedSharding."""
+
+    class _Plain(nnx.Module):
+
+      def __init__(self):
+        self.weight = nnx.Param(np.ones((2, 2), dtype=np.float32))
+
+    teacher = _Plain()
+    student = _Plain()
+    with mock.patch.object(lti_utils.max_logging, "warning") as mock_warn:
+      offloaded = lti_utils.offload_unshared_params(teacher, student)
+    self.assertEqual(offloaded, 0)
+    mock_warn.assert_called_once()
+
+
+class DistillationConfigValidationTest(parameterized.TestCase):
   """Validators for the distillation memory/efficiency config fields."""
 
   def _init(self, *overrides):
@@ -3573,6 +3889,150 @@ class DistillationConfigValidationTest(unittest.TestCase):
     )
     with self.assertRaisesRegex(ValueError, "student_params_to_update"):
       train_distill.validate_config(cfg, is_offline=False)
+
+  def test_offload_unshared_teacher_params_requires_online(self):
+    with self.assertRaisesRegex(ValueError, "distill_offload_unshared_teacher_params"):
+      self._init("distill_offload_unshared_teacher_params=True", "offline_data_dir=/tmp/offline")
+
+  def test_offload_unshared_teacher_params_enabled_online(self):
+    cfg = self._init("distill_offload_unshared_teacher_params=True")
+    self.assertTrue(cfg.distill_offload_unshared_teacher_params)
+
+  def test_rl_config_rejects_offload_unshared_teacher_params_offline(self):
+    with self.assertRaisesRegex(ValueError, "distill_offload_unshared_teacher_params"):
+      config_types.RLConfig(
+          run_name="test",
+          model_name="qwen3-4b",
+          distill_offload_unshared_teacher_params=True,
+          offline_data_dir="/tmp/offline",
+      )
+
+  def test_validate_config_rejects_offload_unshared_teacher_params_offline(self):
+    cfg = SimpleNamespace(
+        context_parallel_load_balance=False,
+        ici_context_parallelism=1,
+        dcn_context_parallelism=1,
+        context_sharding="context",
+        distill_offload_unshared_teacher_params=True,
+        offline_data_dir="",
+    )
+    with self.assertRaisesRegex(ValueError, "distill_offload_unshared_teacher_params"):
+      train_distill.validate_config(cfg, is_offline=True)
+
+  @parameterized.named_parameters(
+      ("pipeline_parallelism", {"using_pipeline_parallelism": True}, "using_pipeline_parallelism"),
+      ("engram_layers", {"engram_layers": [2]}, "engram_layers"),
+      ("mtp_num_layers", {"mtp_num_layers": 1}, "mtp_num_layers"),
+      ("gemma4_small", {"decoder_block": "gemma4_small"}, "gemma4_small"),
+      ("gpt3", {"decoder_block": "gpt3"}, "gpt3"),
+      ("kimi_linear", {"decoder_block": "kimi_linear"}, "kimi_linear"),
+      ("deepseek41", {"decoder_block": "deepseek41"}, "deepseek41"),
+      ("deepseek4", {"decoder_block": "deepseek4"}, "deepseek4"),
+      ("ming", {"decoder_block": "ming"}, "ming"),
+      ("hy4", {"decoder_block": "hy4"}, "hy4"),
+      ("muse_spark", {"decoder_block": "muse_spark"}, "muse_spark"),
+      ("use_m3_model", {"use_m3_model": True}, "use_m3_model=True"),
+      (
+          "scanned_deepseek_batch_split_schedule",
+          {"decoder_block": "deepseek", "scan_layers": True, "use_batch_split_schedule": True},
+          "use_batch_split_schedule",
+      ),
+      (
+          "scanned_nonzero_axis",
+          {"decoder_block": "gemma4", "scan_layers": True, "param_scan_axis": 1},
+          "param_scan_axis=0",
+      ),
+      (
+          "scanned_gemma3_remainder",
+          {"decoder_block": "gemma3", "scan_layers": True, "num_decoder_layers": 7},
+          "remainder",
+      ),
+      (
+          "scanned_gemma4_remainder",
+          {"decoder_block": "gemma4", "scan_layers": True, "num_decoder_layers": 7},
+          "remainder",
+      ),
+      (
+          "scanned_qwen3_next_remainder",
+          {
+              "decoder_block": "qwen3_next",
+              "scan_layers": True,
+              "num_decoder_layers": 5,
+              "inhomogeneous_layer_cycle_interval": 4,
+          },
+          "remainder",
+      ),
+  )
+  def test_validate_config_rejects_unsupported_teacher_offload_layouts(self, teacher_overrides, expected_regex):
+    student_cfg = SimpleNamespace(
+        context_parallel_load_balance=False,
+        ici_context_parallelism=1,
+        dcn_context_parallelism=1,
+        context_sharding="context",
+        distill_offload_unshared_teacher_params=True,
+        offline_data_dir="",
+    )
+    teacher_defaults = {
+        "context_parallel_load_balance": False,
+        "ici_context_parallelism": 1,
+        "dcn_context_parallelism": 1,
+        "context_sharding": "context",
+        "decoder_block": "gemma4",
+        "scan_layers": False,
+        "param_scan_axis": 0,
+        "num_decoder_layers": 12,
+        "using_pipeline_parallelism": False,
+        "engram_layers": [],
+    }
+    teacher_cfg = SimpleNamespace(**{**teacher_defaults, **teacher_overrides})
+    with self.assertRaisesRegex(ValueError, expected_regex):
+      train_distill.validate_config(student_cfg, teacher_cfg, is_offline=False)
+
+  def test_validate_config_allows_scanned_gemma4_divisible_layers(self):
+    student_cfg = SimpleNamespace(
+        context_parallel_load_balance=False,
+        ici_context_parallelism=1,
+        dcn_context_parallelism=1,
+        context_sharding="context",
+        distill_offload_unshared_teacher_params=True,
+        offline_data_dir="",
+    )
+    teacher_cfg = SimpleNamespace(
+        context_parallel_load_balance=False,
+        ici_context_parallelism=1,
+        dcn_context_parallelism=1,
+        context_sharding="context",
+        decoder_block="gemma4",
+        scan_layers=True,
+        param_scan_axis=0,
+        num_decoder_layers=30,
+        using_pipeline_parallelism=False,
+        engram_layers=[],
+    )
+    train_distill.validate_config(student_cfg, teacher_cfg, is_offline=False)
+
+  @mock.patch.object(train_distill, "train_distill")
+  @mock.patch.object(train_distill.pathwaysutils, "initialize")
+  def test_main_disables_offload_unshared_teacher_params_on_teacher(self, unused_mock_pathways, mock_train):
+    """YAML distill_offload_unshared_teacher_params=True stays on student and is disabled on teacher."""
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yml", delete=False) as tmp:
+      tmp.write(
+          f"base_config: {get_test_config_path()}\n"
+          "skip_jax_distributed_system: true\n"
+          "distill_offload_unshared_teacher_params: true\n"
+          "teacher_overrides:\n"
+          "  load_parameters_path: gs://teacher\n"
+      )
+      yml_path = tmp.name
+    try:
+      train_distill.main(["train_distill.py", yml_path])
+    finally:
+      os.unlink(yml_path)
+    student_cfg, teacher_cfg, _, _ = mock_train.call_args.args
+    with self.subTest(name="student_enabled"):
+      self.assertTrue(student_cfg.distill_offload_unshared_teacher_params)
+    with self.subTest(name="teacher_disabled"):
+      self.assertFalse(teacher_cfg.distill_offload_unshared_teacher_params)
 
   def test_train_distill_forwards_grpo_shaping_config_to_strategy(self):
     """Verifies build_training_components plumbs GRPO shaping fields into CombinedDistillationStrategy."""

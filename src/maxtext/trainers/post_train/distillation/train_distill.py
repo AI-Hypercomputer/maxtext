@@ -1144,6 +1144,81 @@ def get_maxtext_model(config: pyconfig.HyperParameters, mesh: jax.sharding.Mesh)
 # -----------------------------------------------------------------------------
 
 
+_UNSUPPORTED_TEACHER_OFFLOAD_DECODER_BLOCKS = frozenset(
+    {
+        "gemma4_small",
+        "gpt3",
+        "kimi_linear",
+        "deepseek41",
+        "deepseek4",
+        "ming",
+        "hy4",
+        "muse_spark",
+    }
+)
+_SCANNED_BLOCK_FIXED_CYCLE_LENGTHS = {
+    "gemma3": 6,
+    "gemma4": 6,
+}
+
+
+def _validate_teacher_offload_layout(teacher_config) -> None:
+  """Validates that the teacher model layout supports `distill_offload_unshared_teacher_params`."""
+  use_m3_model = getattr(teacher_config, "use_m3_model", False)
+  if isinstance(use_m3_model, bool) and use_m3_model:
+    raise ValueError("distill_offload_unshared_teacher_params is not supported with use_m3_model=True.")
+  using_pp = getattr(teacher_config, "using_pipeline_parallelism", False)
+  if isinstance(using_pp, bool) and using_pp:
+    raise ValueError("distill_offload_unshared_teacher_params is not supported with using_pipeline_parallelism=True.")
+  engram_layers = getattr(teacher_config, "engram_layers", None)
+  if isinstance(engram_layers, (list, tuple, set, frozenset)) and engram_layers:
+    raise ValueError("distill_offload_unshared_teacher_params is not supported when teacher engram_layers is set.")
+  mtp_num_layers = getattr(teacher_config, "mtp_num_layers", 0)
+  if isinstance(mtp_num_layers, int) and not isinstance(mtp_num_layers, bool) and mtp_num_layers > 0:
+    raise ValueError(
+        "distill_offload_unshared_teacher_params is not supported when teacher mtp_num_layers > 0 "
+        f"(got mtp_num_layers={mtp_num_layers})."
+    )
+  decoder_block = getattr(teacher_config, "decoder_block", None)
+  decoder_block_val = getattr(decoder_block, "value", decoder_block)
+  if isinstance(decoder_block_val, str) and decoder_block_val in _UNSUPPORTED_TEACHER_OFFLOAD_DECODER_BLOCKS:
+    raise ValueError(
+        f"distill_offload_unshared_teacher_params is not supported for {decoder_block_val!r} teachers "
+        "(forward paths do not stage all offloaded parameters back to device)."
+    )
+  scan_layers = getattr(teacher_config, "scan_layers", False)
+  if not (isinstance(scan_layers, bool) and scan_layers):
+    return
+  use_batch_split_schedule = getattr(teacher_config, "use_batch_split_schedule", False)
+  if isinstance(use_batch_split_schedule, bool) and use_batch_split_schedule:
+    raise ValueError(
+        "distill_offload_unshared_teacher_params is not supported with scan_layers=True and "
+        "use_batch_split_schedule=True (batch-split scan bypasses host-offload staging)."
+    )
+  param_scan_axis = getattr(teacher_config, "param_scan_axis", 0)
+  if isinstance(param_scan_axis, int) and param_scan_axis != 0:
+    raise ValueError(
+        "distill_offload_unshared_teacher_params with scan_layers=True requires param_scan_axis=0 "
+        f"(got param_scan_axis={param_scan_axis})."
+    )
+  cycle_len = _SCANNED_BLOCK_FIXED_CYCLE_LENGTHS.get(decoder_block_val) if isinstance(decoder_block_val, str) else None
+  if cycle_len is None and decoder_block_val in ("qwen3_next", "qwen3_5"):
+    cycle_len = getattr(teacher_config, "inhomogeneous_layer_cycle_interval", None)
+  num_layers = getattr(teacher_config, "num_decoder_layers", None)
+  if (
+      isinstance(cycle_len, int)
+      and cycle_len > 0
+      and isinstance(num_layers, int)
+      and num_layers > 0
+      and num_layers % cycle_len != 0
+  ):
+    raise ValueError(
+        f"distill_offload_unshared_teacher_params with scanned {decoder_block_val!r} requires "
+        f"num_decoder_layers ({num_layers}) to be divisible by the block cycle ({cycle_len}) "
+        "because remainder blocks do not stage offloaded parameters."
+    )
+
+
 def validate_config(student_config, teacher_config=None, is_offline: bool = False, mesh=None) -> None:
   """Validates configuration parameters for distillation training."""
   max_utils.check_no_load_balanced_context_parallelism(student_config, "train_distill", mesh=mesh)
@@ -1157,6 +1232,12 @@ def validate_config(student_config, teacher_config=None, is_offline: bool = Fals
       )
     if is_offline or getattr(student_config, "offline_data_dir", ""):
       raise ValueError("distill_share_frozen_teacher_weights requires online distillation (offline_data_dir unset).")
+  offload_teacher = getattr(student_config, "distill_offload_unshared_teacher_params", False)
+  if isinstance(offload_teacher, bool) and offload_teacher:
+    if is_offline or getattr(student_config, "offline_data_dir", ""):
+      raise ValueError("distill_offload_unshared_teacher_params requires online distillation (offline_data_dir unset).")
+    if teacher_config is not None:
+      _validate_teacher_offload_layout(teacher_config)
   save_trainable_only = getattr(student_config, "distill_save_trainable_params_only", False)
   if isinstance(save_trainable_only, bool) and save_trainable_only:
     if not getattr(student_config, "student_params_to_update", None):
@@ -1412,6 +1493,23 @@ def _train_distill_impl(
       # Store frozen student params that are identical to the teacher's only once.
       if teacher_model and student_config.distill_share_frozen_teacher_weights:
         lti_utils.share_frozen_params(student_model, teacher_model, student_freeze_param_fn)
+      if teacher_model and student_config.distill_offload_unshared_teacher_params is True:
+        effective_teacher_cfg = getattr(teacher_model, "config", None)
+        if effective_teacher_cfg is None:
+          effective_teacher_cfg = teacher_config
+        if effective_teacher_cfg is not None:
+          _validate_teacher_offload_layout(effective_teacher_cfg)
+        # Fused LM head multiplies directly against `token_embedder.embedding`, so keep it on device.
+        skip_submodules = ("token_embedder",) if student_config.distill_fused_lm_head is True else ()
+        lti_utils.offload_unshared_params(teacher_model, student_model, skip_submodules=skip_submodules)
+        if effective_teacher_cfg is not None and hasattr(effective_teacher_cfg, "get_keys"):
+          effective_teacher_cfg.get_keys()["parameter_memory_host_offload"] = True
+        if (
+            teacher_config is not None
+            and teacher_config is not effective_teacher_cfg
+            and hasattr(teacher_config, "get_keys")
+        ):
+          teacher_config.get_keys()["parameter_memory_host_offload"] = True
       student_model.train()
       model_bundle = ModelBundle(teacher_model, student_model)
 
@@ -1668,6 +1766,7 @@ def main(argv: Sequence[str]) -> None:
   # Frozen-weight sharing, trainable-only/optimizer-free checkpointing, and offline GRPO are student-only;
   # disable on the teacher config so YAML flags do not fail when `_teacher_argv` strips student CLI overrides.
   teacher_overrides["distill_share_frozen_teacher_weights"] = False
+  teacher_overrides["distill_offload_unshared_teacher_params"] = False
   teacher_overrides["distill_save_trainable_params_only"] = False
   teacher_overrides["distill_skip_optimizer_checkpoint"] = False
   teacher_overrides["distill_offline_grpo_advantages_path"] = ""
