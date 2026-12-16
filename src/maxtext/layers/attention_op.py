@@ -3666,28 +3666,75 @@ class AttentionOp(nnx.Module):
       # The value it draws is overwritten by the graft below, and this Rngs is local to the
       # call, so it never reaches the model state.
       bridge_rngs = nnx.Rngs(params=0)
-    dpa_layer = nnx_wrappers.ToNNX(dpa_layer, rngs=bridge_rngs)
-    if sinks is not None:
-      dummy_query_prefill = jnp.zeros(
-          (1, self.max_target_length, self.num_query_heads, self.config.head_dim),
-          dtype=self.dtype,
+
+    def _run_dpa(q, k, v, seq_desc, sinks_arg, dummy_mask_arg, rng_keys):
+      local_rngs = (nnx.Rngs(**rng_keys) if rng_keys else None) if rng_keys is not None else bridge_rngs
+      wrapped = nnx_wrappers.ToNNX(dpa_layer, rngs=local_rngs)
+      if sinks_arg is not None:
+        dummy_query_prefill = jnp.zeros(
+            (1, self.max_target_length, self.num_query_heads, self.config.head_dim),
+            dtype=self.dtype,
+        )
+        dummy_key_prefill = jnp.zeros(
+            (1, self.max_target_length, self.num_kv_heads, self.config.head_dim),
+            dtype=self.dtype,
+        )
+        dummy_value_prefill = jnp.zeros(
+            (1, self.max_target_length, self.num_kv_heads, self.config.head_dim),
+            dtype=self.dtype,
+        )
+        wrapped.lazy_init(
+            dummy_query_prefill,
+            dummy_key_prefill,
+            dummy_value_prefill,
+            sequence_descriptor=dummy_mask_arg,
+        )
+        _inject_te_softmax_offset(wrapped, _sinks_to_te_softmax_offset(sinks_arg, self.num_query_heads))
+      return wrapped(q, k, v, sequence_descriptor=seq_desc)
+
+    if getattr(self.config, "shard_mode", ShardMode.AUTO) == ShardMode.EXPLICIT:
+      q_sharding = getattr(jax.typeof(query), "sharding", None)
+      explicit_axes = (
+          tuple(
+              name
+              for name, axis_type in zip(q_sharding.mesh.axis_names, q_sharding.mesh.axis_types)
+              if axis_type == jax.sharding.AxisType.Explicit
+          )
+          if isinstance(q_sharding, jax.sharding.NamedSharding)
+          else ()
       )
-      dummy_key_prefill = jnp.zeros(
-          (1, self.max_target_length, self.num_kv_heads, self.config.head_dim),
-          dtype=self.dtype,
-      )
-      dummy_value_prefill = jnp.zeros(
-          (1, self.max_target_length, self.num_kv_heads, self.config.head_dim),
-          dtype=self.dtype,
-      )
-      dpa_layer.lazy_init(
-          dummy_query_prefill,
-          dummy_key_prefill,
-          dummy_value_prefill,
-          sequence_descriptor=dummy_attn_mask,
-      )
-      _inject_te_softmax_offset(dpa_layer, _sinks_to_te_softmax_offset(sinks, self.num_query_heads))
-    return dpa_layer(query, key, value, sequence_descriptor=attn_mask)
+      if explicit_axes:
+        # TE's fused-attention abstract evals (both fwd and bwd, including lazy_init) call
+        # `q_aval.update(shape=..., dtype=...)` on rank-changing auxiliary/workspace tensors
+        # without updating `sharding`, which fails under explicit mesh axes. Trace the TE call
+        # inside `auto_axes` (matching `linears._dot_general_in_auto_axes`) so Shardy handles
+        # partitioning identically to `shard_mode='auto'` while preserving explicit output typing.
+        v_sharding = getattr(jax.typeof(value), "sharding", None)
+        q_spec = tuple(q_sharding.spec) + (None,) * (query.ndim - len(q_sharding.spec))
+        if isinstance(v_sharding, jax.sharding.NamedSharding):
+          v_spec = tuple(v_sharding.spec) + (None,) * (value.ndim - len(v_sharding.spec))
+          out_head_dim_spec = v_spec[-1]
+        else:
+          out_head_dim_spec = None
+        out_sharding = jax.sharding.NamedSharding(
+            q_sharding.mesh, jax.sharding.PartitionSpec(*q_spec[:-1], out_head_dim_spec)
+        )
+        # Draw only the PRNG streams TE attention consumes outside `auto_axes` so NNX RngCount is
+        # not mutated across trace levels and unrelated streams (e.g. `dropout`) stay untouched.
+        rng_keys = None
+        if isinstance(bridge_rngs, nnx.Rngs):
+          needed = []
+          if sinks is not None:
+            needed.append("params")
+          if self.dropout_rate > 0.0:
+            needed.append("aqt")
+          rng_keys = {name: bridge_rngs[name]() for name in needed if name in bridge_rngs or "default" in bridge_rngs}
+        # pylint: disable-next=too-many-function-args
+        return jax.sharding.auto_axes(_run_dpa, out_sharding=out_sharding, axes=explicit_axes)(
+            query, key, value, attn_mask, sinks, dummy_attn_mask, rng_keys
+        )
+
+    return _run_dpa(query, key, value, attn_mask, sinks, dummy_attn_mask, None)
 
   def _align_qkv_for_cudnn_flash(
       self,

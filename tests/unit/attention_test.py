@@ -15,6 +15,7 @@
 
 """Tests for Attentions."""
 
+import functools
 import itertools
 import math
 import os
@@ -28,6 +29,7 @@ from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
+from flax import linen as nn
 from flax import nnx
 from flax.linen import partitioning as nn_partitioning
 import jax
@@ -47,6 +49,7 @@ from maxtext.common.common_types import (
     MODEL_MODE_TRAIN,
     DEFAULT_MASK_VALUE,
     Q_LENGTH,
+    ShardMode,
 )
 from maxtext.layers.attention_mla import IndexerShareState, MLA
 from maxtext.layers import attention_compressed
@@ -2606,6 +2609,409 @@ class CudnnTePackedSequenceDescriptorTest(unittest.TestCase):
           attention_type=AttentionType.CHUNK,
           chunk_attn_window_size=2,
       )
+
+  def test_explicit_shard_mode_uses_auto_axes_and_preserves_auto(self):
+    """Wraps TE DotProductAttention in auto_axes only under ShardMode.EXPLICIT."""
+    if jax.device_count() < 4:
+      self.skipTest(f"needs >= 4 devices, got {jax.device_count()}")
+
+    @jax.tree_util.register_pytree_node_class
+    class FakeSequenceDescriptor:
+      """Minimal pytree matching TE SequenceDescriptor."""
+
+      def __init__(self, seg_ids, seg_pos):
+        self.seg_ids = seg_ids
+        self.seg_pos = seg_pos
+
+      def tree_flatten(self):
+        return ((self.seg_ids, self.seg_pos), None)
+
+      @classmethod
+      def tree_unflatten(cls, aux_data, children):
+        del aux_data
+        return cls(*children)
+
+      @classmethod
+      def from_segment_ids_and_pos(cls, segment_ids, segment_pos=None, **_kwargs):
+        return cls(segment_ids, segment_pos)
+
+    @jax.custom_vjp
+    def fake_fused_attn(q, k, v):
+      # Mirrors TE FusedAttnFwdPrimitive.abstract rank-changing aval.update calls.
+      _ = jax.typeof(q).update(shape=(0,), dtype=jnp.float32)
+      _ = jax.typeof(q).update(shape=(16,), dtype=jnp.uint8)
+      scores = jnp.einsum("bshd,bthd->bhst", q.astype(jnp.float32), k.astype(jnp.float32))
+      return jnp.einsum("bhst,bthv->bshv", jax.nn.softmax(scores, axis=-1), v.astype(jnp.float32)).astype(q.dtype)
+
+    def _fwd(q, k, v):
+      return fake_fused_attn(q, k, v), (q, k, v)
+
+    def _bwd(res, dy):
+      q, k, v = res
+      # Mirrors TE FusedAttnBwdPrimitive.abstract rank-changing aval.update calls.
+      _ = jax.typeof(q).update(shape=(16,), dtype=jnp.uint8)
+      _ = jax.typeof(q).update(shape=(0,), dtype=jnp.float32)
+      _, vjp_fn = jax.vjp(
+          lambda a, b, c: jnp.einsum(
+              "bhst,bthv->bshv",
+              jax.nn.softmax(jnp.einsum("bshd,bthd->bhst", a.astype(jnp.float32), b.astype(jnp.float32)), axis=-1),
+              c.astype(jnp.float32),
+          ).astype(a.dtype),
+          q,
+          k,
+          v,
+      )
+      return vjp_fn(dy)
+
+    fake_fused_attn.defvjp(_fwd, _bwd)
+
+    class FakeDotProductAttention(nn.Module):
+      """Minimal Linen stand-in for TE DotProductAttention."""
+
+      head_dim: int
+      num_attention_heads: int
+      num_gqa_groups: int
+      attn_mask_type: str
+      attn_bias_type: str
+      attention_dropout: float
+      dropout_rng_name: str
+      dtype: object
+      float32_logits: bool
+      qkv_layout: str
+      scale_factor: float
+      transpose_batch_sequence: bool
+      window_size: object
+      context_parallel_causal_load_balanced: bool
+      context_parallel_axis: str
+      context_parallel_strategy: str
+      max_segments_per_seq: int
+      softmax_type: str
+
+      @nn.compact
+      def __call__(self, q, k, v, sequence_descriptor=None):
+        del sequence_descriptor
+        out = fake_fused_attn(q, k, v)
+        if self.softmax_type == "learnable":
+          offset = self.param("softmax_offset", nn.initializers.zeros, (1, q.shape[2], 1, 1), jnp.float32)
+          out = out + offset.transpose(0, 2, 1, 3).astype(out.dtype)
+        if self.attention_dropout > 0.0:
+          key = self.make_rng(self.dropout_rng_name)
+          keep = jax.random.bernoulli(key, 1.0 - self.attention_dropout, out.shape)
+          out = out * keep.astype(out.dtype)
+        return out
+
+    transformer_module = types.ModuleType("transformer_engine.jax.flax.transformer")
+    transformer_module.DotProductAttention = FakeDotProductAttention
+    attention_module = types.ModuleType("transformer_engine.jax.attention")
+    attention_module.SequenceDescriptor = FakeSequenceDescriptor
+    fake_modules = {
+        "transformer_engine": types.ModuleType("transformer_engine"),
+        "transformer_engine.jax": types.ModuleType("transformer_engine.jax"),
+        "transformer_engine.jax.flax": types.ModuleType("transformer_engine.jax.flax"),
+        "transformer_engine.jax.flax.transformer": transformer_module,
+        "transformer_engine.jax.attention": attention_module,
+    }
+
+    def _make_op(mesh, shard_mode, *, packing=False, head_dim=6, dropout_rate=0.0, rngs=None):
+      cfg = types.SimpleNamespace(
+          context_sharding="context",
+          context_parallel_strategy="ring",
+          context_parallel_load_balance=False,
+          packing=packing,
+          dataset_type="grain" if packing else "synthetic",
+          max_segments_per_seq=4 if packing else 1,
+          head_dim=head_dim,
+          attention_kernel="cudnn_flash_te",
+          shard_mode=shard_mode,
+          enable_batch_split=False,
+          debug_sharding=False,
+      )
+      return AttentionOp(
+          config=cfg,
+          mesh=mesh,
+          attention_kernel="cudnn_flash_te",
+          max_target_length=4,
+          num_query_heads=2,
+          num_kv_heads=2,
+          dtype=jnp.bfloat16,
+          dropout_rate=dropout_rate,
+          attention_type=AttentionType.MLA,
+          rngs=rngs,
+      )
+
+    exp_mesh = jax.make_mesh(
+        (2, 2, 1),
+        ("fsdp", "expert", "context"),
+        axis_types=(AxisType.Explicit, AxisType.Explicit, AxisType.Explicit),
+        devices=jax.devices()[:4],
+    )
+    auto_mesh = jax.make_mesh(
+        (2, 2, 1),
+        ("fsdp", "expert", "context"),
+        axis_types=(AxisType.Auto, AxisType.Auto, AxisType.Auto),
+        devices=jax.devices()[:4],
+    )
+    qkv_spec = PartitionSpec(("fsdp", "expert"), None, None, None)
+    seg_spec = PartitionSpec(("fsdp", "expert"), None)
+    keys = jax.random.split(jax.random.PRNGKey(0), 3)
+    q_base = jax.random.normal(keys[0], (4, 4, 2, 6), dtype=jnp.bfloat16)
+    k_base = jax.random.normal(keys[1], (4, 4, 2, 6), dtype=jnp.bfloat16)
+    v_base = jax.random.normal(keys[2], (4, 4, 2, 4), dtype=jnp.bfloat16)  # MLA-style q_head_dim != v_head_dim.
+    seg_base = jnp.ones((4, 4), dtype=jnp.int32)
+    pos_base = jnp.broadcast_to(jnp.arange(4, dtype=jnp.int32)[None, :], (4, 4))
+
+    with mock.patch.dict(sys.modules, fake_modules):
+      # AUTO mode must not invoke auto_axes.
+      with (
+          jax.set_mesh(auto_mesh),
+          mock.patch.object(jax.sharding, "auto_axes", side_effect=AssertionError("unexpected auto_axes in AUTO mode")),
+      ):
+        op_auto = _make_op(auto_mesh, ShardMode.AUTO)
+        qa = jax.device_put(q_base, NamedSharding(auto_mesh, qkv_spec))
+        ka = jax.device_put(k_base, NamedSharding(auto_mesh, qkv_spec))
+        va = jax.device_put(v_base, NamedSharding(auto_mesh, qkv_spec))
+        (_, (out_auto,)), grads_auto = jax.jit(
+            jax.value_and_grad(
+                lambda q_, k_, v_: (
+                    jnp.sum((y := op_auto.cudnn_flash_attention(q_, k_, v_, None, None)).astype(jnp.float32)),
+                    (y,),
+                ),
+                argnums=(0, 1, 2),
+                has_aux=True,
+            )
+        )(qa, ka, va)
+
+      # EXPLICIT mode: synthetic (array mask), packed (SequenceDescriptor pytree), and sinks + dropout.
+      with jax.set_mesh(exp_mesh):
+        qe = jax.device_put(q_base, NamedSharding(exp_mesh, qkv_spec))
+        ke = jax.device_put(k_base, NamedSharding(exp_mesh, qkv_spec))
+        ve = jax.device_put(v_base, NamedSharding(exp_mesh, qkv_spec))
+        sege = jax.device_put(seg_base, NamedSharding(exp_mesh, seg_spec))
+        pose = jax.device_put(pos_base, NamedSharding(exp_mesh, seg_spec))
+
+        for packing in (False, True):
+          with self.subTest(packing=packing):
+            op_exp = _make_op(exp_mesh, ShardMode.EXPLICIT, packing=packing)
+            seen_specs = []
+
+            def _exp_loss(q_, k_, v_, s_, p_, _op=op_exp):
+              y = _op.cudnn_flash_attention(q_, k_, v_, s_, p_)
+              seen_specs.append(jax.typeof(y).sharding.spec)  # pylint: disable=cell-var-from-loop
+              return jnp.sum(y.astype(jnp.float32)), y
+
+            (_, out_exp), grads_exp = jax.jit(jax.value_and_grad(_exp_loss, argnums=(0, 1, 2), has_aux=True))(
+                qe, ke, ve, sege if packing else None, pose if packing else None
+            )
+            self.assertEqual(out_exp.shape, (4, 4, 2, 4))
+            self.assertEqual(seen_specs, [qkv_spec])
+            self.assertEqual(out_exp.sharding.spec, qkv_spec)
+            np.testing.assert_allclose(np.asarray(out_exp, np.float32), np.asarray(out_auto, np.float32), atol=1e-2)
+            for ge, ga in zip(grads_exp, grads_auto):
+              self.assertEqual(ge.sharding.spec, qkv_spec)
+              np.testing.assert_allclose(np.asarray(ge, np.float32), np.asarray(ga, np.float32), atol=1e-2)
+
+        with self.subTest("sinks_and_dropout"):
+          sinks = jax.device_put(
+              jnp.array([0.1, -0.2], dtype=jnp.float32), NamedSharding(exp_mesh, PartitionSpec("expert"))
+          )
+          v_same = jax.device_put(k_base, NamedSharding(exp_mesh, qkv_spec))
+
+          @jax.jit
+          def _run_sinks(q_, k_, v_, s_):
+            def _loss(qi, ki, vi, si):
+              rngs = nnx.Rngs(params=0, aqt=1, dropout=2)
+              op_s = _make_op(exp_mesh, ShardMode.EXPLICIT, head_dim=6, dropout_rate=0.1, rngs=rngs)
+              y = op_s.cudnn_flash_attention(qi, ki, vi, None, None, sinks=si)
+              return (
+                  jnp.sum(y.astype(jnp.float32)),
+                  (rngs.params.count[...], rngs.aqt.count[...], rngs.dropout.count[...]),
+              )
+
+            (_, counts), (dq_i, ds_i) = jax.value_and_grad(_loss, argnums=(0, 3), has_aux=True)(q_, k_, v_, s_)
+            return dq_i, ds_i, counts
+
+          dq_s, ds, (params_count, aqt_count, dropout_count) = _run_sinks(qe, ke, v_same, sinks)
+          self.assertEqual(dq_s.sharding.spec, qkv_spec)
+          self.assertEqual(ds.sharding.spec, PartitionSpec("expert"))
+          self.assertTrue(bool(jnp.all(jnp.isfinite(ds))))
+          self.assertEqual(int(params_count), 1)
+          self.assertEqual(int(aqt_count), 1)
+          self.assertEqual(int(dropout_count), 0)
+
+        with self.subTest("mixed_manual_explicit"):
+          op_mix = _make_op(exp_mesh, ShardMode.EXPLICIT, packing=True)
+          mix_seg_spec = PartitionSpec("fsdp", None)
+          # (batch=4, seq=4, heads=2, dim=6/4): shard_map makes `fsdp` Manual while `expert` stays Explicit.
+          qm = jax.device_put(q_base, NamedSharding(exp_mesh, PartitionSpec("fsdp", None, "expert", None)))
+          km = jax.device_put(k_base, NamedSharding(exp_mesh, PartitionSpec("fsdp", None, "expert", None)))
+          vm = jax.device_put(v_base, NamedSharding(exp_mesh, PartitionSpec("fsdp", None, "expert", None)))
+          segm = jax.device_put(seg_base, NamedSharding(exp_mesh, mix_seg_spec))
+          posm = jax.device_put(pos_base, NamedSharding(exp_mesh, mix_seg_spec))
+          inner_specs = []
+
+          @functools.partial(
+              jax.shard_map,
+              mesh=exp_mesh.abstract_mesh,
+              axis_names=frozenset({"fsdp"}),
+              in_specs=(
+                  PartitionSpec("fsdp", None, None, None),
+                  PartitionSpec("fsdp", None, None, None),
+                  PartitionSpec("fsdp", None, None, None),
+                  PartitionSpec("fsdp", None),
+                  PartitionSpec("fsdp", None),
+              ),
+              out_specs=PartitionSpec("fsdp", None, None, None),
+              check_vma=False,
+          )
+          def _partial_smap(ql, kl, vl, segl, posl):
+            yl = op_mix.cudnn_flash_attention(ql, kl, vl, segl, posl)
+            inner_specs.append(jax.typeof(yl).sharding.spec)
+            return yl
+
+          ym = jax.jit(_partial_smap)(qm, km, vm, segm, posm)
+          self.assertEqual(inner_specs, [PartitionSpec(None, None, "expert", None)])
+          self.assertEqual(ym.sharding.spec, PartitionSpec("fsdp", None, "expert", None))
+          np.testing.assert_allclose(np.asarray(ym, np.float32), np.asarray(out_auto, np.float32), atol=1e-2)
+
+  def test_explicit_shard_mode_custom_partitioning_via_aot_compile_step(self):
+    """Compiles a TE-style custom_partitioning op via aot_compile_step under an Explicit mesh."""
+    if jax.device_count() < 4:
+      self.skipTest(f"needs >= 4 devices, got {jax.device_count()}")
+
+    # pylint: disable=import-outside-toplevel
+    from jax.experimental.custom_partitioning import SdyShardingRule, custom_partitioning
+    from jax.extend import core as jax_core
+    from jax.interpreters import mlir
+    from maxtext.utils import train_utils
+
+    partition_meshes = []
+
+    def _impl(q, k, v, mask):
+      # Extra op inside the callback mirrors TE's `generate_cu_seqlen`, which previously gained an
+      # unstripped `Sharding` custom call when compiled under an ambient Explicit abstract mesh.
+      lens = jnp.cumsum(jnp.sum(mask, axis=(1, 2, 3, 4), dtype=jnp.int32))
+      scores = jnp.einsum("bshd,bthd->bhst", q.astype(jnp.float32), k.astype(jnp.float32))
+      out = jnp.einsum("bhst,bthv->bshv", jax.nn.softmax(scores, axis=-1), v.astype(jnp.float32))
+      return (out + 0.0 * lens[:, None, None, None]).astype(q.dtype)
+
+    outer_p = jax_core.Primitive("test_te_fused_attn_explicit_wrapper")
+    sys.modules["jax._src.dispatch"].prim_requires_devices_during_lowering.add(outer_p)
+    self.addCleanup(sys.modules["jax._src.dispatch"].prim_requires_devices_during_lowering.discard, outer_p)
+    outer_p.def_impl(_impl)
+
+    def _abstract(q_aval, _k_aval, v_aval, _m_aval):
+      _ = q_aval.update(shape=(0,), dtype=jnp.float32)
+      return q_aval.update(shape=(*q_aval.shape[:-1], v_aval.shape[-1]), dtype=q_aval.dtype)
+
+    outer_p.def_abstract_eval(_abstract)
+
+    def _partition(_mesh, arg_shapes, result_shape):
+      cur = jax.sharding.get_abstract_mesh()
+      partition_meshes.append((cur.axis_names, cur.axis_types))
+      q_sh = arg_shapes[0].sharding
+      m_sh = NamedSharding(q_sh.mesh, PartitionSpec(q_sh.spec[0], None, None, None, None))
+      arg_shardings = (q_sh, arg_shapes[1].sharding, arg_shapes[2].sharding, m_sh)
+      return _mesh, _impl, q_sh, arg_shardings
+
+    outer_lower = custom_partitioning(_impl)
+    outer_lower.def_partition(
+        partition=_partition,
+        sharding_rule=SdyShardingRule(
+            (("b", "s", "h", "d"), ("b", "t", "h", "d"), ("b", "t", "h", "v"), ("b", "w", "x", "y", "z")),
+            (("b", "s", "h", "v"),),
+        ),
+    )
+    mlir.register_lowering(outer_p, mlir.lower_fun(outer_lower, multiple_results=False))
+
+    class FakeCpDpa(nn.Module):
+      """TE DotProductAttention stub backed by a custom_partitioning primitive."""
+
+      head_dim: int
+      num_attention_heads: int
+      num_gqa_groups: int
+      attn_mask_type: str
+      attn_bias_type: str
+      attention_dropout: float
+      dropout_rng_name: str
+      dtype: object
+      float32_logits: bool
+      qkv_layout: str
+      scale_factor: float
+      transpose_batch_sequence: bool
+      window_size: object
+      context_parallel_causal_load_balanced: bool
+      context_parallel_axis: str
+      context_parallel_strategy: str
+      max_segments_per_seq: int
+      softmax_type: str
+
+      @nn.compact
+      def __call__(self, q, k, v, sequence_descriptor=None):
+        return outer_p.bind(q, k, v, sequence_descriptor)
+
+    transformer_module = types.ModuleType("transformer_engine.jax.flax.transformer")
+    transformer_module.DotProductAttention = FakeCpDpa
+    attention_module = types.ModuleType("transformer_engine.jax.attention")
+    attention_module.SequenceDescriptor = object
+    fake_modules = {
+        "transformer_engine": types.ModuleType("transformer_engine"),
+        "transformer_engine.jax": types.ModuleType("transformer_engine.jax"),
+        "transformer_engine.jax.flax": types.ModuleType("transformer_engine.jax.flax"),
+        "transformer_engine.jax.flax.transformer": transformer_module,
+        "transformer_engine.jax.attention": attention_module,
+    }
+
+    exp_mesh = jax.make_mesh(
+        (2, 2, 1),
+        ("fsdp", "expert", "context"),
+        axis_types=(AxisType.Explicit, AxisType.Explicit, AxisType.Explicit),
+        devices=jax.devices()[:4],
+    )
+    qkv_spec = PartitionSpec(("fsdp", "expert"), None, None, None)
+    qkv_sh = NamedSharding(exp_mesh, qkv_spec)
+    cfg = types.SimpleNamespace(
+        context_sharding="context",
+        context_parallel_strategy="ring",
+        context_parallel_load_balance=False,
+        packing=False,
+        dataset_type="synthetic",
+        max_segments_per_seq=1,
+        head_dim=6,
+        attention_kernel="cudnn_flash_te",
+        shard_mode=ShardMode.EXPLICIT,
+        enable_batch_split=False,
+        debug_sharding=False,
+    )
+    op = AttentionOp(
+        config=cfg,
+        mesh=exp_mesh,
+        attention_kernel="cudnn_flash_te",
+        max_target_length=4,
+        num_query_heads=2,
+        num_kv_heads=2,
+        dtype=jnp.bfloat16,
+        attention_type=AttentionType.MLA,
+    )
+    p_step = jax.jit(lambda q_, k_, v_: op.cudnn_flash_attention(q_, k_, v_, None, None))
+    keys = jax.random.split(jax.random.PRNGKey(1), 3)
+    for v_dim in (6, 4):
+      with self.subTest(v_dim=v_dim):
+        partition_meshes.clear()
+        q_arr = jax.device_put(jax.random.normal(keys[0], (4, 4, 2, 6), dtype=jnp.bfloat16), qkv_sh)
+        k_arr = jax.device_put(jax.random.normal(keys[1], (4, 4, 2, 6), dtype=jnp.bfloat16), qkv_sh)
+        v_arr = jax.device_put(jax.random.normal(keys[2], (4, 4, 2, v_dim), dtype=jnp.bfloat16), qkv_sh)
+        lower_args = tuple(jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=qkv_sh) for a in (q_arr, k_arr, v_arr))
+        with mock.patch.dict(sys.modules, fake_modules), jax.set_mesh(exp_mesh):
+          train_utils.aot_compile_step(p_step, lower_args)
+          self.assertEqual(len(partition_meshes), 1)
+          self.assertEqual(partition_meshes[0][0], exp_mesh.axis_names)
+          self.assertEqual(partition_meshes[0][1], (AxisType.Auto,) * 3)
+          # Subsequent call with concrete arrays inside set_mesh must hit the compiled cache.
+          out = p_step(q_arr, k_arr, v_arr)
+          self.assertEqual(len(partition_meshes), 1)
+          self.assertEqual(out.shape, (4, 4, 2, v_dim))
+          self.assertEqual(out.sharding.spec, qkv_spec)
+          self.assertTrue(bool(jnp.all(jnp.isfinite(out))))
 
 
 class CudnnFlashJaxTrainingTest(unittest.TestCase):

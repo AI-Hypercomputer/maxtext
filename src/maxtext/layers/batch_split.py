@@ -52,10 +52,12 @@ from typing import Any, Callable
 from flax import nnx
 import jax
 from jax.experimental.layout import Layout, with_layout_constraint
+import jax.extend.core
 import jax.numpy as jnp
 from jax.sharding import NamedSharding, PartitionSpec as P
 from maxtext.common.common_types import MODEL_MODE_TRAIN, ShardMode
 from maxtext.layers import batch_split_auto
+from maxtext.layers import batch_split_ragged
 from maxtext.layers import fsdp_prefetch
 from maxtext.layers import moe
 from maxtext.layers import quantizations
@@ -283,22 +285,49 @@ def _zeros_like_with_sharding(x):
   return jnp.zeros_like(x)
 
 
+def _zeros_from_sds(tree):
+  return jax.tree.map(lambda s: jnp.zeros(s.shape, s.dtype, out_sharding=getattr(s, "sharding", None)), tree)
+
+
 def _used_var_indices(closed_jaxpr, invar_slice: slice) -> tuple[int, ...]:
-  """Returns indices within `invar_slice` of jaxpr invars actually referenced by any equation or output."""
+  """Returns indices within `invar_slice` of jaxpr invars referenced by any equation (incl. nested) or output."""
   target_vars = closed_jaxpr.jaxpr.invars[invar_slice]
   # Key by object id because jaxpr eqns may contain unhashable `Literal` invars.
   var_to_idx = {id(v): i for i, v in enumerate(target_vars)}
   used = set()
-  for eqn in closed_jaxpr.jaxpr.eqns:
-    for v in eqn.invars:
+  stack = [closed_jaxpr.jaxpr]
+  while stack:
+    jaxpr = stack.pop()
+    for eqn in jaxpr.eqns:
+      for v in eqn.invars:
+        idx = var_to_idx.get(id(v))
+        if idx is not None:
+          used.add(idx)
+      stack.extend(jax.extend.core.jaxprs_in_params(eqn.params))
+    for v in jaxpr.outvars:
       idx = var_to_idx.get(id(v))
       if idx is not None:
         used.add(idx)
-  for v in closed_jaxpr.jaxpr.outvars:
-    idx = var_to_idx.get(id(v))
-    if idx is not None:
-      used.add(idx)
   return tuple(sorted(used))
+
+
+def _should_skip_dispatch_remat(
+    *,
+    ragged_a2a: bool,
+    has_x_scale: bool,
+    x_val_ag_sample: Any,
+    experts_subfn: _RematSubfn,
+    experts_acc_subfn: _RematSubfn | None,
+    x_scale_ag_sample: Any = None,
+) -> bool:
+  """Returns True when ragged `dispatch_remat` can be skipped because expert backward never reads dispatch outputs."""
+  if not ragged_a2a or len(jax.tree_util.tree_leaves(x_val_ag_sample)) != 1:
+    return False
+  if has_x_scale and (x_scale_ag_sample is None or len(jax.tree_util.tree_leaves(x_scale_ag_sample)) != 1):
+    return False
+  invar_end = 2 if has_x_scale else 1
+  subfns = (experts_subfn,) if experts_acc_subfn is None else (experts_subfn, experts_acc_subfn)
+  return all(sf.has_saved and not _used_var_indices(sf.bwd_jaxpr, slice(0, invar_end)) for sf in subfns)
 
 
 _PASSTHROUGH_PRIMITIVES = frozenset(
@@ -551,6 +580,10 @@ class _BatchSplitCtx:
   lb_weights_fn: Callable | None = None
   auto: Any = None  # batch_split_auto.AutoUnit derived from the layer's __call__
   ragged_a2a: bool = False
+  # Per-leaf `(dim, axes)` overrides for gathering FSDP-co-sharded `expert` weights when `fsdp == 1`.
+  ep_gather_specs: tuple[tuple[int, tuple[str, ...]] | None, ...] = ()
+  ep_layer_shardings: tuple[Any, ...] = ()
+  gather_dtypes: tuple[Any, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -576,6 +609,47 @@ class _CapturedBwdBundle:
   dispatch_fwd: Any  # ClosedJaxpr
   dispatch_bwd: Any  # ClosedJaxpr
   combine_bwd: Any  # ClosedJaxpr
+  route_res_treedef: Any = None
+  route_ag_sds: Any = None
+  skip_dispatch_remat: bool = False
+  x_val_ag_sds: Any = None
+  x_scale_ag_sds: Any = None
+
+
+def _should_offload_layer_inputs(config) -> bool:
+  """Returns True when `decoder_layer_input='offload'` applies under `remat_policy='custom'`."""
+  return (
+      getattr(config, "decoder_layer_input", "device") == "offload"
+      and getattr(config, "remat_policy", "custom") == "custom"
+  )
+
+
+def _effective_param_scan_axis(ctx: _BatchSplitCtx) -> int:
+  """Returns the in-place parameter scan axis on non-TPU meshes, or 0 when moved layer-major."""
+  if ctx.scan_axis != 0 and not fsdp_prefetch.is_tpu_mesh(ctx.mesh):
+    return ctx.scan_axis
+  return 0
+
+
+def _param_scan_axis(x, scan_axis: int) -> int:
+  """Returns the scan dimension of stacked parameter leaf `x` (axis 0 when `ndim <= scan_axis`)."""
+  return scan_axis if scan_axis != 0 and getattr(x, "ndim", 0) > scan_axis else 0
+
+
+def _slice_param_at(tree, idx, scan_axis: int):
+  """Slices layer `idx` from a stacked parameter pytree along `scan_axis` (axis 0 when `ndim <= scan_axis`)."""
+  if scan_axis == 0:
+    return fsdp_prefetch._slice_at(tree, idx)  # pylint: disable=protected-access
+
+  def _slice_leaf(x):
+    ax = _param_scan_axis(x, scan_axis)
+    if ax == 0:
+      return x[idx]
+    if isinstance(idx, int):
+      return jax.lax.index_in_dim(x, idx, axis=ax, keepdims=False)
+    return jax.lax.dynamic_index_in_dim(x, idx, axis=ax, keepdims=False)
+
+  return jax.tree.map(_slice_leaf, tree)
 
 
 def _cast_replicated_reduced(w, mesh, red_axes: tuple[str, ...]):
@@ -664,6 +738,246 @@ def _candidate_reduction_axis_sets(x_pspec: P, mesh) -> list[tuple[str, ...]]:
   return out
 
 
+def _ep_in_and_gathered_specs(spec, ndim: int, mesh, dim: int, ax: tuple[str, ...]) -> tuple[P, P, P]:
+  """Returns `(padded_spec, in_spec, gathered_spec)` for gathering `ax` on `dim` when `fsdp == 1`."""
+  padded = P(*(tuple(spec) + (None,) * (ndim - len(tuple(spec)))))
+  size1_co = frozenset(a for a in _axes_for_dim(padded[dim]) if a in sharding.FSDP_CO_AXES and mesh.shape.get(a, 1) == 1)
+  in_spec = sharding.remove_mesh_axes_from_partition_spec(padded, size1_co, dims=(dim,)) if size1_co else padded
+  gathered_spec = sharding.remove_mesh_axes_from_partition_spec(in_spec, ax, dims=(dim,))
+  return padded, in_spec, gathered_spec
+
+
+def _weight_scatter_dim(ndim: int, mesh, src_spec, ep_spec: tuple[int, tuple[str, ...]] | None = None):
+  """Returns `(dim, gather_axes)` using `ep_spec` when provided, else `fsdp_prefetch._fsdp_scatter_dim`."""
+  if ep_spec is None:
+    return fsdp_prefetch._fsdp_scatter_dim(ndim, mesh, src_spec)  # pylint: disable=protected-access
+  dim, ax = ep_spec
+  if dim < 0 or dim >= ndim or not ax:
+    return None
+  padded = tuple(src_spec) + (None,) * (ndim - len(tuple(src_spec)))
+  active = tuple(a for a in _axes_for_dim(padded[dim]) if mesh.shape.get(a, 1) > 1)
+  if len(active) < len(ax) or active[len(active) - len(ax) :] != ax:
+    return None
+  return dim, ax
+
+
+def _strip_gather_sharding(src_sharding: NamedSharding, ndim: int, ep_spec: tuple[int, tuple[str, ...]] | None = None):
+  """Strips gathered axes from `src_sharding`, delegating to `remove_fsdp_from_sharding` when `ep_spec` is None."""
+  if ep_spec is None:
+    return sharding.remove_fsdp_from_sharding(src_sharding)
+  dim, ax = ep_spec
+  _, _, gathered_spec = _ep_in_and_gathered_specs(src_sharding.spec, ndim, src_sharding.mesh, dim, ax)
+  return NamedSharding(src_sharding.mesh, gathered_spec)
+
+
+def _gather_weight_leaf(
+    w,
+    mesh,
+    shard_mode: ShardMode,
+    debug_sharding: bool = False,
+    *,
+    src_sharding=None,
+    sparse_core_id: int | None = None,
+    dcn_axes: frozenset[str] = frozenset(),
+    ep_spec: tuple[int, tuple[str, ...]] | None = None,
+    gather_dtype=None,
+):
+  """All-gathers one per-layer weight leaf, handling FSDP-co-sharded `expert` dims when `ep_spec` is set."""
+  if ep_spec is None:
+    return fsdp_prefetch._apply_sharding_hint(  # pylint: disable=protected-access
+        w, mesh, shard_mode, debug_sharding, src_sharding=src_sharding, sparse_core_id=sparse_core_id, dcn_axes=dcn_axes
+    )
+  w_sharding = src_sharding or getattr(jax.typeof(w), "sharding", None) or getattr(w, "sharding", None)
+  if not isinstance(w_sharding, NamedSharding) or w_sharding.spec is None:
+    return w
+  src_sh = NamedSharding(mesh, w_sharding.spec)
+  scatter = _weight_scatter_dim(w.ndim, mesh, src_sh.spec, ep_spec=ep_spec)
+  if scatter is None:
+    return w
+  dim, ax = scatter
+  padded, in_spec, gathered_spec = _ep_in_and_gathered_specs(src_sh.spec, w.ndim, mesh, dim, ax)
+  if shard_mode != ShardMode.EXPLICIT:
+    w = jax.lax.with_sharding_constraint(w, src_sh)
+  if gather_dtype is not None and jnp.dtype(w.dtype) != jnp.dtype(gather_dtype):
+    w = w.astype(gather_dtype)
+  sc_id = None if bool(frozenset(ax) & dcn_axes) else sparse_core_id
+  ax_arg = ax if len(ax) > 1 else ax[0]
+  if shard_mode == ShardMode.EXPLICIT:
+    if tuple(in_spec) != tuple(padded):
+      w = jax.sharding.reshard(w, NamedSharding(mesh, in_spec))
+    extra = fsdp_prefetch._extra_batch_axes(mesh, in_spec, ax)  # pylint: disable=protected-access
+    gathered = tuple(gathered_spec) + (None,) * (w.ndim - len(tuple(gathered_spec)))
+
+    def gather_reduced(x):
+      x = fsdp_prefetch._sparse_core_all_gather(x, ax_arg, dim, sc_id, to="reduced")  # pylint: disable=protected-access
+      if extra:
+        x = jax.lax.pcast(x, extra if len(extra) > 1 else extra[0], to="reduced")
+      return x
+
+    return jax.shard_map(
+        gather_reduced,
+        mesh=mesh,
+        in_specs=in_spec,
+        out_specs=P(*gathered, reduced=frozenset(ax) | frozenset(extra)),
+    )(w)
+
+  return jax.shard_map(
+      lambda x: fsdp_prefetch._sparse_core_all_gather(x, ax_arg, dim, sc_id),  # pylint: disable=protected-access
+      mesh=mesh,
+      in_specs=in_spec,
+      out_specs=gathered_spec,
+      check_vma=False,
+  )(w)
+
+
+def _ep_gather_spec_for_variable(
+    var: Any, mesh, scan_axis: int, shard_mode: ShardMode, rules
+) -> tuple[tuple[int, tuple[str, ...]] | None, NamedSharding | None]:
+  """Returns `((dim, axes), layer_sharding)` for a non-routed leaf co-sharded onto `expert` when `fsdp == 1`.
+
+  Only matches leaves whose unfiltered logical-axis rule places an `FSDP_MESH_AXES` axis ahead of
+  `'expert'` (per `sharding.fsdp_axes_for_dim`, e.g. `embed`, `embed_attn`, `q_lora`, `kv_lora`)
+  and whose physical per-layer `PartitionSpec` lands on `'expert'` as its minor-most active axis.
+  Routed MoE `exp`-sharded weights and `ep-as-dp` rules never match and stay untouched.
+  """
+  if not isinstance(var, nnx.Variable):
+    return None, None
+  if getattr(getattr(var, "type", None), "__name__", "") == "_overwrite_with_gradient":
+    return None, None
+  val = var.get_value()
+  ndim = getattr(val, "ndim", 0)
+  if ndim < 2 or not hasattr(val, "shape") or not jnp.issubdtype(val.dtype, jnp.floating):
+    return None, None
+  meta = var.get_metadata()
+  names = next((meta[k] for k in ("out_sharding", "sharding", "sharding_names") if meta.get(k) is not None), None)
+  scan_name = meta.get(nnx.PARTITION_NAME)
+  expected_scan_pos = scan_axis if ndim > scan_axis else 0
+  if names is None or len(names) != ndim or scan_name is None or names[expected_scan_pos] != scan_name:
+    return None, None
+  layer_names = tuple(names[:expected_scan_pos]) + tuple(names[expected_scan_pos + 1 :])
+  layer_shape = val.shape[:expected_scan_pos] + val.shape[expected_scan_pos + 1 :]
+  groups = [tuple(n) if isinstance(n, sharding.CompoundLogicalAxis) else (n,) for n in layer_names]
+  flat_names = tuple(n for g in groups for n in g)
+  flat_spec = sharding.logical_to_spec(flat_names, rules=rules)
+  if flat_spec is None:
+    return None, None
+  flat_list = list(flat_spec)
+  candidate_dims: dict[int, frozenset[str]] = {}
+  for d, g in enumerate(groups):
+    resolved, flat_list = flat_list[: len(g)], flat_list[len(g) :]
+    # Check each logical name independently so a compound dim like `("embed_moe", "exp")` cannot pull in `exp`.
+    rule_co = frozenset(a for item in resolved for a in sharding.fsdp_axes_for_dim(item))
+    if "expert" in rule_co:
+      candidate_dims[d] = rule_co
+  if not candidate_dims:
+    return None, None
+  if shard_mode == ShardMode.EXPLICIT:
+    layer_sh = _per_layer_sharding_at_axis(val, mesh, scan_axis)
+    if layer_sh is None or layer_sh.spec is None or layer_sh.spec.reduced or layer_sh.spec.unreduced:
+      return None, None
+  else:
+    meta_spec = sharding.logical_to_mesh_axes(layer_names, mesh, rules=rules)
+    if meta_spec is None:
+      return None, None
+    layer_sh = NamedSharding(mesh, meta_spec)
+  padded = tuple(layer_sh.spec) + (None,) * max(0, len(layer_names) - len(layer_sh.spec))
+  for j, entry in enumerate(padded):
+    act_j = tuple(a for a in _axes_for_dim(entry) if mesh.shape.get(a, 1) > 1)
+    if act_j and layer_shape[j] % math.prod(mesh.shape[a] for a in act_j) != 0:
+      return None, None
+  matches = []
+  for d, rule_co in candidate_dims.items():
+    active = tuple(a for a in _axes_for_dim(padded[d]) if mesh.shape.get(a, 1) > 1)
+    gather_axes = tuple(a for a in active if a in rule_co)
+    if "expert" in gather_axes and active[len(active) - len(gather_axes) :] == gather_axes:
+      matches.append((d, gather_axes))
+  if len(matches) != 1:
+    return None, None
+  return matches[0], layer_sh
+
+
+def _resolve_ep_weight_dedup(params, mesh, scan_axis: int, config):
+  """Finds non-routed `expert`-sharded param leaves eligible for once-per-layer gather when `fsdp == 1`."""
+  if fsdp_prefetch.mesh_uses_fsdp(mesh) or mesh.shape.get("expert", 1) <= 1:
+    return (), ()
+  rules = sharding.get_logical_axis_rules() or getattr(config, "logical_axis_rules", ())
+  if not rules:
+    return (), ()
+  specs: list[tuple[int, tuple[str, ...]] | None] = []
+  shardings: list[NamedSharding | None] = []
+  for var in jax.tree_util.tree_leaves(params, is_leaf=lambda x: isinstance(x, nnx.Variable)):
+    n_sub = len(jax.tree_util.tree_leaves(var))
+    if n_sub == 1:
+      sp, sh = _ep_gather_spec_for_variable(var, mesh, scan_axis, config.shard_mode, rules)
+      specs.append(sp)
+      shardings.append(sh)
+    elif n_sub > 1:
+      specs.extend([None] * n_sub)
+      shardings.extend([None] * n_sub)
+  if not any(sp is not None for sp in specs):
+    return (), ()
+  return tuple(specs), (() if config.shard_mode == ShardMode.EXPLICIT else tuple(shardings))
+
+
+def _infer_ep_gather_dtypes(plan, params, ep_gather_specs, params_leaves, config) -> tuple[Any, ...]:
+  """Narrows EP-deduped weights to `config.dtype` before gather when every consumer already casts to it.
+
+  Prevents master-weight `float32` parameters (with `dtype='bfloat16'`) from moving 2x bytes in the
+  explicit all-gather and reduce-scatter while leaving intentionally higher-precision weights (e.g.
+  `float32` projections) untouched.
+  """
+  compute_dtype = jnp.dtype(config.dtype)
+  if plan is None or not ep_gather_specs or not jnp.issubdtype(compute_dtype, jnp.floating):
+    return ()
+  moe_path = tuple(str(x) for x in plan.record.path)
+  path_leaves, _ = jax.tree_util.tree_flatten_with_path(params)
+  regions = [(plan.region_a, 1)]
+  if plan.s_mode == "engine" and plan.region_s is not None:
+    regions.append((plan.region_s, 1))
+
+  def _only_cast_to_compute(w_idx: int) -> bool:
+    seen_use = 0
+    for reg, offset in regions:
+      w_pos = offset + w_idx
+      if w_pos >= len(reg.in_vars):
+        return False
+      w_var = reg.in_vars[w_pos]
+      if any(id(o) == id(w_var) for o in reg.out_vars):
+        return False
+      for _, jaxpr, r_in, _ in reg._runs:  # pylint: disable=protected-access
+        for rv, iv in zip(r_in, jaxpr.invars):
+          if id(rv) != id(w_var):
+            continue
+          if any(id(o) == id(iv) for o in jaxpr.outvars):
+            return False
+          for eqn in jaxpr.eqns:
+            if not any(id(a) == id(iv) for a in eqn.invars):
+              continue
+            if eqn.primitive is jax.lax.convert_element_type_p and jnp.dtype(eqn.params["new_dtype"]) == compute_dtype:
+              seen_use += 1
+            else:
+              return False
+    return seen_use > 0
+
+  out: list[Any] = []
+  for idx, (ep_spec, p, (leaf_path, _)) in enumerate(zip(ep_gather_specs, params_leaves, path_leaves)):
+    if ep_spec is None:
+      out.append(None)
+      continue
+    p_dtype = jnp.dtype(p.dtype)
+    str_path = tuple(fsdp_prefetch._path_key_str(k) for k in leaf_path)  # pylint: disable=protected-access
+    if (
+        jnp.issubdtype(p_dtype, jnp.floating)
+        and p_dtype.itemsize > compute_dtype.itemsize
+        and not (moe_path and str_path[: len(moe_path)] == moe_path)
+        and _only_cast_to_compute(idx)
+    ):
+      out.append(compute_dtype)
+    else:
+      out.append(None)
+  return tuple(out) if any(dt is not None for dt in out) else ()
+
+
 def _probe_replicated_reduction_axes(
     *,
     per_layer_params_leaves,
@@ -686,6 +1000,8 @@ def _probe_replicated_reduction_axes(
     dcn_axes: frozenset[str] = frozenset(),
     metadata_axis_names: tuple[str, ...] = ("layers",),
     auto: Any = None,
+    ep_gather_specs: Sequence[tuple[int, tuple[str, ...]] | None] = (),
+    gather_dtypes: Sequence[Any] = (),
 ) -> tuple[tuple[str, ...], ...]:
   """Probes replicated 2D+ parameter leaves to find safe `reduced=...` axes under `ShardMode.EXPLICIT`."""
   n_leaves = len(per_layer_params_leaves)
@@ -717,8 +1033,18 @@ def _probe_replicated_reduction_axes(
         if red_ax:
           x = _cast_replicated_reduced(x, mesh, red_ax)
         else:
-          x = fsdp_prefetch._apply_sharding_hint(  # pylint: disable=protected-access
-              x, mesh, shard_mode, debug_sharding, src_sharding=s, sparse_core_id=sparse_core_id, dcn_axes=dcn_axes
+          ep_sp = ep_gather_specs[idx] if idx < len(ep_gather_specs) else None
+          g_dt = gather_dtypes[idx] if idx < len(gather_dtypes) else None
+          x = _gather_weight_leaf(
+              x,
+              mesh,
+              shard_mode,
+              debug_sharding,
+              src_sharding=s,
+              sparse_core_id=sparse_core_id,
+              dcn_axes=dcn_axes,
+              ep_spec=ep_sp,
+              gather_dtype=g_dt,
           )
         gathered_l.append(x)
       kwargs_d = dict(
@@ -796,7 +1122,14 @@ def _probe_replicated_reduction_axes(
 
 
 def _batch_split_fsdp_reduce_scatter(
-    g, mesh, src_spec, gathered_spec, pad_minor=False, sparse_core_id=None, dcn_axes: frozenset[str] | None = None
+    g,
+    mesh,
+    src_spec,
+    gathered_spec,
+    pad_minor=False,
+    sparse_core_id=None,
+    dcn_axes: frozenset[str] | None = None,
+    ep_spec: tuple[int, tuple[str, ...]] | None = None,
 ):
   """FSDP reduce-scatter that moves any non-major scatter dim to axis 0 before SparseCore psum_scatter.
 
@@ -805,7 +1138,7 @@ def _batch_split_fsdp_reduce_scatter(
   moving `dim` to axis 0 across the `compute_on` boundary guarantees a major-most `scatter_dimension=0`
   SparseCore reduce-scatter for all ranks, not only 2D.
   """
-  scatter = fsdp_prefetch._fsdp_scatter_dim(g.ndim, mesh, src_spec)  # pylint: disable=protected-access
+  scatter = _weight_scatter_dim(g.ndim, mesh, src_spec, ep_spec=ep_spec)
   if scatter is None or not fsdp_prefetch._is_unreduced_over(  # pylint: disable=protected-access
       g, fsdp_prefetch._expected_unreduced_axes(mesh, src_spec, scatter[1])  # pylint: disable=protected-access
   ):
@@ -817,10 +1150,13 @@ def _batch_split_fsdp_reduce_scatter(
   spec = tuple(src_spec) + (None,) * (g.ndim - len(tuple(src_spec)))
   gathered = tuple(gathered_spec) + (None,) * (g.ndim - len(tuple(gathered_spec)))
   g_spec = jax.typeof(g).sharding.spec
+  is_tpu = fsdp_prefetch.is_tpu_mesh(mesh)
   minor_dim = 1 - dim if pad_minor and g.ndim == 2 else None
   orig_minor = g.shape[minor_dim] if minor_dim is not None and gathered[minor_dim] is None else None
-  padded_minor = fsdp_prefetch._sc_rs_padded_minor_size(orig_minor) if orig_minor is not None else None  # pylint: disable=protected-access
-  if padded_minor is None or padded_minor == orig_minor:
+  padded_minor = (
+      fsdp_prefetch._sc_rs_padded_minor_size(orig_minor) if is_tpu and orig_minor is not None else None  # pylint: disable=protected-access
+  )
+  if is_tpu and (padded_minor is None or padded_minor == orig_minor):
     g = fsdp_prefetch._pin_scatter_dim_major(g, dim)  # pylint: disable=protected-access
 
   def psum_scatter(x):
@@ -828,7 +1164,8 @@ def _batch_split_fsdp_reduce_scatter(
       pad_width = [(0, 0)] * x.ndim
       pad_width[minor_dim] = (0, padded_minor - orig_minor)
       x = fsdp_prefetch._pad_unreduced(x, pad_width, tuple(ax) + tuple(extra))  # pylint: disable=protected-access
-      x = fsdp_prefetch._pin_scatter_dim_major(x, dim)  # pylint: disable=protected-access
+      if is_tpu:
+        x = fsdp_prefetch._pin_scatter_dim_major(x, dim)  # pylint: disable=protected-access
     ax_name = ax if len(ax) > 1 else ax[0]
     use_sc = eff_sc_id is not None and eff_sc_id >= 0 and x.ndim >= 2
     reshape_2d_minor = None
@@ -876,14 +1213,22 @@ def _batch_split_fsdp_reduce_scatter(
       x = jax.lax.slice_in_dim(x, 0, orig_minor, axis=minor_dim)
     return x
 
-  return jax.shard_map(
+  out_spec = (
+      _ep_in_and_gathered_specs(spec, g.ndim, mesh, dim, ax)[1]
+      if ep_spec is not None
+      else jax.sharding.PartitionSpec(*spec)
+  )
+  out = jax.shard_map(
       psum_scatter,
       mesh=mesh,
       in_specs=jax.sharding.PartitionSpec(
           *gathered, unreduced=frozenset(ax) | frozenset(extra), unreduced_kind=g_spec.unreduced_kind
       ),
-      out_specs=jax.sharding.PartitionSpec(*spec),
+      out_specs=out_spec,
   )(g)
+  if ep_spec is not None and tuple(out_spec) != spec:
+    out = jax.sharding.reshard(out, NamedSharding(mesh, P(*spec)))
+  return out
 
 
 def _batch_split_setup(
@@ -897,7 +1242,9 @@ def _batch_split_setup(
     ctx: _BatchSplitCtx,
 ):
   """Rebuilds params/state and returns per-layer helpers + FSDP gather/RS closures."""
-  if ctx.scan_axis != 0:
+  is_tpu = fsdp_prefetch.is_tpu_mesh(ctx.mesh)
+  eff_scan_axis = ctx.scan_axis if ctx.scan_axis != 0 and not is_tpu else 0
+  if ctx.scan_axis != 0 and eff_scan_axis == 0:
     params_leaves = [
         jnp.moveaxis(p, ctx.scan_axis, 0) if getattr(p, "ndim", 0) > ctx.scan_axis else p for p in params_leaves
     ]
@@ -905,17 +1252,31 @@ def _batch_split_setup(
   state = jax.tree_util.tree_unflatten(ctx.state_treedef, state_leaves)
 
   if ctx.use_fsdp_prefetch:
-    layer_shardings = [fsdp_prefetch._per_layer_sharding(p, ctx.mesh) for p in params_leaves]  # pylint: disable=protected-access
-    pin_layout_flags = [
-        fsdp_prefetch._needs_minor_dim_layout_pin(p, s, ctx.mesh)  # pylint: disable=protected-access
-        for p, s in zip(params_leaves, layer_shardings)
-    ]
-    rep_red_axes = (
-        ctx.replicated_red_axes if len(ctx.replicated_red_axes) == len(params_leaves) else ((),) * len(params_leaves)
-    )
+    n_p = len(params_leaves)
+    has_ep_dedup = len(ctx.ep_gather_specs) == n_p
+    ep_specs = ctx.ep_gather_specs if has_ep_dedup else (None,) * n_p
+    orig_dtypes = tuple(getattr(p, "dtype", None) for p in params_leaves)
+    if has_ep_dedup and ctx.shard_mode != ShardMode.EXPLICIT and len(ctx.ep_layer_shardings) == n_p:
+      # Keep non-deduped leaves as `None` in auto mode so we never emit `P(None, ...)` replication constraints.
+      layer_shardings = [sh if sp is not None else None for sp, sh in zip(ep_specs, ctx.ep_layer_shardings)]
+    elif eff_scan_axis != 0:
+      layer_shardings = [_per_layer_sharding_at_axis(p, ctx.mesh, eff_scan_axis) for p in params_leaves]
+    else:
+      layer_shardings = [fsdp_prefetch._per_layer_sharding(p, ctx.mesh) for p in params_leaves]  # pylint: disable=protected-access
+    if has_ep_dedup:
+      pin_layout_flags = [
+          is_tpu and sp is not None and getattr(p, "ndim", 0) >= 4 and sp[0] == p.ndim - 2
+          for p, sp in zip(params_leaves, ep_specs)
+      ]
+    else:
+      pin_layout_flags = [
+          is_tpu and fsdp_prefetch._needs_minor_dim_layout_pin(p, s, ctx.mesh)  # pylint: disable=protected-access
+          for p, s in zip(params_leaves, layer_shardings)
+      ]
+    rep_red_axes = ctx.replicated_red_axes if len(ctx.replicated_red_axes) == n_p else ((),) * n_p
     weight_prefetch = _make_weight_prefetch_ops(
         ctx.params_treedef,
-        len(params_leaves),
+        n_p,
         use_fsdp_prefetch=True,
         layer_shardings=layer_shardings,
         pin_layout_flags=pin_layout_flags,
@@ -925,11 +1286,18 @@ def _batch_split_setup(
         debug_sharding=ctx.debug_sharding,
         sparse_core_id=ctx.sparse_core_id,
         dcn_axes=ctx.dcn_axes,
+        ep_gather_specs=ctx.ep_gather_specs,
+        gather_dtypes=ctx.gather_dtypes,
     )
     gather_fn = weight_prefetch.gather_all
     gather_fn.wp = weight_prefetch
 
-    def rs_one(g, s, tag, red_ax):
+    def _restore_dtype(arr, orig_dt):
+      if orig_dt is not None and jnp.issubdtype(arr.dtype, jnp.inexact) and jnp.dtype(arr.dtype) != jnp.dtype(orig_dt):
+        return arr.astype(orig_dt)
+      return arr
+
+    def rs_one(g, s, tag, red_ax, ep_spec, orig_dt):
       if s is None:
         return g
       if red_ax:
@@ -938,34 +1306,40 @@ def _batch_split_setup(
         )
         if out is not None:
           return out
-      if tag:
+      if tag or (ep_spec is not None and ctx.shard_mode == ShardMode.EXPLICIT):
         out = _batch_split_fsdp_reduce_scatter(
             g,
             ctx.mesh,
             s.spec,
-            sharding.remove_fsdp_from_sharding(s).spec,
+            _strip_gather_sharding(s, g.ndim, ep_spec=ep_spec).spec,
             sparse_core_id=ctx.sparse_core_id,
             dcn_axes=ctx.dcn_axes,
+            ep_spec=ep_spec,
         )
         if out is not None:
-          return out
-      scatter = fsdp_prefetch._fsdp_scatter_dim(g.ndim, ctx.mesh, s.spec)  # pylint: disable=protected-access
-      if scatter is not None and fsdp_prefetch._is_unreduced_over(  # pylint: disable=protected-access
-          g, fsdp_prefetch._expected_unreduced_axes(ctx.mesh, s.spec, scatter[1])  # pylint: disable=protected-access
+          return _restore_dtype(out, orig_dt) if ep_spec is not None else out
+      scatter = _weight_scatter_dim(g.ndim, ctx.mesh, s.spec, ep_spec=ep_spec)
+      if (
+          is_tpu
+          and scatter is not None
+          and fsdp_prefetch._is_unreduced_over(  # pylint: disable=protected-access
+              g, fsdp_prefetch._expected_unreduced_axes(ctx.mesh, s.spec, scatter[1])  # pylint: disable=protected-access
+          )
       ):
         g = fsdp_prefetch._pin_scatter_dim_major(g, scatter[0])  # pylint: disable=protected-access
-      return sharding.maybe_shard_with_name(g, s, ctx.shard_mode, debug_sharding=ctx.debug_sharding)
+      out = sharding.maybe_shard_with_name(g, s, ctx.shard_mode, debug_sharding=ctx.debug_sharding)
+      return _restore_dtype(out, orig_dt) if ep_spec is not None else out
 
     tag_cache = {}
 
     def tag_flags(leaves):
       if "flags" not in tag_cache:
         flags = []
-        for g, s, red_ax in zip(leaves, layer_shardings, rep_red_axes):
+        for g, s, red_ax, ep_spec in zip(leaves, layer_shardings, rep_red_axes, ep_specs):
           if red_ax:
             eligible = fsdp_prefetch._is_unreduced_over(g, red_ax)  # pylint: disable=protected-access
           else:
-            scatter = None if s is None else fsdp_prefetch._fsdp_scatter_dim(g.ndim, ctx.mesh, s.spec)  # pylint: disable=protected-access
+            scatter = None if s is None else _weight_scatter_dim(g.ndim, ctx.mesh, s.spec, ep_spec=ep_spec)
             eligible = scatter is not None and fsdp_prefetch._is_unreduced_over(  # pylint: disable=protected-access
                 g, fsdp_prefetch._expected_unreduced_axes(ctx.mesh, s.spec, scatter[1])  # pylint: disable=protected-access
             )
@@ -977,8 +1351,10 @@ def _batch_split_setup(
       leaves, treedef = jax.tree_util.tree_flatten(layer_grads)
       flags = tag_flags(leaves)
       out = [
-          rs_one(g, s, tag, red_ax) if which == "all" or (which == "tagged") == tag else g
-          for g, s, tag, red_ax in zip(leaves, layer_shardings, flags, rep_red_axes)
+          rs_one(g, s, tag, red_ax, ep_spec, orig_dt) if which == "all" or (which == "tagged") == tag else g
+          for g, s, tag, red_ax, ep_spec, orig_dt in zip(
+              leaves, layer_shardings, flags, rep_red_axes, ep_specs, orig_dtypes
+          )
       ]
       return jax.tree_util.tree_unflatten(treedef, out)
 
@@ -1034,9 +1410,16 @@ def _batch_split_setup(
   def attn_route_pure(x, layer_weights, layer_state, d_args, d_kwargs):
     return auto.attn_route(_merge_layer, _call_layer, x, layer_weights, layer_state, d_args, d_kwargs)
 
-  def dispatch_pure(moe_in, route_in, layer_state, template_w):
+  def dispatch_pure(moe_in, route_in, layer_state, template_w, route_res=None):
     layer = _merge_weightless_layer(layer_state, template_w)
-    return auto.moe(layer).batch_split_dispatch(moe_in, route_in)
+    moe_m = auto.moe(layer)
+    if route_res is not None:
+      return moe_m.batch_split_dispatch(
+          moe_in, route_in, precomputed_meta=route_res[1], precomputed_w_recv=route_res[0], defer_dequant=True
+      )
+    if ctx.ragged_a2a:
+      return moe_m.batch_split_dispatch(moe_in, route_in, defer_dequant=True)
+    return moe_m.batch_split_dispatch(moe_in, route_in)
 
   def dispatch_bwd_pure(moe_in, route_in, g_x_val_ag, g_route_ag_diff, route_ag, layer_state, template_w):
     layer = _merge_weightless_layer(layer_state, template_w)
@@ -1062,14 +1445,20 @@ def _batch_split_setup(
     layer = _merge_weightless_layer(layer_state, template_w)
     moe_m = auto.moe(layer)
     if route_ag is not None:
-      return moe_m.batch_split_combine(y_partial, moe_in_ref, route_ag=route_ag)
+      return moe_m.batch_split_combine(y_partial, moe_in_ref, route_ag=route_ag, prequantized=True)
     return moe_m.batch_split_combine(y_partial, moe_in_ref)
+
+  def quantize_combine_pure(y_partial, moe_in_ref, layer_state, template_w):
+    if not ctx.ragged_a2a:
+      return y_partial
+    layer = _merge_weightless_layer(layer_state, template_w)
+    return batch_split_ragged.quantize_combine_input(auto.moe(layer), y_partial, moe_in_ref)
 
   def combine_bwd_pure(g_out, moe_in_ref, route_ag, layer_state, template_w):
     layer = _merge_weightless_layer(layer_state, template_w)
     moe_m = auto.moe(layer)
     if route_ag is not None:
-      return moe_m.batch_split_combine_bwd(g_out, moe_in_ref, route_ag=route_ag)
+      return moe_m.batch_split_combine_bwd(g_out, moe_in_ref, route_ag=route_ag, defer_dequant=True)
     return moe_m.batch_split_combine_bwd(g_out, moe_in_ref, defer_dequant=True)
 
   def finalize_bias_pure(summed_counts, layer_state, template_w):
@@ -1093,6 +1482,7 @@ def _batch_split_setup(
       combine_pure,
       combine_bwd_pure,
       finalize_bias_pure,
+      quantize_combine_pure,
   )
 
 
@@ -1103,7 +1493,11 @@ def _like_sharding(g, ref):
   tensor parallelism the primal `moe_in` also carries `embed` on `tensor`, and the attention/route backward needs
   the cotangent in the primal's sharding.
   """
-  ref_s = getattr(jax.typeof(ref), "sharding", None)
+  ref_s = (
+      getattr(ref, "sharding", None)
+      if isinstance(ref, jax.ShapeDtypeStruct)
+      else getattr(jax.typeof(ref), "sharding", None)
+  )
   g_s = getattr(jax.typeof(g), "sharding", None)
   if not isinstance(ref_s, NamedSharding) or not isinstance(g_s, NamedSharding) or ref_s.spec == g_s.spec:
     return g
@@ -1173,6 +1567,8 @@ def _make_weight_prefetch_ops(
     debug_sharding: bool,
     sparse_core_id: int | None,
     dcn_axes: frozenset[str],
+    ep_gather_specs: Sequence[tuple[int, tuple[str, ...]] | None] = (),
+    gather_dtypes: Sequence[Any] = (),
 ) -> _WeightPrefetchOps:
   """Builds carry/local weight prefetch helpers for one scanned decoder stack.
 
@@ -1181,7 +1577,10 @@ def _make_weight_prefetch_ops(
   are sliced at the current layer index inside each iteration, avoiding redundant loop-carry
   copies and carry-buffer aliasing hazards.
   """
-  if use_fsdp_prefetch:
+  has_ep_dedup = len(ep_gather_specs) == n_leaves
+  if use_fsdp_prefetch and has_ep_dedup:
+    carry_mask = tuple((not red_ax) and (sp is not None) for sp, red_ax in zip(ep_gather_specs, rep_red_axes))
+  elif use_fsdp_prefetch:
     carry_mask = tuple(
         (not red_ax)
         and (
@@ -1203,6 +1602,21 @@ def _make_weight_prefetch_ops(
     red_ax = rep_red_axes[idx]
     if red_ax:
       x = _cast_replicated_reduced(x, mesh, red_ax)
+    elif has_ep_dedup:
+      ep_sp = ep_gather_specs[idx]
+      if ep_sp is not None:
+        g_dt = gather_dtypes[idx] if idx < len(gather_dtypes) else None
+        x = _gather_weight_leaf(
+            x,
+            mesh,
+            shard_mode,
+            debug_sharding,
+            src_sharding=layer_shardings[idx],
+            sparse_core_id=sparse_core_id,
+            dcn_axes=dcn_axes,
+            ep_spec=ep_sp,
+            gather_dtype=g_dt,
+        )
     else:
       x = fsdp_prefetch._apply_sharding_hint(  # pylint: disable=protected-access
           x, mesh, shard_mode, debug_sharding, sparse_core_id=sparse_core_id, dcn_axes=dcn_axes
@@ -1352,7 +1766,7 @@ def _build_captured_bwd_bundle(
     combine_bwd_jaxpr = jax.make_jaxpr(lambda g_out, m_ref, s_l: _combine_bwd_fn(g_out, m_ref, (), s_l))(
         g_x_sds, moe_in_sample, s_leaves_all
     )
-  has_deferred_combine_bwd = False if ragged_a2a else len(combine_bwd_jaxpr.out_avals) == 2
+  has_deferred_combine_bwd = len(combine_bwd_jaxpr.out_avals) == 2
   if has_deferred_combine_bwd:
     qval_sds = _aval_to_sds(combine_bwd_jaxpr.out_avals[0])
     g_y_part_sds = jax.ShapeDtypeStruct(
@@ -1473,15 +1887,46 @@ def _build_captured_bwd_bundle(
     )
 
   # 4. Trace dispatch_fwd_jaxpr & explicit SC0 dispatch_bwd_jaxpr:
-  def _dispatch_fwd_fn(m_in, r_diff, r_nd, s_l):
-    s_t = jax.tree_util.tree_unflatten(s_treedef, s_l)
-    w_t = jax.tree_util.tree_unflatten(w_treedef, w_leaves_all)
-    r_in = _merge_inexact(r_diff, r_nd, route_in_mask, route_in_treedef)
-    xv, xs, r_ag = dispatch_pure(m_in, r_in, s_t, w_t)
-    r_ag_d, r_ag_nd, _, _ = _split_inexact(r_ag)
-    return (xv, xs, r_ag_d), r_ag_nd
+  if ragged_a2a:
+    route_res_sample = batch_split_ragged.extract_route_residual(route_ag_sample)
+    route_res_leaves_sample, route_res_treedef = jax.tree_util.tree_flatten(route_res_sample)
+    route_ag_sds = jax.tree.map(_to_sds, route_ag_sample)
 
-  dispatch_fwd_jaxpr = jax.make_jaxpr(_dispatch_fwd_fn)(moe_in_sample, route_in_diff, route_in_nondiff, s_leaves_all)
+    def _dispatch_fwd_ragged_fn(m_in, r_diff, r_nd, r_res_leaves, s_l):
+      s_t = jax.tree_util.tree_unflatten(s_treedef, s_l)
+      w_t = jax.tree_util.tree_unflatten(w_treedef, w_leaves_all)
+      r_in = _merge_inexact(r_diff, r_nd, route_in_mask, route_in_treedef)
+      r_res = jax.tree_util.tree_unflatten(route_res_treedef, r_res_leaves)
+      xv, xs, r_ag = dispatch_pure(m_in, r_in, s_t, w_t, route_res=r_res)
+      r_ag_d, r_ag_nd, _, _ = _split_inexact(r_ag)
+      return (xv, xs, r_ag_d), r_ag_nd
+
+    dispatch_fwd_jaxpr = jax.make_jaxpr(_dispatch_fwd_ragged_fn)(
+        moe_in_sample, route_in_diff, route_in_nondiff, route_res_leaves_sample, s_leaves_all
+    )
+  else:
+    route_res_treedef = None
+    route_ag_sds = None
+
+    def _dispatch_fwd_fn(m_in, r_diff, r_nd, s_l):
+      s_t = jax.tree_util.tree_unflatten(s_treedef, s_l)
+      w_t = jax.tree_util.tree_unflatten(w_treedef, w_leaves_all)
+      r_in = _merge_inexact(r_diff, r_nd, route_in_mask, route_in_treedef)
+      xv, xs, r_ag = dispatch_pure(m_in, r_in, s_t, w_t)
+      r_ag_d, r_ag_nd, _, _ = _split_inexact(r_ag)
+      return (xv, xs, r_ag_d), r_ag_nd
+
+    dispatch_fwd_jaxpr = jax.make_jaxpr(_dispatch_fwd_fn)(moe_in_sample, route_in_diff, route_in_nondiff, s_leaves_all)
+  skip_dispatch_remat = _should_skip_dispatch_remat(
+      ragged_a2a=ragged_a2a,
+      has_x_scale=has_x_scale,
+      x_val_ag_sample=x_val_ag_sample,
+      x_scale_ag_sample=x_scale_ag_sample,
+      experts_subfn=experts_subfn,
+      experts_acc_subfn=experts_acc_subfn,
+  )
+  x_val_ag_sds = _to_sds(x_val_ag_sample) if skip_dispatch_remat else None
+  x_scale_ag_sds = _to_sds(x_scale_ag_sample) if (skip_dispatch_remat and has_x_scale) else None
 
   def _dispatch_bwd_fn(m_in, r_diff, r_nd, g_xv, g_rag_d, r_ag_leaves, s_l):
     s_t = jax.tree_util.tree_unflatten(s_treedef, s_l)
@@ -1593,6 +2038,11 @@ def _build_captured_bwd_bundle(
       dispatch_fwd=dispatch_fwd_jaxpr,
       dispatch_bwd=dispatch_bwd_jaxpr,
       combine_bwd=combine_bwd_jaxpr,
+      route_res_treedef=route_res_treedef,
+      route_ag_sds=route_ag_sds,
+      skip_dispatch_remat=skip_dispatch_remat,
+      x_val_ag_sds=x_val_ag_sds,
+      x_scale_ag_sds=x_scale_ag_sds,
   )
 
 
@@ -1765,6 +2215,7 @@ def _custom_vjp_batch_split_pipeline_fwd(
       combine_pure,
       combine_bwd_pure,
       finalize_bias_pure,
+      quantize_combine_pure,
   ) = _batch_split_setup(
       graphdef,
       params_leaves,
@@ -1777,10 +2228,11 @@ def _custom_vjp_batch_split_pipeline_fwd(
   )
   mb0_da, mb0_dk = mb0_consts
   mb1_da, mb1_dk = mb1_consts
+  eff_scan_axis = _effective_param_scan_axis(ctx)
   lb_weights = None if ctx.lb_weights_fn is None else ctx.lb_weights_fn(mb0_da, mb0_dk, mb1_da, mb1_dk)
-  w_template = fsdp_prefetch._slice_at(params, 0)  # pylint: disable=protected-access
+  w_template = _slice_param_at(params, 0, eff_scan_axis)
 
-  w_0 = gather_fn(fsdp_prefetch._slice_at(params, 0))  # pylint: disable=protected-access
+  w_0 = gather_fn(_slice_param_at(params, 0, eff_scan_axis))
   s_0 = fsdp_prefetch._slice_at(state, 0)  # pylint: disable=protected-access
 
   # Capture backward (and remat-saved forward) sub-function jaxprs once while Qwix/qpl interceptors are active.
@@ -1825,11 +2277,12 @@ def _custom_vjp_batch_split_pipeline_fwd(
       d_args = (xv, xs, r_d, w_sub) if bundle.has_x_scale else (xv, r_d, w_sub)
       o_args = (m_in, r_nd, s_l, da, dk)
       d_outs, cnt, saved = _eval_remat_fwd(subfn, d_args, o_args)
-      y_part = d_outs[0]
+      # Pre-quantize before `_phase_barrier` so fixed-scale combine fuses into unpermute while VJP stays unquantized.
+      y_part = quantize_combine_pure(d_outs[0], m_in, s_k, w_template)
       e_lb = d_outs[1] if bundle.has_exp_lb else None
       return y_part, e_lb, cnt, saved
     y_part, e_lb, cnt = experts_pure(m_in, xv, xs, r_ag, w_k, s_k, da, dk)
-    return y_part, e_lb, cnt, ()
+    return quantize_combine_pure(y_part, m_in, s_k, w_template), e_lb, cnt, ()
 
   def _fwd_shared(m_in, w_k, w_leaves, s_k):
     if bundle.shared_subfn.has_saved:
@@ -1879,7 +2332,12 @@ def _custom_vjp_batch_split_pipeline_fwd(
       lb_0 = _combine_layer_lb(seq_lb_0, seq_lb_1, exp_lb_0, exp_lb_1, lb_weights)
       summed_cnt_0, ov_0 = combine_microbatch_aux(cnt_0, cnt_1)
       bias_0 = finalize_bias_pure(summed_cnt_0, s_0_in, w_template)
-      res_0_out = (x0_in, x1_in, moe_in_0, route_in_0, moe_in_1, route_in_1)
+      if ctx.ragged_a2a:
+        rag_res_0 = batch_split_ragged.extract_route_residual(route_ag_0_f4)
+        rag_res_1 = batch_split_ragged.extract_route_residual(route_ag_1_out)
+        res_0_out = (x0_in, x1_in, moe_in_0, route_in_0, moe_in_1, route_in_1, rag_res_0, rag_res_1)
+      else:
+        res_0_out = (x0_in, x1_in, moe_in_0, route_in_0, moe_in_1, route_in_1)
       saved_0_out = (attn_sv_0, attn_sv_1, exp_sv_0, exp_sv_1, sh_sv_0, sh_sv_1)
       return x0_next, y_part_1, skip_shared_1, route_ag_1_out, res_0_out, saved_0_out, lb_0, (bias_0, ov_0)
 
@@ -1923,16 +2381,19 @@ def _custom_vjp_batch_split_pipeline_fwd(
       lb_k = _combine_layer_lb(seq_lb_0, seq_lb_1, exp_lb_0, exp_lb_1, lb_weights)
       summed_cnt_k, ov_k = combine_microbatch_aux(cnt_0, cnt_1)
       bias_k = finalize_bias_pure(summed_cnt_k, s_k, w_template)
-      res_k = (x0_k, x1_k, moe_in_0, route_in_0, moe_in_1, route_in_1)
+      if ctx.ragged_a2a:
+        rag_res_0 = batch_split_ragged.extract_route_residual(route_ag_0_f4)
+        rag_res_1 = batch_split_ragged.extract_route_residual(route_ag_1_out)
+        res_k = (x0_k, x1_k, moe_in_0, route_in_0, moe_in_1, route_in_1, rag_res_0, rag_res_1)
+      else:
+        res_k = (x0_k, x1_k, moe_in_0, route_in_0, moe_in_1, route_in_1)
       saved_k = (attn_sv_0, attn_sv_1, exp_sv_0, exp_sv_1, sh_sv_0, sh_sv_1)
       return x0_next, y_part_1, skip_shared_1, route_ag_1_out, res_k, saved_k, lb_k, (bias_k, ov_k)
 
   wp: _WeightPrefetchOps = gather_fn.wp
   params_carried = wp.extract_carried(params)
   params_local = wp.extract_local(params)
-  w_curr = (
-      wp.gather_carried(fsdp_prefetch._slice_at(params_carried, 1)) if length > 1 else ()  # pylint: disable=protected-access
-  )
+  w_curr = wp.gather_carried(_slice_param_at(params_carried, 1, eff_scan_axis)) if length > 1 else ()
   x0_curr, y_part_1_curr, skip_shared_1_curr, route_ag_1_curr, res_0, saved_0, lb_0, bias_0 = _run_layer_0(w_0, s_0)
 
   res_mid = None
@@ -1946,8 +2407,8 @@ def _custom_vjp_batch_split_pipeline_fwd(
     def body(carry, xs):
       x0_k, yp1_prev, ss1_prev, rag1_prev, w_k_carried, res_buf = carry
       s_k, next_idx = xs
-      p_carried_next = fsdp_prefetch._slice_at(params_carried, next_idx)  # pylint: disable=protected-access
-      p_local_cur = fsdp_prefetch._slice_at(params_local, next_idx - 1)  # pylint: disable=protected-access
+      p_carried_next = _slice_param_at(params_carried, next_idx, eff_scan_axis)
+      p_local_cur = _slice_param_at(params_local, next_idx - 1, eff_scan_axis)
       if ordered:
         x0_k, yp1_prev, ss1_prev, rag1_prev, p_carried_next, p_local_cur = jax.lax.optimization_barrier(
             (x0_k, yp1_prev, ss1_prev, rag1_prev, p_carried_next, p_local_cur)
@@ -1982,7 +2443,7 @@ def _custom_vjp_batch_split_pipeline_fwd(
 
   if length > 1:
     s_last = fsdp_prefetch._slice_at(state, length - 1)  # pylint: disable=protected-access
-    w_last = wp.merge_layer(w_curr, fsdp_prefetch._slice_at(params_local, length - 1))  # pylint: disable=protected-access
+    w_last = wp.merge_layer(w_curr, _slice_param_at(params_local, length - 1, eff_scan_axis))
     x0_final, y_part_1_last, skip_shared_1_last, route_ag_1_last, res_last, saved_last, lb_last, bias_last = _run_layer_k(
         x0_curr, y_part_1_curr, skip_shared_1_curr, route_ag_1_curr, w_last, s_last
     )
@@ -2065,10 +2526,17 @@ def _custom_vjp_batch_split_pipeline_bwd(graphdef, length, ctx: _BatchSplitCtx, 
   )
   mb0_da, mb0_dk = mb0_consts
   mb1_da, mb1_dk = mb1_consts
+  eff_scan_axis = _effective_param_scan_axis(ctx)
   lb_weights = None if ctx.lb_weights_fn is None else ctx.lb_weights_fn(mb0_da, mb0_dk, mb1_da, mb1_dk)
   bundle: _CapturedBwdBundle = ctx.bwd_cache(None)
   n_w_total = len(params_leaves)
   w_treedef = ctx.params_treedef
+
+  def _rag_from_res(r_in, route_res):
+    if not ctx.ragged_a2a:
+      return None
+    r_ag = batch_split_ragged.rebuild_route_ag(r_in, route_res)
+    return jax.tree.map(_like_sharding, r_ag, bundle.route_ag_sds)
 
   def _route_ag_from_disp(disp):
     if not ctx.ragged_a2a:
@@ -2086,10 +2554,17 @@ def _custom_vjp_batch_split_pipeline_bwd(graphdef, length, ctx: _BatchSplitCtx, 
       return (out[0], out[1])
     return out[0]
 
-  def _run_dispatch_fwd(m_in, r_in, s_k):
+  def _run_dispatch_fwd(m_in, r_in, s_k, route_res=None):
+    if ctx.ragged_a2a and bundle.skip_dispatch_remat:
+      r_ag = _rag_from_res(r_in, route_res)
+      rag_diff, rag_nd, _, _ = _split_inexact(r_ag)
+      return (None, None, rag_diff, rag_nd)
     r_diff, r_nd, _, _ = _split_inexact(r_in)
     s_l = jax.tree_util.tree_leaves(s_k)
-    flat_out = _eval_jaxpr_flat(bundle.dispatch_fwd, m_in, r_diff, r_nd, s_l)
+    if ctx.ragged_a2a:
+      flat_out = _eval_jaxpr_flat(bundle.dispatch_fwd, m_in, r_diff, r_nd, jax.tree_util.tree_leaves(route_res), s_l)
+    else:
+      flat_out = _eval_jaxpr_flat(bundle.dispatch_fwd, m_in, r_diff, r_nd, s_l)
     pos = 0
     xv = flat_out[pos]
     pos += 1
@@ -2119,6 +2594,11 @@ def _custom_vjp_batch_split_pipeline_bwd(graphdef, length, ctx: _BatchSplitCtx, 
     if isinstance(g_yp, tuple):
       g_yp = (g_yp[0].astype(jnp.float32) * g_yp[1]).astype(m_ref.dtype)
     xv, xs, rag_diff, rag_nd = disp
+    if xv is None:
+      # Synthesize here (outside `_phase_barrier` / scan carry) so unused dispatch inputs are dropped without materializing.
+      xv = _zeros_from_sds(bundle.x_val_ag_sds)
+    if bundle.has_x_scale and xs is None:
+      xs = _zeros_from_sds(bundle.x_scale_ag_sds)
     w_sub = tuple(w_leaves[i] for i in bundle.exp_w_indices)
     s_l = jax.tree_util.tree_leaves(s_k)
     d_args = (xv, xs, rag_diff, w_sub) if bundle.has_x_scale else (xv, rag_diff, w_sub)
@@ -2183,7 +2663,8 @@ def _custom_vjp_batch_split_pipeline_bwd(graphdef, length, ctx: _BatchSplitCtx, 
   ):
     """Runs Option B phases B4 -> B3 -> B2 -> B1 for one layer."""
     with jax.named_scope(BATCH_SPLIT_HLO_MARKER), jax.named_scope("batch_split_bwd_layer"):
-      x0_k, x1_k, moe_in_0, route_in_0, moe_in_1, route_in_1 = res_k
+      x0_k, x1_k, moe_in_0, route_in_0, moe_in_1, route_in_1, *rag_rest = res_k
+      rag_res_0 = rag_rest[0] if ctx.ragged_a2a else None
       attn_sv_0, attn_sv_1, exp_sv_0, exp_sv_1, sh_sv_0, sh_sv_1 = saved_k
       w_leaves = jax.tree_util.tree_leaves(w_k)
       g_lb_mb0, g_lb_mb1 = _microbatch_lb_cotangents(g_lb_k, lb_weights)
@@ -2193,12 +2674,9 @@ def _custom_vjp_batch_split_pipeline_bwd(graphdef, length, ctx: _BatchSplitCtx, 
       g_seq_lb_1 = g_lb_mb1 if bundle.has_seq_lb else None
 
       # B4(k): SC0 AG (mb0 combine_bwd + dispatch_remat) || TC (mb1 experts_bwd + mb1/mb0 shared_bwd).
-      if ctx.ragged_a2a:
-        disp_0 = _run_dispatch_fwd(moe_in_0, route_in_0, s_k)
-        g_yp0 = _run_combine_bwd(g_x0_out, moe_in_0, _route_ag_from_disp(disp_0), s_k)
-      else:
-        g_yp0 = _run_combine_bwd(g_x0_out, moe_in_0, None, s_k)
-        disp_0 = _run_dispatch_fwd(moe_in_0, route_in_0, s_k)
+      rag_0 = _rag_from_res(route_in_0, rag_res_0)
+      g_yp0 = _run_combine_bwd(g_x0_out, moe_in_0, rag_0, s_k)
+      disp_0 = _run_dispatch_fwd(moe_in_0, route_in_0, s_k, rag_res_0)
       g_disp_1, dw_exp_1 = _run_experts_bwd(
           moe_in_1, disp_1_curr, w_leaves, s_k, mb1_da, mb1_dk, exp_sv_1, g_yp1_curr, g_exp_lb_1
       )
@@ -2227,13 +2705,11 @@ def _custom_vjp_batch_split_pipeline_bwd(graphdef, length, ctx: _BatchSplitCtx, 
 
       # B1(k): SC0 AG (mb1 combine_bwd(k-1) + dispatch_remat(k-1)) || TC (mb0 attn_route_bwd).
       if prev_mb1_res is not None:
-        prev_moe_in_1, prev_route_in_1 = prev_mb1_res
-        if ctx.ragged_a2a:
-          disp_1_next = _run_dispatch_fwd(prev_moe_in_1, prev_route_in_1, s_k)
-          g_yp1_next = _run_combine_bwd(g_x1_in, prev_moe_in_1, _route_ag_from_disp(disp_1_next), s_k)
-        else:
-          g_yp1_next = _run_combine_bwd(g_x1_in, prev_moe_in_1, None, s_k)
-          disp_1_next = _run_dispatch_fwd(prev_moe_in_1, prev_route_in_1, s_k)
+        prev_moe_in_1, prev_route_in_1, *prev_rag_rest = prev_mb1_res
+        prev_rag_res_1 = prev_rag_rest[0] if ctx.ragged_a2a else None
+        prev_rag_1 = _rag_from_res(prev_route_in_1, prev_rag_res_1)
+        g_yp1_next = _run_combine_bwd(g_x1_in, prev_moe_in_1, prev_rag_1, s_k)
+        disp_1_next = _run_dispatch_fwd(prev_moe_in_1, prev_route_in_1, s_k, prev_rag_res_1)
       else:
         g_yp1_next, disp_1_next = None, None
 
@@ -2251,7 +2727,9 @@ def _custom_vjp_batch_split_pipeline_bwd(graphdef, length, ctx: _BatchSplitCtx, 
     d_leaves = jax.tree_util.tree_leaves(dw_tree)
     flags = rs_fn.tag_flags(d_leaves) if which != "all" else [None] * len(d_leaves)
     out = [
-        jax.lax.dynamic_update_index_in_dim(a, d, idx, axis=0) if which == "all" or (which == "tagged") == f else a
+        jax.lax.dynamic_update_index_in_dim(a, d, idx, axis=_param_scan_axis(a, eff_scan_axis))
+        if which == "all" or (which == "tagged") == f
+        else a
         for a, d, f in zip(acc_leaves, d_leaves, flags)
     ]
     return jax.tree_util.tree_unflatten(treedef, out)
@@ -2268,11 +2746,9 @@ def _custom_vjp_batch_split_pipeline_bwd(graphdef, length, ctx: _BatchSplitCtx, 
   wp: _WeightPrefetchOps = gather_fn.wp
   params_carried = wp.extract_carried(params)
   params_local = wp.extract_local(params)
-  p_carried_last = fsdp_prefetch._slice_at(params_carried, last)  # pylint: disable=protected-access
-  p_local_last = fsdp_prefetch._slice_at(params_local, last)  # pylint: disable=protected-access
-  p_carried_prev_init = (
-      fsdp_prefetch._slice_at(params_carried, last - 1) if length > 1 else ()  # pylint: disable=protected-access
-  )
+  p_carried_last = _slice_param_at(params_carried, last, eff_scan_axis)
+  p_local_last = _slice_param_at(params_local, last, eff_scan_axis)
+  p_carried_prev_init = _slice_param_at(params_carried, last - 1, eff_scan_axis) if length > 1 else ()
   g_x0_final, g_x1_final, p_carried_last, p_local_last, p_carried_prev_init = jax.lax.optimization_barrier(
       (g_x0_final, g_x1_final, p_carried_last, p_local_last, p_carried_prev_init)
   )
@@ -2282,24 +2758,25 @@ def _custom_vjp_batch_split_pipeline_bwd(graphdef, length, ctx: _BatchSplitCtx, 
   s_last = fsdp_prefetch._slice_at(state, last)  # pylint: disable=protected-access
 
   # Prologue: mb1 combine_bwd + dispatch_remat for the final layer.
-  if ctx.ragged_a2a:
-    disp_1_init = _run_dispatch_fwd(res_last[4], res_last[5], s_last)
-    g_yp1_init = _run_combine_bwd(g_x1_final, res_last[4], _route_ag_from_disp(disp_1_init), s_last)
-  else:
-    g_yp1_init = _run_combine_bwd(g_x1_final, res_last[4], None, s_last)
-    disp_1_init = _run_dispatch_fwd(res_last[4], res_last[5], s_last)
+  last_rag_res_1 = res_last[7] if ctx.ragged_a2a else None
+  g_yp1_init = _run_combine_bwd(g_x1_final, res_last[4], _rag_from_res(res_last[5], last_rag_res_1), s_last)
+  disp_1_init = _run_dispatch_fwd(res_last[4], res_last[5], s_last, last_rag_res_1)
 
   if length == 1:
     prev_mb1_for_last = None
   elif length == 2:
-    prev_mb1_for_last = (res_0[4], res_0[5])
+    prev_mb1_for_last = (res_0[4], res_0[5], res_0[7]) if ctx.ragged_a2a else (res_0[4], res_0[5])
   elif offload_mid:
-    res_lm2 = _tree_host_read(res_mid, length - 3)
-    prev_mb1_for_last = (res_lm2[4], res_lm2[5])
+    if ctx.ragged_a2a:
+      prev_mb1_for_last = _tree_host_read((res_mid[4], res_mid[5], res_mid[7]), length - 3)
+    else:
+      res_lm2 = _tree_host_read(res_mid, length - 3)
+      prev_mb1_for_last = (res_lm2[4], res_lm2[5])
   else:
     prev_mb1_for_last = (
         fsdp_prefetch._slice_at(res_mid[4], length - 3),  # pylint: disable=protected-access
         fsdp_prefetch._slice_at(res_mid[5], length - 3),  # pylint: disable=protected-access
+        *((fsdp_prefetch._slice_at(res_mid[7], length - 3),) if ctx.ragged_a2a else ()),  # pylint: disable=protected-access
     )
 
   g_lb_last = None if g_stacked_lb is None else g_stacked_lb[last]
@@ -2320,27 +2797,30 @@ def _custom_vjp_batch_split_pipeline_bwd(graphdef, length, ctx: _BatchSplitCtx, 
   if length == 1:
     d_params = write(d_params, rs_fn(dw_last), last, "all")
   else:
-    d_params = write(d_params, rs_fn(dw_last, "untagged"), last, "untagged")
+    dw_last = rs_fn(dw_last, "untagged")
+    d_params = write(d_params, dw_last, last, "untagged")
     pending = deferred(dw_last)
 
     if length > 2:
-      res_0_mb1 = (res_0[4], res_0[5])
+      res_0_mb1 = (res_0[4], res_0[5], res_0[7]) if ctx.ragged_a2a else (res_0[4], res_0[5])
 
       def body(carry, xs):
         g0_k, g1_k, gyp1_k, d1_k, w_k_carried, d_acc, pend = carry
         res_k, saved_k, s_k, g_lb_k, k_idx = xs
         if offload_mid:
           res_k = _tree_host_read(res_mid, k_idx - 1)
-          prev_mb1_mid = _tree_host_read((res_mid[4], res_mid[5]), jnp.maximum(k_idx - 2, 0))
+          prev_src = (res_mid[4], res_mid[5], res_mid[7]) if ctx.ragged_a2a else (res_mid[4], res_mid[5])
+          prev_mb1_mid = _tree_host_read(prev_src, jnp.maximum(k_idx - 2, 0))
         else:
           prev_idx = jnp.maximum(k_idx - 2, 0)
           prev_mb1_mid = (
               fsdp_prefetch._slice_at(res_mid[4], prev_idx),  # pylint: disable=protected-access
               fsdp_prefetch._slice_at(res_mid[5], prev_idx),  # pylint: disable=protected-access
+              *((fsdp_prefetch._slice_at(res_mid[7], prev_idx),) if ctx.ragged_a2a else ()),  # pylint: disable=protected-access
           )
         prev_mb1 = jax.tree.map(lambda r0, rm: jnp.where(k_idx == 1, r0, rm), res_0_mb1, prev_mb1_mid)
-        p_carried_prev = fsdp_prefetch._slice_at(params_carried, k_idx - 1)  # pylint: disable=protected-access
-        p_local_cur = fsdp_prefetch._slice_at(params_local, k_idx)  # pylint: disable=protected-access
+        p_carried_prev = _slice_param_at(params_carried, k_idx - 1, eff_scan_axis)
+        p_local_cur = _slice_param_at(params_local, k_idx, eff_scan_axis)
         if ordered:
           g0_k, g1_k, gyp1_k, d1_k, res_k, saved_k, p_carried_prev, p_local_cur = jax.lax.optimization_barrier(
               (g0_k, g1_k, gyp1_k, d1_k, res_k, saved_k, p_carried_prev, p_local_cur)
@@ -2375,13 +2855,13 @@ def _custom_vjp_batch_split_pipeline_bwd(graphdef, length, ctx: _BatchSplitCtx, 
 
     d_params = write(d_params, rs_fn(pending, "tagged"), 1, "tagged")  # SC1 RS(1) || bwd(0).
     s_0 = fsdp_prefetch._slice_at(state, 0)  # pylint: disable=protected-access
-    w_0 = wp.merge_layer(w_prev, fsdp_prefetch._slice_at(params_local, 0))  # pylint: disable=protected-access
+    w_0 = wp.merge_layer(w_prev, _slice_param_at(params_local, 0, eff_scan_axis))
     g_lb_0 = None if g_stacked_lb is None else g_stacked_lb[0]
     g_x0, g_x1, _, _, dw_0 = _bwd_layer(g_x0, g_x1, g_yp1, disp_1, g_lb_0, w_0, s_0, res_0, saved_0, None)
     d_params = write(d_params, rs_fn(dw_0), 0, "all")
 
   params_bar_leaves = jax.tree_util.tree_leaves(d_params)
-  if ctx.scan_axis != 0:
+  if ctx.scan_axis != 0 and eff_scan_axis == 0:
     params_bar_leaves = [
         jnp.moveaxis(p, 0, ctx.scan_axis) if getattr(p, "ndim", 0) > ctx.scan_axis else p for p in params_bar_leaves
     ]
@@ -2531,7 +3011,7 @@ def _auto_eager_plan(graphdef, params_leaves, state_leaves, x0_in, mb0_args_leav
     setup = _batch_split_setup(graphdef, p_leaves, s_leaves, da, dk, da, dk, ctx)
     params_t, state_t, gather_fn = setup[0], setup[1], setup[2]
     attn_route_pure, dispatch_pure = setup[6], setup[7]
-    w0 = gather_fn(fsdp_prefetch._slice_at(params_t, 0))  # pylint: disable=protected-access
+    w0 = gather_fn(_slice_param_at(params_t, 0, _effective_param_scan_axis(ctx)))
     s0 = fsdp_prefetch._slice_at(state_t, 0)  # pylint: disable=protected-access
     hs, m_in, r_in, s_lb = attn_route_pure(x0, w0, s0, da, dk)
     if ctx.ragged_a2a:
@@ -2599,7 +3079,16 @@ def apply_layers_with_batch_split(
   uses_qwix = hasattr(layers, "qwix_path") or (
       bool(getattr(config, "quantization", "")) and bool(getattr(config, "use_qwix_quantization", False))
   )
-  use_fsdp_prefetch = bool(getattr(config, "prefetch_fsdp_weights", False)) and fsdp_prefetch.mesh_uses_fsdp(mesh)
+  wants_prefetch = bool(getattr(config, "prefetch_fsdp_weights", False))
+  use_fsdp_prefetch = wants_prefetch and fsdp_prefetch.mesh_uses_fsdp(mesh)
+  graphdef, params, state = nnx.split(layers, nnx.Param, ...)
+  scan_axis = config.param_scan_axis
+  params, state = fsdp_prefetch._layer_major(params, state, scan_axis, length, move_scan_axis=False)  # pylint: disable=protected-access
+  ep_gather_specs, ep_layer_shardings = (
+      _resolve_ep_weight_dedup(params, mesh, scan_axis, config) if wants_prefetch and not use_fsdp_prefetch else ((), ())
+  )
+  if ep_gather_specs:
+    use_fsdp_prefetch = True
   if use_fsdp_prefetch and config.shard_mode == ShardMode.EXPLICIT and uses_qwix:
     if not fsdp_prefetch.qwix_supports_explicit_sharding():
       raise ValueError(
@@ -2608,9 +3097,6 @@ def apply_layers_with_batch_split(
       )
 
   fsdp_prefetch._register_overlap_transform(mesh)  # pylint: disable=protected-access
-  graphdef, params, state = nnx.split(layers, nnx.Param, ...)
-  scan_axis = config.param_scan_axis
-  params, state = fsdp_prefetch._layer_major(params, state, scan_axis, length, move_scan_axis=False)  # pylint: disable=protected-access
 
   sig = inspect.signature(layers.__class__.__call__)
   valid_kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters or "kwargs" in sig.parameters}
@@ -2652,7 +3138,7 @@ def apply_layers_with_batch_split(
       raise RuntimeError("batch_split backward bundle was not populated during forward trace.")
     return bwd_box["bundle"]
 
-  offload_layer_inputs = getattr(config, "decoder_layer_input", "device") == "offload"
+  offload_layer_inputs = _should_offload_layer_inputs(config)
   engine_remat_policy = (
       fsdp_prefetch._keep_layer_inputs_on_device(remat_policy) if offload_layer_inputs else remat_policy  # pylint: disable=protected-access
   )
@@ -2684,6 +3170,8 @@ def apply_layers_with_batch_split(
       lb_weights_fn=lb_weights_fn,
       auto=auto_unit,
       ragged_a2a=ragged_a2a,
+      ep_gather_specs=ep_gather_specs,
+      ep_layer_shardings=ep_layer_shardings,
   )
   try:
     _auto_eager_plan(graphdef, params_leaves, state_leaves, x0_in, mb0_args_leaves, mb0_kwargs_leaves, plan_ctx)
@@ -2711,6 +3199,9 @@ def apply_layers_with_batch_split(
     warn_fallback(f"{type(layers).__name__} ({length} layers)", str(e))
     return None
   max_logging.info(f"enable_batch_split: {type(layers).__name__} plan {auto_unit.main.summary}")
+  gather_dtypes = (
+      _infer_ep_gather_dtypes(auto_unit.main, params, ep_gather_specs, params_leaves, config) if ep_gather_specs else ()
+  )
   replicated_red_axes: tuple[tuple[str, ...], ...] = ()
   if use_fsdp_prefetch and config.shard_mode == ShardMode.EXPLICIT:
     layer_shardings_probe = [_per_layer_sharding_at_axis(p, mesh, scan_axis) for p in params_leaves]
@@ -2748,6 +3239,8 @@ def apply_layers_with_batch_split(
         x_pspec=x_pspec,
         dcn_axes=dcn_axes,
         auto=auto_unit,
+        ep_gather_specs=ep_gather_specs,
+        gather_dtypes=gather_dtypes,
     )
 
   ctx = _BatchSplitCtx(
@@ -2774,6 +3267,9 @@ def apply_layers_with_batch_split(
       lb_weights_fn=lb_weights_fn,
       auto=auto_unit,
       ragged_a2a=ragged_a2a,
+      ep_gather_specs=ep_gather_specs,
+      ep_layer_shardings=ep_layer_shardings,
+      gather_dtypes=gather_dtypes,
   )
 
   x0_final, x1_final, stacked_lb, stacked_bias, stacked_overflow = _custom_vjp_batch_split_pipeline(

@@ -905,8 +905,11 @@ class SplitMicrobatchLayerArgsTest(parameterized.TestCase):
     self.assertEqual(dict(jax.tree_util.tree_unflatten(kwargs_treedef, kwargs_leaves)), {"extra": "foo"})
 
 
-def _fake_mesh(device_kind: str):
-  return types.SimpleNamespace(devices=np.array([types.SimpleNamespace(device_kind=device_kind)], dtype=object))
+def _fake_mesh(device_kind: str, platform: str | None = None):
+  if platform is None:
+    platform = "tpu" if device_kind.lower().startswith("tpu") else "cpu"
+  dev = types.SimpleNamespace(device_kind=device_kind, platform=platform)
+  return types.SimpleNamespace(devices=np.array([dev], dtype=object))
 
 
 class BatchSplitEpSparseCoreIdTest(parameterized.TestCase):
@@ -1153,14 +1156,14 @@ class OverlapTransformRegistrationTest(parameterized.TestCase):
     self.assertNotIn(b"fsdp_prefetch", fsdp_prefetch_overlap_transform.BATCH_SPLIT_HLO_MARKER.encode())
 
 
-def _fake_ep_mesh(dcn_axis: str | None, device_kind: str = "TPU7x"):
+def _fake_ep_mesh(dcn_axis: str | None, device_kind: str = "TPU7x", platform: str = "tpu"):
   """A 2x2 ("data", "expert") fake mesh whose devices change `slice_index` along `dcn_axis` (None: one slice)."""
   axes = ("data", "expert")
   devices = np.empty((2, 2), dtype=object)
   for i in range(2):
     for j in range(2):
       slice_index = {"data": i, "expert": j, None: 0}[dcn_axis]
-      devices[i, j] = types.SimpleNamespace(slice_index=slice_index, device_kind=device_kind)
+      devices[i, j] = types.SimpleNamespace(slice_index=slice_index, device_kind=device_kind, platform=platform)
   return types.SimpleNamespace(axis_names=axes, devices=devices, shape={"data": 2, "expert": 2})
 
 

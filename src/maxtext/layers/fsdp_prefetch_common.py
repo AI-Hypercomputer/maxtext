@@ -34,6 +34,12 @@ def first_mesh_device(mesh):
   return devices.flat[0] if devices is not None and getattr(devices, "size", 0) > 0 else None
 
 
+def is_tpu_mesh(mesh) -> bool:
+  """Returns whether `mesh` targets TPU devices (including TPU AoT abstract meshes)."""
+  dev = first_mesh_device(mesh)
+  return dev is not None and getattr(dev, "platform", None) == "tpu"
+
+
 def mesh_uses_fsdp(mesh) -> bool:
   """Whether any FSDP mesh axis of `mesh` spans more than one device."""
   return any(mesh.shape.get(axis, 1) > 1 for axis in sharding.FSDP_MESH_AXES)
@@ -41,9 +47,9 @@ def mesh_uses_fsdp(mesh) -> bool:
 
 def default_sparse_core_id(mesh) -> int | None:
   """SparseCore ID to pin FSDP prefetch collectives to on `mesh`, or None to leave unpinned."""
-  dev = first_mesh_device(mesh)
-  if dev is None:
+  if not is_tpu_mesh(mesh):
     return None
+  dev = first_mesh_device(mesh)
   device_kind = getattr(dev, "device_kind", "").lower()
   if any(tag in device_kind for tag in ("7x", "tpu7", "v7")):
     return 1
@@ -52,8 +58,7 @@ def default_sparse_core_id(mesh) -> int | None:
 
 def register_overlap_transform(mesh):
   """Registers the max-async-overlap post-scheduler XLA transform when running on TPU."""
-  dev = first_mesh_device(mesh)
-  if dev is None or getattr(dev, "platform", None) != "tpu":
+  if not is_tpu_mesh(mesh):
     return
   from maxtext.layers import fsdp_prefetch_overlap_transform  # pylint: disable=import-outside-toplevel
 
