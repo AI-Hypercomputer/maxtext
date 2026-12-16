@@ -28,22 +28,22 @@ MaxText is an open-source, high-performance LLM framework written in Python/JAX.
 
 ### Llama
 
-- **Variants**: Llama 2; **Llama 3 / 3.1 / 3.3**; Llama 4 (**Scout**, **Maverick**; text & multimodal)
+- **Variants**: Llama 2 (deprecated); Llama 3 (deprecated); **Llama 3.1 / 3.3**; Llama 4 (**Scout**, **Maverick**; text & multimodal)
 - **Notes**: RoPE, RMSNorm, SwiGLU; GQA; routed experts (Llama 4); **QK-Norm** (Llama 4); multimodal projector & vision encoder.
 
 ### Mistral / Mixtral
 
-- **Variants**: Mistral (dense); Mixtral 8×7B, 8×22B (MoE)
+- **Variants**: Mistral (dense, deprecated); Mixtral 8×7B, 8×22B (MoE, deprecated)
 - **Notes**: Sliding-Window Attention (SWA), GQA; MoE top-k with load-balancing loss.
 
 ### Gemma
 
-- **Variants**: Gemma 1 (2B/7B), Gemma 2 (2B/9B/27B), Gemma 3 (4B/12B/27B), **Gemma 4 (31B Dense, MoE 26B-A4B)** (text & multimodal)
+- **Variants**: Gemma 1 (2B/7B, deprecated), Gemma 2 (2B/9B/27B, deprecated), Gemma 3 (4B/12B/27B), **Gemma 4 (31B Dense, MoE 26B-A4B)** (text & multimodal)
 - **Notes**: RMSNorm; RoPE; GELU/SwiGLU; **QK-Norm** (Gemma 3, 4); **Value Norm** (Gemma 4); Interleaved sliding-window & global attention (Gemma 3, 4); routed + shared experts (Gemma 4); long-context scaling.
 
 ### DeepSeek
 
-- **Variants**: V2 (16B, 236B), V3 (671B) / R1 / V3.1, V3.2 (671B), V4 Flash (284B), V4 Pro (1600B)
+- **Variants**: V2 (16B, 236B, deprecated), V3 (671B) / R1 / V3.1, V3.2 (671B), V4 Flash (284B), V4 Pro (1600B)
 - **Notes**: MLA; shared/finer-grained experts; MTP; YaRN-style scaling; DeepSeek Sparse Attention (V3.2); Heavily compressed attention + compressed sparse attention + manifold-constrained hyperconnections + HashRouting (V4).
 
 ### Qwen3
@@ -80,6 +80,19 @@ MaxText is an open-source, high-performance LLM framework written in Python/JAX.
 
 - **Variants**: Muir-1.3B (`muir-1.3b`, 1.34B)
 - **Notes**: Channel-wise gated delta-rule linear attention with fused sensitivity-allocated low-rank gating (`(64, 64, 128, 128, 128)`), matched-filter query readout, causal depthwise short convolution, contractive symmetrized erasure, and VMEM-fused Pallas/Mosaic TPU kernels via Tokamax (`tokamax.ops.experimental.muir_attention`).
+
+### Deprecated model configs
+
+The following 23 legacy model configs have been moved to `src/maxtext/configs/models/deprecated/` under the MaxText Model Lifecycle & Deprecation Policy (they continue to resolve via `model_name=<model>` with a `DeprecationWarning` during Phase 1):
+
+- **GPT-3:** `gpt3-52k`, `gpt3-6b`, `gpt3-22b`, `gpt3-175b`
+- **Gemma 1 & 2:** `gemma-2b`, `gemma-7b`, `gemma2-2b`, `gemma2-9b`, `gemma2-27b`
+- **Llama 2 & 3:** `llama2-7b`, `llama2-13b`, `llama2-70b`, `llama3-8b`, `llama3-70b`, `llama3-405b`
+- **Mistral / Mixtral:** `mistral-7b`, `mixtral-8x7b`, `mixtral-8x22b`
+- **DeepSeek V2:** `deepseek2-16b`, `deepseek2-236b`
+- **Qwen 2.5:** `qwen2.5-1.5b`, `qwen2.5-7b`, `qwen2.5-14b`
+
+For migration guidance and recommended replacements, see [Deprecated Model Configs](tiering.md#deprecated-model-configs).
 
 ## Parallelism building blocks
 
