@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for the per-learner recovery of threaded DiLoCo: quarantine and peer recovery.
+"""Unit tests for the per-learner recovery of threaded DiLoCo: quarantine, peer recovery and single-writer failover.
 
 On CI's 4 CPU devices, three learners train on one device each (CPU:0-2) next to a dedicated syncer slice (CPU:3).
 Every device is a fake slice of its own: pathwaysutils' slice discovery, health checks and Cloud Pathways reshard are
@@ -37,6 +37,8 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 import numpy as np
 from pathwaysutils.elastic import elastic as pw_elastic
 
+from maxtext.common import metric_logger
+from maxtext.common import profiler
 from maxtext.configs import pyconfig
 from maxtext.configs.types import OuterMergeMethod
 from maxtext.trainers.diloco import threaded_diloco
@@ -337,6 +339,56 @@ class _Run:
     return [decision for decision, offline in self.decisions if learner in offline]
 
 
+class _FailoverRun(_Run):
+  """A `_Run` that also records who writes the run's single-writer outputs, by phase of learner 0's outage.
+
+  Phases: "before" learner 0 went offline, "outage" until it rejoined, "after". A learner switches roles strictly
+  within the outage: `quarantines` grows before learner 0 is marked unhealthy, `rejoins` after it is marked healthy.
+
+  Attributes:
+    goodput: Learner -> (phase, whether it got the goodput recorder) per access, e.g. once per train step.
+    metrics_writes: (learner, phase) per metrics-file write.
+    profilers: (learner, profiler mode) per profiler built.
+  """
+
+  def __init__(self, *args, **kwargs):
+    super().__init__(*args, **kwargs)
+    self.goodput, self.metrics_writes, self.profilers = collections.defaultdict(list), [], []
+
+  def phase(self):
+    with self._cv:
+      if not any(i == 0 for i, _, _ in self.quarantines):
+        return "before"
+      return "after" if any(i == 0 for i, _ in self.rejoins) else "outage"
+
+  def _patches(self):
+    yield from super()._patches()
+    real_recorder = threaded_diloco.Learner.recorder  # A property.
+    real_write_locally, real_profiler_init = metric_logger.MetricLogger.write_metrics_locally, profiler.Profiler.__init__
+
+    def recorder(learner):
+      got = real_recorder.__get__(learner)
+      self.goodput[learner.learner_idx].append((self.phase(), got is not None))
+      return got
+
+    def write_metrics_locally(logger, metrics, step):
+      self.metrics_writes.append((int(logger.config.run_name.rsplit("_", 1)[1]), self.phase()))
+      return real_write_locally(logger, metrics, step)
+
+    def profiler_init(prof, config, *args, **kwargs):
+      self.profilers.append((int(config.run_name.rsplit("_", 1)[1]), config.profiler))
+      return real_profiler_init(prof, config, *args, **kwargs)
+
+    yield from (
+        (threaded_diloco.Learner, "recorder", property(recorder)),
+        (train, "create_goodput_recorder", lambda config: mock.Mock(name="recorder")),
+        (metric_logger.MetricLogger, "write_metrics_locally", write_metrics_locally),
+        (profiler.Profiler, "__init__", profiler_init),
+        (jax.profiler, "start_trace", mock.Mock()),  # Learner 0 profiles from step 1 on.
+        (jax.profiler, "stop_trace", mock.Mock()),
+    )
+
+
 def _skip_unless_four_devices(test):
   if jax.device_count() < 4:
     test.skipTest("Needs 4 devices (e.g. XLA_FLAGS=--xla_force_host_platform_device_count=4).")
@@ -478,6 +530,26 @@ class RecoveryEndToEndTest(parameterized.TestCase):
     self.assertTrue(any(1 in d.participating_envelopes for d, _ in run.decisions[run.rejoins[0][1] :]))
     self._assert_monotonic_syncer_clock(run)
 
+  def test_learner_0_failure_hands_its_outputs_to_learner_1_and_spares_the_dedicated_syncer(self):
+    metrics_file = f"{self.output_dir}/metrics.txt"
+    run = _FailoverRun(self, failures={0: {3: _slice_down(0)}}, outage=3)
+    run.run("steps=12", *_ELASTIC, f"metrics_file={metrics_file}", "profiler=xplane", "skip_first_n_steps_for_profiler=1")
+    self.assertEqual([i for i, _, _ in run.quarantines], [0])
+    self.assertEqual([i for i, _ in run.rejoins], [0])  # The run completed: the syncer outlived learner 0's slice.
+    # Goodput: learner 0 records it except while it is down, when learner 1 does; learner 2 never.
+    self.assertEqual({phase for phase, recorded in run.goodput[0] if recorded}, {"before", "after"})
+    self.assertEqual({phase for phase, recorded in run.goodput[1] if recorded}, {"outage"})
+    self.assertFalse(any(recorded for _, recorded in run.goodput[2]))
+    # The metrics file and the profiler follow the same role.
+    writers = collections.defaultdict(set)
+    for learner, phase in run.metrics_writes:
+      writers[learner].add(phase)
+    self.assertEqual(sorted(writers), [0, 1])
+    self.assertIn("after", writers[0])
+    self.assertTrue(writers[0] - {"after"})  # Its steps before it went down (written up to a step late).
+    self.assertNotIn("before", writers[1])
+    self.assertEqual([learner for learner, mode in run.profilers if mode == "xplane"], [0, 1])
+
   def test_streaming_learner_slice_down_still_stops_the_run(self):
     """Under the lockstep policy a learner cannot rejoin: a slice-down aborts the run, elasticity or not."""
     config = pyconfig.initialize(
@@ -567,6 +639,22 @@ class SyncerWithOfflineLearnersTest(parameterized.TestCase):
     for mailbox in self.channel.to_learner:  # Every learner still gets outer step 0: the unchanged outer fragment.
       [envelope] = mailbox.peek_all_since(-1)
       np.testing.assert_array_equal(np.asarray(envelope.payload["w"]), np.ones(4))
+
+
+class PrimaryLearnerTest(parameterized.TestCase):
+
+  def test_lowest_healthy_learner_is_primary(self):
+    primary = threaded_diloco.PrimaryLearner(3)
+    self.assertEqual([primary.is_primary(i) for i in range(3)], [True, False, False])
+    primary.set_healthy(0, False)
+    self.assertEqual([primary.is_primary(i) for i in range(3)], [False, True, False])
+    primary.set_healthy(1, False)
+    self.assertEqual([primary.is_primary(i) for i in range(3)], [False, False, True])
+    primary.set_healthy(0, True)
+    self.assertEqual([primary.is_primary(i) for i in range(3)], [True, False, False])
+    for i in range(3):
+      primary.set_healthy(i, False)
+    self.assertEqual([primary.is_primary(i) for i in range(3)], [False, False, False])
 
 
 class TrainFuncTest(parameterized.TestCase):

@@ -79,6 +79,9 @@ serves recoveries at its step boundaries. Not recovered: a failure during setup,
 of the CPUs of learner 0 (or, with `threaded_diloco_replicate_outer_step`, of any learner), which takes the outer state
 down; a dedicated syncer outlives every learner.
 
+Outputs with fixed file names or process-wide state (`run_output_fields`) are written by the lowest-id healthy learner
+(`PrimaryLearner`): learner 0 unless it is recovering.
+
 All learners and the syncer live in one process, i.e. this needs a single controller such as Pathways.
 """
 
@@ -149,6 +152,26 @@ _POLL_SECONDS = 0.1
 _SERVE_SECONDS = 1.0
 
 
+def run_output_fields(config, primary: bool) -> dict[str, Any]:
+  """The config fields of outputs with fixed file names or process-wide state, for a learner that writes them or not.
+
+  Only the primary learner (`PrimaryLearner`) writes them, as `config` sets them; every learner still writes its own
+  TensorBoard run (named after `run_name`). ManagedMLDiagnostics and wandb are process-wide singletons.
+  """
+  if primary:
+    return {
+        f: getattr(config, f)
+        for f in ("profiler", "gcs_metrics", "metrics_file", "enable_wandb", "managed_mldiagnostics")
+    }
+  return {
+      "profiler": ProfilerType.NONE,
+      "gcs_metrics": False,
+      "metrics_file": "",
+      "enable_wandb": False,
+      "managed_mldiagnostics": False,
+  }
+
+
 def make_learner_config(config, learner_idx: int):
   """Returns the config a learner uses to train on its own slice, without the `diloco` mesh axis.
 
@@ -180,13 +203,8 @@ def make_learner_config(config, learner_idx: int):
       num_data_replicas_per_process=num_learners,
       data_replica_index=learner_idx,
       run_name=f"{config.run_name}_learner_{learner_idx}",
+      **run_output_fields(config, primary=learner_idx == 0),  # Learner 0 is the primary learner while it is healthy.
   )
-  if learner_idx != 0:
-    # Outputs with fixed file names or process-wide state are written by learner 0 only; every learner still writes
-    # its own TensorBoard run (named after `run_name`). ManagedMLDiagnostics is a process-wide singleton.
-    updates.update(
-        profiler=ProfilerType.NONE, gcs_metrics=False, metrics_file="", enable_wandb=False, managed_mldiagnostics=False
-    )
   if elastic_utils.per_learner_elastic(config):
     updates.update(elastic_enabled=False)  # The learner's own `LearnerElasticManager` follows its slices.
   return config.replace(**updates)
@@ -443,6 +461,29 @@ class TransferLayoutCheck:
           f" learner {seed_idx}, which seeded the outer state (mesh {dict(seed.mesh.shape)}); their fragments cannot"
           " be averaged."
       )
+
+
+class PrimaryLearner:
+  """The learner that writes the run's outputs with fixed file names or process-wide state: the lowest-id healthy one.
+
+  Learner 0 while it is healthy. A learner that goes down for a recovery hands them over to the next one and takes them
+  back once it rejoins; each learner follows the change at its next step boundary (`run_output_fields`). Thread-safe.
+  """
+
+  def __init__(self, num_learners: int):
+    self._lock = threading.Lock()
+    self._healthy = set(range(num_learners))
+
+  def set_healthy(self, learner_idx: int, healthy: bool) -> None:
+    with self._lock:
+      if healthy:
+        self._healthy.add(learner_idx)
+      else:
+        self._healthy.discard(learner_idx)
+
+  def is_primary(self, learner_idx: int) -> bool:
+    with self._lock:
+      return learner_idx == min(self._healthy, default=None)
 
 
 def _merging_only(decision: policy_lib.QuorumDecision, participants: Sequence[int]) -> policy_lib.QuorumDecision:
@@ -783,9 +824,11 @@ class Learner:
       init_lock: threading.Lock,
       layout_check: TransferLayoutCheck,
       syncer: OuterSyncer,
+      primary: PrimaryLearner,
       coordinator: PeerRecoveryCoordinator | None,
   ):
     self.learner_idx = learner_idx
+    self.run_config = config
     self.config = make_learner_config(config, learner_idx)
     self.link = link  # The learner's meshes, and how its fragments reach the syncer.
     self.mesh = link.mesh
@@ -799,16 +842,26 @@ class Learner:
     # threaded DiLoCo rejects) it would overcount the early steps.
     self.tokens_per_step = self.config.global_batch_size_to_train_on * self.config.max_target_length
     self.timeout_seconds = wait_timeout(config)
-    # Goodput is recorded once per job, by learner 0.
-    self.recorder = recorder if learner_idx == 0 else None
+    self._recorder = recorder
     self.train_step = train_step
     self.eval_step = eval_step
     self.init_lock = init_lock
     self.layout_check = layout_check
     self.syncer = syncer  # Takes this learner out of quorums and back; bounds the timestamp it rejoins with.
+    self.primary = primary
+    self.writes_run_outputs = learner_idx == 0  # The role its logger and profiler were built for.
     self.coordinator = coordinator  # None under a lockstep policy, whose learners cannot rejoin.
     self.elastic = learner_elastic_manager(config, learner_idx, link.mesh)  # None: a slice-down stops the run.
     self._state_shardings = None  # Of its train state, once set up; a peer's state is copied onto them.
+
+  @property
+  def is_primary(self) -> bool:
+    return self.primary.is_primary(self.learner_idx)
+
+  @property
+  def recorder(self) -> Any:
+    """The goodput recorder while this learner is the primary one (goodput is recorded once per job), else None."""
+    return self._recorder if self.is_primary else None
 
   @contextlib.contextmanager
   def on_mesh(self, rules=None):
@@ -847,10 +900,12 @@ class Learner:
     max_logging.log(f"Threaded DiLoCo: learner {self.learner_idx} goes offline to recover from {type(cause).__name__}.")
     self.syncer.policy.mark_learner_offline(self.learner_idx)
     self.channel.reset_participant(self.learner_idx)
+    self.primary.set_healthy(self.learner_idx, False)
     # Coordinated checkpointing (M5) hooks its snapshot manager's `mark_learner_failed` in here.
 
   def _rejoin(self) -> None:
     self.syncer.policy.mark_learner_online(self.learner_idx)
+    self.primary.set_healthy(self.learner_idx, True)
     # Coordinated checkpointing (M5) hooks its snapshot manager's `mark_learner_rejoined` in here.
 
   def _raise_if_stopped(self) -> None:
@@ -1225,8 +1280,11 @@ class _TrainLoop:
     (which SPMD DiLoCo uses); the two agree because every train step advances the optimizer by one, and a recovered
     learner starts from its donor's count. The policy's clock entry of the learner, from which its sends are scheduled,
     restarts from the syncer's record instead (`policy.rejoin_from_peer`).
+
+    `prof` is replaced if the learner takes over (or hands back) the run's single-writer outputs (`_follow_primary`).
     """
     config, learner = self.config, self.learner
+    self.prof = prof
     # Coordination state of this thread: the learner's timestamp, the latest of its steps the syncer merged, how many
     # fragments it sent and how many steps its state holds.
     self.ts, self.seen, self.num_sent = self.start_ts, self.start_seen, 0
@@ -1238,7 +1296,8 @@ class _TrainLoop:
       learner.channel.raise_if_aborted()
       if prefetch_future.done():  # It handed over a failure the learner may recover from (`_UpdatePrefetcher.run`).
         raise prefetch_future.exception() or RuntimeError("The prefetch thread ended early.")
-      prof.maybe_activate_profiler(step, self.state)
+      self._follow_primary()
+      self.prof.maybe_activate_profiler(step, self.state)
       with jax.profiler.StepTraceAnnotation(f"train_learner_{learner.learner_idx}", step_num=step):
         batch = self.data_loader.load_next_batch(rampup_manager=self.rampup_manager)
         with maybe_record_goodput(learner.recorder, GoodputEvent.STEP, step), learner.on_mesh():
@@ -1259,8 +1318,27 @@ class _TrainLoop:
       if config.eval_interval > 0 and step >= config.eval_start_step:
         if (step - config.eval_start_step) % config.eval_interval == 0:
           self._eval()
-      prof.maybe_deactivate_profiler(step, self.state)
+      self.prof.maybe_deactivate_profiler(step, self.state)
       step += 1
+
+  def _follow_primary(self) -> None:
+    """Takes over the run's single-writer outputs once the learner became the primary one, or hands them back."""
+    learner = self.learner
+    primary = learner.is_primary
+    if primary == learner.writes_run_outputs:
+      return
+    learner.writes_run_outputs = primary
+    max_logging.log(
+        f"Threaded DiLoCo: learner {learner.learner_idx} {'takes over' if primary else 'hands back'} the run's outputs."
+    )
+    config = self.config.replace(**run_output_fields(learner.run_config, primary))
+    if self.prof.xplane_trace_active:  # The process-wide trace is the primary learner's.
+      self.prof.deactivate()
+    self.prof = profiler.Profiler(config)
+    self._log(self.logger.flush_metrics_and_cleanup)
+    logger = metric_logger.MetricLogger(config=config, learning_rate_schedule=self.logger.learning_rate_schedule)
+    logger.metadata.update(self.logger.metadata)  # Per-device FLOPs and tokens, which its setup computed.
+    self.logger = logger
 
   def _serve(self) -> None:
     """Offers the learner's state, which its timestamp describes, to recovering peers (`PeerRecoveryCoordinator`)."""
@@ -1394,13 +1472,16 @@ def run_threaded_diloco(config, recorder: Any, train_step: Callable[..., Any], e
   layout_check = TransferLayoutCheck()
   syncer = OuterSyncer(config, links, placement, channel, layout_check)
   init_lock = threading.Lock()
+  primary = PrimaryLearner(len(links))
   # A learner under a lockstep policy cannot rejoin (it would break the send schedule every learner follows).
   coordinator = (
       None if syncer.lockstep else PeerRecoveryCoordinator(len(links), use_pathways=config.enable_single_controller)
   )
   # Built before any thread starts, so that an invalid learner config fails without starting the others.
   learners = [
-      Learner(i, config, link, channel, recorder, train_step, eval_step, init_lock, layout_check, syncer, coordinator)
+      Learner(
+          i, config, link, channel, recorder, train_step, eval_step, init_lock, layout_check, syncer, primary, coordinator
+      )
       for i, link in enumerate(links)
   ]
   max_logging.log(

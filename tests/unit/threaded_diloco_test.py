@@ -715,6 +715,8 @@ class TrainLoopTest(parameterized.TestCase):
         mesh=None,
         link=types.SimpleNamespace(cpu_mesh=None),
         coordinator=None,
+        is_primary=True,
+        writes_run_outputs=True,
     )
     config = types.SimpleNamespace(steps=steps, eval_interval=eval_interval, eval_start_step=eval_start_step)
     loop = _bare_train_loop(
