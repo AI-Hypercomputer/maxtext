@@ -18,8 +18,10 @@
 #              get (CPU_SYNCER_SLICE_INDICES, CPU_SYNCER_MESH_SHAPE) are open questions.
 #
 # Each learner spans LEARNER_SLICES slices (dcn_data_parallelism), so a one-slice syncer
-# cell is compact: SYNCER_MESH_SHAPE collapses the learners' data axis to 1, and learners
-# collapse it on their side before each transfer.
+# cell is compact: SYNCER_MESH_SHAPE collapses the learners' data axis to 1. Fragments are
+# collapsed onto a learner's first slice (its colocated CPUs, with jax.device_put) before
+# each transfer, and results are scattered back from there over DCN with
+# pathwaysutils.experimental.reshard, which has not run on Cloud Pathways yet.
 #
 # Step overhead: compare each learner run's steady-state step time (TensorBoard
 # perf/step_time_seconds, past the first steps that compile) between arms of the same K:

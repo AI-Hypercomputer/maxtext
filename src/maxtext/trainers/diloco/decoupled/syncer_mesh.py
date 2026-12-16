@@ -25,10 +25,11 @@ cell `i`, so filling the slot (with weight 0) moves no data across cells.
 Syncer devices (`SyncerDeviceType`) are the CPUs colocated with learner 0 (the syncer of the threaded trainer before
 Decoupled DiLoCo), or dedicated TPU or CPU slices, disjoint from every learner, so that a learner
 failure cannot take the outer state down. Cloud Pathways has no API to discover slice placement, so dedicated slices
-are named by index and mapped to devices explicitly (`tpu_devices_by_slice` for TPU slices).
+are named by index and found by the slice index of their devices (`tpu_devices_by_slice`, `cpu_devices_by_slice`).
 
-Compact syncer slices hold fewer devices than a learner. `compact_submesh` and `reshard_tree_explicit` move a learner's
-fragment onto such a layout over the learner's ICI before the cross-slice transfer, and back afterwards.
+Compact syncer slices hold fewer devices than a learner. `compact_submesh` gives the learner devices that exchange
+fragments with such a slice (collapsing the learner's replicas before the cross-slice transfer), and
+`reshard_tree_explicit` scatters a result from them back over the whole learner mesh with explicit shardings.
 """
 
 import collections
@@ -132,6 +133,29 @@ def tpu_devices_by_slice() -> dict[int, list[jax.Device]]:
   return dict(slices)
 
 
+def cpu_devices_by_slice() -> dict[int, list[jax.Device]]:
+  """The default backend's CPU devices that have a slice index, keyed by it: candidates for dedicated CPU slices.
+
+  Unverified on Cloud Pathways: CPU-only slices (`pathways_experimental_cpu_only_mxla`) are not in `jax.devices()`, so
+  they are looked for among all the devices of the default backend, where `colocated_python.colocated_cpu_devices`
+  finds the CPU devices colocated with accelerators.
+
+  Raises:
+    ValueError: If no CPU device of the default backend has a slice index.
+  """
+  slices = collections.defaultdict(list)
+  for device in jax.devices()[0].client._get_all_devices():  # pylint: disable=protected-access
+    if device.device_kind == "cpu" and hasattr(device, "slice_index"):
+      slices[device.slice_index].append(device)
+  if not slices:
+    raise ValueError(
+        "The default backend has no CPU devices with a slice index, so no CPU-only syncer slice can be found (those"
+        " need pathways_experimental_cpu_only_mxla, unverified on Cloud Pathways); pass slice_devices to"
+        " build_syncer_placement explicitly."
+    )
+  return dict(slices)
+
+
 def build_syncer_placement(
     learner_meshes: Sequence[Mesh],
     device_type: SyncerDeviceType,
@@ -150,8 +174,8 @@ def build_syncer_placement(
     mesh_shape: For dedicated slices, each slice's mesh shape over the learner mesh axes; empty for the learner mesh
       shape. Syncer meshes keep the learner axis names, so the PartitionSpecs of the learners' transfer fragments
       stay valid on them.
-    slice_devices: For dedicated slices, the devices of each slice by index, in mesh order. For "tpu" it defaults
-      to `tpu_devices_by_slice()`; "cpu" needs it: Cloud Pathways CPU devices are not in `jax.devices()`.
+    slice_devices: For dedicated slices, the devices of each slice by index, in mesh order. It defaults to
+      `tpu_devices_by_slice()` for "tpu" and `cpu_devices_by_slice()` for "cpu".
 
   Raises:
     ValueError: If the learner meshes differ in axes or have a "diloco" axis, the arguments do not fit
@@ -183,12 +207,7 @@ def build_syncer_placement(
   if len(mesh_shape) != len(names):
     raise ValueError(f"Syncer mesh shape {list(mesh_shape)} needs one size per learner mesh axis {names}.")
   if slice_devices is None:
-    if device_type == "cpu":
-      raise ValueError(
-          "Dedicated CPU syncer slices need an explicit slice_devices mapping: Cloud Pathways CPU devices are not in"
-          " jax.devices(), and finding their slices is not supported until CPU syncer slices are benchmarked."
-      )
-    slice_devices = tpu_devices_by_slice()
+    slice_devices = tpu_devices_by_slice() if device_type == "tpu" else cpu_devices_by_slice()
   cells = []
   for index in slice_indices:
     if index not in slice_devices:
