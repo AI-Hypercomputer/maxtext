@@ -338,6 +338,7 @@ class RoundTripTest(Loopback):
         np.testing.assert_array_equal(np.asarray(y), want, k)
         np.testing.assert_array_equal(np.asarray(x[k]), want, k)
     self.assertEqual((s.seq, r.seq), (30, 30))
+    self.assertTrue(s.ctx._peers[1].flush(10))
     st = r.ctx.stats()
     self.assertEqual((st["unclaimed"], st["waiting"]), ([], []))
     self.assertEqual(st["received"], s.ctx.stats()["sent"])
