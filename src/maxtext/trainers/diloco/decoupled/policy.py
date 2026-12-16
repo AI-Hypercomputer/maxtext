@@ -47,6 +47,9 @@ sync is fragment 1. Any P consecutive outer steps therefore sync every fragment 
 Coordinated checkpoints (`snapshot`):
 * A learner applies each receive result's updates in the slices `LearnerCheckpointSchedule.saves` gives, saving each
   snapshot step S with its state as of S. A restored learner starts from `restored_learner_state`.
+* `SyncerPolicyBase.restore` continues the syncer from a snapshot at S, merging each logged in-flight update in the
+  quorum that consumed it. A snapshot whose syncer timestamp already completes the budget (`is_complete`) ends the
+  restored run at once: no outer step follows it, so restored learners would wait for one until the transport timeout.
 * `QuorumDecision.membership_epochs` lets the syncer report every peer recovery to the snapshot manager before it
   records the recovered learner's messages.
 """
@@ -65,7 +68,7 @@ from typing import Generic, Protocol, TypeVar
 import numpy as np
 
 from maxtext.trainers.diloco.decoupled.mailbox import Envelope, InterThreadChannel, MailboxChannel, WatermarkedMailbox
-from maxtext.trainers.diloco.decoupled.snapshot import learner_checkpoint_steps_crossed
+from maxtext.trainers.diloco.decoupled.snapshot import ReplayItem, learner_checkpoint_steps_crossed
 from maxtext.trainers.diloco.decoupled.timestamps import CompositeTimestamp, INITIAL_STEP, UNINITIALIZED_STEP
 from maxtext.trainers.diloco.decoupled.timestamps import VectorTimestamp
 
@@ -570,6 +573,12 @@ class SyncerPolicyBase(abc.ABC, Generic[ToSyncerT, ToLearnerT]):
     self._offline: set[int] = set()
     self._epochs = [0] * num_learners
     self._init_window_started: float | None = None  # When the startup quorum was first reached.
+    # Set by `restore`: syncer step -> learner_id -> replayed key that quorum merges; learner_id -> (its last replayed
+    # step, key); and the membership epochs at restore, so that a learner that went offline since loses its replay.
+    self._restored = False
+    self._replay: dict[int, dict[int, int]] = {}
+    self._replay_last: dict[int, tuple[int, int]] = {}
+    self._replay_epochs: tuple[int, ...] = ()
 
   def is_complete(self, syncer_ts: CompositeTimestamp) -> bool:
     return self._budget.is_complete(syncer_ts)
@@ -603,6 +612,98 @@ class SyncerPolicyBase(abc.ABC, Generic[ToSyncerT, ToLearnerT]):
     with self._lock:
       self._offline.discard(learner_id)
     self._channel.notify_syncer()
+
+  def restore(self, syncer_ts: CompositeTimestamp, replays: Mapping[int, Sequence[ReplayItem[ToSyncerT]]]) -> None:
+    """Continues a run from its coordinated snapshot at the syncer step S of `syncer_ts`, replaying in-flight updates.
+
+    Call once, on a fresh policy and channel, before the first quorum; then pass `syncer_ts`, the snapshot's exact
+    timestamp (its merged steps and token totals drive the budgets), to `try_form_quorum`. Timing state such as the
+    grace window's moving averages starts empty, as in a new run: replayed envelopes are not arrivals.
+
+    Replay: quorum `consumed_at_syncer_step` merges exactly the item's envelope for its learner, and the quorums before
+    a learner's last item merge it only through its items; restored learners start from `restored_learner_state`.
+    Every envelope is injected into its learner's fresh mailbox now, below which no watermark is yet (at most
+    `INITIAL_STEP + 1`, after `release_handshakes`); the mailbox owns its payload from then on. The restored learner's
+    own sends have keys above every replayed one (it resends from its checkpoint) and wait behind them. A decision moves
+    a learner's watermark only to the key it merges for it and `release_consumed` one past that, so each replayed
+    envelope is evicted, releasing its payload once, right after its own quorum and never before. A learner marked
+    offline after `restore` loses its remaining items: its mailbox is reset when it rejoins.
+
+    Args:
+      syncer_ts: The snapshot's syncer timestamp (`RestoredOuterState.syncer_ts`).
+      replays: learner_id -> its `replay_schedule`, for the learners restored from their own checkpoints.
+
+    Raises:
+      ValueError: if the policy was restored already, or a schedule does not fit `syncer_ts`, this policy or the
+        channel: items not after S or not in increasing quorum and key order, a key the syncer already merged or below
+        its mailbox's watermark, or a quorum that syncs another fragment. Nothing is injected then.
+    """
+    if self._restored:
+      raise ValueError("The policy was already restored.")
+    s_ckpt = syncer_ts.vector_ts.syncer_step
+    plan: dict[int, dict[int, int]] = {}
+    plan_last: dict[int, tuple[int, int]] = {}
+    for learner_id, items in replays.items():
+      _check_learner_id(learner_id, self._num_learners)
+      last_step, last_key = s_ckpt, syncer_ts.vector_ts.learner_step(learner_id)
+      watermark = self._channel.to_syncer[learner_id].watermark
+      for item in items:
+        step, key = item.consumed_at_syncer_step, item.envelope.order_key
+        if item.envelope.sender_id != learner_id or step <= last_step or key <= last_key:
+          raise ValueError(
+              f"Learner {learner_id}'s replay of key {key} at quorum {step} does not follow quorum {last_step} and key"
+              f" {last_key} (the snapshot is at step {s_ckpt})."
+          )
+        if key < watermark:
+          raise ValueError(
+              f"Learner {learner_id}'s replayed key {key} is below its mailbox watermark {watermark}: restore on a"
+              " fresh channel."
+          )
+        if item.fragment_id != fragment_for_syncer_step(step, self._num_fragments):
+          raise ValueError(
+              f"Quorum {step} syncs fragment {fragment_for_syncer_step(step, self._num_fragments)}, not "
+              f"learner {learner_id}'s replayed fragment {item.fragment_id}."
+          )
+        plan.setdefault(step, {})[learner_id] = key
+        last_step, last_key = step, key
+      if items:
+        plan_last[learner_id] = (last_step, last_key)
+    for learner_id, items in replays.items():
+      self._channel.inject_replay_messages(learner_id, [item.envelope for item in items])
+    self._restored = True
+    self._replay, self._replay_last, self._replay_epochs = plan, plan_last, self.membership_epochs
+
+  def _replay_participants(
+      self, syncer_step: int, offline: frozenset[int], epochs: tuple[int, ...]
+  ) -> tuple[dict[int, Envelope[ToSyncerT]], dict[int, int]]:
+    """What `restore`'s replay imposes on quorum `syncer_step`.
+
+    Returns:
+      learner_id -> the replayed envelope the quorum must merge; and learner_id -> its last replayed key, for every
+      learner whose replay is not over. Such a learner joins the quorum only through its replayed envelope, and its
+      mailbox envelopes up to that key are replayed ones, not arrivals.
+
+    Raises:
+      ValueError: if a replayed envelope left the mailbox of a learner that has been online since `restore`.
+    """
+    forced, replaying = {}, {}
+    for learner_id, (last_step, last_key) in self._replay_last.items():
+      if last_step < syncer_step or self._lost_replay(learner_id, offline, epochs):
+        continue
+      if syncer_step in self._replay and learner_id in self._replay[syncer_step]:
+        key = self._replay[syncer_step][learner_id]
+        pending = self._channel.to_syncer[learner_id].peek_all_since(key - 1)
+        if not pending or pending[0].order_key != key:
+          if self._lost_replay(learner_id, *self._membership()):
+            continue  # It went offline after `offline` and `epochs` were read, and its mailbox was reset.
+          raise ValueError(f"Learner {learner_id}'s replayed key {key} left its mailbox before quorum {syncer_step}.")
+        forced[learner_id] = pending[0]
+      replaying[learner_id] = last_key
+    return forced, replaying
+
+  def _lost_replay(self, learner_id: int, offline: frozenset[int], epochs: tuple[int, ...]) -> bool:
+    """Whether learner `learner_id` went offline since `restore`, losing what was left of its replay."""
+    return learner_id in offline or epochs[learner_id] != self._replay_epochs[learner_id]
 
   def try_form_quorum(self, syncer_ts: CompositeTimestamp, now: float) -> QuorumDecision[ToSyncerT] | QuorumWait:
     """Non-blocking: decides the next outer step after `syncer_ts`, or says when to poll again.

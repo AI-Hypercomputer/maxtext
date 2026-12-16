@@ -579,8 +579,8 @@ def replay_schedule(
   in its mailbox (never consumed) has `last_sent_order_key` above its last logged key, which is valid.
 
   The restore path must deliver each item's envelope to quorum `consumed_at_syncer_step`, which syncs `fragment_id`:
-  inject it with `channel.inject_replay_messages` into a fresh or reset `to_syncer[learner_id]` before that quorum
-  forms, and have the policy consume it there. Injecting every item up front lets a latest-wins policy skip earlier
+  pass every learner's schedule to `policy.SyncerPolicyBase.restore`, which injects the envelopes into a fresh channel
+  and has each quorum merge its items. Injecting every item up front without it lets a latest-wins policy skip earlier
   items, and lets any policy feed a fragment's data to a quorum that syncs another fragment. The envelopes own their
   payloads once injected, so build the log from payloads loaded at restore (`LoggedInflightUpdate.from_dict`), not
   from a live `CausalSnapshot` that would release them too.

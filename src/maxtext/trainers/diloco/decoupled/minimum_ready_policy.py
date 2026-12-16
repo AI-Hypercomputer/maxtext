@@ -37,7 +37,7 @@ import numpy as np
 
 from maxtext.trainers.diloco.decoupled.mailbox import Envelope, MailboxChannel
 from maxtext.trainers.diloco.decoupled.policy import CompletionMode, ContinuationBudget, LearnerPolicyBase, PolicyConfig
-from maxtext.trainers.diloco.decoupled.policy import QuorumDecision, QuorumWait
+from maxtext.trainers.diloco.decoupled.policy import QuorumDecision, QuorumWait, completed_steps
 from maxtext.trainers.diloco.decoupled.policy import SyncerPolicyBase, ToLearnerT, ToSyncerT, WeightingMode
 from maxtext.trainers.diloco.decoupled.timestamps import CompositeTimestamp
 
@@ -198,18 +198,23 @@ class MinimumReadySyncerPolicy(SyncerPolicyBase[ToSyncerT, ToLearnerT]):
     if self._decided_at is not None:
       self._sync_time = _ema(self._sync_time, max(0.0, now - self._decided_at), self._cfg.ema_alpha)
       self._decided_at = None
-    offline = self.offline_learners
+    offline, epochs = self._membership()
     for learner_id in offline:  # An offline learner's arrival history would span its downtime.
       self._last_arrival.pop(learner_id, None)
       self._step_time.pop(learner_id, None)
     online = [i for i in range(self._cfg.num_learners) if i not in offline]
+    # After a restore, a learner whose replay is not over joins only with the replayed envelope this quorum must merge.
+    forced, replaying = self._replay_participants(completed_steps(syncer_ts.vector_ts.syncer_step), offline, epochs)
     ready = {}
     for learner_id in online:
       latest = self._channel.to_syncer[learner_id].peek_latest()
       if latest is None or latest.order_key < 0:  # Nothing yet, or only a startup handshake.
         continue
-      self._observe_arrival(learner_id, latest.order_key, now)
-      if latest.order_key > syncer_ts.vector_ts.learner_step(learner_id):
+      if learner_id not in replaying or latest.order_key > replaying[learner_id]:  # Replayed ones are no arrivals.
+        self._observe_arrival(learner_id, latest.order_key, now)
+      if learner_id in forced:
+        ready[learner_id] = forced[learner_id]
+      elif learner_id not in replaying and latest.order_key > syncer_ts.vector_ts.learner_step(learner_id):
         ready[learner_id] = latest
     min_ready = self._minimum_quorum(len(online))
     if not ready or len(ready) < min_ready:
