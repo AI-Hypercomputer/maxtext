@@ -612,7 +612,9 @@ class SyncerWithOfflineLearnersTest(parameterized.TestCase):
       envelopes[i] = policy_lib.learner_envelope(i, learner_ts, MaterializedMessage(1, fragment))
     weights = np.array([float(i in participants) for i in range(_NUM_LEARNERS)], np.float32)
     syncer_ts = dataclasses.replace(ts, vector_ts=VectorTimestamp(ts.vector_ts.vector[:-1] + (0,)), fragment_id=1)
-    return policy_lib.QuorumDecision(0, 1, envelopes, weights, 10.0 * len(participants), syncer_ts, 0.0)
+    return policy_lib.QuorumDecision(
+        0, 1, envelopes, weights, 10.0 * len(participants), syncer_ts, 0.0, membership_epochs=(0,) * _NUM_LEARNERS
+    )
 
   def test_merges_without_an_offline_learner_whose_envelope_was_released(self):
     decision = self._decision([0, 1], {0: 1.0, 1: 3.0})
