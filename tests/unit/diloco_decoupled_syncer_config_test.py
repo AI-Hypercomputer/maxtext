@@ -138,7 +138,7 @@ class SyncerConfigTest(parameterized.TestCase):
               "elastic_backup_kind": "checkpoint",
               "enable_single_controller": True,
           },
-          r"'cpu' does not support elastic_enabled=True yet: the learners' elastic mesh would include",
+          r"'cpu' supports elastic_enabled=True only with per-learner elasticity .*would include the dedicated syncer",
       ),
       ("unknown_type", {"diloco_syncer_device_type": "gpu"}, r"colocated_cpu"),
       (
@@ -155,6 +155,22 @@ class SyncerConfigTest(parameterized.TestCase):
   def test_rejects_invalid_syncer_keys(self, overrides, error):
     with self.assertRaisesRegex(ValueError, error):
       _config(**{**_THREADED, **overrides})
+
+  def test_dedicated_syncer_allows_per_learner_elasticity(self):
+    # Under minimum_ready each learner recovers on its own and builds its mesh from the devices given, so the dedicated
+    # syncer slices stay out of the learners' mesh.
+    config = _config(
+        **_THREADED,
+        diloco_syncer_device_type="cpu",
+        diloco_syncer_slice_indices=[4, 5],
+        elastic_enabled=True,
+        elastic_backup_kind="checkpoint",
+        enable_single_controller=True,
+        diloco_policy="minimum_ready",
+        diloco_endpoint_mode="pull",
+    )
+    self.assertTrue(config.elastic_enabled)
+    self.assertEqual(config.diloco_syncer_slice_indices, [4, 5])
 
   def test_dedicated_syncer_requires_the_threaded_trainer(self):
     with self.assertRaisesRegex(ValueError, r"'tpu' requires enable_threaded_diloco=True"):
