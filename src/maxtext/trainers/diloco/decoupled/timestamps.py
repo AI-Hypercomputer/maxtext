@@ -173,7 +173,8 @@ class CompositeTimestamp:
       others are what it learned from the syncer; on a syncer message, entry `i` is learner `i`'s total at its last
       merged step.
     metrics: Scalar metrics such as the step's loss. Stored as a read-only snapshot and excluded from the hash (but
-      not from equality) so instances stay hashable.
+      not from equality) so instances stay hashable. Learners must report a metric on all of their envelopes or on
+      none, since the outer-step telemetry averages it over every participant of a quorum.
   """
 
   vector_ts: VectorTimestamp

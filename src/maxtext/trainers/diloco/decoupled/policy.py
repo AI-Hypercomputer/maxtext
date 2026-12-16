@@ -180,6 +180,36 @@ def rejoin_timestamp(timestamp: CompositeTimestamp, learner_id: int, syncer_ts: 
   return dataclasses.replace(timestamp, vector_ts=VectorTimestamp(tuple(vector)), total_tokens=tuple(totals))
 
 
+def rejoin_from_peer(
+    donor_ts: CompositeTimestamp, learner_id: int, syncer_ts: CompositeTimestamp
+) -> tuple[CompositeTimestamp, int]:
+  """Timestamp and `syncer_seen_learner_step` of learner `learner_id` once it has copied a peer's state.
+
+  It holds the donor's parameters, so it takes the donor's clock and token totals (its syncer entry says which outer
+  steps they contain). Its unmerged work is lost, so its own entry and total restart from what the syncer merged from
+  it (`rejoin_timestamp`), and its fragment counters from 0: the donor's work on them is the donor's to send.
+
+  Args:
+    donor_ts: The donor's timestamp when its state was copied.
+    learner_id: The rejoining learner.
+    syncer_ts: The latest syncer timestamp the rejoining learner has seen.
+
+  Returns:
+    The timestamp, and the step its overlap bound counts from: the last one the syncer merged from it. With
+    `INITIAL_STEP` instead it would wait for the next outer step to say so, which never comes if the quorum waits for it.
+  """
+  vector, totals = list(donor_ts.vector_ts.vector), list(donor_ts.total_tokens)
+  vector[learner_id], totals[learner_id] = INITIAL_STEP, 0.0
+  num_fragments = len(donor_ts.fragment_tokens)
+  fresh = CompositeTimestamp(
+      VectorTimestamp(tuple(vector)),
+      fragment_tokens=(0.0,) * num_fragments,
+      fragment_steps=(0,) * num_fragments,
+      total_tokens=tuple(totals),
+  )
+  return rejoin_timestamp(fresh, learner_id, syncer_ts), max(INITIAL_STEP, syncer_ts.vector_ts.learner_step(learner_id))
+
+
 def learner_envelope(
     learner_id: int, timestamp: CompositeTimestamp, payload: PayloadT | None = None
 ) -> Envelope[PayloadT]:
@@ -187,7 +217,9 @@ def learner_envelope(
 
   Args:
     learner_id: The sender.
-    timestamp: The learner's timestamp after the step (`after_learner_step`); its own entry becomes the order key.
+    timestamp: The learner's timestamp after the step (`after_learner_step`); its own entry becomes the order key. To
+      report e.g. the step's loss, set its `metrics` on every learner's envelopes or on none: the token-weighted outer
+      loss (`weighted_metrics.outer_step_telemetry`) rejects a quorum where only some participants report a metric.
     payload: E.g. a deferred handle to the learner's parameters at this step; None in simulation.
   """
   learner_step = timestamp.vector_ts.learner_step(learner_id)

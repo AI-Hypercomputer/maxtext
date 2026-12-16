@@ -19,26 +19,32 @@ The production policies (`MinimumReady*Policy`, or the lockstep `Streaming*Polic
 clock, the learners' compute, the failure and repair process and peer recovery, and does what a trainer does around the
 policies: it stamps and sends learner envelopes, releases merged envelopes once pulled, delivers
 `decision.envelope_for(j)` to every learner and advances the syncer timestamp, applies updates, marks learners offline
-and online (rejoining with `rejoin_timestamp`), and re-runs throttled learners after each delivery.
+and online (rejoining with `rejoin_from_peer`), and re-runs throttled learners after each delivery.
 
 Failure model (§3.3, with TPU pods as the paper's slices):
 * Pod interruptions are a Poisson process of rate `num_pods * interruptions_per_pod_per_day / 86400` per second
   (MTBF_cluster = MTBI / N, Eq. 4) over the pods; a hit pod leaves until it returns after an exponentiated-Weibull
-  delay. An interruption hitting a pod that is already out has no effect.
+  delay. A pod is out until its return has been processed: an interruption or outage reaching it at its return time
+  merges with the outage it ends (an interruption then has no effect, an outage extends it).
 * Every change of a learner's pods, a loss or a return, stalls that learner for `elastic_reconfig_seconds` (downsize,
   upsize). A change during a stall restarts the reconfiguration, so overlapping stalls merge.
 * A learner with fewer pods steps at the same speed on a proportionally smaller batch (§3.3).
 * A learner that loses every pod loses its state and goes offline; once a pod returns it restarts (one
-  reconfiguration), copies the state of the most up-to-date peer that has one (`peer_recovery_seconds`) and rejoins.
-  Without such a peer it stays offline (recovering a whole-cluster loss takes a checkpoint, not simulated here).
+  reconfiguration) and copies a peer's state (`peer_recovery_seconds`). As in §E.3 the peer must have applied every
+  outer step the learner's mailbox lost when it went offline (the transfer waits for one to); then the buffered
+  updates bring the learner up to date. With no peer holding state left, nobody can recover (a real run restores a
+  checkpoint): `SimulationResult.all_learners_lost_at` reports when that happened.
 
-Goodput is the syncer's `cumulative_syncer_tokens` (every learner's tokens up to its last merged step) over the tokens
-the fault-free cluster processes in the same time, so work a learner loses before it is merged does not count.
+Goodput counts the tokens the syncer merged plus the work that learners still holding their state did up to the end
+(what a warm-down would merge), over the tokens the fault-free cluster processes in the same time. Work a learner loses
+with its state before it is merged never counts.
 
-Time model: a policy step (one vector clock tick, the unit of `steps_between_syncs` and `overlap_steps`) is
-`inner_steps_per_policy_step` inner steps. Tokens accrue continuously over the time a learner is actually running, and
-failures, reconfigurations and recoveries are timed to the second, so coarser policy steps only coarsen when learners
-send and how much unmerged work the end of the run and a lost learner leave behind. 1 is the exact inner-step model.
+Time model: the policy config counts inner steps, as a trainer's does; the simulator runs the policies on policy steps
+of `inner_steps_per_policy_step` inner steps (N), which must divide the send spacing and overlap (and the lockstep
+step count). Sends, overlap bounds and grace windows then fall on the same inner steps for every N, and tokens accrue
+continuously while a learner runs, with failures, reconfigurations and recoveries timed to the second; N only coarsens
+when learners apply updates (at policy step ends) and how much unmerged work a lost learner leaves behind. N = 1 is the
+exact inner-step model.
 """
 
 from __future__ import annotations
@@ -60,7 +66,6 @@ from maxtext.trainers.diloco.decoupled.minimum_ready_policy import MinimumReadyS
 from maxtext.trainers.diloco.decoupled.streaming_policy import StreamingConfig, StreamingLearnerPolicy
 from maxtext.trainers.diloco.decoupled.streaming_policy import StreamingSyncerPolicy
 from maxtext.trainers.diloco.decoupled.timestamps import CompositeTimestamp, CompositeTimestampDict, INITIAL_STEP
-from maxtext.trainers.diloco.decoupled.timestamps import VectorTimestamp
 from maxtext.trainers.diloco.decoupled.weighted_metrics import OuterStepTelemetry, outer_step_telemetry
 
 _SECONDS_PER_DAY = 86400.0
@@ -97,7 +102,8 @@ class SimulatorConfig:
       goodput is `exp(-rate * (downsize + upsize))`, the elastic column of the TPU7x headroom table.
     peer_recovery_seconds: Time to copy a peer's state to a restarted learner.
     inner_step_seconds: Time of one inner step of a learner at nominal speed.
-    inner_steps_per_policy_step: Inner steps per policy step (see the module docstring); 1 simulates every step.
+    inner_steps_per_policy_step: Inner steps per policy step (N, see the module docstring); must divide the policy
+      config's step counts. 1 simulates every step.
     outer_step_seconds: Time from a quorum decision until its update is delivered (pull, outer step, delivery).
     tokens_per_inner_step: Tokens of one inner step of the whole fault-free cluster (split evenly across learners).
     duration_seconds: Simulated time, unless the policy's budget completes first.
@@ -134,8 +140,8 @@ class SimulatorConfig:
         math.isfinite(v) and v >= 0 for v in non_negative
     ):
       raise ValueError(f"Durations, rates and token counts must be finite and non-negative (scales positive): {self}.")
-    if self.inner_steps_per_policy_step < 1 or any(s < 1 for s in self.learner_slowdowns):
-      raise ValueError("inner_steps_per_policy_step and every learner slowdown must be >= 1.")
+    if self.inner_steps_per_policy_step < 1 or not all(math.isfinite(s) and s >= 1 for s in self.learner_slowdowns):
+      raise ValueError("inner_steps_per_policy_step and every learner slowdown must be finite and >= 1.")
     for outage in self.outages:
       if outage.num_pods < 1 or outage.first_pod < 0 or outage.first_pod + outage.num_pods > self.num_pods:
         raise ValueError(f"{outage} must lie within the cluster's {self.num_pods} pods.")
@@ -163,7 +169,8 @@ class SimulationResult:
 
   Attributes:
     end_seconds: When the simulation ended (the duration, or when the policy's budget completed).
-    token_goodput: `cumulative_syncer_tokens` over the fault-free cluster's tokens in `end_seconds`.
+    token_goodput: Tokens merged by the syncer or held by learners that kept their state (see the module docstring),
+      over the fault-free cluster's tokens in `end_seconds`.
     telemetry: Per outer step, from `weighted_metrics.outer_step_telemetry`.
     tape: Per outer step, the decision in JSON form.
     learner_steps: Policy steps each learner completed.
@@ -172,6 +179,7 @@ class SimulationResult:
     max_live_learner_messages: Most envelopes any learner -> syncer mailbox held at once.
     num_interruptions: Interruptions that took out a pod.
     recovery_seconds: Per peer recovery, the time from losing its state until the learner rejoined.
+    all_learners_lost_at: When every learner had lost its state, so none could recover any more; None if never.
   """
 
   end_seconds: float
@@ -184,14 +192,22 @@ class SimulationResult:
   max_live_learner_messages: int
   num_interruptions: int
   recovery_seconds: tuple[float, ...]
+  all_learners_lost_at: float | None
+
+  def _telemetry_mean(self, field: str) -> float:
+    if not self.telemetry:
+      raise ValueError(f"No outer step ran, so there is no mean {field}.")
+    return float(np.mean([getattr(t, field) for t in self.telemetry]))
 
   @property
   def mean_quorum_ratio(self) -> float:
-    return float(np.mean([t.realized_quorum_ratio for t in self.telemetry]))
+    """Mean realized M / K over the outer steps; raises ValueError if none ran."""
+    return self._telemetry_mean("realized_quorum_ratio")
 
   @property
   def mean_grace_wait_seconds(self) -> float:
-    return float(np.mean([t.grace_wait_seconds for t in self.telemetry]))
+    """Mean grace wait over the outer steps; raises ValueError if none ran."""
+    return self._telemetry_mean("grace_wait_seconds")
 
   @property
   def peer_recoveries(self) -> int:
@@ -220,6 +236,7 @@ class _Learner:
   step_seconds: float  # Running time of one policy step.
   stalled_until: float = 0.0
   lost_state_at: float | None = None  # Set while offline (no state) until the learner rejoins.
+  lost_through: int = INITIAL_STEP  # The newest outer step its mailbox held when it lost its state.
   restarting: bool = False  # A restart or peer recovery is under way.
   blocked_since: float | None = None
   in_step: bool = False  # A policy step is under way (running, or paused by a stall).
@@ -232,6 +249,24 @@ class _Learner:
   life_epoch: int = 0  # Invalidates a scheduled restart or recovery once the learner loses its pods again.
 
 
+def _in_policy_steps(
+    policy_cfg: MinimumReadyConfig | StreamingConfig, inner_steps: int
+) -> MinimumReadyConfig | StreamingConfig:
+  """`policy_cfg`, whose step counts are inner steps, with step counts in policy steps of `inner_steps` inner steps."""
+  counts = {"steps_between_syncs": policy_cfg.steps_between_syncs, "overlap_steps": policy_cfg.overlap_steps}
+  if isinstance(policy_cfg, StreamingConfig):
+    counts["num_inner_steps"] = policy_cfg.num_inner_steps
+  if any(count % inner_steps for count in counts.values()):
+    raise ValueError(
+        f"inner_steps_per_policy_step ({inner_steps}) must divide the policy's step counts {counts}, or policy steps"
+        " would send and bound the overlap at other times than inner steps."
+    )
+  scaled: dict[str, int | policy_lib.ContinuationBudget] = {k: count // inner_steps for k, count in counts.items()}
+  if isinstance(policy_cfg, MinimumReadyConfig) and policy_cfg.budget.mode is policy_lib.CompletionMode.LEARNER_STEPS:
+    scaled["budget"] = dataclasses.replace(policy_cfg.budget, target=policy_cfg.budget.target / inner_steps)
+  return dataclasses.replace(policy_cfg, **scaled)
+
+
 class _Simulation:
   """One run; `simulate` is the entry point."""
 
@@ -242,6 +277,7 @@ class _Simulation:
     slowdowns = cfg.learner_slowdowns or (1.0,) * num_learners
     if len(slowdowns) != num_learners:
       raise ValueError(f"learner_slowdowns must have one entry per learner ({num_learners}): {slowdowns}.")
+    policy_cfg = _in_policy_steps(policy_cfg, cfg.inner_steps_per_policy_step)
     self._cfg = cfg
     self._num_learners = num_learners
     self._num_fragments = policy_cfg.num_fragments
@@ -264,7 +300,8 @@ class _Simulation:
         )
         for p in policies
     ]
-    self._syncer_ts = policy_lib.initial_syncer_timestamp(num_learners)
+    self._syncer_ts = policy_lib.initial_syncer_timestamp(num_learners)  # After the last delivered outer step.
+    self._merged_ts = self._syncer_ts  # After the last decided one, which may still be in flight.
     self._in_flight: policy_lib.QuorumDecision | None = None
     self._grace_deadline: float | None = None
     self._pod_out_until = [-math.inf] * cfg.num_pods
@@ -275,6 +312,8 @@ class _Simulation:
     self._telemetry: list[OuterStepTelemetry] = []
     self._tape: list[TapeRecord] = []
     self._recovery_seconds: list[float] = []
+    self._awaiting_donor: set[int] = set()  # Restarted learners waiting for a peer that can bring them up to date.
+    self._all_lost_at: float | None = None
     self._num_interruptions = 0
     self._max_applied = 0
     self._max_live = 0
@@ -301,10 +340,17 @@ class _Simulation:
         break
       handler(now)
     end = cfg.duration_seconds if self._end is None else self._end
+    useful_tokens = 0.0
+    for learner_id, s in enumerate(self._learners):
+      if s.lost_state_at is None:  # Its processed work, the current step's included, would be merged by a warm-down.
+        self._pause(s, end)
+        useful_tokens += s.ts.total_tokens[learner_id] + s.step_tokens
+      else:
+        useful_tokens += self._merged_ts.total_tokens[learner_id]
     ideal_tokens = cfg.tokens_per_inner_step * end / cfg.inner_step_seconds
     return SimulationResult(
         end_seconds=end,
-        token_goodput=self._syncer_ts.cumulative_syncer_tokens / ideal_tokens,
+        token_goodput=useful_tokens / ideal_tokens,
         telemetry=tuple(self._telemetry),
         tape=tuple(self._tape),
         learner_steps=tuple(s.steps for s in self._learners),
@@ -315,6 +361,7 @@ class _Simulation:
         max_live_learner_messages=self._max_live,
         num_interruptions=self._num_interruptions,
         recovery_seconds=tuple(self._recovery_seconds),
+        all_learners_lost_at=self._all_lost_at,
     )
 
   # Failures and pods.
@@ -333,7 +380,7 @@ class _Simulation:
     delay = cfg.repair_scale_seconds * (-math.log1p(-(u ** (1.0 / cfg.repair_weibull_exponent)))) ** (
         1.0 / cfg.repair_weibull_shape
     )
-    if self._pod_out_until[pod] <= now:
+    if self._pod_out_until[pod] < now:
       self._num_interruptions += 1
       self._take_pod_out(pod, now + delay, now)
 
@@ -342,7 +389,7 @@ class _Simulation:
       self._take_pod_out(pod, now + outage.duration_seconds, now)
 
   def _take_pod_out(self, pod: int, until: float, now: float) -> None:
-    was_in = self._pod_out_until[pod] <= now
+    was_in = self._pod_out_until[pod] < now  # A return due now but not processed yet merges into this outage.
     self._pod_out_until[pod] = max(self._pod_out_until[pod], until)
     self._push(self._pod_out_until[pod], self._on_pod_return, pod)
     if was_in:
@@ -363,6 +410,7 @@ class _Simulation:
       if s.pods == 0:  # The pods a restart was using are gone again.
         s.restarting = False
         s.life_epoch += 1
+        self._awaiting_donor.discard(learner_id)
       elif not s.restarting:
         s.restarting = True
         self._push(now + self._cfg.elastic_reconfig_seconds, self._on_restarted, learner_id, s.life_epoch)
@@ -403,6 +451,7 @@ class _Simulation:
     self._pause(s, now)
     s.in_step, s.steps = False, s.steps + 1
     s.ts = policy_lib.after_learner_step(s.ts, learner_id, s.step_tokens)
+    s.step_tokens = 0.0
     if s.policy.should_send_after_step(s.ts.vector_ts.learner_step(learner_id)):
       mailbox = self._channel.to_syncer[learner_id]
       mailbox.put(policy_lib.learner_envelope(learner_id, s.ts))
@@ -410,25 +459,28 @@ class _Simulation:
       self._poll_syncer(now)
     self._learner_turn(learner_id, now)
 
-  def _learner_turn(self, learner_id: int, now: float) -> None:
-    """Receives and applies syncer updates, then starts the next step or waits for the syncer."""
+  def _learner_turn(self, learner_id: int, now: float) -> bool:
+    """Receives and applies syncer updates, then starts the next step or waits; False if it needs a peer recovery."""
     s = self._learners[learner_id]
     result = s.policy.recv_syncer_updates(s.ts, s.seen)
     if result.needs_peer_recovery:
       self._lose_state(learner_id, now)
       s.restarting = True
       self._push(now, self._on_restarted, learner_id, s.life_epoch)  # Its pods are fine: recover without a restart.
-      return
+      return False
     self._max_applied = max(self._max_applied, len(result.updates_to_apply))
     s.ts, s.seen = result.updated_ts, result.syncer_seen_learner_step
     if result.may_start_next_step:
       if s.blocked_since is not None:
         s.blocked_seconds += now - s.blocked_since
         s.blocked_since = None
-      s.in_step, s.remaining, s.step_tokens = True, s.step_seconds, 0.0
+      s.in_step, s.remaining = True, s.step_seconds
       self._resume(s, learner_id, now)
     elif not result.training_complete and s.blocked_since is None:
       s.blocked_since = now
+    if result.updates_to_apply:  # It may now be recent enough to serve a waiting recovery.
+      self._serve_waiting_recoveries(now)
+    return True
 
   # Losing and recovering a learner's state.
 
@@ -439,35 +491,63 @@ class _Simulation:
     if s.blocked_since is not None:
       s.blocked_seconds += now - s.blocked_since
       s.blocked_since = None
-    s.lost_state_at, s.in_step = now, False
+    # Every delivered outer step went to its mailbox, which the reset clears: a donor must have applied the newest.
+    s.lost_state_at, s.lost_through = now, self._syncer_ts.vector_ts.syncer_step
+    s.in_step, s.step_tokens = False, 0.0  # The step under way is lost too.
+    if self._all_lost_at is None and all(learner.lost_state_at is not None for learner in self._learners):
+      self._all_lost_at = now
     self._syncer.mark_learner_offline(learner_id)
     self._channel.reset_participant(learner_id)  # Its staged envelopes and buffered updates died with it.
     self._poll_syncer(now)  # The learners still online may already form a quorum.
 
+  def _donor(self, learner_id: int) -> int | None:
+    """The most up-to-date peer holding state that has applied every outer step the learner's mailbox lost, if any."""
+    lost_through = self._learners[learner_id].lost_through
+    donors = [
+        j
+        for j, d in enumerate(self._learners)
+        if j != learner_id and d.lost_state_at is None and max(d.ts.vector_ts.syncer_step, INITIAL_STEP) >= lost_through
+    ]
+    return max(donors, key=lambda j: self._learners[j].ts.vector_ts.syncer_step) if donors else None
+
   def _on_restarted(self, learner_id: int, epoch: int, now: float) -> None:
     if epoch == self._learners[learner_id].life_epoch:
-      self._push(now + self._cfg.peer_recovery_seconds, self._on_recovered, learner_id, epoch)
+      self._start_recovery(learner_id, now)
+
+  def _start_recovery(self, learner_id: int, now: float) -> None:
+    """Starts copying a peer's state, or waits for a peer recent enough (re-checked whenever a learner applies)."""
+    if self._donor(learner_id) is None:
+      self._awaiting_donor.add(learner_id)
+    else:
+      self._push(
+          now + self._cfg.peer_recovery_seconds, self._on_recovered, learner_id, self._learners[learner_id].life_epoch
+      )
+
+  def _serve_waiting_recoveries(self, now: float) -> None:
+    for learner_id in sorted(self._awaiting_donor):
+      if self._donor(learner_id) is not None:
+        self._awaiting_donor.discard(learner_id)
+        self._start_recovery(learner_id, now)
 
   def _on_recovered(self, learner_id: int, epoch: int, now: float) -> None:
-    """Ends a peer recovery: the learner adopts a peer's state, rejoins and resumes (if it still has pods)."""
+    """Ends a peer recovery: the learner adopts a peer's state at this time, rejoins and resumes."""
     s = self._learners[learner_id]
-    donors = [j for j, d in enumerate(self._learners) if j != learner_id and d.lost_state_at is None]
-    if epoch != s.life_epoch or not donors:
+    if epoch != s.life_epoch:
       return
-    # The most up-to-date peer's parameters, with the fresh process's own counters: its unmerged work is lost, and
-    # `rejoin_timestamp` continues its clock entry and token total from what the syncer merged from it.
-    donor = self._learners[max(donors, key=lambda j: self._learners[j].ts.vector_ts.syncer_step)].ts
-    vector, totals = list(donor.vector_ts.vector), list(donor.total_tokens)
-    vector[learner_id], totals[learner_id] = INITIAL_STEP, 0.0
-    fresh = policy_lib.initial_learner_timestamp(self._num_learners, learner_id, self._num_fragments)
-    fresh = dataclasses.replace(fresh, vector_ts=VectorTimestamp(tuple(vector)), total_tokens=tuple(totals))
-    s.ts = policy_lib.rejoin_timestamp(fresh, learner_id, self._syncer_ts)
-    # The overlap bound counts from the last step the syncer merged; INITIAL_STEP would block a rejoined clock forever.
-    s.seen = max(INITIAL_STEP, self._syncer_ts.vector_ts.learner_step(learner_id))
-    self._recovery_seconds.append(now - s.lost_state_at)
+    donor = self._donor(learner_id)
+    if donor is None:  # Every suitable peer lost its state during the transfer.
+      self._awaiting_donor.add(learner_id)
+      return
+    # The syncer's newest timestamp, so that the rejoined clock and total cover an outer step still in flight too.
+    s.ts, s.seen = policy_lib.rejoin_from_peer(self._learners[donor].ts, learner_id, self._merged_ts)
+    lost_at = s.lost_state_at
     s.lost_state_at, s.restarting, s.stalled_until = None, False, now
     self._syncer.mark_learner_online(learner_id)
-    self._learner_turn(learner_id, now)
+    if self._learner_turn(learner_id, now):
+      self._recovery_seconds.append(now - lost_at)
+      self._serve_waiting_recoveries(now)
+    else:
+      s.lost_state_at = lost_at  # The attempt failed: the outage goes on.
     self._poll_syncer(now)
 
   # Syncer.
@@ -484,6 +564,7 @@ class _Simulation:
       return
     # With payload=None the fragments are pulled at once, so the merged envelopes can be released right away.
     self._syncer.release_consumed(result)
+    self._merged_ts = result.syncer_ts
     self._telemetry.append(outer_step_telemetry(result, now, self._num_fragments))
     self._tape.append(
         TapeRecord(
