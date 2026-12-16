@@ -15,9 +15,10 @@
 """Utility functions for Elastic Training."""
 
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 import dataclasses
 import functools
+import itertools
 from types import SimpleNamespace
 from typing import Any
 
@@ -127,11 +128,27 @@ def elastic_snapshot(config) -> bool:
   return elastic_enabled(config) and config.elastic_backup_kind == "snapshot"
 
 
-def _is_or_has_slice_down_cause(e: BaseException) -> bool:
-  """Returns whether `e`, or an error in its chain of causes, was raised because a slice went down."""
-  if isinstance(e, jax.errors.JaxRuntimeError) and elastic.is_error_due_to_slice_down(e):
-    return True
-  return _slice_down_cause(e) is not None
+def exception_chain(error: BaseException) -> Iterator[BaseException]:
+  """Yields `error`, then the error it was raised from, and so on, each once (a chain can loop back on itself).
+
+  An error was raised from its `__cause__` (`raise ... from cause`) if set, else from its `__context__`, the error
+  being handled when it was raised (`raise ... from None` only hides the context from tracebacks).
+  """
+  seen = set()
+  current = error
+  while current is not None and id(current) not in seen:
+    seen.add(id(current))
+    yield current
+    current = current.__cause__ or current.__context__
+
+
+def _is_slice_down_runtime_error(e: BaseException) -> bool:
+  return isinstance(e, jax.errors.JaxRuntimeError) and elastic.is_error_due_to_slice_down(e)
+
+
+def is_or_has_slice_down_cause(e: BaseException) -> bool:
+  """Returns whether `e`, or an error in its chain of causes (`exception_chain`), was raised because a slice went down."""
+  return any(_is_slice_down_runtime_error(error) for error in exception_chain(e))
 
 
 def maybe_bubble_elastic_exception(config, e: Exception) -> None:
@@ -150,7 +167,7 @@ def maybe_bubble_elastic_exception(config, e: Exception) -> None:
   """
   if not elastic_enabled(config):
     return
-  if isinstance(e, manager.ScaleUpSignalError) or _is_or_has_slice_down_cause(e):
+  if isinstance(e, manager.ScaleUpSignalError) or is_or_has_slice_down_cause(e):
     raise e
 
 
@@ -672,14 +689,8 @@ def _slice_down_cause(error: BaseException) -> Exception | None:
   Args:
     error: The exception that ended the attempt.
   """
-  seen = set()
-  cause = error.__cause__ or error.__context__
-  while cause is not None and id(cause) not in seen:
-    seen.add(id(cause))
-    if isinstance(cause, jax.errors.JaxRuntimeError) and elastic.is_error_due_to_slice_down(cause):
-      return cause
-    cause = cause.__cause__ or cause.__context__
-  return None
+  causes = itertools.islice(exception_chain(error), 1, None)
+  return next((cause for cause in causes if _is_slice_down_runtime_error(cause)), None)
 
 
 def elastic_retry(config, callback_fn=None, pre_callback_fn=None, retry_cache=None):
