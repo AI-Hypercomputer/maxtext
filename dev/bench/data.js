@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797367507091,
+  "lastUpdate": 1797381868925,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -91066,6 +91066,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1768.3709999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 461,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "James Deng",
+            "username": "JamesDeng42",
+            "email": "yujiedeng@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "9c0185ea7c605b07900867e20418847b9eb18d7a",
+          "message": "Speed up Muse Spark CPU and TPU unit tests in `muse_spark_layers_test.py`.\n\nReduces per-PR runtime for `muse_spark_layers_test` on both `cpu-unit` and `tpu-unit` while preserving full coverage, tolerances, and guards:\n\n- `test_scanned_vs_unscanned_decoder_get_layers_and_kv_caches` and `test_scanned_vs_unscanned_decoder_forced_routing`: eliminate eager multi-layer decoder passes by JITting all forward, KV-cache (returning the mutated cache list), `remat_policy_override=\"none\"`, and forced-routing checks, returning `routed_experts` from the single jitted `value_and_grad` call, and running on a 1-device mesh with compact dimensions (`cycle=2`, `4` layers -> `(2, 1)` scan layout); keep full-decoder scanned-vs-unscanned forced routing at PR time with layer-dependent expert IDs (`[l % 4, (l + 1) % 4]`) and `-1` sentinels.\n- `test_moe_losses_expert_parallel_guard_and_sharded_grads`: JIT load-balance checks on a 1-device mesh (calling `MuseSparkMoE` directly for the Megatron seq-aux check), use a forward-only jitted helper for `-1` forced routing, and keep one fast PR-time sharded parity check (`FSDP+TP` on indivisible `batch=3` and `FSDP+EP` on divisible `batch=4` with real EP `all_gather` and `-1` `ep_valid_c` `all_gather`); move the extended divisible/indivisible-batch and pure-EP mesh sweep to `@pytest.mark.scheduled_only` `test_moe_sharded_grads_extended_meshes`.\n- `test_moe_overflow_fsdp_pregather_bf16_accum_and_diloco_axes` and `test_moe_small_buffer_overflow_keeps_every_token`: shrink CPU overflow sequence lengths (`seq=320`) and expert count (`4` for `EP=2`) while preserving multi-iteration (`>= 2` `while_loop` iterations) non-divisible tail overflow (`ov_small == 1536`, `ov_bf16 == 512`), multi-chunk execution, zero `while`-body collectives, and exact gradient parity; lower the `diloco` HLO check abstractly with `jax.ShapeDtypeStruct` and assert non-vacuously on `stablehlo.all_reduce` lines.\n- `test_attention_flags_sliding_window_and_kv_cache`, `test_moe_token_chunks_match_single_chunk`, and `test_moe_ep_sequence_axis_sharding_matches_single_device`: JIT single-device attention train/prefill/AR checks and shrink small CPU batch/sequence inputs.\n- `MuseSparkMoETpuGmmTest`: keep one fast PR-time TPU `gmm_v2` parity case (`dim=256`, `seq=640`, `num_experts=4`, `FSDP=2 x EP=2`, 2 overflow iterations + 256 tail) in `test_tpu_gmm_v2_overflow_and_token_chunks_match_full_buffer`, and split the 3 non-redundant extended variants (`dim128_ep4`, `dim128_fsdp2_ep2`, and `dim256_fsdp2_ep2_heuristic`) into individual `@pytest.mark.scheduled_only` methods at `seq=640` so every TPU method stays under 20s.\n\nPiperOrigin-RevId: 1045557664",
+          "timestamp": "2026-12-16T00:30:33Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/9c0185ea7c605b07900867e20418847b9eb18d7a"
+        },
+        "date": 1797381867900,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 223.49499999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 67.884,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 50,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1628.9229999999998,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 145.7319999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 15,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 259.375,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 135,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1754.7659999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 424,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1424.0550000000003,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 384.764,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 135,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1764.4810000000002,
             "unit": "sec"
           },
           {
