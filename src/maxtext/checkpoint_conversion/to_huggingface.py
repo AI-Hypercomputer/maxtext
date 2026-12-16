@@ -83,6 +83,7 @@ from absl import flags
 from maxtext.common.common_types import DecoderBlockType
 from maxtext.configs import pyconfig
 from maxtext.layers import engram_deepseek41
+from maxtext.models import flint_layout
 from maxtext.checkpoint_conversion.utils.param_mapping import (
     HOOK_FNS,
     PARAM_MAPPING,
@@ -346,6 +347,27 @@ def _validate_or_update_architecture(hf_config, max_config, override: bool):
         setattr(target_hf_cfg, hf_attr, mt_value)
       else:
         mismatches.append(f"{hf_attr} (HF={hf_value} vs MaxText={mt_value})")
+
+  if getattr(target_hf_cfg, "model_type", None) == "flint":
+    n_layers = max_config.num_decoder_layers
+    expected_flint = {
+        "layer_types": [
+            "full_attention" if flint_layout.is_full_attention_layer(i, max_config) else "sliding_attention"
+            for i in range(n_layers)
+        ],
+        "no_rope_layer_indices": [i for i in range(n_layers) if flint_layout.is_full_attention_layer(i, max_config)],
+        "mlp_only_layers": [i for i in range(n_layers) if not flint_layout.is_moe_layer(i, max_config)],
+        "shared_expert_intermediate_size": max_config.shared_experts * max_config.moe_mlp_dim,
+        "sliding_window": max_config.sliding_window_size,
+    }
+    for hf_attr, expected_val in expected_flint.items():
+      cur_val = getattr(target_hf_cfg, hf_attr, None)
+      if cur_val != expected_val:
+        if override:
+          max_logging.log(f"⚠️ Overwriting HF Config '{hf_attr}': {cur_val} -> {expected_val}")
+          setattr(target_hf_cfg, hf_attr, expected_val)
+        else:
+          mismatches.append(f"{hf_attr} (HF={cur_val} vs MaxText={expected_val})")
 
   if hasattr(target_hf_cfg, "model_type") and target_hf_cfg.model_type == "deepseek_v41_text":
     if hasattr(target_hf_cfg, "quantization_config"):
@@ -750,7 +772,9 @@ def main(argv: Sequence[str]) -> None:
   is_ds41 = model_key.startswith("deepseek4.1")
   if model_key not in HF_IDS:
     raise ValueError(f"Unsupported model name: {config.model_name}. Supported models are: {list(HF_IDS.keys())}")
-  hf_config_obj = copy.deepcopy(HF_MODEL_CONFIGS[model_key]) if is_ds41 else HF_MODEL_CONFIGS[model_key]
+  hf_config_obj = (
+      copy.deepcopy(HF_MODEL_CONFIGS[model_key]) if (is_ds41 or override_arch) else HF_MODEL_CONFIGS[model_key]
+  )
 
   # Validate architecture consistency (raising ValueError on mismatch) or override HF config if specified.
   _validate_or_update_architecture(hf_config_obj, config, override=override_arch)
