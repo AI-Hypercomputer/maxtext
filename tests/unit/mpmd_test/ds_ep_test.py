@@ -1308,6 +1308,161 @@ class PipelineVsReference(unittest.TestCase):
         stash_budget_gib=2 * gib,
     )
 
+  # ------------------------------------------------- DualPipeV
+  @testing.slow
+  def test_dualpipev_paired_vs_unpaired_bitwise(self):
+    """DualPipeV paired on stage 1 and on both stages against the same per-stage sequences unpaired, at M = 4 and 6
+    -- the loss and every gradient bit for bit, overlap on (and off at M = 4).  On both stages the pairs include the
+    fused last chunk's program with chunk 0's backward (A3&B0 on stage 0), an F&B pair test_paired_vs_unpaired_bitwise's
+    interleaved order never builds.  A pair hosts no collective, so the reduce-scatter plan can move; the stage
+    sumsqs are bitwise where it does not (pairs on stage 1 only: they displace no host), and within rounding where it
+    does.  The plan is keyed by op, not by order index."""
+    scfg = tiny(layers=4, fsdp=1, ep=2)
+    k = dict(n_stages=2, chunks_per_stage=2, seq=256, schedule="dualpipev", placement="v")
+
+    def plan(p):
+      by_op = lambda d: {p.order[j]: v for j, v in d.items()}
+      self_pf = None if p.self_pf_at is None else p.order[p.self_pf_at]
+      return by_op(p.pf), by_op(p.rs_at), by_op(p.rs_self), p.final_slots, self_pf
+
+    for M in (4, 6):
+      k.update(n_micro=M, global_batch=2 * M)
+      ovs = (True, False) if M == 4 else (True,)
+      ref = dsp.Pipeline(scfg, pair_stages=(), **k)
+      self.assertEqual(ref.fuse, frozenset())
+      want = {ov: run_pipe(ref, 3, 4, ov) for ov in ovs}
+      for ps in ((1,), (0, 1)):
+        p = dsp.Pipeline(scfg, pair_stages=ps, **k)
+        self.assertEqual(stage_seqs(p), stage_seqs(ref))
+        self.assertEqual(len(p.fuse), n_pairs(dsp.sched.dualpipe_v(2, M, pair_stages=ps)))
+        self.assertEqual({p.place[p.order[j][0]] for j in p.fuse}, set(ps))
+        if ps == (0, 1):
+          self.assertIn((3, 0), {(p.order[j][0], p.order[j + 1][0]) for j in p.fuse})
+        else:
+          self.assertEqual(plan(p), plan(ref))
+        for ov in ovs if ps == (0, 1) else (True,):
+          got, w = run_pipe(p, 3, 4, ov), want[ov]
+          tag = f"dualpipev M={M} pairs on {ps} overlap={ov}"
+          if not ov:
+            assert_bitwise(self, got, w, tag)
+            continue
+          assert_bitwise(self, (got[0], got[2]), (w[0], w[2]), tag)
+          if plan(p) == plan(ref):
+            assert_bitwise(self, got[1], w[1], tag + " sumsq")
+          else:
+            np.testing.assert_allclose(np.asarray(got[1]), np.asarray(w[1]), rtol=1e-6, err_msg=tag)
+        moved = "same" if plan(p) == plan(ref) else "moved"
+        print(f"dualpipev M={M} pairs on {ps}: {len(p.fuse)} pairs, bitwise (plan {moved})")
+
+  @testing.slow
+  def test_dualpipev_matches_reference(self):
+    """DualPipeV paired on both stages (A3&B0 on stage 0, F1&B2 and F2&B1 on stage 1) against the monolith, overlap
+    off and on."""
+
+    def plan_check(p):
+      self.assertEqual((p.place, p.fsdp_scope, len(p.fuse)), ([0, 1, 1, 0], "step", 5))
+      self.assertEqual({(p.order[j][0], p.order[j + 1][0]) for j in p.fuse}, {(3, 0), (1, 2), (2, 1)})
+
+    for overlap in (False, True):
+      self._check(
+          tiny(layers=4, **testing.stage_axes()),
+          vv=2,
+          mb=4,
+          gbs=stage_rows(16),
+          schedule="dualpipev",
+          overlap=overlap,
+          plan_check=plan_check,
+          placement="v",
+      )
+
+  @testing.slow
+  def test_dualpipev_equals_circular_bitwise(self):
+    """init_by_chunk: DualPipeV with pairs on both stages runs each chunk's programs (composed, for the pairs) with
+    FIFO accumulation, as circular placement's search order does -- the loss and every gradient (in chunk order) bit
+    for bit."""
+    scfg = tiny(layers=4, fsdp=1, ep=2)
+    out = []
+    for kw in (dict(schedule="search"), dict(placement="v", schedule="dualpipev")):
+      p = dsp.Pipeline(scfg, n_stages=2, chunks_per_stage=2, n_micro=4, global_batch=8, seq=256, init_by_chunk=True, **kw)
+      grads, _, lacc = run_pipe(p, 5, 6)
+      out.append((p.chunk_trees(grads), float(jnp.sum(lacc)), len(p.fuse)))
+    self.assertEqual((out[0][2], out[1][2]), (0, 5))
+    assert_bitwise(self, out[1][0], out[0][0], "gradients by chunk")
+    self.assertEqual(out[1][1], out[0][1])
+    print(f"dualpipev == search: loss {out[0][1]:.6f}, {len(jax.tree.leaves(out[0][0]))} leaves bitwise")
+
+  @testing.slow
+  def test_dualpipev_stash_bitwise_vs_remat(self):
+    """DualPipeV + stash: `stash_modes` hands out 'lite' sets on the fixed order under a two-set budget, some inside
+    F&B pairs (a stash forward, a stash backward, or both composed); against the same order and pairs all in remat --
+    one-layer chunks, so bit for bit -- overlap on and off."""
+    scfg = tiny(layers=4, fsdp=1, ep=2)
+    gib = lite_gib(scfg)
+    k = dict(n_stages=2, chunks_per_stage=2, n_micro=4, global_batch=8, seq=256, placement="v")
+    ps = dsp.Pipeline(scfg, schedule="dualpipev", stash="lite", stash_budget_gib=2 * gib, **k)
+    pr = dsp.Pipeline(scfg, schedule=ps.order, fuse=ps.fuse, **k)
+    self.assertTrue(0 < len(ps.modes) < 3 * ps.M)
+    self.assertEqual((pr.modes, pr.fuse, pr.rs_reserve), ({}, ps.fuse, ps.rs_reserve))
+    self.assertTrue(all(g <= 2 * gib + 1e-9 for g in ps.peak_stash_gib()))
+    ops = ps.ops()
+    mixed = [(ops[j].stash, ops[j + 1].stash) for j in ps.fuse]
+    self.assertTrue(any(a or b for a, b in mixed), mixed)
+    for overlap in (True, False):
+      assert_bitwise(
+          self, run_pipe(ps, 7, 8, overlap), run_pipe(pr, 7, 8, overlap), f"dualpipev stash vs remat overlap={overlap}"
+      )
+    print(f"dualpipev stash vs remat: {len(ps.modes)} stash (chunk, microbatch)s, pairs (F, B) stash {mixed}, bitwise")
+
+  @testing.slow
+  def test_dualpipev_three_step_training(self):
+    """Three AdamW steps, precompiled: DualPipeV with pairs on both stages and 'lite' stash sets against circular
+    search from the same weights (init_by_chunk) -- the losses finite and falling, the first bit for bit, all within
+    1e-4 (the clip's global norm sums the stage sumsqs in a placement-dependent order, so the updates agree to
+    rounding)."""
+    scfg = tiny(layers=4, fsdp=1, ep=2)
+    gib = lite_gib(scfg)
+    k = dict(n_stages=2, chunks_per_stage=2, n_micro=4, global_batch=8, seq=256, init_by_chunk=True)
+    losses = []
+    for kw in (dict(), dict(placement="v", schedule="dualpipev", stash="lite", stash_budget_gib=2 * gib)):
+      p = dsp.Pipeline(scfg, **k, **kw)
+      if p.fuse:
+        p.precompile(threads=16)
+        self.assertEqual(len(p._exe), len(set(p.dispatched())))
+        self.assertTrue(any((op.c, op.pair) in p._exe for op in p.ops() if op.pair))
+      params, opts, wc0 = p.init(jax.random.key(9))
+      batch, lrs = p.synthetic_batch(10), p.lr_arrays(1e-3)
+      ls = []
+      for _ in range(3):
+        params, opts, wc0, lacc, gn = p.step(params, opts, wc0, batch, lrs)
+        ls.append(float(jnp.sum(lacc)))
+        self.assertTrue(np.isfinite(ls[-1]) and np.isfinite(float(gn)))
+      self.assertLess(ls[-1], ls[0])
+      losses.append(ls)
+    self.assertEqual(losses[1][0], losses[0][0])
+    np.testing.assert_allclose(losses[1], losses[0], rtol=1e-4)
+    print(f"three steps: circular {losses[0]}, dualpipev + pairs + stash {losses[1]}")
+
+  @PORT_NEEDS_YNN_OFF
+  def test_matches_independent_port_dualpipev(self):
+    """The port check with DualPipeV: pairs on both stages and 'lite' stash sets, some of them inside pairs."""
+
+    def plan_check(p):
+      self.assertTrue(p.fuse and 0 < len(p.modes) < 3 * p.M)
+      self.assertTrue(any(p.modes.get(p.order[i][::2]) for j in p.fuse for i in (j, j + 1)))
+
+    scfg = tiny(layers=4, random_routing=False, **testing.stage_axes())
+    scfg = dataclasses.replace(scfg, model=dataclasses.replace(scfg.model, num_experts_per_tok=8))
+    gib = pipe(scfg, n_micro=4, global_batch=stage_rows(16)).progs[0].build_stash("lite").bytes / 2**30
+    self._port(
+        plan_check,
+        schedule="dualpipev",
+        placement="v",
+        n_micro=4,
+        global_batch=stage_rows(16),
+        stash="lite",
+        stash_budget_gib=2 * gib,
+    )
+
   # ------------------------------------------------ shard_mode='explicit'
   def test_explicit_v_cap2_bitwise_vs_auto(self):
     """The stage programs of the DeepSeek-V3 runs across two v5p-128 slices,
@@ -1800,6 +1955,26 @@ class ScheduleChoice(unittest.TestCase):
     self.assertEqual([r["schedule"] for r in par.parse_rungs(paired, 2, 8, 4)], ["interleaved"])
     self.assertEqual(par.parse_rungs(paired, 2, 8, 4)[0]["pair_stages"], "1")
 
+  def test_parity_ladder_dualpipev_rungs_on_cpu(self):
+    """ds_ep_parity's CPU preset tiny4 (tiny at M = 4) keeps the default ladder's DualPipeV rungs, which tiny (M = 2
+    < 2S) skips, and each builds: unpaired, paired on stage 1, on both, and + lite, four sets of programs
+    (`programs_of`); a dualpipev rung on circular placement is left out too.  Nothing is compiled."""
+    from maxtext.experimental.mpmd.jax import ds_ep_parity as par
+
+    rungs = lambda pre: par.parse_rungs(par.RUNGS, pre["vv"], pre["mb"], pre.get("stages", 2))
+    self.assertFalse([r for r in rungs(par.PRESETS["tiny"]) if r["schedule"] == "dualpipev"])
+    dv = [r for r in rungs(par.PRESETS["tiny4"]) if r["schedule"] == "dualpipev"]
+    self.assertEqual(
+        [(r["stash"], r["pair_stages"]) for r in dv], [("none", "none"), ("none", "1"), ("none", "all"), ("lite", "all")]
+    )
+    self.assertEqual(par.parse_rungs("circular:dualpipev:none,v:search:none:1", 2, 4, 2), [])
+    ps = [par.build("tiny4", random_routing=True, **r, init_by_chunk=True, **testing.stage_axes()) for r in dv]
+    self.assertEqual(
+        [(p.M, p.placement, len(p.fuse), bool(p.modes)) for p in ps],
+        [(4, "v", 0, False), (4, "v", 3, False), (4, "v", 5, False), (4, "v", 5, True)],
+    )
+    self.assertEqual(len({par.programs_of(p) for p in ps}), 4)
+
   def test_default_costs_follow_the_device_and_the_tiles(self):
     """TPU7x costs off a v6e; on one the table measured with the tiles the
     pipeline runs (ds_ep.TILES, at the benchmark's emb 7168 / moe_mlp 2048):
@@ -1838,7 +2013,8 @@ class ScheduleChoice(unittest.TestCase):
     stage 1 (`check_plan`: no pair hosts a collective, a pair's program is its two ops' parts): the stash modes are
     `stash_modes`' under the budget, and every distinct program a step dispatches, pairs included, traces with the
     avals precompile gives it.  A custom order with the same pairs (`fuse`, from JSON too) plans the same; and what
-    the constructor refuses: pair stages out of range, or given to any schedule but interleaved."""
+    the constructor refuses: pair stages out of range, or given to any schedule but interleaved and dualpipev
+    (test_dualpipev_plans_valid)."""
     sch = dsp.sched
     scfg = tiny(layers=4, fsdp=1, ep=2)
     gib = lite_gib(scfg)
@@ -1871,17 +2047,107 @@ class ScheduleChoice(unittest.TestCase):
     with self.assertRaisesRegex(ValueError, r"pair_stages \(2,\): stages are 0\.\.1"):
       pipe(scfg, schedule="interleaved", pair_stages=(2,))
     for schedule in ("search", "stash", None):
-      with self.subTest(schedule=schedule), self.assertRaisesRegex(ValueError, "only schedule 'interleaved' pairs"):
+      with (
+          self.subTest(schedule=schedule),
+          self.assertRaisesRegex(ValueError, "only schedules 'dualpipev' and 'interleaved' pair"),
+      ):
         pipe(scfg, schedule=schedule, pair_stages="all")
     with self.assertRaisesRegex(ValueError, "custom order"):
       pipe(scfg, fuse={3})
-    with self.assertRaisesRegex(ValueError, "needs schedule stash or interleaved"):
+    with self.assertRaisesRegex(ValueError, "needs schedule stash, dualpipev or interleaved"):
       pipe(scfg, schedule="timed", stash="lite")
     p = pipe(scfg, schedule="interleaved", pair_stages="all")
     j = min(p.fuse)
     with self.assertRaises(sch.ScheduleError):  # the pair's B is not the next op
       pipe(scfg, schedule=p.order, fuse={j - 1})
     q = pipe(scfg, schedule=[list(a) for a in p.order], fuse=p.fuse, rs_reserve=p.rs_reserve)  # as from JSON
+    plan = lambda p: (
+        p.order,
+        p.fuse,
+        p.pf,
+        p.rs_at,
+        p.rs_self,
+        p.final_slots,
+        [(op.j, op.desc, op.pair is not None) for op in p.ops()],
+    )
+    self.assertEqual(plan(q), plan(p))
+
+  @pytest.mark.scheduled_only
+  def test_dualpipev_plans_valid(self):
+    """DualPipeV as Pipeline builds it at M = 4, 6, 8, paired on every stage (its default), on stage 1 and on none,
+    remat and with stash sets on its fixed order (`check_plan`: no pair hosts a collective, a pair's program is its
+    two ops' parts): the streams' pairs (sched.dualpipe_v), stage 0's last gradient write reducing its own gradient
+    (0B(M-1) is no pair's half), the stash modes `stash_modes`' under the budget, a name that says so, and the
+    programs a step dispatches.  Every distinct program a paired step with stash dispatches, pairs included, traces
+    with the avals precompile gives it.  From the command line --schedule dualpipev takes V placement and pairs
+    every stage unless --pair-stages says otherwise; a custom order with the same pairs (`fuse`, from JSON too)
+    plans the same; and what the constructor refuses: circular placement, M < 2S, pair stages out of range."""
+    sch = dsp.sched
+    scfg = tiny(layers=4, fsdp=1, ep=2)
+    gib = lite_gib(scfg)
+    for M in (4, 6, 8):
+      for ps in (None, (1,), ()):
+        for stash in (False, True):
+          tag = f"M={M} pair_stages={ps} stash={stash}"
+          kw = dict(stash="lite", stash_budget_gib=2 * gib) if stash else {}
+          p = pipe(scfg, n_micro=M, global_batch=2 * M, schedule="dualpipev", placement="v", pair_stages=ps, **kw)
+          self.check_plan(p)
+          streams = sch.dualpipe_v(2, M, pair_stages=ps)
+          self.assertEqual(
+              sorted((p.order[j], p.order[j + 1]) for j in p.fuse),
+              sorted(it for st in streams for it in st if isinstance(it[0], tuple)),
+              tag,
+          )
+          self.assertEqual(len(p.fuse), n_pairs(streams), tag)
+          self.assertEqual((p.placement, p.fsdp_scope, p.rs_reserve), ("v", "step", True), tag)
+          self.assertIn(p.last_writer[0], p.rs_self, tag)  # 0B(M-1) is no pair's half
+          on = "every stage" if ps is None else "stages [1]" if ps else "no stage"
+          self.assertIn(f"dualpipev pairs {len(p.fuse)} ({on}, gain 0 ms)", p.schedule_name, tag)
+          self.assertEqual(bool(p.modes), stash, tag)
+          self.assertTrue(all(g <= 2 * gib + 1e-9 for g in p.peak_stash_gib()), tag)
+          self.assertEqual(
+              p.modes,
+              sch.stash_modes(p.order, p.place, {"lite": p.stash_bytes["lite"]}, int(2 * gib * 2**30)) if stash else {},
+              tag,
+          )
+          progs, _ = p.dispatches()  # F and B of chunks 0-2, A; one per pair; the updates; standalone reduces
+          self.assertEqual(progs, 7 * M - len(p.fuse) + p.S + sum(1 for f in p.final_slots if f), tag)
+          if M == 4 and ps is None and stash:
+            keys = list(dict.fromkeys(p.dispatched()))
+            self.assertTrue([d for _, d in keys if any(k == "B" for k, _ in d[1:])])  # the pair programs
+            for c, desc in keys:
+              jax.eval_shape(p.progs[c].program(desc), *p._desc_avals(c, desc))
+    # None (the flag left out) is every stage here: 'all' builds the same
+    named = lambda p: (p.order, p.fuse, p.schedule_name)
+    self.assertEqual(
+        named(pipe(scfg, schedule="dualpipev", placement="v", pair_stages="all")),
+        named(pipe(scfg, schedule="dualpipev", placement="v")),
+    )
+    ap = dsp.make_parser()
+    base = TINY_ARGS + ["--vv", "2", "--layers", "4", "--mb", "4", "--gbs", "8", "--schedule", "dualpipev"]
+    for extra, want in (
+        ([], 5),
+        (["--pair-stages", "none"], 0),
+        (["--pair-stages", "1"], 3),
+        (["--pair-stages", "all", "--pair-gain", "2"], 5),
+        (["--placement", "v"], 5),
+    ):
+      with self.subTest(extra=extra):
+        q = dsp.build(ap.parse_args(base + extra))
+        self.assertEqual((q.placement, len(q.fuse)), ("v", want))
+    with self.assertRaisesRegex(ValueError, "schedule dualpipev runs on placement 'v', not 'circular'"):
+      dsp.build(ap.parse_args(base + ["--placement", "circular"]))
+    with self.assertRaisesRegex(ValueError, "placement 'v'"):
+      pipe(scfg, schedule="dualpipev")
+    with self.assertRaisesRegex(ValueError, "DualPipeV needs n_micro >= 2 \\* n_stages, got 2 and 2"):
+      pipe(scfg, n_micro=2, global_batch=4, schedule="dualpipev", placement="v")
+    with self.assertRaisesRegex(ValueError, r"pair_stages \(2,\): stages are 0\.\.1"):
+      pipe(scfg, schedule="dualpipev", placement="v", pair_stages=(2,))
+    p = pipe(scfg, schedule="dualpipev", placement="v")
+    j = min(p.fuse)
+    with self.assertRaises(sch.ScheduleError):  # the pair's B is not the next op
+      pipe(scfg, schedule=p.order, fuse={j - 1}, placement="v")
+    q = pipe(scfg, schedule=[list(a) for a in p.order], fuse=p.fuse, placement="v")  # as from JSON
     plan = lambda p: (
         p.order,
         p.fuse,
@@ -2056,16 +2322,12 @@ class ScheduleChoice(unittest.TestCase):
     )
     compare_with_reference(self, p, True, loss_tol=1e-5, grad_tol=1e-4, sq_tol=1e-4)
 
-  def test_pair_schedules_at_config_a(self):
-    """Config A's dims and v6e-tile costs (pair gain 1.9 ms, the table's):
-    interleaved 1F1B runs 18 pair programs paired on every stage (12 on stage
-    0, 6 on stage 1), 6 when only stage 1 pairs, and its simulated loop is
-    `merge`'s (at 1.9 ms a pair does not pay: unpaired is faster); rs_reserve
-    (its default: no earlier plan to keep) folds each stage's last
-    reduce-scatter into its last backward instead of ending the step with a
-    standalone one; with 'lite' stash at 4.5 GiB its live sets stay within
-    the budget.  Nothing is compiled."""
-    import argparse
+  @staticmethod
+  def config_a():
+    """Config A -- DeepSeek-V3's per-layer widths at 16 experts, 4 layers, PP=2 x FSDP 1 x EP 2, V = 2, M = 8, seq
+    4096 -- with the v6e tiles and their measured costs (pair gain 1.9 ms) -> (StageConfig, the Pipeline keywords,
+    the microbatch loop a pipeline's order simulates to under those costs)."""
+    import argparse  # pylint: disable=import-outside-toplevel
 
     sch = dsp.sched
     a = argparse.Namespace(
@@ -2088,13 +2350,27 @@ class ScheduleChoice(unittest.TestCase):
     cfg = dsp.model_config(a)
     wi, wo = ds_ep.TILES["v6e"](cfg)
     scfg = ds_ep.StageConfig(model=cfg, fsdp=1, ep=2, wi_tiling=wi, wo_tiling=wo)
-    tiles, circ = sch.V6E_TILES_COSTS, sch.placement(2, 2)
+    tiles = sch.V6E_TILES_COSTS
     k = dict(
         n_stages=2, chunks_per_stage=2, n_micro=8, global_batch=16, seq=4096, layout="fsdp_on_chip", costs=dict(tiles)
     )
     sim = lambda p: sch.timed_simulate(
         p.order, p.place, tiles, 1.0, fuse_last=True, modes=p.modes, fuse=p.fuse, pair_gain=p.pair_gain
     )[0]
+    return scfg, k, sim
+
+  def test_pair_schedules_at_config_a(self):
+    """Config A's dims and v6e-tile costs (pair gain 1.9 ms, the table's):
+    interleaved 1F1B runs 18 pair programs paired on every stage (12 on stage
+    0, 6 on stage 1), 6 when only stage 1 pairs, and its simulated loop is
+    `merge`'s (at 1.9 ms a pair does not pay: unpaired is faster); rs_reserve
+    (its default: no earlier plan to keep) folds each stage's last
+    reduce-scatter into its last backward instead of ending the step with a
+    standalone one; with 'lite' stash at 4.5 GiB its live sets stay within
+    the budget.  Nothing is compiled.  DualPipeV's: test_dualpipev_at_config_a."""
+    sch = dsp.sched
+    scfg, k, sim = self.config_a()
+    tiles, circ = sch.V6E_TILES_COSTS, sch.placement(2, 2)
     mk = {}
     for ps, want in (("all", (12, 6)), ((1,), (0, 6)), ((), (0, 0))):
       p = dsp.Pipeline(scfg, schedule="interleaved", pair_stages=ps, **k)
@@ -2122,10 +2398,40 @@ class ScheduleChoice(unittest.TestCase):
     self.assertLess(sim(p), mk[(1,)])
     print(f"config A: interleaved {mk}, + lite 4.5 GiB {sim(p):.1f}")
 
+  def test_dualpipev_at_config_a(self):
+    """Config A under DualPipeV: 17 pair programs paired on every stage (6 A3&B0 on stage 0, 11 on stage 1), 11 when
+    only stage 1 pairs, and its simulated loop `merge`'s (at the table's 1.9 ms a pair on stage 0 does not pay: pairs
+    on stage 1 alone are faster); stage 0's last reduce-scatter in its last backward, chunk 0's (rs_reserve, V's
+    default); with 'lite' stash at 4.5 GiB the live sets stay within the budget, and the loop is faster.  Nothing is
+    compiled."""
+    sch = dsp.sched
+    scfg, k, sim = self.config_a()
+    tiles, vee = sch.V6E_TILES_COSTS, sch.placement(2, 2, "v")
+    mk = {}
+    for ps, want in ((None, (6, 11)), ((1,), (0, 11)), ((), (0, 0))):
+      p = dsp.Pipeline(scfg, schedule="dualpipev", placement="v", pair_stages=ps, **k)
+      self.check_plan(p)
+      self.assertEqual(p.pair_gain, 1.9)
+      per = collections.Counter(p.place[p.order[j][0]] for j in p.fuse)
+      self.assertEqual((per[0], per[1]), want)
+      self.assertIn(p.last_writer[0], p.rs_self)  # stage 0 ends on chunk 0's backward, its own reduce-scatter in it
+      mk[ps] = sim(p)
+      self.assertAlmostEqual(
+          mk[ps], sch.merge(sch.dualpipe_v(2, 8, pair_stages=ps), vee, tiles, 1.0, 1.9, n_micro=8)[2], places=6
+      )
+      self.assertIn(f"sim={mk[ps]:.1f}", p.schedule_name)
+    self.assertLess(mk[(1,)], mk[None])  # at 1.9 ms a pair on stage 0 does not pay
+    p = dsp.Pipeline(scfg, schedule="dualpipev", placement="v", pair_stages=(1,), stash="lite", stash_budget_gib=4.5, **k)
+    self.check_plan(p)
+    self.assertTrue(p.modes)
+    self.assertTrue(all(g <= 4.5 for g in p.peak_stash_gib()))
+    self.assertLess(sim(p), mk[(1,)])
+    print(f"config A: dualpipev {mk}, + lite 4.5 GiB {sim(p):.1f}")
+
   def test_dry_run_config_and_summary(self):
     """`main --dry-run` at config A's dims: run.json's config records the
-    placement `--placement` defaulted to (circular), the schedule and scope
-    the pipeline resolved (`resolved_config`),
+    placement `--placement` defaulted to (v for dualpipev, else circular),
+    the schedule and scope the pipeline resolved (`resolved_config`),
     and the summary says what a pair program holds -- no FSDP collective,
     unless --grad-reduce microbatch has every backward, a pair's too,
     reduce-scatter its own gradient.  Nothing is compiled."""
@@ -2148,10 +2454,10 @@ class ScheduleChoice(unittest.TestCase):
         "v6e_tiles",
         "--dry-run",
     ]
-    for schedule in ("search", "interleaved"):
+    for schedule, want in (("search", "circular"), ("interleaved", "circular"), ("dualpipev", "v")):
       out = dsp.main(base + ["--schedule", schedule])
-      self.assertEqual(out["config"]["placement"], "circular", schedule)
-      self.assertIn("placement circular;", out["summary"])
+      self.assertEqual(out["config"]["placement"], want, schedule)
+      self.assertIn(f"placement {want};", out["summary"])
     self.assertEqual(dsp.main(base + ["--placement", "v"])["config"]["placement"], "v")
     for more, want in (
         ([], ("circular", "breadth", "repeat")),
@@ -2159,15 +2465,20 @@ class ScheduleChoice(unittest.TestCase):
     ):
       rec = dsp.main(base + more)["config"]
       self.assertEqual((rec["placement"], rec["schedule"], rec["fsdp_scope"]), want, more)
-    paired = ["--schedule", "interleaved", "--pair-stages", "all"]
-    step = dsp.main(base + paired)["summary"]
-    mb = dsp.main(base + paired + ["--grad-reduce", "microbatch"])["summary"]
-    n = n_pairs(dsp.sched.megatron_interleaved(2, 2, 8, pair_stages=None))
-    self.assertIn(f"F&B pairs: {n} programs", step)
-    self.assertIn("no pair hosts an FSDP collective", step)
-    self.assertIn(f"F&B pairs: {n} programs", mb)
-    self.assertNotIn("no pair hosts an FSDP collective", mb)
-    self.assertIn("every backward, a pair's too, reduce-scatters its own microbatch gradient", mb)
+    for paired, n in (
+        (
+            ["--schedule", "interleaved", "--pair-stages", "all"],
+            n_pairs(dsp.sched.megatron_interleaved(2, 2, 8, pair_stages=None)),
+        ),
+        (["--schedule", "dualpipev"], 17),  # every stage's pairs by default
+    ):
+      step = dsp.main(base + paired)["summary"]
+      mb = dsp.main(base + paired + ["--grad-reduce", "microbatch"])["summary"]
+      self.assertIn(f"F&B pairs: {n} programs", step)
+      self.assertIn("no pair hosts an FSDP collective", step)
+      self.assertIn(f"F&B pairs: {n} programs", mb)
+      self.assertNotIn("no pair hosts an FSDP collective", mb)
+      self.assertIn("every backward, a pair's too, reduce-scatters its own microbatch gradient", mb)
 
 
 @testing.needs_devices(4)
@@ -3714,6 +4025,56 @@ class ZeroBubblePipeline(unittest.TestCase):
         assert_same_run(self, got, want, f"custom I/W order against breadth (overlap {overlap})")
 
   @pytest.mark.scheduled_only
+  def test_custom_order_record(self):
+    """A custom order of I and W ops -- DualPipeV's zero-bubble streams merged, F&B pairs on every stage -- built,
+    compiling nothing: no zb_wbuf_cap bounds it (zbh1 / zbh2's orders alone are built under one), so neither the run
+    record nor the summary claims one; and its simulated loop in the record is the summary line's, pairs and all."""
+    S, M = 2, 4
+    scfg = tiny_xla(layers=4, fsdp=1, ep=zb_ep(S))
+    place = sched.placement(S, 2, "v")
+    order, fuse, _ = sched.merge(sched.dualpipe_v(S, M, zb=True, pair_stages=None), place, sched.COST, n_micro=M)
+    kw = {"n_stages": S, "chunks_per_stage": 2, "n_micro": M, "global_batch": M * 2 * scfg.ep, "seq": 256}
+    p = dsp.Pipeline(scfg, schedule=order, fuse=fuse, placement="v", init_by_chunk=True, **kw)
+    self.assertEqual((p.schedule, p.split_chunks, bool(p.fuse)), ("custom", [1, 2], True))
+    rec, summary = p.zb_record(), p.summary()
+    self.assertIsNone(rec["wbuf_cap"])
+    self.assertIn("(a custom order: no cap)", summary)
+    self.assertNotIn("(cap ", summary)
+    want = sched.timed_simulate(
+        p.order, p.place, p.costs, p.costs["xfer"], fuse_last=True, modes=p.modes, fuse=p.fuse, pair_gain=p.pair_gain
+    )[0]
+    self.assertEqual(rec["sim_ms"]["order"], round(want, 3))
+    line = float(re.search(r"microbatch loop ([0-9.]+) \(sim", summary).group(1))
+    split_line = float(re.search(r"microbatch loop \(sim\) ([0-9.]+)", summary).group(1))
+    self.assertEqual(line, split_line)
+
+  @pytest.mark.scheduled_only
+  @ZB_NEEDS_YNN_OFF
+  def test_dualpipev_zero_bubble_streams(self):
+    """DualPipeV's own zero-bubble streams (schedule.dualpipe_v(zb=True): its I's and W's, which --schedule dualpipev
+    leaves out) merged into a custom order on V placement, F&B pairs on every stage and none, against its unsplit
+    streams (zb=False, every backward whole: --schedule dualpipev's), bit for bit -- the split backward on V
+    placement, chunks 1 and 2 split (chunk 0 and the fused last chunk, both on stage 0, whole), each pair's backward
+    a whole B.  On MaxText's kernels, as test_custom_order_two_chunks_a_stage: on XLA's fp32 ops jaxlib 0.12.0.1's
+    split experts' gradients come out an ulp from the fused ones' (test_xla_kernels_fp32's too)."""
+    S, M = 2, 4
+    scfg = tiny(layers=4, fsdp=1, ep=zb_ep(S))
+    place = sched.placement(S, 2, "v")
+    kw = {"n_stages": S, "chunks_per_stage": 2, "n_micro": M, "global_batch": M * 2 * scfg.ep, "seq": 256}
+    kw.update(placement="v", init_by_chunk=True)
+    for pairs in (None, []):
+      with self.subTest(paired=pairs is None):
+        runs = []
+        for zb in (False, True):
+          streams = sched.dualpipe_v(S, M, zb=zb, pair_stages=pairs)
+          order, fuse, _ = sched.merge(streams, place, sched.COST, n_micro=M)
+          p = dsp.Pipeline(scfg, schedule=order, fuse=fuse, **kw)
+          self.assertEqual((p.split_chunks, bool(p.fuse)), ([1, 2] if zb else [], pairs is None))
+          runs.append(mode_run(p, 0, 0))
+        np.testing.assert_array_equal(runs[1]["loss_partials"], runs[0]["loss_partials"])
+        assert_same_run(self, runs[1], runs[0], f"dualpipe_v zb=True against zb=False (pair_stages {pairs})")
+
+  @pytest.mark.scheduled_only
   @ZB_NEEDS_YNN_OFF
   def test_split_last_two_stages(self):
     """zb_split_last at two stages, where the last chunk is the one chunk that splits: zbh1 and zbh2 against 1F1B --
@@ -3818,7 +4179,7 @@ class ZeroBubbleRefusals(unittest.TestCase):
     """A stash mode on a split chunk; --stash with zbh1 / zbh2 (no stash scheduler there)."""
     with self.assertRaisesRegex(ValueError, r"stash modes on split chunks \[\(1, 0\), \(2, 3\)\]: the split cuts"):
       self.pipe(self.order, modes={(0, 1): "lite", (1, 0): "lite", (2, 3): "attn"})
-    with self.assertRaisesRegex(ValueError, "stash 'lite' needs schedule stash or interleaved"):
+    with self.assertRaisesRegex(ValueError, "stash 'lite' needs schedule stash, dualpipev or interleaved"):
       self.pipe("zbh1", stash="lite")
 
   @pytest.mark.scheduled_only
@@ -4355,17 +4716,17 @@ class Validation(unittest.TestCase):
     self.assertEqual({a.dtype for a in x + y}, {jnp.dtype(jnp.int32)})
 
   def test_unsupported_options_are_refused(self):
-    """What the pipeline does not run -- --schedule greedy (with a --cap), the F&B-pair schedules dualpipev and
-    1f1b_pairs, --fsdp-collectives sparsecore, --sync-rs, --tiles published, a --batch-split-impl other than
-    lineage and native -- is refused: by argparse, and by build_schedule, Pipeline and StageConfig.  --pair-stages
-    / --pair-gain are interleaved's only (test_interleaved_pair_plans_valid), --batch-split-impl native is
-    DeepSeek-V3's off TPU only (gpu_port_test's test_batch_split_impl)."""
+    """What the pipeline does not run -- --schedule greedy (with a --cap), the F&B-pair greedy 1f1b_pairs,
+    --fsdp-collectives sparsecore, --sync-rs, --tiles published, a --batch-split-impl other than lineage and native
+    -- is refused: by argparse, and by build_schedule, Pipeline and StageConfig.  --pair-stages / --pair-gain are
+    dualpipev's and interleaved's only (test_interleaved_pair_plans_valid, test_dualpipev_plans_valid), and
+    build_schedule leaves dualpipev to Pipeline; --batch-split-impl native is DeepSeek-V3's off TPU only
+    (gpu_port_test's test_batch_split_impl)."""
     ap = dsp.make_parser()
     for bad in (
         ["--schedule", "greedy"],
         ["--cap", "2,1"],
         ["--fsdp-collectives", "sparsecore"],
-        ["--schedule", "dualpipev"],
         ["--schedule", "1f1b_pairs"],
         ["--sync-rs", "fold"],
         ["--tiles", "published"],
@@ -4375,11 +4736,13 @@ class Validation(unittest.TestCase):
       with self.subTest(bad=bad), self.assertRaises(SystemExit), contextlib.redirect_stderr(err):
         ap.parse_args(TINY_ARGS + bad)
       self.assertRegex(err.getvalue(), "invalid choice|unrecognized arguments")
-    for name in ("greedy", "dualpipev", "1f1b_pairs"):
+    for name in ("greedy", "1f1b_pairs"):
       with self.assertRaisesRegex(ValueError, f"unknown schedule '{name}'"):
         dsp.build_schedule(name, 4, 4, sched.placement(2, 2))
-    with self.assertRaisesRegex(ValueError, "unknown schedule 'dualpipev'"):
-      pipe(tiny(layers=4, fsdp=1, ep=2), schedule="dualpipev", placement="v")
+    with self.assertRaisesRegex(ValueError, "unknown schedule '1f1b_pairs'"):
+      pipe(tiny(layers=4, fsdp=1, ep=2), schedule="1f1b_pairs")
+    with self.assertRaisesRegex(ValueError, "schedule 'dualpipev' is built by Pipeline.*dualpipev, interleaved"):
+      dsp.build_schedule("dualpipev", 4, 4, sched.placement(2, 2, "v"))
     with self.assertRaises(TypeError):  # 'end', the plan that stayed, is the only one
       pipe(tiny(layers=4, fsdp=1, ep=2), sync_rs="end")
     self.assertEqual(sorted(ds_ep.TILES), ["clamped", "v6e"])
@@ -5127,15 +5490,15 @@ class Schedules(unittest.TestCase):
       dsp.build_schedule("zb_v", self.C, self.M, self.place)
 
   def test_pipeline_schedules_are_legal(self):
-    """Every named schedule as Pipeline builds it -- stash and interleaved's
-    pairs included, remat and with stash, on both placements -- passes
-    validate_schedule too (with the placement and the pairs), the check a
-    custom order gets; nothing is compiled."""
+    """Every named schedule as Pipeline builds it -- stash, DualPipeV and
+    interleaved's pairs included, remat and with stash, on the placements
+    each runs on -- passes validate_schedule too (with the placement and the
+    pairs), the check a custom order gets; nothing is compiled."""
     scfg = tiny_xla(fsdp=1, ep=2)
     kw = dict(n_stages=2, chunks_per_stage=2, n_micro=4, global_batch=8, seq=256)
     for name in dsp.SCHEDULES:
       for placement in ("circular", "v"):
-        if (name, placement) == ("interleaved", "v"):
+        if (name, placement) in (("interleaved", "v"), ("dualpipev", "circular")):
           continue
         if name in dsp.ZB_SCHEDULES:  # one chunk a stage: four of a device, the two middle chunks split (traced only)
           if placement == "circular":
@@ -5157,9 +5520,9 @@ class Schedules(unittest.TestCase):
           ):
             dsp.Pipeline(scfg, schedule=name, placement=placement, **kw)
           continue
-        extra = [{}] + ([dict(stash="lite", stash_budget_gib=1.0)] if name in ("stash", "interleaved") else [])
-        if name == "interleaved":
-          extra += [dict(e, pair_stages="all") for e in extra]
+        extra = [{}] + ([dict(stash="lite", stash_budget_gib=1.0)] if name in ("stash",) + dsp.PAIR_SCHEDULES else [])
+        if name in dsp.PAIR_SCHEDULES:  # interleaved pairs where asked, dualpipev unless told not to
+          extra += [dict(e, pair_stages="all" if name == "interleaved" else ()) for e in extra]
         for more in extra:
           with self.subTest(schedule=name, placement=placement, **more):
             p = dsp.Pipeline(scfg, schedule=name, placement=placement, **kw, **more)
@@ -5167,8 +5530,8 @@ class Schedules(unittest.TestCase):
             self.assertTrue(all(type(a) is tuple for a in p.order))
             if "stash" in more:
               self.assertTrue(p.modes)
-            if "pair_stages" in more:
-              self.assertTrue(p.fuse)
+            if name in dsp.PAIR_SCHEDULES:
+              self.assertEqual(bool(p.fuse), (name == "dualpipev") != ("pair_stages" in more))
 
   def test_normalize(self):
     order = sched.gpipe(self.C, self.M, self.place)
@@ -5988,6 +6351,16 @@ class PipelineXlaKernels(unittest.TestCase):
     self.assertTrue(any(op.pair and any(dict(kw).get("stash") for _, kw in op.pair) for op in p.ops()))
 
   @pytest.mark.scheduled_only
+  def test_dualpipev_stash_matches_reference(self):
+    """DualPipeV's F&B pair programs -- A3&B0, the fused last chunk's program beside chunk 0's backward, among them --
+    and 'lite' stash programs (the composer's, ds_ep.compose) with `ragged_dot` experts: the grouped matmuls inside
+    every stash forward / backward and pair go through named_gmm's pure-JAX path."""
+    p = self._check(overlap=True, mb=4, placement="v", schedule="dualpipev", stash="lite", stash_budget_gib=1.0)
+    self.assertTrue(p.fuse and p.modes)
+    self.assertIn((3, 0), {(p.order[j][0], p.order[j + 1][0]) for j in p.fuse})
+    self.assertTrue(any(op.pair and any(dict(kw).get("stash") for _, kw in op.pair) for op in p.ops()))
+
+  @pytest.mark.scheduled_only
   def test_sync_stage_run(self):
     """A synchronous stage's run: stage 1, synchronous (`sync_collective_stages`
     patched: on CPU no stage is) and not chunk 0's, reduce-scatters both its
@@ -6783,12 +7156,13 @@ class ExplicitSharding(unittest.TestCase):
   @testing.slow
   def test_bitwise_vs_auto_pairs_stash(self):
     """V placement under the stash schedule -- 'lite' stash programs, the head's gather and the rs_self of stage 0
-    -- and interleaved 1F1B's F&B pair programs with 'lite' stash programs (some inside pairs), with lax FSDP
-    collectives: explicit and auto bit for bit (`mode_run`, one step)."""
+    -- and interleaved 1F1B's and DualPipeV's F&B pair programs (DualPipeV's A3&B0 among them) with 'lite' stash
+    programs (some inside pairs), with lax FSDP collectives: explicit and auto bit for bit (`mode_run`, one step)."""
     sc = tiny_xla(fsdp_collectives="xla", **testing.stage_axes())
     for what, kw in (
         ("v + stash", dict(placement="v", schedule="stash")),
         ("interleaved pairs + stash", dict(schedule="interleaved", pair_stages="all")),
+        ("dualpipev + stash", dict(placement="v", schedule="dualpipev")),
     ):
       runs = []
       for scfg in (sc, explicit(sc)):
@@ -7746,6 +8120,10 @@ class RepeatScope(unittest.TestCase):
       pipe(scfg, schedule="breadth", fsdp_scope="repeat", overlap=False)
     with self.assertRaisesRegex(ValueError, "F&B pairs"):
       pipe(scfg, schedule="interleaved", pair_stages="all", fsdp_scope="repeat")
+    with self.assertRaisesRegex(ValueError, r"F&B pairs \(dualpipev"):
+      pipe(scfg, schedule="dualpipev", placement="v", fsdp_scope="repeat")
+    with self.assertRaisesRegex(ValueError, "more than twice"):  # unpaired, DualPipeV still switches chunks
+      pipe(scfg, schedule="dualpipev", placement="v", pair_stages=(), fsdp_scope="repeat")
     with self.assertRaisesRegex(ValueError, "fsdp_scope must be 'step' or 'repeat'"):
       pipe(scfg, fsdp_scope="layer")
     # one chunk per stage: gpipe's single visit a stage is fine
@@ -10933,17 +11311,46 @@ class BatchSplitLineage(unittest.TestCase):
     """ds_ep_parity's --batch-split runs Lineage's layers by default: its build routes top-k on Explicit stage meshes
     there (the port check's pipeline; the monolith's random routing is refused, so main skips it) and passes
     --lineage-capacity-factor on; --batch-split-impl native (off TPU) keeps ds_ep.split_layers' random routing and
-    auto shard mode.  Its --ladder leaves out the stash rungs under batch split, and builds each rung with
-    --pair-stages only where it is interleaved's (any other schedule refuses it); two rungs whose stages' Lineage
-    SparseCore answers differ do not run the same programs (programs_of)."""
+    auto shard mode.  Its --ladder leaves out the stash rungs under batch split, and on Lineage's layers the dualpipev
+    rungs whose pair stages -- their own, else --pair-stages (main hands it on), else all -- hold the last chunk's
+    stage 0 (refused there); it builds each rung with --pair-stages only where it is dualpipev's or interleaved's (any
+    other schedule refuses it); two rungs whose stages' Lineage SparseCore answers differ do not run the same
+    programs (programs_of)."""
     from maxtext.experimental.mpmd.jax import ds_ep_parity as par
 
     names = lambda **kw: [":".join(r.values()) for r in par.parse_rungs(par.RUNGS, 2, 8, 2, **kw)]
-    self.assertEqual(len(names()), 6)
+    self.assertEqual(len(names()), 10)
+    self.assertEqual(names(batch_split=True), [r for r in names() if ":lite" not in r])
     self.assertEqual(
-        names(batch_split=True), ["circular:search:none", "circular:timed:none", "v:search:none", "v:timed:none"]
+        names(batch_split=True, lineage=True),
+        [
+            "circular:search:none",
+            "circular:timed:none",
+            "v:search:none",
+            "v:timed:none",
+            "v:dualpipev:none:none",
+            "v:dualpipev:none:1",
+        ],
     )
-    # ... as main hands them to ladder: --pair-stages reaches the interleaved rung's build only
+    # a dualpipev rung that names no pair stages is judged by the ones ladder builds it with: --pair-stages, else all
+    keep = lambda spec, ps: [
+        ":".join(r.values()) for r in par.parse_rungs(spec, 2, 8, 2, batch_split=True, lineage=True, pair_stages=ps)
+    ]
+    for ps, kept in (
+        ("1", True),
+        ("none", True),
+        ("", True),
+        ("0", False),
+        ("0,1", False),
+        ("all", False),
+        (None, False),
+    ):
+      with self.subTest(pair_stages=ps):
+        self.assertEqual(keep("v:dualpipev:none", ps), ["v:dualpipev:none"] if kept else [])
+    self.assertEqual(keep("v:dualpipev:none:0", "1"), [])  # a rung's own pair stages stand
+    for ps in (None, "1", "all"):  # interleaved's pairs never hold the last chunk's program
+      self.assertEqual(keep("circular:interleaved:none", ps), ["circular:interleaved:none"])
+    # ... as main hands them to ladder: --pair-stages reaches the dualpipev and interleaved rungs' builds only
     built = []
 
     def build(preset, random_routing, **kw):
@@ -10958,6 +11365,7 @@ class BatchSplitLineage(unittest.TestCase):
       for rungs, want in (
           ("circular:search:none,circular:interleaved:none", ("search", None)),
           ("circular:interleaved:none,circular:search:none", ("interleaved", "1")),
+          ("v:dualpipev:none,v:search:none", ("dualpipev", "1")),
       ):
         built.clear()
         with self.subTest(rungs=rungs), contextlib.redirect_stdout(io.StringIO()):
@@ -10993,7 +11401,8 @@ class BatchSplitLineage(unittest.TestCase):
   def test_parity_main_needs_a_check(self):
     """ds_ep_parity's main fails, not ALL PASS, when its flags leave nothing to compare: --skip-port under
     --batch-split on Lineage's layers (no monolith phase: it routes at random), or with --skip-monolith; a --ladder
-    whose rungs are all skipped (pair stages on a schedule other than interleaved; a stash rung under --batch-split,
+    whose rungs are all skipped (pair stages on a schedule other than dualpipev and interleaved; a stash rung under
+    --batch-split,
     which main hands to the ladder), or of one rung with no reference.  Nothing is built (Lineage's presence
     stubbed: the check comes before), and as nothing would run Lineage's layers there, these CPU devices are not
     refused either (test_main_needs_a_tpu)."""
@@ -11003,7 +11412,10 @@ class BatchSplitLineage(unittest.TestCase):
     cases = (
         (["--preset", "tiny", "--gbs", "16", "--batch-split", "--skip-port"], None),
         (["--preset", "tiny", "--skip-port", "--skip-monolith"], None),
-        (ladder + ["circular:search:none:1"], "skipping rung circular:search:none:1: only interleaved pairs"),
+        (
+            ladder + ["circular:search:none:1"],
+            "skipping rung circular:search:none:1: only dualpipev and interleaved pair",
+        ),
         (
             ladder + ["circular:stash:lite", "--gbs", "16", "--batch-split", "--batch-split-impl", "native"],
             "skipping rung circular:stash:lite: batch split runs the recompute programs only",
@@ -11284,6 +11696,7 @@ class BatchSplitLineage(unittest.TestCase):
           (dict(stash="lite", schedule="stash"), "stash 'lite' / schedule 'stash': a chunk on "),
           (dict(schedule="stash"), "schedule 'stash': "),
           (dict(schedule="interleaved", stash="lite"), "stash 'lite': "),
+          (dict(schedule="dualpipev", placement="v", stash="lite"), "stash 'lite': "),
           (dict(prefetch_pin="hn=moe.wi_0", fsdp_scope="step"), "prefetch_pin 'hn=moe.wi_0': pins tie"),
           (dict(prefetch_pin="auto"), "prefetch_pin 'auto'"),
           (dict(modes={(0, 0): "lite"}), "modes: a chunk on "),
@@ -11325,6 +11738,18 @@ class BatchSplitLineage(unittest.TestCase):
           r"backward \(3F1&0B0\).* leave them out of `fuse`$",
       ):
         pipe(lineage_scfg(fsdp_collectives="xla"), n_micro=2, global_batch=16, placement="v", schedule=order, fuse=fuse)
+      # ... and DualPipeV's on the stage holding chunk 0 and the last (A3&B0): refused, naming the stage to leave
+      # out; its pairs on the other stage run
+      dual = dict(n_micro=4, global_batch=32, schedule="dualpipev", placement="v")
+      with self.assertRaisesRegex(
+          ValueError,
+          r"F&B pairs of the last chunk's fused program with another chunk's backward \(3F\d&0B\d.* pair on stages "
+          r"other than 0 \(pair_stages, --pair-stages\) or take another schedule$",
+      ):
+        pipe(lineage_scfg(fsdp_collectives="xla"), **dual)
+      q = pipe(lineage_scfg(fsdp_collectives="xla"), pair_stages=(1,), **dual)
+      self.assertTrue(q.fuse)
+      self.assertEqual({q.place[q.order[j][0]] for j in q.fuse}, {1})
       # interleaved's steady-state pairs never hold the last chunk's program: every stage pairs
       q = pipe(
           lineage_scfg(fsdp_collectives="xla"), n_micro=4, global_batch=32, schedule="interleaved", pair_stages="all"
@@ -11455,6 +11880,17 @@ class BatchSplitLineage(unittest.TestCase):
     test_refusals) -- the unsplit step to fp32 rounding."""
     p, _ = self._compare(dict(schedule="interleaved", n_micro=4, global_batch=32, pair_stages="all"))
     self.assertTrue(p.fuse)
+    pairs = [d for _, d in dict.fromkeys(p.dispatched()) if [k for k, _ in d][:2] in (["F", "B"], ["B", "F"])]
+    self.assertTrue(pairs, list(dict.fromkeys(p.dispatched())))
+
+  @pytest.mark.scheduled_only
+  @testing.needs_devices(8, "the Lineage batch split's stand-in pipelines: written for two stages of fsdp 2 x ep 2")
+  def test_programs_match_unsplit_dualpipev_pairs(self):
+    """DualPipeV with F&B pairs on stage 1 (chunks 1 and 2 under V): one program runs one chunk's forward and the
+    other's backward, two global-view parts side by side in one jit (the stage holding the last chunk pairs nothing:
+    test_refusals) -- the unsplit step to fp32 rounding."""
+    p, _ = self._compare(dict(schedule="dualpipev", placement="v", n_micro=4, global_batch=32, pair_stages=(1,)))
+    self.assertEqual({p.place[p.order[j][0]] for j in p.fuse}, {1})
     pairs = [d for _, d in dict.fromkeys(p.dispatched()) if [k for k, _ in d][:2] in (["F", "B"], ["B", "F"])]
     self.assertTrue(pairs, list(dict.fromkeys(p.dispatched())))
 
@@ -11703,6 +12139,7 @@ class DenseLayers(unittest.TestCase):
     for kw in (
         dict(schedule="stash", stash="lite"),
         dict(schedule="interleaved", stash="lite", n_micro=4),
+        dict(schedule="dualpipev", placement="v", stash="lite", n_micro=4),
     ):
       with self.subTest(**kw), self.assertRaisesRegex(ValueError, "no stash policy with dense layers"):
         pipe(self._scfg(), **{"n_micro": 2, "global_batch": 16, **kw})

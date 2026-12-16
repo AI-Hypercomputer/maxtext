@@ -99,14 +99,17 @@ even number of rows a device: `--gbs` doubles a preset's batch (`small` and
             (native_split_refusal).
 
 `--ladder` leaves out its stash rungs under either (batch split runs the
-recompute programs only).
+recompute programs only), and on Lineage's layers the dualpipev rungs whose
+pair stages -- their own, else `--pair-stages`, else all -- hold the last
+chunk's stage, 0 under V placement (two of Lineage's backwards in one program:
+ds_ep_pipeline refuses them).
 
     python3 -m maxtext.experimental.mpmd.jax.ds_ep_parity --preset small-v6e-stash
     python3 -m maxtext.experimental.mpmd.jax.ds_ep_parity --preset v6e-a --ladder --skip-port
 
 `--ladder` runs several (placement, schedule, stash[, pair stages]) rungs --
-`--rungs circular:search:none,circular:stash:lite,circular:interleaved:none:1,...`,
-interleaved's pair stages 'all', 'none' or a '+' list such as 0+1 -- on the SAME
+`--rungs circular:search:none,circular:stash:lite,v:dualpipev:none:1,...`,
+the pair stages 'all', 'none' or a '+' list such as 0+1 -- on the SAME
 weights (made once per chunk index, `init_by_chunk`, and transplanted into
 each rung's layout) and the SAME batch, and compares each rung's loss and
 every gradient leaf with the rung before it: bit for bit where the two run
@@ -122,7 +125,8 @@ held to loss rel 1e-5, cosine 0.9999 and max leaf rel err 2e-2 instead
 its forward bit for bit).  Pre-clip gradients are compared: the clip's
 global norm sums its squares in a plan-dependent order.
 Every rung is also checked against the port / the monolith as above.  On CPU
-(`--preset tiny`, or `tiny4` at M = 4) every rung of the default ladder is bit
+(`--preset tiny`, whose M = 2 skips the DualPipeV rungs: they need M >= 2S;
+`--preset tiny4` runs them at M = 4) every rung of the default ladder is bit
 for bit the one before it; F&B pair
 rungs are bitwise on CPU too (ds_ep_test.test_paired_vs_unpaired_bitwise),
 but count as other programs (a pair is one program: the TPU may fuse it
@@ -176,7 +180,7 @@ PRESETS = {
         wo_tiling=[128] * 9,
         sa_block=128,
     ),
-    # ... at M = 4
+    # ... at M = 4, DualPipeV's minimum at PP=2: the ladder's DualPipeV rungs run on CPU too
     "tiny4": dict(
         layers=4,
         emb=256,
@@ -336,7 +340,7 @@ PRESETS = {
         tiles="v6e",
     ),
     # small-pp4 at 2 chunks per stage: 8 layers and M=8, so Megatron's interleaved order (M a
-    # multiple of 4) and V placement run against the port and the monolith
+    # multiple of 4), V placement and DualPipeV (M >= 2S) run against the port and the monolith
     "small-pp4-v2": dict(
         layers=8,
         emb=1024,
@@ -383,8 +387,9 @@ PRESETS = {
     ),
 }
 # What a preset (or the command line) may set about the pipeline, and the defaults
-# (placement None: circular; schedule None: ds_ep_pipeline.DEFAULT_SCHEDULE,
-# breadth; pair_stages None: interleaved's, none).
+# (placement None: v for dualpipev, else circular; schedule None:
+# ds_ep_pipeline.DEFAULT_SCHEDULE, breadth; pair_stages None: the schedule's,
+# every stage for dualpipev, none for interleaved).
 PIPE = dict(
     placement=None,
     schedule=None,
@@ -544,7 +549,7 @@ def build(
     a.lineage_capacity_factor = lineage_capacity_factor
   if k["stash_sets"] is not None and k["stash"] != "none":
     # a budget in whole sets: the set's size from the same pipeline without stash, under search, which runs no
-    # F&B pairs (build refuses the pair flags outside interleaved)
+    # F&B pairs (build refuses the pair flags outside dualpipev and interleaved)
     plain = {**vars(a), "schedule": "search", "stash": "none", "pair_stages": None, "pair_gain": None}
     b = dsp.build(argparse.Namespace(**plain), random_routing=random_routing).progs[0].build_stash(k["stash"]).bytes
     a.stash_budget_gib = k["stash_sets"] * b / 2**30
@@ -737,8 +742,12 @@ def compare(label, p, loss, ref_loss, grads, ref_chunks, tol_loss, tol_leaf):
 
 # ------------------------------------------------------------------ ladder
 # (placement, schedule, stash[, pair stages]) rungs; each is compared with the
-# one before it.
-RUNGS = "circular:search:none,circular:timed:none,circular:stash:lite,v:search:none,v:timed:none,v:stash:lite"
+# one before it.  DualPipeV: unpaired, paired on stage 1, on both, + stash.
+RUNGS = (
+    "circular:search:none,circular:timed:none,circular:stash:lite,"
+    "v:search:none,v:timed:none,v:stash:lite,"
+    "v:dualpipev:none:none,v:dualpipev:none:1,v:dualpipev:none:all,v:dualpipev:lite:all"
+)
 # rung to rung where the programs differ (stash, or another collective
 # flavour): what a TPU fusing a program differently may move, and no more
 TOL_RUNG = dict(loss=1e-5, cosine=0.999999, leaf=1e-3)
@@ -750,10 +759,14 @@ TOL_RUNG = dict(loss=1e-5, cosine=0.999999, leaf=1e-3)
 TOL_SC = dict(loss=1e-5, cosine=0.9999, leaf=2e-2)
 
 
-def parse_rungs(spec, vv, mb=None, stages=2, batch_split=False):
+def parse_rungs(spec, vv, mb=None, stages=2, batch_split=False, lineage=False, pair_stages=None):
   """--rungs -> [the rung's pipeline keys], leaving out with a note the rungs the preset cannot run, a rung naming
-  pair stages for a schedule other than interleaved (the only one that pairs on stages), and under `batch_split`
-  the stash rungs (batch split runs the recompute programs only)."""
+  pair stages for a schedule other than dualpipev and interleaved (the only ones that pair on stages), under
+  `batch_split` the stash rungs (batch split runs the recompute programs only), and on Lineage's layers (`lineage`)
+  the dualpipev rungs that may pair on the last chunk's stage (Pipeline refuses a pair of the last chunk's fused
+  program with a backward there: two of Lineage's backwards in one program; interleaved's pairs never hold that
+  program).  `pair_stages`: the pair stages of a rung that names none, as `ladder` builds it (--pair-stages, else
+  the preset's; None: the schedule's, every stage under dualpipev)."""
   out = []
   for r in spec.split(","):
     placement, schedule, stash, *pairs = r.split(":")
@@ -763,9 +776,20 @@ def parse_rungs(spec, vv, mb=None, stages=2, batch_split=False):
     if batch_split and stash != "none":
       print(f"  skipping rung {r}: batch split runs the recompute programs only (no stash)")
       continue
-    if pairs and schedule != "interleaved":
-      print(f"  skipping rung {r}: only interleaved pairs F and B on stages (pair stages {pairs[0]})")
+    if pairs and schedule not in dsp.PAIR_SCHEDULES:
+      print(f"  skipping rung {r}: only dualpipev and interleaved pair F and B on stages (pair stages {pairs[0]})")
       continue
+    if schedule == "dualpipev":
+      on = pairs[0] if pairs else (PIPE["pair_stages"] if pair_stages is None else pair_stages)
+      if placement != "v":
+        print(f"  skipping rung {r}: DualPipeV runs on V placement")
+        continue
+      if mb is not None and mb < 2 * stages:
+        print(f"  skipping rung {r}: DualPipeV needs M >= 2S = {2 * stages} (the preset has {mb})")
+        continue
+      if lineage and (on is None or on == "all" or "0" in on.replace("+", ",").split(",")):
+        print(f"  skipping rung {r}: on Lineage's layers no F&B pair runs on the last chunk's stage 0 (pair stages {on})")
+        continue
     if schedule == "interleaved" and (placement != "circular" or vv < 2 or (mb is not None and mb % stages)):
       print(
           f"  skipping rung {r}: interleaved 1F1B needs circular placement, vv >= 2 and M a "
@@ -845,7 +869,16 @@ def ladder(a, pipe):
   monolith (as `main` checks one pipeline), and against the rung before it."""
   pre = PRESETS[a.preset]
   lineage = a.batch_split and a.batch_split_impl == "lineage"  # top-k routing only: no monolith phase
-  rungs = parse_rungs(a.rungs, pre["vv"], pre["mb"], pre.get("stages", 2), batch_split=a.batch_split)
+  # (a rung that names no pair stages is built with --pair-stages, else the preset's: judge it by those)
+  rungs = parse_rungs(
+      a.rungs,
+      pre["vv"],
+      pre["mb"],
+      pre.get("stages", 2),
+      batch_split=a.batch_split,
+      lineage=lineage,
+      pair_stages=pipe.get("pair_stages", pre.get("pair_stages")),
+  )
   phases = []
   if not a.skip_port:
     phases.append(("port", False, PRESETS[a.preset]["experts"] if a.topk == -1 else (a.topk or None), 0))
@@ -863,7 +896,7 @@ def ladder(a, pipe):
     for i, r in enumerate(rungs):
       name = ":".join(r.values()).replace(",", "+")
       keys = {**pipe, **r, "init_by_chunk": True}
-      if r["schedule"] != "interleaved":  # --pair-stages / --pair-gain are its pairs' (ds_ep_pipeline refuses them else)
+      if r["schedule"] not in dsp.PAIR_SCHEDULES:  # --pair-stages / --pair-gain are their pairs' (refused else)
         keys = {k: v for k, v in keys.items() if k not in ("pair_stages", "pair_gain")}
       p = build(
           a.preset,

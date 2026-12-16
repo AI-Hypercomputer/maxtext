@@ -162,6 +162,51 @@ RUN_DIR=gs://<bucket>/run bash src/maxtext/experimental/mpmd/jax/ds_ep_multihost
 # --experts 256 --vocab 129280 is the whole DeepSeek-V3
 ```
 
+## DualPipeV
+
+`--schedule dualpipev` runs DeepSeek's DualPipeV (`schedule.dualpipe_v`) on V placement (`--vv 2`, `--placement v` by
+default: stage s holds chunks s and 2S-1-s, the embedding and the head both on stage 0). Each stage runs one chunk's
+forwards beside the other's backwards, each steady-state F and B as one program (an F&B pair, `ds_ep.compose`), so one
+microbatch's expert-parallel -- and for the Qwen3.5 family at `--cp 2` / `4` context-parallel -- collectives can
+overlap the other's compute. It needs `--mb >= 2 x --stages`; `--pair-stages` (default `all`) picks the stages that
+pair, `--pair-gain` prices a pair in the simulation, `--stash` hands out stash modes on its order (DeepSeek-V3). A stage
+holds at most 2S + 1 microbatch-chunks' residuals whatever `--mb` (17 at 8 stages; breadth holds every microbatch of
+each of its chunks), but gathers its weights once a step (`--fsdp-scope step`: both chunks resident). Measured on one
+TPU7x-8 below (with `--fb-order`). Refused: circular
+placement, M < 2S, `--fsdp-scope repeat`, `--batch-split-mode stream`, and under Lineage's batch split a pair on stage
+0 (the fused last chunk beside chunk 0's backward: `--pair-stages 1,...`). The CPU tests hold it to the monolith
+(DeepSeek-V3; the Qwen3.5 family at cp 1) and, at cp 2 and 4 under either `--cp-attn`, unsplit and batch split, to the
+whole sequences at cp 1.
+
+`--fb-order phases` (Qwen3.5 family; default `xla`, the composed pair above) orders each pair explicitly. Every
+forward of a chunk but the last files each layer's input and its mixer's residual stream h; every backward recomputes
+each layer just in time from them; a pair is one program of slots, one optimization barrier a slot: per layer the
+router's recompute, A || DrCT, D || ErET, E || DT, C || ArAT, the residual add (`ds_ep.stream_pair`). At cp > 1 the
+mixer's extra segments run alone, so only CP exchanges lack a partner; the fused last chunk's pairs stay composed. A
+microbatch-chunk of L layers holds 2L - 1 activations beside its input (chunk 0: 2L), against L - 1 (L). Refused:
+`--batch-split`, I / W ops, saved residuals, `--fsdp-scope repeat`, prefetch pins, DeepSeek-V3, orders without pairs.
+The CPU tests hold each pair to its two programs bit for bit and the step to `xla` and the monolith.
+
+On one TPU7x-8 (2026-12-12): Qwen3.8 per-layer widths, 4 layers, 128 experts (32 a device), seq 4096, two fake slices
+of FSDP 1 x EP 4, one 4096-token row a device a microbatch, M = 32 (GBS 128) unless noted; ms a step (run-ahead),
+TFLOP/s a device, McJAX peak HBM on stages 0 / 1 (Pathways reports none):
+
+| schedule | McJAX | Pathways |
+|---|---|---|
+| breadth, V = 2 | 8730.7 ms, 267.8, 77.5 / 78.8 GiB | 9013.6 ms, 259.4 |
+| breadth, `--batch-split` (M = 16 of 2 rows) | 8336.7 ms, 280.4, 67.5 / 67.6 GiB | 8555.3 ms, 273.3 |
+| interleaved, pairs, `xla` | 8474.9 ms, 275.9, 77.4 / 72.6 GiB | 8655.4 ms, 270.1 |
+| interleaved, pairs, `phases` | 8525.6 ms, 274.2, 81.9 / 75.6 GiB | 8624.0 ms, 271.1 |
+| dualpipev, `xla` | 8722.0 ms, 268.1, 74.2 / 49.8 GiB | 8841.3 ms, 264.4 |
+| dualpipev, `phases` | 8672.2 ms, 269.6, 75.3 / 50.4 GiB | 8658.0 ms, 270.0 |
+
+DualPipeV's stage 1 holds 50 GiB where the other schedules hold 68-79: the stash bound above. `phases` under DualPipeV
+is 0.6% (McJAX) / 2.1% (Pathways) faster than `xla` at M = 32 (0.4% / 2.0% at M = 16), but the gain is the standalone
+backward's lighter recompute on the busier stage 0: in a profile the slot-ordered pairs run 0.5-1.8% slower than the
+composed ones and leave about as much collective time exposed. Under interleaved pairs it is +0.6% / -0.4%, and at
+`--cp 2` (either scheme) 1.5-3.1% slower. At 8 layers (64 experts) DualPipeV runs only with `phases` (`xla` runs out of
+HBM in the fused last chunk's pair): 7962.9 ms McJAX, 7968.2 Pathways, against interleaved pairs' 7801.9 / 8043.6.
+
 ## Zero-bubble schedules (ZB-H1 / ZB-H2)
 
 `--schedule zbh1` / `zbh2` (at `--vv 1`) run the zero-bubble schedules of Qi et al.: each middle chunk's backward is
@@ -256,8 +301,8 @@ tokens, one on each of cp consecutive devices of an expert ring (a CP group: `--
 unsplit or under `--batch-split`, where each half's CP collectives run beside the other half's compute. A Gated
 DeltaNet layer takes its conv's halo from the rank before it, folds its row's delta-rule chunks into one affine state
 map and chains the state through the group (`qwen35/gdn_cp.py`, after MaxText's `kernels/attention/gdn_cp.py`); a gated
-attention layer runs one of two schemes (`qwen35/attention_cp.py`). Refused at cp > 1: zbh1 / zbh2, F&B pairs, the
-stash scheduler and saved residuals.
+attention layer runs one of two schemes (`qwen35/attention_cp.py`). F&B pairs (DualPipeV's, interleaved 1F1B's) run
+at cp > 1; refused there: zbh1 / zbh2, the stash scheduler and saved residuals.
 
 | flag | what it does |
 |---|---|
@@ -416,3 +461,4 @@ JAX_PLATFORMS=tpu MAXTEXT_MPMD_REQUIRE_TPU=1 \
 - Multi-controller JAX across slices with several stages a slice: the relay carries the boundaries inside a slice
   too, which costs G4 14-47% against Pathways (above); `--transport ppermute` inside a slice is not measured there.
 - Not run since the port: the `gcluster` Pathways command, and the zero-bubble schedules on any TPU but a TPU7x.
+  DualPipeV ran on one TPU7x-8 only (above), not across slices.

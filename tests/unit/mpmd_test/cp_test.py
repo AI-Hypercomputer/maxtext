@@ -1698,6 +1698,27 @@ class CPPipeline(unittest.TestCase):
     )
 
   @pytest.mark.scheduled_only
+  def test_cp2_v_placement_dualpipev_and_stash(self):
+    """cp through the V placement with DualPipeV -- its F&B pairs, A3&B0 among them -- and with DualPipeV's 'lite'
+    stash sets on its fixed order (some inside pairs)."""
+    kernel = "tokamax_splash" if HAVE_TOKAMAX else "reference"
+    p = self._check(2, fsdp=2, ep=2, gbs=8, kernel=kernel, overlap=True, placement="v", schedule="dualpipev")
+    self.assertEqual((p.M, len(p.fuse)), (4, 5))
+    p = self._check(
+        2,
+        fsdp=2,
+        ep=2,
+        gbs=8,
+        kernel=kernel,
+        overlap=True,
+        placement="v",
+        schedule="dualpipev",
+        stash="lite",
+        stash_budget_gib=1.0,
+    )
+    self.assertTrue(p.fuse and p.modes)
+
+  @pytest.mark.scheduled_only
   def test_cp2_pipeline_matches_monolithic_cp2(self):
     """compare_with_reference -- one monolithic shard_map running the same cp=2 layers -- holds at cp=2: the
     pipeline's order, boundary copies and overlap plan with context-parallel rows.  A consistency check, not one

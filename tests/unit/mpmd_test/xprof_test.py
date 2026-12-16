@@ -639,6 +639,33 @@ class ProgramCostsTest(unittest.TestCase):
     self.assertEqual(drains, (0.0, 44.0, 30.0, 20.0))  # stage 1: 40, 44 and 50 ms (their mean 44.67)
     self.assertEqual(got["drain_stages"], 4)  # the stages the updates name, beside the drains
 
+  def test_drains_of_phase_ordered_loops(self):
+    """Under --fb-order phases a stage's loop programs are stream programs -- F1 (jit_sfsolo_c<c>, a host variant
+    jit_sfsolo_c0_agself), B1 (jit_sbasolo_c<c>, jit_sbasolo_c0_rsself), a paired program (jit_sfba_c1_c2) and the
+    fused last chunk's A beside B1 (jit_fba_c3__sbasolo_c0) -- which give no cost key, but end the loop for its drain
+    all the same; a name that is none of them does not."""
+    m = self.ms
+    mods = {
+        0: [  # stage 0, its loop ending in B1 with its own reduce-scatter: 30 ms
+            m(0, 10, "jit_sfsolo_c0_agself(1)"),
+            m(10, 20, "jit_fba_c3__sbasolo_c0(2)"),
+            m(30, 20, "jit_sbasolo_c0_rsself(3)"),
+            m(80, 4, "jit_update_s0_ag0(4)"),
+        ],
+        1: [  # stage 1, its loop ending in a paired program: 25 ms
+            m(0, 10, "jit_sfsolo_c1(5)"),
+            m(10, 25, "jit_sfba_c1_c2(6)"),
+            m(60, 4, "jit_update_s1_ag1(7)"),
+        ],
+        2: [  # stage 1 again, a program after the loop's last that is no loop program: the drain from the paired one
+            m(0, 25, "jit_sfb_c2_c1(6)"),
+            m(30, 5, "jit_sfsolo_c2_other(8)"),
+            m(50, 4, "jit_update_s1_ag1(7)"),
+        ],
+    }
+    got = xprof.program_costs(fake(mods), sorted(mods))
+    self.assertEqual((got["drain0"], got["drain1"]), (30.0, 25.0))  # stage 1: 25 and 25 ms
+
 
 class FindXplaneTest(unittest.TestCase):
 

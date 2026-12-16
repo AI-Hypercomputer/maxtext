@@ -148,6 +148,10 @@ BATCH_SPLIT_IMPLS = ("lineage", "native")
 # consecutive microbatches a stage runs of one chunk one stream of segments cut into programs where a microbatch
 # leaves (stream_plan).
 BATCH_SPLIT_MODES = ("intra", "stream")
+# How an F&B pair's one program orders its two halves (StageConfig.fb_order): 'xla', the forward's part and the
+# backward's composed side by side (compose), XLA's scheduler alone deciding what overlaps; 'phases', the forward's
+# segments slot by slot beside the backward's, one optimization barrier a slot (stream_pair).
+FB_ORDERS = ("xla", "phases")
 # Where the routing weights multiply the routed experts' output (StageConfig.route_weights).
 ROUTE_WEIGHTS = ("combine", "experts")
 # A layer's routed-expert weight leaves (moe_experts' stacked).
@@ -591,6 +595,20 @@ class StageConfig:
   # for bit; stash modes read slices (ds_ep_pipeline --expert-weights).  Not
   # under batch_split_impl 'lineage', whose layers run no megablox kernel.
   expert_weights: str = "stacked"
+  # How a pipeline's F&B pairs (DualPipeV's, interleaved 1F1B's, a custom order's fuse) run (FB_ORDERS).
+  # 'xla'     the default: each pair the forward's and the backward's programs composed into one (compose), XLA's
+  #           scheduler alone deciding what of the two overlaps.
+  # 'phases'  every forward and backward of a chunk with MoE layers in the stream form of one microbatch -- the
+  #           forward F1 (its segments, part('S', phase='F', role=STREAM_SOLO)) filing each layer's input and its
+  #           mixer's residual stream h for the backward, which is B1 (the run of one, role STREAM_SOLO): each
+  #           layer's backward just in time from that stash -- and each pair one program whose slots put the
+  #           forward's segment beside the backward's, one optimization barrier a slot (stream_pair; part('S',
+  #           phase='FB')): per layer the router's recompute, then A || DrCT, D || ErET, E || DT, C || ArAT, the
+  #           residual add after, so each slot holds one microbatch's collective beside the other's compute.  The
+  #           Qwen3.5 family's layers only, unsplit (no batch split); not with grad_reduce 'microbatch',
+  #           save_residuals, shard_mode 'explicit' or an accumulator of its own dtype inside tokamax's dW kernel
+  #           (inplace_dw_any_dtype).  What else the pipeline cannot run it with, Pipeline refuses.
+  fb_order: str = "xla"
 
   @property
   def lineage_split(self):
@@ -601,6 +619,17 @@ class StageConfig:
   def stream_split(self):
     """Do the batch-split chunks stream whole microbatches (batch_split, batch_split_mode 'stream')?"""
     return self.batch_split and self.batch_split_mode == "stream"
+
+  @property
+  def fb_phases(self):
+    """Do the F&B pairs run phase-ordered (fb_order 'phases'), every forward and backward in its stream form?"""
+    return self.fb_order == "phases"
+
+  @property
+  def stream_programs(self):
+    """Do the chunks build stream programs -- a microbatch's work as segments in slots (ChunkPrograms.build_stream):
+    batch_split_mode 'stream''s, or fb_order 'phases''s?"""
+    return self.stream_split or self.fb_phases
 
   @property
   def megablox_inplace(self):
@@ -642,6 +671,10 @@ class StageConfig:
       raise ValueError(f"batch_split_mode must be one of {BATCH_SPLIT_MODES}, got {self.batch_split_mode!r}")
     if self.batch_split_mode == "stream":
       self._check_stream()
+    if self.fb_order not in FB_ORDERS:
+      raise ValueError(f"fb_order must be one of {FB_ORDERS}, got {self.fb_order!r}")
+    if self.fb_phases:
+      self._check_fb_phases()
     if self.lineage_split:
       self._check_lineage()
     if self.gmm_impl not in GMM_IMPLS:
@@ -782,6 +815,45 @@ class StageConfig:
       )
     if bad:
       raise ValueError("batch_split_mode 'stream' cannot run with: " + "; ".join(bad))
+
+  def _check_fb_phases(self):
+    """fb_order 'phases': ValueError naming everything its stream programs do not run, all at once.  (What the
+    pipeline cannot run it with -- an order without F&B pairs, a split backward, prefetch pins, a chunk with no
+    MoE layer but the last -- is Pipeline's.)"""
+    bad = []
+    if not is_qwen(self.model):
+      bad.append("DeepSeek-V3's layers (the phase-ordered programs are built of the Qwen3.5 family's segments)")
+    if self.batch_split:
+      if self.batch_split_impl == "lineage":
+        bad.append("Lineage's batch split (batch_split_impl 'lineage': its layers are global-view programs of its own)")
+      elif self.batch_split_mode == "intra":
+        bad.append(
+            "the intra batch split (batch_split_mode 'intra' halves a microbatch's rows, where the paired programs "
+            "pair whole microbatches)"
+        )
+      else:
+        bad.append(f"batch_split_mode {self.batch_split_mode!r} (its stream programs are not driven by the pipeline)")
+    if self.grad_reduce != "step":
+      bad.append(
+          f"grad_reduce {self.grad_reduce!r} (it reduce-scatters each microbatch's gradient inside its backward, and "
+          "a paired program holds a backward beside another microbatch's forward: 'step')"
+      )
+    if self.save_residuals:
+      bad.append("save_residuals (the backward recomputes each layer just in time from the forward's h stash)")
+    if self.shard_mode != "auto":
+      bad.append(f"shard_mode {self.shard_mode!r} (not held by a test yet: 'auto')")
+    if (
+        self.gmm_impl == "tokamax"
+        and self.inplace_dw
+        and self.inplace_dw_any_dtype
+        and jnp.dtype(self.acc_dtype) != jnp.dtype(self.model.dtype)
+    ):
+      bad.append(
+          "an accumulator of its own dtype inside tokamax's dW kernel (inplace_dw_any_dtype with acc_dtype "
+          f"{jnp.dtype(self.acc_dtype).name} beside compute dtype {jnp.dtype(self.model.dtype).name})"
+      )
+    if bad:
+      raise ValueError("fb_order 'phases' cannot run with: " + "; ".join(bad))
 
   def _check_lineage(self):
     """batch_split_impl 'lineage': ValueError naming everything Lineage's layers cannot run, all at once -- this
@@ -3188,6 +3260,9 @@ STREAM_ROLES = ("init", "big", "small", "epi")
 # The one program of a run of one microbatch (stream_solo): its phase through the chunk unpaired, the paired programs'
 # ops one a slot.
 STREAM_SOLO = "solo"
+# The one program of an F&B pair under fb_order 'phases' (phase 'FB'): a forward's run of one beside another
+# microbatch's backward's, slot by slot (stream_pair).
+STREAM_PAIR = "pair"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3455,6 +3530,69 @@ def stream_solo(lst):
   if lst.n < 1:
     raise ValueError("a run of one runs a list of 1 segment or more, not 0")
   return StreamPlan(lst.n, 1, (0,), _stream_slots(lst, (0,)), (StreamProgram(STREAM_SOLO, 0, lst.n - 1, 0, 0),))
+
+
+def _layer_runs(lst):
+  """The list positions of StreamList `lst`'s T / S segments, a list per layer in the list's order (a backward's
+  layers in reverse)."""
+  out = []
+  for i in lst.compute:
+    if out and lst.segs[out[-1][-1]].layer == lst.segs[i].layer:
+      out[-1].append(i)
+    else:
+      out.append([i])
+  return out
+
+
+def stream_pair(lst_f, lst_b):
+  """The slots of a paired program (fb_order 'phases'): one microbatch's forward through a chunk (StreamList
+  `lst_f`, phase 'F') beside another's backward through a chunk of the same stage (`lst_b`, phase 'B', its layers in
+  reverse) at offset 0 -> the slots (Slot), each entry (who, list position), who 'f' (the forward) or 'b' (the
+  backward).  Layer by layer: the forward's layer l beside the backward's l-th (its layer n_b - 1 - l), the
+  forward's segment k of the layer beside the backward's k-th, so at cp 1 the forward's [A, D, E, C] (T S T S)
+  beside the backward's [DrCT, ErET, DT, ArAT] (S T S T): every slot one microbatch's collective beside the other's
+  compute.  Where a layer runs more segments on one side -- the forward's mixer at cp > 1 (STREAM_CP_MIXERS: a Gated
+  DeltaNet layer 6, a gated attention one 8 under ulysses, 6 under kv_gather, against the backward's 4 at every cp)
+  -- its first ones run alone, a slot each, and the last as many as the other side has run beside it: the backward's
+  four beside the mixer's last compute (mix_post, A's place at cp 1) and the experts' D, E, C, so the mixer's CP
+  exchanges are what runs with nothing beside them, never an EP collective or two computes in one slot.  A chunk
+  with more layers runs its extra ones after, alone, a segment a slot.  Glue runs where stream_plan puts it: at the
+  head of the slot of its list's next T / S segment -- the backward's router recompute (rr) before its DrCT, the
+  forward's residual add before its next layer's first segment -- or, where none follows, after the slot of the
+  list's last one (its exit: the forward's last add, chunk 0's embedding gradient); the backward's glue before the
+  forward's in a slot's head or tail, the forward's segment before the backward's in a slot.  So per layer pair at
+  cp 1 the phases are s0 rr, (1) A || DrCT, (2) D || ErET, (3) E || DT, (4) C || ArAT, s3 the add -- one
+  optimization barrier closing each of (1)-(4) (run_slots).  An error where a slot would hold two segments of one
+  engine."""
+  if lst_f.phase != "F" or lst_b.phase != "B":
+    raise ValueError(f"a paired program is a forward's list beside a backward's, not {lst_f.phase} beside {lst_b.phase}")
+  fl, bl = _layer_runs(lst_f), _layer_runs(lst_b)
+  rows = []  # per slot: [('f', position)?, ('b', position)?]
+  for k in range(max(len(fl), len(bl))):
+    f, b = (fl[k] if k < len(fl) else []), (bl[k] if k < len(bl) else [])
+    n = min(len(f), len(b))
+    rows += [[("f", i)] for i in f[: len(f) - n]] + [[("b", i)] for i in b[: len(b) - n]]
+    rows += [[("f", i), ("b", j)] for i, j in zip(f[len(f) - n :], b[len(b) - n :])]
+  lists = {"f": lst_f, "b": lst_b}
+  for k, row in enumerate(rows):
+    engines = [lists[w].segs[i].engine for w, i in row]
+    if len(engines) != len(set(engines)):
+      names = [f"{lists[w].segs[i].name}{lists[w].segs[i].layer}({w})" for w, i in row]
+      raise AssertionError(f"slot {k} of a paired program holds {names}: two segments of one engine")
+  at = {e: k for k, row in enumerate(rows) for e in row}
+  heads, tails = [[] for _ in rows], [[] for _ in rows]
+  for who in ("b", "f"):  # the backward's glue first
+    lst = lists[who]
+    comp = lst.compute
+    for i, sg in enumerate(lst.segs):
+      if sg.engine != "G":
+        continue
+      nxt = next((c for c in comp if c > i), None)
+      if nxt is not None:
+        heads[at[(who, nxt)]].append((who, i))
+      else:
+        tails[at[(who, comp[-1])]].append((who, i))
+  return tuple(Slot(tuple(h), tuple(r), tuple(t)) for h, r, t in zip(heads, rows, tails))
 
 
 def stream_liveness(lst, plan):
@@ -3822,36 +3960,39 @@ def stream_bwd_fn(seg):
 
 
 def run_slots(states, slots, lst, envs, barrier=True, log=None, acc=None):
-  """Run a window of a stream's slots (StreamPlan.slots, a StreamRole's window) over the microbatches' `states`
-  ({microbatch: {key: value}}, updated in place and returned), each microbatch's segments with its `envs` entry
-  (StreamEnv): a slot's head glue, then its segments, the earlier microbatch's first, one optimization barrier over
-  their outputs -- but their keeps, which bypass it -- then its tail glue (an exit's).  A segment reads its declared
-  keys and must give exactly its declared writes.  `acc` ({leaf path: value}, updated in place): the chunk's
-  weight-gradient accumulator (StreamAcc), which a dW segment (Seg.dw) takes as its last argument, giving the entries
-  it updates as its last value -- through its slot's barrier with its writes (a glue's at once), each leaf once a
-  microbatch.  Before a slot's barrier, the refs the next slot's entries tie (Seg.ties) join it, and those entries
-  read them as it gives them back.  `log`, a list, gets each slot's (slot, microbatch, segment name) in the order
-  they are traced."""
+  """Run a window of a stream's slots (StreamPlan.slots, a StreamRole's window; a paired program's, stream_pair)
+  over the microbatches' `states` ({microbatch: {key: value}}, updated in place and returned), each microbatch's
+  segments with its `envs` entry (StreamEnv): a slot's head glue, then its segments, the earlier microbatch's first,
+  one optimization barrier over their outputs -- but their keeps, which bypass it -- then its tail glue (an exit's).
+  `lst`: the StreamList every microbatch runs, or {microbatch: its StreamList} (a paired program's forward and
+  backward).  A segment reads its declared keys and must give exactly its declared writes.  `acc` ({leaf path:
+  value}, updated in place): the chunk's weight-gradient accumulator (StreamAcc), which a dW segment (Seg.dw) takes as
+  its last argument, giving the entries it updates as its last value -- through its slot's barrier with its writes (a
+  glue's at once), each leaf once a microbatch.  Before a slot's barrier, the refs the next slot's entries tie
+  (Seg.ties) join it, and those entries read them as it gives them back.  `log`, a list, gets each slot's (slot,
+  microbatch, segment name) in the order they are traced."""
   wrote = {who: set() for who in states}
+  lists = lst if isinstance(lst, dict) else None
+  list_of = (lambda who: lists[who]) if lists is not None else (lambda who: lst)  # noqa: E731
 
   def call(who, i):
-    seg = lst.segs[i]
+    phase, seg = list_of(who).phase, list_of(who).segs[i]
     args = [states[who][k] for k in seg.reads]
     if seg.dw:
       if acc is None:
-        raise ValueError(f"{lst.phase} segment {seg.name} (layer {seg.layer}) writes weight gradients: give an acc")
+        raise ValueError(f"{phase} segment {seg.name} (layer {seg.layer}) writes weight gradients: give an acc")
       args.append(acc)
     vals = seg.fn(envs[who], *args)
     if not isinstance(vals, tuple) or len(vals) != len(seg.writes) + seg.dw:
       raise ValueError(
-          f"{lst.phase} segment {seg.name} (layer {seg.layer}) gave "
+          f"{phase} segment {seg.name} (layer {seg.layer}) gave "
           f"{len(vals) if isinstance(vals, tuple) else type(vals).__name__} values for its writes {seg.writes}"
           + (" and its accumulator entries" if seg.dw else "")
       )
     upd = vals[-1] if seg.dw else {}
     if wrote[who] & set(upd):
       raise ValueError(
-          f"{lst.phase} segment {seg.name} (layer {seg.layer}) writes {sorted(wrote[who] & set(upd))} of the "
+          f"{phase} segment {seg.name} (layer {seg.layer}) writes {sorted(wrote[who] & set(upd))} of the "
           "accumulator a second time for one microbatch"
       )
     wrote[who].update(upd)
@@ -3867,14 +4008,15 @@ def run_slots(states, slots, lst, envs, barrier=True, log=None, acc=None):
       put(who, *call(who, i))
     got = [(who, i, *call(who, i)) for who, i in sl.segs]
     if log is not None:
-      log.extend((sl, who, lst.segs[i].name) for who, i, _, _ in got)
+      log.extend((sl, who, list_of(who).segs[i].name) for who, i, _, _ in got)
     if barrier and got:
       nxt = slots[k + 1] if k + 1 < len(slots) else Slot()
-      ties = list(dict.fromkeys((who, key) for who, i in nxt.head + nxt.segs for key in lst.segs[i].ties))
+      ties = list(dict.fromkeys((who, key) for who, i in nxt.head + nxt.segs for key in list_of(who).segs[i].ties))
       missing = [t for t in ties if t[1] not in states[t[0]]]
       if missing:
-        raise ValueError(f"{lst.phase} slot {k}: the next slot ties {missing}, which its microbatches do not hold")
-      held = [[key for key in g if key not in lst.segs[i].keeps] for _, i, g, _ in got]
+        phase = "/".join(dict.fromkeys(list_of(w).phase for w, _ in sl.segs))
+        raise ValueError(f"{phase} slot {k}: the next slot ties {missing}, which its microbatches do not hold")
+      held = [[key for key in g if key not in list_of(who).segs[i].keeps] for who, i, g, _ in got]
       out, upds, tied = lax.optimization_barrier(
           (
               tuple(tuple(g[key] for key in ks) for (_, _, g, _), ks in zip(got, held)),
@@ -3974,35 +4116,43 @@ class StreamWire:
 @dataclasses.dataclass
 class StreamFamily:
   """One chunk's stream programs of a phase (ChunkPrograms.build_stream): the forward's, 'F', or the backward's, 'B'
-  (its run of one alone for now).  `lst`, a microbatch's segments (stream_fwd_list / stream_bwd_list); `plan`, the
-  forward's reference run of 4 microbatches whose eager trace fixed the layouts (the backward's run of one,
-  stream_solo); `roles`, {role: StreamRole} -- what each of init / big / small / epi (the backward's solo) runs, takes
-  and gives; `wires`, {role: StreamWire} of the partner state each but the epilogue hands on (into big from init and
-  small, into small and the epilogue from big; none in a run of one); `ref_keys`, the refs of a microbatch -- under
-  'F' those the step files, in ChunkPrograms.stream_whole's order: the residuals (x_1 .. x_{n-1}; chunk 0 x_0 too,
-  the embedding's output) then the stash (h_0 .. h_{n-1}); under 'B' those its backward reads back -- the layers'
-  inputs x_0 .. x_{n-1} (x_0 the chunk input, chunk 0's the embedding's output), the stash, chunk 0's tokens -- in
-  the solo program's order (its role's refs_in); `cross_bytes`, {role: bytes a device of the state it hands on};
+  (its run of one).  `lst`, a microbatch's segments (stream_fwd_list / stream_bwd_list); `plan`, the forward's
+  reference run of 4 microbatches whose eager trace fixed the layouts (under fb_order 'phases' alone, and the
+  backward's, the run of one, stream_solo); `roles`, {role: StreamRole} -- what each of init / big / small / epi
+  (batch_split_mode 'stream' only) and the run of one, STREAM_SOLO (F1, B1), runs, takes and gives; `wires`, {role:
+  StreamWire} of the partner state each but the epilogue hands on (into big from init and small, into small and the
+  epilogue from big; none in a run of one); `ref_keys`, the refs of a microbatch -- under 'F' those the step files,
+  in ChunkPrograms.stream_whole's order: the residuals (x_1 .. x_{n-1}; chunk 0 x_0 too, the embedding's output)
+  then the stash (h_0 .. h_{n-1}); under 'B' those its backward reads back -- the layers' inputs x_0 .. x_{n-1} (x_0
+  the chunk input, chunk 0's the embedding's output), the stash, chunk 0's tokens -- in the solo program's order (its
+  role's refs_in); `cross_bytes`, {role: bytes a device of the state it hands on} (a run of one hands on none);
   `ref_bytes`, the refs' bytes a device and microbatch.
 
-  A role's program (ChunkPrograms.part('S', phase=, role=)), its microbatches 'out' (leaving) and 'in' (entering):
+  A role's program (ChunkPrograms.part('S', phase=, role=)), its microbatches 'out' (leaving) and 'in' (entering),
+  or 'one' (both, in a run of one):
 
     init   (w, x, refs, seeds)          -> (cross, refs)
     big    (w, cross, x, refs, seeds)   -> (y, cross, refs)          (cross donated)
     small  (w, cross, x, refs, seeds)   -> (y, cross, refs)          (cross donated)
     epi    (w, cross, refs, seeds)      -> (y, refs)                 (cross donated)
+    solo   (w, x, refs, seeds)          -> (y, refs)                 (F1: refs () in, the solo role's refs_out out)
 
   x the entering microbatch's input (chunk 0's tokens), y the leaving one's output; refs ((who, key) of the role's
   refs_in, refs_out: activations, spec P(FE, None, None)) by reference -- the step files a program's refs_out and
   hands a later one its refs_in, never a copy; seeds the microbatches' seeds, 'out''s first; cross a flat tuple of
-  the role's wire.  The backward's run of one ('one' its microbatch, part('S', phase='B', role=STREAM_SOLO[, acc])):
+  the role's wire.  F1 with self_leaves (its chunk's own gather folded in, as a 'F' part's): (w_rest, x, refs, seeds,
+  storage leaves) -> (y, refs, compute leaves).  The backward's run of one ('one' its microbatch, part('S',
+  phase='B', role=STREAM_SOLO[, acc][, rs_self])):
 
     solo   (w, dy, refs, seeds)         -> (dx, gacc)                (dy donated; chunk 0: no dx, nothing donated)
     solo, acc  (w, dy, refs, gacc, seeds)  -> (dx, gacc + dW)        (dy and gacc donated)
+    solo, acc, rs_self=n  (w, dy, refs, gacc, seeds, n sumsqs) -> (dx, grads, stage sumsq)   (as a 'B' part's)
 
   dy the cotangent of the chunk's output, dx of its input; refs those it reads back (activations, chunk 0's tokens
   P(FE, None)), not donated -- none could give its buffer to an output -- but dropped by the step after it; gacc the
-  chunk's accumulator, as bwd / bwda give and take it."""
+  chunk's accumulator, as bwd / bwda give and take it.  A paired program (part('S', phase='FB', role=STREAM_PAIR)) is
+  a forward's run of one beside a backward's, F1's arguments then B1's in, B1's outputs then F1's out
+  (`ChunkPrograms._stream_pair_part`)."""
 
   phase: str
   lst: StreamList
@@ -5111,13 +5261,16 @@ class ChunkPrograms:
     self.tok_aval = jax.ShapeDtypeStruct((mbs, seq), jnp.int32)
     self.res_avals = tuple(jax.ShapeDtypeStruct(self.act_aval.shape, cfg.dtype, sharding=ns(act)) for _ in range(n_res))
     # one residual set's bytes a device (save_residuals: the VJP's residuals instead, set below)
-    self.res_bytes = (
-        n_res * (mbs // math.prod(mesh.shape[a] for a in FE)) * seq * cfg.emb_dim * jnp.dtype(cfg.dtype).itemsize
-    )
+    act_bytes = (mbs // math.prod(mesh.shape[a] for a in FE)) * seq * cfg.emb_dim * jnp.dtype(cfg.dtype).itemsize
+    self.res_bytes = n_res * act_bytes
+    if scfg.fb_phases and self.n and not self.nd and not ch.last:
+      # fb_order 'phases': the forward F1 files its stream refs beside the input -- the layers' inputs but the
+      # chunk's own (chunk 0: its embedding's output too) and each layer's h (build_stream's ref_keys)
+      self.res_bytes = (2 * self.n - (0 if ch.first else 1)) * act_bytes
     self._parts, self._programs, self._stash = {}, {}, {}
     self._splits = {}  # per acc (build_split)
     self._stream = {}  # build_stream's, per phase
-    self._stream_acc = None  # the stream backward's StreamAcc (batch_split_mode 'stream')
+    self._stream_acc = None  # the stream backward's StreamAcc (batch_split_mode 'stream', fb_order 'phases')
     self.stash_avals, self.stash_bytes = {}, {}  # per policy (build_stash)
     loss_spec = P(FE)
     self.loss_spec = loss_spec
@@ -5333,7 +5486,7 @@ class ChunkPrograms:
     acc_own = inplace_dw and jnp.dtype(acc_dt) != jnp.dtype(cfg.dtype)
     self.inplace_dw, self._acc_own = inplace_dw, acc_own
     unlift = (lambda g: g[0]) if self._rs["lead"] else (lambda g: g)
-    if scfg.stream_split:
+    if scfg.stream_programs:
       # how the stream backward accumulates (StreamAcc): new_acc, add_acc and add_acc_inplace below, a leaf at a time
       self._stream_acc = StreamAcc(
           new=lambda d: lift(d.dense(acc_dt) if isinstance(d, TableRows) else d).astype(acc_dt),
@@ -5972,6 +6125,7 @@ class ChunkPrograms:
       ctie=False,
       phase=None,
       role=None,
+      bwd=None,
   ):
     """One `Part` of this chunk's work on its stage (cached), for `compose`:
 
@@ -6014,11 +6168,15 @@ class ChunkPrograms:
            head, loss and input gradient, the weight gradients of its other
            leaves (gk, a tuple of them) -- (w, x, tgt[, tok][, gk, lacc],
            seed) -> (dx?, gk, loss, crossing)
-      'S'  a program of a stream of whole microbatches (batch_split_mode 'stream'; `build_stream`): `phase` 'F'
-           (the forward), `role` one of STREAM_ROLES -- init (w, x, refs, seeds) -> (cross, refs); big and small
-           (w, cross, x, refs, seeds) -> (y, cross, refs); epi (w, cross, refs, seeds) -> (y, refs); no other
-           option yet -- or 'B' (the backward), `role` STREAM_SOLO, one microbatch's backward as a run of one:
-           (w, dy, refs[, gacc], seeds) -> (dx?, gacc), acc as 'B''s, table 'storage' as 'B''s (StreamFamily)
+      'S'  a program of a stream of whole microbatches (batch_split_mode 'stream', fb_order 'phases';
+           `build_stream`): `phase` 'F' (the forward), `role` one of STREAM_ROLES -- init (w, x, refs, seeds) ->
+           (cross, refs); big and small (w, cross, x, refs, seeds) -> (y, cross, refs); epi (w, cross, refs, seeds)
+           -> (y, refs) -- or STREAM_SOLO, one microbatch's forward as a run of one (F1): (w, x, refs, seeds) -> (y,
+           refs), self_leaves as 'F''s; or 'B' (the backward), `role` STREAM_SOLO, one microbatch's backward as a
+           run of one (B1): (w, dy, refs[, gacc], seeds) -> (dx?, gacc), acc, rs_self and table 'storage' as 'B''s
+           (StreamFamily); or 'FB', `role` STREAM_PAIR, a paired program: this chunk's F1 beside the B1 of chunk
+           `bwd` (a ChunkPrograms on this mesh; None: this one) in one program of slots (stream_pair), acc as 'B''s:
+           F1's arguments then B1's -> B1's outputs then F1's
       'G'  all-gather `leaves` of chunk `other`   (storage leaves,) -> (compute leaves,)
       'R'  reduce-scatter `leaves` of `other`     (gacc leaves,) -> (grads, sumsq)
            pieces: the time-balanced plan's slices of those leaves (`Piece`s, ds_ep_pipeline --fsdp-pieces time),
@@ -6070,6 +6228,7 @@ class ChunkPrograms:
         bool(ctie),
         phase,
         role,
+        bwd,
     )
     if key not in self._parts:
       self._parts[key] = self._make_part(*key)
@@ -6233,6 +6392,7 @@ class ChunkPrograms:
       ctie=False,
       phase=None,
       role=None,
+      bwd=None,
   ):
     if kind == "S":
       given = [
@@ -6241,8 +6401,6 @@ class ChunkPrograms:
               ("stash", stash),
               ("other", other),
               ("leaves", leaves),
-              ("rs_self", rs_self),
-              ("self_leaves", self_leaves),
               ("pin", pin),
               ("pieces", pieces),
               ("tie", tie),
@@ -6251,10 +6409,15 @@ class ChunkPrograms:
           if v
       ]
       if given:
-        raise ValueError(f"a stream part ('S') takes phase and role, and the backward's acc and table, not {given}")
-      return self._stream_part(phase, role, acc, table)
+        raise ValueError(
+            f"a stream part ('S') takes phase and role, and the backward's acc and table, not {given} (and B1's "
+            "rs_self, F1's self_leaves, a paired program's bwd)"
+        )
+      return self._stream_part(phase, role, acc, table, rs_self, self_leaves, bwd)
     if phase is not None or role is not None:
       raise ValueError(f"phase and role name a stream part's program ('S'), not a {kind!r} part's")
+    if bwd is not None:
+      raise ValueError(f"bwd names a paired program's backward ('S', phase 'FB'), not a {kind!r} part's")
     if table not in (None, "storage"):
       raise ValueError(f"table: 'storage' or None, got {table!r}")
     if table is not None:
@@ -6801,7 +6964,8 @@ class ChunkPrograms:
           self.mesh,
           parts,
           name,
-          keep_barriers=self.scfg.batch_split,
+          # a batch-split chunk's phases and a stream program's slots are optimization barriers
+          keep_barriers=self.scfg.batch_split or any(kind == "S" for kind, _ in desc),
           compiler_options=self._copts if self.lineage else None,
       )
     return self._programs[desc]
@@ -7023,20 +7187,25 @@ class ChunkPrograms:
 
   def build_stream(self, phase="F"):
     """This chunk's StreamFamily of `phase` (cached), as a stream of whole microbatches runs it under batch_split_mode
-    'stream'.  'F', the forward: the segments (stream_fwd_list, their functions stream_fwd_fn), the role programs'
-    slots and what each takes and gives (stream_plan, stream_layout), and the partner state's layout at every kind
-    of cut from ONE eager jax.eval_shape of a reference run of 4 microbatches, here, as build_stash fixes its stash
-    (every later trace of a role's program only checks it hands on the same).  'B', the backward: its segments
-    (stream_bwd_list, stream_bwd_fn) as a run of one (stream_solo), each layer's just in time from the forward's
-    stash (the paired programs are not built yet).  A middle chunk's or chunk 0's (the fused last chunk's stream is
-    not built), with MoE layers and no dense one."""
+    'stream', and the phase-ordered F&B programs under fb_order 'phases'.  'F', the forward: the segments
+    (stream_fwd_list, their functions stream_fwd_fn) and the run of one (stream_solo: F1, the role STREAM_SOLO); under
+    batch_split_mode 'stream' also the role programs' slots and what each takes and gives (stream_plan,
+    stream_layout), and the partner state's layout at every kind of cut from ONE eager jax.eval_shape of a reference
+    run of 4 microbatches, here, as build_stash fixes its stash (every later trace of a role's program only checks it
+    hands on the same).  'B', the backward: its segments (stream_bwd_list, stream_bwd_fn) as a run of one
+    (stream_solo: B1), each layer's just in time from the forward's stash (a paired program is the forward's run of
+    one beside it: `_stream_pair_part`).  A middle chunk's or chunk 0's (the fused last chunk's stream is not
+    built), with MoE layers and no dense one."""
     if phase in self._stream:
       return self._stream[phase]
     ch, mesh, scfg, c = self.ch, self.mesh, self.scfg, self.ch.index
     if phase not in ("F", "B"):
       raise ValueError(f"chunk {c}: stream phase must be 'F' (the forward) or 'B' (the backward), got {phase!r}")
-    if not scfg.stream_split:
-      raise ValueError(f"chunk {c}: stream programs are batch_split_mode 'stream''s (got {scfg.batch_split_mode!r})")
+    if not scfg.stream_programs:
+      raise ValueError(
+          f"chunk {c}: stream programs are batch_split_mode 'stream''s (got {scfg.batch_split_mode!r}) or fb_order "
+          f"'phases''s (got {scfg.fb_order!r})"
+      )
     if not self.n or self.nd:
       raise ValueError(
           f"chunk {c}: a stream zips MoE layers' segments, and this chunk holds {self.n} MoE and {self.nd} dense "
@@ -7070,10 +7239,24 @@ class ChunkPrograms:
       )
       return self._stream[phase]
     lst = stream_fwd_list(ch.kinds, scfg.cp, scfg.cp_attn, ch.first, fns=stream_fwd_fn)
-    plan = stream_plan(lst, 4)
-    roles = stream_layout(lst, plan)
     written = {k for s in lst.segs for k in s.writes}
     ref_keys = tuple(("x", l) for l in range(self.n) if ("x", l) in written) + tuple(("h", l) for l in range(self.n))
+    solo_plan = stream_solo(lst)
+    solo = stream_layout(lst, solo_plan)[STREAM_SOLO]
+    if not scfg.stream_split:  # fb_order 'phases' alone: the run of one, no zipper of microbatches to lay out
+      self._stream[phase] = StreamFamily(
+          phase=phase,
+          lst=lst,
+          plan=solo_plan,
+          roles={STREAM_SOLO: solo},
+          wires={},
+          ref_keys=ref_keys,
+          cross_bytes={STREAM_SOLO: 0},
+          ref_bytes=len(ref_keys) * math.prod(act_local[0]) * act_local[1].itemsize,
+      )
+      return self._stream[phase]
+    plan = stream_plan(lst, 4)
+    roles = stream_layout(lst, plan)
     act = self.act_spec
     rec = []
     sds = lambda shape, dt, spec: jax.ShapeDtypeStruct(shape, dt, sharding=NamedSharding(mesh, spec))  # noqa: E731
@@ -7106,7 +7289,7 @@ class ChunkPrograms:
         phase=phase,
         lst=lst,
         plan=plan,
-        roles=roles,
+        roles={**roles, STREAM_SOLO: solo},
         wires=wires,
         ref_keys=ref_keys,
         cross_bytes={role: (wires[role].nbytes if role in wires else 0) for role in STREAM_ROLES},
@@ -7164,45 +7347,94 @@ class ChunkPrograms:
         compiler_options=self._copts,
     )
 
-  def stream_avals(self, role, phase="F", acc=False):
-    """The abstract arguments of `part('S', phase=phase, role=role, acc=acc)`, in order (StreamFamily.args), with
-    this chunk's shardings: the compute weights, the partner state's flat tuple, the entering input (the forward's x,
-    chunk 0's tokens; the backward's dy), the refs read back (activations; the backward's chunk 0 tokens too), the
-    backward's accumulator (acc_dtype), the seeds."""
+  def stream_avals(self, role, phase="F", acc=False, self_leaves=None, rs_self=None, table=None):
+    """The abstract arguments of `part('S', phase=phase, role=role, acc=acc[, self_leaves][, rs_self][, table])`, in
+    order (StreamFamily.args), with this chunk's shardings: the compute weights (F1's self_leaves: the others), the
+    partner state's flat tuple, the entering input (the forward's x, chunk 0's tokens; the backward's dy), the refs
+    read back (activations; the backward's chunk 0 tokens too), the backward's accumulator (acc_dtype), the seeds --
+    then F1's own storage leaves (self_leaves), or B1's other sumsqs (rs_self); table 'storage': B1's embedding table
+    in its storage layout.  A paired program's: `pair_avals`."""
     fam = self.build_stream(phase)
-    r, mesh = fam.roles[role], self.mesh
+    r, mesh, ch = fam.roles[role], self.mesh, self.ch
     sds = lambda shape, dt, spec: jax.ShapeDtypeStruct(shape, dt, sharding=NamedSharding(mesh, spec))  # noqa: E731
     act = sds(self.act_aval.shape, self.act_aval.dtype, self.act_spec)
     tok = sds(self.tok_aval.shape, jnp.int32, self.tok_spec)
-    out = [self._w_avals()]
+    w = self._w_avals()
+    if table == "storage":  # B1's embedding table as it is stored (never read)
+      spec = chunk_storage_specs(ch)["token_embedder"]["embedding"]
+      shape, dt = chunk_shapes(self.scfg, ch)["token_embedder"]["embedding"], leaf_dtype_tree(self.scfg, ch, "storage")
+      w = dict(w, token_embedder={"embedding": sds(shape, dt["token_embedder"]["embedding"], spec)})
+    own = []
+    if self_leaves is not None:  # F1 gathering its own leaves: the others, then (at the end) those leaves' storage
+      leaves = jax.tree.leaves(w)
+      st = jax.tree.leaves(
+          jax.tree.map(
+              lambda s, sp, d: sds(s, d, sp),
+              chunk_shapes(self.scfg, ch),
+              chunk_storage_specs(ch),
+              leaf_dtype_tree(self.scfg, ch, "storage"),
+              is_leaf=_is_shape,
+          )
+      )
+      w = [leaves[i] for i in range(len(leaves)) if i not in self_leaves]
+      own = [[st[i] for i in self_leaves]]
+    out = [w]
     if r.cross_in:
       out.append(fam.wire_in(role).avals(mesh))
     if r.x_in:
-      out.append(tok if self.ch.first and phase == "F" else act)
+      out.append(tok if ch.first and phase == "F" else act)
     out.append(tuple(tok if k == ("tok",) else act for _, k in r.refs_in))
     if acc:
       out.append(
           jax.tree.map(
-              lambda s, sp: sds(s, self.scfg.acc_dtype, sp), acc_shapes(self.scfg, self.ch), self.gspec, is_leaf=_is_shape
+              lambda s, sp: sds(s, self.scfg.acc_dtype, sp), acc_shapes(self.scfg, ch), self.gspec, is_leaf=_is_shape
           )
       )
     out.append((sds((), jnp.int32, P()),) * len(r.tags))
-    return tuple(out)
+    if rs_self is not None:
+      out.append([sds((), jnp.float32, P())] * rs_self)
+    return tuple(out + own)
 
-  def _stream_part(self, phase, role, acc=False, table=None):
-    """`part('S', phase=, role=[, acc][, table])`: the stream family's program of `role` (StreamFamily's docstring),
-    named sf<role>_c<chunk> -- the backward's sb<role>_c<chunk>, sba<role>_c<chunk> accumulating."""
+  def pair_avals(self, acc=False, bwd=None):
+    """The abstract arguments of `part('S', phase='FB', role=STREAM_PAIR, acc=acc, bwd=bwd)`: this chunk's F1's
+    (stream_avals), then the backward's chunk's (`bwd`, default this one) B1's."""
+    pb = self if bwd is None else bwd
+    return self.stream_avals(STREAM_SOLO, "F") + pb.stream_avals(STREAM_SOLO, "B", acc=acc)
+
+  def _stream_part(self, phase, role, acc=False, table=None, rs_self=None, self_leaves=None, bwd=None):
+    """`part('S', phase=, role=[, acc][, table][, rs_self][, self_leaves][, bwd])`: the stream family's program of
+    `role` (StreamFamily's docstring), named sf<role>_c<chunk> -- the backward's sb<role>_c<chunk>,
+    sba<role>_c<chunk> accumulating; phase 'FB', a paired program (`_stream_pair_part`)."""
     c = self.ch.index
+    if phase == "FB":
+      return self._stream_pair_part(role, acc, table, rs_self, self_leaves, bwd)
+    if bwd is not None:
+      raise ValueError(f"bwd names a paired program's backward ('S', phase 'FB'), not a phase {phase!r} part's")
     if phase == "B":
-      return self._stream_bwd_part(role, acc, table)
+      if self_leaves is not None:
+        raise ValueError("self_leaves gathers a forward's own leaves (F1), not a backward's")
+      return self._stream_bwd_part(role, acc, table, rs_self)
     if phase != "F":
-      raise ValueError(f"chunk {c}: stream phase must be 'F' (the forward) or 'B' (the backward), got {phase!r}")
-    given = [n for n, v in (("acc", acc), ("table", table)) if v]
+      raise ValueError(
+          f"chunk {c}: stream phase must be 'F' (the forward) or 'B' (the backward), or 'FB' (a paired program), "
+          f"got {phase!r}"
+      )
+    given = [n for n, v in (("acc", acc), ("table", table), ("rs_self", rs_self is not None)) if v]
     if given:
-      raise ValueError(f"a forward stream part ('S', phase 'F') takes phase and role only, not {given}")
-    if role not in STREAM_ROLES:
-      raise ValueError(f"stream role must be one of {STREAM_ROLES}, got {role!r}")
+      raise ValueError(
+          f"a forward stream part ('S', phase 'F') takes phase and role only, not {given} (its run of one, "
+          f"{STREAM_SOLO!r}, self_leaves too)"
+      )
+    if role not in STREAM_ROLES + (STREAM_SOLO,):
+      raise ValueError(f"stream role must be one of {STREAM_ROLES + (STREAM_SOLO,)}, got {role!r}")
+    if self_leaves is not None and role != STREAM_SOLO:
+      raise ValueError(f"self_leaves folds a chunk's own gather into its run of one ({STREAM_SOLO!r}), not a {role}")
     fam = self.build_stream()
+    if role not in fam.roles:
+      raise ValueError(
+          f"chunk {c}: the forward's {role} program zips a run of microbatches (batch_split_mode 'stream'); under "
+          f"fb_order 'phases' alone its run of one ({STREAM_SOLO!r}) is built"
+      )
     r = fam.roles[role]
     ns = lambda spec: NamedSharding(self.mesh, spec)  # noqa: E731
     act, scalar = self.act_spec, P()
@@ -7219,9 +7451,36 @@ class ChunkPrograms:
       out_specs.append(wire_out.specs())
     out_specs.append((act,) * len(r.refs_out))
     sh = lambda specs: jax.tree.map(ns, specs, is_leaf=_is_spec)  # noqa: E731
+    body = self._stream_role_body(fam, role)
+    name = f"sf{role}_c{c}"
+    if self_leaves is not None:
+      # F1 with its chunk's own gather folded in (a 'F' part's self_leaves, fwd_self_prefetch): the leaves it gathers
+      # arrive in their storage layout, the program gathers them first and returns them with its outputs
+      lv = lambda t: jax.tree.leaves(t, is_leaf=_is_spec)  # noqa: E731
+      ss, cs, ws = lv(chunk_storage_specs(self.ch)), lv(self.cspec), lv(self.wspec)
+      tdef = jax.tree.structure(self.cspec, is_leaf=_is_spec)
+      idx = tuple(self_leaves)
+      rest = tuple(i for i in range(len(cs)) if i not in idx)
+      cdt = leaf_dtypes(self.scfg, self.ch, "compute")
+      mode, inner = self.scfg.fsdp_collectives, body
+
+      def body(w_rest, *args):
+        *args, stl = args
+        got = [_gather_leaf(a, ss[i], cs[i], cdt[i], mode, self._ag) for a, i in zip(stl, idx)]
+        full = [None] * len(cs)
+        for i, v in zip(rest, w_rest):
+          full[i] = v
+        for i, v in zip(idx, got):
+          full[i] = v
+        return (*inner(jax.tree.unflatten(tdef, full), *args), got)
+
+      in_specs[0] = [ws[i] for i in rest]
+      in_specs.append([ss[i] for i in idx])
+      out_specs.append([ws[i] for i in idx])
+      name += "_agself"
     return Part(
-        f"sf{role}_c{c}",
-        self._stream_role_body(fam, role),
+        name,
+        body,
         tuple(in_specs),
         tuple(out_specs),
         sh(tuple(in_specs)),
@@ -7229,11 +7488,14 @@ class ChunkPrograms:
         donate=(1,) if r.cross_in else (),
     )
 
-  def _stream_bwd_part(self, role, acc, table):
-    """`part('S', phase='B', role=STREAM_SOLO[, acc][, table])`: one microbatch's backward through the chunk as a run
-    of one (StreamFamily's docstring) -- the chunk's first gradient write (bwd's place) or, with acc, an accumulating
-    one (bwda's), its dy donated where its dx can take the buffer (not chunk 0's), the accumulator where it takes
-    one; table 'storage' as a 'B' part's (its embedding table in w in its storage layout, never read)."""
+  def _stream_bwd_part(self, role, acc, table, rs_self=None):
+    """`part('S', phase='B', role=STREAM_SOLO[, acc][, table][, rs_self])`: one microbatch's backward through the
+    chunk as a run of one (StreamFamily's docstring) -- the chunk's first gradient write (bwd's place) or, with acc,
+    an accumulating one (bwda's), its dy donated where its dx can take the buffer (not chunk 0's), the accumulator
+    where it takes one; table 'storage' as a 'B' part's (its embedding table in w in its storage layout, never read);
+    rs_self=n (with acc) as a 'B' part's: the chunk's last gradient write with its own reduce-scatter after it,
+    bwda_reduce_self's (..., gacc, seeds, n other sumsqs) -> (dx?, grads, stage sumsq), named
+    sbasolo_c<chunk>_rsself."""
     c = self.ch.index
     if role != STREAM_SOLO:
       raise ValueError(
@@ -7243,6 +7505,8 @@ class ChunkPrograms:
       if table != "storage":
         raise ValueError(f"table: 'storage' or None, got {table!r}")
       self._check_table("B", None)
+    if rs_self is not None and not acc:
+      raise ValueError("rs_self folds into an accumulating backward (acc=True)")
     fam = self.build_stream("B")
     r = fam.roles[role]
     ns = lambda spec: NamedSharding(self.mesh, spec)  # noqa: E731
@@ -7254,17 +7518,108 @@ class ChunkPrograms:
     in_sh = (ws_sh, ns(self.act_spec), tuple(map(ns, refs))) + gacc_sh + (tuple(map(ns, seeds)),)
     dx = (self.act_spec,) if r.y_out else ()
     dy_don = (1,) if r.y_out else ()
+    body = self._stream_solo_body(fam, acc)
+    if rs_self is None:
+      return Part(
+          f"sb{'a' if acc else ''}{role}_c{c}",
+          body,
+          in_specs,
+          dx + (self.gspec,),
+          in_sh,
+          tuple(map(ns, dx)) + (self._g_sh,),
+          dy_don + ((3,) if acc else ()),
+          backward=True,
+          fwd_like=dy_don,
+      )
+    scfg, ch = self.scfg, self.ch
+    ss, cs = chunk_storage_specs(ch), chunk_compute_specs(ch)
+    sizes = {"fsdp": scfg.fsdp, "expert": scfg.ep}
+
+    def body_rs(*a):
+      *outs, g = body(*a[:-1])
+      grads, sq = scatter_tree(g, ss, cs, scfg.rs_dtype, sizes, scfg.fsdp_collectives, counts=count_mask(ch), **self._rs)
+      return (*outs, grads, sq + sum(a[-1]))
+
     return Part(
-        f"sb{'a' if acc else ''}{role}_c{c}",
-        self._stream_solo_body(fam, acc),
-        in_specs,
-        dx + (self.gspec,),
-        in_sh,
-        tuple(map(ns, dx)) + (self._g_sh,),
-        dy_don + ((3,) if acc else ()),
+        f"sba{role}_c{c}_rsself",
+        body_rs,
+        in_specs + ([P()] * rs_self,),
+        dx + (ss, P()),
+        in_sh + ([ns(P())] * rs_self,),
+        tuple(map(ns, dx)) + (jax.tree.map(ns, ss, is_leaf=_is_spec), ns(P())),
+        dy_don + (3,),
         backward=True,
         fwd_like=dy_don,
     )
+
+  def _stream_pair_part(self, role, acc, table, rs_self, self_leaves, bwd):
+    """`part('S', phase='FB', role=STREAM_PAIR[, acc][, bwd])`: the paired program of fb_order 'phases' -- one
+    microbatch's forward through this chunk (F1, its run of one) beside another's backward through chunk `bwd`'s
+    (B1; None: this chunk's), both chunks on this stage mesh, in ONE program whose slots put the forward's segments
+    beside the backward's (stream_pair), one optimization barrier a slot (run_slots), the backward's weight gradients
+    into its chunk's accumulator as B1 adds them -- the chunk's first write, or with acc an accumulating one.  F1's
+    arguments then B1's: (w_f, x, refs_f, seeds_f, w_b, dy, refs_b[, gacc], seeds_b) -> B1's outputs then F1's: (dx?,
+    gacc, y, refs) -- refs_f () and refs F1's refs_out; dy (where the backward has a dx to take its buffer) and gacc
+    donated, nothing of the forward's.  The forward's collectives run under the scope mb0, the backward's under mb1.
+    Named sfb_c<forward's chunk>_c<backward's> (sfba_ accumulating).  Neither a gather, a reduce-scatter nor a
+    storage-layout table folds into it."""
+    c = self.ch.index
+    if role != STREAM_PAIR:
+      raise ValueError(f"chunk {c}: a paired program ('S', phase 'FB') is role {STREAM_PAIR!r}, not {role!r}")
+    given = [n for n, v in (("table", table), ("rs_self", rs_self), ("self_leaves", self_leaves)) if v is not None]
+    if given:
+      raise ValueError(f"a paired program ('S', phase 'FB') takes acc and bwd, not {given}: no collective folds into it")
+    pb = self if bwd is None else bwd
+    if pb.mesh != self.mesh:
+      raise ValueError(f"a paired program's chunks {c} and {pb.ch.index} are on different meshes")
+    f1, b1 = self._stream_part("F", STREAM_SOLO), pb._stream_bwd_part(STREAM_SOLO, acc, None)
+    fam_f, fam_b = self.build_stream("F"), pb.build_stream("B")
+    slots = stream_pair(fam_f.lst, fam_b.lst)
+    rf, rb = fam_f.roles[STREAM_SOLO], fam_b.roles[STREAM_SOLO]
+    paths, _ = pb._acc_paths()
+    nf = len(f1.in_specs)
+    lists = {"f": fam_f.lst, "b": fam_b.lst}
+
+    def body(*args):
+      w_f, x, _, (seed_f,) = args[:nf]
+      w_b, dy, refs, *rest = args[nf:]
+      box = dict(zip(paths, jax.tree.leaves(rest[0]), strict=True)) if acc else {}
+      (seed_b,) = rest[-1]
+      ws_f = tuple(layer_weights(w_f["layers"], l, self.ch.kinds) for l in range(self.n))
+      ws_b = tuple(layer_weights(w_b["layers"], l, pb.ch.kinds) for l in range(pb.n))
+      states = {"f": {rf.x_in[0]: x}, "b": {rb.x_in[0]: dy}}
+      for (_, k), v in zip(rb.refs_in, refs, strict=True):
+        states["b"][k] = v
+      envs = {
+          "f": StreamEnv(self.scfg, w_f, ws_f, self.ch.layers, seed_f, "mb0"),
+          "b": StreamEnv(pb.scfg, w_b, ws_b, pb.ch.layers, seed_b, "mb1", pb._stream_acc, pb.table_aval),
+      }
+      run_slots(states, slots, lists, envs, acc=box)
+      dx = (states["b"][rb.y_out[0]],) if rb.y_out else ()
+      y, refs_out = states["f"][rf.y_out[0]], tuple(states["f"][k] for _, k in rf.refs_out)
+      return (*dx, pb._acc_tree(box), y, refs_out)
+
+    return Part(
+        f"sfb{'a' if acc else ''}_c{c}_c{pb.ch.index}",
+        body,
+        f1.in_specs + b1.in_specs,
+        b1.out_specs + f1.out_specs,
+        f1.in_sh + b1.in_sh,
+        b1.out_sh + f1.out_sh,
+        tuple(nf + d for d in b1.donate),
+    )
+
+  def stream_refs(self):
+    """How fb_order 'phases' files a microbatch's refs between its F1 and its B1 -> (the key of the chunk input the
+    step keeps -- ('tok',) chunk 0's tokens, else ('x', 0) -- F1's refs_out keys, in its outputs' order, B1's refs_in
+    keys, in its arguments' order): B1 reads back exactly the chunk input and what F1 files (an error otherwise)."""
+    fam_f, fam_b = self.build_stream("F"), self.build_stream("B")
+    entry = ("tok",) if self.ch.first else ("x", 0)
+    f_keys = tuple(k for _, k in fam_f.roles[STREAM_SOLO].refs_out)
+    b_keys = tuple(k for _, k in fam_b.roles[STREAM_SOLO].refs_in)
+    if sorted((entry,) + f_keys) != sorted(b_keys):
+      raise AssertionError(f"chunk {self.ch.index}: B1 reads back {b_keys}, F1 files {f_keys} beside the input {entry}")
+    return entry, f_keys, b_keys
 
   def _acc_paths(self):
     """The accumulator's leaves' paths (tuples of keys), in its flattened order, and its treedef."""
@@ -7346,10 +7701,12 @@ class ChunkPrograms:
   def _stream_role_body(self, fam, role):
     """The per-device body of `role`'s program: the partner state from its flat argument, the entering microbatch's
     input, the refs read back, then its window of slots (run_slots), then the leaving microbatch's output, the
-    partner state handed on (which must be the reference run's) and the refs to file."""
+    partner state handed on (which must be the reference run's) and the refs to file -- in a run of one, its one
+    microbatch's input, output and refs."""
     r, lst, scfg, ch = fam.roles[role], fam.lst, self.scfg, self.ch
     wire_in, wire_out = fam.wire_in(role), fam.wires.get(role)
     act_local = self._act_local()
+    enters, exits = ("one", "one") if role == STREAM_SOLO else ("in", "out")
 
     def body(w, *args):
       args = list(args)
@@ -7359,21 +7716,21 @@ class ChunkPrograms:
       ws = tuple(layer_weights(w["layers"], l, ch.kinds) for l in range(self.n))
       states = {who: {} for who in r.who}
       if cross is not None:
-        states["out"].update(wire_in.unflatten(cross))
+        states[exits].update(wire_in.unflatten(cross))
       if x is not None:
-        states["in"][r.x_in[0]] = x
+        states[enters][r.x_in[0]] = x
       for (who, k), v in zip(r.refs_in, refs, strict=True):
         states[who][k] = v
       envs = {who: StreamEnv(scfg, w, ws, ch.layers, seed, tag) for (who, tag), seed in zip(r.tags, seeds, strict=True)}
       run_slots(states, r.window, lst, envs)
       outs = []
       if r.y_out:
-        outs.append(states["out"][r.y_out[0]])
+        outs.append(states[exits][r.y_out[0]])
       if r.cross_out:
-        got = StreamWire.of(states["in"], r.cross_out, act_local)
+        got = StreamWire.of(states[enters], r.cross_out, act_local)
         if got != wire_out:
           raise ValueError(f"chunk {ch.index}: the {role} program hands on {got}, not the reference run's {wire_out}")
-        outs.append(wire_out.flatten(states["in"]))
+        outs.append(wire_out.flatten(states[enters]))
       outs.append(tuple(states[who][k] for who, k in r.refs_out))
       return tuple(outs)
 

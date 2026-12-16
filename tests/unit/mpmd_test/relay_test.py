@@ -1842,6 +1842,19 @@ class PipelineTest(unittest.TestCase):
     self._compare(args, procs=2, devs=1)
 
   @pytest.mark.scheduled_only
+  def test_relay_dualpipev_pairs(self):
+    """DualPipeV's F&B pairs over the relay, V placement: a remote pair issues its F's copy, then its B's
+    (`_do_remote`), each a receive of its own."""
+    args = (
+        mh.TINY
+        + (
+            "--stages 2 --vv 2 --fsdp 1 --ep 1 --gbs 8 --mb 4 --layers 4 --placement v --schedule dualpipev "
+            "--pair-stages all --transport relay"
+        ).split()
+    )
+    self._compare(args, procs=2, devs=1)
+
+  @pytest.mark.scheduled_only
   def test_relay_no_overlap(self):
     """--no-overlap: a step's weights gathered up front, its gradients
     reduced after the loop and its update apart from them -- the other path

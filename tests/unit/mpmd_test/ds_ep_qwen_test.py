@@ -31,8 +31,11 @@ MoE with a sigmoid-gated shared expert).  What `ds_ep_test` holds for DeepSeek-V
     (the port), in fp32 on XLA's ops -- `ragged_dot` experts, the argsort dispatch -- at rounding-level bounds;
     the repeat scope bit for bit against the step scope;
   * batch split (QwenBatchSplit): the GDN or attention mixer in the phase where DeepSeek's attention runs, against
-    the unsplit monolith (top-k) and the halved one (random routing), under breadth and interleaved 1F1B's F&B
-    pairs;
+    the unsplit monolith (top-k) and the halved one (random routing), under breadth, interleaved 1F1B's F&B pairs
+    and DualPipeV's;
+  * DualPipeV and interleaved 1F1B's F&B pairs under context parallelism (QwenContextParallelPairs): cp 2 and 4,
+    either --cp-attn scheme, unsplit and batch split, against the whole sequences at cp 1 -- and, under random
+    routing, against breadth at the same cp;
   * a chunk's backward cut into the zero-bubble schedules' I and W against the backward it is cut from, bit for bit
     (QwenSplitBackward, ds_ep_test.check_split), and zbh1 / zbh2 against 1F1B, bit for bit (QwenZeroBubble,
     ds_ep_test.check_zero_bubble);
@@ -884,26 +887,26 @@ class QwenRefusals(unittest.TestCase):
 
   def test_context_parallel_schedules(self):
     """At cp > 1 a Qwen3.5-family pipeline runs its plain forward and backward programs under any order of them --
-    breadth, 1f1b, the interleaved order -- and refuses, by message and before anything is built, the schedules that
-    build other programs: a split backward (zbh1, zbh2, a custom order's I and W ops), F&B pairs (the interleaved
-    order's pairs, a custom order's fuse), the stash scheduler's remat search, saved residuals -- batch-split or not;
-    the interleaved order's empty list of paired stages pairs none, as no list.  (DeepSeek-V3's MLA runs F&B pairs and
-    the stash schedule under cp: cp_test.CPPipeline.)"""
+    breadth, 1f1b, the interleaved order, DualPipeV's -- and their F&B pairs (DualPipeV's, the interleaved order's, a
+    custom order's fuse: each pair the two programs' parts composed, which QwenContextParallelPairs holds against the
+    whole sequences), and refuses, by message and before anything is built, the schedules that build other programs:
+    a split backward (zbh1, zbh2, a custom order's I and W ops), the stash scheduler's remat search, saved residuals
+    -- batch-split or not; the interleaved order's empty list of paired stages pairs none, as no list.  (DeepSeek-V3's
+    MLA runs F&B pairs and the stash schedule under cp: cp_test.CPPipeline.)"""
     unsplit = qtiny(layers=4, fsdp=1, ep=2)  # cp 2: 4 rows a microbatch, 2 a device (a row a half)
     head = (
-        "^cp=2 on a Qwen3.5-family model: its context-parallel layers run in the plain forward and backward programs, "
-        "under any order of them, not in "
+        "^cp=2 on a Qwen3.5-family model: its context-parallel layers run in the plain forward and backward programs "
+        "and their F&B pairs, under any order of them, not in "
     )
     custom = [(0, "F", 0), (1, "F", 0), (1, "B", 0), (0, "B", 0)]
     cases = (
         (dict(schedule="zbh1", chunks_per_stage=1), "a split backward \\(I / W ops: zbh1, zbh2 or a custom order's\\)$"),
         (dict(schedule="zbh2", chunks_per_stage=1), "a split backward"),
         (dict(schedule=custom[:2] + [(1, "I", 0), (1, "W", 0), (0, "B", 0)], chunks_per_stage=1), "a split backward"),
-        (dict(schedule="interleaved", pair_stages="all"), "F&B pairs \\(a forward and a backward in one program\\)$"),
-        (dict(schedule=custom, fuse={1}, chunks_per_stage=1), "F&B pairs"),
         (dict(schedule="stash"), "schedule 'stash' \\(its search of remat orders\\)$"),
         (dict(save_residuals=True), "save_residuals \\(the forward keeps its VJP's residuals\\)$"),
     )
+    dual = dict(schedule="dualpipev", placement="v")
     for scfg in (unsplit, dataclasses.replace(unsplit, batch_split=True)):
       for kw, msg in cases:
         kw = dict(kw)
@@ -912,10 +915,22 @@ class QwenRefusals(unittest.TestCase):
         with self.subTest(batch_split=scfg.batch_split, save_residuals=save, **sub):
           with self.assertRaisesRegex(ValueError, head + msg):
             pipe(dataclasses.replace(scfg, save_residuals=save), cp=2, **kw)
-      for schedule in ("breadth", "1f1b", "interleaved"):
-        with self.subTest(batch_split=scfg.batch_split, schedule=schedule):
-          p = pipe(scfg, cp=2, schedule=schedule)
-          self.assertEqual((p.cp, p.scfg.batch_split), (2, scfg.batch_split))
+      for kw, n_pairs in (
+          (dict(schedule="breadth"), 0),
+          (dict(schedule="1f1b"), 0),
+          (dict(schedule="interleaved"), 0),
+          (dict(schedule="interleaved", pair_stages="all"), 6),
+          (dual, 5),
+          (dict(dual, pair_stages=(1,)), 3),
+          (dict(dual, pair_stages=()), 0),
+      ):
+        with self.subTest(batch_split=scfg.batch_split, **{k: str(v) for k, v in kw.items()}):
+          p = pipe(scfg, cp=2, **kw)
+          self.assertEqual((p.cp, p.scfg.batch_split, len(p.fuse)), (2, scfg.batch_split, n_pairs))
+      d = pipe(scfg, cp=2, **dual)
+      with self.subTest(batch_split=scfg.batch_split, custom="dualpipev's order and pairs"):
+        q = pipe(scfg, cp=2, schedule=d.order, fuse=d.fuse, placement="v")
+        self.assertEqual((q.cp, q.order, q.fuse), (2, d.order, d.fuse))
       for no_pairs in ((), []):  # the interleaved order with an empty list of paired stages: no pairs, as with none
         with self.subTest(batch_split=scfg.batch_split, pair_stages=no_pairs):
           p = pipe(scfg, cp=2, schedule="interleaved", pair_stages=no_pairs)
@@ -927,7 +942,8 @@ class QwenRefusals(unittest.TestCase):
     into the context-parallel Gated DeltaNet, the cuDNN kernel).  The Qwen3.5 family's: num_kv_heads not a multiple of
     cp (either --cp-attn), rows of seq / cp tokens no whole number of Gated DeltaNet chunks, the Triton scan, packed
     documents, the cuDNN kernel, an odd number of rows a device under --batch-split, and the schedules nothing holds
-    against its context-parallel layers -- a split backward, F&B pairs, the stash scheduler, saved residuals.
+    against its context-parallel layers -- a split backward, the stash scheduler, saved residuals (F&B pairs run:
+    --schedule dualpipev and interleaved's --pair-stages build).
     DeepSeek-V3's: --cp-attn, --cp-collectives xla, --batch-split (native or Lineage's
     layers), MTP and the sequence-wise aux loss.  And what context parallelism takes: --gdn-conv shift, and either
     fold form, --gdn-cp-fold tree (the default) or scan.  Nothing compiles here."""
@@ -940,8 +956,8 @@ class QwenRefusals(unittest.TestCase):
     gdn = "^context parallelism \\(cp=2\\) and the Gated DeltaNet: "
     attn = "^context parallelism \\(cp=4\\) and the gated attention: num_kv_heads=2 is not a multiple of cp=4"
     sched = (
-        "^cp=2 on a Qwen3.5-family model: its context-parallel layers run in the plain forward and backward programs, "
-        "under any order of them, not in "
+        "^cp=2 on a Qwen3.5-family model: its context-parallel layers run in the plain forward and backward programs "
+        "and their F&B pairs, under any order of them, not in "
     )
     for args, error, msg in (
         (ring4 + ["--cp", "4"], ValueError, attn),
@@ -955,11 +971,6 @@ class QwenRefusals(unittest.TestCase):
         (qwen + ["--batch-split", "--gbs", "2", "--mb", "2"], ValueError, "is 1 a device, want an even number"),
         (qwen + ["--schedule", "zbh1"], ValueError, sched + "a split backward"),
         (qwen + ["--schedule", "zbh2"], ValueError, sched + "a split backward"),
-        (
-            qwen + ["--schedule", "interleaved", "--vv", "2", "--layer-split", "1,1,1,1", "--pair-stages", "all"],
-            ValueError,
-            sched + "F&B pairs",
-        ),
         (qwen + ["--schedule", "stash"], ValueError, sched + "schedule 'stash'"),
         (qwen + ["--save-residuals", "on"], ValueError, sched + "save_residuals"),
         (ds + ["--cp-attn", "ulysses"], ValueError, "^cp_attn 'ulysses': how a Qwen3.5-family model's gated attention"),
@@ -1007,6 +1018,11 @@ class QwenRefusals(unittest.TestCase):
     rows = jax.ShapeDtypeStruct((4, 128, m.emb_dim), jnp.float32), jax.ShapeDtypeStruct((4, 128), jnp.int32)
     with self.assertRaisesRegex(ValueError, gdn + "packed documents \\(segment ids\\)"):
       jax.make_jaxpr(pre)(w, *rows)
+    v2 = ["--vv", "2", "--layer-split", "1,1,1,1", "--mb", "4", "--gbs", "8"]  # M = 4, two rows a device at cp 2
+    for more, n_pairs in ((["--schedule", "interleaved", "--pair-stages", "all"], 6), (["--schedule", "dualpipev"], 5)):
+      with self.subTest(pairs=" ".join(more)):  # F&B pairs at cp 2
+        p = dsp.build(ap.parse_args(qwen + v2 + more))
+        self.assertEqual((p.cp, len(p.fuse)), (2, n_pairs))
     p = dsp.build(ap.parse_args(qwen + ["--gdn-conv", "shift"]))  # what it takes
     self.assertEqual((p.cp, p.scfg.model.gdn_conv_impl, p.scfg.model.gdn_cp_fold), (2, "shift", "tree"))
     p = dsp.build(ap.parse_args(qwen + ["--gdn-cp-fold", "scan"]))
@@ -1024,6 +1040,7 @@ class QwenRefusals(unittest.TestCase):
         dict(stash="lite"),
         dict(schedule="stash", stash="lite"),
         dict(schedule="interleaved", stash="attn"),
+        dict(schedule="dualpipev", placement="v", stash="attn"),
     ):
       with self.subTest(**kw), self.assertRaisesRegex(ValueError, "stash modes are not implemented for the Qwen3.5"):
         pipe(scfg, **kw)
@@ -1090,7 +1107,8 @@ class QwenRefusals(unittest.TestCase):
     """batch_split_mode 'stream' (--batch-split-mode stream): what its programs do not run is refused by the
     StageConfig, all at once; a chunk's fixed programs are the unsplit ones under it (no halves, so no even number of
     rows); the pipeline refuses, by message, what a stream cannot run with -- an odd number of microbatches, an
-    order whose runs are not of an even length (sched.stream_runs), F&B pairs, a split backward, offloaded residuals,
+    order whose runs are not of an even length (sched.stream_runs: 1F1B's, interleaved 1F1B's, DualPipeV's unpaired),
+    F&B pairs (DualPipeV's or interleaved 1F1B's), a split backward, offloaded residuals,
     prefetch pins, an FSDP tie, and as before stash modes and the combine tie -- and then the mode itself, which its
     step loop does not drive yet; and the CLI refuses 'auto'.  Nothing compiles."""
     base = qtiny()
@@ -1137,8 +1155,13 @@ class QwenRefusals(unittest.TestCase):
         (dict(fsdp_tie="gap", fsdp_scope="repeat"), "cannot run with: fsdp_tie 'gap'"),
         (dict(offload_residuals=True), "cannot run with: offload_residuals"),
         (dict(schedule="interleaved", pair_stages="all"), "cannot run with: F&B pairs"),
+        (dict(schedule="dualpipev", placement="v"), "cannot run with: F&B pairs"),
         (dict(schedule="1f1b"), "stage 1 runs chunk 1's forwards of microbatch 2 .* as a run of 1: a stream pairs"),
         (dict(schedule="interleaved"), "as a run of 1: a stream pairs"),
+        (
+            dict(schedule="dualpipev", placement="v", pair_stages=()),
+            "stage 0 runs chunk 0's forwards of microbatches 0-2 .* as a run of 3: a stream pairs",
+        ),
         (dict(stash="lite"), "stash modes are not implemented for the Qwen3.5 family"),
         (dict(fsdp_combine_tie="all", fsdp_scope="repeat"), "fsdp_combine_tie 'all' cannot tie with: batch split"),
         (dict(offload_residuals=True, n_micro=3, global_batch=12), "odd number of microbatches .*; offload_residuals"),
@@ -2144,6 +2167,17 @@ class QwenPipelineXlaKernels(unittest.TestCase):
     self.assertEqual((p.placement, p.schedule_name, p.fsdp_scope, p.place), ("v", "breadth", "repeat", [0, 1, 1, 0]))
 
   @pytest.mark.scheduled_only
+  def test_dualpipev(self):
+    """DualPipeV, its pairs on every stage (A3&B0: the fused last chunk's program, the attention layer and the head,
+    beside chunk 0's Gated DeltaNet backward; F1&B2 and F2&B1), weights a step, random routing: against the monolith,
+    with the fusion plan and without (one model, batch and monolith: `against_monolith`'s memo)."""
+    memo = {}
+    for overlap in (True, False):
+      with self.subTest(overlap=overlap):
+        p = self.check(overlap=overlap, mb=4, memo=memo, schedule="dualpipev", placement="v")
+        self.assertEqual((p.place, p.fsdp_scope, len(p.fuse)), ([0, 1, 1, 0], "step", 5))
+
+  @pytest.mark.scheduled_only
   def test_one_microbatch(self):
     """--mb 1: the update gathers chunk 2 too (no op of an earlier visit to gather it in), which its visit then
     releases -- against the monolith.  scheduled_only (35 s on CPU CI, the pipeline's programs and the monolith's):
@@ -2298,8 +2332,11 @@ class QwenBatchSplit(unittest.TestCase):
 
   def check(self, overlap=True, unsplit_reference=False, layers=4, vv=2, mb=2, memo=None, **kw):
     pkw = {k: kw.pop(k) for k in ("schedule", "placement", "layer_split", "pair_stages") if k in kw}
-    scfg = qtiny_xla(layers=layers, batch_split=True, **testing.stage_axes(), **kw)
-    # 8 rows a microbatch: over fsdp 2 x ep 2 2 rows a device, a row a half; over fsdp 1 x ep 2 4, two a half
+    axes = {**testing.stage_axes(), **{k: kw.pop(k) for k in ("fsdp", "ep") if k in kw}}
+    if max(axes.values()) > 2:  # the collective-permute FSDP collectives take fsdp, ep in (1, 2)
+      kw.setdefault("fsdp_collectives", "xla")
+    scfg = qtiny_xla(layers=layers, batch_split=True, **axes, **kw)
+    # 8 rows a microbatch: over fsdp 2 x ep 2 (or 1 x 4) 2 rows a device, a row a half; over fsdp 1 x ep 2 4, two a half
     p = dsp.Pipeline(
         scfg, n_stages=2, chunks_per_stage=vv, n_micro=mb, global_batch=8 * mb, seq=256, overlap=overlap, **pkw
     )
@@ -2341,6 +2378,24 @@ class QwenBatchSplit(unittest.TestCase):
     p = self.check(mb=4, schedule="interleaved", pair_stages="all")
     self.assertTrue(p.fuse)
     self.assertTrue(p.schedule_name.startswith("interleaved"))
+
+  @pytest.mark.scheduled_only
+  def test_dualpipev(self):
+    """DeepSeek's DualPipeV on V placement (its F&B pairs, each one program of two batch-split chunks' parts -- A3&B0
+    the fused last chunk's beside chunk 0's backward) and the split step, random routing: the same numbers as the
+    monolith's."""
+    p = self.check(mb=4, schedule="dualpipev", placement="v")
+    self.assertIn((3, 0), {(p.order[j][0], p.order[j + 1][0]) for j in p.fuse})
+    self.assertTrue(p.schedule_name.startswith("dualpipev"))
+
+  @testing.needs_devices(8, "two stages of fsdp 1 x ep 4")
+  @pytest.mark.scheduled_only
+  def test_dualpipev_unsplit_reference(self):
+    """DualPipeV under top-k routing on fsdp 1 x ep 4 stages, one-layer chunks (three Gated DeltaNet, then the
+    attention one, the head's), its pairs on every stage: the split step is the unsplit monolith's to rounding."""
+    p = self.check(mb=4, schedule="dualpipev", placement="v", random_routing=False, unsplit_reference=True, fsdp=1, ep=4)
+    self.assertEqual([ch.kinds for ch in p.chunks], [("gdn",), ("gdn",), ("gdn",), ("attn",)])
+    self.assertEqual(len(p.fuse), 5)
 
   def test_phases(self):
     """A split forward closes four phases a layer with an optimization barrier each, for either mixer, and names
@@ -3253,6 +3308,223 @@ class QwenContextParallelBatchSplit(unittest.TestCase):
         self.assertEqual(compute, {"mb1" if r % 2 == 0 else "mb0"}, (kinds, r, "whose compute"))
         self.assertTrue(all(len(h) == 1 for h in reg["compute"]), (kinds, r, "compute of both halves"))
     self.assertEqual(named, {(s, t) for s in want for t in ("mb0", "mb1")}, kinds)
+
+
+# ------------------------------------------------------------ F&B pairs under context parallelism
+DUALPIPEV = dict(schedule="dualpipev", placement="v")
+INTERLEAVED_PAIRS = dict(schedule="interleaved", pair_stages="all")
+
+
+def schedule_invariance(t, cp, cp_attn, plan, fsdp=1, ep=4, gbs=16, batch_split=False, layer_split=(2, 2, 2, 2)):
+  """Random routing under --cp, which the whole sequences at cp 1 cannot follow (it draws over the EP group's tokens,
+  which context parallelism lays out otherwise): the pipeline under `plan` against the same pipeline under breadth
+  (weights a step) on the same placement, rows, weights (init_by_chunk) and batch -- the same programs, but for the
+  pairs' composition, the routing keys a microbatch's alone -- the loss and every gradient leaf bit for bit
+  (fp32 on XLA's ops, the shapes `check_against_whole_sequences` runs) -> the pipeline under `plan`."""
+  scfg = qcp_xla(
+      layers=sum(layer_split),
+      fsdp=fsdp,
+      ep=ep,
+      random_routing=True,
+      fsdp_collectives="xla" if max(fsdp, ep) > 2 else "ppermute",
+      cp_attn=cp_attn,
+      batch_split=batch_split,
+  )
+  placement = plan.get("placement", "circular")
+  mk = lambda **kw: dsp.Pipeline(
+      scfg,
+      n_stages=len(layer_split) // 2,
+      chunks_per_stage=2,
+      n_micro=gbs * cp // (fsdp * ep * 2),
+      global_batch=gbs,
+      seq=CP_SEQ,
+      layer_split=layer_split,
+      cp=cp,
+      init_by_chunk=True,
+      **kw,
+  )
+  rng = np.random.default_rng(0)
+  toks = rng.integers(0, scfg.model.vocab_size, size=(gbs, CP_SEQ), dtype=np.int32)
+  tgts = np.roll(toks, -1, axis=1)
+  runs = []
+  for p in (mk(schedule="breadth", placement=placement, fsdp_scope="step"), mk(**plan)):
+    params, _, wc0 = p.init(jax.random.key(1))
+    grads, _, lacc = p.loss_and_grads_overlap(params, wc0, p.put_batch(toks, tgts))
+    runs.append((float(jnp.sum(lacc)), [jax.tree.map(np.asarray, tree) for tree in p.chunk_trees(list(grads))], p))
+  (loss_b, g_b, _), (loss, g, p) = runs
+  print(
+      f"cp={cp} {cp_attn}{' batch split' if batch_split else ''} random routing (M={p.M}, {p.schedule_name}): loss "
+      f"{loss!r} vs breadth's {loss_b!r}"
+  )
+  t.assertTrue(p.fuse)
+  t.assertEqual(loss, loss_b)
+  assert_same_trees(t, g, g_b, f"cp={cp} {cp_attn} {p.schedule_name} against breadth")
+  gc.collect()
+  return p
+
+
+def cp_monolith_check(t, cp, cp_attn, plan, fsdp=1, ep=4, gbs=16, batch_split=False):
+  """The pipeline under --cp (`check_against_whole_sequences`' shapes) and `plan`, random routing, against
+  `reference`, the monolith running the same context-parallel layers in one shard_map on one stage mesh, at
+  `against_monolith`'s bounds -> the pipeline.  A check of the pipeline's machinery at cp > 1 -- its pairs, order,
+  boundary copies and plan -- under random routing, which the whole sequences at cp 1 cannot follow: a fault in the
+  CP layers themselves is on both sides (the whole-sequence checks hold those)."""
+  scfg = qcp_xla(
+      layers=8,
+      fsdp=fsdp,
+      ep=ep,
+      random_routing=True,
+      fsdp_collectives="xla" if max(fsdp, ep) > 2 else "ppermute",
+      cp_attn=cp_attn,
+      batch_split=batch_split,
+  )
+  p = dsp.Pipeline(
+      scfg,
+      n_stages=2,
+      chunks_per_stage=2,
+      n_micro=gbs * cp // (fsdp * ep * 2),
+      global_batch=gbs,
+      seq=CP_SEQ,
+      layer_split=(2, 2, 2, 2),
+      cp=cp,
+      **plan,
+  )
+  t.assertEqual((p.cp, p.rows // (fsdp * ep), p.scfg.batch_split), (cp, 2, batch_split))
+  against_monolith(t, p, True)
+  gc.collect()
+  return p
+
+
+@testing.needs_devices(8, "two stages of fsdp 1 x ep 4 (cp 4 on an expert axis of 4) or fsdp 2 x ep 2")
+class QwenContextParallelPairs(unittest.TestCase):
+  """F&B pairs of Qwen3.5-family chunks under --cp -- DualPipeV on V placement (its steady state paired on every
+  stage: A3&B0, the fused last chunk's program beside chunk 0's backward, on stage 0; F1&B2 and F2&B1 on stage 1) and
+  interleaved 1F1B's steady-state pairs -- each pair one program of the two chunks' context-parallel parts
+  (ds_ep.compose): the Gated DeltaNet's halo and state chain, the gated attention's Ulysses head exchange or kv
+  gather, and under --batch-split each part's zipper of both halves' segments.  Two stages, V = 2, 8 layers cut
+  (2, 2, 2, 2) (chunks of [GDN, GDN] and [GDN, attention]), R = 2 rows a device, top-k routing, fp32 on XLA's ops,
+  against the UNSPLIT pipeline at cp 1 on the whole sequences (`check_against_whole_sequences`: the loss within 1e-5,
+  every gradient leaf within 1e-4 max-rel, A_log and dt_bias too) -- gbs 16 sequences, so M = 4 at cp 2 and 8 at cp
+  4 (DualPipeV wants M >= 2S); and under random routing against breadth at the same cp, bit for bit
+  (`schedule_invariance`), and against the monolith running the same CP layers (`cp_monolith_check`).  On fsdp 1 x
+  ep 4 (two CP groups a ring at cp 2, the ring at cp 4) and 2 x 2 (a CP group an 'fsdp' row)."""
+
+  def check(self, cp, cp_attn, plan=DUALPIPEV, fsdp=1, ep=4, batch_split=False, pairs=None):
+    p = check_against_whole_sequences(self, cp, fsdp, ep, cp_attn, gbs=16, batch_split=batch_split, **plan)
+    self.assertEqual(p.M, 16 * cp // (fsdp * ep * 2))
+    if pairs is not None:
+      self.assertEqual(len(p.fuse), pairs)
+    if plan.get("schedule") == "dualpipev":
+      self.assertEqual((p.place, p.fsdp_scope), ([0, 1, 1, 0], "step"))
+      self.assertIn((3, 0), {(p.order[j][0], p.order[j + 1][0]) for j in p.fuse})
+    return p
+
+  @pytest.mark.scheduled_only
+  def test_cp2_ulysses(self):
+    """cp 2 on fsdp 1 x ep 4 (two CP groups a ring), M = 4: DualPipeV's 5 pairs."""
+    self.check(2, "ulysses", pairs=5)
+
+  @testing.slow
+  def test_cp2_kv_gather(self):
+    self.check(2, "kv_gather", pairs=5)
+
+  @testing.slow
+  def test_cp4_ulysses(self):
+    """cp 4 on fsdp 1 x ep 4, a CP group the ring, M = 8: DualPipeV's 17 pairs."""
+    self.check(4, "ulysses", pairs=17)
+
+  @pytest.mark.scheduled_only
+  def test_cp4_kv_gather(self):
+    self.check(4, "kv_gather", pairs=17)
+
+  @testing.slow
+  def test_cp2_ulysses_a_cp_group_an_fsdp_row(self):
+    """cp 2 on fsdp 2 x ep 2: a CP group an 'fsdp' row."""
+    self.check(2, "ulysses", fsdp=2, ep=2, pairs=5)
+
+  @testing.slow
+  def test_cp2_ulysses_pairs_on_stage_1(self):
+    """--pair-stages 1: stage 1's pairs only (F1&B2, F2&B1); stage 0 runs A3 and B0 apart."""
+    p = check_against_whole_sequences(self, 2, 1, 4, "ulysses", gbs=16, **DUALPIPEV, pair_stages=(1,))
+    self.assertEqual((len(p.fuse), {p.place[p.order[j][0]] for j in p.fuse}), (3, {1}))
+
+  @testing.slow
+  def test_cp2_ulysses_batch_split(self):
+    self.check(2, "ulysses", batch_split=True, pairs=5)
+
+  @pytest.mark.scheduled_only
+  def test_cp2_kv_gather_batch_split(self):
+    """Batch split at cp 2 under kv_gather: each pair's parts the two chunks' zippers, every CP exchange inside its
+    half."""
+    self.check(2, "kv_gather", batch_split=True, pairs=5)
+
+  @pytest.mark.scheduled_only
+  def test_cp4_ulysses_batch_split(self):
+    self.check(4, "ulysses", batch_split=True, pairs=17)
+
+  @testing.slow
+  def test_cp4_kv_gather_batch_split(self):
+    self.check(4, "kv_gather", batch_split=True, pairs=17)
+
+  @pytest.mark.scheduled_only
+  def test_cp2_ulysses_a_cp_group_an_fsdp_row_batch_split(self):
+    """Batch split at cp 2 on fsdp 2 x ep 2 (a CP group an 'fsdp' row)."""
+    self.check(2, "ulysses", fsdp=2, ep=2, batch_split=True, pairs=5)
+
+  @pytest.mark.scheduled_only
+  def test_interleaved_pairs_cp2_ulysses(self):
+    """Interleaved 1F1B's steady-state pairs at cp 2 (fsdp 1 x ep 4, M = 4)."""
+    p = self.check(2, "ulysses", plan=INTERLEAVED_PAIRS)
+    self.assertTrue(p.fuse)
+
+  @testing.slow
+  def test_interleaved_pairs_cp4_kv_gather(self):
+    p = self.check(4, "kv_gather", plan=INTERLEAVED_PAIRS)
+    self.assertTrue(p.fuse)
+
+  @pytest.mark.scheduled_only
+  def test_interleaved_pairs_cp4_ulysses_batch_split(self):
+    p = self.check(4, "ulysses", plan=INTERLEAVED_PAIRS, batch_split=True)
+    self.assertTrue(p.fuse)
+
+  @testing.slow
+  def test_interleaved_pairs_cp2_kv_gather_batch_split_a_cp_group_an_fsdp_row(self):
+    p = self.check(2, "kv_gather", plan=INTERLEAVED_PAIRS, fsdp=2, ep=2, batch_split=True)
+    self.assertTrue(p.fuse)
+
+  @pytest.mark.scheduled_only
+  def test_random_routing_cp2_ulysses(self):
+    """Random routing at cp 2 (ulysses): DualPipeV's pairs against breadth, bit for bit."""
+    schedule_invariance(self, 2, "ulysses", DUALPIPEV)
+
+  @testing.slow
+  def test_random_routing_cp4_kv_gather(self):
+    schedule_invariance(self, 4, "kv_gather", DUALPIPEV)
+
+  @pytest.mark.scheduled_only
+  def test_random_routing_cp2_kv_gather_batch_split(self):
+    schedule_invariance(self, 2, "kv_gather", DUALPIPEV, batch_split=True)
+
+  @testing.slow
+  def test_random_routing_cp4_ulysses_batch_split(self):
+    schedule_invariance(self, 4, "ulysses", DUALPIPEV, batch_split=True)
+
+  @testing.slow
+  def test_random_routing_interleaved_pairs_cp2_ulysses_batch_split(self):
+    schedule_invariance(self, 2, "ulysses", INTERLEAVED_PAIRS, batch_split=True)
+
+  @pytest.mark.scheduled_only
+  def test_random_routing_cp2_ulysses_against_the_monolith(self):
+    """Random routing at cp 2 (ulysses), DualPipeV's pairs on every stage, against the monolith."""
+    p = cp_monolith_check(self, 2, "ulysses", DUALPIPEV)
+    self.assertEqual(len(p.fuse), 5)
+
+  @testing.slow
+  def test_random_routing_cp4_kv_gather_batch_split_against_the_monolith(self):
+    """Random routing at cp 4 (kv_gather) under batch split, DualPipeV's 17 pairs, against the monolith (whose
+    one program of every layer and microbatch takes XLA:CPU several minutes to compile)."""
+    p = cp_monolith_check(self, 4, "kv_gather", DUALPIPEV, batch_split=True)
+    self.assertEqual(len(p.fuse), 17)
 
 
 # ------------------------------------------------------------ the stream batch split (batch_split_mode 'stream')
@@ -4361,6 +4633,842 @@ class QwenStreamBackward(unittest.TestCase):
     with mock.patch.object(ds_ep, "stream_bwd_list", no_embedding_grad):
       with self.assertRaisesRegex(ValueError, "wrote no gradient for \\[\\('token_embedder', 'embedding'\\)\\]"):
         ps.program((ds_ep.pdesc("S", phase="B", role=ds_ep.STREAM_SOLO),)).trace(*ps.stream_avals(ds_ep.STREAM_SOLO, "B"))
+
+
+# ------------------------------------------------------------ phase-ordered F&B programs (--fb-order phases)
+def pair_names(lst_f, lst_b, slots):
+  """A paired program's slots (ds_ep.stream_pair) written out: [(head, segments, tail)], each entry
+  '<segment><layer>(<f | b>)'."""
+  lists = {"f": lst_f, "b": lst_b}
+
+  def fmt(ents):
+    out = []
+    for w, i in ents:
+      sg = lists[w].segs[i]
+      out.append(f"{sg.name}{'' if sg.layer is None else sg.layer}({w})")
+    return out
+
+  return [(fmt(sl.head), fmt(sl.segs), fmt(sl.tail)) for sl in slots]
+
+
+class StreamPairPlan(unittest.TestCase):
+  """The slots of a paired program (fb_order 'phases'; ds_ep.stream_pair): a microbatch's forward through one chunk
+  (its stream list) beside another's backward through a chunk of the same stage, at offset 0, layer by layer, so each
+  slot holds one microbatch's collective beside the other's compute -- per layer pair at cp 1 the router's recompute
+  (rr), then A || DrCT, D || ErET, E || DT, C || ArAT, the residual add after; at cp > 1 the mixer's extra segments
+  alone, first; a chunk's extra layers alone, after.  Nothing traced."""
+
+  def test_slot_tables(self):
+    """The tables written out: a [GDN, attention] forward beside a [GDN, GDN] backward at cp 1 (8 slots, two layer
+    pairs, the first add at the head of the second pair beside its rr, the backward's glue first); chunk 0's forward
+    (its embedding in the first head, after the backward's rr) with a layer more than the backward (its second layer
+    alone); and a backward with a layer more than the forward (its last-run layer alone, after the forward's exit)."""
+    lf, lb = ds_ep.stream_fwd_list(("gdn", "attn")), ds_ep.stream_bwd_list(("gdn", "gdn"))
+    self.assertEqual(
+        pair_names(lf, lb, ds_ep.stream_pair(lf, lb)),
+        [
+            (["rr1(b)"], ["A0(f)", "DrCT1(b)"], []),
+            ([], ["D0(f)", "ErET1(b)"], []),
+            ([], ["E0(f)", "DT1(b)"], []),
+            ([], ["C0(f)", "ArAT1(b)"], []),
+            (["rr0(b)", "add0(f)"], ["A1(f)", "DrCT0(b)"], []),
+            ([], ["D1(f)", "ErET0(b)"], []),
+            ([], ["E1(f)", "DT0(b)"], []),
+            ([], ["C1(f)", "ArAT0(b)"], ["add1(f)"]),
+        ],
+    )
+    lf, lb = ds_ep.stream_fwd_list(("gdn", "attn"), first=True), ds_ep.stream_bwd_list(("gdn",))
+    self.assertEqual(
+        pair_names(lf, lb, ds_ep.stream_pair(lf, lb)),
+        [
+            (["rr0(b)", "embed(f)"], ["A0(f)", "DrCT0(b)"], []),
+            ([], ["D0(f)", "ErET0(b)"], []),
+            ([], ["E0(f)", "DT0(b)"], []),
+            ([], ["C0(f)", "ArAT0(b)"], []),
+            (["add0(f)"], ["A1(f)"], []),
+            ([], ["D1(f)"], []),
+            ([], ["E1(f)"], []),
+            ([], ["C1(f)"], ["add1(f)"]),
+        ],
+    )
+    lf, lb = ds_ep.stream_fwd_list(("attn",)), ds_ep.stream_bwd_list(("gdn", "attn"), first=True)
+    self.assertEqual(
+        pair_names(lf, lb, ds_ep.stream_pair(lf, lb)),
+        [
+            (["rr1(b)"], ["A0(f)", "DrCT1(b)"], []),
+            ([], ["D0(f)", "ErET1(b)"], []),
+            ([], ["E0(f)", "DT1(b)"], []),
+            ([], ["C0(f)", "ArAT1(b)"], ["add0(f)"]),
+            (["rr0(b)"], ["DrCT0(b)"], []),
+            ([], ["ErET0(b)"], []),
+            ([], ["DT0(b)"], []),
+            ([], ["ArAT0(b)"], ["embed_grad(b)"]),
+        ],
+    )
+
+  def test_context_parallel_alignment(self):
+    """At cp > 1 a layer's forward runs more segments than its backward's 4 (STREAM_CP_MIXERS): the mixer's first
+    ones alone, a slot each -- a Gated DeltaNet's mix_pre and state chain, a ulysses attention's mix_pre, head
+    exchange, kernel and exchange back, a kv_gather attention's mix_pre and kv gather -- then its mix_post (A's place)
+    beside DrCT and the experts' D, E, C beside ErET, DT, ArAT, as at cp 1: the CP exchanges are what runs with
+    nothing beside them, never an EP collective, never two computes or two collectives in one slot."""
+    lb = ds_ep.stream_bwd_list(("gdn",))
+    paired = [
+        (["rr0(b)"], ["mix_post0(f)", "DrCT0(b)"], []),
+        ([], ["D0(f)", "ErET0(b)"], []),
+        ([], ["E0(f)", "DT0(b)"], []),
+        ([], ["C0(f)", "ArAT0(b)"], ["add0(f)"]),
+    ]
+    for kind, cp, cp_attn, alone in (
+        ("gdn", 2, None, ["mix_pre0(f)", "cp_state0(f)"]),
+        ("gdn", 4, None, ["mix_pre0(f)", "cp_state0(f)"]),
+        ("attn", 2, "ulysses", ["mix_pre0(f)", "cp_qkv0(f)", "attn0(f)", "cp_out0(f)"]),
+        ("attn", 4, "kv_gather", ["mix_pre0(f)", "cp_kv0(f)"]),
+    ):
+      with self.subTest(kind=kind, cp=cp, cp_attn=cp_attn):
+        lf = ds_ep.stream_fwd_list((kind,), cp=cp, cp_attn=cp_attn)
+        self.assertEqual(pair_names(lf, lb, ds_ep.stream_pair(lf, lb)), [([], [n], []) for n in alone] + paired)
+
+  def test_every_slot_a_compute_beside_a_collective(self):
+    """Every forward of 1 to 3 layers of either kind beside every backward of 1 to 3 layers, chunk 0 or not, at cp 1,
+    2 and 4 under either scheme: each list's segments run in its order, each once, in slots of one or two segments,
+    two of them always one compute (T) and one collective (S), the forward's first; each layer pair's paired slots
+    are the backward layer's four, each beside the forward layer's last four (its mixer's last compute and D, E, C);
+    every glue runs at the head of its list's next segment's slot, or after its last (the backward's first); and the
+    forward's EP collectives (D, C) never run alone where the layer is paired."""
+    kinds = [("gdn",), ("attn",), ("gdn", "attn"), ("attn", "gdn"), ("gdn", "gdn", "attn")]
+    for cp, cp_attn in ((1, None), (2, "ulysses"), (2, "kv_gather"), (4, "ulysses"), (4, "kv_gather")):
+      for fk in kinds:
+        for bk in kinds:
+          for f_first, b_first in ((False, False), (True, False), (False, True)):
+            lf = ds_ep.stream_fwd_list(fk, cp=cp, cp_attn=cp_attn, first=f_first)
+            lb = ds_ep.stream_bwd_list(bk, first=b_first)
+            slots = ds_ep.stream_pair(lf, lb)
+            lists = {"f": lf, "b": lb}
+            at = (cp, cp_attn, fk, bk, f_first, b_first)
+            for who, lst in lists.items():
+              comp = [i for sl in slots for w, i in sl.segs if w == who]
+              self.assertEqual(comp, list(lst.compute), at)
+              glue = sorted(i for sl in slots for w, i in sl.head + sl.tail if w == who)
+              self.assertEqual(glue, [i for i, s in enumerate(lst.segs) if s.engine == "G"], at)
+              for k, sl in enumerate(slots):
+                for w, i in sl.head:
+                  if w == who:
+                    self.assertEqual(next(c for c in lst.compute if c > i), next(j for x, j in sl.segs if x == who), at)
+                for w, i in sl.tail:
+                  if w == who:
+                    self.assertEqual(lst.compute[-1], next(j for x, j in sl.segs if x == who), at)
+            for k, sl in enumerate(slots):
+              self.assertIn(len(sl.segs), (1, 2), at)
+              if len(sl.segs) == 2:
+                self.assertEqual([w for w, _ in sl.segs], ["f", "b"], at)
+                self.assertEqual({lists[w].segs[i].engine for w, i in sl.segs}, {"T", "S"}, at)
+              self.assertEqual([w for w, _ in sl.head], sorted((w for w, _ in sl.head), key="bf".index), at)
+            for lf_l, lb_l in zip(ds_ep._layer_runs(lf), ds_ep._layer_runs(lb)):
+              beside = {i: j for sl in slots if len(sl.segs) == 2 for (_, i), (_, j) in [sl.segs]}
+              self.assertEqual([beside.get(i) for i in lf_l[-4:]], lb_l, at)
+              for i in lf_l[:-4]:
+                self.assertNotIn(i, beside, at)
+                self.assertNotIn(lf.segs[i].name, ("D", "C", "E"), at)
+
+  def test_refusals(self):
+    """stream_pair refuses lists of other phases, and a slot of two segments of one engine (a backward whose first
+    segment is a compute)."""
+    lf, lb = ds_ep.stream_fwd_list(("gdn",)), ds_ep.stream_bwd_list(("gdn",))
+    with self.assertRaisesRegex(ValueError, "a forward's list beside a backward's, not F beside F"):
+      ds_ep.stream_pair(lf, lf)
+    with self.assertRaisesRegex(ValueError, "not B beside B"):
+      ds_ep.stream_pair(lb, lb)
+    bad = dataclasses.replace(
+        lb, segs=tuple(dataclasses.replace(s, engine="T") if s.name == "DrCT" else s for s in lb.segs)
+    )
+    with self.assertRaisesRegex(AssertionError, "slot 0 of a paired program holds \\['A0\\(f\\)', 'DrCT0\\(b\\)'\\]"):
+      ds_ep.stream_pair(lf, bad)
+
+
+def pair_chunks(
+    f_layers=(2, 3), b_layers=(4, 5), cp=1, cp_attn=None, fsdp=1, ep=4, f_first=False, b_first=False, weights=True, **kw
+):
+  """A forward's chunk (`f_layers` of an 8-layer Q_TINY model -- Q_CP's, at sequences of CP_SEQ, at cp > 1 -- chunk 0
+  where `f_first`) and a backward's (`b_layers`, chunk 0 where `b_first`; the forward's own where b_layers is None)
+  on one stage of fsdp x ep under fb_order 'phases', a row a device, fp32 without MaxText -> (the forward's
+  ChunkPrograms, the backward's, their compute weights, inp(first) -> a microbatch's input -- chunk 0's tokens --
+  seed(m) -> microbatch m's seed).  `weights=False`: no weights (None), so no init or gather program to compile
+  (7 s on one CPU core), for the checks that only build and trace programs."""
+  sk = dict(fsdp=fsdp, ep=ep, fsdp_collectives="ppermute" if (fsdp, ep) == (2, 2) else "xla", **kw)
+  if cp > 1:
+    base = dataclasses.replace(qcp_xla(layers=8, **sk), cp=cp, cp_attn=cp_attn, cp_collectives="ppermute")
+    seq = CP_SEQ
+  else:
+    base = qtiny_xla(layers=8, **sk)
+    seq = 256
+  scfg = dataclasses.replace(base, fb_order="phases")
+  mesh = dsp.stage_meshes(1, fsdp, ep)[0]
+  mbs, row_len = fsdp * ep, seq // cp
+
+  def spec(index, layers, first):
+    layers = tuple(layers)
+    return ds_ep.ChunkSpec(
+        index=index, layers=layers, first=first, last=False, stage=0, kinds=ds_ep.layer_kinds(base.model, layers)
+    )
+
+  chs = [spec(0 if f_first else 1, f_layers, f_first)]
+  if b_layers is not None:
+    chs.append(spec(0 if b_first else 2, b_layers, b_first))
+  sp = ds_ep.StagePrograms(base, chs, mesh) if weights else None
+  prs = [ds_ep.ChunkPrograms(scfg, ch, mesh, mbs, row_len, mbs * row_len) for ch in chs]
+  wcs = sp.gather(perturb_norms(sp.init(jax.random.key(0)), seed=1)) if weights else [None] * len(chs)
+  rng = np.random.default_rng(2)
+
+  def inp(first):
+    if first:
+      toks = rng.integers(0, base.model.vocab_size, (mbs, row_len)).astype(np.int32)
+      return jax.device_put(toks, NamedSharding(mesh, P(ds_ep.FE, None)))
+    return act(mesh, rng.standard_normal((mbs, row_len, base.model.emb_dim)).astype(np.float32))
+
+  seed = lambda m: jax.device_put(jnp.int32(7 + 3 * m), NamedSharding(mesh, P()))  # noqa: E731
+  pb, wb = (prs[1], wcs[1]) if b_layers is not None else (prs[0], wcs[0])
+  return prs[0], pb, wcs[0], wb, inp, seed
+
+
+def f1_refs(pr, x, refs):
+  """F1's filed refs of a microbatch (its outputs, in its refs_out order) with its chunk input `x`, as B1 reads them
+  back (ChunkPrograms.stream_refs: the order the pipeline files them in)."""
+  entry, f_keys, b_keys = pr.stream_refs()
+  got = dict(zip(f_keys, refs, strict=True))
+  got[entry] = x
+  return tuple(got[k] for k in b_keys)
+
+
+@testing.needs_devices(4)
+class QwenStreamPair(unittest.TestCase):
+  """The paired program of fb_order 'phases' (part('S', phase='FB'); ds_ep.stream_pair): one microbatch's forward
+  through a chunk (F1, part('S', phase='F', role='solo')) beside another's backward through a chunk of the same stage
+  (B1, part('S', phase='B', role='solo')) in ONE program, slot by slot, on CPU in fp32 without MaxText -- held bit for
+  bit to F1 then B1 run as two programs: the forward's output and every ref it files (the layers' inputs, the h
+  stash), the backward's dx and every gradient leaf, its chunk's first write and an accumulating one (from a random
+  accumulator); and F1 itself to the chunk's unsplit forward bit for bit (its output, its residuals, each layer's h:
+  `unsplit_with_h`), the backward's refs read back as F1 filed them.  Random routing (each microbatch its seed, the
+  unsplit keys) and top-k; one- and two-layer chunks of either mixer, uneven ones, chunk 0 on either side, the
+  forward's and the backward's chunk one; cp 1, and cp 2 / 4 under ulysses and kv_gather (the mixer's extra segments
+  alone); fsdp 1 x ep 4 and fsdp 2 x ep 2.  And the program's structure, traced: a barrier a slot, the 8-phase order,
+  each side's scopes, the backward's refs tied, the mixer recomputed once a microbatch, the donations.  On every PR the
+  structure and the refusals (test_structure, test_refusals: nothing compiles); every run, 19 s on one CPU core at the
+  least (test_one_layer_chunks), is scheduled_only."""
+
+  def check(self, acc=True, **kw):
+    pf, pb, wf, wb, inp, seed = pair_chunks(**kw)
+    at = str(kw)
+    # the backward's microbatch through F1 first: the refs its B1 reads back
+    xb = inp(pb.ch.first)
+    f1b = pb.program((ds_ep.pdesc("S", phase="F", role=ds_ep.STREAM_SOLO),))
+    yb, rb = f1b(wb, xb, (), (seed(0),))
+    refs_b = f1_refs(pb, xb, rb)
+    # F1 against the unsplit forward: y, the residuals and each layer's h, bit for bit
+    y_u, res_u = pb.fwd(wb, xb, seed(0))
+    _, xs_r, hs_r = unsplit_with_h(pb)(wb, xb, seed(0))
+    assert_same_bits(self, yb, y_u, f"{at} F1's y against fwd")
+    entry, f_keys, _ = pb.stream_refs()
+    got = dict(zip(f_keys, rb, strict=True))
+    for l in range(len(pb.ch.layers)):
+      if ("x", l) in got:
+        assert_same_bits(self, got[("x", l)], xs_r[l], f"{at} F1's x_{l} against the unsplit forward's")
+      assert_same_bits(self, got[("h", l)], hs_r[l], f"{at} F1's h_{l} against the unsplit forward's")
+    self.assertEqual(len(res_u), len([k for k in f_keys if k[0] == "x"]))
+    dyh = np.random.default_rng(3).standard_normal(np.shape(yb)).astype(np.float32)
+    xf = inp(pf.ch.first)
+    f1 = pf.program((ds_ep.pdesc("S", phase="F", role=ds_ep.STREAM_SOLO),))
+    yf, rf = f1(wf, xf, (), (seed(1),))
+    for a in (False, True) if acc else (False,):
+      b1 = pb.program((ds_ep.pdesc("S", phase="B", role=ds_ep.STREAM_SOLO, acc=a),))
+      bwd = None if pb is pf else pb
+      fb = pf.program((ds_ep.pdesc("S", phase="FB", role=ds_ep.STREAM_PAIR, acc=a, bwd=bwd),))
+      g = ()
+      if a:  # a random accumulator, a copy for each program (both donate it)
+        g_av = pb.stream_avals(ds_ep.STREAM_SOLO, "B", acc=True)[3]
+        rng = np.random.default_rng(4)
+        g0 = jax.tree.map(lambda v: 1e-2 * rng.standard_normal(v.shape).astype(np.float32), g_av)
+        g = lambda: (jax.tree.map(lambda v, s: jax.device_put(v, s.sharding), g0, g_av),)  # noqa: E731
+      bo = b1(wb, act(pb.mesh, dyh), refs_b, *(g() if a else ()), (seed(0),))
+      po = fb(wf, xf, (), (seed(1),), wb, act(pb.mesh, dyh), refs_b, *(g() if a else ()), (seed(0),))
+      self.assertEqual(fb.__name__, f"sfb{'a' if a else ''}_c{pf.ch.index}_c{pb.ch.index}")
+      nb = len(bo)
+      self.assertEqual(len(po), nb + 2)
+      assert_same_trees(self, po[:nb], bo, f"{at} acc {a}: the pair's backward against B1's")
+      assert_same_bits(self, po[nb], yf, f"{at} acc {a}: the pair's y against F1's")
+      assert_same_trees(self, po[nb + 1], rf, f"{at} acc {a}: the pair's refs against F1's")
+    return pf, pb
+
+  # PR-time cover: test_structure (the paired program at cp 1 and 2, traced) and test_refusals
+  @pytest.mark.scheduled_only
+  def test_one_layer_chunks(self):
+    """A Gated DeltaNet chunk's forward beside a gated attention chunk's backward, cp 1 on fsdp 1 x ep 4, as the
+    chunk's first gradient write and as an accumulating one."""
+    self.check(f_layers=(2,), b_layers=(3,))
+
+  @pytest.mark.scheduled_only
+  def test_two_layer_chunks(self):
+    """[GDN, attention] beside [GDN, GDN]; chunk 0's forward (its embedding as glue) beside a three-layer backward;
+    a one-layer forward beside chunk 0's backward (its embedding's gradient the exit's glue, its tokens a ref); the
+    forward and the backward of one chunk; top-k routing.  cp 1 on fsdp 1 x ep 4."""
+    self.check(f_layers=(2, 3), b_layers=(4, 5))
+    self.check(f_layers=(0, 1), b_layers=(2, 3, 4), f_first=True, acc=False)
+    self.check(f_layers=(3,), b_layers=(0, 1), b_first=True, acc=False)
+    self.check(f_layers=(2, 3), b_layers=None, acc=False)
+    self.check(f_layers=(2, 3), b_layers=(4, 5), random_routing=False, acc=False)
+
+  @pytest.mark.scheduled_only
+  def test_cp2(self):
+    """cp 2 on fsdp 1 x ep 4: [GDN, attention] beside [GDN, GDN] under ulysses (each mixer's extra segments alone),
+    and an attention chunk beside chunk 0's backward under kv_gather."""
+    self.check(f_layers=(2, 3), b_layers=(4, 5), cp=2, cp_attn="ulysses")
+    self.check(f_layers=(3,), b_layers=(0, 1), b_first=True, cp=2, cp_attn="kv_gather", acc=False)
+
+  @pytest.mark.scheduled_only
+  def test_cp4(self):
+    """cp 4 on fsdp 1 x ep 4 (a CP group the ring): [attention, GDN] beside a GDN chunk under kv_gather (the
+    forward's second layer alone), [GDN, attention] beside itself under ulysses."""
+    self.check(f_layers=(3, 4), b_layers=(2,), cp=4, cp_attn="kv_gather", acc=False)
+    self.check(f_layers=(2, 3), b_layers=None, cp=4, cp_attn="ulysses", acc=False)
+
+  @pytest.mark.scheduled_only
+  def test_fsdp2_ep2(self):
+    """fsdp 2 x ep 2: [GDN, attention] beside [GDN, GDN] at cp 1, and at cp 2 under ulysses (a CP group an 'expert'
+    pair)."""
+    self.check(f_layers=(2, 3), b_layers=(4, 5), fsdp=2, ep=2, acc=False)
+    self.check(f_layers=(2, 3), b_layers=(4, 5), fsdp=2, ep=2, cp=2, cp_attn="ulysses", acc=False)
+
+  @pytest.mark.scheduled_only
+  def test_inplace_dw(self):
+    """megablox's in-place dW (megablox_inplace_dw 'on'): the accumulating pair's backward starts each routed
+    experts' dW kernel from its accumulator's block of that layer, as B1's does (the forward's grouped matmuls take
+    none) -- bit for bit B1's, from a random accumulator, top-k routing."""
+    kw = dict(f_layers=(2,), b_layers=(3,), gmm_impl="megablox", megablox_inplace_dw="on", random_routing=False)
+    self.check(**kw)
+    pf, pb, *_ = pair_chunks(**kw)  # programs of their own, traced afresh below
+    self.assertTrue(pb.inplace_dw and pb._stream_acc.inplace)
+    starts, named_gmm = [], ds_ep.named_gmm
+
+    def started(*a, dw0=None, **k):  # each routed grouped matmul as traced: does its dW kernel take a start?
+      starts.append(dw0 is not None)
+      return named_gmm(*a, dw0=dw0, **k)
+
+    desc = (ds_ep.pdesc("S", phase="FB", role=ds_ep.STREAM_PAIR, acc=True, bwd=pb),)
+    with mock.patch.object(ds_ep, "named_gmm", started):
+      pf.program(desc).trace(*pf.pair_avals(acc=True, bwd=pb))
+    self.assertEqual(collections.Counter(starts), {True: 3, False: 3})
+
+  def test_structure(self):
+    """The paired program as traced, a [GDN, attention] forward beside a [GDN, GDN] backward at cp 1 and a Gated
+    DeltaNet forward beside it at cp 2 (ulysses): one optimization barrier a slot (stream_pair's: 8, and 6 + 4 with
+    the backward's second layer alone); run_slots traces each slot's forward segment before its backward one, in the
+    8-phase order (rr, A || DrCT, D || ErET, E || DT, C || ArAT, the add); the forward's EP collectives under mb0, the
+    backward's (the dispatch again, the combine's transpose, the dispatch's transpose) under mb1, and no combine
+    recomputed; at cp 2 the forward's state chain under mb0, the backward's recompute of it and its transpose under
+    mb1; the backward's refs passed through the barrier of the slot before each recompute that reads them (rr's h,
+    ArAT's h and x), as B1's; each microbatch's mixer traced once a layer (the forward's, and the backward's in its
+    ArAT's VJP); dy and the accumulator donated, nothing of the forward's.  Nothing compiles."""
+    for cp, cp_attn, f_layers in ((1, None, (2, 3)), (2, "ulysses", (2,))):
+      with self.subTest(cp=cp):
+        pf, pb, *_ = pair_chunks(f_layers=f_layers, b_layers=(4, 5), cp=cp, cp_attn=cp_attn, weights=False)
+        fam_f, fam_b = pf.build_stream("F"), pb.build_stream("B")
+        slots = ds_ep.stream_pair(fam_f.lst, fam_b.lst)
+        self.assertEqual(len(slots), 8 if cp == 1 else 10)
+        desc = (ds_ep.pdesc("S", phase="FB", role=ds_ep.STREAM_PAIR, acc=True, bwd=pb),)
+        avals = pf.pair_avals(acc=True, bwd=pb)
+        mixers = (
+            ((q_gdn, "gated_delta_net"), (ds_ep.q_attention, "gated_attention"))
+            if cp == 1
+            else ((ds_ep.q_gdn_cp, "gdn_pre"), (ds_ep.q_attention, "attention_pre"))
+        )
+        calls, logs, run_slots = collections.Counter(), [], ds_ep.run_slots
+
+        def counted(mod, name):
+          f = getattr(mod, name)
+          return mock.patch.object(mod, name, lambda *a, **k: calls.update([name]) or f(*a, **k))
+
+        def logged(states, sl, lst, envs, **k):
+          log = []
+          out = run_slots(states, sl, lst, envs, log=log, **k)
+          logs.append([(sl.index(s), w, n) for s, w, n in log])
+          return out
+
+        with counted(*mixers[0]), counted(*mixers[1]), mock.patch.object(ds_ep, "run_slots", logged):
+          traced = pf.program(desc).trace(*avals)
+        n_attn = sum(k == "attn" for k in pf.ch.kinds + pb.ch.kinds)
+        n_gdn = len(pf.ch.kinds + pb.ch.kinds) - n_attn
+        self.assertEqual(dict(calls), {k: v for k, v in ((mixers[0][1], n_gdn), (mixers[1][1], n_attn)) if v})
+        (log,) = logs
+        lists = {"f": fam_f.lst, "b": fam_b.lst}
+        self.assertEqual(log, [(k, w, lists[w].segs[i].name) for k, sl in enumerate(slots) for w, i in sl.segs])
+        names = pair_names(fam_f.lst, fam_b.lst, slots)
+        paired = [n for n in names if len(n[1]) == 2]
+        for q in range(0, len(paired), 4):  # each layer pair's phases, rr first
+          got = [[s.split("(")[0].rstrip("0123456789") for s in n[1]] for n in paired[q : q + 4]]
+          self.assertEqual(
+              got,
+              [["A", "DrCT"], ["D", "ErET"], ["E", "DT"], ["C", "ArAT"]]
+              if cp == 1
+              else [["mix_post", "DrCT"], ["D", "ErET"], ["E", "DT"], ["C", "ArAT"]],
+          )
+          self.assertEqual([h.split("(")[0].rstrip("0123456789") for h in paired[q][0] if h.endswith("(b)")], ["rr"])
+        jaxpr = traced.jaxpr
+        self.assertEqual(_count_eqns(jaxpr, "optimization_barrier"), len(slots))
+        text = traced.lower().as_text(debug_info=True)
+        scopes = [
+            "ep_all_gather/mb0/",
+            "ep_reduce_scatter/mb0/",
+            "ep_all_gather/mb1/",
+            "transpose(ep_reduce_scatter)/mb1/",
+            "transpose(ep_all_gather)/mb1/",
+        ]
+        if cp > 1:
+          scopes += ["cp_gdn_state/mb0/", "jvp(cp_gdn_state)/mb1/", "transpose(jvp(cp_gdn_state))/mb1/"]
+        for s in scopes:
+          self.assertIn(s, text, s)
+        self.assertNotIn("ep_reduce_scatter/mb1/", text.replace("transpose(ep_reduce_scatter)/mb1/", ""))
+        # the backward's refs through the barriers: rr's h at the barrier before its slot, ArAT's h and x likewise
+        (sm,) = [e for e in jaxpr.eqns if e.primitive.name == "shard_map"]
+        body = sm.params["jaxpr"]
+        rb = fam_b.roles[ds_ep.STREAM_SOLO]
+        start = len(jax.tree.leaves(avals[0])) + 2 + len(jax.tree.leaves(avals[4])) + 1  # w_f, x, seed_f, w_b, dy
+        var = {k: body.invars[sm.invars.index(jaxpr.invars[start + j])] for j, (_, k) in enumerate(rb.refs_in)}
+        tied = set()
+        for k, eqn in enumerate(e for e in body.eqns if e.primitive.name == "optimization_barrier"):
+          for key, v in var.items():
+            if v in eqn.invars:
+              tied.add((key, k))
+              var[key] = eqn.outvars[eqn.invars.index(v)]
+        b_at = {
+            (lists["b"].segs[i].name, lists["b"].segs[i].layer): k
+            for k, sl in enumerate(slots)
+            for w, i in sl.segs
+            if w == "b"
+        }
+        want = set()
+        for l in (0, 1):
+          if b_at[("DrCT", l)]:
+            want.add((("h", l), b_at[("DrCT", l)] - 1))
+          want |= {(("h", l), b_at[("ArAT", l)] - 1), (("x", l), b_at[("ArAT", l)] - 1)}
+        self.assertEqual(tied, want)
+        part = pf.part("S", phase="FB", role=ds_ep.STREAM_PAIR, acc=True, bwd=pb)
+        self.assertEqual(part.donate, (5, 7))  # the backward's dy and accumulator, after F1's 4 arguments
+        self.assertEqual(pf.part("S", phase="FB", role=ds_ep.STREAM_PAIR, bwd=pb).donate, (5,))
+    pf, pb, *_ = pair_chunks(f_layers=(3,), b_layers=(0, 1), b_first=True, weights=False)
+    self.assertEqual(pf.part("S", phase="FB", role=ds_ep.STREAM_PAIR, acc=True, bwd=pb).donate, (7,))  # no dx
+
+  def test_refusals(self):
+    """part('S') of fb_order 'phases' refuses what a program does not take: a paired program a table, rs_self or
+    self_leaves (no collective folds into a pair), a role but STREAM_PAIR, chunks on two meshes; B1 self_leaves, a
+    non-accumulating rs_self; F1 an accumulator; bwd on another kind or phase; a forward role program of a run of
+    microbatches, which fb_order 'phases' alone does not build; build_stream without either mode.  Nothing compiles."""
+    pf, pb, *_ = pair_chunks(f_layers=(2,), b_layers=(3,), weights=False)
+    with self.assertRaisesRegex(
+        ValueError, "a paired program \\('S', phase 'FB'\\) takes acc and bwd, not \\['rs_self'\\]"
+    ):
+      pf.part("S", phase="FB", role=ds_ep.STREAM_PAIR, acc=True, rs_self=1, bwd=pb)
+    with self.assertRaisesRegex(ValueError, "takes acc and bwd, not \\['self_leaves'\\]"):
+      pf.part("S", phase="FB", role=ds_ep.STREAM_PAIR, self_leaves=(0,), bwd=pb)
+    with self.assertRaisesRegex(ValueError, "is role 'pair', not 'solo'"):
+      pf.part("S", phase="FB", role=ds_ep.STREAM_SOLO, bwd=pb)
+    with self.assertRaisesRegex(ValueError, "self_leaves gathers a forward's own leaves \\(F1\\), not a backward's"):
+      pb.part("S", phase="B", role=ds_ep.STREAM_SOLO, self_leaves=(0,))
+    with self.assertRaisesRegex(ValueError, "rs_self folds into an accumulating backward"):
+      pb.part("S", phase="B", role=ds_ep.STREAM_SOLO, rs_self=1)
+    with self.assertRaisesRegex(ValueError, "takes phase and role only, not \\['acc'\\]"):
+      pf.part("S", phase="F", role=ds_ep.STREAM_SOLO, acc=True)
+    with self.assertRaisesRegex(
+        ValueError, "bwd names a paired program's backward \\('S', phase 'FB'\\), not a phase 'B'"
+    ):
+      pf.part("S", phase="B", role=ds_ep.STREAM_SOLO, bwd=pb)
+    with self.assertRaisesRegex(ValueError, "bwd names a paired program's backward \\('S', phase 'FB'\\), not a 'F'"):
+      pf.part("F", bwd=pb)
+    with self.assertRaisesRegex(ValueError, "the forward's big program zips a run of microbatches"):
+      pf.part("S", phase="F", role="big")
+    with self.assertRaisesRegex(ValueError, "self_leaves folds a chunk's own gather into its run of one"):
+      pf.part("S", phase="F", role="big", self_leaves=(0,))
+    other = pair_chunks(f_layers=(2,), b_layers=None, fsdp=2, ep=2, weights=False)[0]
+    with self.assertRaisesRegex(ValueError, "a paired program's chunks 1 and 1 are on different meshes"):
+      pf.part("S", phase="FB", role=ds_ep.STREAM_PAIR, bwd=other)
+    base = ds_ep.ChunkPrograms(dataclasses.replace(pf.scfg, fb_order="xla"), pf.ch, pf.mesh, 4, 256, 1024)
+    with self.assertRaisesRegex(
+        ValueError,
+        "stream programs are batch_split_mode 'stream''s \\(got 'intra'\\) or fb_order 'phases''s \\(got 'xla'\\)",
+    ):
+      base.build_stream("F")
+
+
+def pipeline_grads(p, params, batch, overlap=True):
+  """One loss-and-gradients pass of pipeline `p` on `params` and `batch` -- with the fusion plan, or the plain loop and
+  the stages' reduce programs -> (loss, the gradient as chunk trees of host arrays, the stage sumsqs' total)."""
+  if overlap:
+    wc0 = [st.gather_first(w) for st, w in zip(p.stages, params)]  # init's first gathers
+    grads, sqs, lacc = p.loss_and_grads_overlap(params, wc0, batch)
+  else:
+    gaccs, lacc = p.loss_and_grads(params, batch)
+    grads, sqs = zip(*(p.stages[s].reduce(gaccs[s]) for s in range(p.S)))
+  trees = [jax.tree.map(np.asarray, c) for c in p.chunk_trees(list(grads))]
+  return float(jnp.sum(lacc)), trees, sum(float(x) for x in sqs)
+
+
+def hold_run(t, what, got, want, metric=l2_rel, bounds=(FP32_LEAF, FP32_DECAY)):
+  """A pass's (loss, gradient chunk trees, sumsq) `got` against `want`'s: the loss to 1e-5 relative, every leaf's
+  `metric` error (L2-rel; or max-rel, max |a - b| / max |b|, the context-parallel checks') to `bounds` (every leaf,
+  A_log and dt_bias: against_monolith's 1e-4 and 5e-4 by default), the sumsq to 1e-4 (where neither is None) -> (the
+  loss's relative difference, the worst leaf, the worst decay leaf), printed."""
+  (loss, g, sq), (ref_loss, ref, ref_sq) = got, want
+  rows = []
+  for c, (a, b) in enumerate(zip(g, ref, strict=True)):
+    for (path, x), y in zip(jax.tree_util.tree_flatten_with_path(a)[0], jax.tree.leaves(b), strict=True):
+      rows.append((metric(x, y), f"chunk {c} {jax.tree_util.keystr(path)}"))
+  decay = max((r for r in rows if r[1].endswith(DECAY_LEAVES)), default=(0.0, None))
+  rest = max(r for r in rows if not r[1].endswith(DECAY_LEAVES))
+  d_loss = abs(loss - ref_loss) / abs(ref_loss)
+  print(
+      f"{what}: loss {loss!r} against {ref_loss!r} (rel {d_loss:.2g}); worst leaf {rest[0]:.3g} at {rest[1]}, of the "
+      f"decay leaves {decay[0]:.3g} at {decay[1]}"
+      + ("" if sq is None or ref_sq is None else f"; sumsq rel {abs(sq - ref_sq) / ref_sq:.2g}")
+  )
+  t.assertLess(d_loss, 1e-5, what)
+  for e, at in rows:
+    t.assertLess(e, bounds[1] if at.endswith(DECAY_LEAVES) else bounds[0], f"{what} {at}: {e:.3g}")
+  if sq is not None and ref_sq is not None:
+    t.assertLess(abs(sq - ref_sq) / ref_sq, 1e-4, what)
+  return d_loss, rest[0], decay[0]
+
+
+def fb_orders_check(t, scfg, overlap=True, memo=None, **pkw):
+  """The pipeline of `scfg` (Pipeline's keywords `pkw`: its stages, schedule and batch) with fb_order 'xla' and with
+  'phases', on the same weights (init(key 1)) and batch (synthetic_batch(3)): each against the monolith (`reference`)
+  and phases against xla, at against_monolith's bounds (`hold_run`).  `memo`: as against_monolith's (the weights and
+  the monolith's numbers of one model, chunks and batch, across the plans of one test) -> the phases pipeline."""
+  memo = {} if memo is None else memo
+  runs = {}
+  for order in ("xla", "phases"):
+    p = dsp.Pipeline(dataclasses.replace(scfg, fb_order=order), overlap=overlap, **pkw)
+    key = (dataclasses.replace(p.scfg, fb_order="xla"), tuple(p.chunks), tuple(p.place), p.gbs, p.seq, p.M)
+    t.assertEqual(memo.setdefault("key", key), key, "a memo of another model, chunks or batch")
+    if "params" not in memo:
+      memo["params"] = init_params(p, jax.random.key(1))
+    batch = p.synthetic_batch(3)
+    runs[order] = (p, pipeline_grads(p, memo["params"], batch, overlap))
+  if "ref" not in memo:
+    ref_loss, ref = reference(p, memo["params"], batch)
+    ref = [jax.tree.map(np.asarray, r) for r in ref]
+    memo["ref"] = (
+        float(ref_loss),
+        ref,
+        sum(float(np.sum(np.square(x.astype(np.float64)))) for x in jax.tree.leaves(ref)),
+    )
+  p = runs["phases"][0]
+  t.assertTrue(p.fuse)
+  name = f"{p.schedule_name} overlap {overlap}"
+  hold_run(t, f"{name}: xla against the monolith", runs["xla"][1], memo["ref"])
+  hold_run(t, f"{name}: phases against the monolith", runs["phases"][1], memo["ref"])
+  hold_run(t, f"{name}: phases against xla", runs["phases"][1], runs["xla"][1])
+  gc.collect()
+  return p
+
+
+def cp_fb_orders(t, cp, cp_attn, plan, fsdp=1, ep=4, gbs=16, random_routing=False, layer_split=(2, 2, 2, 2)):
+  """The pipeline under --cp (`check_against_whole_sequences`' shapes: R = 2 rows a device, the weights by chunk) and
+  `plan` with fb_order 'xla' and with 'phases', on the same tokens and weights: under top-k routing each against the
+  UNSPLIT pipeline at cp 1 on the whole sequences (the loss to 1e-5, every leaf to 1e-4 max-rel, A_log and dt_bias too:
+  QwenContextParallelPairs' metric), under random routing -- which the whole sequences cannot follow -- each against
+  the monolith running the same context-parallel layers (against_monolith's bounds); and phases against xla at
+  against_monolith's bounds (`hold_run`) -> the phases pipeline."""
+  per_stage = fsdp * ep
+  scfg = qcp_xla(
+      layers=sum(layer_split),
+      fsdp=fsdp,
+      ep=ep,
+      random_routing=random_routing,
+      fsdp_collectives="xla" if max(fsdp, ep) > 2 else "ppermute",
+      cp_attn=cp_attn,
+  )
+  mk = lambda s, c, m: dsp.Pipeline(  # noqa: E731
+      s,
+      n_stages=len(layer_split) // 2,
+      chunks_per_stage=2,
+      n_micro=m,
+      global_batch=gbs,
+      seq=CP_SEQ,
+      layer_split=layer_split,
+      cp=c,
+      init_by_chunk=True,
+      **plan,
+  )
+  rng = np.random.default_rng(0)
+  toks = rng.integers(0, scfg.model.vocab_size, size=(gbs, CP_SEQ), dtype=np.int32)
+  tgts = np.roll(toks, -1, axis=1)
+  runs = {}
+  for order in ("xla", "phases"):
+    p = mk(dataclasses.replace(scfg, fb_order=order), cp, gbs * cp // (per_stage * 2))
+    params, _, wc0 = p.init(jax.random.key(1))
+    grads, sqs, lacc = p.loss_and_grads_overlap(params, wc0, p.put_batch(toks, tgts))
+    trees = [jax.tree.map(np.asarray, c) for c in p.chunk_trees(list(grads))]
+    runs[order] = (float(jnp.sum(lacc)), trees, sum(float(x) for x in sqs))
+  t.assertEqual((p.cp, p.rows // per_stage, p.scfg.fb_order), (cp, 2, "phases"))
+  t.assertTrue(p.fuse)
+  name = f"cp={cp} {cp_attn} fsdp {fsdp} x ep {ep} {'random' if random_routing else 'top-k'} (M={p.M}, {p.schedule_name})"
+  if random_routing:
+    ref_loss, ref = reference(p, params, p.put_batch(toks, tgts))
+    ref = [jax.tree.map(np.asarray, r) for r in ref]
+    want = (float(ref_loss), ref, sum(float(np.sum(np.square(x.astype(np.float64)))) for x in jax.tree.leaves(ref)))
+    hold_run(t, f"{name}: xla against the monolith", runs["xla"], want)
+    hold_run(t, f"{name}: phases against the monolith", runs["phases"], want)
+  else:
+    q = mk(scfg, 1, gbs // per_stage)
+    params_q, _, wc0_q = q.init(jax.random.key(1))
+    grads, _, lacc = q.loss_and_grads_overlap(params_q, wc0_q, q.put_batch(toks, tgts))
+    want = (float(jnp.sum(lacc)), [jax.tree.map(np.asarray, c) for c in q.chunk_trees(list(grads))], None)
+    for order in ("xla", "phases"):
+      got = runs[order][:2] + (None,)
+      hold_run(t, f"{name}: {order} against the whole sequences (max-rel)", got, want, max_rel, (1e-4, 1e-4))
+  hold_run(t, f"{name}: phases against xla", runs["phases"], runs["xla"])
+  gc.collect()
+  return p
+
+
+@testing.needs_devices(4)
+class QwenFbPhasesPipeline(unittest.TestCase):
+  """The pipeline under --fb-order phases (StageConfig.fb_order): every forward of a chunk but the last F1, every
+  backward B1 -- the step filing a microbatch's stream refs between them (Pipeline.stream_refs) -- and each F&B pair
+  one paired program (QwenStreamPair; the fused last chunk's its A beside B1), held against the same pipeline under
+  --fb-order xla and against the monolith at against_monolith's bounds (fp32 on XLA's ops: the loss 1e-5, every
+  gradient leaf 1e-4 L2-rel, A_log and dt_bias 5e-4, the sumsqs 1e-4) -- B1's decomposed VJP sums in other orders,
+  so not bit for bit -- DualPipeV on V placement (its 5 pairs at M = 4), random and top-k routing, fsdp 1 x ep 4 and
+  2 x 2, with the fusion plan (gathers in F1, the self-prefetch, reduce-scatters and rs_self in B1) and without; at
+  cp 2 and 4 under either scheme against the whole sequences at cp 1 (top-k) or the monolith (random routing);
+  interleaved 1F1B's pairs; pairs on one stage, precompiled, under max_inflight and offloaded residuals.  Two stages
+  of fsdp 1 x ep 4 take 8 devices; the plan, a stage_axes() run and the precompiled one run on 4 (CI's).  The worst
+  values measured are each test's docstring's."""
+
+  @staticmethod
+  def scfg(fsdp=1, ep=4, **kw):
+    return qtiny_xla(layers=4, fsdp=fsdp, ep=ep, fsdp_collectives="xla" if max(fsdp, ep) > 2 else "ppermute", **kw)
+
+  @staticmethod
+  def pkw(mb=4, fsdp=1, ep=4, **kw):
+    return dict(n_stages=2, chunks_per_stage=2, n_micro=mb, global_batch=fsdp * ep * mb, seq=256, **{**DUALPIPEV, **kw})
+
+  def test_plan(self):
+    """DualPipeV's plan under --fb-order phases, nothing compiled: every forward of chunks 0-2 a F1 descriptor (0F0's
+    with its routed experts' gather folded in, the forwards that host a gather with its part after), every backward
+    a B1 one (accumulating but each chunk's first, the chunk's last with its own reduce-scatter, hosts with theirs),
+    each pair of an F of chunks 0-2 the paired program of its F's chunk and its B's (`bwd`), and the fused last
+    chunk's pairs its A part beside B1; each chunk's stream refs, B1's order of the chunk input and what F1 files;
+    the HBM walk's residual set the B family's refs (`ds_ep_aot.residual_set_bytes`: a one-layer chunk's h beside
+    what xla keeps), which the walk holds from each forward to its backward (its peak `live_residuals`'); the summary
+    names the order; the abstract arguments precompile lowers each program with (`_desc_avals`) trace it."""
+    from maxtext.experimental.mpmd.jax import ds_ep_aot  # pylint: disable=import-outside-toplevel
+
+    ax = testing.stage_axes()
+    p = dsp.Pipeline(dataclasses.replace(self.scfg(**ax), fb_order="phases"), overlap=True, **self.pkw(**ax))
+    self.assertEqual((p.place, p.fsdp_scope, len(p.fuse)), ([0, 1, 1, 0], "step", 5))
+    kinds = collections.Counter()
+    for op in p.ops():
+      if op.desc is None or op.j - 1 in p.fuse:
+        continue
+      d = dict(op.desc[0][1])
+      if op.j in p.fuse:
+        b = p.ops()[op.j + 1]
+        if op.c == p.C - 1:
+          self.assertEqual(op.pair[0][0], "A")
+          self.assertEqual(op.pair[1], ds_ep.pdesc("S", phase="B", role="solo", acc=b.acc, peer=p.progs[b.c]))
+          kinds["A&B1"] += 1
+        else:
+          bwd = p.progs[b.c] if b.c != op.c else None
+          self.assertEqual(op.pair, (ds_ep.pdesc("S", phase="FB", role="pair", acc=b.acc, bwd=bwd),))
+          kinds["FB"] += 1
+      elif op.c != p.C - 1:
+        self.assertEqual((op.desc[0][0], d["phase"], d["role"]), ("S", op.kind, "solo"))
+        self.assertEqual(d.get("self_leaves"), p.routed_leaves if op.self_pf else None)
+        self.assertEqual(d.get("rs_self"), op.rs_self)
+        self.assertEqual(len(op.desc), 1 + bool(op.pf) + bool(op.rs))
+        kinds[op.kind + "1"] += 1
+    # chunks 0-2 run 12 forwards and 12 backwards: 3 forwards and 5 backwards in pairs (3 paired programs, and the
+    # fused last chunk's 2 pairs with chunk 0's backward), the rest alone
+    self.assertEqual(kinds, {"FB": 3, "A&B1": 2, "F1": 9, "B1": 7})
+    self.assertTrue(any(op.self_pf for op in p.ops()) and p.rs_self and p.rs_at and p.pf)
+    for c in range(p.C - 1):
+      entry, f_keys, b_keys = p.stream_refs[c]
+      self.assertEqual(entry, ("tok",) if c == 0 else ("x", 0))
+      self.assertEqual(b_keys, p.progs[c].build_stream("B").ref_keys)
+      self.assertEqual(sorted(f_keys), sorted(p.progs[c].build_stream("F").ref_keys))
+    q = dsp.Pipeline(self.scfg(**ax), overlap=True, **self.pkw(**ax))  # the same plan under xla
+    for s in range(p.S):
+      act = ds_ep_aot._shard_bytes(p._avals(s, "act"))  # pylint: disable=protected-access
+      for c, size in ds_ep_aot.residual_set_bytes(p, s).items():
+        if c != p.C - 1:  # a one-layer chunk's set: its h beside what xla keeps
+          self.assertEqual(size, p.progs[c].build_stream("B").ref_bytes, c)
+          self.assertEqual(size, ds_ep_aot.residual_set_bytes(q, s)[c] + act, c)
+      walk = ds_ep_aot.hbm_walk(p, s, trace=True)
+      self.assertEqual(max(parts["residuals"] for _, parts in walk["trace"]), ds_ep_aot.live_residuals(p)[s][1])
+    self.assertIn("fb_order=phases", p.summary())
+    for c, desc in dict.fromkeys(p.dispatched()):
+      if any(k == "S" for k, _ in desc):
+        p.progs[c].program(desc).trace(*p._desc_avals(c, desc))
+
+  @testing.needs_devices(8, "two stages of fsdp 1 x ep 4")
+  @pytest.mark.scheduled_only
+  def test_dualpipev(self):
+    """DualPipeV, random routing, fsdp 1 x ep 4: with the fusion plan and without (one model, batch and monolith).
+    Measured (2026-12-12), either way: the loss the monolith's exactly; phases against the monolith worst leaf 1.7e-6,
+    decay leaf 1.2e-4 (xla's 1.7e-6, 1.7e-4); phases against xla 8.2e-7, 7.7e-5."""
+    memo = {}
+    for overlap in (True, False):
+      with self.subTest(overlap=overlap):
+        fb_orders_check(self, self.scfg(), overlap=overlap, memo=memo, **self.pkw())
+
+  @testing.needs_devices(8, "two stages of fsdp 1 x ep 4")
+  @pytest.mark.scheduled_only
+  def test_dualpipev_top_k(self):
+    """DualPipeV under top-k routing, fsdp 1 x ep 4, with the fusion plan.  Measured (2026-12-12): the loss exact;
+    phases against the monolith 2.2e-6, decay 1.3e-4 (xla's 2.3e-6, 1.3e-4); against xla 8.3e-7, 6.1e-5."""
+    fb_orders_check(self, self.scfg(random_routing=False), **self.pkw())
+
+  @pytest.mark.scheduled_only
+  def test_dualpipev_stage_axes(self):
+    """DualPipeV on stage_axes()'s stages -- fsdp 2 x ep 2 on 8 devices (the FSDP and EP collectives as permutes of
+    one peer), fsdp 1 x ep 2 on 4 -- random routing, with the fusion plan.  Measured at fsdp 2 x ep 2 (2026-12-12):
+    the loss exact; phases against the monolith 1.6e-6, decay 7.2e-5 (xla's 1.6e-6, 7.7e-5); against xla 7.9e-7,
+    4.7e-5."""
+    ax = testing.stage_axes()
+    fb_orders_check(self, self.scfg(**ax), **self.pkw(**ax))
+
+  @testing.needs_devices(8, "two stages of fsdp 1 x ep 4")
+  @pytest.mark.scheduled_only
+  def test_interleaved_pairs(self):
+    """Interleaved 1F1B with its steady state's pairs (V = 2, circular placement), random routing, fsdp 1 x ep 4.
+    Measured (2026-12-12): the loss 7.6e-8 from the monolith's under either order, phases' xla's exactly; phases
+    against the monolith 1.9e-6, decay 9.7e-5 (xla's 1.9e-6, 5.6e-5); against xla 7.8e-7, 8.3e-5."""
+    p = fb_orders_check(self, self.scfg(), **self.pkw(schedule="interleaved", placement="circular", pair_stages="all"))
+    self.assertTrue(p.schedule_name.startswith("interleaved"))
+
+  @pytest.mark.scheduled_only
+  def test_pairs_on_stage_1_precompiled(self):
+    """--pair-stages 1 (stage 0 runs A3 and B0 apart: B1 alone beside nothing), precompiled (every program lowered at
+    the abstract arguments `_desc_avals` gives, then run), under max_inflight 2 and with the residuals and h stash
+    offloaded to host memory between F1 and B1: the loss and every gradient leaf the same pipeline's bit for bit
+    without any of the three."""
+    ax = testing.stage_axes()
+    scfg = dataclasses.replace(self.scfg(**ax), fb_order="phases")
+    params, batch, runs = None, None, []
+    for extra in ({}, dict(max_inflight=2, offload_residuals=True)):
+      p = dsp.Pipeline(scfg, overlap=True, **self.pkw(pair_stages=(1,), **ax), **extra)
+      self.assertEqual({p.place[p.order[j][0]] for j in p.fuse}, {1})
+      if extra:
+        n, _ = p.precompile(threads=8)
+        self.assertGreater(n, 0)
+      params = params or init_params(p, jax.random.key(1))
+      batch = batch or p.synthetic_batch(3)
+      runs.append(pipeline_grads(p, params, batch))
+    self.assertEqual(runs[1][0], runs[0][0])
+    assert_same_trees(self, runs[1][1], runs[0][1], "precompiled, max_inflight 2, offloaded")
+
+  @testing.needs_devices(8, "two stages of fsdp 1 x ep 4")
+  @pytest.mark.scheduled_only
+  def test_cp2_ulysses(self):
+    """cp 2 (ulysses) on fsdp 1 x ep 4 (two CP groups a ring), M = 4, top-k: against the whole sequences.  Measured
+    (2026-12-12): the loss exact; phases 1.6e-6 max-rel, decay 1.1e-5 (xla's 1.6e-6, 1.4e-5); against xla 1.2e-6,
+    1.1e-5 (L2-rel)."""
+    cp_fb_orders(self, 2, "ulysses", DUALPIPEV)
+
+  @testing.needs_devices(8, "two stages of fsdp 1 x ep 4")
+  @pytest.mark.scheduled_only
+  def test_cp2_kv_gather_random_routing(self):
+    """cp 2 (kv_gather), random routing: against the monolith of the same context-parallel layers.  Measured
+    (2026-12-12): the loss exact; phases 4.0e-6, decay 4.0e-5 (xla's 3.7e-6, 3.9e-5); against xla 1.1e-6, 3.1e-5."""
+    cp_fb_orders(self, 2, "kv_gather", DUALPIPEV, random_routing=True)
+
+  @testing.needs_devices(8, "two stages of fsdp 1 x ep 4: cp 4 on an expert axis of 4")
+  @testing.slow
+  def test_cp4_kv_gather(self):
+    """cp 4 (kv_gather) on fsdp 1 x ep 4 (a CP group the ring), M = 8 (DualPipeV's 17 pairs), top-k.  Measured
+    (2026-12-12): the loss exact; phases 3.0e-6 max-rel, decay 2.1e-5 against the whole sequences (xla's the same);
+    against xla 1.0e-6, 3.3e-5."""
+    cp_fb_orders(self, 4, "kv_gather", DUALPIPEV)
+
+  @testing.needs_devices(8, "two stages of fsdp 1 x ep 4: cp 4 on an expert axis of 4")
+  @testing.slow
+  def test_cp4_ulysses_random_routing(self):
+    """cp 4 (ulysses), random routing: against the monolith.  Measured (2026-12-12): the loss exact; phases 3.1e-6,
+    decay 1.4e-4 (xla's 3.1e-6, 1.7e-4); against xla 9.9e-7, 4.9e-5."""
+    cp_fb_orders(self, 4, "ulysses", DUALPIPEV, random_routing=True)
+
+  @testing.needs_devices(8, "two stages of fsdp 2 x ep 2")
+  @testing.slow
+  def test_cp2_ulysses_fsdp2_ep2(self):
+    """cp 2 (ulysses) on fsdp 2 x ep 2 (a CP group an 'expert' pair), top-k.  Measured (2026-12-12): the loss exact;
+    phases 1.9e-6 max-rel, decay 2.2e-5 (xla's 1.9e-6, 1.9e-5); against xla 1.0e-6, 1.9e-5."""
+    cp_fb_orders(self, 2, "ulysses", DUALPIPEV, fsdp=2, ep=2)
+
+
+@testing.needs_devices(4)
+class QwenFbPhasesRefusals(unittest.TestCase):
+  """What --fb-order phases cannot run with, refused by message before anything is built: in the stage config
+  (DeepSeek-V3's layers, every batch split -- Lineage's, the intra one, the stream mode -- grad_reduce 'microbatch',
+  saved residuals, explicit sharding, tokamax's own-dtype accumulator), in the pipeline (an order without pairs, a
+  split backward, fsdp_scope 'repeat', prefetch pins, a chunk 0 without layers), and on the command line.  Nothing
+  compiles."""
+
+  def test_stage_config(self):
+    ph = dict(fb_order="phases")
+    q = qtiny_xla(layers=4, fsdp=1, ep=2)
+    with self.assertRaisesRegex(ValueError, "fb_order must be one of \\('xla', 'phases'\\), got 'auto'"):
+      dataclasses.replace(q, fb_order="auto")
+    cases = [
+        (tiny(), "DeepSeek-V3's layers"),
+        (dataclasses.replace(q, batch_split=True), "the intra batch split \\(batch_split_mode 'intra' halves"),
+        (dataclasses.replace(q, grad_reduce="microbatch"), "grad_reduce 'microbatch'"),
+        (dataclasses.replace(q, save_residuals=True), "save_residuals \\(the backward recomputes"),
+        (dataclasses.replace(q, shard_mode="explicit"), "shard_mode 'explicit'"),
+    ]
+    for scfg, why in cases:
+      with self.subTest(why=why), self.assertRaisesRegex(ValueError, "fb_order 'phases' cannot run with: .*" + why):
+        dataclasses.replace(scfg, **ph)
+    with self.assertRaisesRegex(ValueError, "fb_order 'phases' cannot run with: .*Lineage's batch split"):
+      dataclasses.replace(lineage_scfg(), **ph)
+    with self.assertRaisesRegex(ValueError, "batch_split_mode 'stream' \\(its stream programs are not driven"):
+      dataclasses.replace(q, batch_split=True, batch_split_mode="stream", **ph)
+    tk = dict(gmm_impl="tokamax", use_ragged_sort=False, inplace_dw=True, inplace_dw_any_dtype=True)
+    with self.assertRaisesRegex(ValueError, "an accumulator of its own dtype inside tokamax's dW kernel"):
+      dataclasses.replace(qtiny(layers=4, fsdp=1, ep=2, acc_dtype=jnp.float32, **tk), **ph)
+    self.assertEqual(dataclasses.replace(q, **ph).fb_order, "phases")
+
+  def test_pipeline(self):
+    scfg = dataclasses.replace(qtiny_xla(layers=4, **testing.stage_axes()), fb_order="phases")
+    kw = dict(n_stages=2, chunks_per_stage=2, n_micro=4, global_batch=16, seq=256)
+    for plan, why in (
+        (dict(schedule="breadth"), "an order without F&B pairs"),
+        (dict(schedule="1f1b", fsdp_scope="step"), "an order without F&B pairs"),
+        (dict(schedule="interleaved"), "an order without F&B pairs"),
+        (dict(schedule="dualpipev", placement="v", pair_stages=()), "an order without F&B pairs"),
+        (dict(schedule="dualpipev", placement="v", prefetch_pin="hn=c1"), "prefetch pins"),
+        (dict(schedule="interleaved", pair_stages="all", fsdp_scope="repeat"), "fsdp_scope 'repeat'"),
+        (dict(schedule="dualpipev", placement="v", layer_split=(0, 2, 1, 1)), "chunk\\(s\\) \\[0\\] without MoE layers"),
+    ):
+      with self.subTest(**{k: str(v) for k, v in plan.items()}):
+        with self.assertRaisesRegex(ValueError, "fb_order 'phases' cannot run with: .*" + why):
+          dsp.Pipeline(scfg, **{**kw, **plan})
+    zb = dict(kw, chunks_per_stage=1, schedule="zbh1", zb_split_last=True)  # (two stages: the last chunk splits)
+    with self.assertRaisesRegex(ValueError, "fb_order 'phases' cannot run with: .*a split backward"):
+      dsp.Pipeline(scfg, **zb)
+
+  def test_cli(self):
+    """--fb-order on the command line: the StageConfig's field (default xla); phases with a DeepSeek-V3 model refused
+    by build, an unknown order by the parser."""
+    ap = dsp.make_parser()
+    args = list(Q_TINY_ARGS) + "--schedule dualpipev --vv 2 --layer-split 1,1,1,1 --gbs 8 --mb 4".split()
+    self.assertEqual(ap.parse_args(args).fb_order, "xla")
+    p = dsp.build(ap.parse_args(args + ["--fb-order", "phases"]))
+    self.assertEqual((p.scfg.fb_order, p.schedule, len(p.fuse) > 0), ("phases", "dualpipev", True))
+    self.assertIn("sfb", "".join(p.program(op).__name__ for op in p.ops() if op.pair is not None))
+    with self.assertRaisesRegex(ValueError, "fb_order 'phases' cannot run with: DeepSeek-V3's layers"):
+      dsp.build(ap.parse_args("--layers 4 --stages 2 --vv 2 --schedule dualpipev --mb 4 --fb-order phases".split()))
+    with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+      ap.parse_args(args + ["--fb-order", "auto"])
 
 
 # ------------------------------------------------------------ the time-balanced FSDP plan (--fsdp-pieces time)

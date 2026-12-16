@@ -308,7 +308,9 @@ def residual_set_bytes(p, s):
   residuals its forward returns (`ChunkPrograms.res_bytes`): its `n_res`
   layer inputs, from which the backward recomputes the chunk, or under
   --save-residuals the VJP's residual leaves (`res_avals`), on which the
-  backward evaluates the VJP instead."""
+  backward evaluates the VJP instead, or under --fb-order phases what its
+  stream forward files beside the input, those layer inputs and each
+  layer's h (the backward's stream refs)."""
   act, tok = _shard_bytes(p._avals(s, "act")), _shard_bytes(p._avals(s, "tok"))
   return {
       c.index: (tok if c.first else act) + getattr(p.progs[c.index], "res_bytes", p.progs[c.index].n_res * act)

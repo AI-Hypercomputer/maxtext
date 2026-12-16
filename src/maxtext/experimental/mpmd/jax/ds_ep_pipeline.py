@@ -43,11 +43,16 @@ allows (schedule.stash_search).
 An F&B pair runs the forward of one microbatch and the backward of another,
 both of one stage, as ONE program (`ds_ep.compose` of the two parts), so XLA
 may overlap one's collectives and SparseCore work with the other's compute:
+`--schedule dualpipev` (DeepSeek's DualPipeV on V placement) pairs its steady
+state on the stages `--pair-stages` names (every stage unless it is given), and
 `--schedule interleaved` runs its steady state's F and B as pairs on the
 stages `--pair-stages` names (none unless it is given: Megatron-LM's combined
 1F1B, one microbatch's expert-parallel collectives beside another's compute).
-It takes `--stash` too: the stash modes of its fixed order under the budget
-(schedule.stash_modes).
+Each takes `--stash` too: the stash modes of its fixed order under the budget
+(schedule.stash_modes).  `--fb-order phases` (the Qwen3.5 family) orders each
+pair's program explicitly instead: the forward's segments beside the
+backward's, one optimization barrier a slot (ds_ep.stream_pair), every forward
+and backward of the order in that stream form.
 
 The driver is one Python thread that only enqueues: nothing in `step` blocks,
 so every device's FIFO queue is kept full and idle time on a device can only
@@ -739,8 +744,10 @@ def cp_unrows(rows, cp, n_dev):
 # ----------------------------------------------------------------- schedule
 # The named schedules (--schedule).  build_schedule makes ORDER_SCHEDULES from
 # the placement alone; Pipeline makes the rest itself: stash sizes its stash
-# sets by building their programs, and interleaved (Megatron's per-stage
-# order) hands out stash modes and pairs its steady state where asked.
+# sets by building their programs, and dualpipev (DeepSeek's DualPipeV on V
+# placement) and interleaved (Megatron's interleaved 1F1B), each written per
+# stage, hand out stash modes and pair their steady states where asked
+# (dualpipev on every stage by default, interleaved on none).
 ORDER_SCHEDULES = ("gpipe", "1f1b", "search", "timed", "breadth", "zbh1", "zbh2")
 # The zero-bubble schedules (Qi et al., "Zero Bubble Pipeline Parallelism") on one chunk a stage, each middle chunk's
 # backward split into I (the input gradient, with the recompute it needs) and W (the weight gradients, run later):
@@ -753,7 +760,9 @@ ORDER_SCHEDULES = ("gpipe", "1f1b", "search", "timed", "breadth", "zbh1", "zbh2"
 # runs the forward, head, loss and input gradient (AI), a W of its own its layers' weight gradients, later
 # (ds_ep.ChunkPrograms.build_split_last).  At 2 stages without it nothing splits, and zbh1 is 1F1B's order.
 ZB_SCHEDULES = ("zbh1", "zbh2")
-SCHEDULES = ORDER_SCHEDULES + ("stash", "interleaved")
+# The schedules that pair F and B on stages (`pair_stages`, --pair-stages): each a fixed per-stage construction.
+PAIR_SCHEDULES = ("dualpipev", "interleaved")
+SCHEDULES = ORDER_SCHEDULES + ("stash",) + PAIR_SCHEDULES
 # The schedule a Pipeline runs when given none (schedule None, no --schedule),
 # on either placement: breadth, MaxText's order.  A stage runs a chunk's M
 # microbatches back to back, so a microbatch's crossings overlap the other
@@ -933,7 +942,7 @@ def build_schedule(schedule, n_chunks, n_micro, place, costs=None, *, zb_wbuf_ca
   elif schedule in SCHEDULES:
     raise ValueError(
         f"schedule {schedule!r} is built by Pipeline, not build_schedule: Pipeline sizes "
-        "its stash sets (stash) or merges its per-stage streams (interleaved)"
+        "its stash sets (stash) or merges its per-stage streams (dualpipev, interleaved)"
     )
   else:
     raise ValueError(
@@ -1166,9 +1175,10 @@ class Pipeline:
     (see schedule.py's memory note: the stash backwards' extra temporaries
     come on top, and the 4.5 GiB default is a placeholder until a TPU
     `--mem-report` sweep sets it), optionally under `stash_caps`
-    live sets per chunk -- or, under `interleaved`, the stash modes of its
-    fixed order under the same budget and caps (`sched.stash_modes`; there a
-    chunk left off `stash_caps` is uncapped, where `stash` never stashes it).  `modes` ({(c, m): policy}) and `fuse` (the
+    live sets per chunk -- or, under `dualpipev` / `interleaved`, the stash
+    modes of their fixed order under the same budget and caps
+    (`sched.stash_modes`; there a chunk left off `stash_caps` is uncapped,
+    where `stash` never stashes it).  `modes` ({(c, m): policy}) and `fuse` (the
     order indices j whose op runs with order[j+1] as one F&B program) ride
     along with a custom order (`schedule` as a list).  `init_by_chunk`:
     `init` seeds each chunk's weights from its index alone, so they do not
@@ -1176,11 +1186,12 @@ class Pipeline:
     each stage's last gradient write free for rs_self (`_plan_overlap`);
     None = under V and for `interleaved` (no earlier plan to keep), so circular
     breadth / search / timed / stash keep the plans they have always made.
-    `pair_stages`: the stages `interleaved` pairs on -- 'all' every stage, ()
-    none, else the stages listed; None, its default, none: its order stays
-    Megatron's own unless its pairs are asked for
-    (`sched.megatron_interleaved`).  No other schedule takes any (a custom
-    order names its pairs in `fuse`);
+    `pair_stages`: the stages `dualpipev` / `interleaved` pair on -- 'all'
+    every stage, () none, else the stages listed; None, each schedule's
+    default: every stage under `dualpipev` (`sched.dualpipe_v`), none under
+    `interleaved`, whose order stays Megatron's own unless its pairs are
+    asked for (`sched.megatron_interleaved`).  No other schedule takes any (a
+    custom order names its pairs in `fuse`);
     `pair_gain`: what a pair saves over its two programs run back to back
     (ms; None: the cost table's 'pair_gain', else 0), which the simulation
     prices.  `stage_ep_collectives`: one of
@@ -1457,12 +1468,13 @@ class Pipeline:
         )
     if scfg.cp > 1 and ds_ep.is_qwen(cfg):
       # A Qwen3.5-family model's context-parallel layers run in the plain forward and backward programs, under any
-      # order of them; the schedules that build other programs -- a split backward, F&B pairs, the stash scheduler's
-      # remat search, saved residuals -- are not held against them: refused here, before anything is built.
+      # order of them, and in F&B pairs of them (DualPipeV's, interleaved 1F1B's, a custom order's `fuse`: each pair
+      # those two programs' parts composed, ds_ep.compose -- held against the whole sequences at cp 2 and 4, unsplit
+      # and under batch split: ds_ep_qwen_test.QwenContextParallelPairs); the schedules that build other programs --
+      # a split backward, the stash scheduler's remat search, saved residuals -- are not held against them: refused
+      # here, before anything is built.
       named = schedule if isinstance(schedule, str) else None
       custom = [op[1] for op in schedule] if isinstance(schedule, (list, tuple)) else []
-      pairs = pair_stages == "all" if isinstance(pair_stages, str) else bool(pair_stages)  # None, (), []: no pairs
-      paired = bool(fuse) or (named == "interleaved" and pairs)
       bad = [
           what
           for what, on in (
@@ -1470,7 +1482,6 @@ class Pipeline:
                   "a split backward (I / W ops: zbh1, zbh2 or a custom order's)",
                   named in ZB_SCHEDULES or any(k in ("I", "W") for k in custom),
               ),
-              ("F&B pairs (a forward and a backward in one program)", paired),
               ("schedule 'stash' (its search of remat orders)", named == "stash"),
               ("save_residuals (the forward keeps its VJP's residuals)", scfg.save_residuals),
           )
@@ -1479,7 +1490,7 @@ class Pipeline:
       if bad:
         raise ValueError(
             f"cp={scfg.cp} on a Qwen3.5-family model: its context-parallel layers run in the plain forward and "
-            "backward programs, under any order of them, not in " + "; nor in ".join(bad)
+            "backward programs and their F&B pairs, under any order of them, not in " + "; nor in ".join(bad)
         )
     # The zero-bubble schedules: one chunk a stage, and what no split backward runs under, refused before anything
     # is built (a custom order of I and W ops once it is normalized, below).
@@ -2050,11 +2061,11 @@ class Pipeline:
     # F&B pairs run as one program: order[j] and order[j+1] for j in fuse
     self.fuse = frozenset()
     self.pair_gain = float(self.costs.get("pair_gain", 0.0) if pair_gain is None else pair_gain)
-    # -> what megatron_interleaved takes: None every stage, () none, else the stages
-    if pair_stages is not None and not (isinstance(schedule, str) and schedule == "interleaved"):
+    # -> what the stream builders take: None every stage, () none, else the stages
+    if pair_stages is not None and not (isinstance(schedule, str) and schedule in PAIR_SCHEDULES):
       raise ValueError(
-          f"pair_stages {pair_stages!r}: only schedule 'interleaved' pairs F and B on stages (a custom order "
-          "names its pairs in `fuse`)"
+          f"pair_stages {pair_stages!r}: only schedules 'dualpipev' and 'interleaved' pair F and B on stages (a "
+          "custom order names its pairs in `fuse`)"
       )
     if isinstance(pair_stages, str) and pair_stages == "all":
       pair_stages = None
@@ -2062,9 +2073,9 @@ class Pipeline:
       pair_stages = tuple(sorted(set(pair_stages)))
       if any(not 0 <= s < n_stages for s in pair_stages):
         raise ValueError(f"pair_stages {pair_stages}: stages are 0..{n_stages - 1}")
-    else:
+    elif schedule == "interleaved":
       pair_stages = ()  # Megatron's order as it is, unless its pairs are asked for
-    self.pair_stages = pair_stages
+    self.pair_stages = pair_stages  # (None, dualpipev's default: every stage)
     if isinstance(schedule, (list, tuple)):
       self.order = list(schedule)  # normalized above
       self.modes = {tuple(k): v for k, v in (modes or {}).items() if v != "r"}
@@ -2078,28 +2089,34 @@ class Pipeline:
       )
     elif modes or fuse:
       raise ValueError("modes and fuse ride along with a custom order (schedule as a list)")
-    elif stash != "none" and schedule not in ("stash", "interleaved"):
-      raise ValueError(f"stash {stash!r} needs schedule stash or interleaved (or a custom order with modes)")
-    elif schedule == "interleaved":
-      # Megatron-LM's interleaved 1F1B, with its steady state's F&B pairs if
-      # asked for, as per-stage streams; `merge` lists them as one order
-      # (`fuse`: each pair's F), and with `stash` the order's stash modes are
-      # handed out under the budget.
+    elif stash != "none" and schedule not in ("stash",) + PAIR_SCHEDULES:
+      raise ValueError(f"stash {stash!r} needs schedule stash, dualpipev or interleaved (or a custom order with modes)")
+    elif schedule in PAIR_SCHEDULES:
+      # A fixed per-stage construction -- DeepSeek's DualPipeV with its F&B
+      # pairs, Megatron-LM's interleaved 1F1B with its steady state's if asked
+      # for -- as per-stage streams; `merge` lists them as one order (`fuse`:
+      # each pair's F), and with `stash` the order's stash modes are handed out
+      # under the budget.
       cost, xfer, g = sched.cost_table(self.costs, C), self.costs["xfer"], self.pair_gain
-      if placement != "circular":
-        raise ValueError(f"schedule interleaved runs on placement 'circular', not {placement!r}")
-      # interleave_group: Megatron's microbatch_group_size_per_vp_stage (None: n_stages).  At S per group a
-      # microbatch's forward comes round to rank 0's next chunk just in time when the boundary copies cost
-      # nothing; on GB200 nodes (a 470 MB DeepSeek-V3 activation a hop, ~3 ms over remote direct memory access)
-      # every chunk switch stalled the 16-stage pipeline ~200 ms, twice in each 4.6 s round (megatron_interleaved).
-      streams = sched.megatron_interleaved(
-          n_stages, chunks_per_stage, n_micro, group=interleave_group, pair_stages=pair_stages
-      )
-      head = (
-          "interleaved (Megatron"
-          + ("" if interleave_group in (None, n_stages) else f", groups of {interleave_group}")
-          + ")"
-      )
+      if schedule == "dualpipev":
+        if placement != "v":
+          raise ValueError(f"schedule dualpipev runs on placement 'v', not {placement!r}")
+        streams, head = sched.dualpipe_v(n_stages, n_micro, zb=False, pair_stages=pair_stages), "dualpipev"
+      else:
+        if placement != "circular":
+          raise ValueError(f"schedule interleaved runs on placement 'circular', not {placement!r}")
+        # interleave_group: Megatron's microbatch_group_size_per_vp_stage (None: n_stages).  At S per group a
+        # microbatch's forward comes round to rank 0's next chunk just in time when the boundary copies cost
+        # nothing; on GB200 nodes (a 470 MB DeepSeek-V3 activation a hop, ~3 ms over remote direct memory access)
+        # every chunk switch stalled the 16-stage pipeline ~200 ms, twice in each 4.6 s round (megatron_interleaved).
+        streams = sched.megatron_interleaved(
+            n_stages, chunks_per_stage, n_micro, group=interleave_group, pair_stages=pair_stages
+        )
+        head = (
+            "interleaved (Megatron"
+            + ("" if interleave_group in (None, n_stages) else f", groups of {interleave_group}")
+            + ")"
+        )
       self.order, self.fuse, _ = sched.merge(streams, self.place, cost, xfer, g, n_micro=n_micro)
       est = ""
       if stash != "none":
@@ -2111,9 +2128,9 @@ class Pipeline:
       mk = sched.timed_simulate(
           self.order, self.place, cost, xfer, fuse_last=True, modes=self.modes, fuse=self.fuse, pair_gain=g
       )[0]
-      on = "every stage" if pair_stages is None else f"stages {list(pair_stages)}"
-      # (it names its pairs only where they were asked for: an unpaired run keeps its name)
-      pairs = "" if pair_stages == () else f" pairs {len(self.fuse)} ({on}, gain {g:g} ms)"
+      on = "every stage" if pair_stages is None else f"stages {list(pair_stages)}" if pair_stages else "no stage"
+      # (interleaved names its pairs only where they were asked for: an unpaired run keeps its name)
+      pairs = "" if schedule == "interleaved" and pair_stages == () else f" pairs {len(self.fuse)} ({on}, gain {g:g} ms)"
       self.schedule_name = (
           head
           + pairs
@@ -2168,7 +2185,8 @@ class Pipeline:
     # would fail halfway through a step, after buffers were donated.
     sched.validate(self.order, self.place, n_micro, modes=self.modes, fuse=self.fuse)
     if scfg.lineage_split and (ab := sorted(j for j in self.fuse if self.order[j][0] == C - 1)):
-      # (A custom order's: interleaved never pairs the last chunk's fused program.)
+      # (DualPipeV's on the stage holding chunk 0, or a custom order's: interleaved never pairs the last chunk's
+      # fused program.)
       # An F&B pair whose F is the last chunk's fused forward + backward pairs two of Lineage's backwards in one
       # program, which XLA compiles with an all-reduce of both chunks' layer gradients over 'fsdp' (bf16; 257 MiB a
       # program at D 1024, 2 + 2 MoE layers, TPU7x, libtpu 0.0.46), each kept on one device after: the values stay
@@ -2178,10 +2196,23 @@ class Pipeline:
           f"batch_split on Lineage's layers: F&B pairs of the last chunk's fused program with another "
           f"chunk's backward ({', '.join(self.op_name(j) + '&' + self.op_name(j + 1) for j in ab[:3])}"
           f"{', ...' if len(ab) > 3 else ''}) run two of Lineage's backwards in one program, which XLA "
-          "compiles with an all-reduce of their weight gradients over 'fsdp': leave them out of `fuse`"
+          "compiles with an all-reduce of their weight gradients over 'fsdp': "
+          + (
+              f"pair on stages other than {self.place[C - 1]} (pair_stages, --pair-stages) or take another schedule"
+              if isinstance(schedule, str)
+              else "leave them out of `fuse`"
+          )
       )
     if scfg.stream_split:
       self._refuse_stream()
+    # fb_order 'phases': every forward and backward of a chunk but the last runs its stream form, F1 / B1, and each
+    # F&B pair the paired program (`ops`); between a microbatch's F1 and its B1 the step holds its stream refs --
+    # the chunk input and what F1 files, {key: value} (`_put_F`) -- which B1 takes in its order (`_take_B`): the
+    # keys {chunk: ds_ep.ChunkPrograms.stream_refs()}
+    self.stream_refs = {}
+    if scfg.fb_phases:
+      self._refuse_fb_phases()
+      self.stream_refs = {c: self.progs[c].stream_refs() for c in range(C - 1)}
     # -- the split backward (the zero-bubble schedules): the chunks whose backwards the order runs as I and W build
     # their two halves (ds_ep.ChunkPrograms.build_split: one trace of the chunk's backward, one I, and the W of its
     # first gradient write, which starts its accumulator -- the others add to it; a split last chunk's AI and W,
@@ -2253,7 +2284,7 @@ class Pipeline:
       if self.fuse:
         raise ValueError(
             "fsdp_scope 'repeat' folds its gathers into single-op programs: an order with F&B "
-            "pairs (interleaved with pair_stages, a custom fuse) has no place for them"
+            "pairs (dualpipev, interleaved with pair_stages, a custom fuse) has no place for them"
         )
       self.pf_plan = {}
       self.pf_gathers, self.release_at, self.visits, self.gather_slots, self.pf_fallback = self._plan_repeat()
@@ -2752,6 +2783,42 @@ class Pipeline:
         "batch_split_mode 'stream': the pipeline's step loop does not drive the stream programs yet "
         "(ds_ep.ChunkPrograms.build_stream builds a chunk's): run batch_split_mode 'intra'"
     )
+
+  def _refuse_fb_phases(self):
+    """fb_order 'phases' (ds_ep.StageConfig.fb_order), once the order is built and validated: what its programs
+    cannot run with in this pipeline, refused by message, all at once.  (The stage config's own -- DeepSeek-V3's
+    layers, a batch split, grad_reduce 'microbatch', saved residuals, explicit sharding -- StageConfig refuses.)"""
+    empty = [ch.index for ch in self.chunks if not ch.last and (not ch.layers or ch.dense)]
+    bad = [
+        why
+        for why, hit in (
+            (
+                "an order without F&B pairs (nothing to order: --schedule dualpipev, interleaved with --pair-stages, "
+                "or a custom order's fuse)",
+                not self.fuse,
+            ),
+            (
+                "a split backward (I and W ops: zbh1, zbh2, a custom order's)",
+                any(k in ("I", "W") for _, k, _ in self.order),
+            ),
+            ("stash modes (--stash, a custom order's modes)", bool(self.modes) or self.stash_policy != "none"),
+            (
+                f"fsdp_scope {self.fsdp_scope!r} (it folds its gathers into single-op programs: no F&B pair)",
+                self.fsdp_scope == "repeat",
+            ),
+            (
+                "prefetch pins (--prefetch-pin: a pin ties a gather to a point of a remat forward's layers)",
+                self.prefetch_pin != "off",
+            ),
+            (
+                f"chunk(s) {empty} without MoE layers before the last (a layer split's 0 at chunk 0): no stream form",
+                bool(empty),
+            ),
+        )
+        if hit
+    ]
+    if bad:
+      raise ValueError("fb_order 'phases' cannot run with: " + "; ".join(bad))
 
   def _visits(self):
     """Each stage's visits: maximal runs of one chunk's ops in the stage's
@@ -3402,6 +3469,7 @@ class Pipeline:
     if overlap in self._ops:
       return self._ops[overlap]
     pd, C, out = ds_ep.pdesc, self.C, []
+    phases = self.scfg.fb_phases  # every F / B of a chunk but the last in its stream form, each pair phase-ordered
     # A gather rides after the op's own part (and a backward's reduce-scatter)
     # a gather of the whole chunk takes no leaf list (the program the first plans named); one host's group of fewer
     # leaves -- the chunk's routed experts read in place (`direct`) -- names them.  Under fsdp_pieces 'time' a host
@@ -3444,7 +3512,11 @@ class Pipeline:
       if k == "F":
         self_pf = overlap and j == self.self_pf_at
         pin = self.pins.get(j) if overlap else None
-        desc = (pd("F", stash=md, self_leaves=self.routed_leaves if self_pf else None, pin=pin),)
+        own = self.routed_leaves if self_pf else None
+        if phases:  # F1: the forward's stream form, filing its refs for B1 (prefetch pins and stash modes refused)
+          desc = (pd("S", phase="F", role=ds_ep.STREAM_SOLO, self_leaves=own),)
+        else:
+          desc = (pd("F", stash=md, self_leaves=own, pin=pin),)
         if pf:
           desc += gather(j, pf)
         out.append(Op(j, c, k, m, s, desc, stash=md, self_pf=self_pf, pf=pf, pin=pin, pf_pieces=pcs(self.pf_pieces, j)))
@@ -3454,7 +3526,10 @@ class Pipeline:
         # embed_bwd 'storage' (`table_reads`): chunk 0's backward visit takes the table in its storage layout
         table = "storage" if overlap and j in self.table_reads else None
         ctie = overlap and j in self.combine_ties  # a combine tie (`combine_ties`): its collectives wait for the combine
-        desc = (pd("B", stash=md, acc=acc, rs_self=rs_self, table=table, ctie=ctie),)
+        if phases:  # B1: each layer's backward just in time from F1's refs (ties and stash modes refused)
+          desc = (pd("S", phase="B", role=ds_ep.STREAM_SOLO, acc=acc, rs_self=rs_self, table=table),)
+        else:
+          desc = (pd("B", stash=md, acc=acc, rs_self=rs_self, table=table, ctie=ctie),)
         if rs:
           desc += (reduce(j, rs),)
         if pf:
@@ -3511,13 +3586,19 @@ class Pipeline:
     for j in sorted(self.fuse):
       # One program of both: the F's part (A for the last chunk) and then the
       # backward's, taken from its own chunk (`peer`) on the same stage mesh.
-      # The plan folds nothing into either half.
+      # The plan folds nothing into either half.  Under fb_order 'phases' an F's
+      # pair is the paired program (ds_ep.ChunkPrograms._stream_pair_part: F1's
+      # segments beside B1's, slot by slot); the fused last chunk's, which has no
+      # stream form, stays its A part composed with B1.
       f, b = out[j], out[j + 1]
       if len(f.desc) != 1 or len(b.desc) != 1 or f.self_pf or b.rs_self is not None:
         raise AssertionError(f"the fusion plan put a collective into the pair at order[{j}]")
       ((kind, kw),) = b.desc
       peer = self.progs[b.c] if b.c != f.c else None
-      out[j] = dataclasses.replace(f, pair=f.desc + (pd(kind, peer=peer, **dict(kw)),))
+      if phases and f.c != C - 1:
+        out[j] = dataclasses.replace(f, pair=(pd("S", phase="FB", role=ds_ep.STREAM_PAIR, acc=b.acc, bwd=peer),))
+      else:
+        out[j] = dataclasses.replace(f, pair=f.desc + (pd(kind, peer=peer, **dict(kw)),))
     self._ops[overlap] = out
     return out
 
@@ -3614,7 +3695,12 @@ class Pipeline:
       ch = pr.ch
       s = ch.stage
       w, x, i32 = A(s, "compute", ch), A(s, "tok" if ch.first else "act"), A(s, "scalar_i")
-      if kind == "F" and "self_leaves" in kw:
+      if kind == "S" and kw["phase"] == "FB":  # a paired program (fb_order 'phases'): F1's, then the B1's
+        out += list(pr.pair_avals(kw.get("acc", False), kw.get("bwd")))
+      elif kind == "S":  # F1 or B1 (fb_order 'phases'), or a stream role's program
+        opts = {k: kw[k] for k in ("acc", "self_leaves", "rs_self", "table") if k in kw}
+        out += list(pr.stream_avals(kw["role"], kw["phase"], **opts))
+      elif kind == "F" and "self_leaves" in kw:
         idx = kw["self_leaves"]
         cl, sl = jax.tree.leaves(w), jax.tree.leaves(A(s, "storage", ch))
         out += [[cl[i] for i in range(len(cl)) if i not in idx], x, i32, [sl[i] for i in idx]]
@@ -3966,20 +4052,26 @@ class Pipeline:
     return [b / 2**30 for b in peak]
 
   def zb_sims(self):
-    """The microbatch loop simulated (sched.timed_simulate, this pipeline's program costs) for this order and, on
-    the same placement, 1F1B's and breadth's -> {name: ms}: what the zero-bubble schedules are measured against."""
-    C, M, place = self.C, self.M, self.place
+    """The microbatch loop simulated (sched.timed_simulate, this pipeline's program costs) for this order -- with its
+    F&B pairs, stash modes and pair gain, as the summary's line simulates it (a custom order may carry them: DualPipeV's
+    zero-bubble streams, sched.dualpipe_v(zb=True), pair on every stage) -- and, on the same placement, 1F1B's and
+    breadth's -> {name: ms}: what the zero-bubble schedules are measured against."""
+    C, M, place, xfer = self.C, self.M, self.place, self.costs["xfer"]
     cost = sched.cost_table(self.costs, C)
-    orders = {"order": self.order, "1f1b": sched.one_f_one_b(C, M, place), "breadth": sched.breadth_first(C, M, place)}
-    return {
-        name: round(sched.timed_simulate(o, place, cost, self.costs["xfer"], fuse_last=True)[0], 3)
-        for name, o in orders.items()
+    sims = {
+        "order": sched.timed_simulate(
+            self.order, place, cost, xfer, fuse_last=True, modes=self.modes, fuse=self.fuse, pair_gain=self.pair_gain
+        )[0]
     }
+    for name, o in (("1f1b", sched.one_f_one_b(C, M, place)), ("breadth", sched.breadth_first(C, M, place))):
+      sims[name] = sched.timed_simulate(o, place, cost, xfer, fuse_last=True)[0]
+    return {name: round(ms, 3) for name, ms in sims.items()}
 
   def zb_record(self):
     """The run record's 'zb' block (main), under a split backward (None otherwise): the split chunks; each one's W
     buffer (GiB per microbatch per device) and what it holds -- the crossing set's bytes, the arguments of I its W
-    reads (Split.kept) -- and the cut's size; the cap on pending W buffers; whether the step loop paces the I's (a
+    reads (Split.kept) -- and the cut's size; the cap on pending W buffers zbh1 / zbh2's order was built under (None:
+    no cap, as for a custom order of I and W ops, which no cap bounds); whether the step loop paces the I's (a
     TPU VM's own client, McJAX: `pace_i`; Pathways' is not paced); per stage the peak pending W buffers and their
     GiB, per chunk the peak residual sets; the I / W costs the schedule was priced with; and the simulated microbatch
     loop of this order against 1F1B's and breadth's (`zb_sims`)."""
@@ -4009,7 +4101,7 @@ class Pipeline:
         "schedule": self.schedule_name,
         "split_chunks": list(self.split_chunks),
         "split_last": self.split_last,
-        "wbuf_cap": self.zb_wbuf_cap,
+        "wbuf_cap": self.zb_wbuf_cap if self.schedule in ZB_SCHEDULES else None,
         "paced": self.pace_i,
         "chunks": chunks,
         "peak_wbufs": sched.peak_wbufs(self.order, self.place),
@@ -4454,7 +4546,10 @@ class Pipeline:
   def _take_F(self, st, op):
     c, m, s = op.c, op.m, op.s
     x = st.toks[m] if c == 0 else st.act.pop((c, m))
-    args = [st.wc[s][self.slot[c]], x, self.seeds[s][m]]
+    if c in self.stream_refs:  # F1 (fb_order 'phases'): (w, x, refs, seeds), no refs read back
+      args = [st.wc[s][self.slot[c]], x, (), (self.seeds[s][m],)]
+    else:
+      args = [st.wc[s][self.slot[c]], x, self.seeds[s][m]]
     if op.self_pf:  # w is the chunk's other leaves; gather its routed experts here
       sl = jax.tree.leaves(st.params[s][self.slot[c]])
       args.append([sl[i] for i in self.routed_leaves])
@@ -4555,7 +4650,13 @@ class Pipeline:
       st.wc[s][slot[c]] = jax.tree.unflatten(self.treedef[c], full)
     if op.pf:
       self._install(st, op, out.pop(0))
-    st.res[(c, m)] = self._offload((x, r)) if self.offload_residuals else (x, r)
+    if c in self.stream_refs:  # F1's refs (fb_order 'phases'), with the chunk input: {key: value} (`stream_refs`)
+      entry, f_keys, _ = self.stream_refs[c]
+      res = dict(zip(f_keys, r, strict=True))
+      res[entry] = x
+    else:
+      res = (x, r)
+    st.res[(c, m)] = self._offload(res) if self.offload_residuals else res
     self._file(st.act, (c + 1, m), s, self.place[c + 1], y)
 
   @staticmethod
@@ -4611,6 +4712,12 @@ class Pipeline:
 
   def _take_B(self, st, op):
     c, m, s = op.c, op.m, op.s
+    if c in self.stream_refs:  # B1 (fb_order 'phases'): (w, dy, refs[, gacc], seeds), the refs in its order
+      got = self._restore(st.res.pop((c, m)))
+      args = [st.wc[s][self.slot[c]], st.cotangents.pop((c, m)), tuple(got[k] for k in self.stream_refs[c][2])]
+      args += [st.gacc[c]] if op.acc else []
+      args.append((self.seeds[s][m],))
+      return args + self._acc_tail_args(st, op) + self._pf_args(st, op)
     x, r = self._restore(st.res.pop((c, m)))
     args = [st.wc[s][self.slot[c]], x, r]
     args += [st.stash.pop((c, m))] if op.stash else []
@@ -5012,6 +5119,12 @@ class Pipeline:
         f'{f" (cp={self.cp}: {self.rows} rows of {self.row_len}{self._cp_attn_note()})" if self.cp > 1 else ""}, '
         f"schedule={self.schedule_name}"
         + (
+            ", fb_order=phases (every F / B in its stream form, each F&B pair one program of slots: the forward's "
+            "segments beside the backward's; the fused last chunk's pairs its program beside the backward's)"
+            if self.scfg.fb_phases
+            else ""
+        )
+        + (
             ", fsdp_scope=repeat (a chunk's weights gathered per visit, released after it)"
             if self.fsdp_scope == "repeat"
             else ""
@@ -5080,7 +5193,10 @@ class Pipeline:
     )
     if self.split_chunks:
       sims = self.zb_sims()
-      cap = "no cap" if self.zb_wbuf_cap is None else f"cap {self.zb_wbuf_cap}"
+      if self.schedule not in ZB_SCHEDULES:  # zb_wbuf_cap bounds zbh1 / zbh2's orders, built under it, alone
+        cap = "a custom order: no cap"
+      else:
+        cap = "no cap" if self.zb_wbuf_cap is None else f"cap {self.zb_wbuf_cap}"
       lines.append(
           f"  split backward (I / W) on chunks {self.split_chunks}: W buffer "
           f"{[round(self.wbuf_bytes[c] / 2**30, 3) for c in self.split_chunks]} GiB per microbatch per device; peak "
@@ -5551,10 +5667,10 @@ def split_costs(table, layer_split, remat_last=False):
 
 
 def default_costs(device_kind, scfg):
-  """The program costs `--schedule timed / stash / interleaved` start from
-  (any `--costs` key overrides them): TPU7x ones (TPU7X_COSTS) anywhere but
-  a v6e, and on a v6e the medians measured with the megablox tiles `scfg`
-  runs (ds_ep.TILES):
+  """The program costs `--schedule timed / stash / dualpipev / interleaved`
+  start from (any `--costs` key overrides them): TPU7x ones (TPU7X_COSTS)
+  anywhere but a v6e, and on a v6e the medians measured with the megablox
+  tiles `scfg` runs (ds_ep.TILES):
 
     v6e        V6E_TILES_COSTS, measured with them.
     clamped    V6E_TILES_COSTS, though never measured: the schedulers read
@@ -5978,15 +6094,18 @@ def build(a, meshes=None, aot=False, stage_lineage_sparsecore=None, proxy=None, 
   describe, on `meshes` (default: stage_meshes of --layout; `aot`: a topology this process does not own; `proxy`:
   planned for one Pathways client, Pipeline's), with `scfg_overrides` replacing StageConfig fields and
   `stage_lineage_sparsecore` libtpu's per-stage answers for Lineage's SparseCore regions (Pipeline; ds_ep_aot's).
-  It refuses --pair-stages / --pair-gain outside --schedule interleaved and --batch-split-impl native for DeepSeek-V3
-  on TPU (`native_split_refusal`), and under --batch-split on Lineage's layers every flag they cannot run that the
-  flags alone decide, at once (`lineage_problems`), before building anything."""
+  It refuses --pair-stages / --pair-gain outside --schedule dualpipev / interleaved and --batch-split-impl native for
+  DeepSeek-V3 on TPU (`native_split_refusal`), and under --batch-split on Lineage's layers every flag they cannot run
+  that the flags alone decide, at once (`lineage_problems`), before building anything; an F&B pair of the last
+  chunk's fused program with a backward there, which only the built schedule shows, Pipeline refuses as it plans the
+  pairs."""
   a = split_defaults(argparse.Namespace(**vars(a)))  # a copy: the caller's flags stay as given
   cfg = model_config(a)
-  if a.schedule != "interleaved" and (getattr(a, "pair_stages", None), getattr(a, "pair_gain", None)) != (None, None):
+  pair_flags = (getattr(a, "pair_stages", None), getattr(a, "pair_gain", None)) != (None, None)
+  if a.schedule not in PAIR_SCHEDULES and pair_flags:
     raise ValueError(
-        "--pair-stages / --pair-gain: the F&B pairs of --schedule interleaved's steady state, which no other "
-        f"schedule runs (--schedule {a.schedule or DEFAULT_SCHEDULE})"
+        "--pair-stages / --pair-gain: the F&B pairs of --schedule dualpipev's or interleaved's steady state, which no "
+        f"other schedule runs (--schedule {a.schedule or DEFAULT_SCHEDULE})"
     )
   if (why := native_split_refusal(a, None if meshes is None else [m.devices.flat[0] for m in meshes])) is not None:
     raise ValueError(why)
@@ -6059,6 +6178,7 @@ def build(a, meshes=None, aot=False, stage_lineage_sparsecore=None, proxy=None, 
       batch_split=getattr(a, "batch_split", False),
       batch_split_impl=a.batch_split_impl,
       batch_split_mode=mode,
+      fb_order=getattr(a, "fb_order", "xla"),
       lineage_capacity_factor=getattr(a, "lineage_capacity_factor", ds_ep_lineage.CAPACITY_FACTOR),
       split_dw=getattr(a, "split_dw", "acc"),
       expert_weights=getattr(a, "expert_weights", "stacked"),
@@ -6066,7 +6186,7 @@ def build(a, meshes=None, aot=False, stage_lineage_sparsecore=None, proxy=None, 
   if scfg_overrides:
     scfg = dataclasses.replace(scfg, **scfg_overrides)
   caps = getattr(a, "stash_caps", "")
-  placement = getattr(a, "placement", None) or "circular"
+  placement = getattr(a, "placement", None) or ("v" if a.schedule == "dualpipev" else "circular")
   return Pipeline(
       scfg,
       n_stages=a.stages,
@@ -6131,7 +6251,8 @@ def parse_layer_split(spec):
 def parse_pair_stages(spec):
   """`--pair-stages` -> Pipeline's pair_stages: 'all' (every stage), 'none'
   (no pairs) or a comma list of stages, e.g. '1' or '0,1'; None, the flag
-  left out, is interleaved's default (none)."""
+  left out, is the schedule's default (every stage under dualpipev, none
+  under interleaved)."""
   if spec is None or spec == "all":
     return spec
   if spec in ("none", ""):
@@ -6799,7 +6920,9 @@ def make_parser():
       "plus up to --zb-wbuf-cap pending W buffers a stage (a W buffer: about 3.6 GiB a device per DeepSeek-V3 MoE "
       "layer at 4096 tokens a device); stash the HBM-budgeted "
       "stash scheduler (--stash, "
-      "--stash-budget-gib); interleaved Megatron-LM's "
+      "--stash-budget-gib); dualpipev DeepSeek's DualPipeV (--placement v, its default there; --vv 2, --mb >= "
+      "2 x --stages; F&B pairs in its steady state on --pair-stages, every stage by default; a stage holds at most "
+      "2 x --stages + 1 residual sets whatever --mb); interleaved Megatron-LM's "
       "interleaved 1F1B (circular placement, --vv >= 2, --mb a multiple of --stages; F&B pairs "
       "in its steady state on --pair-stages); breadth "
       "MaxText's circular-pipeline order: each stage runs a chunk's forward for every "
@@ -6831,28 +6954,43 @@ def make_parser():
       "--placement",
       default=None,
       choices=["circular", "v"],
-      help="chunk -> stage map: circular (chunk c on c %% S, MaxText's; the default) or v (--vv 2: "
-      "stage s holds chunks s and 2S-1-s)",
+      help="chunk -> stage map: circular (chunk c on c %% S, MaxText's) or v (--vv 2: stage s holds chunks s and "
+      "2S-1-s); default v for --schedule dualpipev, else circular",
   )
   ap.add_argument(
       "--pair-stages",
       default=None,
-      help="--schedule interleaved: the stages that run its steady state's F(k+W) and B(k) as one "
-      "program, one microbatch's EP collectives beside another's compute (Megatron-LM's combined "
-      "1F1B): all, none, or a list such as 1 or 0,1 (default none, Megatron's order as it is)",
+      help="--schedule dualpipev / interleaved: the stages that run their steady state's F and B as one program, "
+      "one microbatch's EP collectives beside another's compute: all, none, or a list such as 1 or 0,1.  Under "
+      "dualpipev F0B1 and F1B0 (default all; on stage 0 F1B0 is the fused last chunk's program and chunk 0's "
+      "backward, which batch split on Lineage's layers refuses: leave stage 0 out there); under interleaved "
+      "F(k+W) and B(k), Megatron-LM's combined 1F1B (default none, Megatron's order as it is)",
   )
   ap.add_argument(
       "--pair-gain",
       type=float,
       default=None,
-      help="--schedule interleaved: ms an F&B pair program saves over its two halves back to back, for "
-      "the simulation (default: the cost table's pair_gain, else 0)",
+      help="--schedule dualpipev / interleaved: ms an F&B pair program saves over its two halves back to back, "
+      "for the simulation (default: the cost table's pair_gain, else 0)",
+  )
+  ap.add_argument(
+      "--fb-order",
+      default="xla",
+      choices=list(ds_ep.FB_ORDERS),
+      help="how an F&B pair's one program orders its halves (ds_ep.StageConfig.fb_order).  xla (default): the "
+      "forward's and the backward's programs composed, XLA's scheduler deciding what overlaps.  phases: every forward "
+      "and backward in its stream form (the forward files each layer's input and its mixer's residual stream h, the "
+      "backward recomputes each layer just in time from them) and each pair one program of slots, per layer the "
+      "router's recompute, then the forward's mixer / dispatch / experts / combine beside the backward's dispatch "
+      "and combine transpose / experts' VJP / dispatch transpose / mixer's VJP, one optimization barrier a slot.  The "
+      "Qwen3.5 family on an order with pairs (dualpipev; interleaved with --pair-stages; at cp > 1 the mixer's extra "
+      "segments run alone); not with --batch-split, I / W ops, saved residuals or prefetch pins",
   )
   ap.add_argument(
       "--stash",
       default="none",
       choices=[k for k in ds_ep.STASH_POLICIES if k != "all"],
-      help="--schedule stash / interleaved: the policy of the "
+      help="--schedule stash / dualpipev / interleaved: the policy of the "
       "stash-mode (chunk, microbatch)s (ds_ep.STASH_POLICIES; none under --batch-split)",
   )
   ap.add_argument(
@@ -6868,7 +7006,7 @@ def make_parser():
       default="",
       help="--stash: live stash sets per chunk, e.g. 1,3,2 (default: searched under "
       "--schedule stash, none on a fixed order). A chunk left off the list never "
-      "stashes under --schedule stash and is uncapped on a fixed order (interleaved)",
+      "stashes under --schedule stash and is uncapped on a fixed order (dualpipev / interleaved)",
   )
   ap.add_argument(
       "--norm-reduce",
@@ -7027,7 +7165,7 @@ def make_parser():
       "(refused there, but for a --dry-run).  It takes --shard-mode explicit and --routing topk "
       "(their defaults there), so a stage of more than one device (fsdp x ep > 1), --grad-reduce "
       "step, a dropless --ragged-buffer-factor, --cp 1, no --stash or --schedule stash, no "
-      "--prefetch-pin, an even number of rows "
+      "--prefetch-pin, no F&B pair on the last chunk's stage (--pair-stages), an even number of rows "
       "a device, a MoE layer in every chunk, and a model Lineage builds (ds_ep_lineage.check: "
       "DeepSeek-V3's layers only, bf16, sigmoid scores, ...); --gmm-impl, the tilings, --ragged-sort, "
       "--ep-collectives, --split-dw, --expert-weights, --attn, --sa-base2-exp off and "
@@ -7149,7 +7287,7 @@ def make_parser():
   ap.add_argument(
       "--costs",
       default="",
-      help="program costs (ms) for --schedule timed / stash / interleaved: JSON "
+      help="program costs (ms) for --schedule timed / stash / dualpipev / interleaved: JSON "
       '(e.g. \'{"F0": 18.5, "F": 16.5, "B0": 51.3, "B": 48.6, "A": 58.3, "xfer": 1.0}\': '
       "F0/B0 chunk 0, A the fused last chunk, xfer a stage-boundary copy; per-chunk and "
       "stash keys as schedule.cost_table reads them, and a split chunk's I{c} / W{c} (I / W), "
