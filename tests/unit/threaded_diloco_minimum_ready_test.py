@@ -16,7 +16,9 @@
 
 import collections
 import contextlib
+import math
 import shutil
+import types
 import tempfile
 import threading
 import time
@@ -34,6 +36,7 @@ from maxtext.trainers.diloco import threaded_diloco
 from maxtext.trainers.diloco.decoupled import outer_step
 from maxtext.trainers.diloco.decoupled import policy as policy_lib
 from maxtext.trainers.diloco.decoupled.deferred_message import HostSnapshotStore, MaterializedMessage
+from maxtext.trainers.diloco.decoupled.deferred_message import SnapshotReleasedError
 from maxtext.trainers.diloco.decoupled.mailbox import Envelope, InterThreadChannel
 from maxtext.trainers.diloco.decoupled.minimum_ready_policy import MinimumReadySyncerPolicy
 from maxtext.trainers.diloco.decoupled.timestamps import INITIAL_STEP
@@ -41,8 +44,22 @@ from maxtext.trainers.pre_train.train import main as train_main
 from maxtext.utils import train_utils
 from tests.unit.threaded_diloco_test import _config, _in_thread, _RecordingMailbox, _train_argv
 
-_MINIMUM_READY = {"diloco_policy": "minimum_ready", "threaded_diloco_transport_timeout_seconds": 60}
+_MINIMUM_READY = {
+    "diloco_policy": "minimum_ready",
+    "diloco_endpoint_mode": "pull",
+    "threaded_diloco_transport_timeout_seconds": 60,
+}
 _AM = outer_step.MergePlan(OuterMergeMethod.ARITHMETIC_MEAN)
+_DELAYED_LEARNER_OFFSET = 0.05  # Added to a delayed learner's initial parameters, so that a seed from it would show.
+
+
+def _handshake(channel, learner, fragments):
+  """Posts learner `learner`'s startup handshake, whose "parameters" are its initial `fragments`; returns it."""
+  ts = policy_lib.initial_learner_timestamp(channel.num_learners, learner, len(fragments))
+  transfer = types.SimpleNamespace(mesh=fragments[0]["w"].sharding.mesh, extract=lambda params, f: params[f])
+  handshake = threaded_diloco.Handshake(transfer, (_AM,) * len(fragments), fragments)
+  channel.to_syncer[learner].put(Envelope(learner, INITIAL_STEP, ts, handshake))
+  return handshake
 
 
 class _FakeClock:
@@ -106,7 +123,7 @@ class QuorumSyncerTest(parameterized.TestCase):
     clock = _FakeClock()
     channel = InterThreadChannel(3, clock_fn=clock)
     channel.to_learner = tuple(_RecordingMailbox(mailbox) for mailbox in channel.to_learner)
-    syncer = threaded_diloco.OuterSyncer(config, meshes, channel)
+    syncer = threaded_diloco.OuterSyncer(config, meshes, channel, threaded_diloco.TransferLayoutCheck())
     _watchdog(self, channel)
 
     calls, jitted = [], set()
@@ -126,8 +143,8 @@ class QuorumSyncerTest(parameterized.TestCase):
     self.enter_context(mock.patch.object(outer_step, "_jit_step", jit_step))
 
     ts = [policy_lib.initial_learner_timestamp(3, i, 2) for i in range(3)]
-    initial = tuple(self._fragment(meshes[0], 1.0) for _ in range(2))
-    channel.to_syncer[0].put(Envelope(0, INITIAL_STEP, ts[0], threaded_diloco.Handshake(initial, (_AM, _AM))))
+    for i in range(3):
+      _handshake(channel, i, [self._fragment(meshes[i], 1.0) for _ in range(2)])
     runner = _in_thread(syncer.run, channel)
     rng = np.random.default_rng(0)
     values, messages = [], []
@@ -193,7 +210,7 @@ class QuorumSyncerTest(parameterized.TestCase):
     )
     channel = InterThreadChannel(2)
     channel.to_learner = tuple(_RecordingMailbox(mailbox) for mailbox in channel.to_learner)
-    syncer = threaded_diloco.OuterSyncer(config, meshes, channel)
+    syncer = threaded_diloco.OuterSyncer(config, meshes, channel, threaded_diloco.TransferLayoutCheck())
     _watchdog(self, channel)
     release, lead, calls, calls_lock = threading.Event(), [], [], threading.Lock()
     real_step = outer_step.weighted_nesterov_outer_step
@@ -216,8 +233,7 @@ class QuorumSyncerTest(parameterized.TestCase):
     self.enter_context(mock.patch.object(outer_step, "weighted_nesterov_outer_step", weighted_step))
     self.enter_context(mock.patch.object(MinimumReadySyncerPolicy, "select_next_quorum", select))
     ts = policy_lib.initial_learner_timestamp(2, 0, num_fragments)
-    initial = tuple(self._fragment(meshes[0], 1.0) for _ in range(num_fragments))
-    channel.to_syncer[0].put(Envelope(0, INITIAL_STEP, ts, threaded_diloco.Handshake(initial, (_AM,) * num_fragments)))
+    _handshake(channel, 0, [self._fragment(meshes[0], 1.0) for _ in range(num_fragments)])  # Seeds alone.
     runner = _in_thread(syncer.run, channel)
 
     def send(step):
@@ -252,6 +268,56 @@ class QuorumSyncerTest(parameterized.TestCase):
     for mailbox in channel.to_learner:
       self.assertEqual([e.order_key for e in mailbox.puts], list(range(6)))
 
+  def test_learner_1_seeds_and_runs_alone_when_learner_0_is_absent(self):
+    """Learner 0 never sends: learner 1 seeds once the grace bound passes, on another target, and runs every step."""
+    meshes = [Mesh(np.array(jax.devices()[i : i + 1]), ("fsdp",)) for i in range(2)]
+    config = _config(
+        **{**_MINIMUM_READY, "threaded_diloco_transport_timeout_seconds": 1e6},  # Per the fake clock the test advances.
+        num_diloco_fragments=2,
+        diloco_sync_period=2,
+        diloco_min_ready_learners=1,
+        steps=2,  # Learner 1's 4 merged steps complete the budget of 2 * 2.
+        threaded_diloco_replicate_outer_step=False,  # The outer step runs on learner 0's devices, not learner 1's.
+    )
+    clock = _FakeClock()
+    channel = InterThreadChannel(2, clock_fn=clock)
+    channel.to_learner = tuple(_RecordingMailbox(mailbox) for mailbox in channel.to_learner)
+    layout_check = threaded_diloco.TransferLayoutCheck()
+    syncer = threaded_diloco.OuterSyncer(config, meshes, channel, layout_check)
+    _watchdog(self, channel)
+    seed = (2.0, 3.0)  # Learner 1's initial fragments.
+    handshake = _handshake(channel, 1, [self._fragment(meshes[1], v) for v in seed])
+    runner = _in_thread(syncer.run, channel)
+    ts, values = policy_lib.initial_learner_timestamp(2, 1, 2), (0.5, 0.25, 1.5, 0.75)
+    for n, value in enumerate(values):
+      ts = policy_lib.after_learner_step(ts, 1, 1.0)
+      message = MaterializedMessage(policy_lib.fragment_for_syncer_step(n, 2), self._fragment(meshes[1], value))
+      channel.to_syncer[1].put(policy_lib.learner_envelope(1, ts, message))
+      deadline = time.monotonic() + 60  # The fake clock ends the startup window and each grace window.
+      while (latest := channel.to_learner[1].peek_latest()) is None or latest.order_key < n:
+        self.assertLess(time.monotonic(), deadline)
+        clock.now += 1.0
+        channel.wake_waiters()
+        time.sleep(0.01)
+    runner.join(60)
+    self.assertFalse(runner.is_alive())
+    self.assertIsNone(channel.abort_cause)
+    self.assertEqual(layout_check._seed, (1, handshake.transfer))  # pylint: disable=protected-access
+    with self.assertRaises(SnapshotReleasedError):  # Released once seeded.
+      handshake.materialize(0, meshes[1])
+    lr, momentum = np.float32(config.diloco_outer_lr), np.float32(config.diloco_outer_momentum)
+    outer = {f: np.full(8, v, np.float32) for f, v in enumerate(seed)}
+    trace = {f: np.zeros(8, np.float32) for f in range(2)}
+    for n, value in enumerate(values):  # Learner 1 alone, with weight 1.
+      f = policy_lib.fragment_for_syncer_step(n, 2)
+      pseudo_grad = outer[f] - np.float32(value)
+      trace[f] = momentum * trace[f] + pseudo_grad
+      outer[f] = outer[f] - lr * (pseudo_grad + momentum * trace[f])
+      for learner, mailbox in enumerate(channel.to_learner):
+        envelope = mailbox.puts[n]
+        self.assertEqual(envelope.payload["w"].sharding.mesh, meshes[0])
+        np.testing.assert_allclose(envelope.payload["w"], outer[f], rtol=1e-6, err_msg=f"step {n} learner {learner}")
+
 
 def _host(fragment):
   return {key: np.asarray(jax.device_get(value)) for key, value in fragment.items()}
@@ -266,7 +332,8 @@ class _QuorumRun:
 
   `gated_learner` (if any) starts each step after its first only once the syncer has decided P + 1 more outer steps
   (or completed its budget), so it misses more than a sync cycle of updates and catches up every time, whatever the
-  machine's speed.
+  machine's speed. `delayed_learner` (if any) starts from parameters offset by `_DELAYED_LEARNER_OFFSET` and sends its
+  startup handshake only once the syncer has decided `delay` outer steps (or completed its budget).
 
   Attributes:
     decisions: Every quorum decision, in order.
@@ -280,21 +347,31 @@ class _QuorumRun:
       target, in no particular order (outer steps of different fragments overlap).
     num_extractions: Fragments extracted from staged snapshots.
     loops: Learner -> its train loop.
+    seeds: The learners the syncer seeded the outer state from.
+    initial: Learner -> its fragments right before its first train step.
+    outer_results: (decision, per target the host copy of its result) per outer step, in no particular order.
+    handshakes: Every learner's handshake.
+    handshake_reads: The handshake of every fragment the syncer read from one.
+    staged_steps: The local step of every snapshot staged.
   """
 
-  def __init__(self, test, gated_learner=None):
+  def __init__(self, test, gated_learner=None, delayed_learner=None, delay=0):
     self._test = test
     self._gated_learner = gated_learner
+    self._delayed_learner = delayed_learner
+    self._delay = delay
     self._cv = threading.Condition()
     self._budget_done = False
     self._outer_step_fragment = threading.local()
     self.decisions, self.steps, self.params = [], collections.Counter(), {}
     self.applied, self.catch_ups, self.pulled, self.outer_steps = collections.defaultdict(list), [], [], []
     self.num_extractions, self.loops = 0, {}
+    self.seeds, self.initial, self.outer_results = [], {}, []
+    self.handshakes, self.handshake_reads, self.staged_steps = [], [], []
 
-  def _hold_back(self, num_fragments):
+  def _wait_for_decisions(self, num_more):
     with self._cv:
-      target = len(self.decisions) + num_fragments + 1
+      target = len(self.decisions) + num_more
       self._cv.wait_for(lambda: len(self.decisions) >= target or self._budget_done, timeout=60)
 
   def run(self, *extra):
@@ -303,17 +380,29 @@ class _QuorumRun:
     real_select, real_materialize = MinimumReadySyncerPolicy.select_next_quorum, HostSnapshotStore.materialize
     real_apply, real_receive = threaded_diloco._TrainLoop._apply, threaded_diloco._TrainLoop._receive  # pylint: disable=protected-access
     real_outer_step, real_weighted = threaded_diloco.OuterSyncer._outer_step, outer_step.weighted_nesterov_outer_step  # pylint: disable=protected-access
+    real_set_seed = threaded_diloco.TransferLayoutCheck.set_seed
+    real_init, real_read = threaded_diloco.Handshake.__init__, threaded_diloco.Handshake.materialize
+    real_stage = HostSnapshotStore.stage
 
-    def jit_train_and_eval_step(config, *args, **kwargs):
-      p_train, p_eval = real_jit(config, *args, **kwargs)
+    def jit_train_and_eval_step(config, graphdef, mesh, state, *args, **kwargs):
+      p_train, p_eval = real_jit(config, graphdef, mesh, state, *args, **kwargs)
       idx = config.data_replica_index
+      if idx == self._delayed_learner:  # Before the learner builds its transfer and handshake.
+        params = nnx.state(state.model, nnx.Param)
+        shardings = jax.tree.map(lambda x: x.sharding, params)
+        offset = jax.jit(lambda p: jax.tree.map(lambda x: x + _DELAYED_LEARNER_OFFSET, p), out_shardings=shardings)
+        nnx.update(state.model, offset(params))
+        self._wait_for_decisions(self._delay)
 
       def train(state, batch):
         loop = self.loops[idx]
         num_fragments = loop.learner.policy_config.num_fragments
         step = self.steps[idx]
+        if not step:
+          params = nnx.state(state.model, nnx.Param)
+          self.initial[idx] = [_host(loop.transfer.extract(params, f)) for f in range(num_fragments)]
         if idx == self._gated_learner and step:  # Not before its first send, which comes right after compiling.
-          self._hold_back(num_fragments)
+          self._wait_for_decisions(num_fragments + 1)
         self.steps[idx] += 1
         state, metrics = p_train(state, batch)
         params = nnx.state(state.model, nnx.Param)
@@ -360,7 +449,26 @@ class _QuorumRun:
     def run_outer_step(syncer, decision, pulled):
       self._outer_step_fragment.value = decision.fragment_id
       self.pulled.append((decision, [{i: _host(fragment) for i, fragment in p.items()} for p in pulled]))
-      return real_outer_step(syncer, decision, pulled)
+      real_outer_step(syncer, decision, pulled)
+      # Still under the fragment's lock: no later outer step of the fragment has run.
+      results = [_host(syncer._outer[(decision.fragment_id, t)]) for t in syncer.targets]  # pylint: disable=protected-access
+      self.outer_results.append((decision, results))
+
+    def set_seed(check, learner_idx, transfer):
+      self.seeds.append(learner_idx)
+      return real_set_seed(check, learner_idx, transfer)
+
+    def init_handshake(handshake, *args):
+      real_init(handshake, *args)
+      self.handshakes.append(handshake)
+
+    def read_handshake(handshake, fragment_id, target_mesh):
+      self.handshake_reads.append(handshake)
+      return real_read(handshake, fragment_id, target_mesh)
+
+    def stage(store, local_step, params):
+      self.staged_steps.append(local_step)
+      return real_stage(store, local_step, params)
 
     def weighted_step(outer, trace, learner_fragments, weights, **kwargs):
       placeholders = [fragment is outer for fragment in learner_fragments]
@@ -377,12 +485,17 @@ class _QuorumRun:
           (MinimumReadySyncerPolicy, "select_next_quorum", select),
           (HostSnapshotStore, "materialize", materialize),
           (outer_step, "weighted_nesterov_outer_step", weighted_step),
+          (threaded_diloco.TransferLayoutCheck, "set_seed", set_seed),
+          (threaded_diloco.Handshake, "__init__", init_handshake),
+          (threaded_diloco.Handshake, "materialize", read_handshake),
+          (HostSnapshotStore, "stage", stage),
       ):
         stack.enter_context(mock.patch.object(target, name, replacement))
       train_main(
           _train_argv(
               self._test.output_dir,
               "diloco_policy=minimum_ready",
+              "diloco_endpoint_mode=pull",
               "diloco_min_ready_learners=1",
               "num_diloco_fragments=3",
               "diloco_sync_period=3",  # One step between sends.
@@ -472,6 +585,53 @@ class QuorumEndToEndTest(parameterized.TestCase):
     self.assertTrue(run.catch_ups)
     for learner, keys, matches in run.catch_ups:
       self.assertTrue(matches, f"Learner {learner} after catching up with outer steps {keys}")
+
+  def test_learner_1_seeds_while_learner_0_is_late_and_learner_0_catches_up(self):
+    """Learner 0 hands shake only after P + 1 outer steps: learner 1 seeds, and learner 0 starts from the newest P."""
+    num_fragments = 3
+    run = _QuorumRun(self, delayed_learner=0, delay=num_fragments + 1)
+    run.run("steps=12", "diloco_grace_window_max_seconds=0.01")
+    self.assertEqual(run.seeds, [1])
+    # Learner 0's mailbox evicted outer step 0 before it started; it caught up instead of needing peer recovery.
+    first_receive = next(c for c in run.catch_ups if c[0] == 0)
+    self.assertEqual(first_receive[1][0], run.applied[0][0][0])
+    self.assertGreater(first_receive[1][0], 0)
+    self.assertLen(first_receive[1], num_fragments)
+    self.assertTrue(all(matches for _, _, matches in run.catch_ups))
+    budget = policy_lib.ContinuationBudget(policy_lib.CompletionMode.LEARNER_STEPS, 2 * 12)
+    self.assertTrue(budget.is_complete(run.decisions[-1].syncer_ts))
+    # Every outer step against a host reference seeded from learner 1's initial parameters (learner 0 started apart).
+    lr, momentum = np.float32(run.loops[1].config.diloco_outer_lr), np.float32(run.loops[1].config.diloco_outer_momentum)
+    outer = dict(enumerate(run.initial[1]))
+    trace = {f: {key: np.zeros_like(value) for key, value in outer[f].items()} for f in outer}
+    pulled = dict(run.pulled)
+    self.assertLen(run.outer_results, len(run.decisions))
+    for decision, results in sorted(run.outer_results, key=lambda r: r[0].syncer_step):
+      f, weights, fragments = decision.fragment_id, decision.weights, pulled[decision][0]
+      updated = {}
+      for key, value in outer[f].items():
+        pseudo_grad = sum(weights[i] * (value - x[key]) for i, x in fragments.items()) / weights.sum()
+        trace[f][key] = momentum * trace[f][key] + pseudo_grad
+        updated[key] = value - lr * (pseudo_grad + momentum * trace[f][key])
+      outer[f] = updated
+      for result in results:
+        for key, value in updated.items():
+          np.testing.assert_allclose(result[key], value, rtol=1e-5, atol=1e-6, err_msg=f"{decision.syncer_step} {key}")
+
+  def test_learner_arriving_after_the_budget_ends_at_once_without_a_copy_or_a_leak(self):
+    """Only the seed learner's parameters are read for the handshakes; a handshake keeps none, however late."""
+    num_fragments = 3
+    run = _QuorumRun(self, delayed_learner=0, delay=math.inf).run("steps=4", "diloco_grace_window_max_seconds=0.01")
+    self.assertEqual((run.seeds, run.steps[0]), ([1], 0))  # Learner 0 handed shake after the budget and ran no step.
+    self.assertEqual(sorted(run.loops), [0, 1])
+    learner_of = {id(loop.transfer): i for i, loop in run.loops.items()}
+    self.assertEqual(sorted(learner_of[id(h.transfer)] for h in run.handshakes), [0, 1])
+    self.assertEqual([learner_of[id(h.transfer)] for h in run.handshake_reads], [1] * num_fragments)
+    self.assertTrue(run.staged_steps)
+    self.assertTrue(all(step >= 0 for step in run.staged_steps))  # No snapshot is staged for a handshake.
+    for handshake in run.handshakes:
+      with self.assertRaises(SnapshotReleasedError):
+        handshake.materialize(0, run.loops[1].learner.cpu_mesh)
 
   def test_iso_tokens_budget_ends_the_run(self):
     tokens_per_step = 2 * 64  # A learner's share of the global batch (1 sequence per device) * max_target_length.

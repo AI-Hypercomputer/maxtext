@@ -21,6 +21,7 @@ from absl.testing import parameterized
 
 from maxtext.configs import pyconfig
 from maxtext.configs import types
+from maxtext.trainers.diloco.decoupled.deferred_message import EndpointMode
 from maxtext.trainers.diloco.decoupled.minimum_ready_policy import MinimumReadyConfig
 from maxtext.trainers.diloco.decoupled.policy import CompletionMode, ContinuationBudget, WeightingMode
 from maxtext.trainers.diloco.decoupled.streaming_policy import StreamingConfig
@@ -37,6 +38,7 @@ _POLICY_DILOCO_ARGS = {
     "base_num_decoder_layers": 2,
     "steps": 10,
 }
+_MINIMUM_READY = {"diloco_policy": "minimum_ready", "diloco_endpoint_mode": "pull"}
 
 
 class PolicyConfigTest(parameterized.TestCase):
@@ -50,16 +52,27 @@ class PolicyConfigTest(parameterized.TestCase):
     self.assertEqual(config.diloco_min_ready_learners, 0)
     self.assertEqual(config.diloco_weighting_mode, "uniform")
     self.assertEqual(config.diloco_completion_mode, "steps")
+    self.assertEqual(config.diloco_endpoint_mode, "push")
 
   def test_weighting_choices_are_the_enum_values(self):
     annotation = types.DilocoParams.model_fields["diloco_weighting_mode"].annotation
     self.assertCountEqual(typing.get_args(annotation), [mode.value for mode in WeightingMode])
 
+  def test_endpoint_choices_are_the_enum_values(self):
+    annotation = types.DilocoParams.model_fields["diloco_endpoint_mode"].annotation
+    self.assertCountEqual(typing.get_args(annotation), [mode.value for mode in EndpointMode])
+
+  def test_streaming_takes_either_endpoint_mode(self):
+    for mode in EndpointMode:
+      self.assertEqual(
+          self._config(**_POLICY_DILOCO_ARGS, diloco_endpoint_mode=mode.value).diloco_endpoint_mode, mode.value
+      )
+
   def test_minimum_ready_settings_from_config(self):
     config = self._config(
         **_POLICY_DILOCO_ARGS,
         num_communication_overlapping_steps=1,
-        diloco_policy="minimum_ready",
+        **_MINIMUM_READY,
         diloco_min_ready_learners=1,
         diloco_grace_window_min_seconds=0.01,
         diloco_grace_window_max_seconds=0.5,
@@ -85,16 +98,14 @@ class PolicyConfigTest(parameterized.TestCase):
     )
     iso = self._config(
         **_POLICY_DILOCO_ARGS,
-        diloco_policy="minimum_ready",
+        **_MINIMUM_READY,
         diloco_completion_mode="iso_tokens",
         diloco_target_tokens=1e9,
     )
     self.assertEqual(MinimumReadyConfig.from_config(iso, 2).budget, ContinuationBudget(CompletionMode.ISO_TOKENS, 1e9))
 
   def test_quorum_policy_takes_any_merge_method(self):
-    config = self._config(
-        **_POLICY_DILOCO_ARGS, diloco_policy="minimum_ready", diloco_outer_merge_method="radial_direction_average"
-    )
+    config = self._config(**_POLICY_DILOCO_ARGS, **_MINIMUM_READY, diloco_outer_merge_method="radial_direction_average")
     self.assertIs(config.diloco_outer_merge_method, types.OuterMergeMethod.RADIAL_DIRECTION_AVERAGE)
 
   def test_streaming_settings_from_config(self):
@@ -113,11 +124,11 @@ class PolicyConfigTest(parameterized.TestCase):
       ("gamma_one", {"diloco_grace_slack_fraction": 1.0}, "diloco_grace_slack_fraction"),
       (
           "iso_tokens_without_target",
-          {"diloco_policy": "minimum_ready", "diloco_completion_mode": "iso_tokens"},
+          {**_MINIMUM_READY, "diloco_completion_mode": "iso_tokens"},
           "diloco_target_tokens > 0",
       ),
       ("infinite_target", {"diloco_target_tokens": float("inf")}, "diloco_target_tokens"),
-      ("min_ready_above_replicas", {"diloco_policy": "minimum_ready", "diloco_min_ready_learners": 3}, "exceeds"),
+      ("min_ready_above_replicas", {**_MINIMUM_READY, "diloco_min_ready_learners": 3}, "exceeds"),
       ("streaming_with_partial_quorum", {"diloco_min_ready_learners": 1}, "waits for all 2 learners"),
       ("streaming_with_token_weights", {"diloco_weighting_mode": "fragment_effective_tokens"}, "uniform weights"),
       (
@@ -137,13 +148,19 @@ class PolicyConfigTest(parameterized.TestCase):
       ),
       (
           "minimum_ready_without_threaded_diloco",
-          {"diloco_policy": "minimum_ready", "enable_threaded_diloco": False},
+          {**_MINIMUM_READY, "enable_threaded_diloco": False},
           "requires enable_threaded_diloco",
       ),
       (
           "minimum_ready_with_alpha",
-          {"diloco_policy": "minimum_ready", "communication_overlapping_alpha": 0.5},
+          {**_MINIMUM_READY, "communication_overlapping_alpha": 0.5},
           "communication_overlapping_alpha=0",
+      ),
+      ("minimum_ready_pushing", {"diloco_policy": "minimum_ready"}, "requires diloco_endpoint_mode='pull'"),
+      (
+          "spmd_pull",
+          {"diloco_endpoint_mode": "pull", "enable_threaded_diloco": False},
+          "diloco_endpoint_mode='pull' requires enable_threaded_diloco",
       ),
   )
   def test_rejects_invalid_policy_configs(self, overrides, message):

@@ -271,6 +271,50 @@ class QuorumTest(parameterized.TestCase):
     self.assertEqual([e.order_key for e in mailbox.peek_all_since(harness.ANY_KEY)], [3])  # Newer: kept.
 
 
+class InitLearnerTest(absltest.TestCase):
+  """The seed of the outer state: the minimum quorum of handshakes, then the grace bound for lower ids (K = 3)."""
+
+  def setUp(self):
+    super().setUp()
+    self.channel = SingleThreadChannel(num_learners=3)
+
+  def _handshake(self, learner_id):
+    ts = policy_lib.initial_learner_timestamp(3, learner_id, 4)
+    self.channel.to_syncer[learner_id].put(Envelope(learner_id, INITIAL_STEP, ts))
+
+  def test_waits_the_grace_bound_then_seeds_from_the_lowest_ready_learner(self):
+    policy = MinimumReadySyncerPolicy(_config(min_ready=1, max_grace_window_seconds=0.5), self.channel)
+    self.assertEqual(policy.try_select_init_learner(0.0), QuorumWait(deadline=None))
+    self._handshake(2)
+    self.assertEqual(policy.try_select_init_learner(1.0), QuorumWait(deadline=1.5))
+    self._handshake(1)
+    self.assertEqual(policy.try_select_init_learner(1.2), QuorumWait(deadline=1.5))
+    decision = policy.try_select_init_learner(1.5)
+    self.assertEqual((decision.seed_learner, sorted(decision.handshakes)), (1, [1, 2]))  # Learner 0 is too late.
+
+  def test_seeds_at_once_when_the_lowest_online_learner_is_ready(self):
+    policy = MinimumReadySyncerPolicy(_config(min_ready=1, max_grace_window_seconds=0.5), self.channel)
+    self._handshake(1)
+    policy.mark_learner_offline(0)  # Learner 1 is the lowest online learner: no later handshake can seed instead.
+    decision = policy.try_select_init_learner(1.0)
+    self.assertEqual((decision.seed_learner, sorted(decision.handshakes)), (1, [1]))
+    policy.mark_learner_online(0)
+    self.assertEqual(policy.try_select_init_learner(1.0), QuorumWait(deadline=1.5))  # Learner 0 might still seed.
+    self._handshake(0)
+    decision = policy.try_select_init_learner(1.0)
+    self.assertEqual((decision.seed_learner, sorted(decision.handshakes)), (0, [0, 1]))
+
+  def test_seeds_at_once_when_every_online_learner_is_ready(self):
+    policy = MinimumReadySyncerPolicy(_config(min_ready=0, max_grace_window_seconds=0.5), self.channel)
+    policy.mark_learner_offline(0)
+    for learner_id in (0, 2):  # An offline learner's handshake does not count.
+      self._handshake(learner_id)
+    self.assertEqual(policy.try_select_init_learner(1.0), QuorumWait(deadline=None))
+    self._handshake(1)
+    decision = policy.try_select_init_learner(1.0)
+    self.assertEqual((decision.seed_learner, sorted(decision.handshakes)), (1, [1, 2]))
+
+
 class GraceWindowTest(parameterized.TestCase):
   """Eq. 3: the window is gamma * (tau * step_time - sync_time), clipped; observed through `QuorumWait.deadline`."""
 

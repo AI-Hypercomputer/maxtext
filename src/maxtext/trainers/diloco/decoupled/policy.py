@@ -25,11 +25,14 @@ loop (`try_form_quorum`, `recv_syncer_updates`) and blocking ones for the thread
 
 Message contract (each `order_key` repeats an entry of the message's vector clock):
 
+* Learner -> syncer, at startup: one handshake with `order_key == INITIAL_STEP` and the learner's
+  `initial_learner_timestamp`, carrying its initial parameters. `select_init_learner` seeds the outer state from the
+  lowest-id learner whose handshake arrived; a handshake is never merged. The learner starts stepping once the syncer
+  has seeded, from `startup_learner_timestamp`.
 * Learner -> syncer, built by `learner_envelope`: after learner step `L` (the learner's own 0-based clock entry), if
   `should_send_after_step(L)`, one envelope with `order_key == L` whose timestamp is the learner's timestamp after
   that step (`after_learner_step`): per-fragment token counters and the learner's running token total as of step `L`,
-  before it applies the updates it receives after that step. Keys below 0 (e.g. a startup handshake keyed
-  `INITIAL_STEP`) are never merged.
+  before it applies the updates it receives after that step. Keys below 0 are never merged.
 * Syncer -> learner, built by `QuorumDecision.envelope_for`: after outer step `n`, one envelope per learner (all K,
   offline learners included) with `order_key == n` and `timestamp == decision.syncer_ts`. Entry `i` of that clock
   (and of its `total_tokens`) is learner `i`'s at its last merged envelope, which is how learner `i` learns how far
@@ -45,9 +48,10 @@ sync is fragment 1. Any P consecutive outer steps therefore sync every fragment 
 from __future__ import annotations
 
 import abc
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import dataclasses
 import enum
+import functools
 import math
 import threading
 from typing import Generic, Protocol, TypeVar
@@ -55,11 +59,13 @@ from typing import Generic, Protocol, TypeVar
 import numpy as np
 
 from maxtext.trainers.diloco.decoupled.mailbox import Envelope, InterThreadChannel, MailboxChannel, WatermarkedMailbox
-from maxtext.trainers.diloco.decoupled.timestamps import CompositeTimestamp, INITIAL_STEP, VectorTimestamp
+from maxtext.trainers.diloco.decoupled.timestamps import CompositeTimestamp, INITIAL_STEP, UNINITIALIZED_STEP
+from maxtext.trainers.diloco.decoupled.timestamps import VectorTimestamp
 
 ToSyncerT = TypeVar("ToSyncerT")  # Payload type of learner -> syncer envelopes.
 ToLearnerT = TypeVar("ToLearnerT")  # Payload type of syncer -> learner envelopes.
 PayloadT = TypeVar("PayloadT")
+ResultT = TypeVar("ResultT")
 
 
 class WeightingMode(enum.Enum):
@@ -202,6 +208,19 @@ def initial_syncer_timestamp(num_learners: int) -> CompositeTimestamp:
   return CompositeTimestamp(VectorTimestamp.initial_for_syncer(num_learners), total_tokens=(0.0,) * num_learners)
 
 
+def startup_learner_timestamp(num_learners: int, learner_id: int, num_fragments: int) -> CompositeTimestamp:
+  """A learner's timestamp once the syncer has seeded the outer state at startup, before the learner's first step.
+
+  Its syncer entry is `INITIAL_STEP` (the syncer's state before any outer step) rather than `UNINITIALIZED_STEP` (never
+  heard from). A learner that starts after outer steps whose updates its mailbox already evicted then catches up from
+  the newest P like a slow learner (`LearnerPolicyBase`): its inner optimizer state is a fresh one, as every learner of
+  the run started with. A learner that never heard from the syncer, e.g. one restarted after losing its state,
+  recovers from a peer instead.
+  """
+  timestamp = initial_learner_timestamp(num_learners, learner_id, num_fragments)
+  return _merge_syncer_timestamp(timestamp, initial_syncer_timestamp(num_learners), learner_id)
+
+
 def after_learner_step(timestamp: CompositeTimestamp, learner_id: int, tokens: float) -> CompositeTimestamp:
   """Learner `learner_id`'s timestamp after one more inner step that processed `tokens` tokens.
 
@@ -320,6 +339,19 @@ class QuorumWait:
   deadline: float | None
 
 
+@dataclasses.dataclass(frozen=True, eq=False)
+class InitDecision(Generic[ToSyncerT]):
+  """The learner whose initial parameters seed the outer state, chosen by `select_init_learner`.
+
+  Attributes:
+    seed_learner: The lowest id in `handshakes`.
+    handshakes: learner_id -> its startup handshake, for every online learner whose handshake had arrived.
+  """
+
+  seed_learner: int
+  handshakes: Mapping[int, Envelope[ToSyncerT]]
+
+
 @dataclasses.dataclass(frozen=True)
 class LearnerRecvResult(Generic[ToLearnerT]):
   """What a learner does with its pending syncer updates.
@@ -332,8 +364,8 @@ class LearnerRecvResult(Generic[ToLearnerT]):
     updates_to_apply: Overwrite (alpha = 0) each update's fragment, in this order (ascending syncer steps).
     latest_syncer_key: Highest syncer step seen in the mailbox; a blocked learner waits for a key above it.
     may_start_next_step: Whether the learner may run its next inner step once the updates are applied.
-    needs_peer_recovery: The learner cannot catch up from its mailbox (it has never applied an update, or its
-      mailbox was cleared); it must recover its state from a peer instead of applying anything.
+    needs_peer_recovery: The learner cannot catch up from its mailbox (it has neither stepped nor heard from the
+      syncer, or its mailbox was cleared); it must recover its state from a peer instead of applying anything.
     training_complete: The syncer finished the budget; stop after applying the updates.
   """
 
@@ -366,8 +398,9 @@ class SyncerPolicyBase(abc.ABC, Generic[ToSyncerT, ToLearnerT]):
   syncer clock therefore restores which envelopes were merged and the token totals.
 
   Mailbox watermarks:
-    * `to_syncer[i]`: a decision evicts learner `i`'s envelopes older than the merged one (superseded, never pulled,
-      including a startup handshake), and `release_consumed` evicts the merged one once its fragment has been pulled.
+    * `to_syncer[i]`: `release_handshakes` evicts the startup handshakes once the outer state is seeded; a decision
+      evicts learner `i`'s envelopes older than the merged one (superseded, never pulled, including a handshake that
+      arrived after the seed), and `release_consumed` evicts the merged one once its fragment has been pulled.
     * `to_learner[j]`: a decision for step `n` evicts updates older than `n - P + 1`, so once step `n` is delivered
       the last P updates (one sync cycle, every fragment once) stay.
   """
@@ -389,6 +422,7 @@ class SyncerPolicyBase(abc.ABC, Generic[ToSyncerT, ToLearnerT]):
     self._channel = channel
     self._lock = threading.Lock()  # Guards `_offline` against learner threads.
     self._offline: set[int] = set()
+    self._init_window_started: float | None = None  # When the startup quorum was first reached.
 
   def is_complete(self, syncer_ts: CompositeTimestamp) -> bool:
     return self._budget.is_complete(syncer_ts)
@@ -451,7 +485,76 @@ class SyncerPolicyBase(abc.ABC, Generic[ToSyncerT, ToLearnerT]):
         finite, or as `try_form_quorum`.
       MailboxAborted: if the channel is aborted while waiting.
     """
-    channel = _require_blocking_channel(self._channel, "select_next_quorum", "try_form_quorum")
+    poll = functools.partial(self.try_form_quorum, syncer_ts)
+    return self._block(poll, "select_next_quorum", "try_form_quorum", timeout)
+
+  def startup_handshakes(self) -> dict[int, Envelope[ToSyncerT]]:
+    """learner_id -> its startup handshake (key `INITIAL_STEP`), for every learner whose handshake is buffered."""
+    handshakes = {}
+    for learner_id, mailbox in enumerate(self._channel.to_syncer):
+      buffered = mailbox.peek_all_since(UNINITIALIZED_STEP)
+      if buffered and buffered[0].order_key == INITIAL_STEP:
+        handshakes[learner_id] = buffered[0]
+    return handshakes
+
+  def try_select_init_learner(self, now: float) -> InitDecision[ToSyncerT] | QuorumWait:
+    """Non-blocking: the learner whose initial parameters seed the outer state, or when to poll again.
+
+    A learner is ready once its startup handshake has arrived. Once `_minimum_quorum` online learners are ready, the
+    policy waits up to `_init_window_seconds` longer for lower online ids, then picks the lowest ready id: learner 0
+    unless it is offline or that late. It does not wait when the lowest online learner is ready: no later handshake
+    could change the seed.
+    """
+    offline = self.offline_learners
+    online = [i for i in range(self._num_learners) if i not in offline]
+    ready = {i: envelope for i, envelope in self.startup_handshakes().items() if i not in offline}
+    if not ready or len(ready) < self._minimum_quorum(len(online)):
+      self._init_window_started = None
+      return QuorumWait(deadline=None)
+    if min(ready) != online[0]:
+      if self._init_window_started is None:
+        self._init_window_started = now
+      deadline = self._init_window_started + self._init_window_seconds
+      if now < deadline:
+        return QuorumWait(deadline=deadline)
+    return InitDecision(seed_learner=min(ready), handshakes=ready)
+
+  def select_init_learner(self, timeout: float | None = None) -> InitDecision[ToSyncerT] | None:
+    """Blocking `try_select_init_learner`, waiting as `select_next_quorum` does.
+
+    Returns:
+      The decision, or None if `timeout` passed without one.
+
+    Raises:
+      ValueError: if the channel is not an `InterThreadChannel` (use `try_select_init_learner`), or `timeout` is
+        negative or not finite.
+      MailboxAborted: if the channel is aborted while waiting.
+    """
+    return self._block(self.try_select_init_learner, "select_init_learner", "try_select_init_learner", timeout)
+
+  def release_handshakes(self, decision: InitDecision[ToSyncerT]) -> None:
+    """Evicts (and releases) the startup handshakes of `decision` once the outer state is seeded.
+
+    A handshake that arrives later stays until its learner's first merged envelope evicts it.
+    """
+    for learner_id in decision.handshakes:
+      self._channel.to_syncer[learner_id].advance_watermark(INITIAL_STEP + 1)
+
+  def _minimum_quorum(self, num_online: int) -> int:
+    """Ready learners an outer step, and so the seed, needs; by default all of them, as a lockstep schedule does."""
+    del num_online
+    return self._num_learners
+
+  @property
+  def _init_window_seconds(self) -> float:
+    """How long a startup quorum short of the online learners waits for the others."""
+    return 0.0
+
+  def _block(
+      self, poll: Callable[[float], ResultT | QuorumWait], method: str, alternative: str, timeout: float | None
+  ) -> ResultT | None:
+    """Calls `poll(now)` until it returns other than a `QuorumWait`, waiting on the channel in between; None on timeout."""
+    channel = _require_blocking_channel(self._channel, method, alternative)
     if timeout is not None and not (math.isfinite(timeout) and timeout >= 0.0):
       raise ValueError(f"timeout must be None (wait forever) or a finite number >= 0, got {timeout!r}.")
     give_up_at = None if timeout is None else channel.clock_fn() + timeout
@@ -459,8 +562,8 @@ class SyncerPolicyBase(abc.ABC, Generic[ToSyncerT, ToLearnerT]):
       # Read before inspecting the mailboxes, so a notification landing during the inspection still ends the wait.
       observed = channel.syncer_activity
       now = channel.clock_fn()
-      result = self.try_form_quorum(syncer_ts, now)
-      if isinstance(result, QuorumDecision):
+      result = poll(now)
+      if not isinstance(result, QuorumWait):
         return result
       if give_up_at is not None and now >= give_up_at:
         return None
@@ -564,7 +667,8 @@ class LearnerPolicyBase(abc.ABC, Generic[ToSyncerT, ToLearnerT]):
 
   Catching up: with alpha = 0 every update overwrites its fragment, and any P consecutive updates cover every fragment
   once, so applying only the newest P is exactly equivalent to applying everything missed. A learner whose missed
-  updates were evicted therefore catches up from the P its mailbox keeps, without peer recovery.
+  updates were evicted therefore catches up from the P its mailbox keeps, without peer recovery; so does a learner
+  that starts late (`startup_learner_timestamp`).
   """
 
   def __init__(
@@ -636,8 +740,9 @@ class LearnerPolicyBase(abc.ABC, Generic[ToSyncerT, ToLearnerT]):
           return dataclasses.replace(unchanged, training_complete=True)  # Nothing left to recover for.
         # The syncer delivers every step and evicts only below the watermark, so missed keys at or above it were
         # dropped by a `clear`: the learner was reset and its state is suspect. A learner that has neither stepped nor
-        # applied anything is new: its optimizer state must come from a peer.
-        if (learner_step < 0 and last < 0) or mailbox.watermark < pending[0].order_key:
+        # heard from the syncer (`startup_learner_timestamp`) is new: its optimizer state must come from a peer.
+        is_new = learner_step < 0 and current_ts.vector_ts.syncer_step < INITIAL_STEP
+        if is_new or mailbox.watermark < pending[0].order_key:
           return dataclasses.replace(unchanged, needs_peer_recovery=True)
         if len(pending) < self._num_fragments:
           return unchanged  # The step that completes the newest P is decided but not delivered yet.

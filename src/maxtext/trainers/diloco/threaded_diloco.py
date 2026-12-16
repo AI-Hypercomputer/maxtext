@@ -20,24 +20,34 @@ steps each learner hands the syncer its parameters for one fragment; tau (`num_c
 steps later, or as soon as it arrives, it applies the synced fragment. Transfers and the outer step run off the
 accelerators' critical path, so the train step only pays for the extract (or host copy) and apply kernels.
 
-Learners and syncer coordinate only through the Decoupled DiLoCo policy layer, over the watermarked mailboxes of an
+Learners and syncer coordinate through the Decoupled DiLoCo policy layer, over the watermarked mailboxes of an
 `InterThreadChannel`. `diloco_policy` selects the policy (`select_policy`):
 
-* `streaming`: lockstep streaming DiLoCo. Every outer step merges every learner with uniform weights, and each learner
-  pushes the fragment it knows that step merges.
+* `streaming`: lockstep streaming DiLoCo. Every outer step merges every learner with uniform weights.
 * `minimum_ready`: the quorum policy of Decoupled DiLoCo. An outer step merges the learners that are ready (at least
   `diloco_min_ready_learners`, after an adaptive grace window) with their policy weights. The outer step keeps arity K
   (a missing learner's slot holds the outer fragment with weight 0), so changing quorums never recompile. A learner
-  cannot know which fragment will merge its send, so it stages its parameters on its CPU devices and the syncer pulls
-  the fragment it merges; it applies every update as it arrives, catching up from the newest P after falling behind.
+  applies every update as it arrives, catching up from the newest P after falling behind.
+
+`diloco_endpoint_mode` selects how a learner hands over its parameters: `push` sends the fragment the lockstep schedule
+merges; `pull` (required by `minimum_ready`, whose learners cannot know which fragment will merge a send) stages the
+parameters on the learner's CPU devices and the syncer pulls the fragment it merges.
 
 Either way a learner stops once the syncer has completed its budget, never on its own step count. Under
 `minimum_ready` a fast learner therefore runs past `steps` (its learning rate holds its final value), and a learner
 that exhausts a finite dataset (`StopTraining`) ends the whole run before the budget, gracefully, rather than going
 offline.
 
-The outer state starts from learner 0's initial parameters, as in SPMD DiLoCo. With
-`threaded_diloco_replicate_outer_step`, every learner's CPU devices run the same deterministic outer step, so each
+Startup: every learner, once set up, sends a handshake lending its initial parameters and waits. The syncer seeds the
+outer state from the lowest-id learner whose handshake arrived once the policy's minimum quorum is ready (every learner
+under `streaming`), waiting a little longer for lower ids (`select_init_learner`); that is learner 0 unless it is slow.
+As SPMD DiLoCo broadcasts one outer state, every target starts from that learner's parameters, while each learner
+trains from its own (all learners initialize alike). Learners start stepping once the syncer has seeded, after
+checking their transfer layout against the seed learner's (`TransferLayoutCheck`). A learner that finishes setting up
+later starts then, and catches up from the newest P updates if it missed more than a sync cycle
+(`policy.startup_learner_timestamp`); like every learner, it runs its learning rate schedule from its own step 0.
+
+With `threaded_diloco_replicate_outer_step`, every learner's CPU devices run the same deterministic outer step, so each
 learner receives its result without a cross-host copy.
 
 A failure in any thread aborts the shared channel, which stops every other thread within about a second; the
@@ -50,6 +60,7 @@ import collections
 import concurrent.futures
 import contextlib
 import datetime
+import functools
 import threading
 import traceback
 from typing import Any, Callable, NamedTuple
@@ -66,13 +77,14 @@ from maxtext.common.goodput import GoodputEvent, RECORD_JOB_END_TIME, maybe_reco
 from maxtext.configs.types import ProfilerType
 from maxtext.trainers.diloco.decoupled import outer_step
 from maxtext.trainers.diloco.decoupled import policy as policy_lib
-from maxtext.trainers.diloco.decoupled.deferred_message import HostSnapshotStore, MaterializedMessage
+from maxtext.trainers.diloco.decoupled.deferred_message import EndpointMode, HostSnapshotStore, MaterializedMessage
+from maxtext.trainers.diloco.decoupled.deferred_message import SnapshotReleasedError
 from maxtext.trainers.diloco.decoupled.mailbox import Envelope, InterThreadChannel, MailboxAborted
 from maxtext.trainers.diloco.decoupled.minimum_ready_policy import MinimumReadyConfig, MinimumReadyLearnerPolicy
 from maxtext.trainers.diloco.decoupled.minimum_ready_policy import MinimumReadySyncerPolicy
 from maxtext.trainers.diloco.decoupled.streaming_policy import StreamingConfig, StreamingLearnerPolicy
 from maxtext.trainers.diloco.decoupled.streaming_policy import StreamingSyncerPolicy
-from maxtext.trainers.diloco.decoupled.timestamps import CompositeTimestamp, INITIAL_STEP, UNINITIALIZED_STEP
+from maxtext.trainers.diloco.decoupled.timestamps import CompositeTimestamp, INITIAL_STEP
 from maxtext.trainers.diloco.utils import fragment_transfer
 from maxtext.trainers.diloco.utils.fragmenter import FragmentedTreeManipulator, get_streaming_schedule
 from maxtext.utils import diloco_sharding
@@ -175,11 +187,41 @@ def select_policy(config) -> Policy:
   return Policy(StreamingConfig.from_config(config, steps_between_syncs), StreamingSyncerPolicy, StreamingLearnerPolicy)
 
 
-class Handshake(NamedTuple):
-  """Learner 0's startup message (key `INITIAL_STEP`): the seed of the outer state and how each fragment is merged."""
+class Handshake:
+  """A learner's startup message (key `INITIAL_STEP`): its merge plans, transfer and a lazy handle on its parameters.
 
-  fragments: tuple[fragment_transfer.TransferFragment, ...]  # Learner 0's initial fragments, on its CPU devices.
-  merge_plans: tuple[outer_step.MergePlan, ...]  # Per fragment (`outer_step.resolve_merge_plan`).
+  Only the seed learner's parameters are ever read: the syncer extracts its fragments while that learner waits for the
+  seed (`TransferLayoutCheck.wait_for_seed`), before its first train step donates them. No other learner copies its
+  parameters for its handshake. Each learner releases its handshake once the seed is published (as does the mailbox
+  that drops its envelope), so a handshake never keeps parameters alive, however late its learner arrives.
+  """
+
+  def __init__(
+      self,
+      transfer: fragment_transfer.FragmentTransfer,
+      merge_plans: tuple[outer_step.MergePlan, ...],
+      params,
+  ):
+    self.transfer = transfer  # Every learner's layout must match the seed learner's.
+    self.merge_plans = merge_plans  # Per fragment (`outer_step.resolve_merge_plan`).
+    self._params = params  # The learner's live parameters, borrowed until released.
+
+  def materialize(self, fragment_id: int, target_mesh: jax.sharding.Mesh) -> fragment_transfer.TransferFragment:
+    """Extracts fragment `fragment_id` of the learner's parameters and copies it onto `target_mesh`.
+
+    Raises:
+      SnapshotReleasedError: The handshake was released.
+    """
+    params = self._params  # Read once: `release` may run on the learner's thread.
+    if params is None:
+      raise SnapshotReleasedError(f"Cannot materialize fragment {fragment_id}: the handshake was released.")
+    with jax.set_mesh(self.transfer.mesh):  # The extraction jit needs the learner's mesh as the context mesh.
+      fragment = self.transfer.extract(params, fragment_id)
+    return fragment_transfer.move_fragment(fragment, target_mesh)
+
+  def release(self) -> None:
+    """Drops the borrowed parameters. Idempotent."""
+    self._params = None
 
 
 def wait_timeout(config) -> float | None:
@@ -203,21 +245,81 @@ def _abort(channel: InterThreadChannel, cause: BaseException) -> None:
     max_logging.log(f"Threaded DiLoCo: stopping every thread because of {type(cause).__name__}: {cause}\n{details}")
 
 
+class TransferLayoutCheck:
+  """The seed learner's `FragmentTransfer`, against which every learner checks its own before its first step.
+
+  The syncer averages the learners' transfer fragments element by element and sends every learner the result, so a
+  learner with another layout would silently average and apply permuted values: `FragmentTransfer.apply` can only
+  check a fragment's sharding, not the layout it was flattened under. Once the syncer has seeded the outer state it
+  publishes the seed learner's transfer here (`set_seed`); each learner, however late it finishes setting up, waits for
+  it after its handshake (`wait_for_seed`), so it starts only from a seeded outer state and never sends a fragment of
+  another layout. Shared by the threads of the process: a message in the learners' mailboxes would be evicted after
+  the first sync cycle, before a late learner could read it.
+  """
+
+  def __init__(self):
+    self._cv = threading.Condition()
+    self._seed: tuple[int, fragment_transfer.FragmentTransfer] | None = None
+
+  def set_seed(self, learner_idx: int, transfer: fragment_transfer.FragmentTransfer) -> None:
+    """Publishes the transfer of the learner whose initial parameters seeded the outer state."""
+    with self._cv:
+      self._seed = (learner_idx, transfer)
+      self._cv.notify_all()
+
+  def wait_for_seed(
+      self,
+      learner_idx: int,
+      transfer: fragment_transfer.FragmentTransfer,
+      channel: InterThreadChannel,
+      timeout: float | None,
+  ) -> None:
+    """Blocks until the syncer has seeded the outer state, then checks `transfer` against the seed learner's.
+
+    Raises:
+      TimeoutError: The syncer did not seed within `timeout` seconds of the channel's clock (None: no deadline).
+      ValueError: `transfer` does not have the seed learner's layout.
+      MailboxAborted: The run stopped while waiting.
+    """
+    deadline = None if timeout is None else channel.clock_fn() + timeout
+    with self._cv:
+      while self._seed is None:
+        channel.raise_if_aborted()
+        remaining = None if deadline is None else deadline - channel.clock_fn()
+        if remaining is not None and remaining <= 0:
+          raise TimeoutError(f"Learner {learner_idx} waited {timeout} s for the syncer to seed the outer state.")
+        self._cv.wait(_POLL_SECONDS if remaining is None else min(_POLL_SECONDS, remaining))
+      seed_idx, seed = self._seed
+    if learner_idx != seed_idx and not transfer.same_layout_as(seed):
+      raise ValueError(
+          f"Learner {learner_idx}'s fragment transfer layout (mesh {dict(transfer.mesh.shape)}) differs from that of"
+          f" learner {seed_idx}, which seeded the outer state (mesh {dict(seed.mesh.shape)}); their fragments cannot"
+          " be averaged."
+      )
+
+
 class OuterSyncer:
   """Runs the outer steps its policy decides: the Nesterov outer step on colocated CPU devices.
 
-  Learner 0 first posts a startup handshake (key `INITIAL_STEP`): its initial fragments, which seed the outer state of
-  every target, and their merge plans. The policy then decides each outer step from the learners' messages. The syncer
+  It first seeds the outer state of every target from the startup handshake of the learner the policy picks, and takes
+  that learner's merge plans. The policy then decides each outer step from the learners' messages. The syncer
   pulls the participants' fragments onto every target's CPU mesh, releases their envelopes and hands the outer step to
   a worker, which updates the fragment's outer state on every target and sends every learner its result. Outer steps
   of one fragment run in order while those of different fragments may overlap, and each learner receives the results
   in outer-step order, as its policy reads them.
   """
 
-  def __init__(self, config, cpu_meshes: list[jax.sharding.Mesh], channel: InterThreadChannel):
+  def __init__(
+      self,
+      config,
+      cpu_meshes: list[jax.sharding.Mesh],
+      channel: InterThreadChannel,
+      layout_check: TransferLayoutCheck,
+  ):
     self.config = config
     self.cpu_meshes = cpu_meshes
     self.channel = channel
+    self.layout_check = layout_check  # Learners start once it holds the seed learner's transfer.
     self.num_learners = len(cpu_meshes)
     self.targets = outer_step_targets(config)
     policy = select_policy(config)
@@ -292,26 +394,34 @@ class OuterSyncer:
     return [i for i in range(self.num_learners) if not self.channel.to_syncer[i].peek_all_since(merged[i])]
 
   def _seed(self) -> None:
-    """Seeds every target's outer state with learner 0's initial fragments, as SPMD DiLoCo broadcasts one outer state.
+    """Seeds every target's outer state from the initial fragments of the learner `select_init_learner` picks.
 
-    Also takes the fragments' merge plans from learner 0, which knows the parameter tree they come from.
+    Then releases the handshakes and lets the learners start.
+
+    Raises:
+      TimeoutError: Too few learners sent their handshake to seed within the transport timeout.
     """
-    mailbox = self.channel.to_syncer[0]
-    # Learner 0 sends its handshake once set up, before any step. Learners set up one at a time, so this wait also
-    # notices a learner stuck in setup ahead of learner 0.
-    if not mailbox.wait_for_key(UNINITIALIZED_STEP, timeout=self.timeout_seconds):
-      raise TimeoutError(f"The syncer got no initial fragments from learner 0 within {self.timeout_seconds} s.")
-    handshake = mailbox.peek_all_since(UNINITIALIZED_STEP)[0]
-    if handshake.order_key != INITIAL_STEP:
-      raise RuntimeError(f"Learner 0 sent step {handshake.order_key} before its initial fragments.")
-    seed: Handshake = handshake.payload
-    self._merge_plans = seed.merge_plans
-    for fragment_idx, fragment in enumerate(seed.fragments):
+    decision = self.policy.select_init_learner(timeout=self.timeout_seconds)
+    if decision is None:
+      missing = sorted(set(range(self.num_learners)) - set(self.policy.startup_handshakes()))
+      raise TimeoutError(
+          f"The syncer got no startup handshake from learners {missing} within {self.timeout_seconds} s, too few to"
+          " seed the outer state."
+      )
+    seed = decision.seed_learner
+    handshake: Handshake = decision.handshakes[seed].payload
+    self._merge_plans = handshake.merge_plans
+    for fragment_idx in range(self.num_fragments):
+      local = handshake.materialize(fragment_idx, self.cpu_meshes[seed])
       for target in self.targets:
-        mesh = self.cpu_meshes[target]
-        outer = fragment if target == 0 else fragment_transfer.move_fragment(fragment, mesh)
+        outer = local if target == seed else fragment_transfer.move_fragment(local, self.cpu_meshes[target])
         self._outer[(fragment_idx, target)] = outer
         self._trace[(fragment_idx, target)] = _zeros_like(outer)
+    # The seed learner's first train step, which starts once the seed is published, donates the parameters just read.
+    jax.block_until_ready(self._outer)
+    self.policy.release_handshakes(decision)
+    self.layout_check.set_seed(seed, handshake.transfer)
+    max_logging.log(f"Threaded DiLoCo: outer state seeded from learner {seed} (ready: {sorted(decision.handshakes)}).")
 
   def _pull(self, decision: policy_lib.QuorumDecision) -> list[dict[int, fragment_transfer.TransferFragment]]:
     """Per target, the participants' fragments of `decision` on its mesh, by learner (in lockstep, every learner).
@@ -389,55 +499,6 @@ class OuterSyncer:
         self._delivered.notify_all()
 
 
-class TransferLayoutCheck:
-  """Checks that every learner's `FragmentTransfer` flattens fragments in the same 1-D order.
-
-  The syncer averages the learners' transfer fragments element by element and sends every learner the result, so a
-  learner with another layout would silently average and apply permuted values: `FragmentTransfer.apply` can only
-  check a fragment's sharding, not the layout it was flattened under. Learners build their transfers concurrently;
-  the first one checked becomes the reference and every later one is compared with it.
-  """
-
-  def __init__(self):
-    self._lock = threading.Lock()
-    self._reference: tuple[int, fragment_transfer.FragmentTransfer] | None = None
-
-  def check(self, learner_idx: int, transfer: fragment_transfer.FragmentTransfer) -> None:
-    """Raises ValueError if `transfer` does not have the reference learner's layout."""
-    with self._lock:
-      if self._reference is None:
-        self._reference = (learner_idx, transfer)
-        return
-      reference_idx, reference = self._reference
-    if not transfer.same_layout_as(reference):
-      raise ValueError(
-          f"Learner {learner_idx}'s fragment transfer layout (mesh {dict(transfer.mesh.shape)}) differs from learner"
-          f" {reference_idx}'s (mesh {dict(reference.mesh.shape)}); their fragments cannot be averaged."
-      )
-
-
-class StartBarrier:
-  """Holds every learner before its first step until all of them have checked their mailboxes once.
-
-  Under a quorum policy the syncer starts merging as soon as enough learners send, and a learner that has not completed
-  a step when updates it never received are evicted needs peer recovery instead of catching up. Learners set up one at
-  a time, so without this barrier the last ones would start that far behind.
-  """
-
-  def __init__(self, num_learners: int):
-    self._cv = threading.Condition()
-    self._waiting = num_learners
-
-  def wait(self, channel: InterThreadChannel) -> None:
-    """Blocks until every learner has called `wait`; raises `MailboxAborted` if the run stops meanwhile."""
-    with self._cv:
-      self._waiting -= 1
-      self._cv.notify_all()
-      while self._waiting > 0:
-        channel.raise_if_aborted()
-        self._cv.wait(_POLL_SECONDS)
-
-
 class Learner:
   """Trains one DiLoCo replica on its slice; its policy decides when it sends, applies syncer updates and stops."""
 
@@ -453,7 +514,6 @@ class Learner:
       eval_step: Callable[..., Any],
       init_lock: threading.Lock,
       layout_check: TransferLayoutCheck,
-      start_barrier: StartBarrier,
   ):
     self.learner_idx = learner_idx
     self.config = make_learner_config(config, learner_idx)
@@ -461,9 +521,9 @@ class Learner:
     self.cpu_mesh = cpu_mesh
     self.channel = channel
     policy = select_policy(config)
-    self.lockstep = policy.lockstep
     self.policy_config = policy.cfg
     self.policy = policy.learner(learner_idx, channel)
+    self.endpoint_mode = EndpointMode(config.diloco_endpoint_mode)
     # A step's tokens, which drive token weights and the iso_tokens budget: this learner's share of the global batch,
     # padding included (counting real tokens would sync every step's batch to the host); with batch rampup (which
     # threaded DiLoCo rejects) it would overcount the early steps.
@@ -475,7 +535,6 @@ class Learner:
     self.eval_step = eval_step
     self.init_lock = init_lock
     self.layout_check = layout_check
-    self.start_barrier = start_barrier
 
   @contextlib.contextmanager
   def on_mesh(self, rules=None):
@@ -521,29 +580,59 @@ class Learner:
       params = nnx.state(state.model, nnx.Param)
       manipulator = FragmentedTreeManipulator.create(params, config)
       transfer = fragment_transfer.FragmentTransfer(manipulator, params, alpha=config.communication_overlapping_alpha)
-      self.layout_check.check(self.learner_idx, transfer)  # Before any fragment is sent.
-      # A quorum merges a later send than the learner can know, so it stages whole parameter copies on its CPU devices
-      # and the syncer pulls the fragment it merges; the policy's overlap bound caps the live copies.
+      # Pull: the learner stages whole parameter copies on its CPU devices and the syncer pulls the fragment it merges;
+      # the policy's overlap bound caps the live copies.
       snapshots = None
-      if not self.lockstep:
+      if self.endpoint_mode is EndpointMode.PULL:
         max_snapshots = self.policy_config.max_live_learner_messages
         snapshots = HostSnapshotStore(transfer, params, self.cpu_mesh, max_snapshots)
-      if self.learner_idx == 0:  # Seed the outer state with the initial parameters, in a startup handshake.
-        num_fragments = self.policy_config.num_fragments
-        initial = tuple(
-            fragment_transfer.move_fragment(transfer.extract(params, f), self.cpu_mesh) for f in range(num_fragments)
-        )
-        plans = tuple(outer_step.resolve_merge_plan(config, manipulator, fragment) for fragment in initial)
-        timestamp = policy_lib.initial_learner_timestamp(self.policy_config.num_learners, 0, num_fragments)
-        self.channel.to_syncer[0].put(Envelope(0, INITIAL_STEP, timestamp, Handshake(initial, plans)))
+      start_ts = self._handshake(params, manipulator, transfer)
       logger = metric_logger.MetricLogger(config=config, learning_rate_schedule=lr_schedule)
       logger.write_setup_info_to_tensorboard(params)
       del params
 
     loop = _TrainLoop(
-        self, state, p_train_step, p_eval_step, transfer, snapshots, data_loader, rampup_manager, eval_iterator, logger
+        self,
+        state,
+        p_train_step,
+        p_eval_step,
+        transfer,
+        snapshots,
+        data_loader,
+        rampup_manager,
+        eval_iterator,
+        logger,
+        start_ts,
     )
     loop.run(prof)
+
+  def _handshake(
+      self, params, manipulator: FragmentedTreeManipulator, transfer: fragment_transfer.FragmentTransfer
+  ) -> CompositeTimestamp:
+    """Sends this learner's startup handshake and waits until the syncer has seeded the outer state.
+
+    Any learner may seed it, so each lends its parameters (`Handshake`) and sends the merge plans, which every learner
+    resolves alike: their layouts match.
+
+    Returns:
+      The timestamp the learner starts from: that of a learner the syncer acknowledged at startup.
+    """
+    num_fragments = self.policy_config.num_fragments
+    # A plan depends only on the fragment's keys, which an abstract evaluation gives without extracting anything.
+    plans = tuple(
+        outer_step.resolve_merge_plan(
+            self.config, manipulator, jax.eval_shape(functools.partial(transfer.extract, fragment_idx=f), params)
+        )
+        for f in range(num_fragments)
+    )
+    timestamp = policy_lib.initial_learner_timestamp(self.policy_config.num_learners, self.learner_idx, num_fragments)
+    handshake = Handshake(transfer, plans, params)
+    self.channel.to_syncer[self.learner_idx].put(Envelope(self.learner_idx, INITIAL_STEP, timestamp, handshake))
+    try:
+      self.layout_check.wait_for_seed(self.learner_idx, transfer, self.channel, self.timeout_seconds)
+    finally:
+      handshake.release()  # The syncer read it, if this learner seeds, before publishing the seed.
+    return policy_lib.startup_learner_timestamp(self.policy_config.num_learners, self.learner_idx, num_fragments)
 
 
 class _UpdatePrefetcher:
@@ -632,6 +721,7 @@ class _TrainLoop:
       rampup_manager,
       eval_iterator,
       logger: metric_logger.MetricLogger,
+      start_ts: CompositeTimestamp,
   ):
     self.learner = learner
     self.config = learner.config
@@ -639,11 +729,12 @@ class _TrainLoop:
     self.p_train_step = p_train_step
     self.p_eval_step = p_eval_step
     self.transfer = transfer
-    self.snapshots = snapshots  # None: the learner pushes the fragment its send is merged for (lockstep).
+    self.snapshots = snapshots  # None: push mode, the learner sends the fragment its send is merged for.
     self.data_loader = data_loader
     self.rampup_manager = rampup_manager
     self.eval_iterator = eval_iterator
     self.logger = logger
+    self.start_ts = start_ts  # The learner's timestamp before its first step.
     # Holds up to tau syncer updates, already on the learner's devices, until they are applied.
     capacity = max(1, learner.policy_config.overlap_steps)
     self.prefetcher = _UpdatePrefetcher(learner.channel, learner.learner_idx, learner.mesh, capacity)
@@ -682,13 +773,11 @@ class _TrainLoop:
     config, learner = self.config, self.learner
     # Coordination state of this thread: the learner's timestamp, the latest of its steps the syncer merged, and how
     # many fragments it sent.
-    cfg = learner.policy_config
-    self.ts = policy_lib.initial_learner_timestamp(cfg.num_learners, learner.learner_idx, cfg.num_fragments)
+    self.ts = self.start_ts
     self.seen, self.num_sent = INITIAL_STEP, 0
     self._log(self._reset_step_timer, True)
     with learner.on_mesh():
       result = self._receive(prefetch_future)
-    learner.start_barrier.wait(learner.channel)  # Nobody sends before every learner has checked its mailbox once.
     step = 0
     while result.may_start_next_step:
       learner.channel.raise_if_aborted()
@@ -718,8 +807,8 @@ class _TrainLoop:
   def _send(self) -> None:
     """Posts the learner's parameters for the step it just ran, stamped with its timestamp after that step.
 
-    In lockstep every learner's k-th send is merged by outer step k, so the learner pushes that step's fragment.
-    Otherwise it stages a copy of its parameters, from which the syncer pulls the fragment of whichever outer step
+    Push (lockstep only): every learner's k-th send is merged by outer step k, so the learner sends that step's
+    fragment. Pull: it stages a copy of its parameters, from which the syncer pulls the fragment of whichever outer step
     merges this send; the copy is dispatched before the next train step donates the parameters.
     """
     learner = self.learner
@@ -744,7 +833,7 @@ class _TrainLoop:
     learner = self.learner
     result = learner.policy.recv_syncer_updates(self.ts, self.seen)
     while True:
-      # Only for a cleared mailbox, or for missed updates evicted before the learner's first step (`StartBarrier`).
+      # Only for a cleared mailbox: a learner that starts late catches up (`policy.startup_learner_timestamp`).
       if result.needs_peer_recovery:
         raise RuntimeError(f"Learner {learner.learner_idx} needs peer recovery, which threaded DiLoCo does not support.")
       for envelope in result.updates_to_apply:
@@ -824,18 +913,15 @@ def run_threaded_diloco(config, recorder: Any, train_step: Callable[..., Any], e
     raise ValueError(f"Threaded DiLoCo needs a single controller (e.g. Pathways), got {jax.process_count()} processes.")
   tpu_meshes = diloco_sharding.split_mesh_along_axis(maxtext_utils.get_mesh_from_config(config), "diloco")
   cpu_meshes = [colocated_python.colocated_cpu_devices(mesh) for mesh in tpu_meshes]
-  # Learner -> syncer payloads: learner 0's `Handshake`, then a `MaterializedMessage` (lockstep) or a staged
-  # `DeferredMessage` per send. Syncer -> learner payloads: outer fragments.
+  # Learner -> syncer payloads: a `Handshake`, then a `MaterializedMessage` (push) or a staged `DeferredMessage` (pull)
+  # per send. Syncer -> learner payloads: outer fragments.
   channel = InterThreadChannel(len(tpu_meshes))
-  syncer = OuterSyncer(config, cpu_meshes, channel)
-  init_lock = threading.Lock()
   layout_check = TransferLayoutCheck()
-  start_barrier = StartBarrier(len(tpu_meshes))
+  syncer = OuterSyncer(config, cpu_meshes, channel, layout_check)
+  init_lock = threading.Lock()
   # Built before any thread starts, so that an invalid learner config fails without starting the others.
   learners = [
-      Learner(
-          i, config, mesh, cpu_meshes[i], channel, recorder, train_step, eval_step, init_lock, layout_check, start_barrier
-      )
+      Learner(i, config, mesh, cpu_meshes[i], channel, recorder, train_step, eval_step, init_lock, layout_check)
       for i, mesh in enumerate(tpu_meshes)
   ]
   max_logging.log(f"Threaded DiLoCo: {len(tpu_meshes)} learners, outer step on learners {syncer.targets}.")

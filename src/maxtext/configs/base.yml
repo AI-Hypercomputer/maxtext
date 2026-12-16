@@ -1508,10 +1508,12 @@ diloco_outer_merge_method: "arithmetic_mean"
 diloco_outer_merge_embeddings_arithmetic: true
 # Decoupled DiLoCo coordination: "streaming" (lockstep, every outer step waits for all learners) or "minimum_ready"
 # (an outer step runs once diloco_min_ready_learners learners are ready, after an adaptive grace window; requires
-# enable_threaded_diloco and communication_overlapping_alpha=0). Under "minimum_ready" every learner trains until the
-# outer syncer completes its budget (diloco_completion_mode), so a fast learner runs past `steps`; `steps` still sets
-# the inner learning rate schedule's horizon, past which the final learning rate holds. A learner that exhausts a
-# finite dataset ends the whole run before the budget.
+# enable_threaded_diloco, diloco_endpoint_mode="pull" and communication_overlapping_alpha=0). Under "minimum_ready" every
+# learner trains until the outer syncer completes its budget (diloco_completion_mode), so a fast learner runs past
+# `steps`; `steps` still sets the inner learning rate schedule's horizon, past which the final learning rate holds. A
+# learner that exhausts a finite dataset ends the whole run before the budget. With diloco_min_ready_learners below
+# num_diloco_replicas, training starts once that many learners are set up: a learner that finishes setting up later
+# joins late, catching up with the outer state, and runs its own learning rate schedule from step 0.
 diloco_policy: "streaming"
 # Minimum quorum of "minimum_ready", at most num_diloco_replicas (K); 0 waits for every online learner. Must be 0 or
 # K with "streaming".
@@ -1519,7 +1521,8 @@ diloco_min_ready_learners: 0
 # "minimum_ready" grace window (arXiv:2604.21428 Eq. 3): diloco_grace_slack_fraction (gamma, in (0, 1)) times the slack
 # num_communication_overlapping_steps leaves (tau * step_time - outer step time), clipped to
 # [diloco_grace_window_min_seconds, diloco_grace_window_max_seconds]. Times are moving averages with weight
-# diloco_policy_ema_alpha for the newest sample.
+# diloco_policy_ema_alpha for the newest sample. diloco_grace_window_max_seconds also bounds how long the syncer, once
+# the minimum quorum is set up, waits for a lower-id learner to seed the outer state.
 diloco_grace_window_min_seconds: 0.005
 diloco_grace_window_max_seconds: 2.0
 diloco_grace_slack_fraction: 0.5
@@ -1533,6 +1536,10 @@ diloco_weighting_mode: "uniform"
 # diloco_target_tokens tokens; requires "minimum_ready"; `steps` then only sets the learning rate horizon).
 diloco_completion_mode: "steps"
 diloco_target_tokens: 0
+# How a threaded DiLoCo learner hands its parameters to the outer syncer: "push" (after each sync step, the fragment
+# the lockstep schedule merges) or "pull" (a host copy of its whole parameters, from which the syncer pulls the
+# fragment it merges; required by "minimum_ready"). "pull" requires enable_threaded_diloco.
+diloco_endpoint_mode: "push"
 # DCN bandwidth throttling parameters (used for simulating slow networks).
 # If dcn_bandwidth_limit is empty, no throttling is applied. **Per-VM** throughput limit. Example: 10gbit.
 dcn_bandwidth_limit: ""

@@ -293,7 +293,8 @@ class _Simulation:
     self._learners = [
         _Learner(
             policy=p,
-            ts=policy_lib.initial_learner_timestamp(num_learners, p.learner_id, self._num_fragments),
+            # As the trainer's: every learner of the run starts acknowledged by the syncer.
+            ts=policy_lib.startup_learner_timestamp(num_learners, p.learner_id, self._num_fragments),
             seen=INITIAL_STEP,
             pods=self._pods_per_learner,
             step_seconds=step_seconds * slowdowns[p.learner_id],

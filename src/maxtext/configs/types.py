@@ -5006,10 +5006,19 @@ class DilocoParams(BaseModel):
       )
     if self.diloco_completion_mode == "iso_tokens" and self.diloco_target_tokens <= 0:
       raise ValueError("diloco_completion_mode='iso_tokens' requires diloco_target_tokens > 0.")
+    if self.diloco_endpoint_mode == "pull" and not self.enable_threaded_diloco:
+      raise ValueError("diloco_endpoint_mode='pull' requires enable_threaded_diloco=True (SPMD DiLoCo has no syncer).")
     if self.diloco_policy == "minimum_ready":
       if not self.enable_threaded_diloco:
         # Only the threaded trainer coordinates its learners through a policy; SPMD DiLoCo runs in lockstep.
         raise ValueError("diloco_policy='minimum_ready' requires enable_threaded_diloco=True.")
+      if self.diloco_endpoint_mode != "pull":
+        # A quorum merges whichever send of a learner is its latest when it fires, so the learner cannot know which
+        # fragment its send will be merged for.
+        raise ValueError(
+            "diloco_policy='minimum_ready' requires diloco_endpoint_mode='pull' (learners cannot know which fragment"
+            f" a send is merged for), got '{self.diloco_endpoint_mode}'."
+        )
       if self.communication_overlapping_alpha != 0.0:
         # A learner that fell more than a sync cycle behind catches up from the newest P updates alone, which is
         # exact only when every update overwrites its fragment.
@@ -5063,11 +5072,13 @@ class DilocoParams(BaseModel):
       description=(
           "Decoupled DiLoCo coordination policy. 'streaming': lockstep streaming DiLoCo, every outer step waits for"
           " all learners. 'minimum_ready': an outer step runs once diloco_min_ready_learners learners are ready, after"
-          " an adaptive grace window for late learners (arXiv:2604.21428 §3.2); requires enable_threaded_diloco and"
-          " communication_overlapping_alpha=0. Under 'minimum_ready' every learner trains until the outer syncer"
-          " completes its budget, so a fast learner runs past `steps`, which still sets the inner learning rate"
-          " schedule's horizon (the final learning rate holds past it); a learner that exhausts a finite dataset ends"
-          " the whole run before the budget."
+          " an adaptive grace window for late learners (arXiv:2604.21428 §3.2); requires enable_threaded_diloco,"
+          " diloco_endpoint_mode='pull' and communication_overlapping_alpha=0. Under 'minimum_ready' every learner"
+          " trains until the outer syncer completes its budget, so a fast learner runs past `steps`, which still sets"
+          " the inner learning rate schedule's horizon (the final learning rate holds past it); a learner that exhausts"
+          " a finite dataset ends the whole run before the budget. With diloco_min_ready_learners below"
+          " num_diloco_replicas, training starts once that many learners are set up: a learner that finishes setting up"
+          " later joins late, catching up with the outer state, and runs its own learning rate schedule from step 0."
       ),
   )
   diloco_min_ready_learners: NonNegativeInt = Field(
@@ -5084,7 +5095,13 @@ class DilocoParams(BaseModel):
       description="Lower bound of the minimum_ready grace window, and its value before any step time is measured.",
   )
   diloco_grace_window_max_seconds: float = Field(
-      2.0, ge=0.0, allow_inf_nan=False, description="Upper bound of the minimum_ready grace window."
+      2.0,
+      ge=0.0,
+      allow_inf_nan=False,
+      description=(
+          "Upper bound of the minimum_ready grace window. Also how long the syncer, once the minimum quorum of learners"
+          " is set up, waits for a lower-id learner to seed the outer state."
+      ),
   )
   diloco_grace_slack_fraction: float = Field(
       0.5,
@@ -5126,6 +5143,16 @@ class DilocoParams(BaseModel):
       ge=0.0,
       allow_inf_nan=False,
       description="Token target of diloco_completion_mode='iso_tokens' (must then be > 0).",
+  )
+  # The values of `deferred_message.EndpointMode`.
+  diloco_endpoint_mode: Literal["push", "pull"] = Field(
+      "push",
+      description=(
+          "How a threaded DiLoCo learner hands its parameters to the outer syncer. 'push': after each sync step it"
+          " sends the fragment the lockstep schedule merges. 'pull': it stages a copy of its whole parameters in host"
+          " memory and the syncer pulls the fragment it merges, which a learner that cannot know that fragment needs;"
+          " diloco_policy='minimum_ready' requires it. 'pull' requires enable_threaded_diloco."
+      ),
   )
   dcn_bandwidth_limit: str = Field(
       "", description="Programmatic DCN egress bandwidth limit per VM (e.g., '28gbit'). Empty means no limit."
@@ -5204,7 +5231,9 @@ class DilocoParams(BaseModel):
           "Deadlock guard: the longest a learner (or its prefetch thread) waits for a syncer result, and the longest"
           " the syncer waits for the learners' messages of its next outer step (its error then names the silent"
           " learners). Values above threading.TIMEOUT_MAX, e.g. inf, disable it. Must exceed the longest legitimate"
-          " wait, e.g. a learner's setup and compilation, or the device queue draining when profiling starts."
+          " wait, e.g. the device queue draining when profiling starts, or the startup: the syncer seeds the outer"
+          " state only once enough learners are set up (all K under diloco_policy='streaming'), and learners set up"
+          " one after another, so it must cover all K learners' setup and compilation."
       ),
   )
 

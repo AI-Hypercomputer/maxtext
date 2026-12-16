@@ -175,6 +175,15 @@ class MinimumReadySyncerPolicy(SyncerPolicyBase[ToSyncerT, ToLearnerT]):
         )
     )
 
+  def _minimum_quorum(self, num_online: int) -> int:
+    """`min_ready_learners`, resolved against the online learners; the seed needs no more than an outer step."""
+    return num_online if self._cfg.min_ready_learners == 0 else self._cfg.min_ready_learners
+
+  @property
+  def _init_window_seconds(self) -> float:
+    # No step time is measured at startup, so the startup quorum waits the grace window's upper bound for the others.
+    return self._cfg.max_grace_window_seconds
+
   def _observe_arrival(self, learner_id: int, key: int, now: float) -> None:
     last = self._last_arrival.get(learner_id)
     if last is not None and key <= last[0]:
@@ -202,7 +211,7 @@ class MinimumReadySyncerPolicy(SyncerPolicyBase[ToSyncerT, ToLearnerT]):
       self._observe_arrival(learner_id, latest.order_key, now)
       if latest.order_key > syncer_ts.vector_ts.learner_step(learner_id):
         ready[learner_id] = latest
-    min_ready = len(online) if self._cfg.min_ready_learners == 0 else self._cfg.min_ready_learners
+    min_ready = self._minimum_quorum(len(online))
     if not ready or len(ready) < min_ready:
       self._grace_started = None
       return QuorumWait(deadline=None)

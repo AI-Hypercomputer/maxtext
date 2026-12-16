@@ -442,6 +442,7 @@ class MergePlanTest(parameterized.TestCase):
         enable_streaming_diloco=True,
         enable_threaded_diloco=True,
         diloco_policy="minimum_ready",
+        diloco_endpoint_mode="pull",
         ici_diloco_parallelism=2,
         enable_checkpointing=False,
         num_diloco_fragments=3,

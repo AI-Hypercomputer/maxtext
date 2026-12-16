@@ -262,6 +262,20 @@ class ReceiveTest(parameterized.TestCase):
       channel.to_learner[0].put(_syncer_envelope(syncer_step))
     self.assertTrue(_apply_all(channel).recv_syncer_updates(learned, INITIAL_STEP).needs_peer_recovery)
 
+  def test_learner_starting_after_evictions_catches_up_once_it_heard_from_the_syncer(self):
+    channel = SingleThreadChannel(num_learners=1)
+    for syncer_step in range(6):
+      channel.to_learner[0].put(_syncer_envelope(syncer_step))
+    channel.to_learner[0].advance_watermark(2)  # Outer steps 0 and 1 were evicted before the learner started.
+    late = policy_lib.startup_learner_timestamp(1, 0, 4)
+    self.assertEqual(late.vector_ts.vector, (INITIAL_STEP, INITIAL_STEP))
+    result = _apply_all(channel).recv_syncer_updates(late, INITIAL_STEP)
+    self.assertFalse(result.needs_peer_recovery)
+    self.assertEqual([e.order_key for e in result.updates_to_apply], [2, 3, 4, 5])  # The newest P: every fragment.
+    self.assertEqual(result.updated_ts.vector_ts.vector, (INITIAL_STEP, 5))
+    never_heard = policy_lib.initial_learner_timestamp(1, 0, 4)
+    self.assertTrue(_apply_all(channel).recv_syncer_updates(never_heard, INITIAL_STEP).needs_peer_recovery)
+
   def test_straggler_stops_instead_of_recovering_once_the_budget_is_complete(self):
     channel = SingleThreadChannel(num_learners=1)
     for syncer_step in range(6):
@@ -547,6 +561,49 @@ class StreamingPolicyTest(parameterized.TestCase):
       _streaming(steps_between_syncs=2, overlap_steps=6)
 
 
+class _Payload:
+  """A `Releasable` payload that records its release."""
+
+  def __init__(self):
+    self.released = False
+
+  def release(self):
+    self.released = True
+
+
+def _handshake(channel, learner_id, num_fragments=3):
+  """Learner `learner_id`'s startup handshake, with a payload that records its release."""
+  ts = policy_lib.initial_learner_timestamp(channel.num_learners, learner_id, num_fragments)
+  envelope = Envelope(learner_id, INITIAL_STEP, ts, _Payload())
+  channel.to_syncer[learner_id].put(envelope)
+  return envelope
+
+
+class InitLearnerTest(absltest.TestCase):
+  """Which learner seeds the outer state, through the lockstep syncer (the quorum syncer's in its own tests)."""
+
+  def test_lockstep_seeds_from_learner_0_once_every_learner_is_ready(self):
+    channel = SingleThreadChannel(num_learners=2)
+    policy = StreamingSyncerPolicy(_streaming(), channel)
+    handshakes = {1: _handshake(channel, 1)}
+    harness.send_steps(channel, 0, 1, num_fragments=3)  # A send without a handshake does not make learner 0 ready.
+    self.assertEqual(policy.try_select_init_learner(0.0), QuorumWait(deadline=None))
+    self.assertEqual(policy.startup_handshakes(), handshakes)
+    handshakes[0] = _handshake(channel, 0)  # Sorted before the send.
+    decision = policy.try_select_init_learner(1e6)
+    self.assertEqual((decision.seed_learner, dict(decision.handshakes)), (0, handshakes))
+
+  def test_release_frees_the_seed_handshakes_but_keeps_later_envelopes(self):
+    channel = SingleThreadChannel(num_learners=2)
+    policy = StreamingSyncerPolicy(_streaming(), channel)
+    handshakes = [_handshake(channel, i) for i in range(2)]
+    harness.send_steps(channel, 1, 1, num_fragments=3)
+    policy.release_handshakes(policy.try_select_init_learner(0.0))
+    self.assertEqual([h.payload.released for h in handshakes], [True, True])
+    self.assertEqual([e.order_key for e in channel.to_syncer[1].peek_all_since(harness.ANY_KEY)], [0])
+    self.assertEqual(policy.startup_handshakes(), {})
+
+
 class BlockingEntryPointsTest(absltest.TestCase):
   """The blocking variants over an `InterThreadChannel`; every wait is bounded by a thread join timeout."""
 
@@ -619,6 +676,17 @@ class BlockingEntryPointsTest(absltest.TestCase):
     for timeout in (-1.0, float("inf")):
       with self.assertRaisesRegex(ValueError, "timeout"):
         policy.select_next_quorum(policy_lib.initial_syncer_timestamp(2), timeout=timeout)
+
+  def test_select_init_learner_times_out_on_the_channel_clock_and_wakes_on_a_put(self):
+    channel = InterThreadChannel(num_learners=2, clock_fn=harness.SteppingClock(step=0.5))
+    _handshake(channel, 1)
+    policy = StreamingSyncerPolicy(_streaming(), channel)
+    self.assertIsNone(policy.select_init_learner(timeout=1.0))
+    thread, outcome = self._run_in_thread(policy.select_init_learner)
+    thread.join(0.05)
+    self.assertTrue(thread.is_alive())
+    _handshake(channel, 0)
+    self.assertEqual(self._join(thread, outcome).seed_learner, 0)
 
   def test_wait_for_overlap_bound_times_out_on_the_channel_clock(self):
     channel = InterThreadChannel(num_learners=1, clock_fn=harness.SteppingClock(step=0.5))
