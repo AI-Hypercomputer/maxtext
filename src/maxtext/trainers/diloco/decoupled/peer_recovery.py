@@ -138,6 +138,13 @@ def _release(snapshot: PeerStateSnapshot | None) -> None:
       leaf.delete()
 
 
+def _is_ready(leaf: jax.Array) -> bool:
+  # A typed PRNG key array (e.g. the dropout key of a MaxText train state) has no `is_ready`; its key data has.
+  if jax.dtypes.issubdtype(leaf.dtype, jax.dtypes.prng_key):
+    leaf = jax.random.key_data(leaf)
+  return leaf.is_ready()
+
+
 def _devices(tree: PyTree) -> set[jax.Device]:
   """The devices of the leaves (arrays or shardings) of `tree`."""
   shardings = {leaf if isinstance(leaf, NamedSharding) else leaf.sharding for leaf in jax.tree.leaves(tree)}
@@ -303,7 +310,7 @@ class PeerRecoveryCoordinator:
         raise ValueError(f"Learner {learner_id}'s target shardings share devices {overlap} with donor {donor_id}'s copy.")
       train_state = reshard_tree_explicit(staged.train_state, target_shardings, use_pathways=self._use_pathways)
       leaves = jax.tree.leaves(train_state)
-      if not self._poll(lambda: all(leaf.is_ready() for leaf in leaves), deadline, raise_if_aborted):
+      if not self._poll(lambda: all(_is_ready(leaf) for leaf in leaves), deadline, raise_if_aborted):
         raise RecoveryTimeoutError(f"The copy from donor {donor_id} to learner {learner_id} took over {timeout} s.")
       jax.block_until_ready(train_state)  # Returns at once; raises if the transfer failed.
     finally:

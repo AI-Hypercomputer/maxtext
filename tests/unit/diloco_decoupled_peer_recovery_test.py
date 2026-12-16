@@ -293,6 +293,17 @@ class PeerRecoveryHandshakeTest(parameterized.TestCase):
     np.testing.assert_array_equal(np.asarray(result.snapshot.train_state["w"]), np.full((4,), float(expected)))
     self.assertEqual(result.snapshot.train_state["w"].sharding, self.target["w"])
 
+  def test_copies_a_typed_prng_key(self):
+    """A MaxText train state holds a typed PRNG key (e.g. its dropout key), which has no `is_ready` of its own."""
+    coordinator = PeerRecoveryCoordinator(3, use_pathways=False)
+    key = jax.device_put(jax.random.key(7), NamedSharding(self.host_meshes[0], P()))
+    target = {**self.target, "rng": NamedSharding(self.target["w"].mesh, P())}
+    future = self._recover(coordinator, target=target)
+    _serve_until_one_serves(coordinator, {0: (_learner_ts(3, 0, 5), {**self.states[0], "rng": key}, self.host_meshes[0])})
+    copied = future.result(timeout=60).snapshot.train_state["rng"]
+    self.assertEqual(copied.sharding, target["rng"])
+    np.testing.assert_array_equal(jax.random.key_data(copied), jax.random.key_data(jax.random.key(7)))
+
   def test_waits_for_a_stale_donor_to_apply_the_dropped_updates(self):
     coordinator = PeerRecoveryCoordinator(3, use_pathways=False)
     waiting = threading.Event()
@@ -421,7 +432,7 @@ class PeerRecoveryHandshakeTest(parameterized.TestCase):
   def test_times_out_while_the_copy_does_not_complete(self):
     now = [0.0]
     coordinator = PeerRecoveryCoordinator(3, use_pathways=False, clock_fn=lambda: now[0])
-    never_ready = mock.Mock(**{"is_ready.return_value": False})
+    never_ready = mock.Mock(dtype=jnp.float32, **{"is_ready.return_value": False})
     staged = []
 
     def copy(tree, target_shardings, *, use_pathways):

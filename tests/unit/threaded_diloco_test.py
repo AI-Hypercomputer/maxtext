@@ -714,6 +714,7 @@ class TrainLoopTest(parameterized.TestCase):
         on_mesh=contextlib.nullcontext,
         mesh=None,
         link=types.SimpleNamespace(cpu_mesh=None),
+        coordinator=None,
     )
     config = types.SimpleNamespace(steps=steps, eval_interval=eval_interval, eval_start_step=eval_start_step)
     loop = _bare_train_loop(
@@ -723,8 +724,12 @@ class TrainLoopTest(parameterized.TestCase):
         rampup_manager=None,
         state=types.SimpleNamespace(model=None),
         snapshots=None,
-        prefetcher=threaded_diloco._UpdatePrefetcher(channel, 0, lambda x: x, max(1, cfg.overlap_steps)),
+        prefetcher=threaded_diloco._UpdatePrefetcher(
+            channel, 0, lambda x: x, max(1, cfg.overlap_steps), start_key=INITIAL_STEP, may_recover=lambda e: False
+        ),
         start_ts=start_ts or policy_lib.startup_learner_timestamp(1, 0, cfg.num_fragments),
+        start_step=0,
+        start_seen=INITIAL_STEP,
     )
     loop.p_train_step = mock.Mock(side_effect=lambda state, batch: (state, {"step": "metrics"}))
     events = []
@@ -748,7 +753,7 @@ class TrainLoopTest(parameterized.TestCase):
 
   def test_metrics_are_written_every_step(self):
     loop, events = self._loop_for_train(steps=5)
-    loop._train(mock.Mock(), prefetch_future=None)
+    loop._train(mock.Mock(), prefetch_future=concurrent.futures.Future())
     self.assertEqual([step for name, step in events if name == "write"], [0, 1, 2, 3, 4])
 
   @parameterized.named_parameters(
@@ -757,7 +762,7 @@ class TrainLoopTest(parameterized.TestCase):
   )
   def test_eval_cadence_matches_train_loop(self, eval_interval, eval_start_step, expected_steps):
     loop, events = self._loop_for_train(steps=5, eval_interval=eval_interval, eval_start_step=eval_start_step)
-    loop._train(mock.Mock(), prefetch_future=None)
+    loop._train(mock.Mock(), prefetch_future=concurrent.futures.Future())
     eval_after = []
     for i, (name, _) in enumerate(events):
       if name == "eval":
@@ -768,7 +773,7 @@ class TrainLoopTest(parameterized.TestCase):
     loop, _ = self._loop_for_train(steps=5)
     loop.learner.channel.abort(cause=RuntimeError("elsewhere"))
     with self.assertRaisesRegex(MailboxAborted, "elsewhere"):
-      loop._train(mock.Mock(), prefetch_future=None)
+      loop._train(mock.Mock(), prefetch_future=concurrent.futures.Future())
     loop.p_train_step.assert_not_called()
 
   def test_times_out_waiting_for_a_due_update(self):
@@ -776,7 +781,7 @@ class TrainLoopTest(parameterized.TestCase):
     loop, _ = self._loop_for_train(steps=4, policy_config=cfg, timeout_seconds=0.1)
     start = time.monotonic()
     with self.assertRaisesRegex(TimeoutError, "no syncer update within 0.1 s"):
-      loop._train(mock.Mock(), prefetch_future=None)
+      loop._train(mock.Mock(), prefetch_future=concurrent.futures.Future())
     self.assertLess(time.monotonic() - start, 0.6)  # Not rounded up to a polling interval.
     self.assertEqual(loop.p_train_step.call_count, 1)
 
@@ -910,10 +915,14 @@ class UpdatePrefetcherTest(unittest.TestCase):
     return next(e for e in self.mailbox.peek_all_since(INITIAL_STEP - 1) if e.order_key == syncer_step)
 
   def _start(self, capacity):
+    """Starts a prefetch thread holding at most `capacity` updates; returns it and its future."""
+
     def move(payload):  # `move_fragment` is patched by the test.
       return threaded_diloco.fragment_transfer.move_fragment(payload, None)
 
-    prefetcher = threaded_diloco._UpdatePrefetcher(self.channel, 0, move, capacity)  # pylint: disable=protected-access
+    prefetcher = threaded_diloco._UpdatePrefetcher(  # pylint: disable=protected-access
+        self.channel, 0, move, capacity, start_key=INITIAL_STEP, may_recover=lambda e: False
+    )
     pool = concurrent.futures.ThreadPoolExecutor(1)
     future = pool.submit(prefetcher.run)
     self.addCleanup(pool.shutdown)

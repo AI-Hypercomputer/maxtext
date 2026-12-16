@@ -411,9 +411,9 @@ class _QuorumRun:
 
       return train, p_eval
 
-    def run_loop(loop, prof):
+    def run_loop(loop):
       self.loops[loop.learner.learner_idx] = loop
-      return real_run(loop, prof)
+      return real_run(loop)
 
     def select(policy, syncer_ts, timeout=None):
       decision = real_select(policy, syncer_ts, timeout=timeout)
