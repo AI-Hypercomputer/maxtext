@@ -79,6 +79,8 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
   # TODO(m3): move to a TrainingConfig kernel section once one exists.
   qsa_indexer_mask: Literal["gather", "reshape"] = Field("gather")
   qsa_attention_kernel: Literal["dense", "flash"] = Field("dense")
+  qwen38_fuse_shared_projections: bool = Field(False)
+  qwen38_fuse_gdn_z: bool = Field(False)
 
   # Per-Layer Embedding (PLE)
   use_ple_layer: bool = True
@@ -208,6 +210,8 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
       "index_select_budget": "indexer_budget",
       "qsa_indexer_mask": "qsa_indexer_mask",
       "qsa_attention_kernel": "qsa_attention_kernel",
+      "qwen38_fuse_shared_projections": "qwen38_fuse_shared_projections",
+      "qwen38_fuse_gdn_z": "qwen38_fuse_gdn_z",
       "use_ple_layer": "use_ple_layer",
       "ple_layer_id": "ple_layer_id",
       "ple_embed_dim": "ple_embed_dim",
