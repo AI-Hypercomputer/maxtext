@@ -3132,6 +3132,13 @@ class Qwen3_8FlashNext(BaseModel):
   gdn_output_gate_activation: str = Field(
       "sigmoid", description="Output gate activation function for GDN linear attention."
   )
+  gdn_rmsnorm_gated_kernel: Literal["jax", "jax_vjp", "pallas"] = Field(
+      "jax",
+      description=(
+          "Kernel for Qwen3.8 GDN Qwen3_8RMSNormGated: 'jax' (default autodiff), "
+          "'jax_vjp' (custom VJP saving only rstd), or 'pallas' (fused TPU Pallas kernel)."
+      ),
+  )
   gdn_chunk_inverse: Literal["solve", "block_doubling"] = Field(
       "block_doubling",
       description=(

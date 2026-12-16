@@ -63,6 +63,7 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
   # Runtime kernel selection (numerics/performance only; no effect on parameters or checkpoints), not architecture.
   # TODO(m3): move to a TrainingConfig kernel section once one exists.
   gdn_chunk_inverse: Literal["solve", "block_doubling"] = Field("block_doubling")
+  gdn_rmsnorm_gated_kernel: Literal["jax", "jax_vjp", "pallas"] = Field("jax")
 
   # RoPE & interleaved M-RoPE
   rope_theta: float = Field(10_000_000.0, gt=0.0)
@@ -198,6 +199,7 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
       "gdn_output_gate_activation": "gdn_output_gate_activation",
       "use_qk_norm_in_gdn": "use_qk_norm_in_gdn",
       "gdn_chunk_inverse": "gdn_chunk_inverse",
+      "gdn_rmsnorm_gated_kernel": "gdn_rmsnorm_gated_kernel",
       "rope_max_timescale": "rope_theta",
       "partial_rotary_factor": "partial_rotary_factor",
       "mrope_section": "mrope_section",

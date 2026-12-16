@@ -210,6 +210,57 @@ class Qwen3_8RMSNorm(nnx.Module):
     return (self._norm(x_f32) * scale_f32).astype(x.dtype)
 
 
+@functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4))
+def _rms_norm_gated_op(x: jax.Array, gate: jax.Array, scale: jax.Array, eps: float, activation: str) -> jax.Array:
+  """Memory-efficient Gated RMSNorm saving only compact rstd (1/D size) for backward."""
+  out, _ = _rms_norm_gated_fwd(x, gate, scale, eps, activation)
+  return out
+
+
+def _rms_norm_gated_fwd(x, gate, scale, eps, activation):
+  """Forward pass saving inputs and compact rstd for backward."""
+  orig_dtype = x.dtype
+  x_f32 = x.astype(jnp.float32)
+  rstd = jax.lax.rsqrt(jnp.mean(jnp.square(x_f32), axis=-1, keepdims=True) + eps)
+  x_norm = (x_f32 * rstd).astype(orig_dtype)
+  hidden = scale * x_norm
+  g_f32 = gate.astype(jnp.float32)
+  gate_act = jax.nn.sigmoid(g_f32) if activation == "sigmoid" else jax.nn.silu(g_f32)
+  out = (hidden * gate_act).astype(orig_dtype)
+  return out, (x, gate, scale, rstd)
+
+
+def _rms_norm_gated_bwd(eps, activation, res, dout):
+  """Backward pass computing (dx, d_gate, d_scale) from saved rstd."""
+  del eps
+  x, gate, scale, rstd = res
+  orig_dtype = x.dtype
+  dout_f32 = dout.astype(jnp.float32)
+  x_f32 = x.astype(jnp.float32)
+  xh = x_f32 * rstd
+  x_norm_cast = xh.astype(orig_dtype).astype(jnp.float32)
+  scale_f32 = scale.astype(jnp.float32)
+  g_f32 = gate.astype(jnp.float32)
+  if activation == "sigmoid":
+    sg = jax.nn.sigmoid(g_f32)
+    gate_act = sg
+    dgate_act = sg * (1.0 - sg)
+  else:
+    sg = jax.nn.sigmoid(g_f32)
+    gate_act = g_f32 * sg
+    dgate_act = sg * (1.0 + g_f32 * (1.0 - sg))
+  d_hidden = dout_f32 * gate_act
+  d_gate = (dout_f32 * scale_f32 * x_norm_cast * dgate_act).astype(gate.dtype)
+  reduce_axes = tuple(range(x.ndim - 1))
+  d_scale = jnp.sum(d_hidden * x_norm_cast, axis=reduce_axes).astype(scale.dtype)
+  dxh = (d_hidden * scale_f32).astype(orig_dtype).astype(jnp.float32)
+  dx = (rstd * (dxh - xh * jnp.mean(dxh * xh, axis=-1, keepdims=True))).astype(orig_dtype)
+  return dx, d_gate, d_scale
+
+
+_rms_norm_gated_op.defvjp(_rms_norm_gated_fwd, _rms_norm_gated_bwd)
+
+
 class Qwen3_8RMSNormGated(nnx.Module):
   """Gated RMSNorm with standard scale (init ones) and configurable gate activation."""
 
@@ -219,23 +270,38 @@ class Qwen3_8RMSNormGated(nnx.Module):
       eps: float = 1e-6,
       activation: str = "silu",
       *,
+      kernel: str = "jax",
       sharding: Sharding | None = None,
       rngs: nnx.Rngs | None = None,
   ):
     del rngs
     self.dim, self.eps = dim, eps
     self.activation = activation
+    self.kernel = str(kernel)
+    self.sharding = sharding or DefaultSharding()
     if activation == "silu":
       self._act_fn = jax.nn.silu
     elif activation == "sigmoid":
       self._act_fn = jax.nn.sigmoid
     else:
       raise ValueError(f"Unsupported activation: {activation}. Expected 'silu' or 'sigmoid'.")
+    if self.kernel not in ("jax", "jax_vjp", "pallas"):
+      raise ValueError(f"Unsupported kernel: {kernel!r}. Expected 'jax', 'jax_vjp', or 'pallas'.")
     self.scale = nnx.Param(
-        jnp.ones((dim,), dtype=jnp.float32), **param_metadata(sharding or DefaultSharding(), "scale", ("norm",))
+        jnp.ones((dim,), dtype=jnp.float32), **param_metadata(self.sharding, "scale", ("norm",))
     )
 
   def __call__(self, x: jax.Array, gate: jax.Array) -> jax.Array:
+    if self.kernel == "pallas":
+      from maxtext.m3.models.qwen3_8_flash_next import (  # pylint: disable=import-outside-toplevel
+          gdn_rmsnorm_gated_pallas,
+      )
+
+      return gdn_rmsnorm_gated_pallas.rms_norm_gated_pallas(
+          x, gate, self.scale[...], eps=self.eps, activation=self.activation, sharding=self.sharding
+      )
+    if self.kernel == "jax_vjp":
+      return _rms_norm_gated_op(x, gate, self.scale[...], self.eps, self.activation)
     orig_dtype = x.dtype
     x_f32 = x.astype(jnp.float32)
     variance = jnp.mean(jnp.square(x_f32), axis=-1, keepdims=True)
@@ -502,6 +568,7 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
       *,
       output_gate_activation: str,
       chunk_inverse: str = "block_doubling",
+      rmsnorm_gated_kernel: str = "jax",
       rngs: nnx.Rngs,
   ):
     if chunk_inverse not in ("solve", "block_doubling"):
@@ -542,7 +609,14 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
     self.dt_bias = nnx.Param(
         jnp.ones((num_v_heads,), dtype=jnp.float32), **param_metadata(sharding or DefaultSharding(), "dt_bias", (None,))
     )
-    self.norm = Qwen3_8RMSNormGated(head_v_dim, eps=eps, activation=output_gate_activation, sharding=sharding, rngs=rngs)
+    self.norm = Qwen3_8RMSNormGated(
+        head_v_dim,
+        eps=eps,
+        activation=output_gate_activation,
+        kernel=rmsnorm_gated_kernel,
+        sharding=sharding,
+        rngs=rngs,
+    )
     self.out_proj = _linear(self.value_dim, emb_dim, sharding, "out_proj", (None, "embed"), **kw)
 
   def _context_parallel_axes(
@@ -2122,6 +2196,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
           conv_kernel_size=int(c.gdn_conv_kernel_dim),
           output_gate_activation=str(c.gdn_output_gate_activation),
           chunk_inverse=str(c.gdn_chunk_inverse),
+          rmsnorm_gated_kernel=str(getattr(c, "gdn_rmsnorm_gated_kernel", "jax")),
       )
     else:
       self.self_attn = Qwen3_8SparseAttention(
