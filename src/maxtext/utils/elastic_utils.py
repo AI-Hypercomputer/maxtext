@@ -123,6 +123,17 @@ def elastic_enabled(config) -> bool:
   return _backend_supports_elastic() and config.elastic_enabled
 
 
+def per_learner_elastic(config) -> bool:
+  """Returns whether each threaded DiLoCo learner recovers from its own slice-downs, rather than the whole run.
+
+  Under the `minimum_ready` policy of threaded DiLoCo the other learners keep training while one recovers from a peer
+  (`trainers/diloco/decoupled/elastic_learner.py`), so nothing process-wide reacts to slice health: no `elastic_retry`,
+  no pathwaysutils `Manager`, and meshes and device counts cover the devices given rather than the live ones. A learner
+  of the lockstep `streaming` policy cannot rejoin, so there `elastic_retry` restarts the run.
+  """
+  return config.elastic_enabled and config.enable_threaded_diloco and config.diloco_policy == "minimum_ready"
+
+
 def elastic_snapshot(config) -> bool:
   """Returns whether elastic snapshot mode is enabled."""
   return elastic_enabled(config) and config.elastic_backup_kind == "snapshot"

@@ -5268,6 +5268,21 @@ class DilocoParams(BaseModel):
           " one after another, so it must cover all K learners' setup and compilation."
       ),
   )
+  diloco_learner_slice_axis: str = Field(
+      "data",
+      description=(
+          "With elastic_enabled under diloco_policy='minimum_ready' (each threaded DiLoCo learner recovers from its own"
+          " slice-downs while the others keep training), the learner mesh axis its slices are laid out along: every"
+          " index of it must be on one slice."
+      ),
+  )
+  diloco_learner_slice_poll_seconds: NonNegativeFloat = Field(
+      10.0,
+      description=(
+          "With elastic_enabled under diloco_policy='minimum_ready', the time between two health checks of a learner's"
+          " slices while it waits for them to come back (for at most elastic_timeout_seconds)."
+      ),
+  )
 
 
 class Optimizer(BaseModel):
@@ -9650,7 +9665,10 @@ class MaxTextConfig(
     _validate_distill_fused_lm_head(self)
 
     # E. HARDWARE-DEPENDENT CALCULATIONS
-    if self.elastic_enabled:
+    # Per-learner elasticity reacts to slice health in each learner thread: nothing process-wide may (a pathwaysutils
+    # Manager sets the process-wide default device), and the device count covers every slice of the job.
+    process_wide_elastic = self.elastic_enabled and not elastic_utils.per_learner_elastic(self)
+    if process_wide_elastic:
       elastic_utils.ensure_elastic_manager_initialized(self)
 
     def get_num_target_devices():
@@ -9666,7 +9684,7 @@ class MaxTextConfig(
       elif self.subslice_shape and self.enable_single_controller:
         shape_tuple = tuple(int(x) for x in self.subslice_shape.split(","))
         return prod(shape_tuple)
-      elif self.elastic_enabled:
+      elif process_wide_elastic:
         return len(elastic_utils.live_devices(config=self))
       else:
         return len(jax.devices())
@@ -10342,7 +10360,8 @@ class MaxTextConfig(
       raise ValueError(
           "elastic_backup_kind must be one of 'snapshot' or 'checkpoint', got" f" '{self.elastic_backup_kind}'."
       )
-    if self.elastic_enabled and self.elastic_backup_kind == "snapshot":
+    # Per-learner elasticity recovers a learner's state from a peer, never from a backup.
+    if self.elastic_enabled and self.elastic_backup_kind == "snapshot" and not elastic_utils.per_learner_elastic(self):
       if self.enable_diloco:
         raise ValueError("elastic_backup_kind='snapshot' is not supported with DiLoCo (`enable_diloco=True`).")
       if self.enable_rampup_batch_size:
@@ -11951,6 +11970,17 @@ class MaxTextConfig(
       for flag in ("enable_rampup_batch_size", "enable_mllog"):
         if getattr(self, flag):
           raise ValueError(f"enable_threaded_diloco=True does not support {flag}=True.")
+      if elastic_utils.per_learner_elastic(self):
+        learner_axes = [axis for axis in self.mesh_axes if axis != "diloco"]
+        if self.diloco_learner_slice_axis not in learner_axes:
+          raise ValueError(
+              f"diloco_learner_slice_axis={self.diloco_learner_slice_axis!r} must be a learner mesh axis (mesh_axes"
+              f" without 'diloco'): {learner_axes}."
+          )
+        if not math.isfinite(self.diloco_learner_slice_poll_seconds):
+          raise ValueError(
+              f"diloco_learner_slice_poll_seconds must be finite, got {self.diloco_learner_slice_poll_seconds}."
+          )
     self._validate_diloco_syncer_placement()
 
     # (b/496973624) use_tokamax_gmm is incompatible with enable_diloco: drjax.map_fn wraps

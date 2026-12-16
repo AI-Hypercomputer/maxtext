@@ -648,7 +648,7 @@ class TestElasticTrainWrapperHbmFallback(unittest.TestCase):
 
   def setUp(self):
     super().setUp()
-    self.config = SimpleNamespace(elastic_enabled=True)
+    self.config = SimpleNamespace(elastic_enabled=True, enable_threaded_diloco=False)
     self.argv = ["train.py", "base.yml", "per_device_batch_size=2"]
     self.attempt_argvs = []
 

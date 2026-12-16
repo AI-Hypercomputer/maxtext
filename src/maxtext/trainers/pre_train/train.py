@@ -1905,8 +1905,12 @@ def run(config, recorder, elastic_retry_cache=None):
 
 
 def get_train_func(config, recorder, argv):
-  """Returns the train function, wrapping in elastic_retry if elastic training is enabled."""
-  if config.elastic_enabled:
+  """Returns the train function, wrapping in elastic_retry if elastic training is enabled for the whole run.
+
+  Not with per-learner elasticity (`elastic_utils.per_learner_elastic`): `elastic_retry` would restart every learner
+  on one learner's slice-down, which that learner recovers from by itself.
+  """
+  if config.elastic_enabled and not elastic_utils.per_learner_elastic(config):
     max_logging.log("Elastic utils: Elastic training enabled.")
 
     # Setup that an elastic retry on the same slices can reuse: the `initialize` result, the mesh, the abstract
@@ -1965,6 +1969,9 @@ def get_train_func(config, recorder, argv):
         retry_cache=elastic_retry_cache,
     )(functools.partial(elastic_train_wrapper, argv=argv))
   else:
+    if config.elastic_enabled:
+      max_logging.log("Elastic utils: each threaded DiLoCo learner recovers from its own slice-downs.")
+
     # Use the already initialized variables
     def train_func():
       run(config, recorder)

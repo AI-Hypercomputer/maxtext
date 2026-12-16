@@ -1575,6 +1575,12 @@ threaded_diloco_transport_timeout_seconds: 3600.0
 diloco_syncer_device_type: "colocated_cpu"
 diloco_syncer_slice_indices: []
 diloco_syncer_mesh_shape: []
+# With elastic_enabled under diloco_policy="minimum_ready", each learner recovers from its own slice-downs (from a peer's
+# state) while the others keep training, instead of elastic_retry restarting the run. A learner's slices are laid out
+# along diloco_learner_slice_axis; it waits elastic_timeout_seconds at most for them to come back, checking every
+# diloco_learner_slice_poll_seconds, and recovers elastic_max_retries times at most.
+diloco_learner_slice_axis: "data"
+diloco_learner_slice_poll_seconds: 10.0
 
 
 # You may disable clipping by setting gradient_clipping_threshold to zero.

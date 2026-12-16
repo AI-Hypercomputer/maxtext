@@ -103,6 +103,7 @@ from maxtext.trainers.diloco.decoupled.timestamps import CompositeTimestamp, INI
 from maxtext.trainers.diloco.utils import fragment_transfer
 from maxtext.trainers.diloco.utils.fragmenter import FragmentedTreeManipulator, get_streaming_schedule
 from maxtext.utils import diloco_sharding
+from maxtext.utils import elastic_utils
 from maxtext.utils import exceptions
 from maxtext.utils import max_logging
 from maxtext.utils import maxtext_utils
@@ -166,6 +167,8 @@ def make_learner_config(config, learner_idx: int):
     updates.update(
         profiler=ProfilerType.NONE, gcs_metrics=False, metrics_file="", enable_wandb=False, managed_mldiagnostics=False
     )
+  if elastic_utils.per_learner_elastic(config):
+    updates.update(elastic_enabled=False)  # The learner's own `LearnerElasticManager` follows its slices.
   return config.replace(**updates)
 
 
@@ -246,7 +249,11 @@ def build_placement(config) -> tuple[list[SyncerLink], syncer_mesh.SyncerPlaceme
       raise ValueError(f"Syncer slices {unknown} are not among the {device_type} slices {sorted(slice_devices)}.")
     syncer_devices = {d for index in config.diloco_syncer_slice_indices for d in slice_devices[index]}
     devices = [d for d in devices if d not in syncer_devices]
-  meshes = diloco_sharding.split_mesh_along_axis(maxtext_utils.get_mesh_from_config(config, devices), "diloco")
+  mesh_config = config
+  if elastic_utils.per_learner_elastic(config):
+    # An elastic mesh would cover every live device instead of `devices`, the dedicated syncer's included.
+    mesh_config = config.replace(elastic_enabled=False)
+  meshes = diloco_sharding.split_mesh_along_axis(maxtext_utils.get_mesh_from_config(mesh_config, devices), "diloco")
   cpu_meshes = [colocated_python.colocated_cpu_devices(mesh) for mesh in meshes]
   if device_type == "colocated_cpu":
     return [SyncerLink(mesh, cpu, cpu, use_pathways=False) for mesh, cpu in zip(meshes, cpu_meshes)], None
