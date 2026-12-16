@@ -174,10 +174,12 @@ class SyncerLink:
 
   Fragments leave from the learner's colocated CPU devices (`cpu_mesh`), where it stages pushes and pull snapshots;
   results arrive on its training mesh (`mesh`). When its syncer cell is compact, i.e. collapses some learner mesh axes
-  to size 1 (`diloco_syncer_mesh_shape`, e.g. without the replicated "data" axis), a fragment first moves onto the
-  learner's devices at index 0 of those axes (`syncer_mesh.compact_submesh`), within the learner's slice, so that only
-  unique shards cross to the syncer; a result comes back onto those devices and is scattered over the learner's whole
-  mesh with explicit shardings, which re-split any collapsed axis the fragment is sharded over.
+  to size 1 (`diloco_syncer_mesh_shape`, e.g. without the replicated "data" axis), only the learner's devices at index 0
+  of those axes (`syncer_mesh.compact_submesh`) exchange fragments with the syncer, so only unique shards cross to it.
+  A fragment is first collapsed onto those CPU devices, and a result is scattered from those accelerator devices over
+  the learner's whole mesh with explicit shardings, which re-split any collapsed axis the fragment is sharded over.
+  These devices lie in one slice of the learner only if every collapsed axis is within a slice: a collapsed DCN axis
+  (e.g. a "data" axis across the learner's slices) puts them in its first slice, and the scatter crosses DCN.
   """
 
   def __init__(self, mesh: Mesh, cpu_mesh: Mesh, syncer_cell: Mesh, *, use_pathways: bool):
@@ -186,45 +188,31 @@ class SyncerLink:
     self.collapsed_axes = tuple(a for a in mesh.axis_names if syncer_cell.shape[a] == 1 < mesh.shape[a])
     self._cpu_staging = syncer_mesh.compact_submesh(cpu_mesh, self.collapsed_axes)
     self._staging = syncer_mesh.compact_submesh(mesh, self.collapsed_axes)
-    self._use_pathways = use_pathways  # Cloud Pathways reshards with cached plans; elsewhere `jax.device_put` does.
+    # Cloud Pathways scatters with cached resharding plans (not yet run on Cloud Pathways); elsewhere `device_put` does.
+    self._use_pathways = use_pathways
 
   def to_syncer(self, fragment: fragment_transfer.TransferFragment, mesh: Mesh) -> fragment_transfer.TransferFragment:
-    """Copies `fragment`, on the learner's CPU devices, onto syncer `mesh` (another mesh: new buffers)."""
+    """Copies `fragment`, on the learner's CPU devices, onto syncer `mesh` (another mesh: new buffers).
+
+    Asynchronous: it runs on the syncer's decision thread, once per participant of an outer step.
+    """
     if self.collapsed_axes:
-      fragment = self._reshard(fragment, self._cpu_staging)
+      # `device_put` rather than the Pathways reshard, whose result blocks; for axes the fragment is replicated over,
+      # it only selects shards already on the staging devices.
+      staging = {key: NamedSharding(self._cpu_staging, value.sharding.spec) for key, value in fragment.items()}
+      fragment = jax.device_put(fragment, staging)
     return fragment_transfer.move_fragment(fragment, mesh)
 
   def to_learner(self, fragment: fragment_transfer.TransferFragment) -> fragment_transfer.TransferFragment:
-    """Copies a syncer result onto the learner's mesh, with the PartitionSpecs of its transfer layout."""
+    """Copies a syncer result onto the learner's mesh, with the PartitionSpecs of its transfer layout.
+
+    Runs on the learner's prefetch thread, which may block on the scatter.
+    """
     if not self.collapsed_axes:
       return fragment_transfer.move_fragment(fragment, self.mesh)
-    return self._reshard(fragment_transfer.move_fragment(fragment, self._staging), self.mesh)
-
-  def _reshard(self, fragment: fragment_transfer.TransferFragment, mesh: Mesh) -> fragment_transfer.TransferFragment:
-    targets = {key: NamedSharding(mesh, value.sharding.spec) for key, value in fragment.items()}
-    return syncer_mesh.reshard_tree_explicit(fragment, targets, use_pathways=self._use_pathways)
-
-
-def _cpu_devices_by_slice() -> dict[int, list[jax.Device]]:
-  """The default backend's CPU devices that have a slice index, by slice: candidates for dedicated CPU syncer slices.
-
-  Unverified on Cloud Pathways: CPU-only slices (`pathways_experimental_cpu_only_mxla`) are not in `jax.devices()`, so
-  they are looked for among all the devices of the default backend, where `colocated_python.colocated_cpu_devices`
-  finds the learners' CPU devices.
-
-  Raises:
-    ValueError: If no CPU device has a slice index.
-  """
-  slices = collections.defaultdict(list)
-  for device in jax.devices()[0].client._get_all_devices():  # pylint: disable=protected-access
-    if device.device_kind == "cpu" and hasattr(device, "slice_index"):
-      slices[device.slice_index].append(device)
-  if not slices:
-    raise ValueError(
-        "The default backend has no CPU devices with a slice index, so diloco_syncer_device_type='cpu' finds no"
-        " CPU-only syncer slice (those need pathways_experimental_cpu_only_mxla, unverified on Cloud Pathways)."
-    )
-  return dict(slices)
+    staged = fragment_transfer.move_fragment(fragment, self._staging)
+    targets = {key: NamedSharding(self.mesh, value.sharding.spec) for key, value in staged.items()}
+    return syncer_mesh.reshard_tree_explicit(staged, targets, use_pathways=self._use_pathways)
 
 
 def build_placement(config) -> tuple[list[SyncerLink], syncer_mesh.SyncerPlacement | None]:
@@ -240,7 +228,7 @@ def build_placement(config) -> tuple[list[SyncerLink], syncer_mesh.SyncerPlaceme
   device_type = config.diloco_syncer_device_type
   devices, slice_devices = jax.devices(), None
   if device_type != "colocated_cpu":
-    slice_devices = syncer_mesh.tpu_devices_by_slice() if device_type == "tpu" else _cpu_devices_by_slice()
+    slice_devices = syncer_mesh.tpu_devices_by_slice() if device_type == "tpu" else syncer_mesh.cpu_devices_by_slice()
     unknown = sorted(set(config.diloco_syncer_slice_indices) - set(slice_devices))
     if unknown:
       raise ValueError(f"Syncer slices {unknown} are not among the {device_type} slices {sorted(slice_devices)}.")

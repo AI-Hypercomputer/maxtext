@@ -9356,6 +9356,12 @@ class MaxTextConfig(
           f"diloco_syncer_device_type={self.diloco_syncer_device_type!r} requires enable_threaded_diloco=True (SPMD"
           " DiLoCo has no syncer)."
       )
+    if self.elastic_enabled:
+      # The elastic mesh is built from every live device (`maxtext_utils.create_device_mesh`), the syncer's included.
+      raise ValueError(
+          f"diloco_syncer_device_type={self.diloco_syncer_device_type!r} does not support elastic_enabled=True yet: the"
+          " learners' elastic mesh would include the dedicated syncer slices."
+      )
     if len(slices) not in (1, self.num_diloco_replicas):
       raise ValueError(
           f"diloco_syncer_device_type={self.diloco_syncer_device_type!r} needs diloco_syncer_slice_indices with 1"

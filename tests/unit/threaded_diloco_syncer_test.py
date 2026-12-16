@@ -45,8 +45,7 @@ from maxtext.trainers.diloco.utils import fragment_transfer
 from maxtext.trainers.pre_train.train import main as train_main
 from maxtext.utils import maxtext_utils
 from tests.unit.threaded_diloco_minimum_ready_test import _FakeClock, _handshake, _MINIMUM_READY, _QuorumRun, _watchdog
-from tests.unit.threaded_diloco_test import _assert_matches_streaming_reference, _config, _in_thread, _Learners
-from tests.unit.threaded_diloco_test import _RecordingMailbox, _run_with_replaced_update, _train_argv
+from tests.unit.threaded_diloco_test import _config, _in_thread, _Learners, _RecordingMailbox, _train_argv
 
 _ALL_REDUCE = re.compile(r"\ball-reduce(?:-start)?\(")  # A combined (tuple-shaped) all-reduce counts once.
 _ALL_GATHER = re.compile(r"\ball-gather(?:-start)?\(")
@@ -167,24 +166,41 @@ class SyncerLinkTest(parameterized.TestCase):
     self.learner = Mesh(np.array(d[:2]).reshape(2, 1), ("data", "fsdp"))
     self.cell = Mesh(np.array(d[2:3]).reshape(1, 1), ("data", "fsdp"))
 
-  def test_compact_round_trip_restores_values_and_shardings(self):
-    link = threaded_diloco.SyncerLink(self.learner, self.learner, self.cell, use_pathways=False)
+  def _spy_copies(self):
+    """Records (source devices, target devices) of every `move_fragment`, and every reshard with its flag."""
+    moves, reshards = [], []
+    real_move, real_reshard = fragment_transfer.move_fragment, syncer_mesh.reshard_tree_explicit
+
+    def move(fragment, mesh):
+      moves.append((_devices(fragment), set(mesh.devices.flat)))
+      return real_move(fragment, mesh)
+
+    def reshard(tree, targets, *, use_pathways):
+      target_devices = set().union(*(t.mesh.devices.flat for t in targets.values()))
+      reshards.append((_devices(tree), target_devices, use_pathways))
+      return real_reshard(tree, targets, use_pathways=False)  # Pathways' reshard needs the Pathways backend.
+
+    self.enter_context(mock.patch.object(fragment_transfer, "move_fragment", move))
+    self.enter_context(mock.patch.object(syncer_mesh, "reshard_tree_explicit", reshard))
+    return moves, reshards
+
+  @parameterized.parameters(False, True)
+  def test_compact_round_trip_restores_values_and_shardings(self, use_pathways):
+    link = threaded_diloco.SyncerLink(self.learner, self.learner, self.cell, use_pathways=use_pathways)
     self.assertEqual(link.collapsed_axes, ("data",))
     specs = {"sharded": P("data"), "replicated": P(), "both": P(("fsdp", "data"))}
     host = {key: np.arange(8, dtype=np.float32) + i for i, key in enumerate(specs)}
     fragment = {key: jax.device_put(host[key], NamedSharding(self.learner, spec)) for key, spec in specs.items()}
-    reshards, real = [], syncer_mesh.reshard_tree_explicit
-
-    def reshard(tree, targets, *, use_pathways):
-      reshards.append((_devices(tree), {t.mesh.devices.size for t in targets.values()}, use_pathways))
-      return real(tree, targets, use_pathways=use_pathways)
-
-    self.enter_context(mock.patch.object(syncer_mesh, "reshard_tree_explicit", reshard))
+    moves, reshards = self._spy_copies()
     on_syncer = link.to_syncer(fragment, self.cell)
-    back = link.to_learner(on_syncer)
     d = jax.devices()
-    # Collapsed on the learner's devices at data index 0, and scattered back from them over the whole learner mesh.
-    self.assertEqual(reshards, [({d[0], d[1]}, {1}, False), ({d[0]}, {2}, False)])
+    # Collapsed (with `device_put`, never the blocking Pathways reshard) onto the learner's devices at data index 0,
+    # which alone send to the syncer.
+    self.assertEqual((moves, reshards), ([({d[0]}, {d[2]})], []))
+    back = link.to_learner(on_syncer)
+    # The result comes back to those devices and is scattered over the whole learner mesh, with Pathways if asked.
+    self.assertEqual(moves[1:], [({d[2]}, {d[0]})])
+    self.assertEqual(reshards, [({d[0]}, {d[0], d[1]}, use_pathways)])
     for key, spec in specs.items():
       self.assertEqual(on_syncer[key].sharding, NamedSharding(self.cell, spec))
       self.assertEqual(back[key].sharding, fragment[key].sharding)  # Not replicated over the collapsed axis.
@@ -506,58 +522,16 @@ class DefaultDeviceTest(parameterized.TestCase):
 
 
 class DedicatedSyncerEndToEndTest(parameterized.TestCase):
-  """Runs train.py with a dedicated syncer and checks the trajectory against host references."""
+  """Runs train.py with a dedicated syncer: quorum trajectories against host references, and a learner's failure.
+
+  `threaded_diloco_syncer_parity_test` checks streaming runs against the colocated syncer's, bit for bit.
+  """
 
   def setUp(self):
     super().setUp()
     _skip_unless_four_devices(self)
     self.output_dir = tempfile.mkdtemp()
     self.addCleanup(shutil.rmtree, self.output_dir, ignore_errors=True)
-
-  @parameterized.named_parameters(
-      ("stacked_push", "stacked", "push"),
-      ("stacked_pull", "stacked", "pull"),
-      ("single_push", "single", "push"),
-      ("single_pull", "single", "pull"),
-  )
-  def test_streaming_matches_the_host_reference(self, name, endpoint_mode):
-    _fake_tpu_slices(self, name)
-    applied, real_apply = [], fragment_transfer.FragmentTransfer.apply
-    stacked_steps, real_stacked = [], outer_step.stacked_weighted_nesterov_outer_step
-
-    def stacked_step(*args, **kwargs):
-      stacked_steps.append(kwargs["plan"])
-      return real_stacked(*args, **kwargs)
-
-    def apply(transfer, params, fragment_idx, fragment):
-      # Delivered with the learner's own transfer shardings, and applied without changing the params' shardings.
-      expected = {key: value.sharding for key, value in transfer.extract(params, fragment_idx).items()}
-      before = [leaf.sharding for leaf in jax.tree.leaves(params)]
-      result = real_apply(transfer, params, fragment_idx, fragment)
-      shardings = {key: value.sharding for key, value in fragment.items()}
-      applied.append((shardings == expected, [leaf.sharding for leaf in jax.tree.leaves(result)] == before))
-      return result
-
-    self.enter_context(mock.patch.object(fragment_transfer.FragmentTransfer, "apply", apply))
-    self.enter_context(mock.patch.object(outer_step, "stacked_weighted_nesterov_outer_step", stacked_step))
-    steps, num_fragments, steps_between_syncs, tau = 8, 3, 2, 1
-    run = _run_with_replaced_update(
-        self.output_dir,
-        (
-            f"steps={steps}",
-            f"num_diloco_fragments={num_fragments}",
-            f"diloco_sync_period={num_fragments * steps_between_syncs}",
-            f"num_communication_overlapping_steps={tau}",
-            f"diloco_endpoint_mode={endpoint_mode}",
-            *_syncer_argv(name),
-        ),
-    )
-    _assert_matches_streaming_reference(
-        self, run, steps=steps, num_fragments=num_fragments, steps_between_syncs=steps_between_syncs, tau=tau, alpha=0.0
-    )
-    self.assertTrue(applied)
-    self.assertEqual(set(applied), {(True, True)})
-    self.assertLen(stacked_steps, steps // steps_between_syncs if name == "stacked" else 0)
 
   @parameterized.parameters("stacked", "single")
   def test_quorum_run_matches_the_host_reference(self, name):
