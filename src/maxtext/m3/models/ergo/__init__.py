@@ -20,6 +20,7 @@ from maxtext.m3.models.ergo.modeling_ergo import compute_ergo_inv_freq
 from maxtext.m3.models.ergo.modeling_ergo import compute_ergo_rope_tables
 from maxtext.m3.models.ergo.modeling_ergo import ErgoAttention
 from maxtext.m3.models.ergo.modeling_ergo import ErgoConfig
+from maxtext.m3.models.ergo.modeling_ergo import ErgoDecoderLayer
 from maxtext.m3.models.ergo.modeling_ergo import ErgoExperts
 from maxtext.m3.models.ergo.modeling_ergo import ErgoKVCache
 from maxtext.m3.models.ergo.modeling_ergo import ErgoMLP
@@ -28,6 +29,8 @@ from maxtext.m3.models.ergo.modeling_ergo import ErgoResidualGate
 from maxtext.m3.models.ergo.modeling_ergo import ErgoRMSNorm
 from maxtext.m3.models.ergo.modeling_ergo import ErgoRouterBias
 from maxtext.m3.models.ergo.modeling_ergo import ErgoSharedExpert
+from maxtext.m3.models.ergo.modeling_ergo import ErgoSuperBlock
+from maxtext.m3.models.ergo.modeling_ergo import ErgoSuperBlockCarry
 from maxtext.m3.models.ergo.modeling_ergo import ErgoTopkRouter
 from maxtext.m3.models.ergo.modeling_ergo import finalize_moe_lb_loss
 from maxtext.m3.models.ergo.modeling_ergo import init_kv_cache
@@ -37,6 +40,7 @@ from maxtext.m3.models.ergo.modeling_ergo import rotate_half_interleaved
 __all__ = [
     "ErgoAttention",
     "ErgoConfig",
+    "ErgoDecoderLayer",
     "ErgoExperts",
     "ErgoKVCache",
     "ErgoMLP",
@@ -45,6 +49,8 @@ __all__ = [
     "ErgoResidualGate",
     "ErgoRouterBias",
     "ErgoSharedExpert",
+    "ErgoSuperBlock",
+    "ErgoSuperBlockCarry",
     "ErgoTopkRouter",
     "accumulate_moe_lb_stats",
     "apply_ergo_rotary_pos_emb",
