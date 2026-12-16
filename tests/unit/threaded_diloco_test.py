@@ -193,13 +193,10 @@ class ScheduleAndConfigTest(parameterized.TestCase):
     self.assertFalse(learner.enable_diloco)
     self.assertEqual((learner.num_data_replicas_per_process, learner.data_replica_index), (2, 1))
     self.assertEqual(learner.run_name, f"{config.run_name}_learner_1")
-    self.assertEqual((learner.profiler, learner.gcs_metrics, learner.metrics_file), ("", False, ""))
-    self.assertFalse(learner.managed_mldiagnostics)
-    learner0 = threaded_diloco.make_learner_config(config, learner_idx=0)
-    self.assertEqual(
-        (learner0.profiler, learner0.gcs_metrics, learner0.metrics_file), ("xplane", True, "/tmp/metrics.txt")
-    )
-    self.assertTrue(learner0.managed_mldiagnostics)
+    # Every learner, learner 0 included, leaves the outputs with fixed file names or process-wide state to `RunOutputs`.
+    for learner in (learner, threaded_diloco.make_learner_config(config, learner_idx=0)):
+      self.assertEqual((learner.profiler, learner.gcs_metrics, learner.metrics_file), ("", False, ""))
+      self.assertFalse(learner.managed_mldiagnostics)
 
   def test_learner_config_rejects_uneven_split(self):
     _skip_unless_two_devices(self)
@@ -710,13 +707,12 @@ class TrainLoopTest(parameterized.TestCase):
         tokens_per_step=64.0,
         timeout_seconds=timeout_seconds,
         learner_idx=0,
-        recorder=None,
+        goodput_recorder=None,
         on_mesh=contextlib.nullcontext,
         mesh=None,
         link=types.SimpleNamespace(cpu_mesh=None),
         coordinator=None,
-        is_primary=True,
-        writes_run_outputs=True,
+        run_outputs=mock.Mock(**{"claim.return_value": None, "must_release.return_value": False}),  # Not its role.
     )
     config = types.SimpleNamespace(steps=steps, eval_interval=eval_interval, eval_start_step=eval_start_step)
     loop = _bare_train_loop(
@@ -755,7 +751,7 @@ class TrainLoopTest(parameterized.TestCase):
 
   def test_metrics_are_written_every_step(self):
     loop, events = self._loop_for_train(steps=5)
-    loop._train(mock.Mock(), prefetch_future=concurrent.futures.Future())
+    loop._train(prefetch_future=concurrent.futures.Future())
     self.assertEqual([step for name, step in events if name == "write"], [0, 1, 2, 3, 4])
 
   @parameterized.named_parameters(
@@ -764,7 +760,7 @@ class TrainLoopTest(parameterized.TestCase):
   )
   def test_eval_cadence_matches_train_loop(self, eval_interval, eval_start_step, expected_steps):
     loop, events = self._loop_for_train(steps=5, eval_interval=eval_interval, eval_start_step=eval_start_step)
-    loop._train(mock.Mock(), prefetch_future=concurrent.futures.Future())
+    loop._train(prefetch_future=concurrent.futures.Future())
     eval_after = []
     for i, (name, _) in enumerate(events):
       if name == "eval":
@@ -775,7 +771,7 @@ class TrainLoopTest(parameterized.TestCase):
     loop, _ = self._loop_for_train(steps=5)
     loop.learner.channel.abort(cause=RuntimeError("elsewhere"))
     with self.assertRaisesRegex(MailboxAborted, "elsewhere"):
-      loop._train(mock.Mock(), prefetch_future=concurrent.futures.Future())
+      loop._train(prefetch_future=concurrent.futures.Future())
     loop.p_train_step.assert_not_called()
 
   def test_times_out_waiting_for_a_due_update(self):
@@ -783,7 +779,7 @@ class TrainLoopTest(parameterized.TestCase):
     loop, _ = self._loop_for_train(steps=4, policy_config=cfg, timeout_seconds=0.1)
     start = time.monotonic()
     with self.assertRaisesRegex(TimeoutError, "no syncer update within 0.1 s"):
-      loop._train(mock.Mock(), prefetch_future=concurrent.futures.Future())
+      loop._train(prefetch_future=concurrent.futures.Future())
     self.assertLess(time.monotonic() - start, 0.6)  # Not rounded up to a polling interval.
     self.assertEqual(loop.p_train_step.call_count, 1)
 
@@ -831,7 +827,7 @@ class TrainLoopTest(parameterized.TestCase):
     self.addCleanup(watchdog.cancel)
     with concurrent.futures.ThreadPoolExecutor(1) as pool:
       try:
-        loop._train(mock.Mock(), pool.submit(loop.prefetcher.run))
+        loop._train(pool.submit(loop.prefetcher.run))
       except BaseException as e:
         channel.abort(cause=e)  # Stops the prefetch thread.
         raise
@@ -869,7 +865,7 @@ class TrainLoopTest(parameterized.TestCase):
     with concurrent.futures.ThreadPoolExecutor(1) as pool:
       try:
         with self.assertRaises(RuntimeError) as ctx:
-          loop._train(mock.Mock(), pool.submit(loop.prefetcher.run))
+          loop._train(pool.submit(loop.prefetcher.run))
       finally:
         loop.prefetcher.stop()
     applied = [(e[2], e[3]) for e in events if e[0] == "apply"]
@@ -1050,10 +1046,10 @@ class EndToEndTest(parameterized.TestCase):
   def _patch_train_for_learner(self, learner_idx, error):
     original = threaded_diloco._TrainLoop._train  # pylint: disable=protected-access
 
-    def train(loop, prof, prefetch_future):
+    def train(loop, prefetch_future):
       if loop.learner.learner_idx == learner_idx:
         raise error
-      return original(loop, prof, prefetch_future)
+      return original(loop, prefetch_future)
 
     return mock.patch.object(threaded_diloco._TrainLoop, "_train", train)  # pylint: disable=protected-access
 
@@ -1171,9 +1167,9 @@ class StartupAndEndpointParityTest(parameterized.TestCase):
     real_set_seed, real_materialize = threaded_diloco.TransferLayoutCheck.set_seed, HostSnapshotStore.materialize
     real_read = threaded_diloco.Handshake.materialize
 
-    def train_loop(loop, prof, prefetch_future):
+    def train_loop(loop, prefetch_future):
       transfers[loop.learner.learner_idx] = loop.transfer
-      real_train(loop, prof, prefetch_future)
+      real_train(loop, prefetch_future)
       final[loop.learner.learner_idx] = _host_leaves(loop._params())  # pylint: disable=protected-access
 
     def select(policy, now):
@@ -1287,8 +1283,8 @@ def _run_with_replaced_update(output_dir, extra, learner_1_offset=0.0):
 
   original_train = threaded_diloco._TrainLoop._train  # pylint: disable=protected-access
 
-  def train_loop(loop, prof, prefetch_future):
-    original_train(loop, prof, prefetch_future)
+  def train_loop(loop, prefetch_future):
+    original_train(loop, prefetch_future)
     final[loop.learner.learner_idx] = _host_leaves(loop._params())  # pylint: disable=protected-access
 
   with mock.patch.object(threaded_diloco.train_utils, "jit_train_and_eval_step", jit_train_and_eval_step):

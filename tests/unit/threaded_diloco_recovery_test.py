@@ -20,9 +20,11 @@ replaced, and slice-downs are injected into the learners' train steps.
 """
 
 import collections
+import concurrent.futures
 import contextlib
 import dataclasses
 import functools
+import json
 import shutil
 import tempfile
 import threading
@@ -38,23 +40,24 @@ import numpy as np
 from pathwaysutils.elastic import elastic as pw_elastic
 
 from maxtext.common import metric_logger
-from maxtext.common import profiler
 from maxtext.configs import pyconfig
 from maxtext.configs.types import OuterMergeMethod
 from maxtext.trainers.diloco import threaded_diloco
 from maxtext.trainers.diloco.decoupled import outer_step
 from maxtext.trainers.diloco.decoupled import policy as policy_lib
 from maxtext.trainers.diloco.decoupled import syncer_mesh
-from maxtext.trainers.diloco.decoupled.deferred_message import MaterializedMessage, SnapshotReleasedError
-from maxtext.trainers.diloco.decoupled.elastic_learner import LearnerElasticManager
+from maxtext.trainers.diloco.decoupled.deferred_message import HostSnapshotStore, MaterializedMessage
+from maxtext.trainers.diloco.decoupled.deferred_message import SnapshotReleasedError
+from maxtext.trainers.diloco.decoupled.elastic_learner import LearnerElasticManager, RecoveryTimeoutError
 from maxtext.trainers.diloco.decoupled.mailbox import InterThreadChannel
+from maxtext.trainers.diloco.decoupled.minimum_ready_policy import MinimumReadyConfig, MinimumReadyLearnerPolicy
 from maxtext.trainers.diloco.decoupled.minimum_ready_policy import MinimumReadySyncerPolicy
 from maxtext.trainers.diloco.decoupled.peer_recovery import PeerRecoveryCoordinator
-from maxtext.trainers.diloco.decoupled.timestamps import VectorTimestamp
+from maxtext.trainers.diloco.decoupled.timestamps import INITIAL_STEP, VectorTimestamp
 from maxtext.trainers.pre_train import train
 from maxtext.utils import elastic_utils
 from maxtext.utils import train_utils
-from tests.unit.threaded_diloco_test import _colocated_syncer, _config, _train_argv
+from tests.unit.threaded_diloco_test import _bare_train_loop, _colocated_syncer, _config, _train_argv
 
 _NUM_LEARNERS = 3
 _SYNCER_SLICE = 3
@@ -117,11 +120,11 @@ class _Run:
 
   Every learner starts its first train step once all have set up. `failures` maps a learner to {index of its train
   step call: error}; a slice-down error also takes the learner's fake slice down, until the syncer has decided
-  `outage` outer steps with the learner offline. While a learner recovers (its slices are back, or it needs no
-  slices), and until its first send once it rejoined, the other learners hold at their step boundaries, applying
-  updates and serving recoveries as when blocked, so that the run cannot complete its budget without it (unless not
-  `hold`). `stall` = (learner, call) holds that learner's call until the syncer has decided P + 1 more outer steps,
-  then clears its mailbox (right before its next receive), as a reset would.
+  `outage` outer steps with the learner offline (and `_may_return` allows it). While a learner recovers (its slices
+  are back, or it needs no slices), and until its first send once it rejoined, the other learners hold at their step
+  boundaries, applying updates and serving recoveries as when blocked, so that the run cannot complete its budget
+  without it (unless not `hold`). `stall` = (learner, call) holds that learner's call until the syncer has decided
+  P + 1 more outer steps, then clears its mailbox (right before its next receive), as a reset would.
 
   Attributes:
     decisions: (decision, learners offline from when the syncer started deciding it until it decided) per outer step.
@@ -131,10 +134,13 @@ class _Run:
     served: (donor, timestamp, step, host leaves of its train state) per boundary at which a donor served a request.
     sends: Learner -> its own clock entry at each send.
     loops: Learner -> its train loops.
-    logged: Learner -> train steps it logged.
+    logged: Learner -> train steps it handed to its logger.
+    written: Learner -> train steps its own logger wrote (one step late: the logger holds the latest back).
     calls, batches: Learner -> train step calls (including failed ones) and batches loaded.
     events: (event, learner) per withdrawal, offline mark, mailbox reset, recovery and online mark, in order.
     slice_waits: Learner -> how many times it waited for its slices.
+    start_keys: Learner -> the outer step each of its prefetch threads read past.
+    published_before_pull: Per outer step, whether the syncer published its timestamp before pulling.
   """
 
   def __init__(self, test, failures=None, outage=3, stall=None, hold=True):
@@ -145,20 +151,31 @@ class _Run:
     self._hold = hold
     self._cv = threading.Condition()
     self._down = {}  # Fake slice -> outer steps decided when its learner went offline (None: not offline yet).
-    self._recovering = set()  # Learners recovering (or rejoined, until their first send): the others hold.
-    self._awaiting_send = set()
+    self._recovering = set()  # Learners recovering, with their slices back if they lost them.
+    self._awaiting_send = set()  # Learners that rejoined and have not sent yet.
     self._budget_done = False
     self._clear_before_receive = None
     self._started = threading.Barrier(_NUM_LEARNERS)
     self.decisions, self.quarantines, self.rejoins, self.recoveries, self.served = [], [], [], [], []
-    self.sends, self.loops, self.logged = (collections.defaultdict(list) for _ in range(3))
+    self.sends, self.loops, self.logged, self.written, self.start_keys = (collections.defaultdict(list) for _ in range(5))
     self.calls, self.batches, self.slice_waits = collections.Counter(), collections.Counter(), collections.Counter()
-    self.events = []  # (event, learner): "withdraw", "offline", "reset", "recovered" and "online", in order.
+    self.events, self.published_before_pull = [], []
 
   def _wait_for_decisions(self, num_more):
     with self._cv:
       target = len(self.decisions) + num_more
       self._cv.wait_for(lambda: len(self.decisions) >= target or self._budget_done, timeout=_TIMEOUT_SECONDS)
+
+  def _may_return(self, idx):
+    """Whether learner `idx`'s slices may come back once its outage is over (subclasses gate it on other events)."""
+    del idx
+    return True
+
+  def _holds(self, idx):
+    """Whether learner `idx` holds at its step boundary: another learner recovers or has not sent since it rejoined."""
+    with self._cv:
+      waiting_for = self._recovering | self._awaiting_send
+      return self._hold and idx not in waiting_for and bool(waiting_for - {idx})
 
   def _patches(self):
     """Yields (target, name, replacement) of every patch of the run."""
@@ -168,12 +185,13 @@ class _Run:
     real_select, real_quarantine = MinimumReadySyncerPolicy.select_next_quorum, threaded_diloco.Learner.quarantine
     real_rejoin = threaded_diloco.Learner._rejoin  # pylint: disable=protected-access
     real_serve, real_recover = PeerRecoveryCoordinator.serve, PeerRecoveryCoordinator.recover
-    real_wait = LearnerElasticManager.wait_for_slices
+    real_wait, real_logger_write = LearnerElasticManager.wait_for_slices, metric_logger.MetricLogger.write_metrics
     real_withdraw, real_reset = PeerRecoveryCoordinator.withdraw, InterThreadChannel.reset_participant
     real_offline, real_online = (
         policy_lib.SyncerPolicyBase.mark_learner_offline,
         policy_lib.SyncerPolicyBase.mark_learner_online,
     )
+    real_pull, real_prefetcher_init = threaded_diloco.OuterSyncer._pull, threaded_diloco._UpdatePrefetcher.__init__  # pylint: disable=protected-access
     d = jax.devices()
 
     def logged(event, real):
@@ -224,10 +242,8 @@ class _Run:
         self._clear_before_receive = None
         loop.learner.channel.to_learner[idx].clear()
       result = real_receive(loop, prefetch_future)
-      while self._hold and result.may_start_next_step and loop.learner.channel.abort_cause is None:
+      while result.may_start_next_step and loop.learner.channel.abort_cause is None and self._holds(idx):
         with self._cv:
-          if not self._recovering - {idx}:
-            break
           self._cv.wait(0.05)
         result = real_receive(loop, prefetch_future)  # Applies new updates and serves, as when blocked.
       return result
@@ -239,31 +255,47 @@ class _Run:
       with self._cv:
         if idx in self._awaiting_send:  # Its first send since it rejoined: the others may go on.
           self._awaiting_send.discard(idx)
-          self._recovering.discard(idx)
           self._cv.notify_all()
 
-    def write_metrics(loop, metrics, step, is_training):
+    def write_metrics(loop, metrics, step, is_training, run_step=None):
       if is_training:
         self.logged[loop.learner.learner_idx].append(step)
-      return real_write(loop, metrics, step, is_training)
+      return real_write(loop, metrics, step, is_training, run_step)
+
+    def logger_write(logger, metrics, step, metric_type="train"):
+      if metric_type == "train" and not isinstance(logger, threaded_diloco._RunMetricLogger):  # pylint: disable=protected-access
+        self.written[int(logger.config.run_name.rsplit("_", 1)[1])].append(step)
+      return real_logger_write(logger, metrics, step, metric_type)
 
     def select(policy, syncer_ts, timeout=None):
       offline_before = policy.offline_learners
       decision = real_select(policy, syncer_ts, timeout=timeout)
+      if decision is None:  # The syncer times out; its TimeoutError ends the run.
+        return decision
       offline = offline_before & policy.offline_learners  # Offline while the syncer decided it.
       with self._cv:
         self.decisions.append((decision, offline))
         self._budget_done = policy.is_complete(decision.syncer_ts)
         for idx, since in list(self._down.items()):
-          if since is not None and sum(idx in off for _, off in self.decisions[since:]) >= self._outage:
+          outage_over = since is not None and sum(idx in off for _, off in self.decisions[since:]) >= self._outage
+          if outage_over and self._may_return(idx):
             del self._down[idx]  # Its slice is back.
             self._recovering.add(idx)
         self._cv.notify_all()
       return decision
 
+    def pull(syncer, decision, offline_counts):
+      self.published_before_pull.append(syncer.latest_syncer_ts() == decision.syncer_ts)
+      return real_pull(syncer, decision, offline_counts)
+
+    def prefetcher_init(prefetcher, channel, learner_idx, *args, start_key, **kwargs):
+      self.start_keys[learner_idx].append(start_key)
+      real_prefetcher_init(prefetcher, channel, learner_idx, *args, start_key=start_key, **kwargs)
+
     def quarantine(learner, cause):
       with self._cv:
         self.quarantines.append((learner.learner_idx, cause, len(self.decisions)))
+        self._awaiting_send.discard(learner.learner_idx)  # It failed again before it sent.
         if learner.learner_idx in self._down and self._outage:
           self._down[learner.learner_idx] = len(self.decisions)
         else:  # It needs no slices, or they are back at once.
@@ -275,7 +307,9 @@ class _Run:
       real_rejoin(learner)
       with self._cv:
         self.rejoins.append((learner.learner_idx, len(self.decisions)))
+        self._recovering.discard(learner.learner_idx)
         self._awaiting_send.add(learner.learner_idx)
+        self._cv.notify_all()
 
     def serve(coordinator, learner_id, timestamp, step, train_state, host_mesh, data_cursor_fn=None):
       served = real_serve(coordinator, learner_id, timestamp, step, train_state, host_mesh, data_cursor_fn)
@@ -308,7 +342,10 @@ class _Run:
         (threaded_diloco._TrainLoop, "_receive", receive),  # pylint: disable=protected-access
         (threaded_diloco._TrainLoop, "_send", send),  # pylint: disable=protected-access
         (threaded_diloco._TrainLoop, "_write_metrics", write_metrics),  # pylint: disable=protected-access
+        (metric_logger.MetricLogger, "write_metrics", logger_write),
         (MinimumReadySyncerPolicy, "select_next_quorum", select),
+        (threaded_diloco.OuterSyncer, "_pull", pull),
+        (threaded_diloco._UpdatePrefetcher, "__init__", prefetcher_init),  # pylint: disable=protected-access
         (threaded_diloco.Learner, "quarantine", quarantine),
         (threaded_diloco.Learner, "_rejoin", rejoin),
         (PeerRecoveryCoordinator, "serve", serve),
@@ -339,21 +376,63 @@ class _Run:
     return [decision for decision, offline in self.decisions if learner in offline]
 
 
-class _FailoverRun(_Run):
-  """A `_Run` that also records who writes the run's single-writer outputs, by phase of learner 0's outage.
+class _FakeTrace:
+  """Stands in for the process-wide `jax.profiler` trace, which only one caller may run at a time."""
 
-  Phases: "before" learner 0 went offline, "outage" until it rejoined, "after". A learner switches roles strictly
-  within the outage: `quarantines` grows before learner 0 is marked unhealthy, `rejoins` after it is marked healthy.
+  def __init__(self):
+    self.lock = threading.Lock()
+    self.owner = None
+    self.events = []  # ("start" or "stop", thread name).
+
+  def start_trace(self, *args, **kwargs):
+    del args, kwargs
+    with self.lock:
+      self.events.append(("start", threading.current_thread().name))
+      if self.owner is not None:
+        raise RuntimeError(f"Profile has already been started (by {self.owner}).")
+      self.owner = threading.current_thread().name
+
+  def stop_trace(self):
+    with self.lock:
+      self.events.append(("stop", threading.current_thread().name))
+      if self.owner is None:
+        raise RuntimeError("No profile started.")
+      self.owner = None
+
+
+class _FailoverRun(_Run):
+  """A `_Run` that also records who writes the run's outputs (`RunOutputs`), by phase of learner 0's outage.
+
+  Phases: "before" learner 0 went offline, "outage" until it rejoined, "after". The role moves strictly within the
+  outage: `quarantines` grows before learner 0 is marked unhealthy, `rejoins` after it is marked healthy again. Events,
+  not timing, order the handovers: learner 0's slices come back only once learner 1 has held the role for a few run
+  steps, and learner 2 holds until learner 0 has taken the role back.
 
   Attributes:
-    goodput: Learner -> (phase, whether it got the goodput recorder) per access, e.g. once per train step.
-    metrics_writes: (learner, phase) per metrics-file write.
-    profilers: (learner, profiler mode) per profiler built.
+    claims: (learner, run step, phase) per step a learner started holding the role, in order.
+    run_writes: Run steps written to the run-level outputs, in order.
+    goodput: Learner -> (phase, whether its step recorded goodput, whether its data loader did) per train step.
+    trace: The fake profiler trace.
   """
 
   def __init__(self, *args, **kwargs):
     super().__init__(*args, **kwargs)
-    self.goodput, self.metrics_writes, self.profilers = collections.defaultdict(list), [], []
+    self.claims, self.run_writes, self.goodput = [], [], collections.defaultdict(list)
+    self.holder_threads = {}  # Thread name -> the learner that claimed the role on it.
+    self.trace = _FakeTrace()
+    self._local = threading.local()
+
+  def _may_return(self, idx):
+    # Learner 0's slices come back only once learner 1 held the role through a profile window (run steps 4 and 5).
+    with self._cv:
+      return idx != 0 or any(learner == 1 and run_step >= 5 for learner, run_step, _ in self.claims)
+
+  def _holds(self, idx):
+    # Learner 2 also waits for learner 0 to take the role back, so that the run cannot end before it does.
+    with self._cv:
+      back = any(i == 0 for i, _ in self.rejoins)
+      reclaimed = any(learner == 0 and phase == "after" for learner, _, phase in self.claims)
+    return super()._holds(idx) or (self._hold and idx == 2 and back and not reclaimed)
 
   def phase(self):
     with self._cv:
@@ -362,30 +441,48 @@ class _FailoverRun(_Run):
       return "after" if any(i == 0 for i, _ in self.rejoins) else "outage"
 
   def _patches(self):
-    yield from super()._patches()
-    real_recorder = threaded_diloco.Learner.recorder  # A property.
-    real_write_locally, real_profiler_init = metric_logger.MetricLogger.write_metrics_locally, profiler.Profiler.__init__
+    yield from super()._patches()  # Applied as they are yielded: `real_jit` below is the base run's spy.
+    real_claim, real_write = threaded_diloco.RunOutputs.claim, threaded_diloco.RunOutputs.write
+    real_jit = threaded_diloco.train_utils.jit_train_and_eval_step
 
-    def recorder(learner):
-      got = real_recorder.__get__(learner)
-      self.goodput[learner.learner_idx].append((self.phase(), got is not None))
-      return got
+    def claim(outputs, learner_idx):
+      run_step = real_claim(outputs, learner_idx)
+      if run_step is not None:
+        with self._cv:
+          self.claims.append((learner_idx, run_step, self.phase()))
+          self.holder_threads[threading.current_thread().name] = learner_idx
+          self._cv.notify_all()
+      return run_step
 
-    def write_metrics_locally(logger, metrics, step):
-      self.metrics_writes.append((int(logger.config.run_name.rsplit("_", 1)[1]), self.phase()))
-      return real_write_locally(logger, metrics, step)
+    def write(outputs, metrics, run_step):
+      self.run_writes.append(run_step)
+      return real_write(outputs, metrics, run_step)
 
-    def profiler_init(prof, config, *args, **kwargs):
-      self.profilers.append((int(config.run_name.rsplit("_", 1)[1]), config.profiler))
-      return real_profiler_init(prof, config, *args, **kwargs)
+    @contextlib.contextmanager
+    def record_goodput(recorder, *args):
+      del args
+      self._local.recorder = recorder  # Read by the train step it wraps, on the same thread.
+      yield
+
+    def jit_train_and_eval_step(config, *args, **kwargs):
+      p_train, p_eval = real_jit(config, *args, **kwargs)
+      idx = config.data_replica_index
+
+      def train_step(state, batch):
+        loader = self.loops[idx][-1].data_loader
+        self.goodput[idx].append((self.phase(), self._local.recorder is not None, loader.goodput_recorder is not None))
+        return p_train(state, batch)
+
+      return train_step, p_eval
 
     yield from (
-        (threaded_diloco.Learner, "recorder", property(recorder)),
+        (threaded_diloco.RunOutputs, "claim", claim),
+        (threaded_diloco.RunOutputs, "write", write),
+        (threaded_diloco, "maybe_record_goodput", record_goodput),
+        (threaded_diloco.train_utils, "jit_train_and_eval_step", jit_train_and_eval_step),
         (train, "create_goodput_recorder", lambda config: mock.Mock(name="recorder")),
-        (metric_logger.MetricLogger, "write_metrics_locally", write_metrics_locally),
-        (profiler.Profiler, "__init__", profiler_init),
-        (jax.profiler, "start_trace", mock.Mock()),  # Learner 0 profiles from step 1 on.
-        (jax.profiler, "stop_trace", mock.Mock()),
+        (jax.profiler, "start_trace", self.trace.start_trace),
+        (jax.profiler, "stop_trace", self.trace.stop_trace),
     )
 
 
@@ -466,6 +563,15 @@ class RecoveryEndToEndTest(parameterized.TestCase):
     self.assertIs(run.loops[1][0].data_loader, run.loops[1][1].data_loader)
     self.assertEqual(run.loops[1][0].snapshots.size, 0)  # Its unmerged sends were dropped with their snapshots.
     self.assertEqual(run.batches, run.calls)
+    # Its logger dropped the metrics it held back (on its lost devices), and wrote on after rejoining.
+    self.assertEqual(run.written[1][: fail_call - 1], list(range(fail_call - 1)))
+    self.assertNotIn(fail_call - 1, run.written[1])
+    self.assertIn(result.snapshot.step, run.written[1])
+    # The rejoined prefetch thread reads past the updates the donor's state holds.
+    self.assertEqual(run.start_keys[1], [INITIAL_STEP, result.timestamp.vector_ts.syncer_step])
+    # A learner recovering meanwhile rejoins above what the syncer merged, so it publishes each decision before pulling.
+    self.assertTrue(run.published_before_pull)
+    self.assertTrue(all(run.published_before_pull))
 
   @parameterized.named_parameters(("train_step", False), ("prefetch_thread", True))
   def test_slice_down_in_a_helper_thread_is_handed_to_the_learner(self, in_prefetch):
@@ -498,6 +604,21 @@ class RecoveryEndToEndTest(parameterized.TestCase):
     self.assertLen(run.recoveries, 1)
     self.assertTrue(all(len(d.participating_envelopes) == _NUM_LEARNERS for d, _ in run.decisions))
 
+  def test_a_logging_failure_during_a_recovery_still_aborts_the_run(self):
+    """A failure of learner 1's logging thread that its slice-down does not explain is not swallowed by its recovery."""
+    error, real_write = ValueError("metrics writer failed"), threaded_diloco._TrainLoop._write_metrics  # pylint: disable=protected-access
+
+    def write_metrics(loop, metrics, step, is_training, run_step=None):
+      if loop.learner.learner_idx == 1 and is_training and step == 1:
+        time.sleep(0.5)  # Lands after its next step raised the slice-down.
+        raise error
+      return real_write(loop, metrics, step, is_training, run_step)
+
+    self.enter_context(mock.patch.object(threaded_diloco._TrainLoop, "_write_metrics", write_metrics))  # pylint: disable=protected-access
+    with self.assertRaises(ValueError) as ctx:
+      _Run(self, failures={1: {2: _slice_down(1)}}, outage=0).run("steps=12", *_ELASTIC)
+    self.assertIs(ctx.exception, error)
+
   def test_fatal_error_in_a_learner_aborts_the_run_with_it(self):
     error = ValueError("learner 1 failed")
     start = time.monotonic()
@@ -529,26 +650,98 @@ class RecoveryEndToEndTest(parameterized.TestCase):
     self.assertTrue(_same_leaves(recovered, handoff[3]))
     self.assertTrue(any(1 in d.participating_envelopes for d, _ in run.decisions[run.rejoins[0][1] :]))
     self._assert_monotonic_syncer_clock(run)
+    # Its devices are healthy: its logger kept the metrics it held back (of its stalled step) and wrote them.
+    self.assertIn(2, run.written[1])
 
-  def test_learner_0_failure_hands_its_outputs_to_learner_1_and_spares_the_dedicated_syncer(self):
+  def test_learner_0_failure_hands_the_run_outputs_over_and_back(self):
+    """Learner 0 goes down in a profile window: learner 1 takes the run's outputs over, and hands them back."""
     metrics_file = f"{self.output_dir}/metrics.txt"
-    run = _FailoverRun(self, failures={0: {3: _slice_down(0)}}, outage=3)
-    run.run("steps=12", *_ELASTIC, f"metrics_file={metrics_file}", "profiler=xplane", "skip_first_n_steps_for_profiler=1")
+    run = _FailoverRun(self, failures={0: {2: _slice_down(0)}}, outage=3)
+    run.run(
+        "steps=12",
+        *_ELASTIC,
+        f"metrics_file={metrics_file}",
+        "profiler=xplane",
+        "skip_first_n_steps_for_profiler=1",
+        "profiler_steps=2",
+        "profile_periodically_period=3",  # Windows: run steps 1-2, 4-5, 7-8 and 10-11; learner 0 fails in step 2.
+    )
     self.assertEqual([i for i, _, _ in run.quarantines], [0])
-    self.assertEqual([i for i, _ in run.rejoins], [0])  # The run completed: the syncer outlived learner 0's slice.
-    # Goodput: learner 0 records it except while it is down, when learner 1 does; learner 2 never.
-    self.assertEqual({phase for phase, recorded in run.goodput[0] if recorded}, {"before", "after"})
-    self.assertEqual({phase for phase, recorded in run.goodput[1] if recorded}, {"outage"})
-    self.assertFalse(any(recorded for _, recorded in run.goodput[2]))
-    # The metrics file and the profiler follow the same role.
-    writers = collections.defaultdict(set)
-    for learner, phase in run.metrics_writes:
-      writers[learner].add(phase)
-    self.assertEqual(sorted(writers), [0, 1])
-    self.assertIn("after", writers[0])
-    self.assertTrue(writers[0] - {"after"})  # Its steps before it went down (written up to a step late).
-    self.assertNotIn("before", writers[1])
-    self.assertEqual([learner for learner, mode in run.profilers if mode == "xplane"], [0, 1])
+    self.assertEqual([i for i, _ in run.rejoins], [0])  # The run completed: the dedicated syncer outlived learner 0.
+    # One holder at a time: learner 0, then learner 1 while learner 0 is down, then learner 0 again; run steps count
+    # on across the handovers (learner 0's step 2 was lost).
+    holders = [learner for learner, _, _ in run.claims]
+    self.assertEqual([learner for i, learner in enumerate(holders) if not i or learner != holders[i - 1]], [0, 1, 0])
+    self.assertEqual({phase for learner, _, phase in run.claims if learner == 1}, {"outage"})
+    self.assertEqual({phase for learner, _, phase in run.claims if learner == 0}, {"before", "after"})
+    run_steps = [run_step for _, run_step, _ in run.claims]
+    self.assertEqual(run_steps, list(range(len(run_steps))))
+    # The run-level metrics: in run-step order, without duplicates, as the metrics file has them.
+    self.assertEqual(run.run_writes, sorted(set(run.run_writes)))
+    self.assertEqual(set(run.run_writes), set(run_steps) - {2})
+    with open(metrics_file, encoding="utf8") as f:
+      self.assertEqual([json.loads(line)["step"] for line in f], [float(step) for step in run.run_writes])
+    # Learner 0's trace, open when it went down, was stopped before learner 1 started one (a second start raises).
+    events = [(event, run.holder_threads.get(thread)) for event, thread in run.trace.events]  # None: the main thread.
+    first_start_by_1 = events.index(("start", 1))
+    self.assertEqual(events[:first_start_by_1], [("start", 0), ("stop", 0)])
+    self.assertIsNone(run.trace.owner)
+    # Goodput (of steps and of data loading) is recorded by the holder only.
+    for learner, phases in ((0, {"before", "after"}), (1, {"outage"}), (2, set())):
+      self.assertEqual({phase for phase, step, _ in run.goodput[learner] if step}, phases, f"learner {learner}")
+      self.assertEqual({phase for phase, _, loader in run.goodput[learner] if loader}, phases, f"learner {learner}")
+
+  def test_a_run_completes_while_a_learner_waits_for_its_slices(self):
+    run = _Run(self, failures={1: {2: _slice_down(1)}}, outage=1000, hold=False)
+    start = time.monotonic()
+    run.run("steps=12", *_ELASTIC)
+    self.assertEqual([i for i, _, _ in run.quarantines], [1])
+    self.assertEqual((run.rejoins, run.slice_waits), ([], {1: 1}))  # Its slices never came back.
+    self.assertLess(time.monotonic() - start, _TIMEOUT_SECONDS)  # It stopped waiting once the run completed.
+
+  def test_every_learner_down_at_once_ends_the_run(self):
+    together = threading.Barrier(_NUM_LEARNERS)
+    real_quarantine = threaded_diloco.Learner.quarantine
+
+    def quarantine(learner, cause):
+      together.wait(timeout=_TIMEOUT_SECONDS)  # None recovers before all are down.
+      real_quarantine(learner, cause)
+
+    self.enter_context(mock.patch.object(threaded_diloco.Learner, "quarantine", quarantine))
+    failures = {i: {1: _slice_down(i)} for i in range(_NUM_LEARNERS)}  # Step 1 needs no merge (max_lead_steps = 2).
+    start = time.monotonic()
+    with self.assertRaisesRegex(RecoveryTimeoutError, "every learner is down"):
+      _Run(self, failures=failures, outage=0, hold=False).run("steps=12", *_ELASTIC)
+    self.assertLess(time.monotonic() - start, _TIMEOUT_SECONDS)
+
+  def test_a_participant_whose_fragment_cannot_be_read_is_dropped_and_recovers(self):
+    """The syncer cannot read learner 1's snapshot (its host is lost): it merges without it and takes it offline."""
+    real_materialize, merged, failed = HostSnapshotStore.materialize, [], []
+    real_merging_only = threaded_diloco._merging_only  # pylint: disable=protected-access
+
+    def materialize(store, message, fragment_id, target_mesh):
+      if store._host_mesh.devices.flat[0] == jax.devices()[1] and message.local_step >= 2 and not failed:  # pylint: disable=protected-access
+        failed.append(message.local_step)
+        raise _slice_down(1)
+      return real_materialize(store, message, fragment_id, target_mesh)
+
+    def merging_only(decision, participants):
+      merged.append((sorted(decision.participating_envelopes), sorted(participants)))
+      return real_merging_only(decision, participants)
+
+    self.enter_context(mock.patch.object(HostSnapshotStore, "materialize", materialize))
+    self.enter_context(mock.patch.object(threaded_diloco, "_merging_only", merging_only))
+    run = _Run(self, outage=0).run("steps=12", *_ELASTIC)
+    self.assertLen(failed, 1)
+    self.assertTrue(any(1 in before and 1 not in after for before, after in merged))
+    # Learner 1 learned it was taken offline and recovered from a peer, without waiting for slices.
+    self.assertLen(run.quarantines, 1)
+    learner, cause, _ = run.quarantines[0]
+    self.assertEqual((learner, type(cause)), (1, threaded_diloco._PeerRecoveryNeeded))  # pylint: disable=protected-access
+    self.assertIn("took learner 1 offline", str(cause))
+    self.assertEqual([i for i, _ in run.rejoins], [1])
+    self.assertEqual(run.slice_waits, {})
+    self._assert_monotonic_syncer_clock(run)
 
   def test_streaming_learner_slice_down_still_stops_the_run(self):
     """Under the lockstep policy a learner cannot rejoin: a slice-down aborts the run, elasticity or not."""
@@ -585,6 +778,40 @@ class RecoveryEndToEndTest(parameterized.TestCase):
     serve.assert_not_called()  # No learner offers its state: none could rejoin.
 
 
+class TrainLoopFailureTest(parameterized.TestCase):
+  """How a learner's train loop notices failures of its helper threads."""
+
+  def test_a_blocked_learner_notices_a_failure_of_its_prefetch_thread(self):
+    channel = InterThreadChannel(1)
+    ts = policy_lib.after_learner_step(policy_lib.startup_learner_timestamp(1, 0, 3), 0, 1.0)
+    blocked = policy_lib.LearnerRecvResult(ts, 0, (), INITIAL_STEP, may_start_next_step=False)
+    learner = types.SimpleNamespace(
+        channel=channel,
+        policy=mock.Mock(**{"recv_syncer_updates.return_value": blocked, "wait_for_overlap_bound.return_value": blocked}),
+        timeout_seconds=30.0,
+        learner_idx=0,
+        coordinator=None,
+    )
+    loop = _bare_train_loop(learner=learner, ts=ts, seen=0)
+    loop._check_logging = lambda wait=False: None  # pylint: disable=protected-access
+    failed = concurrent.futures.Future()
+    failed.set_exception(_slice_down(0))  # E.g. its devices went down while it moved an update.
+    start = time.monotonic()
+    with self.assertRaises(jax.errors.JaxRuntimeError):
+      loop._receive(failed)  # pylint: disable=protected-access
+    self.assertLess(time.monotonic() - start, 10.0)  # Within a wait, not after the transport timeout.
+
+  def test_a_send_below_the_mailbox_watermark_fails_loudly(self):
+    channel = InterThreadChannel(1)
+    channel.to_syncer[0].advance_watermark(5)  # As if the learner's clock had moved back below what it sent.
+    learner = types.SimpleNamespace(channel=channel, learner_idx=0)
+    ts = policy_lib.after_learner_step(policy_lib.startup_learner_timestamp(1, 0, 3), 0, 1.0)  # Its step 0.
+    loop = _bare_train_loop(learner=learner, ts=ts, num_sent=0, snapshots=mock.Mock(), state=None)
+    loop._params = lambda: None  # pylint: disable=protected-access
+    with self.assertRaisesRegex(RuntimeError, "send for its step 0 is below its mailbox's watermark"):
+      loop._send()  # pylint: disable=protected-access
+
+
 class SyncerWithOfflineLearnersTest(parameterized.TestCase):
   """A decision that merges a learner which then went offline and released its envelope."""
 
@@ -618,9 +845,9 @@ class SyncerWithOfflineLearnersTest(parameterized.TestCase):
     decision = self._decision([0, 1], {0: 1.0, 1: 3.0})
     decision.participating_envelopes[1].payload.release()
     with self.assertRaises(SnapshotReleasedError):  # Online: a released envelope is a bug.
-      self.syncer._pull(decision)  # pylint: disable=protected-access
+      self.syncer._pull(decision, (0, 0, 0))  # pylint: disable=protected-access
     self.syncer.policy.mark_learner_offline(1)
-    merged, pulled = self.syncer._pull(decision)  # pylint: disable=protected-access
+    merged, pulled = self.syncer._pull(decision, (0, 0, 0))  # pylint: disable=protected-access
     self.assertEqual(sorted(merged.participating_envelopes), [0])
     np.testing.assert_array_equal(merged.weights, [1.0, 0.0, 0.0])
     self.assertEqual(merged.merged_tokens, 10.0)
@@ -634,27 +861,151 @@ class SyncerWithOfflineLearnersTest(parameterized.TestCase):
     outer = {"w": jax.device_put(jnp.ones((4,), jnp.float32), NamedSharding(self.meshes[0], P()))}
     self.syncer._outer[(1, 0)], self.syncer._trace[(1, 0)] = outer, {"w": jnp.zeros((4,))}  # pylint: disable=protected-access
     self.syncer._merge_plans = (outer_step.MergePlan(OuterMergeMethod.ARITHMETIC_MEAN),) * 3  # pylint: disable=protected-access
-    merged, pulled = self.syncer._pull(decision)  # pylint: disable=protected-access
+    merged, pulled = self.syncer._pull(decision, (0, 0, 0))  # pylint: disable=protected-access
     self.syncer._outer_step(merged, pulled)  # pylint: disable=protected-access
     for mailbox in self.channel.to_learner:  # Every learner still gets outer step 0: the unchanged outer fragment.
       [envelope] = mailbox.peek_all_since(-1)
       np.testing.assert_array_equal(np.asarray(envelope.payload["w"]), np.ones(4))
 
+  def test_merges_without_a_learner_that_went_offline_and_back_since_the_decision(self):
+    decision = self._decision([0, 1], {0: 1.0, 1: 3.0})
+    self.syncer.take_offline(1)  # It quarantines, which releases its envelope, and rejoins before the pull.
+    decision.participating_envelopes[1].payload.release()
+    self.syncer.policy.mark_learner_online(1)
+    merged, _ = self.syncer._pull(decision, (0, 0, 0))  # pylint: disable=protected-access
+    self.assertEqual(sorted(merged.participating_envelopes), [0])
 
-class PrimaryLearnerTest(parameterized.TestCase):
+  @parameterized.named_parameters(
+      ("slice_down", _slice_down(1), True), ("fatal", jax.errors.JaxRuntimeError("bad"), False)
+  )
+  def test_a_fragment_lost_with_its_host_is_dropped_with_per_learner_elasticity(self, error, dropped):
+    """A pulled fragment shows its host's loss once waited for, off the decision thread."""
+    config = _config(
+        ici_diloco_parallelism=_NUM_LEARNERS,
+        diloco_policy="minimum_ready",
+        diloco_endpoint_mode="pull",
+        diloco_min_ready_learners=1,
+        threaded_diloco_replicate_outer_step=False,
+        elastic_enabled=True,
+        enable_single_controller=True,
+    )
+    syncer = _colocated_syncer(config, self.meshes, self.channel, threaded_diloco.TransferLayoutCheck())
+    decision = self._decision([0, 1], {0: 1.0, 1: 3.0})
+    lost = mock.Mock(**{"block_until_ready.side_effect": error})  # Fails when waited for, as a lost transfer does.
+    pulled = [{0: decision.participating_envelopes[0].payload.materialize(1, self.meshes[0]), 1: {"w": lost}}]
+    if not dropped:
+      with self.assertRaises(jax.errors.JaxRuntimeError):
+        syncer._without_lost_fragments(decision, pulled)  # pylint: disable=protected-access
+      self.assertEqual(syncer.policy.offline_learners, frozenset())
+      return
+    merged, kept = syncer._without_lost_fragments(decision, pulled)  # pylint: disable=protected-access
+    self.assertEqual(sorted(merged.participating_envelopes), [0])
+    np.testing.assert_array_equal(merged.weights, [1.0, 0.0, 0.0])
+    self.assertEqual([sorted(fragments) for fragments in kept], [[0]])
+    self.assertEqual(syncer.policy.offline_learners, {1})  # Taken offline: it recovers from a peer.
 
-  def test_lowest_healthy_learner_is_primary(self):
-    primary = threaded_diloco.PrimaryLearner(3)
-    self.assertEqual([primary.is_primary(i) for i in range(3)], [True, False, False])
-    primary.set_healthy(0, False)
-    self.assertEqual([primary.is_primary(i) for i in range(3)], [False, True, False])
-    primary.set_healthy(1, False)
-    self.assertEqual([primary.is_primary(i) for i in range(3)], [False, False, True])
-    primary.set_healthy(0, True)
-    self.assertEqual([primary.is_primary(i) for i in range(3)], [True, False, False])
-    for i in range(3):
-      primary.set_healthy(i, False)
-    self.assertEqual([primary.is_primary(i) for i in range(3)], [False, False, False])
+
+class RunOutputsTest(parameterized.TestCase):
+  """The run's outputs are handed over between learners, never shared."""
+
+  def test_role_is_handed_over_once_released(self):
+    outputs = threaded_diloco.RunOutputs(_config(ici_diloco_parallelism=3), 3)
+    self.assertEqual([outputs.claim(i) for i in (1, 0, 0)], [None, 0, 1])  # Learner 0, the lowest healthy, holds it.
+    outputs.set_healthy(0, False)
+    self.assertIsNone(outputs.claim(1))  # Not before learner 0 released it ...
+    outputs.release(0)
+    self.assertEqual([outputs.claim(1), outputs.claim(2), outputs.claim(1)], [2, None, 3])  # ... then learner 1.
+    outputs.set_healthy(0, True)
+    self.assertTrue(outputs.must_release(1))
+    self.assertEqual([outputs.claim(0), outputs.claim(1)], [None, 4])  # Learner 1 holds it until it releases it.
+    outputs.release(1)
+    self.assertFalse(outputs.must_release(1))
+    self.assertEqual([outputs.claim(1), outputs.claim(0)], [None, 5])
+    outputs.release(2)  # Not its role: no effect.
+    self.assertEqual(outputs.claim(0), 6)
+
+  def test_a_holder_hands_over_only_once_its_pending_writes_landed(self):
+    outputs = threaded_diloco.RunOutputs(_config(ici_diloco_parallelism=3), 3)
+    outputs.set_healthy(0, False)
+    self.assertEqual(outputs.claim(1), 0)
+    outputs.set_healthy(0, True)  # Learner 0 is back: learner 1 hands over at its next step boundary.
+    order, pending = [], concurrent.futures.Future()
+    landed = threading.Timer(0.2, lambda: (order.append("write of run step 0"), pending.set_result(None)))
+    landed.start()
+    self.addCleanup(landed.cancel)
+    real_release = outputs.release
+    outputs.release = lambda learner_idx: (order.append("release"), real_release(learner_idx))
+    loop = _bare_train_loop(learner=types.SimpleNamespace(learner_idx=1, run_outputs=outputs, goodput_recorder=None))
+    loop.log_futures.append(pending)  # Its log thread still writes run step 0.
+    loop.data_loader = mock.Mock()
+    self.assertIsNone(loop._claim_run_outputs())  # pylint: disable=protected-access
+    self.assertEqual(order, ["write of run step 0", "release"])
+    self.assertEqual(outputs.claim(0), 1)
+
+  def test_release_ends_the_holders_trace(self):
+    trace = _FakeTrace()
+    self.enter_context(mock.patch.object(jax.profiler, "start_trace", trace.start_trace))
+    self.enter_context(mock.patch.object(jax.profiler, "stop_trace", trace.stop_trace))
+    config = _config(ici_diloco_parallelism=3, profiler="xplane", skip_first_n_steps_for_profiler=0)
+    outputs = threaded_diloco.RunOutputs(config, 3)
+    outputs.profiler.maybe_activate_profiler(outputs.claim(0), None)  # Run step 0 starts the initial profile.
+    self.assertIsNotNone(trace.owner)
+    outputs.set_healthy(0, False)
+    outputs.release(0)
+    self.assertIsNone(trace.owner)
+
+
+class SendScheduleTest(parameterized.TestCase):
+  """A rejoined learner sends on its own clock entry, not on its step count, which came from its donor."""
+
+  def test_sends_follow_the_clock_entry_and_step_times_count_from_the_start_step(self):
+    cfg = MinimumReadyConfig(
+        num_learners=1,
+        min_ready_learners=1,
+        num_fragments=3,
+        steps_between_syncs=2,  # Sends after clock entries 1, 3, 5, ...
+        overlap_steps=3,  # Steps 1 to 5 may run before any update (max_lead_steps = 5).
+        weighting_mode=policy_lib.WeightingMode.UNIFORM,
+        budget=policy_lib.ContinuationBudget(policy_lib.CompletionMode.LEARNER_STEPS, 1000),
+        min_grace_window_seconds=0.0,
+        max_grace_window_seconds=0.0,
+        grace_slack_fraction=0.5,
+        ema_alpha=0.5,
+    )
+    channel = InterThreadChannel(1)
+    learner = types.SimpleNamespace(
+        channel=channel,
+        policy_config=cfg,
+        policy=MinimumReadyLearnerPolicy(0, cfg, channel),
+        tokens_per_step=1.0,
+        timeout_seconds=0.1,
+        learner_idx=0,
+        goodput_recorder=None,
+        on_mesh=contextlib.nullcontext,
+        coordinator=None,
+        run_outputs=mock.Mock(**{"claim.return_value": None, "must_release.return_value": False}),
+    )
+    rejoined = policy_lib.after_learner_step(policy_lib.startup_learner_timestamp(1, 0, 3), 0, 1.0)  # Clock entry 0.
+    loop = _bare_train_loop(
+        learner=learner,
+        config=types.SimpleNamespace(eval_interval=-1, eval_start_step=0),
+        data_loader=mock.Mock(),
+        rampup_manager=None,
+        state=None,
+        start_ts=rejoined,
+        start_step=4,  # The donor's step count: odd distance to its clock entry.
+        start_seen=0,
+    )
+    loop.p_train_step = lambda state, batch: (state, {})
+    sends, logs = [], []
+    loop._send = lambda: sends.append(loop.ts.vector_ts.learner_step(0))  # pylint: disable=protected-access
+    loop._log = lambda fn, *args: logs.append((fn, args))  # pylint: disable=protected-access
+    loop._check_logging = lambda wait=False: None  # pylint: disable=protected-access
+    with self.assertRaisesRegex(TimeoutError, "no syncer update"):  # After step 5, it waits for an update.
+      loop._train(concurrent.futures.Future())  # pylint: disable=protected-access
+    self.assertEqual(sends, [1, 3, 5])
+    self.assertEqual(logs[0], (loop._reset_step_timer, (True, 3)))  # pylint: disable=protected-access
+    self.assertEqual([args[1] for fn, args in logs[1:] if fn == loop._write_metrics], [4, 5, 6, 7, 8])  # pylint: disable=protected-access
 
 
 class TrainFuncTest(parameterized.TestCase):
@@ -703,6 +1054,15 @@ class ConfigTest(parameterized.TestCase):
     self.assertFalse(threaded_diloco.make_learner_config(config, 1).elastic_enabled)
     self.assertEqual((config.diloco_learner_slice_axis, config.diloco_learner_slice_poll_seconds), ("data", 10.0))
 
+  @parameterized.parameters("constant_padded", "constant_grad_accum")
+  def test_constant_global_batch_modes_are_rejected_before_any_manager(self, mode):
+    init = self.enter_context(mock.patch.object(elastic_utils, "ensure_elastic_manager_initialized"))
+    live = self.enter_context(mock.patch.object(elastic_utils, "live_devices", wraps=elastic_utils.live_devices))
+    with self.assertRaisesRegex(ValueError, f"elastic_global_batch_size_mode='{mode}' does not apply"):
+      _config(**self._PER_LEARNER, elastic_global_batch_size_mode=mode)
+    init.assert_not_called()
+    self.assertFalse(_called_with_a_config(live))
+
   def test_process_wide_elasticity_is_unchanged(self):
     init = self.enter_context(mock.patch.object(elastic_utils, "ensure_elastic_manager_initialized"))
     self.enter_context(mock.patch.object(elastic_utils, "live_devices", return_value=jax.devices()))
@@ -717,6 +1077,8 @@ class ConfigTest(parameterized.TestCase):
       ("diloco_axis", {"diloco_learner_slice_axis": "diloco"}, "must be a learner mesh axis"),
       ("unknown_axis", {"diloco_learner_slice_axis": "slices"}, "must be a learner mesh axis"),
       ("infinite_poll", {"diloco_learner_slice_poll_seconds": float("inf")}, "must be finite"),
+      ("zero_poll", {"diloco_learner_slice_poll_seconds": 0.0}, "greater than 0"),
+      ("min_slice_count", {"elastic_min_slice_count": 2}, "elastic_min_slice_count=2 does not apply"),
   )
   def test_invalid_per_learner_keys(self, overrides, message):
     with self.assertRaisesRegex(ValueError, message):

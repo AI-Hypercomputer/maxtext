@@ -126,8 +126,8 @@ def _train(name):
   real_move, real_reshard = fragment_transfer.move_fragment, syncer_mesh.reshard_tree_explicit
   syncer_devices = set() if run.slices is None else {devices[i] for s in list(run.slices.values())[1:] for i in s}
 
-  def train(loop, prof, prefetch_future):
-    real_train(loop, prof, prefetch_future)
+  def train(loop, prefetch_future):
+    real_train(loop, prefetch_future)
     final[loop.learner.learner_idx] = _host_leaves(loop._params())  # pylint: disable=protected-access
 
   def init(syncer, config, syncer_links, *args):
