@@ -684,7 +684,7 @@ class Attention(nnx.Module):
         rngs=self.rngs,
     )
 
-  def kv_projection(self, inputs_kv: Array, proj_name: str, out_sharding: NamedSharding | None = None) -> nnx.Module:
+  def kv_projection(self, inputs_kv: Array, proj_name: str, out_sharding: NamedSharding | None = None) -> Array:
     """Applies the key or value projection.
 
     Args:

@@ -652,9 +652,7 @@ class Gemma4EncoderBlock(nnx.Module):
         rngs=self.rngs,
     )
 
-    mlp_cls = Gemma4ClippedMlpBlock if config.use_clipped_linears_for_vit else linears.MlpBlock
-    mlp_kwargs = {"use_clipped_linears": True} if config.use_clipped_linears_for_vit else {}
-    self.mlp = mlp_cls(
+    self.mlp = Gemma4ClippedMlpBlock(
         config=config,
         mesh=mesh,
         in_features=config.hidden_size_for_vit,
@@ -664,7 +662,7 @@ class Gemma4EncoderBlock(nnx.Module):
         weight_dtype=config.weight_dtype,
         intermediate_dropout_rate=config.dropout_rate,
         rngs=self.rngs,
-        **mlp_kwargs,
+        use_clipped_linears=config.use_clipped_linears_for_vit,
     )
 
   def __call__(
