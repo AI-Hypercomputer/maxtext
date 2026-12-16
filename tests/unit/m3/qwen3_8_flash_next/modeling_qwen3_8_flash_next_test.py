@@ -1744,7 +1744,9 @@ class Qwen3_8QSAAttentionTest(_SingleDeviceMeshTestCase):
         same = (seg_ids[:, :, None] == seg_ids[:, None, :]) & (seg_ids[:, :, None] != 0)
         pt_valid = same & np.tril(np.ones((s, s), dtype=bool))[None, :, :]
         pt_float_mask = torch.where(
-            torch.from_numpy(pt_valid[:, None, :, :]), torch.zeros((), dtype=torch.float32), torch.finfo(torch.float32).min
+            torch.from_numpy(pt_valid[:, None, :, :]),
+            torch.zeros((), dtype=torch.float32),
+            torch.finfo(torch.float32).min,
         )
         pt_out, _ = pt_attn(torch.from_numpy(x), (pt_cos, pt_sin), attention_mask=pt_float_mask)
         pt_tok_mask = pt_attn.indexer(torch.from_numpy(x), (pt_cos, pt_sin), pt_float_mask, None)
