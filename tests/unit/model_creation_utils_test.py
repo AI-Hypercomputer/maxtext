@@ -1771,6 +1771,79 @@ class TestFromPretrainedAuth(unittest.TestCase):
 
     mock_run.assert_not_called()
 
+  def test_gemma4_12b_abstract_model_shapes_and_param_count(self):
+    cfg = pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        model_name="gemma4-12b",
+        run_name="test",
+        enable_checkpointing=False,
+        skip_jax_distributed_system=True,
+        per_device_batch_size=1.0,
+        scan_layers=False,
+    )
+    mesh = _make_mesh(cfg)
+    _, abstract_model = model_creation_utils.create_nnx_abstract_model(
+        cfg, mesh, jax.local_devices()[:1], MODEL_MODE_TRAIN, jax.random.PRNGKey(0)
+    )
+    flat_params = nnx.to_flat_state(nnx.state(abstract_model, nnx.Param))
+    param_shapes = {".".join(str(p) for p in path): val.shape for path, val in flat_params}
+    with self.subTest(name="token_embedder"):
+      self.assertEqual(param_shapes["token_embedder.embedding"], (262144, 3840))
+    with self.subTest(name="local_layer"):
+      self.assertEqual(param_shapes["decoder.layers_0.self_attention.query.kernel"], (3840, 16, 256))
+      self.assertEqual(param_shapes["decoder.layers_0.self_attention.key.kernel"], (3840, 8, 256))
+      self.assertEqual(param_shapes["decoder.layers_0.self_attention.value.kernel"], (3840, 8, 256))
+      self.assertEqual(param_shapes["decoder.layers_0.mlp.wi_0.kernel"], (3840, 15360))
+    with self.subTest(name="global_layer"):
+      self.assertEqual(param_shapes["decoder.layers_5.self_attention.query.kernel"], (3840, 16, 512))
+      self.assertEqual(param_shapes["decoder.layers_5.self_attention.key.kernel"], (3840, 1, 512))
+      self.assertNotIn("decoder.layers_5.self_attention.value.kernel", param_shapes)
+      self.assertNotIn("decoder.logits_dense.kernel", param_shapes)
+    with self.subTest(name="total_params"):
+      total_params = sum(int(np.prod(val.shape)) for _, val in flat_params)
+      # 262144*3840 (emb) + 3840 (norm) + 40*local + 8*global = 11,907,350,320 text params.
+      self.assertEqual(total_params, 11_907_350_320)
+
+  def test_gemma4_12b_scanned_abstract_model_shapes_and_param_count(self):
+    """Scanned `gemma4-12b` packs 48 layers into 8x(5 local + 1 global) blocks with exact param count."""
+    cfg = pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        model_name="gemma4-12b",
+        run_name="test",
+        enable_checkpointing=False,
+        skip_jax_distributed_system=True,
+        per_device_batch_size=1.0,
+        scan_layers=True,
+    )
+    mesh = _make_mesh(cfg)
+    _, abstract_model = model_creation_utils.create_nnx_abstract_model(
+        cfg, mesh, jax.local_devices()[:1], MODEL_MODE_TRAIN, jax.random.PRNGKey(0)
+    )
+    flat_params = nnx.to_flat_state(nnx.state(abstract_model, nnx.Param))
+    param_shapes = {".".join(str(p) for p in path): val.shape for path, val in flat_params}
+    with self.subTest(name="token_embedder"):
+      self.assertEqual(param_shapes["token_embedder.embedding"], (262144, 3840))
+    with self.subTest(name="scanned_blocks_present"):
+      self.assertTrue(any(k.startswith("decoder.scanned_blocks.") for k in param_shapes))
+      self.assertFalse(any(k.startswith("decoder.layers_remainder.") for k in param_shapes))
+    with self.subTest(name="global_k_eq_v_no_value_proj"):
+      self.assertNotIn("decoder.logits_dense.kernel", param_shapes)
+      self.assertFalse(any("global_layer.self_attention.value.kernel" in k for k in param_shapes))
+    with self.subTest(name="total_params"):
+      total_params = sum(int(np.prod(val.shape)) for _, val in flat_params)
+      self.assertEqual(total_params, 11_907_350_320)
+
+  def test_gemma4_12b_use_multimodal_raises_value_error(self):
+    with self.assertRaisesRegex(ValueError, "Multimodal is not yet supported for gemma4-12b"):
+      pyconfig.initialize(
+          [sys.argv[0], get_test_config_path()],
+          model_name="gemma4-12b",
+          run_name="test",
+          enable_checkpointing=False,
+          skip_jax_distributed_system=True,
+          use_multimodal=True,
+      )
+
 
 class TestFromPretrainedPathwaysZarr2(unittest.TestCase):
   """Tests for Pathways Zarr v2 handler registration in from_pretrained."""

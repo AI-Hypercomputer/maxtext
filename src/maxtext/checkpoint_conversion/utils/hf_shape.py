@@ -236,7 +236,8 @@ def GEMMA4_HF_WEIGHTS_TO_SHAPE(config):
 
     shapes[f"{hf_prefix}.self_attn.q_proj.weight"] = [q_dim, hidden_size]
     shapes[f"{hf_prefix}.self_attn.k_proj.weight"] = [kv_dim, hidden_size]
-    shapes[f"{hf_prefix}.self_attn.v_proj.weight"] = [kv_dim, hidden_size]
+    if not (text_cfg.get("attention_k_eq_v") and is_global):
+      shapes[f"{hf_prefix}.self_attn.v_proj.weight"] = [kv_dim, hidden_size]
     shapes[f"{hf_prefix}.self_attn.o_proj.weight"] = [hidden_size, q_dim]
     shapes[f"{hf_prefix}.self_attn.q_norm.weight"] = [norm_dim]
     shapes[f"{hf_prefix}.self_attn.k_norm.weight"] = [norm_dim]
@@ -269,7 +270,7 @@ def GEMMA4_HF_WEIGHTS_TO_SHAPE(config):
       shapes[f"{hf_prefix}.mlp.up_proj.weight"] = [intermediate_size, hidden_size]
       shapes[f"{hf_prefix}.mlp.down_proj.weight"] = [hidden_size, intermediate_size]
 
-  if vision_cfg:
+  if vision_cfg and vision_cfg.get("num_hidden_layers", 0) > 0:
     vis_hidden = vision_cfg["hidden_size"]
     vis_intermediate = vision_cfg["intermediate_size"]
     vis_num_layers = vision_cfg["num_hidden_layers"]
@@ -307,6 +308,29 @@ def GEMMA4_HF_WEIGHTS_TO_SHAPE(config):
       shapes[f"{vis_prefix}.mlp.gate_proj.linear.weight"] = [vis_intermediate, vis_hidden]
       shapes[f"{vis_prefix}.mlp.up_proj.linear.weight"] = [vis_intermediate, vis_hidden]
       shapes[f"{vis_prefix}.mlp.down_proj.linear.weight"] = [vis_hidden, vis_intermediate]
+  elif vision_cfg and "mm_embed_dim" in vision_cfg:
+    # Encoder-free multimodal (e.g. Gemma 4 12B): vision_embedder + embed_vision/embed_audio projections.
+    mm_embed_dim = vision_cfg["mm_embed_dim"]
+    vis_out_dim = vision_cfg.get("output_proj_dims", hidden_size)
+    model_patch_size = vision_cfg.get("model_patch_size") or (
+        vision_cfg.get("patch_size", 16) * vision_cfg.get("pooling_kernel_size", 3)
+    )
+    patch_flat = 3 * model_patch_size * model_patch_size
+    mm_posemb_size = vision_cfg.get("mm_posemb_size", 1120)
+    shapes["model.embed_vision.embedding_projection.weight"] = [hidden_size, vis_out_dim]
+    shapes["model.vision_embedder.patch_dense.weight"] = [mm_embed_dim, patch_flat]
+    shapes["model.vision_embedder.patch_dense.bias"] = [mm_embed_dim]
+    shapes["model.vision_embedder.patch_ln1.weight"] = [patch_flat]
+    shapes["model.vision_embedder.patch_ln1.bias"] = [patch_flat]
+    shapes["model.vision_embedder.patch_ln2.weight"] = [mm_embed_dim]
+    shapes["model.vision_embedder.patch_ln2.bias"] = [mm_embed_dim]
+    shapes["model.vision_embedder.pos_embedding"] = [mm_posemb_size, 2, mm_embed_dim]
+    shapes["model.vision_embedder.pos_norm.weight"] = [mm_embed_dim]
+    shapes["model.vision_embedder.pos_norm.bias"] = [mm_embed_dim]
+    audio_cfg = config.get("audio_config") or {}
+    if audio_cfg:
+      audio_proj = audio_cfg.get("output_proj_dims") or audio_cfg.get("audio_embed_dim") or audio_cfg["hidden_size"]
+      shapes["model.embed_audio.embedding_projection.weight"] = [hidden_size, audio_proj]
 
   return shapes
 
@@ -2194,6 +2218,7 @@ HF_SHAPE = {
     "gemma3-4b": GEMMA3_HF_WEIGHTS_TO_SHAPE,
     "gemma3-12b": GEMMA3_HF_WEIGHTS_TO_SHAPE,
     "gemma3-27b": GEMMA3_HF_WEIGHTS_TO_SHAPE,
+    "gemma4-12b": GEMMA4_HF_WEIGHTS_TO_SHAPE,
     "gemma4-26b": GEMMA4_HF_WEIGHTS_TO_SHAPE,
     "gemma4-31b": GEMMA4_HF_WEIGHTS_TO_SHAPE,
     "gemma4-e2b": GEMMA4_SMALL_HF_WEIGHTS_TO_SHAPE,

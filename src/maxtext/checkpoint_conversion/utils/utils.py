@@ -44,7 +44,8 @@ from safetensors.numpy import save_file as numpy_save_file
 from safetensors.numpy import save as numpy_save
 from safetensors.flax import save as save_flax_to_bytes
 
-from huggingface_hub import HfApi, repo_exists, snapshot_download
+from huggingface_hub import HfApi, hf_hub_download, repo_exists, snapshot_download
+from huggingface_hub.utils import EntryNotFoundError
 
 from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
 from transformers import AutoModelForCausalLM
@@ -1377,6 +1378,61 @@ def load_hf_dict_from_safetensors(model_id_or_path, token, revision, framework="
         except (AttributeError, TypeError):
           hf_state_dict[key] = read_safetensor_slice(ckpt_path, key)
   return hf_state_dict
+
+
+def load_passthrough_hf_weights_by_prefix(
+    model_id_or_path: str,
+    prefixes: tuple[str, ...],
+    token: str | None = None,
+    existing_keys: set[str] | None = None,
+) -> dict[str, np.ndarray]:
+  """Loads untouched HF tensors matching prefixes (e.g. encoder-free multimodal weights).
+
+  For Hugging Face Hub repos, resolves `model.safetensors.index.json` first and downloads only the
+  shards containing keys matching `prefixes` (falling back to `model.safetensors` for single-file
+  repos) instead of downloading the entire checkpoint.
+  """
+  skip = existing_keys or set()
+  if model_id_or_path.startswith("gs://"):
+    max_logging.warning(
+        f"Skipping HF passthrough weight load from GCS path {model_id_or_path!r}; pass a local directory or HF repo ID."
+    )
+    return {}
+  if os.path.isdir(model_id_or_path):
+    ckpt_paths = sorted(pathlib.Path(model_id_or_path).rglob("[!.]*.safetensors"))
+  else:
+    try:
+      index_path = hf_hub_download(
+          repo_id=model_id_or_path,
+          filename="model.safetensors.index.json",
+          token=token,
+      )
+    except (FileNotFoundError, OSError, EntryNotFoundError):
+      try:
+        ckpt_paths = [pathlib.Path(hf_hub_download(repo_id=model_id_or_path, filename="model.safetensors", token=token))]
+      except (FileNotFoundError, OSError, EntryNotFoundError):
+        ckpt_paths = []
+    else:
+      with open(index_path, "r", encoding="utf-8") as f:
+        weight_map = json.load(f).get("weight_map", {})
+      shard_files = sorted(
+          {shard for key, shard in weight_map.items() if key not in skip and any(key.startswith(p) for p in prefixes)}
+      )
+      ckpt_paths = [
+          pathlib.Path(hf_hub_download(repo_id=model_id_or_path, filename=shard, token=token)) for shard in shard_files
+      ]
+  passthrough: dict[str, np.ndarray] = {}
+  for ckpt_path in ckpt_paths:
+    with safe_open(ckpt_path, framework="flax", device="cpu") as f:
+      for key in f.keys():
+        if key not in skip and any(key.startswith(p) for p in prefixes):
+          try:
+            passthrough[key] = np.asarray(f.get_tensor(key))
+          except (AttributeError, TypeError):
+            passthrough[key] = read_safetensor_slice(ckpt_path, key)
+  if not passthrough:
+    max_logging.warning(f"No passthrough HF tensors matched prefixes {prefixes} in {model_id_or_path!r}.")
+  return passthrough
 
 
 def shard_jax_weights(jax_weights, device_count, mem_info):

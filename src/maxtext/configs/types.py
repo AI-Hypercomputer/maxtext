@@ -242,6 +242,7 @@ ModelName = Literal[
     "gemma3-4b",
     "gemma3-12b",
     "gemma3-27b",
+    "gemma4-12b",
     "gemma4-26b",
     "gemma4-31b",
     "gemma4-e2b",
@@ -10858,6 +10859,8 @@ class MaxTextConfig(
       # support is pending clipped-linears in the vision encoder.
       if self.model_name in ("gemma4-e2b", "gemma4-e4b"):
         raise ValueError(f"Multimodal is not yet supported for {self.model_name}; only text inputs are supported.")
+      if self.model_name == "gemma4-12b":
+        raise ValueError("Multimodal is not yet supported for gemma4-12b; only text inputs are supported.")
       valid_mm_models = (
           "gemma3-4b",
           "gemma3-12b",
