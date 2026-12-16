@@ -63,6 +63,14 @@ class TrainSFTTest(unittest.TestCase):
     with self.assertRaisesRegex(ValueError, "optimizer_memory_host_offload=True is not supported"):
       train_sft.validate_config(config)
 
+  def test_validate_config_rejects_dp_sft(self):
+    config = SimpleNamespace(
+        optimizer_memory_host_offload=False,
+        use_dp_sft=True,
+    )
+    with self.assertRaisesRegex(NotImplementedError, "use_dp_sft=True is not yet wired"):
+      train_sft.validate_config(config)
+
   def test_train_model_caching_moe(self):
     """Test that NNX graph caching is disabled for MoE models (num_experts > 1)."""
     mt_config = SimpleNamespace(
@@ -580,26 +588,28 @@ class TrainSFTGradientAccumulationTest(unittest.TestCase):
     self.assertAlmostEqual(float(pos_val), 4.0, places=6)
     self.assertAlmostEqual(float(pos_grad), 2.0, places=6)
 
-    # _MultiHostWeightedMetric.reduce must aggregate uneven metrics and return 0.0 when empty/zero.
     metric_cls = train_sft._MultiHostWeightedMetric  # pylint: disable=protected-access
-    reduced = tunix_sft_utils.weighted_metric_mean(
-        [
-            metric_cls(unreduced_sum=jnp.float32(6.0), denominator=jnp.float32(2.0)),
-            metric_cls(unreduced_sum=jnp.float32(84.0), denominator=jnp.float32(6.0)),
-        ]
+
+    def _weighted_mean(*sum_weight_pairs):
+      """Reduces (unreduced_sum, denominator) pairs through Tunix."""
+      metrics = [metric_cls(*pair) for pair in sum_weight_pairs]
+      return tunix_sft_utils.weighted_metric_mean(metrics)
+
+    # Aggregate uneven metrics and return 0.0 when all weights are zero.
+    reduced = _weighted_mean(
+        (jnp.float32(6.0), jnp.float32(2.0)),
+        (jnp.float32(84.0), jnp.float32(6.0)),
     )
     self.assertAlmostEqual(reduced, 11.25, places=6)
-    reduced_zero = tunix_sft_utils.weighted_metric_mean(
-        [
-            metric_cls(unreduced_sum=jnp.float32(0.0), denominator=jnp.float32(0.0)),
-            metric_cls(unreduced_sum=jnp.float32(0.0), denominator=jnp.float32(0.0)),
-        ]
+    reduced_zero = _weighted_mean(
+        (jnp.float32(0.0), jnp.float32(0.0)),
+        (jnp.float32(0.0), jnp.float32(0.0)),
     )
     self.assertEqual(reduced_zero, 0.0)
 
     # Non-addressable replicated scalars must extract shard[0].data when shapes match, and fall
     # through cleanly (never silently truncating) on empty shards or shape mismatches.
-    def _make_non_addressable(shape, shards):
+    def _non_addressable(shape, shards):
       arr = mock.MagicMock(spec=jax.Array)
       arr.is_fully_addressable = False
       arr.shape = shape
@@ -607,38 +617,23 @@ class TrainSFTGradientAccumulationTest(unittest.TestCase):
       arr.__array__ = mock.Mock(side_effect=RuntimeError("non-addressable"))
       return arr
 
-    non_addr_reduced = tunix_sft_utils.weighted_metric_mean(
-        [
-            metric_cls(
-                unreduced_sum=_make_non_addressable((), [SimpleNamespace(data=jnp.float32(6.0))]),
-                denominator=_make_non_addressable((), [SimpleNamespace(data=jnp.float32(2.0))]),
-            ),
-            metric_cls(
-                unreduced_sum=_make_non_addressable((), [SimpleNamespace(data=jnp.float32(84.0))]),
-                denominator=_make_non_addressable((), [SimpleNamespace(data=jnp.float32(6.0))]),
-            ),
-        ]
+    non_addr_reduced = _weighted_mean(
+        (
+            _non_addressable((), [SimpleNamespace(data=jnp.float32(6.0))]),
+            _non_addressable((), [SimpleNamespace(data=jnp.float32(2.0))]),
+        ),
+        (
+            _non_addressable((), [SimpleNamespace(data=jnp.float32(84.0))]),
+            _non_addressable((), [SimpleNamespace(data=jnp.float32(6.0))]),
+        ),
     )
     self.assertAlmostEqual(non_addr_reduced, 11.25, places=6)
 
+    short_shard = SimpleNamespace(data=jnp.zeros((1,), dtype=jnp.float32))
     with self.assertRaisesRegex(RuntimeError, "non-addressable"):
-      tunix_sft_utils.weighted_metric_mean(
-          [
-              metric_cls(
-                  unreduced_sum=_make_non_addressable((2,), [SimpleNamespace(data=jnp.zeros((1,), dtype=jnp.float32))]),
-                  denominator=jnp.float32(1.0),
-              )
-          ]
-      )
+      _weighted_mean((_non_addressable((2,), [short_shard]), jnp.float32(1.0)))
     with self.assertRaisesRegex(RuntimeError, "non-addressable"):
-      tunix_sft_utils.weighted_metric_mean(
-          [
-              metric_cls(
-                  unreduced_sum=_make_non_addressable((), []),
-                  denominator=jnp.float32(1.0),
-              )
-          ]
-      )
+      _weighted_mean((_non_addressable((), []), jnp.float32(1.0)))
 
   def test_train_step_aux_loss_packing_and_fallbacks(self):
     """Direct `create_train_step_fn` and `train()` checks for aux losses, packing, and fallbacks."""
