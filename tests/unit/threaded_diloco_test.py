@@ -169,6 +169,7 @@ class ScheduleAndConfigTest(parameterized.TestCase):
     links, placement = threaded_diloco.build_placement(_config())
     self.assertIsNone(placement)
     self.assertCountEqual([d for link in links for d in link.mesh.devices.flat], jax.devices())
+    self.assertEqual([link.collapsed_axes for link in links], [(), ()])
 
   def test_learner_config(self):
     _skip_unless_two_devices(self)
@@ -311,7 +312,7 @@ def _assert_released(test, handshakes, mesh):
 
 def _colocated_syncer(config, meshes, channel, layout_check):
   """The colocated syncer of learners on `meshes`, which on CPU are also their colocated CPU meshes."""
-  links = [threaded_diloco.SyncerLink(mesh, mesh) for mesh in meshes]
+  links = [threaded_diloco.SyncerLink(mesh, mesh, mesh, use_pathways=False) for mesh in meshes]
   return threaded_diloco.OuterSyncer(config, links, None, channel, layout_check)
 
 

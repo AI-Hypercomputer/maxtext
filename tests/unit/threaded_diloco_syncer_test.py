@@ -14,12 +14,14 @@
 
 """Unit tests for threaded DiLoCo with a dedicated outer syncer (`diloco_syncer_device_type` 'tpu' or 'cpu').
 
-On CI's 4 CPU devices, two learners train on one device each (CPU:0 and CPU:1) next to a single syncer slice of
-CPU:2 and CPU:3. TPU slice discovery is replaced by a mapping of the CPU devices to fake slices.
+On CI's 4 CPU devices, two learners train on one device each (CPU:0 and CPU:1) next to either one syncer cell per
+learner (CPU:2 and CPU:3, stacked) or a single syncer slice of both (CPU:2 and CPU:3). TPU slice discovery is replaced
+by a mapping of the CPU devices to fake slices.
 """
 
 import collections
 import functools
+import re
 import shutil
 import tempfile
 import threading
@@ -32,6 +34,7 @@ import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 import numpy as np
 
+from maxtext.configs.types import OuterMergeMethod
 from maxtext.trainers.diloco import threaded_diloco
 from maxtext.trainers.diloco.decoupled import outer_step
 from maxtext.trainers.diloco.decoupled import policy as policy_lib
@@ -45,9 +48,10 @@ from tests.unit.threaded_diloco_minimum_ready_test import _FakeClock, _handshake
 from tests.unit.threaded_diloco_test import _assert_matches_streaming_reference, _config, _in_thread, _Learners
 from tests.unit.threaded_diloco_test import _RecordingMailbox, _run_with_replaced_update, _train_argv
 
+_ALL_REDUCE = re.compile(r"\ball-reduce(?:-start)?\(")  # A combined (tuple-shaped) all-reduce counts once.
+_ALL_GATHER = re.compile(r"\ball-gather(?:-start)?\(")
 # Dedicated syncer placements on 4 CPU devices: the devices (by index) of each fake slice, the syncer slices, the
-# syncer mesh sizes (1 on the axes not named) and num_slices, which counts every slice of the "job". One syncer cell per
-# learner ("stacked") is not supported yet.
+# syncer mesh sizes (1 on the axes not named) and num_slices, which counts every slice of the "job".
 _PLACEMENTS = {
     "stacked": ({0: (0,), 1: (1,), 2: (2,), 3: (3,)}, [2, 3], {}, 3),
     "single": ({0: (0,), 1: (1,), 2: (2, 3)}, [2], {"fsdp": 2}, 2),
@@ -109,16 +113,15 @@ class PlacementTest(parameterized.TestCase):
     _fake_tpu_slices(self, name)
     return threaded_diloco.build_placement(_config(**{**_syncer_overrides(name), **overrides}))
 
-  def test_learners_train_on_every_device_but_the_syncers(self):
-    links, placement = self._build("single")
+  @parameterized.parameters("stacked", "single")
+  def test_learners_train_on_every_device_but_the_syncers(self, name):
+    links, placement = self._build(name)
     d = self.d
     self.assertEqual([link.mesh.devices.flatten().tolist() for link in links], [[d[0]], [d[1]]])
     cells = [cell.devices.flatten().tolist() for cell in placement.per_learner_syncer_meshes]
-    self.assertEqual(cells, [[d[2], d[3]]])
-
-  def test_one_syncer_cell_per_learner_is_not_supported_yet(self):
-    with self.assertRaisesRegex(ValueError, "One syncer cell per learner is not supported yet"):
-      self._build("stacked")
+    self.assertEqual(cells, [[d[2]], [d[3]]] if name == "stacked" else [[d[2], d[3]]])
+    self.assertEqual(placement.is_stacked, name == "stacked")
+    self.assertEqual([link.collapsed_axes for link in links], [(), ()])  # No cell is smaller than a learner.
 
   def test_a_syncer_sharing_a_learners_devices_is_rejected(self):
     # Were the syncer slices left in the learners' mesh, the placement would refuse them.
@@ -154,6 +157,50 @@ class PlacementTest(parameterized.TestCase):
       threaded_diloco.build_placement(config)
 
 
+class SyncerLinkTest(parameterized.TestCase):
+  """Moving fragments to a compact syncer cell and its results back."""
+
+  def setUp(self):
+    super().setUp()
+    _skip_unless_four_devices(self)
+    d = jax.devices()
+    self.learner = Mesh(np.array(d[:2]).reshape(2, 1), ("data", "fsdp"))
+    self.cell = Mesh(np.array(d[2:3]).reshape(1, 1), ("data", "fsdp"))
+
+  def test_compact_round_trip_restores_values_and_shardings(self):
+    link = threaded_diloco.SyncerLink(self.learner, self.learner, self.cell, use_pathways=False)
+    self.assertEqual(link.collapsed_axes, ("data",))
+    specs = {"sharded": P("data"), "replicated": P(), "both": P(("fsdp", "data"))}
+    host = {key: np.arange(8, dtype=np.float32) + i for i, key in enumerate(specs)}
+    fragment = {key: jax.device_put(host[key], NamedSharding(self.learner, spec)) for key, spec in specs.items()}
+    reshards, real = [], syncer_mesh.reshard_tree_explicit
+
+    def reshard(tree, targets, *, use_pathways):
+      reshards.append((_devices(tree), {t.mesh.devices.size for t in targets.values()}, use_pathways))
+      return real(tree, targets, use_pathways=use_pathways)
+
+    self.enter_context(mock.patch.object(syncer_mesh, "reshard_tree_explicit", reshard))
+    on_syncer = link.to_syncer(fragment, self.cell)
+    back = link.to_learner(on_syncer)
+    d = jax.devices()
+    # Collapsed on the learner's devices at data index 0, and scattered back from them over the whole learner mesh.
+    self.assertEqual(reshards, [({d[0], d[1]}, {1}, False), ({d[0]}, {2}, False)])
+    for key, spec in specs.items():
+      self.assertEqual(on_syncer[key].sharding, NamedSharding(self.cell, spec))
+      self.assertEqual(back[key].sharding, fragment[key].sharding)  # Not replicated over the collapsed axis.
+      np.testing.assert_array_equal(np.asarray(back[key]), host[key])
+    self.assertEqual(back["sharded"].addressable_shards[0].data.shape, (4,))
+
+  def test_a_full_size_cell_gets_fragments_directly(self):
+    cell = Mesh(np.array(jax.devices()[2:4]).reshape(2, 1), ("data", "fsdp"))
+    link = threaded_diloco.SyncerLink(self.learner, self.learner, cell, use_pathways=True)  # Never reshards.
+    fragment = {"w": jax.device_put(np.ones(8, np.float32), NamedSharding(self.learner, P("data")))}
+    self.assertEqual(link.collapsed_axes, ())
+    on_syncer = link.to_syncer(fragment, cell)
+    self.assertEqual(on_syncer["w"].sharding, NamedSharding(cell, P("data")))
+    self.assertEqual(link.to_learner(on_syncer)["w"].sharding, fragment["w"].sharding)
+
+
 class DedicatedSyncerTest(parameterized.TestCase):
   """Drives a dedicated syncer with hand-made learner envelopes and checks it against NumPy references."""
 
@@ -181,7 +228,10 @@ class DedicatedSyncerTest(parameterized.TestCase):
     placement = syncer_mesh.build_syncer_placement(
         self.meshes, "tpu", indices, [sizes.get("fsdp", 1)], slice_devices=_slices(name)
     )
-    links = [threaded_diloco.SyncerLink(mesh, mesh) for mesh in self.meshes]
+    links = [
+        threaded_diloco.SyncerLink(mesh, mesh, placement.target_mesh_for_learner(i), use_pathways=False)
+        for i, mesh in enumerate(self.meshes)
+    ]
     # The timeout is per the fake clock the test advances.
     config = _config(**{**_syncer_overrides(name), **overrides, "threaded_diloco_transport_timeout_seconds": 1e6})
     clock = _FakeClock()
@@ -191,14 +241,30 @@ class DedicatedSyncerTest(parameterized.TestCase):
     _watchdog(self, channel)
     return config, clock, channel, syncer
 
-  def _cells(self):
+  def _cells(self, name):
     """Per learner, the syncer devices it is merged and served on."""
-    return [{self.d[2], self.d[3]}] * 2
+    return [{self.d[2]}, {self.d[3]}] if name == "stacked" else [{self.d[2], self.d[3]}] * 2
 
-  def _spy_outer_steps(self):
-    """Records, per outer step, which slots held the outer state, and the executables."""
-    slots, jitted = [], set()
+  def _spy_outer_steps(self, syncer):
+    """Records, per outer step, which slots held the outer state, and the stacked steps' inputs and executables."""
+    slots, stacked_inputs, jitted = [], [], set()
+    real_stack, real_stacked = syncer_mesh.stack_fragments_on_syncer_mesh, outer_step.stacked_weighted_nesterov_outer_step
     real_weighted, real_jit = outer_step.weighted_nesterov_outer_step, outer_step._jit_step  # pylint: disable=protected-access
+
+    def stack(per_cell, placement):
+      # A slot aliases the outer state on its own cell: it is the cell's replica, not a copy.
+      outer = {s.data.unsafe_buffer_pointer() for f in syncer._outer.values() for s in f["w"].addressable_shards}  # pylint: disable=protected-access
+      shards = [fragment["w"].addressable_shards for fragment in per_cell]
+      self.assertEqual([{s.device for s in cell} for cell in shards], self._cells("stacked"))
+      slots.append(tuple(cell[0].data.unsafe_buffer_pointer() in outer for cell in shards))
+      return real_stack(per_cell, placement)
+
+    def stacked_step(outer, trace, stacked, weights, **kwargs):
+      abstract = jax.tree.map(
+          lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=x.sharding), (outer, trace, stacked)
+      )
+      stacked_inputs.append((abstract, np.array(weights), kwargs))
+      return real_stacked(outer, trace, stacked, weights, **kwargs)
 
     def weighted_step(outer, trace, learner_fragments, weights, **kwargs):
       slots.append(tuple(fragment is outer for fragment in learner_fragments))
@@ -210,9 +276,11 @@ class DedicatedSyncerTest(parameterized.TestCase):
       return fn
 
     real_jit.cache_clear()  # Executables compiled by other tests would hide extra compilations here.
+    self.enter_context(mock.patch.object(syncer_mesh, "stack_fragments_on_syncer_mesh", stack))
+    self.enter_context(mock.patch.object(outer_step, "stacked_weighted_nesterov_outer_step", stacked_step))
     self.enter_context(mock.patch.object(outer_step, "weighted_nesterov_outer_step", weighted_step))
     self.enter_context(mock.patch.object(outer_step, "_jit_step", jit_step))
-    return slots, jitted
+    return slots, stacked_inputs, jitted
 
   def _send(self, channel, ts, learner, n, value, tokens=1.0):
     """Learner `learner`'s fragment for outer step `n`; returns its fragment."""
@@ -245,19 +313,20 @@ class DedicatedSyncerTest(parameterized.TestCase):
       results.append(outer[f].copy())
     return results
 
-  def _assert_results(self, channel, expected):
-    """Every learner got every result, in order, as expected and from the syncer slice."""
+  def _assert_results(self, name, channel, expected):
+    """Every learner got every result, in order, as expected and from its own cell (or the only slice)."""
     for learner, mailbox in enumerate(channel.to_learner):
       self.assertEqual([e.order_key for e in mailbox.puts], list(range(len(expected))))
       for envelope, want in zip(mailbox.puts, expected):
-        self.assertEqual(envelope.payload["w"].devices(), self._cells()[learner])
+        self.assertEqual(envelope.payload["w"].devices(), self._cells(name)[learner])
         np.testing.assert_allclose(envelope.payload["w"], want, rtol=1e-6, err_msg=f"{envelope.order_key} {learner}")
 
-  def test_quorum_outer_steps_match_the_reference_without_copies_for_missing_learners(self):
+  @parameterized.parameters("stacked", "single")
+  def test_quorum_outer_steps_match_the_reference_without_copies_for_missing_learners(self, name):
     schedule = [(0, 1), (1,), (0,), (0, 1), (1,), (0,)]
     tokens = (100.0, 50.0)
     config, clock, channel, syncer = self._syncer(
-        "single",
+        name,
         **_MINIMUM_READY,
         num_diloco_fragments=2,
         diloco_sync_period=2,
@@ -265,7 +334,7 @@ class DedicatedSyncerTest(parameterized.TestCase):
         diloco_weighting_mode="fragment_effective_tokens",
         steps=4,  # Its budget of 2 * 4 merged learner steps completes with the last outer step.
     )
-    slots, jitted = self._spy_outer_steps()
+    slots, stacked_inputs, jitted = self._spy_outer_steps(syncer)
     for i in range(2):
       _handshake(channel, i, [self._fragment(i, 1.0) for _ in range(2)])
     runner = _in_thread(syncer.run, channel)
@@ -284,22 +353,30 @@ class DedicatedSyncerTest(parameterized.TestCase):
     self.assertFalse(runner.is_alive())
     self.assertIsNone(channel.abort_cause)
 
-    self._assert_results(channel, self._reference(config, (1.0, 1.0), schedule, values, weights))
-    # Seeded from learner 0 onto the syncer, then only the participants' fragments were copied.
-    expected = [(0, frozenset(self.d[2:4]))] * 2 + [(i, frozenset(self._cells()[i])) for q in schedule for i in q]
+    self._assert_results(name, channel, self._reference(config, (1.0, 1.0), schedule, values, weights))
+    # Seeded from learner 0 onto the syncer, then only the participants' fragments were copied, each to its own cell.
+    expected = [(0, frozenset(self.d[2:4]))] * 2 + [(i, frozenset(self._cells(name)[i])) for q in schedule for i in q]
     self.assertCountEqual(self.moved, expected)
-    # A missing learner's slot held the outer state.
+    # A missing learner's slot held the outer state already on its cell (stacked: the cell's replica).
     self.assertCountEqual(slots, [tuple(i not in q for i in range(2)) for q in schedule])
     self.assertLen(jitted, 1)  # One executable whatever the quorum.
     self.assertEqual([fn._cache_size() for fn in jitted], [1])  # pylint: disable=protected-access
     for _, fragment in syncer._outer.items():  # pylint: disable=protected-access
       self.assertEqual(_devices(fragment), set(self.d[2:4]))
+    self.assertLen(stacked_inputs, len(schedule) if name == "stacked" else 0)
+    if name == "stacked":  # Exactly one cross-cell all-reduce per outer step, and no all-gather.
+      (outer, trace, stacked), step_weights, kwargs = stacked_inputs[0]
+      hlo = next(iter(jitted)).lower(outer, trace, stacked, step_weights).compile().as_text()
+      self.assertLen(_ALL_REDUCE.findall(hlo), 1)
+      self.assertNotRegex(hlo, _ALL_GATHER)
+      self.assertEqual(kwargs["plan"], outer_step.MergePlan(OuterMergeMethod.ARITHMETIC_MEAN))
 
-  def test_learner_1_seeds_the_syncer_and_runs_alone(self):
+  @parameterized.parameters("stacked", "single")
+  def test_learner_1_seeds_the_syncer_and_runs_alone(self, name):
     config, clock, channel, syncer = self._syncer(
-        "single", **_MINIMUM_READY, num_diloco_fragments=2, diloco_sync_period=2, diloco_min_ready_learners=1, steps=2
+        name, **_MINIMUM_READY, num_diloco_fragments=2, diloco_sync_period=2, diloco_min_ready_learners=1, steps=2
     )
-    slots, _ = self._spy_outer_steps()
+    slots, _, _ = self._spy_outer_steps(syncer)
     seed = (2.0, 3.0)
     handshake = _handshake(channel, 1, [self._fragment(1, v) for v in seed])  # Learner 0 never comes.
     runner = _in_thread(syncer.run, channel)
@@ -313,15 +390,16 @@ class DedicatedSyncerTest(parameterized.TestCase):
     self.assertEqual(syncer.layout_check._seed, (1, handshake.transfer))  # pylint: disable=protected-access
     schedule = [(1,)] * len(values)
     reference = self._reference(config, seed, schedule, [{1: v} for v in values], [[0.0, 1.0]] * len(values))
-    self._assert_results(channel, reference)  # Learner 0 is offline, but its mailbox gets every result.
+    self._assert_results(name, channel, reference)  # Learner 0 is offline, but its mailbox gets every result.
     # Seeded from learner 1's fragments onto the syncer; nothing ever came from learner 0.
     self.assertCountEqual(
-        self.moved, [(1, frozenset(self.d[2:4]))] * 2 + [(1, frozenset(self._cells()[1]))] * len(values)
+        self.moved, [(1, frozenset(self.d[2:4]))] * 2 + [(1, frozenset(self._cells(name)[1]))] * len(values)
     )
     self.assertEqual(slots, [(True, False)] * len(values))
 
-  def test_streaming_outer_steps_match_the_plain_mean(self):
-    config, _, _, syncer = self._syncer("single", steps=4, num_diloco_fragments=2, diloco_sync_period=2)
+  @parameterized.parameters("stacked", "single")
+  def test_streaming_outer_steps_match_the_plain_mean(self, name):
+    config, _, _, syncer = self._syncer(name, steps=4, num_diloco_fragments=2, diloco_sync_period=2)
     channel = syncer.channel
     learners = _Learners(channel, config)
     for i in range(2):
@@ -330,23 +408,31 @@ class DedicatedSyncerTest(parameterized.TestCase):
     for n, step_values in enumerate(values):
       for i, value in enumerate(step_values):
         learners.send(i, n, self._fragment(i, value))
-    calls, real_plain = [], fragment_transfer.nesterov_outer_step
+    steps = collections.Counter()
+    real_stacked, real_plain = outer_step.stacked_weighted_nesterov_outer_step, fragment_transfer.nesterov_outer_step
 
-    def plain_step(*args, **kwargs):
-      calls.append(args)
-      return real_plain(*args, **kwargs)
+    def count(fn, kind):
+      def wrapped(*args, **kwargs):
+        steps[kind] += 1
+        return fn(*args, **kwargs)
 
-    self.enter_context(mock.patch.object(fragment_transfer, "nesterov_outer_step", plain_step))
+      return wrapped
+
+    self.enter_context(
+        mock.patch.object(outer_step, "stacked_weighted_nesterov_outer_step", count(real_stacked, "stacked"))
+    )
+    self.enter_context(mock.patch.object(fragment_transfer, "nesterov_outer_step", count(real_plain, "plain")))
     syncer.run()
+    # Uniform weights; on a stacked syncer, the plain mean up to float rounding (the order of the cross-cell sum).
     schedule = [(0, 1)] * len(values)
     reference = self._reference(config, (1.0, 1.0), schedule, [dict(enumerate(v)) for v in values], [[1.0, 1.0]] * 4)
-    self._assert_results(channel, reference)
-    self.assertLen(calls, len(values))  # The plain mean, as on the colocated syncer.
+    self._assert_results(name, channel, reference)
+    self.assertEqual(steps, {name if name == "stacked" else "plain": len(values)})
 
   def test_a_failed_learner_leaves_the_syncer_state_on_its_devices_and_intact(self):
     """Learner 1 fails and its slice's buffers are lost: the syncer stops, with its state whole and its own."""
     config, clock, channel, syncer = self._syncer(
-        "single", **_MINIMUM_READY, num_diloco_fragments=2, diloco_sync_period=2, diloco_min_ready_learners=2
+        "stacked", **_MINIMUM_READY, num_diloco_fragments=2, diloco_sync_period=2, diloco_min_ready_learners=2
     )
     handshake_fragments = {i: [self._fragment(i, 1.0) for _ in range(2)] for i in range(2)}
     for i in range(2):
@@ -392,7 +478,7 @@ class DedicatedSyncerTest(parameterized.TestCase):
 class DefaultDeviceTest(parameterized.TestCase):
   """A dedicated syncer is the process-wide default device; each learner thread keeps its own."""
 
-  @parameterized.parameters("single", None)
+  @parameterized.parameters("stacked", None)
   def test_default_devices(self, name):
     _skip_unless_four_devices(self)
     if name:
@@ -428,10 +514,20 @@ class DedicatedSyncerEndToEndTest(parameterized.TestCase):
     self.output_dir = tempfile.mkdtemp()
     self.addCleanup(shutil.rmtree, self.output_dir, ignore_errors=True)
 
-  @parameterized.parameters("push", "pull")
-  def test_streaming_matches_the_host_reference(self, endpoint_mode):
-    _fake_tpu_slices(self, "single")
+  @parameterized.named_parameters(
+      ("stacked_push", "stacked", "push"),
+      ("stacked_pull", "stacked", "pull"),
+      ("single_push", "single", "push"),
+      ("single_pull", "single", "pull"),
+  )
+  def test_streaming_matches_the_host_reference(self, name, endpoint_mode):
+    _fake_tpu_slices(self, name)
     applied, real_apply = [], fragment_transfer.FragmentTransfer.apply
+    stacked_steps, real_stacked = [], outer_step.stacked_weighted_nesterov_outer_step
+
+    def stacked_step(*args, **kwargs):
+      stacked_steps.append(kwargs["plan"])
+      return real_stacked(*args, **kwargs)
 
     def apply(transfer, params, fragment_idx, fragment):
       # Delivered with the learner's own transfer shardings, and applied without changing the params' shardings.
@@ -443,6 +539,7 @@ class DedicatedSyncerEndToEndTest(parameterized.TestCase):
       return result
 
     self.enter_context(mock.patch.object(fragment_transfer.FragmentTransfer, "apply", apply))
+    self.enter_context(mock.patch.object(outer_step, "stacked_weighted_nesterov_outer_step", stacked_step))
     steps, num_fragments, steps_between_syncs, tau = 8, 3, 2, 1
     run = _run_with_replaced_update(
         self.output_dir,
@@ -452,7 +549,7 @@ class DedicatedSyncerEndToEndTest(parameterized.TestCase):
             f"diloco_sync_period={num_fragments * steps_between_syncs}",
             f"num_communication_overlapping_steps={tau}",
             f"diloco_endpoint_mode={endpoint_mode}",
-            *_syncer_argv("single"),
+            *_syncer_argv(name),
         ),
     )
     _assert_matches_streaming_reference(
@@ -460,12 +557,12 @@ class DedicatedSyncerEndToEndTest(parameterized.TestCase):
     )
     self.assertTrue(applied)
     self.assertEqual(set(applied), {(True, True)})
+    self.assertLen(stacked_steps, steps // steps_between_syncs if name == "stacked" else 0)
 
-  def test_quorum_run_matches_the_host_reference(self):
-    _fake_tpu_slices(self, "single")
-    run = _QuorumRun(self, gated_learner=1).run(
-        "steps=8", "diloco_grace_window_max_seconds=0.01", *_syncer_argv("single")
-    )
+  @parameterized.parameters("stacked", "single")
+  def test_quorum_run_matches_the_host_reference(self, name):
+    _fake_tpu_slices(self, name)
+    run = _QuorumRun(self, gated_learner=1).run("steps=8", "diloco_grace_window_max_seconds=0.01", *_syncer_argv(name))
     self.assertTrue([d for d in run.decisions if len(d.participating_envelopes) < 2])  # Some missed a learner.
     loop = run.loops[run.seeds[0]]
     lr, momentum = np.float32(loop.config.diloco_outer_lr), np.float32(loop.config.diloco_outer_momentum)
@@ -481,12 +578,12 @@ class DedicatedSyncerEndToEndTest(parameterized.TestCase):
         trace[f][key] = momentum * trace[f][key] + pseudo_grad
         updated[key] = value - lr * (pseudo_grad + momentum * trace[f][key])
       outer[f] = updated
-      self.assertLen(results, 1)  # One copy of the outer state: the slice's.
+      self.assertLen(results, 1)  # One copy of the outer state: the slice's, or the stacked cells'.
       for key, value in updated.items():
         np.testing.assert_allclose(results[0][key], value, rtol=1e-5, atol=1e-6, err_msg=f"{decision.syncer_step} {key}")
 
   def test_learner_failure_ends_the_run_with_its_error_and_leaves_the_syncer_intact(self):
-    _fake_tpu_slices(self, "single")
+    _fake_tpu_slices(self, "stacked")
     error, syncers = RuntimeError("learner 1 failed"), []
     real_init, real_send = threaded_diloco.OuterSyncer.__init__, threaded_diloco._TrainLoop._send  # pylint: disable=protected-access
 
@@ -508,7 +605,7 @@ class DedicatedSyncerEndToEndTest(parameterized.TestCase):
         "diloco_sync_period=3",
         "num_communication_overlapping_steps=1",
         "threaded_diloco_transport_timeout_seconds=60",
-        *_syncer_argv("single"),
+        *_syncer_argv("stacked"),
     )
     with self.assertRaises(RuntimeError) as ctx:
       train_main(argv)

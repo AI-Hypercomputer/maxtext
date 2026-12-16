@@ -5252,8 +5252,9 @@ class DilocoParams(BaseModel):
       default_factory=list,
       description=(
           "Mesh shape of each dedicated syncer slice, one size per learner mesh axis (mesh_axes without 'diloco');"
-          " its product must be the slice's device count. Empty uses the learner mesh shape. Use it for syncer slices"
-          " of another size than a learner. Must be empty for 'colocated_cpu'."
+          " its product must be the slice's device count. Empty uses the learner mesh shape. Use it for compact"
+          " syncer slices smaller than a learner: learner axes it collapses to 1 (e.g. a replicated 'data' axis) are"
+          " collapsed on the learner's side before each transfer. Must be empty for 'colocated_cpu'."
       ),
   )
   threaded_diloco_transport_timeout_seconds: PositiveFloat = Field(
