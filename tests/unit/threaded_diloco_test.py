@@ -49,7 +49,7 @@ from maxtext.trainers.diloco.decoupled.minimum_ready_policy import MinimumReadyS
 from maxtext.trainers.diloco.decoupled.outer_step import MergePlan
 from maxtext.trainers.diloco.decoupled.streaming_policy import StreamingConfig, StreamingLearnerPolicy
 from maxtext.trainers.diloco.decoupled.streaming_policy import StreamingSyncerPolicy
-from maxtext.trainers.diloco.decoupled.timestamps import INITIAL_STEP
+from maxtext.trainers.diloco.decoupled.timestamps import INITIAL_STEP, UNINITIALIZED_STEP
 from maxtext.trainers.diloco.utils import fragment_transfer
 from maxtext.trainers.pre_train.train import main as train_main
 from maxtext.utils import exceptions
@@ -743,6 +743,7 @@ class TrainLoopTest(parameterized.TestCase):
         start_ts=start_ts or policy_lib.startup_learner_timestamp(1, 0, cfg.num_fragments),
         start_step=0,
         start_seen=INITIAL_STEP,
+        start_last_sent=UNINITIALIZED_STEP,
     )
     loop.p_train_step = mock.Mock(side_effect=lambda state, batch: (state, {"step": "metrics"}))
     events = []

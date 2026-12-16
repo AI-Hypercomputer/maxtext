@@ -1563,7 +1563,8 @@ communication_overlapping_alpha: 0.0
 # Threaded (non-SPMD) streaming DiLoCo: one host thread per learner, outer step on the syncer devices below. With
 # enable_checkpointing it saves coordinated checkpoints every checkpoint_period outer steps in checkpoint_dir:
 # outer/<step> (the outer parameters, a standard parameter checkpoint, and the updates in flight) and learner_<i>/<step>,
-# keeping the newest max_num_checkpoints_to_keep consistent steps. Eval uses each learner's inner parameters.
+# keeping the newest max_num_checkpoints_to_keep consistent steps; a restarted run resumes from the newest one. Eval
+# uses each learner's inner parameters.
 enable_threaded_diloco: false
 # One outer step replica per learner: on each learner's colocated CPUs, or on one dedicated syncer cell per learner.
 threaded_diloco_replicate_outer_step: true

@@ -71,6 +71,10 @@ Checkpoints (`enable_checkpointing`): coordinated Chandy-Lamport snapshots (`dec
 it crosses, as of that step, in `learner_<i>/`; the syncer saves the outer state and the updates in flight at the step
 in `outer/` once the snapshot completes, and at the end of the budget once the learners' last saves are finalized.
 `outer/<step>` is a standard parameter checkpoint of the outer parameters (e.g. for eval or `load_parameters_path`).
+A restarted run resumes from the newest consistent step (`prepare_restart`): the syncer from its outer state and
+timestamp there, its policy replaying the logged updates at the quorums that merged them; each learner from its own
+checkpoint, or from a peer's state if the snapshot omitted it (`minimum_ready` only). A run whose checkpoint already
+completes the budget ends at once.
 
 Recovery (`minimum_ready` only: a lockstep learner cannot rejoin, so under `streaming` every failure stops the run, which
 `elastic_retry` may restart). With `elastic_enabled`, a slice-down of a learner's own devices
@@ -350,6 +354,53 @@ def select_policy(config) -> Policy:
     cfg = MinimumReadyConfig.from_config(config, steps_between_syncs)
     return Policy(cfg, MinimumReadySyncerPolicy, MinimumReadyLearnerPolicy)
   return Policy(StreamingConfig.from_config(config, steps_between_syncs), StreamingSyncerPolicy, StreamingLearnerPolicy)
+
+
+@dataclasses.dataclass(frozen=True)
+class RestorePoint:
+  """The coordinated checkpoint a restarted run resumes from, as read before any of its threads starts.
+
+  Attributes:
+    step: The snapshot step S.
+    syncer_ts: The syncer's timestamp after outer step S.
+    omitted: The learners the snapshot omitted; they resume from a peer's state.
+    learner_metas: Every other learner's `LearnerCheckpointMeta` at S.
+  """
+
+  step: int
+  syncer_ts: CompositeTimestamp
+  omitted: frozenset[int]
+  learner_metas: dict[int, coordinated_checkpointing.LearnerCheckpointMeta]
+
+
+def prepare_restart(config, policy: Policy) -> RestorePoint | None:
+  """Readies `checkpoint_dir` for the run (`coordinated_checkpointing.prepare_restart`); returns where it resumes.
+
+  Raises:
+    RuntimeError: The checkpoint omits learners that cannot resume from a peer's state: under a lockstep policy, or
+      when it omits every learner.
+  """
+  directory, num_learners = config.checkpoint_dir, config.num_diloco_replicas
+  step = coordinated_checkpointing.prepare_restart(directory, num_learners, config)
+  if step is None:
+    return None
+  omitted = coordinated_checkpointing.omitted_learners(directory, step)
+  if omitted and (policy.lockstep or len(omitted) == num_learners):
+    reason = "no learner can rejoin under diloco_policy='streaming'" if policy.lockstep else "no learner is left to serve"
+    raise RuntimeError(
+        f"The checkpoint at outer step {step} in {directory} omits learners {sorted(omitted)}, which can only resume"
+        f" from a peer's state, but {reason}. Delete outer step {step} to resume from an earlier one."
+    )
+  return RestorePoint(
+      step,
+      coordinated_checkpointing.snapshot_syncer_timestamp(directory, step),
+      omitted,
+      {
+          i: coordinated_checkpointing.learner_checkpoint_meta(directory, i, step)
+          for i in range(num_learners)
+          if i not in omitted
+      },
+  )
 
 
 class Handshake:
@@ -710,6 +761,7 @@ class OuterSyncer:
       placement: syncer_mesh.SyncerPlacement | None,
       channel: InterThreadChannel,
       layout_check: TransferLayoutCheck,
+      restore: RestorePoint | None = None,
   ):
     self.config = config
     self.links = links
@@ -759,6 +811,15 @@ class OuterSyncer:
             f" diloco_syncer_mesh_shape gives {dict(self._checkpoint_mesh.shape)}."
         )
       self.snapshots = SyncerSnapshots(self.num_learners, config.checkpoint_period, channel)
+    self._restore = restore  # None: the outer state is seeded from a learner's handshake.
+    # The outer parameters at the restored step, for learners restored from checkpoints saved before a catch-up.
+    self.restored_outer: dict[int, fragment_transfer.TransferFragment] | None = None
+    if restore is not None:
+      self._latest_ts = restore.syncer_ts
+      self._next_delivery = [restore.step + 1] * self.num_learners
+      for learner in restore.omitted:  # Out of the quorums and snapshots until they recover from a peer.
+        self.policy.mark_learner_offline(learner)
+        self.snapshots.learner_failed(learner)
 
   def run(self) -> None:
     """Blocks until every outer step of the policy's budget has been delivered; re-raises the first failure.
@@ -769,7 +830,7 @@ class OuterSyncer:
     with self._workers:
       try:
         self._seed()
-        syncer_ts = policy_lib.initial_syncer_timestamp(self.num_learners)
+        syncer_ts = self.latest_syncer_ts()  # The restored timestamp, if any.
         while not self.policy.is_complete(syncer_ts):
           self._wait_for_delivery_slot(policy_lib.completed_steps(syncer_ts.vector_ts.syncer_step))
           decision = self.policy.select_next_quorum(syncer_ts, timeout=self.timeout_seconds)
@@ -866,7 +927,8 @@ class OuterSyncer:
   def _seed(self) -> None:
     """Seeds every target's outer state from the initial fragments of the learner `select_init_learner` picks.
 
-    Then releases the handshakes and lets the learners start.
+    A restarted run restores it from the checkpoint instead, taking only that learner's merge plans and layout. Then
+    releases the handshakes and lets the learners start.
 
     Raises:
       TimeoutError: Too few learners sent their handshake to seed within the transport timeout.
@@ -890,17 +952,34 @@ class OuterSyncer:
           handshake.abstract_params(),
           self._checkpoint_mesh,
       )
-    for fragment_idx in range(self.num_fragments):
-      local = handshake.materialize(fragment_idx, self.links[seed].cpu_mesh)
-      for target, mesh in enumerate(self.target_meshes):  # A stacked target holds one replica per cell.
-        outer = self._onto(seed, local, mesh)
-        self._outer[(fragment_idx, target)] = outer
-        self._trace[(fragment_idx, target)] = _zeros_like(outer)
+    if self._restore is not None:
+      self._restore_outer_state()
+    else:
+      for fragment_idx in range(self.num_fragments):
+        local = handshake.materialize(fragment_idx, self.links[seed].cpu_mesh)
+        for target, mesh in enumerate(self.target_meshes):  # A stacked target holds one replica per cell.
+          outer = self._onto(seed, local, mesh)
+          self._outer[(fragment_idx, target)] = outer
+          self._trace[(fragment_idx, target)] = _zeros_like(outer)
     # The seed learner's first train step, which starts once the seed is published, donates the parameters just read.
     jax.block_until_ready(self._outer)
     self.policy.release_handshakes(decision)
     self.layout_check.set_seed(seed, handshake.transfer)
-    max_logging.log(f"Threaded DiLoCo: outer state seeded from learner {seed} (ready: {sorted(decision.handshakes)}).")
+    source = f"learner {seed}" if self._restore is None else f"the checkpoint at outer step {self._restore.step}"
+    max_logging.log(f"Threaded DiLoCo: outer state seeded from {source} (ready: {sorted(decision.handshakes)}).")
+
+  def _restore_outer_state(self) -> None:
+    """Restores every target's outer state, and has the policy replay the updates the checkpoint logged."""
+    restore = self._restore
+    restored = self.snapshots.checkpointer.restore(restore.step)
+    for fragment_idx in range(self.num_fragments):
+      for target, mesh in enumerate(self.target_meshes):  # A stacked target holds one replica per cell.
+        self._outer[(fragment_idx, target)] = fragment_transfer.move_fragment(restored.outer_params[fragment_idx], mesh)
+        # Each target's outer step donates its own trace.
+        self._trace[(fragment_idx, target)] = _copy_onto(restored.outer_trace[fragment_idx], mesh)
+    self.restored_outer = restored.outer_params
+    replays = {i: restored.replay_schedule(i, meta.last_sent_order_key) for i, meta in restore.learner_metas.items()}
+    self.policy.restore(restored.syncer_ts, replays)  # Before the first quorum, on the fresh channel.
 
   def _pull(
       self, decision: policy_lib.QuorumDecision
@@ -1081,6 +1160,7 @@ class Learner:
       syncer: OuterSyncer,
       primary: PrimaryLearner,
       coordinator: PeerRecoveryCoordinator | None,
+      restore: RestorePoint | None,
   ):
     self.learner_idx = learner_idx
     self.run_config = config
@@ -1111,7 +1191,8 @@ class Learner:
     # With checkpointing, its coordinated checkpointer while it runs, and the newest snapshot step it saved (in any
     # incarnation: a learner that recovers from a peer behind it crosses some of its saved steps again).
     self.checkpointer: coordinated_checkpointing.LearnerCheckpointer | None = None
-    self.saved_through = UNINITIALIZED_STEP
+    self.saved_through = UNINITIALIZED_STEP if restore is None else restore.step
+    self.restore = restore  # None: a new run.
 
   @property
   def is_primary(self) -> bool:
@@ -1200,7 +1281,11 @@ class Learner:
   def _run(self) -> None:
     """Body of `run`: sets up this learner, then runs its train loop, and a new one after each recovery."""
     loop = self._start()
-    failure = loop.run()
+    if self.restore is not None and self.learner_idx in self.restore.omitted:
+      failure = _PeerRecoveryNeeded(f"Learner {self.learner_idx} was omitted from the checkpoint it restarts from.")
+      self.quarantine(failure)  # Already offline; drops its handshake and its mailboxes' contents.
+    else:
+      failure = loop.run()
     while failure is not None:
       # Outside the `except` clause that caught `failure`, so that a failure of the recovery is not raised from it.
       try:
@@ -1215,8 +1300,12 @@ class Learner:
       failure = loop.run()
 
   def _start(self) -> "_TrainLoop":
-    """Sets up this learner's state, steps, transfers and logger; returns its train loop once the syncer has seeded."""
+    """Sets up this learner's state, steps, transfers and logger; returns its train loop once the syncer has seeded.
+
+    A restarted learner restores its train state and data iterator from its checkpoint, unless the snapshot omitted it.
+    """
     config = self.config
+    restored = self.restore is not None and self.learner_idx not in self.restore.omitted
     prof = profiler.Profiler(config)  # Validates the profiler options before the expensive setup.
     with self.on_mesh():
       # setup_train_loop is not safe to run concurrently; its Orbax loads (a warm start, LoRA adapters) take the
@@ -1245,12 +1334,21 @@ class Learner:
         # Zero-1: move the state to the layout the train step was compiled for, as train_loop does. This must come
         # before FragmentTransfer is built, because it pins its apply outputs to the params' layout at build time.
         state = jax.device_put(state, state_mesh_shardings)
+      meta = None  # Of the checkpoint it restores, if any.
+      if restored:
+        abstract = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=x.sharding), state)
+        state, meta = self.checkpointer.restore(self.restore.step, abstract, data_iterator)
       self._state_shardings = jax.tree.map(lambda x: x.sharding, state)
       params = nnx.state(state.model, nnx.Param)
       manipulator = FragmentedTreeManipulator.create(params, config)
       transfer = fragment_transfer.FragmentTransfer(manipulator, params, alpha=config.communication_overlapping_alpha)
       snapshots = self._snapshot_store(transfer, params)
       start_ts = self._handshake(params, manipulator, transfer)
+      start_step, start_seen, start_last_sent = 0, INITIAL_STEP, UNINITIALIZED_STEP
+      if meta is not None:
+        start = self._resume(meta, state, manipulator)
+        start_ts, start_seen = start.timestamp, start.syncer_seen_learner_step
+        start_step, start_last_sent = meta.local_step, meta.last_sent_order_key
       logger = metric_logger.MetricLogger(config=config, learning_rate_schedule=lr_schedule)
       logger.write_setup_info_to_tensorboard(params)
       del params
@@ -1269,10 +1367,30 @@ class Learner:
         logger,
         prof,
         start_ts,
-        start_step=0,
-        start_seen=INITIAL_STEP,
-        start_last_sent=UNINITIALIZED_STEP,
+        start_step=start_step,
+        start_seen=start_seen,
+        start_last_sent=start_last_sent,
     )
+
+  def _resume(
+      self, meta: coordinated_checkpointing.LearnerCheckpointMeta, state, manipulator: FragmentedTreeManipulator
+  ) -> policy_lib.LearnerState:
+    """Where this learner, restored from its checkpoint, starts once the syncer restored its outer state.
+
+    A checkpoint saved before a catch-up is behind the restored step: the learner first overwrites every fragment with
+    the restored outer parameters, which is the catch-up it skipped (`policy.restored_learner_state`).
+    """
+    saved = policy_lib.LearnerState(meta.timestamp, meta.syncer_seen_learner_step)
+    start, overwrite = policy_lib.restored_learner_state(saved, self.learner_idx, self.restore.syncer_ts)
+    if overwrite:
+      params = nnx.state(state.model, nnx.Param)
+      transfer = fragment_transfer.FragmentTransfer(manipulator, params)  # alpha = 0: an update replaces its fragment.
+      for fragment_idx, fragment in self.syncer.restored_outer.items():
+        # A copy: the syncer's outer state may share it, and the learner's steps donate what `apply` returns. (Syncer
+        # cells that would need `SyncerLink.to_learner` to scatter results have no coordinated checkpoints.)
+        params = transfer.apply(params, fragment_idx, _copy_onto(fragment, self.mesh))
+      nnx.update(state.model, params)
+    return start
 
   def _snapshot_store(self, transfer: fragment_transfer.FragmentTransfer, params) -> HostSnapshotStore | None:
     """In pull mode, a store for this learner's parameter snapshots on its CPU devices; None in push mode.
@@ -1499,6 +1617,7 @@ class _TrainLoop:
     self.logger = logger
     self.prof = prof
     self.start_ts, self.start_step, self.start_seen = start_ts, start_step, start_seen
+    self.start_last_sent = start_last_sent
     self.schedule = None  # Without checkpointing.
     if learner.checkpointer is not None:
       self.schedule = policy_lib.LearnerCheckpointSchedule(learner.run_config.checkpoint_period, start_last_sent)
@@ -1576,7 +1695,10 @@ class _TrainLoop:
     self.prof = prof
     # Coordination state of this thread: the learner's timestamp, the latest of its steps the syncer merged, how many
     # fragments it sent and how many steps its state holds.
-    self.ts, self.seen, self.num_sent = self.start_ts, self.start_seen, 0
+    # Its sends so far (a push learner's k-th send carries the fragment of outer step k): those before its checkpoint.
+    sbs = learner.policy_config.steps_between_syncs
+    sent = 0 if self.start_last_sent < 0 else (self.start_last_sent + 1) // sbs
+    self.ts, self.seen, self.num_sent = self.start_ts, self.start_seen, sent
     step = self.steps_run = self.start_step
     self._log(self._reset_step_timer, True, step - 1)
     with learner.on_mesh():
@@ -1779,12 +1901,19 @@ def run_threaded_diloco(config, recorder: Any, train_step: Callable[..., Any], e
   """
   if jax.process_count() != 1:
     raise ValueError(f"Threaded DiLoCo needs a single controller (e.g. Pathways), got {jax.process_count()} processes.")
+  policy = select_policy(config)
+  restore = prepare_restart(config, policy) if config.enable_checkpointing else None
+  if restore is not None and policy.cfg.budget.is_complete(restore.syncer_ts):
+    # No outer step follows it: its learners would wait for one until the transport timeout.
+    max_logging.log(f"Threaded DiLoCo: the checkpoint at outer step {restore.step} completes the budget already.")
+    record_goodput(recorder, RECORD_JOB_END_TIME)
+    return
   links, placement = build_placement(config)
   # Learner -> syncer payloads: a `Handshake`, then a `MaterializedMessage` (push) or a staged `DeferredMessage` (pull)
   # per send. Syncer -> learner payloads: outer fragments.
   channel = InterThreadChannel(len(links))
   layout_check = TransferLayoutCheck()
-  syncer = OuterSyncer(config, links, placement, channel, layout_check)
+  syncer = OuterSyncer(config, links, placement, channel, layout_check, restore)
   init_lock = threading.Lock()
   primary = PrimaryLearner(len(links))
   # A learner under a lockstep policy cannot rejoin (it would break the send schedule every learner follows).
@@ -1794,7 +1923,19 @@ def run_threaded_diloco(config, recorder: Any, train_step: Callable[..., Any], e
   # Built before any thread starts, so that an invalid learner config fails without starting the others.
   learners = [
       Learner(
-          i, config, link, channel, recorder, train_step, eval_step, init_lock, layout_check, syncer, primary, coordinator
+          i,
+          config,
+          link,
+          channel,
+          recorder,
+          train_step,
+          eval_step,
+          init_lock,
+          layout_check,
+          syncer,
+          primary,
+          coordinator,
+          restore,
       )
       for i, link in enumerate(links)
   ]

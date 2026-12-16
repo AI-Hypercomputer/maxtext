@@ -197,6 +197,17 @@ def omitted_learners(checkpoint_dir: str, step: int) -> frozenset[int]:
   return frozenset(_outer_metadata(epath.Path(checkpoint_dir) / OUTER_DIRECTORY, step)["failed_learners"])
 
 
+def snapshot_syncer_timestamp(checkpoint_dir: str, step: int) -> CompositeTimestamp:
+  """The exact syncer timestamp of the snapshot at `step`, read from the metadata of `outer/<step>` alone."""
+  return CompositeTimestamp.from_dict(_outer_metadata(epath.Path(checkpoint_dir) / OUTER_DIRECTORY, step)["syncer_ts"])
+
+
+def learner_checkpoint_meta(checkpoint_dir: str, learner_id: int, step: int) -> LearnerCheckpointMeta:
+  """The `LearnerCheckpointMeta` of learner `learner_id`'s checkpoint at `step`, read without its train state."""
+  directory = epath.Path(checkpoint_dir) / learner_directory_name(learner_id)
+  return LearnerCheckpointMeta.from_dict(cast(LearnerCheckpointMetaDict, _step_metadata(directory, step)))
+
+
 def clean_up_incomplete_steps(checkpoint_dir: str, num_learners: int) -> list[epath.Path]:
   """Deletes every participant's unfinalized step directories, which interrupted saves leave behind; returns them.
 
