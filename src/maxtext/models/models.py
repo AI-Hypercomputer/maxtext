@@ -408,23 +408,22 @@ class Transformer(nnx.Module):
     image_embeddings = None
     video_embeddings = None
     audio_embeddings = None
-    vision_image_masks = None
     if getattr(self.config, "use_multimodal", False) and self.vision_encoder is not None and encoder_images is not None:
-      image_embeddings, deepstack_visual_embeds, vision_image_masks = (
-          self.vision_encoder(  # pyrefly: ignore[not-callable]
-              input_images=encoder_images,
-              input_masks=encoder_image_masks,
-              deterministic=not enable_dropout,
-              image_grids=encoder_image_grids,
-              image_position_ids=encoder_image_position_ids,
-          )
+      image_embeddings, deepstack_visual_embeds = self.vision_encoder(  # pyrefly: ignore[not-callable]
+          input_images=encoder_images,
+          input_masks=encoder_image_masks,
+          deterministic=not enable_dropout,
+          image_grids=encoder_image_grids,
+          image_position_ids=encoder_image_position_ids,
       )
+      if encoder_image_position_ids is not None:
+        encoder_image_masks = self.vision_encoder.image_token_mask(encoder_image_position_ids)
       bidirectional_mask_image = mm_processor.get_bidirectional_mask_vision(
           self.config, decoder_input_tokens, is_video=False
       )
 
     if getattr(self.config, "use_multimodal", False) and self.vision_encoder is not None and encoder_videos is not None:
-      video_embeddings, deepstack_visual_embeds, _ = self.vision_encoder(  # pyrefly: ignore[not-callable]
+      video_embeddings, deepstack_visual_embeds = self.vision_encoder(  # pyrefly: ignore[not-callable]
           input_images=encoder_videos,
           input_masks=encoder_video_masks,
           video_grid_thw=encoder_video_grid_thw,
@@ -446,7 +445,7 @@ class Transformer(nnx.Module):
     if image_embeddings is not None or video_embeddings is not None or audio_embeddings is not None:
       multimodal_input = MultimodalInput(
           image_embeddings=image_embeddings,
-          image_masks=vision_image_masks if vision_image_masks is not None else encoder_image_masks,
+          image_masks=encoder_image_masks,
           image_grids=encoder_image_grids,
           video_embeddings=video_embeddings,
           video_masks=encoder_video_masks,

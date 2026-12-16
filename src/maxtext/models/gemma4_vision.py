@@ -362,7 +362,7 @@ class VisionExit(nnx.Module):
       *,
       positions_xy: jax.Array | None = None,
       length: int,
-  ) -> tuple[jax.Array, jax.Array | None]:
+  ) -> tuple[jax.Array, jax.Array]:
     """Downsamples the vision features if required by the output length."""
     cur_length = x.shape[1]
 
@@ -404,7 +404,7 @@ class VisionExit(nnx.Module):
       *,
       positions_xy: jax.Array | None = None,
       length: int,
-  ) -> tuple[jax.Array, jax.Array | None]:
+  ) -> tuple[jax.Array, jax.Array]:
     """Processes the features for a single target length."""
     x, mask = self._maybe_downsample(x, positions_xy=positions_xy, length=length)
 
@@ -418,7 +418,7 @@ class VisionExit(nnx.Module):
       *,
       positions_xy: jax.Array | None = None,
       output_length_overrides: tuple[int, ...] | None = None,
-  ) -> tuple[tuple[jax.Array, jax.Array | None], ...]:
+  ) -> tuple[tuple[jax.Array, jax.Array], ...]:
     """Applies vision exit processing, optionally downsampling to requested output lengths."""
     lens = (self.output_length,) if isinstance(self.output_length, int) else self.output_length
     if output_length_overrides is not None:
@@ -739,7 +739,7 @@ class Gemma4VisionEncoderLayer(nnx.Module):
       inputs: jax.Array,
       deterministic: bool = False,
       image_position_ids: jax.Array | None = None,
-  ):
+  ) -> jax.Array:
     """Applies the vision encoder layer.
 
     Args:
@@ -748,7 +748,7 @@ class Gemma4VisionEncoderLayer(nnx.Module):
       image_position_ids: (x, y) of every patch, [B, N, L, 2] or [B, L, 2]; (-1, -1) marks a padded patch.
 
     Returns:
-      Embeddings [B, N, K, D]. With `image_position_ids`: also the mask of valid image tokens, [B * N, K].
+      Embeddings [B, N, K, D].
     """
     decoder_segment_ids = None
     if image_position_ids is None:
@@ -798,7 +798,7 @@ class Gemma4VisionEncoderLayer(nnx.Module):
     # Return embeddings from VisionExit tuple
     # vision_exit_results is a tuple of (embeddings, mask) tuples, one for each output length.
     # We take the first result.
-    (embeddings, image_masks) = vision_exit_results[0]
+    (embeddings, _) = vision_exit_results[0]
 
     embeddings = (embeddings - self.std_bias.value.astype(embeddings.dtype)) * self.std_scale.value.astype(
         embeddings.dtype
@@ -807,11 +807,22 @@ class Gemma4VisionEncoderLayer(nnx.Module):
     # Unflatten batch and num_images
     final_x = jnp.reshape(embeddings, (b, n, embeddings.shape[1], embeddings.shape[2]))
 
-    if image_position_ids is None:
-      return final_x
+    return final_x
 
-    # merge_mm_embeddings sorts by -mask, which needs integers.
-    return final_x, image_masks.astype(jnp.int32)
+  def image_token_mask(self, image_position_ids: jax.Array) -> jax.Array:
+    """Marks the image tokens that pool at least one real patch, as `__call__` pools them.
+
+    Args:
+      image_position_ids: (x, y) of every patch, [B, N, L, 2] or [B, L, 2]; (-1, -1) marks a padded patch.
+
+    Returns:
+      An int32 mask [B * N, K]; merge_mm_embeddings sorts by it, which needs integers.
+    """
+    positions_xy = image_position_ids.reshape(-1, *image_position_ids.shape[-2:]).astype(jnp.int32)
+    # The mask depends only on the positions, so one zero channel stands in for the features.
+    features = jnp.zeros((*positions_xy.shape[:-1], 1))
+    _, mask = self.vision_exit(features, positions_xy=positions_xy)[0]
+    return mask.astype(jnp.int32)
 
 
 class Gemma4VisionProjector(nnx.Module):

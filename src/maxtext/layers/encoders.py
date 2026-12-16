@@ -126,7 +126,6 @@ class VisionEncoder(nnx.Module):
     # vision encoder output, frozen params in many cases
     encoder = getattr(self, self.encoder_name)
     is_ds41_dynamic = self.vision_encoder_block == VisionEncoderBlockType.DEEPSEEK41 and image_grids is not None
-    vision_image_masks = None
     if self.vision_encoder_block.value.startswith("qwen3") and input_masks is not None:
       encoder_output = encoder(
           input_images, video_mask=input_masks, video_grid_thw=video_grid_thw, deterministic=deterministic
@@ -136,10 +135,7 @@ class VisionEncoder(nnx.Module):
           input_images, deterministic=deterministic, image_grids=image_grids, image_masks=input_masks
       )
     elif self.vision_encoder_block == VisionEncoderBlockType.GEMMA4 and image_position_ids is not None:
-      # Patches with their positions: the encoder also returns the mask of valid image tokens.
-      encoder_output, vision_image_masks = encoder(
-          input_images, deterministic=deterministic, image_position_ids=image_position_ids
-      )
+      encoder_output = encoder(input_images, deterministic=deterministic, image_position_ids=image_position_ids)
     else:
       encoder_output = encoder(input_images, deterministic=deterministic)
     deep_feats = None
@@ -161,7 +157,13 @@ class VisionEncoder(nnx.Module):
     else:
       embeddings = projector(embeddings)
 
-    return embeddings, deep_feats, vision_image_masks
+    return embeddings, deep_feats
+
+  def image_token_mask(self, image_position_ids):
+    """Marks the image tokens that hold real patches, for patches given with their positions; [B * N, K]."""
+    if self.vision_encoder_block != VisionEncoderBlockType.GEMMA4:
+      raise ValueError(f"vision_encoder_block={self.vision_encoder_block.value!r} does not take image position ids.")
+    return getattr(self, self.encoder_name).image_token_mask(image_position_ids)
 
 
 class MultimodalMLPProjector(nnx.Module):

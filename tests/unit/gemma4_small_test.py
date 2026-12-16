@@ -438,7 +438,7 @@ class Gemma4MmContractGateTest(unittest.TestCase):
         self.assertTrue(config.packing, msg=f"{model} {packing}")
 
 
-def _tiny_vision_encoder():
+def _tiny_vision_encoder(vision_output_length=4):
   """A one-block E2B vision tower with unset clip bounds, and its config."""
   config = _init_gate_config(
       [
@@ -447,7 +447,7 @@ def _tiny_vision_encoder():
           "num_hidden_layers_for_vit=1",
           "num_attention_heads_for_vit=2",
           "patch_size_for_vit=2",
-          "vision_output_length=4",
+          f"vision_output_length={vision_output_length}",
           "num_position_embeddings_for_vit=8",
       ]
   )
@@ -462,8 +462,26 @@ def _set_clip_bounds(module, limit):
       node.output_min.value, node.output_max.value = jnp.float32(-limit), jnp.float32(limit)
 
 
+def _grid_positions(width, height):
+  """(x, y) of every patch of a `width` x `height` image, row by row."""
+  return [[x, y] for y in range(height) for x in range(width)]
+
+
 class Gemma4VisionPaddedPatchTest(unittest.TestCase):
   """The padded-patch path of the vision tower."""
+
+  def test_token_mask_marks_the_tokens_that_hold_real_patches(self):
+    # Two images of 16 patches: a full 4x4 image, and a 4x2 image followed by 8 padded patches.
+    positions = jnp.array([[_grid_positions(4, 4), _grid_positions(4, 2) + [[-1, -1]] * 8]])
+
+    # Pooled 2x2 to 4 tokens, the 4x2 image fills the top two; not pooled, one token per patch.
+    for num_tokens, expected in ((4, [[1, 1, 1, 1], [1, 1, 0, 0]]), (16, [[1] * 16, [1] * 8 + [0] * 8])):
+      _, encoder = _tiny_vision_encoder(vision_output_length=num_tokens)
+      image_masks = encoder.image_token_mask(positions)
+
+      # One row per image, [B * N, K], in the integer type that merge_mm_embeddings sorts by.
+      self.assertEqual(image_masks.dtype, jnp.int32)
+      np.testing.assert_array_equal(image_masks, expected)
 
   def test_nan_in_a_padded_patch_keeps_gradients_finite(self):
     config, encoder = _tiny_vision_encoder()
@@ -475,7 +493,7 @@ class Gemma4VisionPaddedPatchTest(unittest.TestCase):
     positions = jnp.array([[[0, 0], [1, 0], [0, 1], [-1, -1]]])
 
     def loss_fn(model):
-      image_embeddings, _ = model(patches, deterministic=True, image_position_ids=positions)
+      image_embeddings = model(patches, deterministic=True, image_position_ids=positions)
       return image_embeddings.sum()
 
     loss, grads = nnx.value_and_grad(loss_fn)(encoder)
