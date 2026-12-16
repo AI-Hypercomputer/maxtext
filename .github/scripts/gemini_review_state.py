@@ -376,7 +376,7 @@ def _rank_memory_files(paths):
       if pattern.search(path):
         counts[filename] = counts.get(filename, 0) + 1
   order = {fname: idx for idx, fname in enumerate(MEMORY_FILES_ORDER)}
-  return sorted(counts, key=lambda fname: (-counts[fname], order[fname]))
+  return sorted(counts, key=lambda fname: (-counts[fname], order.get(fname, len(order)), fname))
 
 
 def select_memory_files(paths, *, max_slices=MAX_MEMORY_SLICES):

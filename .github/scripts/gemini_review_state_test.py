@@ -18,6 +18,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import tempfile
 import unittest
 from unittest import mock
@@ -1070,6 +1071,15 @@ class ReviewMemoryTest(unittest.TestCase):
         big_mode = json.load(f)
     self.assertEqual(big_mode["mode"], "full")
     self.assertEqual(big_mode["memory_files"], ["tests_ci.md"])
+
+  def test_rank_memory_files_handles_unlisted_rule_without_keyerror(self):
+    extra_rules = list(state._MEMORY_RULES) + [
+        ("z_extra.md", re.compile(r"(^|/)z_extra/")),
+        ("a_extra.md", re.compile(r"(^|/)a_extra/")),
+    ]
+    with mock.patch.object(state, "_MEMORY_RULES", extra_rules):
+      ranked = state._rank_memory_files(["z_extra/foo.py", "a_extra/bar.py", "tests/unit/x_test.py"])
+    self.assertEqual(ranked, ["tests_ci.md", "a_extra.md", "z_extra.md"])
 
 
 if __name__ == "__main__":
