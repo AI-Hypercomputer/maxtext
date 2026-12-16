@@ -5288,7 +5288,7 @@ class DilocoParams(BaseModel):
           " index of it must be on one slice."
       ),
   )
-  diloco_learner_slice_poll_seconds: NonNegativeFloat = Field(
+  diloco_learner_slice_poll_seconds: PositiveFloat = Field(
       10.0,
       description=(
           "With elastic_enabled under diloco_policy='minimum_ready', the time between two health checks of a learner's"
@@ -9685,8 +9685,21 @@ class MaxTextConfig(
     _validate_distill_fused_lm_head(self)
 
     # E. HARDWARE-DEPENDENT CALCULATIONS
-    # Per-learner elasticity reacts to slice health in each learner thread: nothing process-wide may (a pathwaysutils
-    # Manager sets the process-wide default device), and the device count covers every slice of the job.
+    # Per-learner elasticity follows slice health in each learner's thread, so no process-wide pathwaysutils Manager is
+    # built (its `elastic_retry` restarts every learner and sets the process-wide default device), and the device count
+    # covers every slice of the job. Process-wide elastic keys would then be ignored.
+    if elastic_utils.per_learner_elastic(self):
+      if self.elastic_min_slice_count != -1:
+        raise ValueError(
+            f"elastic_min_slice_count={self.elastic_min_slice_count} does not apply under per-learner elasticity"
+            " (diloco_policy='minimum_ready'), where each learner waits for all of its slices; leave it at -1."
+        )
+      if self.elastic_global_batch_size_mode != ElasticGlobalBatchSizeMode.SCALED:
+        raise ValueError(
+            f"elastic_global_batch_size_mode='{self.elastic_global_batch_size_mode.value}' does not apply under"
+            " per-learner elasticity (diloco_policy='minimum_ready'), where a learner trains on all of its slices or"
+            " none; leave it at 'scaled'."
+        )
     process_wide_elastic = self.elastic_enabled and not elastic_utils.per_learner_elastic(self)
     if process_wide_elastic:
       elastic_utils.ensure_elastic_manager_initialized(self)
@@ -12003,9 +12016,9 @@ class MaxTextConfig(
               f"diloco_learner_slice_axis={self.diloco_learner_slice_axis!r} must be a learner mesh axis (mesh_axes"
               f" without 'diloco'): {learner_axes}."
           )
-        if not math.isfinite(self.diloco_learner_slice_poll_seconds):
+        if not 0 < self.diloco_learner_slice_poll_seconds < math.inf:
           raise ValueError(
-              f"diloco_learner_slice_poll_seconds must be finite, got {self.diloco_learner_slice_poll_seconds}."
+              f"diloco_learner_slice_poll_seconds must be finite and > 0, got {self.diloco_learner_slice_poll_seconds}."
           )
     self._validate_diloco_syncer_placement()
 

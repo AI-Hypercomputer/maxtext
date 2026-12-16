@@ -260,17 +260,17 @@ class _Run:
         self.delivered[envelope.order_key] = (envelope.timestamp.fragment_id, _host_leaves(envelope.payload))
       return real_deliver(syncer, learner_idx, envelope)
 
-    def train(loop, prof, prefetch_future):
-      real_train(loop, prof, prefetch_future)
+    def train(loop, prefetch_future):
+      real_train(loop, prefetch_future)
       idx = loop.learner.learner_idx
       self.final[idx] = _host_leaves(loop._params())  # pylint: disable=protected-access
       if idx == 0:
         self.transfer, self.abstract_params = loop.transfer, _abstract(loop._params())  # pylint: disable=protected-access
 
-    def write_metrics(loop, metrics, step, is_training):
+    def write_metrics(loop, metrics, step, is_training, run_step=None):
       if is_training:
         self.metrics[(loop.learner.learner_idx, step)] = _host_leaves(metrics)
-      return real_write(loop, metrics, step, is_training)
+      return real_write(loop, metrics, step, is_training, run_step)
 
     def syncer_run(syncer):
       real_syncer_run(syncer)

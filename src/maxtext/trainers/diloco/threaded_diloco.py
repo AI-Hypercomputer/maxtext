@@ -76,22 +76,25 @@ timestamp there, its policy replaying the logged updates at the quorums that mer
 checkpoint, or from a peer's state if the snapshot omitted it (`minimum_ready` only). A run whose checkpoint already
 completes the budget ends at once.
 
-Recovery (`minimum_ready` only: a lockstep learner cannot rejoin, so under `streaming` every failure stops the run, which
-`elastic_retry` may restart). With `elastic_enabled`, a slice-down of a learner's own devices
+Recovery (`minimum_ready` only: a lockstep learner cannot rejoin, so under `streaming` every failure stops the run,
+which `elastic_retry` may restart). With `elastic_enabled`, a slice-down of a learner's own devices
 (`elastic_learner.is_recoverable_slice_down_error`, at most `elastic_max_retries` times) quarantines that learner
 alone: it stops offering its state to peers, goes offline (quorums stop waiting for it) and drops its unmerged sends,
 while the other learners and the syncer keep going. It waits for all of its slices (`LearnerElasticManager`), copies
 the train state of the most up-to-date healthy peer (`peer_recovery.PeerRecoveryCoordinator`) onto its unchanged mesh,
 and rejoins with that peer's step count and a timestamp above everything the syncer merged from it. It keeps its
-compiled steps and its own controller-side data iterator, so it neither repeats nor skips data. A learner whose mailbox
-can no longer bring it up
-to date (`needs_peer_recovery`) recovers from a peer the same way, without waiting for slices. Every healthy learner
-serves recoveries at its step boundaries. Not recovered: a failure during setup, and a colocated syncer's loss, i.e.
-of the CPUs of learner 0 (or, with `threaded_diloco_replicate_outer_step`, of any learner), which takes the outer state
-down; a dedicated syncer outlives every learner.
+compiled steps and its own controller-side data iterator, so it never repeats data; the batches of its lost, unmerged
+steps are skipped. A learner whose mailbox can no longer bring it up to date (`needs_peer_recovery`), or that the
+syncer took offline, recovers from a peer the same way, without waiting for slices. Every healthy learner serves
+recoveries at its step boundaries. If the syncer cannot read a participant's fragment because the participant went
+offline or its host went down, it merges without it and takes it offline; the syncer clock (which stays monotonic)
+still counts the dropped envelope as merged, so the budget counts up to one sync period of lost work per drop. Not
+recovered: a failure during setup, every learner down at once, and a colocated syncer's loss, i.e. of the CPUs of
+learner 0 (or, with `threaded_diloco_replicate_outer_step`, of any learner), which takes the outer state down; a
+dedicated syncer outlives every learner.
 
-Outputs with fixed file names or process-wide state (`run_output_fields`) are written by the lowest-id healthy learner
-(`PrimaryLearner`): learner 0 unless it is recovering.
+The run's outputs with fixed file names or process-wide state (metrics file, GCS metrics, wandb, ML diagnostics,
+profiles and goodput) are written by one learner at a time (`RunOutputs`): learner 0 unless it is recovering.
 
 All learners and the syncer live in one process, i.e. this needs a single controller such as Pathways.
 """
@@ -126,7 +129,8 @@ from maxtext.trainers.diloco.decoupled import snapshot as snapshot_lib
 from maxtext.trainers.diloco.decoupled import syncer_mesh
 from maxtext.trainers.diloco.decoupled.deferred_message import EndpointMode, HostSnapshotStore, MaterializedMessage
 from maxtext.trainers.diloco.decoupled.deferred_message import SnapshotReleasedError
-from maxtext.trainers.diloco.decoupled.elastic_learner import LearnerElasticManager, is_recoverable_slice_down_error
+from maxtext.trainers.diloco.decoupled.elastic_learner import LearnerElasticManager, RecoveryTimeoutError
+from maxtext.trainers.diloco.decoupled.elastic_learner import is_recoverable_slice_down_error
 from maxtext.trainers.diloco.decoupled.mailbox import Envelope, InterThreadChannel, MailboxAborted
 from maxtext.trainers.diloco.decoupled.minimum_ready_policy import MinimumReadyConfig, MinimumReadyLearnerPolicy
 from maxtext.trainers.diloco.decoupled.minimum_ready_policy import MinimumReadySyncerPolicy
@@ -165,24 +169,15 @@ _POLL_SECONDS = 0.1
 _SERVE_SECONDS = 1.0
 
 
-def run_output_fields(config, primary: bool) -> dict[str, Any]:
-  """The config fields of outputs with fixed file names or process-wide state, for a learner that writes them or not.
-
-  Only the primary learner (`PrimaryLearner`) writes them, as `config` sets them; every learner still writes its own
-  TensorBoard run (named after `run_name`). ManagedMLDiagnostics and wandb are process-wide singletons.
-  """
-  if primary:
-    return {
-        f: getattr(config, f)
-        for f in ("profiler", "gcs_metrics", "metrics_file", "enable_wandb", "managed_mldiagnostics")
-    }
-  return {
-      "profiler": ProfilerType.NONE,
-      "gcs_metrics": False,
-      "metrics_file": "",
-      "enable_wandb": False,
-      "managed_mldiagnostics": False,
-  }
+# A learner's own logger writes its TensorBoard run (named after `run_name`) and the console; the outputs with fixed
+# file names or process-wide state are the run's (`RunOutputs`).
+_NO_RUN_OUTPUTS = {
+    "profiler": ProfilerType.NONE,
+    "gcs_metrics": False,
+    "metrics_file": "",
+    "enable_wandb": False,
+    "managed_mldiagnostics": False,
+}
 
 
 def make_learner_config(config, learner_idx: int):
@@ -219,7 +214,7 @@ def make_learner_config(config, learner_idx: int):
       num_data_replicas_per_process=num_learners,
       data_replica_index=learner_idx,
       run_name=f"{config.run_name}_learner_{learner_idx}",
-      **run_output_fields(config, primary=learner_idx == 0),  # Learner 0 is the primary learner while it is healthy.
+      **_NO_RUN_OUTPUTS,
   )
   if elastic_utils.per_learner_elastic(config):
     updates.update(elastic_enabled=False)  # The learner's own `LearnerElasticManager` follows its slices.
@@ -535,16 +530,41 @@ class TransferLayoutCheck:
       )
 
 
-class PrimaryLearner:
-  """The learner that writes the run's outputs with fixed file names or process-wide state: the lowest-id healthy one.
+class _RunMetricLogger(metric_logger.MetricLogger):
+  """Writes the run-level metric outputs only: the learners' own loggers write the console."""
 
-  Learner 0 while it is healthy. A learner that goes down for a recovery hands them over to the next one and takes them
-  back once it rejoins; each learner follows the change at its next step boundary (`run_output_fields`). Thread-safe.
+  def log_metrics(self, metrics, step, metric_type):
+    del metrics, step, metric_type
+
+
+class RunOutputs:
+  """The run's outputs with fixed file names or process-wide state, and the learner that writes them.
+
+  One logger writes the run's metrics file, GCS metrics, wandb and ML diagnostics, and one profiler its profiles; the
+  learner holding the role drives them and records goodput. The role goes to the lowest-id healthy learner (learner 0
+  unless it is recovering), and is handed over, never shared: a holder releases it once it goes down or is no longer
+  the lowest, at a step boundary and after its pending writes, ending a profile trace it started; only then may the next
+  learner claim it. The holder numbers the run's steps (run steps, one per step it starts), so the run-level step
+  numbers are monotonic and gapless whichever learner writes them, except for the steps a learner lost. Thread-safe.
+
+  Args:
+    config: The run's config.
+    num_learners: K.
   """
 
-  def __init__(self, num_learners: int):
-    self._lock = threading.Lock()
+  def __init__(self, config, num_learners: int):
+    # The learners' own loggers write TensorBoard and report to GCP workload monitoring.
+    config = config.replace(
+        enable_tensorboard=False,
+        report_heartbeat_metric_for_gcp_monitoring=False,
+        report_performance_metric_for_gcp_monitoring=False,
+    )
+    self.profiler = profiler.Profiler(config)  # Validates the profiler options before any learner sets up.
+    self._logger = _RunMetricLogger(config, learning_rate_schedule=None)
+    self._lock = threading.Lock()  # Guards the fields below.
     self._healthy = set(range(num_learners))
+    self._holder: int | None = None
+    self._next_run_step = 0
 
   def set_healthy(self, learner_idx: int, healthy: bool) -> None:
     with self._lock:
@@ -553,13 +573,54 @@ class PrimaryLearner:
       else:
         self._healthy.discard(learner_idx)
 
-  def is_primary(self, learner_idx: int) -> bool:
+  def must_release(self, learner_idx: int) -> bool:
+    """Whether learner `learner_idx` holds the role and must release it: it is no longer the lowest healthy learner."""
     with self._lock:
-      return learner_idx == min(self._healthy, default=None)
+      return self._holder == learner_idx != min(self._healthy, default=None)
+
+  def claim(self, learner_idx: int) -> int | None:
+    """At a step boundary of learner `learner_idx`: the run step of its next step if it holds the role, else None.
+
+    It takes the role over if the role is free and it is the lowest healthy learner.
+    """
+    with self._lock:
+      if self._holder is None and learner_idx == min(self._healthy, default=None):
+        self._holder = learner_idx
+      if self._holder != learner_idx:
+        return None
+      self._next_run_step += 1
+      return self._next_run_step - 1
+
+  def release(self, learner_idx: int) -> None:
+    """Frees the role if learner `learner_idx` holds it; call it once the learner's writes are done.
+
+    Ends the profile trace the holder started, without waiting for its devices, which may be lost.
+    """
+    with self._lock:
+      if self._holder != learner_idx:
+        return
+    if self.profiler.xplane_trace_active:
+      self.profiler.deactivate()
+    with self._lock:
+      self._holder = None
+
+  def write(self, metrics, run_step: int) -> None:
+    """Writes one step's train metrics, ready on the host, to the run-level outputs; called by the role holder."""
+    self._logger.write_metrics(metrics, run_step)
+
+  def close(self) -> None:
+    """Ends a profile trace still running and flushes the run-level outputs, once every learner is done."""
+    if self.profiler.xplane_trace_active:
+      self.profiler.deactivate()
+    self._logger.flush_metrics_and_cleanup()
 
 
 def _merging_only(decision: policy_lib.QuorumDecision, participants: Sequence[int]) -> policy_lib.QuorumDecision:
-  """`decision` without the participants not in `participants`, whose slots then get weight 0 like non-participants."""
+  """`decision` without the participants not in `participants`, whose slots then get weight 0 like non-participants.
+
+  Its syncer timestamp is unchanged: the clock stays monotonic and still counts a dropped envelope's steps and tokens
+  as merged, so the budget counts up to one sync period of the dropped learner's lost work.
+  """
   weights = np.where(np.isin(np.arange(len(decision.weights)), participants), decision.weights, 0).astype(np.float32)
   weights.flags.writeable = False
   dropped = [e for i, e in decision.participating_envelopes.items() if i not in participants]
@@ -794,6 +855,9 @@ class OuterSyncer:
     self._delivered = threading.Condition(self._lock)  # Notified whenever `_next_delivery` advances.
     self._fragment_locks = {f: threading.Lock() for f in range(config.num_diloco_fragments)}
     self._latest_ts = policy_lib.initial_syncer_timestamp(self.num_learners)  # Guarded by `_lock`.
+    self._offline_counts = [0] * self.num_learners  # Times each learner went offline; guarded by `_lock`.
+    # Per-learner elasticity: a participant whose fragment is lost with its host recovers from a peer.
+    self._drops_lost_fragments = elastic_utils.per_learner_elastic(config)
     self._error: BaseException | None = None
     self._workers = concurrent.futures.ThreadPoolExecutor(_OUTER_STEP_WORKERS, thread_name_prefix="diloco_syncer")
     self.snapshots: SyncerSnapshots | None = None  # Without checkpointing.
@@ -833,6 +897,8 @@ class OuterSyncer:
         syncer_ts = self.latest_syncer_ts()  # The restored timestamp, if any.
         while not self.policy.is_complete(syncer_ts):
           self._wait_for_delivery_slot(policy_lib.completed_steps(syncer_ts.vector_ts.syncer_step))
+          with self._lock:  # Before deciding: a participant that goes offline after the decision is told apart.
+            offline_counts = tuple(self._offline_counts)
           decision = self.policy.select_next_quorum(syncer_ts, timeout=self.timeout_seconds)
           if decision is None:
             raise TimeoutError(
@@ -842,7 +908,7 @@ class OuterSyncer:
           with self._lock:
             self._latest_ts = decision.syncer_ts
           # Pulled before the next decision, which evicts (and so releases) this decision's envelopes.
-          decision, pulled = self._pull(decision)
+          decision, pulled = self._pull(decision, offline_counts)
           self.policy.release_consumed(decision)
           with self._lock:
             self._ready[decision.fragment_id].append((decision, pulled))
@@ -900,6 +966,23 @@ class OuterSyncer:
     # Copies: the fragment's next outer step donates the trace, and the save may donate what it assembles from them.
     copies[0].fill(fragment_idx, _copy_onto(self._outer[(fragment_idx, 0)], self._checkpoint_mesh))
     copies[1].fill(fragment_idx, _copy_onto(self._trace[(fragment_idx, 0)], self._checkpoint_mesh))
+
+  def take_offline(self, learner_idx: int) -> None:
+    """Excludes learner `learner_idx` from quorums until it is marked online again; thread-safe."""
+    with self._lock:
+      self._offline_counts[learner_idx] += 1
+    self.policy.mark_learner_offline(learner_idx)
+
+  def _lost_with_host(self, learner: int, error: jax.errors.JaxRuntimeError) -> bool:
+    """With per-learner elasticity, whether reading learner `learner`'s fragment failed as its host went down.
+
+    The learner is then taken offline, and recovers from a peer once it notices (`_TrainLoop._receive`).
+    """
+    if not (self._drops_lost_fragments and is_recoverable_slice_down_error(error)):
+      return False
+    self.take_offline(learner)
+    max_logging.log(f"Threaded DiLoCo: an outer step merges without learner {learner}, whose host is lost: {error}")
+    return True
 
   def _fail(self, error: BaseException) -> None:
     with self._lock:
@@ -982,7 +1065,7 @@ class OuterSyncer:
     self.policy.restore(restored.syncer_ts, replays)  # Before the first quorum, on the fresh channel.
 
   def _pull(
-      self, decision: policy_lib.QuorumDecision
+      self, decision: policy_lib.QuorumDecision, offline_counts: Sequence[int]
   ) -> tuple[policy_lib.QuorumDecision, list[dict[int, fragment_transfer.TransferFragment]]]:
     """The decision as merged, and per target the participants' fragments by learner (in lockstep, every learner).
 
@@ -992,28 +1075,34 @@ class OuterSyncer:
     own colocated target it may be the learner's buffer, so nothing here may donate it (the outer step donates only its
     momentum trace, and stacking copies its inputs); the copies are new buffers.
 
-    A participant that went offline after the decision (`Learner.quarantine`) may have released its envelope: the
-    decision then merges without it.
+    The decision merges without a participant whose fragment is lost: one that went offline after the decision (per
+    `offline_counts`, the learners' `take_offline` counts before it) and released its envelope, or whose host went
+    down (`_lost_with_host`).
     """
-    local = {}
+    pulled = [{} for _ in self.target_meshes]
     for learner, envelope in decision.participating_envelopes.items():
       try:
-        local[learner] = envelope.payload.materialize(decision.fragment_id, self.links[learner].cpu_mesh, owned=False)
+        local = envelope.payload.materialize(decision.fragment_id, self.links[learner].cpu_mesh, owned=False)
+        copies = [
+            self._onto(learner, local, self.placement.target_mesh_for_learner(learner) if self.stacked else mesh)
+            for mesh in self.target_meshes
+        ]
       except SnapshotReleasedError:
-        if learner not in self.policy.offline_learners:
+        with self._lock:
+          went_offline = self._offline_counts[learner] != offline_counts[learner]
+        if not (went_offline or learner in self.policy.offline_learners):
           raise
-        max_logging.log(f"Threaded DiLoCo: outer step {decision.syncer_step} merges without offline learner {learner}.")
-    if len(local) < len(decision.participating_envelopes):
-      decision = _merging_only(decision, list(local))
-    return decision, [
-        {
-            learner: self._onto(
-                learner, fragment, self.placement.target_mesh_for_learner(learner) if self.stacked else mesh
-            )
-            for learner, fragment in local.items()
-        }
-        for mesh in self.target_meshes
-    ]
+        max_logging.log(f"Threaded DiLoCo: an outer step merges without learner {learner}, which went offline.")
+        continue
+      except jax.errors.JaxRuntimeError as e:
+        if not self._lost_with_host(learner, e):
+          raise
+        continue
+      for fragments, copy in zip(pulled, copies):
+        fragments[learner] = copy
+    if len(pulled[0]) < len(decision.participating_envelopes):
+      decision = _merging_only(decision, list(pulled[0]))
+    return decision, pulled
 
   def _onto(
       self, learner: int, fragment: fragment_transfer.TransferFragment, mesh: Mesh
@@ -1028,9 +1117,31 @@ class OuterSyncer:
         with self._lock:
           decision, pulled = self._ready[fragment_idx].popleft()
         self.channel.raise_if_aborted()  # Skip the queued outer steps once the run has stopped.
+        if self._drops_lost_fragments:
+          decision, pulled = self._without_lost_fragments(decision, pulled)
         self._outer_step(decision, pulled)
     except BaseException as e:  # pylint: disable=broad-exception-caught
       self._fail(e)
+
+  def _without_lost_fragments(
+      self, decision: policy_lib.QuorumDecision, pulled: list[dict[int, fragment_transfer.TransferFragment]]
+  ) -> tuple[policy_lib.QuorumDecision, list[dict[int, fragment_transfer.TransferFragment]]]:
+    """`decision` and `pulled` without the participants whose fragment failed to arrive because their host went down.
+
+    Pulls are asynchronous, so a lost host shows when its fragments are waited for: here, off the decision thread.
+    """
+    lost = []
+    for learner in decision.participating_envelopes:
+      try:
+        jax.block_until_ready([fragments[learner] for fragments in pulled])
+      except jax.errors.JaxRuntimeError as e:
+        if not self._lost_with_host(learner, e):
+          raise
+        lost.append(learner)
+    if not lost:
+      return decision, pulled
+    kept = [learner for learner in decision.participating_envelopes if learner not in lost]
+    return _merging_only(decision, kept), [{i: f for i, f in fragments.items() if i in kept} for fragments in pulled]
 
   def _outer_step(
       self, decision: policy_lib.QuorumDecision, pulled: list[dict[int, fragment_transfer.TransferFragment]]
@@ -1143,7 +1254,8 @@ class Learner:
   """Trains one DiLoCo replica on its slice; its policy decides when it sends, applies syncer updates and stops.
 
   Under `minimum_ready` it recovers from a peer, while the other learners keep going, after a slice-down of its own
-  devices (with `elastic_enabled`) or once its mailbox can no longer bring it up to date (see the module docstring).
+  devices (with `elastic_enabled`), once its mailbox can no longer bring it up to date, or once the syncer took it
+  offline (see the module docstring).
   """
 
   def __init__(
@@ -1158,12 +1270,11 @@ class Learner:
       init_lock: threading.Lock,
       layout_check: TransferLayoutCheck,
       syncer: OuterSyncer,
-      primary: PrimaryLearner,
+      run_outputs: RunOutputs,
       coordinator: PeerRecoveryCoordinator | None,
       restore: RestorePoint | None,
   ):
     self.learner_idx = learner_idx
-    self.run_config = config
     self.config = make_learner_config(config, learner_idx)
     self.link = link  # The learner's meshes, and how its fragments reach the syncer.
     self.mesh = link.mesh
@@ -1177,31 +1288,23 @@ class Learner:
     # threaded DiLoCo rejects) it would overcount the early steps.
     self.tokens_per_step = self.config.global_batch_size_to_train_on * self.config.max_target_length
     self.timeout_seconds = wait_timeout(config)
-    self._recorder = recorder
+    self.goodput_recorder = recorder  # The job's; recorded with by the learner that holds the run's outputs.
     self.train_step = train_step
     self.eval_step = eval_step
     self.init_lock = init_lock
     self.layout_check = layout_check
     self.syncer = syncer  # Takes this learner out of quorums and back; bounds the timestamp it rejoins with.
-    self.primary = primary
-    self.writes_run_outputs = learner_idx == 0  # The role its logger and profiler were built for.
+    self.run_outputs = run_outputs
     self.coordinator = coordinator  # None under a lockstep policy, whose learners cannot rejoin.
     self.elastic = learner_elastic_manager(config, learner_idx, link.mesh)  # None: a slice-down stops the run.
     self._state_shardings = None  # Of its train state, once set up; a peer's state is copied onto them.
-    # With checkpointing, its coordinated checkpointer while it runs, and the newest snapshot step it saved (in any
-    # incarnation: a learner that recovers from a peer behind it crosses some of its saved steps again).
+    # With checkpointing, the run's checkpoint directory, its coordinated checkpointer while it runs, and the newest
+    # snapshot step it saved (in any incarnation: a learner that recovers from a peer behind it crosses some of its
+    # saved steps again).
+    self.checkpoint_dir = config.checkpoint_dir if config.enable_checkpointing else None
     self.checkpointer: coordinated_checkpointing.LearnerCheckpointer | None = None
     self.saved_through = UNINITIALIZED_STEP if restore is None else restore.step
     self.restore = restore  # None: a new run.
-
-  @property
-  def is_primary(self) -> bool:
-    return self.primary.is_primary(self.learner_idx)
-
-  @property
-  def recorder(self) -> Any:
-    """The goodput recorder while this learner is the primary one (goodput is recorded once per job), else None."""
-    return self._recorder if self.is_primary else None
 
   @contextlib.contextmanager
   def on_mesh(self, rules=None):
@@ -1238,23 +1341,31 @@ class Learner:
     that still merges one does without it, see `OuterSyncer._pull`); its mailbox keeps its watermark.
     """
     max_logging.log(f"Threaded DiLoCo: learner {self.learner_idx} goes offline to recover from {type(cause).__name__}.")
-    self.syncer.policy.mark_learner_offline(self.learner_idx)
+    self.syncer.take_offline(self.learner_idx)
     self.channel.reset_participant(self.learner_idx)
-    self.primary.set_healthy(self.learner_idx, False)
+    self.run_outputs.set_healthy(self.learner_idx, False)  # It releases the role once its loop has stopped.
     if self.syncer.snapshots is not None:
       self.syncer.snapshots.learner_failed(self.learner_idx)
 
   def _rejoin(self) -> None:
     self.syncer.policy.mark_learner_online(self.learner_idx)
-    self.primary.set_healthy(self.learner_idx, True)
+    self.run_outputs.set_healthy(self.learner_idx, True)
     if self.syncer.snapshots is not None:
       self.syncer.snapshots.learner_rejoined(self.learner_idx, self.syncer.policy.membership_epochs[self.learner_idx])
 
   def _raise_if_stopped(self) -> None:
-    """Raises `MailboxAborted` once the run is aborted, `_RunComplete` once the syncer decided its last outer step."""
+    """Ends a recovery: raises once the run is aborted, is complete, or has no learner left to recover from.
+
+    Raises:
+      MailboxAborted: The run was aborted.
+      _RunComplete: The syncer decided its last outer step.
+      RecoveryTimeoutError: Every learner is offline, so none can serve a peer recovery.
+    """
     self.channel.raise_if_aborted()
     if self.syncer.policy.is_complete(self.syncer.latest_syncer_ts()):
       raise _RunComplete()
+    if len(self.syncer.policy.offline_learners) == self.policy_config.num_learners:
+      raise RecoveryTimeoutError(f"Learner {self.learner_idx} cannot recover: every learner is down.")
 
   def run(self) -> None:
     """Initializes the learner, then trains until the syncer completes its budget, recovering where it may.
@@ -1264,10 +1375,9 @@ class Learner:
     """
     try:
       try:
-        if self.run_config.enable_checkpointing:
-          config = self.run_config
+        if self.checkpoint_dir is not None:
           self.checkpointer = coordinated_checkpointing.LearnerCheckpointer(
-              config.checkpoint_dir, self.learner_idx, self.config
+              self.checkpoint_dir, self.learner_idx, self.config
           )
         with self.device_scope():  # Entered again whenever the mesh changes.
           self._run()
@@ -1291,6 +1401,7 @@ class Learner:
       try:
         loop = self._recover(loop, failure)
       except _RunComplete:
+        loop.logger.flush_metrics_and_cleanup()  # Closes its TensorBoard writer.
         return
       except BaseException as e:  # pylint: disable=broad-exception-caught
         if not self.admit_recovery(e):  # E.g. its slices went down again while it recovered: it recovers again.
@@ -1306,12 +1417,13 @@ class Learner:
     """
     config = self.config
     restored = self.restore is not None and self.learner_idx not in self.restore.omitted
-    prof = profiler.Profiler(config)  # Validates the profiler options before the expensive setup.
     with self.on_mesh():
       # setup_train_loop is not safe to run concurrently; its Orbax loads (a warm start, LoRA adapters) take the
       # process-wide Orbax lock, as the other threads' coordinated checkpoints do.
       with self.init_lock, coordinated_checkpointing.orbax_process_lock():
-        setup = train_utils.setup_train_loop(config, self.recorder, mesh=self.mesh)
+        # Goodput of the setup is recorded once per job, by learner 0; its data loader's follows the run's outputs.
+        recorder = self.goodput_recorder if self.learner_idx == 0 else None
+        setup = train_utils.setup_train_loop(config, recorder, mesh=self.mesh)
       _, _, state_mesh_shardings, _, _, lr_schedule, data_iterator, data_loader, rampup_manager, eval_iterator, state = (
           setup
       )
@@ -1365,7 +1477,6 @@ class Learner:
         rampup_manager,
         eval_iterator,
         logger,
-        prof,
         start_ts,
         start_step=start_step,
         start_seen=start_seen,
@@ -1407,7 +1518,7 @@ class Learner:
     After a slice-down it waits until all of its slices are back: its mesh, hence its compiled steps and transfer,
     are unchanged (as for an `elastic_retry` on the same slices). It copies the state of the most up-to-date healthy
     peer onto its mesh and rejoins from it: its train step count, and a timestamp above everything the syncer merged
-    from it. It keeps its data iterator, logger and profiler; its snapshot store and prefetch thread are new.
+    from it. It keeps its data iterator and logger; its snapshot store and prefetch thread are new.
 
     Raises:
       _RunComplete: The syncer decided its last outer step meanwhile.
@@ -1443,7 +1554,6 @@ class Learner:
         loop.rampup_manager,
         loop.eval_iterator,
         loop.logger,
-        loop.prof,
         result.timestamp,
         start_step=result.snapshot.step,
         start_seen=result.syncer_seen_learner_step,
@@ -1596,7 +1706,6 @@ class _TrainLoop:
       rampup_manager,
       eval_iterator,
       logger: metric_logger.MetricLogger,
-      prof: profiler.Profiler,
       start_ts: CompositeTimestamp,
       *,
       start_step: int,
@@ -1615,12 +1724,11 @@ class _TrainLoop:
     self.rampup_manager = rampup_manager
     self.eval_iterator = eval_iterator
     self.logger = logger
-    self.prof = prof
     self.start_ts, self.start_step, self.start_seen = start_ts, start_step, start_seen
     self.start_last_sent = start_last_sent
     self.schedule = None  # Without checkpointing.
     if learner.checkpointer is not None:
-      self.schedule = policy_lib.LearnerCheckpointSchedule(learner.run_config.checkpoint_period, start_last_sent)
+      self.schedule = policy_lib.LearnerCheckpointSchedule(learner.config.checkpoint_period, start_last_sent)
     # Holds up to tau syncer updates, already on the learner's devices, until they are applied.
     capacity = max(1, learner.policy_config.overlap_steps)
     self.prefetcher = _UpdatePrefetcher(
@@ -1644,13 +1752,13 @@ class _TrainLoop:
 
     That failure, an admitted slice-down of the learner's own devices or `_PeerRecoveryNeeded`, is returned once the
     learner is quarantined and its helper threads are stopped. Any other failure aborts the channel so that the other
-    threads stop.
+    threads stop. Either way the learner then releases the run's outputs if it holds them.
     """
     learner, failure = self.learner, None
     with self.log_pool, self.prefetch_pool, learner.device_scope():
       prefetch_future = self.prefetch_pool.submit(self._prefetch)
       try:
-        self._train(self.prof, prefetch_future)
+        self._train(prefetch_future)
       except BaseException as e:  # pylint: disable=broad-exception-caught
         learner.withdraw()  # At once: no peer may copy its state from now on.
         if not (isinstance(e, _PeerRecoveryNeeded) or learner.admit_recovery(e)):
@@ -1661,12 +1769,25 @@ class _TrainLoop:
       finally:
         learner.withdraw()
         self.prefetcher.stop()
-        self._log(self.logger.flush_metrics_and_cleanup if failure is None else self._drop_buffered_metrics)
-    if failure is not None:
-      self.log_futures.clear()  # Logging failures follow from it, e.g. metrics on the lost devices.
-      return failure
-    self._check_logging(wait=True)
-    return None
+        if failure is None:
+          self._log(self.logger.flush_metrics_and_cleanup)
+        elif not isinstance(failure, _PeerRecoveryNeeded):  # A learner that needs peer recovery has healthy devices.
+          self._log(self._drop_buffered_metrics)
+    if failure is None:
+      self._check_logging(wait=True)
+      learner.run_outputs.set_healthy(learner.learner_idx, False)  # It writes nothing more.
+    else:
+      self._raise_unexplained_logging_failure()
+    learner.run_outputs.release(learner.learner_idx)
+    return failure
+
+  def _raise_unexplained_logging_failure(self) -> None:
+    """Raises a failure of the logging thread that a slice-down of the learner's own devices does not explain."""
+    errors = [future.exception() for future in self.log_futures]
+    self.log_futures.clear()
+    for error in errors:
+      if error is not None and not self.learner.may_recover(error):
+        raise error
 
   def _prefetch(self) -> None:
     with self.learner.device_scope():  # The prefetch thread does not inherit the learner thread's.
@@ -1680,7 +1801,7 @@ class _TrainLoop:
   def _params(self):
     return nnx.state(self.state.model, nnx.Param)
 
-  def _train(self, prof: profiler.Profiler, prefetch_future: concurrent.futures.Future) -> None:
+  def _train(self, prefetch_future: concurrent.futures.Future) -> None:
     """Train steps, each followed by its send and the syncer updates due after it, as the learner policy schedules.
 
     The policy decides whether another step may run and when training ends: once the syncer has completed its budget,
@@ -1689,10 +1810,11 @@ class _TrainLoop:
     learner starts from its donor's count. The policy's clock entry of the learner, from which its sends are scheduled,
     restarts from the syncer's record instead (`policy.rejoin_from_peer`).
 
-    `prof` is replaced if the learner takes over (or hands back) the run's single-writer outputs (`_follow_primary`).
+    While the learner holds the run's outputs (`RunOutputs`), it drives the run's profiler, records goodput and writes
+    its run-level metrics, by run step.
     """
     config, learner = self.config, self.learner
-    self.prof = prof
+    profiler_ = learner.run_outputs.profiler
     # Coordination state of this thread: the learner's timestamp, the latest of its steps the syncer merged, how many
     # fragments it sent and how many steps its state holds.
     # Its sends so far (a push learner's k-th send carries the fragment of outer step k): those before its checkpoint.
@@ -1705,18 +1827,19 @@ class _TrainLoop:
       result = self._receive(prefetch_future)
     while result.may_start_next_step:
       learner.channel.raise_if_aborted()
-      if prefetch_future.done():  # It handed over a failure the learner may recover from (`_UpdatePrefetcher.run`).
-        raise prefetch_future.exception() or RuntimeError("The prefetch thread ended early.")
-      self._follow_primary()
-      self.prof.maybe_activate_profiler(step, self.state)
+      self._raise_helper_failure(prefetch_future)
+      run_step = self._claim_run_outputs()  # None unless it holds the run's outputs.
+      recorder = None if run_step is None else learner.goodput_recorder
+      if run_step is not None:
+        profiler_.maybe_activate_profiler(run_step, self.state)
       with jax.profiler.StepTraceAnnotation(f"train_learner_{learner.learner_idx}", step_num=step):
         batch = self.data_loader.load_next_batch(rampup_manager=self.rampup_manager)
-        with maybe_record_goodput(learner.recorder, GoodputEvent.STEP, step), learner.on_mesh():
+        with maybe_record_goodput(recorder, GoodputEvent.STEP, run_step), learner.on_mesh():
           self.state, metrics = self.p_train_step(self.state, batch)
       self.ts = policy_lib.after_learner_step(self.ts, learner.learner_idx, learner.tokens_per_step)
       # Every step, as in train_loop: the logger applies `log_period` itself and checks every loss for NaN/Inf. Logged
       # before the receive, which may wait long, e.g. after the last lockstep step for the syncer's budget.
-      self._log(self._write_metrics, metrics, step, True)
+      self._log(self._write_metrics, metrics, step, True, run_step)
       self._check_logging()
 
       self.steps_run = step + 1
@@ -1729,27 +1852,28 @@ class _TrainLoop:
       if config.eval_interval > 0 and step >= config.eval_start_step:
         if (step - config.eval_start_step) % config.eval_interval == 0:
           self._eval()
-      self.prof.maybe_deactivate_profiler(step, self.state)
+      if run_step is not None:
+        profiler_.maybe_deactivate_profiler(run_step, self.state)
       step += 1
 
-  def _follow_primary(self) -> None:
-    """Takes over the run's single-writer outputs once the learner became the primary one, or hands them back."""
+  def _claim_run_outputs(self) -> int | None:
+    """Hands the run's outputs over at this step boundary (`RunOutputs`); the run step of the next step if it holds them.
+
+    Its data loader records the goodput of data loading while it holds them.
+    """
     learner = self.learner
-    primary = learner.is_primary
-    if primary == learner.writes_run_outputs:
-      return
-    learner.writes_run_outputs = primary
-    max_logging.log(
-        f"Threaded DiLoCo: learner {learner.learner_idx} {'takes over' if primary else 'hands back'} the run's outputs."
-    )
-    config = self.config.replace(**run_output_fields(learner.run_config, primary))
-    if self.prof.xplane_trace_active:  # The process-wide trace is the primary learner's.
-      self.prof.deactivate()
-    self.prof = profiler.Profiler(config)
-    self._log(self.logger.flush_metrics_and_cleanup)
-    logger = metric_logger.MetricLogger(config=config, learning_rate_schedule=self.logger.learning_rate_schedule)
-    logger.metadata.update(self.logger.metadata)  # Per-device FLOPs and tokens, which its setup computed.
-    self.logger = logger
+    if learner.run_outputs.must_release(learner.learner_idx):
+      self._check_logging(wait=True)  # Its writes of earlier run steps come before the next holder's.
+      learner.run_outputs.release(learner.learner_idx)
+    run_step = learner.run_outputs.claim(learner.learner_idx)
+    self.data_loader.goodput_recorder = None if run_step is None else learner.goodput_recorder
+    return run_step
+
+  def _raise_helper_failure(self, prefetch_future: concurrent.futures.Future) -> None:
+    """Raises a failure of the prefetch thread (e.g. a slice-down of the learner's devices) or of the logging thread."""
+    if prefetch_future.done():
+      raise prefetch_future.exception() or RuntimeError("The prefetch thread ended early.")
+    self._check_logging()
 
   def _serve(self) -> None:
     """Offers the learner's state, which its timestamp describes, to recovering peers (`PeerRecoveryCoordinator`)."""
@@ -1771,7 +1895,11 @@ class _TrainLoop:
       payload = MaterializedMessage(f, fragment)
     else:
       payload = self.snapshots.stage(self.ts.vector_ts.learner_step(learner.learner_idx), self._params())
-    learner.channel.to_syncer[learner.learner_idx].put(policy_lib.learner_envelope(learner.learner_idx, self.ts, payload))
+    envelope = policy_lib.learner_envelope(learner.learner_idx, self.ts, payload)
+    if not learner.channel.to_syncer[learner.learner_idx].put(envelope):
+      raise RuntimeError(
+          f"Learner {learner.learner_idx}'s send for its step {envelope.order_key} is below its mailbox's watermark."
+      )
     self.num_sent += 1
     if self.schedule is not None:  # Reads the envelope's order key only.
       self.schedule.record_send(policy_lib.learner_envelope(learner.learner_idx, self.ts))
@@ -1782,11 +1910,13 @@ class _TrainLoop:
     Blocks while a due update has not arrived, while the learner is at its overlap bound, and after its last lockstep
     step until the syncer completes its budget.
 
-    Once its updates are applied it serves recovering peers, also every `_SERVE_SECONDS` while it waits.
+    Once its updates are applied it serves recovering peers, also every `_SERVE_SECONDS` while it waits, when it also
+    checks its helper threads, so that it notices a slice-down of its own devices.
 
     Raises:
       TimeoutError: No syncer update arrived within the transport timeout while waiting.
-      _PeerRecoveryNeeded: The mailbox can no longer bring the learner up to date (it was cleared).
+      _PeerRecoveryNeeded: The mailbox can no longer bring the learner up to date (it was cleared), or the syncer took
+        the learner offline (it could not read the learner's fragment).
     """
     learner = self.learner
     clock, timeout = learner.channel.clock_fn, learner.timeout_seconds
@@ -1798,6 +1928,8 @@ class _TrainLoop:
         if learner.coordinator is None:
           raise RuntimeError(f"Learner {learner.learner_idx} needs peer recovery, which a lockstep policy cannot do.")
         raise _PeerRecoveryNeeded(f"Learner {learner.learner_idx} needs peer recovery.")
+      if learner.coordinator is not None and learner.learner_idx in learner.syncer.policy.offline_learners:
+        raise _PeerRecoveryNeeded(f"The syncer took learner {learner.learner_idx} offline.")
       self._apply_all(result, prefetch_future)
       self.ts, self.seen = result.updated_ts, result.syncer_seen_learner_step
       if result.training_complete:
@@ -1809,6 +1941,7 @@ class _TrainLoop:
         idle_since = clock()
       elif timeout is not None and clock() - idle_since >= timeout:
         raise TimeoutError(f"Learner {learner.learner_idx} got no syncer update within {timeout} s.")
+      self._raise_helper_failure(prefetch_future)
       wait = _SERVE_SECONDS if timeout is None else max(0.0, min(_SERVE_SECONDS, idle_since + timeout - clock()))
       result = learner.policy.wait_for_overlap_bound(self.ts, self.seen, timeout=wait)
 
@@ -1854,8 +1987,8 @@ class _TrainLoop:
   def _reset_step_timer(self, is_training: bool, last_step: int = -1) -> None:
     self._last_completion[is_training] = (datetime.datetime.now(), last_step)
 
-  def _write_metrics(self, metrics, step: int, is_training: bool) -> None:
-    """Writes one step's metrics, timing the step by when its results are ready.
+  def _write_metrics(self, metrics, step: int, is_training: bool, run_step: int | None = None) -> None:
+    """Writes one step's metrics, timing the step by when its results are ready; also as run step `run_step`, if any.
 
     Steps are dispatched asynchronously and metrics are synced on this thread rather than in the train loop, so the
     time between dispatches says nothing about step time; the time between completions does.
@@ -1868,6 +2001,8 @@ class _TrainLoop:
     # The logger evaluates the LR schedule eagerly; keep that op on this learner's own devices.
     with jax.default_device(self.learner.mesh.devices.flat[0]), jax.set_mesh(self.learner.mesh):
       self.logger.buffer_and_write_metrics(metrics, step, step_time_delta=step_time, is_training=is_training)
+    if run_step is not None:  # With the step time and learning rate the logger added.
+      self.learner.run_outputs.write(metrics, run_step)
 
   def _eval(self) -> None:
     """Evaluates this learner's current (inner) parameters on its share of the eval data."""
@@ -1915,7 +2050,7 @@ def run_threaded_diloco(config, recorder: Any, train_step: Callable[..., Any], e
   layout_check = TransferLayoutCheck()
   syncer = OuterSyncer(config, links, placement, channel, layout_check, restore)
   init_lock = threading.Lock()
-  primary = PrimaryLearner(len(links))
+  run_outputs = RunOutputs(config, len(links))
   # A learner under a lockstep policy cannot rejoin (it would break the send schedule every learner follows).
   coordinator = (
       None if syncer.lockstep else PeerRecoveryCoordinator(len(links), use_pathways=config.enable_single_controller)
@@ -1933,7 +2068,7 @@ def run_threaded_diloco(config, recorder: Any, train_step: Callable[..., Any], e
           init_lock,
           layout_check,
           syncer,
-          primary,
+          run_outputs,
           coordinator,
           restore,
       )
@@ -1977,6 +2112,7 @@ def run_threaded_diloco(config, recorder: Any, train_step: Callable[..., Any], e
     train_utils.maybe_cleanup_dcn_throttling(config)
 
   if not errors:
+    run_outputs.close()
     record_goodput(recorder, RECORD_JOB_END_TIME)
     max_logging.log("Threaded DiLoCo: finished.")
     return
@@ -1989,6 +2125,7 @@ def run_threaded_diloco(config, recorder: Any, train_step: Callable[..., Any], e
       max_logging.log(f"Threaded DiLoCo: {name} also failed:\n{details}")
   if isinstance(root, exceptions.StopTraining):
     max_logging.log(f"Training stopped: {root}")
+    run_outputs.close()
     record_goodput(recorder, RECORD_JOB_END_TIME)
     return
   raise root
