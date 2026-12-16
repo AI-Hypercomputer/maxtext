@@ -222,3 +222,25 @@ def get_registered_conformance_specs() -> tuple[ConformanceSpec, ...]:
       raise ValueError(f"Duplicate ConformanceSpec model_name: {name!r}.")
     by_name[name] = resolved
   return tuple(by_name.values())
+
+
+def apply_infra_scan_remat(
+    model: nnx.Module,
+    *,
+    scan_layers: bool,
+    param_scan_axis: int = 0,
+    remat_policy: str = "none",
+) -> nnx.Module:
+  """Applies `m3.infra.{scan,remat}` transforms from test helpers outside `src/maxtext/m3/models/`."""
+  from maxtext.m3.infra import remat as m3_remat  # pylint: disable=import-outside-toplevel
+  from maxtext.m3.infra import scan as m3_scan  # pylint: disable=import-outside-toplevel
+
+  if not isinstance(scan_layers, bool):
+    raise TypeError(f"scan_layers must be bool, got {type(scan_layers).__name__}.")
+  if remat_policy not in ("none", "full"):
+    raise ValueError(f"Unsupported remat_policy {remat_policy!r}; expected 'none' or 'full'.")
+  if scan_layers:
+    model = m3_scan.apply_scan(model, param_scan_axis=param_scan_axis)
+  if remat_policy == "full":
+    model = m3_remat.apply_remat(model, m3_remat.Remat(policy=jax.checkpoint_policies.nothing_saveable))
+  return model
