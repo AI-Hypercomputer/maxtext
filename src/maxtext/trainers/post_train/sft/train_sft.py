@@ -327,6 +327,12 @@ def _create_trainer(model, optimizer, tunix_config, mt_config):
 
 def validate_config(config):
   """Validates the configuration parameters for SFT training."""
+  # isinstance(..., bool) avoids false positives on mock.Mock() / SimpleNamespace fixtures in unit tests.
+  use_dp_sft = getattr(config, "use_dp_sft", False)
+  if isinstance(use_dp_sft, bool) and use_dp_sft:
+    raise NotImplementedError(
+        "use_dp_sft=True is not yet wired into train_sft.py; refusing to fall back to non-private SFT training."
+    )
   if config.optimizer_memory_host_offload:
     raise ValueError(
         "optimizer_memory_host_offload=True is not supported on the post-training "
