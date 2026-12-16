@@ -166,6 +166,30 @@ runs in one client session, not through `launch.py`), 10 warm-up and 20 timed st
 
 deepseek3-tiny took about 0.3 s a step until it settled by its 14th step. No MaxText SPMD step time was measured.
 
+**2 x tpu7x-2x2x4** (64 devices, 2026-12-02; one run per variant with identical 31-flag TPU7x SparseCore and
+layer-scheduler XLA flags on Pathways `20261117-jax_0.12.0.1`, 10 warm-up and 20 timed steps, no stage straddling a
+slice): `deepseek3-671b` cut to 20 layers (`--first_num_dense_layers=1`), PP=2 x FSDP=4 x EP=8, 8 microbatches,
+`--per_device_batch_size=8`, sequence 4096 (1,048,576 tokens/step), `--remat`,
+`--moe_dispatch=ring_of_experts --ragged_buffer_factor=2`, `--learning_rate=1e-5`, `weight_dtype=bfloat16` (per-stage
+unsharded `bfloat16` gather footprint: 29.3 / 31.3 GiB baseline; 30.3 / 32.3 GiB with sharded MLA LoRA — both above the
+24 GiB deferred-grad cap; with the params, AdamW mu / nu and gradients beside them, 54.8 / 59.3 GiB, inside the
+64 GiB static pre-gather budget, which pre-gathers the same stages as the 56 GiB weight-only budget these runs had):
+
+| Variant | Compile time | Median step time | TFLOP/s/device | Tokens/s/device | Loss, step 1 to 30 |
+|---|---|---|---|---|---|
+| Baseline (24 GiB pre-gather cap, replicated MLA LoRA) | 670.9 s | 18,470.5 ms | 76.2 | 887 | 12.267739 to 8.002320 |
+| Decoupled weight pre-gather + sharded MLA LoRA | 451.4 s | 12,892.2 ms | 109.1 | 1,271 | 12.267727 to 7.929767 |
+
+Decoupling weight-only pre-gathering (`pre_m0`, `pre_m1`, with per-microbatch 3D MoE gradient reduce-scatter) and
+sharding MLA `q_lora` / `kv_lora` over `("fsdp", "expert")` (1,040 MiB to 32.5 MiB/stage for params) cuts median step
+time by 30.2% (1.43x speedup) and compilation time by 32.7%. The two variants compute the same gradients in `float32`:
+on a TPU7x VM, 2-layer `deepseek3-tiny` (`ragged_a2a`, 2 microbatches) matches baseline step-1 gradients within 1.24e-4
+rel. L2 at FSDP=2 x EP=2 and 5.10e-8 at FSDP=4 x EP=2 (norm ratios 1.000), and on CPU at FSDP=4 (`EP=1`, 4 microbatches,
+`bfloat16` activations) four-step losses match to six digits with both `float32` and `bfloat16` weights. On TPU7x with
+`bfloat16` weights and activations (FSDP=2 x EP=2), the same two programs' step-1 gradients already differ by 0.9 to
+11.1% per tensor (norm ratios 0.995 to 1.001), so the monotone 0.91% step-30 loss gap (one run per variant) is
+attributed to `bfloat16` rounding and was not isolated further.
+
 **Schedules** (2026-11-26): llama3.1-8b cut to 8 layers, sequence 1024, `--learning_rate=1e-5`, 8 microbatches,
 `--per_device_batch_size=8`; median step time (TFLOP/s/device). On the TPU7x VM PP=4 x FSDP=2 with 3 warm-up and 20
 timed steps, on 2 x tpu7x-4x4x4 as above:
@@ -258,7 +282,12 @@ the ones the PR adds or changes), which its scheduled run, and a bare `pytest`, 
 - **Pathways:** `ifrt_ir_program_memory_stats` is unimplemented through the proxy, so `train_compile` logs each
   fragment's memory instead of the program's; a worker's out-of-memory reaches the client as a lost connection; traces
   need a `gs://` directory and about 1 s after the trace starts (`--profile_delay_s`).
-- **MoE:** expert gradients under FSDP are reduce-scattered once a step by patching the private
+- **MoE:** on 95 GiB TPU v7x/v5p, a stage pre-gathers its weights while the gathered weights, with its params, AdamW
+  mu / nu and gradients beside them, take at most 64 GiB a device (54.8 / 59.3 GiB for the run above in `bfloat16`;
+  79.3 / 86.3 GiB in the default `float32`, which then does not pre-gather), while deferred unsharded 3D expert gradient accumulation stays capped at 24 GiB/stage
+  (larger stages reduce-scatter 3D expert gradients per microbatch). Because XLA:CPU does not implement
+  `ragged-all-to-all`, CPU unit tests cover `EP > 1` sharding specs only. When deferred, expert gradients under FSDP
+  are reduce-scattered once a step by patching the private
   `jax._src.shard_map._unmentioned2` (`models_test.py` fails if jax renames it); a large MoE needs
   `--ragged_buffer_factor=2`, or its routed-token buffers are sized for the worst case.
 - `launch.py`'s commands have not run on a cluster; shardy-mpmd is not in MaxText's requirements.
