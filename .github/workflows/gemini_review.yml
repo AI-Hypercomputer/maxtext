@@ -97,12 +97,8 @@ jobs:
       - name: 'Prepare prompt context'
         shell: 'bash'
         run: |-
-          mkdir -p .gemini
-          jq -n \
-            --arg repo "${REPOSITORY}" \
-            --arg pr "${PULL_REQUEST_NUMBER}" \
-            --arg context "${ADDITIONAL_CONTEXT}" \
-            '{repository: $repo, pull_request_number: $pr, additional_context: $context}' > .gemini/context.json
+          mkdir -p .gemini "${HOME}/.gemini/policies"
+          python3 .github/scripts/gemini_review_state.py context
           cat <<'EOF' > .geminiignore
           .geminiignore
           !.gemini/context.json
@@ -115,6 +111,23 @@ jobs:
           !.agents/review/
           .agents/review/*
           !.agents/review/*.md
+          EOF
+          cat <<'EOF' > "${HOME}/.gemini/policies/enforce-ignore.toml"
+          # Enforce .gitignore and .geminiignore on workspace tools even under --yolo.
+          # User-tier priority 500 (= 4.500) strictly beats settings.tools.core (4.250).
+          [[rule]]
+          toolName = "grep_search"
+          argsPattern = '[{\x00,]"no_ignore":true[}\x00,]'
+          decision = "deny"
+          priority = 500
+          denyMessage = "Bypassing .gitignore/.geminiignore with no_ignore=true is not permitted."
+
+          [[rule]]
+          toolName = ["glob", "list_directory"]
+          argsPattern = '[{\x00,]"respect_(?:git|gemini)_ignore":false[}\x00,]'
+          decision = "deny"
+          priority = 500
+          denyMessage = "Disabling .gitignore/.geminiignore filtering is not permitted."
           EOF
         env:
           REPOSITORY: '${{ github.repository }}'

@@ -18,7 +18,10 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import tempfile
+import textwrap
+import tomllib
 import unittest
 from unittest import mock
 
@@ -132,6 +135,56 @@ class WriteJsonTest(unittest.TestCase):
         text = f.read()
     self.assertNotIn("`", text)
     self.assertEqual(json.loads(text), data)
+
+  def test_bounds_serialized_line_length_for_escaped_strings(self):
+    data = [
+        {
+            "thread_id": "PRRT_kwDOExample123",
+            "comments": [
+                {
+                    "body": "`" * 600,
+                    "emoji": "\U0001f600" * 400,
+                    "newlines": "\n" * 1200,
+                    "ascii": "a" * 2500,
+                }
+            ],
+            "tags": ["`" * 500, "short"],
+        }
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+      path = os.path.join(tmp, "out.json")
+      state.write_json(path, data)
+      with open(path, encoding="utf-8") as f:
+        text = f.read()
+    self.assertNotIn("`", text)
+    lines = text.splitlines()
+    self.assertTrue(all(len(line) <= state.MAX_JSON_LINE_CHARS for line in lines))
+    self.assertTrue(all(len(line) < 2000 for line in lines))
+    parsed = json.loads(text)
+    self.assertEqual(parsed[0]["thread_id"], "PRRT_kwDOExample123")
+    self.assertEqual(parsed[0]["tags"][1], "short")
+    for field in ("body", "emoji", "newlines", "ascii"):
+      self.assertTrue(parsed[0]["comments"][0][field].endswith("..."))
+
+  def test_context_subcommand_escapes_and_bounds_additional_context(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      env = {
+          "REPOSITORY": "AI-Hypercomputer/maxtext",
+          "PULL_REQUEST_NUMBER": "42",
+          "ADDITIONAL_CONTEXT": "```\n" + ("\U0001f600`" * 400) + "\n```",
+      }
+      with mock.patch.dict(os.environ, env):
+        state.main(["context", f"--output-dir={tmp}"])
+      with open(os.path.join(tmp, "context.json"), encoding="utf-8") as f:
+        text = f.read()
+    self.assertNotIn("`", text)
+    lines = text.splitlines()
+    self.assertTrue(all(len(line) <= state.MAX_JSON_LINE_CHARS for line in lines))
+    self.assertTrue(all(len(line) < 2000 for line in lines))
+    parsed = json.loads(text)
+    self.assertEqual(parsed["repository"], "AI-Hypercomputer/maxtext")
+    self.assertEqual(parsed["pull_request_number"], "42")
+    self.assertTrue(parsed["additional_context"].endswith("..."))
 
 
 class DecideModeTest(unittest.TestCase):
@@ -511,6 +564,67 @@ class PrepareTest(unittest.TestCase):
     self.assertEqual(state.parse_max_auto_reviews(" 5 "), 5)
     self.assertEqual(state.DEFAULT_MAX_AUTO_REVIEWS, 5)
 
+  def test_large_delta_line_count_falls_back_to_full(self):
+    # Many short lines stay well below MAX_DELTA_CHARS (200k) but exceed MAX_DELTA_LINES (1,800).
+    long_patch = "\n".join(f"+x{i}" for i in range(state.MAX_DELTA_LINES + 50))
+    self.assertLess(len(long_patch), state.MAX_DELTA_CHARS)
+    fake = FakeGitHub([_summary(OLD)], {OLD: [], HEAD: [_file("big.py", long_patch)]})
+    result = self._run(fake)
+    self.assertEqual(result["mode"], "full")
+    self.assertIn("too large", result["reason"])
+    self.assertEqual(result["delta"], state.NO_DELTA_TEXT + "\n")
+    self.assertLess(len(result["delta"].splitlines()), 2000)
+
+  def test_prepare_bounds_json_lines_for_escaped_threads_and_errors(self):
+    long_body = "`" * 1500
+    long_resolved = "\U0001f600" * state.MAX_RESOLVED_FINDING_CHARS
+    fake = FakeGitHub(
+        [_summary(OLD)],
+        {OLD: [_file("a.py", "+y")], HEAD: [_file("a.py", "+z")]},
+        threads=[
+            _thread("T", ["maxtext-bot"], bodies=[long_body]),
+            _thread("R", ["maxtext-bot"], resolved=True, bodies=[long_resolved]),
+        ],
+    )
+    with tempfile.TemporaryDirectory() as tmp, mock.patch.object(state, "gh_api", fake):
+      with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": os.path.join(tmp, "out")}):
+        state.main(
+            [
+                "prepare",
+                "--repository=o/r",
+                "--pull-number=7",
+                f"--bot-login={BOT}",
+                f"--output-dir={tmp}",
+                "--mode=auto",
+            ]
+        )
+      for filename in ("review_mode.json", "previous_threads.json", "other_findings.json"):
+        with open(os.path.join(tmp, filename), encoding="utf-8") as f:
+          raw = f.read()
+        self.assertTrue(all(len(line) < 2000 for line in raw.splitlines()), filename)
+        json.loads(raw)
+
+    # Fallback error reason in review_mode.json must also stay under 2,000 chars per line.
+    def fail_huge(*_args, **_kwargs):
+      raise state.GitHubError("x" * 3000)
+
+    with tempfile.TemporaryDirectory() as tmp, mock.patch.object(state, "gh_api", fail_huge):
+      with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": os.path.join(tmp, "out")}):
+        state.main(
+            [
+                "prepare",
+                "--repository=o/r",
+                "--pull-number=7",
+                f"--bot-login={BOT}",
+                f"--output-dir={tmp}",
+                "--mode=full",
+            ]
+        )
+      with open(os.path.join(tmp, "review_mode.json"), encoding="utf-8") as f:
+        raw = f.read()
+      self.assertTrue(all(len(line) < 2000 for line in raw.splitlines()))
+      self.assertEqual(json.loads(raw)["mode"], "full")
+
 
 class ApplyTest(unittest.TestCase):
   """Runs `apply` against a fake GitHub API."""
@@ -841,6 +955,51 @@ class GhApiTest(unittest.TestCase):
     with self.assertRaises(state.GitHubError):
       self._run(stdout=json.dumps({"errors": [{"message": "bad"}]}), path="graphql")
     self.assertIsNone(self._run(stdout="", path="repos/o/r/pulls/7/comments/1/replies")[0])
+
+
+class WorkflowPolicyConfigTest(unittest.TestCase):
+  """Validates the User-tier ignore-enforcement policy embedded in gemini_review.yml."""
+
+  def test_enforce_ignore_policy_toml_blocks_ignore_overrides(self):
+    wf_path = pathlib.Path(__file__).resolve().parents[1] / "workflows" / "gemini_review.yml"
+    wf_text = wf_path.read_text(encoding="utf-8")
+    match = re.search(
+        r"""cat <<'EOF' > "\$\{HOME\}/\.gemini/policies/enforce-ignore\.toml"\n(.*?)\n\s*EOF""",
+        wf_text,
+        re.DOTALL,
+    )
+    self.assertIsNotNone(match, "enforce-ignore.toml heredoc missing from gemini_review.yml")
+    policy = tomllib.loads(textwrap.dedent(match.group(1)))
+    rules = policy.get("rule", [])
+    self.assertEqual(len(rules), 2)
+
+    grep_rule, filter_rule = rules
+    self.assertEqual(grep_rule["toolName"], "grep_search")
+    self.assertEqual(grep_rule["decision"], "deny")
+    self.assertGreater(grep_rule["priority"], 250)
+    self.assertLessEqual(grep_rule["priority"], 999)
+    grep_re = re.compile(grep_rule["argsPattern"])
+    self.assertIsNotNone(grep_re.search('{\x00"no_ignore":true\x00,\x00"pattern":"x"\x00}'))
+    self.assertIsNotNone(grep_re.search('{"no_ignore":true,"pattern":"x"}'))
+    self.assertIsNone(grep_re.search('{\x00"no_ignore":false\x00,\x00"pattern":"x"\x00}'))
+    self.assertIsNone(grep_re.search('{\x00"pattern":"\\"no_ignore\\":true"\x00}'))
+
+    self.assertEqual(filter_rule["toolName"], ["glob", "list_directory"])
+    self.assertEqual(filter_rule["decision"], "deny")
+    self.assertGreater(filter_rule["priority"], 250)
+    self.assertLessEqual(filter_rule["priority"], 999)
+    filter_re = re.compile(filter_rule["argsPattern"])
+    self.assertIsNotNone(filter_re.search('{\x00"pattern":"*"\x00,\x00"respect_git_ignore":false\x00}'))
+    self.assertIsNotNone(filter_re.search('{\x00"pattern":"*"\x00,\x00"respect_gemini_ignore":false\x00}'))
+    self.assertIsNotNone(
+        filter_re.search('{\x00"dir_path":"."\x00,\x00"file_filtering_options":{"respect_git_ignore":false}\x00}')
+    )
+    self.assertIsNotNone(
+        filter_re.search('{\x00"dir_path":"."\x00,\x00"file_filtering_options":{"respect_gemini_ignore":false}\x00}')
+    )
+    self.assertIsNone(
+        filter_re.search('{\x00"dir_path":"."\x00,\x00"file_filtering_options":{"respect_git_ignore":true}\x00}')
+    )
 
 
 if __name__ == "__main__":

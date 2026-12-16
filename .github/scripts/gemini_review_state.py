@@ -16,6 +16,8 @@
 
 Used by `.github/workflows/gemini_review.yml`, with these subcommands:
 
+* `context` writes `.gemini/context.json` (repository, pull request number, and optional additional context) with
+  backticks escaped and serialized JSON line lengths bounded for `@{...}` prompt injection.
 * `prepare` runs before the model. It decides the review mode (`skip`, `full`, or `incremental`), deletes pending
   reviews left behind by cancelled runs, and writes the context the prompt reads: `review_mode.json`,
   `review_delta.md` (what changed since the bot's last review), `previous_threads.json` (the bot's own unresolved
@@ -82,7 +84,11 @@ DEFAULT_MAX_AUTO_REVIEWS = 5
 # so it is also treated as incomplete (and falls back to a full review).
 COMPARE_MAX_FILES = 300
 # Above this size, the delta is too large to be useful in incremental mode, so a full review runs instead.
+# Gemini CLI `@{...}` injection also truncates files at 2,000 lines and 2,000 characters per line; staying strictly
+# below both limits prevents mid-code-fence diff truncation and malformed JSON context files.
 MAX_DELTA_CHARS = 200_000
+MAX_DELTA_LINES = 1_800
+MAX_JSON_LINE_CHARS = 1_800
 MAX_PREVIOUS_THREADS = 30
 # Each thread in the prompt keeps its first comment (the finding) and its most recent replies, up to this many in total.
 MAX_PROMPT_THREAD_COMMENTS = 6
@@ -867,18 +873,73 @@ def write_output(name, value):
   print(f"{name}={value}")
 
 
-def write_json(path, data):
-  """Writes `data` as indented JSON that is safe to embed in a Markdown code fence.
+def _encode_json_string(text):
+  """Returns the JSON-serialized form of `text` with backticks escaped for Markdown fences."""
+  return json.dumps(text).replace("`", "\\u0060")
 
-  The prompt embeds these files in fixed ```json fences, and they contain untrusted text (e.g., PR comment bodies and
-  file names). Backticks are escaped as `\\u0060`, which is equivalent JSON, so that no string can close the fence.
+
+def _truncate_json_string(text, max_serialized_chars):
+  """Truncates `text` so `_encode_json_string(result)` fits within `max_serialized_chars`."""
+  if len(_encode_json_string(text)) <= max_serialized_chars:
+    return text
+  if max_serialized_chars <= 2:
+    return ""
+  suffix = "..."
+  if len(_encode_json_string(suffix)) > max_serialized_chars:
+    suffix = ""
+  lo, hi = 0, len(text)
+  while lo < hi:
+    mid = (lo + hi + 1) // 2
+    if len(_encode_json_string(text[:mid] + suffix)) <= max_serialized_chars:
+      lo = mid
+    else:
+      hi = mid - 1
+  return text[:lo] + suffix
+
+
+def _bound_json_strings(value, max_line_chars, depth=0):
+  """Returns a copy of `value` whose string leaves fit within `max_line_chars` when serialized with `indent=2`."""
+  if isinstance(value, str):
+    return _truncate_json_string(value, max_line_chars)
+  if isinstance(value, dict):
+    result = {}
+    for key, item in value.items():
+      if isinstance(item, str):
+        prefix_len = 2 * (depth + 1) + len(_encode_json_string(str(key))) + 2
+        budget = max(2, max_line_chars - prefix_len - 1)
+        result[key] = _truncate_json_string(item, budget)
+      else:
+        result[key] = _bound_json_strings(item, max_line_chars, depth + 1)
+    return result
+  if isinstance(value, (list, tuple)):
+    result = []
+    for item in value:
+      if isinstance(item, str):
+        prefix_len = 2 * (depth + 1)
+        budget = max(2, max_line_chars - prefix_len - 1)
+        result.append(_truncate_json_string(item, budget))
+      else:
+        result.append(_bound_json_strings(item, max_line_chars, depth + 1))
+    return result
+  return value
+
+
+def write_json(path, data, max_line_chars=MAX_JSON_LINE_CHARS):
+  """Writes `data` as indented JSON that is safe to embed in a Markdown code fence via `@{...}`.
+
+  The prompt embeds these files in fixed ```json fences via Gemini CLI `@{...}` injection, and they contain untrusted
+  text (e.g., PR comment bodies and file names). Backticks are escaped as `\\u0060`, which is equivalent JSON, so that
+  no string can close the fence. When `max_line_chars` is set, string values are truncated on their serialized JSON
+  length so no output line exceeds `max_line_chars` (staying strictly below Gemini CLI 2,000-char line truncation).
 
   Args:
     path: Output file path.
     data: JSON-serializable data.
+    max_line_chars: Maximum characters per serialized JSON line, or None to disable line-length bounding.
   """
+  bounded = _bound_json_strings(data, max_line_chars) if max_line_chars is not None else data
   with open(path, "w", encoding="utf-8") as f:
-    f.write(json.dumps(data, indent=2).replace("`", "\\u0060"))
+    f.write(json.dumps(bounded, indent=2).replace("`", "\\u0060"))
     f.write("\n")
 
 
@@ -970,7 +1031,10 @@ def gather_review_state(args):
         delta_text = render_delta(delta, previous_sha, head_sha)
         changed_files = [{"filename": d["filename"], "kind": d["kind"]} for d in delta]
         delta_lines = count_delta_lines(delta)
-        if len(delta_text) > MAX_DELTA_CHARS:
+        if (
+            len(delta_text) > MAX_DELTA_CHARS
+            or max(len(delta_text.splitlines()), delta_text.count("\n") + 1) > MAX_DELTA_LINES
+        ):
           mode, reason = MODE_FULL, f"the delta since {previous_sha} is too large for an incremental review"
           delta_text = NO_DELTA_TEXT
         else:
@@ -1024,6 +1088,19 @@ def fallback_review_state(requested_mode, error):
       "threads": [],
       "other_findings": [],
   }
+
+
+def write_context(args):
+  """Writes `.gemini/context.json` with backticks escaped and line lengths bounded for `@{...}`."""
+  os.makedirs(args.output_dir, exist_ok=True)
+  write_json(
+      os.path.join(args.output_dir, "context.json"),
+      {
+          "repository": args.repository or "",
+          "pull_request_number": str(args.pull_number or ""),
+          "additional_context": args.additional_context or "",
+      },
+  )
 
 
 def prepare(args):
@@ -1241,7 +1318,16 @@ def main(argv=None):
   subparsers.choices["before-retry"].add_argument("--head-sha", required=True)
   subparsers.choices["before-retry"].add_argument("--since", type=int, required=True, help="Run start (epoch seconds).")
   subparsers.choices["telemetry"].add_argument("--output", required=True, help="Path of the telemetry JSON file.")
+  context_sub = subparsers.add_parser("context")
+  context_sub.add_argument("--repository", default=os.environ.get("REPOSITORY", ""))
+  context_sub.add_argument("--pull-number", default=os.environ.get("PULL_REQUEST_NUMBER", ""))
+  context_sub.add_argument("--additional-context", default=os.environ.get("ADDITIONAL_CONTEXT", ""))
+  context_sub.add_argument("--output-dir", default=".gemini")
   args = parser.parse_args(argv)
+
+  if args.command == "context":
+    write_context(args)
+    return 0
 
   if not args.repository or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.repository):
     parser.error(f"invalid --repository: {args.repository!r}")
