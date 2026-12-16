@@ -395,11 +395,19 @@ class _AbortState:
     self._aborted = False
     self._cause: BaseException | None = None
 
-  def record(self, cause: BaseException | None) -> None:
+  def record(self, cause: BaseException | None) -> bool:
+    """Records `cause` if nothing was recorded yet; returns whether it was."""
     with self._lock:
-      if not self._aborted:
-        self._aborted = True
-        self._cause = cause
+      if self._aborted:
+        return False
+      self._aborted = True
+      self._cause = cause
+      return True
+
+  @property
+  def cause(self) -> BaseException | None:
+    with self._lock:
+      return self._cause
 
   def raise_if_aborted(self) -> None:
     with self._lock:
@@ -487,7 +495,7 @@ class MailboxChannel(Protocol[ToSyncerT, ToLearnerT]):
   def reset_participant(self, learner_id: int) -> None:
     ...
 
-  def abort(self, cause: BaseException | None) -> None:
+  def abort(self, cause: BaseException | None) -> bool:
     ...
 
   def raise_if_aborted(self) -> None:
@@ -546,9 +554,13 @@ class SingleThreadChannel(Generic[ToSyncerT, ToLearnerT]):
     _check_learner_id(learner_id, self.num_learners)
     _reset_participant(self.to_syncer[learner_id], self.to_learner[learner_id], self.notify_syncer)
 
-  def abort(self, cause: BaseException | None) -> None:
-    """Records `cause` if this is the first abort; later waits and `raise_if_aborted` raise `MailboxAborted`."""
-    self._abort.record(cause)
+  def abort(self, cause: BaseException | None) -> bool:
+    """Records `cause` if this is the first abort; later waits and `raise_if_aborted` raise `MailboxAborted`.
+
+    Returns:
+      Whether this call aborted the channel, i.e. was the first.
+    """
+    return self._abort.record(cause)
 
   def raise_if_aborted(self) -> None:
     self._abort.raise_if_aborted()
@@ -647,10 +659,20 @@ class InterThreadChannel(Generic[ToSyncerT, ToLearnerT]):
     _check_learner_id(learner_id, self.num_learners)
     _reset_participant(self.to_syncer[learner_id], self.to_learner[learner_id], self.notify_syncer)
 
-  def abort(self, cause: BaseException | None) -> None:
-    """Records `cause` if this is the first abort and wakes every blocked waiter so it raises `MailboxAborted`."""
-    self._abort.record(cause)
+  def abort(self, cause: BaseException | None) -> bool:
+    """Records `cause` if this is the first abort and wakes every blocked waiter so it raises `MailboxAborted`.
+
+    Returns:
+      Whether this call aborted the channel, i.e. was the first.
+    """
+    first = self._abort.record(cause)
     self.wake_waiters()
+    return first
+
+  @property
+  def abort_cause(self) -> BaseException | None:
+    """The cause recorded by the first `abort`: the root cause of every `MailboxAborted`. None if not aborted."""
+    return self._abort.cause
 
   def raise_if_aborted(self) -> None:
     self._abort.raise_if_aborted()

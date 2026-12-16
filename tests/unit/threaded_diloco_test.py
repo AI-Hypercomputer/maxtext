@@ -41,7 +41,7 @@ from maxtext.configs import pyconfig
 from maxtext.trainers.diloco import threaded_diloco
 from maxtext.trainers.diloco.decoupled import policy as policy_lib
 from maxtext.trainers.diloco.decoupled.deferred_message import MaterializedMessage, SnapshotReleasedError
-from maxtext.trainers.diloco.decoupled.mailbox import Envelope, MailboxAborted, Releasable
+from maxtext.trainers.diloco.decoupled.mailbox import Envelope, InterThreadChannel, MailboxAborted, Releasable
 from maxtext.trainers.diloco.decoupled.streaming_policy import StreamingConfig, StreamingLearnerPolicy
 from maxtext.trainers.diloco.decoupled.streaming_policy import StreamingSyncerPolicy
 from maxtext.trainers.diloco.decoupled.timestamps import INITIAL_STEP
@@ -74,11 +74,11 @@ def _config(**overrides):
   )
 
 
-class ThreadedChannelTest(unittest.TestCase):
+class AbortTest(unittest.TestCase):
 
   def test_abort_wakes_every_waiter_with_the_first_cause(self):
     cfg = StreamingConfig(num_learners=2, num_fragments=2, steps_between_syncs=1, overlap_steps=0, num_inner_steps=4)
-    channel = threaded_diloco.ThreadedChannel(2)
+    channel = InterThreadChannel(2)
     after_step_0 = policy_lib.after_learner_step(policy_lib.initial_learner_timestamp(2, 0, 2), 0, 1.0)
     waits = {
         "syncer": lambda: StreamingSyncerPolicy(cfg, channel).select_next_quorum(policy_lib.initial_syncer_timestamp(2)),
@@ -102,15 +102,15 @@ class ThreadedChannelTest(unittest.TestCase):
       self.assertTrue(thread.is_alive())
     root = ValueError("root")
     with mock.patch.object(threaded_diloco.max_logging, "log") as log:
-      channel.abort(cause=root)
-      channel.abort(cause=RuntimeError("later"))
+      threaded_diloco._abort(channel, root)  # pylint: disable=protected-access
+      threaded_diloco._abort(channel, RuntimeError("later"))  # pylint: disable=protected-access
     for thread in threads:
       thread.join(10)
       self.assertFalse(thread.is_alive())
     self.assertCountEqual(errors, waits)
     for error in errors.values():
       self.assertIs(error.__cause__, root)
-    self.assertIs(channel.cause, root)
+    self.assertIs(channel.abort_cause, root)
     self.assertEqual(log.call_count, 1)  # Only the root cause is logged.
     self.assertIn("ValueError: root", log.call_args.args[0])
 
@@ -131,6 +131,15 @@ class ScheduleAndConfigTest(parameterized.TestCase):
     self.assertEqual([cfg.send_learner_step(n) + 1 for n in range(int(cfg.budget.target))], [2, 4, 6, 8, 10])
     self.assertEqual([policy_lib.fragment_for_syncer_step(n, 3) for n in range(5)], [1, 2, 0, 1, 2])
     self.assertEqual(threaded_diloco.num_updates_applied(cfg), 4)  # The last result would be due after step 11.
+
+  @parameterized.named_parameters(
+      ("finite", 5.0, 5.0),
+      ("infinite", float("inf"), None),
+      ("longer_than_a_thread_wait_can_take", 1e12, None),
+  )
+  def test_wait_timeout(self, seconds, expected):
+    config = _config(threaded_diloco_transport_timeout_seconds=seconds)
+    self.assertEqual(threaded_diloco.wait_timeout(config), expected)
 
   @parameterized.parameters(True, False)
   def test_outer_step_targets(self, replicate):
@@ -224,8 +233,8 @@ class _RecordingMailbox:
 
 
 def _recording_channel(num_learners):
-  """A `ThreadedChannel` whose learner mailboxes record what the syncer delivers."""
-  channel = threaded_diloco.ThreadedChannel(num_learners)
+  """An `InterThreadChannel` whose learner mailboxes record what the syncer delivers."""
+  channel = InterThreadChannel(num_learners)
   channel.to_learner = tuple(_RecordingMailbox(mailbox) for mailbox in channel.to_learner)
   return channel
 
@@ -276,16 +285,6 @@ def _in_thread(fn, channel):
   return thread
 
 
-def _run_syncer(syncer, channel, timeout=60):
-  """Runs the syncer, aborting the channel (so that the test fails instead of hanging) after `timeout` seconds."""
-  watchdog = threading.Timer(timeout, channel.abort, args=(TimeoutError("The syncer did not finish."),))
-  watchdog.start()
-  try:
-    syncer.run()
-  finally:
-    watchdog.cancel()
-
-
 class OuterSyncerTest(parameterized.TestCase):
   """Drives the syncer with hand-made learner envelopes and checks it against the reference outer step."""
 
@@ -300,7 +299,7 @@ class OuterSyncerTest(parameterized.TestCase):
     return {"w": jax.device_put(jnp.full((8,), value, jnp.float32), NamedSharding(self.meshes[learner], P("fsdp")))}
 
   def _syncer(self, **overrides):
-    config = _config(**overrides)
+    config = _config(**{"threaded_diloco_transport_timeout_seconds": 30, **overrides})  # Bounds the syncer's waits.
     channel = _recording_channel(2)
     return config, channel, threaded_diloco.OuterSyncer(config, self.meshes, channel), _Learners(channel, config)
 
@@ -339,13 +338,26 @@ class OuterSyncerTest(parameterized.TestCase):
     )
     learners.handshake([self._fragment(0, 1.0) for _ in range(2)])  # Learner 0 alone seeds every target.
     values = {0: (0.5, 0.7), 1: (0.2, 0.6)}  # outer step -> per-learner fragment value
+    sent = []
     for n, learner_values in values.items():
       for learner, value in enumerate(learner_values):
-        learners.send(learner, n, self._fragment(learner, value))
-    _run_syncer(syncer, channel)
+        sent.append(self._fragment(learner, value))
+        learners.send(learner, n, sent[-1])
+    real_outer_step, inputs = fragment_transfer.nesterov_outer_step, []
+
+    def outer_step(outer, trace, learner_fragments, **kwargs):
+      inputs.append((outer["w"].sharding.mesh, learner_fragments))
+      return real_outer_step(outer, trace, learner_fragments, **kwargs)
+
+    with mock.patch.object(threaded_diloco.fragment_transfer, "nesterov_outer_step", outer_step):
+      syncer.run()
     for (_, target), trace_fragment in syncer._trace.items():  # pylint: disable=protected-access
       self.assertEqual(trace_fragment["w"].sharding, NamedSharding(self.meshes[target], P("fsdp")))
     self._assert_results(config, channel, values)
+    self.assertLen(inputs, 2 * len(syncer.targets))
+    for mesh, learner_fragments in inputs:  # A fragment already on the target's mesh is used without a copy.
+      for learner, fragment in enumerate(learner_fragments):
+        self.assertEqual(any(fragment["w"] is f["w"] for f in sent), self.meshes[learner] == mesh)
     for learner, mailbox in enumerate(channel.to_learner):
       expected_mesh = self.meshes[learner] if replicate else self.meshes[0]
       for envelope in mailbox.puts:
@@ -367,7 +379,7 @@ class OuterSyncerTest(parameterized.TestCase):
         learners.send(learner, n, self._fragment(learner, values[n][learner]))
 
     senders = [_in_thread(functools.partial(send, i), channel) for i in range(2)]
-    _run_syncer(syncer, channel)
+    syncer.run()
     for sender in senders:
       sender.join()
     self._assert_results(config, channel, values)
@@ -396,7 +408,7 @@ class OuterSyncerTest(parameterized.TestCase):
 
     with mock.patch.object(threaded_diloco.fragment_transfer, "nesterov_outer_step", outer_step):
       senders = [_in_thread(functools.partial(send, i), channel) for i in range(2)]
-      _run_syncer(syncer, channel)
+      syncer.run()
     for sender in senders:
       sender.join()
     self.assertTrue(slowed.is_set())
@@ -406,12 +418,12 @@ class OuterSyncerTest(parameterized.TestCase):
     _, channel, syncer, learners = self._syncer(steps=1, num_diloco_fragments=2, diloco_sync_period=2)  # 1 outer step.
     learners.handshake([self._fragment(0, 1.0) for _ in range(2)])
     learners.send(0, 0, self._fragment(0, 0.5))
-    runner = _in_thread(functools.partial(_run_syncer, syncer, channel), channel)
+    runner = _in_thread(syncer.run, channel)
     self.assertFalse(channel.to_learner[0].wait_for_key(-1, timeout=0.5))  # Learner 1 has not sent yet.
     learners.send(1, 0, self._fragment(1, 0.7))
     runner.join(30)
     self.assertFalse(runner.is_alive())
-    self.assertIsNone(channel.cause)
+    self.assertIsNone(channel.abort_cause)
     self.assertEqual([[e.order_key for e in mailbox.puts] for mailbox in channel.to_learner], [[0], [0]])
 
   def test_fragment_off_the_schedule_fails(self):
@@ -420,7 +432,7 @@ class OuterSyncerTest(parameterized.TestCase):
     for learner in range(2):  # Outer step 0 merges fragment 1, not 0.
       learners.send(learner, 0, self._fragment(learner, 0.0), fragment_id=0)
     with self.assertRaisesRegex(ValueError, "carries fragment 0, not fragment 1"):
-      _run_syncer(syncer, channel)
+      syncer.run()
     self.assertEqual([mailbox.puts for mailbox in channel.to_learner], [[], []])
 
   def test_failure_aborts_the_channel(self):
@@ -429,10 +441,73 @@ class OuterSyncerTest(parameterized.TestCase):
     for learner in range(2):
       learners.send(learner, 0, self._fragment(learner, 0.0))
     with self.assertRaisesRegex(KeyError, r"\(1, 0\)"):  # (fragment 1, target 0)
-      _run_syncer(syncer, channel)
-    self.assertIsInstance(channel.cause, KeyError)
+      syncer.run()
+    self.assertIsInstance(channel.abort_cause, KeyError)
     with self.assertRaises(MailboxAborted):
       channel.raise_if_aborted()
+
+  @parameterized.named_parameters(
+      ("no_initial_fragments", False, r"no initial fragments from learner 0 within 0.5 s"),
+      ("a_learner_never_sends", True, r"no fragment for outer step 0 from learners \[1\] within 0.5 s"),
+  )
+  def test_times_out_naming_the_silent_learners(self, handshake, message):
+    _, channel, syncer, learners = self._syncer(
+        steps=2, num_diloco_fragments=2, diloco_sync_period=2, threaded_diloco_transport_timeout_seconds=0.5
+    )
+    if handshake:
+      learners.handshake([self._fragment(0, 1.0) for _ in range(2)])
+      learners.send(0, 0, self._fragment(0, 0.5))
+    start = time.monotonic()
+    with self.assertRaisesRegex(TimeoutError, message):
+      syncer.run()
+    self.assertLess(time.monotonic() - start, 5)
+    self.assertIsInstance(channel.abort_cause, TimeoutError)  # So that every other thread stops too.
+
+  def test_queued_outer_steps_are_skipped_once_the_run_stops(self):
+    """With its only worker busy on outer step 0, outer step 1 waits in the queue; an abort then skips it."""
+    with mock.patch.object(threaded_diloco, "_OUTER_STEP_WORKERS", 1):
+      _, channel, syncer, learners = self._syncer(
+          steps=2, num_diloco_fragments=2, diloco_sync_period=2, num_communication_overlapping_steps=1
+      )
+    learners.handshake([self._fragment(0, 1.0) for _ in range(2)])
+    for n in range(2):  # With tau = 1, learners send for outer step 1 before the result of step 0.
+      for learner in range(2):
+        learners.send(learner, n, self._fragment(learner, 0.5))
+    real_outer_step, running, release, calls = (
+        fragment_transfer.nesterov_outer_step,
+        threading.Event(),
+        threading.Event(),
+        [],
+    )
+
+    def outer_step(*args, **kwargs):
+      calls.append(args)
+      running.set()
+      release.wait(30)
+      return real_outer_step(*args, **kwargs)
+
+    errors = []
+
+    def run():
+      try:
+        syncer.run()
+      except BaseException as e:  # pylint: disable=broad-exception-caught
+        errors.append(e)
+
+    with mock.patch.object(threaded_diloco.fragment_transfer, "nesterov_outer_step", outer_step):
+      runner = threading.Thread(target=run, daemon=True)
+      runner.start()
+      self.assertTrue(running.wait(30))
+      deadline = time.monotonic() + 30
+      while not syncer._ready[0] and time.monotonic() < deadline:  # pylint: disable=protected-access
+        time.sleep(0.01)  # Outer step 1 (fragment 0) is decided, pulled and queued.
+      channel.abort(RuntimeError("stopped elsewhere"))
+      release.set()
+      runner.join(30)
+    self.assertFalse(runner.is_alive())
+    self.assertEqual([type(e) for e in errors], [MailboxAborted])
+    self.assertEqual(len(calls), 2)  # Outer step 0 on both targets; outer step 1 never ran,
+    self.assertEqual([[e.order_key for e in mailbox.puts] for mailbox in channel.to_learner], [[0], [0]])  # nor arrived.
 
 
 class TransferLayoutCheckTest(unittest.TestCase):
@@ -506,7 +581,7 @@ class TrainLoopTest(parameterized.TestCase):
     ("eval", None) per eval and ("apply", step, fragment, fragment_id) per update applied after learner step `step`.
     """
     cfg = policy_config or StreamingConfig(1, 3, steps_between_syncs=steps + 1, overlap_steps=0, num_inner_steps=steps)
-    channel = threaded_diloco.ThreadedChannel(1)
+    channel = InterThreadChannel(1)
     learner = types.SimpleNamespace(
         channel=channel,
         policy_config=cfg,
@@ -590,7 +665,7 @@ class TrainLoopTest(parameterized.TestCase):
     with self.assertRaisesRegex(TimeoutError, "outer step 0 within 0.1 s"):
       loop._prefetch()
     self.assertLess(time.monotonic() - start, 0.6)
-    self.assertIsInstance(loop.learner.channel.cause, TimeoutError)  # So that every other thread stops too.
+    self.assertIsInstance(loop.learner.channel.abort_cause, TimeoutError)  # So that every other thread stops too.
 
   @parameterized.named_parameters(
       ("last_result_applied_after_the_last_step", 0),
@@ -713,6 +788,8 @@ def _train_argv(output_dir, *extra):
 # message and then ends with TimeoutError/MailboxAborted, which fails the test instead of hanging it.
 _FAILURE_TIMEOUT_SECONDS = 60
 _PROMPT_SECONDS = 30  # A healthy abort ends the whole run, setup and compilation included, well within this.
+# Transport timeout of the tests that time out; it must exceed a learner's setup and compilation.
+_SHORT_TIMEOUT_SECONDS = 5.0
 
 
 class EndToEndTest(parameterized.TestCase):
@@ -726,7 +803,7 @@ class EndToEndTest(parameterized.TestCase):
     self.addCleanup(shutil.rmtree, self.output_dir, ignore_errors=True)
     self.wall_seconds = None
 
-  def _train(self, *extra):
+  def _train(self, *extra, timeout=_FAILURE_TIMEOUT_SECONDS):
     """Runs train.py with the test argv plus `extra`, recording the wall time in `self.wall_seconds`."""
     argv = _train_argv(
         self.output_dir,
@@ -734,7 +811,7 @@ class EndToEndTest(parameterized.TestCase):
         "diloco_sync_period=3",
         "num_communication_overlapping_steps=1",
         "steps=6",
-        f"threaded_diloco_transport_timeout_seconds={_FAILURE_TIMEOUT_SECONDS}",
+        f"threaded_diloco_transport_timeout_seconds={timeout}",
         *extra,
     )
     start = time.monotonic()
@@ -802,6 +879,44 @@ class EndToEndTest(parameterized.TestCase):
   def test_stop_training_ends_the_run_gracefully(self):
     with self._patch_train_for_learner(1, exceptions.StopTraining("target reached")):
       self._train()  # Does not raise, as in train_loop.
+    self.assertLess(self.wall_seconds, _PROMPT_SECONDS)
+
+  def test_infinite_timeout_means_no_deadline(self):
+    self._train(timeout="inf")  # Every wait, prefetch included, accepts it.
+
+  @parameterized.named_parameters(("never_sends", "_send"), ("leaves_its_loop_silently", "_train"))
+  def test_silent_learner_ends_the_run_with_a_timeout(self, method):
+    original = getattr(threaded_diloco._TrainLoop, method)  # pylint: disable=protected-access
+
+    def silent(loop, *args):
+      if loop.learner.learner_idx == 0:
+        return original(loop, *args)
+      if method == "_send":
+        loop.num_sent += 1  # As if it had sent.
+      return None
+
+    with mock.patch.object(threaded_diloco._TrainLoop, method, silent):  # pylint: disable=protected-access
+      with self.assertRaisesRegex(TimeoutError, f"within {_SHORT_TIMEOUT_SECONDS} s"):
+        self._train(timeout=_SHORT_TIMEOUT_SECONDS)
+    self.assertLess(self.wall_seconds, _PROMPT_SECONDS)
+
+  def test_learner_stuck_in_setup_times_out_the_syncer(self):
+    """Learner 0 hangs in setup holding the setup lock, so no learner reaches its loop; the syncer reports it."""
+    real_fail, gave_up = threaded_diloco.OuterSyncer._fail, threading.Event()  # pylint: disable=protected-access
+
+    def fail(syncer, error):
+      real_fail(syncer, error)
+      gave_up.set()
+
+    def setup(config, *args, **kwargs):
+      if config.data_replica_index == 0:
+        gave_up.wait(_PROMPT_SECONDS)
+      raise RuntimeError("setup interrupted")
+
+    with mock.patch.object(threaded_diloco.OuterSyncer, "_fail", fail):
+      with mock.patch.object(threaded_diloco.train_utils, "setup_train_loop", setup):
+        with self.assertRaisesRegex(TimeoutError, f"no initial fragments from learner 0 within {_SHORT_TIMEOUT_SECONDS}"):
+          self._train(timeout=_SHORT_TIMEOUT_SECONDS)
     self.assertLess(self.wall_seconds, _PROMPT_SECONDS)
 
 

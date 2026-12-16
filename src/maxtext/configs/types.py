@@ -5091,8 +5091,10 @@ class DilocoParams(BaseModel):
   threaded_diloco_transport_timeout_seconds: PositiveFloat = Field(
       3600.0,
       description=(
-          "Deadlock guard for learner <-> syncer messages. Must exceed the longest legitimate wait, e.g. the device"
-          " queue draining when profiling starts."
+          "Deadlock guard: the longest a learner (or its prefetch thread) waits for a syncer result, and the longest"
+          " the syncer waits for the learners' messages of its next outer step (its error then names the silent"
+          " learners). Values above threading.TIMEOUT_MAX, e.g. inf, disable it. Must exceed the longest legitimate"
+          " wait, e.g. a learner's setup and compilation, or the device queue draining when profiling starts."
       ),
   )
 

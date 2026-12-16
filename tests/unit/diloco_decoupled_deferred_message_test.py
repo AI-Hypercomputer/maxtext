@@ -490,6 +490,26 @@ class DeferredMessageTest(parameterized.TestCase):
     self.assertTrue(all(value.is_deleted() for value in pulled.values()))
     self._assert_fragment(message.materialize(1, _mesh(host_ids)), expected[1], _mesh(host_ids))
 
+  def test_non_owning_pull_aliases_only_on_the_fragments_own_mesh(self):
+    learner_ids, host_ids, _ = _DISJOINT
+    params, transfer, store = _learner(learner_ids, host_ids)
+    expected = _reference_fragments(transfer, params)
+    fragment = move_fragment(transfer.extract(params, 1), _mesh(host_ids))
+    message = MaterializedMessage(1, fragment)
+    aliased = message.materialize(1, _mesh(host_ids), owned=False)
+    self.assertTrue(all(aliased[key] is fragment[key] for key in fragment))  # No copy.
+    moved = message.materialize(1, _mesh(learner_ids), owned=False)  # Other devices: copied.
+    self._assert_fragment(moved, expected[1], _mesh(learner_ids))
+    self.assertFalse(any(moved[key] is fragment[key] for key in fragment))
+    with self.assertRaisesRegex(ValueError, "carries fragment 1, not fragment 2"):
+      message.materialize(2, _mesh(host_ids), owned=False)
+    message.release()
+    with self.assertRaises(SnapshotReleasedError):
+      message.materialize(1, _mesh(host_ids), owned=False)
+    # A pulled snapshot fragment is always new buffers, so the flag changes nothing for a PULL message.
+    deferred = store.stage(0, params)
+    self._assert_fragment(deferred.materialize(1, _mesh(learner_ids), owned=False), expected[1], _mesh(learner_ids))
+
   def test_repeated_stage_and_materialize_do_not_recompile(self):
     learner_ids, host_ids, target_ids = _DISJOINT
     params, _, store = _learner(learner_ids, host_ids)

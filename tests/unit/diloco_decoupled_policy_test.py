@@ -567,6 +567,18 @@ class BlockingEntryPointsTest(absltest.TestCase):
     self.assertEqual([e.order_key for e in result.updates_to_apply], [0])
     self.assertTrue(result.may_start_next_step)
 
+  def test_select_next_quorum_times_out_on_the_channel_clock(self):
+    channel = InterThreadChannel(num_learners=2, clock_fn=harness.SteppingClock(step=0.5))
+    harness.send_steps(channel, 0, 1, num_fragments=3)  # Learner 1 never sends.
+    policy = StreamingSyncerPolicy(_streaming(), channel)
+    self.assertIsNone(policy.select_next_quorum(policy_lib.initial_syncer_timestamp(2), timeout=1.0))
+    harness.send_steps(channel, 1, 1, num_fragments=3)
+    decision = policy.select_next_quorum(policy_lib.initial_syncer_timestamp(2), timeout=0.0)  # Ready: no wait.
+    self.assertCountEqual(decision.participating_envelopes, [0, 1])
+    for timeout in (-1.0, float("inf")):
+      with self.assertRaisesRegex(ValueError, "timeout"):
+        policy.select_next_quorum(policy_lib.initial_syncer_timestamp(2), timeout=timeout)
+
   def test_wait_for_overlap_bound_times_out_on_the_channel_clock(self):
     channel = InterThreadChannel(num_learners=1, clock_fn=harness.SteppingClock(step=0.5))
     ts = policy_lib.after_learner_step(policy_lib.initial_learner_timestamp(1, 0, 3), 0, 1.0)

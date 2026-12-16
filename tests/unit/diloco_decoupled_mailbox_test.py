@@ -467,8 +467,8 @@ class ChannelSurfaceTest(parameterized.TestCase):
     channel = make_channel(2)
     channel.raise_if_aborted()  # No-op before any abort.
     first = ValueError("learner 1 crashed")
-    channel.abort(first)
-    channel.abort(RuntimeError("later failure"))
+    self.assertTrue(channel.abort(first))
+    self.assertFalse(channel.abort(RuntimeError("later failure")))  # Tells the caller its cause was not kept.
     for call in (
         channel.raise_if_aborted,
         lambda: channel.to_learner[0].wait_for_key(0, timeout=0.0),
@@ -481,8 +481,8 @@ class ChannelSurfaceTest(parameterized.TestCase):
 
   def test_abort_without_cause_is_still_first(self, make_channel):
     channel = make_channel(1)
-    channel.abort(None)
-    channel.abort(ValueError("later failure"))
+    self.assertTrue(channel.abort(None))
+    self.assertFalse(channel.abort(ValueError("later failure")))
     with self.assertRaisesRegex(MailboxAborted, r"cause: None") as ctx:
       channel.raise_if_aborted()
     self.assertIsNone(ctx.exception.__cause__)
@@ -701,6 +701,16 @@ class InterThreadChannelConcurrencyTest(parameterized.TestCase):
     waiter.join_or_fail(self)
     self.assertIsInstance(waiter.error, MailboxAborted)
     self.assertIs(waiter.error.__cause__, first)
+
+  def test_abort_cause_is_the_first_recorded_cause(self):
+    channel = InterThreadChannel(num_learners=1)
+    self.assertIsNone(channel.abort_cause)
+    first = ValueError("learner 0 crashed")
+    channel.abort(first)
+    channel.abort(RuntimeError("later failure"))
+    self.assertIs(channel.abort_cause, first)
+    with self.assertRaises(AttributeError):  # Read-only.
+      channel.abort_cause = None  # pytype: disable=not-writable
 
   def test_payload_release_runs_outside_mailbox_lock(self):
     channel = InterThreadChannel(num_learners=1)

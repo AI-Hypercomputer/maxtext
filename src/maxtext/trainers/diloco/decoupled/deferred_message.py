@@ -57,11 +57,13 @@ class SnapshotReleasedError(RuntimeError):
 class FragmentMessage(Protocol):
   """Payload of a learner -> syncer envelope, in either endpoint mode. Also a mailbox `Releasable`.
 
-  `materialize` returns new buffers that the caller owns: it may donate them, and they stay valid after the message
-  is released. It raises `SnapshotReleasedError` once the message was released.
+  `materialize` returns buffers that stay valid after the message is released. By default (`owned=True`) they are new
+  buffers the caller owns and may donate; with `owned=False` they may be the message's own buffers when those already
+  are on `target_mesh`, which saves a copy, and the caller must not donate the result. It raises
+  `SnapshotReleasedError` once the message was released.
   """
 
-  def materialize(self, fragment_id: int, target_mesh: Mesh) -> TransferFragment:
+  def materialize(self, fragment_id: int, target_mesh: Mesh, owned: bool = True) -> TransferFragment:
     ...
 
   def release(self) -> None:
@@ -217,8 +219,12 @@ class DeferredMessage:
   local_step: int
   store: HostSnapshotStore = dataclasses.field(repr=False)
 
-  def materialize(self, fragment_id: int, target_mesh: Mesh) -> TransferFragment:
-    """Pulls only fragment `fragment_id` of the snapshot onto `target_mesh` (see `HostSnapshotStore.materialize`)."""
+  def materialize(self, fragment_id: int, target_mesh: Mesh, owned: bool = True) -> TransferFragment:
+    """Pulls only fragment `fragment_id` of the snapshot onto `target_mesh` (see `HostSnapshotStore.materialize`).
+
+    `owned` is accepted for the `FragmentMessage` surface: the extracted fragment is always new buffers.
+    """
+    del owned
     return self.store.materialize(self, fragment_id, target_mesh)
 
   def release(self) -> None:
@@ -237,8 +243,14 @@ class MaterializedMessage:
     self.fragment_id = fragment_id
     self._fragment: TransferFragment | None = fragment
 
-  def materialize(self, fragment_id: int, target_mesh: Mesh) -> TransferFragment:
-    """Copies the fragment onto `target_mesh`, as new buffers the caller owns (see `FragmentMessage`).
+  def materialize(self, fragment_id: int, target_mesh: Mesh, owned: bool = True) -> TransferFragment:
+    """The fragment on `target_mesh` (see `FragmentMessage`).
+
+    Args:
+      fragment_id: The fragment the caller expects this message to carry.
+      target_mesh: Where the result lives.
+      owned: True: new buffers the caller owns. False: the message's own buffers if they already are on
+        `target_mesh` (a copy otherwise); the caller must not donate the result.
 
     Raises:
       ValueError: If `fragment_id` is not the fragment this message carries.
@@ -251,10 +263,10 @@ class MaterializedMessage:
       raise SnapshotReleasedError(
           f"Cannot materialize fragment {fragment_id}: the message was released before it was pulled."
       )
-    # `may_alias=False`: on its own mesh `move_fragment` would hand out the message's buffers, and a caller donating
-    # them (e.g. `concatenate_by_mesh_axis`) would leave this message unable to materialize again.
+    # Owned results never alias: a caller donating the message's buffers (e.g. `concatenate_by_mesh_axis`) would leave
+    # this message unable to materialize again.
     shardings = {key: NamedSharding(target_mesh, value.sharding.spec) for key, value in fragment.items()}
-    return jax.device_put(fragment, shardings, may_alias=False)
+    return jax.device_put(fragment, shardings, may_alias=not owned)
 
   def release(self) -> None:
     """Drops this message's reference to the fragment. Idempotent."""

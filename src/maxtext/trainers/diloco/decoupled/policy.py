@@ -350,14 +350,27 @@ class SyncerPolicyBase(abc.ABC, Generic[ToSyncerT, ToLearnerT]):
   def _poll(self, syncer_ts: CompositeTimestamp, now: float) -> QuorumDecision[ToSyncerT] | QuorumWait:
     """Subclass rule for `try_form_quorum`; builds decisions with `_decide`."""
 
-  def select_next_quorum(self, syncer_ts: CompositeTimestamp) -> QuorumDecision[ToSyncerT]:
+  def select_next_quorum(
+      self, syncer_ts: CompositeTimestamp, timeout: float | None = None
+  ) -> QuorumDecision[ToSyncerT] | None:
     """Blocking `try_form_quorum`: waits on the channel for notifications and grace deadlines, timed by its clock.
 
+    Args:
+      syncer_ts: As `try_form_quorum`.
+      timeout: Longest wait in seconds, per the channel's clock; None waits for a decision however long it takes.
+
+    Returns:
+      The decision, or None if `timeout` passed without one.
+
     Raises:
-      ValueError: if the channel is not an `InterThreadChannel` (use `try_form_quorum`), or as `try_form_quorum`.
+      ValueError: if the channel is not an `InterThreadChannel` (use `try_form_quorum`), `timeout` is negative or not
+        finite, or as `try_form_quorum`.
       MailboxAborted: if the channel is aborted while waiting.
     """
     channel = _require_blocking_channel(self._channel, "select_next_quorum", "try_form_quorum")
+    if timeout is not None and not (math.isfinite(timeout) and timeout >= 0.0):
+      raise ValueError(f"timeout must be None (wait forever) or a finite number >= 0, got {timeout!r}.")
+    give_up_at = None if timeout is None else channel.clock_fn() + timeout
     while True:
       # Read before inspecting the mailboxes, so a notification landing during the inspection still ends the wait.
       observed = channel.syncer_activity
@@ -365,8 +378,10 @@ class SyncerPolicyBase(abc.ABC, Generic[ToSyncerT, ToLearnerT]):
       result = self.try_form_quorum(syncer_ts, now)
       if isinstance(result, QuorumDecision):
         return result
-      timeout = None if result.deadline is None else max(0.0, result.deadline - now)
-      channel.wait_for_syncer_wakeup(observed, timeout=timeout)
+      if give_up_at is not None and now >= give_up_at:
+        return None
+      wake_at = min((t for t in (result.deadline, give_up_at) if t is not None), default=None)
+      channel.wait_for_syncer_wakeup(observed, timeout=None if wake_at is None else max(0.0, wake_at - now))
 
   def release_consumed(self, decision: QuorumDecision[ToSyncerT]) -> None:
     """Evicts (and releases) the merged envelopes once their fragments have been pulled.
