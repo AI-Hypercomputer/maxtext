@@ -27,7 +27,7 @@ from jax.sharding import Mesh
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec
 import numpy as np
-from maxtext.common.common_types import MODEL_MODE_AUTOREGRESSIVE
+from maxtext.common.common_types import MODEL_MODE_AUTOREGRESSIVE, NON_WEIGHT_VARIABLE_TYPES
 from maxtext.configs import pyconfig
 from maxtext.integration.vllm.convert_utils import (
     DEFAULT_TPU_NUM_LANES,
@@ -283,10 +283,6 @@ def _should_normalize_hidden_in_call(
     return False
   decoder = getattr(model, "decoder", None)
   return decoder is not None and (hasattr(decoder, "apply_decoder_norm") or hasattr(decoder, "decoder_norm"))
-
-
-# Runtime-only NNX variable types excluded from checkpoint restore in `model_creation_utils.from_pretrained`.
-_TRANSIENT_STATE_TYPES = (nnx.RngState, nnx.Cache, nnx.Intermediate, nnx.BatchStat)
 
 
 class _ScannedCheckpointModelTarget:
@@ -726,7 +722,7 @@ class MaxTextForCausalLM(nnx.Module):
       unsupported = [
           f"{'.'.join(map(str, path))} ({type(var).__name__})"
           for path, var in non_param_spec.flat_state()
-          if not isinstance(var, _TRANSIENT_STATE_TYPES)
+          if not isinstance(var, NON_WEIGHT_VARIABLE_TYPES)
       ]
       if unsupported:
         raise NotImplementedError(
@@ -738,7 +734,7 @@ class MaxTextForCausalLM(nnx.Module):
 
         @functools.partial(jax.jit, out_shardings=non_param_shardings)
         def _init_non_param() -> nnx.State:
-          return nnx.state(init_fn(), _TRANSIENT_STATE_TYPES)
+          return nnx.state(init_fn(), NON_WEIGHT_VARIABLE_TYPES)
 
         with jax.set_mesh(self.mesh), logical_axis_rules(self.maxtext_config.logical_axis_rules):
           nnx.update(state, _init_non_param())

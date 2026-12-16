@@ -187,7 +187,7 @@ def create_forward_fn(config: pyconfig.HyperParameters) -> Callable[..., distill
     if config.num_experts > 1 and config.load_balance_loss_weight > 0.0:
       total_moe_lb_losses = maxtext_utils.collect_intermediates_by_suffix(intermediate_outputs, "moe_lb_loss")
       if total_moe_lb_losses:
-        moe_lb_loss = jnp.mean(jnp.concatenate(total_moe_lb_losses))
+        moe_lb_loss = maxtext_utils.mean_moe_lb_loss(intermediate_outputs, jnp.concatenate(total_moe_lb_losses))
 
     retval = distillation_utils.DistillationForwardOutput(
         logits=logits,

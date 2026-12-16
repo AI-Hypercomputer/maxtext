@@ -718,7 +718,9 @@ class PipelineBase(nnx.Module):
       remat_policy: Any = None,
       *,
       rngs: nnx.Rngs,
+      num_padding_slots: int = 0,
   ):
+    """`num_padding_slots` > 0: that many chunks end in a padding slot (see `_set_padding_slot_mask`)."""
     self.config = config
     self.mesh = mesh
     self.remat_policy = remat_policy
@@ -775,6 +777,31 @@ class PipelineBase(nnx.Module):
         metadata = node.get_metadata()
         del metadata["sharding_names"]
         node.set_metadata(metadata)
+    if num_padding_slots:
+      self._set_padding_slot_mask(num_padding_slots)
+
+  def _set_padding_slot_mask(self, num_padding_slots):
+    """Marks the padding slots (real_pipeline_parallel_layers) in the stages' StageActiveMaskVar.
+
+    A microbatch goes through the stages of repeat 0, then those of repeat 1, ... (get_microbatch_and_repeat_ids), so
+    chunk c = repeat * num_stages + stage holds the c-th num_layers_per_pipeline_stage slots. The real layers fill the
+    slots in that order and the ones left over are the last unit of each of the last `num_padding_slots` chunks, which
+    the stage runs as an identity (NNXSequentialPipelineStage). The mask is stacked [repeats, stages] like the weights.
+    """
+    masks = [node for _, node in nnx.iter_graph(self.layers) if isinstance(node, pipeline_utils.StageActiveMaskVar)]
+    assert len(masks) == 1, f"A padded pipeline stage must hold one StageActiveMaskVar, found {len(masks)}."
+    num_repeats = self.config.num_pipeline_repeats
+    num_chunks = num_repeats * self.num_stages
+    assert 0 < num_padding_slots < num_chunks, (num_padding_slots, num_chunks)
+    active = np.arange(num_chunks) < num_chunks - num_padding_slots
+    if num_repeats > 1:
+      active, logical_axes = active.reshape(num_repeats, self.num_stages), ("circular_repeats", "layers")
+    else:
+      logical_axes = ("layers",)
+    (mask,) = masks
+    # Created as a scalar per stage, the mask got no axis names from the vmaps (they only extend non-empty ones).
+    mask.set_metadata(out_sharding=logical_axes)
+    mask.set_value(jnp.asarray(active))
 
 
 class NNXPipeline(PipelineBase):
@@ -1876,8 +1903,12 @@ class NNXCircularPipeline(PipelineBase):
         )
         # Accumulate the scan-computed BSW gradient onto the direct output gradient
         # (the "d + g" gradient-accumulation pattern: input_grad + output_grad).
+        # The static state staged with the weights (e.g. the bool StageActiveMaskVar) has float0 cotangents, which
+        # support no arithmetic.
         input_grad_bsw = jax.tree.map(
-            lambda accumulated, incoming: accumulated + incoming if hasattr(accumulated, "shape") else accumulated,
+            lambda accumulated, incoming: accumulated + incoming
+            if hasattr(accumulated, "shape") and accumulated.dtype != jax.dtypes.float0
+            else accumulated,
             input_grad_bsw,
             output_grad_bsw,
         )
@@ -2241,11 +2272,21 @@ class NNXCircularPipeline(PipelineBase):
 
 
 def create_nnx_pipeline(
-    config: Config, stage_factory: Any, mesh: Mesh, remat_policy: Any = None, *, rngs: nnx.Rngs
+    config: Config,
+    stage_factory: Any,
+    mesh: Mesh,
+    remat_policy: Any = None,
+    *,
+    rngs: nnx.Rngs,
+    num_padding_slots: int = 0,
 ) -> NNXPipeline | NNXCircularPipeline:
   """Factory function to instantiate the NNX Pipeline module."""
-  if config.pipeline_fsdp_ag_per_repeat:
-    return NNXCircularPipeline(
-        config=config, stage_factory=stage_factory, mesh=mesh, remat_policy=remat_policy, rngs=rngs
-    )
-  return NNXPipeline(config=config, stage_factory=stage_factory, mesh=mesh, remat_policy=remat_policy, rngs=rngs)
+  pipeline_cls = NNXCircularPipeline if config.pipeline_fsdp_ag_per_repeat else NNXPipeline
+  return pipeline_cls(
+      config=config,
+      stage_factory=stage_factory,
+      mesh=mesh,
+      remat_policy=remat_policy,
+      rngs=rngs,
+      num_padding_slots=num_padding_slots,
+  )
