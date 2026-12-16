@@ -43,6 +43,10 @@ Message contract (each `order_key` repeats an entry of the message's vector cloc
 Outer steps count from 0 (a syncer clock entry of `INITIAL_STEP` means none yet), and outer step `n` syncs fragment
 `(n + 1) % P`: the fragment order of the lockstep streaming schedule (`fragmenter.get_streaming_schedule`), whose first
 sync is fragment 1. Any P consecutive outer steps therefore sync every fragment exactly once.
+
+Coordinated checkpoints (`snapshot`):
+* A learner applies each receive result's updates in the slices `LearnerCheckpointSchedule.saves` gives, saving each
+  snapshot step S with its state as of S. A restored learner starts from `restored_learner_state`.
 """
 
 from __future__ import annotations
@@ -59,6 +63,7 @@ from typing import Generic, Protocol, TypeVar
 import numpy as np
 
 from maxtext.trainers.diloco.decoupled.mailbox import Envelope, InterThreadChannel, MailboxChannel, WatermarkedMailbox
+from maxtext.trainers.diloco.decoupled.snapshot import learner_checkpoint_steps_crossed
 from maxtext.trainers.diloco.decoupled.timestamps import CompositeTimestamp, INITIAL_STEP, UNINITIALIZED_STEP
 from maxtext.trainers.diloco.decoupled.timestamps import VectorTimestamp
 
@@ -353,6 +358,14 @@ class InitDecision(Generic[ToSyncerT]):
 
 
 @dataclasses.dataclass(frozen=True)
+class LearnerState:
+  """A learner's coordination state besides its parameters: what its coordinated checkpoint stores and restores."""
+
+  timestamp: CompositeTimestamp
+  syncer_seen_learner_step: int
+
+
+@dataclasses.dataclass(frozen=True)
 class LearnerRecvResult(Generic[ToLearnerT]):
   """What a learner does with its pending syncer updates.
 
@@ -362,6 +375,10 @@ class LearnerRecvResult(Generic[ToLearnerT]):
     syncer_seen_learner_step: The latest of this learner's steps the syncer has merged, as far as the applied
       updates tell; monotonic, tracked apart from the vector clock so that stale messages cannot move it back.
     updates_to_apply: Overwrite (alpha = 0) each update's fragment, in this order (ascending syncer steps).
+    start_state: The learner's state before any of `updates_to_apply` (the arguments of the receive).
+    states_after_updates: Entry j: the learner's state once `updates_to_apply[: j + 1]` are applied, i.e. as of syncer
+      step `updates_to_apply[j].order_key`; None after the first P - 1 updates of a catch-up (updates that follow
+      evicted ones), which leave the learner as of no syncer step. The last entry matches `updated_ts`.
     latest_syncer_key: Highest syncer step seen in the mailbox; a blocked learner waits for a key above it.
     may_start_next_step: Whether the learner may run its next inner step once the updates are applied.
     needs_peer_recovery: The learner cannot catch up from its mailbox (it has neither stepped nor heard from the
@@ -372,10 +389,130 @@ class LearnerRecvResult(Generic[ToLearnerT]):
   updated_ts: CompositeTimestamp
   syncer_seen_learner_step: int
   updates_to_apply: tuple[Envelope[ToLearnerT], ...]
+  start_state: LearnerState
+  states_after_updates: tuple[LearnerState | None, ...]
   latest_syncer_key: int
   may_start_next_step: bool
   needs_peer_recovery: bool = False
   training_complete: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class CheckpointSave:
+  """One coordinated checkpoint a learner saves while applying a receive result (`LearnerCheckpointSchedule.saves`).
+
+  Attributes:
+    syncer_step: The snapshot step S the checkpoint is for.
+    num_applied: Save once this many leading `updates_to_apply` are applied, before applying the next one.
+    state: The timestamp and `syncer_seen_learner_step` to store.
+    last_sent_order_key: Order key of the last envelope sent before the save (`UNINITIALIZED_STEP` if none).
+  """
+
+  syncer_step: int
+  num_applied: int
+  state: LearnerState
+  last_sent_order_key: int
+
+
+class LearnerCheckpointSchedule:
+  """A learner's side of the coordinated snapshots: which snapshot steps it saves, at which update, with what metadata.
+
+  Report every envelope the learner sends (`record_send`), and apply each receive result's updates in the slices
+  `saves` delimits, saving each checkpoint before the next slice. That is the learner checkpoint contract of
+  `snapshot`: every step S the learner crosses is saved after the updates through S and before any later update or
+  send, with the state as of S. A learner that catches up after evicted updates (`LearnerPolicyBase`) never holds the
+  state as of a step the catch-up skips; it saves such a step before applying the catch-up, with the state it had then,
+  which `restored_learner_state` brings to S on restore.
+
+  After a peer recovery, start a new schedule: the recovered learner is a new incarnation, whose keys may restart. The
+  steps a recovery jumps over are never saved, as `saves` counts only the steps a receive's updates cross.
+
+  Args:
+    checkpoint_syncer_period: The snapshot period (`snapshot.is_checkpointable_step`).
+    last_sent_order_key: `UNINITIALIZED_STEP` for a new learner; the checkpoint's value for a restored one.
+  """
+
+  def __init__(self, checkpoint_syncer_period: int, last_sent_order_key: int = UNINITIALIZED_STEP):
+    if checkpoint_syncer_period < 1:
+      raise ValueError(f"checkpoint_syncer_period must be >= 1, got {checkpoint_syncer_period}.")
+    self._period = checkpoint_syncer_period
+    self._last_sent = last_sent_order_key
+
+  @property
+  def last_sent_order_key(self) -> int:
+    return self._last_sent
+
+  def record_send(self, envelope: Envelope) -> None:
+    """Records an envelope the learner sent, once it is in the syncer's mailbox."""
+    if envelope.order_key <= self._last_sent:
+      raise ValueError(f"Order key {envelope.order_key} does not follow the last one sent, {self._last_sent}.")
+    self._last_sent = envelope.order_key
+
+  def saves(self, result: LearnerRecvResult) -> tuple[CheckpointSave, ...]:
+    """The checkpoints to save while applying `result.updates_to_apply`, in application order.
+
+    A learner that stops (`training_complete`) before applying the syncer steps up to `latest_syncer_key` (a lockstep
+    learner never applies the last tau updates; a straggler stops instead of catching up) also saves the steps it
+    never applies, with the state it stops in, as a catch-up it skips.
+    """
+    updates = result.updates_to_apply
+    if result.training_complete:
+      end = result.latest_syncer_key
+    elif updates:
+      end = updates[-1].order_key
+    else:
+      return ()
+    position = {envelope.order_key: j for j, envelope in enumerate(updates)}
+    last_applied = updates[-1].order_key if updates else result.start_state.timestamp.vector_ts.syncer_step
+    final_state = result.states_after_updates[-1] if updates else result.start_state
+    saves = []
+    for step in learner_checkpoint_steps_crossed(result.start_state.timestamp.vector_ts.syncer_step, end, self._period):
+      if step in position and result.states_after_updates[position[step]] is not None:
+        saves.append(
+            CheckpointSave(step, position[step] + 1, result.states_after_updates[position[step]], self._last_sent)
+        )
+      elif step > last_applied:  # Never applied: saved as the learner stops.
+        saves.append(CheckpointSave(step, len(updates), final_state, self._last_sent))
+      else:  # Skipped by a catch-up: saved as the learner was before it.
+        saves.append(CheckpointSave(step, 0, result.start_state, self._last_sent))
+    return tuple(saves)
+
+
+def restored_learner_state(
+    saved: LearnerState, learner_id: int, syncer_ts: CompositeTimestamp
+) -> tuple[LearnerState, bool]:
+  """Where a learner restored from its checkpoint at the snapshot step S of `syncer_ts` starts.
+
+  A checkpoint holds the learner as of S, as is the restored syncer, so the learner starts from it unchanged: its fresh
+  mailbox gets syncer step S + 1 next, and evictions there are caught up from, never recovered from. A checkpoint saved
+  before a catch-up (`LearnerCheckpointSchedule`) is behind S: the learner then first overwrites every fragment with
+  the restored outer parameters at S, which is exactly the catch-up it skipped (with alpha = 0 the outer fragment is
+  each fragment's latest update), and its timestamp is merged with `syncer_ts` as applying those updates would have.
+
+  Args:
+    saved: The checkpoint's timestamp and `syncer_seen_learner_step`.
+    learner_id: The learner.
+    syncer_ts: The snapshot's syncer timestamp.
+
+  Returns:
+    The state to start from, and whether every fragment must first be overwritten with the outer parameters at S.
+
+  Raises:
+    ValueError: if the checkpoint is past S.
+  """
+  saved_step, s_ckpt = saved.timestamp.vector_ts.syncer_step, syncer_ts.vector_ts.syncer_step
+  if saved_step > s_ckpt:
+    raise ValueError(f"Learner {learner_id}'s checkpoint has applied syncer step {saved_step}, past step {s_ckpt}.")
+  if saved_step == s_ckpt:
+    return saved, False
+  num_fragments = len(saved.timestamp.fragment_tokens)
+  timestamp = dataclasses.replace(
+      _merge_syncer_timestamp(saved.timestamp, syncer_ts, learner_id),
+      fragment_tokens=(0.0,) * num_fragments,
+      fragment_steps=(0,) * num_fragments,
+  )
+  seen = max(saved.syncer_seen_learner_step, syncer_ts.vector_ts.learner_step(learner_id))
+  return LearnerState(timestamp, seen), True
 
 
 def _require_blocking_channel(channel: MailboxChannel, method: str, alternative: str) -> InterThreadChannel:
@@ -730,7 +867,11 @@ class LearnerPolicyBase(abc.ABC, Generic[ToSyncerT, ToLearnerT]):
     pending = known[1:] if known and known[0].order_key == last else known
     latest_key = known[-1].order_key if known else last
     latest_syncer_ts = known[-1].timestamp if known else initial_syncer_timestamp(self._channel.num_learners)
-    unchanged = LearnerRecvResult(current_ts, syncer_seen_learner_step, (), latest_key, may_start_next_step=False)
+    start = LearnerState(current_ts, syncer_seen_learner_step)
+    unchanged = LearnerRecvResult(
+        current_ts, syncer_seen_learner_step, (), start, (), latest_key, may_start_next_step=False
+    )
+    num_partial = 0  # Leading updates of `due` after which the learner is as of no syncer step.
 
     if not pending or pending[0].order_key != last + 1:
       if pending and not mailbox.has_evicted_since(last):
@@ -747,6 +888,7 @@ class LearnerPolicyBase(abc.ABC, Generic[ToSyncerT, ToLearnerT]):
         if len(pending) < self._num_fragments:
           return unchanged  # The step that completes the newest P is decided but not delivered yet.
         due = tuple(pending)  # The newest P (or more) updates: every fragment, overwritten to its latest value.
+        num_partial = self._num_fragments - 1
       elif mailbox.has_evicted_since(last) and _was_cleared_while_empty(mailbox):
         return dataclasses.replace(unchanged, needs_peer_recovery=True)
       else:
@@ -756,16 +898,20 @@ class LearnerPolicyBase(abc.ABC, Generic[ToSyncerT, ToLearnerT]):
 
     updated_ts, seen = current_ts, syncer_seen_learner_step
     tokens, steps = list(current_ts.fragment_tokens), list(current_ts.fragment_steps)
+    states = []
     for envelope in due:
       updated_ts = _merge_syncer_timestamp(updated_ts, envelope.timestamp, self._learner_id)
       seen = max(seen, envelope.timestamp.vector_ts.learner_step(self._learner_id))
       tokens[envelope.timestamp.fragment_id], steps[envelope.timestamp.fragment_id] = 0.0, 0
-    updated_ts = dataclasses.replace(updated_ts, fragment_tokens=tuple(tokens), fragment_steps=tuple(steps))
+      updated_ts = dataclasses.replace(updated_ts, fragment_tokens=tuple(tokens), fragment_steps=tuple(steps))
+      states.append(LearnerState(updated_ts, seen) if len(states) >= num_partial else None)
     complete = self._training_complete(learner_step, latest_syncer_ts)
     return LearnerRecvResult(
         updated_ts=updated_ts,
         syncer_seen_learner_step=seen,
         updates_to_apply=due,
+        start_state=start,
+        states_after_updates=tuple(states),
         latest_syncer_key=latest_key,
         may_start_next_step=not complete and self._may_start(updated_ts, seen),
         training_complete=complete,

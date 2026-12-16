@@ -15,10 +15,12 @@
 """Test harness for the zero-JAX Decoupled DiLoCo policies: fake clocks, purity checks and trainer stand-ins.
 
 `Learner` and `Syncer` do what a trainer does around the policies (timestamps, sends, applying updates, delivering
-decisions), so tests can drive the production policies over a `SingleThreadChannel` as the simulator will.
+decisions, and optionally the coordinated snapshots), so tests can drive the production policies over a
+`SingleThreadChannel` as the simulator will.
 """
 
 import ast
+import dataclasses
 import os
 import pathlib
 import subprocess
@@ -94,14 +96,25 @@ def assert_source_has_no_jax_import_or_sleep(test, name):
   test.assertFalse(imported_roots & {"jax", "jaxlib", "importlib"}, imported_roots)
 
 
+@dataclasses.dataclass(frozen=True)
+class LearnerCheckpoint:
+  """A learner's coordinated checkpoint: the save, its fragments, and how many updates and sends preceded it."""
+
+  save: policy_lib.CheckpointSave
+  fragments: tuple
+  num_applied: int
+  num_sent: int
+
+
 class Learner:
   """What a trainer's learner does around its policy: timestamps, sends, and applying fragments.
 
   Each fragment holds the payload of the last update that overwrote it (alpha = 0), so tests can compare a learner's
-  parameters with a reference that applied every update.
+  parameters with a reference that applied every update. With a `checkpoint_period`, it saves its coordinated
+  checkpoints (`checkpoints`, by snapshot step) as `policy.LearnerCheckpointSchedule` says.
   """
 
-  def __init__(self, policy, channel, num_fragments, token_fraction=1.0, handshake=False):
+  def __init__(self, policy, channel, num_fragments, token_fraction=1.0, handshake=False, checkpoint_period=None):
     self.policy = policy
     self.channel = channel
     self.id = policy.learner_id
@@ -114,17 +127,43 @@ class Learner:
     self.recoveries = 0
     self.done = False
     self.done_at_syncer_step = None
+    self.schedule = None if checkpoint_period is None else policy_lib.LearnerCheckpointSchedule(checkpoint_period)
+    self.checkpoints = {}  # Snapshot step -> LearnerCheckpoint.
     if handshake:
       channel.to_syncer[self.id].put(Envelope(self.id, INITIAL_STEP, self.ts))
+
+  @classmethod
+  def restored(cls, policy, channel, checkpoint, syncer_ts, outer_fragments, checkpoint_period, token_fraction=1.0):
+    """A learner of a run restored from the snapshot at `syncer_ts`, from its `checkpoint` for that snapshot.
+
+    `outer_fragments` are the outer parameters at the snapshot, which a checkpoint saved before a catch-up needs.
+    """
+    learner = cls(policy, channel, len(checkpoint.fragments), token_fraction, checkpoint_period=checkpoint_period)
+    state, overwrite = policy_lib.restored_learner_state(checkpoint.save.state, learner.id, syncer_ts)
+    learner.ts, learner.seen = state.timestamp, state.syncer_seen_learner_step
+    learner.fragments = list(outer_fragments if overwrite else checkpoint.fragments)
+    learner.schedule = policy_lib.LearnerCheckpointSchedule(checkpoint_period, checkpoint.save.last_sent_order_key)
+    return learner
 
   @property
   def step(self):
     return self.ts.vector_ts.learner_step(self.id)
 
-  def absorb(self, result):
-    for envelope in result.updates_to_apply:
+  def _apply(self, updates):
+    for envelope in updates:
       self.applied.append((self.step, envelope.order_key, envelope.timestamp.fragment_id))
       self.fragments[envelope.timestamp.fragment_id] = envelope.payload
+
+  def absorb(self, result):
+    """Applies a receive result's updates, saving the checkpoints its schedule asks for in between."""
+    applied = 0
+    for save in () if self.schedule is None else self.schedule.saves(result):
+      self._apply(result.updates_to_apply[applied : save.num_applied])
+      applied = save.num_applied
+      self.checkpoints[save.syncer_step] = LearnerCheckpoint(
+          save, tuple(self.fragments), len(self.applied), len(self.sent)
+      )
+    self._apply(result.updates_to_apply[applied:])
     self.ts, self.seen = result.updated_ts, result.syncer_seen_learner_step
     if result.training_complete and not self.done:
       self.done, self.done_at_syncer_step = True, self.ts.vector_ts.syncer_step
@@ -132,8 +171,11 @@ class Learner:
   def run_step(self):
     self.ts = policy_lib.after_learner_step(self.ts, self.id, TOKENS_PER_STEP * self.token_fraction)
     if self.policy.should_send_after_step(self.step):
-      self.channel.to_syncer[self.id].put(policy_lib.learner_envelope(self.id, self.ts))
+      envelope = policy_lib.learner_envelope(self.id, self.ts)
+      self.channel.to_syncer[self.id].put(envelope)
       self.sent.append(self.step)
+      if self.schedule is not None:
+        self.schedule.record_send(envelope)
 
   def iterate(self):
     """One event-loop turn: receive and apply, then run a step if allowed. Returns the receive result."""
@@ -150,16 +192,22 @@ class Learner:
 class Syncer:
   """What a trainer's syncer does around its policy: keep the syncer clock, release, deliver, poll again.
 
-  Each outer step's payload is a fresh random array (a stand-in for the merged fragment), logged with its fragment.
+  Each outer step's payload is a fresh random array (a stand-in for the merged fragment), or `payload_fn(decision)`,
+  logged with its fragment. With a snapshot `manager`, every decision is reported to it, and `snapshots` collects the
+  snapshots it completes.
   """
 
-  def __init__(self, policy, channel, release_first=True, seed=0):
+  def __init__(self, policy, channel, release_first=True, seed=0, manager=None, payload_fn=None):
     self.policy = policy
     self.channel = channel
     self.release_first = release_first
     self.ts = policy_lib.initial_syncer_timestamp(channel.num_learners)
     self.decisions = []
     self.log = []  # (syncer step, fragment id, payload) per delivered outer step.
+    self.payloads = {}  # Syncer step -> payload.
+    self.manager = manager
+    self.snapshots = []
+    self._payload_fn = payload_fn
     self._rng = np.random.default_rng(seed)
 
   def poll(self, now):
@@ -168,20 +216,39 @@ class Syncer:
     Returns the last `QuorumWait`, or None once the budget is complete.
     """
     while not self.policy.is_complete(self.ts):
-      result = self.policy.try_form_quorum(self.ts, now)
+      result = self.decide(now, release=self.release_first)  # Released after the pull, before the delivery.
       if not isinstance(result, policy_lib.QuorumDecision):
         return result
-      payload = self._rng.standard_normal(3)
-      self.log.append((result.syncer_step, result.fragment_id, payload))
-      if self.release_first:
-        self.policy.release_consumed(result)  # After the pull, before the outer step result is delivered.
-      for learner_id in range(self.channel.num_learners):
-        self.channel.to_learner[learner_id].put(result.envelope_for(learner_id, payload))
+      self.deliver(result)
       if not self.release_first:
         self.policy.release_consumed(result)
-      self.ts = result.syncer_ts
-      self.decisions.append(result)
     return None
+
+  def decide(self, now, release=True):
+    """One `try_form_quorum` at `now`. A decision is logged, reported to the manager and (if `release`) released, and
+    returned for the caller to `deliver`; otherwise the `QuorumWait` is returned."""
+    result = self.policy.try_form_quorum(self.ts, now)
+    if not isinstance(result, policy_lib.QuorumDecision):
+      return result
+    payload = self._rng.standard_normal(3) if self._payload_fn is None else self._payload_fn(result)
+    self.log.append((result.syncer_step, result.fragment_id, payload))
+    self.payloads[result.syncer_step] = payload
+    if self.manager is not None:
+      arrivals = result.participating_envelopes
+      copies = {i: None for i in self.manager.copies_needed(arrivals)}
+      self.snapshots += self.manager.record_quorum(result.syncer_step, result.fragment_id, arrivals, copies)
+      if self.manager.is_checkpointable_step(result.syncer_step):
+        self.snapshots += self.manager.start_snapshot(result.syncer_ts, None, None)
+    if release:
+      self.policy.release_consumed(result)
+    self.ts = result.syncer_ts
+    self.decisions.append(result)
+    return result
+
+  def deliver(self, decision):
+    """Puts the result of `decision` in every learner's mailbox."""
+    for learner_id in range(self.channel.num_learners):
+      self.channel.to_learner[learner_id].put(decision.envelope_for(learner_id, self.payloads[decision.syncer_step]))
 
   def reference_fragments(self, num_fragments, up_to_syncer_step):
     """Fragments of a learner that applied every delivered update up to `up_to_syncer_step`, in order."""
