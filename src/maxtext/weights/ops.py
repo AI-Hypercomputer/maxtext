@@ -34,6 +34,19 @@ TMP_KEY_PREFIX: Final[str] = "__tmp__:"
 
 RULE_KEYS: Final[frozenset[str]] = frozenset({"source_keys", "target_keys", "ops", "sharding"})
 
+MANIFEST_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "schema_version",
+        "model_type",
+        "expert_axis_grouped",
+        "stripes",
+        "tied_keys",
+        "dropped_keys",
+        "default_float_dtype",
+        "rules",
+    }
+)
+
 VALID_OP_SIGNATURES: Final[frozenset[tuple[str, frozenset[str]]]] = frozenset(
     {
         ("stack", frozenset({"axis"})),
@@ -61,19 +74,23 @@ EXTENSION_OP_SIGNATURES: Final[Mapping[str, tuple[frozenset[str], frozenset[str]
 
 ONE_WAY_OPS: Final[frozenset[str]] = frozenset({"quantize_fp8"})
 
+_DTYPE_ALIASES: Final[Mapping[str, str]] = {"fp32": "float32", "bf16": "bfloat16", "fp16": "float16", "fp64": "float64"}
+
 FLOATING_DTYPES: Final[frozenset[str]] = frozenset(
     {
         "float32",
         "bfloat16",
         "float16",
+        "float64",
         "float8_e4m3fn",
         "float8_e5m2",
+        *_DTYPE_ALIASES,
     }
 )
 
 _FP8_DTYPES: Final[frozenset[str]] = frozenset({"float8_e4m3fn", "float8_e5m2"})
 
-SUPPORTED_DTYPES: Final[frozenset[str]] = FLOATING_DTYPES | frozenset({"int32", "int8", "uint8"})
+SUPPORTED_DTYPES: Final[frozenset[str]] = FLOATING_DTYPES | frozenset({"int32", "int64", "int8", "uint8", "bool"})
 
 Array: TypeAlias = jax.Array | np.ndarray
 Op: TypeAlias = Mapping[str, Mapping[str, Any]]
@@ -89,27 +106,42 @@ _INV_OPS: Final[Mapping[str, str]] = {
     "unrepeat": "repeat",
 }
 
-_JAX_DTYPES: Final[Mapping[str, Any]] = {
-    "float32": jnp.float32,
-    "bfloat16": jnp.bfloat16,
-    "float16": jnp.float16,
-    "float8_e4m3fn": jnp.float8_e4m3fn,
-    "float8_e5m2": jnp.float8_e5m2,
-    "int32": jnp.int32,
-    "int8": jnp.int8,
-    "uint8": jnp.uint8,
-}
 
-_NP_DTYPES: Final[Mapping[str, Any]] = {
-    "float32": np.float32,
-    "bfloat16": ml_dtypes.bfloat16,
-    "float16": np.float16,
-    "float8_e4m3fn": ml_dtypes.float8_e4m3fn,
-    "float8_e5m2": ml_dtypes.float8_e5m2,
-    "int32": np.int32,
-    "int8": np.int8,
-    "uint8": np.uint8,
-}
+def _with_aliases(table: Mapping[str, Any]) -> dict[str, Any]:
+  return {**table, **{alias: table[name] for alias, name in _DTYPE_ALIASES.items()}}
+
+
+_JAX_DTYPES: Final[Mapping[str, Any]] = _with_aliases(
+    {
+        "float32": jnp.float32,
+        "bfloat16": jnp.bfloat16,
+        "float16": jnp.float16,
+        "float64": jnp.float64,
+        "float8_e4m3fn": jnp.float8_e4m3fn,
+        "float8_e5m2": jnp.float8_e5m2,
+        "int32": jnp.int32,
+        "int64": jnp.int64,
+        "int8": jnp.int8,
+        "uint8": jnp.uint8,
+        "bool": jnp.bool_,
+    }
+)
+
+_NP_DTYPES: Final[Mapping[str, Any]] = _with_aliases(
+    {
+        "float32": np.float32,
+        "bfloat16": ml_dtypes.bfloat16,
+        "float16": np.float16,
+        "float64": np.float64,
+        "float8_e4m3fn": ml_dtypes.float8_e4m3fn,
+        "float8_e5m2": ml_dtypes.float8_e5m2,
+        "int32": np.int32,
+        "int64": np.int64,
+        "int8": np.int8,
+        "uint8": np.uint8,
+        "bool": np.bool_,
+    }
+)
 
 
 def np_dtype(name: str) -> np.dtype[Any]:
@@ -274,7 +306,11 @@ def _exec_cast(xp: Any, ts: tuple[Array, ...], kw: Mapping[str, Any]) -> tuple[A
   dst = str(kw["dst_dtype"])
   if xp is np:
     return tuple(np.asarray(t, dtype=_NP_DTYPES[dst]) for t in ts)
-  return tuple(jax.lax.convert_element_type(t, _JAX_DTYPES[dst]) for t in ts)
+  out = tuple(jax.lax.convert_element_type(t, _JAX_DTYPES[dst]) for t in ts)
+  # Without jax_enable_x64, JAX silently narrows 64-bit dtypes to 32 bits.
+  if any(np.dtype(o.dtype) != np.dtype(_NP_DTYPES[dst]) for o in out):
+    raise ValueError(f"JAX cannot produce cast dst_dtype {dst!r} unless jax_enable_x64 is set")
+  return out
 
 
 _OP_IMPLS: Final[Mapping[str, Callable[[Any, tuple[Array, ...], Mapping[str, Any]], tuple[Array, ...]]]] = {
@@ -380,6 +416,26 @@ def _is_sharding_spec(val: Any) -> bool:
   return val is None or (_is_seq(val) and all(a is None or _is_str_seq([a] if isinstance(a, str) else a) for a in val))
 
 
+def _validate_manifest_keys(raw: Mapping[str, Any]) -> None:
+  """Checks required keys, the top-level allowlist, non-null collections, and `stripes`."""
+  missing = sorted({"schema_version", "rules"} - set(raw))
+  if missing:
+    raise PlanError("invalid_rule", [f"Manifest is missing required keys: {missing!r}"])
+  unknown = sorted(str(k) for k in set(raw) - MANIFEST_KEYS)
+  if unknown:
+    raise PlanError("invalid_rule", [f"Unknown top-level manifest keys: {unknown!r}"])
+  nulls = [k for k in ("expert_axis_grouped", "stripes", "tied_keys", "dropped_keys") if k in raw and raw[k] is None]
+  if nulls:
+    raise PlanError("invalid_rule", [f"Manifest fields must not be null: {nulls!r}"])
+  if not isinstance(raw.get("expert_axis_grouped", True), bool):
+    raise PlanError("invalid_rule", [f"expert_axis_grouped must be a bool, got {raw['expert_axis_grouped']!r}"])
+  stripes = raw.get("stripes", {})
+  if not isinstance(stripes, Mapping) or not all(
+      isinstance(k, str) and k and _is_int(v) and v > 0 for k, v in stripes.items()
+  ):
+    raise PlanError("invalid_rule", [f"stripes must map non-empty names to positive ints, got {stripes!r}"])
+
+
 def _validate_manifest_header(spec: Mapping[str, Any]) -> tuple[list[list[str]], list[str]]:
   """Validates top-level manifest fields and returns `(tied_keys, dropped_keys)`."""
   if spec["schema_version"] != SCHEMA_VERSION:
@@ -481,9 +537,10 @@ def validate_manifest(manifest: Mapping[str, Any] | str) -> dict[str, Any]:
       raise PlanError("invalid_rule", [f"Malformed JSON manifest: {exc}"]) from exc
   else:
     raw = manifest
-  if not isinstance(raw, Mapping) or "rules" not in raw:
-    raise PlanError("invalid_rule", ["Manifest must be a mapping containing 'rules'"])
-  spec: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "tied_keys": [], "dropped_keys": [], **raw}
+  if not isinstance(raw, Mapping):
+    raise PlanError("invalid_rule", ["Manifest must be a mapping"])
+  _validate_manifest_keys(raw)
+  spec: dict[str, Any] = {"tied_keys": [], "dropped_keys": [], **raw}
   tied_keys, dropped_keys = _validate_manifest_header(spec)
   if not _is_seq(spec["rules"]):
     raise PlanError("invalid_rule", [f"Manifest rules must be a sequence, got {type(spec['rules']).__name__}"])

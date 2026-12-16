@@ -277,10 +277,6 @@ class Layout:
     if len(spec["rules"]) > max_rules:
       raise PlanError("invalid_rule", [f"Manifest has {len(spec['rules'])} rules, exceeding max_rules={max_rules}"])
 
-    raw_eag = spec.get("expert_axis_grouped")
-    if raw_eag is not None and not isinstance(raw_eag, bool):
-      raise PlanError("invalid_rule", [f"expert_axis_grouped must be bool or None, got {raw_eag!r}"])
-
     layout_rules: list[LayoutRule] = []
     for r in spec["rules"]:
       raw_sharding = r.get("sharding")
@@ -305,7 +301,7 @@ class Layout:
         tied_keys=tuple((a, b) for a, b in spec["tied_keys"]),
         dropped_keys=tuple(spec["dropped_keys"]),
         dtype_policy=resolved_policy,
-        expert_axis_grouped=raw_eag,
+        expert_axis_grouped=spec.get("expert_axis_grouped"),
     )
 
 

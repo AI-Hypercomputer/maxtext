@@ -453,7 +453,7 @@ class ScanInfoAndLayoutFactoriesTest(unittest.TestCase):
   def test_from_rule_parses_defaults_caps_dtype_policy_and_showcase3_rejections(self):
     manifest = {
         "schema_version": "weight_mapping",
-        "unknown_future_field": 123,
+        "model_type": "qwen3_5",
         "expert_axis_grouped": True,
         "default_float_dtype": "bfloat16",
         "rules": [
@@ -497,9 +497,22 @@ class ScanInfoAndLayoutFactoriesTest(unittest.TestCase):
     with self.assertRaises(errors.PlanError) as ctx:
       layout.Layout.from_rule({**manifest, "default_float_dtype": "int8"})
     self.assertEqual(ctx.exception.kind, "invalid_rule")
-    with self.assertRaises(errors.PlanError) as ctx:
-      layout.Layout.from_rule({"rules": [{"source_keys": ["a"], "target_keys": ["__tmp__:dangling"], "ops": []}]})
+    # Top-level keys outside the wire schema are rejected, and schema_version is required.
+    with self.assertRaisesRegex(errors.PlanError, "unknown_future_field") as ctx:
+      layout.Layout.from_rule({**manifest, "unknown_future_field": 123})
     self.assertEqual(ctx.exception.kind, "invalid_rule")
+    with self.assertRaisesRegex(errors.PlanError, "schema_version") as ctx:
+      layout.Layout.from_rule({k: v for k, v in manifest.items() if k != "schema_version"})
+    self.assertEqual(ctx.exception.kind, "invalid_rule")
+    dangling = [{"source_keys": ["a"], "target_keys": ["__tmp__:dangling"], "ops": []}]
+    with self.assertRaisesRegex(errors.PlanError, "Dangling") as ctx:
+      layout.Layout.from_rule({"schema_version": "weight_mapping", "rules": dangling})
+    self.assertEqual(ctx.exception.kind, "invalid_rule")
+
+    # A short dtype alias in default_float_dtype resolves to the same policy dtype.
+    alias_policy = layout.Layout.from_rule({**manifest, "default_float_dtype": "bf16"}).dtype_policy
+    assert alias_policy is not None
+    self.assertEqual(alias_policy(("a",), ("b",), np.dtype(np.float32)), np.dtype(jnp.bfloat16))
 
 
 if __name__ == "__main__":

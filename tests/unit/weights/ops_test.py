@@ -17,6 +17,7 @@
 import unittest
 
 from absl.testing import absltest
+import jax
 import jax.numpy as jnp
 import ml_dtypes
 import numpy as np
@@ -34,6 +35,19 @@ class OpsSchemaAndParityTest(unittest.TestCase):
     self.assertEqual(ops.TMP_KEY_PREFIX, "__tmp__:")
     self.assertEqual(ops.RULE_KEYS, {"source_keys", "target_keys", "ops", "sharding"})
     self.assertEqual(
+        ops.MANIFEST_KEYS,
+        {
+            "schema_version",
+            "model_type",
+            "expert_axis_grouped",
+            "stripes",
+            "tied_keys",
+            "dropped_keys",
+            "default_float_dtype",
+            "rules",
+        },
+    )
+    self.assertEqual(
         {name: set(kwargs) for name, kwargs in ops.VALID_OP_SIGNATURES},
         {
             "stack": {"axis"},
@@ -50,8 +64,11 @@ class OpsSchemaAndParityTest(unittest.TestCase):
             "unrepeat": {"axis", "times"},
         },
     )
-    self.assertEqual(ops.FLOATING_DTYPES, {"float32", "bfloat16", "float16", "float8_e4m3fn", "float8_e5m2"})
-    self.assertEqual(ops.SUPPORTED_DTYPES, ops.FLOATING_DTYPES | {"int32", "int8", "uint8"})
+    self.assertEqual(
+        ops.FLOATING_DTYPES,
+        {"float32", "fp32", "bfloat16", "bf16", "float16", "fp16", "float64", "fp64", "float8_e4m3fn", "float8_e5m2"},
+    )
+    self.assertEqual(ops.SUPPORTED_DTYPES, ops.FLOATING_DTYPES | {"int32", "int64", "int8", "uint8", "bool"})
 
   def test_all_twelve_protocol_ops_produce_expected_tuples_on_numpy_and_jax(self):
     rng = np.random.default_rng(7)
@@ -103,6 +120,40 @@ class OpsSchemaAndParityTest(unittest.TestCase):
     self.assertEqual(np.dtype(got_jax.dtype), np.dtype(ml_dtypes.bfloat16))
     np.testing.assert_array_equal(got_np, expected)
     np.testing.assert_array_equal(np.asarray(got_jax), expected)
+
+  def test_cast_accepts_dtype_aliases_and_64_bit_and_bool_dtypes(self):
+    x = np.array([-1.5, 0.0, 2.25], dtype=np.float32)
+    # A short alias names the same dtype as its long spelling on both backends.
+    for alias, np_dt in (("fp32", np.float32), ("bf16", ml_dtypes.bfloat16), ("fp16", np.float16)):
+      op = [{"cast": {"src_dtype": "float32", "dst_dtype": alias}}]
+      for got in (ops.execute(op, np, (x,))[0], ops.execute(op, jnp, (jnp.asarray(x),))[0]):
+        self.assertEqual(np.dtype(got.dtype), np.dtype(np_dt))
+        np.testing.assert_array_equal(np.asarray(got), x.astype(np_dt))
+    # An alias also satisfies the strict src_dtype check.
+    widened = ops.execute([{"cast": {"src_dtype": "bf16", "dst_dtype": "fp32"}}], np, (x.astype(ml_dtypes.bfloat16),))
+    self.assertEqual(widened[0].dtype, np.dtype(np.float32))
+    np.testing.assert_array_equal(widened[0], x)
+
+    wide_cases = (
+        ("float64", np.array([-1.5, 0.0, 2.25], dtype=np.float64)),
+        ("fp64", np.array([-1.5, 0.0, 2.25], dtype=np.float64)),
+        ("int64", np.array([-1, 0, 2], dtype=np.int64)),
+        ("bool", np.array([True, False, True])),
+    )
+    for name, want in wide_cases:
+      op = [{"cast": {"src_dtype": "float32", "dst_dtype": name}}]
+      got_np = ops.execute(op, np, (x,))[0]
+      self.assertEqual(got_np.dtype, want.dtype, name)
+      np.testing.assert_array_equal(got_np, want, err_msg=name)
+      with jax.enable_x64(True):
+        got_jax = ops.execute(op, jnp, (jnp.asarray(x),))[0]
+      self.assertEqual(np.dtype(got_jax.dtype), want.dtype, name)
+      np.testing.assert_array_equal(np.asarray(got_jax), want, err_msg=name)
+
+    # Without x64, JAX would return 32 bits for a 64-bit cast, so the cast fails instead.
+    for name in ("float64", "fp64", "int64"):
+      with jax.enable_x64(False), self.assertRaisesRegex(ValueError, "jax_enable_x64"):
+        ops.execute([{"cast": {"src_dtype": "float32", "dst_dtype": name}}], jnp, (jnp.asarray(x),))
 
   def test_quantize_fp8_matches_quantize_weight_per_channel_and_flat_maps(self):
     rng = np.random.default_rng(11)
@@ -192,14 +243,15 @@ class OpsSchemaAndParityTest(unittest.TestCase):
         {"reshape": {"src_shape": [2, 3], "dst_shape": [2, 4]}},
         {"reshape": {"src_shape": [-1, 3], "dst_shape": [2, 3]}},
         {"scale": {"factor": 0.0}},
-        {"cast": {"src_dtype": "float64", "dst_dtype": "float32"}},
+        {"cast": {"src_dtype": "float128", "dst_dtype": "float32"}},
+        {"cast": {"src_dtype": "fp8", "dst_dtype": "float32"}},
         {"cast": {"src_dtype": ["float32"], "dst_dtype": "float32"}},
         {"quantize_fp8": {"channel_axis": 2, "fp8_dtype": ["float8_e4m3fn"]}},
         {"quantize_fp8": {"channel_axis": 2, "fp8_dtype": "float8_e4m3fn", "input_dtype": {}}},
         {"add": {"value": float("nan")}},
         {"add": {"value": True}},
         {"quantize_fp8": {"channel_axis": 2, "fp8_dtype": "float32"}},
-        {"quantize_fp8": {"channel_axis": 2, "fp8_dtype": "float8_e4m3fn", "scale_dtype": "float64"}},
+        {"quantize_fp8": {"channel_axis": 2, "fp8_dtype": "float8_e4m3fn", "scale_dtype": "complex64"}},
         {"quantize_fp8": {"channel_axis": 2, "fp8_dtype": "float8_e4m3fn", "unknown": 1}},
         {"unknown_op": {"axis": 0}},
     ]
@@ -271,14 +323,29 @@ class ManifestValidationAndInversionTest(unittest.TestCase):
 
   def test_validate_manifest_enforces_showcase3_invariants_and_default_float_dtype(self):
     valid = self._qkv_showcase3_manifest()
-    valid["default_float_dtype"] = "bfloat16"
+    valid.update(default_float_dtype="bf16", model_type="qwen3_5", expert_axis_grouped=False, stripes={"model": 4})
     parsed = ops.validate_manifest(valid)
     self.assertEqual(len(parsed["rules"]), 5)
+    self.assertEqual(parsed["stripes"], {"model": 4})
+    self.assertIs(parsed["expert_axis_grouped"], False)
 
+    # Each case below adds one defect to this minimal manifest, which is valid on its own.
+    header = {"schema_version": "weight_mapping", "rules": []}
+    self.assertEqual(ops.validate_manifest(header)["rules"], [])
     invalid_cases = [
-        {"rules": [], "default_float_dtype": "int32"},
-        {"rules": [], "dropped_keys": ["__tmp__:x"]},
-        {"rules": [], "tied_keys": [["a", "__tmp__:x"]]},
+        {"default_float_dtype": "int32"},
+        {"unknown_future_field": 1},
+        {"expert_axis_grouped": None},
+        {"expert_axis_grouped": "true"},
+        {"stripes": None},
+        {"tied_keys": None},
+        {"dropped_keys": None},
+        {"stripes": {"model": 0}},
+        {"stripes": {"model": True}},
+        {"stripes": {"": 2}},
+        {"stripes": [2]},
+        {"dropped_keys": ["__tmp__:x"]},
+        {"tied_keys": [["a", "__tmp__:x"]]},
         {"rules": [{"source_keys": ["a"], "target_keys": ["__tmp__:"], "ops": []}]},
         {"rules": [{"source_keys": ["a", "a"], "target_keys": ["b"], "ops": []}]},
         {"rules": [{"source_keys": ["a"], "target_keys": ["__tmp__:x", "real_y"], "ops": []}]},
@@ -305,7 +372,13 @@ class ManifestValidationAndInversionTest(unittest.TestCase):
     ]
     for bad in invalid_cases:
       with self.assertRaises(errors.PlanError, msg=f"Did not reject {bad!r}") as ctx:
-        ops.validate_manifest(bad)
+        ops.validate_manifest({**header, **bad})
+      self.assertEqual(ctx.exception.kind, "invalid_rule")
+
+    # schema_version and rules are both required, so neither is filled in when absent.
+    for missing_key, incomplete in (("schema_version", {"rules": []}), ("rules", {"schema_version": "weight_mapping"})):
+      with self.assertRaisesRegex(errors.PlanError, missing_key) as ctx:
+        ops.validate_manifest(incomplete)
       self.assertEqual(ctx.exception.kind, "invalid_rule")
 
   def test_invert_manifest_on_chain_free_manifest(self):
