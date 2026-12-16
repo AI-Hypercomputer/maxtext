@@ -39,7 +39,13 @@ from jax.sharding import PartitionSpec as P
 from maxtext.common import common_types as ctypes
 from maxtext.common.common_types import ShardMode
 from maxtext.configs import types as maxtext_types
-from maxtext.configs.types import A2A_QUANT_FORMATS, A2A_QUANT_SUPPORTED, parse_a2a_quant_method
+from maxtext.configs.types import (
+    A2A_QUANT_FORMATS,
+    A2A_QUANT_SUPPORTED,
+    TEGroupedGemmQuantizationType,
+    TEMoEDispatchQuantization,
+    parse_a2a_quant_method,
+)
 from maxtext.kernels import megablox as mblx
 from maxtext.kernels import moe_combine_tc
 from maxtext.kernels import sort_activations
@@ -223,6 +229,47 @@ def _get_te_moe_weight_layout_kwargs(moe_fn) -> dict[str, bool]:
   if "cudnn_native_weight_layout" in inspect.signature(moe_fn).parameters:
     return {"cudnn_native_weight_layout": False}
   return {}
+
+
+def _resolve_te_moe_dispatch_quantization(
+    moe_fn, mode: TEMoEDispatchQuantization, te_gmm_quantization: str, hidden_size: int
+) -> TEMoEDispatchQuantization:
+  """Resolve te_moe_dispatch_quantization (AUTO, BF16 or MXFP8) to BF16 or MXFP8."""
+  mode = TEMoEDispatchQuantization(mode)
+  if mode == TEMoEDispatchQuantization.BF16:
+    return TEMoEDispatchQuantization.BF16
+  unmet = []
+  if te_gmm_quantization != TEGroupedGemmQuantizationType.TE_MXFP8:
+    unmet.append("te_gmm_quantization=te_mxfp8")
+  if hidden_size % 512 != 0:
+    unmet.append(f"a hidden size divisible by 512 (got {hidden_size})")
+  if moe_fn is None or "dispatch_quantizer" not in inspect.signature(moe_fn).parameters:
+    unmet.append("a TransformerEngine whose te_moe.moe accepts dispatch_quantizer")
+  if not unmet:
+    return TEMoEDispatchQuantization.MXFP8
+  if mode == TEMoEDispatchQuantization.MXFP8:
+    raise ValueError(f"te_moe_dispatch_quantization=mxfp8 requires {', '.join(unmet)}.")
+  return TEMoEDispatchQuantization.BF16
+
+
+def _get_te_moe_dispatch_quantizer_kwargs(
+    moe_fn, mode: TEMoEDispatchQuantization, te_gmm_quantization: str, hidden_size: int
+) -> dict:
+  """Return the TE MoE dispatch_quantizer kwarg that dispatches MXFP8 (E4M3, rowwise) tokens, if selected."""
+  resolved = _resolve_te_moe_dispatch_quantization(moe_fn, mode, te_gmm_quantization, hidden_size)
+  if resolved != TEMoEDispatchQuantization.MXFP8:
+    return {}
+  from transformer_engine.jax.quantize import (  # pylint: disable=import-outside-toplevel
+      QuantizeLayout,
+      QuantizerFactory,
+      ScalingMode,
+  )
+
+  return {
+      "dispatch_quantizer": QuantizerFactory.create(
+          scaling_mode=ScalingMode.MXFP8_1D_SCALING, q_dtype=jnp.float8_e4m3fn, q_layout=QuantizeLayout.ROWWISE
+      )
+  }
 
 
 @jax.custom_vjp
@@ -9795,6 +9842,9 @@ class RoutedMoE(nnx.Module):
     checkpoint_kwargs = _get_te_moe_checkpoint_kwargs(te_moe.moe)
     cudnn_gmm_fusion_kwargs = _get_te_moe_cudnn_gmm_fusion_kwargs(self.config.te_moe_disable_cudnn_gmm_fusion)
     weight_layout_kwargs = _get_te_moe_weight_layout_kwargs(te_moe.moe)
+    dispatch_quantizer_kwargs = _get_te_moe_dispatch_quantizer_kwargs(
+        te_moe.moe, self.config.te_moe_dispatch_quantization, self.config.te_gmm_quantization, inputs.shape[-1]
+    )
 
     # Older TE versions take the router arguments directly and do not return expert counts.
     supports_router_info = hasattr(te_moe, "RouterComputationInfo")
@@ -9883,6 +9933,7 @@ class RoutedMoE(nnx.Module):
         **cudnn_gmm_fusion_kwargs,
         **weight_layout_kwargs,
         **checkpoint_kwargs,
+        **dispatch_quantizer_kwargs,
     )
     if supports_router_info:
       output, lb_loss, total_recv_tokens, expert_counts = te_moe_outputs

@@ -24,6 +24,7 @@ import os
 import socket
 import re
 import subprocess
+import sys
 import time
 from typing import Any
 
@@ -1567,6 +1568,15 @@ def maybe_bootstrap_te_moe(config, mesh, shaped_batch):
   )
   drop_on_overflow = recv_capacity_per_rank < worst_case_recv_capacity_per_rank
   hidden_dim = config.moe_expert_input_dim if config.moe_expert_input_dim > 0 else config.emb_dim
+  # pylint: disable-next=import-outside-toplevel
+  from maxtext.layers.moe import _resolve_te_moe_dispatch_quantization
+
+  # Only for the log line below; the MoE layer resolves (and validates) it again when it calls te_moe.moe.
+  te_moe_fn = getattr(sys.modules.get("transformer_engine.jax.moe"), "moe", None)
+  dispatch_mode = getattr(config, "te_moe_dispatch_quantization", "bf16")
+  dispatch_quantization = _resolve_te_moe_dispatch_quantization(
+      te_moe_fn, dispatch_mode, getattr(config, "te_gmm_quantization", ""), hidden_dim
+  )
 
   signature = (
       jax.process_count(),
@@ -1592,7 +1602,9 @@ def maybe_bootstrap_te_moe(config, mesh, shaped_batch):
         f"world={jax.process_count()} rank={jax.process_index()} ep={ep_size} "
         f"num_experts={config.num_experts} max_tokens_per_rank={max_tokens_per_rank} "
         f"recv_capacity_per_rank={recv_capacity_per_rank} hidden_dim={hidden_dim} "
-        f"recv_capacity_factor={recv_capacity_factor} drop_on_overflow={drop_on_overflow}"
+        f"recv_capacity_factor={recv_capacity_factor} drop_on_overflow={drop_on_overflow} "
+        f"dispatch_quantization={dispatch_quantization.value} "
+        f"(te_moe_dispatch_quantization={getattr(dispatch_mode, 'value', dispatch_mode)})"
     )
     ep_bootstrap(
         world_size=jax.process_count(),

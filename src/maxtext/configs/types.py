@@ -95,6 +95,14 @@ class TEGroupedGemmQuantizationType(str, Enum):
   TE_MXFP8 = "te_mxfp8"
 
 
+class TEMoEDispatchQuantization(str, Enum):
+  """Token precision of the TE MoE expert-parallel dispatch."""
+
+  AUTO = "auto"  # MXFP8 when its requirements are met, else BF16
+  BF16 = "bf16"
+  MXFP8 = "mxfp8"
+
+
 class MoEQuantDtype(str, Enum):
   """Quantized storage dtype of the routed-MoE expert weights (`wi_0` / `wi_1` / fused `wi`, `wo`)."""
 
@@ -2021,6 +2029,15 @@ class MoEGeneral(BaseModel):
   te_moe_quantize_before_fsdp_all_gather: bool = Field(
       False,
       description="Quantize TE MoE weight shards before the FSDP all-gather; false quantizes after gathering.",
+  )
+  te_moe_dispatch_quantization: TEMoEDispatchQuantization = Field(
+      TEMoEDispatchQuantization.AUTO,
+      description=(
+          "Token precision of the TE MoE EP dispatch. 'mxfp8' quantizes tokens to MXFP8 (E4M3) before the dispatch"
+          " and FC1 consumes them directly; it requires te_gmm_quantization=te_mxfp8, a hidden size divisible by 512"
+          " and a TransformerEngine with te_moe.moe(..., dispatch_quantizer=...). 'bf16' dispatches unquantized"
+          " tokens. 'auto' selects 'mxfp8' when its requirements are met, else 'bf16'."
+      ),
   )
   te_ep_overflow_check_every_n_steps: PositiveInt = Field(
       20,
@@ -10816,6 +10833,17 @@ class MaxTextConfig(
         raise ValueError(f"moe_use_fused_gmm3d=True requires: {', '.join(unmet)}.")
     if self.te_moe_disable_cudnn_gmm_fusion and not self.te_moe_block:
       raise ValueError("te_moe_disable_cudnn_gmm_fusion=True requires te_moe_block=True.")
+    if self.te_moe_dispatch_quantization == TEMoEDispatchQuantization.MXFP8:
+      if not self.te_moe_block or self.te_gmm_quantization != TEGroupedGemmQuantizationType.TE_MXFP8:
+        raise ValueError(
+            "te_moe_dispatch_quantization=mxfp8 requires te_moe_block=True and te_gmm_quantization=te_mxfp8."
+        )
+      hidden_dim = self.moe_expert_input_dim if self.moe_expert_input_dim > 0 else self.emb_dim
+      if hidden_dim % 512 != 0:
+        raise ValueError(
+            "te_moe_dispatch_quantization=mxfp8 requires the MoE hidden dim (moe_expert_input_dim if > 0, else"
+            f" emb_dim) divisible by 512, got {hidden_dim}."
+        )
     if self.num_experts > 1:
       if self.moe_mlp_dim <= 0:
         raise ValueError("moe_mlp_dim must be positive for MoE models (num_experts > 1)")

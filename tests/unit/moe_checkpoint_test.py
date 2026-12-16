@@ -17,7 +17,15 @@
 # These tests directly exercise the private checkpoint compatibility helper.
 # pylint: disable=protected-access
 
+
+import sys
+from types import SimpleNamespace
+from unittest import mock
+
+import jax.numpy as jnp
+from maxtext.configs.types import TEMoEDispatchQuantization
 from maxtext.layers import moe
+import pytest
 
 
 def test_te_moe_checkpoint_kwargs_for_supported_signature():
@@ -97,3 +105,49 @@ def test_te_moe_weight_layout_is_omitted_for_older_signature():
     pass
 
   assert not moe._get_te_moe_weight_layout_kwargs(te_moe)
+
+
+def _te_moe_with_dispatch_quantizer(*, dispatch_quantizer=None):
+  del dispatch_quantizer
+
+
+def test_te_moe_dispatch_quantization_auto_selects_mxfp8_when_supported():
+  for mode in (TEMoEDispatchQuantization.AUTO, TEMoEDispatchQuantization.MXFP8):
+    resolved = moe._resolve_te_moe_dispatch_quantization(_te_moe_with_dispatch_quantizer, mode, "te_mxfp8", 7168)
+    assert resolved is TEMoEDispatchQuantization.MXFP8
+
+
+def test_te_moe_dispatch_quantization_auto_falls_back_to_bf16():
+  def older_te_moe():
+    pass
+
+  for moe_fn, te_gmm_quantization, hidden_size in (
+      (_te_moe_with_dispatch_quantizer, "te_no_quant", 7168),
+      (_te_moe_with_dispatch_quantizer, "te_mxfp8", 2880),
+      (older_te_moe, "te_mxfp8", 7168),
+  ):
+    resolved = moe._resolve_te_moe_dispatch_quantization(moe_fn, "auto", te_gmm_quantization, hidden_size)
+    assert resolved is TEMoEDispatchQuantization.BF16
+    with pytest.raises(ValueError, match="te_moe_dispatch_quantization=mxfp8 requires"):
+      moe._resolve_te_moe_dispatch_quantization(moe_fn, "mxfp8", te_gmm_quantization, hidden_size)
+  resolved = moe._resolve_te_moe_dispatch_quantization(_te_moe_with_dispatch_quantizer, "bf16", "te_mxfp8", 7168)
+  assert resolved is TEMoEDispatchQuantization.BF16
+
+
+def test_te_moe_dispatch_quantizer_is_omitted_for_bf16():
+  assert not moe._get_te_moe_dispatch_quantizer_kwargs(_te_moe_with_dispatch_quantizer, "bf16", "te_mxfp8", 7168)
+
+
+def test_te_moe_dispatch_quantizer_is_mxfp8_e4m3_rowwise():
+  # Stub only transformer_engine.jax.quantize, so the MXFP8 branch runs without TransformerEngine installed.
+  quantize = SimpleNamespace(
+      QuantizerFactory=mock.Mock(),
+      ScalingMode=SimpleNamespace(MXFP8_1D_SCALING="MXFP8_1D_SCALING"),
+      QuantizeLayout=SimpleNamespace(ROWWISE="ROWWISE"),
+  )
+  with mock.patch.dict(sys.modules, {"transformer_engine.jax.quantize": quantize}):
+    kwargs = moe._get_te_moe_dispatch_quantizer_kwargs(_te_moe_with_dispatch_quantizer, "auto", "te_mxfp8", 7168)
+  quantize.QuantizerFactory.create.assert_called_once_with(
+      scaling_mode="MXFP8_1D_SCALING", q_dtype=jnp.float8_e4m3fn, q_layout="ROWWISE"
+  )
+  assert kwargs == {"dispatch_quantizer": quantize.QuantizerFactory.create.return_value}

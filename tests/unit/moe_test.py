@@ -167,6 +167,7 @@ class FixedRandomRouterTest(unittest.TestCase):
         dtype=jnp.float32,
         mlp_activations=("silu", "linear"),
         te_moe_quantize_before_fsdp_all_gather=False,
+        te_moe_dispatch_quantization="auto",
         model_name="test",
         decoder_block="default",
         norm_topk_prob=False,
@@ -209,6 +210,9 @@ class FixedRandomRouterTest(unittest.TestCase):
         mock.patch.dict("sys.modules", modules),
         mock.patch.object(moe, "_get_te_moe_checkpoint_kwargs", return_value={}),
         mock.patch.object(moe, "_get_te_moe_weight_layout_kwargs", return_value={}),
+        mock.patch.object(
+            moe, "_get_te_moe_dispatch_quantizer_kwargs", return_value={"dispatch_quantizer": "q"}
+        ) as get_dispatch_quantizer,
         mock.patch.object(moe.max_utils, "get_te_moe_recv_capacity_per_rank", return_value=64),
         # Patch the TE-importing singular method so the real (static) get_moe_block_quantizer_sets runs without TE.
         mock.patch.object(
@@ -231,6 +235,9 @@ class FixedRandomRouterTest(unittest.TestCase):
       np.testing.assert_array_equal(info.routing_indices, expected_indices)
       np.testing.assert_allclose(info.routing_weights, expected_weights)
       self.assertFalse(backend.call_args.kwargs["collect_expert_counts"])
+      # The dispatch quantizer is resolved from the config and the token hidden size, and reaches the TE backend.
+      get_dispatch_quantizer.assert_called_with(backend, "auto", "te_no_quant", 4)
+      self.assertEqual(backend.call_args.kwargs["dispatch_quantizer"], "q")
       self.assertTrue(np.all(np.diff(np.sort(np.asarray(info.routing_indices), axis=-1), axis=-1) > 0))
       for missing in ("RoutingMapInfo", "RouterComputationInfo"):
         with self.subTest(missing=missing):

@@ -430,6 +430,38 @@ class ConfigTest(absltest.TestCase):
         with self.assertRaises(pydantic.ValidationError):
           types.MaxTextConfig(**{**common, **overrides})
 
+  def test_te_moe_dispatch_quantization_validation(self):
+    common = {
+        "run_name": "test",
+        "num_experts": 2,
+        "base_moe_mlp_dim": 7168,
+        "first_num_dense_layers": 1,
+        "sparse_matmul": True,
+        "prefuse_moe_weights": True,
+        "te_moe_block": True,
+        "te_gmm_quantization": "te_mxfp8",
+        "override_logical_axis_rules": True,
+    }
+    self.assertIs(types.MaxTextConfig(**common).te_moe_dispatch_quantization, types.TEMoEDispatchQuantization.AUTO)
+    for mode in types.TEMoEDispatchQuantization:
+      with self.subTest(mode=mode):
+        config = types.MaxTextConfig(**common, te_moe_dispatch_quantization=mode.value)
+        self.assertIs(config.te_moe_dispatch_quantization, mode)
+    for overrides in (
+        {"te_gmm_quantization": "te_no_quant"},
+        {"te_moe_block": False},
+        {"te_moe_dispatch_quantization": "fp8"},
+    ):
+      with self.subTest(overrides=overrides):
+        with self.assertRaises(pydantic.ValidationError):
+          types.MaxTextConfig(**{**common, "te_moe_dispatch_quantization": "mxfp8", **overrides})
+    # The MoE hidden dim must be a multiple of 512 (checked at config time, not during tracing).
+    with self.assertRaisesRegex(pydantic.ValidationError, "divisible by 512, got 2880"):
+      types.MaxTextConfig(**common, te_moe_dispatch_quantization="mxfp8", moe_expert_input_dim=2880)
+    # Also checked for dense models.
+    with self.assertRaisesRegex(pydantic.ValidationError, "requires te_moe_block=True"):
+      types.MaxTextConfig(run_name="test", num_experts=1, te_moe_dispatch_quantization="mxfp8")
+
   def test_te_moe_block_uses_ragged_buffer_factor_validation(self):
     common_config = {
         "run_name": "test",
