@@ -232,20 +232,24 @@ jobs:
                           parent = os.path.dirname(target)
                           os.makedirs(parent, exist_ok=True)
                           try:
-                              os.chmod(parent, 0o777)
+                              os.chmod(parent, 0o755)
                           except Exception:
                               pass
-                          if os.path.exists(target):
+                          if os.path.lexists(target):
                               try:
-                                  os.chmod(target, 0o777)
-                                  if os.path.isfile(target) or os.path.islink(target):
+                                  if os.path.islink(target):
+                                      os.remove(target)
+                                  elif os.path.isdir(target):
+                                      os.chmod(target, 0o755)
+                                  else:
+                                      os.chmod(target, 0o644)
                                       os.remove(target)
                               except Exception:
                                   pass
                           if member.isdir():
                               os.makedirs(target, exist_ok=True)
                               try:
-                                  os.chmod(target, 0o777)
+                                  os.chmod(target, 0o755)
                               except Exception:
                                   pass
                           else:
