@@ -2867,6 +2867,24 @@ class OLoraUpProjShardingTest(absltest.TestCase):
         self.assertEqual(tuple(o_a_spec), expected_o_a)
         self.assertEqual(tuple(o_b_spec), expected_o_b)
 
+  def test_cp_as_ep_dualcore_custom_mesh_and_rule(self):
+    """Tests that `custom_mesh_and_rule=cp-as-ep-dualcore` loads with `fsdp` innermost."""
+    cfg = pyconfig.initialize(
+        [
+            "",
+            get_test_config_path(),
+            "run_name=test_cp_as_ep_dualcore",
+            "skip_jax_distributed_system=True",
+            "custom_mesh_and_rule=cp-as-ep-dualcore",
+            "ici_fsdp_parallelism=-1",
+            "ici_context_parallelism=1",
+            "ici_expert_parallelism=1",
+        ]
+    )
+    self.assertEqual(list(cfg.mesh_axes), ["data", "stage", "context", "expert", "fsdp"])
+    rules_map = dict(cfg.logical_axis_rules)
+    self.assertEqual(list(rules_map["engram_vocab"]), ["context", "expert", "fsdp"])
+
 
 if __name__ == "__main__":
   absltest.main()

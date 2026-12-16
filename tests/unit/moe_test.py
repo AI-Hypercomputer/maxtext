@@ -9448,6 +9448,39 @@ class LiveMoeDroppedFracPipelineTest(parameterized.TestCase):
       # ragged_buffer_factor=0.5 caps capacity at 0.25, dropping 3/4 = 0.75 of assignments.
       self.assertAlmostEqual(float(dropped[0][0]), 0.75, places=5)
 
+  def test_cp_as_ep_dualcore_expert_parallelism_name(self):
+    """Verifies `cp-as-ep-dualcore` sets `fsdp` innermost and maps RoutedMoE EP to ('context', 'expert')."""
+    cfg = _tiny_deepseek_config(
+        "cp_as_ep_dualcore_ep_name",
+        custom_mesh_and_rule="cp-as-ep-dualcore",
+        ici_context_parallelism=1,
+        ici_fsdp_parallelism=-1,
+        ici_expert_parallelism=1,
+        num_experts=4,
+        num_experts_per_tok=2,
+        base_emb_dim=64,
+        base_mlp_dim=64,
+        base_moe_mlp_dim=64,
+        max_target_length=8,
+        per_device_batch_size=1.0,
+        skip_jax_distributed_system=True,
+    )
+    self.assertEqual(list(cfg.mesh_axes), ["data", "stage", "context", "expert", "fsdp"])
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      block = moe.RoutedMoE(
+          config=cfg,
+          num_experts=cfg.num_experts,
+          num_experts_per_tok=cfg.num_experts_per_tok,
+          mesh=mesh,
+          kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+          kernel_axes=("embed", "mlp"),
+          intermediate_dim=cfg.moe_mlp_dim,
+          dtype=cfg.dtype,
+          rngs=nnx.Rngs(params=0),
+      )
+    self.assertEqual(block._expert_parallelism_name, ("context", "expert"))  # pylint: disable=protected-access
+
   def test_sparse_matmul_dropped_frac_cp_as_ep_multiaxis(self):
     """Verifies global_dropped_frac handles multi-axis tuple EP names (`cp-as-ep`)."""
     if jax.device_count() < 4:

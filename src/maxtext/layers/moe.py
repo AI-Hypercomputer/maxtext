@@ -2715,6 +2715,7 @@ class RoutedMoE(nnx.Module):
       self._expert_parallelism_name = tuple(expert_axes)
     elif self.config.custom_mesh_and_rule in (
         ctypes.CustomRule.CP_AS_EP,
+        ctypes.CustomRule.CP_AS_EP_DUALCORE,
         ctypes.CustomRule.CP_AS_EP_DENSE_NO_CP,
         ctypes.CustomRule.CP_AS_EP_DENSE_FSDP,
     ):
