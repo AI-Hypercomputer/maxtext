@@ -60,6 +60,7 @@ from orbax.checkpoint.path import step as orbax_step
 
 from maxtext.common import checkpoint_context
 from maxtext.common import checkpointing
+from maxtext.common import grain_utility
 from maxtext.input_pipeline.multihost_dataloading import MultiHostDataLoadIterator
 from maxtext.input_pipeline.synthetic_data_processing import SyntheticDataIterator
 from maxtext.trainers.diloco.decoupled import snapshot as snapshot_lib
@@ -200,6 +201,11 @@ def omitted_learners(checkpoint_dir: str, step: int) -> frozenset[int]:
 def snapshot_syncer_timestamp(checkpoint_dir: str, step: int) -> CompositeTimestamp:
   """The exact syncer timestamp of the snapshot at `step`, read from the metadata of `outer/<step>` alone."""
   return CompositeTimestamp.from_dict(_outer_metadata(epath.Path(checkpoint_dir) / OUTER_DIRECTORY, step)["syncer_ts"])
+
+
+def finalized_learner_steps(checkpoint_dir: str, learner_id: int) -> list[int]:
+  """Ascending steps of learner `learner_id` that Orbax finalized."""
+  return _finalized_steps(epath.Path(checkpoint_dir) / learner_directory_name(learner_id))
 
 
 def learner_checkpoint_meta(checkpoint_dir: str, learner_id: int, step: int) -> LearnerCheckpointMeta:
@@ -397,6 +403,23 @@ class LearnerCheckpointer(_ParticipantCheckpointer):
       )
     meta = cast(LearnerCheckpointMetaDict, _step_metadata(self.directory, step))
     return restored["items"], LearnerCheckpointMeta.from_dict(meta)
+
+  def restore_data_iterator(self, step: int, data_iterator: DataIterator) -> bool:
+    """Moves a Grain `data_iterator` to its position saved at `step`, without reading the train state.
+
+    E.g. for a learner that resumes from a peer's state rather than its own, but keeps its own data shard.
+
+    Returns:
+      Whether a position was restored: False unless the data is Grain's and the step saved its iterator.
+    """
+    if self._config.dataset_type != "grain" or not (self.directory / str(step) / "iter").exists():
+      return False
+    with orbax_process_lock():
+      checkpointable = grain_utility.for_restore(
+          self._manager, step, data_iterator, self._config.expansion_factor_real_data
+      )
+      self._manager.load_checkpointables(step, {"iter": checkpointable})
+    return True
 
 
 @dataclasses.dataclass(frozen=True)

@@ -50,8 +50,8 @@ Coordinated checkpoints (`snapshot`):
 * `SyncerPolicyBase.restore` continues the syncer from a snapshot at S, merging each logged in-flight update in the
   quorum that consumed it. A snapshot whose syncer timestamp already completes the budget (`is_complete`) ends the
   restored run at once: no outer step follows it, so restored learners would wait for one until the transport timeout.
-* `QuorumDecision.membership_epochs` lets the syncer report every peer recovery to the snapshot manager before it
-  records the recovered learner's messages.
+* `QuorumDecision.membership_epochs` lets the syncer report a peer recovery that it was not told of to the snapshot
+  manager before it records the recovered learner's messages, and leave out the messages of incarnations that failed.
 """
 
 from __future__ import annotations
@@ -326,11 +326,13 @@ class QuorumDecision(Generic[ToSyncerT]):
     syncer_ts: The syncer's timestamp after this step; stamp every syncer -> learner envelope of the step with it.
     grace_wait_seconds: How long the syncer waited between reaching the minimum quorum and this decision.
     membership_epochs: Every learner's `SyncerPolicyBase.membership_epochs` entry, read after the quorum's mailboxes
-      were inspected: each merged envelope was sent in its learner's epoch or an earlier one. Before `record_quorum`,
-      report each participant to the snapshot manager as failed if its epoch is not the one it was last reported under
-      (unless it is reported failed already), then as rejoined if it is reported failed, remembering its epoch. So a
-      peer recovery that no poll saw is still reported; at worst a participant that failed after sending is reported
-      failed before its message is recorded.
+      were inspected: each merged envelope was sent in its learner's epoch or an earlier one. A syncer that reports
+      each failure (going offline) and rejoin (with its epoch) to the snapshot manager as it happens handles each
+      participant before `record_quorum`: it leaves out the envelope of a participant still reported failed, or whose
+      epoch is older than the one it was last reported under, as a failed incarnation's (sent before the failure,
+      it acks nothing and needs no replay); and it reports a participant whose epoch is newer as failed, then
+      rejoined, remembering the epoch. So a peer recovery it was not told of is still reported, and a recovering
+      learner is never tracked again before it rejoins.
   """
 
   syncer_step: int

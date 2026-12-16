@@ -449,6 +449,22 @@ class CoordinatedCheckpointingTest(absltest.TestCase):
         learner.restore(4, _abstract(self.states[i]), fresh[i])
     self.assertEqual([next(iterator) for iterator in fresh], [3, 7])
 
+  def test_a_learner_restores_its_data_position_alone(self):
+    iterator = iter(grain.MapDataset.range(100).to_iter_dataset())
+    for _ in range(5):
+      next(iterator)
+    with self._learner_checkpointer(1, dataset_type=DatasetType.GRAIN) as learner:
+      learner.save(4, self.states[1], iterator, _meta(1, 4))
+    self.assertEqual((cc.finalized_learner_steps(self.root, 1), cc.finalized_learner_steps(self.root, 0)), ([4], []))
+    # E.g. a learner that resumes from a peer's state, but reads its own shard on.
+    fresh = iter(grain.MapDataset.range(100).to_iter_dataset())
+    with self._learner_checkpointer(1, dataset_type=DatasetType.GRAIN) as learner:
+      self.assertTrue(learner.restore_data_iterator(4, fresh))
+    self.assertEqual(next(fresh), 5)
+    with self._learner_checkpointer(1) as learner:  # Synthetic data has no saved position.
+      self.assertFalse(learner.restore_data_iterator(4, fresh))
+    self.assertEqual(next(fresh), 6)
+
   def test_syncer_and_learner_threads_save_concurrently(self):
     steps = tuple(range(_PERIOD, 9 * _PERIOD, _PERIOD))
     learners = [self._learner_checkpointer(i) for i in range(_NUM_LEARNERS)]

@@ -25,6 +25,7 @@ import contextlib
 import dataclasses
 import functools
 import json
+import os
 import shutil
 import tempfile
 import threading
@@ -43,6 +44,7 @@ from maxtext.common import metric_logger
 from maxtext.configs import pyconfig
 from maxtext.configs.types import OuterMergeMethod
 from maxtext.trainers.diloco import threaded_diloco
+from maxtext.trainers.diloco.decoupled import coordinated_checkpointing
 from maxtext.trainers.diloco.decoupled import outer_step
 from maxtext.trainers.diloco.decoupled import policy as policy_lib
 from maxtext.trainers.diloco.decoupled import syncer_mesh
@@ -742,6 +744,40 @@ class RecoveryEndToEndTest(parameterized.TestCase):
     self.assertEqual([i for i, _ in run.rejoins], [1])
     self.assertEqual(run.slice_waits, {})
     self._assert_monotonic_syncer_clock(run)
+
+  def test_a_fragment_lost_after_a_snapshot_logged_it_leaves_every_saved_step_restorable(self):
+    """With checkpointing: learner 1's host is lost once a decision logged its fragment in a snapshot in progress."""
+    real_pull, lost, pending = threaded_diloco.OuterSyncer._pull, [], []  # pylint: disable=protected-access
+
+    def pull(syncer, decision, offline_counts):
+      decision, pulled = real_pull(syncer, decision, offline_counts)
+      envelope = decision.participating_envelopes.get(1)
+      snapshots = syncer.snapshots
+      with snapshots._lock:  # pylint: disable=protected-access
+        manager = snapshots._manager  # pylint: disable=protected-access
+        logged = not lost and envelope is not None and 1 in manager.copies_needed({1: envelope})
+        if logged:
+          stamp = envelope.timestamp.vector_ts.syncer_step  # Snapshots it is not the ack of log it.
+          pending.extend(s for s in manager.in_progress_steps if 1 in manager.pending_acks(s) and stamp < s)
+      if logged:  # Its pull fails once waited for, off the decision thread, after `_report` logged it.
+        lost.append(decision.syncer_step)
+        broken = {key: mock.Mock(**{"block_until_ready.side_effect": _slice_down(1)}) for key in pulled[0][1]}
+        pulled = [{**fragments, 1: broken} for fragments in pulled]
+      return decision, pulled
+
+    self.enter_context(mock.patch.object(threaded_diloco.OuterSyncer, "_pull", pull))
+    run = _Run(self, outage=0).run("steps=12", "enable_checkpointing=true", "checkpoint_period=2", *_ELASTIC)
+    self.assertLen(lost, 1)
+    self.assertEqual([i for i, _ in run.rejoins], [1])  # Taken offline, it recovered from a peer.
+    directory = f"{self.output_dir}/threaded_diloco_unit/checkpoints"
+    outer_steps = sorted(int(name) for name in os.listdir(f"{directory}/outer") if name.isdigit())
+    self.assertTrue(pending and set(pending) <= set(outer_steps), (pending, outer_steps))
+    for step in pending:  # Saved without the lost fragment: learner 1 restores from a peer.
+      self.assertIn(1, coordinated_checkpointing.omitted_learners(directory, step))
+    for step in outer_steps:  # Every outer step is consistent, so a restart may resume from any.
+      kept = set(range(_NUM_LEARNERS)) - coordinated_checkpointing.omitted_learners(directory, step)
+      for i in kept:
+        self.assertIn(step, coordinated_checkpointing.finalized_learner_steps(directory, i), (step, i))
 
   def test_streaming_learner_slice_down_still_stops_the_run(self):
     """Under the lockstep policy a learner cannot rejoin: a slice-down aborts the run, elasticity or not."""

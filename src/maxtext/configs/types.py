@@ -9412,6 +9412,18 @@ class MaxTextConfig(
           f"diloco_syncer_mesh_shape {mesh_shape} needs one size per learner mesh axis (mesh_axes without 'diloco'):"
           f" {learner_axes}."
       )
+    if mesh_shape and self.enable_checkpointing:
+      # The outer checkpoints assemble the outer state on a syncer mesh in the learners' transfer layout, which depends
+      # on the mesh shape. The learner mesh's shape, as `maxtext_utils.create_device_mesh` fills it in.
+      num_slices = max(self.num_slices, 1)
+      ici = max_utils.fill_unspecified_mesh_axes(list(self.ici_parallelism), self.num_target_devices // num_slices, "ICI")
+      dcn = max_utils.fill_unspecified_mesh_axes(list(self.dcn_parallelism), num_slices, "DCN")
+      learner_shape = [i * d for i, d, axis in zip(ici, dcn, self.mesh_axes) if axis != "diloco"]
+      if list(mesh_shape) != learner_shape:
+        raise ValueError(
+            f"enable_checkpointing needs dedicated syncer slices with the learner mesh's shape {learner_shape}, not"
+            f" diloco_syncer_mesh_shape {mesh_shape} (e.g. compact syncer cells); leave it empty."
+        )
 
   @model_validator(mode="after")
   def set_derived_and_validate_values(self) -> "MaxTextConfig":

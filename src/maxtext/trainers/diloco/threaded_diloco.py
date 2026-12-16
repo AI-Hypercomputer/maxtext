@@ -106,6 +106,7 @@ import dataclasses
 import datetime
 import functools
 import threading
+import time
 import traceback
 from typing import Any, Callable, NamedTuple, Sequence
 
@@ -167,6 +168,8 @@ _MAX_PENDING_LOG_TASKS = 64
 _POLL_SECONDS = 0.1
 # Longest a learner blocked at its overlap bound goes without serving peer recoveries.
 _SERVE_SECONDS = 1.0
+# Longest a snapshot save waits between two looks at whether the learners' checkpoints of its step are finalized.
+_MAX_FINALIZE_POLL_SECONDS = 1.0
 
 
 # A learner's own logger writes its TensorBoard run (named after `run_name`) and the console; the outputs with fixed
@@ -674,20 +677,23 @@ class SyncerSnapshots:
   """The syncer's side of the coordinated checkpoints: its causal snapshots and their saves to `outer/`.
 
   The snapshot manager (`snapshot.CausalSnapshotManager`) is not thread-safe and takes the syncer's events in syncer
-  step order, so a lock serializes the syncer's decision thread and the learners' recovery seams (`Learner.quarantine`
-  and `Learner._rejoin`), which report every peer recovery as a failure and a rejoin. Recoveries no seam reported are
-  caught from the decisions' membership epochs (`policy.QuorumDecision.membership_epochs`). Completed snapshots are
-  saved one at a time, in order, on a thread of their own once their outer copies are in, so that saves never hold up
-  a decision.
+  step order, so a lock serializes the syncer's decision thread and the recovery seams (`OuterSyncer.take_offline`, as a
+  learner is quarantined or its host is lost, and `Learner._rejoin`), which report every peer recovery as a failure and
+  a rejoin. Recoveries no seam reported are caught from the decisions' membership epochs
+  (`policy.QuorumDecision.membership_epochs`). Completed snapshots are saved one at a time, in order, on a thread of
+  their own once their outer copies are in and the learners' checkpoints of their step are finalized, so that saves
+  never hold up a decision.
 
   Args:
     num_learners: K.
     checkpoint_period: The snapshot period, in outer steps.
-    channel: The run's channel; saves stop waiting for outer copies once it is aborted.
+    checkpoint_dir: Where the learners save their checkpoints.
+    channel: The run's channel; saves stop waiting once it is aborted.
   """
 
-  def __init__(self, num_learners: int, checkpoint_period: int, channel: InterThreadChannel):
+  def __init__(self, num_learners: int, checkpoint_period: int, checkpoint_dir: str, channel: InterThreadChannel):
     self._manager = snapshot_lib.CausalSnapshotManager(num_learners, checkpoint_period)
+    self._checkpoint_dir = checkpoint_dir
     self._channel = channel
     self._lock = threading.Lock()  # Guards the manager and the fields below.
     self._offline: set[int] = set()  # Reported failed and not rejoined yet.
@@ -788,13 +794,64 @@ class SyncerSnapshots:
       _abort(self._channel, e)
 
   def _save_one(self, snap: snapshot_lib.CausalSnapshot) -> None:
-    """Saves `snap` once its outer copies are in, and releases it."""
+    """Saves `snap` once its outer copies are in and its learners' checkpoints are finalized, and releases it."""
     try:
       params, trace = snap.outer_params.wait(self._channel), snap.outer_trace.wait(self._channel)
+      kept = self._without_lost_logs(snap)
+      self._wait_for_learner_checkpoints(kept)
     except BaseException:
       snap.release()
       raise
-    self.checkpointer.save(dataclasses.replace(snap, outer_params=params, outer_trace=trace))  # Releases `snap`.
+    self.checkpointer.save(dataclasses.replace(kept, outer_params=params, outer_trace=trace))  # Releases `snap`.
+
+  def _without_lost_logs(self, snap: snapshot_lib.CausalSnapshot) -> snapshot_lib.CausalSnapshot:
+    """`snap` omitting every learner whose logged fragments were lost with its host, as if it failed at the step.
+
+    Pulls are asynchronous: a host's loss shows once its fragment is waited for, and the outer step then merges without
+    it (`OuterSyncer._without_lost_fragments`), possibly after the snapshot completed. The learner, taken offline,
+    recovers from a peer, as a restart from the snapshot then has it do.
+    """
+    lost = set()
+    for learner, updates in snap.inflight_log.items():
+      try:
+        jax.block_until_ready([update.payload for update in updates])
+      except jax.errors.JaxRuntimeError as e:
+        if not is_recoverable_slice_down_error(e):
+          raise
+        lost.add(learner)
+    if not lost:
+      return snap
+    max_logging.log(f"Threaded DiLoCo: snapshot {snap.s_ckpt} omits learners {sorted(lost)}, whose host was lost.")
+    return dataclasses.replace(
+        snap,
+        inflight_log={i: () if i in lost else updates for i, updates in snap.inflight_log.items()},
+        ack_order_keys={i: key for i, key in snap.ack_order_keys.items() if i not in lost},
+        failed_learners=snap.failed_learners | lost,
+        unacked_at_flush=snap.unacked_at_flush - lost,
+    )
+
+  def _wait_for_learner_checkpoints(self, snap: snapshot_lib.CausalSnapshot) -> None:
+    """Waits until every learner that acked `snap` has finalized its checkpoint at the snapshot step.
+
+    Saved before them, `outer/<S>` could be finalized first, and a crash in between would leave an outer step that no
+    restart resumes from (`coordinated_checkpointing.prepare_restart` refuses it). Learners the snapshot omits need no
+    checkpoint; nor do those it still waited for at the end of training, whose saves `save_flushed` follows anyway.
+
+    Raises:
+      MailboxAborted: The run stopped meanwhile.
+    """
+    pending, delay = sorted(snap.ack_order_keys), _POLL_SECONDS / 2
+    while True:
+      pending = [
+          i
+          for i in pending
+          if snap.s_ckpt not in coordinated_checkpointing.finalized_learner_steps(self._checkpoint_dir, i)
+      ]
+      if not pending:
+        return
+      self._channel.raise_if_aborted()
+      time.sleep(delay)
+      delay = min(2 * delay, _MAX_FINALIZE_POLL_SECONDS)
 
 
 class OuterSyncer:
@@ -866,24 +923,21 @@ class OuterSyncer:
     self._last_decided: dict[int, int] = {}
     self._outer_done: dict[int, int] = {}
     self._copy_requests = collections.defaultdict(list)
-    # Where the checkpointer assembles the outer state: it needs the learner mesh's shape.
+    # Where the checkpointer assembles the outer state; it has the learner mesh's shape (the config rejects compact
+    # syncer cells with checkpointing).
     self._checkpoint_mesh = placement.per_learner_syncer_meshes[0] if self.stacked else self.target_meshes[0]
     if config.enable_checkpointing:
-      if self._checkpoint_mesh.shape != links[0].mesh.shape:
-        raise ValueError(
-            f"Coordinated checkpoints need syncer meshes of the learner mesh's shape {dict(links[0].mesh.shape)};"
-            f" diloco_syncer_mesh_shape gives {dict(self._checkpoint_mesh.shape)}."
-        )
-      self.snapshots = SyncerSnapshots(self.num_learners, config.checkpoint_period, channel)
+      self.snapshots = SyncerSnapshots(self.num_learners, config.checkpoint_period, config.checkpoint_dir, channel)
     self._restore = restore  # None: the outer state is seeded from a learner's handshake.
-    # The outer parameters at the restored step, for learners restored from checkpoints saved before a catch-up.
+    # The outer parameters at the restored step, for learners restored from checkpoints saved before a catch-up, until
+    # every restored learner has started (`done_with_restored_outer`). Guarded by `_lock`.
     self.restored_outer: dict[int, fragment_transfer.TransferFragment] | None = None
+    self._restored_outer_readers = set() if restore is None else set(restore.learner_metas)
     if restore is not None:
       self._latest_ts = restore.syncer_ts
       self._next_delivery = [restore.step + 1] * self.num_learners
       for learner in restore.omitted:  # Out of the quorums and snapshots until they recover from a peer.
-        self.policy.mark_learner_offline(learner)
-        self.snapshots.learner_failed(learner)
+        self.take_offline(learner)
 
   def run(self) -> None:
     """Blocks until every outer step of the policy's budget has been delivered; re-raises the first failure.
@@ -910,11 +964,11 @@ class OuterSyncer:
           # Pulled before the next decision, which evicts (and so releases) this decision's envelopes.
           decision, pulled = self._pull(decision, offline_counts)
           self.policy.release_consumed(decision)
+          if self.snapshots is not None:  # Before its outer step can deliver it, which may lead to rejoins.
+            self._report(decision, pulled[0])
           with self._lock:
             self._ready[decision.fragment_id].append((decision, pulled))
           self._workers.submit(self._drain, decision.fragment_id)
-          if self.snapshots is not None:
-            self._report(decision, pulled[0])
           syncer_ts = decision.syncer_ts
         if self.snapshots is not None:
           self.snapshots.flush()
@@ -951,6 +1005,13 @@ class OuterSyncer:
         self._copy_outer_state(f, copies)
     self.snapshots.on_decision(decision, fragments, copies)
 
+  def done_with_restored_outer(self, learner_idx: int) -> None:
+    """Drops the restored outer parameters once every restored learner has started from its checkpoint. Thread-safe."""
+    with self._lock:
+      self._restored_outer_readers.discard(learner_idx)
+      if not self._restored_outer_readers:
+        self.restored_outer = None
+
   def _copy_when_due(self, fragment_idx: int, syncer_step: int) -> None:
     """After outer step `syncer_step` of the fragment, copies it for the snapshots that need it as of that step."""
     with self._lock:
@@ -968,10 +1029,13 @@ class OuterSyncer:
     copies[1].fill(fragment_idx, _copy_onto(self._trace[(fragment_idx, 0)], self._checkpoint_mesh))
 
   def take_offline(self, learner_idx: int) -> None:
-    """Excludes learner `learner_idx` from quorums until it is marked online again; thread-safe."""
+    """Excludes learner `learner_idx` from quorums until it is marked online again, and from the snapshots it has not
+    acked until it rejoins (`SyncerSnapshots.learner_rejoined`); thread-safe."""
     with self._lock:
       self._offline_counts[learner_idx] += 1
     self.policy.mark_learner_offline(learner_idx)
+    if self.snapshots is not None:
+      self.snapshots.learner_failed(learner_idx)
 
   def _lost_with_host(self, learner: int, error: jax.errors.JaxRuntimeError) -> bool:
     """With per-learner elasticity, whether reading learner `learner`'s fragment failed as its host went down.
@@ -1119,7 +1183,7 @@ class OuterSyncer:
         self.channel.raise_if_aborted()  # Skip the queued outer steps once the run has stopped.
         if self._drops_lost_fragments:
           decision, pulled = self._without_lost_fragments(decision, pulled)
-        self._outer_step(decision, pulled)
+        self._outer_step(decision, pulled)  # Even without participants: it takes the snapshot copies due after it.
     except BaseException as e:  # pylint: disable=broad-exception-caught
       self._fail(e)
 
@@ -1344,8 +1408,6 @@ class Learner:
     self.syncer.take_offline(self.learner_idx)
     self.channel.reset_participant(self.learner_idx)
     self.run_outputs.set_healthy(self.learner_idx, False)  # It releases the role once its loop has stopped.
-    if self.syncer.snapshots is not None:
-      self.syncer.snapshots.learner_failed(self.learner_idx)
 
   def _rejoin(self) -> None:
     self.syncer.policy.mark_learner_online(self.learner_idx)
@@ -1419,7 +1481,8 @@ class Learner:
     restored = self.restore is not None and self.learner_idx not in self.restore.omitted
     with self.on_mesh():
       # setup_train_loop is not safe to run concurrently; its Orbax loads (a warm start, LoRA adapters) take the
-      # process-wide Orbax lock, as the other threads' coordinated checkpoints do.
+      # process-wide Orbax lock, as the other threads' coordinated checkpoints do. Held for the whole setup, as those
+      # loads are deep inside it: a learner that sets up late (minimum_ready) holds the others' saves meanwhile, once.
       with self.init_lock, coordinated_checkpointing.orbax_process_lock():
         # Goodput of the setup is recorded once per job, by learner 0; its data loader's follows the run's outputs.
         recorder = self.goodput_recorder if self.learner_idx == 0 else None
@@ -1450,6 +1513,8 @@ class Learner:
       if restored:
         abstract = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=x.sharding), state)
         state, meta = self.checkpointer.restore(self.restore.step, abstract, data_iterator)
+      elif self.restore is not None:  # Omitted: its state comes from a peer, its data position from its own saves.
+        self._restore_data_position(data_iterator)
       self._state_shardings = jax.tree.map(lambda x: x.sharding, state)
       params = nnx.state(state.model, nnx.Param)
       manipulator = FragmentedTreeManipulator.create(params, config)
@@ -1501,7 +1566,24 @@ class Learner:
         # cells that would need `SyncerLink.to_learner` to scatter results have no coordinated checkpoints.)
         params = transfer.apply(params, fragment_idx, _copy_onto(fragment, self.mesh))
       nnx.update(state.model, params)
+    self.syncer.done_with_restored_outer(self.learner_idx)
     return start
+
+  def _restore_data_position(self, data_iterator) -> None:
+    """Moves the data iterator of a learner the restored snapshot omitted to its newest saved position.
+
+    It resumes from a peer's state but keeps its own data shard, so it goes on from where its last checkpoint (at or
+    before the restored step, e.g. one saved before it failed to ack) left its iterator, rather than from the start.
+    """
+    # `prepare_restart` deleted its steps after the restored one.
+    steps = coordinated_checkpointing.finalized_learner_steps(self.checkpoint_dir, self.learner_idx)
+    if steps and self.checkpointer.restore_data_iterator(steps[-1], data_iterator):
+      max_logging.log(f"Threaded DiLoCo: learner {self.learner_idx} reads its data on from its checkpoint {steps[-1]}.")
+    elif self.config.dataset_type == "grain":  # Only Grain iterators have a saved position.
+      max_logging.warning(
+          f"Threaded DiLoCo: learner {self.learner_idx}, omitted from the checkpoint at outer step"
+          f" {self.restore.step}, has no saved data position at or before it: it reads its shard from the start again."
+      )
 
   def _snapshot_store(self, transfer: fragment_transfer.FragmentTransfer, params) -> HostSnapshotStore | None:
     """In pull mode, a store for this learner's parameter snapshots on its CPU devices; None in push mode.
@@ -1901,8 +1983,8 @@ class _TrainLoop:
           f"Learner {learner.learner_idx}'s send for its step {envelope.order_key} is below its mailbox's watermark."
       )
     self.num_sent += 1
-    if self.schedule is not None:  # Reads the envelope's order key only.
-      self.schedule.record_send(policy_lib.learner_envelope(learner.learner_idx, self.ts))
+    if self.schedule is not None:
+      self.schedule.record_send(envelope)
 
   def _receive(self, prefetch_future: concurrent.futures.Future) -> policy_lib.LearnerRecvResult:
     """Applies the syncer updates the learner policy hands out, in order, until the next step may run or training ends.

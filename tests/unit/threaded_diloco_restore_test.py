@@ -12,17 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for the coordinated checkpoints of threaded DiLoCo (`enable_checkpointing`).
+"""Unit tests for the coordinated checkpoints and restarts of threaded DiLoCo (`enable_checkpointing`).
 
 Runs train.py on the CPU devices with real Orbax saves, and checks what every participant saved against what it held.
 """
 
+import asyncio
 import collections
+import concurrent.futures
 import contextlib
 import os
 import shutil
 import tempfile
 import threading
+import types
 from unittest import mock
 
 from absl.testing import parameterized
@@ -30,6 +33,7 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from orbax.checkpoint._src.path import atomicity
 
 from maxtext.common import checkpointing
 from maxtext.trainers.diloco import threaded_diloco
@@ -38,12 +42,13 @@ from maxtext.trainers.diloco.decoupled import policy as policy_lib
 from maxtext.trainers.diloco.decoupled import syncer_mesh
 from maxtext.trainers.diloco.decoupled.deferred_message import MaterializedMessage
 from maxtext.trainers.diloco.decoupled.mailbox import Envelope, InterThreadChannel
+from maxtext.trainers.diloco.decoupled.minimum_ready_policy import MinimumReadyConfig, MinimumReadyLearnerPolicy
 from maxtext.trainers.diloco.decoupled.peer_recovery import PeerRecoveryCoordinator
 from maxtext.trainers.diloco.decoupled.timestamps import CompositeTimestamp, INITIAL_STEP, UNINITIALIZED_STEP
 from maxtext.trainers.diloco.decoupled.timestamps import VectorTimestamp
 from maxtext.trainers.pre_train.train import main as train_main
 from tests.unit.threaded_diloco_recovery_test import _argv as _recovery_argv
-from tests.unit.threaded_diloco_syncer_test import _fake_tpu_slices, _syncer_argv
+from tests.unit.threaded_diloco_syncer_test import _fake_tpu_slices, _syncer_argv, _syncer_overrides
 from tests.unit.threaded_diloco_test import _config, _train_argv
 
 _TIMEOUT_SECONDS = 60  # Transport timeout and test gates: a broken run fails the test instead of hanging it.
@@ -99,11 +104,14 @@ class _Run:
   (or completed its budget), so it falls more than a sync cycle behind and catches up every time. `late_sender` (if
   any) sends its first update only once the syncer has decided outer steps 0 to 3, which then waits for it to catch up
   before deciding outer step 4: its first update is in flight at snapshot 2, which it saves before its catch-up, and
-  its next one acks snapshot 2 but not snapshot 4. With `crash`, the syncer fails right after a decision that
+  its next one acks snapshot 2 but not snapshot 4 (outer step 5 waits for it). With `crash`, the syncer fails right
+  after a decision that
   completes a snapshot, once its save is finalized. `peer_recovery_at` = (learner, call) makes that learner need a peer
   recovery at that train step call, and with `crash_in_recovery` its recovery fails the run once the syncer has saved
   a snapshot that omits it. `hold_for` (if any) is a learner the others wait for, at their step boundaries (applying
-  updates and serving recoveries as when blocked), until it has rejoined from a peer and sent an update.
+  updates and serving recoveries as when blocked), until it has rejoined from a peer and sent an update. With
+  `slow_finalize` = (learner, step), that learner's checkpoint of that step is finalized only once the syncer waits for
+  it to save the snapshot, or has saved it without.
 
   Attributes:
     decisions: Every quorum decision, in order.
@@ -119,6 +127,8 @@ class _Run:
     metrics: (learner, step) -> host leaves of the step's metrics.
     outer_state: (fragment, target) -> host leaves of the syncer's final outer parameters and trace.
     outer_saves: (step, omitted learners) per finalized outer step.
+    stranded: Outer steps finalized before the checkpoint of their step of a learner they keep.
+    data_restores: (learner, step) per data iterator restored alone.
     restored_ts, replays: What the syncer policy was restored with.
     recoveries: (learner, donor) per peer recovery.
     resumes: (learner, whether it overwrote its parameters with the restored outer ones) per restored learner.
@@ -135,6 +145,7 @@ class _Run:
       peer_recovery_at=None,
       crash_in_recovery=False,
       hold_for=None,
+      slow_finalize=None,
   ):
     self._test = test
     self.output_dir = output_dir or test.output_dir
@@ -144,6 +155,8 @@ class _Run:
     self._peer_recovery_at = peer_recovery_at
     self._crash_in_recovery = crash_in_recovery
     self._hold_for = hold_for
+    self._slow_finalize = slow_finalize
+    self._snapshot_waiting = False  # The syncer waits for the slow learner's checkpoint.
     self._rejoined, self._sent_since_rejoining = set(), set()
     self._cv = threading.Condition()
     self._budget_done = False
@@ -153,6 +166,7 @@ class _Run:
     self.delivered, self.initial, self.final, self.transfer, self.abstract_params = {}, {}, {}, None, None
     self.metrics, self.outer_state, self.outer_saves, self.recoveries = {}, {}, [], []
     self.restored_ts, self.replays, self.resumes, self.resumed_params = None, None, [], {}
+    self.stranded, self.data_restores = [], []
 
   def _wait_for_decisions(self, num_more):
     with self._cv:
@@ -184,6 +198,11 @@ class _Run:
     real_restore, real_recover = policy_lib.SyncerPolicyBase.restore, PeerRecoveryCoordinator.recover
     real_restored_state, real_resume = policy_lib.restored_learner_state, threaded_diloco.Learner._resume  # pylint: disable=protected-access
     real_receive, real_rejoin = threaded_diloco._TrainLoop._receive, threaded_diloco.Learner._rejoin  # pylint: disable=protected-access
+    real_wait = threaded_diloco.SyncerSnapshots._wait_for_learner_checkpoints  # pylint: disable=protected-access
+    real_finalize, real_restore_data = (
+        atomicity.AtomicRenameTemporaryPath.finalize,
+        coordinated_checkpointing.LearnerCheckpointer.restore_data_iterator,
+    )
 
     def setup_train_loop(config, *args, **kwargs):
       orbax_lock = coordinated_checkpointing._ORBAX_LOCK._is_owned()  # pylint: disable=protected-access
@@ -218,18 +237,22 @@ class _Run:
       if idx == self._late_sender and not any(event[0] == "send" for event in self.events[idx]):
         with self._cv:
           self._cv.wait_for(lambda: len(self.decisions) >= 4, timeout=_TIMEOUT_SECONDS)
-      self.events[idx].append(("send", loop.ts.vector_ts.learner_step(idx)))
+      key = loop.ts.vector_ts.learner_step(idx)
       real_send(loop)
       with self._cv:
+        self.events[idx].append(("send", key))  # Once in the syncer's mailbox.
         if idx in self._rejoined:
           self._sent_since_rejoining.add(idx)
-          self._cv.notify_all()
+        self._cv.notify_all()
 
     def select(policy, syncer_ts, timeout=None):
       late = self._late_sender
       if late is not None and len(self.decisions) == 4:  # Outer step 4 waits for the late sender's catch-up.
         with self._cv:
           self._cv.wait_for(lambda: any(e[0] == "apply" for e in self.events[late]), timeout=_TIMEOUT_SECONDS)
+      if late is not None and len(self.decisions) == 5:  # Outer step 5 waits for its next update, its ack.
+        with self._cv:
+          self._cv.wait_for(lambda: sum(e[0] == "send" for e in self.events[late]) >= 2, timeout=_TIMEOUT_SECONDS)
       decision = real_select(policy, syncer_ts, timeout=timeout)
       with self._cv:
         self.decisions.append(decision)
@@ -281,6 +304,10 @@ class _Run:
       step = snap.s_ckpt
       real_outer_save(checkpointer, snap)
       checkpointer.wait_until_finished()
+      omitted = coordinated_checkpointing.omitted_learners(self.checkpoint_dir, step)
+      kept = [i for i in range(len(snap.inflight_log)) if i not in omitted]
+      if any(step not in coordinated_checkpointing.finalized_learner_steps(self.checkpoint_dir, i) for i in kept):
+        self.stranded.append(step)
       with self._cv:
         self.outer_saves.append((step, coordinated_checkpointing.omitted_learners(self.checkpoint_dir, step)))
         self._cv.notify_all()
@@ -314,6 +341,30 @@ class _Run:
         result = real_receive(loop, prefetch_future)  # Applies new updates and serves, as when blocked.
       return result
 
+    def wait_for_learner_checkpoints(snapshots, snap):
+      if self._slow_finalize is not None and snap.s_ckpt == self._slow_finalize[1]:
+        with self._cv:
+          self._snapshot_waiting = True
+          self._cv.notify_all()
+      return real_wait(snapshots, snap)
+
+    def saved_or_waited_for(step):
+      with self._cv:
+        self._cv.wait_for(
+            lambda: self._snapshot_waiting or any(s == step for s, _ in self.outer_saves), timeout=_TIMEOUT_SECONDS
+        )
+
+    async def finalize(path):
+      if self._slow_finalize is not None and str(path.get_final()).endswith(
+          f"learner_{self._slow_finalize[0]}/{self._slow_finalize[1]}"
+      ):
+        await asyncio.to_thread(saved_or_waited_for, self._slow_finalize[1])
+      return await real_finalize(path)
+
+    def restore_data_iterator(checkpointer, step, data_iterator):
+      self.data_restores.append((_learner_of(checkpointer), step))
+      return real_restore_data(checkpointer, step, data_iterator)
+
     def rejoin(learner):
       real_rejoin(learner)
       with self._cv:
@@ -340,6 +391,9 @@ class _Run:
         (policy_lib, "restored_learner_state", restored_learner_state),
         (threaded_diloco._TrainLoop, "_receive", receive),  # pylint: disable=protected-access
         (threaded_diloco.Learner, "_rejoin", rejoin),  # pylint: disable=protected-access
+        (threaded_diloco.SyncerSnapshots, "_wait_for_learner_checkpoints", wait_for_learner_checkpoints),
+        (atomicity.AtomicRenameTemporaryPath, "finalize", finalize),
+        (coordinated_checkpointing.LearnerCheckpointer, "restore_data_iterator", restore_data_iterator),
         (threaded_diloco.Learner, "_resume", resume),
         (threaded_diloco.Learner, "run", learner_run),
         (threaded_diloco.SyncerSnapshots, "save_flushed", save_flushed),
@@ -381,12 +435,21 @@ def _skip_unless_four_devices(test):
 
 class ConfigTest(parameterized.TestCase):
 
-  def test_learners_leave_saving_to_the_coordinated_checkpointers(self):
+  def test_learners_create_no_saver_of_their_own(self):
     _skip_unless_four_devices(self)
     config = _config(enable_checkpointing=True, checkpoint_period=2)
     learner_config = threaded_diloco.make_learner_config(config, 1)
     self.assertFalse(learner_config.enable_checkpointing)  # setup_train_loop creates no checkpointer of its own.
     self.assertEqual(learner_config.checkpoint_dir, config.checkpoint_dir)
+
+  def test_dedicated_syncer_slices_need_the_learner_mesh_shape(self):
+    _skip_unless_four_devices(self)
+    # Stacked cells of one device each, like the one-device learners.
+    _config(enable_checkpointing=True, **_syncer_overrides("stacked"))
+    # A two-device slice for one-device learners: its transfer layout is not theirs.
+    with self.assertRaisesRegex(ValueError, r"enable_checkpointing needs dedicated syncer slices with the learner mesh"):
+      _config(enable_checkpointing=True, **_syncer_overrides("single"))
+    _config(enable_checkpointing=False, **_syncer_overrides("single"))
 
 
 class LearnerSaveTest(parameterized.TestCase):
@@ -479,7 +542,7 @@ class SyncerSnapshotsTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
-    self.snapshots = threaded_diloco.SyncerSnapshots(_K, 2, InterThreadChannel(_K))
+    self.snapshots = threaded_diloco.SyncerSnapshots(_K, 2, self.create_tempdir().full_path, InterThreadChannel(_K))
     self.addCleanup(self.snapshots.close)
     self.completed = []
     self.enter_context(mock.patch.object(self.snapshots, "_save", self.completed.extend))
@@ -515,6 +578,17 @@ class SyncerSnapshotsTest(parameterized.TestCase):
     self.snapshots.flush()
     self.snapshots.learner_failed(0)  # The manager takes no more events; the seams leave it alone.
     self.snapshots.learner_rejoined(1, epoch=2)
+
+  def test_a_log_lost_with_its_host_omits_its_learner_when_saved(self):
+    lost_host = jax.errors.JaxRuntimeError("DATA_LOSS: slice 1 went down (injected)")
+    self.fragments = {0: {"w": jnp.zeros(2)}, 1: {"w": mock.Mock(**{"block_until_ready.side_effect": lost_host})}}
+    self._decide(2, [_envelope(0, 1, 0), _envelope(1, 1, 0)])
+    self._decide(3, [_envelope(0, 2, 1), _envelope(1, 2, 1)])  # Logged in snapshot 2, for both learners.
+    self._decide(4, [_envelope(0, 3, 2), _envelope(1, 3, 2)])  # Both ack it; learner 1's fragment is lost later.
+    self.assertLen(self.completed, 1)
+    kept = self.snapshots._without_lost_logs(self.completed[0])  # pylint: disable=protected-access
+    self.assertEqual((kept.failed_learners, dict(kept.ack_order_keys)), ({1}, {0: 3}))
+    self.assertEqual(([u.order_key for u in kept.inflight_log[0]], kept.inflight_log[1]), ([2], ()))
 
 
 class SyncerSaveTest(parameterized.TestCase):
@@ -645,6 +719,89 @@ class QuorumRestartTest(_RestartTestCase):
     self.assertLess(merged(run.decisions[-1].syncer_ts) - merged(run.restored_ts), _K * 6)
 
 
+class StrandedOuterStepTest(_RestartTestCase):
+
+  def test_outer_step_is_saved_only_after_the_learners_checkpoints_of_its_step(self):
+    argv = (*_LOCKSTEP, "steps=12", "num_communication_overlapping_steps=1")
+    # Learner 1's checkpoint of snapshot 2 is finalized late; the run fails right after outer step 2 is saved. Saved
+    # before it, outer step 2 would be stranded by a crash in between: no restart could resume from it.
+    crashed = _Run(self, crash=True, slow_finalize=(1, 2))
+    with self.assertRaises(_Crash):
+      crashed.run(*argv)
+    self.assertEqual([step for step, _ in crashed.outer_saves], [2])
+    self.assertEqual(crashed.stranded, [])
+    restarted = _Run(self).run(*argv)
+    self.assertEqual(restarted.restored_ts.vector_ts.syncer_step, 2)
+    self.assertTrue(
+        policy_lib.ContinuationBudget(policy_lib.CompletionMode.SYNCER_STEPS, 12).is_complete(
+            restarted.decisions[-1].syncer_ts
+        )
+    )
+
+
+class RecoveredLearnerSaveTest(parameterized.TestCase):
+  """A learner that recovered from a peer behind it crosses snapshot steps it saved before: it saves them once."""
+
+  def test_steps_saved_before_a_recovery_are_not_saved_again(self):
+    num_fragments, learner = _NUM_FRAGMENTS, 0
+    cfg = MinimumReadyConfig(
+        num_learners=_K,
+        min_ready_learners=1,
+        num_fragments=num_fragments,
+        steps_between_syncs=1,
+        overlap_steps=1,
+        weighting_mode=policy_lib.WeightingMode.UNIFORM,
+        budget=policy_lib.ContinuationBudget(policy_lib.CompletionMode.LEARNER_STEPS, 1000),
+        min_grace_window_seconds=0.0,
+        max_grace_window_seconds=0.0,
+        grace_slack_fraction=0.5,
+        ema_alpha=0.5,
+    )
+    channel = InterThreadChannel(_K)
+    for syncer_step in range(2, 7):  # Outer steps 2 to 6, which merged the learner's steps 1 to 5.
+      fragment_id = policy_lib.fragment_for_syncer_step(syncer_step, num_fragments)
+      syncer_ts = CompositeTimestamp(
+          VectorTimestamp((syncer_step - 1, UNINITIALIZED_STEP, syncer_step)),
+          fragment_id=fragment_id,
+          total_tokens=(0.0,) * _K,
+      )
+      channel.to_learner[learner].put(Envelope(_K, syncer_step, syncer_ts))
+    # It saved snapshots 2 and 4 before it failed, then copied the state of a peer that had applied outer step 1 only.
+    donor_ts = _envelope(1, 3, 1).timestamp
+    start_ts, start_seen = policy_lib.rejoin_from_peer(donor_ts, learner, donor_ts)
+    saved, existing = [], {2, 4}
+
+    def save(step, state, data_iterator, meta):
+      del state, data_iterator, meta
+      if step in existing:  # As Orbax refuses an existing step.
+        raise FileExistsError(f"learner_{learner}/{step} already exists.")
+      saved.append(step)
+
+    applied = []
+    learner_ns = types.SimpleNamespace(
+        channel=channel,
+        policy=MinimumReadyLearnerPolicy(learner, cfg, channel),
+        timeout_seconds=5.0,
+        learner_idx=learner,
+        coordinator=None,
+        checkpointer=types.SimpleNamespace(save=save),
+        saved_through=4,
+    )
+    loop = threaded_diloco._TrainLoop.__new__(threaded_diloco._TrainLoop)  # pylint: disable=protected-access
+    loop.learner, loop.schedule, loop.state, loop.data_iterator = (
+        learner_ns,
+        policy_lib.LearnerCheckpointSchedule(2),
+        None,
+        None,
+    )
+    loop.ts, loop.seen, loop.steps_run = start_ts, start_seen, 6
+    loop._apply = lambda envelope, prefetch_future: applied.append(envelope.order_key)  # pylint: disable=protected-access
+    result = loop._receive(concurrent.futures.Future())  # pylint: disable=protected-access
+    self.assertEqual(applied, [2, 3, 4, 5, 6])
+    self.assertEqual((saved, learner_ns.saved_through), ([6], 6))
+    self.assertTrue(result.may_start_next_step)
+
+
 class CompletedRunTest(_RestartTestCase):
 
   def test_restarting_a_completed_run_stops_at_once(self):
@@ -672,13 +829,17 @@ class OmittedLearnerTest(_RestartTestCase):
 
   def test_omitted_learner_resumes_from_a_peer(self):
     # Three one-device learners under minimum_ready (M_min = 2) and a dedicated syncer on CPU:3.
-    argv = _recovery_argv(self.output_dir, "steps=8", "checkpoint_period=2")
-    # Learner 1 needs a peer recovery at its third step; the run fails while it recovers, once a snapshot omits it.
+    # A budget long enough for snapshots omitting learner 1 to complete without it while it recovers.
+    argv = _recovery_argv(self.output_dir, "steps=16", "checkpoint_period=2")
+    # Learner 1 needs a peer recovery at its seventh step, once it saved snapshot 2; the run fails while it recovers,
+    # once a snapshot omits it.
     with self.assertRaises(_Crash):
-      _Run(self, peer_recovery_at=(1, 2), crash_in_recovery=True).run(argv=argv)
+      _Run(self, peer_recovery_at=(1, 6), crash_in_recovery=True).run(argv=argv)
     directory = f"{self.output_dir}/threaded_diloco_unit/checkpoints"
     step = coordinated_checkpointing.discover_consistent_step(directory, 3)
     self.assertEqual(coordinated_checkpointing.omitted_learners(directory, step), {1})
+    saved = [s for s in _steps(f"{directory}/learner_1") if s <= step]
+    self.assertTrue(saved)
     lockstep = [a for a in argv if not (a or "").startswith(("diloco_policy=", "diloco_min_ready_learners="))]
     with self.assertRaisesRegex(RuntimeError, r"omits learners \[1\].*diloco_policy='streaming'"):
       train_main((*lockstep, "diloco_policy=streaming", "enable_checkpointing=true"))
@@ -689,6 +850,7 @@ class OmittedLearnerTest(_RestartTestCase):
     self.assertIn(run.recoveries[0][1], (0, 2))
     self.assertNotIn(1, run.replays)
     self.assertTrue(any(event[0] == "send" for event in run.events[1]))  # It trains on from its donor's state.
+    self.assertEqual(run.data_restores, [(1, saved[-1])])  # It reads its data on from its newest saved position.
 
   @parameterized.named_parameters(
       ("lockstep", "streaming", {1}, "streaming"), ("every_learner", "minimum_ready", {0, 1}, "no learner is left")
@@ -704,7 +866,7 @@ class OmittedLearnerTest(_RestartTestCase):
 
 class WarmStartTest(_RestartTestCase):
 
-  def test_warm_start_is_unchanged_without_a_checkpoint_to_resume(self):
+  def test_warm_start_is_unchanged_when_nothing_was_saved_before(self):
     argv = (*_LOCKSTEP, "steps=4", "num_communication_overlapping_steps=1")
     source = _Run(self, output_dir=self._other_dir()).run(*argv)
     # `outer/2` is a standard parameter checkpoint: every learner of a new run warm starts from it.
