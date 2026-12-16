@@ -224,6 +224,24 @@ class _M3DisabledConfig:
   use_m3_model: bool = False
 
 
+def _assign_full_model_hf_weights(
+    model: m3_ergo.ErgoModel, params: Mapping[str, np.ndarray], buffers: Mapping[str, np.ndarray], dt: Any
+) -> None:
+  """Assigns golden HF weights into unscanned `ErgoModel` blocks."""
+  model.embed_tokens.embedding[...] = jnp.asarray(params["model.embed_tokens.weight"], dtype=dt)
+  model.norm.weight[...] = jnp.asarray(params["model.norm.weight"], dtype=dt)
+  assert model.lm_head is not None
+  model.lm_head.kernel[...] = jnp.asarray(params["lm_head.weight"].T, dtype=dt)
+  for idx, slot in enumerate(s for b in model.blocks.layers for s in b.slots):
+    pfx = f"model.layers.{idx}."
+    _assign_decoder_layer_params(
+        slot,
+        {k[len(pfx) :]: v for k, v in params.items() if k.startswith(pfx)},
+        {k[len(pfx) :]: v for k, v in buffers.items() if k.startswith(pfx)},
+        dt,
+    )
+
+
 class _StackHolder(nnx.Module):
   """Owns an `nnx.Sequential` block stack for standalone infra scan/unscan tests."""
 
@@ -236,6 +254,13 @@ class _StackHolder(nnx.Module):
 
 class ErgoParityTest(parameterized.TestCase):
   """Verifies Ergo m3 config invariants, primitives, attention, and parity."""
+
+  _fm_ref_cache: dict[bool, tuple[Any, ...]] = {}
+
+  @classmethod
+  def tearDownClass(cls) -> None:
+    cls._fm_ref_cache.clear()
+    super().tearDownClass()
 
   def _assert_close(self, cand: Any, ref: np.ndarray, tol: prov.Tolerance, label: str) -> None:
     ok, metrics = prov.compare(np.asarray(cand), ref, tol)
@@ -1065,6 +1090,190 @@ class ErgoParityTest(parameterized.TestCase):
       y_f, lb_f = self._run_sb(cfg, fwd_cand, h_e, seg_e)
       for got_a, ref_a in ((y_e, y_r2_np), (lb_e, lb_r2_np), (hx_e, hx_r2_np), (y_f, y_r2_np), (lb_f, lb_r2_np)):
         np.testing.assert_allclose(np.asarray(got_a), ref_a, atol=1e-4, rtol=1e-4)
+
+  def _build_12l_model(self, mesh, params, buffers, cfg):
+    mod = m3_ergo.ErgoModel(cfg, mesh=mesh, rngs=nnx.Rngs(0))
+    _assign_full_model_hf_weights(mod, params, buffers, jnp.float32)
+    return mod
+
+  def test_full_model_12l_forward_and_forced_topk_parity(self):
+    comp = _load_manifest()["components"]["full_model_12l"]
+    params, buffers, _, data = _load_component_bundle("full_model_12l")
+    input_ids = jnp.asarray(prov.full_model_input_ids(), dtype=jnp.int32)
+    h_lyrs, m_lyrs = tuple(comp["hidden_layers"]), tuple(comp["moe_layers"])
+    cfg = _make_ergo_cfg(prov.MINI_HF_CONFIG, "float32")
+    one_dev = m3_sharding.create_mesh(devices=jax.devices()[:1])
+
+    with jax.default_matmul_precision("highest"), jax.sharding.set_mesh(one_dev):
+      m_u = self._build_12l_model(one_dev, params, buffers, cfg)
+      out_u = nnx.jit(lambda m, t: m.forward_with_aux(t, capture_hidden_layers=h_lyrs, return_router_stats=True))(
+          m_u, input_ids
+      )
+      self._assert_close(out_u.logits, data["out/logits"], _F32_TOL, "full_model_12l[unscan]/logits")
+      for lyr in h_lyrs:
+        self._assert_close(out_u.aux["captured_hidden"][lyr], data[f"out/layer{lyr}_hidden"], _F32_TOL, f"unscan/h{lyr}")
+      for lyr in m_lyrs:
+        rl = out_u.aux["router_logits"][lyr].reshape(-1, cfg.num_experts)
+        self._assert_close(rl, data[f"out/layer{lyr}_router_logits"], _F32_TOL, f"unscan/rl{lyr}")
+        cw, ci = _canonicalize_topk(
+            np.asarray(out_u.aux["router_topk_weights"][lyr]).reshape(-1, cfg.num_experts_per_tok),
+            np.asarray(out_u.aux["router_topk_indices"][lyr]).reshape(-1, cfg.num_experts_per_tok),
+        )
+        self._assert_close(cw, data[f"out/layer{lyr}_topk_weights"], _F32_TOL, f"unscan/tw{lyr}")
+        np.testing.assert_array_equal(ci, data[f"out/layer{lyr}_topk_idx"])
+
+      f0 = jnp.zeros((*input_ids.shape, cfg.num_experts_per_tok), dtype=jnp.int32)
+
+      def _fwd_f(fd):
+        return nnx.jit(lambda m, t: m.forward_with_aux(t, forced_topk_indices=fd, return_router_stats=True))(
+            m_u, input_ids
+        )
+
+      self._assert_close(_fwd_f({}).logits, data["out/logits"], _F32_TOL, "full_model_12l[forced={}]/logits")
+      np.testing.assert_array_equal(np.asarray(_fwd_f({1: f0}).aux["router_topk_indices"][1]), np.asarray(f0))
+      out_all = _fwd_f({i: f0 for i in m_lyrs})
+      for lyr in m_lyrs:
+        np.testing.assert_array_equal(np.asarray(out_all.aux["router_topk_indices"][lyr]), np.asarray(f0))
+      with self.assertRaisesRegex(ValueError, "dense layer 0"):
+        m_u.forward_with_aux(input_ids, forced_topk_indices={0: f0})
+
+  def test_full_model_12l_scan_and_unscan_grad_parity(self):
+    params, buffers, _, data = _load_component_bundle("full_model_12l")
+    input_ids = jnp.asarray(prov.full_model_input_ids(), dtype=jnp.int32)
+    cfg = _make_ergo_cfg(prov.MINI_HF_CONFIG, "float32")
+    one_dev = m3_sharding.create_mesh(devices=jax.devices()[:1])
+    remat_pol = m3_remat.resolve_policy(dataclasses.replace(cfg, remat_policy="full"))
+
+    with jax.default_matmul_precision("highest"), jax.sharding.set_mesh(one_dev):
+      m_u = self._build_12l_model(one_dev, params, buffers, cfg)
+      m_s = m3_remat.apply_remat(
+          m3_scan.apply_scan(self._build_12l_model(one_dev, params, buffers, cfg), param_scan_axis=cfg.param_scan_axis),
+          remat_pol,
+      )
+      self.assertIsInstance(m_s.blocks, nnx.Sequential)
+      self.assertIsInstance(m_s.blocks.layers[1], m3_scan.ScannedLayers)
+      self.assertEqual((m_s.blocks.layers[0].num_layers, m_s.blocks.layers[1].num_layers), (1, 2))
+      self.assertIn("scan[", str(jax.make_jaxpr(lambda m: m.forward_with_aux(input_ids))(m_s)))
+      scan_logits = nnx.jit(lambda m, t: m.forward_with_aux(t))(m_s, input_ids).logits
+      self._assert_close(scan_logits, data["out/logits"], _F32_TOL, "full_model_12l[scan]/logits")
+
+      def _full_loss(m, t):
+        o = m.forward_with_aux(t)
+        return (
+            -jnp.mean(jax.nn.log_softmax(o.logits, axis=-1)[..., 0]) + 0.01 * o.aux["moe_lb_loss"],
+            o.aux["moe_lb_loss"],
+        )
+
+      vg_fn = nnx.jit(nnx.value_and_grad(_full_loss, argnums=0, has_aux=True))
+      (l_un, lb_un), g_un = vg_fn(m_u, input_ids)
+      (l_sc, lb_sc), g_sc = vg_fn(m_s, input_ids)
+      for a, b in ((lb_sc, lb_un), (l_sc, l_un)):
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-4, rtol=1e-4)
+      g_h = m3_scan.apply_scan(
+          m3_ergo.ErgoModel(cfg, mesh=one_dev, rngs=nnx.Rngs(0)), param_scan_axis=cfg.param_scan_axis
+      )
+      nnx.update(g_h, g_sc)
+      g_unst = nnx.state(m3_scan.unscan(g_h, m3_ergo.ErgoModel(cfg, mesh=one_dev, rngs=nnx.Rngs(0))), nnx.Param)
+      jax.tree.map(
+          lambda a, b: np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-4, rtol=1e-4), g_unst, g_un
+      )
+
+      f0 = jnp.zeros((*input_ids.shape, cfg.num_experts_per_tok), dtype=jnp.int32)
+      kv_tmp = m3_ergo.init_kv_cache(cfg, batch_size=input_ids.shape[0], max_seq_len=16, dtype=jnp.float32, mesh=one_dev)
+      for bad_kw in (
+          {"forced_topk_indices": {1: f0}},
+          {"forced_topk_indices": {}},
+          {"capture_hidden_layers": (0,)},
+          {"return_router_stats": True},
+          {"kv_cache": kv_tmp},
+      ):
+        with self.assertRaisesRegex(ValueError, "Unscanned"):
+          m_s.forward_with_aux(input_ids, **bad_kw)
+
+  def _fm_setup(self, *, tie: bool = False):
+    cfg = dataclasses.replace(self._sb_cfg(), num_hidden_layers=8, vocab_size=256, tie_word_embeddings=tie)
+    toks_4 = np.asarray(prov.full_model_input_ids(), dtype=np.int32)[:, :4] % cfg.vocab_size
+    seg_4 = np.array([[1, 1, 2, 0], [1, 2, 2, 0]], dtype=np.int32)
+    return cfg, toks_4, seg_4
+
+  def test_full_model_kv_cache_and_vocab_tiling(self):
+    self.assertIs(m3_ergo.ErgoForCausalLM, m3_ergo.ErgoModel)
+    cfg, toks_4_np, seg_4_np = self._fm_setup()
+    one_dev = m3_sharding.create_mesh(devices=jax.devices()[:1])
+    toks_b1 = jnp.asarray([prov.full_model_input_ids()[0][:10]], dtype=jnp.int32) % cfg.vocab_size
+    with jax.default_matmul_precision("highest"), jax.sharding.set_mesh(one_dev):
+      with self.assertRaisesRegex(ValueError, "Unsupported quant_mode_str"):
+        m3_ergo.create_ergo_model(cfg, mesh=one_dev, rngs=nnx.Rngs(0), quant_mode_str="bad_mode")
+      with self.assertRaisesRegex(TypeError, "Unexpected keyword arguments"):
+        m3_ergo.create_ergo_model(cfg, mesh=one_dev, rngs=nnx.Rngs(0), unexpected_flag=1)
+
+      m_u = m3_ergo.create_ergo_model(cfg, mesh=one_dev, rngs=nnx.Rngs(0), quant_mode_str="train")
+      full_logits, aux = nnx.jit(lambda m, t: m(t, return_aux=True))(m_u, toks_b1)
+      self.assertTrue(bool(jnp.all(jnp.isfinite(full_logits)) and jnp.isfinite(aux["moe_lb_loss"])))
+      step_fn = nnx.jit(lambda m, t, c, p: m.forward_with_aux(t, kv_cache=c, cache_position=p))
+      cache = m3_ergo.init_kv_cache(cfg, batch_size=1, max_seq_len=16, dtype=jnp.float32, mesh=one_dev)
+      for pos in (slice(0, 8), slice(8, 9), slice(9, 10)):
+        res = step_fn(m_u, toks_b1[:, pos], cache, pos.start)
+        cache = res.kv_cache
+        np.testing.assert_allclose(np.asarray(res.logits), np.asarray(full_logits[:, pos]), atol=1e-5, rtol=1e-5)
+      with self.assertRaisesRegex(ValueError, "Packed segment_ids is unsupported with layer_kv_cache"):
+        m_u.forward_with_aux(
+            toks_b1[:, :8], decoder_segment_ids=jnp.ones((1, 8), dtype=jnp.int32), kv_cache=cache, cache_position=0
+        )
+      t4, s4 = jnp.asarray(toks_4_np), jnp.asarray(seg_4_np)
+      ref_l = nnx.jit(lambda m, t, s: m(t, decoder_segment_ids=s, return_aux=True))(m_u, t4, s4)[0]
+      hidden = nnx.jit(lambda m, t, s: m.forward_with_aux(t, decoder_segment_ids=s, compute_logits=False).hidden_states)(
+          m_u, t4, s4
+      )
+      tiled = nnx.jit(lambda m, h: m.logits_from_hidden_states_for_vocab_tiling(h))(m_u, hidden)
+      np.testing.assert_allclose(np.asarray(tiled), np.asarray(ref_l), atol=1e-5, rtol=1e-5)
+
+  @parameterized.named_parameters(
+      ("fsdp2_tensor2", {"fsdp": 2, "tensor": 2}, False, False, False),
+      ("fsdp2_context2", {"fsdp": 2, "context": 2}, False, False, False),
+      ("fsdp2_ts2_untied", {"fsdp": 2, "tensor_sequence": 2}, False, False, False),
+      ("fsdp2_ts2_tied", {"fsdp": 2, "tensor_sequence": 2}, True, True, False),
+      ("tensor2_context2_kv", {"tensor": 2, "context": 2}, False, True, True),
+  )
+  def test_full_model_explicit_mesh_parity(self, exp_ici, tie: bool, run_vg: bool, check_kv: bool):
+    if tie not in self._fm_ref_cache:
+      cfg, toks_4_np, seg_4_np = self._fm_setup(tie=tie)
+      one_dev = m3_sharding.create_mesh(devices=jax.devices()[:1])
+      with jax.default_matmul_precision("highest"), jax.sharding.set_mesh(one_dev):
+        m_ref = m3_ergo.create_ergo_model(cfg, mesh=one_dev, rngs=nnx.Rngs(9 if tie else 0))
+        ref_state = jax.tree.map(np.asarray, nnx.state(m_ref))
+        t4, s4 = jnp.asarray(toks_4_np), jnp.asarray(seg_4_np)
+        ref_l_np = np.asarray(nnx.jit(lambda m, t, s: m(t, decoder_segment_ids=s, return_aux=True))(m_ref, t4, s4)[0])
+        ref_unm_np = np.asarray(nnx.jit(lambda m, t: m(t, return_aux=True))(m_ref, t4)[0])
+      self._fm_ref_cache[tie] = (cfg, toks_4_np, seg_4_np, ref_state, ref_l_np, ref_unm_np)
+    cfg, toks_4_np, seg_4_np, ref_state, ref_l_np, ref_unm_np = self._fm_ref_cache[tie]
+    shd_cfg = dataclasses.replace(cfg, sparse_matmul=True, use_tokamax_gmm=True, use_gmm_v2=True)
+
+    def _loss(m, t, seg):
+      l, a = m(t, decoder_segment_ids=seg, return_aux=True)
+      return jnp.sum(l) + a["moe_lb_loss"], l
+
+    mesh = m3_sharding.create_mesh(ici=exp_ici, devices=jax.devices()[:4], explicit=True)
+    with jax.default_matmul_precision("highest"), jax.set_mesh(mesh):
+      m_exp = m3_ergo.create_ergo_model(shd_cfg, mesh=mesh, rngs=nnx.Rngs(0))
+      nnx.update(
+          m_exp, jax.tree.map(lambda r, p: jax.device_put(jnp.asarray(r), p.sharding), ref_state, nnx.state(m_exp))
+      )
+      if not check_kv:
+        m_exp = m3_scan.apply_scan(m_exp, param_scan_axis=shd_cfg.param_scan_axis)
+      ns = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+      t_e, s_e = jax.device_put(jnp.asarray(toks_4_np), ns), jax.device_put(jnp.asarray(seg_4_np), ns)
+      fn = nnx.value_and_grad(_loss, argnums=0, has_aux=True) if run_vg else _loss
+      out = nnx.jit(fn)(m_exp, t_e, s_e)
+      _, exp_l = out[0] if run_vg else out
+      np.testing.assert_allclose(np.asarray(exp_l), ref_l_np, atol=1e-4, rtol=1e-4)
+      if check_kv:
+        step_fn = nnx.jit(lambda m, t, c, p: m.forward_with_aux(t, kv_cache=c, cache_position=p))
+        kv_e = m3_ergo.init_kv_cache(shd_cfg, batch_size=2, max_seq_len=8, dtype=jnp.float32, mesh=mesh)
+        p_e = step_fn(m_exp, t_e[:, :3], kv_e, 0)
+        d_e = step_fn(m_exp, t_e[:, 3:4], p_e.kv_cache, 3)
+        np.testing.assert_allclose(np.asarray(p_e.logits), ref_unm_np[:, :3], atol=1e-4, rtol=1e-4)
+        np.testing.assert_allclose(np.asarray(d_e.logits), ref_unm_np[:, 3:4], atol=1e-4, rtol=1e-4)
 
 
 if __name__ == "__main__":

@@ -1261,3 +1261,284 @@ class ErgoSuperBlock(nnx.Module):
         "updated_k": updated_k,
         "updated_v": updated_v,
     }
+
+
+class ErgoOutput(NamedTuple):
+  """Outputs from `ErgoModel.forward_with_aux`."""
+
+  logits: jax.Array | None
+  hidden_states: jax.Array
+  aux: dict[str, Any]
+  kv_cache: ErgoKVCache | None = None
+
+
+def _blocks_are_scanned(blocks: nnx.Module) -> bool:
+  """Returns True when `blocks` was transformed by `m3.infra.scan`."""
+  return not isinstance(blocks, nnx.Sequential) or any(
+      getattr(b, "_param_scan_axis", None) is not None for b in blocks.layers
+  )
+
+
+def _validate_forced_topk(cfg: ErgoConfig, forced: Mapping[int, jax.Array] | Sequence[jax.Array | None]) -> None:
+  """Validates per-layer teacher-forced expert index overrides fail-closed."""
+  if not isinstance(forced, Mapping) and len(forced) > cfg.num_hidden_layers:
+    raise ValueError(f"forced_topk_indices length ({len(forced)}) exceeds num_hidden_layers ({cfg.num_hidden_layers}).")
+  items = forced.items() if isinstance(forced, Mapping) else enumerate(forced)
+  for layer_idx, val in items:
+    if not isinstance(layer_idx, int) or not 0 <= layer_idx < cfg.num_hidden_layers:
+      raise ValueError(f"forced_topk_indices key {layer_idx!r} out of range [0, {cfg.num_hidden_layers}).")
+    if val is not None and cfg.is_dense_layer(layer_idx):
+      raise ValueError(f"forced_topk_indices cannot target dense layer {layer_idx}.")
+
+
+class ErgoModel(nnx.Module):
+  """Amazon Ergo causal language model with fp32 residual stream and `nnx.Sequential` super-blocks."""
+
+  def __init__(
+      self, config: Any, mesh: Mesh | None = None, *, rngs: nnx.Rngs, sharding: m3_sharding.Sharding | None = None
+  ):
+    if rngs is None:
+      raise ValueError("ErgoModel requires a non-None nnx.Rngs instance.")
+    self.config = ErgoConfig.from_config(config)
+    self.mesh = mesh
+    self.sharding = sharding or m3_sharding.DefaultSharding()
+
+    cfg = self.config
+    act_dt, w_dt = _resolve_jnp_dtype(cfg.dtype), _resolve_jnp_dtype(cfg.weight_dtype)
+    acc_act_dt, acc_w_dt = _promoted_fp32_dtype(act_dt), _promoted_fp32_dtype(w_dt)
+    init_fn = nnx.initializers.normal(cfg.initializer_range)
+    entered_mesh = mesh is not None and jax.sharding.get_abstract_mesh().empty
+    with m3_sharding.enter_mesh_scope(mesh):
+      self.embed_tokens = nnx.Embed(
+          num_embeddings=cfg.vocab_size,
+          features=cfg.hidden_size,
+          dtype=acc_act_dt,
+          param_dtype=acc_w_dt,
+          embedding_init=init_fn,
+          embedding_metadata=m3_sharding.param_metadata(self.sharding, "embed_tokens", ("vocab", "embed")),
+          rngs=rngs,
+      )
+      bs = cfg.global_attention_every_n_layers
+      sb_kw = {"mesh": mesh, "sharding": self.sharding, "rngs": rngs}
+      self.blocks = nnx.Sequential(
+          *[
+              ErgoSuperBlock(cfg, base_layer_idx=i, num_slots=min(bs, cfg.num_hidden_layers - i), **sb_kw)
+              for i in range(0, cfg.num_hidden_layers, bs)
+          ]
+      )
+      self.norm = ErgoRMSNorm(
+          cfg.hidden_size, eps=cfg.rms_norm_eps, param_dtype=acc_w_dt, sharding=self.sharding, tensor_name="final_norm"
+      )
+      self.lm_head = (
+          None
+          if cfg.tie_word_embeddings
+          else nnx.Linear(
+              cfg.hidden_size,
+              cfg.vocab_size,
+              use_bias=False,
+              dtype=act_dt,
+              param_dtype=w_dt,
+              preferred_element_type=acc_act_dt,
+              kernel_init=init_fn,
+              kernel_metadata=m3_sharding.param_metadata(self.sharding, "lm_head", ("embed", "vocab")),
+              rngs=rngs,
+          )
+      )
+    if entered_mesh:
+      m3_sharding.end_eager_placement(self)
+
+  def _project_logits(self, hidden_states: jax.Array) -> jax.Array:
+    """Projects hidden states to logits, re-constraining `norm_length` onto `length` and `vocab`."""
+    s = self.sharding
+    in_axes = ("batch", "length", "embed") if hidden_states.ndim == 3 else ("batch", "embed")
+    hidden_states = s.constrain(hidden_states, "pre_logits", _safe_act_axes(s, in_axes, hidden_states.shape))
+    out_axes = ("batch", "length", "vocab") if hidden_states.ndim == 3 else ("batch", "vocab")
+    if self.config.tie_word_embeddings:
+      kernel = self.embed_tokens.embedding[...].T
+      logits_axes = _safe_act_axes(s, out_axes, (*hidden_states.shape[:-1], kernel.shape[1]))
+      acc_dt = jnp.promote_types(jnp.dtype(hidden_states.dtype), jnp.float32)
+      x_tie = hidden_states.astype(kernel.dtype)
+      logits = jax.lax.dot_general(
+          x_tie,
+          kernel,
+          (((x_tie.ndim - 1,), (0,)), ((), ())),
+          preferred_element_type=acc_dt,
+          out_sharding=s.out_sharding("logits", logits_axes),
+      )
+      return s.constrain(logits, "logits", logits_axes)
+    assert self.lm_head is not None
+    logits_axes = _safe_act_axes(s, out_axes, (*hidden_states.shape[:-1], self.lm_head.out_features))
+    return s.project(self.lm_head, hidden_states, "logits", logits_axes)
+
+  def logits_from_hidden_states_for_vocab_tiling(
+      self, hidden_states: jax.Array, deterministic: bool = True, **kwargs: Any
+  ) -> jax.Array:
+    """Projects post-final-norm hidden states to logits for vocab tiling."""
+    del deterministic, kwargs
+    return self._project_logits(hidden_states)
+
+  def forward_with_aux(
+      self,
+      decoder_input_tokens: jax.Array,
+      decoder_positions: jax.Array | None = None,
+      decoder_segment_ids: jax.Array | None = None,
+      *,
+      kv_cache: ErgoKVCache | None = None,
+      cache_position: jax.Array | int | None = None,
+      forced_topk_indices: Mapping[int, jax.Array] | Sequence[jax.Array | None] | None = None,
+      compute_logits: bool = True,
+      capture_hidden_layers: Sequence[int] = (),
+      return_router_stats: bool = False,
+  ) -> ErgoOutput:
+    """Executes full Ergo forward pass returning logits, final hidden states, and aux diagnostics."""
+    bsz, seq_len = decoder_input_tokens.shape
+    s, cfg = self.sharding, self.config
+    capture_set = set(capture_hidden_layers)
+    active_opts = [
+        k
+        for k, v in (
+            ("kv_cache", kv_cache is not None),
+            ("capture_hidden_layers", bool(capture_set)),
+            ("forced_topk_indices", forced_topk_indices is not None),
+            ("return_router_stats", return_router_stats),
+        )
+        if v
+    ]
+    if active_opts and _blocks_are_scanned(self.blocks):
+      raise ValueError(
+          f"Unscanned `self.blocks` required for {', '.join(active_opts)}; "
+          "unscan via `m3.infra.scan.unscan(...)` or disable `scan_layers`."
+      )
+    if forced_topk_indices is not None:
+      _validate_forced_topk(cfg, forced_topk_indices)
+
+    tok_axes = _safe_act_axes(s, ("batch", "length"), decoder_input_tokens.shape)
+    hidden_axes = _safe_act_axes(s, ("batch", "norm_length", "embed"), (bsz, seq_len, cfg.hidden_size))
+    decoder_input_tokens = s.constrain(decoder_input_tokens, "tokens", tok_axes)
+    if decoder_segment_ids is not None:
+      decoder_segment_ids = s.constrain(decoder_segment_ids, "segment_ids", tok_axes)
+      attn_mask: jax.Array | None = decoder_segment_ids != 0
+      norm_mask = s.constrain(attn_mask, "norm_mask", _safe_act_axes(s, ("batch", "norm_length"), attn_mask.shape))
+    else:
+      attn_mask = norm_mask = None
+
+    x = s.project(self.embed_tokens, decoder_input_tokens, "hidden_states", hidden_axes)
+    if norm_mask is not None:
+      x = s.constrain(jnp.where(norm_mask[..., None], x, 0), "hidden_states", hidden_axes)
+
+    if decoder_positions is None:
+      start_pos = jnp.asarray(0 if cache_position is None else cache_position, dtype=jnp.int32)
+      pos = jnp.broadcast_to((jnp.arange(seq_len, dtype=jnp.int32) + start_pos)[None, :], (bsz, seq_len))
+    else:
+      pos = decoder_positions
+    pos = s.constrain(pos, "positions", tok_axes)
+    cos, sin = compute_ergo_rope_tables(pos, compute_ergo_inv_freq(cfg.head_dim, cfg.rope_theta), x.dtype)
+
+    lb_init = init_moe_lb_stats(cfg.num_experts) if cfg.num_hidden_layers > cfg.num_dense_blocks else None
+    carry = ErgoSuperBlockCarry(hidden_states=x, lb_stats=lb_init)
+    captured_hidden: dict[int, jax.Array] = {}
+    r_logits_by_layer: dict[int, jax.Array] = {}
+    r_weights_by_layer: dict[int, jax.Array] = {}
+    r_indices_by_layer: dict[int, jax.Array] = {}
+    updated_k_list: list[jax.Array] = []
+    updated_v_list: list[jax.Array] = []
+
+    if not active_opts:
+      carry = self.blocks(carry, positions=pos, segment_ids=decoder_segment_ids, cos=cos, sin=sin)
+    else:
+      offset = 0
+      for block in self.blocks.layers:
+        carry, b_aux = block.forward_unrolled(
+            carry,
+            positions=pos,
+            segment_ids=decoder_segment_ids,
+            cos=cos,
+            sin=sin,
+            kv_cache=kv_cache,
+            kv_start_idx=offset,
+            cache_position=cache_position,
+            capture_layer_indices=capture_set,
+            forced_topk_indices=forced_topk_indices,
+            return_router_diagnostics=return_router_stats,
+            layer_offset=offset,
+        )
+        updated_k_list.extend(b_aux["updated_k"])
+        updated_v_list.extend(b_aux["updated_v"])
+        captured_hidden.update(b_aux["captured_hidden"])
+        r_logits_by_layer.update(b_aux["router_logits"])
+        r_weights_by_layer.update(b_aux["router_topk_weights"])
+        r_indices_by_layer.update(b_aux["router_topk_indices"])
+        offset += len(block.slots)
+
+    normed = s.constrain(self.norm(carry.hidden_states), "final_norm_out", hidden_axes)
+    if norm_mask is not None:
+      normed = s.constrain(jnp.where(norm_mask[..., None], normed, 0), "final_norm_out", hidden_axes)
+    logits = self._project_logits(normed) if compute_logits else None
+    if logits is not None and attn_mask is not None:
+      logits = s.constrain(
+          jnp.where(attn_mask[..., None], logits, 0),
+          "logits",
+          _safe_act_axes(s, ("batch", "length", "vocab"), logits.shape),
+      )
+
+    moe_lb_loss = (
+        finalize_moe_lb_loss(carry.lb_stats, cfg.num_experts)
+        if carry.lb_stats is not None
+        else jnp.zeros((), jnp.float32)
+    )
+    aux: dict[str, Any] = {"moe_lb_loss": moe_lb_loss}
+    if capture_hidden_layers:
+      aux["captured_hidden"] = captured_hidden
+    if return_router_stats:
+      aux["router_logits"] = r_logits_by_layer
+      aux["router_topk_weights"] = r_weights_by_layer
+      aux["router_topk_indices"] = r_indices_by_layer
+    updated_cache = ErgoKVCache(k_cache=updated_k_list, v_cache=updated_v_list) if kv_cache is not None else None
+    return ErgoOutput(logits=logits, hidden_states=normed, aux=aux, kv_cache=updated_cache)
+
+  def __call__(
+      self,
+      decoder_input_tokens: jax.Array | None = None,
+      decoder_positions: jax.Array | None = None,
+      decoder_segment_ids: jax.Array | None = None,
+      *,
+      input_ids: jax.Array | None = None,
+      positions: jax.Array | None = None,
+      segment_ids: jax.Array | None = None,
+      kv_cache: ErgoKVCache | None = None,
+      cache_position: jax.Array | int | None = None,
+      forced_topk_indices: Mapping[int, jax.Array] | Sequence[jax.Array | None] | None = None,
+      return_aux: bool = False,
+      **unused_kwargs: Any,
+  ) -> jax.Array | tuple[jax.Array, dict[str, Any]]:
+    """Standard MaxText m3 forward entrypoint returning `logits` or `(logits, aux)`."""
+    del unused_kwargs
+    toks = decoder_input_tokens if input_ids is None else input_ids
+    assert toks is not None
+    out = self.forward_with_aux(
+        toks,
+        decoder_positions=decoder_positions if positions is None else positions,
+        decoder_segment_ids=decoder_segment_ids if segment_ids is None else segment_ids,
+        kv_cache=kv_cache,
+        cache_position=cache_position,
+        forced_topk_indices=forced_topk_indices,
+    )
+    assert out.logits is not None
+    return (out.logits, out.aux) if return_aux else out.logits
+
+
+ErgoForCausalLM = ErgoModel
+
+
+def create_ergo_model(
+    config: Any, mesh: Mesh | None = None, *, rngs: nnx.Rngs, sharding: m3_sharding.Sharding | None = None, **kwargs: Any
+) -> ErgoModel:
+  """Factory entrypoint registered in `maxtext.m3.models.MODEL_REGISTRY`."""
+  if rngs is None:
+    raise ValueError("rngs must be provided as a non-None nnx.Rngs instance.")
+  quant_mode_str = kwargs.pop("quant_mode_str", None)
+  if quant_mode_str not in (None, "", "train", "serve", "convert"):
+    raise ValueError(f"Unsupported quant_mode_str for Ergo: {quant_mode_str!r}.")
+  if kwargs:
+    raise TypeError(f"Unexpected keyword arguments in create_ergo_model: {sorted(kwargs)!r}.")
+  return ErgoModel(config, mesh=mesh, rngs=rngs, sharding=sharding)
