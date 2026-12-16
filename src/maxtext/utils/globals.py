@@ -118,6 +118,8 @@ HF_IDS = {
     "glm5.2-744b": "zai-org/GLM-5.2",
     "glm5.3-flash": "zai-org/GLM-5.3-Flash",
     "granite-3.0-1b-a400m": "ibm-granite/granite-3.0-1b-a400m-instruct",
+    "ergo-1.1t": "Amazon-FMR/Ergo-bf16",
+    "ergo-mini": "Amazon-FMR/Ergo-bf16",
     "ming-3.0-audio-tiny": "inclusionAI/Ming-3.0-audio-tiny",
     "ming-3.0-audio-tiny-talker": "inclusionAI/Ming-3.0-audio-tiny",  # convert with --hf_model_path=<snapshot>/talker
     "hy4-preview": "tencent/Hy4-preview",

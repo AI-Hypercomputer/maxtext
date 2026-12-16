@@ -91,12 +91,22 @@ MODEL_SUPPORTED_MESH_AXES: dict[str, tuple[str, ...]] = {
     name: m3_sharding.ordered_mesh_axes(get_model_config(name).supported_mesh_axes()) for name in MODEL_REGISTRY
 }
 MODEL_EXPLICIT_SHARDING_SUPPORT: frozenset[str] = frozenset(
-    {"llama3.1-8b", "llama3.1-70b", "llama3.1-405b", "llama3.3-70b", "qwen3-0.6b"}
+    {
+        "ergo-1.1t",
+        "ergo-mini",
+        "llama3.1-8b",
+        "llama3.1-70b",
+        "llama3.1-405b",
+        "llama3.3-70b",
+        "qwen3-0.6b",
+    }
 )
 MODEL_MOE_EXECUTOR_SUPPORT: frozenset[str] = frozenset(
     {
         "deepseek3-671b",
         "deepseek3-tiny",
+        "ergo-1.1t",
+        "ergo-mini",
         "glm5.3-flash",
         "granite-3.0-1b-a400m",
         "granitemoe",
@@ -222,6 +232,14 @@ def calculate_glm5_3_flash_tflops_per_device(config, log: bool = True):
   return glm5_flops.calculate_glm5_3_flash_tflops_per_device(config, log=log)
 
 
+def calculate_ergo_tflops_per_device(config, log: bool = True):
+  """Lazy wrapper for Ergo TFLOPs calculation."""
+  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from maxtext.m3.models.ergo import utils_ergo
+
+  return utils_ergo.calculate_ergo_tflops_per_device(config, log=log)
+
+
 def calculate_granitemoe_tflops_per_device(config, log: bool = True):
   """Lazy wrapper for GraniteMoe TFLOPs calculation."""
   # pylint: disable=g-import-not-at-top,import-outside-toplevel
@@ -231,6 +249,8 @@ def calculate_granitemoe_tflops_per_device(config, log: bool = True):
 
 
 MODEL_FLOPS_REGISTRY: dict[str, Callable] = {
+    "ergo-1.1t": calculate_ergo_tflops_per_device,
+    "ergo-mini": calculate_ergo_tflops_per_device,
     "glm5.3-flash": calculate_glm5_3_flash_tflops_per_device,
     "granite-3.0-1b-a400m": calculate_granitemoe_tflops_per_device,
     "granitemoe": calculate_granitemoe_tflops_per_device,
@@ -410,7 +430,17 @@ def configure_qwen3_8_flash_next_engine(engine):
   return engine
 
 
+def configure_ergo_engine(engine):
+  """Lazy wrapper for `ergo.utils_ergo.configure_ergo_engine`."""
+  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from maxtext.m3.models.ergo import utils_ergo
+
+  return utils_ergo.configure_ergo_engine(engine)
+
+
 MODEL_ENGINE_CONFIG_REGISTRY: dict[str, Callable] = {
+    "ergo-1.1t": configure_ergo_engine,
+    "ergo-mini": configure_ergo_engine,
     "glm5.3-flash": configure_glm5_3_flash_engine,
     "granite-3.0-1b-a400m": configure_granitemoe_engine,
     "granitemoe": configure_granitemoe_engine,
