@@ -50,7 +50,7 @@ import dataclasses
 import enum
 import math
 import threading
-from typing import Generic, TypeVar
+from typing import Generic, Protocol, TypeVar
 
 import numpy as np
 
@@ -89,6 +89,58 @@ class CompletionMode(enum.Enum):
   SYNCER_STEPS = "syncer_steps"  # Outer steps run (lockstep streaming DiLoCo).
   LEARNER_STEPS = "learner_steps"  # Learner steps merged, summed over learners (data-parallel equivalent steps * K).
   ISO_TOKENS = "iso_tokens"  # Tokens processed, summed over learners up to their last merged steps.
+
+
+class PolicyConfig(Protocol):
+  """Config fields the policy factories read (satisfied by `pyconfig.HyperParameters`)."""
+
+  @property
+  def steps(self) -> int:
+    ...
+
+  @property
+  def num_diloco_replicas(self) -> int:
+    ...
+
+  @property
+  def num_diloco_fragments(self) -> int:
+    ...
+
+  @property
+  def num_communication_overlapping_steps(self) -> int:
+    ...
+
+  @property
+  def diloco_min_ready_learners(self) -> int:
+    ...
+
+  @property
+  def diloco_grace_window_min_seconds(self) -> float:
+    ...
+
+  @property
+  def diloco_grace_window_max_seconds(self) -> float:
+    ...
+
+  @property
+  def diloco_grace_slack_fraction(self) -> float:
+    ...
+
+  @property
+  def diloco_policy_ema_alpha(self) -> float:
+    ...
+
+  @property
+  def diloco_weighting_mode(self) -> str:
+    ...
+
+  @property
+  def diloco_completion_mode(self) -> str:
+    ...
+
+  @property
+  def diloco_target_tokens(self) -> float:
+    ...
 
 
 def completed_steps(clock_entry: int) -> int:

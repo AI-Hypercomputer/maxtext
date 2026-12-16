@@ -31,7 +31,8 @@ import dataclasses
 
 from maxtext.trainers.diloco.decoupled.mailbox import Envelope, MailboxChannel
 from maxtext.trainers.diloco.decoupled.policy import CompletionMode, ContinuationBudget, LearnerPolicyBase
-from maxtext.trainers.diloco.decoupled.policy import QuorumDecision, QuorumWait, SyncerPolicyBase, ToLearnerT
+from maxtext.trainers.diloco.decoupled.policy import PolicyConfig, QuorumDecision, QuorumWait, SyncerPolicyBase
+from maxtext.trainers.diloco.decoupled.policy import ToLearnerT
 from maxtext.trainers.diloco.decoupled.policy import ToSyncerT, WeightingMode
 from maxtext.trainers.diloco.decoupled.timestamps import CompositeTimestamp, INITIAL_STEP
 
@@ -61,6 +62,22 @@ class StreamingConfig:
     # A fragment re-synced before the previous result of the same fragment is applied would break the schedule.
     if not 0 <= self.overlap_steps < period:
       raise ValueError(f"overlap_steps ({self.overlap_steps}) must be in [0, {period}) (the streaming period).")
+
+  @classmethod
+  def from_config(cls, config: PolicyConfig, steps_between_syncs: int) -> StreamingConfig:
+    """Builds the settings of a `diloco_policy="streaming"` run.
+
+    Args:
+      config: The run config.
+      steps_between_syncs: From `fragmenter.get_streaming_schedule(config)`.
+    """
+    return cls(
+        num_learners=config.num_diloco_replicas,
+        num_fragments=config.num_diloco_fragments,
+        steps_between_syncs=steps_between_syncs,
+        overlap_steps=config.num_communication_overlapping_steps,
+        num_inner_steps=config.steps,
+    )
 
   @property
   def budget(self) -> ContinuationBudget:

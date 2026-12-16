@@ -931,6 +931,38 @@ class TestLearningRateSchedules(unittest.TestCase):
     self.assertIn("warmup_steps_fraction", str(cm.exception))
     self.assertIn("wsd_decay_steps_fraction", str(cm.exception))
 
+  def test_final_learning_rate_holds_past_the_horizon(self):
+    """Without a zero tail, steps past learning_rate_schedule_steps keep the final learning rate.
+
+    E.g. threaded DiLoCo learners under diloco_policy=minimum_ready run until the outer syncer's budget, past `steps`;
+    a cosine evaluated past its horizon would climb back to the peak.
+    """
+    learning_rate, horizon, final_fraction = 1e-3, 100, 0.1
+    for schedule_type, decay_style in (("cosine", "linear"), ("wsd", "linear"), ("wsd", "cosine")):
+      with self.subTest(schedule_type=schedule_type, decay_style=decay_style):
+
+        def schedule(steps, schedule_type=schedule_type, decay_style=decay_style):
+          config = pyconfig.initialize(
+              [None, get_test_config_path()],
+              enable_checkpointing=False,
+              learning_rate=learning_rate,
+              learning_rate_schedule_steps=horizon,
+              steps=steps,
+              warmup_steps_fraction=0.1,
+              learning_rate_final_fraction=final_fraction,
+              lr_schedule_type=schedule_type,
+              wsd_decay_steps_fraction=0.2,
+              wsd_decay_style=decay_style,
+          )
+          return maxtext_utils.create_learning_rate_schedule(config)
+
+        held, zero_tail = schedule(steps=horizon), schedule(steps=horizon + 50)
+        within, past = jnp.arange(horizon), jnp.arange(horizon, 3 * horizon)
+        # Within the horizon both match the schedule as it was (the zero-tail path is unchanged), bit for bit.
+        np.testing.assert_array_equal(held(within), zero_tail(within))
+        np.testing.assert_array_equal(held(past), np.full(past.shape, learning_rate * final_fraction, np.float32))
+        np.testing.assert_array_equal(zero_tail(past), np.zeros(past.shape, np.float32))
+
 
 class TestMeshUtils(unittest.TestCase):
   """Test suite for the mesh creation utility function."""

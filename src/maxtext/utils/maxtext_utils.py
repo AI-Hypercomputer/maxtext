@@ -2886,6 +2886,8 @@ def create_learning_rate_schedule(config):
        using either linear or cosine decay based on wsd_decay_style
   3) Constant learning rate of 0 from learning_rate_schedule_steps to steps.
   The zero learning rate section can be used to more accurately measure the fully trained model's performance.
+  Without it (learning_rate_schedule_steps >= steps), the final learning rate holds beyond learning_rate_schedule_steps,
+  e.g. for threaded DiLoCo learners that run until the outer syncer's budget rather than for `steps` steps.
   """
 
   def make_cos_schedule(init_lr, final_lr, len_steps):
@@ -2904,6 +2906,7 @@ def create_learning_rate_schedule(config):
 
   pieces = []
   boundaries = []
+  end_lr = lr  # The schedule's value at learning_rate_schedule_steps - 1.
 
   if warmup_steps > 0:
     warmup_schedule = optax.linear_schedule(init_value=0.0, end_value=lr, transition_steps=warmup_steps)
@@ -2916,6 +2919,7 @@ def create_learning_rate_schedule(config):
       cos_schedule = make_cos_schedule(lr, final_lr, cos_steps)
       pieces.append(cos_schedule)
       boundaries.append(warmup_steps + cos_steps)
+      end_lr = final_lr
 
   else:  # WSD
     decay_steps = int(config.learning_rate_schedule_steps * config.wsd_decay_steps_fraction)
@@ -2933,10 +2937,15 @@ def create_learning_rate_schedule(config):
         decay_schedule = make_cos_schedule(lr, final_lr, decay_steps)
       pieces.append(decay_schedule)
       boundaries.append(warmup_steps + stable_steps + decay_steps)
+      end_lr = final_lr
 
   if constant_zero_steps > 0:
     constant_schedule = optax.constant_schedule(0.0)
     pieces.append(constant_schedule)
+    boundaries.append(config.learning_rate_schedule_steps)
+  else:
+    # Past its horizon a cosine piece would climb back towards the peak: hold the final value instead.
+    pieces.append(optax.constant_schedule(end_lr))
     boundaries.append(config.learning_rate_schedule_steps)
 
   return optax.join_schedules(pieces, boundaries)

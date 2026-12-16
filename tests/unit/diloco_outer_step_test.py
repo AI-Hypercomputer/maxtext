@@ -436,9 +436,14 @@ class MergePlanTest(parameterized.TestCase):
     }
 
   def _streaming_config(self, method, embeddings_arithmetic):
+    # The merge method is read only by the quorum policy's outer step (threaded DiLoCo).
     return _config(
         enable_diloco=True,
         enable_streaming_diloco=True,
+        enable_threaded_diloco=True,
+        diloco_policy="minimum_ready",
+        ici_diloco_parallelism=2,
+        enable_checkpointing=False,
         num_diloco_fragments=3,
         diloco_bucketize_non_scanned=True,
         base_num_decoder_layers=2,

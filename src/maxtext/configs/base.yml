@@ -1506,6 +1506,33 @@ diloco_outer_merge_method: "arithmetic_mean"
 # Keep the non-scanned parameters (e.g. embeddings, output head; all of fragment 0 and any bucketized slices in the
 # layer fragments) on the arithmetic mean whatever diloco_outer_merge_method is.
 diloco_outer_merge_embeddings_arithmetic: true
+# Decoupled DiLoCo coordination: "streaming" (lockstep, every outer step waits for all learners) or "minimum_ready"
+# (an outer step runs once diloco_min_ready_learners learners are ready, after an adaptive grace window; requires
+# enable_threaded_diloco and communication_overlapping_alpha=0). Under "minimum_ready" every learner trains until the
+# outer syncer completes its budget (diloco_completion_mode), so a fast learner runs past `steps`; `steps` still sets
+# the inner learning rate schedule's horizon, past which the final learning rate holds. A learner that exhausts a
+# finite dataset ends the whole run before the budget.
+diloco_policy: "streaming"
+# Minimum quorum of "minimum_ready", at most num_diloco_replicas (K); 0 waits for every online learner. Must be 0 or
+# K with "streaming".
+diloco_min_ready_learners: 0
+# "minimum_ready" grace window (arXiv:2604.21428 Eq. 3): diloco_grace_slack_fraction (gamma, in (0, 1)) times the slack
+# num_communication_overlapping_steps leaves (tau * step_time - outer step time), clipped to
+# [diloco_grace_window_min_seconds, diloco_grace_window_max_seconds]. Times are moving averages with weight
+# diloco_policy_ema_alpha for the newest sample.
+diloco_grace_window_min_seconds: 0.005
+diloco_grace_window_max_seconds: 2.0
+diloco_grace_slack_fraction: 0.5
+diloco_policy_ema_alpha: 0.1
+# Merge weight of each learner's fragment from the tokens c_tok and steps c_steps it processed since it last received
+# that fragment: "uniform" (1), "fragment_effective_tokens" (c_tok) or "fragment_tokens_squared_per_step"
+# (c_tok^2 / c_steps, the paper's weight). Non-uniform weights require "minimum_ready".
+diloco_weighting_mode: "uniform"
+# When training ends, judged on the outer syncer: "steps" (num_diloco_replicas * steps merged learner steps; the
+# outer steps of `steps` lockstep steps with "streaming") or "iso_tokens" (once the learners' merged steps processed
+# diloco_target_tokens tokens; requires "minimum_ready"; `steps` then only sets the learning rate horizon).
+diloco_completion_mode: "steps"
+diloco_target_tokens: 0
 # DCN bandwidth throttling parameters (used for simulating slow networks).
 # If dcn_bandwidth_limit is empty, no throttling is applied. **Per-VM** throughput limit. Example: 10gbit.
 dcn_bandwidth_limit: ""

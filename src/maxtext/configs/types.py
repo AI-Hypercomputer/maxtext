@@ -4996,6 +4996,47 @@ class DilocoParams(BaseModel):
       )
     return self
 
+  @model_validator(mode="after")
+  def validate_decoupled_diloco_policy(self) -> "DilocoParams":
+    """Validates the Decoupled DiLoCo policy keys (the bound by num_diloco_replicas is checked once it is derived)."""
+    if self.diloco_grace_window_min_seconds > self.diloco_grace_window_max_seconds:
+      raise ValueError(
+          f"diloco_grace_window_min_seconds ({self.diloco_grace_window_min_seconds}) must not exceed"
+          f" diloco_grace_window_max_seconds ({self.diloco_grace_window_max_seconds})."
+      )
+    if self.diloco_completion_mode == "iso_tokens" and self.diloco_target_tokens <= 0:
+      raise ValueError("diloco_completion_mode='iso_tokens' requires diloco_target_tokens > 0.")
+    if self.diloco_policy == "minimum_ready":
+      if not self.enable_threaded_diloco:
+        # Only the threaded trainer coordinates its learners through a policy; SPMD DiLoCo runs in lockstep.
+        raise ValueError("diloco_policy='minimum_ready' requires enable_threaded_diloco=True.")
+      if self.communication_overlapping_alpha != 0.0:
+        # A learner that fell more than a sync cycle behind catches up from the newest P updates alone, which is
+        # exact only when every update overwrites its fragment.
+        raise ValueError(
+            "diloco_policy='minimum_ready' requires communication_overlapping_alpha=0 (learners overwrite fragments),"
+            f" got {self.communication_overlapping_alpha}."
+        )
+    if self.diloco_policy == "streaming":
+      # The lockstep policy merges every learner with equal weights for config.steps steps; reject keys it would ignore.
+      if self.diloco_weighting_mode != "uniform":
+        raise ValueError(
+            f"diloco_policy='streaming' merges with uniform weights; got diloco_weighting_mode="
+            f"'{self.diloco_weighting_mode}' (use diloco_policy='minimum_ready')."
+        )
+      if self.diloco_completion_mode != "steps":
+        raise ValueError(
+            f"diloco_policy='streaming' runs config.steps steps; got diloco_completion_mode="
+            f"'{self.diloco_completion_mode}' (use diloco_policy='minimum_ready')."
+        )
+      # Threaded and SPMD streaming DiLoCo both take the plain mean; only the quorum policy's outer step reads it.
+      if self.enable_diloco and self.diloco_outer_merge_method != OuterMergeMethod.ARITHMETIC_MEAN:
+        raise ValueError(
+            f"diloco_policy='streaming' merges with the arithmetic mean; got diloco_outer_merge_method="
+            f"'{self.diloco_outer_merge_method.value}' (use diloco_policy='minimum_ready')."
+        )
+    return self
+
   diloco_outer_lr: float = Field(0.3, description="learning rate for outer optimizer.")
   diloco_outer_momentum: float = Field(0.9, description="momentum for outer optimizer.")
   diloco_outer_merge_method: OuterMergeMethod = Field(
@@ -5016,6 +5057,75 @@ class DilocoParams(BaseModel):
           " covers all of fragment 0 and, with diloco_bucketize_non_scanned, the slices of non-scanned matrices that"
           " the layer fragments carry; RDA then runs over the scanned layer parameters only."
       ),
+  )
+  diloco_policy: Literal["streaming", "minimum_ready"] = Field(
+      "streaming",
+      description=(
+          "Decoupled DiLoCo coordination policy. 'streaming': lockstep streaming DiLoCo, every outer step waits for"
+          " all learners. 'minimum_ready': an outer step runs once diloco_min_ready_learners learners are ready, after"
+          " an adaptive grace window for late learners (arXiv:2604.21428 §3.2); requires enable_threaded_diloco and"
+          " communication_overlapping_alpha=0. Under 'minimum_ready' every learner trains until the outer syncer"
+          " completes its budget, so a fast learner runs past `steps`, which still sets the inner learning rate"
+          " schedule's horizon (the final learning rate holds past it); a learner that exhausts a finite dataset ends"
+          " the whole run before the budget."
+      ),
+  )
+  diloco_min_ready_learners: NonNegativeInt = Field(
+      0,
+      description=(
+          "Minimum quorum of diloco_policy='minimum_ready', at most num_diloco_replicas (K); 0 waits for every online"
+          " learner. With diloco_policy='streaming' it must be 0 or K."
+      ),
+  )
+  diloco_grace_window_min_seconds: float = Field(
+      0.005,
+      ge=0.0,
+      allow_inf_nan=False,
+      description="Lower bound of the minimum_ready grace window, and its value before any step time is measured.",
+  )
+  diloco_grace_window_max_seconds: float = Field(
+      2.0, ge=0.0, allow_inf_nan=False, description="Upper bound of the minimum_ready grace window."
+  )
+  diloco_grace_slack_fraction: float = Field(
+      0.5,
+      gt=0.0,
+      lt=1.0,
+      description=(
+          "gamma of arXiv:2604.21428 Eq. 3: the minimum_ready grace window is gamma * (tau * step_time - sync_time),"
+          " the share of the slack that num_communication_overlapping_steps (tau) leaves, clipped to"
+          " [diloco_grace_window_min_seconds, diloco_grace_window_max_seconds]."
+      ),
+  )
+  diloco_policy_ema_alpha: float = Field(
+      0.1,
+      gt=0.0,
+      le=1.0,
+      description="Weight of the newest sample in the minimum_ready moving averages of step time and outer step time.",
+  )
+  diloco_weighting_mode: Literal["uniform", "fragment_effective_tokens", "fragment_tokens_squared_per_step"] = Field(
+      "uniform",
+      description=(
+          "Merge weight of each learner's fragment, from the tokens c_tok and steps c_steps it processed since it"
+          " last received that fragment: 'uniform' (1), 'fragment_effective_tokens' (c_tok), or"
+          " 'fragment_tokens_squared_per_step' (c_tok^2 / c_steps, arXiv:2604.21428 §3.2). Non-uniform weights"
+          " require diloco_policy='minimum_ready'."
+      ),
+  )
+  diloco_completion_mode: Literal["steps", "iso_tokens"] = Field(
+      "steps",
+      description=(
+          "When Decoupled DiLoCo training ends, judged on the outer syncer: 'steps' once it has merged"
+          " num_diloco_replicas * steps learner steps (steps * global batch, as data-parallel training);"
+          " 'iso_tokens' once the learners' merged steps processed diloco_target_tokens tokens (`steps` then only sets"
+          " the learning rate horizon). With diloco_policy='streaming' (which must use 'steps'), after the outer steps"
+          " of `steps` lockstep steps."
+      ),
+  )
+  diloco_target_tokens: float = Field(
+      0.0,
+      ge=0.0,
+      allow_inf_nan=False,
+      description="Token target of diloco_completion_mode='iso_tokens' (must then be > 0).",
   )
   dcn_bandwidth_limit: str = Field(
       "", description="Programmatic DCN egress bandwidth limit per VM (e.g., '28gbit'). Empty means no limit."
@@ -11674,6 +11784,16 @@ class MaxTextConfig(
       diloco_idx = self.dcn_parallelism.index(-1)
       self.dcn_parallelism[diloco_idx] = self.dcn_diloco_parallelism
     self.num_diloco_replicas = int(self.ici_diloco_parallelism * self.dcn_diloco_parallelism)
+    if self.diloco_min_ready_learners > self.num_diloco_replicas:
+      raise ValueError(
+          f"diloco_min_ready_learners ({self.diloco_min_ready_learners}) exceeds num_diloco_replicas"
+          f" ({self.num_diloco_replicas})."
+      )
+    if self.diloco_policy == "streaming" and self.diloco_min_ready_learners not in (0, self.num_diloco_replicas):
+      raise ValueError(
+          f"diloco_policy='streaming' waits for all {self.num_diloco_replicas} learners; got"
+          f" diloco_min_ready_learners={self.diloco_min_ready_learners} (use diloco_policy='minimum_ready')."
+      )
     if self.enable_threaded_diloco:
       if not (self.enable_diloco and self.enable_streaming_diloco):
         raise ValueError("enable_threaded_diloco=True requires enable_diloco=True and enable_streaming_diloco=True.")

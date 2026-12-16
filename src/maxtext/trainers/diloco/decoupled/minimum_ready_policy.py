@@ -36,7 +36,8 @@ import math
 import numpy as np
 
 from maxtext.trainers.diloco.decoupled.mailbox import Envelope, MailboxChannel
-from maxtext.trainers.diloco.decoupled.policy import ContinuationBudget, LearnerPolicyBase, QuorumDecision, QuorumWait
+from maxtext.trainers.diloco.decoupled.policy import CompletionMode, ContinuationBudget, LearnerPolicyBase, PolicyConfig
+from maxtext.trainers.diloco.decoupled.policy import QuorumDecision, QuorumWait
 from maxtext.trainers.diloco.decoupled.policy import SyncerPolicyBase, ToLearnerT, ToSyncerT, WeightingMode
 from maxtext.trainers.diloco.decoupled.timestamps import CompositeTimestamp
 
@@ -84,6 +85,37 @@ class MinimumReadyConfig:
       raise ValueError(f"grace_slack_fraction must be in (0, 1), got {self.grace_slack_fraction}.")
     if not 0 < self.ema_alpha <= 1:
       raise ValueError(f"ema_alpha must be in (0, 1], got {self.ema_alpha}.")
+
+  @classmethod
+  def from_config(cls, config: PolicyConfig, steps_between_syncs: int) -> MinimumReadyConfig:
+    """Builds the settings of a `diloco_policy="minimum_ready"` run.
+
+    `diloco_completion_mode="steps"` ends once `num_diloco_replicas * steps` learner steps are merged, i.e. after
+    `steps` global batches as data-parallel training would; `"iso_tokens"` once the merged steps processed
+    `diloco_target_tokens` tokens.
+
+    Args:
+      config: The run config.
+      steps_between_syncs: From `fragmenter.get_streaming_schedule(config)`.
+    """
+    num_learners = config.num_diloco_replicas
+    if config.diloco_completion_mode == "iso_tokens":
+      budget = ContinuationBudget(CompletionMode.ISO_TOKENS, config.diloco_target_tokens)
+    else:
+      budget = ContinuationBudget(CompletionMode.LEARNER_STEPS, num_learners * config.steps)
+    return cls(
+        num_learners=num_learners,
+        min_ready_learners=config.diloco_min_ready_learners,
+        num_fragments=config.num_diloco_fragments,
+        steps_between_syncs=steps_between_syncs,
+        overlap_steps=config.num_communication_overlapping_steps,
+        weighting_mode=WeightingMode(config.diloco_weighting_mode),
+        budget=budget,
+        min_grace_window_seconds=config.diloco_grace_window_min_seconds,
+        max_grace_window_seconds=config.diloco_grace_window_max_seconds,
+        grace_slack_fraction=config.diloco_grace_slack_fraction,
+        ema_alpha=config.diloco_policy_ema_alpha,
+    )
 
   @property
   def max_lead_steps(self) -> int:
