@@ -2459,6 +2459,7 @@ class TPUExecutionParityTest(parameterized.TestCase):
           use_gmm_v2=True,
           moe_ep_allgather_tc=True,
           moe_fp8=True,
+          moe_fused_bwd_quant=True,
           moe_tc_ragged_flatten_block_size=512,
           ragged_buffer_factor=1.25,
       )
@@ -4586,6 +4587,7 @@ class FP8AndTCRaggedMoETest(parameterized.TestCase):
           use_gmm_v2=True,
           moe_ep_allgather_tc=ep_allgather_tc,
           moe_fp8=moe_fp8,
+          moe_fused_bwd_quant=moe_fp8,
           ragged_buffer_factor=1.5,
       )
       exec_hoist = m3_moe.moe_from_config(cfg, sharding)
@@ -4649,6 +4651,21 @@ class FP8AndTCRaggedMoETest(parameterized.TestCase):
         vr = np.asarray(gr, dtype=np.float64).ravel()
         cos = float(np.dot(vh, vr) / (np.linalg.norm(vh) * np.linalg.norm(vr) + 1e-12))
         self.assertGreater(cos, 0.99, msg=f"Low compound FP8 cosine similarity on {name}: {cos}")
+
+  def test_moe_fused_bwd_quant_requires_moe_fp8(self):
+    """`validate_moe_config` rejects `moe_fused_bwd_quant=True` when `moe_fp8=False`."""
+    with self.assertRaisesRegex(ValueError, "moe_fused_bwd_quant=True requires moe_fp8=True"):
+      m3_moe.validate_moe_config(
+          SimpleNamespace(
+              num_experts=4,
+              sparse_matmul=True,
+              use_tokamax_gmm=True,
+              use_gmm_v2=True,
+              moe_fp8=False,
+              moe_fused_bwd_quant=True,
+          ),
+          check_executor_backend=True,
+      )
 
 
 if __name__ == "__main__":
