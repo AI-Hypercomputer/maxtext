@@ -3156,6 +3156,14 @@ class Qwen3_8FlashNext(BaseModel):
       ),
   )
   use_ple_layer: bool = Field(False, description="Whether to use Per-Layer Embedding (PLE).")
+  qwen38_gather_embed_table: bool = Field(
+      False,
+      description=(
+          "Opt-in: cast token_embedder to compute dtype and all-gather it before local lookup in forward."
+          " Trades replicated table HBM residency and a dense [V, E] backward Reduce-Scatter for avoiding"
+          " vocab-sharded forward All-Reduce."
+      ),
+  )
   ple_layer_id: int = Field(
       1, description="0-indexed layer where PLE is applied (corresponds to HF 1-indexed ple_layer_ids=[2])."
   )
