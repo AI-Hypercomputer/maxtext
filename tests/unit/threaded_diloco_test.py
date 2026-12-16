@@ -20,7 +20,6 @@ import contextlib
 import datetime
 import functools
 import os
-import queue
 import random
 import shutil
 import tempfile
@@ -38,10 +37,14 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 import numpy as np
 
 from maxtext.configs import pyconfig
+from maxtext.configs.types import OuterMergeMethod
 from maxtext.trainers.diloco import threaded_diloco
 from maxtext.trainers.diloco.decoupled import policy as policy_lib
 from maxtext.trainers.diloco.decoupled.deferred_message import MaterializedMessage, SnapshotReleasedError
 from maxtext.trainers.diloco.decoupled.mailbox import Envelope, InterThreadChannel, MailboxAborted, Releasable
+from maxtext.trainers.diloco.decoupled.minimum_ready_policy import MinimumReadyConfig, MinimumReadyLearnerPolicy
+from maxtext.trainers.diloco.decoupled.minimum_ready_policy import MinimumReadySyncerPolicy
+from maxtext.trainers.diloco.decoupled.outer_step import MergePlan
 from maxtext.trainers.diloco.decoupled.streaming_policy import StreamingConfig, StreamingLearnerPolicy
 from maxtext.trainers.diloco.decoupled.streaming_policy import StreamingSyncerPolicy
 from maxtext.trainers.diloco.decoupled.timestamps import INITIAL_STEP
@@ -125,12 +128,25 @@ class ScheduleAndConfigTest(parameterized.TestCase):
 
   def test_policy_follows_the_streaming_diloco_schedule(self):
     config = _config(steps=10, num_diloco_fragments=3, diloco_sync_period=6, num_communication_overlapping_steps=1)
-    cfg = threaded_diloco.streaming_config(config)
+    policy = threaded_diloco.select_policy(config)
+    self.assertTrue(policy.lockstep)
+    self.assertEqual((policy.syncer_cls, policy.learner_cls), (StreamingSyncerPolicy, StreamingLearnerPolicy))
+    cfg = policy.cfg
     self.assertEqual(cfg, StreamingConfig(2, 3, steps_between_syncs=2, overlap_steps=1, num_inner_steps=10))
     # Outer steps sync after completed steps 2, 4, 6, 8 and 10, fragments 1, 2, 0, 1 and 2, as SPMD streaming DiLoCo.
     self.assertEqual([cfg.send_learner_step(n) + 1 for n in range(int(cfg.budget.target))], [2, 4, 6, 8, 10])
     self.assertEqual([policy_lib.fragment_for_syncer_step(n, 3) for n in range(5)], [1, 2, 0, 1, 2])
-    self.assertEqual(threaded_diloco.num_updates_applied(cfg), 4)  # The last result would be due after step 11.
+
+  def test_minimum_ready_policy_is_selected_for_syncer_and_learners(self):
+    config = _config(
+        steps=10, num_diloco_fragments=3, diloco_sync_period=6, diloco_policy="minimum_ready", diloco_min_ready_learners=1
+    )
+    policy = threaded_diloco.select_policy(config)
+    self.assertFalse(policy.lockstep)
+    self.assertEqual(policy.cfg, MinimumReadyConfig.from_config(config, steps_between_syncs=2))
+    channel = InterThreadChannel(2)
+    self.assertIsInstance(policy.syncer(channel), MinimumReadySyncerPolicy)
+    self.assertIsInstance(policy.learner(1, channel), MinimumReadyLearnerPolicy)
 
   @parameterized.named_parameters(
       ("finite", 5.0, 5.0),
@@ -243,7 +259,7 @@ class _Learners:
   """Puts envelopes in a channel's learner -> syncer mailboxes as the learners of a streaming run would."""
 
   def __init__(self, channel, config):
-    self.cfg = threaded_diloco.streaming_config(config)
+    self.cfg = threaded_diloco.select_policy(config).cfg
     self.channel = channel
     num_learners, num_fragments = self.cfg.num_learners, self.cfg.num_fragments
     self.ts = [policy_lib.initial_learner_timestamp(num_learners, i, num_fragments) for i in range(num_learners)]
@@ -251,7 +267,10 @@ class _Learners:
 
   def handshake(self, fragments):
     """Learner 0's initial fragments, which seed the outer state."""
-    self.channel.to_syncer[0].put(Envelope(0, INITIAL_STEP, self.ts[0], tuple(fragments)))
+    plans = (MergePlan(OuterMergeMethod.ARITHMETIC_MEAN),) * len(fragments)
+    self.channel.to_syncer[0].put(
+        Envelope(0, INITIAL_STEP, self.ts[0], threaded_diloco.Handshake(tuple(fragments), plans))
+    )
 
   def wait_for_due_results(self, learner, syncer_step):
     """Blocks, as the learner would before its send for `syncer_step`, until it has the results due before it."""
@@ -586,7 +605,6 @@ class TrainLoopTest(parameterized.TestCase):
         channel=channel,
         policy_config=cfg,
         policy=StreamingLearnerPolicy(0, cfg, channel),
-        num_updates_to_apply=threaded_diloco.num_updates_applied(cfg),
         tokens_per_step=64.0,
         timeout_seconds=timeout_seconds,
         learner_idx=0,
@@ -594,6 +612,7 @@ class TrainLoopTest(parameterized.TestCase):
         on_mesh=contextlib.nullcontext,
         mesh=None,
         cpu_mesh=None,
+        start_barrier=threaded_diloco.StartBarrier(1),
     )
     config = types.SimpleNamespace(steps=steps, eval_interval=eval_interval, eval_start_step=eval_start_step)
     loop = _bare_train_loop(
@@ -602,7 +621,8 @@ class TrainLoopTest(parameterized.TestCase):
         data_loader=mock.Mock(),
         rampup_manager=None,
         state=types.SimpleNamespace(model=None),
-        prefetched=queue.Queue(maxsize=max(1, cfg.overlap_steps)),
+        snapshots=None,
+        prefetcher=threaded_diloco._UpdatePrefetcher(channel, 0, None, max(1, cfg.overlap_steps)),
     )
     loop.p_train_step = mock.Mock(side_effect=lambda state, batch: (state, {"step": "metrics"}))
     events = []
@@ -658,15 +678,6 @@ class TrainLoopTest(parameterized.TestCase):
     self.assertLess(time.monotonic() - start, 0.6)  # Not rounded up to a polling interval.
     self.assertEqual(loop.p_train_step.call_count, 1)
 
-  def test_prefetch_times_out_and_aborts_the_channel(self):
-    cfg = StreamingConfig(1, 3, steps_between_syncs=1, overlap_steps=0, num_inner_steps=4)
-    loop, _ = self._loop_for_train(steps=4, policy_config=cfg, timeout_seconds=0.1)
-    start = time.monotonic()
-    with self.assertRaisesRegex(TimeoutError, "outer step 0 within 0.1 s"):
-      loop._prefetch()
-    self.assertLess(time.monotonic() - start, 0.6)
-    self.assertIsInstance(loop.learner.channel.abort_cause, TimeoutError)  # So that every other thread stops too.
-
   @parameterized.named_parameters(
       ("last_result_applied_after_the_last_step", 0),
       ("last_result_never_applied", 1),
@@ -711,10 +722,12 @@ class TrainLoopTest(parameterized.TestCase):
     self.addCleanup(watchdog.cancel)
     with concurrent.futures.ThreadPoolExecutor(1) as pool:
       try:
-        loop._train(mock.Mock(), pool.submit(loop._prefetch))
+        loop._train(mock.Mock(), pool.submit(loop.prefetcher.run))
       except BaseException as e:
         channel.abort(cause=e)  # Stops the prefetch thread.
         raise
+      finally:
+        loop.prefetcher.stop()
       events.append(("return",))
     syncer.join(10)
     self.assertFalse(syncer.is_alive())
@@ -727,25 +740,36 @@ class TrainLoopTest(parameterized.TestCase):
     if not last_applied:
       self.assertLess(events.index(("write", steps - 1)), events.index(("delivered", last)))
 
-  def test_next_prefetched_takes_a_fragment_queued_after_the_timeout(self):
-    item = (3, {"w": None})
-    prefetched = mock.Mock()
-    prefetched.get.side_effect = queue.Empty  # The timed get misses the item, which the prefetch thread
-    prefetched.get_nowait.return_value = item  # queued just before it finished.
-    future = concurrent.futures.Future()
-    future.set_result(None)
-    loop = _bare_train_loop(prefetched=prefetched, learner=types.SimpleNamespace(channel=None))
-    self.assertEqual(loop._next_prefetched(future), item)
+  def test_first_step_waits_for_every_learner_to_check_its_mailbox(self):
+    loop, _ = self._loop_for_train(steps=2)
+    channel = loop.learner.channel
+    loop.learner.start_barrier = threaded_diloco.StartBarrier(2)
+    runner = _in_thread(functools.partial(loop._train, mock.Mock(), prefetch_future=None), channel)
+    runner.join(0.3)
+    loop.p_train_step.assert_not_called()
+    loop.learner.start_barrier.wait(channel)  # The other learner.
+    runner.join(10)
+    self.assertFalse(runner.is_alive())
+    self.assertIsNone(channel.abort_cause)
+    self.assertEqual(loop.p_train_step.call_count, 2)
 
-  def test_next_prefetched_surfaces_a_prefetch_failure(self):
-    future = concurrent.futures.Future()
-    future.set_exception(ValueError("prefetch failed"))
-    prefetched = mock.Mock()
-    prefetched.get.side_effect = queue.Empty
-    prefetched.get_nowait.side_effect = queue.Empty
-    loop = _bare_train_loop(prefetched=prefetched, learner=types.SimpleNamespace(channel=None))
-    with self.assertRaisesRegex(ValueError, "prefetch failed"):
-      loop._next_prefetched(future)
+  def test_start_barrier_waits_for_every_learner(self):
+    channel, barrier = InterThreadChannel(2), threaded_diloco.StartBarrier(2)
+    first = _in_thread(functools.partial(barrier.wait, channel), channel)
+    first.join(0.3)
+    self.assertTrue(first.is_alive())  # The other learner has not arrived yet.
+    barrier.wait(channel)
+    first.join(5)
+    self.assertFalse(first.is_alive())
+    self.assertIsNone(channel.abort_cause)
+
+  def test_start_barrier_stops_waiting_once_the_run_stops(self):
+    channel, barrier = InterThreadChannel(2), threaded_diloco.StartBarrier(2)
+    abort = threading.Timer(0.2, channel.abort, args=(RuntimeError("elsewhere"),))
+    abort.start()
+    self.addCleanup(abort.cancel)
+    with self.assertRaisesRegex(MailboxAborted, "elsewhere"):
+      barrier.wait(channel)
 
   def test_pending_logging_is_bounded(self):
     done = concurrent.futures.Future()
@@ -754,6 +778,93 @@ class TrainLoopTest(parameterized.TestCase):
     for _ in range(3 * threaded_diloco._MAX_PENDING_LOG_TASKS):
       loop._log(print)
     self.assertLessEqual(len(loop.log_futures), threaded_diloco._MAX_PENDING_LOG_TASKS)
+
+
+class UpdatePrefetcherTest(unittest.TestCase):
+  """The prefetch thread follows the learner's mailbox; updates evicted before it read them are skipped."""
+
+  def setUp(self):
+    super().setUp()
+    self.channel = InterThreadChannel(1)
+    self.mailbox = self.channel.to_learner[0]
+    self.moved = []  # Payloads the prefetch thread moved, in order.
+
+    def move(payload, mesh):
+      del mesh
+      prefetched = threading.current_thread() is not threading.main_thread()
+      if prefetched:
+        self.moved.append(payload)
+      return (payload, "prefetched" if prefetched else "copied by take")
+
+    patcher = mock.patch.object(threaded_diloco.fragment_transfer, "move_fragment", move)
+    patcher.start()
+    self.addCleanup(patcher.stop)
+
+  def _deliver(self, *syncer_steps):
+    for n in syncer_steps:
+      self.mailbox.put(Envelope(1, n, policy_lib.initial_syncer_timestamp(1), n))
+
+  def _envelope(self, syncer_step):
+    return next(e for e in self.mailbox.peek_all_since(INITIAL_STEP - 1) if e.order_key == syncer_step)
+
+  def _start(self, capacity):
+    prefetcher = threaded_diloco._UpdatePrefetcher(self.channel, 0, None, capacity)  # pylint: disable=protected-access
+    pool = concurrent.futures.ThreadPoolExecutor(1)
+    future = pool.submit(prefetcher.run)
+    self.addCleanup(pool.shutdown)
+    self.addCleanup(prefetcher.stop)
+    return prefetcher, future
+
+  def _wait_until(self, predicate):
+    deadline = time.monotonic() + 10
+    while not predicate():
+      self.assertLess(time.monotonic(), deadline)
+      time.sleep(0.01)
+
+  def test_takes_the_prefetched_updates_in_order(self):
+    self._deliver(0, 1, 2)
+    prefetcher, future = self._start(capacity=2)
+    self.assertEqual(
+        [prefetcher.take(self._envelope(n), future) for n in range(3)], [(n, "prefetched") for n in range(3)]
+    )
+
+  def test_skips_updates_evicted_before_they_were_read(self):
+    self._deliver(0, 1, 2, 3)
+    prefetcher, future = self._start(capacity=1)
+    self._wait_until(lambda: self.moved == [0])  # Full: the prefetch thread waits for the learner.
+    envelopes = {n: self._envelope(n) for n in (2, 3)}
+    self.mailbox.advance_watermark(2)  # The learner fell behind: 0 and 1 are evicted, it catches up from 2 and 3.
+    self.assertEqual(prefetcher.take(envelopes[2], future), (2, "prefetched"))  # Drops the held 0 on the way.
+    self.assertEqual(prefetcher.take(envelopes[3], future), (3, "prefetched"))
+    self.assertEqual(self.moved, [0, 2, 3])  # 1 was never read.
+
+  def test_copies_an_update_the_prefetch_thread_read_past(self):
+    self._deliver(0, 1, 2)
+    handed_out = self._envelope(1)  # The learner policy hands out 1, then the mailbox evicts it before it is read.
+    self.mailbox.advance_watermark(2)
+    prefetcher, future = self._start(capacity=2)
+    self.assertEqual(prefetcher.take(handed_out, future), (1, "copied by take"))
+    self.assertEqual(prefetcher.take(self._envelope(2), future), (2, "prefetched"))
+
+  def test_take_surfaces_a_prefetch_failure(self):
+    self._deliver(0)
+    with mock.patch.object(threaded_diloco.fragment_transfer, "move_fragment", side_effect=ValueError("copy failed")):
+      prefetcher, future = self._start(capacity=1)
+      concurrent.futures.wait([future], timeout=10)
+    self.assertIsInstance(self.channel.abort_cause, ValueError)  # So that every other thread stops too.
+    with self.assertRaisesRegex(ValueError, "copy failed"):
+      prefetcher.take(self._envelope(0), future)
+
+  def test_stop_ends_the_prefetch_thread(self):
+    self._deliver(0, 1)
+    prefetcher, future = self._start(capacity=1)  # Blocked on a full buffer...
+    self._wait_until(lambda: self.moved == [0])
+    prefetcher.stop()
+    self.assertIsNone(future.result(timeout=2))
+    prefetcher, future = self._start(capacity=2)  # ... or waiting for an update.
+    self._wait_until(lambda: self.moved == [0, 0, 1])
+    prefetcher.stop()
+    self.assertIsNone(future.result(timeout=2))
 
 
 def _train_argv(output_dir, *extra):
