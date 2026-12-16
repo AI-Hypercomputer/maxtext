@@ -37,6 +37,7 @@ from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_gmm_kernel as gmm_v2
 # pylint: disable=too-many-positional-arguments
 from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_tgmm_kernel as tgmm_v2
 from maxtext.kernels.ragged import ragged_sort
+from maxtext.m3.configs.moe_config import MoEConfig
 from maxtext.m3.core import kernels as m3_kernels
 from maxtext.m3.core import moe as m3_moe
 from maxtext.m3.core import sharding as m3_sharding
@@ -247,6 +248,27 @@ class ValidateAndResolveMoETest(parameterized.TestCase):
       m3_moe.validate_moe_config(cfg)
     with self.assertRaisesRegex(ValueError, pattern):
       m3_moe.moe_from_config(cfg)
+
+  def test_from_settings_refuses_unresolved_kernel_and_unsharded_ragged_dot(self):
+    with self.assertRaisesRegex(ValueError, "kernel is None"):
+      m3_moe.MoEExecutor.from_settings(MoEConfig(), sharding=DefaultSharding())
+    for kind in ("ragged_dot", "dense"):
+      with self.subTest(kind=kind):
+        resolved_moe = MoEConfig(use_ragged_sort=True).model_copy(update={"kernel": kind})
+        with self.assertRaisesRegex(ValueError, "use_ragged_sort"):
+          m3_moe.MoEExecutor.from_settings(resolved_moe, sharding=DefaultSharding())
+        with self.assertRaisesRegex(ValueError, "use_ragged_sort"):
+          m3_moe.MoEExecutor(kind=kind, use_ragged_sort=True)
+    if jax.device_count() < 2:
+      self.skipTest(f"needs at least 2 devices, found {jax.device_count()}")
+    mesh = create_mesh(ici={"expert": 2}, devices=jax.devices()[:2])
+    with jax.set_mesh(mesh):
+      with self.assertRaisesRegex(ValueError, "Expert parallelism"):
+        m3_moe.MoEExecutor.from_settings(MoEConfig(kernel="ragged_dot"), sharding=DefaultSharding())
+      executor = m3_moe.MoEExecutor.from_settings(
+          MoEConfig(kernel="ragged_dot"), sharding=DefaultSharding(), allow_sharded_ragged_dot=True
+      )
+    self.assertEqual(executor.kind, "ragged_dot")
 
   def test_dense_models_and_default_legacy_knobs_pass_validation(self):
     # Dense models (num_experts=1) with base.yml defaults (megablox=True, TP > 1) remain valid.

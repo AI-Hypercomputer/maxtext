@@ -16,10 +16,21 @@
 
 import enum
 import re
+import types
 from typing import Any, Literal
 
 from maxtext.configs.types import MaxTextConfig
-from maxtext.m3.configs.training_config import MESH_AXES, TrainingConfig, validate_training_config
+from maxtext.m3.configs.moe_config import (
+    UNSUPPORTED_MOE_FIELDS,
+    MoEConfig,
+    resolve_moe_kernel,
+    unsupported_moe_settings,
+)
+from maxtext.m3.configs.training_config import (
+    MESH_AXES,
+    TrainingConfig,
+    validate_training_config,
+)
 from maxtext.m3.models.model_config import PYCONFIG_DERIVED_KEYS, PYCONFIG_NONE_VALUES, ModelConfig
 from maxtext.m3.models.registry import MODEL_GARDEN_REGISTRY, normalize_model_name
 from maxtext.utils.globals import HF_IDS
@@ -42,11 +53,11 @@ _ARCH_KEYS: frozenset[str] = frozenset({key for cls in _FAMILY_CLASSES for key i
 # `TrainingConfig` fields use `base.yml` names, so same-name fields are discovered from Pydantic `model_fields`
 # intersected with `MaxTextConfig.model_fields`, and `_TRANSLATED_PYCONFIG_KEYS` cannot drift.
 _MAXTEXT_FIELDS: frozenset[str] = frozenset(MaxTextConfig.model_fields)
-# `TrainingConfig` sub-configs (`mesh`, `optimizer`, ...) by field name.
+# `TrainingConfig` sub-configs extracted by same-name fields (`moe` uses `MoEConfig.from_pyconfig`).
 _SUBCONFIGS: dict[str, type[BaseModel]] = {
     name: info.annotation
     for name, info in TrainingConfig.model_fields.items()
-    if isinstance(info.annotation, type) and issubclass(info.annotation, BaseModel)
+    if name != "moe" and isinstance(info.annotation, type) and issubclass(info.annotation, BaseModel)
 }
 # Where `MaxTextConfig` and `TrainingConfig` values differ: `base.yml`'s -1 means None for the step fields; an explicit
 # `None` becomes the m3 default on non-optional fields.
@@ -92,12 +103,18 @@ _IGNORED_PYCONFIG_KEYS: frozenset[str] = frozenset(
     }
 )
 
-# Settings a family fixes (`ModelConfig.PYCONFIG_CONSTANTS`, e.g. `decoder_block`, `enable_dropout`, `megablox`):
-# explicit values must equal the family's value. Translated keys (e.g. `packing`) are validated by the m3 configs.
+# MoE settings `MoEConfig.from_pyconfig` reads into `TrainingConfig.moe` under their `base.yml` names.
+_KERNEL_PYCONFIG_KEYS: tuple[str, ...] = ("sparse_matmul", "megablox", "use_tokamax_gmm", "use_gmm_v2")
+_MOE_PYCONFIG_KEYS: frozenset[str] = frozenset(MoEConfig.PYCONFIG_FIELDS)
+
+# Settings a family fixes (`ModelConfig.PYCONFIG_CONSTANTS`, e.g. `decoder_block`, `enable_dropout`): explicit values
+# must equal the family's value. Translated keys (e.g. `packing`) are validated by the m3 configs. The MoE keys are
+# left out: `_check_moe_flags` rejects them on dense models and holds each MoE family to the kernel flags it fixes.
 _CONSTANT_KEYS: frozenset[str] = (
     frozenset(key for cls in _FAMILY_CLASSES for key in cls.PYCONFIG_CONSTANTS)
     - _TRANSLATED_PYCONFIG_KEYS
     - _IGNORED_PYCONFIG_KEYS
+    - _MOE_PYCONFIG_KEYS
 )
 
 # Non-goal flags audited by live value on `pyd_cfg` (flag -> inactive default value),
@@ -116,14 +133,13 @@ _UNSUPPORTED_FLAGS: dict[str, bool | int | str | None] = {
     "enable_continuous_checkpointing": False,
     "colocated_python_checkpointing": False,
     "checkpoint_todelete_subdir": None,
-    # Stability / post-training / elastic / rampup / DiLoCo / MoE fallback
+    # Stability / post-training / elastic / rampup / DiLoCo
     "use_qk_clip": False,
     "elastic_enabled": False,
     "grain_use_elastic_iterator": False,
     "enable_rampup_batch_size": False,
     "enable_diloco": False,
     "use_dpo": False,
-    "moe_dropless_fallback": None,
     # Scales the `base_*` model dimensions; m3 presets are unscaled.
     "global_parameter_scale": 1,
     # Mesh rules m3 does not build
@@ -141,6 +157,7 @@ _UNSUPPORTED_FLAGS: dict[str, bool | int | str | None] = {
 _VALUE_AUDITED_KEYS: frozenset[str] = frozenset(
     {
         *_UNSUPPORTED_FLAGS,
+        *UNSUPPORTED_MOE_FIELDS,
         "logical_axis_rules_for_eval",
         "lora",
         "context_parallel_load_balance",
@@ -206,6 +223,86 @@ def _check_non_goal_values(
     if bool(getattr(pyd_cfg, "context_parallel_load_balance", False)):
       violations.append("context_parallel_load_balance=True")
 
+  for flag, val in sorted(unsupported_moe_settings(pyd_cfg).items()):
+    violations.append(f"{flag}={_plain_value(val)!r}")
+
+  return violations
+
+
+def _moe_pyconfig_namespace(model_cls: type[ModelConfig], pyd_cfg: Any) -> types.SimpleNamespace:
+  """Reads `MoEConfig.PYCONFIG_FIELDS` from `pyd_cfg`, falling back to `PYCONFIG_CONSTANTS` / `MaxTextConfig`."""
+  return types.SimpleNamespace(
+      **{
+          key: (
+              getattr(pyd_cfg, key)
+              if hasattr(pyd_cfg, key)
+              else model_cls.PYCONFIG_CONSTANTS.get(key, MaxTextConfig.model_fields[key].default)
+          )
+          for key in MoEConfig.PYCONFIG_FIELDS
+      }
+  )
+
+
+def _check_moe_flags(model_cls: type[ModelConfig], pyd_cfg: Any, explicit_keys: set[str]) -> list[str]:
+  """Validates MoE flags: fails closed on dense models, family-fixed kernels, and live legacy Megablox."""
+  if "num_experts" not in model_cls.PYCONFIG_KEYS:
+    violations = [
+        f"{key}={_plain_value(getattr(pyd_cfg, key, None))!r} (not valid for dense model {model_cls.__name__})"
+        for key in sorted(explicit_keys & _MOE_PYCONFIG_KEYS)
+    ]
+    for key, inactive in (
+        ("sparse_matmul", True),
+        ("use_tokamax_gmm", False),
+        ("use_gmm_v2", False),
+        ("capacity_factor", -1.0),
+        ("ragged_buffer_factor", -1.0),
+        ("moe_dropless_buffer_factor", -1.0),
+        ("use_ragged_sort", False),
+    ):
+      if key in explicit_keys:
+        continue
+      val = getattr(pyd_cfg, key, inactive)
+      if isinstance(inactive, bool):
+        active = bool(val) != inactive
+      else:
+        active = val is not None and (
+            isinstance(val, bool) or not isinstance(val, (int, float)) or float(val) != inactive
+        )
+      if active:
+        violations.append(f"{key}={val!r} (not valid for dense model {model_cls.__name__})")
+    return violations
+
+  violations: list[str] = []
+  for key in sorted(explicit_keys & set(_KERNEL_PYCONFIG_KEYS) & set(model_cls.PYCONFIG_CONSTANTS)):
+    val, fixed = _plain_value(getattr(pyd_cfg, key, None)), model_cls.PYCONFIG_CONSTANTS[key]
+    if val != fixed:
+      violations.append(f"{key}={val!r} ({model_cls.__name__} fixes it to {fixed!r})")
+
+  hardware = str(_plain_value(getattr(pyd_cfg, "hardware", "")) or "").lower()
+  # `types.py` mutates `megablox=False` on `hardware="cpu"`, which would otherwise flip un-overridden `base.yml`
+  # runs (`megablox=True`) to `ragged_dot` and break EP/TP > 1 on CPU. Because `pyconfig.py` excludes YAML keys from
+  # `model_fields_set` without recording the pre-mutation value, a custom YAML setting both `hardware: cpu` and
+  # `megablox: false` on a family without fixed kernel flags (`Qwen3MoeConfig` / `DeepseekV3Config`) is
+  # indistinguishable here and requires passing `megablox=false` explicitly (CLI / kwargs / env) or
+  # `use_tokamax_gmm=true`.
+  cpu_mutated_megablox = (
+      hardware == "cpu" and "megablox" not in model_cls.PYCONFIG_CONSTANTS and "megablox" not in explicit_keys
+  )
+  moe_ns = _moe_pyconfig_namespace(model_cls, pyd_cfg)
+  try:
+    kernel = resolve_moe_kernel(
+        sparse_matmul=bool(moe_ns.sparse_matmul),
+        megablox=bool(moe_ns.megablox) or cpu_mutated_megablox,
+        use_tokamax_gmm=bool(moe_ns.use_tokamax_gmm),
+        use_gmm_v2=bool(moe_ns.use_gmm_v2),
+    )
+  except ValueError as exc:
+    violations.append(str(exc))
+  else:
+    if kernel is None:
+      violations.append(
+          "megablox=True (m3 has no Megablox kernel; set use_tokamax_gmm=true, or megablox=false for ragged_dot)"
+      )
   return violations
 
 
@@ -343,8 +440,14 @@ def from_pyconfig(
 
   violations = _check_non_goal_values(pyd_cfg, explicit_keys, mode=mode)
   violations += _check_family_constants(model_cls, pyd_cfg, explicit_keys)
+  violations += _check_moe_flags(model_cls, pyd_cfg, explicit_keys)
   known_keys = (
-      _TRANSLATED_PYCONFIG_KEYS | _IGNORED_PYCONFIG_KEYS | _EXPLICIT_GOODPUT_FLAGS | _CONSTANT_KEYS | _VALUE_AUDITED_KEYS
+      _TRANSLATED_PYCONFIG_KEYS
+      | _IGNORED_PYCONFIG_KEYS
+      | _EXPLICIT_GOODPUT_FLAGS
+      | _CONSTANT_KEYS
+      | _MOE_PYCONFIG_KEYS
+      | _VALUE_AUDITED_KEYS
   )
   violations += [f"{key}={getattr(pyd_cfg, key, None)!r}" for key in sorted(explicit_keys - known_keys)]
   if violations:
@@ -359,6 +462,24 @@ def from_pyconfig(
   try:
     subconfigs = {name: _extract_model_kwargs(cls, pyd_cfg) for name, cls in _SUBCONFIGS.items()}
     subconfigs["mesh"].update(ici=_extract_mesh_dict(pyd_cfg, "ici"), dcn=_extract_mesh_dict(pyd_cfg, "dcn"))
+    if "num_experts" in model_cls.PYCONFIG_KEYS:
+      # The kernel booleans become one `kernel` (None when it is the family's own), and the buffer factors' -1
+      # sentinels become None. A field missing from a partial config takes the family's constant or `MaxTextConfig`
+      # default, as in `_extract_model_kwargs`.
+      moe = MoEConfig.from_pyconfig(_moe_pyconfig_namespace(model_cls, pyd_cfg))
+      defaults = {
+          k: bool(model_cls.PYCONFIG_CONSTANTS.get(k, MaxTextConfig.model_fields[k].default))
+          for k in _KERNEL_PYCONFIG_KEYS
+      }
+      family_kernel = resolve_moe_kernel(
+          sparse_matmul=defaults["sparse_matmul"],
+          megablox=defaults["megablox"],
+          use_tokamax_gmm=defaults["use_tokamax_gmm"],
+          use_gmm_v2=defaults["use_gmm_v2"],
+      )
+      if moe.kernel == family_kernel:
+        moe = moe.model_copy(update={"kernel": None})
+      subconfigs["moe"] = moe
     # `pyconfig` resolves an unset tokenizer from `HF_IDS`; a directly built `MaxTextConfig` leaves it None.
     if not subconfigs["data"].get("tokenizer_path"):
       subconfigs["data"]["tokenizer_path"] = HF_IDS.get(model_cfg.model_name, "")

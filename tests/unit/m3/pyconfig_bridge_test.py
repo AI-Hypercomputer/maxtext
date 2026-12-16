@@ -425,9 +425,11 @@ class PyconfigBridgeTest(absltest.TestCase):
     # Explicit `rope_type=default` on `llama3.1*` keeps LLaMA 3.1 RoPE (matching legacy `attentions.py` and `from_config`).
     llama31_cfg, _ = from_pyconfig(self._init_cfg("model_name=llama3.1-8b", "rope_type=default"))
     self.assertEqual(llama31_cfg.rope_scaling, "llama3.1")
-    from_pyconfig(self._init_cfg("model_name=deepseek3-tiny", "rope_type=yarn"))
+    from_pyconfig(self._init_cfg("model_name=deepseek3-tiny", "rope_type=yarn", "megablox=false"))
     with self.assertRaisesRegex(ConfigMigrationError, r"rope_type='default' \(DeepseekV3Config fixes it to 'yarn'\)"):
-      from_pyconfig(self._init_cfg("model_name=deepseek3-tiny", "override_model_config=true", "rope_type=default"))
+      from_pyconfig(
+          self._init_cfg("model_name=deepseek3-tiny", "override_model_config=true", "rope_type=default", "megablox=false")
+      )
 
   def test_explicit_none_and_empty_values_translate(self):
     _, train_cfg = from_pyconfig(
@@ -457,9 +459,138 @@ class PyconfigBridgeTest(absltest.TestCase):
 
   def test_explicit_inactive_unsupported_flags_are_accepted(self):
     # Value-audited flags set to their inactive value are no-ops; active values are still rejected.
-    from_pyconfig(self._init_cfg("model_name=qwen3-0.6b", "enable_wandb=false", "ici_pipeline_parallelism=1"))
+    from_pyconfig(
+        self._init_cfg(
+            "model_name=qwen3-0.6b",
+            "enable_wandb=false",
+            "ici_pipeline_parallelism=1",
+            "fp8_moe=false",
+            "use_ring_of_experts=false",
+        )
+    )
     with self.assertRaisesRegex(ConfigMigrationError, r"\[enable_wandb=True\]"):
       from_pyconfig(self._init_cfg("model_name=qwen3-0.6b", "enable_wandb=true"))
+    # Legacy MoE flags set in a custom `.yml` (absent from `model_fields_set`) fail fast via `unsupported_moe_settings`.
+    for bad_yaml in ({"fp8_moe": True}, {"use_ring_of_experts": True}):
+      with self.subTest(bad_yaml=bad_yaml):
+        yaml_moe = pytypes.SimpleNamespace(
+            model_name="glm5.3-flash", model_fields_set=set(), opt_type="adamw", **bad_yaml
+        )
+        key = next(iter(bad_yaml))
+        with self.assertRaisesRegex(ConfigMigrationError, rf"{key}=True"):
+          from_pyconfig(yaml_moe)
+
+  def test_moe_settings_map_to_training_config_moe(self):
+    # A family's own kernel (fixed in `PYCONFIG_CONSTANTS`, or `base.yml`'s default) maps to None.
+    for model_name in ("qwen3-0.6b", "glm5.3-flash", "granite-3.0-1b-a400m", "qwen3.8-flash-next"):
+      with self.subTest(model=model_name):
+        _, train_cfg = from_pyconfig(self._init_cfg(f"model_name={model_name}"))
+        self.assertIsNone(train_cfg.moe.kernel)
+    _, train_cfg = from_pyconfig(
+        self._init_cfg(
+            "model_name=glm5.3-flash",
+            "capacity_factor=1.25",
+            "moe_dropless_buffer_factor=0.0",
+            "attention_type=mla",
+        )
+    )
+    self.assertEqual(
+        (train_cfg.moe.capacity_factor, train_cfg.moe.ragged_buffer_factor, train_cfg.moe.dropless_buffer_factor),
+        (1.25, None, 0.0),
+    )
+    self.assertFalse(train_cfg.moe.use_ragged_sort)
+    # Families that do not fix the kernel flags (Qwen3-MoE, DeepSeek-V3) can set the kernel per run.
+    _, train_cfg = from_pyconfig(self._init_cfg("model_name=qwen3-30b-a3b", "megablox=false"))
+    self.assertEqual(train_cfg.moe.kernel, "ragged_dot")
+    _, train_cfg = from_pyconfig(
+        self._init_cfg("model_name=deepseek3-tiny", "use_tokamax_gmm=true", "use_gmm_v2=true", "megablox=false")
+    )
+    self.assertEqual(train_cfg.moe.kernel, "gmm_v2")
+    for model_name in ("qwen3-30b-a3b", "glm5.3-flash"):
+      with self.subTest(model=model_name, kernel="dense"):
+        _, train_cfg = from_pyconfig(
+            self._init_cfg(f"model_name={model_name}", "override_model_config=true", "sparse_matmul=false")
+        )
+        self.assertEqual(train_cfg.moe.kernel, "dense")
+    # Families that fix them still reject other values.
+    with self.assertRaisesRegex(ConfigMigrationError, r"use_gmm_v2=False \(Glm5ModelConfig fixes it to True\)"):
+      from_pyconfig(self._init_cfg("model_name=glm5.3-flash", "override_model_config=true", "use_gmm_v2=false"))
+    # Legacy Megablox fails fast on live values (un-overridden `base.yml`, custom YAML, explicit, and `hardware=cpu`).
+    for model_name in ("qwen3-30b-a3b", "deepseek3-tiny"):
+      for overrides in ((), ("megablox=true",), ("hardware=cpu",)):
+        with self.subTest(model=model_name, overrides=overrides):
+          with self.assertRaisesRegex(ConfigMigrationError, r"megablox=True \(m3 has no Megablox kernel"):
+            from_pyconfig(self._init_cfg(f"model_name={model_name}", *overrides))
+    yaml_megablox = pytypes.SimpleNamespace(
+        model_name="glm5.3-flash",
+        model_fields_set=set(),
+        sparse_matmul=True,
+        megablox=True,
+        use_tokamax_gmm=False,
+        use_gmm_v2=False,
+        opt_type="adamw",
+    )
+    with self.assertRaisesRegex(ConfigMigrationError, r"megablox=True \(m3 has no Megablox kernel"):
+      from_pyconfig(yaml_megablox)
+    # Partial stubs use the same `PYCONFIG_CONSTANTS` / `MaxTextConfig` defaults in validation and translation.
+    partial_qwen = pytypes.SimpleNamespace(model_name="qwen3-30b-a3b", model_fields_set=set(), opt_type="adamw")
+    with self.assertRaisesRegex(ConfigMigrationError, r"megablox=True \(m3 has no Megablox kernel"):
+      from_pyconfig(partial_qwen)
+    partial_glm = pytypes.SimpleNamespace(
+        model_name="glm5.3-flash", model_fields_set=set(), use_gmm_v2=True, opt_type="adamw"
+    )
+    _, partial_glm_train = from_pyconfig(partial_glm)
+    self.assertIsNone(partial_glm_train.moe.kernel)
+    yaml_bad_gmm_v2 = pytypes.SimpleNamespace(
+        model_name="qwen3-30b-a3b",
+        model_fields_set=set(),
+        sparse_matmul=True,
+        megablox=True,
+        use_tokamax_gmm=False,
+        use_gmm_v2=True,
+        opt_type="adamw",
+    )
+    with self.assertRaisesRegex(ConfigMigrationError, r"use_gmm_v2=True requires use_tokamax_gmm=True"):
+      from_pyconfig(yaml_bad_gmm_v2)
+    # On CPU, explicit kernel selection still works cleanly without falling back to `ragged_dot`.
+    _, cpu_gmm = from_pyconfig(
+        self._init_cfg("model_name=qwen3-30b-a3b", "hardware=cpu", "use_tokamax_gmm=true", "use_gmm_v2=true")
+    )
+    self.assertEqual(cpu_gmm.moe.kernel, "gmm_v2")
+    _, cpu_ragged = from_pyconfig(self._init_cfg("model_name=qwen3-30b-a3b", "hardware=cpu", "megablox=false"))
+    self.assertEqual(cpu_ragged.moe.kernel, "ragged_dot")
+
+    # Dense models fail closed on explicit or live non-default MoE flags.
+    for override in ("use_tokamax_gmm=true", "sparse_matmul=false", "megablox=false", "capacity_factor=1.5"):
+      with self.subTest(dense_override=override):
+        with self.assertRaisesRegex(ConfigMigrationError, r"not valid for dense model Qwen3Config"):
+          from_pyconfig(self._init_cfg("model_name=qwen3-0.6b", override))
+    for live_kwargs in (
+        {"capacity_factor": 1.5},
+        {"use_ragged_sort": True},
+        {"sparse_matmul": False},
+        {"use_tokamax_gmm": True},
+        {"use_gmm_v2": True},
+    ):
+      with self.subTest(dense_live=live_kwargs):
+        stub = pytypes.SimpleNamespace(model_name="qwen3-0.6b", model_fields_set=set(), opt_type="adamw", **live_kwargs)
+        with self.assertRaisesRegex(ConfigMigrationError, r"not valid for dense model Qwen3Config"):
+          from_pyconfig(stub)
+
+    # `ragged_buffer_factor` and `use_ragged_sort` (`MaxTextConfig` only allows them with EP > 1).
+    _, train_cfg = from_pyconfig(
+        self._init_cfg(
+            "model_name=glm5.3-flash",
+            "ici_expert_parallelism=2",
+            "ragged_buffer_factor=1.5",
+            "use_ragged_sort=true",
+            "attention_type=mla",
+        )
+    )
+    self.assertEqual((train_cfg.moe.ragged_buffer_factor, train_cfg.moe.use_ragged_sort), (1.5, True))
+    # GraniteMoE runs `ragged_dot`, which has no ragged sort.
+    with self.assertRaisesRegex(ConfigMigrationError, "use_ragged_sort"):
+      from_pyconfig(self._init_cfg("model_name=granite-3.0-1b-a400m", "ici_expert_parallelism=2", "use_ragged_sort=true"))
 
   def test_audited_key_sets_match_maxtext_config_schema(self):
     mt_fields = set(config_types.MaxTextConfig.model_fields)
@@ -469,6 +600,7 @@ class PyconfigBridgeTest(absltest.TestCase):
     self.assertEmpty(pyconfig_bridge._EXPLICIT_GOODPUT_FLAGS - mt_fields)
     self.assertEmpty(pyconfig_bridge._CONSTANT_KEYS - mt_fields)
     self.assertEmpty(pyconfig_bridge._VALUE_AUDITED_KEYS - mt_fields)
+    self.assertEmpty(pyconfig_bridge._MOE_PYCONFIG_KEYS - mt_fields)
     self.assertEmpty(set(pyconfig_bridge._UNSUPPORTED_FLAGS) - mt_fields)
     self.assertEmpty(pyconfig_bridge._TRANSLATED_PYCONFIG_KEYS & pyconfig_bridge._IGNORED_PYCONFIG_KEYS)
     self.assertEmpty(pyconfig_bridge._TRANSLATED_PYCONFIG_KEYS & set(pyconfig_bridge._UNSUPPORTED_FLAGS))

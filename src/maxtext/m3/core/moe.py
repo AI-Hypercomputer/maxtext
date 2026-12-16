@@ -44,6 +44,7 @@ import contextlib
 import dataclasses
 import functools
 import math
+import types
 from typing import Any, Literal
 
 # pylint: disable=too-many-positional-arguments
@@ -53,10 +54,16 @@ from jax.ad_checkpoint import checkpoint_name
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
+from maxtext.m3.configs.moe_config import (
+    MoEConfig,
+    MoEKernel,
+    resolve_moe_kernel,
+    unsupported_moe_settings,
+)
 from maxtext.m3.core import kernels
 from maxtext.m3.core.sharding import MeshAxes, Sharding, TensorType, sharding_from_config
 
-ExecutorKind = Literal["dense", "ragged_dot", "gmm_v2", "tokamax"]
+ExecutorKind = MoEKernel
 SHARDED_EXECUTOR_KINDS: tuple[str, ...] = ("gmm_v2", "tokamax")
 RouterScoring = Literal["softmax", "topk_softmax", "sigmoid"]
 
@@ -712,6 +719,12 @@ def grouped_matmul(
 # ==============================================================================
 
 
+def _validate_ragged_sort_kernel(kind: ExecutorKind, use_ragged_sort: bool) -> None:
+  """Rejects `use_ragged_sort=True` on kernels that do not use SparseCore ragged sort."""
+  if use_ragged_sort and kind not in SHARDED_EXECUTOR_KINDS:
+    raise ValueError(f"use_ragged_sort=True requires a sharded kernel (gmm_v2 or tokamax); got kind={kind!r}.")
+
+
 @dataclasses.dataclass(frozen=True)
 class MoEExecutor:
   """Static routed-expert execution descriptor resolved from `(config, sharding)`."""
@@ -733,6 +746,52 @@ class MoEExecutor:
       raise ValueError("ragged_buffer_factor > 0 and dropless_buffer_factor > 0 cannot both be set.")
     if self.capacity_factor > 0.0 and self.dropless_buffer_factor > 0.0:
       raise ValueError("capacity_factor > 0 and dropless_buffer_factor > 0 cannot both be set.")
+    _validate_ragged_sort_kernel(self.kind, self.use_ragged_sort)
+
+  @classmethod
+  def from_settings(
+      cls,
+      moe: MoEConfig,
+      *,
+      sharding: Sharding,
+      allow_sharded_ragged_dot: bool = False,
+  ) -> "MoEExecutor":
+    """Builds the executor from typed `MoEConfig` settings and the model's `sharding`.
+
+    `moe.kernel` must already be resolved (None means "family default", which the caller picks). Refuses
+    `ragged_dot` when the active mesh shards experts or the expert MLP, unless the family runs `ragged_dot` inside
+    its own `shard_map` (`allow_sharded_ragged_dot`).
+
+    Only the active mesh is checked: there is no config here to read EP / TP sizes (or their `-1` auto-fill) from.
+    Callers must build under the training mesh (`create_model` enters the mesh it is given) or check the config
+    first; `moe_from_config` runs `validate_moe_config` on the legacy config before calling this.
+    """
+    if moe.kernel is None:
+      raise ValueError("MoEConfig.kernel is None; resolve it to the model family's default kernel first.")
+    _validate_ragged_sort_kernel(moe.kernel, moe.use_ragged_sort)
+    common = {
+        "capacity_factor": -1.0 if moe.capacity_factor is None else moe.capacity_factor,
+        "ragged_buffer_factor": -1.0 if moe.ragged_buffer_factor is None else moe.ragged_buffer_factor,
+        "dropless_buffer_factor": -1.0 if moe.dropless_buffer_factor is None else moe.dropless_buffer_factor,
+    }
+    if moe.kernel == "dense":
+      return cls(kind="dense", **common)
+    if moe.kernel == "ragged_dot":
+      if not allow_sharded_ragged_dot:
+        # No legacy config here: only the active mesh and the expert weight layout decide.
+        _require_sharded_gmm_for_ep_or_tp(None, mesh=_active_mesh_or_none(), sharding=sharding)
+      return cls(kind="ragged_dot", **common)
+    tokens_spec = sharding("moe_tokens", ("batch", "length", "embed"), TensorType.ACTIVATION)
+    wi_spec = sharding("wi_0", ("experts", "expert_embed", "expert_mlp"), TensorType.WEIGHT)
+    return cls(
+        kind=moe.kernel,
+        batch=tokens_spec[0],
+        experts=wi_spec[0],
+        mlp=wi_spec[2],
+        use_ragged_sort=moe.use_ragged_sort,
+        length=tokens_spec[1],
+        **common,
+    )
 
   def __call__(
       self,
@@ -844,168 +903,6 @@ _TP_PARALLELISM_ATTRS: tuple[str, ...] = (
     "dcn_tensor_sequence_parallelism",
 )
 
-_UNSUPPORTED_BOOL_OFF_MOE_FIELDS: tuple[str, ...] = (
-    "use_random_routing",
-    "use_te_grouped_gemm",
-    "te_moe_block",
-    "te_moe_disable_cudnn_gmm_fusion",
-    "te_moe_quantize_before_fsdp_all_gather",
-    "fp8_moe",
-    "fp8_moe_fake_quant",
-    "moe_flat_fsdp_weights",
-    "shard_exp_on_fsdp",
-    "shard_embed_moe_on_fsdp",
-    "use_2d_fsdp_sharding",
-    "moe_fsdp_use_two_stage_all_gather",
-    "moe_wo_fsdp_on_mlp",
-    "moe_transpose_wo_drhs",
-    "moe_use_fused_gmm3d",
-    "moe_dispatch_no_expert_sharding",
-    "moe_use_megatron_seq_aux_loss",
-    "moe_exclude_padding_from_routing",
-    "float32_gate_logits",
-    "merge_gating_gmm",
-    "moe_pin_sparse_core_all_gathers",
-    "moe_pin_sparse_core_ep_all_gathers",
-    "moe_pin_sparse_core_fsdp_all_gathers",
-    "moe_pin_sparse_core_fsdp_all_gathers_fwd_only",
-    "moe_quantize_token_all_gather",
-    "moe_accumulate_chunk_wgrad",
-    "moe_accumulate_wi_dlhs",
-    "moe_gmm_v2_dlhs_transpose_rhs",
-    "moe_gmm_v2_tail_chunks",
-    "moe_bwd_prequant_before_unsort",
-    "moe_combine_bwd_direct_qarray",
-    "moe_3d_dlhs_partial_sum",
-    "moe_chunk_barrier",
-    "moe_log_max_load_ratio",
-    "log_required_ragged_buffer_factor",
-    "router_topk_matmul_vjp",
-    "moe_topk_before_ep_all_gather",
-    "moe_tc_ragged_sort",
-    "moe_tc_ragged_weights_on_activation",
-    "moe_tc_ragged_3d_gmm",
-    "moe_tc_ragged_3d_dispatch",
-    "moe_tc_window_routing",
-    "moe_use_direct_token_gather",
-    "moe_packed_routing_sort",
-    "moe_tc_routing_offload_free",
-    "moe_unsliced_prefused_wi",
-    "prefuse_moe_weights",
-    "moe_tc_combine",
-    "moe_tc_permute",
-    "use_gather_mosaic_kernel",
-    "ragged_sort_use_single_sparsecore",
-    "ragged_unsort_spread_masked_indices",
-    "ragged_gather_fallback",
-    "ragged_gather_reduce_fallback",
-    "use_gmm_v2_heuristic_tiling",
-    "defer_small_all_reduces",
-    "use_batch_split_schedule",
-    "use_manual_quantization",
-    "moe_fused_gmm3d_prequant_dy",
-    "moe_fused_gmm3d_early_dwo_rs",
-    "moe_fused_gmm3d_sc_routed_gather",
-    "moe_fused_gmm3d_exact_topk_combine",
-    "moe_fused_gmm3d_exact_topk_out_2d",
-    "moe_fused_gmm3d_inv_perm_combine",
-    "moe_fused_gmm3d_relayout_x_2d_to_3d",
-    "moe_fused_gmm3d_fused_quant_relayout",
-    "moe_fused_gmm3d_overlap_dcoeffs_scatter",
-)
-
-_UNSUPPORTED_BOOL_ON_MOE_FIELDS: tuple[str, ...] = (
-    "float32_weight_sum",
-    "use_custom_sort_vjp",
-    "moe_tc_ragged_mask_padding",
-    "moe_fused_gmm3d_gmm_combine",
-    "moe_fused_gmm3d_split_gate_bwd",
-    "moe_fused_gmm3d_split_dw_gate",
-)
-
-_UNSUPPORTED_EMPTY_STR_MOE_FIELDS: tuple[str, ...] = (
-    "te_gmm_quantization",
-    "moe_quantize_combine_bwd_method",
-    "moe_quantize_dispatch_fwd_method",
-    "moe_quantize_combine_fwd_method",
-    "moe_quantize_dispatch_bwd_method",
-)
-
-_UNSUPPORTED_ENUM_STR_MOE_FIELDS: dict[str, str] = {
-    "moe_weight_quantization_granularity": "per_channel",
-    "moe_routing_index_math": "sort",
-    "moe_quant_dtype": "bf16",
-    "moe_fake_quant_dtype": "bf16",
-    "moe_gmm_fusion_mode": "none",
-}
-
-_UNSUPPORTED_FLOAT_MOE_FIELDS: dict[str, float] = {
-    "eval_ragged_buffer_factor": -1.0,
-    "first_phase_ragged_buffer_factor": 0.0,
-}
-
-_UNSUPPORTED_INT_MOE_FIELDS: dict[str, int] = {
-    "te_ep_overflow_check_every_n_steps": 20,
-    "num_moe_token_chunks": 1,
-    "num_moe_emb_chunks": 0,
-    "expert_replicas_per_device": 0,
-    "expert_replica_max_send": 4,
-    "retry_dropless_first_steps": 0,
-    "batch_split_factor": 1,
-    "moe_wi_ag_latency_ns": 0,
-    "moe_fsdp_all_gather_sparse_core_id": 0,
-    "moe_ep_all_gather_sparse_core_id": 1,
-    "moe_tc_ragged_gather_block_size": 1024,
-    "moe_tc_ragged_reduce_block_size": 896,
-    "moe_tc_ragged_flatten_block_size": 0,
-    "moe_tc_combine_block_tokens": 256,
-    "moe_tc_combine_expert_chunks": 1,
-    "moe_tc_combine_col_chunks": 1,
-    "moe_tc_permute_block_tokens": 512,
-    "moe_tc_permute_expert_chunks": 1,
-    "moe_tc_permute_col_chunks": 1,
-    "moe_fused_gmm3d_gate_tile_m": 768,
-    "moe_fused_gmm3d_gate_tile_k": 1024,
-    "moe_fused_gmm3d_dgrad_tile_rows": 256,
-    "moe_fused_gmm3d_dgrad_bucket_rows": 128,
-    "moe_fused_gmm3d_dgrad_tile_n": 512,
-    "moe_fused_gmm3d_dx_tile_m": 512,
-    "moe_fused_gmm3d_dx_tile_k": 3072,
-    "moe_fused_gmm3d_dx_tile_n": 2048,
-    "moe_fused_gmm3d_dw_tile_k": 1024,
-    "moe_fused_gmm3d_dgrad_tile_k": 1024,
-    "moe_fused_gmm3d_wgrad_schedule_mode": 0,
-    "ragged_gather_cost_estimate_flops": -1,
-    "ragged_gather_reduce_cost_estimate_flops": -1,
-    "ragged_gather_cost_estimate_bytes_accessed": -1,
-    "ragged_gather_reduce_cost_estimate_bytes_accessed": -1,
-    "wi_tile_fwd_batch_seq": 512,
-    "wi_tile_fwd_embed_dim": 1024,
-    "wi_tile_fwd_mlp_dim": 1024,
-    "wi_tile_fwd_rhs_buffer_count": 0,
-    "eval_wi_tile_fwd_batch_seq": 512,
-    "eval_wi_tile_fwd_embed_dim": 1024,
-    "eval_wi_tile_fwd_mlp_dim": 1024,
-    "wi_tile_dlhs_batch_seq": 512,
-    "wi_tile_dlhs_embed_dim": 1024,
-    "wi_tile_dlhs_mlp_dim": 1024,
-    "wi_tile_drhs_batch_seq": 512,
-    "wi_tile_drhs_embed_dim": 1024,
-    "wi_tile_drhs_mlp_dim": 1024,
-    "wo_tile_fwd_batch_seq": 512,
-    "wo_tile_fwd_embed_dim": 1024,
-    "wo_tile_fwd_mlp_dim": 1024,
-    "eval_wo_tile_fwd_batch_seq": 512,
-    "eval_wo_tile_fwd_embed_dim": 1024,
-    "eval_wo_tile_fwd_mlp_dim": 1024,
-    "wo_tile_dlhs_batch_seq": 512,
-    "wo_tile_dlhs_embed_dim": 1024,
-    "wo_tile_dlhs_mlp_dim": 1024,
-    "wo_tile_drhs_batch_seq": 512,
-    "wo_tile_drhs_embed_dim": 1024,
-    "wo_tile_drhs_mlp_dim": 1024,
-}
-
 
 def _parallelism_product(config: Any, *attrs: str) -> int:
   """Returns the product of positive (> 1) parallelism attributes on `config`."""
@@ -1042,74 +939,26 @@ def _active_mesh_or_none(mesh: Any = None) -> Any | None:
   return None
 
 
-def _is_moe_dropless_fallback_set(val: Any) -> bool:
-  """Returns whether `moe_dropless_fallback` is set to a non-default active mode."""
-  if val is None:
-    return False
-  if isinstance(val, str):
-    return val.strip().lower() not in ("", "none")
-  return True
-
-
-def unsupported_moe_settings(config: Any) -> dict[str, Any]:
-  """Returns legacy MoE knobs set to non-default values on `config` that m3 does not implement."""
-  unsupported: dict[str, Any] = {}
-  for field in _UNSUPPORTED_BOOL_OFF_MOE_FIELDS:
-    if bool(getattr(config, field, False)):
-      unsupported[field] = getattr(config, field)
-  for field in _UNSUPPORTED_BOOL_ON_MOE_FIELDS:
-    val = getattr(config, field, True)
-    if val is not None and not bool(val):
-      unsupported[field] = val
-  for field in _UNSUPPORTED_EMPTY_STR_MOE_FIELDS:
-    val = getattr(config, field, "")
-    if _is_moe_dropless_fallback_set(val):
-      unsupported[field] = val
-  for field, default_str in _UNSUPPORTED_ENUM_STR_MOE_FIELDS.items():
-    val = getattr(config, field, default_str)
-    if val is not None and (not isinstance(val, str) or val.strip().lower() != default_str):
-      unsupported[field] = val
-  for field, default_flt in _UNSUPPORTED_FLOAT_MOE_FIELDS.items():
-    val = getattr(config, field, default_flt)
-    if val is not None and (isinstance(val, bool) or float(val) != default_flt):
-      unsupported[field] = val
-  for field, default_int in _UNSUPPORTED_INT_MOE_FIELDS.items():
-    val = getattr(config, field, default_int)
-    if val is not None and (isinstance(val, bool) or val != default_int):
-      unsupported[field] = val
-  fallback = getattr(config, "moe_dropless_fallback", None)
-  if _is_moe_dropless_fallback_set(fallback):
-    unsupported["moe_dropless_fallback"] = fallback
-  return unsupported
-
-
 def _resolve_executor_kind(config: Any) -> ExecutorKind:
   """Resolves `MoEExecutor.kind` following legacy MoE backend flag precedence."""
   # Legacy precedence (`layers/moe.py:3098-3189`, `megablox/ops.py:320-346`, `configs/types.py:7956`):
   # `sparse_matmul=False` runs dense einsum; `use_gmm_v2` requires `use_tokamax_gmm`; `use_tokamax_gmm=True`
   # selects `"gmm_v2"` when `use_gmm_v2=True` else `"tokamax"` (even if `megablox=True`); `megablox=True` without
   # `use_tokamax_gmm` selects the legacy Megablox kernel, which m3 refuses rather than remapping to `gmm_v2`.
-  sparse_matmul = bool(getattr(config, "sparse_matmul", True))
-  use_tokamax_gmm = bool(getattr(config, "use_tokamax_gmm", False))
-  use_gmm_v2 = bool(getattr(config, "use_gmm_v2", False))
-  megablox = bool(getattr(config, "megablox", False))
-
-  if use_gmm_v2 and not use_tokamax_gmm:
-    raise ValueError("use_gmm_v2=True requires use_tokamax_gmm=True.")
-  if not sparse_matmul:
-    return "dense"
-  if use_tokamax_gmm and use_gmm_v2:
-    return "gmm_v2"
-  if use_tokamax_gmm:
-    return "tokamax"
-  if megablox:
+  kind = resolve_moe_kernel(
+      sparse_matmul=bool(getattr(config, "sparse_matmul", True)),
+      megablox=bool(getattr(config, "megablox", False)),
+      use_tokamax_gmm=bool(getattr(config, "use_tokamax_gmm", False)),
+      use_gmm_v2=bool(getattr(config, "use_gmm_v2", False)),
+  )
+  if kind is None:
     raise ValueError(
         "m3 MoE does not implement the legacy Megablox kernel (megablox=True with use_tokamax_gmm=False). "
         "Set use_tokamax_gmm=True and use_gmm_v2=True for Tokamax GMM v2 (sharded EP/TP on TPU), "
         "use_tokamax_gmm=True and use_gmm_v2=False for Tokamax v1 ragged_dot, or "
         "megablox=False for jax.lax.ragged_dot (EP=1, TP=1)."
     )
-  return "ragged_dot"
+  return kind
 
 
 def _require_sharded_gmm_for_ep_or_tp(
@@ -1216,6 +1065,11 @@ def validate_moe_config(
   if capacity_factor > 0.0 and dropless_buffer_factor > 0.0:
     raise ValueError("capacity_factor > 0 and moe_dropless_buffer_factor > 0 cannot both be set.")
 
+  if use_ring_of_experts:
+    raise NotImplementedError(
+        "m3 MoE uses ragged_all_to_all expert parallelism; use_ring_of_experts=True is not supported."
+    )
+
   unsupported = unsupported_moe_settings(config)
   if unsupported:
     raise ValueError(f"m3 MoE does not support {unsupported} (see m3/README.md).")
@@ -1223,13 +1077,9 @@ def validate_moe_config(
   if bool(getattr(config, "use_gmm_v2", False)) and not bool(getattr(config, "use_tokamax_gmm", False)):
     raise ValueError("use_gmm_v2=True requires use_tokamax_gmm=True.")
 
-  if not require_moe and num_experts <= 1 and not use_ragged_sort and not use_ring_of_experts:
+  if not require_moe and num_experts <= 1 and not use_ragged_sort:
     return
 
-  if use_ring_of_experts:
-    raise NotImplementedError(
-        "m3 MoE uses ragged_all_to_all expert parallelism; use_ring_of_experts=True is not supported."
-    )
   if not check_executor_backend:
     unwired = {
         field: getattr(config, field)
@@ -1248,56 +1098,37 @@ def validate_moe_config(
   _validate_executor_backend_config(config, mesh=mesh, allow_sharded_ragged_dot=allow_sharded_ragged_dot)
 
 
+# Legacy `getattr` defaults `validate_moe_config` assumes for partial test stubs (unlike `base.yml`, `megablox` is off).
+_LEGACY_MOE_DEFAULTS: dict[str, Any] = {
+    "sparse_matmul": True,
+    "megablox": False,
+    "use_tokamax_gmm": False,
+    "use_gmm_v2": False,
+    "capacity_factor": -1.0,
+    "ragged_buffer_factor": -1.0,
+    "moe_dropless_buffer_factor": -1.0,
+    "use_ragged_sort": False,
+}
+
+
 def moe_from_config(
     config: Any,
     sharding: Sharding | None = None,
     *,
     allow_sharded_ragged_dot: bool = False,
 ) -> MoEExecutor:
-  """Resolves a static `MoEExecutor` from `config` and `sharding`."""
+  """Resolves a static `MoEExecutor` from a `pyconfig`-style `config` and `sharding`.
+
+  Adapter over `MoEExecutor.from_settings`: validates the legacy settings (including the ~150 legacy MoE flags m3
+  refuses), then reads them into an `MoEConfig`.
+  """
   active_mesh = _active_mesh_or_none()
   validate_moe_config(config, require_moe=True, mesh=active_mesh, allow_sharded_ragged_dot=allow_sharded_ragged_dot)
-  sharding = sharding or sharding_from_config(config)
-
-  capacity_factor = float(getattr(config, "capacity_factor", -1.0))
-  ragged_buffer_factor = float(getattr(config, "ragged_buffer_factor", -1.0))
-  dbf = _extract_dropless_buffer_factor(config)
-  use_ragged_sort = bool(getattr(config, "use_ragged_sort", False))
-
-  cap = capacity_factor if capacity_factor > 0.0 else -1.0
-  rbf = ragged_buffer_factor if ragged_buffer_factor > 0.0 else -1.0
-
-  kind = _resolve_executor_kind(config)
-  if kind == "dense":
-    return MoEExecutor(
-        kind="dense",
-        capacity_factor=cap,
-        ragged_buffer_factor=rbf,
-        dropless_buffer_factor=dbf,
-    )
-
-  if kind == "ragged_dot":
-    if not allow_sharded_ragged_dot:
-      _require_sharded_gmm_for_ep_or_tp(config, mesh=active_mesh, sharding=sharding)
-    return MoEExecutor(
-        kind="ragged_dot",
-        capacity_factor=cap,
-        ragged_buffer_factor=rbf,
-        dropless_buffer_factor=dbf,
-    )
-
-  tokens_spec = sharding("moe_tokens", ("batch", "length", "embed"), TensorType.ACTIVATION)
-  wi_spec = sharding("wi_0", ("experts", "expert_embed", "expert_mlp"), TensorType.WEIGHT)
-  return MoEExecutor(
-      kind=kind,
-      batch=tokens_spec[0],
-      experts=wi_spec[0],
-      mlp=wi_spec[2],
-      capacity_factor=cap,
-      ragged_buffer_factor=rbf,
-      dropless_buffer_factor=dbf,
-      use_ragged_sort=use_ragged_sort,
-      length=tokens_spec[1],
+  moe_ns = types.SimpleNamespace(**{k: getattr(config, k, default) for k, default in _LEGACY_MOE_DEFAULTS.items()})
+  return MoEExecutor.from_settings(
+      MoEConfig.from_pyconfig(moe_ns),
+      sharding=sharding or sharding_from_config(config),
+      allow_sharded_ragged_dot=allow_sharded_ragged_dot,
   )
 
 

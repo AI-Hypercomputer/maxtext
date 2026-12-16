@@ -30,6 +30,7 @@ from maxtext.configs.components import (
     RematPolicy,
     WsdDecayStyle,
 )
+from maxtext.m3.configs.moe_config import MoEConfig
 from maxtext.m3.models.model_config import ModelConfig
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, SecretStr, StrictInt, field_validator, model_validator
 
@@ -428,6 +429,7 @@ class TrainingConfig(_FrozenConfig):
   aot: AOTConfig = Field(default_factory=AOTConfig)
   orbax_storage: OrbaxStorageConfig = Field(default_factory=OrbaxStorageConfig)
   profiling: ProfilingConfig = Field(default_factory=ProfilingConfig)
+  moe: MoEConfig = Field(default_factory=MoEConfig)
 
   @model_validator(mode="after")
   def _validate_cross_fields(self) -> "TrainingConfig":

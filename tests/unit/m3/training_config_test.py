@@ -16,6 +16,7 @@
 
 import json
 import os
+import types as pytypes
 
 from absl.testing import absltest
 from maxtext.configs import types as config_types
@@ -28,6 +29,7 @@ from maxtext.m3.configs.training_config import (
     IciMeshAxes,
     MeshAxes,
     MeshConfig,
+    MoEConfig,
     OptimizerConfig,
     ProfilingConfig,
     TrainingConfig,
@@ -266,6 +268,70 @@ class TrainingConfigTest(absltest.TestCase):
     payload = json.loads(serialized)
     self.assertEqual(payload["data"]["hf_access_token"], "**********")
 
+  def test_moe_config_validators(self):
+    self.assertEqual(TrainingConfig().moe, MoEConfig())
+    self.assertIsNone(MoEConfig().kernel)
+    MoEConfig(kernel="gmm_v2", use_ragged_sort=True, dropless_buffer_factor=0.0, capacity_factor=1.25)
+    for bad, pattern in (
+        ({"kernel": "megablox"}, "kernel"),
+        ({"capacity_factor": 0.0}, "greater than 0"),
+        ({"capacity_factor": float("nan")}, "finite"),
+        ({"capacity_factor": float("inf")}, "finite"),
+        ({"capacity_factor": float("-inf")}, "finite"),
+        ({"ragged_buffer_factor": -1.0}, "greater than 0"),
+        ({"ragged_buffer_factor": float("inf")}, "finite"),
+        ({"ragged_buffer_factor": float("-inf")}, "finite"),
+        ({"dropless_buffer_factor": -1.0}, "greater than or equal to 0"),
+        ({"dropless_buffer_factor": float("inf")}, "finite"),
+        ({"dropless_buffer_factor": float("-inf")}, "finite"),
+        ({"dropless_buffer_factor": True}, "bool"),
+        ({"capacity_factor": 1.0, "dropless_buffer_factor": 2.0}, "capacity_factor"),
+        ({"ragged_buffer_factor": 1.0, "dropless_buffer_factor": 2.0}, "ragged_buffer_factor"),
+        ({"kernel": "ragged_dot", "use_ragged_sort": True}, "use_ragged_sort"),
+        ({"kernel": "dense", "use_ragged_sort": True}, "use_ragged_sort"),
+    ):
+      with self.subTest(bad=bad), self.assertRaisesRegex(ValidationError, pattern):
+        MoEConfig(**bad)
+
+  def test_moe_config_from_pyconfig_follows_legacy_precedence(self):
+    # `base.yml`'s values for every field `from_pyconfig` reads.
+    base_yml = {name: config_types.MaxTextConfig.model_fields[name].default for name in MoEConfig.PYCONFIG_FIELDS}
+
+    def read(**fields):
+      return MoEConfig.from_pyconfig(pytypes.SimpleNamespace(**{**base_yml, **fields}))
+
+    def kernel(**flags):
+      return read(**flags).kernel
+
+    base = {"sparse_matmul": True, "megablox": True, "use_tokamax_gmm": False, "use_gmm_v2": False}
+    self.assertEqual({k: base_yml[k] for k in base}, base)
+    self.assertIsNone(kernel(**base))  # `base.yml`: legacy Megablox, which m3 does not run.
+    self.assertEqual(kernel(**{**base, "megablox": False}), "ragged_dot")
+    self.assertEqual(kernel(**{**base, "use_tokamax_gmm": True}), "tokamax")
+    self.assertEqual(kernel(**{**base, "use_tokamax_gmm": True, "use_gmm_v2": True}), "gmm_v2")
+    self.assertEqual(kernel(**{**base, "sparse_matmul": False, "use_tokamax_gmm": True, "use_gmm_v2": True}), "dense")
+    with self.assertRaisesRegex(ValueError, "use_gmm_v2=True requires use_tokamax_gmm=True"):
+      kernel(**{**base, "use_gmm_v2": True})
+
+    moe = read(capacity_factor=-1.0, ragged_buffer_factor=1.5, moe_dropless_buffer_factor=-1.0)
+    self.assertEqual((moe.capacity_factor, moe.ragged_buffer_factor, moe.dropless_buffer_factor), (None, 1.5, None))
+    self.assertEqual(read(moe_dropless_buffer_factor=0.0).dropless_buffer_factor, 0.0)
+    with self.assertRaisesRegex(ValidationError, "bool"):
+      read(moe_dropless_buffer_factor=True)
+    for bad_factor in (
+        {"capacity_factor": float("-inf")},
+        {"capacity_factor": float("inf")},
+        {"ragged_buffer_factor": float("-inf")},
+        {"ragged_buffer_factor": float("inf")},
+        {"moe_dropless_buffer_factor": float("-inf")},
+        {"moe_dropless_buffer_factor": float("inf")},
+    ):
+      with self.subTest(bad_factor=bad_factor), self.assertRaisesRegex(ValidationError, "finite"):
+        read(**bad_factor)
+    # Every field is read directly: a config missing one fails instead of falling back to a default.
+    with self.assertRaises(AttributeError):
+      MoEConfig.from_pyconfig(pytypes.SimpleNamespace(**{k: v for k, v in base_yml.items() if k != "megablox"}))
+
   def test_cross_config_validation(self):
     dense = _StubDenseConfig()
     valid_train = TrainingConfig(per_device_batch_size=1.0, max_target_length=16, num_vocab_tiling=4)
@@ -290,11 +356,20 @@ class TrainingConfigTest(absltest.TestCase):
       base = yaml.safe_load(f)
 
     # Fields where TrainingConfig uses None for base.yml's -1 ("unset"); compared as -1 below.
-    none_for_minus_one = {"steps", "eval_interval", "eval_steps", "learning_rate_schedule_steps"}
+    none_for_minus_one = {
+        "steps",
+        "eval_interval",
+        "eval_steps",
+        "learning_rate_schedule_steps",
+        "capacity_factor",
+        "ragged_buffer_factor",
+    }
     # m3-only fields with no `base.yml` counterpart; any other unmatched field fails the test.
     expected_missing = {
         "aux_loss_weight",
+        "dropless_buffer_factor",  # `moe_dropless_buffer_factor` in `base.yml`.
         "enable_pathways_persistence",
+        "kernel",  # The four `base.yml` kernel booleans.
         "named_scopes",
         "pad_id",
         "remat_save_names",
@@ -313,6 +388,7 @@ class TrainingConfigTest(absltest.TestCase):
         tc.aot,
         tc.orbax_storage,
         tc.profiling,
+        tc.moe,
     ]
     for obj in sections:
       for name in type(obj).model_fields:
