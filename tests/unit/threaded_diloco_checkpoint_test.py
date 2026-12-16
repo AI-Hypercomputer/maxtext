@@ -19,6 +19,7 @@ Runs train.py on the CPU devices with real Orbax saves, and checks what every pa
 
 import collections
 import contextlib
+import os
 import shutil
 import tempfile
 import threading
@@ -29,11 +30,15 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from maxtext.common import checkpointing
 from maxtext.trainers.diloco import threaded_diloco
 from maxtext.trainers.diloco.decoupled import coordinated_checkpointing
 from maxtext.trainers.diloco.decoupled import policy as policy_lib
-from maxtext.trainers.diloco.decoupled.timestamps import INITIAL_STEP, UNINITIALIZED_STEP
+from maxtext.trainers.diloco.decoupled.mailbox import Envelope, InterThreadChannel
+from maxtext.trainers.diloco.decoupled.timestamps import CompositeTimestamp, INITIAL_STEP, UNINITIALIZED_STEP
+from maxtext.trainers.diloco.decoupled.timestamps import VectorTimestamp
 from maxtext.trainers.pre_train.train import main as train_main
+from tests.unit.threaded_diloco_syncer_test import _fake_tpu_slices, _syncer_argv
 from tests.unit.threaded_diloco_test import _config, _train_argv
 
 _TIMEOUT_SECONDS = 60  # Transport timeout and test gates: a broken run fails the test instead of hanging it.
@@ -73,6 +78,11 @@ def _learner_of(checkpointer):
   return int(checkpointer.directory.name.rsplit("_", 1)[1])
 
 
+def _steps(directory):
+  """The finalized steps of a participant's directory (unfinalized ones have non-numeric names)."""
+  return sorted(int(name) for name in os.listdir(directory) if name.isdigit())
+
+
 class _Run:
   """Runs train.py with threaded DiLoCo and coordinated checkpoints, and records what the participants did.
 
@@ -85,6 +95,11 @@ class _Run:
       and ("save", step, meta) per learner checkpoint.
     saves: (learner, step) -> (abstract train state, host leaves of it, learner config) at its save.
     setups: (Orbax lock held, setup lock held) per `setup_train_loop` call.
+    delivered: Outer step -> (its fragment, host copy of the result learner 0 got).
+    final: Learner -> host leaves of its final parameters.
+    transfer, abstract_params: Learner 0's transfer and the layout of its parameters.
+    ends: In order, ("learner", i) once learner i's thread is done (its saves finalized), ("save_flushed",) once the
+      syncer saves its flushed snapshots.
   """
 
   def __init__(self, test, gated_learner=None):
@@ -94,6 +109,8 @@ class _Run:
     self._budget_done = False
     self._init_lock = None  # The learners' setup lock.
     self.decisions, self.events, self.saves, self.setups = [], collections.defaultdict(list), {}, []
+    self.ends = []
+    self.delivered, self.final, self.transfer, self.abstract_params = {}, {}, None, None
 
   def _wait_for_decisions(self, num_more):
     with self._cv:
@@ -111,6 +128,8 @@ class _Run:
         policy_lib.SyncerPolicyBase.select_next_quorum,
         coordinated_checkpointing.LearnerCheckpointer.save,
     )
+    real_deliver, real_train = threaded_diloco.OuterSyncer._deliver, threaded_diloco._TrainLoop._train  # pylint: disable=protected-access
+    real_learner_run, real_save_flushed = threaded_diloco.Learner.run, threaded_diloco.SyncerSnapshots.save_flushed
 
     def setup_train_loop(config, *args, **kwargs):
       orbax_lock = coordinated_checkpointing._ORBAX_LOCK._is_owned()  # pylint: disable=protected-access
@@ -153,7 +172,35 @@ class _Run:
       self.saves[(idx, step)] = (_abstract(state), _host_leaves(state), checkpointer._config)  # pylint: disable=protected-access
       return real_save(checkpointer, step, state, data_iterator, meta)
 
+    def learner_run(learner):
+      try:
+        real_learner_run(learner)
+      finally:
+        with self._cv:
+          self.ends.append(("learner", learner.learner_idx))
+
+    def save_flushed(snapshots):
+      with self._cv:
+        self.ends.append(("save_flushed",))
+      return real_save_flushed(snapshots)
+
+    def deliver(syncer, learner_idx, envelope):
+      if learner_idx == 0:
+        self.delivered[envelope.order_key] = (envelope.timestamp.fragment_id, _host_leaves(envelope.payload))
+      return real_deliver(syncer, learner_idx, envelope)
+
+    def train(loop, prof, prefetch_future):
+      real_train(loop, prof, prefetch_future)
+      idx = loop.learner.learner_idx
+      self.final[idx] = _host_leaves(loop._params())  # pylint: disable=protected-access
+      if idx == 0:
+        self.transfer, self.abstract_params = loop.transfer, _abstract(loop._params())  # pylint: disable=protected-access
+
     yield from (
+        (threaded_diloco.Learner, "run", learner_run),
+        (threaded_diloco.SyncerSnapshots, "save_flushed", save_flushed),
+        (threaded_diloco.OuterSyncer, "_deliver", deliver),
+        (threaded_diloco._TrainLoop, "_train", train),  # pylint: disable=protected-access
         (threaded_diloco.train_utils, "setup_train_loop", setup_train_loop),
         (threaded_diloco.train_utils, "jit_train_and_eval_step", jit_train_and_eval_step),
         (threaded_diloco._TrainLoop, "_apply", apply),  # pylint: disable=protected-access
@@ -248,6 +295,117 @@ class LearnerSaveTest(parameterized.TestCase):
     for learner, learner_saves in saves.items():  # Every snapshot step, once.
       self.assertEqual([step for step, _ in learner_saves], list(range(2, budget_end + 1, 2)), learner)
     self.assertTrue(any(state_step < step for step, state_step in saves[1]), saves[1])  # Catch-up saves.
+
+
+_K = 2
+
+
+def _envelope(learner, key, stamp):
+  """Learner `learner`'s envelope after its step `key`, having applied the outer steps through `stamp`."""
+  vector = [UNINITIALIZED_STEP] * _K + [stamp]
+  vector[learner] = key
+  timestamp = CompositeTimestamp(
+      VectorTimestamp(tuple(vector)),
+      fragment_tokens=(0.0,) * _NUM_FRAGMENTS,
+      fragment_steps=(0,) * _NUM_FRAGMENTS,
+      total_tokens=(0.0,) * _K,
+  )
+  return Envelope(learner, key, timestamp)
+
+
+def _decision(syncer_step, envelopes, epochs):
+  fragment_id = policy_lib.fragment_for_syncer_step(syncer_step, _NUM_FRAGMENTS)
+  return policy_lib.QuorumDecision(
+      syncer_step=syncer_step,
+      fragment_id=fragment_id,
+      participating_envelopes={envelope.sender_id: envelope for envelope in envelopes},
+      weights=np.ones(_K, np.float32),
+      merged_tokens=0.0,
+      syncer_ts=CompositeTimestamp(
+          VectorTimestamp((0, 0, syncer_step)), fragment_id=fragment_id, total_tokens=(0.0,) * _K
+      ),
+      grace_wait_seconds=0.0,
+      membership_epochs=epochs,
+  )
+
+
+class SyncerSnapshotsTest(parameterized.TestCase):
+  """Every peer recovery reaches the snapshot manager before the recovered learner's messages, seen or not."""
+
+  def setUp(self):
+    super().setUp()
+    self.snapshots = threaded_diloco.SyncerSnapshots(_K, 2, InterThreadChannel(_K))
+    self.addCleanup(self.snapshots.close)
+    self.completed = []
+    self.enter_context(mock.patch.object(self.snapshots, "_save", self.completed.extend))
+    self.fragments = {i: f"fragment of learner {i}" for i in range(_K)}  # Logged in place of pulled fragments.
+
+  def _decide(self, syncer_step, envelopes, epochs=(0, 0)):
+    copies = (object(), object()) if self.snapshots.is_checkpointable_step(syncer_step) else None
+    self.snapshots.on_decision(_decision(syncer_step, envelopes, epochs), self.fragments, copies)
+
+  def test_a_recovery_no_seam_reported_is_caught_from_the_membership_epochs(self):
+    self._decide(2, [_envelope(0, 1, 0), _envelope(1, 1, 0)])  # Snapshot 2 waits for both.
+    # Learner 1 recovered from a peer that applied outer step 2: its new incarnation's keys restart.
+    self._decide(3, [_envelope(0, 3, 2), _envelope(1, 0, 2)], epochs=(0, 1))
+    self.assertLen(self.completed, 1)
+    snap = self.completed[0]
+    self.assertEqual((snap.s_ckpt, snap.failed_learners, dict(snap.ack_order_keys)), (2, {1}, {0: 3}))
+
+  def test_seams_report_recoveries_and_messages_of_failed_incarnations_are_left_out(self):
+    self._decide(2, [_envelope(0, 1, 0), _envelope(1, 1, 0)])
+    self.snapshots.learner_failed(1)  # Quarantined: omitted from snapshot 2.
+    # Learner 1's last message before its quarantine, merged after it: neither logged nor an ack.
+    self._decide(3, [_envelope(0, 2, 1), _envelope(1, 2, 1)], epochs=(0, 1))
+    self.snapshots.learner_rejoined(1, epoch=1)
+    self._decide(4, [_envelope(0, 3, 2), _envelope(1, 0, 2)], epochs=(0, 1))  # Learner 0's ack of snapshot 2.
+    self.assertLen(self.completed, 1)
+    snap = self.completed[0]
+    self.assertEqual((snap.s_ckpt, snap.failed_learners, dict(snap.ack_order_keys)), (2, {1}, {0: 3}))
+    self.assertEqual([(u.order_key, u.consumed_at_syncer_step) for u in snap.inflight_log[0]], [(2, 3)])
+    self.assertEqual(snap.inflight_log[0][0].payload, self.fragments[0])
+    # A message decided under an epoch older than learner 1's current one is a failed incarnation's too.
+    self._decide(5, [_envelope(1, 1, 4)], epochs=(0, 0))
+    self.assertEqual(self.snapshots._manager.pending_acks(4), {0, 1})  # pylint: disable=protected-access
+    self.snapshots.flush()
+    self.snapshots.learner_failed(0)  # The manager takes no more events; the seams leave it alone.
+    self.snapshots.learner_rejoined(1, epoch=2)
+
+
+class SyncerSaveTest(parameterized.TestCase):
+  """The syncer saves every snapshot as its outer state at the snapshot step, and keeps the newest consistent ones."""
+
+  def setUp(self):
+    super().setUp()
+    _skip_unless_four_devices(self)
+    self.output_dir = tempfile.mkdtemp()
+    self.addCleanup(shutil.rmtree, self.output_dir, ignore_errors=True)
+
+  @parameterized.named_parameters(("colocated", False), ("stacked", True))
+  def test_outer_steps_hold_the_outer_state_and_the_newest_two_are_kept(self, stacked):
+    placement = ()
+    if stacked:  # One one-device learner on CPU:0 and CPU:1 each, and syncer cells on CPU:2 and CPU:3.
+      _fake_tpu_slices(self, "stacked")
+      placement = _syncer_argv("stacked")
+    # tau = 2: learners never ack snapshot 6, which the end of the budget (outer step 7) flushes.
+    run = _Run(self).run(
+        *_LOCKSTEP, "steps=8", "num_communication_overlapping_steps=2", "max_num_checkpoints_to_keep=2", *placement
+    )
+    directory = run.checkpoint_dir
+    self.assertEqual(coordinated_checkpointing.discover_consistent_step(directory, _K), 6)
+    # Saved once the learners' last saves were finalized, so it keeps their checkpoints rather than omitting them.
+    self.assertEqual(sorted(run.ends[:-1]), [("learner", 0), ("learner", 1)])
+    self.assertEqual(run.ends[-1], ("save_flushed",))
+    self.assertEqual(coordinated_checkpointing.omitted_learners(directory, 6), frozenset())
+    for participant in ("outer", "learner_0", "learner_1"):
+      self.assertEqual(_steps(f"{directory}/{participant}"), [4, 6], participant)
+    for step in (4, 6):  # A standard parameter checkpoint of the outer parameters after the step.
+      params = checkpointing.load_params_from_path(f"{directory}/outer/{step}", run.abstract_params, 1)
+      for f in range(_NUM_FRAGMENTS):
+        last = max(n for n, (fragment_id, _) in run.delivered.items() if fragment_id == f and n <= step)
+        with jax.set_mesh(run.transfer.mesh):
+          saved = _host_leaves(run.transfer.extract(params, f))
+        self.assertTrue(_same_leaves(saved, run.delivered[last][1]), (step, f))
 
 
 if __name__ == "__main__":

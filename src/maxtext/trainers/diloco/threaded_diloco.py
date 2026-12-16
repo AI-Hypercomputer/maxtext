@@ -64,7 +64,13 @@ Where the syncer runs (`diloco_syncer_device_type`, see `build_placement`):
   the learner's mesh (`SyncerLink`).
 
 A failure in any thread aborts the shared channel, which stops every other thread within about a second; the
-failure that caused the abort is the one re-raised. A run does not checkpoint or export the outer parameters.
+failure that caused the abort is the one re-raised.
+
+Checkpoints (`enable_checkpointing`): coordinated Chandy-Lamport snapshots (`decoupled.snapshot`) every
+`checkpoint_period` outer steps, saved by `decoupled.coordinated_checkpointing`. Each learner saves every snapshot step
+it crosses, as of that step, in `learner_<i>/`; the syncer saves the outer state and the updates in flight at the step
+in `outer/` once the snapshot completes, and at the end of the budget once the learners' last saves are finalized.
+`outer/<step>` is a standard parameter checkpoint of the outer parameters (e.g. for eval or `load_parameters_path`).
 
 Recovery (`minimum_ready` only: a lockstep learner cannot rejoin, so under `streaming` every failure stops the run, which
 `elastic_retry` may restart). With `elastic_enabled`, a slice-down of a learner's own devices
@@ -112,6 +118,7 @@ from maxtext.configs.types import ProfilerType
 from maxtext.trainers.diloco.decoupled import coordinated_checkpointing
 from maxtext.trainers.diloco.decoupled import outer_step
 from maxtext.trainers.diloco.decoupled import policy as policy_lib
+from maxtext.trainers.diloco.decoupled import snapshot as snapshot_lib
 from maxtext.trainers.diloco.decoupled import syncer_mesh
 from maxtext.trainers.diloco.decoupled.deferred_message import EndpointMode, HostSnapshotStore, MaterializedMessage
 from maxtext.trainers.diloco.decoupled.deferred_message import SnapshotReleasedError
@@ -377,6 +384,17 @@ class Handshake:
       fragment = self.transfer.extract(params, fragment_id)
     return fragment_transfer.move_fragment(fragment, target_mesh)
 
+  def abstract_params(self):
+    """The learner's parameters as abstract arrays with their shardings, e.g. to lay out a checkpoint of them.
+
+    Raises:
+      SnapshotReleasedError: The handshake was released.
+    """
+    params = self._params
+    if params is None:
+      raise SnapshotReleasedError("Cannot read the parameters' layout: the handshake was released.")
+    return jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=x.sharding), params)
+
   def release(self) -> None:
     """Drops the borrowed parameters. Idempotent."""
     self._params = None
@@ -394,6 +412,16 @@ def wait_timeout(config) -> float | None:
 def _zeros_like(fragment: fragment_transfer.TransferFragment) -> fragment_transfer.TransferFragment:
   # Not jitted: a jitted `zeros_like` has no data dependency and lands on a single default device.
   return {k: jnp.zeros(v.shape, v.dtype, device=v.sharding) for k, v in fragment.items()}
+
+
+def _copy_onto(fragment: fragment_transfer.TransferFragment, mesh: Mesh) -> fragment_transfer.TransferFragment:
+  """`fragment` on `mesh` in new buffers, which may be donated without affecting `fragment` (or vice versa).
+
+  A move to another sharding may alias whatever `may_alias` says (e.g. from a stacked target to its cell, or between
+  meshes of the same devices); a copy within one sharding never does.
+  """
+  moved = fragment_transfer.move_fragment(fragment, mesh)
+  return jax.device_put(moved, {key: value.sharding for key, value in moved.items()}, may_alias=False)
 
 
 def _abort(channel: InterThreadChannel, cause: BaseException) -> None:
@@ -492,6 +520,171 @@ def _merging_only(decision: policy_lib.QuorumDecision, participants: Sequence[in
   )
 
 
+class _OuterCopies:
+  """Per fragment, a copy of the outer parameters (or of the momentum trace) for one snapshot, filled in when due.
+
+  A fragment's copy is taken right after its last outer step at or before the snapshot step, before its next outer step
+  donates the trace. The snapshot manager releases it (a mailbox `Releasable`) once no snapshot holds it.
+  """
+
+  def __init__(self, num_fragments: int):
+    self._num_fragments = num_fragments
+    self._cv = threading.Condition()
+    self._fragments: dict[int, fragment_transfer.TransferFragment] | None = {}  # None once released.
+
+  def fill(self, fragment_idx: int, fragment: fragment_transfer.TransferFragment) -> None:
+    with self._cv:
+      if self._fragments is not None:
+        self._fragments[fragment_idx] = fragment
+        self._cv.notify_all()
+
+  def wait(self, channel: InterThreadChannel) -> dict[int, fragment_transfer.TransferFragment]:
+    """Every fragment's copy, once all are in.
+
+    Raises:
+      MailboxAborted: The run stopped meanwhile.
+    """
+    with self._cv:
+      while self._fragments is not None and len(self._fragments) < self._num_fragments:
+        channel.raise_if_aborted()
+        self._cv.wait(_POLL_SECONDS)
+      if self._fragments is None:
+        raise ValueError("The snapshot's outer copies were released.")
+      return dict(self._fragments)
+
+  def release(self) -> None:
+    with self._cv:
+      self._fragments = None
+      self._cv.notify_all()
+
+
+class SyncerSnapshots:
+  """The syncer's side of the coordinated checkpoints: its causal snapshots and their saves to `outer/`.
+
+  The snapshot manager (`snapshot.CausalSnapshotManager`) is not thread-safe and takes the syncer's events in syncer
+  step order, so a lock serializes the syncer's decision thread and the learners' recovery seams (`Learner.quarantine`
+  and `Learner._rejoin`), which report every peer recovery as a failure and a rejoin. Recoveries no seam reported are
+  caught from the decisions' membership epochs (`policy.QuorumDecision.membership_epochs`). Completed snapshots are
+  saved one at a time, in order, on a thread of their own once their outer copies are in, so that saves never hold up
+  a decision.
+
+  Args:
+    num_learners: K.
+    checkpoint_period: The snapshot period, in outer steps.
+    channel: The run's channel; saves stop waiting for outer copies once it is aborted.
+  """
+
+  def __init__(self, num_learners: int, checkpoint_period: int, channel: InterThreadChannel):
+    self._manager = snapshot_lib.CausalSnapshotManager(num_learners, checkpoint_period)
+    self._channel = channel
+    self._lock = threading.Lock()  # Guards the manager and the fields below.
+    self._offline: set[int] = set()  # Reported failed and not rejoined yet.
+    self._epochs = [0] * num_learners  # The membership epoch of each learner's incarnation the manager tracks.
+    self._ended = False  # Flushed or closed: the manager takes no more events.
+    self._flushed: list[snapshot_lib.CausalSnapshot] = []
+    self._saver = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="diloco_snapshot_saver")
+    self.checkpointer: coordinated_checkpointing.OuterSyncerCheckpointer | None = None  # Set by the seed.
+
+  def is_checkpointable_step(self, syncer_step: int) -> bool:
+    return self._manager.is_checkpointable_step(syncer_step)
+
+  def on_decision(
+      self,
+      decision: policy_lib.QuorumDecision,
+      fragments: dict[int, fragment_transfer.TransferFragment],
+      copies: tuple[_OuterCopies, _OuterCopies] | None,
+  ) -> None:
+    """Records a decision's merged envelopes, then starts the snapshot of its step if `copies` are given.
+
+    Args:
+      decision: The decision as merged.
+      fragments: Learner -> its merged fragment, pulled onto the syncer: logged for the snapshots that need it.
+      copies: For a checkpointable step, the snapshot's outer parameters and trace.
+    """
+    completed = []
+    with self._lock:
+      arrivals = {}
+      for learner, envelope in sorted(decision.participating_envelopes.items()):
+        epoch = decision.membership_epochs[learner]
+        if learner in self._offline or epoch < self._epochs[learner]:
+          continue  # Sent by an incarnation that failed since: omitted from every snapshot it had not acked.
+        if epoch > self._epochs[learner]:  # A peer recovery that no seam reported.
+          completed += self._manager.mark_learner_failed(learner)
+          self._manager.mark_learner_rejoined(learner)
+          self._epochs[learner] = epoch
+        arrivals[learner] = envelope
+      logged = {learner: fragments[learner] for learner in self._manager.copies_needed(arrivals)}
+      completed += self._manager.record_quorum(decision.syncer_step, decision.fragment_id, arrivals, logged)
+      if copies is not None:
+        completed += self._manager.start_snapshot(decision.syncer_ts, *copies)
+    self._save(completed)
+
+  def learner_failed(self, learner_idx: int) -> None:
+    """Omits a learner from every snapshot it has not acked, before it adopts a peer's state."""
+    with self._lock:
+      if self._ended or learner_idx in self._offline:
+        return
+      self._offline.add(learner_idx)
+      completed = self._manager.mark_learner_failed(learner_idx)
+    self._save(completed)
+
+  def learner_rejoined(self, learner_idx: int, epoch: int) -> None:
+    """Tracks a learner that recovered, in membership epoch `epoch`, in the snapshots that start from now on."""
+    with self._lock:
+      if self._ended or learner_idx not in self._offline:
+        return
+      self._manager.mark_learner_rejoined(learner_idx)
+      self._offline.discard(learner_idx)
+      self._epochs[learner_idx] = epoch
+
+  def flush(self) -> None:
+    """Finalizes the snapshots in progress once the budget is complete; `save_flushed` saves them."""
+    with self._lock:
+      self._ended = True
+      self._flushed = self._manager.flush_at_end_of_training()
+
+  def save_flushed(self) -> None:
+    """Saves the flushed snapshots. Call it once every learner's saves are finalized: a flushed snapshot omits a
+    learner it still waits for whose checkpoint is not (`OuterSyncerCheckpointer.save`)."""
+    with self._lock:
+      flushed, self._flushed = self._flushed, []
+    for future in [self._saver.submit(self._save_one, snap) for snap in flushed]:
+      future.result()
+
+  def close(self) -> None:
+    """Discards the snapshots in progress or never saved, finishes the pending saves, and closes the checkpointer."""
+    with self._lock:
+      self._ended = True
+      self._manager.discard_in_progress()
+      unsaved, self._flushed = self._flushed, []
+    try:
+      for snap in unsaved:
+        snap.release()
+      self._saver.shutdown()
+    finally:
+      if self.checkpointer is not None:
+        self.checkpointer.close()
+
+  def _save(self, completed: list[snapshot_lib.CausalSnapshot]) -> None:
+    for snap in completed:
+      self._saver.submit(self._save_or_abort, snap)
+
+  def _save_or_abort(self, snap: snapshot_lib.CausalSnapshot) -> None:
+    try:
+      self._save_one(snap)
+    except BaseException as e:  # pylint: disable=broad-exception-caught
+      _abort(self._channel, e)
+
+  def _save_one(self, snap: snapshot_lib.CausalSnapshot) -> None:
+    """Saves `snap` once its outer copies are in, and releases it."""
+    try:
+      params, trace = snap.outer_params.wait(self._channel), snap.outer_trace.wait(self._channel)
+    except BaseException:
+      snap.release()
+      raise
+    self.checkpointer.save(dataclasses.replace(snap, outer_params=params, outer_trace=trace))  # Releases `snap`.
+
+
 class OuterSyncer:
   """Runs the outer steps its policy decides: the Nesterov outer step on its target meshes.
 
@@ -505,6 +698,9 @@ class OuterSyncer:
   which updates the fragment's outer state on every target and sends every learner its result. Outer steps
   of one fragment run in order while those of different fragments may overlap, and each learner receives the results
   in outer-step order, as its policy reads them.
+
+  With checkpointing, it reports every decision to its `SyncerSnapshots` and starts a snapshot after each
+  checkpointable outer step, with copies of target 0's outer state (cell 0's on a stacked target).
   """
 
   def __init__(
@@ -548,6 +744,21 @@ class OuterSyncer:
     self._latest_ts = policy_lib.initial_syncer_timestamp(self.num_learners)  # Guarded by `_lock`.
     self._error: BaseException | None = None
     self._workers = concurrent.futures.ThreadPoolExecutor(_OUTER_STEP_WORKERS, thread_name_prefix="diloco_syncer")
+    self.snapshots: SyncerSnapshots | None = None  # Without checkpointing.
+    # Snapshot copies: per fragment, its newest decided outer step (decision thread only), its newest outer step run,
+    # and the copies due right after a given outer step of it (both guarded by `_lock`).
+    self._last_decided: dict[int, int] = {}
+    self._outer_done: dict[int, int] = {}
+    self._copy_requests = collections.defaultdict(list)
+    # Where the checkpointer assembles the outer state: it needs the learner mesh's shape.
+    self._checkpoint_mesh = placement.per_learner_syncer_meshes[0] if self.stacked else self.target_meshes[0]
+    if config.enable_checkpointing:
+      if self._checkpoint_mesh.shape != links[0].mesh.shape:
+        raise ValueError(
+            f"Coordinated checkpoints need syncer meshes of the learner mesh's shape {dict(links[0].mesh.shape)};"
+            f" diloco_syncer_mesh_shape gives {dict(self._checkpoint_mesh.shape)}."
+        )
+      self.snapshots = SyncerSnapshots(self.num_learners, config.checkpoint_period, channel)
 
   def run(self) -> None:
     """Blocks until every outer step of the policy's budget has been delivered; re-raises the first failure.
@@ -575,7 +786,11 @@ class OuterSyncer:
           with self._lock:
             self._ready[decision.fragment_id].append((decision, pulled))
           self._workers.submit(self._drain, decision.fragment_id)
+          if self.snapshots is not None:
+            self._report(decision, pulled[0])
           syncer_ts = decision.syncer_ts
+        if self.snapshots is not None:
+          self.snapshots.flush()
       except BaseException as e:  # pylint: disable=broad-exception-caught
         self._fail(e)
     if self._error is not None:
@@ -588,6 +803,42 @@ class OuterSyncer:
     """
     with self._lock:
       return self._latest_ts
+
+  def _report(
+      self, decision: policy_lib.QuorumDecision, fragments: dict[int, fragment_transfer.TransferFragment]
+  ) -> None:
+    """Reports a decision to the snapshots, starting a snapshot after a checkpointable outer step."""
+    self._last_decided[decision.fragment_id] = decision.syncer_step
+    copies = None
+    if self.snapshots.is_checkpointable_step(decision.syncer_step):
+      copies = (_OuterCopies(self.num_fragments), _OuterCopies(self.num_fragments))
+      due = []
+      with self._lock:
+        for f in range(self.num_fragments):
+          last = self._last_decided.get(f)
+          if last is None or self._outer_done.get(f) == last:
+            due.append(f)
+          else:  # Its worker copies it right after that outer step (`_copy_when_due`).
+            self._copy_requests[f].append((last, copies))
+      for f in due:  # Its outer steps so far have run, and no later one can until this thread decides it.
+        self._copy_outer_state(f, copies)
+    self.snapshots.on_decision(decision, fragments, copies)
+
+  def _copy_when_due(self, fragment_idx: int, syncer_step: int) -> None:
+    """After outer step `syncer_step` of the fragment, copies it for the snapshots that need it as of that step."""
+    with self._lock:
+      self._outer_done[fragment_idx] = syncer_step
+      requests = self._copy_requests[fragment_idx]
+      due = [copies for after, copies in requests if after == syncer_step]
+      self._copy_requests[fragment_idx] = [(after, copies) for after, copies in requests if after != syncer_step]
+    for copies in due:
+      self._copy_outer_state(fragment_idx, copies)
+
+  def _copy_outer_state(self, fragment_idx: int, copies: tuple[_OuterCopies, _OuterCopies]) -> None:
+    """Fills target 0's outer parameters and trace of the fragment into a snapshot's copies, on the checkpoint mesh."""
+    # Copies: the fragment's next outer step donates the trace, and the save may donate what it assembles from them.
+    copies[0].fill(fragment_idx, _copy_onto(self._outer[(fragment_idx, 0)], self._checkpoint_mesh))
+    copies[1].fill(fragment_idx, _copy_onto(self._trace[(fragment_idx, 0)], self._checkpoint_mesh))
 
   def _fail(self, error: BaseException) -> None:
     with self._lock:
@@ -630,6 +881,15 @@ class OuterSyncer:
     seed = decision.seed_learner
     handshake: Handshake = decision.handshakes[seed].payload
     self._merge_plans = handshake.merge_plans
+    if self.snapshots is not None:  # Laid out as the seed learner's parameters, which every learner's match.
+      self.snapshots.checkpointer = coordinated_checkpointing.OuterSyncerCheckpointer(
+          self.config.checkpoint_dir,
+          self.num_learners,
+          self.config,
+          handshake.transfer,
+          handshake.abstract_params(),
+          self._checkpoint_mesh,
+      )
     for fragment_idx in range(self.num_fragments):
       local = handshake.materialize(fragment_idx, self.links[seed].cpu_mesh)
       for target, mesh in enumerate(self.target_meshes):  # A stacked target holds one replica per cell.
@@ -708,6 +968,8 @@ class OuterSyncer:
         results = [(learner, self._outer[key]) for learner in self._receivers[target]]
       for learner, result in results:  # A plain fragment, not a mailbox `Releasable`: several mailboxes may hold it.
         self._deliver(learner, decision.envelope_for(learner, result))
+    if self.snapshots is not None:
+      self._copy_when_due(decision.fragment_id, decision.syncer_step)
 
   def _tuple_step(
       self,
@@ -898,12 +1160,14 @@ class Learner:
     self.syncer.policy.mark_learner_offline(self.learner_idx)
     self.channel.reset_participant(self.learner_idx)
     self.primary.set_healthy(self.learner_idx, False)
-    # Coordinated checkpointing (M5) hooks its snapshot manager's `mark_learner_failed` in here.
+    if self.syncer.snapshots is not None:
+      self.syncer.snapshots.learner_failed(self.learner_idx)
 
   def _rejoin(self) -> None:
     self.syncer.policy.mark_learner_online(self.learner_idx)
     self.primary.set_healthy(self.learner_idx, True)
-    # Coordinated checkpointing (M5) hooks its snapshot manager's `mark_learner_rejoined` in here.
+    if self.syncer.snapshots is not None:
+      self.syncer.snapshots.learner_rejoined(self.learner_idx, self.syncer.policy.membership_epochs[self.learner_idx])
 
   def _raise_if_stopped(self) -> None:
     """Raises `MailboxAborted` once the run is aborted, `_RunComplete` once the syncer decided its last outer step."""
@@ -1561,10 +1825,14 @@ def run_threaded_diloco(config, recorder: Any, train_step: Callable[..., Any], e
         for i, f in enumerate(futures):
           if (error := f.exception()) is not None:
             errors.append((f"learner {i}", error))
+        if not errors and syncer.snapshots is not None:
+          syncer.snapshots.save_flushed()  # The learners have finalized their last saves.
       except BaseException as e:
         _abort(channel, e)  # E.g. a KeyboardInterrupt in this thread: stop the learners before joining them.
         raise
   finally:
+    if syncer.snapshots is not None:
+      syncer.snapshots.close()
     train_utils.maybe_cleanup_dcn_throttling(config)
 
   if not errors:
