@@ -47,8 +47,7 @@ from maxtext.common.common_types import (
     ShardMode,
     get_weight_dtype,
 )
-from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_gmm_kernel as gmm_v2
-from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_tgmm_kernel as tgmm_v2
+from maxtext.kernels.megablox import ops as megablox_ops
 from maxtext.kernels.ragged import muse_spark_post_expert_norm as _ragged_post_norm_mod
 from maxtext.kernels.ragged import ragged_gather_tc
 from maxtext.kernels.ragged import ragged_sort_tc
@@ -1230,7 +1229,7 @@ class MuseSparkMoE(nnx.Module):
         size_n: int,
         *,
         has_partial_sum: bool = False,
-    ) -> gmm_v2.TileSizes:
+    ) -> Any:
       del size_m
       if (tm, tk, tn) == (512, 1024, 1024) and size_k >= 2048 and size_n >= 2048:
         if 0 < size_group < 16:
@@ -1239,8 +1238,8 @@ class MuseSparkMoE(nnx.Module):
           tm, tk, tn = 256, 4096, 1024
         else:
           tm, tk, tn = 256, 4096, 2048
-      aligned_k = gmm_v2.align_to(size_k, 128)
-      aligned_n = gmm_v2.align_to(size_n, 128)
+      aligned_k = megablox_ops.align_to(size_k, 128)
+      aligned_n = megablox_ops.align_to(size_n, 128)
       out_tk = min(tk, aligned_k)
       out_tn = min(tn, aligned_n)
       if use_tc_3d:
@@ -1250,7 +1249,7 @@ class MuseSparkMoE(nnx.Module):
         out_tn = max(tc_3d_align, (out_tn // tc_3d_align) * tc_3d_align)
         while aligned_n % out_tn != 0 and out_tn > tc_3d_align:
           out_tn -= tc_3d_align
-      return gmm_v2.TileSizes(tile_m=tm, tile_k=out_tk, tile_n=out_tn)
+      return megablox_ops.make_gmm_v2_tile_sizes(tile_m=tm, tile_k=out_tk, tile_n=out_tn)
 
     def _clamped_tgmm_tiles(
         tm: int,
@@ -1260,13 +1259,13 @@ class MuseSparkMoE(nnx.Module):
         size_n: int,
         *,
         has_partial_sum: bool = False,
-    ) -> gmm_v2.TileSizes:
+    ) -> Any:
       if (tm, tk, tn) == (512, 1024, 1024) and size_k >= 2048 and size_n >= 2048:
         tk, tn = 2048, 2048
         if has_partial_sum:
           tm = min(tm, 256)
-      aligned_k = gmm_v2.align_to(size_k, 128)
-      aligned_n = gmm_v2.align_to(size_n, 128)
+      aligned_k = megablox_ops.align_to(size_k, 128)
+      aligned_n = megablox_ops.align_to(size_n, 128)
       out_tk = min(tk, aligned_k)
       out_tn = min(tn, aligned_n)
       if use_tc_3d:
@@ -1276,7 +1275,7 @@ class MuseSparkMoE(nnx.Module):
         out_tn = max(tc_3d_align, (out_tn // tc_3d_align) * tc_3d_align)
         while aligned_n % out_tn != 0 and out_tn > tc_3d_align:
           out_tn -= tc_3d_align
-      return gmm_v2.TileSizes(tile_m=tm, tile_k=out_tk, tile_n=out_tn)
+      return megablox_ops.make_gmm_v2_tile_sizes(tile_m=tm, tile_k=out_tk, tile_n=out_tn)
 
     scale_pspec = P(None)
     in_specs_tuple = (x_pspec, x_pspec, x_pspec, wi_pspec, wi_pspec, wo_pspec, scale_pspec)
@@ -1339,7 +1338,7 @@ class MuseSparkMoE(nnx.Module):
                 f"got gathered shape {rhs_full.shape}."
             )
           fwd_tile = (
-              gmm_v2.calculate_tiling
+              None
               if use_heuristic_tiling
               else _clamped_gmm_tiles(
                   tiling[0],
@@ -1351,22 +1350,23 @@ class MuseSparkMoE(nnx.Module):
                   rhs_full.shape[2],
               )
           )
-          pad_align_m = fwd_tile.tile_m if isinstance(fwd_tile, gmm_v2.TileSizes) else tiling[0]
+          pad_align_m = tiling[0] if fwd_tile is None else fwd_tile.tile_m
           lhs_pad, pad_m = max_utils.maybe_pad(lhs_in, pad_align_m)
-          out_pad = gmm_v2.gmm_v2(
+          out_pad = megablox_ops.call_gmm_v2(
               lhs=lhs_pad,
               rhs=rhs_full,
               group_sizes=grp_in,
               tile_info=fwd_tile,
               preferred_element_type=lhs_in.dtype,
               zero_initialize=zero_init,
+              in_fwd=True,
           )
           out = out_pad[: lhs_in.shape[0]] if pad_m > 0 else out_pad
           return out, rhs_full
 
         def _compute_dlhs(orig_m: int, rhs_full, grp_in, g, lhs_dtype):
           dlhs_tile = (
-              gmm_v2.calculate_tiling
+              None
               if use_heuristic_tiling
               else _clamped_gmm_tiles(
                   tiling[3],
@@ -1378,9 +1378,9 @@ class MuseSparkMoE(nnx.Module):
                   rhs_full.shape[1],
               )
           )
-          pad_align_dlhs = dlhs_tile.tile_m if isinstance(dlhs_tile, gmm_v2.TileSizes) else tiling[3]
+          pad_align_dlhs = tiling[3] if dlhs_tile is None else dlhs_tile.tile_m
           g_pad_dlhs, pad_dlhs = max_utils.maybe_pad(g, pad_align_dlhs)
-          d_lhs_pad = gmm_v2.gmm_v2(
+          d_lhs_pad = megablox_ops.call_gmm_v2(
               lhs=g_pad_dlhs,
               rhs=rhs_full,
               group_sizes=grp_in,
@@ -1393,20 +1393,21 @@ class MuseSparkMoE(nnx.Module):
 
         def _compute_drhs(lhs_in, rhs_full, grp_in, g, gather_vjp):
           drhs_tile = (
-              tgmm_v2.calculate_tgmm_tiling
+              None
               if use_heuristic_tiling
               else _clamped_tgmm_tiles(tiling[6], tiling[7], tiling[8], rhs_full.shape[1], rhs_full.shape[2])
           )
-          pad_align_drhs = drhs_tile.tile_m if isinstance(drhs_tile, gmm_v2.TileSizes) else tiling[6]
+          pad_align_drhs = tiling[6] if drhs_tile is None else drhs_tile.tile_m
           lhs_pad_drhs, pad_drhs = max_utils.maybe_pad(lhs_in, pad_align_drhs)
           g_pad_drhs = jnp.pad(g, ((0, pad_drhs), (0, 0))) if pad_drhs > 0 else g
-          d_rhs_full = tgmm_v2.tgmm_v2(
+          d_rhs_full = megablox_ops.call_tgmm_v2(
               lhs=lhs_pad_drhs,
               rhs=g_pad_drhs,
               group_sizes=grp_in,
               num_actual_groups=rhs_full.shape[0],
-              tile_info=drhs_tile,
               preferred_element_type=rhs_full.dtype,
+              use_gmm_v2_heuristic_tiling=use_heuristic_tiling,
+              tile_info=drhs_tile,
           )
           if gather_vjp is not None:
             (d_rhs,) = gather_vjp(d_rhs_full)
@@ -1672,7 +1673,7 @@ class MuseSparkMoE(nnx.Module):
                   f"got gathered shape {r_full.shape}."
               )
             fwd_tile = (
-                gmm_v2.calculate_tiling
+                None
                 if use_heuristic_tiling
                 else _clamped_gmm_tiles(
                     tiling[0],
@@ -1684,9 +1685,9 @@ class MuseSparkMoE(nnx.Module):
                     r_full.shape[2],
                 )
             )
-            pad_align_m = fwd_tile.tile_m if isinstance(fwd_tile, gmm_v2.TileSizes) else tiling[0]
+            pad_align_m = tiling[0] if fwd_tile is None else fwd_tile.tile_m
             l_pad, pad_m = max_utils.maybe_pad(l_in, pad_align_m)
-            out_pad = gmm_v2.gmm_v2(
+            out_pad = megablox_ops.call_gmm_v2(
                 lhs=l_pad,
                 rhs=r_full,
                 group_sizes=g_in,
@@ -1694,6 +1695,7 @@ class MuseSparkMoE(nnx.Module):
                 preferred_element_type=l_in.dtype,
                 zero_initialize=zero_init,
                 out_is_3d=out_is_3d,
+                in_fwd=True,
             )
             out_val = out_pad[: l_in.shape[0]] if pad_m > 0 else out_pad
             return out_val, r_full
@@ -1751,7 +1753,7 @@ class MuseSparkMoE(nnx.Module):
             if need_lhs_grad:
               orig_m = l_in.shape[0]
               dlhs_tile = (
-                  gmm_v2.calculate_tiling
+                  None
                   if use_heuristic_tiling
                   else _clamped_gmm_tiles(
                       tiling[3],
@@ -1764,14 +1766,14 @@ class MuseSparkMoE(nnx.Module):
                       has_partial_sum=dlhs_ps is not None,
                   )
               )
-              pad_align_dlhs = dlhs_tile.tile_m if isinstance(dlhs_tile, gmm_v2.TileSizes) else tiling[3]
+              pad_align_dlhs = tiling[3] if dlhs_tile is None else dlhs_tile.tile_m
               g_pad_dlhs, pad_dlhs = max_utils.maybe_pad(g_out, pad_align_dlhs)
               dlhs_ps_pad = (
                   jnp.pad(dlhs_ps, ((0, pad_dlhs),) + ((0, 0),) * (dlhs_ps.ndim - 1))
                   if (dlhs_ps is not None and pad_dlhs > 0)
                   else dlhs_ps
               )
-              d_lhs_pad = gmm_v2.gmm_v2(
+              d_lhs_pad = megablox_ops.call_gmm_v2(
                   lhs=g_pad_dlhs,
                   rhs=r_full,
                   group_sizes=g_in,
@@ -1788,7 +1790,7 @@ class MuseSparkMoE(nnx.Module):
 
             if need_rhs_grad:
               drhs_tile = (
-                  tgmm_v2.calculate_tgmm_tiling
+                  None
                   if use_heuristic_tiling
                   else _clamped_tgmm_tiles(
                       tiling[6],
@@ -1799,17 +1801,18 @@ class MuseSparkMoE(nnx.Module):
                       has_partial_sum=drhs_ps is not None,
                   )
               )
-              pad_align_drhs = drhs_tile.tile_m if isinstance(drhs_tile, gmm_v2.TileSizes) else tiling[6]
+              pad_align_drhs = tiling[6] if drhs_tile is None else drhs_tile.tile_m
               l_pad_drhs, pad_drhs = max_utils.maybe_pad(l_in, pad_align_drhs)
               g_pad_drhs = jnp.pad(g_out, ((0, pad_drhs),) + ((0, 0),) * (g_out.ndim - 1)) if pad_drhs > 0 else g_out
-              d_rhs_full = tgmm_v2.tgmm_v2(
+              d_rhs_full = megablox_ops.call_tgmm_v2(
                   lhs=l_pad_drhs,
                   rhs=g_pad_drhs,
                   group_sizes=g_in,
                   num_actual_groups=r_full.shape[0],
                   partial_sum=drhs_ps,
-                  tile_info=drhs_tile,
                   preferred_element_type=r_full.dtype,
+                  use_gmm_v2_heuristic_tiling=use_heuristic_tiling,
+                  tile_info=drhs_tile,
               )
               if not already_gathered and fsdp_axis_arg is not None:
                 d_rhs = _fsdp_rs_raw(d_rhs_full, gather_axis).astype(rhs_orig_dtype)
@@ -1862,7 +1865,7 @@ class MuseSparkMoE(nnx.Module):
           if ragged_buffer_factor > 0.0:
             buf_rows_c = min(
                 total_slots_c,
-                gmm_v2.align_to(max(1, int(round((total_slots_c / ep_size) * ragged_buffer_factor))), 512),
+                megablox_ops.align_to(max(1, int(round((total_slots_c / ep_size) * ragged_buffer_factor))), 512),
             )
           else:
             buf_rows_c = total_slots_c

@@ -16,6 +16,7 @@
 
 import contextlib
 import functools
+import inspect
 import logging
 from unittest import mock
 
@@ -452,6 +453,269 @@ class UpstreamTokamaxDispatchTest(parameterized.TestCase):
     self.assertEqual(dw_fuser_2.shape, (2, 1024, 256))
     self.assertEqual(dw_up.shape, (2, 1024, 256))
     self.assertEqual(jit_spy.call_count, 2)
+
+  def test_call_gmm_and_tgmm_public_helpers_and_fallback(self):
+    """Verifies align_to, make_gmm_v2_tile_sizes, and call_gmm_v2/call_tgmm_v2 with tile_info=None."""
+    self.assertEqual(ops.align_to(129, 128), 256)
+    self.assertEqual(ops.align_to(256, 128), 256)
+
+    lhs_2d = jnp.ones((64, 128), jnp.bfloat16)
+    rhs_gmm = jnp.ones((2, 128, 256), jnp.bfloat16)
+    rhs_tgmm = jnp.ones((64, 256), jnp.bfloat16)
+    gs = jnp.array([32, 32], jnp.int32)
+    out_gmm = jnp.zeros((64, 256), jnp.bfloat16)
+    out_tgmm = jnp.zeros((2, 128, 256), jnp.bfloat16)
+
+    class _FakeUpstreamTileSizes:
+
+      def __init__(self, tile_m, tile_k, tile_n, bucket_base):
+        self.tile_m = tile_m
+        self.tile_k = tile_k
+        self.tile_n = tile_n
+        self.bucket_base = bucket_base
+
+    fuser = mock.Mock(gmm_v2_fusible=mock.Mock(), tgmm_v2_fusible=mock.Mock())
+    up_gmm = mock.Mock(gmm_v2=mock.Mock(return_value=out_gmm), TileSizes=_FakeUpstreamTileSizes)
+    up_tgmm = mock.Mock(tgmm_v2=mock.Mock(return_value=out_tgmm))
+    fusion = mock.Mock(fuse=lambda f: f)
+
+    with (
+        mock.patch.object(ops.pltpu, "get_tpu_info", autospec=True, return_value=mock.Mock(vmem_capacity_bytes=64)),
+        mock.patch.object(ops, "gmm_fuser", fuser),
+        mock.patch.object(ops, "tokamax_gmm_v2", up_gmm),
+        mock.patch.object(ops, "tokamax_tgmm_v2", up_tgmm),
+        mock.patch.object(ops, "op_fusion", fusion),
+        mock.patch.object(ops.gmm_v2, "gmm_v2", autospec=True, return_value=out_gmm) as fork_gmm,
+        mock.patch.object(ops.tgmm_v2, "tgmm_v2", autospec=True, return_value=out_tgmm) as fork_tgmm,
+    ):
+      ts = ops.make_gmm_v2_tile_sizes(64, 128, 128)
+      self.assertIsInstance(ts, _FakeUpstreamTileSizes)
+      self.assertEqual(ts.bucket_base, 64)
+      res_gmm = ops.call_gmm_v2(
+          lhs=lhs_2d,
+          rhs=rhs_gmm,
+          group_sizes=gs,
+          tile_info=None,
+          preferred_element_type=jnp.bfloat16,
+      )
+      res_tgmm = ops.call_tgmm_v2(
+          lhs=lhs_2d,
+          rhs=rhs_tgmm,
+          group_sizes=gs,
+          num_actual_groups=2,
+          preferred_element_type=jnp.bfloat16,
+          use_gmm_v2_heuristic_tiling=True,
+          tile_info=None,
+      )
+      self.assertEqual(res_gmm.shape, (64, 256))
+      self.assertEqual(res_tgmm.shape, (2, 128, 256))
+      up_gmm.gmm_v2.assert_called_once()
+      self.assertNotIn("tile_info", up_gmm.gmm_v2.call_args.kwargs)
+      up_tgmm.tgmm_v2.assert_called_once()
+      self.assertNotIn("tile_info", up_tgmm.tgmm_v2.call_args.kwargs)
+      fork_gmm.assert_not_called()
+      fork_tgmm.assert_not_called()
+
+    with (
+        mock.patch.object(ops, "gmm_fuser", None),
+        mock.patch.object(ops, "tokamax_gmm_v2", None),
+        mock.patch.object(ops, "tokamax_tgmm_v2", None),
+        mock.patch.object(ops, "op_fusion", None),
+        mock.patch.object(ops.gmm_v2, "gmm_v2", autospec=True, return_value=out_gmm) as fork_gmm,
+        mock.patch.object(ops.tgmm_v2, "tgmm_v2", autospec=True, return_value=out_tgmm) as fork_tgmm,
+    ):
+      ts_fallback = ops.make_gmm_v2_tile_sizes(64, 128, 128)
+      self.assertIsInstance(ts_fallback, forked_gmm_v2.TileSizes)
+      ops.call_gmm_v2(
+          lhs=lhs_2d,
+          rhs=rhs_gmm,
+          group_sizes=gs,
+          tile_info=None,
+          preferred_element_type=jnp.bfloat16,
+      )
+      ops.call_tgmm_v2(
+          lhs=lhs_2d,
+          rhs=rhs_tgmm,
+          group_sizes=gs,
+          num_actual_groups=2,
+          preferred_element_type=jnp.bfloat16,
+          use_gmm_v2_heuristic_tiling=True,
+          tile_info=None,
+      )
+      fork_gmm.assert_called_once()
+      self.assertIs(fork_gmm.call_args.kwargs["tile_info"], ops.gmm_v2.calculate_tiling)
+      fork_tgmm.assert_called_once()
+      self.assertIs(fork_tgmm.call_args.kwargs["tile_info"], ops.tgmm_v2.calculate_tgmm_tiling)
+
+  def test_make_gmm_v2_tile_sizes_fork_fallback_without_unpatching_tokamax(self):
+    """Regression test: make_gmm_v2_tile_sizes converts cleanly when routing hits fork fallback."""
+    if ops.tokamax_gmm_v2 is None or ops.tokamax_tgmm_v2 is None:
+      self.skipTest("Requires tokamax >= 0.0.18.")
+
+    lhs_2d = jnp.ones((128, 128), jnp.bfloat16)
+    rhs_gmm = jnp.ones((2, 128, 128), jnp.bfloat16)
+    rhs_tgmm = jnp.ones((128, 128), jnp.bfloat16)
+    ps_gmm = jnp.zeros((128, 128), jnp.bfloat16)
+    gs = jnp.array([64, 64], jnp.int32)
+    out_gmm = jnp.zeros((128, 128), jnp.bfloat16)
+    out_tgmm = jnp.zeros((2, 128, 128), jnp.bfloat16)
+
+    ts = ops.make_gmm_v2_tile_sizes(128, 128, 128)
+    self.assertNotIsInstance(ts, forked_gmm_v2.TileSizes)
+
+    with (
+        mock.patch.object(ops.gmm_v2, "gmm_v2", autospec=True, return_value=out_gmm) as fork_gmm,
+        mock.patch.object(ops.tgmm_v2, "tgmm_v2", autospec=True, return_value=out_tgmm) as fork_tgmm,
+    ):
+      ops.call_gmm_v2(
+          lhs=lhs_2d,
+          rhs=rhs_gmm,
+          group_sizes=gs,
+          tile_info=ts,
+          preferred_element_type=jnp.bfloat16,
+          tail_chunks=True,
+      )
+      ops.call_gmm_v2(
+          lhs=lhs_2d,
+          rhs=rhs_gmm,
+          group_sizes=gs,
+          partial_sum=ps_gmm,
+          tile_info=ts,
+          preferred_element_type=jnp.bfloat16,
+          in_fwd=True,
+      )
+      with mock.patch.object(ops, "gmm_fuser", None):
+        ops.call_gmm_v2(
+            lhs=lhs_2d,
+            rhs=rhs_gmm,
+            group_sizes=gs,
+            tile_info=ts,
+            preferred_element_type=jnp.bfloat16,
+        )
+        ops.call_tgmm_v2(
+            lhs=lhs_2d,
+            rhs=rhs_tgmm,
+            group_sizes=gs,
+            num_actual_groups=2,
+            preferred_element_type=jnp.bfloat16,
+            tile_info=ts,
+        )
+
+    self.assertEqual(fork_gmm.call_count, 3)
+    for call in fork_gmm.call_args_list:
+      self.assertEqual(call.kwargs["tile_info"], forked_gmm_v2.TileSizes(128, 128, 128))
+      self.assertIsInstance(call.kwargs["tile_info"], forked_gmm_v2.TileSizes)
+    fork_tgmm.assert_called_once()
+    self.assertEqual(fork_tgmm.call_args.kwargs["tile_info"], forked_gmm_v2.TileSizes(128, 128, 128))
+    self.assertIsInstance(fork_tgmm.call_args.kwargs["tile_info"], forked_gmm_v2.TileSizes)
+
+  def test_call_gmm_and_tgmm_defaults_validation_and_typed_signatures(self):
+    """Verifies call_tgmm_v2 defaults, ValueError guards, and explicit typed wrapper signatures."""
+    for fn in (ops.call_gmm_v2, ops.call_tgmm_v2):
+      params = inspect.signature(fn).parameters
+      self.assertFalse(any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()))
+      self.assertIn("lhs", params)
+      self.assertIn("tile_info", params)
+      self.assertIn("use_gmm_v2_heuristic_tiling", params)
+
+    lhs_2d = jnp.ones((64, 128), jnp.bfloat16)
+    rhs_gmm = jnp.ones((2, 128, 256), jnp.bfloat16)
+    rhs_tgmm = jnp.ones((64, 256), jnp.bfloat16)
+    gs = jnp.array([32, 32], jnp.int32)
+    out_tgmm = jnp.zeros((2, 128, 256), jnp.bfloat16)
+
+    class _FakeUpstreamTileSizes:
+
+      def __init__(self, tile_m, tile_k, tile_n, bucket_base=None):
+        self.tile_m = tile_m
+        self.tile_k = tile_k
+        self.tile_n = tile_n
+        self.bucket_base = tile_m if bucket_base is None else bucket_base
+
+    fuser = mock.Mock(gmm_v2_fusible=mock.Mock(), tgmm_v2_fusible=mock.Mock())
+    up_gmm = mock.Mock(gmm_v2=mock.Mock(), TileSizes=_FakeUpstreamTileSizes)
+    up_tgmm = mock.Mock(tgmm_v2=mock.Mock(return_value=out_tgmm))
+    fusion = mock.Mock(fuse=lambda f: f)
+
+    # Default call_tgmm_v2 (tile_info=None, use_gmm_v2_heuristic_tiling=False, tiling=()) uses heuristic tiling.
+    with (
+        mock.patch.object(ops.pltpu, "get_tpu_info", autospec=True, return_value=mock.Mock(vmem_capacity_bytes=64)),
+        mock.patch.object(ops, "gmm_fuser", fuser),
+        mock.patch.object(ops, "tokamax_gmm_v2", up_gmm),
+        mock.patch.object(ops, "tokamax_tgmm_v2", up_tgmm),
+        mock.patch.object(ops, "op_fusion", fusion),
+    ):
+      ops.call_tgmm_v2(
+          lhs=lhs_2d,
+          rhs=rhs_tgmm,
+          group_sizes=gs,
+          num_actual_groups=2,
+          preferred_element_type=jnp.bfloat16,
+      )
+      up_tgmm.tgmm_v2.assert_called_once()
+      self.assertNotIn("tile_info", up_tgmm.tgmm_v2.call_args.kwargs)
+
+      up_tgmm.tgmm_v2.reset_mock()
+      ops.call_tgmm_v2(
+          lhs=lhs_2d,
+          rhs=rhs_tgmm,
+          group_sizes=gs,
+          num_actual_groups=2,
+          preferred_element_type=jnp.bfloat16,
+          tiling=(64, 128, 128, 64, 128, 128, 128, 256, 256),
+      )
+      up_tgmm.tgmm_v2.assert_called_once()
+      tgmm_ts = up_tgmm.tgmm_v2.call_args.kwargs["tile_info"]
+      self.assertEqual((tgmm_ts.tile_m, tgmm_ts.tile_k, tgmm_ts.tile_n), (128, 256, 256))
+
+    with (
+        mock.patch.object(ops, "gmm_fuser", None),
+        mock.patch.object(ops, "tokamax_gmm_v2", None),
+        mock.patch.object(ops, "tokamax_tgmm_v2", None),
+        mock.patch.object(ops, "op_fusion", None),
+        mock.patch.object(ops.tgmm_v2, "tgmm_v2", autospec=True, return_value=out_tgmm) as fork_tgmm,
+    ):
+      ops.call_tgmm_v2(
+          lhs=lhs_2d,
+          rhs=rhs_tgmm,
+          group_sizes=gs,
+          num_actual_groups=2,
+          preferred_element_type=jnp.bfloat16,
+      )
+      fork_tgmm.assert_called_once()
+      self.assertIs(fork_tgmm.call_args.kwargs["tile_info"], ops.tgmm_v2.calculate_tgmm_tiling)
+
+    # Validation errors: short tiling tuple and conflicting heuristic + explicit tile_info.
+    with self.assertRaisesRegex(ValueError, "at least 9"):
+      ops.call_tgmm_v2(
+          lhs=lhs_2d,
+          rhs=rhs_tgmm,
+          group_sizes=gs,
+          num_actual_groups=2,
+          preferred_element_type=jnp.bfloat16,
+          tiling=(128, 128, 128),
+      )
+
+    explicit_tile = forked_gmm_v2.TileSizes(64, 128, 128)
+    with self.assertRaisesRegex(ValueError, "use_gmm_v2_heuristic_tiling"):
+      ops.call_gmm_v2(
+          lhs=lhs_2d,
+          rhs=rhs_gmm,
+          group_sizes=gs,
+          tile_info=explicit_tile,
+          use_gmm_v2_heuristic_tiling=True,
+          preferred_element_type=jnp.bfloat16,
+      )
+    with self.assertRaisesRegex(ValueError, "use_gmm_v2_heuristic_tiling"):
+      ops.call_tgmm_v2(
+          lhs=lhs_2d,
+          rhs=rhs_tgmm,
+          group_sizes=gs,
+          num_actual_groups=2,
+          preferred_element_type=jnp.bfloat16,
+          use_gmm_v2_heuristic_tiling=True,
+          tile_info=explicit_tile,
+      )
 
 
 @pytest.mark.tpu_only
@@ -1073,6 +1337,50 @@ class UpstreamTokamaxTpuParityTest(parameterized.TestCase):
       np.testing.assert_array_equal(out_new, out_fork)
       np.testing.assert_array_equal(dx_new, dx_fork)
       np.testing.assert_array_equal(dw_new, dw_fork)
+
+  def test_make_gmm_v2_tile_sizes_fork_fallback_executes_on_tpu(self):
+    """Executes call_gmm_v2/call_tgmm_v2 with make_gmm_v2_tile_sizes on fork fallback & default tgmm args on TPU."""
+    k0, k1 = jax.random.split(jax.random.key(91), 2)
+    lhs = _rand(k0, (256, 256), jnp.bfloat16)
+    rhs = _rand(k1, (2, 256, 256), jnp.bfloat16, 0.05)
+    gs = jnp.array([128, 128], jnp.int32)
+    ps = jnp.ones((256, 256), jnp.bfloat16) * 0.25
+    ts = ops.make_gmm_v2_tile_sizes(128, 128, 128)
+
+    @jax.jit
+    def run_tail(a, b):
+      return ops.call_gmm_v2(
+          lhs=a, rhs=b, group_sizes=gs, tile_info=ts, preferred_element_type=jnp.bfloat16, tail_chunks=True
+      )
+
+    @jax.jit
+    def run_fwd_ps(a, b, p):
+      return ops.call_gmm_v2(
+          lhs=a, rhs=b, group_sizes=gs, partial_sum=p, tile_info=ts, preferred_element_type=jnp.bfloat16, in_fwd=True
+      )
+
+    @jax.jit
+    def run_tgmm_default(a, out_g):
+      return ops.call_tgmm_v2(lhs=a, rhs=out_g, group_sizes=gs, num_actual_groups=2, preferred_element_type=jnp.bfloat16)
+
+    @jax.jit
+    def run_tgmm_fork_tiles(a, out_g):
+      with mock.patch.object(ops, "gmm_fuser", None):
+        return ops.call_tgmm_v2(
+            lhs=a, rhs=out_g, group_sizes=gs, num_actual_groups=2, preferred_element_type=jnp.bfloat16, tile_info=ts
+        )
+
+    out_tail = run_tail(lhs, rhs)
+    out_ps = run_fwd_ps(lhs, rhs, ps)
+    out_tgmm_def = run_tgmm_default(lhs, out_tail)
+    out_tgmm_fork = run_tgmm_fork_tiles(lhs, out_tail)
+
+    np.testing.assert_allclose(
+        np.asarray(out_ps, jnp.float32), np.asarray(out_tail, jnp.float32) + 0.25, rtol=1e-2, atol=1e-2
+    )
+    np.testing.assert_allclose(
+        np.asarray(out_tgmm_def, jnp.float32), np.asarray(out_tgmm_fork, jnp.float32), rtol=1e-2, atol=1e-2
+    )
 
 
 if __name__ == "__main__":

@@ -689,8 +689,20 @@ def _upstream_tgmm_supports_transpose_out(up_tgmm: Any, fuser: Any = None) -> bo
   return True
 
 
+def align_to(x: int, a: int) -> int:
+  """Rounds `x` up to the nearest multiple of `a`."""
+  return ((x + a - 1) // a) * a
+
+
+def make_gmm_v2_tile_sizes(tile_m: int, tile_k: int, tile_n: int):
+  """Constructs upstream Tokamax `TileSizes` when available, else forked `TileSizes`."""
+  if tokamax_gmm_v2 is not None:
+    return tokamax_gmm_v2.TileSizes(tile_m=tile_m, tile_k=tile_k, tile_n=tile_n, bucket_base=tile_m)
+  return gmm_v2.TileSizes(tile_m=tile_m, tile_k=tile_k, tile_n=tile_n)
+
+
 def _upstream_tiles(
-    tile_info: gmm_v2.TileSizes,
+    tile_info: Any,
     up_gmm: Any,
     rhs_buffer_count: int | None = None,
 ):
@@ -699,7 +711,7 @@ def _upstream_tiles(
       "tile_m": tile_info.tile_m,
       "tile_k": tile_info.tile_k,
       "tile_n": tile_info.tile_n,
-      "bucket_base": tile_info.tile_m,
+      "bucket_base": getattr(tile_info, "bucket_base", tile_info.tile_m),
   }
   if rhs_buffer_count is not None:
     if isinstance(rhs_buffer_count, bool) or not isinstance(rhs_buffer_count, int) or rhs_buffer_count < 2:
@@ -711,6 +723,17 @@ def _upstream_tiles(
       )
     kwargs["rhs_buffer_count"] = rhs_buffer_count
   return up_gmm.TileSizes(**kwargs)
+
+
+def _fork_tiles(tile_info: Any) -> gmm_v2.TileSizes:
+  """Converts upstream or forked `TileSizes` into forked `gmm_v2.TileSizes`."""
+  if isinstance(tile_info, gmm_v2.TileSizes):
+    return tile_info
+  return gmm_v2.TileSizes(
+      tile_m=tile_info.tile_m,
+      tile_k=tile_info.tile_k,
+      tile_n=tile_info.tile_n,
+  )
 
 
 def _gmm_route(
@@ -811,7 +834,8 @@ def _call_gmm_v2(
     group_offset: jnp.ndarray | None = None,
     lhs_scale: jnp.ndarray | None = None,
     partial_sum: jnp.ndarray | None = None,
-    tile_info: gmm_v2.TileSizes | Callable[..., gmm_v2.TileSizes],
+    tile_info: Any = None,
+    use_gmm_v2_heuristic_tiling: bool = False,
     preferred_element_type: jax.typing.DTypeLike,
     maybe_quantize_lhs: bool = True,
     zero_initialize: bool = True,
@@ -822,24 +846,27 @@ def _call_gmm_v2(
     rhs_buffer_count: int | None = None,
 ) -> jnp.ndarray:
   """Routes GMM v2 paths (including `rhs_buffer_count` overrides) through upstream Tokamax gmm_fuser / gmm_v2."""
+  if use_gmm_v2_heuristic_tiling and tile_info is not None:
+    raise ValueError("Cannot set both `use_gmm_v2_heuristic_tiling=True` and a non-None `tile_info`.")
+  effective_tile_info = gmm_v2.calculate_tiling if tile_info is None else tile_info
   if (fuser := gmm_fuser) is not None and (up_gmm := tokamax_gmm_v2) is not None and (fusion := op_fusion) is not None:
     route = _gmm_route(
         lhs.ndim,
         out_is_3d,
         partial_sum is not None,
-        tile_info,
+        effective_tile_info,
         tail_chunks,
         k_dim=lhs.shape[1] * lhs.shape[2] if lhs.ndim == 3 else None,
         in_fwd=in_fwd,
         rhs_buffer_count=rhs_buffer_count,
     )
     if route == "fuser":
-      assert not callable(tile_info)
+      assert not callable(effective_tile_info)
       fn = _jitted_fused_gmm(
           (id(fuser), id(up_gmm), id(fusion)),
-          int(tile_info.tile_m),
-          int(tile_info.tile_k),
-          int(tile_info.tile_n),
+          int(effective_tile_info.tile_m),
+          int(effective_tile_info.tile_k),
+          int(effective_tile_info.tile_n),
           _tpu_vmem_limit_bytes(),
           jnp.dtype(preferred_element_type),
           bool(maybe_quantize_lhs),
@@ -853,8 +880,8 @@ def _call_gmm_v2(
       ps_2d = _to_2d(partial_sum) if partial_sum is not None else None
       tile_kwargs = (
           {}
-          if callable(tile_info)
-          else {"tile_info": _upstream_tiles(tile_info, up_gmm, rhs_buffer_count=rhs_buffer_count)}
+          if callable(effective_tile_info)
+          else {"tile_info": _upstream_tiles(effective_tile_info, up_gmm, rhs_buffer_count=rhs_buffer_count)}
       )
       out = up_gmm.gmm_v2(
           lhs=_to_2d(lhs),
@@ -877,7 +904,7 @@ def _call_gmm_v2(
         "rhs_buffer_count requires upstream Tokamax gmm_v2 with TileSizes.rhs_buffer_count (tokamax > 0.0.18)."
     )
 
-  fallback_tiles = gmm_v2.calculate_tiling if callable(tile_info) else tile_info
+  fallback_tiles = gmm_v2.calculate_tiling if callable(effective_tile_info) else _fork_tiles(effective_tile_info)
   return gmm_v2.gmm_v2(
       lhs=lhs,
       rhs=rhs,
@@ -893,6 +920,48 @@ def _call_gmm_v2(
       transpose_rhs=transpose_rhs,
       out_is_3d=out_is_3d,
       tail_chunks=tail_chunks,
+  )
+
+
+def call_gmm_v2(
+    *,
+    lhs: jnp.ndarray,
+    rhs: Any,
+    group_sizes: jnp.ndarray,
+    rhs_scale: jnp.ndarray | None = None,
+    group_offset: jnp.ndarray | None = None,
+    lhs_scale: jnp.ndarray | None = None,
+    partial_sum: jnp.ndarray | None = None,
+    tile_info: Any = None,
+    use_gmm_v2_heuristic_tiling: bool = False,
+    preferred_element_type: jax.typing.DTypeLike,
+    maybe_quantize_lhs: bool = True,
+    zero_initialize: bool = True,
+    transpose_rhs: bool = False,
+    out_is_3d: bool = False,
+    tail_chunks: bool = False,
+    in_fwd: bool = False,
+    rhs_buffer_count: int | None = None,
+) -> jnp.ndarray:
+  """Public entrypoint for upstream-Tokamax-routed GMM v2 calls with tokamax==0.0.12 fallback."""
+  return _call_gmm_v2(
+      lhs=lhs,
+      rhs=rhs,
+      group_sizes=group_sizes,
+      rhs_scale=rhs_scale,
+      group_offset=group_offset,
+      lhs_scale=lhs_scale,
+      partial_sum=partial_sum,
+      tile_info=tile_info,
+      use_gmm_v2_heuristic_tiling=use_gmm_v2_heuristic_tiling,
+      preferred_element_type=preferred_element_type,
+      maybe_quantize_lhs=maybe_quantize_lhs,
+      zero_initialize=zero_initialize,
+      transpose_rhs=transpose_rhs,
+      out_is_3d=out_is_3d,
+      tail_chunks=tail_chunks,
+      in_fwd=in_fwd,
+      rhs_buffer_count=rhs_buffer_count,
   )
 
 
@@ -1770,17 +1839,29 @@ def _call_tgmm_v2(
     rhs: jnp.ndarray,
     group_sizes: jnp.ndarray,
     num_actual_groups: int,
-    rhs_scale: jnp.ndarray | None,
-    group_offset: jnp.ndarray | None,
-    partial_sum: jnp.ndarray | None,
+    rhs_scale: jnp.ndarray | None = None,
+    group_offset: jnp.ndarray | None = None,
+    partial_sum: jnp.ndarray | None = None,
     preferred_element_type: jax.typing.DTypeLike,
-    tiling: tuple,
-    use_gmm_v2_heuristic_tiling: bool,
+    tiling: tuple[int, ...] = (),
+    use_gmm_v2_heuristic_tiling: bool = False,
     transpose_out: bool = False,
+    tile_info: Any = None,
 ) -> jnp.ndarray:
   """Routes DRHS TGMM v2 paths (including `transpose_out=True`) through upstream Tokamax gmm_fuser / tgmm_v2."""
-  explicit_tiles = gmm_v2.TileSizes(tile_m=tiling[6], tile_k=tiling[7], tile_n=tiling[8])
-  tile_info = tgmm_v2.calculate_tgmm_tiling if use_gmm_v2_heuristic_tiling else explicit_tiles
+  if use_gmm_v2_heuristic_tiling and tile_info is not None:
+    raise ValueError("Cannot set both `use_gmm_v2_heuristic_tiling=True` and a non-None `tile_info`.")
+  if tile_info is not None:
+    effective_tile_info = tile_info
+    explicit_tiles = None if callable(tile_info) else tile_info
+  elif use_gmm_v2_heuristic_tiling or not tiling:
+    explicit_tiles = None
+    effective_tile_info = tgmm_v2.calculate_tgmm_tiling
+  else:
+    if len(tiling) < 9:
+      raise ValueError(f"Expected `tiling` to have at least 9 elements for TGMM, got {len(tiling)}: {tiling!r}.")
+    explicit_tiles = gmm_v2.TileSizes(tile_m=tiling[6], tile_k=tiling[7], tile_n=tiling[8])
+    effective_tile_info = explicit_tiles
   if (
       (fuser := gmm_fuser) is not None
       and (up_gmm := tokamax_gmm_v2) is not None
@@ -1791,12 +1872,13 @@ def _call_tgmm_v2(
         lhs.ndim,
         rhs.ndim,
         partial_sum is not None,
-        tile_info,
+        effective_tile_info,
         k_dim=lhs.shape[1] * lhs.shape[2] if lhs.ndim == 3 else None,
         n_dim=rhs.shape[1] * rhs.shape[2] if rhs.ndim == 3 else None,
         transpose_out=transpose_out,
     )
     if route == "fuser":
+      assert explicit_tiles is not None
       if transpose_out and not _upstream_tgmm_supports_transpose_out(up_tgmm, fuser):
         raise NotImplementedError(
             "transpose_out=True requires an upstream Tokamax whose tgmm_v2 and gmm_fuser.tgmm_v2_fusible "
@@ -1819,7 +1901,7 @@ def _call_tgmm_v2(
             "transpose_out=True requires an upstream Tokamax whose tgmm_v2 supports `transpose_out` "
             "(tokamax > 0.0.18)."
         )
-      tile_kwargs = {} if callable(tile_info) else {"tile_info": _upstream_tiles(explicit_tiles, up_gmm)}
+      tile_kwargs = {} if callable(effective_tile_info) else {"tile_info": _upstream_tiles(explicit_tiles, up_gmm)}
       extra_kwargs: dict[str, Any] = {"transpose_out": True} if transpose_out else {}
       return up_tgmm.tgmm_v2(
           lhs=_to_2d(lhs),
@@ -1839,6 +1921,7 @@ def _call_tgmm_v2(
         "transpose_out=True requires upstream Tokamax tgmm_v2 with `transpose_out` support (tokamax > 0.0.18)."
     )
 
+  fallback_tiles = tgmm_v2.calculate_tgmm_tiling if callable(effective_tile_info) else _fork_tiles(effective_tile_info)
   return tgmm_v2.tgmm_v2(
       lhs=lhs,
       rhs=rhs,
@@ -1849,6 +1932,38 @@ def _call_tgmm_v2(
       precision=jax.lax.Precision.DEFAULT,
       preferred_element_type=preferred_element_type,
       group_offset=group_offset,
+      tile_info=fallback_tiles,
+  )
+
+
+def call_tgmm_v2(
+    *,
+    lhs: jnp.ndarray,
+    rhs: jnp.ndarray,
+    group_sizes: jnp.ndarray,
+    num_actual_groups: int,
+    rhs_scale: jnp.ndarray | None = None,
+    group_offset: jnp.ndarray | None = None,
+    partial_sum: jnp.ndarray | None = None,
+    preferred_element_type: jax.typing.DTypeLike,
+    tiling: tuple[int, ...] = (),
+    use_gmm_v2_heuristic_tiling: bool = False,
+    transpose_out: bool = False,
+    tile_info: Any = None,
+) -> jnp.ndarray:
+  """Public entrypoint for upstream-Tokamax-routed TGMM v2 calls with tokamax==0.0.12 fallback."""
+  return _call_tgmm_v2(
+      lhs=lhs,
+      rhs=rhs,
+      group_sizes=group_sizes,
+      num_actual_groups=num_actual_groups,
+      rhs_scale=rhs_scale,
+      group_offset=group_offset,
+      partial_sum=partial_sum,
+      preferred_element_type=preferred_element_type,
+      tiling=tiling,
+      use_gmm_v2_heuristic_tiling=use_gmm_v2_heuristic_tiling,
+      transpose_out=transpose_out,
       tile_info=tile_info,
   )
 
