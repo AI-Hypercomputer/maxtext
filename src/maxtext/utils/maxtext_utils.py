@@ -1986,6 +1986,49 @@ def calculate_prefill_tflops_per_device(num_model_parameters, prefill_length, co
   return total_tflops, learnable_weight_tflops, attention_tflops
 
 
+def apply_gradient_clipping_with_norm(raw_grads, state, clipping_threshold):
+  """Applies global-norm gradient clipping and returns cached pre/post-clip norms.
+
+  Computes the global L2 norm once so train_step metrics and skip_step_on_spikes
+  can reuse it without rescanning the gradient pytree.
+
+  Args:
+    raw_grads: A pytree of unclipped gradients.
+    state: Unused optimizer state placeholder kept for signature parity.
+    clipping_threshold: Maximum allowed global L2 norm.
+
+  Returns:
+    Tuple of (clipped_grads, raw_grad_norm, clipped_grad_norm). When
+    OVERWRITE_WITH_GRADIENT (FP8 delayed scaling stats) is present, returns
+    (clipped_grads, None, None) so callers preserve legacy norm calculation.
+  """
+  del state
+  has_owg = OVERWRITE_WITH_GRADIENT in raw_grads
+  if has_owg:
+    fp8_stats = raw_grads.pop(OVERWRITE_WITH_GRADIENT)
+  raw_norm = max_utils.l2norm_pytree(raw_grads)
+  # Match optax.clip_by_global_norm (`norm < max_norm`): when raw_norm is NaN,
+  # trigger is True so scale becomes NaN and propagates across all leaves.
+  trigger = ~(raw_norm < clipping_threshold)
+  scale = jnp.where(trigger, clipping_threshold / jnp.where(trigger, raw_norm, 1.0), 1.0)
+  # Single multiply `g * (thr / norm)` matches optax bit-for-bit in fp32 and may
+  # differ by up to 1 ULP in bf16 compared to optax's `g / norm * thr`.
+  grads = jax.tree_util.tree_map(lambda g: (g * scale.astype(g.dtype)), raw_grads)
+  # Analytical post-clip norm (may differ at 1-ULP rounding in bf16 from
+  # recomputing l2norm_pytree over the clipped bf16 gradients).
+  clipped_norm = jnp.where(
+      jnp.isfinite(raw_norm),
+      jnp.minimum(raw_norm, jnp.asarray(clipping_threshold, dtype=raw_norm.dtype)),
+      jnp.asarray(jnp.nan, dtype=raw_norm.dtype),
+  )
+  if has_owg:
+    grads[OVERWRITE_WITH_GRADIENT] = fp8_stats  # pytype: disable=unsupported-operands
+    raw_grads[OVERWRITE_WITH_GRADIENT] = fp8_stats  # pytype: disable=unsupported-operands
+    # Match legacy `l2norm_pytree(raw_grads)` / `l2norm_pytree(grads)` when fp8 stats are present.
+    return grads, None, None
+  return grads, raw_norm, clipped_norm
+
+
 def apply_gradient_clipping(raw_grads, state, clipping_threshold):
   """Applies gradient clipping to raw gradients, with special handing for FLAX fp8 stats.
 

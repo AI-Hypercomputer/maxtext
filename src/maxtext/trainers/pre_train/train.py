@@ -887,7 +887,9 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
         raw_grads, config.gradient_clipping_threshold, shardings=params_shardings
     )
   elif config.gradient_clipping_threshold > 0:
-    grads = maxtext_utils.apply_gradient_clipping(raw_grads, None, config.gradient_clipping_threshold)
+    grads, pre_raw_grad_norm, pre_grad_norm = maxtext_utils.apply_gradient_clipping_with_norm(
+        raw_grads, None, config.gradient_clipping_threshold
+    )
   else:
     grads = raw_grads
   if bool(getattr(config, "optimizer_memory_host_offload", False)) and not selective_offload:
@@ -925,7 +927,7 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
     # The skip-step optimizer is a GradientTransformationExtraArgs that reads
     # loss/grad_norm to decide whether to zero the update on a spike. nnx
     # Optimizer.update forwards these kwargs to tx.update.
-    grad_norm = max_utils.l2norm_pytree(grads)
+    grad_norm = grad_norm_cached if grad_norm_cached is not None else max_utils.l2norm_pytree(grads)
     state.apply_gradients(grads, loss=loss, grad_norm=grad_norm, stochastic_rounding_seed=sr_seed)
   else:
     state.apply_gradients(grads, stochastic_rounding_seed=sr_seed)
@@ -1053,11 +1055,13 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
     return max_utils.l2norm_pytree(params_tree)
 
   if not config.optimizer_memory_host_offload:
-    scalar_metrics["learning/grad_norm"] = pre_grad_norm if selective_offload else max_utils.l2norm_pytree(grads)
-    scalar_metrics["learning/raw_grad_norm"] = (
-        pre_raw_grad_norm if selective_offload else max_utils.l2norm_pytree(raw_grads)
+    scalar_metrics["learning/grad_norm"] = (
+        pre_grad_norm if pre_grad_norm is not None else max_utils.l2norm_pytree(grads)
     )
-    if compute_param_norm:
+    scalar_metrics["learning/raw_grad_norm"] = (
+        pre_raw_grad_norm if pre_raw_grad_norm is not None else max_utils.l2norm_pytree(raw_grads)
+    )
+    if compute_param_norm and not config.skip_param_norm_logging:
       model_params = nnx.state(new_state.model, nnx.Param)
       scalar_metrics["learning/param_norm"] = _param_norm(model_params)
 
@@ -1073,9 +1077,11 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
     )
     if "learning/raw_grad_norm" not in scalar_metrics:  # optimizer_memory_host_offload skips the norms above
       scalar_metrics["learning/raw_grad_norm"] = (
-          pre_raw_grad_norm if selective_offload else max_utils.l2norm_pytree(raw_grads)
+          pre_raw_grad_norm if pre_raw_grad_norm is not None else max_utils.l2norm_pytree(raw_grads)
       )
-      scalar_metrics["learning/grad_norm"] = pre_grad_norm if selective_offload else max_utils.l2norm_pytree(grads)
+      scalar_metrics["learning/grad_norm"] = (
+          pre_grad_norm if pre_grad_norm is not None else max_utils.l2norm_pytree(grads)
+      )
     if "learning/param_norm" not in scalar_metrics:
       scalar_metrics["learning/param_norm"] = _param_norm(nnx.state(new_state.model, nnx.Param))
 
