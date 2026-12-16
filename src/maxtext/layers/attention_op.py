@@ -2736,7 +2736,17 @@ class AttentionOp(nnx.Module):
           AttentionType.BLOCK_DIFFUSION,
           AttentionType.COMPRESSED,
       ):
-        mask = LoadBalancedCausalMask(shape=mask_shape, cp_size=cp_size)
+        if self.config.use_tokamax_splash and self.attention_type not in (
+            AttentionType.LOCAL_SLIDING,
+            AttentionType.CHUNK,
+        ):
+          # Use Tokamax's CausalMask with load-balanced q_sequence so process_mask
+          # takes the O(blocks) vectorized classifier instead of evaluating every
+          # block pair in Python (critical at 256K+ sequence lengths).
+          mask = tokamax_splash_mask.CausalMask(shape=mask_shape)
+          mask.q_sequence = _load_balanced_q_sequence(mask_shape, cp_size)
+        else:
+          mask = LoadBalancedCausalMask(shape=mask_shape, cp_size=cp_size)
 
       # Apply local masking if local sliding attention is enabled.
       if self.attention_type == AttentionType.LOCAL_SLIDING:
@@ -4349,7 +4359,7 @@ class AttentionOp(nnx.Module):
 
 def _load_balanced_q_sequence(shape: tuple[int, int], cp_size: int):
   """Reorders query positions the same way as load-balanced input tokens."""
-  arr = np.arange(shape[0])
+  arr = np.arange(shape[0], dtype=np.int32)
   return max_utils.reorder_mask_load_balancing(arr, cp_size, 0)
 
 
