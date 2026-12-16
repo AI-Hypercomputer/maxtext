@@ -47,6 +47,8 @@ sync is fragment 1. Any P consecutive outer steps therefore sync every fragment 
 Coordinated checkpoints (`snapshot`):
 * A learner applies each receive result's updates in the slices `LearnerCheckpointSchedule.saves` gives, saving each
   snapshot step S with its state as of S. A restored learner starts from `restored_learner_state`.
+* `QuorumDecision.membership_epochs` lets the syncer report every peer recovery to the snapshot manager before it
+  records the recovered learner's messages.
 """
 
 from __future__ import annotations
@@ -320,6 +322,12 @@ class QuorumDecision(Generic[ToSyncerT]):
     merged_tokens: Telemetry: tokens the participants processed on `fragment_id` since they last received it.
     syncer_ts: The syncer's timestamp after this step; stamp every syncer -> learner envelope of the step with it.
     grace_wait_seconds: How long the syncer waited between reaching the minimum quorum and this decision.
+    membership_epochs: Every learner's `SyncerPolicyBase.membership_epochs` entry, read after the quorum's mailboxes
+      were inspected: each merged envelope was sent in its learner's epoch or an earlier one. Before `record_quorum`,
+      report each participant to the snapshot manager as failed if its epoch is not the one it was last reported under
+      (unless it is reported failed already), then as rejoined if it is reported failed, remembering its epoch. So a
+      peer recovery that no poll saw is still reported; at worst a participant that failed after sending is reported
+      failed before its message is recorded.
   """
 
   syncer_step: int
@@ -329,6 +337,7 @@ class QuorumDecision(Generic[ToSyncerT]):
   merged_tokens: float
   syncer_ts: CompositeTimestamp
   grace_wait_seconds: float
+  membership_epochs: tuple[int, ...]
 
   def envelope_for(self, learner_id: int, payload: PayloadT | None = None) -> Envelope[PayloadT]:
     """The envelope carrying this step's outer fragment to learner `learner_id`."""
@@ -557,8 +566,9 @@ class SyncerPolicyBase(abc.ABC, Generic[ToSyncerT, ToLearnerT]):
     self._num_fragments = num_fragments
     self._budget = budget
     self._channel = channel
-    self._lock = threading.Lock()  # Guards `_offline` against learner threads.
+    self._lock = threading.Lock()  # Guards `_offline` and `_epochs` against learner threads.
     self._offline: set[int] = set()
+    self._epochs = [0] * num_learners
     self._init_window_started: float | None = None  # When the startup quorum was first reached.
 
   def is_complete(self, syncer_ts: CompositeTimestamp) -> bool:
@@ -566,13 +576,24 @@ class SyncerPolicyBase(abc.ABC, Generic[ToSyncerT, ToLearnerT]):
 
   @property
   def offline_learners(self) -> frozenset[int]:
+    return self._membership()[0]
+
+  @property
+  def membership_epochs(self) -> tuple[int, ...]:
+    """Per learner, how many times it went offline (`mark_learner_offline`): a new epoch is a new incarnation."""
+    return self._membership()[1]
+
+  def _membership(self) -> tuple[frozenset[int], tuple[int, ...]]:
+    """The offline learners and the membership epochs, read together."""
     with self._lock:
-      return frozenset(self._offline)
+      return frozenset(self._offline), tuple(self._epochs)
 
   def mark_learner_offline(self, learner_id: int) -> None:
     """Excludes learner `learner_id` from quorums and wakes the syncer, whose quorum may now be complete."""
     _check_learner_id(learner_id, self._num_learners)
     with self._lock:
+      if learner_id not in self._offline:
+        self._epochs[learner_id] += 1
       self._offline.add(learner_id)
     self._channel.notify_syncer()
 
@@ -721,6 +742,7 @@ class SyncerPolicyBase(abc.ABC, Generic[ToSyncerT, ToLearnerT]):
       chosen: Mapping[int, Envelope[ToSyncerT]],
       weighting_mode: WeightingMode,
       grace_wait_seconds: float,
+      membership_epochs: tuple[int, ...],
   ) -> QuorumDecision[ToSyncerT]:
     """Builds the decision merging `chosen` (learner_id -> envelope) and advances the mailbox watermarks."""
     syncer_step = completed_steps(syncer_ts.vector_ts.syncer_step)
@@ -774,6 +796,7 @@ class SyncerPolicyBase(abc.ABC, Generic[ToSyncerT, ToLearnerT]):
         merged_tokens=merged_tokens,
         syncer_ts=CompositeTimestamp(VectorTimestamp(tuple(vector)), fragment_id=fragment_id, total_tokens=tuple(totals)),
         grace_wait_seconds=grace_wait_seconds,
+        membership_epochs=membership_epochs,
     )
 
 

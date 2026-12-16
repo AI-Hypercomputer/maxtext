@@ -127,7 +127,8 @@ class StreamingSyncerPolicy(SyncerPolicyBase[ToSyncerT, ToLearnerT]):
       if learner_id in offline or not pending:
         return QuorumWait(deadline=None)
       chosen[learner_id] = pending[0]
-    return self._decide(syncer_ts, chosen, WeightingMode.UNIFORM, grace_wait_seconds=0.0)
+    # Read after the mailboxes, as `MinimumReadySyncerPolicy` does.
+    return self._decide(syncer_ts, chosen, WeightingMode.UNIFORM, 0.0, self.membership_epochs)
 
 
 class StreamingLearnerPolicy(LearnerPolicyBase[ToSyncerT, ToLearnerT]):

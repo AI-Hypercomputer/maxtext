@@ -26,6 +26,7 @@ from absl.testing import parameterized
 from maxtext.trainers.diloco.decoupled import policy as policy_lib
 from maxtext.trainers.diloco.decoupled.mailbox import Envelope, SingleThreadChannel
 from maxtext.trainers.diloco.decoupled.minimum_ready_policy import MinimumReadyConfig, MinimumReadyLearnerPolicy
+from maxtext.trainers.diloco.decoupled.minimum_ready_policy import MinimumReadySyncerPolicy
 from maxtext.trainers.diloco.decoupled.policy import CompletionMode, ContinuationBudget, LearnerState
 from maxtext.trainers.diloco.decoupled.policy import WeightingMode
 from maxtext.trainers.diloco.decoupled.snapshot import CausalSnapshotManager, replay_schedule
@@ -240,6 +241,88 @@ class EndOfTrainingCheckpointTest(absltest.TestCase):
           replay_schedule(snap.s_ckpt, i, snap.inflight_log[i], ack, checkpoint.save.last_sent_order_key)
           state, overwrite = policy_lib.restored_learner_state(checkpoint.save.state, i, snap.syncer_ts)
           self.assertEqual((state.timestamp.vector_ts.syncer_step, overwrite), (snap.s_ckpt, snap.s_ckpt > 18))
+
+
+_K, _P = 2, 3
+
+
+class MembershipEpochTest(parameterized.TestCase):
+  """The decision's membership epochs let the syncer report a peer recovery that no poll saw to the snapshot manager."""
+
+  def test_epochs_count_offline_transitions(self):
+    policy = MinimumReadySyncerPolicy(_quorum_config(num_learners=_K, num_fragments=_P), SingleThreadChannel(_K))
+    policy.mark_learner_offline(1)
+    policy.mark_learner_offline(1)
+    policy.mark_learner_online(1)
+    self.assertEqual(policy.membership_epochs, (0, 1))
+    policy.mark_learner_offline(1)
+    self.assertEqual(policy.membership_epochs, (0, 2))
+
+  @parameterized.named_parameters(("between_polls", False), ("while_the_poll_reads_mailboxes", True))
+  def test_recovery_no_poll_saw_is_reported_before_the_quorum(self, during_poll):
+    channel = SingleThreadChannel(_K)
+    cfg = _quorum_config(num_learners=_K, min_ready_learners=1, num_fragments=_P)
+    policy = MinimumReadySyncerPolicy(cfg, channel)
+    learners = [harness.Learner(MinimumReadyLearnerPolicy(i, cfg, channel), channel, _P) for i in range(_K)]
+    managers = {"epochs": CausalSnapshotManager(_K, 2), "polls_only": CausalSnapshotManager(_K, 2)}
+    reported, failed = [0] * _K, set()  # What the "epochs" manager was told: the epoch of each learner, its failures.
+    ts = policy_lib.initial_syncer_timestamp(_K)
+
+    def decide():
+      nonlocal ts
+      decision = policy.try_form_quorum(ts, 0.0)
+      policy.release_consumed(decision)
+      for i in decision.participating_envelopes:  # The contract of `QuorumDecision.membership_epochs`.
+        if decision.membership_epochs[i] != reported[i] and i not in failed:
+          managers["epochs"].mark_learner_failed(i)
+          failed.add(i)
+        if i in failed:
+          managers["epochs"].mark_learner_rejoined(i)
+          failed.remove(i)
+          reported[i] = decision.membership_epochs[i]
+      completed = []
+      for manager in managers.values():
+        arrivals = decision.participating_envelopes
+        completed += manager.record_quorum(decision.syncer_step, decision.fragment_id, arrivals, {})
+        if manager.is_checkpointable_step(decision.syncer_step):
+          manager.start_snapshot(decision.syncer_ts, None, None)
+      ts = decision.syncer_ts
+      for learner in learners:
+        channel.to_learner[learner.id].put(decision.envelope_for(learner.id))
+        learner.absorb(learner.policy.recv_syncer_updates(learner.ts, learner.seen))
+      return decision, completed
+
+    def recover_learner_1():  # It fails and copies learner 0's state, which applied outer step 2.
+      policy.mark_learner_offline(1)
+      channel.reset_participant(1)
+      learners[1].ts, learners[1].seen = policy_lib.rejoin_from_peer(learners[0].ts, 1, ts)
+      policy.mark_learner_online(1)
+      learners[1].run_step()  # Stamped 2 from the donor's state, though learner 1 never checkpointed step 2.
+
+    for learner in learners:
+      learner.run_step()
+    decide()  # Outer step 0 merges both learners' step 0.
+    for _ in range(2):
+      learners[0].run_step()
+      decide()  # Outer steps 1 and 2 merge learner 0 alone; the snapshot at 2 waits for both acks.
+    learners[0].run_step()  # Learner 0's ack.
+    if during_poll:  # The recovery lands after the poll read the membership, before it reads learner 1's mailbox.
+      mailbox = channel.to_syncer[1]
+      peek_latest = mailbox.peek_latest
+
+      def peek_after_recovery():
+        mailbox.peek_latest = peek_latest
+        recover_learner_1()
+        return peek_latest()
+
+      mailbox.peek_latest = peek_after_recovery
+    else:
+      recover_learner_1()
+    decision, (snap, snap_polls_only) = decide()
+    self.assertEqual(decision.membership_epochs, (0, 1))
+    self.assertEqual((snap.failed_learners, dict(snap.ack_order_keys)), ({1}, {0: 3}))
+    # Without the epochs, the donor-state message passes for learner 1's ack: a cut it never checkpointed.
+    self.assertEqual((snap_polls_only.failed_learners, dict(snap_polls_only.ack_order_keys)), (frozenset(), {0: 3, 1: 1}))
 
 
 if __name__ == "__main__":
