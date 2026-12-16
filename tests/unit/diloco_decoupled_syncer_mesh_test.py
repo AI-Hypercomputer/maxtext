@@ -16,6 +16,7 @@
 
 import dataclasses
 import re
+import types
 from unittest import mock
 
 from absl.testing import absltest
@@ -233,8 +234,20 @@ class SyncerPlacementTest(parameterized.TestCase):
       with self.assertRaisesRegex(ValueError, r"has no slice_index.*pass slice_devices to build_syncer_placement"):
         syncer_mesh.tpu_devices_by_slice()
 
-  def test_cpu_slices_need_an_explicit_mapping(self):
-    with self.assertRaisesRegex(ValueError, r"Dedicated CPU syncer slices need an explicit slice_devices mapping"):
+  def test_cpu_slices_are_the_default_backends_cpu_devices_with_a_slice_index(self):
+    # All of the default backend's devices, as `colocated_python` finds CPU devices: by device kind, which on Cloud
+    # Pathways is "cpu" for CPU devices whose platform names the accelerator.
+    devices = [
+        types.SimpleNamespace(device_kind="TPU v5p", slice_index=0),
+        types.SimpleNamespace(device_kind="cpu"),
+        types.SimpleNamespace(device_kind="cpu", slice_index=5),
+        types.SimpleNamespace(device_kind="cpu", slice_index=5),
+    ]
+    tpu = types.SimpleNamespace(client=types.SimpleNamespace(_get_all_devices=lambda: devices))
+    with mock.patch.object(jax, "devices", return_value=[tpu]):
+      self.assertEqual(syncer_mesh.cpu_devices_by_slice(), {5: devices[2:]})
+    # The CPU backend's devices have no slice index.
+    with self.assertRaisesRegex(ValueError, r"no CPU devices with a slice index.*pass slice_devices"):
       syncer_mesh.build_syncer_placement(self.learners, "cpu", [2])
 
 

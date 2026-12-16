@@ -129,6 +129,17 @@ class SyncerConfigTest(parameterized.TestCase):
           {"diloco_syncer_device_type": "tpu", "diloco_syncer_slice_indices": [2, 3], "num_slices": 3},
           r"4 devices do not split into num_slices=3 equal slices; set diloco_syncer_mesh_shape",
       ),
+      (
+          "elastic",
+          {
+              "diloco_syncer_device_type": "cpu",
+              "diloco_syncer_slice_indices": [4, 5],
+              "elastic_enabled": True,
+              "elastic_backup_kind": "checkpoint",
+              "enable_single_controller": True,
+          },
+          r"'cpu' does not support elastic_enabled=True yet: the learners' elastic mesh would include",
+      ),
       ("unknown_type", {"diloco_syncer_device_type": "gpu"}, r"colocated_cpu"),
       (
           "negative_slice",
