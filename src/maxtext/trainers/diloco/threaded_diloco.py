@@ -73,7 +73,8 @@ alone: it stops offering its state to peers, goes offline (quorums stop waiting 
 while the other learners and the syncer keep going. It waits for all of its slices (`LearnerElasticManager`), copies
 the train state of the most up-to-date healthy peer (`peer_recovery.PeerRecoveryCoordinator`) onto its unchanged mesh,
 and rejoins with that peer's step count and a timestamp above everything the syncer merged from it. It keeps its
-compiled steps and its own controller-side data iterator, so it neither repeats nor skips data. A learner whose mailbox can no longer bring it up
+compiled steps and its own controller-side data iterator, so it neither repeats nor skips data. A learner whose mailbox
+can no longer bring it up
 to date (`needs_peer_recovery`) recovers from a peer the same way, without waiting for slices. Every healthy learner
 serves recoveries at its step boundaries. Not recovered: a failure during setup, and a colocated syncer's loss, i.e.
 of the CPUs of learner 0 (or, with `threaded_diloco_replicate_outer_step`, of any learner), which takes the outer state
@@ -108,6 +109,7 @@ from maxtext.common import metric_logger
 from maxtext.common import profiler
 from maxtext.common.goodput import GoodputEvent, RECORD_JOB_END_TIME, maybe_record_goodput, record_goodput
 from maxtext.configs.types import ProfilerType
+from maxtext.trainers.diloco.decoupled import coordinated_checkpointing
 from maxtext.trainers.diloco.decoupled import outer_step
 from maxtext.trainers.diloco.decoupled import policy as policy_lib
 from maxtext.trainers.diloco.decoupled import syncer_mesh
@@ -120,7 +122,7 @@ from maxtext.trainers.diloco.decoupled.minimum_ready_policy import MinimumReadyS
 from maxtext.trainers.diloco.decoupled.peer_recovery import PeerRecoveryCoordinator
 from maxtext.trainers.diloco.decoupled.streaming_policy import StreamingConfig, StreamingLearnerPolicy
 from maxtext.trainers.diloco.decoupled.streaming_policy import StreamingSyncerPolicy
-from maxtext.trainers.diloco.decoupled.timestamps import CompositeTimestamp, INITIAL_STEP
+from maxtext.trainers.diloco.decoupled.timestamps import CompositeTimestamp, INITIAL_STEP, UNINITIALIZED_STEP
 from maxtext.trainers.diloco.utils import fragment_transfer
 from maxtext.trainers.diloco.utils.fragmenter import FragmentedTreeManipulator, get_streaming_schedule
 from maxtext.utils import diloco_sharding
@@ -200,6 +202,9 @@ def make_learner_config(config, learner_idx: int):
       logical_axis_rules_for_eval=diloco_sharding.remove_mesh_axis_from_rules(config.logical_axis_rules_for_eval),
       enable_diloco=False,
       enable_streaming_diloco=False,
+      # The run's coordinated checkpoints save every learner (`coordinated_checkpointing.LearnerCheckpointer`), not
+      # setup_train_loop's checkpointer, which would race the other learners' in one directory.
+      enable_checkpointing=False,
       num_data_replicas_per_process=num_learners,
       data_replica_index=learner_idx,
       run_name=f"{config.run_name}_learner_{learner_idx}",
@@ -841,6 +846,10 @@ class Learner:
     self.coordinator = coordinator  # None under a lockstep policy, whose learners cannot rejoin.
     self.elastic = learner_elastic_manager(config, learner_idx, link.mesh)  # None: a slice-down stops the run.
     self._state_shardings = None  # Of its train state, once set up; a peer's state is copied onto them.
+    # With checkpointing, its coordinated checkpointer while it runs, and the newest snapshot step it saved (in any
+    # incarnation: a learner that recovers from a peer behind it crosses some of its saved steps again).
+    self.checkpointer: coordinated_checkpointing.LearnerCheckpointer | None = None
+    self.saved_through = UNINITIALIZED_STEP
 
   @property
   def is_primary(self) -> bool:
@@ -905,11 +914,21 @@ class Learner:
   def run(self) -> None:
     """Initializes the learner, then trains until the syncer completes its budget, recovering where it may.
 
-    Any failure it does not recover from aborts the channel.
+    Any failure it does not recover from aborts the channel. With checkpointing, its coordinated checkpointer finishes
+    its pending saves before it returns: the syncer saves its last snapshots once every learner's saves are finalized.
     """
     try:
-      with self.device_scope():  # Entered again whenever the mesh changes.
-        self._run()
+      try:
+        if self.run_config.enable_checkpointing:
+          config = self.run_config
+          self.checkpointer = coordinated_checkpointing.LearnerCheckpointer(
+              config.checkpoint_dir, self.learner_idx, self.config
+          )
+        with self.device_scope():  # Entered again whenever the mesh changes.
+          self._run()
+      finally:
+        if self.checkpointer is not None:
+          self.checkpointer.close()
     except BaseException as e:
       _abort(self.channel, e)
       raise
@@ -936,9 +955,13 @@ class Learner:
     config = self.config
     prof = profiler.Profiler(config)  # Validates the profiler options before the expensive setup.
     with self.on_mesh():
-      with self.init_lock:  # setup_train_loop is not safe to run concurrently.
+      # setup_train_loop is not safe to run concurrently; its Orbax loads (a warm start, LoRA adapters) take the
+      # process-wide Orbax lock, as the other threads' coordinated checkpoints do.
+      with self.init_lock, coordinated_checkpointing.orbax_process_lock():
         setup = train_utils.setup_train_loop(config, self.recorder, mesh=self.mesh)
-      _, _, state_mesh_shardings, _, _, lr_schedule, _, data_loader, rampup_manager, eval_iterator, state = setup
+      _, _, state_mesh_shardings, _, _, lr_schedule, data_iterator, data_loader, rampup_manager, eval_iterator, state = (
+          setup
+      )
       params_shardings, state_mesh_shardings = sharding.maybe_update_params_sharding_with_opt(
           config, state_mesh_shardings
       )
@@ -975,6 +998,7 @@ class Learner:
         p_eval_step,
         transfer,
         snapshots,
+        data_iterator,
         data_loader,
         rampup_manager,
         eval_iterator,
@@ -983,6 +1007,7 @@ class Learner:
         start_ts,
         start_step=0,
         start_seen=INITIAL_STEP,
+        start_last_sent=UNINITIALIZED_STEP,
     )
 
   def _snapshot_store(self, transfer: fragment_transfer.FragmentTransfer, params) -> HostSnapshotStore | None:
@@ -1031,6 +1056,7 @@ class Learner:
         loop.p_eval_step,
         loop.transfer,
         snapshots,
+        loop.data_iterator,
         loop.data_loader,
         loop.rampup_manager,
         loop.eval_iterator,
@@ -1039,6 +1065,7 @@ class Learner:
         result.timestamp,
         start_step=result.snapshot.step,
         start_seen=result.syncer_seen_learner_step,
+        start_last_sent=UNINITIALIZED_STEP,  # A new incarnation, whose order keys restart.
     )
 
   def _handshake(
@@ -1167,7 +1194,11 @@ class _TrainLoop:
   """One learner's training loop, with a prefetch thread for syncer updates and a metrics-logging thread.
 
   A learner runs one from its start, and a new one after each recovery (`Learner._recover`), from `start_step` steps,
-  timestamp `start_ts` and `start_seen` (`LearnerRecvResult.syncer_seen_learner_step`).
+  timestamp `start_ts`, `start_seen` (`LearnerRecvResult.syncer_seen_learner_step`) and `start_last_sent`, the order
+  key of the last envelope it sent (`UNINITIALIZED_STEP` if none).
+
+  With checkpointing, it saves the coordinated checkpoint of every snapshot step it crosses, as of that step
+  (`policy.LearnerCheckpointSchedule`), with the position of its data iterator.
   """
 
   def __init__(
@@ -1178,6 +1209,7 @@ class _TrainLoop:
       p_eval_step,
       transfer: fragment_transfer.FragmentTransfer,
       snapshots: HostSnapshotStore | None,
+      data_iterator: coordinated_checkpointing.DataIterator,
       data_loader,
       rampup_manager,
       eval_iterator,
@@ -1187,6 +1219,7 @@ class _TrainLoop:
       *,
       start_step: int,
       start_seen: int,
+      start_last_sent: int,
   ):
     self.learner = learner
     self.config = learner.config
@@ -1195,12 +1228,16 @@ class _TrainLoop:
     self.p_eval_step = p_eval_step
     self.transfer = transfer
     self.snapshots = snapshots  # None: push mode, the learner sends the fragment its send is merged for.
+    self.data_iterator = data_iterator  # What `data_loader` reads; its position is checkpointed.
     self.data_loader = data_loader
     self.rampup_manager = rampup_manager
     self.eval_iterator = eval_iterator
     self.logger = logger
     self.prof = prof
     self.start_ts, self.start_step, self.start_seen = start_ts, start_step, start_seen
+    self.schedule = None  # Without checkpointing.
+    if learner.checkpointer is not None:
+      self.schedule = policy_lib.LearnerCheckpointSchedule(learner.run_config.checkpoint_period, start_last_sent)
     # Holds up to tau syncer updates, already on the learner's devices, until they are applied.
     capacity = max(1, learner.policy_config.overlap_steps)
     self.prefetcher = _UpdatePrefetcher(
@@ -1350,6 +1387,8 @@ class _TrainLoop:
       payload = self.snapshots.stage(self.ts.vector_ts.learner_step(learner.learner_idx), self._params())
     learner.channel.to_syncer[learner.learner_idx].put(policy_lib.learner_envelope(learner.learner_idx, self.ts, payload))
     self.num_sent += 1
+    if self.schedule is not None:  # Reads the envelope's order key only.
+      self.schedule.record_send(policy_lib.learner_envelope(learner.learner_idx, self.ts))
 
   def _receive(self, prefetch_future: concurrent.futures.Future) -> policy_lib.LearnerRecvResult:
     """Applies the syncer updates the learner policy hands out, in order, until the next step may run or training ends.
@@ -1373,8 +1412,7 @@ class _TrainLoop:
         if learner.coordinator is None:
           raise RuntimeError(f"Learner {learner.learner_idx} needs peer recovery, which a lockstep policy cannot do.")
         raise _PeerRecoveryNeeded(f"Learner {learner.learner_idx} needs peer recovery.")
-      for envelope in result.updates_to_apply:
-        self._apply(envelope, prefetch_future)
+      self._apply_all(result, prefetch_future)
       self.ts, self.seen = result.updated_ts, result.syncer_seen_learner_step
       if result.training_complete:
         return result
@@ -1387,6 +1425,30 @@ class _TrainLoop:
         raise TimeoutError(f"Learner {learner.learner_idx} got no syncer update within {timeout} s.")
       wait = _SERVE_SECONDS if timeout is None else max(0.0, min(_SERVE_SECONDS, idle_since + timeout - clock()))
       result = learner.policy.wait_for_overlap_bound(self.ts, self.seen, timeout=wait)
+
+  def _apply_all(self, result: policy_lib.LearnerRecvResult, prefetch_future: concurrent.futures.Future) -> None:
+    """Applies a receive result's updates in order, saving the coordinated checkpoints it crosses in between."""
+    applied = 0
+    for save in () if self.schedule is None else self.schedule.saves(result):
+      for envelope in result.updates_to_apply[applied : save.num_applied]:
+        self._apply(envelope, prefetch_future)
+      applied = save.num_applied
+      self._save(save)
+    for envelope in result.updates_to_apply[applied:]:
+      self._apply(envelope, prefetch_future)
+
+  def _save(self, save: policy_lib.CheckpointSave) -> None:
+    """Saves the learner's coordinated checkpoint for snapshot step `save.syncer_step`, as of that step."""
+    learner = self.learner
+    # Saved in an earlier incarnation: the snapshot keeps that checkpoint, or omits the learner, whose recovered state
+    # never passed through the step.
+    if save.syncer_step <= learner.saved_through:
+      return
+    meta = coordinated_checkpointing.LearnerCheckpointMeta(
+        save.state.timestamp, save.state.syncer_seen_learner_step, save.last_sent_order_key, self.steps_run
+    )
+    learner.checkpointer.save(save.syncer_step, self.state, self.data_iterator, meta)
+    learner.saved_through = save.syncer_step
 
   def _apply(self, envelope: Envelope, prefetch_future: concurrent.futures.Future) -> None:
     """Applies a syncer update to its fragment, normally from the copy the prefetch thread moved onto the devices."""

@@ -211,8 +211,18 @@ class ScheduleAndConfigTest(parameterized.TestCase):
   @parameterized.named_parameters(
       ("needs_streaming", {"enable_streaming_diloco": False}, "enable_streaming_diloco"),
       ("needs_two_replicas", {"ici_diloco_parallelism": 1}, "at least 2"),
-      # The id must not contain "checkpoint": the stack's CPU suite runs with -k "not checkpoint".
-      ("saving_state", {"enable_checkpointing": True}, "checkpointing"),
+      # The ids must not contain "checkpoint": the stack's CPU suite runs with -k "not checkpoint".
+      (
+          "emergency_saves",
+          {
+              "enable_checkpointing": True,
+              "enable_emergency_checkpoint": True,
+              "local_checkpoint_directory": "/local",
+              "local_checkpoint_period": 1,
+          },
+          "not emergency or multi-tier",
+      ),
+      ("saving_period", {"enable_checkpointing": True, "checkpoint_period": 0}, "checkpoint_period >= 1"),
       ("dataset", {"dataset_type": "c4_mlperf"}, "dataset_type"),
       (
           "colocated_input",
@@ -726,6 +736,7 @@ class TrainLoopTest(parameterized.TestCase):
         rampup_manager=None,
         state=types.SimpleNamespace(model=None),
         snapshots=None,
+        schedule=None,
         prefetcher=threaded_diloco._UpdatePrefetcher(
             channel, 0, lambda x: x, max(1, cfg.overlap_steps), start_key=INITIAL_STEP, may_recover=lambda e: False
         ),

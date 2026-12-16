@@ -380,8 +380,20 @@ class Checkpointing(BaseModel):
           " enable_continuous_checkpointing is True)."
       ),
   )
-  checkpoint_period: int = Field(10_000, description="The frequency (in steps) at which to save checkpoints.")
-  max_num_checkpoints_to_keep: int | None = Field(None, description="Maximum number of checkpoints to keep.")
+  checkpoint_period: int = Field(
+      10_000,
+      description=(
+          "The frequency (in steps) at which to save checkpoints. With enable_threaded_diloco, in outer steps: the"
+          " coordinated checkpoint (Decoupled DiLoCo snapshot) period."
+      ),
+  )
+  max_num_checkpoints_to_keep: int | None = Field(
+      None,
+      description=(
+          "Maximum number of checkpoints to keep. With enable_threaded_diloco, the newest consistent coordinated"
+          " checkpoints to keep in every participant's directory."
+      ),
+  )
   enable_single_replica_ckpt_restoring: bool = Field(
       False, description="One replica reads and broadcasts the checkpoint."
   )
@@ -11952,9 +11964,15 @@ class MaxTextConfig(
             f"enable_threaded_diloco=True requires at least 2 DiLoCo replicas, got {self.num_diloco_replicas}."
         )
       if self.enable_checkpointing:
-        raise ValueError(
-            "enable_threaded_diloco=True does not support checkpointing yet; set enable_checkpointing=False."
-        )
+        # Coordinated checkpoints (trainers/diloco/decoupled/coordinated_checkpointing.py), taken every
+        # checkpoint_period outer steps with the Orbax v1 Checkpointer.
+        if self.checkpoint_period < 1:
+          raise ValueError(f"enable_threaded_diloco=True needs checkpoint_period >= 1, got {self.checkpoint_period}.")
+        if self.enable_emergency_checkpoint or self.enable_multi_tier_checkpointing:
+          raise ValueError(
+              "enable_threaded_diloco=True saves coordinated checkpoints, not emergency or multi-tier ones; set"
+              " enable_emergency_checkpoint=False and enable_multi_tier_checkpointing=False."
+          )
       if self.colocated_python_data_input:
         raise ValueError("enable_threaded_diloco=True does not support colocated_python_data_input.")
       if self.dataset_type not in (DatasetType.SYNTHETIC, DatasetType.GRAIN, DatasetType.TFDS, DatasetType.HF):
