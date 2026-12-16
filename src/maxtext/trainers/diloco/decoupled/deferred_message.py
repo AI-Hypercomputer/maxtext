@@ -29,6 +29,7 @@ dispatched before the next donating step, which then starts only once the copy h
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import dataclasses
 import enum
 import threading
@@ -41,6 +42,8 @@ from maxtext.trainers.diloco.utils.fragment_transfer import FragmentTransfer, Tr
 
 # A learner's parameter PyTree (e.g. an `nnx.State` of `nnx.Param`s) whose leaves carry NamedShardings.
 ParamsTree = Any
+# Scalar metrics of the step a message was sent after (e.g. {"learning/loss": ...}), as the train step returned them.
+StepMetrics = Mapping[str, jax.Array]
 
 
 class EndpointMode(enum.Enum):
@@ -61,7 +64,12 @@ class FragmentMessage(Protocol):
   buffers the caller owns and may donate; with `owned=False` they may be the message's own buffers when those already
   are on `target_mesh`, which saves a copy, and the caller must not donate the result. It raises
   `SnapshotReleasedError` once the message was released.
+
+  `metrics` are the sender's metrics of that step (None: none reported), still on its devices, so that sending never
+  waits for the step to finish; a reader waits for them off the critical path (e.g. the syncer's telemetry thread).
   """
+
+  metrics: StepMetrics | None
 
   def materialize(self, fragment_id: int, target_mesh: Mesh, owned: bool = True) -> TransferFragment:
     ...
@@ -135,8 +143,8 @@ class HostSnapshotStore:
     with self._lock:
       return len(self._snapshots)
 
-  def stage(self, local_step: int, params: ParamsTree) -> DeferredMessage:
-    """Copies `params` to the host devices and returns the handle to post for `local_step`.
+  def stage(self, local_step: int, params: ParamsTree, metrics: StepMetrics | None = None) -> DeferredMessage:
+    """Copies `params` to the host devices and returns the handle to post for `local_step`, carrying `metrics`.
 
     Call it after the train step that completed `local_step` and before the next train step, which donates (and
     overwrites in place) the buffers of `params`. The copy is dispatched asynchronously, so `stage` itself returns
@@ -169,7 +177,7 @@ class HostSnapshotStore:
       with self._lock:
         self._num_copying -= 1
       raise
-    message = DeferredMessage(local_step, self)
+    message = DeferredMessage(local_step, self, metrics)
     with self._lock:
       self._num_copying -= 1
       self._snapshots[message] = jax.tree.unflatten(treedef, host_leaves)
@@ -218,6 +226,7 @@ class DeferredMessage:
 
   local_step: int
   store: HostSnapshotStore = dataclasses.field(repr=False)
+  metrics: StepMetrics | None = dataclasses.field(default=None, repr=False)  # See `FragmentMessage`.
 
   def materialize(self, fragment_id: int, target_mesh: Mesh, owned: bool = True) -> TransferFragment:
     """Pulls only fragment `fragment_id` of the snapshot onto `target_mesh` (see `HostSnapshotStore.materialize`).
@@ -239,8 +248,9 @@ class MaterializedMessage:
   in both endpoint modes and after a restore re-injects logged fragments.
   """
 
-  def __init__(self, fragment_id: int, fragment: TransferFragment):
+  def __init__(self, fragment_id: int, fragment: TransferFragment, metrics: StepMetrics | None = None):
     self.fragment_id = fragment_id
+    self.metrics = metrics  # See `FragmentMessage`; None for a replayed update.
     self._fragment: TransferFragment | None = fragment
 
   def materialize(self, fragment_id: int, target_mesh: Mesh, owned: bool = True) -> TransferFragment:

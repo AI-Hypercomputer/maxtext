@@ -216,6 +216,18 @@ class DeferredMessageTest(parameterized.TestCase):
         self._assert_fragment(deferred.materialize(f, target_mesh), expected[f], target_mesh)
       self._assert_fragment(pushed.materialize(2, target_mesh), expected[2], target_mesh)
 
+  def test_messages_carry_their_step_metrics_on_device_past_a_release(self):
+    learner_ids, host_ids, _ = _DISJOINT
+    params, transfer, store = _learner(learner_ids, host_ids)
+    loss = jnp.float32(2.5)
+    staged = store.stage(1, params, {"learning/loss": loss})
+    pushed = MaterializedMessage(2, move_fragment(transfer.extract(params, 2), _mesh(host_ids)), {"learning/loss": loss})
+    for message in (staged, pushed):
+      message.release()  # The syncer's telemetry reads them after the mailbox released the message.
+      self.assertIs(message.metrics["learning/loss"], loss)
+    self.assertIsNone(store.stage(2, params).metrics)
+    self.assertIsNone(MaterializedMessage(2, {}).metrics)  # E.g. an update replayed from a checkpoint.
+
   def test_async_copy_is_ordered_before_donation_of_large_params(self):
     learner_ids, host_ids, target_ids = _DISJOINT
     # 16 MiB of scanned weights, so the asynchronous host copy is still running when the donation is dispatched.

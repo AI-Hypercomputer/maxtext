@@ -565,10 +565,10 @@ class DedicatedSyncerEndToEndTest(parameterized.TestCase):
       real_init(syncer, *args)
       syncers.append(syncer)
 
-    def send(loop):
+    def send(loop, step_metrics):
       if loop.learner.learner_idx == 1 and loop.num_sent == 3:
         raise error
-      real_send(loop)
+      real_send(loop, step_metrics)
 
     self.enter_context(mock.patch.object(threaded_diloco.OuterSyncer, "__init__", init))
     self.enter_context(mock.patch.object(threaded_diloco._TrainLoop, "_send", send))  # pylint: disable=protected-access

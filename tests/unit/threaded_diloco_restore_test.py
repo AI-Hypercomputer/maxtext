@@ -232,13 +232,13 @@ class _Run:
         self._cv.notify_all()
       return real_apply(loop, envelope, prefetch_future)
 
-    def send(loop):
+    def send(loop, step_metrics):
       idx = loop.learner.learner_idx
       if idx == self._late_sender and not any(event[0] == "send" for event in self.events[idx]):
         with self._cv:
           self._cv.wait_for(lambda: len(self.decisions) >= 4, timeout=_TIMEOUT_SECONDS)
       key = loop.ts.vector_ts.learner_step(idx)
-      real_send(loop)
+      real_send(loop, step_metrics)
       with self._cv:
         self.events[idx].append(("send", key))  # Once in the syncer's mailbox.
         if idx in self._rejoined:

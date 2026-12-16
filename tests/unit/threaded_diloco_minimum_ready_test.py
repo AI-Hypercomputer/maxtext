@@ -84,6 +84,26 @@ class _CountingMessage(MaterializedMessage):
     return super().materialize(fragment_id, target_mesh, owned)
 
 
+class _RecordingSummaryWriter:
+  """A TensorBoard writer that records its scalars: (name, value, step) in the order written."""
+
+  def __init__(self):
+    self.scalars = []
+    self.closed = False
+
+  def add_scalar(self, name, value, step):
+    self.scalars.append((name, value, step))
+
+  def close(self):
+    self.closed = True
+
+  def names(self):
+    return {name for name, _, _ in self.scalars}
+
+  def series(self, name):
+    return [(step, value) for n, value, step in self.scalars if n == name]
+
+
 def _watchdog(test, channel, seconds=60):
   """Aborts `channel` if the test is still running after `seconds`, so a broken run fails instead of hanging."""
   timer = threading.Timer(seconds, channel.abort, args=(TimeoutError("The test did not finish."),))
@@ -194,6 +214,98 @@ class QuorumSyncerTest(parameterized.TestCase):
     # One executable per target for every quorum size (3, 2 and 1): the weights are traced, the arity stays K.
     self.assertLen(jitted, targets)
     self.assertEqual([fn._cache_size() for fn in jitted], [1] * targets)  # pylint: disable=protected-access
+
+  def test_telemetry_of_a_forced_quorum_schedule_is_token_weighted_and_written_once_per_outer_step(self):
+    """K = 3, P = 2: quorums of 3, 2 and 1 learners whose sends carry known losses, against analytic telemetry."""
+    meshes = [Mesh(np.array(jax.devices()[i : i + 1]), ("fsdp",)) for i in range(3)]
+    schedule = [(0, 1, 2), (0, 2), (1,), (0, 1, 2), (2,), (0, 1)]
+    tokens_per_step = (100.0, 50.0, 25.0)
+    sends = collections.Counter(learner for quorum in schedule for learner in quorum)
+    output_dir = tempfile.mkdtemp()
+    self.addCleanup(shutil.rmtree, output_dir, ignore_errors=True)
+    config = _config(
+        **{**_MINIMUM_READY, "threaded_diloco_transport_timeout_seconds": 1e6},  # Per the fake clock the test advances.
+        ici_diloco_parallelism=3,
+        num_diloco_fragments=2,
+        diloco_sync_period=2,
+        diloco_min_ready_learners=1,
+        diloco_weighting_mode="fragment_effective_tokens",
+        steps=sum(sends.values()) // 3,  # The budget (K * steps merged learner steps) completes with the last step.
+        threaded_diloco_replicate_outer_step=False,
+        base_output_directory=output_dir,
+        log_period=4,
+    )
+    clock = _FakeClock()
+    channel = InterThreadChannel(3, clock_fn=clock)
+    channel.to_learner = tuple(_RecordingMailbox(mailbox) for mailbox in channel.to_learner)
+    writer = _RecordingSummaryWriter()
+    self.enter_context(mock.patch.object(threaded_diloco.max_utils, "initialize_summary_writer", lambda *a: writer))
+    run_outputs = threaded_diloco.RunOutputs(config, 3)
+    telemetry = threaded_diloco.OuterTelemetry(run_outputs, 2, channel)
+    syncer = _colocated_syncer(config, meshes, channel, threaded_diloco.TransferLayoutCheck(), telemetry)
+    _watchdog(self, channel)
+    decisions, real_select = [], MinimumReadySyncerPolicy.select_next_quorum
+
+    def select(policy, syncer_ts, timeout=None):
+      decisions.append(real_select(policy, syncer_ts, timeout=timeout))
+      return decisions[-1]
+
+    self.enter_context(mock.patch.object(MinimumReadySyncerPolicy, "select_next_quorum", select))
+    ts = [policy_lib.initial_learner_timestamp(3, i, 2) for i in range(3)]
+    for i in range(3):
+      _handshake(channel, i, [self._fragment(meshes[i], 1.0) for _ in range(2)])
+    runner = _in_thread(syncer.run, channel)
+    rng = np.random.default_rng(1)
+    losses = []
+    for n, quorum in enumerate(schedule):
+      f = policy_lib.fragment_for_syncer_step(n, 2)
+      losses.append({i: np.float32(rng.uniform(1.0, 5.0)) for i in quorum})
+      for i in quorum:
+        ts[i] = policy_lib.after_learner_step(ts[i], i, tokens_per_step[i])
+        metrics = {"learning/loss": jnp.asarray(losses[n][i])}  # On device, as a train step returns it.
+        message = MaterializedMessage(f, self._fragment(meshes[i], 0.5), metrics)
+        channel.to_syncer[i].put(policy_lib.learner_envelope(i, ts[i], message))
+      deadline = time.monotonic() + 60
+      while any(m.peek_latest() is None or m.peek_latest().order_key < n for m in channel.to_learner):
+        self.assertLess(time.monotonic(), deadline)
+        clock.now += 1.0
+        channel.wake_waiters()
+        time.sleep(0.01)
+    runner.join(60)
+    self.assertFalse(runner.is_alive())
+    telemetry.close()
+    run_outputs.close()
+    self.assertIsNone(channel.abort_cause)
+    self.assertTrue(writer.closed)
+
+    steps_done = collections.Counter()
+    expected = collections.defaultdict(list)  # Series -> (outer step, value) per outer step.
+    for n, quorum in enumerate(schedule):
+      steps_done.update(quorum)
+      weights = {i: np.float32(tokens_per_step[i] * steps_done[i]) for i in quorum}  # Never reset: no update applied.
+      self.assertEqual(decisions[n].weights.tolist(), [float(weights.get(i, 0.0)) for i in range(3)])
+      weighted = math.fsum(float(weights[i]) * float(losses[n][i]) for i in quorum) / math.fsum(
+          map(float, weights.values())
+      )
+      staleness = 2 * (n // 2)  # The learners never applied an outer step: one sync cycle stale per cycle past.
+      for name, value in (
+          ("outer/weighted_loss", weighted),
+          ("outer/quorum_ratio", len(quorum) / 3),
+          ("outer/fragment_id", policy_lib.fragment_for_syncer_step(n, 2)),
+          ("outer/merged_tokens", math.fsum(map(float, weights.values()))),
+          ("outer/cumulative_syncer_tokens", math.fsum(tokens_per_step[i] * steps_done[i] for i in range(3))),
+          ("outer/grace_wait_seconds", decisions[n].grace_wait_seconds),
+          ("outer/max_fragment_staleness_steps", staleness),
+          ("outer/mean_fragment_staleness_steps", float(staleness)),
+      ):
+        expected[name].append((n, value))
+    for name, values in expected.items():
+      self.assertEqual(writer.series(name), values, name)
+    wall_clock = [value for _, value in writer.series("outer/wall_clock_seconds")]
+    self.assertLen(wall_clock, len(schedule))
+    self.assertEqual(wall_clock, sorted(wall_clock))  # Decision times on the channel's clock, from the seed.
+    self.assertGreaterEqual(wall_clock[0], 0.0)
+    self.assertEqual(sorted(writer.names()), sorted([*expected, "outer/wall_clock_seconds"]))
 
   def test_outer_steps_never_run_a_sync_cycle_ahead_of_their_delivery(self):
     """With outer step 0 stuck, outer steps 1 and 2 may still be decided, but not 3: it evicts below 1."""
@@ -353,6 +465,8 @@ class _QuorumRun:
     handshakes: Every learner's handshake.
     handshake_reads: The handshake of every fragment the syncer read from one.
     staged_steps: The local step of every snapshot staged.
+    losses: (learner, learner step) -> the loss its train step returned, on device.
+    telemetry: Every outer step's telemetry the run's outputs wrote, in order.
   """
 
   def __init__(self, test, gated_learner=None, delayed_learner=None, delay=0):
@@ -368,6 +482,7 @@ class _QuorumRun:
     self.num_extractions, self.loops = 0, {}
     self.seeds, self.initial, self.outer_results = [], {}, []
     self.handshakes, self.handshake_reads, self.staged_steps = [], [], []
+    self.losses, self.telemetry = {}, []
 
   def _wait_for_decisions(self, num_more):
     with self._cv:
@@ -383,6 +498,7 @@ class _QuorumRun:
     real_set_seed = threaded_diloco.TransferLayoutCheck.set_seed
     real_init, real_read = threaded_diloco.Handshake.__init__, threaded_diloco.Handshake.materialize
     real_stage = HostSnapshotStore.stage
+    real_write_outer_step = threaded_diloco.RunOutputs.write_outer_step
 
     def jit_train_and_eval_step(config, graphdef, mesh, state, *args, **kwargs):
       p_train, p_eval = real_jit(config, graphdef, mesh, state, *args, **kwargs)
@@ -405,6 +521,7 @@ class _QuorumRun:
           self._wait_for_decisions(num_fragments + 1)
         self.steps[idx] += 1
         state, metrics = p_train(state, batch)
+        self.losses[(idx, step)] = metrics["scalar"]["learning/loss"]
         params = nnx.state(state.model, nnx.Param)
         self.params[(idx, step)] = [_host(loop.transfer.extract(params, f)) for f in range(num_fragments)]
         return state, metrics
@@ -466,9 +583,13 @@ class _QuorumRun:
       self.handshake_reads.append(handshake)
       return real_read(handshake, fragment_id, target_mesh)
 
-    def stage(store, local_step, params):
+    def stage(store, local_step, params, metrics):
       self.staged_steps.append(local_step)
-      return real_stage(store, local_step, params)
+      return real_stage(store, local_step, params, metrics)
+
+    def write_outer_step(outputs, telemetry):
+      self.telemetry.append(telemetry)  # Only the telemetry thread writes.
+      return real_write_outer_step(outputs, telemetry)
 
     def weighted_step(outer, trace, learner_fragments, weights, **kwargs):
       placeholders = [fragment is outer for fragment in learner_fragments]
@@ -489,6 +610,7 @@ class _QuorumRun:
           (threaded_diloco.Handshake, "__init__", init_handshake),
           (threaded_diloco.Handshake, "materialize", read_handshake),
           (HostSnapshotStore, "stage", stage),
+          (threaded_diloco.RunOutputs, "write_outer_step", write_outer_step),
       ):
         stack.enter_context(mock.patch.object(target, name, replacement))
       train_main(
@@ -546,6 +668,25 @@ class QuorumEndToEndTest(parameterized.TestCase):
     self.assertFalse(budget.is_complete(decisions[-2].syncer_ts))
     self.assertGreater(run.steps[0], steps)
     self.assertLess(run.steps[1], run.steps[0])
+
+  def test_outer_telemetry_is_written_once_per_outer_step_with_the_token_weighted_loss(self):
+    run = _QuorumRun(self, gated_learner=1).run(
+        "steps=12", "diloco_grace_window_max_seconds=0.01", "diloco_weighting_mode=fragment_tokens_squared_per_step"
+    )
+    self.assertEqual([t.syncer_step for t in run.telemetry], [d.syncer_step for d in run.decisions])
+    self.assertIn(0.5, [t.realized_quorum_ratio for t in run.telemetry])  # Some quorums ran without the slow learner.
+    self.assertGreater(len({float(w) for d in run.decisions for w in d.weights if w}), 1)  # Weights that differ.
+    for decision, telemetry in zip(run.decisions, run.telemetry):
+      merged = {i: e.order_key for i, e in decision.participating_envelopes.items()}
+      # Each participant's loss at the step it sent, weighted by its merge weight.
+      losses = {i: float(run.losses[(i, step)]) for i, step in merged.items()}
+      weights = {i: float(decision.weights[i]) for i in merged}
+      weighted = math.fsum(weights[i] * losses[i] for i in merged) / math.fsum(weights.values())
+      self.assertEqual(telemetry.weighted_loss, weighted, decision.syncer_step)
+      self.assertEqual(telemetry.realized_quorum_ratio, len(merged) / 2)
+      self.assertEqual(telemetry.merged_tokens, decision.merged_tokens)
+      self.assertEqual(telemetry.cumulative_syncer_tokens, decision.syncer_ts.cumulative_syncer_tokens)
+      self.assertEqual(telemetry.fragment_id, decision.fragment_id)
 
   def test_pulled_fragments_merge_plans_and_catch_ups_match_the_learners_params(self):
     """Against what the learners computed: RDA merge plans from the handshake, pulls and catch-ups bit for bit."""

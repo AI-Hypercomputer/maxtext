@@ -317,10 +317,10 @@ def _assert_released(test, handshakes, mesh):
       handshake.materialize(0, mesh)
 
 
-def _colocated_syncer(config, meshes, channel, layout_check):
+def _colocated_syncer(config, meshes, channel, layout_check, telemetry=None):
   """The colocated syncer of learners on `meshes`, which on CPU are also their colocated CPU meshes."""
   links = [threaded_diloco.SyncerLink(mesh, mesh, mesh, use_pathways=False) for mesh in meshes]
-  return threaded_diloco.OuterSyncer(config, links, None, channel, layout_check)
+  return threaded_diloco.OuterSyncer(config, links, None, channel, layout_check, telemetry=telemetry)
 
 
 def _in_thread(fn, channel):
@@ -742,7 +742,7 @@ class TrainLoopTest(parameterized.TestCase):
         start_seen=INITIAL_STEP,
         start_last_sent=UNINITIALIZED_STEP,
     )
-    loop.p_train_step = mock.Mock(side_effect=lambda state, batch: (state, {"step": "metrics"}))
+    loop.p_train_step = mock.Mock(side_effect=lambda state, batch: (state, {"scalar": {"learning/loss": 1.0}}))
     events = []
     loop.transfer = types.SimpleNamespace(
         extract=lambda params, f: {"fragment": f},

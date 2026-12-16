@@ -94,7 +94,11 @@ learner 0 (or, with `threaded_diloco_replicate_outer_step`, of any learner), whi
 dedicated syncer outlives every learner.
 
 The run's outputs with fixed file names or process-wide state (metrics file, GCS metrics, wandb, ML diagnostics,
-profiles and goodput) are written by one learner at a time (`RunOutputs`): learner 0 unless it is recovering.
+profiles and goodput) are written by one learner at a time (`RunOutputs`): learner 0 unless it is recovering. The
+syncer's telemetry (`OuterTelemetry`) adds, per outer step, the token-weighted loss of its participants (each learner
+attaches its step's loss to its sends), the realized quorum M / K, the grace wait, the participants' fragment
+staleness and the merged and cumulative tokens, as `outer/*` scalars by outer step in the run's own TensorBoard
+directory; it reads the losses on a thread of its own, so neither the syncer nor a learner waits for them.
 
 All learners and the syncer live in one process, i.e. this needs a single controller such as Pathways.
 """
@@ -128,8 +132,9 @@ from maxtext.trainers.diloco.decoupled import outer_step
 from maxtext.trainers.diloco.decoupled import policy as policy_lib
 from maxtext.trainers.diloco.decoupled import snapshot as snapshot_lib
 from maxtext.trainers.diloco.decoupled import syncer_mesh
+from maxtext.trainers.diloco.decoupled import weighted_metrics
 from maxtext.trainers.diloco.decoupled.deferred_message import EndpointMode, HostSnapshotStore, MaterializedMessage
-from maxtext.trainers.diloco.decoupled.deferred_message import SnapshotReleasedError
+from maxtext.trainers.diloco.decoupled.deferred_message import SnapshotReleasedError, StepMetrics
 from maxtext.trainers.diloco.decoupled.elastic_learner import LearnerElasticManager, RecoveryTimeoutError
 from maxtext.trainers.diloco.decoupled.elastic_learner import is_recoverable_slice_down_error
 from maxtext.trainers.diloco.decoupled.mailbox import Envelope, InterThreadChannel, MailboxAborted
@@ -145,6 +150,7 @@ from maxtext.utils import diloco_sharding
 from maxtext.utils import elastic_utils
 from maxtext.utils import exceptions
 from maxtext.utils import max_logging
+from maxtext.utils import max_utils
 from maxtext.utils import maxtext_utils
 from maxtext.utils import sharding
 from maxtext.utils import train_utils
@@ -550,12 +556,20 @@ class RunOutputs:
   learner claim it. The holder numbers the run's steps (run steps, one per step it starts), so the run-level step
   numbers are monotonic and gapless whichever learner writes them, except for the steps a learner lost. Thread-safe.
 
+  The syncer's telemetry (`OuterTelemetry`) goes, by outer step, to the run's own TensorBoard directory
+  (`tensorboard_dir/run_name`, which the learners' loggers leave to it) and every `log_period` outer steps to the
+  console. It stays out of the metrics file, GCS metrics and wandb, whose steps are run steps.
+
   Args:
     config: The run's config.
     num_learners: K.
   """
 
   def __init__(self, config, num_learners: int):
+    # The outer telemetry's writer, opened by its first write.
+    self._outer_writer_args = (config.tensorboard_dir, config.run_name, config.enable_tensorboard)
+    self._outer_writer = None
+    self._log_period = config.log_period
     # The learners' own loggers write TensorBoard and report to GCP workload monitoring.
     config = config.replace(
         enable_tensorboard=False,
@@ -611,11 +625,103 @@ class RunOutputs:
     """Writes one step's train metrics, ready on the host, to the run-level outputs; called by the role holder."""
     self._logger.write_metrics(metrics, run_step)
 
+  def write_outer_step(self, telemetry: weighted_metrics.OuterStepTelemetry) -> None:
+    """Writes one outer step's telemetry as `outer/*` scalars by outer step; called by the telemetry thread only."""
+    scalars = {
+        "outer/fragment_id": telemetry.fragment_id,
+        "outer/wall_clock_seconds": telemetry.wall_clock_seconds,
+        "outer/quorum_ratio": telemetry.realized_quorum_ratio,
+        "outer/grace_wait_seconds": telemetry.grace_wait_seconds,
+        "outer/merged_tokens": telemetry.merged_tokens,
+        "outer/cumulative_syncer_tokens": telemetry.cumulative_syncer_tokens,
+    }
+    if telemetry.fragment_staleness_steps:  # Every participant can be dropped from a decision (`_merging_only`).
+      scalars["outer/max_fragment_staleness_steps"] = telemetry.max_fragment_staleness_steps
+      scalars["outer/mean_fragment_staleness_steps"] = telemetry.mean_fragment_staleness_steps
+    if telemetry.weighted_loss is not None:
+      scalars["outer/weighted_loss"] = telemetry.weighted_loss
+    if self._outer_writer is None:
+      self._outer_writer = max_utils.initialize_summary_writer(*self._outer_writer_args)
+    for name, value in scalars.items():
+      self._outer_writer.add_scalar(name, value, telemetry.syncer_step)
+    if telemetry.syncer_step % self._log_period == 0:
+      values = ", ".join(f"{name.removeprefix('outer/')}={value:.6g}" for name, value in scalars.items())
+      max_logging.log(f"Threaded DiLoCo outer step {telemetry.syncer_step}: {values}")
+
   def close(self) -> None:
     """Ends a profile trace still running and flushes the run-level outputs, once every learner is done."""
     if self.profiler.xplane_trace_active:
       self.profiler.deactivate()
     self._logger.flush_metrics_and_cleanup()
+    if self._outer_writer is not None:
+      max_utils.close_summary_writer(self._outer_writer)
+
+
+class OuterTelemetry:
+  """Writes every outer step's sync telemetry (`weighted_metrics.outer_step_telemetry`) through the run's outputs.
+
+  The syncer's decision thread hands each decision over as merged (`record`); a thread of its own then waits for the
+  participants' losses, which their learners attach to their sends still on device (`FragmentMessage.metrics`), so
+  neither the syncer nor a learner waits for a step to finish. Each merged envelope then reports its sender's loss at
+  the merged step, and the token-weighted loss weighs them by the decision's merge weights. A decision lacking a
+  participant's loss (an update replayed from a checkpoint, or a participant whose host was lost) has none. Outer steps
+  are written in order. The outer-delta RMS is not measured (it would need a device reduction per outer step).
+
+  Args:
+    run_outputs: The run's outputs (`RunOutputs.write_outer_step`).
+    num_fragments: P.
+    channel: The run's channel; a failure of the telemetry thread aborts it, and nothing is written once it is aborted.
+  """
+
+  def __init__(self, run_outputs: RunOutputs, num_fragments: int, channel: InterThreadChannel):
+    self._run_outputs = run_outputs
+    self._num_fragments = num_fragments
+    self._channel = channel
+    self._writer = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="diloco_telemetry")
+
+  def record(self, decision: policy_lib.QuorumDecision, wall_clock_seconds: float) -> None:
+    """Queues the telemetry of `decision`, decided `wall_clock_seconds` after the outer state was seeded."""
+    self._writer.submit(self._write_or_abort, decision, wall_clock_seconds)
+
+  def close(self) -> None:
+    """Finishes the queued writes."""
+    self._writer.shutdown()
+
+  def _write_or_abort(self, decision: policy_lib.QuorumDecision, wall_clock_seconds: float) -> None:
+    try:
+      if self._channel.abort_cause is None:
+        self._write(decision, wall_clock_seconds)
+    except BaseException as e:  # pylint: disable=broad-exception-caught
+      _abort(self._channel, e)
+
+  def _write(self, decision: policy_lib.QuorumDecision, wall_clock_seconds: float) -> None:
+    telemetry = weighted_metrics.outer_step_telemetry(
+        self._with_losses(decision), wall_clock_seconds, self._num_fragments
+    )
+    self._run_outputs.write_outer_step(telemetry)
+
+  def _with_losses(self, decision: policy_lib.QuorumDecision) -> policy_lib.QuorumDecision:
+    """`decision` whose merged envelopes report their senders' losses on the host, if every one of them has one."""
+    envelopes = decision.participating_envelopes
+    losses = {
+        i: e.payload.metrics[weighted_metrics.LOSS_METRIC] for i, e in envelopes.items() if e.payload.metrics is not None
+    }
+    if not envelopes or len(losses) < len(envelopes):
+      return decision
+    try:
+      host = jax.device_get(losses)  # One batch of copies, not one round trip per learner.
+    except jax.errors.JaxRuntimeError as e:
+      if not is_recoverable_slice_down_error(e):
+        raise
+      max_logging.log(f"Threaded DiLoCo: outer step {decision.syncer_step} has no weighted loss: {e}")
+      return decision
+    reported = {
+        i: dataclasses.replace(
+            e, timestamp=dataclasses.replace(e.timestamp, metrics={weighted_metrics.LOSS_METRIC: float(host[i])})
+        )
+        for i, e in envelopes.items()
+    }
+    return dataclasses.replace(decision, participating_envelopes=reported)
 
 
 def _merging_only(decision: policy_lib.QuorumDecision, participants: Sequence[int]) -> policy_lib.QuorumDecision:
@@ -869,7 +975,8 @@ class OuterSyncer:
   in outer-step order, as its policy reads them.
 
   With checkpointing, it reports every decision to its `SyncerSnapshots` and starts a snapshot after each
-  checkpointable outer step, with copies of target 0's outer state (cell 0's on a stacked target).
+  checkpointable outer step, with copies of target 0's outer state (cell 0's on a stacked target). With `telemetry`, it
+  hands every decision, as merged, to it.
   """
 
   def __init__(
@@ -880,6 +987,7 @@ class OuterSyncer:
       channel: InterThreadChannel,
       layout_check: TransferLayoutCheck,
       restore: RestorePoint | None = None,
+      telemetry: OuterTelemetry | None = None,
   ):
     self.config = config
     self.links = links
@@ -929,6 +1037,8 @@ class OuterSyncer:
     if config.enable_checkpointing:
       self.snapshots = SyncerSnapshots(self.num_learners, config.checkpoint_period, config.checkpoint_dir, channel)
     self._restore = restore  # None: the outer state is seeded from a learner's handshake.
+    self.telemetry = telemetry
+    self._seeded_at = 0.0  # Per the channel's clock; telemetry times outer steps from it.
     # The outer parameters at the restored step, for learners restored from checkpoints saved before a catch-up, until
     # every restored learner has started (`done_with_restored_outer`). Guarded by `_lock`.
     self.restored_outer: dict[int, fragment_transfer.TransferFragment] | None = None
@@ -954,6 +1064,7 @@ class OuterSyncer:
           with self._lock:  # Before deciding: a participant that goes offline after the decision is told apart.
             offline_counts = tuple(self._offline_counts)
           decision = self.policy.select_next_quorum(syncer_ts, timeout=self.timeout_seconds)
+          decided_at = self.channel.clock_fn()
           if decision is None:
             raise TimeoutError(
                 f"The syncer got no fragment for outer step {syncer_ts.vector_ts.syncer_step + 1} from learners"
@@ -966,6 +1077,8 @@ class OuterSyncer:
           self.policy.release_consumed(decision)
           if self.snapshots is not None:  # Before its outer step can deliver it, which may lead to rejoins.
             self._report(decision, pulled[0])
+          if self.telemetry is not None:
+            self.telemetry.record(decision, decided_at - self._seeded_at)
           with self._lock:
             self._ready[decision.fragment_id].append((decision, pulled))
           self._workers.submit(self._drain, decision.fragment_id)
@@ -1111,6 +1224,7 @@ class OuterSyncer:
     # The seed learner's first train step, which starts once the seed is published, donates the parameters just read.
     jax.block_until_ready(self._outer)
     self.policy.release_handshakes(decision)
+    self._seeded_at = self.channel.clock_fn()
     self.layout_check.set_seed(seed, handshake.transfer)
     source = f"learner {seed}" if self._restore is None else f"the checkpoint at outer step {self._restore.step}"
     max_logging.log(f"Threaded DiLoCo: outer state seeded from {source} (ready: {sorted(decision.handshakes)}).")
@@ -1918,6 +2032,9 @@ class _TrainLoop:
         batch = self.data_loader.load_next_batch(rampup_manager=self.rampup_manager)
         with maybe_record_goodput(recorder, GoodputEvent.STEP, run_step), learner.on_mesh():
           self.state, metrics = self.p_train_step(self.state, batch)
+      # Still on device: the syncer's telemetry reads it (`OuterTelemetry`). Taken before the logging thread moves the
+      # step's metrics to the host in place.
+      step_metrics = {weighted_metrics.LOSS_METRIC: metrics["scalar"][weighted_metrics.LOSS_METRIC]}
       self.ts = policy_lib.after_learner_step(self.ts, learner.learner_idx, learner.tokens_per_step)
       # Every step, as in train_loop: the logger applies `log_period` itself and checks every loss for NaN/Inf. Logged
       # before the receive, which may wait long, e.g. after the last lockstep step for the syncer's budget.
@@ -1927,7 +2044,7 @@ class _TrainLoop:
       self.steps_run = step + 1
       with learner.on_mesh():
         if learner.policy.should_send_after_step(self.ts.vector_ts.learner_step(learner.learner_idx)):
-          self._send()
+          self._send(step_metrics)
         result = self._receive(prefetch_future)
 
       # The same eval cadence as train_loop.
@@ -1963,8 +2080,8 @@ class _TrainLoop:
     if learner.coordinator is not None:
       learner.coordinator.serve(learner.learner_idx, self.ts, self.steps_run, self.state, learner.link.cpu_mesh)
 
-  def _send(self) -> None:
-    """Posts the learner's parameters for the step it just ran, stamped with its timestamp after that step.
+  def _send(self, step_metrics: StepMetrics) -> None:
+    """Posts the learner's parameters and `step_metrics` for the step it just ran, stamped with its timestamp after it.
 
     Push (lockstep only): every learner's k-th send is merged by outer step k, so the learner sends that step's
     fragment. Pull: it stages a copy of its parameters, from which the syncer pulls the fragment of whichever outer step
@@ -1974,9 +2091,9 @@ class _TrainLoop:
     if self.snapshots is None:
       f = policy_lib.fragment_for_syncer_step(self.num_sent, learner.policy_config.num_fragments)
       fragment = fragment_transfer.move_fragment(self.transfer.extract(self._params(), f), learner.link.cpu_mesh)
-      payload = MaterializedMessage(f, fragment)
+      payload = MaterializedMessage(f, fragment, step_metrics)
     else:
-      payload = self.snapshots.stage(self.ts.vector_ts.learner_step(learner.learner_idx), self._params())
+      payload = self.snapshots.stage(self.ts.vector_ts.learner_step(learner.learner_idx), self._params(), step_metrics)
     envelope = policy_lib.learner_envelope(learner.learner_idx, self.ts, payload)
     if not learner.channel.to_syncer[learner.learner_idx].put(envelope):
       raise RuntimeError(
@@ -2130,9 +2247,10 @@ def run_threaded_diloco(config, recorder: Any, train_step: Callable[..., Any], e
   # per send. Syncer -> learner payloads: outer fragments.
   channel = InterThreadChannel(len(links))
   layout_check = TransferLayoutCheck()
-  syncer = OuterSyncer(config, links, placement, channel, layout_check, restore)
-  init_lock = threading.Lock()
   run_outputs = RunOutputs(config, len(links))
+  telemetry = OuterTelemetry(run_outputs, policy.cfg.num_fragments, channel)
+  syncer = OuterSyncer(config, links, placement, channel, layout_check, restore, telemetry)
+  init_lock = threading.Lock()
   # A learner under a lockstep policy cannot rejoin (it would break the send schedule every learner follows).
   coordinator = (
       None if syncer.lockstep else PeerRecoveryCoordinator(len(links), use_pathways=config.enable_single_controller)
@@ -2189,6 +2307,7 @@ def run_threaded_diloco(config, recorder: Any, train_step: Callable[..., Any], e
         _abort(channel, e)  # E.g. a KeyboardInterrupt in this thread: stop the learners before joining them.
         raise
   finally:
+    telemetry.close()  # Before the run's outputs close.
     if syncer.snapshots is not None:
       syncer.snapshots.close()
     train_utils.maybe_cleanup_dcn_throttling(config)

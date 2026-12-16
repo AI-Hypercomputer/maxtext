@@ -250,10 +250,10 @@ class _Run:
         result = real_receive(loop, prefetch_future)  # Applies new updates and serves, as when blocked.
       return result
 
-    def send(loop):
+    def send(loop, step_metrics):
       idx = loop.learner.learner_idx
       self.sends[idx].append(loop.ts.vector_ts.learner_step(idx))
-      real_send(loop)
+      real_send(loop, step_metrics)
       with self._cv:
         if idx in self._awaiting_send:  # Its first send since it rejoined: the others may go on.
           self._awaiting_send.discard(idx)
@@ -853,7 +853,7 @@ class TrainLoopFailureTest(parameterized.TestCase):
     loop = _bare_train_loop(learner=learner, ts=ts, num_sent=0, snapshots=mock.Mock(), state=None)
     loop._params = lambda: None  # pylint: disable=protected-access
     with self.assertRaisesRegex(RuntimeError, "send for its step 0 is below its mailbox's watermark"):
-      loop._send()  # pylint: disable=protected-access
+      loop._send({})  # pylint: disable=protected-access
 
 
 class SyncerWithOfflineLearnersTest(parameterized.TestCase):
@@ -1042,9 +1042,9 @@ class SendScheduleTest(parameterized.TestCase):
         start_step=4,  # The donor's step count: odd distance to its clock entry.
         start_seen=0,
     )
-    loop.p_train_step = lambda state, batch: (state, {})
+    loop.p_train_step = lambda state, batch: (state, {"scalar": {"learning/loss": 1.0}})
     sends, logs = [], []
-    loop._send = lambda: sends.append(loop.ts.vector_ts.learner_step(0))  # pylint: disable=protected-access
+    loop._send = lambda step_metrics: sends.append(loop.ts.vector_ts.learner_step(0))  # pylint: disable=protected-access
     loop._log = lambda fn, *args: logs.append((fn, args))  # pylint: disable=protected-access
     loop._check_logging = lambda wait=False: None  # pylint: disable=protected-access
     with self.assertRaisesRegex(TimeoutError, "no syncer update"):  # After step 5, it waits for an update.
