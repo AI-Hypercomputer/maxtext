@@ -374,6 +374,28 @@ class FragmentTransferTest(parameterized.TestCase):
       jax.tree.map(np.testing.assert_array_equal, target, reference)
     jax.tree.map(np.testing.assert_array_equal, target, source)
 
+  @parameterized.parameters(0, 1, 2)
+  def test_flat_fragment_reads_back_on_a_mesh_of_another_shape(self, fragment_idx):
+    # The same values on 2 and on 4 devices: their transfer fragments have different 1-D orders.
+    source = _params(Mesh(_devices()[:2], ("fsdp",)), seed=0)
+    target = _params(self.mesh, seed=0)
+    manipulator = _manipulator(source)
+    source_transfer = fragment_transfer.FragmentTransfer(manipulator, source)
+    target_transfer = fragment_transfer.FragmentTransfer(_manipulator(target), target)
+    self.assertFalse(target_transfer.same_layout_as(source_transfer))
+
+    flat = source_transfer.to_flat_fragment(fragment_idx, source_transfer.extract(source, fragment_idx))
+    jax.tree.map(np.testing.assert_array_equal, flat, manipulator.get_flat_fragment(source, fragment_idx))
+    expected = source_transfer.extract(source, fragment_idx)
+    jax.tree.map(np.testing.assert_array_equal, source_transfer.from_flat_fragment(fragment_idx, flat), expected)
+    on_target = jax.device_put(flat, NamedSharding(self.mesh, P()))
+    expected = target_transfer.extract(target, fragment_idx)
+    jax.tree.map(np.testing.assert_array_equal, target_transfer.from_flat_fragment(fragment_idx, on_target), expected)
+
+    misshapen = {**on_target, next(iter(on_target)): jnp.zeros((1,))}
+    with self.assertRaisesRegex(ValueError, "this transfer's layout needs"):
+      target_transfer.from_flat_fragment(fragment_idx, misshapen)
+
   @parameterized.product(sequential=[False, True], num_fragments=[3, 5])
   def test_layer_fragments_share_one_executable(self, sequential, num_fragments):
     params = _params(self.mesh)
