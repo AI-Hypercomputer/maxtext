@@ -784,7 +784,15 @@ class TrainLoopFailureTest(parameterized.TestCase):
   def test_a_blocked_learner_notices_a_failure_of_its_prefetch_thread(self):
     channel = InterThreadChannel(1)
     ts = policy_lib.after_learner_step(policy_lib.startup_learner_timestamp(1, 0, 3), 0, 1.0)
-    blocked = policy_lib.LearnerRecvResult(ts, 0, (), INITIAL_STEP, may_start_next_step=False)
+    blocked = policy_lib.LearnerRecvResult(
+        ts,
+        0,
+        (),
+        start_state=policy_lib.LearnerState(ts, 0),
+        states_after_updates=(),
+        latest_syncer_key=INITIAL_STEP,
+        may_start_next_step=False,
+    )
     learner = types.SimpleNamespace(
         channel=channel,
         policy=mock.Mock(**{"recv_syncer_updates.return_value": blocked, "wait_for_overlap_bound.return_value": blocked}),
