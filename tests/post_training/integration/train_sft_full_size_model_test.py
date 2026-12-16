@@ -22,6 +22,7 @@ import json
 import math
 import os
 import shutil
+import statistics
 import tempfile
 import unittest
 
@@ -38,6 +39,9 @@ from maxtext.utils.globals import MAXTEXT_ASSETS_ROOT, MAXTEXT_CONFIGS_DIR
 class TrainSFTFullSizeModelTest(unittest.TestCase):
   """Runs SFT on the shipped model configs for a few steps."""
 
+  # pytest's record_property, set by the fixture below. It stays None when unittest runs the test, without a JUnit file.
+  record_property = None
+
   def setUp(self):
     super().setUp()
     self.test_dir = tempfile.mkdtemp(prefix="train_sft_full_size_model_test_")
@@ -45,6 +49,10 @@ class TrainSFTFullSizeModelTest(unittest.TestCase):
   def tearDown(self):
     shutil.rmtree(self.test_dir, ignore_errors=True)
     super().tearDown()
+
+  @pytest.fixture(autouse=True)
+  def _record_property(self, record_property):
+    self.record_property = record_property
 
   @pytest.mark.tpu_only
   # PR coverage: `LoraE2ENnxIntegrationTest.test_qlora_e2e_qwen3_sft_nf4` (SFT on a tiny Qwen3) in lora_e2e_nnx_test.py.
@@ -76,10 +84,14 @@ class TrainSFTFullSizeModelTest(unittest.TestCase):
     )
     trainer, _ = train_sft.train(config, goodput_recorder=None)
     with open(metrics_file, "rt", encoding="utf8") as f:
-      losses = [json.loads(line)["learning/loss"] for line in f if line.strip()]
+      metrics = [json.loads(line) for line in f if line.strip()]
+    losses = [m["learning/loss"] for m in metrics]
     self.assertEqual(trainer.train_steps, 5)
     self.assertEqual(len(losses), 5)
     self.assertTrue(all(math.isfinite(loss) for loss in losses), losses)
+    # The first step includes the compile. tools/dev/process_test_results.py charts the property on the dashboard.
+    if self.record_property is not None:
+      self.record_property("step_time_seconds", statistics.median(m["perf/step_time_seconds"] for m in metrics[1:]))
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@ exercise a code path belong in train_tests.py.
 
 import json
 import os
+import statistics
 import tempfile
 import unittest
 
@@ -34,6 +35,13 @@ from tests.utils.test_helpers import get_test_base_output_directory, get_test_co
 
 class TrainFullSizeModelTest(unittest.TestCase):
   """Pre-trains the shipped model configs for a few steps."""
+
+  # pytest's record_property, set by the fixture below. It stays None when unittest runs the test, without a JUnit file.
+  record_property = None
+
+  @pytest.fixture(autouse=True)
+  def _record_property(self, record_property):
+    self.record_property = record_property
 
   @pytest.mark.integration_test
   @pytest.mark.tpu_only
@@ -76,9 +84,13 @@ class TrainFullSizeModelTest(unittest.TestCase):
           ]
       )
       with open(metrics_file, "rt", encoding="utf8") as f:
-        losses = [json.loads(line)["learning/loss"] for line in f if line.strip()]
+        metrics = [json.loads(line) for line in f if line.strip()]
+    losses = [m["learning/loss"] for m in metrics]
     self.assertEqual(len(losses), 5)
     self.assertTrue(np.all(np.isfinite(losses)), losses)
+    # The first step includes the compile. tools/dev/process_test_results.py charts the property on the dashboard.
+    if self.record_property is not None:
+      self.record_property("step_time_seconds", statistics.median(m["perf/step_time_seconds"] for m in metrics[1:]))
 
 
 if __name__ == "__main__":
