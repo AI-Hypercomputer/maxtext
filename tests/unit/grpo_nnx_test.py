@@ -52,6 +52,20 @@ class _MockTransformer(nnx.Module):
     return self.proj(self.embed(decoder_input_tokens))
 
 
+class _MockPaddedPipelineMoETransformer(_MockTransformer):
+  """`_MockTransformer` that also sows per-layer MoE lb losses as a padded pipeline does.
+
+  Three layers and a padding slot whose loss is zeroed and counted out (NNXSequentialPipelineStage), so the mean is
+  over the 3 real layers.
+  """
+
+  def __call__(self, decoder_input_tokens, *args, **kwargs):
+    logits = super().__call__(decoder_input_tokens, *args, **kwargs)
+    self.sow(nnx.Intermediate, "moe_lb_loss", jnp.array([0.1, 0.2, 0.3, 0.0]))
+    self.moe_lb_loss_padding_entries = nnx.Intermediate(jnp.array(1.0))
+    return logits
+
+
 def _make_grpo_config(**overrides):
   """Minimal config namespace covering every field `grpo_loss_fn_nnx` reads."""
   base = {
@@ -108,6 +122,17 @@ class TestGrpoLossFnNnx(unittest.TestCase):
     ):
       self.assertTrue(hasattr(aux, field), f"aux missing field {field}")
     self.assertTrue(jnp.isfinite(loss))
+
+  def test_moe_lb_loss_is_averaged_over_the_real_layers(self):
+    """A pipeline padding slot's zeroed lb loss is left out of the mean (real_pipeline_parallel_layers)."""
+    policy = _MockPaddedPipelineMoETransformer(vocab_size=8, embed_dim=4, rngs=nnx.Rngs(0))
+    cfg = _make_grpo_config(num_experts=4, grpo_beta=0.0)
+    loss, aux = grpo_trainer.grpo_loss_fn_nnx(policy, cfg, self.data, None, None, self.reference, is_train=True)
+    _, aux_without_lb = grpo_trainer.grpo_loss_fn_nnx(
+        self.policy, _make_grpo_config(grpo_beta=0.0), self.data, None, None, self.reference, is_train=True
+    )
+    np.testing.assert_allclose(float(aux.moe_lb_loss), 0.2, rtol=1e-6)  # (0.1 + 0.2 + 0.3) / 3, not / 4
+    np.testing.assert_allclose(float(loss), float(aux_without_lb.total_loss) + 0.2, rtol=1e-6)
 
   def test_unused_dropout_rng_and_params_args_are_ignored(self):
     """`dropout_rng` and `params` are positional placeholders, so their values do not affect the loss."""

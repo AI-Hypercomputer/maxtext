@@ -28,8 +28,10 @@ from types import SimpleNamespace
 
 from flax import nnx
 import jax
+import jax.numpy as jnp
 from maxtext.common import checkpointing
 from maxtext.common import train_state_nnx
+from maxtext.utils import pipeline_utils
 import optax
 
 
@@ -62,6 +64,18 @@ class _WiderModel(nnx.Module):
   def __init__(self, rngs: nnx.Rngs):
     self.linear = nnx.Linear(2, 4, rngs=rngs)
     self.dropout = nnx.Dropout(rate=0.5, rngs=rngs)
+
+  def __call__(self, x, deterministic=False):
+    return self.dropout(self.linear(x), deterministic=deterministic)
+
+
+class _PaddedPipelineModel(nnx.Module):
+  """`_Model` plus the padding-slot mask a padded pipeline sets from its config (real_pipeline_parallel_layers)."""
+
+  def __init__(self, rngs: nnx.Rngs):
+    self.linear = nnx.Linear(2, 1, rngs=rngs)
+    self.dropout = nnx.Dropout(rate=0.5, rngs=rngs)
+    self.last_unit_active = pipeline_utils.StageActiveMaskVar(jnp.array([True, False]))
 
   def __call__(self, x, deterministic=False):
     return self.dropout(self.linear(x), deterministic=deterministic)
@@ -180,6 +194,27 @@ class TestMissingParamRoundTrip(unittest.TestCase):
     self.assertIn("linear/kernel", msg)
     self.assertIn("(2, 1)", msg)  # what the checkpoint had
     self.assertIn("(2, 4)", msg)  # what the model expects
+
+  def test_weights_only_load_into_a_padded_pipeline_does_not_ask_for_its_mask(self):
+    """load_parameters_path with a checkpoint of only weights (e.g. converted ones) starts a padded pipeline model.
+
+    The model sets its padding-slot mask from the config, so the weights-only load does not request it from the
+    checkpoint, which has none (it used to fail with 'last_unit_active: missing').
+    """
+    self._save_model()  # a `_Model` checkpoint: no mask
+    _, params = checkpointing.load_state_if_possible(
+        None,
+        data_iterator=None,
+        load_parameters_from_path=os.path.join(self._dir, "ckpt", "1", "items"),
+        load_full_state_from_path="",
+        checkpoint_storage_concurrent_gb=8,
+        abstract_unboxed_pre_state=_abstract_state(_PaddedPipelineModel),
+        dataset_type="tfds",
+        maxtext_config=_config(),
+    )
+    restored = params.to_pure_dict()
+    self.assertEqual(set(restored), {"linear"})
+    self.assertNotIsInstance(restored["linear"]["kernel"], jax.ShapeDtypeStruct)
 
   def test_matching_config_restores_clean(self):
     """Negative control: an exact-arch restore doesn't raise and the overlay carries the weight."""

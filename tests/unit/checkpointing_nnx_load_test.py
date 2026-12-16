@@ -21,11 +21,13 @@ from unittest import mock
 
 from etils import epath
 from flax import nnx
+from flax import traverse_util
 from flax.training import train_state
 import jax
 import jax.numpy as jnp
 from maxtext.common import checkpointing
 from maxtext.common import train_state_nnx
+from maxtext.utils import pipeline_utils
 import optax
 import orbax.checkpoint as ocp
 
@@ -590,6 +592,35 @@ class TestToCheckpointDict(unittest.TestCase):
   def test_no_nnx_aux_when_state_has_none(self):
     state = _abstract_nnx_state()  # plain linear, no rngs/batch stats
     self.assertNotIn("nnx_aux", train_state_nnx.to_checkpoint_dict(state))
+
+  def test_config_derived_variable_is_neither_saved_nor_restored(self):
+    """A variable the model sets from its config (a pipeline padding-slot mask) is not checkpoint state.
+
+    Save skips it (nnx_aux and the params/<col> mirror), every restore leaves it for the init to fill, also from a
+    checkpoint written while it was still saved, and weights-only loads do not ask for it.
+    """
+
+    class _Masked(nnx.Module):
+
+      def __init__(self, rngs):
+        self.linear = nnx.Linear(2, 1, rngs=rngs)
+        self.last_unit_active = pipeline_utils.StageActiveMaskVar(jnp.array([True, False]))
+
+    model = _Masked(nnx.Rngs(0))
+    state = nnx.state(train_state_nnx.TrainStateNNX(model, nnx.Optimizer(model, optax.scale_by_adam(), wrt=nnx.Param)))
+    for ckpt in (train_state_nnx.to_checkpoint_dict(state), train_state_nnx.to_checkpoint_dict_for_save(state)):
+      paths = ["/".join(map(str, path)) for path in traverse_util.flatten_dict(ckpt)]
+      self.assertIn("params/params/linear/kernel", paths)
+      self.assertEqual([path for path in paths if "last_unit_active" in path], [])
+
+    old_checkpoint = train_state_nnx.to_checkpoint_dict(state)
+    old_checkpoint["nnx_aux"] = {"model": {"last_unit_active": jnp.array([True, True])}}
+    abstract = nnx.eval_shape(lambda: state)
+    restored = checkpointing._linen_items_to_nnx(old_checkpoint, abstract)  # pylint: disable=protected-access
+    self.assertIsInstance(restored.to_pure_dict()["model"]["last_unit_active"], jax.ShapeDtypeStruct)
+
+    weights = checkpointing._abstract_params(state)  # pylint: disable=protected-access
+    self.assertEqual({path for path, _ in nnx.to_flat_state(weights)}, {("linear", "kernel"), ("linear", "bias")})
 
 
 class TestLinenItemsToNnx(unittest.TestCase):
