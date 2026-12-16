@@ -3286,6 +3286,66 @@ class FsdpPrefetchCommonTest(unittest.TestCase):
       full_rs, direct_rs = _run(x)
     np.testing.assert_allclose(np.asarray(full_rs), np.asarray(direct_rs), rtol=1e-5, atol=1e-5)
 
+  def test_common_pytree_vjp_layout_and_diff_consts(self):
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices.")
+    devs = np.array([[types.SimpleNamespace(slice_index=s) for _ in range(2)] for s in range(2)], dtype=object)
+    self.assertEqual(
+        fsdp_prefetch_common.dcn_mesh_axes(
+            types.SimpleNamespace(axis_names=("data", "fsdp"), devices=devs, shape={"data": 2, "fsdp": 2})
+        ),
+        frozenset({"data"}),
+    )
+    for bad_fn, bad_args in (
+        (fsdp_prefetch_common.split_diff_consts, ((1.0, 2.0), (True,))),
+        (fsdp_prefetch_common.merge_diff_consts, ((1.0,), (2.0,), (True, False, True))),
+        (fsdp_prefetch_common.merge_diff_consts, ((1.0,), (None, 2.0), (True, False))),
+    ):
+      with self.assertRaises(ValueError):
+        bad_fn(*bad_args)
+    mesh = jax.make_mesh((2, 2), ("data", "fsdp"), axis_types=(AxisType.Explicit,) * 2, devices=jax.devices()[:4])
+    dp_shd, rep_shd = NamedSharding(mesh, PartitionSpec("data", None)), NamedSharding(mesh, PartitionSpec())
+
+    def step_fn(carry, w, state, consts):
+      x, aux = carry
+      h = ad_checkpoint.checkpoint_name(jax.lax.with_sharding_constraint(jnp.sin(x @ w + consts[0]), dp_shd), "off_act")
+      h = jnp.tanh(h) * (1.0 + 0.01 * consts[1].astype(x.dtype))
+      return (x + h, aux + jnp.mean(h)), state
+
+    pol = ad_checkpoint.checkpoint_policies.save_and_offload_only_these_names(
+        names_which_can_be_saved=[],
+        names_which_can_be_offloaded=["off_act"],
+        offload_src="device",
+        offload_dst="pinned_host",
+    )
+    ck_fn = jax.checkpoint(step_fn, policy=pol)
+    with jax.set_mesh(mesh):
+      carry = (jax.device_put(np.ones((2, 4), np.float32), dp_shd), jax.device_put(np.array(0.0, np.float32), rep_shd))
+      w = jax.device_put(np.eye(4, dtype=np.float32), rep_shd)
+      consts = (jax.device_put(np.full((4,), 0.2, np.float32), rep_shd), jax.device_put(np.array(3, np.int32), rep_shd))
+      diff_mask = (True, False)
+      layout = fsdp_prefetch_common.vjp_residual_layout(ck_fn, carry, w, (), consts, diff_kw_mask=diff_mask, has_aux=True)
+      self.assertTrue(any(layout.saved_offload_mask))
+
+      @jax.jit
+      def _grads(c, wt, cs):
+        dc, nc = fsdp_prefetch_common.split_diff_consts(cs, diff_mask)
+        _, vjp_ref, _ = jax.vjp(
+            lambda y2, w2, d2: ck_fn(y2, w2, (), fsdp_prefetch_common.merge_diff_consts(d2, nc, diff_mask)),
+            c,
+            wt,
+            dc,
+            has_aux=True,
+        )
+        saved = fsdp_prefetch_common.split_residuals(vjp_ref, layout)
+        vjp_rebuilt = fsdp_prefetch_common.rebuild_vjp(layout, saved, c, wt, (), cs)
+        cot = (jax.tree.map(jnp.ones_like, c)[0], jnp.ones_like(c[1]))
+        return vjp_ref(cot), vjp_rebuilt(cot)
+
+      g_ref, g_reb = _grads(carry, w, consts)
+    for got, exp in zip(jax.tree.leaves(g_reb), jax.tree.leaves(g_ref)):
+      np.testing.assert_allclose(np.asarray(got), np.asarray(exp), rtol=1e-6, atol=1e-6)
+
 
 if __name__ == "__main__":
   absltest.main()
