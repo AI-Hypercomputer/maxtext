@@ -189,7 +189,9 @@ TRAIN_ARGS=(
   "warmup_steps_fraction=${WARMUP_STEPS_FRACTION}"
   "steps=${STEPS}"
   "enable_single_controller=true"
-  "enable_checkpointing=false" # The threaded trainer does not checkpoint yet.
+  # Coordinated checkpoints are off; to take them, pass EXTRA_ARGS="enable_checkpointing=true checkpoint_period=N",
+  # where N counts outer steps under the threaded trainer.
+  "enable_checkpointing=false"
   "enable_diloco=true"
   "enable_streaming_diloco=true"
   "enable_threaded_diloco=true"
@@ -205,6 +207,7 @@ TRAIN_ARGS=(
 )
 if [ "${DILOCO_POLICY}" = "minimum_ready" ]; then
   TRAIN_ARGS+=(
+    "diloco_endpoint_mode=pull" # Learners stage snapshots; the syncer pulls the fragment a quorum merges.
     "diloco_min_ready_learners=${MIN_READY_LEARNERS}"
     "diloco_grace_window_min_seconds=${GRACE_WINDOW_MIN_SECONDS}"
     "diloco_grace_window_max_seconds=${GRACE_WINDOW_MAX_SECONDS}"

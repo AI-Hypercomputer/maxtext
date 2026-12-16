@@ -120,6 +120,8 @@ class LaunchScriptTest(parameterized.TestCase):
     self.assertTrue(config.enable_threaded_diloco and config.enable_single_controller)
     self.assertEqual(config.diloco_sync_period, num_fragments)  # H = P: one fragment per inner step.
     self.assertEqual(config.communication_overlapping_alpha, 0.0)
+    self.assertEqual(config.diloco_endpoint_mode, "pull")  # The quorum policy pulls the fragment it merges.
+    self.assertFalse(config.enable_checkpointing)
     self.assertIs(config.diloco_outer_merge_method, types.OuterMergeMethod.RADIAL_DIRECTION_AVERAGE)
     self.assertEqual(config.dataset_type, types.DatasetType.GRAIN)
     self.assertEqual(config.dataset_path, _REQUIRED_ENV["DATASET_PATH"])
@@ -146,11 +148,21 @@ class LaunchScriptTest(parameterized.TestCase):
         EXTRA_ARGS="log_period=7 eval_interval=-1",
     )
     self.assertFalse(config.diloco_bucketize_non_scanned)
+    self.assertEqual(config.diloco_endpoint_mode, "push")
     steps = _steps(20_000_000_000, 1, 256, 4)
     self.assertEqual((config.diloco_policy, config.diloco_weighting_mode, config.steps), ("streaming", "uniform", steps))
     self.assertIs(config.diloco_outer_merge_method, types.OuterMergeMethod.ARITHMETIC_MEAN)
     self.assertEqual((config.dataset_type, config.log_period), (types.DatasetType.SYNTHETIC, 7))
     self.assertEqual(StreamingConfig.from_config(config, steps_between_syncs=1), StreamingConfig(4, 41, 1, 3, steps))
+
+  def test_coordinated_checkpoints_are_enabled_with_a_period_in_outer_steps(self):
+    config = self._config(
+        "run_decoupled_diloco_7b.sh",
+        NUM_SLICES="2",
+        EXTRA_ARGS="enable_checkpointing=true checkpoint_period=500",
+    )
+    self.assertTrue(config.enable_checkpointing)
+    self.assertEqual((config.checkpoint_period, config.diloco_endpoint_mode), (500, "pull"))
 
   @parameterized.named_parameters(
       ("tau_below_two", {"DILOCO_NUM_COMM_OVERLAP_STEPS": "1"}, "must be >= 2"),

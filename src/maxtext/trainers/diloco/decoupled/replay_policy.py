@@ -46,6 +46,9 @@ A tape with failures needs the trainer to emulate them (M4 peer recovery):
    learner the tape never rejoins has no scheduled recovery; it then gets nothing to do until training completes, like
    a blocked learner.
 
+A replay always runs its tape from the start: `ReplaySyncerPolicy.restore` refuses a coordinated checkpoint, whose
+syncer timestamp does not record where each learner is in its recorded lives and donations.
+
 Stdlib and NumPy only (no JAX).
 """
 
@@ -60,10 +63,11 @@ import numpy as np
 
 from maxtext.trainers.diloco.decoupled.mailbox import Envelope, MailboxChannel
 from maxtext.trainers.diloco.decoupled.policy import CompletionMode, ContinuationBudget, LearnerPolicyBase
-from maxtext.trainers.diloco.decoupled.policy import LearnerRecvResult, QuorumDecision, QuorumWait, SyncerPolicyBase
-from maxtext.trainers.diloco.decoupled.policy import ToLearnerT, ToSyncerT, completed_steps, fragment_for_syncer_step
-from maxtext.trainers.diloco.decoupled.policy import initial_syncer_timestamp, rejoin_from_peer
+from maxtext.trainers.diloco.decoupled.policy import LearnerRecvResult, LearnerState, QuorumDecision, QuorumWait
+from maxtext.trainers.diloco.decoupled.policy import SyncerPolicyBase, ToLearnerT, ToSyncerT, completed_steps
+from maxtext.trainers.diloco.decoupled.policy import fragment_for_syncer_step, initial_syncer_timestamp, rejoin_from_peer
 from maxtext.trainers.diloco.decoupled.simulator import LearnerEvent, TapeHeader, TapeRecord, check_tape_version
+from maxtext.trainers.diloco.decoupled.snapshot import ReplayItem
 from maxtext.trainers.diloco.decoupled.timestamps import CompositeTimestamp, INITIAL_STEP
 
 
@@ -465,6 +469,17 @@ class ReplaySyncerPolicy(SyncerPolicyBase[ToSyncerT, ToLearnerT]):
       self._rejoins[learner_id] += 1
     self._channel.notify_syncer()
 
+  def restore(self, syncer_ts: CompositeTimestamp, replays: Mapping[int, Sequence[ReplayItem[ToSyncerT]]]) -> None:
+    """Not supported: a replay always starts from the beginning of its tape.
+
+    Its position is more than a syncer timestamp: which lives, receives and donations of every learner are behind it,
+    which a coordinated snapshot does not record.
+
+    Raises:
+      ValueError: always.
+    """
+    raise ValueError("A replay cannot continue from a checkpoint; it replays its tape from the start.")
+
   def _poll(self, syncer_ts: CompositeTimestamp, now: float) -> QuorumDecision[ToSyncerT] | QuorumWait:
     step = completed_steps(syncer_ts.vector_ts.syncer_step)
     decisions = self._cfg.decisions
@@ -503,6 +518,8 @@ class ReplaySyncerPolicy(SyncerPolicyBase[ToSyncerT, ToLearnerT]):
         merged_tokens=decision.merged_tokens,
         syncer_ts=decision.syncer_ts,
         grace_wait_seconds=decision.grace_wait_seconds,
+        # Read after every mailbox peek above, as the other syncer policies do.
+        membership_epochs=self.membership_epochs,
     )
 
   def _oldest_needed(self, learner_id: int, failures: Sequence[int], rejoins: Sequence[int]) -> float:
@@ -639,6 +656,8 @@ class ReplayLearnerPolicy(LearnerPolicyBase[ToSyncerT, ToLearnerT]):
           updated_ts=current_ts,
           syncer_seen_learner_step=syncer_seen_learner_step,
           updates_to_apply=(),
+          start_state=LearnerState(current_ts, syncer_seen_learner_step),
+          states_after_updates=(),
           latest_syncer_key=max(current_ts.vector_ts.syncer_step, INITIAL_STEP) if latest is None else latest.order_key,
           may_start_next_step=not (complete or self._failed) and self._may_start(current_ts, syncer_seen_learner_step),
           needs_peer_recovery=self._failed and not complete and self.scheduled_recovery is not None,

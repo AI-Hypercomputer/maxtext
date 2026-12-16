@@ -123,11 +123,15 @@ class _SingleThreadReplay:
   `capture_donor_states`, donors never hand their states over.
   """
 
-  def __init__(self, cfg, seed, lagging=None, capture_donor_states=True):
+  def __init__(self, cfg, seed, lagging=None, capture_donor_states=True, checkpoint_period=None):
     self.cfg = cfg
     self.channel = SingleThreadChannel(_K)
     self.syncer = harness.Syncer(ReplaySyncerPolicy(cfg, self.channel), self.channel)
-    self.learners = [harness.Learner(ReplayLearnerPolicy(i, cfg, self.channel), self.channel, _P) for i in range(_K)]
+    self.learners = [
+        harness.Learner(ReplayLearnerPolicy(i, cfg, self.channel), self.channel, _P, checkpoint_period=checkpoint_period)
+        for i in range(_K)
+    ]
+    self._checkpoint_period = checkpoint_period
     self.channel.to_syncer[0].put(Envelope(0, INITIAL_STEP, self.learners[0].ts))  # As the trainer's learner 0 does.
     self.failed = [False] * _K
     self.applies = [[] for _ in range(_K)]
@@ -159,6 +163,8 @@ class _SingleThreadReplay:
         return False
       self.max_rejoin_lead = max(self.max_rejoin_lead, len(self.syncer.decisions) - 1 - recovery.donor_state[1])
       learner.ts, learner.seen = learner.policy.rejoin(self.handover.pop(recovery))
+      if self._checkpoint_period is not None:  # A new incarnation starts a new schedule.
+        learner.schedule = policy_lib.LearnerCheckpointSchedule(self._checkpoint_period)
       self._lives[i], self.failed[i] = self._lives[i] + 1, False
       self.syncer.policy.mark_learner_online(i)
       self._donate(i)
@@ -698,6 +704,41 @@ class DivergenceTest(absltest.TestCase):
     donor_ts = policy_lib.initial_learner_timestamp(_K, policy.scheduled_recovery.donor, _P)
     with self.assertRaisesRegex(ValueError, "must rejoin from"):
       policy.rejoin(donor_ts)
+
+
+class CheckpointContractTest(absltest.TestCase):
+  """The replay policies keep the coordinated-checkpoint contracts the other policies keep, but cannot restore."""
+
+  def test_receive_results_carry_the_state_after_every_applied_update(self):
+    result = _exact_token_result(dropout=True)
+    replay = _SingleThreadReplay(_replay_config(result.tape_header, result.tape), seed=13, checkpoint_period=2).run()
+    for learner in replay.learners:
+      self.assertTrue(learner.checkpoints, learner.id)
+      for step, checkpoint in learner.checkpoints.items():
+        # Saved as of its snapshot step, or before the receive that would have crossed it.
+        self.assertLessEqual(checkpoint.save.state.timestamp.vector_ts.syncer_step, step)
+    # The result of a learner that waits for the end of the replay has no update and keeps the learner's state.
+    learner = replay.learners[0]
+    done = learner.policy.recv_syncer_updates(learner.ts, learner.seen)
+    self.assertTrue(done.training_complete)
+    self.assertEqual((done.updates_to_apply, done.states_after_updates), ((), ()))
+    self.assertEqual(done.start_state, policy_lib.LearnerState(learner.ts, learner.seen))
+
+  def test_quorum_decisions_carry_the_membership_epochs(self):
+    result = _exact_token_result(dropout=True)
+    replay = _SingleThreadReplay(_replay_config(result.tape_header, result.tape), seed=14).run()
+    merged_epochs = set()
+    for decision, recorded in zip(replay.syncer.decisions, replay.cfg.decisions):
+      for i in decision.participating_envelopes:  # Each merged envelope was sent in the epoch its life had.
+        self.assertEqual(decision.membership_epochs[i], recorded.failures_before[i])
+        merged_epochs.add((i, decision.membership_epochs[i]))
+    self.assertIn((2, 1), merged_epochs)  # Learner 2 rejoined and was merged again, in its second epoch.
+
+  def test_syncer_rejects_a_restore(self):
+    result = _exact_token_result()
+    syncer = ReplaySyncerPolicy(_replay_config(result.tape_header, result.tape), SingleThreadChannel(_K))
+    with self.assertRaisesRegex(ValueError, "cannot continue from a checkpoint"):
+      syncer.restore(policy_lib.initial_syncer_timestamp(_K), {})
 
 
 class FailureProtocolTest(absltest.TestCase):
