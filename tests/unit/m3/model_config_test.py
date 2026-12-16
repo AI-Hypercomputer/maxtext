@@ -35,6 +35,7 @@ from maxtext.m3.infra import scan as m3_scan
 from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.models.deepseek_v3 import modeling_deepseek_v3
 from maxtext.m3.models.deepseek_v3.deepseek_v3_config import DeepseekV3Config
+from maxtext.m3.models.ergo.ergo_config import ErgoModelConfig
 from maxtext.m3.models.glm5_3_flash.glm5_config import Glm5ModelConfig
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5Model
 from maxtext.m3.models.granitemoe.granitemoe_config import GraniteMoeModelConfig
@@ -551,7 +552,13 @@ class ModelConfigTest(parameterized.TestCase):
 
     # A `MaxTextConfig` for a registered model converts back to its preset.
     common = ["", str(_REPO_ROOT / "src" / "maxtext" / "configs" / "base.yml"), "skip_jax_distributed_system=true"]
-    for model_name, extra in (("qwen3-0.6b", ()), ("qwen3-vl-2b", ("scan_layers=false",)), ("qwen3.8-flash-next", ())):
+    for model_name, extra in (
+        ("qwen3-0.6b", ()),
+        ("qwen3-vl-2b", ("scan_layers=false",)),
+        ("qwen3.8-flash-next", ()),
+        ("ergo-1.1t", ()),
+        ("ergo-mini", ()),
+    ):
       with self.subTest(model=model_name):
         preset = ModelConfig.from_model_name(model_name)
         py_cfg = pyconfig.initialize([*common, f"model_name={model_name}", *extra])
@@ -612,6 +619,74 @@ class ModelConfigTest(parameterized.TestCase):
       m3_models.create_model(
           ModelConfig.from_model_name("qwen3.8-flash-next"), _fsdp_mesh("qwen3.8-flash-next"), rngs=nnx.Rngs(0)
       )
+
+  def test_ergo_model_config_validators_and_conversions(self):
+    from maxtext.m3.configs.pyconfig_bridge import from_pyconfig  # pylint: disable=import-outside-toplevel
+
+    ergo = ErgoModelConfig.ergo_1_1t()
+    self.assertIs(ErgoModelConfig.from_config(ergo), ergo)
+    self.assertEqual((ergo.shared_experts, ergo.shared_intermediate_size), (2, 8192))
+    for bad_kw, msg in (
+        ({"num_attention_heads": 5, "num_key_value_heads": 2}, "divisible"),
+        ({"head_dim": 63}, "even for RoPE"),
+        ({"num_experts": 4, "num_experts_per_tok": 8}, "num_experts_per_tok"),
+        ({"num_hidden_layers": 6}, "num_hidden_layers"),
+        ({"num_dense_blocks": 2}, "num_dense_blocks"),
+        ({"global_attention_every_n_layers": 2}, "global_attention_every_n_layers"),
+        ({"shared_experts": 0}, "shared_experts >= 1"),
+        ({"shared_intermediate_size": 5000}, "multiple of"),
+    ):
+      with self.assertRaisesRegex(ValidationError, msg):
+        _with(ergo, **bad_kw)
+    with self.assertRaisesRegex(ValidationError, "conflicts"):
+      ErgoModelConfig(shared_experts=2, shared_intermediate_size=4096)
+
+    mini_s1 = ModelConfig.from_model_name("ergo-mini", shared_experts=1)
+    full_s1 = ModelConfig.from_model_name("ergo-1.1t", shared_experts=1)
+    mini_moe64 = ModelConfig.from_model_name("ergo-mini", moe_intermediate_size=64)
+    mini_s3 = ModelConfig.from_model_name("ergo-mini", shared_intermediate_size=384)
+    self.assertEqual((mini_s1.shared_experts, mini_s1.shared_intermediate_size), (1, 128))
+    self.assertEqual((full_s1.shared_experts, full_s1.shared_intermediate_size), (1, 4096))
+    self.assertEqual((mini_moe64.shared_experts, mini_moe64.shared_intermediate_size), (2, 128))
+    self.assertEqual((mini_s3.shared_experts, mini_s3.shared_intermediate_size), (3, 384))
+
+    base_yml = str(_REPO_ROOT / "src" / "maxtext" / "configs" / "base.yml")
+    for model_name, expected_shared_inter in (("ergo-1.1t", 4096), ("ergo-mini", 128)):
+      py_ovr = pyconfig.initialize(
+          [
+              "",
+              base_yml,
+              f"model_name={model_name}",
+              "skip_jax_distributed_system=true",
+              "override_model_config=true",
+              "shared_experts=1",
+          ]
+      )
+      bridge_cfg, _ = from_pyconfig(py_ovr)
+      self.assertEqual((bridge_cfg.shared_experts, bridge_cfg.shared_intermediate_size), (1, expected_shared_inter))
+      self.assertEqual(bridge_cfg.to_ergo_config().shared_intermediate_size, expected_shared_inter)
+
+    ns_none = ErgoModelConfig.from_config(
+        types.SimpleNamespace(moe_mlp_dim=192, shared_experts=2, shared_intermediate_size=None)
+    )
+    self.assertEqual(
+        (ns_none.moe_intermediate_size, ns_none.shared_experts, ns_none.shared_intermediate_size), (192, 2, 384)
+    )
+    ns_min = ErgoModelConfig.from_config(types.SimpleNamespace(hidden_size=256, num_hidden_layers=12, shared_experts=2))
+    self.assertEqual((ns_min.shared_experts, ns_min.shared_intermediate_size), (2, 8192))
+    ns_inter = ErgoModelConfig.from_config(types.SimpleNamespace(moe_mlp_dim=192, shared_intermediate_size=576))
+    self.assertEqual(
+        (ns_inter.moe_intermediate_size, ns_inter.shared_experts, ns_inter.shared_intermediate_size), (192, 3, 576)
+    )
+
+    with self.assertRaisesRegex(ValueError, "shared_experts >= 1"):
+      ErgoModelConfig.from_config({"shared_experts": 0, "base_moe_mlp_dim": 128})
+    with self.assertRaisesRegex(ValueError, "routed_bias_update_rate"):
+      ergo.to_ergo_config(TrainingConfig(routed_bias_update_rate=0.01))
+    rt_ergo = ErgoModelConfig.ergo_mini().to_ergo_config(
+        TrainingConfig(max_target_length=64, transforms=TransformConfig(scan_layers=False, remat_policy="full"))
+    )
+    self.assertEqual((rt_ergo.scan_layers, rt_ergo.remat_policy, rt_ergo.max_target_length), (False, "full", 64))
 
 
 if __name__ == "__main__":

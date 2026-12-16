@@ -1469,6 +1469,62 @@ class ErgoParityTest(parameterized.TestCase):
     self.assertIs(ret, stub)
     self.assertEqual(stub.calls, [("loss", m3_ergo.ergo_engine_loss_fn, True), ("gen", None)])
 
+  def test_ergo_pyconfig_and_registries(self):
+    """Verifies `ergo-1.1t`/`ergo-mini` registries and `base.yml` -> `ErgoConfig()` parity."""
+    from maxtext.configs import pyconfig  # pylint: disable=import-outside-toplevel
+    from maxtext.m3 import models as m3_models  # pylint: disable=import-outside-toplevel
+    from maxtext.m3.configs.pyconfig_bridge import from_pyconfig  # pylint: disable=import-outside-toplevel
+    from maxtext.m3.models.registry import MODEL_GARDEN_REGISTRY  # pylint: disable=import-outside-toplevel
+
+    for name in ("ergo-1.1t", "ergo-mini"):
+      self.assertIn(name, MODEL_GARDEN_REGISTRY)
+      self.assertIn(name, m3_models.MODEL_REGISTRY)
+      self.assertIn(name, m3_models.MODEL_SUPPORTED_MESH_AXES)
+      self.assertIn(name, m3_models.MODEL_EXPLICIT_SHARDING_SUPPORT)
+      self.assertIn(name, m3_models.MODEL_MOE_EXECUTOR_SUPPORT)
+      self.assertIn(name, m3_models.MODEL_FLOPS_REGISTRY)
+      self.assertIn(name, m3_models.MODEL_ENGINE_CONFIG_REGISTRY)
+
+    base_yml = str(_REPO_ROOT / "src" / "maxtext" / "configs" / "base.yml")
+    py_11t = pyconfig.initialize(["", base_yml, "model_name=ergo-1.1t", "skip_jax_distributed_system=true"])
+    self.assertTrue(py_11t.use_m3_model)
+    self.assertEqual(
+        m3_ergo.ErgoConfig.from_maxtext_config(py_11t),
+        dataclasses.replace(m3_ergo.ErgoConfig(), remat_policy="full", max_target_length=2048),
+    )
+
+    py_mini = pyconfig.initialize(
+        [
+            "",
+            base_yml,
+            "model_name=ergo-mini",
+            "skip_jax_distributed_system=true",
+            "override_model_config=true",
+            "dtype=float32",
+            "weight_dtype=float32",
+        ]
+    )
+    bridge_cfg, _ = from_pyconfig(py_mini)
+    self.assertIsInstance(bridge_cfg, m3_ergo.ErgoModelConfig)
+    self.assertEqual((bridge_cfg.compute_dtype.value, bridge_cfg.param_dtype.value), ("float32", "float32"))
+    one_dev = m3_sharding.create_mesh(devices=jax.devices()[:1])
+    with jax.sharding.set_mesh(one_dev):
+      tiny_cfg = m3_ergo.ErgoModelConfig.from_model_name(
+          "ergo-mini",
+          hidden_size=64,
+          num_hidden_layers=4,
+          num_attention_heads=4,
+          num_key_value_heads=2,
+          head_dim=16,
+          first_dense_intermediate_size=128,
+          moe_intermediate_size=32,
+          shared_intermediate_size=64,
+          vocab_size=128,
+      )
+      tiny_model = m3_models.create_model(tiny_cfg, one_dev, rngs=nnx.Rngs(0))
+      toks = jnp.ones((1, 4), dtype=jnp.int32)
+      self.assertEqual(nnx.jit(lambda m, t: m(t))(tiny_model, toks).shape, (1, 4, 128))
+
 
 if __name__ == "__main__":
   absltest.main()

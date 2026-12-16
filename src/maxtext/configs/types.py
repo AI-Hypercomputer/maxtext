@@ -299,6 +299,8 @@ ModelName = Literal[
     "envy-switch-large",
     "envy-switch-xxl",
     "glm5.3-flash",
+    "ergo-1.1t",
+    "ergo-mini",
     "granite-3.0-1b-a400m",
     "ming-3.0-audio-tiny",
     "ming-3.0-audio-tiny-talker",
@@ -11610,6 +11612,8 @@ class MaxTextConfig(
       raise ValueError(
           "granite-3.0-1b-a400m requires use_m3_model=True; legacy decoder_block is not supported for GraniteMoe."
       )
+    if self.model_name in ("ergo-1.1t", "ergo-mini") and not self.use_m3_model:
+      raise ValueError(f"{self.model_name} requires use_m3_model=True; legacy decoder_block is not supported for Ergo.")
     self.validate_ce_bf16_logits_residual(self)
     self.validate_query_proj_kernel_gather_once(self)
     self.validate_gather_scanned_kernels_once(self)
