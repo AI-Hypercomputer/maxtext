@@ -234,7 +234,7 @@ class DeepstackEmbeddingsTest(unittest.TestCase):
         del deterministic
         # input_images shape: (1, 3, 1, 4, 4) -> 48 values -> (1, 4, 4) embeddings
         base = input_images.reshape(1, 4, 12)[:, :, :4]
-        return base, [base + 10.0, base + 20.0], None
+        return base, [base + 10.0, base + 20.0]
 
     handler = multimodal.Qwen3VLMultimodalHandler()
     model = types.SimpleNamespace(vision_encoder=_StubVisionEncoder())
@@ -277,7 +277,7 @@ class DeepstackEmbeddingsTest(unittest.TestCase):
 
       def __call__(self, input_images, deterministic=True):
         del deterministic
-        return input_images.reshape(1, 4, 12)[:, :, :4], None, None
+        return input_images.reshape(1, 4, 12)[:, :, :4], None
 
     handler = multimodal.Qwen3VLMultimodalHandler()
     model = types.SimpleNamespace(vision_encoder=_StubVisionEncoder())

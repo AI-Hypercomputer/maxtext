@@ -112,7 +112,7 @@ class Qwen3VLMultimodalHandler:
       )
 
       with mesh, logical_axis_rules(maxtext_config.logical_axis_rules):
-        image_embeddings, deepstack_features, _ = model.vision_encoder(input_images=input_images, deterministic=True)
+        image_embeddings, deepstack_features = model.vision_encoder(input_images=input_images, deterministic=True)
       # vLLM carries one array per image from here to the decoder, so the deepstack features of each layer ride
       # in extra columns next to the token embeddings.
       embeddings.append(jnp.concatenate([image_embeddings, *(deepstack_features or ())], axis=-1).squeeze(0))
