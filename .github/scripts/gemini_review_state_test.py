@@ -1072,13 +1072,14 @@ class ReviewMemoryTest(unittest.TestCase):
     self.assertEqual(big_mode["mode"], "full")
     self.assertEqual(big_mode["memory_files"], ["tests_ci.md"])
 
-  def test_rank_memory_files_handles_unlisted_rule_without_keyerror(self):
-    extra_rules = list(state._MEMORY_RULES) + [
+  def test_select_memory_files_handles_unlisted_rule_without_keyerror(self):
+    extra_rules = [
+        ("tests_ci.md", re.compile(r"(^|/)tests/")),
         ("z_extra.md", re.compile(r"(^|/)z_extra/")),
         ("a_extra.md", re.compile(r"(^|/)a_extra/")),
     ]
     with mock.patch.object(state, "_MEMORY_RULES", extra_rules):
-      ranked = state._rank_memory_files(["z_extra/foo.py", "a_extra/bar.py", "tests/unit/x_test.py"])
+      ranked = state.select_memory_files(["z_extra/foo.py", "a_extra/bar.py", "tests/unit/x_test.py"], max_slices=None)
     self.assertEqual(ranked, ["tests_ci.md", "a_extra.md", "z_extra.md"])
 
 
