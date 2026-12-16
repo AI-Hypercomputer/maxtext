@@ -28,7 +28,9 @@ Failure model (§3.3, with TPU pods as the paper's slices):
   merges with the outage it ends (an interruption then has no effect, an outage extends it).
 * Every change of a learner's pods, a loss or a return, stalls that learner for `elastic_reconfig_seconds` (downsize,
   upsize). A change during a stall restarts the reconfiguration, so overlapping stalls merge.
-* A learner with fewer pods steps at the same speed on a proportionally smaller batch (§3.3).
+* A learner with fewer pods steps at the same speed on a proportionally smaller batch (§3.3). A learner's token
+  fraction (`SimulatorConfig.learner_token_fractions`) shrinks its batch for the whole run, as if it trained on fewer
+  chips at the same step time; its token weights and its share of a token budget shrink with it.
 * A learner that loses every pod loses its state and goes offline; once a pod returns it restarts (one
   reconfiguration) and copies a peer's state (`peer_recovery_seconds`). As in §E.3 the peer must have applied every
   outer step the learner's mailbox lost when it went offline (the transfer waits for one to); then the buffered
@@ -38,6 +40,10 @@ Failure model (§3.3, with TPU pods as the paper's slices):
 Goodput counts the tokens the syncer merged plus the work that learners still holding their state did up to the end
 (what a warm-down would merge), over the tokens the fault-free cluster processes in the same time. Work a learner loses
 with its state before it is merged never counts.
+
+The tape (`SimulationResult.tape`) holds, per outer step, the decision and what the learners did since the previous one
+(`LearnerEvent`s); with its header (`SimulationResult.tape_header`, the run's settings) that is everything
+`replay_policy` needs to replay the run's quorums against real learners.
 
 Time model: the policy config counts inner steps, as a trainer's does; the simulator runs the policies on policy steps
 of `inner_steps_per_policy_step` inner steps (N), which must divide the send spacing and overlap (and the lockstep
@@ -49,13 +55,13 @@ exact inner-step model.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import dataclasses
 import functools
 import heapq
 import json
 import math
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 import numpy as np
 
@@ -69,6 +75,7 @@ from maxtext.trainers.diloco.decoupled.timestamps import CompositeTimestamp, Com
 from maxtext.trainers.diloco.decoupled.weighted_metrics import OuterStepTelemetry, outer_step_telemetry
 
 _SECONDS_PER_DAY = 86400.0
+TAPE_VERSION = 1  # Of `TapeHeader` and the records after it.
 _ANY_KEY = -10  # Below every order key: `peek_all_since(_ANY_KEY)` lists a whole mailbox.
 
 
@@ -109,6 +116,7 @@ class SimulatorConfig:
     duration_seconds: Simulated time, unless the policy's budget completes first.
     seed: Seed of the failure process; the same seed gives the same pod interruptions and returns for every K.
     learner_slowdowns: Empty, or per learner a factor >= 1 on its step time (a straggler).
+    learner_token_fractions: Empty, or per learner a factor in (0, 1] on its tokens per step for the whole run.
     outages: Scheduled pod outages, on top of the interruptions.
   """
 
@@ -127,6 +135,7 @@ class SimulatorConfig:
   duration_seconds: float = _SECONDS_PER_DAY
   seed: int = 0
   learner_slowdowns: tuple[float, ...] = ()
+  learner_token_fractions: tuple[float, ...] = ()
   outages: tuple[PodOutage, ...] = ()
 
   def __post_init__(self):
@@ -142,6 +151,8 @@ class SimulatorConfig:
       raise ValueError(f"Durations, rates and token counts must be finite and non-negative (scales positive): {self}.")
     if self.inner_steps_per_policy_step < 1 or not all(math.isfinite(s) and s >= 1 for s in self.learner_slowdowns):
       raise ValueError("inner_steps_per_policy_step and every learner slowdown must be finite and >= 1.")
+    if not all(0 < f <= 1 for f in self.learner_token_fractions):  # False for NaN.
+      raise ValueError(f"Every learner token fraction must be in (0, 1]: {self.learner_token_fractions}.")
     for outage in self.outages:
       if outage.num_pods < 1 or outage.first_pod < 0 or outage.first_pod + outage.num_pods > self.num_pods:
         raise ValueError(f"{outage} must lie within the cluster's {self.num_pods} pods.")
@@ -153,14 +164,87 @@ class SimulatorConfig:
     return self.total_chips // self.chips_per_pod
 
 
+class TapeHeader(TypedDict):
+  """First line of a tape file: the settings of the simulated run, which a replaying run must share.
+
+  `steps_between_syncs` and `overlap_steps` count inner steps, as the policy config does; `token_fractions` holds every
+  learner's static token fraction (`SimulatorConfig.learner_token_fractions`, 1 when not set).
+  """
+
+  version: int
+  num_learners: int
+  num_fragments: int
+  steps_between_syncs: int
+  overlap_steps: int
+  inner_steps_per_policy_step: int
+  token_fractions: list[float]
+  seed: int
+
+
+class ApplyEvent(TypedDict):
+  """Learner `learner`, after its step `learner_step`, applied the outer steps up to `syncer_step` (in one receive)."""
+
+  kind: Literal["apply"]
+  learner: int
+  learner_step: int
+  syncer_step: int
+
+
+class OfflineEvent(TypedDict):
+  """Learner `learner` lost its state after its step `learner_step`; the step under way, if any, is lost too."""
+
+  kind: Literal["offline"]
+  learner: int
+  learner_step: int
+
+
+class OnlineEvent(TypedDict):
+  """Learner `learner` copied learner `donor`'s state and rejoined (`policy.rejoin_from_peer`).
+
+  The donor's state: after its step `donor_learner_step`, with the outer steps up to `donor_syncer_step` applied, in its
+  life `donor_rejoins` (how many times it had rejoined itself; a rejoined learner's step numbers restart from its last
+  merged step). `merged_syncer_step` is the newest outer step decided at the time (-1: none), whose `syncer_ts` the
+  rejoined timestamp is built from.
+  """
+
+  kind: Literal["online"]
+  learner: int
+  donor: int
+  donor_rejoins: int
+  donor_learner_step: int
+  donor_syncer_step: int
+  merged_syncer_step: int
+
+
+class TokensEvent(TypedDict):
+  """Learner `learner`'s step `learner_step` processed `token_fraction` of a full-batch step's tokens, and so do its later
+  steps until the next such event (pods lost or returned; recorded when the fraction changes, starting from the
+  header's static one, and carried across a rejoin)."""
+
+  kind: Literal["tokens"]
+  learner: int
+  learner_step: int
+  token_fraction: float
+
+
+LearnerEvent = ApplyEvent | OfflineEvent | OnlineEvent | TokensEvent
+
+
 class TapeRecord(TypedDict):
-  """JSON form of one outer step: the decision a replay would repeat."""
+  """JSON form of one outer step: the decision a replay repeats, and what learners did since the previous outer step.
+
+  The outer step's index and fragment are `syncer_ts`'s syncer entry and `fragment_id`; each participant's merged
+  envelope is the one of the learner step its clock entry holds. Learner steps count the simulator's policy steps (inner
+  steps when `inner_steps_per_policy_step` is 1). Events after the last outer step are not recorded.
+  """
 
   wall_clock_seconds: float
   syncer_ts: CompositeTimestampDict  # Clock entry i: the step of learner i's merged envelope.
   participants: list[int]
   weights: list[float]
+  merged_tokens: float
   grace_wait_seconds: float
+  learner_events: list[LearnerEvent]  # In the order they happened.
 
 
 @dataclasses.dataclass(frozen=True)
@@ -173,6 +257,7 @@ class SimulationResult:
       over the fault-free cluster's tokens in `end_seconds`.
     telemetry: Per outer step, from `weighted_metrics.outer_step_telemetry`.
     tape: Per outer step, the decision in JSON form.
+    tape_header: The settings of the run, which a replay must share.
     learner_steps: Policy steps each learner completed.
     learner_blocked_seconds: Per learner, time spent waiting on the syncer (the overlap bound).
     max_updates_applied_at_once: Most syncer updates a learner applied in one receive (> 1: it caught up).
@@ -186,6 +271,7 @@ class SimulationResult:
   token_goodput: float
   telemetry: tuple[OuterStepTelemetry, ...]
   tape: tuple[TapeRecord, ...]
+  tape_header: TapeHeader
   learner_steps: tuple[int, ...]
   learner_blocked_seconds: tuple[float, ...]
   max_updates_applied_at_once: int
@@ -214,15 +300,33 @@ class SimulationResult:
     return len(self.recovery_seconds)
 
 
-def save_tape_jsonl(tape: Sequence[TapeRecord], path: str) -> None:
+def check_tape_version(header: Mapping[str, object]) -> None:
+  """Raises ValueError unless `header` is a `TapeHeader` of `TAPE_VERSION`."""
+  if "version" not in header:
+    raise ValueError(f"Unsupported tape version: no header line (version {TAPE_VERSION} tapes start with one).")
+  if header["version"] != TAPE_VERSION:
+    raise ValueError(f"Unsupported tape version {header['version']!r}; this code reads version {TAPE_VERSION}.")
+
+
+def save_tape_jsonl(header: TapeHeader, tape: Sequence[TapeRecord], path: str) -> None:
+  """Writes `header`, then one record per line."""
   with open(path, "w", encoding="utf-8") as f:
-    for record in tape:
-      f.write(json.dumps(record) + "\n")
+    for line in (header, *tape):
+      f.write(json.dumps(line) + "\n")
 
 
-def load_tape_jsonl(path: str) -> list[TapeRecord]:
+def load_tape_jsonl(path: str) -> tuple[TapeHeader, list[TapeRecord]]:
+  """Reads a tape written by `save_tape_jsonl`.
+
+  Raises:
+    ValueError: if the file is empty or does not start with a header of `TAPE_VERSION`.
+  """
   with open(path, encoding="utf-8") as f:
-    return [json.loads(line) for line in f]
+    lines = [json.loads(line) for line in f]
+  if not lines:
+    raise ValueError(f"The tape file {path} is empty.")
+  check_tape_version(lines[0])
+  return lines[0], lines[1:]
 
 
 @dataclasses.dataclass
@@ -234,6 +338,8 @@ class _Learner:
   seen: int  # `syncer_seen_learner_step` of the last receive.
   pods: int  # Pods currently in.
   step_seconds: float  # Running time of one policy step.
+  token_fraction: float  # Share of its full batch it trains on whatever its pods.
+  recorded_fraction: float  # Token fraction of its steps as of the last `TokensEvent` (or the static one).
   stalled_until: float = 0.0
   lost_state_at: float | None = None  # Set while offline (no state) until the learner rejoins.
   lost_through: int = INITIAL_STEP  # The newest outer step its mailbox held when it lost its state.
@@ -247,6 +353,7 @@ class _Learner:
   blocked_seconds: float = 0.0
   step_epoch: int = 0  # Invalidates a scheduled step end once the learner pauses.
   life_epoch: int = 0  # Invalidates a scheduled restart or recovery once the learner loses its pods again.
+  rejoins: int = 0  # Peer recoveries it rejoined from, i.e. which of its lives it is in.
 
 
 def _in_policy_steps(
@@ -275,8 +382,20 @@ class _Simulation:
     if cfg.num_pods % num_learners:
       raise ValueError(f"{cfg.num_pods} pods cannot be split evenly across {num_learners} learners.")
     slowdowns = cfg.learner_slowdowns or (1.0,) * num_learners
-    if len(slowdowns) != num_learners:
-      raise ValueError(f"learner_slowdowns must have one entry per learner ({num_learners}): {slowdowns}.")
+    token_fractions = cfg.learner_token_fractions or (1.0,) * num_learners
+    for name, values in (("learner_slowdowns", slowdowns), ("learner_token_fractions", token_fractions)):
+      if len(values) != num_learners:
+        raise ValueError(f"{name} must have one entry per learner ({num_learners}): {values}.")
+    self._tape_header = TapeHeader(
+        version=TAPE_VERSION,
+        num_learners=num_learners,
+        num_fragments=policy_cfg.num_fragments,
+        steps_between_syncs=policy_cfg.steps_between_syncs,
+        overlap_steps=policy_cfg.overlap_steps,
+        inner_steps_per_policy_step=cfg.inner_steps_per_policy_step,
+        token_fractions=[float(f) for f in token_fractions],
+        seed=cfg.seed,
+    )
     policy_cfg = _in_policy_steps(policy_cfg, cfg.inner_steps_per_policy_step)
     self._cfg = cfg
     self._num_learners = num_learners
@@ -297,6 +416,8 @@ class _Simulation:
             seen=INITIAL_STEP,
             pods=self._pods_per_learner,
             step_seconds=step_seconds * slowdowns[p.learner_id],
+            token_fraction=token_fractions[p.learner_id],
+            recorded_fraction=token_fractions[p.learner_id],
         )
         for p in policies
     ]
@@ -311,6 +432,7 @@ class _Simulation:
     self._end: float | None = None
     self._telemetry: list[OuterStepTelemetry] = []
     self._tape: list[TapeRecord] = []
+    self._learner_events: list[LearnerEvent] = []  # Since the last outer step.
     self._recovery_seconds: list[float] = []
     self._awaiting_donor: set[int] = set()  # Restarted learners waiting for a peer that can bring them up to date.
     self._all_lost_at: float | None = None
@@ -353,6 +475,7 @@ class _Simulation:
         token_goodput=useful_tokens / ideal_tokens,
         telemetry=tuple(self._telemetry),
         tape=tuple(self._tape),
+        tape_header=self._tape_header,
         learner_steps=tuple(s.steps for s in self._learners),
         learner_blocked_seconds=tuple(
             s.blocked_seconds + (0.0 if s.blocked_since is None else end - s.blocked_since) for s in self._learners
@@ -425,10 +548,13 @@ class _Simulation:
 
   # Learner compute.
 
+  def _full_step_tokens(self) -> float:
+    """Tokens of one policy step of a learner on its share of the global batch."""
+    return self._cfg.tokens_per_inner_step / self._num_learners * self._cfg.inner_steps_per_policy_step
+
   def _rate(self, s: _Learner) -> float:
-    """Tokens per running second: the learner's share of the global batch, shrunk by its missing pods."""
-    full = self._cfg.tokens_per_inner_step / self._num_learners * self._cfg.inner_steps_per_policy_step
-    return full * s.pods / self._pods_per_learner / s.step_seconds
+    """Tokens per running second: a full-batch step's, shrunk by the learner's token fraction and missing pods."""
+    return self._full_step_tokens() * s.token_fraction * s.pods / self._pods_per_learner / s.step_seconds
 
   def _resume(self, s: _Learner, learner_id: int, now: float) -> None:
     if s.in_step and s.running_since is None and s.lost_state_at is None and now >= s.stalled_until:
@@ -451,6 +577,18 @@ class _Simulation:
     self._pause(s, now)
     s.in_step, s.steps = False, s.steps + 1
     s.ts = policy_lib.after_learner_step(s.ts, learner_id, s.step_tokens)
+    fraction = s.step_tokens / self._full_step_tokens()
+    # A step resumed at an arbitrary time accrues its tokens with rounding error, which is not a change of batch.
+    if not math.isclose(fraction, s.recorded_fraction, rel_tol=1e-9):
+      s.recorded_fraction = fraction
+      self._learner_events.append(
+          TokensEvent(
+              kind="tokens",
+              learner=learner_id,
+              learner_step=s.ts.vector_ts.learner_step(learner_id),
+              token_fraction=fraction,
+          )
+      )
     s.step_tokens = 0.0
     if s.policy.should_send_after_step(s.ts.vector_ts.learner_step(learner_id)):
       mailbox = self._channel.to_syncer[learner_id]
@@ -469,6 +607,15 @@ class _Simulation:
       self._push(now, self._on_restarted, learner_id, s.life_epoch)  # Its pods are fine: recover without a restart.
       return False
     self._max_applied = max(self._max_applied, len(result.updates_to_apply))
+    if result.updates_to_apply:
+      self._learner_events.append(
+          ApplyEvent(
+              kind="apply",
+              learner=learner_id,
+              learner_step=s.ts.vector_ts.learner_step(learner_id),
+              syncer_step=result.updates_to_apply[-1].order_key,
+          )
+      )
     s.ts, s.seen = result.updated_ts, result.syncer_seen_learner_step
     if result.may_start_next_step:
       if s.blocked_since is not None:
@@ -491,6 +638,9 @@ class _Simulation:
     if s.blocked_since is not None:
       s.blocked_seconds += now - s.blocked_since
       s.blocked_since = None
+    self._learner_events.append(
+        OfflineEvent(kind="offline", learner=learner_id, learner_step=s.ts.vector_ts.learner_step(learner_id))
+    )
     # Every delivered outer step went to its mailbox, which the reset clears: a donor must have applied the newest.
     s.lost_state_at, s.lost_through = now, self._syncer_ts.vector_ts.syncer_step
     s.in_step, s.step_tokens = False, 0.0  # The step under way is lost too.
@@ -539,7 +689,20 @@ class _Simulation:
       self._awaiting_donor.add(learner_id)
       return
     # The syncer's newest timestamp, so that the rejoined clock and total cover an outer step still in flight too.
-    s.ts, s.seen = policy_lib.rejoin_from_peer(self._learners[donor].ts, learner_id, self._merged_ts)
+    donor_ts = self._learners[donor].ts
+    s.ts, s.seen = policy_lib.rejoin_from_peer(donor_ts, learner_id, self._merged_ts)
+    self._learner_events.append(
+        OnlineEvent(
+            kind="online",
+            learner=learner_id,
+            donor=donor,
+            donor_rejoins=self._learners[donor].rejoins,
+            donor_learner_step=donor_ts.vector_ts.learner_step(donor),
+            donor_syncer_step=donor_ts.vector_ts.syncer_step,
+            merged_syncer_step=self._merged_ts.vector_ts.syncer_step,
+        )
+    )
+    s.rejoins += 1
     lost_at = s.lost_state_at
     s.lost_state_at, s.restarting, s.stalled_until = None, False, now
     self._syncer.mark_learner_online(learner_id)
@@ -572,9 +735,12 @@ class _Simulation:
             syncer_ts=result.syncer_ts.to_dict(),
             participants=sorted(result.participating_envelopes),
             weights=[float(w) for w in result.weights],
+            merged_tokens=result.merged_tokens,
             grace_wait_seconds=result.grace_wait_seconds,
+            learner_events=self._learner_events,
         )
     )
+    self._learner_events = []
     self._in_flight = result
     self._push(now + self._cfg.outer_step_seconds, self._on_deliver)
 
