@@ -1,0 +1,300 @@
+# Copyright 2023–2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Keeps custom fields on AI-Hypercomputer Project #1 (M3) in sync for PRs
+# already in the project (membership and Status transitions are handled by
+# Project #1's built-in workflows):
+# - Updates "PR Author" (MULTI_SELECT field, auto-adding new authors).
+# - Updates "Active Reviewers" (MULTI_SELECT field of non-bot, non-author
+#   reviewers who approved, reviewed, or commented, auto-adding new reviewers).
+#
+# Requires repository secret `M3_PROJECT_TOKEN` (a PAT or GitHub App token with
+# Organization Projects Read & Write permission and repository pull-request read
+# permission), because the default `GITHUB_TOKEN` cannot access org-level Projects v2.
+
+name: Sync M3 Project Board
+
+on:
+  # zizmor: ignore[dangerous-triggers] Never checks out or executes PR code; only reads PR metadata
+  # and updates AI-Hypercomputer Project #1 fields via numeric PR IDs.
+  pull_request_target:
+    types: [labeled, synchronize, reopened, ready_for_review]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  issue_comment:
+    types: [created, edited, deleted]
+  workflow_dispatch:
+    inputs:
+      pull_number:
+        description: "Pull request number"
+        required: true
+        type: number
+
+permissions: {}
+
+concurrency:
+  group: sync-m3-project-${{ github.event.pull_request.number || github.event.issue.number || inputs.pull_number }}
+  cancel-in-progress: false
+
+jobs:
+  SyncM3Project:
+    if: >-
+      (github.event_name != 'issue_comment' || github.event.issue.pull_request != null) &&
+      (github.event_name != 'pull_request_target' || github.event.action != 'labeled' || github.event.label.name == 'm3')
+    permissions:
+      pull-requests: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Sync PR Author and Active Reviewers in M3 Project #1
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        env:
+          HAS_PROJECT_TOKEN: ${{ secrets.M3_PROJECT_TOKEN != '' }}
+        with:
+          github-token: ${{ secrets.M3_PROJECT_TOKEN || github.token }}
+          script: |
+            if (process.env.HAS_PROJECT_TOKEN !== 'true') {
+              core.notice('M3_PROJECT_TOKEN secret is not configured; skipping M3 Project sync.');
+              return;
+            }
+
+            const pull_number =
+              context.payload.pull_request?.number ??
+              context.payload.issue?.number ??
+              Number(context.payload.inputs?.pull_number);
+            if (!Number.isInteger(pull_number) || pull_number <= 0) {
+              core.setFailed('No valid pull request number in event payload');
+              return;
+            }
+
+            const PROJECT_ID = 'PVT_kwDOCsnZxs4BwIKS';
+            const AUTHOR_FIELD_ID = 'PVTMSF_lADOCsnZxs4BwIKSzhuGM3s';
+            const REVIEWERS_FIELD_ID = 'PVTMSF_lADOCsnZxs4BwIKSzhuGOcc';
+            const OPTION_COLORS = ['BLUE', 'GREEN', 'PURPLE', 'ORANGE', 'PINK', 'YELLOW', 'GRAY', 'RED'];
+
+            const BOT_LOGINS = new Set([
+              'copybara-service',
+              'google-cla',
+              'gemini-code-assist',
+              'github-actions',
+              'dependabot',
+              'mergify',
+              'coderabbitai',
+              'codecov',
+              'codecov-commenter',
+              'googlebot',
+              'cla-bot',
+            ]);
+
+            const isBot = (author) => {
+              if (!author || !author.login) return true;
+              if (author.__typename === 'Bot') return true;
+              const low = author.login.toLowerCase();
+              return low.endsWith('[bot]') || low.endsWith('-bot') || BOT_LOGINS.has(low);
+            };
+
+            const prQuery = `
+              query($owner: String!, $repo: String!, $pull_number: Int!) {
+                repository(owner: $owner, name: $repo) {
+                  pullRequest(number: $pull_number) {
+                    author { login }
+                    projectItems(first: 20) {
+                      nodes {
+                        id
+                        authorVal: fieldValueByName(name: "PR Author") {
+                          ... on ProjectV2ItemFieldMultiSelectValue {
+                            options { name }
+                          }
+                        }
+                        reviewersVal: fieldValueByName(name: "Active Reviewers") {
+                          ... on ProjectV2ItemFieldMultiSelectValue {
+                            options { name }
+                          }
+                        }
+                        project {
+                          id
+                          authorField: field(name: "PR Author") {
+                            ... on ProjectV2MultiSelectField {
+                              id
+                              multiSelectOptions { id name color description }
+                            }
+                          }
+                          reviewersField: field(name: "Active Reviewers") {
+                            ... on ProjectV2MultiSelectField {
+                              id
+                              multiSelectOptions { id name color description }
+                            }
+                          }
+                        }
+                      }
+                    }
+                    reviews(first: 100) {
+                      nodes {
+                        state
+                        author { __typename login }
+                      }
+                    }
+                    comments(first: 100) {
+                      nodes {
+                        author { __typename login }
+                      }
+                    }
+                  }
+                }
+              }
+            `;
+
+            const fetchPr = async () => {
+              const { repository: { pullRequest } } = await github.graphql(prQuery, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number,
+              });
+              const existingItem = (pullRequest.projectItems?.nodes || []).find(
+                (item) => item?.project?.id === PROJECT_ID
+              );
+              return { pullRequest, existingItem };
+            };
+
+            let { pullRequest, existingItem } = await fetchPr();
+            // On `labeled` (m3), Project #1's built-in Auto-add workflow adds the PR asynchronously;
+            // wait briefly and re-check once so PR Author / Active Reviewers populate immediately.
+            if (!existingItem && context.eventName === 'pull_request_target' && context.payload.action === 'labeled') {
+              await new Promise((resolve) => setTimeout(resolve, 10000));
+              ({ pullRequest, existingItem } = await fetchPr());
+            }
+
+            if (!existingItem) {
+              core.info(`PR #${pull_number} is not in M3 Project #1; skipping.`);
+              return;
+            }
+
+            const itemId = existingItem.id;
+            const syncMultiSelectField = async (fieldId, existingOptions, names) => {
+              if (names.length === 0) {
+                await github.graphql(
+                  `mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!) {
+                    clearProjectV2ItemFieldValue(input: {
+                      projectId: $projectId,
+                      itemId: $itemId,
+                      fieldId: $fieldId
+                    }) { projectV2Item { id } }
+                  }`,
+                  { projectId: PROJECT_ID, itemId, fieldId }
+                );
+                return;
+              }
+
+              let opts = existingOptions || [];
+              const existingNames = new Set(opts.map((o) => o.name));
+              const missing = names.filter((n) => !existingNames.has(n));
+
+              if (missing.length > 0) {
+                const updatedOptions = [
+                  ...opts.map((o) => ({
+                    id: o.id,
+                    name: o.name,
+                    color: o.color || 'GRAY',
+                    description: o.description || '',
+                  })),
+                  ...missing.map((name, idx) => ({
+                    name,
+                    color: OPTION_COLORS[(opts.length + idx) % OPTION_COLORS.length],
+                    description: '',
+                  })),
+                ];
+                const updatedField = await github.graphql(
+                  `mutation($fieldId: ID!, $options: [ProjectV2MultiSelectFieldOptionInput!]) {
+                    updateProjectV2Field(input: {
+                      fieldId: $fieldId,
+                      multiSelectOptions: $options
+                    }) {
+                      projectV2Field {
+                        ... on ProjectV2MultiSelectField {
+                          multiSelectOptions { id name }
+                        }
+                      }
+                    }
+                  }`,
+                  { fieldId, options: updatedOptions }
+                );
+                opts = updatedField.updateProjectV2Field.projectV2Field.multiSelectOptions || [];
+              }
+
+              const nameToId = new Map(opts.map((o) => [o.name, o.id]));
+              const optionIds = names.map((n) => nameToId.get(n)).filter(Boolean);
+              if (optionIds.length > 0) {
+                await github.graphql(
+                  `mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionIds: [String!]!) {
+                    updateProjectV2ItemFieldValue(input: {
+                      projectId: $projectId,
+                      itemId: $itemId,
+                      fieldId: $fieldId,
+                      value: { multiSelectOptionIds: $optionIds }
+                    }) { projectV2Item { id } }
+                  }`,
+                  { projectId: PROJECT_ID, itemId, fieldId, optionIds }
+                );
+              }
+            };
+
+            const prAuthor = pullRequest.author?.login || 'ghost';
+            const prAuthorLow = prAuthor.toLowerCase();
+
+            const activeReviewersSet = new Set();
+            for (const r of pullRequest.reviews?.nodes || []) {
+              if (r?.state === 'PENDING') continue;
+              if (!isBot(r?.author) && r.author.login.toLowerCase() !== prAuthorLow) {
+                activeReviewersSet.add(r.author.login);
+              }
+            }
+            for (const c of pullRequest.comments?.nodes || []) {
+              if (!isBot(c?.author) && c.author.login.toLowerCase() !== prAuthorLow) {
+                activeReviewersSet.add(c.author.login);
+              }
+            }
+            const activeReviewers = Array.from(activeReviewersSet)
+              .sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+
+            const currentAuthors = (existingItem.authorVal?.options || []).map((o) => o.name);
+            const currentReviewers = (existingItem.reviewersVal?.options || []).map((o) => o.name);
+            const currentReviewersSet = new Set(currentReviewers);
+            const hasNewReviewer = activeReviewers.some((r) => !currentReviewersSet.has(r));
+
+            let updatedAuthor = false;
+            if (currentAuthors.length === 0) {
+              await syncMultiSelectField(
+                AUTHOR_FIELD_ID,
+                existingItem.project?.authorField?.multiSelectOptions,
+                [prAuthor]
+              );
+              updatedAuthor = true;
+            }
+
+            let updatedReviewers = false;
+            if (hasNewReviewer) {
+              const mergedReviewers = Array.from(new Set([...currentReviewers, ...activeReviewers]))
+                .sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+              await syncMultiSelectField(
+                REVIEWERS_FIELD_ID,
+                existingItem.project?.reviewersField?.multiSelectOptions,
+                mergedReviewers
+              );
+              updatedReviewers = true;
+            }
+
+            core.info(
+              `Synced M3 PR #${pull_number}: updated_author=${updatedAuthor}, updated_reviewers=${updatedReviewers}, active_reviewers=[${activeReviewers.join(', ')}]`
+            );
