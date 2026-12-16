@@ -1299,6 +1299,10 @@ class AdamPaxLowMemoryTest(parameterized.TestCase):
             "['moe_block']['MoeBlock_0']['wo']",
         },
     )
+    # te_moe_cudnn_native_weight_layout stores the fused FC1 weight as `wi_cudnn_native`.
+    native = {"moe_block": {"MoeBlock_0": {"wi_cudnn_native": jnp.ones((2, 16, 4), jnp.float32)}}}
+    path = jax.tree_util.tree_flatten_with_path(native)[0][0][0]
+    self.assertTrue(optimizers._is_routed_moe_expert_path(path))
 
   @parameterized.parameters("nearest", "kahan", "stochastic")
   def test_moe_expert_lr_multiplier_scales_only_routed_experts(self, rounding):

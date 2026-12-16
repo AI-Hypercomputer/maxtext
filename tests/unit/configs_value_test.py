@@ -403,6 +403,47 @@ class ConfigTest(absltest.TestCase):
     ):
       types.MaxTextConfig(**common_config, te_moe_disable_cudnn_gmm_fusion=True)
 
+  def test_te_moe_cudnn_native_weight_layout_requires_te_moe_block_and_prefuse(self):
+    common_config = {
+        "run_name": "test",
+        "num_experts": 2,
+        "base_moe_mlp_dim": 7168,
+        "first_num_dense_layers": 1,
+        "sparse_matmul": True,
+        "te_gmm_quantization": "te_mxfp8",
+        "override_logical_axis_rules": True,
+    }
+
+    self.assertFalse(types.MaxTextConfig(**common_config).te_moe_cudnn_native_weight_layout)
+    self.assertTrue(
+        types.MaxTextConfig(
+            **common_config, te_moe_block=True, prefuse_moe_weights=True, te_moe_cudnn_native_weight_layout=True
+        ).te_moe_cudnn_native_weight_layout
+    )
+    for overrides in ({"prefuse_moe_weights": True}, {"te_moe_block": True, "prefuse_moe_weights": False}):
+      with self.assertRaisesRegex(
+          pydantic.ValidationError,
+          "te_moe_cudnn_native_weight_layout=True requires te_moe_block=True and prefuse_moe_weights=True",
+      ):
+        types.MaxTextConfig(**common_config, **overrides, te_moe_cudnn_native_weight_layout=True)
+    native = {"te_moe_block": True, "prefuse_moe_weights": True, "te_moe_cudnn_native_weight_layout": True}
+    # The divisibility check uses the effective MoE mlp dim: padded_base_moe_mlp_dim when set.
+    for overrides, bad_dim in (({"base_moe_mlp_dim": 7160}, 7160), ({"padded_base_moe_mlp_dim": 7180}, 7180)):
+      with self.subTest(overrides=overrides):
+        with self.assertRaisesRegex(pydantic.ValidationError, f"divisible by 32, got {bad_dim}"):
+          types.MaxTextConfig(**{**common_config, **overrides}, **native)
+    with self.assertRaisesRegex(pydantic.ValidationError, "not supported with opt_type='muon'"):
+      types.MaxTextConfig(**common_config, **native, opt_type="muon")
+    # Only useful with the fused cuDNN GLU, which reads the layout as is.
+    for overrides, requirement in (
+        ({"te_gmm_quantization": "te_no_quant"}, "te_gmm_quantization=te_mxfp8"),
+        ({"te_moe_disable_cudnn_gmm_fusion": True}, "te_moe_disable_cudnn_gmm_fusion=False"),
+        ({"mlp_bias": True}, "mlp_bias=False"),
+    ):
+      with self.subTest(overrides=overrides):
+        with self.assertRaisesRegex(pydantic.ValidationError, f"fused cuDNN GLU and requires {requirement}"):
+          types.MaxTextConfig(**{**common_config, **overrides}, **native)
+
   def test_te_moe_quantized_weight_gather_validation(self):
     common = {
         "run_name": "test",
