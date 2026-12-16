@@ -246,7 +246,7 @@ class GmmDispatchTest(parameterized.TestCase):
 
     # None exercises the public helper default for backward compatibility.
     kwargs = {} if use_dlhs_transpose_rhs is None else {"use_dlhs_transpose_rhs": use_dlhs_transpose_rhs}
-    use_upstream = not use_gmm_v2_heuristic_tiling and _has_upstream_tokamax()
+    use_upstream = _has_upstream_tokamax()
     with contextlib.ExitStack() as stack:
       fork_mock = stack.enter_context(mock.patch.object(megablox_ops.gmm_v2, "gmm_v2", return_value=expected))
       up_mock = (
@@ -278,13 +278,15 @@ class GmmDispatchTest(parameterized.TestCase):
     self.assertFalse(lhs_scale_applied)
     self.assertEqual(call_kwargs["transpose_rhs"], expected_transpose_rhs)
     self.assertTrue(bool(jnp.array_equal(call_kwargs["rhs"], expected_rhs)))
-    if use_upstream:
-      expected_tiling = megablox_ops.tokamax_gmm_v2.TileSizes(512, 1024, 512, bucket_base=512)
+    if use_upstream and use_gmm_v2_heuristic_tiling:
+      self.assertNotIn("tile_info", call_kwargs)
     else:
       expected_tiling = (
-          gmm_backend.calculate_tiling if use_gmm_v2_heuristic_tiling else gmm_backend.TileSizes(512, 1024, 512)
+          megablox_ops.tokamax_gmm_v2.TileSizes(512, 1024, 512, bucket_base=512)
+          if use_upstream
+          else (gmm_backend.calculate_tiling if use_gmm_v2_heuristic_tiling else gmm_backend.TileSizes(512, 1024, 512))
       )
-    self.assertEqual(call_kwargs["tile_info"], expected_tiling)
+      self.assertEqual(call_kwargs["tile_info"], expected_tiling)
     self.assertTrue(call_kwargs["maybe_quantize_lhs"])
 
   @parameterized.product(
@@ -335,7 +337,7 @@ class GmmDispatchTest(parameterized.TestCase):
     def reference_loss(lhs, rhs, partial_sum):
       return jnp.sum(mock_gmm(lhs, rhs, partial_sum=partial_sum) ** 2)
 
-    use_upstream = not use_gmm_v2_heuristic_tiling and _has_upstream_tokamax()
+    use_upstream = _has_upstream_tokamax()
     with contextlib.ExitStack() as stack:
       fork_mock = stack.enter_context(mock.patch.object(megablox_ops.gmm_v2, "gmm_v2", side_effect=mock_gmm))
       stack.enter_context(mock.patch.object(megablox_ops.tgmm_v2, "tgmm_v2", side_effect=mock_tgmm))

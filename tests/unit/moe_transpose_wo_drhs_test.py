@@ -245,7 +245,7 @@ class MoeTransposeWoDrhsDispatchTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
       ("false_2d_upstream", (2, 2, False, _TILES), False, "upstream"),
-      ("false_heuristic_fork", (2, 2, False, _HEUR), False, "fork"),
+      ("false_heuristic_upstream", (2, 2, False, _HEUR), False, "upstream"),
       ("true_2d_upstream", (2, 2, False, _TILES), True, "upstream"),
       ("true_3d_lhs_aligned_fuser", (3, 2, False, _TILES), True, "fuser"),
       ("true_3d_rhs_aligned_fuser", (2, 3, False, _TILES), True, "fuser"),

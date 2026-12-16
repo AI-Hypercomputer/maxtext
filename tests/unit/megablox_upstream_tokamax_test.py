@@ -100,8 +100,8 @@ class UpstreamTokamaxDispatchTest(parameterized.TestCase):
       {"testcase_name": "3d_lhs_partial_sum", "args": (3, False, True, _TILES, False), "want": "upstream"},
       {"testcase_name": "3d_out_2d_lhs", "args": (2, True, False, _TILES, False), "want": "upstream"},
       {"testcase_name": "3d_out_and_ps", "args": (3, True, True, _TILES, False), "want": "upstream"},
-      {"testcase_name": "3d_out_heuristic", "args": (2, True, False, _HEUR, False), "want": "fork"},
-      {"testcase_name": "3d_lhs_ps_heuristic", "args": (3, False, True, _HEUR, False), "want": "fork"},
+      {"testcase_name": "3d_out_heuristic", "args": (2, True, False, _HEUR, False), "want": "upstream"},
+      {"testcase_name": "3d_lhs_ps_heuristic", "args": (3, False, True, _HEUR, False), "want": "upstream"},
       {"testcase_name": "3d_out_window_1792", "args": (3, True, False, _W1792, False), "k_dim": 7168, "want": "upstream"},
       {
           "testcase_name": "3d_fused_window_1792",
@@ -133,15 +133,16 @@ class UpstreamTokamaxDispatchTest(parameterized.TestCase):
           "k_dim": 1024,
           "want": "upstream",
       },
-      {"testcase_name": "3d_fused_heuristic", "args": (3, False, False, _HEUR, False), "want": "fork"},
+      {"testcase_name": "3d_fused_heuristic", "args": (3, False, False, _HEUR, False), "want": "upstream"},
       {"testcase_name": "tail_chunks", "args": (3, False, False, _TILES, True), "want": "fork"},
       {"testcase_name": "2d_only", "args": (2, False, False, _TILES, False), "want": "upstream"},
       {"testcase_name": "2d_only_2d_ps", "args": (2, False, True, _TILES, False), "want": "upstream"},
-      {"testcase_name": "2d_heuristic", "args": (2, False, False, _HEUR, False), "want": "fork"},
-      {"testcase_name": "2d_ps_heuristic", "args": (2, False, True, _HEUR, False), "want": "fork"},
+      {"testcase_name": "2d_heuristic", "args": (2, False, False, _HEUR, False), "want": "upstream"},
+      {"testcase_name": "2d_ps_heuristic", "args": (2, False, True, _HEUR, False), "want": "upstream"},
       {"testcase_name": "2d_tail_chunks", "args": (2, False, False, _TILES, True), "want": "fork"},
       {"testcase_name": "2d_fwd_ps", "args": (2, False, True, _TILES, False), "in_fwd": True, "want": "fork"},
       {"testcase_name": "3d_fwd_ps", "args": (3, False, True, _TILES, False), "in_fwd": True, "want": "fork"},
+      {"testcase_name": "2d_fwd_ps_heuristic", "args": (2, False, True, _HEUR, False), "in_fwd": True, "want": "fork"},
   )
   def test_gmm_route(self, args, want: str, k_dim: int | None = None, in_fwd: bool = False):
     """Verifies _gmm_route selects fuser, upstream, or fork for each layout and mode."""
@@ -161,11 +162,24 @@ class UpstreamTokamaxDispatchTest(parameterized.TestCase):
   @parameterized.named_parameters(
       {"testcase_name": "fuser", "lhs_shape": (512, 8, 128), "want": "fuser"},
       {"testcase_name": "upstream", "lhs_shape": (512, 8, 128), "out_is_3d": True, "ps_3d": True, "want": "upstream"},
-      {"testcase_name": "heuristic", "lhs_shape": (512, 8, 128), "out_is_3d": True, "tile_info": _HEUR, "want": "fork"},
+      {
+          "testcase_name": "heuristic",
+          "lhs_shape": (512, 8, 128),
+          "out_is_3d": True,
+          "tile_info": _HEUR,
+          "want": "upstream",
+      },
       {"testcase_name": "upstream_2d", "lhs_shape": (512, 1024), "want": "upstream"},
       {"testcase_name": "upstream_2d_ps", "lhs_shape": (512, 1024), "has_ps": True, "want": "upstream"},
       {"testcase_name": "fork_2d_fwd_ps", "lhs_shape": (512, 1024), "has_ps": True, "in_fwd": True, "want": "fork"},
-      {"testcase_name": "heuristic_2d", "lhs_shape": (512, 1024), "tile_info": _HEUR, "want": "fork"},
+      {"testcase_name": "heuristic_2d", "lhs_shape": (512, 1024), "tile_info": _HEUR, "want": "upstream"},
+      {
+          "testcase_name": "hide_heuristic_2d",
+          "lhs_shape": (512, 1024),
+          "tile_info": _HEUR,
+          "hide_fuser": True,
+          "want": "fork",
+      },
       {"testcase_name": "tail_chunks_2d", "lhs_shape": (512, 1024), "tail_chunks": True, "want": "fork"},
       {"testcase_name": "hide_upstream_2d", "lhs_shape": (512, 1024), "hide_fuser": True, "want": "fork"},
       {"testcase_name": "hide_fuser", "lhs_shape": (512, 8, 128), "hide_fuser": True, "want": "fork"},
@@ -223,6 +237,8 @@ class UpstreamTokamaxDispatchTest(parameterized.TestCase):
     elif want == "upstream":
       up_gmm.gmm_v2.assert_called_once()
       self.assertEqual(up_gmm.gmm_v2.call_args.kwargs["lhs"].shape, (512, 1024))
+      if callable(tile_info):
+        self.assertNotIn("tile_info", up_gmm.gmm_v2.call_args.kwargs)
       ps_kw = up_gmm.gmm_v2.call_args.kwargs["partial_sum"]
       if ps is not None:
         self.assertEqual(ps_kw.shape, (512, 256))
@@ -262,12 +278,12 @@ class UpstreamTokamaxDispatchTest(parameterized.TestCase):
           "n_dim": 1536,
           "want": "upstream",
       },
-      {"testcase_name": "3d_heuristic", "args": (3, 2, False, _HEUR), "want": "fork"},
-      {"testcase_name": "3d_ps_heuristic", "args": (3, 2, True, _HEUR), "want": "fork"},
+      {"testcase_name": "3d_heuristic", "args": (3, 2, False, _HEUR), "want": "upstream"},
+      {"testcase_name": "3d_ps_heuristic", "args": (3, 2, True, _HEUR), "want": "upstream"},
       {"testcase_name": "2d_only", "args": (2, 2, False, _TILES), "want": "upstream"},
       {"testcase_name": "2d_only_2d_ps", "args": (2, 2, True, _TILES), "want": "upstream"},
-      {"testcase_name": "2d_heuristic", "args": (2, 2, False, _HEUR), "want": "fork"},
-      {"testcase_name": "2d_ps_heuristic", "args": (2, 2, True, _HEUR), "want": "fork"},
+      {"testcase_name": "2d_heuristic", "args": (2, 2, False, _HEUR), "want": "upstream"},
+      {"testcase_name": "2d_ps_heuristic", "args": (2, 2, True, _HEUR), "want": "upstream"},
   )
   def test_tgmm_route(self, args, want: str, k_dim: int | None = None, n_dim: int | None = None):
     self.assertEqual(ops._tgmm_route(*args, k_dim=k_dim, n_dim=n_dim), want)  # pylint: disable=protected-access
@@ -275,10 +291,11 @@ class UpstreamTokamaxDispatchTest(parameterized.TestCase):
   @parameterized.named_parameters(
       {"testcase_name": "fuser", "lhs_3d": True, "want": "fuser"},
       {"testcase_name": "upstream", "lhs_3d": True, "has_ps": True, "want": "upstream"},
-      {"testcase_name": "heuristic", "lhs_3d": True, "heuristic": True, "want": "fork"},
+      {"testcase_name": "heuristic", "lhs_3d": True, "heuristic": True, "want": "upstream"},
       {"testcase_name": "upstream_2d", "want": "upstream"},
       {"testcase_name": "upstream_2d_ps", "has_ps": True, "want": "upstream"},
-      {"testcase_name": "heuristic_2d", "heuristic": True, "want": "fork"},
+      {"testcase_name": "heuristic_2d", "heuristic": True, "want": "upstream"},
+      {"testcase_name": "hide_heuristic_2d", "heuristic": True, "hide_fuser": True, "want": "fork"},
       {"testcase_name": "hide_upstream_2d", "hide_fuser": True, "want": "fork"},
       {"testcase_name": "hide_fuser", "lhs_3d": True, "hide_fuser": True, "want": "fork"},
   )
@@ -326,6 +343,8 @@ class UpstreamTokamaxDispatchTest(parameterized.TestCase):
     elif want == "upstream":
       up_tgmm.tgmm_v2.assert_called_once()
       self.assertEqual(up_tgmm.tgmm_v2.call_args.kwargs["lhs"].shape, (512, 1024))
+      if heuristic:
+        self.assertNotIn("tile_info", up_tgmm.tgmm_v2.call_args.kwargs)
       ps_kw = up_tgmm.tgmm_v2.call_args.kwargs["partial_sum"]
       if has_ps:
         self.assertEqual(ps_kw.shape, (2, 1024, 256))
@@ -989,6 +1008,71 @@ class UpstreamTokamaxTpuParityTest(parameterized.TestCase):
     np.testing.assert_array_equal(out_new, out_fork)
     np.testing.assert_array_equal(dx_new, dx_fork)
     np.testing.assert_array_equal(dw_new, dw_fork)
+
+  @parameterized.parameters("bf16_2d", "fp8_2d", "bf16_3d_out")
+  def test_heuristic_tiling_parity_vs_forked(self, mode: str):
+    m, k, n, g = 2048, 2048, 1024, 4
+    gs = jnp.array([300, 0, 517, 700], jnp.int32)
+    k0, k1, k2 = jax.random.split(jax.random.key(111), 3)
+    x = _rand(k0, (m, k), jnp.bfloat16)
+    w = _rand(k1, (g, k, n), jnp.bfloat16, 0.05)
+    dout_raw = _rand(k2, (m, n), jnp.bfloat16, 1e-2)
+    out_is_3d = mode == "bf16_3d_out"
+    use_qwix = mode == "fp8_2d"
+    x_in = _to3d(x) if out_is_3d else x
+    dout = _to3d(dout_raw) if out_is_3d else dout_raw
+    rule = None
+    if use_qwix:
+      rule = qwix.QtRule(
+          weight_qtype=jnp.float8_e4m3fn,
+          act_qtype=jnp.float8_e4m3fn,
+          bwd_qtype=jnp.float8_e4m3fn,
+          weight_calibration_method="fixed,-224,224",
+          act_calibration_method="fixed,-224,224",
+          bwd_calibration_method="fixed,0.00125",
+          disable_channelwise_axes=True,
+      )
+      xq = _q_fp8(x, [])
+      x_in = qpl.QArray(qvalue=xq.qvalue, scale=xq.scale, zero_point=None, qtype=xq.qtype)
+
+    @functools.partial(jax.jit, static_argnames=("use_upstream",))
+    def runner(use_upstream: bool, a, b, c):
+      def fwd(a_in, b_in):
+        return ops.gmm(
+            a_in,
+            b_in,
+            gs,
+            preferred_element_type=jnp.bfloat16,
+            use_qwix_quantization=use_qwix,
+            qwix_rule=rule,
+            use_tokamax_backend=True,
+            use_gmm_v2=True,
+            use_gmm_v2_heuristic_tiling=True,
+            out_is_3d=out_is_3d,
+        )
+
+      with _route_ctx(use_upstream, "tokamax_gmm_v2"):
+        y, vjp = jax.vjp(fwd, a, b)
+        return y, vjp(c)
+
+    comp_new, comp_fork = _assert_distinct_hlo(runner, x_in, w, dout)
+    out_new, (dx_new, dw_new) = comp_new(x_in, w, dout)
+    out_fork, (dx_fork, dw_fork) = comp_fork(x_in, w, dout)
+    if use_qwix:
+      np.testing.assert_allclose(
+          out_new.astype(jnp.float32),
+          out_fork.astype(jnp.float32),
+          rtol=2e-2,
+          atol=2e-2 * float(np.max(np.abs(out_fork))),
+      )
+      dx_n = dx_new.qvalue.astype(jnp.float32) * dx_new.scale
+      dx_f = dx_fork.qvalue.astype(jnp.float32) * dx_fork.scale
+      np.testing.assert_allclose(dx_n, dx_f, rtol=1e-2, atol=1e-2)
+      np.testing.assert_allclose(dw_new.astype(jnp.float32), dw_fork.astype(jnp.float32), rtol=1e-2, atol=1e-2)
+    else:
+      np.testing.assert_array_equal(out_new, out_fork)
+      np.testing.assert_array_equal(dx_new, dx_fork)
+      np.testing.assert_array_equal(dw_new, dw_fork)
 
 
 if __name__ == "__main__":

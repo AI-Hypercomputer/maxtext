@@ -730,11 +730,11 @@ def _gmm_route(
   |------------------------------------------------------------------|------------|
   | rhs_buffer_count set + 3D lhs, not ps, aligned                   | "fuser"    |
   | rhs_buffer_count set + other explicit tile_info (non-fwd ps)     | "upstream" |
-  | tail_chunks=True, heuristic tile_info, or forward partial_sum    | "fork"     |
+  | tail_chunks=True or forward partial_sum                          | "fork"     |
   | 3D lhs, not partial_sum, explicit full_dim or aligned divisor    | "fuser"    |
-  | Explicit-tile 2D, 3D out/bwd partial_sum, or unaligned tile_k    | "upstream" |
+  | Heuristic tile_info, 2D, 3D out/bwd ps, or unaligned tile_k      | "upstream" |
   """
-  del out_is_3d  # Only tail_chunks, heuristic tiling, forward partial_sum, and fuser eligibility affect the route.
+  del out_is_3d  # Only tail_chunks, forward partial_sum, heuristic tiling, and fuser eligibility affect the route.
   if rhs_buffer_count is not None:
     if tail_chunks or callable(tile_info):
       raise NotImplementedError(
@@ -745,11 +745,16 @@ def _gmm_route(
     if lhs_ndim == 3 and not has_partial_sum and _is_fuser_aligned_tile(tile_info.tile_k, k_dim):
       return "fuser"
     return "upstream"
-  if tail_chunks or callable(tile_info) or (has_partial_sum and in_fwd):
+  if tail_chunks or (has_partial_sum and in_fwd):
     # Forward partial_sum (embedding chunking under jax.checkpoint) stays on the fork until
     # upstream tokamax gmm_v2's jax.new_ref/pl.kernel/jax.freeze path works under JAX remat.
     return "fork"
-  if lhs_ndim == 3 and not has_partial_sum and _is_fuser_aligned_tile(tile_info.tile_k, k_dim):
+  if (
+      not callable(tile_info)
+      and lhs_ndim == 3
+      and not has_partial_sum
+      and _is_fuser_aligned_tile(tile_info.tile_k, k_dim)
+  ):
     return "fuser"
   return "upstream"
 
@@ -845,15 +850,18 @@ def _call_gmm_v2(
       out = fn(lhs, rhs, group_sizes, rhs_scale, _group_offset_1d(group_offset), lhs_scale)
       return out.reshape(out.shape[0], out.shape[1] // 128, 128) if out_is_3d else out
     if route == "upstream":
-      assert not callable(tile_info)
       ps_2d = _to_2d(partial_sum) if partial_sum is not None else None
+      tile_kwargs = (
+          {}
+          if callable(tile_info)
+          else {"tile_info": _upstream_tiles(tile_info, up_gmm, rhs_buffer_count=rhs_buffer_count)}
+      )
       out = up_gmm.gmm_v2(
           lhs=_to_2d(lhs),
           rhs=rhs,
           group_sizes=group_sizes,
           rhs_scale=rhs_scale,
           partial_sum=ps_2d,
-          tile_info=_upstream_tiles(tile_info, up_gmm, rhs_buffer_count=rhs_buffer_count),
           vmem_limit_bytes=_tpu_vmem_limit_bytes(),
           preferred_element_type=jnp.dtype(preferred_element_type),
           group_offset=_group_offset_1d(group_offset),
@@ -861,6 +869,7 @@ def _call_gmm_v2(
           maybe_quantize_lhs=maybe_quantize_lhs,
           zero_initialize=zero_initialize,
           transpose_rhs=transpose_rhs,
+          **tile_kwargs,
       )
       return out.reshape(out.shape[0], out.shape[1] // 128, 128) if out_is_3d else out
   elif rhs_buffer_count is not None:
@@ -1692,16 +1701,15 @@ def _tgmm_route(
     k_dim: int | None = None,
     n_dim: int | None = None,
     transpose_out: bool = False,
-) -> Literal["fuser", "upstream", "fork"]:
+) -> Literal["fuser", "upstream"]:
   """Selects the TGMM v2 execution backend route.
 
   | Condition                                                        | Route      |
   |------------------------------------------------------------------|------------|
   | transpose_out=True + 3D lhs/rhs, not ps, aligned                 | "fuser"    |
   | transpose_out=True + other explicit tile_info                    | "upstream" |
-  | heuristic (callable) tile_info                                   | "fork"     |
   | 3D lhs or rhs, not partial_sum, explicit aligned tiles           | "fuser"    |
-  | Explicit-tile 2D calls, 3D partial_sum, or unaligned tiles       | "upstream" |
+  | Heuristic tile_info, 2D calls, 3D ps, or unaligned tiles         | "upstream" |
   """
   if transpose_out:
     if callable(tile_info):
@@ -1712,10 +1720,7 @@ def _tgmm_route(
       if lhs_ok and rhs_ok:
         return "fuser"
     return "upstream"
-  if callable(tile_info):
-    # Heuristic tiling stays on the fork until the forked kernels are removed (b/589764835).
-    return "fork"
-  if (lhs_ndim == 3 or rhs_ndim == 3) and not has_partial_sum:
+  if not callable(tile_info) and (lhs_ndim == 3 or rhs_ndim == 3) and not has_partial_sum:
     lhs_ok = lhs_ndim != 3 or _is_fuser_aligned_tile(tile_info.tile_k, k_dim)
     rhs_ok = rhs_ndim != 3 or _is_fuser_aligned_tile(tile_info.tile_n, n_dim)
     if lhs_ok and rhs_ok:
@@ -1814,6 +1819,7 @@ def _call_tgmm_v2(
             "transpose_out=True requires an upstream Tokamax whose tgmm_v2 supports `transpose_out` "
             "(tokamax > 0.0.18)."
         )
+      tile_kwargs = {} if callable(tile_info) else {"tile_info": _upstream_tiles(explicit_tiles, up_gmm)}
       extra_kwargs: dict[str, Any] = {"transpose_out": True} if transpose_out else {}
       return up_tgmm.tgmm_v2(
           lhs=_to_2d(lhs),
@@ -1824,8 +1830,8 @@ def _call_tgmm_v2(
           partial_sum=partial_sum,
           preferred_element_type=jnp.dtype(preferred_element_type),
           group_offset=_group_offset_1d(group_offset),
-          tile_info=_upstream_tiles(explicit_tiles, up_gmm),
           vmem_limit_bytes=_tpu_vmem_limit_bytes(),
+          **tile_kwargs,
           **extra_kwargs,
       )
   elif transpose_out:
