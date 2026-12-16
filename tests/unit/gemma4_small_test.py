@@ -438,6 +438,10 @@ class Gemma4MmContractGateTest(unittest.TestCase):
         self.assertTrue(config.packing, msg=f"{model} {packing}")
 
 
+# A clip bound that every projection of the tiny tower reaches.
+_TIGHT_CLIP = 0.5
+
+
 def _tiny_vision_encoder(vision_output_length=4):
   """A one-block E2B vision tower with unset clip bounds, and its config."""
   config = _init_gate_config(
@@ -467,8 +471,23 @@ def _grid_positions(width, height):
   return [[x, y] for y in range(height) for x in range(width)]
 
 
+@nnx.jit
+def _encode(encoder, patches, positions):
+  return encoder(patches, deterministic=True, image_position_ids=positions)
+
+
 class Gemma4VisionPaddedPatchTest(unittest.TestCase):
   """The padded-patch path of the vision tower."""
+
+  def setUp(self):
+    self.config, self.encoder = _tiny_vision_encoder()
+    _set_clip_bounds(self.encoder, _TIGHT_CLIP)
+
+    # Two images of 16 patches: a full 4x4 image, and a 4x2 image followed by 8 padded patches.
+    patch_dim = self.config.patch_size_for_vit**2 * self.config.num_channels_for_vit
+    self.patches = jax.random.uniform(jax.random.PRNGKey(0), (1, 2, 16, patch_dim))
+    self.positions = jnp.array([[_grid_positions(4, 4), _grid_positions(4, 2) + [[-1, -1]] * 8]])
+    self.is_pad = (self.positions == -1).all(axis=-1)
 
   def test_token_mask_marks_the_tokens_that_hold_real_patches(self):
     # Two images of 16 patches: a full 4x4 image, and a 4x2 image followed by 8 padded patches.
@@ -483,20 +502,50 @@ class Gemma4VisionPaddedPatchTest(unittest.TestCase):
       self.assertEqual(image_masks.dtype, jnp.int32)
       np.testing.assert_array_equal(image_masks, expected)
 
-  def test_nan_in_a_padded_patch_keeps_gradients_finite(self):
-    config, encoder = _tiny_vision_encoder()
-    _set_clip_bounds(encoder, 1e4)
+  def test_padded_patch_values_do_not_change_the_output(self):
+    other_patches = jnp.where(self.is_pad[..., None], 7.0, self.patches)
 
-    # Three real patches and one padded patch that holds NaN.
-    patch_dim = config.patch_size_for_vit**2 * config.num_channels_for_vit
-    patches = jnp.full((1, 4, patch_dim), 0.5).at[0, 3].set(jnp.nan)
-    positions = jnp.array([[[0, 0], [1, 0], [0, 1], [-1, -1]]])
+    image_embeddings = _encode(self.encoder, self.patches, self.positions)
+    other_embeddings = _encode(self.encoder, other_patches, self.positions)
+
+    np.testing.assert_array_equal(image_embeddings, other_embeddings)
+
+  def test_valid_patches_do_not_attend_to_padded_patches(self):
+    # The 4x2 image alone, without padded patches, on a tower with the same weights and half the output length.
+    _, unpadded_encoder = _tiny_vision_encoder(vision_output_length=2)
+    nnx.update(unpadded_encoder, nnx.state(self.encoder))
+
+    image_embeddings = _encode(self.encoder, self.patches, self.positions)
+    unpadded_embeddings = _encode(unpadded_encoder, self.patches[0, 1, :8][None], self.positions[0, 1, :8][None])
+
+    np.testing.assert_allclose(image_embeddings[0, 1, :2], unpadded_embeddings[0, 0], rtol=1e-5, atol=1e-6)
+
+  def test_every_clip_bound_clamps_its_projection(self):
+    _set_clip_bounds(self.encoder, 1e4)
+    unclamped_embeddings = _encode(self.encoder, self.patches, self.positions)
+
+    clip_bounds = [
+        (path, node) for path, node in nnx.iter_graph(self.encoder) if isinstance(node, gemma4_vision._ClipBounds)
+    ]
+    # Four attention projections and three MLP projections.
+    self.assertEqual(len(clip_bounds), 7)
+    for path, node in clip_bounds:
+      for name in ("input_min", "input_max", "output_min", "output_max"):
+        bound = getattr(node, name)
+        loose = bound.value
+        bound.value = jnp.float32(-_TIGHT_CLIP if name.endswith("min") else _TIGHT_CLIP)
+        clamped_embeddings = _encode(self.encoder, self.patches, self.positions)
+        bound.value = loose
+
+        self.assertFalse(jnp.array_equal(clamped_embeddings, unclamped_embeddings), f"{path}: {name} does not clamp")
+
+  def test_nan_in_a_padded_patch_keeps_gradients_finite(self):
+    patches = jnp.where(self.is_pad[..., None], jnp.nan, self.patches)
 
     def loss_fn(model):
-      image_embeddings = model(patches, deterministic=True, image_position_ids=positions)
-      return image_embeddings.sum()
+      return model(patches, deterministic=True, image_position_ids=self.positions).sum()
 
-    loss, grads = nnx.value_and_grad(loss_fn)(encoder)
+    loss, grads = nnx.value_and_grad(loss_fn)(self.encoder)
     self.assertTrue(jnp.isfinite(loss))
     for path, grad in nnx.to_flat_state(grads):
       self.assertTrue(jnp.isfinite(grad.get_value()).all(), f"non-finite gradient at {path}")
