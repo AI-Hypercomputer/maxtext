@@ -416,7 +416,7 @@ def _pallas_matmul_precision_context(dtype: Any, *, force_fp32: bool = False) ->
   return contextlib.nullcontext()
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5, 6))
+@functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5, 6, 7))
 def _pallas_grouped_matmul(
     lhs: jax.Array,
     rhs: jax.Array,
@@ -425,6 +425,7 @@ def _pallas_grouped_matmul(
     is_tpu: bool,
     out_dtype: Any,
     precision: jax.lax.Precision | None = None,
+    tail_chunks: bool = False,
 ) -> jax.Array:
   """Runs grouped matmul `lhs @ rhs[g]` on the TPU `gmm_v2` backend."""
   eff_prec = _matmul_precision(lhs.dtype) if precision is None else precision
@@ -462,6 +463,7 @@ def _pallas_grouped_matmul(
           tile_info=gmm_v2.calculate_tiling,
           preferred_element_type=out_dtype,
           maybe_quantize_lhs=False,
+          tail_chunks=tail_chunks,
       )
     out = out_pad[:m, :n].astype(out_dtype)
     return jnp.where(valid_rows, out, jnp.zeros((), dtype=out_dtype))
@@ -477,9 +479,10 @@ def _pallas_grouped_matmul_fwd(
     is_tpu: bool,
     out_dtype: Any,
     precision: jax.lax.Precision | None,
+    tail_chunks: bool,
 ) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array]]:
   """Forward pass for `_pallas_grouped_matmul` custom VJP."""
-  out = _pallas_grouped_matmul(lhs, rhs, group_sizes, backend_kind, is_tpu, out_dtype, precision)
+  out = _pallas_grouped_matmul(lhs, rhs, group_sizes, backend_kind, is_tpu, out_dtype, precision, tail_chunks)
   return out, (lhs, rhs, group_sizes.astype(jnp.int32))
 
 
@@ -488,6 +491,7 @@ def _pallas_grouped_matmul_bwd(
     is_tpu: bool,
     out_dtype: Any,
     precision: jax.lax.Precision | None,
+    tail_chunks: bool,
     residuals: tuple[jax.Array, jax.Array, jax.Array],
     grad: jax.Array,
 ) -> tuple[jax.Array, jax.Array, None]:
@@ -541,6 +545,7 @@ def _pallas_grouped_matmul_bwd(
           preferred_element_type=lhs_pad.dtype,
           maybe_quantize_lhs=False,
           transpose_rhs=kernel_transpose_rhs,
+          tail_chunks=tail_chunks,
       )
       drhs_pad = tgmm_v2.tgmm_v2(
           lhs=lhs_pad,
@@ -646,6 +651,7 @@ def grouped_matmul(
     preferred_element_type: Any = None,
     precision: jax.lax.Precision | None = None,
     cast_tangent_dtypes: bool = False,
+    tail_chunks: bool = False,
 ) -> jax.Array:
   """Grouped matmul dispatcher across `ragged_dot`, `gmm_v2`, and `tokamax`."""
   if backend not in ("ragged_dot", "gmm_v2", "tokamax"):
@@ -697,7 +703,7 @@ def grouped_matmul(
     out = out_pad[:m, :n].astype(out_dtype)
     return jnp.where(valid_rows, out, jnp.zeros((), dtype=out_dtype))
 
-  return _pallas_grouped_matmul(lhs, rhs, group_sizes_i32, backend, is_tpu, out_dtype, eff_prec)
+  return _pallas_grouped_matmul(lhs, rhs, group_sizes_i32, backend, is_tpu, out_dtype, eff_prec, tail_chunks)
 
 
 # ==============================================================================
@@ -718,6 +724,7 @@ class MoEExecutor:
   dropless_buffer_factor: float = -1.0
   use_ragged_sort: bool = False
   length: MeshAxes = None
+  gmm_v2_tail_chunks: bool = False
 
   def __post_init__(self) -> None:
     _validate_dropless_buffer_factor(self.dropless_buffer_factor)
@@ -865,7 +872,6 @@ _UNSUPPORTED_BOOL_OFF_MOE_FIELDS: tuple[str, ...] = (
     "moe_accumulate_chunk_wgrad",
     "moe_accumulate_wi_dlhs",
     "moe_gmm_v2_dlhs_transpose_rhs",
-    "moe_gmm_v2_tail_chunks",
     "moe_bwd_prequant_before_unsort",
     "moe_combine_bwd_direct_qarray",
     "moe_3d_dlhs_partial_sum",
@@ -1147,6 +1153,7 @@ def _validate_executor_backend_config(
 ) -> ExecutorKind:
   """Validates resolved MoE backend flags against `use_ragged_sort` and EP/TP."""
   use_ragged_sort = bool(getattr(config, "use_ragged_sort", False))
+  gmm_v2_tail_chunks = bool(getattr(config, "moe_gmm_v2_tail_chunks", False))
   kind = _resolve_executor_kind(config)
   if use_ragged_sort and kind not in SHARDED_EXECUTOR_KINDS:
     raise ValueError("use_ragged_sort=True requires sparse_matmul=True with a sharded GMM backend (gmm_v2 or tokamax).")
@@ -1197,6 +1204,7 @@ def validate_moe_config(
   ragged_buffer_factor = float(getattr(config, "ragged_buffer_factor", -1.0))
   dropless_buffer_factor = _extract_dropless_buffer_factor(config)
   use_ragged_sort = bool(getattr(config, "use_ragged_sort", False))
+  gmm_v2_tail_chunks = bool(getattr(config, "moe_gmm_v2_tail_chunks", False))
   use_ring_of_experts = bool(getattr(config, "use_ring_of_experts", False))
 
   if capacity_factor == 0.0:
@@ -1255,6 +1263,7 @@ def moe_from_config(
   ragged_buffer_factor = float(getattr(config, "ragged_buffer_factor", -1.0))
   dbf = _extract_dropless_buffer_factor(config)
   use_ragged_sort = bool(getattr(config, "use_ragged_sort", False))
+  gmm_v2_tail_chunks = bool(getattr(config, "moe_gmm_v2_tail_chunks", False))
 
   cap = capacity_factor if capacity_factor > 0.0 else -1.0
   rbf = ragged_buffer_factor if ragged_buffer_factor > 0.0 else -1.0
@@ -1290,6 +1299,7 @@ def moe_from_config(
       dropless_buffer_factor=dbf,
       use_ragged_sort=use_ragged_sort,
       length=tokens_spec[1],
+      gmm_v2_tail_chunks=gmm_v2_tail_chunks,
   )
 
 
@@ -1812,7 +1822,11 @@ def _grouped_unsharded(
   sorted_x = jnp.where((jnp.arange(num_slots, dtype=jnp.int32) < valid_count)[:, None], sorted_x, 0)
 
   matmul_fn = functools.partial(
-      grouped_matmul, backend=backend, is_tpu=is_tpu, cast_tangent_dtypes=post_norm_weight is not None
+      grouped_matmul,
+      backend=backend,
+      is_tpu=is_tpu,
+      cast_tangent_dtypes=post_norm_weight is not None,
+      tail_chunks=executor.gmm_v2_tail_chunks,
   )
   expert_out = _run_local_expert_mlp(
       sorted_x,
@@ -2110,6 +2124,7 @@ def _sharded_grouped(
       backend=executor.kind,
       is_tpu=is_tpu,
       cast_tangent_dtypes=has_norm,
+      tail_chunks=executor.gmm_v2_tail_chunks,
   )
   e_loc = num_experts // ep_size
   m_tp = mlp_dim // tp_size
