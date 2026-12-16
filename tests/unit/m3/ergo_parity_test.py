@@ -25,6 +25,7 @@ import math
 import os
 import pathlib
 import sys
+import tempfile
 from typing import Any
 
 _REPO_ROOT = pathlib.Path(os.path.abspath(__file__)).parents[3]
@@ -277,10 +278,7 @@ class ErgoParityTest(parameterized.TestCase):
       y = m(x_in)
       return jnp.sum(y * cot), y
 
-    with (
-        jax.default_matmul_precision("highest"),
-        jax.sharding.set_mesh(m3_sharding.create_mesh(devices=jax.devices()[:1])),
-    ):
+    with jax.sharding.set_mesh(m3_sharding.create_mesh(devices=jax.devices()[:1])):
       mod = m3_ergo.ErgoRMSNorm(hf_dict["hidden_size"], eps=hf_dict["rms_norm_eps"], param_dtype=dt)
       mod.weight[...] = jnp.asarray(params["weight"], dtype=dt)
       ((_, y_out), (m_grad, x_grad)) = nnx.jit(nnx.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True))(mod, x)
@@ -706,6 +704,11 @@ class ErgoParityTest(parameterized.TestCase):
         mesh = m3_sharding.create_mesh(ici=ici, devices=jax.devices()[:4], explicit=explicit)
         # Thread 4937337183: init_kv_cache inside jax.jit outside set_mesh must place cleanly on Auto & Explicit.
         kv_jit = jax.jit(lambda m=mesh: m3_ergo.init_kv_cache(cfg, 2, 16, mesh=m, sharding=ref_attn.sharding))()
+        kv_eager = m3_ergo.init_kv_cache(cfg, 2, 16, mesh=mesh, sharding=ref_attn.sharding)
+        if exp_kv is not None:
+          self.assertEqual(kv_eager.k_cache[0].sharding.spec, exp_kv)
+        else:
+          self.assertTrue(kv_eager.k_cache[0].sharding.is_equivalent_to(kv_jit.k_cache[0].sharding, 4))
         self.assertEqual(kv_jit.k_cache[0].sharding.spec, exp_kv or jax.sharding.PartitionSpec("fsdp"))
         with jax.set_mesh(mesh):
           attn = m3_ergo.ErgoAttention(cfg, layer_idx=0, mesh=mesh, rngs=nnx.Rngs(3))
@@ -746,7 +749,7 @@ class ErgoParityTest(parameterized.TestCase):
               for k, g in _extract_attn_grads(mg, "").items():
                 np.testing.assert_allclose(g, ref_grads[k], atol=1e-5, rtol=1e-5)
 
-      # Verify 128-token bfloat16 Splash-aligned attention forward/grad under Explicit (fsdp=2, tensor=2).
+      # Verify 128-token bfloat16 Splash-aligned attention forward under Explicit (fsdp=2, tensor=2).
       cfg_sp = dataclasses.replace(_make_ergo_cfg(prov.MINI_HF_CONFIG, "bfloat16"), max_target_length=128)
       x_sp = jnp.asarray(rng.standard_normal((2, 128, cfg_sp.hidden_size)), dtype=jnp.bfloat16)
       sp_mesh = m3_sharding.create_mesh(ici={"fsdp": 2, "tensor": 2}, devices=jax.devices()[:4], explicit=True)
@@ -1274,6 +1277,197 @@ class ErgoParityTest(parameterized.TestCase):
         d_e = step_fn(m_exp, t_e[:, 3:4], p_e.kv_cache, 3)
         np.testing.assert_allclose(np.asarray(p_e.logits), ref_unm_np[:, :3], atol=1e-4, rtol=1e-4)
         np.testing.assert_allclose(np.asarray(d_e.logits), ref_unm_np[:, 3:4], atol=1e-4, rtol=1e-4)
+
+  def test_utils_ergo_tflops_and_jitted_engine_loss(self):
+    """Verifies Ergo TFLOPs math, jitted engine loss fallback, and `configure_ergo_engine`."""
+    from maxtext.configs import pyconfig  # pylint: disable=import-outside-toplevel
+    from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR  # pylint: disable=import-outside-toplevel
+
+    base_yml = str(pathlib.Path(MAXTEXT_CONFIGS_DIR) / "base.yml")
+    with tempfile.TemporaryDirectory() as tmpd:
+      common_args = [
+          "",
+          base_yml,
+          "use_m3_model=true",
+          "skip_jax_distributed_system=true",
+          f"base_output_directory={tmpd}",
+          "per_device_batch_size=2",
+          "max_target_length=16",
+          "base_emb_dim=64",
+          "base_num_decoder_layers=4",
+          "base_num_query_heads=4",
+          "base_num_kv_heads=2",
+          "head_dim=16",
+          "vocab_size=256",
+          "base_mlp_dim=128",
+          "first_num_dense_layers=1",
+          "base_moe_mlp_dim=32",
+          "shared_experts=2",
+          "num_experts=8",
+          "num_experts_per_tok=2",
+          "sliding_window_size=4",
+          "inhomogeneous_layer_cycle_interval=4",
+          "gradient_accumulation_steps=1",
+      ]
+      py_tfl = pyconfig.initialize(common_args)
+      py_full_w = pyconfig.initialize([*common_args, "sliding_window_size=16"])
+      py_accum2 = pyconfig.initialize([*common_args, "gradient_accumulation_steps=2"])
+      py_dpo = pyconfig.initialize([*common_args, "use_dpo=true", "packing=false", "dataset_type=synthetic"])
+      py_11t = pyconfig.initialize(
+          [
+              "",
+              base_yml,
+              "use_m3_model=true",
+              "skip_jax_distributed_system=true",
+              f"base_output_directory={tmpd}",
+              "per_device_batch_size=1",
+              "max_target_length=128",
+              "base_emb_dim=8192",
+              "base_num_decoder_layers=64",
+              "base_num_query_heads=64",
+              "base_num_kv_heads=8",
+              "head_dim=128",
+              "vocab_size=262144",
+              "base_mlp_dim=32768",
+              "first_num_dense_layers=1",
+              "base_moe_mlp_dim=4096",
+              "shared_experts=2",
+              "num_experts=256",
+              "num_experts_per_tok=8",
+              "sliding_window_size=512",
+              "inhomogeneous_layer_cycle_interval=4",
+          ]
+      )
+
+    # Analytical TFLOPs check: 1 dense + 3 MoE layers, cycle=4 (1 global + 3 sliding), B=2, S=16.
+    tot, w_tf, a_tf = m3_ergo.calculate_ergo_tflops_per_device(py_tfl, log=False)
+    b, s, e, hq, hkv, d, v = 2, 16, 64, 4, 2, 16, 256
+    exp_attn_w = 4 * 4 * b * s * e * (hq + hkv) * d
+    exp_dense = 4 * b * s * e * 128
+    exp_moe = 3 * 2 * b * s * e * (2 * 32 * 2 + 2 * 64 + 8)
+    exp_unemb = 2 * b * s * e * v
+    exp_w_tf = (exp_attn_w + exp_dense + exp_moe + exp_unemb) * 3 / 1e12
+    exp_a_tf = (2 * b * (s**2) * hq * d + 3 * 4 * b * (s * 4 - 0.5 * 16) * hq * d) * 3 / 1e12
+    self.assertAlmostEqual(w_tf, exp_w_tf, places=14)
+    self.assertAlmostEqual(a_tf, exp_a_tf, places=14)
+    self.assertAlmostEqual(tot, exp_w_tf + exp_a_tf, places=14)
+
+    # Full-window, grad-accum / DPO scaling, and 1.1T MaxTextConfig TFLOPs properties.
+    full_w = m3_ergo.calculate_ergo_tflops_per_device(py_full_w, log=False)
+    self.assertAlmostEqual(full_w[1], w_tf, places=14)
+    self.assertGreater(full_w[2], a_tf)
+    accum2 = m3_ergo.calculate_ergo_tflops_per_device(py_accum2, log=False)
+    self.assertAlmostEqual(accum2[0], 2.0 * tot, places=14)
+    dpo_tot, _, dpo_a = m3_ergo.calculate_ergo_tflops_per_device(py_dpo, log=False)
+    self.assertAlmostEqual(dpo_tot, tot + (w_tf + a_tf) / 3.0, places=14)
+    self.assertAlmostEqual(dpo_a, a_tf * (4.0 / 3.0), places=14)
+    base_tot, base_w, base_a = m3_ergo.calculate_ergo_tflops_per_device(py_11t, log=False)
+    self.assertGreater(base_tot, 0.0)
+    self.assertGreater(base_w, base_a)
+
+    # Jitted engine loss (direct `jax.jit` exercising `_FallbackWeightedMetric` pytree + scanned/unscanned + mask + grad).
+    cfg = dataclasses.replace(
+        _make_ergo_cfg(prov.COMPONENT_HF_CONFIG, "float32"),
+        num_hidden_layers=4,
+        num_dense_blocks=1,
+        global_attention_every_n_layers=4,
+        sliding_window=4,
+        router_aux_loss_coef=0.0,
+    )
+    one_dev = m3_sharding.create_mesh(devices=jax.devices()[:1])
+    toks = jnp.asarray([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=jnp.int32)
+    targets = jnp.asarray([[2, 3, 4, 0], [6, 7, 0, 0]], dtype=jnp.int32)
+    t_mask = jnp.asarray([[1, 1, 1, 0], [1, 1, 0, 0]], dtype=jnp.int32)
+    jitted_loss = jax.jit(m3_ergo.ergo_engine_loss_fn, static_argnames=("config", "is_train"))
+    self.assertEqual(py_tfl.load_balance_loss_weight, 0.0)
+    with jax.default_matmul_precision("highest"), jax.sharding.set_mesh(one_dev):
+      m_unscanned = m3_ergo.create_ergo_model(cfg, mesh=one_dev, rngs=nnx.Rngs(11))
+      m_scanned = m3_scan.apply_scan(
+          m3_ergo.create_ergo_model(cfg, mesh=one_dev, rngs=nnx.Rngs(11)),
+          param_scan_axis=cfg.param_scan_axis,
+      )
+      m_coef = m3_ergo.create_ergo_model(
+          dataclasses.replace(cfg, router_aux_loss_coef=0.05), mesh=one_dev, rngs=nnx.Rngs(11)
+      )
+      batch_masked = {"inputs": toks, "targets": targets, "targets_segmentation": t_mask}
+      batch_full = {"inputs": toks, "targets": targets}
+      wm_u, aux_u = jitted_loss(m_unscanned, None, batch_masked, is_train=True)
+      wm_s, aux_s = jitted_loss(m_scanned, None, batch_masked, is_train=True)
+      wm_f, aux_f = jitted_loss(m_unscanned, None, batch_full, is_train=True)
+      # base.yml default load_balance_loss_weight=0.0 must not clobber model.config.router_aux_loss_coef=0.05.
+      wm_c, aux_c = jitted_loss(m_coef, py_tfl, batch_masked, is_train=True)
+
+      # Reference cross-entropy verification on masked tokens.
+      ref_out = m_unscanned.forward_with_aux(toks)
+      ref_lse = jax.nn.log_softmax(ref_out.logits.astype(jnp.float32), axis=-1)
+      ref_nll = -jnp.take_along_axis(ref_lse, targets[..., None], axis=-1).squeeze(-1)
+      ref_w = jnp.asarray(t_mask, jnp.float32)
+      ref_xent = jnp.sum(ref_nll * ref_w)
+      ref_ce = ref_xent / jnp.sum(ref_w)
+
+      np.testing.assert_allclose(float(aux_u["total_weights"]), 5.0, atol=1e-6)
+      np.testing.assert_allclose(float(aux_f["total_weights"]), 8.0, atol=1e-6)
+      np.testing.assert_allclose(float(aux_u["xent_sum"]), float(ref_xent), atol=1e-5, rtol=1e-5)
+      np.testing.assert_allclose(float(aux_u["ce_loss"]), float(ref_ce), atol=1e-5, rtol=1e-5)
+      np.testing.assert_allclose(float(wm_u.unreduced_sum / wm_u.denominator), float(ref_ce), atol=1e-5, rtol=1e-5)
+      np.testing.assert_allclose(float(wm_s.unreduced_sum), float(wm_u.unreduced_sum), atol=1e-5, rtol=1e-5)
+      np.testing.assert_allclose(float(aux_s["moe_lb_loss"]), float(aux_u["moe_lb_loss"]), atol=1e-5, rtol=1e-5)
+      np.testing.assert_allclose(
+          float(wm_f.unreduced_sum / wm_f.denominator), float(aux_f["ce_loss"]), atol=1e-5, rtol=1e-5
+      )
+      self.assertGreater(float(aux_u["moe_lb_loss"]), 0.0)
+      expected_c = float(aux_c["ce_loss"]) + 0.05 * float(aux_c["moe_lb_loss"])
+      np.testing.assert_allclose(float(wm_c.unreduced_sum / wm_c.denominator), expected_c, atol=1e-5, rtol=1e-5)
+      self.assertGreater(abs(float(wm_c.unreduced_sum / wm_c.denominator) - float(ref_ce)), 1e-4)
+
+      # Jitted parameter gradients are finite and non-zero on lm_head.
+      def _scalar(m):
+        wm_g, _ = m3_ergo.ergo_engine_loss_fn(m, None, batch_masked, is_train=True)
+        return wm_g.unreduced_sum / wm_g.denominator
+
+      _, grads = nnx.jit(nnx.value_and_grad(_scalar))(m_unscanned)
+      grad_leaves = jax.tree.leaves(grads)
+      self.assertTrue(all(np.all(np.isfinite(np.asarray(g))) for g in grad_leaves))
+      self.assertGreater(float(jnp.linalg.norm(grads.lm_head.kernel[...])), 0.0)
+      coef_state = jax.tree.map(np.asarray, nnx.state(m_coef))
+
+    # Explicit (fsdp=2, tensor=2) parity on vocab-sharded logits (`_cross_entropy_losses` `auto_axes` branch).
+    exp_mesh = m3_sharding.create_mesh(ici={"fsdp": 2, "tensor": 2}, devices=jax.devices()[:4], explicit=True)
+    shd_cfg = dataclasses.replace(m_coef.config, sparse_matmul=True, use_tokamax_gmm=True, use_gmm_v2=True)
+    with jax.default_matmul_precision("highest"), jax.sharding.set_mesh(exp_mesh):
+      m_exp = m3_ergo.create_ergo_model(shd_cfg, mesh=exp_mesh, rngs=nnx.Rngs(0))
+      nnx.update(
+          m_exp, jax.tree.map(lambda r, p: jax.device_put(jnp.asarray(r), p.sharding), coef_state, nnx.state(m_exp))
+      )
+      b_shd = jax.sharding.NamedSharding(exp_mesh, jax.sharding.PartitionSpec("fsdp", None))
+      b_exp = {k: jax.device_put(v, b_shd) for k, v in batch_masked.items()}
+      wm_e, aux_e = jitted_loss(m_exp, py_tfl, b_exp, is_train=True)
+      np.testing.assert_allclose(float(wm_e.unreduced_sum / wm_e.denominator), expected_c, atol=1e-4, rtol=1e-4)
+      for key in ("ce_loss", "moe_lb_loss", "xent_sum", "total_weights"):
+        np.testing.assert_allclose(float(aux_e[key]), float(aux_c[key]), atol=1e-4, rtol=1e-4)
+
+    # Non-bool is_train fails fast, and configure_ergo_engine registers the loss + clears gen_model_input_fn.
+    with self.assertRaisesRegex(TypeError, "is_train must be bool"):
+      m3_ergo.ergo_engine_loss_fn(m_unscanned, None, batch_masked, is_train=1)  # type: ignore[arg-type]
+
+    class _StubEngine:
+      """Minimal engine double recording loss and input-hook registrations."""
+
+      def __init__(self):
+        self.calls = []
+
+      def with_loss_fn(self, fn, has_aux=False):
+        self.calls.append(("loss", fn, has_aux))
+        return self
+
+      def with_gen_model_input_fn(self, fn):
+        self.calls.append(("gen", fn))
+        return self
+
+    stub = _StubEngine()
+    ret = m3_ergo.configure_ergo_engine(stub)
+    self.assertIs(ret, stub)
+    self.assertEqual(stub.calls, [("loss", m3_ergo.ergo_engine_loss_fn, True), ("gen", None)])
 
 
 if __name__ == "__main__":
