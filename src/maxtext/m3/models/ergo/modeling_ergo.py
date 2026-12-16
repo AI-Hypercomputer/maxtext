@@ -541,7 +541,6 @@ class ErgoAttention(nnx.Module):
     if rngs is None:
       raise ValueError("ErgoAttention requires a non-None nnx.Rngs instance.")
     self.config = config
-    self.layer_idx = layer_idx
     self.sharding = sharding or m3_sharding.DefaultSharding()
     self.is_sliding = config.is_sliding_layer(layer_idx)
     self.sliding_window = config.sliding_window if self.is_sliding else None
@@ -1023,3 +1022,242 @@ def finalize_moe_lb_loss(stats: tuple[jax.Array, jax.Array, jax.Array], num_expe
   tokens_sum, score_sum, total_rows = stats
   safe_rows = jnp.maximum(total_rows, 1.0)
   return jnp.sum((tokens_sum / safe_rows) * (score_sum / safe_rows)) * jnp.asarray(num_experts, dtype=jnp.float32)
+
+
+class ErgoDecoderLayer(nnx.Module):
+  """Single Ergo sandwich-norm + residual-gate decoder layer."""
+
+  def __init__(
+      self,
+      config: ErgoConfig,
+      layer_idx: int,
+      *,
+      mesh: Mesh | None = None,
+      sharding: m3_sharding.Sharding | None = None,
+      rngs: nnx.Rngs,
+  ):
+    if rngs is None:
+      raise ValueError("ErgoDecoderLayer requires a non-None nnx.Rngs instance.")
+    self.config = config
+    self.is_dense = config.is_dense_layer(layer_idx)
+    self.branch_dtype = _resolve_jnp_dtype(config.dtype)
+    self.sharding = sharding or m3_sharding.DefaultSharding()
+    acc_w_dt = _promoted_fp32_dtype(_resolve_jnp_dtype(config.weight_dtype))
+    norm_kw = {"eps": config.rms_norm_eps, "param_dtype": acc_w_dt, "sharding": self.sharding}
+    gate_kw = {"param_dtype": acc_w_dt, "sharding": self.sharding}
+    entered_mesh = mesh is not None and jax.sharding.get_abstract_mesh().empty
+    with m3_sharding.enter_mesh_scope(mesh):
+      self.self_attn = ErgoAttention(config, layer_idx, mesh=mesh, sharding=self.sharding, rngs=rngs)
+      self.mlp: ErgoMLP | ErgoMoE = (
+          ErgoMLP(config, sharding=self.sharding, rngs=rngs)
+          if self.is_dense
+          else ErgoMoE(config, sharding=self.sharding, rngs=rngs)
+      )
+      self.input_layernorm = ErgoRMSNorm(config.hidden_size, tensor_name="input_layernorm", **norm_kw)
+      self.post_attention_layernorm = ErgoRMSNorm(config.hidden_size, tensor_name="post_attention_layernorm", **norm_kw)
+      self.pre_feedforward_layernorm = ErgoRMSNorm(config.hidden_size, tensor_name="pre_feedforward_layernorm", **norm_kw)
+      self.post_feedforward_layernorm = ErgoRMSNorm(
+          config.hidden_size, tensor_name="post_feedforward_layernorm", **norm_kw
+      )
+      self.attention_residual_gate = ErgoResidualGate(
+          config.hidden_size, tensor_name="attention_residual_gate", **gate_kw
+      )
+      self.feedforward_residual_gate = ErgoResidualGate(
+          config.hidden_size, tensor_name="feedforward_residual_gate", **gate_kw
+      )
+    if entered_mesh:
+      m3_sharding.end_eager_placement(self)
+
+  def __call__(
+      self,
+      hidden_states: jax.Array,
+      positions: jax.Array | None = None,
+      *,
+      position_embeddings: tuple[jax.Array, jax.Array] | None = None,
+      segment_ids: jax.Array | None = None,
+      layer_kv_cache: tuple[jax.Array, jax.Array] | None = None,
+      cache_position: jax.Array | int | None = None,
+      forced_topk_indices: jax.Array | None = None,
+      return_router_stats: bool = False,
+  ) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array] | None, tuple[jax.Array, jax.Array] | None]:
+    s = self.sharding
+    norm_axes = _safe_act_axes(s, ("batch", "norm_length", "embed"), hidden_states.shape)
+    hidden_states = s.constrain(hidden_states, "decoder_in", norm_axes)
+    hidden_states = checkpoint_name(hidden_states, "decoder_layer_input")
+    res_dt = _promoted_fp32_dtype(hidden_states.dtype)
+    residual = hidden_states
+    attn_out, updated_kv = self.self_attn(
+        self.input_layernorm(hidden_states).astype(self.branch_dtype),
+        positions=positions,
+        position_embeddings=position_embeddings,
+        segment_ids=segment_ids,
+        layer_kv_cache=layer_kv_cache,
+        cache_position=cache_position,
+    )
+    hidden_states = s.constrain(
+        self.attention_residual_gate(self.post_attention_layernorm(attn_out.astype(res_dt)), residual),
+        "attn_res",
+        norm_axes,
+    )
+    residual = hidden_states
+    mlp_in = self.pre_feedforward_layernorm(hidden_states).astype(self.branch_dtype)
+    router_stats: tuple[jax.Array, jax.Array, jax.Array] | None = None
+    if isinstance(self.mlp, ErgoMoE):
+      mlp_res = self.mlp(mlp_in, forced_topk_indices=forced_topk_indices, return_router_stats=return_router_stats)
+      if return_router_stats:
+        mlp_out, router_stats = mlp_res
+      else:
+        mlp_out = mlp_res
+    else:
+      mlp_out = self.mlp(mlp_in)
+    mlp_out = s.constrain(mlp_out, "mlp_out", norm_axes)
+    hidden_states = s.constrain(
+        self.feedforward_residual_gate(self.post_feedforward_layernorm(mlp_out.astype(res_dt)), residual),
+        "decoder_out",
+        norm_axes,
+    )
+    return hidden_states, router_stats, updated_kv
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class ErgoSuperBlockCarry:
+  """Carry passed through sequential or scanned `ErgoSuperBlock` calls."""
+
+  hidden_states: jax.Array
+  lb_stats: tuple[jax.Array, jax.Array, jax.Array] | None = None
+
+
+def _resolve_superblock_rope(
+    config: ErgoConfig,
+    slots: Sequence[ErgoDecoderLayer],
+    positions: jax.Array,
+    dtype: Any,
+    cos: jax.Array | None,
+    sin: jax.Array | None,
+) -> tuple[jax.Array, jax.Array] | None:
+  """Validates or computes sliding-window RoPE tables when any slot in the block uses RoPE."""
+  if (cos is None) != (sin is None):
+    raise ValueError("Provide both `cos` and `sin`, or omit both.")
+  if cos is not None and sin is not None:
+    return cos, sin
+  if any(slot.self_attn.is_sliding for slot in slots):
+    return compute_ergo_rope_tables(positions, compute_ergo_inv_freq(config.head_dim, config.rope_theta), dtype)
+  return None
+
+
+class ErgoSuperBlock(nnx.Module):
+  """Ergo 4-layer cycle block (`(dense/MoE-S, MoE-S, MoE-S, MoE-G)`) compatible with `m3.infra.scan`."""
+
+  def __init__(
+      self,
+      config: ErgoConfig,
+      *,
+      base_layer_idx: int = 4,
+      num_slots: int = 4,
+      mesh: Mesh | None = None,
+      sharding: m3_sharding.Sharding | None = None,
+      rngs: nnx.Rngs,
+  ):
+    if not 1 <= num_slots <= 4:
+      raise ValueError(f"num_slots must be in [1, 4], got {num_slots}.")
+    self.config = config
+    self.sharding = sharding or m3_sharding.DefaultSharding()
+    kw = {"mesh": mesh, "sharding": self.sharding, "rngs": rngs}
+    entered_mesh = mesh is not None and jax.sharding.get_abstract_mesh().empty
+    with m3_sharding.enter_mesh_scope(mesh):
+      self.slots = nnx.List([ErgoDecoderLayer(config, base_layer_idx + i, **kw) for i in range(num_slots)])
+    if entered_mesh:
+      m3_sharding.end_eager_placement(self)
+
+  def __call__(
+      self,
+      carry: ErgoSuperBlockCarry,
+      *,
+      positions: jax.Array,
+      segment_ids: jax.Array | None = None,
+      cos: jax.Array | None = None,
+      sin: jax.Array | None = None,
+  ) -> ErgoSuperBlockCarry:
+    """Executes all block slots and updates `ErgoSuperBlockCarry` for `m3.infra.scan`/`remat`."""
+    return self.forward_unrolled(carry, positions=positions, segment_ids=segment_ids, cos=cos, sin=sin)[0]
+
+  def forward_unrolled(
+      self,
+      carry: ErgoSuperBlockCarry,
+      *,
+      positions: jax.Array,
+      segment_ids: jax.Array | None = None,
+      cos: jax.Array | None = None,
+      sin: jax.Array | None = None,
+      kv_cache: ErgoKVCache | None = None,
+      kv_start_idx: int = 0,
+      cache_position: jax.Array | int | None = None,
+      capture_layer_indices: Sequence[int] | set[int] = (),
+      forced_topk_indices: Mapping[int, jax.Array] | Sequence[jax.Array | None] | None = None,
+      return_router_diagnostics: bool = False,
+      layer_offset: int = 0,
+  ) -> tuple[ErgoSuperBlockCarry, dict[str, Any]]:
+    """Unrolled execution supporting KV-cache serving, layer captures, and partial forced routing."""
+    s = self.sharding
+    hidden_states = s.constrain(
+        carry.hidden_states, "decoder_in", _safe_act_axes(s, ("batch", "norm_length", "embed"), carry.hidden_states.shape)
+    )
+    lb_stats = carry.lb_stats
+    pos_emb = _resolve_superblock_rope(self.config, self.slots, positions, hidden_states.dtype, cos, sin)
+    attn_mask = (segment_ids != 0) if segment_ids is not None else None
+    capture_set = set(capture_layer_indices)
+    captured_hidden: dict[int, jax.Array] = {}
+    r_logits, r_weights, r_indices = {}, {}, {}
+    updated_k, updated_v = [], []
+
+    for s_idx, slot in enumerate(self.slots):
+      layer_idx = layer_offset + s_idx
+      if forced_topk_indices is None:
+        forced_slot = None
+      elif isinstance(forced_topk_indices, Mapping):
+        forced_slot = forced_topk_indices.get(layer_idx)
+      else:
+        forced_slot = forced_topk_indices[layer_idx] if layer_idx < len(forced_topk_indices) else None
+      if forced_slot is not None and slot.is_dense:
+        raise ValueError(f"forced_topk_indices cannot target dense layer {layer_idx}.")
+      layer_kv = (
+          (kv_cache.k_cache[kv_start_idx + s_idx], kv_cache.v_cache[kv_start_idx + s_idx])
+          if kv_cache is not None
+          else None
+      )
+      need_r = (not slot.is_dense) and (lb_stats is not None or return_router_diagnostics)
+      hidden_states, r_stats, next_kv = slot(
+          hidden_states,
+          positions=positions,
+          position_embeddings=pos_emb if slot.self_attn.is_sliding else None,
+          segment_ids=segment_ids,
+          layer_kv_cache=layer_kv,
+          cache_position=cache_position,
+          forced_topk_indices=forced_slot,
+          return_router_stats=need_r,
+      )
+      if lb_stats is not None and r_stats is not None:
+        lb_stats = accumulate_moe_lb_stats(
+            lb_stats,
+            r_stats[0],
+            num_experts=self.config.num_experts,
+            top_k=self.config.num_experts_per_tok,
+            attention_mask=attn_mask,
+        )
+      if next_kv is not None:
+        updated_k.append(next_kv[0])
+        updated_v.append(next_kv[1])
+      if layer_idx in capture_set:
+        captured_hidden[layer_idx] = hidden_states
+      if return_router_diagnostics and r_stats is not None:
+        r_logits[layer_idx], r_weights[layer_idx], r_indices[layer_idx] = r_stats
+
+    return ErgoSuperBlockCarry(hidden_states=hidden_states, lb_stats=lb_stats), {
+        "captured_hidden": captured_hidden,
+        "router_logits": r_logits,
+        "router_topk_weights": r_weights,
+        "router_topk_indices": r_indices,
+        "updated_k": updated_k,
+        "updated_v": updated_v,
+    }
