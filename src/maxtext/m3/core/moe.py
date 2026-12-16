@@ -423,6 +423,29 @@ def _pallas_matmul_precision_context(dtype: Any, *, force_fp32: bool = False) ->
   return contextlib.nullcontext()
 
 
+def _load_gmm_v2_backends() -> tuple[Any, Any]:
+  """Loads upstream Tokamax `gmm_v2` and `tgmm_v2` modules.
+
+  Falls back to MaxText's deprecated forked kernels only when `tokamax==0.0.12`
+  (decoupled CI) raises `ImportError`.
+
+  Returns:
+    Tuple `(gmm_v2_mod, tgmm_v2_mod)`.
+  """
+  # Public `tokamax.ragged_dot` does not expose `transpose_rhs` or explicit
+  # `tgmm_v2` backward kernels required by the `gmm_v2` custom VJP.
+  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  try:
+    from tokamax._src.ops.gmm_v2 import gmm_v2
+    from tokamax._src.ops.gmm_v2 import tgmm_v2
+  except ImportError:
+    from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_gmm_kernel as gmm_v2
+    from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_tgmm_kernel as tgmm_v2
+  # pylint: enable=g-import-not-at-top,import-outside-toplevel
+
+  return gmm_v2, tgmm_v2
+
+
 @functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5, 6))
 def _pallas_grouped_matmul(
     lhs: jax.Array,
@@ -451,7 +474,7 @@ def _pallas_grouped_matmul(
       ).astype(out_dtype)
       return jnp.where(valid_rows, out, jnp.zeros((), dtype=out_dtype))
 
-    from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_gmm_kernel as gmm_v2  # pylint: disable=import-outside-toplevel
+    gmm_v2, _ = _load_gmm_v2_backends()
 
     m, k = lhs.shape
     _, _, n = rhs.shape
@@ -466,7 +489,6 @@ def _pallas_grouped_matmul(
           rhs=rhs_pad,
           group_sizes=group_sizes_i32,
           rhs_scale=None,
-          tile_info=gmm_v2.calculate_tiling,
           preferred_element_type=out_dtype,
           maybe_quantize_lhs=False,
       )
@@ -526,8 +548,7 @@ def _pallas_grouped_matmul_bwd(
       dlhs = jnp.where(valid_rows, dlhs, jnp.zeros((), dtype=lhs.dtype))
       return dlhs, drhs, None
 
-    from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_gmm_kernel as gmm_v2  # pylint: disable=import-outside-toplevel
-    from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_tgmm_kernel as tgmm_v2  # pylint: disable=import-outside-toplevel
+    gmm_v2, tgmm_v2 = _load_gmm_v2_backends()
 
     m_pad = _align_up(m, _TOKAMAX_M_ALIGN)
     k_pad = _align_up(k, _TOKAMAX_KN_ALIGN)
@@ -544,7 +565,6 @@ def _pallas_grouped_matmul_bwd(
           rhs=dlhs_rhs,
           group_sizes=group_sizes,
           rhs_scale=None,
-          tile_info=gmm_v2.calculate_tiling,
           preferred_element_type=lhs_pad.dtype,
           maybe_quantize_lhs=False,
           transpose_rhs=kernel_transpose_rhs,
@@ -557,7 +577,6 @@ def _pallas_grouped_matmul_bwd(
           rhs_scale=None,
           precision=eff_prec,
           preferred_element_type=rhs_pad.dtype,
-          tile_info=tgmm_v2.calculate_tgmm_tiling,
       )
     dlhs = jnp.where(valid_rows, dlhs_pad[:m, :k].astype(lhs.dtype), jnp.zeros((), dtype=lhs.dtype))
     return dlhs, drhs_pad[:, :k, :n].astype(rhs.dtype), None

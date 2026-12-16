@@ -27,9 +27,6 @@ import jax.numpy as jnp
 from jax.sharding import AxisType, NamedSharding
 import numpy as np
 
-from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_gmm_kernel as gmm_v2
-# pylint: disable=too-many-positional-arguments
-from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_tgmm_kernel as tgmm_v2
 from maxtext.m3.core import kernels as m3_kernels
 from maxtext.m3.core import moe as m3_moe
 from maxtext.m3.core.sharding import DefaultSharding, create_mesh
@@ -907,7 +904,15 @@ class SentinelPaddingAndZeroGradLeakageTest(parameterized.TestCase):
     calls = {"gmm_group0": [], "tgmm_group0": [], "ep2_sep_exp0": [], "ep2_fused_exp0": []}
 
     def fake_gmm_v2(
-        *, lhs, rhs, group_sizes, rhs_scale, tile_info, preferred_element_type, maybe_quantize_lhs, transpose_rhs=False
+        *,
+        lhs,
+        rhs,
+        group_sizes,
+        rhs_scale,
+        preferred_element_type,
+        maybe_quantize_lhs,
+        tile_info=None,
+        transpose_rhs=False,
     ):
       del rhs_scale, tile_info, maybe_quantize_lhs
       jax.debug.callback(lambda g0: calls["gmm_group0"].append(int(np.asarray(g0))), group_sizes[0])
@@ -916,7 +921,15 @@ class SentinelPaddingAndZeroGradLeakageTest(parameterized.TestCase):
       ).astype(preferred_element_type)
 
     def fake_tgmm_v2(
-        *, lhs, rhs, group_sizes, num_actual_groups, rhs_scale, precision, preferred_element_type, tile_info
+        *,
+        lhs,
+        rhs,
+        group_sizes,
+        num_actual_groups,
+        rhs_scale,
+        precision,
+        preferred_element_type,
+        tile_info=None,
     ):
       del rhs_scale, precision, tile_info
       jax.debug.callback(lambda g0: calls["tgmm_group0"].append(int(np.asarray(g0))), group_sizes[0])
@@ -927,10 +940,10 @@ class SentinelPaddingAndZeroGradLeakageTest(parameterized.TestCase):
       return vjp_fn(rhs.astype(jnp.float32))[0].astype(preferred_element_type)
 
     exec_ep1 = m3_moe.MoEExecutor(kind="gmm_v2")
+    fake_backends = (SimpleNamespace(gmm_v2=fake_gmm_v2), SimpleNamespace(tgmm_v2=fake_tgmm_v2))
     with (
         mock.patch.object(m3_kernels, "is_tpu_mesh", return_value=True),
-        mock.patch.object(gmm_v2, "gmm_v2", side_effect=fake_gmm_v2),
-        mock.patch.object(tgmm_v2, "tgmm_v2", side_effect=fake_tgmm_v2),
+        mock.patch.object(m3_moe, "_load_gmm_v2_backends", return_value=fake_backends),
         jax.set_mesh(create_mesh(devices=jax.devices()[:1])),
     ):
       out_ep1, grads_ep1 = _jit_val_grad(
