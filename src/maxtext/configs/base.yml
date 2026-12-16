@@ -244,6 +244,9 @@ weight_sparsity_fp8_qat_rounding: "convert"
 # "disabled" means no overlap, "mlp" means to only overlap up and down projections in MLP layers,
 # and "full" means to overlap MLP projections as well as the QKV and output projection layers in attention.
 te_comm_gemm_overlap: "disabled"
+# With quantization="te_fp8_currentscaling" on an auto-sharded GPU mesh, quantize and all-gather each TransformerEngine
+# dense kernel once in FP8 and reduce its weight gradient once; batch-split microbatches share both.
+te_fp8_prefetch_dense: False
 
 decoder_block: "llama2" # which style of decoderblock to use.
 # global parameter scale needs to be a power of 2. if you want finer grained control of the model sizes
@@ -799,6 +802,9 @@ enable_batch_split: false
 # SparseCore for batch-split EP dispatch/combine collectives: -1 (auto) picks the SparseCore not used by FSDP prefetch
 # (SC0 on TPU7x); 0 or 1 pins explicitly. Chips without two SparseCores never pin.
 batch_split_ep_sparse_core_id: -1
+# GPU TE MoE: the backward recomputes each layer's MoE inputs from an early attention linearization instead of
+# keeping them (and the attention residuals) from the forward.
+batch_split_recompute_moe_input: false
 
 # The attention parameter dictates the specific algorithm/methodology used to compute the attention scores
 # The attention_type parameter determines the variants of attention:

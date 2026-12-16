@@ -54,6 +54,7 @@ from maxtext.kernels.ragged.ragged_sort_tc import tc_buffer_row_weights
 from maxtext.layers import attentions, deepseek41_quant, linears, nnx_wrappers, quantizations
 from maxtext.layers import batch_split_auto
 from maxtext.layers import batch_split_ragged
+from maxtext.layers import batch_split_te_moe
 from maxtext.layers import fsdp_prefetch
 from maxtext.layers import moe_fused_gmm3d
 from maxtext.layers import moe_replica_planner
@@ -295,10 +296,14 @@ class BatchSplitExpertsAux(NamedTuple):
   Attributes:
     counts: Raw expert counts for the routed-bias update (None when unused).
     has_overflow: Per-device ragged-buffer overflow flags (like the `moe_has_overflow` sow of `sparse_matmul`).
+    te_total_recv_tokens: Per-rank pre-drop padded receive counts from TE NCCL-EP (None outside TE MoE).
+    te_recv_capacity: Scalar receive capacity per rank from TE NCCL-EP (None outside TE MoE).
   """
 
   counts: Any
-  has_overflow: Any
+  has_overflow: Any = None
+  te_total_recv_tokens: Any = None
+  te_recv_capacity: Any = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -10095,6 +10100,28 @@ class RoutedMoE(nnx.Module):
 
     fsdp_size = self.mesh.shape.get("fsdp", 1)
     ep_size = self.mesh.shape.get(self._expert_parallelism_name, 1)
+    if ep_size > 1 and max_utils.is_te_moe_compile_only():
+      raise NotImplementedError(
+          "Compile-only TE MoE AoT needs enable_batch_split=True: the monolithic te_moe.moe sizes its NCCL EP "
+          "handle buffers from a live EP group at trace time."
+      )
+    if max_utils._te_moe_bootstrap_signature is not None:  # pylint: disable=protected-access
+      dp_ep_size = self.mesh.shape.get("data", 1) * fsdp_size * ep_size
+      if dp_ep_size > 0 and inputs.shape[0] % dp_ep_size == 0:
+        actual_tokens_per_rank = (inputs.shape[0] // dp_ep_size) * inputs.shape[1]
+        bootstrapped_max_tpr = max_utils.get_te_moe_max_tokens_per_rank()
+        if actual_tokens_per_rank > bootstrapped_max_tpr:
+          hint = (
+              " (TE EP was bootstrapped for halved batch-split microbatches, but batch-split fell back to "
+              "the regular scan at trace time; inspect the batch-split fallback warning or set "
+              "enable_batch_split=False.)"
+              if max_utils.is_te_moe_bootstrapped_for_batch_split()
+              else ""
+          )
+          raise ValueError(
+              f"Monolithic te_moe.moe requires max_tokens_per_rank={actual_tokens_per_rank}, which exceeds "
+              f"the bootstrapped TE EP bound ({bootstrapped_max_tpr}){hint}"
+          )
     if self.config.custom_mesh_and_rule == ctypes.CustomRule.EXPERT_ON_FSDP_EP:
       if self._expert_parallelism_name != "expert":
         raise ValueError("TE expert FSDP sharding currently requires the standard expert mesh axis.")
@@ -10135,40 +10162,35 @@ class RoutedMoE(nnx.Module):
             "te_moe_block=True with routed_bias_update_rate > 0 requires TransformerEngine with "
             "MoE expert-count support. Please upgrade TransformerEngine."
         )
-      router_kwargs = {
-          "gate_kernel": gate_kernel,
-          "num_experts_per_tok": self.num_experts_per_tok,
-          "expert_bias": expert_bias,
-          "score_function": self.config.routed_score_func or "softmax",
-          "use_pre_softmax": False,
-          "num_groups": None if self.config.n_routing_groups <= 0 else self.config.n_routing_groups,
-          "group_topk": None if self.config.topk_routing_group <= 0 else self.config.topk_routing_group,
-          "scaling_factor": self.config.routed_scaling_factor,
-          "aux_loss_coeff": self.config.load_balance_loss_weight,
-          "gate_kernel_axes": self.kernel_axes,
-      }
     elif self.config.te_moe_block and self.config.use_random_routing:
       gate_dtype = jnp.float32 if self.config.float32_gate_logits else self.config.dtype
       gate_logits, pre_bias_logits = self.gate(inputs.astype(gate_dtype), routing_key=self.fixed_routing_key[...])
       routing_weights, routing_indices = self.get_topk(gate_logits, pre_bias_logits)
-      router_kwargs = {
-          "router_info": te_moe.RoutingMapInfo(routing_indices=routing_indices, routing_weights=routing_weights),
-          "collect_expert_counts": False,
-      }
-    elif self.is_hash_routing:
-      router_kwargs = {
-          "router_info": te_moe.RoutingMapInfo(
-              routing_indices=routing_indices,
-              routing_weights=routing_weights,
-          ),
-          "collect_expert_counts": False,
-      }
-    else:
-      router_kwargs = {
+
+    def _build_router_kwargs(g_k, e_b, r_idx, r_w):
+      if not supports_router_info:
+        return {
+            "gate_kernel": g_k,
+            "num_experts_per_tok": self.num_experts_per_tok,
+            "expert_bias": e_b,
+            "score_function": self.config.routed_score_func or "softmax",
+            "use_pre_softmax": False,
+            "num_groups": None if self.config.n_routing_groups <= 0 else self.config.n_routing_groups,
+            "group_topk": None if self.config.topk_routing_group <= 0 else self.config.topk_routing_group,
+            "scaling_factor": self.config.routed_scaling_factor,
+            "aux_loss_coeff": self.config.load_balance_loss_weight,
+            "gate_kernel_axes": self.kernel_axes,
+        }
+      if (self.config.te_moe_block and self.config.use_random_routing) or self.is_hash_routing:
+        return {
+            "router_info": te_moe.RoutingMapInfo(routing_indices=r_idx, routing_weights=r_w),
+            "collect_expert_counts": False,
+        }
+      return {
           "router_info": te_moe.RouterComputationInfo(
-              gate_kernel=gate_kernel,
+              gate_kernel=g_k,
               num_experts_per_tok=self.num_experts_per_tok,
-              expert_bias=expert_bias,
+              expert_bias=e_b,
               score_function=self.config.routed_score_func or "softmax",
               use_pre_softmax=False,
               num_groups=None if self.config.n_routing_groups <= 0 else self.config.n_routing_groups,
@@ -10180,41 +10202,117 @@ class RoutedMoE(nnx.Module):
           "collect_expert_counts": self.should_update_load_balance(),
       }
 
-    # Pass the weights by keyword: the older interface has gate_kernel in the second positional slot.
-    te_moe_outputs = te_moe.moe(
-        inputs,
-        wi=wi_kernel,
-        wo=wo_kernel,
-        wi_0_bias=w0_bias,
-        wi_1_bias=w1_bias,
-        wo_bias=wo_bias,
-        num_experts=self.num_experts,
-        activation_type=self.config.mlp_activations[0],
-        apply_topk_weights_early=True,
-        quantizer_sets=(fc1_quantizer_set, fc2_quantizer_set),
-        mesh_resource=MeshResource(dp_resource="data", fsdp_resource="fsdp", ep_resource=self._expert_parallelism_name),
-        input_axes=("activation_batch", "activation_norm_length", None),
-        wi_kernel_axes=self.wi_kernel_axes,
-        wo_kernel_axes=self.wo_kernel_axes,
-        dtype=self.dtype,
-        recv_capacity_per_rank=max_utils.get_te_moe_recv_capacity_per_rank(),
-        quant_before_fsdp_ag=self.config.te_moe_quantize_before_fsdp_all_gather,
-        **router_kwargs,
+    dispatch_kwargs: dict[str, Any] = {}
+    if (
+        "dispatch_quantizer" in inspect.signature(te_moe.moe).parameters
+        and self.config.te_gmm_quantization == "te_mxfp8"
+        and inputs.shape[-1] % 512 == 0
+    ):
+      from transformer_engine.jax import cpp_extensions as tex  # pylint: disable=import-outside-toplevel
+      from transformer_engine.jax.quantize import QuantizerFactory, ScalingMode  # pylint: disable=import-outside-toplevel
+
+      if hasattr(tex, "grouped_requantize"):
+        dispatch_kwargs["dispatch_quantizer"] = QuantizerFactory.create_set(
+            scaling_mode=ScalingMode.MXFP8_1D_SCALING,
+            fwd_dtype=jnp.float8_e4m3fn,
+            bwd_dtype=jnp.float8_e4m3fn,
+            is_2x2x=False,
+        ).x
+
+    explicit_axes = (
+        tuple(
+            name
+            for name, ax_type in zip(getattr(self.mesh, "axis_names", ()), getattr(self.mesh, "axis_types", ()))
+            if ax_type == jax.sharding.AxisType.Explicit
+        )
+        if getattr(self.config, "shard_mode", None) == ctypes.ShardMode.EXPLICIT
+        else ()
+    )
+    te_mesh_resource = MeshResource(dp_resource="data", fsdp_resource="fsdp", ep_resource=self._expert_parallelism_name)
+    recv_capacity_per_rank = max_utils.get_te_moe_recv_capacity_per_rank()
+    te_common_kwargs = {
+        "num_experts": self.num_experts,
+        "activation_type": self.config.mlp_activations[0],
+        "apply_topk_weights_early": True,
+        "quantizer_sets": (fc1_quantizer_set, fc2_quantizer_set),
+        "mesh_resource": te_mesh_resource,
+        "input_axes": ("activation_batch", "activation_norm_length", None),
+        "wi_kernel_axes": self.wi_kernel_axes,
+        "wo_kernel_axes": self.wo_kernel_axes,
+        "dtype": self.dtype,
+        "recv_capacity_per_rank": recv_capacity_per_rank,
+        "quant_before_fsdp_ag": self.config.te_moe_quantize_before_fsdp_all_gather,
         **cudnn_gmm_fusion_kwargs,
         **weight_layout_kwargs,
         **checkpoint_kwargs,
-    )
+        **dispatch_kwargs,
+    }
+    if explicit_axes:
+      ep_axes_t = (
+          (self._expert_parallelism_name,)
+          if isinstance(self._expert_parallelism_name, str)
+          else tuple(self._expert_parallelism_name)
+      )
+      outer_axes_t = tuple(ax for ax in ("data", "fsdp") if ax in self.mesh.shape and ax not in ep_axes_t)
+      active_batch = tuple(ax for ax in (*outer_axes_t, *ep_axes_t) if self.mesh.shape.get(ax, 1) > 1)
+      batch_axis_spec = active_batch if len(active_batch) > 1 else (active_batch[0] if active_batch else None)
+      y_sh = out_sharding if out_sharding is not None else jax.typeof(inputs).sharding
+      rep_sh = NamedSharding(self.mesh, P())
+      tot_sh = NamedSharding(self.mesh, P(batch_axis_spec, None))
+      te_out_sh = (y_sh, rep_sh, tot_sh, rep_sh) if supports_router_info else (y_sh, rep_sh, tot_sh)
+
+      def _run_te_moe_explicit(x_in, g_k, wi_in, wo_in, w0_b, w1_b, wo_b, e_b, r_idx, r_w):
+        return tuple(
+            te_moe.moe(
+                x_in,
+                wi=wi_in,
+                wo=wo_in,
+                wi_0_bias=w0_b,
+                wi_1_bias=w1_b,
+                wo_bias=wo_b,
+                **_build_router_kwargs(g_k, e_b, r_idx, r_w),
+                **te_common_kwargs,
+            )
+        )
+
+      # pylint: disable-next=too-many-function-args
+      te_moe_outputs = jax.sharding.auto_axes(_run_te_moe_explicit, out_sharding=te_out_sh, axes=explicit_axes)(
+          inputs,
+          gate_kernel,
+          wi_kernel,
+          wo_kernel,
+          w0_bias,
+          w1_bias,
+          wo_bias,
+          expert_bias,
+          routing_indices,
+          routing_weights,
+      )
+    else:
+      # Pass the weights by keyword: the older interface has gate_kernel in the second positional slot.
+      te_moe_outputs = te_moe.moe(
+          inputs,
+          wi=wi_kernel,
+          wo=wo_kernel,
+          wi_0_bias=w0_bias,
+          wi_1_bias=w1_bias,
+          wo_bias=wo_bias,
+          **_build_router_kwargs(gate_kernel, expert_bias, routing_indices, routing_weights),
+          **te_common_kwargs,
+      )
     if supports_router_info:
       output, lb_loss, total_recv_tokens, expert_counts = te_moe_outputs
     else:
       output, lb_loss, total_recv_tokens = te_moe_outputs
       expert_counts = None
-    recv_capacity_per_rank = max_utils.get_te_moe_recv_capacity_per_rank()
     output = output.astype(self.dtype)
     if lb_loss is not None:
       lb_loss = lb_loss.astype(self.dtype)
     if out_sharding is not None:
-      output = jax.lax.with_sharding_constraint(output, out_sharding)
+      if explicit_axes:
+        output = jax.sharding.reshard(output, out_sharding)
+      else:
+        output = jax.lax.with_sharding_constraint(output, out_sharding)
     bias_updates = None
     if self.should_update_load_balance():
       bias_updates = load_balance_updates_from_counts(
@@ -10658,6 +10756,10 @@ class RoutedMoE(nnx.Module):
       raise ValueError(f"moe_tc_ragged_3d_dispatch=True requires: {', '.join(unmet)}.")
     return True
 
+  def _batch_split_use_te_moe(self) -> bool:
+    """Returns True when batch-split uses TransformerEngine NCCL-EP MoE."""
+    return bool(getattr(self.config, "te_moe_block", False))
+
   def _batch_split_use_ragged_a2a(self) -> bool:
     """Returns True when batch-split uses ragged all-to-all instead of ring-of-experts."""
     return batch_split_auto.uses_ragged_a2a(self.config)
@@ -10782,6 +10884,8 @@ class RoutedMoE(nnx.Module):
       `moe_topk_before_ep_all_gather`, else `(gate_logits, pre_bias_logits, token_mask)`; optional entries are None)
       and `seq_lb_loss` is the Megatron sequence aux loss (when applicable) or None.
     """
+    if self._batch_split_use_te_moe():
+      return batch_split_te_moe.route(self, inputs, gate_inputs=gate_inputs, input_ids=input_ids, token_mask=token_mask)
     cfg = self.config
     gate_dtype = _resolve_gate_logit_dtype(self.dtype, cfg.float32_gate_logits)
     routing_inputs = (inputs if gate_inputs is None else gate_inputs).astype(gate_dtype)
@@ -10828,12 +10932,13 @@ class RoutedMoE(nnx.Module):
   def batch_split_dispatch(
       self,
       moe_inputs: jax.Array,
-      route_in: tuple,
+      route_in: Any,
       *,
       precomputed_meta: Any = None,
       precomputed_w_recv: jax.Array | None = None,
       defer_dequant: bool = False,
-  ) -> tuple[jax.Array, jax.Array | None, tuple]:
+      route_res: Any = None,
+  ) -> tuple[jax.Array, jax.Array | None, Any]:
     """Weight-free EP dispatch of microbatch tokens and routing metadata (ragged A2A or RoE All-Gather).
 
     When `precomputed_meta` and `precomputed_w_recv` are supplied in ragged A2A mode (e.g. backward
@@ -10847,6 +10952,9 @@ class RoutedMoE(nnx.Module):
       sharded over `self._expert_parallelism_name` so every EP shard owns an
       independent local slice with zero boundary all-reduces in backward.
     """
+    if self._batch_split_use_te_moe():
+      effective_route_res = route_res if route_res is not None else precomputed_meta
+      return batch_split_te_moe.dispatch(self, moe_inputs, route_in, route_res=effective_route_res)
     if self._batch_split_use_ragged_a2a():
       return batch_split_ragged.dispatch(
           self,
@@ -10975,6 +11083,10 @@ class RoutedMoE(nnx.Module):
       2. No dispatch VJP residuals need to be carried across backward phases.
       3. In RoE mode, the EP reduce-scatter runs pinned to SparseCore `core_id` (`SC0`).
     """
+    if self._batch_split_use_te_moe():
+      if route_ag is None:
+        raise ValueError("batch_split_dispatch_bwd requires route_ag when te_moe_block=True.")
+      return batch_split_te_moe.dispatch_bwd(self, moe_inputs, route_in, g_x_val_ag, g_route_ag_diff, route_ag=route_ag)
     if self._batch_split_use_ragged_a2a():
       if route_ag is None:
         raise ValueError("batch_split_dispatch_bwd requires route_ag when use_ring_of_experts=False.")
@@ -11125,6 +11237,33 @@ class RoutedMoE(nnx.Module):
       w0_bias, w1_bias, wo_bias = None, None, None
     return w0_kernel, w1_kernel, wo_kernel, w0_bias, w1_bias, wo_bias
 
+  def batch_split_wgrad_partial_sds(
+      self,
+      *,
+      fsdp_weights_prefetched: bool = False,
+      wi_already_gathered: bool = False,
+      wo_already_gathered: bool = False,
+  ):
+    """`(wi, wo)` unreduced expert wgrad partial specs for `batch_split_experts`, or None.
+
+    Non-None only with `te_moe_block=True` when the expert weight grads reduce across ranks inside
+    `batch_split_experts` (FSDP and/or data > 1, no `mlp_bias`, weights not FSDP-prefetched as `reduced`).
+    """
+    if not self._batch_split_use_te_moe():
+      return None
+    return batch_split_te_moe.wgrad_partial_sds(
+        self,
+        fsdp_weights_prefetched=fsdp_weights_prefetched,
+        wi_already_gathered=wi_already_gathered,
+        wo_already_gathered=wo_already_gathered,
+    )
+
+  def batch_split_zero_wgrad_partials(self, **plan_kwargs):
+    """Zero `(wi, wo)` partials for `batch_split_experts(..., wgrad_partial_sinks=...)`, or None."""
+    if not self._batch_split_use_te_moe():
+      return None
+    return batch_split_te_moe.zero_wgrad_partials(self, **plan_kwargs)
+
   def _batch_split_can_accum_wgrad(self) -> bool:
     """Returns True if microbatch expert weight gradients can accumulate in-place via `tgmm_v2` `partial_sum`."""
     cfg = self.config
@@ -11157,13 +11296,38 @@ class RoutedMoE(nnx.Module):
       moe_inputs_ref: jax.Array,
       x_val_ag: jax.Array,
       x_scale_ag: jax.Array | None,
-      route_ag: tuple,
+      route_ag: Any,
       input_ids: jax.Array | None = None,
       return_wgrad_hooks: bool = False,
       *,
       prequantize_combine: bool = False,
+      fsdp_weights_prefetched: bool = False,
+      wi_already_gathered: bool = False,
+      wo_already_gathered: bool = False,
+      wgrad_partial_sinks: tuple[jax.Array, jax.Array] | None = None,
   ):
-    """Runs local expert permute -> GMMs -> unpermute without EP dispatch/combine."""
+    """Runs local expert permute -> GMMs -> unpermute without EP dispatch/combine.
+
+    With `te_moe_block=True`, `wgrad_partial_sinks` and `return_wgrad_hooks` implement single-reduction
+    expert wgrad accumulation across microbatches (see `batch_split_te_moe.experts` and
+    `batch_split_wgrad_partial_sds`).
+    """
+    if self._batch_split_use_te_moe():
+      return batch_split_te_moe.experts(
+          self,
+          moe_inputs_ref,
+          x_val_ag,
+          x_scale_ag,
+          route_ag,
+          input_ids=input_ids,
+          fsdp_weights_prefetched=fsdp_weights_prefetched,
+          wi_already_gathered=wi_already_gathered,
+          wo_already_gathered=wo_already_gathered,
+          return_wgrad_hooks=return_wgrad_hooks,
+          wgrad_partial_sinks=wgrad_partial_sinks,
+      )
+    if wgrad_partial_sinks is not None:
+      raise ValueError("wgrad_partial_sinks is only supported with te_moe_block=True.")
     w0_kernel, w1_kernel, wo_kernel, w0_bias, w1_bias, wo_bias = self._batch_split_prepare_weights()
     emit_wgrad_hooks = bool(return_wgrad_hooks and self._batch_split_can_accum_wgrad())
     if self._batch_split_use_ragged_a2a():
@@ -11262,11 +11426,16 @@ class RoutedMoE(nnx.Module):
       self,
       y_partial: jax.Array,
       moe_inputs_ref: jax.Array,
-      route_ag: tuple | None = None,
+      route_ag: Any = None,
       *,
       prequantized: bool = False,
+      out_sharding: NamedSharding | None = None,
   ) -> jax.Array:
-    """Weight-free EP combine of expert partial outputs (ragged A2A or RoE Reduce-Scatter on SC0)."""
+    """Weight-free EP combine of expert partial outputs (TE NCCL-EP, ragged A2A, or RoE Reduce-Scatter on SC0)."""
+    if self._batch_split_use_te_moe():
+      if route_ag is None:
+        raise ValueError("batch_split_combine requires route_ag when te_moe_block=True.")
+      return batch_split_te_moe.combine(self, y_partial, moe_inputs_ref, route_ag=route_ag, out_sharding=out_sharding)
     if self._batch_split_use_ragged_a2a():
       if route_ag is None:
         raise ValueError("batch_split_combine requires route_ag when use_ring_of_experts=False.")
@@ -11303,6 +11472,10 @@ class RoutedMoE(nnx.Module):
       defer_dequant: bool = False,
   ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Weight-free backward of `batch_split_combine` (ragged A2A or RoE EP All-Gather on SC0)."""
+    if self._batch_split_use_te_moe():
+      if route_ag is None:
+        raise ValueError("batch_split_combine_bwd requires route_ag when te_moe_block=True.")
+      return batch_split_te_moe.combine_bwd(self, g_out, moe_inputs_ref, route_ag=route_ag)
     if self._batch_split_use_ragged_a2a():
       if route_ag is None:
         raise ValueError("batch_split_combine_bwd requires route_ag when use_ring_of_experts=False.")

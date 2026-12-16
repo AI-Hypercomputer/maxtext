@@ -31,9 +31,12 @@ reason code; the caller logs it and runs the regular scan.
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import dataclasses
+import importlib
 import inspect
+import math
 import re
 from typing import Any, Callable
 
@@ -43,6 +46,7 @@ import jax
 import jax.extend.core as jex
 import jax.numpy as jnp
 from maxtext.common.common_types import DecoderBlockType, MODEL_MODE_TRAIN
+from maxtext.layers import te_fp8_dense
 import numpy as np
 
 MARKER_PREFIX = "maxtext_bs_moe_"
@@ -106,9 +110,32 @@ def active_trace():
   return _TRACE.get()
 
 
+def uses_te_moe(config) -> bool:
+  """Returns whether batch-split uses TransformerEngine MoEBlock (`te_moe_block=True`)."""
+  return bool(getattr(config, "te_moe_block", False))
+
+
 def uses_ragged_a2a(config) -> bool:
-  """Returns whether batch-split uses EP ragged all-to-all instead of ring of experts."""
-  return bool(getattr(config, "sparse_matmul", False)) and not bool(getattr(config, "use_ring_of_experts", False))
+  """Returns whether batch-split uses EP ragged all-to-all instead of ring of experts or TE MoE."""
+  return (
+      bool(getattr(config, "sparse_matmul", False))
+      and not bool(getattr(config, "use_ring_of_experts", False))
+      and not uses_te_moe(config)
+  )
+
+
+def uses_route_residual(config) -> bool:
+  """Returns whether batch-split carries and residualizes per-microbatch routing state across phases."""
+  return uses_ragged_a2a(config) or uses_te_moe(config)
+
+
+def _te_moe_support_reason() -> str | None:
+  """Returns an unmet requirement string if TE 3.1 batch-split primitives are unavailable, else None."""
+  try:
+    mod = importlib.import_module("maxtext.layers.batch_split_te_moe")
+  except ImportError as exc:
+    return f"batch_split_te_moe available ({exc})"
+  return mod.check_te_moe_batch_split_supported()
 
 
 def _is_llama4_decoder_block(config) -> bool:
@@ -127,7 +154,6 @@ def unsupported_config_reasons(config) -> list[str]:
   """
   reqs = {
       "sparse_matmul=True": bool(getattr(config, "sparse_matmul", False)),
-      "te_moe_block=False": not getattr(config, "te_moe_block", False),
       "moe_use_fused_gmm3d=False": not getattr(config, "moe_use_fused_gmm3d", False),
       # The batch-split weight preparation slices the prefused `wi`; the unsliced layout is not supported.
       "moe_unsliced_prefused_wi=False": not (
@@ -152,12 +178,31 @@ def unsupported_config_reasons(config) -> list[str]:
       "moe_log_max_load_ratio=False": not getattr(config, "moe_log_max_load_ratio", False),
       "log_moe_dropped_frac=False": not getattr(config, "log_moe_dropped_frac", False),
   }
+  if uses_te_moe(config):
+    te_reason = _te_moe_support_reason()
+    if te_reason is not None:
+      reqs[te_reason] = False
+    moe_routed_output = getattr(config, "moe_routed_output", "remat")
+    reqs["moe_routed_output=='remat'"] = getattr(moe_routed_output, "value", moe_routed_output) == "remat"
   if uses_ragged_a2a(config):
     # Llama4 multiplies router scores into the routed inputs before dispatch, so ragged batch-split
     # cannot carry weights separately from the token activations.
     reqs["decoder_block!='llama4'"] = not _is_llama4_decoder_block(config)
     reqs["moe_tc_ragged_3d_dispatch=False"] = not getattr(config, "moe_tc_ragged_3d_dispatch", False)
   return [k for k, ok in reqs.items() if not ok]
+
+
+def config_enables_batch_split(config) -> bool:
+  """Returns True when config-level guards allow batch-split to run (before trace-time layer checks)."""
+  if not getattr(config, "enable_batch_split", False):
+    return False
+  if not getattr(config, "scan_layers", True):
+    return False
+  if getattr(config, "parameter_memory_host_offload", False):
+    return False
+  if getattr(config, "quantization", "") == "te_fp8_delayedscaling":
+    return False
+  return not unsupported_config_reasons(config)
 
 
 def check_config(config) -> None:
@@ -545,6 +590,60 @@ class BoundaryRecord:
   is_hash_routing: bool
 
 
+def _te_moe_boundary_placeholder(m, arrays: dict[str, Any], static: dict[str, Any]):
+  """Synthesizes `RoutedMoE._te_moe_block` outputs without tracing monolithic `te_moe.moe`.
+
+  Monolithic `te_moe.moe` lacks `AxisType.Explicit` and FSDP-prefetched `reduced` weight support,
+  while `build_plan` treats the `_marker` equation as an opaque boundary and discards its body.
+  """
+  inputs = arrays["inputs"]
+  cfg = getattr(m, "config", None)
+  dtype = getattr(m, "dtype", inputs.dtype)
+  mesh = getattr(m, "mesh", None)
+  axis_types = getattr(mesh, "axis_types", ()) if mesh is not None else ()
+  is_explicit = mesh is not None and any(t == jax.sharding.AxisType.Explicit for t in axis_types)
+
+  ep_axis = getattr(m, "_expert_parallelism_name", "expert")
+  ep_axes = (ep_axis,) if isinstance(ep_axis, str) else tuple(ax for ax in (ep_axis or ()) if ax is not None)
+  active_batch = (
+      tuple(dict.fromkeys(ax for ax in ("data", "fsdp", *ep_axes) if ax in mesh.shape and mesh.shape[ax] > 1))
+      if mesh is not None
+      else ()
+  )
+  n_ranks = math.prod(mesh.shape[ax] for ax in active_batch) if active_batch else 1
+  has_lb = (
+      getattr(cfg, "load_balance_loss_weight", 0.0) > 0.0
+      and not getattr(m, "is_hash_routing", False)
+      and not getattr(cfg, "use_random_routing", False)
+  )
+  should_bias = callable(getattr(m, "should_update_load_balance", None)) and m.should_update_load_balance()
+  out_sh = static.get("out_sharding")
+
+  if is_explicit:
+    if out_sh is None:
+      out_sh = getattr(jax.typeof(inputs), "sharding", None)
+    elif isinstance(out_sh, jax.sharding.PartitionSpec):
+      out_sh = jax.sharding.NamedSharding(mesh, out_sh)
+    rep_sh = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    b_spec = active_batch if len(active_batch) > 1 else (active_batch[0] if active_batch else None)
+    tot_sh = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(b_spec, None))
+    output = jnp.zeros(inputs.shape, dtype=dtype, out_sharding=out_sh)
+    lb_loss = jnp.zeros((), dtype=dtype, out_sharding=rep_sh) if has_lb else None
+    total_recv = jnp.zeros((n_ranks, 1), dtype=jnp.int32, out_sharding=tot_sh)
+    recv_cap = jnp.zeros((), dtype=jnp.int32, out_sharding=rep_sh)
+    bias_updates = jnp.zeros((m.num_experts,), dtype=jnp.float32, out_sharding=rep_sh) if should_bias else None
+  else:
+    output = jnp.zeros(inputs.shape, dtype=dtype)
+    if out_sh is not None:
+      output = jax.lax.with_sharding_constraint(output, out_sh)
+    lb_loss = jnp.zeros((), dtype=dtype) if has_lb else None
+    total_recv = jnp.zeros((n_ranks, 1), dtype=jnp.int32)
+    recv_cap = jnp.zeros((), dtype=jnp.int32)
+    bias_updates = jnp.zeros((m.num_experts,), dtype=jnp.float32) if should_bias else None
+
+  return output, lb_loss, (total_recv, recv_cap, bias_updates)
+
+
 class _TraceCtx:
   """Collects boundaries while one unit's `__call__` is traced."""
 
@@ -582,7 +681,10 @@ class _TraceCtx:
       a = jax.tree_util.tree_unflatten(arr_def, arr_in)
       tok = _TRACE.set(None)
       try:
-        out = m(**a, **static)
+        if uses_te_moe(getattr(m, "config", None)) and hasattr(m, "_te_moe_block") and "inputs" in a:
+          out = _te_moe_boundary_placeholder(m, a, static)
+        else:
+          out = m(**a, **static)
       finally:
         _TRACE.reset(tok)
       _, st2 = nnx.split(m)
@@ -747,6 +849,83 @@ def _uses(eqns) -> list:
   return out
 
 
+_PREFETCH_EQN_HOOK = contextvars.ContextVar("maxtext_batch_split_prefetch_eqn_hook", default=None)
+
+
+@contextlib.contextmanager
+def prefetch_eqn_hook(hook: Callable):
+  """While active, `Region` replays route every `te_fp8_dense` kernel-prefetch call through `hook`.
+
+  `hook(bind, invals) -> outvals`, where `bind(vals)` evaluates the original call on `vals` and the outputs are
+  `(data, scale_inv, wgrad_carrier)`. Batch-split uses it to hand the two microbatches' denses one shared
+  weight-gradient reduction.
+  """
+  token = _PREFETCH_EQN_HOOK.set(hook)
+  try:
+    yield
+  finally:
+    _PREFETCH_EQN_HOOK.reset(token)
+
+
+def _is_prefetch_eqn(e) -> bool:
+  return e.primitive.name in ("jit", "pjit") and e.params.get("name") == te_fp8_dense.PREFETCH_CALL_NAME
+
+
+def _call_jaxpr(e):
+  p = e.params.get("jaxpr")
+  return p if isinstance(p, jex.ClosedJaxpr) else None
+
+
+def _contains_prefetch(jaxpr) -> bool:
+  for e in jaxpr.eqns:
+    if _is_prefetch_eqn(e):
+      return True
+    p = _call_jaxpr(e) if e.primitive.name in ("jit", "pjit") else None
+    if p is not None and _contains_prefetch(p.jaxpr):
+      return True
+  return False
+
+
+def _bind_eqn(e, invals) -> list:
+  """Binds equation `e`'s primitive on `invals` (like `jax.core.eval_jaxpr`), returning its outputs as a list."""
+  bind_params = e.primitive.get_bind_params(e.params)
+  # Older JAX returns `(subfuns, params)`; newer JAX returns `params` only.
+  if isinstance(bind_params, tuple):
+    subfuns, bind_params = bind_params
+  else:
+    subfuns = ()
+  ctx = getattr(getattr(e, "ctx", None), "manager", None)
+  with ctx if ctx is not None else contextlib.nullcontext():
+    out = e.primitive.bind(*subfuns, *invals, **bind_params)
+  return list(out) if e.primitive.multiple_results else [out]
+
+
+def _eval_jaxpr_with_prefetch_hook(jaxpr, consts, *args, hook: Callable) -> list:
+  """`jax.core.eval_jaxpr` that sends kernel-prefetch calls (also inside `jit` calls) through `hook`."""
+  env: dict[int, Any] = {}
+
+  def read(v):
+    return v.val if isinstance(v, jex.Literal) else env[id(v)]
+
+  for v, c in zip(jaxpr.constvars, consts):
+    env[id(v)] = c
+  for v, a in zip(jaxpr.invars, args):
+    env[id(v)] = a
+  for e in jaxpr.eqns:
+    invals = [read(v) for v in e.invars]
+    inner = _call_jaxpr(e) if e.primitive.name in ("jit", "pjit") else None
+    if _is_prefetch_eqn(e):
+      outs = list(hook(lambda vals, e=e: _bind_eqn(e, vals), invals))
+    elif inner is not None and _contains_prefetch(inner.jaxpr):
+      outs = _eval_jaxpr_with_prefetch_hook(inner.jaxpr, inner.consts, *invals, hook=hook)
+    else:
+      outs = _bind_eqn(e, invals)
+    for v, o in zip(e.outvars, outs):
+      if not isinstance(v, jex.DropVar):
+        env[id(v)] = o
+  return [read(v) for v in jaxpr.outvars]
+
+
 class Region:
   """A slice of a Program evaluated on explicit inputs; remat-tagged runs are re-wrapped in jax.checkpoint."""
 
@@ -818,6 +997,9 @@ class Region:
       args = [env[id(a)] for a in r_in]
 
       def _run(*a, jaxpr=jaxpr):
+        hook = _PREFETCH_EQN_HOOK.get()
+        if hook is not None:
+          return _eval_jaxpr_with_prefetch_hook(jaxpr, self._consts, *a, hook=hook)
         return jax.core.eval_jaxpr(jaxpr, self._consts, *a)
 
       if tag is not None:
@@ -861,6 +1043,7 @@ class UnitPlan:
   out_treedef: Any = None
   sows_lb: bool = False
   sows_bias: bool = False
+  sows_te_moe_capacity: bool = False
 
   @property
   def additive(self) -> bool:
@@ -879,6 +1062,30 @@ def _closure_back(eqns, start_vars) -> set[int]:
     need.add(i)
     stack.extend(a for a in eqns[i].invars if _is_var(a))
   return need
+
+
+def _depends_only_on_vars(eqns, target_var, allowed_vars, const_ids) -> bool:
+  """Returns True if `target_var` is computed solely from `allowed_vars` and `const_ids`."""
+  if not _is_var(target_var):
+    return False
+  allowed_ids = {id(a) for a in allowed_vars if _is_var(a)} | const_ids
+  if id(target_var) in allowed_ids:
+    return True
+  def_of = {id(o): i for i, e in enumerate(eqns) for o in e.outvars if not _is_drop(o)}
+  seen: set[int] = set()
+  work = [target_var]
+  while work:
+    cur = work.pop()
+    if not _is_var(cur) or id(cur) in allowed_ids or id(cur) in seen:
+      continue
+    seen.add(id(cur))
+    idx = def_of.get(id(cur))
+    if idx is None:
+      return False
+    for a in eqns[idx].invars:
+      if _is_var(a) and id(a) not in allowed_ids and id(a) not in seen:
+        work.append(a)
+  return True
 
 
 def _closure_fwd(eqns, start_vars, after: int) -> set[int]:
@@ -964,8 +1171,8 @@ def build_plan(
   rec_mode = rec.static.get("model_mode")
   if rec_mode is not None and rec_mode != MODEL_MODE_TRAIN:
     raise AutoFallback("unsupported_moe_static", f"RoutedMoE called with model_mode={rec_mode!r}")
-  # `out_sharding` is only read by `te_moe_block=True` (already rejected by `unsupported_config_reasons`)
-  # and is a no-op on `sparse_matmul`, so callers like Mixtral and RoutedAndSharedMoE may pass it safely.
+  # `out_sharding` is forwarded to `batch_split_combine` when `te_moe_block=True` and is a no-op on
+  # non-TE `sparse_matmul`, so callers like Mixtral and RoutedAndSharedMoE may pass it safely.
   unexpected_static = [k for k, v in rec.static.items() if k not in ("model_mode", "out_sharding") and v is not None]
   if unexpected_static:
     raise AutoFallback("unsupported_moe_static", f"RoutedMoE called with unsupported static args {unexpected_static}")
@@ -1028,8 +1235,17 @@ def build_plan(
     raise AutoFallback("moe_output", "RoutedMoE did not return (output, lb_loss, bias_updates)")
   routed_var = m_out[out_struct[0]]
   lb_var = m_out[out_struct[1]] if out_struct[1] is not None else None
-  bias_var = m_out[out_struct[2]] if out_struct[2] is not None else None
+  is_te_moe = uses_te_moe(config)
+  if is_te_moe and isinstance(out_struct[2], tuple) and len(out_struct[2]) == 3:
+    te_recv_var = m_out[out_struct[2][0]] if out_struct[2][0] is not None else None
+    te_cap_var = m_out[out_struct[2][1]] if out_struct[2][1] is not None else None
+    bias_var = m_out[out_struct[2][2]] if out_struct[2][2] is not None else None
+  else:
+    te_recv_var = None
+    te_cap_var = None
+    bias_var = m_out[out_struct[2]] if out_struct[2] is not None else None
   m_changed_ids = {id(v) for v in m_changed}
+  const_ids_pre = {id(v) for v in prog.constvars}
 
   aux_paths, rng_paths, dropped = [], [], []
   for path, v in zip(info["changed"], prog.outvars[n_out:]):
@@ -1038,6 +1254,24 @@ def build_plan(
       want = lb_var if "moe_lb_loss" in path else bias_var
       if want is None or v is not want:
         raise AutoFallback("aux_transformed", f"{path} is not the raw RoutedMoE aux output")
+      aux_paths.append(path)
+    elif is_te_moe and "te_moe_total_recv_tokens" in path:
+      if te_recv_var is None or v is not te_recv_var:
+        raise AutoFallback("aux_transformed", f"{path} is not the raw TE MoE total_recv_tokens output")
+      aux_paths.append(path)
+    elif is_te_moe and "te_moe_recv_capacity_per_rank" in path:
+      if te_cap_var is None or v is not te_cap_var:
+        raise AutoFallback("aux_transformed", f"{path} is not the raw TE MoE recv_capacity_per_rank output")
+      aux_paths.append(path)
+    elif is_te_moe and "te_moe_capacity_overflow" in path:
+      if (
+          te_recv_var is None
+          or te_cap_var is None
+          or not _is_var(v)
+          or v.aval.dtype != jnp.bool_
+          or not _depends_only_on_vars(prog.eqns, v, (te_recv_var, te_cap_var), const_ids_pre)
+      ):
+        raise AutoFallback("aux_transformed", f"{path} is not derived solely from TE MoE receive capacity")
       aux_paths.append(path)
     elif _RNG_PATH_RE.search(path):
       raise AutoFallback(
@@ -1181,6 +1415,11 @@ def build_plan(
       out_treedef=out_def,
       sows_lb=any("moe_lb_loss" in p for p in aux_paths),
       sows_bias=any("moe_bias_updates" in p for p in aux_paths),
+      sows_te_moe_capacity=(
+          any("te_moe_total_recv_tokens" in p for p in aux_paths)
+          or any("te_moe_recv_capacity_per_rank" in p for p in aux_paths)
+          or any("te_moe_capacity_overflow" in p for p in aux_paths)
+      ),
   )
 
 
@@ -1270,6 +1509,11 @@ class AutoUnit:
 
   def moe(self, layer):
     return _get_path(layer, self.main.record.path)
+
+  def moe_out_sharding(self):
+    if self.main is None:
+      return None
+    return self.main.record.static.get("out_sharding")
 
   def attn_route(self, merge_fn, call_fn, x, w, s, da, dk):
     """Runs region A and `RoutedMoE.batch_split_route`, returning `(h_skip, moe_in, route_in, seq_lb)`."""

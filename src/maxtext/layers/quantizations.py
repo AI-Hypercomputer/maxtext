@@ -72,7 +72,7 @@ except (NameError, AttributeError):
 from maxtext.layers import nnx_wrappers
 
 from maxtext.configs.types import DecoderBlockType, JAX_MX_QUANTIZATIONS, TeCommGemmOverlapPolicy
-from maxtext.common.common_types import Array, DType, Config, is_fp8_dtype, get_weight_dtype
+from maxtext.common.common_types import Array, DType, Config, ShardMode, is_fp8_dtype, get_weight_dtype
 from maxtext.inference.kvcache import KVQuant
 from maxtext.utils import max_logging
 from maxtext.utils import sparsity_utils
@@ -2605,14 +2605,23 @@ class TransformerEngineQuantization(Quantization):
     self._recipe = TransformerEngineQuantization._get_recipe(config.quantization)
 
     self._te_comm_gemm_overlap_policy = config.te_comm_gemm_overlap
+    # Quantize and all-gather each dense kernel once (`te_fp8_dense`), so calls sharing it (batch-split
+    # microbatches) also share its FP8 all-gather and weight-gradient reduce-scatter. Auto sharding only.
+    self._fp8_prefetch_dense = bool(getattr(config, "te_fp8_prefetch_dense", False)) and (
+        getattr(config, "shard_mode", ShardMode.AUTO) == ShardMode.AUTO
+    )
 
   def __hash__(self):
-    return hash((self.quant_mode, self._recipe))
+    return hash((self.quant_mode, self._recipe, self._fp8_prefetch_dense))
 
   def __eq__(self, other):
     if not isinstance(other, TransformerEngineQuantization):
       return False
-    return (self.quant_mode, self._recipe) == (other.quant_mode, other._recipe)
+    return (self.quant_mode, self._recipe, self._fp8_prefetch_dense) == (
+        other.quant_mode,
+        other._recipe,
+        other._fp8_prefetch_dense,
+    )
 
   @staticmethod
   def _get_recipe(recipe_name: str):
@@ -2753,6 +2762,15 @@ class TransformerEngineQuantization(Quantization):
       assert batch_dims == ((), ()), "Batch dimensions must be empty for TransformerEngine dot."
 
       quantizer_set = generate_quantizer_set()
+      # `getattr`: instances built without `__init__` (e.g. via `object.__new__`) keep TE's own dense.
+      if getattr(self, "_fp8_prefetch_dense", False) and (
+          self._te_comm_gemm_overlap_policy == TeCommGemmOverlapPolicy.DISABLED
+      ):
+        from maxtext.layers import te_fp8_dense  # pylint: disable=import-outside-toplevel
+
+        out = te_fp8_dense.maybe_te_fp8_prefetched_dense(x, kernel, contracting_dims, mesh_axes, quantizer_set)
+        if out is not None:
+          return out
       collective_op_set = (
           generate_collective_op_set(mesh_axes)
           if self._te_comm_gemm_overlap_policy != TeCommGemmOverlapPolicy.DISABLED
@@ -2781,7 +2799,9 @@ class TransformerEngineQuantization(Quantization):
           **dense_kwargs,
       )
 
-    return self._wrap(te_dot_general, "dot_general")
+    wrapper_cls = self._wrap(te_dot_general, "dot_general")
+    wrapper_cls._requires_explicit_auto_axes = True  # pylint: disable=protected-access
+    return wrapper_cls
 
   def einsum(self, *args, **kwargs):
     """Placeholder for einsum implementation in subclasses."""

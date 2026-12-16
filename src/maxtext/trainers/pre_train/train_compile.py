@@ -63,6 +63,34 @@ def validate_config(config):
   assert config.compile_topology_num_slices > 0, "You must set compile_topology_num_slices to a positive integer"
 
 
+@contextlib.contextmanager
+def transformer_engine_mesh_context(config):
+  """Sets TransformerEngine's global mesh resource for GPU compiles, as `train.py` does for training.
+
+  TE's custom partitioners and its MoE bootstrap read the mesh resource while tracing and lowering. Unlike
+  `max_utils.maybe_get_transformer_engine_context`, compile errors raised in the body propagate unchanged.
+  """
+  if config.hardware not in ("gpu", "gpu_multiprocess"):
+    yield
+    return
+  try:
+    from transformer_engine.jax.sharding import MeshResource, global_shard_guard  # pylint: disable=import-outside-toplevel
+  except ImportError:
+    yield
+    return
+  mesh_resource = MeshResource(
+      dp_resource="data",
+      tp_resource="tensor",
+      tpsp_resource="tensor_sequence",
+      fsdp_resource="fsdp",
+      pp_resource=None,
+      cp_resource="context",
+      ep_resource="expert",
+  )
+  with global_shard_guard(mesh_resource):
+    yield
+
+
 def get_topology_mesh(config):
   """Get the target hardware devices, and create configured mesh with them"""
   if config.internal_compile:
@@ -180,6 +208,30 @@ def get_shaped_inputs(topology_mesh, config):
   )
 
 
+def maybe_record_te_moe_capacity(config, topology_mesh, shaped_batch):
+  """Records the TE MoE EP receive capacities for compilation without creating an NCCL EP group.
+
+  The MoE layers read the bootstrapped receive capacity while tracing; an ahead-of-time compile has no live EP
+  group to bootstrap, so only the sizing is recorded.
+  """
+  if getattr(config, "te_moe_block", False):
+    max_utils.maybe_bootstrap_te_moe(config, topology_mesh, shaped_batch, compile_only=True)
+
+
+def _check_compiled_trainstep_file_not_te_compile_only(config, topology_mesh) -> None:
+  """Rejects serializing compile-only TE MoE AoT executables whose NCCL-EP stages are zero placeholders."""
+  if (
+      getattr(config, "compiled_trainstep_file", "") != ""
+      and max_utils.is_te_moe_compile_only()
+      and topology_mesh.shape.get("expert", 1) > 1
+  ):
+    raise ValueError(
+        "Cannot serialize compiled_trainstep_file under compile-only TE MoE AoT at EP > 1: "
+        "NCCL-EP dispatch/combine stages are replaced by zero placeholders for compile and memory "
+        "analysis only. Leave compiled_trainstep_file empty for AoT analysis, or compile on live GPUs."
+    )
+
+
 def jit_and_compile(
     func,
     func_input_args,
@@ -233,69 +285,71 @@ def is_oom(argv: Sequence[str]) -> bool:
   # prematurely initializing the backend.
   max_utils.print_system_information()
 
-  # Get shaped inputs
-  (
-      shaped_train_args,
-      shaped_train_kwargs,
-      state_mesh_shardings,
-      _,
-      model,
-  ) = get_shaped_inputs(topology_mesh, config)
-
-  # Update params_shardings when shard_optimizer_over_data is enabled (Zero-1)
-  params_shardings, state_mesh_shardings = sharding.maybe_update_params_sharding_with_opt(config, state_mesh_shardings)
-
-  input_state_mesh_shardings = sharding.build_zero1_input_state_mesh_shardings(
-      config, state_mesh_shardings, params_shardings
-  )
-
-  # Get data sharding
-  data_sharding = sharding.get_batch_sharding_for_batch(
-      config,
-      sharding.get_input_data_sharding(config, topology_mesh),
-      shaped_train_args[1],
-  )
-
-  # Get function to compile and shardings
-  (
-      func_to_compile,
-      in_shard,
-      out_shard,
-      static_argnums,
-      donate_argnums,
-  ) = maxtext_utils.get_functional_train_with_signature(
-      train.train_step,
-      data_sharding,
-      input_state_mesh_shardings,
-      model,
-      config,
-      params_shardings,
-  )
-
-  try:
-    _ = jit_and_compile(
-        func_to_compile,
+  with transformer_engine_mesh_context(config):
+    # Get shaped inputs
+    (
         shaped_train_args,
         shaped_train_kwargs,
-        topology_mesh,
+        state_mesh_shardings,
+        _,
+        model,
+    ) = get_shaped_inputs(topology_mesh, config)
+    maybe_record_te_moe_capacity(config, topology_mesh, shaped_train_args[1])
+
+    # Update params_shardings when shard_optimizer_over_data is enabled (Zero-1)
+    params_shardings, state_mesh_shardings = sharding.maybe_update_params_sharding_with_opt(config, state_mesh_shardings)
+
+    input_state_mesh_shardings = sharding.build_zero1_input_state_mesh_shardings(
+        config, state_mesh_shardings, params_shardings
+    )
+
+    # Get data sharding
+    data_sharding = sharding.get_batch_sharding_for_batch(
+        config,
+        sharding.get_input_data_sharding(config, topology_mesh),
+        shaped_train_args[1],
+    )
+
+    # Get function to compile and shardings
+    (
+        func_to_compile,
         in_shard,
         out_shard,
         static_argnums,
         donate_argnums,
+    ) = maxtext_utils.get_functional_train_with_signature(
+        train.train_step,
+        data_sharding,
+        input_state_mesh_shardings,
+        model,
         config,
-        axis_rules(config.logical_axis_rules),
+        params_shardings,
     )
-    return False
-  except Exception as e:
-    # return true if OOM error happens
-    # OOM error looks like
-    # Check failed: entries[i] <= std::numeric_limits<uint32_t>::max()
-    # jax.errors.JaxRuntimeError: RESOURCE_EXHAUSTED: Allocation ...
-    # jax.errors.JaxRuntimeError: INTERNAL: RET_CHECK failure ...
-    message = str(e).lower()
-    if "resource_exhausted" in message or "hbm" in message:
-      return True
-    raise e
+
+    try:
+      _ = jit_and_compile(
+          func_to_compile,
+          shaped_train_args,
+          shaped_train_kwargs,
+          topology_mesh,
+          in_shard,
+          out_shard,
+          static_argnums,
+          donate_argnums,
+          config,
+          axis_rules(config.logical_axis_rules),
+      )
+      return False
+    except Exception as e:
+      # return true if OOM error happens
+      # OOM error looks like
+      # Check failed: entries[i] <= std::numeric_limits<uint32_t>::max()
+      # jax.errors.JaxRuntimeError: RESOURCE_EXHAUSTED: Allocation ...
+      # jax.errors.JaxRuntimeError: INTERNAL: RET_CHECK failure ...
+      message = str(e).lower()
+      if "resource_exhausted" in message or "hbm" in message:
+        return True
+      raise e
 
 
 def main(argv: Sequence[str]) -> None:
@@ -318,124 +372,128 @@ def main(argv: Sequence[str]) -> None:
   # prematurely initializing the backend.
   max_utils.print_system_information()
 
-  # Get shaped inputs
-  (
-      shaped_train_args,
-      shaped_train_kwargs,
-      state_mesh_shardings,
-      logical_annotations,
-      model,
-  ) = get_shaped_inputs(topology_mesh, config)
-
-  # Update params_shardings when shard_optimizer_over_data is enabled (Zero-1)
-  params_shardings, state_mesh_shardings = sharding.maybe_update_params_sharding_with_opt(config, state_mesh_shardings)
-
-  input_state_mesh_shardings = sharding.build_zero1_input_state_mesh_shardings(
-      config, state_mesh_shardings, params_shardings
-  )
-
-  # Get data sharding
-  data_sharding = sharding.get_batch_sharding_for_batch(
-      config,
-      sharding.get_input_data_sharding(config, topology_mesh),
-      shaped_train_args[1],
-  )
-  if config.enable_diloco:
-    # Build abstract DiLoCo state and shardings for AOT compilation
-    abstract_state = shaped_train_args[0]
-    diloco_state, state_mesh_shardings, inner_state_shardings = diloco.build_abstract_diloco_state(
-        config, abstract_state, state_mesh_shardings, topology_mesh
-    )
-    # For NNX, shaped_train_args has 2 elements (state, batch) — no rng; pass None for prng.
-    shaped_rng_arg = shaped_train_args[2] if len(shaped_train_args) > 2 else None
-    shaped_train_args = (diloco_state, shaped_train_args[1], shaped_rng_arg)
-
-    # Wrap train_step with diloco
-    train_step_partial = functools.partial(train.train_step, model, config, inner_state_shardings, params_shardings)
-    train_step_fn = diloco.build_diloco_train_step(
-        config,
-        train_step_partial,
-        outer_params_shardings=state_mesh_shardings.params,
-    )
-
-    # For DiLoCo, the train_step_fn is already fully wrapped and takes (state, batch, prng)
-    func_to_compile = train_step_fn
-    func_to_compile.__name__ = "train_step"
-    in_shard = (state_mesh_shardings, data_sharding, None)  # State, batch, rng
-    out_shard = (state_mesh_shardings, None)  # State, metrics
-    static_argnums = ()
-    donate_argnums = 0
-  else:
-    # Get function to compile and shardings
+  with transformer_engine_mesh_context(config):
+    # Get shaped inputs
     (
+        shaped_train_args,
+        shaped_train_kwargs,
+        state_mesh_shardings,
+        logical_annotations,
+        model,
+    ) = get_shaped_inputs(topology_mesh, config)
+    maybe_record_te_moe_capacity(config, topology_mesh, shaped_train_args[1])
+    _check_compiled_trainstep_file_not_te_compile_only(config, topology_mesh)
+
+    # Update params_shardings when shard_optimizer_over_data is enabled (Zero-1)
+    params_shardings, state_mesh_shardings = sharding.maybe_update_params_sharding_with_opt(config, state_mesh_shardings)
+
+    input_state_mesh_shardings = sharding.build_zero1_input_state_mesh_shardings(
+        config, state_mesh_shardings, params_shardings
+    )
+
+    # Get data sharding
+    data_sharding = sharding.get_batch_sharding_for_batch(
+        config,
+        sharding.get_input_data_sharding(config, topology_mesh),
+        shaped_train_args[1],
+    )
+    if config.enable_diloco:
+      # Build abstract DiLoCo state and shardings for AOT compilation
+      abstract_state = shaped_train_args[0]
+      diloco_state, state_mesh_shardings, inner_state_shardings = diloco.build_abstract_diloco_state(
+          config, abstract_state, state_mesh_shardings, topology_mesh
+      )
+      # For NNX, shaped_train_args has 2 elements (state, batch) — no rng; pass None for prng.
+      shaped_rng_arg = shaped_train_args[2] if len(shaped_train_args) > 2 else None
+      shaped_train_args = (diloco_state, shaped_train_args[1], shaped_rng_arg)
+
+      # Wrap train_step with diloco
+      train_step_partial = functools.partial(train.train_step, model, config, inner_state_shardings, params_shardings)
+      train_step_fn = diloco.build_diloco_train_step(
+          config,
+          train_step_partial,
+          outer_params_shardings=state_mesh_shardings.params,
+      )
+
+      # For DiLoCo, the train_step_fn is already fully wrapped and takes (state, batch, prng)
+      func_to_compile = train_step_fn
+      func_to_compile.__name__ = "train_step"
+      in_shard = (state_mesh_shardings, data_sharding, None)  # State, batch, rng
+      out_shard = (state_mesh_shardings, None)  # State, metrics
+      static_argnums = ()
+      donate_argnums = 0
+    else:
+      # Get function to compile and shardings
+      (
+          func_to_compile,
+          in_shard,
+          out_shard,
+          static_argnums,
+          donate_argnums,
+      ) = maxtext_utils.get_functional_train_with_signature(
+          train.train_step,
+          data_sharding,
+          input_state_mesh_shardings,
+          model,
+          config,
+          params_shardings,
+      )
+
+    # print weights sharding info under debug sharding mode
+    if config.debug_sharding:
+      max_utils.print_non_trivial_mesh_axis(topology_mesh)
+      maxtext_utils.print_shardings_params(
+          shaped_train_args[0],
+          state_mesh_shardings,
+          topology_mesh,
+          logical_annotations,
+      )
+
+    # Compile
+    print("Jitting and compiling train step...", flush=True)
+    compiled = jit_and_compile(
         func_to_compile,
+        shaped_train_args,
+        shaped_train_kwargs,
+        topology_mesh,
         in_shard,
         out_shard,
         static_argnums,
         donate_argnums,
-    ) = maxtext_utils.get_functional_train_with_signature(
-        train.train_step,
-        data_sharding,
-        input_state_mesh_shardings,
-        model,
         config,
-        params_shardings,
+        axis_rules(config.logical_axis_rules),
     )
+    print("Jitting and compilation complete!", flush=True)
 
-  # print weights sharding info under debug sharding mode
-  if config.debug_sharding:
-    max_utils.print_non_trivial_mesh_axis(topology_mesh)
-    maxtext_utils.print_shardings_params(
-        shaped_train_args[0],
-        state_mesh_shardings,
-        topology_mesh,
-        logical_annotations,
-    )
+    # Serialize and save the compiled object
+    if config.compiled_trainstep_file != "":
+      _check_compiled_trainstep_file_not_te_compile_only(config, topology_mesh)
+      print("Saving compiled object...")
+      save_compiled(compiled, config.compiled_trainstep_file)
+      print("Successfully saved compiled object as" f" {config.compiled_trainstep_file}")
+    print("Finished train_compile.py successfully!", flush=True)
+    print(f"Cost analysis: {compiled.cost_analysis()}")
+    memory_analysis = compiled.memory_analysis()
+    print(f"Memory analysis: {memory_analysis}")
+    # arg + out + temp - alias overstates HBM use; the compiler's peak is the number to compare against HBM capacity.
+    peak_bytes = getattr(memory_analysis, "peak_memory_in_bytes", None)
+    if peak_bytes:
+      print(f"Peak memory: {peak_bytes / 2**30:.2f} GiB")
+    if memory_analysis is not None:
+      print(
+          memory_report.format_memory_report(memory_report.memory_report({"update": compiled}, {})),
+          flush=True,
+      )
 
-  # Compile
-  print("Jitting and compiling train step...", flush=True)
-  compiled = jit_and_compile(
-      func_to_compile,
-      shaped_train_args,
-      shaped_train_kwargs,
-      topology_mesh,
-      in_shard,
-      out_shard,
-      static_argnums,
-      donate_argnums,
-      config,
-      axis_rules(config.logical_axis_rules),
-  )
-  print("Jitting and compilation complete!", flush=True)
-
-  # Serialize and save the compiled object
-  if config.compiled_trainstep_file != "":
-    print("Saving compiled object...")
-    save_compiled(compiled, config.compiled_trainstep_file)
-    print("Successfully saved compiled object as" f" {config.compiled_trainstep_file}")
-  print("Finished train_compile.py successfully!", flush=True)
-  print(f"Cost analysis: {compiled.cost_analysis()}")
-  memory_analysis = compiled.memory_analysis()
-  print(f"Memory analysis: {memory_analysis}")
-  # arg + out + temp - alias overstates HBM use; the compiler's peak is the number to compare against HBM capacity.
-  peak_bytes = getattr(memory_analysis, "peak_memory_in_bytes", None)
-  if peak_bytes:
-    print(f"Peak memory: {peak_bytes / 2**30:.2f} GiB")
-  if memory_analysis is not None:
-    print(
-        memory_report.format_memory_report(memory_report.memory_report({"update": compiled}, {})),
-        flush=True,
-    )
-
-  # Dump HLO if requested
-  if config.dump_hlo:
-    gcs_utils.upload_dump(
-        config.dump_hlo_local_dir,
-        config.dump_hlo_gcs_dir,
-        module_name=config.dump_hlo_module_name,
-        delete_local_after=config.dump_hlo_delete_local_after,
-        all_host_upload=config.dump_hlo_upload_all,
-    )
+    # Dump HLO if requested
+    if config.dump_hlo:
+      gcs_utils.upload_dump(
+          config.dump_hlo_local_dir,
+          config.dump_hlo_gcs_dir,
+          module_name=config.dump_hlo_module_name,
+          delete_local_after=config.dump_hlo_delete_local_after,
+          all_host_upload=config.dump_hlo_upload_all,
+      )
 
 
 if __name__ == "__main__":
