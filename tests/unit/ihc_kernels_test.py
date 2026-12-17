@@ -24,7 +24,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from maxtext.common.common_types import MODEL_MODE_TRAIN
+from maxtext.common.common_types import MODEL_MODE_PREFILL, MODEL_MODE_TRAIN
 from maxtext.configs import pyconfig
 from maxtext.kernels.mhc import ihc_kernels
 from maxtext.models import hy4
@@ -77,7 +77,7 @@ class IhcKernelsTest(absltest.TestCase):
     cfg_hy4 = _make_config(use_mhc_pallas_kernel=True)
     self.assertTrue(cfg_hy4.use_mhc_pallas_kernel)
 
-    with self.assertRaises(ValueError):
+    with self.assertRaisesRegex(ValueError, "use_mhc_pallas_kernel=True requires enable_mhc_lite=True"):
       _make_config(decoder_block="llama2", use_mhc_pallas_kernel=True, enable_mhc_lite=False)
 
   def test_ihc_pallas_forward_and_grad_parity_4dev(self):
@@ -166,40 +166,36 @@ class IhcKernelsTest(absltest.TestCase):
           x, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("fsdp", "context", None, None))
       )
 
-      fused = hc.fused_pre_post(x_sh, model_mode=MODEL_MODE_TRAIN, interpret=True)
-      self.assertIsNotNone(fused)
-      bin_pal, apply_post = fused
-      out_pal = apply_post(bin_pal)
-
-      bin_ref, post_ref = hc.compute_pre_post(x_sh)
-      out_ref = hc.apply_residual(x_sh, bin_ref, post_ref)
-      self.assertLess(_rel_l2(bin_pal, bin_ref), 1e-2)
-      self.assertLess(_rel_l2(out_pal, out_ref), 1e-2)
-
-      # Verify full value_and_grad parity through `Hy4HyperConnection.fused_pre_post`.
+      # Verify forward + full value_and_grad parity through `Hy4HyperConnection.fused_pre_post`
+      # (returning forward outputs via `has_aux=True` to avoid duplicate interpret execution).
       cot = jax.random.normal(jax.random.PRNGKey(4), x.shape, jnp.float32)
       cot_sh = jax.device_put(
           cot, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("fsdp", "context", None, None))
       )
       graphdef, params, rest = nnx.split(hc, nnx.Param, ...)
 
-      def _hc_loss(p, x_in, use_fused):
+      def _hc_loss(p, x_in, use_fused, mode):
         m = nnx.merge(graphdef, p, rest)
         if use_fused:
-          b_in, post_fn = m.fused_pre_post(x_in, model_mode=MODEL_MODE_TRAIN, interpret=True)
+          fused_res = m.fused_pre_post(x_in, model_mode=mode, interpret=True)
+          assert fused_res is not None
+          b_in, post_fn = fused_res
           out = post_fn(b_in)
         else:
           b_in, post = m.compute_pre_post(x_in)
           out = m.apply_residual(x_in, b_in, post)
-        return jnp.sum(out.astype(jnp.float32) * cot_sh)
+        return jnp.sum(out.astype(jnp.float32) * cot_sh), (b_in, out)
 
-      _, (gp_ref, gx_ref) = jax.jit(jax.value_and_grad(_hc_loss, argnums=(0, 1)), static_argnums=(2,))(
-          params, x_sh, False
-      )
-      _, (gp_pal, gx_pal) = jax.jit(jax.value_and_grad(_hc_loss, argnums=(0, 1)), static_argnums=(2,))(params, x_sh, True)
-      self.assertLess(_rel_l2(gx_pal, gx_ref), 1e-2)
-      for g_pal, g_ref in zip(jax.tree.leaves(gp_pal), jax.tree.leaves(gp_ref)):
-        self.assertLess(_rel_l2(g_pal, g_ref), 1e-2)
+      hc_value_and_grad = jax.jit(jax.value_and_grad(_hc_loss, argnums=(0, 1), has_aux=True), static_argnums=(2, 3))
+      (_, (bin_ref, out_ref)), (gp_ref, gx_ref) = hc_value_and_grad(params, x_sh, False, MODEL_MODE_TRAIN)
+      for mode in (MODEL_MODE_TRAIN, MODEL_MODE_PREFILL):
+        with self.subTest(model_mode=mode):
+          (_, (bin_pal, out_pal)), (gp_pal, gx_pal) = hc_value_and_grad(params, x_sh, True, mode)
+          self.assertLess(_rel_l2(bin_pal, bin_ref), 1e-2)
+          self.assertLess(_rel_l2(out_pal, out_ref), 1e-2)
+          self.assertLess(_rel_l2(gx_pal, gx_ref), 1e-2)
+          for g_pal, g_ref in zip(jax.tree.leaves(gp_pal), jax.tree.leaves(gp_ref)):
+            self.assertLess(_rel_l2(g_pal, g_ref), 1e-2)
 
       # Non-bf16 falls back to None.
       self.assertIsNone(hc.fused_pre_post(x_sh.astype(jnp.float32), model_mode=MODEL_MODE_TRAIN, interpret=True))
@@ -271,9 +267,14 @@ class IhcKernelsTest(absltest.TestCase):
 
     def _run_layer(cfg, patch_interpret):
       with mesh, nn_partitioning.axis_rules(cfg.logical_axis_rules):
-        layer = hy4.Hy4DecoderLayer(
-            config=cfg, model_mode=MODEL_MODE_TRAIN, mesh=mesh, rngs=nnx.Rngs(params=0), layer_idx=0, is_moe=False
-        )
+
+        @nnx.jit
+        def _init_layer():
+          return hy4.Hy4DecoderLayer(
+              config=cfg, model_mode=MODEL_MODE_TRAIN, mesh=mesh, rngs=nnx.Rngs(params=0), layer_idx=0, is_moe=False
+          )
+
+        layer = _init_layer()
         graphdef, params, rest = nnx.split(layer, nnx.Param, ...)
         x_sh = jax.device_put(
             x_np, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("fsdp", "context", None, None))
@@ -412,15 +413,15 @@ class IhcKernelsTest(absltest.TestCase):
         "interpret": True,
     }
     # Non-bfloat16 input.
-    with self.assertRaises(ValueError):
+    with self.assertRaisesRegex(ValueError, "requires `bfloat16` inputs"):
       ihc_kernels.ihc_pre_and_post_sharded(x_ok.astype(jnp.float32), fn_ok, sc_ok, bs_ok, **common_kwargs)
     # Local tokens not divisible by IHC_FWD_BLOCK_TOKENS (48 // 2 = 24 % 32 != 0).
-    with self.assertRaises(ValueError):
+    with self.assertRaisesRegex(ValueError, "Local token count"):
       ihc_kernels.ihc_pre_and_post_sharded(
           jnp.zeros((_BATCH, 48, _STREAMS, _DIM), dtype=jnp.bfloat16), fn_ok, sc_ok, bs_ok, **common_kwargs
       )
     # Invalid stream count (2 * streams not divisible by 8).
-    with self.assertRaises(ValueError):
+    with self.assertRaisesRegex(ValueError, "divisible by 8"):
       ihc_kernels.ihc_pre_and_post_sharded(
           jnp.zeros((_BATCH, _SEQ_LEN, 1, _DIM), dtype=jnp.bfloat16),
           jnp.zeros((_DIM, 2), dtype=jnp.float32),
@@ -429,7 +430,7 @@ class IhcKernelsTest(absltest.TestCase):
           **{**common_kwargs, "streams": 1},
       )
     # dim not divisible by IHC_DIM_CHUNK (192 % 128 != 0).
-    with self.assertRaises(ValueError):
+    with self.assertRaisesRegex(ValueError, "positive multiple of 128"):
       ihc_kernels.ihc_pre_and_post_sharded(
           jnp.zeros((_BATCH, _SEQ_LEN, _STREAMS, 192), dtype=jnp.bfloat16),
           jnp.zeros((_STREAMS * 192, 2 * _STREAMS), dtype=jnp.float32),
