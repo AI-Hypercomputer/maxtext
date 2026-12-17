@@ -621,5 +621,95 @@ class BuildPlanTracingAndGuardsTest(unittest.TestCase):
     self.assertEqual(p_ok.targets["hf.w"].sharding, ok_ns)
 
 
+class BuildPlanAgreementFixesTest(unittest.TestCase):
+  """Regression tests for agreement with `execute_manifest` and for full-width dtype tracing."""
+
+  def test_drop_and_allow_unused_reach_two_axis_local_layers(self):
+    scan = ScanInfo(num_layers=8, cycle=4, scan_axis=1)
+    local, glob = "params-decoder-layers-local_layers-w", "params-decoder-layers-global_layer-w"
+    leaves = {local: _leaf((4, 2, 3, 5)), glob: _leaf((4, 2, 5))}
+    src = Layout(names=Names.MAXTEXT, leaves=leaves, rules=scan.layout_rules(leaves))
+    fam = [WeightRenaming(f"params-decoder-layers_{i}-w", f"hf.l{i}.w") for i in (3, 7)]
+    plans = (
+        w_plan.build_plan(fam, src, Layout(names=Names.HF), allow_unused_source=(local,)),
+        w_plan.build_plan([*fam, Drop(Names.MAXTEXT, local, "unused")], src, Layout(names=Names.HF)),
+    )
+    for plan in plans:
+      self.assertEqual(set(plan.targets), {"hf.l3.w", "hf.l7.w"})
+      self.assertEqual({s for g in plan.groups for s in g.sources}, {glob})
+
+  def test_dst_rules_follow_manifest_semantics_for_dropped_keys_and_rewrites(self):
+    src = Layout(names=Names.MAXTEXT, leaves={"mt.a": _leaf((2, 2)), "mt.b": _leaf((2, 2))})
+    fam = [WeightRenaming("mt.a", "hf.a"), WeightRenaming("mt.b", "hf.b")]
+    renames = (LayoutRule(("hf.a",), ("v.a",), ()), LayoutRule(("hf.b",), ("v.b",), ()))
+    # A rule is skipped when dropped_keys names its source, and a dropped rule target is not emitted.
+    for dropped in ("hf.b", "v.b"):
+      plan = w_plan.build_plan(fam, src, Layout(names=Names.HF, dropped_keys=(dropped,), rules=renames))
+      self.assertEqual(set(plan.targets), {"v.a"}, dropped)
+    # A skipped multi-source rule still consumes its other source, so nothing passes through.
+    concat = (LayoutRule(("hf.a", "hf.b"), ("v.ab",), ({"concat": {"axis": 0, "sizes": [2, 2]}},)),)
+    self.assertEqual(
+        w_plan.build_plan(fam, src, Layout(names=Names.HF, dropped_keys=("hf.b",), rules=concat)).targets, {}
+    )
+
+    scale = LayoutRule(("hf.a",), ("hf.a",), ({"scale": {"factor": 2.0}},))
+    read = LayoutRule(("hf.a",), ("v.y",), ())
+    with self.assertRaises(PlanError) as ctx:
+      w_plan.build_plan(fam, src, Layout(names=Names.HF, rules=(scale, read)))
+    self.assertEqual(ctx.exception.kind, "invalid_rule")
+    ok = w_plan.build_plan(fam, src, Layout(names=Names.HF, rules=(read, scale)))
+    self.assertEqual(set(ok.targets), {"hf.a", "v.y", "hf.b"})
+
+  def test_src_precast_feeds_every_reader_of_a_source(self):
+    f32 = np.dtype(np.float32)
+    src = Layout(
+        names=Names.MAXTEXT,
+        leaves={"w": _leaf((4, 3), np.dtype(ml_dtypes.bfloat16))},
+        dtype_policy=lambda _s, _d, _c: f32,
+    )
+    tmp = f"{ops.TMP_KEY_PREFIX}doubled"
+    dst = Layout(
+        names=Names.MAXTEXT,
+        rules=(
+            LayoutRule(("w",), (tmp,), ({"scale": {"factor": 2.0}},)),
+            LayoutRule(("w", tmp), ("y",), ({"concat": {"axis": 0, "sizes": [4, 4]}},)),
+        ),
+    )
+    plan = w_plan.build_plan([], src, dst)
+    self.assertEqual(len(plan.groups), 1)
+    # Replay stage order the way convert() does: a __tmp__ key can be read once, a real key any number of times.
+    available = set(plan.groups[0].sources)
+    for st in plan.groups[0].stages:
+      self.assertLessEqual(set(st.source_keys), available)
+      available -= {k for k in st.source_keys if k.startswith(ops.TMP_KEY_PREFIX)}
+      available |= set(st.target_keys)
+    self.assertEqual((plan.targets["y"].shape, plan.targets["y"].dtype), ((8, 3), f32))
+
+  def test_int64_and_float64_leaves_trace_at_full_width(self):
+    for dtype in (np.dtype(np.float64), np.dtype(np.int64)):
+      plan = w_plan.build_plan(
+          [WeightConverter("mt.a", "hf.a", [Transpose((1, 0))])],
+          Layout(names=Names.MAXTEXT, leaves={"mt.a": _leaf((4, 3), dtype)}),
+          Layout(names=Names.HF),
+      )
+      self.assertEqual((plan.targets["hf.a"].shape, plan.targets["hf.a"].dtype), ((3, 4), dtype))
+
+  def test_explicit_cast_in_diverging_tie_branch_wins_over_dtype_policy(self):
+    f16, bf16 = np.dtype(np.float16), np.dtype(ml_dtypes.bfloat16)
+    dst = Layout(
+        names=Names.HF,
+        rules=(
+            LayoutRule(("model.embed.weight",), ("vllm.embed",), ()),
+            LayoutRule(
+                ("lm_head.weight",), ("vllm.lm_head",), ({"cast": {"src_dtype": "float32", "dst_dtype": "float16"}},)
+            ),
+        ),
+        dtype_policy=lambda _s, _d, _c: bf16,
+    )
+    rules = [WeightRenaming("params-emb", "model.embed.weight"), Tie(Names.HF, "lm_head.weight", "model.embed.weight")]
+    plan = w_plan.build_plan(rules, Layout(names=Names.MAXTEXT, leaves={"params-emb": _leaf((8, 4))}), dst)
+    self.assertEqual((plan.targets["vllm.embed"].dtype, plan.targets["vllm.lm_head"].dtype), (bf16, f16))
+
+
 if __name__ == "__main__":
   unittest.main()

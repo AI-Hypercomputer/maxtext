@@ -204,7 +204,7 @@ def _resolve_src_stage(
   dead_for_inv = set(dropped) | allow_unused
   for edge in src_inv:
     if dead_for_inv.intersection(edge.source_keys):
-      dead_for_inv.update(k for k in edge.target_keys if not k.startswith(_TMP))
+      dead_for_inv.update(edge.target_keys)
   live_inv, _ = _prune_dead_edges(src_inv, dead_for_inv)
   active = ((set(src_leaves) - _real_keys(live_inv)) | _real_keys(live_inv, targets=True)) - dead_for_inv
   return live_inv, active, dropped | src_suppress | allow_unused
@@ -310,6 +310,36 @@ def _apply_family_ties(
     else:
       second_reads.append((tie.same_as, tie.name, tie_c))
   return [e for e in dst_edges if id(e) not in removed], aliases, second_reads
+
+
+def dropped_rule_mask(rules: Sequence[tuple[Sequence[str], Sequence[str]]], dropped: set[str]) -> list[bool]:
+  """Marks `(source_keys, target_keys)` rules skipped by `dropped`, following `__tmp__:*` chains both ways."""
+  skip = [False] * len(rules)
+  dead_tmp: set[str] = set()
+  for idx, (srcs, tgts) in enumerate(rules):
+    if any(k in dropped or k in dead_tmp for k in srcs):
+      skip[idx] = True
+      dead_tmp.update(k for k in tgts if k.startswith(_TMP))
+  unread_tmp: set[str] = set()
+  for idx in range(len(rules) - 1, -1, -1):
+    srcs, tgts = rules[idx]
+    if skip[idx] or all(t in dropped or t in unread_tmp for t in tgts):
+      skip[idx] = True
+      unread_tmp.update(k for k in srcs if k.startswith(_TMP))
+  return skip
+
+
+def _live_dst_edges(raw_dst: Sequence[_Edge], dst_dropped: set[str]) -> list[_Edge]:
+  """Returns `dst.rules` edges that still run under `dst.dropped_keys`, as `execute_manifest` would run them."""
+  rewritten: set[str] = set()
+  for edge in raw_dst:
+    stale = sorted(rewritten.intersection(edge.source_keys))
+    if stale:
+      # execute_manifest hands a later reader the original tensor, so a plan that chained the rewrite would disagree.
+      raise PlanError("invalid_rule", [f"dst.rules reads {stale!r} after an earlier rule rewrote it in place"])
+    rewritten.update(k for k in edge.target_keys if not k.startswith(_TMP) and k in edge.source_keys)
+  mask = dropped_rule_mask([(e.source_keys, e.target_keys) for e in raw_dst], dst_dropped)
+  return [e for e, skipped in zip(raw_dst, mask, strict=True) if not skipped]
 
 
 def _connected_components(edges: Sequence[_Edge]) -> list[list[_Edge]]:
@@ -826,7 +856,9 @@ def _eval_op_abstract(
     return tuple((sh, ops.np_dtype(dt_name)) for sh, dt_name in cached)
   sds = tuple(jax.ShapeDtypeStruct(sh, ops.np_dtype(_wire_name(dt))) for sh, dt in in_specs)
   try:
-    out_sds = jax.eval_shape(lambda *xs: ops.execute((op,), jnp, xs), *sds)
+    # Without x64, eval_shape would silently narrow int64/float64 leaves that host NumPy converts exactly.
+    with jax.enable_x64():
+      out_sds = jax.eval_shape(lambda *xs: ops.execute((op,), jnp, xs), *sds)
   except ValueError as exc:
     raise PlanError("shape_mismatch", [str(exc)]) from exc
   res = tuple((tuple(int(d) for d in s.shape), np.dtype(s.dtype)) for s in out_sds)
@@ -866,21 +898,20 @@ def _src_precast_ops(
 
 
 def _prepend_src_casts(grp: PlanGroup, src: Layout, src_leaves: Mapping[str, LeafSpec]) -> tuple[PlanGroup, set[int]]:
-  """Step 5a: prepends `fp8_source_upcast` and `src.dtype_policy` casts (with M-to-1 `__tmp__:` pre-casts)."""
+  """Step 5a: prepends `fp8_source_upcast` and `src.dtype_policy` casts, each rewriting its input slot in place."""
   if not grp.sources or (not src.fp8_source_upcast and src.dtype_policy is None):
     return grp, set()
   rep_keys = grp.source_slices[0] if grp.mode == "scanned_target_host" else grp.sources
   in_slots = grp.sources if grp.mode == "unscanned" else tuple(f"in_{i}" for i in range(len(rep_keys)))
-  pre_stages, remap, fp8_ids, dst_keys = [], {}, set(), tuple(grp.targets)
-  for idx, (slot, s_key) in enumerate(zip(in_slots, rep_keys, strict=True)):
+  pre_stages, fp8_ids, dst_keys = [], set(), tuple(grp.targets)
+  for slot, s_key in zip(in_slots, rep_keys, strict=True):
     cast_ops, did_fp8 = _src_precast_ops(src_leaves[s_key], s_key, dst_keys, src)
     if not cast_ops:
       continue
-    tmp_k = f"{_TMP}pre_{idx}"
-    pre_stages.append(PlanStage((slot,), (tmp_k,), cast_ops))
+    # In place, so several readers of one source (or a later in-place rewrite of it) all see the cast value.
+    pre_stages.append(PlanStage((slot,), (slot,), cast_ops))
     if did_fp8:
       fp8_ids.add(len(pre_stages) - 1)
-    remap[slot] = tmp_k
   if not pre_stages:
     return grp, set()
   if not grp.stages and grp.mode == "unscanned" and len(pre_stages) == 1:
@@ -888,12 +919,7 @@ def _prepend_src_casts(grp: PlanGroup, src: Layout, src_leaves: Mapping[str, Lea
         dataclasses.replace(grp, stages=(PlanStage((grp.sources[0],), (next(iter(grp.targets)),), pre_stages[0].ops),)),
         fp8_ids,
     )
-  new_stages = tuple(pre_stages) + tuple(
-      PlanStage(tuple(remap.get(k, k) for k in st.source_keys), st.target_keys, st.ops) for st in grp.stages
-  )
-  new_order = {remap.get(k, k): v for k, v in grp.target_order.items()} if grp.target_order else grp.target_order
-  new_sk = {t: remap.get(v, v) for t, v in grp.target_slice_key.items()} if grp.target_slice_key else grp.target_slice_key
-  return dataclasses.replace(grp, stages=new_stages, target_order=new_order, target_slice_key=new_sk), fp8_ids
+  return dataclasses.replace(grp, stages=(*pre_stages, *grp.stages)), fp8_ids
 
 
 def _normalize_stage_ops(
@@ -1218,7 +1244,9 @@ def build_plan(
       _Edge(_tag_tmp(r.source_keys, "dst"), _tag_tmp(r.target_keys, "dst"), r.ops, r.sharding, "dst") for r in dst.rules
   ]
   _validate_edges(raw_dst)
-  dst_edges, fam_ties, second_reads = _apply_family_ties(dst_ties, post_bridge, dst_dropped, raw_dst)
+  dst_edges, fam_ties, second_reads = _apply_family_ties(
+      dst_ties, post_bridge, dst_dropped, _live_dst_edges(raw_dst, dst_dropped)
+  )
 
   missing_dst = sorted(_real_keys(dst_edges) - post_bridge)
   if missing_dst:
@@ -1226,8 +1254,9 @@ def build_plan(
 
   upstream = [*live_src_inv, *live_fam, *bridge]
   all_edges = [*upstream, *dst_edges]
-  dst_consumed = _real_keys(dst_edges)
-  live_targets = _real_keys(dst_edges, targets=True) | (post_bridge - dst_consumed)
+  # A skipped rule still consumes its sources, so they do not pass through (same as execute_manifest).
+  dst_consumed = _real_keys(raw_dst)
+  live_targets = (_real_keys(dst_edges, targets=True) | (post_bridge - dst_consumed)) - dst_dropped
   groups: list[PlanGroup] = []
   for comp in _connected_components(all_edges):
     groups.extend(_group_from_edges(comp, src_leaves, live_targets, dst, layers_per_chunk))
@@ -1251,7 +1280,7 @@ def build_plan(
       if s.name not in dst_dropped
   )
   groups = _attach_ties(groups, [*fam_ties, *dst.tied_keys], dst_dropped)
-  dst_explicit = _dst_explicit_cast_targets(dst_edges)
+  dst_explicit = _dst_explicit_cast_targets([*dst_edges, *(e for _, _, tie_c in second_reads for e in tie_c)])
   traced: list[PlanGroup] = []
   peaks: list[int] = []
   for grp in groups:
