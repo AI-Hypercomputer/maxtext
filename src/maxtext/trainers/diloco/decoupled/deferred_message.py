@@ -79,8 +79,8 @@ class HostSnapshotStore:
 
   Snapshots are copied with the learner's PartitionSpecs onto `host_mesh`, which has the learner mesh's axis names and
   shape, and fragments are extracted there with a `FragmentTransfer` pinned to the host layout (one executable for
-  fragment 0 and one for the layer fragments, compiled once). Their 1-D order is therefore the learner's, so the syncer
-  can combine them with other learners' fragments, and the learner can `apply` the result.
+  fragment 0 and one for the layer fragments, compiled once). Their 1-D order is therefore the learner's wire order, so
+  the syncer can combine them with other learners' fragments, and the learner can `apply` the result.
 
   Args:
     transfer: The learner's `FragmentTransfer`; its fragmenter is reused, and the host layout is checked against it.
@@ -120,7 +120,8 @@ class HostSnapshotStore:
       self._host_shardings.append(NamedSharding(host_mesh, leaf.sharding.spec))
     abstract = [jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=s) for (_, x), s in zip(keyed, self._host_shardings)]
     self._host_mesh = host_mesh
-    self._host_transfer = FragmentTransfer(transfer.manipulator, jax.tree.unflatten(self._treedef, abstract))
+    abstract_params = jax.tree.unflatten(self._treedef, abstract)
+    self._host_transfer = FragmentTransfer(transfer.manipulator, abstract_params, wire=transfer.wire_layout)
     if not self._host_transfer.same_layout_as(transfer):
       raise ValueError("Fragments extracted on host_mesh would not have the learner's transfer layout.")
     self._max_snapshots = max_snapshots

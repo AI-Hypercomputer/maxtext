@@ -25,6 +25,11 @@ arrays. The 1-D element order is therefore mesh-block-major (shard after shard),
 fragment slice: a transfer fragment is a permutation of `get_flat_fragment(...)[key].reshape(-1)`, and only
 `FragmentTransfer.apply` with the same layout restores it. Leaves whose fragment shape is not divisible by their
 sharding fall back to a global (row-major) reshape.
+
+A learner whose mesh shrank or grew (an elastic resize) keeps the 1-D order of its full-size mesh on the wire, so that
+its fragments still merge with those of its full-size peers: its `FragmentTransfer` converts between its own layout and
+that `TransferLayout` inside its jitted extraction and application. The conversion is a reshape and transpose of each
+entry that only moves elements, so the values are bit-for-bit those of a full-size learner.
 """
 
 import dataclasses
@@ -57,6 +62,19 @@ class LeafLayout:
   key: str
   shape: tuple[int, ...]  # Shape of the fragment slice, not of the full parameter.
   spec: PartitionSpec | None  # Sharding used for the shard-local flatten; None means a global reshape.
+
+
+@dataclasses.dataclass(frozen=True)
+class TransferLayout:
+  """The 1-D order of a transfer's fragments: their entries, and the sizes of the mesh axes they are flattened over.
+
+  Attributes:
+    leaves: The entries of fragment 0, then those of every layer fragment.
+    axis_sizes: `(axis name, size)` of every mesh axis.
+  """
+
+  leaves: tuple[tuple[LeafLayout, ...], tuple[LeafLayout, ...]]
+  axis_sizes: tuple[tuple[str, int], ...]
 
 
 def _entry_axes(entry: Any) -> tuple[str, ...] | None:
@@ -115,6 +133,48 @@ def _flatten(x: jax.Array, mesh: Mesh, spec: PartitionSpec | None) -> jax.Array:
   return jax.shard_map(lambda a: jnp.reshape(a, (-1,)), mesh=mesh, in_specs=spec, out_specs=flat_spec, check_vma=False)(x)
 
 
+def _transfer_order(leaf: LeafLayout, axis_sizes: Mapping[str, int]) -> tuple[tuple[int, ...], tuple[int, ...]]:
+  """`(shape, order)` such that `transpose(reshape(x, shape), order).reshape(-1)` is entry `x` in its 1-D order.
+
+  Shard-local flattening lays the devices' blocks out in mesh order (the spec's axes, major first), each block flattened
+  row-major: every dimension splits into the sizes of its axes and its block size, and every axis split moves ahead of
+  the blocks. Size-1 splits are dropped and splits that stay adjacent are merged, so that layouts with the same 1-D
+  order have the same `(shape, order)`.
+  """
+  splits, blocks, local = [], [], []
+  entries = () if leaf.spec is None else tuple(leaf.spec)
+  for size, entry in zip(leaf.shape, entries + (None,) * (len(leaf.shape) - len(entries))):
+    axes = [axis_sizes[axis] for axis in _entry_axes(entry)]
+    for axis_size in axes:
+      blocks.append(len(splits))
+      splits.append(axis_size)
+    local.append(len(splits))
+    splits.append(size // math.prod(axes))
+  kept = [i for i, size in enumerate(splits) if size > 1]
+  runs = []  # Runs of adjacent kept splits, in 1-D order.
+  for position in [kept.index(i) for i in blocks + local if splits[i] > 1]:
+    if runs and runs[-1][-1] + 1 == position:
+      runs[-1].append(position)
+    else:
+      runs.append([position])
+  starts = sorted(run[0] for run in runs)
+  sizes = {run[0]: math.prod(splits[kept[p]] for p in run) for run in runs}
+  return tuple(sizes[start] for start in starts), tuple(starts.index(run[0]) for run in runs)
+
+
+def _to_order(x: jax.Array, order: tuple[tuple[int, ...], tuple[int, ...]]) -> jax.Array:
+  """Entry `x` (in its fragment slice shape) as a 1-D array in `order` (see `_transfer_order`); moves data globally."""
+  shape, perm = order
+  return jnp.reshape(jnp.transpose(jnp.reshape(x, shape), perm), (-1,))
+
+
+def _from_order(y: jax.Array, order: tuple[tuple[int, ...], tuple[int, ...]], leaf_shape) -> jax.Array:
+  """Inverse of `_to_order`: a 1-D array in `order` back in the fragment slice shape `leaf_shape`."""
+  shape, perm = order
+  transposed = jnp.reshape(y, tuple(shape[i] for i in perm))
+  return jnp.reshape(jnp.transpose(transposed, tuple(np.argsort(perm))), leaf_shape)
+
+
 def _unflatten(y: jax.Array, mesh: Mesh, leaf: LeafLayout) -> jax.Array:
   """Reshapes a 1-D transfer array back into `leaf.shape` under `leaf.spec` on `mesh`."""
   if leaf.spec is None:
@@ -143,18 +203,26 @@ class FragmentTransfer:
   to the shardings of `params` at construction. Build it from parameters that already have the shardings the train
   step uses (for example after a Zero-1 reshard); otherwise every `apply` returns parameters in the old layout.
 
+  Its fragments have the 1-D order of `wire_layout`: by default its own layout, or the `wire` layout it is given, e.g.
+  of the full-size mesh of a learner whose mesh was resized. Entries whose order differs are reordered inside the
+  jitted functions, which then move data between chips; the others never do.
+
   Args:
     manipulator: Fragmenter built from a tree with the same structure as `params`.
     params: The learner's parameter tree (concrete or abstract, with NamedShardings on one mesh).
     alpha: Weight of the learner's current value when applying a synced fragment
       (`communication_overlapping_alpha`); 0 replaces the fragment.
+    wire: The 1-D order of the fragments it extracts and applies (None: its own layout), e.g. another transfer's
+      `wire_layout`. Its entries must have this transfer's keys and shapes.
 
   Raises:
     ValueError: If `manipulator` was built from a tree with another structure, a leaf of `params` does not have a
-      NamedSharding, or the NamedShardings use different meshes.
+      NamedSharding, the NamedShardings use different meshes, or `wire` has other entries.
   """
 
-  def __init__(self, manipulator: FragmentedTreeManipulator, params: Any, alpha: float = 0.0):
+  def __init__(
+      self, manipulator: FragmentedTreeManipulator, params: Any, alpha: float = 0.0, wire: TransferLayout | None = None
+  ):
     self.manipulator = manipulator
     keyed = jax.tree_util.tree_flatten_with_path(params)[0]
     # Key strings of the leaves of `params`, in flattening order; extract and apply map leaves to keys with these.
@@ -174,10 +242,27 @@ class FragmentTransfer:
     abstract = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), params)
     # Every layer fragment has the same layout, so fragment 1 stands in for all of them.
     self.layouts = {f: self._build_layout(manipulator.get_flat_fragment(abstract, f), shardings) for f in (0, 1)}
-    # Sharding of each 1-D transfer array (replicated for a global reshape), keyed like `layouts`.
+    own = TransferLayout((self.layouts[0], self.layouts[1]), tuple(self.mesh.shape.items()))
+    self.wire_layout = own if wire is None else wire
+    if [[(leaf.key, leaf.shape) for leaf in leaves] for leaves in self.wire_layout.leaves] != [
+        [(leaf.key, leaf.shape) for leaf in leaves] for leaves in own.leaves
+    ]:
+      raise ValueError("The wire layout's fragment entries differ from those of this transfer's parameters.")
+    # Per layout (keyed like `layouts`), the wire order of each entry whose order differs from its shard-local one.
+    self._wire_orders = {
+        f: {
+            leaf.key: wire_order
+            for leaf, wire_leaf in zip(self.layouts[f], self.wire_layout.leaves[f])
+            if (wire_order := _transfer_order(wire_leaf, dict(self.wire_layout.axis_sizes)))
+            != _transfer_order(leaf, self.mesh.shape)
+        }
+        for f in (0, 1)
+    }
+    # Sharding of each 1-D transfer array (replicated for a global reshape), keyed like `layouts`: the wire layout's
+    # PartitionSpec on this mesh, so that fragments keep the specs of the wire layout's mesh across meshes.
     self._flat_shardings = {
-        f: {leaf.key: NamedSharding(self.mesh, _flat_spec(leaf.spec)) for leaf in layout}
-        for f, layout in self.layouts.items()
+        f: {leaf.key: NamedSharding(self.mesh, _flat_spec(leaf.spec)) for leaf in self.wire_layout.leaves[f]}
+        for f in (0, 1)
     }
     self._first_layer, self._layer_start_step, self._layer_stride, self._num_layers = self._layer_progression()
     # With interleaved layers (stride > 1), fragment `f`'s layers are one column of the scan axis viewed as
@@ -346,10 +431,20 @@ class FragmentTransfer:
   def _layout(self, layer_fragment: bool) -> tuple[LeafLayout, ...]:
     return self.layouts[1 if layer_fragment else 0]
 
+  def _to_wire(self, x: jax.Array, leaf: LeafLayout, layer_fragment: bool) -> jax.Array:
+    """Entry `x`, in its fragment slice shape, as a 1-D array in the wire order."""
+    order = self._wire_orders[1 if layer_fragment else 0].get(leaf.key)
+    return _flatten(x, self.mesh, leaf.spec) if order is None else _to_order(x, order)
+
+  def _from_wire(self, y: jax.Array, leaf: LeafLayout, layer_fragment: bool) -> jax.Array:
+    """A 1-D array in the wire order as its entry, in its fragment slice shape."""
+    order = self._wire_orders[1 if layer_fragment else 0].get(leaf.key)
+    return _unflatten(y, self.mesh, leaf) if order is None else _from_order(y, order, leaf.shape)
+
   def _extract(self, params: Any, fragment_idx: jax.Array, *, layer_fragment: bool) -> TransferFragment:
     leaves = dict(zip(self._leaf_keystrs, jax.tree.leaves(params), strict=True))
     return {
-        leaf.key: _flatten(self._get(leaves[base_keystr(leaf.key)], leaf.key, fragment_idx), self.mesh, leaf.spec)
+        leaf.key: self._to_wire(self._get(leaves[base_keystr(leaf.key)], leaf.key, fragment_idx), leaf, layer_fragment)
         for leaf in self._layout(layer_fragment)
     }
 
@@ -366,17 +461,19 @@ class FragmentTransfer:
     for leaf in self._layout(layer_fragment):
       i = index[base_keystr(leaf.key)]
       # Interpolate in float32, like `nesterov_outer_step`, so bf16 parameters are rounded once.
-      value = _unflatten(fragment[leaf.key], self.mesh, leaf).astype(jnp.float32)
+      value = self._from_wire(fragment[leaf.key], leaf, layer_fragment).astype(jnp.float32)
       if alpha:
         value = alpha * self._get(leaves[i], leaf.key, fragment_idx).astype(jnp.float32) + (1.0 - alpha) * value
       leaves[i] = self._set(leaves[i], leaf.key, fragment_idx, value.astype(leaves[i].dtype))
     return jax.tree.unflatten(treedef, leaves)
 
   def _to_flat_fragment(self, fragment: TransferFragment, *, layer_fragment: bool) -> dict[str, jax.Array]:
-    return {leaf.key: _unflatten(fragment[leaf.key], self.mesh, leaf) for leaf in self._layout(layer_fragment)}
+    return {leaf.key: self._from_wire(fragment[leaf.key], leaf, layer_fragment) for leaf in self._layout(layer_fragment)}
 
   def _from_flat_fragment(self, flat_fragment: dict[str, jax.Array], *, layer_fragment: bool) -> TransferFragment:
-    return {leaf.key: _flatten(flat_fragment[leaf.key], self.mesh, leaf.spec) for leaf in self._layout(layer_fragment)}
+    return {
+        leaf.key: self._to_wire(flat_fragment[leaf.key], leaf, layer_fragment) for leaf in self._layout(layer_fragment)
+    }
 
   def to_flat_fragment(self, fragment_idx: int, fragment: TransferFragment) -> dict[str, jax.Array]:
     """A transfer fragment as the fragmenter's flat fragment (`get_flat_fragment`): every entry in its slice shape.
@@ -406,11 +503,11 @@ class FragmentTransfer:
     return self._from_flat[fragment_idx > 0](dict(flat_fragment))
 
   def same_layout_as(self, other: "FragmentTransfer") -> bool:
-    """Whether `other` flattens fragments in the same 1-D order, so their transfer fragments can be averaged.
+    """Whether `other`'s fragments have the same 1-D order on the wire, so their transfer fragments can be averaged.
 
     The order depends on the leaf layouts and on the sizes of the mesh axes, not on which devices the mesh holds.
     """
-    return self.layouts == other.layouts and self.mesh.shape == other.mesh.shape
+    return self.wire_layout == other.wire_layout
 
   def _check_fragment_idx(self, fragment_idx: int) -> None:
     # Out-of-range indices would not fail inside the jitted functions: slices clamp, gathers fill and scatters drop.

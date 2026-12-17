@@ -485,11 +485,12 @@ class TransferLayoutCheck:
 
   The syncer averages the learners' transfer fragments element by element and sends every learner the result, so a
   learner with another layout would silently average and apply permuted values: `FragmentTransfer.apply` can only
-  check a fragment's sharding, not the layout it was flattened under. Once the syncer has seeded the outer state it
-  publishes the seed learner's transfer here (`set_seed`); each learner, however late it finishes setting up, waits for
-  it after its handshake (`wait_for_seed`), so it starts only from a seeded outer state and never sends a fragment of
-  another layout. Shared by the threads of the process: a message in the learners' mailboxes would be evicted after
-  the first sync cycle, before a late learner could read it.
+  check a fragment's sharding, not the layout it was flattened under. The layouts compared are the wire layouts
+  (`FragmentTransfer.wire_layout`): a learner whose mesh was resized keeps its full-size one. Once the syncer has
+  seeded the outer state it publishes the seed learner's transfer here (`set_seed`); each learner, however late it
+  finishes setting up, waits for it after its handshake (`wait_for_seed`), so it starts only from a seeded outer state
+  and never sends a fragment of another layout. Shared by the threads of the process: a message in the learners'
+  mailboxes would be evicted after the first sync cycle, before a late learner could read it.
   """
 
   def __init__(self):
@@ -527,9 +528,9 @@ class TransferLayoutCheck:
       seed_idx, seed = self._seed
     if learner_idx != seed_idx and not transfer.same_layout_as(seed):
       raise ValueError(
-          f"Learner {learner_idx}'s fragment transfer layout (mesh {dict(transfer.mesh.shape)}) differs from that of"
-          f" learner {seed_idx}, which seeded the outer state (mesh {dict(seed.mesh.shape)}); their fragments cannot"
-          " be averaged."
+          f"Learner {learner_idx}'s fragment transfer layout (mesh {dict(transfer.wire_layout.axis_sizes)}) differs"
+          f" from that of learner {seed_idx}, which seeded the outer state (mesh {dict(seed.wire_layout.axis_sizes)});"
+          " their fragments cannot be averaged."
       )
 
 
