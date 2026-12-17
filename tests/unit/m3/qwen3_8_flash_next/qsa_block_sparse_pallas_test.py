@@ -27,6 +27,7 @@ import jax
 import jax.numpy as jnp
 from maxtext.kernels.attention import qsa_bitmap_utils as qbu
 from maxtext.kernels.attention import qsa_block_sparse_pallas as qsa_pallas
+from maxtext.kernels.attention import qsa_indexer_pallas
 from maxtext.m3.models.qwen3_8_flash_next import block_sparse_attention as bsa
 from maxtext.m3.models.qwen3_8_flash_next import modeling_qwen3_8_flash_next as m
 import numpy as np
@@ -388,7 +389,7 @@ class QsaPallasTest(parameterized.TestCase):
       )
 
   def test_kernel_modules_do_not_import_m3(self):
-    for mod in (qbu, qsa_pallas):
+    for mod in (qbu, qsa_pallas, qsa_indexer_pallas):
       tree = ast.parse(inspect.getsource(mod))
       for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -433,6 +434,129 @@ class QsaPallasTest(parameterized.TestCase):
     self.assertLess(_rel_l2(out_p, out_r), 2e-2)
     for gp, gr in zip(grads_p, grads_r):
       self.assertLess(_rel_l2(gp, gr), 3e-2)
+
+  def test_pallas_indexer_compact_bitmap_size_and_multichunk_ties(self):
+    # S=256, c=4 -> m_blocks=64, tri_chunk=32 in interpret -> 2 chunks with cross-chunk ties.
+    b, s, h_idx, d_idx, c, k_top = 1, 256, 2, 32, 4, 16
+    m_blocks = s // c
+    keys = jax.random.split(jax.random.PRNGKey(7051), 2)
+    q_rot = jax.random.normal(keys[0], (b, s, h_idx, d_idx), jnp.float32)
+    bk = jax.random.normal(keys[1], (b, m_blocks, d_idx), jnp.float32)
+    # Inject exact ties across chunk boundary (blocks 20..40 share identical keys).
+    bk = bk.at[:, 20:41, :].set(bk[:, 20:21, :])
+    gs = jnp.broadcast_to(jnp.arange(0, s, c, dtype=jnp.int32)[None, :], (b, m_blocks))
+    bv = jnp.ones((b, m_blocks), dtype=jnp.bool_)
+    bs = jnp.ones((b, m_blocks), dtype=jnp.int32)
+    seg = jnp.ones((b, s), dtype=jnp.int32)
+    ds = jnp.zeros((b, s), dtype=jnp.int32)
+
+    bm_u8, meta_u8 = qsa_indexer_pallas.qsa_indexer_bitmap_pallas(
+        q_rot, bk, gs, bv, bs, seg, ds, None,
+        k_top=k_top, compress_ratio=c, b_q=64, b_kv=64, unpacked=True, interpret=True,
+    )
+    self.assertIsNone(meta_u8)
+    self.assertEqual(bm_u8.dtype, jnp.uint8)
+    self.assertEqual(bm_u8.shape, (b, s // 64, 8, m_blocks))
+    self.assertEqual(bm_u8.nbytes, b * s * s // 32)
+
+    bm_u16, _ = qsa_indexer_pallas.qsa_indexer_bitmap_pallas(
+        q_rot, bk, gs, bv, bs, seg, ds, None,
+        k_top=k_top, compress_ratio=c, b_q=128, b_kv=64, unpacked=True, interpret=True,
+    )
+    self.assertEqual(bm_u16.dtype, jnp.uint16)
+    self.assertEqual(bm_u16.nbytes, b * s * s // 32)
+
+    # Bit-exact comparison against reference lax.top_k with lowest-index tie-breaking.
+    raw = jnp.einsum("bthd,bmd->bthm", q_rot, bk)
+    scores = jnp.sum(jax.nn.relu(raw), axis=2)
+    valid = (gs + c - 1)[:, None, :] <= jnp.arange(s)[None, :, None]
+    top_vals, top_idx = jax.lax.top_k(jnp.where(valid, scores, -1e9), k_top)
+    sel = jnp.where(top_vals > -1e8, top_idx, -1)
+    pbm_ref = qbu.pack_qsa_block_mask_32bit(sel, max(1, (m_blocks + 31) // 32))
+    q_bm_ref, ne_ref = qbu.build_qsa_token_bitmap(
+        pbm_ref, None, compress_ratio=c, s_kv_pad=s, b_q=64, b_kv=64, q_tile_offset=jnp.int32(0), unpacked=True
+    )
+    q_bm_ref_t = q_bm_ref.reshape(b, s // 64, 8, s // 64, 64).transpose(0, 1, 3, 2, 4)
+    q_bm_got_t, ne_got = qbu.expand_compact_block_bitmap_to_token_tiles(
+        bm_u8, None, s=s, compress_ratio=c, b_q=64, b_kv=64, q_tile_offset=jnp.int32(0), unpacked=True
+    )
+    np.testing.assert_array_equal(np.asarray(q_bm_got_t), np.asarray(q_bm_ref_t))
+    np.testing.assert_array_equal(np.asarray(ne_got), np.asarray(ne_ref))
+
+  def test_pallas_indexer_vmem_limit_accepts_16k_rejects_64k(self):
+    v7x_vmem = 64 * 1024 * 1024
+    v7x_budget = (int(v7x_vmem * 0.875), int(v7x_vmem * 0.875) // 2)
+    with mock.patch.object(qbu, "get_vmem_budget_bytes", return_value=v7x_budget):
+      self.assertTrue(
+          qsa_indexer_pallas.can_use_pallas_indexer(16384, 4, 128, 512, 64, 256, h_idx=4, act_bytes=2, interpret=False)
+      )
+      self.assertFalse(
+          qsa_indexer_pallas.can_use_pallas_indexer(65536, 4, 128, 512, 64, 256, h_idx=4, act_bytes=2, interpret=False)
+      )
+
+  def test_pallas_indexer_negative_zero_and_strict_precomputed_validation(self):
+    b, s, h_idx, d_idx, c, k_top = 1, 64, 2, 32, 4, 4
+    m_blocks = s // c
+    q_rot = jnp.full((b, s, h_idx, d_idx), -0.0, dtype=jnp.float32)
+    bk = jnp.zeros((b, m_blocks, d_idx), dtype=jnp.float32)
+    gs = jnp.broadcast_to(jnp.arange(0, s, c, dtype=jnp.int32)[None, :], (b, m_blocks))
+    bv = jnp.ones((b, m_blocks), dtype=jnp.bool_)
+    bs = jnp.ones((b, m_blocks), dtype=jnp.int32)
+    seg = jnp.ones((b, s), dtype=jnp.int32)
+    ds = jnp.zeros((b, s), dtype=jnp.int32)
+    bm_u8, _ = qsa_indexer_pallas.qsa_indexer_bitmap_pallas(
+        q_rot, bk, gs, bv, bs, seg, ds, None,
+        k_top=k_top, compress_ratio=c, b_q=32, b_kv=32, unpacked=True, interpret=True,
+    )
+    self.assertGreater(int(jnp.sum(bm_u8 != 0)), 0)
+
+    # Strict validation rejects unaligned s (pad_len != 0) and wrong shape/dtype.
+    q = jnp.zeros((1, 70, 4, 32), jnp.float32)
+    k = jnp.zeros((1, 70, 2, 32), jnp.float32)
+    v = jnp.zeros((1, 70, 2, 32), jnp.float32)
+    sel = jnp.zeros((1, 70, 1), jnp.int32)
+    with self.assertRaisesRegex(ValueError, "pad_len"):
+      qsa_pallas.flash_block_sparse_attention_pallas(
+          q, k, v, sel, compress_ratio=4, precomputed_bitmap=(bm_u8, None), block_q=32, block_kv=32, interpret=True
+      )
+    q64 = jnp.zeros((1, 64, 4, 32), jnp.float32)
+    k64 = jnp.zeros((1, 64, 2, 32), jnp.float32)
+    v64 = jnp.zeros((1, 64, 2, 32), jnp.float32)
+    sel64 = jnp.zeros((1, 64, 1), jnp.int32)
+    with self.assertRaisesRegex(ValueError, "precomputed_bitmap mismatch"):
+      qsa_pallas.flash_block_sparse_attention_pallas(
+          q64, k64, v64, sel64, compress_ratio=4,
+          precomputed_bitmap=(bm_u8.astype(jnp.uint32), None), block_q=32, block_kv=32, interpret=True
+      )
+
+  def test_end_to_end_qsa_module_with_fused_indexer_dim128(self):
+    b, s, emb_dim, budget = 2, 64, 128, 16
+    pos = jnp.tile(jnp.arange(s, dtype=jnp.int32), (b, 1))
+    args = (emb_dim, 4, 2, 32, 0.25, 10000.0, (2, 1, 1), 2, 1, 128, budget, 4, 1e-6, jnp.float32, jnp.float32)
+    mesh = jax.sharding.Mesh(
+        np.array(jax.devices()).reshape(len(jax.devices()), 1, 1, 1, 1, 1),
+        ("fsdp", "fsdp_transpose", "context", "expert", "tensor", "tensor_sequence"),
+    )
+    with jax.set_mesh(mesh):
+      mod_dense = m.Qwen3_8SparseAttention(*args, attention_kernel="dense", rngs=nnx.Rngs(29))
+      mod_pallas = m.Qwen3_8SparseAttention(*args, attention_kernel="pallas", rngs=nnx.Rngs(29))
+      nnx.update(mod_pallas, nnx.state(mod_dense))
+
+      x = jax.random.normal(jax.random.PRNGKey(31), (b, s, emb_dim), jnp.float32)
+      seg = jnp.ones((b, s), dtype=jnp.int32).at[0, 22:48].set(2).at[0, 48:].set(0).at[1, 31:].set(2)
+      valid = seg != 0
+
+      def loss_fn(mod, inp):
+        out = mod(inp, position_ids=pos, segment_ids=seg)
+        return jnp.sum(jnp.where(valid[:, :, None], out, 0.0) * jnp.linspace(0.1, 1.0, emb_dim)), out
+
+      (_, out_d), (gd, dxd) = nnx.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True)(mod_dense, x)
+      (_, out_p), (gp, dxp) = nnx.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True)(mod_pallas, x)
+      self.assertLess(_rel_l2(jnp.where(valid[:, :, None], out_p, 0.0), jnp.where(valid[:, :, None], out_d, 0.0)), 1e-4)
+      self.assertLess(_rel_l2(dxp, dxd), 1e-4)
+      self.assertLess(_rel_l2(gp.q_proj.kernel[...], gd.q_proj.kernel[...]), 1e-4)
+      self.assertLess(_rel_l2(gp.k_proj.kernel[...], gd.k_proj.kernel[...]), 1e-4)
+      self.assertLess(_rel_l2(gp.v_proj.kernel[...], gd.v_proj.kernel[...]), 1e-4)
 
 
 if __name__ == "__main__":

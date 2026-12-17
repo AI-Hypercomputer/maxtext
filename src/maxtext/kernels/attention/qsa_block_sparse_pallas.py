@@ -1064,6 +1064,7 @@ def flash_block_sparse_attention_pallas(
     segment_ids: jax.Array | None = None,
     doc_start: jax.Array | None = None,
     output_gate: jax.Array | None = None,
+    precomputed_bitmap: tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array] | None] | None = None,
     block_q: int | None = None,
     block_kv: int | None = None,
     mesh_sharding: qbu.QsaMeshSharding | None = None,
@@ -1116,8 +1117,29 @@ def flash_block_sparse_attention_pallas(
       doc_start_arr = doc_start.astype(jnp.int32)
     local_pos = jnp.arange(s, dtype=jnp.int32)[None, :] - doc_start_arr
 
-  num_block_words = max(1, (num_blocks + 31) // 32)
-  packed_block_mask = qbu.pack_qsa_block_mask_32bit(selected_block_indices, num_block_words)
+  use_precomputed = precomputed_bitmap is not None
+  if use_precomputed:
+    if pad_len != 0:
+      raise ValueError(
+          f"precomputed_bitmap requires sequence length s={s} divisible by lcm(b_q={b_q}, b_kv={b_kv}, 32)="
+          f"{tile_lcm} (got pad_len={pad_len})."
+      )
+    pre_bm_blk, pre_packed_meta = precomputed_bitmap
+    expected_bm_shape = (b, s // b_q, SUBLANES, num_blocks)
+    expected_dtype = qbu.compact_qsa_bitmap_dtype(b_q)
+    if pre_bm_blk.shape != expected_bm_shape or pre_bm_blk.dtype != expected_dtype:
+      raise ValueError(
+          f"precomputed_bitmap mismatch: got shape={pre_bm_blk.shape}, dtype={pre_bm_blk.dtype}; "
+          f"expected shape={expected_bm_shape}, dtype={expected_dtype}."
+      )
+    if not unpacked and pre_packed_meta is None:
+      raise ValueError("precomputed_bitmap requires packed_block_meta when segment_ids or attention_mask is set.")
+    packed_block_mask = None
+  else:
+    pre_bm_blk = None
+    pre_packed_meta = None
+    num_block_words = max(1, (num_blocks + 31) // 32)
+    packed_block_mask = qbu.pack_qsa_block_mask_32bit(selected_block_indices, num_block_words)
 
   q, k, v = query_states, key_states, value_states
   gate_4d = output_gate.reshape(b, s, h_q, d) if output_gate is not None else None
@@ -1170,7 +1192,14 @@ def flash_block_sparse_attention_pallas(
   v = _constrain_outer(v, b_spec, kv_seq_spec, tp_spec, None)
   if gate_4d is not None:
     gate_4d = _constrain_outer(gate_4d, b_spec, length_spec, tp_spec, None)
-  packed_block_mask = checkpoint_name(_constrain_outer(packed_block_mask, b_spec, length_spec, None), "qsa_packed_mask")
+  if use_precomputed:
+    assert pre_bm_blk is not None
+    pre_bm_blk = checkpoint_name(_constrain_outer(pre_bm_blk, b_spec, length_spec, None, None), "qsa_packed_mask")
+    if pre_packed_meta is not None:
+      pre_packed_meta = tuple(_constrain_outer(arr, b_spec, None) for arr in pre_packed_meta)
+  else:
+    assert packed_block_mask is not None
+    packed_block_mask = checkpoint_name(_constrain_outer(packed_block_mask, b_spec, length_spec, None), "qsa_packed_mask")
   seg_q = _constrain_outer(seg, b_spec, length_spec)
   doc_start_q = _constrain_outer(doc_start_arr, b_spec, length_spec)
   local_pos_q = _constrain_outer(local_pos, b_spec, length_spec)
@@ -1196,7 +1225,9 @@ def flash_block_sparse_attention_pallas(
       k_in: jax.Array,
       v_in: jax.Array,
       gate_in: jax.Array | None,
-      pbm_in: jax.Array,
+      pbm_in: jax.Array | None,
+      pre_bm_in: jax.Array | None,
+      pre_meta_in: tuple[jax.Array, jax.Array, jax.Array] | None,
       seg_q_in: jax.Array,
       ds_q_in: jax.Array,
       lpos_q_in: jax.Array,
@@ -1204,11 +1235,11 @@ def flash_block_sparse_attention_pallas(
       lpos_k_in: jax.Array,
   ) -> jax.Array:
     @jax.custom_vjp
-    def _op(q_a, k_a, v_a, g_a, pbm_a, sq_a, dsq_a, lpq_a, sk_a, lpk_a):
-      out, _ = _op_fwd(q_a, k_a, v_a, g_a, pbm_a, sq_a, dsq_a, lpq_a, sk_a, lpk_a)
+    def _op(q_a, k_a, v_a, g_a, pbm_a, pre_bm_a, pre_meta_a, sq_a, dsq_a, lpq_a, sk_a, lpk_a):
+      out, _ = _op_fwd(q_a, k_a, v_a, g_a, pbm_a, pre_bm_a, pre_meta_a, sq_a, dsq_a, lpq_a, sk_a, lpk_a)
       return out
 
-    def _op_fwd(q_a, k_a, v_a, g_a, pbm_a, sq_a, dsq_a, lpq_a, sk_a, lpk_a):
+    def _op_fwd(q_a, k_a, v_a, g_a, pbm_a, pre_bm_a, pre_meta_a, sq_a, dsq_a, lpq_a, sk_a, lpk_a):
       k_full = jax.lax.all_gather(k_a, axis_name=seq_axis_name, axis=1, tiled=True) if use_sharded_kv else k_a
       v_full = jax.lax.all_gather(v_a, axis_name=seq_axis_name, axis=1, tiled=True) if use_sharded_kv else v_a
       b_loc, s_q_loc, h_q_loc, _ = q_a.shape
@@ -1239,18 +1270,32 @@ def flash_block_sparse_attention_pallas(
       )
       k_t = k_full.transpose(0, 2, 1, 3).reshape(b_loc, h_kv_loc, num_kv_tiles, b_kv, d)
       v_t = v_full.transpose(0, 2, 1, 3).reshape(b_loc, h_kv_loc, num_kv_tiles, b_kv, d)
-      q_bm, tile_ne = qbu.build_qsa_token_bitmap(
-          pbm_a,
-          None if unpacked else dsq_a,
-          compress_ratio=c,
-          s_kv_pad=s_kv_loc,
-          b_q=b_q,
-          b_kv=b_kv,
-          q_tile_offset=q_tile_off,
-          unpacked=unpacked,
-      )
-      # (B, num_q_tiles, num_kv_tiles, 8, b_kv) -> kv_i is a non-minor leading axis.
-      q_bm_t = q_bm.reshape(b_loc, num_q_tiles, SUBLANES, num_kv_tiles, b_kv).transpose(0, 1, 3, 2, 4)
+      if use_precomputed:
+        assert pre_bm_a is not None
+        q_bm_t, tile_ne = qbu.expand_compact_block_bitmap_to_token_tiles(
+            pre_bm_a,
+            pre_meta_a,
+            s=s_kv_loc,
+            compress_ratio=c,
+            b_q=b_q,
+            b_kv=b_kv,
+            q_tile_offset=q_tile_off,
+            unpacked=unpacked,
+        )
+      else:
+        assert pbm_a is not None
+        q_bm, tile_ne = qbu.build_qsa_token_bitmap(
+            pbm_a,
+            None if unpacked else dsq_a,
+            compress_ratio=c,
+            s_kv_pad=s_kv_loc,
+            b_q=b_q,
+            b_kv=b_kv,
+            q_tile_offset=q_tile_off,
+            unpacked=unpacked,
+        )
+        # (B, num_q_tiles, num_kv_tiles, 8, b_kv) -> kv_i is a non-minor leading axis.
+        q_bm_t = q_bm.reshape(b_loc, num_q_tiles, SUBLANES, num_kv_tiles, b_kv).transpose(0, 1, 3, 2, 4)
       if unpacked:
         seg_q_b = tail_q_b = seg_k_t = lpos_k_t = None
       else:
@@ -1283,13 +1328,43 @@ def flash_block_sparse_attention_pallas(
           interpret=interpret,
       )
       out = _from_q_chunks(out_c, b_loc=b_loc, s_q=s_q_loc, h_q=h_q_loc, b_q=b_q, g_chunk=g_chunk)
-      # Save compact block-level pbm_a (S^2/32 bytes) instead of expanded q_bm_t (S^2/2 bytes) in VJP residuals.
+      # Save compact block-level bitmap (S^2/32 bytes) instead of expanded q_bm_t (S^2/2 bytes) in VJP residuals.
       k_saved = k_a if use_sharded_kv else k_t
       v_saved = v_a if use_sharded_kv else v_t
-      return out, (q_c, k_saved, v_saved, gate_c, pbm_a, dsq_a, sq_a, lpq_a, sk_a, lpk_a, out_c, lse_compact)
+      return out, (
+          q_c,
+          k_saved,
+          v_saved,
+          gate_c,
+          pbm_a,
+          pre_bm_a,
+          pre_meta_a,
+          dsq_a,
+          sq_a,
+          lpq_a,
+          sk_a,
+          lpk_a,
+          out_c,
+          lse_compact,
+      )
 
     def _op_bwd(res, do):
-      q_c, k_saved, v_saved, gate_c, pbm_a, dsq_a, sq_a, lpq_a, sk_a, lpk_a, out_c, lse_compact = res
+      (
+          q_c,
+          k_saved,
+          v_saved,
+          gate_c,
+          pbm_a,
+          pre_bm_a,
+          pre_meta_a,
+          dsq_a,
+          sq_a,
+          lpq_a,
+          sk_a,
+          lpk_a,
+          out_c,
+          lse_compact,
+      ) = res
       b_loc, s_q_loc, h_q_loc, _ = do.shape
       if use_sharded_kv:
         k_full = jax.lax.all_gather(k_saved, axis_name=seq_axis_name, axis=1, tiled=True)
@@ -1319,17 +1394,31 @@ def flash_block_sparse_attention_pallas(
           resident_kv=resident_kv,
       )
 
-      q_bm, tile_ne = qbu.build_qsa_token_bitmap(
-          pbm_a,
-          None if unpacked else dsq_a,
-          compress_ratio=c,
-          s_kv_pad=s_kv_loc,
-          b_q=b_q,
-          b_kv=b_kv,
-          q_tile_offset=q_tile_off,
-          unpacked=unpacked,
-      )
-      q_bm_t = q_bm.reshape(b_loc, num_q_tiles, SUBLANES, num_kv_tiles, b_kv).transpose(0, 1, 3, 2, 4)
+      if use_precomputed:
+        assert pre_bm_a is not None
+        q_bm_t, tile_ne = qbu.expand_compact_block_bitmap_to_token_tiles(
+            pre_bm_a,
+            pre_meta_a,
+            s=s_kv_loc,
+            compress_ratio=c,
+            b_q=b_q,
+            b_kv=b_kv,
+            q_tile_offset=q_tile_off,
+            unpacked=unpacked,
+        )
+      else:
+        assert pbm_a is not None
+        q_bm, tile_ne = qbu.build_qsa_token_bitmap(
+            pbm_a,
+            None if unpacked else dsq_a,
+            compress_ratio=c,
+            s_kv_pad=s_kv_loc,
+            b_q=b_q,
+            b_kv=b_kv,
+            q_tile_offset=q_tile_off,
+            unpacked=unpacked,
+        )
+        q_bm_t = q_bm.reshape(b_loc, num_q_tiles, SUBLANES, num_kv_tiles, b_kv).transpose(0, 1, 3, 2, 4)
 
       do_c = _to_q_chunks(do, num_q_tiles=num_q_tiles, b_q=b_q, h_kv=h_kv_loc, num_g_chunks=num_g_chunks, g_chunk=g_chunk)
       if unpacked:
@@ -1380,14 +1469,28 @@ def flash_block_sparse_attention_pallas(
       else:
         dk = dk_full.astype(k_saved.dtype)
         dv = dv_full.astype(v_saved.dtype)
-      return dq, dk, dv, dgate, None, None, None, None, None, None
+      return dq, dk, dv, dgate, None, None, None, None, None, None, None, None
 
     _op.defvjp(_op_fwd, _op_bwd)
-    return _op(q_in, k_in, v_in, gate_in, pbm_in, seg_q_in, ds_q_in, lpos_q_in, seg_k_in, lpos_k_in)
+    return _op(
+        q_in,
+        k_in,
+        v_in,
+        gate_in,
+        pbm_in,
+        pre_bm_in,
+        pre_meta_in,
+        seg_q_in,
+        ds_q_in,
+        lpos_q_in,
+        seg_k_in,
+        lpos_k_in,
+    )
 
   if use_sharding and (b_spec is not None or tp_spec is not None or length_spec is not None):
     pspec = jax.sharding.PartitionSpec
     q_spec = pspec(b_spec, length_spec, tp_spec, None)
+    meta_spec = (pspec(b_spec, None), pspec(b_spec, None), pspec(b_spec, None)) if pre_packed_meta is not None else None
     out_pad = jax.shard_map(
         _run_local,
         mesh=shmap_mesh,
@@ -1396,7 +1499,9 @@ def flash_block_sparse_attention_pallas(
             pspec(b_spec, kv_seq_spec, tp_spec, None),
             pspec(b_spec, kv_seq_spec, tp_spec, None),
             q_spec if has_gate else None,
-            pspec(b_spec, length_spec, None),
+            pspec(b_spec, length_spec, None) if not use_precomputed else None,
+            pspec(b_spec, length_spec, None, None) if use_precomputed else None,
+            meta_spec,
             pspec(b_spec, length_spec),
             pspec(b_spec, length_spec),
             pspec(b_spec, length_spec),
@@ -1405,10 +1510,34 @@ def flash_block_sparse_attention_pallas(
         ),
         out_specs=q_spec,
         check_vma=False,
-    )(q, k, v, gate_4d, packed_block_mask, seg_q, doc_start_q, local_pos_q, seg_k, local_pos_k)
+    )(
+        q,
+        k,
+        v,
+        gate_4d,
+        packed_block_mask,
+        pre_bm_blk,
+        pre_packed_meta,
+        seg_q,
+        doc_start_q,
+        local_pos_q,
+        seg_k,
+        local_pos_k,
+    )
   else:
     out_pad = _run_local(
-        q, k, v, gate_4d, packed_block_mask, seg_q, doc_start_q, local_pos_q, seg_k, local_pos_k
+        q,
+        k,
+        v,
+        gate_4d,
+        packed_block_mask,
+        pre_bm_blk,
+        pre_packed_meta,
+        seg_q,
+        doc_start_q,
+        local_pos_q,
+        seg_k,
+        local_pos_k,
     )
 
   if pad_len > 0:

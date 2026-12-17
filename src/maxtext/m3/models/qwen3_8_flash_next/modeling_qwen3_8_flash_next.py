@@ -820,7 +820,9 @@ class Qwen3_8QSAIndexer(nnx.Module):
       return_token_mask: bool = True,
       *,
       doc_start: jax.Array | None = None,
-  ) -> tuple[jax.Array | None, jax.Array]:
+      return_pallas_bitmap: bool = False,
+      pallas_block_q: int | None = None,
+  ) -> tuple[jax.Array | None, Any]:
     """Computes sparse token mask (B, 1, S, S) and document-local block indices (B, S, topk).
 
     Args:
@@ -954,6 +956,46 @@ class Qwen3_8QSAIndexer(nnx.Module):
         block_keys = _replicated_on_seq(res.squeeze(2))
         doc_start = doc_start_full
 
+    k_top = min(self.block_topk, num_blocks)
+    if return_pallas_bitmap and not return_token_mask:
+      from maxtext.kernels.attention import qsa_bitmap_utils as qbu  # pylint: disable=import-outside-toplevel
+      from maxtext.kernels.attention import qsa_indexer_pallas  # pylint: disable=import-outside-toplevel
+
+      interpret = qbu.resolve_pallas_interpret(None)
+      def_bq, def_bkv = qbu.default_qsa_block_sizes(s, max(self.index_head_dim, 256), interpret=interpret)
+      if pallas_block_q is not None and pallas_block_q > 0:
+        def_bq = int(pallas_block_q)
+      if qsa_indexer_pallas.can_use_pallas_indexer(
+          s,
+          c,
+          self.index_head_dim,
+          k_top,
+          def_bq,
+          def_bkv,
+          h_idx=self.index_n_heads,
+          act_bytes=jnp.dtype(block_keys.dtype).itemsize,
+          interpret=interpret,
+      ):
+        mesh_sharding = _qsa_bsa.resolve_qsa_mesh_sharding(getattr(self, "sharding", None), q_rot, b)
+        bm_blk_compact, packed_block_meta = qsa_indexer_pallas.qsa_indexer_bitmap_pallas(
+            q_rot,
+            block_keys,
+            group_starts,
+            block_valid,
+            block_seg_ids,
+            segment_ids,
+            doc_start,
+            None if (unpacked and s >= c) else is_block_start,
+            k_top=k_top,
+            compress_ratio=c,
+            b_q=def_bq,
+            b_kv=def_bkv,
+            unpacked=(unpacked and s >= c),
+            mesh_sharding=mesh_sharding,
+            interpret=interpret,
+        )
+        return None, (bm_blk_compact, packed_block_meta)
+
     raw_scores = jnp.einsum("bthd,bmd->bthm", q_rot.astype(jnp.float32), block_keys.astype(jnp.float32))
     scores = jnp.sum(jax.nn.relu(raw_scores), axis=2) / jnp.sqrt(float(self.index_head_dim))
 
@@ -964,7 +1006,6 @@ class Qwen3_8QSAIndexer(nnx.Module):
         & (segment_ids[:, :, None] != 0)
     )
 
-    k_top = min(self.block_topk, num_blocks)
     top_vals, top_indices = jax.lax.top_k(jnp.where(valid_q_block, scores, -1e9), k_top)
     # Shard-local doc_start slice when queries are sequence-sharded along axis 1.
     doc_local_idx = (jnp.take_along_axis(group_starts[:, None, :], top_indices, axis=2) - doc_start[:, :, None]) // c
@@ -1228,6 +1269,7 @@ class Qwen3_8SparseAttention(nnx.Module):
       segment_ids: jax.Array | None = None,
       doc_start: jax.Array | None = None,
       output_gate: jax.Array | None = None,
+      precomputed_bitmap: tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array] | None] | None = None,
       block_q: int | None = None,
       block_kv: int | None = None,
       sharding: Sharding | None = None,
@@ -1244,6 +1286,7 @@ class Qwen3_8SparseAttention(nnx.Module):
         segment_ids=segment_ids,
         doc_start=doc_start,
         output_gate=output_gate,
+        precomputed_bitmap=precomputed_bitmap,
         block_q=block_q,
         block_kv=block_kv,
         sharding=sharding or getattr(self, "sharding", None),
@@ -1297,17 +1340,33 @@ class Qwen3_8SparseAttention(nnx.Module):
         seg_for_doc = ctx_ds.constrain(seg_for_doc, jax.sharding.PartitionSpec(ctx_ds.batch_spec(b), None))
         shared_doc_start = _compute_qsa_doc_start(seg_for_doc)
 
+    pallas_bq = int(getattr(self, "pallas_block_q", 0)) or None
+    # Note: return_selected_blocks=True takes the reference indexer path to materialize
+    # explicit block indices; on TPU BF16, exact score ties may differ from the fused kernel.
+    use_pallas_indexer = (
+        self.attention_kernel == "pallas"
+        and s > self.indexer.token_budget
+        and not return_selected_blocks
+    )
+    precomputed_bitmap: tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array] | None] | None = None
     if use_sparse_flash and s <= self.indexer.token_budget and not return_selected_blocks:
       selected_token_mask, selected_block_indices = None, jnp.zeros((b, s, self.indexer.block_topk), dtype=jnp.int32)
     else:
-      selected_token_mask, selected_block_indices = self.indexer(
+      selected_token_mask, idx_out = self.indexer(
           hidden_states,
           (cos, sin),
           attention_mask=attention_mask,
           segment_ids=segment_ids,
           return_token_mask=(self.attention_kernel == "dense"),
           doc_start=shared_doc_start,
+          return_pallas_bitmap=use_pallas_indexer,
+          pallas_block_q=pallas_bq if use_pallas_indexer else None,
       )
+      if isinstance(idx_out, tuple):
+        precomputed_bitmap = idx_out
+        selected_block_indices = jnp.zeros((b, s, 1), dtype=jnp.int32)
+      else:
+        selected_block_indices = idx_out
 
     q_raw = self.q_proj(hidden_states)
     k_raw = self.k_proj(hidden_states)
@@ -1323,7 +1382,6 @@ class Qwen3_8SparseAttention(nnx.Module):
     query_states, key_states = res
 
     gate_fused = False
-    pallas_bq = int(getattr(self, "pallas_block_q", 0)) or None
     if use_sparse_flash:
       if s <= self.indexer.token_budget:
         attn_output = self._flash_attention(
@@ -1340,6 +1398,7 @@ class Qwen3_8SparseAttention(nnx.Module):
             segment_ids=segment_ids,
             doc_start=shared_doc_start,
             output_gate=gate if gate_fused else None,
+            precomputed_bitmap=precomputed_bitmap,
             block_q=pallas_bq if gate_fused else None,
             sharding=self.sharding,
             kv_sharded_on_length=True,

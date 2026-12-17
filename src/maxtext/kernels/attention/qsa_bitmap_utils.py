@@ -401,3 +401,66 @@ def broadcast_q_meta(arr: jax.Array, lane_width: int) -> jax.Array:
 def broadcast_k_meta(arr: jax.Array) -> jax.Array:
   """Broadcasts `(B, S_kv)` key metadata to `(B, SUBLANES, S_kv)` for VMEM alignment."""
   return jnp.broadcast_to(arr[:, None, :], (arr.shape[0], SUBLANES, arr.shape[1]))
+
+
+def compact_qsa_bitmap_dtype(b_q: int) -> jnp.dtype:
+  """Returns the narrowest lossless unsigned integer dtype holding `b_q // SUBLANES` bits."""
+  if b_q < SUBLANES or b_q > 32 * SUBLANES or b_q % SUBLANES != 0:
+    raise ValueError(f"Expected 8 <= b_q <= 256 and b_q % 8 == 0, got b_q={b_q}.")
+  if b_q <= 64:
+    return jnp.uint8
+  if b_q <= 128:
+    return jnp.uint16
+  return jnp.uint32
+
+
+def expand_compact_block_bitmap_to_token_tiles(
+    bm_blk_compact: jax.Array,
+    packed_block_meta: tuple[jax.Array, jax.Array, jax.Array] | None,
+    *,
+    s: int,
+    compress_ratio: int,
+    b_q: int,
+    b_kv: int,
+    q_tile_offset: jax.Array,
+    unpacked: bool,
+) -> tuple[jax.Array, jax.Array]:
+  """Expands compact block-level `(B, nq, 8, M)` bitmap into `(q_bm_t, tile_ne)` for attention.
+
+  The minor axis of `bm_blk_compact` is `M` (contiguous along K-blocks) so expansion reads
+  sequentially along HBM blocks and stores `S^2 / 32` bytes in checkpoint/VJP residuals.
+  """
+  b_loc, nq_loc, _, m_blocks = bm_blk_compact.shape
+  num_kv_tiles = s // b_kv
+  bm_valid = bm_blk_compact.astype(jnp.uint32)
+  if unpacked:
+    bm_tok = jnp.repeat(bm_valid, compress_ratio, axis=-1)
+    if bm_tok.shape[-1] < s:
+      bm_tok = jnp.pad(bm_tok, ((0, 0), (0, 0), (0, 0), (0, s - bm_tok.shape[-1])))
+    else:
+      bm_tok = bm_tok[..., :s]
+  else:
+    if packed_block_meta is None:
+      raise ValueError("packed_block_meta is required when expanding a packed compact block bitmap.")
+    group_starts, block_valid, is_block_start = packed_block_meta
+    tok_pos = jnp.arange(s, dtype=jnp.int32)[None, :]
+    tok_blk_raw = jnp.cumsum(is_block_start.astype(jnp.int32), axis=1) - 1
+    tok_blk_idx = jnp.clip(tok_blk_raw, 0, m_blocks - 1)
+    own_start = jnp.take_along_axis(group_starts, tok_blk_idx, axis=1)
+    own_val = jnp.take_along_axis(block_valid, tok_blk_idx, axis=1)
+    in_complete_blk = (tok_blk_raw >= 0) & own_val & (tok_pos >= own_start) & (tok_pos < own_start + compress_ratio)
+    bm_gathered = jnp.take_along_axis(bm_valid, tok_blk_idx[:, None, None, :], axis=-1)
+    bm_tok = jnp.where(in_complete_blk[:, None, None, :], bm_gathered, jnp.uint32(0))
+
+  q_bm_t = bm_tok.reshape(b_loc, nq_loc, SUBLANES, num_kv_tiles, b_kv).transpose(0, 1, 3, 2, 4)
+  has_sel = jnp.bitwise_or.reduce(q_bm_t, axis=(-2, -1)) != jnp.uint32(0)
+
+  q_starts = (q_tile_offset + jnp.arange(nq_loc, dtype=jnp.int32)) * b_q
+  q_ends = q_starts + (b_q - 1)
+  k_starts = jnp.arange(num_kv_tiles, dtype=jnp.int32) * b_kv
+  k_ends = k_starts + (b_kv - 1)
+  causal_overlap = k_starts[None, :] <= q_ends[:, None]
+  tail_lb = q_starts[:, None] - (compress_ratio - 1)
+  tail_overlap = k_ends[None, :] >= tail_lb
+  tile_ne = ((has_sel | tail_overlap[None, :, :]) & causal_overlap[None, :, :]).astype(jnp.int32)
+  return q_bm_t, tile_ne
