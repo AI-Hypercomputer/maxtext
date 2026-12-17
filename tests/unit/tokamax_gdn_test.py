@@ -45,6 +45,7 @@ from maxtext.common.common_types import MODEL_MODE_PREFILL
 from maxtext.common.common_types import MODEL_MODE_TRAIN
 from maxtext.configs import pyconfig
 from maxtext.configs import types as config_types
+from maxtext.kernels.attention import gdn_packing
 from maxtext.kernels.attention import tokamax_gdn
 from maxtext.models import qwen3
 from maxtext.utils import maxtext_utils
@@ -265,9 +266,15 @@ def _run_cp_mesh_parity_checks(devices) -> None:
           )
           return jnp.sum(out * cot), out
 
-        (_, out_cp), (grads_cp, dx_cp) = jax.jit(jax.value_and_grad(head_cp_loss, argnums=(0, 1), has_aux=True))(
-            st_cp, x_in, dy_in, seg_in
-        )
+        with mock.patch.object(
+            tokamax_gdn,
+            "tokamax_fused_gated_delta_rule",
+            wraps=tokamax_gdn.tokamax_fused_gated_delta_rule,
+        ) as spy_head_cp_fused:
+          (_, out_cp), (grads_cp, dx_cp) = jax.jit(
+              jax.value_and_grad(head_cp_loss, argnums=(0, 1), has_aux=True)
+          )(st_cp, x_in, dy_in, seg_in)
+          assert spy_head_cp_fused.call_count == 0, spy_head_cp_fused.call_count
       _assert_layer_parity(
           f"head-2d use_tokamax={use_tokamax} packing={packing} cp_mode={cp_mode} shard_mode={shard_mode_str}",
           out_cp,
@@ -443,9 +450,18 @@ def _run_cp_mesh_parity_checks(devices) -> None:
         )
         return jnp.sum(out * cot), out
 
-      (_, out_s), (grads_s, dx_s) = jax.jit(jax.value_and_grad(seq_cp_loss, argnums=(0, 1), has_aux=True))(
-          st_seq, x_s_in, dy_s_in, seg_s_in
-      )
+      with mock.patch.object(
+          tokamax_gdn,
+          "tokamax_fused_gated_delta_rule",
+          wraps=tokamax_gdn.tokamax_fused_gated_delta_rule,
+      ) as spy_seq_cp_fused:
+        (_, out_s), (grads_s, dx_s) = jax.jit(
+            jax.value_and_grad(seq_cp_loss, argnums=(0, 1), has_aux=True)
+        )(st_seq, x_s_in, dy_s_in, seg_s_in)
+        expected_fused_calls = 1 if packing else 0
+        assert (
+            spy_seq_cp_fused.call_count == expected_fused_calls
+        ), f"packing={packing}, got {spy_seq_cp_fused.call_count}"
     _assert_layer_parity(
         f"seq-cp4 vs pure-jax bt={chunk_size} packing={packing} cp_mode={cp_mode} shard_mode={shard_mode_str}",
         out_s,
@@ -1333,8 +1349,368 @@ class TokamaxGdnAdapterGuardTest(unittest.TestCase):
       with self.assertRaisesRegex(NotImplementedError, "Tokamax GDN Mosaic kernel requires TPU"):
         jax.jit(tokamax_gdn.tokamax_chunk_gated_delta_rule).lower(q_spec, q_spec, v_spec, g_spec, b_spec)
 
+  def test_fused_input_and_backend_guards(self):
+    """Checks chunk-size, CP head-dim, conv_bias, two_pass_bf16, and cross-compile guards for fused GDN."""
+    num_k_heads, num_v_heads = 2, 4
+    head_k_dim, head_v_dim = 128, 128
+    c_qkv = 2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim
+    qkv = jnp.zeros((1, 64, c_qkv), dtype=jnp.bfloat16)
+    conv_w = jnp.zeros((4, c_qkv), dtype=jnp.bfloat16)
+    conv_b = jnp.ones((c_qkv,), dtype=jnp.float32)
+    a = jnp.zeros((1, 64, num_v_heads), dtype=jnp.bfloat16)
+    b = jnp.zeros((1, 64, num_v_heads), dtype=jnp.bfloat16)
+    a_log = jnp.zeros((num_v_heads,), dtype=jnp.float32)
+    dt_bias = jnp.zeros((num_v_heads,), dtype=jnp.float32)
 
-@unittest.skipUnless(_HAS_TOKAMAX_GDN, "tokamax.ops.gated_delta_net is not available")
+    for bad_unpacked_chunk in (0, 24, 96, 1024, True):
+      with self.assertRaisesRegex(
+          NotImplementedError, "requires chunk_size in"
+      ):
+        tokamax_gdn.tokamax_fused_gated_delta_rule(
+            qkv,
+            conv_w,
+            a,
+            b,
+            a_log,
+            dt_bias,
+            num_k_heads=num_k_heads,
+            num_v_heads=num_v_heads,
+            head_k_dim=head_k_dim,
+            head_v_dim=head_v_dim,
+            chunk_size=bad_unpacked_chunk,
+        )
+
+    qkv512 = jnp.zeros((1, 512, c_qkv), dtype=jnp.bfloat16)
+    a512 = jnp.zeros((1, 512, num_v_heads), dtype=jnp.bfloat16)
+    b512 = jnp.zeros((1, 512, num_v_heads), dtype=jnp.bfloat16)
+    for bad_packed_chunk in (256, 512):
+      with self.assertRaisesRegex(
+          NotImplementedError, "packed or sequence-CP requires chunk_size in"
+      ):
+        tokamax_gdn.tokamax_fused_gated_delta_rule(
+            qkv512,
+            conv_w,
+            a512,
+            b512,
+            a_log,
+            dt_bias,
+            num_k_heads=num_k_heads,
+            num_v_heads=num_v_heads,
+            head_k_dim=head_k_dim,
+            head_v_dim=head_v_dim,
+            chunk_size=bad_packed_chunk,
+            segment_ids=jnp.ones((1, 512), dtype=jnp.int32),
+        )
+
+    with self.assertRaisesRegex(ValueError, "divisible by chunk_size"):
+      tokamax_gdn.tokamax_fused_gated_delta_rule(
+          qkv[:, :48],
+          conv_w,
+          a[:, :48],
+          b[:, :48],
+          a_log,
+          dt_bias,
+          num_k_heads=num_k_heads,
+          num_v_heads=num_v_heads,
+          head_k_dim=head_k_dim,
+          head_v_dim=head_v_dim,
+      )
+    with self.assertRaisesRegex(ValueError, "segment_ids shape"):
+      tokamax_gdn.tokamax_fused_gated_delta_rule(
+          qkv,
+          conv_w,
+          a,
+          b,
+          a_log,
+          dt_bias,
+          num_k_heads=num_k_heads,
+          num_v_heads=num_v_heads,
+          head_k_dim=head_k_dim,
+          head_v_dim=head_v_dim,
+          segment_ids=jnp.ones((2, 64), dtype=jnp.int32),
+      )
+    with self.assertRaisesRegex(
+        ValueError,
+        "tokamax_fused_gated_delta_rule requires `mesh` when `cp_axis` is"
+        " provided",
+    ):
+      tokamax_gdn.tokamax_fused_gated_delta_rule(
+          qkv,
+          conv_w,
+          a,
+          b,
+          a_log,
+          dt_bias,
+          num_k_heads=num_k_heads,
+          num_v_heads=num_v_heads,
+          head_k_dim=head_k_dim,
+          head_v_dim=head_v_dim,
+          cp_axis="context",
+      )
+
+    captured_kwargs: dict[str, Any] = {}
+
+    def fake_fused_gdn(**kwargs):
+      captured_kwargs.clear()
+      captured_kwargs.update(kwargs)
+      batch, seq_len, _ = kwargs["qkv"].shape
+      out = jnp.zeros(
+          (batch, seq_len, kwargs["num_v_heads"], kwargs["head_v_dim"]),
+          dtype=kwargs["qkv"].dtype,
+      )
+      return out, None
+
+    # Verify `conv_bias` casting, kernel flags, `segment_ids` cast, and
+    # output dtype cast.
+    qkv_f32 = jnp.zeros((1, 64, c_qkv), dtype=jnp.float32)
+    with mock.patch.object(
+        tokamax_gdn, "_tokamax_gdn_op", return_value=fake_fused_gdn
+    ):
+      out_no_bias, state_no_bias = tokamax_gdn.tokamax_fused_gated_delta_rule(
+          qkv_f32,
+          conv_w,
+          a,
+          b,
+          a_log,
+          dt_bias,
+          num_k_heads=num_k_heads,
+          num_v_heads=num_v_heads,
+          head_k_dim=head_k_dim,
+          head_v_dim=head_v_dim,
+          conv_bias=None,
+          compute_dtype=jnp.bfloat16,
+          implementation="xla",
+      )
+      self.assertEqual(out_no_bias.dtype, jnp.float32)
+      self.assertIsNone(state_no_bias)
+      self.assertIsNone(captured_kwargs["query"])
+      self.assertIsNone(captured_kwargs["key"])
+      self.assertIsNone(captured_kwargs["value"])
+      self.assertEqual(captured_kwargs["qkv"].dtype, jnp.bfloat16)
+      self.assertIsNone(captured_kwargs["conv_bias"])
+      self.assertTrue(captured_kwargs["use_gate_in_kernel"])
+      self.assertTrue(captured_kwargs["use_beta_sigmoid_in_kernel"])
+      self.assertFalse(captured_kwargs["output_final_state"])
+      self.assertIsNone(captured_kwargs["initial_state"])
+
+      _ = tokamax_gdn.tokamax_fused_gated_delta_rule(
+          qkv_f32,
+          conv_w,
+          a,
+          b,
+          a_log,
+          dt_bias,
+          num_k_heads=num_k_heads,
+          num_v_heads=num_v_heads,
+          head_k_dim=head_k_dim,
+          head_v_dim=head_v_dim,
+          conv_bias=conv_b,
+          compute_dtype=jnp.bfloat16,
+          segment_ids=jnp.ones((1, 64), dtype=jnp.int16),
+          implementation="xla",
+      )
+      self.assertEqual(captured_kwargs["conv_weight"].dtype, jnp.float32)
+      self.assertIsNotNone(captured_kwargs["conv_bias"])
+      self.assertEqual(captured_kwargs["conv_bias"].dtype, jnp.float32)
+      self.assertEqual(captured_kwargs["segment_ids"].dtype, jnp.int32)
+
+    devs = jax.devices()
+    with (
+        mock.patch.object(
+            tokamax_gdn, "_tokamax_gdn_op", return_value=fake_fused_gdn
+        ),
+        mock.patch.object(jax, "default_backend", return_value="tpu"),
+    ):
+      if len(devs) >= 2:
+        mesh_cp2 = Mesh(np.asarray(devs[:2]), ("context",))
+        c_bad_k = 2 * num_k_heads * 64 + num_v_heads * 128
+        with self.assertRaisesRegex(NotImplementedError, "multiples of 128"):
+          jax.jit(
+              lambda qkvi, cwi, ai, bi, ali, dti: tokamax_gdn.tokamax_fused_gated_delta_rule(
+                  qkvi,
+                  cwi,
+                  ai,
+                  bi,
+                  ali,
+                  dti,
+                  num_k_heads=num_k_heads,
+                  num_v_heads=num_v_heads,
+                  head_k_dim=64,
+                  head_v_dim=128,
+                  mesh=mesh_cp2,
+                  cp_axis="context",
+              )
+          )(
+              jnp.zeros((1, 64, c_bad_k), dtype=jnp.bfloat16),
+              jnp.zeros((4, c_bad_k), dtype=jnp.bfloat16),
+              a,
+              b,
+              a_log,
+              dt_bias,
+          )
+        c_bad_v = 2 * num_k_heads * 128 + num_v_heads * 64
+        with self.assertRaisesRegex(NotImplementedError, "multiples of 128"):
+          jax.jit(
+              lambda qkvi, cwi, ai, bi, ali, dti: tokamax_gdn.tokamax_fused_gated_delta_rule(
+                  qkvi,
+                  cwi,
+                  ai,
+                  bi,
+                  ali,
+                  dti,
+                  num_k_heads=num_k_heads,
+                  num_v_heads=num_v_heads,
+                  head_k_dim=128,
+                  head_v_dim=64,
+                  mesh=mesh_cp2,
+                  cp_axis="context",
+              )
+          )(
+              jnp.zeros((1, 64, c_bad_v), dtype=jnp.bfloat16),
+              jnp.zeros((4, c_bad_v), dtype=jnp.bfloat16),
+              a,
+              b,
+              a_log,
+              dt_bias,
+          )
+
+      # Verify `two_pass_bf16=True` forwards to `tokamax.ops.tpu.GatedDeltaNet`.
+      captured_tpu_cfg: dict[str, Any] = {}
+      captured_tpu_call: dict[str, Any] = {}
+
+      class _FakeFusedGdnConfig:
+
+        def __init__(self, *, chunk_size: int, two_pass_bf16: bool):
+          captured_tpu_cfg["chunk_size"] = chunk_size
+          captured_tpu_cfg["two_pass_bf16"] = two_pass_bf16
+
+      class _FakeFusedTpuGdnOp:
+
+        def __init__(self, *, config: Any):
+          self.config = config
+
+        def __call__(self, **kwargs):
+          captured_tpu_call.clear()
+          captured_tpu_call.update(kwargs)
+          batch, seq_len, _ = kwargs["qkv"].shape
+          out = jnp.zeros(
+              (batch, seq_len, kwargs["num_v_heads"], kwargs["head_v_dim"]),
+              dtype=kwargs["qkv"].dtype,
+          )
+          return out, None
+
+      fake_tpu_mod = types.ModuleType("tokamax.ops.tpu")
+      fake_tpu_mod.GatedDeltaNetConfig = _FakeFusedGdnConfig  # type: ignore[attr-defined]
+      fake_tpu_mod.GatedDeltaNet = _FakeFusedTpuGdnOp  # type: ignore[attr-defined]
+      fake_ops_mod = types.ModuleType("tokamax.ops")
+      fake_ops_mod.gated_delta_net = fake_fused_gdn  # type: ignore[attr-defined]
+      fake_ops_mod.tpu = fake_tpu_mod  # type: ignore[attr-defined]
+      fake_root = types.ModuleType("tokamax")
+      fake_root.ops = fake_ops_mod  # type: ignore[attr-defined]
+      qkv128 = jnp.zeros((1, 128, c_qkv), dtype=jnp.bfloat16)
+      a128 = jnp.zeros((1, 128, num_v_heads), dtype=jnp.bfloat16)
+      b128 = jnp.zeros((1, 128, num_v_heads), dtype=jnp.bfloat16)
+      with mock.patch.dict(
+          sys.modules,
+          {
+              "tokamax": fake_root,
+              "tokamax.ops": fake_ops_mod,
+              "tokamax.ops.tpu": fake_tpu_mod,
+          },
+      ):
+        _ = jax.jit(
+            lambda qkvi, cwi, cbi, ai, bi, ali, dti: tokamax_gdn.tokamax_fused_gated_delta_rule(
+                qkvi,
+                cwi,
+                ai,
+                bi,
+                ali,
+                dti,
+                num_k_heads=num_k_heads,
+                num_v_heads=num_v_heads,
+                head_k_dim=head_k_dim,
+                head_v_dim=head_v_dim,
+                conv_bias=cbi,
+                chunk_size=128,
+                two_pass_bf16=True,
+            )
+        )(qkv128, conv_w, conv_b, a128, b128, a_log, dt_bias)
+        self.assertEqual(
+            captured_tpu_cfg, {"chunk_size": 128, "two_pass_bf16": True}
+        )
+        self.assertEqual(captured_tpu_call["chunk_size"], 128)
+        self.assertTrue(captured_tpu_call["use_gate_in_kernel"])
+        self.assertTrue(captured_tpu_call["use_beta_sigmoid_in_kernel"])
+        self.assertIsNotNone(captured_tpu_call["conv_bias"])
+        self.assertNotIn("implementation", captured_tpu_call)
+
+    # Offline CPU->TPU cross-compilation guard for fused GDN.
+    tpu7x_amesh = jax.sharding.AbstractMesh(
+        (2, 4),
+        ("data", "context"),
+        axis_types=(AxisType.Auto, AxisType.Auto),
+        abstract_device=_FakeAbstractDevice("TPU7x", 1, "tpu"),
+    )
+    jax.clear_caches()
+    with (
+        mock.patch.object(
+            tokamax_gdn, "_tokamax_gdn_op", return_value=fake_fused_gdn
+        ),
+        mock.patch.object(jax, "default_backend", return_value="cpu"),
+        jax.sharding.use_abstract_mesh(tpu7x_amesh),
+    ):
+      with self.assertRaisesRegex(
+          NotImplementedError,
+          "does not yet support offline CPU->TPU cross-compilation",
+      ):
+        jax.jit(
+            lambda qkvi, cwi, ai, bi, ali, dti: tokamax_gdn.tokamax_fused_gated_delta_rule(
+                qkvi,
+                cwi,
+                ai,
+                bi,
+                ali,
+                dti,
+                num_k_heads=num_k_heads,
+                num_v_heads=num_v_heads,
+                head_k_dim=head_k_dim,
+                head_v_dim=head_v_dim,
+            )
+        ).lower(
+            jax.ShapeDtypeStruct(qkv.shape, qkv.dtype),
+            jax.ShapeDtypeStruct(conv_w.shape, conv_w.dtype),
+            jax.ShapeDtypeStruct(a.shape, a.dtype),
+            jax.ShapeDtypeStruct(b.shape, b.dtype),
+            jax.ShapeDtypeStruct(a_log.shape, a_log.dtype),
+            jax.ShapeDtypeStruct(dt_bias.shape, dt_bias.dtype),
+        )
+
+    # Verify `supports_fused_qkv` capability check for older/missing tokamax.
+    def _legacy_gdn(query, key, value, gate, beta):
+      del query, key, value, gate, beta
+      return None, None
+
+    tokamax_gdn.supports_fused_qkv.cache_clear()
+    try:
+      if _HAS_TOKAMAX_GDN:
+        self.assertTrue(tokamax_gdn.supports_fused_qkv())
+      with mock.patch.object(
+          tokamax_gdn, "_tokamax_gdn_op", return_value=_legacy_gdn
+      ):
+        tokamax_gdn.supports_fused_qkv.cache_clear()
+        self.assertFalse(tokamax_gdn.supports_fused_qkv())
+      with mock.patch.object(
+          tokamax_gdn, "_tokamax_gdn_op", side_effect=ImportError("missing")
+      ):
+        tokamax_gdn.supports_fused_qkv.cache_clear()
+        self.assertFalse(tokamax_gdn.supports_fused_qkv())
+    finally:
+      tokamax_gdn.supports_fused_qkv.cache_clear()
+
+
+@unittest.skipUnless(
+    _HAS_TOKAMAX_GDN, "tokamax.ops.gated_delta_net is not available"
+)
 class TokamaxGdnCoreParityTest(unittest.TestCase):
   """Multi-chunk forward + backward parity of `tokamax_chunk_gated_delta_rule` vs `jax_chunk_gated_delta_rule`."""
 
@@ -1549,8 +1925,191 @@ class TokamaxGdnCoreParityTest(unittest.TestCase):
             for name, g_tk, g_ref in zip(("q", "k", "v", "g", "b", "h0"), tk_g, ref_g):
               self.assertLess(_rel_err(g_tk, g_ref), 2e-4, name)
 
+  def test_fused_packed_forward_and_backward_parity(self):
+    """Checks direct `tokamax_fused_gated_delta_rule` fwd+bwd parity in f32 & bf16."""
+    batch, seq_len = 2, 256
+    num_k_heads, num_v_heads = 2, 4
+    head_k_dim, head_v_dim = 32, 32
+    conv_kernel_dim = 4
+    key_dim = num_k_heads * head_k_dim
+    val_dim = num_v_heads * head_v_dim
+    c_qkv = 2 * key_dim + val_dim
 
-@unittest.skipUnless(_HAS_TOKAMAX_GDN, "tokamax.ops.gated_delta_net is not available")
+    # Packed segment IDs covering leading/interior/trailing 0-padding, mid-chunk
+    # doc boundaries, and reused non-adjacent doc IDs.
+    seg = jnp.asarray(
+        [
+            [0] * 12
+            + [1] * 45
+            + [2] * 35
+            + [0] * 16
+            + [2] * 50
+            + [3] * 78
+            + [0] * 20,
+            [4] * 70 + [5] * 60 + [0] * 18 + [6] * 88 + [0] * 20,
+        ],
+        dtype=jnp.int32,
+    )
+    valid = seg != 0
+    w_out = jax.random.normal(
+        jax.random.PRNGKey(201),
+        (batch, seq_len, num_v_heads, head_v_dim),
+        dtype=jnp.float32,
+    )
+
+    for dtype in (_F32, _BF16):
+      ks = jax.random.split(
+          jax.random.PRNGKey(301 if dtype == _F32 else 302), 7
+      )
+      qkv = jax.random.normal(ks[0], (batch, seq_len, c_qkv), dtype=dtype) * 0.3
+      conv_w = (
+          jax.random.normal(ks[1], (conv_kernel_dim, c_qkv), dtype=dtype) * 0.2
+      )
+      conv_b = jax.random.normal(ks[2], (c_qkv,), dtype=dtype) * 0.05
+      a = (
+          jax.random.normal(ks[3], (batch, seq_len, num_v_heads), dtype=dtype)
+          * 0.3
+      )
+      b_raw = (
+          jax.random.normal(ks[4], (batch, seq_len, num_v_heads), dtype=dtype)
+          * 0.3
+      )
+      a_log = jax.random.normal(ks[5], (num_v_heads,), dtype=jnp.float32) * 0.2
+      dt_bias = (
+          jax.random.normal(ks[6], (num_v_heads,), dtype=jnp.float32) * 0.2
+      )
+      out_tol = 2e-4 if dtype == _F32 else 2e-2
+      grad_tol = 5e-4 if dtype == _F32 else 3e-2
+
+      for chunk_size in (64, 128):
+        with_bias = chunk_size == 64
+        cb_arg = conv_b if with_bias else None
+        with self.subTest(
+            dtype=str(dtype), chunk_size=chunk_size, with_conv_bias=with_bias
+        ):
+
+          def ref_fused_packed(
+              qkv_i,
+              cw_i,
+              cb_i,
+              a_i,
+              b_i,
+              alog_i,
+              dtb_i,
+              cs=chunk_size,
+              dt=dtype,
+          ):
+            conv_out = gdn_packing.segmented_causal_depthwise_conv1d(
+                qkv=qkv_i,
+                conv_weight=cw_i,
+                conv_bias=cb_i,
+                segment_ids=seg,
+                kernel_size=conv_kernel_dim,
+                dtype=dt,
+            )
+            qkv_act = jax.nn.silu(conv_out.astype(jnp.float32)).astype(dt)
+            q_f, k_f, v_f = jnp.split(qkv_act, [key_dim, 2 * key_dim], axis=-1)
+            q_ref = q_f.reshape(batch, seq_len, num_k_heads, head_k_dim)
+            k_ref = jnp.where(
+                valid[..., None, None],
+                k_f.reshape(batch, seq_len, num_k_heads, head_k_dim),
+                0.0,
+            )
+            v_ref = jnp.where(
+                valid[..., None, None],
+                v_f.reshape(batch, seq_len, num_v_heads, head_v_dim),
+                0.0,
+            )
+            g_ref = -jnp.exp(alog_i.astype(jnp.float32)) * jax.nn.softplus(
+                a_i.astype(jnp.float32) + dtb_i.astype(jnp.float32)
+            )
+            g_ref = jnp.where(valid[..., None], g_ref, 0.0)
+            beta_ref = jax.nn.sigmoid(b_i.astype(jnp.float32))
+            out, _ = qwen3.jax_chunk_gated_delta_rule(
+                q_ref,
+                k_ref,
+                v_ref,
+                g_ref,
+                beta_ref,
+                chunk_size=cs,
+                initial_state=None,
+                use_qk_norm_in_gdn=True,
+                compute_dtype=dt,
+                segment_ids=seg,
+                has_initial_state=False,
+            )
+            return jnp.sum(out.astype(jnp.float32) * w_out), out
+
+          def tk_fused_packed(
+              qkv_i,
+              cw_i,
+              cb_i,
+              a_i,
+              b_i,
+              alog_i,
+              dtb_i,
+              cs=chunk_size,
+              dt=dtype,
+          ):
+            out, st = tokamax_gdn.tokamax_fused_gated_delta_rule(
+                qkv=qkv_i,
+                conv_weight=cw_i,
+                conv_bias=cb_i,
+                a=a_i,
+                b=b_i,
+                a_log=alog_i,
+                delta_time_bias=dtb_i,
+                num_k_heads=num_k_heads,
+                num_v_heads=num_v_heads,
+                head_k_dim=head_k_dim,
+                head_v_dim=head_v_dim,
+                chunk_size=cs,
+                use_qk_norm_in_gdn=True,
+                compute_dtype=dt,
+                two_pass_bf16=(cs == 128),
+                segment_ids=seg,
+            )
+            return jnp.sum(out.astype(jnp.float32) * w_out), (out, st)
+
+          if with_bias:
+            argnums = (0, 1, 2, 3, 4, 5, 6)
+            grad_names = (
+                "qkv",
+                "conv_weight",
+                "conv_bias",
+                "a",
+                "b",
+                "a_log",
+                "delta_time_bias",
+            )
+          else:
+            argnums = (0, 1, 3, 4, 5, 6)
+            grad_names = (
+                "qkv",
+                "conv_weight",
+                "a",
+                "b",
+                "a_log",
+                "delta_time_bias",
+            )
+          (_, ref_o), ref_g = jax.jit(
+              jax.value_and_grad(
+                  ref_fused_packed, argnums=argnums, has_aux=True
+              )
+          )(qkv, conv_w, cb_arg, a, b_raw, a_log, dt_bias)
+          (_, (tk_o, tk_st)), tk_g = jax.jit(
+              jax.value_and_grad(tk_fused_packed, argnums=argnums, has_aux=True)
+          )(qkv, conv_w, cb_arg, a, b_raw, a_log, dt_bias)
+          self.assertIsNone(tk_st)
+          self.assertEqual(tk_o.dtype, dtype)
+          self.assertLess(_rel_err(tk_o, ref_o), out_tol)
+          for name, g_tk, g_ref in zip(grad_names, tk_g, ref_g):
+            self.assertLess(_rel_err(g_tk, g_ref), grad_tol, name)
+
+
+@unittest.skipUnless(
+    _HAS_TOKAMAX_GDN, "tokamax.ops.gated_delta_net is not available"
+)
 class TokamaxGdnLayerParityTest(unittest.TestCase):
   """End-to-end `Qwen3NextGatedDeltaNet` parity across unsharded, packed, CP meshes, padding, and prefill."""
 
@@ -1590,7 +2149,13 @@ class TokamaxGdnLayerParityTest(unittest.TestCase):
             max_target_length=256,
         )
         out_jax, grads_jax, dx_jax = eval_layer(layer_jax)
-        out_tk, grads_tk, dx_tk = eval_layer(layer_tk)
+        with mock.patch.object(
+            tokamax_gdn,
+            "tokamax_fused_gated_delta_rule",
+            wraps=tokamax_gdn.tokamax_fused_gated_delta_rule,
+        ) as spy_fused_unpacked:
+          out_tk, grads_tk, dx_tk = eval_layer(layer_tk)
+          self.assertEqual(spy_fused_unpacked.call_count, 0)
         self.assertLess(_rel_err(out_tk, out_jax), 1e-4)
         self.assertLess(_rel_err(dx_tk, dx_jax), 2e-4)
 
@@ -1635,8 +2200,21 @@ class TokamaxGdnLayerParityTest(unittest.TestCase):
             gdn_two_pass_bf16=True,
             max_target_length=256,
         )
-        out_tk_clean, _ = layer_tk(x, decoder_segment_ids=seg, model_mode=MODEL_MODE_TRAIN)
-        out_tk_noisy, _ = layer_tk(x_corrupted_pads, decoder_segment_ids=seg, model_mode=MODEL_MODE_TRAIN)
+        with mock.patch.object(
+            tokamax_gdn,
+            "tokamax_fused_gated_delta_rule",
+            wraps=tokamax_gdn.tokamax_fused_gated_delta_rule,
+        ) as spy_fused_packed:
+          out_tk_clean, _ = layer_tk(
+              x, decoder_segment_ids=seg, model_mode=MODEL_MODE_TRAIN
+          )
+          self.assertEqual(spy_fused_packed.call_count, 1)
+          out_tk_noisy, _ = layer_tk(
+              x_corrupted_pads,
+              decoder_segment_ids=seg,
+              model_mode=MODEL_MODE_TRAIN,
+          )
+          self.assertEqual(spy_fused_packed.call_count, 2)
         np.testing.assert_allclose(
             np.asarray(jnp.where(valid[..., None], out_tk_clean, 0.0)),
             np.asarray(jnp.where(valid[..., None], out_tk_noisy, 0.0)),
@@ -1655,7 +2233,13 @@ class TokamaxGdnLayerParityTest(unittest.TestCase):
           return out_m, g_st, g_x
 
         out_jax, grads_jax, dx_jax = eval_packed(layer_jax)
-        out_tk, grads_tk, dx_tk = eval_packed(layer_tk)
+        with mock.patch.object(
+            tokamax_gdn,
+            "tokamax_fused_gated_delta_rule",
+            wraps=tokamax_gdn.tokamax_fused_gated_delta_rule,
+        ) as spy_fused_packed_grad:
+          out_tk, grads_tk, dx_tk = eval_packed(layer_tk)
+          self.assertEqual(spy_fused_packed_grad.call_count, 1)
         self.assertLess(_rel_err(out_tk, out_jax), 1e-4)
         self.assertLess(_rel_err(dx_tk, dx_jax), 2e-4)
         for (path, leaf_jax), (_, leaf_tk) in zip(
@@ -1663,6 +2247,46 @@ class TokamaxGdnLayerParityTest(unittest.TestCase):
             jax.tree_util.tree_leaves_with_path(grads_tk),
         ):
           self.assertLess(_rel_err(leaf_tk, leaf_jax), 2e-4, jax.tree_util.keystr(path))
+
+  def test_packed_layer_falls_back_when_fused_qkv_unsupported(self):
+    """Verifies `_try_fused_tokamax_qkv` falls back when `supports_fused_qkv()` is False."""
+    x = (
+        jax.random.normal(
+            jax.random.PRNGKey(15), (2, 128, 32), dtype=jnp.float32
+        )
+        * 0.2
+    )
+    seg = jnp.asarray(
+        [[1] * 50 + [2] * 60 + [0] * 18, [3] * 80 + [0] * 12 + [4] * 36],
+        dtype=jnp.int32,
+    )
+    layer_jax, layer_tk = self._make_pair(
+        packing=True, gdn_chunk_size=64, max_target_length=128
+    )
+    with (
+        mock.patch.object(
+            tokamax_gdn, "supports_fused_qkv", return_value=False
+        ),
+        mock.patch.object(
+            tokamax_gdn,
+            "tokamax_fused_gated_delta_rule",
+            wraps=tokamax_gdn.tokamax_fused_gated_delta_rule,
+        ) as spy_fused,
+        mock.patch.object(
+            tokamax_gdn,
+            "tokamax_chunk_gated_delta_rule",
+            wraps=tokamax_gdn.tokamax_chunk_gated_delta_rule,
+        ) as spy_chunk,
+    ):
+      out_tk, _ = layer_tk(
+          x, decoder_segment_ids=seg, model_mode=MODEL_MODE_TRAIN
+      )
+      self.assertEqual(spy_fused.call_count, 0)
+      self.assertEqual(spy_chunk.call_count, 1)
+    out_jax, _ = layer_jax(
+        x, decoder_segment_ids=seg, model_mode=MODEL_MODE_TRAIN
+    )
+    self.assertLess(_rel_err(out_tk, out_jax), 1e-4)
 
   def test_cp_mesh_head_and_seq_unpacked_and_packed_parity(self):
     devs = jax.devices()
@@ -2033,10 +2657,26 @@ class TokamaxGdnRematTest(unittest.TestCase):
           )
         saved_cp = [line.strip() for line in buf_cp.getvalue().splitlines() if line.strip()]
         saved_cp_extra = [line for line in saved_cp if "from the argument" not in line and "from a constant" not in line]
-        self.assertTrue(
-            any("gdn_cp_conv_halo" in line or "segmented_causal_depthwise_conv1d" in line for line in saved_cp_extra),
-            saved_cp,
+        # Full `[B, T, H_v, D_v]` core_attn_out must NEVER leak under
+        # `gdn_cp_state="device"`.
+        self.assertFalse(
+            any("[1,256,4,128]" in line for line in saved_cp_extra),
+            f"Full core_attn_out leaked under gdn_cp_state=device: {saved_cp}",
         )
+        if jax.default_backend() == "tpu":
+          # On TPU Mosaic, fused Tokamax GDN saves only the tiny CP conv halo
+          # `[cp=4, W-1=3, C=1024]` and CP incoming state
+          # `[cp=4, H_v=4, K=128, V=128]`.
+          self.assertTrue(
+              any("[4,3,1024]" in line for line in saved_cp_extra),
+              "Expected tiny CP conv halo [4,3,1024] in saved residuals:"
+              f" {saved_cp}",
+          )
+          self.assertTrue(
+              any("[4,4,128,128]" in line for line in saved_cp_extra),
+              "Expected tiny CP state [4,4,128,128] in saved residuals:"
+              f" {saved_cp}",
+          )
 
         g_eager = jax.jit(jax.grad(lambda st, inp: jnp.sum(cp_step(st, inp)), argnums=(0, 1)))(st_cpr, x_cp_sh)
         g_remat = jax.jit(
