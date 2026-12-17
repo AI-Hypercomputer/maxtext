@@ -226,6 +226,14 @@ class PthReader:
     return torch_tensor_to_numpy(self.state_dict[resolved].detach().cpu())
 
 
+CHECKPOINT_FILE_SUFFIXES = (".safetensors", ".pth", ".bin")
+
+
+def has_checkpoint_files(subdir: str) -> bool:
+  """Returns True when `subdir` contains at least one `.safetensors`, `.pth`, or `.bin` weight file."""
+  return any(name.endswith(CHECKPOINT_FILE_SUFFIXES) for name in os.listdir(subdir))
+
+
 def _process(hf_path, processed_slice, output_weights, current_hook_fns, hf_shape_map, save_dtype):
   """Applies hooks, converts a JAX slice to NumPy, and appends it to the output list, used in to_huggingface"""
   # --- Case 1: 1-to-N Splitting (hf_path is a tuple) ---
