@@ -520,7 +520,7 @@ class Profiler:
 
     if self.managed_mldiagnostics and self.mode == "xplane":
       # Handle the special profileing logic for managed_mldiagnostics
-      if self.prof is not None:
+      if self.prof is not None and self.xplane_trace_active:  # E.g. train_loop's final call, after the trace ended.
         self.prof.stop()
       self.xplane_trace_active = False
       return

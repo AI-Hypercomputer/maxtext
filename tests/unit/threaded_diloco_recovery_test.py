@@ -146,8 +146,9 @@ class _Run:
   `resetup_decisions`, a learner's second setup waits until the syncer has decided that many more outer steps. While a
   learner recovers (its slices are back, or it needs no slices), and until its first send once it rejoined, the other
   learners hold at their step boundaries, applying updates and serving recoveries as when blocked, so that the run
-  cannot complete its budget without it (unless not `hold`). `stall` = (learner, call) holds that learner's call until the syncer has decided
-  P + 1 more outer steps, then clears its mailbox (right before its next receive), as a reset would.
+  cannot complete its budget without it (unless not `hold`). `stall` = (learner, call) holds that learner's call until
+  the syncer has decided P + 1 more outer steps, then clears its mailbox (right before its next receive), as a reset
+  would.
 
   Attributes:
     decisions: (decision, learners offline from when the syncer started deciding it until it decided) per outer step.
@@ -1224,6 +1225,8 @@ class RunOutputsTest(parameterized.TestCase):
     outputs.set_healthy(0, False)
     outputs.release(0)
     self.assertIsNone(trace.owner)
+    outputs.profiler.deactivate()  # Stops nothing more: the trace already ended (a second stop raises).
+    self.assertEqual([event for event, _ in trace.events], ["start", "stop"])
 
 
 class SendScheduleTest(parameterized.TestCase):
