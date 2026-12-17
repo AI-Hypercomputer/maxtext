@@ -418,12 +418,100 @@ class _ReorderedDataIterator:
   def reset(self):
     self.data_iterator.reset()
 
+  def close(self):
+    self.data_iterator.close()
+
 
 def _reorder_data_iterator_for_loader(reorder_fn, data_iterator):
   """Wraps the data iterator, or each element of an iterator list, with the reorder view."""
   if isinstance(data_iterator, list):
     return [_ReorderedDataIterator(reorder_fn, iterator) for iterator in data_iterator]
   return _ReorderedDataIterator(reorder_fn, data_iterator)
+
+
+def create_init_state_fn(config, mesh, devices=None, elastic_retry_cache=None):
+  """Returns `(init_state_fn, learning_rate_schedule)`; `init_state_fn` builds the `TrainStateNNX` on `mesh`.
+
+  The abstract NNX model is, like the mesh, reused across elastic attempts on the same slices (`elastic_retry_cache`,
+  see `setup_train_loop`): it holds only shapes and the graphdef, no device arrays, so it survives the cleanup after an
+  elastic event.
+  """
+  _create_model_partial, model = elastic_utils.get_or_build(
+      elastic_retry_cache,
+      "abstract_model",
+      functools.partial(model_creation_utils.create_nnx_abstract_model, config, mesh, devices),
+  )
+  learning_rate_schedule, tx = create_training_optimizer(config, model, mesh=mesh)
+
+  # The train state is wrapped in the TrainStateNNX module.
+  def create_train_state_fn():
+    model = _create_model_partial()
+    wrt = (
+        getattr(nnx, "LoRAParam", nnx.Param)
+        if getattr(getattr(config, "lora", None), "enable_lora", False)
+        else nnx.Param
+    )
+    optimizer = nnx.Optimizer(model, tx, wrt=wrt)
+    return train_state_nnx.TrainStateNNX(model, optimizer)
+
+  return create_train_state_fn, learning_rate_schedule
+
+
+def create_train_data(config, mesh, recorder, checkpoint_manager):
+  """Returns `(data_iterator, eval_data_iterator, data_loader, rampup_manager)` for training on `mesh`.
+
+  With context parallelism the data loader and `eval_data_iterator` read reordered views of the iterators, while
+  `data_iterator` itself stays unwrapped because checkpointing dispatches on its concrete type.
+  """
+  # pylint: disable=import-outside-toplevel
+  from maxtext.input_pipeline.input_pipeline_interface import create_data_iterator
+
+  data_iterator, eval_data_iterator = create_data_iterator(config, mesh)
+  rampup_manager = create_rampup_manager(config, checkpoint_manager)
+  # Validate context parallelism with packing configuration
+  context_parallel_size = mesh.shape.get(config.context_sharding, 1)
+  context_parallel_strategy = config.context_parallel_strategy.lower()
+  if context_parallel_size > 1 and config.packing:
+    if context_parallel_strategy not in (
+        "all_gather",
+        "ring",
+        "ulysses",
+        "usp",
+    ):
+      raise ValueError(
+          "Context parallelism with sequence packing supports context_parallel_strategy='all_gather', 'ring', "
+          "'ulysses', or 'usp'."
+      )
+    if (
+        config.hardware in ("gpu", "gpu_multiprocess")
+        and config.attention == "cudnn_flash_te"
+        and not (context_parallel_strategy == "ring" and config.context_parallel_load_balance)
+    ):
+      raise ValueError("Packing is only supported for load balanced ring attention with context parallelism for GPU.")
+
+  # Apply reordering wrapper to data iterators if context parallelism is enabled.
+  # `reordered_cp_size` is the single source of truth for the permutation the
+  # batch carries; consumers that assume it (the LoadBalanced* Splash masks,
+  # MTP's shift-by-one) read the same helper rather than re-deriving it.
+  data_iterator_for_loader = data_iterator
+  reorder_cp_size = max_utils.reordered_cp_size(config, mesh)
+  with jax.set_mesh(mesh):
+    if reorder_cp_size > 1:
+      # Determine load balancing reorder strategy (resolves AUTO).
+      reorder_strategy = max_utils.resolve_reorder_strategy(config)
+      reorder_fn = maxtext_utils.get_reorder_callable(
+          reorder_cp_size,
+          config.shard_mode,
+          reorder_strategy,
+          config.hardware,
+      )
+      data_iterator_for_loader = _reorder_data_iterator_for_loader(reorder_fn, data_iterator)
+      if eval_data_iterator:
+        eval_data_iterator = _ReorderedDataIterator(reorder_fn, eval_data_iterator)
+
+  # Create data_loader AFTER reordering wrapper is applied
+  data_loader = create_dataloader(config, mesh, data_iterator_for_loader, recorder, rampup_manager)
+  return data_iterator, eval_data_iterator, data_loader, rampup_manager
 
 
 def setup_train_loop(config, recorder, devices=None, elastic_retry_cache=None, mesh=None):
@@ -453,9 +541,6 @@ def setup_train_loop(config, recorder, devices=None, elastic_retry_cache=None, m
     rampup_manager: the class managing rampup batch sizes
     train_state: the initialized train state. For NNX, this is a TrainStateNNX instance
   """
-  # pylint: disable=import-outside-toplevel
-  from maxtext.input_pipeline.input_pipeline_interface import create_data_iterator
-
   with maybe_record_goodput(recorder, GoodputEvent.TPU_INIT):
     init_rng = jax.random.PRNGKey(config.init_weights_seed)
     if mesh is None:
@@ -466,28 +551,7 @@ def setup_train_loop(config, recorder, devices=None, elastic_retry_cache=None, m
           "mesh",
           functools.partial(maxtext_utils.get_mesh_from_config, config, devices),
       )
-    context_parallel_size = mesh.shape.get(config.context_sharding, 1)
-    # Create abstract NNX model. Like the mesh, it is reused across elastic attempts on the same slices: it holds
-    # only shapes and the graphdef, no device arrays, so it survives the cleanup after an elastic event.
-    _create_model_partial, model = elastic_utils.get_or_build(
-        elastic_retry_cache,
-        "abstract_model",
-        functools.partial(model_creation_utils.create_nnx_abstract_model, config, mesh, devices),
-    )
-    learning_rate_schedule, tx = create_training_optimizer(config, model, mesh=mesh)
-
-    # The train state is wrapped in the TrainStateNNX module.
-    def create_train_state_fn():
-      model = _create_model_partial()
-      wrt = (
-          getattr(nnx, "LoRAParam", nnx.Param)
-          if getattr(getattr(config, "lora", None), "enable_lora", False)
-          else nnx.Param
-      )
-      optimizer = nnx.Optimizer(model, tx, wrt=wrt)
-      return train_state_nnx.TrainStateNNX(model, optimizer)
-
-    init_state_fn = create_train_state_fn
+    init_state_fn, learning_rate_schedule = create_init_state_fn(config, mesh, devices, elastic_retry_cache)
     checkpoint_manager = create_checkpoint_manager(config, mesh, init_state_fn)
     if checkpoint_manager is not None:
       checkpoint_step = checkpointing.latest_step(checkpoint_manager)
@@ -495,52 +559,9 @@ def setup_train_loop(config, recorder, devices=None, elastic_retry_cache=None, m
         validate_completed_steps(checkpoint_step + 1, config.steps)
 
   with maybe_record_goodput(recorder, GoodputEvent.TRAINING_PREPARATION):
-    data_iterator, eval_data_iterator = create_data_iterator(config, mesh)
-    rampup_manager = create_rampup_manager(config, checkpoint_manager)
-    # Validate context parallelism with packing configuration
-    context_parallel_strategy = config.context_parallel_strategy.lower()
-    if context_parallel_size > 1 and config.packing:
-      if context_parallel_strategy not in (
-          "all_gather",
-          "ring",
-          "ulysses",
-          "usp",
-      ):
-        raise ValueError(
-            "Context parallelism with sequence packing supports context_parallel_strategy='all_gather', 'ring', "
-            "'ulysses', or 'usp'."
-        )
-      if (
-          config.hardware in ("gpu", "gpu_multiprocess")
-          and config.attention == "cudnn_flash_te"
-          and not (context_parallel_strategy == "ring" and config.context_parallel_load_balance)
-      ):
-        raise ValueError("Packing is only supported for load balanced ring attention with context parallelism for GPU.")
-
-    # Apply reordering wrapper to data iterators if context parallelism is enabled.
-    # `reordered_cp_size` is the single source of truth for the permutation the
-    # batch carries; consumers that assume it (the LoadBalanced* Splash masks,
-    # MTP's shift-by-one) read the same helper rather than re-deriving it.
-    data_iterator_for_loader = data_iterator
-    reorder_cp_size = max_utils.reordered_cp_size(config, mesh)
-    with jax.set_mesh(mesh):
-      if reorder_cp_size > 1:
-        # Determine load balancing reorder strategy (resolves AUTO).
-        reorder_strategy = max_utils.resolve_reorder_strategy(config)
-        reorder_fn = maxtext_utils.get_reorder_callable(
-            reorder_cp_size,
-            config.shard_mode,
-            reorder_strategy,
-            config.hardware,
-        )
-        # data_iterator itself stays unwrapped because checkpointing dispatches on
-        # its concrete type; only batch consumers receive the reordered view.
-        data_iterator_for_loader = _reorder_data_iterator_for_loader(reorder_fn, data_iterator)
-        if eval_data_iterator:
-          eval_data_iterator = _ReorderedDataIterator(reorder_fn, eval_data_iterator)
-
-    # Create data_loader AFTER reordering wrapper is applied
-    data_loader = create_dataloader(config, mesh, data_iterator_for_loader, recorder, rampup_manager)
+    data_iterator, eval_data_iterator, data_loader, rampup_manager = create_train_data(
+        config, mesh, recorder, checkpoint_manager
+    )
 
     shaped_batch = maxtext_utils.get_shaped_batch(config)
     max_utils.maybe_bootstrap_te_moe(config, mesh, shaped_batch)
@@ -628,7 +649,7 @@ def setup_train_loop(config, recorder, devices=None, elastic_retry_cache=None, m
       # probably already lost the logical partition info at this moment.
       logical_annotations_params = None
 
-      max_utils.print_non_trivial_mesh_axis(model.mesh)  # pyrefly: ignore[missing-attribute]
+      max_utils.print_non_trivial_mesh_axis(mesh)
       maxtext_utils.print_shardings_params(
           state_params,
           state_mesh_shardings_params,

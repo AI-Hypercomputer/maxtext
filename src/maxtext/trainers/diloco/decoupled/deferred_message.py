@@ -33,12 +33,14 @@ from collections.abc import Mapping
 import dataclasses
 import enum
 import threading
-from typing import Any, Protocol
+from typing import Any, Callable, NamedTuple, Protocol
 
 import jax
 from jax.sharding import Mesh, NamedSharding
 
-from maxtext.trainers.diloco.utils.fragment_transfer import FragmentTransfer, TransferFragment, move_fragment
+from maxtext.trainers.diloco.utils.fragment_transfer import FragmentTransfer, TransferFragment, TransferLayout
+from maxtext.trainers.diloco.utils.fragment_transfer import move_fragment
+from maxtext.trainers.diloco.utils.fragmenter import FragmentedTreeManipulator
 
 # A learner's parameter PyTree (e.g. an `nnx.State` of `nnx.Param`s) whose leaves carry NamedShardings.
 ParamsTree = Any
@@ -87,11 +89,11 @@ class HostSnapshotStore:
 
   Snapshots are copied with the learner's PartitionSpecs onto `host_mesh`, which has the learner mesh's axis names and
   shape, and fragments are extracted there with a `FragmentTransfer` pinned to the host layout (one executable for
-  fragment 0 and one for the layer fragments, compiled once). Their 1-D order is therefore the learner's, so the syncer
-  can combine them with other learners' fragments, and the learner can `apply` the result.
+  fragment 0 and one for the layer fragments, compiled once). Their 1-D order is therefore the learner's wire order, so
+  the syncer can combine them with other learners' fragments, and the learner can `apply` the result.
 
   Args:
-    transfer: The learner's `FragmentTransfer`; its fragmenter is reused, and the host layout is checked against it.
+    transfer: The learner's `FragmentTransfer`; its fragmenter and wire layout are reused.
     params: The learner's parameters (concrete, or abstract with concrete NamedShardings); only their structure,
       shapes, dtypes and shardings are read.
     host_mesh: CPU devices to stage on, normally `colocated_python.colocated_cpu_devices(learner_mesh)`. If they
@@ -110,32 +112,41 @@ class HostSnapshotStore:
   def __init__(self, transfer: FragmentTransfer, params: ParamsTree, host_mesh: Mesh, max_snapshots: int):
     if max_snapshots < 1:
       raise ValueError(f"max_snapshots must be >= 1, got {max_snapshots}.")
-    # `device_kind`, as `colocated_cpu_devices` uses: `Device.platform` names the client's platform, which for CPU
-    # devices of a single-controller accelerator client (e.g. Pathways) is the accelerator's.
-    accelerators = sorted({d.device_kind for d in host_mesh.devices.flat} - {"cpu"})
-    if accelerators:
-      raise ValueError(f"host_mesh must hold only CPU devices, so snapshots stay out of HBM; found {accelerators}.")
-    if host_mesh.shape != transfer.mesh.shape:
-      raise ValueError(
-          f"host_mesh must have the learner mesh's axis names and shape {dict(transfer.mesh.shape)}, got"
-          f" {dict(host_mesh.shape)}."
-      )
-    keyed, self._treedef = jax.tree_util.tree_flatten_with_path(params)
-    self._host_shardings = []
-    for path, leaf in keyed:
-      if not isinstance(leaf.sharding, NamedSharding):
-        raise ValueError(f"Every parameter needs a NamedSharding; {jax.tree_util.keystr(path)} has {leaf.sharding!r}.")
-      self._host_shardings.append(NamedSharding(host_mesh, leaf.sharding.spec))
-    abstract = [jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=s) for (_, x), s in zip(keyed, self._host_shardings)]
-    self._host_mesh = host_mesh
-    self._host_transfer = FragmentTransfer(transfer.manipulator, jax.tree.unflatten(self._treedef, abstract))
-    if not self._host_transfer.same_layout_as(transfer):
-      raise ValueError("Fragments extracted on host_mesh would not have the learner's transfer layout.")
+    self._treedef = jax.tree.structure(params)
+    self._layout = _host_layout(transfer.manipulator, transfer.wire_layout, params, host_mesh)
     self._max_snapshots = max_snapshots
-    self._lock = threading.Lock()
+    self._lock = threading.Lock()  # Guards the fields below and `_layout`'s changes with them.
     # Live snapshots on the host mesh, keyed by their message (compared by identity).
     self._snapshots: dict[DeferredMessage, ParamsTree] = {}
     self._num_copying = 0  # Slots reserved by `stage` calls whose copy is being dispatched.
+
+  @property
+  def _host_mesh(self) -> Mesh:
+    return self._layout.mesh
+
+  def relocate(self, params: ParamsTree, host_mesh: Mesh, move: Callable[[ParamsTree, Mesh], ParamsTree | None]) -> bool:
+    """Stages on `host_mesh` from now on, for a learner resized onto `params`' mesh; moves its live snapshots there.
+
+    Called by the learner thread between two of its train steps (never during `stage`). `move` copies a tree onto a
+    mesh. Messages staged before keep materializing, from their snapshots on `host_mesh`, in the learner's unchanged
+    wire layout. Snapshots released meanwhile stay released.
+
+    Returns:
+      False, with nothing moved, if `move` returns None for a snapshot (e.g. one that only a lost host held).
+
+    Raises:
+      ValueError: As for the constructor.
+    """
+    layout = _host_layout(self._layout.transfer.manipulator, self._layout.transfer.wire_layout, params, host_mesh)
+    with self._lock:
+      live = dict(self._snapshots)
+    moved = {message: move(snapshot, host_mesh) for message, snapshot in live.items()}
+    if any(snapshot is None for snapshot in moved.values()):
+      return False
+    with self._lock:
+      self._snapshots = {message: moved[message] for message in self._snapshots if message in moved}
+      self._layout = layout
+    return True
 
   @property
   def size(self) -> int:
@@ -161,6 +172,7 @@ class HostSnapshotStore:
     if treedef != self._treedef:
       raise ValueError(f"params has tree structure {treedef}; this HostSnapshotStore was built for {self._treedef}.")
     with self._lock:  # Reserve the slot first, so a full store does not pay for (and pin) one more full copy.
+      host_shardings = self._layout.shardings
       if len(self._snapshots) + self._num_copying >= self._max_snapshots:
         live_steps = sorted(m.local_step for m in self._snapshots)
         raise RuntimeError(
@@ -172,7 +184,7 @@ class HostSnapshotStore:
     try:
       # `may_alias=False` forces a copy: with host devices equal to the learner's (and the same sharding), `device_put`
       # would otherwise return `params` itself, and the next train step's donation would delete the "snapshot".
-      host_leaves = jax.device_put(leaves, self._host_shardings, may_alias=False)
+      host_leaves = jax.device_put(leaves, host_shardings, may_alias=False)
     except BaseException:
       with self._lock:
         self._num_copying -= 1
@@ -195,7 +207,7 @@ class HostSnapshotStore:
       ValueError: If `fragment_id` is out of range.
     """
     with self._lock:
-      host_params = self._snapshots.get(message)
+      host_params, layout = self._snapshots.get(message), self._layout
     if host_params is None:
       raise SnapshotReleasedError(
           f"Cannot materialize fragment {fragment_id} of local step {message.local_step}: its snapshot was released"
@@ -203,8 +215,8 @@ class HostSnapshotStore:
       )
     # The extraction jit runs on the host mesh, and jit rejects a different context mesh (e.g. a learner thread's
     # `on_mesh()` or the syncer's mesh): enter the host mesh for it alone. The cross-mesh move needs no context.
-    with jax.set_mesh(self._host_mesh):
-      fragment = self._host_transfer.extract(host_params, fragment_id)
+    with jax.set_mesh(layout.mesh):
+      fragment = layout.transfer.extract(host_params, fragment_id)
     return move_fragment(fragment, target_mesh)
 
   def release(self, message: DeferredMessage) -> None:
@@ -215,6 +227,39 @@ class HostSnapshotStore:
     """
     with self._lock:
       self._snapshots.pop(message, None)
+
+
+class _HostLayout(NamedTuple):
+  """Where a `HostSnapshotStore` stages snapshots, with what shardings, and the transfer it extracts them with."""
+
+  mesh: Mesh
+  shardings: list[NamedSharding]
+  transfer: FragmentTransfer
+
+
+def _host_layout(
+    manipulator: FragmentedTreeManipulator, wire: TransferLayout, params: ParamsTree, host_mesh: Mesh
+) -> _HostLayout:
+  """The layout of a learner's `params` on `host_mesh`, with a transfer there that extracts in the `wire` order."""
+  # `device_kind`, as `colocated_cpu_devices` uses: `Device.platform` names the client's platform, which for CPU
+  # devices of a single-controller accelerator client (e.g. Pathways) is the accelerator's.
+  accelerators = sorted({d.device_kind for d in host_mesh.devices.flat} - {"cpu"})
+  if accelerators:
+    raise ValueError(f"host_mesh must hold only CPU devices, so snapshots stay out of HBM; found {accelerators}.")
+  keyed, treedef = jax.tree_util.tree_flatten_with_path(params)
+  for path, leaf in keyed:
+    if not isinstance(leaf.sharding, NamedSharding):
+      raise ValueError(f"Every parameter needs a NamedSharding; {jax.tree_util.keystr(path)} has {leaf.sharding!r}.")
+  learner_mesh = keyed[0][1].sharding.mesh
+  if host_mesh.shape != learner_mesh.shape:
+    raise ValueError(
+        f"host_mesh must have the learner mesh's axis names and shape {dict(learner_mesh.shape)}, got"
+        f" {dict(host_mesh.shape)}."
+    )
+  shardings = [NamedSharding(host_mesh, leaf.sharding.spec) for _, leaf in keyed]
+  abstract = [jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=s) for (_, x), s in zip(keyed, shardings)]
+  host_transfer = FragmentTransfer(manipulator, jax.tree.unflatten(treedef, abstract), wire=wire)
+  return _HostLayout(host_mesh, shardings, host_transfer)
 
 
 @dataclasses.dataclass(frozen=True, eq=False)  # eq=False: hashed by identity, so it can key its store's snapshots.
