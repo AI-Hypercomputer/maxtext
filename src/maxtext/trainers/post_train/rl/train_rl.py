@@ -715,6 +715,10 @@ def rl_train(argv: Sequence[str], kwargs: dict):
       kwargs,
       config_class=types.RLConfig,
   )
+  trainer_dp_sft = getattr(trainer_config, "use_dp_sft", False)
+  sampler_dp_sft = getattr(sampler_config, "use_dp_sft", False)
+  if (isinstance(trainer_dp_sft, bool) and trainer_dp_sft) or (isinstance(sampler_dp_sft, bool) and sampler_dp_sft):
+    raise ValueError("use_dp_sft=True is not supported in train_rl.py.")
   if getattr(trainer_config, "context_parallel_load_balance", False) and (
       getattr(trainer_config, "ici_context_parallelism", 1) != 1
       or getattr(trainer_config, "dcn_context_parallelism", 1) != 1

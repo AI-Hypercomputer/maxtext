@@ -1265,6 +1265,15 @@ def _validate_teacher_offload_layout(teacher_config) -> None:
 
 def validate_config(student_config, teacher_config=None, is_offline: bool = False, mesh=None) -> None:
   """Validates configuration parameters for distillation training."""
+  student_dp_sft = getattr(student_config, "use_dp_sft", False)
+  teacher_dp_sft = (
+      getattr(teacher_config, "use_dp_sft", False) if not is_offline and teacher_config is not None else False
+  )
+  if (isinstance(student_dp_sft, bool) and student_dp_sft) or (isinstance(teacher_dp_sft, bool) and teacher_dp_sft):
+    raise ValueError(
+        "use_dp_sft=True is not supported in train_distill.py; "
+        "differentially private SFT is only supported on the dedicated DP-SFT path."
+    )
   max_utils.check_no_load_balanced_context_parallelism(student_config, "train_distill", mesh=mesh)
   if not is_offline and teacher_config is not None:
     max_utils.check_no_load_balanced_context_parallelism(teacher_config, "train_distill (teacher)", mesh=mesh)

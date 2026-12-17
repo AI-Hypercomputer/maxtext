@@ -18,6 +18,7 @@ import glob
 import math
 import os
 import re
+from types import SimpleNamespace
 from unittest import mock
 
 from absl.testing import absltest
@@ -231,6 +232,10 @@ class TrainLoopTest(absltest.TestCase):
     """`per_device_batch_size=0.5` never splits: batch 0 on one device, n // 2 on n devices."""
     with self.assertRaisesRegex(ValueError, "does not split over"):
       loop.train_loop(_tiny_config(self.output_dir, per_device_batch_size=0.5))
+
+  def test_rejects_dp_sft(self):
+    with self.assertRaisesRegex(ValueError, "use_dp_sft=True is not supported in m3/train/loop.py"):
+      loop.train_loop(SimpleNamespace(use_dp_sft=True))
 
 
 if __name__ == "__main__":

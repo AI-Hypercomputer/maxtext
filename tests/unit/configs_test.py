@@ -121,6 +121,7 @@ BASE_CONFIGS = [
     os.path.join(CONFIGS_DIR, "post_train", "rl.yml"),
     os.path.join(CONFIGS_DIR, "post_train", "rl_mt_jt.yml"),
     os.path.join(CONFIGS_DIR, "post_train", "sft.yml"),
+    os.path.join(CONFIGS_DIR, "post_train", "sft_dp.yml"),
     os.path.join(CONFIGS_DIR, "post_train", "sft-vision-chartqa.yml"),
     os.path.join(CONFIGS_DIR, "post_train", "sft-vision-slidevqa.yml"),
     os.path.join(CONFIGS_DIR, "post_train", "sft-vision-synthetic.yml"),
