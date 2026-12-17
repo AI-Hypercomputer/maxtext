@@ -28,12 +28,13 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Protocol, Sequence
 
 from cloudrun import email_report
+from collector import junit
 
 APP_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_REPO = "AI-Hypercomputer/maxtext"
@@ -52,6 +53,24 @@ MANAGED_NAMES = (
 META_NAME = "views/meta.json"
 STATE_NAME = "data/state.json"
 EMAIL_STATE_NAME = "data/email_state.json"
+# Every managed name lives in one of these folders, so the store is listed folder by folder and the rest of the
+# bucket (the tests inbox holds thousands of objects) stays out of the listing.
+MANAGED_FOLDERS = ("data/", "views/")
+
+# The tests inbox, `<CI_PULSE_TESTS_INBOX>/` at the top of the bucket: a workflow on main copies the test-result zips
+# of finished ci_pipeline.yml runs there as `<run_id>/<sha256>.zip`, then leaves `<run_id>/attempt-<n>.done`. Pull
+# request jobs share the account it writes with, so anything can be in it; the tick trusts a zip only when its SHA-256
+# is a digest GitHub's own artifact listing reports (collector/junit.py). Only names of that shape are copied.
+INBOX_NAME = re.compile(r"\d+/(?:[0-9a-f]{64}\.zip|attempt-\d+\.done)")
+# The tick reads the tests of runs up to a day old (collector.tick.ARTIFACT_LIFETIME_HOURS), and a run's zips reach the
+# inbox after the run starts, so no zip the tick can want is older than a day; two more hours cover clock skew. Every
+# execution copies this window again, so it is kept that short. A bucket rule deletes inbox objects after 7 days; this
+# job never deletes them.
+INBOX_MAX_AGE = timedelta(hours=26)
+# What one execution copies at most. The copies sit in /tmp, which Cloud Run keeps in memory.
+INBOX_MAX_TOTAL_BYTES = 1024 * 1024 * 1024
+# The folder the copies go to, next to the store in the execution's work directory.
+INBOX_DIRNAME = "tests-inbox"
 
 # The tick's own exit codes (collector/tick.py), and what this job adds to them.
 EXIT_OK = 0
@@ -226,6 +245,8 @@ class Config:
   no_upload: bool = False
   keep_workdir: bool = False
   email: email_report.EmailSettings = email_report.EmailSettings()
+  # The tests inbox folder at the top of the bucket, e.g. "inbox"; empty turns it off.
+  tests_inbox: str = ""
 
   @property
   def lock_name(self) -> str:
@@ -242,9 +263,18 @@ class Config:
     if prefix and (prefix.startswith("/") or not prefix.endswith("/") or ".." in prefix.split("/")):
       raise ConfigError(f"CI_PULSE_PREFIX must be empty or a relative path ending in '/', got {prefix!r}")
     tick_args = tuple(shlex.split(env.get("CI_PULSE_TICK_ARGS", "")))
-    for reserved in ("--out", "--repo", "--dry-run"):
+    for reserved in ("--out", "--repo", "--dry-run", "--tests-dir"):
       if any(arg == reserved or arg.startswith(f"{reserved}=") for arg in tick_args):
         raise ConfigError(f"CI_PULSE_TICK_ARGS may not set {reserved}; the job sets it")
+    raw_inbox = env.get("CI_PULSE_TESTS_INBOX", "").strip()
+    tests_inbox = raw_inbox.rstrip("/")
+    if raw_inbox and (raw_inbox.startswith("/") or any(part in ("", ".", "..") for part in tests_inbox.split("/"))):
+      raise ConfigError(f"CI_PULSE_TESTS_INBOX must be empty or a relative folder such as 'inbox', got {raw_inbox!r}")
+    if tests_inbox and "--skip-tests" in tick_args:
+      raise ConfigError(
+          "CI_PULSE_TICK_ARGS has --skip-tests, which reads no test zips, while CI_PULSE_TESTS_INBOX is set; "
+          "drop one of them"
+      )
     recipients = tuple(addr.strip() for addr in env.get("CI_PULSE_EMAIL_RECIPIENTS", "").split(",") if addr.strip())
     email = email_report.EmailSettings(
         recipients=recipients,
@@ -266,6 +296,7 @@ class Config:
         no_upload=env.get("CI_PULSE_NO_UPLOAD", "") == "1",
         keep_workdir=env.get("CI_PULSE_KEEP_WORKDIR", "") == "1",
         email=email,
+        tests_inbox=tests_inbox,
     )
 
 
@@ -346,7 +377,10 @@ def download_store(objects: ObjectStore, prefix: str, store_dir: Path) -> tuple[
   """Copies every managed object under the prefix into the store directory."""
   remote: dict[str, ObjectInfo] = {}
   report = SyncReport()
-  for full_name, info in sorted(objects.list(prefix).items()):
+  listed: dict[str, ObjectInfo] = {}
+  for folder in MANAGED_FOLDERS:
+    listed.update(objects.list(f"{prefix}{folder}"))
+  for full_name, info in sorted(listed.items()):
     name = full_name[len(prefix) :]
     if not is_managed(name):
       continue
@@ -359,6 +393,66 @@ def download_store(objects: ObjectStore, prefix: str, store_dir: Path) -> tuple[
     report.files += 1
     report.bytes += target.stat().st_size
   return remote, report
+
+
+@dataclass
+class InboxReport:
+  """What the copy of the tests inbox did, object by object."""
+
+  listed: int = 0
+  zips: int = 0
+  markers: int = 0
+  bytes: int = 0
+  bad_name: int = 0
+  too_old: int = 0
+  too_big: int = 0
+  over_cap: int = 0
+  failed: int = 0
+  errors: list[str] = field(default_factory=list)
+
+
+def download_inbox(objects: ObjectStore, prefix: str, tests_dir: Path, now: datetime) -> InboxReport:
+  """Copies the inbox objects of the last INBOX_MAX_AGE into `tests_dir` as `<run_id>/<name>`, within the limits."""
+  base = f"{prefix}/"
+  cutoff = now - INBOX_MAX_AGE
+  report = InboxReport()
+  wanted: list[tuple[str, ObjectInfo]] = []
+  for full_name, info in objects.list(base).items():
+    report.listed += 1
+    name = full_name[len(base) :]
+    if not INBOX_NAME.fullmatch(name):
+      report.bad_name += 1
+    elif info.created is None or info.created < cutoff:
+      report.too_old += 1
+    elif info.size > junit.MAX_ARTIFACT_BYTES:
+      # The tick would refuse such a zip anyway.
+      report.too_big += 1
+    else:
+      wanted.append((name, info))
+  # Markers first: they are empty and decide whether a run waits. Then the newest zips, so when the cap is reached
+  # what is left out is the oldest, which belongs to the runs most likely stored already.
+  wanted.sort(key=lambda item: (not item[0].endswith(".done"), -item[1].created.timestamp(), item[0]))
+  for name, info in wanted:
+    if report.bytes + info.size > INBOX_MAX_TOTAL_BYTES:
+      report.over_cap += 1
+      continue
+    target = tests_dir / name
+    try:
+      objects.download(f"{base}{name}", info.generation, target)
+    except Exception as error:  # pylint: disable=broad-exception-caught
+      # Anyone can write to the inbox, including an object nobody else can read back (one encrypted with the
+      # writer's own key, say). Such an object may cost its run the tests in it, but never the tick.
+      target.unlink(missing_ok=True)
+      report.failed += 1
+      if len(report.errors) < 3:
+        report.errors.append(f"{name}: {type(error).__name__}: {error}")
+      continue
+    if name.endswith(".done"):
+      report.markers += 1
+    else:
+      report.zips += 1
+    report.bytes += target.stat().st_size
+  return report
 
 
 def local_files(store_dir: Path) -> tuple[dict[str, Path], list[str]]:
@@ -435,15 +529,17 @@ class TickResult:
   lines: list[str] = field(default_factory=list)
 
 
-def tick_command(config: Config, store_dir: Path) -> list[str]:
-  """The collector command line for one tick over the local store."""
+def tick_command(config: Config, store_dir: Path, tests_dir: Path | None = None) -> list[str]:
+  """The collector command line for one tick over the local store, reading test zips from `tests_dir` if given."""
   command = [sys.executable, "-B", "-m", "collector.tick", "--out", str(store_dir), "--repo", config.repo]
+  if tests_dir is not None:
+    command += ["--tests-dir", str(tests_dir)]
   return command + list(config.tick_args)
 
 
-def run_tick(config: Config, store_dir: Path, env: Mapping[str, str]) -> TickResult:
+def run_tick(config: Config, store_dir: Path, env: Mapping[str, str], tests_dir: Path | None = None) -> TickResult:
   """Runs `python -m collector.tick` on the local store, echoing its output, with a deadline."""
-  command = tick_command(config, store_dir)
+  command = tick_command(config, store_dir, tests_dir)
   log("INFO", "ci-pulse: tick starting", ci_pulse={"command": command[3:]})
   return run_command(command, config.tick_timeout_seconds, env, cwd=APP_DIR)
 
@@ -585,8 +681,15 @@ def run(config: Config, objects: ObjectStore, env: Mapping[str, str]) -> int:
     facts["downloaded"] = {"files": downloaded.files, "bytes": downloaded.bytes}
     facts["github_token"] = bool(env.get("GITHUB_TOKEN"))
 
+    tests_dir: Path | None = None
+    if config.tests_inbox:
+      stage = "inbox"
+      tests_dir = base / INBOX_DIRNAME
+      tests_dir.mkdir()
+      facts["inbox"] = asdict(download_inbox(objects, config.tests_inbox, tests_dir, datetime.now(timezone.utc)))
+
     stage = "tick"
-    result = run_tick(config, store_dir, env)
+    result = run_tick(config, store_dir, env, tests_dir)
     facts["tick_exit_code"] = result.exit_code
     facts["tick_summary"] = result.summary
     facts["tick_timed_out"] = result.timed_out

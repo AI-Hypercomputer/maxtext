@@ -15,7 +15,7 @@
 
 # Sets up, updates and removes the CI Pulse collector PoC in GCP. Every step can be run again.
 #
-#   cloudrun/deploy.sh infra      bucket, service account, bucket IAM, Artifact Registry repo
+#   cloudrun/deploy.sh infra      bucket (with the inbox lifecycle rule), service account, bucket IAM, AR repo
 #   cloudrun/deploy.sh image      build the image from tools/ci_metrics and push it
 #   cloudrun/deploy.sh job        create or update the Cloud Run job with the image just pushed
 #   cloudrun/deploy.sh schedule   create or update the Cloud Scheduler job (every hour)
@@ -59,9 +59,13 @@ SCHEDULER_SA="${CI_PULSE_SCHEDULER_SA:-}"
 # with, unless CI_PULSE_ALERT_EMAIL says otherwise.
 ALERT_EMAIL="${CI_PULSE_ALERT_EMAIL:-$(gcloud config get-value account 2>/dev/null || true)}"
 LABELS="app=ci-pulse,team=maxtext,purpose=poc"
-# No GitHub token: 60 requests an hour, no artifacts (401), so the tick needs these options.
+# No GitHub token: 60 requests an hour, so the tick needs these options. It reads the test zips from the bucket's
+# inbox (TESTS_INBOX below) rather than from GitHub, which answers 401 to an artifact download without a token.
 # When CI_PULSE_GITHUB_TOKEN_SECRET is set, override CI_PULSE_TICK_ARGS (e.g. "--backfill-days 3").
-TICK_ARGS="${CI_PULSE_TICK_ARGS:---skip-tests --rate-floor 15 --max-wait 30 --merge-checks list --defer-running --backfill-days 3}"
+TICK_ARGS="${CI_PULSE_TICK_ARGS:---rate-floor 15 --max-wait 30 --merge-checks list --defer-running --backfill-days 3}"
+# The bucket folder that the test-results workflow on main copies test zips into (see README.md). Set
+# CI_PULSE_TESTS_INBOX to an empty value to turn it off; the tick then needs --skip-tests in CI_PULSE_TICK_ARGS.
+TESTS_INBOX="${CI_PULSE_TESTS_INBOX-inbox}"
 GITHUB_TOKEN_SECRET="${CI_PULSE_GITHUB_TOKEN_SECRET:-}"
 EMAIL_RECIPIENTS="${CI_PULSE_EMAIL_RECIPIENTS:-}"
 EMAIL_INTEGRATION="${CI_PULSE_EMAIL_INTEGRATION:-}"
@@ -86,20 +90,45 @@ project_number() {
 # One global pip setting of this machine (from any pip.conf), or nothing.
 pip_setting() { python3 -m pip config list 2>/dev/null | sed -n "s/^global\.$1='\(.*\)'\$/\1/p" | head -n 1; }
 
+# Deletes inbox objects 7 days after they were written. The job never deletes them, and the inbox's writers are not
+# trusted, so nothing else would. The rule goes next to the rules the bucket already has, and only once.
+inbox_lifecycle() {
+  local prefix="${TESTS_INBOX:-inbox}/" current merged rules_file
+  current="$(gc storage buckets describe "gs://${BUCKET}" --format="json(lifecycle_config)")"
+  merged="$(INBOX_PREFIX="${prefix}" python3 -c '
+import json, os, sys
+rules = list(((json.loads(sys.stdin.read().strip() or "{}") or {}).get("lifecycle_config") or {}).get("rule") or [])
+rule = {"action": {"type": "Delete"}, "condition": {"age": 7, "matchesPrefix": [os.environ["INBOX_PREFIX"]]}}
+if rule not in rules:
+    print(json.dumps({"rule": rules + [rule]}))
+' <<<"${current}")"
+  if [[ -z "${merged}" ]]; then
+    echo "gs://${BUCKET} already deletes ${prefix} objects after 7 days" >&2
+    return
+  fi
+  rules_file="$(mktemp)"
+  printf '%s\n' "${merged}" >"${rules_file}"
+  gc storage buckets update "gs://${BUCKET}" --lifecycle-file="${rules_file}"
+  rm -f "${rules_file}"
+}
+
 infra() {
   if ! gc storage buckets describe "gs://${BUCKET}" --format="value(name)" >/dev/null 2>&1; then
     gc storage buckets create "gs://${BUCKET}" --location "${REGION}" --uniform-bucket-level-access \
       --public-access-prevention --default-storage-class STANDARD
   fi
   gc storage buckets update "gs://${BUCKET}" --update-labels "${LABELS}"
+  inbox_lifecycle
 
   if ! gc iam service-accounts describe "${SA_EMAIL}" --format="value(email)" >/dev/null 2>&1; then
     gc iam service-accounts create "${SA_NAME}" --display-name "MaxText CI Pulse collector (PoC)" \
       --description "Runs the ${JOB} Cloud Run job. Owner: ${ALERT_EMAIL}. Access: objectAdmin on gs://${BUCKET} only."
     sleep 10
   fi
+  # --condition=None: the bucket also holds a conditional binding (the runner account's create-only access to the
+  # tests inbox), and with --quiet gcloud refuses an unconditional binding next to it unless this is explicit.
   gc storage buckets add-iam-policy-binding "gs://${BUCKET}" --member "serviceAccount:${SA_EMAIL}" \
-    --role roles/storage.objectAdmin --format=none
+    --role roles/storage.objectAdmin --condition=None --format=none
 
   if ! gc artifacts repositories describe "${AR_REPO}" --location "${REGION}" --format="value(name)" >/dev/null 2>&1; then
     gc artifacts repositories create "${AR_REPO}" --repository-format docker --location "${REGION}" \
@@ -134,6 +163,7 @@ job() {
   cat >"${env_file}" <<EOF
 CI_PULSE_BUCKET: "${BUCKET}"
 CI_PULSE_TICK_ARGS: "${TICK_ARGS}"
+CI_PULSE_TESTS_INBOX: "${TESTS_INBOX}"
 CI_PULSE_TICK_TIMEOUT_SECONDS: "600"
 CI_PULSE_LOCK_STALE_SECONDS: "1800"
 CI_PULSE_EMAIL_RECIPIENTS: "${EMAIL_RECIPIENTS}"

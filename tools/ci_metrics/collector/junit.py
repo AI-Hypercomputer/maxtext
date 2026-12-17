@@ -16,10 +16,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
+import re
 import zipfile
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Protocol
 from xml.etree import ElementTree
 
@@ -53,6 +56,11 @@ REASON_ARTIFACT_EXPIRED = "artifact_expired"
 # The tick ran with `--skip-tests`, so the artifacts were never asked for. GitHub answers 401 to an
 # artifact download without a token, so a tick with no token has to run this way.
 REASON_NOT_READ = "not_read_no_token"
+# The tick read the zips from an inbox (`--tests-dir`), and no file there had the content GitHub lists for
+# this artifact, or GitHub listed no digest to check one against.
+REASON_NOT_IN_INBOX = "not_in_inbox"
+# The reasons that say a worker's file was lost on the way, not that the worker wrote none.
+_LOST_IN_TRANSIT = (REASON_ARTIFACT_EXPIRED, REASON_NOT_IN_INBOX)
 
 # Per-test outcome labels.
 STATUS_PASSED = "passed"
@@ -65,7 +73,8 @@ STATUS_ERROR = "error"
 # files are far smaller: the biggest XML file seen so far is about 285 KB.
 #
 # The largest zip we download (compressed). A zip that GitHub lists as bigger is not downloaded at
-# all, and the bytes that really arrive are counted too, because the listed size is only a note.
+# all, and the bytes that really arrive are counted too, because the listed size is only a note. The same
+# limits hold for a zip read from an inbox.
 MAX_ARTIFACT_BYTES = 50 * 1024 * 1024
 # The largest single XML file inside a zip, unpacked.
 MAX_XML_BYTES = 20 * 1024 * 1024
@@ -81,6 +90,11 @@ MAX_RUN_XML_BYTES = 100 * 1024 * 1024
 # hourly budget that the whole repository shares, so a run with thousands of tiny artifacts could
 # use it up.
 MAX_RUN_ARTIFACTS = 200
+
+# An artifact's digest as the artifacts endpoint lists it.
+_DIGEST = re.compile(r"sha256:([0-9a-fA-F]{64})")
+# The marker an inbox writer leaves after all the zips of one run attempt.
+_INBOX_MARKER = re.compile(r"attempt-\d+\.done")
 
 
 class JUnitError(Exception):
@@ -111,6 +125,8 @@ class ArtifactRef:
   run_id: int | None = None
   created_at: str | None = None
   expires_at: str | None = None
+  # The SHA-256 of the zip as lowercase hex, from the listing's `sha256:<hex>`; None when absent or malformed.
+  digest: str | None = None
 
   @classmethod
   def from_api(cls, payload: dict) -> ArtifactRef | None:
@@ -130,6 +146,7 @@ class ArtifactRef:
         run_id=run_id,
         created_at=payload.get("created_at"),
         expires_at=payload.get("expires_at"),
+        digest=_sha256_hex(payload.get("digest")),
     )
 
 
@@ -207,6 +224,14 @@ class RunTests:
     """Returns the reason code of one suite, or None when it has a result."""
     entry = self.suites.get(suite_id)
     return entry.reason if entry else REASON_NO_FILE
+
+
+def _sha256_hex(value: object) -> str | None:
+  """Reads a listed `sha256:<hex>` digest as lowercase hex, or None when it is absent or malformed."""
+  if not isinstance(value, str):
+    return None
+  match = _DIGEST.fullmatch(value.strip())
+  return match.group(1).lower() if match else None
 
 
 def _split_artifact_name(name: str) -> tuple[str, int, int] | None:
@@ -539,13 +564,18 @@ def _limit_text(max_bytes: int, run_bound: bool) -> str:
   return f"{max_bytes:,} bytes"
 
 
+def _refuse_listed_size(ref: ArtifactRef, max_bytes: int, limit: str, not_done: str) -> None:
+  """Refuses a zip that GitHub lists as bigger than `max_bytes`, before any of it is fetched."""
+  if ref.size_in_bytes > max_bytes:
+    raise JUnitError(
+        f"{ref.name}: the zip is {ref.size_in_bytes:,} bytes and the limit is {limit}, so it was not {not_done}"
+    )
+
+
 def _download_artifact(client: GitHubClientLike, ref: ArtifactRef, max_bytes: int, run_bound: bool = False) -> bytes:
   """Downloads the zip of one artifact, and refuses a zip that is bigger than `max_bytes`."""
   limit = _limit_text(max_bytes, run_bound)
-  if ref.size_in_bytes > max_bytes:
-    raise JUnitError(
-        f"{ref.name}: the zip is {ref.size_in_bytes:,} bytes and the limit is {limit}, so it was not downloaded"
-    )
+  _refuse_listed_size(ref, max_bytes, limit, "downloaded")
   try:
     data = client.get_bytes(ref.download_url, max_bytes=max_bytes)
   except JUnitError:
@@ -564,6 +594,102 @@ def read_artifact_suites(client: GitHubClientLike, ref: ArtifactRef) -> dict[str
   """Downloads one artifact and parses every JUnit file in it."""
   data = _download_artifact(client, ref, MAX_ARTIFACT_BYTES)
   return parse_artifact_zip(data, ref.flavor, artifact_name=ref.name)
+
+
+def _sha256_file(path: Path) -> str:
+  """Returns the SHA-256 of a file as lowercase hex, reading it a piece at a time."""
+  digest = hashlib.sha256()
+  with path.open("rb") as handle:
+    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+      digest.update(chunk)
+  return digest.hexdigest()
+
+
+class ArtifactSource(Protocol):
+  """Where `read_run_tests` gets the zip of each artifact from."""
+
+  def fetch(self, run_id: int, ref: ArtifactRef, max_bytes: int, run_bound: bool) -> bytes | None:
+    """Returns the zip of one artifact of the run, or None when this source holds no copy of it.
+
+    Raises `JUnitError` for a zip bigger than `max_bytes`; `run_bound` says that limit is what is left of the
+    run's budget.
+    """
+
+
+class GitHubDownloads:
+  """Downloads every zip from GitHub, which answers 401 to a download without a token."""
+
+  def __init__(self, client: GitHubClientLike) -> None:
+    """Keeps the client the downloads go through."""
+    self.client = client
+
+  def fetch(self, run_id: int, ref: ArtifactRef, max_bytes: int, run_bound: bool) -> bytes:
+    """Downloads one zip. Never None: a zip that cannot be downloaded raises `JUnitError`."""
+    del run_id
+    return _download_artifact(self.client, ref, max_bytes, run_bound)
+
+
+class InboxDirectory:
+  """Reads the zips from copies laid out as `<root>/<run_id>/<file>`, which anyone may have written.
+
+  A file is used only when its SHA-256 equals the digest that GitHub's own artifact listing gives for that
+  artifact of that run. File names are ignored: a file with the wrong content, whatever its name, is just a
+  file that matches nothing. Each file of a run is hashed once, however often the run is read.
+  """
+
+  def __init__(self, root: Path) -> None:
+    """Points at the directory; nothing is read yet."""
+    self.root = Path(root)
+    self.zips_read = 0
+    self.zips_missing = 0
+    # Run id -> digest -> the files with that content; and the digests that some artifact of the run matched.
+    self._files: dict[int, dict[str, list[Path]]] = {}
+    self._matched: dict[int, set[str]] = {}
+
+  def has_marker(self, run_id: int, attempt: int) -> bool:
+    """True when the writer has left `attempt-<n>.done`, which it writes after the zips of that attempt."""
+    return (self.root / str(run_id) / f"attempt-{attempt}.done").is_file()
+
+  @property
+  def files_unmatched(self) -> int:
+    """How many files of the runs read so far hold the content of no artifact of their run."""
+    return sum(
+        len(paths)
+        for run_id, files in self._files.items()
+        for digest, paths in files.items()
+        if digest not in self._matched[run_id]
+    )
+
+  def _by_digest(self, run_id: int) -> dict[str, list[Path]]:
+    """Hashes every file of the run's folder but the markers, the first time the run is asked about."""
+    files = self._files.get(run_id)
+    if files is None:
+      files = {}
+      folder = self.root / str(run_id)
+      if folder.is_dir():
+        for path in sorted(folder.iterdir()):
+          if path.is_symlink() or not path.is_file() or _INBOX_MARKER.fullmatch(path.name):
+            continue
+          files.setdefault(_sha256_file(path), []).append(path)
+      self._files[run_id] = files
+      self._matched[run_id] = set()
+    return files
+
+  def fetch(self, run_id: int, ref: ArtifactRef, max_bytes: int, run_bound: bool) -> bytes | None:
+    """Returns the file whose SHA-256 is the artifact's digest, or None when no file of the run has it."""
+    limit = _limit_text(max_bytes, run_bound)
+    _refuse_listed_size(ref, max_bytes, limit, "read")
+    files = self._by_digest(run_id)
+    paths = files.get(ref.digest) if ref.digest else None
+    if not paths:
+      self.zips_missing += 1
+      return None
+    self._matched[run_id].add(ref.digest)
+    size = paths[0].stat().st_size
+    if size > max_bytes:
+      raise JUnitError(f"{ref.name}: the zip in the inbox is {size:,} bytes and the limit is {limit}")
+    self.zips_read += 1
+    return paths[0].read_bytes()
 
 
 def _suites_asked_about(flavors: Iterable[str] | None) -> list[str]:
@@ -598,28 +724,35 @@ def _finish_entry(entry: SuiteEntry, missing: dict[tuple[str, int], str], publis
     return
 
   entry.result = None
-  if published.get(parent):
+  reasons = set(entry.missing_workers.values())
+  if published.get(parent) and not reasons.intersection(_LOST_IN_TRANSIT):
     # Some worker of this flavor published a readable file that simply held nothing for this
-    # suite, so nothing was lost in transit: the pass did not write a file.
+    # suite, and no worker's file was lost on the way, so the pass did not write a file.
     entry.reason = REASON_NO_FILE
     return
 
-  reasons = set(entry.missing_workers.values())
-  if reasons == {REASON_ARTIFACT_EXPIRED}:
-    entry.reason = REASON_ARTIFACT_EXPIRED
-  elif reasons == {REASON_UPLOAD_EMPTY}:
-    entry.reason = REASON_UPLOAD_EMPTY
-  elif REASON_ARTIFACT_EXPIRED in reasons:
-    # Mixed causes across the workers. Expiry is the one no later run can undo, so it is the
+  if REASON_ARTIFACT_EXPIRED in reasons:
+    # Alone or mixed with other causes. Expiry is the one no later run can undo, so it is the
     # one named here; `missing_workers` still carries the cause of each worker.
     entry.reason = REASON_ARTIFACT_EXPIRED
+  elif REASON_NOT_IN_INBOX in reasons:
+    # What a zip that never reached the inbox held is unknown, so neither "empty" nor "no file" can be said.
+    entry.reason = REASON_NOT_IN_INBOX
+  elif reasons == {REASON_UPLOAD_EMPTY}:
+    entry.reason = REASON_UPLOAD_EMPTY
   else:
     entry.reason = REASON_NO_FILE
 
 
-def read_run_tests(client: GitHubClientLike, run_id: int, flavors: Iterable[str] | None = None) -> RunTests:
-  """Reads every test result of one workflow run."""
+def read_run_tests(
+    client: GitHubClientLike,
+    run_id: int,
+    flavors: Iterable[str] | None = None,
+    source: ArtifactSource | None = None,
+) -> RunTests:
+  """Reads every test result of one workflow run, the zips from `source` (default: downloads from GitHub)."""
   refs = list_test_artifacts(client, run_id)
+  zips = source if source is not None else GitHubDownloads(client)
 
   # One run can have many artifacts, each under the per-artifact limit. The listed sizes are only
   # a note, but a run that lists too much is not worth starting.
@@ -647,7 +780,11 @@ def read_run_tests(client: GitHubClientLike, run_id: int, flavors: Iterable[str]
     if ref.expired:
       missing[(ref.flavor, ref.worker)] = REASON_ARTIFACT_EXPIRED
       continue
-    data = _download_artifact(client, ref, min(MAX_ARTIFACT_BYTES, left), run_bound=left < MAX_ARTIFACT_BYTES)
+    data = zips.fetch(run_id, ref, min(MAX_ARTIFACT_BYTES, left), left < MAX_ARTIFACT_BYTES)
+    if data is None:
+      # Only the inbox holds copies, and so only it can lack one.
+      missing[(ref.flavor, ref.worker)] = REASON_NOT_IN_INBOX
+      continue
     left -= len(data)
     found, xml_bytes = _parse_zip(data, ref.flavor, ref.name, xml_left)
     xml_left -= xml_bytes

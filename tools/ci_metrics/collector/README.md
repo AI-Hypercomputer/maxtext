@@ -88,8 +88,8 @@ else's credential.
 
 ### `junit.py` - artifact listing and JUnit XML parsing
 
-Pure parsers plus three functions that go through the client. `junit.py` does not import
-`github.py`: it declares a two-method Protocol (`paginate`, `get_bytes`) that `GitHubClient`
+Pure parsers plus the functions and classes that go through the client or read an inbox. `junit.py` does not
+import `github.py`: it declares a two-method Protocol (`paginate`, `get_bytes`) that `GitHubClient`
 satisfies, so the parsers import and run with no network module present and tests can pass a
 stub.
 
@@ -98,7 +98,7 @@ stub.
 ARTIFACT_PREFIX  = "test-results-"
 KNOWN_FLAVORS    = (10 flavors; the three tpu7x-* are not in the default ask list)
 NESTED_SUITES    = {"decoupled": "cpu-unit"}
-REASON_NO_FILE / REASON_UPLOAD_EMPTY / REASON_ARTIFACT_EXPIRED
+REASON_NO_FILE / REASON_UPLOAD_EMPTY / REASON_ARTIFACT_EXPIRED / REASON_NOT_READ / REASON_NOT_IN_INBOX
 STATUS_PASSED / STATUS_SKIPPED / STATUS_FAILED / STATUS_ERROR
 MAX_ARTIFACT_BYTES / MAX_XML_BYTES / MAX_ZIP_XML_BYTES   # size limits on one zip, see below
 MAX_RUN_ARTIFACT_BYTES / MAX_RUN_XML_BYTES               # the same for all the zips of one run
@@ -110,7 +110,7 @@ class GitHubClientLike(Protocol)             # paginate(path, key, *, max_items=
 
 # Dataclasses
 ArtifactRef(name, artifact_id, flavor, worker, expired, size_in_bytes, download_url,
-            run_id, created_at, expires_at)
+            run_id, created_at, expires_at, digest)   # digest: the listing's sha256, lowercase hex, or None
             .from_api(payload) -> ArtifactRef | None
 TestRow(name, classname, duration, status, failure_message, worker)
 SuiteResult(collected, skipped, executed, junit_seconds, tests, failed, errored,
@@ -133,7 +133,14 @@ parse_artifact_zip(data, flavor, artifact_name="<artifact>") -> dict[str, SuiteR
 # Through the client
 list_test_artifacts(client, run_id) -> list[ArtifactRef]
 read_artifact_suites(client, ref) -> dict[str, SuiteResult]
-read_run_tests(client, run_id, flavors=None) -> RunTests
+read_run_tests(client, run_id, flavors=None, source=None) -> RunTests
+
+# Where read_run_tests gets each zip: source.fetch(run_id, ref, max_bytes, run_bound) -> bytes | None
+class ArtifactSource(Protocol)
+class GitHubDownloads(client)                # the default: downloads, which need a token
+class InboxDirectory(root)                   # copies in root/<run_id>/, used only when their sha256 is
+                                             # the listed digest; .has_marker(run_id, attempt),
+                                             # .zips_read, .zips_missing, .files_unmatched
 ```
 
 Four rules this module enforces, all of which exist because breaking them puts a false alarm
@@ -141,7 +148,10 @@ on the dashboard:
 
 1. **Missing is None with a reason, never zero.** A zero would draw a "tests vanished" spike
    for a run that simply published nothing. The reason is one of `no_file_published`,
-   `upload_empty` or `artifact_expired`.
+   `upload_empty`, `artifact_expired`, `not_in_inbox` (an inbox held no copy of a worker's zip) or
+   `not_read_no_token` (`--skip-tests`). A suite only says `no_file_published` when no worker of its
+   flavor lost its zip on the way: `decoupled` runs inside `cpu-unit` worker 1, so when that zip is
+   missing, `decoupled` takes the missing zip's reason.
 2. **A partial total says it is partial.** A flavor runs on several parallel workers, and
    their artifacts expire minutes apart. When some workers are readable and others are not,
    the entry keeps the surviving total and lists the rest in `SuiteEntry.missing_workers`
@@ -168,6 +178,14 @@ raises `JUnitError`, and so does a zip that cannot be opened or unpacked (corrup
 unknown compression method, an encrypted file), whatever error `zipfile` raised. A `TypeError`
 or `AttributeError` from the client is a bug in the code, not a bad upload, so it is not turned
 into a `JUnitError`.
+
+An inbox is untrusted too: the account that writes the Cloud Run job's inbox is shared with pull
+request jobs. `InboxDirectory` hashes each file in `<root>/<run_id>/` once (markers aside) and
+hands over a file only when its SHA-256 equals the digest that GitHub's own artifact listing
+gives for that artifact of that run. Names are ignored, so a file with the wrong content under the
+right name is just a file that matches nothing, and an artifact listed with no digest is never
+matched. Every limit above holds for an inbox copy as for a download: the listed size, the real
+size, the run's budget, and the XML.
 
 Two more things the next layer needs to keep straight:
 
@@ -414,9 +432,10 @@ python3 -m collector.tick --out DIR [--repo owner/name] [--since YYYY-MM-DD]
                           [--dry-run] [--max-runs N]
                           [--rate-floor 300] [--skip-tests] [--max-wait SECONDS]
                           [--merge-checks each|list] [--defer-running]
+                          [--tests-dir DIR [--tests-wait-minutes 90]]
 ```
 
-The last five options are for a tick with **no GitHub token**, which is how the Cloud Run job in
+The options from `--rate-floor` on are for a tick with **no GitHub token**, which is how the Cloud Run job in
 `../cloudrun/` runs until a GitHub App exists. With no token GitHub allows 60 requests an hour
 per IP address, answers 401 to every artifact download, and can ask a rate-limited caller to wait
 up to an hour. Their defaults keep the behavior above unchanged.
@@ -428,6 +447,8 @@ up to an hour. Their defaults keep the behavior above unchanged.
 | `--max-wait S` | One request may sleep at most S seconds across its retries. A wait that does not fit (a rate-limit reset, say) is not started: the request fails at once. |
 | `--merge-checks list` | Learn merges from the closed pull requests, newest update first, 100 a page, back to the 14-day watch window (at most 5 pages), instead of one request per waiting pull request. |
 | `--defer-running` | A run the listing shows as queued or in progress goes on the in-flight list straight from the listing, with no request. Without it, the tick reads the run and its pull request again (2-3 requests) only to learn it is still running; on a backed-up CI that used up the whole hour. An attempt in flight for over 24 hours is read as usual, and stored as it stands. |
+| `--tests-dir DIR` | Read the test zips from `DIR/<run id>/` (`InboxDirectory`) instead of downloading them; the artifacts are still listed, without a token. The Cloud Run job passes its copy of the bucket's inbox. A worker whose zip is not there is stored as missing with the reason `not_in_inbox`. Cannot go with `--skip-tests`. |
+| `--tests-wait-minutes M` | With `--tests-dir`: a finished `ci_pipeline.yml` run (younger than a day, not superseded) whose `DIR/<run id>/attempt-<n>.done` is missing for its listed attempt, and which finished (`updated_at`) under M minutes ago (default 90), goes on the in-flight list straight from the listing, with no request, for a later tick to read. |
 
 | Exit | Meaning |
 | --- | --- |
@@ -467,7 +488,11 @@ whose artifacts had already expired - "too old to have any" is never the same as
 **Suites with no file** groups the suites that published nothing by reason, so
 `no_file_published: 26 (tpu-pathways-integration, ...)` reads as a fact about those
 workflows, not as a collection failure. `meta.json` always changes, because it carries
-`generated_at`; nothing else does unless its rows did.
+`generated_at`; nothing else does unless its rows did. With `--tests-dir`, **Test zips from the
+inbox** counts the zips read, the artifacts with no copy (`missing`) and the files of the runs read
+that matched no artifact, and **Runs waiting for tests** counts the runs left for a later tick; the
+last line ends with the same counts (`| inbox: 54 zip(s) read, 0 missing, 0 unmatched`). Missing
+zips do not change the exit code: each one is a suite reason, not lost data.
 
 The workflow that runs this on a schedule is `.github/workflows/ci_metrics_collector.yml` on
 `main`. It does not run the newest commit of this branch: it runs the one commit named by
@@ -476,12 +501,13 @@ The workflow that runs this on a schedule is `.github/workflows/ci_metrics_colle
 ## Running the tests
 
 `store_test.py` checks the store. `junit_limits_test.py` checks that test-result zips and XML
-files which are too big or broken are refused with a `JUnitError`. `github_download_test.py`
-checks the capped download in `get_bytes`. `tick_budget_test.py` checks that a tick stops
+files which are too big or broken are refused with a `JUnitError`. `junit_inbox_test.py` checks
+that only inbox copies whose SHA-256 is a listed digest are read, within the same limits.
+`github_download_test.py` checks the capped download in `get_bytes`. `tick_budget_test.py` checks that a tick stops
 before it spends the last 300 requests of the hourly budget. `tick_no_token_test.py` checks the
-options for a tick with no token. The tests never touch the
+options for a tick with no token, and `tick_inbox_test.py` the inbox options and the wait. The tests never touch the
 network. They need nothing beyond the Python standard library, except
-`github_download_test.py`, `tick_budget_test.py` and `tick_no_token_test.py`, which need
+`github_download_test.py`, `tick_budget_test.py`, `tick_no_token_test.py` and `tick_inbox_test.py`, which need
 `requests` like the client itself (the workflow installs it before the tests run).
 
     # From the repository root, every test file:

@@ -48,6 +48,11 @@ DEFAULT_REPO = "AI-Hypercomputer/maxtext"
 # it. The gap is counted so the report can state it.
 ARTIFACT_LIFETIME_HOURS = 24
 
+# With --tests-dir, how long a finished run whose inbox marker has not appeared yet is left for a later
+# tick. The inbox is filled once an hour, so this is one fill, plus the gap between the fill and the
+# tick, plus some slack for a late fill.
+DEFAULT_TESTS_WAIT_MINUTES = 90
+
 # A re-run does not change a run's id or its creation time, so a watermark alone would never
 # bring it back. Every tick therefore re-lists the last couple of days as well; a run already
 # collected is skipped without a single extra request unless its attempt count has grown.
@@ -161,6 +166,8 @@ class Options:
   merge_checks: str = MERGE_CHECKS_EACH
   defer_running: bool = False
   rebuild_views: bool = False
+  tests_dir: Path | None = None
+  tests_wait_minutes: int = DEFAULT_TESTS_WAIT_MINUTES
 
 
 @dataclass
@@ -189,6 +196,10 @@ class TickReport:
   runs_tests_superseded: int = 0
   runs_tests_failed: int = 0
   runs_tests_skipped: int = 0
+  runs_waiting_for_tests: int = 0
+  inbox_zips_read: int = 0
+  inbox_zips_missing: int = 0
+  inbox_files_unmatched: int = 0
   prs_watched: int = 0
   merges_learned: int = 0
   merge_pages_read: int = 0
@@ -269,6 +280,7 @@ class Tick:
     # The superseded mark each stored run of a waiting pull request was written with, by run id. A
     # merge re-reads the run with `get_run`, which answers no such mark (only a listing does).
     self._stored_superseded: dict[int, bool] = {}
+    self.inbox = junit.InboxDirectory(options.tests_dir) if options.tests_dir is not None else None
 
   # ---------------------------------------------------------------- the window
 
@@ -379,6 +391,9 @@ class Tick:
     if self.options.defer_running and self._defer_while_running(listed, run_id):
       return True
 
+    if self.inbox is not None and self._wait_for_test_zips(listed, run_id):
+      return True
+
     # A run already stored costs no request, so only a run that will be read checks the budget.
     if not self._budget_allows():
       return False
@@ -406,6 +421,25 @@ class Tick:
       self.report.attempts_pending += 1
     self._read_this_tick.add(run_id)
     self.report.runs_deferred += 1
+    return True
+
+  def _wait_for_test_zips(self, listed: dict[str, Any], run_id: int) -> bool:
+    """Leaves a finished run for a later tick while its test zips may still be on the way to the inbox; no request."""
+    # The inbox is filled once an hour, so a run that finished minutes ago usually has nothing there yet, and a
+    # stored run is never read again: read now, its tests would stay `not_in_inbox` for good. The writer leaves
+    # attempt-<n>.done after the zips of that attempt, so once it is there, everything that is coming is there.
+    # Anyone can write a marker, but a forged one can only end the wait early.
+    if listed.get("status") != store_module.COMPLETED_STATUS or not self._may_have_test_zips(listed):
+      return False
+    attempt = int(listed.get("run_attempt") or 1)
+    if self.inbox.has_marker(run_id, attempt):
+      return False
+    finished = runs.parse_timestamp(listed.get("updated_at"))
+    if finished is None or self.now - runs.as_utc(finished) >= timedelta(minutes=self.options.tests_wait_minutes):
+      return False
+    self.state.mark_pending(run_id, attempt, created_at=listed.get("created_at"), status=listed.get("status"))
+    self._read_this_tick.add(run_id)
+    self.report.runs_waiting_for_tests += 1
     return True
 
   def _failed(self, run_id: int, listed: dict[str, Any], error: Exception) -> None:
@@ -721,16 +755,28 @@ class Tick:
 
   # ------------------------------------------------------------------- tests
 
+  def _artifacts_expired(self, listed: dict[str, Any]) -> bool:
+    """True when the run is older than its test artifacts live, so they are not asked about."""
+    created = runs.parse_timestamp(listed.get("created_at"))
+    return created is not None and self.now - runs.as_utc(created) > timedelta(hours=ARTIFACT_LIFETIME_HOURS)
+
+  def _may_have_test_zips(self, listed: dict[str, Any]) -> bool:
+    """True for a run whose test artifacts `_harvest_tests` would read, as far as the listing alone can tell."""
+    return (
+        listed.get("path") == runs.CI_PIPELINE_PATH
+        and not listed.get(runs.SUPERSEDED_FIELD)
+        and not self._artifacts_expired(listed)
+    )
+
   def _harvest_tests(self, listed: dict[str, Any], run_id: int, jobs: Sequence[dict[str, Any]]) -> junit.RunTests | None:
-    """Downloads and parses the run's JUnit artifacts, or says why it did not."""
+    """Reads and parses the run's JUnit artifacts, or says why it did not."""
     if listed.get("path") != runs.CI_PIPELINE_PATH:
       return None
     if listed.get(runs.SUPERSEDED_FIELD):
       self.report.runs_tests_superseded += 1
       return None
 
-    created = runs.parse_timestamp(listed.get("created_at"))
-    if created is not None and self.now - runs.as_utc(created) > timedelta(hours=ARTIFACT_LIFETIME_HOURS):
+    if self._artifacts_expired(listed):
       self.report.runs_tests_expired += 1
       return None
 
@@ -745,11 +791,16 @@ class Tick:
       return junit.unread_run_tests(run_id, flavors)
 
     try:
-      found = junit.read_run_tests(self.client, run_id, flavors=flavors)
+      found = junit.read_run_tests(self.client, run_id, flavors=flavors, source=self.inbox)
     except (junit.JUnitError, github.GitHubError) as error:
       self.report.runs_tests_failed += 1
       self.report.note_problem(f"run {run_id}: the test artifacts could not be read ({error}); its tests are lost.")
       return None
+    finally:
+      if self.inbox is not None:
+        self.report.inbox_zips_read = self.inbox.zips_read
+        self.report.inbox_zips_missing = self.inbox.zips_missing
+        self.report.inbox_files_unmatched = self.inbox.files_unmatched
     self.report.runs_tests_harvested += 1
     return found
 
@@ -983,6 +1034,17 @@ def print_report(report: TickReport, options: Options) -> None:
       f"{format_count(report.runs_tests_failed)} unreadable"
       + (f", {format_count(report.runs_tests_skipped)} not read (--skip-tests)" if options.skip_tests else ""),
   )
+  if options.tests_dir is not None:
+    line(
+        "Test zips from the inbox",
+        f"{format_count(report.inbox_zips_read)} read, {format_count(report.inbox_zips_missing)} missing, "
+        f"{format_count(report.inbox_files_unmatched)} file(s) that matched nothing",
+    )
+    line(
+        "Runs waiting for tests",
+        f"{format_count(report.runs_waiting_for_tests)}, left for a later tick: no inbox marker yet, "
+        f"finished under {options.tests_wait_minutes} min ago",
+    )
   line(
       "Pull requests waiting",
       f"{format_count(report.prs_watched)} still open when their run was read, "
@@ -1043,6 +1105,13 @@ def summary_line(report: TickReport, options: Options) -> str:
   pruned = report.data_files_pruned + report.view_files_pruned
   if pruned:
     parts.append(f"{pruned} old file(s) pruned")
+  if options.tests_dir is not None:
+    parts.append(
+        f"inbox: {report.inbox_zips_read} zip(s) read, {report.inbox_zips_missing} missing, "
+        f"{report.inbox_files_unmatched} unmatched"
+    )
+    if report.runs_waiting_for_tests:
+      parts.append(f"{report.runs_waiting_for_tests} run(s) waiting for tests")
   if report.stopped_because:
     parts.append("stopped early")
   if options.dry_run:
@@ -1082,7 +1151,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
   parser.add_argument(
       "--skip-tests",
       action="store_true",
-      help="Do not read test artifacts; store each suite with no counts. Needed with no token (GitHub answers 401).",
+      help="Do not read test artifacts; store each suite with no counts. Needed with no token (GitHub answers 401) "
+      "unless --tests-dir has the zips.",
   )
   parser.add_argument(
       "--max-wait",
@@ -1105,6 +1175,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
       "--rebuild-views",
       action="store_true",
       help="Rewrite every month in the view window, not only the months this tick touched.",
+  )
+  parser.add_argument(
+      "--tests-dir",
+      default=None,
+      help="Read the test zips from DIR/<run id>/ instead of downloading them. A zip is used only when its "
+      "SHA-256 matches the digest GitHub lists for the artifact. Cannot go with --skip-tests.",
+  )
+  parser.add_argument(
+      "--tests-wait-minutes",
+      type=int,
+      default=None,
+      help="With --tests-dir: leave a finished run for a later tick while DIR/<run id>/attempt-<n>.done is "
+      f"missing and it finished less than this many minutes ago (default {DEFAULT_TESTS_WAIT_MINUTES}).",
   )
   return parser.parse_args(argv)
 
@@ -1130,6 +1213,16 @@ def build_options(args: argparse.Namespace) -> Options:
     raise UsageError(
         f"--max-wait must be between 0 and {github.MAX_TOTAL_RETRY_SLEEP_SECONDS:.0f} seconds, got {args.max_wait}"
     )
+  tests_dir = _tests_dir(args)
+  tests_wait_minutes = DEFAULT_TESTS_WAIT_MINUTES
+  if args.tests_wait_minutes is not None:
+    if tests_dir is None:
+      raise UsageError("--tests-wait-minutes only applies with --tests-dir")
+    if not 0 <= args.tests_wait_minutes <= ARTIFACT_LIFETIME_HOURS * 60:
+      raise UsageError(
+          f"--tests-wait-minutes must be between 0 and {ARTIFACT_LIFETIME_HOURS * 60}, got {args.tests_wait_minutes}"
+      )
+    tests_wait_minutes = args.tests_wait_minutes
   return Options(
       out=Path(args.out).expanduser(),
       repo=args.repo,
@@ -1144,7 +1237,23 @@ def build_options(args: argparse.Namespace) -> Options:
       merge_checks=args.merge_checks,
       defer_running=bool(args.defer_running),
       rebuild_views=bool(args.rebuild_views),
+      tests_dir=tests_dir,
+      tests_wait_minutes=tests_wait_minutes,
   )
+
+
+def _tests_dir(args: argparse.Namespace) -> Path | None:
+  """Checks --tests-dir: an existing directory, and never together with --skip-tests."""
+  if args.tests_dir is None:
+    return None
+  if args.skip_tests:
+    raise UsageError("--tests-dir reads the test zips and --skip-tests reads none; pass one or the other")
+  if not str(args.tests_dir).strip():
+    raise UsageError("--tests-dir needs a directory")
+  tests_dir = Path(args.tests_dir).expanduser()
+  if not tests_dir.is_dir():
+    raise UsageError(f"--tests-dir {args.tests_dir!r} is not a directory")
+  return tests_dir
 
 
 def main(argv: Sequence[str] | None = None) -> int:
