@@ -35,7 +35,6 @@ from maxtext.configs.pyconfig import (
     resolve_config_path,
     resolve_model_config_path,
 )
-from maxtext.configs import types
 from maxtext.configs.types import _normalize_axes, _resolved_fsdp_size, infer_cp_axes, infer_ep_axes
 from maxtext.input_pipeline import data_processing_utils
 from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR, MAXTEXT_PKG_DIR
