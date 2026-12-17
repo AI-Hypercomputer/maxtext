@@ -14,6 +14,7 @@
 
 """Unit and multi-device parity tests for `maxtext.m3.core.moe`."""
 
+import contextlib
 import dataclasses
 import functools
 import math
@@ -21,7 +22,6 @@ import os
 import re
 import sys
 from types import SimpleNamespace
-import contextlib
 from unittest import mock
 
 from absl.testing import absltest
@@ -122,7 +122,7 @@ def _cpu_ragged_all_to_all_ref(
     output_offsets: jax.Array,
     recv_sizes: jax.Array,
     *,
-    axis_name: str,
+    axis_name: str | tuple[str, ...],
 ) -> jax.Array:
   """Pure-JAX collective reference matching `jax.lax.ragged_all_to_all` semantics on CPU."""
   ep_size = send_sizes.shape[0]
@@ -3155,6 +3155,26 @@ class TPUExecutionParityTest(parameterized.TestCase):
     np.testing.assert_allclose(np.asarray(got_dlhs), np.asarray(ref_dlhs), rtol=1e-2, atol=1e-2)
     np.testing.assert_allclose(np.asarray(got_drhs), np.asarray(ref_drhs), rtol=1e-2, atol=1e-2)
 
+  @pytest.mark.tpu_only
+  def test_tpu_multi_axis_ep_ragged_exchange_reversed_axes(self):
+    """Verifies real TPU `ragged_all_to_all` rank-3 `(8, 128)` tiling, `replica_groups`, and fwd/bwd parity."""
+    mesh = create_mesh(ici={"expert": 2, "tensor": 2}, devices=jax.devices()[:4])
+    ax, sp, m_out, d_dim = ("expert", "tensor"), P(("expert", "tensor"), None), 64, 1024
+    counts = jnp.array([[4, 6, 2, 4], [2, 8, 4, 2], [6, 2, 4, 4], [4, 4, 2, 8]], dtype=jnp.int32)
+    tok_s, c_s = NamedSharding(mesh, sp), NamedSharding(mesh, P())
+    x_d = jax.device_put(jax.random.normal(jax.random.key(221), (128, d_dim), jnp.bfloat16), tok_s)
+    cot_d = jax.device_put(jax.random.normal(jax.random.key(222), (256, d_dim), jnp.bfloat16), tok_s)
+    c_d = jax.device_put(counts, c_s)
+
+    with jax.set_mesh(mesh):
+      comp = _compile_ep_exchange_vjp(mesh, ax, sp, m_out, True, x_d, cot_d, c_d)
+      r2a = [l for l in comp.as_text().splitlines() if "=" in l and _RAGGED_ALL_TO_ALL_OP_RE.search(l.split("=", 1)[1])]
+      self.assertTrue(len(r2a) >= 2 and all(",8,128]" in l and "replica_groups={{0,2,1,3}}" in l for l in r2a))
+      got_y, got_dx = comp(x_d, cot_d, c_d)
+      ref_y, ref_dx = _compile_ep_exchange_vjp(mesh, ax, sp, m_out, False, x_d, cot_d, c_d)(x_d, cot_d, c_d)
+    for got, ref in ((got_y, ref_y), (got_dx, ref_dx)):
+      np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
+
 
 class LoadBalanceLossMaskingTest(parameterized.TestCase):
   """Verifies padding masking (`!= 0`) and packed `segment_ids` binarization with negative controls."""
@@ -5041,6 +5061,331 @@ class MoEBF16OptsTest(parameterized.TestCase):
     np.testing.assert_allclose(float(got_loss), float(ref_loss), rtol=1e-4, atol=1e-4)
     for ga, gr in zip(got_grads, ref_grads, strict=True):
       np.testing.assert_allclose(np.asarray(ga), np.asarray(gr), rtol=1e-4, atol=1e-4)
+
+
+def _compile_ep_exchange_vjp(mesh, ax, sp, m_out, is_tpu, x_d, cot_d, c_d):
+  """Compiles a minimal EP ragged exchange VJP shard_map computation."""
+
+  @jax.jit
+  @functools.partial(jax.shard_map, mesh=mesh, in_specs=(sp, sp, P()), out_specs=(sp, sp), check_vma=True)
+  def _fn(xl, cl, cm):
+    ex_op = m3_moe._ep_ragged_exchange  # pylint: disable=protected-access
+    kw = {"is_tpu": is_tpu, "zero_unwritten_fwd": True, "zero_unwritten_bwd": True}
+    y, vjp_fn = jax.vjp(lambda a: ex_op(a, m_out, cm, jax.lax.axis_index(ax), ax, **kw), xl)
+    return y, vjp_fn(cl)[0]
+
+  return _fn.lower(x_d, cot_d, c_d).compile()
+
+
+class MultiAxisEPExecutionTest(parameterized.TestCase):
+  """Multi-axis EP execution, TPU ragged exchange compatibility, explicit restore, and sequence HLO."""
+
+  _HLO_SEQ_AG_RE = re.compile(r"dimensions=\{[^}]*\b1\b")
+  _CACHE: dict[str, tuple] = {}
+
+  @classmethod
+  def tearDownClass(cls):
+    cls._CACHE.clear()
+
+  @staticmethod
+  def _dv(m, spec, *arrs):
+    ns = NamedSharding(m, spec)
+    return [jax.device_put(a, ns) for a in arrs]
+
+  @staticmethod
+  def _strat(fn):
+    class _S(DefaultSharding):
+
+      def map_axis(self, axis, tensor_name, tensor_type):
+        res = fn(axis, tensor_name, tensor_type)
+        return super().map_axis(axis, tensor_name, tensor_type) if res is ... else res
+
+    return _S()
+
+  @classmethod
+  def _get_dense_bundle(cls):
+    if "b" not in cls._CACHE:
+      x, w, idx, p = _make_routing_inputs(batch=4, length=4, embed=8, num_experts=4, top_k=2, seed=301)
+      w0, w1, wo = _make_expert_weights(num_experts=4, embed=8, mlp=6, dtype=jnp.float32, seed=302)
+      w_gu, (up, dn, nw) = jnp.stack([w0, w1], axis=2), _make_ungated_weights(num_experts=4, embed=8, mlp=6, seed=303)
+      cot = jax.random.normal(jax.random.key(304), x.shape, dtype=jnp.float32)
+      (_, ys), gs = cls._bundle_vg(m3_moe.DENSE, x, w, idx, w0, w1, wo, w_gu, up, dn, nw, cot)
+      cls._CACHE["b"] = ((x, w, idx, p, w0, w1, wo, w_gu, up, dn, nw, cot), ys, gs)
+    return cls._CACHE["b"]
+
+  def _m(self, ici, n=4, explicit=False):
+    return create_mesh(ici=ici, devices=self.devices[:n], explicit=explicit)
+
+  def _ok(self, got, ref):
+    self.assertLess(float(jnp.max(jnp.abs(got - ref))), 1e-4)
+
+  def setUp(self):
+    super().setUp()
+    if jax.device_count() < 4:
+      self.skipTest(f"Requires >= 4 JAX devices; found {jax.device_count()}.")
+    self.devices = jax.devices()[:4]
+
+  @staticmethod
+  def _bundle_vg(ex_fn, xi, wi, idx, w0, w1, wo, gu, u, d, nw, ct):
+    def _loss(a, bw, a0, a1, ao, agu, au, ad, anw):
+      yg, yf, yu = ex_fn(a, bw, idx, a0, a1, ao), ex_fn.fused(a, bw, idx, agu, ao), ex_fn.ungated(a, bw, idx, au, ad)
+      yn = ex_fn.ungated(a, bw, idx, au, ad, post_expert_norm_weight=anw, post_expert_norm_eps=1e-6)
+      return jnp.sum((yg + yf + yu + yn) * ct), (yg, yf, yu, yn)
+
+    return jax.jit(jax.value_and_grad(_loss, argnums=tuple(range(9)), has_aux=True))(xi, wi, w0, w1, wo, gu, u, d, nw)
+
+  @parameterized.named_parameters(
+      ("ep1_tp2", {"fsdp": 2, "expert": 1, "tensor": 2}, ("data", "fsdp", "expert"), "expert", "tensor", "context"),
+      ("fsdp_x_ep", {"fsdp": 2, "expert": 2}, ("data", "fsdp", "expert"), ("fsdp", "expert"), None, "context"),
+  )
+  def test_multi_axis_ep_and_ep1_fwd_bwd_parity_with_and_without_norm(self, ici, batch_ax, exp_ax, mlp_ax, len_ax):
+    (x, w, idx, _, w0, w1, wo, gu, u, d, nw, cot), ref_ys, ref_grads = self._get_dense_bundle()
+    ex = m3_moe.MoEExecutor(kind="gmm_v2", batch=batch_ax, experts=exp_ax, mlp=mlp_ax, length=len_ax)
+    with jax.set_mesh(self._m(ici)):
+      (_, got_ys), got_grads = self._bundle_vg(ex, x, w, idx, w0, w1, wo, gu, u, d, nw, cot)
+    for got_a, ref_a in zip((*got_ys, *got_grads), (*ref_ys, *ref_grads)):
+      self._ok(got_a, ref_a)
+
+  def test_multi_axis_ep_variants_fwd_and_negative_controls(self):
+    Ex, ((x, w, idx, _, w0, w1, wo, gu, *_), ref_ys, _) = m3_moe.MoEExecutor, self._get_dense_bundle()
+    fe, ce = ("fsdp", "expert"), ("context", "expert")
+    c0 = ({"fsdp": 2, "expert": 2}, ("data", "fsdp"), fe, None, ce)
+    c1 = ({"fsdp": 2, "expert": 1, "tensor": 2}, ("data", "fsdp", "expert"), fe, "tensor", None)
+    for ici, bax, eax, mx, lax in (c0, c1):
+      ex = Ex(kind="gmm_v2", batch=bax, experts=eax, mlp=mx, length=lax)
+      with jax.set_mesh(self._m(ici)):
+        self._ok(jax.jit(lambda a, bw, g, d, fn=ex: fn.fused(a, bw, idx, g, d))(x, w, gu, wo), ref_ys[1])
+    m_fe, m_et = self._m({"fsdp": 2, "expert": 2}), self._m({"expert": 2, "tensor": 2})
+    with jax.set_mesh(m_fe):
+      ex_fe = Ex("gmm_v2", batch=("data", "fsdp", "expert"), experts=fe)
+      bad_y = jax.jit(lambda a: ex_fe(x, w, idx, a, w1, wo))(jnp.roll(w0, 1, 0))
+    self.assertGreater(float(jnp.max(jnp.abs(bad_y - ref_ys[0]))), 1e-3)
+    b0 = Ex("gmm_v2", batch=("data", "fsdp"), experts=fe, length=ce)
+    b1 = Ex("gmm_v2", batch="data", experts=("expert", "tensor"), mlp="tensor")
+    b2 = Ex("gmm_v2", batch=("data", "fsdp", "expert"), experts=fe, weight_experts="expert")
+    xs_s, xs_f = (x[:2, :3], w[:2, :3], idx[:2, :3]), (x, w, idx)
+    for m, msg, fn, xs in ((m_fe, "disjointly", b0, xs_s), (m_et, "disjoint", b1, xs_f), (m_fe, "all active", b2, xs_f)):
+      with jax.set_mesh(m), self.assertRaisesRegex(ValueError, msg):
+        jax.jit(fn)(*xs, w0, w1, wo)
+
+  def test_multi_axis_ep_extra_ep_seq_fallback_parity(self):
+    x, w, idx, _ = _make_routing_inputs(batch=1, length=6, embed=4, num_experts=4, top_k=2, seed=305)
+    w0, w1, wo = _make_expert_weights(num_experts=4, embed=4, mlp=4, dtype=jnp.float32, seed=306)
+    gu, cot = jnp.stack([w0, w1], axis=2), jax.random.normal(jax.random.key(307), x.shape, dtype=jnp.float32)
+
+    def _run(ex_fn):
+      def _l(xi, wi, g, d):
+        return jnp.sum((y := ex_fn.fused(xi, wi, idx, g, d)) * cot), y
+
+      return jax.jit(jax.value_and_grad(_l, argnums=(0, 1, 2, 3), has_aux=True))(x, w, gu, wo)
+
+    (_, ref_y), ref_g = _run(m3_moe.DENSE)
+    ex = m3_moe.MoEExecutor("gmm_v2", batch=("data", "fsdp", "expert"), experts=("expert", "tensor"), length="context")
+    with jax.set_mesh(self._m({"context": 2, "tensor": 2})):
+      (_, got_y), got_g = _run(ex)
+    self.assertEqual(tuple(got_y.sharding.spec)[:2], (None, "context"))
+    for g_got, g_ref in zip((got_y, *got_g), (ref_y, *ref_g)):
+      self._ok(g_got, g_ref)
+
+  def test_multi_axis_ep_tpu_exchange_nan_empty_3d_tiling(self):
+    counts = jnp.array([[1, 2, 0, 1], [0, 2, 1, 0], [2, 0, 1, 1], [1, 1, 1, 0]], dtype=jnp.int32)
+    c1 = ({"fsdp": 2, "expert": 2}, ("fsdp", "expert"), 1024, jnp.bfloat16)
+    c2 = ({"expert": 2, "tensor": 2}, ("expert", "tensor"), 16, jnp.float32)
+    k0, k1 = jax.random.key(311), jax.random.key(312)
+    for ici, ax, emb, dt in (c1, c2):
+      with self.subTest(ep_axis=ax, embed=emb):
+        m, sp = self._m(ici), P(ax, None)
+        (ex_in,) = self._dv(m, sp, jax.random.normal(k0, (16, emb), dtype=dt))
+        (ex_cot,) = self._dv(m, sp, jax.random.normal(k1, (24, emb), dtype=dt))
+        (c_d,) = self._dv(m, P(), counts)
+        self.assertEqual(m3_moe._can_tile_ra2a_3d(ex_in), emb % 1024 == 0 and jnp.dtype(dt).itemsize >= 2)  # pylint: disable=protected-access
+        p1 = mock.patch.object(jax.lax, "ragged_all_to_all", side_effect=_cpu_ragged_all_to_all_ref)
+        with jax.set_mesh(m), p1, mock.patch.object(jax.lax, "empty", side_effect=_nan_empty) as spy:
+          got_y, got_dx = _compile_ep_exchange_vjp(m, ax, sp, 6, True, ex_in, ex_cot, c_d)(ex_in, ex_cot, c_d)
+          self.assertGreater(spy.call_count, 0)
+        with jax.set_mesh(m):
+          ref_y, ref_dx = _compile_ep_exchange_vjp(m, ax, sp, 6, False, ex_in, ex_cot, c_d)(ex_in, ex_cot, c_d)
+        for got, ref in ((got_y, ref_y), (got_dx, ref_dx)):
+          self.assertTrue(bool(jnp.all(jnp.isfinite(got))))
+          np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
+
+  def test_multi_axis_ep_dispatch_round_nan_empty_overflow_and_capacity(self):
+    Ex, mp, fk = m3_moe.MoEExecutor, mock.patch.object, MockedTPULoweringContractTest
+    x, weights, _, _ = _make_routing_inputs(batch=4, length=3, embed=4, num_experts=8, top_k=2, seed=313)
+    raw = [[[-1, -1], [0, 1], [0, 2]], [[0, 1], [0, 3], [0, 4]], [[0, 2], [0, 5], [0, 6]], [[0, 1], [1, 7], [-1, 2]]]
+    indices = jnp.array(raw, dtype=jnp.int32)
+    wi_0, wi_1, wo = _make_expert_weights(num_experts=8, embed=4, mlp=4, dtype=jnp.float32, seed=314)
+    w_gu, cot = jnp.stack([wi_0, wi_1], axis=2), jax.random.normal(jax.random.key(315), x.shape, dtype=jnp.float32)
+    kw = {"kind": "gmm_v2", "batch": ("data", "fsdp", "expert"), "experts": ("fsdp", "expert")}
+    ex_drop, ex_ov = Ex(**kw, dropless_buffer_factor=0.0), Ex(**kw, dropless_buffer_factor=1.5)
+    ex_cap, ex_r = Ex(**kw, capacity_factor=0.75), Ex("ragged_dot", capacity_factor=0.75)
+    with jax.set_mesh(self._m({"fsdp": 2, "expert": 2})):
+      with contextlib.ExitStack() as stk:
+        stk.enter_context(mp(m3_kernels, "is_tpu_mesh", return_value=True))
+        stk.enter_context(mp(m3_moe, "_can_use_sparsecore_ragged_sort", return_value=False))
+        stk.enter_context(mp(gmm_v2, "gmm_v2", side_effect=fk._fake_gmm_f))  # pylint: disable=protected-access
+        stk.enter_context(mp(tgmm_v2, "tgmm_v2", side_effect=fk._fake_tgmm_f))  # pylint: disable=protected-access
+        stk.enter_context(mp(jax.lax, "ragged_all_to_all", side_effect=_cpu_ragged_all_to_all_ref))
+        empty_spy = stk.enter_context(mp(jax.lax, "empty", side_effect=_nan_empty))
+
+        def _ov_loss(xi, wi, gui, dni):
+          yd, yo = jax.lax.stop_gradient(ex_drop.fused(xi, wi, indices, gui, dni)), ex_ov.fused(xi, wi, indices, gui, dni)
+          return jnp.sum(yo * cot), (yd, yo)
+
+        vg = jax.jit(jax.value_and_grad(_ov_loss, argnums=(0, 1, 2, 3), has_aux=True))
+        (_, (y_drop, y_ov)), grads_tpu = vg(x, weights, w_gu, wo)
+      self.assertGreater(empty_spy.call_count, 0)
+      with mp(jnp, "argsort", wraps=jnp.argsort) as cap_sort_spy:
+        y_cap = jax.jit(lambda xi, g, d: ex_cap.fused(xi, weights, indices, g, d))(x, w_gu, wo)
+      self.assertEqual(cap_sort_spy.call_count, 6)
+    dense_y, ref_cap = jax.jit(lambda *xs: (m3_moe.DENSE.fused(*xs), ex_r.fused(*xs)))(x, weights, indices, w_gu, wo)
+    self.assertTrue(all(bool(jnp.all(jnp.isfinite(a))) for a in (y_drop, y_ov, *grads_tpu)))
+    for got, ref in ((y_drop, dense_y), (y_ov, dense_y), (y_cap, ref_cap)):
+      self._ok(got, ref)
+
+  def test_multi_axis_ep_explicit_restore_natural_and_forced(self):
+    x, w, idx, probs, w0, w1, wo, w_gu, _, _, _, cot = self._get_dense_bundle()[0]
+
+    def _ref(xi, wi, a, b, c):
+      return jnp.sum((y := xi + m3_moe.DENSE(xi, wi, idx, a, b, c)) * cot), y
+
+    (_, ref_y), ref_g = jax.jit(jax.value_and_grad(_ref, argnums=(0, 1, 2, 3, 4), has_aux=True))(x, w, w0, w1, wo)
+    c1 = ({"expert": 2, "tensor": 2}, ("data", "fsdp", "expert"), ("expert", "tensor"), P("expert", None, None), True)
+    c2 = ({"fsdp": 2, "expert": 2}, ("data", "fsdp", "expert"), ("fsdp", "expert"), P(None, None, None), False)
+    for ici, batch_ax, exp_ax, tok_spec, full_chk in (c1, c2):
+      m_exp, w_spec = self._m(ici, explicit=True), P(exp_ax, None, None)
+      ex = m3_moe.MoEExecutor(kind="gmm_v2", batch=batch_ax, experts=exp_ax, length="context")
+      xd, wd, idd, pd, cd = self._dv(m_exp, tok_spec, x, w, idx, probs, cot)
+      w0d, w1d, wod = self._dv(m_exp, w_spec, w0, w1, wo)
+      (wgud,) = self._dv(m_exp, P(exp_ax, None, None, None), w_gu)
+
+      def _forced(xi, wi, pi, fi, a, b, c, fn=ex):
+        return xi + fn(xi, wi, None, a, b, c, forced_routed_experts=fi, router_probs=pi, norm_topk_prob=True)
+
+      def _nat(xi, wi, ii, pi, a, b, c, g, fn=ex, c_d=cd, f_fn=_forced):
+        y = xi + fn(xi, wi, ii, a, b, c)
+        return jnp.sum(y * c_d), (y, xi + fn.fused(xi, wi, ii, g, c), f_fn(xi, jnp.zeros_like(wi), pi, ii, a, b, c))
+
+      with jax.set_mesh(m_exp):
+        if full_chk:
+          vg = jax.jit(jax.value_and_grad(_nat, argnums=(0, 1, 4, 5, 6), has_aux=True))
+          (_, ys_n), gn = vg(xd, wd, idd, pd, w0d, w1d, wod, wgud)
+
+          def _frc_loss(xi, wi, pi, fi, a, b, c, ff=_forced, d_c=cd):
+            y = ff(xi, wi, pi, fi, a, b, c)
+            return jnp.sum(y * d_c), y
+
+          vg_f = jax.jit(jax.value_and_grad(_frc_loss, argnums=(0, 4, 5, 6), has_aux=True))
+          (_, yf), gf = vg_f(xd, jnp.zeros_like(wd), pd, idd, w0d, w1d, wod)
+          chks = (
+              (tok_spec, (yf, gf[0], gn[0], gn[1]), (ref_y, ref_g[0], ref_g[0], ref_g[1])),
+              (w_spec, (*gn[2:], *gf[1:]), (*ref_g[2:], *ref_g[2:])),
+          )
+          for sp, gs, rs in chks:
+            for got, want in zip(gs, rs):
+              self.assertEqual(got.sharding.spec, sp)
+              self._ok(got, want)
+        else:
+          _, ys_n = jax.jit(_nat)(xd, wd, idd, pd, w0d, w1d, wod, wgud)
+      for out in ys_n:
+        self.assertEqual(out.sharding.spec, tok_spec)
+        self._ok(out, ref_y)
+
+  def test_multi_axis_ep_sequence_ag_free_hlo(self):
+    def _ags(t: str) -> list[str]:
+      rs = (l.split("=", 1)[1] for l in t.splitlines() if "=" in l)
+      return [r for r in rs if _ALL_GATHER_OP_RE.search(r) and self._HLO_SEQ_AG_RE.search(r)]
+
+    b, fe, et = ("data", "fsdp", "expert"), ("fsdp", "expert"), ("expert", "tensor")
+    ec, nc, ct = ("expert", "context"), (None, "context"), {"context": 2, "tensor": 2}
+    c0 = ("ep_cp_comp", {"fsdp": 2, "expert": 2}, ("data", "fsdp"), fe, ("context", "expert"), fe, fe, (4, 8, 4), fe, 0)
+    c1 = ("size1_no_ag", {"context": 2, "expert": 2, "tensor": 1}, b, et, "context", ec, "expert", (4, 8, 4), ec, 0)
+    c2 = ("extra_ep_s6", ct, b, et, "context", nc, "tensor", (2, 6, 4), nc, 0)
+    c3 = ("extra_ep_s8", ct, b, et, "context", (None, ("context", "tensor")), "tensor", (2, 8, 4), nc, 1)
+    k0, k1, k2 = jax.random.key(325), jax.random.key(326), jax.random.key(327)
+    for nm, ici, b_ax, e_ax, l_ax, tok_ax, gu_ax, shp, exp_p, exp_ag in (c0, c1, c2, c3):
+      with self.subTest(hlo_case=nm):
+        m, ex = self._m(ici), m3_moe.MoEExecutor(kind="gmm_v2", batch=b_ax, experts=e_ax, length=l_ax)
+        w0i, z0 = jnp.full(shp[:2] + (2,), 0.5), jnp.zeros(shp[:2] + (2,), jnp.int32)
+        xi, wi, ii = self._dv(m, P(*tok_ax, None), jax.random.normal(k0, shp), w0i, z0)
+        (gu,) = self._dv(m, P(gu_ax, None, None, None), jax.random.normal(k1, (4, 4, 2, 4)))
+        (dn,) = self._dv(m, P(gu_ax, None, None), jax.random.normal(k2, (4, 4, 4)))
+
+        def _seq_ags(fn, xs=(xi, wi, ii, gu, dn), **kw):
+          return _ags(jax.jit(fn, **kw).lower(*xs).compile().as_text() or "")
+
+        with jax.set_mesh(m):
+          comp = jax.jit(ex.fused).lower(xi, wi, ii, gu, dn).compile()
+          self.assertLen(_ags(comp.as_text() or ""), exp_ag)
+          self.assertEqual(tuple(comp(xi, wi, ii, gu, dn).sharding.spec)[:2], exp_p)
+          if nm == "ep_cp_comp":
+            self.assertEmpty(_seq_ags(jax.grad(lambda a, bw, bi, g, d, fn=ex: jnp.sum(fn.fused(a, bw, bi, g, d)))))
+            self.assertNotEmpty(_seq_ags(ex.fused, out_shardings=NamedSharding(m, P("fsdp", None, None))))
+
+  def test_multi_axis_ep_filters_size1_axes(self):
+    Ex, ((x, w, idx, _, _, _, wo, gu, *_), ref_ys, _) = m3_moe.MoEExecutor, self._get_dense_bundle()
+    b, fe, et = ("data", "fsdp", "expert"), ("fsdp", "expert"), ("expert", "tensor")
+    p_a2a = mock.patch.object(jax.lax, "all_to_all", wraps=jax.lax.all_to_all)
+    p_wsc = mock.patch.object(jax.lax, "with_sharding_constraint", wraps=jax.lax.with_sharding_constraint)
+    c0 = ("s1_ep", {"fsdp": 2, "expert": 1, "tensor": 2}, fe, "tensor", None, "fsdp")
+    c1 = ("s1_ag", {"context": 2, "expert": 2, "tensor": 1}, et, None, "context", "expert")
+    for nm, ici, eax, mx, lax, exp_ax in (c0, c1):
+      with self.subTest(nm), jax.set_mesh(self._m(ici)), p_a2a as sp, p_wsc as wc:
+        jax.jit(Ex(kind="gmm_v2", batch=b, experts=eax, mlp=mx, length=lax).fused).lower(x, w, idx, gu, wo)
+      self.assertTrue(sp.call_args_list and all(c.args[1] == exp_ax for c in sp.call_args_list))
+      if nm == "s1_ag":
+        self.assertEqual(wc.call_count, 0)
+    with self.subTest("s1_ep_tp_overlap"), jax.set_mesh(self._m({"expert": 2, "tensor": 1}, n=2)):
+      self._ok(jax.jit(Ex(kind="gmm_v2", batch="data", experts=et, mlp="tensor").fused)(x, w, idx, gu, wo), ref_ys[1])
+
+  def test_from_settings_weight_vs_activation_experts_split(self):
+    (x, w, idx, _, w0, w1, wo, *_), ref_ys, _ = self._get_dense_bundle()
+    Ex, ref_y, cfg = m3_moe.MoEExecutor, ref_ys[0], MoEConfig(kernel="gmm_v2")
+    ep_dp = m3_sharding.EPasDP(compound_fsdp_ep=True)
+    ca, cb = ({"fsdp": 2, "expert": 2}, 4, False, "expert"), ({"fsdp": 2, "expert": 1}, 2, True, None)
+    for ici, nd, exp_m, want in (ca, cb):
+      with jax.set_mesh(self._m(ici, n=nd, explicit=exp_m)):
+        ex_c = Ex.from_settings(cfg, sharding=ep_dp)
+        self.assertEqual((ex_c.experts, ex_c.weight_experts), (want, ("fsdp", "expert")))
+        with self.assertRaisesRegex(NotImplementedError, "at most one mesh axis"):
+          jax.jit(ex_c)(x, w, idx, w0, w1, wo)
+    with jax.set_mesh(self._m({"fsdp": 1, "expert": 2}, n=2)):
+      self._ok(jax.jit(Ex.from_settings(cfg, sharding=ep_dp))(x, w, idx, w0, w1, wo), ref_y)
+    et, ts = ("expert", "tensor"), "tensor_sequence"
+    sh = self._strat(lambda ax, _n, _t: et if ax == "experts" else (ts if ax == "expert_mlp" else ...))
+    ex_eq, m_et = Ex.from_settings(cfg, sharding=sh), self._m({"expert": 2, "tensor": 2})
+    self.assertIsNone(ex_eq.weight_experts)
+    with jax.set_mesh(m_et), mock.patch.object(jax.lax, "all_to_all", wraps=jax.lax.all_to_all) as sp:
+      jax.jit(ex_eq)(x, w, idx, w0, w1, wo).block_until_ready()
+    self.assertTrue(any(c.args[1] == et for c in sp.call_args_list))
+    act_only = self._strat(lambda ax, _n, tt: None if (ax == "experts" and tt == m3_moe.TensorType.WEIGHT) else ...)
+    ex_rw = Ex.from_settings(cfg, sharding=act_only)
+    self.assertEqual((ex_rw.experts, ex_rw.weight_experts), ("expert", ()))
+    for exp_m in (False, True):
+      m2, m1 = self._m({"expert": 2}, n=2, explicit=exp_m), self._m({"expert": 1}, n=1, explicit=exp_m)
+      a2 = self._dv(m2, P("expert", None, None), x, w, idx) + self._dv(m2, P(None, None, None), w0, w1, wo)
+      with jax.set_mesh(m2), self.assertRaisesRegex(ValueError, "must include all active"):
+        jax.jit(Ex.from_settings(cfg, sharding=act_only))(*a2)
+      with jax.set_mesh(m1):
+        ex_m1 = Ex.from_settings(cfg, sharding=act_only)
+        self.assertEqual(ex_m1.experts, None if exp_m else "expert")
+        a1 = self._dv(m1, P(None, None, None), x, w, idx, w0, w1, wo) if exp_m else (x, w, idx, w0, w1, wo)
+        self._ok(jax.jit(ex_m1)(*a1), ref_y)
+
+  def test_qwen3_8_experts_direct_weight_only_and_multi_axis(self):
+    fe = ("fsdp", "expert")
+    eq_fsdp = self._strat(lambda ax, _n, _t: fe if ax == "experts" else (None if ax == "expert_embed" else ...))
+    Q38, (x, w, idx, *_) = modeling_qwen3_8_flash_next.Qwen3_8Experts, self._get_dense_bundle()[0]
+    q_kw = {"num_experts": 4, "emb_dim": 8, "moe_mlp_dim": 4, "dtype": jnp.float32, "weight_dtype": jnp.float32}
+    with jax.set_mesh(self._m({"fsdp": 2, "expert": 2})):
+      q_bad = Q38(**q_kw, sharding=m3_sharding.EPasDP(compound_fsdp_ep=True), executor=None, rngs=nnx.Rngs(0))
+      self.assertEqual((q_bad.executor.experts, q_bad.executor.weight_experts), ("expert", fe))
+      with self.assertRaisesRegex(NotImplementedError, "at most one mesh axis"):
+        nnx.jit(lambda m, a, i, wt: m(a, i, wt))(q_bad, x, idx, w)
+      q_ok = Q38(**q_kw, sharding=eq_fsdp, executor=None, rngs=nnx.Rngs(0))
+      self.assertEqual((q_ok.executor.experts, q_ok.executor.weight_experts), (fe, None))
+      got_q, ref_q = nnx.jit(lambda m, a, i, wt: (m(a, i, wt), m.reference_forward(a, i, wt)))(q_ok, x, idx, w)
+    self._ok(got_q, ref_q)
 
 
 if __name__ == "__main__":

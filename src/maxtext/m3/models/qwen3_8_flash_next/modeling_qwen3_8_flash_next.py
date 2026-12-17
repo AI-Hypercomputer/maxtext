@@ -1521,14 +1521,9 @@ class Qwen3_8Experts(nnx.Module):
     if executor is not None:
       self.executor = executor
     elif sharding is not None or use_meta:
-      tok_spec = sharding_obj("moe_tokens", ("batch", "length", "embed"), m3_moe.TensorType.ACTIVATION)
-      wi_spec = sharding_obj("wi_0", ("experts", "expert_embed", "expert_mlp"), m3_moe.TensorType.WEIGHT)
-      self.executor = m3_moe.MoEExecutor(
-          kind="gmm_v2",
-          batch=tok_spec[0],
-          length=tok_spec[1],
-          experts=wi_spec[0],
-          mlp=wi_spec[2],
+      self.executor = m3_moe.MoEExecutor.from_settings(
+          m3_moe.MoEConfig(kernel="gmm_v2"),
+          sharding=sharding_obj,
       )
     else:
       self.executor = m3_moe.RAGGED_DOT
