@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797482491594,
+  "lastUpdate": 1797496793405,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -91962,6 +91962,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1891.2129999999997,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 517,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Heeyeon Yoo",
+            "username": "michelle-yooh",
+            "email": "yooh@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "9ec5e7c6d1c10a20cebbc9bcf4a3d61ccb5df344",
+          "message": "Add HLO collective scheduling overlap report and maxtext-hlo-audit skill.\n\nOffline HBM audits alone do not show whether compiler-scheduled collectives are exposed on the critical path or overlapped behind compute, requiring live hardware XProf runs to catch unhidden collectives.\n\nExtend `maxtext.utils.hlo_audit` with zero-dependency post-LHS collective overlap analysis and add the repository agent skill `.agents/skills/maxtext-hlo-audit/SKILL.md`:\n- Supports synchronous collectives (always exposed), direct `<op>-start`/`-update`/`-done` chains, and unified/SparseCore `async-start` -> `async-update` -> `async-done` collectives (including multi-op/DAG async wrappers with multiplicity propagation and multi-update polling chains), resolving nested `calls`/`called_computations` and execution threads (`sparsecore`, custom threads, `main`) while excluding bookkeeping `custom-call` targets (`AllocateBuffer`, `Pin`, `FanOut`, etc.) from compute overlap.\n- Reports overlapped vs. exposed counts, bytes, overlap ratio, per-op breakdowns, top exposed locations (`file:line`), per-thread breakdowns in `inspect --json`, and exposed/overlapped collective deltas in `diff`, with `module_hint`-aware fallback to per-pass post-LHS dumps (`*after_*latency*hiding*scheduler*.txt`, excluding `-preparation`) and consistent `None` scheduling fields when `is_scheduled=false`.\n- Adds `.agents/skills/maxtext-hlo-audit/SKILL.md` documenting zero-accelerator AOT dump generation, `inspect`/`diff` usage (including `Other HBM`), and overlap interpretation alongside `maxtext-remat-estimator`.\n\nPiperOrigin-RevId: 1046792675",
+          "timestamp": "2026-12-17T06:48:16Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/9ec5e7c6d1c10a20cebbc9bcf4a3d61ccb5df344"
+        },
+        "date": 1797496792421,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 221.87799999999996,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 251.631,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 65,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1592.8490000000002,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 145.3239999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 15,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 280.406,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 184,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1895.0140000000001,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 480,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1437.05,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 407.748,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 184,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1902.562,
             "unit": "sec"
           },
           {
