@@ -953,9 +953,21 @@ def _reschedule_once(
     if check_feasibility and earliest_slot(graph, d_bundle, pos) > d_slot + 1:
       return None, ("start", d, start_slots)
     done_bundles[d], done_slots[d] = d_bundle, d_slot
-  total = len(graph.order)
-  done_bubble_order = sorted(ctx.dones, key=lambda d: (-(total - 1 - done_slots[d]), pos[ctx.start_of_done[d]], d))
   issue = dict(pos)
+  # Transitively cap `done_slots` across shared per-core resources in reverse issue order so
+  # non-transitive multi-core overlap (e.g. sc1 < sc0,1 < sc0) places tighter later-issued dones
+  # before earlier-issued ones instead of pulling an intermediate multi-core done ahead of them.
+  eff_done_slots = dict(done_slots)
+  min_slot_by_res: dict[str, int] = {}
+  for d in sorted(ctx.dones, key=lambda d: issue[ctx.start_of_done[d]], reverse=True):
+    res = queue_resources(graph.queues.get(ctx.start_of_done[d]))
+    slot = min((min_slot_by_res[r] for r in res if r in min_slot_by_res), default=eff_done_slots[d])
+    slot = min(slot, eff_done_slots[d])
+    eff_done_slots[d] = slot
+    for r in res:
+      min_slot_by_res[r] = min(slot, min_slot_by_res.get(r, slot))
+  total = len(graph.order)
+  done_bubble_order = sorted(ctx.dones, key=lambda d: (-(total - 1 - eff_done_slots[d]), -issue[ctx.start_of_done[d]], d))
   placed: list[str] = []
   for d in done_bubble_order:
     pos = {name: i for i, name in enumerate(current)}
