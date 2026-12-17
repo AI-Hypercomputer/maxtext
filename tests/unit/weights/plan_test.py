@@ -32,7 +32,7 @@ def _leaf(shape: tuple[int, ...], dtype: np.dtype = np.dtype(np.float32)) -> Lea
 
 
 class BuildPlanCompositionTest(unittest.TestCase):
-  """Tests core plan composition: direction, tmp-chain validation, coverage, drops, and guards."""
+  """Tests core plan composition: direction, tmp-chain validation, coverage, drops, ties, synthesize, 2D bridge."""
 
   def test_direction_and_reverse_tmp_chain_order(self):
     src = Layout(names=Names.HF, leaves={"hf_a": _leaf((4, 6))})
@@ -62,24 +62,30 @@ class BuildPlanCompositionTest(unittest.TestCase):
         (one, src, dst, {"layers_per_chunk": 2.5}),
         (one, src, dst, {"layers_per_chunk": True}),
         (one, src, dst, {"max_output_bytes_multiplier": float("nan")}),
+        (one, src, dst, {"max_output_bytes_multiplier": float("inf")}),
         (one, src, dst, {"max_output_bytes_multiplier": 0.0}),
         (one, src, dst, {"allow_unused_source": "params-a"}),
         (one, Layout(names=Names.MAXTEXT, leaves=src.leaves, tied_keys=(("params-a", "params-b"),)), dst, {}),
         (one, Layout(names=Names.MAXTEXT, leaves=src.leaves, expert_axis_grouped=False), dst, {}),
+        ([], src, Layout(names=Names.MAXTEXT, expert_axis_grouped=False), {}),
+        (
+            one,
+            Layout(
+                names=Names.MAXTEXT,
+                leaves={"params-s1": _leaf((2,)), "params-s2": _leaf((2,))},
+                rules=(
+                    LayoutRule(("params-a",), ("params-s1",), ()),
+                    LayoutRule(("params-a",), ("params-s2",), ()),
+                ),
+            ),
+            dst,
+            {},
+        ),
     ]
     for rules, s, d, kw in bad_calls:
       with self.assertRaises(PlanError) as ctx:
         w_plan.build_plan(rules, s, d, **kw)
       self.assertEqual(ctx.exception.kind, "invalid_rule")
-
-    for rules, d in (
-        ([*one, Tie(Names.HF, "hf.b", "hf.a")], dst),
-        ([*one, Synthesize(Names.HF, "hf.s", (2,), "float32", 0.0)], dst),
-        (one, Layout(names=Names.HF, tied_keys=(("hf.a", "hf.b"),))),
-        (one, Layout(names=Names.HF, expert_axis_grouped=False)),
-    ):
-      with self.assertRaises(NotImplementedError):
-        w_plan.build_plan(rules, src, d)
 
   def test_same_namespace_ignores_cross_rules_and_passes_through_unconsumed(self):
     src = Layout(names=Names.MAXTEXT, leaves={"params-a": _leaf((2, 3)), "params-b": _leaf((4,))})
@@ -97,6 +103,11 @@ class BuildPlanCompositionTest(unittest.TestCase):
     with self.assertRaises(PlanError) as ctx:
       w_plan.build_plan([], src, bad_dst)
     self.assertEqual(ctx.exception.kind, "unfired_rule")
+
+    colliding_dst = Layout(names=Names.MAXTEXT, rules=(LayoutRule(("params-a",), ("params-b",), ()),))
+    with self.assertRaises(PlanError) as dup_ctx:
+      w_plan.build_plan([], src, colliding_dst)
+    self.assertEqual(dup_ctx.exception.kind, "invalid_rule")
 
   def test_same_name_source_and_target_keeps_source(self):
     inplace_src = Layout(names=Names.MAXTEXT, leaves={"params-a": _leaf((2, 3))})
@@ -116,7 +127,7 @@ class BuildPlanCompositionTest(unittest.TestCase):
     self.assertEqual(set(scan_plan.targets), {"params-layers"})
     self.assertEqual(scan_plan.last_reader, {"params-layers": 0})
 
-  def test_directional_drop_and_dst_dropped_pruning(self):
+  def test_directional_drop_tie_synthesize_and_dst_dropped_pruning(self):
     src = Layout(
         names=Names.MAXTEXT,
         leaves={
@@ -131,6 +142,7 @@ class BuildPlanCompositionTest(unittest.TestCase):
     dst = Layout(
         names=Names.HF,
         dropped_keys=("model.visual.w", "model.s1"),
+        tied_keys=(("model.embed.weight", "lm_head.weight"),),
     )
     rules = [
         WeightRenaming("params-emb", "model.embed.weight"),
@@ -140,12 +152,160 @@ class BuildPlanCompositionTest(unittest.TestCase):
         Drop(Names.MAXTEXT, "params-drop_me", "intentional"),
         Drop(Names.MAXTEXT, "params-opt_absent", "optional absent", optional=True),
         Drop(Names.HF, "hf.ignored_on_mt_src", "other side"),
+        Synthesize(Names.HF, "model.const", (2,), np.dtype(np.float32), 1.0),
     ]
     plan = w_plan.build_plan(rules, src, dst, allow_unused_source=("params-unused",))
-    self.assertEqual(set(plan.targets), {"model.embed.weight", "model.s0"})
+    self.assertEqual(set(plan.targets), {"model.embed.weight", "lm_head.weight", "model.s0", "model.const"})
     # Exclusively-dropped vision source must be pruned and never appear in any group.
     all_sources = {s for g in plan.groups for s in g.sources}
     self.assertEqual(all_sources, {"params-emb", "params-shared"})
+    emb_grp = next(g for g in plan.groups if "model.embed.weight" in g.targets)
+    self.assertEqual(emb_grp.tie_aliases, (("model.embed.weight", "lm_head.weight"),))
+    synth_grp = next(g for g in plan.groups if "model.const" in g.targets)
+    self.assertEqual(synth_grp.sources, ())
+    self.assertEqual(synth_grp.synthesize_fill, 1.0)
+
+  def test_family_tie_diverging_dst_rules_emits_second_read_and_updates_last_reader(self):
+    src = Layout(names=Names.MAXTEXT, leaves={"params-emb": _leaf((8, 4))})
+    dst = Layout(
+        names=Names.HF,
+        rules=(
+            LayoutRule(("model.embed.weight",), ("vllm.embed",), ()),
+            LayoutRule(("lm_head.weight",), ("vllm.lm_head",), ({"transpose": {"axes": [1, 0]}},)),
+        ),
+    )
+    rules = [
+        WeightRenaming("params-emb", "model.embed.weight"),
+        Tie(Names.HF, "lm_head.weight", "model.embed.weight"),
+    ]
+    plan = w_plan.build_plan(rules, src, dst)
+    self.assertEqual(len(plan.groups), 2)
+    self.assertEqual(set(plan.targets), {"vllm.embed", "vllm.lm_head"})
+    self.assertEqual(plan.last_reader["params-emb"], 1)
+
+  def test_second_read_tie_sharing_a_dst_rule_with_another_key_is_rejected(self):
+    src = Layout(names=Names.MAXTEXT, leaves={"params-emb": _leaf((8, 4)), "params-other": _leaf((2, 4))})
+    concat = ({"concat": {"axis": 0, "sizes": [8, 2]}},)
+    dst = Layout(
+        names=Names.HF,
+        rules=(
+            LayoutRule(("model.embed.weight",), ("vllm.embed",), ()),
+            LayoutRule(("lm_head.weight", "model.other"), ("vllm.lm_head",), concat),
+        ),
+    )
+    rules = [
+        WeightRenaming("params-emb", "model.embed.weight"),
+        WeightRenaming("params-other", "model.other"),
+        Tie(Names.HF, "lm_head.weight", "model.embed.weight"),
+    ]
+    with self.assertRaises(PlanError) as ctx:
+      w_plan.build_plan(rules, src, dst)
+    self.assertEqual(ctx.exception.kind, "invalid_rule")
+
+  def test_second_read_tie_with_dropped_or_in_place_dst_rule(self):
+    src = Layout(names=Names.MAXTEXT, leaves={"params-emb": _leaf((8, 4))})
+    rules = [WeightRenaming("params-emb", "model.embed.weight"), Tie(Names.HF, "lm_head.weight", "model.embed.weight")]
+    transpose = ({"transpose": {"axes": [1, 0]}},)
+    # Dropping the tie chain's only output must emit no second-read group, not resurrect `lm_head.weight`.
+    dropped_dst = Layout(
+        names=Names.HF,
+        dropped_keys=("vllm.lm_head",),
+        rules=(
+            LayoutRule(("model.embed.weight",), ("vllm.embed",), ()),
+            LayoutRule(("lm_head.weight",), ("vllm.lm_head",), transpose),
+        ),
+    )
+    plan = w_plan.build_plan(rules, src, dropped_dst)
+    self.assertEqual(set(plan.targets), {"vllm.embed"})
+    self.assertEqual(len(plan.groups), 1)
+
+    in_place_dst = Layout(names=Names.HF, rules=(LayoutRule(("lm_head.weight",), ("lm_head.weight",), transpose),))
+    plan = w_plan.build_plan(rules, src, in_place_dst)
+    self.assertEqual(set(plan.targets), {"model.embed.weight", "lm_head.weight"})
+    self.assertEqual(plan.groups[1].stages[-1], w_plan.PlanStage(("lm_head.weight",), ("lm_head.weight",), transpose))
+
+  def test_chained_tied_keys_alias_through_earlier_ties(self):
+    src = Layout(names=Names.MAXTEXT, leaves={"params-emb": _leaf((8, 4))})
+    chained = Layout(names=Names.HF, tied_keys=(("hf.a", "hf.b"), ("hf.b", "hf.c")))
+    plan = w_plan.build_plan([WeightRenaming("params-emb", "hf.a")], src, chained)
+    self.assertEqual(set(plan.targets), {"hf.a", "hf.b", "hf.c"})
+    self.assertEqual(plan.groups[0].tie_aliases, (("hf.a", "hf.b"), ("hf.b", "hf.c")))
+
+    rules = [WeightRenaming("params-emb", "model.embed.weight"), Tie(Names.HF, "lm_head.weight", "model.embed.weight")]
+    plan = w_plan.build_plan(rules, src, Layout(names=Names.HF, tied_keys=(("lm_head.weight", "extra.head"),)))
+    self.assertEqual(set(plan.targets), {"model.embed.weight", "lm_head.weight", "extra.head"})
+    self.assertEqual(
+        plan.groups[0].tie_aliases, (("model.embed.weight", "lm_head.weight"), ("lm_head.weight", "extra.head"))
+    )
+
+  def test_second_read_tie_through_tmp_hop_is_kept(self):
+    dst = Layout(
+        names=Names.HF,
+        rules=(
+            LayoutRule(("model.embed.weight",), ("vllm.embed",), ()),
+            LayoutRule(("lm_head.weight",), (f"{ops.TMP_KEY_PREFIX}t",), ({"transpose": {"axes": [1, 0]}},)),
+            LayoutRule((f"{ops.TMP_KEY_PREFIX}t",), ("vllm.lm_head",), ()),
+        ),
+    )
+    rules = [WeightRenaming("params-emb", "model.embed.weight"), Tie(Names.HF, "lm_head.weight", "model.embed.weight")]
+    plan = w_plan.build_plan(rules, Layout(names=Names.MAXTEXT, leaves={"params-emb": _leaf((8, 4))}), dst)
+    self.assertEqual(set(plan.targets), {"vllm.embed", "vllm.lm_head"})
+    self.assertEqual(len(plan.groups), 2)
+
+  def test_family_tie_aliases_every_output_of_matching_multi_output_rules(self):
+    split = ({"split": {"axis": 0, "sizes": [6, 2]}},)
+    dst = Layout(
+        names=Names.HF,
+        rules=(
+            LayoutRule(("model.embed.weight",), ("v.e0", "v.e1"), split),
+            LayoutRule(("lm_head.weight",), ("v.l0", "v.l1"), split),
+        ),
+    )
+    rules = [WeightRenaming("params-emb", "model.embed.weight"), Tie(Names.HF, "lm_head.weight", "model.embed.weight")]
+    plan = w_plan.build_plan(rules, Layout(names=Names.MAXTEXT, leaves={"params-emb": _leaf((8, 4))}), dst)
+    self.assertEqual(set(plan.targets), {"v.e0", "v.e1", "v.l0", "v.l1"})
+    self.assertEqual(len(plan.groups), 1)
+    self.assertEqual(plan.groups[0].tie_aliases, (("v.e0", "v.l0"), ("v.e1", "v.l1")))
+
+  def test_expert_axis_grouped_false_synthesizes_2d_bridge(self):
+    src = Layout(
+        names=Names.MAXTEXT,
+        leaves={"params-layers_0-experts-wi_0": _leaf((3, 4, 6))},
+        expert_axis_grouped=True,
+    )
+    dst = Layout(names=Names.HF, expert_axis_grouped=False)
+    rules = [WeightRenaming("params-layers_0-experts-wi_0", "model.layers.0.mlp.experts.gate_proj.weight")]
+    plan = w_plan.build_plan(rules, src, dst)
+    expected = {f"model.layers.0.mlp.experts.{e}.gate_proj.weight" for e in range(3)}
+    self.assertEqual(set(plan.targets), expected)
+    self.assertEqual(plan.groups[0].stages[-1].ops, ({"unstack": {"axis": 0}},))
+
+  def test_2d_bridge_expert_count_follows_src_rule_ops(self):
+    hf_key = "model.layers.0.mlp.experts.gate_proj.weight"
+    rules = [WeightRenaming("params-l0-experts-w", hf_key)]
+    dst = Layout(names=Names.HF, expert_axis_grouped=False)
+    # Canonical (E=3, 4) is stored transposed as (4, 3): the bridge must emit 3 experts, not 4.
+    transposed = Layout(
+        names=Names.MAXTEXT,
+        leaves={"params-stored": _leaf((4, 3))},
+        rules=(LayoutRule(("params-l0-experts-w",), ("params-stored",), ({"transpose": {"axes": [1, 0]}},)),),
+        expert_axis_grouped=True,
+    )
+    plan = w_plan.build_plan(rules, transposed, dst)
+    self.assertEqual(set(plan.targets), {f"model.layers.0.mlp.experts.{e}.gate_proj.weight" for e in range(3)})
+
+    # A stored (5, 4) leaf split into (3, 4) + (2, 4) has no propagated expert dim, so planning fails.
+    concat = ({"concat": {"axis": 0, "sizes": [3, 2]}},)
+    split_src = Layout(
+        names=Names.MAXTEXT,
+        leaves={"params-stored": _leaf((5, 4))},
+        rules=(LayoutRule(("params-l0-experts-w", "params-l1-experts-w"), ("params-stored",), concat),),
+        expert_axis_grouped=True,
+    )
+    split_rules = [*rules, WeightRenaming("params-l1-experts-w", hf_key.replace("layers.0", "layers.1"))]
+    with self.assertRaises(PlanError) as ctx:
+      w_plan.build_plan(split_rules, split_src, dst)
+    self.assertEqual(ctx.exception.kind, "invalid_rule")
 
   def test_tmp_hop_src_drop_and_allow_unused_source(self):
     src = Layout(

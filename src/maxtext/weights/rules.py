@@ -56,6 +56,7 @@ Tower: TypeAlias = Literal["language", "vision", "audio", "mtp"]
 
 _OMITTED_SRC_RULE_OPS = frozenset({"quantize_fp8", "assert_zero_tail"})
 _CORE_OP_NAMES = frozenset(name for name, _ in ops.VALID_OP_SIGNATURES)
+_SHAPE_NEUTRAL_OPS = frozenset({"scale", "cast", "add"})
 
 
 @dataclasses.dataclass(frozen=True)
@@ -638,18 +639,28 @@ def _compose_src_and_family(
   return emitted, list(dict.fromkeys(dropped))
 
 
+def shape_after_ops(shape: tuple[int, ...], edge_ops: Sequence[ops.Op]) -> tuple[int, ...] | None:
+  """Propagates `shape` through `unstack`/`transpose`; None when any other shape-changing op makes it unknown."""
+  dims = list(shape)
+  for op in edge_ops:
+    if "unstack" in op:
+      del dims[int(op["unstack"]["axis"]) % len(dims)]
+    elif "transpose" in op:
+      dims = [dims[a] for a in op["transpose"]["axes"]]
+    elif not _SHAPE_NEUTRAL_OPS.intersection(op):
+      return None
+  return tuple(dims)
+
+
 def _canonical_shapes(src: Layout, src_inv: Sequence[Mapping[str, Any]]) -> dict[str, tuple[int, ...]]:
-  """Computes canonical post-unstack shapes from `src.leaves` and inverted `src.rules`."""
+  """Computes canonical shapes from `src.leaves` and inverted `src.rules`, omitting keys whose shape is unknown."""
   shapes: dict[str, tuple[int, ...]] = {k: v.shape for k, v in (src.leaves or {}).items()}
   for r in src_inv:
     if len(r["source_keys"]) != 1 or r["source_keys"][0] not in shapes:
       continue
-    cur = list(shapes[r["source_keys"][0]])
-    for op in r["ops"]:
-      if "unstack" in op:
-        cur.pop(int(op["unstack"]["axis"]) % len(cur))
-    for tgt in r["target_keys"]:
-      shapes[tgt] = tuple(cur)
+    out_shape = shape_after_ops(shapes[r["source_keys"][0]], r["ops"])
+    if out_shape is not None:
+      shapes.update(dict.fromkeys(r["target_keys"], out_shape))
   return shapes
 
 
