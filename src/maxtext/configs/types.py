@@ -5295,6 +5295,17 @@ class DilocoParams(BaseModel):
           " slices while it waits for them to come back (for at most elastic_timeout_seconds)."
       ),
   )
+  diloco_learner_allowed_slice_counts: list[PositiveInt] = Field(
+      default_factory=list,
+      description=(
+          "With elastic_enabled under diloco_policy='minimum_ready', how many of its slices a learner may train on"
+          " besides all of them. A learner that loses some slices keeps training in place on the largest allowed"
+          " count of its healthy ones (a smaller batch along diloco_learner_slice_axis, its tokens weighted"
+          " accordingly), and grows back at a step boundary once they return; below every allowed count it recovers"
+          " from a peer. Needs synthetic data or grain's ElasticIterator (grain_use_elastic_iterator=True), and every"
+          " count must divide the learner's batch and every dimension sharded over diloco_learner_slice_axis."
+      ),
+  )
 
 
 class Optimizer(BaseModel):
@@ -12032,6 +12043,27 @@ class MaxTextConfig(
           raise ValueError(
               f"diloco_learner_slice_poll_seconds must be finite and > 0, got {self.diloco_learner_slice_poll_seconds}."
           )
+        resizable_data = self.dataset_type == DatasetType.SYNTHETIC or (
+            self.dataset_type == DatasetType.GRAIN
+            and self.grain_use_elastic_iterator
+            and self.expansion_factor_real_data in (-1, 1)
+        )
+        if self.diloco_learner_allowed_slice_counts and not resizable_data:
+          raise ValueError(
+              "diloco_learner_allowed_slice_counts needs synthetic data or grain's ElasticIterator"
+              " (grain_use_elastic_iterator=True, expansion_factor_real_data -1 or 1), whose position carries over to"
+              f" a smaller or larger batch; with dataset_type={self.dataset_type.value}, leave it empty: a learner"
+              " trains on all of its slices."
+          )
+        if len(set(self.diloco_learner_allowed_slice_counts)) != len(self.diloco_learner_allowed_slice_counts):
+          raise ValueError(
+              f"diloco_learner_allowed_slice_counts has repeated counts: {self.diloco_learner_allowed_slice_counts}."
+          )
+    if self.diloco_learner_allowed_slice_counts and not elastic_utils.per_learner_elastic(self):
+      raise ValueError(
+          "diloco_learner_allowed_slice_counts needs per-learner elasticity (elastic_enabled=True under threaded"
+          " DiLoCo's diloco_policy='minimum_ready')."
+      )
     self._validate_diloco_syncer_placement()
 
     # (b/496973624) use_tokamax_gmm is incompatible with enable_diloco: drjax.map_fn wraps

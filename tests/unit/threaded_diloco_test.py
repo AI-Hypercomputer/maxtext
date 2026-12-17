@@ -680,6 +680,7 @@ def _bare_train_loop(**attrs):
   loop._last_completion = {}  # pylint: disable=protected-access
   loop.log_futures = collections.deque()
   loop.schedule, loop.start_last_sent = None, UNINITIALIZED_STEP  # Without coordinated checkpoints.
+  loop._upsize_due = lambda: False  # pylint: disable=protected-access  # Without per-learner elasticity.
   for name, value in attrs.items():
     setattr(loop, name, value)
   return loop

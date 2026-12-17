@@ -41,6 +41,7 @@ import numpy as np
 from pathwaysutils.elastic import elastic as pw_elastic
 
 from maxtext.trainers.diloco.decoupled.mailbox import ClockFn, MailboxAborted
+from maxtext.trainers.diloco.decoupled.syncer_mesh import reshard_tree_explicit
 from maxtext.utils import elastic_utils
 from maxtext.utils import max_logging
 
@@ -88,6 +89,46 @@ def shardings_on_mesh(tree: PyTree, mesh: Mesh) -> PyTree:
     return NamedSharding(mesh, sharding.spec, memory_kind=sharding.memory_kind)
 
   return jax.tree.map(on_mesh, tree)
+
+
+def move_to_resized_mesh(tree: PyTree, mesh: Mesh, *, use_pathways: bool) -> PyTree | None:
+  """`tree` (arrays with NamedShardings on one mesh) with the same specs on `mesh`, a resize of their mesh, if it can.
+
+  Onto a mesh holding every device of the tree's (an upsize), the leaves are resharded. Onto a submesh (a downsize),
+  the devices left out may be lost, so they are never read: each leaf is assembled, without a copy, from the shards its
+  kept devices already hold. That needs every kept device to hold the shard it holds on `mesh` (true of leaves
+  replicated over the shrunk axis, not of leaves sharded over it) and those shards to be live: else None.
+
+  Args:
+    tree: E.g. a learner's train state at a step boundary, or its parameter snapshots on its host devices.
+    mesh: The resized mesh, with the axis names of the tree's.
+    use_pathways: Reshard with Cloud Pathways (see `syncer_mesh.reshard_tree_explicit`).
+
+  Raises:
+    ValueError: If a leaf has no NamedSharding.
+  """
+  leaves, treedef = jax.tree.flatten(tree)
+  targets = jax.tree.leaves(shardings_on_mesh(leaves, mesh))
+  kept = set(mesh.devices.flat)
+  if all(leaf.sharding.device_set <= kept for leaf in leaves):
+    return reshard_tree_explicit(tree, jax.tree.unflatten(treedef, targets), use_pathways=use_pathways)
+  moved = []
+  for leaf, target in zip(leaves, targets):
+    if leaf.is_deleted():  # E.g. donated to a step that failed.
+      return None
+    held = leaf.sharding.addressable_devices_indices_map(leaf.shape)
+    needed = target.addressable_devices_indices_map(leaf.shape)
+    if any(held.get(device) != index for device, index in needed.items()):
+      return None
+    shards = {shard.device: shard.data for shard in leaf.addressable_shards}
+    moved.append(jax.make_array_from_single_device_arrays(leaf.shape, target, [shards[d] for d in needed]))
+  try:
+    jax.block_until_ready(moved)
+  except jax.errors.JaxRuntimeError as e:  # The shards came out of a computation that failed with the lost devices.
+    if not is_recoverable_slice_down_error(e):
+      raise
+    return None
+  return jax.tree.unflatten(treedef, moved)
 
 
 class LearnerElasticManager:
@@ -170,6 +211,10 @@ class LearnerElasticManager:
   @property
   def total_slices(self) -> int:
     return len(self._slice_to_devices)
+
+  @property
+  def allowed_slice_counts(self) -> frozenset[int]:
+    return self._allowed_slice_counts
 
   @property
   def active_slices(self) -> frozenset[int]:

@@ -14,19 +14,40 @@
 
 """Unit tests for the elastic resize of a threaded DiLoCo learner: its wire layout, downsize and upsize."""
 
+import collections
+import concurrent.futures
+import contextlib
+import fractions
+import shutil
+import tempfile
+import threading
 import types
+from unittest import mock
 
 from absl.testing import parameterized
+from grain.experimental import ElasticIterator
+import grain.python as grain
 import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 import numpy as np
+from pathwaysutils.elastic import elastic as pw_elastic
 
+from maxtext.input_pipeline import multihost_dataloading
 from maxtext.trainers.diloco import threaded_diloco
+from maxtext.trainers.diloco.decoupled import coordinated_checkpointing
+from maxtext.trainers.diloco.decoupled import policy as policy_lib
+from maxtext.trainers.diloco.decoupled import syncer_mesh
 from maxtext.trainers.diloco.decoupled.deferred_message import HostSnapshotStore
+from maxtext.trainers.diloco.decoupled import elastic_learner
+from maxtext.trainers.diloco.decoupled.elastic_learner import LearnerElasticManager
 from maxtext.trainers.diloco.decoupled.mailbox import InterThreadChannel
+from maxtext.trainers.diloco.decoupled.minimum_ready_policy import MinimumReadySyncerPolicy
+from maxtext.trainers.diloco.decoupled.peer_recovery import PeerRecoveryCoordinator
 from maxtext.trainers.diloco.utils import fragment_transfer
 from maxtext.trainers.diloco.utils.fragmenter import FragmentedTreeManipulator
+from maxtext.trainers.pre_train import train
+from tests.unit.threaded_diloco_test import _config, _train_argv
 
 _FRAGMENTS = 3
 _CONFIG = types.SimpleNamespace(
@@ -160,3 +181,602 @@ class WireLayoutTest(parameterized.TestCase):
     manipulator = FragmentedTreeManipulator.create(params, _CONFIG)
     with self.assertRaisesRegex(ValueError, "wire layout's fragment entries differ"):
       fragment_transfer.FragmentTransfer(manipulator, params, wire=self.full.wire_layout)
+
+
+class MoveToResizedMeshTest(parameterized.TestCase):
+  """A learner's state moves onto its resized mesh from its kept slices only, or not at all."""
+
+  def setUp(self):
+    super().setUp()
+    _skip_unless_four_devices(self)
+    devices = np.array(jax.devices()[:4])
+    self.full, self.kept = Mesh(devices.reshape(2, 2), ("data", "fsdp")), Mesh(
+        devices[2:].reshape(1, 2), ("data", "fsdp")
+    )
+
+  def _tree(self, spec):
+    return {"w": jax.device_put(jnp.arange(16.0).reshape(4, 4), NamedSharding(self.full, spec))}
+
+  def test_a_downsize_reuses_the_kept_shards_of_replicated_leaves(self):
+    tree = self._tree(P(None, "fsdp"))  # Replicated over "data", the shrunk axis.
+    moved = elastic_learner.move_to_resized_mesh(tree, self.kept, use_pathways=False)
+    self.assertEqual(moved["w"].sharding, NamedSharding(self.kept, P(None, "fsdp")))
+    np.testing.assert_array_equal(np.array(moved["w"]), np.array(tree["w"]))
+    kept_buffers = {s.device: s.data.unsafe_buffer_pointer() for s in tree["w"].addressable_shards}
+    self.assertTrue(all(kept_buffers[s.device] == s.data.unsafe_buffer_pointer() for s in moved["w"].addressable_shards))
+
+  def test_a_downsize_cannot_move_leaves_sharded_over_the_lost_slices_or_lost_with_them(self):
+    self.assertIsNone(elastic_learner.move_to_resized_mesh(self._tree(P("data", None)), self.kept, use_pathways=False))
+    tree = self._tree(P())
+    tree["w"].delete()  # E.g. donated to the train step that failed.
+    self.assertIsNone(elastic_learner.move_to_resized_mesh(tree, self.kept, use_pathways=False))
+    with mock.patch.object(elastic_learner.jax, "block_until_ready", side_effect=_slice_down()):
+      self.assertIsNone(elastic_learner.move_to_resized_mesh(self._tree(P()), self.kept, use_pathways=False))
+    with mock.patch.object(elastic_learner.jax, "block_until_ready", side_effect=jax.errors.JaxRuntimeError("bad")):
+      with self.assertRaisesRegex(jax.errors.JaxRuntimeError, "bad"):
+        elastic_learner.move_to_resized_mesh(self._tree(P()), self.kept, use_pathways=False)
+
+  def test_an_upsize_reshards(self):
+    small = {"w": jax.device_put(jnp.arange(16.0).reshape(4, 4), NamedSharding(self.kept, P("data", "fsdp")))}
+    moved = elastic_learner.move_to_resized_mesh(small, self.full, use_pathways=False)
+    self.assertEqual(moved["w"].sharding, NamedSharding(self.full, P("data", "fsdp")))
+    np.testing.assert_array_equal(np.array(moved["w"]), np.array(small["w"]))
+
+
+# Learners, each on two one-device fake slices, and the transport and slice-wait timeouts: a broken resize fails the
+# test instead of hanging it.
+_NUM_LEARNERS = 2
+_TIMEOUT_SECONDS = 60
+_TOKENS_PER_DEVICE_STEP = 64  # per_device_batch_size=1 times max_target_length=64.
+
+
+def _slice_down():
+  return jax.errors.JaxRuntimeError("DATA_LOSS: a slice of learner 1 went down (injected)")
+
+
+def _host_state(tree):
+  """Host copies of the leaves of `tree`; PRNG keys as their key data."""
+  leaves = jax.tree.leaves(tree)
+  keys = [jax.random.key_data(x) if jnp.issubdtype(x.dtype, jax.dtypes.prng_key) else x for x in leaves]
+  return [np.array(jax.device_get(x)) for x in keys]
+
+
+def _argv(output_dir, slice_axis, *extra):
+  """train.py argv: 2 learners of 2 one-device slices along `slice_axis`, under `minimum_ready` with M = K.
+
+  Every outer step merges both learners with token weights, until they processed the iso-tokens budget; the syncer
+  runs on learner 0's devices.
+  """
+  other = "fsdp" if slice_axis == "data" else "data"
+  return _train_argv(
+      output_dir,
+      f"ici_{slice_axis}_parallelism=2",
+      f"ici_{other}_parallelism=1",
+      "diloco_policy=minimum_ready",
+      "diloco_endpoint_mode=pull",
+      f"diloco_min_ready_learners={_NUM_LEARNERS}",
+      "num_diloco_fragments=3",
+      "diloco_sync_period=3",  # One step between sends.
+      "num_communication_overlapping_steps=1",
+      "diloco_grace_window_max_seconds=0.01",
+      "diloco_weighting_mode=fragment_effective_tokens",
+      "diloco_completion_mode=iso_tokens",
+      f"diloco_target_tokens={_NUM_LEARNERS * 12 * 2 * _TOKENS_PER_DEVICE_STEP}",  # 12 full-size steps each.
+      "steps=12",
+      f"threaded_diloco_transport_timeout_seconds={_TIMEOUT_SECONDS}",
+      "threaded_diloco_replicate_outer_step=false",
+      "elastic_enabled=true",
+      "enable_single_controller=true",  # Elastic training needs Pathways.
+      f"elastic_timeout_seconds={_TIMEOUT_SECONDS}",
+      f"diloco_learner_slice_axis={slice_axis}",
+      "diloco_learner_slice_poll_seconds=0.000001",  # A health check at every step boundary.
+      "diloco_learner_allowed_slice_counts=[1]",
+      *extra,
+  )
+
+
+class _ResizeRun:
+  """Runs train.py, takes slices of learner 1 down right after its send `fail_send`, and records what the run did.
+
+  Every device is a fake slice. A lost slice comes back once the syncer has merged `merges_before_return` of learner
+  1's sends from fewer slices (or, with `return_on_quarantine`, once learner 1 went offline). Learner 1 then waits at
+  its step boundaries for its pending health check, so that it grows within two boundaries: no sleep times it. Events
+  order the rest too: the syncer pulls learner 1's send `fail_send` only once learner 1 has resized or recovered, and
+  learner 1 sends again only once that send is in a decision (unless it went offline), so that it is not superseded.
+
+  Attributes:
+    loops: Learner -> its train loops.
+    meshes: Learner -> (active slices, mesh shape, token fraction, batch) of each of its train loops.
+    transports: Learner -> per train loop, whether the syncer reads it over its current link, and whether its staged
+      sends are on that link's host devices.
+    sends: Learner -> (envelope, train loop, mesh shape, host parameters of learner 1) per send.
+    decisions: The syncer's decisions, in order.
+    outer_steps: (decision, outer, trace, fragments, weights, new outer) per outer step, on the host.
+    quarantines, recoveries, rejoins: Learners, per call.
+    saves: (learner, step, mesh shape, host state) per learner checkpoint saved.
+    calls, batches: Learner -> train step calls and batches loaded.
+    logged: Learner -> train steps logged.
+  """
+
+  def __init__(self, test, *, slice_axis="data", lose_all=False, fail_send=3, merges_before_return=2):
+    self._test = test
+    self.slice_axis = slice_axis
+    self._lose_all = lose_all
+    self.fail_send = fail_send
+    self.merges_before_return = merges_before_return
+    self.return_on_quarantine = False
+    self._cv = threading.Condition()
+    self._down = set()  # Fake slices (device indices) that are down.
+    self._aborted = False  # The run stopped: no gate waits any longer.
+    self._devices = {}  # Learner -> its full mesh's device indices.
+    self.loops, self.meshes, self.sends, self.logged, self.transports = (collections.defaultdict(list) for _ in range(5))
+    self.decisions, self.outer_steps, self.quarantines, self.recoveries, self.rejoins, self.saves = ([] for _ in range(6))
+    self.calls, self.batches = collections.Counter(), collections.Counter()
+    self._sending = threading.local()  # The train loop that sends on this thread, and its host parameters.
+
+  def downsized_sends(self):
+    """Learner 1's sends from fewer slices, by `id` of their envelope."""
+    return {id(envelope): send for envelope, *send in self.sends[1] if send[1][self.slice_axis] == 1}
+
+  def _downsized_merges(self):
+    small = self.downsized_sends()
+    return sum(id(d.participating_envelopes.get(1)) in small for d in self.decisions)
+
+  def _patches(self):
+    """Yields (target, name, replacement) of every patch of the run."""
+    # pylint: disable=protected-access
+    real_jit, real_run = threaded_diloco.train_utils.jit_train_and_eval_step, threaded_diloco._TrainLoop.run
+    real_send, real_receive = threaded_diloco._TrainLoop._send, threaded_diloco._TrainLoop._receive
+    real_write, real_select = threaded_diloco._TrainLoop._write_metrics, MinimumReadySyncerPolicy.select_next_quorum
+    real_tuple_step, real_quarantine = threaded_diloco.OuterSyncer._tuple_step, threaded_diloco.Learner.quarantine
+    real_rejoin, real_recover = threaded_diloco.Learner._rejoin, PeerRecoveryCoordinator.recover
+    real_save, real_envelope = coordinated_checkpointing.LearnerCheckpointer.save, policy_lib.learner_envelope
+    real_pull, real_abort = threaded_diloco.OuterSyncer._pull, InterThreadChannel.abort
+    d = jax.devices()
+
+    def jit_train_and_eval_step(config, graphdef, mesh, *args, **kwargs):
+      p_train, p_eval = real_jit(config, graphdef, mesh, *args, **kwargs)
+      idx = config.data_replica_index
+      self._devices.setdefault(idx, [d.index(x) for x in mesh.devices.flat])
+
+      def train_step(state, batch):
+        self.calls[idx] += 1
+        return p_train(state, batch)
+
+      return train_step, p_eval
+
+    def run_loop(loop):
+      learner = loop.learner
+      idx = learner.learner_idx
+      with self._cv:
+        self.loops[idx].append(loop)
+        self._cv.notify_all()
+      elastic = learner.elastic
+      shape = dict(learner.mesh.shape)
+      self.meshes[idx].append(
+          (
+              len(elastic.active_slices),
+              shape[self.slice_axis],
+              elastic.token_fraction,
+              learner.config.global_batch_size_to_train_on,
+          )
+      )
+      self.transports[idx].append(
+          (learner.syncer.links[idx] is learner.link, loop.snapshots._host_mesh == learner.link.cpu_mesh)
+      )
+      real_load = loop.data_loader.load_next_batch
+      if not getattr(real_load, "counted", False):  # A loader a resize did not replace is counted once.
+
+        def load_next_batch(*args, **kwargs):
+          self.batches[idx] += 1
+          return real_load(*args, **kwargs)
+
+        load_next_batch.counted = True
+        loop.data_loader.load_next_batch = load_next_batch
+      return real_run(loop)
+
+    def send(loop):
+      idx = loop.learner.learner_idx
+      self._sending.loop = loop
+      self._sending.params = _host_state(loop._params()) if idx == 1 else None
+      if idx == 1 and len(self.sends[1]) == self.fail_send:  # Its first send since the failure.
+        with self._cv:
+          failed = self.sends[1][self.fail_send - 1][0]
+          self._cv.wait_for(
+              lambda: self._aborted
+              or self.quarantines
+              or any(d.participating_envelopes.get(1) is failed for d in self.decisions),
+              _TIMEOUT_SECONDS,
+          )
+      real_send(loop)
+      if idx == 1 and len(self.sends[1]) == self.fail_send:  # The send is posted, its snapshot staged and unpulled.
+        with self._cv:
+          self._down.update(self._devices[1] if self._lose_all else self._devices[1][1:])
+        raise _slice_down()
+
+    def learner_envelope(learner_id, timestamp, payload=None):
+      envelope = real_envelope(learner_id, timestamp, payload)
+      loop = self._sending.loop
+      self.sends[learner_id].append((envelope, loop, dict(loop.learner.mesh.shape), self._sending.params))
+      return envelope
+
+    def receive(loop, prefetch_future):
+      result = real_receive(loop, prefetch_future)
+      learner = loop.learner
+      with self._cv:
+        back = not self._down
+      if learner.learner_idx == 1 and back and learner.may_upsize() and loop._probe is not None:
+        concurrent.futures.wait([loop._probe], timeout=_TIMEOUT_SECONDS)  # Its next boundary sees the result.
+      return result
+
+    def write_metrics(loop, metrics, step, is_training, run_step=None):
+      if is_training:
+        self.logged[loop.learner.learner_idx].append(step)
+      return real_write(loop, metrics, step, is_training, run_step)
+
+    def select(policy, syncer_ts, timeout=None):
+      decision = real_select(policy, syncer_ts, timeout=timeout)
+      if decision is not None:
+        with self._cv:
+          self.decisions.append(decision)
+          if not self.return_on_quarantine and self._downsized_merges() >= self.merges_before_return:
+            self._down.clear()
+          self._cv.notify_all()
+      return decision
+
+    def pull(syncer, decision, offline_counts):
+      envelope = decision.participating_envelopes.get(1)
+      with self._cv:
+        held = len(self.sends[1]) >= self.fail_send and envelope is self.sends[1][self.fail_send - 1][0]
+        if held:  # Staged before the failure, it is read from where the learner moved it, if it did.
+          self._cv.wait_for(lambda: self._aborted or len(self.loops[1]) > 1, timeout=_TIMEOUT_SECONDS)
+      return real_pull(syncer, decision, offline_counts)
+
+    def tuple_step(syncer, decision, outer, trace, fragments):
+      before = [_host(outer), _host(trace), {i: _host(f) for i, f in fragments.items()}]
+      new_outer, new_trace = real_tuple_step(syncer, decision, outer, trace, fragments)
+      self.outer_steps.append((decision, *before, np.array(decision.weights), _host(new_outer)))
+      return new_outer, new_trace
+
+    def quarantine(learner, cause):
+      real_quarantine(learner, cause)
+      with self._cv:
+        self.quarantines.append((learner.learner_idx, cause))
+        if self.return_on_quarantine:
+          self._down.clear()
+        self._cv.notify_all()
+
+    def rejoin(learner):
+      real_rejoin(learner)
+      self.rejoins.append(learner.learner_idx)
+
+    def recover(coordinator, policy, *args, **kwargs):
+      result = real_recover(coordinator, policy, *args, **kwargs)
+      self.recoveries.append((policy.learner_id, result.snapshot.donor_id))
+      return result
+
+    def save(checkpointer, step, state, data_iterator, meta):
+      learner = int(str(checkpointer.directory).rsplit("_", 1)[1])
+      mesh = jax.tree.leaves(state)[0].sharding.mesh
+      self.saves.append((learner, step, dict(mesh.shape), _host_state(state) if learner == 1 else None))
+      return real_save(checkpointer, step, state, data_iterator, meta)
+
+    def abort(channel, cause):
+      first = real_abort(channel, cause)
+      with self._cv:
+        self._aborted = True
+        self._cv.notify_all()
+      return first
+
+    def get_active_slice_indices(slice_to_devices, checker=None):
+      del checker
+      with self._cv:
+        return frozenset(s for s in slice_to_devices if s not in self._down)
+
+    def reshard(sources, destinations, donate, cache_resharding_plans):
+      del donate, cache_resharding_plans
+      return jax.device_put(sources, destinations)
+
+    yield from (
+        (threaded_diloco.train_utils, "jit_train_and_eval_step", jit_train_and_eval_step),
+        (threaded_diloco._TrainLoop, "run", run_loop),
+        (threaded_diloco._TrainLoop, "_send", send),
+        (policy_lib, "learner_envelope", learner_envelope),
+        (threaded_diloco._TrainLoop, "_receive", receive),
+        (threaded_diloco._TrainLoop, "_write_metrics", write_metrics),
+        (MinimumReadySyncerPolicy, "select_next_quorum", select),
+        (threaded_diloco.OuterSyncer, "_pull", pull),
+        (threaded_diloco.OuterSyncer, "_tuple_step", tuple_step),
+        (threaded_diloco.Learner, "quarantine", quarantine),
+        (threaded_diloco.Learner, "_rejoin", rejoin),
+        (PeerRecoveryCoordinator, "recover", recover),
+        (coordinated_checkpointing.LearnerCheckpointer, "save", save),
+        (InterThreadChannel, "abort", abort),
+        (pw_elastic, "get_slice_to_devices", lambda devices: {d.index(x): [x] for x in devices}),
+        (pw_elastic, "get_active_slice_indices", get_active_slice_indices),
+        (syncer_mesh.pw_reshard, "reshard", reshard),
+        # On CPU every mesh's "colocated CPUs" would be CPU:0's: each learner stages on its own devices instead.
+        (threaded_diloco.colocated_python, "colocated_cpu_devices", lambda mesh: mesh),
+    )
+
+  def run(self, *extra):
+    """Trains with the test argv plus `extra`; returns self."""
+    with contextlib.ExitStack() as stack:
+      for target, name, replacement in self._patches():
+        stack.enter_context(mock.patch.object(target, name, replacement))
+      train.main(_argv(self._test.output_dir, self.slice_axis, *extra))
+    return self
+
+
+class ResizeEndToEndTest(parameterized.TestCase):
+  """Runs train.py with two learners of two slices each, and takes one of learner 1's slices down."""
+
+  def setUp(self):
+    super().setUp()
+    _skip_unless_four_devices(self)
+    self.output_dir = tempfile.mkdtemp()
+    self.addCleanup(shutil.rmtree, self.output_dir, ignore_errors=True)
+
+  def _assert_outer_steps_match_a_host_reference(self, run):
+    """Each outer step is the weighted Nesterov step, on the host, of the fragments it merged."""
+    config = _config()
+    lr, momentum = np.float32(config.diloco_outer_lr), np.float32(config.diloco_outer_momentum)
+    self.assertNotEmpty(run.outer_steps)
+    for decision, outer, trace, fragments, weights, new_outer in run.outer_steps:
+      total = weights[weights > 0].sum()
+      for key, value in outer.items():
+        pseudo = sum(np.float32(weights[i]) * (value - f[key]) for i, f in fragments.items() if weights[i] > 0) / total
+        new_trace = momentum * trace[key] + pseudo
+        expected = value - lr * (pseudo + momentum * new_trace)
+        np.testing.assert_allclose(new_outer[key], expected, rtol=2e-5, atol=1e-6, err_msg=f"{decision.syncer_step}")
+
+  def _assert_merged_fragments_are_the_sent_params_in_full_size_order(self, run):
+    """Learner 1's merged fragments are its parameters at their sends, in the 1-D order of a full-size learner.
+
+    Returns:
+      The `id`s of its merged envelopes.
+    """
+    full_loop = run.loops[0][-1]  # Learner 0 trained on its full mesh throughout.
+    # pylint: disable=protected-access
+    shardings = jax.tree.map(lambda x: x.sharding, full_loop._params())
+    sent = {id(envelope): params for envelope, _, _, params in run.sends[1]}
+    merged = set()
+    for decision, _, _, fragments, _, _ in run.outer_steps:
+      if 1 not in fragments:
+        continue
+      params = jax.tree.unflatten(jax.tree.structure(shardings), sent[id(decision.participating_envelopes[1])])
+      with jax.set_mesh(full_loop.transfer.mesh):
+        expected = _host(full_loop.transfer.extract(jax.device_put(params, shardings), decision.fragment_id))
+      self.assertEqual({k: v.tobytes() for k, v in fragments[1].items()}, {k: v.tobytes() for k, v in expected.items()})
+      merged.add(id(decision.participating_envelopes[1]))
+    self.assertGreaterEqual(len(merged & set(run.downsized_sends())), run.merges_before_return)
+    return merged
+
+  def _assert_tokens_follow_the_mesh(self, run, *, recovered):
+    """Learner 1's steps count their tokens at its share of its slices: in its envelopes, weights and budget.
+
+    It sends after every step, so its token total grows by one step's tokens per send (from where its train loop
+    started). A merged envelope's fragment tokens and weight count the steps since it last overwrote the fragment.
+    """
+    full = 2 * _TOKENS_PER_DEVICE_STEP
+    per_step, index, previous_loop, total = [], {}, None, 0.0
+    for envelope, loop, shape, _ in run.sends[1]:
+      base = total if loop is previous_loop else loop.start_ts.total_tokens[1]
+      total, previous_loop = envelope.timestamp.total_tokens[1], loop
+      per_step.append(total - base)
+      index[id(envelope)] = len(per_step) - 1
+      self.assertEqual(per_step[-1], full * shape[run.slice_axis] // 2, f"send {len(per_step) - 1}")
+    self.assertIn(full // 2, per_step)
+    merged = [d for d in run.decisions if 1 in d.participating_envelopes]
+    for decision in merged:
+      envelope, f = decision.participating_envelopes[1], decision.fragment_id
+      j, ts = index[id(envelope)], envelope.timestamp
+      self.assertEqual(ts.fragment_tokens[f], sum(per_step[j - ts.fragment_steps[f] + 1 : j + 1]))
+      self.assertEqual(decision.weights[1], ts.fragment_tokens[f])
+    last = run.decisions[-1].syncer_ts
+    self.assertEqual(last.total_tokens[1], merged[-1].participating_envelopes[1].timestamp.total_tokens[1])
+    if not recovered:  # The budget counted every step it trained, each at its size.
+      self.assertEqual(last.total_tokens[1], sum(per_step[: index[id(merged[-1].participating_envelopes[1])] + 1]))
+    self.assertGreaterEqual(sum(last.total_tokens), _NUM_LEARNERS * 12 * full)
+
+  def test_a_learner_that_loses_a_slice_trains_on_in_place_and_grows_back(self):
+    run = _ResizeRun(self).run()
+
+    # Learner 1 shrank to its healthy slice and grew back, in place: no quarantine, no peer recovery.
+    self.assertEqual((run.quarantines, run.recoveries, run.rejoins), ([], [], []))
+    self.assertEqual(run.meshes[1], [(2, 2, 1.0, 2), (1, 1, 0.5, 1), (2, 2, 1.0, 2)])
+    self.assertEqual(run.meshes[0], [(2, 2, 1.0, 2)])
+    # Its resized loops go on from its state and timestamp at the boundary: steps count on without a gap, and every
+    # step trained once, on its own batch.
+    first, small, grown = run.loops[1]
+    last_sent = {id(loop): envelope.order_key for envelope, loop, _, _ in run.sends[1]}
+    self.assertEqual((small.start_step, small.start_ts, small.start_last_sent), (3, first.ts, last_sent[id(first)]))
+    self.assertEqual(
+        (grown.start_step, grown.start_ts, grown.start_seen, grown.start_last_sent),
+        (small.steps_run, small.ts, small.seen, last_sent[id(small)]),
+    )
+    self.assertEqual(run.logged[1], list(range(len(run.logged[1]))))
+    self.assertEqual(run.batches, run.calls)
+    self.assertIs(small.snapshots, first.snapshots)  # Its staged sends moved with it, and the syncer follows it.
+    self.assertEqual(run.transports[1], [(True, True)] * 3)
+    self.assertTrue(all(1 in d.participating_envelopes for d in run.decisions))  # M = K: it never went offline.
+    self._assert_tokens_follow_the_mesh(run, recovered=False)
+    self._assert_outer_steps_match_a_host_reference(run)
+    merged = self._assert_merged_fragments_are_the_sent_params_in_full_size_order(run)
+    self.assertIn(id(run.sends[1][run.fail_send - 1][0]), merged)  # Staged before the downsize, pulled after it.
+
+  def test_a_state_sharded_over_the_lost_slice_recovers_from_a_peer_onto_fewer_slices(self):
+    """Its parameters split over the slice axis lose a shard with the slice: it copies a peer's state, at half size."""
+    run = _ResizeRun(self, slice_axis="fsdp").run()
+    self.assertEqual([(i, type(e)) for i, e in run.quarantines], [(1, jax.errors.JaxRuntimeError)])
+    self.assertEqual((run.recoveries, run.rejoins), ([(1, 0)], [1]))
+    self.assertEqual(run.meshes[1], [(2, 2, 1.0, 2), (1, 1, 0.5, 1), (2, 2, 1.0, 2)])
+    # Its fragments, flattened on one fsdp shard, are reordered into the two-shard order of its peer.
+    self.assertNotEmpty(run.loops[1][1].transfer._wire_orders[1])  # pylint: disable=protected-access
+    self._assert_tokens_follow_the_mesh(run, recovered=True)
+    self._assert_outer_steps_match_a_host_reference(run)
+    merged = self._assert_merged_fragments_are_the_sent_params_in_full_size_order(run)
+    self.assertNotIn(id(run.sends[1][run.fail_send - 1][0]), merged)  # Dropped as it went offline.
+
+  def test_a_loss_below_every_allowed_count_still_recovers_from_a_peer(self):
+    run = _ResizeRun(self, lose_all=True)
+    run.return_on_quarantine = True
+    run.run()
+    self.assertEqual([(i, type(e)) for i, e in run.quarantines], [(1, jax.errors.JaxRuntimeError)])
+    self.assertEqual((run.recoveries, run.rejoins), ([(1, 0)], [1]))
+    self.assertEqual(run.meshes[1], [(2, 2, 1.0, 2), (2, 2, 1.0, 2)])  # Its slices were back: it kept its mesh.
+
+  def test_a_downsized_learners_checkpoint_restores_onto_its_full_mesh(self):
+    run = _ResizeRun(self).run("enable_checkpointing=true", "checkpoint_period=1")
+    self.assertEqual(run.quarantines, [])
+    small = [(step, state) for learner, step, shape, state in run.saves if learner == 1 and shape["data"] == 1]
+    self.assertNotEmpty(small)
+    step, saved = small[0]
+    grown = run.loops[1][-1]
+    abstract = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=x.sharding), grown.state)
+    checkpointer = coordinated_checkpointing.LearnerCheckpointer(
+        f"{self.output_dir}/threaded_diloco_unit/checkpoints", 1, grown.learner.config
+    )
+    try:
+      restored, meta = checkpointer.restore(step, abstract, None)
+    finally:
+      checkpointer.close()
+    self.assertEqual({leaf.sharding.mesh for leaf in jax.tree.leaves(restored)}, {grown.learner.mesh})
+    self.assertEqual(len(_host_state(restored)), len(saved))
+    for x, y in zip(_host_state(restored), saved):
+      self.assertEqual(x.tobytes(), y.tobytes())
+    self.assertLessEqual(meta.timestamp.vector_ts.syncer_step, step)
+
+
+class _ElasticSource:
+  """Stands in for a learner's Grain data: an `ElasticIterator` over example ids, read by MaxText's host iterator."""
+
+  def __init__(self, learner_idx):
+    self.learner_idx = learner_idx
+    self.iterators = []
+
+  def create_train_data(self, config, mesh, recorder, checkpoint_manager):
+    """Stands in for `train_utils.create_train_data`: a new iterator, at the start of the data, of `config`'s batch."""
+    del recorder, checkpoint_manager
+    dataset = grain.MapDataset.range(10_000).map(lambda i: {"inputs": np.full((2,), i, np.int32)})
+    elastic = ElasticIterator(
+        dataset,
+        global_batch_size=_NUM_LEARNERS * config.global_batch_size_to_load,  # Every learner's (data replica's) batch.
+        shard_options=grain.ShardOptions(self.learner_idx, _NUM_LEARNERS),
+    )
+    iterator = multihost_dataloading.MultiHostDataLoadIterator(elastic, mesh)
+    self.iterators.append(iterator)
+    return iterator, None, None, None
+
+
+class ResizeDataTest(parameterized.TestCase):
+  """A resized learner's data shrinks and grows with its batch, from its position, repeating nothing."""
+
+  def test_an_elastic_iterator_reads_on_at_the_new_batch(self):
+    _skip_unless_four_devices(self)
+    source = _ElasticSource(learner_idx=1)
+    self.enter_context(mock.patch.object(threaded_diloco.train_utils, "create_train_data", source.create_train_data))
+    devices = np.array(jax.devices()[2:4])
+    full, small = Mesh(devices, ("data",)), Mesh(devices[:1], ("data",))
+
+    def config(batch):
+      return types.SimpleNamespace(dataset_type="grain", global_batch_size_to_load=batch)
+
+    iterator, _, _, _ = source.create_train_data(config(2), full, None, None)
+    read = []
+    for mesh, batch, steps in ((full, 2, 2), (small, 1, 3), (full, 2, 2)):
+      if read:
+        iterator, _, _ = threaded_diloco.resize_train_data(config(batch), mesh, iterator)
+      for _ in range(steps):
+        rows = next(iterator)["inputs"]
+        self.assertEqual((rows.shape[0], rows.sharding.mesh), (batch, mesh))
+        read.extend(np.asarray(rows)[:, 0].tolist())
+    # The learner's own data shard (every K-th example), in order, each example once, as without resizes.
+    self.assertEqual(read, list(range(1, 1 + _NUM_LEARNERS * 11, _NUM_LEARNERS)))
+
+
+_GRAIN_ELASTIC = {
+    "dataset_type": "grain",
+    "grain_train_files": "/unused/*.array_record",
+    "grain_file_type": "arrayrecord",
+    "grain_use_elastic_iterator": True,
+    "packing": False,
+}
+
+
+class ResizeConfigTest(parameterized.TestCase):
+  """Which slice counts a learner may train on."""
+
+  _PER_LEARNER = {
+      "elastic_enabled": True,
+      "enable_single_controller": True,
+      "diloco_policy": "minimum_ready",
+      "diloco_endpoint_mode": "pull",
+  }
+
+  @parameterized.named_parameters(
+      ("tfds", {"dataset_type": "tfds"}, "needs synthetic data or grain's ElasticIterator"),
+      (
+          "grain_without_elastic_iterator",
+          {"dataset_type": "grain", "grain_train_files": "/unused/*.array_record"},
+          "needs synthetic data or grain's ElasticIterator",
+      ),
+      (
+          "grain_partial_loading",
+          {**_GRAIN_ELASTIC, "expansion_factor_real_data": 0.5},
+          "needs synthetic data or grain's ElasticIterator",
+      ),
+      ("repeated", {"diloco_learner_allowed_slice_counts": [1, 1]}, "repeated counts"),
+  )
+  def test_invalid_counts_are_rejected(self, overrides, message):
+    with self.assertRaisesRegex(ValueError, message):
+      _config(**{**self._PER_LEARNER, "diloco_learner_allowed_slice_counts": [1], **overrides})
+
+  @parameterized.named_parameters(("synthetic", {}), ("grain_elastic_iterator", _GRAIN_ELASTIC))
+  def test_data_whose_position_carries_over_is_accepted(self, overrides):
+    config = _config(**self._PER_LEARNER, diloco_learner_allowed_slice_counts=[1], **overrides)
+    self.assertEqual(config.diloco_learner_allowed_slice_counts, [1])
+
+  def test_counts_need_per_learner_elasticity(self):
+    with self.assertRaisesRegex(ValueError, "needs per-learner elasticity"):
+      _config(diloco_learner_allowed_slice_counts=[1])
+
+  def test_a_learner_on_half_of_its_slices_has_half_of_its_batch_and_devices(self):
+    config = _config(**self._PER_LEARNER, ici_diloco_parallelism=2, diloco_learner_allowed_slice_counts=[1])
+    full = threaded_diloco.make_learner_config(config, 1)
+    half = threaded_diloco.make_learner_config(config, 1, fractions.Fraction(1, 2))
+    for field in ("global_batch_size_to_train_on", "global_batch_size_to_load", "num_target_devices"):
+      self.assertEqual(2 * getattr(half, field), getattr(full, field), field)
+
+  def test_counts_must_divide_the_learners_batch(self):
+    _skip_unless_four_devices(self)
+    self.enter_context(
+        mock.patch.object(pw_elastic, "get_slice_to_devices", lambda devices: {i: [x] for i, x in enumerate(devices)})
+    )
+    mesh = Mesh(np.array(jax.devices()[:2]).reshape(2, 1), ("data", "fsdp"))
+    overrides = {**self._PER_LEARNER, "ici_data_parallelism": 2, "diloco_learner_allowed_slice_counts": [1]}
+    manager = threaded_diloco.learner_elastic_manager(_config(**overrides), 0, mesh)
+    self.assertEqual(manager.allowed_slice_counts, {1, 2})  # Its full count is always allowed.
+    with self.assertRaisesRegex(ValueError, "on 1/2 of its slices trains on 1/2 of global_batch_size_to_train_on"):
+      threaded_diloco.learner_elastic_manager(_config(**overrides, per_device_batch_size=0.5), 0, mesh)
+
+  def test_counts_must_divide_every_dimension_sharded_over_the_slice_axis(self):
+    _skip_unless_four_devices(self)
+    mesh = Mesh(np.array(jax.devices()[:4]).reshape(4, 1), ("fsdp", "data"))
+    elastic = LearnerElasticManager(
+        0,
+        mesh,
+        {i: [x] for i, x in enumerate(mesh.devices.flat)},
+        "fsdp",
+        allowed_slice_counts=[3, 4],
+        max_recoveries=0,
+        poll_interval_seconds=1.0,
+    )
+    learner = types.SimpleNamespace(
+        elastic=elastic, mesh=mesh, learner_idx=0, config=types.SimpleNamespace(diloco_learner_slice_axis="fsdp")
+    )
+    state = {"w": jax.device_put(jnp.zeros((12, 8)), NamedSharding(mesh, P(None, "fsdp")))}
+    with self.assertRaisesRegex(ValueError, r"cannot train on 3 of its slices: \['w'\] has shape \(12, 8\)"):
+      threaded_diloco.Learner._check_slice_counts(learner, state)  # pylint: disable=protected-access
+    state = {"w": jax.device_put(jnp.zeros((12, 8)), NamedSharding(mesh, P("fsdp", None)))}  # 12 splits 3 ways.
+    threaded_diloco.Learner._check_slice_counts(learner, state)  # pylint: disable=protected-access
