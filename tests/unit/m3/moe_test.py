@@ -2378,7 +2378,15 @@ class MockedTPULoweringContractTest(parameterized.TestCase):
 
   @staticmethod
   def _fake_gmm_f(
-      *, lhs, rhs, group_sizes, rhs_scale, tile_info, preferred_element_type, maybe_quantize_lhs, transpose_rhs=False
+      *,
+      lhs,
+      rhs,
+      group_sizes,
+      rhs_scale,
+      preferred_element_type,
+      maybe_quantize_lhs,
+      tile_info=None,
+      transpose_rhs=False,
   ):
     """CPU `ragged_dot` stand-in matching `gmm_v2` signature."""
     del rhs_scale, tile_info, maybe_quantize_lhs
@@ -2397,7 +2405,7 @@ class MockedTPULoweringContractTest(parameterized.TestCase):
       rhs_scale=None,
       precision=None,
       preferred_element_type,
-      tile_info,
+      tile_info=None,
   ):
     """CPU `ragged_dot` VJP stand-in matching `tgmm_v2` signature."""
     del rhs_scale, precision, tile_info
