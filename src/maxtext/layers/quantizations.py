@@ -2277,6 +2277,59 @@ def get_qt_provider(config, model: Any = None):
   return None
 
 
+_STATELESS_QT_RULE_FIELDS = frozenset(
+    {
+        "module_path",
+        "op_names",
+        "weight_qtype",
+        "act_qtype",
+        "tile_size",
+        "act_static_scale",
+        "weight_calibration_method",
+        "act_calibration_method",
+        "act_batch_axes",
+        "bwd_qtype",
+        "bwd_calibration_method",
+        "bwd_weight_grad_tile_size",
+        "disable_channelwise_axes",
+        "bwd_stochastic_rounding",
+        "channelwise_noise_axes",
+        "additional_qt_config",
+    }
+)
+
+
+def _can_skip_nnx_init(quantization_provider: Any) -> bool:
+  """Returns whether `quantization_provider` creates no NNX variables during Qwix init.
+
+  Only exact `qwix.QtProvider` instances whose rules are exact `qwix.QtRule`
+  objects with dynamic activation scaling, no stochastic rounding, and no
+  `additional_qt_config` overrides (such as `fp8_full` or multi-pass modes) can
+  safely skip Qwix's eager forward init pass. Stateful subclasses and custom
+  providers return False.
+  """
+  # Exact type check excludes stateful subclasses (fp8_gpu, fp8_nanoo, multipass, sparsity, custom providers).
+  if type(quantization_provider) is not qwix.QtProvider:  # pylint: disable=unidiomatic-typecheck
+    return False
+  rules = getattr(quantization_provider, "_rules", None)
+  if not isinstance(rules, Sequence):
+    return False
+  for rule in rules:
+    if type(rule) is not qwix.QtRule:  # pylint: disable=unidiomatic-typecheck
+      return False
+    if rule.act_static_scale or rule.bwd_stochastic_rounding is not None or rule.additional_qt_config:
+      return False
+    for field in dataclasses.fields(rule):
+      if field.name not in _STATELESS_QT_RULE_FIELDS and getattr(rule, field.name) not in (None, False):
+        return False
+  return True
+
+
+def _non_intermediate_variable_paths(model: nnx.Module) -> set[tuple[Any, ...]]:
+  """Returns all non-Intermediate NNX variable paths on `model`."""
+  return {path for path, var in nnx.to_flat_state(nnx.state(model)) if not isinstance(var, nnx.Intermediate)}
+
+
 def maybe_quantize_model(model, config):
   """Quantize the model if quantization is enabled."""
   # Batch split is not using Qwix's interception feature but manual plumbing
@@ -2284,27 +2337,36 @@ def maybe_quantize_model(model, config):
   if (config.quantization or has_sparsity) and config.use_qwix_quantization and not config.use_batch_split_schedule:
     quantization_provider = get_qt_provider(config, model=model)
     if quantization_provider:
-      input_shape = (config.micro_batch_size_to_train_on, config.max_target_length)
-      dummy_tokens = jnp.ones(input_shape, dtype=jnp.int32)
-      dummy_positions = jnp.ones(input_shape, dtype=jnp.int32)
-      dummy_segment_ids = jnp.ones(input_shape, dtype=jnp.int32)
-      # The MTP block reads the decoder targets, so the qwix forward pass needs them.
-      dummy_targets = {}
-      if config.mtp_num_layers > 0:
-        dummy_targets["decoder_target_tokens"] = jnp.ones(input_shape, dtype=jnp.int32)
-        dummy_targets["decoder_target_mask"] = jnp.ones(input_shape, dtype=jnp.int32)
-      model = qwix.quantize_model(
-          model,
-          quantization_provider,
-          dummy_tokens,
-          dummy_positions,
-          dummy_segment_ids,
-          enable_dropout=False,
-          **dummy_targets,
-      )
-      # Qwix quantization runs a forward pass during tracing, which sows transient nnx.Intermediate variables
-      # (e.g. max_logits from QK-Clip, MTP losses) into the model. Popping them here prevents structural mismatches
-      # between the initial setup GraphDef/state_mesh_shardings and the stripped states during train steps.
+      if isinstance(model, nnx.Module) and _can_skip_nnx_init(quantization_provider):
+        before = _non_intermediate_variable_paths(model)
+        model = qwix.quantize_model(model, quantization_provider, skip_nnx_init=True)
+        after = _non_intermediate_variable_paths(model)
+        if before != after:
+          diff = sorted(before ^ after, key=lambda p: tuple(map(str, p)))
+          raise RuntimeError(f"qwix changed the variable tree under skip_nnx_init=True: {diff[:5]}")
+      else:
+        input_shape = (config.micro_batch_size_to_train_on, config.max_target_length)
+        dummy_tokens = jnp.ones(input_shape, dtype=jnp.int32)
+        dummy_positions = jnp.ones(input_shape, dtype=jnp.int32)
+        dummy_segment_ids = jnp.ones(input_shape, dtype=jnp.int32)
+        # The MTP block reads the decoder targets, so the qwix forward pass needs them.
+        dummy_targets = {}
+        if config.mtp_num_layers > 0:
+          dummy_targets["decoder_target_tokens"] = jnp.ones(input_shape, dtype=jnp.int32)
+          dummy_targets["decoder_target_mask"] = jnp.ones(input_shape, dtype=jnp.int32)
+        model = qwix.quantize_model(
+            model,
+            quantization_provider,
+            dummy_tokens,
+            dummy_positions,
+            dummy_segment_ids,
+            enable_dropout=False,
+            **dummy_targets,
+        )
+      # Qwix quantization runs a forward pass during tracing when skip_nnx_init=False, which sows transient
+      # nnx.Intermediate variables (e.g. max_logits from QK-Clip, MTP losses) into the model. Popping them here
+      # prevents structural mismatches between the initial setup GraphDef/state_mesh_shardings and the stripped
+      # states during train steps.
       nnx.pop(model, nnx.Intermediate)
       for _, val in nnx.graph.iter_graph(model):
         if hasattr(val, "__dict__") and "qwix_rngs" in val.__dict__:
