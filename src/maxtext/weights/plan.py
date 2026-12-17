@@ -46,6 +46,7 @@ _EMPTY_MAP: Mapping[str, Any] = types.MappingProxyType({})
 _TMP = ops.TMP_KEY_PREFIX
 _RANK_PRESERVING_OPS = frozenset({"cast", "scale", "add"})
 _MAX_DEVICE_2D_EXPERT_OUTPUTS = 4096
+_MAX_NON_UNIFORM_TRACED_GROUPS = 20_000
 _STD_FLOATS = frozenset({np.dtype(np.float32), np.dtype(ml_dtypes.bfloat16), np.dtype(np.float16)})
 _FP8_E4M3 = np.dtype(ml_dtypes.float8_e4m3fn)
 _DTYPE_TO_WIRE: Mapping[np.dtype[Any], str] = {
@@ -1089,6 +1090,84 @@ def _trace_group(
   return dataclasses.replace(grp, targets=new_targets, rank_preserving=rank_pres), peak
 
 
+def _check_named_sharding_divisible(key: str, shape: tuple[int, ...], sharding: Any) -> list[str]:
+  """Checks that every partitioned axis of a concrete `NamedSharding` divides `shape`."""
+  if not isinstance(sharding, jax.sharding.NamedSharding):
+    return []
+  errs: list[str] = []
+  for dim, ax_spec in enumerate(sharding.spec):
+    if ax_spec is None:
+      continue
+    axes = (ax_spec,) if isinstance(ax_spec, str) else tuple(ax_spec)
+    div = math.prod(sharding.mesh.shape[a] for a in axes)
+    if dim >= len(shape) or shape[dim] % div != 0:
+      errs.append(f"{key!r}: shape {shape} dim {dim} not divisible by {axes} ({div})")
+  return errs
+
+
+def _validate_dst_leaves(groups: list[PlanGroup], dst_leaves: Mapping[str, LeafSpec]) -> list[PlanGroup]:
+  """Step 6: checks coverage, shapes, dtypes, and concrete `NamedSharding` divisibility."""
+  produced = {t: spec for g in groups for t, spec in g.targets.items()}
+  missing = sorted(set(dst_leaves) - set(produced))
+  extra = sorted(set(produced) - set(dst_leaves))
+  if missing or extra:
+    raise PlanError("unmapped_target", [*(f"missing: {k!r}" for k in missing), *(f"unexpected: {k!r}" for k in extra)])
+  shape_errs = [f"{k!r}: {produced[k].shape} != {e.shape}" for k, e in dst_leaves.items() if produced[k].shape != e.shape]
+  dtype_errs = [
+      f"{k!r}: {produced[k].dtype} != {e.dtype}"
+      for k, e in dst_leaves.items()
+      if e.dtype is not None and produced[k].dtype != np.dtype(e.dtype)
+  ]
+  shard_errs = [
+      err for k, e in dst_leaves.items() for err in _check_named_sharding_divisible(k, produced[k].shape, e.sharding)
+  ]
+  if shape_errs:
+    raise PlanError("shape_mismatch", shape_errs)
+  if dtype_errs:
+    raise PlanError("dtype_mismatch", dtype_errs)
+  if shard_errs:
+    raise PlanError("sharding_indivisible", shard_errs)
+  return [
+      dataclasses.replace(
+          g,
+          targets={t: LeafSpec(spec.shape, spec.dtype, dst_leaves[t].sharding) for t, spec in g.targets.items()},
+      )
+      for g in groups
+  ]
+
+
+def _check_byte_and_group_limits(
+    groups: Sequence[PlanGroup],
+    peaks: Sequence[int],
+    src_leaves: Mapping[str, LeafSpec],
+    multiplier: float,
+) -> None:
+  """Enforces non-uniform traced-group ceiling and `max_output_bytes_multiplier`."""
+  non_uniform = sum(1 for g in groups if g.mode == "unscanned" and g.synthesize_fill is None)
+  if non_uniform > _MAX_NON_UNIFORM_TRACED_GROUPS:
+    raise PlanError(
+        "invalid_rule",
+        [f"Non-uniform traced group count {non_uniform} exceeds ceiling {_MAX_NON_UNIFORM_TRACED_GROUPS}"],
+    )
+  src_bytes = sum(math.prod(s.shape) * np.dtype(s.dtype).itemsize for s in src_leaves.values() if s.dtype is not None)
+  if src_bytes <= 0:
+    return
+  limit = src_bytes * multiplier
+  out_bytes = sum(
+      math.prod(spec.shape) * np.dtype(spec.dtype).itemsize
+      for g in groups
+      if g.synthesize_fill is None
+      for spec in g.targets.values()
+      if spec.dtype is not None
+  )
+  max_peak = max(peaks, default=0)
+  if out_bytes > limit or max_peak > limit:
+    raise PlanError(
+        "output_size_exceeded",
+        [f"output={out_bytes}B or peak_intermediate={max_peak}B exceeds {multiplier}x source ({src_bytes}B)"],
+    )
+
+
 def _finalize_plan(groups: Sequence[PlanGroup]) -> Plan:
   """Builds final `Plan.targets` (checking uniqueness) and `Plan.last_reader`."""
   targets: dict[str, LeafSpec] = {}
@@ -1173,4 +1252,13 @@ def build_plan(
   )
   groups = _attach_ties(groups, [*fam_ties, *dst.tied_keys], dst_dropped)
   dst_explicit = _dst_explicit_cast_targets(dst_edges)
-  return _finalize_plan([_trace_group(grp, src, dst, src_leaves, dst_explicit)[0] for grp in groups])
+  traced: list[PlanGroup] = []
+  peaks: list[int] = []
+  for grp in groups:
+    t_grp, peak = _trace_group(grp, src, dst, src_leaves, dst_explicit)
+    traced.append(t_grp)
+    peaks.append(peak)
+  _check_byte_and_group_limits(traced, peaks, src_leaves, max_output_bytes_multiplier)
+  if dst.leaves is not None:
+    traced = _validate_dst_leaves(traced, dst.leaves)
+  return _finalize_plan(traced)

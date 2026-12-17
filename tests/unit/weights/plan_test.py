@@ -537,7 +537,7 @@ class BuildPlanTracingAndGuardsTest(unittest.TestCase):
     self.assertEqual((split.targets["out.a"].shape, split.targets["out.a"].dtype), ((2, 6), f16))
     self.assertEqual((split.targets["out.b"].shape, split.targets["out.b"].dtype), ((6, 2), f32))
 
-  def test_wire_op_shape_failure_wraps_as_shape_mismatch(self):
+  def test_shape_mismatch_byte_guard_group_ceiling_and_dst_leaves_checks(self):
     # Wire-op shape failure wraps as shape_mismatch even when dst.leaves is None.
     with self.assertRaises(PlanError) as ctx:
       w_plan.build_plan(
@@ -546,6 +546,79 @@ class BuildPlanTracingAndGuardsTest(unittest.TestCase):
           Layout(names=Names.HF),
       )
     self.assertEqual(ctx.exception.kind, "shape_mismatch")
+
+    # Peak intermediate bytes trigger output_size_exceeded even when final output is small.
+    dst_big_mid = Layout(
+        names=Names.HF,
+        rules=(
+            LayoutRule(("hf.w",), (f"{ops.TMP_KEY_PREFIX}big",), ({"repeat": {"axis": 0, "times": 10}},)),
+            LayoutRule((f"{ops.TMP_KEY_PREFIX}big",), ("vllm.w",), ({"unrepeat": {"axis": 0, "times": 10}},)),
+        ),
+    )
+    with self.assertRaises(PlanError) as ctx2:
+      w_plan.build_plan(
+          [WeightRenaming("mt.w", "hf.w")],
+          Layout(names=Names.MAXTEXT, leaves={"mt.w": _leaf((4, 4))}),
+          dst_big_mid,
+          max_output_bytes_multiplier=6.0,
+      )
+    self.assertEqual(ctx2.exception.kind, "output_size_exceeded")
+
+    # Non-uniform traced-group ceiling raises invalid_rule.
+    with mock.patch.object(w_plan, "_MAX_NON_UNIFORM_TRACED_GROUPS", 1):
+      with self.assertRaises(PlanError) as ctx3:
+        w_plan.build_plan(
+            [WeightRenaming("mt.a", "hf.a"), WeightRenaming("mt.b", "hf.b")],
+            Layout(names=Names.MAXTEXT, leaves={"mt.a": _leaf((2,)), "mt.b": _leaf((2,))}),
+            Layout(names=Names.HF),
+        )
+      self.assertEqual(ctx3.exception.kind, "invalid_rule")
+
+    # Step 6 dst.leaves checks: unmapped_target, shape_mismatch, dtype_mismatch, sharding_indivisible.
+    src1 = Layout(names=Names.MAXTEXT, leaves={"mt.w": _leaf((3, 4))})
+    with self.assertRaises(PlanError) as e_cov:
+      w_plan.build_plan(
+          [WeightRenaming("mt.w", "hf.w")],
+          src1,
+          Layout(names=Names.HF, leaves={"hf.w": _leaf((3, 4)), "hf.extra": _leaf((2,))}),
+      )
+    self.assertEqual(e_cov.exception.kind, "unmapped_target")
+
+    with self.assertRaises(PlanError) as e_sh:
+      w_plan.build_plan([WeightRenaming("mt.w", "hf.w")], src1, Layout(names=Names.HF, leaves={"hf.w": _leaf((4, 3))}))
+    self.assertEqual(e_sh.exception.kind, "shape_mismatch")
+
+    with self.assertRaises(PlanError) as e_dt:
+      w_plan.build_plan(
+          [WeightRenaming("mt.w", "hf.w")],
+          src1,
+          Layout(names=Names.HF, leaves={"hf.w": _leaf((3, 4), np.dtype(np.float16))}),
+      )
+    self.assertEqual(e_dt.exception.kind, "dtype_mismatch")
+
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]).reshape(1), ("tp",))
+    # Force an indivisible 2-way axis on a 1-device mock mesh by mocking mesh.shape.
+    fake_mesh = mock.MagicMock()
+    fake_mesh.shape = {"tp": 2}
+    bad_ns = mock.MagicMock(spec=jax.sharding.NamedSharding)
+    bad_ns.mesh = fake_mesh
+    bad_ns.spec = jax.sharding.PartitionSpec("tp", None)
+    with self.assertRaises(PlanError) as e_div:
+      w_plan.build_plan(
+          [WeightRenaming("mt.w", "hf.w")],
+          src1,
+          Layout(names=Names.HF, leaves={"hf.w": _leaf((3, 4), sharding=bad_ns)}),
+      )
+    self.assertEqual(e_div.exception.kind, "sharding_indivisible")
+
+    # Sanity check real NamedSharding passes and propagates onto Plan.targets.
+    ok_ns = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("tp", None))
+    p_ok = w_plan.build_plan(
+        [WeightRenaming("mt.w", "hf.w")],
+        src1,
+        Layout(names=Names.HF, leaves={"hf.w": _leaf((3, 4), sharding=ok_ns)}),
+    )
+    self.assertEqual(p_ok.targets["hf.w"].sharding, ok_ns)
 
 
 if __name__ == "__main__":
