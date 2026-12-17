@@ -24,7 +24,7 @@ from maxtext.weights import ops
 from maxtext.weights import plan as w_plan
 from maxtext.weights.errors import PlanError
 from maxtext.weights.layout import Layout, LayoutRule, LeafSpec, Names
-from maxtext.weights.rules import Drop, Transpose, WeightConverter, WeightRenaming
+from maxtext.weights.rules import Drop, Synthesize, Tie, Transpose, WeightConverter, WeightRenaming
 
 
 def _leaf(shape: tuple[int, ...], dtype: np.dtype = np.dtype(np.float32)) -> LeafSpec:
@@ -75,7 +75,7 @@ class BuildPlanCompositionTest(unittest.TestCase):
       w_plan.build_plan([], src, bad_dst)
     self.assertEqual(ctx.exception.kind, "unfired_rule")
 
-  def test_directional_drop_and_dst_dropped_pruning(self):
+  def test_directional_drop_tie_synthesize_and_dst_dropped_pruning(self):
     src = Layout(
         names=Names.MAXTEXT,
         leaves={
@@ -90,6 +90,7 @@ class BuildPlanCompositionTest(unittest.TestCase):
     dst = Layout(
         names=Names.HF,
         dropped_keys=("model.visual.w", "model.s1"),
+        tied_keys=(("model.embed.weight", "lm_head.weight"),),
     )
     rules = [
         WeightRenaming("params-emb", "model.embed.weight"),
@@ -99,12 +100,64 @@ class BuildPlanCompositionTest(unittest.TestCase):
         Drop(Names.MAXTEXT, "params-drop_me", "intentional"),
         Drop(Names.MAXTEXT, "params-opt_absent", "optional absent", optional=True),
         Drop(Names.HF, "hf.ignored_on_mt_src", "other side"),
+        Synthesize(Names.HF, "model.const", (2,), np.dtype(np.float32), 1.0),
     ]
     plan = w_plan.build_plan(rules, src, dst, allow_unused_source=("params-unused",))
-    self.assertEqual(set(plan.targets), {"model.embed.weight", "model.s0"})
+    self.assertEqual(set(plan.targets), {"model.embed.weight", "lm_head.weight", "model.s0", "model.const"})
     # Exclusively-dropped vision source must be pruned and never appear in any group.
     all_sources = {s for g in plan.groups for s in g.sources}
     self.assertEqual(all_sources, {"params-emb", "params-shared"})
+    emb_grp = next(g for g in plan.groups if "model.embed.weight" in g.targets)
+    self.assertEqual(emb_grp.tie_aliases, (("model.embed.weight", "lm_head.weight"),))
+    synth_grp = next(g for g in plan.groups if "model.const" in g.targets)
+    self.assertEqual(synth_grp.sources, ())
+    self.assertEqual(synth_grp.synthesize_fill, 1.0)
+
+  def test_family_tie_diverging_dst_rules_emits_second_read_and_updates_last_reader(self):
+    src = Layout(names=Names.MAXTEXT, leaves={"params-emb": _leaf((8, 4))})
+    dst = Layout(
+        names=Names.HF,
+        rules=(
+            LayoutRule(("model.embed.weight",), ("vllm.embed",), ()),
+            LayoutRule(("lm_head.weight",), ("vllm.lm_head",), ({"transpose": {"axes": [1, 0]}},)),
+        ),
+    )
+    rules = [
+        WeightRenaming("params-emb", "model.embed.weight"),
+        Tie(Names.HF, "lm_head.weight", "model.embed.weight"),
+    ]
+    plan = w_plan.build_plan(rules, src, dst)
+    self.assertEqual(len(plan.groups), 2)
+    self.assertEqual(set(plan.targets), {"vllm.embed", "vllm.lm_head"})
+    self.assertEqual(plan.last_reader["params-emb"], 1)
+
+  def test_family_tie_aliases_every_output_of_matching_multi_output_rules(self):
+    split = ({"split": {"axis": 0, "sizes": [6, 2]}},)
+    dst = Layout(
+        names=Names.HF,
+        rules=(
+            LayoutRule(("model.embed.weight",), ("v.e0", "v.e1"), split),
+            LayoutRule(("lm_head.weight",), ("v.l0", "v.l1"), split),
+        ),
+    )
+    rules = [WeightRenaming("params-emb", "model.embed.weight"), Tie(Names.HF, "lm_head.weight", "model.embed.weight")]
+    plan = w_plan.build_plan(rules, Layout(names=Names.MAXTEXT, leaves={"params-emb": _leaf((8, 4))}), dst)
+    self.assertEqual(set(plan.targets), {"v.e0", "v.e1", "v.l0", "v.l1"})
+    self.assertEqual(len(plan.groups), 1)
+    self.assertEqual(plan.groups[0].tie_aliases, (("v.e0", "v.l0"), ("v.e1", "v.l1")))
+
+  def test_expert_axis_grouped_false_synthesizes_2d_bridge(self):
+    src = Layout(
+        names=Names.MAXTEXT,
+        leaves={"params-layers_0-experts-wi_0": _leaf((3, 4, 6))},
+        expert_axis_grouped=True,
+    )
+    dst = Layout(names=Names.HF, expert_axis_grouped=False)
+    rules = [WeightRenaming("params-layers_0-experts-wi_0", "model.layers.0.mlp.experts.gate_proj.weight")]
+    plan = w_plan.build_plan(rules, src, dst)
+    expected = {f"model.layers.0.mlp.experts.{e}.gate_proj.weight" for e in range(3)}
+    self.assertEqual(set(plan.targets), expected)
+    self.assertEqual(plan.groups[0].stages[-1].ops, ({"unstack": {"axis": 0}},))
 
   def test_coverage_optional_and_showcase3_errors(self):
     src = Layout(names=Names.MAXTEXT, leaves={"params-a": _leaf((2,)), "params-extra": _leaf((2,))})

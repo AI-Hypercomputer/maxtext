@@ -21,6 +21,7 @@ import dataclasses
 import types
 from typing import Any, Literal, TypeAlias
 
+import numpy as np
 
 from maxtext.weights import ops
 from maxtext.weights.errors import PlanError
@@ -185,6 +186,38 @@ def _resolve_src_stage(
   return live_inv, active, dropped | src_suppress | allow_unused
 
 
+def _shape_after_unstack(shape: tuple[int, ...], edge_ops: Sequence[ops.Op]) -> tuple[int, ...]:
+  dims = list(shape)
+  for op in edge_ops:
+    if "unstack" in op:
+      del dims[int(op["unstack"]["axis"]) % len(dims)]
+  return tuple(dims)
+
+
+def _build_expert_bridge(
+    canon_dst: set[str], fam_edges: Sequence[_Edge], src_leaves: Mapping[str, LeafSpec], src_inv: Sequence[_Edge]
+) -> list[_Edge]:
+  """Synthesizes 3D -> 2D per-expert `unstack(0)` rules when `dst.expert_axis_grouped=False`."""
+  extents = {k: v.shape for k, v in src_leaves.items()}
+  for edge in src_inv:
+    if len(edge.source_keys) == 1 and edge.source_keys[0] in extents:
+      out_dims = _shape_after_unstack(extents[edge.source_keys[0]], edge.ops)
+      extents.update(dict.fromkeys(edge.target_keys, out_dims))
+
+  src_by_tgt = {t: e.source_keys[0] for e in fam_edges for t in e.target_keys if not t.startswith(_TMP)}
+  bridge: list[_Edge] = []
+  for key in sorted(canon_dst):
+    prefix, sep, suffix = key.partition(".experts.")
+    if not sep or suffix.split(".", 1)[0].isdigit():
+      continue
+    dims = extents.get(src_by_tgt.get(key, key))
+    if not dims or dims[0] <= 0:
+      raise PlanError("invalid_rule", [f"dst.expert_axis_grouped=False requires concrete expert dim for {key!r}"])
+    targets = tuple(f"{prefix}.experts.{e}.{suffix}" for e in range(dims[0]))
+    bridge.append(_Edge((key,), targets, ({"unstack": {"axis": 0}},), None, "bridge"))
+  return bridge
+
+
 def _resolve_family_stage(
     fam_edges: list[_Edge], active: set[str], suppressed: set[str], dst_dropped: set[str], same_ns: bool
 ) -> tuple[list[_Edge], set[str], set[str]]:
@@ -199,6 +232,60 @@ def _resolve_family_stage(
   if unmapped:
     raise PlanError("unmapped_source", [f"Unmapped source key: {k!r}" for k in unmapped])
   return live_fam, _real_keys(live_fam, targets=True) - dst_dropped, pruned_src
+
+
+def _subgraph_from(key: str, edges: Sequence[_Edge], *, reverse: bool = False) -> list[_Edge]:
+  """Returns ordered edges reachable downstream (`reverse=False`) or upstream (`reverse=True`) of `key`."""
+  adj: dict[str, list[int]] = {}
+  for idx, edge in enumerate(edges):
+    for k in edge.target_keys if reverse else edge.source_keys:
+      adj.setdefault(k, []).append(idx)
+  needed: set[int] = set()
+  stack = [key]
+  while stack:
+    for idx in adj.get(stack.pop(), ()):
+      if idx not in needed:
+        needed.add(idx)
+        stack.extend(edges[idx].source_keys if reverse else edges[idx].target_keys)
+  return [edges[i] for i in sorted(needed)]
+
+
+def _tie_is_alias(same_c: Sequence[_Edge], tie_c: Sequence[_Edge], same_as: str, name: str) -> bool:
+  """True when both keys feed one identical `dst` edge (ops, sharding, output count, other sources by position)."""
+  if len(same_c) != len(tie_c) or len(same_c) > 1:
+    return False
+  if not same_c:
+    return True
+  s_edge, t_edge = same_c[0], tie_c[0]
+  s_sig = tuple(None if k == same_as else k for k in s_edge.source_keys)
+  t_sig = tuple(None if k == name else k for k in t_edge.source_keys)
+  return (s_edge.ops, s_edge.sharding, len(s_edge.target_keys), s_sig) == (
+      t_edge.ops,
+      t_edge.sharding,
+      len(t_edge.target_keys),
+      t_sig,
+  )
+
+
+def _apply_family_ties(
+    dst_ties: Sequence[Tie], canon_dst: set[str], dst_dropped: set[str], dst_edges: list[_Edge]
+) -> tuple[list[_Edge], list[tuple[str, str]], list[tuple[str, str, list[_Edge]]]]:
+  """Separates canonical family `Tie`s into direct aliases vs. diverging second-read chains."""
+  aliases, second_reads, removed = [], [], set()
+  for tie in dst_ties:
+    if tie.name in dst_dropped:
+      continue
+    if tie.same_as not in canon_dst:
+      raise PlanError("unfired_rule", [f"Tie({tie.side.value}, {tie.name!r}, {tie.same_as!r}) missing source"])
+    same_c, tie_c = _subgraph_from(tie.same_as, dst_edges), _subgraph_from(tie.name, dst_edges)
+    removed.update(id(e) for e in tie_c)
+    if _tie_is_alias(same_c, tie_c, tie.same_as, tie.name):
+      src_ts = same_c[0].target_keys if same_c else (tie.same_as,)
+      dst_ts = tie_c[0].target_keys if tie_c else (tie.name,)
+      aliases.extend(zip(src_ts, dst_ts, strict=True))
+    else:
+      second_reads.append((tie.same_as, tie.name, tie_c))
+  return [e for e in dst_edges if id(e) not in removed], aliases, second_reads
 
 
 def _connected_components(edges: Sequence[_Edge]) -> list[list[_Edge]]:
@@ -250,6 +337,63 @@ def _group_from_edges(
   )
 
 
+def _second_read_groups(
+    second_reads: Sequence[tuple[str, str, list[_Edge]]],
+    upstream: Sequence[_Edge],
+    src_leaves: Mapping[str, LeafSpec],
+    dst_dropped: set[str],
+) -> list[PlanGroup]:
+  """Emits self-contained second-read groups for diverging canonical `Tie`s."""
+  out: list[PlanGroup] = []
+  for same_as, tie_name, tie_c in second_reads:
+    up = _subgraph_from(same_as, upstream, reverse=True)
+    up_prod = {t for e in up for t in e.target_keys}
+    srcs = tuple(dict.fromkeys(s for e in up for s in e.source_keys if s in src_leaves and s not in up_prod)) or (
+        same_as,
+    )
+    final = (_real_keys(tie_c, targets=True) - _real_keys(tie_c) - dst_dropped) or {tie_name}
+    stages = (
+        *(PlanStage(e.source_keys, e.target_keys, e.ops) for e in up),
+        PlanStage((same_as,), (tie_name,), ()),
+        *(PlanStage(e.source_keys, e.target_keys, e.ops) for e in tie_c),
+    )
+    shardings = {t: e.sharding for e in tie_c for t in e.target_keys if t in final and e.sharding is not None}
+    out.append(
+        PlanGroup(
+            sources=srcs,
+            targets={t: src_leaves[srcs[0]] for t in sorted(final)},
+            mode="unscanned",
+            stages=stages,
+            target_shardings=shardings,
+        )
+    )
+  return out
+
+
+def _attach_ties(groups: list[PlanGroup], all_ties: Sequence[tuple[str, str]], dst_dropped: set[str]) -> list[PlanGroup]:
+  """Attaches post-`dst.rules` `tie_aliases` onto their producing `PlanGroup`."""
+  owner = {t: i for i, g in enumerate(groups) for t in g.targets}
+  per_group: dict[int, list[tuple[str, str]]] = {}
+  for src_t, dst_t in all_ties:
+    if dst_t in dst_dropped:
+      continue
+    if src_t not in owner:
+      raise PlanError("unfired_rule", [f"Tied target source {src_t!r} was not produced"])
+    if dst_t in owner:
+      raise PlanError("invalid_rule", [f"Duplicate tied target key {dst_t!r}"])
+    per_group.setdefault(owner[src_t], []).append((src_t, dst_t))
+    owner[dst_t] = owner[src_t]
+  out: list[PlanGroup] = []
+  for idx, grp in enumerate(groups):
+    ties = per_group.get(idx)
+    if not ties:
+      out.append(grp)
+      continue
+    new_targets = {**grp.targets, **{dst_t: grp.targets[src_t] for src_t, dst_t in ties}}
+    out.append(dataclasses.replace(grp, targets=new_targets, tie_aliases=(*grp.tie_aliases, *ties)))
+  return out
+
+
 def _validate_inputs(
     rules: Sequence[Rule], src: Layout, dst: Layout, layers_per_chunk: int | None, multiplier: float
 ) -> Mapping[str, LeafSpec]:
@@ -297,8 +441,6 @@ def build_plan(
       for r in reversed(fwd_src)
   ]
   fam_edges, src_drops, src_suppress, dst_ties, dst_synths = _partition_rules(rules, src.names, dst.names)
-  if dst_ties or dst_synths or dst.tied_keys or dst.expert_axis_grouped is False:
-    raise NotImplementedError("Tie, Synthesize, tied_keys, and the 2D-expert bridge are not planned yet")
   live_src_inv, active_canon, suppressed = _resolve_src_stage(
       src_leaves, src_inv, src_drops, src_suppress, set(allow_unused_source)
   )
@@ -307,25 +449,44 @@ def build_plan(
   live_fam, canon_dst, pruned_src = _resolve_family_stage(fam_edges, active_canon, suppressed, dst_dropped, same_ns)
   live_src_inv, _ = _prune_dead_edges(live_src_inv, pruned_src)
 
+  bridge = (
+      _build_expert_bridge(canon_dst, live_fam, src_leaves, src_inv)
+      if dst.names is Names.HF and dst.expert_axis_grouped is False
+      else []
+  )
+  post_bridge = (canon_dst - _real_keys(bridge)) | _real_keys(bridge, targets=True)
   raw_dst = [
       _Edge(_tag_tmp(r.source_keys, "dst"), _tag_tmp(r.target_keys, "dst"), r.ops, r.sharding, "dst") for r in dst.rules
   ]
   _validate_edges(raw_dst)
-  dst_edges = raw_dst
+  dst_edges, fam_ties, second_reads = _apply_family_ties(dst_ties, post_bridge, dst_dropped, raw_dst)
 
-  missing_dst = sorted(_real_keys(dst_edges) - canon_dst)
+  missing_dst = sorted(_real_keys(dst_edges) - post_bridge)
   if missing_dst:
     raise PlanError("unfired_rule", [f"dst.rules missing canonical source key: {k!r}" for k in missing_dst])
 
-  all_edges = [*live_src_inv, *live_fam, *dst_edges]
+  upstream = [*live_src_inv, *live_fam, *bridge]
+  all_edges = [*upstream, *dst_edges]
   dst_consumed = _real_keys(dst_edges)
-  live_targets = _real_keys(dst_edges, targets=True) | (canon_dst - dst_consumed)
+  live_targets = _real_keys(dst_edges, targets=True) | (post_bridge - dst_consumed)
   groups = [g for comp in _connected_components(all_edges) if (g := _group_from_edges(comp, src_leaves, live_targets))]
   if same_ns:
-    pass_through = sorted(canon_dst - _real_keys(all_edges, targets=True) - dst_consumed)
+    pass_through = sorted(post_bridge - _real_keys(all_edges, targets=True) - dst_consumed)
     groups.extend(
         PlanGroup(sources=(k,), targets={k: src_leaves[k]}, mode="unscanned", stages=())
         for k in pass_through
         if k in src_leaves
     )
-  return _finalize_plan(groups)
+  groups.extend(_second_read_groups(second_reads, upstream, src_leaves, dst_dropped))
+  groups.extend(
+      PlanGroup(
+          sources=(),
+          targets={s.name: LeafSpec(tuple(s.shape), np.dtype(s.dtype))},
+          mode="unscanned",
+          stages=(),
+          synthesize_fill=float(s.fill),
+      )
+      for s in dst_synths
+      if s.name not in dst_dropped
+  )
+  return _finalize_plan(_attach_ties(groups, [*fam_ties, *dst.tied_keys], dst_dropped))
