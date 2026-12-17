@@ -59,6 +59,7 @@ from maxtext.trainers.diloco.decoupled.peer_recovery import PeerRecoveryCoordina
 from maxtext.trainers.diloco.decoupled.timestamps import INITIAL_STEP, VectorTimestamp
 from maxtext.trainers.pre_train import train
 from maxtext.utils import elastic_utils
+from maxtext.utils import exceptions
 from maxtext.utils import train_utils
 from tests.unit.threaded_diloco_test import _bare_train_loop, _colocated_syncer, _config, _train_argv
 
@@ -707,6 +708,29 @@ class RecoveryEndToEndTest(parameterized.TestCase):
     for learner, phases in ((0, {"before", "after"}), (1, {"outage"}), (2, set())):
       self.assertEqual({phase for phase, step, _ in run.goodput[learner] if step}, phases, f"learner {learner}")
       self.assertEqual({phase for phase, _, loader in run.goodput[learner] if loader}, phases, f"learner {learner}")
+
+  def test_a_learner_out_of_data_goes_offline_and_the_others_complete_the_budget(self):
+    run = _Run(self, failures={1: {3: exceptions.StopTraining("out of data (injected)")}}).run("steps=12")
+    # Learner 1 went offline for good, dropping its unmerged sends, and never rejoined.
+    learner_1 = [event for event, learner in run.events if learner == 1]
+    self.assertEqual([learner_1.count(event) for event in ("offline", "reset", "online")], [1, 1, 0])
+    self.assertEqual((run.quarantines, run.rejoins, run.calls[1]), ([], [], 4))
+    retired_at = next(i for i, (_, offline) in enumerate(run.decisions) if 1 in offline)
+    self.assertTrue(any(1 in d.participating_envelopes for d, _ in run.decisions[:retired_at]))
+    for decision, offline in run.decisions[retired_at:]:
+      self.assertEqual((offline, sorted(decision.participating_envelopes)), ({1}, [0, 2]))
+    # The others completed the budget without it: K * steps merged learner steps.
+    budget = policy_lib.ContinuationBudget(policy_lib.CompletionMode.LEARNER_STEPS, _NUM_LEARNERS * 12)
+    self.assertTrue(budget.is_complete(run.decisions[-1][0].syncer_ts))
+    self._assert_monotonic_syncer_clock(run)
+
+  def test_too_few_learners_left_with_data_end_the_run_gracefully(self):
+    failures = {i: {3: exceptions.StopTraining(f"learner {i} is out of data (injected)")} for i in (1, 2)}
+    run = _Run(self, failures=failures).run("steps=12")  # Does not raise, as in train_loop.
+    # With M = 2 the first of them to run out goes offline; the second cannot, and ends the run before its budget.
+    self.assertLen([learner for event, learner in run.events if event == "offline"], 1)
+    budget = policy_lib.ContinuationBudget(policy_lib.CompletionMode.LEARNER_STEPS, _NUM_LEARNERS * 12)
+    self.assertFalse(budget.is_complete(run.decisions[-1][0].syncer_ts))
 
   def test_a_run_completes_while_a_learner_waits_for_its_slices(self):
     run = _Run(self, failures={1: {2: _slice_down(1)}}, outage=1000, hold=False)

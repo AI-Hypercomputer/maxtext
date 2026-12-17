@@ -38,8 +38,9 @@ stages the parameters on the learner's CPU devices and the syncer pulls the frag
 
 Either way a learner stops once the syncer has completed its budget, never on its own step count. Under
 `minimum_ready` a fast learner therefore runs past `steps` (its learning rate holds its final value), and a learner
-that exhausts a finite dataset (`StopTraining`) ends the whole run before the budget, gracefully, rather than going
-offline.
+that exhausts a finite dataset (`StopTraining`) goes offline for good, dropping its unmerged sends, while the others go
+on (`Learner.retire`). The run ends gracefully before the budget instead if too few learners would remain for a quorum
+or none online, as it always does under `streaming` and `replay`.
 
 Startup: every learner, once set up, sends a handshake lending its initial parameters and waits. The syncer seeds the
 outer state from the lowest-id learner whose handshake arrived once the policy's minimum quorum is ready (every learner
@@ -1190,6 +1191,7 @@ class OuterSyncer:
     self._fragment_locks = {f: threading.Lock() for f in range(config.num_diloco_fragments)}
     self._latest_ts = policy_lib.initial_syncer_timestamp(self.num_learners)  # Guarded by `_lock`.
     self._offline_counts = [0] * self.num_learners  # Times each learner went offline; guarded by `_lock`.
+    self._retired: set[int] = set()  # Learners offline for good (`retire`); guarded by `_lock`.
     # Per-learner elasticity: a participant whose fragment is lost with its host recovers from a peer.
     self._drops_lost_fragments = elastic_utils.per_learner_elastic(config)
     self._error: BaseException | None = None
@@ -1330,6 +1332,24 @@ class OuterSyncer:
     self.policy.mark_learner_offline(learner_idx)
     if self.snapshots is not None:
       self.snapshots.learner_failed(learner_idx)
+
+  def retire(self, learner_idx: int, min_quorum: int) -> bool:
+    """Takes learner `learner_idx` offline for good, if the others can go on without it; thread-safe.
+
+    They cannot if fewer of them remain than a quorum of `min_quorum` learners (0: any) needs, or none of them is
+    online (those offline to recover need a peer to copy).
+
+    Returns:
+      Whether it took the learner offline.
+    """
+    offline = self.policy.offline_learners
+    with self._lock:
+      remaining = set(range(self.num_learners)) - self._retired - {learner_idx}
+      if len(remaining) < max(1, min_quorum) or remaining <= offline:
+        return False
+      self._retired.add(learner_idx)
+    self.take_offline(learner_idx)
+    return True
 
   def _lost_with_host(self, learner: int, error: jax.errors.JaxRuntimeError) -> bool:
     """With per-learner elasticity, whether reading learner `learner`'s fragment failed as its host went down.
@@ -1811,6 +1831,23 @@ class Learner:
       self.syncer.take_offline(self.learner_idx)
       self.channel.reset_participant(self.learner_idx)
     self.run_outputs.set_healthy(self.learner_idx, False)  # It releases the role once its loop has stopped.
+
+  def retire(self, cause: exceptions.StopTraining) -> bool:
+    """Takes this learner, out of training data, out of the run for good, if the others can go on without it.
+
+    Under `minimum_ready` only (a lockstep or replayed learner cannot go offline), and only if enough learners remain
+    (`OuterSyncer.retire`). Called right after `withdraw`: it goes offline as `quarantine` does, never to rejoin.
+
+    Returns:
+      Whether it retired; if not, `cause` ends the run.
+    """
+    if self.coordinator is None or self.replay:
+      return False
+    if not self.syncer.retire(self.learner_idx, self.policy_config.min_ready_learners):
+      return False
+    max_logging.log(f"Threaded DiLoCo: learner {self.learner_idx} goes offline for good, out of training data: {cause}")
+    self.channel.reset_participant(self.learner_idx)  # Drops its unmerged sends.
+    return True
 
   def _rejoin(self) -> None:
     self._offline = False
@@ -2473,12 +2510,14 @@ class _TrainLoop:
     self._next_probe = -math.inf  # When the next one may start, per the channel's clock.
 
   def run(self) -> BaseException | None:
-    """Trains until the syncer completes its budget (returns None), or until a failure the learner recovers from.
+    """Trains until the syncer completes its budget or the learner retires (returns None), or until a failure the
+    learner recovers from.
 
     That failure, an admitted slice-down of the learner's own devices or `_PeerRecoveryNeeded`, is returned once the
     learner is quarantined (unless it may first go on in place on fewer slices, `Learner.may_downsize`) and its helper
-    threads are stopped; so is `_ResizeDue`, once enough of its slices are back. Any other failure aborts the channel so
-    that the other threads stop. Either way the learner then releases the run's outputs if it holds them.
+    threads are stopped; so is `_ResizeDue`, once enough of its slices are back. A learner out of training data
+    retires if it may (`Learner.retire`). Any other failure aborts the channel so that the other threads stop. Either
+    way the learner then releases the run's outputs if it holds them.
     """
     learner, failure = self.learner, None
     with self.log_pool, self.prefetch_pool, learner.device_scope():
@@ -2487,12 +2526,15 @@ class _TrainLoop:
         self._train(prefetch_future)
       except BaseException as e:  # pylint: disable=broad-exception-caught
         learner.withdraw()  # At once: no peer may copy its state from now on.
-        if not (isinstance(e, (_PeerRecoveryNeeded, _ResizeDue)) or learner.admit_recovery(e)):
+        if isinstance(e, exceptions.StopTraining) and learner.retire(e):
+          pass  # It is done, as at the end of the budget; the others go on.
+        elif not (isinstance(e, (_PeerRecoveryNeeded, _ResizeDue)) or learner.admit_recovery(e)):
           _abort(learner.channel, e)
           raise
-        if not (isinstance(e, _ResizeDue) or learner.may_downsize(e)):
-          learner.quarantine(e)
-        failure = e
+        else:
+          if not (isinstance(e, _ResizeDue) or learner.may_downsize(e)):
+            learner.quarantine(e)
+          failure = e
       finally:
         learner.withdraw()
         self.prefetcher.stop()
