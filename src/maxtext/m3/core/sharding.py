@@ -110,6 +110,7 @@ def ordered_mesh_axes(axes: Iterable[str]) -> tuple[str, ...]:
 HYBRID_RING_64X4 = "hybrid_ring_64x4"
 HYBRID_RING_32X8 = "hybrid_ring_32x8"
 TPU7X_TORUS_YX_ZCORE = "tpu7x_torus_yx_zcore"
+SINGLE_TC_SNAKE_Y_XZ = "single_tc_snake_y_xz"
 
 
 # A logical axis maps to one mesh axis, several (their product shards the
@@ -1015,15 +1016,21 @@ def _is_valid_custom_mesh(ici_shape: Sequence[int], custom_mesh: str) -> bool:
           f"expected exactly 2 non-unit axes, got {tuple(non_unit)}."
       )
     return True
+  if custom_mesh == SINGLE_TC_SNAKE_Y_XZ:
+    non_unit = [dim for dim in ici_shape if dim != 1]
+    if len(non_unit) != 2 or non_unit[0] != 2:
+      raise ValueError(
+          f"Invalid custom_mesh={custom_mesh!r} for ICI mesh shape {tuple(ici_shape)}; "
+          f"expected exactly 2 non-unit axes with outer==2, got {tuple(non_unit)}."
+      )
+    return True
   expected_non_unit = {
       HYBRID_RING_64X4: [64, 4],
       HYBRID_RING_32X8: [32, 8],
   }
   if custom_mesh not in expected_non_unit:
-    raise ValueError(
-        f"Invalid custom_mesh={custom_mesh!r}; supported strategies are "
-        f"{sorted([*expected_non_unit, TPU7X_TORUS_YX_ZCORE])}."
-    )
+    supported = sorted((*expected_non_unit, TPU7X_TORUS_YX_ZCORE, SINGLE_TC_SNAKE_Y_XZ))
+    raise ValueError(f"Invalid custom_mesh={custom_mesh!r}; supported strategies are {supported}.")
   non_unit = [dim for dim in ici_shape if dim != 1]
   if non_unit != expected_non_unit[custom_mesh]:
     raise ValueError(
@@ -1039,10 +1046,15 @@ def _create_custom_device_mesh(
     devices: Sequence[jax.Device],
     custom_mesh: str,
 ) -> Any:
-  """Builds a single- or multi-slice custom ring device mesh (`64x4`, `32x8`, or `tpu7x_torus_yx_zcore`)."""
+  """Builds a single- or multi-slice custom ring or snake device mesh."""
   if custom_mesh == TPU7X_TORUS_YX_ZCORE:
     device_mesh, _ = build_tpu7x_torus_device_mesh(ici_shape, dcn_shape, devices)
     return device_mesh
+  if custom_mesh == SINGLE_TC_SNAKE_Y_XZ:
+    from maxtext.utils import max_utils  # pylint: disable=import-outside-toplevel
+
+    device_array, _ = max_utils.build_single_tc_snake_device_mesh(ici_shape, dcn_shape, devices)
+    return device_array
   if len(devices) % 256 != 0:
     raise ValueError(f"custom_mesh={custom_mesh!r} requires a multiple of 256 devices, got {len(devices)}.")
   if math.prod(dcn_shape) > 1 and any(not hasattr(d, "slice_index") for d in devices):

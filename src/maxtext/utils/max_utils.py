@@ -20,6 +20,7 @@ import collections
 from collections.abc import Mapping, Sequence
 import functools
 from functools import partial
+import math
 import os
 import socket
 import re
@@ -55,6 +56,7 @@ initialize_multi_tier_checkpointing = initialization.initialize_multi_tier_check
 HYBRID_RING_64X4 = "hybrid_ring_64x4"
 HYBRID_RING_32X8 = "hybrid_ring_32x8"
 TPU7X_TORUS_YX_ZCORE = "tpu7x_torus_yx_zcore"
+SINGLE_TC_SNAKE_Y_XZ = "single_tc_snake_y_xz"
 
 # pylint: disable=too-many-positional-arguments
 
@@ -678,6 +680,163 @@ def reshape_mesh_to_rings(a, strategy):
   return b
 
 
+def verify_single_tc_snake_rings(
+    ring_2d: np.ndarray,
+    grid_dims: tuple[int, int, int],
+    min_coords: tuple[int, int, int] = (0, 0, 0),
+) -> dict[str, Any]:
+  """Computes raw no-wrap 3D L1 hop statistics across every cyclic edge of a single-core `(outer, inner)` mesh."""
+  outer_sz, inner_sz = ring_2d.shape
+
+  def _raw_edge_hops(d0: Any, d1: Any) -> tuple[int, bool]:
+    c0 = tuple(int(d0.coords[i]) - min_coords[i] for i in range(3))
+    c1 = tuple(int(d1.coords[i]) - min_coords[i] for i in range(3))
+    hops = sum(abs(c0[idx] - c1[idx]) for idx in range(3))
+    return hops, hops != 1
+
+  outer_hops: list[int] = []
+  outer_diag = 0
+  if outer_sz > 1:
+    for i in range(outer_sz):
+      for j in range(inner_sz):
+        h, diag = _raw_edge_hops(ring_2d[i, j], ring_2d[(i + 1) % outer_sz, j])
+        outer_hops.append(h)
+        outer_diag += int(diag)
+
+  inner_hops: list[int] = []
+  inner_diag = 0
+  if inner_sz > 1:
+    for i in range(outer_sz):
+      for j in range(inner_sz):
+        h, diag = _raw_edge_hops(ring_2d[i, j], ring_2d[i, (j + 1) % inner_sz])
+        inner_hops.append(h)
+        inner_diag += int(diag)
+
+  return {
+      "grid": grid_dims,
+      "ring_shape": (outer_sz, inner_sz),
+      "outer_max_hops": max(outer_hops, default=0),
+      "inner_max_hops": max(inner_hops, default=0),
+      "outer_diag_jumps": outer_diag,
+      "inner_diag_jumps": inner_diag,
+  }
+
+
+def _build_single_slice_single_tc_snake_rings(
+    granule: Sequence[Any],
+    outer_sz: int,
+    inner_sz: int,
+) -> tuple[np.ndarray, dict[str, Any]]:
+  """Arranges one single-core 3D slice `(X, Y, Z)` into closed no-wrap 1-hop Hamiltonian `(Y, snake(X, Z))` rings.
+
+  Requires `outer_sz == Y == 2` (1-hop no-wrap outer edges), `inner_sz == X * Z`, even `X >= 2`, and `Z >= 2`.
+  """
+  if not granule or not all(hasattr(d, "coords") and len(d.coords) == 3 for d in granule):
+    raise ValueError(f"custom_mesh={SINGLE_TC_SNAKE_Y_XZ!r} requires 3D `coords` on every device; got {granule[:1]!r}.")
+  min_c = (
+      min(int(d.coords[0]) for d in granule),
+      min(int(d.coords[1]) for d in granule),
+      min(int(d.coords[2]) for d in granule),
+  )
+  dim_x = max(int(d.coords[0]) for d in granule) - min_c[0] + 1
+  dim_y = max(int(d.coords[1]) for d in granule) - min_c[1] + 1
+  dim_z = max(int(d.coords[2]) for d in granule) - min_c[2] + 1
+  if dim_x * dim_y * dim_z != len(granule):
+    raise ValueError(
+        f"custom_mesh={SINGLE_TC_SNAKE_Y_XZ!r} requires a single-core 3D grid `X*Y*Z == {len(granule)}`; "
+        f"got grid=({dim_x}, {dim_y}, {dim_z}) for {len(granule)} devices."
+    )
+  if outer_sz != dim_y or dim_y != 2 or inner_sz != dim_x * dim_z or dim_x < 2 or dim_x % 2 != 0 or dim_z < 2:
+    raise ValueError(
+        f"custom_mesh={SINGLE_TC_SNAKE_Y_XZ!r} requires outer==Y==2, inner==X*Z, even X>=2, Z>=2; "
+        f"got non-unit ICI ({outer_sz}, {inner_sz}) on grid=({dim_x}, {dim_y}, {dim_z})."
+    )
+  grid = np.empty((dim_x, dim_y, dim_z), dtype=object)
+  for dev in granule:
+    cx = int(dev.coords[0]) - min_c[0]
+    cy = int(dev.coords[1]) - min_c[1]
+    cz = int(dev.coords[2]) - min_c[2]
+    if grid[cx, cy, cz] is not None:
+      raise ValueError(f"Duplicate 3D device coordinate ({cx}, {cy}, {cz}) for device {dev!r}.")
+    grid[cx, cy, cz] = dev
+
+  # Closed no-wrap 1-hop Hamiltonian cycle on even-X x Z (X >= 2, Z >= 2):
+  # (0, 0..Z-1) -> (1, Z-1..1) -> (2, 1..Z-1) -> ... -> (X-1, Z-1..0) -> (X-2..1, 0) -> (0, 0).
+  cycle_xz: list[tuple[int, int]] = [(0, z) for z in range(dim_z)]
+  for x in range(1, dim_x - 1):
+    z_range = range(dim_z - 1, 0, -1) if (x % 2 == 1) else range(1, dim_z)
+    cycle_xz.extend((x, z) for z in z_range)
+  cycle_xz.extend((dim_x - 1, z) for z in range(dim_z - 1, -1, -1))
+  cycle_xz.extend((x, 0) for x in range(dim_x - 2, 0, -1))
+
+  ring_2d = np.empty((outer_sz, inner_sz), dtype=object)
+  for y in range(dim_y):
+    for idx, (cx, cz) in enumerate(cycle_xz):
+      ring_2d[y, idx] = grid[cx, y, cz]
+
+  stats = verify_single_tc_snake_rings(ring_2d, (dim_x, dim_y, dim_z), min_c)
+  if stats["outer_max_hops"] > 1 or stats["inner_max_hops"] > 1 or stats["outer_diag_jumps"] or stats["inner_diag_jumps"]:
+    raise ValueError(f"custom_mesh={SINGLE_TC_SNAKE_Y_XZ!r} failed raw no-wrap 1-hop verification: {stats}")
+  return ring_2d, stats
+
+
+def build_single_tc_snake_device_mesh(
+    ici_shape: Sequence[int],
+    dcn_shape: Sequence[int] | None,
+    devices: Sequence[Any],
+    *,
+    process_is_granule: bool = False,
+    should_sort_granules_by_key: bool = True,
+) -> tuple[np.ndarray, dict[str, Any]]:
+  """Builds a single- or multi-slice `single_tc_snake_y_xz` device array and returns `(device_array, ring_stats)`."""
+  ici_tuple = tuple(int(dim) for dim in ici_shape)
+  non_unit = [dim for dim in ici_tuple if dim != 1]
+  if len(non_unit) != 2:
+    raise ValueError(
+        f"custom_mesh={SINGLE_TC_SNAKE_Y_XZ!r} requires exactly 2 non-unit ICI mesh axes, got ici_shape={ici_tuple}."
+    )
+  outer_sz, inner_sz = non_unit
+  dcn_tuple = tuple(int(d) for d in dcn_shape) if dcn_shape is not None else (1,) * len(ici_tuple)
+  num_dcn = math.prod(dcn_tuple)
+  attr = "process_index" if process_is_granule else "slice_index"
+  if num_dcn > 1 and any(not hasattr(d, attr) for d in devices):
+    raise ValueError(f"Device {devices[0]!r} is missing `{attr}` required for multi-slice custom_mesh.")
+
+  if num_dcn > 1:
+    granule_dict: dict[Any, list[Any]] = collections.defaultdict(list)
+    for dev in devices:
+      granule_dict[getattr(dev, attr)].append(dev)
+    keys = sorted(granule_dict.keys()) if should_sort_granules_by_key else list(granule_dict.keys())
+    granules = [granule_dict[k] for k in keys]
+  else:
+    granules = [list(devices)]
+  if num_dcn != len(granules):
+    raise ValueError(f"Number of slices ({len(granules)}) must equal product of dcn_shape {dcn_tuple}.")
+
+  per_granule: list[np.ndarray] = []
+  agg_stats: dict[str, Any] = {}
+  for granule in granules:
+    ring_2d, s = _build_single_slice_single_tc_snake_rings(granule, outer_sz, inner_sz)
+    per_granule.append(ring_2d.reshape(ici_tuple))
+    if not agg_stats:
+      agg_stats = dict(s)
+    else:
+      agg_stats["outer_max_hops"] = max(agg_stats["outer_max_hops"], s["outer_max_hops"])
+      agg_stats["inner_max_hops"] = max(agg_stats["inner_max_hops"], s["inner_max_hops"])
+      agg_stats["outer_diag_jumps"] += s["outer_diag_jumps"]
+      agg_stats["inner_diag_jumps"] += s["inner_diag_jumps"]
+
+  if len(per_granule) == 1:
+    return per_granule[0], agg_stats
+
+  ndim = len(ici_tuple)
+  stacked = np.stack(per_granule, axis=0)
+  interleaved = stacked.reshape(*dcn_tuple, *ici_tuple).transpose(
+      tuple(val for i in range(ndim) for val in (i, i + ndim))
+  )
+  return interleaved.reshape(tuple(d * m for d, m in zip(dcn_tuple, ici_tuple))), agg_stats
+
+
 def create_custom_device_mesh(
     mesh_shape: Sequence[int],
     dcn_mesh_shape: Sequence[int],
@@ -686,7 +845,22 @@ def create_custom_device_mesh(
     process_is_granule: bool = False,
     should_sort_granules_by_key: bool = True,
 ) -> np.ndarray:
-  """Custom device mesh for 64x4 ici parallelism"""
+  """Creates a custom device mesh for the requested strategy."""
+  if custom_strategy == SINGLE_TC_SNAKE_Y_XZ:
+    device_mesh, stats = build_single_tc_snake_device_mesh(
+        mesh_shape,
+        dcn_mesh_shape,
+        devices,
+        process_is_granule=process_is_granule,
+        should_sort_granules_by_key=should_sort_granules_by_key,
+    )
+    max_logging.log(
+        f"custom_mesh={SINGLE_TC_SNAKE_Y_XZ} grid={stats['grid']} ring={stats['ring_shape']} "
+        f"raw_nowrap_hops=(outer={stats['outer_max_hops']}, inner={stats['inner_max_hops']}) "
+        f"diag_jumps=(outer={stats['outer_diag_jumps']}, inner={stats['inner_diag_jumps']})"
+    )
+    return device_mesh
+
   assert len(devices) % 256 == 0, f"This custom mesh is not valid for {len(devices)} devices"
   attr = "process_index" if process_is_granule else "slice_index"
   if not hasattr(devices[0], attr):
@@ -720,6 +894,15 @@ def is_valid_custom_mesh(ici_parallelism, strategy):
   """Checks if the given strategy and ICI parallelism are valid."""
   if not strategy:
     return False
+
+  if strategy == SINGLE_TC_SNAKE_Y_XZ:
+    non_unit = [int(dim) for dim in ici_parallelism if int(dim) != 1]
+    if len(non_unit) == 2 and non_unit[0] == 2:
+      return True
+    raise ValueError(
+        f"Invalid custom_mesh:{strategy} chosen for ICI mesh shape {ici_parallelism}; "
+        "expected exactly 2 non-unit axes with outer==2."
+    )
 
   valid_strategies = {
       HYBRID_RING_64X4: [1, 4, 64],
