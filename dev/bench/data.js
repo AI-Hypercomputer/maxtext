@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797453853928,
+  "lastUpdate": 1797468476788,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -91743,6 +91743,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Count",
             "value": 467,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Surbhi Jain",
+            "username": "SurbhiJainUSC",
+            "email": "sjsurbhi@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "90f5f6e1627ffafa45a5027a2d19fea3bef5c13b",
+          "message": "m3 MoE: per-family MoE defaults on `ModelConfig`; kernel stops being a family constant.\n\n* `ModelConfig` methods:\n  * `default_moe_kernel()`: platform-independent kernel used when `TrainingConfig.moe.kernel` is None (`gmm_v2` for DeepSeek-V3, Qwen3-MoE, GLM-5.3-Flash and Qwen3.8-Flash-Next; `ragged_dot` for GraniteMoE; None for dense families).\n  * `num_routed_experts()`: reads each family's own field (`num_experts`, `n_routed_experts`, `num_local_experts`; 0 for dense families).\n* The kernel booleans leave the GLM-5, GraniteMoE and Qwen3.8 `PYCONFIG_CONSTANTS`. `to_pyconfig_dict()` emits all four booleans via `kernel_pyconfig_flags(default_moe_kernel())` (including all four booleans for `dense`), so `base.yml` runs of the YAML-free models pick the same kernel as before.\n* `validate_training_config` checks the resolved kernel against the mesh (`ragged_dot` needs `expert` = `tensor` = `tensor_sequence` = 1 unless the family supports sharded `ragged_dot`; `use_ragged_sort` needs `gmm_v2` or `tokamax`) and rejects non-default `TrainingConfig.moe` settings on dense models (`num_routed_experts() == 0`).\n* `from_pyconfig` bridge: with the constants gone, explicit kernel booleans are a per-run choice for every MoE family (e.g. `use_gmm_v2=false` gives GLM-5 `tokamax`); the result is `kernel=None` when it equals the family default, while dense models continue to fail closed on MoE flags.\n\nPiperOrigin-RevId: 1046565695",
+          "timestamp": "2026-12-17T00:25:27Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/90f5f6e1627ffafa45a5027a2d19fea3bef5c13b"
+        },
+        "date": 1797468475911,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 221.0909999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 255.19599999999988,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 65,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1585.0600000000002,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 146.5619999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 15,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 279.03999999999996,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 184,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1717.0229999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 433,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1448.307,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 406.9180000000001,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 184,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1736.955,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 470,
             "unit": "count"
           }
         ]
