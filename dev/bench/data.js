@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797511047386,
+  "lastUpdate": 1797525675862,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -92186,6 +92186,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1899.9400000000003,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 517,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "94296527528ae8fca9d66afd37063e2cda7fda00",
+          "message": "perf(fsdp_prefetch,moe): end-to-end zero-copy FP8 MoE weight passthrough for moe_use_fused_gmm3d\n\nKeep FSDP-prefetched `float8_e4m3fn` routed-expert weights (`wi`, `wo`) in FP8\nend-to-end from `fsdp_prefetch` through `RoutedMoE` into `moe_fused_gmm3d` when\nboth `prefetch_fsdp_fp8_weights=True` and `moe_use_fused_gmm3d=True`, eliminating\nthe redundant dequantize-to-bf16/f32 + re-quantize roundtrip while preserving\nfull-precision weight gradients:\n\n- `fsdp_prefetch.py` & `fsdp_prefetch_inhomogeneous.py`: track\n  `moe_use_fused_gmm3d` in `_PrefetchCtx` and skip dequantization in\n  `_unpack_fp8_weights` for routed-expert `wi`/`wo` leaves\n  (`_is_fused_gmm3d_fp8_leaf`, excluding dense `*.kernel` and `shared_experts`).\n  Cast reduced weight gradients to `params` leaf dtype in `write()` (homogeneous)\n  and `_custom_vjp_nested_prefetch_pipeline_bwd` (inhomogeneous non-deferred) so\n  `bfloat16` expert gradients accumulate cleanly into `float32` master-weight\n  gradient buffers. Behavior when `moe_use_fused_gmm3d=False` or for non-gmm3d\n  leaves is unchanged.\n- `moe.py`: guard `_maybe_native_gmm_weight` and both EP=1 (`fused_moe_experts`)\n  and EP>1 (`fused_moe_experts_ep`) calls in `fused_gmm3d_experts` so weights\n  already arriving in `weight_qtype` (`float8_e4m3fn`) bypass `.astype(self.dtype)`,\n  raising `ValueError` if an FP8 weight arrives with a mismatched dtype.\n- `moe_fused_gmm3d.py`: skip `static_quantize` in `quantize_and_gather_weight`\n  when `w_local.dtype == qtype`, and add `_weight_grad_dtype` in\n  `reduce_scatter_weight_grad`, `reduce_scatter_split_wi_grad`, and\n  `_run_gate_wgrad` so weight gradients are never cast to unscaled 8-bit float.\n- Unit tests (`moe_fused_gmm3d_test.py`, `fsdp_prefetch_test.py`): verify no\n  double-scaling in `quantize_and_gather_weight`, non-FP8 gradient dtypes in\n  reduce-scatter helpers, bit-exact `jax.value_and_grad` parity on\n  `fused_moe_experts` with pre-quantized FP8 weights, leaf-matcher coverage,\n  and end-to-end `RoutedMoE` + `fsdp_prefetch` HLO + forward/backward parity\n  for both `float32` and `bfloat16` master weights.\n\nFollow-up addressing the 3 review items from [internal link].\n\nPiperOrigin-RevId: 1046900806",
+          "timestamp": "2026-12-17T09:26:25Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/94296527528ae8fca9d66afd37063e2cda7fda00"
+        },
+        "date": 1797525675085,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 225.86499999999998,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 260.719,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 65,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1595.835,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 153.0629999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 15,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 282.084,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 184,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1893.9329999999993,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 480,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1438.079,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 410.54300000000006,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 184,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1894.6989999999994,
             "unit": "sec"
           },
           {
