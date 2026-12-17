@@ -1586,7 +1586,8 @@ diloco_learner_slice_axis: "data"
 diloco_learner_slice_poll_seconds: 10.0
 # How many of its slices a learner may train on besides all of them. Losing some slices, it keeps training in place on the
 # largest allowed count of its healthy ones, and grows back once they return. Needs synthetic data or grain's
-# ElasticIterator; every count must divide the learner's batch and every dimension sharded over the slice axis.
+# ElasticIterator without packing or a mixture; every count must divide the learner's batch and every dimension sharded
+# over the slice axis.
 diloco_learner_allowed_slice_counts: []
 
 

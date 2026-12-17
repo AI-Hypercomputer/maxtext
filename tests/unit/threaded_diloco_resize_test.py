@@ -44,6 +44,7 @@ from maxtext.trainers.diloco.decoupled.elastic_learner import LearnerElasticMana
 from maxtext.trainers.diloco.decoupled.mailbox import InterThreadChannel
 from maxtext.trainers.diloco.decoupled.minimum_ready_policy import MinimumReadySyncerPolicy
 from maxtext.trainers.diloco.decoupled.peer_recovery import PeerRecoveryCoordinator
+from maxtext.trainers.diloco.decoupled.timestamps import UNINITIALIZED_STEP
 from maxtext.trainers.diloco.utils import fragment_transfer
 from maxtext.trainers.diloco.utils.fragmenter import FragmentedTreeManipulator
 from maxtext.trainers.pre_train import train
@@ -228,6 +229,7 @@ class MoveToResizedMeshTest(parameterized.TestCase):
 _NUM_LEARNERS = 2
 _TIMEOUT_SECONDS = 60
 _TOKENS_PER_DEVICE_STEP = 64  # per_device_batch_size=1 times max_target_length=64.
+_PEER_RECOVERY_NEEDED = threaded_diloco._PeerRecoveryNeeded  # pylint: disable=protected-access
 
 
 def _slice_down():
@@ -278,11 +280,17 @@ def _argv(output_dir, slice_axis, *extra):
 class _ResizeRun:
   """Runs train.py, takes slices of learner 1 down right after its send `fail_send`, and records what the run did.
 
-  Every device is a fake slice. A lost slice comes back once the syncer has merged `merges_before_return` of learner
-  1's sends from fewer slices (or, with `return_on_quarantine`, once learner 1 went offline). Learner 1 then waits at
-  its step boundaries for its pending health check, so that it grows within two boundaries: no sleep times it. Events
-  order the rest too: the syncer pulls learner 1's send `fail_send` only once learner 1 has resized or recovered, and
-  learner 1 sends again only once that send is in a decision (unless it went offline), so that it is not superseded.
+  Every device is a fake slice; learner 1 loses its second one, all of them (`lost="all"`) or none (`lost="none"`: a
+  slice-down error with every slice healthy). With `fail_in_step`, the slice-down is raised instead by the train step
+  after the send, once it consumed (was donated) its input, as when a slice dies during a step on hardware; with
+  `offline_at_failure`, the syncer takes learner 1 offline as it fails, as when it hits the lost host first.
+
+  A lost slice comes back once the syncer has merged `merges_before_return` of learner 1's sends from fewer slices (or,
+  with `return_on_quarantine`, once learner 1 went offline). Learner 1 then waits at its step boundaries for its pending
+  health check, so that it grows within two boundaries: no sleep times it. Events order the rest too (except with
+  `fail_in_step`, where learner 1 may need the outer step of that send to start the failing step): the syncer pulls
+  learner 1's send `fail_send` only once learner 1 has resized or recovered, and learner 1 sends again only once that
+  send is in a decision (unless it went offline), so that it is not superseded.
 
   Attributes:
     loops: Learner -> its train loops.
@@ -298,10 +306,22 @@ class _ResizeRun:
     logged: Learner -> train steps logged.
   """
 
-  def __init__(self, test, *, slice_axis="data", lose_all=False, fail_send=3, merges_before_return=2):
+  def __init__(
+      self,
+      test,
+      *,
+      slice_axis="data",
+      lost="one",
+      fail_in_step=False,
+      offline_at_failure=False,
+      fail_send=3,
+      merges_before_return=2,
+  ):
     self._test = test
     self.slice_axis = slice_axis
-    self._lose_all = lose_all
+    self._lost = lost
+    self._fail_in_step = fail_in_step
+    self._offline_at_failure = offline_at_failure
     self.fail_send = fail_send
     self.merges_before_return = merges_before_return
     self.return_on_quarantine = False
@@ -313,6 +333,14 @@ class _ResizeRun:
     self.decisions, self.outer_steps, self.quarantines, self.recoveries, self.rejoins, self.saves = ([] for _ in range(6))
     self.calls, self.batches = collections.Counter(), collections.Counter()
     self._sending = threading.local()  # The train loop that sends on this thread, and its host parameters.
+
+  def _fail(self, learner):
+    """Takes learner 1's slices down and raises the slice-down; `learner` (if given) may first be taken offline."""
+    with self._cv:
+      self._down.update({"one": self._devices[1][1:], "all": self._devices[1], "none": []}[self._lost])
+    if self._offline_at_failure:
+      learner.syncer.take_offline(1)
+    raise _slice_down()
 
   def downsized_sends(self):
     """Learner 1's sends from fewer slices, by `id` of their envelope."""
@@ -341,7 +369,11 @@ class _ResizeRun:
 
       def train_step(state, batch):
         self.calls[idx] += 1
-        return p_train(state, batch)
+        out = p_train(state, batch)
+        if self._fail_in_step and idx == 1 and self.calls[1] == self.fail_send + 1:
+          jax.block_until_ready(out)  # Its input state was donated to the step.
+          self._fail(None)
+        return out
 
       return train_step, p_eval
 
@@ -361,9 +393,10 @@ class _ResizeRun:
               learner.config.global_batch_size_to_train_on,
           )
       )
-      self.transports[idx].append(
-          (learner.syncer.links[idx] is learner.link, loop.snapshots._host_mesh == learner.link.cpu_mesh)
-      )
+      transport = (learner.syncer.links[idx] is learner.link, loop.snapshots._host_mesh == learner.link.cpu_mesh)
+      self.transports[idx].append(transport)
+      if transport != (True, True):  # Stops the run at once: reading sends where they are not would fail later.
+        raise AssertionError(f"Learner {idx}'s link or staged sends are not on its mesh: {transport}.")
       real_load = loop.data_loader.load_next_batch
       if not getattr(real_load, "counted", False):  # A loader a resize did not replace is counted once.
 
@@ -379,7 +412,7 @@ class _ResizeRun:
       idx = loop.learner.learner_idx
       self._sending.loop = loop
       self._sending.params = _host_state(loop._params()) if idx == 1 else None
-      if idx == 1 and len(self.sends[1]) == self.fail_send:  # Its first send since the failure.
+      if idx == 1 and len(self.sends[1]) == self.fail_send and not self._fail_in_step:  # Its first since the failure.
         with self._cv:
           failed = self.sends[1][self.fail_send - 1][0]
           self._cv.wait_for(
@@ -389,10 +422,8 @@ class _ResizeRun:
               _TIMEOUT_SECONDS,
           )
       real_send(loop)
-      if idx == 1 and len(self.sends[1]) == self.fail_send:  # The send is posted, its snapshot staged and unpulled.
-        with self._cv:
-          self._down.update(self._devices[1] if self._lose_all else self._devices[1][1:])
-        raise _slice_down()
+      if idx == 1 and len(self.sends[1]) == self.fail_send and not self._fail_in_step:  # Its snapshot is unpulled.
+        self._fail(loop.learner)
 
     def learner_envelope(learner_id, timestamp, payload=None):
       envelope = real_envelope(learner_id, timestamp, payload)
@@ -427,7 +458,11 @@ class _ResizeRun:
     def pull(syncer, decision, offline_counts):
       envelope = decision.participating_envelopes.get(1)
       with self._cv:
-        held = len(self.sends[1]) >= self.fail_send and envelope is self.sends[1][self.fail_send - 1][0]
+        held = (
+            not self._fail_in_step
+            and len(self.sends[1]) >= self.fail_send
+            and envelope is self.sends[1][self.fail_send - 1][0]
+        )
         if held:  # Staged before the failure, it is read from where the learner moved it, if it did.
           self._cv.wait_for(lambda: self._aborted or len(self.loops[1]) > 1, timeout=_TIMEOUT_SECONDS)
       return real_pull(syncer, decision, offline_counts)
@@ -597,6 +632,9 @@ class ResizeEndToEndTest(parameterized.TestCase):
     )
     self.assertEqual(run.logged[1], list(range(len(run.logged[1]))))
     self.assertEqual(run.batches, run.calls)
+    # Back on all of its slices, it trains with its first compiled steps and transfer again.
+    self.assertEqual((grown.p_train_step, grown.transfer), (first.p_train_step, first.transfer))
+    self.assertIsNot(small.transfer, first.transfer)
     self.assertIs(small.snapshots, first.snapshots)  # Its staged sends moved with it, and the syncer follows it.
     self.assertEqual(run.transports[1], [(True, True)] * 3)
     self.assertTrue(all(1 in d.participating_envelopes for d in run.decisions))  # M = K: it never went offline.
@@ -619,12 +657,74 @@ class ResizeEndToEndTest(parameterized.TestCase):
     self.assertNotIn(id(run.sends[1][run.fail_send - 1][0]), merged)  # Dropped as it went offline.
 
   def test_a_loss_below_every_allowed_count_still_recovers_from_a_peer(self):
-    run = _ResizeRun(self, lose_all=True)
+    run = _ResizeRun(self, lost="all")
     run.return_on_quarantine = True
     run.run()
     self.assertEqual([(i, type(e)) for i, e in run.quarantines], [(1, jax.errors.JaxRuntimeError)])
     self.assertEqual((run.recoveries, run.rejoins), ([(1, 0)], [1]))
     self.assertEqual(run.meshes[1], [(2, 2, 1.0, 2), (2, 2, 1.0, 2)])  # Its slices were back: it kept its mesh.
+
+  @parameterized.named_parameters(
+      # A slice lost during a step: the step consumed its input, so the learner's state is lost.
+      ("step_consumed_its_input", {"fail_in_step": True}, None, jax.errors.JaxRuntimeError, "small"),
+      ("syncer_took_it_offline", {"offline_at_failure": True}, None, jax.errors.JaxRuntimeError, "small"),
+      ("no_slice_is_down", {"lost": "none"}, None, jax.errors.JaxRuntimeError, "full"),
+      ("staged_send_cannot_move", {}, "relocate", jax.errors.JaxRuntimeError, "small"),
+      ("rebuild_fails", {}, "rebuild", jax.errors.JaxRuntimeError, "small"),
+      ("grow_cannot_reshard", {}, "grow", _PEER_RECOVERY_NEEDED, "grown"),
+  )
+  def test_a_resize_that_cannot_go_on_in_place_recovers_from_a_peer(self, run_kwargs, broken, cause, path):
+    """Learner 1 goes offline, copies learner 0's state onto its healthy slices, and the run completes."""
+    first_call = []  # What the broken call got or raised, once it was made.
+    if broken == "relocate":
+      real_relocate = HostSnapshotStore.relocate
+
+      def cannot_move(tree, mesh):
+        del tree, mesh
+
+      def relocate(store, params, mesh, move):
+        if not first_call:  # A staged send that cannot move (e.g. only a lost host held it).
+          first_call.append(mesh)
+          move = cannot_move
+        return real_relocate(store, params, mesh, move)
+
+      self.enter_context(mock.patch.object(HostSnapshotStore, "relocate", relocate))
+    elif broken == "rebuild":
+      real_resize, error = threaded_diloco.resize_train_data, _slice_down()
+
+      def resize_train_data(*args):
+        first_call.append(error)
+        if len(first_call) == 1:
+          raise error
+        return real_resize(*args)
+
+      self.enter_context(mock.patch.object(threaded_diloco, "resize_train_data", resize_train_data))
+    elif broken == "grow":
+      real_move = threaded_diloco.move_to_resized_mesh
+
+      def move_to_resized_mesh(tree, mesh, *, use_pathways):
+        grows = jax.tree.leaves(tree)[0].sharding.mesh.size < mesh.size
+        if grows and not first_call:
+          first_call.append(mesh)
+          return None  # A slice that holds a shard of its state went down again.
+        return real_move(tree, mesh, use_pathways=use_pathways)
+
+      self.enter_context(mock.patch.object(threaded_diloco, "move_to_resized_mesh", move_to_resized_mesh))
+    run = _ResizeRun(self, **run_kwargs).run()
+
+    self.assertEqual([(i, type(e)) for i, e in run.quarantines], [(1, cause)])
+    if broken == "rebuild":
+      self.assertIs(run.quarantines[0][1], first_call[0])
+    self.assertEqual((run.recoveries, run.rejoins), ([(1, 0)], [1]))
+    full, small = (2, 2, 1.0, 2), (1, 1, 0.5, 1)
+    # Per train loop, whether it starts a new incarnation (its start, or a recovery) rather than going on in place.
+    expected = {
+        "small": ([full, small, full], [True, True, False]),  # Recovered onto one slice, grown back in place.
+        "full": ([full, full], [True, True]),  # Recovered on its unchanged mesh.
+        "grown": ([full, small, full], [True, False, True]),  # Shrunk in place, recovered onto both slices.
+    }[path]
+    self.assertEqual((run.meshes[1], [loop.start_last_sent == UNINITIALIZED_STEP for loop in run.loops[1]]), expected)
+    self._assert_outer_steps_match_a_host_reference(run)
 
   def test_a_downsized_learners_checkpoint_restores_onto_its_full_mesh(self):
     run = _ResizeRun(self).run("enable_checkpointing=true", "checkpoint_period=1")
@@ -683,16 +783,19 @@ class ResizeDataTest(parameterized.TestCase):
       return types.SimpleNamespace(dataset_type="grain", global_batch_size_to_load=batch)
 
     iterator, _, _, _ = source.create_train_data(config(2), full, None, None)
-    read = []
+    read, old_eval_iterators = [], []
     for mesh, batch, steps in ((full, 2, 2), (small, 1, 3), (full, 2, 2)):
       if read:
-        iterator, _, _ = threaded_diloco.resize_train_data(config(batch), mesh, iterator)
+        old_eval_iterators.append(mock.Mock(name="eval_iterator"))
+        iterator, _, _ = threaded_diloco.resize_train_data(config(batch), mesh, iterator, old_eval_iterators[-1])
       for _ in range(steps):
         rows = next(iterator)["inputs"]
         self.assertEqual((rows.shape[0], rows.sharding.mesh), (batch, mesh))
         read.extend(np.asarray(rows)[:, 0].tolist())
     # The learner's own data shard (every K-th example), in order, each example once, as without resizes.
     self.assertEqual(read, list(range(1, 1 + _NUM_LEARNERS * 11, _NUM_LEARNERS)))
+    for old in old_eval_iterators:
+      old.close.assert_called_once_with()
 
 
 _GRAIN_ELASTIC = {
@@ -702,6 +805,36 @@ _GRAIN_ELASTIC = {
     "grain_use_elastic_iterator": True,
     "packing": False,
 }
+# Grain's ElasticIterator over an IterDataset (packing or a mixture) needs these to pass the other validators.
+_GRAIN_ITER_DATASET = {**_GRAIN_ELASTIC, "grain_worker_count": 0, "elastic_backup_kind": "checkpoint"}
+
+
+class UpsizeCheckTest(parameterized.TestCase):
+  """A downsized learner's check, at a step boundary, for slices back."""
+
+  def _loop(self, probe_error):
+    """A train loop whose finished health check raised `probe_error`, of a learner that may grow."""
+    loop = threaded_diloco._TrainLoop.__new__(threaded_diloco._TrainLoop)  # pylint: disable=protected-access
+    loop.learner = types.SimpleNamespace(
+        may_upsize=lambda returned=None: returned is None or bool(returned),
+        channel=InterThreadChannel(1),
+        elastic=types.SimpleNamespace(probe_inactive_slices=frozenset),  # None back.
+    )
+    loop.config = types.SimpleNamespace(diloco_learner_slice_poll_seconds=0.001)
+    loop.probe_pool = concurrent.futures.ThreadPoolExecutor(1)
+    self.addCleanup(loop.probe_pool.shutdown)
+    loop._probe, loop._next_probe = concurrent.futures.Future(), 0.0  # pylint: disable=protected-access
+    loop._probe.set_exception(probe_error)  # pylint: disable=protected-access
+    return loop
+
+  def test_a_check_that_hits_a_slice_still_down_finds_none_back(self):
+    loop = self._loop(_slice_down())
+    self.assertFalse(loop._upsize_due())  # pylint: disable=protected-access
+    self.assertEqual(loop._probe.result(timeout=10), frozenset())  # pylint: disable=protected-access  # It checks again.
+
+  def test_another_failure_of_the_check_is_raised(self):
+    with self.assertRaisesRegex(ValueError, "health check failed"):
+      self._loop(ValueError("health check failed"))._upsize_due()  # pylint: disable=protected-access
 
 
 class ResizeConfigTest(parameterized.TestCase):
@@ -725,6 +858,13 @@ class ResizeConfigTest(parameterized.TestCase):
           "grain_partial_loading",
           {**_GRAIN_ELASTIC, "expansion_factor_real_data": 0.5},
           "needs synthetic data or grain's ElasticIterator",
+      ),
+      # The packer's bins follow the per-host batch, which a resize changes: its state would not carry over.
+      ("grain_packing", {**_GRAIN_ITER_DATASET, "packing": True}, "set packing=False"),
+      (
+          "grain_mixture",
+          {**_GRAIN_ITER_DATASET, "grain_train_files": "/unused/a*.array_record;/unused/b*.array_record"},
+          "use no dataset mixture",
       ),
       ("repeated", {"diloco_learner_allowed_slice_counts": [1, 1]}, "repeated counts"),
   )
@@ -759,6 +899,15 @@ class ResizeConfigTest(parameterized.TestCase):
     self.assertEqual(manager.allowed_slice_counts, {1, 2})  # Its full count is always allowed.
     with self.assertRaisesRegex(ValueError, "on 1/2 of its slices trains on 1/2 of global_batch_size_to_train_on"):
       threaded_diloco.learner_elastic_manager(_config(**overrides, per_device_batch_size=0.5), 0, mesh)
+
+  def test_counts_must_split_the_slice_axis_evenly(self):
+    _skip_unless_four_devices(self)
+    d = jax.devices()
+    self.enter_context(mock.patch.object(pw_elastic, "get_slice_to_devices", lambda devices: {0: [d[0]], 1: d[1:3]}))
+    mesh = Mesh(np.array(d[:3]).reshape(3, 1), ("data", "fsdp"))  # Slice 0 holds one index of "data", slice 1 two.
+    config = _config(**self._PER_LEARNER, diloco_learner_allowed_slice_counts=[1])
+    with self.assertRaisesRegex(ValueError, r"split its 'data' axis of size 3 unevenly: it cannot train on 1 of them"):
+      threaded_diloco.learner_elastic_manager(config, 0, mesh)
 
   def test_counts_must_divide_every_dimension_sharded_over_the_slice_axis(self):
     _skip_unless_four_devices(self)

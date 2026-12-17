@@ -5302,8 +5302,9 @@ class DilocoParams(BaseModel):
           " besides all of them. A learner that loses some slices keeps training in place on the largest allowed"
           " count of its healthy ones (a smaller batch along diloco_learner_slice_axis, its tokens weighted"
           " accordingly), and grows back at a step boundary once they return; below every allowed count it recovers"
-          " from a peer. Needs synthetic data or grain's ElasticIterator (grain_use_elastic_iterator=True), and every"
-          " count must divide the learner's batch and every dimension sharded over diloco_learner_slice_axis."
+          " from a peer. Needs synthetic data or grain's ElasticIterator (grain_use_elastic_iterator=True, without"
+          " packing or a dataset mixture), and every count must divide the learner's batch and every dimension sharded"
+          " over diloco_learner_slice_axis."
       ),
   )
 
@@ -12054,6 +12055,17 @@ class MaxTextConfig(
               " (grain_use_elastic_iterator=True, expansion_factor_real_data -1 or 1), whose position carries over to"
               f" a smaller or larger batch; with dataset_type={self.dataset_type.value}, leave it empty: a learner"
               " trains on all of its slices."
+          )
+        if (
+            self.diloco_learner_allowed_slice_counts
+            and self.dataset_type == DatasetType.GRAIN
+            and (self.packing or is_grain_train_mixture(self))
+        ):
+          raise ValueError(
+              "diloco_learner_allowed_slice_counts needs grain's ElasticIterator over one global position: set"
+              " packing=False and use no dataset mixture. Their iterator state follows the per-host batch (e.g. the"
+              " number of packing bins), which a resize changes, so it would not carry over: rows would be repeated"
+              " or skipped, or the run would fail."
           )
         if len(set(self.diloco_learner_allowed_slice_counts)) != len(self.diloco_learner_allowed_slice_counts):
           raise ValueError(

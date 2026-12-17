@@ -80,27 +80,34 @@ Recovery (`minimum_ready` only: a lockstep learner cannot rejoin, so under `stre
 which `elastic_retry` may restart). With `elastic_enabled`, a slice-down of a learner's own devices
 (`elastic_learner.is_recoverable_slice_down_error`, at most `elastic_max_retries` times) quarantines that learner
 alone: it stops offering its state to peers, goes offline (quorums stop waiting for it) and drops its unmerged sends,
-while the other learners and the syncer keep going. It waits for all of its slices (`LearnerElasticManager`), copies
-the train state of the most up-to-date healthy peer (`peer_recovery.PeerRecoveryCoordinator`) onto its unchanged mesh,
-and rejoins with that peer's step count and a timestamp above everything the syncer merged from it. It keeps its
-compiled steps and its own controller-side data iterator, so it never repeats data; the batches of its lost, unmerged
-steps are skipped. A learner whose mailbox can no longer bring it up to date (`needs_peer_recovery`), or that the
-syncer took offline, recovers from a peer the same way, without waiting for slices. Every healthy learner serves
-recoveries at its step boundaries. If the syncer cannot read a participant's fragment because the participant went
-offline or its host went down, it merges without it and takes it offline; the syncer clock (which stays monotonic)
-still counts the dropped envelope as merged, so the budget counts up to one sync period of lost work per drop. Not
-recovered: a failure during setup, every learner down at once, and a colocated syncer's loss, i.e. of the CPUs of
-learner 0 (or, with `threaded_diloco_replicate_outer_step`, of any learner), which takes the outer state down; a
-dedicated syncer outlives every learner.
+while the other learners and the syncer keep going. It waits until the smallest allowed count of its slices is healthy
+(`LearnerElasticManager`; all of them unless `diloco_learner_allowed_slice_counts` allows fewer), copies the train
+state of the most up-to-date healthy peer (`peer_recovery.PeerRecoveryCoordinator`) onto its mesh over the largest
+allowed count of them, and rejoins with that peer's step count and a timestamp above everything the syncer merged from
+it. On an unchanged mesh it keeps its compiled steps and its own controller-side data iterator, so it never repeats
+data; on a resized one they are built again and its data reads on from the iterator's position (see below). The
+batches of its lost, unmerged steps are skipped. A learner whose mailbox can no longer bring it up to date
+(`needs_peer_recovery`), or that the syncer took offline, recovers from a peer the same way, without waiting for
+slices. Every healthy learner serves recoveries at its step boundaries. If the syncer cannot read a participant's
+fragment because the participant went offline or its host went down, it merges without it and takes it offline; the
+syncer clock (which stays monotonic) still counts the dropped envelope as merged, so the budget counts up to one sync
+period of lost work per drop. Not recovered: a failure during setup, every learner down at once, and a colocated
+syncer's loss, i.e. of the CPUs of learner 0 (or, with `threaded_diloco_replicate_outer_step`, of any learner), which
+takes the outer state down; a dedicated syncer outlives every learner.
 
 Elastic resize (`diloco_learner_allowed_slice_counts`, with per-learner elasticity): a slice-down that leaves a
 learner an allowed count of healthy slices shrinks it in place. It goes on training on them with its own state,
-timestamp and staged sends, carried over from its kept slices, so it stays online as the same incarnation (if
-something it holds was sharded over or lost with the lost slices, it recovers from a peer onto them instead). Its batch,
-and so its steps' tokens (its token weights and the iso_tokens budget), follow its share of its slices; its Grain
-`ElasticIterator` reads on from its position. Once its slices return it grows back at a step boundary, resharding its
-own state. Its fragments keep the 1-D order of its full-size mesh on the wire (`FragmentTransfer.wire_layout`), so they
-merge bit for bit with its full-size peers'.
+timestamp and staged sends, carried over from its kept slices, so it stays online as the same incarnation. That needs
+what it holds to be intact on its kept slices: true of a loss it notices between steps or while idle at its overlap
+bound. A slice lost during a step usually also loses the step's input (donated to it), and whatever it held sharded over
+or only on the lost slices is gone: it then recovers from a peer onto its kept slices instead. Its batch, and so its
+steps' tokens (its token weights and the iso_tokens budget), follow its share of its slices; its Grain `ElasticIterator`
+reads on from its position. Once its slices return it grows back at a step boundary, resharding its own state. Its
+fragments keep the 1-D order of its full-size mesh on the wire (`FragmentTransfer.wire_layout`), so they merge bit for
+bit with its full-size peers'. The syncer may still pull a send the learner staged before the loss from the lost hosts,
+before the learner moved it: it then takes the learner offline, which recovers from a peer. A colocated syncer on the
+lost hosts' CPUs (learner 0's, or any learner's with `threaded_diloco_replicate_outer_step`, the default) still loses
+the outer state, as above.
 
 The run's outputs with fixed file names or process-wide state (metrics file, GCS metrics, wandb, ML diagnostics,
 profiles and goodput) are written by one learner at a time (`RunOutputs`): learner 0 unless it is recovering.
@@ -127,10 +134,12 @@ import jax
 from jax.experimental import colocated_python
 import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding
+from jaxtyping import PyTree
 import numpy as np
 from pathwaysutils.elastic import elastic as pw_elastic
 
 from maxtext.common import metric_logger
+from maxtext.common.data_loader import DataLoader
 from maxtext.common import profiler
 from maxtext.common.goodput import GoodputEvent, RECORD_JOB_END_TIME, maybe_record_goodput, record_goodput
 from maxtext.configs.types import ProfilerType
@@ -1145,7 +1154,7 @@ class OuterSyncer:
       for fragment_idx in range(self.num_fragments):
         local = handshake.materialize(fragment_idx, self.links[seed].cpu_mesh)
         for target, mesh in enumerate(self.target_meshes):  # A stacked target holds one replica per cell.
-          outer = self._onto(seed, local, mesh)
+          outer = self._onto(self.links[seed], local, mesh)
           self._outer[(fragment_idx, target)] = outer
           self._trace[(fragment_idx, target)] = _zeros_like(outer)
     # The seed learner's first train step, which starts once the seed is published, donates the parameters just read.
@@ -1186,9 +1195,10 @@ class OuterSyncer:
     pulled = [{} for _ in self.target_meshes]
     for learner, envelope in decision.participating_envelopes.items():
       try:
-        local = envelope.payload.materialize(decision.fragment_id, self.links[learner].cpu_mesh, owned=False)
+        link = self.links[learner]  # Read once: the learner swaps in another once resized.
+        local = envelope.payload.materialize(decision.fragment_id, link.cpu_mesh, owned=False)
         copies = [
-            self._onto(learner, local, self.placement.target_mesh_for_learner(learner) if self.stacked else mesh)
+            self._onto(link, local, self.placement.target_mesh_for_learner(learner) if self.stacked else mesh)
             for mesh in self.target_meshes
         ]
       except SnapshotReleasedError:
@@ -1208,11 +1218,12 @@ class OuterSyncer:
       decision = _merging_only(decision, list(pulled[0]))
     return decision, pulled
 
+  @staticmethod
   def _onto(
-      self, learner: int, fragment: fragment_transfer.TransferFragment, mesh: Mesh
+      link: SyncerLink, fragment: fragment_transfer.TransferFragment, mesh: Mesh
   ) -> fragment_transfer.TransferFragment:
-    """`fragment`, on learner `learner`'s CPU devices, on syncer `mesh`: itself if it already is there, else a copy."""
-    return fragment if mesh == self.links[learner].cpu_mesh else self.links[learner].to_syncer(fragment, mesh)
+    """`fragment`, on the CPU devices of a learner's `link`, on syncer `mesh`: itself if already there, else a copy."""
+    return fragment if mesh == link.cpu_mesh else link.to_syncer(fragment, mesh)
 
   def _drain(self, fragment_idx: int) -> None:
     """Runs fragment `fragment_idx`'s oldest pending outer step; its lock keeps the fragment's outer steps in order."""
@@ -1370,29 +1381,41 @@ def learner_elastic_manager(config, learner_idx: int, mesh: Mesh) -> LearnerElas
   return manager
 
 
+# A learner's jitted train step, `(state, batch) -> (state, metrics)`, and eval step, `(state, batch) -> metrics`.
+TrainStep = Callable[[nnx.State, PyTree], tuple[nnx.State, PyTree]]
+EvalStep = Callable[[nnx.State, PyTree], PyTree]
+
+
 class _LoopParts(NamedTuple):
   """What a learner's train loops share until its mesh changes."""
 
-  p_train_step: Callable[..., Any]
-  p_eval_step: Callable[..., Any] | None
+  p_train_step: TrainStep
+  p_eval_step: EvalStep | None
   transfer: fragment_transfer.FragmentTransfer
   data_iterator: coordinated_checkpointing.DataIterator
-  data_loader: Any
-  eval_iterator: Any
+  data_loader: DataLoader
+  eval_iterator: coordinated_checkpointing.DataIterator
 
 
-def resize_train_data(config, mesh: Mesh, data_iterator: coordinated_checkpointing.DataIterator):
+def resize_train_data(
+    config,
+    mesh: Mesh,
+    data_iterator: coordinated_checkpointing.DataIterator,
+    eval_iterator: coordinated_checkpointing.DataIterator,
+) -> tuple[coordinated_checkpointing.DataIterator, coordinated_checkpointing.DataIterator, DataLoader]:
   """`(data_iterator, eval_iterator, data_loader)` of a learner resized onto `mesh`, reading on from `data_iterator`.
 
   `config` is its resized config, with its batch. A Grain `ElasticIterator`'s position is one example index, valid for
   any batch (its checkpoint contract): the new iterator reads its data shard on from where `data_iterator` stopped,
-  repeating and skipping nothing, and `data_iterator` is closed. Synthetic data has no position.
+  repeating and skipping nothing, and the old iterators are closed. Synthetic data has no position.
   """
-  new_iterator, eval_iterator, data_loader, _ = train_utils.create_train_data(config, mesh, None, None)
-  if config.dataset_type == "grain":  # The config allows only its ElasticIterator with resizes.
+  new_iterator, new_eval_iterator, data_loader, _ = train_utils.create_train_data(config, mesh, None, None)
+  if config.dataset_type == "grain":  # The config allows only its ElasticIterator over one position with resizes.
     new_iterator.dataloader.set_state(data_iterator.dataloader.get_state())
     data_iterator.close()
-  return new_iterator, eval_iterator, data_loader
+    if eval_iterator is not None:
+      eval_iterator.close()
+  return new_iterator, new_eval_iterator, data_loader
 
 
 class Learner:
@@ -1451,6 +1474,8 @@ class Learner:
     self._state_shardings = None
     self._jit_shardings = None
     self._wire: fragment_transfer.TransferLayout | None = None
+    # Its jitted steps and transfer on its full mesh, which it uses again once it grows back.
+    self._full_size_steps: tuple[TrainStep, EvalStep | None, fragment_transfer.FragmentTransfer] | None = None
     # With checkpointing, the run's checkpoint directory, its coordinated checkpointer while it runs, and the newest
     # snapshot step it saved (in any incarnation: a learner that recovers from a peer behind it crosses some of its
     # saved steps again).
@@ -1582,14 +1607,15 @@ class Learner:
       except BaseException as e:  # pylint: disable=broad-exception-caught
         if not self.admit_recovery(e):  # E.g. its slices went down again while it recovered: it recovers again.
           raise
-        if not self._offline:  # It failed while it resized in place: it recovers from a peer.
-          self.quarantine(e)
         failure = e
         continue
       failure = loop.run()
 
   def _next_loop(self, loop: "_TrainLoop", failure: BaseException) -> "_TrainLoop":
     """This learner's train loop after `loop` stopped for `failure`: resized in place, or recovered from a peer.
+
+    A learner still online (it failed in its train loop, or while it resized in place) shrinks in place if it may and
+    can, and else goes offline to recover.
 
     Raises:
       _RunComplete: The syncer decided its last outer step meanwhile.
@@ -1653,6 +1679,7 @@ class Learner:
       manipulator = FragmentedTreeManipulator.create(params, config)
       transfer = fragment_transfer.FragmentTransfer(manipulator, params, alpha=config.communication_overlapping_alpha)
       self._wire = transfer.wire_layout
+      self._full_size_steps = (p_train_step, p_eval_step, transfer)
       snapshots = self._snapshot_store(transfer, params)
       start_ts = self._handshake(params, manipulator, transfer)
       start_step, start_seen, start_last_sent = 0, INITIAL_STEP, UNINITIALIZED_STEP
@@ -1798,8 +1825,8 @@ class Learner:
       _RunComplete: The syncer decided its last outer step meanwhile.
     """
     before = self.elastic.active_slices
-    if self.learner_idx in self.syncer.policy.offline_learners:
-      return None
+    if loop.state is None or self.learner_idx in self.syncer.policy.offline_learners:
+      return None  # Its state moved in a resize that failed since, or the syncer took it offline.
     try:
       if not self.elastic.wait_for_slices(timeout=0.0, raise_if_aborted=self._raise_if_stopped) < before:
         return None
@@ -1824,6 +1851,8 @@ class Learner:
     except RecoveryTimeoutError:  # One of its slices went down too: it notices it in its next step.
       pass
     state = move_to_resized_mesh(loop.state, self.elastic.mesh, use_pathways=self._run_config.enable_single_controller)
+    if state is not None:
+      loop.state = None  # Its old buffers are freed once copied.
     resized = None if state is None else self._resized_loop(loop, state)
     if resized is None:  # It lost a slice meanwhile, with a shard of its state or of a staged send.
       failure = _PeerRecoveryNeeded(f"Learner {self.learner_idx} lost a slice while it grew.")
@@ -1834,14 +1863,20 @@ class Learner:
   def _resized_loop(self, loop: "_TrainLoop", state) -> "_TrainLoop | None":
     """The train loop going on from `loop` with `state`, already on the manager's (resized) mesh.
 
+    Its staged sends move first, and the syncer reads them over its new link right after: until then a pull reads a
+    send from where it was staged, e.g. from a lost host, which takes the learner offline.
+
     Returns None if its staged sends cannot move there.
     """
-    self._adopt_mesh(self.elastic.mesh)
-    with self.device_scope(), self.on_mesh():
-      if loop.snapshots is not None:
-        move = functools.partial(move_to_resized_mesh, use_pathways=self._run_config.enable_single_controller)
-        if not loop.snapshots.relocate(nnx.state(state.model, nnx.Param), self.link.cpu_mesh, move):
+    mesh = self.elastic.mesh
+    link = self.link if mesh == self.mesh else self.link.resized(mesh)
+    if loop.snapshots is not None:
+      move = functools.partial(move_to_resized_mesh, use_pathways=self._run_config.enable_single_controller)
+      with jax.default_device(mesh.devices.flat[0]), jax.set_mesh(mesh):
+        if not loop.snapshots.relocate(nnx.state(state.model, nnx.Param), link.cpu_mesh, move):
           return None
+    self._adopt_mesh(mesh, link)
+    with self.device_scope(), self.on_mesh():
       parts = self._parts_on_mesh(loop, state)
     max_logging.log(
         f"Threaded DiLoCo: learner {self.learner_idx} trains on slices {sorted(self.elastic.active_slices)} (mesh"
@@ -1865,8 +1900,11 @@ class Learner:
         start_last_sent=loop.last_sent,
     )
 
-  def _adopt_mesh(self, mesh: Mesh) -> None:
-    """Trains on `mesh`, a resize of its full mesh along its slice axis, from now on: its batch and link follow."""
+  def _adopt_mesh(self, mesh: Mesh, link: SyncerLink | None = None) -> None:
+    """Trains on `mesh`, a resize of its full mesh along its slice axis, from now on: its batch and `link` follow.
+
+    `link` (None: built here) carries its fragments to the syncer from now on.
+    """
     if mesh == self.mesh:
       return
     axis = self._run_config.diloco_learner_slice_axis
@@ -1874,32 +1912,47 @@ class Learner:
     self.config = make_learner_config(self._run_config, self.learner_idx, fraction)
     self.mesh = mesh
     self._state_shardings = shardings_on_mesh(self._state_shardings, mesh)
-    self.link = self.link.resized(mesh)
+    self.link = self.link.resized(mesh) if link is None else link
     self.syncer.replace_link(self.learner_idx, self.link)
 
   def _parts_on_mesh(self, loop: "_TrainLoop", state) -> "_LoopParts":
     """`loop`'s jitted steps, transfer and train data, built again if this learner's mesh is no longer `loop`'s.
 
     The model holds its mesh, so its graphdef is built again (abstractly) from `state` (concrete or abstract, on the
-    learner's mesh). The fragmenter is kept, so fragments keep their entries, and the transfer keeps the learner's
-    full-size wire layout. The train data goes on from `loop`'s position (`resize_train_data`).
+    learner's mesh); back on its full mesh, its first compiled steps and transfer serve again. The fragmenter is kept,
+    so fragments keep their entries, and the transfer keeps the learner's full-size wire layout. The train data goes on
+    from `loop`'s position (`resize_train_data`).
     """
     if self.mesh == loop.transfer.mesh:
       return _LoopParts(
           loop.p_train_step, loop.p_eval_step, loop.transfer, loop.data_iterator, loop.data_loader, loop.eval_iterator
       )
     config, mesh = self.config, self.mesh
-    init_state_fn, _ = train_utils.create_init_state_fn(config, mesh)
-    graphdef = nnx.graphdef(nnx.eval_shape(init_state_fn))
-    state_shardings, params_shardings = (s if s is None else shardings_on_mesh(s, mesh) for s in self._jit_shardings)
-    data_iterator, eval_iterator, data_loader = resize_train_data(config, mesh, loop.data_iterator)
-    p_train_step, p_eval_step = train_utils.jit_train_and_eval_step(
-        config, graphdef, mesh, state, state_shardings, self.train_step, self.eval_step, eval_iterator, params_shardings
-    )
-    params = nnx.state(state.model, nnx.Param)
-    transfer = fragment_transfer.FragmentTransfer(
-        loop.transfer.manipulator, params, alpha=config.communication_overlapping_alpha, wire=self._wire
-    )
+    # Under the setup lock: like setup_train_loop, which another learner may be running, this is not thread-safe.
+    with self.init_lock:
+      data_iterator, eval_iterator, data_loader = resize_train_data(config, mesh, loop.data_iterator, loop.eval_iterator)
+      if mesh == self._full_mesh:
+        p_train_step, p_eval_step, transfer = self._full_size_steps
+      else:
+        init_state_fn, _ = train_utils.create_init_state_fn(config, mesh)
+        graphdef = nnx.graphdef(nnx.eval_shape(init_state_fn))
+        shardings = (s if s is None else shardings_on_mesh(s, mesh) for s in self._jit_shardings)
+        state_shardings, params_shardings = shardings
+        p_train_step, p_eval_step = train_utils.jit_train_and_eval_step(
+            config,
+            graphdef,
+            mesh,
+            state,
+            state_shardings,
+            self.train_step,
+            self.eval_step,
+            eval_iterator,
+            params_shardings,
+        )
+        params = nnx.state(state.model, nnx.Param)
+        transfer = fragment_transfer.FragmentTransfer(
+            loop.transfer.manipulator, params, alpha=config.communication_overlapping_alpha, wire=self._wire
+        )
     return _LoopParts(p_train_step, p_eval_step, transfer, data_iterator, data_loader, eval_iterator)
 
   def _check_slice_counts(self, state) -> None:
@@ -2252,7 +2305,13 @@ class _TrainLoop:
       return False
     if self._probe is not None and self._probe.done():
       probe, self._probe = self._probe, None
-      if learner.may_upsize(probe.result()):
+      try:
+        returned = probe.result()
+      except jax.errors.JaxRuntimeError as e:  # The check itself hit a slice still down: none is back.
+        if not is_recoverable_slice_down_error(e):
+          raise
+        returned = frozenset()
+      if learner.may_upsize(returned):
         return True
     now = learner.channel.clock_fn()
     if self._probe is None and now >= self._next_probe:

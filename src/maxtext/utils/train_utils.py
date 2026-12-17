@@ -418,6 +418,9 @@ class _ReorderedDataIterator:
   def reset(self):
     self.data_iterator.reset()
 
+  def close(self):
+    self.data_iterator.close()
+
 
 def _reorder_data_iterator_for_loader(reorder_fn, data_iterator):
   """Wraps the data iterator, or each element of an iterator list, with the reorder view."""
