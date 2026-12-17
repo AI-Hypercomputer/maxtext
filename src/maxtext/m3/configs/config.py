@@ -284,7 +284,7 @@ class DataConfig(BaseModel):
 
   model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
 
-  dataset_type: Literal["synthetic", "synthetic_repeat", "tfrecord"] = "synthetic"
+  dataset_type: Literal["synthetic", "synthetic_repeat", "tfrecord", "lerobot"] = "synthetic"
   dataset_name: str = ""
   dataset_path: str = ""
   train_data_dir: str = ""
