@@ -242,6 +242,18 @@ class LearnerElasticManagerTest(parameterized.TestCase):
     self.assertEqual(self._wait(manager), {11, 12})
     self.assertEqual(manager.token_fraction, 0.5)  # 2 of 4 indices, though 2 of 3 slices.
 
+  def test_a_wait_for_given_slice_counts_overrides_the_allowed_ones(self):
+    now = [0.0]
+    manager = self._manager(0, clock_fn=lambda: now[0])  # It may train on 1 or 2 slices.
+    self.fake.down = {11}
+    with self.assertRaisesRegex(RecoveryTimeoutError, "it needs 2"):  # E.g. to set up on all of them.
+      manager.wait_for_slices(timeout=0.0, raise_if_aborted=lambda: None, slice_counts=(2,))
+    self.assertEqual(manager.active_slices, {10, 11})
+    self.fake.down = set()
+    self.assertEqual(self._wait(manager, slice_counts=(2,)), {10, 11})
+    with self.assertRaisesRegex(ValueError, "slice_counts must be counts in"):
+      self._wait(manager, slice_counts=(3,))
+
   def test_wait_times_out_per_injected_clock(self):
     now = [0.0]
 

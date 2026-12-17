@@ -96,9 +96,11 @@ batches of its lost, unmerged steps are skipped. A learner whose mailbox can no 
 slices. Every healthy learner serves recoveries at its step boundaries. If the syncer cannot read a participant's
 fragment because the participant went offline or its host went down, it merges without it and takes it offline; the
 syncer clock (which stays monotonic) still counts the dropped envelope as merged, so the budget counts up to one sync
-period of lost work per drop. Not recovered: a failure during setup, every learner down at once, and a colocated
-syncer's loss, i.e. of the CPUs of learner 0 (or, with `threaded_diloco_replicate_outer_step`, of any learner), which
-takes the outer state down; a dedicated syncer outlives every learner.
+period of lost work per drop. A slice-down while a learner sets up takes it offline too: it waits for all of its
+slices and sets up again, as a learner that sets up late (`Learner._set_up`). Not recovered: a failure during the setup
+of a learner restored from its own checkpoint, every learner down at once, and a colocated syncer's loss, i.e. of the
+CPUs of learner 0 (or, with `threaded_diloco_replicate_outer_step`, of any learner), which takes the outer state down;
+a dedicated syncer outlives every learner.
 
 Elastic resize (`diloco_learner_allowed_slice_counts`, with per-learner elasticity): a slice-down that leaves a
 learner an allowed count of healthy slices shrinks it in place. It goes on training on them with its own state,
@@ -1893,7 +1895,10 @@ class Learner:
 
   def _run(self) -> None:
     """Body of `run`: sets up this learner, then runs its train loop, and a new one after each recovery."""
-    loop = self._start()
+    try:
+      loop = self._set_up()
+    except _RunComplete:
+      return
     if self.restore is not None and self.learner_idx in self.restore.omitted:
       failure = _PeerRecoveryNeeded(f"Learner {self.learner_idx} was omitted from the checkpoint it restarts from.")
       self.quarantine(failure)  # Already offline; drops its handshake and its mailboxes' contents.
@@ -1930,6 +1935,37 @@ class Learner:
         return resized
       self.quarantine(failure)
     return self._recover(loop, failure)
+
+  def _set_up(self) -> "_TrainLoop":
+    """`_start`, again after each slice-down of this learner's own devices it recovers from (`admit_recovery`).
+
+    Meanwhile it is offline (`quarantine`), so that quorums and the seed do not wait for it, until all of its slices are
+    healthy: set up on fewer, its fragments would not have its full-size wire layout. It then comes back and sets up
+    again as a learner that sets up late, which catches up from the newest P updates, or recovers from a peer if its
+    mailbox reset dropped updates. One the restored snapshot omitted comes back through its peer recovery instead. A
+    learner restored from its own checkpoint does not retry: the syncer replays its in-flight updates, which going
+    offline would lose.
+
+    Raises:
+      _RunComplete: The syncer decided its last outer step while it waited for its slices.
+    """
+    while True:
+      try:
+        return self._start()
+      except BaseException as e:  # pylint: disable=broad-exception-caught
+        restored = self.restore is not None and self.learner_idx not in self.restore.omitted
+        if restored or not self.admit_recovery(e):
+          raise
+        failure = e
+      # Outside the `except` clause that caught `failure`, so that a failure of the recovery is not raised from it.
+      self.quarantine(failure)
+      self.elastic.wait_for_slices(
+          timeout=float(self.config.elastic_timeout_seconds),
+          raise_if_aborted=self._raise_if_stopped,
+          slice_counts=(self.elastic.total_slices,),
+      )
+      if self.restore is None:
+        self._rejoin()
 
   def _start(self) -> "_TrainLoop":
     """Sets up this learner's state, steps, transfers and logger; returns its train loop once the syncer has seeded.

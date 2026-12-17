@@ -122,9 +122,10 @@ _ELASTIC = (
 class _Run:
   """Runs train.py with injected learner failures and records what the run did.
 
-  Every learner starts its first train step once all have set up. `failures` maps a learner to {index of its train
-  step call: error}; a slice-down error also takes the learner's fake slice down, until the syncer has decided
-  `outage` outer steps with the learner offline (and `_may_return` allows it). While a learner recovers (its slices
+  Every learner starts its first train step once all have set up (but those in `setup_failures`). `failures` maps a
+  learner to {index of its train step call: error}, and `setup_failures` to the error of its first setup; a slice-down
+  error also takes the learner's fake slice down, until the syncer has decided `outage` outer steps with the learner
+  offline (and `_may_return` allows it). While a learner recovers (its slices
   are back, or it needs no slices), and until its first send once it rejoined, the other learners hold at their step
   boundaries, applying updates and serving recoveries as when blocked, so that the run cannot complete its budget
   without it (unless not `hold`). `stall` = (learner, call) holds that learner's call until the syncer has decided
@@ -140,16 +141,18 @@ class _Run:
     loops: Learner -> its train loops.
     logged: Learner -> train steps it handed to its logger.
     written: Learner -> train steps its own logger wrote (one step late: the logger holds the latest back).
-    calls, batches: Learner -> train step calls (including failed ones) and batches loaded.
+    calls, batches, setups: Learner -> train step calls (including failed ones), batches loaded and setups begun.
     events: (event, learner) per withdrawal, offline mark, mailbox reset, recovery and online mark, in order.
     slice_waits: Learner -> how many times it waited for its slices.
     start_keys: Learner -> the outer step each of its prefetch threads read past.
     published_before_pull: Per outer step, whether the syncer published its timestamp before pulling.
   """
 
-  def __init__(self, test, failures=None, outage=3, stall=None, hold=True):
+  def __init__(self, test, failures=None, outage=3, stall=None, hold=True, setup_failures=None):
     self._test = test
     self._failures = failures or {}
+    self._setup_failures = dict(setup_failures or {})
+    self._late = frozenset(self._setup_failures)
     self._outage = outage
     self._stall = stall
     self._hold = hold
@@ -159,10 +162,11 @@ class _Run:
     self._awaiting_send = set()  # Learners that rejoined and have not sent yet.
     self._budget_done = False
     self._clear_before_receive = None
-    self._started = threading.Barrier(_NUM_LEARNERS)
+    self._started = threading.Barrier(_NUM_LEARNERS - len(self._late))
     self.decisions, self.quarantines, self.rejoins, self.recoveries, self.served = [], [], [], [], []
     self.sends, self.loops, self.logged, self.written, self.start_keys = (collections.defaultdict(list) for _ in range(5))
     self.calls, self.batches, self.slice_waits = collections.Counter(), collections.Counter(), collections.Counter()
+    self.setups = collections.Counter()
     self.events, self.published_before_pull = [], []
 
   def _wait_for_decisions(self, num_more):
@@ -184,6 +188,7 @@ class _Run:
   def _patches(self):
     """Yields (target, name, replacement) of every patch of the run."""
     real_jit, real_run = train_utils.jit_train_and_eval_step, threaded_diloco._TrainLoop.run  # pylint: disable=protected-access
+    real_setup = train_utils.setup_train_loop
     real_receive, real_send = threaded_diloco._TrainLoop._receive, threaded_diloco._TrainLoop._send  # pylint: disable=protected-access
     real_write = threaded_diloco._TrainLoop._write_metrics  # pylint: disable=protected-access
     real_select, real_quarantine = MinimumReadySyncerPolicy.select_next_quorum, threaded_diloco.Learner.quarantine
@@ -205,6 +210,17 @@ class _Run:
 
       return call
 
+    def setup_train_loop(config, *args, **kwargs):
+      idx = config.data_replica_index
+      self.setups[idx] += 1
+      error = self._setup_failures.pop(idx, None)
+      if error is not None:
+        if isinstance(error, jax.errors.JaxRuntimeError):
+          with self._cv:
+            self._down[idx] = None
+        raise error
+      return real_setup(config, *args, **kwargs)
+
     def jit_train_and_eval_step(config, *args, **kwargs):
       p_train, p_eval = real_jit(config, *args, **kwargs)
       idx = config.data_replica_index
@@ -212,7 +228,8 @@ class _Run:
       def train_step(state, batch):
         call = self.calls[idx]
         self.calls[idx] += 1
-        if not call:  # Learners set up one after another, in no fixed order: none may run ahead of a late one.
+        # Learners set up one after another, in no fixed order: none may run ahead of a late one.
+        if not call and idx not in self._late:
           self._started.wait(timeout=_TIMEOUT_SECONDS)
         if self._stall == (idx, call):
           self._wait_for_decisions(self.loops[idx][-1].learner.policy_config.num_fragments + 1)
@@ -341,6 +358,7 @@ class _Run:
       return jax.device_put(sources, destinations)
 
     yield from (
+        (threaded_diloco.train_utils, "setup_train_loop", setup_train_loop),
         (threaded_diloco.train_utils, "jit_train_and_eval_step", jit_train_and_eval_step),
         (threaded_diloco._TrainLoop, "run", run_loop),  # pylint: disable=protected-access
         (threaded_diloco._TrainLoop, "_receive", receive),  # pylint: disable=protected-access
@@ -708,6 +726,30 @@ class RecoveryEndToEndTest(parameterized.TestCase):
     for learner, phases in ((0, {"before", "after"}), (1, {"outage"}), (2, set())):
       self.assertEqual({phase for phase, step, _ in run.goodput[learner] if step}, phases, f"learner {learner}")
       self.assertEqual({phase for phase, _, loader in run.goodput[learner] if loader}, phases, f"learner {learner}")
+
+  def test_slice_down_during_setup_takes_the_learner_offline_until_it_sets_up_again(self):
+    run = _Run(self, setup_failures={1: _slice_down(1)}).run("steps=12", *_ELASTIC)
+    # Learner 1 went offline while it set up, waited for all of its slices, then came back and set up again.
+    self.assertEqual((run.quarantines[0][0], type(run.quarantines[0][1])), (1, jax.errors.JaxRuntimeError))
+    self.assertEqual((run.setups, run.slice_waits), ({0: 1, 1: 2, 2: 1}, {1: 1}))
+    self.assertEqual(run.rejoins[0][0], 1)
+    # Set up late, it caught up, or recovered from a peer if its mailbox reset had dropped updates.
+    for learner, cause, _ in run.quarantines[1:]:
+      self.assertEqual((learner, type(cause)), (1, threaded_diloco._PeerRecoveryNeeded))  # pylint: disable=protected-access
+    self.assertLen(run.quarantines, len(run.rejoins))
+    # The others and the syncer kept going without it (M = 2), and merged it once it was back.
+    during = run.offline_decisions(1)
+    self.assertGreaterEqual(len(during), 3)  # Its outage.
+    for decision in during:
+      self.assertEqual(sorted(decision.participating_envelopes), [0, 2])
+    self.assertTrue(any(1 in d.participating_envelopes for d, _ in run.decisions[run.rejoins[-1][1] :]))
+    budget = policy_lib.ContinuationBudget(policy_lib.CompletionMode.LEARNER_STEPS, _NUM_LEARNERS * 12)
+    self.assertTrue(budget.is_complete(run.decisions[-1][0].syncer_ts))
+    self._assert_monotonic_syncer_clock(run)
+
+  def test_fatal_error_during_setup_still_aborts_the_run(self):
+    with self.assertRaisesRegex(RuntimeError, "injected setup failure"):
+      _Run(self, setup_failures={1: RuntimeError("injected setup failure")}).run("steps=12", *_ELASTIC)
 
   def test_a_learner_out_of_data_goes_offline_and_the_others_complete_the_budget(self):
     run = _Run(self, failures={1: {3: exceptions.StopTraining("out of data (injected)")}}).run("steps=12")

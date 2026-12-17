@@ -281,7 +281,13 @@ class LearnerElasticManager:
       return frozenset()
     return frozenset(pw_elastic.get_active_slice_indices(inactive))
 
-  def wait_for_slices(self, *, timeout: float | None, raise_if_aborted: Callable[[], None]) -> frozenset[int]:
+  def wait_for_slices(
+      self,
+      *,
+      timeout: float | None,
+      raise_if_aborted: Callable[[], None],
+      slice_counts: Collection[int] | None = None,
+  ) -> frozenset[int]:
     """Blocks until the smallest allowed count of the learner's slices is healthy, then trains on the most it may.
 
     Call it after a slice-down error of this learner (downsize), or once `probe_inactive_slices` found returned slices
@@ -293,6 +299,7 @@ class LearnerElasticManager:
       timeout: Longest wait in seconds, per `clock_fn`; None waits however long it takes.
       raise_if_aborted: Raises once the run stops (e.g. the channel's `raise_if_aborted`); called at least every
         `_POLL_SECONDS` while waiting.
+      slice_counts: The counts of slices it may train on this time, in place of `allowed_slice_counts` (None).
 
     Returns:
       The new active slices; `mesh` and `token_fraction` follow them.
@@ -302,12 +309,15 @@ class LearnerElasticManager:
     """
     if timeout is not None and not (math.isfinite(timeout) and timeout >= 0):
       raise ValueError(f"timeout must be None (wait forever) or a finite number >= 0, got {timeout!r}.")
+    counts = self._allowed_slice_counts if slice_counts is None else frozenset(slice_counts)
+    if not counts or not all(1 <= n <= len(self._slice_to_devices) for n in counts):
+      raise ValueError(f"slice_counts must be counts in [1, {len(self._slice_to_devices)}], got {sorted(counts)}.")
     deadline = None if timeout is None else self._clock_fn() + timeout
     while True:
       raise_if_aborted()
       check_started = self._clock_fn()
       healthy = frozenset(pw_elastic.get_active_slice_indices(self._slice_to_devices))
-      fitting = [n for n in self._allowed_slice_counts if n <= len(healthy)]
+      fitting = [n for n in counts if n <= len(healthy)]
       if fitting:
         with self._lock:
           active = self._active
@@ -316,7 +326,7 @@ class LearnerElasticManager:
       if deadline is not None and self._clock_fn() >= deadline:
         raise RecoveryTimeoutError(
             f"Learner {self._learner_id} has {len(healthy)} healthy slices {sorted(healthy)} after {timeout} s; it"
-            f" needs {min(self._allowed_slice_counts)}."
+            f" needs {min(counts)}."
         )
       wake_at = check_started + self._poll_interval_seconds
       if deadline is not None:
