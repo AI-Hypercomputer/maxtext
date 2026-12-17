@@ -102,8 +102,9 @@ class _Run:
 
   `gated_learner` (if any) starts each step after its first only once the syncer has decided P + 1 more outer steps
   (or completed its budget), so it falls more than a sync cycle behind and catches up every time. `held_learner` =
-  (learner, call, decisions) holds that learner's train step call until the syncer has decided that many outer steps. `late_sender` (if
-  any) sends its first update only once the syncer has decided outer steps 0 to 3, which then waits for it to catch up
+  (learner, call, decisions) holds that learner's train step call until the syncer has decided that many outer steps.
+  `late_sender` (if any) sends its first update only once the syncer has decided outer steps 0 to 3, which then waits
+  for it to catch up
   before deciding outer step 4: its first update is in flight at snapshot 2, which it saves before its catch-up, and
   its next one acks snapshot 2 but not snapshot 4 (outer step 5 waits for it). With `crash`, the syncer fails right
   after a decision that
