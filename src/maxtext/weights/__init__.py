@@ -17,6 +17,20 @@
 from maxtext.weights import models
 from maxtext.weights import ops
 from maxtext.weights import rules
+from maxtext.weights.convert import (
+    DictSink,
+    LazySink,
+    Sink,
+    Thunk,
+    convert,
+    convert_lazy,
+    execute_manifest,
+    from_hf,
+    from_hf_impl,
+    source_from_tree,
+    to_hf,
+    to_hf_impl,
+)
 from maxtext.weights.errors import PlanError
 from maxtext.weights.layout import (
     Layout,
@@ -30,28 +44,44 @@ from maxtext.weights.layout import (
     leaf_specs,
     spec_mismatches,
 )
+from maxtext.weights.plan import Plan, PlanGroup, build_plan
 from maxtext.weights.rules import Family, ModelSpec, src_rule
 
 has_rules = models.has_rules
 rules_for = models.rules_for
 
 __all__ = [
+    "DictSink",
     "Family",
     "Layout",
     "LayoutRule",
+    "LazySink",
     "LeafSpec",
     "ModelSpec",
     "Names",
+    "Plan",
     "PlanError",
+    "PlanGroup",
     "ScanInfo",
+    "Sink",
+    "Thunk",
+    "build_plan",
     "canonicalize_scanned_key",
+    "convert",
+    "convert_lazy",
+    "execute_manifest",
     "flatten_leaves",
     "flatten_leaves_with_paths",
+    "from_hf",
+    "from_hf_impl",
     "has_rules",
     "leaf_specs",
     "ops",
     "rules",
     "rules_for",
+    "source_from_tree",
     "spec_mismatches",
     "src_rule",
+    "to_hf",
+    "to_hf_impl",
 ]

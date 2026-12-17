@@ -16,18 +16,25 @@
 
 from __future__ import annotations
 
+import json
+import sys
+import types
 import unittest
 from unittest import mock
 
 import jax
 import jax.numpy as jnp
+import ml_dtypes
 import numpy as np
 
-from maxtext.weights import convert as w_convert
+from maxtext import weights
+from maxtext.weights import ops
 from maxtext.weights import plan as w_plan
 from maxtext.weights.errors import PlanError
 from maxtext.weights.layout import Layout, LayoutRule, LeafSpec, Names, ScanInfo
-from maxtext.weights.rules import Concat, Synthesize, Transpose, WeightConverter, WeightRenaming
+from maxtext.weights.rules import Concat, ModelSpec, Split, Synthesize, Transpose, WeightConverter, WeightRenaming
+
+_CONVERT_MOD = sys.modules["maxtext.weights.convert"]
 
 
 class _RecordingLazySink:
@@ -37,7 +44,7 @@ class _RecordingLazySink:
     self.open_calls = 0
     self.abort_calls = 0
     self.fail_on = fail_on
-    self.thunks: dict[str, tuple[w_convert.Thunk, LeafSpec]] = {}
+    self.thunks: dict[str, tuple[weights.Thunk, LeafSpec]] = {}
 
   def open(self, plan: w_plan.Plan) -> None:
     del plan
@@ -60,7 +67,7 @@ class _RecordingLazySink:
     self.abort_calls += 1
 
 
-class _FailingEagerSink(w_convert.DictSink):
+class _FailingEagerSink(weights.DictSink):
   """Eager `Sink` injecting failures on `open`, `write`, or `close` to test `abort()`."""
 
   def __init__(self, fail_on: str) -> None:
@@ -95,7 +102,7 @@ class HostAndLazyConvertTest(unittest.TestCase):
 
   def test_unscanned_dict_sink_copy_isolation_synthesize_ties_and_convert_time(self):
     w = np.arange(12, dtype=np.float32).reshape(3, 4)
-    src_map = w_convert.source_from_tree({"base": {"params": {"w": w}}})
+    src_map = weights.source_from_tree({"base": {"params": {"w": w}}})
     src = Layout(names=Names.MAXTEXT, leaves={"params-w": LeafSpec((3, 4), np.dtype(np.float32))})
     dst = Layout(names=Names.HF, tied_keys=(("hf.w", "hf.w_tied"),))
     rules = [
@@ -104,8 +111,8 @@ class HostAndLazyConvertTest(unittest.TestCase):
     ]
     plan = w_plan.build_plan(rules, src, dst)
 
-    sink_copy = w_convert.DictSink(copy=True)
-    out_copy = w_convert.convert(plan, src_map, sink_copy)
+    sink_copy = weights.DictSink(copy=True)
+    out_copy = weights.convert(plan, src_map, sink_copy)
     self.assertEqual(len(out_copy), 3)
     self.assertGreaterEqual(sink_copy.convert_s, 0.0)
     np.testing.assert_array_equal(out_copy["hf.w"], w)
@@ -115,8 +122,8 @@ class HostAndLazyConvertTest(unittest.TestCase):
     w[0, 0] = -999.0
     self.assertEqual(out_copy["hf.w"][0, 0], 0.0)
 
-    sink_nocopy = w_convert.DictSink(copy=False)
-    out_nocopy = w_convert.convert(plan, src_map, sink_nocopy)
+    sink_nocopy = weights.DictSink(copy=False)
+    out_nocopy = weights.convert(plan, src_map, sink_nocopy)
     self.assertIs(out_nocopy["hf.w"], w)
 
   def test_dst_dtype_policy_tail_casts_run_for_in_place_and_split_rules(self):
@@ -129,7 +136,7 @@ class HostAndLazyConvertTest(unittest.TestCase):
         rules=(LayoutRule(("hf.w",), ("hf.w",), ({"transpose": {"axes": [1, 0]}},)),),
         dtype_policy=lambda _s, _d, _dt: f16,
     )
-    out = w_convert.convert(w_plan.build_plan(fam, src, inplace_dst), {"mt.w": a}, w_convert.DictSink())
+    out = weights.convert(w_plan.build_plan(fam, src, inplace_dst), {"mt.w": a}, weights.DictSink())
     self.assertEqual(out["hf.w"].dtype, f16)
     np.testing.assert_array_equal(out["hf.w"], a.T.astype(f16))
 
@@ -142,7 +149,7 @@ class HostAndLazyConvertTest(unittest.TestCase):
         ),
         dtype_policy=lambda _s, dk, _dt: f16 if dk == ("out.a",) else None,
     )
-    out = w_convert.convert(w_plan.build_plan(fam, src, split_dst), {"mt.w": a}, w_convert.DictSink())
+    out = weights.convert(w_plan.build_plan(fam, src, split_dst), {"mt.w": a}, weights.DictSink())
     self.assertEqual((out["out.a"].dtype, out["out.b"].dtype), (f16, np.dtype(np.float32)))
     np.testing.assert_array_equal(out["out.a"], a[:2].astype(f16))
     np.testing.assert_array_equal(out["out.b"], a[2:].T)
@@ -159,7 +166,7 @@ class HostAndLazyConvertTest(unittest.TestCase):
             LayoutRule(("w", tmp), ("y",), ({"concat": {"axis": 0, "sizes": [4, 4]}},)),
         ),
     )
-    out = w_convert.convert(w_plan.build_plan([], src, dst), {"w": w}, w_convert.DictSink())
+    out = weights.convert(w_plan.build_plan([], src, dst), {"w": w}, weights.DictSink())
     self.assertEqual(out["y"].dtype, f16)
     np.testing.assert_array_equal(out["y"], np.concatenate([w, 2 * w], axis=0).astype(f16))
 
@@ -176,7 +183,7 @@ class HostAndLazyConvertTest(unittest.TestCase):
     plan = w_plan.build_plan(
         rules, Layout(names=Names.MAXTEXT, leaves=leaves, rules=scan.layout_rules(leaves)), Layout(names=Names.HF)
     )
-    out = w_convert.convert(plan, src_dict, w_convert.DictSink())
+    out = weights.convert(plan, src_dict, weights.DictSink())
     self.assertEqual(len(out), 8)
     # Layer 0/1/4 come from local_layers (slot 0 blk 0, slot 1 blk 0, slot 0 blk 1); layer 3 from global.
     np.testing.assert_array_equal(out["hf.l0.w"], local_arr[:, 0, 0, :].T)
@@ -205,14 +212,14 @@ class HostAndLazyConvertTest(unittest.TestCase):
     ]
     plan = w_plan.build_plan(rules, src, dst)
 
-    eager = w_convert.convert(plan, raw, w_convert.DictSink())
+    eager = weights.convert(plan, raw, weights.DictSink())
     self.assertEqual(eager["mt.scanned.wi_0"].shape, (3, 2, 4))
     np.testing.assert_array_equal(eager["mt.scanned.wi_0"][:, 1, :], raw["hf.l1.gate_up"][:3])
     np.testing.assert_array_equal(eager["mt.scanned.wi_1"][:, 0, :], raw["hf.l0.gate_up"][3:])
 
     # convert_lazy must read 0 tensors before thunks execute, then re-read per target.
     lazy_sink = _RecordingLazySink()
-    thunks = w_convert.convert_lazy(plan, counting_source, lazy_sink)
+    thunks = weights.convert_lazy(plan, counting_source, lazy_sink)
     self.assertEqual(read_counts, {"hf.l0.gate_up": 0, "hf.l1.gate_up": 0})
     wi0 = thunks["mt.scanned.wi_0"][0]()
     self.assertEqual(read_counts, {"hf.l0.gate_up": 1, "hf.l1.gate_up": 1})
@@ -244,30 +251,30 @@ class HostAndLazyConvertTest(unittest.TestCase):
 
     lazy_sink = _RecordingLazySink()
     with self.assertRaises(TypeError):
-      w_convert.convert(simple_plan, {"mt.w": arr}, lazy_sink)  # type: ignore[arg-type]
+      weights.convert(simple_plan, {"mt.w": arr}, lazy_sink)  # type: ignore[arg-type]
     self.assertEqual(lazy_sink.open_calls, 0)
 
     eager_sink = _FailingEagerSink("none")
     with self.assertRaises(TypeError):
-      w_convert.convert_lazy(simple_plan, {"mt.w": arr}, eager_sink)  # type: ignore[arg-type]
+      weights.convert_lazy(simple_plan, {"mt.w": arr}, eager_sink)  # type: ignore[arg-type]
     self.assertEqual(eager_sink.open_calls, 0)
 
     with self.assertRaises(ValueError):
-      w_convert.convert(sharded_dst_plan, {"mt.w": arr}, eager_sink)
+      weights.convert(sharded_dst_plan, {"mt.w": arr}, eager_sink)
     self.assertEqual(eager_sink.open_calls, 0)
 
     with self.assertRaises(ValueError):
-      w_convert.convert_lazy(vmap_plan, {"params-decoder-layers-w": arr}, lazy_sink)
+      weights.convert_lazy(vmap_plan, {"params-decoder-layers-w": arr}, lazy_sink)
     self.assertEqual(lazy_sink.open_calls, 0)
 
     with self.assertRaises(ValueError):
-      w_convert.convert_lazy(sharded_dst_plan, {"mt.w": arr}, lazy_sink)
+      weights.convert_lazy(sharded_dst_plan, {"mt.w": arr}, lazy_sink)
     self.assertEqual(lazy_sink.open_calls, 0)
 
     for stage in ("open", "write", "close"):
       s = _FailingEagerSink(stage)
       with self.assertRaises(RuntimeError):
-        w_convert.convert(simple_plan, {"mt.w": arr}, s)
+        weights.convert(simple_plan, {"mt.w": arr}, s)
       self.assertEqual(s.abort_calls, 1)
 
 
@@ -294,7 +301,7 @@ class DeviceJaxShardingAndReleaseTest(unittest.TestCase):
         Layout(names=Names.HF),
     )
 
-    w_convert._JIT_CACHE.clear()  # pylint: disable=protected-access
+    _CONVERT_MOD._JIT_CACHE.clear()  # pylint: disable=protected-access
     orig_jit = jax.jit
     trace_count = 0
 
@@ -304,8 +311,8 @@ class DeviceJaxShardingAndReleaseTest(unittest.TestCase):
       return orig_jit(fn, **kw)
 
     with mock.patch.object(jax, "jit", side_effect=counting_jit):
-      out1 = w_convert.convert(plan, {"mt.id": x, "mt.tr": y}, w_convert.DictSink())
-      out2 = w_convert.convert(plan, {"mt.id": x, "mt.tr": y}, w_convert.DictSink())
+      out1 = weights.convert(plan, {"mt.id": x, "mt.tr": y}, weights.DictSink())
+      out2 = weights.convert(plan, {"mt.id": x, "mt.tr": y}, weights.DictSink())
     # Hard D14 invariant: identity group skips jax.jit and preserves exact object identity.
     self.assertIs(out1["hf.id"], x)
     self.assertIs(out2["hf.id"], x)
@@ -330,7 +337,7 @@ class DeviceJaxShardingAndReleaseTest(unittest.TestCase):
           Layout(names=Names.MAXTEXT, leaves=leaves, rules=scan.layout_rules(leaves)),
           Layout(names=Names.HF, leaves=dst_leaves),
       )
-      out = w_convert.convert(plan, {"params-decoder-layers-local_layers-w": local_dev}, w_convert.DictSink())
+      out = weights.convert(plan, {"params-decoder-layers-local_layers-w": local_dev}, weights.DictSink())
       self.assertEqual(len(out), 6)
       np.testing.assert_array_equal(np.asarray(out["hf.l0.w"]), raw_local[:, 0, 0, :])
       np.testing.assert_array_equal(np.asarray(out["hf.l4.w"]), raw_local[:, 1, 0, :])
@@ -350,7 +357,7 @@ class DeviceJaxShardingAndReleaseTest(unittest.TestCase):
             rules=(LayoutRule(("hf.w",), ("vllm.w",), ({"transpose": {"axes": [1, 0]}},), sharding=("tp", "fsdp")),),
         ),
     )
-    out = w_convert.convert(plan_ok, {"mt.w": x}, w_convert.DictSink(), mesh=mesh)
+    out = weights.convert(plan_ok, {"mt.w": x}, weights.DictSink(), mesh=mesh)
     self.assertEqual(out["vllm.w"].sharding, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("tp", "fsdp")))
 
     if tp_sz > 1:
@@ -364,7 +371,7 @@ class DeviceJaxShardingAndReleaseTest(unittest.TestCase):
       )
       sink = _FailingEagerSink("none")
       with self.assertRaises(PlanError) as ctx:
-        w_convert.convert(plan_bad, {"mt.w": bad_x}, sink, mesh=mesh)
+        weights.convert(plan_bad, {"mt.w": bad_x}, sink, mesh=mesh)
       self.assertEqual(ctx.exception.kind, "sharding_indivisible")
       self.assertEqual(sink.open_calls, 0)
 
@@ -380,7 +387,7 @@ class DeviceJaxShardingAndReleaseTest(unittest.TestCase):
     ]
     e_src = Layout(names=Names.MAXTEXT, leaves=e_leaves, rules=scan.layout_rules(e_leaves), expert_axis_grouped=True)
     e_plan = w_plan.build_plan(e_fam, e_src, Layout(names=Names.HF, leaves=None, expert_axis_grouped=False))
-    e_out = w_convert.convert(e_plan, {"params-decoder-layers-mlp-wi": e_dev}, w_convert.DictSink())
+    e_out = weights.convert(e_plan, {"params-decoder-layers-mlp-wi": e_dev}, weights.DictSink())
     self.assertEqual(len(e_out), 6)
     self.assertIsInstance(e_out["model.layers.1.mlp.experts.2.gate_proj.weight"], np.ndarray)
     np.testing.assert_array_equal(e_out["model.layers.1.mlp.experts.2.gate_proj.weight"], raw_e[2, 1])
@@ -396,7 +403,7 @@ class DeviceJaxShardingAndReleaseTest(unittest.TestCase):
         ),
     )
     d_plan = w_plan.build_plan(e_fam, e_src, dev_dst)
-    d_out = w_convert.convert(d_plan, {"params-decoder-layers-mlp-wi": e_dev}, w_convert.DictSink(), mesh=mesh)
+    d_out = weights.convert(d_plan, {"params-decoder-layers-mlp-wi": e_dev}, weights.DictSink(), mesh=mesh)
     self.assertEqual(len(d_out), 6)
     self.assertEqual(
         d_out["v.l1.e2"].sharding, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("fsdp", "tp"))
@@ -420,7 +427,7 @@ class DeviceJaxShardingAndReleaseTest(unittest.TestCase):
         Layout(names=Names.MAXTEXT, leaves={"mt.w": LeafSpec(x.shape, np.dtype(x.dtype), x.sharding)}),
         Layout(names=Names.HF, rules=(rule,)),
     )
-    out = w_convert.convert(plan, {"mt.w": x}, w_convert.DictSink(), mesh=mixed)
+    out = weights.convert(plan, {"mt.w": x}, weights.DictSink(), mesh=mixed)
     self.assertEqual(out["vllm.w"].sharding.spec, pspec("tp", "fsdp"))
     np.testing.assert_array_equal(np.asarray(out["vllm.w"]), np.arange(32, dtype=np.float32).reshape(4, 8).T)
 
@@ -437,7 +444,7 @@ class DeviceJaxShardingAndReleaseTest(unittest.TestCase):
         ),
         Layout(names=Names.HF),
     )
-    out = w_convert.convert(plan, {"mt.a": a, "mt.b": b}, w_convert.DictSink())
+    out = weights.convert(plan, {"mt.a": a, "mt.b": b}, weights.DictSink())
     np.testing.assert_array_equal(np.asarray(out["hf.ab"]), np.concatenate([raw_a, raw_b], axis=0))
 
     # All-Explicit mesh: the scan axis itself is sharded, with and without a per-layer op.
@@ -457,7 +464,7 @@ class DeviceJaxShardingAndReleaseTest(unittest.TestCase):
     for fam, expected in cases:
       plan = w_plan.build_plan(fam, src, Layout(names=Names.HF))
       self.assertEqual([g.mode for g in plan.groups], ["scanned_source_vmap"])
-      out = w_convert.convert(plan, {"params-decoder-layers-w": stacked}, w_convert.DictSink())
+      out = weights.convert(plan, {"params-decoder-layers-w": stacked}, weights.DictSink())
       for i in range(4):
         np.testing.assert_array_equal(np.asarray(out[f"hf.l{i}.w"]), expected[i])
 
@@ -472,7 +479,7 @@ class DeviceJaxShardingAndReleaseTest(unittest.TestCase):
         Layout(names=Names.MAXTEXT, leaves=leaves),
         Layout(names=Names.HF),
     )
-    out = w_convert.convert(plan, {"mt.id": src_id, "mt.tr": src_tr}, w_convert.DictSink(), release_source_buffers=True)
+    out = weights.convert(plan, {"mt.id": src_id, "mt.tr": src_tr}, weights.DictSink(), release_source_buffers=True)
     # Aliased identity source must survive; non-aliased transposed source must be deleted.
     self.assertFalse(src_id.is_deleted())
     self.assertTrue(src_tr.is_deleted())
@@ -485,9 +492,217 @@ class DeviceJaxShardingAndReleaseTest(unittest.TestCase):
         Layout(names=Names.MAXTEXT, leaves={"mt.w": LeafSpec((4, 4), np.dtype(np.float32), sh)}),
         Layout(names=Names.HF, leaves={"hf.w": LeafSpec((4, 4), np.dtype(np.float32), sh)}),
     )
-    with mock.patch.object(w_convert, "_buffer_ptrs", return_value=None):
-      w_convert.convert(plan_pw, {"mt.w": src_pw}, w_convert.DictSink(), release_source_buffers=True)
+    with mock.patch.object(_CONVERT_MOD, "_buffer_ptrs", return_value=None):
+      weights.convert(plan_pw, {"mt.w": src_pw}, weights.DictSink(), release_source_buffers=True)
     self.assertFalse(src_pw.is_deleted())
+
+
+class ManifestExecutorsAndExportsTest(unittest.TestCase):
+  """Tests Slice 6: execute_manifest, to_hf[_impl], from_hf[_impl], Qwen3.5 round-trips, Agreement."""
+
+  def test_strict_str_wrappers_outer_jit_default_float_dtype_and_tmp_rejection(self):
+    manifest = {
+        "schema_version": ops.SCHEMA_VERSION,
+        "default_float_dtype": "bf16",
+        "tied_keys": [["hf.a", "hf.a_tied"]],
+        "dropped_keys": ["mt.drop"],
+        "rules": [
+            {"source_keys": ["mt.a"], "target_keys": ["hf.a"], "ops": [{"transpose": {"axes": [1, 0]}}]},
+            {
+                "source_keys": ["mt.b"],
+                "target_keys": ["hf.b"],
+                "ops": [{"cast": {"src_dtype": "fp32", "dst_dtype": "fp16"}}],
+            },
+        ],
+    }
+    w = {
+        "mt.a": jnp.arange(6, dtype=jnp.float32).reshape(2, 3),
+        "mt.b": jnp.ones((2,), dtype=jnp.float32),
+        "mt.pass_f": jnp.ones((2,), dtype=jnp.float32),
+        "mt.pass_i": jnp.array([1, 2], dtype=jnp.int32),
+        "mt.pass_bool": jnp.array([True, False], dtype=jnp.bool_),
+        "mt.drop": jnp.zeros((2,), dtype=jnp.float32),
+        "hf.a_tied": jnp.zeros((3, 2), dtype=jnp.float32),
+    }
+    with self.assertRaises(TypeError):
+      weights.to_hf(manifest, w)  # type: ignore[arg-type]
+    with self.assertRaises(TypeError):
+      weights.from_hf(manifest, w)  # type: ignore[arg-type]
+
+    # Reject __tmp__:* keys in src_weights.
+    with self.assertRaises(PlanError) as ctx:
+      weights.execute_manifest(manifest, {**w, f"{ops.TMP_KEY_PREFIX}bad": jnp.ones((1,))})
+    self.assertEqual(ctx.exception.kind, "invalid_rule")
+
+    # Outer-jitted from_hf_impl & to_hf_impl + strict-str wrappers.
+    out_from = jax.jit(lambda x: weights.from_hf_impl(manifest, x))(w)
+    self.assertEqual(set(out_from), {"hf.a", "hf.a_tied", "hf.b", "mt.pass_f", "mt.pass_i", "mt.pass_bool"})
+    self.assertEqual(out_from["hf.a"].dtype, jnp.bfloat16)
+    self.assertEqual(out_from["hf.b"].dtype, jnp.float16)
+    self.assertEqual(out_from["mt.pass_f"].dtype, jnp.bfloat16)
+    self.assertEqual(out_from["mt.pass_i"].dtype, jnp.int32)
+    self.assertEqual(out_from["mt.pass_bool"].dtype, jnp.bool_)
+    np.testing.assert_array_equal(np.asarray(out_from["hf.a_tied"]), np.asarray(out_from["hf.a"]))
+
+    out_to = jax.jit(lambda x: weights.to_hf_impl(manifest, x))(w)
+    self.assertNotIn("hf.a_tied", out_to)
+    out_str = weights.to_hf(json.dumps(manifest), w)
+    self.assertEqual(set(out_str), set(out_to))
+
+    # Host NumPy path supports int64/float64 natively.
+    np_out = weights.execute_manifest(
+        {"schema_version": ops.SCHEMA_VERSION, "rules": []},
+        {"i64": np.array([1], dtype=np.int64), "f64": np.array([1.5], dtype=np.float64)},
+    )
+    self.assertEqual(np_out["i64"].dtype, np.int64)
+    self.assertEqual(np_out["f64"].dtype, np.float64)
+
+  def test_default_float_dtype_guard_and_tied_source_must_be_produced(self):
+    base = {"schema_version": ops.SCHEMA_VERSION, "default_float_dtype": "bfloat16"}
+    fp8 = np.ones((2, 2), dtype=ml_dtypes.float8_e4m3fn)
+    transpose = {"source_keys": ["w"], "target_keys": ["v"], "ops": [{"transpose": {"axes": [1, 0]}}]}
+    cases = (
+        ("fp8_pass_through", [], fp8),
+        ("fp8_rule_output", [transpose], fp8),
+        ("f64_pass_through", [], np.ones((2,), dtype=np.float64)),
+    )
+    for name, rules, arr in cases:
+      with self.subTest(case=name):
+        with self.assertRaises(PlanError) as ctx:
+          weights.execute_manifest({**base, "rules": rules}, {"w": arr})
+        self.assertEqual(ctx.exception.kind, "dtype_mismatch")
+    ok = weights.execute_manifest(
+        {**base, "rules": []}, {"i": np.array([1], dtype=np.int8), "f": np.ones((2,), dtype=np.float32)}
+    )
+    self.assertEqual((ok["i"].dtype, ok["f"].dtype), (np.dtype(np.int8), np.dtype(ml_dtypes.bfloat16)))
+
+    # A tied target whose source is dropped is an error unless the target is dropped too.
+    tied = {"schema_version": ops.SCHEMA_VERSION, "tied_keys": [["hf.a", "v.t"]], "rules": []}
+    w = {"hf.a": np.ones((2,), dtype=np.float32), "keep": np.zeros((2,), dtype=np.float32)}
+    with self.assertRaises(PlanError) as ctx:
+      weights.execute_manifest({**tied, "dropped_keys": ["hf.a"]}, w)
+    self.assertEqual(ctx.exception.kind, "unfired_rule")
+    self.assertEqual(set(weights.execute_manifest({**tied, "dropped_keys": ["hf.a", "v.t"]}, w)), {"keep"})
+    self.assertEqual(set(weights.execute_manifest(tied, w)), {"hf.a", "v.t", "keep"})
+
+  def test_transitive_and_partial_rule_dropped_keys_agreement_with_convert(self):
+    # Transitive drop across __tmp__:* chain + partial-rule drop agreement with build_plan/convert.
+    manifest = {
+        "schema_version": ops.SCHEMA_VERSION,
+        "dropped_keys": ["hf.drop_all", "hf.s1"],
+        "rules": [
+            {"source_keys": ["mt.dead"], "target_keys": [f"{ops.TMP_KEY_PREFIX}d"], "ops": []},
+            {"source_keys": [f"{ops.TMP_KEY_PREFIX}d"], "target_keys": ["hf.drop_all"], "ops": []},
+            {
+                "source_keys": ["mt.split"],
+                "target_keys": ["hf.s0", "hf.s1"],
+                "ops": [{"split": {"axis": 0, "sizes": [2, 2]}}],
+            },
+        ],
+    }
+    raw = {"mt.dead": np.ones((2,), dtype=np.float32), "mt.split": np.arange(8, dtype=np.float32).reshape(4, 2)}
+    exec_out = weights.execute_manifest(manifest, raw)
+    self.assertEqual(set(exec_out), {"hf.s0"})
+
+    src = Layout(names=Names.MAXTEXT, leaves={k: LeafSpec(v.shape, v.dtype) for k, v in raw.items()})
+    dst = Layout(names=Names.HF, dropped_keys=("hf.drop_all", "hf.s1"))
+    fam_rules = [
+        WeightRenaming("mt.dead", "hf.drop_all"),
+        WeightConverter("mt.split", ("hf.s0", "hf.s1"), [Split(0, (2, 2))]),
+    ]
+    plan = w_plan.build_plan(fam_rules, src, dst)
+    conv_out = weights.convert(plan, raw, weights.DictSink())
+    self.assertEqual(set(conv_out), set(exec_out))
+    np.testing.assert_array_equal(conv_out["hf.s0"], exec_out["hf.s0"])
+
+  def test_qwen35_9b_and_35b_src_rule_invert_manifest_roundtrip_and_agreement(self):
+    rng = np.random.default_rng(7)
+    for model_name, num_experts in (("qwen3.5-9b", 1), ("qwen3.5-35b-a3b", 4)):
+      cfg = types.SimpleNamespace(
+          model_name=model_name,
+          decoder_block="qwen3_5",
+          num_decoder_layers=4,
+          emb_dim=32,
+          num_query_heads=2,
+          num_kv_heads=2,
+          head_dim=256,
+          mlp_dim=64,
+          moe_mlp_dim=32,
+          vocab_size=64,
+          num_experts=num_experts,
+          shared_experts=1 if num_experts > 1 else 0,
+          logits_via_embedding=False,
+          inhomogeneous_layer_cycle_interval=4,
+          param_scan_axis=1,
+          scan_layers=False,
+          weight_dtype="bfloat16",
+          weight_block_size=None,
+          gdn_num_key_heads=2,
+          gdn_num_value_heads=4,
+          gdn_key_head_dim=8,
+          gdn_value_head_dim=8,
+          gdn_conv_kernel_dim=4,
+          use_multimodal=False,
+      )
+      spec = ModelSpec.from_configs(cfg, {"vocab_size": 64})
+      fam_rules = weights.rules_for(model_name, spec)
+      bf16 = np.dtype(ml_dtypes.bfloat16)
+      # Build minimal unscanned weights matching Qwen3.5 family rules.
+      src_w: dict[str, np.ndarray] = {
+          "params-token_embedder-embedding": rng.normal(size=(64, 32)).astype(bf16),
+          "params-decoder-decoder_norm-scale": rng.normal(size=(32,)).astype(bf16),
+          "params-decoder-logits_dense-kernel": rng.normal(size=(32, 64)).astype(bf16),
+      }
+      for i in range(4):
+        p = f"params-decoder-layers_{i}"
+        src_w[f"{p}-input_layernorm-scale"] = rng.normal(size=(32,)).astype(bf16)
+        src_w[f"{p}-post_attention_layernorm-scale"] = rng.normal(size=(32,)).astype(bf16)
+        if i == 3:
+          src_w[f"{p}-attention-attention-query-kernel"] = rng.normal(size=(32, 2, 512)).astype(bf16)
+          src_w[f"{p}-attention-attention-key-kernel"] = rng.normal(size=(32, 2, 256)).astype(bf16)
+          src_w[f"{p}-attention-attention-value-kernel"] = rng.normal(size=(32, 2, 256)).astype(bf16)
+          src_w[f"{p}-attention-attention-out-kernel"] = rng.normal(size=(512, 32)).astype(bf16)
+          src_w[f"{p}-attention-attention-query_norm-scale"] = rng.normal(size=(256,)).astype(bf16)
+          src_w[f"{p}-attention-attention-key_norm-scale"] = rng.normal(size=(256,)).astype(bf16)
+        else:
+          src_w[f"{p}-attention-in_proj_qkvz-kernel"] = rng.normal(size=(32, 96)).astype(bf16)
+          src_w[f"{p}-attention-in_proj_ba-kernel"] = rng.normal(size=(32, 8)).astype(bf16)
+          src_w[f"{p}-attention-conv1d-kernel"] = rng.normal(size=(4, 1, 64)).astype(bf16)
+          src_w[f"{p}-attention-A_log"] = rng.normal(size=(4,)).astype(np.float32)
+          src_w[f"{p}-attention-dt_bias"] = rng.normal(size=(4,)).astype(bf16)
+          src_w[f"{p}-attention-norm-rms_norm-scale"] = rng.normal(size=(8,)).astype(bf16)
+          src_w[f"{p}-attention-out_proj-kernel"] = rng.normal(size=(32, 32)).astype(bf16)
+        if num_experts > 1:
+          src_w[f"{p}-mlp-routed_experts-gate-kernel"] = rng.normal(size=(32, 4)).astype(bf16)
+          src_w[f"{p}-mlp-shared_expert-wi_0-kernel"] = rng.normal(size=(32, 32)).astype(bf16)
+          src_w[f"{p}-mlp-shared_expert-wi_1-kernel"] = rng.normal(size=(32, 32)).astype(bf16)
+          src_w[f"{p}-mlp-shared_expert-wo-kernel"] = rng.normal(size=(32, 32)).astype(bf16)
+          src_w[f"{p}-mlp-shared_expert_gate-kernel"] = rng.normal(size=(32, 1)).astype(bf16)
+          src_w[f"{p}-mlp-routed_experts-wi_0"] = rng.normal(size=(4, 32, 32)).astype(bf16)
+          src_w[f"{p}-mlp-routed_experts-wi_1"] = rng.normal(size=(4, 32, 32)).astype(bf16)
+          src_w[f"{p}-mlp-routed_experts-wo"] = rng.normal(size=(4, 32, 32)).astype(bf16)
+        else:
+          src_w[f"{p}-mlp-wi_0-kernel"] = rng.normal(size=(32, 64)).astype(bf16)
+          src_w[f"{p}-mlp-wi_1-kernel"] = rng.normal(size=(32, 64)).astype(bf16)
+          src_w[f"{p}-mlp-wo-kernel"] = rng.normal(size=(64, 32)).astype(bf16)
+
+      src_layout = Layout(
+          names=Names.MAXTEXT,
+          leaves={k: LeafSpec(v.shape, v.dtype) for k, v in src_w.items()},
+          expert_axis_grouped=True if num_experts > 1 else None,
+      )
+      manifest = weights.src_rule(fam_rules, src_layout, allow_extensions=False)
+      hf_exec = weights.to_hf_impl(manifest, src_w)
+      hf_conv = weights.convert(
+          weights.build_plan(fam_rules, src_layout, Layout(names=Names.HF)), src_w, weights.DictSink()
+      )
+      self.assertEqual(set(hf_exec), set(hf_conv))
+      for k, v in hf_exec.items():
+        np.testing.assert_array_equal(v, hf_conv[k])
+      roundtrip = weights.from_hf_impl(ops.invert_manifest(manifest), hf_exec)
+      self.assertEqual(set(roundtrip), set(src_w))
+      for k, v in src_w.items():
+        np.testing.assert_array_equal(roundtrip[k], v)
 
 
 if __name__ == "__main__":

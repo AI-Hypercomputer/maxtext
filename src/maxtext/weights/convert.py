@@ -33,7 +33,7 @@ from maxtext.weights import layout
 from maxtext.weights import ops
 from maxtext.weights.errors import PlanError
 from maxtext.weights.layout import LeafSpec, Names, ShardingAxisSpec
-from maxtext.weights.plan import Plan, PlanGroup, PlanStage
+from maxtext.weights.plan import Plan, PlanGroup, PlanStage, check_cast_allowed, dropped_rule_mask
 
 __all__ = [
     "DictSink",
@@ -43,7 +43,12 @@ __all__ = [
     "Thunk",
     "convert",
     "convert_lazy",
+    "execute_manifest",
+    "from_hf",
+    "from_hf_impl",
     "source_from_tree",
+    "to_hf",
+    "to_hf_impl",
 ]
 
 Source: TypeAlias = Mapping[str, ops.Array] | Callable[[str], ops.Array]
@@ -636,3 +641,126 @@ def convert_lazy(plan: Plan, source: Source, sink: LazySink) -> Any:
   except Exception:
     _safe_abort(sink)
     raise
+
+
+def _cast_default_float(val: Any, default_dt: str, xp: Any) -> Any:
+  """Casts floating `val` to `default_dt` under the planner's cast guard, so FP8 and float64 raise `dtype_mismatch`."""
+  cur_dt, want_dt = np.dtype(val.dtype), ops.np_dtype(default_dt)
+  if not jnp.issubdtype(cur_dt, jnp.floating) or cur_dt == want_dt:
+    return val
+  check_cast_allowed(cur_dt, want_dt)
+  return ops.execute(({"cast": {"src_dtype": cur_dt.name, "dst_dtype": default_dt}},), xp, (val,))[0]
+
+
+def _apply_manifest_rule(
+    rule: Mapping[str, Any],
+    src_weights: Mapping[str, ops.Array],
+    tmp: dict[str, Any],
+    tmp_has_cast: dict[str, bool],
+    out: dict[str, ops.Array],
+    dropped: set[str],
+    default_dt: str | None,
+    xp: Any,
+    mesh: jax.sharding.Mesh | None,
+) -> None:
+  """Executes one active manifest rule and stores outputs into `tmp` or `out`."""
+  asarray = np.asarray if xp is np else jnp.asarray
+  xs = tuple(tmp.pop(k) if k.startswith(_TMP) else asarray(src_weights[k]) for k in rule["source_keys"])
+  anc_cast = any(tmp_has_cast.pop(k, False) for k in rule["source_keys"] if k.startswith(_TMP))
+  has_cast = anc_cast or any(("cast" in op or "quantize_fp8" in op) for op in rule["ops"])
+  ys = ops.execute(rule["ops"], xp, xs) if rule["ops"] else xs
+  if all(t.startswith(_TMP) for t in rule["target_keys"]):
+    for t, y in zip(rule["target_keys"], ys, strict=True):
+      tmp[t] = y
+      tmp_has_cast[t] = has_cast
+    return
+  raw_sh = rule.get("sharding")
+  sharding = (
+      jax.sharding.NamedSharding(mesh, _pspec_from_raw(tuple(raw_sh)))
+      if (xp is jnp and mesh is not None and raw_sh is not None)
+      else None
+  )
+  for t, y in zip(rule["target_keys"], ys, strict=True):
+    if t in dropped:
+      continue
+    val = _cast_default_float(y, default_dt, xp) if (default_dt is not None and not has_cast) else y
+    out[t] = _constrain_or_reshard(val, sharding) if sharding is not None else val
+
+
+def execute_manifest(
+    manifest: str | Mapping[str, Any],
+    src_weights: Mapping[str, ops.Array],
+    mesh: jax.sharding.Mesh | None = None,
+) -> dict[str, ops.Array]:
+  """Executes a Protocol `weight_mapping` manifest left-to-right (pure and outer-`jax.jit`-able)."""
+  spec = ops.validate_manifest(manifest)
+  bad_tmp = [k for k in src_weights if k.startswith(_TMP)]
+  if bad_tmp:
+    raise PlanError("invalid_rule", [f"src_weights must not contain {_TMP!r} keys: {bad_tmp!r}"])
+
+  rules, dropped = spec["rules"], set(spec["dropped_keys"])
+  tied_dst = {dst for _, dst in spec["tied_keys"]}
+  default_dt: str | None = spec.get("default_float_dtype")
+  xp = np if (mesh is None and src_weights and all(isinstance(v, np.ndarray) for v in src_weights.values())) else jnp
+  asarray = np.asarray if xp is np else jnp.asarray
+
+  consumed = {k for r in rules for k in r["source_keys"] if not k.startswith(_TMP)} | dropped | tied_dst
+  out: dict[str, ops.Array] = {
+      k: (_cast_default_float(asarray(v), default_dt, xp) if default_dt is not None else asarray(v))
+      for k, v in src_weights.items()
+      if k not in consumed
+  }
+  tmp: dict[str, Any] = {}
+  tmp_has_cast: dict[str, bool] = {}
+  for rule, is_skipped in zip(
+      rules, dropped_rule_mask([(r["source_keys"], r["target_keys"]) for r in rules], dropped), strict=True
+  ):
+    if is_skipped:
+      for k in rule["source_keys"]:
+        tmp.pop(k, None)
+        tmp_has_cast.pop(k, None)
+      continue
+    _apply_manifest_rule(rule, src_weights, tmp, tmp_has_cast, out, dropped, default_dt, xp, mesh)
+
+  for src_t, dst_t in spec["tied_keys"]:
+    if dst_t in dropped:
+      continue
+    if src_t not in out:
+      raise PlanError("unfired_rule", [f"Tied target source {src_t!r} was not produced"])
+    out[dst_t] = out[src_t]
+  return out
+
+
+def to_hf_impl(src_rule: str | Mapping[str, Any], src_weights: Mapping[str, ops.Array]) -> dict[str, ops.Array]:
+  """Pure outer-jittable kernel executing a source -> canonical HF manifest (`mesh=None`)."""
+  spec = ops.validate_manifest(src_rule)
+  tied_dst = [dst for _, dst in spec["tied_keys"]]
+  manifest = {**spec, "tied_keys": [], "dropped_keys": [*spec["dropped_keys"], *tied_dst]}
+  return execute_manifest(manifest, src_weights, mesh=None)
+
+
+def from_hf_impl(
+    dst_rule: str | Mapping[str, Any],
+    hf_weights: Mapping[str, ops.Array],
+    mesh: jax.sharding.Mesh | None = None,
+) -> dict[str, ops.Array]:
+  """Pure outer-jittable kernel executing a canonical HF -> target manifest."""
+  return execute_manifest(dst_rule, hf_weights, mesh=mesh)
+
+
+def to_hf(src_rule: str, src_weights: Mapping[str, ops.Array]) -> dict[str, ops.Array]:
+  """Protocol §2.1 / One-Pager §1 strict-`str` boundary wrapper for `to_hf_impl`."""
+  if not isinstance(src_rule, str):
+    raise TypeError(f"to_hf() requires a JSON str manifest, got {type(src_rule).__name__}")
+  return to_hf_impl(src_rule, src_weights)
+
+
+def from_hf(
+    dst_rule: str,
+    hf_weights: Mapping[str, ops.Array],
+    mesh: jax.sharding.Mesh | None = None,
+) -> dict[str, ops.Array]:
+  """Protocol §2.1 / One-Pager §1 strict-`str` boundary wrapper for `from_hf_impl`."""
+  if not isinstance(dst_rule, str):
+    raise TypeError(f"from_hf() requires a JSON str manifest, got {type(dst_rule).__name__}")
+  return from_hf_impl(dst_rule, hf_weights, mesh=mesh)
