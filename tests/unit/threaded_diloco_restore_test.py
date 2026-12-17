@@ -101,7 +101,8 @@ class _Run:
   """Runs train.py with threaded DiLoCo and coordinated checkpoints, and records what the participants did.
 
   `gated_learner` (if any) starts each step after its first only once the syncer has decided P + 1 more outer steps
-  (or completed its budget), so it falls more than a sync cycle behind and catches up every time. `late_sender` (if
+  (or completed its budget), so it falls more than a sync cycle behind and catches up every time. `held_learner` =
+  (learner, call, decisions) holds that learner's train step call until the syncer has decided that many outer steps. `late_sender` (if
   any) sends its first update only once the syncer has decided outer steps 0 to 3, which then waits for it to catch up
   before deciding outer step 4: its first update is in flight at snapshot 2, which it saves before its catch-up, and
   its next one acks snapshot 2 but not snapshot 4 (outer step 5 waits for it). With `crash`, the syncer fails right
@@ -140,6 +141,7 @@ class _Run:
       test,
       output_dir=None,
       gated_learner=None,
+      held_learner=None,
       late_sender=None,
       crash=False,
       peer_recovery_at=None,
@@ -150,6 +152,7 @@ class _Run:
     self._test = test
     self.output_dir = output_dir or test.output_dir
     self._gated_learner = gated_learner
+    self._held_learner = held_learner
     self._late_sender = late_sender
     self._crash = crash
     self._peer_recovery_at = peer_recovery_at
@@ -219,6 +222,10 @@ class _Run:
           self.initial[idx] = _host_leaves(nnx.state(state.model, nnx.Param))
         if idx == self._gated_learner and any(event[0] == "step" for event in events):
           self._wait_for_decisions(_NUM_FRAGMENTS + 1)
+        if self._held_learner is not None and self._held_learner[:2] == (idx, sum(e[0] == "step" for e in events)):
+          with self._cv:
+            target = self._held_learner[2]
+            self._cv.wait_for(lambda: len(self.decisions) >= target or self._budget_done, timeout=_TIMEOUT_SECONDS)
         if self._peer_recovery_at == (idx, sum(event[0] == "step" for event in events)):
           raise threaded_diloco._PeerRecoveryNeeded(f"Learner {idx} needs a peer recovery (injected).")  # pylint: disable=protected-access
         events.append(("step",))
@@ -495,6 +502,19 @@ class LearnerSaveTest(parameterized.TestCase):
     self.assertTrue(run.setups and all(locks == (True, True) for locks in run.setups), run.setups)
     for learner in range(2):
       self.assertEqual(self._check_saves(run, learner), [(2, 2), (4, 4), (6, 5)])
+
+  def test_steps_skipped_for_a_held_learner_have_no_checkpoints_and_restarts_use_taken_ones(self):
+    # Learner 1 holds its first step, so it sends nothing, until outer step 11 is decided: the snapshot of outer step 2
+    # waits for it past P + 1 = 4 outer steps, so the checkpointable steps 8 and 10 are skipped.
+    run = _Run(self, held_learner=(1, 0, 2 + 2 * (_NUM_FRAGMENTS + 1) + 2)).run(*_MINIMUM_READY, "steps=12")
+    taken = sorted(step for step, _ in run.outer_saves)
+    skipped = sorted(set(range(2, run.decisions[-1].syncer_step + 1, 2)) - set(taken))
+    self.assertTrue({8, 10} <= set(skipped), (taken, skipped))
+    for learner in range(_K):  # Every snapshot step taken, once, and no skipped one: it would stay an orphan.
+      self.assertEqual([event[1] for event in run.events[learner] if event[0] == "save"], taken, learner)
+      self.assertFalse(set(skipped) & set(_steps(f"{run.checkpoint_dir}/learner_{learner}")), learner)
+    config = run.saves[(0, taken[0])][2]  # The learners' checkpoint storage options.
+    self.assertIn(coordinated_checkpointing.prepare_restart(run.checkpoint_dir, _K, config), taken)
 
   def test_straggler_saves_the_steps_its_catch_ups_skip_with_its_state_before_them(self):
     run = _Run(self, gated_learner=1).run(*_MINIMUM_READY, "steps=6")
