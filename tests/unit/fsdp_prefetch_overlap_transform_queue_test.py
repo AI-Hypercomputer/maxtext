@@ -28,15 +28,18 @@ def _assert_queue_fifo(
     graph: fsdp_prefetch_overlap_transform.ScheduleGraph,
     order: tuple[str, ...],
 ) -> None:
-  """Verifies topological validity and per-queue FIFO consistency of `order`."""
+  """Verifies topological validity and per-core FIFO consistency of `order`."""
   fsdp_prefetch_overlap_transform.validate_order(graph, order)
   pos = {name: i for i, name in enumerate(order)}
   pairs = fsdp_prefetch_overlap_transform.find_async_pairs(graph)
-  for queue_name in sorted(set(graph.queues.values())):
-    queue_pairs = [p for p in pairs if graph.queues.get(p.start) == queue_name]
+  all_resources = sorted({r for q in graph.queues.values() for r in fsdp_prefetch_overlap_transform.queue_resources(q)})
+  for resource in all_resources:
+    queue_pairs = [
+        p for p in pairs if resource in fsdp_prefetch_overlap_transform.queue_resources(graph.queues.get(p.start))
+    ]
     by_start = [p.start for p in sorted(queue_pairs, key=lambda p: pos[p.start])]
     by_done = [p.start for p in sorted(queue_pairs, key=lambda p: pos[p.done])]
-    testcase.assertEqual(by_start, by_done, f"Queue {queue_name} violated FIFO: start={by_start}, done={by_done}")
+    testcase.assertEqual(by_start, by_done, f"Resource {resource} violated FIFO: start={by_start}, done={by_done}")
 
 
 class FsdpPrefetchOverlapTransformQueueTest(parameterized.TestCase):
@@ -78,7 +81,7 @@ class FsdpPrefetchOverlapTransformQueueTest(parameterized.TestCase):
             "root": ("u2", "cd"),
         },
         data_formatting=("df1", "df2"),
-        queues={"s1": "sparsecore:0,1", "s2": "sparsecore:0,1", "cs": "sparsecore:0"},
+        queues={"s1": "sparsecore:0,1", "s2": "sparsecore:0,1", "cs": "sparsecore:2"},
     )
     rescheduled = fsdp_prefetch_overlap_transform.reschedule(graph, use_compute_epochs=use_compute_epochs)
     _assert_queue_fifo(self, graph, rescheduled)
@@ -183,6 +186,109 @@ class FsdpPrefetchOverlapTransformQueueTest(parameterized.TestCase):
     pos = {name: i for i, name in enumerate(rescheduled)}
     self.assertLess(pos["sB"], pos["sA"])
     self.assertLess(pos["dB"], pos["dA"])
+
+  def test_multicore_queue_enforces_fifo_with_single_core_ops(self):
+    # `s_sc1` (`sparsecore:1`) is ready at the top and consumed late (after `s_both` on `sparsecore:0,1`).
+    # Because `sparsecore:0,1` shares core 1 with `sparsecore:1`, rescheduling must keep per-core FIFO on
+    # core 1 instead of emitting `s_sc1 < s_both < d_both < d_sc1` (which a downstream per-core legalizer
+    # would tear apart by delaying `s_sc1` behind `s_both`).
+    graph = fsdp_prefetch_overlap_transform.make_schedule_graph(
+        order=("p", "s_sc1", "c1", "s_both", "d_both", "u_both", "c2", "d_sc1", "u_sc1", "root"),
+        opcodes={
+            "p": "kParameter",
+            "s_sc1": "kAsyncStart",
+            "c1": "kCustomCall",
+            "s_both": "kAsyncStart",
+            "d_both": "kAsyncDone",
+            "u_both": "kDot",
+            "c2": "kCustomCall",
+            "d_sc1": "kAsyncDone",
+            "u_sc1": "kDot",
+            "root": "kTuple",
+        },
+        operands={
+            "p": (),
+            "s_sc1": ("p",),
+            "c1": ("p",),
+            "s_both": ("c1",),
+            "d_both": ("s_both",),
+            "u_both": ("d_both",),
+            "c2": ("u_both",),
+            "d_sc1": ("s_sc1",),
+            "u_sc1": ("d_sc1", "c2"),
+            "root": ("u_sc1",),
+        },
+        queues={"s_sc1": "sparsecore:1", "s_both": "sparsecore:0,1"},
+    )
+    rescheduled = fsdp_prefetch_overlap_transform.reschedule(graph, use_compute_epochs=True)
+    _assert_queue_fifo(self, graph, rescheduled)
+    pos = {name: i for i, name in enumerate(rescheduled)}
+    # `s_sc1` still starts early before `c1` and finishes before `d_both` so core-1 FIFO holds.
+    self.assertLess(pos["s_sc1"], pos["s_both"])
+    self.assertLess(pos["d_sc1"], pos["d_both"])
+
+  def test_validate_queue_fifo_rejects_multicore_single_core_inversion(self):
+    opcodes = {
+        "p": "kParameter",
+        "s_sc1": "kAsyncStart",
+        "s_both": "kAsyncStart",
+        "d_both": "kAsyncDone",
+        "d_sc1": "kAsyncDone",
+        "root": "kTuple",
+    }
+    operands = {
+        "p": (),
+        "s_sc1": ("p",),
+        "s_both": ("p",),
+        "d_both": ("s_both",),
+        "d_sc1": ("s_sc1",),
+        "root": ("d_both", "d_sc1"),
+    }
+    queues = {"s_sc1": "sparsecore:1", "s_both": "sparsecore:0,1"}
+    bad_order = ("p", "s_sc1", "s_both", "d_both", "d_sc1", "root")
+    with self.assertRaisesRegex(
+        fsdp_prefetch_overlap_transform.ScheduleTransformError,
+        r"sparsecore:1.*FIFO",
+    ):
+      fsdp_prefetch_overlap_transform._validate_queue_fifo(  # pylint: disable=protected-access
+          opcodes, operands, queues, bad_order
+      )
+
+  def test_while_carry_repair_caps_multicore_and_single_core_fifo(self):
+    # Repairing an async carry writer on `sparsecore:1` that starts before a read of its carry slot
+    # must respect FIFO with a later `sparsecore:0,1` async op on core 1.
+    graph = fsdp_prefetch_overlap_transform.make_schedule_graph(
+        order=("p", "g0", "s_w", "u0", "s_both", "d_both", "u_both", "d_w", "root"),
+        opcodes={
+            "p": "kParameter",
+            "g0": "kGetTupleElement",
+            "s_w": "kAsyncStart",
+            "u0": "kDot",
+            "s_both": "kAsyncStart",
+            "d_both": "kAsyncDone",
+            "u_both": "kDot",
+            "d_w": "kAsyncDone",
+            "root": "kTuple",
+        },
+        operands={
+            "p": (),
+            "g0": ("p",),
+            "s_w": ("p",),
+            "u0": ("g0",),
+            "s_both": ("u0",),
+            "d_both": ("s_both",),
+            "u_both": ("d_both",),
+            "d_w": ("s_w",),
+            "root": ("d_w", "u_both"),
+        },
+        queues={"s_w": "sparsecore:1", "s_both": "sparsecore:0,1"},
+        gte_param_indices={"g0": 0},
+    )
+    _assert_queue_fifo(self, graph, graph.order)
+    pos = {name: i for i, name in enumerate(graph.order)}
+    self.assertGreater(pos["s_w"], pos["u0"])
+    self.assertLess(pos["s_w"], pos["s_both"])
+    self.assertLess(pos["d_w"], pos["d_both"])
 
   def test_unschedulable_fifo_cycle_raises_with_async_and_queue_in_warning(self):
     # Dependency chain `sA -> x -> sB -> dB -> dA` forces `sA < sB` and `dB < dA`, which cannot

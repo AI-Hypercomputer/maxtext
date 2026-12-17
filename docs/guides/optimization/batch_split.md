@@ -184,7 +184,8 @@ export LIBTPU_INIT_ARGS="\
   --xla_tpu_use_single_sparse_core_for_reduce_scatter_offload=true \
   --xla_tpu_enable_concurrent_sparse_core_offloading=true \
   --xla_tpu_enable_offloading_copy_to_sparsecore=false \
-  --xla_tpu_enable_offloading_gather_to_sparsecore=false \
+  --xla_tpu_num_sparse_cores_for_gather_offloading=1 \
+  --xla_tpu_num_sparse_cores_for_scatter_offloading=1 \
   --xla_tpu_scoped_vmem_limit_kib=65472"
 
 python3 -m maxtext.trainers.pre_train.train src/maxtext/configs/base.yml \

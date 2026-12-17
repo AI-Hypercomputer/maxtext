@@ -399,13 +399,29 @@ def _derive_fence_preds(
   return fence_preds
 
 
+def queue_resources(queue: str | None) -> tuple[str, ...]:
+  """Expands a composite queue tag like `'sparsecore:0,1'` into per-core FIFO resources.
+
+  Each physical SparseCore executes an independent in-order FIFO queue, so a multi-core op
+  (`sparsecore:0,1`) participates in both `sparsecore:0` and `sparsecore:1` FIFO queues.
+  """
+  if queue is None:
+    return ()
+  if ":" in queue:
+    thread, cores = queue.split(":", 1)
+    parts = tuple(dict.fromkeys(f"{thread}:{c.strip()}" for c in cores.split(",") if c.strip()))
+    if parts:
+      return parts
+  return (queue,)
+
+
 def _queue_start_done_orders(
     opcodes: Mapping[str, str],
     operands: Mapping[str, Sequence[str]],
     queues: Mapping[str, str],
     order: Sequence[str],
 ) -> dict[str, tuple[tuple[str, ...], tuple[str, ...]]]:
-  """Returns `queue -> (start_order, done_start_order)` across async pairs (walking any `kAsyncUpdate`)."""
+  """Returns `resource -> (start_order, done_start_order)` across async pairs (walking any `kAsyncUpdate`)."""
   if not queues:
     return {}
   present = frozenset(order)
@@ -422,10 +438,12 @@ def _queue_start_done_orders(
   dones_by_q: dict[str, list[str]] = collections.defaultdict(list)
   for name in order:
     if name in paired_starts:
-      starts_by_q[queues[name]].append(name)
+      for r in queue_resources(queues[name]):
+        starts_by_q[r].append(name)
     if name in start_of_done:
       s = start_of_done[name]
-      dones_by_q[queues[s]].append(s)
+      for r in queue_resources(queues[s]):
+        dones_by_q[r].append(s)
   return {q: (tuple(s_order), tuple(dones_by_q.get(q, ()))) for q, s_order in starts_by_q.items()}
 
 
@@ -562,7 +580,7 @@ def _repair_while_carry_writes(
       (w_start, sink_bundle, readers) for w_start, sink_bundle, readers, kind in carry_entries if kind == "async"
   ]
   moved_bundle_by_start: dict[str, tuple[str, ...]] = {}
-  affected_queues: set[str | None] = set()
+  affected_resources: set[str | None] = set()
   for _ in range(len(async_entries) + 1):
     cur_pos = {name: i for i, name in enumerate(current)}
     viol_async = []
@@ -585,10 +603,14 @@ def _repair_while_carry_writes(
         current.insert(anchor_pos + 1, w_start)
       moved_bundle_by_start[w_start] = sink_bundle
       repaired_nodes.update(sink_bundle)
-      affected_queues.add(queues.get(w_start))
+      res = queue_resources(queues.get(w_start))
+      if res:
+        affected_resources.update(res)
+      else:
+        affected_resources.add(None)
 
   if moved_bundle_by_start:
-    # Map every async start (walking through any `kAsyncUpdate` chain) to its done for strict per-queue FIFO.
+    # Map every async start (walking through any `kAsyncUpdate` chain) to its done for strict per-core FIFO.
     async_done_ops = _ASYNC_DONE_OPCODES | frozenset({"kHostAsyncDone"})
     done_of_start: dict[str, str] = {}
     for name in current:
@@ -599,31 +621,35 @@ def _repair_while_carry_writes(
         for u in updates:
           done_of_start[u] = name
 
-    for q in affected_queues:
-      if q is None:
-        starts_on_q = [s for s in current if s in moved_bundle_by_start and queues.get(s) is None]
-        for s in starts_on_q:
-          bundle_set = frozenset(moved_bundle_by_start[s])
-          ordered_bundle = [n for n in current if n in bundle_set]
-          rest = [n for n in current if n not in bundle_set]
-          cap_idx = rest.index(first_fence_cap.get(s, root))
-          current = rest[:cap_idx] + ordered_bundle + rest[cap_idx:]
-        continue
+    if None in affected_resources:
+      starts_unqueued = [s for s in current if s in moved_bundle_by_start and queues.get(s) is None]
+      for s in starts_unqueued:
+        bundle_set = frozenset(moved_bundle_by_start[s])
+        ordered_bundle = [n for n in current if n in bundle_set]
+        rest = [n for n in current if n not in bundle_set]
+        cap_idx = rest.index(first_fence_cap.get(s, root))
+        current = rest[:cap_idx] + ordered_bundle + rest[cap_idx:]
 
-      # Walk queue starts in reverse so each moved done sits strictly before both the next start's
-      # done on the same queue (FIFO) and any nested-while fence that originally followed the done.
-      q_starts = [s for s in current if queues.get(s) == q]
-      cap_node = root
-      for s in reversed(q_starts):
-        if s in moved_bundle_by_start:
-          bundle_set = frozenset(moved_bundle_by_start[s])
-          ordered_bundle = [n for n in current if n in bundle_set]
-          rest = [n for n in current if n not in bundle_set]
-          cap_idx = min(rest.index(cap_node), rest.index(first_fence_cap.get(s, root)))
-          current = rest[:cap_idx] + ordered_bundle + rest[cap_idx:]
-          cap_node = ordered_bundle[0]
-        else:
-          cap_node = done_of_start.get(s, cap_node)
+    if any(r is not None for r in affected_resources):
+      # Walk all queued starts in reverse so multi-core starts honor every core's FIFO cap
+      # simultaneously alongside any nested-while fence cap.
+      cap_by_resource: dict[str, str] = {}
+      for s in reversed([n for n in current if queue_resources(queues.get(n))]):
+        s_res = queue_resources(queues.get(s))
+        if s not in moved_bundle_by_start:
+          done_s = done_of_start.get(s)
+          for r in s_res if done_s is not None else ():
+            cap_by_resource[r] = done_s  # type: ignore[assignment]
+          continue
+        bundle_set = frozenset(moved_bundle_by_start[s])
+        ordered_bundle = [n for n in current if n in bundle_set]
+        rest = [n for n in current if n not in bundle_set]
+        cap_idx = min(
+            rest.index(c) for c in (first_fence_cap.get(s, root), *(cap_by_resource.get(r, root) for r in s_res))
+        )
+        current = rest[:cap_idx] + ordered_bundle + rest[cap_idx:]
+        for r in s_res:
+          cap_by_resource[r] = ordered_bundle[0]
 
     # Re-sink any isolated non-async carry writer now preceded by a moved async reader via WAR edges.
     _sink_violating_copies()
@@ -834,16 +860,16 @@ def _earliest_queue_push_index(
     completion_order: Sequence[str],
     start_slots: Mapping[str, int],
 ) -> int | None:
-  """Returns the earliest `completion_order` index on `done`'s queue that raised its start."""
+  """Returns the earliest `completion_order` index sharing a core queue with `done` that raised its start."""
   s = ctx.start_of_done[done]
-  q = ctx.graph.queues.get(s)
-  if q is None:
+  res_set = frozenset(queue_resources(ctx.graph.queues.get(s)))
+  if not res_set:
     return None
   idx_d = completion_order.index(done)
   raw_slot = ctx.raw_start_slots[s]
   for i in range(idx_d):
     s_other = ctx.start_of_done[completion_order[i]]
-    if ctx.graph.queues.get(s_other) == q and start_slots[s_other] > raw_slot:
+    if res_set.intersection(queue_resources(ctx.graph.queues.get(s_other))) and start_slots[s_other] > raw_slot:
       return i
   return None
 
@@ -887,11 +913,14 @@ def _reschedule_once(
   last_on_queue: dict[str, int] = {}
   for d in completion_order:
     s = ctx.start_of_done[d]
-    q = graph.queues.get(s)
-    if q is not None:
-      if s in start_slots and q in last_on_queue and start_slots[s] < last_on_queue[q]:
-        start_slots[s] = last_on_queue[q]
-      last_on_queue[q] = start_slots[s]
+    resources = queue_resources(graph.queues.get(s))
+    if resources:
+      if s in start_slots:
+        floor = max((last_on_queue[r] for r in resources if r in last_on_queue), default=-1)
+        if start_slots[s] < floor:
+          start_slots[s] = floor
+      for r in resources:
+        last_on_queue[r] = start_slots[s]
 
   done_rank = {d: i for i, d in enumerate(completion_order)}
   start_bubble_order = sorted(
@@ -930,12 +959,12 @@ def _reschedule_once(
   placed: list[str] = []
   for d in done_bubble_order:
     pos = {name: i for i, name in enumerate(current)}
-    q = graph.queues.get(ctx.start_of_done[d])
+    res_set = frozenset(queue_resources(graph.queues.get(ctx.start_of_done[d])))
     cappers = [
         other
         for other in placed
-        if q is not None
-        and graph.queues.get(ctx.start_of_done[other]) == q
+        if res_set
+        and res_set.intersection(queue_resources(graph.queues.get(ctx.start_of_done[other])))
         and issue[ctx.start_of_done[other]] > issue[ctx.start_of_done[d]]
     ]
     capper = min(cappers, key=pos.__getitem__, default=None)
