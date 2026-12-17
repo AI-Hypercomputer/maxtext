@@ -16,6 +16,7 @@
 
 from typing import Any, ClassVar, Literal, TYPE_CHECKING
 
+from maxtext.m3.configs.moe_config import MoEKernel
 from maxtext.m3.models.model_config import ModelConfig
 from pydantic import Field, model_validator
 
@@ -88,6 +89,12 @@ class GraniteMoeModelConfig(ModelConfig):
     """GraniteMoE runs routed experts through `m3/core/moe.py` (`MODEL_MOE_EXECUTOR_SUPPORT`)."""
     return True
 
+  def default_moe_kernel(self) -> MoEKernel:
+    return "ragged_dot"
+
+  def num_routed_experts(self) -> int:
+    return self.num_local_experts
+
   def supports_sharded_ragged_dot(self) -> bool:
     """GraniteMoE runs sharded `ragged_dot` inside its own `shard_map` (`MODEL_SHARDED_RAGGED_DOT_SUPPORT`)."""
     return True
@@ -106,9 +113,6 @@ class GraniteMoeModelConfig(ModelConfig):
       "mlp_activations": ["silu", "linear"],
       "enable_dropout": False,
       "tokenizer_type": "huggingface",
-      "megablox": False,
-      "use_tokamax_gmm": False,
-      "use_gmm_v2": False,
   }
   PYCONFIG_KEYS: ClassVar[dict[str, str]] = {
       "model_name": "model_name",

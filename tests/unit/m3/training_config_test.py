@@ -20,6 +20,7 @@ import types as pytypes
 
 from absl.testing import absltest
 from maxtext.configs import types as config_types
+from maxtext.m3.configs.moe_config import kernel_pyconfig_flags, resolve_moe_kernel
 from maxtext.m3.configs.training_config import (
     MESH_AXES,
     AOTConfig,
@@ -68,6 +69,16 @@ class _StubMoeConfig(ModelConfig):
 
   def mesh_divisibility_constraints(self) -> dict[str, dict[str, int]]:
     return {"expert": {"num_experts": self.num_experts}}
+
+
+class _StubRaggedDotMoeConfig(_StubMoeConfig):
+  """MoE stub whose family default is unsharded `ragged_dot`."""
+
+  def default_moe_kernel(self):
+    return "ragged_dot"
+
+  def num_routed_experts(self) -> int:
+    return self.num_experts
 
 
 class TrainingConfigTest(absltest.TestCase):
@@ -310,6 +321,10 @@ class TrainingConfigTest(absltest.TestCase):
     self.assertEqual(kernel(**{**base, "use_tokamax_gmm": True}), "tokamax")
     self.assertEqual(kernel(**{**base, "use_tokamax_gmm": True, "use_gmm_v2": True}), "gmm_v2")
     self.assertEqual(kernel(**{**base, "sparse_matmul": False, "use_tokamax_gmm": True, "use_gmm_v2": True}), "dense")
+    for k in ("gmm_v2", "tokamax", "ragged_dot", "dense"):
+      flags = kernel_pyconfig_flags(k)
+      self.assertEqual(set(flags), set(base))
+      self.assertEqual(resolve_moe_kernel(**flags), k)
     with self.assertRaisesRegex(ValueError, "use_gmm_v2=True requires use_tokamax_gmm=True"):
       kernel(**{**base, "use_gmm_v2": True})
 
@@ -331,6 +346,49 @@ class TrainingConfigTest(absltest.TestCase):
     # Every field is read directly: a config missing one fails instead of falling back to a default.
     with self.assertRaises(AttributeError):
       MoEConfig.from_pyconfig(pytypes.SimpleNamespace(**{k: v for k, v in base_yml.items() if k != "megablox"}))
+
+  def test_moe_kernel_validation(self):
+    moe = _StubRaggedDotMoeConfig()
+    ep2 = MeshConfig(ici={"fsdp": -1, "expert": 2})
+    validate_training_config(moe, TrainingConfig())
+    validate_training_config(moe, TrainingConfig(mesh=ep2, moe=MoEConfig(kernel="gmm_v2")))
+    with self.assertRaisesRegex(ValueError, r"kernel='ragged_dot'.*ici.expert"):
+      validate_training_config(moe, TrainingConfig(mesh=ep2))
+    with self.assertRaisesRegex(ValueError, r"kernel='ragged_dot'.*ici.tensor"):
+      validate_training_config(moe, TrainingConfig(mesh=MeshConfig(ici={"fsdp": -1, "tensor": 2})))
+    for axis in ("expert", "tensor", "tensor_sequence"):
+      with self.subTest(mesh_axis=axis), self.assertRaisesRegex(ValueError, rf"kernel='ragged_dot'.*mesh\.{axis}"):
+        validate_training_config(moe, TrainingConfig(), mesh_shape={axis: 2})
+    validate_training_config(moe, TrainingConfig(moe=MoEConfig(kernel="gmm_v2")), mesh_shape={"expert": 2})
+    with self.assertRaisesRegex(ValueError, "use_ragged_sort"):
+      validate_training_config(moe, TrainingConfig(moe=MoEConfig(use_ragged_sort=True)))
+    validate_training_config(moe, TrainingConfig(moe=MoEConfig(kernel="tokamax", use_ragged_sort=True)))
+    # Dense families reject non-default MoE settings; families with their own `shard_map` accept sharded `ragged_dot`.
+    validate_training_config(_StubDenseConfig(), TrainingConfig(mesh=ep2))
+    for bad_moe in (
+        MoEConfig(kernel="gmm_v2"),
+        MoEConfig(use_ragged_sort=True),
+        MoEConfig(capacity_factor=1.5),
+    ):
+      with self.subTest(bad_moe=bad_moe), self.assertRaisesRegex(ValueError, "Dense model"):
+        validate_training_config(_StubDenseConfig(), TrainingConfig(moe=bad_moe))
+
+    class _ShardedRaggedDot(_StubRaggedDotMoeConfig):
+
+      def supports_sharded_ragged_dot(self) -> bool:
+        return True
+
+    validate_training_config(_ShardedRaggedDot(), TrainingConfig(mesh=ep2))
+    validate_training_config(_ShardedRaggedDot(), TrainingConfig(), mesh_shape={"expert": 2})
+
+    class _MissingDefaultKernelMoe(_StubMoeConfig):
+
+      def num_routed_experts(self) -> int:
+        return self.num_experts
+
+    with self.assertRaisesRegex(ValueError, "default_moe_kernel"):
+      validate_training_config(_MissingDefaultKernelMoe(), TrainingConfig())
+    validate_training_config(_MissingDefaultKernelMoe(), TrainingConfig(moe=MoEConfig(kernel="gmm_v2")))
 
   def test_cross_config_validation(self):
     dense = _StubDenseConfig()

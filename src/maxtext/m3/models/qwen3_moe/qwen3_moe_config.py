@@ -16,6 +16,7 @@
 
 from typing import Any, ClassVar
 
+from maxtext.m3.configs.moe_config import MoEKernel
 from maxtext.m3.models.model_config import ModelConfig
 from pydantic import Field, model_validator
 
@@ -67,6 +68,12 @@ class Qwen3MoeConfig(ModelConfig):
   def uses_moe_executor(self) -> bool:
     """Qwen3-MoE runs routed experts through `m3/core/moe.py` (`MODEL_MOE_EXECUTOR_SUPPORT`)."""
     return True
+
+  def default_moe_kernel(self) -> MoEKernel:
+    return "gmm_v2"
+
+  def num_routed_experts(self) -> int:
+    return self.num_experts
 
   def mesh_divisibility_constraints(self) -> dict[str, dict[str, int]]:
     """Returns dims that must divide evenly by the `tensor` and `expert` mesh axis sizes."""

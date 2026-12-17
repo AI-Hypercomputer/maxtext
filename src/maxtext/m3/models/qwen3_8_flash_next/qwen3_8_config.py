@@ -16,6 +16,7 @@
 
 from typing import Any, ClassVar, Literal
 
+from maxtext.m3.configs.moe_config import MoEKernel
 from maxtext.m3.models.model_config import ModelConfig
 from pydantic import Field, model_validator
 
@@ -152,6 +153,12 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
     """Qwen3.8-Flash-Next runs routed experts through `m3/core/moe.py` (`MODEL_MOE_EXECUTOR_SUPPORT`)."""
     return True
 
+  def default_moe_kernel(self) -> MoEKernel:
+    return "gmm_v2"
+
+  def num_routed_experts(self) -> int:
+    return self.n_routed_experts
+
   def mesh_divisibility_constraints(self) -> dict[str, dict[str, int]]:
     """Returns dims that must divide evenly by the `tensor` and `expert` mesh axis sizes."""
     return {
@@ -165,9 +172,6 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
       "decoder_block": "qwen3_next",
       "use_m3_model": True,
       "enable_dropout": False,
-      "megablox": False,
-      "use_tokamax_gmm": True,
-      "use_gmm_v2": True,
   }
   PYCONFIG_KEYS: ClassVar[dict[str, str]] = {
       "base_emb_dim": "hidden_size",

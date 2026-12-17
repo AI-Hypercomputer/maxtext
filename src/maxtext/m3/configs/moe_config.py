@@ -246,6 +246,18 @@ def resolve_moe_kernel(
   return None if megablox else "ragged_dot"
 
 
+def kernel_pyconfig_flags(kernel: MoEKernel) -> dict[str, bool]:
+  """Returns the legacy `base.yml` kernel booleans that select `kernel` (the inverse of `resolve_moe_kernel`)."""
+  if kernel == "dense":
+    return {"sparse_matmul": False, "megablox": False, "use_tokamax_gmm": False, "use_gmm_v2": False}
+  return {
+      "sparse_matmul": True,
+      "megablox": False,
+      "use_tokamax_gmm": kernel in ("gmm_v2", "tokamax"),
+      "use_gmm_v2": kernel == "gmm_v2",
+  }
+
+
 class MoEConfig(BaseModel):
   """Runtime settings for the shared routed-expert executor (`m3/core/moe.py`).
 

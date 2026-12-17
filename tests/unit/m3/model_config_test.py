@@ -301,11 +301,37 @@ class ModelConfigTest(parameterized.TestCase):
           expected = yaml.safe_load(f)
         actual = get_pyconfig_model_dict(model_name)
         assert actual is not None
-        # Every YAML key matches; extra keys (overridable through the bridge) must equal the `base.yml` default.
+        # Every YAML key matches; extra keys (overridable through the bridge) must equal the `base.yml` default,
+        # except the MoE kernel booleans, which emit the family's `default_moe_kernel()` (these YAMLs leave
+        # `base.yml`'s legacy Megablox default, which m3 does not run).
         self.assertEqual({k: actual.get(k) for k in expected}, expected)
-        for key in actual.keys() - expected.keys():
+        kernel_keys = {"sparse_matmul", "megablox", "use_tokamax_gmm", "use_gmm_v2"}
+        for key in actual.keys() - expected.keys() - kernel_keys:
           default = base_yml[key] if key in base_yml else MaxTextConfig.model_fields[key].default
           self.assertEqual(actual[key], default, f"{model_name}.{key} differs from the base.yml default")
+
+  def test_moe_family_hooks(self):
+    cases = {
+        "deepseek3-tiny": ("gmm_v2", 16),
+        "qwen3-30b-a3b": ("gmm_v2", 128),
+        "glm5.3-flash": ("gmm_v2", 288),
+        "granite-3.0-1b-a400m": ("ragged_dot", 32),
+        "qwen3.8-flash-next": ("gmm_v2", 512),
+        "qwen3-0.6b": (None, 0),
+        "llama3.1-8b": (None, 0),
+    }
+    for model_name, (kernel, num_experts) in cases.items():
+      with self.subTest(model=model_name):
+        cfg = ModelConfig.from_model_name(model_name)
+        self.assertEqual(cfg.default_moe_kernel(), kernel)
+        self.assertEqual(cfg.num_routed_experts(), num_experts)
+    # YAML-free families get the kernel booleans from `default_moe_kernel()` instead of `PYCONFIG_CONSTANTS`.
+    glm = get_pyconfig_model_dict("glm5.3-flash")
+    self.assertEqual((glm["megablox"], glm["use_tokamax_gmm"], glm["use_gmm_v2"]), (False, True, True))
+    granite = get_pyconfig_model_dict("granite-3.0-1b-a400m")
+    self.assertEqual((granite["megablox"], granite["use_tokamax_gmm"], granite["use_gmm_v2"]), (False, False, False))
+    for cls in (Glm5ModelConfig, GraniteMoeModelConfig, Qwen3_8FlashNextConfig):
+      self.assertEmpty({"megablox", "use_tokamax_gmm", "use_gmm_v2"} & set(cls.PYCONFIG_CONSTANTS), cls.__name__)
 
   def test_qwen3_8_mini_preset_is_a_one_cycle_twin(self):
     full = ModelConfig.from_model_name("qwen3.8-flash-next").model_dump()

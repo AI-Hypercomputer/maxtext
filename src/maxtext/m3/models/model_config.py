@@ -19,6 +19,7 @@ import enum
 from typing import Any, ClassVar
 
 from maxtext.configs.components import DType
+from maxtext.m3.configs.moe_config import MoEKernel, kernel_pyconfig_flags
 from pydantic import BaseModel, ConfigDict, Field
 
 # `MaxTextConfig` keys that use a value (not None) to mean "off"; m3 fields use None.
@@ -114,6 +115,18 @@ class ModelConfig(BaseModel):
     """
     return {}
 
+  def default_moe_kernel(self) -> MoEKernel | None:
+    """Returns the routed-expert kernel this family runs when `TrainingConfig.moe.kernel` is None (None if dense)."""
+    return None
+
+  def num_routed_experts(self) -> int:
+    """Returns the number of routed experts per MoE layer, read from the family's own field (0 if dense).
+
+    A method rather than a `num_experts` property: Pydantic refuses a subclass field (Qwen3-MoE's `num_experts`)
+    that shadows a parent attribute.
+    """
+    return 0
+
   def to_pyconfig_dict(self) -> dict[str, Any] | None:
     """Returns `MaxTextConfig` field values built from `PYCONFIG_KEYS` / `PYCONFIG_CONSTANTS`, or None if unmapped.
 
@@ -123,6 +136,9 @@ class ModelConfig(BaseModel):
     if not self.PYCONFIG_KEYS and not self.PYCONFIG_CONSTANTS:
       return None
     out = copy.deepcopy(self.PYCONFIG_CONSTANTS)
+    # The kernel booleans that select the family's default kernel, so `base.yml`-driven runs use it too.
+    if (kernel := self.default_moe_kernel()) is not None:
+      out.update(kernel_pyconfig_flags(kernel))
     for key, field in self.PYCONFIG_KEYS.items():
       value = getattr(self, field)
       if value is None:

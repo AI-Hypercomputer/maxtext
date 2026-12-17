@@ -409,8 +409,16 @@ class PyconfigBridgeTest(absltest.TestCase):
     # only rejects values that conflict with the model YAML, and not with `override_model_config=true`).
     with self.assertRaisesRegex(ConfigMigrationError, r"enable_dropout=True \(Qwen3Config fixes it to False\)"):
       from_pyconfig(self._init_cfg("model_name=qwen3-0.6b", "override_model_config=true", "enable_dropout=true"))
-    with self.assertRaisesRegex(ConfigMigrationError, r"megablox=True \(Glm5ModelConfig fixes it to False\)"):
-      from_pyconfig(self._init_cfg("model_name=glm5.3-flash", "override_model_config=true", "megablox=true"))
+    with self.assertRaisesRegex(ConfigMigrationError, r"megablox=True \(m3 has no Megablox kernel"):
+      from_pyconfig(
+          self._init_cfg(
+              "model_name=glm5.3-flash",
+              "override_model_config=true",
+              "megablox=true",
+              "use_tokamax_gmm=false",
+              "use_gmm_v2=false",
+          )
+      )
     with self.assertRaisesRegex(ConfigMigrationError, r"vision_encoder_block=.* \(not configurable for Qwen3Config\)"):
       from_pyconfig(
           self._init_cfg("model_name=qwen3-0.6b", "override_model_config=true", "vision_encoder_block=qwen3_vl")
@@ -499,22 +507,30 @@ class PyconfigBridgeTest(absltest.TestCase):
         (1.25, None, 0.0),
     )
     self.assertFalse(train_cfg.moe.use_ragged_sort)
-    # Families that do not fix the kernel flags (Qwen3-MoE, DeepSeek-V3) can set the kernel per run.
+    # The kernel is a per-run choice: families no longer fix the kernel booleans.
+    _, train_cfg = from_pyconfig(
+        self._init_cfg("model_name=glm5.3-flash", "override_model_config=true", "use_gmm_v2=false", "attention_type=mla")
+    )
+    self.assertEqual(train_cfg.moe.kernel, "tokamax")
+    _, train_cfg = from_pyconfig(
+        self._init_cfg("model_name=granite-3.0-1b-a400m", "override_model_config=true", "use_tokamax_gmm=true")
+    )
+    self.assertEqual(train_cfg.moe.kernel, "tokamax")
+    # Families whose YAML leaves the kernel flags alone (Qwen3-MoE, DeepSeek-V3) too; their default is `gmm_v2`.
     _, train_cfg = from_pyconfig(self._init_cfg("model_name=qwen3-30b-a3b", "megablox=false"))
     self.assertEqual(train_cfg.moe.kernel, "ragged_dot")
+    _, train_cfg = from_pyconfig(self._init_cfg("model_name=deepseek3-tiny", "use_tokamax_gmm=true", "megablox=false"))
+    self.assertEqual(train_cfg.moe.kernel, "tokamax")
     _, train_cfg = from_pyconfig(
         self._init_cfg("model_name=deepseek3-tiny", "use_tokamax_gmm=true", "use_gmm_v2=true", "megablox=false")
     )
-    self.assertEqual(train_cfg.moe.kernel, "gmm_v2")
+    self.assertIsNone(train_cfg.moe.kernel)  # `gmm_v2` is DeepSeek-V3's default.
     for model_name in ("qwen3-30b-a3b", "glm5.3-flash"):
       with self.subTest(model=model_name, kernel="dense"):
         _, train_cfg = from_pyconfig(
             self._init_cfg(f"model_name={model_name}", "override_model_config=true", "sparse_matmul=false")
         )
         self.assertEqual(train_cfg.moe.kernel, "dense")
-    # Families that fix them still reject other values.
-    with self.assertRaisesRegex(ConfigMigrationError, r"use_gmm_v2=False \(Glm5ModelConfig fixes it to True\)"):
-      from_pyconfig(self._init_cfg("model_name=glm5.3-flash", "override_model_config=true", "use_gmm_v2=false"))
     # Legacy Megablox fails fast on live values (un-overridden `base.yml`, custom YAML, explicit, and `hardware=cpu`).
     for model_name in ("qwen3-30b-a3b", "deepseek3-tiny"):
       for overrides in ((), ("megablox=true",), ("hardware=cpu",)):
@@ -532,10 +548,10 @@ class PyconfigBridgeTest(absltest.TestCase):
     )
     with self.assertRaisesRegex(ConfigMigrationError, r"megablox=True \(m3 has no Megablox kernel"):
       from_pyconfig(yaml_megablox)
-    # Partial stubs use the same `PYCONFIG_CONSTANTS` / `MaxTextConfig` defaults in validation and translation.
+    # Partial stubs use the same family-default / `MaxTextConfig` fallbacks in validation and translation.
     partial_qwen = pytypes.SimpleNamespace(model_name="qwen3-30b-a3b", model_fields_set=set(), opt_type="adamw")
-    with self.assertRaisesRegex(ConfigMigrationError, r"megablox=True \(m3 has no Megablox kernel"):
-      from_pyconfig(partial_qwen)
+    _, partial_qwen_train = from_pyconfig(partial_qwen)
+    self.assertIsNone(partial_qwen_train.moe.kernel)
     partial_glm = pytypes.SimpleNamespace(
         model_name="glm5.3-flash", model_fields_set=set(), use_gmm_v2=True, opt_type="adamw"
     )
@@ -552,11 +568,26 @@ class PyconfigBridgeTest(absltest.TestCase):
     )
     with self.assertRaisesRegex(ConfigMigrationError, r"use_gmm_v2=True requires use_tokamax_gmm=True"):
       from_pyconfig(yaml_bad_gmm_v2)
-    # On CPU, explicit kernel selection still works cleanly without falling back to `ragged_dot`.
+    # On CPU, explicit kernel selection matches TPU (including partial overrides on YAML-backed and m3-only families).
+    with self.assertRaisesRegex(ConfigMigrationError, r"megablox=True \(m3 has no Megablox kernel"):
+      from_pyconfig(self._init_cfg("model_name=qwen3-30b-a3b", "hardware=cpu", "use_tokamax_gmm=false"))
+    _, cpu_glm_ragged = from_pyconfig(
+        self._init_cfg(
+            "model_name=glm5.3-flash",
+            "hardware=cpu",
+            "override_model_config=true",
+            "use_tokamax_gmm=false",
+            "use_gmm_v2=false",
+            "attention_type=mla",
+        )
+    )
+    self.assertEqual(cpu_glm_ragged.moe.kernel, "ragged_dot")
     _, cpu_gmm = from_pyconfig(
         self._init_cfg("model_name=qwen3-30b-a3b", "hardware=cpu", "use_tokamax_gmm=true", "use_gmm_v2=true")
     )
-    self.assertEqual(cpu_gmm.moe.kernel, "gmm_v2")
+    self.assertIsNone(cpu_gmm.moe.kernel)  # `gmm_v2` is Qwen3-MoE's default.
+    _, cpu_tokamax = from_pyconfig(self._init_cfg("model_name=qwen3-30b-a3b", "hardware=cpu", "use_tokamax_gmm=true"))
+    self.assertEqual(cpu_tokamax.moe.kernel, "tokamax")
     _, cpu_ragged = from_pyconfig(self._init_cfg("model_name=qwen3-30b-a3b", "hardware=cpu", "megablox=false"))
     self.assertEqual(cpu_ragged.moe.kernel, "ragged_dot")
 
