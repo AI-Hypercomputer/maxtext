@@ -19,6 +19,7 @@ import functools
 import math
 import os
 import re
+import sys
 from types import SimpleNamespace
 import contextlib
 from unittest import mock
@@ -32,10 +33,6 @@ from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 import numpy as np
 
-from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_gmm_kernel as gmm_v2
-
-# pylint: disable=too-many-positional-arguments
-from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_tgmm_kernel as tgmm_v2
 from maxtext.kernels.ragged import ragged_sort
 from maxtext.m3.configs.moe_config import MoEConfig
 from maxtext.m3.core import kernels as m3_kernels
@@ -53,6 +50,17 @@ from maxtext.utils import model_creation_utils
 from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
 import optax
 import pytest
+
+# pylint: disable=g-import-not-at-top
+try:
+  from tokamax._src.ops.gmm_v2 import gmm_v2
+  from tokamax._src.ops.gmm_v2 import tgmm_v2
+except ImportError:
+  from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_gmm_kernel as gmm_v2
+  from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_tgmm_kernel as tgmm_v2
+# pylint: enable=g-import-not-at-top
+
+# pylint: disable=too-many-positional-arguments
 
 _ALL_GATHER_OP_RE = re.compile(r"\ball-gather(?:-start)?\(")
 
@@ -1212,7 +1220,15 @@ class SingleDeviceParityTest(parameterized.TestCase):
     seen_ctx_fp32: list[bool] = []
 
     def fake_gmm_v2(
-        *, lhs, rhs, group_sizes, rhs_scale, tile_info, preferred_element_type, maybe_quantize_lhs, transpose_rhs=False
+        *,
+        lhs,
+        rhs,
+        group_sizes,
+        rhs_scale,
+        preferred_element_type,
+        maybe_quantize_lhs,
+        tile_info=None,
+        transpose_rhs=False,
     ):
       del rhs_scale, tile_info, maybe_quantize_lhs
       rhs_eff = rhs.swapaxes(1, 2) if transpose_rhs else rhs
@@ -1221,7 +1237,7 @@ class SingleDeviceParityTest(parameterized.TestCase):
       )
 
     def fake_tgmm_v2(
-        *, lhs, rhs, group_sizes, num_actual_groups, rhs_scale, precision, preferred_element_type, tile_info
+        *, lhs, rhs, group_sizes, num_actual_groups, rhs_scale, precision, preferred_element_type, tile_info=None
     ):
       del rhs_scale, tile_info
       seen_tgmm_prec.append(precision)
@@ -1263,6 +1279,81 @@ class SingleDeviceParityTest(parameterized.TestCase):
       )(lhs, rhs)
       self.assertEqual(seen_tgmm_prec, [jax.lax.Precision.DEFAULT])
       self.assertEqual(seen_ctx_fp32, [False, False])
+
+  def test_grouped_matmul_gmm_v2_uses_upstream_tokamax_and_falls_back_on_import_error(self):
+    lhs = jax.random.normal(jax.random.key(71), (8, 16), dtype=jnp.bfloat16)
+    rhs = jax.random.normal(jax.random.key(72), (2, 16, 12), dtype=jnp.bfloat16)
+    group_sizes = jnp.array([4, 4], dtype=jnp.int32)
+    cotangent = jax.random.normal(jax.random.key(73), (8, 12), dtype=jnp.bfloat16)
+
+    loaded_gmm, loaded_tgmm = m3_moe._load_gmm_v2_backends()  # pylint: disable=protected-access
+    self.assertIs(loaded_gmm, gmm_v2)
+    self.assertIs(loaded_tgmm, tgmm_v2)
+
+    # pylint: disable=g-import-not-at-top,import-outside-toplevel
+    from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_gmm_kernel as fork_gmm_v2
+    from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_tgmm_kernel as fork_tgmm_v2
+    # pylint: enable=g-import-not-at-top,import-outside-toplevel
+
+    fork_calls = {"gmm": 0, "tgmm": 0}
+
+    def fake_fork_gmm_v2(
+        *,
+        lhs,
+        rhs,
+        group_sizes,
+        rhs_scale,
+        preferred_element_type,
+        maybe_quantize_lhs,
+        tile_info=None,
+        transpose_rhs=False,
+    ):
+      del rhs_scale, maybe_quantize_lhs
+      fork_calls["gmm"] += 1
+      self.assertIsNone(tile_info)
+      rhs_eff = rhs.swapaxes(1, 2) if transpose_rhs else rhs
+      return jax.lax.ragged_dot(lhs, rhs_eff, group_sizes, preferred_element_type=jnp.float32).astype(
+          preferred_element_type
+      )
+
+    def fake_fork_tgmm_v2(
+        *, lhs, rhs, group_sizes, num_actual_groups, rhs_scale, precision, preferred_element_type, tile_info=None
+    ):
+      del rhs_scale, precision
+      fork_calls["tgmm"] += 1
+      self.assertIsNone(tile_info)
+      _, vjp_fn = jax.vjp(
+          lambda r_w: jax.lax.ragged_dot(lhs, r_w, group_sizes, preferred_element_type=jnp.float32),
+          jnp.zeros((num_groups := num_actual_groups, lhs.shape[1], rhs.shape[1]), dtype=lhs.dtype),
+      )
+      del num_groups
+      (drhs,) = vjp_fn(rhs.astype(jnp.float32))
+      return drhs.astype(preferred_element_type)
+
+    with (
+        mock.patch.dict(
+            sys.modules,
+            {
+                "tokamax._src.ops.gmm_v2": None,
+                "tokamax._src.ops.gmm_v2.gmm_v2": None,
+                "tokamax._src.ops.gmm_v2.tgmm_v2": None,
+            },
+        ),
+        mock.patch.object(fork_gmm_v2, "gmm_v2", side_effect=fake_fork_gmm_v2),
+        mock.patch.object(fork_tgmm_v2, "tgmm_v2", side_effect=fake_fork_tgmm_v2),
+    ):
+      fb_gmm, fb_tgmm = m3_moe._load_gmm_v2_backends()  # pylint: disable=protected-access
+      self.assertIs(fb_gmm, fork_gmm_v2)
+      self.assertIs(fb_tgmm, fork_tgmm_v2)
+
+      out, grads = jax.value_and_grad(
+          lambda l, r: jnp.sum(m3_moe.grouped_matmul(l, r, group_sizes, backend="gmm_v2", is_tpu=True) * cotangent),
+          argnums=(0, 1),
+      )(lhs, rhs)
+    self.assertEqual(fork_calls, {"gmm": 2, "tgmm": 1})
+    self.assertTrue(bool(jnp.isfinite(out)))
+    self.assertEqual(grads[0].shape, lhs.shape)
+    self.assertEqual(grads[1].shape, rhs.shape)
 
 
 def _ep_rbf_drop_indices(
@@ -1804,10 +1895,18 @@ class MockedTPULoweringContractTest(parameterized.TestCase):
     calls = {"gmm_shapes": [], "tgmm_shapes": [], "sort": 0, "unsort": 0, "ra2a": 0}
 
     def fake_gmm_v2(
-        *, lhs, rhs, group_sizes, rhs_scale, tile_info, preferred_element_type, maybe_quantize_lhs, transpose_rhs=False
+        *,
+        lhs,
+        rhs,
+        group_sizes,
+        rhs_scale,
+        preferred_element_type,
+        maybe_quantize_lhs,
+        tile_info=None,
+        transpose_rhs=False,
     ):
       del rhs_scale
-      self.assertIs(tile_info, gmm_v2.calculate_tiling)
+      self.assertIsNone(tile_info)
       self.assertFalse(maybe_quantize_lhs)
       rhs_eff = rhs.swapaxes(1, 2) if transpose_rhs else rhs
       self.assertEqual(lhs.shape[0] % 256, 0)
@@ -1819,10 +1918,10 @@ class MockedTPULoweringContractTest(parameterized.TestCase):
       )
 
     def fake_tgmm_v2(
-        *, lhs, rhs, group_sizes, num_actual_groups, rhs_scale, precision, preferred_element_type, tile_info
+        *, lhs, rhs, group_sizes, num_actual_groups, rhs_scale, precision, preferred_element_type, tile_info=None
     ):
       del rhs_scale, precision
-      self.assertIs(tile_info, tgmm_v2.calculate_tgmm_tiling)
+      self.assertIsNone(tile_info)
       self.assertEqual(lhs.shape[0] % 256, 0)
       self.assertEqual(lhs.shape[1] % 128, 0)
       self.assertEqual(rhs.shape[1] % 128, 0)
@@ -1947,7 +2046,15 @@ class MockedTPULoweringContractTest(parameterized.TestCase):
 
     def _make_fakes(*, honor_default_prec: bool):
       def _fgmm(
-          *, lhs, rhs, group_sizes, rhs_scale, tile_info, preferred_element_type, maybe_quantize_lhs, transpose_rhs=False
+          *,
+          lhs,
+          rhs,
+          group_sizes,
+          rhs_scale,
+          preferred_element_type,
+          maybe_quantize_lhs,
+          tile_info=None,
+          transpose_rhs=False,
       ):
         del rhs_scale, tile_info, maybe_quantize_lhs
         cur_prec = jax.config.jax_default_matmul_precision if honor_default_prec else None
@@ -1962,7 +2069,9 @@ class MockedTPULoweringContractTest(parameterized.TestCase):
             preferred_element_type=jnp.float32,
         ).astype(preferred_element_type)
 
-      def _ftgmm(*, lhs, rhs, group_sizes, num_actual_groups, rhs_scale, precision, preferred_element_type, tile_info):
+      def _ftgmm(
+          *, lhs, rhs, group_sizes, num_actual_groups, rhs_scale, precision, preferred_element_type, tile_info=None
+      ):
         del rhs_scale, precision, tile_info
         cur_prec = jax.config.jax_default_matmul_precision if honor_default_prec else None
         recorded["tgmm_prec"].append(cur_prec)
@@ -2199,9 +2308,9 @@ class MockedTPULoweringContractTest(parameterized.TestCase):
         rhs,
         group_sizes,
         rhs_scale,
-        tile_info,
         preferred_element_type,
         maybe_quantize_lhs,
+        tile_info=None,
         transpose_rhs=False,
     ):
       del rhs_scale, tile_info, maybe_quantize_lhs
@@ -2219,7 +2328,7 @@ class MockedTPULoweringContractTest(parameterized.TestCase):
         rhs_scale=None,
         precision=None,
         preferred_element_type,
-        tile_info,
+        tile_info=None,
     ):
       del rhs_scale, precision, tile_info
       num_groups = group_sizes.shape[0] if num_actual_groups is None else num_actual_groups
@@ -2361,6 +2470,74 @@ class TPUExecutionParityTest(parameterized.TestCase):
       self.assertGreater(
           float(np.max(np.abs(np.asarray(g_pert, dtype=np.float32) - np.asarray(g_ref, dtype=np.float32)))),
           tol,
+      )
+
+  @parameterized.named_parameters(
+      ("bf16_default", jnp.bfloat16, jax.lax.Precision.DEFAULT, 1e-3),
+      ("f32_highest", jnp.float32, jax.lax.Precision.HIGHEST, 1e-5),
+  )
+  def test_tpu_tokamax_gmm_v2_matches_forked_kernel_parity(self, dtype, precision, tol):
+    # pylint: disable=g-import-not-at-top,import-outside-toplevel
+    from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_gmm_kernel as fork_gmm_v2
+    from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_tgmm_kernel as fork_tgmm_v2
+    # pylint: enable=g-import-not-at-top,import-outside-toplevel
+    if gmm_v2 is fork_gmm_v2 or tgmm_v2 is fork_tgmm_v2:
+      self.skipTest("Upstream tokamax._src.ops.gmm_v2 is not available.")
+
+    k1, k2, k3 = jax.random.split(jax.random.key(81), 3)
+    lhs = jax.random.normal(k1, (300, 160), dtype=dtype)
+    rhs = jax.random.normal(k2, (4, 160, 192), dtype=dtype)
+    group_sizes = jnp.array([75, 0, 120, 65], dtype=jnp.int32)
+    cotangent = jax.random.normal(k3, (300, 192), dtype=dtype)
+
+    @jax.jit
+    def run_upstream(l, r):
+      def loss_fn(li, ri):
+        y = m3_moe.grouped_matmul(li, ri, group_sizes, backend="gmm_v2", is_tpu=True, precision=precision)
+        return jnp.sum(y.astype(jnp.float32) * cotangent.astype(jnp.float32)), y
+
+      (_, y), grads = jax.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True)(l, r)
+      return y, grads
+
+    @jax.jit
+    def run_fork(l, r):
+      def loss_fn(li, ri):
+        y = m3_moe.grouped_matmul(li, ri, group_sizes, backend="gmm_v2", is_tpu=True, precision=precision)
+        return jnp.sum(y.astype(jnp.float32) * cotangent.astype(jnp.float32)), y
+
+      (_, y), grads = jax.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True)(l, r)
+      return y, grads
+
+    with (
+        mock.patch.object(gmm_v2, "gmm_v2", wraps=gmm_v2.gmm_v2) as up_gmm_spy,
+        mock.patch.object(tgmm_v2, "tgmm_v2", wraps=tgmm_v2.tgmm_v2) as up_tgmm_spy,
+    ):
+      up_out, up_grads = run_upstream(lhs, rhs)
+    self.assertEqual(up_gmm_spy.call_count, 2)
+    self.assertEqual(up_tgmm_spy.call_count, 1)
+
+    with (
+        mock.patch.dict(
+            sys.modules,
+            {
+                "tokamax._src.ops.gmm_v2": None,
+                "tokamax._src.ops.gmm_v2.gmm_v2": None,
+                "tokamax._src.ops.gmm_v2.tgmm_v2": None,
+            },
+        ),
+        mock.patch.object(fork_gmm_v2, "gmm_v2", wraps=fork_gmm_v2.gmm_v2) as fk_gmm_spy,
+        mock.patch.object(fork_tgmm_v2, "tgmm_v2", wraps=fork_tgmm_v2.tgmm_v2) as fk_tgmm_spy,
+    ):
+      fk_out, fk_grads = run_fork(lhs, rhs)
+    self.assertEqual(fk_gmm_spy.call_count, 2)
+    self.assertEqual(fk_tgmm_spy.call_count, 1)
+
+    np.testing.assert_allclose(
+        np.asarray(up_out, dtype=np.float32), np.asarray(fk_out, dtype=np.float32), rtol=tol, atol=tol
+    )
+    for g_up, g_fk in zip(up_grads, fk_grads):
+      np.testing.assert_allclose(
+          np.asarray(g_up, dtype=np.float32), np.asarray(g_fk, dtype=np.float32), rtol=tol, atol=tol
       )
 
   def test_tpu_ungated_tokamax_bf16_norm_overflow_grad_parity(self):
@@ -3391,9 +3568,9 @@ class MoEDroplessOverflowBufferTest(parameterized.TestCase):
         rhs,
         group_sizes,
         rhs_scale,
-        tile_info,
         preferred_element_type,
         maybe_quantize_lhs,
+        tile_info=None,
         transpose_rhs=False,
     ):
       del rhs_scale, tile_info, maybe_quantize_lhs
@@ -3411,7 +3588,7 @@ class MoEDroplessOverflowBufferTest(parameterized.TestCase):
         rhs_scale=None,
         precision=None,
         preferred_element_type,
-        tile_info,
+        tile_info=None,
     ):
       del num_actual_groups, rhs_scale, precision, tile_info
       g = group_sizes.shape[0]
