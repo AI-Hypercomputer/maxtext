@@ -24,7 +24,7 @@ Ports `Robbyant/lingbot-va`'s `WanTransformer3DModel` (`wan_va/modules/model.py`
 """
 
 import math
-from typing import Any, Optional, Sequence, Tuple
+from typing import Any, Callable, Optional, Sequence, Tuple
 
 from flax import nnx
 import jax
@@ -86,6 +86,51 @@ def data_seq_to_patch(
   x = data_seq.reshape(batch_size, f_out, h_out, w_out, p_t, p_h, p_w, -1)
   x = jnp.transpose(x, (0, 7, 1, 4, 2, 5, 3, 6))
   return x.reshape(batch_size, -1, latent_num_frames, latent_height, latent_width)
+
+
+def build_teacher_forcing_mask(
+    latent_shape: Sequence[int],
+    action_shape: Sequence[int],
+    chunk_size: int,
+    window_size: int,
+    patch_size: Sequence[int],
+) -> jax.Array:
+  """Builds the `(1, 1, L, L)` boolean Teacher-Forcing causal self-attention mask for `[V_noisy, V_clean, A_noisy, A_clean]`.
+
+  Matches `FlexAttnFunc.init_mask` in `Robbyant/lingbot-va`:
+  - Clean tokens attend causally to clean tokens (`kv_chunk <= q_chunk`).
+  - Noisy tokens attend to strictly earlier clean tokens (`kv_chunk < q_chunk`) and noisy tokens in the same chunk.
+  - All attention is bounded by `|q_chunk - kv_chunk| <= window_size`.
+  """
+  _, _, l_f, l_h, l_w = latent_shape
+  _, _, a_f, a_h, a_w = action_shape
+  v_spatial = (l_h // patch_size[1]) * (l_w // patch_size[2])
+  a_spatial = a_h * a_w
+
+  vid_fid = jnp.repeat((jnp.arange(l_f // patch_size[0], dtype=jnp.int32) // chunk_size) * 2, v_spatial)
+  act_fid = jnp.repeat((jnp.arange(a_f, dtype=jnp.int32) // chunk_size) * 2 + 1, a_spatial)
+  frame_ids = jnp.concatenate([vid_fid, vid_fid, act_fid, act_fid], axis=0)
+
+  l_v = vid_fid.shape[0]
+  l_a = act_fid.shape[0]
+  noise_ids = jnp.concatenate(
+      [
+          jnp.zeros((l_v,), dtype=jnp.int32),
+          jnp.ones((l_v,), dtype=jnp.int32),
+          jnp.zeros((l_a,), dtype=jnp.int32),
+          jnp.ones((l_a,), dtype=jnp.int32),
+      ],
+      axis=0,
+  )
+
+  q_f, kv_f = frame_ids[:, None], frame_ids[None, :]
+  q_n, kv_n = noise_ids[:, None], noise_ids[None, :]
+  clean2clean = (q_n == 1) & (kv_n == 1) & (kv_f <= q_f)
+  noise2clean = (q_n == 0) & (kv_n == 1) & (kv_f < q_f)
+  noise2noise = (q_n == 0) & (kv_n == 0) & (kv_f == q_f)
+  in_window = jnp.abs(q_f - kv_f) <= window_size
+  mask = (clean2clean | noise2clean | noise2noise) & in_window
+  return mask[None, None, :, :]
 
 
 # =============================================================================
@@ -351,13 +396,24 @@ class LingBotVAAttention(nnx.Module):
       key_for_attn = key
       val_for_attn = value
 
-    # `AttentionOp` expects [B, H, S, D] and returns [B, S, H * D].
-    out = self.attention_op.apply_attention(
-        jnp.transpose(query, (0, 2, 1, 3)),
-        jnp.transpose(key_for_attn, (0, 2, 1, 3)),
-        jnp.transpose(val_for_attn, (0, 2, 1, 3)),
-        attention_mask=attn_mask,
-    ).astype(query.dtype)
+    if attn_mask is not None and attn_mask.ndim == 4:
+      # 4D Teacher-Forcing causal mask `(1, 1, Q, KV)` used during training.
+      out = jax.nn.dot_product_attention(
+          query,
+          key_for_attn,
+          val_for_attn,
+          mask=attn_mask,
+          scale=self.scale,
+      )
+      out = out.reshape(batch, q_len, self.inner_dim).astype(query.dtype)
+    else:
+      # `AttentionOp` expects [B, H, S, D] and returns [B, S, H * D].
+      out = self.attention_op.apply_attention(
+          jnp.transpose(query, (0, 2, 1, 3)),
+          jnp.transpose(key_for_attn, (0, 2, 1, 3)),
+          jnp.transpose(val_for_attn, (0, 2, 1, 3)),
+          attention_mask=attn_mask,
+      ).astype(query.dtype)
     out = self.proj_attn(out)
     return out, new_k_cache, new_v_cache
 
@@ -514,6 +570,7 @@ class LingBotVATransformer(nnx.Module):
       flash_min_seq_length: int = 4096,
       flash_block_sizes: Optional[BlockSizes] = None,
       mask_padding_tokens: bool = True,
+      remat_policy: Optional[Callable] = None,
       dtype: jnp.dtype = jnp.bfloat16,
       weights_dtype: jnp.dtype = jnp.bfloat16,
       precision: Optional[jax.lax.Precision] = None,
@@ -533,6 +590,7 @@ class LingBotVATransformer(nnx.Module):
     self.num_layers = num_layers
     self.dtype = dtype
     self.sharding = sharding
+    self.remat_policy = remat_policy
     inner_dim = num_attention_heads * attention_head_dim
 
     self.rope = LingBotVARotaryPosEmbed(attention_head_dim=attention_head_dim)
@@ -636,6 +694,17 @@ class LingBotVATransformer(nnx.Module):
     self.scale_shift_table = nnx.Param(
         jax.random.normal(rngs.params(), (1, 2, inner_dim), dtype=jnp.float32) / (inner_dim**0.5)
     )
+
+  @staticmethod
+  def text_embedding_shape(config: dict, batch: int, max_sequence_length: int) -> Tuple[int, int, int]:
+    """Shape of `encoder_hidden_states` expected by this transformer (`loop_diffusers` hook)."""
+    return (batch, max_sequence_length, int(config["text_dim"]))
+
+  def _maybe_remat(self, layer_forward: Callable) -> Callable:
+    """Wraps a block forward pass with `nnx.remat` when `remat_policy` is configured."""
+    if self.remat_policy is None:
+      return layer_forward
+    return nnx.remat(layer_forward, prevent_cse=True, policy=self.remat_policy)
 
   def _embed_video(self, latents: jax.Array) -> jax.Array:
     """Patches `(B, C, F, H, W)` -> `(B, F'*H'*W', C*p1*p2*p3)` and applies `patch_embedding_mlp`."""
@@ -755,3 +824,88 @@ class LingBotVATransformer(nnx.Module):
         else kv_cache
     )
     return output, next_cache
+
+  def forward_train(
+      self,
+      noisy_latents: jax.Array,
+      cond_latents: jax.Array,
+      video_timesteps: jax.Array,
+      video_cond_timesteps: jax.Array,
+      noisy_actions: jax.Array,
+      cond_actions: jax.Array,
+      action_timesteps: jax.Array,
+      action_cond_timesteps: jax.Array,
+      text_emb: jax.Array,
+      video_grid_id: Optional[jax.Array] = None,
+      action_grid_id: Optional[jax.Array] = None,
+      *,
+      chunk_size: int = 4,
+      window_size: int = 30,
+  ) -> Tuple[jax.Array, jax.Array]:
+    """Teacher-Forced joint video+action training forward pass (ports `WanTransformer3DModel.forward_train`).
+
+    Concatenates `[noisy_video, cond_video, noisy_action, cond_action]` along the sequence axis with a
+    block-causal Teacher-Forcing self-attention mask, runs all transformer blocks (under `remat_policy` if
+    configured), and returns 5D `(video_pred, action_pred)` matching `noisy_latents` / `noisy_actions` shapes.
+    """
+    b, _, l_f, l_h, l_w = noisy_latents.shape
+    _, _, a_f, a_h, a_w = noisy_actions.shape
+    if video_grid_id is None:
+      vid_grid = jnp.asarray(
+          get_mesh_id(
+              l_f // self.patch_size[0],
+              l_h // self.patch_size[1],
+              l_w // self.patch_size[2],
+              t=0,
+              f_w=1,
+              f_shift=0,
+              action=False,
+          )
+      )
+      video_grid_id = jnp.broadcast_to(vid_grid[None], (b, *vid_grid.shape))
+    if action_grid_id is None:
+      act_grid = jnp.asarray(get_mesh_id(a_f, a_h, a_w, t=1, f_w=1, f_shift=0, action=True))
+      action_grid_id = jnp.broadcast_to(act_grid[None], (b, *act_grid.shape))
+
+    noisy_vid_h, noisy_vid_temb, noisy_vid_proj = self._prepare_inputs(
+        noisy_latents.astype(self.dtype), video_timesteps, action_mode=False
+    )
+    cond_vid_h, cond_vid_temb, cond_vid_proj = self._prepare_inputs(
+        cond_latents.astype(self.dtype), video_cond_timesteps, action_mode=False
+    )
+    noisy_act_h, noisy_act_temb, noisy_act_proj = self._prepare_inputs(
+        noisy_actions.astype(self.dtype), action_timesteps, action_mode=True
+    )
+    cond_act_h, cond_act_temb, cond_act_proj = self._prepare_inputs(
+        cond_actions.astype(self.dtype), action_cond_timesteps, action_mode=True
+    )
+
+    l_v = noisy_vid_h.shape[1]
+    l_a = noisy_act_h.shape[1]
+    hidden_states = jnp.concatenate([noisy_vid_h, cond_vid_h, noisy_act_h, cond_act_h], axis=1)
+    hidden_states = constrain(
+        self.sharding, hidden_states, "hidden_states", ("activation_batch", "activation_length", "activation_embed")
+    )
+    temb = jnp.concatenate([noisy_vid_temb, cond_vid_temb, noisy_act_temb, cond_act_temb], axis=1)
+    timestep_proj = jnp.concatenate([noisy_vid_proj, cond_vid_proj, noisy_act_proj, cond_act_proj], axis=1)
+
+    full_grid_id = jnp.concatenate([video_grid_id, video_grid_id, action_grid_id, action_grid_id], axis=2)
+    rotary_emb = self.rope(full_grid_id)
+    text_hidden_states = self.condition_embedder.text_embedder(text_emb.astype(self.dtype))
+    self_attn_mask = build_teacher_forcing_mask(
+        noisy_latents.shape, noisy_actions.shape, chunk_size, window_size, self.patch_size
+    )
+
+    block_fn = self._maybe_remat(lambda blk, h, e, t, r, m: blk(h, e, t, r, self_attn_mask=m)[0])
+    for block in self.blocks:
+      hidden_states = block_fn(block, hidden_states, text_hidden_states, timestep_proj, rotary_emb, self_attn_mask)
+
+    table = self.scale_shift_table[...][None, :, :, :] + temb.astype(jnp.float32)[:, :, None, :]
+    shift, scale = table[:, :, 0, :], table[:, :, 1, :]
+    hidden_states = (self.norm_out(hidden_states.astype(jnp.float32)) * (1.0 + scale) + shift).astype(hidden_states.dtype)
+
+    vid_seq = self._project_outputs(hidden_states[:, :l_v, :], action_mode=False)
+    vid_pred = data_seq_to_patch(self.patch_size, vid_seq, l_f, l_h, l_w, batch_size=b)
+    act_seq = self._project_outputs(hidden_states[:, 2 * l_v : 2 * l_v + l_a, :], action_mode=True)
+    act_pred = jnp.transpose(act_seq.reshape(b, a_f, a_h, a_w, self.action_dim), (0, 4, 1, 2, 3))
+    return vid_pred, act_pred
