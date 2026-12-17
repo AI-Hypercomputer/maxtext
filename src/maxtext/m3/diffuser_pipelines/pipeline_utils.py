@@ -15,12 +15,15 @@
 """Model-agnostic diffusion pipeline utilities and base classes."""
 
 from abc import abstractmethod
+import dataclasses
+import enum
 import os
-from typing import List, Tuple, Union
+from typing import Callable, List, Optional, Sequence, Tuple, Union
 
 from diffusers.utils import BaseOutput, load_image
 import flax
 import jax
+import jax.numpy as jnp
 import numpy as np
 from PIL import Image
 from tqdm.auto import tqdm
@@ -241,6 +244,145 @@ def merge_component_config(model_cls, yml_config: dict, checkpoint_config: dict)
   if "flash_block_sizes" in merged:
     merged["flash_block_sizes"] = resolve_flash_block_sizes(merged)
   return merged
+
+
+class KVCacheUpdateMode(enum.IntEnum):
+  """Cache write policy for one chunk-autoregressive diffusion forward step."""
+
+  READ_ONLY = 0  # Intermediate denoising step: attend to cache without modifying it.
+  COMMIT_PRED = 1  # Final step of a predicted chunk: commit and mark slots as predicted.
+  COMMIT_OBS = 2  # Observed ground-truth chunk: commit and mark slots as non-predicted.
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass
+class RollingKVCache:
+  """Functional per-layer rolling KV cache pool for autoregressive chunked diffusion rollouts.
+
+  Shapes:
+    k, v: `(num_layers, B, total_tokens, num_heads, head_dim)`
+    mask: `(total_tokens,)` bool (True where slot holds a valid cached KV)
+    slot_id: `(total_tokens,)` int32 (monotonic write ID, -1 when free)
+    is_pred: `(total_tokens,)` bool (True for predicted-chunk entries)
+  """
+
+  k: jax.Array
+  v: jax.Array
+  mask: jax.Array
+  slot_id: jax.Array
+  is_pred: jax.Array
+
+  def allocate_slots(self, key_size: int) -> jax.Array:
+    """Selects `key_size` free slots first (in index order), then evicts oldest used slots by `slot_id`."""
+    total = self.mask.shape[0]
+    idx = jnp.arange(total, dtype=jnp.int32)
+    # Free slots get negative keys `idx - total` (preserving ascending index order);
+    # used slots get non-negative keys `slot_id` (evicting oldest first).
+    sort_key = jnp.where(self.mask, self.slot_id.astype(jnp.int32), (idx - total).astype(jnp.int32))
+    return jnp.argsort(sort_key, stable=True)[:key_size]
+
+  def commit(
+      self,
+      new_k_layers: Sequence[jax.Array],
+      new_v_layers: Sequence[jax.Array],
+      cache_slots: jax.Array,
+      *,
+      is_pred: bool,
+  ) -> "RollingKVCache":
+    """Returns a new cache with `new_k_layers`/`new_v_layers` committed into `cache_slots`."""
+    next_id = jnp.where(jnp.any(self.mask), jnp.max(jnp.where(self.mask, self.slot_id, -1)) + 1, 0)
+    return RollingKVCache(
+        k=jnp.stack(new_k_layers, axis=0),
+        v=jnp.stack(new_v_layers, axis=0),
+        mask=self.mask.at[cache_slots].set(True),
+        slot_id=self.slot_id.at[cache_slots].set(next_id.astype(jnp.int32)),
+        is_pred=self.is_pred.at[cache_slots].set(is_pred),
+    )
+
+  def clear_pred(self) -> "RollingKVCache":
+    """Returns a new cache with predicted-chunk slots marked free."""
+    return dataclasses.replace(self, mask=jnp.where(self.is_pred, False, self.mask))
+
+
+def create_empty_kv_cache(
+    num_layers: int,
+    batch_size: int,
+    attn_window: int,
+    latent_token_per_chunk: int,
+    action_token_per_chunk: int,
+    num_heads: int,
+    head_dim: int,
+    dtype: jnp.dtype = jnp.bfloat16,
+) -> RollingKVCache:
+  """Allocates an empty functional rolling KV cache for chunk-autoregressive diffusion."""
+  total_tokens = (attn_window // 2) * latent_token_per_chunk + (attn_window // 2) * action_token_per_chunk
+  return RollingKVCache(
+      k=jnp.zeros((num_layers, batch_size, total_tokens, num_heads, head_dim), dtype=dtype),
+      v=jnp.zeros((num_layers, batch_size, total_tokens, num_heads, head_dim), dtype=dtype),
+      mask=jnp.zeros((total_tokens,), dtype=jnp.bool_),
+      slot_id=jnp.full((total_tokens,), -1, dtype=jnp.int32),
+      is_pred=jnp.zeros((total_tokens,), dtype=jnp.bool_),
+  )
+
+
+def clear_pred_kv_cache(cache: RollingKVCache) -> RollingKVCache:
+  """Marks predicted-chunk slots as free (delegates to `cache.clear_pred()`)."""
+  return cache.clear_pred()
+
+
+def denoise_flow_chunk(
+    latents: jax.Array,
+    timesteps: np.ndarray,
+    step_fn: Callable[[jax.Array, jax.Array, object, bool], Tuple[jax.Array, object]],
+    scheduler,
+    scheduler_state,
+    kv_cache,
+    *,
+    guidance_scale: float,
+    use_cfg: bool,
+    pred_to_latent_fn: Callable[[jax.Array], jax.Array],
+    cond_frame: Optional[jax.Array] = None,
+    input_mask: Optional[jax.Array] = None,
+) -> Tuple[jax.Array, object]:
+  """Runs one chunk-wise autoregressive flow-matching denoising loop with optional CFG and KV-cache commit.
+
+  On every intermediate step (`step_idx < len(timesteps) - 1`), calls `step_fn(lat_cfg, t_cfg, kv_cache, False)`
+  in read-only cache mode, applies CFG, and advances `latents` via `scheduler.step`. On the final clean step
+  (`t = 0`), calls `step_fn(..., True)` to commit the clean chunk into `kv_cache`.
+  """
+  bsz = latents.shape[0]
+  num_frames = latents.shape[2]
+  for step_idx, t_val in enumerate(timesteps):
+    last_step = step_idx == len(timesteps) - 1
+    t_arr = jnp.full((bsz, num_frames), float(t_val), dtype=jnp.float32)
+    lat_in = latents
+    if cond_frame is not None:
+      lat_in = lat_in.at[:, :, 0:1].set(cond_frame)
+      t_arr = t_arr.at[:, 0:1].set(0.0)
+    if input_mask is not None:
+      lat_in = jnp.where(input_mask, lat_in, jnp.zeros_like(lat_in))
+    lat_cfg = jnp.concatenate([lat_in, lat_in], axis=0) if use_cfg else lat_in
+    t_cfg = jnp.concatenate([t_arr, t_arr], axis=0) if use_cfg else t_arr
+
+    pred, kv_cache = step_fn(lat_cfg, t_cfg, kv_cache, last_step)
+    if not last_step:
+      pred = pred_to_latent_fn(pred)
+      if guidance_scale > 1.0:
+        pred = pred[bsz:] + guidance_scale * (pred[:bsz] - pred[bsz:])
+      else:
+        pred = pred[:bsz]
+      latents = scheduler.step(
+          scheduler_state,
+          pred.astype(jnp.float32),
+          jnp.asarray(t_val, dtype=jnp.float32),
+          latents.astype(jnp.float32),
+          return_dict=False,
+      )[0].astype(latents.dtype)
+    if cond_frame is not None:
+      latents = latents.at[:, :, 0:1].set(cond_frame)
+  if input_mask is not None:
+    latents = jnp.where(input_mask, latents, jnp.zeros_like(latents))
+  return latents, kv_cache
 
 
 class DiffusionPipeline:
