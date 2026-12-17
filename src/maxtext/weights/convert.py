@@ -136,6 +136,8 @@ def _run_stages(stages: Sequence[PlanStage], init_env: Mapping[str, Any], xp: An
   env = dict(init_env)
   for st in stages:
     xs = tuple(env.pop(k) if k.startswith(_TMP) else env[k] for k in st.source_keys)
+    if xp is jnp and len(xs) > 1:
+      xs = _align_typed_shardings(xs)
     outs = ops.execute(st.ops, xp, xs) if st.ops else xs
     for k, arr in zip(st.target_keys, outs, strict=True):
       env[k] = arr
@@ -249,10 +251,54 @@ def _has_explicit_mesh(sharding: jax.sharding.NamedSharding) -> bool:
   return any(t == jax.sharding.AxisType.Explicit for t in getattr(sharding.mesh, "axis_types", ()))
 
 
+def _axis_type_part(sharding: jax.sharding.NamedSharding, *, explicit: bool) -> jax.sharding.NamedSharding:
+  """Returns `sharding` restricted to its Explicit (or its Auto) mesh axes; other axes become unsharded."""
+  types = dict(zip(sharding.mesh.axis_names, sharding.mesh.axis_types, strict=True))
+  dims: list[Any] = []
+  for entry in sharding.spec:
+    names = () if entry is None else ((entry,) if isinstance(entry, str) else tuple(entry))
+    kept = tuple(n for n in names if (types[n] == jax.sharding.AxisType.Explicit) == explicit)
+    dims.append(kept[0] if len(kept) == 1 else (kept or None))
+  return jax.sharding.NamedSharding(sharding.mesh, jax.sharding.PartitionSpec(*dims), memory_kind=sharding.memory_kind)
+
+
 def _constrain_or_reshard(arr: jax.Array, sharding: jax.sharding.NamedSharding) -> jax.Array:
-  if _has_explicit_mesh(sharding):
-    return jax.sharding.reshard(arr, sharding)
-  return jax.lax.with_sharding_constraint(arr, sharding)
+  """Applies `sharding` on any mesh: `reshard` takes only Explicit axes, `with_sharding_constraint` only Auto axes."""
+  types = set(sharding.mesh.axis_types)
+  if jax.sharding.AxisType.Explicit in types:
+    arr = jax.sharding.reshard(arr, _axis_type_part(sharding, explicit=True))
+  if jax.sharding.AxisType.Auto in types:
+    arr = jax.lax.with_sharding_constraint(arr, _axis_type_part(sharding, explicit=False))
+  return arr
+
+
+def _typed_spec(x: jax.Array) -> tuple[Any, list[Any]]:
+  """Returns the abstract mesh and the per-dimension Explicit-axis spec that JAX tracks in the type of `x`."""
+  typed = jax.typeof(x).sharding
+  return typed.mesh, [*typed.spec, *([None] * (x.ndim - len(typed.spec)))]
+
+
+def _unshard_axes(x: jax.Array, axes: Sequence[int]) -> jax.Array:
+  """Replicates `x` along `axes`: on Explicit meshes JAX rejects indexing or unstacking a sharded axis."""
+  mesh, spec = _typed_spec(x)
+  if all(spec[a] is None for a in axes):
+    return x
+  for a in axes:
+    spec[a] = None
+  return jax.sharding.reshard(x, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(*spec)))
+
+
+def _align_typed_shardings(xs: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
+  """Reshards same-rank inputs of one stage to a common Explicit-axis spec so `concat` and `stack` type-check."""
+  if len({x.ndim for x in xs}) != 1:
+    return xs
+  typed = [_typed_spec(x) for x in xs]
+  specs = [tuple(spec) for _, spec in typed]
+  if len(set(specs)) == 1:
+    return xs
+  # A dimension keeps its mesh axis only when every input agrees on it.
+  joined = jax.sharding.PartitionSpec(*(dim[0] if len(set(dim)) == 1 else None for dim in zip(*specs, strict=True)))
+  return tuple(jax.sharding.reshard(x, jax.sharding.NamedSharding(mesh, joined)) for x, (mesh, _) in zip(xs, typed))
 
 
 def _scanned_sharding_from_per_layer(per_layer: jax.sharding.NamedSharding, scan_axis: int) -> jax.sharding.NamedSharding:
@@ -339,6 +385,9 @@ def _vmap_jit_body(
   """JIT body slicing cycle_slot/layer_slice, applying optional bulk alignment, and unstacking via 1D vmap."""
   sliced = []
   for x, axes in zip(xs, group.stacked_axes, strict=True):
+    # stacked_axes[-1] indexes the block axis after the slot axis is removed; map it back to an axis of x.
+    block_ax = axes[-1] + (1 if len(axes) == 2 and axes[0] <= axes[-1] else 0)
+    x = _unshard_axes(x, sorted({axes[0], block_ax}))
     cur = jnp.take(x, group.cycle_slot, axis=axes[0]) if group.cycle_slot is not None else x
     if group.layer_slice is not None:
       cur = jax.lax.slice_in_dim(cur, group.layer_slice[0], group.layer_slice[1], axis=axes[-1])
