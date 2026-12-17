@@ -70,9 +70,10 @@ A failure in any thread aborts the shared channel, which stops every other threa
 failure that caused the abort is the one re-raised.
 
 Checkpoints (`enable_checkpointing`): coordinated Chandy-Lamport snapshots (`decoupled.snapshot`) every
-`checkpoint_period` outer steps, saved by `decoupled.coordinated_checkpointing`. Each learner saves every snapshot step
-it crosses, as of that step, in `learner_<i>/`; the syncer saves the outer state and the updates in flight at the step
-in `outer/` once the snapshot completes, and at the end of the budget once the learners' last saves are finalized.
+`checkpoint_period` outer steps (but those a slow learner makes skip, see `SyncerSnapshots`), saved by
+`decoupled.coordinated_checkpointing`. Each learner saves every snapshot step it crosses, as of that step, in
+`learner_<i>/`; the syncer saves the outer state and the updates in flight at the step in `outer/` once the snapshot
+completes, and at the end of the budget once the learners' last saves are finalized.
 `outer/<step>` is a standard parameter checkpoint of the outer parameters (e.g. for eval or `load_parameters_path`).
 A restarted run resumes from the newest consistent step (`prepare_restart`): the syncer from its outer state and
 timestamp there, its policy replaying the logged updates at the quorums that merged them; each learner from its own
@@ -927,40 +928,61 @@ class SyncerSnapshots:
   their own once their outer copies are in and the learners' checkpoints of their step are finalized, so that saves
   never hold up a decision.
 
+  A snapshot holds a copy of the outer parameters and trace until every learner it waits for has acked. A learner that
+  keeps up acks within P + 1 outer steps (a lockstep learner, whose overlap tau < P * H, within ceil((tau + 1) / H)),
+  but a slow or silent one (e.g. one still setting up) can put it off for any number of checkpoint periods. So while
+  the oldest snapshot in progress is older than that, checkpointable steps are skipped, and the learners save no
+  checkpoint of them: at most 1 + (P + 1) // checkpoint_period snapshots are in progress.
+
   Args:
     num_learners: K.
+    num_fragments: P.
     checkpoint_period: The snapshot period, in outer steps.
     checkpoint_dir: Where the learners save their checkpoints.
     channel: The run's channel; saves stop waiting once it is aborted.
   """
 
-  def __init__(self, num_learners: int, checkpoint_period: int, checkpoint_dir: str, channel: InterThreadChannel):
+  def __init__(
+      self,
+      num_learners: int,
+      num_fragments: int,
+      checkpoint_period: int,
+      checkpoint_dir: str,
+      channel: InterThreadChannel,
+  ):
     self._manager = snapshot_lib.CausalSnapshotManager(num_learners, checkpoint_period)
+    self._ack_window = num_fragments + 1  # Outer steps within which a learner that keeps up acks a snapshot.
     self._checkpoint_dir = checkpoint_dir
     self._channel = channel
     self._lock = threading.Lock()  # Guards the manager and the fields below.
     self._offline: set[int] = set()  # Reported failed and not rejoined yet.
     self._epochs = [0] * num_learners  # The membership epoch of each learner's incarnation the manager tracks.
     self._ended = False  # Flushed or closed: the manager takes no more events.
+    self._skipped: set[int] = set()  # Checkpointable steps reached while an overdue snapshot was in progress.
     self._flushed: list[snapshot_lib.CausalSnapshot] = []
     self._saver = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="diloco_snapshot_saver")
     self.checkpointer: coordinated_checkpointing.OuterSyncerCheckpointer | None = None  # Set by the seed.
 
-  def is_checkpointable_step(self, syncer_step: int) -> bool:
-    return self._manager.is_checkpointable_step(syncer_step)
+  def skipped(self, syncer_step: int) -> bool:
+    """Whether the syncer took no snapshot at checkpointable step `syncer_step`; thread-safe.
+
+    Known before the outer step is delivered, so before any learner crosses the step.
+    """
+    with self._lock:
+      return syncer_step in self._skipped
 
   def on_decision(
       self,
       decision: policy_lib.QuorumDecision,
       fragments: dict[int, fragment_transfer.TransferFragment],
-      copies: tuple[_OuterCopies, _OuterCopies] | None,
+      take_copies: Callable[[], tuple[_OuterCopies, _OuterCopies]],
   ) -> None:
-    """Records a decision's merged envelopes, then starts the snapshot of its step if `copies` are given.
+    """Records a decision's merged envelopes; after a checkpointable step, starts its snapshot unless one is overdue.
 
     Args:
       decision: The decision as merged.
       fragments: Learner -> its merged fragment, pulled onto the syncer: logged for the snapshots that need it.
-      copies: For a checkpointable step, the snapshot's outer parameters and trace.
+      take_copies: Returns copies of the outer parameters and trace as of the decision, for its snapshot.
     """
     completed = []
     with self._lock:
@@ -976,8 +998,17 @@ class SyncerSnapshots:
         arrivals[learner] = envelope
       logged = {learner: fragments[learner] for learner in self._manager.copies_needed(arrivals)}
       completed += self._manager.record_quorum(decision.syncer_step, decision.fragment_id, arrivals, logged)
-      if copies is not None:
-        completed += self._manager.start_snapshot(decision.syncer_ts, *copies)
+      if self._manager.is_checkpointable_step(decision.syncer_step):
+        oldest = self._manager.in_progress_steps[:1]  # After `record_quorum`, which may complete it.
+        if oldest and decision.syncer_step - oldest[0] > self._ack_window:
+          self._manager.skip_snapshot(decision.syncer_step)
+          self._skipped.add(decision.syncer_step)
+          max_logging.log(
+              f"Threaded DiLoCo: no snapshot at outer step {decision.syncer_step}: the snapshot of outer step"
+              f" {oldest[0]} still waits for learners {sorted(self._manager.pending_acks(oldest[0]))}."
+          )
+        else:  # `take_copies` takes the syncer's lock, which is never held while taking this one.
+          completed += self._manager.start_snapshot(decision.syncer_ts, *take_copies())
     self._save(completed)
 
   def learner_failed(self, learner_idx: int) -> None:
@@ -1173,7 +1204,9 @@ class OuterSyncer:
     # syncer cells with checkpointing).
     self._checkpoint_mesh = placement.per_learner_syncer_meshes[0] if self.stacked else self.target_meshes[0]
     if config.enable_checkpointing:
-      self.snapshots = SyncerSnapshots(self.num_learners, config.checkpoint_period, config.checkpoint_dir, channel)
+      self.snapshots = SyncerSnapshots(
+          self.num_learners, self.num_fragments, config.checkpoint_period, config.checkpoint_dir, channel
+      )
     self._restore = restore  # None: the outer state is seeded from a learner's handshake.
     self.telemetry = telemetry
     self._seeded_at = 0.0  # Per the channel's clock; telemetry times outer steps from it.
@@ -1239,22 +1272,24 @@ class OuterSyncer:
   def _report(
       self, decision: policy_lib.QuorumDecision, fragments: dict[int, fragment_transfer.TransferFragment]
   ) -> None:
-    """Reports a decision to the snapshots, starting a snapshot after a checkpointable outer step."""
+    """Reports a decision to the snapshots, which may start a snapshot after a checkpointable outer step."""
     self._last_decided[decision.fragment_id] = decision.syncer_step
-    copies = None
-    if self.snapshots.is_checkpointable_step(decision.syncer_step):
-      copies = (_OuterCopies(self.num_fragments), _OuterCopies(self.num_fragments))
-      due = []
-      with self._lock:
-        for f in range(self.num_fragments):
-          last = self._last_decided.get(f)
-          if last is None or self._outer_done.get(f) == last:
-            due.append(f)
-          else:  # Its worker copies it right after that outer step (`_copy_when_due`).
-            self._copy_requests[f].append((last, copies))
-      for f in due:  # Its outer steps so far have run, and no later one can until this thread decides it.
-        self._copy_outer_state(f, copies)
-    self.snapshots.on_decision(decision, fragments, copies)
+    self.snapshots.on_decision(decision, fragments, self._snapshot_copies)
+
+  def _snapshot_copies(self) -> tuple[_OuterCopies, _OuterCopies]:
+    """Copies of target 0's outer parameters and trace as of the newest decision, for its snapshot; decision thread."""
+    copies = (_OuterCopies(self.num_fragments), _OuterCopies(self.num_fragments))
+    due = []
+    with self._lock:
+      for f in range(self.num_fragments):
+        last = self._last_decided.get(f)
+        if last is None or self._outer_done.get(f) == last:
+          due.append(f)
+        else:  # Its worker copies it right after that outer step (`_copy_when_due`).
+          self._copy_requests[f].append((last, copies))
+    for f in due:  # Its outer steps so far have run, and no later one can until this thread decides it.
+      self._copy_outer_state(f, copies)
+    return copies
 
   def done_with_restored_outer(self, learner_idx: int) -> None:
     """Drops the restored outer parameters once every restored learner has started from its checkpoint. Thread-safe."""
@@ -2694,8 +2729,8 @@ class _TrainLoop:
     """Saves the learner's coordinated checkpoint for snapshot step `save.syncer_step`, as of that step."""
     learner = self.learner
     # Saved in an earlier incarnation: the snapshot keeps that checkpoint, or omits the learner, whose recovered state
-    # never passed through the step.
-    if save.syncer_step <= learner.saved_through:
+    # never passed through the step. Or the syncer took no snapshot at the step.
+    if save.syncer_step <= learner.saved_through or learner.syncer.snapshots.skipped(save.syncer_step):
       return
     meta = coordinated_checkpointing.LearnerCheckpointMeta(
         save.state.timestamp, save.state.syncer_seen_learner_step, save.last_sent_order_key, self.steps_run

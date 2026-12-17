@@ -42,14 +42,16 @@ Learner checkpoint contract (the trainer and the restore path rely on it):
     `s_ckpt` (`policy.restored_learner_state`).
   * Every peer recovery, after a crash or not (including a straggler's `needs_peer_recovery`), is reported as
     `mark_learner_failed` before the learner adopts the donor's state and `mark_learner_rejoined` after; the save rule
-    is not applied across the recovery jump. The syncer runs `start_snapshot(s)` before processing any rejoin that
-    follows quorum `s`. Otherwise a message stamped from donor state would count as an ack without a checkpoint.
+    is not applied across the recovery jump. The syncer runs `start_snapshot(s)` (or `skip_snapshot(s)`) before
+    processing any rejoin that follows quorum `s`. Otherwise a message stamped from donor state would count as an ack
+    without a checkpoint.
   * On global completion, a learner applies the final syncer update, checkpoints the steps it crosses, then exits.
 
 Decisions:
   * Overlapping snapshots are supported: a snapshot may start while older ones still wait for acks. A consumed message
     is logged in every snapshot that still waits for its sender and for which it is not the ack. Snapshots completed by
-    one event are returned in `s_ckpt` order.
+    one event are returned in `s_ckpt` order. The syncer may instead skip a checkpointable step (`skip_snapshot`), e.g.
+    to bound the outer-state copies held by snapshots in progress; no learner needs a checkpoint of a skipped step.
   * Failed learners are omitted, as in the paper. A learner that fails before acking (or is offline when the snapshot
     starts) is listed in `failed_learners` and its partial log is dropped; on restore it goes through peer recovery
     instead of loading its own checkpoint. A learner that rejoins stays omitted from snapshots that started before it
@@ -269,7 +271,7 @@ class CausalSnapshotManager(Generic[PayloadT, OuterStateT]):
 
   Driven by the syncer thread (or the single-threaded simulator), which reports, in syncer step order:
     * every consumed quorum, through `record_quorum`, before starting a snapshot at the same step;
-    * each snapshot start, through `start_snapshot`, right after completing a checkpointable step;
+    * each snapshot start, through `start_snapshot` (or `skip_snapshot`), right after completing a checkpointable step;
     * learner failures and rejoins (including every peer recovery), through `mark_learner_failed` and
       `mark_learner_rejoined`;
     * the end of training, through `flush_at_end_of_training`, or an abnormal shutdown, through `discard_in_progress`.
@@ -288,7 +290,7 @@ class CausalSnapshotManager(Generic[PayloadT, OuterStateT]):
     # learner_id -> (order key, stamp) of its last consumed envelope in its current incarnation.
     self._last_consumed: dict[int, tuple[int, int]] = {}
     self._syncer_step: int | None = None  # Latest syncer step reported by any event.
-    self._last_started: int | None = None
+    self._last_started: int | None = None  # The newest checkpointable step whose snapshot was started or skipped.
     self._closed = False
     self._refs = _PayloadRefCounts()
 
@@ -331,14 +333,7 @@ class CausalSnapshotManager(Generic[PayloadT, OuterStateT]):
     s_ckpt = syncer_ts.vector_ts.syncer_step
     if syncer_ts.vector_ts.num_learners != self._num_learners:
       raise ValueError(f"syncer_ts has {syncer_ts.vector_ts.num_learners} learners, expected {self._num_learners}.")
-    if not self.is_checkpointable_step(s_ckpt):
-      raise ValueError(f"Syncer step {s_ckpt} is not checkpointable with period {self._period}.")
-    if self._syncer_step is not None and s_ckpt < self._syncer_step:
-      raise ValueError(f"Cannot start a snapshot at step {s_ckpt} after syncer step {self._syncer_step}.")
-    if self._last_started is not None and s_ckpt <= self._last_started:
-      raise ValueError(f"A snapshot was already started at step {self._last_started} (>= {s_ckpt}).")
-    self._syncer_step = s_ckpt
-    self._last_started = s_ckpt
+    self._claim_snapshot_step(s_ckpt)
     snap = _InProgressSnapshot(
         s_ckpt=s_ckpt,
         syncer_ts=syncer_ts,
@@ -355,6 +350,25 @@ class CausalSnapshotManager(Generic[PayloadT, OuterStateT]):
       return [self._finalize(snap, unacked=frozenset())]
     self._in_progress[s_ckpt] = snap
     return []
+
+  def skip_snapshot(self, s_ckpt: int) -> None:
+    """Takes no snapshot at the checkpointable step `s_ckpt` the syncer just completed, in place of `start_snapshot`.
+
+    No learner needs a checkpoint of `s_ckpt` then, and the rejoins that follow it may be processed.
+    """
+    self._check_open()
+    self._claim_snapshot_step(s_ckpt)
+
+  def _claim_snapshot_step(self, s_ckpt: int) -> None:
+    """Checks that the snapshot of `s_ckpt` may start (or be skipped) now, and records it as the newest one."""
+    if not self.is_checkpointable_step(s_ckpt):
+      raise ValueError(f"Syncer step {s_ckpt} is not checkpointable with period {self._period}.")
+    if self._syncer_step is not None and s_ckpt < self._syncer_step:
+      raise ValueError(f"Cannot start a snapshot at step {s_ckpt} after syncer step {self._syncer_step}.")
+    if self._last_started is not None and s_ckpt <= self._last_started:
+      raise ValueError(f"A snapshot was already started at step {self._last_started} (>= {s_ckpt}).")
+    self._syncer_step = s_ckpt
+    self._last_started = s_ckpt
 
   def record_quorum(
       self,
@@ -475,7 +489,8 @@ class CausalSnapshotManager(Generic[PayloadT, OuterStateT]):
       # A learner rejoining with donor state at or past this step would be pending in its snapshot without having
       # checkpointed it.
       raise ValueError(
-          f"Start the snapshot for step {self._syncer_step} before processing learner {learner_id}'s rejoin."
+          f"Start the snapshot for step {self._syncer_step} before processing learner {learner_id}'s rejoin, or skip"
+          " it."
       )
     self._offline.remove(learner_id)
     if learner_id in self._last_consumed:

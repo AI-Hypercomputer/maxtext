@@ -499,9 +499,11 @@ class LearnerSaveTest(parameterized.TestCase):
   def test_straggler_saves_the_steps_its_catch_ups_skip_with_its_state_before_them(self):
     run = _Run(self, gated_learner=1).run(*_MINIMUM_READY, "steps=6")
     saves = {learner: self._check_saves(run, learner) for learner in range(2)}
-    budget_end = run.decisions[-1].syncer_step
-    for learner, learner_saves in saves.items():  # Every snapshot step, once.
-      self.assertEqual([step for step, _ in learner_saves], list(range(2, budget_end + 1, 2)), learner)
+    taken = sorted(step for step, _ in run.outer_saves)  # Snapshot steps, but those its overdue acks made skip.
+    self.assertEqual(taken[0], 2)
+    self.assertTrue(set(taken) <= set(range(2, run.decisions[-1].syncer_step + 1, 2)), taken)
+    for learner, learner_saves in saves.items():  # Every snapshot step taken, once.
+      self.assertEqual([step for step, _ in learner_saves], taken, learner)
     self.assertTrue(any(state_step < step for step, state_step in saves[1]), saves[1])  # Catch-up saves.
 
 
@@ -538,19 +540,42 @@ def _decision(syncer_step, envelopes, epochs):
 
 
 class SyncerSnapshotsTest(parameterized.TestCase):
-  """Every peer recovery reaches the snapshot manager before the recovered learner's messages, seen or not."""
+  """Every peer recovery reaches the snapshot manager before the recovered learner's messages, seen or not; at most one
+  snapshot (holding a copy of the outer state) is in progress."""
 
   def setUp(self):
     super().setUp()
-    self.snapshots = threaded_diloco.SyncerSnapshots(_K, 2, self.create_tempdir().full_path, InterThreadChannel(_K))
+    self.snapshots = threaded_diloco.SyncerSnapshots(
+        _K, _NUM_FRAGMENTS, 2, self.create_tempdir().full_path, InterThreadChannel(_K)
+    )
     self.addCleanup(self.snapshots.close)
     self.completed = []
     self.enter_context(mock.patch.object(self.snapshots, "_save", self.completed.extend))
     self.fragments = {i: f"fragment of learner {i}" for i in range(_K)}  # Logged in place of pulled fragments.
+    self.copied = []  # The outer steps whose outer state was copied for a snapshot.
 
   def _decide(self, syncer_step, envelopes, epochs=(0, 0)):
-    copies = (object(), object()) if self.snapshots.is_checkpointable_step(syncer_step) else None
-    self.snapshots.on_decision(_decision(syncer_step, envelopes, epochs), self.fragments, copies)
+    def take_copies():
+      self.copied.append(syncer_step)
+      return object(), object()
+
+    self.snapshots.on_decision(_decision(syncer_step, envelopes, epochs), self.fragments, take_copies)
+
+  def test_a_snapshot_overdue_for_a_silent_learner_holds_off_the_next_ones(self):
+    manager = self.snapshots._manager  # pylint: disable=protected-access
+    self._decide(2, [_envelope(0, 1, 0), _envelope(1, 1, 0)])  # Snapshot 2 waits for both.
+    for step in (4, 6, 8, 10):  # Learner 0 acks every snapshot; learner 1 is silent.
+      self._decide(step, [_envelope(0, step - 1, step - 2)])
+    # Snapshot 2 is overdue from outer step 7 on (P + 1 = 4 outer steps): without a cap, every checkpointable step would
+    # hold one more copy of the outer state until learner 1 acks or fails.
+    self.assertEqual((self.copied, manager.in_progress_steps), ([2, 4, 6], (2, 4, 6)))
+    self.assertEqual([step for step in range(2, 11, 2) if self.snapshots.skipped(step)], [8, 10])
+    self.snapshots.learner_failed(1)  # Completes snapshots 2 to 6, omitting learner 1.
+    self.snapshots.learner_rejoined(1, epoch=1)  # Right after skipped step 10: nothing for it to be pending in.
+    self._decide(12, [_envelope(0, 11, 10), _envelope(1, 0, 10)], epochs=(0, 1))
+    self.assertEqual([(snap.s_ckpt, snap.failed_learners) for snap in self.completed], [(2, {1}), (4, {1}), (6, {1})])
+    self.assertEqual((self.copied, manager.in_progress_steps), ([2, 4, 6, 12], (12,)))
+    self.assertFalse(self.snapshots.skipped(12))
 
   def test_a_recovery_no_seam_reported_is_caught_from_the_membership_epochs(self):
     self._decide(2, [_envelope(0, 1, 0), _envelope(1, 1, 0)])  # Snapshot 2 waits for both.
@@ -787,6 +812,7 @@ class RecoveredLearnerSaveTest(parameterized.TestCase):
         replay=False,
         checkpointer=types.SimpleNamespace(save=save),
         saved_through=4,
+        syncer=types.SimpleNamespace(snapshots=types.SimpleNamespace(skipped=lambda step: False)),
     )
     loop = threaded_diloco._TrainLoop.__new__(threaded_diloco._TrainLoop)  # pylint: disable=protected-access
     loop.learner, loop.schedule, loop.state, loop.data_iterator = (
