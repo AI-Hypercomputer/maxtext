@@ -966,14 +966,17 @@ def load_balance_loss(
     mask: jax.Array | None = None,
     segment_ids: jax.Array | None = None,
 ) -> jax.Array:
-  """Switch-Transformer load-balance loss masking padding and binarizing `segment_ids`."""
+  """Switch-Transformer load-balance loss pooling globally over valid tokens.
+
+  Matches HuggingFace `load_balancing_loss_func`: `tokens_per_expert` divides by valid token
+  count (not `valid_tokens * top_k`), so uniform routing over `E` experts yields `top_k * weight`.
+  """
   if probs.ndim != 3 or indices.ndim != 3 or probs.shape[:2] != indices.shape[:2]:
     raise ValueError(
         f"Expected 3D indices (B, S, K) and probs (B, S, E) with matching (B, S); "
         f"got indices={indices.shape}, probs={probs.shape}."
     )
   batch, length, num_experts = probs.shape
-  top_k = indices.shape[-1]
   probs_f32 = probs.astype(jnp.float32)
 
   valid_slots = (indices >= 0) & (indices < num_experts)
@@ -992,21 +995,16 @@ def load_balance_loss(
     token_valid = seg_valid if token_valid is None else (token_valid & seg_valid)
 
   if token_valid is None:
-    density = jnp.mean(jnp.sum(expert_mask, axis=2), axis=1) / top_k
-    density_prob = jnp.mean(probs_f32, axis=1)
-    return (jnp.mean(density * density_prob) * (num_experts**2) * float(weight)).astype(jnp.float32)
+    denom = jnp.asarray(max(batch * length, 1), dtype=jnp.float32)
+    tokens_per_expert = jnp.sum(expert_mask, axis=(0, 1, 2)) / denom
+    router_prob_per_expert = jnp.sum(probs_f32, axis=(0, 1)) / denom
+  else:
+    m = token_valid.astype(jnp.float32)
+    denom = jnp.maximum(jnp.sum(m), 1.0)
+    tokens_per_expert = jnp.sum(expert_mask * m[:, :, None, None], axis=(0, 1, 2)) / denom
+    router_prob_per_expert = jnp.sum(probs_f32 * m[:, :, None], axis=(0, 1)) / denom
 
-  m = token_valid.astype(jnp.float32)
-  seq_counts = jnp.sum(m, axis=1, keepdims=True)
-  safe_counts = jnp.maximum(seq_counts, 1.0)
-  seq_active = (seq_counts[:, 0] > 0).astype(jnp.float32)
-
-  masked_expert_mask = expert_mask * m[:, :, None, None]
-  density = jnp.sum(masked_expert_mask, axis=(1, 2)) / (safe_counts * top_k)
-  density_prob = jnp.sum(probs_f32 * m[:, :, None], axis=1) / safe_counts
-  per_seq = jnp.mean(density * density_prob, axis=-1)
-  active_denom = jnp.maximum(jnp.sum(seq_active), 1.0)
-  return ((jnp.sum(per_seq * seq_active) / active_denom) * (num_experts**2) * float(weight)).astype(jnp.float32)
+  return (jnp.sum(tokens_per_expert * router_prob_per_expert) * float(num_experts) * float(weight)).astype(jnp.float32)
 
 
 # ==============================================================================

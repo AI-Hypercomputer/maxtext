@@ -3185,6 +3185,40 @@ class LoadBalanceLossMaskingTest(parameterized.TestCase):
     unmasked_corrupted = m3_moe.load_balance_loss(indices_corrupted, probs_corrupted)
     self.assertGreater(abs(float(unmasked_corrupted - unmasked_clean)), 1e-2)
 
+  def test_load_balance_loss_matches_hf_switch_formula(self):
+    """Verifies top_k scaling (no `/ top_k`) and global valid-token pooling matching HF Switch loss."""
+    # 1. Uniform routing with E=4, top_k=2 must yield aux_loss == top_k (2.0), not 1.0.
+    uniform_probs = jnp.full((1, 4, 4), 0.25, dtype=jnp.float32)
+    uniform_indices = jnp.array([[[0, 1], [2, 3], [0, 2], [1, 3]]], dtype=jnp.int32)
+    np.testing.assert_allclose(float(m3_moe.load_balance_loss(uniform_indices, uniform_probs)), 2.0, atol=1e-6)
+
+    # 2. Heterogeneous sequence lengths pool globally across valid tokens rather than averaging per sequence:
+    # seq 0 has 3 valid tokens routed to experts {0, 1} with probs [0.5, 0.5, 0, 0];
+    # seq 1 has 1 valid token routed to experts {2, 3} with probs [0, 0, 0.5, 0.5].
+    # Global pooling: f = [3/4, 3/4, 1/4, 1/4], P = [3/8, 3/8, 1/8, 1/8] -> E * sum(f * P) = 4 * 20/32 = 2.5.
+    probs_hetero = jnp.array(
+        [
+            [[0.5, 0.5, 0.0, 0.0]] * 3 + [[1.0, 0.0, 0.0, 0.0]],
+            [[0.0, 0.0, 0.5, 0.5]] + [[1.0, 0.0, 0.0, 0.0]] * 3,
+        ],
+        dtype=jnp.float32,
+    )
+    indices_hetero = jnp.array(
+        [
+            [[0, 1], [0, 1], [0, 1], [0, 0]],
+            [[2, 3], [0, 0], [0, 0], [0, 0]],
+        ],
+        dtype=jnp.int32,
+    )
+    mask_hetero = jnp.array([[1, 1, 1, 0], [1, 0, 0, 0]], dtype=jnp.int32)
+    np.testing.assert_allclose(
+        float(m3_moe.load_balance_loss(indices_hetero, probs_hetero, mask=mask_hetero)), 2.5, atol=1e-6
+    )
+
+    # 3. All-padding batch returns 0.0 without NaN.
+    zero_mask = jnp.zeros((2, 4), dtype=jnp.int32)
+    self.assertEqual(float(m3_moe.load_balance_loss(indices_hetero, probs_hetero, mask=zero_mask)), 0.0)
+
   def test_qwen3_8_router_and_total_loss_binarize_segment_ids_and_mask_padding(self):
     _, _, indices, probs = _make_routing_inputs(batch=1, length=4, embed=8, num_experts=4, top_k=2, seed=41)
     seg_a = jnp.array([[1, 1, 2, 0]], dtype=jnp.int32)
