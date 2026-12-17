@@ -67,12 +67,17 @@ class PlanErrorTest(unittest.TestCase):
     self.assertNotIn("weight_40: dtype mismatch", rendered)
     self.assertIn("... and 10 more (50 total)", rendered)
 
-  def test_m2_error_kinds_declared_and_constructible(self):
+  def test_m3_error_kinds_declared_and_constructible(self):
     expected_kinds: tuple[errors.PlanErrorKind, ...] = (
         "invalid_rule",
+        "unmapped_source",
+        "unmapped_target",
+        "unfired_rule",
+        "shape_mismatch",
+        "dtype_mismatch",
         "sharding_indivisible",
         "quant_block_indivisible",
-        "dtype_mismatch",
+        "output_size_exceeded",
         "weight_spec_mismatch",
     )
     self.assertEqual(set(typing.get_args(errors.PlanErrorKind)), set(expected_kinds))
