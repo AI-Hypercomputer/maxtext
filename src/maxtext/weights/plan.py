@@ -641,6 +641,85 @@ def _try_coalesce_scanned_source(
   return groups
 
 
+def _extract_target_stack_tree(
+    tgt: str, prod_by_tgt: Mapping[str, _Edge]
+) -> tuple[tuple[int, ...], list[tuple[str, tuple[int, ...]]], set[int]] | None:
+  """Extracts 1- or 2-axis `dst` stack axes and `(canon_slice_key, write_coord)` list for one target."""
+  e_top = prod_by_tgt.get(tgt)
+  if e_top is None or e_top.stage != "dst" or (a_top := _op_axis(e_top, "stack", single_src=False)) is None:
+    return None
+  one_axis = (a_top,), [(k, (i,)) for i, k in enumerate(e_top.source_keys)], {id(e_top)}
+  if not all(s.startswith(_TMP) for s in e_top.source_keys):
+    return one_axis
+  sub = [prod_by_tgt[s] for s in e_top.source_keys if s in prod_by_tgt and prod_by_tgt[s].stage == "dst"]
+  a_inners = {_op_axis(e, "stack", single_src=False) for e in sub}
+  if len(sub) != len(e_top.source_keys) or len(a_inners) != 1 or None in a_inners:
+    return one_axis  # Inputs are not inner stacks (e.g. per-layer `dst` ops), so they stay in the per-slice body.
+  inner_a = int(next(iter(a_inners)))
+  final_block_a = inner_a + (1 if a_top <= inner_a else 0)
+  entries = [(k, (slot_i, blk_i)) for slot_i, e in enumerate(sub) for blk_i, k in enumerate(e.source_keys)]
+  return (a_top, final_block_a), entries, {id(e_top), *(id(e) for e in sub)}
+
+
+def _collect_target_slices(
+    trees: Sequence[tuple[tuple[int, ...], list[tuple[str, tuple[int, ...]]], set[int]]],
+    body: Sequence[_Edge],
+    src_leaves: Mapping[str, LeafSpec],
+) -> tuple[list[tuple[tuple[str, ...], list[_Edge], list[str]]], list[tuple[str, ...]]] | None:
+  """Partitions upstream host edges per stacked target slice, returning None on overlap or sharding."""
+  triples: list[tuple[tuple[str, ...], list[_Edge], list[str]]] = []
+  source_slices: list[tuple[str, ...]] = []
+  used_body: set[int] = set()
+  for i in range(len(trees[0][1])):
+    slice_outs = [tr[1][i][0] for tr in trees]
+    s_edges = list({id(e): e for k in slice_outs for e in _subgraph_from(k, body, reverse=True)}.values())
+    seen_e = {id(e) for e in s_edges}
+    srcs = _component_sources(s_edges, src_leaves) or tuple(dict.fromkeys(k for k in slice_outs if k in src_leaves))
+    if (used_body & seen_e) or not srcs or any(src_leaves[s].sharding is not None for s in srcs):
+      return None
+    used_body.update(seen_e)
+    triples.append((srcs, s_edges, slice_outs))
+    source_slices.append(srcs)
+  return (triples, source_slices) if len(used_body) == len(body) else None
+
+
+def _try_coalesce_scanned_target(
+    comp: Sequence[_Edge],
+    src_leaves: Mapping[str, LeafSpec],
+    live_targets: set[str],
+    shardings: Mapping[str, tuple[ShardingAxisSpec, ...]],
+) -> PlanGroup | None:
+  """Coalesces uniform slices feeding 1+ stacked host target leaves into `scanned_target_host`."""
+  comp_targets = [t for e in comp for t in e.target_keys if t in live_targets]
+  if not comp_targets or any(e.stage == "src" for e in comp):
+    return None
+  prod_by_tgt = {t: e for e in comp for t in e.target_keys}
+  raw_trees = [_extract_target_stack_tree(t, prod_by_tgt) for t in comp_targets]
+  trees = [tr for tr in raw_trees if tr is not None]
+  if len(trees) != len(comp_targets) or len({len(tr[1]) for tr in trees}) != 1:
+    return None
+  stack_ids = {eid for tr in trees for eid in tr[2]}
+  body = [e for e in comp if id(e) not in stack_ids]
+  collected = _collect_target_slices(trees, body, src_leaves)
+  if collected is None or (norm := _check_uniform_slices(collected[0])) is None:
+    return None
+  template, slot_names = norm
+  source_slices = collected[1]
+  all_srcs = tuple(dict.fromkeys(s for row in source_slices for s in row))
+  return PlanGroup(
+      sources=all_srcs,
+      targets={t: src_leaves[all_srcs[0]] for t in comp_targets},
+      mode="scanned_target_host",
+      stages=template,
+      source_slices=tuple(source_slices),
+      target_slice_key=dict(zip(comp_targets, slot_names, strict=True)),
+      target_write_axes={t: tr[0] for t, tr in zip(comp_targets, trees, strict=True)},
+      target_write_indices={t: tuple(c for _, c in tr[1]) for t, tr in zip(comp_targets, trees, strict=True)},
+      target_shardings={t: shardings[t] for t in comp_targets if t in shardings},
+      rank_preserving=False,
+  )
+
+
 def _group_from_edges(
     comp: Sequence[_Edge],
     src_leaves: Mapping[str, LeafSpec],
@@ -654,6 +733,8 @@ def _group_from_edges(
       scanned_src := _try_coalesce_scanned_source(fused, src_leaves, live_targets, shardings, dst, layers_per_chunk)
   ) is not None:
     return scanned_src
+  if (scanned_tgt := _try_coalesce_scanned_target(fused, src_leaves, live_targets, shardings)) is not None:
+    return [scanned_tgt]
   sources = _component_sources(fused, src_leaves)
   targets = list(dict.fromkeys(t for e in fused for t in e.target_keys if t in live_targets))
   if not targets:
