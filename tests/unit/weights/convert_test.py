@@ -147,6 +147,22 @@ class HostAndLazyConvertTest(unittest.TestCase):
     np.testing.assert_array_equal(out["out.a"], a[:2].astype(f16))
     np.testing.assert_array_equal(out["out.b"], a[2:].T)
 
+  def test_src_dtype_policy_precast_feeds_two_readers_of_one_source(self):
+    w = np.arange(12, dtype=np.float32).reshape(4, 3)
+    f16 = np.dtype(np.float16)
+    tmp = "__tmp__:doubled"
+    src = Layout(names=Names.MAXTEXT, leaves={"w": LeafSpec((4, 3), w.dtype)}, dtype_policy=lambda _s, _d, _c: f16)
+    dst = Layout(
+        names=Names.MAXTEXT,
+        rules=(
+            LayoutRule(("w",), (tmp,), ({"scale": {"factor": 2.0}},)),
+            LayoutRule(("w", tmp), ("y",), ({"concat": {"axis": 0, "sizes": [4, 4]}},)),
+        ),
+    )
+    out = w_convert.convert(w_plan.build_plan([], src, dst), {"w": w}, w_convert.DictSink())
+    self.assertEqual(out["y"].dtype, f16)
+    np.testing.assert_array_equal(out["y"], np.concatenate([w, 2 * w], axis=0).astype(f16))
+
   def test_scanned_source_host_1d_and_2d_local_layers(self):
     scan = ScanInfo(num_layers=8, cycle=4, scan_axis=1)
     local_arr = np.arange(4 * 2 * 3 * 5, dtype=np.float32).reshape(4, 2, 3, 5)
@@ -387,6 +403,63 @@ class DeviceJaxShardingAndReleaseTest(unittest.TestCase):
     )
     np.testing.assert_array_equal(np.asarray(d_out["v.l1.e2"]), raw_e[2, 1])
     np.testing.assert_array_equal(np.asarray(d_out["v.l0.e1"]), raw_e[1, 0])
+
+  def test_mixed_and_explicit_meshes_reshard_targets_concat_inputs_and_sharded_scan_axes(self):
+    if len(jax.devices()) < 4:
+      self.skipTest("needs 4 devices")
+    grid = np.array(jax.devices()[:4]).reshape(2, 2)
+    explicit, auto = jax.sharding.AxisType.Explicit, jax.sharding.AxisType.Auto
+    pspec, named = jax.sharding.PartitionSpec, jax.sharding.NamedSharding
+
+    # Mixed mesh: the target spec names one Explicit axis (fsdp) and one Auto axis (tp).
+    mixed = jax.sharding.Mesh(grid, ("fsdp", "tp"), axis_types=(explicit, auto))
+    x = jax.device_put(jnp.arange(32, dtype=jnp.float32).reshape(4, 8), named(mixed, pspec("fsdp", "tp")))
+    rule = LayoutRule(("hf.w",), ("vllm.w",), ({"transpose": {"axes": [1, 0]}},), sharding=("tp", "fsdp"))
+    plan = w_plan.build_plan(
+        [WeightRenaming("mt.w", "hf.w")],
+        Layout(names=Names.MAXTEXT, leaves={"mt.w": LeafSpec(x.shape, np.dtype(x.dtype), x.sharding)}),
+        Layout(names=Names.HF, rules=(rule,)),
+    )
+    out = w_convert.convert(plan, {"mt.w": x}, w_convert.DictSink(), mesh=mixed)
+    self.assertEqual(out["vllm.w"].sharding.spec, pspec("tp", "fsdp"))
+    np.testing.assert_array_equal(np.asarray(out["vllm.w"]), np.arange(32, dtype=np.float32).reshape(4, 8).T)
+
+    # All-Explicit mesh: concat inputs that arrive with different shardings.
+    full = jax.sharding.Mesh(grid, ("fsdp", "tp"), axis_types=(explicit, explicit))
+    raw_a, raw_b = np.arange(32, dtype=np.float32).reshape(4, 8), -np.arange(32, dtype=np.float32).reshape(4, 8)
+    a = jax.device_put(jnp.asarray(raw_a), named(full, pspec(None, "tp")))
+    b = jax.device_put(jnp.asarray(raw_b), named(full, pspec(None, None)))
+    plan = w_plan.build_plan(
+        [WeightConverter(("mt.a", "mt.b"), "hf.ab", [Concat(0, (4, 4))])],
+        Layout(
+            names=Names.MAXTEXT,
+            leaves={k: LeafSpec(v.shape, np.dtype(v.dtype), v.sharding) for k, v in (("mt.a", a), ("mt.b", b))},
+        ),
+        Layout(names=Names.HF),
+    )
+    out = w_convert.convert(plan, {"mt.a": a, "mt.b": b}, w_convert.DictSink())
+    np.testing.assert_array_equal(np.asarray(out["hf.ab"]), np.concatenate([raw_a, raw_b], axis=0))
+
+    # All-Explicit mesh: the scan axis itself is sharded, with and without a per-layer op.
+    raw = np.arange(4 * 4 * 8, dtype=np.float32).reshape(4, 4, 8)
+    stacked = jax.device_put(jnp.asarray(raw), named(full, pspec("fsdp", None, "tp")))
+    leaves = {"params-decoder-layers-w": LeafSpec(stacked.shape, np.dtype(stacked.dtype), stacked.sharding)}
+    src = Layout(
+        names=Names.MAXTEXT, leaves=leaves, rules=ScanInfo(num_layers=4, cycle=1, scan_axis=0).layout_rules(leaves)
+    )
+    cases = (
+        ([WeightRenaming(f"params-decoder-layers_{i}-w", f"hf.l{i}.w") for i in range(4)], raw),
+        (
+            [WeightConverter(f"params-decoder-layers_{i}-w", f"hf.l{i}.w", [Transpose((1, 0))]) for i in range(4)],
+            raw.transpose(0, 2, 1),
+        ),
+    )
+    for fam, expected in cases:
+      plan = w_plan.build_plan(fam, src, Layout(names=Names.HF))
+      self.assertEqual([g.mode for g in plan.groups], ["scanned_source_vmap"])
+      out = w_convert.convert(plan, {"params-decoder-layers-w": stacked}, w_convert.DictSink())
+      for i in range(4):
+        np.testing.assert_array_equal(np.asarray(out[f"hf.l{i}.w"]), expected[i])
 
   def test_release_source_buffers_physical_and_pathways_alias_protection(self):
     mesh = self._mesh(jax.sharding.AxisType.Auto)
