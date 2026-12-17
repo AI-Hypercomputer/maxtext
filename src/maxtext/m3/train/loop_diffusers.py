@@ -90,6 +90,7 @@ from maxtext.m3.diffuser_pipelines.pipeline_utils import (
 from maxtext.m3.diffuser_pipelines.wan_pipeline import state_shardings
 from maxtext.m3.models.diffuser_schedulers.scheduling_flow_match import FlaxFlowMatchScheduler
 from maxtext.m3.models.wan.utils_wan import WAN_MESH_AXES, WanSharding
+from maxtext.m3.train.lerobot_dataset import lerobot_batches
 from maxtext.utils import max_logging
 
 # Mesh axes the batch dimension is split over (the `activation_batch` rule of the diffusion ymls).
@@ -211,6 +212,8 @@ def make_batch_fn(
     *,
     action_shape: tuple | None = None,
     used_action_ids: tuple[int, ...] = (),
+    obs_cam_keys: tuple[str, ...] = (),
+    norm_stat=None,
 ) -> Callable[[int], dict]:
   """`step -> batch` of global arrays sharded along the batch dimension, for `config.dataset_type`."""
   key = jax.random.key(seed)
@@ -220,7 +223,23 @@ def make_batch_fn(
     else:
       fn = _synthetic_batch_fn(latent_shape, text_shape, mesh)
     return lambda step: fn(key if config.dataset_type == "synthetic_repeat" else jax.random.fold_in(key, step))
-  batches = tfrecord_batches(config.train_data_dir, latent_shape[0], seed)
+  if config.dataset_type == "lerobot":
+    if action_shape is None:
+      raise ValueError("dataset_type='lerobot' requires a video-action model with action_shape.")
+    batches = lerobot_batches(
+        config.train_data_dir,
+        latent_shape[0],
+        seed,
+        obs_cam_keys=obs_cam_keys,
+        latent_frames=latent_shape[2],
+        text_len=text_shape[1],
+        action_dim=action_shape[1],
+        action_per_frame=action_shape[3],
+        used_action_ids=used_action_ids,
+        norm_stat=norm_stat,
+    )
+  else:
+    batches = tfrecord_batches(config.train_data_dir, latent_shape[0], seed)
   sharding = NamedSharding(mesh, P(_BATCH_AXES))
 
   def to_global(_):
@@ -647,6 +666,8 @@ def train_loop(config) -> float:
         text_shape,
         action_shape=action_shape,
         used_action_ids=used_action_ids,
+        obs_cam_keys=tuple(getattr(config.pipeline, "obs_cam_keys", ())),
+        norm_stat=getattr(config.pipeline, "norm_stat", None),
     )
     rng = jax.random.key(config.trainer.seed)
     # xprof window: skip the first steps (compilation), then trace `profiler_steps` steps.
