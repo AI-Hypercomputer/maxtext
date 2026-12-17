@@ -714,6 +714,13 @@ def validate_train_config(config):
 
   if getattr(config, "use_dpo", False):
     raise ValueError("Legacy DPO implementation in train.py is removed. Please use post-training train_dpo.py instead.")
+  # isinstance(..., bool) avoids false positives on mock.Mock() / minimal fixtures in unit tests.
+  use_dp_sft = getattr(config, "use_dp_sft", False)
+  if isinstance(use_dp_sft, bool) and use_dp_sft:
+    raise ValueError(
+        "use_dp_sft=True is not supported in train.py or train_sft_native.py; "
+        "DP-SFT requires the dedicated per-example DP-LoRA trainer."
+    )
 
   assert config.run_name, "Erroring out, need a real run_name"
   if config.dataset_path and not config.dataset_path.startswith("gs://"):

@@ -56,6 +56,59 @@ class TrainSFTTest(unittest.TestCase):
     with self.assertRaisesRegex(ValueError, "optimizer_memory_host_offload=True is not supported"):
       train_sft.validate_config(config)
 
+  def test_validate_config_accepts_dp_sft(self):
+    """DP-SFT runs through dp_trainer; types.validate_dp_sft fails closed on its unsupported settings."""
+    config = SimpleNamespace(
+        optimizer_memory_host_offload=False,
+        use_dp_sft=True,
+    )
+    train_sft.validate_config(config)
+
+  def test_setup_trainer_state_uses_dp_trainer_under_dp_sft(self):
+    """Under use_dp_sft, the Poisson data hooks feed a MaxTextDPPeftTrainer that gets the unclipped base optimizer."""
+    mt_config = SimpleNamespace(
+        optimizer_memory_host_offload=False,
+        use_dp_sft=True,
+        gradient_clipping_threshold=1.0,
+        logical_axis_rules=[],
+        lora=SimpleNamespace(enable_lora=True, lora_restore_path=""),
+    )
+    model, lora_model, mesh, base_optimizer = (mock.MagicMock() for _ in range(4))
+    dp_plan, dp_calibration = mock.MagicMock(), mock.MagicMock()
+    with (
+        mock.patch("jax.set_mesh"),
+        mock.patch("flax.nnx.pop"),
+        mock.patch.object(train_sft.model_creation_utils, "from_pretrained", return_value=(model, mesh)),
+        mock.patch.object(train_sft, "get_tunix_config") as get_tunix_config,
+        mock.patch.object(train_sft.lora_utils, "apply_lora_to_model", return_value=lora_model),
+        mock.patch.object(train_sft.maxtext_utils, "create_learning_rate_schedule"),
+        mock.patch.object(train_sft.optimizers, "get_optimizer", return_value=base_optimizer),
+        mock.patch.object(train_sft.dp_trainer, "build_dp_plan", return_value=(dp_plan, dp_calibration)) as build_plan,
+        mock.patch.object(train_sft.hooks, "SFTTrainingHooks"),
+        mock.patch.object(train_sft.hooks, "SFTDataHooks") as data_hooks_cls,
+        mock.patch.object(train_sft.dp_trainer, "MaxTextDPPeftTrainer") as dp_trainer_cls,
+        mock.patch.object(train_sft, "MaxTextPeftTrainer") as non_dp_trainer_cls,
+    ):
+      trainer, trainer_mesh = train_sft.setup_trainer_state(mt_config)
+
+    build_plan.assert_called_once_with(mt_config, lora_model, mesh)
+    data_hooks_cls.assert_called_once_with(mt_config, mesh, None, dp_plan=dp_plan, dp_calibration=dp_calibration)
+    data_hooks = data_hooks_cls.return_value
+    # No clip_by_global_norm is chained: the trainer puts the noise transform in front of the optimizer as given.
+    dp_trainer_cls.assert_called_once_with(
+        lora_model,
+        base_optimizer,
+        get_tunix_config.return_value,
+        mt_config,
+        dp_plan,
+        dp_calibration,
+        data_hooks.dp_sampler,
+    )
+    dp_trainer_cls.return_value.with_data_hooks.assert_called_once_with(data_hooks)
+    non_dp_trainer_cls.assert_not_called()
+    self.assertIs(trainer, dp_trainer_cls.return_value.with_loss_fn.return_value)
+    self.assertIs(trainer_mesh, mesh)
+
   def test_train_model_caching_moe(self):
     """Test that NNX graph caching is disabled for MoE models (num_experts > 1)."""
     mt_config = SimpleNamespace(

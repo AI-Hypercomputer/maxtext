@@ -4851,6 +4851,53 @@ class FineTuning(BaseModel):
       description="Keyword arguments to pass to the custom data formatting function for SFT.",
   )
   use_grpo: None | bool = Field(None, description="If True, enables Group Relative Policy Optimization.")
+  use_dp_sft: bool = Field(
+      False,
+      description=(
+          "If True, enforces record-level Differentially Private LoRA SFT config invariants "
+          "for per-example DP-SFT primitives. Existing non-DP training entrypoints fail closed "
+          "when this flag is enabled."
+      ),
+  )
+  dp_loss_normalization: Literal["per_example_tokens", "fixed_sequence_length"] = Field(
+      "per_example_tokens",
+      description="Per-example SFT loss denominator used before per-example gradient clipping.",
+  )
+  dp_epsilon: float = Field(
+      4.0,
+      description="Target privacy budget epsilon (> 0) for record-level DP-SFT calibration.",
+  )
+  dp_delta: float = Field(
+      1e-5,
+      description="Target privacy failure probability delta in (0, 1) for DP-SFT calibration.",
+  )
+  dp_clip_norm: float = Field(
+      1.0,
+      description="Maximum global L2 norm (> 0) applied to each per-example gradient before aggregation.",
+  )
+  dp_num_bands: int = Field(
+      1,
+      description="Number of correlation bands (>= 1) for BandMF noise addition (1 = i.i.d. Gaussian DP-SGD).",
+  )
+  dp_expected_participations: float = Field(
+      1.0,
+      description="Expected number of times each training record participates across all DP-SFT steps.",
+  )
+  dp_microbatch_size: None | int = Field(
+      None,
+      description="Optional sequential microbatch size (>= 1) inside per-example clipped gradient computation.",
+  )
+  dp_expected_batch_size: int = Field(
+      0,
+      description=(
+          "Public expected logical batch size used to normalize summed clipped gradients; "
+          "0 defaults to global_batch_size_to_train_on."
+      ),
+  )
+  dp_noise_seed: None | int = Field(
+      None,
+      description="Optional integer PRNG seed for DP noise addition; None draws a fresh seed.",
+  )
 
 
 class LoRA(BaseModel):
@@ -7435,7 +7482,7 @@ def _resolved_fsdp_size(mesh_axes: list[str], parallelism: list[int], num_device
   return _resolved_axis_product(mesh_axes, parallelism, num_devices, ("fsdp", "fsdp_transpose"))
 
 
-def _resolve_mesh_axes_size(
+def resolve_mesh_axes_size(
     config: Any,
     axes: tuple[str, ...],
     num_devices: int | None = None,
@@ -7792,7 +7839,7 @@ def _validate_batch_split(config: Any) -> None:
     ):
       rules = getattr(config, "logical_axis_rules", None)
       exp_axes = infer_ep_axes(rules) if rules else ("expert",)
-      ep_size = _resolve_mesh_axes_size(config, exp_axes)
+      ep_size = resolve_mesh_axes_size(config, exp_axes)
       if ep_size > 1:
         top_k = max(int(getattr(config, "num_experts_per_tok", 1)), 1)
         worst_case_factor = min(ep_size, config.num_experts / top_k)
@@ -9719,7 +9766,7 @@ class MaxTextConfig(
     elif self.ici_tensor_parallelism == 0 or self.dcn_tensor_parallelism == 0:
       tp = 0
     else:
-      tp = _resolve_mesh_axes_size(self, ("tensor",))
+      tp = resolve_mesh_axes_size(self, ("tensor",))
     for knob, method in a2a_knobs.items():
       scaling, param = MaxTextConfig._validate_a2a_quant_method(knob, method)
       if scaling == "block":
@@ -9942,6 +9989,129 @@ class MaxTextConfig(
       ):
         if post_train_enabled:
           raise ValueError(f"optimizer_device_resident_gib > 0 is not supported with {post_train_name}=True.")
+    return self
+
+  @model_validator(mode="after")
+  def validate_dp_sft(self) -> "MaxTextConfig":
+    """Fails closed on MaxText settings that violate or are unsupported by record-level DP-SFT."""
+    if not self.use_dp_sft:
+      return self
+    if not self.use_sft:
+      raise ValueError("use_dp_sft=True requires use_sft=True.")
+    if self.packing:
+      raise ValueError(
+          "packing=True packs multiple user records into one sequence slot and breaks record-level DP; "
+          "set packing=False when use_dp_sft=True."
+      )
+    if self.use_tunix_gradient_accumulation:
+      raise ValueError(
+          "use_tunix_gradient_accumulation=True is not supported when use_dp_sft=True; "
+          "DP-SFT manages microbatch clipping and accumulation explicitly."
+      )
+    if not self.lora.enable_lora or self.lora.lora_rank <= 0:
+      raise ValueError("use_dp_sft=True requires LoRA enabled (lora.enable_lora=True and lora.lora_rank > 0).")
+    if self.optimizer_memory_host_offload:
+      raise ValueError("optimizer_memory_host_offload=True is not supported when use_dp_sft=True.")
+    if self.training_objective != "causal_lm":
+      raise ValueError(
+          f"training_objective={self.training_objective!r} is not supported when use_dp_sft=True; "
+          "only 'causal_lm' is supported."
+      )
+    if self.enable_diloco:
+      raise ValueError("enable_diloco=True is not supported when use_dp_sft=True.")
+    if self.ici_pipeline_parallelism > 1 or self.dcn_pipeline_parallelism > 1:
+      raise ValueError("Pipeline parallelism is not supported when use_dp_sft=True.")
+    if self.num_vocab_tiling > 1:
+      raise ValueError("num_vocab_tiling > 1 is not supported when use_dp_sft=True.")
+    if self.use_indexer and self.indexer_loss_scaling_factor > 0.0:
+      raise ValueError(
+          "Indexer auxiliary loss (use_indexer=True with indexer_loss_scaling_factor > 0) "
+          "is not supported when use_dp_sft=True."
+      )
+    if self.attention != "dot_product":
+      raise ValueError(
+          f"attention={self.attention!r} is not supported when use_dp_sft=True; set attention='dot_product'."
+      )
+    if self.shard_mode == ShardMode.EXPLICIT:
+      raise ValueError("shard_mode='explicit' is not supported when use_dp_sft=True; use shard_mode='auto'.")
+    if self.fused_qkv or self.use_fused_qkv_kernel or self.use_fused_out_kernel:
+      raise ValueError(
+          "fused_qkv, use_fused_qkv_kernel, and use_fused_out_kernel are not supported when use_dp_sft=True."
+      )
+    if self.use_m3_model:
+      raise ValueError("use_m3_model=True is not supported when use_dp_sft=True.")
+    if self.enable_batch_split or self.use_batch_split_schedule:
+      raise ValueError(
+          "enable_batch_split=True and use_batch_split_schedule=True are not supported when use_dp_sft=True."
+      )
+    if self.te_moe_block:
+      raise ValueError("te_moe_block=True is not supported when use_dp_sft=True.")
+    if self.quantization in FP8_QUANTIZATIONS_WITHOUT_GRADIENT_ACCUMULATION:
+      raise ValueError(
+          f"Stateful delayed-scaling quantization={self.quantization!r} is not supported when use_dp_sft=True."
+      )
+    if self.z_loss_multiplier != 0.0 or self.mtp_num_layers > 0:
+      raise ValueError("z_loss_multiplier != 0 and mtp_num_layers > 0 are not supported when use_dp_sft=True.")
+    if self.use_multimodal or self.use_audio:
+      raise ValueError("use_multimodal=True and use_audio=True are not supported when use_dp_sft=True.")
+    if self.num_experts > 1:
+      if self.load_balance_loss_weight != 0.0:
+        raise ValueError(
+            "Batch-coupled MoE load_balance_loss_weight != 0 violates record-level DP; "
+            "set load_balance_loss_weight=0.0 when use_dp_sft=True."
+        )
+      if self.capacity_factor > 0.0:
+        raise ValueError(
+            "Token-dropping MoE capacity_factor > 0 couples routing across examples; "
+            "use dropless routing (capacity_factor <= 0) when use_dp_sft=True."
+        )
+      if (
+          self.ragged_buffer_factor > 0.0
+          or self.eval_ragged_buffer_factor > 0.0
+          or self.first_phase_ragged_buffer_factor > 0.0
+      ):
+        raise ValueError(
+            "Token-dropping MoE ragged_buffer_factor > 0 couples routing across examples; "
+            "set ragged_buffer_factor, eval_ragged_buffer_factor, and "
+            "first_phase_ragged_buffer_factor to <= 0 when use_dp_sft=True."
+        )
+      if self.routed_bias and self.routed_bias_update_rate > 0.0:
+        raise ValueError(
+            "Batch-coupled MoE routed_bias updates (routed_bias_update_rate > 0) violate record-level DP; "
+            "set routed_bias_update_rate=0.0 when use_dp_sft=True."
+        )
+    if not math.isfinite(self.dp_epsilon) or self.dp_epsilon <= 0.0:
+      raise ValueError(f"dp_epsilon must be finite and > 0 when use_dp_sft=True, got {self.dp_epsilon}.")
+    if not math.isfinite(self.dp_delta) or not 0.0 < self.dp_delta < 1.0:
+      raise ValueError(f"dp_delta must lie in (0, 1) when use_dp_sft=True, got {self.dp_delta}.")
+    if not math.isfinite(self.dp_clip_norm) or self.dp_clip_norm <= 0.0:
+      raise ValueError(f"dp_clip_norm must be finite and > 0 when use_dp_sft=True, got {self.dp_clip_norm}.")
+    if self.dp_num_bands < 1:
+      raise ValueError(f"dp_num_bands must be >= 1 when use_dp_sft=True, got {self.dp_num_bands}.")
+    if not math.isfinite(self.dp_expected_participations) or self.dp_expected_participations <= 0.0:
+      raise ValueError(
+          "dp_expected_participations must be finite and > 0 when use_dp_sft=True, "
+          f"got {self.dp_expected_participations}."
+      )
+    if self.dp_microbatch_size is not None and self.dp_microbatch_size < 1:
+      raise ValueError(f"dp_microbatch_size must be >= 1 or None when use_dp_sft=True, got {self.dp_microbatch_size}.")
+    if self.dp_expected_batch_size < 0:
+      raise ValueError(f"dp_expected_batch_size must be >= 0 when use_dp_sft=True, got {self.dp_expected_batch_size}.")
+    if self.dp_noise_seed is not None and self.dp_noise_seed < 0:
+      raise ValueError(f"dp_noise_seed must be >= 0 or None when use_dp_sft=True, got {self.dp_noise_seed}.")
+    effective_steps = self.learning_rate_schedule_steps if self.steps == -1 else self.steps
+    if effective_steps < 1:
+      raise ValueError(f"Effective steps must be >= 1 when use_dp_sft=True, got {effective_steps}.")
+    if self.dp_num_bands > effective_steps:
+      raise ValueError(
+          f"dp_num_bands ({self.dp_num_bands}) must be <= effective steps ({effective_steps}) when use_dp_sft=True."
+      )
+    max_participations = effective_steps // self.dp_num_bands
+    if self.dp_expected_participations > max_participations:
+      raise ValueError(
+          f"dp_expected_participations ({self.dp_expected_participations}) exceeds "
+          f"steps // dp_num_bands ({max_participations}) when use_dp_sft=True."
+      )
     return self
 
   @model_validator(mode="after")
@@ -10609,7 +10779,7 @@ class MaxTextConfig(
     # F. CALCULATE BATCH SIZES
     def _mesh_axes_size(axes: tuple[str, ...], num_devices: int, num_slices: int | None = None) -> int:
       """Returns combined size of `axes`, resolving `-1` and DCN slices."""
-      return _resolve_mesh_axes_size(self, axes, num_devices, num_slices)
+      return resolve_mesh_axes_size(self, axes, num_devices, num_slices)
 
     def _input_batch_axes() -> tuple[str, ...]:
       """Returns mesh axes that split input batch rows (empty if unknown).
@@ -13479,6 +13649,8 @@ class RLConfig(
     _resolve_prune_shared_indexers(self)
     _validate_index_share(self)
     validate_loss_free_load_balancing(self)
+    if self.use_dp_sft:
+      raise ValueError("use_dp_sft=True is not supported with RLConfig / train_rl.")
 
     # Mirror into internal MaxText fields for backward compatibility.
     train_micro_batch_size = getattr(self.dataset, "train_micro_batch_size", -1)

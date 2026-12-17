@@ -1358,6 +1358,17 @@ use_dpo: false
 use_sft: false
 # sft_train_on_completion_only=false trains on both prompt and completion tokens; trains only on completion tokens otherwise
 sft_train_on_completion_only: false
+# Differentially Private LoRA SFT (DP-SFT)
+use_dp_sft: false
+dp_loss_normalization: "per_example_tokens"
+dp_epsilon: 4.0
+dp_delta: 1.0e-5
+dp_clip_norm: 1.0
+dp_num_bands: 1
+dp_expected_participations: 1.0
+dp_microbatch_size: null
+dp_expected_batch_size: 0
+dp_noise_seed: null
 
 # dataset_type must be synthetic, hf, grain, tfds
 # details in: https://github.com/AI-Hypercomputer/maxtext/blob/main/docs/guides/data_input_pipeline.md

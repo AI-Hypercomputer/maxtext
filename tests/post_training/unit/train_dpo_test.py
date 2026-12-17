@@ -61,6 +61,18 @@ class TrainDPOTest(unittest.TestCase):
     with self.assertRaisesRegex(ValueError, "Vocab Tiling is not supported with DPO"):
       train_dpo.validate_config(config)
 
+  def test_validate_config_rejects_dp_sft(self):
+    config = self._valid_config(use_dp_sft=True)
+    with self.assertRaisesRegex(ValueError, "use_dp_sft=True is not supported in train_dpo.py"):
+      train_dpo.validate_config(config)
+
+  def test_setup_trainer_state_rejects_dp_sft(self):
+    config = self._valid_config(use_dp_sft=True)
+    with mock.patch.object(train_dpo.maxtext_utils, "get_mesh_from_config") as mock_mesh:
+      with self.assertRaisesRegex(ValueError, "use_dp_sft=True is not supported in train_dpo.py"):
+        train_dpo.setup_trainer_state(config)
+      mock_mesh.assert_not_called()
+
   def test_validate_config_rejects_load_balanced_cp(self):
     config = self._valid_config(ici_context_parallelism=2, context_parallel_load_balance=True)
     with self.assertRaisesRegex(ValueError, "context_parallel_load_balance=False"):
