@@ -824,6 +824,7 @@ class MoEExecutor:
       *,
       activation: Callable[[jax.Array], jax.Array] = jax.nn.silu,
       swiglu_limit: float | None = None,
+      gated_activation: Callable[[jax.Array, jax.Array], jax.Array] | None = None,
       router_probs: jax.Array | None = None,
       norm_topk_prob: bool = False,
       routed_scaling_factor: float = 1.0,
@@ -842,6 +843,7 @@ class MoEExecutor:
         executor=self,
         activation=activation,
         swiglu_limit=swiglu_limit,
+        gated_activation=gated_activation,
         router_probs=router_probs,
         norm_topk_prob=norm_topk_prob,
         routed_scaling_factor=routed_scaling_factor,
@@ -860,6 +862,7 @@ class MoEExecutor:
       *,
       activation: Callable[[jax.Array], jax.Array] = jax.nn.silu,
       swiglu_limit: float | None = None,
+      gated_activation: Callable[[jax.Array, jax.Array], jax.Array] | None = None,
       router_probs: jax.Array | None = None,
       norm_topk_prob: bool = False,
       routed_scaling_factor: float = 1.0,
@@ -877,6 +880,7 @@ class MoEExecutor:
         executor=self,
         activation=activation,
         swiglu_limit=swiglu_limit,
+        gated_activation=gated_activation,
         router_probs=router_probs,
         norm_topk_prob=norm_topk_prob,
         routed_scaling_factor=routed_scaling_factor,
@@ -1299,6 +1303,15 @@ def load_balance_loss(
 # ==============================================================================
 
 
+def _validate_gated_activation(
+    gated_activation: Callable[[jax.Array, jax.Array], jax.Array] | None,
+    swiglu_limit: float | None,
+) -> None:
+  """Rejects setting both `gated_activation` and `swiglu_limit`."""
+  if gated_activation is not None and swiglu_limit is not None:
+    raise ValueError("gated_activation and swiglu_limit cannot both be set.")
+
+
 def _apply_gated_activation(
     gate: jax.Array,
     up: jax.Array,
@@ -1306,8 +1319,12 @@ def _apply_gated_activation(
     activation: Callable[[jax.Array], jax.Array],
     swiglu_limit: float | None,
     out_dtype: Any,
+    gated_activation: Callable[[jax.Array, jax.Array], jax.Array] | None = None,
 ) -> jax.Array:
-  """Computes `activation(gate) * up` with optional symmetric/upper SwiGLU clipping."""
+  """Computes `gated_activation(gate, up)` or `activation(gate) * up` with optional clipping."""
+  _validate_gated_activation(gated_activation, swiglu_limit)
+  if gated_activation is not None:
+    return gated_activation(gate, up).astype(out_dtype)
   if swiglu_limit is not None and swiglu_limit > 0:
     limit = jnp.asarray(swiglu_limit, dtype=gate.dtype)
     gate = jnp.minimum(gate, limit)
@@ -1654,6 +1671,7 @@ def _dense_separate(
     activation: Callable[[jax.Array], jax.Array],
     swiglu_limit: float | None,
     capacity_factor: float,
+    gated_activation: Callable[[jax.Array, jax.Array], jax.Array] | None = None,
 ) -> jax.Array:
   """Runs every expert on every token and combines selected expert outputs."""
   eff_weights, eff_indices = _dense_effective_routing(
@@ -1663,7 +1681,14 @@ def _dense_separate(
   prec = _matmul_precision(x.dtype)
   gate = checkpoint_name(jnp.einsum("bse,neh->bsnh", x, wi_0, precision=prec), "moe_gate_up")
   up = checkpoint_name(jnp.einsum("bse,neh->bsnh", x, wi_1, precision=prec), "moe_gate_up")
-  hidden = _apply_gated_activation(gate, up, activation=activation, swiglu_limit=swiglu_limit, out_dtype=x.dtype)
+  hidden = _apply_gated_activation(
+      gate,
+      up,
+      activation=activation,
+      swiglu_limit=swiglu_limit,
+      out_dtype=x.dtype,
+      gated_activation=gated_activation,
+  )
   weighted_hidden = (hidden.astype(_COMBINE_DTYPE) * table[..., None].astype(_COMBINE_DTYPE)).astype(wo.dtype)
   return jnp.einsum("bsnh,nhe->bse", weighted_hidden, wo, precision=prec, preferred_element_type=_COMBINE_DTYPE)
 
@@ -1679,6 +1704,7 @@ def _dense_fused(
     activation: Callable[[jax.Array], jax.Array],
     swiglu_limit: float | None,
     capacity_factor: float,
+    gated_activation: Callable[[jax.Array, jax.Array], jax.Array] | None = None,
 ) -> jax.Array:
   """Dense reference execution for 3D `(E, D, 2*M)` or 4D `(E, D, 2, M)` `gate_up_proj`."""
   if gate_up_proj.ndim == 4:
@@ -1689,7 +1715,12 @@ def _dense_fused(
     prec = _matmul_precision(x.dtype)
     gu = checkpoint_name(jnp.einsum("bse,negh->bsngh", x, gate_up_proj, precision=prec), "moe_gate_up")
     hidden = _apply_gated_activation(
-        gu[..., 0, :], gu[..., 1, :], activation=activation, swiglu_limit=swiglu_limit, out_dtype=x.dtype
+        gu[..., 0, :],
+        gu[..., 1, :],
+        activation=activation,
+        swiglu_limit=swiglu_limit,
+        out_dtype=x.dtype,
+        gated_activation=gated_activation,
     )
     weighted_hidden = (hidden.astype(_COMBINE_DTYPE) * table[..., None].astype(_COMBINE_DTYPE)).astype(down_proj.dtype)
     return jnp.einsum("bsnh,nhe->bse", weighted_hidden, down_proj, precision=prec, preferred_element_type=_COMBINE_DTYPE)
@@ -1705,6 +1736,7 @@ def _dense_fused(
       activation=activation,
       swiglu_limit=swiglu_limit,
       capacity_factor=capacity_factor,
+      gated_activation=gated_activation,
   )
 
 
@@ -1748,6 +1780,7 @@ def _run_local_expert_mlp(
     swiglu_limit: float | None,
     out_dtype: Any = None,
     gated: bool = True,
+    gated_activation: Callable[[jax.Array, jax.Array], jax.Array] | None = None,
 ) -> jax.Array:
   """Runs gate/up (or non-gated up) + activation + down grouped matmuls on sorted rows."""
   if not gated:
@@ -1765,6 +1798,7 @@ def _run_local_expert_mlp(
         activation=activation,
         swiglu_limit=swiglu_limit,
         out_dtype=sorted_x.dtype,
+        gated_activation=gated_activation,
     )
     return matmul_fn(hidden, w_dn, group_sizes, preferred_element_type=out_dtype)
 
@@ -1777,6 +1811,7 @@ def _run_local_expert_mlp(
       activation=activation,
       swiglu_limit=swiglu_limit,
       out_dtype=sorted_x.dtype,
+      gated_activation=gated_activation,
   )
   return matmul_fn(hidden, wo, group_sizes, preferred_element_type=out_dtype)
 
@@ -1797,6 +1832,7 @@ def _grouped_unsharded(
     gated: bool = True,
     post_norm_weight: jax.Array | None = None,
     post_norm_eps: float = 1e-12,
+    gated_activation: Callable[[jax.Array, jax.Array], jax.Array] | None = None,
 ) -> jax.Array:
   """Portable `ragged_dot` grouped execution without `shard_map`."""
   if fused and projections[0].ndim == 4:
@@ -1859,6 +1895,7 @@ def _grouped_unsharded(
       swiglu_limit=swiglu_limit,
       out_dtype=_COMBINE_DTYPE,
       gated=gated,
+      gated_activation=gated_activation,
   )
   if post_norm_weight is not None:
     expert_out = _apply_local_post_expert_norm(
@@ -2064,6 +2101,7 @@ def _sharded_grouped(
     routed_scaling_factor: float = 1.0,
     scores_are_logits: bool = False,
     eps: float = 0.0,
+    gated_activation: Callable[[jax.Array, jax.Array], jax.Array] | None = None,
 ) -> jax.Array:
   """Distributed `shard_map` execution supporting `EP >= 1`, `TP >= 1`, and `FSDP >= 1`."""
   mesh = kernels.mesh_in_scope()
@@ -2177,6 +2215,7 @@ def _sharded_grouped(
         swiglu_limit=swiglu_limit,
         out_dtype=_COMBINE_DTYPE if has_norm else out_dtype,
         gated=gated,
+        gated_activation=gated_activation,
     )
     if not has_norm:
       return expert_out
@@ -2562,6 +2601,7 @@ def routed_experts(
     executor: MoEExecutor = DENSE,
     activation: Callable[[jax.Array], jax.Array] = jax.nn.silu,
     swiglu_limit: float | None = None,
+    gated_activation: Callable[[jax.Array, jax.Array], jax.Array] | None = None,
     router_probs: jax.Array | None = None,
     norm_topk_prob: bool = False,
     routed_scaling_factor: float = 1.0,
@@ -2569,6 +2609,7 @@ def routed_experts(
     eps: float = 0.0,
 ) -> jax.Array:
   """Executes selected experts with separate `(wi_0, wi_1, wo)` projections."""
+  _validate_gated_activation(gated_activation, swiglu_limit)
   if wi_0.ndim != 3 or wi_1.ndim != 3 or wo.ndim != 3:
     raise ValueError(f"Expected 3D wi_0, wi_1, wo; got {wi_0.shape}, {wi_1.shape}, {wo.shape}.")
   num_experts = wi_0.shape[0]
@@ -2617,6 +2658,7 @@ def routed_experts(
           activation=activation,
           swiglu_limit=swiglu_limit,
           capacity_factor=executor.capacity_factor,
+          gated_activation=gated_activation,
       )
     case "ragged_dot":
       eff_weights, eff_indices = _unsharded_inputs()
@@ -2630,6 +2672,7 @@ def routed_experts(
           activation=activation,
           swiglu_limit=swiglu_limit,
           executor=executor,
+          gated_activation=gated_activation,
       )
     case "gmm_v2" | "tokamax":
       out = _sharded_grouped(
@@ -2647,6 +2690,7 @@ def routed_experts(
           routed_scaling_factor=routed_scaling_factor,
           scores_are_logits=scores_are_logits,
           eps=eps,
+          gated_activation=gated_activation,
       )
     case other:
       raise ValueError(f"Unknown MoE executor kind {other!r}; expected 'dense', 'ragged_dot', 'gmm_v2', or 'tokamax'.")
@@ -2668,9 +2712,11 @@ def grouped_unsharded_fused(
     executor: MoEExecutor = RAGGED_DOT,
     activation: Callable[[jax.Array], jax.Array] = jax.nn.silu,
     swiglu_limit: float | None = None,
+    gated_activation: Callable[[jax.Array, jax.Array], jax.Array] | None = None,
     is_tpu: bool = False,
 ) -> jax.Array:
   """Executes fused routed experts on a single device when no `Mesh` is in scope."""
+  _validate_gated_activation(gated_activation, swiglu_limit)
   if gate_up_proj.ndim not in (3, 4) or down_proj.ndim != 3:
     raise ValueError(
         f"Expected 3D or 4D gate_up_proj and 3D down_proj; got gate_up_proj={gate_up_proj.shape}, "
@@ -2700,6 +2746,7 @@ def grouped_unsharded_fused(
         activation=activation,
         swiglu_limit=swiglu_limit,
         capacity_factor=executor.capacity_factor,
+        gated_activation=gated_activation,
     )
     return jax.ad_checkpoint.checkpoint_name(out.astype(x.dtype), "moe_routed_output")
 
@@ -2734,6 +2781,7 @@ def grouped_unsharded_fused(
             executor=executor,
             backend=executor.kind,
             is_tpu=True,
+            gated_activation=gated_activation,
         ).astype(x_l.dtype),
         mesh=mesh_1d,
         in_specs=(P(), P(), P(), P(), P()),
@@ -2755,6 +2803,7 @@ def grouped_unsharded_fused(
       executor=executor,
       backend=backend,
       is_tpu=tpu_1d,
+      gated_activation=gated_activation,
   )
   return jax.ad_checkpoint.checkpoint_name(out.astype(x.dtype), "moe_routed_output")
 
@@ -2770,6 +2819,7 @@ def routed_experts_fused(
     executor: MoEExecutor = DENSE,
     activation: Callable[[jax.Array], jax.Array] = jax.nn.silu,
     swiglu_limit: float | None = None,
+    gated_activation: Callable[[jax.Array, jax.Array], jax.Array] | None = None,
     router_probs: jax.Array | None = None,
     norm_topk_prob: bool = False,
     routed_scaling_factor: float = 1.0,
@@ -2777,6 +2827,7 @@ def routed_experts_fused(
     eps: float = 0.0,
 ) -> jax.Array:
   """Executes selected experts with fused 3D `(E, D, 2*M)` or 4D `(E, D, 2, M)` `gate_up_proj`."""
+  _validate_gated_activation(gated_activation, swiglu_limit)
   if gate_up_proj.ndim not in (3, 4) or down_proj.ndim != 3:
     raise ValueError(
         f"Expected 3D or 4D gate_up_proj and 3D down_proj; got gate_up_proj={gate_up_proj.shape}, "
@@ -2809,6 +2860,7 @@ def routed_experts_fused(
             activation=activation,
             swiglu_limit=swiglu_limit,
             capacity_factor=executor.capacity_factor,
+            gated_activation=gated_activation,
         )
       case "ragged_dot":
         out = _grouped_unsharded(
@@ -2821,6 +2873,7 @@ def routed_experts_fused(
             activation=activation,
             swiglu_limit=swiglu_limit,
             executor=executor,
+            gated_activation=gated_activation,
         )
       case "gmm_v2" | "tokamax":
         out = _sharded_grouped(
@@ -2833,6 +2886,7 @@ def routed_experts_fused(
             activation=activation,
             swiglu_limit=swiglu_limit,
             executor=executor,
+            gated_activation=gated_activation,
         )
       case other:
         raise ValueError(f"Unknown MoE executor kind {other!r}; expected 'dense', 'ragged_dot', 'gmm_v2', or 'tokamax'.")
@@ -2877,6 +2931,7 @@ def routed_experts_fused(
           activation=activation,
           swiglu_limit=swiglu_limit,
           capacity_factor=executor.capacity_factor,
+          gated_activation=gated_activation,
       )
     case "ragged_dot":
       eff_weights, eff_indices = _apply_forced_routed_inputs(
@@ -2897,6 +2952,7 @@ def routed_experts_fused(
           activation=activation,
           swiglu_limit=swiglu_limit,
           executor=executor,
+          gated_activation=gated_activation,
       )
     case "gmm_v2" | "tokamax":
       out = _sharded_grouped(
@@ -2914,6 +2970,7 @@ def routed_experts_fused(
           routed_scaling_factor=routed_scaling_factor,
           scores_are_logits=scores_are_logits,
           eps=eps,
+          gated_activation=gated_activation,
       )
     case other:
       raise ValueError(f"Unknown MoE executor kind {other!r}; expected 'dense', 'ragged_dot', 'gmm_v2', or 'tokamax'.")

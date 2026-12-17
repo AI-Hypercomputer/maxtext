@@ -4663,5 +4663,235 @@ class UngatedExpertNormTest(parameterized.TestCase):
     )
 
 
+def _situ_glu(g: jax.Array, u: jax.Array, g_cap: float = 4.0, u_cap: float = 25.0) -> jax.Array:
+  """Softcapped SwiGLU: `soft_cap(gate, 4.0) * sigmoid(gate) * soft_cap(up, 25.0)` in f32."""
+  g32, u32 = g.astype(jnp.float32), u.astype(jnp.float32)
+  return (jnp.tanh(g32 / g_cap) * g_cap) * jax.nn.sigmoid(g32) * (jnp.tanh(u32 / u_cap) * u_cap)
+
+
+class GatedActivationSiTUGLUTest(parameterized.TestCase):
+  """Tests binary `gated_activation` (SiTU-GLU) parity, HLO sharding, `drhs` f32, and errors."""
+
+  @staticmethod
+  def _inputs(*, batch: int, length: int, num_experts: int, dtype, seed: int = 0, saturate: bool = True):
+    """Builds routing inputs, full-expert probs, and weights with an empty expert and `-1` slot."""
+    x, _, indices, probs = _make_routing_inputs(
+        batch=batch, length=length, embed=16, num_experts=num_experts - 1, top_k=2, dtype=dtype, seed=seed
+    )
+    probs_full = jnp.pad(probs, ((0, 0), (0, 0), (0, 1))).astype(dtype)
+    weights, indices = m3_moe.apply_forced_routed_experts(probs_full, indices.at[0, 0, 1].set(-1), norm_topk_prob=True)
+    wi_0, wi_1, wo = _make_expert_weights(num_experts=num_experts, embed=16, mlp=16, dtype=jnp.float32, seed=seed + 10)
+    if saturate:
+      wi_0, wi_1 = wi_0 * 4.5, wi_1 * 20.0
+    return x, weights, indices, probs_full, wi_0.astype(dtype), wi_1.astype(dtype), wo.astype(dtype)
+
+  @staticmethod
+  def _assert_close(got_tree, ref_tree, tol: float) -> None:
+    """Asserts all leaves of `got_tree` match `ref_tree` in float32 within `tol`."""
+    for got, ref in zip(jax.tree_util.tree_leaves(got_tree), jax.tree_util.tree_leaves(ref_tree)):
+      np.testing.assert_allclose(np.asarray(got, dtype=np.float32), np.asarray(ref, dtype=np.float32), rtol=tol, atol=tol)
+
+  @parameterized.named_parameters(("f32", jnp.float32, 1e-4), ("bf16", jnp.bfloat16, 2e-2))
+  def test_situ_glu_single_device_all_paths_forward_and_grad_parity(self, dtype, tol):
+    x, weights, indices, probs, wi_0, wi_1, wo = self._inputs(
+        batch=3, length=5, num_experts=5, dtype=dtype, saturate=(dtype == jnp.float32)
+    )
+    w_gu3, w_gu4 = jnp.concatenate([wi_0, wi_1], axis=-1), jnp.stack([wi_0, wi_1], axis=2)
+    cot = jax.random.normal(jax.random.key(97), x.shape, dtype=jnp.float32)
+    kw = {"gated_activation": _situ_glu}
+    fkw = {"forced_routed_experts": indices, "norm_topk_prob": True, **kw}
+    ex_rag, ex_tok = m3_moe.RAGGED_DOT, m3_moe.MoEExecutor("tokamax")
+
+    def _vg(fn, *args):
+      def _loss(*p):
+        y = fn(*p)
+        return jnp.sum(y.astype(jnp.float32) * cot), y
+
+      return jax.value_and_grad(_loss, tuple(range(len(args))), has_aux=True)(*args)
+
+    def _unmeshed(ex):
+      def _call(xi, gu, dn):
+        return m3_moe.grouped_unsharded_fused(xi, weights, indices, gu, dn, executor=ex, is_tpu=False, **kw)
+
+      return jax.jit(lambda a, b, c: _vg(_call, a, b, c))(x, w_gu4, wo)
+
+    unmeshed = [_unmeshed(ex_rag), _unmeshed(ex_tok)]
+    with jax.set_mesh(create_mesh(devices=jax.devices()[:1])):
+
+      @jax.jit
+      def _run(xi, w0, w1, dn, gu3, gu4):
+        (_, ref_out), ref_g = _vg(lambda a, b, c, d: m3_moe.DENSE(a, weights, indices, b, c, d, **kw), xi, w0, w1, dn)
+        outs = [
+            m3_moe.DENSE.fused(xi, weights, indices, gu3, dn, **kw),
+            m3_moe.DENSE.fused(xi, weights, indices, gu4, dn, **kw),
+        ]
+        g_sep, g_f3, g_f4 = [], [], []
+        for ex in (ex_rag, ex_tok):
+          outs.append(ex(xi, probs, None, w0, w1, dn, **fkw))
+          g_sep.append(_vg(lambda a, b, c, d, e=ex: e(a, weights, indices, b, c, d, **kw), xi, w0, w1, dn))
+          g_f3.append(_vg(lambda a, g, d, e=ex: e.fused(a, weights, indices, g, d, **kw), xi, gu3, dn))
+          g_f4.append(_vg(lambda a, g, d, e=ex: e.fused(a, weights, indices, g, d, **kw), xi, gu4, dn))
+          g_f4.append(_vg(lambda a, g, d, e=ex: e.fused(a, probs, None, g, d, **fkw), xi, gu4, dn))
+        return ref_out, ref_g, outs, g_sep, g_f3, g_f4
+
+      ref_out, ref_g, outs, g_sep, g_f3, g_f4 = _run(x, wi_0, wi_1, wo, w_gu3, w_gu4)
+
+    table = m3_moe.combine_weights(weights.astype(jnp.float32), indices, 5)
+    prec = jax.lax.Precision.HIGHEST
+    g_ref = jnp.einsum("bse,neh->bsnh", x.astype(jnp.float32), wi_0.astype(jnp.float32), precision=prec)
+    u_ref = jnp.einsum("bse,neh->bsnh", x.astype(jnp.float32), wi_1.astype(jnp.float32), precision=prec)
+    direct_ref = jnp.einsum(
+        "bsnh,nhe->bse", _situ_glu(g_ref, u_ref) * table[..., None], wo.astype(jnp.float32), precision=prec
+    )
+    for got in [ref_out, *outs]:
+      self._assert_close(got, direct_ref, tol)
+    ref_gu3, ref_gu4 = jnp.concatenate([ref_g[1], ref_g[2]], axis=-1), jnp.stack([ref_g[1], ref_g[2]], axis=2)
+    for (_, y), g in g_sep:
+      self._assert_close((y, g), (ref_out, ref_g), tol)
+    for (_, y), g in g_f3:
+      self._assert_close((y, g), (ref_out, (ref_g[0], ref_gu3, ref_g[3])), tol)
+    for (_, y), g in [*g_f4, *unmeshed]:
+      self._assert_close((y, g), (ref_out, (ref_g[0], ref_gu4, ref_g[3])), tol)
+    if dtype == jnp.bfloat16:
+      g_bf = jax.random.normal(jax.random.key(11), (4, 8), dtype=jnp.bfloat16) * 4.5
+      u_bf = jax.random.normal(jax.random.key(12), (4, 8), dtype=jnp.bfloat16) * 20.0
+      apply_gated = m3_moe._apply_gated_activation  # pylint: disable=protected-access
+      got_act = apply_gated(g_bf, u_bf, activation=jax.nn.silu, swiglu_limit=None, out_dtype=jnp.bfloat16, **kw)
+      self.assertEqual(got_act.dtype, jnp.bfloat16)
+      self._assert_close(got_act, _situ_glu(g_bf, u_bf).astype(jnp.bfloat16), 0.0)
+
+  def test_situ_glu_sharded_ep_tp_parity_hlo_and_drhs_f32(self):
+    if jax.device_count() < 4:
+      self.skipTest(f"Requires >= 4 devices; got {jax.device_count()}.")
+    x, weights, indices, probs, wi_0, wi_1, wo = self._inputs(batch=8, length=4, num_experts=8, dtype=jnp.float32, seed=2)
+    w_gu4 = jnp.stack([wi_0, wi_1], axis=2)
+    cot = jax.random.normal(jax.random.key(98), x.shape, dtype=jnp.float32)
+
+    def _ref_loss(xi, wi, idxi, gui, dni):
+      y = m3_moe.DENSE.fused(xi, wi, idxi, gui, dni, gated_activation=_situ_glu)
+      return jnp.sum(y * cot), y
+
+    ref_fn = jax.jit(jax.value_and_grad(_ref_loss, (0, 3, 4), has_aux=True))
+    sharding = DefaultSharding()
+    for ep, tp, dbf in ((1, 2, 0.0), (2, 2, 1.25)):
+      if ep == 2:
+        skew_idx = jnp.broadcast_to(jnp.array([[[0, 1]]], dtype=jnp.int32), indices.shape).at[0, 0, 1].set(-1)
+        w_cur, idx_cur = m3_moe.apply_forced_routed_experts(probs, skew_idx, norm_topk_prob=True)
+        stats = m3_moe.compute_ep_overflow_stats(idx_cur, num_experts=8, ep_size=ep, dropless_buffer_factor=dbf)
+        self.assertTrue(stats["overflow_triggered"])
+        self.assertEqual(stats["tokens_dropped"], 0)
+      else:
+        w_cur, idx_cur = weights, indices
+      (_, ref_y), ref_grads = ref_fn(x, w_cur, idx_cur, w_gu4, wo)
+      mesh = create_mesh(ici={"fsdp": 1, "expert": ep, "tensor": tp}, devices=jax.devices()[: ep * tp])
+      ex = m3_moe.MoEExecutor("tokamax", ("data", "fsdp", "expert"), "expert", "tensor", dropless_buffer_factor=dbf)
+      with jax.set_mesh(mesh):
+        tok_s = NamedSharding(mesh, sharding("tokens", ("batch", "length", "embed"), m3_moe.TensorType.ACTIVATION))
+        rk_s = NamedSharding(mesh, P(("data", "fsdp", "expert"), None, None))
+        gu4_s = NamedSharding(mesh, sharding("gate_up_4d", ("experts", "expert_embed", None, "expert_mlp")))
+        dn_s = NamedSharding(mesh, sharding("wo", ("experts", "expert_mlp", "expert_embed")))
+        x_d, w_d, idx_d, p_d = jax.device_put((x, w_cur, idx_cur, probs), (tok_s, rk_s, rk_s, rk_s))
+        gu4_d, dn_d, cot_d = jax.device_put((w_gu4, wo, cot), (gu4_s, dn_s, tok_s))
+
+        def _dist_loss(xi, gui, dni, e=ex, wd=w_d, idd=idx_d, cd=cot_d):
+          y = e.fused(xi, wd, idd, gui, dni, gated_activation=_situ_glu)
+          return jnp.sum(y * cd), y
+
+        compiled = jax.jit(jax.value_and_grad(_dist_loss, (0, 1, 2), has_aux=True)).lower(x_d, gu4_d, dn_d).compile()
+        (_, got_y), got_grads = compiled(x_d, gu4_d, dn_d)
+        if ep == 2:
+          got_forced = jax.jit(
+              lambda xi, gui, dni, e=ex, pd=p_d, idd=idx_d: e.fused(
+                  xi, pd, None, gui, dni, forced_routed_experts=idd, norm_topk_prob=True, gated_activation=_situ_glu
+              )
+          )(x_d, gu4_d, dn_d)
+          self._assert_close(got_forced, ref_y, 1e-4)
+        hlo_pos = (
+            jax.jit(
+                lambda v, m=mesh: jax.lax.with_sharding_constraint(v, NamedSharding(m, P("expert", None, None, None)))
+            )
+            .lower(gu4_d)
+            .compile()
+            .as_text()
+        )
+        self.assertRegex(hlo_pos, _ALL_GATHER_OP_RE)
+      self._assert_close((got_y, got_grads), (ref_y, ref_grads), 1e-4)
+      float_ag = [
+          ln
+          for ln in compiled.as_text().splitlines()
+          if _ALL_GATHER_OP_RE.search(ln) and re.search(r"f32\[[0-9,]+\]", ln)
+      ]
+      self.assertEmpty(float_ag, msg=f"Unexpected float all-gather on EP={ep}, TP={tp}: {float_ag}")
+
+    @functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4))
+    def _mock_tok(lhs, rhs, gs, out_dtype, precision):
+      del precision
+      return jax.lax.ragged_dot(lhs, rhs, gs, preferred_element_type=jnp.float32).astype(out_dtype)
+
+    def _mock_tok_bwd(out_dtype, precision, res, grad):
+      del precision
+      dlhs, drhs = jax.vjp(
+          lambda l, r: jax.lax.ragged_dot(l, r, res[2], preferred_element_type=jnp.float32).astype(out_dtype),
+          res[0],
+          res[1],
+      )[1](grad)
+      return dlhs, drhs.astype(out_dtype), None
+
+    _mock_tok.defvjp(lambda l, r, g, dt, p: (_mock_tok(l, r, g, dt, p), (l, r, g)), _mock_tok_bwd)
+    mesh_ep1 = create_mesh(ici={"fsdp": 1, "expert": 1, "tensor": 2}, devices=jax.devices()[:2])
+    ex_ep1 = m3_moe.MoEExecutor("tokamax", ("data", "fsdp", "expert"), "expert", "tensor")
+    x_bf, w_bf, idx_bf, _, w0_bf, w1_bf, dn_bf = self._inputs(
+        batch=8, length=4, num_experts=8, dtype=jnp.bfloat16, seed=3, saturate=False
+    )
+    gu4_bf = jnp.stack([w0_bf, w1_bf], axis=2)
+    tok_mod = m3_kernels if hasattr(m3_kernels, "_tokamax_ragged_dot") else m3_moe
+    tok_vjp = tok_mod._tokamax_ragged_dot  # pylint: disable=protected-access
+
+    def _fake_call(l, r, gs, dt, p, implementation="mosaic"):
+      del implementation
+      return _mock_tok(l, r, jnp.asarray(getattr(gs, "value", gs), dtype=jnp.int32), dt, p)
+
+    with (
+        mock.patch.object(m3_kernels, "is_tpu_mesh", return_value=True),
+        mock.patch.object(tok_mod, "_tokamax_ragged_dot_call", side_effect=_fake_call),
+        mock.patch.object(tok_mod, "_tokamax_ragged_dot", wraps=tok_vjp) as vjp_spy,
+        jax.set_mesh(mesh_ep1),
+    ):
+
+      def _bf_loss(xi, gui, dni):
+        return jnp.sum(ex_ep1.fused(xi, w_bf, idx_bf, gui, dni, gated_activation=_situ_glu).astype(jnp.float32))
+
+      gx, ggu, gdn = jax.jit(jax.grad(_bf_loss, (0, 1, 2)))(x_bf, gu4_bf, dn_bf)
+      self.assertEqual(vjp_spy.call_count, 0)
+    self.assertEqual((gx.dtype, ggu.dtype, gdn.dtype), (jnp.bfloat16, jnp.bfloat16, jnp.float32))
+
+  def test_situ_glu_validation_and_negative_controls(self):
+    x, weights, indices, _, wi_0, wi_1, wo = self._inputs(batch=2, length=4, num_experts=5, dtype=jnp.float32, seed=4)
+    w_gu4, o = jnp.stack([wi_0, wi_1], axis=2), jnp.ones((2, 4))
+    apply_gated = m3_moe._apply_gated_activation  # pylint: disable=protected-access
+    for fn in (
+        lambda: m3_moe.DENSE(x, weights, indices, wi_0, wi_1, wo, swiglu_limit=1.0, gated_activation=_situ_glu),
+        lambda: m3_moe.DENSE.fused(x, weights, indices, w_gu4, wo, swiglu_limit=1.0, gated_activation=_situ_glu),
+        lambda: m3_moe.grouped_unsharded_fused(
+            x, weights, indices, w_gu4, wo, swiglu_limit=1.0, gated_activation=_situ_glu
+        ),
+        lambda: apply_gated(
+            o, o, activation=jax.nn.silu, swiglu_limit=1.0, out_dtype=jnp.float32, gated_activation=_situ_glu
+        ),
+    ):
+      with self.assertRaisesRegex(ValueError, "cannot both be set"):
+        fn()
+    ex = m3_moe.MoEExecutor("tokamax")
+    bad_acts = (
+        lambda g, u: (jnp.tanh(g / 4.0) * 4.0) * jax.nn.sigmoid(jnp.tanh(g / 4.0) * 4.0) * (jnp.tanh(u / 25.0) * 25.0),
+        lambda g, u: (jnp.tanh(g / 4.0) * 4.0) * jax.nn.sigmoid(g) * u,
+    )
+    with jax.set_mesh(create_mesh(devices=jax.devices()[:1])):
+      ref_out = jax.jit(lambda: ex.fused(x, weights, indices, w_gu4, wo, gated_activation=_situ_glu))()
+      for bad_act in bad_acts:
+        bad_out = jax.jit(lambda act=bad_act: ex.fused(x, weights, indices, w_gu4, wo, gated_activation=act))()
+        self.assertGreater(float(jnp.max(jnp.abs(bad_out - ref_out))), 1e-2)
+
+
 if __name__ == "__main__":
   absltest.main()
