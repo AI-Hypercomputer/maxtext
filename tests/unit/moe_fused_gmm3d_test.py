@@ -49,6 +49,7 @@ from jax.sharding import Mesh
 from maxtext.common.common_types import DecoderBlockType
 from maxtext.configs import pyconfig
 from maxtext.configs import types as config_types
+from maxtext.kernels.ragged import ragged_sort_tc
 from maxtext.layers import moe
 from maxtext.layers import moe_fused_gmm3d
 from maxtext.layers.initializers import nd_dense_init
@@ -706,6 +707,83 @@ class FusedGmm3dRoutedMoeTest(parameterized.TestCase):
     self.assertIn("tpu_custom_call", aot_fsdp)
     self.assertIn("reduce_scatter", aot_fsdp)
 
+    # Also lower the EP (Ring-of-Experts) kernel path with RaggedGatherReduceMetadata and jax.checkpoint.
+    ep_mesh = jax.sharding.AbstractMesh((2, 2), ("fsdp", "expert"), abstract_device=tpu7x)
+    p_ep = dataclasses.replace(
+        p_fsdp, top_k=2, exact_topk_combine=False, save_reduce_meta=False, use_gmm_linear_combine=True
+    )
+
+    def sharded_ep(shape, dtype, s):
+      return jax.ShapeDtypeStruct(shape, dtype, sharding=jax.sharding.NamedSharding(ep_mesh, s))
+
+    for use_precomputed_meta in (True, False):
+
+      def ep_loss(x_, wi_, wo_, tw_, ti_, _use_precomputed=use_precomputed_meta):
+        def local_fn(x_l, wi_l, wo_l, tw_l, ti_l):
+          def ep_ag(z):
+            return jax.lax.all_gather(z, "expert", axis=0, tiled=True)
+
+          _, _, _, tc_r = ragged_sort_tc.ring_ragged_sort_tc(
+              x_l,
+              ep_ag(ti_l),
+              8,
+              2,
+              "expert",
+              2,
+              buffer_size=192,
+              gather_block_size=16,
+              reduce_block_size=16,
+              window_routing=True,
+              skip_gather=True,
+          )
+          w_rows = ragged_sort_tc.tc_buffer_row_weights(tc_r, jnp.ravel(ep_ag(tw_l)), 192)
+          y3d = moe_fused_gmm3d.fused_moe_experts_ep(
+              p_ep,
+              x_l.reshape(-1, 2048 // 128, 128),
+              wi_l,
+              wo_l,
+              w_rows[:, None],
+              tc_r.token_ids_sorted,
+              jnp.full((4,), 32, jnp.int32),
+              tc_r.count,
+              ep_axis_name="expert",
+              ep_ag_fn=ep_ag,
+              precomputed_reduce_meta=tc_r.reduce_meta if _use_precomputed else None,
+          )
+          out = jax.lax.psum_scatter(y3d, "expert", scatter_dimension=0, tiled=True)
+          return jax.lax.psum(jnp.sum(out.astype(jnp.float32)), ("fsdp", "expert"))
+
+        body = jax.checkpoint(local_fn, policy=jax.checkpoint_policies.nothing_saveable)
+        return jax.shard_map(
+            body,
+            mesh=ep_mesh,
+            in_specs=(
+                spec(("fsdp", "expert")),
+                spec(("expert", "fsdp")),
+                spec(("expert", "fsdp")),
+                spec(("fsdp", "expert")),
+                spec(("fsdp", "expert")),
+            ),
+            out_specs=spec(),
+            check_vma=False,
+        )(x_, wi_, wo_, tw_, ti_)
+
+      with jax.sharding.use_abstract_mesh(ep_mesh):
+        aot_ep = (
+            jax.jit(jax.value_and_grad(ep_loss, argnums=(0, 1, 2, 3)))
+            .trace(
+                sharded_ep((4 * 64, 2048), jnp.bfloat16, spec(("fsdp", "expert"))),
+                sharded_ep((2 * 4 * 2048, 1024), jnp.bfloat16, spec(("expert", "fsdp"))),
+                sharded_ep((2 * 4 * 512, 2048), jnp.bfloat16, spec(("expert", "fsdp"))),
+                sharded_ep((4 * 64, 2), jnp.float32, spec(("fsdp", "expert"))),
+                sharded_ep((4 * 64, 2), jnp.int32, spec(("fsdp", "expert"))),
+            )
+            .lower(lowering_platforms=("tpu",))
+            .as_text()
+        )
+      self.assertIn("tpu_custom_call", aot_ep)
+      self.assertIn("reduce_scatter", aot_ep)
+
   def test_overlap_dcoeffs_scatter_and_packed_routing_sort_parity(self):
     """`overlap_dcoeffs_scatter` + `moe_packed_routing_sort` (both read on CPU) match the default fwd + all grads."""
     # Lower actual `RoutedMoE` forward with `moe_packed_routing_sort=True` to verify packed u32 sort wiring!
@@ -1045,6 +1123,88 @@ class FusedGmm3dRoutedMoeTest(parameterized.TestCase):
           self.assertGreater(puts1, puts0)
         else:
           self.assertEqual(puts1, puts0)
+
+  def test_ring_of_experts_ep_fused_gmm3d_parity_and_validation(self):
+    """`moe_use_fused_gmm3d` under Ring-of-Experts (`EP=2, FSDP=2`) matches unfused ROE and rejects bad configs."""
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices.")
+    ep_overrides = {
+        "ici_expert_parallelism": 2,
+        "ici_fsdp_parallelism": 2,
+        "use_ring_of_experts": True,
+        "use_ragged_sort": True,
+        "moe_tc_ragged_sort": True,
+        "moe_tc_window_routing": True,
+        "ragged_buffer_factor": 1.75,
+        "moe_tc_ragged_gather_block_size": 16,
+        "moe_tc_ragged_reduce_block_size": 16,
+    }
+    ref_overrides = {
+        "ici_expert_parallelism": 2,
+        "ici_fsdp_parallelism": 2,
+        "use_ring_of_experts": True,
+        "use_ragged_sort": False,
+        "moe_flat_fsdp_weights": False,
+    }
+    for dtype, fused_quantized, tol_y, tol_grad, tag in (
+        ("float32", False, 1e-4, 1e-4, "roe ep f32"),
+        ("bfloat16", True, 0.15, 0.2, "roe ep fp8 vs f32"),
+    ):
+      with self.subTest(tag=tag):
+        cfg_ref = _make_config(False, "float32", False, **ref_overrides)
+        cfg_fused = _make_config(True, dtype, fused_quantized, **ep_overrides)
+        mesh = Mesh(maxtext_utils.create_device_mesh(cfg_ref), cfg_ref.mesh_axes)
+        ref = self._build(cfg_ref, mesh, False)
+        fused = self._build(cfg_fused, mesh, fused_quantized)
+        wi_0 = np.asarray(ref.wi_0.value, np.float32).reshape(_E, _D, _F)
+        wi_1 = np.asarray(ref.wi_1.value, np.float32).reshape(_E, _D, _F)
+        fused.wi.value = jnp.asarray(np.concatenate([wi_0, wi_1], axis=-1).reshape(_E * _D, 2 * _F), fused.wi.value.dtype)
+        fused.wo.value = jnp.asarray(np.asarray(ref.wo.value, np.float32).reshape(_E * _F, _D), fused.wo.value.dtype)
+        fused.gate.kernel.value = jnp.asarray(ref.gate.kernel.value)
+
+        batch = int(cfg_ref.per_device_batch_size) * jax.device_count()
+        key_x, key_c = jax.random.split(jax.random.PRNGKey(13))
+        x = jax.random.normal(key_x, (batch, cfg_ref.max_target_length, _D), jnp.float32)
+        cot = jax.random.normal(key_c, x.shape, jnp.float32)
+
+        y_ref, g_ref, gx_ref = self._run(cfg_ref, mesh, ref, x.astype(cfg_ref.dtype), cot)
+        y_fused, g_fused, gx_fused = self._run(cfg_fused, mesh, fused, x.astype(cfg_fused.dtype), cot)
+
+        dwi_ref = np.concatenate(
+            [
+                np.asarray(_find(g_ref, "wi_0"), np.float32).reshape(_E, _D, _F),
+                np.asarray(_find(g_ref, "wi_1"), np.float32).reshape(_E, _D, _F),
+            ],
+            axis=-1,
+        ).reshape(_E * _D, 2 * _F)
+        dwo_ref = np.asarray(_find(g_ref, "wo"), np.float32).reshape(_E * _F, _D)
+        for name, a, b, tol in (
+            ("y", y_fused, y_ref, tol_y),
+            ("dx", gx_fused, gx_ref, tol_grad),
+            ("dwi", np.asarray(_find(g_fused, "wi"), np.float32).reshape(_E * _D, 2 * _F), dwi_ref, tol_grad),
+            ("dwo", np.asarray(_find(g_fused, "wo"), np.float32).reshape(_E * _F, _D), dwo_ref, tol_grad),
+            (
+                "dgate",
+                np.asarray(_find(g_fused, "gate", "kernel"), np.float32),
+                np.asarray(_find(g_ref, "gate", "kernel"), np.float32),
+                tol_grad,
+            ),
+        ):
+          rel = _rel_err(a, b)
+          self.assertTrue(np.isfinite(a).all(), f"[{tag}] {name} has non-finite values")
+          self.assertLess(rel, tol, f"[{tag}] {name}: rel_l2={rel:.3e} >= tol={tol}")
+
+    # Invalid ROE fused_gmm3d configs must raise ValueError at config validation time.
+    for bad_overrides in (
+        {"moe_tc_window_routing": False},
+        {"moe_fused_gmm3d_gmm_combine": False},
+        {"moe_dropless_fallback": "layer"},
+        {"ragged_buffer_factor": 2.0},
+        {"eval_interval": 10},
+    ):
+      with self.subTest(bad_overrides=bad_overrides):
+        with self.assertRaises(ValueError):
+          _make_config(True, "float32", False, **{**ep_overrides, **bad_overrides})
 
 
 if __name__ == "__main__":

@@ -158,6 +158,7 @@ def _forward_qwen3(
       batch["positions"],
       decoder_segment_ids=batch["segment_ids"],
   )
+  assert isinstance(logits, jax.Array)
   return spec.ForwardOutput(primary=logits)
 
 

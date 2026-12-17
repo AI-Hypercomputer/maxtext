@@ -43,7 +43,7 @@ import jax
 # rather than redefined. Do not "fix" this by declaring local copies.
 #
 # `training_engine` is driven by Tunix's TrainerWorker, so a Tunix loss function
-# (e.g. `tunix.rl.algo_core.grpo_loss_fn`) returns a `tunix.sft.utils.LossOutput`.
+# (e.g. `tunix.rl.algo.algo_core.grpo_loss_fn`) returns a `tunix.sft.utils.LossOutput`.
 # MaxText previously declared its own field-identical `LossOutput`/`WeightedMetric`,
 # which made every `isinstance` check in `maxtext_engine.diff_wrapper` miss on a
 # Tunix loss and fail with "Unsupported return type from loss function". Sharing
@@ -62,16 +62,16 @@ import jax
 # avoid the concatenation: that is the duplicate-class problem described above, and it
 # drifts the moment Tunix changes a field.
 #
-# WeightedMetric must come from `tunix.sft.utils`, NOT from
-# `tunix.dist_rl.metrics.metrics` -- the latter declares a same-named class
-# whose `compute()` and `compute_scale()` raise NotImplementedError.
+# WeightedMetric must come from `tunix.sft.utils`, NOT from a same-named class
+# elsewhere in Tunix whose `compute()` and `compute_scale()` raise
+# NotImplementedError.
 #
 # `__all__` below declares them part of this module's public surface, which is what
 # keeps pylint from reporting them as unused imports. Do not use the redundant-alias
 # form (`X as X`) instead: MaxText's pylint config does not recognise that convention
 # and reports `C0414 useless-import-alias` for every one of them.
-from tunix.dist_rl.common.datatypes import RLTrainerPayload
-from tunix.dist_rl.common.datatypes import TrainerPayload
+from tunix.rl.common.datatypes import RLTrainerPayload
+from tunix.rl.common.datatypes import TrainerPayload
 from tunix.sft.utils import LossOutput
 from tunix.sft.utils import WeightedMetric
 
@@ -264,13 +264,15 @@ class AbstractTrainingEngine(abc.ABC):
 
   @abc.abstractmethod
   def get_metrics(self, clear_cache: bool = True) -> MetricsBuffer:
-    """Returns cached metrics and optionally clears the metrics cache.
+    """Returns cached metrics on host and optionally clears the metrics cache.
 
     Args:
       clear_cache: Whether to reset cached metrics after retrieval.
 
     Returns:
-      The accumulated on-device MetricsBuffer.
+      The accumulated MetricsBuffer materialized on the host (NumPy arrays and
+      a plain `str` mode) so RPC/wire callers do not need framework-specific
+      device-to-host transfers.
     """
 
   @abc.abstractmethod

@@ -248,8 +248,9 @@ Each SparseCore executes its offloaded collectives in a single in-order FIFO que
 - The prefetch path is skipped (the regular scan is used) when KV caches are passed (inference),
   with forced expert routing, with `parameter_memory_host_offload=True`, or when quantization
   statistics updates are disabled.
-- Non-parameter layer state is read-only in this path: state mutated inside a layer call (for
-  example sown intermediates) is not propagated back.
+- In `fsdp_prefetch.py`, sown `nnx.Intermediate` state (such as `moe_lb_loss` and `moe_bias_updates`)
+  is propagated and differentiated back through the pipeline; other non-parameter layer state
+  remains read-only, and `fsdp_prefetch_inhomogeneous.py` does not yet propagate sown intermediates.
 
 ## Results
 

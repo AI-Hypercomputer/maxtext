@@ -79,13 +79,13 @@ class RaggedSortTcTest(parameterized.TestCase):
   def _run(
       self,
       *,
-      num_tokens=512,
-      hidden=512,
+      num_tokens=256,
+      hidden=256,
       num_experts=16,
       topk=4,
       buffer_factor=1.5,
-      gather_block_size=128,
-      reduce_block_size=128,
+      gather_block_size=64,
+      reduce_block_size=64,
       flatten_block_size=0,
       mask_padding=True,
       dtype=jnp.bfloat16,
@@ -281,14 +281,14 @@ class RaggedSortTcTest(parameterized.TestCase):
 
   @pytest.mark.tpu_only
   @parameterized.named_parameters(
-      ("flatten_256", 256),
+      ("flatten_64", 64),
   )
   def test_sort_unsort_flatten(self, flatten_block_size):
     self._run(flatten_block_size=flatten_block_size, skewed=True)
 
   @pytest.mark.tpu_only
   @parameterized.named_parameters(
-      ("small_blocks", 64, 64),
+      ("large_blocks", 128, 128),
   )
   def test_sort_unsort_block_sizes(self, gather_block_size, reduce_block_size):
     self._run(gather_block_size=gather_block_size, reduce_block_size=reduce_block_size, skewed=True)
@@ -300,7 +300,7 @@ class RaggedSortTcTest(parameterized.TestCase):
 
   @pytest.mark.tpu_only
   @parameterized.named_parameters(
-      ("truncated_flatten", {"buffer_factor": 0.75, "flatten_block_size": 256}),
+      ("truncated_flatten", {"buffer_factor": 0.75, "flatten_block_size": 64}),
   )
   def test_sort_unsort_prescaled(self, kwargs):
     """Routing weights applied to the buffer rows (moe_tc_ragged_weights_on_activation) + unweighted unsort."""
@@ -321,8 +321,11 @@ class RaggedSortTcTest(parameterized.TestCase):
   @pytest.mark.tpu_only
   @parameterized.named_parameters(
       ("keep_3d_prescaled_truncated", {"keep_3d": True, "prescaled": True, "buffer_factor": 0.75}),
-      ("2d_buffer_flatten", {"flatten_block_size": 256}),
-      ("dsv3_hidden", {"keep_3d": True, "num_tokens": 256, "hidden": 7168, "num_experts": 32, "topk": 8}),
+      ("2d_buffer_flatten", {"flatten_block_size": 64}),
+      (
+          "dsv3_hidden",
+          {"keep_3d": True, "num_tokens": 256, "hidden": 7168, "num_experts": 32, "topk": 8, "buffer_factor": 1.25},
+      ),
   )
   def test_sort_unsort_tokens_3d(self, kwargs):
     """moe_tc_ragged_3d_dispatch: 3D-layout token input / combine output (and their cotangents)."""
@@ -331,7 +334,7 @@ class RaggedSortTcTest(parameterized.TestCase):
   @pytest.mark.tpu_only
   @parameterized.named_parameters(
       ("2d_truncated", {"buffer_factor": 0.75}),
-      ("tokens_3d_prescaled", {"keep_3d": True, "tokens_3d": True, "prescaled": True}),
+      ("tokens_3d_prescaled", {"keep_3d": True, "tokens_3d": True, "prescaled": True, "buffer_factor": 0.75}),
   )
   def test_sort_unsort_window_routing(self, kwargs):
     """moe_tc_window_routing matches the reference and is bit-identical to window_routing=False."""

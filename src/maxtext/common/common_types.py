@@ -20,8 +20,11 @@ from typing import Any, Sequence
 
 import numpy as np
 
+import jax
 import jax.numpy as jnp
+from flax import nnx
 from flax import struct
+from flax.nnx import variablelib
 
 Config = Any
 
@@ -40,6 +43,47 @@ FP8_QUANTIZATIONS_WITHOUT_GRADIENT_ACCUMULATION = ("fp8", "nanoo_fp8", "fp8_gpu"
 DEEPSEEK_V3_ROUTING_MODEL_PREFIXES = ("deepseek3", "deepseek4", "kimi-k2", "ming", "hy4", "kimi-k3")
 
 
+def _stop_gradient(leaf):
+  """Stops the gradient of an array leaf; abstract leaves pass through."""
+  if isinstance(leaf, jax.Array):
+    return jax.lax.stop_gradient(leaf)
+  return leaf
+
+
+class UntrainableParam(nnx.Param):  # pylint: disable=abstract-method
+  """A model weight saved and loaded like `nnx.Param`, with no gradient, optimizer update or weight decay."""
+
+  @classmethod
+  def from_param(cls, param: nnx.Param):
+    """An untrainable weight with the value and metadata of `param`."""
+    return cls(param.get_raw_value(), **param.get_metadata())
+
+  def get_value(self, **kwargs):
+    value = super().get_value(**kwargs)
+    return jax.tree.map(_stop_gradient, value)
+
+
+def freeze_module(module: nnx.Module):
+  """A copy of `module` whose `nnx.Param` weights are `UntrainableParam`."""
+  converted = {}
+
+  def convert(variable):
+    if variable.__class__ is not nnx.Param:
+      return variable
+
+    # A weight held in two places stays one weight.
+    return converted.setdefault(id(variable), UntrainableParam.from_param(variable))
+
+  return jax.tree.map(convert, module, is_leaf=lambda node: isinstance(node, nnx.Variable))
+
+
+def variable_collection_name(variable_type: type[nnx.Variable]) -> str:
+  """Returns the checkpoint collection of a Variable type; UntrainableParam is stored with the regular params."""
+  if issubclass(variable_type, UntrainableParam):
+    return "params"
+  return variablelib.variable_name_from_type(variable_type, allow_register=True)
+
+
 def is_fp8_dtype(dtype: Any) -> bool:
   """Checks whether a dtype is FP8."""
   return dtype in (
@@ -48,6 +92,29 @@ def is_fp8_dtype(dtype: Any) -> bool:
       jnp.float8_e4m3fn,
       jnp.float8_e5m2,
   )
+
+
+def is_fp4_dtype(dtype: Any) -> bool:
+  """Checks whether a dtype is 4-bit (FP4 or INT4)."""
+  return dtype in (
+      "float4_e2m1fn",
+      "int4",
+      jnp.float4_e2m1fn,
+      jnp.int4,
+  )
+
+
+def is_quantized_weight_dtype(dtype: Any) -> bool:
+  """Checks whether a dtype is a quantized weight dtype (FP8, FP4, or INT4)."""
+  return is_fp8_dtype(dtype) or is_fp4_dtype(dtype)
+
+
+def moe_dtype_is(config: Any, field: str, dtype: str) -> bool:
+  """Whether `config.<field>` (`moe_quant_dtype`, `moe_fake_quant_dtype` or `rollout_moe_dtype`) is `dtype`.
+
+  False when `config` is None or lacks the field.
+  """
+  return config is not None and getattr(config, field, "bf16") == dtype
 
 
 def is_module_unquantized(config: Config, module_name: str) -> bool:
@@ -156,6 +223,7 @@ class MultimodalInput:
 
   image_embeddings: Array | None = None
   image_masks: Array | None = None
+  image_grids: Array | None = None
   video_embeddings: Array | None = None
   video_masks: Array | None = None
   audio_embeddings: Array | None = None
@@ -190,12 +258,15 @@ class DecoderBlockType(enum.Enum):
   LLAMA4 = "llama4"
   OLMO3 = "olmo3"
   DEEPSEEK4 = "deepseek4"
+  DEEPSEEK41 = "deepseek41"
   ENVY = "envy"
   WEAVER = "weaver"
   MING = "ming"
   HY4 = "hy4"
   KIMI_LINEAR = "kimi_linear"
   GLM5 = "glm5"
+  MUSE_SPARK = "muse_spark"
+  MUIR = "muir"
 
 
 class VisionEncoderBlockType(enum.Enum):
@@ -208,6 +279,7 @@ class VisionEncoderBlockType(enum.Enum):
   GEMMA4 = "gemma4"
   QWEN3_5 = "qwen3_5"
   QWEN3_VL = "qwen3_vl"
+  DEEPSEEK41 = "deepseek41"
 
 
 class AudioDecoderBlockType(enum.Enum):
@@ -254,6 +326,7 @@ class CustomRule(enum.Enum):
   DEFAULT = ""
   PURE_FSDP = "pure-fsdp"
   CP_AS_EP = "cp-as-ep"  # Support CP and EP together
+  CP_AS_EP_DUALCORE = "cp-as-ep-dualcore"  # cp-as-ep with fsdp innermost for TPU7x dual-core mapping
   CP_AS_EP_DENSE_NO_CP = "cp-as-ep-dense-no-cp"  # cp-as-ep with the dense weights on fsdp x expert, not context
   CP_AS_EP_DENSE_FSDP = "cp-as-ep-dense-fsdp"  # cp-as-ep with the dense weights on fsdp only
   EP_AS_CP = "ep-as-cp"  # Support EP only

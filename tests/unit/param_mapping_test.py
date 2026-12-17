@@ -961,6 +961,67 @@ class ParamMappingTest(unittest.TestCase):
         np.testing.assert_array_equal(out[f"b{b}_l{l}"], value_of(b, l))
 
   # Specific tests with assertions
+  def test_deepseek4_mhc_reshaped_hooks(self):
+    config = {"num_hidden_layers": 1, "n_routed_experts": 2}
+    maxtext_config = mock.Mock()
+    maxtext_config.mtp_num_layers = 0
+    maxtext_config.mhc_split_axis_contraction = True
+    prefix = "params-decoder-layers_0-mhc_attention"
+    keys = tuple(f"{prefix}-{name}_alpha" for name in ("pre", "post", "res"))
+    hf_weight = np.arange(24 * 8, dtype=np.float32).reshape(24, 8)
+
+    from_hf = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config)
+    split_weights = (
+        from_hf[keys[0]](hf_weight, (4, 2, 4)),
+        from_hf[keys[1]](hf_weight, (4, 2, 4)),
+        from_hf[keys[2]](hf_weight, (4, 2, 16)),
+    )
+    self.assertEqual([w.shape for w in split_weights], [(4, 2, 4), (4, 2, 4), (4, 2, 16)])
+
+    to_hf = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, saving_to_hf=True)
+    np.testing.assert_array_equal(to_hf[keys](split_weights, hf_weight.shape), hf_weight)
+
+  def test_deepseek4_mhc_flat_alpha_hooks_round_trip(self):
+    """Without the split flag the alphas stay flat (k * dim, n) and round-trip unchanged."""
+    config = {"num_hidden_layers": 1, "n_routed_experts": 2}
+    maxtext_config = mock.Mock()
+    maxtext_config.mtp_num_layers = 0
+    maxtext_config.mhc_split_axis_contraction = False
+    prefix = "params-decoder-layers_0-mhc_attention"
+    keys = tuple(f"{prefix}-{name}_alpha" for name in ("pre", "post", "res"))
+    hf_weight = np.arange(24 * 8, dtype=np.float32).reshape(24, 8)
+
+    from_hf = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config)
+    flat_weights = (
+        from_hf[keys[0]](hf_weight, (8, 4)),
+        from_hf[keys[1]](hf_weight, (8, 4)),
+        from_hf[keys[2]](hf_weight, (8, 16)),
+    )
+    self.assertEqual([w.shape for w in flat_weights], [(8, 4), (8, 4), (8, 16)])
+
+    to_hf = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, saving_to_hf=True)
+    np.testing.assert_array_equal(to_hf[keys](flat_weights, hf_weight.shape), hf_weight)
+
+  def test_deepseek4_mhc_beta_hooks_keep_layout_with_split(self):
+    """The split flag only re-lays out the alphas; beta (k, k, k*k) still splits and reshapes as before."""
+    config = {"num_hidden_layers": 1, "n_routed_experts": 2}
+    maxtext_config = mock.Mock()
+    maxtext_config.mtp_num_layers = 0
+    maxtext_config.mhc_split_axis_contraction = True
+    prefix = "params-decoder-layers_0-mhc_attention"
+    keys = tuple(f"{prefix}-{name}_beta" for name in ("pre", "post", "res"))
+    k = 4
+    hf_beta = np.arange(k + k + k * k, dtype=np.float32)
+
+    from_hf = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config)
+    target_shapes = ((k,), (k,), (k, k))
+    betas = tuple(from_hf[key](hf_beta, shape) for key, shape in zip(keys, target_shapes))
+    self.assertEqual([b.shape for b in betas], list(target_shapes))
+    np.testing.assert_array_equal(betas[2], hf_beta[2 * k :].reshape(k, k))
+
+    to_hf = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, saving_to_hf=True)
+    np.testing.assert_array_equal(to_hf[keys](betas, hf_beta.shape), hf_beta)
+
   def test_reshape_kernel_hook(self):
     config = {
         "text_config": {"num_hidden_layers": 2, "hidden_size": 256},
@@ -1150,6 +1211,7 @@ class ParamMappingTest(unittest.TestCase):
     maxtext_config.base_num_decoder_layers = 4
     maxtext_config.first_num_hash_layers = 2
     maxtext_config.mtp_num_layers = 0
+    maxtext_config.mhc_split_axis_contraction = False
     hooks_to_mt = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN(
         config, maxtext_config, scan_layers=False, saving_to_hf=False
     )
@@ -1177,6 +1239,7 @@ class ParamMappingTest(unittest.TestCase):
     maxtext_config.first_num_hash_layers = 3
     maxtext_config.compress_ratios = [0, 0, 4, 128, 4]
     maxtext_config.mtp_num_layers = 1
+    maxtext_config.mhc_split_axis_contraction = False
     return config, maxtext_config
 
   def test_deepseek_v4_mtp_mapping(self):
@@ -1624,6 +1687,101 @@ class ParamMappingTest(unittest.TestCase):
         hf_shape.QWEN3_8_HF_WEIGHTS_TO_SHAPE(text_cfg),
         hf_shape.QWEN3_8_HF_WEIGHTS_TO_SHAPE({"text_config": text_cfg}),
     )
+
+  def test_gemma4_12b_shapes_and_roundtrip(self):
+    full_cfg = hf_model_configs.HF_MODEL_CONFIGS["gemma4-12b"].to_dict()
+    self.assertEqual(full_cfg["model_type"], "gemma4_unified")
+    full_shapes = hf_shape.HF_SHAPE["gemma4-12b"](full_cfg)
+    self.assertEqual(full_shapes["model.language_model.embed_tokens.weight"], [262144, 3840])
+    self.assertEqual(full_shapes["model.embed_vision.embedding_projection.weight"], [3840, 3840])
+    self.assertEqual(full_shapes["model.embed_audio.embedding_projection.weight"], [3840, 640])
+    self.assertEqual(full_shapes["model.vision_embedder.patch_dense.weight"], [3840, 6912])
+    self.assertEqual(full_shapes["model.language_model.layers.0.self_attn.v_proj.weight"], [2048, 3840])
+    self.assertNotIn("model.language_model.layers.5.self_attn.v_proj.weight", full_shapes)
+    self.assertFalse(any("vision_tower" in k for k in full_shapes))
+
+    syn_cfg = {
+        "model_type": "gemma4_unified",
+        "text_config": {
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_hidden_layers": 6,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "num_global_key_value_heads": 1,
+            "head_dim": 4,
+            "global_head_dim": 8,
+            "vocab_size": 32,
+            "attention_k_eq_v": True,
+            "layer_types": ["sliding_attention"] * 5 + ["full_attention"],
+        },
+        "vision_config": {"mm_embed_dim": 16, "output_proj_dims": 16, "model_patch_size": 4, "mm_posemb_size": 8},
+        "audio_config": {"hidden_size": 8, "output_proj_dims": 8},
+    }
+    shape_map = hf_shape.HF_SHAPE["gemma4-12b"](syn_cfg)
+    mt_cfg = mock.Mock(
+        share_kv_projections=True,
+        use_multimodal=False,
+        v_norm_with_scale=False,
+        param_scan_axis=1,
+        weight_dtype="float32",
+        rope_type="",
+        model_name="gemma4-12b",
+    )
+    rng = np.random.default_rng(0)
+    hf_weights = {
+        k: rng.normal(size=v).astype(np.float32)
+        for k, v in shape_map.items()
+        if k.startswith("model.language_model.") and ".v_norm." not in k
+    }
+
+    def _mt_slice_shape(mt_key, target_shape, is_global):
+      if "self_attention-" in mt_key and "-kernel" in mt_key:
+        hd = 8 if is_global else 4
+        nh = 1 if ("key" in mt_key and is_global) else (4 if "query" in mt_key or "out" in mt_key else 2)
+        return (nh, hd, target_shape[0]) if "out" in mt_key else (target_shape[1], nh, hd)
+      if len(target_shape) == 2 and mt_key != "params-token_embedder-embedding":
+        return (target_shape[1], target_shape[0])
+      return target_shape
+
+    for scan_layers in (False, True):
+      with self.subTest(scan_layers=scan_layers):
+        mt_cfg.scan_layers = scan_layers
+        pmap = param_mapping.PARAM_MAPPING["gemma4-12b"](syn_cfg, mt_cfg, scan_layers=scan_layers)
+        self.assertFalse(any("vision_tower" in str(v) for v in pmap.values()))
+        self.assertNotIn("params-decoder-scanned_blocks-global_layer-self_attention-value-kernel", pmap)
+        self.assertNotIn("params-decoder-layers_5-self_attention-value-kernel", pmap)
+
+        in_hooks = param_mapping.HOOK_FNS["gemma4-12b"](syn_cfg, mt_cfg, scan_layers=scan_layers, saving_to_hf=False)
+        out_hooks = param_mapping.HOOK_FNS["gemma4-12b"](syn_cfg, mt_cfg, scan_layers=scan_layers, saving_to_hf=True)
+        restored = {}
+        for mt_key, hf_src in pmap.items():
+          hook = in_hooks.get(mt_key)
+          if isinstance(hf_src, list):
+            is_g = "global_layer" in mt_key
+            is_nested = isinstance(hf_src[0], list)
+            sample = hf_src[0][0] if is_nested else hf_src[0]
+            t_shape = list(_mt_slice_shape(mt_key, hf_weights[sample].shape, is_g))
+            if is_nested:
+              t_shape[mt_cfg.param_scan_axis : mt_cfg.param_scan_axis] = [len(hf_src), len(hf_src[0])]
+              arr = _build_multi_axis_stacked_tensor(
+                  hf_src, lambda n: hf_weights[n], hook, tuple(t_shape), mt_cfg, mt_key
+              )
+            else:
+              ax = mt_cfg.param_scan_axis if len(t_shape) >= mt_cfg.param_scan_axis else 0
+              t_shape.insert(ax, len(hf_src))
+              arr = _build_single_axis_stacked_tensor(
+                  hf_src, lambda n: hf_weights[n], hook, tuple(t_shape), mt_cfg, mt_key
+              )
+          else:
+            is_g = mt_key.startswith("params-decoder-layers_5-")
+            raw = hf_weights[hf_src]
+            t_shape = _mt_slice_shape(mt_key, raw.shape, is_g)
+            arr = hook(raw, t_shape) if hook else raw
+          restored.update(dict(process_maxtext_param(mt_key, arr, pmap, out_hooks, shape_map, mt_cfg)))
+        self.assertEqual(set(restored), set(hf_weights))
+        for k, orig in hf_weights.items():
+          np.testing.assert_allclose(restored[k], orig, rtol=1e-6, atol=1e-6)
 
 
 if __name__ == "__main__":

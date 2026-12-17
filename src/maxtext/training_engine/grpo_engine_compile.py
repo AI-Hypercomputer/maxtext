@@ -40,7 +40,7 @@ def get_rl_micro_batch(
   into payloads via `payload_builder.create_trainer_payloads`, and assembles one
   micro-batch
   using Tunix's `create_batch_assembler`:
-  - When `config.max_seq_token_per_tpu > 0`, uses `SequencePackedBatchAssembler`
+  - When `config.max_seq_tokens_per_device > 0`, uses `SequencePackedBatchAssembler`
     with one packed row per data-parallel shard (`fsdp * data * fsdp_transpose *
     expert`)
     and at most `config.max_segments_per_packed_row` sequences per row.
@@ -50,10 +50,10 @@ def get_rl_micro_batch(
   Populates `routed_experts` when `config.router_replay=True` and reference
   log-probabilities when `algo_cfg.requires_reference_kl=True`.
   """
-  from tunix.dist_rl.common import datatypes  # pylint: disable=g-import-not-at-top,import-outside-toplevel
-  from tunix.dist_rl.orchestrator import batch_assembly  # pylint: disable=g-import-not-at-top,import-outside-toplevel
-  from tunix.dist_rl.orchestrator import payload_builder  # pylint: disable=g-import-not-at-top,import-outside-toplevel
-  from tunix.rl import packing  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.common import datatypes  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.common import packing  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.infra.orchestrator import batch_assembly  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.infra.orchestrator import payload_builder  # pylint: disable=g-import-not-at-top,import-outside-toplevel
 
   prompt_length = config.max_prefill_predict_length
   completion_length = config.max_target_length - prompt_length
@@ -79,7 +79,7 @@ def get_rl_micro_batch(
           train_micro_batch_size=int(config.micro_batch_size_to_train_on),
           max_prompt_length=prompt_length,
           max_response_length=completion_length,
-          max_seq_token_per_tpu=config.max_seq_token_per_tpu or None,
+          max_seq_tokens_per_device=config.max_seq_tokens_per_device or None,
           max_segments_per_packed_row=config.max_segments_per_packed_row or None,
           num_data_shards=num_data_shards,
       ),
@@ -198,9 +198,9 @@ def build_grpo_engine(
   `TunixMaxTextAdapter`, and attaches the policy loss and model input mapping
   (including `compute_logps_chunk_size` when `config.logps_chunk_size > 0`).
   """
-  from tunix.rl import algo_core  # pylint: disable=g-import-not-at-top,import-outside-toplevel
-  from tunix.rl import algorithm_config  # pylint: disable=g-import-not-at-top,import-outside-toplevel
-  from tunix.rl import function_registry  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.algo import algo_core  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.algo import algorithm_config  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.algo import function_registry  # pylint: disable=g-import-not-at-top,import-outside-toplevel
 
   grpo_kwargs = dict(config.grpo_config)
   temperature = grpo_kwargs.pop("temperature", config.decode_sampling_temperature)

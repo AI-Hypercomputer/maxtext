@@ -171,6 +171,14 @@ class MultihostDataloadingTest(parameterized.TestCase):
     sec_batch = next(self.multihost_gen)
     self.assertFalse(np.array_equal(first_batch, sec_batch, equal_nan=True))
 
+  def test_checkpoint_shard(self):
+    self.assertIsNone(self.multihost_gen.checkpoint_shard)
+    it = multihost_dataloading.MultiHostDataLoadIterator(iter([]), self.mesh, checkpoint_shard=(1, 2))
+    self.assertEqual(it.checkpoint_shard, (1, 2))
+    for bad in ((2, 2), (-1, 2)):
+      with self.subTest(checkpoint_shard=bad), self.assertRaisesRegex(ValueError, "0 <= index < count"):
+        multihost_dataloading.MultiHostDataLoadIterator(iter([]), self.mesh, checkpoint_shard=bad)
+
   @parameterized.named_parameters(*_get_test_mesh_shapes_named())
   def test_remote_iterator_wrapper_save_state(self, mesh_shape):
     if jax.default_backend() == "gpu":
@@ -385,6 +393,24 @@ class MultihostDataloadingTest(parameterized.TestCase):
     )
     self.addCleanup(wrapper.close)
     self.assertEqual(received, [[large_count, 13]])
+
+  def test_int64_round_trip(self):
+    rows = np.array([[0, -1, (3 << 32) + 7]], dtype=np.int64)
+    packed = multihost_dataloading.pack_int64_rows(rows)
+    self.assertEqual(packed.dtype, np.int32)
+    self.assertEqual(packed.shape, (1, 3, 2))
+    np.testing.assert_array_equal(multihost_dataloading.unpack_int64_rows(packed), rows)
+
+  def test_combine_shard_count_rows_uses_host_label(self):
+    # 2 loading hosts counting 5 shards: host 0 has shards 0, 2, 4; host 1 has shards 1, 3.
+    rows = np.array([[5, 2, 12345, 0, 2, 10, 30, 50], [5, 2, 12345, 1, 2, 20, 40, -1]], dtype=np.int64)
+    counts, num_patterns = multihost_dataloading.combine_shard_count_rows(rows, host_label="loading hosts")
+    self.assertEqual(counts.tolist(), [10, 20, 30, 40, 50])
+    self.assertEqual(num_patterns, 2)
+
+    rows[1, 2] = 99999
+    with self.assertRaisesRegex(ValueError, "Loading hosts resolved inconsistent shard file lists"):
+      multihost_dataloading.combine_shard_count_rows(rows, host_label="loading hosts")
 
   def test_exchange_shard_counts_combines_multi_host_slices_and_detects_mismatch(self):
     wrapper = multihost_dataloading.RemoteIteratorWrapper.__new__(multihost_dataloading.RemoteIteratorWrapper)

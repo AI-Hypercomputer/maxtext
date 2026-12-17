@@ -22,7 +22,7 @@ import jax
 from jax.ad_checkpoint import checkpoint_name
 from jax.experimental import layout
 import jax.numpy as jnp
-from jax.sharding import Mesh, NamedSharding
+from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
 Layout = layout.Format
 if jax.__version_info__ >= (0, 6, 3):
@@ -36,6 +36,7 @@ from maxtext.common.common_types import (
     Array,
     AxisIdxes,
     AxisNames,
+    BATCH,
     BATCH_ATTN,
     CACHE_BATCH,
     CACHE_BATCH_PREFILL,
@@ -55,10 +56,13 @@ from maxtext.common.common_types import (
     KV_HEAD_DIM,
     KV_LORA_UP_PROJ,
     LENGTH,
+    MODEL_MODE_AUTOREGRESSIVE,
     MODEL_MODE_PREFILL,
     MODEL_MODE_TRAIN,
+    ShardMode,
     PREFILL_KV_BATCH,
     PREFILL_LENGTH,
+    Q_LENGTH,
     AttentionType,
     DEFAULT_MASK_VALUE,
 )
@@ -67,18 +71,297 @@ from maxtext.layers.attentions import Attention
 from maxtext.layers.initializers import nd_dense_init, NdInitializer
 from maxtext.layers.linears import DenseGeneral
 from maxtext.layers.normalizations import RMSNorm
+from maxtext.layers import quantizations
 from maxtext.layers.quantizations import AqtQuantization as Quant
 from maxtext.inference import kvcache
 from maxtext.inference.kvcache import KVQuant
-from maxtext.utils.sharding import create_sharding
+from maxtext.utils.sharding import (
+    create_sharding,
+    get_logical_axis_rules,
+    logical_to_mesh_axes,
+    maybe_shard_with_name,
+    mesh_axes_for_dim,
+)
 from maxtext.utils.globals import EPS
 from maxtext.utils import index_share_utils
 
 PLACEHOLDER_SEQ_LEN = 1
 
+# KV sequence axis is partitioned into 128-token (power-of-2) tiles matching TPU's 128-lane width.
+_INDEXER_KV_TILE_SIZE = 128
+_INDEXER_KV_TILE_SHIFT = _INDEXER_KV_TILE_SIZE.bit_length() - 1
+_INDEXER_KV_TILE_MASK = _INDEXER_KV_TILE_SIZE - 1
+# TPU VMEM target for bf16 tile/offset one-hot indicators per query chunk; falls back to
+# `scatter_topk_mask` when even a single query exceeds this budget (e.g. kv_len > 245,760 at K=2048).
+_INDEXER_MASK_VMEM_TARGET_BYTES = 8 * 1024 * 1024
+_INDEXER_MASK_Q_BLOCK_CANDIDATES = (64, 32, 16, 8, 4, 2, 1)
 
-class indexer_losses(nnx.Variable):  # pylint: disable=invalid-name,abstract-method
-  """Variable type for storing Indexer loss components -> bypasses nnx.Intermediate scan filters."""
+
+def _select_query_block_size(num_kv_tiles: int, k_len: int) -> Optional[int]:
+  """Picks the largest query chunk size whose bf16 indicators fit the TPU VMEM target, or None if over budget."""
+  bytes_per_query = jnp.dtype(jnp.bfloat16).itemsize * k_len * (num_kv_tiles + _INDEXER_KV_TILE_SIZE)
+  for candidate in _INDEXER_MASK_Q_BLOCK_CANDIDATES:
+    if candidate * bytes_per_query <= _INDEXER_MASK_VMEM_TARGET_BYTES:
+      return candidate
+  return None
+
+
+def _reconstruct_indexer_mask_radix_mxu(
+    topk_indices: Array,
+    kv_len: int,
+    *,
+    dtype: DType,
+    batch_shards: int = 1,
+    q_shards: int = 1,
+) -> Array:
+  """Reconstructs a dense `[batch, q_len, kv_len]` sparse attention mask via 2D KV-tile MXU matmul.
+
+  Partitions the KV axis into tiles of `_INDEXER_KV_TILE_SIZE` (128) tokens so each index `s` maps to
+  `(tile_idx, offset_idx) = (s // 128, s % 128)`. Contracting K-minor one-hot indicators
+  `[..., num_kv_tiles, K]` and `[..., 128, K]` on the MXU counts hits per `(tile, offset)` without
+  slow VPU scatter. Local queries `(local_batch, local_q_len)` are merged and chunked via `jax.lax.map`
+  targeting `_INDEXER_MASK_VMEM_TARGET_BYTES` (8 MiB) while keeping `(batch_shards, q_shards)` factored
+  inside the mapped body so reconstruction stays device-local with zero cross-device collectives and
+  avoids serializing over `local_batch` in multi-request decode (`local_q_len == 1, local_batch > 1`).
+  When a single query's indicators exceed `_INDEXER_MASK_VMEM_TARGET_BYTES` (e.g. `kv_len > 245,760`
+  at `K = 2048`), falls back to `scatter_topk_mask`.
+
+  Bit-exact with `scatter_topk_mask` on valid `[0, kv_len)` top-k indices (as produced by `top_k` /
+  `approx_max_k`). On out-of-range or negative indices, the radix-MXU path wraps `[-kv_len, -1]` once
+  by `+kv_len` and ignores remaining out-of-range entries, whereas the `scatter_topk_mask` fallback uses
+  `jax.lax.GatherScatterMode.CLIP` (clamping to `[0, kv_len - 1]`).
+
+  Args:
+    topk_indices: Integer selected KV indices of shape `[batch, q_len, k_len]`.
+    kv_len: Key/value sequence length.
+    dtype: Output mask dtype (`0.0` at selected positions, `DEFAULT_MASK_VALUE` elsewhere).
+    batch_shards: Number of mesh shards partitioning the `batch` axis (resolved from active
+      `logical_axis_rules`). Must be positive and divide `batch`.
+    q_shards: Number of mesh shards partitioning the `q_len` axis (resolved from active
+      `logical_axis_rules`). Must be positive and divide `q_len`.
+
+  Returns:
+    Mask array of shape `[batch, q_len, kv_len]` and `dtype`.
+  """
+  batch, q_len, k_len = topk_indices.shape
+  if batch_shards <= 0 or q_shards <= 0:
+    raise ValueError(f"batch_shards and q_shards must be positive, got {batch_shards=}, {q_shards=}.")
+  if batch % batch_shards != 0 or q_len % q_shards != 0:
+    raise ValueError(
+        f"Expected batch ({batch}) and q_len ({q_len}) to be divisible by "
+        f"batch_shards ({batch_shards}) and q_shards ({q_shards})."
+    )
+  selected_value = jnp.array(0.0, dtype=dtype)
+  masked_value = jnp.array(DEFAULT_MASK_VALUE, dtype=dtype)
+  if batch == 0 or q_len == 0 or kv_len == 0 or k_len == 0:
+    return jnp.full((batch, q_len, kv_len), masked_value, dtype=dtype)
+
+  num_kv_tiles = math.ceil(kv_len / _INDEXER_KV_TILE_SIZE)
+  block_q = _select_query_block_size(num_kv_tiles, k_len)
+  if block_q is None:
+    return scatter_topk_mask(topk_indices, kv_len=kv_len, dtype=dtype)
+
+  tile_ids = jnp.arange(num_kv_tiles, dtype=jnp.int32)
+  tile_offsets = jnp.arange(_INDEXER_KV_TILE_SIZE, dtype=jnp.int32)
+  padded_kv_len = num_kv_tiles * _INDEXER_KV_TILE_SIZE
+
+  def _chunk_to_mask(idx_chunk: Array) -> Array:
+    # Wrap [-kv_len, -1] once; INT32_MIN stays negative and is ignored rather than clipped to 0.
+    idx = idx_chunk if idx_chunk.dtype == jnp.int32 else idx_chunk.astype(jnp.int32)
+    idx = jnp.where(idx < 0, idx + kv_len, idx)
+
+    # Signed arithmetic right shift maps idx < 0 to tile_idx <= -1 and idx >= padded_kv_len to
+    # tile_idx >= num_kv_tiles, neither matching tile_ids in [0, num_kv_tiles). Entries in
+    # [kv_len, padded_kv_len) land only in the tail padding that is sliced off below.
+    tile_idx = idx >> _INDEXER_KV_TILE_SHIFT
+    offset_idx = idx & _INDEXER_KV_TILE_MASK
+
+    # K-minor layout ([..., num_kv_tiles, K] and [..., 128, K]) aligns K with TPU's 128-lane minor dim.
+    tile_one_hot = (tile_idx[..., None, :] == tile_ids[:, None]).astype(jnp.bfloat16)
+    offset_one_hot = (offset_idx[..., None, :] == tile_offsets[:, None]).astype(jnp.bfloat16)
+    # bf16 inputs -> fp32 accumulation runs natively on MXU and counts duplicate hits exactly.
+    hit_counts = jnp.einsum(
+        "...tk,...ok->...to",
+        tile_one_hot,
+        offset_one_hot,
+        precision=jax.lax.Precision.DEFAULT,
+        preferred_element_type=jnp.float32,
+    )
+    hit_counts = hit_counts.reshape(*idx_chunk.shape[:-1], padded_kv_len)
+    if padded_kv_len > kv_len:
+      hit_counts = hit_counts[..., :kv_len]
+    return jnp.where(hit_counts > 0.0, selected_value, masked_value)
+
+  local_batch = batch // batch_shards
+  local_q_len = q_len // q_shards
+  local_total_q = local_batch * local_q_len
+
+  if local_total_q <= block_q:
+    return _chunk_to_mask(topk_indices)
+
+  num_q_chunks = math.ceil(local_total_q / block_q)
+  padded_local_q = num_q_chunks * block_q
+  q_pad = padded_local_q - local_total_q
+
+  if q_shards == 1:
+    # Keep rank-4 scan layout when query axis is unsharded (avoids unit q_shards dim and swapaxes)
+    # while still merging (local_batch, local_q_len) so multi-request decode batches up to `block_q`.
+    idx = topk_indices.reshape(batch_shards, local_total_q, k_len)
+    if q_pad:
+      idx = jnp.pad(idx, ((0, 0), (0, q_pad), (0, 0)))
+    idx_chunks = idx.reshape(batch_shards, num_q_chunks, block_q, k_len).swapaxes(0, 1)
+    mask_chunks = jax.lax.map(_chunk_to_mask, idx_chunks)
+    mask = mask_chunks.swapaxes(0, 1).reshape(batch_shards, padded_local_q, kv_len)
+    if q_pad:
+      mask = mask[:, :local_total_q, :]
+    return mask.reshape(batch, q_len, kv_len)
+
+  # Factor out sharded (batch_shards, q_shards) dims and merge only local (local_batch, local_q_len)
+  # before chunking so reconstruction stays device-local (zero cross-device collectives) while
+  # avoiding serialization across `local_batch` when `local_q_len < block_q`.
+  idx = topk_indices.reshape(batch_shards, local_batch, q_shards, local_q_len, k_len)
+  idx = jnp.swapaxes(idx, 1, 2).reshape(batch_shards, q_shards, local_total_q, k_len)
+  if q_pad:
+    idx = jnp.pad(idx, ((0, 0), (0, 0), (0, q_pad), (0, 0)))
+  idx = idx.reshape(batch_shards, q_shards, num_q_chunks, block_q, k_len)
+  # Move `num_q_chunks` to the leading map axis; `(batch_shards, q_shards)` stay inside.
+  idx = jnp.moveaxis(idx, 2, 0)
+  mask_chunks = jax.lax.map(_chunk_to_mask, idx)
+  mask = jnp.moveaxis(mask_chunks, 0, 2).reshape(batch_shards, q_shards, padded_local_q, kv_len)
+  if q_pad:
+    mask = mask[:, :, :local_total_q, :]
+  mask = mask.reshape(batch_shards, q_shards, local_batch, local_q_len, kv_len)
+  return jnp.swapaxes(mask, 1, 2).reshape(batch, q_len, kv_len)
+
+
+class HeadChunkPlan(NamedTuple):
+  """Trace-time sharding and local chunk dimensions for grouped-carry head chunking."""
+
+  active_mesh: Optional[Mesh]
+  head_axes: Any
+  batch_len_axes: tuple[Any, Any]
+  shard_mode: Any
+  num_head_shards: int
+  num_chunks: int
+  local_chunk_size: int
+
+
+def resolve_head_chunk_plan(
+    tensor: Array,
+    config: Any,
+    mesh: Optional[Mesh],
+    logical_head_axis: str,
+    head_chunk_size: int,
+) -> HeadChunkPlan:
+  """Resolves head-shard count and local chunking dims for grouped-carry head chunking.
+
+  Args:
+    tensor: `[batch, q_len, heads, ...]` tensor whose axis 2 is chunked.
+    config: Model/training config holding `logical_axis_rules` and `shard_mode`.
+    mesh: Optional explicit `Mesh`; falls back to the ambient abstract mesh.
+    logical_head_axis: Logical axis name for `tensor.shape[2]` (e.g. `HEAD` or `KV_HEAD`).
+    head_chunk_size: Configured global head chunk size (`> 0`).
+
+  Returns:
+    A `HeadChunkPlan` describing active mesh, axes, `shard_mode`, `num_head_shards`,
+    `num_chunks`, and `local_chunk_size`.
+  """
+  num_heads = tensor.shape[2]
+  active_mesh = mesh if mesh is not None else jax.sharding.get_abstract_mesh()
+  if active_mesh is not None and getattr(active_mesh, "empty", False):
+    active_mesh = None
+
+  shard_mode = getattr(config, "shard_mode", ShardMode.AUTO)
+  head_axes = None
+  batch_len_axes: tuple[Any, Any] = (
+      (None, None) if shard_mode == ShardMode.EXPLICIT else (PartitionSpec.UNCONSTRAINED, PartitionSpec.UNCONSTRAINED)
+  )
+
+  if active_mesh is not None:
+    if shard_mode == ShardMode.EXPLICIT:
+      spec = getattr(getattr(jax.typeof(tensor), "sharding", None), "spec", None)
+      if spec is not None and len(spec) > 2:
+        head_axes = spec[2]
+        batch_len_axes = (spec[0], spec[1])
+    else:
+      rules = getattr(config, "logical_axis_rules", None)
+      resolved = logical_to_mesh_axes((logical_head_axis,), active_mesh, rules=rules)
+      head_axes = resolved[0] if resolved is not None else None
+
+  num_head_shards = 1
+  if head_axes is not None and active_mesh is not None:
+    axes = (head_axes,) if isinstance(head_axes, str) else tuple(head_axes)
+    num_head_shards = math.prod(active_mesh.shape.get(a, 1) for a in axes)
+    if num_head_shards <= 1 or num_heads % num_head_shards != 0:
+      head_axes = None
+      num_head_shards = 1
+
+  local_heads = num_heads // num_head_shards
+  target_chunk = max(1, head_chunk_size // num_head_shards)
+  local_chunk_size = math.gcd(local_heads, target_chunk)
+  num_chunks = local_heads // local_chunk_size
+  return HeadChunkPlan(
+      active_mesh=active_mesh,
+      head_axes=head_axes,
+      batch_len_axes=batch_len_axes,
+      shard_mode=shard_mode,
+      num_head_shards=num_head_shards,
+      num_chunks=num_chunks,
+      local_chunk_size=local_chunk_size,
+  )
+
+
+def reshape_head_chunks(tensor: Array, plan: HeadChunkPlan) -> Array:
+  """Reshapes `[b, t, h, ...]` into `[num_chunks, num_head_shards, local_chunk_size, b, t, ...]`.
+
+  Placing `num_chunks` outside `num_head_shards` keeps the scanned axis unsharded while preserving
+  head-shard locality on `num_head_shards` in both `AUTO` and `EXPLICIT` sharding modes.
+  """
+  perm = (2, 0, 1) + tuple(range(3, tensor.ndim))
+  transposed = jnp.transpose(tensor, perm)
+  grouped_shape = (plan.num_head_shards, plan.num_chunks, plan.local_chunk_size) + transposed.shape[1:]
+  tail_axes = (None,) * (tensor.ndim - 3)
+  if plan.shard_mode == ShardMode.EXPLICIT and plan.active_mesh is not None:
+    spec = getattr(getattr(jax.typeof(tensor), "sharding", None), "spec", None)
+    in_head_ax = spec[2] if spec is not None and len(spec) > 2 else None
+    in_bl_axes = (spec[0], spec[1]) if spec is not None and len(spec) >= 2 else (None, None)
+    if in_head_ax != plan.head_axes:
+      transposed = jax.sharding.reshard(
+          transposed, NamedSharding(plan.active_mesh, PartitionSpec(plan.head_axes, *in_bl_axes, *tail_axes))
+      )
+    out_spec = PartitionSpec(plan.head_axes, None, None, *in_bl_axes, *tail_axes)
+    grouped = jax.lax.reshape(transposed, grouped_shape, out_sharding=NamedSharding(plan.active_mesh, out_spec))
+    return jnp.swapaxes(grouped, 0, 1)
+
+  swapped = jnp.swapaxes(transposed.reshape(grouped_shape), 0, 1)
+  if plan.active_mesh is not None and plan.head_axes is not None:
+    out_spec = PartitionSpec(None, plan.head_axes, None, *plan.batch_len_axes, *tail_axes)
+    swapped = jax.lax.with_sharding_constraint(swapped, NamedSharding(plan.active_mesh, out_spec))
+  return swapped
+
+
+def init_grouped_head_carry(batch: int, q_len: int, kv_len: int, plan: HeadChunkPlan) -> Array:
+  """Allocates a float32 `[num_head_shards, batch, q_len, kv_len]` carry sharded on `plan.head_axes`."""
+  carry = jnp.zeros((plan.num_head_shards, batch, q_len, kv_len), dtype=jnp.float32)
+  if plan.active_mesh is not None and (plan.head_axes is not None or plan.shard_mode == ShardMode.EXPLICIT):
+    sharding = NamedSharding(plan.active_mesh, PartitionSpec(plan.head_axes, *plan.batch_len_axes, None))
+    if plan.shard_mode == ShardMode.EXPLICIT:
+      carry = jax.sharding.reshard(carry, sharding)
+    else:
+      carry = jax.lax.with_sharding_constraint(carry, sharding)
+  return carry
+
+
+def finalize_grouped_head_carry(carry: Array, plan: HeadChunkPlan) -> Array:
+  """Reduces `[num_head_shards, batch, q_len, kv_len]` partial sums once after the chunk scan."""
+  reduced = jnp.sum(carry, axis=0)
+  if plan.shard_mode == ShardMode.EXPLICIT and plan.active_mesh is not None and plan.head_axes is not None:
+    reduced = jax.sharding.reshard(reduced, NamedSharding(plan.active_mesh, PartitionSpec(*plan.batch_len_axes, None)))
+  return reduced
+
+
+class indexer_losses(nnx.Intermediate):  # pylint: disable=invalid-name
+  """Variable type for storing Indexer loss components."""
 
 
 class IndexerShareState(NamedTuple):
@@ -86,6 +369,52 @@ class IndexerShareState(NamedTuple):
 
   topk_indices: Array
   indexer_score: Optional[Array] = None
+
+
+def scatter_topk_mask(
+    topk_indices: Array,
+    kv_len: int,
+    dtype: DType,
+    out_sharding: Optional[NamedSharding] = None,
+) -> Array:
+  """Builds a `[batch, q_len, kv_len]` additive mask from `[batch, q_len, k]` indices.
+
+  Args:
+    topk_indices: Integer key indices of shape `[batch, q_len, k]`.
+    kv_len: Key/value sequence length for the output mask's last axis.
+    dtype: Floating dtype for the returned additive mask.
+    out_sharding: Optional explicit sharding for the scattered mask under
+      `ShardMode.EXPLICIT`.
+
+  Returns:
+    Additive mask of shape `[batch, q_len, kv_len]` with `0.0` at selected
+    indices and `DEFAULT_MASK_VALUE` elsewhere.
+  """
+  batch, q_len, _ = topk_indices.shape
+  zeros = jnp.zeros((batch, q_len, kv_len), dtype=jnp.bool_, out_sharding=out_sharding)
+  # Use explicit batching dims (0, 1) rather than stacked arange coordinates so
+  # XLA SPMD keeps batch and query axes sharded without an all-gather and JAX's
+  # scatter sharding rule propagates `zeros`/`topk_indices` sharding without
+  # needing `jax.lax.scatter(..., out_sharding=)` (absent in JAX <= 0.12).
+  dnums = jax.lax.ScatterDimensionNumbers(
+      update_window_dims=(),
+      inserted_window_dims=(2,),
+      scatter_dims_to_operand_dims=(2,),
+      operand_batching_dims=(0, 1),
+      scatter_indices_batching_dims=(0, 1),
+  )
+  selected = jax.lax.scatter(
+      zeros,
+      topk_indices[..., None],
+      jnp.ones_like(topk_indices, dtype=jnp.bool_),
+      dnums,
+      mode=jax.lax.GatherScatterMode.CLIP,
+  )
+  return jnp.where(
+      selected,
+      jnp.array(0.0, dtype=dtype),
+      jnp.array(DEFAULT_MASK_VALUE, dtype=dtype),
+  )
 
 
 class Indexer(nnx.Module):
@@ -112,8 +441,11 @@ class Indexer(nnx.Module):
       quant: Optional[Quant] = None,
       model_mode: str = MODEL_MODE_TRAIN,
       rngs: Optional[nnx.Rngs] = None,
+      *,
+      mesh: Optional[Mesh] = None,
   ):
     self.config = config
+    self.mesh = mesh
     self.rotary_embedding = rotary_embedding
     self.quant = quant
     self.kernel_init = kernel_init
@@ -234,47 +566,81 @@ class Indexer(nnx.Module):
     x = jnp.concatenate([x_pe, x_nope], axis=-1)
     return x
 
-  def generate_mask(self, indexer_score: Array, topk_values: Array) -> Array:
-    """Creates a mask for top-k indices
+  def generate_mask(
+      self,
+      indexer_score: Array,
+      topk_values: Array,
+      topk_indices: Optional[Array] = None,
+  ) -> Array:
+    """Creates a sparse additive mask for top-k selected tokens.
 
     Args:
-        indexer_score: [b, t, s] float - The computed relevance scores for all tokens.
-        topk_values: [b, t, k] float - The top-k selected score values from jax.lax.top_k.
+      indexer_score: `[b, t, s]` float relevance scores for all tokens.
+      topk_values: `[b, t, k]` float top-k score values from `jax.lax.top_k`.
+      topk_indices: `[b, t, k]` integer top-k indices. Required when
+        `indexer_mask_exact_topk=True` and `remat_policy='custom'` saves or
+        offloads `indexer_cutoff_threshold`.
 
     Returns:
-        mask: [b, t, s] - `0.0` for top-k selected elements, `DEFAULT_MASK_VALUE` elsewhere.
+      mask: `[b, t, s]` with `0.0` for selected tokens and `DEFAULT_MASK_VALUE`
+        elsewhere.
     """
-    indexer_cutoff_threshold = topk_values[..., -1]
-    indexer_cutoff_threshold = checkpoint_name(indexer_cutoff_threshold, "indexer_cutoff_threshold")
-    indexer_cutoff_threshold = indexer_cutoff_threshold[..., None]
+    save_indexer_residual = self.config.remat_policy == "custom" and self.config.indexer_cutoff_threshold in (
+        "device",
+        "offload",
+    )
+    if self.config.indexer_mask_exact_topk and save_indexer_residual:
+      if topk_indices is None:
+        raise ValueError(
+            "topk_indices must be provided when indexer_mask_exact_topk=True "
+            "and indexer_cutoff_threshold is saved or offloaded."
+        )
+      # Tag locally before scatter on the direct path; under use_index_share,
+      # `_apply_index_share` discards this mask and `_reconstruct_indexer_mask`
+      # tags its local scatter input without mutating the scan carry.
+      if not self.config.use_index_share:
+        topk_indices = checkpoint_name(topk_indices, "indexer_cutoff_threshold")
+      scatter_out_sharding = jax.typeof(topk_indices).sharding if self.config.shard_mode == ShardMode.EXPLICIT else None
+      return scatter_topk_mask(
+          topk_indices,
+          kv_len=indexer_score.shape[-1],
+          dtype=self.dtype,
+          out_sharding=scatter_out_sharding,
+      )
+
+    cutoff = topk_values[..., -1]
+    if not self.config.use_index_share:
+      cutoff = checkpoint_name(cutoff, "indexer_cutoff_threshold")
+    indexer_cutoff_threshold = cutoff[..., None]
 
     val_true = jnp.array(0.0, dtype=self.dtype)
     val_false = jnp.array(DEFAULT_MASK_VALUE, dtype=self.dtype)
 
     if self.config.indexer_mask_exact_topk:
-      # Prune ties by keeping only the first k unmasked tokens along sequence dimension
+      # Prune ties by keeping only the first k unmasked tokens along sequence dimension.
+      # Kept on the remat path because TensorCore scatter is much slower on TPU when
+      # `indexer_cutoff_threshold` is not saved or offloaded.
       k = topk_values.shape[-1]
       is_strictly_greater = indexer_score > indexer_cutoff_threshold
       is_equal = indexer_score == indexer_cutoff_threshold
 
-      # Use cumsum to rank both strictly greater and equal tokens (XLA fuses these scans)
+      # Use cumsum to rank both strictly greater and equal tokens (XLA fuses these scans).
       sg_rank = jnp.cumsum(is_strictly_greater.astype(jnp.int32), axis=-1)
       eq_rank = jnp.cumsum(is_equal.astype(jnp.int32), axis=-1)
 
-      # Cap strictly greater elements to exactly k
+      # Cap strictly greater elements to exactly k.
       sg_kept = is_strictly_greater & (sg_rank <= k)
 
-      # Calculate how many equals we still have room for
+      # Calculate how many equals we still have room for.
       num_sg_kept = jnp.minimum(sg_rank[..., -1:], k)
       num_eq_to_keep = k - num_sg_kept
 
       selected = sg_kept | (is_equal & (eq_rank <= num_eq_to_keep))
-
       return jnp.where(selected, val_true, val_false)
-    else:
-      # Raw threshold cutoff masking (optional: enables speedups, but may unmask > k tokens under indexer scores ties)
-      raw_mask = indexer_score >= indexer_cutoff_threshold
-      return jnp.where(raw_mask, val_true, val_false)
+
+    # Raw threshold cutoff masking (optional: may unmask > k tokens under ties).
+    raw_mask = indexer_score >= indexer_cutoff_threshold
+    return jnp.where(raw_mask, val_true, val_false)
 
   def __call__(
       self,
@@ -378,6 +744,9 @@ class Indexer(nnx.Module):
     # NOTE: If the total available sequence length <= topk, indexer always selects all tokens.
     if k.shape[1] <= self.indexer_topk:
       if not self.config.use_index_share:
+        # AR attention_mask has last dim 1 (single query token); AttentionOp applies KV-cache masks directly.
+        if model_mode == MODEL_MODE_AUTOREGRESSIVE:
+          return None, cached_s, None
         return attention_mask, cached_s, attention_mask
       if self.config.indexer_loss_scaling_factor <= 0.0 or model_mode != MODEL_MODE_TRAIN:
         batch, q_len = inputs_q.shape[0], inputs_q.shape[1]
@@ -403,37 +772,34 @@ class Indexer(nnx.Module):
     # When qk_head_chunk_size > 0, compute Index Scores by chunking the 'heads' dimension to reduce memory
     # The naive evaluation materializes [b, t, s, h].
     # We use jax.lax.scan to compute the score iteratively over head chunks.
-    b, t, h, d = q.shape
+    b, t, _, _ = q.shape
     # Control the HBM footprint of QK tensor: [batch, q_len, s_len, heads]
     # If set to 0 (defaults), it falls back to native materialization.
     head_chunk_size = getattr(self.config, "mla_qk_head_chunk_size", 0)
 
     def chunked_head_loop(chunk_size):
-
-      num_chunks = h // chunk_size
-      # q: [b, t, h, d] -> [h, b, t, d] -> [num_chunks, head_chunk_size, b, t, d]
-      q_h = q.transpose(2, 0, 1, 3).reshape(num_chunks, chunk_size, b, t, d)
-      # weights: [b, t, h] -> [h, b, t] -> [num_chunks, head_chunk_size, b, t]
-      w_h = weights.transpose(2, 0, 1).reshape(num_chunks, chunk_size, b, t)
+      plan = resolve_head_chunk_plan(q, self.config, self.mesh, HEAD, chunk_size)
+      q_h = reshape_head_chunks(q, plan)
+      w_h = reshape_head_chunks(weights, plan)
 
       def scan_body_indexer(carry, xs):
-        q_c = xs["q"]  # [h_chunk, b, t, d]
-        w_c = xs["w"]  # [h_chunk, b, t]
+        q_c = xs["q"]  # [num_head_shards, local_chunk, b, t, d]
+        w_c = xs["w"]  # [num_head_shards, local_chunk, b, t]
 
-        # Directly use the chunked shapes in einsum to avoid transposes inside the loop
-        logits_inner = jnp.einsum("hbtd, bsd -> btsh", q_c, k, precision=self.config.matmul_precision)
+        logits_inner = jnp.einsum("ghbtd, bsd -> gbtsh", q_c, k, precision=self.config.matmul_precision)
         logits_inner = jax.nn.relu(logits_inner)
 
         score_chunk = jnp.einsum(
-            "btsh, hbt -> bts",
+            "gbtsh, ghbt -> gbts",
             logits_inner,
             w_c,
             precision=self.config.matmul_precision,
         )
         return carry + score_chunk.astype(jnp.float32), None
 
-      init_score = jnp.zeros((b, t, k.shape[1]), dtype=jnp.float32)
+      init_score = init_grouped_head_carry(b, t, k.shape[1], plan)
       idx_score, _ = jax.lax.scan(jax.checkpoint(scan_body_indexer), init_score, {"q": q_h, "w": w_h})
+      idx_score = finalize_grouped_head_carry(idx_score, plan)
       return idx_score.astype(q.dtype)
 
     if head_chunk_size > 0:
@@ -467,7 +833,7 @@ class Indexer(nnx.Module):
       topk_values, topk_indices = jax.lax.top_k(indexer_score, k=effective_topk)  # [b, t, k]
 
     # Create Sparse Index Mask: 0 and large negatives
-    indexer_mask = self.generate_mask(indexer_score, topk_values)  # [b, t, s]
+    indexer_mask = self.generate_mask(indexer_score, topk_values, topk_indices)  # [b, t, s]
 
     # Re-apply attention mask after TopK: in case number of unmasked tokens < TopK
     if attention_mask is not None:
@@ -666,6 +1032,7 @@ class MLA(Attention):
           kernel_init=kernel_init,
           quant=quant,
           model_mode=model_mode,
+          mesh=self.mesh,
       )
       self.IndexerKVCache_0 = self.init_indexer_cache(inputs_kv_shape) if model_mode != MODEL_MODE_TRAIN else None
     else:
@@ -949,18 +1316,105 @@ class MLA(Attention):
     if self.use_absorbed_mqa:
       query = self.absorb_query(q_nope, q_pe) * self.softmax_scale
       query_logical_name = query_logical_name[:-1] + (None,)
-    elif getattr(self.config, "sa_q_prescaled_log2e", False):
-      # Fold LOG2E (for the splash kernel's base-2 softmax) into the softmax scale,
-      # multiplied in f32, so q is rounded to fp8 once.
-      query = jnp.concatenate([q_nope, q_pe], axis=-1).astype(jnp.float32) * (self.softmax_scale * math.log2(math.e))
     else:
       query = jnp.concatenate([q_nope, q_pe], axis=-1) * self.softmax_scale
 
-    if self.config.experimental_sa_quant_q_fp8:
-      query = query.astype(jnp.float8_e4m3fn)
-
     query = self._maybe_shard_with_logical(query, query_logical_name)
+    if self._hybrid_ulysses_active(model_mode):
+      # Single AllToAll (seq <-> heads) across context axis so each CP rank holds full seq for H/CP heads.
+      # Placed here (symmetric with `mla_kv_projection`) so MLA subclasses overriding `__call__` stay in sync.
+      query = self._reshard_hybrid_ulysses_query(query, query_logical_name)
     return query, low_rank_q
+
+  def _reshard_hybrid_ulysses_query(self, query: Array, query_logical_name: AxisNames) -> Array:
+    """Reshards `query` from sequence-sharded to head-sharded, optionally quantizing backward `dQ` to FP8."""
+    q_head_sh = self._hybrid_ulysses_head_sharding(BATCH_ATTN)
+    if self.config.mla_ulysses_quantize_out_a2a:
+      bwd_s = float(quantizations.get_static_scale(jnp.float8_e5m2, self.config.bwd_quantization_calibration_method))
+      q_seq_sh = create_sharding(self.mesh, query_logical_name)
+      sm = self.config.shard_mode
+      dbg = self.config.debug_sharding
+
+      @jax.custom_vjp
+      def _ulysses_q_fp8_bwd_a2a(x):
+        return maybe_shard_with_name(x, q_head_sh, sm, dbg)
+
+      def _ulysses_q_fp8_bwd_a2a_fwd(x):
+        return _ulysses_q_fp8_bwd_a2a(x), None
+
+      def _ulysses_q_fp8_bwd_a2a_bwd(_, g):
+        bfmax = float(jnp.finfo(jnp.float8_e5m2).max)
+        qg = jnp.clip(g.astype(jnp.float32) * (1.0 / bwd_s), -bfmax, bfmax).astype(jnp.float8_e5m2)
+        if sm != ShardMode.EXPLICIT:
+          qg = jax.lax.optimization_barrier(maybe_shard_with_name(qg, q_head_sh, sm, dbg))
+        qg = maybe_shard_with_name(qg, q_seq_sh, sm, dbg)
+        return ((qg.astype(jnp.float32) * bwd_s).astype(g.dtype),)
+
+      _ulysses_q_fp8_bwd_a2a.defvjp(_ulysses_q_fp8_bwd_a2a_fwd, _ulysses_q_fp8_bwd_a2a_bwd)
+      return _ulysses_q_fp8_bwd_a2a(query)
+    return maybe_shard_with_name(query, q_head_sh, self.config.shard_mode, self.config.debug_sharding)
+
+  def _reshard_hybrid_ulysses_out(self, out: Array, out_logical_name: AxisNames, model_mode) -> Array:
+    """Reshards attention output `O` from head-sharded to sequence-sharded, optionally quantizing `O`/`dO` to FP8."""
+    if self._hybrid_ulysses_active(model_mode) and self.config.mla_ulysses_quantize_out_a2a:
+      act_s = float(quantizations.get_static_scale(jnp.float8_e4m3fn, self.config.act_quantization_calibration_method))
+      bwd_s = float(quantizations.get_static_scale(jnp.float8_e5m2, self.config.bwd_quantization_calibration_method))
+      out_sh = create_sharding(self.mesh, out_logical_name)
+      in_sh = self._hybrid_ulysses_head_sharding(BATCH_ATTN)
+      sm = self.config.shard_mode
+      dbg = self.config.debug_sharding
+
+      @jax.custom_vjp
+      def _ulysses_out_fp8_a2a(x):
+        fmax = float(jnp.finfo(jnp.float8_e4m3fn).max)
+        q = jnp.clip(x.astype(jnp.float32) * (1.0 / act_s), -fmax, fmax).astype(jnp.float8_e4m3fn)
+        if sm != ShardMode.EXPLICIT:
+          q = jax.lax.optimization_barrier(maybe_shard_with_name(q, in_sh, sm, dbg))
+        q = maybe_shard_with_name(q, out_sh, sm, dbg)
+        return (q.astype(jnp.float32) * act_s).astype(x.dtype)
+
+      def _ulysses_out_fp8_a2a_fwd(x):
+        return _ulysses_out_fp8_a2a(x), None
+
+      def _ulysses_out_fp8_a2a_bwd(_, g):
+        bfmax = float(jnp.finfo(jnp.float8_e5m2).max)
+        qg = jnp.clip(g.astype(jnp.float32) * (1.0 / bwd_s), -bfmax, bfmax).astype(jnp.float8_e5m2)
+        if sm != ShardMode.EXPLICIT:
+          qg = jax.lax.optimization_barrier(maybe_shard_with_name(qg, out_sh, sm, dbg))
+        qg = maybe_shard_with_name(qg, in_sh, sm, dbg)
+        return ((qg.astype(jnp.float32) * bwd_s).astype(g.dtype),)
+
+      _ulysses_out_fp8_a2a.defvjp(_ulysses_out_fp8_a2a_fwd, _ulysses_out_fp8_a2a_bwd)
+      return _ulysses_out_fp8_a2a(out)
+    return self._maybe_shard_with_logical(out, out_logical_name)
+
+  def _hybrid_ulysses_active(self, model_mode) -> bool:
+    """Returns True when MLA-Aware Hybrid Ulysses CP is active for this call."""
+    if not getattr(self.config, "mla_hybrid_ulysses", False) or model_mode != MODEL_MODE_TRAIN or self.mesh is None:
+      return False
+    if get_logical_axis_rules():
+      return self.attention_op._context_parallel_size() > 1  # pylint: disable=protected-access
+    q_seq_axes = logical_to_mesh_axes((Q_LENGTH,), mesh=self.mesh, rules=self.config.logical_axis_rules)[0]
+    if q_seq_axes is None:
+      return False
+    axes = (q_seq_axes,) if isinstance(q_seq_axes, str) else q_seq_axes
+    cp_size = 1
+    for ax in axes:
+      if ax is not None and ax != self.config.ulysses_context_sharding:
+        cp_size *= int(self.mesh.shape.get(ax, 1))
+    return cp_size > 1
+
+  def _hybrid_ulysses_head_sharding(self, batch_logical: str, head_logical: str = HEAD) -> NamedSharding:
+    """Sharding `[B, S_full, (head_axes, context), D]` for MLA-Aware Hybrid Ulysses."""
+    batch_spec, head_spec = create_sharding(self.mesh, (batch_logical, head_logical)).spec
+    ctx_axis = self.config.context_sharding
+    if head_spec is None:
+      combined_head = ctx_axis
+    elif isinstance(head_spec, tuple):
+      combined_head = head_spec if ctx_axis in head_spec else (*head_spec, ctx_axis)
+    else:
+      combined_head = head_spec if head_spec == ctx_axis else (head_spec, ctx_axis)
+    return jax.sharding.NamedSharding(self.mesh, jax.sharding.PartitionSpec(batch_spec, None, combined_head, None))
 
   def mla_get_key_value(self, low_rank_main, key_rope, model_mode):
     """get (key,value) pair from mla"""
@@ -971,7 +1425,11 @@ class MLA(Attention):
       key_logical_name = self.key_axis_names
       value_logical_name = self.value_axis_names
 
-    wkva_out_sharding = create_sharding(self.mesh, key_logical_name)
+    use_hybrid_ulysses = self._hybrid_ulysses_active(model_mode)
+    if use_hybrid_ulysses:
+      wkva_out_sharding = self._hybrid_ulysses_head_sharding(KV_BATCH)
+    else:
+      wkva_out_sharding = create_sharding(self.mesh, key_logical_name)
     if self.config.use_sliced_mla_proj and self.wkv_b.quant is None:
       key_nope = self.wkv_b(
           low_rank_main,
@@ -991,16 +1449,21 @@ class MLA(Attention):
       # Split kv_out into key_nope and value parts.
       key_nope, value = jnp.split(kv_out, [self.qk_nope_head_dim], axis=-1)
     key_rope = jnp.broadcast_to(key_rope, (key_nope.shape[0], key_nope.shape[1], self.num_query_heads, key_rope.shape[3]))
-    key_nope = self._maybe_shard_with_logical(key_nope, key_logical_name)
-    key_rope = self._maybe_shard_with_logical(key_rope, key_logical_name)
+    if use_hybrid_ulysses:
+      key_nope = maybe_shard_with_name(key_nope, wkva_out_sharding, self.config.shard_mode, self.config.debug_sharding)
+      key_rope = maybe_shard_with_name(key_rope, wkva_out_sharding, self.config.shard_mode, self.config.debug_sharding)
+    else:
+      key_nope = self._maybe_shard_with_logical(key_nope, key_logical_name)
+      key_rope = self._maybe_shard_with_logical(key_rope, key_logical_name)
 
     key = jnp.concatenate([key_nope, key_rope], axis=-1)
 
-    if self.config.experimental_sa_quant_k_fp8:
-      key = key.astype(jnp.float8_e4m3fn)
-
-    key = self._maybe_shard_with_logical(key, key_logical_name)
-    value = self._maybe_shard_with_logical(value, value_logical_name)
+    if use_hybrid_ulysses:
+      key = maybe_shard_with_name(key, wkva_out_sharding, self.config.shard_mode, self.config.debug_sharding)
+      value = maybe_shard_with_name(value, wkva_out_sharding, self.config.shard_mode, self.config.debug_sharding)
+    else:
+      key = self._maybe_shard_with_logical(key, key_logical_name)
+      value = self._maybe_shard_with_logical(value, value_logical_name)
     return key, value
 
   def init_mla_kv_caches(self, inputs_kv_shape: Tuple):
@@ -1105,6 +1568,23 @@ class MLA(Attention):
     if not self.is_nope_layer:
       key_rope = self.apply_rotary_embedding(key_rope, inputs_positions=inputs_positions)
 
+    if self._hybrid_ulysses_active(model_mode):
+      # MLA-Aware Hybrid Ulysses: gather compressed [c_kv, k_rope] latents across the context axis
+      # before head-sharded wkv_b expansion instead of gathering expanded K/V.
+      batch_spec = create_sharding(self.mesh, (KV_BATCH,)).spec[0]
+      low_rank_main = maybe_shard_with_name(
+          low_rank_main,
+          jax.sharding.NamedSharding(self.mesh, jax.sharding.PartitionSpec(batch_spec, None, None)),
+          self.config.shard_mode,
+          self.config.debug_sharding,
+      )
+      key_rope = maybe_shard_with_name(
+          key_rope,
+          jax.sharding.NamedSharding(self.mesh, jax.sharding.PartitionSpec(batch_spec, None, None, None)),
+          self.config.shard_mode,
+          self.config.debug_sharding,
+      )
+
     key, value = self._build_key_value(low_rank_main, key_rope, model_mode)
     cached_values = [None, None]
     if self.config.attention != "paged" and model_mode != MODEL_MODE_TRAIN:
@@ -1166,7 +1646,7 @@ class MLA(Attention):
       indexer_score = indexer_score + indexer_mask
     indexer_probs = jax.nn.softmax(indexer_score.astype(jnp.float32), axis=-1)
 
-    batch, q_len, heads, dim = query.shape
+    batch, q_len, _, _ = query.shape
     # is_1_kv_head is True when:
     # 1. use_mla_absorbed_mqa is active: the key is the 1-head compressed latent [B, S, 1, D_c + D_rope].
     # 2. Any single-KV-head configuration (e.g. num_query_heads == 1).
@@ -1179,51 +1659,48 @@ class MLA(Attention):
     # If set to 0, it falls back to native implementation.
     head_chunk_size = getattr(self.config, "mla_qk_head_chunk_size", 0)
     if head_chunk_size > 0:
-
-      num_chunks = heads // head_chunk_size
-
-      # Transpose and reshape to put chunk dimension first for jax.lax.scan
-      # query: [b, t, h, d] -> [h, b, t, d] -> [num_chunks, head_chunk_size, b, t, d]
-      q_h = query.transpose(2, 0, 1, 3).reshape(num_chunks, head_chunk_size, batch, q_len, dim)
+      plan = resolve_head_chunk_plan(query, self.config, self.mesh, KV_HEAD, head_chunk_size)
+      q_h = reshape_head_chunks(query, plan)
 
       if is_1_kv_head:
         k_squeezed = key.squeeze(2)  # [b, s, d]
         scan_inputs = {"q": q_h}
       else:
-        k_h = key.transpose(2, 0, 1, 3).reshape(num_chunks, head_chunk_size, batch, key.shape[1], dim)
+        # Reuse query's chunk plan so q_c and k_c share identical (shards, chunks, local_chunk, head_axes).
+        k_h = reshape_head_chunks(key, plan)
         scan_inputs = {"q": q_h, "k": k_h}
 
       def scan_body_heads(carry, xs):
-        q_c = xs["q"]  # [h_chunk, b, t, d]
+        q_c = xs["q"]  # [num_head_shards, local_chunk, b, t, d]
         if is_1_kv_head:
           attn_chunk = jnp.einsum(
-              "hbtd, bsd -> bhts",
+              "ghbtd, bsd -> gbhts",
               q_c,
               k_squeezed,
               precision=self.config.matmul_precision,
           )
         else:
-          k_c = xs["k"]  # [h_chunk, b, s, d]
-          # Directly use the chunked shapes in einsum to avoid transposes inside the loop
+          k_c = xs["k"]  # [num_head_shards, local_chunk, b, s, d]
           attn_chunk = jnp.einsum(
-              "hbtd, hbsd -> bhts",
+              "ghbtd, ghbsd -> gbhts",
               q_c,
               k_c,
               precision=self.config.matmul_precision,
           )
 
         if sparse_loss:
-          attn_chunk = attn_chunk + indexer_mask[:, None, :, :]
+          attn_chunk = attn_chunk + indexer_mask[None, :, None, :, :]
         elif attention_mask is not None:
-          attn_chunk = attn_chunk + attention_mask[:, None, :, :]
+          attn_chunk = attn_chunk + attention_mask[None, :, None, :, :]
 
         probs_chunk = jax.nn.softmax(attn_chunk.astype(jnp.float32), axis=-1)
-        probs_chunk_sum = jnp.sum(probs_chunk, axis=1)  # [b, t, s]
+        probs_chunk_sum = jnp.sum(probs_chunk, axis=2)  # [num_head_shards, b, t, s]
 
         return carry + probs_chunk_sum, None
 
-      init_probs = jnp.zeros((batch, q_len, key.shape[1]), dtype=jnp.float32)
+      init_probs = init_grouped_head_carry(batch, q_len, key.shape[1], plan)
       attention_probs, _ = jax.lax.scan(scan_body_heads, init_probs, scan_inputs)
+      attention_probs = finalize_grouped_head_carry(attention_probs, plan)
 
     else:
       # Native implementation (default) if chunking is disabled
@@ -1258,12 +1735,63 @@ class MLA(Attention):
 
     return indexer_loss * scaling_factor
 
+  def _resolve_indexer_mask_shards(self, batch: int, q_len: int, model_mode: str) -> Optional[tuple[int, int]]:
+    """Resolves `(batch_shards, q_shards)` for `[batch, q_len, k_len]` from active logical axis rules.
+
+    Walks each dimension's active mesh axes left-to-right while their cumulative product divides the
+    dimension size. Returns `None` if an active sharded axis cannot be evenly factored and leaves a
+    local dim > 1 (signaling fallback to `scatter_topk_mask` so `jax.lax.map` does not all-gather a
+    partially sharded axis).
+    """
+    rules = get_logical_axis_rules() or self.config.logical_axis_rules
+    rule_names = {rule[0] for rule in rules}
+    if model_mode == MODEL_MODE_PREFILL:
+      batch_axis = (
+          self.prefill_input_axis_names[0]
+          if self.prefill_input_axis_names[0] in rule_names
+          else (BATCH_ATTN if BATCH_ATTN in rule_names else BATCH)
+      )
+      q_axis = self.prefill_input_axis_names[1]
+    elif model_mode == MODEL_MODE_AUTOREGRESSIVE:
+      batch_axis = (
+          self.decode_input_axis_names[0]
+          if self.decode_input_axis_names[0] in rule_names
+          else (BATCH_ATTN if BATCH_ATTN in rule_names else BATCH)
+      )
+      q_axis = self.decode_input_axis_names[1]
+    else:
+      batch_axis = self.input_axis_names[0] if self.input_axis_names[0] in rule_names else BATCH
+      q_axis = Q_LENGTH if Q_LENGTH in rule_names else self.input_axis_names[1]
+
+    spec = logical_to_mesh_axes((batch_axis, q_axis), mesh=self.mesh, rules=rules)
+
+    def _dim_shards(dim_axes: Any, dim_size: int) -> Optional[int]:
+      if dim_axes is None or dim_axes == PartitionSpec.UNCONSTRAINED:
+        return 1
+      shards = 1
+      for axis in mesh_axes_for_dim(dim_axes):
+        axis_size = self.mesh.shape[axis]
+        if dim_size % (shards * axis_size) == 0:
+          shards *= axis_size
+        else:
+          # Only safe to stop at a compound prefix when it exhausts `dim_size` (`local_dim == 1`,
+          # e.g. `fsdp=8, expert=4, batch=8` -> `shards=8`), so nothing on this dim enters `lax.map`.
+          return shards if shards == dim_size else None
+      return shards
+
+    batch_shards = _dim_shards(spec.partitions[0], batch)
+    q_shards = _dim_shards(spec.partitions[1], q_len)
+    if batch_shards is None or q_shards is None:
+      return None
+    return batch_shards, q_shards
+
   def _reconstruct_indexer_mask(
       self,
       topk_indices: Array,
       kv_len: int,
       attention_mask: Optional[Array],
       internal_padding_mask: Optional[Array],
+      model_mode: str = MODEL_MODE_TRAIN,
   ) -> Optional[Array]:
     """Reconstructs [batch, q_len, kv_len] sparse attention mask from compact top-k indices."""
     if kv_len <= self.config.indexer_topk:
@@ -1271,13 +1799,31 @@ class MLA(Attention):
         return None
       indexer_mask = jnp.zeros((topk_indices.shape[0], topk_indices.shape[1], kv_len), dtype=self.dtype)
     else:
-      val_true = jnp.array(0.0, dtype=self.dtype)
-      val_false = jnp.array(DEFAULT_MASK_VALUE, dtype=self.dtype)
-
-      def _scatter_row(row_indices: Array) -> Array:
-        return jnp.full((kv_len,), val_false, dtype=self.dtype).at[row_indices].set(val_true)
-
-      indexer_mask = jax.vmap(jax.vmap(_scatter_row))(topk_indices)
+      # Tag only the local mask-reconstruction input so remat saves/offloads it regardless
+      # of `indexer_mask_exact_topk` without offloading the `topk_indices` carry.
+      mask_indices = checkpoint_name(topk_indices, "indexer_cutoff_threshold")
+      shards = (
+          self._resolve_indexer_mask_shards(topk_indices.shape[0], topk_indices.shape[1], model_mode)
+          if self.config.use_fast_index_share_mask and self.config.hardware == "tpu"
+          else None
+      )
+      if shards is not None:
+        batch_shards, q_shards = shards
+        indexer_mask = _reconstruct_indexer_mask_radix_mxu(
+            mask_indices,
+            kv_len,
+            dtype=self.dtype,
+            batch_shards=batch_shards,
+            q_shards=q_shards,
+        )
+      else:
+        scatter_out_sharding = jax.typeof(mask_indices).sharding if self.config.shard_mode == ShardMode.EXPLICIT else None
+        indexer_mask = scatter_topk_mask(
+            mask_indices,
+            kv_len=kv_len,
+            dtype=self.dtype,
+            out_sharding=scatter_out_sharding,
+        )
 
     if attention_mask is not None:
       indexer_mask = indexer_mask + attention_mask
@@ -1481,6 +2027,7 @@ class MLA(Attention):
         kv_len=kv_len,
         attention_mask=attention_mask,
         internal_padding_mask=internal_padding_mask,
+        model_mode=model_mode,
     )
     new_indexer_state = IndexerShareState(
         topk_indices=topk_indices,
@@ -1657,7 +2204,7 @@ class MLA(Attention):
     if self.use_absorbed_mqa:
       out = self.absorb_output(out)
 
-    out = self._maybe_shard_with_logical(out, self.out_axis_names)
+    out = self._reshard_hybrid_ulysses_out(out, self.out_axis_names, model_mode)
     out = jax.ad_checkpoint.checkpoint_name(out, "attention_out")
 
     if self.use_output_gate:
@@ -1669,8 +2216,44 @@ class MLA(Attention):
       g = jax.ad_checkpoint.checkpoint_name(g, "attention_out")
       out = out * g
 
-    out_sharding = create_sharding(self.mesh, out_logical_name)
-    out = self.out_projection(out, out_sharding=out_sharding)
+    caller_out_sharding = out_sharding
+    dot_out_sharding = create_sharding(self.mesh, out_logical_name)
+    need_post_reshard = False
+    # Batch split hands each microbatch's caller sharding down; follow it with an unreduced dot + reshard.
+    if (
+        getattr(self.config, "enable_batch_split", False)
+        and self.config.shard_mode == ShardMode.EXPLICIT
+        and caller_out_sharding is not None
+    ):
+      in_sharding = getattr(jax.typeof(out), "sharding", None)
+      if isinstance(in_sharding, NamedSharding):
+        in_parts = in_sharding.spec.partitions + (None,) * max(0, 4 - len(in_sharding.spec.partitions))
+        tgt_parts = caller_out_sharding.spec.partitions + (None,) * max(0, 3 - len(caller_out_sharding.spec.partitions))
+        if in_parts[:2] != tgt_parts[:2]:
+
+          def _flat_axes(entry):
+            if entry is None:
+              return ()
+            return tuple(entry) if isinstance(entry, (tuple, list)) else (entry,)
+
+          kept = set(_flat_axes(in_parts[0])) | set(_flat_axes(in_parts[1]))
+          contract_axes = tuple(
+              dict.fromkeys(
+                  a for e in in_parts[2:] for a in _flat_axes(e) if self.mesh.shape.get(a, 1) > 1 and a not in kept
+              )
+          )
+          if contract_axes:
+            contract_set = frozenset(contract_axes)
+            rem_embed = tuple(a for a in _flat_axes(tgt_parts[2]) if a not in contract_set and a not in kept)
+            out_embed = None if not rem_embed else (rem_embed[0] if len(rem_embed) == 1 else rem_embed)
+            dot_out_sharding = NamedSharding(
+                self.mesh,
+                jax.sharding.PartitionSpec(in_parts[0], in_parts[1], out_embed, unreduced=contract_set),
+            )
+            need_post_reshard = True
+    out = self.out_projection(out, out_sharding=dot_out_sharding)
+    if need_post_reshard:
+      out = jax.sharding.reshard(out, caller_out_sharding)
     out = checkpoint_name(out, "out_proj")
     if not return_indexer_state:
       return out, kv_cache

@@ -211,7 +211,7 @@ def _align_bias_with_output(bias: Array, output: Array, shard_mode: ShardMode, d
 # Logical axis a custom rule set maps to every mesh axis the tokens are sharded over when it keeps the dense weights
 # off some of them (cp-as-ep-dense-no-cp, cp-as-ep-dense-fsdp); see `route_dense_weight_grad`.
 DENSE_GRAD_AXIS = "embed_grad"
-_DENSE_EMBED_AXES = ("embed", "embed_attn", "q_lora", "kv_lora")
+_DENSE_EMBED_AXES = ("embed", "embed_attn", "q_lora", "kv_lora", "o_lora_up_proj")
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(1, 2))
@@ -255,12 +255,12 @@ def route_dense_weight_grad(kernel: Array, kernel_axes: tuple[None | str, ...]) 
   GSPMD partitions the unrouted gradient as a reduction+slice over the weight's sharded axes plus an all-reduce of
   the shard over the replicated token axes, which XLA:TPU backend passes fold into a combined full-weight all-reduce
   across all token axes followed by a local slice. Under a rule set that maps `embed_grad` to the token axes, the
-  backward of every kernel with an `embed`, `embed_attn`, `q_lora`, or `kv_lora` dimension instead constrains the
-  gradient to the kernel's axes with that dimension on `embed_grad` (one reduce-scatter over all of the token axes'
-  devices), and then, across an optimization barrier, to the kernel's own sharding (an all-gather of that shard over
-  the axes the weight is replicated on). When no abstract mesh is active (e.g. `with mesh:` in MaxEngine or vLLM),
-  under rules that do not map `embed_grad`, or when the tensor dimension is not divisible by the `embed_grad` shard
-  count, the kernel is returned unchanged.
+  backward of every kernel with an `embed`, `embed_attn`, `q_lora`, `kv_lora`, or `o_lora_up_proj` dimension instead
+  constrains the gradient to the kernel's axes with that dimension on `embed_grad` (one reduce-scatter over all of the
+  token axes' devices), and then, across an optimization barrier, to the kernel's own sharding (an all-gather of that
+  shard over the axes the weight is replicated on). When no abstract mesh is active (e.g. `with mesh:` in MaxEngine or
+  vLLM), under rules that do not map `embed_grad`, or when the tensor dimension is not divisible by the `embed_grad`
+  shard count, the kernel is returned unchanged.
 
   Args:
     kernel: The kernel, as the dot product consumes it.
@@ -883,6 +883,7 @@ class MlpBlock(nnx.Module):
       *,
       rngs: nnx.Rngs,
       activations_limit: float | None = None,
+      act_quant_fn: Callable[[Array], Array] | None = None,
   ) -> None:
     """A MlpBlock module.
 
@@ -904,14 +905,16 @@ class MlpBlock(nnx.Module):
       out_sharding: Named sharding of outputs
       activations_limit: If set, DeepSeek SwiGLU clamp on the pre-activations of a 2-activation GLU:
         the gate (index 0) is clipped above at the limit, the linear branch (index 1) to [-limit, limit].
+      act_quant_fn: If set, applied to the inputs of the up projections and of the down projection (activation
+        quantize -> dequantize round trip of a quantized-GEMM model).
     """
     if activations_limit is not None and len(activations) != 2:
       raise ValueError(f"activations_limit requires a 2-activation GLU, got activations={activations}.")
     self.activations_limit = activations_limit
+    self.act_quant_fn = act_quant_fn
     if is_module_unquantized(config, "mlp"):
       weight_dtype = get_weight_dtype(config, "mlp")
       quant = get_quant(config, "mlp", quant)
-
     self.config = config
     self.mesh = mesh
     self.in_features = in_features
@@ -1032,6 +1035,7 @@ class MlpBlock(nnx.Module):
         DecoderBlockType.LLAMA4,
         DecoderBlockType.OLMO3,
         DecoderBlockType.ENVY,
+        DecoderBlockType.MUIR,
     ):
       return functools.partial(normalizations.RMSNorm, num_features=num_features)
     elif self.config.decoder_block == DecoderBlockType.GPT3:
@@ -1063,17 +1067,26 @@ class MlpBlock(nnx.Module):
 
     if self.mlp_layer_norm is not None:
       inputs = self.mlp_layer_norm(inputs)
+    if self.act_quant_fn is not None:
+      inputs = self.act_quant_fn(inputs)
 
     # Iterate over specified MLP input activation functions.
     # e.g. ('relu',) or ('gelu', 'linear') for gated-gelu.
     activations = []
     is_situ_glu = tuple(self.activations) == ("situ_gate", "situ_linear")
+    # Batch split constrains the intermediate activations to the caller's (per-microbatch) pspec.
+    use_caller_pspec = intermediate_sharding is not None and getattr(cfg, "enable_batch_split", False)
     if cfg.fused_mlp:
       x = self.wi(inputs, out_sharding=intermediate_sharding)
 
       # Enforce fused activations don't shard on num_activations axis
-      fused_intermediate_logical = self.intermediate_logical[:2] + (None,) + self.intermediate_logical[2:]
-      x = self._maybe_shard_with_logical(x, fused_intermediate_logical)
+      if use_caller_pspec:
+        ispec = tuple(intermediate_sharding.spec)
+        fused_pspec = PartitionSpec(*(ispec[:2] + (None,) + ispec[2:]))
+        x = maybe_shard_with_pspec(x, fused_pspec, self.mesh, cfg.shard_mode, debug_sharding=cfg.debug_sharding)
+      else:
+        fused_intermediate_logical = self.intermediate_logical[:2] + (None,) + self.intermediate_logical[2:]
+        x = self._maybe_shard_with_logical(x, fused_intermediate_logical)
 
       x = checkpoint_name(x, "mlpwi")
       for idx, act_fn in enumerate(self.activations):
@@ -1098,7 +1111,14 @@ class MlpBlock(nnx.Module):
       x = functools.reduce(operator.mul, activations).astype(self.dtype)
     # Apply dropout and final dense output projection.
     x = self.dropout(x, deterministic=deterministic)  # Broadcast along length.
-    x = self._maybe_shard_with_logical(x, self.intermediate_logical)
+    if use_caller_pspec:
+      x = maybe_shard_with_pspec(
+          x, intermediate_sharding.spec, self.mesh, cfg.shard_mode, debug_sharding=cfg.debug_sharding
+      )
+    else:
+      x = self._maybe_shard_with_logical(x, self.intermediate_logical)
+    if self.act_quant_fn is not None:
+      x = self.act_quant_fn(x)
     output = self.wo(x, out_sharding=out_sharding)
 
     output = checkpoint_name(output, "mlpwo")
@@ -1194,6 +1214,7 @@ class DeepSeekV4GroupedLinear(nnx.Module):
       max_logging.log("linear.py: Moving parameter grouped_linear kernel to device")
       kernel = jax.device_put(kernel, max_utils.device_space())
     kernel = jnp.asarray(kernel, self.dtype)
+    kernel = route_dense_weight_grad(kernel, self.kernel_axes)
 
     # Perform a batched matrix multiplication using einsum with explicit precision.
     # We use jnp.einsum instead of explicitly flattening and using lax.dot_general

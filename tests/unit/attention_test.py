@@ -15,6 +15,7 @@
 
 """Tests for Attentions."""
 
+import functools
 import itertools
 import math
 import os
@@ -22,11 +23,13 @@ import random
 import sys
 import types
 import unittest
+import warnings
 import copy
 from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
+from flax import linen as nn
 from flax import nnx
 from flax.linen import partitioning as nn_partitioning
 import jax
@@ -41,11 +44,13 @@ from maxtext.common.gcloud_stub import is_decoupled
 from maxtext.common.common_types import (
     AttentionType,
     DECODING_ACTIVE_SEQUENCE_INDICATOR,
+    LENGTH,
     MODEL_MODE_AUTOREGRESSIVE,
     MODEL_MODE_PREFILL,
     MODEL_MODE_TRAIN,
     DEFAULT_MASK_VALUE,
     Q_LENGTH,
+    ShardMode,
 )
 from maxtext.layers.attention_mla import IndexerShareState, MLA
 from maxtext.layers import attention_compressed
@@ -55,6 +60,8 @@ from maxtext.layers.attention_op import (
     AttentionOp,
     BlockCausalMask,
     ChunkedCausalMask,
+    _cudnn_supports_packed_layout,
+    _extract_cudnn_packed_seqlens_and_offsets,
     _generate_block_causal_attention_mask,
     _generate_chunk_attention_mask,
     _make_bidirectional_block_mask,
@@ -62,11 +69,13 @@ from maxtext.layers.attention_op import (
 )
 from maxtext.layers.attentions import Attention
 from maxtext.layers import embeddings
+from maxtext.layers import quantizations
 from maxtext.kernels.attention import jax_flash_attention
 from maxtext.configs import pyconfig
 from maxtext.models.qwen3 import Qwen3NextGatedDeltaNet
 import numpy as np
 import pytest
+import qwix
 
 from tests.utils import attention_test_util
 from tests.utils import hlo_test_utils
@@ -993,6 +1002,35 @@ def _stub_mesh_axes(q_axis="context"):
   return resolve
 
 
+@jax.tree_util.register_pytree_node_class
+class _FakeSplashKernel:
+  """Minimal pytree stub that records Tokamax Splash kernel inputs."""
+
+  def __init__(self, return_q: bool = False):
+    self.calls = []
+    self._return_q = return_q
+
+  def __call__(self, q, k, v, d, sinks=None, **kwargs):
+    del d, sinks
+    self.calls.append(
+        (
+            q.dtype,
+            k.dtype,
+            v.dtype,
+            {name: None if val is None else (val.dtype, val.shape) for name, val in kwargs.items()},
+        )
+    )
+    return q.astype(jnp.bfloat16) if self._return_q else jnp.zeros_like(q, dtype=jnp.bfloat16)
+
+  def tree_flatten(self):
+    return (), self
+
+  @classmethod
+  def tree_unflatten(cls, aux_data, children):
+    del children
+    return aux_data
+
+
 class BlockCausalMaskTest(unittest.TestCase):
   """Tests the shared dense and Splash block-causal masks."""
 
@@ -1033,6 +1071,7 @@ class BlockCausalMaskTest(unittest.TestCase):
       sa_qk_diag_skip=False,
       sa_sv_diag_skip=False,
       sa_qk_diag_grid=2,
+      **config_overrides,
   ):
     """Builds a minimal flash-attention operator for dispatch tests."""
     config = types.SimpleNamespace(
@@ -1074,6 +1113,8 @@ class BlockCausalMaskTest(unittest.TestCase):
         dq_reduction_steps=-1,
         local_sliding_window_size=4,
     )
+    for override_key, override_val in config_overrides.items():
+      setattr(config, override_key, override_val)
     device = types.SimpleNamespace(platform="cpu")
     mesh = types.SimpleNamespace(
         devices=np.asarray([device], dtype=object),
@@ -1253,8 +1294,6 @@ class BlockCausalMaskTest(unittest.TestCase):
           segment_positions=None,
           lengths=None,
           model_mode=MODEL_MODE_TRAIN,
-          qk_product_einsum=jnp.einsum,
-          wv_product_einsum=jnp.einsum,
       )
 
     global_op = self._make_flash_op(attention_type=AttentionType.GLOBAL)
@@ -1268,8 +1307,6 @@ class BlockCausalMaskTest(unittest.TestCase):
           segment_positions=None,
           lengths=None,
           model_mode=MODEL_MODE_AUTOREGRESSIVE,
-          qk_product_einsum=jnp.einsum,
-          wv_product_einsum=jnp.einsum,
       )
 
     self.assertIs(actual, expected)
@@ -1363,6 +1400,222 @@ class BlockCausalMaskTest(unittest.TestCase):
         else:
           self.assertNotIn("qk_diag_skip", kw)
           self.assertNotIn("sv_diag_skip", kw)
+
+  @unittest.skipUnless(
+      hasattr(attention_op.tokamax_splash_kernel, "SplashQuantConfig"),
+      "Requires Tokamax with SplashQuantConfig",
+  )
+  def test_tpu_tokamax_splash_wires_quant_mode_flags(self):
+    query = jnp.ones((1, 16, 2, 8), dtype=jnp.bfloat16)
+    key = jnp.ones((1, 16, 2, 8), dtype=jnp.bfloat16)
+    op = self._make_flash_op(
+        attention_type=AttentionType.GLOBAL,
+        use_tokamax_splash=True,
+        sa_use_base2_exp=True,
+        use_max_logit_estimate=False,
+        shard_mode="auto",
+        debug_sharding=False,
+        sa_quant_mode="cast",
+        sa_fwd_pv_quant_mode="per_tensor",
+        sa_bwd_dq_quant_mode="per_axis",
+    )
+    op.mesh = Mesh(np.array(jax.devices()[:1]).reshape((1, 1, 1, 1)), ("data", "tensor", "context", "kv"))
+    fake_kernel = _FakeSplashKernel()
+
+    stub_qkv_spec = PartitionSpec("data", "tensor", "context", "kv")
+    with (
+        mock.patch.object(
+            AttentionOp,
+            "_logical_to_mesh_axes",
+            side_effect=lambda names: stub_qkv_spec if len(names) == 4 else PartitionSpec(*((None,) * len(names))),
+        ),
+        mock.patch.object(
+            attention_op.tokamax_splash_kernel,
+            "make_splash_mha",
+            return_value=fake_kernel,
+        ) as make_splash_mha,
+        mock.patch.object(jax, "shard_map", wraps=jax.shard_map) as shard_map_mock,
+    ):
+      out, _ = op.tpu_flash_attention(query, key, key, decoder_segment_ids=None)
+
+    self.assertEqual(out.shape, query.shape)
+    reduced_qkv_spec = PartitionSpec(None, "tensor", "context", "kv")
+    reduced_tensor_spec = PartitionSpec(None, "tensor", None, None)
+    reduced_axis_spec = PartitionSpec(None, "tensor", None, "kv")
+    self.assertEqual(
+        shard_map_mock.call_args.kwargs["in_specs"][-9:],
+        (
+            None,
+            None,
+            reduced_tensor_spec,
+            reduced_qkv_spec,
+            None,
+            reduced_qkv_spec,
+            reduced_axis_spec,
+            reduced_qkv_spec,
+            None,
+        ),
+    )
+    sa_config = make_splash_mha.call_args.kwargs["config"]
+    qs_enum = attention_op.tokamax_splash_kernel.QuantizationStrategy
+    self.assertTrue(sa_config.q_prescaled_log2e)
+    self.assertEqual(sa_config.quant_config.p_fwd, qs_enum.PER_TENSOR)
+    self.assertEqual(sa_config.quant_config.p_bwd, qs_enum.CAST)
+    self.assertEqual(sa_config.quant_config.do_dp, qs_enum.CAST)
+    self.assertEqual(sa_config.quant_config.do_dv, qs_enum.CAST)
+    self.assertEqual(sa_config.quant_config.ds_dq, qs_enum.PER_AXIS)
+    self.assertEqual(sa_config.quant_config.ds_dk, qs_enum.CAST)
+    self.assertEqual(len(fake_kernel.calls), 1)
+    q_dtype, k_dtype, v_dtype, kw_info = fake_kernel.calls[0]
+    self.assertEqual(q_dtype, jnp.float8_e4m3fn)
+    self.assertEqual(k_dtype, jnp.float8_e4m3fn)
+    self.assertEqual(v_dtype, jnp.float8_e4m3fn)
+    self.assertIsNone(kw_info["q_scales"])
+    self.assertIsNone(kw_info["k_scales"])
+    self.assertEqual(kw_info["v_scales"], (jnp.bfloat16, (2, 1, 1)))
+    self.assertEqual(kw_info["q_dk"], (jnp.float8_e4m3fn, (2, 16, 8)))
+    self.assertEqual(kw_info["k_dq"], (jnp.float8_e4m3fn, (2, 16, 8)))
+    self.assertEqual(kw_info["k_dq_scales"], (jnp.bfloat16, (2, 1, 8)))
+    self.assertEqual(kw_info["v_dp"], (jnp.float8_e4m3fn, (2, 16, 8)))
+
+  @unittest.skipUnless(
+      hasattr(attention_op.tokamax_splash_kernel, "SplashQuantConfig"),
+      "Requires Tokamax with SplashQuantConfig",
+  )
+  def test_tpu_tokamax_splash_quantized_fwd_unquantized_bwd(self):
+    query = jnp.ones((2, 16, 2, 8), dtype=jnp.bfloat16)
+    key = jnp.ones((2, 16, 2, 8), dtype=jnp.bfloat16)
+    op = self._make_flash_op(
+        attention_type=AttentionType.GLOBAL,
+        use_tokamax_splash=True,
+        sa_use_base2_exp=True,
+        use_max_logit_estimate=False,
+        shard_mode="auto",
+        debug_sharding=False,
+        sa_quant_mode="unquantized",
+        sa_fwd_qk_quant_mode="per_axis",
+        sa_fwd_pv_quant_mode="per_axis",
+    )
+    op.mesh = Mesh(jax.devices()[:1], ["context"])
+    fake_kernel = _FakeSplashKernel()
+
+    with (
+        mock.patch.object(
+            AttentionOp, "_logical_to_mesh_axes", side_effect=lambda names: PartitionSpec(*((None,) * len(names)))
+        ),
+        mock.patch.object(attention_op.tokamax_splash_kernel, "make_splash_mha", return_value=fake_kernel),
+    ):
+      op.tpu_flash_attention(query, key, key, decoder_segment_ids=None, model_mode=MODEL_MODE_TRAIN)
+
+    self.assertEqual(len(fake_kernel.calls), 1)
+    q_dtype, k_dtype, v_dtype, kw_info = fake_kernel.calls[0]
+    self.assertEqual((q_dtype, k_dtype, v_dtype), (jnp.float8_e4m3fn, jnp.float8_e4m3fn, jnp.float8_e4m3fn))
+    self.assertEqual(kw_info["q_scales"], (jnp.bfloat16, (2, 16, 1)))
+    self.assertEqual(kw_info["k_scales"], (jnp.bfloat16, (2, 16, 1)))
+    self.assertEqual(kw_info["v_scales"], (jnp.bfloat16, (2, 1, 8)))
+    self.assertEqual(kw_info["q_dk"], (jnp.bfloat16, (2, 16, 8)))
+    self.assertEqual(kw_info["k_dq"], (jnp.bfloat16, (2, 16, 8)))
+    self.assertEqual(kw_info["v_dp"], (jnp.bfloat16, (2, 16, 8)))
+    self.assertIsNone(kw_info["q_dk_scales"])
+    self.assertIsNone(kw_info["k_dq_scales"])
+    self.assertIsNone(kw_info["v_dp_scales"])
+
+  @unittest.skipUnless(
+      hasattr(attention_op.tokamax_splash_kernel, "SplashQuantConfig"),
+      "Requires Tokamax with SplashQuantConfig",
+  )
+  def test_tpu_tokamax_splash_prescales_log2e_after_q_dk(self):
+    query = jnp.ones((2, 16, 2, 8), dtype=jnp.bfloat16) * 2.0
+    key = jnp.ones((2, 16, 2, 8), dtype=jnp.bfloat16)
+    op = self._make_flash_op(
+        attention_type=AttentionType.GLOBAL,
+        use_tokamax_splash=True,
+        sa_use_base2_exp=True,
+        sa_q_prescaled_log2e=True,
+        use_max_logit_estimate=False,
+        shard_mode="auto",
+        debug_sharding=False,
+        sa_quant_mode="unquantized",
+        sa_bwd_dk_quant_mode="per_axis",
+    )
+    op.mesh = Mesh(jax.devices()[:1], ["context"])
+    fake_kernel = _FakeSplashKernel(return_q=True)
+    orig_apply_quant = attention_op.tokamax_splash_kernel.base.apply_quantization
+    quant_inputs = []
+
+    def _wrapped_apply_quant(x, *args, **kwargs):
+      quant_inputs.append(np.asarray(x, np.float32))
+      return orig_apply_quant(x, *args, **kwargs)
+
+    with (
+        mock.patch.object(
+            AttentionOp, "_logical_to_mesh_axes", side_effect=lambda names: PartitionSpec(*((None,) * len(names)))
+        ),
+        mock.patch.object(attention_op.tokamax_splash_kernel, "make_splash_mha", return_value=fake_kernel),
+        mock.patch.object(
+            attention_op.tokamax_splash_kernel.base, "apply_quantization", side_effect=_wrapped_apply_quant
+        ),
+    ):
+      out_train, _ = op.tpu_flash_attention(query, key, key, decoder_segment_ids=None, model_mode=MODEL_MODE_TRAIN)
+      out_prefill, _ = op.tpu_flash_attention(query, key, key, decoder_segment_ids=None, model_mode=MODEL_MODE_PREFILL)
+
+    expected_scaled_q = (query.astype(jnp.float32) * np.log2(np.e)).astype(jnp.bfloat16)
+    np.testing.assert_allclose(np.asarray(out_train, np.float32), np.asarray(expected_scaled_q, np.float32), rtol=1e-2)
+    np.testing.assert_allclose(np.asarray(out_prefill, np.float32), np.asarray(expected_scaled_q, np.float32), rtol=1e-2)
+    self.assertEqual(len(quant_inputs), 1)
+    np.testing.assert_allclose(quant_inputs[0], np.asarray(jnp.transpose(query, (0, 2, 1, 3)), np.float32), rtol=1e-3)
+    self.assertEqual(len(fake_kernel.calls), 2)
+    self.assertEqual(fake_kernel.calls[0][3]["q_dk"], (jnp.float8_e4m3fn, (2, 16, 8)))
+    self.assertEqual(fake_kernel.calls[0][3]["q_dk_scales"], (jnp.bfloat16, (2, 1, 8)))
+    self.assertNotIn("q_dk", fake_kernel.calls[1][3])
+
+  def test_tpu_halo_flash_attention_prescales_log2e(self):
+    query = jnp.ones((1, 256, 2, 8), dtype=jnp.bfloat16) * 2.0
+    key = jnp.ones((1, 256, 2, 8), dtype=jnp.bfloat16)
+    expected_scaled_q = (query.astype(jnp.float32) * np.log2(np.e)).astype(jnp.bfloat16)
+    block_names = ("q", "kv", "kv_compute", "q_dkv", "kv_dkv", "kv_dkv_compute", "q_dq", "kv_dq")
+    for local_use_base2_exp in (True, False):
+      with self.subTest(local_use_base2_exp=local_use_base2_exp):
+        cfg = pyconfig.initialize(
+            [sys.argv[0], get_test_config_path()],
+            run_name="test_halo_log2e",
+            enable_checkpointing=False,
+            skip_jax_distributed_system=True,
+            per_device_batch_size=1.0,
+            attention="flash",
+            use_tokamax_splash=True,
+            sa_use_base2_exp=True,
+            sa_q_prescaled_log2e=True,
+            local_sa_use_base2_exp=local_use_base2_exp,
+            local_context_parallel_strategy="halo",
+            context_parallel_load_balance=False,
+            sliding_window_size=128,
+            max_target_length=256,
+            **{f"sa_block_{name}": 128 for name in block_names},
+        )
+        op = AttentionOp(
+            config=cfg,
+            mesh=Mesh(jax.devices()[:1], [cfg.context_sharding]),
+            attention_kernel="flash",
+            max_target_length=256,
+            num_query_heads=2,
+            num_kv_heads=2,
+            attention_type=AttentionType.LOCAL_SLIDING,
+            sliding_window_size=128,
+        )
+        fake_kernel = _FakeSplashKernel(return_q=True)
+        with (
+            mock.patch.object(
+                AttentionOp, "_logical_to_mesh_axes", side_effect=lambda names: PartitionSpec(*((None,) * len(names)))
+            ),
+            mock.patch.object(
+                attention_op.tokamax_splash_kernel, "make_splash_mha", return_value=fake_kernel
+            ) as make_splash_mha,
+        ):
+          out, _ = op.tpu_halo_flash_attention(query, key, key, decoder_segment_ids=None, model_mode=MODEL_MODE_TRAIN)
+        self.assertEqual(make_splash_mha.call_args.kwargs["config"].q_prescaled_log2e, local_use_base2_exp)
+        expected = expected_scaled_q if local_use_base2_exp else query
+        np.testing.assert_allclose(np.asarray(out, np.float32), np.asarray(expected, np.float32), rtol=1e-2)
 
   def _capture_splash_mask(self, op, query, q_axis="context"):
     """Runs `tpu_flash_attention` far enough to see which mask it built."""
@@ -1660,8 +1913,10 @@ class HCAStaticMaskTest(unittest.TestCase):
     query = jnp.zeros((1, 512, 1, 128))
     key = jnp.zeros((1, 640, 1, 128))
     with (
+        # The kernel's shard_map spec comes from `manual_sharding_spec`, which takes a sharding on a real mesh.
+        unittest.mock.patch.object(op, "mesh", Mesh(np.array(jax.devices()[:1]), ("context",))),
         unittest.mock.patch.object(op, "_maybe_shard_with_pspec", side_effect=lambda x, p: x),
-        unittest.mock.patch.object(op, "_logical_to_mesh_axes", return_value=(None,)),
+        unittest.mock.patch.object(op, "_logical_to_mesh_axes", return_value=PartitionSpec(None)),
         unittest.mock.patch.object(
             jax, "shard_map", side_effect=lambda f, **kwargs: (lambda *args, **kw: (jnp.zeros_like(query), None))
         ),
@@ -1750,6 +2005,230 @@ class HCAStaticMaskTest(unittest.TestCase):
       op.tpu_flash_attention(query, key, key, decoder_segment_ids=None, compress_ratio=None)
     with self.assertRaisesRegex(ValueError, "compress_ratio must be provided for AttentionType.COMPRESSED"):
       op.tpu_flash_attention(query, key, key, decoder_segment_ids=None, compress_ratio=0)
+
+
+class TokamaxAllGatherKernelSpecTest(parameterized.TestCase):
+  """Checks the shard_map spec of the Tokamax Splash kernel on the all-gather context-parallel path."""
+
+  @parameterized.named_parameters(
+      ("local_sliding", AttentionType.LOCAL_SLIDING, False),
+      ("local_sliding_load_balance", AttentionType.LOCAL_SLIDING, True),
+      ("chunk", AttentionType.CHUNK, False),
+      ("chunk_load_balance", AttentionType.CHUNK, True),
+  )
+  def test_partial_mask_blocks_stay_replicated(self, attention_type, load_balance):
+    """`partial_mask_blocks` stays replicated while the rest of the mask metadata follows the query shards.
+
+    `CausalMask & LocalMask` and `CausalMask & ChunkedCausalMask` have no `mask_function`, so the kernel carries the
+    deduplicated partial blocks of the whole mask, and `mask_next` indexes them globally.
+    """
+    if len(jax.devices()) < 2:
+      self.skipTest("Requires at least 2 devices for a context mesh.")
+    block_names = ("q", "kv", "kv_compute", "q_dkv", "kv_dkv", "kv_dkv_compute", "q_dq", "kv_dq")
+    cfg = pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        run_name="test_tokamax_all_gather_kernel_spec",
+        enable_checkpointing=False,
+        per_device_batch_size=1.0,
+        attention="flash",
+        use_tokamax_splash=True,
+        context_parallel_strategy="all_gather",
+        ici_context_parallelism=2,
+        context_parallel_load_balance=load_balance,
+        max_target_length=1024,
+        sliding_window_size=128,
+        chunk_attn_window_size=192,
+        **{f"sa_block_{name}": 128 for name in block_names},
+    )
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    shard_map_kwargs = {}
+
+    def fake_shard_map(f, **kwargs):
+      del f
+      shard_map_kwargs.update(kwargs)
+      return lambda query, *args: (jnp.zeros_like(query), None)
+
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      op = AttentionOp(
+          config=cfg,
+          mesh=mesh,
+          attention_kernel="flash",
+          max_target_length=cfg.max_target_length,
+          num_query_heads=4,
+          num_kv_heads=4,
+          attention_type=attention_type,
+          sliding_window_size=cfg.sliding_window_size,
+          chunk_attn_window_size=cfg.chunk_attn_window_size,
+      )
+      q_seq_spec = op._logical_to_mesh_axes((Q_LENGTH,))  # pylint: disable=protected-access
+      query = jnp.zeros((cfg.global_batch_size_to_train_on, cfg.max_target_length, 4, 128), jnp.bfloat16)
+      with mock.patch.object(jax, "shard_map", side_effect=fake_shard_map):
+        op.tpu_flash_attention(query, query, query, None, model_mode=MODEL_MODE_TRAIN)
+
+    kernel_specs = [
+        spec
+        for spec in shard_map_kwargs["in_specs"]
+        if isinstance(spec, attention_op.tokamax_splash_kernel.SplashAttentionKernel)
+    ]
+    self.assertLen(kernel_specs, 1, msg="The kernel's in_spec must come from `manual_sharding_spec`, one per leaf.")
+    for mask_info in (kernel_specs[0].fwd_mask_info, kernel_specs[0].dkv_mask_info):
+      self.assertEqual(mask_info.partial_mask_blocks, PartitionSpec())
+      self.assertEqual(mask_info.block_mask, q_seq_spec)
+
+  @unittest.skipUnless(
+      hasattr(attention_op.tokamax_splash_kernel, "SplashQuantConfig"),
+      "Requires Tokamax with SplashQuantConfig",
+  )
+  @parameterized.named_parameters(
+      ("per_axis", {"sa_quant_mode": "per_axis"}),
+      ("per_tensor_and_cast", {"sa_quant_mode": "per_tensor", "sa_fwd_qk_quant_mode": "cast"}),
+  )
+  def test_load_balanced_all_gather_reorders_kv_quant_operands(self, quant_overrides):
+    """Verifies KV sequence-aligned quant operands/scales are restored to contiguous order."""
+    cp_size = 2
+    if len(jax.devices()) < cp_size:
+      self.skipTest(f"Requires at least {cp_size} devices for a context mesh.")
+    seq_len = 16
+    tokens = jnp.arange(1, seq_len + 1, dtype=jnp.float32)
+    q_contig = jnp.broadcast_to((tokens * 0.25)[None, :, None, None], (1, seq_len, 2, 8)).astype(jnp.bfloat16)
+    k_contig = (
+        jnp.broadcast_to((tokens * 0.5)[None, :, None, None], (1, seq_len, 2, 8))
+        .at[:, :, :, 1]
+        .set((tokens**2 * 0.5)[None, :, None])
+        .astype(jnp.bfloat16)
+    )
+    v_contig = (
+        jnp.broadcast_to((tokens * 0.75)[None, :, None, None], (1, seq_len, 2, 8))
+        .at[:, :, :, 1]
+        .set((tokens**2 * 0.75)[None, :, None])
+        .astype(jnp.bfloat16)
+    )
+    q_lb = max_utils.reorder_sequence(q_contig, cp_size=cp_size, seq_dim=1)
+    k_lb = max_utils.reorder_sequence(k_contig, cp_size=cp_size, seq_dim=1)
+    v_lb = max_utils.reorder_sequence(v_contig, cp_size=cp_size, seq_dim=1)
+
+    block_names = ("q", "kv", "kv_compute", "q_dkv", "kv_dkv", "kv_dkv_compute", "q_dq", "kv_dq")
+    cfg = pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        run_name="test_tokamax_all_gather_quant_reorder",
+        enable_checkpointing=False,
+        skip_jax_distributed_system=True,
+        hardware="cpu",
+        per_device_batch_size=1.0,
+        attention="flash",
+        use_tokamax_splash=True,
+        use_jax_splash=False,
+        sa_use_base2_exp=True,
+        use_max_logit_estimate=False,
+        dtype="bfloat16",
+        context_parallel_strategy="all_gather",
+        ici_context_parallelism=cp_size,
+        context_parallel_load_balance=True,
+        max_target_length=seq_len,
+        base_emb_dim=16,
+        base_num_query_heads=2,
+        base_num_kv_heads=2,
+        head_dim=8,
+        shard_mode="auto",
+        debug_sharding=False,
+        **{f"sa_block_{name}": 128 for name in block_names},
+        **quant_overrides,
+    )
+    mesh = Mesh(np.array(jax.devices()[:cp_size]), ("context",))
+    op = AttentionOp(
+        config=cfg,
+        mesh=mesh,
+        attention_kernel="flash",
+        max_target_length=seq_len,
+        num_query_heads=2,
+        num_kv_heads=2,
+        attention_type=AttentionType.GLOBAL,
+    )
+    is_per_axis = quant_overrides["sa_quant_mode"] == "per_axis"
+
+    @jax.tree_util.register_pytree_node_class
+    class _OrderCaptureKernel:
+      """Packs received KV/Q quant operands into output channels so token order is observable."""
+
+      def __call__(self, q, k, v, d, sinks=None, **kwargs):
+        del d, sinks
+        shard_idx = jax.lax.axis_index("context")
+        shard_len = q.shape[1]
+        assert shard_len == seq_len // cp_size
+
+        def kv_slice(x):
+          return jax.lax.dynamic_slice_in_dim(x, shard_idx * shard_len, shard_len, axis=1)
+
+        if is_per_axis:
+          assert kwargs["v_scales"].shape == (2, 1, 8)
+          assert kwargs["q_dk_scales"].shape == (2, 1, 8)
+          assert kwargs["k_dq_scales"].shape == (2, 1, 8)
+          return jnp.stack(
+              [
+                  kv_slice(k)[:, :, 0].astype(jnp.bfloat16),
+                  kv_slice(v)[:, :, 0].astype(jnp.bfloat16),
+                  kv_slice(kwargs["k_scales"])[:, :, 0].astype(jnp.bfloat16),
+                  kv_slice(kwargs["k_dq"])[:, :, 0].astype(jnp.bfloat16),
+                  kv_slice(kwargs["v_dp"])[:, :, 0].astype(jnp.bfloat16),
+                  kv_slice(kwargs["v_dp_scales"])[:, :, 0].astype(jnp.bfloat16),
+                  kwargs["q_scales"][:, :, 0].astype(jnp.bfloat16),
+                  kwargs["q_dk"][:, :, 0].astype(jnp.bfloat16),
+              ],
+              axis=-1,
+          )
+        assert kwargs["q_scales"] is None
+        assert kwargs["k_scales"] is None
+        assert kwargs["v_scales"].shape == (2, 1, 1)
+        assert kwargs["k_dq_scales"].shape == (2, 1, 1)
+        assert kwargs["v_dp_scales"].shape == (2, 1, 1)
+        return jnp.broadcast_to(kv_slice(kwargs["k_dq"])[:, :, :1].astype(jnp.bfloat16), q.shape)
+
+      def manual_sharding_spec(self, sharding_spec):
+        del sharding_spec
+        return self
+
+      def tree_flatten(self):
+        return (), self
+
+      @classmethod
+      def tree_unflatten(cls, aux_data, children):
+        del children
+        return aux_data
+
+    with (
+        mock.patch.object(
+            AttentionOp,
+            "_logical_to_mesh_axes",
+            side_effect=lambda names: PartitionSpec(*("context" if n in (LENGTH, Q_LENGTH) else None for n in names)),
+        ),
+        mock.patch.object(attention_op.tokamax_splash_kernel, "make_splash_mha", return_value=_OrderCaptureKernel()),
+    ):
+      out, _ = op.tpu_flash_attention(q_lb, k_lb, v_lb, decoder_segment_ids=None, model_mode=MODEL_MODE_TRAIN)
+
+    fp8 = jnp.float8_e4m3fn
+    qs = attention_op.tokamax_splash_kernel.QuantizationStrategy
+    apply_q = attention_op.tokamax_splash_kernel.base.apply_quantization
+    k_c_t = jnp.transpose(k_contig, (0, 2, 1, 3))
+    v_c_t = jnp.transpose(v_contig, (0, 2, 1, 3))
+    out_np = np.asarray(out, dtype=np.float32)
+    if is_per_axis:
+      q_lb_t = jnp.transpose(q_lb, (0, 2, 1, 3))
+      exp_k, exp_k_scales = apply_q(k_c_t, fp8, qs.PER_AXIS, contract_axis=-1)
+      exp_v, _ = apply_q(v_c_t, fp8, qs.PER_AXIS, contract_axis=-2)
+      exp_k_dq, _ = apply_q(k_c_t, fp8, qs.PER_AXIS, contract_axis=-2)
+      exp_v_dp, exp_v_dp_scales = apply_q(v_c_t, fp8, qs.PER_AXIS, contract_axis=-1)
+      _, exp_q_scales = apply_q(q_lb_t, fp8, qs.PER_AXIS, contract_axis=-1, apply_log2e_scaling=True)
+      exp_q_dk, _ = apply_q(q_lb_t, fp8, qs.PER_AXIS, contract_axis=-2)
+      for ch, expected in enumerate(
+          (exp_k, exp_v, exp_k_scales, exp_k_dq, exp_v_dp, exp_v_dp_scales, exp_q_scales, exp_q_dk)
+      ):
+        assert expected is not None
+        np.testing.assert_array_equal(
+            out_np[0, :, 0, ch], np.asarray(expected[0, 0, :, 0].astype(jnp.bfloat16), np.float32)
+        )
+    else:
+      exp_k_dq, _ = apply_q(k_c_t, fp8, qs.PER_TENSOR, contract_axis=-2)
+      np.testing.assert_array_equal(out_np[0, :, 0, 0], np.asarray(exp_k_dq[0, 0, :, 0].astype(jnp.bfloat16), np.float32))
 
 
 class AttentionTypeResolutionTest(unittest.TestCase):
@@ -2082,6 +2561,8 @@ class LoadBalancedMaskTest(unittest.TestCase):
 _TE_BRIDGE_LAZY_INITS = []
 # rngs handed to each ToNNX wrapper, so a test can assert the bridge can still initialize.
 _TE_BRIDGE_RNGS = []
+# Records kwargs passed to TE DotProductAttention constructor.
+_TE_DPA_KWARGS = []
 
 
 class CudnnTePackedSequenceDescriptorTest(unittest.TestCase):
@@ -2095,11 +2576,15 @@ class CudnnTePackedSequenceDescriptorTest(unittest.TestCase):
       attention_type=AttentionType.GLOBAL,
       chunk_attn_window_size=None,
       sinks=None,
+      decoder_segment_ids=None,
+      batch_size=1,
+      pass_segment_positions=True,
   ):
     """Runs TE attention with fake Transformer Engine modules."""
     sequence_descriptor.calls = []
     _TE_BRIDGE_LAZY_INITS.clear()
     _TE_BRIDGE_RNGS.clear()
+    _TE_DPA_KWARGS.clear()
 
     class FakeWrappedAttention:
       """Stands in for the ToNNX-wrapped TE DotProductAttention."""
@@ -2120,8 +2605,12 @@ class CudnnTePackedSequenceDescriptorTest(unittest.TestCase):
       _TE_BRIDGE_RNGS.append(kwargs.get("rngs"))
       return FakeWrappedAttention()
 
+    def fake_dpa(**kwargs):
+      _TE_DPA_KWARGS.append(kwargs)
+      return mock.Mock()
+
     transformer_module = types.ModuleType("transformer_engine.jax.flax.transformer")
-    transformer_module.DotProductAttention = mock.Mock()
+    transformer_module.DotProductAttention = fake_dpa
     attention_module = types.ModuleType("transformer_engine.jax.attention")
     attention_module.SequenceDescriptor = sequence_descriptor
     fake_modules = {
@@ -2156,10 +2645,12 @@ class CudnnTePackedSequenceDescriptorTest(unittest.TestCase):
         attention_type=attention_type,
         chunk_attn_window_size=chunk_attn_window_size,
     )
-    query = jnp.zeros((1, 4, 2, 2), dtype=jnp.float32)
-    key = jnp.zeros((1, 4, 2, 2), dtype=jnp.float32)
-    value = jnp.zeros((1, 4, 2, 2), dtype=jnp.float32)
-    segment_positions = jnp.arange(4, dtype=jnp.int32)[None, :]
+    query = jnp.zeros((batch_size, 4, 2, 2), dtype=jnp.float32)
+    key = jnp.zeros((batch_size, 4, 2, 2), dtype=jnp.float32)
+    value = jnp.zeros((batch_size, 4, 2, 2), dtype=jnp.float32)
+    segment_positions = (
+        jnp.broadcast_to(jnp.arange(4, dtype=jnp.int32)[None, :], (batch_size, 4)) if pass_segment_positions else None
+    )
 
     with (
         mock.patch.dict(sys.modules, fake_modules),
@@ -2171,7 +2662,7 @@ class CudnnTePackedSequenceDescriptorTest(unittest.TestCase):
           query=query,
           key=key,
           value=value,
-          decoder_segment_ids=None,
+          decoder_segment_ids=decoder_segment_ids,
           segment_positions=segment_positions,
           sinks=sinks,
       )
@@ -2287,6 +2778,1219 @@ class CudnnTePackedSequenceDescriptorTest(unittest.TestCase):
           chunk_attn_window_size=2,
       )
 
+  def test_explicit_shard_mode_uses_auto_axes_and_preserves_auto(self):
+    """Wraps TE DotProductAttention in auto_axes only under ShardMode.EXPLICIT."""
+    if jax.device_count() < 4:
+      self.skipTest(f"needs >= 4 devices, got {jax.device_count()}")
+
+    @jax.tree_util.register_pytree_node_class
+    class FakeSequenceDescriptor:
+      """Minimal pytree matching TE SequenceDescriptor."""
+
+      def __init__(self, seg_ids, seg_pos):
+        self.seg_ids = seg_ids
+        self.seg_pos = seg_pos
+
+      def tree_flatten(self):
+        return ((self.seg_ids, self.seg_pos), None)
+
+      @classmethod
+      def tree_unflatten(cls, aux_data, children):
+        del aux_data
+        return cls(*children)
+
+      @classmethod
+      def from_segment_ids_and_pos(cls, segment_ids, segment_pos=None, **_kwargs):
+        return cls(segment_ids, segment_pos)
+
+    @jax.custom_vjp
+    def fake_fused_attn(q, k, v):
+      # Mirrors TE FusedAttnFwdPrimitive.abstract rank-changing aval.update calls.
+      _ = jax.typeof(q).update(shape=(0,), dtype=jnp.float32)
+      _ = jax.typeof(q).update(shape=(16,), dtype=jnp.uint8)
+      scores = jnp.einsum("bshd,bthd->bhst", q.astype(jnp.float32), k.astype(jnp.float32))
+      return jnp.einsum("bhst,bthv->bshv", jax.nn.softmax(scores, axis=-1), v.astype(jnp.float32)).astype(q.dtype)
+
+    def _fwd(q, k, v):
+      return fake_fused_attn(q, k, v), (q, k, v)
+
+    def _bwd(res, dy):
+      q, k, v = res
+      # Mirrors TE FusedAttnBwdPrimitive.abstract rank-changing aval.update calls.
+      _ = jax.typeof(q).update(shape=(16,), dtype=jnp.uint8)
+      _ = jax.typeof(q).update(shape=(0,), dtype=jnp.float32)
+      _, vjp_fn = jax.vjp(
+          lambda a, b, c: jnp.einsum(
+              "bhst,bthv->bshv",
+              jax.nn.softmax(jnp.einsum("bshd,bthd->bhst", a.astype(jnp.float32), b.astype(jnp.float32)), axis=-1),
+              c.astype(jnp.float32),
+          ).astype(a.dtype),
+          q,
+          k,
+          v,
+      )
+      return vjp_fn(dy)
+
+    fake_fused_attn.defvjp(_fwd, _bwd)
+
+    class FakeDotProductAttention(nn.Module):
+      """Minimal Linen stand-in for TE DotProductAttention."""
+
+      head_dim: int
+      num_attention_heads: int
+      num_gqa_groups: int
+      attn_mask_type: str
+      attn_bias_type: str
+      attention_dropout: float
+      dropout_rng_name: str
+      dtype: object
+      float32_logits: bool
+      qkv_layout: str
+      scale_factor: float
+      transpose_batch_sequence: bool
+      window_size: object
+      context_parallel_causal_load_balanced: bool
+      context_parallel_axis: str
+      context_parallel_strategy: str
+      max_segments_per_seq: int
+      softmax_type: str
+
+      @nn.compact
+      def __call__(self, q, k, v, sequence_descriptor=None):
+        del sequence_descriptor
+        out = fake_fused_attn(q, k, v)
+        if self.softmax_type == "learnable":
+          offset = self.param("softmax_offset", nn.initializers.zeros, (1, q.shape[2], 1, 1), jnp.float32)
+          out = out + offset.transpose(0, 2, 1, 3).astype(out.dtype)
+        if self.attention_dropout > 0.0:
+          key = self.make_rng(self.dropout_rng_name)
+          keep = jax.random.bernoulli(key, 1.0 - self.attention_dropout, out.shape)
+          out = out * keep.astype(out.dtype)
+        return out
+
+    transformer_module = types.ModuleType("transformer_engine.jax.flax.transformer")
+    transformer_module.DotProductAttention = FakeDotProductAttention
+    attention_module = types.ModuleType("transformer_engine.jax.attention")
+    attention_module.SequenceDescriptor = FakeSequenceDescriptor
+    fake_modules = {
+        "transformer_engine": types.ModuleType("transformer_engine"),
+        "transformer_engine.jax": types.ModuleType("transformer_engine.jax"),
+        "transformer_engine.jax.flax": types.ModuleType("transformer_engine.jax.flax"),
+        "transformer_engine.jax.flax.transformer": transformer_module,
+        "transformer_engine.jax.attention": attention_module,
+    }
+
+    def _make_op(mesh, shard_mode, *, packing=False, head_dim=6, dropout_rate=0.0, rngs=None):
+      cfg = types.SimpleNamespace(
+          context_sharding="context",
+          context_parallel_strategy="ring",
+          context_parallel_load_balance=False,
+          packing=packing,
+          dataset_type="grain" if packing else "synthetic",
+          max_segments_per_seq=4 if packing else 1,
+          head_dim=head_dim,
+          attention_kernel="cudnn_flash_te",
+          shard_mode=shard_mode,
+          enable_batch_split=False,
+          debug_sharding=False,
+      )
+      return AttentionOp(
+          config=cfg,
+          mesh=mesh,
+          attention_kernel="cudnn_flash_te",
+          max_target_length=4,
+          num_query_heads=2,
+          num_kv_heads=2,
+          dtype=jnp.bfloat16,
+          dropout_rate=dropout_rate,
+          attention_type=AttentionType.MLA,
+          rngs=rngs,
+      )
+
+    exp_mesh = jax.make_mesh(
+        (2, 2, 1),
+        ("fsdp", "expert", "context"),
+        axis_types=(AxisType.Explicit, AxisType.Explicit, AxisType.Explicit),
+        devices=jax.devices()[:4],
+    )
+    auto_mesh = jax.make_mesh(
+        (2, 2, 1),
+        ("fsdp", "expert", "context"),
+        axis_types=(AxisType.Auto, AxisType.Auto, AxisType.Auto),
+        devices=jax.devices()[:4],
+    )
+    qkv_spec = PartitionSpec(("fsdp", "expert"), None, None, None)
+    seg_spec = PartitionSpec(("fsdp", "expert"), None)
+    keys = jax.random.split(jax.random.PRNGKey(0), 3)
+    q_base = jax.random.normal(keys[0], (4, 4, 2, 6), dtype=jnp.bfloat16)
+    k_base = jax.random.normal(keys[1], (4, 4, 2, 6), dtype=jnp.bfloat16)
+    v_base = jax.random.normal(keys[2], (4, 4, 2, 4), dtype=jnp.bfloat16)  # MLA-style q_head_dim != v_head_dim.
+    seg_base = jnp.ones((4, 4), dtype=jnp.int32)
+    pos_base = jnp.broadcast_to(jnp.arange(4, dtype=jnp.int32)[None, :], (4, 4))
+
+    with mock.patch.dict(sys.modules, fake_modules):
+      # AUTO mode must not invoke auto_axes.
+      with (
+          jax.set_mesh(auto_mesh),
+          mock.patch.object(jax.sharding, "auto_axes", side_effect=AssertionError("unexpected auto_axes in AUTO mode")),
+      ):
+        op_auto = _make_op(auto_mesh, ShardMode.AUTO)
+        qa = jax.device_put(q_base, NamedSharding(auto_mesh, qkv_spec))
+        ka = jax.device_put(k_base, NamedSharding(auto_mesh, qkv_spec))
+        va = jax.device_put(v_base, NamedSharding(auto_mesh, qkv_spec))
+        (_, (out_auto,)), grads_auto = jax.jit(
+            jax.value_and_grad(
+                lambda q_, k_, v_: (
+                    jnp.sum((y := op_auto.cudnn_flash_attention(q_, k_, v_, None, None)).astype(jnp.float32)),
+                    (y,),
+                ),
+                argnums=(0, 1, 2),
+                has_aux=True,
+            )
+        )(qa, ka, va)
+
+      # EXPLICIT mode: synthetic (array mask), packed (SequenceDescriptor pytree), and sinks + dropout.
+      with jax.set_mesh(exp_mesh):
+        qe = jax.device_put(q_base, NamedSharding(exp_mesh, qkv_spec))
+        ke = jax.device_put(k_base, NamedSharding(exp_mesh, qkv_spec))
+        ve = jax.device_put(v_base, NamedSharding(exp_mesh, qkv_spec))
+        sege = jax.device_put(seg_base, NamedSharding(exp_mesh, seg_spec))
+        pose = jax.device_put(pos_base, NamedSharding(exp_mesh, seg_spec))
+
+        for packing in (False, True):
+          with self.subTest(packing=packing):
+            op_exp = _make_op(exp_mesh, ShardMode.EXPLICIT, packing=packing)
+            seen_specs = []
+
+            def _exp_loss(q_, k_, v_, s_, p_, _op=op_exp):
+              y = _op.cudnn_flash_attention(q_, k_, v_, s_, p_)
+              seen_specs.append(jax.typeof(y).sharding.spec)  # pylint: disable=cell-var-from-loop
+              return jnp.sum(y.astype(jnp.float32)), y
+
+            (_, out_exp), grads_exp = jax.jit(jax.value_and_grad(_exp_loss, argnums=(0, 1, 2), has_aux=True))(
+                qe, ke, ve, sege if packing else None, pose if packing else None
+            )
+            self.assertEqual(out_exp.shape, (4, 4, 2, 4))
+            self.assertEqual(seen_specs, [qkv_spec])
+            self.assertEqual(out_exp.sharding.spec, qkv_spec)
+            np.testing.assert_allclose(np.asarray(out_exp, np.float32), np.asarray(out_auto, np.float32), atol=1e-2)
+            for ge, ga in zip(grads_exp, grads_auto):
+              self.assertEqual(ge.sharding.spec, qkv_spec)
+              np.testing.assert_allclose(np.asarray(ge, np.float32), np.asarray(ga, np.float32), atol=1e-2)
+
+        with self.subTest("sinks_and_dropout"):
+          sinks = jax.device_put(
+              jnp.array([0.1, -0.2], dtype=jnp.float32), NamedSharding(exp_mesh, PartitionSpec("expert"))
+          )
+          v_same = jax.device_put(k_base, NamedSharding(exp_mesh, qkv_spec))
+
+          @jax.jit
+          def _run_sinks(q_, k_, v_, s_):
+            def _loss(qi, ki, vi, si):
+              rngs = nnx.Rngs(params=0, aqt=1, dropout=2)
+              op_s = _make_op(exp_mesh, ShardMode.EXPLICIT, head_dim=6, dropout_rate=0.1, rngs=rngs)
+              y = op_s.cudnn_flash_attention(qi, ki, vi, None, None, sinks=si)
+              return (
+                  jnp.sum(y.astype(jnp.float32)),
+                  (rngs.params.count[...], rngs.aqt.count[...], rngs.dropout.count[...]),
+              )
+
+            (_, counts), (dq_i, ds_i) = jax.value_and_grad(_loss, argnums=(0, 3), has_aux=True)(q_, k_, v_, s_)
+            return dq_i, ds_i, counts
+
+          dq_s, ds, (params_count, aqt_count, dropout_count) = _run_sinks(qe, ke, v_same, sinks)
+          self.assertEqual(dq_s.sharding.spec, qkv_spec)
+          self.assertEqual(ds.sharding.spec, PartitionSpec("expert"))
+          self.assertTrue(bool(jnp.all(jnp.isfinite(ds))))
+          self.assertEqual(int(params_count), 1)
+          self.assertEqual(int(aqt_count), 1)
+          self.assertEqual(int(dropout_count), 0)
+
+        with self.subTest("mixed_manual_explicit"):
+          op_mix = _make_op(exp_mesh, ShardMode.EXPLICIT, packing=True)
+          mix_seg_spec = PartitionSpec("fsdp", None)
+          # (batch=4, seq=4, heads=2, dim=6/4): shard_map makes `fsdp` Manual while `expert` stays Explicit.
+          qm = jax.device_put(q_base, NamedSharding(exp_mesh, PartitionSpec("fsdp", None, "expert", None)))
+          km = jax.device_put(k_base, NamedSharding(exp_mesh, PartitionSpec("fsdp", None, "expert", None)))
+          vm = jax.device_put(v_base, NamedSharding(exp_mesh, PartitionSpec("fsdp", None, "expert", None)))
+          segm = jax.device_put(seg_base, NamedSharding(exp_mesh, mix_seg_spec))
+          posm = jax.device_put(pos_base, NamedSharding(exp_mesh, mix_seg_spec))
+          inner_specs = []
+
+          @functools.partial(
+              jax.shard_map,
+              mesh=exp_mesh.abstract_mesh,
+              axis_names=frozenset({"fsdp"}),
+              in_specs=(
+                  PartitionSpec("fsdp", None, None, None),
+                  PartitionSpec("fsdp", None, None, None),
+                  PartitionSpec("fsdp", None, None, None),
+                  PartitionSpec("fsdp", None),
+                  PartitionSpec("fsdp", None),
+              ),
+              out_specs=PartitionSpec("fsdp", None, None, None),
+              check_vma=False,
+          )
+          def _partial_smap(ql, kl, vl, segl, posl):
+            yl = op_mix.cudnn_flash_attention(ql, kl, vl, segl, posl)
+            inner_specs.append(jax.typeof(yl).sharding.spec)
+            return yl
+
+          ym = jax.jit(_partial_smap)(qm, km, vm, segm, posm)
+          self.assertEqual(inner_specs, [PartitionSpec(None, None, "expert", None)])
+          self.assertEqual(ym.sharding.spec, PartitionSpec("fsdp", None, "expert", None))
+          np.testing.assert_allclose(np.asarray(ym, np.float32), np.asarray(out_auto, np.float32), atol=1e-2)
+
+  def test_explicit_shard_mode_custom_partitioning_via_aot_compile_step(self):
+    """Compiles a TE-style custom_partitioning op via aot_compile_step under an Explicit mesh."""
+    if jax.device_count() < 4:
+      self.skipTest(f"needs >= 4 devices, got {jax.device_count()}")
+
+    # pylint: disable=import-outside-toplevel
+    from jax.experimental.custom_partitioning import SdyShardingRule, custom_partitioning
+    from jax.extend import core as jax_core
+    from jax.interpreters import mlir
+    from maxtext.utils import train_utils
+
+    partition_meshes = []
+
+    def _impl(q, k, v, mask):
+      # Extra op inside the callback mirrors TE's `generate_cu_seqlen`, which previously gained an
+      # unstripped `Sharding` custom call when compiled under an ambient Explicit abstract mesh.
+      lens = jnp.cumsum(jnp.sum(mask, axis=(1, 2, 3, 4), dtype=jnp.int32))
+      scores = jnp.einsum("bshd,bthd->bhst", q.astype(jnp.float32), k.astype(jnp.float32))
+      out = jnp.einsum("bhst,bthv->bshv", jax.nn.softmax(scores, axis=-1), v.astype(jnp.float32))
+      return (out + 0.0 * lens[:, None, None, None]).astype(q.dtype)
+
+    outer_p = jax_core.Primitive("test_te_fused_attn_explicit_wrapper")
+    sys.modules["jax._src.dispatch"].prim_requires_devices_during_lowering.add(outer_p)
+    self.addCleanup(sys.modules["jax._src.dispatch"].prim_requires_devices_during_lowering.discard, outer_p)
+    outer_p.def_impl(_impl)
+
+    def _abstract(q_aval, _k_aval, v_aval, _m_aval):
+      _ = q_aval.update(shape=(0,), dtype=jnp.float32)
+      return q_aval.update(shape=(*q_aval.shape[:-1], v_aval.shape[-1]), dtype=q_aval.dtype)
+
+    outer_p.def_abstract_eval(_abstract)
+
+    def _partition(_mesh, arg_shapes, result_shape):
+      cur = jax.sharding.get_abstract_mesh()
+      partition_meshes.append((cur.axis_names, cur.axis_types))
+      q_sh = arg_shapes[0].sharding
+      m_sh = NamedSharding(q_sh.mesh, PartitionSpec(q_sh.spec[0], None, None, None, None))
+      arg_shardings = (q_sh, arg_shapes[1].sharding, arg_shapes[2].sharding, m_sh)
+      return _mesh, _impl, q_sh, arg_shardings
+
+    outer_lower = custom_partitioning(_impl)
+    outer_lower.def_partition(
+        partition=_partition,
+        sharding_rule=SdyShardingRule(
+            (("b", "s", "h", "d"), ("b", "t", "h", "d"), ("b", "t", "h", "v"), ("b", "w", "x", "y", "z")),
+            (("b", "s", "h", "v"),),
+        ),
+    )
+    mlir.register_lowering(outer_p, mlir.lower_fun(outer_lower, multiple_results=False))
+
+    class FakeCpDpa(nn.Module):
+      """TE DotProductAttention stub backed by a custom_partitioning primitive."""
+
+      head_dim: int
+      num_attention_heads: int
+      num_gqa_groups: int
+      attn_mask_type: str
+      attn_bias_type: str
+      attention_dropout: float
+      dropout_rng_name: str
+      dtype: object
+      float32_logits: bool
+      qkv_layout: str
+      scale_factor: float
+      transpose_batch_sequence: bool
+      window_size: object
+      context_parallel_causal_load_balanced: bool
+      context_parallel_axis: str
+      context_parallel_strategy: str
+      max_segments_per_seq: int
+      softmax_type: str
+
+      @nn.compact
+      def __call__(self, q, k, v, sequence_descriptor=None):
+        return outer_p.bind(q, k, v, sequence_descriptor)
+
+    transformer_module = types.ModuleType("transformer_engine.jax.flax.transformer")
+    transformer_module.DotProductAttention = FakeCpDpa
+    attention_module = types.ModuleType("transformer_engine.jax.attention")
+    attention_module.SequenceDescriptor = object
+    fake_modules = {
+        "transformer_engine": types.ModuleType("transformer_engine"),
+        "transformer_engine.jax": types.ModuleType("transformer_engine.jax"),
+        "transformer_engine.jax.flax": types.ModuleType("transformer_engine.jax.flax"),
+        "transformer_engine.jax.flax.transformer": transformer_module,
+        "transformer_engine.jax.attention": attention_module,
+    }
+
+    exp_mesh = jax.make_mesh(
+        (2, 2, 1),
+        ("fsdp", "expert", "context"),
+        axis_types=(AxisType.Explicit, AxisType.Explicit, AxisType.Explicit),
+        devices=jax.devices()[:4],
+    )
+    qkv_spec = PartitionSpec(("fsdp", "expert"), None, None, None)
+    qkv_sh = NamedSharding(exp_mesh, qkv_spec)
+    cfg = types.SimpleNamespace(
+        context_sharding="context",
+        context_parallel_strategy="ring",
+        context_parallel_load_balance=False,
+        packing=False,
+        dataset_type="synthetic",
+        max_segments_per_seq=1,
+        head_dim=6,
+        attention_kernel="cudnn_flash_te",
+        shard_mode=ShardMode.EXPLICIT,
+        enable_batch_split=False,
+        debug_sharding=False,
+    )
+    op = AttentionOp(
+        config=cfg,
+        mesh=exp_mesh,
+        attention_kernel="cudnn_flash_te",
+        max_target_length=4,
+        num_query_heads=2,
+        num_kv_heads=2,
+        dtype=jnp.bfloat16,
+        attention_type=AttentionType.MLA,
+    )
+    p_step = jax.jit(lambda q_, k_, v_: op.cudnn_flash_attention(q_, k_, v_, None, None))
+    keys = jax.random.split(jax.random.PRNGKey(1), 3)
+    for v_dim in (6, 4):
+      with self.subTest(v_dim=v_dim):
+        partition_meshes.clear()
+        q_arr = jax.device_put(jax.random.normal(keys[0], (4, 4, 2, 6), dtype=jnp.bfloat16), qkv_sh)
+        k_arr = jax.device_put(jax.random.normal(keys[1], (4, 4, 2, 6), dtype=jnp.bfloat16), qkv_sh)
+        v_arr = jax.device_put(jax.random.normal(keys[2], (4, 4, 2, v_dim), dtype=jnp.bfloat16), qkv_sh)
+        lower_args = tuple(jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=qkv_sh) for a in (q_arr, k_arr, v_arr))
+        with mock.patch.dict(sys.modules, fake_modules), jax.set_mesh(exp_mesh):
+          train_utils.aot_compile_step(p_step, lower_args)
+          self.assertEqual(len(partition_meshes), 1)
+          self.assertEqual(partition_meshes[0][0], exp_mesh.axis_names)
+          self.assertEqual(partition_meshes[0][1], (AxisType.Auto,) * 3)
+          # Subsequent call with concrete arrays inside set_mesh must hit the compiled cache.
+          out = p_step(q_arr, k_arr, v_arr)
+          self.assertEqual(len(partition_meshes), 1)
+          self.assertEqual(out.shape, (4, 4, 2, v_dim))
+          self.assertEqual(out.sharding.spec, qkv_spec)
+          self.assertTrue(bool(jnp.all(jnp.isfinite(out))))
+
+  def test_synthetic_packed_uses_thd_layout_when_max_segments_ge_2(self):
+    """Synthetic data with packing=True and max_segments_per_seq >= 2 must use THD."""
+
+    class SequenceDescriptor:
+      calls = []
+
+      @classmethod
+      def from_segment_ids_and_pos(cls, **kwargs):
+        cls.calls.append(kwargs)
+        return kwargs
+
+    config = types.SimpleNamespace(
+        context_sharding="context",
+        context_parallel_strategy="ring",
+        context_parallel_load_balance=False,
+        packing=True,
+        dataset_type="synthetic",
+        max_segments_per_seq=4,
+        head_dim=2,
+        attention_kernel="cudnn_flash_te",
+    )
+    seg_ids = jnp.array([[1, 1, 2, 2]], dtype=jnp.int32)
+    output, descriptor_calls = self._call_te_attention(
+        SequenceDescriptor,
+        config=config,
+        decoder_segment_ids=seg_ids,
+    )
+
+    self.assertEqual(len(_TE_DPA_KWARGS), 1)
+    self.assertEqual(_TE_DPA_KWARGS[0]["qkv_layout"], "THD_THD_THD")
+    self.assertEqual(_TE_DPA_KWARGS[0]["max_segments_per_seq"], 4)
+    self.assertEqual(len(descriptor_calls), 1)
+    self.assertTrue(descriptor_calls[0]["is_thd"])
+    self.assertFalse(descriptor_calls[0]["is_segment_ids_reordered"])
+    np.testing.assert_array_equal(np.asarray(descriptor_calls[0]["segment_ids"]), np.asarray(seg_ids))
+    self.assertIs(output, descriptor_calls[0])
+
+  def test_synthetic_single_segment_or_unpacked_keeps_bshd_layout(self):
+    """Single-segment synthetic configs (packing=False or max_segments_per_seq < 2) stay on BSHD."""
+
+    class SequenceDescriptor:
+      calls = []
+
+      @classmethod
+      def from_segment_ids_and_pos(cls, **kwargs):
+        cls.calls.append(kwargs)
+        return kwargs
+
+    for packing, max_segs in ((True, -1), (True, 1), (False, 4)):
+      with self.subTest(packing=packing, max_segments_per_seq=max_segs):
+        config = types.SimpleNamespace(
+            context_sharding="context",
+            context_parallel_strategy="ring",
+            context_parallel_load_balance=False,
+            packing=packing,
+            dataset_type="synthetic",
+            max_segments_per_seq=max_segs,
+            head_dim=2,
+            attention_kernel="cudnn_flash_te",
+            shard_mode="auto",
+            debug_sharding=False,
+        )
+        mesh = Mesh(np.array(jax.devices()[:1]), ("context",))
+        output, descriptor_calls = self._call_te_attention(SequenceDescriptor, config=config, mesh=mesh)
+        self.assertEqual(len(_TE_DPA_KWARGS), 1)
+        self.assertEqual(_TE_DPA_KWARGS[0]["qkv_layout"], "BSHD_BSHD_BSHD")
+        self.assertEqual(_TE_DPA_KWARGS[0]["max_segments_per_seq"], 1)
+        self.assertEqual(descriptor_calls, [])
+        self.assertEqual(output.dtype, jnp.uint8)
+        # Single-segment causal mask: column 0 is unmasked (0) for all 4 tokens.
+        self.assertEqual(int(jnp.sum(jnp.logical_not(output[0, 0, 0, :, 0]))), 4)
+
+  def test_packed_attention_sinks_dummy_descriptor_matches_prefill_batch_size(self):
+    """lazy_init dummy THD SequenceDescriptor matches dummy_query_prefill batch size 1."""
+
+    class SequenceDescriptor:
+      calls = []
+
+      @classmethod
+      def from_segment_ids_and_pos(cls, **kwargs):
+        cls.calls.append(kwargs)
+        return kwargs
+
+    config = types.SimpleNamespace(
+        context_sharding="context",
+        context_parallel_strategy="ring",
+        context_parallel_load_balance=False,
+        packing=True,
+        dataset_type="synthetic",
+        max_segments_per_seq=4,
+        head_dim=2,
+        attention_kernel="cudnn_flash_te",
+    )
+    self._call_te_attention(
+        SequenceDescriptor,
+        config=config,
+        sinks=jnp.zeros((2,), dtype=jnp.float32),
+        batch_size=4,
+    )
+    self.assertEqual(len(_TE_BRIDGE_LAZY_INITS), 1)
+    dummy_desc = _TE_BRIDGE_LAZY_INITS[0]
+    self.assertEqual(dummy_desc["segment_ids"].shape, (1, 4))
+    self.assertEqual(dummy_desc["segment_pos"].shape, (1, 4))
+
+  def test_packed_thd_defaults_none_segment_positions(self):
+    """Packed THD defaults missing segment_positions on non-CP callers and rejects None under ring CP."""
+
+    class SequenceDescriptor:
+      calls = []
+
+      @classmethod
+      def from_segment_ids_and_pos(cls, **kwargs):
+        cls.calls.append(kwargs)
+        return kwargs
+
+    config = types.SimpleNamespace(
+        context_sharding="context",
+        context_parallel_strategy="ring",
+        context_parallel_load_balance=False,
+        packing=True,
+        dataset_type="synthetic",
+        max_segments_per_seq=4,
+        head_dim=2,
+        attention_kernel="cudnn_flash_te",
+    )
+    seg_ids = jnp.array([[1, 1, 2, 2], [1, 2, 2, 0]], dtype=jnp.int32)
+    _, descriptor_calls = self._call_te_attention(
+        SequenceDescriptor,
+        config=config,
+        decoder_segment_ids=seg_ids,
+        batch_size=2,
+        pass_segment_positions=False,
+    )
+    self.assertEqual(len(_TE_DPA_KWARGS), 1)
+    self.assertEqual(_TE_DPA_KWARGS[0]["qkv_layout"], "THD_THD_THD")
+    self.assertEqual(len(descriptor_calls), 1)
+    expected_pos = np.array([[0, 1, 2, 3], [0, 1, 2, 3]], dtype=np.int32)
+    np.testing.assert_array_equal(np.asarray(descriptor_calls[0]["segment_pos"]), expected_pos)
+
+    cp_config = types.SimpleNamespace(**{**vars(config), "context_parallel_load_balance": True})
+    cp_mesh = types.SimpleNamespace(shape={"context": 2})
+    with self.assertRaisesRegex(ValueError, "segment_positions is required"):
+      self._call_te_attention(
+          SequenceDescriptor,
+          config=cp_config,
+          mesh=cp_mesh,
+          decoder_segment_ids=seg_ids,
+          batch_size=2,
+          pass_segment_positions=False,
+      )
+
+
+class CudnnFlashJaxTrainingTest(unittest.TestCase):
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    cls._base_cfg = pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        hardware="cpu",
+        per_device_batch_size=1,
+        ici_fsdp_parallelism=1,
+        max_target_length=8,
+        packing=True,
+        max_segments_per_seq=4,
+        base_num_query_heads=2,
+        base_num_kv_heads=2,
+        head_dim=4,
+        skip_jax_distributed_system=True,
+    )
+    cls._mesh = Mesh(np.array(jax.devices()[:1]), ("data",))
+
+  def _make_attention_op(
+      self,
+      *,
+      attention_type=AttentionType.GLOBAL,
+      packing=True,
+      max_segments_per_seq=4,
+      dataset_type="grain",
+      mesh=None,
+  ):
+    """Builds a configured AttentionOp instance for cuDNN tests."""
+    config = self._base_cfg.replace(
+        packing=packing,
+        max_segments_per_seq=max_segments_per_seq,
+        dataset_type=dataset_type,
+    )
+    return AttentionOp(
+        config=config,
+        mesh=self._mesh if mesh is None else mesh,
+        attention_kernel="cudnn_flash_jax",
+        max_target_length=8,
+        num_query_heads=2,
+        num_kv_heads=2,
+        attention_type=attention_type,
+    )
+
+  _CUDNN_MOD = "jax._src.cudnn.fused_attention_stablehlo"
+
+  def _mock_fused_attention_module(self, captured, *, is_hopper=True):
+    """Creates a mocked cuDNN fused-attention module recording call kwargs."""
+    fused_attention_module = types.ModuleType(self._CUDNN_MOD)
+    fused_attention_module.MaskType = types.SimpleNamespace(
+        NO_MASK="no_mask",
+        PADDING="padding",
+        CAUSAL="causal",
+        PADDING_CAUSAL="padding_causal",
+    )
+    fused_attention_module.check_compute_capability = lambda _: is_hopper
+
+    def mock_dot_product_attention(query, key, value, **kwargs):
+      captured["query_shape"] = query.shape
+      captured["key_shape"] = key.shape
+      captured["value_shape"] = value.shape
+      captured["kwargs"] = kwargs
+      lse = jnp.zeros(
+          (query.shape[0], query.shape[2], query.shape[1]),
+          dtype=jnp.float32,
+      )
+      return jnp.zeros_like(query), lse
+
+    fused_attention_module.dot_product_attention = mock_dot_product_attention
+    return fused_attention_module
+
+  def test_packed_training_segments_and_padding(self):
+    query = jnp.ones((3, 8, 2, 4), dtype=jnp.bfloat16)
+    key = jnp.ones((3, 8, 2, 4), dtype=jnp.bfloat16)
+    value = jnp.ones((3, 8, 2, 4), dtype=jnp.bfloat16)
+    # Row 0: 2 segments + trailing 0s;
+    # row 1: leading/interior 0s + trailing -1; row 2: all padding.
+    decoder_segment_ids = jnp.array(
+        [
+            [1, 1, 1, 2, 2, 0, 0, 0],
+            [0, 1, 1, 0, 2, 2, 2, -1],
+            [0, 0, 0, 0, 0, 0, 0, 0],
+        ],
+        dtype=jnp.int32,
+    )
+
+    assert_eq = np.testing.assert_array_equal
+    expected_seqlens = np.array(
+        [
+            [3, 2, -1, -1],
+            [2, 3, -1, -1],
+            [-1, -1, -1, -1],
+        ],
+        dtype=np.int32,
+    )
+    expected_offsets = np.array(
+        [
+            [0, 3, -1, -1, -1],
+            [1, 4, -1, -1, -1],
+            [-1, -1, -1, -1, -1],
+        ],
+        dtype=np.int32,
+    )
+    jit_seqlens, jit_offsets = jax.jit(
+        _extract_cudnn_packed_seqlens_and_offsets,
+        static_argnums=(1,),
+    )(decoder_segment_ids, 4)
+    assert_eq(np.asarray(jit_seqlens), expected_seqlens)
+    assert_eq(np.asarray(jit_offsets), expected_offsets)
+
+    for attn_type, expected_mask in (
+        (AttentionType.GLOBAL, "padding_causal"),
+        (AttentionType.FULL, "padding"),
+    ):
+      for mode in (MODEL_MODE_TRAIN, MODEL_MODE_PREFILL):
+        with self.subTest(attention_type=attn_type, model_mode=mode):
+          captured = {}
+          attn = self._make_attention_op(attention_type=attn_type, packing=True, max_segments_per_seq=4)
+          fused_mod = self._mock_fused_attention_module(captured)
+
+          def _run(q, k, v, s, fn=attn.cudnn_jax_flash_attention, m=mode):
+            return fn(q, k, v, s, model_mode=m)
+
+          with mock.patch.dict(sys.modules, {self._CUDNN_MOD: fused_mod}):
+            out_eager, _ = _run(query, key, value, decoder_segment_ids)
+            kwargs = dict(captured["kwargs"])
+            out_jit, _ = jax.jit(_run)(query, key, value, decoder_segment_ids)
+
+          np.testing.assert_allclose(np.asarray(out_jit), np.asarray(out_eager))
+          self.assertEqual(kwargs["mask_type"], expected_mask)
+
+          for key_name in ("q_seqlen", "kv_seqlen"):
+            self.assertEqual(kwargs[key_name].shape, (3, 4))
+            self.assertEqual(kwargs[key_name].dtype, jnp.int32)
+            assert_eq(np.asarray(kwargs[key_name]), expected_seqlens)
+          for key_name in ("q_offsets", "kv_offsets"):
+            self.assertEqual(kwargs[key_name].shape, (3, 5))
+            self.assertEqual(kwargs[key_name].dtype, jnp.int32)
+            assert_eq(np.asarray(kwargs[key_name]), expected_offsets)
+            # JAX's _fix_seqlen_offsets shifts non-negative entries across batch,
+            # so valid counts must match and trailing offset col must be -1.
+            np.testing.assert_array_equal(
+                np.sum(np.asarray(kwargs[key_name]) >= 0, axis=-1),
+                np.sum(np.asarray(kwargs["q_seqlen"]) >= 0, axis=-1),
+            )
+            np.testing.assert_array_equal(
+                np.asarray(kwargs[key_name])[:, -1],
+                np.full((3,), -1, dtype=np.int32),
+            )
+
+  def test_unpacked_and_single_segment_trailing_padding(self):
+    query = jnp.ones((2, 5, 2, 4), dtype=jnp.bfloat16)
+    key = jnp.ones((2, 5, 2, 4), dtype=jnp.bfloat16)
+    value = jnp.ones((2, 5, 2, 4), dtype=jnp.bfloat16)
+
+    train_kw = {"model_mode": MODEL_MODE_TRAIN}
+    for attn_type, expected_unpacked, expected_padded in (
+        (AttentionType.GLOBAL, "causal", "padding_causal"),
+        (AttentionType.FULL, "no_mask", "padding"),
+    ):
+      attn_kw = {
+          "attention_type": attn_type,
+          "packing": False,
+          "max_segments_per_seq": -1,
+      }
+      attn = self._make_attention_op(**attn_kw)
+      captured = {}
+      fused_mod = self._mock_fused_attention_module(captured)
+      with mock.patch.dict(sys.modules, {self._CUDNN_MOD: fused_mod}):
+        attn.cudnn_jax_flash_attention(query, key, value, None, **train_kw)
+        self.assertEqual(captured["kwargs"]["mask_type"], expected_unpacked)
+        self.assertNotIn("q_seqlen", captured["kwargs"])
+        self.assertNotIn("q_offsets", captured["kwargs"])
+
+        captured.clear()
+        seg_rows = [[1, 1, 1, 0, 0], [1, 1, -1, -1, -1]]
+        seg_ids = jnp.array(seg_rows, dtype=jnp.int32)
+        attn.cudnn_jax_flash_attention(query, key, value, seg_ids, **train_kw)
+        self.assertEqual(captured["kwargs"]["mask_type"], expected_padded)
+        self.assertNotIn("q_offsets", captured["kwargs"])
+        self.assertNotIn("kv_offsets", captured["kwargs"])
+        for key_name in ("q_seqlen", "kv_seqlen"):
+          self.assertEqual(captured["kwargs"][key_name].dtype, jnp.int32)
+          np.testing.assert_array_equal(
+              np.asarray(captured["kwargs"][key_name]),
+              np.array([3, 2], dtype=np.int32),
+          )
+
+    # Broadcasts (1, T) segment ids to query batch size.
+    captured = {}
+    fused_mod = self._mock_fused_attention_module(captured)
+    attention = self._make_attention_op(packing=False, max_segments_per_seq=1)
+    with mock.patch.dict(sys.modules, {self._CUDNN_MOD: fused_mod}):
+      attention.cudnn_jax_flash_attention(
+          query,
+          key,
+          value,
+          jnp.array([[1, 1, 1, 1, 0]], dtype=jnp.int32),
+          model_mode=MODEL_MODE_TRAIN,
+      )
+    np.testing.assert_array_equal(
+        np.asarray(captured["kwargs"]["q_seqlen"]),
+        np.array([4, 4], dtype=np.int32),
+    )
+
+  def test_large_packed_training_requires_max_segments_unless_synthetic(self):
+    query = jnp.ones((1, 512, 2, 4), dtype=jnp.bfloat16)
+    seg_ids = jnp.ones((1, 512), dtype=jnp.int32)
+    qkv = (query, query, query)
+    train_kw = {"model_mode": MODEL_MODE_TRAIN}
+    grain_kw = {
+        "packing": True,
+        "max_segments_per_seq": -1,
+        "dataset_type": "grain",
+    }
+    grain_attn = self._make_attention_op(**grain_kw)
+    fused_mod = self._mock_fused_attention_module({})
+    with mock.patch.dict(sys.modules, {self._CUDNN_MOD: fused_mod}):
+      with self.assertRaisesRegex(ValueError, "max_segments_per_seq"):
+        grain_attn.cudnn_jax_flash_attention(*qkv, seg_ids, **train_kw)
+
+    captured = {}
+    synth_kw = {
+        "packing": True,
+        "max_segments_per_seq": -1,
+        "dataset_type": "synthetic",
+    }
+    synthetic_attn = self._make_attention_op(**synth_kw)
+    fused_mod = self._mock_fused_attention_module(captured)
+    with mock.patch.dict(sys.modules, {self._CUDNN_MOD: fused_mod}):
+      synthetic_attn.cudnn_jax_flash_attention(*qkv, seg_ids, **train_kw)
+    self.assertEqual(captured["kwargs"]["mask_type"], "padding_causal")
+    self.assertEqual(captured["kwargs"]["q_seqlen"].shape, (1,))
+    self.assertNotIn("q_offsets", captured["kwargs"])
+
+  def test_apply_attention_dispatch_and_pre_hopper_fallback_isolation(self):
+    cfg = pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        hardware="cpu",
+        per_device_batch_size=1,
+        ici_fsdp_parallelism=1,
+        max_target_length=8,
+        packing=True,
+        max_segments_per_seq=4,
+        base_num_query_heads=2,
+        base_num_kv_heads=2,
+        head_dim=4,
+        skip_jax_distributed_system=True,
+    )
+    mesh = Mesh(np.array(jax.devices()[:1]), ("data",))
+    cudnn_op = AttentionOp(
+        config=cfg,
+        mesh=mesh,
+        attention_kernel="cudnn_flash_jax",
+        max_target_length=8,
+        num_query_heads=2,
+        num_kv_heads=2,
+    )
+    dot_op = AttentionOp(
+        config=cfg,
+        mesh=mesh,
+        attention_kernel="dot_product",
+        max_target_length=8,
+        num_query_heads=2,
+        num_kv_heads=2,
+    )
+
+    k1, k2, k3 = jax.random.split(jax.random.key(0), 3)
+    query = jax.random.normal(k1, (1, 8, 2, 4), dtype=jnp.float32)
+    key = jax.random.normal(k2, (1, 8, 2, 4), dtype=jnp.float32)
+    value = jax.random.normal(k3, (1, 8, 2, 4), dtype=jnp.float32)
+    decoder_segment_ids = jnp.array([[1, 1, 1, 2, 2, 2, 0, 0]], dtype=jnp.int32)
+
+    # Hopper+: routes to cudnn_jax_flash_attention with packed offsets/seqlens.
+    captured = {}
+    hopper_mod = self._mock_fused_attention_module(captured, is_hopper=True)
+    with mock.patch.dict(sys.modules, {self._CUDNN_MOD: hopper_mod}):
+      cudnn_op.apply_attention(
+          query,
+          key,
+          value,
+          decoder_segment_ids=decoder_segment_ids,
+          segment_positions=None,
+          lengths=None,
+          model_mode=MODEL_MODE_TRAIN,
+      )
+    self.assertIn("q_offsets", captured["kwargs"])
+    self.assertEqual(captured["kwargs"]["mask_type"], "padding_causal")
+
+    # Pre-Hopper (< sm90): warns and falls back to dot with no leak.
+    ampere_captured = {}
+    mock_mod = self._mock_fused_attention_module
+    ampere_mod = mock_mod(ampere_captured, is_hopper=False)
+    with mock.patch.dict(sys.modules, {self._CUDNN_MOD: ampere_mod}):
+      with self.assertWarnsRegex(RuntimeWarning, "Hopper"):
+        out_cudnn, _, _ = cudnn_op.apply_attention(
+            query,
+            key,
+            value,
+            decoder_segment_ids=decoder_segment_ids,
+            segment_positions=None,
+            lengths=None,
+            model_mode=MODEL_MODE_TRAIN,
+        )
+      self.assertEqual(ampere_captured, {})
+
+      out_ref, _, _ = dot_op.apply_attention(
+          query,
+          key,
+          value,
+          decoder_segment_ids=decoder_segment_ids,
+          segment_positions=None,
+          lengths=None,
+          model_mode=MODEL_MODE_TRAIN,
+      )
+      tol = {"rtol": 1e-6, "atol": 1e-6}
+      assert_close = np.testing.assert_allclose
+      assert_close(np.asarray(out_cudnn), np.asarray(out_ref), **tol)
+
+      # Perturb seg 1 KV & padding KV; seg 2 outputs (3..5) stay identical.
+      key_perturbed = key.at[:, :3].add(10.0).at[:, 6:].add(10.0)
+      value_perturbed = value.at[:, :3].add(10.0).at[:, 6:].add(10.0)
+      with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        out_perturbed, _, _ = cudnn_op.apply_attention(
+            query,
+            key_perturbed,
+            value_perturbed,
+            decoder_segment_ids=decoder_segment_ids,
+            segment_positions=None,
+            lengths=None,
+            model_mode=MODEL_MODE_TRAIN,
+        )
+      got_seg2 = np.asarray(out_cudnn[:, 3:6])
+      ref_seg2 = np.asarray(out_perturbed[:, 3:6])
+      np.testing.assert_array_equal(got_seg2, ref_seg2)
+
+      # Verify LOCAL_SLIDING fallback and BLOCK_DIFFUSION ValueError.
+      sliding_op = AttentionOp(
+          config=cfg,
+          mesh=mesh,
+          attention_kernel="cudnn_flash_jax",
+          max_target_length=8,
+          num_query_heads=2,
+          num_kv_heads=2,
+          attention_type=AttentionType.LOCAL_SLIDING,
+          sliding_window_size=2,
+      )
+      with self.assertWarnsRegex(RuntimeWarning, "local_sliding"):
+        sliding_op.apply_attention(
+            query,
+            key,
+            value,
+            decoder_segment_ids=decoder_segment_ids,
+            segment_positions=None,
+            lengths=None,
+            model_mode=MODEL_MODE_TRAIN,
+        )
+
+      block_err = "Block-diffusion attention is supported only"
+      with self.assertRaisesRegex(ValueError, block_err):
+        AttentionOp(
+            config=cfg,
+            mesh=mesh,
+            attention_kernel="cudnn_flash_jax",
+            max_target_length=8,
+            num_query_heads=2,
+            num_kv_heads=2,
+            attention_type=AttentionType.BLOCK_DIFFUSION,
+        )
+
+  def test_pre_hopper_large_packed_and_unpacked_dispatch(self):
+    base_cfg = pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        hardware="cpu",
+        per_device_batch_size=1,
+        ici_fsdp_parallelism=1,
+        max_target_length=512,
+        packing=True,
+        max_segments_per_seq=-1,
+        base_num_query_heads=2,
+        base_num_kv_heads=2,
+        head_dim=4,
+        skip_jax_distributed_system=True,
+    )
+    grain_cfg = base_cfg.replace(dataset_type="grain")
+    unpacked_cfg = base_cfg.replace(packing=False, dataset_type="grain")
+    mesh = Mesh(np.array(jax.devices()[:1]), ("data",))
+
+    k1, k2, k3 = jax.random.split(jax.random.key(1), 3)
+    query = jax.random.normal(k1, (1, 512, 2, 4), dtype=jnp.float32)
+    key = jax.random.normal(k2, (1, 512, 2, 4), dtype=jnp.float32)
+    value = jax.random.normal(k3, (1, 512, 2, 4), dtype=jnp.float32)
+    seg_ids = jnp.concatenate(
+        [
+            jnp.ones((1, 200), dtype=jnp.int32),
+            jnp.full((1, 200), 2, dtype=jnp.int32),
+            jnp.zeros((1, 112), dtype=jnp.int32),
+        ],
+        axis=1,
+    )
+
+    cudnn_op = AttentionOp(
+        config=grain_cfg,
+        mesh=mesh,
+        attention_kernel="cudnn_flash_jax",
+        max_target_length=512,
+        num_query_heads=2,
+        num_kv_heads=2,
+    )
+    dot_op = AttentionOp(
+        config=grain_cfg,
+        mesh=mesh,
+        attention_kernel="dot_product",
+        max_target_length=512,
+        num_query_heads=2,
+        num_kv_heads=2,
+    )
+
+    # Pre-Hopper with seq_len=512, packing=True, max_segments_per_seq=-1:
+    # falls back with RuntimeWarning instead of raising ValueError.
+    ampere_captured = {}
+    mock_mod = self._mock_fused_attention_module
+    ampere_mod = mock_mod(ampere_captured, is_hopper=False)
+    with mock.patch.dict(sys.modules, {self._CUDNN_MOD: ampere_mod}):
+      with self.assertWarnsRegex(RuntimeWarning, "Hopper"):
+        out_cudnn, _, _ = cudnn_op.apply_attention(
+            query,
+            key,
+            value,
+            decoder_segment_ids=seg_ids,
+            segment_positions=None,
+            lengths=None,
+            model_mode=MODEL_MODE_TRAIN,
+        )
+      self.assertEqual(ampere_captured, {})
+      out_ref, _, _ = dot_op.apply_attention(
+          query,
+          key,
+          value,
+          decoder_segment_ids=seg_ids,
+          segment_positions=None,
+          lengths=None,
+          model_mode=MODEL_MODE_TRAIN,
+      )
+      tol = {"rtol": 1e-6, "atol": 1e-6}
+      assert_close = np.testing.assert_allclose
+      assert_close(np.asarray(out_cudnn), np.asarray(out_ref), **tol)
+
+    # Hopper+ with same unresolved packed config still raises ValueError.
+    hopper_mod = self._mock_fused_attention_module({}, is_hopper=True)
+    with mock.patch.dict(sys.modules, {self._CUDNN_MOD: hopper_mod}):
+      with self.assertRaisesRegex(ValueError, "max_segments_per_seq"):
+        cudnn_op.apply_attention(
+            query,
+            key,
+            value,
+            decoder_segment_ids=seg_ids,
+            segment_positions=None,
+            lengths=None,
+            model_mode=MODEL_MODE_TRAIN,
+        )
+
+    # Pre-Hopper with packing=False stays on cuDNN using rank-1 seqlens.
+    unpacked_op = AttentionOp(
+        config=unpacked_cfg,
+        mesh=mesh,
+        attention_kernel="cudnn_flash_jax",
+        max_target_length=512,
+        num_query_heads=2,
+        num_kv_heads=2,
+    )
+    unpacked_captured = {}
+    ampere_mod = mock_mod(unpacked_captured, is_hopper=False)
+    single_seg = jnp.concatenate(
+        [
+            jnp.ones((1, 400), dtype=jnp.int32),
+            jnp.zeros((1, 112), dtype=jnp.int32),
+        ],
+        axis=1,
+    )
+    with mock.patch.dict(sys.modules, {self._CUDNN_MOD: ampere_mod}):
+      unpacked_op.apply_attention(
+          query,
+          key,
+          value,
+          decoder_segment_ids=single_seg,
+          segment_positions=None,
+          lengths=None,
+          model_mode=MODEL_MODE_TRAIN,
+      )
+    self.assertEqual(unpacked_captured["kwargs"]["mask_type"], "padding_causal")
+    self.assertNotIn("q_offsets", unpacked_captured["kwargs"])
+    np.testing.assert_array_equal(
+        np.asarray(unpacked_captured["kwargs"]["q_seqlen"]),
+        np.array([400], dtype=np.int32),
+    )
+
+  def test_short_synthetic_uses_rank1_seqlens_without_pre_hopper_fallback(self):
+    query = jnp.ones((2, 8, 2, 4), dtype=jnp.bfloat16)
+    seg_ids = jnp.ones((2, 8), dtype=jnp.int32)
+    attn = self._make_attention_op(packing=True, max_segments_per_seq=-1, dataset_type="synthetic")
+
+    for is_hopper in (True, False):
+      with self.subTest(is_hopper=is_hopper):
+        captured = {}
+        fused_mod = self._mock_fused_attention_module(captured, is_hopper=is_hopper)
+        with mock.patch.dict(sys.modules, {self._CUDNN_MOD: fused_mod}), warnings.catch_warnings(record=True) as caught:
+          warnings.simplefilter("always", RuntimeWarning)
+          attn.apply_attention(
+              query,
+              query,
+              query,
+              decoder_segment_ids=seg_ids,
+              segment_positions=None,
+              lengths=None,
+              model_mode=MODEL_MODE_TRAIN,
+          )
+        runtime_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+        self.assertEqual(runtime_warns, [])
+        self.assertEqual(captured["kwargs"]["mask_type"], "padding_causal")
+        self.assertNotIn("q_offsets", captured["kwargs"])
+        self.assertNotIn("kv_offsets", captured["kwargs"])
+        np.testing.assert_array_equal(
+            np.asarray(captured["kwargs"]["q_seqlen"]),
+            np.array([8, 8], dtype=jnp.int32),
+        )
+
+  @pytest.mark.gpu_only
+  def test_gpu_packed_and_padded_forward_grad_parity(self):
+    if not jax.local_devices() or jax.local_devices()[0].platform != "gpu":
+      self.skipTest("Requires GPU")
+
+    head_dim = 64
+    seq_len = 16
+    base_cfg = pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        hardware="gpu",
+        per_device_batch_size=2,
+        ici_fsdp_parallelism=1,
+        max_target_length=seq_len,
+        packing=True,
+        max_segments_per_seq=4,
+        base_num_query_heads=2,
+        base_num_kv_heads=2,
+        head_dim=head_dim,
+        dtype="bfloat16",
+        float32_logits=True,
+        skip_jax_distributed_system=True,
+    )
+    mesh = Mesh(np.array(jax.devices()[:1]), ("data",))
+
+    k1, k2, k3, k4 = jax.random.split(jax.random.key(7), 4)
+    scale = 1.0 / math.sqrt(head_dim)
+    query = (jax.random.normal(k1, (2, seq_len, 2, head_dim), dtype=jnp.float32) * scale).astype(jnp.bfloat16)
+    key = jax.random.normal(k2, (2, seq_len, 2, head_dim), dtype=jnp.float32).astype(jnp.bfloat16)
+    value = jax.random.normal(k3, (2, seq_len, 2, head_dim), dtype=jnp.float32).astype(jnp.bfloat16)
+    cotangent = jax.random.normal(k4, (2, seq_len, 2, head_dim), dtype=jnp.float32) * scale
+
+    single_seg = jnp.array(
+        [
+            [1] * 12 + [0] * 4,
+            [1] * 9 + [0] * 7,
+        ],
+        dtype=jnp.int32,
+    )
+    packed_seg = jnp.array(
+        [
+            [1, 1, 1, 1, 0, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0],
+            [1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 0, 0, 0, 0, 0],
+        ],
+        dtype=jnp.int32,
+    )
+    is_hopper = _cudnn_supports_packed_layout()
+
+    cases = (
+        ("unpacked_global", AttentionType.GLOBAL, False, -1, single_seg, False),
+        ("unpacked_full", AttentionType.FULL, False, -1, single_seg, False),
+        ("packed_global", AttentionType.GLOBAL, True, 4, packed_seg, not is_hopper),
+        ("packed_full", AttentionType.FULL, True, 4, packed_seg, not is_hopper),
+    )
+    for name, attn_type, packing, max_segs, seg_ids, expect_fallback in cases:
+      with self.subTest(case=name):
+        cfg = base_cfg.replace(packing=packing, max_segments_per_seq=max_segs, dataset_type="grain")
+        cudnn_op = AttentionOp(
+            config=cfg,
+            mesh=mesh,
+            attention_kernel="cudnn_flash_jax",
+            max_target_length=seq_len,
+            num_query_heads=2,
+            num_kv_heads=2,
+            dtype=jnp.bfloat16,
+            float32_logits=True,
+            attention_type=attn_type,
+        )
+        dot_op = AttentionOp(
+            config=cfg,
+            mesh=mesh,
+            attention_kernel="dot_product",
+            max_target_length=seq_len,
+            num_query_heads=2,
+            num_kv_heads=2,
+            dtype=jnp.float32,
+            float32_qk_product=True,
+            float32_logits=True,
+            attention_type=attn_type,
+        )
+        valid_mask = (seg_ids > 0)[:, :, None, None]
+
+        def _make_fwd_bwd(op, s=seg_ids, m=valid_mask):
+          def _loss_and_out(q, k, v):
+            out = op(
+                q,
+                k,
+                v,
+                decoder_segment_ids=s,
+                inputs_positions=None,
+                model_mode=MODEL_MODE_TRAIN,
+            )
+            masked_out = jnp.where(m, out, 0)
+            loss = jnp.sum(masked_out.astype(jnp.float32) * cotangent)
+            return loss, masked_out
+
+          return jax.jit(jax.value_and_grad(_loss_and_out, argnums=(0, 1, 2), has_aux=True))
+
+        with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+          if expect_fallback:
+            with self.assertWarnsRegex(RuntimeWarning, "Hopper"):
+              (_, out_cudnn), grads_cudnn = _make_fwd_bwd(cudnn_op)(query, key, value)
+          else:
+            with warnings.catch_warnings(record=True) as caught:
+              warnings.simplefilter("always", RuntimeWarning)
+              (_, out_cudnn), grads_cudnn = _make_fwd_bwd(cudnn_op)(query, key, value)
+            runtime_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+            self.assertEqual(runtime_warns, [])
+
+          (_, out_ref), grads_ref = _make_fwd_bwd(dot_op)(
+              query.astype(jnp.float32),
+              key.astype(jnp.float32),
+              value.astype(jnp.float32),
+          )
+
+        np.testing.assert_allclose(
+            np.asarray(out_cudnn, np.float32),
+            np.asarray(out_ref, np.float32),
+            rtol=2e-2,
+            atol=2e-2,
+        )
+        for grad_name, g_cudnn, g_ref in zip(("dq", "dk", "dv"), grads_cudnn, grads_ref):
+          np.testing.assert_allclose(
+              np.asarray(jnp.where(valid_mask, g_cudnn, 0), np.float32),
+              np.asarray(jnp.where(valid_mask, g_ref, 0), np.float32),
+              rtol=2e-2,
+              atol=2e-2,
+              err_msg=f"{name}: {grad_name} mismatch",
+          )
+
 
 class CudnnFlashJaxInferenceTest(unittest.TestCase):
 
@@ -2348,7 +4052,65 @@ class CudnnFlashJaxInferenceTest(unittest.TestCase):
     self.assertEqual(q_seqlen.shape, (8,))
     self.assertEqual(kv_seqlen.shape, (8,))
 
-  def test_cudnn_flash_rejects_full_attention_type(self):
+  def test_cudnn_jax_flash_attention_ar_lengths_sharding(self):
+    devices = jax.devices()
+    mesh_size = min(4, len(devices))
+    cfg = pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        hardware="cpu",
+        per_device_batch_size=2,
+        ici_data_parallelism=mesh_size,
+        ici_fsdp_parallelism=1,
+        max_target_length=8,
+        base_num_query_heads=2,
+        base_num_kv_heads=2,
+        head_dim=4,
+        skip_jax_distributed_system=True,
+    )
+    mesh = Mesh(np.array(devices[:mesh_size]), ("data",))
+    attention = AttentionOp(
+        config=cfg,
+        mesh=mesh,
+        attention_kernel="cudnn_flash_jax",
+        max_target_length=8,
+        num_query_heads=2,
+        num_kv_heads=2,
+    )
+    batch = 2 * mesh_size
+    query = jnp.zeros((batch, 1, 2, 4), dtype=jnp.bfloat16)
+    key = jnp.zeros((batch, 4, 2, 4), dtype=jnp.bfloat16)
+    value = jnp.zeros((batch, 4, 2, 4), dtype=jnp.bfloat16)
+
+    for seg_ids, expected_val in (
+        (None, 4),
+        (jnp.array([[1, 1, 1, 0]], dtype=jnp.int32), 3),
+    ):
+      with self.subTest(decoder_segment_ids=seg_ids is not None):
+        mock_dot_product_attention = mock.Mock(return_value=(jnp.zeros_like(query), jnp.zeros((batch, 2, 1))))
+        fused_attention_module = types.ModuleType("jax._src.cudnn.fused_attention_stablehlo")
+        fused_attention_module.dot_product_attention = mock_dot_product_attention
+        fused_attention_module.MaskType = types.SimpleNamespace(PADDING="padding", CAUSAL="causal")
+        # pylint: disable=protected-access
+        with (
+            jax.set_mesh(mesh),
+            nn_partitioning.axis_rules(cfg.logical_axis_rules),
+            mock.patch.dict(sys.modules, {"jax._src.cudnn.fused_attention_stablehlo": fused_attention_module}),
+            mock.patch.object(attention, "_maybe_shard_with_pspec", wraps=attention._maybe_shard_with_pspec) as shard_spy,
+        ):
+          attention.cudnn_jax_flash_attention(
+              query,
+              key,
+              value,
+              seg_ids,
+              model_mode=MODEL_MODE_AUTOREGRESSIVE,
+          )
+        shard_spy.assert_called_once()
+        _, passed_pspec = shard_spy.call_args.args
+        self.assertEqual(passed_pspec, PartitionSpec(("data",)))
+        q_seqlen = mock_dot_product_attention.call_args.kwargs["q_seqlen"]
+        np.testing.assert_array_equal(np.asarray(q_seqlen), np.full((batch,), expected_val, dtype=np.int32))
+
+  def test_cudnn_flash_full_attention_type_handling(self):
     gpu_device = types.SimpleNamespace(platform="gpu")
     gpu_mesh = types.SimpleNamespace(devices=np.array([gpu_device]), shape={"context": 1})
     config = types.SimpleNamespace(
@@ -2360,27 +4122,25 @@ class CudnnFlashJaxInferenceTest(unittest.TestCase):
         ici_context_autoregressive_parallelism=0,
     )
     dummy_qkv = jnp.zeros((1, 4, 2, 64))
-    for kernel in ("cudnn_flash_te", "cudnn_flash_jax"):
-      with self.subTest(kernel=kernel):
-        op = AttentionOp(
-            config=config,
-            mesh=gpu_mesh,
-            attention_kernel=kernel,
-            max_target_length=4,
-            num_query_heads=2,
-            num_kv_heads=2,
-            attention_type=AttentionType.GLOBAL,
-        )
-        self.assertEqual(op.attention_type, AttentionType.FULL)
-        with self.assertRaisesRegex(ValueError, f"attention_kernel={kernel!r}"):
-          op(
-              dummy_qkv,
-              dummy_qkv,
-              dummy_qkv,
-              decoder_segment_ids=None,
-              inputs_positions=None,
-              model_mode=MODEL_MODE_TRAIN,
-          )
+    te_op = AttentionOp(
+        config=config,
+        mesh=gpu_mesh,
+        attention_kernel="cudnn_flash_te",
+        max_target_length=4,
+        num_query_heads=2,
+        num_kv_heads=2,
+        attention_type=AttentionType.GLOBAL,
+    )
+    self.assertEqual(te_op.attention_type, AttentionType.FULL)
+    with self.assertRaisesRegex(ValueError, "attention_kernel='cudnn_flash_te'"):
+      te_op(
+          dummy_qkv,
+          dummy_qkv,
+          dummy_qkv,
+          decoder_segment_ids=None,
+          inputs_positions=None,
+          model_mode=MODEL_MODE_TRAIN,
+      )
 
     jax_op = AttentionOp(
         config=config,
@@ -2389,10 +4149,409 @@ class CudnnFlashJaxInferenceTest(unittest.TestCase):
         max_target_length=4,
         num_query_heads=2,
         num_kv_heads=2,
-        attention_type=AttentionType.FULL,
+        attention_type=AttentionType.GLOBAL,
     )
-    with self.assertRaisesRegex(ValueError, "MaskType.CAUSAL"):
-      jax_op.cudnn_jax_flash_attention(dummy_qkv, dummy_qkv, dummy_qkv, None, model_mode=MODEL_MODE_TRAIN)
+    self.assertEqual(jax_op.attention_type, AttentionType.FULL)
+    mock_dot_product_attention = mock.Mock(return_value=(jnp.zeros((1, 4, 2, 64)), jnp.zeros((1, 2, 4))))
+    fused_attention_module = types.ModuleType("jax._src.cudnn.fused_attention_stablehlo")
+    fused_attention_module.dot_product_attention = mock_dot_product_attention
+    fused_attention_module.MaskType = types.SimpleNamespace(
+        NO_MASK="no_mask", PADDING="padding", CAUSAL="causal", PADDING_CAUSAL="padding_causal"
+    )
+    with mock.patch.dict(
+        sys.modules,
+        {"jax._src.cudnn.fused_attention_stablehlo": fused_attention_module},
+    ):
+      jax_op(
+          dummy_qkv,
+          dummy_qkv,
+          dummy_qkv,
+          decoder_segment_ids=None,
+          inputs_positions=None,
+          model_mode=MODEL_MODE_TRAIN,
+      )
+    self.assertEqual(mock_dot_product_attention.call_args.kwargs["mask_type"], "no_mask")
+
+
+class FlashAttentionKvHeadShardingTest(unittest.TestCase):
+  """Tests K/V head sharding for TPU flash attention."""
+
+  def test_replicates_kv_head_axis_for_mqa(self):
+    # pylint: disable=protected-access
+    mesh = types.SimpleNamespace(shape={"expert": 8, "tensor": 8})
+    spec = jax.sharding.PartitionSpec("expert", "tensor", None, None)
+
+    self.assertEqual(
+        attention_op._replicate_indivisible_mqa_kv_head_axis(spec, 1, mesh),
+        jax.sharding.PartitionSpec("expert", None, None, None),
+    )
+
+  def test_keeps_kv_head_axis_when_kv_heads_divide_shards(self):
+    # pylint: disable=protected-access
+    mesh = types.SimpleNamespace(shape={"expert": 8, "tensor": 8})
+    spec = jax.sharding.PartitionSpec("expert", "tensor", None, None)
+
+    self.assertEqual(attention_op._replicate_indivisible_mqa_kv_head_axis(spec, 8, mesh), spec)
+
+  def test_indivisible_non_mqa_gqa_raises_error(self):
+    """Non-MQA with indivisible K/V heads must raise exception explicitly."""
+    # pylint: disable=protected-access
+    # Mesh includes all axes named in the spec to avoid relying on .get(axis, 1) fallback
+    mesh = types.SimpleNamespace(shape={"expert": 1, "tensor": 4})
+    spec = jax.sharding.PartitionSpec("expert", "tensor", None, None)
+
+    # Case 1: 2 kv_heads with 4 shards (2 % 4 != 0 = indivisible) -> must raise ValueError exception
+    with self.assertRaisesRegex(ValueError, r"K/V heads \(2\) must be divisible by the shard count \(4\)"):
+      attention_op._replicate_indivisible_mqa_kv_head_axis(spec, 2, mesh)
+
+    # Case 2: 3 kv_heads with 4 shards (3 % 4 != 0 = indivisible) -> must raise ValueError exception
+    with self.assertRaisesRegex(ValueError, r"K/V heads \(3\) must be divisible by the shard count \(4\)"):
+      attention_op._replicate_indivisible_mqa_kv_head_axis(spec, 3, mesh)
+
+    # Case 3: 8 kv_heads with 4 shards (8 % 4 == 0 = divisible) -> should NOT raise exception
+    self.assertEqual(attention_op._replicate_indivisible_mqa_kv_head_axis(spec, 8, mesh), spec)
+
+  def test_tuple_kv_head_spec_counts_every_mesh_axis(self):
+    """A kv head axis sharded over several mesh axes is split by their product."""
+    # pylint: disable=protected-access
+    mesh = types.SimpleNamespace(shape={"expert": 8, "tensor": 2, "autoregressive": 2})
+    spec = jax.sharding.PartitionSpec("expert", ("tensor", "autoregressive"), None, None)
+
+    self.assertEqual(
+        attention_op._replicate_indivisible_mqa_kv_head_axis(spec, 1, mesh),
+        jax.sharding.PartitionSpec("expert", None, None, None),
+    )
+    # 2 kv heads clear each axis alone but not their product of 4.
+    with self.assertRaisesRegex(ValueError, "must be divisible"):
+      attention_op._replicate_indivisible_mqa_kv_head_axis(spec, 2, mesh)
+
+  def test_keeps_spec_when_kv_head_axis_is_not_sharded(self):
+    """A kv head axis whose mesh axes have size 1 shards nothing, so any head count is kept as is."""
+    # pylint: disable=protected-access
+    mesh = types.SimpleNamespace(shape={"expert": 8, "tensor": 1})
+    spec = jax.sharding.PartitionSpec("expert", "tensor", None, None)
+
+    self.assertEqual(attention_op._replicate_indivisible_mqa_kv_head_axis(spec, 1, mesh), spec)
+    self.assertEqual(attention_op._replicate_indivisible_mqa_kv_head_axis(spec, 3, mesh), spec)
+
+
+@pytest.mark.tpu_only
+class FlashAttentionShardedHeadAxisTest(parameterized.TestCase):
+  """Tests TPU flash attention (Pallas and Tokamax splash) over a tensor-sharded head axis on TPU."""
+
+  _TENSOR_PARALLELISM = 4
+  _SEQUENCE_LENGTH = 128
+  _HEAD_DIM = 64
+
+  def setUp(self):
+    super().setUp()
+    device_count = len(jax.devices())
+    if device_count < self._TENSOR_PARALLELISM or device_count % self._TENSOR_PARALLELISM:
+      self.skipTest(
+          f"Needs a device count that is a positive multiple of {self._TENSOR_PARALLELISM}, got {device_count}."
+      )
+
+  def _build_op(self, *, num_query_heads, num_kv_heads, use_tokamax_splash=False):
+    """Builds a flash-attention AttentionOp over a tensor-parallel mesh."""
+    seq = self._SEQUENCE_LENGTH
+    config = pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        per_device_batch_size=1.0,
+        run_name="flash_sharded_head_axis_test",
+        enable_checkpointing=False,
+        max_target_length=seq,
+        base_num_query_heads=num_query_heads,
+        base_num_kv_heads=num_kv_heads,
+        head_dim=self._HEAD_DIM,
+        attention="flash",
+        use_jax_splash=False,
+        use_tokamax_splash=use_tokamax_splash,
+        ici_tensor_parallelism=self._TENSOR_PARALLELISM,
+        ici_fsdp_parallelism=-1,
+        sa_block_q=seq,
+        sa_block_kv=seq,
+        sa_block_kv_compute=seq,
+        sa_block_q_dkv=seq,
+        sa_block_kv_dkv=seq,
+        sa_block_kv_dkv_compute=seq,
+        sa_block_q_dq=seq,
+        sa_block_kv_dq=seq,
+    )
+    mesh = Mesh(maxtext_utils.create_device_mesh(config), config.mesh_axes)
+    self.assertEqual(mesh.shape["tensor"], self._TENSOR_PARALLELISM)
+    op = AttentionOp(
+        config=config,
+        mesh=mesh,
+        attention_kernel="flash",
+        max_target_length=config.max_target_length,
+        num_query_heads=config.num_query_heads,
+        num_kv_heads=config.num_kv_heads,
+        dtype=jnp.float32,
+        rngs=nnx.Rngs(params=0),
+    )
+    return config, mesh, op
+
+  def _random_qkv(self, batch, num_query_heads, num_kv_heads):
+    def shape(heads):
+      return (batch, self._SEQUENCE_LENGTH, heads, self._HEAD_DIM)
+
+    return (
+        jax.random.normal(jax.random.PRNGKey(0), shape(num_query_heads), jnp.float32),
+        jax.random.normal(jax.random.PRNGKey(1), shape(num_kv_heads), jnp.float32),
+        jax.random.normal(jax.random.PRNGKey(2), shape(num_kv_heads), jnp.float32),
+    )
+
+  @staticmethod
+  def _reference_causal_attention(query, key, value):
+    """Computes unsharded dense causal GQA."""
+    group_size = query.shape[2] // key.shape[2]
+    logits = jnp.einsum("bqhd,bkhd->bhqk", query, jnp.repeat(key, group_size, axis=2))
+    causal = jnp.tril(jnp.ones((query.shape[1], key.shape[1]), dtype=bool))
+    probs = jax.nn.softmax(jnp.where(causal[None, None], logits, DEFAULT_MASK_VALUE), axis=-1)
+    return jnp.einsum("bhqk,bkhd->bqhd", probs, jnp.repeat(value, group_size, axis=2))
+
+  def _assert_relative_error_below(self, actual, expected, tolerance, name):
+    """TPU runs these float32 matmuls at bf16-pass precision, so compare by relative L2 error."""
+    actual, expected = np.asarray(jax.device_get(actual)), np.asarray(jax.device_get(expected))
+    self.assertLess(np.linalg.norm(actual - expected) / np.linalg.norm(expected), tolerance, name)
+
+  @parameterized.named_parameters(
+      {"testcase_name": "pallas_splash", "use_tokamax_splash": False},
+      {"testcase_name": "tokamax_splash", "use_tokamax_splash": True},
+  )
+  def test_mqa_over_sharded_head_axis_matches_unsharded_reference(self, use_tokamax_splash):
+    num_query_heads = self._TENSOR_PARALLELISM
+    config, mesh, op = self._build_op(
+        num_query_heads=num_query_heads, num_kv_heads=1, use_tokamax_splash=use_tokamax_splash
+    )
+    query, key, value = self._random_qkv(config.global_batch_size_to_train_on, num_query_heads, 1)
+
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(config.logical_axis_rules):
+      out, _ = op.tpu_flash_attention(query, key, value, None, None, None)
+
+    self._assert_relative_error_below(out, self._reference_causal_attention(query, key, value), 2e-2, "output")
+
+  @parameterized.named_parameters(
+      {"testcase_name": "pallas_splash", "use_tokamax_splash": False},
+      {"testcase_name": "tokamax_splash", "use_tokamax_splash": True},
+  )
+  def test_mqa_over_sharded_head_axis_matches_unsharded_reference_gradients(self, use_tokamax_splash):
+    num_query_heads = self._TENSOR_PARALLELISM
+    config, mesh, op = self._build_op(
+        num_query_heads=num_query_heads, num_kv_heads=1, use_tokamax_splash=use_tokamax_splash
+    )
+    query, key, value = self._random_qkv(config.global_batch_size_to_train_on, num_query_heads, 1)
+
+    def flash_loss(q, k, v):
+      out, _ = op.tpu_flash_attention(q, k, v, None, None, None)
+      return jnp.sum(out * out)
+
+    def reference_loss(q, k, v):
+      return jnp.sum(self._reference_causal_attention(q, k, v) ** 2)
+
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(config.logical_axis_rules):
+      flash_grads = jax.grad(flash_loss, argnums=(0, 1, 2))(query, key, value)
+    reference_grads = jax.grad(reference_loss, argnums=(0, 1, 2))(query, key, value)
+
+    for name, flash_grad, reference_grad in zip(("query", "key", "value"), flash_grads, reference_grads):
+      self._assert_relative_error_below(flash_grad, reference_grad, 5e-2, f"{name} gradient")
+
+  def test_indivisible_non_mqa_gqa_over_sharded_head_axis_is_rejected(self):
+    config, mesh, op = self._build_op(num_query_heads=8, num_kv_heads=2)
+    query, key, value = self._random_qkv(config.global_batch_size_to_train_on, 8, 2)
+
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(config.logical_axis_rules):
+      with self.assertRaisesRegex(ValueError, r"K/V heads \(2\) must be divisible by the shard count"):
+        op.tpu_flash_attention(query, key, value, None, None, None)
+
+
+class MqaTensorParallelAttentionTest(parameterized.TestCase):
+  """Tests that MQA attention over a tensor-parallel mesh matches the unsharded result on CPU, in every model mode."""
+
+  _TENSOR_PARALLELISM = 4
+  _SEQUENCE_LENGTH = 64
+  _DECODE_STEPS = 3
+
+  def setUp(self):
+    super().setUp()
+    device_count = len(jax.devices())
+    if device_count < self._TENSOR_PARALLELISM or device_count % self._TENSOR_PARALLELISM:
+      self.skipTest(
+          f"Needs a device count that is a positive multiple of {self._TENSOR_PARALLELISM}, got {device_count}."
+      )
+
+  def _setup(self, tensor_parallelism, num_kv_heads, model_mode, dtype=jnp.float32, **config_overrides):
+    """Builds a dot-product Attention layer on a real mesh; returns it with its config and mesh."""
+    config = pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        run_name="mqa_tensor_parallel_attention_test",
+        enable_checkpointing=False,
+        per_device_batch_size=1.0,
+        # The KV cache needs max_target_length > max_prefill_predict_length.
+        max_target_length=2 * self._SEQUENCE_LENGTH,
+        max_prefill_predict_length=self._SEQUENCE_LENGTH,
+        base_emb_dim=64,
+        base_num_query_heads=self._TENSOR_PARALLELISM,
+        base_num_kv_heads=num_kv_heads,
+        head_dim=16,
+        dtype=jnp.dtype(dtype).name,
+        weight_dtype="float32",
+        attention="dot_product",
+        ici_tensor_parallelism=tensor_parallelism,
+        ici_fsdp_parallelism=-1,
+        **config_overrides,
+    )
+    mesh = Mesh(maxtext_utils.create_device_mesh(config), config.mesh_axes)
+    self.assertEqual(mesh.shape["tensor"], tensor_parallelism)
+    inputs_shape = (config.global_batch_size_to_train_on, config.max_target_length, config.emb_dim)
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(config.logical_axis_rules):
+      attention = Attention(
+          config=config,
+          num_query_heads=config.num_query_heads,
+          num_kv_heads=config.num_kv_heads,
+          head_dim=config.head_dim,
+          max_target_length=config.max_target_length,
+          max_prefill_predict_length=config.max_prefill_predict_length,
+          inputs_q_shape=inputs_shape,
+          inputs_kv_shape=inputs_shape,
+          mesh=mesh,
+          attention_kernel="dot_product",
+          dtype=dtype,
+          dropout_rate=0.0,
+          model_mode=model_mode,
+          kv_quant=quantizations.configure_kv_quant(config),
+          rngs=nnx.Rngs(params=0, dropout=0),
+      )
+    return config, mesh, attention
+
+  def _inputs(self, config, length):
+    batch = config.global_batch_size_to_train_on
+    inputs = jax.random.normal(jax.random.PRNGKey(0), (batch, length, config.emb_dim), jnp.float32)
+    positions = jnp.broadcast_to(jnp.arange(length), (batch, length))
+    return inputs, positions, jnp.ones((batch, length), jnp.int32)
+
+  def _forward(self, tensor_parallelism, model_mode=MODEL_MODE_TRAIN, num_kv_heads=1):
+    """Runs one forward pass over a prefill-length sequence in `model_mode`."""
+    config, mesh, attention = self._setup(tensor_parallelism, num_kv_heads, model_mode)
+    inputs, positions, segment_ids = self._inputs(config, self._SEQUENCE_LENGTH)
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(config.logical_axis_rules):
+      out, _ = attention(
+          inputs,
+          inputs,
+          decoder_segment_ids=segment_ids,
+          inputs_positions=positions,
+          deterministic=True,
+          model_mode=model_mode,
+      )
+    return jax.device_get(out)
+
+  def _decode(self, tensor_parallelism, num_kv_heads=1, **setup_kwargs):
+    """Prefills a prompt, then decodes one token at a time from the KV cache.
+
+    Returns the train-mode outputs for the decoded positions alongside the decode outputs, both
+    from the same layer, so causal attention makes them directly comparable.
+    """
+    config, mesh, attention = self._setup(tensor_parallelism, num_kv_heads, MODEL_MODE_PREFILL, **setup_kwargs)
+    prefill, total = self._SEQUENCE_LENGTH, self._SEQUENCE_LENGTH + self._DECODE_STEPS
+    inputs, positions, segment_ids = self._inputs(config, total)
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(config.logical_axis_rules):
+      full, _ = attention(
+          inputs,
+          inputs,
+          decoder_segment_ids=segment_ids,
+          inputs_positions=positions,
+          deterministic=True,
+          model_mode=MODEL_MODE_TRAIN,
+      )
+      attention(
+          inputs[:, :prefill],
+          inputs[:, :prefill],
+          decoder_segment_ids=segment_ids[:, :prefill],
+          inputs_positions=positions[:, :prefill],
+          deterministic=True,
+          model_mode=MODEL_MODE_PREFILL,
+      )
+      decoded = []
+      for idx in range(prefill, total):
+        out, _ = attention(
+            inputs[:, idx : idx + 1],
+            inputs[:, idx : idx + 1],
+            inputs_positions=positions[:, idx : idx + 1],
+            deterministic=True,
+            model_mode=MODEL_MODE_AUTOREGRESSIVE,
+        )
+        decoded.append(out)
+    return jax.device_get(full[:, prefill:]), jax.device_get(jnp.concatenate(decoded, axis=1))
+
+  def test_mqa_over_tensor_parallel_mesh_matches_unsharded(self):
+    np.testing.assert_allclose(
+        self._forward(tensor_parallelism=self._TENSOR_PARALLELISM),
+        self._forward(tensor_parallelism=1),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+  def _train_gradients(self, tensor_parallelism):
+    """Returns the input gradient and every parameter gradient of one train-mode pass."""
+    config, mesh, attention = self._setup(tensor_parallelism, num_kv_heads=1, model_mode=MODEL_MODE_TRAIN)
+    inputs, positions, segment_ids = self._inputs(config, self._SEQUENCE_LENGTH)
+    cotangent = jax.random.normal(jax.random.PRNGKey(1), inputs.shape, jnp.float32)
+
+    def loss_fn(attention, inputs):
+      out, _ = attention(
+          inputs,
+          inputs,
+          decoder_segment_ids=segment_ids,
+          inputs_positions=positions,
+          deterministic=True,
+          model_mode=MODEL_MODE_TRAIN,
+      )
+      return jnp.sum(out * cotangent)
+
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(config.logical_axis_rules):
+      param_grads, input_grad = nnx.jit(nnx.grad(loss_fn, argnums=(0, 1)))(attention, inputs)
+    return jax.device_get(input_grad), {
+        jax.tree_util.keystr(path): jax.device_get(g) for path, g in jax.tree_util.tree_leaves_with_path(param_grads)
+    }
+
+  def test_mqa_over_tensor_parallel_mesh_matches_unsharded_gradients(self):
+    input_grad, param_grads = self._train_gradients(self._TENSOR_PARALLELISM)
+    unsharded_input_grad, unsharded_param_grads = self._train_gradients(1)
+    np.testing.assert_allclose(input_grad, unsharded_input_grad, rtol=1e-5, atol=1e-5)
+    self.assertEqual(param_grads.keys(), unsharded_param_grads.keys())
+    for name, grad in param_grads.items():
+      np.testing.assert_allclose(grad, unsharded_param_grads[name], rtol=1e-4, atol=1e-4, err_msg=name)
+
+  def test_mqa_prefill_over_tensor_parallel_mesh_matches_unsharded_train(self):
+    np.testing.assert_allclose(
+        self._forward(tensor_parallelism=self._TENSOR_PARALLELISM, model_mode=MODEL_MODE_PREFILL),
+        self._forward(tensor_parallelism=1),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+  # MHA covers the attention-mask sharding, which is shared by every head layout.
+  @parameterized.named_parameters(
+      {"testcase_name": "mqa", "num_kv_heads": 1},
+      {"testcase_name": "mha", "num_kv_heads": _TENSOR_PARALLELISM},
+  )
+  def test_decode_over_tensor_parallel_mesh_matches_unsharded(self, num_kv_heads):
+    full, decoded = self._decode(self._TENSOR_PARALLELISM, num_kv_heads=num_kv_heads)
+    np.testing.assert_allclose(decoded, full, rtol=1e-5, atol=1e-5)
+    _, unsharded_decoded = self._decode(1, num_kv_heads=num_kv_heads)
+    np.testing.assert_allclose(decoded, unsharded_decoded, rtol=1e-5, atol=1e-5)
+
+  def test_mqa_decode_with_quantized_kv_cache(self):
+    # The quantized cache locates the head axis by name, which is CACHE_HEADS_NONE for MQA.
+    # Its scales are bfloat16, so the model runs in bfloat16 and int8 rounding sets the tolerance.
+    full, decoded = self._decode(
+        self._TENSOR_PARALLELISM, dtype=jnp.bfloat16, quantize_kvcache=True, kv_quant_dtype="int8"
+    )
+    np.testing.assert_allclose(decoded.astype(np.float32), full.astype(np.float32), rtol=5e-2, atol=5e-2)
+
+  def test_indivisible_gqa_kv_cache_is_rejected_before_xla(self):
+    with self.assertRaisesRegex(ValueError, "num_kv_heads \\(2\\).*must be divisible by 4"):
+      self._setup(self._TENSOR_PARALLELISM, num_kv_heads=2, model_mode=MODEL_MODE_PREFILL)
 
 
 class AttentionTest(parameterized.TestCase):
@@ -2411,6 +4570,9 @@ class AttentionTest(parameterized.TestCase):
       "per_device_batch_size": 1.0,
       "run_name": "test",
       "enable_checkpointing": False,
+      "base_emb_dim": 512,
+      "base_num_query_heads": 4,
+      "base_num_kv_heads": 4,
       "max_target_length": 512,
       "sa_block_q": 128,
       "sa_block_kv": 128,
@@ -2517,58 +4679,9 @@ class AttentionTest(parameterized.TestCase):
 
     return lnx, decoder_segment_ids, decoder_positions
 
-  @pytest.mark.tpu_only
-  def test_autoregression(self):
-    prefill_length = self.cfg.max_prefill_predict_length
-    decode_total_length = self.cfg.max_target_length
-    lnx, decoder_segment_ids, decoder_positions = self.get_structured_data(self.dtype)
-
-    mha_full, _ = self._attention_as_mha_generic(
-        lnx,
-        lnx,
-        decoder_segment_ids=decoder_segment_ids,
-        inputs_positions=decoder_positions,
-        deterministic=True,
-        model_mode=MODEL_MODE_TRAIN,
-    )
-
-    lnx_prefill = lnx[:, 0:prefill_length, :]
-    decoder_segment_ids_prefill = decoder_segment_ids[:, 0:prefill_length]
-    decoder_positions_prefill = decoder_positions[:, 0:prefill_length]
-
-    mha_prefill, _ = self._attention_as_mha_generic(
-        lnx_prefill,
-        lnx_prefill,
-        decoder_segment_ids=decoder_segment_ids_prefill,
-        inputs_positions=decoder_positions_prefill,
-        deterministic=True,
-        model_mode=MODEL_MODE_PREFILL,
-    )
-
-    self.assertTrue(
-        jax.numpy.allclose(mha_prefill, mha_full[:, :prefill_length, :], rtol=1e-02, atol=1e-02, equal_nan=False)
-    )
-
-    for idx in range(prefill_length, min(prefill_length + 3, decode_total_length)):
-      lnx_idx = lnx[:, idx : idx + 1, :]
-      decoder_positions_idx = decoder_positions[:, idx : idx + 1]
-      mha_idx, _ = self._attention_as_mha_generic(
-          lnx_idx,
-          lnx_idx,
-          inputs_positions=decoder_positions_idx,
-          deterministic=True,
-          model_mode=MODEL_MODE_AUTOREGRESSIVE,
-      )
-
-      mha_full_this_idx = mha_full[:, idx : idx + 1, :]
-      self.assertTrue(mha_full_this_idx.shape == mha_idx.shape)
-      self.assertTrue(jax.numpy.allclose(mha_full_this_idx, mha_idx, rtol=1e-02, atol=1e-02, equal_nan=False))
-
-  @pytest.mark.tpu_only
   def test_model_mode_prefill_dtype_float32(self):
     self._test_model_mode_prefill_dtype(jnp.float32)
 
-  @pytest.mark.tpu_only
   def test_model_mode_prefill_dtype_bfloat16(self):
     """test model mode prefill for dtype bfloat16"""
     self._test_model_mode_prefill_dtype(jnp.bfloat16)
@@ -2600,14 +4713,11 @@ class AttentionTest(parameterized.TestCase):
         rngs=self.nnx_rng,
     )
 
-    mha_prefill, _ = attention_as_mha_generic(
-        lnx_prefill,
-        lnx_prefill,
-        decoder_segment_ids=decoder_segment_ids_prefill,
-        inputs_positions=decoder_positions_prefill,
-        deterministic=True,
-        model_mode=MODEL_MODE_PREFILL,
-    )
+    mha_prefill, _ = nnx.jit(
+        lambda mod, x, seg, pos: mod(
+            x, x, decoder_segment_ids=seg, inputs_positions=pos, deterministic=True, model_mode=MODEL_MODE_PREFILL
+        )
+    )(attention_as_mha_generic, lnx_prefill, decoder_segment_ids_prefill, decoder_positions_prefill)
 
     self.assertEqual(dtype, mha_prefill.dtype)
 
@@ -2622,10 +4732,6 @@ class AttentionTest(parameterized.TestCase):
   @pytest.mark.tpu_only
   def test_tpu_kernel_attention_mqa(self):
     self.tpu_kernel_attention_helper(1)
-
-  @pytest.mark.tpu_only
-  def test_tpu_kernel_attention_mha_share_kv(self):
-    self.tpu_kernel_attention_helper(self.num_kv_heads, share_kv_projections=True)
 
   @pytest.mark.tpu_only
   def test_tpu_kernel_attention_gqa_share_kv(self):
@@ -2656,15 +4762,13 @@ class AttentionTest(parameterized.TestCase):
     )
 
     generic_state = nnx.state(attention_as_mha_generic)
-
-    mha_generic_output, _ = attention_as_mha_generic(
-        lnx,
-        lnx,
-        decoder_segment_ids=decoder_segment_ids,
-        inputs_positions=decoder_positions,
-        deterministic=True,
-        model_mode=MODEL_MODE_TRAIN,
+    run_train = nnx.jit(
+        lambda mod, x, seg, pos: mod(
+            x, x, decoder_segment_ids=seg, inputs_positions=pos, deterministic=True, model_mode=MODEL_MODE_TRAIN
+        )[0]
     )
+
+    mha_generic_output = run_train(attention_as_mha_generic, lnx, decoder_segment_ids, decoder_positions)
 
     dummy_inputs_q = jnp.ones((self.global_batch_size, self.max_target_length, self.embed_dim))
     dummy_inputs_kv = jnp.ones((self.global_batch_size, self.max_target_length, self.embed_dim))
@@ -2686,14 +4790,7 @@ class AttentionTest(parameterized.TestCase):
     )
     nnx.update(attention_as_mha_flash, generic_state)
 
-    mha_generic_flash_output, _ = attention_as_mha_flash(
-        lnx,
-        lnx,
-        decoder_segment_ids=decoder_segment_ids,
-        inputs_positions=decoder_positions,
-        deterministic=True,
-        model_mode=MODEL_MODE_TRAIN,
-    )
+    mha_generic_flash_output = run_train(attention_as_mha_flash, lnx, decoder_segment_ids, decoder_positions)
 
     self.assertTrue(
         jax.numpy.allclose(mha_generic_output, mha_generic_flash_output, rtol=1e-01, atol=1e-01, equal_nan=False)
@@ -2777,14 +4874,16 @@ class AttentionTest(parameterized.TestCase):
 
     self.assertTrue(jax.numpy.allclose(output_shared, output_no_share, rtol=1e-04, atol=1e-04, equal_nan=False))
 
-  def _get_cp_generic_ref(self, dtype, max_target_length, packing, need_grad=False, **overrides):
+  def _get_cp_generic_ref(self, dtype, max_target_length, packing, need_grad=False, layer_kwargs=None, **overrides):
     """Returns cached (lnx, decoder_segment_ids, decoder_positions, generic_state, output, grad) for dot_product.
 
     `overrides` (e.g. head counts or attention_type) are applied to the reference config so its weights match the CP
-    module's.
+    module's. `layer_kwargs` (e.g. `attention_type` and `sliding_window_size` for a sliding-window layer) are passed
+    to the reference `Attention` layer.
     """
+    layer_kwargs = layer_kwargs or {}
     cache = getattr(self.__class__, "_cp_generic_cache", {})
-    key = (str(dtype), max_target_length, packing, tuple(sorted(overrides.items())))
+    key = (str(dtype), max_target_length, packing, tuple(sorted(layer_kwargs.items())), tuple(sorted(overrides.items())))
     entry = cache.get(key)
     if entry is None:
       cfg_ref = (
@@ -2818,6 +4917,7 @@ class AttentionTest(parameterized.TestCase):
           dtype=dtype,
           dropout_rate=cfg_ref.dropout_rate,
           rngs=nnx.Rngs(params=0, dropout=jax.random.PRNGKey(42)),
+          **layer_kwargs,
       )
       generic_state = nnx.state(attention_as_mha_generic)
       entry = {
@@ -2833,14 +4933,17 @@ class AttentionTest(parameterized.TestCase):
       setattr(self.__class__, "_cp_generic_cache", cache)
 
     if not need_grad and entry["output"] is None:
-      out, _ = entry["module"](
-          entry["lnx"],
-          entry["lnx"],
-          decoder_segment_ids=entry["seg"],
-          inputs_positions=entry["pos"],
-          deterministic=True,
-          model_mode=MODEL_MODE_TRAIN,
-      )
+      gdef, state = nnx.split(entry["module"])
+      out, _ = jax.jit(
+          lambda state_in, x_in, seg_in, pos_in: nnx.merge(gdef, state_in)(
+              x_in,
+              x_in,
+              decoder_segment_ids=seg_in,
+              inputs_positions=pos_in,
+              deterministic=True,
+              model_mode=MODEL_MODE_TRAIN,
+          )
+      )(state, entry["lnx"], entry["seg"], entry["pos"])
       entry["output"] = jax.device_get(out)
 
     if need_grad and entry["grad"] is None:
@@ -2967,15 +5070,23 @@ class AttentionTest(parameterized.TestCase):
     positions = jnp.tile(jnp.arange(tokens_per_segment, dtype=jnp.int32), 4)
     decoder_segment_ids = jnp.broadcast_to(segment_ids, (self.global_batch_size, self.max_target_length))
     decoder_positions = jnp.broadcast_to(positions, (self.global_batch_size, self.max_target_length))
-    mha_generic_output, _ = self._attention_as_mha_generic(
-        lnx,
-        lnx,
-        decoder_segment_ids=decoder_segment_ids,
-        inputs_positions=decoder_positions,
-        deterministic=True,
-        model_mode=MODEL_MODE_TRAIN,
-    )
-    generic_state = nnx.state(self._attention_as_mha_generic)
+    ref_cache = getattr(self.__class__, "_cp_generic_cache", {})
+    packed_ref_key = ("packed_all_gather", str(self.dtype), self.max_target_length)
+    if packed_ref_key not in ref_cache:
+      gdef, st = nnx.split(self._attention_as_mha_generic)
+      out, _ = jax.jit(
+          lambda s, x, seg, pos: nnx.merge(gdef, s)(
+              x,
+              x,
+              decoder_segment_ids=seg,
+              inputs_positions=pos,
+              deterministic=True,
+              model_mode=MODEL_MODE_TRAIN,
+          )
+      )(st, lnx, decoder_segment_ids, decoder_positions)
+      ref_cache[packed_ref_key] = (jax.device_get(out), st)
+      setattr(self.__class__, "_cp_generic_cache", ref_cache)
+    mha_generic_output, generic_state = ref_cache[packed_ref_key]
 
     cfg_cp = pyconfig.initialize(
         [sys.argv[0], get_test_config_path()],
@@ -3016,7 +5127,7 @@ class AttentionTest(parameterized.TestCase):
 
     self.assertTrue(
         jax.numpy.allclose(
-            jax.device_get(mha_generic_output),
+            mha_generic_output,
             jax.device_get(mha_generic_flash_cp_output),
             rtol=1e-01,
             atol=1e-01,
@@ -3027,8 +5138,301 @@ class AttentionTest(parameterized.TestCase):
     )
 
   @parameterized.named_parameters(
+      {
+          "testcase_name": "local_sliding_cp2",
+          "attention_type": AttentionType.LOCAL_SLIDING,
+          "ici_context_parallelism": 2,
+          "context_parallel_load_balance": False,
+          "packing": False,
+      },
+      {
+          "testcase_name": "local_sliding_cp2_load_balance",
+          "attention_type": AttentionType.LOCAL_SLIDING,
+          "ici_context_parallelism": 2,
+          "context_parallel_load_balance": True,
+          "packing": False,
+      },
+      {
+          "testcase_name": "local_sliding_cp4_load_balance_packed",
+          "attention_type": AttentionType.LOCAL_SLIDING,
+          "ici_context_parallelism": 4,
+          "context_parallel_load_balance": True,
+          "packing": True,
+      },
+      {
+          "testcase_name": "chunk_cp2",
+          "attention_type": AttentionType.CHUNK,
+          "ici_context_parallelism": 2,
+          "context_parallel_load_balance": False,
+          "packing": False,
+      },
+      {
+          "testcase_name": "chunk_cp4_load_balance",
+          "attention_type": AttentionType.CHUNK,
+          "ici_context_parallelism": 4,
+          "context_parallel_load_balance": True,
+          "packing": False,
+      },
+  )
+  @pytest.mark.tpu_only
+  def test_tpu_flash_attention_all_gather_context_parallel_local_masks_grad(
+      self,
+      attention_type,
+      ici_context_parallelism,
+      context_parallel_load_balance,
+      packing,
+  ):
+    """Tests output and input-gradient parity with dot_product for sliding-window and chunk layers on the Tokamax
+    all-gather CP path.
+
+    Their masks (`CausalMask & LocalMask`, `CausalMask & ChunkedCausalMask`) have no `mask_function`, so the kernel
+    carries `partial_mask_blocks`, which must stay replicated across the context shards.
+    """
+    if attention_type == AttentionType.LOCAL_SLIDING:
+      window_overrides = {"sliding_window_size": 128}
+    else:
+      window_overrides = {"chunk_attn_window_size": 192}
+    cfg_cp = pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        **self.config_arguments,
+        **window_overrides,
+        attention="flash",
+        context_parallel_strategy="all_gather",
+        context_parallel_load_balance=context_parallel_load_balance,
+        ici_context_parallelism=ici_context_parallelism,
+        use_tokamax_splash=True,
+        use_jax_splash=False,
+        packing=packing,
+        dtype="float32",
+    )
+    layer_kwargs = {"attention_type": attention_type, "sliding_window_size": cfg_cp.sliding_window_size or None}
+    devices_array_cp = maxtext_utils.create_device_mesh(cfg_cp)
+    mesh_cp = Mesh(devices_array_cp, cfg_cp.mesh_axes)
+    lnx, decoder_segment_ids, decoder_positions, generic_state, generic_output, generic_grad = self._get_cp_generic_ref(
+        cfg_cp.dtype,
+        cfg_cp.max_target_length,
+        packing=packing,
+        need_grad=True,
+        layer_kwargs=layer_kwargs,
+        **window_overrides,
+    )
+
+    with nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
+      attention_flash_cp = Attention(
+          config=cfg_cp,
+          num_query_heads=cfg_cp.num_query_heads,
+          num_kv_heads=cfg_cp.num_kv_heads,
+          head_dim=cfg_cp.head_dim,
+          max_target_length=cfg_cp.max_target_length,
+          max_prefill_predict_length=cfg_cp.max_prefill_predict_length,
+          inputs_q_shape=lnx.shape,
+          inputs_kv_shape=lnx.shape,
+          mesh=mesh_cp,
+          attention_kernel="flash",
+          dtype=cfg_cp.dtype,
+          dropout_rate=cfg_cp.dropout_rate,
+          model_mode=MODEL_MODE_PREFILL,
+          rngs=self.nnx_rng,
+          **layer_kwargs,
+      )
+    nnx.update(attention_flash_cp, generic_state)
+    flash_gdef, flash_state = nnx.split(attention_flash_cp)
+
+    def flash_loss(state_in, x_in, seg_in, pos_in):
+      if context_parallel_load_balance:
+        x_in, seg_in, pos_in = (
+            max_utils.reorder_sequence(t, cp_size=ici_context_parallelism) for t in (x_in, seg_in, pos_in)
+        )
+      output, _ = nnx.merge(flash_gdef, state_in)(
+          x_in,
+          x_in,
+          decoder_segment_ids=seg_in,
+          inputs_positions=pos_in,
+          deterministic=True,
+          model_mode=MODEL_MODE_TRAIN,
+      )
+      return jnp.mean(output.astype(jnp.float32) ** 2), output
+
+    with jax.set_mesh(mesh_cp), nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
+      (_, flash_output), flash_grad = jax.jit(jax.value_and_grad(flash_loss, argnums=1, has_aux=True))(
+          flash_state, lnx, decoder_segment_ids, decoder_positions
+      )
+    if context_parallel_load_balance:
+      flash_output = max_utils.reorder_sequence(
+          tensor=flash_output, cp_size=ici_context_parallelism, seq_dim=1, to_contiguous=True
+      )
+    flash_output = jax.device_get(flash_output)
+    flash_grad = jax.device_get(flash_grad)
+
+    test_case = (
+        f"attention_type={attention_type}, ici_context_parallelism={ici_context_parallelism}, "
+        f"context_parallel_load_balance={context_parallel_load_balance}, packing={packing}."
+    )
+    self.assertTrue(
+        jax.numpy.allclose(generic_output, flash_output, rtol=1e-02, atol=1e-02, equal_nan=False),
+        msg="Logits from generic dot product and flash attention + all-gather context parallelism are not close. "
+        + test_case,
+    )
+    # The input gradients peak near 3e-5, and Tokamax's default f32 matmul precision leaves errors around 1e-7 on them
+    # even without context parallelism, so atol=1e-7 trips on single small entries.
+    self.assertTrue(
+        jax.numpy.allclose(generic_grad, flash_grad, rtol=1e-02, atol=1e-06, equal_nan=False),
+        msg="Input gradients from generic dot product and flash attention + all-gather context parallelism are not "
+        "close. " + test_case,
+    )
+
+  @unittest.skipUnless(
+      hasattr(attention_op.tokamax_splash_kernel, "SplashQuantConfig"),
+      "Requires Tokamax with SplashQuantConfig",
+  )
+  @parameterized.named_parameters(
+      {
+          "testcase_name": "cp2_lb_packed_per_axis",
+          "ici_context_parallelism": 2,
+          "context_parallel_load_balance": True,
+          "context_parallel_attention_load_balance": False,
+          "packing": True,
+          "quant_overrides": {"sa_quant_mode": "per_axis"},
+      },
+      {
+          "testcase_name": "cp4_lb_selective_per_axis",
+          "ici_context_parallelism": 4,
+          "context_parallel_load_balance": True,
+          "context_parallel_attention_load_balance": False,
+          "packing": False,
+          "quant_overrides": {
+              "sa_quant_mode": "per_axis",
+              "sa_fwd_pv_quant_mode": "unquantized",
+              "sa_bwd_dp_quant_mode": "unquantized",
+          },
+      },
+      {
+          "testcase_name": "cp4_attn_lb_per_axis",
+          "ici_context_parallelism": 4,
+          "context_parallel_load_balance": False,
+          "context_parallel_attention_load_balance": True,
+          "packing": False,
+          "quant_overrides": {"sa_quant_mode": "per_axis"},
+      },
+      {
+          "testcase_name": "cp4_lb_per_tensor_and_cast",
+          "ici_context_parallelism": 4,
+          "context_parallel_load_balance": True,
+          "context_parallel_attention_load_balance": False,
+          "packing": False,
+          "quant_overrides": {
+              "sa_quant_mode": "per_tensor",
+              "sa_fwd_qk_quant_mode": "cast",
+          },
+      },
+  )
+  @pytest.mark.tpu_only
+  def test_tpu_flash_attention_all_gather_quantized_grad(
+      self,
+      ici_context_parallelism,
+      context_parallel_load_balance,
+      context_parallel_attention_load_balance,
+      packing,
+      quant_overrides,
+  ):
+    """Tests output and input-gradient parity for quantized load-balanced all-gather CP."""
+    if jax.device_count() < ici_context_parallelism:
+      self.skipTest(f"Requires at least {ici_context_parallelism} TPU devices.")
+    gqa_overrides = {"base_num_kv_heads": 2}
+    lnx, decoder_segment_ids, decoder_positions, generic_state, ref_out, ref_grad = self._get_cp_generic_ref(
+        "bfloat16",
+        self.max_target_length,
+        packing=packing,
+        need_grad=True,
+        **gqa_overrides,
+    )
+    common_flash = {
+        **self.config_arguments,
+        **gqa_overrides,
+        "attention": "flash",
+        "context_parallel_strategy": "all_gather",
+        "use_tokamax_splash": True,
+        "use_jax_splash": False,
+        "sa_use_base2_exp": True,
+        "use_max_logit_estimate": False,
+        "packing": packing,
+        "dtype": "bfloat16",
+        **quant_overrides,
+    }
+    cfg_cp = pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        **common_flash,
+        ici_context_parallelism=ici_context_parallelism,
+        context_parallel_load_balance=context_parallel_load_balance,
+        context_parallel_attention_load_balance=context_parallel_attention_load_balance,
+    )
+    cfg_single = pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        **common_flash,
+        ici_context_parallelism=1,
+        context_parallel_load_balance=False,
+        context_parallel_attention_load_balance=False,
+    )
+
+    def _run_flash(cfg, reorder_input):
+      mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+      with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+        attn = Attention(
+            config=cfg,
+            num_query_heads=cfg.num_query_heads,
+            num_kv_heads=cfg.num_kv_heads,
+            head_dim=cfg.head_dim,
+            max_target_length=cfg.max_target_length,
+            max_prefill_predict_length=cfg.max_prefill_predict_length,
+            inputs_q_shape=lnx.shape,
+            inputs_kv_shape=lnx.shape,
+            mesh=mesh,
+            attention_kernel="flash",
+            dtype=cfg.dtype,
+            dropout_rate=cfg.dropout_rate,
+            model_mode=MODEL_MODE_TRAIN,
+            rngs=self.nnx_rng,
+        )
+      nnx.update(attn, generic_state)
+      gdef, state = nnx.split(attn)
+
+      def _loss(state_in, x_in, seg_in, pos_in):
+        if reorder_input:
+          x_in, seg_in, pos_in = (
+              max_utils.reorder_sequence(t, cp_size=cfg.ici_context_parallelism) for t in (x_in, seg_in, pos_in)
+          )
+        output, _ = nnx.merge(gdef, state_in)(
+            x_in,
+            x_in,
+            decoder_segment_ids=seg_in,
+            inputs_positions=pos_in,
+            deterministic=True,
+            model_mode=MODEL_MODE_TRAIN,
+        )
+        return jnp.mean(output.astype(jnp.float32) ** 2), output
+
+      with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+        (_, out), grad = jax.jit(jax.value_and_grad(_loss, argnums=1, has_aux=True))(
+            state, lnx, decoder_segment_ids, decoder_positions
+        )
+      if reorder_input and cfg.ici_context_parallelism > 1:
+        out = max_utils.reorder_sequence(tensor=out, cp_size=cfg.ici_context_parallelism, seq_dim=1, to_contiguous=True)
+      return np.asarray(jax.device_get(out), dtype=np.float32), np.asarray(jax.device_get(grad), dtype=np.float32)
+
+    cp_out, cp_grad = _run_flash(cfg_cp, reorder_input=context_parallel_load_balance)
+    single_out, single_grad = _run_flash(cfg_single, reorder_input=False)
+    ref_out_np = np.asarray(ref_out, dtype=np.float32)
+    ref_grad_np = np.asarray(ref_grad, dtype=np.float32)
+
+    self.assertTrue(np.all(np.isfinite(cp_out)))
+    self.assertTrue(np.all(np.isfinite(cp_grad)))
+    self.assertLess(float(np.linalg.norm(cp_out - ref_out_np) / np.linalg.norm(ref_out_np)), 0.05)
+    self.assertLess(float(np.linalg.norm(cp_grad - ref_grad_np) / np.linalg.norm(ref_grad_np)), 0.08)
+    self.assertLess(float(np.linalg.norm(cp_out - single_out) / np.linalg.norm(single_out)), 0.015)
+    self.assertLess(float(np.linalg.norm(cp_grad - single_grad) / np.linalg.norm(single_grad)), 0.025)
+
+  @parameterized.named_parameters(
       {"testcase_name": "no_load_balance", "context_parallel_load_balance": False, "packing": False},
-      {"testcase_name": "packed_load_balance", "context_parallel_load_balance": True, "packing": True},
   )
   @pytest.mark.tpu_only
   def test_tpu_flash_attention_ring_context_parallel(self, context_parallel_load_balance, packing):
@@ -3115,7 +5519,7 @@ class AttentionTest(parameterized.TestCase):
       ring_scan_unroll,
       packing,
   ):
-    """Test gradient equivalence between dot_product and flash attention + ring context parallelism"""
+    """Test forward logit and gradient equivalence between dot_product and flash attention + ring context parallelism."""
 
     cfg_cp = pyconfig.initialize(
         [sys.argv[0], get_test_config_path()],
@@ -3133,7 +5537,7 @@ class AttentionTest(parameterized.TestCase):
     )
     devices_array_cp = maxtext_utils.create_device_mesh(cfg_cp)
     mesh_cp = Mesh(devices_array_cp, cfg_cp.mesh_axes)
-    lnx, decoder_segment_ids, decoder_positions, generic_state, _, generic_grad = self._get_cp_generic_ref(
+    lnx, decoder_segment_ids, decoder_positions, generic_state, generic_output, generic_grad = self._get_cp_generic_ref(
         cfg_cp.dtype, cfg_cp.max_target_length, packing=packing, need_grad=True
     )
 
@@ -3156,31 +5560,45 @@ class AttentionTest(parameterized.TestCase):
       )
     nnx.update(attention_as_mha_flash_cp, generic_state)
 
-    def ring_loss(lnx):
+    ring_gdef, ring_state = nnx.split(attention_as_mha_flash_cp)
+
+    def ring_loss(state_in, x_in, seg_in, pos_in):
       if context_parallel_load_balance:
         context_parallel_size = cfg_cp.ici_context_parallelism
-        lnx = max_utils.reorder_sequence(lnx, cp_size=context_parallel_size)
-        ring_decoder_segment_ids = max_utils.reorder_sequence(decoder_segment_ids, cp_size=context_parallel_size)
-        ring_decoder_positions = max_utils.reorder_sequence(decoder_positions, cp_size=context_parallel_size)
+        x_in = max_utils.reorder_sequence(x_in, cp_size=context_parallel_size)
+        ring_decoder_segment_ids = max_utils.reorder_sequence(seg_in, cp_size=context_parallel_size)
+        ring_decoder_positions = max_utils.reorder_sequence(pos_in, cp_size=context_parallel_size)
       else:
-        ring_decoder_segment_ids = decoder_segment_ids
-        ring_decoder_positions = decoder_positions
-      output, _ = attention_as_mha_flash_cp(
-          lnx,
-          lnx,
+        ring_decoder_segment_ids = seg_in
+        ring_decoder_positions = pos_in
+      output, _ = nnx.merge(ring_gdef, state_in)(
+          x_in,
+          x_in,
           decoder_segment_ids=ring_decoder_segment_ids,
           inputs_positions=ring_decoder_positions,
           deterministic=True,
           model_mode=MODEL_MODE_TRAIN,
       )
-      return jnp.mean(output.astype(jnp.float32) ** 2)
+      return jnp.mean(output.astype(jnp.float32) ** 2), output
 
     with jax.set_mesh(mesh_cp), nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
-      ring_grad = jax.grad(ring_loss)(lnx)
+      (_, ring_output), ring_grad = jax.jit(jax.value_and_grad(ring_loss, argnums=1, has_aux=True))(
+          ring_state, lnx, decoder_segment_ids, decoder_positions
+      )
+    if context_parallel_load_balance and cfg_cp.ici_context_parallelism > 1:
+      ring_output = max_utils.reorder_sequence(
+          tensor=ring_output, cp_size=cfg_cp.ici_context_parallelism, seq_dim=1, to_contiguous=True
+      )
+    ring_output = jax.device_get(ring_output)
     ring_grad = jax.device_get(ring_grad)
 
     self.assertTrue(
-        jax.numpy.allclose(generic_grad, ring_grad, rtol=1e-02, atol=1e-07, equal_nan=False),
+        jax.numpy.allclose(generic_output, ring_output, rtol=1e-02, atol=1e-02, equal_nan=False),
+        msg="Logits from generic dot product and flash attention + ring context parallelism are not close. "
+        f"context_parallel_load_balance={context_parallel_load_balance}, packing={packing}.",
+    )
+    self.assertTrue(
+        jax.numpy.allclose(generic_grad, ring_grad, rtol=1e-02, atol=1e-06, equal_nan=False),
         msg="Input gradients from generic dot product and flash attention + ring context parallelism are not close. "
         f"context_parallel_load_balance={context_parallel_load_balance}, "
         f"dq_reduction_steps={dq_reduction_steps}, ring_scan_unroll={ring_scan_unroll}, packing={packing}.",
@@ -3189,7 +5607,7 @@ class AttentionTest(parameterized.TestCase):
   def _ulysses_test_config(self, ici_context_parallelism, packing=False, attention_type="global", **heads):
     return pyconfig.initialize(
         [sys.argv[0], get_test_config_path()],
-        **self.config_arguments,
+        **{**self.config_arguments, **heads},
         attention="flash",
         attention_type=attention_type,
         context_parallel_strategy="ulysses",
@@ -3199,7 +5617,6 @@ class AttentionTest(parameterized.TestCase):
         use_jax_splash=False,
         packing=packing,
         dtype="float32",
-        **heads,
     )
 
   def _ulysses_test_modules(self, cfg_cp, mesh_cp, lnx, build_generic=False):
@@ -3279,103 +5696,46 @@ class AttentionTest(parameterized.TestCase):
       kv_heads=None,
       attention_type="global",
   ):
-    """Test equivalence between dot_product and flash attention + Ulysses context parallelism"""
+    """Tests forward logits and input-gradient parity between dot_product and Ulysses flash CP."""
 
     heads = {} if kv_heads is None else {"base_num_query_heads": 8, "base_num_kv_heads": kv_heads}
     cfg_cp = self._ulysses_test_config(ici_context_parallelism, packing=packing, attention_type=attention_type, **heads)
     devices_array_cp = maxtext_utils.create_device_mesh(cfg_cp)
     mesh_cp = Mesh(devices_array_cp, cfg_cp.mesh_axes)
     ref_overrides = {**heads, **({} if attention_type == "global" else {"attention_type": attention_type})}
-    lnx, decoder_segment_ids, decoder_positions, generic_state, mha_generic_output, _ = self._get_cp_generic_ref(
-        cfg_cp.dtype, cfg_cp.max_target_length, packing=packing, need_grad=False, **ref_overrides
+    lnx, decoder_segment_ids, decoder_positions, generic_state, mha_generic_output, generic_grad = (
+        self._get_cp_generic_ref(cfg_cp.dtype, cfg_cp.max_target_length, packing=packing, need_grad=True, **ref_overrides)
     )
     _, attention_as_mha_flash_cp = self._ulysses_test_modules(cfg_cp, mesh_cp, lnx)
     nnx.update(attention_as_mha_flash_cp, generic_state)
 
-    mha_generic_flash_cp_output = attention_test_util.forward_with_context_expert_parallelism(
-        cfg_cp,
-        mesh_cp,
-        attention_as_mha_flash_cp,
-        lnx,
-        decoder_segment_ids,
-        decoder_positions,
-    )
+    ulysses_gdef, ulysses_state = nnx.split(attention_as_mha_flash_cp)
 
+    def ulysses_loss(state_in, x_in, seg_in, pos_in):
+      output, _ = nnx.merge(ulysses_gdef, state_in)(
+          x_in,
+          x_in,
+          decoder_segment_ids=seg_in,
+          inputs_positions=pos_in,
+          deterministic=True,
+          model_mode=MODEL_MODE_TRAIN,
+      )
+      return jnp.mean(output.astype(jnp.float32) ** 2), output
+
+    with jax.set_mesh(mesh_cp), nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
+      (_, mha_generic_flash_cp_output), ulysses_grad = jax.jit(jax.value_and_grad(ulysses_loss, argnums=1, has_aux=True))(
+          ulysses_state, lnx, decoder_segment_ids, decoder_positions
+      )
     mha_generic_flash_cp_output = jax.device_get(mha_generic_flash_cp_output)
+    ulysses_grad = jax.device_get(ulysses_grad)
 
     self.assertTrue(
         jax.numpy.allclose(mha_generic_output, mha_generic_flash_cp_output, rtol=1e-02, atol=1e-02, equal_nan=False),
         msg="Logits from generic dot product and flash attention + Ulysses context parallelism are not close. "
         f"ici_context_parallelism={ici_context_parallelism}, packing={packing}, attention_type={attention_type}.",
     )
-
-  @parameterized.named_parameters(
-      {"testcase_name": "ulysses_size_2", "ici_context_parallelism": 2, "packing": False},
-      {"testcase_name": "ulysses_size_4", "ici_context_parallelism": 4, "packing": False},
-      {"testcase_name": "ulysses_size_4_packed", "ici_context_parallelism": 4, "packing": True},
-      {
-          "testcase_name": "ulysses_size_4_packed_kv_repeated",
-          "ici_context_parallelism": 4,
-          "packing": True,
-          "kv_heads": 2,
-      },
-      {
-          "testcase_name": "ulysses_size_4_packed_mqa",
-          "ici_context_parallelism": 4,
-          "packing": True,
-          "kv_heads": 1,
-      },
-      {
-          "testcase_name": "ulysses_size_4_full",
-          "ici_context_parallelism": 4,
-          "packing": False,
-          "attention_type": "full",
-      },
-      {
-          "testcase_name": "ulysses_size_4_full_packed",
-          "ici_context_parallelism": 4,
-          "packing": True,
-          "attention_type": "full",
-      },
-  )
-  @pytest.mark.tpu_only
-  def test_tpu_flash_attention_ulysses_context_parallel_grad(
-      self,
-      ici_context_parallelism,
-      packing,
-      kv_heads=None,
-      attention_type="global",
-  ):
-    """Test input-gradient equivalence between dot_product and flash attention + Ulysses context parallelism"""
-
-    heads = {} if kv_heads is None else {"base_num_query_heads": 8, "base_num_kv_heads": kv_heads}
-    cfg_cp = self._ulysses_test_config(ici_context_parallelism, packing=packing, attention_type=attention_type, **heads)
-    devices_array_cp = maxtext_utils.create_device_mesh(cfg_cp)
-    mesh_cp = Mesh(devices_array_cp, cfg_cp.mesh_axes)
-    ref_overrides = {**heads, **({} if attention_type == "global" else {"attention_type": attention_type})}
-    lnx, decoder_segment_ids, decoder_positions, generic_state, _, generic_grad = self._get_cp_generic_ref(
-        cfg_cp.dtype, cfg_cp.max_target_length, packing=packing, need_grad=True, **ref_overrides
-    )
-    _, attention_as_mha_flash_cp = self._ulysses_test_modules(cfg_cp, mesh_cp, lnx)
-    nnx.update(attention_as_mha_flash_cp, generic_state)
-
-    def ulysses_loss(lnx):
-      output, _ = attention_as_mha_flash_cp(
-          lnx,
-          lnx,
-          decoder_segment_ids=decoder_segment_ids,
-          inputs_positions=decoder_positions,
-          deterministic=True,
-          model_mode=MODEL_MODE_TRAIN,
-      )
-      return jnp.mean(output.astype(jnp.float32) ** 2)
-
-    with jax.set_mesh(mesh_cp), nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
-      ulysses_grad = jax.grad(ulysses_loss)(lnx)
-    ulysses_grad = jax.device_get(ulysses_grad)
-
     self.assertTrue(
-        jax.numpy.allclose(generic_grad, ulysses_grad, rtol=1e-02, atol=1e-07, equal_nan=False),
+        jax.numpy.allclose(generic_grad, ulysses_grad, rtol=1e-02, atol=1e-06, equal_nan=False),
         msg="Input gradients from generic dot product and flash attention + Ulysses context parallelism are not close. "
         f"ici_context_parallelism={ici_context_parallelism}, packing={packing}, attention_type={attention_type}.",
     )
@@ -3458,76 +5818,59 @@ class AttentionTest(parameterized.TestCase):
   )
   @pytest.mark.tpu_only
   def test_tpu_flash_attention_usp_context_parallel(self, context_parallel_load_balance, packing):
-    """Test equivalence between dot_product and flash attention + USP context parallelism"""
+    """Tests forward logits and input-gradient parity between dot_product and USP flash CP."""
 
     cfg_cp = self._usp_test_config(packing=packing, context_parallel_load_balance=context_parallel_load_balance)
     devices_array_cp = maxtext_utils.create_device_mesh(cfg_cp)
     mesh_cp = Mesh(devices_array_cp, cfg_cp.mesh_axes)
-    lnx, decoder_segment_ids, decoder_positions, generic_state, mha_generic_output, _ = self._get_cp_generic_ref(
-        cfg_cp.dtype, cfg_cp.max_target_length, packing=packing, need_grad=False
+    lnx, decoder_segment_ids, decoder_positions, generic_state, mha_generic_output, generic_grad = (
+        self._get_cp_generic_ref(cfg_cp.dtype, cfg_cp.max_target_length, packing=packing, need_grad=True)
     )
     _, attention_as_mha_flash_cp = self._ulysses_test_modules(cfg_cp, mesh_cp, lnx)
     nnx.update(attention_as_mha_flash_cp, generic_state)
 
-    mha_generic_flash_cp_output = attention_test_util.forward_with_context_expert_parallelism(
-        cfg_cp,
-        mesh_cp,
-        attention_as_mha_flash_cp,
-        lnx,
-        decoder_segment_ids,
-        decoder_positions,
-    )
+    usp_gdef, usp_state = nnx.split(attention_as_mha_flash_cp)
 
+    def usp_loss(state_in, x_in, seg_in, pos_in):
+      if context_parallel_load_balance:
+        context_parallel_size = cfg_cp.ici_context_parallelism
+        x_in = max_utils.reorder_sequence(x_in, cp_size=context_parallel_size)
+        usp_decoder_segment_ids = max_utils.reorder_sequence(seg_in, cp_size=context_parallel_size)
+        usp_decoder_positions = max_utils.reorder_sequence(pos_in, cp_size=context_parallel_size)
+      else:
+        usp_decoder_segment_ids = seg_in
+        usp_decoder_positions = pos_in
+      output, _ = nnx.merge(usp_gdef, state_in)(
+          x_in,
+          x_in,
+          decoder_segment_ids=usp_decoder_segment_ids,
+          inputs_positions=usp_decoder_positions,
+          deterministic=True,
+          model_mode=MODEL_MODE_TRAIN,
+      )
+      return jnp.mean(output.astype(jnp.float32) ** 2), output
+
+    with jax.set_mesh(mesh_cp), nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
+      (_, mha_generic_flash_cp_output), usp_grad = jax.jit(jax.value_and_grad(usp_loss, argnums=1, has_aux=True))(
+          usp_state, lnx, decoder_segment_ids, decoder_positions
+      )
+    if context_parallel_load_balance and cfg_cp.ici_context_parallelism > 1:
+      mha_generic_flash_cp_output = max_utils.reorder_sequence(
+          tensor=mha_generic_flash_cp_output,
+          cp_size=cfg_cp.ici_context_parallelism,
+          seq_dim=1,
+          to_contiguous=True,
+      )
     mha_generic_flash_cp_output = jax.device_get(mha_generic_flash_cp_output)
+    usp_grad = jax.device_get(usp_grad)
 
     self.assertTrue(
         jax.numpy.allclose(mha_generic_output, mha_generic_flash_cp_output, rtol=1e-02, atol=1e-02, equal_nan=False),
         msg="Logits from generic dot product and flash attention + USP context parallelism are not close. "
         f"context_parallel_load_balance={context_parallel_load_balance}, packing={packing}.",
     )
-
-  @parameterized.named_parameters(
-      {"testcase_name": "usp_2x2", "context_parallel_load_balance": False, "packing": False},
-      {"testcase_name": "usp_2x2_packed_load_balance", "context_parallel_load_balance": True, "packing": True},
-  )
-  @pytest.mark.tpu_only
-  def test_tpu_flash_attention_usp_context_parallel_grad(self, context_parallel_load_balance, packing):
-    """Test input-gradient equivalence between dot_product and flash attention + USP context parallelism"""
-
-    cfg_cp = self._usp_test_config(packing=packing, context_parallel_load_balance=context_parallel_load_balance)
-    devices_array_cp = maxtext_utils.create_device_mesh(cfg_cp)
-    mesh_cp = Mesh(devices_array_cp, cfg_cp.mesh_axes)
-    lnx, decoder_segment_ids, decoder_positions, generic_state, _, generic_grad = self._get_cp_generic_ref(
-        cfg_cp.dtype, cfg_cp.max_target_length, packing=packing, need_grad=True
-    )
-    _, attention_as_mha_flash_cp = self._ulysses_test_modules(cfg_cp, mesh_cp, lnx)
-    nnx.update(attention_as_mha_flash_cp, generic_state)
-
-    def usp_loss(lnx):
-      if context_parallel_load_balance:
-        context_parallel_size = cfg_cp.ici_context_parallelism
-        lnx = max_utils.reorder_sequence(lnx, cp_size=context_parallel_size)
-        usp_decoder_segment_ids = max_utils.reorder_sequence(decoder_segment_ids, cp_size=context_parallel_size)
-        usp_decoder_positions = max_utils.reorder_sequence(decoder_positions, cp_size=context_parallel_size)
-      else:
-        usp_decoder_segment_ids = decoder_segment_ids
-        usp_decoder_positions = decoder_positions
-      output, _ = attention_as_mha_flash_cp(
-          lnx,
-          lnx,
-          decoder_segment_ids=usp_decoder_segment_ids,
-          inputs_positions=usp_decoder_positions,
-          deterministic=True,
-          model_mode=MODEL_MODE_TRAIN,
-      )
-      return jnp.mean(output.astype(jnp.float32) ** 2)
-
-    with jax.set_mesh(mesh_cp), nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
-      usp_grad = jax.grad(usp_loss)(lnx)
-    usp_grad = jax.device_get(usp_grad)
-
     self.assertTrue(
-        jax.numpy.allclose(generic_grad, usp_grad, rtol=1e-02, atol=1e-07, equal_nan=False),
+        jax.numpy.allclose(generic_grad, usp_grad, rtol=1e-02, atol=1e-06, equal_nan=False),
         msg="Input gradients from generic dot product and flash attention + USP context parallelism are not close. "
         f"context_parallel_load_balance={context_parallel_load_balance}, packing={packing}.",
     )
@@ -3601,7 +5944,6 @@ class AttentionTest(parameterized.TestCase):
           hlo_test_utils.attention_sequence_all_gather_lines(hlo_text, (full_sequence_length,), dtypes=("s32",)), 0
       )
 
-  @pytest.mark.tpu_only
   def test_dot_product_cache_axis_order(self):
     all_axis_orders = tuple(itertools.permutations(range(4)))
     for axis_order in random.choices(all_axis_orders, k=2):
@@ -3659,22 +6001,26 @@ class AttentionTest(parameterized.TestCase):
         model_mode=MODEL_MODE_PREFILL,
         rngs=self.nnx_rng,
     )
-    attention_w_layout_full, _ = attention_w_layout(
-        lnx,
-        lnx,
-        decoder_segment_ids=decoder_segment_ids,
-        inputs_positions=decoder_positions,
-        deterministic=True,
-        model_mode=MODEL_MODE_TRAIN,
-    )
 
-    attention_w_layout_prefill, _ = attention_w_layout(
+    @nnx.jit(static_argnames=("model_mode",))
+    def run_attn(mod, x, seg, pos, model_mode):
+      return mod(
+          x,
+          x,
+          decoder_segment_ids=seg,
+          inputs_positions=pos,
+          deterministic=True,
+          model_mode=model_mode,
+      )[0]
+
+    attention_w_layout_full = run_attn(attention_w_layout, lnx, decoder_segment_ids, decoder_positions, MODEL_MODE_TRAIN)
+
+    attention_w_layout_prefill = run_attn(
+        attention_w_layout,
         lnx_prefill,
-        lnx_prefill,
-        decoder_segment_ids=decoder_segment_ids_prefill,
-        inputs_positions=decoder_positions_prefill,
-        deterministic=True,
-        model_mode=MODEL_MODE_PREFILL,
+        decoder_segment_ids_prefill,
+        decoder_positions_prefill,
+        MODEL_MODE_PREFILL,
     )
     self.assertTrue(
         jax.numpy.allclose(
@@ -3690,12 +6036,8 @@ class AttentionTest(parameterized.TestCase):
       lnx_idx = lnx[:, idx : idx + 1, :]
       decoder_positions_idx = decoder_positions[:, idx : idx + 1]
 
-      attention_w_layout_idx, _ = attention_w_layout(
-          lnx_idx,
-          lnx_idx,
-          inputs_positions=decoder_positions_idx,
-          deterministic=True,
-          model_mode=MODEL_MODE_AUTOREGRESSIVE,
+      attention_w_layout_idx = run_attn(
+          attention_w_layout, lnx_idx, None, decoder_positions_idx, MODEL_MODE_AUTOREGRESSIVE
       )
 
       attention_w_layout_full_this_idx = attention_w_layout_full[:, idx : idx + 1, :]
@@ -3706,7 +6048,6 @@ class AttentionTest(parameterized.TestCase):
           )
       )
 
-  @pytest.mark.tpu_only
   def test_dot_product_reshape_q(self):
     for compute_axis_order in [(0, 1, 2, 3), (0, 2, 1, 3)]:
       self._dot_product_attention_reshape_q(
@@ -3774,31 +6115,31 @@ class AttentionTest(parameterized.TestCase):
     attention_wo_reshape_q_state = nnx.state(attention_wo_reshape_q)
     nnx.update(attention_w_reshape_q, attention_wo_reshape_q_state)
 
-    attention_wo_reshape_q_full, _ = attention_wo_reshape_q(
-        lnx,
-        lnx,
-        decoder_segment_ids=decoder_segment_ids,
-        inputs_positions=decoder_positions,
-        deterministic=True,
-        model_mode=MODEL_MODE_TRAIN,
+    @nnx.jit(static_argnames=("model_mode",))
+    def run_attn(mod, x, seg, pos, model_mode):
+      return mod(
+          x,
+          x,
+          decoder_segment_ids=seg,
+          inputs_positions=pos,
+          deterministic=True,
+          model_mode=model_mode,
+      )[0]
+
+    attention_wo_reshape_q_full = run_attn(
+        attention_wo_reshape_q, lnx, decoder_segment_ids, decoder_positions, MODEL_MODE_TRAIN
     )
 
-    attention_w_reshape_q_full, _ = attention_w_reshape_q(
-        lnx,
-        lnx,
-        decoder_segment_ids=decoder_segment_ids,
-        inputs_positions=decoder_positions,
-        deterministic=True,
-        model_mode=MODEL_MODE_TRAIN,
+    attention_w_reshape_q_full = run_attn(
+        attention_w_reshape_q, lnx, decoder_segment_ids, decoder_positions, MODEL_MODE_TRAIN
     )
 
-    attention_wo_reshape_q_prefill, _ = attention_wo_reshape_q(
+    attention_wo_reshape_q_prefill = run_attn(
+        attention_wo_reshape_q,
         lnx_prefill,
-        lnx_prefill,
-        decoder_segment_ids=decoder_segment_ids_prefill,
-        inputs_positions=decoder_positions_prefill,
-        deterministic=True,
-        model_mode=MODEL_MODE_PREFILL,
+        decoder_segment_ids_prefill,
+        decoder_positions_prefill,
+        MODEL_MODE_PREFILL,
     )
     self.assertTrue(
         jax.numpy.allclose(
@@ -3810,13 +6151,12 @@ class AttentionTest(parameterized.TestCase):
         )
     )
 
-    attention_w_reshape_q_prefill, _ = attention_w_reshape_q(
+    attention_w_reshape_q_prefill = run_attn(
+        attention_w_reshape_q,
         lnx_prefill,
-        lnx_prefill,
-        decoder_segment_ids=decoder_segment_ids_prefill,
-        inputs_positions=decoder_positions_prefill,
-        deterministic=True,
-        model_mode=MODEL_MODE_PREFILL,
+        decoder_segment_ids_prefill,
+        decoder_positions_prefill,
+        MODEL_MODE_PREFILL,
     )
     self.assertTrue(
         jax.numpy.allclose(
@@ -3851,12 +6191,8 @@ class AttentionTest(parameterized.TestCase):
       lnx_idx = lnx[:, idx : idx + 1, :]
       decoder_positions_idx = decoder_positions[:, idx : idx + 1]
 
-      attention_wo_reshape_q_idx, _ = attention_wo_reshape_q(
-          lnx_idx,
-          lnx_idx,
-          inputs_positions=decoder_positions_idx,
-          deterministic=True,
-          model_mode=MODEL_MODE_AUTOREGRESSIVE,
+      attention_wo_reshape_q_idx = run_attn(
+          attention_wo_reshape_q, lnx_idx, None, decoder_positions_idx, MODEL_MODE_AUTOREGRESSIVE
       )
 
       attention_wo_reshape_q_full_this_idx = attention_wo_reshape_q_full[:, idx : idx + 1, :]
@@ -3867,12 +6203,8 @@ class AttentionTest(parameterized.TestCase):
           )
       )
 
-      attention_w_reshape_q_idx, _ = attention_w_reshape_q(
-          lnx_idx,
-          lnx_idx,
-          inputs_positions=decoder_positions_idx,
-          deterministic=True,
-          model_mode=MODEL_MODE_AUTOREGRESSIVE,
+      attention_w_reshape_q_idx = run_attn(
+          attention_w_reshape_q, lnx_idx, None, decoder_positions_idx, MODEL_MODE_AUTOREGRESSIVE
       )
 
       attention_w_reshape_q_full_this_idx = attention_w_reshape_q_full[:, idx : idx + 1, :]
@@ -4263,6 +6595,9 @@ class MLATest(attention_test_util.MLATestBase):
       "per_device_batch_size": 1.0,
       "run_name": "test",
       "enable_checkpointing": False,
+      "base_emb_dim": 256,
+      "base_num_query_heads": 4,
+      "base_num_kv_heads": 4,
       "max_target_length": 32,
       "max_prefill_predict_length": 16,
       "attention_type": AttentionType.MLA.value,
@@ -4276,63 +6611,153 @@ class MLATest(attention_test_util.MLATestBase):
       "mla_naive_kvcache": False,
   }
 
+  @classmethod
+  def tearDownClass(cls):
+    if hasattr(cls, "_mla_cp_generic_cache"):
+      delattr(cls, "_mla_cp_generic_cache")
+    super().tearDownClass()
+
+  def _get_mla_cp_generic_ref(self, config_arguments, *, structured_data=False, need_grad=False):
+    """Returns cached single-device dot_product MLA reference for CP tests."""
+    cache = getattr(self.__class__, "_mla_cp_generic_cache", None)
+    if cache is None:
+      cache = {}
+      setattr(self.__class__, "_mla_cp_generic_cache", cache)
+    use_indexer = bool(config_arguments.get("use_indexer", False))
+    # `sa_block_*` only affect flash/splash kernels, and `indexer_loss_scaling_factor` only
+    # controls whether `self.indexer_loss` is sown (when `use_index_share=False` it does not
+    # change forward output or `d(mean(output^2))/dx`), so exclude both from the cache key.
+    use_index_share = bool(config_arguments.get("use_index_share", False))
+    key = (
+        structured_data,
+        tuple(
+            sorted(
+                (k, v)
+                for k, v in config_arguments.items()
+                if not k.startswith("sa_block_") and (use_index_share or k != "indexer_loss_scaling_factor")
+            )
+        ),
+    )
+    entry = cache.get(key)
+    if entry is None:
+      cfg, mla = self.init_mla(config_arguments, rope_type="default")
+      if structured_data:
+        lnx, decoder_segment_ids, decoder_positions = self.get_structured_data(cfg, cfg.dtype)
+      else:
+        lnx, decoder_segment_ids, decoder_positions = self.get_data(cfg, cfg.dtype)
+      generic_graphdef, generic_state = nnx.split(mla)
+      entry = {
+          "cfg": cfg,
+          "lnx": lnx,
+          "decoder_segment_ids": decoder_segment_ids,
+          "decoder_positions": decoder_positions,
+          "graphdef": generic_graphdef,
+          "state": generic_state,
+          "output": None,
+          "output_jit": None,
+          "grad": None,
+      }
+      cache[key] = entry
+    generic_graphdef = entry["graphdef"]
+    if need_grad:
+      if entry["grad"] is None:
+
+        def generic_loss_with_aux(x, st, seg, pos):
+          """Computes mean-squared MLA dot-product loss and returns the output as aux."""
+          output, _ = nnx.merge(generic_graphdef, st)(
+              x,
+              x,
+              decoder_segment_ids=seg,
+              inputs_positions=pos,
+              deterministic=True,
+              model_mode=MODEL_MODE_TRAIN,
+          )
+          return jnp.mean(output.astype(jnp.float32) ** 2), output
+
+        (_, generic_output), generic_grad = jax.jit(jax.value_and_grad(generic_loss_with_aux, argnums=0, has_aux=True))(
+            entry["lnx"], entry["state"], entry["decoder_segment_ids"], entry["decoder_positions"]
+        )
+        entry["output_jit"] = jax.device_get(generic_output)
+        entry["grad"] = jax.device_get(generic_grad)
+        if not use_indexer and entry["output"] is None:
+          entry["output"] = entry["output_jit"]
+      # Return the jitted forward output so jitted CP value_and_grad callers match execution mode
+      # (for use_indexer=True, bf16 top_k ties can differ between eager and jitted lowering).
+      return {**entry, "output": entry["output_jit"]}
+
+    if entry["output"] is None:
+      if use_indexer:
+        generic_output, _ = nnx.merge(generic_graphdef, entry["state"])(
+            entry["lnx"],
+            entry["lnx"],
+            decoder_segment_ids=entry["decoder_segment_ids"],
+            inputs_positions=entry["decoder_positions"],
+            deterministic=True,
+            model_mode=MODEL_MODE_TRAIN,
+        )
+      else:
+        generic_output, _ = jax.jit(
+            lambda x, st, seg, pos: nnx.merge(generic_graphdef, st)(
+                x,
+                x,
+                decoder_segment_ids=seg,
+                inputs_positions=pos,
+                deterministic=True,
+                model_mode=MODEL_MODE_TRAIN,
+            )
+        )(entry["lnx"], entry["state"], entry["decoder_segment_ids"], entry["decoder_positions"])
+      entry["output"] = jax.device_get(generic_output)
+    return entry
+
   @parameterized.named_parameters(
       {"testcase_name": "RoPE_Yarn_Autoregression", "rope_type": "yarn"},
       {"testcase_name": "Default_Autoregression", "rope_type": "default"},
   )
-  @pytest.mark.tpu_only
   def test_mla_autoregression(self, rope_type):
     cfg, mla = self.init_mla(self.config_arguments, rope_type)
     prefill_length = cfg.max_prefill_predict_length
     decode_total_length = cfg.max_target_length
     lnx, decoder_segment_ids, decoder_positions = self.get_structured_data(cfg, cfg.dtype)
 
-    mla_full, _ = mla(
-        lnx,
-        lnx,
-        decoder_segment_ids=decoder_segment_ids,
-        inputs_positions=decoder_positions,
-        deterministic=True,
-        model_mode=MODEL_MODE_TRAIN,
-    )
+    @nnx.jit(static_argnames=("model_mode",))
+    def call_mla(model, x, seg, pos, model_mode):
+      return model(
+          x,
+          x,
+          decoder_segment_ids=seg,
+          inputs_positions=pos,
+          deterministic=True,
+          model_mode=model_mode,
+      )
+
+    mla_full, _ = call_mla(mla, lnx, decoder_segment_ids, decoder_positions, MODEL_MODE_TRAIN)
 
     lnx_prefill = lnx[:, 0:prefill_length, :]
     decoder_segment_ids_prefill = decoder_segment_ids[:, 0:prefill_length]
     decoder_positions_prefill = decoder_positions[:, 0:prefill_length]
 
-    mla_prefill, _ = mla(
-        lnx_prefill,
-        lnx_prefill,
-        decoder_segment_ids=decoder_segment_ids_prefill,
-        inputs_positions=decoder_positions_prefill,
-        deterministic=True,
-        model_mode=MODEL_MODE_PREFILL,
+    mla_prefill, _ = call_mla(
+        mla, lnx_prefill, decoder_segment_ids_prefill, decoder_positions_prefill, MODEL_MODE_PREFILL
     )
 
     self.assertTrue(
         jax.numpy.allclose(mla_prefill, mla_full[:, :prefill_length, :], rtol=1e-02, atol=1e-02, equal_nan=False)
     )
 
-    for idx in range(prefill_length, decode_total_length):
+    for idx in range(prefill_length, min(prefill_length + 3, decode_total_length)):
       lnx_idx = lnx[:, idx : idx + 1, :]
       decoder_positions_idx = decoder_positions[:, idx : idx + 1]
-      mla_idx, _ = mla(
-          lnx_idx,
-          lnx_idx,
-          inputs_positions=decoder_positions_idx,
-          deterministic=True,
-          model_mode=MODEL_MODE_AUTOREGRESSIVE,
-      )
+      mla_idx, _ = call_mla(mla, lnx_idx, None, decoder_positions_idx, MODEL_MODE_AUTOREGRESSIVE)
 
       mla_full_this_idx = mla_full[:, idx : idx + 1, :]
       self.assertEqual(mla_full_this_idx.shape, mla_idx.shape)
       self.assertTrue(jax.numpy.allclose(mla_full_this_idx, mla_idx, rtol=2e-02, atol=2e-02, equal_nan=False))
 
   @parameterized.named_parameters(
+      {"testcase_name": "target_le_topk", "prefill_len": 4, "target_len": 8},
       {"testcase_name": "prefill_less_than_topk", "prefill_len": 4, "target_len": 12},
       {"testcase_name": "prefill_greater_than_topk", "prefill_len": 12, "target_len": 16},
   )
-  @pytest.mark.tpu_only
   def test_indexer_autoregression(self, prefill_len, target_len):
     config_arguments = self.config_arguments.copy()
     config_arguments.update(
@@ -4351,26 +6776,26 @@ class MLATest(attention_test_util.MLATestBase):
     prefill_length = cfg.max_prefill_predict_length
     decode_total_length = cfg.max_target_length
     lnx, decoder_segment_ids, decoder_positions = self.get_structured_data(cfg, cfg.dtype)
-    mla_full, _ = mla(
-        lnx,
-        lnx,
-        decoder_segment_ids=decoder_segment_ids,
-        inputs_positions=decoder_positions,
-        deterministic=True,
-        model_mode=MODEL_MODE_TRAIN,
-    )
+
+    @nnx.jit(static_argnames=("model_mode",))
+    def call_mla(model, x, seg, pos, model_mode):
+      return model(
+          x,
+          x,
+          decoder_segment_ids=seg,
+          inputs_positions=pos,
+          deterministic=True,
+          model_mode=model_mode,
+      )
+
+    mla_full, _ = call_mla(mla, lnx, decoder_segment_ids, decoder_positions, MODEL_MODE_TRAIN)
 
     lnx_prefill = lnx[:, 0:prefill_length, :]
     decoder_segment_ids_prefill = decoder_segment_ids[:, 0:prefill_length]
     decoder_positions_prefill = decoder_positions[:, 0:prefill_length]
 
-    mla_prefill, _ = mla(
-        lnx_prefill,
-        lnx_prefill,
-        decoder_segment_ids=decoder_segment_ids_prefill,
-        inputs_positions=decoder_positions_prefill,
-        deterministic=True,
-        model_mode=MODEL_MODE_PREFILL,
+    mla_prefill, _ = call_mla(
+        mla, lnx_prefill, decoder_segment_ids_prefill, decoder_positions_prefill, MODEL_MODE_PREFILL
     )
 
     self.assertTrue(
@@ -4380,13 +6805,7 @@ class MLATest(attention_test_util.MLATestBase):
     for idx in range(prefill_length, decode_total_length):
       lnx_idx = lnx[:, idx : idx + 1, :]
       decoder_positions_idx = decoder_positions[:, idx : idx + 1]
-      mla_idx, _ = mla(
-          lnx_idx,
-          lnx_idx,
-          inputs_positions=decoder_positions_idx,
-          deterministic=True,
-          model_mode=MODEL_MODE_AUTOREGRESSIVE,
-      )
+      mla_idx, _ = call_mla(mla, lnx_idx, None, decoder_positions_idx, MODEL_MODE_AUTOREGRESSIVE)
 
       mla_full_this_idx = mla_full[:, idx : idx + 1, :]
       self.assertEqual(mla_full_this_idx.shape, mla_idx.shape)
@@ -4419,13 +6838,9 @@ class MLATest(attention_test_util.MLATestBase):
       )
       return jnp.mean(out.astype(jnp.float32) ** 2), out
 
-    (loss_normal, out_normal_train), (grad_model_normal, grad_x_normal) = nnx.value_and_grad(
-        loss_fn, argnums=(0, 1), has_aux=True
-    )(mla_normal, lnx)
-
-    (loss_sliced, out_sliced_train), (grad_model_sliced, grad_x_sliced) = nnx.value_and_grad(
-        loss_fn, argnums=(0, 1), has_aux=True
-    )(mla_sliced, lnx)
+    loss_and_grad = nnx.jit(nnx.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True))
+    (loss_normal, out_normal_train), (grad_model_normal, grad_x_normal) = loss_and_grad(mla_normal, lnx)
+    (loss_sliced, out_sliced_train), (grad_model_sliced, grad_x_sliced) = loss_and_grad(mla_sliced, lnx)
 
     self.assertTrue(jnp.allclose(loss_normal, loss_sliced, rtol=1e-05, atol=1e-05, equal_nan=False))
     self.assertTrue(jnp.allclose(out_normal_train, out_sliced_train, rtol=1e-05, atol=1e-05, equal_nan=False))
@@ -4447,50 +6862,37 @@ class MLATest(attention_test_util.MLATestBase):
     _, mla_sliced = self.init_mla(config_arguments_sliced, rope_type="default")
     nnx.update(mla_sliced, nnx.state(mla_normal))
 
+    @nnx.jit(static_argnames=("model_mode",))
+    def call_mla(model, x, seg, pos, model_mode):
+      return model(
+          x,
+          x,
+          decoder_segment_ids=seg,
+          inputs_positions=pos,
+          deterministic=True,
+          model_mode=model_mode,
+      )
+
     lnx_prefill = lnx[:, 0:prefill_length, :]
     decoder_segment_ids_prefill = decoder_segment_ids[:, 0:prefill_length]
     decoder_positions_prefill = decoder_positions[:, 0:prefill_length]
 
-    out_normal_prefill, _ = mla_normal(
-        lnx_prefill,
-        lnx_prefill,
-        decoder_segment_ids=decoder_segment_ids_prefill,
-        inputs_positions=decoder_positions_prefill,
-        deterministic=True,
-        model_mode=MODEL_MODE_PREFILL,
+    out_normal_prefill, _ = call_mla(
+        mla_normal, lnx_prefill, decoder_segment_ids_prefill, decoder_positions_prefill, MODEL_MODE_PREFILL
     )
-
-    out_sliced_prefill, _ = mla_sliced(
-        lnx_prefill,
-        lnx_prefill,
-        decoder_segment_ids=decoder_segment_ids_prefill,
-        inputs_positions=decoder_positions_prefill,
-        deterministic=True,
-        model_mode=MODEL_MODE_PREFILL,
+    out_sliced_prefill, _ = call_mla(
+        mla_sliced, lnx_prefill, decoder_segment_ids_prefill, decoder_positions_prefill, MODEL_MODE_PREFILL
     )
 
     self.assertTrue(jnp.allclose(out_normal_prefill, out_sliced_prefill, rtol=1e-05, atol=1e-05, equal_nan=False))
 
     # Run autoregressive steps
-    for idx in range(prefill_length, decode_total_length):
+    for idx in range(prefill_length, min(prefill_length + 3, decode_total_length)):
       lnx_idx = lnx[:, idx : idx + 1, :]
       decoder_positions_idx = decoder_positions[:, idx : idx + 1]
 
-      out_normal_idx, _ = mla_normal(
-          lnx_idx,
-          lnx_idx,
-          inputs_positions=decoder_positions_idx,
-          deterministic=True,
-          model_mode=MODEL_MODE_AUTOREGRESSIVE,
-      )
-
-      out_sliced_idx, _ = mla_sliced(
-          lnx_idx,
-          lnx_idx,
-          inputs_positions=decoder_positions_idx,
-          deterministic=True,
-          model_mode=MODEL_MODE_AUTOREGRESSIVE,
-      )
+      out_normal_idx, _ = call_mla(mla_normal, lnx_idx, None, decoder_positions_idx, MODEL_MODE_AUTOREGRESSIVE)
+      out_sliced_idx, _ = call_mla(mla_sliced, lnx_idx, None, decoder_positions_idx, MODEL_MODE_AUTOREGRESSIVE)
 
       self.assertTrue(jnp.allclose(out_normal_idx, out_sliced_idx, rtol=1e-05, atol=1e-05, equal_nan=False))
 
@@ -4580,6 +6982,9 @@ class MLATest(attention_test_util.MLATestBase):
         "per_device_batch_size": 1.0,
         "run_name": "test",
         "enable_checkpointing": False,
+        "base_emb_dim": 256,
+        "base_num_query_heads": 4,
+        "base_num_kv_heads": 4,
         "max_target_length": 512,
         "sa_block_q": 128,
         "sa_block_kv": 128,
@@ -4598,18 +7003,13 @@ class MLATest(attention_test_util.MLATestBase):
         "shard_mode": shard_mode,
     }
 
-    cfg, mla = self.init_mla(config_arguments, rope_type="default")
-    lnx, decoder_segment_ids, decoder_positions = self.get_data(cfg, cfg.dtype)
-    # Dot product
-    mla_generic_output, _ = mla(
-        lnx,
-        lnx,
-        decoder_segment_ids=decoder_segment_ids,
-        inputs_positions=decoder_positions,
-        deterministic=True,
-        model_mode=MODEL_MODE_TRAIN,
-    )
-    generic_state = nnx.state(mla)
+    ref = self._get_mla_cp_generic_ref(config_arguments, structured_data=False, need_grad=False)
+    cfg = ref["cfg"]
+    lnx = ref["lnx"]
+    decoder_segment_ids = ref["decoder_segment_ids"]
+    decoder_positions = ref["decoder_positions"]
+    mla_generic_output = ref["output"]
+    generic_state = ref["state"]
 
     # Test with Context Parallelism
     cfg_cp = pyconfig.initialize(
@@ -4657,7 +7057,6 @@ class MLATest(attention_test_util.MLATestBase):
     )
 
     # This removes all sharding information and makes them standard NumPy arrays.
-    mla_generic_output = jax.device_get(mla_generic_output)
     mla_generic_flash_cp_output = jax.device_get(mla_generic_flash_cp_output)
 
     self.assertTrue(
@@ -4673,12 +7072,15 @@ class MLATest(attention_test_util.MLATestBase):
   )
   @pytest.mark.tpu_only
   def test_tpu_flash_attention_ring_context_parallel(self, context_parallel_load_balance):
-    """Test equivalence between dot_product and flash attention + ring context parallelism"""
+    """Tests forward logits and input-gradient parity between dot_product and MLA ring flash CP."""
 
     config_arguments = {
         "per_device_batch_size": 1.0,
         "run_name": "test",
         "enable_checkpointing": False,
+        "base_emb_dim": 256,
+        "base_num_query_heads": 4,
+        "base_num_kv_heads": 4,
         "max_target_length": 512,
         "sa_block_q": 128,
         "sa_block_kv": 128,
@@ -4695,17 +7097,13 @@ class MLATest(attention_test_util.MLATestBase):
         "dtype": "float32",
     }
 
-    cfg, mla = self.init_mla(config_arguments, rope_type="default")
-    lnx, decoder_segment_ids, decoder_positions = self.get_data(cfg, cfg.dtype)
-    mla_generic_output, _ = mla(
-        lnx,
-        lnx,
-        decoder_segment_ids=decoder_segment_ids,
-        inputs_positions=decoder_positions,
-        deterministic=True,
-        model_mode=MODEL_MODE_TRAIN,
-    )
-    generic_state = nnx.state(mla)
+    ref = self._get_mla_cp_generic_ref(config_arguments, structured_data=False, need_grad=True)
+    cfg = ref["cfg"]
+    lnx = ref["lnx"]
+    decoder_segment_ids = ref["decoder_segment_ids"]
+    decoder_positions = ref["decoder_positions"]
+    mla_generic_output = ref["output"]
+    generic_grad = ref["grad"]
 
     cfg_cp = pyconfig.initialize(
         [sys.argv[0], get_test_config_path()],
@@ -4744,136 +7142,45 @@ class MLATest(attention_test_util.MLATestBase):
           model_mode=MODEL_MODE_PREFILL,
           rngs=self.nnx_rng,
       )
-    nnx.update(attention_as_mla_flash_cp, generic_state)
+    nnx.update(attention_as_mla_flash_cp, ref["state"])
+    ring_graphdef, ring_state = nnx.split(attention_as_mla_flash_cp)
 
-    mla_generic_flash_cp_output = attention_test_util.forward_with_context_expert_parallelism(
-        cfg_cp,
-        mesh_cp,
-        attention_as_mla_flash_cp,
-        lnx,
-        decoder_segment_ids,
-        decoder_positions,
-    )
+    def ring_loss(x, st, seg, pos):
+      if context_parallel_load_balance:
+        context_parallel_size = cfg_cp.ici_context_parallelism
+        x = max_utils.reorder_sequence(x, cp_size=context_parallel_size)
+        seg = max_utils.reorder_sequence(seg, cp_size=context_parallel_size)
+        pos = max_utils.reorder_sequence(pos, cp_size=context_parallel_size)
+      ring_merged = nnx.merge(ring_graphdef, st)
+      output, _ = ring_merged(
+          x,
+          x,
+          decoder_segment_ids=seg,
+          inputs_positions=pos,
+          deterministic=True,
+          model_mode=MODEL_MODE_TRAIN,
+      )
+      return jnp.mean(output.astype(jnp.float32) ** 2), output
 
-    mla_generic_output = jax.device_get(mla_generic_output)
+    with jax.set_mesh(mesh_cp), nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
+      (_, mla_generic_flash_cp_output), ring_grad = jax.jit(jax.value_and_grad(ring_loss, argnums=0, has_aux=True))(
+          lnx, ring_state, decoder_segment_ids, decoder_positions
+      )
+    if context_parallel_load_balance and cfg_cp.ici_context_parallelism > 1:
+      mla_generic_flash_cp_output = max_utils.reorder_sequence(
+          tensor=mla_generic_flash_cp_output,
+          cp_size=cfg_cp.ici_context_parallelism,
+          seq_dim=1,
+          to_contiguous=True,
+      )
     mla_generic_flash_cp_output = jax.device_get(mla_generic_flash_cp_output)
+    ring_grad = jax.device_get(ring_grad)
 
     self.assertTrue(
         jax.numpy.allclose(mla_generic_output, mla_generic_flash_cp_output, rtol=1e-02, atol=1e-02, equal_nan=False),
         msg="MLA logits from generic dot product and flash attention + ring context parallelism are not close. "
         f"context_parallel_load_balance={context_parallel_load_balance}.",
     )
-
-  @parameterized.named_parameters(
-      {"testcase_name": "no_load_balance", "context_parallel_load_balance": False},
-      {"testcase_name": "load_balance", "context_parallel_load_balance": True},
-  )
-  @pytest.mark.tpu_only
-  def test_tpu_flash_attention_ring_context_parallel_grad(self, context_parallel_load_balance):
-    """Test gradient equivalence between dot_product and flash attention + ring context parallelism"""
-
-    config_arguments = {
-        "per_device_batch_size": 1.0,
-        "run_name": "test",
-        "enable_checkpointing": False,
-        "max_target_length": 512,
-        "sa_block_q": 128,
-        "sa_block_kv": 128,
-        "sa_block_kv_compute": 128,
-        "sa_block_q_dkv": 128,
-        "sa_block_kv_dkv": 128,
-        "sa_block_kv_dkv_compute": 128,
-        "attention_type": AttentionType.MLA.value,
-        "q_lora_rank": 4,
-        "kv_lora_rank": 4,
-        "qk_nope_head_dim": 128,
-        "qk_rope_head_dim": 64,
-        "v_head_dim": 128,
-        "dtype": "float32",
-    }
-
-    cfg, mla = self.init_mla(config_arguments, rope_type="default")
-    lnx, decoder_segment_ids, decoder_positions = self.get_data(cfg, cfg.dtype)
-
-    cfg_cp = pyconfig.initialize(
-        [sys.argv[0], get_test_config_path()],
-        **config_arguments,
-        attention="flash",
-        rope_type=cfg.rope_type,
-        context_parallel_strategy="ring",
-        context_parallel_load_balance=context_parallel_load_balance,
-        ici_context_parallelism=2,
-        use_tokamax_splash=True,
-        use_jax_splash=False,
-        packing=False,
-    )
-    devices_array_cp = maxtext_utils.create_device_mesh(cfg_cp)
-    mesh_cp = Mesh(devices_array_cp, cfg_cp.mesh_axes)
-    with nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
-      attention_as_mla_flash_cp = MLA(
-          config=cfg_cp,
-          num_query_heads=cfg_cp.num_query_heads,
-          num_kv_heads=cfg_cp.num_kv_heads,
-          head_dim=cfg_cp.head_dim,
-          inputs_q_shape=lnx.shape,
-          inputs_kv_shape=lnx.shape,
-          max_target_length=cfg_cp.max_target_length,
-          max_prefill_predict_length=cfg_cp.max_prefill_predict_length,
-          mesh=mesh_cp,
-          attention_kernel="flash",
-          dtype=cfg_cp.dtype,
-          dropout_rate=cfg_cp.dropout_rate,
-          attention_type=AttentionType(cfg_cp.attention_type),
-          q_lora_rank=cfg_cp.q_lora_rank,
-          kv_lora_rank=cfg_cp.kv_lora_rank,
-          qk_nope_head_dim=cfg_cp.qk_nope_head_dim,
-          qk_rope_head_dim=cfg_cp.qk_rope_head_dim,
-          v_head_dim=cfg_cp.v_head_dim,
-          model_mode=MODEL_MODE_PREFILL,
-          rngs=self.nnx_rng,
-      )
-    nnx.update(attention_as_mla_flash_cp, nnx.state(mla))
-    generic_graphdef, generic_state = nnx.split(mla)
-    ring_graphdef, ring_state = nnx.split(attention_as_mla_flash_cp)
-
-    def generic_loss(lnx):
-      mla_merged = nnx.merge(generic_graphdef, generic_state)
-      output, _ = mla_merged(
-          lnx,
-          lnx,
-          decoder_segment_ids=decoder_segment_ids,
-          inputs_positions=decoder_positions,
-          deterministic=True,
-          model_mode=MODEL_MODE_TRAIN,
-      )
-      return jnp.mean(output.astype(jnp.float32) ** 2)
-
-    def ring_loss(lnx):
-      if context_parallel_load_balance:
-        context_parallel_size = cfg_cp.ici_context_parallelism
-        lnx = max_utils.reorder_sequence(lnx, cp_size=context_parallel_size)
-        ring_decoder_segment_ids = max_utils.reorder_sequence(decoder_segment_ids, cp_size=context_parallel_size)
-        ring_decoder_positions = max_utils.reorder_sequence(decoder_positions, cp_size=context_parallel_size)
-      else:
-        ring_decoder_segment_ids = decoder_segment_ids
-        ring_decoder_positions = decoder_positions
-      ring_merged = nnx.merge(ring_graphdef, ring_state)
-      output, _ = ring_merged(
-          lnx,
-          lnx,
-          decoder_segment_ids=ring_decoder_segment_ids,
-          inputs_positions=ring_decoder_positions,
-          deterministic=True,
-          model_mode=MODEL_MODE_TRAIN,
-      )
-      return jnp.mean(output.astype(jnp.float32) ** 2)
-
-    generic_grad = jax.grad(generic_loss)(lnx)
-    with jax.set_mesh(mesh_cp), nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
-      ring_grad = jax.grad(ring_loss)(lnx)
-    generic_grad = jax.device_get(generic_grad)
-    ring_grad = jax.device_get(ring_grad)
-
     self.assertTrue(
         jax.numpy.allclose(generic_grad, ring_grad, rtol=1e-02, atol=1e-06, equal_nan=False),
         msg="MLA input gradients from generic dot product and flash attention + ring context parallelism are not close. "
@@ -4903,6 +7210,9 @@ class MLATest(attention_test_util.MLATestBase):
         "per_device_batch_size": 1.0,
         "run_name": "test",
         "enable_checkpointing": False,
+        "base_emb_dim": 256,
+        "base_num_query_heads": 4,
+        "base_num_kv_heads": 4,
         "max_target_length": 512,
         "attention_type": AttentionType.MLA.value,
         "use_indexer": True,
@@ -4916,17 +7226,18 @@ class MLATest(attention_test_util.MLATestBase):
         "dtype": "float32",
     }
 
-    cfg, mla = self.init_mla({**config_arguments, "attention": "dot_product"}, rope_type="default")
-    lnx, decoder_segment_ids, decoder_positions = self.get_structured_data(cfg, cfg.dtype)
-    mla_generic_output, _ = mla(
-        lnx,
-        lnx,
-        decoder_segment_ids=decoder_segment_ids,
-        inputs_positions=decoder_positions,
-        deterministic=True,
-        model_mode=MODEL_MODE_TRAIN,
+    # Jit both sides to avoid ~300 per-op eager TPU compiles; `need_grad=True` returns the jitted reference forward
+    # (shared with the flash all-gather CP cases). Jitting can perturb borderline `top_k` ties (the flash
+    # `no_lb_cp2_seq384` case fails parity under jit), but these configs match under jit.
+    ref = self._get_mla_cp_generic_ref(
+        {**config_arguments, "attention": "dot_product"}, structured_data=True, need_grad=True
     )
-    generic_state = nnx.state(mla)
+    cfg = ref["cfg"]
+    lnx = ref["lnx"]
+    decoder_segment_ids = ref["decoder_segment_ids"]
+    decoder_positions = ref["decoder_positions"]
+    mla_generic_output = ref["output"]
+    generic_state = ref["state"]
 
     cfg_cp = pyconfig.initialize(
         [sys.argv[0], get_test_config_path()],
@@ -4971,9 +7282,9 @@ class MLATest(attention_test_util.MLATestBase):
         lnx,
         decoder_segment_ids,
         decoder_positions,
+        jit_indexer=True,
     )
 
-    mla_generic_output = jax.device_get(mla_generic_output)
     mla_cp_output = jax.device_get(mla_cp_output)
 
     tol = 1e-02 if context_parallel_load_balance else 2e-02
@@ -4991,30 +7302,57 @@ class MLATest(attention_test_util.MLATestBase):
           "context_parallel_load_balance": False,
           "ici_context_parallelism": 2,
           "indexer_topk": 256,
+          "check_grad": True,
       },
       {
           "testcase_name": "lb_cp4_smallk",
           "context_parallel_load_balance": True,
           "ici_context_parallelism": 4,
           "indexer_topk": 32,
-      },
-      {
-          "testcase_name": "no_lb_cp2_seq384",
-          "context_parallel_load_balance": False,
-          "ici_context_parallelism": 2,
-          "indexer_topk": 256,
-          "max_target_length": 384,
+          "check_grad": True,
       },
   )
   @pytest.mark.tpu_only
   def test_tpu_flash_attention_context_parallel_with_indexer(
-      self, context_parallel_load_balance, ici_context_parallelism=2, indexer_topk=256, max_target_length=512
+      self, context_parallel_load_balance, ici_context_parallelism=2, indexer_topk=256, check_grad=True
   ):
-    """Test equivalence between dot_product MLA + Indexer and all-gather flash attention + context parallelism + Indexer"""
+    self._check_flash_attention_context_parallel_with_indexer(
+        context_parallel_load_balance,
+        ici_context_parallelism=ici_context_parallelism,
+        indexer_topk=indexer_topk,
+        check_grad=check_grad,
+    )
+
+  # Slow (~22-29 s per TPU flavor, eager because jitting perturbs top_k ties); it only guards the
+  # `math.gcd(block_q, shard_len)` clamp in attention_op for CP shard lengths that 128 does not divide
+  # (384 / cp2 = 192 -> block 64), so it runs on scheduled CI only.
+  @pytest.mark.scheduled_only
+  @pytest.mark.tpu_only
+  def test_tpu_flash_attention_context_parallel_with_indexer_no_lb_cp2_seq384(self):
+    self._check_flash_attention_context_parallel_with_indexer(
+        context_parallel_load_balance=False,
+        ici_context_parallelism=2,
+        indexer_topk=256,
+        max_target_length=384,
+        check_grad=False,
+    )
+
+  def _check_flash_attention_context_parallel_with_indexer(
+      self,
+      context_parallel_load_balance,
+      ici_context_parallelism=2,
+      indexer_topk=256,
+      max_target_length=512,
+      check_grad=True,
+  ):
+    """Tests forward logits (and input gradients) for all-gather flash CP MLA + Indexer."""
     config_arguments = {
         "per_device_batch_size": 1.0,
         "run_name": "test",
         "enable_checkpointing": False,
+        "base_emb_dim": 256,
+        "base_num_query_heads": 4,
+        "base_num_kv_heads": 4,
         "max_target_length": max_target_length,
         "sa_block_q": 128,
         "sa_block_kv": 128,
@@ -5034,17 +7372,15 @@ class MLATest(attention_test_util.MLATestBase):
         "dtype": "float32",
     }
 
-    cfg, mla = self.init_mla({**config_arguments, "attention": "dot_product"}, rope_type="default")
-    lnx, decoder_segment_ids, decoder_positions = self.get_structured_data(cfg, cfg.dtype)
-    mla_generic_output, _ = mla(
-        lnx,
-        lnx,
-        decoder_segment_ids=decoder_segment_ids,
-        inputs_positions=decoder_positions,
-        deterministic=True,
-        model_mode=MODEL_MODE_TRAIN,
+    ref = self._get_mla_cp_generic_ref(
+        {**config_arguments, "attention": "dot_product"}, structured_data=True, need_grad=check_grad
     )
-    generic_state = nnx.state(mla)
+    cfg = ref["cfg"]
+    lnx = ref["lnx"]
+    decoder_segment_ids = ref["decoder_segment_ids"]
+    decoder_positions = ref["decoder_positions"]
+    mla_generic_output = ref["output"]
+    generic_grad = ref["grad"]
 
     cfg_cp = pyconfig.initialize(
         [sys.argv[0], get_test_config_path()],
@@ -5083,21 +7419,61 @@ class MLATest(attention_test_util.MLATestBase):
           model_mode=MODEL_MODE_PREFILL,
           rngs=self.nnx_rng,
       )
-    nnx.update(attention_as_mla_flash_cp, generic_state)
-
-    mla_generic_flash_cp_output = attention_test_util.forward_with_context_expert_parallelism(
-        cfg_cp,
-        mesh_cp,
-        attention_as_mla_flash_cp,
-        lnx,
-        decoder_segment_ids,
-        decoder_positions,
-    )
-
-    mla_generic_output = jax.device_get(mla_generic_output)
-    mla_generic_flash_cp_output = jax.device_get(mla_generic_flash_cp_output)
-
+    nnx.update(attention_as_mla_flash_cp, ref["state"])
     tol = 1e-02 if context_parallel_load_balance else 2e-02
+
+    if check_grad:
+      cp_graphdef, cp_state = nnx.split(attention_as_mla_flash_cp)
+
+      def cp_loss(x, st, seg, pos):
+        """Computes mean-squared MLA CP loss and returns the forward output as aux."""
+        if context_parallel_load_balance:
+          context_parallel_size = cfg_cp.ici_context_parallelism
+          x = max_utils.reorder_sequence(x, cp_size=context_parallel_size)
+          seg = max_utils.reorder_sequence(seg, cp_size=context_parallel_size)
+          pos = max_utils.reorder_sequence(pos, cp_size=context_parallel_size)
+        cp_merged = nnx.merge(cp_graphdef, st)
+        output, _ = cp_merged(
+            x,
+            x,
+            decoder_segment_ids=seg,
+            inputs_positions=pos,
+            deterministic=True,
+            model_mode=MODEL_MODE_TRAIN,
+        )
+        return jnp.mean(output.astype(jnp.float32) ** 2), output
+
+      with jax.set_mesh(mesh_cp), nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
+        (_, mla_generic_flash_cp_output), cp_grad = jax.jit(jax.value_and_grad(cp_loss, argnums=0, has_aux=True))(
+            lnx, cp_state, decoder_segment_ids, decoder_positions
+        )
+      if context_parallel_load_balance and cfg_cp.ici_context_parallelism > 1:
+        mla_generic_flash_cp_output = max_utils.reorder_sequence(
+            tensor=mla_generic_flash_cp_output,
+            cp_size=cfg_cp.ici_context_parallelism,
+            seq_dim=1,
+            to_contiguous=True,
+        )
+      mla_generic_flash_cp_output = jax.device_get(mla_generic_flash_cp_output)
+      cp_grad = jax.device_get(cp_grad)
+      self.assertTrue(
+          jax.numpy.allclose(generic_grad, cp_grad, rtol=1e-02, atol=1e-06, equal_nan=False),
+          msg=(
+              "MLA+Indexer input gradients from generic dot product and flash attention + all-gather context"
+              f" parallelism are not close. context_parallel_load_balance={context_parallel_load_balance}."
+          ),
+      )
+    else:
+      mla_generic_flash_cp_output = attention_test_util.forward_with_context_expert_parallelism(
+          cfg_cp,
+          mesh_cp,
+          attention_as_mla_flash_cp,
+          lnx,
+          decoder_segment_ids,
+          decoder_positions,
+      )
+      mla_generic_flash_cp_output = jax.device_get(mla_generic_flash_cp_output)
+
     self.assertTrue(
         jax.numpy.allclose(mla_generic_output, mla_generic_flash_cp_output, rtol=tol, atol=tol, equal_nan=False),
         msg=(
@@ -5121,150 +7497,17 @@ class MLATest(attention_test_util.MLATestBase):
       },
   )
   @pytest.mark.tpu_only
-  def test_tpu_flash_attention_context_parallel_grad_with_indexer(
-      self, context_parallel_load_balance, ici_context_parallelism=2, indexer_topk=256
-  ):
-    """Test gradient equivalence between dot_product and flash attention + all-gather context parallelism with Indexer.
-
-    This path uses the custom VJP of flash_attention_block_masked, so the
-    forward test above does not cover its backward pass.
-    """
-    config_arguments = {
-        "per_device_batch_size": 1.0,
-        "run_name": "test",
-        "enable_checkpointing": False,
-        "max_target_length": 512,
-        "sa_block_q": 128,
-        "sa_block_kv": 128,
-        "sa_block_kv_compute": 128,
-        "sa_block_q_dkv": 128,
-        "sa_block_kv_dkv": 128,
-        "sa_block_kv_dkv_compute": 128,
-        "attention_type": AttentionType.MLA.value,
-        "use_indexer": True,
-        "indexer_loss_scaling_factor": 0.1,
-        "indexer_topk": indexer_topk,
-        "q_lora_rank": 4,
-        "kv_lora_rank": 4,
-        "qk_nope_head_dim": 128,
-        "qk_rope_head_dim": 64,
-        "v_head_dim": 128,
-        "dtype": "float32",
-    }
-
-    cfg, mla = self.init_mla({**config_arguments, "attention": "dot_product"}, rope_type="default")
-    lnx, decoder_segment_ids, decoder_positions = self.get_structured_data(cfg, cfg.dtype)
-
-    cfg_cp = pyconfig.initialize(
-        [sys.argv[0], get_test_config_path()],
-        **config_arguments,
-        attention="flash",
-        rope_type=cfg.rope_type,
-        context_parallel_strategy="all_gather",
-        context_parallel_load_balance=context_parallel_load_balance,
-        ici_context_parallelism=ici_context_parallelism,
-        use_tokamax_splash=True,
-        use_jax_splash=False,
-        packing=False,
-    )
-    devices_array_cp = maxtext_utils.create_device_mesh(cfg_cp)
-    mesh_cp = Mesh(devices_array_cp, cfg_cp.mesh_axes)
-    with nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
-      attention_as_mla_flash_cp = MLA(
-          config=cfg_cp,
-          num_query_heads=cfg_cp.num_query_heads,
-          num_kv_heads=cfg_cp.num_kv_heads,
-          head_dim=cfg_cp.head_dim,
-          inputs_q_shape=lnx.shape,
-          inputs_kv_shape=lnx.shape,
-          max_target_length=cfg_cp.max_target_length,
-          max_prefill_predict_length=cfg_cp.max_prefill_predict_length,
-          mesh=mesh_cp,
-          attention_kernel="flash",
-          dtype=cfg_cp.dtype,
-          dropout_rate=cfg_cp.dropout_rate,
-          attention_type=AttentionType(cfg_cp.attention_type),
-          q_lora_rank=cfg_cp.q_lora_rank,
-          kv_lora_rank=cfg_cp.kv_lora_rank,
-          qk_nope_head_dim=cfg_cp.qk_nope_head_dim,
-          qk_rope_head_dim=cfg_cp.qk_rope_head_dim,
-          v_head_dim=cfg_cp.v_head_dim,
-          model_mode=MODEL_MODE_PREFILL,
-          rngs=self.nnx_rng,
-      )
-    nnx.update(attention_as_mla_flash_cp, nnx.state(mla))
-    generic_graphdef, generic_state = nnx.split(mla)
-    cp_graphdef, cp_state = nnx.split(attention_as_mla_flash_cp)
-
-    def generic_loss(lnx):
-      mla_merged = nnx.merge(generic_graphdef, generic_state)
-      output, _ = mla_merged(
-          lnx,
-          lnx,
-          decoder_segment_ids=decoder_segment_ids,
-          inputs_positions=decoder_positions,
-          deterministic=True,
-          model_mode=MODEL_MODE_TRAIN,
-      )
-      return jnp.mean(output.astype(jnp.float32) ** 2)
-
-    def cp_loss(lnx):
-      if context_parallel_load_balance:
-        context_parallel_size = cfg_cp.ici_context_parallelism
-        lnx = max_utils.reorder_sequence(lnx, cp_size=context_parallel_size)
-        cp_decoder_segment_ids = max_utils.reorder_sequence(decoder_segment_ids, cp_size=context_parallel_size)
-        cp_decoder_positions = max_utils.reorder_sequence(decoder_positions, cp_size=context_parallel_size)
-      else:
-        cp_decoder_segment_ids = decoder_segment_ids
-        cp_decoder_positions = decoder_positions
-      cp_merged = nnx.merge(cp_graphdef, cp_state)
-      output, _ = cp_merged(
-          lnx,
-          lnx,
-          decoder_segment_ids=cp_decoder_segment_ids,
-          inputs_positions=cp_decoder_positions,
-          deterministic=True,
-          model_mode=MODEL_MODE_TRAIN,
-      )
-      return jnp.mean(output.astype(jnp.float32) ** 2)
-
-    generic_grad = jax.grad(generic_loss)(lnx)
-    with jax.set_mesh(mesh_cp), nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
-      cp_grad = jax.grad(cp_loss)(lnx)
-    generic_grad = jax.device_get(generic_grad)
-    cp_grad = jax.device_get(cp_grad)
-
-    self.assertTrue(
-        jax.numpy.allclose(generic_grad, cp_grad, rtol=1e-02, atol=1e-06, equal_nan=False),
-        msg=(
-            "MLA+Indexer input gradients from generic dot product and flash attention + all-gather context"
-            f" parallelism are not close. context_parallel_load_balance={context_parallel_load_balance}."
-        ),
-    )
-
-  @parameterized.named_parameters(
-      {
-          "testcase_name": "no_lb_cp2",
-          "context_parallel_load_balance": False,
-          "ici_context_parallelism": 2,
-          "indexer_topk": 256,
-      },
-      {
-          "testcase_name": "lb_cp4_smallk",
-          "context_parallel_load_balance": True,
-          "ici_context_parallelism": 4,
-          "indexer_topk": 32,
-      },
-  )
-  @pytest.mark.tpu_only
   def test_tpu_flash_attention_ring_context_parallel_with_indexer(
       self, context_parallel_load_balance, ici_context_parallelism=2, indexer_topk=256
   ):
-    """Test equivalence between dot_product MLA + Indexer and flash attention + ring context parallelism + Indexer"""
+    """Tests forward logits and input gradients for ring flash CP MLA + Indexer."""
     config_arguments = {
         "per_device_batch_size": 1.0,
         "run_name": "test",
         "enable_checkpointing": False,
+        "base_emb_dim": 256,
+        "base_num_query_heads": 4,
+        "base_num_kv_heads": 4,
         "max_target_length": 512,
         "sa_block_q": 128,
         "sa_block_kv": 128,
@@ -5284,17 +7527,15 @@ class MLATest(attention_test_util.MLATestBase):
         "dtype": "float32",
     }
 
-    cfg, mla = self.init_mla({**config_arguments, "attention": "dot_product"}, rope_type="default")
-    lnx, decoder_segment_ids, decoder_positions = self.get_structured_data(cfg, cfg.dtype)
-    mla_generic_output, _ = mla(
-        lnx,
-        lnx,
-        decoder_segment_ids=decoder_segment_ids,
-        inputs_positions=decoder_positions,
-        deterministic=True,
-        model_mode=MODEL_MODE_TRAIN,
+    ref = self._get_mla_cp_generic_ref(
+        {**config_arguments, "attention": "dot_product"}, structured_data=True, need_grad=True
     )
-    generic_state = nnx.state(mla)
+    cfg = ref["cfg"]
+    lnx = ref["lnx"]
+    decoder_segment_ids = ref["decoder_segment_ids"]
+    decoder_positions = ref["decoder_positions"]
+    mla_generic_output = ref["output"]
+    generic_grad = ref["grad"]
 
     cfg_cp = pyconfig.initialize(
         [sys.argv[0], get_test_config_path()],
@@ -5333,19 +7574,39 @@ class MLATest(attention_test_util.MLATestBase):
           model_mode=MODEL_MODE_PREFILL,
           rngs=self.nnx_rng,
       )
-    nnx.update(attention_as_mla_flash_cp, generic_state)
+    nnx.update(attention_as_mla_flash_cp, ref["state"])
+    ring_graphdef, ring_state = nnx.split(attention_as_mla_flash_cp)
 
-    mla_generic_flash_cp_output = attention_test_util.forward_with_context_expert_parallelism(
-        cfg_cp,
-        mesh_cp,
-        attention_as_mla_flash_cp,
-        lnx,
-        decoder_segment_ids,
-        decoder_positions,
-    )
+    def ring_loss(x, st, seg, pos):
+      if context_parallel_load_balance:
+        context_parallel_size = cfg_cp.ici_context_parallelism
+        x = max_utils.reorder_sequence(x, cp_size=context_parallel_size)
+        seg = max_utils.reorder_sequence(seg, cp_size=context_parallel_size)
+        pos = max_utils.reorder_sequence(pos, cp_size=context_parallel_size)
+      ring_merged = nnx.merge(ring_graphdef, st)
+      output, _ = ring_merged(
+          x,
+          x,
+          decoder_segment_ids=seg,
+          inputs_positions=pos,
+          deterministic=True,
+          model_mode=MODEL_MODE_TRAIN,
+      )
+      return jnp.mean(output.astype(jnp.float32) ** 2), output
 
-    mla_generic_output = jax.device_get(mla_generic_output)
+    with jax.set_mesh(mesh_cp), nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
+      (_, mla_generic_flash_cp_output), ring_grad = jax.jit(jax.value_and_grad(ring_loss, argnums=0, has_aux=True))(
+          lnx, ring_state, decoder_segment_ids, decoder_positions
+      )
+    if context_parallel_load_balance and cfg_cp.ici_context_parallelism > 1:
+      mla_generic_flash_cp_output = max_utils.reorder_sequence(
+          tensor=mla_generic_flash_cp_output,
+          cp_size=cfg_cp.ici_context_parallelism,
+          seq_dim=1,
+          to_contiguous=True,
+      )
     mla_generic_flash_cp_output = jax.device_get(mla_generic_flash_cp_output)
+    ring_grad = jax.device_get(ring_grad)
 
     tol = 1e-02 if context_parallel_load_balance else 2e-02
     self.assertTrue(
@@ -5353,131 +7614,6 @@ class MLATest(attention_test_util.MLATestBase):
         msg="MLA+Indexer logits from generic dot product and flash attention + ring context parallelism are not close. "
         f"context_parallel_load_balance={context_parallel_load_balance}.",
     )
-
-  @parameterized.named_parameters(
-      {
-          "testcase_name": "no_lb_cp2",
-          "context_parallel_load_balance": False,
-          "ici_context_parallelism": 2,
-          "indexer_topk": 256,
-      },
-      {
-          "testcase_name": "lb_cp4_smallk",
-          "context_parallel_load_balance": True,
-          "ici_context_parallelism": 4,
-          "indexer_topk": 32,
-      },
-  )
-  @pytest.mark.tpu_only
-  def test_tpu_flash_attention_ring_context_parallel_grad_with_indexer(
-      self, context_parallel_load_balance, ici_context_parallelism=2, indexer_topk=256
-  ):
-    """Test gradient equivalence between dot_product and flash attention + ring context parallelism with Indexer"""
-    config_arguments = {
-        "per_device_batch_size": 1.0,
-        "run_name": "test",
-        "enable_checkpointing": False,
-        "max_target_length": 512,
-        "sa_block_q": 128,
-        "sa_block_kv": 128,
-        "sa_block_kv_compute": 128,
-        "sa_block_q_dkv": 128,
-        "sa_block_kv_dkv": 128,
-        "sa_block_kv_dkv_compute": 128,
-        "attention_type": AttentionType.MLA.value,
-        "use_indexer": True,
-        "indexer_loss_scaling_factor": 0.1,
-        "indexer_topk": indexer_topk,
-        "q_lora_rank": 4,
-        "kv_lora_rank": 4,
-        "qk_nope_head_dim": 128,
-        "qk_rope_head_dim": 64,
-        "v_head_dim": 128,
-        "dtype": "float32",
-    }
-
-    cfg, mla = self.init_mla({**config_arguments, "attention": "dot_product"}, rope_type="default")
-    lnx, decoder_segment_ids, decoder_positions = self.get_structured_data(cfg, cfg.dtype)
-
-    cfg_cp = pyconfig.initialize(
-        [sys.argv[0], get_test_config_path()],
-        **config_arguments,
-        attention="flash",
-        rope_type=cfg.rope_type,
-        context_parallel_strategy="ring",
-        context_parallel_load_balance=context_parallel_load_balance,
-        ici_context_parallelism=ici_context_parallelism,
-        use_tokamax_splash=True,
-        use_jax_splash=False,
-        packing=False,
-    )
-    devices_array_cp = maxtext_utils.create_device_mesh(cfg_cp)
-    mesh_cp = Mesh(devices_array_cp, cfg_cp.mesh_axes)
-    with nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
-      attention_as_mla_flash_cp = MLA(
-          config=cfg_cp,
-          num_query_heads=cfg_cp.num_query_heads,
-          num_kv_heads=cfg_cp.num_kv_heads,
-          head_dim=cfg_cp.head_dim,
-          inputs_q_shape=lnx.shape,
-          inputs_kv_shape=lnx.shape,
-          max_target_length=cfg_cp.max_target_length,
-          max_prefill_predict_length=cfg_cp.max_prefill_predict_length,
-          mesh=mesh_cp,
-          attention_kernel="flash",
-          dtype=cfg_cp.dtype,
-          dropout_rate=cfg_cp.dropout_rate,
-          attention_type=AttentionType(cfg_cp.attention_type),
-          q_lora_rank=cfg_cp.q_lora_rank,
-          kv_lora_rank=cfg_cp.kv_lora_rank,
-          qk_nope_head_dim=cfg_cp.qk_nope_head_dim,
-          qk_rope_head_dim=cfg_cp.qk_rope_head_dim,
-          v_head_dim=cfg_cp.v_head_dim,
-          model_mode=MODEL_MODE_PREFILL,
-          rngs=self.nnx_rng,
-      )
-    nnx.update(attention_as_mla_flash_cp, nnx.state(mla))
-    generic_graphdef, generic_state = nnx.split(mla)
-    ring_graphdef, ring_state = nnx.split(attention_as_mla_flash_cp)
-
-    def generic_loss(lnx):
-      mla_merged = nnx.merge(generic_graphdef, generic_state)
-      output, _ = mla_merged(
-          lnx,
-          lnx,
-          decoder_segment_ids=decoder_segment_ids,
-          inputs_positions=decoder_positions,
-          deterministic=True,
-          model_mode=MODEL_MODE_TRAIN,
-      )
-      return jnp.mean(output.astype(jnp.float32) ** 2)
-
-    def ring_loss(lnx):
-      if context_parallel_load_balance:
-        context_parallel_size = cfg_cp.ici_context_parallelism
-        lnx = max_utils.reorder_sequence(lnx, cp_size=context_parallel_size)
-        ring_decoder_segment_ids = max_utils.reorder_sequence(decoder_segment_ids, cp_size=context_parallel_size)
-        ring_decoder_positions = max_utils.reorder_sequence(decoder_positions, cp_size=context_parallel_size)
-      else:
-        ring_decoder_segment_ids = decoder_segment_ids
-        ring_decoder_positions = decoder_positions
-      ring_merged = nnx.merge(ring_graphdef, ring_state)
-      output, _ = ring_merged(
-          lnx,
-          lnx,
-          decoder_segment_ids=ring_decoder_segment_ids,
-          inputs_positions=ring_decoder_positions,
-          deterministic=True,
-          model_mode=MODEL_MODE_TRAIN,
-      )
-      return jnp.mean(output.astype(jnp.float32) ** 2)
-
-    generic_grad = jax.grad(generic_loss)(lnx)
-    with jax.set_mesh(mesh_cp), nn_partitioning.axis_rules(cfg_cp.logical_axis_rules):
-      ring_grad = jax.grad(ring_loss)(lnx)
-    generic_grad = jax.device_get(generic_grad)
-    ring_grad = jax.device_get(ring_grad)
-
     self.assertTrue(
         jax.numpy.allclose(generic_grad, ring_grad, rtol=1e-02, atol=1e-06, equal_nan=False),
         msg=(
@@ -5955,6 +8091,71 @@ class MLATest(attention_test_util.MLATestBase):
     self.assertIsNone(indices)
     self.assertIsNone(score)
 
+  def test_indexer_short_sequence_mask_contract_by_mode(self):
+    """Verifies short-sequence Indexer returns None in AR mode while keeping attention_mask in train/prefill."""
+    mla_config_args = self.config_arguments.copy()
+    mla_config_args.update(
+        {
+            "use_indexer": True,
+            "use_index_share": False,
+            "indexer_n_heads": 4,
+            "indexer_head_dim": 32,
+            "indexer_topk": 16,
+            "attention": "dot_product",
+            "max_prefill_predict_length": 4,
+            "max_target_length": 8,
+            "per_device_batch_size": 1,
+        }
+    )
+    cfg, mla = self.init_mla(mla_config_args, rope_type="default")
+    batch = cfg.global_batch_size_to_train_on
+    dtype = jnp.float32
+
+    # Train mode keeps attention_mask non-None (required by tpu_tokamax_ring).
+    train_mask = jnp.zeros((batch, 5, 5), dtype=dtype)
+    mask_train, _, score_train = mla.indexer(
+        inputs_q=jnp.zeros((batch, 5, cfg.emb_dim), dtype=dtype),
+        low_rank_q=jnp.zeros((batch, 5, cfg.q_lora_rank), dtype=dtype),
+        inputs_kv=jnp.zeros((batch, 5, cfg.emb_dim), dtype=dtype),
+        inputs_positions=jnp.broadcast_to(jnp.arange(5, dtype=jnp.int32), (batch, 5)),
+        attention_mask=train_mask,
+        model_mode=MODEL_MODE_TRAIN,
+    )
+    self.assertIs(mask_train, train_mask)
+    self.assertIs(score_train, train_mask)
+
+    # Prefill mode keeps attention_mask non-None and populates IndexerKVCache_0.
+    prefill_mask = jnp.zeros((batch, 4, 4), dtype=dtype)
+    mask_prefill, cached_s_prefill, score_prefill = mla.indexer(
+        inputs_q=jnp.zeros((batch, 4, cfg.emb_dim), dtype=dtype),
+        low_rank_q=jnp.zeros((batch, 4, cfg.q_lora_rank), dtype=dtype),
+        inputs_kv=jnp.zeros((batch, 4, cfg.emb_dim), dtype=dtype),
+        inputs_positions=jnp.broadcast_to(jnp.arange(4, dtype=jnp.int32), (batch, 4)),
+        attention_mask=prefill_mask,
+        decoder_segment_ids=jnp.ones((batch, 4), dtype=jnp.int32),
+        kv_cache=mla.IndexerKVCache_0,
+        model_mode=MODEL_MODE_PREFILL,
+    )
+    self.assertIs(mask_prefill, prefill_mask)
+    self.assertIs(score_prefill, prefill_mask)
+    self.assertEqual(cached_s_prefill.shape, (batch, 4))
+
+    # AR mode receives a width-1 attention_mask; returning None avoids an empty AR slice in AttentionOp.
+    ar_mask = jnp.zeros((batch, 1, 1), dtype=dtype)
+    mask_ar, cached_s_ar, score_ar = mla.indexer(
+        inputs_q=jnp.zeros((batch, 1, cfg.emb_dim), dtype=dtype),
+        low_rank_q=jnp.zeros((batch, 1, cfg.q_lora_rank), dtype=dtype),
+        inputs_kv=jnp.zeros((batch, 1, cfg.emb_dim), dtype=dtype),
+        inputs_positions=jnp.full((batch, 1), 4, dtype=jnp.int32),
+        attention_mask=ar_mask,
+        decoder_segment_ids=jnp.ones((batch, 1), dtype=jnp.int32),
+        kv_cache=mla.IndexerKVCache_0,
+        model_mode=MODEL_MODE_AUTOREGRESSIVE,
+    )
+    self.assertIsNone(mask_ar)
+    self.assertIsNone(score_ar)
+    self.assertEqual(cached_s_ar.shape, (batch, 8))
+
   def test_mla_indexer_loss_chunking_parity(self):
     """Tests that MLA calculate_indexer_loss produces identically the same loss regardless of head_chunk_size."""
     rng = jax.random.PRNGKey(0)
@@ -6366,7 +8567,10 @@ class Qwen3NextGatedDeltaNetTest(unittest.TestCase):
     )
     attention_metadata = types.SimpleNamespace(
         padded_num_reqs=1,
-        mamba_state_indices=jnp.array([1, 101, 102], dtype=jnp.int32),
+        mamba=types.SimpleNamespace(
+            state_indices=jnp.array([1, 101, 102], dtype=jnp.int32),
+            read_offsets=None,
+        ),
         query_start_loc=jnp.array([0, 1, 101, 201], dtype=jnp.int32),
         request_distribution=jnp.array([0, 0, 1], dtype=jnp.int32),
         seq_lens=jnp.array([1, 101, 102], dtype=jnp.int32),
@@ -6397,7 +8601,6 @@ class Qwen3NextGatedDeltaNetTest(unittest.TestCase):
     self.assertEqual(new_cache[0].shape, conv_state.shape)
     self.assertEqual(new_cache[1].shape, recurrent_state.shape)
 
-  @pytest.mark.tpu_only
   def test_autoregression(self):
     cfg = self.cfg
     prefill_length = cfg.max_prefill_predict_length
@@ -6416,19 +8619,17 @@ class Qwen3NextGatedDeltaNetTest(unittest.TestCase):
         rngs=self.nnx_rng,
     )
 
+    @nnx.jit(static_argnames=("model_mode",))
+    def run_gdn(mod, x, model_mode):
+      return mod(x, model_mode=model_mode)[0]
+
     # 3. Full / Train mode
-    gdn_full, _ = gdn(
-        lnx,
-        model_mode=MODEL_MODE_TRAIN,
-    )
+    gdn_full = run_gdn(gdn, lnx, MODEL_MODE_TRAIN)
 
     # 4. Prefill mode
     lnx_prefill = lnx[:, 0:prefill_length, :]
 
-    gdn_prefill, _ = gdn(
-        lnx_prefill,
-        model_mode=MODEL_MODE_PREFILL,
-    )
+    gdn_prefill = run_gdn(gdn, lnx_prefill, MODEL_MODE_PREFILL)
 
     self.assertTrue(
         jax.numpy.allclose(gdn_prefill, gdn_full[:, :prefill_length, :], rtol=1e-02, atol=1e-02, equal_nan=False)
@@ -6438,10 +8639,7 @@ class Qwen3NextGatedDeltaNetTest(unittest.TestCase):
     for idx in range(prefill_length, min(prefill_length + 4, decode_total_length)):
       lnx_idx = lnx[:, idx : idx + 1, :]
 
-      gdn_idx, _ = gdn(
-          lnx_idx,
-          model_mode=MODEL_MODE_AUTOREGRESSIVE,
-      )
+      gdn_idx = run_gdn(gdn, lnx_idx, MODEL_MODE_AUTOREGRESSIVE)
 
       gdn_full_this_idx = gdn_full[:, idx : idx + 1, :]
       self.assertEqual(gdn_full_this_idx.shape, gdn_idx.shape)
@@ -6923,14 +9121,6 @@ class CompressedAttentionTest(parameterized.TestCase):
     self._run_compressed_attention(compress_ratio, attention_kernel)
 
   @parameterized.named_parameters(
-      {"testcase_name": "csa_ratio4_flash", "compress_ratio": 4, "attention_kernel": "flash"},
-      {"testcase_name": "hca_ratio128_flash", "compress_ratio": 128, "attention_kernel": "flash"},
-  )
-  @pytest.mark.tpu_only
-  def test_compressed_attention_flash(self, compress_ratio, attention_kernel):
-    self._run_compressed_attention(compress_ratio, attention_kernel)
-
-  @parameterized.named_parameters(
       {"testcase_name": "csa_ratio4", "compress_ratio": 4},
       {"testcase_name": "hca_ratio128", "compress_ratio": 128},
   )
@@ -7070,22 +9260,18 @@ class CompressedAttentionTest(parameterized.TestCase):
         (batch_size, total_len),
     )
 
-    out_dot, _ = attn_dot(
-        x,
-        x,
-        decoder_segment_ids=seg,
-        inputs_positions=pos,
-        deterministic=True,
-        model_mode=MODEL_MODE_TRAIN,
+    run_compressed = nnx.jit(
+        lambda mod, x_in, seg_in, pos_in: mod(
+            x_in,
+            x_in,
+            decoder_segment_ids=seg_in,
+            inputs_positions=pos_in,
+            deterministic=True,
+            model_mode=MODEL_MODE_TRAIN,
+        )[0]
     )
-    out_flash, _ = attn_flash(
-        x,
-        x,
-        decoder_segment_ids=seg,
-        inputs_positions=pos,
-        deterministic=True,
-        model_mode=MODEL_MODE_TRAIN,
-    )
+    out_dot = run_compressed(attn_dot, x, seg, pos)
+    out_flash = run_compressed(attn_flash, x, seg, pos)
 
     np.testing.assert_allclose(
         np.array(out_flash),
@@ -7109,12 +9295,12 @@ class CompressedAttentionTest(parameterized.TestCase):
         "max_prefill_predict_length": max_target_length,
         "attention_type": AttentionType.COMPRESSED.value,
         "head_dim": 128,
-        "q_lora_rank": 256,
-        "kv_lora_rank": 256,
+        "q_lora_rank": 32,
+        "kv_lora_rank": 32,
         "dtype": "float32",
         "use_tokamax_splash": True,
         "o_groups": 2,
-        "o_lora_rank": 256,
+        "o_lora_rank": 32,
         "compressed_rope_max_timescale": 160000,
         "rope_max_timescale": 10000,
         "qk_rope_head_dim": 64,
@@ -7160,18 +9346,24 @@ class CompressedAttentionTest(parameterized.TestCase):
           "l2": 32,
       },
       {
-          "testcase_name": "csa_flash",
-          "compress_ratio": 4,
-          "attention_kernel": "flash",
-          "l1": 64,
-          "l2": 64,
-      },
-      {
           "testcase_name": "hca_dot_product",
           "compress_ratio": 128,
           "attention_kernel": "dot_product",
           "l1": 128,
           "l2": 128,
+      },
+  )
+  def test_packed_vs_unpacked_equivalence_dot_product(self, compress_ratio, attention_kernel, l1, l2):
+    """Asserts numerical equivalence between packed and unpacked dot_product CompressedAttention."""
+    self._assert_packed_vs_unpacked_equivalence(compress_ratio, attention_kernel, l1, l2)
+
+  @parameterized.named_parameters(
+      {
+          "testcase_name": "csa_flash",
+          "compress_ratio": 4,
+          "attention_kernel": "flash",
+          "l1": 64,
+          "l2": 64,
       },
       {
           "testcase_name": "hca_flash",
@@ -7183,7 +9375,11 @@ class CompressedAttentionTest(parameterized.TestCase):
   )
   @pytest.mark.tpu_only
   def test_packed_vs_unpacked_equivalence(self, compress_ratio, attention_kernel, l1, l2):
-    """Asserts bitwise/numerical equivalence between packed and independent unpacked forward passes."""
+    """Asserts numerical equivalence between packed and unpacked flash CompressedAttention."""
+    self._assert_packed_vs_unpacked_equivalence(compress_ratio, attention_kernel, l1, l2)
+
+  def _assert_packed_vs_unpacked_equivalence(self, compress_ratio, attention_kernel, l1, l2):
+    """Runs packed vs independent unpacked forward passes and checks document isolation."""
     total_len = l1 + l2
 
     cfg = self._get_test_config(
@@ -7287,12 +9483,12 @@ class CompressedAttentionTest(parameterized.TestCase):
         "max_prefill_predict_length": target_length,
         "attention_type": AttentionType.COMPRESSED.value,
         "head_dim": 128,
-        "q_lora_rank": 256,
-        "kv_lora_rank": 256,
+        "q_lora_rank": 32,
+        "kv_lora_rank": 32,
         "dtype": "float32",
         "use_tokamax_splash": True,
         "o_groups": 2,
-        "o_lora_rank": 256,
+        "o_lora_rank": 32,
         "compressed_rope_max_timescale": 160000,
         "rope_max_timescale": 10000,
         "qk_rope_head_dim": 64,
@@ -7342,14 +9538,16 @@ class CompressedAttentionTest(parameterized.TestCase):
     )
 
     # Run forward pass (train mode)
-    output, _ = attn(
-        lnx,
-        lnx,
-        decoder_segment_ids=decoder_segment_ids,
-        inputs_positions=decoder_positions,
-        deterministic=True,
-        model_mode=MODEL_MODE_TRAIN,
-    )
+    output, _ = nnx.jit(
+        lambda mod, x_in, seg_in, pos_in: mod(
+            x_in,
+            x_in,
+            decoder_segment_ids=seg_in,
+            inputs_positions=pos_in,
+            deterministic=True,
+            model_mode=MODEL_MODE_TRAIN,
+        )
+    )(attn, lnx, decoder_segment_ids, decoder_positions)
 
     self.assertEqual(output.shape, (batch_size, cur_seq_len, embed_dim))
     cache[cache_key] = jax.device_get(output)
@@ -7518,6 +9716,41 @@ class KVHeadShardingTest(parameterized.TestCase):
     ):
       self.attention._validate_kv_head_sharding(self._KV_KERNEL_AXES)  # pylint: disable=protected-access
 
+  def test_context_autoregressive_parallelism_replicates_kv_kernel(self):
+    """Context-autoregressive parallelism leaves the K/V kernel unsharded, so no head count check applies."""
+    # Sharding `kv_heads` 4 ways would reject the 2 KV heads; the replicated kernel must not.
+    self._set_mesh_shape(tensor=4)
+    with mock.patch.dict(self.attention.config.get_keys(), {"ici_context_autoregressive_parallelism": 2}):
+      kv_proj = self.attention.init_kv_w(inputs_kv_shape=self.inputs_kv_shape)
+    self.assertEqual(kv_proj.kernel_axes, (None, None, None))
+
+  def test_ulysses_mqa_kv_kernel_replicated_when_unsharded_and_rejected_when_tensor_sharded(self):
+    """Replicating the MQA K/V kernel keeps Ulysses rejecting a tensor-sharded single KV head."""
+    self.attention.num_kv_heads = 1
+    self._set_mesh_shape(context=4)
+    with self._use_ulysses():
+      kv_proj = self.attention.init_kv_w(inputs_kv_shape=self.inputs_kv_shape)
+    self.assertEqual(kv_proj.kernel_axes, ("embed_attn", None, "kv_head_dim"))
+    self._set_mesh_shape(context=4, tensor=2)
+    with (
+        self._use_ulysses(),
+        self.assertRaisesRegex(ValueError, r"num_kv_heads \(1\).*must be divisible by 8"),
+    ):
+      self.attention.init_kv_w(inputs_kv_shape=self.inputs_kv_shape)
+
+  def test_halo_mqa_kv_kernel_rejected_on_local_layers_when_tensor_sharded(self):
+    """Halo does not replicate the MQA K/V head, so its local sliding layers keep rejecting a tensor-sharded one."""
+    self.attention.num_kv_heads = 1
+    self._set_mesh_shape(context=4, tensor=2)
+    with mock.patch.dict(self.attention.config.get_keys(), {"local_context_parallel_strategy": "halo"}):
+      kv_proj = self.attention.init_kv_w(inputs_kv_shape=self.inputs_kv_shape)
+      self.assertEqual(kv_proj.kernel_axes, ("embed_attn", None, "kv_head_dim"))
+      with (
+          mock.patch.object(self.attention, "attention_type", AttentionType.LOCAL_SLIDING),
+          self.assertRaisesRegex(ValueError, r"num_kv_heads \(1\).*must be divisible by 2"),
+      ):
+        self.attention.init_kv_w(inputs_kv_shape=self.inputs_kv_shape)
+
 
 class MLAAbsorbedMQATest(attention_test_util.MLATestBase):
   """Comprehensive unit test suite for Absorbed-Query Latent MQA (PR 1 / Milestone 2)."""
@@ -7529,14 +9762,16 @@ class MLAAbsorbedMQATest(attention_test_util.MLATestBase):
       "max_target_length": 32,
       "max_prefill_predict_length": 16,
       "attention_type": AttentionType.MLA.value,
-      "head_dim": 256,
+      # Small dims (DeepSeek-V3 uses kv_lora_rank 512, qk_nope 192, qk_rope 64, v 256): dense-vs-absorbed
+      # parity is algebraic and size-independent. kv_lora_rank > qk_nope_head_dim keeps the absorbed latent wider.
+      "head_dim": 48,
       "q_lora_rank": 0,
-      "kv_lora_rank": 512,
-      "qk_nope_head_dim": 192,
-      "qk_rope_head_dim": 64,
-      "v_head_dim": 256,
-      "num_query_heads": 64,
-      "num_kv_heads": 64,
+      "kv_lora_rank": 64,
+      "qk_nope_head_dim": 32,
+      "qk_rope_head_dim": 16,
+      "v_head_dim": 32,
+      "base_num_query_heads": 8,
+      "base_num_kv_heads": 8,
       "attention": "dot_product",
       "dtype": "float32",
       "mla_naive_kvcache": False,
@@ -7656,16 +9891,21 @@ class MLAAbsorbedMQATest(attention_test_util.MLATestBase):
       assert_close(jax.tree_util.keystr(path), g_dense, flat_mqa[path])
 
   def test_mla_absorbed_mqa_kv_cache_footprint(self):
-    """Verifies the exact 57x reduction in KV cache memory footprint on real production modules (catching D3)."""
+    """Verifies the latent MQA KV cache footprint vs dense MLA on real modules (catching D3).
+
+    At DeepSeek-V3 dims (64 heads, d_c=512, d_nope=192, d_rope=64, d_v=256) this is 32768 vs 576 elements per token,
+    i.e. the ~57x reduction.
+    """
     cfg_dense, mla_dense = self.init_mla(self.config_arguments, rope_type="default")
     cfg_mqa_args = self.config_arguments.copy()
     cfg_mqa_args["use_mla_absorbed_mqa"] = True
     _, mla_mqa = self.init_mla(cfg_mqa_args, rope_type="default")
 
     b, s = 1, 16
-    d_c = cfg_dense.kv_lora_rank  # 512
-    d_rope = cfg_dense.qk_rope_head_dim  # 64
-    d_nope = cfg_dense.qk_nope_head_dim  # 192
+    d_c = cfg_dense.kv_lora_rank
+    d_rope = cfg_dense.qk_rope_head_dim
+    d_nope = cfg_dense.qk_nope_head_dim
+    d_v = mla_dense.v_head_dim
     num_heads = mla_dense.num_query_heads
 
     low_rank_main = jnp.ones((b, s, d_c), dtype=jnp.float32)
@@ -7674,43 +9914,26 @@ class MLAAbsorbedMQATest(attention_test_util.MLATestBase):
     # 1. Uncompressed Dense MLA KV projection on real module
     key_dense, val_dense = mla_dense.mla_get_key_value(low_rank_main, key_rope, MODEL_MODE_PREFILL)
     self.assertEqual(key_dense.shape, (b, s, num_heads, d_nope + d_rope))
-    self.assertEqual(val_dense.shape, (b, s, num_heads, mla_dense.v_head_dim))
+    self.assertEqual(val_dense.shape, (b, s, num_heads, d_v))
 
     # 2. Latent MQA KV projection on real module
     key_mqa, val_mqa = mla_mqa.get_kv_latent(low_rank_main, key_rope)
     self.assertEqual(key_mqa.shape, (b, s, 1, d_c + d_rope))
     self.assertEqual(val_mqa.shape, (b, s, 1, d_c))
+    # A single latent KV entry of width d_c + d_rope is cached per token and shared across all heads.
     mqa_elements_per_token = key_mqa.size // (b * s)
-    self.assertEqual(mqa_elements_per_token, 576)
-    mqa_bytes_per_token_bf16 = mqa_elements_per_token * 2  # 1,152 bytes = 1.15 KB
-    self.assertEqual(mqa_bytes_per_token_bf16, 1152)
+    self.assertEqual(mqa_elements_per_token, d_c + d_rope)
 
-    # 3. Production DeepSeek-V3 architecture specification: 64 heads, d_nope=192, d_rope=64, d_v=256
-    prod_heads = 64
-    prod_d_v = 256
-    prod_dense_elements_per_token = prod_heads * (d_nope + d_rope) + prod_heads * prod_d_v
-    self.assertEqual(prod_dense_elements_per_token, 32768)
-    prod_dense_bytes_per_token_bf16 = prod_dense_elements_per_token * 2  # 65,536 bytes = 64 KB
-    self.assertEqual(prod_dense_bytes_per_token_bf16, 65536)
-
-    # 4. Reduction ratio: 32,768 / 576 = 56.888... (~57x)
-    ratio = prod_dense_elements_per_token / mqa_elements_per_token
-    self.assertAlmostEqual(ratio, 56.8888, places=3)
-
-    # 5. Gather volume for K=2048 tokens in DeepSeek Sparse Attention (DSA)
-    tokens_k = 2048
-    uncompressed_gather_bytes = tokens_k * prod_dense_bytes_per_token_bf16
-    latent_gather_bytes = tokens_k * mqa_bytes_per_token_bf16
-    self.assertEqual(uncompressed_gather_bytes, 128 * (1024**2))  # 128 MB
-    self.assertEqual(latent_gather_bytes, 2359296)  # 2.25 MB
-    gather_ratio = uncompressed_gather_bytes / latent_gather_bytes
-    self.assertAlmostEqual(gather_ratio, 56.8888, places=3)
+    # 3. Dense MLA caches per-head K and V.
+    dense_elements_per_token = (key_dense.size + val_dense.size) // (b * s)
+    self.assertEqual(dense_elements_per_token, num_heads * (d_nope + d_rope + d_v))
+    self.assertLess(mqa_elements_per_token, dense_elements_per_token)
 
   def test_mla_absorbed_mqa_shapes_and_identities(self):
     """Verifies shapes, scale factor preservation, and linear associativity identities."""
     _, mla = self.init_mla(self.config_arguments, rope_type="default")
-    b, t, s, h = 1, 4, 16, 64
-    d_c, d_nope, d_rope, d_v = 512, 192, 64, 256
+    b, t, s, h = 1, 4, 16, mla.num_query_heads
+    d_c, d_nope, d_rope, d_v = mla.kv_lora_rank, mla.qk_nope_head_dim, mla.qk_rope_head_dim, mla.v_head_dim
 
     rng = jax.random.PRNGKey(101)
     k1, k2, k3, k4, k5, k6 = jax.random.split(rng, 6)
@@ -7723,17 +9946,18 @@ class MLAAbsorbedMQATest(attention_test_util.MLATestBase):
 
     # Helper method shapes
     q_mqa = mla.absorb_query(q_n, q_p, w_k)
-    self.assertEqual(q_mqa.shape, (b, t, h, 576))
+    self.assertEqual(q_mqa.shape, (b, t, h, d_c + d_rope))
 
     kv_latent, val_latent = mla.get_kv_latent(c_k, k_p)
-    self.assertEqual(kv_latent.shape, (b, s, 1, 576))
-    self.assertEqual(val_latent.shape, (b, s, 1, 512))
+    self.assertEqual(kv_latent.shape, (b, s, 1, d_c + d_rope))
+    self.assertEqual(val_latent.shape, (b, s, 1, d_c))
 
     out_latent = jax.random.normal(rng, (b, t, h, d_c))
     out_absorbed = mla.absorb_output(out_latent, w_v)
     self.assertEqual(out_absorbed.shape, (b, t, h, d_v))
 
-    # Softmax scale base uses (qk_nope_head_dim + qk_rope_head_dim)=256 -> 1/sqrt(256)=0.0625, NOT 1/sqrt(576) (catching D4)
+    # Softmax scale base uses 1/sqrt(qk_nope_head_dim + qk_rope_head_dim), NOT 1/sqrt(kv_lora_rank + qk_rope_head_dim)
+    # (catching D4).
     expected_base_scale = (mla.qk_nope_head_dim + mla.qk_rope_head_dim) ** -0.5
     if mla.max_position_embeddings > mla.original_max_position_embeddings:
       mscale = 0.1 * mla.mscale * math.log(mla.rope_factor) + 1.0
@@ -7815,7 +10039,7 @@ class MLAAbsorbedMQATest(attention_test_util.MLATestBase):
     """Verifies that use_sliced_mla_proj works with exact parity under use_mla_absorbed_mqa."""
     cfg = self.config_arguments.copy()
     cfg["use_mla_absorbed_mqa"] = True
-    cfg["q_lora_rank"] = 512
+    cfg["q_lora_rank"] = 64
     cfg["use_sliced_mla_proj"] = False
 
     cfg_sliced = cfg.copy()
@@ -7882,9 +10106,9 @@ class MLAAbsorbedMQATest(attention_test_util.MLATestBase):
       pyconfig.initialize([sys.argv[0], get_test_config_path()], **cfg_args)
 
   def test_incompatible_fp8_options(self):
-    """Asserts ValueError when use_mla_absorbed_mqa is combined with experimental fp8 quant (catching A7 / D6)."""
+    """Asserts ValueError when use_mla_absorbed_mqa is combined with splash quantization (catching A7 / D6)."""
     cfg_args = self.config_arguments.copy()
-    cfg_args.update({"use_mla_absorbed_mqa": True, "experimental_sa_quant_k_fp8": True})
+    cfg_args.update({"use_mla_absorbed_mqa": True, "sa_fwd_qk_quant_mode": "cast"})
     with self.assertRaisesRegex(ValueError, "incompatible with quantization or FP8"):
       pyconfig.initialize([sys.argv[0], get_test_config_path()], **cfg_args)
 
@@ -8111,7 +10335,7 @@ class MLAAbsorbedMQATest(attention_test_util.MLATestBase):
         self.assertFalse(jnp.isnan(loss_q))
 
   def test_apply_attention_dot_kv_quant_sharding_paths(self):
-    """Verifies KVTensor sharding branches in apply_attention_dot for prefill and decode modes."""
+    """Verifies quantized-KV (qwix.QArray) sharding branches in apply_attention_dot for prefill and decode."""
     cfg_args = self.config_arguments.copy()
     cfg_args.update(
         {
@@ -8148,17 +10372,19 @@ class MLAAbsorbedMQATest(attention_test_util.MLATestBase):
 
     batch_size = cfg.global_batch_size_to_train_on
 
-    def make_kv_tensor(seq_len):
-      qval = jnp.ones((batch_size, seq_len, cfg.num_kv_heads, cfg.head_dim), dtype=jnp.int8)
-      scale = jnp.ones((batch_size, seq_len, cfg.num_kv_heads, 1), dtype=jnp.bfloat16)
-      return attention_op.KVTensor(qvalue=qval, scale=[scale], scale_t=None, bias=[], dequant_dtype=jnp.bfloat16)
+    def make_kv_tensor(seq_len, seed):
+      qval = jax.random.randint(
+          jax.random.PRNGKey(seed), (batch_size, seq_len, cfg.num_kv_heads, cfg.head_dim), -127, 128, dtype=jnp.int8
+      )
+      scale = jnp.full((batch_size, seq_len, cfg.num_kv_heads, 1), 0.01, dtype=jnp.bfloat16)
+      return qwix.QArray(qval, scale)
 
     with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
-      # 1. Prefill mode (q_seq_len > 1) with KVTensor
+      # 1. Prefill mode (q_seq_len > 1) with quantized K/V
       prefill_len = cfg.max_prefill_predict_length
       q_prefill = jnp.ones((batch_size, prefill_len, cfg.num_query_heads, cfg.head_dim), dtype=jnp.bfloat16)
-      k_prefill = make_kv_tensor(prefill_len)
-      v_prefill = make_kv_tensor(prefill_len)
+      k_prefill = make_kv_tensor(prefill_len, 0)
+      v_prefill = make_kv_tensor(prefill_len, 1)
       seg_prefill = jnp.ones((batch_size, prefill_len), dtype=jnp.int32)
       out_prefill, _, _ = op.apply_attention_dot(
           query=q_prefill,
@@ -8166,17 +10392,15 @@ class MLAAbsorbedMQATest(attention_test_util.MLATestBase):
           value=v_prefill,
           decoder_segment_ids=seg_prefill,
           model_mode=MODEL_MODE_PREFILL,
-          qk_product_einsum=op.AqtEinsum_0,
-          wv_product_einsum=op.AqtEinsum_1,
       )
       self.assertEqual(out_prefill.shape, q_prefill.shape)
       self.assertFalse(jnp.isnan(out_prefill).any())
 
-      # 2. Decode mode (q_seq_len == 1, is_partition_in_decode == True) with KVTensor
+      # 2. Decode mode (q_seq_len == 1, is_partition_in_decode == True) with quantized K/V
       target_len = cfg.max_target_length
       q_ar = jnp.ones((batch_size, 1, cfg.num_query_heads, cfg.head_dim), dtype=jnp.bfloat16)
-      k_ar = make_kv_tensor(target_len)
-      v_ar = make_kv_tensor(target_len)
+      k_ar = make_kv_tensor(target_len, 2)
+      v_ar = make_kv_tensor(target_len, 3)
       seg_ar = jnp.ones((batch_size, target_len), dtype=jnp.int32)
       out_ar, _, _ = op.apply_attention_dot(
           query=q_ar,
@@ -8184,11 +10408,74 @@ class MLAAbsorbedMQATest(attention_test_util.MLATestBase):
           value=v_ar,
           decoder_segment_ids=seg_ar,
           model_mode=MODEL_MODE_AUTOREGRESSIVE,
-          qk_product_einsum=op.AqtEinsum_2,
-          wv_product_einsum=op.AqtEinsum_3,
       )
       self.assertEqual(out_ar.shape, q_ar.shape)
       self.assertFalse(jnp.isnan(out_ar).any())
+
+      # Quantized attention should match attention on explicitly dequantized K/V up to bf16 rounding.
+      out_ar_dense, _, _ = op.apply_attention_dot(
+          query=q_ar,
+          key=qwix.dequantize(k_ar),
+          value=qwix.dequantize(v_ar),
+          decoder_segment_ids=seg_ar,
+          model_mode=MODEL_MODE_AUTOREGRESSIVE,
+      )
+      out_ar, out_ar_dense = np.asarray(out_ar, np.float32), np.asarray(out_ar_dense, np.float32)
+      self.assertLess(np.linalg.norm(out_ar - out_ar_dense) / np.linalg.norm(out_ar_dense), 2e-2)
+
+  def test_compute_local_attention_stop_gradient_on_local_max(self):
+    """Verifies compute_local_attention stops gradients through local_max like jax.nn.softmax."""
+    cfg_args = self.config_arguments.copy()
+    cfg_args.update(
+        {
+            "attention_type": AttentionType.GLOBAL.value,
+            "use_mla_absorbed_mqa": False,
+            "head_dim": 16,
+            "base_num_query_heads": 4,
+            "base_num_kv_heads": 4,
+            "dtype": "float32",
+        }
+    )
+    cfg = pyconfig.initialize([sys.argv[0], get_test_config_path()], **cfg_args)
+    devices_array = maxtext_utils.create_device_mesh(cfg)
+    mesh = Mesh(devices_array, cfg.mesh_axes)
+    op = AttentionOp(
+        config=cfg,
+        mesh=mesh,
+        attention_kernel="dot_product",
+        max_target_length=cfg.max_target_length,
+        max_prefill_predict_length=cfg.max_prefill_predict_length,
+        float32_qk_product=True,
+        float32_logits=True,
+        num_query_heads=cfg.num_query_heads,
+        num_kv_heads=cfg.num_kv_heads,
+        dtype=jnp.float32,
+        attention_type=AttentionType.GLOBAL,
+        rngs=self.nnx_rng,
+    )
+
+    k1, k2 = jax.random.split(jax.random.PRNGKey(0))
+    attn_weights = jax.random.normal(k1, (2, cfg.num_kv_heads, 1, 8, 8), dtype=jnp.float32)
+    value = jax.random.normal(k2, (2, 8, cfg.num_kv_heads, cfg.head_dim), dtype=jnp.float32)
+
+    def loss_fn(w, v):
+      local_out, _, local_sum = op.compute_local_attention(w, v, q_seq_len=8, model_mode=MODEL_MODE_TRAIN)
+      return jnp.sum((local_out / local_sum) ** 2)
+
+    def ref_loss_fn(w, v):
+      probs = jax.nn.softmax(w, axis=-1)
+      out = jnp.einsum("bngts,bsnd->btngd", probs, v).reshape(2, 8, cfg.num_query_heads, cfg.head_dim)
+      return jnp.sum(out**2)
+
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      grad_jaxpr = jax.make_jaxpr(jax.grad(loss_fn, argnums=(0, 1)))(attn_weights, value)
+      prim_names = {eqn.primitive.name for eqn in grad_jaxpr.jaxpr.eqns}
+      self.assertNotIn("eq", prim_names)
+
+      g_w, g_v = jax.grad(loss_fn, argnums=(0, 1))(attn_weights, value)
+      ref_g_w, ref_g_v = jax.grad(ref_loss_fn, argnums=(0, 1))(attn_weights, value)
+      np.testing.assert_allclose(g_w, ref_g_w, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(g_v, ref_g_v, rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":

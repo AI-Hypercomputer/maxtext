@@ -301,6 +301,9 @@ def validate_keys(keys):
   assert (
       keys["load_parameters_path"] == "" or keys["load_full_state_path"] == ""
   ), "At most one of `load_parameters_path` or `load_full_state_path` should be set"
+  assert keys["load_scanned_parameters_path"] == "" or (
+      keys["load_parameters_path"] == "" and keys["load_full_state_path"] == ""
+  ), "`load_scanned_parameters_path` cannot be combined with `load_parameters_path` or `load_full_state_path`"
 
   if keys["enable_multi_tier_checkpointing"]:
     assert keys[
@@ -550,12 +553,14 @@ def validate_and_assign_remat_tensors(keys):
       "moe_mlpwi_0",
       "moe_mlpwi_1",
       "moe_mlpwo",
+      "moe_routed_output",
       "te_moe_dispatch_remat_location",
       "query_proj",
       "key_proj",
       "value_proj",
       "query_wa_proj",
       "kv_wa_proj",
+      "indexer_teacher",
       "out_proj",
   ]
   assert keys["decoder_layer_input"] != "remat", "Cannot remeterialize this tensor with scan_layers=True"

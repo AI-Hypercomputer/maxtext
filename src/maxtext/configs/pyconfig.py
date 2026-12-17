@@ -16,6 +16,7 @@
 """Pydantic-based configuration management for MaxText."""
 import ast
 import copy
+import json
 import logging
 import os
 import sys
@@ -29,6 +30,7 @@ import jax
 import jax.numpy as jnp
 
 import omegaconf
+import yaml
 
 from maxtext.configs import pyconfig_deprecated
 from maxtext.utils.globals import DEFAULT_TOKENIZER_PATH, MAXTEXT_CONFIGS_DIR, HF_IDS, MAXTEXT_PKG_DIR
@@ -335,7 +337,13 @@ def _prepare_for_pydantic(raw_keys: dict[str, Any], config_class: type[Any] = ty
         new_value = [new_value]
 
     # Coerce string/tuple inputs for list[str] configuration fields into Python lists.
-    if key in ("train_data_columns", "eval_data_columns", "trainable_parameters_mask", "adamw_mask"):
+    if key in (
+        "train_data_columns",
+        "eval_data_columns",
+        "trainable_parameters_mask",
+        "adamw_mask",
+        "student_params_to_update",
+    ):
       new_value = _coerce_to_list(new_value)
 
     # An empty value provided in the configuration is treated as None
@@ -357,7 +365,17 @@ def _prepare_for_pydantic(raw_keys: dict[str, Any], config_class: type[Any] = ty
     if key == "run_name" and new_value is None:
       new_value = ""
 
-    if key in ("dump_hlo_local_module_name", "dump_hlo_module_name") and new_value is None:
+    if (
+        key
+        in (
+            "dump_hlo_local_module_name",
+            "dump_hlo_module_name",
+            "load_parameters_path",
+            "load_scanned_parameters_path",
+            "load_full_state_path",
+        )
+        and new_value is None
+    ):
       new_value = ""
 
     if key == "tokenizer_path" and new_value is None:
@@ -544,6 +562,90 @@ def resolve_model_config_path(config_path: str, model_name: str, configs_dir: st
   return active_candidates[-1], False
 
 
+def should_skip_default_jax_cache(raw_keys: dict[str, Any], config_class: type[Any]) -> bool:
+  """Returns whether to leave the default JAX compilation cache off for this run.
+
+  JAX writes persistent cache entries only from process 0 and expects the cache directory to be shared by all
+  processes. The default `jax_cache_dir` (`~/jax_cache`) is local to each host, so in a multi-host GPU job only
+  process 0 ever has entries. When a later command on the same hosts (a second decode, for example) compiles the
+  same program again, process 0 loads it from its cache while the other processes compile it, and XLA's sharded
+  autotuning (on by default) makes them wait for autotuning results that process 0 never produces. A directory
+  other than the default is used as given.
+  """
+  if raw_keys.get("hardware") not in ("gpu", "gpu_multiprocess"):
+    return False
+  default_field = config_class.model_fields.get("jax_cache_dir")
+  if default_field is None or raw_keys.get("jax_cache_dir") != default_field.default:
+    return False
+  return jax.distributed.is_initialized() and jax.process_count() > 1
+
+
+def _has_top_level_comma(inner: str) -> bool:
+  """Returns True if `inner` has a comma outside parentheses, braces, or regex char classes."""
+  depth = 0
+  in_char_class = False
+  i = 0
+  while i < len(inner):
+    char = inner[i]
+    if char == "\\" and i + 1 < len(inner):
+      i += 2
+      continue
+    if in_char_class:
+      if char == "]":
+        in_char_class = False
+    elif char == "[":
+      in_char_class = True
+    elif char in "({":
+      depth += 1
+    elif char in ")}":
+      depth = max(0, depth - 1)
+    elif char == "," and depth == 0:
+      return True
+    i += 1
+  return False
+
+
+def _quote_single_element_regex_list(arg: str) -> str:
+  """Quotes `key=[elem]` CLI overrides whose single element is not valid YAML.
+
+  OmegaConf parses CLI values as YAML, so an unquoted regex list such as
+  `student_params_to_update=[decoder/layers_(?:[013])/]` fails to parse (the
+  nested brackets). If the bracketed value has exactly one element (no
+  top-level comma and not already quoted), it is rewritten to `key=["elem"]`
+  and a warning is logged. Multi-element or malformed already-quoted values are
+  left unchanged so OmegaConf reports the parse error; quote such elements
+  explicitly, e.g. `'key=["regex1", "regex2"]'`.
+
+  Args:
+    arg: A single `key=value` CLI argument.
+
+  Returns:
+    The (possibly rewritten) argument.
+  """
+  if "=" not in arg:
+    return arg
+  key, value = arg.split("=", 1)
+  value = value.strip()
+  if not (value.startswith("[") and value.endswith("]")):
+    return arg
+  try:
+    yaml.safe_load(value)
+    return arg
+  except yaml.YAMLError:
+    pass
+  inner = value[1:-1].strip()
+  if not inner or inner[0] in ('"', "'") or inner[-1] in ('"', "'") or _has_top_level_comma(inner):
+    logger.warning(
+        'CLI override %r is not valid YAML; quote list elements explicitly, e.g. \'%s=["...", "..."]\'.',
+        arg,
+        key,
+    )
+    return arg
+  quoted = f"{key}=[{json.dumps(inner)}]"
+  logger.warning("Interpreting CLI override %r as %r (single quoted list element).", arg, quoted)
+  return quoted
+
+
 def _initialize_pydantic(argv: list[str] | None = None, config_class: type[Any] = types.MaxTextConfig, **kwargs) -> Any:
   """Initializes the configuration by loading YAML files, and applying CLI, env, and kwarg overrides.
   Returns pydantic config class whereas `initialize` returns the og `HyperParameters`
@@ -553,7 +655,7 @@ def _initialize_pydantic(argv: list[str] | None = None, config_class: type[Any] 
   base_yml_config = _load_config(config_path)
 
   # 2. Get overrides from CLI and kwargs
-  cli_cfg = omegaconf.OmegaConf.from_cli(cli_args)
+  cli_cfg = omegaconf.OmegaConf.from_cli([_quote_single_element_regex_list(arg) for arg in cli_args])
   if "hf_access_token" in cli_cfg:
     logger.warning(
         "WARNING: Passing 'hf_access_token' via command-line arguments is deprecated and insecure because it makes "
@@ -579,6 +681,7 @@ def _initialize_pydantic(argv: list[str] | None = None, config_class: type[Any] 
   if model_name != "default":
     model_config_path, is_deprecated_model = resolve_model_config_path(config_path, model_name)
 
+    model_loaded_cfg = None
     if os.path.exists(model_config_path):
       if is_deprecated_model:
         warnings.warn(
@@ -593,6 +696,17 @@ def _initialize_pydantic(argv: list[str] | None = None, config_class: type[Any] 
             model_config_path,
         )
       model_loaded_cfg = omegaconf.OmegaConf.load(model_config_path)
+    else:
+      # m3-only models have no YAML: use the registry preset's `to_pyconfig_dict()`.
+      from maxtext.m3.models import registry as m3_registry  # pylint: disable=import-outside-toplevel
+
+      m3_model_dict = m3_registry.get_pyconfig_model_dict(model_name)
+      if m3_model_dict is not None:
+        model_loaded_cfg = omegaconf.OmegaConf.create(m3_model_dict)
+      else:
+        logger.warning("Model config for '%s' not found at %s", model_name, model_config_path)
+
+    if model_loaded_cfg is not None:
       # if override_model_config=True, only apply model configs for keys not present in overrides.
       if temp_cfg.get("override_model_config"):
         model_cfg = {k: v for k, v in model_loaded_cfg.items() if k not in overrides_cfg}
@@ -600,8 +714,6 @@ def _initialize_pydantic(argv: list[str] | None = None, config_class: type[Any] 
         model_cfg = model_loaded_cfg
         # Validate that no keys are overridden by both model config and CLI/kwargs
         validate_no_keys_overridden_twice(model_loaded_cfg, overrides_cfg)
-    else:
-      logger.warning("Model config for '%s' not found at %s", model_name, model_config_path)
 
       # Finally merge (base, model, then overrides)
   model_cfg_oc = omegaconf.OmegaConf.create(model_cfg)
@@ -693,6 +805,13 @@ def _initialize_pydantic(argv: list[str] | None = None, config_class: type[Any] 
     if pydantic_kwargs.get("dump_hlo"):
       max_logging.warning(
           "JAX compilation cache is disabled because dump_hlo is True. HLO dumping requires recompilation."
+      )
+    elif should_skip_default_jax_cache(pydantic_kwargs, config_class):
+      max_logging.warning(
+          "JAX compilation cache is off: this is a multi-process GPU run and jax_cache_dir is the default, which is"
+          " local to each host. JAX writes the cache only from process 0, so the other processes would compile alone"
+          " and can hang in XLA's sharded autotuning. To use the cache, set jax_cache_dir to a directory shared by all"
+          " processes (for example a gs:// path)."
       )
     else:
       from jax.experimental.compilation_cache import compilation_cache  # pylint: disable=import-outside-toplevel

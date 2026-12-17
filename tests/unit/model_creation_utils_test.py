@@ -16,11 +16,13 @@
 
 import dataclasses
 import sys
+import tempfile
 import types
 import unittest
 from unittest.mock import MagicMock, patch
 
 from absl.testing import absltest
+from etils import epath
 from flax import nnx
 import flax.linen as nn
 from flax.training import train_state
@@ -39,13 +41,13 @@ from maxtext.utils.model_creation_utils import (
     _fuse_moe_halves_concatenated,
     _fused_moe_kernel_uses_ep,
     _logical_partition_specs,
+    _resolve_pretrained_restore_checkpointer_and_metadata,
     _stored_shape_evenly_shardable,
     _zero_pad_axis,
 )
 from tests.utils.test_helpers import get_test_config_path
 import numpy as np
 from orbax import checkpoint as ocp
-import pytest
 
 if "maxtext" in sys.modules and not hasattr(sys.modules["maxtext"], "utils"):
   setattr(sys.modules["maxtext"], "utils", sys.modules["maxtext.src.maxtext.utils"])
@@ -96,6 +98,7 @@ def _make_config(**kwargs):
       "per_device_batch_size": 1.0,
       "run_name": "test",
       "enable_checkpointing": False,
+      "skip_jax_distributed_system": True,
       "base_num_decoder_layers": 2,
       "attention": "dot_product",
       "max_target_length": 16,
@@ -103,6 +106,9 @@ def _make_config(**kwargs):
       "base_num_query_heads": 2,
       "base_num_kv_heads": 2,
       "max_prefill_predict_length": 4,
+      # base.yml defaults (vocab 32000, mlp 7168) dwarf the 32-wide model and only slow init/compile.
+      "vocab_size": 256,
+      "base_mlp_dim": 64,
   }
   defaults.update(kwargs)
   return pyconfig.initialize(
@@ -111,12 +117,24 @@ def _make_config(**kwargs):
   )
 
 
+# qwen3-vl-2b's ViT (24 layers, hidden 1024, ffn 4096) would otherwise be fully materialized. The projector tests
+# only check which params a custom vision projector keeps, so a 1-layer, 32-wide ViT (with one deepstack merger)
+# exercises the same pytree structure. hidden/heads gives a head_dim of 16.
+_TINY_QWEN3_VL_VIT = {
+    "num_hidden_layers_for_vit": 1,
+    "hidden_size_for_vit": 32,
+    "intermediate_size_for_vit": 64,
+    "num_attention_heads_for_vit": 2,
+    "out_hidden_size_for_vit": 32,
+    "deepstack_visual_indexes_for_vit": [0],
+}
+
+
 def _make_mesh(config):
   devices_array = maxtext_utils.create_device_mesh(config)
   return Mesh(devices_array, config.mesh_axes)
 
 
-@pytest.mark.tpu_only
 class FixRestoreArgsRankGuardTest(unittest.TestCase):
   """_fix_restore_args_for_shape_mismatch must dispatch correctly on rank/divisibility.
 
@@ -124,7 +142,7 @@ class FixRestoreArgsRankGuardTest(unittest.TestCase):
     - stored shape divides evenly across the original NamedSharding's mesh axes:
       keep the model's sharding and load at stored shape (Orbax sees each device's
       local slice — no replicated fanout). global_shape becomes stored_shape.
-    - otherwise: fall back to fully-replicated load (global_shape cleared).
+    - otherwise: fall back to fully-replicated load at the stored shape.
   Rank mismatch is short-circuited unchanged regardless.
   """
 
@@ -174,8 +192,8 @@ class FixRestoreArgsRankGuardTest(unittest.TestCase):
         {"kernel": arg}, {"kernel": _FakeArrayMetadata(shape=stored_shape)}, multi_mesh
     )
     arg = fixed["kernel"]
-    # Replicated fallback: global_shape cleared, sharding swapped to fully-replicated.
-    self.assertIsNone(arg.global_shape)
+    # Replicated fallback: global_shape carries the stored shape, sharding swapped to fully-replicated.
+    self.assertEqual(arg.global_shape, stored_shape)
     self.assertEqual(arg.sharding.spec, jax.sharding.PartitionSpec())
 
   def test_same_shape_no_modification(self):
@@ -194,7 +212,6 @@ class FixRestoreArgsRankGuardTest(unittest.TestCase):
     self.assertEqual(arg.global_shape, stored_shape)
 
 
-@pytest.mark.tpu_only
 class TestAlignCheckpointToModelShapes(unittest.TestCase):
   """_align_checkpoint_to_model_shapes must dispatch on logical axis names.
 
@@ -317,7 +334,6 @@ class TestAlignCheckpointToModelShapes(unittest.TestCase):
       _align_checkpoint_to_model_shapes(ckpt, model, ("scan", "embed", "kv_heads", "kv_head_dim"))
 
 
-@pytest.mark.tpu_only
 class TestFuseMoeWeights(unittest.TestCase):
   """_fuse_moe_weights must zero-pad each half BEFORE concatenation when MLP-dim padding applies.
 
@@ -470,7 +486,6 @@ class TestFuseMoeWeightsFusedKernelLayout(unittest.TestCase):
     np.testing.assert_array_equal(np.asarray(sliced), np.asarray(single_pass))
 
 
-@pytest.mark.tpu_only
 class TestShardedZeroPad(unittest.TestCase):
   """Covers the per-shard zero-pad path that avoids the replicated-fanout OOM.
 
@@ -545,7 +560,6 @@ class TestShardedZeroPad(unittest.TestCase):
       np.testing.assert_array_equal(out_np[:, s * 3 + 2, :], np.zeros((2, 2), dtype=np.float32))
 
 
-@pytest.mark.tpu_only
 class TestPartitionSpecUnwrapForAlignment(unittest.TestCase):
   """Locks in the runtime extraction path used by from_pretrained.
 
@@ -876,6 +890,10 @@ class TestCreateNnxModel(unittest.TestCase):
 
   def setUp(self):
     super().setUp()
+    # Fake `gs://` checkpoint paths must not hit the filesystem.
+    pytree_meta_patcher = patch.object(model_creation_utils, "_has_pytree_metadata", return_value=False)
+    pytree_meta_patcher.start()
+    self.addCleanup(pytree_meta_patcher.stop)
     self.config = _make_config()
     self.mesh = _make_mesh(self.config)
     self._meta_patcher = patch.object(
@@ -962,6 +980,7 @@ class TestCreateNnxModel(unittest.TestCase):
         "vision_connector_num_layers": 2,
         "vision_connector_activation": "gelu",
         "vision_connector_use_bias": True,
+        **_TINY_QWEN3_VL_VIT,
     }
     model = model_creation_utils.from_pretrained(_make_config(**projector), self.mesh)
 
@@ -1021,6 +1040,50 @@ class TestCreateNnxModel(unittest.TestCase):
     cfg = _make_config(enable_checkpointing=True, load_parameters_path="gs://fake/nnx_ckpt")
     model = model_creation_utils.from_pretrained(cfg, self.mesh)
     self.assertIsInstance(model, models.Transformer)
+
+  @patch("maxtext.utils.model_creation_utils.ocp")
+  def test_load_parameters_path_forwards_multiprocessing_options(self, mock_ocp):
+    """`multiprocessing_options` reaches the checkpointer restoring `load_parameters_path`."""
+    self._mock_ocp_for_restore(mock_ocp, self._make_nnx_metadata_mock(), _restore_as_zeros)
+    mp_options = ocp.options.MultiprocessingOptions(primary_host=0, active_processes={0})
+
+    cfg = _make_config(enable_checkpointing=True, load_parameters_path="gs://fake/nnx_ckpt")
+    model_creation_utils.from_pretrained(cfg, self.mesh, multiprocessing_options=mp_options)
+
+    self.assertEqual(mock_ocp.PyTreeCheckpointHandler.call_args.kwargs["multiprocessing_options"], mp_options)
+    self.assertEqual(mock_ocp.Checkpointer.call_args.kwargs["multiprocessing_options"], mp_options)
+
+  @patch("maxtext.utils.model_creation_utils.jax.experimental.multihost_utils.sync_global_devices")
+  @patch("maxtext.utils.model_creation_utils.subprocess.run")
+  @patch("maxtext.utils.model_creation_utils.ocp")
+  def test_convert_checkpoint_uses_scoped_primary_host_and_barrier(
+      self, mock_ocp, mock_subprocess_run, mock_sync_global_devices
+  ):
+    """On-the-fly conversion uses `primary_host` and an `active_processes`-scoped barrier."""
+    self._mock_ocp_for_restore(mock_ocp, self._make_nnx_metadata_mock(), _restore_as_zeros)
+    mock_ocp.multihost.is_primary_host.return_value = True
+    mock_ocp.multihost.unique_barrier_key.return_value = "trainer_from_pretrained_convert_checkpoint"
+    mp_options = ocp.options.MultiprocessingOptions(
+        primary_host=4, active_processes={4, 5}, barrier_sync_key_prefix="trainer"
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      cfg = _make_config(
+          enable_checkpointing=True,
+          load_parameters_path="",
+          convert_checkpoint_if_possible=True,
+          hf_access_token="fake_token",
+          base_output_directory=tmpdir,
+      )
+      model_creation_utils.from_pretrained(cfg, self.mesh, multiprocessing_options=mp_options)
+
+    mock_ocp.multihost.is_primary_host.assert_called_once_with(4)
+    mock_subprocess_run.assert_called_once()
+    mock_sync_global_devices.assert_not_called()
+    mock_ocp.multihost.unique_barrier_key.assert_called_once_with("from_pretrained_convert_checkpoint", prefix="trainer")
+    mock_ocp.multihost.sync_global_processes.assert_called_once_with(
+        "trainer_from_pretrained_convert_checkpoint", processes={4, 5}
+    )
 
   def test_checkpoint_uses_value_wrapper(self):
     fn = model_creation_utils._checkpoint_uses_value_wrapper  # pylint: disable=protected-access
@@ -1243,12 +1306,15 @@ class TestCreateNnxModel(unittest.TestCase):
 
   @patch("maxtext.utils.model_creation_utils.ocp")
   def test_load_linen_checkpoint_restores_side_collection(self, mock_ocp):
-    """Variables stored in a collection beside "params" (e.g. Tid2EidVar) are restored."""
+    """Variables stored only in a side collection beside "params" (e.g. MoEBiasVar) are restored."""
     params = nnx.to_pure_dict(nnx.state(model_creation_utils.from_pretrained(self.config, self.mesh), nnx.Param))
     fake_meta = lambda a: _FakeArrayMetadata(tuple(a.shape))  # pylint: disable=unnecessary-lambda-assignment
-    side_meta = {"decoder": {"decoder_norm": {"scale": fake_meta(params["decoder"]["decoder_norm"]["scale"])}}}
+    params_meta = jax.tree.map(fake_meta, params)
+    # Remove decoder_norm.scale from "params" so it lives *exclusively* in "SideVar" (disjoint collections).
+    scale_meta = params_meta["decoder"].pop("decoder_norm")["scale"]
+    side_meta = {"decoder": {"decoder_norm": {"scale": scale_meta}}}
     metadata = MagicMock()
-    metadata.item_metadata.tree = {"params": {"params": jax.tree.map(fake_meta, params), "SideVar": side_meta}}
+    metadata.item_metadata.tree = {"params": {"params": params_meta, "SideVar": side_meta}}
 
     def restore_fn(path, item=None, **kw):
       restored = _restore_as_zeros(path, item, **kw)
@@ -1258,9 +1324,82 @@ class TestCreateNnxModel(unittest.TestCase):
     mock_ckptr = self._mock_ocp_for_restore(mock_ocp, metadata, restore_fn)
     cfg = _make_config(enable_checkpointing=True, load_parameters_path="gs://fake/linen_side_ckpt")
     model = model_creation_utils.from_pretrained(cfg, self.mesh)
-    self.assertIn("SideVar", mock_ckptr.restore.call_args.kwargs["item"]["params"])
+    restore_item = mock_ckptr.restore.call_args.kwargs["item"]["params"]
+    self.assertNotIn("decoder_norm", restore_item["params"]["decoder"])
+    self.assertIn("SideVar", restore_item)
     np.testing.assert_array_equal(np.asarray(model.decoder.decoder_norm.scale[...]), 7.0)
     np.testing.assert_array_equal(np.asarray(model.decoder.layers.mlp.wo.kernel[...]), 0.0)
+
+  def test_intersect_with_metadata_matches_integer_keys_against_string_metadata(self):
+    """`nnx.to_pure_dict` emits integer keys for `nnx.List`, while Orbax stores string keys in JSON metadata."""
+    target = {"decoder": {"layers": {0: {"kernel": jnp.ones((2, 2))}, 1: {"bias": jnp.zeros((2,))}}}}
+    meta_tree = {"decoder": {"layers": {"0": {"kernel": _FakeArrayMetadata((2, 2))}}}}
+    intersected = model_creation_utils._intersect_with_metadata(target, meta_tree)  # pylint: disable=protected-access
+    self.assertEqual(list(intersected["decoder"]["layers"].keys()), [0])
+    self.assertIn("kernel", intersected["decoder"]["layers"][0])
+
+  @patch("maxtext.utils.model_creation_utils.ocp")
+  def test_load_linen_checkpoint_multi_collection_missing_leaf_raises(self, mock_ocp):
+    """Missing a leaf across all collections when len(ckpt_collections) > 1 raises ValueError naming the leaf."""
+    params = nnx.to_pure_dict(nnx.state(model_creation_utils.from_pretrained(self.config, self.mesh), nnx.Param))
+    fake_meta = lambda a: _FakeArrayMetadata(tuple(a.shape))  # pylint: disable=unnecessary-lambda-assignment
+    params_meta = jax.tree.map(fake_meta, params)
+    params_meta["decoder"].pop("decoder_norm")
+    # SideVar carries an unrelated extra key so len(ckpt_collections) > 1, leaving decoder_norm.scale missing everywhere.
+    metadata = MagicMock()
+    metadata.item_metadata.tree = {"params": {"params": params_meta, "SideVar": {"unused": _FakeArrayMetadata((1,))}}}
+    self._mock_ocp_for_restore(mock_ocp, metadata, _restore_as_zeros)
+    cfg = _make_config(enable_checkpointing=True, load_parameters_path="gs://fake/linen_missing_multi_ckpt")
+    with self.assertRaisesRegex(ValueError, r"missing 1 model leaves.*decoder/decoder_norm/scale"):
+      model_creation_utils.from_pretrained(cfg, self.mesh)
+
+  @patch("maxtext.utils.model_creation_utils.ocp")
+  def test_load_linen_checkpoint_multi_collection_keeps_custom_vision_projector(self, mock_ocp):
+    """Multi-collection Linen restore skips newly attached `custom_linear` projector leaves and keeps their init."""
+    projector_kw = {
+        "use_multimodal": True,
+        "model_name": "qwen3-vl-2b",
+        "override_model_config": True,
+        "scan_layers": False,
+        "vision_projector_type": "customized_vision_projector",
+        "vision_connector_num_layers": 2,
+        "vision_connector_activation": "gelu",
+        "vision_connector_use_bias": True,
+        **_TINY_QWEN3_VL_VIT,
+    }
+    base_cfg = _make_config(**projector_kw)
+    rng_key = jax.random.PRNGKey(42)
+    init_model = model_creation_utils.from_pretrained(base_cfg, self.mesh, rng_key=rng_key)
+    params = nnx.to_pure_dict(nnx.state(init_model, nnx.Param))
+    init_flat = nnx.traversals.flatten_mapping(params)
+    fake_meta = lambda a: _FakeArrayMetadata(tuple(a.shape))  # pylint: disable=unnecessary-lambda-assignment
+    flat_meta = nnx.traversals.flatten_mapping(jax.tree.map(fake_meta, params))
+    custom_paths = [p for p in flat_meta if any("custom_linear" in str(k) for k in p)]
+    self.assertTrue(custom_paths)
+    custom_init = {p: np.asarray(init_flat[p]) for p in custom_paths}
+    del init_model, params, init_flat
+    for p in custom_paths:
+      del flat_meta[p]
+    params_meta = nnx.traversals.unflatten_mapping(flat_meta)
+    scale_meta = params_meta["decoder"].pop("decoder_norm")["scale"]
+    side_meta = {"decoder": {"decoder_norm": {"scale": scale_meta}}}
+    metadata = MagicMock()
+    metadata.item_metadata.tree = {"params": {"params": params_meta, "SideVar": side_meta}}
+
+    def restore_fn(path, item=None, **kw):
+      restored = _restore_as_zeros(path, item, **kw)
+      restored["params"]["SideVar"] = jax.tree.map(lambda x: x + 7.0, restored["params"]["SideVar"])
+      return restored
+
+    self._mock_ocp_for_restore(mock_ocp, metadata, restore_fn)
+    cfg = _make_config(enable_checkpointing=True, load_parameters_path="gs://fake/linen_multi_proj_ckpt", **projector_kw)
+    model = model_creation_utils.from_pretrained(cfg, self.mesh, rng_key=rng_key)
+    np.testing.assert_array_equal(np.asarray(model.decoder.decoder_norm.scale[...]), 7.0)
+    restored_flat = nnx.traversals.flatten_mapping(nnx.to_pure_dict(nnx.state(model, nnx.Param)))
+    self.assertTrue(any(np.any(np.asarray(restored_flat[p]) != 0) for p in custom_paths))
+    for p in custom_paths:
+      self.assertFalse(restored_flat[p].is_deleted())
+      np.testing.assert_array_equal(np.asarray(restored_flat[p]), custom_init[p])
 
   @patch("maxtext.utils.model_creation_utils.ocp")
   def test_load_checkpoint_missing_variable_raises(self, mock_ocp):
@@ -1292,6 +1431,7 @@ class TestCreateNnxModel(unittest.TestCase):
         vision_connector_num_layers=2,
         vision_connector_activation="gelu",
         vision_connector_use_bias=True,
+        **_TINY_QWEN3_VL_VIT,
     )
     model = model_creation_utils.from_pretrained(cfg, self.mesh)
     self.assertIsInstance(model, models.Transformer)
@@ -1504,6 +1644,7 @@ class TestVerifyAndSyncScanLayers(unittest.TestCase):
     # Since they match, it should return early, and NO log should be printed.
     mock_load_meta.return_value = {"scan_layers": True}
     cfg = _make_config(enable_checkpointing=True, load_parameters_path="gs://fake/ckpt")
+    mock_log.reset_mock()
 
     synced_cfg = model_creation_utils.verify_and_sync_scan_layers(cfg)
     self.assertTrue(synced_cfg.scan_layers)
@@ -1513,6 +1654,7 @@ class TestVerifyAndSyncScanLayers(unittest.TestCase):
     # It should log the auto-resolution and update scan_layers to False.
     mock_load_meta.return_value = {"scan_layers": False}
     cfg2 = _make_config(enable_checkpointing=True, load_parameters_path="gs://fake/ckpt")
+    mock_log.reset_mock()
 
     synced_cfg2 = model_creation_utils.verify_and_sync_scan_layers(cfg2)
     self.assertFalse(synced_cfg2.scan_layers)
@@ -1524,6 +1666,10 @@ class TestFromPretrainedAuth(unittest.TestCase):
 
   def setUp(self):
     super().setUp()
+    # Fake `gs://` checkpoint paths must not hit the filesystem.
+    pytree_meta_patcher = patch.object(model_creation_utils, "_has_pytree_metadata", return_value=False)
+    pytree_meta_patcher.start()
+    self.addCleanup(pytree_meta_patcher.stop)
     self._meta_patcher = patch.object(
         model_creation_utils.checkpointing,
         "load_checkpoint_metadata",
@@ -1624,6 +1770,874 @@ class TestFromPretrainedAuth(unittest.TestCase):
       model_creation_utils.from_pretrained(config, mesh)
 
     mock_run.assert_not_called()
+
+  def test_gemma4_12b_abstract_model_shapes_and_param_count(self):
+    cfg = pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        model_name="gemma4-12b",
+        run_name="test",
+        enable_checkpointing=False,
+        skip_jax_distributed_system=True,
+        per_device_batch_size=1.0,
+        scan_layers=False,
+    )
+    mesh = _make_mesh(cfg)
+    _, abstract_model = model_creation_utils.create_nnx_abstract_model(
+        cfg, mesh, jax.local_devices()[:1], MODEL_MODE_TRAIN, jax.random.PRNGKey(0)
+    )
+    flat_params = nnx.to_flat_state(nnx.state(abstract_model, nnx.Param))
+    param_shapes = {".".join(str(p) for p in path): val.shape for path, val in flat_params}
+    with self.subTest(name="token_embedder"):
+      self.assertEqual(param_shapes["token_embedder.embedding"], (262144, 3840))
+    with self.subTest(name="local_layer"):
+      self.assertEqual(param_shapes["decoder.layers_0.self_attention.query.kernel"], (3840, 16, 256))
+      self.assertEqual(param_shapes["decoder.layers_0.self_attention.key.kernel"], (3840, 8, 256))
+      self.assertEqual(param_shapes["decoder.layers_0.self_attention.value.kernel"], (3840, 8, 256))
+      self.assertEqual(param_shapes["decoder.layers_0.mlp.wi_0.kernel"], (3840, 15360))
+    with self.subTest(name="global_layer"):
+      self.assertEqual(param_shapes["decoder.layers_5.self_attention.query.kernel"], (3840, 16, 512))
+      self.assertEqual(param_shapes["decoder.layers_5.self_attention.key.kernel"], (3840, 1, 512))
+      self.assertNotIn("decoder.layers_5.self_attention.value.kernel", param_shapes)
+      self.assertNotIn("decoder.logits_dense.kernel", param_shapes)
+    with self.subTest(name="total_params"):
+      total_params = sum(int(np.prod(val.shape)) for _, val in flat_params)
+      # 262144*3840 (emb) + 3840 (norm) + 40*local + 8*global = 11,907,350,320 text params.
+      self.assertEqual(total_params, 11_907_350_320)
+
+  def test_gemma4_12b_scanned_abstract_model_shapes_and_param_count(self):
+    """Scanned `gemma4-12b` packs 48 layers into 8x(5 local + 1 global) blocks with exact param count."""
+    cfg = pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        model_name="gemma4-12b",
+        run_name="test",
+        enable_checkpointing=False,
+        skip_jax_distributed_system=True,
+        per_device_batch_size=1.0,
+        scan_layers=True,
+    )
+    mesh = _make_mesh(cfg)
+    _, abstract_model = model_creation_utils.create_nnx_abstract_model(
+        cfg, mesh, jax.local_devices()[:1], MODEL_MODE_TRAIN, jax.random.PRNGKey(0)
+    )
+    flat_params = nnx.to_flat_state(nnx.state(abstract_model, nnx.Param))
+    param_shapes = {".".join(str(p) for p in path): val.shape for path, val in flat_params}
+    with self.subTest(name="token_embedder"):
+      self.assertEqual(param_shapes["token_embedder.embedding"], (262144, 3840))
+    with self.subTest(name="scanned_blocks_present"):
+      self.assertTrue(any(k.startswith("decoder.scanned_blocks.") for k in param_shapes))
+      self.assertFalse(any(k.startswith("decoder.layers_remainder.") for k in param_shapes))
+    with self.subTest(name="global_k_eq_v_no_value_proj"):
+      self.assertNotIn("decoder.logits_dense.kernel", param_shapes)
+      self.assertFalse(any("global_layer.self_attention.value.kernel" in k for k in param_shapes))
+    with self.subTest(name="total_params"):
+      total_params = sum(int(np.prod(val.shape)) for _, val in flat_params)
+      self.assertEqual(total_params, 11_907_350_320)
+
+  def test_gemma4_12b_use_multimodal_raises_value_error(self):
+    with self.assertRaisesRegex(ValueError, "Multimodal is not yet supported for gemma4-12b"):
+      pyconfig.initialize(
+          [sys.argv[0], get_test_config_path()],
+          model_name="gemma4-12b",
+          run_name="test",
+          enable_checkpointing=False,
+          skip_jax_distributed_system=True,
+          use_multimodal=True,
+      )
+
+
+class TestFromPretrainedPathwaysZarr2(unittest.TestCase):
+  """Tests for Pathways Zarr v2 handler registration in from_pretrained."""
+
+  def setUp(self):
+    super().setUp()
+    # Fake `gs://` checkpoint paths must not hit the filesystem.
+    pytree_meta_patcher = patch.object(model_creation_utils, "_has_pytree_metadata", return_value=False)
+    pytree_meta_patcher.start()
+    self.addCleanup(pytree_meta_patcher.stop)
+    metadata_patcher = patch.object(
+        model_creation_utils.checkpointing,
+        "load_checkpoint_metadata",
+        return_value={},
+    )
+    metadata_patcher.start()
+    self.addCleanup(metadata_patcher.stop)
+    is_ocdbt_patcher = patch.object(
+        model_creation_utils.ocp.type_handlers,
+        "is_ocdbt_checkpoint",
+        return_value=False,
+    )
+    is_ocdbt_patcher.start()
+    self.addCleanup(is_ocdbt_patcher.stop)
+
+  def _make_nnx_metadata_mock(self):
+    metadata = MagicMock()
+    metadata.item_metadata.tree.keys.return_value = ["decoder"]
+    metadata.item_metadata.tree.get.return_value = {}
+    return metadata
+
+  def _build_registry(self, config):
+    # pylint: disable-next=protected-access
+    return model_creation_utils._create_pathways_registry(config)
+
+  def _snapshot_global_handlers(self):
+    handlers = {}
+    for handler_type in ocp.type_handlers.supported_types():
+      handlers[handler_type] = ocp.type_handlers.get_type_handler(
+          handler_type,
+      )
+    return handlers
+
+  def test_from_pretrained_uses_scoped_registry_on_pathways_zarr2(self):
+    config = _make_config(
+        load_parameters_path="gs://fake_bucket/fake_ckpt",
+        checkpoint_storage_use_ocdbt=False,
+        checkpoint_storage_use_zarr3=False,
+    )
+    mesh = _make_mesh(config)
+    original_handlers = self._snapshot_global_handlers()
+    array_typestr = original_handlers[jax.Array].typestr()
+    fake_pathways_handler = MagicMock(spec=ocp.type_handlers.ArrayHandler)
+    fake_pathways_handler.typestr.return_value = array_typestr
+    pathways_client = types.SimpleNamespace(runtime_type="pathways")
+    pathways_device = types.SimpleNamespace(client=pathways_client)
+    call_order = []
+
+    def _fake_register(**_):
+      call_order.append("register")
+      ocp.type_handlers.register_type_handler(
+          jax.Array,
+          fake_pathways_handler,
+          override=True,
+      )
+
+    mock_checkpointer = MagicMock()
+    mock_checkpointer.metadata.return_value = self._make_nnx_metadata_mock()
+    mock_checkpointer.restore.side_effect = _restore_as_zeros
+
+    def _fake_pytree_handler(**kwargs):
+      call_order.append("pytree_handler")
+      return kwargs
+
+    with (
+        patch.object(jax, "devices", return_value=[pathways_device]),
+        patch.object(
+            ocp.pathways,
+            "register_type_handlers",
+            side_effect=_fake_register,
+        ) as mock_register,
+        patch.object(
+            ocp,
+            "PyTreeCheckpointHandler",
+            side_effect=_fake_pytree_handler,
+        ) as mock_handler,
+        patch.object(ocp, "Checkpointer", return_value=mock_checkpointer),
+        patch.object(
+            ocp.checkpoint_utils,
+            "construct_restore_args",
+            return_value={},
+        ),
+    ):
+      model = model_creation_utils.from_pretrained(config, mesh)
+
+    self.assertIsInstance(model, models.Transformer)
+    mock_register.assert_called_once()
+    mock_handler.assert_called_once()
+    self.assertEqual(call_order, ["register", "pytree_handler"])
+    scoped_registry = mock_handler.call_args.kwargs["type_handler_registry"]
+    self.assertIs(scoped_registry.get(jax.Array), fake_pathways_handler)
+    self.assertEqual(self._snapshot_global_handlers(), original_handlers)
+
+  def test_pathways_client_attr_and_colocated_options(self):
+    config = _make_config(
+        load_parameters_path="gs://fake_bucket/fake_ckpt",
+        checkpoint_storage_use_ocdbt=False,
+        checkpoint_storage_use_zarr3=False,
+        enable_single_controller=True,
+        colocated_python_checkpointing=True,
+        enable_single_replica_ckpt_restoring=True,
+    )
+    mesh = _make_mesh(config)
+    original_handlers = self._snapshot_global_handlers()
+    pathways_client = types.SimpleNamespace(pathways=object())
+    pathways_device = types.SimpleNamespace(client=pathways_client)
+    mock_checkpointer = MagicMock()
+    mock_checkpointer.metadata.return_value = self._make_nnx_metadata_mock()
+    mock_checkpointer.restore.side_effect = _restore_as_zeros
+
+    with (
+        patch.object(jax, "devices", return_value=[pathways_device]),
+        patch.object(
+            ocp.pathways,
+            "register_type_handlers",
+            wraps=ocp.pathways.register_type_handlers,
+        ) as mock_register,
+        patch.object(
+            ocp,
+            "PyTreeCheckpointHandler",
+            wraps=ocp.PyTreeCheckpointHandler,
+        ) as mock_handler,
+        patch.object(ocp, "Checkpointer", return_value=mock_checkpointer),
+        patch.object(
+            ocp.checkpoint_utils,
+            "construct_restore_args",
+            return_value={},
+        ),
+    ):
+      model = model_creation_utils.from_pretrained(config, mesh)
+
+    self.assertIsInstance(model, models.Transformer)
+    expected_impl = ocp.pathways.CheckpointingImpl.from_options(
+        use_colocated_python=True,
+        use_persistence_array_handler=True,
+    )
+    mock_register.assert_called_once_with(
+        use_single_replica_array_handler=False,
+        checkpointing_impl=expected_impl,
+    )
+    scoped_registry = mock_handler.call_args.kwargs["type_handler_registry"]
+    array_handler = scoped_registry.get(jax.Array)
+    self.assertIsInstance(array_handler, ocp.type_handlers.ArrayHandler)
+    self.assertNotIsInstance(
+        array_handler,
+        ocp.type_handlers.SingleReplicaArrayHandler,
+    )
+    self.assertEqual(self._snapshot_global_handlers(), original_handlers)
+
+  def test_skips_registration_for_ocdbt_zarr3_or_non_pathways(self):
+    pathways_client = types.SimpleNamespace(runtime_type="pathways")
+    pathways_device = types.SimpleNamespace(client=pathways_client)
+    cpu_device = types.SimpleNamespace(
+        client=types.SimpleNamespace(runtime_type="tfrt"),
+    )
+    cases = [
+        ("ocdbt", [pathways_device], True, False),
+        ("zarr3", [pathways_device], False, True),
+        ("non_pathways", [cpu_device], False, False),
+    ]
+    for name, devices, use_ocdbt, use_zarr3 in cases:
+      with self.subTest(case=name):
+        config = _make_config(
+            load_parameters_path="gs://fake_bucket/fake_ckpt",
+            checkpoint_storage_use_ocdbt=use_ocdbt,
+            checkpoint_storage_use_zarr3=use_zarr3,
+        )
+        with (
+            patch.object(jax, "devices", return_value=devices),
+            patch.object(
+                ocp.pathways,
+                "register_type_handlers",
+            ) as mock_register,
+        ):
+          registry = self._build_registry(config)
+        self.assertIsNone(registry)
+        mock_register.assert_not_called()
+
+  def test_colocated_python_registers_for_ocdbt_and_zarr3(self):
+    pathways_client = types.SimpleNamespace(runtime_type="pathways")
+    pathways_device = types.SimpleNamespace(client=pathways_client)
+    for use_ocdbt, use_zarr3 in ((True, False), (False, True), (True, True)):
+      with self.subTest(use_ocdbt=use_ocdbt, use_zarr3=use_zarr3):
+        config = _make_config(
+            load_parameters_path="gs://fake_bucket/fake_ckpt",
+            checkpoint_storage_use_ocdbt=use_ocdbt,
+            checkpoint_storage_use_zarr3=use_zarr3,
+            enable_single_controller=True,
+            colocated_python_checkpointing=True,
+        )
+        with (
+            patch.object(jax, "devices", return_value=[pathways_device]),
+            patch.object(ocp.pathways, "register_type_handlers") as mock_register,
+        ):
+          registry = self._build_registry(config)
+        self.assertIsNotNone(registry)
+        mock_register.assert_called_once_with(
+            use_single_replica_array_handler=False,
+            checkpointing_impl=ocp.pathways.CheckpointingImpl.COLOCATED_PYTHON,
+        )
+
+  def test_fallback_on_registration_error_restores_global_registry(self):
+    config = _make_config(
+        load_parameters_path="gs://fake_bucket/fake_ckpt",
+        checkpoint_storage_use_ocdbt=False,
+        checkpoint_storage_use_zarr3=False,
+    )
+    original_handlers = self._snapshot_global_handlers()
+    pathways_client = types.SimpleNamespace(runtime_type="pathways")
+    pathways_device = types.SimpleNamespace(client=pathways_client)
+    fake_scalar_handler = MagicMock(spec=ocp.type_handlers.ScalarHandler)
+    fake_scalar_handler.typestr.return_value = original_handlers[int].typestr()
+    numpy_typestr = original_handlers[np.ndarray].typestr()
+    fake_numpy_handler = MagicMock(spec=ocp.type_handlers.NumpyHandler)
+    fake_numpy_handler.typestr.return_value = numpy_typestr
+    errors = (ImportError("missing dep"), NotImplementedError("oss"))
+    for error in errors:
+
+      def _partial_register_then_fail(*_, exc=error, **__):
+        ocp.type_handlers.register_type_handler(
+            int,
+            fake_scalar_handler,
+            override=True,
+        )
+        ocp.type_handlers.register_type_handler(
+            np.ndarray,
+            fake_numpy_handler,
+            override=True,
+        )
+        raise exc
+
+      with (
+          patch.object(jax, "devices", return_value=[pathways_device]),
+          patch.object(
+              ocp.pathways,
+              "register_type_handlers",
+              side_effect=_partial_register_then_fail,
+          ),
+      ):
+        registry = self._build_registry(config)
+      self.assertIsNone(registry)
+      self.assertEqual(self._snapshot_global_handlers(), original_handlers)
+
+
+class PretrainedOcdbtRestoreDecouplingTest(absltest.TestCase):
+  """Tests decoupling pretrained OCDBT/Zarr3 restore from save format flags."""
+
+  def _save_tiny_checkpoint(
+      self,
+      ckpt_dir: epath.Path,
+      *,
+      use_ocdbt: bool,
+      use_zarr3: bool,
+  ) -> jax.Array:
+    """Saves a one-array checkpoint in the given format and returns the array."""
+    arr = jnp.arange(16, dtype=jnp.float32).reshape(4, 4)
+    handler = ocp.PyTreeCheckpointHandler(
+        use_ocdbt=use_ocdbt,
+        use_zarr3=use_zarr3,
+    )
+    saver = ocp.Checkpointer(handler)
+    saver.save(ckpt_dir, args=ocp.args.PyTreeSave({"params": {"w": arr}}))
+    return arr
+
+  def _make_fake_pathways_persistence_handler(
+      self,
+      class_name: str = "CloudPathwaysArrayHandler",
+  ) -> ocp.type_handlers.ArrayHandler:
+    """Returns a handler named `class_name` that fails like a Zarr v2-only reader."""
+
+    async def _fail_deserialize(self, infos, args=None):
+      del self, args
+      raise FileNotFoundError(f"NOT_FOUND {infos[0].parent_dir}/{infos[0].name}/.zarray")
+
+    handler_cls = type(
+        class_name,
+        (ocp.type_handlers.ArrayHandler,),
+        {"deserialize": _fail_deserialize},
+    )
+    return handler_cls()
+
+  def _make_target(
+      self,
+      arr: jax.Array,
+  ) -> dict[str, dict[str, jax.ShapeDtypeStruct]]:
+    return {
+        "params": {
+            "w": jax.ShapeDtypeStruct(
+                arr.shape,
+                arr.dtype,
+                sharding=arr.sharding,
+            )
+        }
+    }
+
+  def _resolve(self, config):
+    return _resolve_pretrained_restore_checkpointer_and_metadata(config)
+
+  def test_ocdbt_and_zarr3_restore_bypasses_pathways_persistence_handler(self):
+    ckpts = []
+    for use_ocdbt, use_zarr3 in ((True, False), (True, True), (False, True)):
+      ckpt_dir = epath.Path(self.create_tempdir().full_path) / f"ckpt_{int(use_ocdbt)}_{int(use_zarr3)}"
+      expected = self._save_tiny_checkpoint(
+          ckpt_dir,
+          use_ocdbt=use_ocdbt,
+          use_zarr3=use_zarr3,
+      )
+      ckpts.append((use_ocdbt, use_zarr3, ckpt_dir, expected))
+
+    orig_handler = ocp.type_handlers.get_type_handler(jax.Array)
+    try:
+      handler_names = (
+          "CloudPathwaysArrayHandler",
+          "PathwaysPersistenceArrayHandler",
+      )
+      for handler_name in handler_names:
+        fake_pw_handler = self._make_fake_pathways_persistence_handler(handler_name)
+        ocp.type_handlers.register_type_handler(
+            jax.Array,
+            fake_pw_handler,
+            override=True,
+        )
+        for use_ocdbt, use_zarr3, ckpt_dir, expected in ckpts:
+          with self.subTest(
+              handler=handler_name,
+              use_ocdbt=use_ocdbt,
+              use_zarr3=use_zarr3,
+          ):
+            target = self._make_target(expected)
+            restore_args = ocp.checkpoint_utils.construct_restore_args(target)
+            # Without decoupling, the Pathways handler fails on OCDBT/Zarr3.
+            naive_handler = ocp.PyTreeCheckpointHandler(
+                use_ocdbt=False,
+                use_zarr3=False,
+            )
+            naive_ckptr = ocp.Checkpointer(naive_handler)
+            with self.assertRaisesRegex(FileNotFoundError, r"\.zarray"):
+              naive_ckptr.restore(
+                  ckpt_dir,
+                  item=target,
+                  transforms={},
+                  restore_args=restore_args,
+              )
+
+            config = _make_config(
+                load_parameters_path=str(ckpt_dir),
+                checkpoint_storage_use_ocdbt=False,
+                checkpoint_storage_use_zarr3=False,
+            )
+            with patch.object(model_creation_utils.max_logging, "warning") as mock_warning:
+              ckptr, metadata = self._resolve(config)
+            mock_warning.assert_called()
+            self.assertIsNotNone(metadata)
+            restored = ckptr.restore(
+                ckpt_dir,
+                item=target,
+                transforms={},
+                restore_args=restore_args,
+            )
+            self.assertTrue(bool(jnp.array_equal(restored["params"]["w"], expected)))
+            # Global registry must stay intact for Pathways persistence saves.
+            self.assertIs(
+                ocp.type_handlers.get_type_handler(jax.Array),
+                fake_pw_handler,
+            )
+    finally:
+      ocp.type_handlers.register_type_handler(
+          jax.Array,
+          orig_handler,
+          override=True,
+      )
+
+  def test_plain_zarr2_restore_retains_pathways_persistence_handler(self):
+    ckpt_dir = epath.Path(self.create_tempdir().full_path) / "zarr2"
+    expected = self._save_tiny_checkpoint(
+        ckpt_dir,
+        use_ocdbt=False,
+        use_zarr3=False,
+    )
+
+    orig_handler = ocp.type_handlers.get_type_handler(jax.Array)
+    fake_pw_handler = self._make_fake_pathways_persistence_handler()
+    ocp.type_handlers.register_type_handler(
+        jax.Array,
+        fake_pw_handler,
+        override=True,
+    )
+    try:
+      config = _make_config(
+          load_parameters_path=str(ckpt_dir),
+          checkpoint_storage_use_ocdbt=False,
+          checkpoint_storage_use_zarr3=False,
+      )
+      ckptr, metadata = self._resolve(config)
+      self.assertIsNotNone(metadata)
+      # Plain Zarr2 keeps the Pathways handler for worker-side reads.
+      target = self._make_target(expected)
+      restore_args = ocp.checkpoint_utils.construct_restore_args(target)
+      with self.assertRaisesRegex(FileNotFoundError, r"\.zarray"):
+        ckptr.restore(
+            ckpt_dir,
+            item=target,
+            transforms={},
+            restore_args=restore_args,
+        )
+    finally:
+      ocp.type_handlers.register_type_handler(
+          jax.Array,
+          orig_handler,
+          override=True,
+      )
+
+  def test_controller_side_restore_warns_only_on_pathways(self):
+    config = _make_config(load_parameters_path="gs://fake_bucket/fake_ckpt")
+    pathways_device = types.SimpleNamespace(client=types.SimpleNamespace(runtime_type="pathways"))
+    cpu_device = types.SimpleNamespace(client=types.SimpleNamespace(runtime_type="tfrt"))
+    for devices, expect_warning in (([pathways_device], True), ([cpu_device], False)):
+      with (
+          self.subTest(expect_warning=expect_warning),
+          patch.object(jax, "devices", return_value=devices),
+          patch.object(model_creation_utils.max_logging, "warning") as mock_warning,
+      ):
+        # pylint: disable-next=protected-access
+        registry = model_creation_utils._build_pretrained_restore_type_handler_registry(
+            config, use_ocdbt=True, use_zarr3=False
+        )
+        self.assertIsNone(registry)
+        self.assertEqual(mock_warning.called, expect_warning)
+
+  def test_on_disk_ocdbt_and_zarr3_bypass_native_pathways_zarr2_registry(self):
+    ocdbt_dir = epath.Path(self.create_tempdir().full_path) / "ocdbt_zarr2"
+    zarr3_dir = epath.Path(self.create_tempdir().full_path) / "plain_zarr3"
+    expected_ocdbt = self._save_tiny_checkpoint(
+        ocdbt_dir,
+        use_ocdbt=True,
+        use_zarr3=False,
+    )
+    expected_zarr3 = self._save_tiny_checkpoint(
+        zarr3_dir,
+        use_ocdbt=False,
+        use_zarr3=True,
+    )
+
+    pathways_device = types.SimpleNamespace(client=types.SimpleNamespace(runtime_type="pathways"))
+    fake_pw_handler = self._make_fake_pathways_persistence_handler("PathwaysPersistenceArrayHandler")
+
+    def _fake_register(**_):
+      ocp.type_handlers.register_type_handler(
+          jax.Array,
+          fake_pw_handler,
+          override=True,
+      )
+
+    with (
+        patch.object(jax, "devices", return_value=[pathways_device]),
+        patch.object(
+            ocp.pathways,
+            "register_type_handlers",
+            side_effect=_fake_register,
+        ) as mock_register,
+    ):
+      # OCDBT is detected before checkpointer creation (no Zarr2 handler).
+      ocdbt_cfg = _make_config(
+          load_parameters_path=str(ocdbt_dir),
+          checkpoint_storage_use_ocdbt=False,
+          checkpoint_storage_use_zarr3=False,
+      )
+      ckptr, metadata = self._resolve(ocdbt_cfg)
+      self.assertIsNotNone(metadata)
+      mock_register.assert_not_called()
+      target = self._make_target(expected_ocdbt)
+      restore_args = ocp.checkpoint_utils.construct_restore_args(target)
+      restored = ckptr.restore(
+          ocdbt_dir,
+          item=target,
+          transforms={},
+          restore_args=restore_args,
+      )
+      self.assertTrue(bool(jnp.array_equal(restored["params"]["w"], expected_ocdbt)))
+
+      # Plain Zarr3 reveals use_zarr3=True in metadata and drops Zarr2 handler.
+      zarr3_cfg = _make_config(
+          load_parameters_path=str(zarr3_dir),
+          checkpoint_storage_use_ocdbt=False,
+          checkpoint_storage_use_zarr3=False,
+      )
+      ckptr_z3, metadata_z3 = self._resolve(zarr3_cfg)
+      self.assertIsNotNone(metadata_z3)
+      target_z3 = self._make_target(expected_zarr3)
+      restore_args_z3 = ocp.checkpoint_utils.construct_restore_args(target_z3)
+      restored_z3 = ckptr_z3.restore(
+          zarr3_dir,
+          item=target_z3,
+          transforms={},
+          restore_args=restore_args_z3,
+      )
+      self.assertTrue(bool(jnp.array_equal(restored_z3["params"]["w"], expected_zarr3)))
+
+
+class TestPretrainedPartialRestore(absltest.TestCase):
+  """Tests PyTree `_METADATA` partial_restore dispatch and real Orbax round-trips."""
+
+  def _make_nnx_metadata_mock(self):
+    """Returns a minimal mocked NNX Orbax metadata object."""
+    meta = MagicMock()
+    meta.item_metadata.tree.keys.return_value = ["decoder"]
+    meta.item_metadata.tree.get.return_value = {}
+    return meta
+
+  def _make_mock_checkpointer(self, mock_ocp, restore_fn):
+    """Configures a mocked Orbax checkpointer using real `PyTreeRestore` args."""
+    mock_ckptr = MagicMock()
+    mock_ckptr.metadata.return_value = self._make_nnx_metadata_mock()
+    mock_ckptr.restore.side_effect = restore_fn
+    mock_ocp.Checkpointer.return_value = mock_ckptr
+    mock_ocp.PyTreeCheckpointHandler.return_value = MagicMock()
+    mock_ocp.checkpoint_utils.construct_restore_args.return_value = {}
+    mock_ocp.ArrayRestoreArgs = ocp.ArrayRestoreArgs
+    mock_ocp.args.PyTreeRestore = ocp.args.PyTreeRestore
+    return mock_ckptr
+
+  def _save_and_partial_restore(
+      self,
+      *,
+      use_ocdbt: bool,
+      use_zarr3: bool,
+  ) -> tuple[bool, dict[str, dict[str, jax.Array]], jax.Array]:
+    """Saves a checkpoint with an extra key and restores only the target key via `partial_restore=True`."""
+    ckpt_dir = epath.Path(self.create_tempdir().full_path) / f"partial_{int(use_ocdbt)}_{int(use_zarr3)}"
+    kept = jnp.arange(8, dtype=jnp.float32).reshape(2, 4)
+    saved = {
+        "params": {
+            "kept": kept,
+            "extra_unused": jnp.ones((2, 4), dtype=jnp.float32) * 9.0,
+        }
+    }
+    saver = ocp.Checkpointer(ocp.PyTreeCheckpointHandler(use_ocdbt=use_ocdbt, use_zarr3=use_zarr3))
+    saver.save(ckpt_dir, args=ocp.args.PyTreeSave(saved))
+    # pylint: disable-next=protected-access
+    has_meta = model_creation_utils._has_pytree_metadata(ckpt_dir)
+
+    cfg = _make_config(
+        load_parameters_path=str(ckpt_dir),
+        checkpoint_storage_use_ocdbt=use_ocdbt,
+        checkpoint_storage_use_zarr3=use_zarr3,
+    )
+    ckptr, _ = _resolve_pretrained_restore_checkpointer_and_metadata(cfg)
+    mesh = Mesh(np.array(jax.devices()[:1]), axis_names=("x",))
+    sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    target = {
+        "params": {
+            "kept": jax.ShapeDtypeStruct((2, 4), jnp.float32, sharding=sharding),
+        }
+    }
+    restore_args = ocp.checkpoint_utils.construct_restore_args(target)
+    restored = ckptr.restore(
+        ckpt_dir,
+        args=ocp.args.PyTreeRestore(item=target, restore_args=restore_args, partial_restore=True),
+    )
+    return has_meta, restored, kept
+
+  def _save_real_model_checkpoint(
+      self,
+      *,
+      ckpt_format: str,
+      add_extra_keys: bool = False,
+      drop_decoder_norm: bool = False,
+  ) -> tuple[epath.Path, jax.Array, jax.Array]:
+    """Saves a tiny model's weights to a real Orbax OCDBT checkpoint on disk."""
+    base_cfg = _make_config()
+    mesh = _make_mesh(base_cfg)
+    ref_model = model_creation_utils.from_pretrained(base_cfg, mesh)
+    params = nnx.to_pure_dict(nnx.state(ref_model, nnx.Param))
+    # Shift sentinel weights away from random init so restoration is verifiable.
+    expected_scale = params["decoder"]["decoder_norm"]["scale"] + 3.5
+    expected_wo = params["decoder"]["layers"]["mlp"]["wo"]["kernel"] + 1.25
+    params["decoder"]["decoder_norm"]["scale"] = expected_scale
+    params["decoder"]["layers"]["mlp"]["wo"]["kernel"] = expected_wo
+    if drop_decoder_norm:
+      params["decoder"].pop("decoder_norm")
+    if add_extra_keys:
+      params["vision_encoder"] = {"kernel": jnp.ones((4, 4), dtype=jnp.float32) * 7.0}
+      params["audio_encoder"] = {"bias": jnp.ones((4,), dtype=jnp.float32) * 2.0}
+
+    payload = {"params": {"params": params}} if ckpt_format == "linen" else params
+    ckpt_dir = epath.Path(self.create_tempdir().full_path) / f"e2e_{ckpt_format}"
+    saver = ocp.Checkpointer(ocp.PyTreeCheckpointHandler(use_ocdbt=True, use_zarr3=False))
+    saver.save(ckpt_dir, args=ocp.args.PyTreeSave(payload))
+    return ckpt_dir, expected_scale, expected_wo
+
+  def test_from_pretrained_uses_pytree_restore_args_with_metadata(self):
+    """Checkpoints with `_METADATA` restore via `ocp.args.PyTreeRestore(..., partial_restore=True)`."""
+    cfg = _make_config(enable_checkpointing=True, load_parameters_path="gs://fake/pytree_meta_ckpt")
+    mesh = _make_mesh(cfg)
+
+    def _restore_from_args(path, *, args: ocp.args.PyTreeRestore, **kw):
+      return _restore_as_zeros(path, item=args.item, **kw)
+
+    with (
+        patch.object(model_creation_utils.checkpointing, "load_checkpoint_metadata", return_value={}),
+        patch.object(model_creation_utils, "_has_pytree_metadata", return_value=True),
+        patch.object(model_creation_utils, "ocp") as mock_ocp,
+    ):
+      mock_ckptr = self._make_mock_checkpointer(mock_ocp, _restore_from_args)
+      model = model_creation_utils.from_pretrained(cfg, mesh)
+
+    call_kwargs = mock_ckptr.restore.call_args.kwargs
+    restore_arg = call_kwargs.get("args")
+    with self.subTest(name="uses_pytree_restore_args"):
+      self.assertIsInstance(restore_arg, ocp.args.PyTreeRestore)
+    with self.subTest(name="enables_partial_restore"):
+      self.assertTrue(restore_arg.partial_restore)
+    with self.subTest(name="omits_transforms"):
+      self.assertIsNone(restore_arg.transforms)
+    with self.subTest(name="no_legacy_top_level_kwargs"):
+      self.assertNotIn("item", call_kwargs)
+      self.assertNotIn("transforms", call_kwargs)
+    with self.subTest(name="uses_public_pytree_handler"):
+      mock_ocp.PyTreeCheckpointHandler.assert_called_once()
+      mock_ocp.BasePyTreeCheckpointHandler.assert_not_called()
+    with self.subTest(name="returns_transformer"):
+      self.assertIsInstance(model, models.Transformer)
+
+  def test_from_pretrained_uses_legacy_transforms_without_metadata(self):
+    """Legacy checkpoints without `_METADATA` keep the `transforms={}` restore call."""
+    cfg = _make_config(enable_checkpointing=True, load_parameters_path="gs://fake/legacy_ckpt")
+    mesh = _make_mesh(cfg)
+
+    with (
+        patch.object(model_creation_utils.checkpointing, "load_checkpoint_metadata", return_value={}),
+        patch.object(model_creation_utils, "_has_pytree_metadata", return_value=False),
+        patch.object(model_creation_utils, "ocp") as mock_ocp,
+    ):
+      mock_ckptr = self._make_mock_checkpointer(mock_ocp, _restore_as_zeros)
+      model = model_creation_utils.from_pretrained(cfg, mesh)
+
+    call_kwargs = mock_ckptr.restore.call_args.kwargs
+    with self.subTest(name="passes_empty_transforms"):
+      self.assertEqual(call_kwargs.get("transforms"), {})
+    with self.subTest(name="omits_args_wrapper"):
+      self.assertNotIn("args", call_kwargs)
+    with self.subTest(name="passes_item_kwarg"):
+      self.assertIn("item", call_kwargs)
+    with self.subTest(name="returns_transformer"):
+      self.assertIsInstance(model, models.Transformer)
+
+  def test_partial_restore_round_trip_ocdbt(self):
+    """Real Orbax OCDBT save + PyTreeRestore(partial_restore=True) drops extra keys."""
+    has_meta, restored, expected = self._save_and_partial_restore(use_ocdbt=True, use_zarr3=False)
+
+    with self.subTest(name="detects_pytree_metadata"):
+      self.assertTrue(has_meta)
+    with self.subTest(name="drops_extra_key"):
+      self.assertEqual(set(restored["params"].keys()), {"kept"})
+    with self.subTest(name="restores_kept_bit_exact"):
+      self.assertTrue(bool(jnp.array_equal(restored["params"]["kept"], expected)))
+
+  def test_partial_restore_round_trip_zarr3(self):
+    """Real Orbax Zarr3 save + PyTreeRestore(partial_restore=True) drops extra keys."""
+    has_meta, restored, expected = self._save_and_partial_restore(use_ocdbt=False, use_zarr3=True)
+
+    with self.subTest(name="detects_pytree_metadata"):
+      self.assertTrue(has_meta)
+    with self.subTest(name="drops_extra_key"):
+      self.assertEqual(set(restored["params"].keys()), {"kept"})
+    with self.subTest(name="restores_kept_bit_exact"):
+      self.assertTrue(bool(jnp.array_equal(restored["params"]["kept"], expected)))
+
+  def test_from_pretrained_e2e_drops_extra_keys_nnx(self):
+    """End-to-end `from_pretrained` drops extra multimodal keys from a real NNX checkpoint."""
+    ckpt_dir, expected_scale, expected_wo = self._save_real_model_checkpoint(ckpt_format="nnx", add_extra_keys=True)
+    cfg = _make_config(
+        enable_checkpointing=True,
+        load_parameters_path=str(ckpt_dir),
+        checkpoint_storage_use_ocdbt=True,
+        checkpoint_storage_use_zarr3=False,
+    )
+    mesh = _make_mesh(cfg)
+
+    with patch.object(model_creation_utils, "_is_orbax_array_metadata", _orig_is_orbax):
+      model = model_creation_utils.from_pretrained(cfg, mesh)
+
+    with self.subTest(name="returns_transformer"):
+      self.assertIsInstance(model, models.Transformer)
+    with self.subTest(name="restores_decoder_norm_scale"):
+      np.testing.assert_array_equal(np.asarray(model.decoder.decoder_norm.scale[...]), np.asarray(expected_scale))
+    with self.subTest(name="restores_mlp_wo_kernel"):
+      np.testing.assert_array_equal(np.asarray(model.decoder.layers.mlp.wo.kernel[...]), np.asarray(expected_wo))
+
+  def test_from_pretrained_e2e_drops_extra_keys_linen(self):
+    """End-to-end `from_pretrained` drops extra multimodal keys from a real Linen checkpoint."""
+    ckpt_dir, expected_scale, expected_wo = self._save_real_model_checkpoint(ckpt_format="linen", add_extra_keys=True)
+    cfg = _make_config(
+        enable_checkpointing=True,
+        load_parameters_path=str(ckpt_dir),
+        checkpoint_storage_use_ocdbt=True,
+        checkpoint_storage_use_zarr3=False,
+    )
+    mesh = _make_mesh(cfg)
+
+    with patch.object(model_creation_utils, "_is_orbax_array_metadata", _orig_is_orbax):
+      model = model_creation_utils.from_pretrained(cfg, mesh)
+
+    with self.subTest(name="returns_transformer"):
+      self.assertIsInstance(model, models.Transformer)
+    with self.subTest(name="restores_decoder_norm_scale"):
+      np.testing.assert_array_equal(np.asarray(model.decoder.decoder_norm.scale[...]), np.asarray(expected_scale))
+    with self.subTest(name="restores_mlp_wo_kernel"):
+      np.testing.assert_array_equal(np.asarray(model.decoder.layers.mlp.wo.kernel[...]), np.asarray(expected_wo))
+
+  def test_from_pretrained_e2e_missing_required_weight_raises_nnx(self):
+    """End-to-end `from_pretrained` fails loudly when a required weight is missing from an NNX checkpoint."""
+    ckpt_dir, _, _ = self._save_real_model_checkpoint(ckpt_format="nnx", drop_decoder_norm=True)
+    cfg = _make_config(
+        enable_checkpointing=True,
+        load_parameters_path=str(ckpt_dir),
+        checkpoint_storage_use_ocdbt=True,
+        checkpoint_storage_use_zarr3=False,
+    )
+    mesh = _make_mesh(cfg)
+
+    with (
+        patch.object(model_creation_utils, "_is_orbax_array_metadata", _orig_is_orbax),
+        self.assertRaisesRegex(ValueError, r"has no value for.*decoder_norm"),
+    ):
+      model_creation_utils.from_pretrained(cfg, mesh)
+
+  def test_from_pretrained_e2e_missing_required_weight_raises_linen(self):
+    """End-to-end `from_pretrained` fails loudly when a required weight is missing from a Linen checkpoint."""
+    ckpt_dir, _, _ = self._save_real_model_checkpoint(ckpt_format="linen", drop_decoder_norm=True)
+    cfg = _make_config(
+        enable_checkpointing=True,
+        load_parameters_path=str(ckpt_dir),
+        checkpoint_storage_use_ocdbt=True,
+        checkpoint_storage_use_zarr3=False,
+    )
+    mesh = _make_mesh(cfg)
+
+    with (
+        patch.object(model_creation_utils, "_is_orbax_array_metadata", _orig_is_orbax),
+        self.assertRaisesRegex(ValueError, r"has no value for.*decoder_norm"),
+    ):
+      model_creation_utils.from_pretrained(cfg, mesh)
+
+  def test_partial_restore_replicated_kv_heads_loads_stored_shape(self):
+    """Fewer stored KV heads than the mesh axis restore through `PyTreeRestore(partial_restore=True)`.
+
+    Mirrors `from_pretrained` loading a GQA checkpoint into a model whose KV heads are padded to the tensor
+    parallelism (e.g. 4 stored heads, 16 model heads at TP=16): the stored head count does not divide the mesh
+    axis, so `_fix_restore_args_for_shape_mismatch` falls back to a replicated read.
+    """
+    num_devices = min(jax.device_count(), 4)
+    if num_devices < 2:
+      self.skipTest("Requires >=2 devices to construct an indivisible mesh axis.")
+    stored_shape = (8, num_devices // 2, 16)
+    model_shape = (8, num_devices, 16)
+    stored = jnp.arange(np.prod(stored_shape), dtype=jnp.float32).reshape(stored_shape)
+    ckpt_dir = epath.Path(self.create_tempdir().full_path) / "kv_heads"
+    saver = ocp.Checkpointer(ocp.PyTreeCheckpointHandler(use_ocdbt=False, use_zarr3=False))
+    saver.save(ckpt_dir, args=ocp.args.PyTreeSave({"kernel": stored}))
+    # pylint: disable-next=protected-access
+    self.assertTrue(model_creation_utils._has_pytree_metadata(ckpt_dir))
+
+    cfg = _make_config(
+        load_parameters_path=str(ckpt_dir), checkpoint_storage_use_ocdbt=False, checkpoint_storage_use_zarr3=False
+    )
+    ckptr, metadata = _resolve_pretrained_restore_checkpointer_and_metadata(cfg)
+    mesh = Mesh(np.array(jax.devices()[:num_devices]), axis_names=("x",))
+    model_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None, "x", None))
+    target = {"kernel": jax.ShapeDtypeStruct(model_shape, jnp.float32, sharding=model_sharding)}
+    with patch.object(model_creation_utils, "_is_orbax_array_metadata", _orig_is_orbax):
+      restore_args = _fix_restore_args_for_shape_mismatch(
+          ocp.checkpoint_utils.construct_restore_args(target), metadata.item_metadata.tree, mesh
+      )
+    restored = ckptr.restore(
+        ckpt_dir, args=ocp.args.PyTreeRestore(item=target, restore_args=restore_args, partial_restore=True)
+    )["kernel"]
+    model_arr = jax.device_put(jnp.zeros(model_shape, jnp.float32), model_sharding)
+    aligned = _align_checkpoint_to_model_shapes(restored, model_arr, ("embed", "kv_heads", "kv_head_dim"))
+
+    with self.subTest(name="restores_stored_shape_bit_exact"):
+      np.testing.assert_array_equal(np.asarray(restored), np.asarray(stored))
+    with self.subTest(name="expands_kv_heads_by_repeat"):
+      np.testing.assert_array_equal(np.asarray(aligned), np.repeat(np.asarray(stored), 2, axis=1))
 
 
 if __name__ == "__main__":

@@ -17,12 +17,15 @@
 import os
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 import jax.numpy as jnp
 import numpy as np
+import omegaconf
 import pytest
 
 from maxtext.integration.vllm.convert_utils import (
+    _as_dict,
     _interleave_moe_weights,
     compute_padded_moe_mlp_dim,
     DEFAULT_TPU_NUM_LANES,
@@ -216,6 +219,31 @@ class ConvertUtilsTest(unittest.TestCase):
       rollout_tensor_parallelism = 2
 
     self.assertEqual(resolve_rollout_tp(DummyConfig()), 2)
+
+  def test_as_dict(self):
+    raw = {"a": 1, "nested": {"b": True}}
+    with mock.patch("maxtext.integration.vllm.convert_utils.importlib.import_module") as mock_import:
+      self.assertIs(_as_dict(raw), raw)
+      self.assertEqual(_as_dict('{"a": 1, "flag": true}'), {"a": 1, "flag": True})
+      self.assertEqual(_as_dict("{'a': 1, 'flag': True}"), {"a": 1, "flag": True})
+      self.assertEqual(_as_dict(None), {})
+      self.assertEqual(_as_dict(42), {})
+      self.assertEqual(_as_dict(["not", "a", "dict"]), {})
+
+      with self.assertLogs("absl", level="WARNING") as cm:
+        self.assertEqual(_as_dict("[1, 2]"), {})
+      self.assertEqual(len(cm.output), 1)
+      self.assertIn("Could not parse config blob: [1, 2]", cm.output[0])
+
+      with self.assertLogs("absl", level="WARNING") as cm:
+        self.assertEqual(_as_dict("not: valid: {config"), {})
+      self.assertEqual(len(cm.output), 1)
+      self.assertIn("Could not parse config blob: not: valid: {config", cm.output[0])
+
+      mock_import.assert_not_called()
+
+    cfg = omegaconf.OmegaConf.create({"a": 1, "b": "${a}"})
+    self.assertEqual(_as_dict(cfg), {"a": 1, "b": 1})
 
 
 if __name__ == "__main__":

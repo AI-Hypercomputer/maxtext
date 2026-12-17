@@ -41,7 +41,10 @@ Still imported from Tunix at runtime, i.e. the remaining port surface:
     `_bulk_align_and_unstack`; that patch goes away once the port lands.
 """
 
+import ast
 import functools
+import importlib
+import json
 import os
 from typing import Mapping, Any, Callable, Dict, Tuple, Optional
 from absl import logging
@@ -59,6 +62,38 @@ DEFAULT_TPU_NUM_LANES = 128
 # double-count every padded lane. Repeat is not merely suboptimal for `wo`, it
 # is numerically wrong.
 MOE_MLP_WEIGHTS = frozenset({"wi", "wi_0", "wi_1", "wo"})
+
+
+class MoEFusedLayout:
+  """How the rollout expects a pre-fused MoE `wi` kernel to be laid out.
+
+  `PER_SHARD_INTERLEAVE` places each tensor-parallel shard's gate chunk
+  immediately before its up chunk, zero-padding each chunk to the GMM_v2
+  lane requirement. `CONCAT` is a plain `[gate | up]` split on the last axis.
+  """
+
+  PER_SHARD_INTERLEAVE = "per_shard_interleave"
+  CONCAT = "concat"
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+  """Coerces a config blob to a dict; it arrives as JSON, a repr, or a DictConfig."""
+  if isinstance(value, dict):
+    return value
+  if isinstance(value, str):
+    for parse in (json.loads, ast.literal_eval):
+      try:
+        parsed = parse(value)
+      except (ValueError, SyntaxError):
+        continue
+      if isinstance(parsed, dict):
+        return parsed
+    logging.warning("Could not parse config blob: %.120s", value)
+    return {}
+  if type(value).__name__ == "DictConfig":
+    omegaconf = importlib.import_module("omegaconf")
+    return omegaconf.OmegaConf.to_container(value, resolve=True)
+  return {}
 
 
 def pad_to_tpu_lanes(dim: int, lane_size: int = DEFAULT_TPU_NUM_LANES) -> int:

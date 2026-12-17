@@ -481,10 +481,10 @@ class MoePrefuseAndFallbackTest(parameterized.TestCase):
 
     with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_ref.logical_axis_rules):
       with mock.patch.object(jax.lax, "ragged_all_to_all", side_effect=_cpu_ragged_all_to_all):
+        # ToLinen.__call__ saves NNX variables before invoking nnx_method, so a no-op skips the discarded forward.
         variables = model_ref.init(
             {"params": jax.random.PRNGKey(0), "dropout": jax.random.PRNGKey(1)},
-            x,
-            forced_routed_experts=forced,
+            nnx_method=lambda _: None,
         )
         params = variables["params"]
 
@@ -554,14 +554,18 @@ class MoePrefuseAndFallbackTest(parameterized.TestCase):
           )
 
       # Outside the CPU mock, verify force_dropless=True skips combine-stage `_truncate_matrix` (`cumsum`)
-      # and `jnp.zeros` init on the real `ragged_all_to_all` Jaxpr, matching the dropless reference.
+      # and capped post-masking (`select_n`) while using `jax.lax.empty` receive buffers just like
+      # the dropless reference and capped fallback.
       jaxpr_ref = jax.make_jaxpr(lambda p, x_in: model_ref.apply({"params": p}, x_in))(params, x)
       jaxpr_force = jax.make_jaxpr(lambda p, x_in: model_force.apply({"params": p}, x_in))(params, x)
       jaxpr_drop = jax.make_jaxpr(lambda p, x_in: model_drop.apply({"params": p}, x_in))(params, x)
       self.assertEqual(_count_primitive(jaxpr_force.jaxpr, "cumsum"), _count_primitive(jaxpr_ref.jaxpr, "cumsum"))
       self.assertLess(_count_primitive(jaxpr_force.jaxpr, "cumsum"), _count_primitive(jaxpr_drop.jaxpr, "cumsum"))
+      self.assertGreater(_count_primitive(jaxpr_drop.jaxpr, "empty"), 0)
       self.assertEqual(_count_primitive(jaxpr_force.jaxpr, "empty"), _count_primitive(jaxpr_ref.jaxpr, "empty"))
-      self.assertGreater(_count_primitive(jaxpr_force.jaxpr, "empty"), _count_primitive(jaxpr_drop.jaxpr, "empty"))
+      self.assertEqual(_count_primitive(jaxpr_drop.jaxpr, "empty"), _count_primitive(jaxpr_ref.jaxpr, "empty"))
+      self.assertEqual(_count_primitive(jaxpr_force.jaxpr, "select_n"), _count_primitive(jaxpr_ref.jaxpr, "select_n"))
+      self.assertLess(_count_primitive(jaxpr_force.jaxpr, "select_n"), _count_primitive(jaxpr_drop.jaxpr, "select_n"))
 
   @parameterized.named_parameters(
       ("maxtext_muon_trainable_wi", "maxtext_muon", False),

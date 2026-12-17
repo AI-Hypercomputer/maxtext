@@ -28,10 +28,9 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 from maxtext.m3.configs.glm5_3_flash_config import Glm5Config
-from maxtext.m3.configs.glm5_3_flash_config import Glm5Sharding
-from maxtext.m3.configs.glm5_3_flash_config import validate_no_packing
 from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5DsaMlaAttention
+from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5Sharding
 import numpy as np
 import pytest
 
@@ -475,10 +474,7 @@ class Glm5DsaMlaTest(parameterized.TestCase):
     self.assertGreater(float(jnp.max(jnp.abs(out_val))), 1e-4)
     self.assertTrue(jnp.all(out_jit[:, 6:, :] == 0.0))
 
-    # Packing rejection via decoder_segment_ids
-    packed_ids = jnp.array([[1, 2, 1, 1, 1, 1, 0, 0]], dtype=jnp.int32)
-    with self.assertRaisesRegex(ValueError, "FU-D5"):
-      validate_no_packing(packed_ids)
+    # Packing is rejected at the config.
     with self.assertRaisesRegex(ValueError, "packing=True"):
       self._mini_cfg(packing=True)
 

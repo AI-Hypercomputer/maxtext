@@ -54,6 +54,12 @@ from maxtext.common.common_types import (
     MODEL_MODE_TRAIN,
     MODEL_MODE_PREFILL,
     AttentionType,
+    CACHE_BATCH,
+    CACHE_BATCH_PREFILL,
+    CACHE_HEADS,
+    CACHE_HEADS_NONE,
+    CACHE_KV,
+    CACHE_SEQUENCE,
     ShardMode,
 )
 from maxtext.kernels import fused_qkv
@@ -469,6 +475,7 @@ class Attention(nnx.Module):
   def _validate_kv_head_sharding(
       self,
       kernel_axes: Tuple[Optional[str], ...],
+      heads_axis: str = "kv_heads",
   ) -> None:
     """Validates that the key/value head dimension can be sharded evenly.
 
@@ -496,12 +503,14 @@ class Attention(nnx.Module):
     unsharded until `assert_params_sufficiently_sharded` trips.
 
     Args:
-      kernel_axes: Logical axis names of the key/value projection kernel.
+      kernel_axes: Logical axis names of the key/value projection kernel, or of
+        the KV cache, which is built first in prefill and decode modes.
+      heads_axis: The logical name of the KV head axis within `kernel_axes`.
 
     Raises:
       ValueError: If the KV heads cannot be split evenly across the mesh.
     """
-    if "kv_heads" not in kernel_axes:
+    if heads_axis not in kernel_axes:
       # The projection is replicated, so the head count is unconstrained.
       return
 
@@ -509,7 +518,7 @@ class Attention(nnx.Module):
     # An empty result means no logical rule shards the heads; that is not an
     # early exit, because Ulysses below can still shard them over the context
     # axis. An unsharded head dimension just leaves `kv_parallelism` at 1.
-    kv_heads_index = kernel_axes.index("kv_heads")
+    kv_heads_index = kernel_axes.index(heads_axis)
     kv_head_axes = self._logical_to_mesh_axes(kernel_axes)[kv_heads_index]
     if kv_head_axes is None:
       kv_head_axes = ()
@@ -642,11 +651,15 @@ class Attention(nnx.Module):
     """
     self._validate_kv_heads()
 
-    kernel_axes = (
-        (None, None, None)
-        if self.config.ici_context_autoregressive_parallelism > 1
-        else ("embed_attn", "kv_heads", "kv_head_dim")
-    )
+    if self.config.ici_context_autoregressive_parallelism > 1:
+      kernel_axes = (None, None, None)
+    elif self.num_kv_heads == 1:
+      if resolve_context_parallel_strategy(self.config, self.attention_type) in ("ulysses", "halo"):
+        self._validate_kv_head_sharding(("embed_attn", "kv_heads", "kv_head_dim"))
+      # MQA: a single K/V head cannot be split across head shards, so replicate it on every shard.
+      kernel_axes = ("embed_attn", None, "kv_head_dim")
+    else:
+      kernel_axes = ("embed_attn", "kv_heads", "kv_head_dim")
     self._validate_kv_head_sharding(kernel_axes)
 
     block_size = getattr(self.config, "weight_block_size", None)
@@ -708,6 +721,12 @@ class Attention(nnx.Module):
         use_bias=self.use_bias_in_projections,
         rngs=self.rngs,
     )
+
+  def _kv_activation_axis_names(self, axis_names: AxisNames) -> AxisNames:
+    """For MQA, replicates the single K/V head across head shards instead of splitting it."""
+    if self.num_kv_heads != 1:
+      return axis_names
+    return tuple(None if name == KV_HEAD else name for name in axis_names)
 
   def qkv_projection(self, inputs: Array, proj_name: str, out_sharding: NamedSharding | None = None):
     """Fused QKV projection"""
@@ -1163,6 +1182,11 @@ class Attention(nnx.Module):
     # We can use a placeholder value. The correct fix might involve refactoring
     # KVCache.
     placeholder_seq_len = 1
+    # A single K/V head (MQA) cannot be split across shards, so replicate the cache's head axis.
+    cache_heads = CACHE_HEADS_NONE if self.num_kv_heads == 1 else CACHE_HEADS
+    # The cache is built before the K/V projections, so check its head sharding here to fail with a
+    # clear error rather than an XLA divisibility error.
+    self._validate_kv_head_sharding((CACHE_BATCH, CACHE_SEQUENCE, cache_heads, CACHE_KV), heads_axis=CACHE_HEADS)
 
     return kvcache.KVCache(
         max_prefill_length=self.max_prefill_predict_length,
@@ -1176,6 +1200,8 @@ class Attention(nnx.Module):
         value_head_size=self.head_dim,
         dtype=self.dtype,
         kv_quant=self.kv_quant,
+        prefill_cache_logical_axis_names=(CACHE_BATCH_PREFILL, CACHE_SEQUENCE, cache_heads, CACHE_KV),
+        cache_logical_axis_names=(CACHE_BATCH, CACHE_SEQUENCE, cache_heads, CACHE_KV),
         prefill_cache_axis_order=self.prefill_cache_axis_order,
         ar_cache_axis_order=self.ar_cache_axis_order,
         use_chunked_prefill=self.config.use_chunked_prefill,
@@ -1276,6 +1302,11 @@ class Attention(nnx.Module):
       )
       return output, kv_cache
 
+    num_spec_tokens = self.config.vllm_num_spec_tokens
+    rpa_kwargs: dict[str, Any] = {"update_kv_cache": update_kv_cache}
+    if num_spec_tokens > 0:
+      rpa_kwargs["decode_query_size"] = num_spec_tokens + 1
+
     output, kv_cache = rpa_ops(
         self.mesh,
         query,
@@ -1292,7 +1323,7 @@ class Attention(nnx.Module):
         q_scale,
         k_scale,
         v_scale,
-        update_kv_cache=update_kv_cache,
+        **rpa_kwargs,
     )
     return output, kv_cache
 
@@ -1451,14 +1482,7 @@ class Attention(nnx.Module):
       bwd_scale = None
 
     has_q_scalar = bool(self.query_pre_attn_scalar) and self.query_pre_attn_scalar != 1.0
-    is_splash_attn = self.attention_kernel in ("flash", "autoselected")
-    quant_q_fp8 = is_splash_attn and bool(getattr(self.config, "experimental_sa_quant_q_fp8", False))
-    quant_k_fp8 = is_splash_attn and bool(getattr(self.config, "experimental_sa_quant_k_fp8", False))
     q_scalar = float(self.query_pre_attn_scalar) if has_q_scalar else 1.0
-    if getattr(self.config, "sa_q_prescaled_log2e", False) and is_splash_attn:
-      q_scalar = q_scalar * math.log2(math.e)
-    q_out_dtype = jnp.float8_e4m3fn if quant_q_fp8 else None
-    k_out_dtype = jnp.float8_e4m3fn if quant_k_fp8 else None
 
     q_seq_minor = str(getattr(self.config, "sa_q_layout", "")).upper() == "SEQ_MINOR"
     k_seq_minor = str(getattr(self.config, "sa_k_layout", "")).upper() == "SEQ_MINOR"
@@ -1520,8 +1544,6 @@ class Attention(nnx.Module):
         bwd_scale=float(bwd_scale) if bwd_scale is not None else None,
         q_seq_minor=q_seq_minor,
         k_seq_minor=k_seq_minor,
-        q_out_dtype=q_out_dtype,
-        k_out_dtype=k_out_dtype,
         weight_gather_axes=weight_gather_axes,
         extra_w_psum_axes=extra_w_psum_axes,
         defer_norm_grad_psum=defer_norm,
@@ -1732,27 +1754,7 @@ class Attention(nnx.Module):
           key = l2_norm(key)
 
       has_q_scalar = bool(self.query_pre_attn_scalar) and self.query_pre_attn_scalar != 1.0
-      # Optional fp8 (e4m3, static scale 1) Q/K for the Tokamax Splash kernel, train mode only (the
-      # KV cache and decode paths keep bf16). Mirrors the MLA path in attention_mla.py: Q is cast once
-      # after qk-norm, RoPE and the softmax scale (with LOG2E folded in f32 when sa_q_prescaled_log2e so
-      # the kernel skips its own in-kernel rescale and q is rounded to fp8 exactly once).
-      is_splash_attn = self.attention_kernel in ("flash", "autoselected")
-      quant_q_fp8 = (
-          model_mode == MODEL_MODE_TRAIN
-          and is_splash_attn
-          and bool(getattr(self.config, "experimental_sa_quant_q_fp8", False))
-      )
-      quant_k_fp8 = (
-          model_mode == MODEL_MODE_TRAIN
-          and is_splash_attn
-          and bool(getattr(self.config, "experimental_sa_quant_k_fp8", False))
-      )
-      prescale_log2e = (
-          bool(getattr(self.config, "sa_q_prescaled_log2e", False))
-          and is_splash_attn
-          and model_mode != MODEL_MODE_AUTOREGRESSIVE
-      )
-      if not quant_q_fp8 and not prescale_log2e and has_q_scalar:
+      if has_q_scalar:
         query = query * self.query_pre_attn_scalar
 
       if self.temperature_tuning and not use_rope:
@@ -1763,35 +1765,29 @@ class Attention(nnx.Module):
         )
         query = (query * attn_scales[:, :, jnp.newaxis, jnp.newaxis]).astype(self.dtype)
 
-      if quant_q_fp8:
-        q_scale = float(self.query_pre_attn_scalar) if has_q_scalar else 1.0
-        if prescale_log2e:
-          q_scale = q_scale * math.log2(math.e)
-        query = (query.astype(jnp.float32) * q_scale).astype(jnp.float8_e4m3fn)
-      elif prescale_log2e:
-        q_scale = (float(self.query_pre_attn_scalar) if has_q_scalar else 1.0) * math.log2(math.e)
-        query = (query.astype(jnp.float32) * q_scale).astype(self.dtype)
-      if quant_k_fp8:
-        key = key.astype(jnp.float8_e4m3fn)
-
       if model_mode == MODEL_MODE_PREFILL:
         query = self._maybe_shard_with_logical(query, self.prefill_query_axis_names)
-        key = self._maybe_shard_with_logical(key, self.prefill_key_axis_names)
-        value = self._maybe_shard_with_logical(value, self.prefill_value_axis_names)
+        key = self._maybe_shard_with_logical(key, self._kv_activation_axis_names(self.prefill_key_axis_names))
+        value = self._maybe_shard_with_logical(value, self._kv_activation_axis_names(self.prefill_value_axis_names))
       elif model_mode == MODEL_MODE_AUTOREGRESSIVE:
         query = self._maybe_shard_with_logical(query, (DECODE_BATCH, DECODE_LENGTH, HEAD, D_KV))
-        key = self._maybe_shard_with_logical(key, (DECODE_BATCH, DECODE_LENGTH, KV_HEAD, D_KV))
-        value = self._maybe_shard_with_logical(value, (DECODE_BATCH, DECODE_LENGTH, KV_HEAD, D_KV))
+        kv_decode_axis_names = self._kv_activation_axis_names((DECODE_BATCH, DECODE_LENGTH, KV_HEAD, D_KV))
+        key = self._maybe_shard_with_logical(key, kv_decode_axis_names)
+        value = self._maybe_shard_with_logical(value, kv_decode_axis_names)
       else:
         query = self._maybe_shard_with_logical(query, self.query_axis_names)
-        key = self._maybe_shard_with_logical(key, self.key_axis_names)
-        value = self._maybe_shard_with_logical(value, self.value_axis_names)
+        key = self._maybe_shard_with_logical(key, self._kv_activation_axis_names(self.key_axis_names))
+        value = self._maybe_shard_with_logical(value, self._kv_activation_axis_names(self.value_axis_names))
 
     query = checkpoint_name(query, "query_proj")
     key = checkpoint_name(key, "key_proj")
     value = checkpoint_name(value, "value_proj")
 
-    assert not self.config.quantize_kvcache or self.kv_quant
+    if self.config.quantize_kvcache and self.kv_quant is None:
+      raise ValueError(
+          "quantize_kvcache=True requires the Attention layer to be constructed with"
+          " kv_quant=quantizations.configure_kv_quant(config)."
+      )
 
     if self.config.attention in ("vllm_rpa", "vllm_batched_rpa") and model_mode != MODEL_MODE_TRAIN:
       batch, seq_len, num_heads, head_dim = query.shape
@@ -1831,7 +1827,8 @@ class Attention(nnx.Module):
     out = self.out_projection(out, out_sharding=out_sharding, model_mode=model_mode)
     if sequence_load_balanced:
       out = self.attention_op.reorder_for_attention_load_balance(out, to_natural=True)
-    if getattr(self.config, "distill_beta", 0.0) > 0.0:
+    # With unscanned layers, distillation features are the decoder's block-boundary activations instead.
+    if getattr(self.config, "distill_beta", 0.0) > 0.0 and getattr(self.config, "scan_layers", True):
       self.sow(nnx.Intermediate, "out_projection_activations", out)
     if pin_layout:
       out = pin_row_major_with_cotangent(out)

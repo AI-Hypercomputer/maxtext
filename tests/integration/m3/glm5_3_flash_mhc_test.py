@@ -338,7 +338,7 @@ class Glm5MhcTest(parameterized.TestCase):
   def test_mhc_sharding_and_guards(self):
     """Verifies sharding specs under mesh and negative out-of-bounds guards."""
     mesh = m3_sharding.create_mesh(devices=jax.devices()[:1])
-    sh = glm5_config.Glm5Sharding(use_tp=True)
+    sh = modeling_glm5_3_flash.Glm5Sharding(use_tp=True)
     with jax.sharding.set_mesh(mesh):
       hc = modeling_glm5_3_flash.Glm5HyperConnection(self.cfg, rngs=nnx.Rngs(0), sharding=sh)
     self.assertIsNotNone(hc.fn.sharding)

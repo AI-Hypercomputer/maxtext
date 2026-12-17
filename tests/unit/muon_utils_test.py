@@ -29,6 +29,7 @@ from flax import linen as nn
 from flax import nnx
 from optax.contrib._muon import MuonDimensionNumbers as mdn
 
+from maxtext.common.common_types import DecoderBlockType
 from maxtext.configs import pyconfig
 from maxtext.layers import nnx_scan
 from maxtext.utils import maxtext_muon_utils, maxtext_utils, model_creation_utils, muon_utils
@@ -71,6 +72,16 @@ class TestTransformLogic(unittest.TestCase):
 
   def test_logits_dense_is_excluded(self):
     self.assertIsNone(muon_utils.transform_logic(("decoder", "logits_dense", "kernel")))
+
+  def test_attn_res_proj_is_excluded(self):
+    self.assertIsNone(
+        muon_utils.transform_logic(("decoder", "layers_0", "self_attention_res_proj", "kernel"), shape=(256, 1))
+    )
+    self.assertIsNone(muon_utils.transform_logic(("decoder", "layers_0", "mlp_res_proj", "kernel"), shape=(256, 1)))
+    self.assertIsNone(muon_utils.transform_logic(("decoder", "output_attn_res_proj", "kernel"), shape=(256, 1)))
+    self.assertIsNone(
+        muon_utils.transform_logic(("decoder", "scanned_blocks", "layers_0", "mlp_res_proj", "kernel"), shape=(256, 2, 1))
+    )
 
   # --- 2.1 MoE ---
   def test_moe_wi_0_uses_last_two_axes(self):
@@ -270,6 +281,35 @@ class TestTransformLogic(unittest.TestCase):
     self.assertEqual(
         muon_utils.transform_logic(("decoder", "self_attention", "wkv_b")),
         mdn((0,), (-2, -1)),
+    )
+
+  def test_self_attention_per_head_qkv_projections(self):
+    for proj_name in muon_utils.ATTENTION_QKV_NAMES:
+      path = ("decoder", "self_attention", proj_name)
+      self.assertEqual(
+          muon_utils.transform_logic(path, shape=(512, 8, 64), per_head_qkv=False),
+          mdn((0,), (-2, -1)),
+      )
+      self.assertEqual(
+          muon_utils.transform_logic(path, shape=(512, 8, 64), per_head_qkv=True),
+          mdn((0,), (-1,)),
+      )
+    # 2D QKV stays standard and `out` stays flattened across heads.
+    self.assertEqual(
+        muon_utils.transform_logic(
+            ("decoder", "self_attention", "query"),
+            shape=(512, 512),
+            per_head_qkv=True,
+        ),
+        mdn((0,), (-1,)),
+    )
+    self.assertEqual(
+        muon_utils.transform_logic(
+            ("decoder", "self_attention", "out"),
+            shape=(8, 64, 512),
+            per_head_qkv=True,
+        ),
+        mdn((0, -2), (-1,)),
     )
 
   def test_self_attention_mla_wq_a_is_standard(self):
@@ -484,7 +524,7 @@ class _MoeLikeNNXModel(nnx.Module):
     self.MoeBlock_0 = _MoeSubModule()
 
 
-class TestGetMuonWeightDimensionNumbersNNX(unittest.TestCase):
+class TestGetMuonWeightDimensionNumbersNNX(parameterized.TestCase):
   """Covers the NNX branch of get_muon_weight_dimension_numbers (isinstance(model, nnx.Module))."""
 
   def setUp(self):
@@ -520,6 +560,37 @@ class TestGetMuonWeightDimensionNumbersNNX(unittest.TestCase):
     result_false = muon_utils.get_muon_weight_dimension_numbers(self.model, config=cfg_false)
     self.assertIsNone(result_false["MoeBlock_0"]["gate"]["kernel"])
     self.assertEqual(result_false["MoeBlock_0"]["wi_0"], mdn((-2,), (-1,)))
+
+  @parameterized.named_parameters(
+      {"testcase_name": "optax_muon", "sharded": False, "with_config": True},
+      {"testcase_name": "maxtext_muon", "sharded": True, "with_config": True},
+      {"testcase_name": "optax_muon_no_config", "sharded": False, "with_config": False},
+      {"testcase_name": "maxtext_muon_no_config", "sharded": True, "with_config": False},
+  )
+  def test_split_mhc_alphas_reduce_rate_and_embed_axes(self, sharded, with_config):
+    model = nnx.Module()
+    model.mhc_attention = nnx.Module()
+    model.mhc_attention.pre_alpha = nnx.Param(jnp.ones((4, 8, 4)))
+    model.mhc_mlp = nnx.Module()
+    model.mhc_mlp.res_alpha = _scanned_param((4, 2, 8, 16), 1, (None, "layers", "activation_embed", None))
+    # The flat [k*d, n] layout keeps the standard 2D rule.
+    model.mhc_mlp.post_alpha = nnx.Param(jnp.ones((32, 4)))
+    config = mock.Mock(mhc_split_axis_contraction=True, muon_include_routers=True, logical_axis_rules=())
+
+    if sharded:
+      mesh = jax.sharding.Mesh(jax.devices()[:1], ("data",))
+      result = maxtext_muon_utils.get_maxtext_muon_weight_dimension_numbers(
+          model, config if with_config else None, mesh=mesh
+      )
+    else:
+      result = muon_utils.get_muon_weight_dimension_numbers(model, config if with_config else None)
+
+    def axes(dim):
+      return dim.reduction_axis, dim.output_axis
+
+    self.assertEqual(axes(result["mhc_attention"]["pre_alpha"]), ((0, 1), (-1,)))
+    self.assertEqual(axes(result["mhc_mlp"]["res_alpha"]), ((0, 2), (-1,)))
+    self.assertEqual(axes(result["mhc_mlp"]["post_alpha"]), ((0,), (-1,)))
 
   def test_nnx_verbose_path_executes_print_debug(self):
     """verbose=True should also execute _print_structure_debug without raising."""
@@ -748,10 +819,11 @@ class TestScannedNNXModel(unittest.TestCase):
     self.assertEqual(result["layers"]["self_attention"]["out"], mdn((1, -2), (-1,)))
 
 
-def _dimension_numbers_by_path(model_name, param_scan_axis, sharded=False):
+def _dimension_numbers_by_path(model_name, param_scan_axis, sharded=False, per_head_qkv=False, extra_args=()):
   """Returns {path: (shape, scan axes, Muon dimension numbers)} for every parameter of `model_name`.
 
   `sharded` selects MaxText's Muon (`ShardedMuonDimensionNumbers`) over Optax's (`MuonDimensionNumbers`).
+  `extra_args` are further `key=value` config overrides.
   """
   config = pyconfig.initialize(
       [
@@ -759,11 +831,13 @@ def _dimension_numbers_by_path(model_name, param_scan_axis, sharded=False):
           os.path.join(MAXTEXT_PKG_DIR, "configs", "base.yml"),
           f"model_name={model_name}",
           f"param_scan_axis={param_scan_axis}",
+          f"muon_per_head_qkv={per_head_qkv}",
           "attention=dot_product",
           "skip_jax_distributed_system=True",
           # A layer count unlike any feature dim, so that indexing a layer axis cannot pass for a feature axis.
           "override_model_config=True",
           "base_num_decoder_layers=20",
+          *extra_args,
       ]
   )
   mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(config), config.mesh_axes)
@@ -817,6 +891,50 @@ class TestScannedLayoutDimensionNumbers(parameterized.TestCase):
     # The scanned parameters' dimension numbers do move with the layer axis.
     self.assertGreater(remapped, 0)
 
+  @parameterized.product(model_name=("llama3.1-8b", "deepseek3-test"), sharded=(False, True))
+  def test_per_head_qkv_on_real_models(self, model_name, sharded):
+    """muon_per_head_qkv=True drops the head axis from QKV outputs, leaves `out` flattened, and is scan-axis invariant."""
+    default_ax0 = _dimension_numbers_by_path(model_name, param_scan_axis=0, sharded=sharded, per_head_qkv=False)
+    per_head_ax0 = _dimension_numbers_by_path(model_name, param_scan_axis=0, sharded=sharded, per_head_qkv=True)
+    per_head_ax1 = _dimension_numbers_by_path(model_name, param_scan_axis=1, sharded=sharded, per_head_qkv=True)
+
+    changed_qkv = 0
+    checked_out = 0
+    for path, (shape, _, dim_default) in default_ax0.items():
+      _, _, dim_ph0 = per_head_ax0[path]
+      shape1, _, dim_ph1 = per_head_ax1[path]
+      if dim_default is None:
+        self.assertIsNone(dim_ph0)
+        continue
+      self.assertIsNotNone(dim_ph0)
+      self.assertIsNotNone(dim_ph1)
+      # Feature sizes must match across param_scan_axis=0 and 1.
+      self.assertEqual(
+          tuple(shape[ax] for ax in dim_ph0.reduction_axis),
+          tuple(shape1[ax] for ax in dim_ph1.reduction_axis),
+      )
+      self.assertEqual(
+          tuple(shape[ax] for ax in dim_ph0.output_axis),
+          tuple(shape1[ax] for ax in dim_ph1.output_axis),
+      )
+      is_attn = any(block in path for block in muon_utils.ATTENTION_BLOCK_NAMES)
+      is_qkv = is_attn and any(name in path for name in muon_utils.ATTENTION_QKV_NAMES) and len(shape) > 2
+      if is_qkv:
+        # Per-head QKV drops the head axis from output_axis, leaving only the last axis (head_dim).
+        self.assertEqual(len(dim_default.output_axis), 2)
+        self.assertEqual(dim_ph0.output_axis, (-1,))
+        self.assertEqual(dim_ph0.reduction_axis, dim_default.reduction_axis)
+        changed_qkv += 1
+      else:
+        # All non-QKV parameters (including attention `out`) are unchanged.
+        self.assertEqual(dim_ph0.reduction_axis, dim_default.reduction_axis)
+        self.assertEqual(dim_ph0.output_axis, dim_default.output_axis)
+        if is_attn and "out" in path and len(shape) > 2:
+          checked_out += 1
+
+    self.assertGreater(changed_qkv, 0)
+    self.assertGreater(checked_out, 0)
+
 
 class _PrefusedMoeNNXModel(nnx.Module):
   """NNX model containing a pre-fused routed MoE `wi` parameter and non-prefused leaves."""
@@ -833,7 +951,7 @@ class _PrefusedMoeNNXModel(nnx.Module):
 
 
 class TestPrefusedMoeWiHelpers(unittest.TestCase):
-  """Tests for is_prefused_moe_wi_path and get_prefused_moe_wi_mask."""
+  """Tests for is_prefused_moe_wi_path and get_split_output_chunks_tree for pre-fused MoE."""
 
   def test_is_prefused_moe_wi_path(self):
     self.assertTrue(muon_utils.is_prefused_moe_wi_path(("decoder", "MoeBlock_0", "wi"), shape=(8, 4, 16)))
@@ -848,31 +966,201 @@ class TestPrefusedMoeWiHelpers(unittest.TestCase):
     self.assertFalse(muon_utils.is_prefused_moe_wi_path(("decoder", "mlp", "wi")))
     self.assertFalse(muon_utils.is_prefused_moe_wi_path(("decoder", "MoeBlock_0", "wi"), shape=(8,)))
 
-  def test_get_prefused_moe_wi_mask_returns_none_when_disabled_or_absent(self):
+  def test_get_split_output_chunks_tree_returns_none_when_disabled_or_absent(self):
     model = _PrefusedMoeNNXModel()
-    self.assertIsNone(muon_utils.get_prefused_moe_wi_mask(model, config=None))
-    self.assertIsNone(muon_utils.get_prefused_moe_wi_mask(model, config=mock.MagicMock()))
+    self.assertIsNone(muon_utils.get_split_output_chunks_tree(model, config=None))
+    self.assertIsNone(muon_utils.get_split_output_chunks_tree(model, config=mock.MagicMock()))
     cfg_false = mock.MagicMock()
     cfg_false.prefuse_moe_weights = False
-    self.assertIsNone(muon_utils.get_prefused_moe_wi_mask(model, config=cfg_false))
+    cfg_false.muon_per_head_qkv = False
+    self.assertIsNone(muon_utils.get_split_output_chunks_tree(model, config=cfg_false))
 
     cfg_true = mock.MagicMock()
     cfg_true.prefuse_moe_weights = True
+    cfg_true.muon_per_head_qkv = False
     dense_model = _MoeLikeNNXModel(rngs=nnx.Rngs(0))
-    self.assertIsNone(muon_utils.get_prefused_moe_wi_mask(dense_model, config=cfg_true))
+    self.assertIsNone(muon_utils.get_split_output_chunks_tree(dense_model, config=cfg_true))
 
-  def test_get_prefused_moe_wi_mask_marks_only_routed_wi(self):
+  def test_get_split_output_chunks_tree_marks_only_routed_wi(self):
     model = _PrefusedMoeNNXModel()
     cfg_true = mock.MagicMock()
     cfg_true.prefuse_moe_weights = True
-    mask = muon_utils.get_prefused_moe_wi_mask(model, config=cfg_true)
-    self.assertIsNotNone(mask)
-    pure_mask = nnx.to_pure_dict(mask)
-    self.assertTrue(pure_mask["MoeBlock_0"]["wi"])
-    self.assertFalse(pure_mask["MoeBlock_0"]["wo"])
-    self.assertFalse(pure_mask["MoeBlock_0"]["gate"]["kernel"])
-    self.assertFalse(pure_mask["shared_experts"]["wi"])
-    self.assertFalse(pure_mask["scale"])
+    cfg_true.muon_per_head_qkv = False
+    chunks = muon_utils.get_split_output_chunks_tree(model, config=cfg_true)
+    self.assertIsNotNone(chunks)
+    pure_chunks = nnx.to_pure_dict(chunks)
+    self.assertEqual(pure_chunks["MoeBlock_0"]["wi"], 2)
+    self.assertEqual(pure_chunks["MoeBlock_0"]["wo"], 1)
+    self.assertEqual(pure_chunks["MoeBlock_0"]["gate"]["kernel"], 1)
+    self.assertEqual(pure_chunks["shared_experts"]["wi"], 1)
+    self.assertEqual(pure_chunks["scale"], 1)
+
+
+class TestPerHeadMuonQkv(unittest.TestCase):
+  """Tests for Kimi-K3 Per-Head Muon dimension numbers and output chunk splitting."""
+
+  def test_per_head_qkv_transform_logic(self):
+    for name in ("query", "key", "value", "wq_b", "wkv_b"):
+      path = ("decoder", "layers_3", "self_attention", name, "kernel")
+      self.assertEqual(muon_utils.transform_logic(path, shape=(64, 8, 32), per_head_qkv=True), mdn((0,), (-1,)))
+      self.assertEqual(muon_utils.transform_logic(path, shape=(64, 8, 32), per_head_qkv=False), mdn((0,), (-2, -1)))
+    # Output projection and MLA output gate remain full-matrix even with per_head_qkv=True.
+    out_path = ("decoder", "layers_3", "self_attention", "out", "kernel")
+    gate_path = ("decoder", "layers_3", "self_attention", "g_proj", "kernel")
+    self.assertEqual(muon_utils.transform_logic(out_path, shape=(8, 32, 256), per_head_qkv=True), mdn((0, -2), (-1,)))
+    self.assertEqual(muon_utils.transform_logic(gate_path, shape=(256, 8, 32), per_head_qkv=True), mdn((0,), (-2, -1)))
+
+    # Linen get_transform_tree threads per_head_qkv consistently.
+    linen_tree = {
+        "decoder": {
+            "layers_3": {
+                "self_attention": {
+                    "wq_b": {"kernel": jnp.zeros((64, 8, 32))},
+                    "out": {"kernel": jnp.zeros((8, 32, 256))},
+                }
+            }
+        }
+    }
+    res_per_head = muon_utils.get_transform_tree(linen_tree, per_head_qkv=True)
+    self.assertEqual(res_per_head["decoder"]["layers_3"]["self_attention"]["wq_b"]["kernel"], mdn((0,), (-1,)))
+    self.assertEqual(res_per_head["decoder"]["layers_3"]["self_attention"]["out"]["kernel"], mdn((0, -2), (-1,)))
+
+  def test_get_split_output_chunks_per_head_qkv(self):
+    cfg = mock.MagicMock()
+    cfg.decoder_block = DecoderBlockType.KIMI_LINEAR
+    cfg.prefuse_moe_weights = False
+    cfg.muon_per_head_qkv = True
+    cfg.num_query_heads = 8
+    cfg.qk_nope_head_dim = 32
+    cfg.v_head_dim = 32
+
+    # KDA flat Q/K/V split by num_query_heads; G/out/decay projections stay 1.
+    for proj in ("q_proj", "k_proj", "v_proj"):
+      path = ("decoder", "layers_0", "self_attention", proj, "kernel")
+      self.assertEqual(muon_utils.get_split_output_chunks(path, shape=(256, 256), config=cfg), 8)
+    for proj in ("g_proj", "out", "f_a_proj", "f_b_proj", "b_proj"):
+      path = ("decoder", "layers_0", "self_attention", proj, "kernel")
+      self.assertEqual(muon_utils.get_split_output_chunks(path, shape=(256, 256), config=cfg), 1)
+    # Non-KDA models (e.g. DeepSeek-V4 indexer q_proj) and indexer paths must NOT be split by KDA_QKV_NAMES.
+    indexer_path = ("decoder", "layers_2", "self_attention", "csa_compressor", "indexer", "q_proj", "kernel")
+    self.assertEqual(muon_utils.get_split_output_chunks(indexer_path, shape=(16, 128), config=cfg), 1)
+    ds4_cfg = mock.MagicMock()
+    ds4_cfg.decoder_block = DecoderBlockType.DEEPSEEK4
+    ds4_cfg.prefuse_moe_weights = False
+    ds4_cfg.muon_per_head_qkv = True
+    ds4_cfg.num_query_heads = 8
+    self.assertEqual(muon_utils.get_split_output_chunks(indexer_path, shape=(16, 128), config=ds4_cfg), 1)
+    self.assertEqual(
+        muon_utils.get_split_output_chunks(
+            ("decoder", "layers_0", "self_attention", "q_proj", "kernel"), shape=(256, 256), config=ds4_cfg
+        ),
+        1,
+    )
+    # MLA wkv_b splits into K and V (2 chunks); wq_b uses head axis directly (1 chunk).
+    wkv_b_path = ("decoder", "layers_3", "self_attention", "wkv_b", "kernel")
+    wq_b_path = ("decoder", "layers_3", "self_attention", "wq_b", "kernel")
+    self.assertEqual(muon_utils.get_split_output_chunks(wkv_b_path, shape=(32, 8, 64), config=cfg), 2)
+    self.assertEqual(muon_utils.get_split_output_chunks(wq_b_path, shape=(64, 8, 48), config=cfg), 1)
+
+    # Unequal qk_nope_head_dim != v_head_dim raises ValueError on MLA wkv_b.
+    cfg.v_head_dim = 16
+    with self.assertRaisesRegex(ValueError, "qk_nope_head_dim == v_head_dim"):
+      muon_utils.get_split_output_chunks(wkv_b_path, shape=(32, 8, 48), config=cfg)
+
+  def test_kimi_k3_feature_axes_match_across_scan_axes(self):
+    """Kimi-K3 Muon dimension numbers and split chunks stay consistent across param_scan_axis=0 and 1."""
+
+    def _kimi_dims(psa):
+      cfg = pyconfig.initialize(
+          [
+              None,
+              os.path.join(MAXTEXT_PKG_DIR, "configs", "base.yml"),
+              "model_name=kimi-k3",
+              "override_model_config=True",
+              "opt_type=muon",
+              "muon_type=maxtext_muon",
+              "muon_per_head_qkv=True",
+              f"param_scan_axis={psa}",
+              "base_num_decoder_layers=13",
+              "full_attn_layers=[3,7,11,12]",
+              "base_emb_dim=128",
+              "base_mlp_dim=256",
+              "base_moe_mlp_dim=64",
+              "moe_intermediate_size=64",
+              "shared_intermediate_size=128",
+              "routed_expert_hidden_size=64",
+              "moe_expert_input_dim=64",
+              "moe_router_input_dim=128",
+              "base_num_query_heads=4",
+              "base_num_kv_heads=4",
+              "head_dim=32",
+              "qk_nope_head_dim=32",
+              "qk_rope_head_dim=16",
+              "v_head_dim=32",
+              "q_lora_rank=32",
+              "kv_lora_rank=16",
+              "num_experts=4",
+              "num_experts_per_tok=2",
+              "vocab_size=128",
+              "attn_res_block_size=4",
+              "attention=dot_product",
+              "skip_jax_distributed_system=True",
+          ]
+      )
+      mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+      _, model = model_creation_utils.create_nnx_abstract_model(cfg, mesh)
+      _, params, _ = nnx.split(model, nnx.Param, ...)
+      dims = maxtext_muon_utils.get_maxtext_muon_weight_dimension_numbers(model, cfg, mesh=mesh)
+      return {
+          tuple(path): (var.get_value().shape, dim)
+          for (path, var), (_, dim) in zip(nnx.to_flat_state(params), nnx.to_flat_state(dims), strict=True)
+      }
+
+    d0 = _kimi_dims(0)
+    d1 = _kimi_dims(1)
+    self.assertEqual(d0.keys(), d1.keys())
+    for path, (s0, dim0) in d0.items():
+      s1, dim1 = d1[path]
+      if any("res_proj" in str(p) for p in path):
+        self.assertIsNone(dim0)
+        self.assertIsNone(dim1)
+        continue
+      self.assertEqual(dim0 is None, dim1 is None)
+      if dim0 is None:
+        continue
+      self.assertEqual(tuple(s0[a] for a in dim0.reduction_axis), tuple(s1[a] for a in dim1.reduction_axis))
+      self.assertEqual(tuple(s0[a] for a in dim0.output_axis), tuple(s1[a] for a in dim1.output_axis))
+      self.assertEqual(dim0.split_output_chunks, dim1.split_output_chunks)
+      if path[-2:] == ("wkv_b", "kernel"):
+        self.assertEqual(dim0.split_output_chunks, 2)
+      elif path[-2:] in (("q_proj", "kernel"), ("k_proj", "kernel"), ("v_proj", "kernel")):
+        self.assertEqual(dim0.split_output_chunks, 4)
+
+
+class TestOptaxAndMaxTextMuonAgree(parameterized.TestCase):
+  """Optax's and MaxText's Muon contract the same axes of every parameter."""
+
+  @parameterized.product(split_axis_contraction=(False, True), param_scan_axis=(0, 1))
+  def test_deepseek4_mhc_dimension_numbers_match(self, split_axis_contraction, param_scan_axis):
+    extra_args = (f"mhc_split_axis_contraction={split_axis_contraction}",)
+    optax_dims = _dimension_numbers_by_path("deepseek4-tiny", param_scan_axis, sharded=False, extra_args=extra_args)
+    maxtext_dims = _dimension_numbers_by_path("deepseek4-tiny", param_scan_axis, sharded=True, extra_args=extra_args)
+    self.assertEqual(optax_dims.keys(), maxtext_dims.keys())
+
+    alphas = 0
+    for path, (shape, scan_axes, dim) in optax_dims.items():
+      maxtext_dim = maxtext_dims[path][2]
+      with self.subTest(path=path):
+        self.assertEqual(dim is None, maxtext_dim is None)
+        if dim is None:
+          continue
+        self.assertEqual((dim.reduction_axis, dim.output_axis), (maxtext_dim.reduction_axis, maxtext_dim.output_axis))
+        if any(name in path for name in ("pre_alpha", "post_alpha", "res_alpha")):
+          alphas += 1
+          # The alphas always contract the whole k*d input, flat or split.
+          n_features = len(shape) - len(scan_axes)
+          self.assertLen(dim.reduction_axis, n_features - 1)
+    self.assertGreater(alphas, 0)
 
 
 if __name__ == "__main__":

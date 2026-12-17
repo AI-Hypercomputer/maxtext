@@ -17,7 +17,7 @@
 
 import functools
 import os
-from typing import Sequence
+from typing import Any, Sequence
 
 from flax import nnx, traverse_util
 from flax.core.spmd import logical_axis_rules as axis_rules
@@ -28,12 +28,14 @@ from jax.experimental.serialize_executable import deserialize_and_load
 import jax.numpy as jnp
 from jax.sharding import AxisType, Mesh, NamedSharding
 from maxtext.common import checkpointing
+from maxtext.common import train_state_nnx
 from maxtext.common.common_types import (
     ATTENTION_LB_IDS,
     AttentionType,
     DecoderBlockType,
     ReorderStrategy,
     ShardMode,
+    VisionEncoderBlockType,
 )
 from maxtext.configs import pyconfig
 from maxtext.configs import types
@@ -99,7 +101,8 @@ def get_functional_train_with_signature(
   """Get the shardings (both state and data) for `train_step`."""
   functional_train = functools.partial(train_step, model, config, state_mesh_shardings, params_shardings)
   functional_train.__name__ = "train_step"  # pyrefly: ignore[missing-attribute]
-  in_shardings = (state_mesh_shardings, data_sharding)  # State, batch
+  batch_sharding = sharding.get_input_batch_sharding(config, data_sharding)
+  in_shardings = (state_mesh_shardings, batch_sharding)  # State, batch
   out_shardings = (state_mesh_shardings, None)  # State, metrics
   static_argnums = ()  # We partial out the static argnums of model and config
   donate_argnums = 0  # This is the index of the state - we allow the compiler to make use of this memory.
@@ -108,9 +111,24 @@ def get_functional_train_with_signature(
 
 def get_functional_eval_with_signature(eval_step, data_sharding, state_mesh_shardings, model, config):
   """Get the shardings (both state and data) for `eval_step`."""
-  functional_eval = functools.partial(eval_step, model, config)
+  eval_param_shardings = (
+      getattr(state_mesh_shardings, "model", None) or getattr(state_mesh_shardings, "params", None)
+      if bool(getattr(config, "selective_host_offload", False))
+      else None
+  )
+  if eval_param_shardings is not None:
+    from maxtext.m3.infra import offload as m3_offload  # pylint: disable=import-outside-toplevel
+
+    def _wrapped_eval(*args, **kwargs):
+      with m3_offload.active_param_shardings(eval_param_shardings):
+        return eval_step(model, config, *args, **kwargs)
+
+    functional_eval = _wrapped_eval
+  else:
+    functional_eval = functools.partial(eval_step, model, config)
   functional_eval.__name__ = "eval_step"  # pyrefly: ignore[missing-attribute]
-  in_shardings = (state_mesh_shardings, data_sharding)  # State, batch
+  batch_sharding = sharding.get_input_batch_sharding(config, data_sharding)
+  in_shardings = (state_mesh_shardings, batch_sharding)  # State, batch
   out_shardings = None  # metrics
   static_argnums = ()  # We partial out the static argnums of model, config
   donate_argnums = ()  # state will be kept instead of being donated in eval_step
@@ -144,6 +162,7 @@ def get_shaped_batch(config, batch_sharding=None, is_eval=False):
   """Return the shape of the batch - this is what eval_shape would return for the
   output of create_data_iterator, but eval_shape doesn't work, see b/306901078."""
   global_batch_size = config.global_batch_size_to_load_eval if is_eval else config.global_batch_size_to_load
+  base_sharding = batch_sharding.get("inputs") if isinstance(batch_sharding, dict) else batch_sharding
   if config.enable_diloco:
     batch_shape = (
         config.num_diloco_replicas,
@@ -153,17 +172,17 @@ def get_shaped_batch(config, batch_sharding=None, is_eval=False):
   else:
     batch_shape = (global_batch_size, config.max_target_length)
   shaped_batch = {}
-  shaped_batch["inputs"] = jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=batch_sharding)
-  # MRoPE uses (batch, seq, 3); same batch/seq axes as 1D positions so batch_sharding applies as-is.
+  shaped_batch["inputs"] = jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=base_sharding)
+  # MRoPE uses (batch, seq, 3); same batch/seq axes as 1D positions so base_sharding applies as-is.
   position_shape = batch_shape + (3,) if config.use_mrope and config.use_multimodal else batch_shape
-  shaped_batch["inputs_position"] = jax.ShapeDtypeStruct(position_shape, jnp.int32, sharding=batch_sharding)
-  shaped_batch["inputs_segmentation"] = jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=batch_sharding)
-  shaped_batch["targets"] = jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=batch_sharding)
-  shaped_batch["targets_position"] = jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=batch_sharding)
-  shaped_batch["targets_segmentation"] = jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=batch_sharding)
+  shaped_batch["inputs_position"] = jax.ShapeDtypeStruct(position_shape, jnp.int32, sharding=base_sharding)
+  shaped_batch["inputs_segmentation"] = jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=base_sharding)
+  shaped_batch["targets"] = jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=base_sharding)
+  shaped_batch["targets_position"] = jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=base_sharding)
+  shaped_batch["targets_segmentation"] = jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=base_sharding)
   if getattr(config, "training_objective", "causal_lm") == "block_diffusion":
-    shaped_batch["corruption_mask"] = jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=batch_sharding)
-    shaped_batch["targets_loss_mask"] = jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=batch_sharding)
+    shaped_batch["corruption_mask"] = jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=base_sharding)
+    shaped_batch["targets_loss_mask"] = jax.ShapeDtypeStruct(batch_shape, jnp.int32, sharding=base_sharding)
   if config.use_multimodal:
     batch_size = config.micro_batch_size_to_eval_on if is_eval else config.micro_batch_size_to_train_on
     is_video = getattr(config, "video_max_grid_t", None) is not None
@@ -176,19 +195,74 @@ def get_shaped_batch(config, batch_sharding=None, is_eval=False):
       channels = config.num_channels_for_vit
       video_shape = (batch_size, channels, max_t * tps, max_h * patch, max_w * patch)
       video_mask_shape = (batch_size, 1, max_t * tps, max_h * patch, max_w * patch)
-      shaped_batch["images"] = jax.ShapeDtypeStruct(video_shape, jnp.float32, sharding=batch_sharding)
-      shaped_batch["image_masks"] = jax.ShapeDtypeStruct(video_mask_shape, jnp.int32, sharding=batch_sharding)
-      shaped_batch["video_grid_thw"] = jax.ShapeDtypeStruct((batch_size, 3), jnp.int32, sharding=batch_sharding)
+      shaped_batch["images"] = jax.ShapeDtypeStruct(video_shape, jnp.float32, sharding=base_sharding)
+      shaped_batch["image_masks"] = jax.ShapeDtypeStruct(video_mask_shape, jnp.int32, sharding=base_sharding)
+      shaped_batch["video_grid_thw"] = jax.ShapeDtypeStruct((batch_size, 3), jnp.int32, sharding=base_sharding)
     else:
-      image_shape = mm_processor.get_dummy_image_shape_for_init(config.model_name, batch_size=batch_size)
-      shaped_batch["images"] = jax.ShapeDtypeStruct(image_shape, jnp.int32, sharding=batch_sharding)
-      # Image masks are only used by Llama4 (shape (B*N, num_tiles)) for empty tiles.
-      # Other multimodal models (Gemma, Qwen, ...) leave masks unset.
-      if "llama4" in config.model_name:
-        shaped_batch["image_masks"] = jax.ShapeDtypeStruct(image_shape[:2], jnp.int32, sharding=batch_sharding)
+      if sharding.is_ds41_multimodal(config):
+        img_dtype = jnp.float32
+        base_shape = mm_processor.get_dummy_image_shape_for_init(
+            getattr(config, "model_name", ""),
+            batch_size=global_batch_size,
+            config=config,
+        )
+        if getattr(config, "enable_diloco", False):
+          image_shape = (
+              config.num_diloco_replicas,
+              global_batch_size // config.num_diloco_replicas,
+          ) + base_shape[1:]
+        else:
+          image_shape = base_shape
+        img_shd = (
+            batch_sharding["images"]
+            if isinstance(batch_sharding, dict) and "images" in batch_sharding
+            else sharding.get_ds41_image_sharding(
+                base_sharding, enable_diloco=bool(getattr(config, "enable_diloco", False))
+            )
+        )
+      else:
+        img_batch_size = batch_size
+        img_dtype = jnp.int32
+        image_shape = mm_processor.get_dummy_image_shape_for_init(
+            getattr(config, "model_name", ""), batch_size=img_batch_size, config=config
+        )
+        img_shd = base_sharding
+      # Audio-only multimodal models (e.g. Ming) have no vision tower and no "images" feature.
+      if image_shape:
+        shaped_batch["images"] = jax.ShapeDtypeStruct(image_shape, img_dtype, sharding=img_shd)
+      else:
+        max_logging.warning(
+            f"get_dummy_image_shape_for_init returned empty shape for {config.model_name!r}; "
+            "omitting 'images' from shaped_batch (expected for audio-only models)."
+        )
+      if (
+          image_shape
+          and sharding.is_ds41_multimodal(config)
+          and (
+              getattr(config, "dataset_type", "synthetic") in ("grain", "hf")
+              or bool(getattr(config, "ds41_dynamic_vision_grid", False))
+          )
+      ):
+        enable_diloco = bool(getattr(config, "enable_diloco", False))
+        img_mask_shd = (
+            batch_sharding["image_masks"]
+            if isinstance(batch_sharding, dict) and "image_masks" in batch_sharding
+            else sharding.get_ds41_image_mask_sharding(base_sharding, enable_diloco=enable_diloco)
+        )
+        img_grid_shd = (
+            batch_sharding["image_grids"]
+            if isinstance(batch_sharding, dict) and "image_grids" in batch_sharding
+            else sharding.get_ds41_image_grid_sharding(base_sharding, enable_diloco=enable_diloco)
+        )
+        shaped_batch["image_masks"] = jax.ShapeDtypeStruct(image_shape[:-2], jnp.int32, sharding=img_mask_shd)
+        shaped_batch["image_grids"] = jax.ShapeDtypeStruct(image_shape[:-2] + (2,), jnp.int32, sharding=img_grid_shd)
+      elif image_shape and "llama4" in config.model_name:
+        # Image masks are only used by Llama4 (shape (B*N, num_tiles)) for empty tiles.
+        # Other multimodal models (Gemma, Qwen, ...) leave masks unset.
+        shaped_batch["image_masks"] = jax.ShapeDtypeStruct(image_shape[:2], jnp.int32, sharding=base_sharding)
   if config.use_audio:
-    audio_shape = mm_processor.get_dummy_audio_shape_for_init(config)
-    shaped_batch["audios"] = jax.ShapeDtypeStruct(audio_shape, jnp.float32, sharding=batch_sharding)
+    audio_shape = mm_processor.get_dummy_audio_shape_for_init(config, batch_size=global_batch_size)
+    shaped_batch["audios"] = jax.ShapeDtypeStruct(audio_shape, jnp.float32, sharding=base_sharding)
   return shaped_batch
 
 
@@ -212,6 +286,17 @@ def should_prevent_cse_in_remat(config):
     return False
 
   return True
+
+
+def should_prevent_cse_in_scanned_layer_remat(config):
+  """`prevent_cse` for the remat of the scanned decoder layer stack (the lax.scan body over layers).
+
+  `scan_remat_prevent_cse=True` turns it on for this remat only. XLA peels iterations out of the layer while loop
+  (double buffering); without prevent_cse their backward recompute can be CSE'd with the forward values, which then
+  stay live from the forward to the backward instead of being recomputed. Other remat call sites keep
+  `should_prevent_cse_in_remat`.
+  """
+  return config.scan_remat_prevent_cse or should_prevent_cse_in_remat(config)
 
 
 _GDN_REMAT_EXPANSIONS: dict[str, tuple[str, ...]] = {
@@ -260,16 +345,18 @@ def get_save_and_offload_names(config) -> tuple[list[str], list[str]]:
       list, all set to ``remat`` gives ``([], [])``. With
       ``context_parallel_attention_load_balance_hoist_ids``, ``ATTENTION_LB_IDS`` is saved too.
     * ``qkv_proj_offloaded`` / ``minimal_offloaded``: ``([], <hardcoded offload names>)`` -- presets
-      that only offload and save nothing on device.
+      that only offload and save nothing on device (except ``'moe_combine_order'`` when
+      ``moe_ring_pipeline_mode == 'combine_per_chunk'``).
     * any other policy (``full``, ``minimal``, ``save_*``, ``none``, ...): ``([], [])`` -- these do
       not use ``save_and_offload_only_these_names``, so they contribute no names to this split.
       Note ``([], [])`` here means "no names for this split", not that the policy saves nothing
       overall (e.g. ``save_out_proj`` still saves ``out_proj`` via ``save_only_these_names``).
   """
+  combine_save = ["moe_combine_order"] if config.moe_ring_pipeline_mode == "combine_per_chunk" else []
   if config.remat_policy == "qkv_proj_offloaded":
-    return [], ["query_proj", "value_proj", "key_proj", "kv_proj"]
+    return list(combine_save), ["query_proj", "value_proj", "key_proj", "kv_proj"]
   if config.remat_policy == "minimal_offloaded":
-    return [], [
+    return list(combine_save), [
         "query_proj",
         "value_proj",
         "key_proj",
@@ -282,8 +369,10 @@ def get_save_and_offload_names(config) -> tuple[list[str], list[str]]:
         "mlpwo",
     ]
   if config.remat_policy == "custom":
-    save_names = _expand_gdn_remat_names(list(config.tensors_on_device or []))
-    offload_names = _expand_gdn_remat_names(list(config.tensors_to_offload or []))
+    offload_raw = list(config.tensors_to_offload or [])
+    extra_save = [n for n in combine_save if n not in offload_raw]
+    save_names = _expand_gdn_remat_names(list(config.tensors_on_device or []) + extra_save)
+    offload_names = _expand_gdn_remat_names(offload_raw)
     overlap = sorted(set(save_names) & set(offload_names))
     if overlap:
       raise ValueError(
@@ -823,6 +912,7 @@ def get_dense_moe_layers(config):
       DecoderBlockType.MING,
       DecoderBlockType.HY4,
       DecoderBlockType.GLM5,
+      DecoderBlockType.MUSE_SPARK,
   ):
     num_dense_layers = config.first_num_dense_layers
     num_moe_layers = config.num_decoder_layers - config.first_num_dense_layers
@@ -831,7 +921,7 @@ def get_dense_moe_layers(config):
     num_moe_layers = config.num_decoder_layers // config.interleave_moe_layer_step
     num_dense_layers = config.num_decoder_layers - num_moe_layers
     return num_dense_layers, num_moe_layers
-  elif config.decoder_block in (DecoderBlockType.QWEN3_NEXT, DecoderBlockType.DEEPSEEK4):
+  elif config.decoder_block in (DecoderBlockType.QWEN3_NEXT, DecoderBlockType.DEEPSEEK4, DecoderBlockType.DEEPSEEK41):
     return 0, config.num_decoder_layers
   elif config.decoder_block == DecoderBlockType.DEFAULT:
     raise ValueError("Unsupported decoder block for dense/MoE layer calculation")
@@ -953,6 +1043,68 @@ def calculate_gemma3_vision_layers_tflops_per_device(config):
   return total_tflops, learnable_weight_tflops, total_attn_tflops
 
 
+def calculate_gemma4_vision_layers_tflops_per_device(config):
+  """
+  Estimate TFLOPs for the Gemma4 vision encoder (`Gemma4VisionEncoderLayer` + `Gemma4VisionProjector`).
+
+  Every image is resized to `image_size_for_vit` (H, W), patchified into `(H // patch) * (W // patch)` patches, run
+  through `num_hidden_layers_for_vit` full-attention blocks (separate q/k/v + output projection, gated MLP),
+  average-pooled down to `vision_output_length` soft tokens and projected to the text embedding dim. The factorized
+  position embedding lookup, RMSNorms and the pooling carry no learnable matmul and are not counted.
+
+  Assumes `max_num_images_per_example` images per example (1 when it is unset, i.e. <= 0).
+
+  Returns:
+      total_tflops: Total TFLOPs (counts for fwd + bwd + optimizer)
+      learnable_weight_tflops: TFLOPs from learnable weights (patch embedding, qkv, MLP, projections)
+      attention_tflops: TFLOPs from attention multiplications
+  """
+  B = config.per_device_batch_size
+  num_images = config.max_num_images_per_example if config.max_num_images_per_example > 0 else 1
+  B = B * num_images
+  C = config.num_channels_for_vit
+  if isinstance(config.image_size_for_vit, (list, tuple)):
+    H, W = config.image_size_for_vit
+  else:
+    H = W = config.image_size_for_vit
+  patch_size = config.patch_size_for_vit
+  hidden_dim = config.hidden_size_for_vit
+  intermediate_dim = config.intermediate_size_for_vit
+  num_layers = config.num_hidden_layers_for_vit
+  embed_dim = config.emb_dim  # text embedding dim after projection
+
+  # 1. VisionEntry: one linear projection of the flattened patches
+  seq_len = (H // patch_size) * (W // patch_size)  # 42 * 60 = 2520 for 672x960
+  patch_embed_flops = 2 * B * seq_len * (C * patch_size * patch_size) * hidden_dim
+
+  # 2. Gemma4EncoderBlock * num_layers
+  qkv_flops_per_layer = 3 * (2 * B * seq_len * hidden_dim * hidden_dim)
+  attn_flops_per_layer = 4 * B * seq_len * seq_len * hidden_dim  # full (bidirectional) attention
+  projection_flops_per_layer = 2 * B * seq_len * hidden_dim * hidden_dim
+  # Gated MLP (`MlpBlock` with two activations): two input projections (wi_0, wi_1) and one output projection (wo)
+  mlp_flops_per_layer = 3 * (2 * B * seq_len * hidden_dim * intermediate_dim)
+  total_attn_flops = attn_flops_per_layer * num_layers
+  encoder_flops = (qkv_flops_per_layer + projection_flops_per_layer + mlp_flops_per_layer) * num_layers
+
+  # 3. Gemma4VisionProjector: one linear projection of the pooled soft tokens
+  seq_len_after_pooling = config.vision_output_length if config.vision_output_length > 0 else seq_len
+  projector_flops = 2 * B * seq_len_after_pooling * hidden_dim * embed_dim
+
+  learnable_weight_flops = patch_embed_flops + encoder_flops + projector_flops
+
+  if config.freeze_vision_encoder_params:
+    learnable_weight_flops += 2 * projector_flops  # only projector is learnable, add bwd + optimizer
+  else:
+    learnable_weight_flops *= 3  # multiply by 3 for fwd + bwd + optimizer
+    total_attn_flops *= 3  # multiply by 3 for fwd + bwd pass
+
+  learnable_weight_tflops = learnable_weight_flops / 1e12
+  total_attn_tflops = total_attn_flops / 1e12
+  total_tflops = learnable_weight_tflops + total_attn_tflops
+
+  return total_tflops, learnable_weight_tflops, total_attn_tflops
+
+
 def calculate_llama4_vision_layers_tflops_per_device(config):
   """
   Estimate TFLOPs for Llama4 vision encoder (ViT-style).
@@ -1048,6 +1200,74 @@ def calculate_engram_tflops(config):
   return learnable_tflops, attention_tflops
 
 
+def calculate_deepseek41_vision_tflops(
+    config: types.MaxTextConfig,
+) -> tuple[float, float, float]:
+  """Calculates DeepSeek-V4.1 ViT and 3x3 spatial Aligner training TFLOPs per device.
+
+  Counts dense matmul FLOPs (2 FLOPs per MAC) and full P x P bidirectional
+  self-attention FLOPs across `max(1, config.max_num_images_per_example)` images
+  per sequence. When `config.freeze_vision_encoder_params` is True, the ViT runs
+  behind `jax.lax.stop_gradient` (1x forward-only) while the Aligner runs forward
+  and backward (3x); when False, both ViT and Aligner use the 3x training
+  multiplier.
+
+  Args:
+    config: Initialized MaxText configuration.
+
+  Returns:
+    Tuple of `(total_tflops, learnable_weight_tflops, attention_tflops)` per
+    device per step (before `gradient_accumulation_steps` scaling).
+
+  Raises:
+    ValueError: If `ds41_vision_grid` or `ds41_vision_downsample_ratio` is
+      non-positive or malformed.
+  """
+  grid = config.ds41_vision_grid
+  if len(grid) != 2 or grid[0] <= 0 or grid[1] <= 0:
+    raise ValueError(f"ds41_vision_grid must be [n_vit_h, n_vit_w] of positive ints, got {grid!r}.")
+  downsample_ratio = int(config.ds41_vision_downsample_ratio)
+  if downsample_ratio <= 0:
+    raise ValueError(f"ds41_vision_downsample_ratio must be positive, got {downsample_ratio!r}.")
+
+  n_vit_h, n_vit_w = int(grid[0]), int(grid[1])
+  num_patches = n_vit_h * n_vit_w
+  patch_in_dim = int(config.num_channels_for_vit) * (int(config.patch_size_for_vit) ** 2)
+  vit_dim = int(config.hidden_size_for_vit)
+  vit_inter_dim = int(config.intermediate_size_for_vit)
+  vit_layers = int(config.num_hidden_layers_for_vit)
+
+  # 1. ViT per-image forward FLOPs: PatchEmbed + L_vit * (wqkv + full P x P attn + wo + SwiGLU w1/w2).
+  patch_embed_flops = 2 * num_patches * patch_in_dim * vit_dim
+  qkv_flops_per_layer = 2 * num_patches * vit_dim * (3 * vit_dim)
+  attn_flops_per_layer = 4 * (num_patches**2) * vit_dim
+  proj_flops_per_layer = 2 * num_patches * vit_dim * vit_dim
+  mlp_flops_per_layer = 2 * num_patches * vit_dim * (2 * vit_inter_dim) + 2 * num_patches * vit_inter_dim * vit_dim
+  vit_weight_flops = patch_embed_flops + vit_layers * (qkv_flops_per_layer + proj_flops_per_layer + mlp_flops_per_layer)
+  vit_attn_flops = vit_layers * attn_flops_per_layer
+
+  # 2. Aligner per-image forward FLOPs on padded unfolded grid tokens K = ceil(H/r) * ceil(W/r).
+  n_llm_h = (n_vit_h + (-n_vit_h) % downsample_ratio) // downsample_ratio
+  n_llm_w = (n_vit_w + (-n_vit_w) % downsample_ratio) // downsample_ratio
+  num_aligned_tokens = n_llm_h * n_llm_w
+  aligner_in_dim = (downsample_ratio**2) * vit_dim
+  emb_dim = int(config.emb_dim)
+  aligner_flops = 2 * num_aligned_tokens * aligner_in_dim * emb_dim + 2 * num_aligned_tokens * emb_dim * emb_dim
+
+  # 3. Training multipliers: frozen ViT runs forward only (1x); trainable layers run 1x fwd + 2x bwd (3x).
+  vit_multiplier = 1 if config.freeze_vision_encoder_params else 3
+  aligner_multiplier = 3
+  per_image_weight_flops = vit_multiplier * vit_weight_flops + aligner_multiplier * aligner_flops
+  per_image_attn_flops = vit_multiplier * vit_attn_flops
+
+  num_images = max(1, int(config.max_num_images_per_example))
+  images_per_device = config.per_device_batch_size * num_images
+  learnable_weight_tflops = (images_per_device * per_image_weight_flops) / 1e12
+  attention_tflops = (images_per_device * per_image_attn_flops) / 1e12
+  total_tflops = learnable_weight_tflops + attention_tflops
+  return total_tflops, learnable_weight_tflops, attention_tflops
+
+
 def calculate_vision_encoder_tflops(config):
   """Calculate vision encoder TFLOPs per prefill step per device."""
   if config.model_name.startswith("gemma3"):
@@ -1058,6 +1278,12 @@ def calculate_vision_encoder_tflops(config):
     mm_total_tflops, mm_learnable_weight_tflops, mm_attention_tflops = calculate_llama4_vision_layers_tflops_per_device(
         config
     )
+  elif config.model_name.startswith("gemma4"):
+    mm_total_tflops, mm_learnable_weight_tflops, mm_attention_tflops = calculate_gemma4_vision_layers_tflops_per_device(
+        config
+    )
+  elif config.vision_encoder_block == VisionEncoderBlockType.DEEPSEEK41:
+    mm_total_tflops, mm_learnable_weight_tflops, mm_attention_tflops = calculate_deepseek41_vision_tflops(config)
   else:
     max_logging.log(
         f"Vision encoder TFLOPs calculation not implemented for model {config.model_name}, counting as 0 for now."
@@ -1359,6 +1585,83 @@ def calculate_hy4_tflops_training_per_device(config, total_ffn_flops_all_layers,
   )
 
 
+def calculate_muse_spark_tflops_training_per_device(config, qkv_flops, projection_flops, embedding_flops):
+  """Calculates the training TFLOPs per device for Muse Spark (`DecoderBlockType.MUSE_SPARK`).
+
+  Muse Spark combines:
+  1. Gated GQA attention on every layer: `q_proj`, `k_proj`, `v_proj`, `gate_proj`
+     (`emb_dim -> num_query_heads * head_dim`, same size as `out_proj`), and `out_proj`.
+  2. Hybrid 3:1 sliding-window (`W = sliding_window_size = 2048`) and global causal
+     attention core: layer `i` is global when `(num_decoder_layers - 1 - i) % cycle == 0`
+     (with `cycle = inhomogeneous_layer_cycle_interval`, default 4) and sliding-window
+     otherwise.
+  3. Width-bottlenecked Sparse MoE (`MuseSparkMoE`) on MoE layers (`i >= first_num_dense_layers`):
+     - Router `gate` operating on full `emb_dim`: `2 * B * S * emb_dim * num_experts`
+     - Shared bottleneck down/up projections `pre_expert_proj` (`emb_dim -> moe_expert_input_dim`)
+       and `post_expert_proj` (`moe_expert_input_dim -> emb_dim`): `4 * B * S * emb_dim * moe_expert_input_dim`
+     - `num_experts_per_tok` routed SwiGLU experts operating at `in_dim = moe_expert_input_dim`:
+       `num_experts_per_tok * calculate_ffn_mamtul_tflops_per_device(config, config.moe_mlp_dim, in_dim=expert_in_dim)`
+
+  Args:
+    config: MaxTextConfig instance.
+    qkv_flops: Per-layer QKV projection FLOPs (1x forward).
+    projection_flops: Per-layer attention output projection FLOPs (1x forward).
+    embedding_flops: Unembedding (LM head) projection FLOPs (1x forward).
+
+  Returns:
+    A tuple of `(attention_tflops, learnable_weight_tflops)`.
+  """
+  batch_size = config.per_device_batch_size
+  seq_len = int(config.max_target_length)
+  emb_dim = int(config.emb_dim)
+  num_layers = int(config.num_decoder_layers)
+  raw_cycle = int(getattr(config, "inhomogeneous_layer_cycle_interval", 4))
+  cycle = raw_cycle if raw_cycle > 0 else 4
+
+  # 1. Attention projections: QKV + out_proj + gate_proj (same shape as out_proj)
+  gate_proj_flops = projection_flops
+  attn_proj_flops_per_layer = qkv_flops + projection_flops + gate_proj_flops
+
+  # 2. FFN / MoB-E FLOPs
+  if config.num_experts > 1:
+    num_dense_layers, num_moe_layers = get_dense_moe_layers(config)
+    dense_ffn_flops = calculate_ffn_mamtul_tflops_per_device(config, config.mlp_dim) * num_dense_layers
+    raw_expert_in_dim = int(getattr(config, "moe_expert_input_dim", 0))
+    expert_in_dim = raw_expert_in_dim if raw_expert_in_dim > 0 else emb_dim
+    gate_flops = 2 * batch_size * seq_len * emb_dim * config.num_experts
+    bottleneck_proj_flops = 2 * (2 * batch_size * seq_len * emb_dim * expert_in_dim)
+    routed_experts_flops = (
+        calculate_ffn_mamtul_tflops_per_device(config, config.moe_mlp_dim, in_dim=expert_in_dim)
+        * config.num_experts_per_tok
+    )
+    moe_ffn_flops = (gate_flops + bottleneck_proj_flops + routed_experts_flops) * num_moe_layers
+    total_ffn_flops_all_layers = dense_ffn_flops + moe_ffn_flops
+  else:
+    total_ffn_flops_all_layers = calculate_ffn_mamtul_tflops_per_device(config, config.mlp_dim) * num_layers
+
+  # 3. Hybrid SWA(W=2048) / Global causal attention core FLOPs
+  num_global_layers = sum(1 for i in range(num_layers) if (num_layers - 1 - i) % cycle == 0)
+  num_sliding_layers = num_layers - num_global_layers
+  raw_window_size = int(getattr(config, "sliding_window_size", 0))
+  window_size = raw_window_size if raw_window_size > 0 else seq_len
+  w = min(window_size, seq_len)
+  swa_pairs = (w * (w + 1)) // 2 + (seq_len - w) * w
+  global_pairs = (seq_len * (seq_len + 1)) // 2
+  total_attention_flops = (
+      4
+      * batch_size
+      * config.num_query_heads
+      * config.head_dim
+      * (num_sliding_layers * swa_pairs + num_global_layers * global_pairs)
+  )
+
+  total_weight_flops = total_ffn_flops_all_layers + attn_proj_flops_per_layer * num_layers + embedding_flops
+  return (
+      total_attention_flops * 3 / 10**12,
+      total_weight_flops * 3 / 10**12,
+  )
+
+
 def calculate_tflops_training_per_device(config, log=True):
   """Calculate training TFLOP"""
   if config.use_m3_model:
@@ -1380,6 +1683,7 @@ def calculate_tflops_training_per_device(config, log=True):
         DecoderBlockType.GEMMA4,
         DecoderBlockType.DEEPSEEK4,
         DecoderBlockType.HY4,
+        DecoderBlockType.DEEPSEEK41,
     ):
       total_ffn_flops = calculate_routed_and_shared_ffn_tflops_per_device(config)
       is_ffn_flops_already_total = True
@@ -1524,6 +1828,24 @@ def calculate_tflops_training_per_device(config, log=True):
     # Attention TFLOPs:
     total_attn = (attention_flops_per_layer * num_full_attn_layers) + (gdn_attn_flops_per_layer * num_linear_attn_layers)
     attention_tflops = total_attn * 3 / 10**12
+  elif config.decoder_block == DecoderBlockType.MUSE_SPARK:
+    attention_tflops, learnable_weight_tflops = calculate_muse_spark_tflops_training_per_device(
+        config, qkv_flops, projection_flops, embedding_flops
+    )
+  elif config.decoder_block == DecoderBlockType.MUIR:
+    r_tot = 2 * config.muir_rank_fb + 3 * config.muir_rank_gwq
+    b_tok = config.per_device_batch_size * config.max_target_length
+    proj_dim = config.num_query_heads * config.head_dim
+    # QKV + gate_down + 5 low-rank gate_up projections + out_proj + causal depthwise conv
+    muir_weight_flops_per_layer = (
+        2 * b_tok * config.emb_dim * (3 * proj_dim + r_tot + proj_dim)
+        + 2 * b_tok * r_tot * proj_dim
+        + 2 * b_tok * config.muir_conv_kernel_size * 3 * proj_dim
+    )
+    muir_attn_flops_per_layer = 8 * b_tok * config.num_query_heads * (config.head_dim**2)
+    total_weights = total_ffn_flops_all_layers + embedding_flops + muir_weight_flops_per_layer * config.num_decoder_layers
+    learnable_weight_tflops = total_weights * 3 / 10**12
+    attention_tflops = (muir_attn_flops_per_layer * config.num_decoder_layers) * 3 / 10**12
   else:
     # multiply by 3 for both feed forward and back propagation flops
     learnable_weight_tflops = (
@@ -1556,6 +1878,16 @@ def calculate_tflops_training_per_device(config, log=True):
         )
         routed_flops = calculate_ffn_mamtul_tflops_per_device(config, config.moe_mlp_dim) * config.num_experts_per_tok
         last_layer_ffn_flops = gate_flops + shared_flops + routed_flops
+      elif config.decoder_block == DecoderBlockType.MUSE_SPARK:
+        expert_in_dim = int(config.moe_expert_input_dim) if config.moe_expert_input_dim > 0 else config.emb_dim
+        bottleneck_proj_flops = (
+            4 * config.per_device_batch_size * config.max_target_length * config.emb_dim * expert_in_dim
+        )
+        routed_flops = (
+            calculate_ffn_mamtul_tflops_per_device(config, config.moe_mlp_dim, in_dim=expert_in_dim)
+            * config.num_experts_per_tok
+        )
+        last_layer_ffn_flops = gate_flops + bottleneck_proj_flops + routed_flops
       else:
         routed_flops = calculate_ffn_mamtul_tflops_per_device(config, config.moe_mlp_dim) * config.num_experts_per_tok
         last_layer_ffn_flops = gate_flops + routed_flops
@@ -1566,7 +1898,12 @@ def calculate_tflops_training_per_device(config, log=True):
     # Calculate total weight FLOPs per MTP module.
     # Crucially, MTP shares the base model's vocabulary embeddings and final output
     # projections, so we strictly add only the FFN, QKV, and standard projection FLOPs.
-    mtp_weight_flops = (last_layer_ffn_flops + qkv_flops + projection_flops) * mtp_num_layers
+    mtp_attn_proj_flops = (
+        qkv_flops + 2 * projection_flops
+        if config.decoder_block == DecoderBlockType.MUSE_SPARK
+        else qkv_flops + projection_flops
+    )
+    mtp_weight_flops = (last_layer_ffn_flops + mtp_attn_proj_flops) * mtp_num_layers
 
     # Attention FLOPs scale linearly with the number of MTP modules.
     mtp_attn_flops = attention_flops_per_layer * mtp_num_layers
@@ -1736,6 +2073,11 @@ def get_intermediate_value(model, nested_key, default=None, clear=False):
   """
   intermediate_value = default
   match nested_key:
+    case "block_boundary_activations":
+      if hasattr(model.decoder, "block_boundary_activations"):
+        intermediate_value = getattr(model.decoder, "block_boundary_activations").get_value()[-1]
+        if clear:
+          delattr(model.decoder, "block_boundary_activations")
     case "out_projection_activations":
       layers = model.decoder.get_layers()
       last_layer = layers[-1]
@@ -1801,7 +2143,7 @@ def init_initial_state(model, tx, config, is_training, key):
   """
   input_shape = (config.micro_batch_size_to_train_on, config.max_target_length)
   image_shape = mm_processor.get_dummy_image_shape_for_init(
-      config.model_name, batch_size=config.micro_batch_size_to_train_on
+      config.model_name, batch_size=config.micro_batch_size_to_train_on, config=config
   )
   audio_shape = mm_processor.get_dummy_audio_shape_for_init(config)
   # Split the master key into independent keys for each RNG collection
@@ -1830,7 +2172,7 @@ def get_abstract_param(model, config):
   # Cleanly fetch the shapes from the processor using the correct micro_batch_size
   if config.use_multimodal:
     image_shape = mm_processor.get_dummy_image_shape_for_init(
-        config.model_name, batch_size=config.micro_batch_size_to_train_on
+        config.model_name, batch_size=config.micro_batch_size_to_train_on, config=config
     )
   else:
     image_shape = None
@@ -1974,7 +2316,12 @@ def setup_initial_state(
     # Always build the concrete init state, then overlay whatever we loaded. Anything the
     # checkpoint didn't carry (or a params-only load didn't touch) keeps its real init
     # value, so restore doesn't depend on knowing exactly what was saved.
-    if is_training and config.optimizer_memory_host_offload and not config.parameter_memory_host_offload:
+    if (
+        is_training
+        and config.optimizer_memory_host_offload
+        and not config.parameter_memory_host_offload
+        and not bool(getattr(config, "selective_host_offload", False))  # jmp-waiver: SILENT_CONFIG_FALLBACK
+    ):
       # Initialize on device first, then move host-offloaded optimizer leaves to pinned_host in a
       # separate jit; a single jit with mixed memory kinds lets XLA CSE differently sharded zero
       # broadcasts in pinned_host.
@@ -2100,33 +2447,20 @@ def get_abstract_state(config, mesh, init_state_fn, is_training=True):
   return get_abstract_state_nnx(config, mesh, init_state_fn, is_training)
 
 
-def get_abstract_state_nnx(config, mesh, nnx_init_trainstate_fn, is_training=True):
-  """Calculates the abstract sharded state and memory placement for an NNX TrainState.
-
-  This function performs an abstract trace of the NNX model and optimizer using
-  `nnx.get_abstract_model`. It resolves logical sharding annotations into physical
-  JAX shardings and applies memory placement optimizations such as optimizer
-  sharding and host memory offloading (pinning to CPU RAM).
+def get_abstract_state_nnx_with_graphdef(config, mesh, nnx_init_trainstate_fn, is_training=True):
+  """Calculates the abstract sharded state, annotations, shardings, and NNX graphdef in one trace.
 
   Args:
-    config: Configuration object containing sharding and offloading hyperparameters
-      (e.g., shard_optimizer_over_data, optimizer_memory_host_offload).
+    config: Configuration object containing sharding and offloading hyperparameters.
     mesh: JAX physical mesh used to resolve logical axis names to physical devices.
     nnx_init_trainstate_fn: A zero-argument factory function that produces a
       TrainStateNNX instance during the abstract trace.
-    is_training: Boolean indicating if the state is for training. If True,
-      optimizer state is processed and memory offloading strategies are applied.
+    is_training: Boolean indicating if the state is for training.
 
   Returns:
-    A tuple containing (abstract_sharded_state, None, state_mesh_shardings):
-      abstract_sharded_state: An nnx.State containing ShapeDtypeStructs with
-        fully resolved physical sharding and memory_kind metadata.
-      state_mesh_annotations: An nnx.State tree consisting of the raw PartitionSpec
-        objects corresponding to each parameter/variable.
-      state_mesh_shardings: An nnx.State tree consisting of the raw JAX
-        Sharding objects corresponding to each parameter/variable.
+    A 4-tuple `(abstract_sharded_state, state_mesh_annotations, state_mesh_shardings, graphdef)`.
   """
-  assert nnx_init_trainstate_fn is not None, "get_abstract_state_nnx: init function must be given."
+  assert nnx_init_trainstate_fn is not None, "get_abstract_state_nnx_with_graphdef: init function must be given."
 
   with axis_rules(config.logical_axis_rules):
     # Use nnx.eval_shape + nnx.split instead of nnx.get_abstract_model, so we can apply
@@ -2140,7 +2474,7 @@ def get_abstract_state_nnx(config, mesh, nnx_init_trainstate_fn, is_training=Tru
     # which has no .shape and would raise AttributeError. We handle sharding
     # ourselves via nnx_construct_named_sharding, so auto-assignment is not needed here.
     abs_model = nnx.eval_shape(nnx_init_trainstate_fn)
-    _, abs_var_state = nnx.split(abs_model)
+    graphdef, abs_var_state = nnx.split(abs_model)
     named_sharding_state = sharding.nnx_construct_named_sharding(abs_var_state, mesh)
     if getattr(config, "use_m3_model", False) and mesh is not None and getattr(mesh, "size", 1) > 1:
       named_sharding_state = sharding.apply_m3_default_named_sharding(abs_var_state, named_sharding_state, mesh)
@@ -2194,15 +2528,55 @@ def get_abstract_state_nnx(config, mesh, nnx_init_trainstate_fn, is_training=Tru
 
   state_mesh_shardings = maxtext_utils_nnx.nnx_extract_named_sharding(abstract_state)
 
+  selective_offload = is_training and bool(
+      getattr(config, "selective_host_offload", False)  # jmp-waiver: SILENT_CONFIG_FALLBACK
+  )
+  if (
+      selective_offload
+      and float(getattr(config, "optimizer_device_resident_gib", 0.0)) > 0.0  # jmp-waiver: SILENT_CONFIG_FALLBACK
+  ):
+    raise ValueError("optimizer_device_resident_gib > 0 is not supported with selective_host_offload=True.")
+  selected_paths = frozenset()
+  all_param_paths = frozenset()
+  if selective_offload:
+    from maxtext.m3.infra import offload as m3_offload  # pylint: disable=import-outside-toplevel
+
+    state_mesh_shardings = m3_offload.apply_selective_memory_kind_to_shardings(abs_var_state, state_mesh_shardings)
+    model_substate = getattr(abs_var_state, "model", None) or getattr(abs_var_state, "params", None)
+    if model_substate is not None:
+      selected_paths = m3_offload.selected_host_param_paths(model_substate)
+      all_param_paths = m3_offload.collect_param_paths(model_substate) if selected_paths else frozenset()
+
   if is_training and config.shard_optimizer_over_data:
-    # Add data to sharding for optimizer state
+    # Add data to sharding for optimizer state while keeping selectively host-offloaded
+    # leaves aligned with their unsharded-over-data parameters (and preserving memory_kind).
+    def _maybe_add_data_to_opt_sharding(path, opt_aval, opt_sharding):
+      if selected_paths and m3_offload.is_selective_host_opt_path(path, selected_paths, all_param_paths):
+        return opt_sharding
+      orig_kind = getattr(opt_sharding, "memory_kind", None)
+      updated = sharding.add_data_to_sharding(mesh, path, opt_aval, opt_sharding)
+      if orig_kind is not None and getattr(updated, "memory_kind", None) != orig_kind:
+        updated = updated.with_memory_kind(orig_kind)
+      return updated
+
     optimizer_sharding = jax.tree_util.tree_map_with_path(
-        functools.partial(sharding.add_data_to_sharding, mesh),
+        _maybe_add_data_to_opt_sharding,
         abstract_state.optimizer,
         state_mesh_shardings.optimizer,
     )
     state_mesh_shardings.optimizer = optimizer_sharding
-  if is_training and config.optimizer_memory_host_offload:
+  if (
+      is_training
+      and config.optimizer_memory_host_offload
+      and not selective_offload
+      and config.optimizer_device_resident_gib > 0.0
+  ):
+    state_mesh_shardings = train_state_nnx.partition_optimizer_memory_shardings(
+        abstract_state,
+        state_mesh_shardings,
+        device_resident_gib=float(config.optimizer_device_resident_gib),
+    )
+  elif is_training and config.optimizer_memory_host_offload and not selective_offload:
     optimizer_sharding = jax.tree_util.tree_map_with_path(
         maxtext_utils_nnx.move_memory_to_host,
         state_mesh_shardings.optimizer,
@@ -2210,7 +2584,8 @@ def get_abstract_state_nnx(config, mesh, nnx_init_trainstate_fn, is_training=Tru
     )
     state_mesh_shardings.optimizer = optimizer_sharding
   if is_training and config.parameter_memory_host_offload:
-    assert config.param_scan_axis == 0, "You must set the scan axis 0 to enable parameter offloading."
+    if config.scan_layers and not config.use_m3_model:
+      assert config.param_scan_axis == 0, "You must set the scan axis 0 to enable parameter offloading."
     _, state_params, _ = nnx.split(state_mesh_shardings, nnx.Param, ...)
     state_params = jax.tree_util.tree_map_with_path(
         maxtext_utils_nnx.move_memory_to_host,
@@ -2221,6 +2596,43 @@ def get_abstract_state_nnx(config, mesh, nnx_init_trainstate_fn, is_training=Tru
 
   abstract_sharded_state = maxtext_utils_nnx.set_named_sharding_nnx(abstract_state, state_mesh_shardings)
   state_mesh_annotations = maxtext_utils_nnx.get_partition_spec_nnx(state_mesh_shardings)
+  return (
+      abstract_sharded_state,
+      state_mesh_annotations,
+      state_mesh_shardings,
+      graphdef,
+  )
+
+
+def get_abstract_state_nnx(config, mesh, nnx_init_trainstate_fn, is_training=True):
+  """Calculates the abstract sharded state and memory placement for an NNX TrainState.
+
+  This function performs an abstract trace of the NNX model and optimizer using
+  `nnx.get_abstract_model`. It resolves logical sharding annotations into physical
+  JAX shardings and applies memory placement optimizations such as optimizer
+  sharding and host memory offloading (pinning to CPU RAM).
+
+  Args:
+    config: Configuration object containing sharding and offloading hyperparameters
+      (e.g., shard_optimizer_over_data, optimizer_memory_host_offload).
+    mesh: JAX physical mesh used to resolve logical axis names to physical devices.
+    nnx_init_trainstate_fn: A zero-argument factory function that produces a
+      TrainStateNNX instance during the abstract trace.
+    is_training: Boolean indicating if the state is for training. If True,
+      optimizer state is processed and memory offloading strategies are applied.
+
+  Returns:
+    A tuple containing (abstract_sharded_state, state_mesh_annotations, state_mesh_shardings):
+      abstract_sharded_state: An nnx.State containing ShapeDtypeStructs with
+        fully resolved physical sharding and memory_kind metadata.
+      state_mesh_annotations: An nnx.State tree consisting of the raw PartitionSpec
+        objects corresponding to each parameter/variable.
+      state_mesh_shardings: An nnx.State tree consisting of the raw JAX
+        Sharding objects corresponding to each parameter/variable.
+  """
+  abstract_sharded_state, state_mesh_annotations, state_mesh_shardings, _ = get_abstract_state_nnx_with_graphdef(
+      config, mesh, nnx_init_trainstate_fn, is_training
+  )
   return (
       abstract_sharded_state,
       state_mesh_annotations,
@@ -2281,6 +2693,95 @@ def add_config_to_summary_writer(config, summary_writer):
       max_utils.add_text_to_summary_writer(key, str(value), summary_writer)
 
 
+_TORUS_PHYS_DIMS = ("x", "y", "z", "core")
+
+# Torus-aligned single-slice custom mesh presets mapping each MaxText mesh axis to the physical dims it spans,
+# major to minor: `x`, `y`, `z` (chip coordinates) and `core` (TensorCore on the chip). Unlisted axes have size 1.
+TORUS_MESH_PRESETS: dict[str, dict[str, tuple[str, ...]]] = {
+    # EP over the z ring; FSDP over the (x, y) plane and the cores of each chip (e.g. EP=8, FSDP=64 on 4x8x8x2).
+    "ep8_z_fsdp64_xycore": {"expert": ("z",), "fsdp": ("x", "y", "core")},
+}
+TPU7X_512_MESH_PRESETS = TORUS_MESH_PRESETS
+
+
+def _torus_device_phys(dev: Any) -> dict[str, int]:
+  raw_coords = getattr(dev, "coords", None)
+  if raw_coords is None or len(raw_coords) < 3:
+    raise ValueError(
+        f"Device {dev!r} is missing 3D torus `coords` (got {raw_coords!r}) required for custom_mesh placement."
+    )
+  coords = tuple(int(c) for c in raw_coords[:3])
+  core = getattr(dev, "core_on_chip", 0)
+  return {"x": coords[0], "y": coords[1], "z": coords[2], "core": 0 if core is None else int(core)}
+
+
+def _torus_normalized_phys_and_bounds(devices: Sequence[Any]) -> tuple[list[dict[str, int]], dict[str, int]]:
+  if not devices:
+    raise ValueError("Cannot build custom_mesh from an empty device list.")
+  raw = [_torus_device_phys(d) for d in devices]
+  mins = {k: min(p[k] for p in raw) for k in _TORUS_PHYS_DIMS}
+  bounds = {k: max(p[k] for p in raw) - mins[k] + 1 for k in _TORUS_PHYS_DIMS}
+  norm = [{k: p[k] - mins[k] for k in _TORUS_PHYS_DIMS} for p in raw]
+  return norm, bounds
+
+
+def _torus_factor(dim: str, p: dict[str, int], bounds: dict[str, int]) -> tuple[int, int]:
+  if dim not in _TORUS_PHYS_DIMS:
+    raise ValueError(f"Bad mesh factor {dim!r} (want one of {_TORUS_PHYS_DIMS}).")
+  return p[dim], bounds[dim]
+
+
+def _torus_spec_axis_sizes(spec: dict[str, Sequence[str]], bounds: dict[str, int]) -> dict[str, int]:
+  zero = {d: 0 for d in _TORUS_PHYS_DIMS}
+  sizes = {}
+  for axis, facs in spec.items():
+    size = 1
+    for f in facs:
+      size *= _torus_factor(f, zero, bounds)[1]
+    sizes[axis] = size
+  return sizes
+
+
+def build_device_array(
+    devices: Sequence[Any],
+    mesh_axes: Sequence[str],
+    mesh_shape: Sequence[int],
+    spec: dict[str, Sequence[str]] | str,
+):
+  """Device ndarray of `mesh_shape` placing each device by the mixed-radix value of its normalized physical factors."""
+  if isinstance(spec, str):
+    if spec not in TORUS_MESH_PRESETS:
+      raise ValueError(f"Unknown custom_mesh preset {spec!r}; known: {sorted(TORUS_MESH_PRESETS)}")
+    spec = TORUS_MESH_PRESETS[spec]
+  mesh_axes = list(mesh_axes)
+  norm_phys, bounds = _torus_normalized_phys_and_bounds(devices)
+  sizes = _torus_spec_axis_sizes(spec, bounds)
+  unknown = sorted(set(sizes) - set(mesh_axes))
+  if unknown:
+    raise ValueError(f"Mesh spec axes {unknown} are not MaxText mesh axes {mesh_axes}.")
+  for i, a in enumerate(mesh_axes):
+    if int(mesh_shape[i]) != sizes.get(a, 1):
+      raise ValueError(
+          f"Mesh spec gives {a}={sizes.get(a, 1)} but the config's ICI mesh has {a}={mesh_shape[i]} "
+          f"(shape {dict(zip(mesh_axes, mesh_shape))}); set ici_*_parallelism to match the spec."
+      )
+  arr = np.empty(tuple(int(s) for s in mesh_shape), dtype=object)
+  for d, p in zip(devices, norm_phys):
+    idx = [0] * len(mesh_axes)
+    for a, facs in spec.items():
+      v = 0
+      for f in facs:
+        fv, fn = _torus_factor(f, p, bounds)
+        v = v * fn + fv
+      idx[mesh_axes.index(a)] = v
+    if arr[tuple(idx)] is not None:
+      raise ValueError(f"Mesh spec {spec} maps two devices to {tuple(idx)}: it must cover every physical dim once.")
+    arr[tuple(idx)] = d
+  if any(x is None for x in arr.flat):
+    raise ValueError(f"Mesh spec {spec} leaves mesh slots empty for {len(devices)} devices.")
+  return arr
+
+
 def create_device_mesh(config, devices=None):
   """Creates a device mesh with each slice in its own data parallel group. If there is only one slice, uses two replicas"""
   if devices is None:
@@ -2312,12 +2813,38 @@ def create_device_mesh(config, devices=None):
   num_slices = 1 if getattr(config, "inference_benchmark_test", False) else num_slices
   num_devices_per_slice = num_devices // num_slices
 
+  custom_mesh_name = getattr(config, "custom_mesh", "") or ""
+  if custom_mesh_name in TORUS_MESH_PRESETS:
+    if num_slices != 1:
+      raise ValueError(f"custom_mesh={custom_mesh_name!r} requires a single-slice topology; got num_slices={num_slices}.")
+    if (
+        config.allow_split_physical_axes
+        or getattr(config, "use_lineage", False)
+        or config.optimize_mesh_for_tpu_v6e
+        or config.mesh_ring_axis
+    ):
+      raise ValueError(
+          f"custom_mesh={custom_mesh_name!r} is incompatible with allow_split_physical_axes, "
+          "use_lineage, optimize_mesh_for_tpu_v6e, or mesh_ring_axis."
+      )
+
   # Find possible unspecified parallelisms. The config derives these per-axis lists from
   # its `mesh_axes`, so they are the single source of truth for the mesh shape.
   ici_parallelism = config.ici_parallelism.copy()
   ici_parallelism = max_utils.fill_unspecified_mesh_axes(ici_parallelism, num_devices_per_slice, "ICI")
 
+  if custom_mesh_name in TORUS_MESH_PRESETS:
+    spec = TORUS_MESH_PRESETS[custom_mesh_name]
+    mesh_axes = list(config.mesh_axes)
+    mesh = build_device_array(devices, mesh_axes, ici_parallelism, spec)
+    max_logging.log(f"Num_devices: {num_devices}, custom_mesh={custom_mesh_name}, shape {mesh.shape}")
+    return mesh
+
   allow_split_physical_axes = config.allow_split_physical_axes if config.allow_split_physical_axes else False
+
+  ring_axis = config.mesh_ring_axis
+  if ring_axis and num_slices > 1:
+    raise ValueError("mesh_ring_axis lays out the ICI mesh of one slice; it is not implemented for multi-slice.")
 
   if getattr(config, "use_lineage", False):
     dcn_parallelism = (
@@ -2328,6 +2855,21 @@ def create_device_mesh(config, devices=None):
         devices,
         dcn_parallelism=dcn_parallelism,
         allow_split_physical_axes=allow_split_physical_axes,
+    )
+  elif ring_axis:
+    mesh = max_utils.create_ring_axis_device_mesh(ici_parallelism, config.mesh_axes, devices, ring_axis)
+  elif getattr(config, "custom_mesh", "") == max_utils.TPU7X_TORUS_YX_ZCORE:
+    from maxtext.m3.core import sharding as m3_sharding  # pylint: disable=import-outside-toplevel
+
+    dcn_parallelism = (
+        max_utils.fill_unspecified_mesh_axes(config.dcn_parallelism.copy(), num_slices, "DCN") if num_slices > 1 else None
+    )
+    mesh, torus_stats = m3_sharding.build_tpu7x_torus_device_mesh(ici_parallelism, dcn_parallelism, devices)
+    max_logging.log(
+        f"Built {max_utils.TPU7X_TORUS_YX_ZCORE} mesh: grid={torus_stats['grid']}, "
+        f"rings={torus_stats['ring_shape']}, outer_max_hops={torus_stats['outer_max_hops']} "
+        f"(diag_jumps={torus_stats['outer_diag_jumps']}), inner_max_hops={torus_stats['inner_max_hops']} "
+        f"(diag_jumps={torus_stats['inner_diag_jumps']})"
     )
   elif num_slices > 1:
     dcn_parallelism = config.dcn_parallelism.copy()
@@ -2361,6 +2903,11 @@ def create_device_mesh(config, devices=None):
             allow_split_physical_axes=allow_split_physical_axes,
         )
     else:
+      if custom_mesh_name:
+        raise ValueError(
+            f"Unknown or unsupported custom_mesh={custom_mesh_name!r} for single-slice topology with "
+            "allow_split_physical_axes=False."
+        )
       mesh = mesh_utils.create_device_mesh(
           ici_parallelism,
           devices,

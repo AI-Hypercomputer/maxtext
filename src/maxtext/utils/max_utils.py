@@ -33,6 +33,7 @@ from etils import epath
 import flax
 from flax.core.spmd import get_logical_axis_rules
 import jax
+from jax.core import Tracer
 from pathlib import Path
 from contextlib import contextmanager, nullcontext
 from jax.experimental import mesh_utils
@@ -53,6 +54,7 @@ from maxtext.common.common_types import MODEL_MODE_PREFILL, MODEL_MODE_AUTOREGRE
 initialize_multi_tier_checkpointing = initialization.initialize_multi_tier_checkpointing
 HYBRID_RING_64X4 = "hybrid_ring_64x4"
 HYBRID_RING_32X8 = "hybrid_ring_32x8"
+TPU7X_TORUS_YX_ZCORE = "tpu7x_torus_yx_zcore"
 
 # pylint: disable=too-many-positional-arguments
 
@@ -92,6 +94,58 @@ def parse_libtpu_flags_to_dict(flags_str: str) -> dict:
     options_dict[key] = value
 
   return options_dict
+
+
+def xla_strips_optimization_barriers(compile_xla_flags: str = "") -> bool:
+  """Returns whether --xla_tpu_aggressive_opt_barrier_removal is set to a value that strips barriers in the compile.
+
+  libtpu removes optimization barriers before scheduling when the flag is true or ENABLED; false, DISABLED and the
+  default keep them. Values are compared case-insensitively, and 1 counts as true. `compile_xla_flags` reaches the
+  compiler as per-compile options, which override LIBTPU_INIT_ARGS and XLA_FLAGS, so the environment is read only
+  when `compile_xla_flags` does not set the flag. The environment may repeat a flag, which
+  `parse_libtpu_flags_to_dict` rejects, so it is scanned token by token and its last setting wins. Flags set only on
+  a remote compile server, such as Pathways workers, are not visible here.
+  """
+  flag = "xla_tpu_aggressive_opt_barrier_removal"
+  value = parse_libtpu_flags_to_dict(compile_xla_flags).get(flag)
+  if value is None:
+    env_flags = f"{os.environ.get('LIBTPU_INIT_ARGS', '')} {os.environ.get('XLA_FLAGS', '')}".split()
+    env_values = [token.split("=", 1)[1] for token in env_flags if token.startswith(f"--{flag}=")]
+    value = env_values[-1] if env_values else None
+  return value is not None and value.lower() in ("true", "1", "enabled")
+
+
+def _apply_layout_constraint(x: jax.Array, major_to_minor: tuple[int, ...]) -> jax.Array:
+  """Applies an XLA `major_to_minor` layout constraint when `x` is a JAX tracer."""
+  try:
+    from jax.experimental.layout import Layout, with_layout_constraint  # pylint: disable=import-outside-toplevel
+  except ImportError:
+    return x
+  if not isinstance(x, Tracer):
+    return x
+  return with_layout_constraint(x, Layout(major_to_minor=major_to_minor))
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(1,))
+def forward_layout_constraint(x: jax.Array, major_to_minor: tuple[int, ...]) -> jax.Array:
+  """Constrains `x` to `major_to_minor` in the forward pass only, leaving its backward cotangent unconstrained."""
+  return _apply_layout_constraint(x, major_to_minor)
+
+
+def _forward_layout_constraint_fwd(x: jax.Array, major_to_minor: tuple[int, ...]):
+  return _apply_layout_constraint(x, major_to_minor), None
+
+
+def _forward_layout_constraint_bwd(_major_to_minor, _res, cotangent):
+  return (cotangent,)
+
+
+forward_layout_constraint.defvjp(_forward_layout_constraint_fwd, _forward_layout_constraint_bwd)
+
+
+def forward_row_major(x: jax.Array) -> jax.Array:
+  """Returns `x` unchanged, constrained to row-major layout in memory in the forward pass only."""
+  return forward_layout_constraint(x, tuple(range(x.ndim)))
 
 
 def with_memory_kind(t, memory_kind):
@@ -516,6 +570,75 @@ def fill_unspecified_mesh_axes(parallelism_vals, target_product, parallelism_typ
   return parallelism_vals
 
 
+def create_ring_axis_device_mesh(ici_parallelism, mesh_axes, devices, ring_axis):
+  """Creates an ICI device mesh with `ring_axis` groups arranged as physical TPU rings."""
+  axis = list(mesh_axes).index(ring_axis)
+  ring = ici_parallelism[axis]
+  if ring % 2:
+    raise ValueError(f"mesh_ring_axis={ring_axis} needs an even parallelism, got {ring}")
+
+  coords = np.array([d.coords for d in devices])
+  num_chips = len({tuple(coord) for coord in coords})
+  if num_chips != len(devices):
+    raise ValueError(
+        f"mesh_ring_axis needs one device per chip; got {len(devices)} devices on {num_chips} chip coordinates."
+        " TPUs that expose several cores per chip as separate devices (e.g. TPU7x, v2, v3) are not supported."
+    )
+  origin, extent = coords.min(axis=0), coords.max(axis=0) - coords.min(axis=0) + 1
+  physical = np.full(tuple(extent), None, dtype=object)
+  for device, coord in zip(devices, coords):
+    physical[tuple(coord - origin)] = device
+  physical = physical.reshape([dim for dim in extent if dim > 1])
+  if physical.ndim != 2:
+    raise ValueError(f"mesh_ring_axis needs a 2D slice of the torus, got physical shape {tuple(extent)}")
+  if None in physical:
+    raise ValueError("The physical device grid is not fully populated (contains missing devices/coordinates).")
+  ring_height, ring_width = ring // 2, 2
+  # Determine if transposing is needed/preferred to allow valid tiling and logical axis alignment.
+  can_tile_normal = (physical.shape[0] % ring_height == 0) and (physical.shape[1] % ring_width == 0)
+  can_tile_transposed = (physical.shape[1] % ring_height == 0) and (physical.shape[0] % ring_width == 0)
+
+  other_axes = [size for i, size in enumerate(ici_parallelism) if i != axis]
+  non_trivial_other_axes = [size for size in other_axes if size > 1]
+  if len(non_trivial_other_axes) == 2:
+    target_shape = tuple(non_trivial_other_axes)
+    normal_ring_shape = (physical.shape[0] // ring_height, physical.shape[1] // ring_width)
+    transposed_ring_shape = (physical.shape[1] // ring_height, physical.shape[0] // ring_width)
+    if can_tile_transposed and transposed_ring_shape == target_shape:
+      physical = physical.T
+    elif can_tile_normal and normal_ring_shape == target_shape:
+      pass
+    elif not can_tile_normal and can_tile_transposed:
+      physical = physical.T
+    elif can_tile_normal and can_tile_transposed and physical.shape[0] > physical.shape[1]:
+      physical = physical.T
+  else:
+    if not can_tile_normal and can_tile_transposed:
+      physical = physical.T
+    elif can_tile_normal and can_tile_transposed and physical.shape[0] > physical.shape[1]:
+      physical = physical.T
+  if physical.shape[0] % ring_height or physical.shape[1] % ring_width:
+    raise ValueError(
+        f"mesh_ring_axis={ring_axis} of size {ring} needs a {ring_height}x{ring_width} block to tile the"
+        f" physical mesh {physical.shape}"
+    )
+
+  rings = []
+  for i in range(physical.shape[0] // ring_height):
+    for j in range(physical.shape[1] // ring_width):
+      left = list(physical[i * ring_height : (i + 1) * ring_height, ring_width * j])
+      right = list(physical[i * ring_height : (i + 1) * ring_height, ring_width * j + 1])
+      rings.append(left + right[::-1])
+
+  mesh = np.array(rings, dtype=object)
+  mesh = np.moveaxis(mesh.reshape([*other_axes, ring]), -1, axis)
+  max_logging.log(
+      f"Laid the '{ring_axis}' mesh axis out as {len(rings)} {ring_height}x{ring_width} physical rings on the"
+      f" {physical.shape} chip grid; the other mesh axes {dict(zip(mesh_axes, ici_parallelism))} stride over the rings."
+  )
+  return mesh
+
+
 def reshape_mesh_to_rings(a, strategy):
   """Reshape device mesh to rings for 64x4 or 32x8 mesh shape"""
   b = []
@@ -679,11 +802,12 @@ def tie_cotangents(*args):
 
 # Cross entropy implementation is taken from original T5X codebase:
 # https://github.com/google-research/t5x/blob/ace831eea1e2742b4299cd1a9af7e4f302038351/t5x/losses.py#L25-L101
-@jax.custom_vjp
+@functools.partial(jax.custom_vjp, nondiff_argnums=(3,))
 def cross_entropy_with_logits(
     logits: jnp.ndarray,
     targets: jnp.ndarray,
     z_loss: float = 0.0,
+    residual_dtype: Any = None,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
   """Computes cross entropy loss with stable custom gradient.
   Computes a stabilized-gradient version of:
@@ -699,10 +823,14 @@ def cross_entropy_with_logits(
     targets: categorical one-hot targets [batch, length, num_classes] float
       array.
     z_loss: coefficient for auxiliary z-loss loss term.
+    residual_dtype: static. None saves exp(logits - max) for the backward. Otherwise the float32 logits are saved as
+      `logits.astype(residual_dtype)` (plus the per-row max) and exp(logits - max) is recomputed in the backward.
+      Bitwise exact when the logits are exactly representable in `residual_dtype`.
   Returns:
     tuple with the total loss and the z_loss, both
     float arrays with shape [batch, length].
   """
+  del residual_dtype  # Only changes what the backward saves.
   logits_sum = jax.scipy.special.logsumexp(logits, axis=-1, keepdims=True)
   log_softmax = logits - logits_sum
   loss = -jnp.sum(targets * log_softmax, axis=-1)
@@ -713,17 +841,12 @@ def cross_entropy_with_logits(
   return loss, total_z_loss
 
 
-def _cross_entropy_with_logits_fwd(logits: jnp.ndarray, targets: jnp.ndarray, z_loss: float = 0.0) -> tuple[
-    tuple[jnp.ndarray, jnp.ndarray],
-    tuple[
-        jnp.ndarray,
-        jnp.ndarray,
-        jnp.ndarray,
-        jnp.ndarray,
-        jnp.ndarray,
-    ],
-]:
+def _cross_entropy_with_logits_fwd(
+    logits: jnp.ndarray, targets: jnp.ndarray, z_loss: float = 0.0, residual_dtype: Any = None
+) -> tuple[tuple[jnp.ndarray, jnp.ndarray], tuple[Any, ...]]:
   """Forward-mode of `cross_entropy_with_logits`."""
+  if residual_dtype is not None and logits.dtype != jnp.float32:
+    raise ValueError(f"cross_entropy_with_logits with residual_dtype expects float32 logits, got {logits.dtype}.")
   max_logit = logits.max(axis=-1, keepdims=True)
   shifted = logits - max_logit
   exp_shifted = jnp.exp(shifted)
@@ -734,28 +857,25 @@ def _cross_entropy_with_logits_fwd(logits: jnp.ndarray, targets: jnp.ndarray, z_
   log_z = jnp.squeeze(jnp.log(sum_exp) + max_logit, axis=-1)
   total_z_loss = z_loss * jax.lax.square(log_z)
   loss += total_z_loss
-  return (loss, total_z_loss), (  # pyrefly: ignore[bad-return]
-      targets,
-      z_loss,
-      exp_shifted,
-      sum_exp,  # pytype: disable=bad-return-type  #jax-ndarray
-      log_z,
-  )
+  saved = exp_shifted if residual_dtype is None else (logits.astype(residual_dtype), max_logit)
+  return (loss, total_z_loss), (targets, z_loss, saved, sum_exp, log_z)  # pyrefly: ignore[bad-return]
 
 
 def _cross_entropy_with_logits_bwd(
-    res: tuple[
-        jnp.ndarray,
-        jnp.ndarray,
-        jnp.ndarray,
-        jnp.ndarray,
-        jnp.ndarray,
-    ],
+    residual_dtype: Any,
+    res: tuple[Any, ...],
     g: tuple[jnp.ndarray, jnp.ndarray],
 ) -> tuple[jnp.ndarray, None, None]:
   """Backward-mode of `cross_entropy_with_logits`."""
   g = g[0]  # Ignore z_loss component as that is only used for logging.  # pyrefly: ignore[bad-assignment]
-  targets, z_loss, exp_shifted, sum_exp, log_z = res
+  targets, z_loss, saved, sum_exp, log_z = res
+  if residual_dtype is None:
+    exp_shifted = saved
+  else:
+    # The optimization barrier keeps this recompute distinct from the forward's exp(logits - max): without it XLA
+    # CSEs the two and keeps the forward's float32 [batch, length, num_classes] exp alive until the backward.
+    saved_logits, max_logit = jax.lax.optimization_barrier(saved)
+    exp_shifted = jnp.exp(saved_logits.astype(jnp.float32) - max_logit)
   # z-loss term adds the (2 * z_loss * log_z) factor.
   deriv = jnp.expand_dims(1 + 2 * z_loss * log_z, -1) * exp_shifted / sum_exp - targets
   g_logits = jnp.expand_dims(g, axis=-1) * deriv  # pyrefly: ignore[bad-argument-type]

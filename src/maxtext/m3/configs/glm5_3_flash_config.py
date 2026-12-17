@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Configuration and logical-axis sharding rules for GLM-5.3-Flash."""
+"""Runtime configuration for GLM-5.3-Flash (`Glm5Config`); the sharding rules live with the model."""
 
 import dataclasses
+import math
 from typing import Any
 
-import jax
-from maxtext.m3.core import sharding as m3_sharding
+from maxtext.m3.core import remat as m3_core_remat
 import numpy as np
 
 
@@ -33,15 +33,6 @@ def default_indexer_types(num_hidden_layers: int) -> tuple[str, ...]:
   return ("full",) * num_hidden_layers
 
 
-def validate_no_packing(decoder_segment_ids: Any) -> None:
-  """Host-side only (np.asarray): raises ValueError if decoder_segment_ids has packed segments (> 1)."""
-  if decoder_segment_ids is None:
-    return
-  if bool((np.asarray(decoder_segment_ids) > 1).any()):
-    msg = f"Packed sequences unsupported (FU-D5): {decoder_segment_ids}."
-    raise ValueError(msg)
-
-
 _VALID_DSA_ATTENTION_IMPLEMENTATIONS = frozenset({"dense_mask"})
 
 _GLM_ONLY_FIELDS = frozenset(
@@ -51,7 +42,9 @@ _GLM_ONLY_FIELDS = frozenset(
         " linear_conv_kernel_dim kda_implementation"
         " dsa_attention_implementation rope_parameters index_kpool"
         " index_kpool_always_select_tail linear_lower_bound mhc_eps"
-        " enable_debug_stats router_param_dtype"
+        " enable_debug_stats router_param_dtype sparse_matmul"
+        " use_tokamax_gmm use_gmm_v2 megablox capacity_factor"
+        " ragged_buffer_factor moe_dropless_buffer_factor use_ragged_sort hardware"
     ).split()
 )
 
@@ -130,12 +123,22 @@ class Glm5Config:
   mtp_loss_scaling_factor: float = 0.1
   packing: bool = False
   scan_layers: bool = True
+  param_scan_axis: int = 0
   dtype: str = "bfloat16"
   weight_dtype: str = "float32"
   router_param_dtype: str = "float32"
   remat_policy: str = "full"
   enable_debug_stats: bool = False
   num_vocab_tiling: int = 1
+  sparse_matmul: bool = True
+  use_tokamax_gmm: bool = True
+  use_gmm_v2: bool = True
+  megablox: bool = False
+  capacity_factor: float = -1.0
+  ragged_buffer_factor: float = -1.0
+  moe_dropless_buffer_factor: float = -1.0
+  use_ragged_sort: bool = False
+  hardware: str = "tpu"
 
   def __post_init__(self) -> None:
     if isinstance(self.dtype, (np.dtype, type)):
@@ -147,11 +150,13 @@ class Glm5Config:
     object.__setattr__(self, "layer_types", l_types)
     object.__setattr__(self, "indexer_types", i_types)
 
-    r_pol = self.remat_policy
+    cls_name = type(self).__name__
+    r_pol = "none" if self.remat_policy is None else self.remat_policy
     if not isinstance(r_pol, str):
-      raise TypeError(f"Glm5Config.remat_policy must be a str, got {type(r_pol).__name__}.")
-    if r_pol not in ("none", "full"):
-      raise ValueError(f"Glm5Config.remat_policy must be 'none' or 'full'; got {r_pol!r}.")
+      raise TypeError(f"{cls_name}.remat_policy must be a str, got {type(r_pol).__name__}.")
+    if r_pol.lower() not in m3_core_remat.REMAT_POLICIES:
+      raise ValueError(f"{cls_name}.remat_policy must be one of {m3_core_remat.REMAT_POLICIES}; got {r_pol!r}.")
+    object.__setattr__(self, "remat_policy", r_pol)
 
     r_dt = self.router_param_dtype
     if not isinstance(r_dt, str) or r_dt != "float32":
@@ -218,6 +223,20 @@ class Glm5Config:
     kd, vd = self.linear_key_head_dim, self.linear_value_head_dim
     if kd != vd:
       raise ValueError(f"linear_key_head_dim ({kd}) must equal linear_value_head_dim ({vd}).")
+    for bool_attr in ("sparse_matmul", "use_tokamax_gmm", "use_gmm_v2", "megablox", "use_ragged_sort"):
+      val = getattr(self, bool_attr)
+      if not isinstance(val, bool):
+        raise ValueError(f"{bool_attr} must be a bool; got {val!r}.")
+    dbf = self.moe_dropless_buffer_factor
+    if isinstance(dbf, bool) or not isinstance(dbf, (int, float)):
+      raise ValueError(f"moe_dropless_buffer_factor must be a float (-1.0, 0.0, or > 0.0); got {dbf!r}.")
+    dbf_val = float(dbf)
+    if not math.isfinite(dbf_val) or (dbf_val < 0.0 and dbf_val != -1.0):
+      raise ValueError(f"moe_dropless_buffer_factor must be -1.0 (auto), 0.0 (unbounded), or > 0.0; got {dbf!r}.")
+    if self.ragged_buffer_factor > 0.0 and dbf_val > 0.0:
+      raise ValueError("ragged_buffer_factor > 0 and moe_dropless_buffer_factor > 0 cannot both be set.")
+    if self.capacity_factor > 0.0 and dbf_val > 0.0:
+      raise ValueError("capacity_factor > 0 and moe_dropless_buffer_factor > 0 cannot both be set.")
 
   @property
   def qk_head_dim(self) -> int:
@@ -301,6 +320,8 @@ class Glm5Config:
         kwargs[dt_field] = kwargs[dt_field].name
     if "remat_policy" in kwargs and kwargs["remat_policy"] is None:
       kwargs["remat_policy"] = "none"
+    if "moe_dropless_buffer_factor" in kwargs and kwargs["moe_dropless_buffer_factor"] is None:
+      kwargs["moe_dropless_buffer_factor"] = -1.0
     kwargs.update(overrides)
     if "num_hidden_layers" in overrides:
       if "layer_types" not in overrides:
@@ -308,58 +329,3 @@ class Glm5Config:
       if "indexer_types" not in overrides:
         kwargs["indexer_types"] = default_indexer_types(kwargs["num_hidden_layers"])
     return cls(**kwargs)
-
-
-@dataclasses.dataclass(frozen=True)
-class Glm5Sharding(m3_sharding.Sharding):
-  """Logical-axis sharding rules for GLM-5.3-Flash."""
-
-  fsdp_axis: str = "fsdp"
-  dp_axis: str = "data"
-  ep_axis: str = "expert"
-  tp_axis: str = "tensor"
-  use_tp: bool = False
-  ep_in_batch: bool = False
-  ep_size: int = 1
-
-  @classmethod
-  def from_mesh(cls, mesh: jax.sharding.Mesh) -> "Glm5Sharding":
-    """Constructs Glm5Sharding from a jax.sharding.Mesh inspecting axis names."""
-    axis_names = set(mesh.axis_names)
-    required = {"data", "fsdp", "tensor", "expert"}
-    if not required.issubset(axis_names):
-      raise ValueError(
-          f"Unsupported mesh axis_names {mesh.axis_names}; expected ('data',"
-          f" 'fsdp', 'tensor', 'expert'), missing {required - axis_names}."
-      )
-    for ax in mesh.axis_names:
-      if ax not in required and mesh.shape[ax] > 1:
-        raise NotImplementedError(
-            f"Mesh axis {ax!r} has size {mesh.shape[ax]} > 1, which is not yet" " supported in Glm5Sharding."
-        )
-    use_tp = mesh.shape["tensor"] > 1
-    ep_size = int(mesh.shape["expert"])
-    return cls(use_tp=use_tp, ep_size=ep_size)
-
-  def map_axis(
-      self,
-      axis: str,
-      tensor_name: str,
-      tensor_type: m3_sharding.TensorType,
-  ) -> m3_sharding.MeshAxes:
-    """Maps a logical axis name to mesh axis names for parameters or activations."""
-    act = tensor_type == m3_sharding.TensorType.ACTIVATION
-    if axis == "batch":
-      if act:
-        return (self.dp_axis, self.fsdp_axis, self.ep_axis) if self.ep_in_batch else (self.dp_axis, self.fsdp_axis)
-      return None
-    if axis == "expert":
-      return None if act else self.ep_axis
-    if axis in {"embed", "q_lora", "kv_lora"}:
-      return None if act else self.fsdp_axis
-    if axis in {"vocab", "heads", "kv", "mlp"}:
-      return self.tp_axis if self.use_tp else None
-    if axis == "norm" or (axis == "length" and act):
-      return None
-    msg = f"Unknown axis {axis!r} for {tensor_name!r} ({tensor_type})."
-    raise KeyError(msg)

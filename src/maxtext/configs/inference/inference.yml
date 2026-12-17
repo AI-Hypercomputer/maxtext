@@ -46,6 +46,7 @@ logical_axis_rules: [
                       ['embed_vocab', ['fsdp', 'tensor_transpose', 'expert']],
                       ['embed_vocab', ['fsdp', 'fsdp_transpose', 'expert']],
                       ['embed_vocab', ['fsdp', 'expert']],
+                      ['engram_vocab', ['fsdp', 'fsdp_transpose', 'context', 'context_usp_ulysses', 'context_autoregressive', 'tensor', 'tensor_sequence', 'expert', 'autoregressive']],
                       ['embed_moe', ['fsdp', 'fsdp_transpose', 'context_autoregressive', 'tensor_transpose']],
                       ['embed_moe', ['fsdp', 'context_autoregressive', 'tensor_transpose']],
                       ['embed_moe', ['fsdp', 'fsdp_transpose', 'context_autoregressive']],

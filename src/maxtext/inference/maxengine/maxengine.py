@@ -108,19 +108,30 @@ _BaseEngine = engine_api.Engine if (not is_decoupled() and hasattr(engine_api, "
 
 
 def build_hf_tokenizer(metadata: Any):
-  """Returns JetStream's `HuggingFaceTokenizer` with its chat-template path fixed for transformers >= 5.
+  """Returns JetStream's `HuggingFaceTokenizer` with transformers >= 5 and huggingface_hub >= 2.5 fixes.
 
-  JetStream is archived, and its `HuggingFaceTokenizer.encode` tokenizes a chat prompt with
-  `apply_chat_template(..., return_tensors="np").squeeze()`. transformers 5 changed
-  `apply_chat_template` to return a `BatchEncoding` by default (`return_dict=True`), which has no
-  `.squeeze()`, so decoding with `use_chat_template=True` died with an AttributeError. Passing
-  `return_dict=False` gives the plain id array on transformers 4 and 5 alike; the rest of `encode`
-  (padding to the prefill length) is JetStream's own. The subclass is created here rather than at
-  module level because `token_utils` is a stub when JetStream is not installed.
+  JetStream is archived, and its `HuggingFaceTokenizer` hits two issues on current dependencies:
+  1. `encode` calls `apply_chat_template(..., return_tensors="np").squeeze()`, which fails on
+     transformers >= 5 because `return_dict=True` by default returns a `BatchEncoding`. Passing
+     `return_dict=False` gives the plain id array on transformers 4 and 5 alike.
+  2. `__init__` forwards protobuf `metadata.access_token` directly to `AutoTokenizer.from_pretrained`,
+     which sends an empty `""` default as an illegal `Bearer ` header under huggingface_hub >= 2.5.
+     Overriding `__init__` to pass `token=meta.access_token or None` keeps anonymous downloads
+     working while preserving the original protobuf metadata.
+
+  The subclass is created here rather than at module level because `token_utils` is a stub when
+  JetStream is not installed.
   """
 
   class _HuggingFaceTokenizer(token_utils.HuggingFaceTokenizer):  # pyrefly: ignore[missing-attribute]
-    """`token_utils.HuggingFaceTokenizer` whose chat-template encode works on transformers >= 5."""
+    """`token_utils.HuggingFaceTokenizer` with transformers >= 5 and huggingface_hub >= 2.5 fixes."""
+
+    def __init__(self, meta: Any):
+      # Protobuf defaults unset `access_token` to "", which huggingface_hub >= 2.5 rejects as an illegal header.
+      self.tokenizer = token_utils.AutoTokenizer.from_pretrained(  # pyrefly: ignore[missing-attribute]
+          meta.path, token=meta.access_token or None
+      )
+      self.metadata = meta
 
     def encode(self, s: str, **kwargs):
       """Tokenizes `s`, through the chat template when the metadata asks for it."""

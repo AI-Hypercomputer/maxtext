@@ -21,6 +21,7 @@ import sys
 from typing import Any
 import unittest
 from absl import logging as absl_logging
+from absl.testing import absltest
 from absl.testing import parameterized
 from aqt.jax.v2 import aqt_tensor
 from aqt.jax.v2.flax import aqt_flax
@@ -422,7 +423,7 @@ class QuantTest(unittest.TestCase):
         )
         return jnp.mean((logits_b) ** 2), logits_b
 
-      (_, logits_base), grads_base = nnx.value_and_grad(loss_base, has_aux=True)(base_model)
+      (_, logits_base), grads_base = nnx.jit(nnx.value_and_grad(loss_base, has_aux=True))(base_model)
       self.__class__._cached_base_results_nnx = jax.device_get((grads_base, logits_base))
 
     grads_base, logits = self.__class__._cached_base_results_nnx
@@ -436,7 +437,7 @@ class QuantTest(unittest.TestCase):
       )
       return jnp.mean((logits_q) ** 2), logits_q
 
-    (_, quant_logits), grads_quant = nnx.value_and_grad(loss_quant, has_aux=True)(qt_model)
+    (_, quant_logits), grads_quant = nnx.jit(nnx.value_and_grad(loss_quant, has_aux=True))(qt_model)
 
     print("relative error in logits:" f" {jnp.abs(quant_logits - logits).mean() / jnp.abs(logits).mean()}")
     assert jnp.abs(quant_logits - logits).mean() / jnp.abs(logits).mean() < logits_tolerance
@@ -467,23 +468,11 @@ class QuantTest(unittest.TestCase):
     self.quantization_config("int8")
 
   @pytest.mark.tpu_only
-  def test_int8_quantization_nnx(self):
-    self.quantization_config("int8")
-
-  @pytest.mark.tpu_only
   def test_fp8_quantization(self):
     self.quantization_config("fp8")
 
   @pytest.mark.tpu_only
-  def test_fp8_quantization_nnx(self):
-    self.quantization_config("fp8")
-
-  @pytest.mark.tpu_only
   def test_fp8_full_quantization(self):
-    self.quantization_config("fp8_full")
-
-  @pytest.mark.tpu_only
-  def test_fp8_full_quantization_nnx(self):
     self.quantization_config("fp8_full")
 
   @pytest.mark.gpu_only
@@ -493,17 +482,7 @@ class QuantTest(unittest.TestCase):
 
   @pytest.mark.gpu_only
   @pytest.mark.external_serving
-  def test_fp8_gpu_quantization_nnx(self):
-    self.quantization_config("fp8_gpu", grad_tolerance=1.5)
-
-  @pytest.mark.gpu_only
-  @pytest.mark.external_serving
   def test_fp8_nanoo_quantization(self):
-    self.quantization_config("fp8_nanoo", grad_tolerance=1.5)
-
-  @pytest.mark.gpu_only
-  @pytest.mark.external_serving
-  def test_fp8_nanoo_quantization_nnx(self):
     self.quantization_config("fp8_nanoo", grad_tolerance=1.5)
 
   @pytest.mark.skip(reason="No runner with GPU arch >= 89 is available")
@@ -683,6 +662,33 @@ class MoEQuantizedEinsumTest(unittest.TestCase):
     self.assertIs(getattr(parent, "quant_einsum_aqt_test"), wrapper)
     self.assertEqual(result1.shape, result2.shape)
 
+  def test_init_einsum_in_nnx_skips_plain_callable(self):
+    parent = EinsumParent(nnx.Rngs(0))
+    quantizations.init_einsum_in_nnx(parent, "plain", jnp.einsum, "ij,jk->ik", jnp.ones((2, 3)), jnp.ones((3, 4)))
+    self.assertFalse(hasattr(parent, "quant_einsum_plain"))
+
+  def test_init_einsum_in_nnx_without_parent_quant_and_release_rngs(self):
+    quant = _configure_quantization(quant_str="int8", mode_str="convert")
+    aqt_quant: quantizations.AqtQuantization = quant
+    einsum = aqt_quant.einsum(mesh_axes=())
+    lhs = jnp.ones((2, 2))
+    rhs = jnp.ones((2, 2))
+
+    # Parent without `.quant` must succeed and preserve rngs by default.
+    parent = EinsumParent(nnx.Rngs(0))
+    quantizations.init_einsum_in_nnx(parent, "no_quant_attr", einsum, "bc,ab->ac", lhs, rhs)
+    wrapper = getattr(parent, "quant_einsum_no_quant_attr")
+    self.assertIsNotNone(wrapper.to_nnx__rngs)
+
+    # Explicit quant with needs_apply_rngs=False releases the forked rngs after lazy_init.
+    @dataclasses.dataclass
+    class _NoApplyRngsQuant:
+      needs_apply_rngs: bool = False
+
+    parent_no_rng = EinsumParent(nnx.Rngs(0))
+    quantizations.init_einsum_in_nnx(parent_no_rng, "no_rng", einsum, "bc,ab->ac", lhs, rhs, quant=_NoApplyRngsQuant())
+    self.assertIsNone(getattr(parent_no_rng, "quant_einsum_no_rng").to_nnx__rngs)
+
 
 class StaticScaleTest(unittest.TestCase):
   """Tests for static scale extraction."""
@@ -760,6 +766,31 @@ class QwagDynamicScaleTest(parameterized.TestCase):
     if jax.device_count() < 4:
       self.skipTest("Needs 4 devices (XLA_FLAGS=--xla_force_host_platform_device_count=4).")
     return Mesh(np.array(jax.devices()[:4]).reshape(2, 2), ("expert", "fsdp"))
+
+  def test_quantize_with_amax_matches_qwix_on_tiny_channels(self):
+    """quantize_with_amax uses the installed qwix's scale guard, so tiny channels match qpl.quantize bit-for-bit."""
+    w = _qwag_weight(5, (64, 4), std=1.0) * np.array([0.0, 1e-30, 1e-15, 1.0], np.float32)
+    amax = jnp.max(jnp.abs(w), axis=0, keepdims=True)
+    q = quantizations.quantize_with_amax(w, _QWAG_QTYPE, amax)
+    ref = qpl.quantize(w, _QWAG_QTYPE, channelwise_axes=(1,), calibration_method="absmax")
+    np.testing.assert_array_equal(_qwag_as_f32(q.qvalue), _qwag_as_f32(ref.qvalue))
+    np.testing.assert_array_equal(_qwag_as_f32(q.scale), _qwag_as_f32(ref.scale))
+
+  def test_quantize_with_amax_keeps_tiny_channels(self):
+    """Channels with tiny but normal scales keep their values; an all-zero channel quantizes to 0."""
+    tiny_scale = qpl.quantize(jnp.full((1, 1), 1e-30, jnp.float32), _QWAG_QTYPE, calibration_method="absmax").scale
+    if float(tiny_scale.reshape(())) == 1.0:
+      self.skipTest("Installed qwix replaces scales below sqrt(tiny) with 1.0; needs the zero/subnormal-only guard.")
+    w = _qwag_weight(5, (64, 4), std=1.0) * np.array([0.0, 1e-30, 1e-15, 1.0], np.float32)
+    amax = jnp.max(jnp.abs(w), axis=0, keepdims=True)
+    q = quantizations.quantize_with_amax(w, _QWAG_QTYPE, amax)
+    deq = _qwag_as_f32(q.qvalue) * _qwag_as_f32(q.scale)
+    np.testing.assert_array_equal(deq[:, 0], 0)
+    np.testing.assert_array_equal(_qwag_as_f32(q.scale)[:, 0], 1.0)
+    for col in (1, 2, 3):
+      # Normalize by the channel amax first; squaring 1e-30 values underflows in float32.
+      ref, got = w[:, col] / amax[0, col], deq[:, col] / amax[0, col]
+      self.assertLess(np.linalg.norm(got - ref) / np.linalg.norm(ref), 0.1, f"channel {col}")
 
   @parameterized.named_parameters(
       # shard_embed wi: the amax reduces across the gathered dim 1.
@@ -1098,4 +1129,4 @@ class DisableChannelwiseAxesQwixRuleTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
-  unittest.main()
+  absltest.main()

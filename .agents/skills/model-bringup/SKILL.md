@@ -1,7 +1,7 @@
 ---
 name: model-bringup
 description: >-
-  Performs new LLM/VLM model bring-up in MaxText on TPU VMs. Use when onboarding a new HuggingFace model (e.g., Qwen, Llama, Gemma variants) to MaxText. This includes analyzing the HuggingFace source code, implementing decoder layers in JAX/Flax, writing layer-wise unit tests with weight-copy/allclose checks, running mini-model-verification, writing checkpoint conversion utilities for safetensors-to-orbax, and running multi-token masked prefill verification. Don't use for general MaxText training execution, standard inference, or debugging unrelated TPU compilation issues.
+  Performs new LLM/VLM model bring-up in MaxText on TPU VMs. Use when onboarding a new HuggingFace model (e.g., Qwen, Llama, Gemma variants) to MaxText. This includes analyzing the HuggingFace source code, implementing decoder layers in JAX/Flax, writing layer-wise unit tests with weight-copy/allclose checks, running mini-model-verification, writing checkpoint conversion utilities for safetensors-to-orbax, running multi-token masked prefill verification, and distilling reusable bring-up pitfalls from handover docs into the troubleshooting wiki. Don't use for general MaxText training execution, standard inference, or debugging unrelated TPU compilation issues.
 ---
 
 # MaxText New Model Bring-up Workflow
@@ -20,7 +20,7 @@ Maintain `{model_name}_handover.md` in the MaxText root directory as a single au
 1. **HF Model Architectural Findings & Config Table**: Key specs (layer types/scanned structure, attention/RoPE/sliding window, MLP/MoE, norms, head/soft-cap) and reference links.
 2. **Verification & Evidence Summary Table**: Status, key metrics, and log/report links for every task at a glance.
 3. **Per-Stage Results, Commands & Logs**: For each stage (unit tests, `scanned`/`unscanned` conversion, `mini-model-verification`, multi-token masked prefill, training/SFT checks, and benchmark/roofline), record the result metrics table, exact CLI reproduction command, and log/checkpoint/golden paths together.
-4. **Bugs & Pitfalls**: Key issues resolved and model-specific gotchas.
+4. **Bugs & Pitfalls**: Structured table of resolved issues (phase, symptom, root cause, verified fix/impact, reusability) and a `Wiki Distillation` status (`PENDING`, `PROPOSED`, `DISTILLED`, or `SKIPPED`).
 
 ---
 
@@ -63,7 +63,7 @@ Maintain `{model_name}_handover.md` in the MaxText root directory as a single au
 - **Multi-Token Masked Prefill**: Convert full `scanned` (`scan_layers=true`) and `unscanned` (`scan_layers=false`) checkpoints and verify multi-token masked prefill parity via `zero_gen_logits_checker.py` / `forward_pass_logit_checker.py` (using router replay and unforced checks for MoE).
 - **Training & SFT Check** *(if applicable)*: Run short pre-training and SFT smoke checks on both `scanned` and `unscanned` checkpoints.
 - **Deep Profiling via Activations Mapping**: If outputs diverge, run HF and MaxText step-by-step with `layers=1` and compare intermediate layer activations.
-- **Wrap Up Handover**: Finalize `{model_name}_handover.md` with all pitfalls found and full reproduction commands.
+- **Wrap Up Handover**: Finalize `{model_name}_handover.md` with structured Section 4 pitfalls (`Wiki Distillation: PENDING`) and full reproduction commands; after Step 11 benchmarking/roofline (if run), execute Step 13 wiki distillation ([wiki_distillation.md](references/wiki_distillation.md)).
 - For details, see [logits_checker.md](references/logits_checker.md) and [mini_verification.md](references/mini_verification.md).
 
 ---
@@ -78,7 +78,10 @@ Maintain `{model_name}_handover.md` in the MaxText root directory as a single au
 
 ## [Bring-up Troubleshooting Wiki](references/wiki/index.md)
 
-When verification or conversion hits resource bottlenecks (such as TPU HBM OOM on single TPU VMs or multi-host TPU clusters), consult [references/wiki/index.md](references/wiki/index.md) (e.g., [hbm_verification.md](references/wiki/hbm_verification.md)) and merge newly discovered reusable workarounds back into the wiki.
+- **Read on Blocker**: When verification, conversion, or benchmarking hits resource bottlenecks (such as TPU HBM OOM on single TPU VMs or multi-host clusters), consult [references/wiki/index.md](references/wiki/index.md) (e.g., [hbm_verification.md](references/wiki/hbm_verification.md)) before inventing workarounds.
+- **Post-Bringup Distillation (Step 13)**: After Step 12 handover wrap-up (following Step 11 if run), follow [references/wiki_distillation.md](references/wiki_distillation.md) to propose a sanitized diff for human approval and land approved wiki updates in a **separate PR/commit** (even when `pr_cleanup=false`).
+- **Standalone Batch Digest**: Run [references/wiki_distillation.md](references/wiki_distillation.md) directly over one or more `*_handover.md` files to consolidate reusable fixes without duplicating prior `DISTILLED` entries.
+- **Scope Boundary**: Distillation targets `references/wiki/` only—never auto-edit `Critical Gotchas` below or mix `src/maxtext/m3/` pitfalls into this legacy Flax wiki.
 
 ---
 

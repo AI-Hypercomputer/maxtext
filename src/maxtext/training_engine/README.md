@@ -47,7 +47,7 @@ config = pyconfig.initialize(["", "src/maxtext/configs/base.yml", "model_name=<m
 mesh = maxtext_utils.get_mesh_from_config(config)
 engine = maxtext_engine.MaxTextTrainingEngine(config, mesh=mesh)
 
-engine.compile(first_micro_batch)  # Or `engine.compile()` to defer to the first fwd_bwd; omit to stay eager.
+engine.compile(first_micro_batch)  # Optional: precompile ahead of time; if omitted or None, compiles on the first fwd_bwd.
 for step in range(num_steps):
   for micro_batch in micro_batches:  # Batches in the format DataLoader.load_next_batch returns.
     engine.fwd_bwd(micro_batch)
@@ -189,13 +189,14 @@ sharding at construction (for example Tokamax ring attention), while under `jax.
 | key | engine behavior |
 |---|---|
 | `grad_dtype` | dtype the optimizer receives gradients in |
-| `cast_grads_after_all_reduce` (default false) | gradients that `fwd_bwd` sums across devices by an all-reduce alone leave it in the parameters' dtype and are cast to `grad_dtype` as they join the accumulator (see [One optimizer step](#one-optimizer-step)). Meant for TPU together with the libtpu flag `--xla_tpu_enable_offloading_copy_to_sparsecore=false`; see [Running fast on TPU](#running-fast-on-tpu). No effect when the parameters are already in `grad_dtype`, on the eager path (no `compile()`), or under the deferred data-parallel all-reduce, where `fwd_bwd` reduces no gradient |
+| `cast_grads_after_all_reduce` (default false) | gradients that `fwd_bwd` sums across devices by an all-reduce alone leave it in the parameters' dtype and are cast to `grad_dtype` as they join the accumulator (see [One optimizer step](#one-optimizer-step)). Meant for TPU together with the libtpu flag `--xla_tpu_enable_offloading_copy_to_sparsecore=false`; see [Running fast on TPU](#running-fast-on-tpu). No effect when the parameters are already in `grad_dtype`, or under the deferred data-parallel all-reduce, where `fwd_bwd` reduces no gradient |
 | `optimizer_memory_host_offload` | the optimizer state lives in pinned host memory; `update` moves it to the device and back, so it is not resident during the forward and backward passes |
+| `optimizer_device_resident_gib` (default 0.0) | under `optimizer_memory_host_offload`, keeps the largest non-scalar optimizer state leaves up to this many GiB per device in device memory between updates (updated in place via donation), offloading only the remaining leaves to pinned host memory |
 | `parameter_memory_host_offload` | not supported; raises |
 | `shard_optimizer_over_data` (Zero-1) | shards the optimizer state over the `data` axis inside `update`; requires `shard_mode=explicit` |
 | `skip_step_on_nan` (default false), `skip_step_on_spikes` | a non-finite or spiking step leaves the state unchanged and records `step_skipped` |
 | `trainable_parameters_mask` | parameters it does not match are frozen. `fwd_bwd` stops their gradient inside the function it differentiates, so it returns zeros for them without computing a weight gradient, or reducing one inside `fwd_bwd`. The zeros keep their slots in the accumulator (and in `update`'s all-reduce, when that is deferred), so kernel signatures and checkpoints are unchanged. `update` zeroes them again before the gradient norm, clipping and the optimizer, so the norm and clipping cover the trainable parameters only |
-| `enable_checkpointing`, `save_checkpoint_on_start`, `save_checkpoint_on_completion` | `enable_checkpointing=false` disables saving and restoring the train state (`load_parameters_path` still loads weights); `save_checkpoint_on_start` (default true) saves on the first `save_checkpoint()` call when no checkpoint exists, and `save_checkpoint_on_completion` (default true) saves at `self.train_step` inside `close()` even when not divisible by `checkpoint_period` (when idle between steps). Checkpoints are taken between optimizer steps only: `save_checkpoint` raises mid-step |
+| `enable_checkpointing`, `save_checkpoint_on_start`, `save_checkpoint_on_completion`, `colocated_python_checkpointing`, `checkpoint_storage_device_host_concurrent_gb` | `enable_checkpointing=false` disables saving and restoring the train state (`load_parameters_path` still loads weights); `save_checkpoint_on_start` (default true) saves on the first `save_checkpoint()` call when no checkpoint exists, and `save_checkpoint_on_completion` (default true) saves at `self.train_step` inside `close()` even when not divisible by `checkpoint_period` (when idle between steps). `colocated_python_checkpointing=true` (requires `enable_single_controller=true`) saves and restores through the colocated Python sidecar on each Pathways worker host instead of Pathways persistence, and `checkpoint_storage_device_host_concurrent_gb` then bounds the device-to-host bytes in flight and makes each save synchronous. Checkpoints are taken between optimizer steps only: `save_checkpoint` raises mid-step |
 | `gradient_accumulation_steps` | read only by the standalone script; Tunix chooses the number of micro-batches itself |
 
 ## Reading the memory report
@@ -235,7 +236,7 @@ The engine's unit tests are in `tests/post_training/unit/` and run on CPU (integ
 | test | covers |
 |---|---|
 | `maxtext_engine_test.py` | optimizer offload placement, numerics and restore; gradient dtypes; sharding rules during model build and eval; step guards; Zero-1 |
-| `tests/post_training/integration/maxtext_engine_parity_test.py` | numeric parity between `MaxTextTrainingEngine` and `pre_train/train.py`, including MoE load-balancing loss under gradient accumulation |
-| `maxtext_engine_frozen_grad_test.py` | `trainable_parameters_mask`: `fwd_bwd` has no weight-gradient matmul for a frozen kernel and returns zero for it, while the other gradients, the gradient norms and the trained weights stay bitwise those of computing it, under fsdp, under the deferred all-reduce and on the eager path; a stop on a trainable kernel is caught |
+| `tests/post_training/integration/maxtext_engine_parity_test.py` | numeric parity between `MaxTextTrainingEngine` and `pre_train/train.py`, including MoE load-balancing loss under gradient accumulation; the standalone script end to end; the Tunix path through Tunix's own builders and `TrainerWorker.per_token_logps` |
+| `maxtext_engine_frozen_grad_test.py` | `trainable_parameters_mask`: `fwd_bwd` has no weight-gradient matmul for a frozen kernel and returns zero for it, while the other gradients, the gradient norms and the trained weights stay bitwise those of computing it, under fsdp and under the deferred all-reduce; a stop on a trainable kernel is caught |
 | `prepare_weight_sync_test.py` | Raiden weight sync buffer purging and step metadata |
 | `maxtext_engine_{constructor,data_parallel,xaot,packing,profiling}_test.py`, `router_replay_engine_test.py` | construction, data parallelism and `cast_grads_after_all_reduce` (deferred cast leaving all-reduced gradients uncast until accumulation), ahead-of-time compilation (including Qwen3.5 compile parity with the live engine), memory report against real XLA compiles (including optimizer offload), sequence packing, profiling, router replay |

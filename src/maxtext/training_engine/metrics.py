@@ -115,6 +115,76 @@ def _concat_1d(items: list[Any]) -> jax.Array:
   return jnp.concatenate([jnp.ravel(jnp.asarray(x)) for x in items])
 
 
+def _stack_microbatches(existing: jax.Array | None, items: list[Any]) -> jax.Array:
+  """Stacks structured per-microbatch metric arrays along axis 0.
+
+  Preserves trailing sufficient-statistic dimensions (for example, shape `(3,)`
+  for `PearsonMetric` becomes `(M, 3)` across `M` micro-batches) and appends
+  along axis 0 across incremental flushes on the same step.
+
+  Args:
+    existing: Previously flushed array for the metric on this step, or `None`.
+    items: Pending per-microbatch metric arrays to stack along axis 0.
+
+  Returns:
+    Stacked array with micro-batches along axis 0.
+  """
+  stacked = jnp.stack([jnp.asarray(x) for x in items], axis=0)
+  if existing is None:
+    return stacked
+  return jnp.concatenate([existing, stacked], axis=0)
+
+
+def _validate_joins_recorded(
+    name: str,
+    metric: abstract_engine.WeightedMetric,
+    recorded: abstract_engine.WeightedMetric,
+    *,
+    recorded_is_flushed: bool,
+) -> None:
+  """Validates that `metric` can be flushed together with `recorded` under `name`.
+
+  Runs when a metric is recorded, so a conflicting item raises at the offending
+  `buffer_metrics` call and never joins the pending items, where it would fail
+  every later flush of the step along with the step's valid metrics.
+
+  Args:
+    name: The name of the metric.
+    metric: The `WeightedMetric` about to be recorded.
+    recorded: A `WeightedMetric` already recorded under `name` on this step.
+    recorded_is_flushed: Whether `recorded` is the flushed buffer entry, whose
+      arrays carry a leading micro-batch axis for `WeightedMetric` subclasses,
+      rather than a pending per-micro-batch item.
+
+  Raises:
+    TypeError: If `metric` is not exactly the type of `recorded`.
+    ValueError: If `metric` is a `WeightedMetric` subclass whose per-micro-batch
+      array shapes differ from those of `recorded`.
+  """
+  # Exact class match: subclasses must not mix with base WeightedMetric.
+  if type(metric) is not type(recorded):  # pylint: disable=unidiomatic-typecheck
+    raise TypeError(
+        f"Metric '{name}' was previously recorded as {type(recorded).__name__},"
+        f" cannot record as {type(metric).__name__}."
+    )
+  if type(metric) is abstract_engine.WeightedMetric:  # pylint: disable=unidiomatic-typecheck
+    # Flushed through `_concat_1d`, which ravels items of any shape.
+    return
+  for field, value, recorded_value in (
+      ("unreduced_sum", metric.unreduced_sum, recorded.unreduced_sum),
+      ("denominator", metric.denominator, recorded.denominator),
+  ):
+    recorded_shape = np.shape(recorded_value)
+    if recorded_is_flushed:
+      recorded_shape = recorded_shape[1:]
+    if np.shape(value) != recorded_shape:
+      raise ValueError(
+          f"Metric '{name}' {field} shape {np.shape(value)} does not match the"
+          f" per-micro-batch shape {recorded_shape} previously recorded for"
+          f" {type(metric).__name__}."
+      )
+
+
 class Mode(str, enum.Enum):
   TRAIN = "train"
   EVAL = "eval"
@@ -225,20 +295,28 @@ class MetricsRecorder:
     buffer = self._metrics_buffer[-1]
     key = id(buffer)
 
+    # Every conflict is rejected before the buffer or the pending lists change, so a rejected
+    # item leaves the step's other metrics flushable.
+    if isinstance(metric, abstract_engine.WeightedMetric):
+      if name in self._pending_scalar.get(key, {}) or name in buffer.scalar_metrics:
+        raise TypeError(f"Metric '{name}' was previously recorded as a scalar metric, cannot record as WeightedMetric.")
+      pending = self._pending_weighted.get(key, {}).get(name)
+      recorded = pending[0] if pending else buffer.weighted_metrics.get(name)
+      if recorded is not None:
+        _validate_joins_recorded(name, metric, recorded, recorded_is_flushed=not pending)
+    elif name in self._pending_weighted.get(key, {}) or name in buffer.weighted_metrics:
+      raise TypeError(f"Metric '{name}' was previously recorded as a WeightedMetric, cannot record as a scalar metric.")
+
     if aggregation_fn is not None:
       buffer.aggregation_fns[name] = aggregation_fn
 
     if isinstance(metric, abstract_engine.WeightedMetric):
-      if name in self._pending_scalar.get(key, {}) or name in buffer.scalar_metrics:
-        raise TypeError(f"Metric '{name}' was previously recorded as a scalar metric, cannot record as WeightedMetric.")
       self._pending_weighted.setdefault(key, {}).setdefault(name, []).append(metric)
     else:
-      if name in self._pending_weighted.get(key, {}) or name in buffer.weighted_metrics:
-        raise TypeError(f"Metric '{name}' was previously recorded as a WeightedMetric, cannot record as a scalar metric.")
       self._pending_scalar.setdefault(key, {}).setdefault(name, []).append(metric)
 
   def _flush_buffer(self, buffer: abstract_engine.MetricsBuffer) -> None:
-    """Materializes pending Python lists into 1D JAX arrays on `buffer`.
+    """Materializes pending Python lists into JAX arrays on `buffer`.
 
     All-or-nothing: every pending item is converted first, and `buffer` and the pending
     dicts are only updated once all conversions succeed. An item that `jnp.asarray` rejects
@@ -257,15 +335,29 @@ class MetricsRecorder:
     new_weighted: dict[str, abstract_engine.WeightedMetric] = {}
     for name, items in (pending_w or {}).items():
       existing = buffer.weighted_metrics.get(name)
-      prefix = [existing] if existing is not None else []
-      # The live items carry the metric's eps/min_denom.
+      # The live items carry the concrete type and eps/min_denom bounds. `_record_metric`
+      # only admits items of one exact type per name (and, for subclasses, one
+      # per-micro-batch shape), so `existing` and every item match `template`.
       template = items[0]
-      new_weighted[name] = abstract_engine.WeightedMetric(
-          unreduced_sum=_concat_1d([m.unreduced_sum for m in prefix + items]),
-          denominator=_concat_1d([m.denominator for m in prefix + items]),
-          eps=template.eps,
-          min_denom=template.min_denom,
-      )
+      if type(template) is abstract_engine.WeightedMetric:  # pylint: disable=unidiomatic-typecheck
+        prefix = [existing] if existing is not None else []
+        new_weighted[name] = abstract_engine.WeightedMetric(
+            unreduced_sum=_concat_1d([m.unreduced_sum for m in prefix + items]),
+            denominator=_concat_1d([m.denominator for m in prefix + items]),
+            eps=template.eps,
+            min_denom=template.min_denom,
+        )
+      else:
+        new_weighted[name] = template.replace(
+            unreduced_sum=_stack_microbatches(
+                existing.unreduced_sum if existing is not None else None,
+                [m.unreduced_sum for m in items],
+            ),
+            denominator=_stack_microbatches(
+                existing.denominator if existing is not None else None,
+                [m.denominator for m in items],
+            ),
+        )
 
     new_scalar: dict[str, jax.Array] = {}
     for name, items in (pending_s or {}).items():

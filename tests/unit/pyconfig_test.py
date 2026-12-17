@@ -35,6 +35,7 @@ from maxtext.configs.pyconfig import (
     resolve_config_path,
     resolve_model_config_path,
 )
+from maxtext.configs import types
 from maxtext.configs.types import _normalize_axes, _resolved_fsdp_size, infer_cp_axes, infer_ep_axes
 from maxtext.input_pipeline import data_processing_utils
 from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR, MAXTEXT_PKG_DIR
@@ -61,6 +62,85 @@ class PyconfigTest(unittest.TestCase):
           use_gmm_v2=False,
       )
 
+  def test_moe_tc_combine_requires_sparse_matmul(self):
+    with self.assertRaisesRegex(ValueError, "`moe_tc_combine=True` requires `sparse_matmul=True`"):
+      pyconfig.initialize(
+          [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+          moe_tc_combine=True,
+          sparse_matmul=False,
+      )
+
+  def test_moe_tc_combine_rejects_ring_of_experts(self):
+    with self.assertRaisesRegex(ValueError, "requires `use_ring_of_experts=False`"):
+      pyconfig.initialize(
+          [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+          moe_tc_combine=True,
+          sparse_matmul=True,
+          use_ring_of_experts=True,
+          use_ragged_sort=True,
+          ici_expert_parallelism=2,
+      )
+
+  def test_moe_tc_permute_requires_direct_token_gather(self):
+    with self.assertRaisesRegex(ValueError, "`moe_tc_permute=True` requires `moe_use_direct_token_gather=True`"):
+      pyconfig.initialize(
+          [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+          moe_tc_permute=True,
+          moe_use_direct_token_gather=False,
+      )
+
+  def test_moe_tc_permute_requires_sparse_matmul(self):
+    with self.assertRaisesRegex(ValueError, "`moe_tc_permute=True` requires `sparse_matmul=True`"):
+      pyconfig.initialize(
+          [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+          moe_tc_permute=True,
+          moe_use_direct_token_gather=True,
+          sparse_matmul=False,
+      )
+
+  def test_moe_sc_gather_reduce_rejects_moe_tc_kernels(self):
+    for flag in ("moe_tc_permute", "moe_tc_combine"):
+      with self.subTest(flag=flag):
+        with self.assertRaisesRegex(ValueError, "moe_sc_gather_reduce=True cannot be combined with moe_tc_permute"):
+          pyconfig.initialize(
+              [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+              moe_sc_gather_reduce=True,
+              sparse_matmul=True,
+              moe_use_direct_token_gather=True,
+              **{flag: True},
+          )
+
+  def test_moe_tc_kernels_require_tpu(self):
+    with self.assertRaisesRegex(ValueError, "only supported on TPU"):
+      pyconfig.initialize(
+          [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+          moe_tc_combine=True,
+          sparse_matmul=True,
+          hardware="gpu",
+      )
+
+  def test_moe_tc_block_tokens_and_chunks_validation(self):
+    with self.assertRaisesRegex(ValueError, "`moe_tc_combine_block_tokens` must be a power of two >= 128"):
+      pyconfig.initialize(
+          [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+          moe_tc_combine_block_tokens=64,
+      )
+    with self.assertRaisesRegex(ValueError, "`moe_tc_permute_block_tokens` must be a power of two >= 128"):
+      pyconfig.initialize(
+          [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+          moe_tc_permute_block_tokens=192,
+      )
+    with self.assertRaisesRegex(ValueError, "`moe_tc_combine_col_chunks` must be >= 1"):
+      pyconfig.initialize(
+          [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+          moe_tc_combine_col_chunks=0,
+      )
+    with self.assertRaisesRegex(ValueError, "`moe_tc_permute_expert_chunks` must be >= 1"):
+      pyconfig.initialize(
+          [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+          moe_tc_permute_expert_chunks=0,
+      )
+
   def test_step_dropless_fallback_rejects_unreplayable_combinations(self):
     def initialize(**kwargs):
       return pyconfig.initialize(
@@ -82,7 +162,58 @@ class PyconfigTest(unittest.TestCase):
         ({"enable_diloco": True, "dcn_diloco_parallelism": 2}, "not supported with enable_diloco"),
         ({"compiled_trainstep_file": "/tmp/train_step.pickle"}, "not supported with compiled_trainstep_file"),
         ({"optimizer_memory_host_offload": True}, "not supported with optimizer_memory_host_offload"),
-        ({"parameter_memory_host_offload": True}, "or parameter_memory_host_offload"),
+        ({"parameter_memory_host_offload": True}, "not supported with .*parameter_memory_host_offload"),
+        (
+            {"selective_host_offload": True, "host_offload_param_patterns": ["(?:^|/)embedding$"]},
+            "not supported with .*or selective_host_offload",
+        ),
+    ):
+      with self.subTest(**overrides), self.assertRaisesRegex(ValueError, message):
+        initialize(**overrides)
+
+  def test_selective_host_offload_rejects_positive_optimizer_device_resident_budget(self):
+    base_kwargs = {
+        "skip_jax_distributed_system": True,
+        "model_name": "qwen3-0.6b",
+        "override_model_config": True,
+        "use_m3_model": True,
+        "selective_host_offload": True,
+        "host_offload_param_patterns": ["(?:^|/)embedding$"],
+        "optimizer_memory_host_offload": True,
+    }
+    cfg = pyconfig.initialize(
+        [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+        optimizer_device_resident_gib=0.0,
+        **base_kwargs,
+    )
+    self.assertTrue(cfg.selective_host_offload)
+    self.assertEqual(cfg.optimizer_device_resident_gib, 0.0)
+    with self.assertRaisesRegex(ValueError, "optimizer_device_resident_gib > 0.*selective_host_offload"):
+      pyconfig.initialize(
+          [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+          optimizer_device_resident_gib=1.0,
+          **base_kwargs,
+      )
+
+  def test_mesh_ring_axis_rejects_incompatible_options(self):
+    def initialize(**kwargs):
+      return pyconfig.initialize(
+          [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+          skip_jax_distributed_system=True,
+          **{"mesh_ring_axis": "tensor", **kwargs},
+      )
+
+    self.assertEqual(initialize().mesh_ring_axis, "tensor")
+    for overrides, message in (
+        ({"hardware": "gpu"}, "TPU only"),
+        ({"mesh_ring_axis": "not_an_axis"}, "is not one of the mesh axes"),
+        ({"custom_mesh": "hybrid_ring_64x4"}, "not compatible with custom_mesh"),
+        ({"allow_split_physical_axes": True}, "not compatible with allow_split_physical_axes"),
+        ({"optimize_mesh_for_tpu_v6e": True}, "not compatible with optimize_mesh_for_tpu_v6e"),
+        (
+            {"use_lineage": True, "model_name": "deepseek3-test", "capacity_factor": 1.0},
+            "not supported with use_lineage",
+        ),
     ):
       with self.subTest(**overrides), self.assertRaisesRegex(ValueError, message):
         initialize(**overrides)
@@ -489,6 +620,16 @@ class PyconfigTest(unittest.TestCase):
     )
     self.assertEqual(config.decoder_block.value, "qwen2")
 
+  def test_explicit_sharding_hy4_decoder_support(self):
+    """The Hy4 decoder is accepted under explicit sharding."""
+    config = pyconfig.initialize(
+        [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+        skip_jax_distributed_system=True,
+        shard_mode="explicit",
+        model_name="hy4-preview",
+    )
+    self.assertEqual(config.decoder_block.value, "hy4")
+
   def test_explicit_sharding_llama4_decoder_support(self):
     """The Llama4 decoder is accepted by explicit sharding, but its vision encoder is not."""
     config = pyconfig.initialize(
@@ -670,6 +811,110 @@ assert train._TF_AVAILABLE is False
         tokenizer_type="huggingface",  # Defined as huggingface in qwen3-8b
     )
     self.assertEqual(config.tokenizer_type, "huggingface")
+
+  def test_quote_single_element_regex_list_rewrites_and_logs(self):
+    quote = pyconfig._quote_single_element_regex_list  # pylint: disable=protected-access
+    cases = [
+        (
+            "nested_brackets",
+            "student_params_to_update=[decoder/layers_(?:[013])/]",
+            'student_params_to_update=["decoder/layers_(?:[013])/"]',
+        ),
+        ("comma_in_group", "k=[a(?:x,y)[1]]", 'k=["a(?:x,y)[1]"]'),
+        ("comma_in_char_class", "k=[a[0,1]]", 'k=["a[0,1]"]'),
+        ("escaped_comma", r"k=[a\,b[0]]", r'k=["a\\,b[0]"]'),
+    ]
+    for name, raw, expected in cases:
+      with self.subTest(name=name):
+        with self.assertLogs(pyconfig.logger, level="WARNING") as logs:
+          self.assertEqual(quote(raw), expected)
+        self.assertTrue(any("single quoted list element" in msg for msg in logs.output), logs.output)
+
+  def test_quote_single_element_regex_list_leaves_valid_inputs_untouched(self):
+    quote = pyconfig._quote_single_element_regex_list  # pylint: disable=protected-access
+    for raw in ("k=[a, b]", 'k=["a[0]", "b"]', "k=[]", "k=[unclosed", "k=v", "no_equals"):
+      with self.subTest(raw=raw):
+        self.assertEqual(quote(raw), raw)
+
+  def test_quote_single_element_regex_list_rejects_ambiguous_and_malformed_lists(self):
+    quote = pyconfig._quote_single_element_regex_list  # pylint: disable=protected-access
+    cases = [
+        ("multi_element_brackets", "k=[a[0],b]"),
+        ("unmatched_closing_paren", "k=[a)b[0],c]"),
+        ("closing_paren_in_char_class", "k=[a[)]b,c]"),
+        ("escaped_open_paren", r"k=[a\(b[0],c]"),
+        ("already_quoted_missing_comma_double", 'k=["decoder/layers_0/" "decoder/layers_1/"]'),
+        ("already_quoted_missing_comma_single", "k=['decoder/layers_0/' 'decoder/layers_1/']"),
+    ]
+    for name, raw in cases:
+      with self.subTest(name=name):
+        with self.assertLogs(pyconfig.logger, level="WARNING") as logs:
+          self.assertEqual(quote(raw), raw)
+        self.assertTrue(any("quote list elements explicitly" in msg for msg in logs.output), logs.output)
+
+  def test_cli_regex_list_override(self):
+    config = pyconfig.initialize(
+        [
+            os.path.join(MAXTEXT_PKG_DIR, "train.py"),
+            get_test_config_path(),
+            "student_params_to_update=[decoder/layers_(?:[013])/]",
+        ],
+        skip_jax_distributed_system=True,
+    )
+    self.assertEqual(config.student_params_to_update, ["decoder/layers_(?:[013])/"])
+
+  def test_cli_multi_element_list_override(self):
+    config = pyconfig.initialize(
+        [
+            os.path.join(MAXTEXT_PKG_DIR, "train.py"),
+            get_test_config_path(),
+            'student_params_to_update=["decoder/layers_0/", "decoder/layers_(?:[13])/"]',
+        ],
+        skip_jax_distributed_system=True,
+    )
+    self.assertEqual(config.student_params_to_update, ["decoder/layers_0/", "decoder/layers_(?:[13])/"])
+
+  def test_cli_unquoted_multi_element_list_override_fails_with_hint(self):
+    with self.assertLogs(pyconfig.logger, level="WARNING") as logs:
+      with self.assertRaises(Exception):
+        pyconfig.initialize(
+            [
+                os.path.join(MAXTEXT_PKG_DIR, "train.py"),
+                get_test_config_path(),
+                "student_params_to_update=[decoder/layers_0/,decoder/layers_[13]/]",
+            ],
+            skip_jax_distributed_system=True,
+        )
+    self.assertTrue(any("quote list elements explicitly" in msg for msg in logs.output), logs.output)
+
+  def test_student_params_to_update_string_coerced_to_list(self):
+    config = pyconfig.initialize(
+        [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+        skip_jax_distributed_system=True,
+        student_params_to_update="decoder/layers_0/",
+    )
+    self.assertEqual(config.student_params_to_update, ["decoder/layers_0/"])
+
+  def test_student_params_to_update_empty_cli_overrides(self):
+    for override, expected in (("student_params_to_update=[]", []), ("student_params_to_update=", None)):
+      with self.subTest(override=override):
+        config = pyconfig.initialize(
+            [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path(), override],
+            skip_jax_distributed_system=True,
+        )
+        self.assertEqual(config.student_params_to_update, expected)
+
+  def test_empty_checkpoint_paths_clear_non_empty_yaml_values(self):
+    for field in ("load_parameters_path", "load_full_state_path"):
+      with self.subTest(field=field), tempfile.TemporaryDirectory() as tmpdir:
+        cfg_path = os.path.join(tmpdir, f"{field}.yml")
+        with open(cfg_path, "w", encoding="utf-8") as f:
+          yaml.safe_dump({"base_config": get_test_config_path(), field: "gs://bucket/non_empty_ckpt"}, f)
+        config = pyconfig.initialize(
+            [os.path.join(MAXTEXT_PKG_DIR, "train.py"), cfg_path, f"{field}="],
+            skip_jax_distributed_system=True,
+        )
+        self.assertEqual(getattr(config, field), "")
 
   def test_list_config_coercion(self):
     """Verifies that string/tuple inputs for list[str] config fields are coerced to lists."""
@@ -1205,6 +1450,170 @@ assert train._TF_AVAILABLE is False
     finally:
       os.remove(tmp_yml_path)
 
+  def test_offline_grpo_config_validation(self):
+    """Offline GRPO rejects packing=True and enable_data_shuffling=True, and exposes shaping defaults."""
+    with self.assertRaisesRegex(ValueError, "packing=False"):
+      pyconfig.initialize(
+          [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+          skip_jax_distributed_system=True,
+          distill_offline_grpo_advantages_path="gs://bucket/adv.npy",
+          packing=True,
+          enable_data_shuffling=False,
+      )
+    with self.assertRaisesRegex(ValueError, "enable_data_shuffling=False"):
+      pyconfig.initialize(
+          [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+          skip_jax_distributed_system=True,
+          distill_offline_grpo_advantages_path="gs://bucket/adv.npy",
+          packing=False,
+          enable_data_shuffling=True,
+      )
+    cfg = pyconfig.initialize(
+        [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+        skip_jax_distributed_system=True,
+        distill_offline_grpo_advantages_path="gs://bucket/adv.npy",
+        packing=False,
+        enable_data_shuffling=False,
+    )
+    self.assertTrue(cfg.distill_grpo_pos_only_kl)
+    self.assertTrue(cfg.distill_grpo_seq_norm)
+    self.assertEqual(cfg.distill_grpo_neg_tail_tokens, 128)
+    self.assertEqual(cfg.distill_grpo_stop_token_ids, [])
+
+  def test_offline_grpo_rl_config_validation(self):
+    """RLConfig runs the same offline GRPO validation and MoE float32_gate_logits promotion."""
+    with self.subTest(name="rejects_packing"):
+      with self.assertRaisesRegex(ValueError, "packing=False"):
+        types.RLConfig(
+            run_name="rl_grpo_test",
+            model_name="qwen3-4b",
+            distill_offline_grpo_advantages_path="gs://bucket/adv.npy",
+            packing=True,
+            enable_data_shuffling=False,
+        )
+    with self.subTest(name="rejects_shuffling"):
+      with self.assertRaisesRegex(ValueError, "enable_data_shuffling=False"):
+        types.RLConfig(
+            run_name="rl_grpo_test",
+            model_name="qwen3-4b",
+            distill_offline_grpo_advantages_path="gs://bucket/adv.npy",
+            packing=False,
+            enable_data_shuffling=True,
+        )
+    with self.subTest(name="promotes_moe_float32_gate_logits"):
+      rl_cfg = types.RLConfig(
+          run_name="rl_grpo_moe_test",
+          model_name="qwen3-4b",
+          distill_offline_grpo_advantages_path="gs://bucket/adv.npy",
+          packing=False,
+          enable_data_shuffling=False,
+          num_experts=4,
+          num_experts_per_tok=2,
+          float32_gate_logits=False,
+      )
+      self.assertTrue(rl_cfg.float32_gate_logits)
+
+  def test_offline_grpo_forces_float32_router_logits_for_moe(self):
+    """Offline GRPO on MoE forces fp32 router logits and rejects conflicting quantize_router_proj=True."""
+    moe_kwargs = {
+        "num_experts": 4,
+        "num_experts_per_tok": 2,
+        "base_mlp_dim": 32,
+        "base_moe_mlp_dim": 32,
+        "packing": False,
+        "enable_data_shuffling": False,
+    }
+    cfg = pyconfig.initialize(
+        [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+        skip_jax_distributed_system=True,
+        distill_offline_grpo_advantages_path="gs://bucket/adv.npy",
+        float32_gate_logits=False,
+        **moe_kwargs,
+    )
+    self.assertTrue(cfg.float32_gate_logits)
+    # Conflicting router quantization fails loudly with an offline-GRPO-specific error.
+    with self.assertRaisesRegex(ValueError, "quantize_router_proj=False"):
+      pyconfig.initialize(
+          [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+          skip_jax_distributed_system=True,
+          distill_offline_grpo_advantages_path="gs://bucket/adv.npy",
+          float32_gate_logits=False,
+          quantization="fp8",
+          use_qwix_quantization=True,
+          quantize_router_proj=True,
+          **moe_kwargs,
+      )
+    # Without offline GRPO the user setting is preserved.
+    cfg_no_grpo = pyconfig.initialize(
+        [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+        skip_jax_distributed_system=True,
+        float32_gate_logits=False,
+        **moe_kwargs,
+    )
+    self.assertFalse(cfg_no_grpo.float32_gate_logits)
+    # Dense models are unaffected.
+    cfg_dense = pyconfig.initialize(
+        [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+        skip_jax_distributed_system=True,
+        distill_offline_grpo_advantages_path="gs://bucket/adv.npy",
+        float32_gate_logits=False,
+        packing=False,
+        enable_data_shuffling=False,
+    )
+    self.assertFalse(cfg_dense.float32_gate_logits)
+
+  def test_weight_sparsity_experts_only_layers_valid(self):
+    cfg = pyconfig.initialize(
+        [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+        skip_jax_distributed_system=True,
+        num_experts=4,
+        num_experts_per_tok=2,
+        base_mlp_dim=32,
+        base_moe_mlp_dim=32,
+        base_num_decoder_layers=4,
+        scan_layers=False,
+        use_qwix_quantization=True,
+        weight_sparsity_n=1,
+        weight_sparsity_m=4,
+        weight_sparsity_layers="0-1",
+        weight_sparsity_experts_only_layers="2-3",
+    )
+    with self.subTest(name="whole_layers"):
+      self.assertEqual(cfg.weight_sparsity_layers, "0-1")
+    with self.subTest(name="experts_only_layers"):
+      self.assertEqual(cfg.weight_sparsity_experts_only_layers, "2-3")
+
+  def test_weight_sparsity_experts_only_layers_overlap_rejected(self):
+    with self.assertRaisesRegex(ValueError, "must be disjoint"):
+      pyconfig.initialize(
+          [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+          skip_jax_distributed_system=True,
+          num_experts=4,
+          num_experts_per_tok=2,
+          base_mlp_dim=32,
+          base_moe_mlp_dim=32,
+          base_num_decoder_layers=4,
+          scan_layers=False,
+          use_qwix_quantization=True,
+          weight_sparsity_n=1,
+          weight_sparsity_m=4,
+          weight_sparsity_layers="0-2",
+          weight_sparsity_experts_only_layers="2-3",
+      )
+
+  def test_weight_sparsity_experts_only_layers_dense_model_rejected(self):
+    with self.assertRaisesRegex(ValueError, "num_experts > 1"):
+      pyconfig.initialize(
+          [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+          skip_jax_distributed_system=True,
+          base_num_decoder_layers=4,
+          scan_layers=False,
+          use_qwix_quantization=True,
+          weight_sparsity_n=1,
+          weight_sparsity_m=4,
+          weight_sparsity_experts_only_layers="0-1",
+      )
+
   def test_resolve_model_config_path_priority_and_fallback(self):
     with tempfile.TemporaryDirectory() as tmpdir:
       pkg_dir = os.path.join(tmpdir, "pkg_configs")
@@ -1266,7 +1675,7 @@ assert train._TF_AVAILABLE is False
 
       # Place gemma-2b ONLY in models/deprecated/.
       shutil.copyfile(
-          os.path.join(MAXTEXT_CONFIGS_DIR, "models", "gemma-2b.yml"),
+          os.path.join(MAXTEXT_CONFIGS_DIR, "models", "deprecated", "gemma-2b.yml"),
           os.path.join(deprecated_models_dir, "gemma-2b.yml"),
       )
 
@@ -1381,6 +1790,79 @@ assert train._TF_AVAILABLE is False
     )
     self.assertFalse(cfg_52_unscan_keep.prune_shared_indexers)
 
+  def test_use_fast_index_share_mask_defaults_and_overrides(self):
+    """Verifies use_fast_index_share_mask defaults in base/glm5.1/glm5.2 and CLI override behavior."""
+    base_args = [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()]
+    rl_args = [os.path.join(MAXTEXT_PKG_DIR, "train.py"), os.path.join(MAXTEXT_CONFIGS_DIR, "post_train/rl.yml")]
+
+    cfg_base = pyconfig.initialize(base_args, skip_jax_distributed_system=True)
+    self.assertFalse(cfg_base.use_fast_index_share_mask)
+
+    cfg_51 = pyconfig.initialize(
+        base_args, skip_jax_distributed_system=True, model_name="glm5.1-744b", override_model_config=True
+    )
+    self.assertFalse(cfg_51.use_fast_index_share_mask)
+
+    cfg_52 = pyconfig.initialize(
+        base_args, skip_jax_distributed_system=True, model_name="glm5.2-744b", override_model_config=True
+    )
+    self.assertTrue(cfg_52.use_fast_index_share_mask)
+
+    cfg_52_off = pyconfig.initialize(
+        base_args,
+        skip_jax_distributed_system=True,
+        model_name="glm5.2-744b",
+        override_model_config=True,
+        use_fast_index_share_mask=False,
+    )
+    self.assertFalse(cfg_52_off.use_fast_index_share_mask)
+
+    cfg_51_share_on = pyconfig.initialize(
+        base_args,
+        skip_jax_distributed_system=True,
+        model_name="glm5.1-744b",
+        override_model_config=True,
+        use_index_share=True,
+        index_share_pattern="FS",
+        use_fast_index_share_mask=True,
+    )
+    self.assertTrue(cfg_51_share_on.use_index_share)
+    self.assertTrue(cfg_51_share_on.use_fast_index_share_mask)
+
+    # Non-TPU hardware configs keep glm5.2-744b loadable (runtime falls back to scatter_topk_mask off TPU).
+    for hw in ("cpu", "gpu"):
+      with self.subTest(hardware=hw):
+        cfg_52_non_tpu = pyconfig.initialize(
+            base_args,
+            skip_jax_distributed_system=True,
+            model_name="glm5.2-744b",
+            override_model_config=True,
+            hardware=hw,
+        )
+        self.assertEqual(cfg_52_non_tpu.hardware, hw)
+        self.assertTrue(cfg_52_non_tpu.use_fast_index_share_mask)
+
+    cfg_rl_52 = pyconfig.initialize(
+        rl_args,
+        config_class=pyconfig.types.RLConfig,
+        skip_jax_distributed_system=True,
+        model_name="glm5.2-744b",
+        override_model_config=True,
+        tokenizer_path="tests/assets/tokenizers/tokenizer.llama2",
+    )
+    self.assertTrue(cfg_rl_52.use_fast_index_share_mask)
+
+    cfg_rl_52_off = pyconfig.initialize(
+        rl_args,
+        config_class=pyconfig.types.RLConfig,
+        skip_jax_distributed_system=True,
+        model_name="glm5.2-744b",
+        override_model_config=True,
+        use_fast_index_share_mask=False,
+        tokenizer_path="tests/assets/tokenizers/tokenizer.llama2",
+    )
+    self.assertFalse(cfg_rl_52_off.use_fast_index_share_mask)
+
   def test_glm5_index_share_fast_fail_validations(self):
     """Verifies every fast-fail ValueError invariant for GLM-5 and IndexShare."""
     base_args = [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()]
@@ -1471,6 +1953,35 @@ assert train._TF_AVAILABLE is False
 
     with self.assertRaisesRegex(ValueError, "First layer \\(Layer 0\\) must always be 'F'"):
       init_glm52(base_num_decoder_layers=4, first_num_dense_layers=1, index_share_pattern="SFFF")
+
+    fast_mask_err = r"`use_fast_index_share_mask=True` requires `use_index_share=True`"
+    with self.assertRaisesRegex(ValueError, fast_mask_err):
+      pyconfig.initialize(
+          base_args,
+          skip_jax_distributed_system=True,
+          model_name="glm5.1-744b",
+          override_model_config=True,
+          use_fast_index_share_mask=True,
+      )
+
+    with self.assertRaisesRegex(ValueError, fast_mask_err):
+      init_glm52(use_index_share=False)
+
+    cfg_52_no_share = init_glm52(use_index_share=False, use_fast_index_share_mask=False)
+    self.assertFalse(cfg_52_no_share.use_index_share)
+    self.assertFalse(cfg_52_no_share.use_fast_index_share_mask)
+
+    rl_args = [os.path.join(MAXTEXT_PKG_DIR, "train.py"), os.path.join(MAXTEXT_CONFIGS_DIR, "post_train/rl.yml")]
+    with self.assertRaisesRegex(ValueError, fast_mask_err):
+      pyconfig.initialize(
+          rl_args,
+          config_class=pyconfig.types.RLConfig,
+          skip_jax_distributed_system=True,
+          model_name="glm5.1-744b",
+          override_model_config=True,
+          use_fast_index_share_mask=True,
+          tokenizer_path="tests/assets/tokenizers/tokenizer.llama2",
+      )
 
   def test_glm5_explicit_sharding_fast_fail(self):
     """Verifies `shard_mode='explicit'` fails fast for GLM-5 and IndexShare across MaxTextConfig and RLConfig."""
@@ -1593,6 +2104,61 @@ class WithFieldDefaultsTest(unittest.TestCase):
     keys = pyconfig._with_field_defaults({**self.RL_YAML_KEYS, "skip_jax_distributed_system": True}, types.RLConfig)  # pylint: disable=protected-access
     max_utils.maybe_initialize_jax_distributed_system(keys)
     mock_init.assert_not_called()
+
+
+class ShouldSkipDefaultJaxCacheTest(unittest.TestCase):
+  """Whether `pyconfig.initialize` turns on the default JAX compilation cache (`should_skip_default_jax_cache`)."""
+
+  _DEFAULT_CACHE = types.MaxTextConfig.model_fields["jax_cache_dir"].default
+
+  def _set_cache_dir_calls(self, hardware, jax_cache_dir, process_count):
+    """Runs `pyconfig.initialize` in a distributed job of `process_count` processes; returns the `set_cache_dir` calls."""
+    with (
+        mock.patch.object(pyconfig.jax.distributed, "is_initialized", return_value=True),
+        mock.patch.object(pyconfig.jax, "process_count", return_value=process_count),
+        mock.patch("jax.experimental.compilation_cache.compilation_cache.set_cache_dir") as set_cache_dir,
+    ):
+      pyconfig.initialize(
+          [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+          skip_jax_distributed_system=True,
+          hardware=hardware,
+          jax_cache_dir=jax_cache_dir,
+      )
+    return set_cache_dir.call_args_list
+
+  def test_default_cache_is_skipped_on_multiprocess_gpu(self):
+    for hardware in ("gpu", "gpu_multiprocess"):
+      with self.subTest(hardware=hardware):
+        self.assertEqual(self._set_cache_dir_calls(hardware, self._DEFAULT_CACHE, process_count=2), [])
+
+  def test_default_cache_is_used_on_single_process_gpu(self):
+    calls = self._set_cache_dir_calls("gpu", self._DEFAULT_CACHE, process_count=1)
+    self.assertEqual(calls, [mock.call(os.path.expanduser(self._DEFAULT_CACHE))])
+
+  def test_other_cache_dir_is_used_on_multiprocess_gpu(self):
+    calls = self._set_cache_dir_calls("gpu", "gs://bucket/jax_cache", process_count=2)
+    self.assertEqual(calls, [mock.call("gs://bucket/jax_cache")])
+
+  def test_default_cache_is_used_on_multihost_tpu(self):
+    calls = self._set_cache_dir_calls("tpu", self._DEFAULT_CACHE, process_count=4)
+    self.assertEqual(calls, [mock.call(os.path.expanduser(self._DEFAULT_CACHE))])
+
+  def test_backend_is_not_initialized_without_jax_distributed(self):
+    # Without `jax.distributed.initialize()` (a single-process run, or ahead-of-time compilation, where initializing the
+    # backend can fail), the check must not call `jax.process_count()`.
+    with (
+        mock.patch.object(pyconfig.jax.distributed, "is_initialized", return_value=False),
+        mock.patch.object(pyconfig.jax, "process_count", side_effect=RuntimeError("no backend")) as process_count,
+        mock.patch("jax.experimental.compilation_cache.compilation_cache.set_cache_dir") as set_cache_dir,
+    ):
+      pyconfig.initialize(
+          [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+          skip_jax_distributed_system=True,
+          hardware="gpu",
+          jax_cache_dir=self._DEFAULT_CACHE,
+      )
+    process_count.assert_not_called()
+    self.assertEqual(set_cache_dir.call_args_list, [mock.call(os.path.expanduser(self._DEFAULT_CACHE))])
 
 
 if __name__ == "__main__":

@@ -68,4 +68,5 @@ FROM overlay-pre-training AS overlay-post-training
 # This is a --no-deps install of a tiny local package (~5 files) — <1s.
 # `python3 -m uv` targets the image's own interpreter, like setup.sh does; a bare
 # `uv pip install --python python3` refuses to install outside a virtualenv.
-RUN python3 -m uv pip install --no-deps /deps/src/maxtext/integration/vllm
+RUN python3 -m uv pip install --no-cache --no-deps /deps/src/maxtext/integration/vllm && \
+    rm -rf /root/.cache/pip /root/.cache/uv
