@@ -182,7 +182,7 @@ PIPELINING_FLAGS = " --xla_tpu_iova_dma_chunk_size_bytes=16777216"  # breaks DMA
 
 # Disable bundle-aware CostModel which was causing worse perf b/357103386.
 # Some fusions in the backward pass of the model were 3x slower without this.
-DISABLE_BUNDLE_AWARE_COST_MODEL = " --xla_tpu_use_bundle_aware_cost_model_for_fusions=false"
+DISABLE_BUNDLE_AWARE_COST_MODEL = " --xla_tpu_fusion_cost_model_options=:text:"
 
 # Enable Silent Data Corruption (SDC) Checker
 # SDC Checker will check for chip / ici / hardware corruption events.

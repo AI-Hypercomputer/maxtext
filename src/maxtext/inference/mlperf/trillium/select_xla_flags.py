@@ -18,18 +18,13 @@ Select XLA flag preconfigurations
 # Flags which are manually set.
 xla_flags_manually_selected = {
     "xla_jf_auto_cross_replica_sharding": "False",
-    "xla_tpu_enable_windowed_einsum_for_reduce_scatter": "False",
-    "xla_tpu_enable_windowed_einsum_for_all_gather": "False",
     "xla_tpu_prefer_latch_optimized_rhs_layouts": "True",
 }
 
 # Flags that are autotuned.
 xla_flags_autotuned = {
     "xla_jf_auto_cross_replica_sharding": "false",
-    "xla_tpu_enable_windowed_einsum_for_reduce_scatter": "false",
-    "xla_tpu_enable_windowed_einsum_for_all_gather": "false",
     "xla_tpu_prefer_latch_optimized_rhs_layouts": "true",
-    "xla_tpu_enable_experimental_fusion_cost_model": "false",
     "xla_tpu_dot_dot_fusion_duplicated": "false",
     "xla_tpu_dot_dot_fusion": "true",
     "xla_jf_conv_input_fusion": "true",
@@ -50,7 +45,7 @@ xla_flags_autotuned = {
     "xla_tpu_alternate_memory_benefit_scaling_factor_for_large_buffers": "SQRT",
     "xla_tpu_memory_bound_loop_optimizer_options": "enabled:true",
     "xla_tpu_enable_copy_fusion": "true",
-    "xla_tpu_enable_cross_program_prefetch_freeing": "false",
+    "xla_msa_enable_cross_program_prefetch_freeing": "false",
     "xla_tpu_enable_dot_strength_reduction": "true",
     "xla_tpu_layout_use_dot_grouping": "false",
     "xla_tpu_msa_inefficient_use_to_copy_ratio": "0.5",
