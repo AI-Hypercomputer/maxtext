@@ -20,13 +20,14 @@ import unittest
 from unittest import mock
 
 import jax
+import ml_dtypes
 import numpy as np
 
 from maxtext.weights import ops
 from maxtext.weights import plan as w_plan
 from maxtext.weights.errors import PlanError
 from maxtext.weights.layout import Layout, LayoutRule, LeafSpec, Names, ScanInfo
-from maxtext.weights.rules import Add, Concat, Drop, Synthesize, Tie, Transpose, WeightConverter, WeightRenaming
+from maxtext.weights.rules import Add, Concat, Drop, Reshape, Synthesize, Tie, Transpose, WeightConverter, WeightRenaming
 
 
 def _leaf(shape: tuple[int, ...], dtype: np.dtype = np.dtype(np.float32), sharding=None) -> LeafSpec:
@@ -680,6 +681,262 @@ class BuildPlanCoalescingTest(unittest.TestCase):
             "params-decoder-layers_1-wo_scale",
         },
     )
+
+
+class BuildPlanTracingAndGuardsTest(unittest.TestCase):
+  """Tests Steps 5a, 5b, and 6: casts, representative eval_shape, byte/group limits, dst.leaves."""
+
+  def test_pre_post_casts_fp8_upcast_explicit_precedence_and_m_to_1_heterogeneous(self):
+    bf16, f16, f32, fp8 = (
+        np.dtype(ml_dtypes.bfloat16),
+        np.dtype(np.float16),
+        np.dtype(np.float32),
+        np.dtype(ml_dtypes.float8_e4m3fn),
+    )
+    # 1. fp8_source_upcast advances running dtype to f32 before src.dtype_policy casts to bf16.
+    seen: list[np.dtype] = []
+
+    def src_pol(_sk, _dk, dt):
+      seen.append(dt)
+      return bf16
+
+    p_up = w_plan.build_plan(
+        [WeightRenaming("mt.w", "hf.w")],
+        Layout(names=Names.MAXTEXT, leaves={"mt.w": _leaf((4, 4), fp8)}, fp8_source_upcast=True, dtype_policy=src_pol),
+        Layout(names=Names.HF),
+    )
+    self.assertEqual(seen, [f32])
+    self.assertEqual(p_up.targets["hf.w"].dtype, bf16)
+
+    # 2. M->1 heterogeneous src dtypes get single-source __tmp__: pre-casts before concat.
+    p_m1 = w_plan.build_plan(
+        [WeightConverter(("mt.a", "mt.b"), "hf.ab", [Concat(0, (2, 2))])],
+        Layout(
+            names=Names.MAXTEXT,
+            leaves={"mt.a": _leaf((2, 4), f16), "mt.b": _leaf((2, 4), bf16)},
+            dtype_policy=lambda _s, _d, _dt: f32,
+        ),
+        Layout(names=Names.HF),
+    )
+    self.assertEqual(p_m1.targets["hf.ab"], LeafSpec((4, 4), f32))
+    self.assertEqual(len(p_m1.groups[0].stages), 3)
+
+    # 3. Explicit dst cast (incl. short alias bf16 across __tmp__: ancestor) & quantize_fp8 win over dst.dtype_policy.
+    dst_rule = Layout(
+        names=Names.HF,
+        rules=(
+            LayoutRule(("hf.a",), (f"{ops.TMP_KEY_PREFIX}c",), ({"cast": {"src_dtype": "fp32", "dst_dtype": "bf16"}},)),
+            LayoutRule((f"{ops.TMP_KEY_PREFIX}c",), ("vllm.a",), ()),
+            LayoutRule(
+                ("hf.b",),
+                ("vllm.bq", "vllm.bs"),
+                ({"quantize_fp8": {"channel_axis": 0, "fp8_dtype": "float8_e4m3fn"}},),
+            ),
+            LayoutRule(("hf.c",), ("vllm.c0", "vllm.c1"), ({"split": {"axis": 0, "sizes": [2, 2]}},)),
+        ),
+        dtype_policy=lambda _s, dk, _dt: f16 if dk == ("vllm.c0",) else f32,
+    )
+    p_dst = w_plan.build_plan(
+        [WeightRenaming("mt.a", "hf.a"), WeightRenaming("mt.b", "hf.b"), WeightRenaming("mt.c", "hf.c")],
+        Layout(
+            names=Names.MAXTEXT,
+            leaves={"mt.a": _leaf((4, 4), bf16), "mt.b": _leaf((4, 4), f32), "mt.c": _leaf((4, 4), bf16)},
+        ),
+        dst_rule,
+    )
+    self.assertEqual(p_dst.targets["vllm.a"].dtype, bf16)
+    self.assertEqual(p_dst.targets["vllm.bq"].dtype, fp8)
+    self.assertEqual(p_dst.targets["vllm.bs"].dtype, f32)
+    self.assertEqual(p_dst.targets["vllm.c0"].dtype, f16)
+    self.assertEqual(p_dst.targets["vllm.c1"].dtype, f32)
+
+  def test_dtype_boundary_guards_and_identity_fp8_cast_elision(self):
+    fp8, f32, i32, f64, b_dt = (
+        np.dtype(ml_dtypes.float8_e4m3fn),
+        np.dtype(np.float32),
+        np.dtype(np.int32),
+        np.dtype(np.float64),
+        np.dtype(np.bool_),
+    )
+    # Identity FP8 cast is allowed and elided.
+    p_id = w_plan.build_plan(
+        [WeightRenaming("mt.w", "hf.w")],
+        Layout(names=Names.MAXTEXT, leaves={"mt.w": _leaf((4, 4), fp8)}),
+        Layout(
+            names=Names.HF,
+            rules=(
+                LayoutRule(
+                    ("hf.w",), ("vllm.w",), ({"cast": {"src_dtype": "float8_e4m3fn", "dst_dtype": "float8_e4m3fn"}},)
+                ),
+            ),
+        ),
+    )
+    self.assertEqual(p_id.targets["vllm.w"].dtype, fp8)
+    self.assertEqual(p_id.groups[0].stages[0].ops, ())
+
+    # Disallowed crossings: FP8->f32 without fp8_source_upcast, f32->FP8, int/bool/f64->f32, FP8->quantize_fp8.
+    bad_cases = [
+        (fp8, f32, ()),
+        (f32, fp8, ()),
+        (i32, f32, ()),
+        (b_dt, f32, ()),
+        (f64, f32, ()),
+        (fp8, None, ({"quantize_fp8": {"channel_axis": 0, "fp8_dtype": "float8_e4m3fn"}},)),
+    ]
+    for src_dt, dst_dt, extra_ops in bad_cases:
+      dst_layout = Layout(
+          names=Names.HF,
+          rules=(LayoutRule(("hf.w",), ("vllm.w", "vllm.s"), extra_ops),) if extra_ops else (),
+          dtype_policy=(lambda _s, _d, _c, t=dst_dt: t) if dst_dt is not None else None,
+      )
+      with self.assertRaises(PlanError) as ctx:
+        w_plan.build_plan(
+            [WeightRenaming("mt.w", "hf.w")],
+            Layout(names=Names.MAXTEXT, leaves={"mt.w": _leaf((4, 4), src_dt)}),
+            dst_layout,
+        )
+      self.assertEqual(ctx.exception.kind, "dtype_mismatch")
+
+  def test_dst_tail_casts_only_last_writer_and_stay_in_stage_order(self):
+    f32, f16, bf16 = np.dtype(np.float32), np.dtype(np.float16), np.dtype(ml_dtypes.bfloat16)
+    src = Layout(names=Names.MAXTEXT, leaves={"mt.w": _leaf((4, 6))})
+    fam = [WeightRenaming("mt.w", "hf.w")]
+
+    # In-place hf.w -> hf.w after the family rule: only the last writer is cast.
+    inplace_dst = Layout(
+        names=Names.HF,
+        rules=(LayoutRule(("hf.w",), ("hf.w",), ({"transpose": {"axes": [1, 0]}},)),),
+        dtype_policy=lambda _s, _d, _dt: bf16,
+    )
+    inplace = w_plan.build_plan(fam, src, inplace_dst)
+    casts = [sum("cast" in op for op in st.ops) for st in inplace.groups[0].stages]
+    self.assertEqual((sum(casts), casts[-1]), (1, 1))
+    self.assertEqual((inplace.targets["hf.w"].shape, inplace.targets["hf.w"].dtype), ((6, 4), bf16))
+
+    # One split branch needs a tail cast while its sibling feeds a later stage: stages stay in dependency order.
+    split_dst = Layout(
+        names=Names.HF,
+        rules=(
+            LayoutRule(("hf.w",), ("__tmp__:a", "__tmp__:b"), ({"split": {"axis": 0, "sizes": [2, 2]}},)),
+            LayoutRule(("__tmp__:a",), ("out.a",), ()),
+            LayoutRule(("__tmp__:b",), ("out.b",), ({"transpose": {"axes": [1, 0]}},)),
+        ),
+        dtype_policy=lambda _s, dk, _dt: f16 if dk == ("out.a",) else None,
+    )
+    split = w_plan.build_plan(fam, src, split_dst)
+    grp = split.groups[0]
+    available = set(grp.sources)
+    for st in grp.stages:
+      self.assertLessEqual(set(st.source_keys), available)
+      available |= set(st.target_keys)
+    self.assertEqual((split.targets["out.a"].shape, split.targets["out.a"].dtype), ((2, 6), f16))
+    self.assertEqual((split.targets["out.b"].shape, split.targets["out.b"].dtype), ((6, 2), f32))
+
+  def test_wire_op_shape_failure_wraps_as_shape_mismatch(self):
+    # Wire-op shape failure wraps as shape_mismatch even when dst.leaves is None.
+    with self.assertRaises(PlanError) as ctx:
+      w_plan.build_plan(
+          [WeightConverter("mt.w", "hf.w", [Reshape((8, 8), (64,))])],
+          Layout(names=Names.MAXTEXT, leaves={"mt.w": _leaf((4, 4))}),
+          Layout(names=Names.HF),
+      )
+    self.assertEqual(ctx.exception.kind, "shape_mismatch")
+
+  def _stacked_plan(self, axis, *, extra_targets=(), src_policy=None, dst_policy=None):
+    """Plans three (4, 6) HF layers stacked into `mt.s` (and `extra_targets`) as one `scanned_target_host` group."""
+    keys = ("mt.l0", "mt.l1", "mt.l2")
+    src = Layout(names=Names.HF, leaves={f"hf.l{i}": _leaf((4, 6)) for i in range(3)}, dtype_policy=src_policy)
+    stacks = tuple(LayoutRule(keys, (t,), ({"stack": {"axis": axis}},)) for t in ("mt.s", *extra_targets))
+    dst = Layout(names=Names.MAXTEXT, rules=stacks, dtype_policy=dst_policy)
+    plan = w_plan.build_plan([WeightRenaming(f"mt.l{i}", f"hf.l{i}") for i in range(3)], src, dst)
+    self.assertEqual(plan.groups[0].mode, "scanned_target_host")
+    return plan
+
+  def test_scanned_target_lifts_negative_axis_and_checks_every_slice_and_target(self):
+    f32, bf16 = np.dtype(np.float32), np.dtype(ml_dtypes.bfloat16)
+    # Same shapes as np.stack of three (4, 6) arrays.
+    for axis, shape in ((-1, (4, 6, 3)), (-3, (3, 4, 6)), (1, (4, 3, 6))):
+      self.assertEqual(self._stacked_plan(axis).targets["mt.s"].shape, shape)
+    # Two targets reading one slice slot both get the destination cast.
+    shared = self._stacked_plan(0, extra_targets=("mt.b",), dst_policy=lambda _s, _d, _dt: bf16)
+    self.assertEqual({k: v.dtype for k, v in shared.targets.items()}, {"mt.s": bf16, "mt.b": bf16})
+    bad_calls = [
+        ("shape_mismatch", {"axis": 5}),
+        ("shape_mismatch", {"axis": -4}),
+        ("dtype_mismatch", {"axis": 0, "src_policy": lambda sk, _d, _dt: bf16 if sk == ("hf.l0",) else f32}),
+        (
+            "dtype_mismatch",
+            {"axis": 0, "extra_targets": ("mt.b",), "dst_policy": lambda _s, dk, _dt: bf16 if dk == ("mt.s",) else f32},
+        ),
+    ]
+    for kind, kwargs in bad_calls:
+      with self.subTest(kwargs=kwargs), self.assertRaises(PlanError) as ctx:
+        self._stacked_plan(**kwargs)
+      self.assertEqual(ctx.exception.kind, kind)
+
+  def test_bad_source_shapes_ops_and_dtypes_raise_plan_error(self):
+    def scanned_src(shape, axis, num_layers):
+      keys = tuple(f"mt.l{i}" for i in range(num_layers))
+      rule = LayoutRule(keys, ("mt.layers",), ({"stack": {"axis": axis}},))
+      return [WeightRenaming(k, f"hf.{k}") for k in keys], Layout(
+          names=Names.MAXTEXT, leaves={"mt.layers": _leaf(shape)}, rules=(rule,)
+      )
+
+    def one_rule(leaves, target_keys, op):
+      fam = [WeightRenaming(k, f"hf.{k}") for k in leaves]
+      rule = LayoutRule(tuple(f"hf.{k}" for k in leaves), target_keys, (op,))
+      return fam, Layout(names=Names.MAXTEXT, leaves=leaves), Layout(names=Names.HF, rules=(rule,))
+
+    w44 = {"mt.w": _leaf((4, 4))}
+    untyped = Layout(names=Names.MAXTEXT, leaves={"mt.w": LeafSpec((4, 4), None)})
+    bad_calls = [
+        ("shape_mismatch", (*scanned_src((2, 4, 4), 0, 4), Layout(names=Names.HF))),  # 2 slices stored, 4 named
+        ("shape_mismatch", (*scanned_src((2, 4, 6), 5, 2), Layout(names=Names.HF))),  # unstack axis out of range
+        ("shape_mismatch", one_rule(w44, ("o.a", "o.b"), {"split": {"axis": 5, "sizes": [2, 2]}})),
+        ("shape_mismatch", one_rule(w44, ("o.a", "o.b"), {"split": {"axis": 0, "sizes": [1, 1, 2]}})),
+        (
+            "shape_mismatch",
+            one_rule({"mt.a": _leaf((2, 4)), "mt.b": _leaf((2, 5))}, ("o.ab",), {"concat": {"axis": 0, "sizes": [2, 2]}}),
+        ),
+        ("invalid_rule", ([WeightRenaming("mt.w", "hf.w")], untyped, Layout(names=Names.HF))),
+    ]
+    for idx, (kind, args) in enumerate(bad_calls):
+      with self.subTest(case=idx), self.assertRaises(PlanError) as ctx:
+        w_plan.build_plan(*args)
+      self.assertEqual(ctx.exception.kind, kind)
+    # A correctly sized scanned source still coalesces, including a negative unstack axis.
+    ok = w_plan.build_plan(*scanned_src((4, 6, 2), -1, 2), Layout(names=Names.HF))
+    self.assertEqual({k: v.shape for k, v in ok.targets.items()}, {"hf.mt.l0": (4, 6), "hf.mt.l1": (4, 6)})
+
+  def test_peak_bytes_count_tensors_alive_next_to_the_running_stage(self):
+    src = Layout(names=Names.MAXTEXT, leaves={"mt.w": _leaf((4, 6))})  # 96 bytes of float32
+    branching = Layout(
+        names=Names.HF,
+        rules=(
+            LayoutRule(("hf.w",), ("__tmp__:a", "__tmp__:b"), ({"split": {"axis": 0, "sizes": [2, 2]}},)),
+            LayoutRule(("__tmp__:a",), ("out.a",), ({"repeat": {"axis": 0, "times": 4}},)),
+            LayoutRule(
+                ("__tmp__:b",),
+                ("out.b",),
+                ({"repeat": {"axis": 0, "times": 4}}, {"unrepeat": {"axis": 0, "times": 4}}),
+            ),
+        ),
+    )
+    tail_cast = Layout(names=Names.HF, dtype_policy=lambda _s, _d, _dt: np.dtype(np.float16))
+    peaks: list[int] = []
+    trace_group = w_plan._trace_group  # pylint: disable=protected-access
+
+    def record_peak(*args):
+      grp, peak = trace_group(*args)
+      peaks.append(peak)
+      return grp, peak
+
+    with mock.patch.object(w_plan, "_trace_group", record_peak):
+      w_plan.build_plan([WeightRenaming("mt.w", "hf.w")], src, branching)
+      w_plan.build_plan([WeightRenaming("mt.w", "hf.w")], src, tail_cast)
+    # The second half grows to 192 mid-stage next to the stored leaf (96) and the first output (192).
+    # The float16 tail cast writes 48 bytes while the 96-byte leaf is still allocated.
+    self.assertEqual(peaks, [480, 144])
 
 
 if __name__ == "__main__":
