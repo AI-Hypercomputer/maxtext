@@ -15,6 +15,7 @@
 # pylint: disable=bare-except, consider-using-generator
 """Utils that are only interesting for training in MaxText."""
 
+import contextlib
 import subprocess
 import threading
 import time
@@ -422,6 +423,24 @@ class _ReorderedDataIterator:
     self.data_iterator.close()
 
 
+def close_data_iterators(*iterators) -> None:
+  """Closes those of `iterators` (or of lists of them) that hold workers or threads, e.g. Grain's; others need not."""
+  for iterator in iterators:
+    if isinstance(iterator, list):
+      close_data_iterators(*iterator)
+    elif isinstance(iterator, _ReorderedDataIterator):
+      close_data_iterators(iterator.data_iterator)
+    elif isinstance(
+        iterator,
+        (
+            multihost_dataloading.MultiHostDataLoadIterator,
+            multihost_dataloading.RemoteIterator,
+            multihost_dataloading.RemoteIteratorWrapper,
+        ),
+    ):
+      iterator.close()
+
+
 def _reorder_data_iterator_for_loader(reorder_fn, data_iterator):
   """Wraps the data iterator, or each element of an iterator list, with the reorder view."""
   if isinstance(data_iterator, list):
@@ -558,10 +577,12 @@ def setup_train_loop(config, recorder, devices=None, elastic_retry_cache=None, m
       if checkpoint_step is not None:
         validate_completed_steps(checkpoint_step + 1, config.steps)
 
-  with maybe_record_goodput(recorder, GoodputEvent.TRAINING_PREPARATION):
+  with maybe_record_goodput(recorder, GoodputEvent.TRAINING_PREPARATION), contextlib.ExitStack() as close_on_failure:
     data_iterator, eval_data_iterator, data_loader, rampup_manager = create_train_data(
         config, mesh, recorder, checkpoint_manager
     )
+    # A setup that fails from here on (e.g. on a slice-down in the state init) closes them: the caller never gets them.
+    close_on_failure.callback(close_data_iterators, data_iterator, eval_data_iterator)
 
     shaped_batch = maxtext_utils.get_shaped_batch(config)
     max_utils.maybe_bootstrap_te_moe(config, mesh, shaped_batch)
@@ -656,6 +677,7 @@ def setup_train_loop(config, recorder, devices=None, elastic_retry_cache=None, m
           mesh,
           logical_annotations_params,
       )
+    close_on_failure.pop_all()
 
   if config.enable_diloco:
     # Don't merge the DiLoCoTrainState into the plain-model graphdef. The inner

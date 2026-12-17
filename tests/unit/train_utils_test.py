@@ -188,6 +188,40 @@ class TestReorderedDataIterator(unittest.TestCase):
     self.assertEqual(_CountingLoader.builds, 4)
 
 
+class TestCloseDataIteratorsOnFailedSetup(unittest.TestCase):
+  """A setup that fails after building its data iterators closes them: the caller never gets them to close."""
+
+  # pylint: disable=protected-access
+
+  @staticmethod
+  def _grain_like():
+    return mock.create_autospec(multihost_dataloading.MultiHostDataLoadIterator, instance=True)
+
+  def test_closes_iterators_with_workers_in_lists_and_reorder_views(self):
+    iterators = [self._grain_like() for _ in range(3)]
+    view = train_utils._ReorderedDataIterator(lambda batch: batch, iterators[2])
+    synthetic = train_utils._ReorderedDataIterator(lambda batch: batch, _FakeIterator([1]))  # Nothing to close.
+    train_utils.close_data_iterators(iterators[0], [iterators[1], synthetic], view, None)
+    self.assertEqual([it.close.call_count for it in iterators], [1, 1, 1])
+
+  def test_a_setup_that_fails_after_building_its_data_closes_it(self):
+    data, eval_data = self._grain_like(), self._grain_like()
+    slice_down = jax.errors.JaxRuntimeError("DATA_LOSS: a slice went down during the state init (injected)")
+    with contextlib.ExitStack() as stack:
+      for target, name, value in (
+          (train_utils, "create_init_state_fn", mock.Mock(return_value=(None, None))),
+          (train_utils, "create_checkpoint_manager", mock.Mock(return_value=None)),
+          (train_utils, "create_train_data", mock.Mock(return_value=(data, eval_data, MagicMock(), None))),
+          (train_utils.maxtext_utils, "get_shaped_batch", mock.Mock()),
+          (train_utils.max_utils, "maybe_bootstrap_te_moe", mock.Mock()),
+          (train_utils.maxtext_utils, "setup_training_state", mock.Mock(side_effect=slice_down)),
+      ):
+        stack.enter_context(mock.patch.object(target, name, value))
+      with self.assertRaisesRegex(jax.errors.JaxRuntimeError, "state init"):
+        train_utils.setup_train_loop(SimpleNamespace(init_weights_seed=0), None, mesh=MagicMock())
+    self.assertEqual((data.close.call_count, eval_data.close.call_count), (1, 1))
+
+
 class TestEvalCachePrefill(unittest.TestCase):
   """Tests for start_eval_cache_prefill (eval_cache_prefill_in_background)."""
 

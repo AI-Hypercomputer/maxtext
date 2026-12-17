@@ -98,10 +98,10 @@ slices. Every healthy learner serves recoveries at its step boundaries. If the s
 fragment because the participant went offline or its host went down, it merges without it and takes it offline; the
 syncer clock (which stays monotonic) still counts the dropped envelope as merged, so the budget counts up to one sync
 period of lost work per drop. A slice-down while a learner sets up takes it offline too: it waits for all of its
-slices and sets up again, as a learner that sets up late (`Learner._set_up`). Not recovered: a failure during the setup
-of a learner restored from its own checkpoint, every learner down at once, and a colocated syncer's loss, i.e. of the
-CPUs of learner 0 (or, with `threaded_diloco_replicate_outer_step`, of any learner), which takes the outer state down;
-a dedicated syncer outlives every learner.
+slices and sets up again, offline until its handshake, as a learner that sets up late (`Learner._set_up`). Not
+recovered: a failure during the setup of a learner restored from its own checkpoint, every learner down at once, and a
+colocated syncer's loss, i.e. of the CPUs of learner 0 (or, with `threaded_diloco_replicate_outer_step`, of any
+learner), which takes the outer state down; a dedicated syncer outlives every learner.
 
 Elastic resize (`diloco_learner_allowed_slice_counts`, with per-learner elasticity): a slice-down that leaves a
 learner an allowed count of healthy slices shrinks it in place. It goes on training on them with its own state,
@@ -1940,19 +1940,20 @@ class Learner:
   def _set_up(self) -> "_TrainLoop":
     """`_start`, again after each slice-down of this learner's own devices it recovers from (`admit_recovery`).
 
-    Meanwhile it is offline (`quarantine`), so that quorums and the seed do not wait for it, until all of its slices are
-    healthy: set up on fewer, its fragments would not have its full-size wire layout. It then comes back and sets up
-    again as a learner that sets up late, which catches up from the newest P updates, or recovers from a peer if its
-    mailbox reset dropped updates. One the restored snapshot omitted comes back through its peer recovery instead. A
-    learner restored from its own checkpoint does not retry: the syncer replays its in-flight updates, which going
-    offline would lose.
+    It goes offline (`quarantine`), waits until all of its slices are healthy (set up on fewer, its fragments would not
+    have its full-size wire layout) and sets up again, still offline while it builds its state and compiles, so that
+    quorums and the seed do not wait for it. It comes back right before its startup handshake (`_start`), as a learner
+    that sets up late, which catches up from the newest P updates, or recovers from a peer if its mailbox reset dropped
+    updates. One the restored snapshot omitted comes back through its peer recovery instead. A learner restored from its
+    own checkpoint does not retry: the syncer replays its in-flight updates, which going offline would lose.
 
     Raises:
       _RunComplete: The syncer decided its last outer step while it waited for its slices.
     """
+    retry = False
     while True:
       try:
-        return self._start()
+        return self._start(retry)
       except BaseException as e:  # pylint: disable=broad-exception-caught
         restored = self.restore is not None and self.learner_idx not in self.restore.omitted
         if restored or not self.admit_recovery(e):
@@ -1965,27 +1966,31 @@ class Learner:
           raise_if_aborted=self._raise_if_stopped,
           slice_counts=(self.elastic.total_slices,),
       )
-      if self.restore is None:
-        self._rejoin()
+      retry = True
 
-  def _start(self) -> "_TrainLoop":
+  def _start(self, retry: bool = False) -> "_TrainLoop":
     """Sets up this learner's state, steps, transfers and logger; returns its train loop once the syncer has seeded.
 
     A restarted learner restores its train state and data iterator from its checkpoint, unless the snapshot omitted it.
+    On a `retry` after a slice-down during its setup (`_set_up`), it is offline until right before its handshake.
     """
     config = self.config
     restored = self.restore is not None and self.learner_idx not in self.restore.omitted
-    with self.on_mesh():
+    with self.on_mesh(), contextlib.ExitStack() as close_on_failure:
       # setup_train_loop is not safe to run concurrently; its Orbax loads (a warm start, LoRA adapters) take the
       # process-wide Orbax lock, as the other threads' coordinated checkpoints do. Held for the whole setup, as those
-      # loads are deep inside it: a learner that sets up late (minimum_ready) holds the others' saves meanwhile, once.
+      # loads are deep inside it: a learner that sets up late (minimum_ready), or again after a slice-down, holds the
+      # others' saves meanwhile.
       with self.init_lock, coordinated_checkpointing.orbax_process_lock():
-        # Goodput of the setup is recorded once per job, by learner 0; its data loader's follows the run's outputs.
-        recorder = self.goodput_recorder if self.learner_idx == 0 else None
+        # Goodput of the setup is recorded once per job, by learner 0 on its first setup; its data loader's follows the
+        # run's outputs.
+        recorder = self.goodput_recorder if self.learner_idx == 0 and not retry else None
         setup = train_utils.setup_train_loop(config, recorder, mesh=self.mesh)
       _, _, state_mesh_shardings, _, _, lr_schedule, data_iterator, data_loader, rampup_manager, eval_iterator, state = (
           setup
       )
+      # A setup that fails from here on closes them (e.g. Grain's workers): a retry builds new ones.
+      close_on_failure.callback(train_utils.close_data_iterators, data_iterator, eval_iterator)
       params_shardings, state_mesh_shardings = sharding.maybe_update_params_sharding_with_opt(
           config, state_mesh_shardings
       )
@@ -2020,6 +2025,9 @@ class Learner:
       self._wire = transfer.wire_layout
       self._full_size_steps = (p_train_step, p_eval_step, transfer)
       snapshots = self._snapshot_store(transfer, params)
+      if retry and self.restore is None:
+        # Back online once it is all but set up, before its handshake: the seed may need it, if no other learner is up.
+        self._rejoin()
       start_ts = self._handshake(params, manipulator, transfer)
       start_step, start_seen, start_last_sent = 0, INITIAL_STEP, UNINITIALIZED_STEP
       if meta is not None:
@@ -2029,6 +2037,7 @@ class Learner:
       logger = metric_logger.MetricLogger(config=config, learning_rate_schedule=lr_schedule)
       logger.write_setup_info_to_tensorboard(params)
       del params
+      close_on_failure.pop_all()
 
     return _TrainLoop(
         self,

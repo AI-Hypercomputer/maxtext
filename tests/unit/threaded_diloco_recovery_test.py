@@ -142,10 +142,11 @@ class _Run:
   learner to {index of its train step call: error}, and `setup_failures` to the error of its first setup; a slice-down
   error also takes the learner's fake slice down, until the syncer has decided `outage` outer steps with the learner
   offline (and `_may_return` allows it). `data_ends` maps a learner to the number of batches its training data holds;
-  `log_failures` maps a learner to {train step: error its logging thread raises when it writes that step}. While a learner recovers (its slices
-  are back, or it needs no slices), and until its first send once it rejoined, the other learners hold at their step
-  boundaries, applying updates and serving recoveries as when blocked, so that the run cannot complete its budget
-  without it (unless not `hold`). `stall` = (learner, call) holds that learner's call until the syncer has decided
+  `log_failures` maps a learner to {train step: error its logging thread raises when it writes that step}. With
+  `resetup_decisions`, a learner's second setup waits until the syncer has decided that many more outer steps. While a
+  learner recovers (its slices are back, or it needs no slices), and until its first send once it rejoined, the other
+  learners hold at their step boundaries, applying updates and serving recoveries as when blocked, so that the run
+  cannot complete its budget without it (unless not `hold`). `stall` = (learner, call) holds that learner's call until the syncer has decided
   P + 1 more outer steps, then clears its mailbox (right before its next receive), as a reset would.
 
   Attributes:
@@ -159,6 +160,8 @@ class _Run:
     logged: Learner -> train steps it handed to its logger.
     written: Learner -> train steps its own logger wrote (one step late: the logger holds the latest back).
     calls, batches, setups: Learner -> train step calls (including failed ones), batches loaded and setups begun.
+    resetup_progress: Learner -> outer steps the syncer decided while its second setup waited for them.
+    setup_recorders: Learner -> the goodput recorder it passed to each of its setups.
     events: (event, learner) per withdrawal, offline mark, mailbox reset, recovery and online mark, in order.
     slice_waits: Learner -> how many times it waited for its slices.
     start_keys: Learner -> the outer step each of its prefetch threads read past.
@@ -166,9 +169,19 @@ class _Run:
   """
 
   def __init__(
-      self, test, failures=None, outage=3, stall=None, hold=True, setup_failures=None, data_ends=None, log_failures=None
+      self,
+      test,
+      failures=None,
+      outage=3,
+      stall=None,
+      hold=True,
+      setup_failures=None,
+      data_ends=None,
+      log_failures=None,
+      resetup_decisions=0,
   ):
     self._test = test
+    self._resetup_decisions = resetup_decisions
     self._failures = failures or {}
     self._data_ends = data_ends or {}
     self._log_failures = log_failures or {}
@@ -187,7 +200,7 @@ class _Run:
     self.decisions, self.quarantines, self.rejoins, self.recoveries, self.served = [], [], [], [], []
     self.sends, self.loops, self.logged, self.written, self.start_keys = (collections.defaultdict(list) for _ in range(5))
     self.calls, self.batches, self.slice_waits = collections.Counter(), collections.Counter(), collections.Counter()
-    self.setups = collections.Counter()
+    self.setups, self.resetup_progress, self.setup_recorders = collections.Counter(), {}, collections.defaultdict(list)
     self.events, self.published_before_pull = [], []
 
   def _wait_for_decisions(self, num_more):
@@ -231,16 +244,23 @@ class _Run:
 
       return call
 
-    def setup_train_loop(config, *args, **kwargs):
+    def setup_train_loop(config, recorder, *args, **kwargs):
       idx = config.data_replica_index
       self.setups[idx] += 1
+      self.setup_recorders[idx].append(recorder)
       error = self._setup_failures.pop(idx, None)
       if error is not None:
         if isinstance(error, jax.errors.JaxRuntimeError):
           with self._cv:
             self._down[idx] = None
         raise error
-      return real_setup(config, *args, **kwargs)
+      if self.setups[idx] == 2 and self._resetup_decisions:
+        with self._cv:
+          start = len(self.decisions)
+          target = start + self._resetup_decisions
+          self._cv.wait_for(lambda: len(self.decisions) >= target or self._budget_done, timeout=_TIMEOUT_SECONDS)
+          self.resetup_progress[idx] = len(self.decisions) - start
+      return real_setup(config, recorder, *args, **kwargs)
 
     def jit_train_and_eval_step(config, *args, **kwargs):
       p_train, p_eval = real_jit(config, *args, **kwargs)
@@ -754,25 +774,40 @@ class RecoveryEndToEndTest(parameterized.TestCase):
       self.assertEqual({phase for phase, step, _ in run.goodput[learner] if step}, phases, f"learner {learner}")
       self.assertEqual({phase for phase, _, loader in run.goodput[learner] if loader}, phases, f"learner {learner}")
 
-  def test_slice_down_during_setup_takes_the_learner_offline_until_it_sets_up_again(self):
-    run = _Run(self, setup_failures={1: _slice_down(1)}).run("steps=12", *_ELASTIC)
-    # Learner 1 went offline while it set up, waited for all of its slices, then came back and set up again.
-    self.assertEqual((run.quarantines[0][0], type(run.quarantines[0][1])), (1, jax.errors.JaxRuntimeError))
-    self.assertEqual((run.setups, run.slice_waits), ({0: 1, 1: 2, 2: 1}, {1: 1}))
-    self.assertEqual(run.rejoins[0][0], 1)
+  @parameterized.named_parameters(("learner_0", 0), ("learner_1", 1))
+  def test_slice_down_during_setup_takes_the_learner_offline_until_it_sets_up_again(self, failed):
+    self.enter_context(mock.patch.object(train, "create_goodput_recorder", lambda config: mock.Mock(name="recorder")))
+    run = _Run(self, setup_failures={failed: _slice_down(failed)}).run("steps=12", *_ELASTIC)
+    # It went offline while it set up, waited for all of its slices, then came back and set up again.
+    self.assertEqual((run.quarantines[0][0], type(run.quarantines[0][1])), (failed, jax.errors.JaxRuntimeError))
+    self.assertEqual(run.setups, {i: 1 + (i == failed) for i in range(_NUM_LEARNERS)})
+    self.assertEqual((run.slice_waits, run.rejoins[0][0]), ({failed: 1}, failed))
+    # Learner 0 records the goodput of its setup once, not again when it sets up a second time.
+    self.assertEqual([recorder is not None for recorder in run.setup_recorders[failed]], [failed == 0, False])
     # Set up late, it caught up, or recovered from a peer if its mailbox reset had dropped updates.
     for learner, cause, _ in run.quarantines[1:]:
-      self.assertEqual((learner, type(cause)), (1, threaded_diloco._PeerRecoveryNeeded))  # pylint: disable=protected-access
+      self.assertEqual((learner, type(cause)), (failed, threaded_diloco._PeerRecoveryNeeded))  # pylint: disable=protected-access
     self.assertLen(run.quarantines, len(run.rejoins))
     # The others and the syncer kept going without it (M = 2), and merged it once it was back.
-    during = run.offline_decisions(1)
+    during = run.offline_decisions(failed)
     self.assertGreaterEqual(len(during), 3)  # Its outage.
+    others = [i for i in range(_NUM_LEARNERS) if i != failed]
     for decision in during:
-      self.assertEqual(sorted(decision.participating_envelopes), [0, 2])
-    self.assertTrue(any(1 in d.participating_envelopes for d, _ in run.decisions[run.rejoins[-1][1] :]))
+      self.assertEqual(sorted(decision.participating_envelopes), others)
+    self.assertTrue(any(failed in d.participating_envelopes for d, _ in run.decisions[run.rejoins[-1][1] :]))
     budget = policy_lib.ContinuationBudget(policy_lib.CompletionMode.LEARNER_STEPS, _NUM_LEARNERS * 12)
     self.assertTrue(budget.is_complete(run.decisions[-1][0].syncer_ts))
     self._assert_monotonic_syncer_clock(run)
+
+  def test_the_others_keep_deciding_while_a_learner_sets_up_again(self):
+    """With diloco_min_ready_learners=0 every online learner is in each quorum: one that sets up again is offline."""
+    run = _Run(self, setup_failures={1: _slice_down(1)}, hold=False, resetup_decisions=3)
+    run.run("steps=12", "diloco_min_ready_learners=0", *_ELASTIC)
+    self.assertEqual((run.setups[1], run.slice_waits), (2, {1: 1}))
+    self.assertGreaterEqual(run.resetup_progress[1], 3)  # Online during its setup, it would have held up every quorum.
+    self.assertEqual(run.rejoins[0][0], 1)
+    budget = policy_lib.ContinuationBudget(policy_lib.CompletionMode.LEARNER_STEPS, _NUM_LEARNERS * 12)
+    self.assertTrue(budget.is_complete(run.decisions[-1][0].syncer_ts))
 
   def test_fatal_error_during_setup_still_aborts_the_run(self):
     with self.assertRaisesRegex(RuntimeError, "injected setup failure"):
