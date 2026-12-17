@@ -29,9 +29,9 @@
 #   JAX_VERSION: JAX version of the base image. Defaults to the version in REQUIREMENTS_FILE.
 #                The base image pins jax and jaxlib, so it must match the JAX version of the trainer image.
 #   BASE_IMAGE_REPO: Repository of the sidecar base image. It must belong to the same image family as the
-#                    Pathways server the job runs, or the server fails to connect to the sidecar (UNIMPLEMENTED):
-#                      .../pathways/server       -> .../pathways-colocated-python/sidecar (default)
-#                      .../cloud-pathways/server -> .../cloud-pathways/colocated_python_sidecar
+#                    Pathways server the job runs, or the server fails to connect to the sidecar (UNIMPLEMENTED).
+#                    Defaults to us-docker.pkg.dev/cloud-tpu-v2-images/cloud-pathways/colocated_python_sidecar
+#                    (matches .../cloud-pathways/server).
 #   REQUIREMENTS_FILE: Requirements to install in the image, as a path from the repository root.
 #                      Defaults to the pre-training TPU requirements. If they conflict with the base image's
 #                      pins, pass a file listing only what the sidecar runs (for checkpointing, orbax-checkpoint).
@@ -48,7 +48,7 @@
 # Example 4: Specify a custom JAX version
 # bash src/dependencies/scripts/build_upload_colocated_python_image.sh PROJECT=my-tpu-dev JAX_VERSION=0.10.0
 
-# Example 5: Build for a cloud-pathways server
+# Example 5: Override the sidecar base image repository
 # bash src/dependencies/scripts/build_upload_colocated_python_image.sh PROJECT=my-tpu-dev \
 #   BASE_IMAGE_REPO=us-docker.pkg.dev/cloud-tpu-v2-images/cloud-pathways/colocated_python_sidecar
 
@@ -68,7 +68,7 @@ done
 
 # Set default values using parameter expansion.
 : "${LOCAL_IMAGE_NAME:=maxtext-colocated-python}"
-: "${BASE_IMAGE_REPO:=us-docker.pkg.dev/cloud-tpu-v2-images/pathways-colocated-python/sidecar}"
+: "${BASE_IMAGE_REPO:=us-docker.pkg.dev/cloud-tpu-v2-images/cloud-pathways/colocated_python_sidecar}"
 : "${REQUIREMENTS_FILE:=src/dependencies/requirements/generated_requirements/tpu-requirements.txt}"
 if [[ -z "${IMAGE_LOCATION}" ]]; then
   # IMAGE_LOCATION was not provided, so PROJECT is required for the default.
