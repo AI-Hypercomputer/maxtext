@@ -60,7 +60,7 @@ from maxtext.m3.configs.moe_config import (
     unsupported_moe_settings,
 )
 from maxtext.m3.core import kernels
-from maxtext.m3.core.sharding import MeshAxes, Sharding, TensorType, sharding_from_config
+from maxtext.m3.core.sharding import MeshAxes, Sharding, TensorType, ambient_mesh_is_explicit, sharding_from_config
 
 ExecutorKind = MoEKernel
 SHARDED_EXECUTOR_KINDS: tuple[str, ...] = ("gmm_v2", "tokamax")
@@ -1153,7 +1153,7 @@ def _ep_ragged_exchange_tpu_op(
     send_sz: jax.Array,
     out_off: jax.Array,
     recv_sz: jax.Array,
-    ep_axis: str,
+    ep_axis: str | tuple[str, ...],
     *,
     zero_unwritten: bool,
 ) -> jax.Array:
@@ -1199,7 +1199,7 @@ def _ep_ragged_exchange_tpu_vjp(
     rev_routing: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
     in_len: int,
     out_len: int,
-    ep_axis: str,
+    ep_axis: str | tuple[str, ...],
     zero_unwritten_fwd: bool,
     zero_unwritten_bwd: bool,
 ) -> jax.Array:
@@ -1220,7 +1220,7 @@ def _ep_ragged_exchange_tpu_vjp_fwd(
     rev_routing: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
     in_len: int,
     out_len: int,
-    ep_axis: str,
+    ep_axis: str | tuple[str, ...],
     zero_unwritten_fwd: bool,
     zero_unwritten_bwd: bool,
 ) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array, jax.Array]]:
@@ -1239,7 +1239,7 @@ def _ep_ragged_exchange_tpu_vjp_fwd(
 def _ep_ragged_exchange_tpu_vjp_bwd(
     in_len: int,
     out_len: int,
-    ep_axis: str,
+    ep_axis: str | tuple[str, ...],
     zero_unwritten_fwd: bool,
     zero_unwritten_bwd: bool,
     rev_routing: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
@@ -1265,7 +1265,7 @@ def _ep_ragged_exchange(
     out_len: int,
     counts_matrix: jax.Array,
     ep_id: jax.Array,
-    ep_axis: str,
+    ep_axis: str | tuple[str, ...],
     *,
     is_tpu: bool,
     zero_unwritten_fwd: bool = True,
@@ -1829,13 +1829,66 @@ def _sharded_grouped(
   batch_shards = kernels.mesh_axis_size(mesh, batch_ax)
   ep_size = kernels.mesh_axis_size(mesh, experts_ax)
   tp_size = kernels.mesh_axis_size(mesh, mlp_ax)
+  batch_names = kernels.mesh_axis_names(batch_ax)
   ep_axes = kernels.mesh_axis_names(experts_ax)
+  active_ep_axes = tuple(ax for ax in ep_axes if int(mesh.shape[ax]) > 1)
+  ep_axis: str | tuple[str, ...] = active_ep_axes[0] if len(active_ep_axes) == 1 else active_ep_axes
   tp_axes = kernels.mesh_axis_names(mlp_ax)
+  extra_ep = tuple(ax for ax in active_ep_axes if ax not in batch_names)
+  extra_ep_size = kernels.mesh_axis_size(mesh, extra_ep) if extra_ep else 1
+  raw_length_ax = kernels.resolve_mesh_axes(mesh, executor.length)
+  non_ep_claimed_axes = set(batch_names) | set(tp_axes)
+  expected_length_axes = [
+      ax for ax in kernels.mesh_axis_names(raw_length_ax) if ax not in non_ep_claimed_axes and int(mesh.shape[ax]) > 1
+  ]
+  expected_cand_length_ax: MeshAxes = (
+      expected_length_axes[0]
+      if len(expected_length_axes) == 1
+      else (tuple(expected_length_axes) if expected_length_axes else None)
+  )
+  expected_length_shards = kernels.mesh_axis_size(mesh, expected_cand_length_ax)
+  expected_length_ax = (
+      expected_cand_length_ax
+      if (expected_length_shards > 1 and x.shape[1] > 1 and x.shape[1] % expected_length_shards == 0)
+      else None
+  )
 
-  if len(ep_axes) > 1:
-    raise NotImplementedError(f"Expert sharding supports at most one mesh axis; got {ep_axes}.")
-  if x.shape[0] % batch_shards != 0:
-    raise ValueError(f"Batch {x.shape[0]} does not divide over the {batch_shards} token shards of {batch_ax!r}.")
+  # Tokens stay on sequence shards under EP=CP/CP=EP when divisible, else fold extra_ep onto batch;
+  # must remain replicated over `tp_axes` because `per_device` reduces via `jax.lax.psum(combined, tp_axes)`.
+  claimed_axes = non_ep_claimed_axes | set(active_ep_axes)
+  cand_length_axes = [
+      ax for ax in kernels.mesh_axis_names(raw_length_ax) if ax not in claimed_axes and int(mesh.shape[ax]) > 1
+  ]
+  cand_length_ax: MeshAxes = (
+      cand_length_axes[0] if len(cand_length_axes) == 1 else (tuple(cand_length_axes) if cand_length_axes else None)
+  )
+  length_shards = kernels.mesh_axis_size(mesh, cand_length_ax)
+  length_ax = cand_length_ax if (length_shards > 1 and x.shape[1] > 1 and x.shape[1] % length_shards == 0) else None
+
+  if not extra_ep:
+    if x.shape[0] % batch_shards != 0:
+      raise ValueError(f"Batch {x.shape[0]} does not divide over the {batch_shards} token shards of {batch_ax!r}.")
+    tokens_spec = P(batch_ax, length_ax, None)
+  elif cand_length_axes and x.shape[1] > 1 and x.shape[1] % (length_shards * extra_ep_size) == 0:
+    if x.shape[0] % batch_shards != 0:
+      raise ValueError(f"Batch {x.shape[0]} does not divide over the {batch_shards} token shards of {batch_ax!r}.")
+    seq_axes = (*cand_length_axes, *extra_ep)
+    tokens_spec = P(batch_ax, seq_axes[0] if len(seq_axes) == 1 else seq_axes, None)
+  elif length_ax is None and x.shape[1] > 1 and x.shape[1] % extra_ep_size == 0:
+    if x.shape[0] % batch_shards != 0:
+      raise ValueError(f"Batch {x.shape[0]} does not divide over the {batch_shards} token shards of {batch_ax!r}.")
+    extra_ax: MeshAxes = extra_ep[0] if len(extra_ep) == 1 else extra_ep
+    tokens_spec = P(batch_ax, extra_ax, None)
+  elif x.shape[0] % (batch_shards * extra_ep_size) == 0:
+    merged_batch = (*batch_names, *extra_ep)
+    tokens_spec = P(merged_batch[0] if len(merged_batch) == 1 else merged_batch, length_ax, None)
+  else:
+    # Executors whose `batch` excludes an expert axis now partition tokens across `extra_ep` or fail
+    # closed here instead of duplicating tokens across expert shards when shapes do not divide evenly.
+    raise ValueError(
+        f"Token shape {x.shape[:2]} cannot partition disjointly across batch={batch_ax!r} ({batch_shards}) "
+        f"and extra expert axes {extra_ep!r} ({extra_ep_size})."
+    )
   if num_experts % ep_size != 0:
     raise ValueError(
         f"num_experts ({num_experts}) must be divisible by expert parallelism size ({ep_size}) on {experts_ax!r}."
@@ -1883,19 +1936,6 @@ def _sharded_grouped(
     projections = (*projections, post_norm_weight)
     proj_specs = (*proj_specs, P(experts_ax, None))
 
-  raw_length_ax = kernels.resolve_mesh_axes(mesh, executor.length)
-  # Tokens stay on the sequence shard under EP=CP, but must remain replicated over `tp_axes`
-  # because `per_device` reduces partial sums via `jax.lax.psum(combined, tp_axes)`.
-  claimed_axes = set(kernels.mesh_axis_names(batch_ax)) | set(tp_axes)
-  cand_length_axes = [
-      ax for ax in kernels.mesh_axis_names(raw_length_ax) if ax not in claimed_axes and int(mesh.shape[ax]) > 1
-  ]
-  cand_length_ax: MeshAxes = (
-      cand_length_axes[0] if len(cand_length_axes) == 1 else (tuple(cand_length_axes) if cand_length_axes else None)
-  )
-  length_shards = kernels.mesh_axis_size(mesh, cand_length_ax)
-  length_ax = cand_length_ax if (length_shards > 1 and x.shape[1] > 1 and x.shape[1] % length_shards == 0) else None
-  tokens_spec = P(batch_ax, length_ax, None)
   matmul_fn = functools.partial(
       grouped_matmul,
       backend=executor.kind,
@@ -1961,8 +2001,8 @@ def _sharded_grouped(
         local_counts_pre = jnp.bincount(safe_idx, weights=slot_valid.astype(jnp.int32), length=num_experts).astype(
             jnp.int32
         )
-        all_counts_pre = jax.lax.all_gather(local_counts_pre, ep_axes[0], axis=0, tiled=False)
-        ep_id_pre = jax.lax.axis_index(ep_axes[0])
+        all_counts_pre = jax.lax.all_gather(local_counts_pre, ep_axis, axis=0, tiled=False)
+        ep_id_pre = jax.lax.axis_index(ep_axis)
         prior_exp = (jnp.cumsum(all_counts_pre, axis=0) - all_counts_pre)[ep_id_pre]
       slot_valid = _truncate_slots_by_capacity(
           safe_idx,
@@ -2017,7 +2057,6 @@ def _sharded_grouped(
       return jnp.reshape(combined, (b_loc, seq_len, d_dim))
 
     # Multi-device Expert Parallelism (EP > 1) via ragged_all_to_all.
-    ep_axis = ep_axes[0]
     ep_id = jax.lax.axis_index(ep_axis)
 
     def _ep_dispatch_round(
@@ -2241,6 +2280,17 @@ def _sharded_grouped(
   weights_in = kernels.ensure_explicit_spec(weights, tokens_spec, mesh)
   proj_in = tuple(kernels.ensure_explicit_spec(p, spec, mesh) for p, spec in zip(projections, proj_specs))
 
+  def _restore_out_spec(out: jax.Array) -> jax.Array:
+    if ambient_mesh_is_explicit():
+      orig_x_spec = getattr(jax.typeof(x).sharding, "spec", None)
+      if orig_x_spec is not None:
+        return kernels.ensure_explicit_spec(out, orig_x_spec, mesh)
+    elif extra_ep:
+      expected_out_spec = P(batch_ax, expected_length_ax, None)
+      if tokens_spec != expected_out_spec:
+        return jax.lax.with_sharding_constraint(out, jax.sharding.NamedSharding(mesh, expected_out_spec))
+    return out
+
   if forced_routed_experts is None:
     sharded_fn = jax.shard_map(
         per_device,
@@ -2250,7 +2300,7 @@ def _sharded_grouped(
         check_vma=False,
     )
     indices_in = kernels.ensure_explicit_spec(indices, tokens_spec, mesh)
-    return sharded_fn(x_in, weights_in, indices_in, *proj_in)
+    return _restore_out_spec(sharded_fn(x_in, weights_in, indices_in, *proj_in))
 
   def per_device_forced(
       x_sh: jax.Array,
@@ -2276,7 +2326,7 @@ def _sharded_grouped(
       check_vma=False,
   )
   forced_in = kernels.ensure_explicit_spec(forced_routed_experts, tokens_spec, mesh)
-  return sharded_forced_fn(x_in, weights_in, forced_in, *proj_in)
+  return _restore_out_spec(sharded_forced_fn(x_in, weights_in, forced_in, *proj_in))
 
 
 # ==============================================================================
