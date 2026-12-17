@@ -66,6 +66,7 @@ from maxtext.common.goodput import (
     maybe_record_goodput,
     record_goodput,
 )
+from maxtext.trainers.post_train.sft import dp_trainer
 from maxtext.trainers.post_train.sft import hooks
 from maxtext.utils import lora_utils
 from maxtext.utils import max_utils
@@ -370,19 +371,32 @@ def setup_trainer_state(mt_config, goodput_recorder=None):
     optimizer = optimizers.get_optimizer(mt_config, learning_rate_schedule, model)
 
     if mt_config.gradient_clipping_threshold > 0:
-      optimizer = optax.chain(
-          optax.clip_by_global_norm(max_norm=mt_config.gradient_clipping_threshold),
-          optimizer,
-      )
+      if mt_config.use_dp_sft:
+        # Per-example clipping to dp_clip_norm bounds each record's contribution; clipping the noised batch gradient
+        # as well would only rescale the DP update.
+        max_logging.log(f"use_dp_sft: not applying gradient_clipping_threshold={mt_config.gradient_clipping_threshold}.")
+      else:
+        optimizer = optax.chain(
+            optax.clip_by_global_norm(max_norm=mt_config.gradient_clipping_threshold),
+            optimizer,
+        )
 
     with maybe_record_goodput(goodput_recorder, GoodputEvent.TRAINING_PREPARATION):
       training_hooks = hooks.SFTTrainingHooks(mt_config, mesh, learning_rate_schedule, goodput_recorder)
-      data_hooks = hooks.SFTDataHooks(mt_config, mesh, goodput_recorder)
 
       nnx.pop(model, nnx.Intermediate)
       if mt_config.lora.lora_restore_path:
         lora_utils.restore_lora_from_path(model, mt_config)
-      trainer = _create_trainer(model, optimizer, tunix_config, mt_config)
+      if mt_config.use_dp_sft:
+        # The plan takes the partition specs of the final LoRA weights, after any restore.
+        dp_plan, dp_calibration = dp_trainer.build_dp_plan(mt_config, model, mesh)
+        data_hooks = hooks.SFTDataHooks(mt_config, mesh, goodput_recorder, dp_plan=dp_plan, dp_calibration=dp_calibration)
+        trainer = dp_trainer.MaxTextDPPeftTrainer(
+            model, optimizer, tunix_config, mt_config, dp_plan, data_hooks.dp_sampler
+        )
+      else:
+        data_hooks = hooks.SFTDataHooks(mt_config, mesh, goodput_recorder)
+        trainer = _create_trainer(model, optimizer, tunix_config, mt_config)
       trainer.with_training_hooks(training_hooks)
       trainer.with_data_hooks(data_hooks)
       trainer = configure_training_objective(trainer, mt_config)
