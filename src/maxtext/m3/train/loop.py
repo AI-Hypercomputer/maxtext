@@ -19,8 +19,12 @@ next-token cross entropy, no checkpointing, no eval, no metrics writer. It
 exists so an m3 model can be stepped end to end and traced; it is not a
 replacement for `maxtext.trainers.pre_train.train`.
 
-Configuration reuses the legacy `pyconfig` surface, because that is what m3
-model constructors take today. The fields read here are `steps`,
+Configuration is either a typed `(ModelConfig, TrainingConfig)` pair, from the
+zero-YAML CLI (`maxtext.m3.configs.cli_parser.parse_args`) or built in code, or
+a legacy `pyconfig` object (`MaxTextConfig` / `HyperParameters`) from a
+`base.yml key=value` command line. The typed pair is translated into a
+`MaxTextConfig` (`pyconfig_bridge.to_pyconfig`), so both run the code below. The
+`pyconfig` fields read here are `steps`,
 `per_device_batch_size`, `max_target_length`, `learning_rate`, the optimizer
 fields consumed by `maxtext.optimizers.optimizers.get_optimizer`,
 `gradient_clipping_threshold`, `init_weights_seed`, the precision fields
@@ -35,14 +39,23 @@ trace is written under `config.tensorboard_dir`. `gradient_accumulation_steps > 
 `grad_dtype` other than float32, and batch or sequence sizes that do not split
 over the mesh are rejected rather than emulated.
 
+`TrainingConfig` does not carry pipeline (`stage`) settings yet, and
+`to_pyconfig` does not translate `TrainingConfig.moe` yet, so a typed run has
+one pipeline stage and rejects models that use the shared MoE executor
+(`MODEL_MOE_EXECUTOR_SUPPORT`); use the `base.yml` form for those.
+Typed runs also skip `max_utils.maybe_initialize_jax_distributed_system` (Cloud
+TPU auto-initializes multi-host; use the `base.yml` form or call
+`jax.distributed.initialize()` first for multi-host GPU).
+
 `setup_model` is where infrastructure is composed, in the order every m3
 driver follows:
 
     construct -> pipeline -> scan -> remat -> quantize -> named scopes -> host offload -> optimizer
 
-Each transform is a function from `maxtext.m3.infra`. Named scopes always
-apply; the others read one config field (the mesh's `stage` axis, for the
-pipeline) and are a no-op when that field is off. Models never see any of it.
+Each transform is a function from `maxtext.m3.infra`. Named scopes apply unless
+`TrainingConfig.transforms.named_scopes` is False (always, for `pyconfig`); the
+others read one config field (the mesh's `stage` axis, for the pipeline) and are
+a no-op when that field is off. Models never see any of it.
 
 Precision follows legacy MaxText: `weight_dtype` (float32 master weights)
 and `dtype` (bfloat16 compute) are applied by the model at construction;
@@ -59,8 +72,17 @@ and residuals, and batch over the data axes). `train_loop` resolves
 `sharding_from_config(config)` to lay out the input batch and logs the fraction
 of parameters each device holds, so replication is visible.
 
-Example (CPU or TPU)::
+Examples (CPU or TPU)::
 
+    # Zero-YAML CLI:
+    python3 -m maxtext.m3.train.loop \\
+      --model_name=qwen3-0.6b --transforms.scan_layers=false \\
+      --per_device_batch_size=1 --max_target_length=256 --steps=8 \\
+      --profiling.profiler=xplane --profiling.skip_first_n_steps_for_profiler=3 \\
+      --profiling.profiler_steps=3 --base_output_directory=/tmp/m3 \\
+      --run_name=qwen3_profile
+
+    # base.yml key=value:
     python3 -m maxtext.m3.train.loop src/maxtext/configs/base.yml \\
       model_name=qwen3-0.6b use_m3_model=true scan_layers=false \\
       per_device_batch_size=1 max_target_length=256 steps=8 \\
@@ -77,6 +99,7 @@ import math
 import time
 
 from absl import app
+from absl import flags
 from flax import nnx
 import jax
 import jax.numpy as jnp
@@ -87,6 +110,9 @@ import optax
 from maxtext.common import profiler
 from maxtext.configs import pyconfig
 from maxtext.m3 import models as m3_models
+from maxtext.m3.configs import cli_parser
+from maxtext.m3.configs.pyconfig_bridge import to_pyconfig
+from maxtext.m3.configs.training_config import validate_training_config
 from maxtext.m3.core import kernels as m3_kernels
 from maxtext.m3.core.sharding import (
     Sharding,
@@ -115,8 +141,16 @@ def make_optimizer(config, model=None) -> optax.GradientTransformation:
   return tx
 
 
-def setup_model(config, mesh: Mesh, sharding: Sharding | None = None) -> tuple[nnx.Module, nnx.Optimizer]:
+def setup_model(
+    config,
+    mesh: Mesh,
+    sharding: Sharding | None = None,
+    *,
+    named_scopes: bool = True,
+) -> tuple[nnx.Module, nnx.Optimizer]:
   """Builds the model and optimizer with every transform applied, in the fixed order.
+
+  `config` is a `pyconfig` object (for a typed run, `to_pyconfig(model_cfg, train_cfg)`).
 
   Must run inside `jax.set_mesh(mesh)`. The model places its parameters from
   `sharding` (or its own default strategy when `sharding` is `None`) as it is
@@ -141,7 +175,8 @@ def setup_model(config, mesh: Mesh, sharding: Sharding | None = None) -> tuple[n
         "Use shard_mode='auto'."
     )
   model = quantization.maybe_quantize(model, config, *quantization.example_inputs(config))
-  model = add_named_scopes(model)
+  if named_scopes:
+    model = add_named_scopes(model)
   model = m3_offload.maybe_offload_parameters(model, config)
   if m3_offload.is_selective_host_offload_enabled(config):
     # Global-norm clipping must span device and row-sparse host gradients together.
@@ -275,9 +310,27 @@ def _log_step(
 
 
 def train_loop(config) -> float:
-  """Builds the model and optimizer, runs `config.steps` steps, and returns the last loss."""
+  """Builds the model and optimizer, runs `steps` steps, and returns the last loss.
+
+  Takes either a `pyconfig` object or a `(ModelConfig, TrainingConfig)` pair.
+  """
+  model_cfg, train_cfg, named_scopes = None, None, True
+  if isinstance(config, tuple):
+    if len(config) != 2:
+      raise TypeError(f"Expected a `(ModelConfig, TrainingConfig)` pair; got a {len(config)}-tuple.")
+    model_cfg, train_cfg = config
+    config = to_pyconfig(model_cfg, train_cfg)  # Raises `TypeError` unless both are typed.
+    if model_cfg.model_name in m3_models.MODEL_MOE_EXECUTOR_SUPPORT:
+      raise NotImplementedError(
+          f"m3 loop cannot train {model_cfg.model_name!r} from a `ModelConfig` yet: its MoE executor reads backend "
+          "settings (`megablox`, `use_tokamax_gmm`, ...) that `to_pyconfig` does not translate from "
+          "`TrainingConfig.moe` yet. Use the `base.yml key=value` form."
+      )
+    named_scopes = train_cfg.transforms.named_scopes
   m3_models.validate_model_moe_config(config)
   mesh = mesh_from_config(config)
+  if model_cfg is not None and train_cfg is not None:
+    validate_training_config(model_cfg, train_cfg, mesh_shape=dict(mesh.shape))
   m3_models.validate_model_moe_config(config, mesh=mesh)
   m3_kernels.validate_attention_config(config, mesh=mesh)
   # Lays out the input batch; `setup_model` lets the model resolve its own
@@ -319,7 +372,7 @@ def train_loop(config) -> float:
   # Same strings as legacy (`default` / `high` / `highest`); pyconfig hands over a `str` Enum.
   matmul_precision = getattr(config.matmul_precision, "value", config.matmul_precision)
   with jax.set_mesh(mesh), jax.default_matmul_precision(matmul_precision):
-    model, optimizer = setup_model(config, mesh)
+    model, optimizer = setup_model(config, mesh, named_scopes=named_scopes)
 
     num_params = sum(x.size for x in jax.tree.leaves(nnx.state(model, nnx.Param)))
     tokens_per_step = config.global_batch_size_to_train_on * config.max_target_length
@@ -365,9 +418,19 @@ def train_loop(config) -> float:
 
 
 def main(argv: Sequence[str]) -> None:
-  config = pyconfig.initialize(argv)
-  train_loop(config)
+  """Runs `base.yml` / `key=value` command lines through `pyconfig`, and `--flag` ones through `cli_parser`.
+
+  Unlike `pyconfig.initialize`, the `--flag` path does not call
+  `max_utils.maybe_initialize_jax_distributed_system` (`TrainingConfig` does not carry `hardware` or
+  distributed-init flags yet). Cloud TPU auto-initializes multi-host; for multi-host GPU, use the `base.yml` form
+  or call `jax.distributed.initialize()` before `train_loop()`.
+  """
+  if len(argv) > 1 and not argv[1].startswith("--"):
+    train_loop(pyconfig.initialize(argv))
+  else:
+    train_loop(cli_parser.parse_args(argv[1:]))
 
 
 if __name__ == "__main__":
-  app.run(main)
+  # `known_only`: the zero-YAML flags (`--model_name`, ...) are parsed by `cli_parser`, not absl.
+  app.run(main, flags_parser=functools.partial(flags.FLAGS, known_only=True))
