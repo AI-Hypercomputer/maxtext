@@ -65,8 +65,8 @@ def _handshake(channel, learner, fragments):
 class _FakeClock:
   """A clock the test advances, so that grace windows end exactly when the test says."""
 
-  def __init__(self):
-    self.now = 0.0
+  def __init__(self, start=0.0):
+    self.now = start
 
   def __call__(self):
     return self.now
@@ -82,6 +82,16 @@ class _CountingMessage(MaterializedMessage):
   def materialize(self, fragment_id, target_mesh, owned=True):
     self.num_materialized += 1
     return super().materialize(fragment_id, target_mesh, owned)
+
+
+class _RecordingOutputs:
+  """Stands in for `RunOutputs` in `OuterTelemetry`: records (telemetry, learner-merged tokens) per write."""
+
+  def __init__(self):
+    self.written = []
+
+  def write_outer_step(self, telemetry, learner_merged_tokens=None):
+    self.written.append((telemetry, learner_merged_tokens))
 
 
 class _RecordingSummaryWriter:
@@ -235,7 +245,7 @@ class QuorumSyncerTest(parameterized.TestCase):
         base_output_directory=output_dir,
         log_period=4,
     )
-    clock = _FakeClock()
+    clock = _FakeClock(start=1000.0)  # Not 0: wall clock times count from the seed.
     channel = InterThreadChannel(3, clock_fn=clock)
     channel.to_learner = tuple(_RecordingMailbox(mailbox) for mailbox in channel.to_learner)
     writer = _RecordingSummaryWriter()
@@ -304,8 +314,40 @@ class QuorumSyncerTest(parameterized.TestCase):
     wall_clock = [value for _, value in writer.series("outer/wall_clock_seconds")]
     self.assertLen(wall_clock, len(schedule))
     self.assertEqual(wall_clock, sorted(wall_clock))  # Decision times on the channel's clock, from the seed.
-    self.assertGreaterEqual(wall_clock[0], 0.0)
+    self.assertGreaterEqual(wall_clock[0], 0.0)  # Seeded at 1000, before the test advanced the clock.
+    self.assertLessEqual(wall_clock[-1], clock.now - 1000.0)
     self.assertEqual(sorted(writer.names()), sorted([*expected, "outer/wall_clock_seconds"]))
+
+  def test_telemetry_has_a_weighted_loss_only_when_every_participant_reports_one(self):
+    """Decisions whose envelopes all, some or none carry a loss (e.g. updates replayed from a checkpoint carry none)."""
+    mesh = Mesh(np.array(jax.devices()[:1]), ("fsdp",))
+    outputs, channel = _RecordingOutputs(), InterThreadChannel(2)
+    telemetry = threaded_diloco.OuterTelemetry(outputs, 2, channel, replay=False)
+
+    def decision(step, losses):
+      envelopes = {}
+      for i, loss in losses.items():
+        ts = policy_lib.after_learner_step(policy_lib.startup_learner_timestamp(2, i, 2), i, 10.0 * (i + 1))
+        metrics = None if loss is None else {"learning/loss": jnp.float32(loss)}
+        message = MaterializedMessage(policy_lib.fragment_for_syncer_step(step, 2), self._fragment(mesh, 0.0), metrics)
+        envelopes[i] = policy_lib.learner_envelope(i, ts, message)
+      weights = np.array([1.0, 3.0], np.float32)
+      weights.flags.writeable = False
+      syncer_ts = policy_lib.initial_syncer_timestamp(2)
+      return policy_lib.QuorumDecision(
+          step, policy_lib.fragment_for_syncer_step(step, 2), envelopes, weights, 30.0, syncer_ts, 0.0, (0, 0)
+      )
+
+    decisions = [decision(0, {0: 2.0, 1: 6.0}), decision(1, {0: 2.0, 1: None}), decision(2, {0: None, 1: None})]
+    futures = [telemetry.record(float(n)) for n in range(4)]
+    futures[3].cancel()  # E.g. the run stopped before that outer step ran: it writes nothing.
+    for future, merged in reversed(list(zip(futures, decisions))):  # Outer steps may run out of order.
+      future.set_result(merged)
+    telemetry.close()
+    self.assertIsNone(channel.abort_cause)
+    self.assertEqual([t.syncer_step for t, _ in outputs.written], [0, 1, 2])
+    self.assertEqual([t.weighted_loss for t, _ in outputs.written], [(1.0 * 2.0 + 3.0 * 6.0) / 4.0, None, None])
+    self.assertEqual([t.wall_clock_seconds for t, _ in outputs.written], [0.0, 1.0, 2.0])
 
   def test_outer_steps_never_run_a_sync_cycle_ahead_of_their_delivery(self):
     """With outer step 0 stuck, outer steps 1 and 2 may still be decided, but not 3: it evicts below 1."""
@@ -445,7 +487,8 @@ class _QuorumRun:
   `gated_learner` (if any) starts each step after its first only once the syncer has decided P + 1 more outer steps
   (or completed its budget), so it misses more than a sync cycle of updates and catches up every time, whatever the
   machine's speed. `delayed_learner` (if any) starts from parameters offset by `_DELAYED_LEARNER_OFFSET` and sends its
-  startup handshake only once the syncer has decided `delay` outer steps (or completed its budget).
+  startup handshake only once the syncer has decided `delay` outer steps (or completed its budget); the other learners
+  then hold at their next step until its first receive returns, so the budget cannot complete before it starts.
 
   Attributes:
     decisions: Every quorum decision, in order.
@@ -476,6 +519,8 @@ class _QuorumRun:
     self._delay = delay
     self._cv = threading.Condition()
     self._budget_done = False
+    self._delayed_started = False  # The delayed learner is done waiting for its `delay` outer steps.
+    self._delayed_received = False  # Its first receive returned.
     self._outer_step_fragment = threading.local()
     self.decisions, self.steps, self.params = [], collections.Counter(), {}
     self.applied, self.catch_ups, self.pulled, self.outer_steps = collections.defaultdict(list), [], [], []
@@ -488,6 +533,11 @@ class _QuorumRun:
     with self._cv:
       target = len(self.decisions) + num_more
       self._cv.wait_for(lambda: len(self.decisions) >= target or self._budget_done, timeout=60)
+
+  def _wait_for_the_delayed_learner(self):
+    """Holds while the delayed learner, done waiting, has not returned from its first receive yet."""
+    with self._cv:
+      self._cv.wait_for(lambda: not self._delayed_started or self._delayed_received or self._budget_done, timeout=60)
 
   def run(self, *extra):
     """Trains with the test argv plus `extra`; returns self."""
@@ -509,6 +559,8 @@ class _QuorumRun:
         offset = jax.jit(lambda p: jax.tree.map(lambda x: x + _DELAYED_LEARNER_OFFSET, p), out_shardings=shardings)
         nnx.update(state.model, offset(params))
         self._wait_for_decisions(self._delay)
+        with self._cv:
+          self._delayed_started = True
 
       def train(state, batch):
         loop = self.loops[idx]
@@ -519,6 +571,8 @@ class _QuorumRun:
           self.initial[idx] = [_host(loop.transfer.extract(params, f)) for f in range(num_fragments)]
         if idx == self._gated_learner and step:  # Not before its first send, which comes right after compiling.
           self._wait_for_decisions(num_fragments + 1)
+        if self._delayed_learner is not None and idx != self._delayed_learner:
+          self._wait_for_the_delayed_learner()
         self.steps[idx] += 1
         state, metrics = p_train(state, batch)
         self.losses[(idx, step)] = metrics["scalar"]["learning/loss"]
@@ -561,6 +615,10 @@ class _QuorumRun:
             _same(_host(loop.transfer.extract(params, f)), _host(newest[f])) for f in range(num_fragments)
         )
         self.catch_ups.append((idx, [key for key, _ in applied[before:]], matches))
+      if idx == self._delayed_learner:
+        with self._cv:
+          self._delayed_received = True
+          self._cv.notify_all()
       return result
 
     def run_outer_step(syncer, decision, pulled):

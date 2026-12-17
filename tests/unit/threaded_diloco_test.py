@@ -1068,6 +1068,34 @@ class EndToEndTest(parameterized.TestCase):
 
     return mock.patch.object(threaded_diloco._TrainLoop, "_train", train)  # pylint: disable=protected-access
 
+  def test_telemetry_failing_after_every_thread_finished_fails_the_run(self):
+    """The telemetry of the last outer step fails once the learners and the syncer are done: the run still fails."""
+    real_run = threaded_diloco._TrainLoop.run  # pylint: disable=protected-access
+    real_write = threaded_diloco.RunOutputs.write_outer_step
+    finished, finished_cv = [], threading.Condition()
+    last_outer_step = 5  # `steps=6` lockstep steps with a sync after each: outer steps 0 to 5.
+
+    def run_loop(loop):
+      try:
+        return real_run(loop)
+      finally:
+        with finished_cv:
+          finished.append(loop.learner.learner_idx)
+          finished_cv.notify_all()
+
+    def write(outputs, telemetry, learner_merged_tokens=None):
+      if telemetry.syncer_step == last_outer_step:
+        with finished_cv:
+          self.assertTrue(finished_cv.wait_for(lambda: len(finished) == 2, timeout=_FAILURE_TIMEOUT_SECONDS))
+        raise OSError("injected telemetry write failure")
+      return real_write(outputs, telemetry, learner_merged_tokens)
+
+    self.enter_context(mock.patch.object(threaded_diloco._TrainLoop, "run", run_loop))  # pylint: disable=protected-access
+    self.enter_context(mock.patch.object(threaded_diloco.RunOutputs, "write_outer_step", write))
+    with self.assertRaisesRegex(OSError, "injected telemetry write failure"):
+      self._train()
+    self.assertEqual(sorted(finished), [0, 1])
+
   def test_learner_failing_during_setup_stops_the_run(self):
     original = threaded_diloco.FragmentedTreeManipulator.create
     error = RuntimeError("injected setup failure")

@@ -223,6 +223,25 @@ class ReplayConfigTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, message):
       self._config(**overrides)
 
+  @parameterized.named_parameters(
+      ("minimum_quorum", {"diloco_min_ready_learners": 1}, "diloco_min_ready_learners"),
+      ("grace_window_min", {"diloco_grace_window_min_seconds": 0.01}, "diloco_grace_window_min_seconds"),
+      ("grace_window_max", {"diloco_grace_window_max_seconds": 1.0}, "diloco_grace_window_max_seconds"),
+      ("grace_slack", {"diloco_grace_slack_fraction": 0.4}, "diloco_grace_slack_fraction"),
+      ("ema", {"diloco_policy_ema_alpha": 0.2}, "diloco_policy_ema_alpha"),
+      ("token_weights", {"diloco_weighting_mode": "fragment_effective_tokens"}, "diloco_weighting_mode"),
+      (
+          "iso_tokens",
+          {"diloco_completion_mode": "iso_tokens", "diloco_target_tokens": 1e9},
+          r"\['diloco_completion_mode', 'diloco_target_tokens'\]",
+      ),
+  )
+  def test_rejects_the_quorum_policy_keys_its_tape_decides(self, overrides, ignored):
+    with self.assertRaisesRegex(
+        ValueError, f"replay' follows its tape's quorums, weights and length, and ignores .*{ignored}"
+    ):
+      self._config(**overrides)
+
 
 if __name__ == "__main__":
   absltest.main()

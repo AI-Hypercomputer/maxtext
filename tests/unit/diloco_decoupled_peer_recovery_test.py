@@ -128,6 +128,18 @@ def _spy_on_copy(recorded, side_effect=None):
   return mock.patch.object(peer_recovery, "reshard_tree_explicit", copy)
 
 
+class _SteppingClock:
+  """Advances by `step` on every read."""
+
+  def __init__(self, step):
+    self._now, self._step, self._lock = 0.0, step, threading.Lock()
+
+  def __call__(self):
+    with self._lock:
+      self._now += self._step
+      return self._now
+
+
 def _all_deleted(tree):
   return all(leaf.is_deleted() for leaf in jax.tree.leaves(tree))
 
@@ -495,7 +507,7 @@ class ScheduledHandOverTest(parameterized.TestCase):
     self.addCleanup(self.channel.abort, None)  # Runs first: stops a recovery still waiting if the test fails.
 
   def _take(self, coordinator, key, **kwargs):
-    kwargs = {"timeout": 60.0, **kwargs}
+    kwargs = {"copy_timeout": 60.0, **kwargs}
     return self.pool.submit(
         coordinator.take_hand_over, key, 2, self.target, raise_if_aborted=self.channel.raise_if_aborted, **kwargs
     )
@@ -523,13 +535,43 @@ class ScheduledHandOverTest(parameterized.TestCase):
     self.assertTrue(copies[0][0].startswith("recovering"), copies[0][0])
     self.assertTrue(_all_deleted(copies[0][1]))
 
-  def test_hand_overs_are_per_recovery(self):
-    coordinator = PeerRecoveryCoordinator(3, use_pathways=False)
+  def test_waits_for_its_hand_over_past_the_copy_timeout(self):
+    # The donor trains up to the scheduled state first, which may take much longer than a copy.
+    clock = _SteppingClock(step=1.0)  # Every look at the time is a second later.
+    coordinator = PeerRecoveryCoordinator(3, use_pathways=False, clock_fn=clock)
     coordinator.hand_over("another recovery", 0, self.donor_ts, 7, self.state, self.host_mesh)
-    with self.assertRaisesRegex(RecoveryTimeoutError, "No state was handed over to learner 2"):
-      self._take(coordinator, "recovery", timeout=0.05).result(timeout=60)
+    future = self._take(coordinator, "recovery", copy_timeout=5.0)
+    time.sleep(1.0)  # 10 polls of its wait at least: a wait timed by the clock would have given up after 5.
+    self.assertFalse(future.done())  # Still waiting; another recovery's state does not end its wait either.
+    coordinator.hand_over("recovery", 1, self.donor_ts, 9, self.state, self.host_mesh)
+    snapshot = future.result(timeout=60)
+    self.assertEqual((snapshot.donor_id, snapshot.step), (1, 9))
     with self.assertRaisesRegex(ValueError, "already handed over for another recovery"):
       coordinator.hand_over("another recovery", 0, self.donor_ts, 7, self.state, self.host_mesh)
+
+  def test_copy_timeout_bounds_the_copy(self):
+    now = [0.0]
+    coordinator = PeerRecoveryCoordinator(3, use_pathways=False, clock_fn=lambda: now[0])
+    never_ready = mock.Mock(dtype=jnp.float32, **{"is_ready.return_value": False})
+    staged = []
+
+    def copy(tree, target_shardings, *, use_pathways):
+      del target_shardings, use_pathways
+      staged.append(tree)
+      now[0] = 100.0  # The copy outlasts the timeout.
+      return {"w": never_ready}
+
+    self.enter_context(mock.patch.object(peer_recovery, "reshard_tree_explicit", copy))
+    future = self._take(coordinator, "recovery", copy_timeout=10.0)
+    now[0] = 50.0  # Waiting for the hand-over does not count.
+    coordinator.hand_over("recovery", 0, self.donor_ts, 7, self.state, self.host_mesh)
+    with self.assertRaisesRegex(RecoveryTimeoutError, "The copy from donor 0 to learner 2 took over 10.0 s"):
+      future.result(timeout=60)
+    self.assertTrue(_all_deleted(staged[0]))
+
+  def test_rejects_an_invalid_copy_timeout(self):
+    with self.assertRaisesRegex(ValueError, "finite number >= 0"):
+      self._take(PeerRecoveryCoordinator(3, use_pathways=False), "recovery", copy_timeout=-1.0).result(timeout=60)
 
   def test_abort_ends_the_wait(self):
     future = self._take(PeerRecoveryCoordinator(3, use_pathways=False), "recovery")

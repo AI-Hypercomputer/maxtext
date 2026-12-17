@@ -779,6 +779,48 @@ class RecoveryEndToEndTest(parameterized.TestCase):
       for i in kept:
         self.assertIn(step, coordinated_checkpointing.finalized_learner_steps(directory, i), (step, i))
 
+  def test_telemetry_reports_each_outer_step_as_merged_without_a_fragment_lost_with_its_host(self):
+    """Learner 1's host is lost once a decision merged its fragment; the outer step, off the decision thread, drops it."""
+    syncer_cls = threaded_diloco.OuterSyncer
+    real_pull, real_outer_step = syncer_cls._pull, syncer_cls._outer_step  # pylint: disable=protected-access
+    real_write = threaded_diloco.RunOutputs.write_outer_step
+    lost, merged, written = {}, {}, {}
+
+    def summary(decision_or_telemetry):
+      if isinstance(decision_or_telemetry, policy_lib.QuorumDecision):
+        participants = decision_or_telemetry.participating_envelopes
+        return sorted(participants), len(participants) / _NUM_LEARNERS, decision_or_telemetry.merged_tokens
+      t = decision_or_telemetry
+      return sorted(t.fragment_staleness_steps), t.realized_quorum_ratio, t.merged_tokens
+
+    def pull(syncer, decision, offline_counts):
+      decision, pulled = real_pull(syncer, decision, offline_counts)
+      if not lost and decision.syncer_step >= 3 and 1 in decision.participating_envelopes:
+        lost[decision.syncer_step] = summary(decision)  # As decided: the loss shows once its fragment is waited for.
+        broken = {key: mock.Mock(**{"block_until_ready.side_effect": _slice_down(1)}) for key in pulled[0][1]}
+        pulled = [{**fragments, 1: broken} for fragments in pulled]
+      return decision, pulled
+
+    def run_outer_step(syncer, decision, pulled):
+      merged[decision.syncer_step] = summary(decision)
+      return real_outer_step(syncer, decision, pulled)
+
+    def write(outputs, telemetry, learner_merged_tokens=None):
+      written[telemetry.syncer_step] = summary(telemetry)
+      return real_write(outputs, telemetry, learner_merged_tokens)
+
+    self.enter_context(mock.patch.object(threaded_diloco.OuterSyncer, "_pull", pull))
+    self.enter_context(mock.patch.object(threaded_diloco.OuterSyncer, "_outer_step", run_outer_step))
+    self.enter_context(mock.patch.object(threaded_diloco.RunOutputs, "write_outer_step", write))
+    run = _Run(self, outage=0).run("steps=12", *_ELASTIC)
+    self.assertEqual([i for i, _ in run.rejoins], [1])  # Taken offline, it recovered from a peer.
+    self.assertLen(lost, 1)
+    step, decided = next(iter(lost.items()))
+    self.assertIn(1, decided[0])
+    self.assertNotIn(1, merged[step][0])  # Its outer step merged without it...
+    self.assertEqual(written, merged)  # ... and so did every outer step's telemetry, once per outer step.
+    self.assertEqual(sorted(written), list(range(len(run.decisions))))
+
   def test_streaming_learner_slice_down_still_stops_the_run(self):
     """Under the lockstep policy a learner cannot rejoin: a slice-down aborts the run, elasticity or not."""
     config = pyconfig.initialize(

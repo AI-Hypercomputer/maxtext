@@ -735,12 +735,14 @@ class RunOutputs:
 class OuterTelemetry:
   """Writes every outer step's sync telemetry (`weighted_metrics.outer_step_telemetry`) through the run's outputs.
 
-  The syncer's decision thread hands each decision over as merged (`record`); a thread of its own then waits for the
-  participants' losses, which their learners attach to their sends still on device (`FragmentMessage.metrics`), so
-  neither the syncer nor a learner waits for a step to finish. Each merged envelope then reports its sender's loss at
-  the merged step, and the token-weighted loss weighs them by the decision's merge weights. A decision lacking a
-  participant's loss (an update replayed from a checkpoint, or a participant whose host was lost) has none. Outer steps
-  are written in order. The outer-delta RMS is not measured (it would need a device reduction per outer step).
+  The syncer's decision thread queues each outer step's telemetry in decision order (`record`), and the outer step
+  hands over its decision as merged, i.e. without the participants whose fragments were lost (`OuterSyncer._drain`).
+  A thread of its own then waits for the participants' losses, which their learners attach to their sends still on
+  device (`FragmentMessage.metrics`), so neither the syncer nor a learner waits for a step to finish. Each merged
+  envelope then reports its sender's loss at the merged step, and the token-weighted loss weighs them by the decision's
+  merge weights. A decision lacking a participant's loss (an update replayed from a checkpoint, or a participant whose
+  host was lost) has none. Outer steps are written in order. The outer-delta RMS is not measured (it would need a device
+  reduction per outer step).
 
   Under `diloco_policy="replay"` a decision's token counts are the tape's, in simulated units: the tokens the
   participants' envelopes counted are written as well.
@@ -759,18 +761,29 @@ class OuterTelemetry:
     self._replay = replay
     self._writer = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="diloco_telemetry")
 
-  def record(self, decision: policy_lib.QuorumDecision, wall_clock_seconds: float) -> None:
-    """Queues the telemetry of `decision`, decided `wall_clock_seconds` after the outer state was seeded."""
-    self._writer.submit(self._write_or_abort, decision, wall_clock_seconds)
+  def record(self, wall_clock_seconds: float) -> concurrent.futures.Future:
+    """Queues the telemetry of the next outer step, decided `wall_clock_seconds` after the outer state was seeded.
+
+    Returns:
+      A future to resolve with the outer step's decision as merged (`set_result`), or to cancel if it never runs.
+      Outer steps are written in the order they were recorded.
+    """
+    merged = concurrent.futures.Future()
+    self._writer.submit(self._write_or_abort, merged, wall_clock_seconds)
+    return merged
 
   def close(self) -> None:
     """Finishes the queued writes."""
     self._writer.shutdown()
 
-  def _write_or_abort(self, decision: policy_lib.QuorumDecision, wall_clock_seconds: float) -> None:
+  def _write_or_abort(self, merged: concurrent.futures.Future, wall_clock_seconds: float) -> None:
     try:
-      if self._channel.abort_cause is None:
-        self._write(decision, wall_clock_seconds)
+      while not merged.done():  # Its outer step has not run yet.
+        if self._channel.abort_cause is not None:
+          return
+        concurrent.futures.wait([merged], timeout=_POLL_SECONDS)
+      if self._channel.abort_cause is None and not merged.cancelled():
+        self._write(merged.result(), wall_clock_seconds)
     except BaseException as e:  # pylint: disable=broad-exception-caught
       _abort(self._channel, e)
 
@@ -1060,7 +1073,7 @@ class OuterSyncer:
 
   With checkpointing, it reports every decision to its `SyncerSnapshots` and starts a snapshot after each
   checkpointable outer step, with copies of target 0's outer state (cell 0's on a stacked target). With `telemetry`, it
-  hands every decision, as merged, to it.
+  hands every decision, as its outer step merged it, to it.
   """
 
   def __init__(
@@ -1096,7 +1109,8 @@ class OuterSyncer:
     self._outer = {}  # (fragment_idx, target) -> TransferFragment on target_meshes[target].
     self._trace = {}
     self._merge_plans: tuple[outer_step.MergePlan, ...] = ()  # Per fragment, from the handshake.
-    # fragment_idx -> (decision, per-target learner fragments) of the outer steps waiting for that fragment's lock.
+    # fragment_idx -> (decision, per-target learner fragments, its telemetry's future or None) of the outer steps
+    # waiting for that fragment's lock.
     self._ready = collections.defaultdict(collections.deque)
     self._undelivered = [{} for _ in links]  # learner -> {syncer_step: envelope} waiting for an earlier result.
     self._next_delivery = [0] * self.num_learners
@@ -1161,10 +1175,10 @@ class OuterSyncer:
           self.policy.release_consumed(decision)
           if self.snapshots is not None:  # Before its outer step can deliver it, which may lead to rejoins.
             self._report(decision, pulled[0])
-          if self.telemetry is not None:
-            self.telemetry.record(decision, decided_at - self._seeded_at)
+          # Queued in decision order; the outer step hands over the decision without the participants it drops.
+          merged = None if self.telemetry is None else self.telemetry.record(decided_at - self._seeded_at)
           with self._lock:
-            self._ready[decision.fragment_id].append((decision, pulled))
+            self._ready[decision.fragment_id].append((decision, pulled, merged))
           self._workers.submit(self._drain, decision.fragment_id)
           syncer_ts = decision.syncer_ts
         if self.snapshots is not None:
@@ -1373,16 +1387,24 @@ class OuterSyncer:
     return fragment if mesh == self.links[learner].cpu_mesh else self.links[learner].to_syncer(fragment, mesh)
 
   def _drain(self, fragment_idx: int) -> None:
-    """Runs fragment `fragment_idx`'s oldest pending outer step; its lock keeps the fragment's outer steps in order."""
+    """Runs fragment `fragment_idx`'s oldest pending outer step; its lock keeps the fragment's outer steps in order.
+
+    Hands the decision as merged to its telemetry.
+    """
+    merged = None
     try:
       with self._fragment_locks[fragment_idx]:
         with self._lock:
-          decision, pulled = self._ready[fragment_idx].popleft()
+          decision, pulled, merged = self._ready[fragment_idx].popleft()
         self.channel.raise_if_aborted()  # Skip the queued outer steps once the run has stopped.
         if self._drops_lost_fragments:
           decision, pulled = self._without_lost_fragments(decision, pulled)
+        if merged is not None:
+          merged.set_result(decision)
         self._outer_step(decision, pulled)  # Even without participants: it takes the snapshot copies due after it.
     except BaseException as e:  # pylint: disable=broad-exception-caught
+      if merged is not None and not merged.done():
+        merged.cancel()
       self._fail(e)
 
   def _without_lost_fragments(
@@ -1866,7 +1888,7 @@ class Learner:
     Raises:
       _RunComplete: The syncer decided its last outer step.
       MailboxAborted: The run was aborted.
-      RecoveryTimeoutError: The donor did not hand its state over within the transport timeout.
+      RecoveryTimeoutError: The copy of the donor's state did not arrive within the transport timeout.
     """
 
     def raise_if_stopped():
@@ -1879,11 +1901,13 @@ class Learner:
       raise_if_stopped()
       time.sleep(_POLL_SECONDS)
     with self.on_mesh():
+      # No deadline on the wait for the donor, which trains up to the recorded state for as long as the recorded
+      # outage lasts; its own waits, bounded by the transport timeout, abort the run if it stalls.
       snapshot = self.coordinator.take_hand_over(
           recovery,
           self.learner_idx,
           self._state_shardings,
-          timeout=self.timeout_seconds,
+          copy_timeout=self.timeout_seconds,
           raise_if_aborted=raise_if_stopped,
       )
     timestamp, seen = self.policy.rejoin(snapshot.donor_ts)
@@ -2455,6 +2479,9 @@ def run_threaded_diloco(config, recorder: Any, train_step: Callable[..., Any], e
     if syncer.snapshots is not None:
       syncer.snapshots.close()
     train_utils.maybe_cleanup_dcn_throttling(config)
+  if not errors and channel.abort_cause is not None:
+    # Every thread ended well, but a helper thread failed once they were done, e.g. the telemetry of the last outer step.
+    errors.append(("a helper thread", channel.abort_cause))
 
   if not errors:
     run_outputs.close()

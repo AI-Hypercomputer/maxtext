@@ -25,6 +25,7 @@ import os
 import shutil
 import tempfile
 import threading
+import time
 from unittest import mock
 
 from absl.testing import parameterized
@@ -34,13 +35,16 @@ import numpy as np
 
 from maxtext.trainers.diloco import threaded_diloco
 from maxtext.trainers.diloco.decoupled import simulator
+from maxtext.trainers.diloco.decoupled import policy as policy_lib
 from maxtext.trainers.diloco.decoupled import syncer_mesh
+from maxtext.trainers.diloco.decoupled.mailbox import Envelope, InterThreadChannel
 from maxtext.trainers.diloco.decoupled.minimum_ready_policy import MinimumReadyConfig
 from maxtext.trainers.diloco.decoupled.peer_recovery import PeerRecoveryCoordinator
 from maxtext.trainers.diloco.decoupled.policy import CompletionMode, ContinuationBudget, WeightingMode
 from maxtext.trainers.diloco.decoupled.replay_policy import ReplayConfig, ReplaySyncerPolicy
 from maxtext.trainers.diloco.decoupled.timestamps import INITIAL_STEP
 from maxtext.trainers.pre_train.train import main as train_main
+from maxtext.utils import train_utils
 from tests.unit.threaded_diloco_test import _config, _train_argv
 
 _K = 3
@@ -49,11 +53,12 @@ _SYNCER_SLICE = 3
 _TIMEOUT_SECONDS = 60  # Transport timeout: a replay that cannot follow its tape fails the test instead of hanging it.
 
 
-def _simulate(learner_token_fractions=()):
-  """A tape of 14 virtual seconds of 1 s steps: K = 3, P = 3, a send every step, tau = 1, minimum quorum 1.
+def _simulate(learner_token_fractions=(), outage_seconds=3.0, duration_seconds=14.0):
+  """A tape of `duration_seconds` virtual seconds of 1 s steps: K = 3, P = 3, a send every step, tau = 1, quorum 1.
 
   Learner 2 steps at half speed, and learner 1 loses its only pod at 3.5 s and rejoins from a peer's state once it
-  returns 3 s later, so quorums hold 1, 2 or 3 learners. One pod per learner: every step trains on the full batch.
+  returns `outage_seconds` later, so quorums hold 1, 2 or 3 learners. One pod per learner: every step trains on the
+  full batch.
   """
   policy_cfg = MinimumReadyConfig(
       num_learners=_K,
@@ -75,10 +80,10 @@ def _simulate(learner_token_fractions=()):
       peer_recovery_seconds=0.5,
       outer_step_seconds=0.25,
       tokens_per_inner_step=_K * 128.0,
-      duration_seconds=14.0,
+      duration_seconds=duration_seconds,
       learner_slowdowns=(1.0, 1.0, 2.0),
       learner_token_fractions=learner_token_fractions,
-      outages=(simulator.PodOutage(first_pod=1, num_pods=1, start_seconds=3.5, duration_seconds=3.0),),
+      outages=(simulator.PodOutage(first_pod=1, num_pods=1, start_seconds=3.5, duration_seconds=outage_seconds),),
   )
   return simulator.simulate(sim_cfg, policy_cfg)
 
@@ -159,22 +164,30 @@ class _ReplayRun:
   outer step is in its mailbox before it goes offline, so it fails behind the syncer, which must keep the updates it
   applies after it rejoins (as a straggler would).
 
+  `coordinator_clock` (if any) is the clock of the run's `PeerRecoveryCoordinator`, and while a learner waits for its
+  donor's hand-over, every train step of the other learners takes `step_seconds_while_waiting` longer.
+
   Attributes:
     decisions: Every outer step the replay syncer decided, in order.
     applies: Learner -> (life, learner step, newest outer step applied) per receive that applied updates.
     failures: Learner -> its learner step at each loss of state.
-    handed_over: (recovery, donor, donor's (learner step, applied outer step), its step count, host leaves of its train
-      state) per hand-over.
-    taken: (recovery, step count, host leaves of the copied train state) per rejoin.
+    handed_over: (recovery, donor, donor's (learner step, applied outer step), the step count it handed over, the train
+      steps it had really run, host leaves of its train state) per hand-over.
+    taken: (recovery, step count, host leaves of the copied train state, seconds it took per the coordinator's clock)
+      per rejoin.
     telemetry: (telemetry, learner-merged tokens) per outer step the run's outputs wrote.
     loads, parses: Calls of `simulator.load_tape_jsonl` and `ReplayConfig.from_tape`.
   """
 
-  def __init__(self, test, lagging_failures=None):
+  def __init__(self, test, lagging_failures=None, coordinator_clock=None, step_seconds_while_waiting=0.0):
     self._test = test
     self._lagging_failures = lagging_failures or {}
+    self._coordinator_clock = coordinator_clock or time.monotonic
+    self._step_seconds_while_waiting = step_seconds_while_waiting
+    self._waiting = threading.Event()  # A learner waits for its donor's hand-over.
     self._lock = threading.Lock()
     self._lives = collections.Counter()
+    self._train_steps = collections.Counter()  # Learner -> train steps it ran.
     self.decisions, self.handed_over, self.taken, self.telemetry = [], [], [], []
     self.applies, self.failures = collections.defaultdict(list), collections.defaultdict(list)
     self.loads, self.parses = 0, 0
@@ -187,8 +200,26 @@ class _ReplayRun:
     real_apply_all, real_receive = train_loop._apply_all, train_loop._receive  # pylint: disable=protected-access
     real_rejoin = threaded_diloco.Learner._rejoin  # pylint: disable=protected-access
     real_hand_over, real_take = PeerRecoveryCoordinator.hand_over, PeerRecoveryCoordinator.take_hand_over
+    real_coordinator_init = PeerRecoveryCoordinator.__init__
     real_write = threaded_diloco.RunOutputs.write_outer_step
+    real_jit = train_utils.jit_train_and_eval_step
     devices = jax.devices()
+
+    def jit_train_and_eval_step(config, *args, **kwargs):
+      p_train, p_eval = real_jit(config, *args, **kwargs)
+      idx = config.data_replica_index
+
+      def train(state, batch):
+        if self._waiting.is_set():
+          time.sleep(self._step_seconds_while_waiting)
+        with self._lock:
+          self._train_steps[idx] += 1
+        return p_train(state, batch)
+
+      return train, p_eval
+
+    def coordinator_init(coordinator, num_learners, *, use_pathways):
+      real_coordinator_init(coordinator, num_learners, use_pathways=use_pathways, clock_fn=self._coordinator_clock)
 
     def load(path):
       with self._lock:
@@ -229,14 +260,21 @@ class _ReplayRun:
       real_rejoin(learner)
 
     def hand_over(coordinator, key, learner_id, timestamp, step, train_state, host_mesh):
-      record = (key, learner_id, _state(timestamp, learner_id), step, _host_leaves(train_state))
+      with self._lock:
+        steps_run = self._train_steps[learner_id]  # Its train steps so far: the train state's step count.
+      record = (key, learner_id, _state(timestamp, learner_id), step, steps_run, _host_leaves(train_state))
       with self._lock:
         self.handed_over.append(record)
       real_hand_over(coordinator, key, learner_id, timestamp, step, train_state, host_mesh)
 
     def take(coordinator, key, learner_id, target_shardings, **kwargs):
-      snapshot = real_take(coordinator, key, learner_id, target_shardings, **kwargs)
-      record = (key, snapshot.step, _host_leaves(snapshot.train_state))
+      start = self._coordinator_clock()
+      self._waiting.set()
+      try:
+        snapshot = real_take(coordinator, key, learner_id, target_shardings, **kwargs)
+      finally:
+        self._waiting.clear()
+      record = (key, snapshot.step, _host_leaves(snapshot.train_state), self._coordinator_clock() - start)
       with self._lock:
         self.taken.append(record)
       return snapshot
@@ -254,6 +292,8 @@ class _ReplayRun:
         (threaded_diloco.Learner, "_rejoin", rejoin),
         (PeerRecoveryCoordinator, "hand_over", hand_over),
         (PeerRecoveryCoordinator, "take_hand_over", take),
+        (PeerRecoveryCoordinator, "__init__", coordinator_init),
+        (threaded_diloco.train_utils, "jit_train_and_eval_step", jit_train_and_eval_step),
         (threaded_diloco.RunOutputs, "write_outer_step", write),
         (syncer_mesh, "tpu_devices_by_slice", lambda: {i: [device] for i, device in enumerate(devices)}),
         # On CPU every one-device mesh's "colocated CPUs" would be CPU:0, learner 0's device: give each learner its own.
@@ -298,49 +338,100 @@ class ReplayEndToEndTest(parameterized.TestCase):
     self.assertGreater(len(set(tuple(r["weights"]) for r in tape)), 3)  # Merge weights that change.
 
   def test_threaded_trainer_replays_the_tape_exactly(self):
-    tape = self.result.tape
-    applies, failures, rejoins = _tape_events(tape)
+    _, _, rejoins = _tape_events(self.result.tape)
     # Learner 1 goes offline only once the update after its donor state is in its mailbox, which it needs once rejoined.
     donor_applied = rejoins[1][0][1][1]
     run = _ReplayRun(self, lagging_failures={1: donor_applied + 1}).run(self.tape_path)
-    # Parsed once, before any thread started, and shared by the syncer and every learner.
-    self.assertEqual((run.loads, run.parses), (1, 1))
-    # Every outer step merged the recorded learners' recorded steps, on the recorded fragment, with the recorded weights.
-    self.assertLen(run.decisions, len(tape))
-    for decision, record in zip(run.decisions, tape):
-      self.assertEqual(sorted(decision.participating_envelopes), record["participants"])
-      merged = {i: e.order_key for i, e in decision.participating_envelopes.items()}
-      self.assertEqual(merged, {i: record["syncer_ts"]["vector_ts"]["vector"][i] for i in record["participants"]})
-      self.assertEqual(decision.fragment_id, record["syncer_ts"]["fragment_id"])
-      self.assertEqual(decision.weights.tolist(), record["weights"])
-      self.assertEqual(decision.syncer_ts.to_dict(), record["syncer_ts"])
-      self.assertEqual(decision.merged_tokens, record["merged_tokens"])
-      self.assertEqual(decision.grace_wait_seconds, record["grace_wait_seconds"])
-    # Learner 1 lost its state after the recorded step, and rejoined from the recorded donor state: its donor handed
-    # over exactly that state, which it copied bit for bit, with the donor's step count.
-    self.assertEqual(dict(run.failures), dict(failures))
-    self.assertLen(run.handed_over, 1)
-    self.assertLen(run.taken, 1)
-    (key, donor, donor_state, donor_steps, donor_leaves), (taken_key, taken_steps, taken_leaves) = (
-        run.handed_over[0],
-        run.taken[0],
-    )
-    self.assertEqual((key.learner, donor, donor_state), (1, *rejoins[1][0]))
-    self.assertEqual((taken_key, taken_steps), (key, donor_steps))
-    self.assertTrue(all(a.tobytes() == b.tobytes() for a, b in zip(donor_leaves, taken_leaves)))
-    # Every learner applied the recorded outer steps after the recorded steps, life by life, as far as it got before
-    # the last outer step ended the replay.
-    for i in range(_K):
-      self.assertEqual(run.applies[i], applies[i][: len(run.applies[i])], i)
-      self.assertGreaterEqual(len(run.applies[i]), len(applies[i]) - 1, i)
-    # The telemetry of every outer step, with the tokens the real learners merged next to the tape's.
-    self.assertEqual([t.syncer_step for t, _ in run.telemetry], list(range(len(tape))))
-    for (telemetry, learner_tokens), decision in zip(run.telemetry, run.decisions):
-      self.assertEqual(telemetry.merged_tokens, decision.merged_tokens)
-      self.assertIsNotNone(telemetry.weighted_loss)
-      tokens_per_step = 1 * 64  # One sequence per learner device, max_target_length=64.
-      steps = sum(e.timestamp.fragment_steps[decision.fragment_id] for e in decision.participating_envelopes.values())
-      self.assertEqual(learner_tokens, float(tokens_per_step * steps))
+    _assert_replays(self, run, self.result.tape)
+
+  def test_a_recorded_outage_longer_than_the_transport_timeout(self):
+    """Learner 1 waits for its donor to train up to the recorded state for longer than the transport timeout."""
+    result = _simulate(outage_seconds=15.0, duration_seconds=22.0)
+    _, failures, rejoins = _tape_events(result.tape)
+    ((donor, (donor_step, _)),) = rejoins[1]
+    self.assertGreater(donor_step - failures[1][0], 15)  # The donor's steps between the failure and the rejoin.
+    # The coordinator's clock runs 50 times faster than real time: a wait bounded by the 60 s transport timeout would
+    # give up after 1.2 s, while each of the donor's steps takes 0.15 s longer while learner 1 waits for it.
+    run = _ReplayRun(self, coordinator_clock=lambda: 50.0 * time.monotonic(), step_seconds_while_waiting=0.15)
+    run.run(_save(result, self.output_dir))
+    _assert_replays(self, run, result.tape)
+    (_, donor_id, _, _, _, _), (_, _, _, waited) = run.handed_over[0], run.taken[0]
+    self.assertEqual(donor_id, donor)
+    self.assertGreater(waited, _TIMEOUT_SECONDS)
+
+
+def _assert_replays(test, run, tape):
+  """`run` replayed `tape` exactly, parsing it once, with its single recorded dropout and rejoin of learner 1."""
+  applies, failures, rejoins = _tape_events(tape)
+  # Parsed once, before any thread started, and shared by the syncer and every learner.
+  test.assertEqual((run.loads, run.parses), (1, 1))
+  # Every outer step merged the recorded learners' recorded steps, on the recorded fragment, with the recorded weights.
+  test.assertLen(run.decisions, len(tape))
+  for decision, record in zip(run.decisions, tape):
+    test.assertEqual(sorted(decision.participating_envelopes), record["participants"])
+    merged = {i: e.order_key for i, e in decision.participating_envelopes.items()}
+    test.assertEqual(merged, {i: record["syncer_ts"]["vector_ts"]["vector"][i] for i in record["participants"]})
+    test.assertEqual(decision.fragment_id, record["syncer_ts"]["fragment_id"])
+    test.assertEqual(decision.weights.tolist(), record["weights"])
+    test.assertEqual(decision.syncer_ts.to_dict(), record["syncer_ts"])
+    test.assertEqual(decision.merged_tokens, record["merged_tokens"])
+    test.assertEqual(decision.grace_wait_seconds, record["grace_wait_seconds"])
+  # Learner 1 lost its state after the recorded step, and rejoined from the recorded donor state: its donor handed
+  # over exactly that state, with the train steps it had run, and learner 1 copied it bit for bit.
+  test.assertEqual(dict(run.failures), dict(failures))
+  test.assertLen(run.handed_over, 1)
+  test.assertLen(run.taken, 1)
+  (key, donor, donor_state, donor_steps, steps_run, donor_leaves) = run.handed_over[0]
+  (taken_key, taken_steps, taken_leaves, _) = run.taken[0]
+  test.assertEqual((key.learner, donor, donor_state), (1, *rejoins[1][0]))
+  test.assertEqual((taken_key, taken_steps, donor_steps), (key, steps_run, steps_run))
+  test.assertTrue(all(a.tobytes() == b.tobytes() for a, b in zip(donor_leaves, taken_leaves)))
+  # Every learner applied the recorded outer steps after the recorded steps, life by life, as far as it got before
+  # the last outer step ended the replay.
+  for i in range(_K):
+    test.assertEqual(run.applies[i], applies[i][: len(run.applies[i])], i)
+    test.assertGreaterEqual(len(run.applies[i]), len(applies[i]) - 1, i)
+  # The telemetry of every outer step, with the tokens the real learners merged next to the tape's.
+  test.assertEqual([t.syncer_step for t, _ in run.telemetry], list(range(len(tape))))
+  for (telemetry, learner_tokens), decision in zip(run.telemetry, run.decisions):
+    test.assertEqual(telemetry.merged_tokens, decision.merged_tokens)
+    test.assertIsNotNone(telemetry.weighted_loss)
+    tokens_per_step = 1 * 64  # One sequence per learner device, max_target_length=64.
+    steps = sum(e.timestamp.fragment_steps[decision.fragment_id] for e in decision.participating_envelopes.values())
+    test.assertEqual(learner_tokens, float(tokens_per_step * steps))
+
+
+class QuarantineTest(parameterized.TestCase):
+  """What a learner that goes offline drops from its mailboxes, and when the syncer counts it offline."""
+
+  @parameterized.named_parameters(("replay", True), ("live_recovery", False))
+  def test_replay_drops_its_sends_before_it_goes_offline_and_keeps_its_updates(self, replay):
+    channel = InterThreadChannel(_K)
+    send_ts = policy_lib.after_learner_step(policy_lib.startup_learner_timestamp(_K, 1, _P), 1, 1.0)
+    channel.to_syncer[1].put(policy_lib.learner_envelope(1, send_ts))
+    channel.to_learner[1].put(Envelope(_K, 0, policy_lib.initial_syncer_timestamp(_K)))
+    events = []
+
+    def take_offline(learner_idx):
+      # What the syncer, which merges the tape's envelopes by key, could still find once it counts the failure.
+      events.append(("offline", learner_idx, channel.to_syncer[1].peek_latest(), channel.to_learner[1].peek_latest()))
+
+    learner = threaded_diloco.Learner.__new__(threaded_diloco.Learner)
+    learner.learner_idx, learner.replay, learner.channel = 1, replay, channel
+    learner.syncer = mock.Mock(**{"take_offline.side_effect": take_offline})
+    learner.run_outputs = mock.Mock(**{"set_healthy.side_effect": lambda i, healthy: events.append(("healthy", healthy))})
+    learner.quarantine(threaded_diloco._PeerRecoveryNeeded("Recorded loss of state."))  # pylint: disable=protected-access
+    self.assertEqual([e[0] for e in events], ["offline", "healthy"])
+    (_, learner_idx, unmerged_send, update) = events[0]
+    self.assertEqual(learner_idx, 1)
+    if replay:  # Its sends were gone, its update still there, when it was counted offline; the update stays.
+      self.assertIsNone(unmerged_send)
+      self.assertEqual(update.order_key, 0)
+      self.assertEqual(channel.to_learner[1].peek_latest().order_key, 0)
+    else:  # A live recovery resets both mailboxes, once the syncer stopped waiting for it.
+      self.assertIsNotNone(unmerged_send)
+      self.assertIsNone(channel.to_learner[1].peek_latest())
+    self.assertIsNone(channel.to_syncer[1].peek_latest())
 
 
 class SelectPolicyTest(parameterized.TestCase):

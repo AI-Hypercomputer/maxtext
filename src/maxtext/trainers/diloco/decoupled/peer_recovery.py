@@ -273,32 +273,34 @@ class PeerRecoveryCoordinator:
       learner_id: int,
       target_shardings: PyTree,
       *,
-      timeout: float | None,
+      copy_timeout: float | None,
       raise_if_aborted: Callable[[], None],
   ) -> PeerStateSnapshot:
     """The state handed over for the scheduled recovery `key`, copied onto learner `learner_id`'s devices.
 
-    Waits for `hand_over(key, ...)`, then copies and releases the staged state as `recover` does.
+    Waits for `hand_over(key, ...)` however long it takes: the donor hands its state over only once it has trained up
+    to it, which takes as long as the recovery's schedule says (e.g. a long recorded outage). `raise_if_aborted` ends
+    the wait (e.g. once the run is aborted or complete). Then copies and releases the staged state as `recover` does.
 
     Args:
       key: The recovery.
       learner_id: The recovering learner.
       target_shardings: As in `recover`.
-      timeout: Longest wait in seconds for the state to be handed over and to arrive, per `clock_fn`; None waits
-        however long it takes.
-      raise_if_aborted: As in `recover`.
+      copy_timeout: Longest wait in seconds for the copy to arrive once handed over, per `clock_fn`; None waits however
+        long it takes.
+      raise_if_aborted: As in `recover`; called at least every `_POLL_SECONDS` while waiting.
 
     Raises:
-      RecoveryTimeoutError: If the state was not handed over or did not arrive within `timeout`.
+      RecoveryTimeoutError: If the copy did not arrive within `copy_timeout`.
       ValueError: If the target shardings share devices with the staged copy.
-      Exception: A failure of the copy onto the learner's devices.
+      Exception: A failure of the copy onto the learner's devices, or of `raise_if_aborted`.
     """
-    deadline = self._deadline(timeout)
-    if not self._wait(lambda: key in self._handed_over, deadline, raise_if_aborted):
-      raise RecoveryTimeoutError(f"No state was handed over to learner {learner_id} for {key} within {timeout} s.")
+    self._deadline(copy_timeout)  # Validated before waiting.
+    self._wait(lambda: key in self._handed_over, None, raise_if_aborted)
     with self._cv:
       staged = self._handed_over.pop(key)
-    return self._copy_staged(staged, learner_id, target_shardings, deadline, raise_if_aborted, timeout)
+    deadline = self._deadline(copy_timeout)
+    return self._copy_staged(staged, learner_id, target_shardings, deadline, raise_if_aborted, copy_timeout)
 
   def withdraw(self, learner_id: int) -> None:
     """Stops offering learner `learner_id` as a donor, e.g. once it failed or finished.

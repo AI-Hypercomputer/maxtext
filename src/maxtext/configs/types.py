@@ -4972,6 +4972,19 @@ class ManifoldConstrainedHyperConnections(BaseModel):
     return self
 
 
+# Settings of diloco_policy='minimum_ready' that a replay's tape decides instead (`validate_decoupled_diloco_policy`).
+_QUORUM_POLICY_KEYS = (
+    "diloco_min_ready_learners",
+    "diloco_grace_window_min_seconds",
+    "diloco_grace_window_max_seconds",
+    "diloco_grace_slack_fraction",
+    "diloco_policy_ema_alpha",
+    "diloco_weighting_mode",
+    "diloco_completion_mode",
+    "diloco_target_tokens",
+)
+
+
 class DilocoParams(BaseModel):
   """Diloco Hyperparameters"""
 
@@ -5041,6 +5054,14 @@ class DilocoParams(BaseModel):
         )
     if self.diloco_policy == "replay" and not self.diloco_replay_tape_path:
       raise ValueError("diloco_policy='replay' requires diloco_replay_tape_path (a decoupled.simulator tape).")
+    if self.diloco_policy == "replay":
+      # The tape decides the quorums, their merge weights and when training ends; reject the keys that would decide them.
+      ignored = [name for name in _QUORUM_POLICY_KEYS if getattr(self, name) != DilocoParams.model_fields[name].default]
+      if ignored:
+        raise ValueError(
+            f"diloco_policy='replay' follows its tape's quorums, weights and length, and ignores {ignored}: leave them"
+            " at their defaults."
+        )
     if self.diloco_replay_tape_path and self.diloco_policy != "replay":
       raise ValueError(
           f"diloco_replay_tape_path is only read by diloco_policy='replay', got diloco_policy='{self.diloco_policy}'."
@@ -5102,7 +5123,8 @@ class DilocoParams(BaseModel):
           " later joins late, catching up with the outer state, and runs its own learning rate schedule from step 0."
           " 'replay': the threaded learners and syncer replay the quorums, merge weights, learner failures and rejoins"
           " a decoupled.simulator tape recorded (diloco_replay_tape_path), whatever the timing; same requirements as"
-          " 'minimum_ready', and no coordinated checkpoints."
+          " 'minimum_ready', no coordinated checkpoints, and the quorum, grace window, weighting and completion keys,"
+          " which the tape decides, left at their defaults."
       ),
   )
   diloco_replay_tape_path: str = Field(
