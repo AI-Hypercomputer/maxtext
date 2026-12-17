@@ -1,0 +1,176 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# =============================================================================
+# CI Pulse - copy the test results to the bucket
+# =============================================================================
+#
+# Copies the test-results-* zips of ci_pipeline.yml runs to the CI Pulse bucket
+# for the collector, a Cloud Run job without a GitHub token, which artifact
+# downloads need: go/github-pat-policy caps personal tokens at 7 days, a GitHub
+# App needs a BCID L2 service (Cloud Run reaches it only for google3-built
+# images), and the org policy iam.workloadIdentityPoolProviders denies Workload
+# Identity Federation. So the token stays here, and two jobs move the files:
+#   1. fetch - GitHub-hosted, read-only token, no Google Cloud access. Downloads
+#      the zips of the runs that finished in the last 3 hours and checks them
+#      against GitHub's SHA-256 digests (.github/scripts/ci_pulse_fetch_test_results.py).
+#   2. upload - self-hosted, signed in to Google Cloud as the runner's service
+#      account, no GitHub token. Copies the zips to inbox/<run_id>/<sha256>.zip,
+#      then an empty inbox/<run_id>/attempt-<n>.done per run, which tells the
+#      collector that the run's zips are all there. Never replaces an object.
+# No collector code runs here, and the zips are never unzipped: they are
+# untrusted, as fork pull requests make them too.
+#
+# Settings (repository variables): CI_PULSE_BUCKET, the bucket (the workflow is
+# skipped until it is set), and CI_PULSE_TEST_RESULTS=off to pause the schedule.
+#
+# Google Cloud setup: the runner's service account may add objects to inbox/:
+#   gcloud storage buckets add-iam-policy-binding gs://BUCKET \
+#     --member=serviceAccount:RUNNER_SERVICE_ACCOUNT --role=roles/storage.objectCreator \
+#     --condition='title=ci-pulse-inbox-only,expression=resource.name.startsWith("projects/_/buckets/BUCKET/objects/inbox/")'
+# --no-clobber also reads the bucket, with the roles/storage.objectViewer that
+# ci_pulse_publish.yml needs. The collector's `deploy.sh infra` owns a rule that
+# deletes inbox/ objects after 7 days.
+# =============================================================================
+
+name: CI Pulse test results
+
+on:
+  schedule:
+    - cron: '5 * * * *' # Hourly, 15 minutes before the collector's run at :20.
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: 'Copy the test results of the runs that finished in the last N hours (1 to 23).'
+        type: number
+        default: 3
+      dry_run:
+        description: 'Fetch and check the zips, but do not copy them.'
+        type: boolean
+
+concurrency: {group: ci-pulse-test-results, cancel-in-progress: false}
+
+permissions: {}
+
+jobs:
+  fetch:
+    name: Fetch test results
+    if: >-
+      github.repository == 'AI-Hypercomputer/maxtext' &&
+      github.ref == 'refs/heads/main' &&
+      vars.CI_PULSE_BUCKET != '' &&
+      (github.event_name == 'workflow_dispatch' || vars.CI_PULSE_TEST_RESULTS != 'off')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read # List the runs and download their artifacts.
+      contents: read # Check out the script.
+    outputs:
+      count: ${{ steps.fetch.outputs.count }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Fetch the zips
+        id: fetch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HOURS: ${{ inputs.hours }}
+          DRY_RUN: ${{ inputs.dry_run && 'yes' || '' }}
+        run: |
+          python3 .github/scripts/ci_pulse_fetch_test_results.py --repo "${GITHUB_REPOSITORY}" \
+            --hours "${HOURS:-3}" --out "${RUNNER_TEMP}/ci-pulse-test-results" ${DRY_RUN:+--dry-run}
+
+      - name: Hand the zips to the upload job
+        if: steps.fetch.outputs.count != '0'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: ci-pulse-test-results
+          path: ${{ runner.temp }}/ci-pulse-test-results
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0 # They are zips already.
+          overwrite: true # A re-run replaces the files of the earlier attempt.
+
+  upload:
+    name: Copy to the bucket
+    needs: fetch
+    if: needs.fetch.outputs.count != '0' && inputs.dry_run != true
+    runs-on: linux-x86-n4-16-buildkit
+    container: us-docker.pkg.dev/artifact-foundry-prod/docker-3p-trusted/google/cloud-sdk:528.0.0
+    timeout-minutes: 15
+    permissions: {}
+    env:
+      GCS_INBOX: gs://${{ vars.CI_PULSE_BUCKET }}/inbox
+      HANDOFF_DIR: ci-pulse-test-results
+    steps:
+      - name: Show the Google Cloud account
+        shell: bash
+        run: |
+          set -euo pipefail
+          account="$(gcloud auth list --filter=status:ACTIVE --format='value(account)' 2>/dev/null || true)"
+          # These logs are public: print only the account's name, not its full address.
+          name="${account%%@*}"
+          echo "Signed in to Google Cloud as: ${name:-(no account listed)}"
+          rm -rf "${HANDOFF_DIR}" # A self-hosted runner may keep files from an earlier job.
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: ci-pulse-test-results
+          path: ${{ env.HANDOFF_DIR }}
+
+      - name: Copy the zips, then the markers
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          cd "${HANDOFF_DIR}"
+          allowed='^[0-9]+/([0-9a-f]{64}\.zip|attempt-[0-9]+\.done)$' # What the fetch job writes.
+          while IFS= read -r -d '' path; do
+            if [[ -L "${path}" || ! "${path#./}" =~ ${allowed} ]]; then
+              echo "::error::Refusing ${path@Q}: not a file that the fetch job writes."
+              exit 1
+            fi
+          done < <(find . -mindepth 1 ! -type d -print0)
+          # This step's scratch (the markers and gcloud's manifests) starts empty: gcloud skips the sources that an old
+          # manifest lists as copied, and a stale marker could end the collector's wait for a run early.
+          scratch="${RUNNER_TEMP}/ci-pulse-upload"
+          rm -rf "${scratch}"
+          # The markers wait in their own folder, to be copied after all the zips.
+          markers="${scratch}/markers"
+          for marker in */attempt-*.done; do
+            mkdir -p "${markers}/${marker%/*}" && mv "${marker}" "${markers}/${marker}"
+          done
+          find . -mindepth 1 -type d -empty -delete
+          copy() { # copy DIR NAME: copies DIR/<run_id>/<file> to inbox/<run_id>/<file>, never replacing an object.
+            local runs=("$1"/*) manifest="${scratch}/$2.csv"
+            [[ "${#runs[@]}" -gt 0 ]] || return 0
+            # --no-clobber skips the objects that exist, and uploads the others with ifGenerationMatch=0.
+            if ! gcloud storage cp --recursive --no-clobber --manifest-path="${manifest}" "${runs[@]}" "${GCS_INBOX}/"; then
+              echo "::error::Not all $2 were copied; a later run tries again."
+              exit 1
+            fi
+            # The manifest has a row per file, whose Result is OK (copied) or skip (already there).
+            echo "$2: $(grep -c ',OK,' "${manifest}") copied, $(grep -c ',skip,' "${manifest}") already there." |
+              tee -a "${GITHUB_STEP_SUMMARY}"
+          }
+          copy "${PWD}" zips
+          copy "${markers}" markers
+
+      - name: Remove the zips and markers from the runner
+        if: always()
+        shell: bash
+        run: rm -rf "${HANDOFF_DIR}" "${RUNNER_TEMP}/ci-pulse-upload"

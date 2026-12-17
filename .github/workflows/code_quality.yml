@@ -56,13 +56,14 @@ jobs:
          path: ~/.cache/pre-commit
          key: pre-commit-${{ hashFiles('.pre-commit-config.yaml') }}
 
-    - name: Test Gemini workflow state scripts
-      # Unit tests for .github/scripts/gemini_{review,investigate}_state.py.
+    - name: Test workflow helper scripts
+      # Unit tests for the Python helpers in .github/scripts/.
       # Standard library only, so no install is needed. They live outside
       # tests/, so pytest-based CI does not collect them.
       run: |
         python3 .github/scripts/gemini_review_state_test.py
         python3 .github/scripts/gemini_investigate_state_test.py
+        python3 .github/scripts/ci_pulse_fetch_test_results_test.py
 
     - name: Run code quality checks
       run: |
