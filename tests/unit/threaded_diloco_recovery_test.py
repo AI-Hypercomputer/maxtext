@@ -119,13 +119,30 @@ _ELASTIC = (
 )
 
 
+class _FiniteIterator:
+  """The first `num_batches` batches of `iterator`, then `StopIteration`, as a finite dataset ends."""
+
+  def __init__(self, iterator, num_batches):
+    self._iterator, self._left = iterator, num_batches
+
+  def __iter__(self):
+    return self
+
+  def __next__(self):
+    if not self._left:
+      raise StopIteration
+    self._left -= 1
+    return next(self._iterator)
+
+
 class _Run:
   """Runs train.py with injected learner failures and records what the run did.
 
   Every learner starts its first train step once all have set up (but those in `setup_failures`). `failures` maps a
   learner to {index of its train step call: error}, and `setup_failures` to the error of its first setup; a slice-down
   error also takes the learner's fake slice down, until the syncer has decided `outage` outer steps with the learner
-  offline (and `_may_return` allows it). While a learner recovers (its slices
+  offline (and `_may_return` allows it). `data_ends` maps a learner to the number of batches its training data holds;
+  `log_failures` maps a learner to {train step: error its logging thread raises when it writes that step}. While a learner recovers (its slices
   are back, or it needs no slices), and until its first send once it rejoined, the other learners hold at their step
   boundaries, applying updates and serving recoveries as when blocked, so that the run cannot complete its budget
   without it (unless not `hold`). `stall` = (learner, call) holds that learner's call until the syncer has decided
@@ -148,9 +165,13 @@ class _Run:
     published_before_pull: Per outer step, whether the syncer published its timestamp before pulling.
   """
 
-  def __init__(self, test, failures=None, outage=3, stall=None, hold=True, setup_failures=None):
+  def __init__(
+      self, test, failures=None, outage=3, stall=None, hold=True, setup_failures=None, data_ends=None, log_failures=None
+  ):
     self._test = test
     self._failures = failures or {}
+    self._data_ends = data_ends or {}
+    self._log_failures = log_failures or {}
     self._setup_failures = dict(setup_failures or {})
     self._late = frozenset(self._setup_failures)
     self._outage = outage
@@ -248,6 +269,8 @@ class _Run:
       idx = loop.learner.learner_idx
       self.loops[idx].append(loop)
       if len(self.loops[idx]) == 1:  # Its data loader lives on through recoveries.
+        if idx in self._data_ends:  # Read through `loader_exception_guard`, which turns its end into OutOfTrainingData.
+          loop.data_loader.data_iterator = _FiniteIterator(loop.data_loader.data_iterator, self._data_ends[idx])
         real_load = loop.data_loader.load_next_batch
 
         def load_next_batch(*args, **kwargs):
@@ -279,9 +302,13 @@ class _Run:
           self._cv.notify_all()
 
     def write_metrics(loop, metrics, step, is_training, run_step=None):
+      idx = loop.learner.learner_idx
       if is_training:
-        self.logged[loop.learner.learner_idx].append(step)
-      return real_write(loop, metrics, step, is_training, run_step)
+        self.logged[idx].append(step)
+      real_write(loop, metrics, step, is_training, run_step)
+      error = self._log_failures.get(idx, {}).get(step) if is_training else None
+      if error is not None:  # On the logging thread, as the logger's own StopTraining for target_eval_loss.
+        raise error
 
     def logger_write(logger, metrics, step, metric_type="train"):
       if metric_type == "train" and not isinstance(logger, threaded_diloco._RunMetricLogger):  # pylint: disable=protected-access
@@ -752,11 +779,11 @@ class RecoveryEndToEndTest(parameterized.TestCase):
       _Run(self, setup_failures={1: RuntimeError("injected setup failure")}).run("steps=12", *_ELASTIC)
 
   def test_a_learner_out_of_data_goes_offline_and_the_others_complete_the_budget(self):
-    run = _Run(self, failures={1: {3: exceptions.StopTraining("out of data (injected)")}}).run("steps=12")
-    # Learner 1 went offline for good, dropping its unmerged sends, and never rejoined.
+    run = _Run(self, data_ends={1: 3}).run("steps=12")
+    # Learner 1 went offline for good once its 3 batches were trained on, dropping its unmerged sends, and never rejoined.
     learner_1 = [event for event, learner in run.events if learner == 1]
     self.assertEqual([learner_1.count(event) for event in ("offline", "reset", "online")], [1, 1, 0])
-    self.assertEqual((run.quarantines, run.rejoins, run.calls[1]), ([], [], 4))
+    self.assertEqual((run.quarantines, run.rejoins, run.calls[1]), ([], [], 3))
     retired_at = next(i for i, (_, offline) in enumerate(run.decisions) if 1 in offline)
     self.assertTrue(any(1 in d.participating_envelopes for d, _ in run.decisions[:retired_at]))
     for decision, offline in run.decisions[retired_at:]:
@@ -767,10 +794,17 @@ class RecoveryEndToEndTest(parameterized.TestCase):
     self._assert_monotonic_syncer_clock(run)
 
   def test_too_few_learners_left_with_data_end_the_run_gracefully(self):
-    failures = {i: {3: exceptions.StopTraining(f"learner {i} is out of data (injected)")} for i in (1, 2)}
-    run = _Run(self, failures=failures).run("steps=12")  # Does not raise, as in train_loop.
+    run = _Run(self, data_ends={1: 3, 2: 3}).run("steps=12")  # Does not raise, as in train_loop.
     # With M = 2 the first of them to run out goes offline; the second cannot, and ends the run before its budget.
     self.assertLen([learner for event, learner in run.events if event == "offline"], 1)
+    budget = policy_lib.ContinuationBudget(policy_lib.CompletionMode.LEARNER_STEPS, _NUM_LEARNERS * 12)
+    self.assertFalse(budget.is_complete(run.decisions[-1][0].syncer_ts))
+
+  def test_any_other_stop_training_still_ends_the_run(self):
+    """E.g. the logger's for target_eval_loss: the first learner to reach the target ends the run, as in train_loop."""
+    reached = exceptions.StopTraining("Target loss reached (injected).")
+    run = _Run(self, log_failures={1: {3: reached}}).run("steps=12")  # Does not raise, as in train_loop.
+    self.assertEqual([learner for event, learner in run.events if event == "offline"], [])  # Nobody retired.
     budget = policy_lib.ContinuationBudget(policy_lib.CompletionMode.LEARNER_STEPS, _NUM_LEARNERS * 12)
     self.assertFalse(budget.is_complete(run.decisions[-1][0].syncer_ts))
 

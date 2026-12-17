@@ -126,8 +126,9 @@ class DataLoaderTest(unittest.TestCase):
     self.mock_data_iterator.__next__.side_effect = StopIteration("generator raised StopIteration")
 
     data_loader = DataLoader(self.config, self.mesh, self.mock_data_iterator, None)
-    with self.assertRaises(exceptions.StopTraining) as e:
+    with self.assertRaises(exceptions.OutOfTrainingData) as e:  # A StopTraining that says why training stops.
       _ = data_loader.load_next_batch()
+    self.assertIsInstance(e.exception, exceptions.StopTraining)
     self.assertTrue(str(e.exception).startswith("You may have run out of training data."))
 
   def test_load_next_batch_fails_on_unexpected_exception(self):

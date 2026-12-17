@@ -36,7 +36,8 @@ def loader_exception_guard(config):
   On block failure:
   - Elastic events (see `elastic_utils.maybe_bubble_elastic_exception`) are re-raised if elastic training is active.
   - `StopTraining` is re-raised: something asked to end training gracefully.
-  - `StopIteration` raises `StopTraining`: the run is out of training data, which ends training gracefully.
+  - `StopIteration` raises `OutOfTrainingData` (a `StopTraining`): the run is out of training data, which ends training
+    gracefully.
   - Any other error raises `RuntimeError`, so that the job fails (exits non-zero) and can be restarted instead of
     being reported as completed.
 
@@ -50,7 +51,7 @@ def loader_exception_guard(config):
     if isinstance(e, exceptions.StopTraining):
       raise
     if isinstance(e, StopIteration):
-      raise exceptions.StopTraining(
+      raise exceptions.OutOfTrainingData(
           f"You may have run out of training data. Received {type(e)}" f" exception: ({e})"
       ) from e
     raise RuntimeError(f"`next(self.data_iterator)` failed with {type(e)} exception: ({e}).") from e

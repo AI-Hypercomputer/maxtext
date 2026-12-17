@@ -38,9 +38,10 @@ stages the parameters on the learner's CPU devices and the syncer pulls the frag
 
 Either way a learner stops once the syncer has completed its budget, never on its own step count. Under
 `minimum_ready` a fast learner therefore runs past `steps` (its learning rate holds its final value), and a learner
-that exhausts a finite dataset (`StopTraining`) goes offline for good, dropping its unmerged sends, while the others go
-on (`Learner.retire`). The run ends gracefully before the budget instead if too few learners would remain for a quorum
-or none online, as it always does under `streaming` and `replay`.
+that exhausts a finite dataset (`exceptions.OutOfTrainingData`) goes offline for good, dropping its unmerged sends,
+while the others go on (`Learner.retire`). The run ends gracefully before the budget instead if too few learners would
+remain for a quorum or none online, as it always does under `streaming` and `replay`, and on any other `StopTraining`
+(e.g. `target_eval_loss` reached).
 
 Startup: every learner, once set up, sends a handshake lending its initial parameters and waits. The syncer seeds the
 outer state from the lowest-id learner whose handshake arrived once the policy's minimum quorum is ready (every learner
@@ -1834,7 +1835,7 @@ class Learner:
       self.channel.reset_participant(self.learner_idx)
     self.run_outputs.set_healthy(self.learner_idx, False)  # It releases the role once its loop has stopped.
 
-  def retire(self, cause: exceptions.StopTraining) -> bool:
+  def retire(self, cause: exceptions.OutOfTrainingData) -> bool:
     """Takes this learner, out of training data, out of the run for good, if the others can go on without it.
 
     Under `minimum_ready` only (a lockstep or replayed learner cannot go offline), and only if enough learners remain
@@ -2562,7 +2563,7 @@ class _TrainLoop:
         self._train(prefetch_future)
       except BaseException as e:  # pylint: disable=broad-exception-caught
         learner.withdraw()  # At once: no peer may copy its state from now on.
-        if isinstance(e, exceptions.StopTraining) and learner.retire(e):
+        if isinstance(e, exceptions.OutOfTrainingData) and learner.retire(e):
           pass  # It is done, as at the end of the budget; the others go on.
         elif not (isinstance(e, (_PeerRecoveryNeeded, _ResizeDue)) or learner.admit_recovery(e)):
           _abort(learner.channel, e)

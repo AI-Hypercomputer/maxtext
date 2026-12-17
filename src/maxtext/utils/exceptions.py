@@ -20,3 +20,8 @@ class StopTraining(Exception):
 
   def __init__(self, reason):
     super().__init__(reason)
+
+
+class OutOfTrainingData(StopTraining):
+  """The training data iterator is exhausted: training stops as for any `StopTraining`, unless the caller can go on
+  without this data (e.g. a threaded DiLoCo learner, whose peers keep training)."""

@@ -1511,7 +1511,8 @@ diloco_outer_merge_embeddings_arithmetic: true
 # enable_threaded_diloco, diloco_endpoint_mode="pull" and communication_overlapping_alpha=0). Under "minimum_ready" every
 # learner trains until the outer syncer completes its budget (diloco_completion_mode), so a fast learner runs past
 # `steps`; `steps` still sets the inner learning rate schedule's horizon, past which the final learning rate holds. A
-# learner that exhausts a finite dataset ends the whole run before the budget. With diloco_min_ready_learners below
+# learner that exhausts a finite dataset goes offline for good while the others go on; the run ends before the budget
+# only once too few learners with data would remain for a quorum. With diloco_min_ready_learners below
 # num_diloco_replicas, training starts once that many learners are set up: a learner that finishes setting up later
 # joins late, catching up with the outer state, and runs its own learning rate schedule from step 0. "replay" (same
 # requirements as "minimum_ready", no checkpointing, and the quorum, grace window, weighting and completion keys left at
