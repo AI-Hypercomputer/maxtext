@@ -274,7 +274,7 @@ Requirements:
 
 ## Quantized Ragged All-to-All for MoE Expert Parallelism
 
-With standard Expert Parallelism (`use_ring_of_experts=False`), each MoE layer executes four `ragged_all_to_all` collectives across the EP mesh axis: Token Dispatch and Token Combine in both forward and backward passes. MaxText allows each collective to be quantized to FP8 independently, halving the collective value payload from BF16 to FP8 and dequantizing back to model dtype immediately after receive.
+With standard Expert Parallelism (`use_ring_of_experts=False`), each MoE layer executes four `ragged_all_to_all` collectives across the EP mesh axis: Token Dispatch and Token Combine in both forward and backward passes. MaxText allows each collective to be quantized to FP8 independently, halving the collective value payload from BF16 to FP8 and dequantizing back to model dtype immediately after receive. When the feature dimension `H` is divisible by 1024, operands are reshaped to `[rows, H // 128, 128]` on the wire so rows map onto whole `(8, 128)` tiles, and quantized wires dequantize in 3D before reshaping back to `[rows, H]`. Receive buffers are allocated uninitialized (`jax.lax.empty`): unwritten rows are either zero-masked on the receiver (`prefix` or `segments` `unwritten_mode`, or `caller` mode) or left uninitialized (`none` `unwritten_mode`) when downstream ops only read valid rows.
 
 ### Collective Legs & Flags
 
