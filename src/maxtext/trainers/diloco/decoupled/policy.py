@@ -844,8 +844,11 @@ class SyncerPolicyBase(abc.ABC, Generic[ToSyncerT, ToLearnerT]):
     """
     with self._lock:
       for learner_id, envelope in decision.participating_envelopes.items():
-        if self._in_epoch(learner_id, decision.membership_epochs[learner_id]):
-          self._channel.to_syncer[learner_id].advance_watermark(envelope.order_key + 1)
+        mailbox = self._channel.to_syncer[learner_id]
+        # The decision's own advance must still be in place: a reset after the poll's peek but before the decision read
+        # its epochs leaves the new epoch in the decision, in which the recovered learner may be online again.
+        if self._in_epoch(learner_id, decision.membership_epochs[learner_id]) and mailbox.watermark >= envelope.order_key:
+          mailbox.advance_watermark(envelope.order_key + 1)
 
   def _in_epoch(self, learner_id: int, epoch: int) -> bool:
     """Whether learner `learner_id` is online in membership epoch `epoch`; call it holding `_lock`."""

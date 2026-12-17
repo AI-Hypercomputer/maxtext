@@ -322,6 +322,26 @@ class ParticipantResetTest(absltest.TestCase):
     self.assertEqual(self.channel.to_syncer[0].watermark, 3)
     self._assert_untouched_after_reset(1)
 
+  def test_a_reset_after_the_peek_with_the_learner_back_before_the_release(self):
+    # The reset lands before the decision reads its membership epochs, so the decision records the new epoch; the
+    # recovered learner is online again in that epoch when the pulled fragment is released.
+    mailbox, reset = self.channel.to_syncer[1], []
+    real_peek = mailbox.peek_latest
+
+    def peek_then_reset():
+      latest = real_peek()
+      if not reset:
+        reset.append(1)
+        self._quarantine(1)
+      return latest
+
+    with mock.patch.object(mailbox, "peek_latest", peek_then_reset):
+      decision = self.policy.try_form_quorum(_syncer_ts(2), 0.0)
+    self.policy.mark_learner_online(1)
+    self.policy.release_consumed(decision)
+    self.assertEqual(self.channel.to_syncer[0].watermark, 3)
+    self._assert_untouched_after_reset(1)
+
 
 class InitLearnerTest(absltest.TestCase):
   """The seed of the outer state: the minimum quorum of handshakes, then the grace bound for lower ids (K = 3)."""
