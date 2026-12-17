@@ -56,6 +56,14 @@ class TrainSFTTest(unittest.TestCase):
     with self.assertRaisesRegex(ValueError, "optimizer_memory_host_offload=True is not supported"):
       train_sft.validate_config(config)
 
+  def test_validate_config_rejects_dp_sft(self):
+    config = SimpleNamespace(
+        optimizer_memory_host_offload=False,
+        use_dp_sft=True,
+    )
+    with self.assertRaisesRegex(NotImplementedError, "use_dp_sft=True is not yet wired"):
+      train_sft.validate_config(config)
+
   def test_train_model_caching_moe(self):
     """Test that NNX graph caching is disabled for MoE models (num_experts > 1)."""
     mt_config = SimpleNamespace(
