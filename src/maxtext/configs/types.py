@@ -5045,6 +5045,10 @@ class ManifoldConstrainedHyperConnections(BaseModel):
           " Requires mhc_expansion_rate=4 and enable_mhc_lite=False."
       ),
   )
+  use_tokamax_mhc: bool = Field(
+      False,
+      description="Whether to use Tokamax Pallas TPU kernels for mHC (mHC-lite or DeepSeek-V4.1 forward).",
+  )
 
   mhc_split_axis_contraction: bool = Field(
       False,
@@ -5069,6 +5073,10 @@ class ManifoldConstrainedHyperConnections(BaseModel):
         raise ValueError(f"`te_mhc=True` requires `mhc_expansion_rate=4`, got {self.mhc_expansion_rate}.")
       if self.enable_mhc_lite or self.use_mhc_pallas_kernel:
         raise ValueError("`te_mhc=True` requires `enable_mhc_lite=False` and `use_mhc_pallas_kernel=False`.")
+    if self.use_tokamax_mhc and (self.use_mhc_pallas_kernel or self.te_mhc or self.mhc_split_axis_contraction):
+      raise ValueError(
+          "use_tokamax_mhc=True is incompatible with use_mhc_pallas_kernel, te_mhc, and mhc_split_axis_contraction."
+      )
     if self.use_mhc_pallas_kernel and self.mhc_split_axis_contraction:
       raise ValueError("use_mhc_pallas_kernel=True is not supported with mhc_split_axis_contraction=True.")
     if self.te_mhc and self.mhc_split_axis_contraction:
@@ -6733,6 +6741,18 @@ def validate_compress_ratios(cfg) -> None:
     # DeepSeek-V4.1 compresses 2-to-1 and 1-to-1 (a per-token projection selected by its indexer).
     if cfg.decoder_block != DecoderBlockType.DEEPSEEK41 and val != 0 and val < 4:
       raise ValueError(f"compress_ratio must be 0 (disabled) or >= 4, got {val}")
+
+
+def validate_tokamax_mhc(cfg) -> None:
+  """Validates `use_tokamax_mhc=True` against dtype, decoder block, and expansion rate."""
+  if not cfg.use_tokamax_mhc:
+    return
+  if jax.numpy.dtype(cfg.dtype) != jax.numpy.bfloat16:
+    raise ValueError(f"use_tokamax_mhc=True requires dtype='bfloat16', got {cfg.dtype!r}.")
+  if cfg.decoder_block == DecoderBlockType.DEEPSEEK41:
+    return
+  if not cfg.enable_mhc_lite or cfg.mhc_expansion_rate != 4:
+    raise ValueError("use_tokamax_mhc=True requires enable_mhc_lite=True and mhc_expansion_rate=4 (or deepseek41).")
 
 
 def validate_deepseek41(cfg) -> None:
@@ -11771,6 +11791,7 @@ class MaxTextConfig(
 
     validate_compress_ratios(self)
     validate_deepseek41(self)
+    validate_tokamax_mhc(self)
 
     if self.num_kv_shared_layers > 0:
       if self.fused_qkv:
@@ -12399,6 +12420,7 @@ class RLConfig(
     validate_loss_free_load_balancing(self)
     validate_compress_ratios(self)
     validate_deepseek41(self)
+    validate_tokamax_mhc(self)
 
     if self.optimizer_memory_host_offload:
       raise ValueError(

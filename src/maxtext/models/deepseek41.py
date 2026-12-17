@@ -41,9 +41,11 @@ from flax import nnx
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from maxtext.common.common_types import Config, ShardMode
+from maxtext.common.common_types import MODEL_MODE_TRAIN
 from maxtext.layers import attention_deepseek41
 from maxtext.layers import engram_deepseek41
 from maxtext.layers import initializers
+from maxtext.layers import mhc
 from maxtext.layers import moe
 from maxtext.layers import quantizations
 from maxtext.layers.engram import StaticWrapper
@@ -241,6 +243,8 @@ class DeepSeek41DecoderLayer(nnx.Module):
     self.mesh = mesh
     self.model_mode = model_mode
     self.spec = spec
+    if config.use_tokamax_mhc and model_mode == MODEL_MODE_TRAIN:
+      raise ValueError("use_tokamax_mhc=True with deepseek41 supports forward/inference modes only.")
     self.hc_mult = config.mhc_expansion_rate
     self.norm_eps = config.normalization_layer_epsilon
     kernel_init = initializers.nd_dense_init(config.dense_init_scale, "fan_in", "truncated_normal")
@@ -313,6 +317,97 @@ class DeepSeek41DecoderLayer(nnx.Module):
     mixed = jnp.einsum("bsjk,bsjd->bskd", comb, residual.astype(jnp.float32), precision=jax.lax.Precision.HIGHEST)
     return (post[..., None] * x.astype(jnp.float32)[:, :, None, :] + mixed).astype(x.dtype)
 
+  def _tokamax_reshard(self, x: jax.Array, orig: P | None) -> jax.Array:
+    if orig is None:
+      return x
+    return jax.sharding.reshard(x, NamedSharding(self.mesh, orig if x.ndim == 4 else P(orig[0], orig[1], orig[3])))
+
+  def _tokamax_mhc_pre(self, h: jax.Array, prefix: str):
+    """Computes pre-layer mixing via Tokamax's mhc_pre kernel."""
+    from tokamax import ops as tokamax_ops  # pylint: disable=import-outside-toplevel,g-import-not-at-top
+
+    fn, scale, base = (getattr(self, f"{prefix}_{n}")[...] for n in ("fn", "scale", "base"))
+    impl = mhc.tokamax_mhc_impl()
+
+    def _call(h_l, fn_l, sc_l, ba_l):
+      b, s, hc, d = h_l.shape
+      post, comb, lay = tokamax_ops.mhc_pre(
+          h_l.reshape(b * s, hc * d),
+          fn_l.T.astype(jnp.float32),
+          sc_l.astype(jnp.float32),
+          ba_l.astype(jnp.float32),
+          self.norm_eps,
+          self.config.ds41_hc_eps,
+          self.config.ds41_hc_eps,
+          2.0,
+          self.config.ds41_hc_sinkhorn_iters,
+          implementation=impl,
+      )
+      return post.reshape(b, s, hc), comb.reshape(b, s, hc, hc), lay.reshape(b, s, d)
+
+    (post, comb, lay), orig = mhc.run_tokamax_sharded(
+        _call, (h, fn, scale, base), (4, 0, 0, 0), (3, 4, 3), self.mesh, self.config.shard_mode, h
+    )
+    return post, comb, self._tokamax_reshard(lay, orig)
+
+  def _tokamax_mhc_fused_post_pre(self, x: jax.Array, residual: jax.Array, post: jax.Array, comb: jax.Array, prefix: str):
+    """Computes fused post+pre mixing via Tokamax's mhc_fused_post_pre kernel."""
+    from tokamax import ops as tokamax_ops  # pylint: disable=import-outside-toplevel,g-import-not-at-top
+
+    fn, scale, base = (getattr(self, f"{prefix}_{n}")[...] for n in ("fn", "scale", "base"))
+    impl = mhc.tokamax_mhc_impl()
+
+    def _call(x_l, res_l, post_l, comb_l, fn_l, sc_l, ba_l):
+      b, s, hc, d = res_l.shape
+      res, n_post, n_comb, lay = tokamax_ops.mhc_fused_post_pre(
+          x_l.reshape(b * s, d).astype(res_l.dtype),
+          res_l.reshape(b * s, hc * d),
+          post_l.reshape(b * s, hc).astype(jnp.float32),
+          comb_l.reshape(b * s, hc, hc).astype(jnp.float32),
+          fn_l.T.astype(jnp.float32),
+          sc_l.astype(jnp.float32),
+          ba_l.astype(jnp.float32),
+          self.norm_eps,
+          self.config.ds41_hc_eps,
+          self.config.ds41_hc_eps,
+          2.0,
+          self.config.ds41_hc_sinkhorn_iters,
+          implementation=impl,
+      )
+      return res.reshape(b, s, hc, d), n_post.reshape(b, s, hc), n_comb.reshape(b, s, hc, hc), lay.reshape(b, s, d)
+
+    (res, n_post, n_comb, lay), orig = mhc.run_tokamax_sharded(
+        _call,
+        (x, residual, post, comb, fn, scale, base),
+        (3, 4, 3, 4, 0, 0, 0),
+        (4, 3, 4, 3),
+        self.mesh,
+        self.config.shard_mode,
+        residual,
+    )
+    return self._tokamax_reshard(res, orig), n_post, n_comb, self._tokamax_reshard(lay, orig)
+
+  def _tokamax_mhc_post(self, x: jax.Array, residual: jax.Array, post: jax.Array, comb: jax.Array) -> jax.Array:
+    """Computes post-layer mixing via Tokamax's mhc_post kernel."""
+    from tokamax import ops as tokamax_ops  # pylint: disable=import-outside-toplevel,g-import-not-at-top
+
+    impl = mhc.tokamax_mhc_impl()
+
+    def _call(x_l, res_l, post_l, comb_l):
+      b, s, hc, d = res_l.shape
+      return tokamax_ops.mhc_post(
+          x_l.reshape(b * s, d).astype(res_l.dtype),
+          res_l.reshape(b * s, hc * d),
+          post_l.reshape(b * s, hc).astype(jnp.float32),
+          comb_l.reshape(b * s, hc, hc).astype(jnp.float32),
+          implementation=impl,
+      ).reshape(b, s, hc, d)
+
+    out, orig = mhc.run_tokamax_sharded(
+        _call, (x, residual, post, comb), (3, 4, 3, 4), 4, self.mesh, self.config.shard_mode, residual
+    )
+    return self._tokamax_reshard(out, orig)
+
   def __call__(
       self,
       carry: dict,
@@ -346,14 +441,24 @@ class DeepSeek41DecoderLayer(nnx.Module):
       }
 
     residual = h
-    attn_pre, attn_post, attn_comb = self.hc_mixes(h, "hc_attn")
-    x = self.pre_self_attention_layer_norm(self.hc_pre(h, pre_mix))
+    if self.config.use_tokamax_mhc:
+      attn_post, attn_comb, attn_in = self._tokamax_mhc_pre(h, "hc_attn")
+    else:
+      attn_pre, attn_post, attn_comb = self.hc_mixes(h, "hc_attn")
+      attn_in = self.hc_pre(h, pre_mix)
+    x = self.pre_self_attention_layer_norm(attn_in)
     x, updates = self.self_attention(x, decoder_positions, shared, decoder_segment_ids=decoder_segment_ids)
-    h = self.hc_post(x, residual, attn_post, attn_comb)
 
-    residual = h
-    ffn_pre, ffn_post, ffn_comb = self.hc_mixes(h, "hc_ffn")
-    x = self.post_self_attention_layer_norm(self.hc_pre(h, attn_pre))
+    if self.config.use_tokamax_mhc:
+      h, ffn_post, ffn_comb, ffn_in = self._tokamax_mhc_fused_post_pre(x, residual, attn_post, attn_comb, "hc_ffn")
+      ffn_pre = pre_mix
+      residual = h
+    else:
+      h = self.hc_post(x, residual, attn_post, attn_comb)
+      residual = h
+      ffn_pre, ffn_post, ffn_comb = self.hc_mixes(h, "hc_ffn")
+      ffn_in = self.hc_pre(h, attn_pre)
+    x = self.post_self_attention_layer_norm(ffn_in)
     token_mask = moe.routing_token_mask(self.config, decoder_segment_ids, self.model_mode)
     x, load_balance_loss, moe_bias_updates = self.mlp(
         x,
@@ -365,7 +470,10 @@ class DeepSeek41DecoderLayer(nnx.Module):
       self.sow(nnx.Intermediate, "moe_lb_loss", load_balance_loss)
     if self.config.routed_bias and self.config.routed_bias_update_rate > 0.0 and moe_bias_updates is not None:
       self.sow(nnx.Intermediate, "moe_bias_updates", moe_bias_updates)
-    h = self.hc_post(x, residual, ffn_post, ffn_comb)
+    if self.config.use_tokamax_mhc:
+      h = self._tokamax_mhc_post(x, residual, ffn_post, ffn_comb)
+    else:
+      h = self.hc_post(x, residual, ffn_post, ffn_comb)
     return {**carry, **updates, "h": h, "pre_mix": ffn_pre}
 
 
