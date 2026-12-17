@@ -3156,12 +3156,22 @@ class Qwen3_8FlashNext(BaseModel):
           " broadcast/reshape expansion plus a gather-free one-hot contraction when segment ids are present."
       ),
   )
-  qsa_attention_kernel: Literal["dense", "flash"] = Field(
+  qsa_attention_kernel: Literal["dense", "flash", "pallas"] = Field(
       "dense",
       description=(
           "Qwen3.8 QSA attention kernel: 'dense' materializes the full score matrix; 'flash' dispatches through"
-          " Tokamax Splash Attention when s <= index_select_budget and tiled block-sparse FlashAttention with a"
-          " 32-bit packed block bitmap when s > index_select_budget."
+          " Tokamax Splash Attention when s <= index_select_budget and tiled JAX block-sparse FlashAttention with"
+          " a 32-bit packed block bitmap when s > index_select_budget; 'pallas' uses Mosaic TPU Pallas"
+          " block-sparse FlashAttention with fused output-gate epilogue and SMEM empty-tile skipping when"
+          " s > index_select_budget."
+      ),
+  )
+  qsa_pallas_block_q: int = Field(
+      0,
+      ge=0,
+      description=(
+          "Optional Q-tile size override for QSA Pallas block-sparse attention (0 = auto, which selects"
+          " b_q=64 / g_chunk=12 on TPU v7x)."
       ),
   )
   use_ple_layer: bool = Field(False, description="Whether to use Per-Layer Embedding (PLE).")
