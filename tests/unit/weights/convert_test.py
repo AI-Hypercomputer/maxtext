@@ -12,23 +12,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for eager host weight conversion (`maxtext.weights.convert`)."""
+"""Unit tests for eager, lazy, and manifest weight conversion (`maxtext.weights.convert`)."""
 
 from __future__ import annotations
 
+import importlib
+import json
+import types
 import unittest
 from unittest import mock
 import weakref
 
 import jax
 import jax.numpy as jnp
+import ml_dtypes
 import numpy as np
 
-from maxtext.weights import convert as w_convert
+from maxtext import weights
+from maxtext.weights import ops
 from maxtext.weights import plan as w_plan
 from maxtext.weights.errors import PlanError
 from maxtext.weights.layout import Layout, LayoutRule, LeafSpec, Names, ScanInfo
-from maxtext.weights.rules import Concat, Synthesize, Tie, Transpose, WeightConverter, WeightRenaming
+from maxtext.weights.rules import Concat, ModelSpec, Split, Synthesize, Tie, Transpose, WeightConverter, WeightRenaming
+
+# `maxtext.weights` re-exports the `convert` function, shadowing the `convert` submodule attribute.
+w_convert = importlib.import_module("maxtext.weights.convert")
 
 
 class _TrackableArray(np.ndarray):
@@ -767,6 +775,247 @@ class DeviceJaxShardingAndReleaseTest(unittest.TestCase):
     for k in ("a", "b"):
       np.testing.assert_array_equal(np.asarray(out[f"hf.{k}"]), np.arange(32, dtype=np.float32).reshape(4, 8).T)
     self.assertTrue(shared.is_deleted())
+
+
+class ManifestExecutorsAndExportsTest(unittest.TestCase):
+  """Tests execute_manifest, to_hf[_impl], from_hf[_impl], Qwen3.5 round-trips, and Agreement."""
+
+  def test_strict_str_wrappers_outer_jit_default_float_dtype_and_tmp_rejection(self):
+    manifest = {
+        "schema_version": ops.SCHEMA_VERSION,
+        "default_float_dtype": "bf16",
+        "tied_keys": [["hf.a", "hf.a_tied"]],
+        "dropped_keys": ["mt.drop"],
+        "rules": [
+            {"source_keys": ["mt.a"], "target_keys": ["hf.a"], "ops": [{"transpose": {"axes": [1, 0]}}]},
+            {
+                "source_keys": ["mt.b"],
+                "target_keys": ["hf.b"],
+                "ops": [{"cast": {"src_dtype": "fp32", "dst_dtype": "fp16"}}],
+            },
+        ],
+    }
+    w = {
+        "mt.a": jnp.arange(6, dtype=jnp.float32).reshape(2, 3),
+        "mt.b": jnp.ones((2,), dtype=jnp.float32),
+        "mt.pass_f": jnp.ones((2,), dtype=jnp.float32),
+        "mt.pass_i": jnp.array([1, 2], dtype=jnp.int32),
+        "mt.pass_bool": jnp.array([True, False], dtype=jnp.bool_),
+        "mt.drop": jnp.zeros((2,), dtype=jnp.float32),
+        "hf.a_tied": jnp.zeros((3, 2), dtype=jnp.float32),
+    }
+    with self.assertRaises(TypeError):
+      weights.to_hf(manifest, w)  # type: ignore[arg-type]
+    with self.assertRaises(TypeError):
+      weights.from_hf(manifest, w)  # type: ignore[arg-type]
+
+    # Reject __tmp__:* keys in src_weights.
+    with self.assertRaises(PlanError) as ctx:
+      weights.execute_manifest(manifest, {**w, f"{ops.TMP_KEY_PREFIX}bad": jnp.ones((1,))})
+    self.assertEqual(ctx.exception.kind, "invalid_rule")
+
+    # Outer-jitted from_hf_impl & to_hf_impl + strict-str wrappers.
+    out_from = jax.jit(lambda x: weights.from_hf_impl(manifest, x))(w)
+    self.assertEqual(set(out_from), {"hf.a", "hf.a_tied", "hf.b", "mt.pass_f", "mt.pass_i", "mt.pass_bool"})
+    self.assertEqual(out_from["hf.a"].dtype, jnp.bfloat16)
+    self.assertEqual(out_from["hf.b"].dtype, jnp.float16)
+    self.assertEqual(out_from["mt.pass_f"].dtype, jnp.bfloat16)
+    self.assertEqual(out_from["mt.pass_i"].dtype, jnp.int32)
+    self.assertEqual(out_from["mt.pass_bool"].dtype, jnp.bool_)
+    np.testing.assert_array_equal(np.asarray(out_from["hf.a_tied"]), np.asarray(out_from["hf.a"]))
+
+    out_to = jax.jit(lambda x: weights.to_hf_impl(manifest, x))(w)
+    self.assertNotIn("hf.a_tied", out_to)
+    out_str = weights.to_hf(json.dumps(manifest), w)
+    self.assertEqual(set(out_str), set(out_to))
+    out_from_str = weights.from_hf(json.dumps(manifest), w)
+    self.assertEqual(set(out_from_str), set(out_from))
+
+    # Host NumPy path supports int64/float64 natively.
+    np_out = weights.execute_manifest(
+        {"schema_version": ops.SCHEMA_VERSION, "rules": []},
+        {"i64": np.array([1], dtype=np.int64), "f64": np.array([1.5], dtype=np.float64)},
+    )
+    self.assertEqual(np_out["i64"].dtype, np.int64)
+    self.assertEqual(np_out["f64"].dtype, np.float64)
+
+  def test_manifest_mesh_sharding_on_auto_and_explicit_meshes(self):
+    if len(jax.devices()) < 4:
+      self.skipTest("needs 4 devices")
+    grid = np.array(jax.devices()[:4]).reshape(2, 2)
+    pspec, named = jax.sharding.PartitionSpec, jax.sharding.NamedSharding
+    raw_a = np.arange(32, dtype=np.float32).reshape(4, 8)
+    raw_b = -np.arange(32, dtype=np.float32).reshape(4, 8)
+    manifest = {
+        "schema_version": ops.SCHEMA_VERSION,
+        "rules": [
+            {
+                "source_keys": ["hf.a", "hf.b"],
+                "target_keys": ["v.ab"],
+                "ops": [{"concat": {"axis": 0, "sizes": [4, 4]}}, {"transpose": {"axes": [1, 0]}}],
+                "sharding": ["tp", "fsdp"],
+            }
+        ],
+    }
+    for axis_types in (
+        (jax.sharding.AxisType.Auto, jax.sharding.AxisType.Auto),
+        (jax.sharding.AxisType.Explicit, jax.sharding.AxisType.Explicit),
+        (jax.sharding.AxisType.Explicit, jax.sharding.AxisType.Auto),
+    ):
+      with self.subTest(axis_types=axis_types):
+        mesh = jax.sharding.Mesh(grid, ("fsdp", "tp"), axis_types=axis_types)
+        a = jax.device_put(jnp.asarray(raw_a), named(mesh, pspec(None, "tp")))
+        b = jax.device_put(jnp.asarray(raw_b), named(mesh, pspec(None, None)))
+        out = jax.jit(lambda x, m=mesh: weights.from_hf_impl(manifest, x, mesh=m))({"hf.a": a, "hf.b": b})
+        self.assertEqual(out["v.ab"].sharding.spec, pspec("tp", "fsdp"))
+        np.testing.assert_array_equal(np.asarray(out["v.ab"]), np.concatenate([raw_a, raw_b], axis=0).T)
+
+  def test_default_float_dtype_guard_and_tied_source_must_be_produced(self):
+    base = {"schema_version": ops.SCHEMA_VERSION, "default_float_dtype": "bfloat16"}
+    fp8 = np.ones((2, 2), dtype=ml_dtypes.float8_e4m3fn)
+    transpose = {"source_keys": ["w"], "target_keys": ["v"], "ops": [{"transpose": {"axes": [1, 0]}}]}
+    cases = (
+        ("fp8_pass_through", [], fp8),
+        ("fp8_rule_output", [transpose], fp8),
+        ("f64_pass_through", [], np.ones((2,), dtype=np.float64)),
+    )
+    for name, rules, arr in cases:
+      with self.subTest(case=name):
+        with self.assertRaises(PlanError) as ctx:
+          weights.execute_manifest({**base, "rules": rules}, {"w": arr})
+        self.assertEqual(ctx.exception.kind, "dtype_mismatch")
+    ok = weights.execute_manifest(
+        {**base, "rules": []}, {"i": np.array([1], dtype=np.int8), "f": np.ones((2,), dtype=np.float32)}
+    )
+    self.assertEqual((ok["i"].dtype, ok["f"].dtype), (np.dtype(np.int8), np.dtype(ml_dtypes.bfloat16)))
+
+    # A tied target whose source is dropped is an error unless the target is dropped too.
+    tied = {"schema_version": ops.SCHEMA_VERSION, "tied_keys": [["hf.a", "v.t"]], "rules": []}
+    w = {"hf.a": np.ones((2,), dtype=np.float32), "keep": np.zeros((2,), dtype=np.float32)}
+    with self.assertRaises(PlanError) as ctx:
+      weights.execute_manifest({**tied, "dropped_keys": ["hf.a"]}, w)
+    self.assertEqual(ctx.exception.kind, "unfired_rule")
+    self.assertEqual(set(weights.execute_manifest({**tied, "dropped_keys": ["hf.a", "v.t"]}, w)), {"keep"})
+    self.assertEqual(set(weights.execute_manifest(tied, w)), {"hf.a", "v.t", "keep"})
+
+  def test_transitive_and_partial_rule_dropped_keys_agreement_with_convert(self):
+    # Transitive drop across __tmp__:* chain + partial-rule drop agreement with build_plan/convert.
+    manifest = {
+        "schema_version": ops.SCHEMA_VERSION,
+        "dropped_keys": ["hf.drop_all", "hf.s1"],
+        "rules": [
+            {"source_keys": ["mt.dead"], "target_keys": [f"{ops.TMP_KEY_PREFIX}d"], "ops": []},
+            {"source_keys": [f"{ops.TMP_KEY_PREFIX}d"], "target_keys": ["hf.drop_all"], "ops": []},
+            {
+                "source_keys": ["mt.split"],
+                "target_keys": ["hf.s0", "hf.s1"],
+                "ops": [{"split": {"axis": 0, "sizes": [2, 2]}}],
+            },
+        ],
+    }
+    raw = {"mt.dead": np.ones((2,), dtype=np.float32), "mt.split": np.arange(8, dtype=np.float32).reshape(4, 2)}
+    exec_out = weights.execute_manifest(manifest, raw)
+    self.assertEqual(set(exec_out), {"hf.s0"})
+
+    src = Layout(names=Names.MAXTEXT, leaves={k: LeafSpec(v.shape, v.dtype) for k, v in raw.items()})
+    dst = Layout(names=Names.HF, dropped_keys=("hf.drop_all", "hf.s1"))
+    fam_rules = [
+        WeightRenaming("mt.dead", "hf.drop_all"),
+        WeightConverter("mt.split", ("hf.s0", "hf.s1"), [Split(0, (2, 2))]),
+    ]
+    plan = w_plan.build_plan(fam_rules, src, dst)
+    conv_out = weights.convert(plan, raw, weights.DictSink())
+    self.assertEqual(set(conv_out), set(exec_out))
+    np.testing.assert_array_equal(conv_out["hf.s0"], exec_out["hf.s0"])
+
+  def test_qwen35_9b_and_35b_src_rule_invert_manifest_roundtrip_and_agreement(self):
+    rng = np.random.default_rng(7)
+    for model_name, num_experts in (("qwen3.5-9b", 1), ("qwen3.5-35b-a3b", 4)):
+      cfg = types.SimpleNamespace(
+          model_name=model_name,
+          decoder_block="qwen3_5",
+          num_decoder_layers=4,
+          emb_dim=32,
+          num_query_heads=2,
+          num_kv_heads=2,
+          head_dim=256,
+          mlp_dim=64,
+          moe_mlp_dim=32,
+          vocab_size=64,
+          num_experts=num_experts,
+          shared_experts=1 if num_experts > 1 else 0,
+          logits_via_embedding=False,
+          inhomogeneous_layer_cycle_interval=4,
+          param_scan_axis=1,
+          scan_layers=False,
+          weight_dtype="bfloat16",
+          weight_block_size=None,
+          gdn_num_key_heads=2,
+          gdn_num_value_heads=4,
+          gdn_key_head_dim=8,
+          gdn_value_head_dim=8,
+          gdn_conv_kernel_dim=4,
+          use_multimodal=False,
+      )
+      spec = ModelSpec.from_configs(cfg, {"vocab_size": 64})
+      fam_rules = weights.rules_for(model_name, spec)
+      bf16 = np.dtype(ml_dtypes.bfloat16)
+      # Build minimal unscanned weights matching Qwen3.5 family rules.
+      src_w: dict[str, np.ndarray] = {
+          "params-token_embedder-embedding": rng.normal(size=(64, 32)).astype(bf16),
+          "params-decoder-decoder_norm-scale": rng.normal(size=(32,)).astype(bf16),
+          "params-decoder-logits_dense-kernel": rng.normal(size=(32, 64)).astype(bf16),
+      }
+      for i in range(4):
+        p = f"params-decoder-layers_{i}"
+        src_w[f"{p}-input_layernorm-scale"] = rng.normal(size=(32,)).astype(bf16)
+        src_w[f"{p}-post_attention_layernorm-scale"] = rng.normal(size=(32,)).astype(bf16)
+        if i == 3:
+          src_w[f"{p}-attention-attention-query-kernel"] = rng.normal(size=(32, 2, 512)).astype(bf16)
+          src_w[f"{p}-attention-attention-key-kernel"] = rng.normal(size=(32, 2, 256)).astype(bf16)
+          src_w[f"{p}-attention-attention-value-kernel"] = rng.normal(size=(32, 2, 256)).astype(bf16)
+          src_w[f"{p}-attention-attention-out-kernel"] = rng.normal(size=(512, 32)).astype(bf16)
+          src_w[f"{p}-attention-attention-query_norm-scale"] = rng.normal(size=(256,)).astype(bf16)
+          src_w[f"{p}-attention-attention-key_norm-scale"] = rng.normal(size=(256,)).astype(bf16)
+        else:
+          src_w[f"{p}-attention-in_proj_qkvz-kernel"] = rng.normal(size=(32, 96)).astype(bf16)
+          src_w[f"{p}-attention-in_proj_ba-kernel"] = rng.normal(size=(32, 8)).astype(bf16)
+          src_w[f"{p}-attention-conv1d-kernel"] = rng.normal(size=(4, 1, 64)).astype(bf16)
+          src_w[f"{p}-attention-A_log"] = rng.normal(size=(4,)).astype(np.float32)
+          src_w[f"{p}-attention-dt_bias"] = rng.normal(size=(4,)).astype(bf16)
+          src_w[f"{p}-attention-norm-rms_norm-scale"] = rng.normal(size=(8,)).astype(bf16)
+          src_w[f"{p}-attention-out_proj-kernel"] = rng.normal(size=(32, 32)).astype(bf16)
+        if num_experts > 1:
+          src_w[f"{p}-mlp-routed_experts-gate-kernel"] = rng.normal(size=(32, 4)).astype(bf16)
+          src_w[f"{p}-mlp-shared_expert-wi_0-kernel"] = rng.normal(size=(32, 32)).astype(bf16)
+          src_w[f"{p}-mlp-shared_expert-wi_1-kernel"] = rng.normal(size=(32, 32)).astype(bf16)
+          src_w[f"{p}-mlp-shared_expert-wo-kernel"] = rng.normal(size=(32, 32)).astype(bf16)
+          src_w[f"{p}-mlp-shared_expert_gate-kernel"] = rng.normal(size=(32, 1)).astype(bf16)
+          src_w[f"{p}-mlp-routed_experts-wi_0"] = rng.normal(size=(4, 32, 32)).astype(bf16)
+          src_w[f"{p}-mlp-routed_experts-wi_1"] = rng.normal(size=(4, 32, 32)).astype(bf16)
+          src_w[f"{p}-mlp-routed_experts-wo"] = rng.normal(size=(4, 32, 32)).astype(bf16)
+        else:
+          src_w[f"{p}-mlp-wi_0-kernel"] = rng.normal(size=(32, 64)).astype(bf16)
+          src_w[f"{p}-mlp-wi_1-kernel"] = rng.normal(size=(32, 64)).astype(bf16)
+          src_w[f"{p}-mlp-wo-kernel"] = rng.normal(size=(64, 32)).astype(bf16)
+
+      src_layout = Layout(
+          names=Names.MAXTEXT,
+          leaves={k: LeafSpec(v.shape, v.dtype) for k, v in src_w.items()},
+          expert_axis_grouped=True if num_experts > 1 else None,
+      )
+      manifest = weights.src_rule(fam_rules, src_layout, allow_extensions=False)
+      hf_exec = weights.to_hf_impl(manifest, src_w)
+      hf_conv = weights.convert(
+          weights.build_plan(fam_rules, src_layout, Layout(names=Names.HF)), src_w, weights.DictSink()
+      )
+      self.assertEqual(set(hf_exec), set(hf_conv))
+      for k, v in hf_exec.items():
+        np.testing.assert_array_equal(v, hf_conv[k])
+      roundtrip = weights.from_hf_impl(ops.invert_manifest(manifest), hf_exec)
+      self.assertEqual(set(roundtrip), set(src_w))
+      for k, v in src_w.items():
+        np.testing.assert_array_equal(roundtrip[k], v)
 
 
 if __name__ == "__main__":
