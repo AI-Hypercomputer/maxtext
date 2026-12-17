@@ -1350,6 +1350,114 @@ ENTRY %main.2 (x: f32[]) -> f32[] {
       self.assertNotIn("dense<[[0, 1, 2, 3]]>", line)
       self.assertNotIn('name = "diloco"', line)
 
+  def test_moe_tokamax_gmm_v2_dispatch_and_fallback(self):
+    """Verifies MuseSparkMoE routes gmm_v2/tgmm_v2 through upstream Tokamax and falls back on tokamax==0.0.12."""
+    from unittest import mock  # pylint: disable=import-outside-toplevel
+
+    if jax.device_count() < 2:
+      self.skipTest("Needs >= 2 devices for EP=2 dispatch test.")
+
+    def _fake_gmm(lhs, rhs, *, preferred_element_type=None, transpose_rhs=False, out_is_3d=False, **kwargs):
+      del kwargs
+      n_dim = rhs.shape[1] if transpose_rhs else rhs.shape[2]
+      out_shape = (lhs.shape[0], n_dim // 128, 128) if out_is_3d else (lhs.shape[0], n_dim)
+      return jnp.zeros(out_shape, dtype=preferred_element_type or lhs.dtype)
+
+    def _fake_tgmm(lhs, rhs, *, num_actual_groups, preferred_element_type=None, **kwargs):
+      del kwargs
+      k_dim = lhs.shape[1] * lhs.shape[2] if lhs.ndim == 3 else lhs.shape[1]
+      n_dim = rhs.shape[1] * rhs.shape[2] if rhs.ndim == 3 else rhs.shape[1]
+      return jnp.zeros((num_actual_groups, k_dim, n_dim), dtype=preferred_element_type or rhs.dtype)
+
+    class _FakeUpstreamTileSizes:
+
+      def __init__(self, tile_m, tile_k, tile_n, bucket_base):
+        self.tile_m = tile_m
+        self.tile_k = tile_k
+        self.tile_n = tile_n
+        self.bucket_base = bucket_base
+
+    for ep, dim, heuristic in ((1, 128, False), (2, 256, False), (2, 256, True)):
+      cfg = make_config(
+          hardware="tpu",
+          use_tokamax_gmm=True,
+          use_gmm_v2=True,
+          use_gmm_v2_heuristic_tiling=heuristic,
+          dtype="bfloat16",
+          weight_dtype="bfloat16",
+          base_emb_dim=dim,
+          moe_expert_input_dim=dim,
+          base_moe_mlp_dim=dim,
+          num_experts=4,
+          num_experts_per_tok=2,
+          ici_fsdp_parallelism=1,
+          ici_expert_parallelism=ep,
+          ragged_buffer_factor=-1.0,
+          muse_spark_moe_num_token_chunks=1,
+          max_target_length=64,
+      )
+      mesh = Mesh(maxtext_utils.create_device_mesh(cfg, jax.devices()[:ep]), cfg.mesh_axes)
+      x_in = jnp.zeros((ep, 64, dim), dtype=jnp.bfloat16)
+
+      def _trace_fwd_bwd(m_obj, x_arr):
+        def _loss_and_grad(mod_in, xa):
+          def loss_fn(m, x_in_arg):
+            out, _ = m(x_in_arg)
+            return jnp.sum(out.astype(jnp.float32))
+
+          return nnx.value_and_grad(loss_fn, argnums=(0, 1))(mod_in, xa)
+
+        nnx.eval_shape(_loss_and_grad, m_obj, x_arr)
+
+      fuser = mock.Mock(
+          gmm_v2_fusible=mock.Mock(side_effect=_fake_gmm),
+          tgmm_v2_fusible=mock.Mock(side_effect=_fake_tgmm),
+      )
+      up_gmm = mock.Mock(gmm_v2=mock.Mock(side_effect=_fake_gmm), TileSizes=_FakeUpstreamTileSizes)
+      up_tgmm = mock.Mock(tgmm_v2=mock.Mock(side_effect=_fake_tgmm))
+      fusion = mock.Mock(fuse=lambda f: f)
+
+      with (
+          jax.set_mesh(mesh),
+          nn_partitioning.axis_rules(cfg.logical_axis_rules),
+          mock.patch.object(muse_spark, "_mesh_is_tpu", return_value=True),
+          mock.patch.object(
+              muse_spark.megablox_ops.pltpu,
+              "get_tpu_info",
+              autospec=True,
+              return_value=mock.Mock(vmem_capacity_bytes=64 * 1024 * 1024),
+          ),
+      ):
+        mod = muse_spark.MuseSparkMoE(cfg, mesh, rngs=nnx.Rngs(params=401 + ep + int(heuristic)))
+        with (
+            mock.patch.object(muse_spark.megablox_ops, "gmm_fuser", fuser),
+            mock.patch.object(muse_spark.megablox_ops, "tokamax_gmm_v2", up_gmm),
+            mock.patch.object(muse_spark.megablox_ops, "tokamax_tgmm_v2", up_tgmm),
+            mock.patch.object(muse_spark.megablox_ops, "op_fusion", fusion),
+            mock.patch.object(muse_spark.megablox_ops.gmm_v2, "gmm_v2", side_effect=_fake_gmm) as fork_gmm,
+            mock.patch.object(muse_spark.megablox_ops.tgmm_v2, "tgmm_v2", side_effect=_fake_tgmm) as fork_tgmm,
+        ):
+          _trace_fwd_bwd(mod, x_in)
+          fork_gmm.assert_not_called()
+          fork_tgmm.assert_not_called()
+          self.assertGreater(up_gmm.gmm_v2.call_count + fuser.gmm_v2_fusible.call_count, 0)
+          self.assertGreater(up_tgmm.tgmm_v2.call_count + fuser.tgmm_v2_fusible.call_count, 0)
+          if ep == 2 and not heuristic:
+            self.assertGreater(fuser.gmm_v2_fusible.call_count, 0)
+            self.assertGreater(fuser.tgmm_v2_fusible.call_count, 0)
+
+        with (
+            mock.patch.object(muse_spark.megablox_ops, "gmm_fuser", None),
+            mock.patch.object(muse_spark.megablox_ops, "tokamax_gmm_v2", None),
+            mock.patch.object(muse_spark.megablox_ops, "tokamax_tgmm_v2", None),
+            mock.patch.object(muse_spark.megablox_ops, "op_fusion", None),
+            mock.patch.object(muse_spark.megablox_ops.gmm_v2, "gmm_v2", side_effect=_fake_gmm) as fork_gmm,
+            mock.patch.object(muse_spark.megablox_ops.tgmm_v2, "tgmm_v2", side_effect=_fake_tgmm) as fork_tgmm,
+        ):
+          _trace_fwd_bwd(mod, x_in)
+          self.assertGreater(fork_gmm.call_count, 0)
+          self.assertGreater(fork_tgmm.call_count, 0)
+
 
 @pytest.mark.tpu_only
 class MuseSparkMoETpuGmmTest(unittest.TestCase):
@@ -1448,6 +1556,98 @@ class MuseSparkMoETpuGmmTest(unittest.TestCase):
   @pytest.mark.scheduled_only
   def test_tpu_gmm_v2_overflow_dim256_fsdp2_ep2_heuristic(self):
     self._assert_tpu_gmm_v2_overflow_case(self._get_tpu_devices_or_skip(), dim=256, fsdp=2, ep=2, heuristic=True)
+
+  def test_tpu_gmm_v2_upstream_tokamax_matches_forked(self):
+    """Verifies MuseSparkMoE upstream Tokamax GMM/TGMM v2 matches forked kernels on TPU with distinct HLO."""
+    from unittest import mock  # pylint: disable=import-outside-toplevel
+
+    try:
+      tpu_devices = jax.devices("tpu")
+    except RuntimeError:
+      self.skipTest("Requires TPU devices for `use_gmm_v2=True` parity test.")
+    if (
+        muse_spark.megablox_ops.gmm_fuser is None
+        or muse_spark.megablox_ops.tokamax_gmm_v2 is None
+        or muse_spark.megablox_ops.tokamax_tgmm_v2 is None
+        or muse_spark.megablox_ops.op_fusion is None
+    ):
+      self.skipTest("Requires tokamax >= 0.0.18 for upstream vs forked parity test.")
+
+    seq = 1024
+    for dim, fsdp, ep, heuristic, chunks, rbf in (
+        (256, 2, 2, False, 2, 0.75),
+        (128, 2, 2, False, 2, 0.75),
+        (1024, 2, 2, True, 2, 0.75),
+        (1024, 1, 1, False, 1, -1.0),
+    ):
+      if len(tpu_devices) < fsdp * ep:
+        continue
+      cfg = make_config(
+          hardware="tpu",
+          use_tokamax_gmm=True,
+          use_gmm_v2=True,
+          use_gmm_v2_heuristic_tiling=heuristic,
+          dtype="bfloat16",
+          weight_dtype="bfloat16",
+          base_emb_dim=dim,
+          moe_expert_input_dim=dim,
+          base_moe_mlp_dim=dim,
+          num_experts=8,
+          num_experts_per_tok=2,
+          ici_fsdp_parallelism=fsdp,
+          ici_expert_parallelism=ep,
+          ragged_buffer_factor=rbf,
+          muse_spark_moe_num_token_chunks=chunks,
+          max_target_length=seq,
+      )
+      mesh = Mesh(maxtext_utils.create_device_mesh(cfg, devices=tpu_devices[: fsdp * ep]), cfg.mesh_axes)
+      x = jnp.asarray(np.random.RandomState(501 + dim + fsdp + int(heuristic)).randn(4, seq, dim), dtype=jnp.bfloat16)
+      probe = jnp.asarray(np.random.RandomState(502 + dim + fsdp).randn(4, seq, dim), dtype=jnp.bfloat16)
+      forced = jnp.broadcast_to(jnp.array([[[0, 1]]], dtype=jnp.int32), (4, seq, 2))
+
+      def _make_runner(use_upstream: bool, pr=probe, fr=forced):
+        @nnx.jit
+        def run_and_grad(m, xin):
+          def loss_fn(mod, xa):
+            out, _ = mod(xa, forced_routed_experts=fr)
+            return jnp.mean(out.astype(jnp.float32) * pr.astype(jnp.float32)), out
+
+          if use_upstream:
+            return nnx.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True)(m, xin)
+          with (
+              mock.patch.object(muse_spark.megablox_ops, "gmm_fuser", None),
+              mock.patch.object(muse_spark.megablox_ops, "tokamax_gmm_v2", None),
+              mock.patch.object(muse_spark.megablox_ops, "tokamax_tgmm_v2", None),
+              mock.patch.object(muse_spark.megablox_ops, "op_fusion", None),
+          ):
+            return nnx.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True)(m, xin)
+
+        return run_and_grad
+
+      with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+        mod = muse_spark.MuseSparkMoE(cfg, mesh, rngs=nnx.Rngs(params=503 + dim + int(heuristic)))
+        mod_fork = muse_spark.MuseSparkMoE(cfg, mesh, rngs=nnx.Rngs(params=504 + dim + int(heuristic)))
+        nnx.update(mod_fork, nnx.state(mod))
+        comp_up = _make_runner(True).lower(mod, x).compile()
+        comp_fork = _make_runner(False).lower(mod_fork, x).compile()
+        self.assertNotEqual(comp_up.as_text(), comp_fork.as_text())
+        (_, y_up), (g_up, dx_up) = comp_up(mod, x)
+        (_, y_fork), (g_fork, dx_fork) = comp_fork(mod_fork, x)
+
+      np.testing.assert_allclose(np.asarray(y_up, np.float32), np.asarray(y_fork, np.float32), atol=1e-2, rtol=1e-2)
+      for actual_arr, expect_arr in (
+          (dx_up, dx_fork),
+          (g_up.wi_0.get_value(), g_fork.wi_0.get_value()),
+          (g_up.wi_1.get_value(), g_fork.wi_1.get_value()),
+          (g_up.wo.get_value(), g_fork.wo.get_value()),
+          (g_up.post_expert_norm.scale.get_value(), g_fork.post_expert_norm.scale.get_value()),
+      ):
+        actual_g = np.asarray(actual_arr, np.float32)
+        expect_g = np.asarray(expect_arr, np.float32)
+        scale_g = max(float(np.max(np.abs(expect_g))), 1e-6)
+        self.assertGreater(float(np.linalg.norm(expect_g)), 0.0)
+        self.assertLessEqual(float(np.linalg.norm(actual_g - expect_g) / np.linalg.norm(expect_g)), 5e-3)
+        np.testing.assert_allclose(actual_g, expect_g, atol=2e-2 * scale_g, rtol=2e-2)
 
 
 if __name__ == "__main__":
