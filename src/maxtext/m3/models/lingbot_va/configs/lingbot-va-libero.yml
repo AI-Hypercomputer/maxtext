@@ -1,0 +1,60 @@
+# Copyright 2023–2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# LingBot-VA LIBERO-Long post-training config (`robbyant/libero-long-lerobot`).
+# Inherits architecture and defaults from `lingbot-va-base.yml`.
+
+defaults:
+  - lingbot-va-base
+  - _self_
+
+pipeline:
+  height: 128
+  width: 128
+  num_frames: 16
+  frame_chunk_size: 4
+  attn_window: 30
+  action_per_frame: 4
+  obs_cam_keys: ["observation.images.agentview_rgb", "observation.images.eye_in_hand_rgb"]
+  used_action_channel_ids: [0, 1, 2, 3, 4, 5, 6]
+  norm_stat:
+    q01: [
+      -0.6589285731315613, -0.84375, -0.9375, -0.12107142806053162, -0.15964286029338837, -0.26571428775787354, -1.0,
+      0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ]
+    q99: [
+      0.8999999761581421, 0.8544642925262451, 0.9375, 0.17142857611179352, 0.1842857152223587, 0.34392857551574707, 1.0,
+      0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ]
+
+scheduler:
+  flow_shift: 5.0
+  action_flow_shift: 0.05
+
+data:
+  dataset_type: "lerobot"
+  train_data_dir: ""
+
+trainer:
+  learning_rate: 1.0e-5
+  remat_policy: "FULL"
+  max_train_steps: 5000
+  log_period: 10
+  per_device_batch_size: 1
+
+device:
+  ici_data_parallelism: 1
+  ici_fsdp_parallelism: 8
+  ici_context_parallelism: 1
+  ici_tensor_parallelism: 1
