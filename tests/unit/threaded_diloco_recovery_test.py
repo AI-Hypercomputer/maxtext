@@ -407,8 +407,9 @@ class _FailoverRun(_Run):
 
   Phases: "before" learner 0 went offline, "outage" until it rejoined, "after". The role moves strictly within the
   outage: `quarantines` grows before learner 0 is marked unhealthy, `rejoins` after it is marked healthy again. Events,
-  not timing, order the handovers: learner 0's slices come back only once learner 1 has held the role for a few run
-  steps, and learner 2 holds until learner 0 has taken the role back.
+  not timing, order the handovers: learners 1 and 2 hold from learner 0's quarantine until it released the role (so
+  that learner 1 takes it over well before the end of the budget), learner 0's slices come back only once learner 1 has
+  held the role for a few run steps, and learner 2 holds until learner 0 has taken the role back.
 
   Attributes:
     claims: (learner, run step, phase) per step a learner started holding the role, in order.
@@ -423,6 +424,7 @@ class _FailoverRun(_Run):
     self.holder_threads = {}  # Thread name -> the learner that claimed the role on it.
     self.trace = _FakeTrace()
     self._local = threading.local()
+    self._handed_over = False  # Learner 0 released the role during its outage.
 
   def _may_return(self, idx):
     # Learner 0's slices come back only once learner 1 held the role through a profile window (run steps 4 and 5).
@@ -434,6 +436,9 @@ class _FailoverRun(_Run):
     with self._cv:
       back = any(i == 0 for i, _ in self.rejoins)
       reclaimed = any(learner == 0 and phase == "after" for learner, _, phase in self.claims)
+      handing_over = any(i == 0 for i, _, _ in self.quarantines) and not self._handed_over
+    if self._hold and idx != 0 and handing_over:
+      return True
     return super()._holds(idx) or (self._hold and idx == 2 and back and not reclaimed)
 
   def phase(self):
@@ -445,6 +450,7 @@ class _FailoverRun(_Run):
   def _patches(self):
     yield from super()._patches()  # Applied as they are yielded: `real_jit` below is the base run's spy.
     real_claim, real_write = threaded_diloco.RunOutputs.claim, threaded_diloco.RunOutputs.write
+    real_release = threaded_diloco.RunOutputs.release
     real_jit = threaded_diloco.train_utils.jit_train_and_eval_step
 
     def claim(outputs, learner_idx):
@@ -455,6 +461,13 @@ class _FailoverRun(_Run):
           self.holder_threads[threading.current_thread().name] = learner_idx
           self._cv.notify_all()
       return run_step
+
+    def release(outputs, learner_idx):
+      real_release(outputs, learner_idx)
+      with self._cv:
+        if learner_idx == 0 and any(i == 0 for i, _, _ in self.quarantines):
+          self._handed_over = True
+          self._cv.notify_all()
 
     def write(outputs, metrics, run_step):
       self.run_writes.append(run_step)
@@ -479,6 +492,7 @@ class _FailoverRun(_Run):
 
     yield from (
         (threaded_diloco.RunOutputs, "claim", claim),
+        (threaded_diloco.RunOutputs, "release", release),
         (threaded_diloco.RunOutputs, "write", write),
         (threaded_diloco, "maybe_record_goodput", record_goodput),
         (threaded_diloco.train_utils, "jit_train_and_eval_step", jit_train_and_eval_step),
@@ -746,8 +760,31 @@ class RecoveryEndToEndTest(parameterized.TestCase):
     self._assert_monotonic_syncer_clock(run)
 
   def test_a_fragment_lost_after_a_snapshot_logged_it_leaves_every_saved_step_restorable(self):
-    """With checkpointing: learner 1's host is lost once a decision logged its fragment in a snapshot in progress."""
-    real_pull, lost, pending = threaded_diloco.OuterSyncer._pull, [], []  # pylint: disable=protected-access
+    """With checkpointing: learner 1's host is lost once a decision logged its fragment in a snapshot in progress.
+
+    Events, not timing, make such a decision: learner 1 holds a send until a snapshot it has not acked is in progress
+    past the outer step the send is stamped with. The send then is in flight for that snapshot (stamped before it),
+    and the next decision merges it while learners 0 and 2 keep the quorums going. Once the syncer has lost its
+    fragment, they hold until learner 1 has recovered, so that the run cannot complete first.
+    """
+    # pylint: disable=protected-access
+    real_pull, real_send = threaded_diloco.OuterSyncer._pull, threaded_diloco._TrainLoop._send
+    lost, pending = [], []
+
+    def in_flight(snapshots, stamp):
+      """Whether a snapshot past `stamp` waits for learner 1's ack, so that a send stamped `stamp` would be logged."""
+      with snapshots._lock:  # pylint: disable=protected-access
+        manager = snapshots._manager  # pylint: disable=protected-access
+        return any(1 in manager.pending_acks(s) and stamp < s for s in manager.in_progress_steps)
+
+    def send(loop, step_metrics):  # Until a decision logged one of its sends (maybe an earlier one) for a snapshot.
+      learner = loop.learner
+      if learner.learner_idx == 1:
+        stamp, deadline = loop.ts.vector_ts.syncer_step, time.monotonic() + _TIMEOUT_SECONDS
+        while not (lost or in_flight(learner.syncer.snapshots, stamp)) and time.monotonic() < deadline:
+          learner.channel.raise_if_aborted()
+          time.sleep(0.01)
+      real_send(loop, step_metrics)
 
     def pull(syncer, decision, offline_counts):
       decision, pulled = real_pull(syncer, decision, offline_counts)
@@ -763,10 +800,14 @@ class RecoveryEndToEndTest(parameterized.TestCase):
         lost.append(decision.syncer_step)
         broken = {key: mock.Mock(**{"block_until_ready.side_effect": _slice_down(1)}) for key in pulled[0][1]}
         pulled = [{**fragments, 1: broken} for fragments in pulled]
+        with run._cv:  # pylint: disable=protected-access
+          run._recovering.add(1)  # pylint: disable=protected-access
       return decision, pulled
 
     self.enter_context(mock.patch.object(threaded_diloco.OuterSyncer, "_pull", pull))
-    run = _Run(self, outage=0).run("steps=12", "enable_checkpointing=true", "checkpoint_period=2", *_ELASTIC)
+    self.enter_context(mock.patch.object(threaded_diloco._TrainLoop, "_send", send))  # pylint: disable=protected-access
+    run = _Run(self, outage=0)
+    run.run("steps=12", "enable_checkpointing=true", "checkpoint_period=2", *_ELASTIC)
     self.assertLen(lost, 1)
     self.assertEqual([i for i, _ in run.rejoins], [1])  # Taken offline, it recovered from a peer.
     directory = f"{self.output_dir}/threaded_diloco_unit/checkpoints"
