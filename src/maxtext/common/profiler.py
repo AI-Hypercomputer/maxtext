@@ -325,7 +325,7 @@ class Profiler:
         if not self.upload_all_profiler_results:
           max_logging.log(f"Profiling one representative process per pipeline stage: processes {stage_procs}")
     self.profile_cleanly = config.profile_cleanly
-    self.xplane_trace_active = False
+    self.xplane_trace_active = False  # Whether an xplane trace runs: `jax.profiler`'s, or the managed xprof collector's.
     self.profile_period = config.profile_periodically_period
     self.start_initial_profile_step = self._set_first_profiler_step(config.skip_first_n_steps_for_profiler, offset_step)
     self.finished_initial_profile_step = self._set_last_profiler_step(config.profiler_steps, config.steps)
@@ -409,6 +409,7 @@ class Profiler:
         # Starts xprof collector on the selected processes (process 0 by default, None for all processes).
         self.prof = mldiag.xprof(process_index_list=self._managed_process_index_list())
       self.prof.start()
+      self.xplane_trace_active = True
       return
 
     root_output_path = os.path.join(self.base_output_dir, optional_postfix) if self.mode != "" else ""
@@ -521,6 +522,7 @@ class Profiler:
       # Handle the special profileing logic for managed_mldiagnostics
       if self.prof is not None:
         self.prof.stop()
+      self.xplane_trace_active = False
       return
 
     pp_session_active = self._pp_session_active

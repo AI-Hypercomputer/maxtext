@@ -41,6 +41,7 @@ import numpy as np
 from pathwaysutils.elastic import elastic as pw_elastic
 
 from maxtext.common import metric_logger
+from maxtext.common import profiler
 from maxtext.configs import pyconfig
 from maxtext.configs.types import OuterMergeMethod
 from maxtext.trainers.diloco import threaded_diloco
@@ -1072,12 +1073,17 @@ class RunOutputsTest(parameterized.TestCase):
     self.assertEqual(order, ["write of run step 0", "release"])
     self.assertEqual(outputs.claim(0), 1)
 
-  def test_release_ends_the_holders_trace(self):
+  @parameterized.named_parameters(("jax_profiler", False), ("managed_xprof", True))
+  def test_release_ends_the_holders_trace(self, managed):
     trace = _FakeTrace()
     self.enter_context(mock.patch.object(jax.profiler, "start_trace", trace.start_trace))
     self.enter_context(mock.patch.object(jax.profiler, "stop_trace", trace.stop_trace))
+    collector = mock.Mock(**{"start.side_effect": trace.start_trace, "stop.side_effect": trace.stop_trace})
+    self.enter_context(mock.patch.object(profiler.mldiag, "xprof", return_value=collector))
     config = _config(ici_diloco_parallelism=3, profiler="xplane", skip_first_n_steps_for_profiler=0)
     outputs = threaded_diloco.RunOutputs(config, 3)
+    # As with managed_mldiagnostics=True, whose ML Diagnostics run this test does not create.
+    outputs.profiler.managed_mldiagnostics = managed
     outputs.profiler.maybe_activate_profiler(outputs.claim(0), None)  # Run step 0 starts the initial profile.
     self.assertIsNotNone(trace.owner)
     outputs.set_healthy(0, False)
