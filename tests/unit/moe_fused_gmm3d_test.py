@@ -1206,6 +1206,151 @@ class FusedGmm3dRoutedMoeTest(parameterized.TestCase):
         with self.assertRaises(ValueError):
           _make_config(True, "float32", False, **{**ep_overrides, **bad_overrides})
 
+  def test_fused_moe_experts_ep_input_and_metadata_validation(self):
+    """`_prepare_ep` and `_kernel_fwd` reject mismatched input shapes and `precomputed_reduce_meta.num_indices`."""
+    p_ref = moe_fused_gmm3d.FusedGmm3dParams(
+        num_experts=4,
+        emb_dim=256,
+        mlp_dim=128,
+        top_k=2,
+        use_reference=True,
+        use_gmm_linear_combine=True,
+    )
+    x_ok = jnp.zeros((16, 2, 128), jnp.bfloat16)
+    wi_ok = jnp.zeros((4 * 256, 256), jnp.bfloat16)
+    wo_ok = jnp.zeros((4 * 128, 256), jnp.bfloat16)
+    coeffs_ok = jnp.ones((32, 1), jnp.float32)
+    idx_ok = jnp.zeros((32,), jnp.int32)
+    gs_ok = jnp.array([8, 8, 8, 8], jnp.int32)
+    cnt_ok = jnp.int32(32)
+
+    def _id(z):
+      return z
+
+    with self.assertRaisesRegex(ValueError, "use_gmm_linear_combine"):
+      moe_fused_gmm3d.fused_moe_experts_ep(
+          dataclasses.replace(p_ref, use_gmm_linear_combine=False),
+          x_ok,
+          wi_ok,
+          wo_ok,
+          coeffs_ok,
+          idx_ok,
+          gs_ok,
+          cnt_ok,
+          ep_axis_name="expert",
+          ep_ag_fn=_id,
+      )
+    with self.assertRaisesRegex(ValueError, "Bad x_local_3d shape"):
+      moe_fused_gmm3d.fused_moe_experts_ep(
+          p_ref,
+          jnp.zeros((16, 256), jnp.bfloat16),
+          wi_ok,
+          wo_ok,
+          coeffs_ok,
+          idx_ok,
+          gs_ok,
+          cnt_ok,
+          ep_axis_name="expert",
+          ep_ag_fn=_id,
+      )
+    with self.assertRaisesRegex(ValueError, "Bad weight shapes"):
+      moe_fused_gmm3d.fused_moe_experts_ep(
+          p_ref,
+          x_ok,
+          jnp.zeros((4 * 256, 128), jnp.bfloat16),
+          wo_ok,
+          coeffs_ok,
+          idx_ok,
+          gs_ok,
+          cnt_ok,
+          ep_axis_name="expert",
+          ep_ag_fn=_id,
+      )
+    with self.assertRaisesRegex(ValueError, "Expected group_sizes shape"):
+      moe_fused_gmm3d.fused_moe_experts_ep(
+          p_ref,
+          x_ok,
+          wi_ok,
+          wo_ok,
+          coeffs_ok,
+          idx_ok,
+          jnp.zeros((2,), jnp.int32),
+          cnt_ok,
+          ep_axis_name="expert",
+          ep_ag_fn=_id,
+      )
+    with self.assertRaisesRegex(ValueError, "Expected coeffs to have"):
+      moe_fused_gmm3d.fused_moe_experts_ep(
+          p_ref,
+          x_ok,
+          wi_ok,
+          wo_ok,
+          jnp.ones((16, 1), jnp.float32),
+          idx_ok,
+          gs_ok,
+          cnt_ok,
+          ep_axis_name="expert",
+          ep_ag_fn=_id,
+      )
+    with self.assertRaisesRegex(ValueError, "multiple of 32"):
+      moe_fused_gmm3d.fused_moe_experts_ep(
+          dataclasses.replace(p_ref, use_reference=False),
+          x_ok,
+          wi_ok,
+          wo_ok,
+          jnp.ones((30, 1), jnp.float32),
+          jnp.zeros((30,), jnp.int32),
+          gs_ok,
+          jnp.int32(30),
+          ep_axis_name="expert",
+          ep_ag_fn=_id,
+      )
+
+    # Mismatched precomputed_reduce_meta.num_indices != size_c must raise ValueError in _kernel_fwd.
+    from maxtext.kernels.ragged import ragged_gather_tc as _tc_gather  # pylint: disable=import-outside-toplevel
+
+    tpu7x = jax.sharding.AbstractDevice(device_kind="TPU7x", num_cores=2)
+    p_tpu = dataclasses.replace(
+        p_ref,
+        emb_dim=2048,
+        mlp_dim=512,
+        use_reference=False,
+        exact_topk_combine=False,
+        save_reduce_meta=False,
+        tile_m=128,
+        tile_k=1024,
+        dgrad_tile_rows=64,
+        dgrad_bucket_rows=64,
+        dgrad_tile_n=512,
+        gate_dx_tile_m=128,
+        gate_dx_tile_n=1024,
+        gate_dw_tile_k=512,
+    )
+    bad_meta = _tc_gather.ragged_gather_reduce_tc_metadata(jnp.zeros((64,), jnp.int32), 0, 64, top_k=2, num_out_tokens=64)
+    with jax.sharding.use_abstract_mesh(jax.sharding.AbstractMesh((1,), ("fsdp",), abstract_device=tpu7x)):
+      with self.assertRaisesRegex(ValueError, "precomputed_reduce_meta.num_indices"):
+        jax.jit(
+            lambda x, wi, wo, c, idx, gs: moe_fused_gmm3d._kernel_fwd(  # pylint: disable=protected-access
+                p_tpu,
+                x,
+                wi,
+                wo,
+                c,
+                idx,
+                gs,
+                need_bank=False,
+                precomputed_reduce_meta=bad_meta,
+                valid_count=jnp.int32(128),
+            )
+        ).trace(
+            jax.ShapeDtypeStruct((64, 16, 128), jnp.bfloat16),
+            jax.ShapeDtypeStruct((4, 2048, 1024), jnp.bfloat16),
+            jax.ShapeDtypeStruct((4, 512, 2048), jnp.bfloat16),
+            jax.ShapeDtypeStruct((128, 1), jnp.float32),
+            jax.ShapeDtypeStruct((128,), jnp.int32),
+            jax.ShapeDtypeStruct((4,), jnp.int32),
+        )
+
 
 if __name__ == "__main__":
   absltest.main()
