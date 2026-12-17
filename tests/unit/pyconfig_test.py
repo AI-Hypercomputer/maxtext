@@ -160,10 +160,38 @@ class PyconfigTest(unittest.TestCase):
         ({"enable_diloco": True, "dcn_diloco_parallelism": 2}, "not supported with enable_diloco"),
         ({"compiled_trainstep_file": "/tmp/train_step.pickle"}, "not supported with compiled_trainstep_file"),
         ({"optimizer_memory_host_offload": True}, "not supported with optimizer_memory_host_offload"),
-        ({"parameter_memory_host_offload": True}, "or parameter_memory_host_offload"),
+        ({"parameter_memory_host_offload": True}, "not supported with .*parameter_memory_host_offload"),
+        (
+            {"selective_host_offload": True, "host_offload_param_patterns": ["(?:^|/)embedding$"]},
+            "not supported with .*or selective_host_offload",
+        ),
     ):
       with self.subTest(**overrides), self.assertRaisesRegex(ValueError, message):
         initialize(**overrides)
+
+  def test_selective_host_offload_rejects_positive_optimizer_device_resident_budget(self):
+    base_kwargs = {
+        "skip_jax_distributed_system": True,
+        "model_name": "qwen3-0.6b",
+        "override_model_config": True,
+        "use_m3_model": True,
+        "selective_host_offload": True,
+        "host_offload_param_patterns": ["(?:^|/)embedding$"],
+        "optimizer_memory_host_offload": True,
+    }
+    cfg = pyconfig.initialize(
+        [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+        optimizer_device_resident_gib=0.0,
+        **base_kwargs,
+    )
+    self.assertTrue(cfg.selective_host_offload)
+    self.assertEqual(cfg.optimizer_device_resident_gib, 0.0)
+    with self.assertRaisesRegex(ValueError, "optimizer_device_resident_gib > 0.*selective_host_offload"):
+      pyconfig.initialize(
+          [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+          optimizer_device_resident_gib=1.0,
+          **base_kwargs,
+      )
 
   def test_mesh_ring_axis_rejects_incompatible_options(self):
     def initialize(**kwargs):
