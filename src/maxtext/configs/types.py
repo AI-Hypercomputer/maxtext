@@ -5080,7 +5080,7 @@ class DilocoParams(BaseModel):
   """Diloco Hyperparameters"""
 
   enable_diloco: bool = Field(False, description="Enable Diloco parallelism")
-  diloco_sync_period: int = Field(36, description="Diloco sync period.")
+  diloco_sync_period: PositiveInt = Field(36, description="Diloco sync period.")
 
   @model_validator(mode="after")
   def validate_streaming_diloco_params(self) -> "DilocoParams":
@@ -5095,13 +5095,21 @@ class DilocoParams(BaseModel):
             f"num_diloco_fragments ({self.num_diloco_fragments}) must be at least 2 when enable_streaming_diloco "
             "is True (1 for non-scanned parameters, at least 1 for scanned layers)."
         )
+      # Mirrors fragmenter.get_streaming_schedule, which rounds the per-fragment interval.
+      steps_between_syncs = max(1, int(round(self.diloco_sync_period / self.num_diloco_fragments)))
+      effective_sync_period = steps_between_syncs * self.num_diloco_fragments
       if self.diloco_sync_period % self.num_diloco_fragments != 0:
-        # Mirrors fragmenter.get_streaming_schedule, which rounds the per-fragment interval.
-        steps_between_syncs = max(1, int(round(self.diloco_sync_period / self.num_diloco_fragments)))
         max_logging.warning(
             f"diloco_sync_period ({self.diloco_sync_period}) is not a multiple of num_diloco_fragments"
             f" ({self.num_diloco_fragments}): streaming DiLoCo syncs a fragment every {steps_between_syncs} steps, so"
-            f" each fragment is synced every {steps_between_syncs * self.num_diloco_fragments} steps."
+            f" each fragment is synced every {effective_sync_period} steps."
+        )
+      # Outer state.params stores one synced copy per fragment, so delaying apply by a full
+      # sync period or more would overwrite a fragment before its prior sync is applied.
+      if self.num_communication_overlapping_steps >= effective_sync_period:
+        raise ValueError(
+            f"num_communication_overlapping_steps ({self.num_communication_overlapping_steps}) must be less than the"
+            f" effective streaming sync period ({effective_sync_period})."
         )
     if self.diloco_bucketize_non_scanned and not self.enable_streaming_diloco:
       raise ValueError("diloco_bucketize_non_scanned requires enable_streaming_diloco=True.")

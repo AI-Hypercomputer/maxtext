@@ -20,6 +20,7 @@ import sys
 import unittest.mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import jax
 from maxtext.configs import pyconfig
 from maxtext.configs import types
@@ -2913,6 +2914,60 @@ class OLoraUpProjShardingTest(absltest.TestCase):
     self.assertEqual(list(cfg.mesh_axes), ["data", "stage", "context", "expert", "fsdp"])
     rules_map = dict(cfg.logical_axis_rules)
     self.assertEqual(list(rules_map["engram_vocab"]), ["context", "expert", "fsdp"])
+
+
+class DilocoConfigValidationTest(parameterized.TestCase):
+  """Config validation tests for DiLoCo sync schedule."""
+
+  @parameterized.named_parameters(
+      ("zero", 0),
+      ("negative", -4),
+  )
+  def test_config_rejects_non_positive_sync_period(self, sync_period):
+    with self.assertRaises(pydantic.ValidationError):
+      pyconfig.initialize_pydantic(
+          [
+              "",
+              get_test_config_path(),
+              "enable_diloco=true",
+              f"diloco_sync_period={sync_period}",
+          ]
+      )
+
+  @parameterized.named_parameters(
+      ("equals_effective_period", 10, 4, 8),
+      ("exceeds_effective_period", 6, 3, 7),
+  )
+  def test_config_rejects_delay_at_or_above_effective_period(self, sync_period, num_fragments, delay_v):
+    with self.assertRaisesRegex(ValueError, "num_communication_overlapping_steps"):
+      pyconfig.initialize_pydantic(
+          [
+              "",
+              get_test_config_path(),
+              "enable_diloco=true",
+              "enable_streaming_diloco=true",
+              f"num_diloco_fragments={num_fragments}",
+              "base_num_decoder_layers=6",
+              f"diloco_sync_period={sync_period}",
+              f"num_communication_overlapping_steps={delay_v}",
+          ]
+      )
+
+  def test_config_allows_delay_just_below_effective_period(self):
+    # diloco_sync_period=10 with 4 fragments rounds to steps_between_syncs=2 -> effective period 8.
+    config = pyconfig.initialize_pydantic(
+        [
+            "",
+            get_test_config_path(),
+            "enable_diloco=true",
+            "enable_streaming_diloco=true",
+            "num_diloco_fragments=4",
+            "base_num_decoder_layers=6",
+            "diloco_sync_period=10",
+            "num_communication_overlapping_steps=7",
+        ]
+    )
+    self.assertEqual(config.num_communication_overlapping_steps, 7)
 
 
 if __name__ == "__main__":
