@@ -56,8 +56,9 @@ import jax.numpy as jnp
 from jax.sharding import Mesh
 
 from maxtext.common.common_types import Config
+from maxtext.m3.configs.moe_config import MoEConfig
 from maxtext.m3.core import kernels
-from maxtext.m3.core import moe
+from maxtext.m3.core import moe as m3_moe
 from maxtext.m3.core.sharding import (
     DefaultSharding,
     MeshAxes,
@@ -421,11 +422,11 @@ def group_limited_mask(scores: jax.Array, *, n_routing_groups: int, topk_routing
 class DeepSeekV3RoutedExperts(nnx.Module):
   """Router plus routed experts (legacy checkpoint name: `MoeBlock_0`)."""
 
-  def __init__(self, config: Config, *, rngs: nnx.Rngs, sharding: Sharding):
+  def __init__(self, config: Config, *, rngs: nnx.Rngs, sharding: Sharding, moe: MoEConfig | None = None):
     self.config = config
     self.sharding = sharding
     s = sharding
-    self.executor = moe.moe_from_config(config, s)
+    self.executor = m3_moe.resolve_executor(config, s, moe=moe, default_kernel="gmm_v2")
     self.gate = DeepSeekV3Router(config, rngs=rngs, sharding=s)
     num_experts, emb, mlp = config.num_experts, config.emb_dim, config.moe_mlp_dim
     # Legacy's axes for the expert kernels (`layers/moe.py`: in_axis 0, out_axis 1), kept so that
@@ -475,8 +476,8 @@ class DeepSeekV3RoutedExperts(nnx.Module):
 class DeepSeekV3MoE(nnx.Module):
   """Routed experts plus shared experts (legacy checkpoint name: `DeepSeekMoeBlock_0`)."""
 
-  def __init__(self, config: Config, *, rngs: nnx.Rngs, sharding: Sharding):
-    self.routed_experts = DeepSeekV3RoutedExperts(config, rngs=rngs, sharding=sharding)
+  def __init__(self, config: Config, *, rngs: nnx.Rngs, sharding: Sharding, moe: MoEConfig | None = None):
+    self.routed_experts = DeepSeekV3RoutedExperts(config, rngs=rngs, sharding=sharding, moe=moe)
     self.shared_experts = (
         DeepSeekV3MLP(config, config.shared_experts * config.moe_mlp_dim, rngs=rngs, sharding=sharding)
         if config.shared_experts > 0
@@ -543,9 +544,17 @@ class DeepSeekV3DenseLayer(_DeepSeekV3Layer):
 class DeepSeekV3MoeLayer(_DeepSeekV3Layer):
   """The remaining layers: MLA plus routed and shared experts."""
 
-  def __init__(self, config: Config, mesh: Optional[Mesh] = None, *, rngs: nnx.Rngs, sharding: Sharding):
+  def __init__(
+      self,
+      config: Config,
+      mesh: Optional[Mesh] = None,
+      *,
+      rngs: nnx.Rngs,
+      sharding: Sharding,
+      moe: MoEConfig | None = None,
+  ):
     super().__init__(config, mesh, rngs=rngs, sharding=sharding)
-    self.moe_block = DeepSeekV3MoE(config, rngs=rngs, sharding=sharding)
+    self.moe_block = DeepSeekV3MoE(config, rngs=rngs, sharding=sharding, moe=moe)
 
   def feed_forward(self, x: jax.Array) -> jax.Array:
     return self.moe_block(x)
@@ -554,7 +563,15 @@ class DeepSeekV3MoeLayer(_DeepSeekV3Layer):
 class DeepSeekV3Decoder(nnx.Module):
   """Dense layers, then MoE layers, final norm and the untied output head."""
 
-  def __init__(self, config: Config, mesh: Optional[Mesh] = None, *, rngs: nnx.Rngs, sharding: Sharding):
+  def __init__(
+      self,
+      config: Config,
+      mesh: Optional[Mesh] = None,
+      *,
+      rngs: nnx.Rngs,
+      sharding: Sharding,
+      moe: MoEConfig | None = None,
+  ):
     self.config = config
     self.sharding = sharding
     s = sharding
@@ -562,7 +579,7 @@ class DeepSeekV3Decoder(nnx.Module):
     kw = {"rngs": rngs, "sharding": s}
     self.layers = nnx.Sequential(
         *(DeepSeekV3DenseLayer(config, mesh, **kw) for _ in range(num_dense)),
-        *(DeepSeekV3MoeLayer(config, mesh, **kw) for _ in range(config.num_decoder_layers - num_dense)),
+        *(DeepSeekV3MoeLayer(config, mesh, moe=moe, **kw) for _ in range(config.num_decoder_layers - num_dense)),
     )
     self.decoder_norm = nnx.RMSNorm(config.emb_dim, **norm_kwargs(config, s, "decoder_norm", rngs))
     self.logits_dense = nnx.Linear(
@@ -601,6 +618,7 @@ class DeepSeekV3Model(nnx.Module):
       *,
       rngs: nnx.Rngs,
       sharding: Optional[Sharding] = None,
+      moe: MoEConfig | None = None,
       **kwargs,
   ):
     """Builds the model.
@@ -611,6 +629,7 @@ class DeepSeekV3Model(nnx.Module):
       rngs: NNX random number generators.
       sharding: Resolves logical axis names to the mesh; `DeepSeekV3Sharding` if omitted.
         Parameters are placed from it at construction, under the mesh in scope.
+      moe: Typed MoE executor settings (`TrainingConfig.moe`); None reads `config`'s legacy MoE settings.
       **kwargs: Ignored; accepted so every registered constructor takes the same call.
     """
     del kwargs
@@ -633,7 +652,7 @@ class DeepSeekV3Model(nnx.Module):
         embedding_metadata=param_metadata(self.sharding, "token_embedder", ("vocab", "embed")),
         rngs=rngs,
     )
-    self.decoder = DeepSeekV3Decoder(config, mesh, rngs=rngs, sharding=self.sharding)
+    self.decoder = DeepSeekV3Decoder(config, mesh, rngs=rngs, sharding=self.sharding, moe=moe)
 
   def __call__(
       self,

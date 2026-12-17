@@ -37,6 +37,7 @@ import sys
 from flax import nnx
 import jax
 import jax.numpy as jnp
+from maxtext.m3.configs.moe_config import MoEConfig
 from maxtext.m3.core import kernels as m3_kernels
 from maxtext.m3.core import moe as _m3_moe
 from maxtext.m3.core import sharding as m3_sharding
@@ -145,8 +146,12 @@ def validate_model_moe_config(config, *, mesh=None) -> None:
 _end_eager_placement = end_eager_placement
 
 
-def create_model(config, mesh, **kwargs):
+def create_model(config, mesh, *, moe: MoEConfig | None = None, **kwargs):
   """Dispatches to a registered m3 constructor using driver configuration.
+
+  `moe` (`TrainingConfig.moe`) passes the MoE executor settings explicitly: MoE families build their executor from
+  it (resolving a `None` kernel to their family default) instead of reading legacy MoE settings on `config`. Dense
+  families take no MoE settings, so only the defaults are accepted for them.
 
   Parameters are placed from their sharding metadata as they are created,
   which needs a mesh in scope (README rule 3). If none is in scope, the mesh
@@ -197,6 +202,11 @@ def create_model(config, mesh, **kwargs):
         raise ValueError(
             "m3 context parallelism requires context_parallel_load_balance=False (natural contiguous token order)."
         )
+  if moe is not None:
+    if config.model_name in MODEL_MOE_EXECUTOR_SUPPORT:
+      kwargs["moe"] = moe
+    elif moe != MoEConfig():
+      raise ValueError(f"Model {config.model_name!r} has no routed experts; it takes no MoE settings, got {moe!r}.")
   constructor = MODEL_REGISTRY[config.model_name]
   with enter_mesh_scope(mesh, shard_mode=shard_mode):
     return end_eager_placement(constructor(config, mesh, **kwargs))

@@ -46,6 +46,7 @@ import jax.numpy as jnp
 import numpy as np
 from maxtext.kernels.tokamax_splash_attention import splash_attention_kernel as tokamax_splash_kernel
 from maxtext.kernels.tokamax_splash_attention import splash_attention_mask as tokamax_splash_mask
+from maxtext.m3.configs.moe_config import MoEConfig
 from maxtext.m3.core import kernels as m3_kernels
 from maxtext.m3.core import moe as m3_moe
 from maxtext.m3.core import remat as m3_core_remat
@@ -2120,6 +2121,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
       include_ple: bool = True,
       sharding: Sharding | None = None,
       rngs: nnx.Rngs,
+      moe: MoEConfig | None = None,
   ):
     c, emb, dt, wdt = config, int(config.emb_dim), jnp.dtype(config.dtype), jnp.dtype(config.weight_dtype)
     sharding_obj = sharding or sharding_from_config(config)
@@ -2168,7 +2170,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
           attention_kernel=str(c.qsa_attention_kernel),
       )
     self.mlp_hyper_connection = Qwen3_8GatedResidual(use_combine=True, **hc_kw)
-    moe_executor = m3_moe.moe_from_config(c, sharding_obj)
+    moe_executor = m3_moe.resolve_executor(c, sharding_obj, moe=moe, default_kernel="gmm_v2")
     if layer_idx % 4 == 0:
       moe_executor = dataclasses.replace(
           moe_executor, disp_ep_tags=("moe_disp_ep", "moe_disp_ep_half", "moe_disp_ep_qtr")
@@ -2258,12 +2260,14 @@ class Qwen3_8CycleBlock(nnx.Module):
       stacked_layers: bool = False,
       sharding: Sharding | None = None,
       rngs: nnx.Rngs,
+      moe: MoEConfig | None = None,
   ):
     sharding_obj = sharding or sharding_from_config(config)
     self.sharding = sharding_obj
     self._m3_stacked_layers = bool(stacked_layers)
     self.gdn_0, self.gdn_1, self.gdn_2, self.qsa_3 = (
-        Qwen3_8DecoderLayer(config, i, include_ple=include_ple, sharding=sharding_obj, rngs=rngs) for i in range(4)
+        Qwen3_8DecoderLayer(config, i, include_ple=include_ple, sharding=sharding_obj, rngs=rngs, moe=moe)
+        for i in range(4)
     )
 
 
@@ -2324,6 +2328,7 @@ def create_scanned_cycles(
     *,
     sharding: Sharding | None = None,
     rngs: nnx.Rngs,
+    moe: MoEConfig | None = None,
 ) -> Qwen3_8CycleBlock:
   """Creates scanned cycle block with stacked parameters along cycle axis."""
   if int(config.inhomogeneous_layer_cycle_interval) != 4:
@@ -2335,7 +2340,11 @@ def create_scanned_cycles(
     raise ValueError(f"Scanned cycles require num_decoder_layers to be a multiple of 4, got {config.num_decoder_layers}.")
   sharding_obj = sharding or sharding_from_config(config)
   sp = [
-      nnx.split(Qwen3_8CycleBlock(config, stacked_layers=True, sharding=sharding_obj, rngs=rngs), nnx.Param, ...)
+      nnx.split(
+          Qwen3_8CycleBlock(config, stacked_layers=True, sharding=sharding_obj, rngs=rngs, moe=moe),
+          nnx.Param,
+          ...,
+      )
       for _ in range(num_cycles)
   ]
   stacked_trees = [jax.tree.map(_stack_cycle_vars, *(s[i] for s in sp), is_leaf=_is_nnx_var) for i in (1, 2)]
@@ -2570,7 +2579,7 @@ def copy_unscanned_to_scanned(unscanned_decoder: Any, scanned_decoder: Any) -> N
 class Qwen3_8MTPBlock(nnx.Module):
   """Single-layer MTP draft block fusing next-token embeddings and HC streams."""
 
-  def __init__(self, config: Any, *, sharding: Sharding | None = None, rngs: nnx.Rngs):
+  def __init__(self, config: Any, *, sharding: Sharding | None = None, rngs: nnx.Rngs, moe: MoEConfig | None = None):
     self.config, self.emb_dim = config, int(config.emb_dim)
     self.hc_count, self.hc_lowrank = int(config.hc_count), int(config.hc_lowrank)
     self.remat_policy: Callable[..., Any] | None = None
@@ -2584,7 +2593,9 @@ class Qwen3_8MTPBlock(nnx.Module):
     self.fc_embedding = _linear(self.emb_dim, self.emb_dim, sharding_obj, "fc_embedding", ("embed", None), **l_kw)
     self.fc_hidden = _linear(self.emb_dim, self.emb_dim, sharding_obj, "fc_hidden", ("embed", None), **l_kw)
     cyc = int(config.inhomogeneous_layer_cycle_interval)
-    self.layers_0 = Qwen3_8DecoderLayer(config, layer_idx=cyc - 1, include_ple=False, sharding=sharding_obj, rngs=rngs)
+    self.layers_0 = Qwen3_8DecoderLayer(
+        config, layer_idx=cyc - 1, include_ple=False, sharding=sharding_obj, rngs=rngs, moe=moe
+    )
     self.hyper_connection_mixer = Qwen3_8GatedResidual(
         emb_dim=self.emb_dim,
         hc_count=self.hc_count,
@@ -2886,7 +2897,7 @@ def _positions_and_conv_mask(
 class Qwen3_8Decoder(nnx.Module):
   """Decoder stack with token embedding, 4-stream residual, and final mixer."""
 
-  def __init__(self, config: Any, *, sharding: Sharding | None = None, rngs: nnx.Rngs):
+  def __init__(self, config: Any, *, sharding: Sharding | None = None, rngs: nnx.Rngs, moe: MoEConfig | None = None):
     c, dt, wdt = config, jnp.dtype(config.dtype), jnp.dtype(config.weight_dtype)
     self.emb_dim, self.vocab_size, self.eos_token_id = int(c.emb_dim), int(c.vocab_size), int(c.ple_eos_token_id)
     self.num_layers, self.hc_count, self.scan_layers = int(c.num_decoder_layers), int(c.hc_count), bool(c.scan_layers)
@@ -2914,9 +2925,9 @@ class Qwen3_8Decoder(nnx.Module):
       raise ValueError(f"Scanned cycles only support ple_layer_id == 1, got {config.ple_layer_id}.")
     self.num_cycles = self.num_layers // 4
     self.num_stacked_cycles = self.num_cycles - 1
-    self.first_cycle = Qwen3_8CycleBlock(config, include_ple=True, sharding=self.sharding, rngs=rngs)
+    self.first_cycle = Qwen3_8CycleBlock(config, include_ple=True, sharding=self.sharding, rngs=rngs, moe=moe)
     self.cycles = (
-        create_scanned_cycles(config, self.num_stacked_cycles, sharding=self.sharding, rngs=rngs)
+        create_scanned_cycles(config, self.num_stacked_cycles, sharding=self.sharding, rngs=rngs, moe=moe)
         if self.num_stacked_cycles > 0
         else None
     )
@@ -3039,18 +3050,19 @@ class Qwen3_8FlashNextModel(nnx.Module):
       quant_mode: str = "train",
       sharding: Sharding | None = None,
       rngs: nnx.Rngs,
+      moe: MoEConfig | None = None,
   ):
     if isinstance(config, Qwen3_8FlashNextConfig):
       raise NotImplementedError(
-          "Building Qwen3.8-Flash-Next from a `Qwen3_8FlashNextConfig` is not supported yet: its MoE executor reads "
-          "backend settings (`megablox`, `use_tokamax_gmm`, ...) that `ModelConfig` does not carry. Pass a "
-          "`pyconfig` config instead."
+          "Building Qwen3.8-Flash-Next from a `Qwen3_8FlashNextConfig` is not supported yet: its layers read "
+          "`pyconfig` field names (`emb_dim`, `num_decoder_layers`, ...). Pass a `pyconfig` config (MoE settings "
+          "can come from `moe`) instead."
       )
     entered_mesh = mesh is not None and jax.sharding.get_abstract_mesh().empty
     with enter_mesh_scope(mesh, shard_mode=getattr(config, "shard_mode", "auto")):
       self.config, self.mesh, self.quant_mode = config, mesh, quant_mode
       self.sharding = sharding or sharding_from_config(config)
-      self.decoder = Qwen3_8Decoder(config, sharding=self.sharding, rngs=rngs)
+      self.decoder = Qwen3_8Decoder(config, sharding=self.sharding, rngs=rngs, moe=moe)
       self.lm_head = _linear(
           self.decoder.emb_dim,
           self.decoder.vocab_size,
@@ -3064,7 +3076,7 @@ class Qwen3_8FlashNextModel(nnx.Module):
       mtp_layers = int(getattr(config, "mtp_num_layers", 0))
       if mtp_layers not in (0, 1):
         raise ValueError(f"mtp_num_layers must be 0 or 1, got {mtp_layers}.")
-      self.mtp = Qwen3_8MTPBlock(config, sharding=self.sharding, rngs=rngs) if mtp_layers > 0 else None
+      self.mtp = Qwen3_8MTPBlock(config, sharding=self.sharding, rngs=rngs, moe=moe) if mtp_layers > 0 else None
     if entered_mesh:
       end_eager_placement(self)
 
@@ -3160,6 +3172,7 @@ def create_qwen3_8_flash_next_model(
     rngs: nnx.Rngs | None = None,
     quant_mode_str: str = "train",
     sharding: Sharding | None = None,
+    moe: MoEConfig | None = None,
     **_: Any,
 ) -> Qwen3_8FlashNextModel:
   """Factory function creating a Qwen3_8FlashNextModel instance."""
@@ -3169,4 +3182,5 @@ def create_qwen3_8_flash_next_model(
       quant_mode=quant_mode_str,
       sharding=sharding or sharding_from_config(config),
       rngs=rngs or nnx.Rngs(params=0),
+      moe=moe,
   )

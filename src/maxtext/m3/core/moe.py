@@ -1130,6 +1130,28 @@ _LEGACY_MOE_DEFAULTS: dict[str, Any] = {
 }
 
 
+def resolve_executor(
+    config: Any,
+    sharding: Sharding | None = None,
+    *,
+    moe: MoEConfig | None = None,
+    default_kernel: MoEKernel | None = None,
+    allow_sharded_ragged_dot: bool = False,
+) -> MoEExecutor:
+  """Builds a model's executor: from typed `moe` settings when given, else from `config`'s legacy settings.
+
+  When `moe` is given, a `None` `moe.kernel` resolves to `default_kernel` and legacy MoE settings on `config`
+  are not read.
+  """
+  if moe is None:
+    return moe_from_config(config, sharding, allow_sharded_ragged_dot=allow_sharded_ragged_dot)
+  if moe.kernel is None and default_kernel is not None:
+    moe = moe.model_copy(update={"kernel": default_kernel})
+  return MoEExecutor.from_settings(
+      moe, sharding=sharding or sharding_from_config(config), allow_sharded_ragged_dot=allow_sharded_ragged_dot
+  )
+
+
 def moe_from_config(
     config: Any,
     sharding: Sharding | None = None,

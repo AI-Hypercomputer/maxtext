@@ -40,8 +40,9 @@ import jax.numpy as jnp
 from jax.sharding import Mesh
 
 from maxtext.common.common_types import Config
+from maxtext.m3.configs.moe_config import MoEConfig
 from maxtext.m3.core import kernels
-from maxtext.m3.core import moe
+from maxtext.m3.core import moe as m3_moe
 from maxtext.m3.core.rope import apply_rope
 from maxtext.m3.core.sharding import DefaultSharding, Sharding, check_mesh, ordered_mesh_axes, param_metadata
 from maxtext.m3.models.qwen3_moe.qwen3_moe_config import Qwen3MoeConfig
@@ -211,11 +212,11 @@ class Qwen3MoeRouter(nnx.Module):
 class Qwen3MoeBlock(nnx.Module):
   """Top-k softmax-routed sparse MoE block backed by `maxtext.m3.core.moe`."""
 
-  def __init__(self, config: Config, *, rngs: nnx.Rngs, sharding: Sharding):
+  def __init__(self, config: Config, *, rngs: nnx.Rngs, sharding: Sharding, moe: MoEConfig | None = None):
     self.config = config
     self.sharding = sharding
     s = sharding
-    self.executor = moe.moe_from_config(config, s)
+    self.executor = m3_moe.resolve_executor(config, s, moe=moe, default_kernel="gmm_v2")
     self.gate = Qwen3MoeRouter(config, rngs=rngs, sharding=s)
     num_experts, emb, mlp = config.num_experts, config.emb_dim, config.moe_mlp_dim
     # Legacy's axes for the expert kernels (`layers/moe.py`: in_axis 0, out_axis 1).
@@ -250,7 +251,15 @@ class Qwen3MoeBlock(nnx.Module):
 class Qwen3MoeDecoderLayer(nnx.Module):
   """Pre-norm Qwen3-MoE decoder layer: GQA with QK-norm followed by sparse MoE."""
 
-  def __init__(self, config: Config, mesh: Optional[Mesh] = None, *, rngs: nnx.Rngs, sharding: Sharding):
+  def __init__(
+      self,
+      config: Config,
+      mesh: Optional[Mesh] = None,
+      *,
+      rngs: nnx.Rngs,
+      sharding: Sharding,
+      moe: MoEConfig | None = None,
+  ):
     self.config = config
     self.sharding = sharding
     self.pre_self_attention_layer_norm = nnx.RMSNorm(
@@ -260,7 +269,7 @@ class Qwen3MoeDecoderLayer(nnx.Module):
     self.post_self_attention_layer_norm = nnx.RMSNorm(
         config.emb_dim, **norm_kwargs(config, sharding, "post_self_attention_layer_norm", rngs)
     )
-    self.moe_block = Qwen3MoeBlock(config, rngs=rngs, sharding=sharding)
+    self.moe_block = Qwen3MoeBlock(config, rngs=rngs, sharding=sharding, moe=moe)
 
   def __call__(
       self,
@@ -283,12 +292,20 @@ class Qwen3MoeDecoderLayer(nnx.Module):
 class Qwen3MoeDecoder(nnx.Module):
   """Stack of Qwen3-MoE decoder layers, final RMSNorm, and untied output head."""
 
-  def __init__(self, config: Config, mesh: Optional[Mesh] = None, *, rngs: nnx.Rngs, sharding: Sharding):
+  def __init__(
+      self,
+      config: Config,
+      mesh: Optional[Mesh] = None,
+      *,
+      rngs: nnx.Rngs,
+      sharding: Sharding,
+      moe: MoEConfig | None = None,
+  ):
     self.config = config
     self.sharding = sharding
     s = sharding
     self.layers = nnx.Sequential(
-        *(Qwen3MoeDecoderLayer(config, mesh, rngs=rngs, sharding=s) for _ in range(config.num_decoder_layers))
+        *(Qwen3MoeDecoderLayer(config, mesh, rngs=rngs, sharding=s, moe=moe) for _ in range(config.num_decoder_layers))
     )
     self.decoder_norm = nnx.RMSNorm(config.emb_dim, **norm_kwargs(config, s, "decoder_norm", rngs))
     self.logits_dense = nnx.Linear(
@@ -331,6 +348,7 @@ class Qwen3MoeModel(nnx.Module):
       *,
       rngs: nnx.Rngs,
       sharding: Optional[Sharding] = None,
+      moe: MoEConfig | None = None,
       **kwargs,
   ):
     """Builds the model.
@@ -340,6 +358,7 @@ class Qwen3MoeModel(nnx.Module):
       mesh: Device mesh of the driver, stored for drivers that read `model.mesh`.
       rngs: NNX random number generators.
       sharding: Resolves logical axis names to the mesh; `DefaultSharding` if omitted.
+      moe: Typed MoE executor settings (`TrainingConfig.moe`); None reads `config`'s legacy MoE settings.
       **kwargs: Ignored; accepted so every registered constructor takes the same call.
     """
     del kwargs
@@ -362,7 +381,7 @@ class Qwen3MoeModel(nnx.Module):
         embedding_metadata=param_metadata(self.sharding, "token_embedder", ("vocab", "embed")),
         rngs=rngs,
     )
-    self.decoder = Qwen3MoeDecoder(config, mesh, rngs=rngs, sharding=self.sharding)
+    self.decoder = Qwen3MoeDecoder(config, mesh, rngs=rngs, sharding=self.sharding, moe=moe)
 
   def __call__(
       self,

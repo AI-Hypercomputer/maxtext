@@ -28,6 +28,7 @@ import jax.numpy as jnp
 from jax.sharding import Mesh
 from jax.typing import DTypeLike
 from maxtext.m3.configs import glm5_3_flash_config as glm5_config
+from maxtext.m3.configs.moe_config import MoEConfig
 from maxtext.m3.core import kernels as m3_kernels
 from maxtext.m3.core import moe as m3_moe
 from maxtext.m3.core import remat as m3_core_remat
@@ -1032,6 +1033,7 @@ class Glm5Experts(nnx.Module):
       *,
       rngs: nnx.Rngs,
       sharding: m3_sharding.Sharding | None = None,
+      moe: MoEConfig | None = None,
   ):
     if rngs is None:
       raise ValueError("rngs must be provided.")
@@ -1043,8 +1045,8 @@ class Glm5Experts(nnx.Module):
     self.num_experts, self.top_k = e, config.num_experts_per_tok
     self.swiglu_limit = config.mlp_clamp_limit
     self.sharding = sharding
-    self.sparse_matmul = config.sparse_matmul
-    self.executor = m3_moe.moe_from_config(config, sharding)
+    self.executor = m3_moe.resolve_executor(config, sharding, moe=moe, default_kernel="gmm_v2")
+    self.sparse_matmul = self.executor.kind != "dense"
     self.ep_axis = sharding.ep_axis if isinstance(sharding, Glm5Sharding) else "expert"
     if self.executor.kind not in m3_moe.SHARDED_EXECUTOR_KINDS:
       if isinstance(sharding, Glm5Sharding) and sharding.ep_size > 1:
@@ -1319,10 +1321,12 @@ class Glm5MoE(nnx.Module):
       *,
       rngs: nnx.Rngs,
       sharding: m3_sharding.Sharding | None = None,
+      moe: MoEConfig | None = None,
   ):
     self.config = config
     self.ep_axis = sharding.ep_axis if isinstance(sharding, Glm5Sharding) else "expert"
-    if not config.sparse_matmul:
+    dense = moe.kernel == "dense" if moe is not None else not config.sparse_matmul
+    if dense:
       if isinstance(sharding, Glm5Sharding) and sharding.ep_size > 1:
         raise NotImplementedError(
             f"Glm5MoE expert parallelism ({self.ep_axis}={sharding.ep_size} > 1)"
@@ -1337,7 +1341,7 @@ class Glm5MoE(nnx.Module):
             " all-to-all dispatch (planned for G8); single-host bringup requires"
             f" {self.ep_axis}=1."
         )
-    self.experts = Glm5Experts(config, rngs=rngs, sharding=sharding)
+    self.experts = Glm5Experts(config, rngs=rngs, sharding=sharding, moe=moe)
     self.gate = Glm5TopkRouter(config, rngs=rngs, sharding=sharding)
     self.shared_experts = Glm5MLP(
         config,
@@ -1558,6 +1562,7 @@ class Glm5DecoderLayer(nnx.Module):
       *,
       rngs: nnx.Rngs,
       sharding: m3_sharding.Sharding | None = None,
+      moe: MoEConfig | None = None,
   ):
     if not 0 <= layer_idx < config.num_hidden_layers:
       raise ValueError(f"layer_idx {layer_idx} out of range [0, {config.num_hidden_layers}).")
@@ -1584,7 +1589,7 @@ class Glm5DecoderLayer(nnx.Module):
 
     self.is_moe = layer_idx >= config.first_k_dense_replace
     self.mlp = (
-        Glm5MoE(config, sharding=sharding, rngs=rngs)
+        Glm5MoE(config, sharding=sharding, rngs=rngs, moe=moe)
         if self.is_moe
         else Glm5MLP(config, config.intermediate_size, sharding=sharding, rngs=rngs)
     )
@@ -1687,14 +1692,15 @@ class Glm5SuperBlock(nnx.Module):
       *,
       rngs: nnx.Rngs,
       sharding: m3_sharding.Sharding | None = None,
+      moe: MoEConfig | None = None,
   ):
     self.config = config
     fk = config.first_k_dense_replace
     # Slots 0..3 correspond to layers fk..fk+3 (1 MLA + 3 KDA, all with MoE).
-    self.slot_0 = Glm5DecoderLayer(config, fk + 0, rngs=rngs, sharding=sharding)
-    self.slot_1 = Glm5DecoderLayer(config, fk + 1, rngs=rngs, sharding=sharding)
-    self.slot_2 = Glm5DecoderLayer(config, fk + 2, rngs=rngs, sharding=sharding)
-    self.slot_3 = Glm5DecoderLayer(config, fk + 3, rngs=rngs, sharding=sharding)
+    self.slot_0 = Glm5DecoderLayer(config, fk + 0, rngs=rngs, sharding=sharding, moe=moe)
+    self.slot_1 = Glm5DecoderLayer(config, fk + 1, rngs=rngs, sharding=sharding, moe=moe)
+    self.slot_2 = Glm5DecoderLayer(config, fk + 2, rngs=rngs, sharding=sharding, moe=moe)
+    self.slot_3 = Glm5DecoderLayer(config, fk + 3, rngs=rngs, sharding=sharding, moe=moe)
 
   def __call__(
       self,
@@ -1811,6 +1817,7 @@ def create_stacked_super_block(
     rngs: nnx.Rngs,
     sharding: m3_sharding.Sharding | None = None,
     place_on_devices: bool,
+    moe: MoEConfig | None = None,
 ) -> Glm5SuperBlock:
   """Constructs a stacked Glm5SuperBlock with leading dimension num_super_blocks."""
   if num_super_blocks <= 0:
@@ -1836,7 +1843,7 @@ def create_stacked_super_block(
         raise ValueError(f"Non-periodic schedule at layer {idx}: {lt[idx]!r} / {it[idx]!r}.")
 
   def _init_single(r: nnx.Rngs) -> Glm5SuperBlock:
-    return Glm5SuperBlock(config, rngs=r, sharding=sharding)
+    return Glm5SuperBlock(config, rngs=r, sharding=sharding, moe=moe)
 
   forked_rngs = rngs.split(num_super_blocks)
   stacked_block = nnx.vmap(_init_single, in_axes=0, out_axes=0)(forked_rngs)
@@ -2077,6 +2084,7 @@ class Glm5Mtp(nnx.Module):
       *,
       sharding: m3_sharding.Sharding | None = None,
       rngs: nnx.Rngs,
+      moe: MoEConfig | None = None,
   ):
     self.config = config
     self.sharding = sharding
@@ -2107,7 +2115,7 @@ class Glm5Mtp(nnx.Module):
         rngs=rngs,
     )
     self.post_attention_layernorm = Glm5RMSNorm(h, eps=eps, param_dtype=p_dt, sharding=sharding)
-    self.mlp = Glm5MoE(config, sharding=sharding, rngs=rngs)
+    self.mlp = Glm5MoE(config, sharding=sharding, rngs=rngs, moe=moe)
     self.shared_head_norm = Glm5RMSNorm(h, eps=eps, param_dtype=p_dt, sharding=sharding)
 
   def __call__(
@@ -2223,6 +2231,7 @@ class Glm5Model(nnx.Module):
       rngs: nnx.Rngs,
       sharding: m3_sharding.Sharding | None = None,
       place_on_devices: bool,
+      moe: MoEConfig | None = None,
   ):
     if not isinstance(place_on_devices, bool):
       raise TypeError("place_on_devices must be a bool, got" f" {type(place_on_devices).__name__}")
@@ -2254,13 +2263,14 @@ class Glm5Model(nnx.Module):
             rngs=rngs,
             sharding=sharding,
             place_on_devices=place_on_devices,
+            moe=moe,
         )
         if num_super_blocks > 0
         else None
     )
     suffix_start = num_prefix + 4 * num_super_blocks
     self.suffix_layers = nnx.List(
-        [Glm5DecoderLayer(cfg, suffix_start + i, rngs=rngs, sharding=sharding) for i in range(num_suffix)]
+        [Glm5DecoderLayer(cfg, suffix_start + i, rngs=rngs, sharding=sharding, moe=moe) for i in range(num_suffix)]
     )
 
     self.hc_head = Glm5HyperHead()
@@ -2281,7 +2291,7 @@ class Glm5Model(nnx.Module):
         kernel_metadata=lm_meta,
         rngs=rngs,
     )
-    self.mtp = Glm5Mtp(cfg, sharding=sharding, rngs=rngs) if cfg.num_nextn_predict_layers > 0 else None
+    self.mtp = Glm5Mtp(cfg, sharding=sharding, rngs=rngs, moe=moe) if cfg.num_nextn_predict_layers > 0 else None
 
   def set_remat(self, remat: Any) -> None:
     """Updates the per-layer activation checkpointing policy in place."""
@@ -2596,6 +2606,7 @@ class Glm5Model(nnx.Module):
       rngs: nnx.Rngs,
       quant_mode_str: str | None = None,
       place_on_devices: bool,
+      moe: MoEConfig | None = None,
       **kwargs: Any,
   ) -> "Glm5Model":
     """Constructs a Glm5Model from MaxText configuration."""
@@ -2611,7 +2622,7 @@ class Glm5Model(nnx.Module):
       raise ValueError("Runtime quantization is unsupported for GLM-5.3-Flash:" f" {quant_mode_str!r}.")
     if kwargs:
       raise TypeError("Unexpected keyword arguments in from_maxtext_config:" f" {sorted(kwargs)!r}.")
-    return cls(config=config, mesh=mesh, rngs=rngs, place_on_devices=place_on_devices)
+    return cls(config=config, mesh=mesh, rngs=rngs, place_on_devices=place_on_devices, moe=moe)
 
 
 Glm5ForCausalLM = Glm5Model

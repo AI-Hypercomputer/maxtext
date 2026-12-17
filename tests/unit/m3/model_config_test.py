@@ -30,7 +30,9 @@ from maxtext.configs.components import DType
 from maxtext.configs.types import MaxTextConfig
 from maxtext.m3 import models as m3_models
 from maxtext.m3.configs.glm5_3_flash_config import Glm5Config
+from maxtext.m3.configs.moe_config import MoEConfig
 from maxtext.m3.configs.training_config import TrainingConfig, TransformConfig, validate_training_config
+from maxtext.m3.core import moe as m3_moe
 from maxtext.m3.infra import scan as m3_scan
 from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.models.deepseek_v3 import modeling_deepseek_v3
@@ -670,8 +672,60 @@ class ModelConfigTest(parameterized.TestCase):
       self.assertEqual(vis_out.shape, (1, 1, cfg.vision_out_hidden_size))
       self.assertLen(deep_feats, len(cfg.deepstack_visual_indexes))
 
+  def test_create_model_passes_moe_settings(self):
+    def executor_nodes(model) -> list[Any]:
+      return [
+          node for _, node in nnx.iter_graph(model) if isinstance(getattr(node, "executor", None), m3_moe.MoEExecutor)
+      ]
+
+    def build(model_name, **kwargs):
+      axes = m3_models.MODEL_SUPPORTED_MESH_AXES[model_name]
+      mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]).reshape([1] * len(axes)), axes)
+      cfg = m3_test_utils.tiny_config(model_name)
+      return nnx.eval_shape(lambda: m3_models.create_model(cfg, mesh, rngs=nnx.Rngs(0), **kwargs))
+
+    for model_name in (
+        "deepseek3-tiny",
+        "qwen3-30b-a3b",
+        "granite-3.0-1b-a400m",
+        "glm5.3-flash",
+        "qwen3.8-flash-next-mini",
+    ):
+      default = ModelConfig.from_model_name(model_name).default_moe_kernel()
+      with self.subTest(model=model_name):
+        # The typed settings win over the legacy MoE settings on the pyconfig (`ragged_dot` for the tiny presets).
+        dense_nodes = executor_nodes(build(model_name, moe=MoEConfig(kernel="dense")))
+        self.assertEqual({n.executor.kind for n in dense_nodes}, {"dense"})
+        for n in dense_nodes:
+          if hasattr(n, "sparse_matmul"):
+            self.assertFalse(n.sparse_matmul)
+        # A None kernel resolves to the family default while forwarding non-kernel settings.
+        default_nodes = executor_nodes(build(model_name, moe=MoEConfig(capacity_factor=1.5)))
+        self.assertEqual({(n.executor.kind, n.executor.capacity_factor) for n in default_nodes}, {(default, 1.5)})
+    # Dense families take only the default (empty) MoE settings; invalid resolved combos fail closed.
+    build("qwen3-0.6b", moe=MoEConfig())
+    with self.assertRaisesRegex(ValueError, "no routed experts"):
+      build("qwen3-0.6b", moe=MoEConfig(kernel="gmm_v2"))
+    with self.assertRaisesRegex(ValueError, "use_ragged_sort"):
+      build("granite-3.0-1b-a400m", moe=MoEConfig(use_ragged_sort=True))
+    # Direct model construction with `moe=MoEConfig()` resolves the family default without going through `create_model`.
+    direct_mesh = _fsdp_mesh("qwen3-30b-a3b")
+    with jax.set_mesh(direct_mesh):
+      direct_qwen_moe = nnx.eval_shape(
+          lambda: m3_models.MODEL_REGISTRY["qwen3-30b-a3b"](
+              m3_test_utils.tiny_config("qwen3-30b-a3b"),
+              direct_mesh,
+              rngs=nnx.Rngs(0),
+              moe=MoEConfig(),
+          )
+      )
+    self.assertEqual({n.executor.kind for n in executor_nodes(direct_qwen_moe)}, {"gmm_v2"})
+    # `GraniteMoeConfig` defaults to `ragged_dot`, matching `GraniteMoeModelConfig.default_moe_kernel()`.
+    gm_cfg = GraniteMoeConfig()
+    self.assertEqual((gm_cfg.megablox, gm_cfg.use_tokamax_gmm, gm_cfg.use_gmm_v2), (False, False, False))
+
   def test_create_model_rejects_qwen3_8_model_config(self):
-    # Qwen3.8's MoE executor reads backend settings (`megablox`, ...) that `ModelConfig` does not carry yet.
+    # Qwen3.8's layers read `pyconfig` field names (`emb_dim`, ...) that `ModelConfig` does not use.
     with self.assertRaisesRegex(NotImplementedError, "Qwen3_8FlashNextConfig"):
       m3_models.create_model(
           ModelConfig.from_model_name("qwen3.8-flash-next"), _fsdp_mesh("qwen3.8-flash-next"), rngs=nnx.Rngs(0)

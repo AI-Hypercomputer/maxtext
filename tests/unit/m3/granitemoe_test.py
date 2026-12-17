@@ -1466,7 +1466,7 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
 
   def test_single_device_tokamax_forward_vjp_parity(self):
     cfg_ref = _make_mini_config(sparse_matmul=False)
-    cfg_tok = _make_mini_config(sparse_matmul=True)
+    cfg_tok = _make_mini_config(sparse_matmul=True, use_tokamax_gmm=True, use_gmm_v2=True)
     exp_ref = modeling_granitemoe.GraniteMoeExperts(cfg_ref, rngs=nnx.Rngs(5))
     exp_tok = modeling_granitemoe.GraniteMoeExperts(cfg_tok, rngs=nnx.Rngs(5))
     self._sync_nnx_vars(exp_ref, exp_tok)
@@ -1532,7 +1532,7 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
     if len(devices) < 4:
       self.skipTest(f"Requires >= 4 devices; got {len(devices)}.")
     cfg_ref = _make_mini_config(sparse_matmul=False)
-    cfg_tok = _make_mini_config(sparse_matmul=True)
+    cfg_tok = _make_mini_config(sparse_matmul=True, use_tokamax_gmm=True, use_gmm_v2=True)
 
     def _moe_forbidden_shapes(cfg: modeling_granitemoe.GraniteMoeConfig, tp_size: int) -> dict[tuple[int, ...], str]:
       n_exp = cfg.num_local_experts
@@ -1641,7 +1641,7 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
 
     # Non-compound EP > 1 layout (6 experts on fsdp=2, expert=2: 6 % (2*2) != 0, 6 % 2 == 0).
     cfg_nc_ref = _make_mini_config(num_local_experts=6, sparse_matmul=False)
-    cfg_nc_tok = _make_mini_config(num_local_experts=6, sparse_matmul=True)
+    cfg_nc_tok = _make_mini_config(num_local_experts=6, sparse_matmul=True, use_tokamax_gmm=True, use_gmm_v2=True)
     moe_nc_ref = modeling_granitemoe.GraniteMoeMoE(cfg_nc_ref, rngs=nnx.Rngs(43))
     x_dec = jax.random.normal(jax.random.PRNGKey(47), (1, 1, cfg_nc_ref.hidden_size), dtype=jnp.float32)
     _, ref_nc_y, ref_nc_gmod, ref_nc_dx = _ref_moe_step(moe_nc_ref, x3d, cot3d)
@@ -1699,8 +1699,8 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
 
     # Compound EP (fsdp=2, expert=2) capacity_factor & ragged_buffer_factor parity vs dense.
     cfg_c_cap_d = _make_mini_config(sparse_matmul=False, capacity_factor=0.5)
-    cfg_c_cap_t = _make_mini_config(sparse_matmul=True, capacity_factor=0.5)
-    cfg_c_rbf_t = _make_mini_config(sparse_matmul=True, ragged_buffer_factor=0.25)
+    cfg_c_cap_t = _make_mini_config(sparse_matmul=True, use_tokamax_gmm=True, use_gmm_v2=True, capacity_factor=0.5)
+    cfg_c_rbf_t = _make_mini_config(sparse_matmul=True, use_tokamax_gmm=True, use_gmm_v2=True, ragged_buffer_factor=0.25)
     mesh_c = m3_sharding.create_mesh(ici={"fsdp": 2, "expert": 2}, devices=devices[:4])
     shd_c = modeling_granitemoe.GraniteMoeSharding.from_mesh(mesh_c, cfg_c_cap_t)
     self.assertTrue(shd_c.compound_ep)

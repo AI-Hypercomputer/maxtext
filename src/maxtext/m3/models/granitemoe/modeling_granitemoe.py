@@ -27,6 +27,7 @@ from flax import nnx
 import jax
 from jax.ad_checkpoint import checkpoint_name
 import jax.numpy as jnp
+from maxtext.m3.configs.moe_config import MoEConfig
 from maxtext.m3.core import remat as m3_core_remat
 from jax.sharding import PartitionSpec as P
 from maxtext.m3.core import kernels as m3_kernels
@@ -106,8 +107,8 @@ class GraniteMoeConfig:
   remat_policy: str = "none"
   matmul_precision: str = "default"
   sparse_matmul: bool = True
-  use_tokamax_gmm: bool = True
-  use_gmm_v2: bool = True
+  use_tokamax_gmm: bool = False
+  use_gmm_v2: bool = False
   megablox: bool = False
   capacity_factor: float = -1.0
   ragged_buffer_factor: float = -1.0
@@ -241,8 +242,8 @@ class GraniteMoeConfig:
         "remat_policy": str(remat_val),
         "matmul_precision": mp_str,
         "sparse_matmul": _raw_bool("sparse_matmul", True),
-        "use_tokamax_gmm": _raw_bool("use_tokamax_gmm", True),
-        "use_gmm_v2": _raw_bool("use_gmm_v2", True),
+        "use_tokamax_gmm": _raw_bool("use_tokamax_gmm", False),
+        "use_gmm_v2": _raw_bool("use_gmm_v2", False),
         "megablox": _raw_bool("megablox", False),
         "capacity_factor": float(_get("capacity_factor", default=-1.0)),
         "ragged_buffer_factor": float(_get("ragged_buffer_factor", default=-1.0)),
@@ -793,6 +794,7 @@ class GraniteMoeExperts(nnx.Module):
       *,
       sharding: m3_sharding.Sharding | None = None,
       rngs: nnx.Rngs,
+      moe: MoEConfig | None = None,
   ):
     if rngs is None:
       raise ValueError("GraniteMoeExperts requires a non-None nnx.Rngs instance.")
@@ -802,8 +804,10 @@ class GraniteMoeExperts(nnx.Module):
     self.top_k = config.num_experts_per_tok
     self.precision = _resolve_precision(config.matmul_precision)
     self.sharding = sharding
-    self.sparse_matmul = config.sparse_matmul
-    self.executor = m3_moe.moe_from_config(config, sharding, allow_sharded_ragged_dot=True)
+    self.executor = m3_moe.resolve_executor(
+        config, sharding, moe=moe, default_kernel="ragged_dot", allow_sharded_ragged_dot=True
+    )
+    self.sparse_matmul = self.executor.kind != "dense"
 
     w_dt = _resolve_jnp_dtype(config.weight_dtype)
     gu_spec = sharding("gate_up_proj", ("experts", "embed_exp", None, "mlp")) if sharding else None
@@ -1057,6 +1061,7 @@ class GraniteMoeMoE(nnx.Module):
       *,
       sharding: m3_sharding.Sharding | None = None,
       rngs: nnx.Rngs,
+      moe: MoEConfig | None = None,
   ):
     if rngs is None:
       raise ValueError("GraniteMoeMoE requires a non-None nnx.Rngs instance.")
@@ -1064,7 +1069,7 @@ class GraniteMoeMoE(nnx.Module):
     self.top_k = config.num_experts_per_tok
     self.sharding = sharding
     self.router = GraniteMoeTopKRouter(config, sharding=sharding, rngs=rngs)
-    self.experts = GraniteMoeExperts(config, sharding=sharding, rngs=rngs)
+    self.experts = GraniteMoeExperts(config, sharding=sharding, rngs=rngs, moe=moe)
 
   def __call__(
       self,
@@ -1148,6 +1153,7 @@ class GraniteMoeDecoderLayer(nnx.Module):
       *,
       sharding: m3_sharding.Sharding | None = None,
       rngs: nnx.Rngs,
+      moe: MoEConfig | None = None,
   ):
     if rngs is None:
       raise ValueError("GraniteMoeDecoderLayer requires a non-None nnx.Rngs instance.")
@@ -1161,7 +1167,7 @@ class GraniteMoeDecoderLayer(nnx.Module):
     self.post_attention_layernorm = GraniteMoeRMSNorm(
         config.hidden_size, eps=config.rms_norm_eps, param_dtype=w_dt, sharding=sharding
     )
-    self.block_sparse_moe = GraniteMoeMoE(config, sharding=sharding, rngs=rngs)
+    self.block_sparse_moe = GraniteMoeMoE(config, sharding=sharding, rngs=rngs, moe=moe)
 
   def __call__(
       self,
@@ -1213,11 +1219,12 @@ def _create_stacked_decoder_layers(
     sharding: m3_sharding.Sharding | None,
     mesh: jax.sharding.Mesh | None,
     rngs: nnx.Rngs,
+    moe: MoEConfig | None = None,
 ) -> GraniteMoeDecoderLayer:
   """Constructs `num_hidden_layers` stacked `GraniteMoeDecoderLayer` placed onto `NamedSharding(mesh, P(None, ...))`."""
 
   def _init_single(r: nnx.Rngs) -> GraniteMoeDecoderLayer:
-    return GraniteMoeDecoderLayer(config, sharding=sharding, rngs=r)
+    return GraniteMoeDecoderLayer(config, sharding=sharding, rngs=r, moe=moe)
 
   forked_rngs = rngs.split(config.num_hidden_layers)
   stacked = nnx.vmap(_init_single, in_axes=0, out_axes=0)(forked_rngs)
@@ -1303,6 +1310,7 @@ class GraniteMoeModel(nnx.Module):
       mesh: jax.sharding.Mesh | None = None,
       sharding: GraniteMoeSharding | m3_sharding.Sharding | None = None,
       rngs: nnx.Rngs,
+      moe: MoEConfig | None = None,
   ):
     if rngs is None:
       raise ValueError("GraniteMoeModel requires a non-None nnx.Rngs instance.")
@@ -1326,7 +1334,7 @@ class GraniteMoeModel(nnx.Module):
         embedding_metadata={"out_sharding": emb_spec} if emb_spec is not None else {},
         rngs=rngs,
     )
-    self.layers = _create_stacked_decoder_layers(config, sharding=sharding, mesh=mesh, rngs=rngs)
+    self.layers = _create_stacked_decoder_layers(config, sharding=sharding, mesh=mesh, rngs=rngs, moe=moe)
     self.norm = GraniteMoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps, param_dtype=w_dt, sharding=sharding)
 
     if config.tie_word_embeddings:
@@ -1668,6 +1676,7 @@ def create_granitemoe_model(
     rngs: nnx.Rngs,
     quant_mode_str: str | None = None,
     sharding: GraniteMoeSharding | m3_sharding.Sharding | None = None,
+    moe: MoEConfig | None = None,
     **overrides: Any,
 ) -> GraniteMoeModel:
   """Constructs `GraniteMoeModel` eagerly sharded on `mesh` (`model.mesh is mesh`), supporting `nnx.eval_shape`."""
@@ -1684,7 +1693,7 @@ def create_granitemoe_model(
     is_tracing = isinstance(jnp.zeros(()), jax.core.Tracer)
     if is_tracing:
       with nnx.use_eager_sharding(False):
-        return GraniteMoeModel(granite_cfg, mesh=mesh, sharding=resolved_sharding, rngs=rngs)
+        return GraniteMoeModel(granite_cfg, mesh=mesh, sharding=resolved_sharding, rngs=rngs, moe=moe)
     with jax.sharding.set_mesh(mesh), nnx.use_eager_sharding(True):
-      return GraniteMoeModel(granite_cfg, mesh=mesh, sharding=resolved_sharding, rngs=rngs)
-  return GraniteMoeModel(granite_cfg, mesh=mesh, sharding=sharding, rngs=rngs)
+      return GraniteMoeModel(granite_cfg, mesh=mesh, sharding=resolved_sharding, rngs=rngs, moe=moe)
+  return GraniteMoeModel(granite_cfg, mesh=mesh, sharding=sharding, rngs=rngs, moe=moe)

@@ -286,6 +286,19 @@ class ValidateAndResolveMoETest(parameterized.TestCase):
       )
     self.assertEqual(executor.kind, "ragged_dot")
 
+  def test_resolve_executor_prefers_typed_settings(self):
+    # The legacy settings select Megablox, which m3 refuses; typed settings are used instead and the legacy ones
+    # are not read.
+    cfg = SimpleNamespace(num_experts=8, megablox=True)
+    with self.assertRaisesRegex(ValueError, "megablox"):
+      m3_moe.resolve_executor(cfg, DefaultSharding())
+    typed = m3_moe.resolve_executor(cfg, DefaultSharding(), moe=MoEConfig(kernel="gmm_v2", capacity_factor=1.5))
+    self.assertEqual((typed.kind, typed.capacity_factor), ("gmm_v2", 1.5))
+    resolved = m3_moe.resolve_executor(cfg, DefaultSharding(), moe=MoEConfig(), default_kernel="gmm_v2")
+    self.assertEqual(resolved.kind, "gmm_v2")
+    with self.assertRaisesRegex(ValueError, "kernel is None"):
+      m3_moe.resolve_executor(cfg, DefaultSharding(), moe=MoEConfig())
+
   def test_dense_models_and_default_legacy_knobs_pass_validation(self):
     # Dense models (num_experts=1) with base.yml defaults (megablox=True, TP > 1) remain valid.
     m3_moe.validate_moe_config(
