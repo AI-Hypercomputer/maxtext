@@ -795,18 +795,20 @@ def _initialize_pydantic(argv: list[str] | None = None, config_class: type[Any] 
   if pydantic_kwargs.get("use_tokamax_splash") and pydantic_kwargs.get("use_jax_splash"):
     raise ValueError("At most one of `use_tokamax_splash` and `use_jax_splash` can be set to True.")
 
+  # Pre-validation reads see every field: a config such as post_train/rl.yml spells out only some of them.
+  filled_kwargs = _with_field_defaults(pydantic_kwargs, config_class)
   # Initialize JAX distributed system before device backend is initialized.
-  if pydantic_kwargs.get("jax_debug_log_modules"):
-    jax.config.update("jax_debug_log_modules", pydantic_kwargs["jax_debug_log_modules"])
+  if filled_kwargs.get("jax_debug_log_modules"):
+    jax.config.update("jax_debug_log_modules", filled_kwargs["jax_debug_log_modules"])
   # Do not initialize jax distributed system during pytest runs.
   if "pytest" not in sys.modules:
-    max_utils.maybe_initialize_jax_distributed_system(_with_field_defaults(pydantic_kwargs, config_class))
-  if pydantic_kwargs.get("jax_cache_dir"):
-    if pydantic_kwargs.get("dump_hlo"):
+    max_utils.maybe_initialize_jax_distributed_system(filled_kwargs)
+  if filled_kwargs.get("jax_cache_dir"):
+    if filled_kwargs.get("dump_hlo"):
       max_logging.warning(
           "JAX compilation cache is disabled because dump_hlo is True. HLO dumping requires recompilation."
       )
-    elif should_skip_default_jax_cache(pydantic_kwargs, config_class):
+    elif should_skip_default_jax_cache(filled_kwargs, config_class):
       max_logging.warning(
           "JAX compilation cache is off: this is a multi-process GPU run and jax_cache_dir is the default, which is"
           " local to each host. JAX writes the cache only from process 0, so the other processes would compile alone"
@@ -816,7 +818,7 @@ def _initialize_pydantic(argv: list[str] | None = None, config_class: type[Any] 
     else:
       from jax.experimental.compilation_cache import compilation_cache  # pylint: disable=import-outside-toplevel
 
-      compilation_cache.set_cache_dir(os.path.expanduser(pydantic_kwargs["jax_cache_dir"]))
+      compilation_cache.set_cache_dir(os.path.expanduser(filled_kwargs["jax_cache_dir"]))
 
   pydantic_config = config_class(**pydantic_kwargs)
   explicit_keys = set((cli_keys | kwargs_keys | env_keys) & frozenset(config_class.model_fields.keys()))

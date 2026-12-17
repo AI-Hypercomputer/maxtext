@@ -2080,6 +2080,9 @@ class WithFieldDefaultsTest(unittest.TestCase):
     self.assertFalse(filled["enable_emergency_checkpoint"])
     self.assertFalse(filled["enable_multi_tier_checkpointing"])
     self.assertEqual(filled["jax_distributed_initialization_timeout"], 300)
+    # read before validation too: the compilation cache and HLO dumping
+    self.assertEqual(filled["jax_cache_dir"], types.RLConfig.model_fields["jax_cache_dir"].default)
+    self.assertFalse(filled["dump_hlo"])
 
   def test_explicit_keys_win_over_defaults(self):
     filled = pyconfig._with_field_defaults(  # pylint: disable=protected-access
