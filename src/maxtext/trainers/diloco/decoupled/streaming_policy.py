@@ -134,7 +134,7 @@ class StreamingSyncerPolicy(SyncerPolicyBase[ToSyncerT, ToLearnerT]):
   def _poll(self, syncer_ts: CompositeTimestamp, now: float) -> QuorumDecision[ToSyncerT] | QuorumWait:
     """Merges every learner's envelope of the scheduled step, once all of them have arrived."""
     expected_key = self._cfg.send_learner_step(syncer_ts.vector_ts.syncer_step + 1)
-    offline = self.offline_learners
+    offline, epochs = self._membership()  # Before peeking (`SyncerPolicyBase._decide`).
     chosen = {}
     for learner_id in range(self._cfg.num_learners):
       # A learner may already have sent for later outer steps: take the envelope right after the last merged one.
@@ -150,7 +150,7 @@ class StreamingSyncerPolicy(SyncerPolicyBase[ToSyncerT, ToLearnerT]):
         return QuorumWait(deadline=None)
       chosen[learner_id] = pending[0]
     # Read after the mailboxes, as `MinimumReadySyncerPolicy` does.
-    return self._decide(syncer_ts, chosen, WeightingMode.UNIFORM, 0.0, self.membership_epochs)
+    return self._decide(syncer_ts, chosen, WeightingMode.UNIFORM, 0.0, self.membership_epochs, epochs)
 
 
 class StreamingLearnerPolicy(LearnerPolicyBase[ToSyncerT, ToLearnerT]):

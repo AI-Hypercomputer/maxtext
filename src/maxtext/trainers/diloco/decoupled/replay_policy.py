@@ -504,6 +504,7 @@ class ReplaySyncerPolicy(SyncerPolicyBase[ToSyncerT, ToLearnerT]):
             f" {decision.learner_applied[learner_id]} applied; its next envelope is of (step, applied) {state}."
         )
       chosen[learner_id] = pending[0]
+    # Unguarded (unlike `SyncerPolicyBase._decide`): a learner resets before it goes offline, and keys follow the tape.
     for learner_id, envelope in chosen.items():
       self._channel.to_syncer[learner_id].advance_watermark(envelope.order_key)  # Evicts its superseded envelopes.
     for learner_id in range(self._num_learners):

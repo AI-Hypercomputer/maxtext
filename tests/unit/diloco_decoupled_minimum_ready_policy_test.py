@@ -22,6 +22,7 @@ import dataclasses
 import heapq
 import threading
 import time
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -269,6 +270,57 @@ class QuorumTest(parameterized.TestCase):
     mailbox.put(dataclasses.replace(decision.participating_envelopes[0], order_key=3))
     policy.release_consumed(decision)
     self.assertEqual([e.order_key for e in mailbox.peek_all_since(harness.ANY_KEY)], [3])  # Newer: kept.
+
+
+class ParticipantResetTest(absltest.TestCase):
+  """A participant reset racing a decision never raises the watermark of the reset mailbox again.
+
+  The reset lands at a fixed point of the syncer's work (no threads): a quarantine takes the learner offline, i.e. into
+  a new membership epoch, before it resets its mailboxes; then its recovered incarnation sends keys restarted below
+  the ones the decision merged.
+  """
+
+  def setUp(self):
+    super().setUp()
+    self.channel = InterThreadChannel(num_learners=2)
+    self.policy = MinimumReadySyncerPolicy(_config(num_learners=2, min_ready=1), self.channel)
+    for learner in range(2):
+      harness.send_steps(self.channel, learner, 3, 4)  # Keys 0 to 2: an outer step merges key 2.
+
+  def _quarantine(self, learner):
+    self.policy.mark_learner_offline(learner)
+    self.channel.reset_participant(learner)
+
+  def _assert_untouched_after_reset(self, learner):
+    self.assertEqual(self.channel.to_syncer[learner].watermark, UNINITIALIZED_STEP)
+    restarted = policy_lib.after_learner_step(policy_lib.startup_learner_timestamp(2, learner, 4), learner, 1.0)
+    self.assertTrue(self.channel.to_syncer[learner].put(policy_lib.learner_envelope(learner, restarted)))  # Key 0.
+
+  def test_a_reset_between_the_poll_and_its_decision(self):
+    mailbox, reset = self.channel.to_syncer[1], []
+    real_peek = mailbox.peek_latest
+
+    def peek_then_reset():
+      latest = real_peek()
+      if not reset:  # Right after the poll peeked learner 1's envelope, before the decision moves its watermark.
+        reset.append(1)
+        self._quarantine(1)
+      return latest
+
+    with mock.patch.object(mailbox, "peek_latest", peek_then_reset):
+      decision = self.policy.try_form_quorum(_syncer_ts(2), 0.0)
+    self.assertCountEqual(decision.participating_envelopes, [0, 1])  # It merges what it peeked (the pull drops it).
+    self.policy.release_consumed(decision)
+    self.assertEqual(self.channel.to_syncer[0].watermark, 3)
+    self._assert_untouched_after_reset(1)
+
+  def test_a_reset_between_the_decision_and_its_release(self):
+    decision = self.policy.try_form_quorum(_syncer_ts(2), 0.0)
+    self.assertEqual([mailbox.watermark for mailbox in self.channel.to_syncer], [2, 2])
+    self._quarantine(1)
+    self.policy.release_consumed(decision)
+    self.assertEqual(self.channel.to_syncer[0].watermark, 3)
+    self._assert_untouched_after_reset(1)
 
 
 class InitLearnerTest(absltest.TestCase):

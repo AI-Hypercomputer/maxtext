@@ -551,7 +551,11 @@ class SyncerPolicyBase(abc.ABC, Generic[ToSyncerT, ToLearnerT]):
   Mailbox watermarks:
     * `to_syncer[i]`: `release_handshakes` evicts the startup handshakes once the outer state is seeded; a decision
       evicts learner `i`'s envelopes older than the merged one (superseded, never pulled, including a handshake that
-      arrived after the seed), and `release_consumed` evicts the merged one once its fragment has been pulled.
+      arrived after the seed), and `release_consumed` evicts the merged one once its fragment has been pulled. Both move
+      the watermark under the membership lock, and only while learner `i` is online in the membership epoch the
+      decision was made in: a participant reset (`reset_participant`) follows `mark_learner_offline`, which takes that
+      lock, so no decision ever raises the watermark of a mailbox reset since its poll above a recovered learner's
+      restarted keys.
     * `to_learner[j]`: a decision for step `n` evicts updates older than `n - P + 1`, so once step `n` is delivered
       the last P updates (one sync cycle, every fragment once) stay.
   """
@@ -571,7 +575,8 @@ class SyncerPolicyBase(abc.ABC, Generic[ToSyncerT, ToLearnerT]):
     self._num_fragments = num_fragments
     self._budget = budget
     self._channel = channel
-    self._lock = threading.Lock()  # Guards `_offline` and `_epochs` against learner threads.
+    # Guards `_offline` and `_epochs` against learner threads, and the `to_syncer` watermark moves of decisions.
+    self._lock = threading.Lock()
     self._offline: set[int] = set()
     self._epochs = [0] * num_learners
     self._init_window_started: float | None = None  # When the startup quorum was first reached.
@@ -834,10 +839,17 @@ class SyncerPolicyBase(abc.ABC, Generic[ToSyncerT, ToLearnerT]):
   def release_consumed(self, decision: QuorumDecision[ToSyncerT]) -> None:
     """Evicts (and releases) the merged envelopes once their fragments have been pulled.
 
-    Without this call they are evicted by the next decision that merges a newer envelope of the same learner.
+    Without this call they are evicted by the next decision that merges a newer envelope of the same learner. A learner
+    that went offline since the decision keeps its watermark (see the class docstring).
     """
-    for learner_id, envelope in decision.participating_envelopes.items():
-      self._channel.to_syncer[learner_id].advance_watermark(envelope.order_key + 1)
+    with self._lock:
+      for learner_id, envelope in decision.participating_envelopes.items():
+        if self._in_epoch(learner_id, decision.membership_epochs[learner_id]):
+          self._channel.to_syncer[learner_id].advance_watermark(envelope.order_key + 1)
+
+  def _in_epoch(self, learner_id: int, epoch: int) -> bool:
+    """Whether learner `learner_id` is online in membership epoch `epoch`; call it holding `_lock`."""
+    return learner_id not in self._offline and self._epochs[learner_id] == epoch
 
   def _decide(
       self,
@@ -846,8 +858,13 @@ class SyncerPolicyBase(abc.ABC, Generic[ToSyncerT, ToLearnerT]):
       weighting_mode: WeightingMode,
       grace_wait_seconds: float,
       membership_epochs: tuple[int, ...],
+      peeked_epochs: tuple[int, ...],
   ) -> QuorumDecision[ToSyncerT]:
-    """Builds the decision merging `chosen` (learner_id -> envelope) and advances the mailbox watermarks."""
+    """Builds the decision merging `chosen` (learner_id -> envelope) and advances the mailbox watermarks.
+
+    `membership_epochs` are read after the poll peeked the mailboxes, `peeked_epochs` before: a learner whose epoch
+    changed in between keeps its watermark (see the class docstring).
+    """
     syncer_step = completed_steps(syncer_ts.vector_ts.syncer_step)
     fragment_id = fragment_for_syncer_step(syncer_step, self._num_fragments)
     weights = np.zeros((self._num_learners,), dtype=np.float32)
@@ -884,8 +901,10 @@ class SyncerPolicyBase(abc.ABC, Generic[ToSyncerT, ToLearnerT]):
     vector[self._num_learners] = syncer_step
     weights.flags.writeable = False  # The decision is shared with the outer step, telemetry and snapshots.
 
-    for learner_id, envelope in chosen.items():
-      self._channel.to_syncer[learner_id].advance_watermark(envelope.order_key)
+    with self._lock:
+      for learner_id, envelope in chosen.items():
+        if self._in_epoch(learner_id, peeked_epochs[learner_id]):
+          self._channel.to_syncer[learner_id].advance_watermark(envelope.order_key)
     evict_below = syncer_step - self._num_fragments + 1
     if evict_below > 0:
       for mailbox in self._channel.to_learner:

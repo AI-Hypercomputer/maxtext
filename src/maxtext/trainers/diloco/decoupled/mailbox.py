@@ -434,9 +434,11 @@ def _reset_participant(
 ) -> None:
   """Resets `to_syncer`, clears `to_learner` and notifies the syncer, completing all three even if a release() raises.
 
-  A recovered learner keeps its step numbering monotonic (its keys continue above every key it sent before), so
-  `to_syncer` can forget its watermark. Syncer steps are global, so `to_learner` keeps its watermark and dropped-key
-  history: a recovered learner whose donor is older than an update cleared here sees it via `has_evicted_since`.
+  A recovered learner's keys restart above what the syncer merged from it, possibly below keys it sent before, so
+  `to_syncer` forgets its watermark; a syncer policy never raises it again for a decision made before the reset, as long
+  as the learner was taken offline first (`policy.SyncerPolicyBase`). Syncer steps are global, so `to_learner` keeps its
+  watermark and dropped-key history: a recovered learner whose donor is older than an update cleared here sees it via
+  `has_evicted_since`.
   """
   try:
     to_syncer.reset()

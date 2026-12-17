@@ -234,7 +234,8 @@ class MinimumReadySyncerPolicy(SyncerPolicyBase[ToSyncerT, ToLearnerT]):
     self._decided_at = now
     grace_wait_seconds = max(0.0, now - grace_start)
     # Read after the mailboxes: each merged envelope was sent in its learner's epoch read here or an earlier one.
-    return self._decide(syncer_ts, ready, self._cfg.weighting_mode, grace_wait_seconds, self.membership_epochs)
+    membership_epochs = self.membership_epochs
+    return self._decide(syncer_ts, ready, self._cfg.weighting_mode, grace_wait_seconds, membership_epochs, epochs)
 
 
 class MinimumReadyLearnerPolicy(LearnerPolicyBase[ToSyncerT, ToLearnerT]):
