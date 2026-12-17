@@ -227,6 +227,13 @@ def _ag_latency_scope(latency_ns: int):
     yield
 
 
+def _weight_grad_dtype(w_local: jax.Array, fallback_dtype: Any) -> Any:
+  """Returns the gradient dtype for `w_local`, avoiding unscaled 8-bit float casts."""
+  if jnp.issubdtype(w_local.dtype, jnp.floating) and jnp.dtype(w_local.dtype).itemsize <= 1:
+    return fallback_dtype
+  return w_local.dtype
+
+
 def quantize_and_gather_weight(
     w_local: jax.Array,
     qtype: Any,
@@ -239,10 +246,10 @@ def quantize_and_gather_weight(
   """Quantizes a flat ``[rows_local, cols]`` weight shard and all-gathers it (QAG).
 
   Returns the ``[E, rows, cols]`` view of the gathered weight (a free bitcast of
-  the flat matrix), quantized to ``qtype`` when given, else in ``w_local``'s
-  dtype.
+  the flat matrix), quantized to ``qtype`` when given (skipping re-quantization
+  if ``w_local`` already has dtype ``qtype``), else in ``w_local``'s dtype.
   """
-  if qtype is not None:
+  if qtype is not None and w_local.dtype != qtype:
     w_local = static_quantize(w_local, qtype, scale)
   with _ag_latency_scope(latency_ns):
     gathered = _all_gather_rows(w_local, gather_axes)
@@ -250,12 +257,12 @@ def quantize_and_gather_weight(
 
 
 def reduce_scatter_weight_grad(dw_full: jax.Array, gather_axes: Sequence[str], w_local: jax.Array) -> jax.Array:
-  """Inverse of ``quantize_and_gather_weight`` for the weight gradient (in `w_local`'s dtype / shape)."""
+  """Inverse of ``quantize_and_gather_weight`` for the weight gradient (never casting to 8-bit float)."""
   dw = dw_full.reshape(-1, dw_full.shape[-1])
   dw = _reduce_scatter_rows(dw, gather_axes)
   if extra := set(_varying_axes(dw)) - set(_varying_axes(w_local)):
     dw = jax.lax.psum(dw, tuple(sorted(extra)))
-  return dw.reshape(w_local.shape).astype(w_local.dtype)
+  return dw.reshape(w_local.shape).astype(_weight_grad_dtype(w_local, dw_full.dtype))
 
 
 def reduce_scatter_split_wi_grad(
@@ -270,7 +277,7 @@ def reduce_scatter_split_wi_grad(
   dwi = jnp.concatenate([dwi_0, dwi_1], axis=-1)
   if extra := set(_varying_axes(dwi)) - set(_varying_axes(wi_local)):
     dwi = jax.lax.psum(dwi, tuple(sorted(extra)))
-  return dwi.reshape(wi_local.shape).astype(wi_local.dtype)
+  return dwi.reshape(wi_local.shape).astype(_weight_grad_dtype(wi_local, dw_0.dtype))
 
 
 def dense_topk_sorted_tokens(num_tokens: int, top_k: int) -> jax.Array:
@@ -876,7 +883,7 @@ def _kernel_bwd(
             dwi_1_ = _rs_wi_half(dw_1_)
             assert dwi_1_ is not None
             dwi_ = jnp.concatenate([dwi_0_, dwi_1_], axis=-1)
-            dw_gate_: Any = dwi_.reshape(wi_local.shape).astype(wi_local.dtype)
+            dw_gate_: Any = dwi_.reshape(wi_local.shape).astype(_weight_grad_dtype(wi_local, p.grad_dtype))
           else:
             dwi_1_ = None
             dw_gate_ = (dw_0_, dw_1_)

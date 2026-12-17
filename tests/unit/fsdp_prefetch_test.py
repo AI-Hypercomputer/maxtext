@@ -3161,6 +3161,18 @@ class FsdpPrefetchFp8WeightQagTest(unittest.TestCase):
     self.assertFalse(eligible(("DeepSeekMoeBlock_0", "A_log"), w_3d, s_2d, mesh, ("A_log",)))
     self.assertFalse(eligible(("DeepSeekMoeBlock_0", "wi_0"), w_3d, s_2d, mesh, ("DeepSeekMoeBlock_0",)))
 
+    # Fused-gmm3d zero-copy FP8 passthrough leaf matcher: routed `wi`/`wo` only.
+    is_gmm3d_leaf = fsdp_prefetch._is_fused_gmm3d_fp8_leaf  # pylint: disable=protected-access
+    self.assertTrue(is_gmm3d_leaf(("moe_block", "wi")))
+    self.assertTrue(is_gmm3d_leaf(("moe_block", "wo")))
+    self.assertTrue(is_gmm3d_leaf(("MoeBlock_0", "wi", "value")))
+    self.assertTrue(is_gmm3d_leaf(("wo",)))
+    self.assertFalse(is_gmm3d_leaf(("mlp", "wo", "kernel")))
+    self.assertFalse(is_gmm3d_leaf(("shared_experts", "wi")))
+    self.assertFalse(is_gmm3d_leaf(("moe_block", "gate", "kernel")))
+    self.assertFalse(is_gmm3d_leaf(("self_attention", "out", "kernel")))
+    self.assertFalse(is_gmm3d_leaf(()))
+
 
 class FsdpPrefetchCommonTest(unittest.TestCase):
   """Tests for extracted shared helpers in maxtext.layers.fsdp_prefetch_common."""

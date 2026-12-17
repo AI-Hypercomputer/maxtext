@@ -7068,6 +7068,14 @@ class RoutedMoE(nnx.Module):
           save_reduce_meta=False if use_ep else _save_packed_routing_maps(self.config),
           use_reference=use_reference,
       )
+      for w_name, w_arr in (("wi_fused", wi_fused), ("wo", wo)):
+        if ctypes.is_fp8_dtype(w_arr.dtype) and (weight_qtype is None or w_arr.dtype != weight_qtype):
+          raise ValueError(
+              f"moe_use_fused_gmm3d received FP8 {w_name} with dtype {w_arr.dtype}, "
+              f"which does not match expected weight_qtype={weight_qtype}."
+          )
+      wi_in = wi_fused if (weight_qtype is not None and wi_fused.dtype == weight_qtype) else wi_fused.astype(self.dtype)
+      wo_in = wo if (weight_qtype is not None and wo.dtype == weight_qtype) else wo.astype(self.dtype)
       if use_ep:
         tc_routing = routing.tc_routing
         cap = tc_routing.token_ids_sorted.shape[0]
@@ -7076,8 +7084,8 @@ class RoutedMoE(nnx.Module):
         y3d = quantizations.without_qwix_interception(moe_fused_gmm3d.fused_moe_experts_ep)(
             params,
             x_local_3d,
-            wi_fused.astype(self.dtype),
-            wo.astype(self.dtype),
+            wi_in,
+            wo_in,
             w_rows[:, None],
             tc_routing.token_ids_sorted,
             routing.local_group_sizes.astype(jnp.int32),
@@ -7120,8 +7128,8 @@ class RoutedMoE(nnx.Module):
       y2d = quantizations.without_qwix_interception(moe_fused_gmm3d.fused_moe_experts)(
           params,
           jnp.reshape(x_tokens, (num_tokens, emb_dim)).astype(self.dtype),
-          wi_fused.astype(self.dtype),
-          wo.astype(self.dtype),
+          wi_in,
+          wo_in,
           sorted_coeffs,
           sort_indices,
           routing.group_sizes.astype(jnp.int32),
@@ -10363,6 +10371,8 @@ class RoutedMoE(nnx.Module):
           # gmm_v2 only natively broadcasts per-output-channel (N-axis) scales.
           per_channel_scale = scale.reshape(scale.shape[0], 1, -1)
           return qpl.QArray(qvalue=kernel, scale=per_channel_scale)
+      if getattr(cfg, "moe_use_fused_gmm3d", False) and scale is None and ctypes.is_fp8_dtype(kernel.dtype):
+        return kernel
       return linears.dequantize_weight(kernel, scale, self.dtype)
 
     def _maybe_native_fused_weight(kernel, scale):

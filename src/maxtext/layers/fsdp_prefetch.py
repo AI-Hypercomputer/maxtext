@@ -387,8 +387,9 @@ _PrefetchCtx = collections.namedtuple(
         "metadata_axis_name",
         "fp8_weight_qag_scale",
         "unquantized_modules",
+        "moe_use_fused_gmm3d",
     ],
-    defaults=(frozenset(), True, "layers", 0.0, ()),
+    defaults=(frozenset(), True, "layers", 0.0, (), False),
 )
 
 _FP8_QAG_EXCLUDED_EXACT = frozenset({"gate", "router", "shared_expert_gate"})
@@ -433,6 +434,14 @@ def _fp8_qag_eligible(names, p, s, mesh, unquantized_modules=()):
     if common_types.is_module_unquantized(cfg, dotted) or any(common_types.is_module_unquantized(cfg, k) for k in names):
       return False
   return True
+
+
+def _is_fused_gmm3d_fp8_leaf(names):
+  """Whether a parameter path names a routed-expert `wi` or `wo` weight consumed by `moe_use_fused_gmm3d`."""
+  trimmed = names[:-1] if names and names[-1] == "value" else names
+  if not trimmed or any("shared" in k.lower() for k in trimmed):
+    return False
+  return trimmed[-1] in ("wi", "wo")
 
 
 # Primitives that pass their (single) operand through unchanged. A remat residual produced only by a
@@ -599,12 +608,15 @@ def _prefetch_setup(
   ]
 
   fp8_qag_indices = set()
+  fp8_passthrough_indices = set()
   if ctx.fp8_weight_qag_scale > 0.0:
     path_leaves, _ = jax.tree_util.tree_flatten_with_path(params)
     for idx, ((path, p), s) in enumerate(zip(path_leaves, layer_shardings)):
       names = tuple(_path_key_str(k) for k in path)
       if _fp8_qag_eligible(names, p, s, ctx.mesh, ctx.unquantized_modules):
         fp8_qag_indices.add(idx)
+        if ctx.moe_use_fused_gmm3d and _is_fused_gmm3d_fp8_leaf(names):
+          fp8_passthrough_indices.add(idx)
 
   def _to_fp8_qag(arr):
     fmax = float(jnp.finfo(jnp.float8_e4m3fn).max)
@@ -755,14 +767,14 @@ def _prefetch_setup(
   remat_layer = jax.checkpoint(layer_pure, policy=ctx.remat_policy, prevent_cse=ctx.prevent_cse)
 
   def _unpack_fp8_weights(w):
-    """Dequantizes FP8-QAG weights back to their original dtypes inside the layer body."""
+    """Dequantizes FP8-QAG weights back to their original dtypes, keeping fused-gmm3d `wi`/`wo` in FP8."""
     if not fp8_qag_indices:
       return w
     w_scale = jnp.asarray(ctx.fp8_weight_qag_scale, jnp.float32)
     leaves, treedef = jax.tree_util.tree_flatten(w)
     out = []
     for idx, x in enumerate(leaves):
-      if idx in fp8_qag_indices and x.dtype == jnp.float8_e4m3fn:
+      if idx in fp8_qag_indices and idx not in fp8_passthrough_indices and x.dtype == jnp.float8_e4m3fn:
         out.append((x.astype(jnp.float32) * w_scale).astype(params_leaves[idx].dtype))
       else:
         out.append(x)
@@ -1066,7 +1078,9 @@ def _custom_vjp_prefetch_pipeline_bwd(graphdef, length, ctx, res, g_out):
     d_leaves = jax.tree_util.tree_leaves(dw_tree)
     flags = rs_fn.tag_flags(d_leaves) if which != "all" else [None] * len(d_leaves)
     out = [
-        jax.lax.dynamic_update_index_in_dim(a, d, idx, axis=0) if which == "all" or (which == "tagged") == f else a
+        jax.lax.dynamic_update_index_in_dim(a, d.astype(a.dtype), idx, axis=0)
+        if which == "all" or (which == "tagged") == f
+        else a
         for a, d, f in zip(acc_leaves, d_leaves, flags)
     ]
     return jax.tree_util.tree_unflatten(treedef, out)
@@ -1387,6 +1401,7 @@ def _prepare_prefetch_call(
       metadata_axis_name=metadata_axis_name,
       fp8_weight_qag_scale=fp8_weight_qag_scale,
       unquantized_modules=unquantized_modules,
+      moe_use_fused_gmm3d=bool(getattr(config, "moe_use_fused_gmm3d", False)),
   )
   return graphdef, tuple(params_leaves), tuple(state_leaves), diff_args_leaves, diff_kwargs_leaves, ctx
 

@@ -258,7 +258,7 @@ def _custom_vjp_nested_prefetch_pipeline_bwd(graphdefs, length, ctxs, sizes, res
     if i not in layouts:
       layouts[i] = layout_fns[i](y, w, layer_state)
     g, dw = layer_vjp_fns[i](y, w, layer_state, g, saved_k, layouts[i])
-    return g, rs_fns[i](dw)
+    return g, jax.tree.map(lambda d, p: d.astype(p.dtype), rs_fns[i](dw), params[i])
 
   def body(carry, xs):
     g, w, y_cur = carry  # `w`: this block's gathered last sub-layer; `y_cur`: its prefetched offloaded input.

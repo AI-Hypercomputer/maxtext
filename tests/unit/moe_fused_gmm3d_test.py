@@ -50,6 +50,7 @@ from maxtext.common.common_types import DecoderBlockType
 from maxtext.configs import pyconfig
 from maxtext.configs import types as config_types
 from maxtext.kernels.ragged import ragged_sort_tc
+from maxtext.layers import fsdp_prefetch
 from maxtext.layers import moe
 from maxtext.layers import moe_fused_gmm3d
 from maxtext.layers.initializers import nd_dense_init
@@ -1205,6 +1206,196 @@ class FusedGmm3dRoutedMoeTest(parameterized.TestCase):
       with self.subTest(bad_overrides=bad_overrides):
         with self.assertRaises(ValueError):
           _make_config(True, "float32", False, **{**ep_overrides, **bad_overrides})
+
+  def test_prequantized_fp8_weights_zero_copy_passthrough_and_grad_parity(self):
+    """Pre-quantized FP8 `wi`/`wo` skip double-scaling, avoid FP8 grads, and match end-to-end via `fsdp_prefetch`."""
+    k0, k1, k2, k3, kc = jax.random.split(jax.random.PRNGKey(2027), 5)
+    num_tokens = 128
+    dtype = jnp.bfloat16
+    scale = 224.0 / float(jnp.finfo(jnp.float8_e4m3fn).max)
+    x = jax.random.normal(k0, (num_tokens, _D), dtype)
+    wi_bf16 = (0.5 * jax.random.normal(k1, (_E * _D, 2 * _F), jnp.float32)).astype(dtype)
+    wo_bf16 = (0.5 * jax.random.normal(k2, (_E * _F, _D), jnp.float32)).astype(dtype)
+    wi_fp8 = moe_fused_gmm3d.static_quantize(wi_bf16, jnp.float8_e4m3fn, scale)
+    wo_fp8 = moe_fused_gmm3d.static_quantize(wo_bf16, jnp.float8_e4m3fn, scale)
+    weights, sort_indices, group_sizes, _ = _random_routing(k3, num_tokens, _E, _K)
+    cot = jax.random.normal(kc, (num_tokens, _D), jnp.float32)
+
+    # 1) quantize_and_gather_weight skips static_quantize when w_local is already qtype (no double scaling).
+    q_from_bf16 = moe_fused_gmm3d.quantize_and_gather_weight(wi_bf16, jnp.float8_e4m3fn, scale, (), (_E, _D, 2 * _F))
+    q_from_fp8 = moe_fused_gmm3d.quantize_and_gather_weight(wi_fp8, jnp.float8_e4m3fn, scale, (), (_E, _D, 2 * _F))
+    np.testing.assert_array_equal(np.asarray(q_from_fp8, np.float32), np.asarray(q_from_bf16, np.float32))
+    # Sanity check: scaling twice (casting raw FP8 to bf16 and quantizing again) would differ.
+    q_double = moe_fused_gmm3d.quantize_and_gather_weight(
+        wi_fp8.astype(dtype), jnp.float8_e4m3fn, scale, (), (_E, _D, 2 * _F)
+    )
+    self.assertFalse(np.array_equal(np.asarray(q_double, np.float32), np.asarray(q_from_bf16, np.float32)))
+
+    # 2) reduce_scatter_weight_grad & reduce_scatter_split_wi_grad never cast gradients to float8.
+    dw_full = jax.random.normal(k1, (_E, _D, 2 * _F), dtype)
+    rs_fp8 = moe_fused_gmm3d.reduce_scatter_weight_grad(dw_full, (), wi_fp8)
+    rs_bf16 = moe_fused_gmm3d.reduce_scatter_weight_grad(dw_full, (), wi_bf16)
+    self.assertEqual(rs_fp8.dtype, dtype)
+    np.testing.assert_array_equal(np.asarray(rs_fp8, np.float32), np.asarray(rs_bf16, np.float32))
+    rs_split_fp8 = moe_fused_gmm3d.reduce_scatter_split_wi_grad(dw_full[..., :_F], dw_full[..., _F:], (), wi_fp8)
+    rs_split_bf16 = moe_fused_gmm3d.reduce_scatter_split_wi_grad(dw_full[..., :_F], dw_full[..., _F:], (), wi_bf16)
+    self.assertEqual(rs_split_fp8.dtype, dtype)
+    np.testing.assert_array_equal(np.asarray(rs_split_fp8, np.float32), np.asarray(rs_split_bf16, np.float32))
+
+    # 3) End-to-end jax.value_and_grad parity on fused_moe_experts with pre-quantized FP8 weights.
+    for split_dw in (True, False):
+      with self.subTest(split_dw_gate=split_dw):
+        params = moe_fused_gmm3d.FusedGmm3dParams(
+            num_experts=_E,
+            top_k=_K,
+            emb_dim=_D,
+            mlp_dim=_F,
+            act_qtype=jnp.float8_e4m3fn,
+            weight_qtype=jnp.float8_e4m3fn,
+            bwd_qtype=jnp.float8_e5m2,
+            act_scale=scale,
+            weight_scale=scale,
+            compute_dtype=dtype,
+            grad_dtype=dtype,
+            split_dw_gate=split_dw,
+            use_reference=True,
+        )
+
+        def loss_fn(x_, wi_, wo_, w_, p_=params):
+          sorted_coeffs = w_.reshape(-1, 1)[sort_indices]
+          y = moe_fused_gmm3d.fused_moe_experts(p_, x_, wi_, wo_, sorted_coeffs, sort_indices, group_sizes)
+          return jnp.sum(y.astype(jnp.float32) * cot), y
+
+        vg = jax.jit(jax.value_and_grad(loss_fn, argnums=(0, 1, 2, 3), has_aux=True))
+        (_, y_ref), (dx_ref, dwi_ref, dwo_ref, dw_ref) = vg(x, wi_bf16, wo_bf16, weights)
+        (_, y_fp8), (dx_fp8, dwi_fp8, dwo_fp8, dw_fp8) = vg(x, wi_fp8, wo_fp8, weights)
+        self.assertEqual(dwi_fp8.dtype, dtype)
+        self.assertEqual(dwo_fp8.dtype, dtype)
+        np.testing.assert_array_equal(np.asarray(y_fp8, np.float32), np.asarray(y_ref, np.float32))
+        np.testing.assert_array_equal(np.asarray(dx_fp8, np.float32), np.asarray(dx_ref, np.float32))
+        np.testing.assert_array_equal(np.asarray(dwi_fp8, np.float32), np.asarray(dwi_ref, np.float32))
+        np.testing.assert_array_equal(np.asarray(dwo_fp8, np.float32), np.asarray(dwo_ref, np.float32))
+        np.testing.assert_array_equal(np.asarray(dw_fp8, np.float32), np.asarray(dw_ref, np.float32))
+
+    # 4) End-to-end RoutedMoE + fsdp_prefetch (prefetch_fsdp_fp8_weights=True) zero-copy FP8 passthrough.
+    cfg_base = _make_config(
+        True,
+        "bfloat16",
+        True,
+        weight_dtype="float32",
+        shard_mode="explicit",
+        shard_embed_moe_on_fsdp=False,
+        prefetch_fsdp_weights=True,
+        prefetch_fsdp_fp8_weights=False,
+        param_scan_axis=0,
+        max_target_length=16,
+    )
+    mesh = Mesh(
+        maxtext_utils.create_device_mesh(cfg_base),
+        cfg_base.mesh_axes,
+        axis_types=(jax.sharding.AxisType.Explicit,) * len(cfg_base.mesh_axes),
+    )
+
+    def build_stacked(cfg, n_layers):
+      batch_size = int(cfg.per_device_batch_size) * jax.device_count()
+      with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+        layers = []
+        for idx in range(n_layers):
+          layer = moe.RoutedMoE(
+              config=cfg,
+              num_experts=cfg.num_experts,
+              num_experts_per_tok=cfg.num_experts_per_tok,
+              mesh=mesh,
+              kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+              kernel_axes=("embed", "mlp"),
+              intermediate_dim=cfg.moe_mlp_dim,
+              dtype=cfg.dtype,
+              weight_dtype=cfg.weight_dtype,
+              rngs=nnx.Rngs(params=idx),
+          )
+          dummy = jax.device_put(
+              jnp.zeros((batch_size, cfg.max_target_length, _D), cfg.dtype),
+              jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("fsdp", None, None)),
+          )
+          q_layer = qwix.quantize_model(layer, qwix.QtProvider(_fp8_rule(cfg)), dummy)
+          nnx.pop(q_layer, nnx.Intermediate)
+          layers.append(q_layer)
+        gdef, _, _ = nnx.split(layers[0], nnx.Param, ...)
+        stacked_p = jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *[nnx.state(l, nnx.Param) for l in layers])
+        stacked_s = jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *[nnx.split(l, nnx.Param, ...)[2] for l in layers])
+      return gdef, stacked_p, stacked_s
+
+    def run_prefetch(cfg, gdef, p_tree, s_tree, x_in, cot_in, n_layers):
+      def loss(p_, x_):
+        y, _, _ = fsdp_prefetch.apply_layers_with_fsdp_prefetch(
+            nnx.merge(gdef, p_, s_tree), x_, length=n_layers, mesh=mesh, config=cfg
+        )
+        return jnp.sum(y.astype(jnp.float32) * cot_in), y
+
+      def _shard_param(path, v):
+        key = jax.tree_util.keystr(path)
+        pspec = (
+            jax.sharding.PartitionSpec(None, "fsdp", None)
+            if ("'wi'" in key or "'wo'" in key)
+            else jax.sharding.PartitionSpec()
+        )
+        return jax.device_put(v, jax.sharding.NamedSharding(mesh, pspec))
+
+      with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+        p_sh = jax.tree_util.tree_map_with_path(_shard_param, p_tree)
+        x_sh = jax.device_put(x_in, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("fsdp", None, None)))
+        vg = jax.jit(jax.value_and_grad(loss, argnums=(0, 1), has_aux=True))
+        lowered = vg.lower(p_sh, x_sh)
+        hlo = lowered.as_text("hlo")
+        (_, y), (gp, gx) = lowered.compile()(p_sh, x_sh)
+      return np.asarray(y, np.float32), _state_dict(gp), np.asarray(gx, np.float32), hlo
+
+    for weight_dtype, n_layers in (("float32", 6), ("bfloat16", 2)):
+      with self.subTest(weight_dtype=weight_dtype):
+        cfg_off = _make_config(
+            True,
+            "bfloat16",
+            True,
+            weight_dtype=weight_dtype,
+            shard_mode="explicit",
+            shard_embed_moe_on_fsdp=False,
+            prefetch_fsdp_weights=True,
+            prefetch_fsdp_fp8_weights=False,
+            param_scan_axis=0,
+            max_target_length=16,
+        )
+        cfg_on = _make_config(
+            True,
+            "bfloat16",
+            True,
+            weight_dtype=weight_dtype,
+            shard_mode="explicit",
+            shard_embed_moe_on_fsdp=False,
+            prefetch_fsdp_weights=True,
+            prefetch_fsdp_fp8_weights=True,
+            param_scan_axis=0,
+            max_target_length=16,
+        )
+        gdef_off, p_off, s_off = build_stacked(cfg_off, n_layers)
+        gdef_on, p_on, s_on = build_stacked(cfg_on, n_layers)
+        batch = int(cfg_off.per_device_batch_size) * jax.device_count()
+        x_in = jax.random.normal(k0, (batch, cfg_off.max_target_length, _D), jnp.bfloat16)
+        cot_in = jax.random.normal(kc, x_in.shape, jnp.float32)
+
+        y_off, gp_off, gx_off, hlo_off = run_prefetch(cfg_off, gdef_off, p_off, s_off, x_in, cot_in, n_layers)
+        y_on, gp_on, gx_on, hlo_on = run_prefetch(cfg_on, gdef_on, p_on, s_on, x_in, cot_in, n_layers)
+        self.assertNotRegex(hlo_off, r"f8e4m3fn\[[^\]]+\].*all-gather")
+        self.assertRegex(hlo_on, r"f8e4m3fn\[[^\]]+\].*all-gather")
+        if n_layers >= 6:
+          self.assertRegex(hlo_on, r"f8e4m3fn\[[^\]]+\][^\n]*\bwhile\(")
+        # Outputs and gradients match closely (identical FP8 weight quantization scale) and preserve master dtypes.
+        self.assertLess(_rel_err(y_on, y_off), 1e-2)
+        self.assertLess(_rel_err(gx_on, gx_off), 1e-2)
+        for k, v_off in gp_off.items():
+          v_on = gp_on[k]
+          self.assertEqual(v_on.dtype, v_off.dtype, f"dtype mismatch for {k}")
+          self.assertNotEqual(v_on.dtype, jnp.float8_e4m3fn, f"unexpected fp8 grad for {k}")
+          self.assertLess(_rel_err(v_on, v_off), 2e-2, f"grad mismatch for {k}")
 
 
 if __name__ == "__main__":
