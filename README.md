@@ -48,6 +48,7 @@ See our guide on running MaxText in decoupled mode, without any GCP dependencies
 
 ## 🔥 Latest news 🔥
 
+- [December 16, 2026] **Model deprecation notice:** 23 legacy model configs (GPT-3, Gemma 1/2, Llama 2/3, Mistral 7B, Mixtral 8x7B/8x22B, DeepSeek V2, and Qwen 2.5) have been moved to [`src/maxtext/configs/models/deprecated/`](https://github.com/AI-Hypercomputer/maxtext/tree/main/src/maxtext/configs/models/deprecated/). Passing `model_name=<model>` still works via automatic fallback with a `DeprecationWarning`. See the full list and recommended replacements in [Deprecated Model Configs](https://github.com/AI-Hypercomputer/maxtext/blob/main/docs/reference/models/tiering.md#deprecated-model-configs).
 - [December 11, 2026] Muse-Spark-Open-816B-A42B (text) is now supported. See the [user guide](https://github.com/AI-Hypercomputer/maxtext/blob/main/tests/end_to_end/tpu/muse_spark/Run_Muse_Spark.md) for checkpoint conversion, pre-training, fine-tuning, and decoding details.
 - [November 18, 2026] Kimi-K3 (2.8T total, 104B active) is now supported: a hybrid of Kimi Delta Attention (KDA) linear attention and MLA, with a latent MoE (896 experts), Attention Residuals, scanned layers, and an optional tokamax KDA kernel (`kda_kernel=tokamax`). Try the [kimi-k3](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/maxtext/configs/models/kimi-k3.yml) config.
 - [November 13, 2026] GLM-5.1 (744B) and GLM-5.2 (744B) with Cross-Layer IndexShare are now supported. See the [GLM-5.1 & GLM-5.2 model card](https://github.com/AI-Hypercomputer/maxtext/blob/main/docs/reference/models/glm5.md) for checkpoint conversion, pre-training, unrolling, and decoding details.
@@ -145,21 +146,21 @@ MaxText aims to provide you with the best OSS models, whether as a reference imp
 - Google
   - Gemma 4 (26B MoE, 31B Dense)
   - Gemma 3 (4B, 12B, 27B)
-  - Gemma 2 (2B, 9B, 27B)
-  - Gemma 1 (2B, 7B)
+  - Gemma 2 (2B, 9B, 27B) *(deprecated)*
+  - Gemma 1 (2B, 7B) *(deprecated)*
 - Alibaba
   - Qwen 3.8 MoE (2.4T)
   - Qwen 3.5 MoE (35B, 397B)
   - Qwen 3 Next (80B)
   - Qwen 3 MoE (30B, 235B), Qwen 3 MoE 2507 (235B, 480B)
   - Qwen 3 Dense (0.6B, 1.7B, 4B, 8B, 14B, 32B)
-  - Qwen 2.5 (1.5B, 7B, 14B)
+  - Qwen 2.5 (1.5B, 7B, 14B) *(deprecated)*
 - DeepSeek AI
   - DeepSeek V4 (284B Flash, 1600B Pro)
   - DeepSeek V3.2 (671B)
   - DeepSeek V3.1 (671B)
   - DeepSeek V3 0324 (671B), DeepSeek R1 0528 (671B)
-  - DeepSeek V2 (16B, 236B)
+  - DeepSeek V2 (16B, 236B) *(deprecated)*
 - Moonshot AI
   - Kimi K3 (2.8T)
   - Kimi K2 (1T), Kimi K2-Thinking (1T)
@@ -169,16 +170,18 @@ MaxText aims to provide you with the best OSS models, whether as a reference imp
 - Meta
   - Muse Spark Open (816B-A42B, text)
   - Llama 4 Scout (109B) & Maverick (400B)
-  - Llama 3.3 (70B), 3.1 (8B, 70B, 405B), 3.0 (8B, 70B, 405B)
-  - Llama 2 (7B, 13B, 70B)
+  - Llama 3.3 (70B), 3.1 (8B, 70B, 405B), 3.0 (8B, 70B, 405B, *deprecated*)
+  - Llama 2 (7B, 13B, 70B) *(deprecated)*
 - OpenAI
   - GPT-OSS (20B, 120B)
-  - GPT3 (52K, 6B, 22B, 175B)
+  - GPT3 (52K, 6B, 22B, 175B) *(deprecated)*
 - Mistral AI
-  - Mixtral (8x7B, 8x22B)
-  - Mistral (7B)
+  - Mixtral (8x7B, 8x22B) *(deprecated)*
+  - Mistral (7B) *(deprecated)*
 - Diffusion Models
   - See [MaxDiffusion](https://github.com/AI-Hypercomputer/maxdiffusion) (LTXV, Wan 2.1, Flux, SDXL, etc)
+
+> **Note:** Models marked *deprecated* have had their configs moved to [`src/maxtext/configs/models/deprecated/`](https://github.com/AI-Hypercomputer/maxtext/tree/main/src/maxtext/configs/models/deprecated/) (still resolved automatically with a `DeprecationWarning`). See [Deprecated Model Configs](https://github.com/AI-Hypercomputer/maxtext/blob/main/docs/reference/models/tiering.md#deprecated-model-configs) for recommended replacements.
 
 ## Get involved
 
