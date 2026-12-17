@@ -17,6 +17,10 @@
 # These tests directly exercise the private checkpoint compatibility helper.
 # pylint: disable=protected-access
 
+import sys
+from types import ModuleType
+from unittest import mock
+
 from maxtext.layers import moe
 
 
@@ -97,3 +101,33 @@ def test_te_moe_weight_layout_is_omitted_for_older_signature():
     pass
 
   assert not moe._get_te_moe_weight_layout_kwargs(te_moe)
+
+
+def test_te_moe_dispatch_quantizer_enabled_for_mxfp8_aligned_hidden():
+  def te_moe(*, dispatch_quantizer=None):
+    del dispatch_quantizer
+
+  sentinel_q = object()
+  qset = mock.Mock(x=sentinel_q)
+  fake_qmod = ModuleType("transformer_engine.jax.quantize")
+  fake_qmod.ScalingMode = mock.Mock(MXFP8_1D_SCALING="mxfp8_1d")
+  fake_qmod.QuantizerFactory = mock.Mock()
+  fake_qmod.QuantizerFactory.create_set.return_value = qset
+
+  with mock.patch.dict(sys.modules, {"transformer_engine.jax.quantize": fake_qmod}):
+    kwargs = moe._get_te_moe_dispatch_quantizer_kwargs(te_moe, "te_mxfp8", 7168)
+
+  assert kwargs == {"dispatch_quantizer": sentinel_q}
+  fake_qmod.QuantizerFactory.create_set.assert_called_once()
+
+
+def test_te_moe_dispatch_quantizer_omitted_when_unaligned_or_non_mxfp8_or_legacy():
+  def te_moe(*, dispatch_quantizer=None):
+    del dispatch_quantizer
+
+  def legacy_te_moe():
+    pass
+
+  assert not moe._get_te_moe_dispatch_quantizer_kwargs(te_moe, "te_mxfp8", 7000)
+  assert not moe._get_te_moe_dispatch_quantizer_kwargs(te_moe, "te_no_quant", 7168)
+  assert not moe._get_te_moe_dispatch_quantizer_kwargs(legacy_te_moe, "te_mxfp8", 7168)
