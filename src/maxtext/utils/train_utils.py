@@ -322,18 +322,50 @@ def jit_train_step(
   return p_train_step
 
 
-def jit_eval_step(config, model, state_mesh_shardings, data_sharding, eval_step):
+def jit_eval_step(config, model, state_mesh_shardings, data_sharding, eval_step, mesh=None):
   """Returns a JIT-compiled eval step function."""
   batch_data_sharding = _jit_batch_sharding(config, data_sharding)
-  (
-      functional_eval,
-      in_shardings,
-      out_shardings,
-      static_argnums,
-      donate_argnums,
-  ) = maxtext_utils.get_functional_eval_with_signature(
-      eval_step, batch_data_sharding, state_mesh_shardings, model, config
-  )
+  if config.enable_diloco:
+    if not isinstance(state_mesh_shardings, diloco.DiLoCoTrainState):
+      raise TypeError(
+          f"enable_diloco requires state_mesh_shardings to be a DiLoCoTrainState, got {type(state_mesh_shardings)}."
+      )
+    inner_eval_step = functools.partial(eval_step, model, config)
+    if bool(getattr(config, "selective_host_offload", False)):
+      # Strip the leading 'diloco' axis from inner_state shardings so offload sees single-replica shardings.
+      inner_state_shardings = jax.tree_util.tree_map(
+          lambda s: (
+              s.update(spec=jax.sharding.PartitionSpec(*s.spec[1:]))
+              if isinstance(s, jax.sharding.NamedSharding) and s.spec and s.spec[0] == "diloco"
+              else s
+          ),
+          state_mesh_shardings.inner_state,
+      )
+      eval_param_shardings = getattr(inner_state_shardings, "model", None)
+      if eval_param_shardings is not None:
+        from maxtext.m3.infra import offload as m3_offload  # pylint: disable=import-outside-toplevel
+
+        def _wrapped_inner_eval(inner_state, inner_batch, _fn=inner_eval_step, _shd=eval_param_shardings):
+          with m3_offload.active_param_shardings(_shd):
+            return _fn(inner_state, inner_batch)
+
+        inner_eval_step = _wrapped_inner_eval
+    functional_eval = diloco.build_diloco_eval_step(config, inner_eval_step, mesh=mesh)
+    batch_sharding = sharding.get_input_batch_sharding(config, batch_data_sharding)
+    in_shardings = (state_mesh_shardings, batch_sharding)
+    out_shardings = None
+    static_argnums = ()
+    donate_argnums = ()
+  else:
+    (
+        functional_eval,
+        in_shardings,
+        out_shardings,
+        static_argnums,
+        donate_argnums,
+    ) = maxtext_utils.get_functional_eval_with_signature(
+        eval_step, batch_data_sharding, state_mesh_shardings, model, config
+    )
 
   p_eval_step = None
   if config.compiled_trainstep_file == "":
@@ -416,7 +448,7 @@ def jit_train_and_eval_step(
   )
   p_eval_step = None
   if eval_data_iterator:
-    p_eval_step = jit_eval_step(config, model, state_mesh_shardings, data_sharding_for_eval, eval_step)
+    p_eval_step = jit_eval_step(config, model, state_mesh_shardings, data_sharding_for_eval, eval_step, mesh=mesh)
 
   return p_train_step, p_eval_step
 

@@ -106,6 +106,56 @@ def extract_per_island_metrics(metrics: PyTree, num_diloco_replicas: int) -> PyT
   return default_metrics
 
 
+def aggregate_eval_metrics(metrics: PyTree) -> PyTree:
+  """Aggregates per-replica evaluation metrics across the `diloco` axis.
+
+  Additive totals (`evaluation/total_loss`, `evaluation/total_weights`, and integer
+  `evaluation/moe_dropless_fallback_layers` counts) are summed across replicas, and the
+  weighted `evaluation/loss` is recomputed from the summed loss and weights. Boolean
+  overflow flags are OR-reduced via int32 sum to avoid bool reduction issues in drjax.
+  Remaining per-replica scalar metrics are averaged across replicas.
+  """
+  if not isinstance(metrics, dict):
+    return jax.tree.map(lambda x: drjax.reduce_mean(x) if hasattr(x, "shape") and len(x.shape) > 0 else x, metrics)
+
+  sum_keys = frozenset(
+      {
+          "evaluation/total_loss",
+          "evaluation/total_weights",
+          "evaluation/moe_dropless_fallback_layers",
+      }
+  )
+
+  def _reduce_leaf(x, *, op: str):
+    if not hasattr(x, "shape") or len(x.shape) == 0:
+      return x
+    if op == "sum":
+      return drjax.reduce_sum(x)
+    if op == "any":
+      return drjax.reduce_sum(x.astype(jnp.int32)) > 0
+    return drjax.reduce_mean(x)
+
+  aggregated = {}
+  for key, value in metrics.items():
+    if key == "scalar" and isinstance(value, dict):
+      scalar_out = {}
+      for s_key, s_val in value.items():
+        if s_key in sum_keys:
+          scalar_out[s_key] = _reduce_leaf(s_val, op="sum")
+        else:
+          scalar_out[s_key] = _reduce_leaf(s_val, op="mean")
+      if "evaluation/total_loss" in scalar_out and "evaluation/total_weights" in scalar_out:
+        scalar_out["evaluation/loss"] = scalar_out["evaluation/total_loss"] / jnp.maximum(
+            scalar_out["evaluation/total_weights"], 1e-9
+        )
+      aggregated["scalar"] = scalar_out
+    elif key == "has_moe_overflow":
+      aggregated[key] = _reduce_leaf(value, op="any")
+    else:
+      aggregated[key] = jax.tree.map(lambda x: _reduce_leaf(x, op="mean"), value)
+  return aggregated
+
+
 def split_mesh_along_axis(mesh: jax.sharding.Mesh, axis_name: str = "diloco") -> list[jax.sharding.Mesh]:
   """Splits `mesh` into one submesh per index of `axis_name`, each without that axis.
 

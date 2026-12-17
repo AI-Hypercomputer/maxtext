@@ -12180,6 +12180,13 @@ class MaxTextConfig(
       self.dcn_parallelism[diloco_idx] = self.dcn_diloco_parallelism
     self.num_diloco_replicas = int(self.ici_diloco_parallelism * self.dcn_diloco_parallelism)
 
+    if self.enable_diloco and self.eval_interval > 0:
+      if self.global_batch_size_to_load_eval % self.num_diloco_replicas != 0:
+        raise ValueError(
+            f"global_batch_size_to_load_eval ({self.global_batch_size_to_load_eval}) must be divisible by "
+            f"num_diloco_replicas ({self.num_diloco_replicas}) when enable_diloco=True and eval_interval > 0."
+        )
+
     # (b/496973624) use_tokamax_gmm is incompatible with enable_diloco: drjax.map_fn wraps
     # the train step in jax.vmap over the diloco axis, which causes JAX to batch through
     # lax.scan (layer scan).

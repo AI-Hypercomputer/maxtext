@@ -58,6 +58,7 @@ from maxtext.configs import pyconfig
 from maxtext.configs.types import TeCommGemmOverlapPolicy
 from maxtext.diffusion.block_diffusion import target_alignment as block_diffusion_target_alignment
 from maxtext.utils.globals import EPS
+from maxtext.utils import diloco_sharding
 from maxtext.utils import elastic_utils
 
 # Placeholder: internal
@@ -1319,6 +1320,8 @@ def training_loop_iteration(
     metric_logger_instance.mark_eval_loop_start()
     # pylint: disable=not-callable
     for eval_batch in eval_data_iterator:
+      if config.enable_diloco:
+        eval_batch = diloco_sharding.reshape_first_axis_with_diloco(config.num_diloco_replicas, eval_batch)
       # Shard input eval data
       eval_batch_sharding = sharding.get_batch_sharding_for_batch(
           config,
@@ -1327,7 +1330,7 @@ def training_loop_iteration(
       )
       eval_batch = jax.device_put(eval_batch, eval_batch_sharding)
       with jax.set_mesh(mesh), logical_axis_rules(logical_axis_rules_for_eval):
-        eval_metrics = p_eval_step(state, eval_batch, *step_rng_args)
+        eval_metrics = p_eval_step(state, eval_batch)
         if (
             config.moe_dropless_fallback == "step"
             and p_eval_step_dropless is not None
@@ -1337,7 +1340,7 @@ def training_loop_iteration(
               f"Eval step {eval_step_count}: MoE ragged buffer overflow detected! "
               f"Replaying eval step with dropless buffer..."
           )
-          eval_metrics = p_eval_step_dropless(state, eval_batch, *step_rng_args)
+          eval_metrics = p_eval_step_dropless(state, eval_batch)
       eval_step_time_delta = datetime.datetime.now() - last_eval_step_completion
       last_eval_step_completion = datetime.datetime.now()
       metric_logger_instance.buffer_and_write_metrics(
@@ -1502,7 +1505,8 @@ def warmup_programs(
       arg_state = state
       if kind == "train" and copy_train_state:
         arg_state = jax.tree_util.tree_map(lambda x: x.copy() if isinstance(x, jax.Array) else x, state)
-      outputs = p_step(arg_state, batch, *rng_args)
+      # Eval programs take `(state, batch)` without an RNG argument (including under DiLoCo).
+      outputs = p_step(arg_state, batch, *rng_args) if kind == "train" else p_step(arg_state, batch)
       jax.block_until_ready(outputs)
     timings[name] = time.perf_counter() - start
     _delete_outputs(outputs, keep_ids)
@@ -1580,6 +1584,14 @@ def train_loop(config, recorder, state=None, elastic_retry_cache=None):
   if config.enable_diloco:
     # state is the DiLoCoTrainState; `model` is already the TrainStateNNX graphdef the inner step needs.
     jit_model = model
+    if config.eval_ragged_buffer_factor > 0:
+      # Pass abstract leaves because `build_eval_graphdef` only mutates GraphDef metadata;
+      # slicing concrete arrays (`x[0]`) would copy params and stage `pinned_host` leaves to HBM.
+      single_replica_eval_state = jax.tree.map(
+          lambda x: jax.ShapeDtypeStruct(x.shape[1:], x.dtype) if hasattr(x, "shape") and x.ndim > 0 else x,
+          state.inner_state,
+      )
+      jit_model_eval = build_eval_graphdef(config, jit_model, single_replica_eval_state)
   else:
     jit_model, state = nnx.split(state)
     if config.moe_dropless_fallback == "step":
@@ -1622,6 +1634,7 @@ def train_loop(config, recorder, state=None, elastic_retry_cache=None):
         state_mesh_shardings,
         sharding.get_input_data_sharding(config, mesh, rules=config.logical_axis_rules_for_eval),
         eval_step,
+        mesh=mesh,
     )
 
   p_train_step_dropless = None
@@ -1714,10 +1727,7 @@ def train_loop(config, recorder, state=None, elastic_retry_cache=None):
   if p_eval_step is not None and config.compiled_trainstep_file == "" and not jax.config.jax_enable_pgle:
     with jax.set_mesh(mesh), logical_axis_rules(config.logical_axis_rules_for_eval):
       compiler_options = max_utils.parse_libtpu_flags_to_dict(config.compile_xla_flags)
-      if config.enable_diloco:
-        eval_lower_args = (state, shaped_eval_batch, init_rng)
-      else:
-        eval_lower_args = (state, shaped_eval_batch)
+      eval_lower_args = (state, shaped_eval_batch)
       aot_compile_step(p_eval_step, eval_lower_args, compiler_options, prefix="eval")
       precompiled_eval = True
       if p_eval_step_dropless is not None:
