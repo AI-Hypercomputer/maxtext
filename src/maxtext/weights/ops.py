@@ -151,6 +151,16 @@ def np_dtype(name: str) -> np.dtype[Any]:
   return np.dtype(_NP_DTYPES[name])
 
 
+def _wire_dtype(xp: Any, name: str) -> Any:
+  """Returns the NumPy or JAX dtype for a wire dtype string, raising if JAX would narrow it."""
+  if xp is np:
+    return _NP_DTYPES[name]
+  # Without jax_enable_x64, JAX silently narrows 64-bit dtypes to 32 bits.
+  if np.dtype(jax.dtypes.canonicalize_dtype(_JAX_DTYPES[name])) != np.dtype(_NP_DTYPES[name]):
+    raise ValueError(f"JAX cannot produce dtype {name!r} unless jax_enable_x64 is set")
+  return _JAX_DTYPES[name]
+
+
 def _is_int(val: Any) -> bool:
   return isinstance(val, int) and not isinstance(val, bool)
 
@@ -257,16 +267,15 @@ def _unrepeat_axis(xp: Any, t: Any, kw: Mapping[str, Any]) -> Any:
 
 def _quantize_fp8_tensor(xp: Any, w: Any, kw: Mapping[str, Any]) -> tuple[Any, Any]:
   """Quantizes `w` per channel to FP8 and returns `(quantized, scale)`."""
-  dtypes = _NP_DTYPES if xp is np else _JAX_DTYPES
+  dt_fp8 = _wire_dtype(xp, str(kw["fp8_dtype"]))
+  dt_scale = _wire_dtype(xp, str(kw.get("scale_dtype", "float32")))
   input_dtype = kw.get("input_dtype")
   if input_dtype is not None:
-    w = w.astype(dtypes[str(input_dtype)])
+    w = w.astype(_wire_dtype(xp, str(input_dtype)))
   channel_axis = int(kw["channel_axis"]) % w.ndim
   batch_axes = {int(a) % w.ndim for a in kw.get("batch_axes", [0])}
   keep_axes = batch_axes | {channel_axis}
   reduce_axes = tuple(d for d in range(w.ndim) if d not in keep_axes)
-  dt_fp8 = dtypes[str(kw["fp8_dtype"])]
-  dt_scale = dtypes[str(kw.get("scale_dtype", "float32"))]
   fp8_max = float(ml_dtypes.finfo(dt_fp8).max) if xp is np else float(jnp.finfo(dt_fp8).max)
   # Divide and floor in w.dtype: NumPy would otherwise promote the scale past quantize_weight_per_channel's.
   fp8_max_w, floor_w = xp.asarray(fp8_max, dtype=w.dtype), xp.asarray(1e-12, dtype=w.dtype)
@@ -303,14 +312,10 @@ def _exec_pad(xp: Any, ts: tuple[Array, ...], kw: Mapping[str, Any]) -> tuple[Ar
 
 
 def _exec_cast(xp: Any, ts: tuple[Array, ...], kw: Mapping[str, Any]) -> tuple[Array, ...]:
-  dst = str(kw["dst_dtype"])
+  dst = _wire_dtype(xp, str(kw["dst_dtype"]))
   if xp is np:
-    return tuple(np.asarray(t, dtype=_NP_DTYPES[dst]) for t in ts)
-  out = tuple(jax.lax.convert_element_type(t, _JAX_DTYPES[dst]) for t in ts)
-  # Without jax_enable_x64, JAX silently narrows 64-bit dtypes to 32 bits.
-  if any(np.dtype(o.dtype) != np.dtype(_NP_DTYPES[dst]) for o in out):
-    raise ValueError(f"JAX cannot produce cast dst_dtype {dst!r} unless jax_enable_x64 is set")
-  return out
+    return tuple(np.asarray(t, dtype=dst) for t in ts)
+  return tuple(jax.lax.convert_element_type(t, dst) for t in ts)
 
 
 _OP_IMPLS: Final[Mapping[str, Callable[[Any, tuple[Array, ...], Mapping[str, Any]], tuple[Array, ...]]]] = {

@@ -183,6 +183,33 @@ class OpsSchemaAndParityTest(unittest.TestCase):
     np.testing.assert_array_equal(np.asarray(out_precast[0]), np.asarray(q0_ref))
     np.testing.assert_array_equal(np.asarray(out_precast[1]), np.asarray(s0_ref))
 
+  def test_quantize_fp8_rejects_64_bit_dtypes_that_jax_would_narrow(self):
+    w = np.array([[[-4.0, 0.5, 2.0], [1.0, -8.0, 0.25]]], dtype=np.float32)
+    base = {"channel_axis": 2, "fp8_dtype": "float8_e4m3fn"}
+    wide_scale = [{"quantize_fp8": {**base, "scale_dtype": "float64"}}]
+    # Per-channel max |w| over the middle axis is [4, 8, 2], and the scale is that over the FP8 max.
+    want_scale = np.array([[[4.0, 8.0, 2.0]]], dtype=np.float32) / np.float32(
+        ml_dtypes.finfo(ml_dtypes.float8_e4m3fn).max
+    )
+    scale_np = ops.execute(wide_scale, np, (w,))[1]
+    self.assertEqual(scale_np.dtype, np.dtype(np.float64))
+    np.testing.assert_array_equal(scale_np, want_scale.astype(np.float64))
+    with jax.enable_x64(True):
+      scale_jax = ops.execute(wide_scale, jnp, (jnp.asarray(w),))[1]
+    self.assertEqual(np.dtype(scale_jax.dtype), np.dtype(np.float64))
+    np.testing.assert_array_equal(np.asarray(scale_jax), scale_np)
+
+    # Without x64, JAX would return a 32-bit scale or compute in 32 bits, so quantization fails instead.
+    for key, name in (
+        ("scale_dtype", "float64"),
+        ("scale_dtype", "fp64"),
+        ("input_dtype", "float64"),
+        ("input_dtype", "int64"),
+    ):
+      op = [{"quantize_fp8": {**base, key: name}}]
+      with jax.enable_x64(False), self.assertRaisesRegex(ValueError, "jax_enable_x64", msg=f"{key}={name}"):
+        ops.execute(op, jnp, (jnp.asarray(w),))
+
   def test_invert_round_trip_and_one_way_rejection(self):
     rng = np.random.default_rng(3)
     x = rng.standard_normal((2, 3, 6)).astype(np.float32)
