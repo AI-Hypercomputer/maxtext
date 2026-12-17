@@ -197,6 +197,7 @@ class NamesTest(unittest.TestCase):
         "views/meta.json",
         "views/runs-2026-10.json",
         "views/pr/5599.json",
+        "views/insights.json",
     ):
       with self.subTest(name=name):
         self.assertTrue(job.is_managed(name))
@@ -211,6 +212,7 @@ class NamesTest(unittest.TestCase):
         "data/../views/meta.json",
         "other/views/meta.json",
         "data/run-2026-10.ndjson.bak",
+        "views/insights.json.tmp",
         "inbox/101/attempt-1.done",
         f"inbox/101/{'ab' * 32}.zip",
     ):
@@ -727,6 +729,52 @@ class RunTest(unittest.TestCase):
     tick.assert_not_called()
     self.assertIn("inbox: OSError", last["ci_pulse"]["error"])
     self.assertNotIn(".lock", self.objects.objects)
+
+  def insights_tick(self, with_tests: bool):
+    """A fake tick that leaves views with one merged PR in the window, with or without test rows."""
+
+    def tick(config: job.Config, store_dir: Path, env: Any, tests_dir: Path | None = None) -> job.TickResult:
+      del config, env, tests_dir
+      InsightsViewTest.write_views(store_dir, with_tests=with_tests)
+      return job.TickResult(exit_code=job.EXIT_OK, summary="ci-metrics tick: ok | 1 run(s)")
+
+    return tick
+
+  def test_the_insights_view_goes_up_before_meta(self):
+    with mock.patch.object(email_report, "_fetch_text", return_value=json.dumps(InsightsViewTest.BASELINE)):
+      code, last = self.run_job(self.insights_tick(with_tests=True))
+
+    self.assertEqual(code, job.EXIT_OK)
+    self.assertEqual(last["ci_pulse"]["insights"]["status"], "written")
+    uploads = [name for kind, name in self.objects.calls if kind == "upload"]
+    self.assertLess(uploads.index("views/insights.json"), uploads.index("views/meta.json"))
+    self.assertEqual(uploads[-1], "views/meta.json")
+    doc = json.loads(self.objects.objects["views/insights.json"][0])
+    self.assertEqual(doc["group"], "insights")
+
+  def test_a_stale_insights_view_is_deleted_when_there_is_no_per_test_data(self):
+    self.objects.put("views/insights.json", b'{"schema_version": 1, "group": "insights"}')
+
+    with mock.patch.object(email_report, "_fetch_text", side_effect=AssertionError("fetched a baseline for nothing")):
+      code, last = self.run_job(self.insights_tick(with_tests=False))
+
+    self.assertEqual(code, job.EXIT_OK)
+    self.assertEqual(last["ci_pulse"]["insights"]["status"], "absent")
+    self.assertTrue(last["ci_pulse"]["insights"]["removed"])
+    self.assertNotIn("views/insights.json", self.objects.objects)
+    calls = self.objects.calls
+    self.assertLess(calls.index(("upload", "views/meta.json")), calls.index(("delete", "views/insights.json")))
+
+  def test_a_failing_insights_view_neither_stops_the_upload_nor_stays_stale(self):
+    self.objects.put("views/insights.json", b'{"schema_version": 1, "group": "insights"}')
+
+    with mock.patch.object(email_report, "write_insights_view", side_effect=RuntimeError("boom")):
+      code, last = self.run_job(self.fake_tick(job.EXIT_OK))
+
+    self.assertEqual(code, job.EXIT_OK)
+    self.assertEqual(last["ci_pulse"]["insights"], {"status": "failed", "error": "RuntimeError: boom"})
+    self.assertEqual(self.objects.objects["views/meta.json"][0], b'{"generated_at": "after"}')
+    self.assertNotIn("views/insights.json", self.objects.objects)
 
 
 class MainTest(unittest.TestCase):
@@ -1784,6 +1832,143 @@ class InboxDownloadTest(unittest.TestCase):
     self.assertEqual(self.copied(), [f"101/{sha256_hex(good)}.zip"], "no half-written copy is left behind")
     self.assertEqual((report.zips, report.failed), (1, 1))
     self.assertIn("customer-supplied key", report.errors[0])
+
+
+class InsightsViewTest(unittest.TestCase):
+  """views/insights.json: the email's slowed and new heavy tests, for the dashboard's two cards."""
+
+  GENERATED = "2026-12-17T09:20:00Z"
+  BASELINE = {
+      "cpu-unit::pkg.mod.Slow.test_a": 60.0,
+      "cpu-unit::pkg.mod.Slow.test_b": 100.0,
+      "cpu-unit::pkg.mod.Steady.test_c": 50.0,
+  }
+
+  @staticmethod
+  def write_views(store: Path, with_tests: bool = True) -> None:
+    """Writes meta.json, a runs view with merged PRs 701 and 702 in the last 48h, and their PR views."""
+    (store / "views/pr").mkdir(parents=True, exist_ok=True)
+    (store / "views/meta.json").write_text(json.dumps({"generated_at": InsightsViewTest.GENERATED}), encoding="utf-8")
+    runs_rows = [[7001, 701, 5, "2026-12-17T05:00:00Z", "2026-12-17T04:00:00Z"]]
+    runs_rows.append([7002, 702, 5, "2026-12-17T07:00:00Z", "2026-12-17T06:00:00Z"])
+    (store / "views/runs-2026-12.json").write_text(
+        json.dumps(
+            {
+                "tables": {
+                    "runs": {"columns": ["run_id", "pr", "jobs_with_tests", "merged_at", "created_at"], "rows": runs_rows}
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    tests = {
+        701: [["cpu-unit", 1, "pkg.mod.Slow", "test_a", 130.0], ["cpu-unit", 2, "pkg.mod.Fresh", "test_new", 45.04]],
+        702: [
+            ["cpu-unit", 3, "pkg.mod.Slow", "test_a", 120.0],
+            ["cpu-unit", 1, "pkg.mod.Slow", "test_b", 150.06],
+            ["cpu-unit", 2, "pkg.mod.Steady", "test_c", 60.0],
+            ["cpu-unit", 2, "pkg.mod.Fresh", "test_short", 29.0],
+        ],
+    }
+    for pr, rows in tests.items():
+      (store / f"views/pr/{pr}.json").write_text(
+          json.dumps(
+              {
+                  "tables": {
+                      "tests": {
+                          "columns": ["flavor", "worker", "classname", "name", "duration"],
+                          "rows": rows if with_tests else [],
+                      }
+                  }
+              }
+          ),
+          encoding="utf-8",
+      )
+
+  def setUp(self) -> None:
+    super().setUp()
+    self.store = Path(tempfile.mkdtemp(prefix="ci-pulse-insights-"))
+    self.addCleanup(shutil.rmtree, self.store, ignore_errors=True)
+    self.path = self.store / email_report.INSIGHTS_VIEW_NAME
+    self.fetched: list[str] = []
+
+  def baseline(self, url: str) -> str | None:
+    """Serves per_test_baseline.json, and writes down what was asked for."""
+    self.fetched.append(url)
+    return json.dumps(self.BASELINE) if url.endswith("/per_test_baseline.json") else None
+
+  def write(self, fetcher: Any = None) -> dict[str, Any]:
+    """Writes the view the way the job does, with a fake fetcher."""
+    meta = json.loads((self.store / "views/meta.json").read_text(encoding="utf-8"))
+    return email_report.write_insights_view(self.store, meta, fetcher=fetcher or self.baseline)
+
+  def test_the_view_has_the_published_schema_and_every_flagged_test(self):
+    self.write_views(self.store)
+
+    outcome = self.write()
+
+    self.assertEqual(outcome, {"status": "written", "window": "2 merged PR(s)", "slow_tests": 2, "new_tests": 1})
+    doc = json.loads(self.path.read_text(encoding="utf-8"))
+    self.assertEqual(list(doc), ["schema_version", "group", "generated_at", "tables"])
+    self.assertEqual((doc["schema_version"], doc["group"], doc["generated_at"]), (1, "insights", self.GENERATED))
+    slow = doc["tables"]["slow_tests"]
+    self.assertEqual(
+        slow["columns"], ["flavor", "name", "max_seconds", "baseline_seconds", "delta_seconds", "pct", "last_pr"]
+    )
+    # Biggest slowdown first. test_a is flagged on both PRs: its peak, and the higher PR number.
+    self.assertEqual(
+        slow["rows"],
+        [
+            ["cpu-unit", "Slow.test_a", 130.0, 60.0, 70.0, 116.7, 702],
+            ["cpu-unit", "Slow.test_b", 150.1, 100.0, 50.1, 50.1, 702],
+        ],
+    )
+    new = doc["tables"]["new_tests"]
+    self.assertEqual(new["columns"], ["flavor", "worker", "name", "duration_seconds", "last_pr"])
+    self.assertEqual(new["rows"], [["cpu-unit", 2, "Fresh.test_new", 45.0, 701]])
+
+  def test_the_email_words_the_same_findings(self):
+    self.write_views(self.store)
+    meta = {"generated_at": self.GENERATED, "pull_requests": {}, "totals": {}}
+
+    groups = dict(email_report.build_ci_insights(self.store, meta, fetcher=self.baseline))
+
+    slowed = groups["Slowed Tests (vs. per_test_baseline.json)"]
+    self.assertEqual(len(slowed), 2)
+    self.assertTrue(
+        slowed[0].startswith("`cpu-unit` - `Slow.test_a`: up to 2m 10s vs. 1m baseline (+1m 10s / +117% on #702, #701)")
+    )
+    self.assertEqual(
+        groups["New Heavy Tests (>=30s, not yet in baseline)"],
+        ["`cpu-unit` (worker 2) - `Fresh.test_new`: 45s (on #701)"],
+    )
+
+  def test_no_test_rows_in_the_window_means_no_file(self):
+    self.write_views(self.store, with_tests=False)
+    self.path.write_text("{}", encoding="utf-8")
+
+    outcome = self.write()
+
+    self.assertEqual(outcome["status"], "absent")
+    self.assertTrue(outcome["removed"])
+    self.assertIn("no test rows", outcome["reason"])
+    self.assertFalse(self.path.exists(), "a stale file would show old findings; no file shows 'No data'")
+    self.assertEqual(self.fetched, [], "the baseline is not fetched for nothing")
+
+  def test_no_baseline_means_no_file(self):
+    self.write_views(self.store)
+    for answer in (None, "not json", "[]", "{}"):
+      with self.subTest(answer=answer):
+        self.path.write_text("{}", encoding="utf-8")
+        outcome = self.write(fetcher=lambda url, answer=answer: answer)
+        self.assertEqual(outcome["status"], "absent")
+        self.assertIn("per_test_baseline.json", outcome["reason"])
+        self.assertFalse(self.path.exists())
+
+  def test_no_meta_means_no_file(self):
+    self.assertEqual(email_report.write_insights_view(self.store, None, fetcher=self.baseline)["status"], "absent")
+    self.assertFalse(self.path.exists())
+    self.assertEqual(self.fetched, [])
 
 
 if __name__ == "__main__":

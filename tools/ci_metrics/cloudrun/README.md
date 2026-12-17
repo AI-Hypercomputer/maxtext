@@ -27,15 +27,16 @@ flowchart LR
    days into a second temporary directory; see [Test results: the inbox](#test-results-the-inbox).
 4. **Tick.** Runs `python -m collector.tick --out <tmp>/store --tests-dir <tmp>/tests-inbox` with
    `CI_PULSE_TICK_ARGS`. The tick is stopped after 10 minutes.
-5. **Upload.** Uploads only the files that changed, in this order: rows, `state.json`, month views,
-   and `meta.json` **last**. Every write has a generation precondition, so a file that changed
-   in the bucket meanwhile is never overwritten. Files the tick pruned are deleted after
-   `meta.json`. It refuses to delete more than half of the stored files (and more than 20), because
-   that would be a lost store, not pruning.
+5. **Upload.** First rewrites `views/insights.json` (see [The dashboard's per-test
+   insights](#the-dashboards-per-test-insights)). Then uploads only the files that changed, in this
+   order: rows, `state.json`, month views and the other views, and `meta.json` **last**. Every write has
+   a generation precondition, so a file that changed in the bucket meanwhile is never overwritten.
+   Files the tick pruned are deleted after `meta.json`. It refuses to delete more than half of the
+   stored files (and more than 20), because that would be a lost store, not pruning.
 6. **Unlock**, then one JSON log line with everything worth knowing, including the tick's own
    budget readings (`tick_budget`), why it stopped early (`tick_stopped_early`), any problem it
-   reported (`tick_problems`) and what the inbox copy did (`inbox`). With no token the budget
-   belongs to an IP address, and on Cloud Run
+   reported (`tick_problems`), what the inbox copy did (`inbox`) and what happened to the insights
+   view (`insights`). With no token the budget belongs to an IP address, and on Cloud Run
    two connections can leave from different addresses, so only the tick's readings describe the
    budget it actually spent.
 
@@ -109,6 +110,16 @@ into the bucket, and the tick reads them from there:
 
   `CI_PULSE_TESTS_INBOX=` (set, but empty) turns the inbox off; `--skip-tests` with the inbox on is
   refused (exit 2).
+
+## The dashboard's per-test insights
+
+The page's Slowed Tests and New Heavy Tests cards read `views/insights.json`. Before each upload the
+job rewrites it from the store with the same code, thresholds and PR window as the email's insights
+(`email_report.per_test_insights`): the test rows in the views of recent merged PRs, against
+`per_test_baseline.json` from gh-pages. The file lists every flagged test; the email shows the top
+few. It is written only when a PR view in the window has test rows and the baseline can be read;
+otherwise it is removed (and so deleted from the bucket), and the page says "No data" rather than
+"nothing slowed". A fault while building it removes it too, and does not stop the upload.
 
 ## Files
 

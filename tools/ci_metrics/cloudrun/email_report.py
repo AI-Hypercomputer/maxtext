@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Builds and sends the 8-hour CI Pulse HTML digest (or failure alert) via GCP Application Integration."""
+"""Builds and sends the 8-hour CI Pulse HTML digest (or failure alert) via GCP Application Integration.
+
+Its slowed and new heavy tests also go to the dashboard, as views/insights.json (`write_insights_view`).
+"""
 
 from __future__ import annotations
 
@@ -49,6 +52,11 @@ GROUPS = (
 )
 CELL = "border: 1px solid #dadce0; padding: 6px 12px;"
 TABLE = 'style="border-collapse: collapse; font-family: Arial, sans-serif; font-size: 14px;"'
+
+# The dashboard's per-test insights (its Slowed Tests and New Heavy Tests cards), relative to the store.
+INSIGHTS_VIEW_NAME = "views/insights.json"
+SLOW_TESTS_COLUMNS = ("flavor", "name", "max_seconds", "baseline_seconds", "delta_seconds", "pct", "last_pr")
+NEW_TESTS_COLUMNS = ("flavor", "worker", "name", "duration_seconds", "last_pr")
 
 
 @dataclass(frozen=True)
@@ -191,21 +199,62 @@ def _table_rows(doc: Mapping[str, Any], table_name: str) -> list[dict[str, Any]]
   return [dict(zip(cols, row)) for row in rows if isinstance(row, list)]
 
 
-def _slow_and_new_test_insights(
-    store_dir: Path,
-    recent_prs: Sequence[int],
-    ptb: Mapping[str, Any],
-    pr_window_label: str | None = None,
-) -> tuple[list[tuple[str, list[str]]], dict[tuple[str, Any], tuple[float, str, int | None]]]:
-  """Computes slowed tests and new heavy tests across recent merged PRs."""
+@dataclass(frozen=True)
+class SlowedTest:
+  """A test that ran much longer in recent merged PRs than its per_test_baseline.json entry."""
+
+  flavor: str
+  name: str  # the last part of the class name, a dot, then the test name
+  max_seconds: float
+  baseline_seconds: float
+  prs: tuple[int, ...]  # highest number first
+
+  @property
+  def delta_seconds(self) -> float:
+    """How much longer the slowest run took than the baseline."""
+    return self.max_seconds - self.baseline_seconds
+
+  @property
+  def pct(self) -> float:
+    """The slowdown as a percentage of the baseline."""
+    return self.delta_seconds / self.baseline_seconds * 100.0
+
+
+@dataclass(frozen=True)
+class NewHeavyTest:
+  """A test that took 30 s or more in recent merged PRs and is not in per_test_baseline.json."""
+
+  flavor: str
+  worker: Any
+  name: str
+  duration_seconds: float
+  prs: tuple[int, ...]  # highest number first
+
+
+@dataclass(frozen=True)
+class PerTestInsights:
+  """What the test rows of recent merged PRs say against per_test_baseline.json."""
+
+  slowed: list[SlowedTest]  # biggest slowdown first
+  new_heavy: list[NewHeavyTest]  # longest first
+  # (flavor, worker) -> the longest test seen there: seconds, short name, PR.
+  heaviest: dict[tuple[str, Any], tuple[float, str, int | None]]
+
+
+def _pr_test_rows(store_dir: Path, recent_prs: Sequence[int]) -> dict[int, list[dict[str, Any]]]:
+  """Reads the tests table of each PR's view, in the order given."""
+  return {pr_num: _table_rows(_load_json_file(store_dir / f"views/pr/{pr_num}.json"), "tests") for pr_num in recent_prs}
+
+
+def per_test_insights(pr_tests: Mapping[int, Sequence[Mapping[str, Any]]], ptb: Mapping[str, Any]) -> PerTestInsights:
+  """Finds slowed tests and new heavy tests in the test rows of recent merged PRs (PR number -> rows)."""
   slowed: dict[tuple[str, str, float], list[tuple[float, int, Any]]] = defaultdict(list)
   new_heavy: dict[tuple[str, str], list[tuple[float, int, Any]]] = defaultdict(list)
   heaviest: dict[tuple[str, Any], tuple[float, str, int | None]] = defaultdict(lambda: (0.0, "", None))
 
-  for pr_num in recent_prs:
-    pr_doc = _load_json_file(store_dir / f"views/pr/{pr_num}.json")
+  for pr_num, test_rows in pr_tests.items():
     seen_in_pr: dict[str, tuple[float, str, Any, str]] = {}
-    for td in _table_rows(pr_doc, "tests"):
+    for td in test_rows:
       dur = float(td.get("duration") or 0.0)
       if dur <= 0:
         continue
@@ -226,20 +275,44 @@ def _slow_and_new_test_insights(
         if base_dur >= 15 and dur >= base_dur * 1.35 and (dur - base_dur) >= 45:
           slowed[(flavor, short_name, base_dur)].append((dur, pr_num, worker))
 
-  groups: list[tuple[str, list[str]]] = []
   slow_items = []
   for (flavor, short_name, base_dur), hits in slowed.items():
     max_dur, _, _ = max(hits, key=lambda item: item[0])
-    diff = max_dur - base_dur
-    pct = (diff / base_dur) * 100.0
-    prs = sorted({h[1] for h in hits}, reverse=True)
-    slow_items.append((diff, flavor, short_name, max_dur, base_dur, pct, prs))
+    prs = tuple(sorted({h[1] for h in hits}, reverse=True))
+    slow_items.append(SlowedTest(flavor, short_name, max_dur, base_dur, prs))
+  new_items = []
+  for (flavor, short_name), hits in new_heavy.items():
+    max_dur, _, max_w = max(hits, key=lambda item: item[0])
+    prs = tuple(sorted({h[1] for h in hits}, reverse=True))
+    new_items.append(NewHeavyTest(flavor, max_w, short_name, max_dur, prs))
+  return PerTestInsights(
+      slowed=sorted(
+          slow_items,
+          key=lambda s: (s.delta_seconds, s.flavor, s.name, s.max_seconds, s.baseline_seconds, s.pct, s.prs),
+          reverse=True,
+      ),
+      new_heavy=sorted(new_items, key=lambda n: (n.duration_seconds, n.flavor, n.worker, n.name, n.prs), reverse=True),
+      heaviest=heaviest,
+  )
+
+
+def _slow_and_new_test_insights(
+    store_dir: Path,
+    recent_prs: Sequence[int],
+    ptb: Mapping[str, Any],
+    pr_window_label: str | None = None,
+) -> tuple[list[tuple[str, list[str]]], dict[tuple[str, Any], tuple[float, str, int | None]]]:
+  """Words the top slowed tests and new heavy tests across recent merged PRs for the email."""
+  found = per_test_insights(_pr_test_rows(store_dir, recent_prs), ptb)
+  groups: list[tuple[str, list[str]]] = []
   slow_lines = []
-  for diff, flavor, short_name, max_dur, base_dur, pct, prs in sorted(slow_items, reverse=True)[:4]:
+  for item in found.slowed[:4]:
+    prs = item.prs
     pr_str = ", ".join(f"#{p}" for p in prs[:4]) + (f" +{len(prs) - 4} more" if len(prs) > 4 else "")
     slow_lines.append(
-        f"`{flavor}` - `{short_name}`: up to {fmt_short_dur(max_dur)} vs. {fmt_short_dur(base_dur)} baseline "
-        f"(+{fmt_short_dur(diff)} / +{pct:.0f}% on {pr_str})"
+        f"`{item.flavor}` - `{item.name}`: up to {fmt_short_dur(item.max_seconds)} vs. "
+        f"{fmt_short_dur(item.baseline_seconds)} baseline (+{fmt_short_dur(item.delta_seconds)} / "
+        f"+{item.pct:.0f}% on {pr_str})"
     )
   if slow_lines:
     slow_title = (
@@ -249,14 +322,10 @@ def _slow_and_new_test_insights(
     )
     groups.append((slow_title, slow_lines))
 
-  new_items = []
-  for (flavor, short_name), hits in new_heavy.items():
-    max_dur, _, max_w = max(hits, key=lambda item: item[0])
-    prs = sorted({h[1] for h in hits}, reverse=True)
-    new_items.append((max_dur, flavor, max_w, short_name, prs))
   new_lines = [
-      f"`{flavor}` (worker {max_w}) - `{short_name}`: {fmt_short_dur(max_dur)} (on {', '.join(f'#{p}' for p in prs[:3])})"
-      for max_dur, flavor, max_w, short_name, prs in sorted(new_items, reverse=True)[:3]
+      f"`{item.flavor}` (worker {item.worker}) - `{item.name}`: {fmt_short_dur(item.duration_seconds)} "
+      f"(on {', '.join(f'#{p}' for p in item.prs[:3])})"
+      for item in found.new_heavy[:3]
   ]
   if new_lines:
     new_title = (
@@ -265,7 +334,7 @@ def _slow_and_new_test_insights(
         else "New Heavy Tests (>=30s, not yet in baseline)"
     )
     groups.append((new_title, new_lines))
-  return groups, heaviest
+  return groups, found.heaviest
 
 
 def _shard_imbalance_lines(
@@ -621,6 +690,41 @@ def _health_and_bench_lines(
   return lines, has_cross_pr
 
 
+def _per_test_baseline(fetcher: Callable[[str], str | None]) -> dict[str, Any] | None:
+  """Fetches per_test_baseline.json from gh-pages; None when it cannot be read or is not a JSON object."""
+  raw = fetcher(f"{BENCH_BASE_URL}/per_test_baseline.json")
+  if not raw:
+    return None
+  try:
+    doc = json.loads(raw)
+  except ValueError:
+    return None
+  return doc if isinstance(doc, dict) else None
+
+
+def _recent_pr_window(r_rows: Sequence[Mapping[str, Any]], now_dt: datetime) -> tuple[list[int], str | None]:
+  """Picks the merged PRs with test jobs that the PR insights read: the last 48h's, or the last 8 if under 5.
+
+  Returns the PR numbers, and a label naming the window when it is the last 8 rather than the last 48h.
+  """
+  cutoff_48h = now_dt - timedelta(hours=48)
+  full_runs = [r for r in r_rows if (r.get("jobs_with_tests") or 0) > 0 and r.get("pr")]
+  full_runs.sort(key=lambda r: str(r.get("merged_at") or r.get("created_at") or ""))
+  recent_full = [r for r in full_runs if (parse_time(r.get("merged_at") or r.get("created_at")) or now_dt) >= cutoff_48h]
+  if len(recent_full) < 5:
+    recent_full = full_runs[-8:]
+  used_pr_fallback = any(
+      (parse_time(r.get("merged_at") or r.get("created_at")) or now_dt) < cutoff_48h for r in recent_full
+  )
+  recent_prs = sorted({int(r["pr"]) for r in recent_full if r.get("pr")})
+  pr_window_label = (
+      f"last {len(recent_prs)} merged PR{'s' if len(recent_prs) != 1 else ''} with test jobs"
+      if used_pr_fallback
+      else None
+  )
+  return recent_prs, pr_window_label
+
+
 def _build_ci_insights(
     store_dir: Path,
     new_meta: Mapping[str, Any],
@@ -634,35 +738,16 @@ def _build_ci_insights(
   cutoff_48h = now_dt - timedelta(hours=48)
   month = str(new_meta.get("generated_at"))[:7]
 
-  raw_ptb = fetcher(f"{BENCH_BASE_URL}/per_test_baseline.json")
-  try:
-    ptb = json.loads(raw_ptb) if raw_ptb else {}
-  except ValueError:
-    ptb = {}
+  ptb = _per_test_baseline(fetcher) or {}
 
   runs_doc = _load_json_file(store_dir / f"views/runs-{month}.json")
   r_rows = _table_rows(runs_doc, "runs")
   j_rows = _table_rows(runs_doc, "jobs")
 
-  full_runs = [r for r in r_rows if (r.get("jobs_with_tests") or 0) > 0 and r.get("pr")]
-  full_runs.sort(key=lambda r: str(r.get("merged_at") or r.get("created_at") or ""))
-  recent_full = [r for r in full_runs if (parse_time(r.get("merged_at") or r.get("created_at")) or now_dt) >= cutoff_48h]
-  if len(recent_full) < 5:
-    recent_full = full_runs[-8:]
-  used_pr_fallback = any(
-      (parse_time(r.get("merged_at") or r.get("created_at")) or now_dt) < cutoff_48h for r in recent_full
-  )
-  recent_prs = sorted({int(r["pr"]) for r in recent_full if r.get("pr")})
+  recent_prs, pr_window_label = _recent_pr_window(r_rows, now_dt)
   recent_pr_set = set(recent_prs)
-  pr_window_label = (
-      f"last {len(recent_prs)} merged PR{'s' if len(recent_prs) != 1 else ''} with test jobs"
-      if used_pr_fallback
-      else None
-  )
 
-  groups, heaviest = _slow_and_new_test_insights(
-      store_dir, recent_prs, ptb if isinstance(ptb, dict) else {}, pr_window_label=pr_window_label
-  )
+  groups, heaviest = _slow_and_new_test_insights(store_dir, recent_prs, ptb, pr_window_label=pr_window_label)
   shard_lines = _shard_imbalance_lines(j_rows, recent_pr_set, heaviest)
   if shard_lines:
     shard_title = (
@@ -707,6 +792,78 @@ def build_ci_insights(
   """Analyzes CI Pulse views and Benchmarks data for regressions and bottlenecks."""
   _, groups = _build_ci_insights(store_dir, new_meta, fetcher=fetcher)
   return groups
+
+
+def insights_view(found: PerTestInsights, generated_at: str) -> dict[str, Any]:
+  """Builds views/insights.json: every slowed and new heavy test the email picks its top few from."""
+  slow_tests = [
+      {
+          "flavor": item.flavor,
+          "name": item.name,
+          "max_seconds": round(item.max_seconds, 1),
+          "baseline_seconds": round(item.baseline_seconds, 1),
+          "delta_seconds": round(item.delta_seconds, 1),
+          "pct": round(item.pct, 1),
+          "last_pr": item.prs[0],
+      }
+      for item in found.slowed
+  ]
+  new_tests = [
+      {
+          "flavor": item.flavor,
+          "worker": item.worker,
+          "name": item.name,
+          "duration_seconds": round(item.duration_seconds, 1),
+          "last_pr": item.prs[0],
+      }
+      for item in found.new_heavy
+  ]
+  return {
+      "schema_version": 1,
+      "group": "insights",
+      "generated_at": generated_at,
+      "tables": {
+          "slow_tests": ci_views.to_columnar(slow_tests, SLOW_TESTS_COLUMNS),
+          "new_tests": ci_views.to_columnar(new_tests, NEW_TESTS_COLUMNS),
+      },
+  }
+
+
+def _view_insights(
+    store_dir: Path, meta: Mapping[str, Any], fetcher: Callable[[str], str | None]
+) -> tuple[PerTestInsights | None, str]:
+  """Computes the per-test insights over the email's PR window; None, with the reason, when there are none."""
+  now_dt = parse_time(meta.get("generated_at"))
+  if now_dt is None:
+    return None, "meta.json has no generated_at"
+  runs_doc = _load_json_file(store_dir / f"views/runs-{str(meta.get('generated_at'))[:7]}.json")
+  recent_prs, _ = _recent_pr_window(_table_rows(runs_doc, "runs"), now_dt)
+  pr_tests = _pr_test_rows(store_dir, recent_prs)
+  if not any(pr_tests.values()):
+    return None, f"no test rows in the views of the {len(recent_prs)} merged PR(s) in the window"
+  ptb = _per_test_baseline(fetcher)
+  if not ptb:
+    return None, "per_test_baseline.json could not be read, or is empty"
+  return per_test_insights(pr_tests, ptb), f"{len(recent_prs)} merged PR(s)"
+
+
+def write_insights_view(
+    store_dir: Path, meta: Mapping[str, Any] | None, fetcher: Callable[[str], str | None] | None = None
+) -> dict[str, Any]:
+  """Writes views/insights.json, or removes it when the PR window has no per-test data or there is no baseline.
+
+  Without the file the dashboard says "No data" for slowed and new heavy tests; a file with empty tables would
+  claim that nothing slowed. Returns what was done, for the job's log line.
+  """
+  path = store_dir / INSIGHTS_VIEW_NAME
+  # Looked up here rather than bound as a default, so tests can replace `_fetch_text`.
+  found, note = _view_insights(store_dir, meta or {}, fetcher or _fetch_text)
+  if found is None:
+    removed = path.is_file()
+    path.unlink(missing_ok=True)
+    return {"status": "absent", "reason": note, "removed": removed}
+  ci_views.write_view_file(path, insights_view(found, str((meta or {}).get("generated_at"))))
+  return {"status": "written", "window": note, "slow_tests": len(found.slowed), "new_tests": len(found.new_heavy)}
 
 
 def _render_html(headline: str, sections: Sequence[Mapping[str, Any]], footer: str) -> str:
@@ -769,7 +926,7 @@ def build_report_email(
     old_meta: Mapping[str, Any] | None,
     new_meta: Mapping[str, Any] | None,
     facts: Mapping[str, Any],
-    fetcher: Callable[[str], str | None] = _fetch_text,
+    fetcher: Callable[[str], str | None] | None = None,
 ) -> tuple[str, str]:
   """Builds the `(subject, html_body)` for one Cloud Run execution."""
   prefix = "[MaxText CI Pulse]"
@@ -817,7 +974,8 @@ def build_report_email(
               "html": ", ".join(_link(f"{REPO_URL}/pull/{n}", f"#{n}") for n in shown) + html.escape(more),
           }
       )
-    insights_title, insights = _build_ci_insights(store_dir, new_meta, fetcher=fetcher)
+    # Looked up here rather than bound as a default, so tests can replace `_fetch_text`.
+    insights_title, insights = _build_ci_insights(store_dir, new_meta, fetcher=fetcher or _fetch_text)
     if insights:
       sections.append(
           {

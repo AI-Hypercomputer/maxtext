@@ -49,6 +49,7 @@ MANAGED_NAMES = (
     re.compile(r"views/meta\.json"),
     re.compile(r"views/[a-z]+-\d{4}-\d{2}\.json"),
     re.compile(r"views/pr/\d+\.json"),
+    re.compile(r"views/insights\.json"),
 )
 META_NAME = "views/meta.json"
 STATE_NAME = "data/state.json"
@@ -600,6 +601,17 @@ def send_email(settings: email_report.EmailSettings, subject: str, html_body: st
   return email_report.send_via_integration(settings, subject, html_body)
 
 
+def refresh_insights_view(store_dir: Path) -> dict[str, Any]:
+  """Rewrites views/insights.json from the store, or removes it; says what it did, for the log line."""
+  try:
+    return email_report.write_insights_view(store_dir, _read_json(store_dir / META_NAME))
+  except Exception as error:  # pylint: disable=broad-exception-caught
+    # A side view: a fault in it must not keep the store itself from being saved. Removed, the file cannot show
+    # stale numbers, and the page says "No data", which is true.
+    (store_dir / email_report.INSIGHTS_VIEW_NAME).unlink(missing_ok=True)
+    return {"status": "failed", "error": f"{type(error).__name__}: {error}"}
+
+
 def _maybe_send_email(
     config: Config,
     objects: ObjectStore,
@@ -711,6 +723,8 @@ def run(config: Config, objects: ObjectStore, env: Mapping[str, str]) -> int:
       code = result.exit_code
 
     stage = "upload"
+    if code in (EXIT_OK, EXIT_DATA_LOST, EXIT_TICK_TIMEOUT):
+      facts["insights"] = refresh_insights_view(store_dir)
     if config.no_upload:
       facts["uploaded"] = "skipped (CI_PULSE_NO_UPLOAD=1)"
     elif code in (EXIT_OK, EXIT_DATA_LOST, EXIT_TICK_TIMEOUT):
