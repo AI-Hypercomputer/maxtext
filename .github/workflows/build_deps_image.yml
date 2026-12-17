@@ -203,6 +203,17 @@ jobs:
             exit 1
           fi
 
+      - name: Reject local custom libtpu in build context
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          local_libtpu=(libtpu.so*)
+          if [[ "${#local_libtpu[@]}" -gt 0 ]]; then
+            echo "::error::Unexpected local libtpu.so* file(s) in build context: ${local_libtpu[*]}"
+            exit 1
+          fi
+
       - name: Build and push the dependency image
         id: build_push
         timeout-minutes: ${{ inputs.timeout_minutes }}

@@ -87,9 +87,6 @@ COPY ${PACKAGE_DIR}/dependencies/requirements/ src/dependencies/requirements/
 COPY ${PACKAGE_DIR}/dependencies/scripts/ src/dependencies/scripts/
 COPY ${PACKAGE_DIR}/maxtext/integration/vllm/ src/maxtext/integration/vllm/
 
-# Copy the custom libtpu.so file if it exists
-COPY libtpu.so* /root/custom_libtpu/
-
 # Install dependencies - these steps are cached unless the copied files change
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,from=airlock-bootstrap,source=/airlock-apt-methods,target=/tmp/airlock-apt-methods \
