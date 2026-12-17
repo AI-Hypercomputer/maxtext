@@ -15,7 +15,7 @@
 """Qwen3.8-Flash-Next model in m3 format.
 
 Self-contained single-file implementation following the m3 design
-(go/maxtext-m3-design): the model owns every component of its architecture,
+(see src/maxtext/m3/DESIGN.md): the model owns every component of its architecture,
 composed from Flax NNX primitives, with no shared decoder or attention class.
 
 Sections (in dependency order):

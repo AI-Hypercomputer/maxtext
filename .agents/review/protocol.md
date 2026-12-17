@@ -156,7 +156,10 @@ are worth posting.
        reads as "done".
      - **Security:** shell or command injection, unsafe deserialization (e.g.,
        `pickle`, or `yaml.load` without a safe loader), secrets in code or logs,
-       and, in GitHub workflows, untrusted `${{ github.event.* }}` values
+       internal-only links, changelist IDs (suggest replacing with the
+       corresponding GitHub PR number when one exists), or local developer home
+       paths in public diffs (files exported outside internal-only paths), and,
+       in GitHub workflows, untrusted `${{ github.event.* }}` values
        interpolated into `run:` steps, `pull_request_target` jobs that check out
        PR code, or overly broad `permissions`.
    - Keep a defect only if you can name the input, config, or code path that

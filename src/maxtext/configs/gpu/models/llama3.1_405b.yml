@@ -1,6 +1,6 @@
 base_config: "base.yml"
 run_name: "gpu_train_test"
-# Args coming from the NVIDIA spreadsheet http://shortn/_AhULYn1mX4.
+# Args from NVIDIA GPU benchmark configuration.
 hardware: "gpu"
 steps: 10
 model_name: "llama3.1-405b"
