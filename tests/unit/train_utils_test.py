@@ -64,6 +64,7 @@ class MockConfig:
   gradient_accumulation_steps: int = 1
   packing: bool = False
   dataset_type: str = "synthetic"
+  max_segments_per_seq: int = -1
 
   # Fields needed for create_training_optimizer
   opt_type: str = "adamw"
@@ -275,10 +276,16 @@ class TestValidateTrainConfig(unittest.TestCase):
     validate_train_config(config)  # Should not raise
 
   def test_packing_with_synthetic_data_logs_warning(self):
-    """Verifies no exception for packing + synthetic (just logs a warning)."""
-    config = MockConfig(packing=True, dataset_type="synthetic")
-    # Should not raise - just log a warning
-    validate_train_config(config)
+    """Verifies warning is logged only when synthetic packing has max_segments_per_seq < 2."""
+    with mock.patch.object(train_utils.max_logging, "log") as mock_log:
+      config = MockConfig(packing=True, dataset_type="synthetic")
+      validate_train_config(config)
+      self.assertTrue(any("Sequence packing is essentially ignored" in call.args[0] for call in mock_log.call_args_list))
+
+    with mock.patch.object(train_utils.max_logging, "log") as mock_log:
+      config = MockConfig(packing=True, dataset_type="synthetic", max_segments_per_seq=4)
+      validate_train_config(config)
+      self.assertFalse(any("Sequence packing is essentially ignored" in call.args[0] for call in mock_log.call_args_list))
 
   def test_local_dataset_path_logs_warning(self):
     """Verifies no exception for local dataset_path (just logs a warning)."""

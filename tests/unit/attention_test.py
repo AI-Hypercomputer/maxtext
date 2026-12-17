@@ -2561,6 +2561,8 @@ class LoadBalancedMaskTest(unittest.TestCase):
 _TE_BRIDGE_LAZY_INITS = []
 # rngs handed to each ToNNX wrapper, so a test can assert the bridge can still initialize.
 _TE_BRIDGE_RNGS = []
+# Records kwargs passed to TE DotProductAttention constructor.
+_TE_DPA_KWARGS = []
 
 
 class CudnnTePackedSequenceDescriptorTest(unittest.TestCase):
@@ -2574,11 +2576,15 @@ class CudnnTePackedSequenceDescriptorTest(unittest.TestCase):
       attention_type=AttentionType.GLOBAL,
       chunk_attn_window_size=None,
       sinks=None,
+      decoder_segment_ids=None,
+      batch_size=1,
+      pass_segment_positions=True,
   ):
     """Runs TE attention with fake Transformer Engine modules."""
     sequence_descriptor.calls = []
     _TE_BRIDGE_LAZY_INITS.clear()
     _TE_BRIDGE_RNGS.clear()
+    _TE_DPA_KWARGS.clear()
 
     class FakeWrappedAttention:
       """Stands in for the ToNNX-wrapped TE DotProductAttention."""
@@ -2599,8 +2605,12 @@ class CudnnTePackedSequenceDescriptorTest(unittest.TestCase):
       _TE_BRIDGE_RNGS.append(kwargs.get("rngs"))
       return FakeWrappedAttention()
 
+    def fake_dpa(**kwargs):
+      _TE_DPA_KWARGS.append(kwargs)
+      return mock.Mock()
+
     transformer_module = types.ModuleType("transformer_engine.jax.flax.transformer")
-    transformer_module.DotProductAttention = mock.Mock()
+    transformer_module.DotProductAttention = fake_dpa
     attention_module = types.ModuleType("transformer_engine.jax.attention")
     attention_module.SequenceDescriptor = sequence_descriptor
     fake_modules = {
@@ -2635,10 +2645,12 @@ class CudnnTePackedSequenceDescriptorTest(unittest.TestCase):
         attention_type=attention_type,
         chunk_attn_window_size=chunk_attn_window_size,
     )
-    query = jnp.zeros((1, 4, 2, 2), dtype=jnp.float32)
-    key = jnp.zeros((1, 4, 2, 2), dtype=jnp.float32)
-    value = jnp.zeros((1, 4, 2, 2), dtype=jnp.float32)
-    segment_positions = jnp.arange(4, dtype=jnp.int32)[None, :]
+    query = jnp.zeros((batch_size, 4, 2, 2), dtype=jnp.float32)
+    key = jnp.zeros((batch_size, 4, 2, 2), dtype=jnp.float32)
+    value = jnp.zeros((batch_size, 4, 2, 2), dtype=jnp.float32)
+    segment_positions = (
+        jnp.broadcast_to(jnp.arange(4, dtype=jnp.int32)[None, :], (batch_size, 4)) if pass_segment_positions else None
+    )
 
     with (
         mock.patch.dict(sys.modules, fake_modules),
@@ -2650,7 +2662,7 @@ class CudnnTePackedSequenceDescriptorTest(unittest.TestCase):
           query=query,
           key=key,
           value=value,
-          decoder_segment_ids=None,
+          decoder_segment_ids=decoder_segment_ids,
           segment_positions=segment_positions,
           sinks=sinks,
       )
@@ -3168,6 +3180,157 @@ class CudnnTePackedSequenceDescriptorTest(unittest.TestCase):
           self.assertEqual(out.shape, (4, 4, 2, v_dim))
           self.assertEqual(out.sharding.spec, qkv_spec)
           self.assertTrue(bool(jnp.all(jnp.isfinite(out))))
+
+  def test_synthetic_packed_uses_thd_layout_when_max_segments_ge_2(self):
+    """Synthetic data with packing=True and max_segments_per_seq >= 2 must use THD."""
+
+    class SequenceDescriptor:
+      calls = []
+
+      @classmethod
+      def from_segment_ids_and_pos(cls, **kwargs):
+        cls.calls.append(kwargs)
+        return kwargs
+
+    config = types.SimpleNamespace(
+        context_sharding="context",
+        context_parallel_strategy="ring",
+        context_parallel_load_balance=False,
+        packing=True,
+        dataset_type="synthetic",
+        max_segments_per_seq=4,
+        head_dim=2,
+        attention_kernel="cudnn_flash_te",
+    )
+    seg_ids = jnp.array([[1, 1, 2, 2]], dtype=jnp.int32)
+    output, descriptor_calls = self._call_te_attention(
+        SequenceDescriptor,
+        config=config,
+        decoder_segment_ids=seg_ids,
+    )
+
+    self.assertEqual(len(_TE_DPA_KWARGS), 1)
+    self.assertEqual(_TE_DPA_KWARGS[0]["qkv_layout"], "THD_THD_THD")
+    self.assertEqual(_TE_DPA_KWARGS[0]["max_segments_per_seq"], 4)
+    self.assertEqual(len(descriptor_calls), 1)
+    self.assertTrue(descriptor_calls[0]["is_thd"])
+    self.assertFalse(descriptor_calls[0]["is_segment_ids_reordered"])
+    np.testing.assert_array_equal(np.asarray(descriptor_calls[0]["segment_ids"]), np.asarray(seg_ids))
+    self.assertIs(output, descriptor_calls[0])
+
+  def test_synthetic_single_segment_or_unpacked_keeps_bshd_layout(self):
+    """Single-segment synthetic configs (packing=False or max_segments_per_seq < 2) stay on BSHD."""
+
+    class SequenceDescriptor:
+      calls = []
+
+      @classmethod
+      def from_segment_ids_and_pos(cls, **kwargs):
+        cls.calls.append(kwargs)
+        return kwargs
+
+    for packing, max_segs in ((True, -1), (True, 1), (False, 4)):
+      with self.subTest(packing=packing, max_segments_per_seq=max_segs):
+        config = types.SimpleNamespace(
+            context_sharding="context",
+            context_parallel_strategy="ring",
+            context_parallel_load_balance=False,
+            packing=packing,
+            dataset_type="synthetic",
+            max_segments_per_seq=max_segs,
+            head_dim=2,
+            attention_kernel="cudnn_flash_te",
+            shard_mode="auto",
+            debug_sharding=False,
+        )
+        mesh = Mesh(np.array(jax.devices()[:1]), ("context",))
+        output, descriptor_calls = self._call_te_attention(SequenceDescriptor, config=config, mesh=mesh)
+        self.assertEqual(len(_TE_DPA_KWARGS), 1)
+        self.assertEqual(_TE_DPA_KWARGS[0]["qkv_layout"], "BSHD_BSHD_BSHD")
+        self.assertEqual(_TE_DPA_KWARGS[0]["max_segments_per_seq"], 1)
+        self.assertEqual(descriptor_calls, [])
+        self.assertEqual(output.dtype, jnp.uint8)
+        # Single-segment causal mask: column 0 is unmasked (0) for all 4 tokens.
+        self.assertEqual(int(jnp.sum(jnp.logical_not(output[0, 0, 0, :, 0]))), 4)
+
+  def test_packed_attention_sinks_dummy_descriptor_matches_prefill_batch_size(self):
+    """lazy_init dummy THD SequenceDescriptor matches dummy_query_prefill batch size 1."""
+
+    class SequenceDescriptor:
+      calls = []
+
+      @classmethod
+      def from_segment_ids_and_pos(cls, **kwargs):
+        cls.calls.append(kwargs)
+        return kwargs
+
+    config = types.SimpleNamespace(
+        context_sharding="context",
+        context_parallel_strategy="ring",
+        context_parallel_load_balance=False,
+        packing=True,
+        dataset_type="synthetic",
+        max_segments_per_seq=4,
+        head_dim=2,
+        attention_kernel="cudnn_flash_te",
+    )
+    self._call_te_attention(
+        SequenceDescriptor,
+        config=config,
+        sinks=jnp.zeros((2,), dtype=jnp.float32),
+        batch_size=4,
+    )
+    self.assertEqual(len(_TE_BRIDGE_LAZY_INITS), 1)
+    dummy_desc = _TE_BRIDGE_LAZY_INITS[0]
+    self.assertEqual(dummy_desc["segment_ids"].shape, (1, 4))
+    self.assertEqual(dummy_desc["segment_pos"].shape, (1, 4))
+
+  def test_packed_thd_defaults_none_segment_positions(self):
+    """Packed THD defaults missing segment_positions on non-CP callers and rejects None under ring CP."""
+
+    class SequenceDescriptor:
+      calls = []
+
+      @classmethod
+      def from_segment_ids_and_pos(cls, **kwargs):
+        cls.calls.append(kwargs)
+        return kwargs
+
+    config = types.SimpleNamespace(
+        context_sharding="context",
+        context_parallel_strategy="ring",
+        context_parallel_load_balance=False,
+        packing=True,
+        dataset_type="synthetic",
+        max_segments_per_seq=4,
+        head_dim=2,
+        attention_kernel="cudnn_flash_te",
+    )
+    seg_ids = jnp.array([[1, 1, 2, 2], [1, 2, 2, 0]], dtype=jnp.int32)
+    _, descriptor_calls = self._call_te_attention(
+        SequenceDescriptor,
+        config=config,
+        decoder_segment_ids=seg_ids,
+        batch_size=2,
+        pass_segment_positions=False,
+    )
+    self.assertEqual(len(_TE_DPA_KWARGS), 1)
+    self.assertEqual(_TE_DPA_KWARGS[0]["qkv_layout"], "THD_THD_THD")
+    self.assertEqual(len(descriptor_calls), 1)
+    expected_pos = np.array([[0, 1, 2, 3], [0, 1, 2, 3]], dtype=np.int32)
+    np.testing.assert_array_equal(np.asarray(descriptor_calls[0]["segment_pos"]), expected_pos)
+
+    cp_config = types.SimpleNamespace(**{**vars(config), "context_parallel_load_balance": True})
+    cp_mesh = types.SimpleNamespace(shape={"context": 2})
+    with self.assertRaisesRegex(ValueError, "segment_positions is required"):
+      self._call_te_attention(
+          SequenceDescriptor,
+          config=cp_config,
+          mesh=cp_mesh,
+          decoder_segment_ids=seg_ids,
+          batch_size=2,
+          pass_segment_positions=False,
+      )
 
 
 class CudnnFlashJaxTrainingTest(unittest.TestCase):

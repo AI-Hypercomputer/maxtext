@@ -704,10 +704,11 @@ def validate_train_config(config):
         " use other quantization or set gradient_accumulation_steps to 1"
     )
 
-  if config.packing and config.dataset_type == "synthetic":
+  if config.packing and config.dataset_type == "synthetic" and config.max_segments_per_seq < 2:
     max_logging.log(
-        "WARNING: Sequence packing is essentially ignored for synthetic data. "
-        "Please use a real dataset to use sequence packing."
+        "WARNING: Sequence packing is essentially ignored for synthetic data when "
+        "max_segments_per_seq < 2. Set max_segments_per_seq >= 2 or use a real "
+        "dataset to use sequence packing."
     )
 
 
