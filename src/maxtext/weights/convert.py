@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import functools
 import logging
 import time
 from typing import Any, Protocol, TypeAlias
@@ -26,18 +27,22 @@ import numpy as np
 
 from maxtext.weights import layout
 from maxtext.weights import ops
-from maxtext.weights.layout import Names
+from maxtext.weights.layout import LeafSpec, Names
 from maxtext.weights.plan import Plan, PlanGroup, PlanStage
 
 __all__ = [
     "DictSink",
+    "LazySink",
     "Sink",
     "Source",
+    "Thunk",
     "convert",
+    "convert_lazy",
     "source_from_tree",
 ]
 
 Source: TypeAlias = Mapping[str, ops.Array] | Callable[[str], ops.Array]
+Thunk: TypeAlias = Callable[[], np.ndarray]
 
 _TMP = ops.TMP_KEY_PREFIX
 
@@ -52,6 +57,22 @@ class Sink(Protocol):
     ...
 
   def set_convert_time(self, seconds: float) -> None:
+    ...
+
+  def close(self) -> Any:
+    ...
+
+  def abort(self) -> None:
+    ...
+
+
+class LazySink(Protocol):
+  """Host-NumPy lazy target receiver for `convert_lazy()` (e.g., `LazyOrbaxSink`)."""
+
+  def open(self, plan: Plan) -> None:
+    ...
+
+  def write_lazy(self, group: PlanGroup, thunks: Mapping[str, tuple[Thunk, LeafSpec]]) -> None:
     ...
 
   def close(self) -> Any:
@@ -191,7 +212,27 @@ def _exec_host_group(group: PlanGroup, source: Source, cache: dict[str, ops.Arra
   return _attach_tie_aliases(out, group)
 
 
-def _safe_abort(sink: Sink) -> None:
+def _eval_lazy_scanned_target(group: PlanGroup, target: str, source: Source) -> np.ndarray:
+  """Materializes a single target of a `scanned_target_host` group by slicing per layer without stacking siblings."""
+  alias_src = {dst_t: src_t for src_t, dst_t in group.tie_aliases}
+  real_tgt = alias_src.get(target, target)
+  spec = group.targets[real_tgt]
+  buf = np.empty(spec.shape, dtype=spec.dtype)
+  slot_k = group.target_slice_key[real_tgt]
+  axes = group.target_write_axes[real_tgt]
+  coords = group.target_write_indices[real_tgt]
+  for k, src_keys in enumerate(group.source_slices):
+    init_env = {f"in_{i}": np.asarray(_fetch(source, sk)) for i, sk in enumerate(src_keys)}
+    env = _run_stages(group.stages, init_env, np)
+    _write_slice_inplace(buf, np.asarray(env[slot_k]), axes, coords[k])
+  return buf
+
+
+def _eval_lazy_group_target(group: PlanGroup, target: str, source: Source) -> np.ndarray:
+  return np.asarray(_exec_host_group(group, source, cache=None)[target])
+
+
+def _safe_abort(sink: Sink | LazySink) -> None:
   try:
     sink.abort()
   except Exception:  # pylint: disable=broad-exception-caught
@@ -236,6 +277,28 @@ def convert(
         if plan.last_reader.get(s_key) == idx:
           cache.pop(s_key, None)
     sink.set_convert_time(time.monotonic() - t0)
+    return sink.close()
+  except Exception:
+    _safe_abort(sink)
+    raise
+
+
+def convert_lazy(plan: Plan, source: Source, sink: LazySink) -> Any:
+  """Executes a host-NumPy `plan` lazily into `sink` without materializing tensors until thunks run."""
+  if not callable(getattr(sink, "write_lazy", None)):
+    raise TypeError(f"convert_lazy() requires a LazySink with write_lazy(), got {type(sink).__name__}")
+  for grp in plan.groups:
+    if grp.mode == "scanned_source_vmap":
+      raise ValueError("convert_lazy() does not support device mode 'scanned_source_vmap'")
+    if any(spec.sharding is not None for spec in grp.targets.values()):
+      raise ValueError("convert_lazy() does not support non-None LeafSpec.sharding")
+
+  try:
+    sink.open(plan)
+    for grp in plan.groups:
+      fn = _eval_lazy_scanned_target if grp.mode == "scanned_target_host" else _eval_lazy_group_target
+      thunks = {t: (functools.partial(fn, grp, t, source), spec) for t, spec in grp.targets.items()}
+      sink.write_lazy(grp, thunks)
     return sink.close()
   except Exception:
     _safe_abort(sink)

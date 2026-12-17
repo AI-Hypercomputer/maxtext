@@ -27,6 +27,36 @@ from maxtext.weights.layout import Layout, LayoutRule, LeafSpec, Names, ScanInfo
 from maxtext.weights.rules import Concat, Synthesize, Transpose, WeightConverter, WeightRenaming
 
 
+class _RecordingLazySink:
+  """Minimal `LazySink` recording thunks without invoking them during `convert_lazy()`."""
+
+  def __init__(self, *, fail_on: str | None = None) -> None:
+    self.open_calls = 0
+    self.abort_calls = 0
+    self.fail_on = fail_on
+    self.thunks: dict[str, tuple[w_convert.Thunk, LeafSpec]] = {}
+
+  def open(self, plan: w_plan.Plan) -> None:
+    del plan
+    self.open_calls += 1
+    if self.fail_on == "open":
+      raise RuntimeError("boom open")
+
+  def write_lazy(self, group: w_plan.PlanGroup, thunks) -> None:
+    del group
+    if self.fail_on == "write":
+      raise RuntimeError("boom write")
+    self.thunks.update(thunks)
+
+  def close(self):
+    if self.fail_on == "close":
+      raise RuntimeError("boom close")
+    return self.thunks
+
+  def abort(self) -> None:
+    self.abort_calls += 1
+
+
 class _FailingEagerSink(w_convert.DictSink):
   """Eager `Sink` injecting failures on `open`, `write`, or `close` to test `abort()`."""
 
@@ -135,8 +165,14 @@ class HostAndLazyConvertTest(unittest.TestCase):
     np.testing.assert_array_equal(out["hf.l4.w"], local_arr[:, 1, 0, :].T)
     np.testing.assert_array_equal(out["hf.l3.w"], global_arr[:, 0, :].T)
 
-  def test_multi_output_scanned_target_host_eager(self):
+  def test_multi_output_scanned_target_host_eager_and_lazy_reread_per_target(self):
     raw = {f"hf.l{i}.gate_up": np.arange(i * 100, i * 100 + 24, dtype=np.float32).reshape(6, 4) for i in range(2)}
+    read_counts = {k: 0 for k in raw}
+
+    def counting_source(key: str) -> np.ndarray:
+      read_counts[key] += 1
+      return raw[key]
+
     src = Layout(names=Names.HF, leaves={k: LeafSpec(v.shape, v.dtype) for k, v in raw.items()})
     dst = Layout(
         names=Names.MAXTEXT,
@@ -155,6 +191,17 @@ class HostAndLazyConvertTest(unittest.TestCase):
     np.testing.assert_array_equal(eager["mt.scanned.wi_0"][:, 1, :], raw["hf.l1.gate_up"][:3])
     np.testing.assert_array_equal(eager["mt.scanned.wi_1"][:, 0, :], raw["hf.l0.gate_up"][3:])
 
+    # convert_lazy must read 0 tensors before thunks execute, then re-read per target.
+    lazy_sink = _RecordingLazySink()
+    thunks = w_convert.convert_lazy(plan, counting_source, lazy_sink)
+    self.assertEqual(read_counts, {"hf.l0.gate_up": 0, "hf.l1.gate_up": 0})
+    wi0 = thunks["mt.scanned.wi_0"][0]()
+    self.assertEqual(read_counts, {"hf.l0.gate_up": 1, "hf.l1.gate_up": 1})
+    np.testing.assert_array_equal(wi0, eager["mt.scanned.wi_0"])
+    wi1 = thunks["mt.scanned.wi_1"][0]()
+    self.assertEqual(read_counts, {"hf.l0.gate_up": 2, "hf.l1.gate_up": 2})
+    np.testing.assert_array_equal(wi1, eager["mt.scanned.wi_1"])
+
   def test_upfront_guards_fire_before_sink_open_and_abort_on_errors(self):
     sh = jax.sharding.SingleDeviceSharding(jax.devices()[0])
     arr = np.ones((2, 4), dtype=np.float32)
@@ -168,10 +215,35 @@ class HostAndLazyConvertTest(unittest.TestCase):
         Layout(names=Names.MAXTEXT, leaves={"mt.w": LeafSpec((2, 4), arr.dtype)}),
         Layout(names=Names.HF, leaves={"hf.w": LeafSpec((2, 4), arr.dtype, sharding=sh)}),
     )
+    vmap_scan = ScanInfo(num_layers=2, cycle=1, scan_axis=0)
+    vmap_leaves = {"params-decoder-layers-w": LeafSpec((2, 4), arr.dtype, sharding=sh)}
+    vmap_plan = w_plan.build_plan(
+        [WeightRenaming(f"params-decoder-layers_{i}-w", f"hf.l{i}.w") for i in range(2)],
+        Layout(names=Names.MAXTEXT, leaves=vmap_leaves, rules=vmap_scan.layout_rules(vmap_leaves)),
+        Layout(names=Names.HF),
+    )
+
+    lazy_sink = _RecordingLazySink()
+    with self.assertRaises(TypeError):
+      w_convert.convert(simple_plan, {"mt.w": arr}, lazy_sink)  # type: ignore[arg-type]
+    self.assertEqual(lazy_sink.open_calls, 0)
+
     eager_sink = _FailingEagerSink("none")
+    with self.assertRaises(TypeError):
+      w_convert.convert_lazy(simple_plan, {"mt.w": arr}, eager_sink)  # type: ignore[arg-type]
+    self.assertEqual(eager_sink.open_calls, 0)
+
     with self.assertRaises(ValueError):
       w_convert.convert(sharded_dst_plan, {"mt.w": arr}, eager_sink)
     self.assertEqual(eager_sink.open_calls, 0)
+
+    with self.assertRaises(ValueError):
+      w_convert.convert_lazy(vmap_plan, {"params-decoder-layers-w": arr}, lazy_sink)
+    self.assertEqual(lazy_sink.open_calls, 0)
+
+    with self.assertRaises(ValueError):
+      w_convert.convert_lazy(sharded_dst_plan, {"mt.w": arr}, lazy_sink)
+    self.assertEqual(lazy_sink.open_calls, 0)
 
     for stage in ("open", "write", "close"):
       s = _FailingEagerSink(stage)
