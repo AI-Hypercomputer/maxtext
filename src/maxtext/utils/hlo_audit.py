@@ -12,12 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Zero-TPU XLA HLO HBM, collective, and capacity auditor.
+"""Zero-TPU XLA HLO HBM, collective, scheduling overlap, and capacity auditor.
 
 Zero external dependencies (Python 3 standard library only). Parses XLA
-post-optimization text dumps (`after_optimizations.txt`,
-`buffer-assignment.txt`, and `memory-usage-report.txt`) produced by AOT
-compilation (`maxtext.trainers.pre_train.train_compile`) to report:
+post-optimization text dumps (`after_optimizations.txt` or
+`after_latency_hiding_scheduler`, `buffer-assignment.txt`, and
+`memory-usage-report.txt`) produced by AOT compilation
+(`maxtext.trainers.pre_train.train_compile`) to report:
 
 1. Exact per-device HBM accounting matching XLA's `memory-usage-report.txt`,
    split into Params, Temp Allocations, Other HBM, Host Offload (PCIe), and VMEM.
@@ -26,7 +27,11 @@ compilation (`maxtext.trainers.pre_train.train_compile`) to report:
 3. Collective traffic (including tuple-output combined collectives and
    async/SparseCore-wrapped collectives) and SPMD bug suspects with Python
    `file:line` provenance resolved from HLO `StackFrames`.
-4. Cross-dump `diff` for HBM and collective deltas across PRs or configs.
+4. Exposed vs. overlapped collective scheduling analysis in post-LHS scheduled
+   HLO order across synchronous, direct async (`<op>-start`/`-update`/`-done`),
+   and unified/SparseCore (`async-start`/`async-update`/`async-done`) collectives.
+5. Cross-dump `diff` for HBM, collective, and exposed-collective deltas across
+   PRs or configs.
 
 Usage:
   python3 -m maxtext.utils.hlo_audit inspect <dump_dir> [--hbm-limit-gib 94.74] [--json]
@@ -87,6 +92,20 @@ _COLLECTIVE_OPS = frozenset(
     }
 )
 
+# Compute-bearing HLO opcodes that can hide async collective latency when scheduled
+# between a collective's launch (start/update handoff) and its matching done op.
+_COMPUTE_OPS = frozenset(
+    {
+        "fusion",
+        "dot",
+        "convolution",
+        "custom-call",
+        "while",
+        "call",
+        "conditional",
+    }
+)
+
 _STACK_SECTIONS = frozenset({"FileNames", "FunctionNames", "FileLocations", "StackFrames"})
 
 _MEM_SPACE_RE = re.compile(r"^Memory Space:\s*(.+?)\s*\(color=(-?\d+)\)")
@@ -98,6 +117,7 @@ _ALLOC_HDR_RE = re.compile(r"^allocation\s+(\d+):\s+size\s+(\d+)(?:,\s*color\s+(
 _COMP_START_RE = re.compile(r"^(?:ENTRY\s+)?%?([A-Za-z_][A-Za-z0-9_.-]*)\s*(?:\(.*|\{)\s*$")
 _COMP_END_RE = re.compile(r"^\}(?:,\s*(?:execution_thread|backend_config)=.*)?(?:\s*//.*)?\s*$")
 _EXEC_THREAD_RE = re.compile(r'execution_thread="([^"]+)"')
+_ASYNC_THREAD_RE = re.compile(r'async_execution_thread="([^"]+)"')
 _INST_PREFIX_RE = re.compile(r"^\s*(?:ROOT\s+)?%?([A-Za-z_][A-Za-z0-9_.-]*)\s*=\s*")
 _OPCODE_RE = re.compile(r"([a-z0-9-]+)\(")
 _STACK_ENTRY_RE = re.compile(r"^(\d+)\s+(.*)$")
@@ -108,12 +128,46 @@ _CALLS_RE = re.compile(r"calls=%?([^\s,}]+)")
 _CALLED_COMPS_RE = re.compile(r"(?:called_computations|branch_computations)=\{([^}]+)\}")
 _CHILD_COMP_ATTR_RE = re.compile(r"(?:to_apply|body|true_computation|false_computation|calls)=%?([^\s,}]+)")
 _OPERAND_NAME_RE = re.compile(r"(?:^|\s)%?([A-Za-z_][A-Za-z0-9_.-]*)$")
+_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/")
 _STACK_FRAME_ID_RE = re.compile(r"stack_frame_id=(\d+)")
 _FILE_LOC_ID_RE = re.compile(r"file_location_id=(\d+)")
 _FILE_NAME_ID_RE = re.compile(r"file_name_id=(\d+)")
 _LINE_NUM_RE = re.compile(r"line=(\d+)")
 _COMP_REF_RE = re.compile(r"%?([A-Za-z_][A-Za-z0-9_.-]*)")
-_AFTER_OPT_RE = re.compile(r"[._]after_optimizations.*$")
+_LHS_PASS_NAME = r"(?:[A-Za-z0-9_-]+[-_])?latency[-_]hiding(?:[-_]layer)?[-_]scheduler"
+_POST_LHS_DUMP_RE = re.compile(rf"(?:\.\d+\.(?:[^.]+\.)?|[._])after_{_LHS_PASS_NAME}(?:\.before_[^/]+)?\.txt$")
+_AFTER_OPT_RE = re.compile(
+    rf"(?:[._](?:\d+\.)?after_optimizations" rf"|(?:\.\d+\.(?:[^.]+\.)?|[._])after_{_LHS_PASS_NAME}(?=$|\.)).*$"
+)
+_CUSTOM_CALL_TARGET_RE = re.compile(r'custom_call_target="([^"]+)"')
+
+# XLA bookkeeping / allocation custom-call targets that perform zero compute work
+# and must not mark an enclosing async collective as overlapped.
+_NON_COMPUTE_CUSTOM_CALL_TARGETS = frozenset(
+    {
+        "AllocateBuffer",
+        "CreateBuffer",
+        "Pin",
+        "Unpin",
+        "PinToDevice",
+        "PinToDeviceSram",
+        "FanOut",
+        "FanIn",
+        "xla_color_prev_output_vmem",
+        "__xla_internal_call_marker_before",
+        "__xla_internal_call_marker_after",
+    }
+)
+
+
+def _is_compute_instruction(inst: "_HloInstruction") -> bool:
+  """Returns whether `inst` performs compute rather than allocation/bookkeeping."""
+  if inst.opcode not in _COMPUTE_OPS:
+    return False
+  if inst.opcode != "custom-call":
+    return True
+  m_target = _CUSTOM_CALL_TARGET_RE.search(inst.rest)
+  return not (m_target and m_target.group(1) in _NON_COMPUTE_CUSTOM_CALL_TARGETS)
 
 
 @dataclass(frozen=True)
@@ -251,9 +305,39 @@ def _first_operand_name(rest: str) -> str | None:
     idx += 1
   if idx >= length or rest[idx] not in ",)":
     return None
-  first_arg = rest[open_idx + 1 : idx].strip()
+  first_arg = _BLOCK_COMMENT_RE.sub(" ", rest[open_idx + 1 : idx]).strip()
   m = _OPERAND_NAME_RE.search(first_arg)
   return m.group(1) if m else None
+
+
+def _count_call_operands(rest: str) -> int:
+  """Counts top-level operands inside `opcode(arg0, arg1, ...)`."""
+  open_idx = rest.find("(")
+  if open_idx == -1:
+    return 0
+  idx = open_idx + 1
+  length = len(rest)
+  depth = 1
+  commas = 0
+  # NOMUTANTS(LCR): Guards 0-arg calls; _parse_hlo_module invokes this only after _first_operand_name matches.
+  has_non_ws = False
+  while idx < length and depth > 0:
+    ch = rest[idx]
+    if ch == "/" and idx + 1 < length and rest[idx + 1] == "*":
+      end = rest.find("*/", idx + 2)
+      idx = end + 2 if end != -1 else length
+      continue
+    if ch in "([{":
+      depth += 1
+      has_non_ws = True
+    elif ch in ")]}":
+      depth -= 1
+    elif ch == "," and depth == 1:
+      commas += 1
+    elif not ch.isspace():
+      has_non_ws = True
+    idx += 1
+  return (commas + 1) if has_non_ws else 0
 
 
 def _first_shape_label(shape_expr: str) -> str:
@@ -346,11 +430,24 @@ def _dumps_by_module(dump_dir: str, suffix: str) -> dict[str, str]:
   return by_mod
 
 
+def _hlo_dumps_by_module(dump_dir: str) -> dict[str, str]:
+  """Maps each module prefix to `after_optimizations.txt`, falling back to latest post-LHS dump."""
+  by_mod = _dumps_by_module(dump_dir, "after_optimizations.txt")
+  escaped_dir = glob.escape(dump_dir)
+  lhs_by_mod: dict[str, str] = {}
+  for path in sorted(glob.glob(os.path.join(escaped_dir, "*after_*latency*hiding*scheduler*.txt"))):
+    if _POST_LHS_DUMP_RE.search(os.path.basename(path)):
+      lhs_by_mod[_module_prefix(path, ".txt")] = path
+  for mod, path in lhs_by_mod.items():
+    by_mod.setdefault(mod, path)
+  return by_mod
+
+
 def _select_dump_files(dump_dir: str, module_hint: str) -> tuple[str | None, str | None, str | None]:
   """Selects matching dump files anchored to a single XLA module prefix."""
   mem_by_mod = _dumps_by_module(dump_dir, "memory-usage-report.txt")
   ba_by_mod = _dumps_by_module(dump_dir, "buffer-assignment.txt")
-  hlo_by_mod = _dumps_by_module(dump_dir, "after_optimizations.txt")
+  hlo_by_mod = _hlo_dumps_by_module(dump_dir)
   all_mods = sorted(set(mem_by_mod) | set(ba_by_mod) | set(hlo_by_mod))
   if not all_mods:
     return None, None, None
@@ -466,7 +563,7 @@ def _resolve_source_location(text: str, sections: dict[str, dict[str, str]]) -> 
 
 
 def _parse_hlo_module(path: str) -> dict[str, Any]:
-  """Parses HLO module structure, StackFrames, computations, and collectives."""
+  """Parses HLO module structure, StackFrames, computations, collectives, and scheduling."""
   sections: dict[str, dict[str, str]] = {}
   cur_sec: str | None = None
   in_header = True
@@ -615,7 +712,15 @@ def _parse_hlo_module(path: str) -> dict[str, Any]:
 
   coll_summary: dict[str, dict[str, int]] = {}
   suspicious_ops: list[dict[str, Any]] = []
+  scheduling_events: list[dict[str, Any]] = []
   while_count = 0
+
+  def _resolve_first_source(metadata_texts: tuple[str, ...]) -> str:
+    for text in metadata_texts:
+      resolved = _resolve_source_location(text, sections)
+      if resolved != "unknown":
+        return resolved
+    return "unknown"
 
   def _record_collective(
       op: str,
@@ -624,25 +729,45 @@ def _parse_hlo_module(path: str) -> dict[str, Any]:
       lineno: int,
       *,
       count: int = 1,
+      mode: str,
+      thread: str,
+      computation: str,
+      intervening_ops: int,
+      intervening_compute_ops: int,
   ) -> None:
     sz = _sum_shape_bytes(shape_expr)
     rec = coll_summary.setdefault(op, {"count": 0, "bytes": 0})
     rec["count"] += count
     rec["bytes"] += sz * count
     is_spmd = any('is_spmd_generated="true"' in t for t in metadata_texts)
+    shape_label = _first_shape_label(shape_expr)
+    src = _resolve_first_source(metadata_texts)
+    overlapped = bool(is_scheduled and mode == "async" and intervening_compute_ops > 0)
+    scheduling_events.append(
+        {
+            "op": op,
+            "size_bytes": sz,
+            "size_mib": round(sz / MIB, 1),
+            "count": count,
+            "shape": shape_label,
+            "mode": mode,
+            "thread": thread,
+            "overlapped": overlapped if is_scheduled else None,
+            "intervening_ops": intervening_ops,
+            "intervening_compute_ops": intervening_compute_ops,
+            "spmd": is_spmd,
+            "computation": computation,
+            "source": src,
+            "line": lineno,
+        }
+    )
     if (op in ("all-to-all", "collective-permute") and sz >= 16 * MIB) or (op == "all-gather" and sz >= 512 * MIB):
-      src = "unknown"
-      for text in metadata_texts:
-        resolved = _resolve_source_location(text, sections)
-        if resolved != "unknown":
-          src = resolved
-          break
       suspicious_ops.append(
           {
               "op": op,
               "size_bytes": sz,
               "size_mib": round(sz / MIB, 1),
-              "shape": _first_shape_label(shape_expr),
+              "shape": shape_label,
               "spmd": is_spmd,
               "source": src,
               "line": lineno,
@@ -650,43 +775,82 @@ def _parse_hlo_module(path: str) -> dict[str, Any]:
           }
       )
 
+  def _count_intervening(insts_list: list[_HloInstruction], start_pos: int, end_pos: int) -> tuple[int, int]:
+    span = insts_list[start_pos + 1 : end_pos]
+    compute = sum(1 for item in span if _is_compute_instruction(item))
+    return len(span), compute
+
   for cname, insts in comps.items():
     if cname in async_called_comps:
       continue
-    open_async: dict[str, tuple[_HloInstruction, list[tuple[_HloInstruction, int]]]] = {}
-    open_direct: dict[str, tuple[str, _HloInstruction]] = {}
+    # Maps in-flight name -> (thread, handoff_pos, start_inst, inner_collectives)
+    open_async: dict[str, tuple[str, int, _HloInstruction, list[tuple[_HloInstruction, int]]]] = {}
+    # Maps in-flight name -> (base_op, thread, handoff_pos, start_inst)
+    open_direct: dict[str, tuple[str, str, int, _HloInstruction]] = {}
 
-    for inst in insts:
+    for pos, inst in enumerate(insts):
       op = inst.opcode
       if op == "while":
         while_count += 1
       elif op in _COLLECTIVE_OPS:
-        _record_collective(op, inst.shape_expr, (inst.rest,), inst.lineno)
+        _record_collective(
+            op,
+            inst.shape_expr,
+            (inst.rest,),
+            inst.lineno,
+            mode="sync",
+            thread=comp_threads.get(cname, "main"),
+            computation=cname,
+            intervening_ops=0,
+            intervening_compute_ops=0,
+        )
       elif op.endswith("-start") and op != "async-start" and op[:-6] in _COLLECTIVE_OPS:
-        open_direct[inst.name] = (op[:-6], inst)
+        mt = _ASYNC_THREAD_RE.search(inst.rest)
+        thread = mt.group(1) if mt else comp_threads.get(cname, "main")
+        open_direct[inst.name] = (op[:-6], thread, pos, inst)
       elif op.endswith("-update") and op != "async-update" and op[:-7] in _COLLECTIVE_OPS:
         arg_name = _first_operand_name(inst.rest)
         if arg_name and arg_name in open_direct:
-          open_direct[inst.name] = open_direct.pop(arg_name)
+          base_op, thread, handoff_pos, start_inst = open_direct.pop(arg_name)
+          new_handoff = pos if _count_call_operands(inst.rest) > 1 else handoff_pos
+          open_direct[inst.name] = (base_op, thread, new_handoff, start_inst)
       elif op.endswith("-done") and op != "async-done" and op[:-5] in _COLLECTIVE_OPS:
         arg_name = _first_operand_name(inst.rest)
         if arg_name and arg_name in open_direct:
-          base_op, start_inst = open_direct.pop(arg_name)
-          _record_collective(base_op, inst.shape_expr, (start_inst.rest, inst.rest), start_inst.lineno)
+          base_op, thread, handoff_pos, start_inst = open_direct.pop(arg_name)
+          inter_ops, inter_compute = _count_intervening(insts, handoff_pos, pos)
+          _record_collective(
+              base_op,
+              inst.shape_expr,
+              (start_inst.rest, inst.rest),
+              start_inst.lineno,
+              mode="async",
+              thread=thread,
+              computation=cname,
+              intervening_ops=inter_ops,
+              intervening_compute_ops=inter_compute,
+          )
       elif op == "async-start":
         mc = _CALLS_RE.search(inst.rest)
         if mc:
           inner = _resolve_inner_collectives(mc.group(1))
           if inner:
-            open_async[inst.name] = (inst, inner)
+            mt = _ASYNC_THREAD_RE.search(inst.rest)
+            thread = mt.group(1) if mt else comp_threads.get(mc.group(1), "main")
+            open_async[inst.name] = (thread, pos, inst, inner)
       elif op == "async-update":
         arg_name = _first_operand_name(inst.rest)
         if arg_name and arg_name in open_async:
-          open_async[inst.name] = open_async.pop(arg_name)
+          thread, handoff_pos, start_inst, inner_list = open_async.pop(arg_name)
+          # Advance handoff only when `async-update` binds additional tensor operand(s)
+          # beyond the async context handle (1-arg polling updates preserve prior handoff).
+          new_handoff = pos if _count_call_operands(inst.rest) > 1 else handoff_pos
+          open_async[inst.name] = (thread, new_handoff, start_inst, inner_list)
       elif op == "async-done":
         arg_name = _first_operand_name(inst.rest)
         if arg_name and arg_name in open_async:
-          start_inst, inner_list = open_async.pop(arg_name)
+          thread, handoff_pos, start_inst, inner_list = open_async.pop(arg_name)
+          inter_ops, inter_compute = _count_intervening(insts, handoff_pos, pos)
           for inner_inst, mult in inner_list:
             _record_collective(
                 inner_inst.opcode,
@@ -694,6 +858,11 @@ def _parse_hlo_module(path: str) -> dict[str, Any]:
                 (start_inst.rest, inst.rest, inner_inst.rest),
                 start_inst.lineno,
                 count=mult,
+                mode="async",
+                thread=thread,
+                computation=cname,
+                intervening_ops=inter_ops,
+                intervening_compute_ops=inter_compute,
             )
       elif op == "copy":
         sz = _sum_shape_bytes(inst.shape_expr)
@@ -711,11 +880,23 @@ def _parse_hlo_module(path: str) -> dict[str, Any]:
               }
           )
 
-    # Account for unclosed starts (e.g. loop-pipelined starts without matching done in this comp).
-    for base_op, start_inst in open_direct.values():
+    # Account for unclosed starts (e.g. loop-pipelined prefetches whose done lives outside this comp).
+    for base_op, thread, handoff_pos, start_inst in open_direct.values():
+      inter_ops, inter_compute = _count_intervening(insts, handoff_pos, len(insts))
       out_shape = _direct_start_output_shape(base_op, start_inst.shape_expr)
-      _record_collective(base_op, out_shape, (start_inst.rest,), start_inst.lineno)
-    for start_inst, inner_list in open_async.values():
+      _record_collective(
+          base_op,
+          out_shape,
+          (start_inst.rest,),
+          start_inst.lineno,
+          mode="async",
+          thread=thread,
+          computation=cname,
+          intervening_ops=inter_ops,
+          intervening_compute_ops=inter_compute,
+      )
+    for thread, handoff_pos, start_inst, inner_list in open_async.values():
+      inter_ops, inter_compute = _count_intervening(insts, handoff_pos, len(insts))
       for inner_inst, mult in inner_list:
         _record_collective(
             inner_inst.opcode,
@@ -723,6 +904,11 @@ def _parse_hlo_module(path: str) -> dict[str, Any]:
             (start_inst.rest, inner_inst.rest),
             start_inst.lineno,
             count=mult,
+            mode="async",
+            thread=thread,
+            computation=cname,
+            intervening_ops=inter_ops,
+            intervening_compute_ops=inter_compute,
         )
 
   # Separate SPMD collectives from giant copies so copies never crowd out collectives.
@@ -738,11 +924,114 @@ def _parse_hlo_module(path: str) -> dict[str, Any]:
 
   top_colls = sorted(grouped_colls.values(), key=lambda x: (-x["size_bytes"], -x["count"]))[:15]
   top_copies = sorted(grouped_copies.values(), key=lambda x: (-x["size_bytes"], -x["count"]))[:10]
+  hlo_file = os.path.basename(path)
   return {
       "is_scheduled": is_scheduled,
+      "hlo_file": hlo_file,
       "collectives": coll_summary,
+      "scheduling": _summarize_scheduling(is_scheduled, hlo_file, scheduling_events),
       "top_suspicious_ops": top_colls + top_copies,
       "while_loop_count": while_count,
+  }
+
+
+def _summarize_scheduling(
+    is_scheduled: bool,
+    hlo_file: str,
+    events: list[dict[str, Any]],
+) -> dict[str, Any]:
+  """Aggregates exposed vs. overlapped collective counts, bytes, and top exposed ops."""
+  by_op_raw: dict[str, dict[str, Any]] = {}
+  total_count = 0
+  total_bytes = 0
+  overlapped_bytes = 0
+  exposed_bytes = 0
+  overlapped_count = 0
+  exposed_count = 0
+  exposed_events: list[dict[str, Any]] = []
+
+  for ev in events:
+    op = ev["op"]
+    cnt = ev.get("count", 1)
+    sz = ev["size_bytes"] * cnt
+    total_count += cnt
+    total_bytes += sz
+    rec = by_op_raw.setdefault(
+        op,
+        {
+            "total_count": 0,
+            "overlapped_count": 0,
+            "exposed_count": 0,
+            "total_bytes": 0,
+            "overlapped_bytes": 0,
+            "exposed_bytes": 0,
+            "threads": {},
+        },
+    )
+    rec["total_count"] += cnt
+    rec["total_bytes"] += sz
+    t_rec = rec["threads"].setdefault(
+        ev["thread"],
+        {"overlapped_count": 0, "exposed_count": 0, "overlapped_bytes": 0, "exposed_bytes": 0},
+    )
+    if is_scheduled:
+      if ev["overlapped"]:
+        overlapped_count += cnt
+        overlapped_bytes += sz
+        rec["overlapped_count"] += cnt
+        rec["overlapped_bytes"] += sz
+        t_rec["overlapped_count"] += cnt
+        t_rec["overlapped_bytes"] += sz
+      else:
+        exposed_count += cnt
+        exposed_bytes += sz
+        rec["exposed_count"] += cnt
+        rec["exposed_bytes"] += sz
+        t_rec["exposed_count"] += cnt
+        t_rec["exposed_bytes"] += sz
+        exposed_events.append(ev)
+
+  by_op: dict[str, dict[str, Any]] = {}
+  for op, rec in sorted(by_op_raw.items()):
+    threads_fmt = {
+        t: {
+            "overlapped_count": tr["overlapped_count"] if is_scheduled else None,
+            "exposed_count": tr["exposed_count"] if is_scheduled else None,
+            "overlapped_gib": round(tr["overlapped_bytes"] / GIB, 3) if is_scheduled else None,
+            "exposed_gib": round(tr["exposed_bytes"] / GIB, 3) if is_scheduled else None,
+        }
+        for t, tr in sorted(rec["threads"].items())
+    }
+    by_op[op] = {
+        "total_count": rec["total_count"],
+        "overlapped_count": rec["overlapped_count"] if is_scheduled else None,
+        "exposed_count": rec["exposed_count"] if is_scheduled else None,
+        "total_bytes": rec["total_bytes"],
+        "overlapped_bytes": rec["overlapped_bytes"] if is_scheduled else None,
+        "exposed_bytes": rec["exposed_bytes"] if is_scheduled else None,
+        "total_gib": round(rec["total_bytes"] / GIB, 3),
+        "overlapped_gib": round(rec["overlapped_bytes"] / GIB, 3) if is_scheduled else None,
+        "exposed_gib": round(rec["exposed_bytes"] / GIB, 3) if is_scheduled else None,
+        "threads": threads_fmt,
+    }
+
+  overlap_ratio = round(overlapped_bytes / total_bytes, 4) if (is_scheduled and total_bytes > 0) else None
+  top_exposed = sorted(exposed_events, key=lambda e: (-(e["size_bytes"] * e.get("count", 1)), e["line"]))[:15]
+  return {
+      "is_scheduled": is_scheduled,
+      "hlo_file": hlo_file,
+      "total_collectives": total_count,
+      "overlapped_collectives": overlapped_count if is_scheduled else None,
+      "exposed_collectives": exposed_count if is_scheduled else None,
+      "total_bytes": total_bytes,
+      "overlapped_bytes": overlapped_bytes if is_scheduled else None,
+      "exposed_bytes": exposed_bytes if is_scheduled else None,
+      "total_gib": round(total_bytes / GIB, 3),
+      "overlapped_gib": round(overlapped_bytes / GIB, 3) if is_scheduled else None,
+      "exposed_gib": round(exposed_bytes / GIB, 3) if is_scheduled else None,
+      "overlap_ratio_by_bytes": overlap_ratio,
+      "by_op": by_op,
+      "top_exposed": top_exposed,
   }
 
 
@@ -766,7 +1055,7 @@ def _unchunked_logits_gib(top_buffers: list[dict[str, Any]]) -> float:
 
 
 def _generate_recommendations(audit: dict[str, Any], hbm_limit_gib: float | None) -> list[dict[str, str]]:
-  """Generates actionable HBM, host-offload, topology, and SPMD bug recommendations."""
+  """Generates actionable HBM, host-offload, topology, SPMD bug, and overlap recommendations."""
   recs: list[dict[str, str]] = []
   hbm_gib = audit["hbm_total_gib"]
   param_gib = audit["hbm_param_gib"]
@@ -825,6 +1114,31 @@ def _generate_recommendations(audit: dict[str, Any], hbm_limit_gib: float | None
               ),
           }
       )
+
+  sched = audit["scheduling"]
+  if sched["is_scheduled"] and sched["exposed_gib"] >= 0.5:
+    exposed_gib = sched["exposed_gib"]
+    total_gib = max(sched["total_gib"], 0.001)
+    exposed_pct = 100.0 * exposed_gib / total_gib
+    top_exp = sched["top_exposed"][0] if sched["top_exposed"] else None
+    if top_exp:
+      _, top_sz = _format_event_size_mib(top_exp)
+      top_hint = f" Largest: `{top_exp['op']}` ({top_sz}, {top_exp['mode']}/{top_exp['thread']}) at {top_exp['source']}."
+    else:
+      top_hint = ""
+    recs.append(
+        {
+            "kind": "SPEED_MFU",
+            "title": (
+                f"Exposed collectives on critical path: {sched['exposed_collectives']} ops "
+                f"({exposed_gib:.3f} GiB/step, {exposed_pct:.0f}% of collective traffic)"
+            ),
+            "action": (
+                "Review HLO scheduling overlap table to determine whether these are step-boundary "
+                f"prologue/epilogue ops or unhidden loop collectives.{top_hint}"
+            ),
+        }
+    )
   return recs
 
 
@@ -833,11 +1147,11 @@ def audit_dump(
     module_hint: str = "jit_train_step",
     hbm_limit_gib: float | None = None,
 ) -> dict[str, Any]:
-  """Audits a single XLA HLO dump directory and returns structured HBM/collective metrics."""
+  """Audits a single XLA HLO dump directory and returns structured HBM/collective/scheduling metrics."""
   mem_p, ba_p, hlo_p = _select_dump_files(dump_dir, module_hint)
   if not mem_p or not hlo_p:
     raise FileNotFoundError(
-        f"Missing required XLA HLO dumps in {dump_dir} (memory-usage-report={mem_p}, after_optimizations={hlo_p})"
+        f"Missing required XLA HLO dumps in {dump_dir} (memory-usage-report={mem_p}, after_optimizations/lhs={hlo_p})"
     )
 
   mem = _parse_memory_report(mem_p)
@@ -876,6 +1190,7 @@ def audit_dump(
           k: {"count": v["count"], "bytes": v["bytes"], "gib": round(v["bytes"] / GIB, 3)}
           for k, v in sorted(hlo["collectives"].items())
       },
+      "scheduling": hlo["scheduling"],
       "top_hbm_buffers": mem["top_hbm_buffers"][:10],
       "top_suspicious_ops": hlo["top_suspicious_ops"],
   }
@@ -889,7 +1204,7 @@ def diff_audits(
     label_a: str = "Before",
     label_b: str = "After",
 ) -> dict[str, Any]:
-  """Computes HBM and collective deltas between two audit results."""
+  """Computes HBM, collective, and exposed-collective deltas between two audit results."""
   all_ops = sorted(set(before["collectives"]) | set(after["collectives"]))
   delta_collectives: dict[str, dict[str, Any]] = {}
   for op in all_ops:
@@ -904,6 +1219,46 @@ def diff_audits(
         "delta_gib": round(cb["gib"] - ca["gib"], 3),
     }
 
+  sa = before["scheduling"]
+  sb = after["scheduling"]
+  both_scheduled = bool(sa["is_scheduled"] and sb["is_scheduled"])
+  delta_scheduling: dict[str, Any] = {"both_scheduled": both_scheduled}
+  if both_scheduled:
+    by_op_sched: dict[str, dict[str, Any]] = {}
+    sched_ops = sorted(set(sa["by_op"]) | set(sb["by_op"]))
+    empty_op = {"exposed_count": 0, "exposed_gib": 0.0, "overlapped_count": 0, "overlapped_gib": 0.0}
+    for op in sched_ops:
+      oa = sa["by_op"].get(op, empty_op)
+      ob = sb["by_op"].get(op, empty_op)
+      by_op_sched[op] = {
+          "before_exposed_count": oa["exposed_count"],
+          "after_exposed_count": ob["exposed_count"],
+          "delta_exposed_count": ob["exposed_count"] - oa["exposed_count"],
+          "before_exposed_gib": oa["exposed_gib"],
+          "after_exposed_gib": ob["exposed_gib"],
+          "delta_exposed_gib": round(ob["exposed_gib"] - oa["exposed_gib"], 3),
+          "before_overlapped_count": oa["overlapped_count"],
+          "after_overlapped_count": ob["overlapped_count"],
+          "delta_overlapped_count": ob["overlapped_count"] - oa["overlapped_count"],
+          "before_overlapped_gib": oa["overlapped_gib"],
+          "after_overlapped_gib": ob["overlapped_gib"],
+          "delta_overlapped_gib": round(ob["overlapped_gib"] - oa["overlapped_gib"], 3),
+      }
+    delta_scheduling.update(
+        {
+            "before_exposed_collectives": sa["exposed_collectives"],
+            "after_exposed_collectives": sb["exposed_collectives"],
+            "delta_exposed_collectives": sb["exposed_collectives"] - sa["exposed_collectives"],
+            "before_exposed_gib": sa["exposed_gib"],
+            "after_exposed_gib": sb["exposed_gib"],
+            "delta_exposed_gib": round(sb["exposed_gib"] - sa["exposed_gib"], 3),
+            "before_overlapped_gib": sa["overlapped_gib"],
+            "after_overlapped_gib": sb["overlapped_gib"],
+            "delta_overlapped_gib": round(sb["overlapped_gib"] - sa["overlapped_gib"], 3),
+            "by_op": by_op_sched,
+        }
+    )
+
   return {
       "label_a": label_a,
       "label_b": label_b,
@@ -913,9 +1268,31 @@ def diff_audits(
       "delta_other_gib": round(after["hbm_other_gib"] - before["hbm_other_gib"], 3),
       "delta_host_offload_gib": round(after["host_offload_gib"] - before["host_offload_gib"], 3),
       "delta_collectives": delta_collectives,
+      "delta_scheduling": delta_scheduling,
       "before": before,
       "after": after,
   }
+
+
+def _format_event_size_mib(event: dict[str, Any]) -> tuple[float, str]:
+  """Formats an event's multiplicity-weighted size in MiB."""
+  cnt = event.get("count", 1)
+  total_mib = round((event["size_bytes"] * cnt) / MIB, 1)
+  if cnt == 1:
+    sz_str = f"{event['size_mib']:.1f} MiB"
+  elif event["size_mib"] >= 0.1:
+    sz_str = f"{total_mib:.1f} MiB ({event['size_mib']:.1f} MiB x{cnt})"
+  else:
+    sz_str = f"{total_mib:.1f} MiB (x{cnt})"
+  return total_mib, sz_str
+
+
+def _format_exposed_event(event: dict[str, Any]) -> str | None:
+  """Formats one exposed collective entry if its weighted size is >= 1 MiB."""
+  total_mib, sz_str = _format_event_size_mib(event)
+  if total_mib < 1.0:
+    return None
+  return f"`{event['op']}` {sz_str} ({event['mode']}/{event['thread']} @ {event['source']})"
 
 
 def format_inspect_markdown(res: dict[str, Any], label: str) -> str:
@@ -940,6 +1317,33 @@ def format_inspect_markdown(res: dict[str, Any], label: str) -> str:
   if res["top_hbm_buffers"]:
     top3 = ", ".join(f"`{b['size_gib']:.2f} GiB` ({b['shapes'][:48]})" for b in res["top_hbm_buffers"][:3])
     lines.append(f"- **Top HBM Buffers:** {top3}")
+
+  sched = res["scheduling"]
+  if sched["total_collectives"] > 0:
+    lines.append("")
+    lines.append("### Collective Scheduling (Exposed vs. Overlapped)")
+    if not sched["is_scheduled"]:
+      lines.append(
+          f"- **Warning:** `{sched['hlo_file']}` does not have `is_scheduled=true`; "
+          "overlap classification requires a scheduled post-LHS HLO dump."
+      )
+    else:
+      ratio = sched["overlap_ratio_by_bytes"]
+      ratio_str = f"{100.0 * ratio:.1f}% overlapped by bytes" if ratio is not None else "n/a"
+      lines.append(
+          f"- **Summary:** `{sched['overlapped_collectives']}` overlapped (`{sched['overlapped_gib']:.3f} GiB`) | "
+          f"`{sched['exposed_collectives']}` exposed (`{sched['exposed_gib']:.3f} GiB`) | {ratio_str}"
+      )
+      for op, info in sched["by_op"].items():
+        lines.append(
+            f"- **`{op}`:** overlapped `{info['overlapped_count']}` (`{info['overlapped_gib']:.3f} GiB`) | "
+            f"exposed `{info['exposed_count']}` (`{info['exposed_gib']:.3f} GiB`)"
+        )
+      if sched["top_exposed"]:
+        top_exp_parts = [p for p in (_format_exposed_event(e) for e in sched["top_exposed"][:5]) if p]
+        if top_exp_parts:
+          lines.append(f"- **Largest Exposed:** {', '.join(top_exp_parts)}")
+
   if res["recommendations"]:
     lines.append("")
     lines.append("### Recommendations & Bug Suspects")
@@ -983,6 +1387,28 @@ def format_diff_markdown(diff_obj: dict[str, Any]) -> str:
           f"- **`{op}`:** `{d['before_count']}` -> `{d['after_count']}` ({d['delta_count']:+d}) | "
           f"`{d['before_gib']:.3f}` -> `{d['after_gib']:.3f} GiB` (`{d['delta_gib']:+.3f} GiB`)"
       )
+  ds = diff_obj["delta_scheduling"]
+  if ds["both_scheduled"]:
+    lines.append("")
+    lines.append("### Scheduling Overlap Deltas (Exposed Collectives)")
+    lines.append(
+        f"- **Exposed Total:** `{ds['before_exposed_collectives']}` -> `{ds['after_exposed_collectives']}` "
+        f"({ds['delta_exposed_collectives']:+d}) | "
+        f"`{ds['before_exposed_gib']:.3f}` -> `{ds['after_exposed_gib']:.3f} GiB` "
+        f"(`{ds['delta_exposed_gib']:+.3f} GiB`)"
+    )
+    for op, d in ds["by_op"].items():
+      if d["delta_exposed_count"] != 0 or d["delta_exposed_gib"] != 0.0:
+        lines.append(
+            f"- **`{op}` exposed:** `{d['before_exposed_count']}` -> `{d['after_exposed_count']}` "
+            f"({d['delta_exposed_count']:+d}) | "
+            f"`{d['before_exposed_gib']:.3f}` -> `{d['after_exposed_gib']:.3f} GiB` "
+            f"(`{d['delta_exposed_gib']:+.3f} GiB`)"
+        )
+  elif ra["scheduling"]["total_collectives"] > 0 or rb["scheduling"]["total_collectives"] > 0:
+    lines.append("")
+    lines.append("### Scheduling Overlap Deltas (Exposed Collectives)")
+    lines.append("- **Skipped:** at least one dump lacks `is_scheduled=true`.")
   return "\n".join(lines)
 
 
