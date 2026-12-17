@@ -40,6 +40,8 @@ PlanMode: TypeAlias = Literal[
 
 _EMPTY_MAP: Mapping[str, Any] = types.MappingProxyType({})
 _TMP = ops.TMP_KEY_PREFIX
+_RANK_PRESERVING_OPS = frozenset({"cast", "scale", "add"})
+_MAX_DEVICE_2D_EXPERT_OUTPUTS = 4096
 
 
 def _freeze_map(mapping: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -107,6 +109,7 @@ class _Edge:
   target_keys: tuple[str, ...]
   ops: tuple[ops.Op, ...]
   sharding: tuple[ShardingAxisSpec, ...] | None
+  stage: str
 
 
 def _tag_tmp(keys: Sequence[str], tag: str) -> tuple[str, ...]:
@@ -136,11 +139,11 @@ def _compile_family_edge(rule: WeightRenaming | WeightConverter, forward: bool) 
   """Lowers one `WeightRenaming` or `WeightConverter` into a directed `_Edge`."""
   if isinstance(rule, WeightRenaming):
     sk, dk = ((rule.maxtext,), (rule.hf,)) if forward else ((rule.hf,), (rule.maxtext,))
-    return _Edge(_tag_tmp(sk, "fam"), _tag_tmp(dk, "fam"), (), None)
+    return _Edge(_tag_tmp(sk, "fam"), _tag_tmp(dk, "fam"), (), None, "fam")
   sk, dk = (rule.maxtext, rule.hf) if forward else (rule.hf, rule.maxtext)
   steps = rule.steps if forward else tuple(reversed(rule.steps))
   step_ops = tuple(op for s in steps for op in (s.to_hf if forward else s.to_maxtext))
-  return _Edge(_tag_tmp(sk, "fam"), _tag_tmp(dk, "fam"), step_ops, None)
+  return _Edge(_tag_tmp(sk, "fam"), _tag_tmp(dk, "fam"), step_ops, None, "fam")
 
 
 def _partition_rules(
@@ -227,7 +230,7 @@ def _build_expert_bridge(
     if not dims or dims[0] <= 0:
       raise PlanError("invalid_rule", [f"dst.expert_axis_grouped=False requires concrete expert dim for {key!r}"])
     targets = tuple(f"{prefix}.experts.{e}.{suffix}" for e in range(dims[0]))
-    bridge.append(_Edge((key,), targets, ({"unstack": {"axis": 0}},), None))
+    bridge.append(_Edge((key,), targets, ({"unstack": {"axis": 0}},), None, "bridge"))
   return bridge
 
 
@@ -338,24 +341,335 @@ def _component_sources(comp: Sequence[_Edge], src_leaves: Mapping[str, LeafSpec]
   return tuple(dict.fromkeys(raw_sources))
 
 
-def _group_from_edges(
-    comp: Sequence[_Edge], src_leaves: Mapping[str, LeafSpec], live_targets: set[str]
-) -> PlanGroup | None:
-  """Converts one edge component into an unscanned `PlanGroup` with placeholder target LeafSpecs."""
-  sources = _component_sources(comp, src_leaves)
-  targets = list(dict.fromkeys(t for e in comp for t in e.target_keys if t in live_targets))
-  if not targets:
+def _is_rank_preserving(sources: Sequence[str], mode: PlanMode, stages: Sequence[PlanStage]) -> bool:
+  if len(sources) != 1 or mode == "scanned_target_host":
+    return False
+  return all(next(iter(op)) in _RANK_PRESERVING_OPS for st in stages for op in st.ops)
+
+
+def _op_axis(edge: _Edge, op_name: str, *, single_src: bool) -> int | None:
+  keys = edge.source_keys if single_src else edge.target_keys
+  if len(keys) == 1 and len(edge.ops) == 1 and op_name in edge.ops[0]:
+    return int(edge.ops[0][op_name]["axis"])
+  return None
+
+
+def _consumer_map(edges: Sequence[_Edge]) -> dict[str, list[int]]:
+  consumers: dict[str, list[int]] = {}
+  for idx, edge in enumerate(edges):
+    for s in edge.source_keys:
+      consumers.setdefault(s, []).append(idx)
+  return consumers
+
+
+def _collapse_one_tmp_identity(edges: list[_Edge], shardings: dict[str, tuple[ShardingAxisSpec, ...]]) -> bool:
+  """Folds one 0-op 1-to-1 `__tmp__:*` edge into its producer (preserves sharding tails)."""
+  consumers = _consumer_map(edges)
+  for idx, edge in enumerate(edges):
+    if edge.ops or len(edge.source_keys) != 1 or len(edge.target_keys) != 1:
+      continue
+    src_k, tgt_k = edge.source_keys[0], edge.target_keys[0]
+    if not src_k.startswith(_TMP) or len(consumers.get(src_k, ())) != 1:
+      continue
+    if edge.sharding is not None:
+      shardings[tgt_k] = edge.sharding
+    edges[:] = [
+        dataclasses.replace(e, target_keys=tuple(tgt_k if k == src_k else k for k in e.target_keys))
+        for j, e in enumerate(edges)
+        if j != idx
+    ]
+    return True
+  return False
+
+
+def _merge_one_linear_pair(edges: list[_Edge], live_targets: set[str]) -> bool:
+  """Fuses one adjacent producer -> consumer pair whose target and source key tuples match."""
+  consumers = _consumer_map(edges)
+  for idx, edge in enumerate(edges):
+    if live_targets.intersection(edge.target_keys):
+      continue
+    c_lists = [consumers.get(t, []) for t in edge.target_keys]
+    if not c_lists or any(len(c) != 1 for c in c_lists):
+      continue
+    c_idx = c_lists[0][0]
+    if c_idx == idx or any(c[0] != c_idx for c in c_lists) or edges[c_idx].source_keys != edge.target_keys:
+      continue
+    merged_ops = tuple(ops.simplify([*edge.ops, *edges[c_idx].ops]))
+    # A `src` unstack marks a scanned source; fuse it only when a later stack cancels it, so coalescing still sees it.
+    if edge.stage == "src" and any("unstack" in op for op in edge.ops) and any("unstack" in op for op in merged_ops):
+      continue
+    merged = _Edge(
+        edge.source_keys,
+        edges[c_idx].target_keys,
+        merged_ops,
+        edges[c_idx].sharding,
+        edges[c_idx].stage,
+    )
+    edges[:] = [merged if j == idx else e for j, e in enumerate(edges) if j != c_idx]
+    return True
+  return False
+
+
+def _fuse_linear_edges(
+    comp: Sequence[_Edge], live_targets: set[str]
+) -> tuple[list[_Edge], dict[str, tuple[ShardingAxisSpec, ...]]]:
+  """Fuses linear chains, folds 0-op `__tmp__:*` tails, and runs `ops.simplify`."""
+  edges = [dataclasses.replace(e, ops=tuple(ops.simplify(e.ops))) for e in comp]
+  shardings: dict[str, tuple[ShardingAxisSpec, ...]] = {}
+  while _collapse_one_tmp_identity(edges, shardings) or _merge_one_linear_pair(edges, live_targets):
+    pass
+  for edge in edges:
+    if edge.sharding is not None:
+      for t in edge.target_keys:
+        if t in live_targets:
+          shardings[t] = edge.sharding
+  return edges, shardings
+
+
+def _check_uniform_slices(
+    slice_triples: Sequence[tuple[Sequence[str], Sequence[_Edge], Sequence[str]]]
+) -> tuple[tuple[PlanStage, ...], tuple[str, ...]] | None:
+  """Normalizes each slice DAG to template keys (`in_i`, `__t_i`) and verifies uniformity."""
+  template: tuple[PlanStage, ...] | None = None
+  slot_names: tuple[str, ...] | None = None
+  for in_keys, s_edges, out_keys in slice_triples:
+    key_map = {k: f"in_{i}" for i, k in enumerate(in_keys)}
+    next_id = 0
+    stages_list: list[PlanStage] = []
+    for edge in s_edges:
+      src_t = tuple(key_map[k] for k in edge.source_keys)
+      tgt_t: list[str] = []
+      for k in edge.target_keys:
+        slot = f"__t_{next_id}"
+        next_id += 1
+        key_map[k] = slot
+        tgt_t.append(slot)
+      stages_list.append(PlanStage(src_t, tuple(tgt_t), edge.ops))
+    stages, cur_slots = tuple(stages_list), tuple(key_map[k] for k in out_keys)
+    if template is None:
+      template, slot_names = stages, cur_slots
+    elif stages != template or cur_slots != slot_names:
+      return None
+  return (template, slot_names) if (template is not None and slot_names is not None) else None
+
+
+def _extract_scanned_sources(
+    comp: Sequence[_Edge], src_leaves: Mapping[str, LeafSpec]
+) -> tuple[tuple[str, ...], tuple[tuple[int, ...], ...], tuple[int, ...], list[tuple[str, ...]], list[_Edge]] | None:
+  """Extracts 1- or 2-axis leading `src` unstack metadata for every root leaf in `comp`."""
+  by_src: dict[str, list[_Edge]] = {}
+  for edge in comp:
+    if edge.stage == "src":
+      for s in edge.source_keys:
+        by_src.setdefault(s, []).append(edge)
+  roots = tuple(dict.fromkeys(s for e in comp for s in e.source_keys if s in src_leaves))
+  if not by_src or not roots:
     return None
+  axes_list, rows_list, ext_set, used_ids = [], [], set(), set()
+  for root in roots:
+    matches = by_src.get(root, [])
+    if len(matches) != 1 or (a1 := _op_axis(matches[0], "unstack", single_src=True)) is None:
+      return None
+    e1 = matches[0]
+    if not all(t.startswith(_TMP) for t in e1.target_keys):
+      axes_list.append((a1,))
+      ext_set.add((len(e1.target_keys),))
+      rows_list.append(list(e1.target_keys))
+      used_ids.add(id(e1))
+      continue
+    s2 = [by_src[t][0] for t in e1.target_keys if len(by_src.get(t, ())) == 1]
+    a2s = [_op_axis(e, "unstack", single_src=True) for e in s2]
+    if (
+        len(s2) != len(e1.target_keys)
+        or any(a is None for a in a2s)
+        or len(set(a2s)) != 1
+        or len({len(e.target_keys) for e in s2}) != 1
+    ):
+      return None
+    axes_list.append((a1, int(a2s[0])))
+    ext_set.add((len(e1.target_keys), len(s2[0].target_keys)))
+    rows_list.append([k for e in s2 for k in e.target_keys])
+    used_ids.update((id(e1), *(id(e) for e in s2)))
+  rest = [e for e in comp if id(e) not in used_ids]
+  if len(ext_set) != 1 or any(e.stage == "src" for e in rest):
+    return None
+  return roots, tuple(axes_list), next(iter(ext_set)), list(zip(*rows_list, strict=True)), rest
+
+
+def _chunk_windows(
+    extents: tuple[int, ...], mode: PlanMode, layers_per_chunk: int | None
+) -> list[tuple[int | None, int, int, tuple[int, ...], tuple[int, int] | None]]:
+  """Returns `(cycle_slot, row_start, row_end, chunk_extents, layer_slice)` descriptors."""
+  if len(extents) == 2 and mode == "scanned_source_vmap":
+    num_slots, num_blocks = extents
+    step = layers_per_chunk or num_blocks
+    return [
+        (
+            slot,
+            slot * num_blocks + start,
+            slot * num_blocks + min(start + step, num_blocks),
+            (min(start + step, num_blocks) - start,),
+            (start, min(start + step, num_blocks)) if layers_per_chunk is not None else None,
+        )
+        for slot in range(num_slots)
+        for start in range(0, num_blocks, step)
+    ]
+  total = extents[0] * extents[1] if len(extents) == 2 else extents[0]
+  step = layers_per_chunk or total
+  return [
+      (
+          None,
+          start,
+          min(start + step, total),
+          (min(start + step, total) - start,) if layers_per_chunk is not None else extents,
+          (start, min(start + step, total)) if layers_per_chunk is not None else None,
+      )
+      for start in range(0, total, step)
+  ]
+
+
+_Window: TypeAlias = tuple[int | None, int, int, tuple[int, ...], tuple[int, int] | None]
+
+
+def _skip_dropped_rows(
+    windows: Sequence[_Window], rows: Sequence[Sequence[str] | None], num_blocks: int
+) -> list[_Window]:
+  """Splits each chunk window into runs of rows that still have targets, so a dropped slice keeps the scan coalesced."""
+  out: list[_Window] = []
+  for slot, start, end, chunk_ext, l_slice in windows:
+    base = slot * num_blocks if slot is not None else 0  # `layer_slice` counts blocks within the slot when one is set.
+    run_start: int | None = None
+    for i in range(start, end + 1):
+      live = i < end and rows[i] is not None
+      if live and run_start is None:
+        run_start = i
+      elif not live and run_start is not None:
+        whole = (run_start, i) == (start, end)
+        out.append(
+            (
+                slot,
+                run_start,
+                i,
+                chunk_ext if whole else (i - run_start,),
+                l_slice if whole else (run_start - base, i - base),
+            )
+        )
+        run_start = None
+  return out
+
+
+def _collect_source_slices(
+    slice_inputs: Sequence[Sequence[str]], rest: Sequence[_Edge], live_targets: set[str]
+) -> tuple[list[tuple[Sequence[str], list[_Edge], list[str]]], list[list[str] | None]] | None:
+  """Partitions downstream edges per unstacked source slice (None row = dropped slice); None on overlap or mismatch."""
+  triples: list[tuple[Sequence[str], list[_Edge], list[str]]] = []
+  out_rows: list[list[str] | None] = []
+  used_rest: set[int] = set()
+  for in_keys in slice_inputs:
+    avail = set(in_keys)
+    chosen = []
+    for edge in rest:
+      if all(s in avail for s in edge.source_keys):
+        chosen.append(edge)
+        avail.update(edge.target_keys)
+    outs = [t for e in chosen for t in e.target_keys if t in live_targets] or [k for k in in_keys if k in live_targets]
+    if not outs and not chosen:
+      out_rows.append(None)
+      continue
+    if not outs or any(id(e) in used_rest for e in chosen):
+      return None
+    used_rest.update(id(e) for e in chosen)
+    triples.append((in_keys, chosen, outs))
+    out_rows.append(outs)
+  return (triples, out_rows) if len(used_rest) == len(rest) else None
+
+
+def _try_coalesce_scanned_source(
+    comp: Sequence[_Edge],
+    src_leaves: Mapping[str, LeafSpec],
+    live_targets: set[str],
+    shardings: Mapping[str, tuple[ShardingAxisSpec, ...]],
+    dst: Layout,
+    layers_per_chunk: int | None,
+) -> list[PlanGroup] | None:
+  """Coalesces a uniform scanned-source component into `scanned_source_vmap` or `scanned_source_host`."""
+  if (extracted := _extract_scanned_sources(comp, src_leaves)) is None:
+    return None
+  roots, axes_per_src, extents, slice_inputs, rest = extracted
+  if (collected := _collect_source_slices(slice_inputs, rest, live_targets)) is None:
+    return None
+  if (norm := _check_uniform_slices(collected[0])) is None:
+    return None
+  template, slot_names = norm
+  out_rows = collected[1]
+  sharded = any(src_leaves[r].sharding is not None for r in roots)
+  expands_2d = any(e.stage == "bridge" or (e.stage == "dst" and any("unstack" in op for op in e.ops)) for e in rest)
+  # Offline 2D-expert export (no target sharding entry) gathers to host; sharded RL targets stay on device.
+  host_export = dst.leaves is None and expands_2d and not any(k in shardings for row in out_rows if row for k in row)
+  mode: PlanMode = "scanned_source_vmap" if (sharded and not host_export) else "scanned_source_host"
+  rank_pres = _is_rank_preserving(roots, mode, template)
+  spec = src_leaves[roots[0]]
+  groups: list[PlanGroup] = []
+  windows = _skip_dropped_rows(_chunk_windows(extents, mode, layers_per_chunk), out_rows, extents[-1])
+  for slot, start, end, chunk_ext, l_slice in windows:
+    sub = out_rows[start:end]
+    tgts = {k: spec for row in sub for k in row}
+    if mode == "scanned_source_vmap" and expands_2d and len(tgts) > _MAX_DEVICE_2D_EXPERT_OUTPUTS:
+      raise PlanError(
+          "output_size_exceeded",
+          [
+              f"Device 2D-expert group over {roots!r} returns {len(tgts)} arrays from one jit "
+              f"(limit {_MAX_DEVICE_2D_EXPERT_OUTPUTS}); set a smaller layers_per_chunk"
+          ],
+      )
+    t_order = {s: tuple(row[i] for row in sub) for i, s in enumerate(slot_names)}
+    groups.append(
+        PlanGroup(
+            sources=roots,
+            targets=tgts,
+            mode=mode,
+            stages=template,
+            stacked_axes=axes_per_src,
+            axis_extents=chunk_ext,
+            target_order=t_order,
+            cycle_slot=slot,
+            layer_slice=l_slice,
+            target_shardings={k: shardings[k] for k in tgts if k in shardings},
+            rank_preserving=rank_pres,
+        )
+    )
+  return groups
+
+
+def _group_from_edges(
+    comp: Sequence[_Edge],
+    src_leaves: Mapping[str, LeafSpec],
+    live_targets: set[str],
+    dst: Layout,
+    layers_per_chunk: int | None,
+) -> list[PlanGroup]:
+  """Fuses, simplifies, and coalesces one edge component into 1+ `PlanGroup`s."""
+  fused, shardings = _fuse_linear_edges(comp, live_targets)
+  if (
+      scanned_src := _try_coalesce_scanned_source(fused, src_leaves, live_targets, shardings, dst, layers_per_chunk)
+  ) is not None:
+    return scanned_src
+  sources = _component_sources(fused, src_leaves)
+  targets = list(dict.fromkeys(t for e in fused for t in e.target_keys if t in live_targets))
+  if not targets:
+    return []
   spec = src_leaves[sources[0]] if sources else LeafSpec((), None)
-  shardings = {t: e.sharding for e in comp for t in e.target_keys if t in targets and e.sharding is not None}
-  stages = tuple(PlanStage(e.source_keys, e.target_keys, e.ops) for e in comp)
-  return PlanGroup(
-      sources=sources,
-      targets={t: spec for t in targets},
-      mode="unscanned",
-      stages=stages,
-      target_shardings=shardings,
-  )
+  stages = tuple(PlanStage(e.source_keys, e.target_keys, e.ops) for e in fused)
+  return [
+      PlanGroup(
+          sources=sources,
+          targets={t: spec for t in targets},
+          mode="unscanned",
+          stages=stages,
+          target_shardings={t: shardings[t] for t in targets if t in shardings},
+          rank_preserving=_is_rank_preserving(sources, "unscanned", stages),
+      )
+  ]
 
 
 def _second_read_groups(
@@ -477,10 +791,10 @@ def build_plan(
   """Compiles `rules`, `src`, and `dst` into a validated, metadata-only `Plan`."""
   allow_unused = _validate_options(layers_per_chunk, allow_unused_source, max_output_bytes_multiplier)
   src_leaves = _validate_layouts(rules, src, dst)
-  fwd_src = [_Edge(r.source_keys, r.target_keys, r.ops, r.sharding) for r in src.rules]
+  fwd_src = [_Edge(r.source_keys, r.target_keys, r.ops, r.sharding, "src") for r in src.rules]
   _validate_edges(fwd_src)
   src_inv = [
-      _Edge(_tag_tmp(r.target_keys, "src"), _tag_tmp(r.source_keys, "src"), tuple(ops.invert(r.ops)), None)
+      _Edge(_tag_tmp(r.target_keys, "src"), _tag_tmp(r.source_keys, "src"), tuple(ops.invert(r.ops)), None, "src")
       for r in reversed(fwd_src)
   ]
   _validate_edges(src_inv)
@@ -493,7 +807,9 @@ def build_plan(
 
   bridge = _build_expert_bridge(canon_dst, live_fam, src_leaves, src_inv) if dst.expert_axis_grouped is False else []
   post_bridge = (canon_dst - _real_keys(bridge)) | _real_keys(bridge, targets=True)
-  raw_dst = [_Edge(_tag_tmp(r.source_keys, "dst"), _tag_tmp(r.target_keys, "dst"), r.ops, r.sharding) for r in dst.rules]
+  raw_dst = [
+      _Edge(_tag_tmp(r.source_keys, "dst"), _tag_tmp(r.target_keys, "dst"), r.ops, r.sharding, "dst") for r in dst.rules
+  ]
   _validate_edges(raw_dst)
   dst_edges, fam_ties, second_reads = _apply_family_ties(dst_ties, post_bridge, dst_dropped, raw_dst)
 
@@ -505,11 +821,13 @@ def build_plan(
   all_edges = [*upstream, *dst_edges]
   dst_consumed = _real_keys(dst_edges)
   live_targets = _real_keys(dst_edges, targets=True) | (post_bridge - dst_consumed)
-  groups = [g for comp in _connected_components(all_edges) if (g := _group_from_edges(comp, src_leaves, live_targets))]
+  groups: list[PlanGroup] = []
+  for comp in _connected_components(all_edges):
+    groups.extend(_group_from_edges(comp, src_leaves, live_targets, dst, layers_per_chunk))
   if same_ns:
     pass_through = sorted(post_bridge - _real_keys(live_src_inv, targets=True) - dst_consumed)
     groups.extend(
-        PlanGroup(sources=(k,), targets={k: src_leaves[k]}, mode="unscanned", stages=())
+        PlanGroup(sources=(k,), targets={k: src_leaves[k]}, mode="unscanned", stages=(), rank_preserving=True)
         for k in pass_through
         if k in src_leaves
     )

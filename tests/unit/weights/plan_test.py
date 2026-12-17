@@ -17,18 +17,24 @@
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
+import jax
 import numpy as np
 
 from maxtext.weights import ops
 from maxtext.weights import plan as w_plan
 from maxtext.weights.errors import PlanError
-from maxtext.weights.layout import Layout, LayoutRule, LeafSpec, Names
-from maxtext.weights.rules import Drop, Synthesize, Tie, Transpose, WeightConverter, WeightRenaming
+from maxtext.weights.layout import Layout, LayoutRule, LeafSpec, Names, ScanInfo
+from maxtext.weights.rules import Add, Drop, Synthesize, Tie, Transpose, WeightConverter, WeightRenaming
 
 
-def _leaf(shape: tuple[int, ...], dtype: np.dtype = np.dtype(np.float32)) -> LeafSpec:
-  return LeafSpec(shape=shape, dtype=dtype)
+def _leaf(shape: tuple[int, ...], dtype: np.dtype = np.dtype(np.float32), sharding=None) -> LeafSpec:
+  return LeafSpec(shape=shape, dtype=dtype, sharding=sharding)
+
+
+def _sharding() -> jax.sharding.SingleDeviceSharding:
+  return jax.sharding.SingleDeviceSharding(jax.devices()[0])
 
 
 class BuildPlanCompositionTest(unittest.TestCase):
@@ -379,6 +385,246 @@ class BuildPlanCompositionTest(unittest.TestCase):
       with self.assertRaises(PlanError) as err:
         w_plan.build_plan([WeightRenaming("params-a", "hf.a")], src1, bad_dst)
       self.assertEqual(err.exception.kind, "invalid_rule")
+
+
+class BuildPlanCoalescingTest(unittest.TestCase):
+  """Tests Step 4: `__tmp__:*` fusion, per-target shardings, scan coalescing, chunking, simplify."""
+
+  def test_tmp_fusion_and_quantize_fp8_per_target_shardings(self):
+    src = Layout(names=Names.MAXTEXT, leaves={"params-w": _leaf((4, 8))})
+    dst = Layout(
+        names=Names.HF,
+        rules=(
+            LayoutRule(
+                ("hf.w",),
+                (f"{ops.TMP_KEY_PREFIX}qw", f"{ops.TMP_KEY_PREFIX}qs"),
+                ({"quantize_fp8": {"channel_axis": 0, "fp8_dtype": "float8_e4m3fn"}},),
+            ),
+            LayoutRule((f"{ops.TMP_KEY_PREFIX}qw",), ("vllm.w",), (), sharding=("exp", "tp")),
+            LayoutRule((f"{ops.TMP_KEY_PREFIX}qs",), ("vllm.w_scale",), (), sharding=("exp", None)),
+        ),
+    )
+    plan = w_plan.build_plan([WeightRenaming("params-w", "hf.w")], src, dst)
+    self.assertEqual(len(plan.groups), 1)
+    grp = plan.groups[0]
+    self.assertEqual(grp.target_shardings, {"vllm.w": ("exp", "tp"), "vllm.w_scale": ("exp", None)})
+    self.assertFalse(grp.rank_preserving)
+
+  def test_scanned_source_vmap_1d_and_2d_local_layers_and_chunking(self):
+    scan = ScanInfo(num_layers=8, cycle=4, scan_axis=1)
+    sh = _sharding()
+    leaves = {
+        "params-decoder-layers-local_layers-norm-scale": _leaf((6, 2, 3), sharding=sh),
+        "params-decoder-layers-global_layer-norm-scale": _leaf((6, 2), sharding=sh),
+    }
+    src = Layout(names=Names.MAXTEXT, leaves=leaves, rules=scan.layout_rules(leaves))
+    rules = [WeightRenaming(f"params-decoder-layers_{i}-norm-scale", f"model.layers.{i}.norm.weight") for i in range(8)]
+    plan = w_plan.build_plan(rules, src, Layout(names=Names.HF))
+    # 3 cycle_slot groups for local_layers + 1 group for global_layer.
+    self.assertEqual(len(plan.groups), 4)
+    local_grps = [g for g in plan.groups if g.cycle_slot is not None]
+    self.assertEqual([g.cycle_slot for g in local_grps], [0, 1, 2])
+    self.assertTrue(all(g.mode == "scanned_source_vmap" and g.rank_preserving for g in plan.groups))
+    self.assertEqual(
+        list(local_grps[0].target_order.values())[0],
+        ("model.layers.0.norm.weight", "model.layers.4.norm.weight"),
+    )
+    self.assertEqual(
+        list(local_grps[1].target_order.values())[0],
+        ("model.layers.1.norm.weight", "model.layers.5.norm.weight"),
+    )
+
+    chunked = w_plan.build_plan(rules, src, Layout(names=Names.HF), layers_per_chunk=1)
+    self.assertEqual(len(chunked.groups), 8)
+    self.assertEqual([g.layer_slice for g in chunked.groups[:2]], [(0, 1), (1, 2)])
+
+  def test_scanned_source_vmap_2d_local_layers_single_slot_cycle(self):
+    # cycle=2 has one local slot, so both `src` unstacks are 1-to-1 and must not be fused into one stage.
+    scan = ScanInfo(num_layers=4, cycle=2, scan_axis=1)
+    leaves = {"params-decoder-layers-local_layers-norm-scale": _leaf((6, 2, 1), sharding=_sharding())}
+    src = Layout(names=Names.MAXTEXT, leaves=leaves, rules=scan.layout_rules(leaves))
+    rules = [WeightRenaming(f"params-decoder-layers_{i}-norm-scale", f"model.layers.{i}.norm.weight") for i in (0, 2)]
+    plan = w_plan.build_plan(rules, src, Layout(names=Names.HF))
+    self.assertEqual(
+        [(g.mode, g.cycle_slot, g.stacked_axes) for g in plan.groups], [("scanned_source_vmap", 0, ((2, 1),))]
+    )
+    self.assertEqual(
+        list(plan.groups[0].target_order.values()), [("model.layers.0.norm.weight", "model.layers.2.norm.weight")]
+    )
+
+    chunked = w_plan.build_plan(rules, src, Layout(names=Names.HF), layers_per_chunk=1)
+    self.assertEqual([(g.cycle_slot, g.layer_slice) for g in chunked.groups], [(0, (0, 1)), (0, (1, 2))])
+    self.assertEqual([tuple(g.targets) for g in chunked.groups], [(rules[0].hf,), (rules[1].hf,)])
+
+    # Same layout on both sides still cancels the unstack/stack pair into one zero-op group.
+    same = w_plan.build_plan([], src, Layout(names=Names.MAXTEXT, rules=src.rules))
+    self.assertEqual([(g.mode, g.stages[0].ops) for g in same.groups], [("unscanned", ())])
+
+  def test_scanned_source_vmap_single_block_and_single_layer(self):
+    # One block makes every per-slot `src` unstack 1-to-1; it must not fuse into its family rename.
+    scan = ScanInfo(num_layers=4, cycle=4, scan_axis=1)
+    leaves = {"params-decoder-layers-local_layers-norm-scale": _leaf((6, 1, 3), sharding=_sharding())}
+    src = Layout(names=Names.MAXTEXT, leaves=leaves, rules=scan.layout_rules(leaves))
+    rules = [WeightRenaming(f"params-decoder-layers_{i}-norm-scale", f"model.layers.{i}.norm.weight") for i in range(3)]
+    plan = w_plan.build_plan(rules, src, Layout(names=Names.HF))
+    self.assertEqual(
+        [(g.mode, g.cycle_slot, g.axis_extents, tuple(g.targets)) for g in plan.groups],
+        [("scanned_source_vmap", slot, (1,), (rules[slot].hf,)) for slot in range(3)],
+    )
+
+    one = ScanInfo(num_layers=1, cycle=1, scan_axis=1)
+    one_leaves = {"params-decoder-layers-w": _leaf((4, 1), sharding=_sharding())}
+    one_plan = w_plan.build_plan(
+        [WeightRenaming("params-decoder-layers_0-w", "hf.layers.0.w")],
+        Layout(names=Names.MAXTEXT, leaves=one_leaves, rules=one.layout_rules(one_leaves)),
+        Layout(names=Names.HF),
+    )
+    self.assertEqual([(g.mode, g.axis_extents) for g in one_plan.groups], [("scanned_source_vmap", (1,))])
+
+  def test_scanned_source_skips_dropped_slices_and_keeps_chunking(self):
+    scan = ScanInfo(num_layers=4, cycle=1, scan_axis=1)
+    leaves = {"params-decoder-layers-w": _leaf((4, 4), sharding=_sharding())}
+    src = Layout(names=Names.MAXTEXT, leaves=leaves, rules=scan.layout_rules(leaves))
+    rules = [WeightRenaming(f"params-decoder-layers_{i}-w", f"hf.layers.{i}.w") for i in (0, 1, 3)]
+    rules.append(Drop(Names.MAXTEXT, "params-decoder-layers_2-w", "unused layer"))
+
+    def runs(plan):
+      return [(g.mode, g.layer_slice, g.axis_extents, tuple(g.targets)) for g in plan.groups]
+
+    # The dropped layer 2 splits the scan into two runs of live layers instead of one unscanned group.
+    self.assertEqual(
+        runs(w_plan.build_plan(rules, src, Layout(names=Names.HF))),
+        [
+            ("scanned_source_vmap", (0, 2), (2,), ("hf.layers.0.w", "hf.layers.1.w")),
+            ("scanned_source_vmap", (3, 4), (1,), ("hf.layers.3.w",)),
+        ],
+    )
+    self.assertEqual(
+        runs(w_plan.build_plan(rules, src, Layout(names=Names.HF), layers_per_chunk=1)),
+        [
+            ("scanned_source_vmap", (0, 1), (1,), ("hf.layers.0.w",)),
+            ("scanned_source_vmap", (1, 2), (1,), ("hf.layers.1.w",)),
+            ("scanned_source_vmap", (3, 4), (1,), ("hf.layers.3.w",)),
+        ],
+    )
+
+    # 2-axis scan: dropping layer 4 (slot 1, block 1) only splits slot 1; `layer_slice` counts blocks within the slot.
+    scan_2d = ScanInfo(num_layers=9, cycle=3, scan_axis=1)
+    leaves_2d = {"params-decoder-layers-local_layers-w": _leaf((4, 3, 2), sharding=_sharding())}
+    plan_2d = w_plan.build_plan(
+        [WeightRenaming(f"params-decoder-layers_{i}-w", f"hf.layers.{i}.w") for i in (0, 1, 3, 4, 6, 7)],
+        Layout(names=Names.MAXTEXT, leaves=leaves_2d, rules=scan_2d.layout_rules(leaves_2d)),
+        Layout(names=Names.HF, dropped_keys=("hf.layers.4.w",)),
+    )
+    self.assertEqual(
+        [(g.cycle_slot, g.layer_slice, tuple(g.targets)) for g in plan_2d.groups],
+        [
+            (0, None, ("hf.layers.0.w", "hf.layers.3.w", "hf.layers.6.w")),
+            (1, (0, 1), ("hf.layers.1.w",)),
+            (1, (2, 3), ("hf.layers.7.w",)),
+        ],
+    )
+
+  def test_scanned_source_host_unsharded_and_sharded_uc2_2d_experts(self):
+    scan = ScanInfo(num_layers=2, cycle=1, scan_axis=1)
+    host_leaves = {"params-decoder-layers-w": _leaf((4, 2))}
+    host_plan = w_plan.build_plan(
+        [WeightRenaming(f"params-decoder-layers_{i}-w", f"hf.layers.{i}.w") for i in range(2)],
+        Layout(names=Names.MAXTEXT, leaves=host_leaves, rules=scan.layout_rules(host_leaves)),
+        Layout(names=Names.HF),
+    )
+    self.assertEqual(len(host_plan.groups), 1)
+    self.assertEqual(host_plan.groups[0].mode, "scanned_source_host")
+
+    # Sharded 2D-expert export with no target sharding entry (UC 2) selects scanned_source_host.
+    sh_leaves = {"params-decoder-layers-mlp-wi": _leaf((3, 2, 4, 6), sharding=_sharding())}
+    fam = [
+        WeightRenaming(f"params-decoder-layers_{i}-mlp-wi", f"model.layers.{i}.mlp.experts.gate_proj.weight")
+        for i in range(2)
+    ]
+    sh_src = Layout(names=Names.MAXTEXT, leaves=sh_leaves, rules=scan.layout_rules(sh_leaves), expert_axis_grouped=True)
+    sh_plan = w_plan.build_plan(fam, sh_src, Layout(names=Names.HF, leaves=None, expert_axis_grouped=False))
+    self.assertEqual(len(sh_plan.groups), 1)
+    self.assertEqual(sh_plan.groups[0].mode, "scanned_source_host")
+    self.assertEqual(len(sh_plan.targets), 6)
+
+    # A dst_rule sharding entry on a 2D-expert target keeps the group on device, bounded per jit.
+    dev_dst = Layout(
+        names=Names.HF,
+        expert_axis_grouped=False,
+        rules=tuple(
+            LayoutRule((f"model.layers.{i}.mlp.experts.{e}.gate_proj.weight",), (f"v.l{i}.e{e}",), (), ("fsdp", "tp"))
+            for i in range(2)
+            for e in range(3)
+        ),
+    )
+    dev_plan = w_plan.build_plan(fam, sh_src, dev_dst)
+    self.assertEqual([g.mode for g in dev_plan.groups], ["scanned_source_vmap"])
+    self.assertEqual(dev_plan.groups[0].target_shardings["v.l1.e2"], ("fsdp", "tp"))
+    with mock.patch.object(w_plan, "_MAX_DEVICE_2D_EXPERT_OUTPUTS", 5):
+      with self.assertRaises(PlanError) as ctx:
+        w_plan.build_plan(fam, sh_src, dev_dst)
+      self.assertEqual(ctx.exception.kind, "output_size_exceeded")
+      chunked = w_plan.build_plan(fam, sh_src, dev_dst, layers_per_chunk=1)
+    self.assertEqual([len(g.targets) for g in chunked.groups], [3, 3])
+
+  def test_scanned_to_scanned_and_inverse_add_cancellation(self):
+    scan = ScanInfo(num_layers=8, cycle=4, scan_axis=1)
+    leaves = {"params-decoder-layers-local_layers-norm": _leaf((6, 2, 3), sharding=_sharding())}
+    rules_2d = scan.layout_rules(leaves)
+    plan = w_plan.build_plan(
+        [],
+        Layout(names=Names.MAXTEXT, leaves=leaves, rules=rules_2d),
+        Layout(names=Names.MAXTEXT, rules=rules_2d),
+    )
+    self.assertEqual(len(plan.groups), 1)
+    self.assertEqual(plan.groups[0].mode, "unscanned")
+    self.assertEqual(plan.groups[0].stages[0].ops, ())
+    self.assertTrue(plan.groups[0].rank_preserving)
+
+    # Inverse Add(-1.0) + add(+1.0) and inverse transpose cancel via ops.simplify.
+    src_add = Layout(names=Names.MAXTEXT, leaves={"params-n": _leaf((4, 6))})
+    dst_add = Layout(
+        names=Names.HF,
+        rules=(LayoutRule(("hf.n",), ("vllm.n",), ({"transpose": {"axes": [1, 0]}}, {"add": {"value": 1.0}})),),
+    )
+    add_plan = w_plan.build_plan(
+        [WeightConverter("params-n", "hf.n", [Add(-1.0), Transpose((1, 0))])],
+        src_add,
+        dst_add,
+    )
+    self.assertEqual(len(add_plan.groups), 1)
+    self.assertEqual(add_plan.groups[0].stages[0].ops, ())
+    self.assertTrue(add_plan.groups[0].rank_preserving)
+
+    # Same-namespace scanned in-place dst.rules (e.g. wo -> (wo, wo_scale) quantize_fp8) stay coalesced.
+    scan_q = ScanInfo(num_layers=2, cycle=1, scan_axis=0)
+    q_leaves = {"params-decoder-layers-wo": _leaf((2, 4, 8), sharding=_sharding())}
+    dst_q = Layout(
+        names=Names.MAXTEXT,
+        rules=tuple(
+            LayoutRule(
+                (f"params-decoder-layers_{i}-wo",),
+                (f"params-decoder-layers_{i}-wo", f"params-decoder-layers_{i}-wo_scale"),
+                ({"quantize_fp8": {"channel_axis": -1, "fp8_dtype": "float8_e4m3fn"}},),
+            )
+            for i in range(2)
+        ),
+    )
+    q_plan = w_plan.build_plan(
+        [], Layout(names=Names.MAXTEXT, leaves=q_leaves, rules=scan_q.layout_rules(q_leaves)), dst_q
+    )
+    self.assertEqual(len(q_plan.groups), 1)
+    self.assertEqual(q_plan.groups[0].mode, "scanned_source_vmap")
+    self.assertEqual(
+        set(q_plan.targets),
+        {
+            "params-decoder-layers_0-wo",
+            "params-decoder-layers_0-wo_scale",
+            "params-decoder-layers_1-wo",
+            "params-decoder-layers_1-wo_scale",
+        },
+    )
 
 
 if __name__ == "__main__":
