@@ -131,6 +131,7 @@ def create_data_iterator(config: pyconfig.HyperParameters, mesh):
         mixture_config_path=config.grain_train_mixture_config_path,
         hf_access_token=config.hf_access_token,
         max_workers=config.grain_data_source_max_workers,
+        manifest_path=getattr(config, "grain_train_file_manifest_path", ""),
     )
     train_iterator = functools.partial(train_iterator, file_instructions=train_file_instructions)
     if process_indices_eval is not None:
@@ -139,6 +140,7 @@ def create_data_iterator(config: pyconfig.HyperParameters, mesh):
           process_indices_eval,
           hf_access_token=config.hf_access_token,
           max_workers=config.grain_data_source_max_workers,
+          manifest_path=getattr(config, "grain_eval_file_manifest_path", ""),
       )
       eval_iterator = functools.partial(eval_iterator, file_instructions=eval_file_instructions)
   output_train_iterator = create_process_specific_iterator(config, mesh, process_indices_train, train_iterator)

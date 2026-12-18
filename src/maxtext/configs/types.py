@@ -4560,6 +4560,16 @@ class GrainDataset(BaseModel):
           "filesystem with metadata caching, such as GCSFUSE."
       ),
   )
+  grain_train_file_manifest_path: PathStr = Field(
+      "",
+      description=(
+          "Optional JSON manifest mapping training ArrayRecord shard paths to record counts; startup resolves "
+          "patterns against it without listing or opening shards."
+      ),
+  )
+  grain_eval_file_manifest_path: PathStr = Field(
+      "", description="Optional JSON manifest mapping eval ArrayRecord shard paths to record counts."
+  )
   grain_shuffle_buffer_size: int = Field(100, description="Shuffle buffer size when using Parquet or TFRecord.")
 
 
