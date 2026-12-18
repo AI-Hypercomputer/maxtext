@@ -1398,6 +1398,13 @@ grain_data_source_max_workers: 16  # Max workers for ThreadPoolExecutor when mix
 # Do not use 'offloaded' with direct gs:// paths because it can significantly degrade input performance.
 # For Cloud Storage, use a filesystem with metadata caching, such as GCSFUSE.
 grain_index_storage_option: null
+# Optional JSON manifests '{"<shard path>": <num_records>, ...}' listing ArrayRecord shards and record counts, so
+# startup resolves patterns without listing or opening shards to count records.
+grain_train_file_manifest_path: ''
+grain_eval_file_manifest_path: ''
+# When true and a configured manifest path does not exist yet, count shards normally and write the manifest from
+# loading host 0 for subsequent runs. If the manifest file already exists, it is kept as-is and not overwritten.
+grain_write_file_manifest: false
 grain_shuffle_buffer_size: 100 # shuffle buffer when using sequential access formats such as Parquet, TFRecord.
 # Grain's ElasticIterator (ArrayRecord only): the data iterator checkpoint restores with another number of data-loading
 # hosts. With packing or a dataset mixture it is checkpointed per virtual data shard (grain_elastic_num_shards) and needs

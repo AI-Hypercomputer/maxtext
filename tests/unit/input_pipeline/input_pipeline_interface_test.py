@@ -36,7 +36,10 @@ def _config(**overrides):
       "colocated_python_data_input": False,
       "grain_train_files": "train*",
       "grain_train_mixture_config_path": "mixture.json",
+      "grain_train_file_manifest_path": "train_manifest.json",
       "grain_eval_files": "eval*",
+      "grain_eval_file_manifest_path": "eval_manifest.json",
+      "grain_write_file_manifest": True,
       "hf_access_token": "token",
       "grain_data_source_max_workers": 16,
       "eval_interval": 10,
@@ -66,7 +69,7 @@ class CreateDataIteratorShardCountingTest(parameterized.TestCase):
             side_effect=[list(_TRAIN_LOADERS), list(_EVAL_LOADERS)],
         ),
         mock.patch.object(
-            input_pipeline_interface.grain_data_processing,
+            input_pipeline_interface.arrayrecord_utils,
             "resolve_arrayrecord_file_instructions",
             side_effect=[_TRAIN_INSTRUCTIONS, _EVAL_INSTRUCTIONS],
         ) as mocks["resolve"],
@@ -91,8 +94,17 @@ class CreateDataIteratorShardCountingTest(parameterized.TestCase):
                 mixture_config_path="mixture.json",
                 hf_access_token="token",
                 max_workers=16,
+                manifest_path="train_manifest.json",
+                write_manifest=True,
             ),
-            mock.call("eval*", _EVAL_LOADERS, hf_access_token="token", max_workers=16),
+            mock.call(
+                "eval*",
+                _EVAL_LOADERS,
+                hf_access_token="token",
+                max_workers=16,
+                manifest_path="eval_manifest.json",
+                write_manifest=True,
+            ),
         ],
     )
     mocks["train"].assert_not_called()
@@ -124,7 +136,7 @@ class CreateDataIteratorShardCountingTest(parameterized.TestCase):
             side_effect=[list(_TRAIN_LOADERS), list(_EVAL_LOADERS)],
         ),
         mock.patch.object(
-            input_pipeline_interface.grain_data_processing,
+            input_pipeline_interface.arrayrecord_utils,
             "resolve_arrayrecord_file_instructions",
             side_effect=[_TRAIN_INSTRUCTIONS, _EVAL_INSTRUCTIONS],
         ) as resolve,

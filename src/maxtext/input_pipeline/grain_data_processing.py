@@ -14,32 +14,25 @@
 
 """Input pipeline using Grain."""
 
-from collections.abc import Sequence
 from concurrent import futures
-import dataclasses
 import functools
 import glob
 import importlib
-import itertools
-import json
 import math
 from pathlib import Path
 import re
 import sys
-import time
-import zlib
 
-from etils import epath
 import ml_collections
 
 import jax
-from jax.experimental import multihost_utils
 import numpy as np
 
 import grain.python as grain
 from grain.experimental import ElasticIterator
 
 from maxtext.configs import types
+from maxtext.input_pipeline import arrayrecord_utils
 from maxtext.input_pipeline import data_processing_utils
 from maxtext.input_pipeline import input_pipeline_utils
 from maxtext.input_pipeline import grain_tokenizer
@@ -112,243 +105,6 @@ def find_data_files(data_file_pattern, hf_access_token=None):
     raise FileNotFoundError(f"No files found matching pattern: {data_file_pattern}")
   max_logging.log(f"Found {len(data_files)} files for train/eval with grain")
   return data_files
-
-
-@dataclasses.dataclass(frozen=True)
-class _FileInstruction:
-  """Shard record range matching `ArrayRecordDataSource.FileInstruction`."""
-
-  filename: str
-  skip: int
-  take: int
-  examples_in_shard: int
-
-
-def _parse_arrayrecord_patterns(data_file_pattern, mixture_config_path=None):
-  """Parses ArrayRecord dataset names, file patterns, and mixture weights."""
-  if mixture_config_path:
-    # Use epath so gs:// paths work directly without a FUSE mount (e.g. Pathways colocated hosts).
-    mixture_config = json.loads(epath.Path(mixture_config_path).read_text(encoding="utf-8"))
-    names = list(mixture_config.keys())
-    patterns = [component["path"] for component in mixture_config.values()]
-    weights = [float(component["weight"]) for component in mixture_config.values()]
-  elif data_file_pattern and ";" in data_file_pattern:
-    entries = [entry.split(",") for entry in data_file_pattern.split(";")]
-    if any(len(entry) != 2 for entry in entries):
-      raise ValueError(f"Expected pattern and weight pairs separated by commas, got: {data_file_pattern}")
-    patterns, raw_weights = zip(*entries, strict=True)
-    names = None
-    weights = [float(weight) for weight in raw_weights]
-  else:
-    return None, [data_file_pattern] if data_file_pattern else [], None
-
-  if not weights or any(w <= 0 for w in weights):
-    raise ValueError(f"All ArrayRecord mixture weights must be > 0, got: {weights}")
-  return names, patterns, weights
-
-
-_ARRAYRECORD_RECORD_COUNTS: dict[str, int] = {}
-
-
-@functools.cache
-def _find_arrayrecord_files(pattern: str, hf_access_token: str | None = None) -> tuple[str, ...]:
-  """Lists ArrayRecord files matching `pattern` once per host process."""
-  return tuple(sorted(find_data_files(pattern, hf_access_token=hf_access_token)))
-
-
-def _count_arrayrecord_file(filename: str) -> int:
-  """Counts records in a single ArrayRecord shard once per host process."""
-  count = _ARRAYRECORD_RECORD_COUNTS.get(filename)
-  if count is None:
-    count = len(grain.ArrayRecordDataSource(filename))
-    _ARRAYRECORD_RECORD_COUNTS[filename] = count
-  return count
-
-
-def _clear_arrayrecord_metadata_cache() -> None:
-  """Clears process-local ArrayRecord file list and record count caches."""
-  _find_arrayrecord_files.cache_clear()
-  _ARRAYRECORD_RECORD_COUNTS.clear()
-
-
-class _ColocatedArrayRecordDatasetLoader:
-  """Resolves ArrayRecord `FileInstruction`s across colocated hosts."""
-
-  def __init__(
-      self,
-      get_ds_fn=None,
-      data_file_pattern: str | None = None,
-      mixture_config_path: str | None = None,
-      hf_access_token: str | None = None,
-      max_workers: int = 1,
-  ):
-    self._get_ds_fn = get_ds_fn
-    self._data_file_pattern = data_file_pattern
-    self._mixture_config_path = mixture_config_path
-    self._hf_access_token = hf_access_token
-    self._max_workers = max_workers
-    self._files_per_pattern: dict[str, tuple[str, ...]] | None = None
-    self._unique_files: tuple[str, ...] = ()
-    self._file_instructions: dict[str, tuple[_FileInstruction, ...]] | None = None
-
-  def count_local_shards(self, shard_index: int, shard_count: int) -> tuple[int, int, int, list[int]]:
-    """Lists pattern files locally and counts this host's shard slice."""
-    _, patterns, _ = _parse_arrayrecord_patterns(self._data_file_pattern, self._mixture_config_path)
-    unique_patterns = list(dict.fromkeys(patterns))
-    if not unique_patterns:
-      self._files_per_pattern = {}
-      self._unique_files = ()
-      return 0, 0, 0, []
-    with futures.ThreadPoolExecutor(max_workers=self._max_workers) as executor:
-      self._files_per_pattern = dict(
-          zip(
-              unique_patterns,
-              executor.map(
-                  functools.partial(_find_arrayrecord_files, hf_access_token=self._hf_access_token),
-                  unique_patterns,
-              ),
-          )
-      )
-      self._unique_files = tuple(sorted(set(itertools.chain.from_iterable(self._files_per_pattern.values()))))
-      local_files = self._unique_files[shard_index::shard_count]
-      local_counts = list(executor.map(_count_arrayrecord_file, local_files)) if local_files else []
-    digest_payload = "\1".join(f"{pattern}\0" + "\0".join(files) for pattern, files in self._files_per_pattern.items())
-    files_digest = zlib.crc32(digest_payload.encode("utf-8"))
-    return len(self._unique_files), len(unique_patterns), files_digest, local_counts
-
-  def set_shard_counts(self, counts: Sequence[int]) -> dict[str, tuple[_FileInstruction, ...]] | None:
-    """Builds and returns per-pattern `_FileInstruction`s from combined shard counts."""
-    if self._files_per_pattern is None:
-      raise RuntimeError("count_local_shards must be called before set_shard_counts.")
-    if len(counts) != len(self._unique_files):
-      raise ValueError(f"Expected {len(self._unique_files)} shard counts, got {len(counts)}.")
-    if not self._files_per_pattern:
-      self._file_instructions = None
-      return None
-    _ARRAYRECORD_RECORD_COUNTS.update((filename, int(count)) for filename, count in zip(self._unique_files, counts))
-    instruction_by_file = {
-        filename: _FileInstruction(filename, 0, int(count), int(count))
-        for filename, count in zip(self._unique_files, counts)
-    }
-    self._file_instructions = {
-        pattern: tuple(instruction_by_file[filename] for filename in files)
-        for pattern, files in self._files_per_pattern.items()
-    }
-    return self._file_instructions
-
-  def __call__(self, **kwargs):
-    """Invokes the wrapped dataset function with resolved file instructions."""
-    if self._get_ds_fn is None:
-      raise RuntimeError("get_ds_fn must be provided to call _ColocatedArrayRecordDatasetLoader.")
-    return self._get_ds_fn(file_instructions=self._file_instructions, **kwargs)
-
-
-# Status column of the first exchange in `resolve_arrayrecord_file_instructions`.
-_COUNT_OK, _COUNT_NOT_LOADING, _COUNT_FAILED = 1, 0, -1
-
-
-def _allgather_int64_rows(row: np.ndarray) -> np.ndarray:
-  """Gathers one int64 row from every process; returns int64 `[process_count, len(row)]`."""
-  gathered = multihost_utils.process_allgather(multihost_dataloading.pack_int64_rows(row))
-  return multihost_dataloading.unpack_int64_rows(gathered)
-
-
-def resolve_arrayrecord_file_instructions(
-    data_file_pattern: str | None,
-    process_indices: Sequence[int],
-    *,
-    mixture_config_path: str | None = None,
-    hf_access_token: str | None = None,
-    max_workers: int = 1,
-) -> dict[str, tuple[_FileInstruction, ...]] | None:
-  """Counts ArrayRecord records once across the data-loading processes and shares the counts.
-
-  Without this, `grain.ArrayRecordDataSource` opens every file on every data-loading process to read its record
-  count before the data is split between them. Here loading process `h` of `process_indices` lists the files and
-  counts only `files[h::len(process_indices)]`, and the counts are exchanged with two `process_allgather` calls.
-
-  It is a collective: every process must call it, in the same order, also the ones that do not load data. Those
-  never list or open dataset files. A failure on any process makes every process raise, so no process is left
-  waiting in a collective.
-
-  Args:
-    data_file_pattern: `grain_train_files` or `grain_eval_files`, possibly a `pattern,weight;...` mixture.
-    process_indices: The processes that load data.
-    mixture_config_path: Optional mixture JSON, read only by loading processes.
-    hf_access_token: Token for `hf://` patterns.
-    max_workers: Threads for listing and counting.
-
-  Returns:
-    Per-pattern `_FileInstruction`s on loading processes, for `get_datasets(file_instructions=...)`; `None` on
-    other processes, and on every process when there is no pattern.
-
-  Raises:
-    ValueError: On every process, if a loading process failed to list or count, or the loading processes saw
-      different file lists.
-  """
-  start = time.perf_counter()
-  # Every process must see the same loading processes in the same order to agree on who counts which files.
-  loaders = sorted(set(process_indices))
-  if not loaders:
-    return None
-  process = jax.process_index()
-  loading = process in loaders
-  shard_count = len(loaders)
-  shard_index = loaders.index(process) if loading else -1
-  loader = _ColocatedArrayRecordDatasetLoader(
-      data_file_pattern=data_file_pattern,
-      mixture_config_path=mixture_config_path,
-      hf_access_token=hf_access_token,
-      max_workers=max_workers,
-  )
-
-  error = None
-  meta = np.full(6, -1, dtype=np.int64)
-  local_counts: list[int] = []
-  if loading:
-    try:
-      num_files, num_patterns, files_digest, local_counts = loader.count_local_shards(shard_index, shard_count)
-      meta[:] = (_COUNT_OK, num_files, num_patterns, files_digest, shard_index, shard_count)
-    except Exception as e:  # pylint: disable=broad-exception-caught
-      # Raised below, after the exchange, so that the other processes do not wait for this one.
-      error = e
-      meta[0] = _COUNT_FAILED
-  else:
-    meta[0] = _COUNT_NOT_LOADING
-
-  metas = _allgather_int64_rows(meta)
-  failed = [p for p, row in enumerate(metas) if row[0] == _COUNT_FAILED]
-  if failed:
-    raise ValueError(f"ArrayRecord shard counting failed on process(es) {failed}.") from error
-  ok_rows = metas[:, 0] == _COUNT_OK
-  loading_metas = metas[ok_rows]
-  if len(loading_metas) == 0:
-    return None
-  if not (np.all(loading_metas[:, 1] == loading_metas[0, 1]) and np.all(loading_metas[:, 3] == loading_metas[0, 3])):
-    raise ValueError("Loading hosts resolved inconsistent shard file lists.")
-  # The second exchange sizes its rows by the host count, so hosts that disagree on it cannot take part.
-  if np.any(loading_metas[:, 5] != loading_metas[0, 5]):
-    raise ValueError(f"Loading hosts reported different host counts: {sorted(set(loading_metas[:, 5].tolist()))}.")
-  num_files = int(loading_metas[0, 1])
-  if num_files == 0:
-    return None
-
-  max_local = -(-num_files // shard_count)
-  row = np.full(5 + max_local, -1, dtype=np.int64)
-  if loading:
-    row[:5] = meta[1:]
-    row[5 : 5 + len(local_counts)] = local_counts
-  rows = _allgather_int64_rows(row)[ok_rows]
-  counts, num_patterns = multihost_dataloading.combine_shard_count_rows(rows, host_label="loading hosts")
-  if not loading:
-    return None
-  file_instructions = loader.set_shard_counts(counts.tolist())
-  if shard_index == 0:
-    max_logging.log(
-        f"Counted {int(counts.sum())} records across {num_files} files ({num_patterns} pattern(s))"
-        f" across {shard_count} loading hosts in {time.perf_counter() - start:.1f}s"
-    )
-  return file_instructions
 
 
 def _apply_mapdataset_transforms(
@@ -601,18 +357,19 @@ def get_datasets(
   if data_file_type == "arrayrecord":
     # Helper function to find files, create data source, and wrap in MapDataset
     def create_dataset_from_pattern(pattern):
-      files = (
-          file_instructions[pattern]
-          if file_instructions is not None
-          else find_data_files(pattern, hf_access_token=hf_access_token)
-      )
+      if file_instructions is not None:
+        files = file_instructions[pattern]
+      elif arrayrecord_utils.parse_arrayrecord_slice(pattern) is not None:
+        files = [pattern]  # `ArrayRecordDataSource` reads `filename[start:end]` without opening the file.
+      else:
+        files = find_data_files(pattern, hf_access_token=hf_access_token)
       reader_options = (
           {"index_storage_option": grain_index_storage_option} if grain_index_storage_option is not None else None
       )
       source = grain.ArrayRecordDataSource(files, reader_options=reader_options)
       return grain.MapDataset.source(source)
 
-    names, patterns, weights = _parse_arrayrecord_patterns(data_file_pattern, mixture_config_path)
+    names, patterns, weights = arrayrecord_utils.parse_arrayrecord_patterns(data_file_pattern, mixture_config_path)
     # Handle weighted mixtures (named via mixture_config_path or unnamed ';'-separated patterns)
     if weights is not None:
       if elastic:
@@ -1543,12 +1300,12 @@ def make_grain_train_iterator(
     config: ml_collections.ConfigDict,
     global_mesh,
     process_indices,
-    file_instructions: dict[str, tuple[_FileInstruction, ...]] | None = None,
+    file_instructions: dict[str, tuple[arrayrecord_utils.FileInstruction, ...]] | None = None,
 ):
   """Load, preprocess dataset and return iterators
 
-  `file_instructions` are ArrayRecord record counts from `resolve_arrayrecord_file_instructions`, so that the data
-  source does not open every file to count its records.
+  `file_instructions` are ArrayRecord record counts from `arrayrecord_utils.resolve_arrayrecord_file_instructions`, so that
+  the data source does not open every file to count its records.
   """
   _check_file_instructions(config, file_instructions)
   assert (
@@ -1615,6 +1372,22 @@ def make_grain_train_iterator(
       elastic_auto_slice_counts=elastic_auto_slice_counts,
       hf_dataset_kwargs=_get_hf_dataset_kwargs(config, "train"),
   )
+  train_manifest_path = config.grain_train_file_manifest_path
+  write_manifest = config.grain_write_file_manifest
+  if (
+      file_instructions is None
+      and train_manifest_path
+      and config.grain_file_type == "arrayrecord"
+      and not config.colocated_python_data_input
+  ):
+    file_instructions = arrayrecord_utils.resolve_local_manifest_instructions(
+        grain_train_files,
+        train_manifest_path,
+        mixture_config_path=config.grain_train_mixture_config_path,
+        hf_access_token=config.hf_access_token,
+        max_workers=config.grain_data_source_max_workers,
+        write_manifest=write_manifest,
+    )
   if file_instructions is not None:
     get_ds_fn = functools.partial(get_ds_fn, file_instructions=file_instructions)
 
@@ -1645,12 +1418,14 @@ def make_grain_train_iterator(
   if config.colocated_python_data_input:
     count_shards = config.grain_file_type == "arrayrecord"
     if count_shards:
-      get_ds_fn = _ColocatedArrayRecordDatasetLoader(
+      get_ds_fn = arrayrecord_utils.ColocatedArrayRecordDatasetLoader(
           get_ds_fn,
           grain_train_files,
           mixture_config_path=config.grain_train_mixture_config_path,
           hf_access_token=config.hf_access_token,
           max_workers=config.grain_data_source_max_workers,
+          manifest_path=train_manifest_path,
+          write_manifest=write_manifest,
       )
     if config.grain_use_elastic_iterator:
       preprocessing_fn = functools.partial(_make_elastic_iterator, config=config, preprocessing_fn=preprocessing_fn)
@@ -1723,7 +1498,7 @@ def make_grain_eval_iterator(
     config: ml_collections.ConfigDict,
     global_mesh,
     process_indices,
-    file_instructions: dict[str, tuple[_FileInstruction, ...]] | None = None,
+    file_instructions: dict[str, tuple[arrayrecord_utils.FileInstruction, ...]] | None = None,
 ):
   """Load, preprocess dataset and return iterators
 
@@ -1788,6 +1563,21 @@ def make_grain_eval_iterator(
       split="eval",
       hf_dataset_kwargs=_get_hf_dataset_kwargs(config, "eval"),
   )
+  eval_manifest_path = config.grain_eval_file_manifest_path
+  write_manifest = config.grain_write_file_manifest
+  if (
+      file_instructions is None
+      and eval_manifest_path
+      and config.grain_file_type == "arrayrecord"
+      and not config.colocated_python_data_input
+  ):
+    file_instructions = arrayrecord_utils.resolve_local_manifest_instructions(
+        grain_eval_files,
+        eval_manifest_path,
+        hf_access_token=config.hf_access_token,
+        max_workers=config.grain_data_source_max_workers,
+        write_manifest=write_manifest,
+    )
   if file_instructions is not None:
     get_ds_fn = functools.partial(get_ds_fn, file_instructions=file_instructions)
 
@@ -1825,11 +1615,13 @@ def make_grain_eval_iterator(
   else:
     count_shards = config.grain_file_type == "arrayrecord"
     if count_shards:
-      get_ds_fn = _ColocatedArrayRecordDatasetLoader(
+      get_ds_fn = arrayrecord_utils.ColocatedArrayRecordDatasetLoader(
           get_ds_fn,
           grain_eval_files,
           hf_access_token=config.hf_access_token,
           max_workers=config.grain_data_source_max_workers,
+          manifest_path=eval_manifest_path,
+          write_manifest=write_manifest,
       )
     global_shape = (config.global_batch_size_to_load_eval, config.max_target_length)
     return multihost_dataloading.RemoteIteratorWrapper(

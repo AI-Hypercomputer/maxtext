@@ -16,6 +16,7 @@
 
 import functools
 import os
+from pathlib import Path
 import pickle
 import shutil
 import subprocess
@@ -40,6 +41,7 @@ from jax.experimental import mesh_utils
 
 from maxtext.configs import pyconfig
 from maxtext.common import grain_utility
+from maxtext.input_pipeline import arrayrecord_utils
 from maxtext.input_pipeline import data_processing_utils
 from maxtext.input_pipeline import grain_data_processing
 from maxtext.input_pipeline import input_pipeline_utils
@@ -439,8 +441,8 @@ class ArrayRecordFileInstructionsTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
-    grain_data_processing._clear_arrayrecord_metadata_cache()
-    self.addCleanup(grain_data_processing._clear_arrayrecord_metadata_cache)
+    arrayrecord_utils.clear_arrayrecord_metadata_cache()
+    self.addCleanup(arrayrecord_utils.clear_arrayrecord_metadata_cache)
 
   @staticmethod
   def _resolve_on_hosts(
@@ -449,14 +451,18 @@ class ArrayRecordFileInstructionsTest(parameterized.TestCase):
       mixture_config_path=None,
       hf_access_token=None,
       max_workers=2,
+      manifest_path=None,
+      write_manifest=False,
   ):
     """Simulates colocated hosts counting and exchanging shard counts."""
-    controller_loader = grain_data_processing._ColocatedArrayRecordDatasetLoader(
+    controller_loader = arrayrecord_utils.ColocatedArrayRecordDatasetLoader(
         _extract_file_instructions,
         data_file_pattern,
         mixture_config_path=mixture_config_path,
         hf_access_token=hf_access_token,
         max_workers=max_workers,
+        manifest_path=manifest_path,
+        write_manifest=write_manifest,
     )
     host_loaders = [pickle.loads(pickle.dumps(controller_loader)) for _ in range(shard_count)]
     per_host = [loader.count_local_shards(i, shard_count) for i, loader in enumerate(host_loaders)]
@@ -472,8 +478,8 @@ class ArrayRecordFileInstructionsTest(parameterized.TestCase):
 
   def test_datasource_uses_file_instructions_without_opening_files(self):
     instructions = [
-        grain_data_processing._FileInstruction("/no/such/file-0", 0, 3, 3),
-        grain_data_processing._FileInstruction("/no/such/file-1", 0, 5, 5),
+        arrayrecord_utils.FileInstruction("/no/such/file-0", 0, 3, 3),
+        arrayrecord_utils.FileInstruction("/no/such/file-1", 0, 5, 5),
     ]
     self.assertLen(grain.ArrayRecordDataSource(instructions), 8)
 
@@ -544,7 +550,7 @@ class ArrayRecordFileInstructionsTest(parameterized.TestCase):
       self.assertCountEqual(opened, list(counts_by_file))
       expected = {
           "pat": tuple(
-              grain_data_processing._FileInstruction(f, 0, counts_by_file[f], counts_by_file[f])
+              arrayrecord_utils.FileInstruction(f, 0, counts_by_file[f], counts_by_file[f])
               for f in sorted(counts_by_file)
           )
       }
@@ -559,18 +565,18 @@ class ArrayRecordFileInstructionsTest(parameterized.TestCase):
       self.assertEqual(resized, [expected, expected])
 
     with self.assertRaisesRegex(ValueError, "Expected pattern and weight pairs"):
-      grain_data_processing._parse_arrayrecord_patterns("a,0.3;malformed")
+      arrayrecord_utils.parse_arrayrecord_patterns("a,0.3;malformed")
 
   def test_reuses_grain_data_source_max_workers(self):
     with (
         mock.patch.object(
             grain_data_processing, "find_data_files", side_effect=lambda p, hf_access_token=None: [f"{p}0", f"{p}1"]
         ),
-        mock.patch.object(grain_data_processing.grain, "ArrayRecordDataSource", return_value=[None] * 4),
+        mock.patch.object(arrayrecord_utils.grain, "ArrayRecordDataSource", return_value=[None] * 4),
         mock.patch.object(
-            grain_data_processing.futures,
+            arrayrecord_utils.futures,
             "ThreadPoolExecutor",
-            wraps=grain_data_processing.futures.ThreadPoolExecutor,
+            wraps=arrayrecord_utils.futures.ThreadPoolExecutor,
         ) as executor_cls,
     ):
       (resolved,) = self._resolve_on_hosts("a,0.3;b,0.7", shard_count=1, max_workers=7)
@@ -580,12 +586,12 @@ class ArrayRecordFileInstructionsTest(parameterized.TestCase):
         resolved,
         {
             "a": (
-                grain_data_processing._FileInstruction("a0", 0, 4, 4),
-                grain_data_processing._FileInstruction("a1", 0, 4, 4),
+                arrayrecord_utils.FileInstruction("a0", 0, 4, 4),
+                arrayrecord_utils.FileInstruction("a1", 0, 4, 4),
             ),
             "b": (
-                grain_data_processing._FileInstruction("b0", 0, 4, 4),
-                grain_data_processing._FileInstruction("b1", 0, 4, 4),
+                arrayrecord_utils.FileInstruction("b0", 0, 4, 4),
+                arrayrecord_utils.FileInstruction("b1", 0, 4, 4),
             ),
         },
     )
@@ -599,6 +605,9 @@ class ArrayRecordFileInstructionsTest(parameterized.TestCase):
         "grain_train_files": "",
         "grain_eval_files": "/worker/only/eval.array_record*",
         "grain_train_mixture_config_path": "/worker/only/mixture.json",
+        "grain_train_file_manifest_path": "/worker/only/train_manifest.json",
+        "grain_eval_file_manifest_path": "/worker/only/eval_manifest.json",
+        "grain_write_file_manifest": True,
         "enable_data_shuffling": False,
         "data_shuffle_seed": 0,
         "grain_shuffle_buffer_size": 1,
@@ -632,6 +641,11 @@ class ArrayRecordFileInstructionsTest(parameterized.TestCase):
             grain_data_processing.grain, "ArrayRecordDataSource", side_effect=AssertionError("Controller opened shard")
         ),
         mock.patch("builtins.open", side_effect=AssertionError("Controller read worker mixture JSON")),
+        mock.patch.object(
+            arrayrecord_utils.epath.Path,
+            "read_text",
+            side_effect=AssertionError("Controller read worker JSON"),
+        ),
         mock.patch.object(grain_data_processing.multihost_dataloading, "RemoteIteratorWrapper") as wrapper_cls,
     ):
       grain_data_processing.make_grain_train_iterator(SimpleNamespace(**base_cfg), mesh, [0])
@@ -641,17 +655,17 @@ class ArrayRecordFileInstructionsTest(parameterized.TestCase):
 
     self.assertEqual(wrapper_cls.call_count, 3)
     train_call, eval_call, parquet_call = wrapper_cls.call_args_list
-    self.assertIsInstance(
-        pickle.loads(pickle.dumps(train_call.args[0])),
-        grain_data_processing._ColocatedArrayRecordDatasetLoader,
-    )
+    train_loader = pickle.loads(pickle.dumps(train_call.args[0]))
+    self.assertIsInstance(train_loader, arrayrecord_utils.ColocatedArrayRecordDatasetLoader)
+    self.assertEqual(train_loader._manifest_path, "/worker/only/train_manifest.json")
+    self.assertTrue(train_loader._write_manifest)
     self.assertTrue(train_call.kwargs["count_shards"])
-    self.assertIsInstance(
-        pickle.loads(pickle.dumps(eval_call.args[0])),
-        grain_data_processing._ColocatedArrayRecordDatasetLoader,
-    )
+    eval_loader = pickle.loads(pickle.dumps(eval_call.args[0]))
+    self.assertIsInstance(eval_loader, arrayrecord_utils.ColocatedArrayRecordDatasetLoader)
+    self.assertEqual(eval_loader._manifest_path, "/worker/only/eval_manifest.json")
+    self.assertTrue(eval_loader._write_manifest)
     self.assertTrue(eval_call.kwargs["count_shards"])
-    self.assertNotIsInstance(parquet_call.args[0], grain_data_processing._ColocatedArrayRecordDatasetLoader)
+    self.assertNotIsInstance(parquet_call.args[0], arrayrecord_utils.ColocatedArrayRecordDatasetLoader)
     self.assertFalse(parquet_call.kwargs["count_shards"])
 
   def test_get_datasets_uses_file_instructions_without_listing_files(self):
@@ -715,7 +729,7 @@ class ArrayRecordFileInstructionsTest(parameterized.TestCase):
       )
 
   @parameterized.named_parameters(
-      ("fewer_files_than_hosts", "a", 4, {"a": (grain_data_processing._FileInstruction("a0", 0, 3, 3),)}),
+      ("fewer_files_than_hosts", "a", 4, {"a": (arrayrecord_utils.FileInstruction("a0", 0, 3, 3),)}),
       ("empty_pattern", "", 2, None),
       ("none_pattern", None, 2, None),
   )
@@ -744,7 +758,7 @@ class ArrayRecordFileInstructionsTest(parameterized.TestCase):
 
     self.assertEqual(
         resolved,
-        {key: (grain_data_processing._FileInstruction(f"{key}0", 0, 3, 3),) for key in expected_keys},
+        {key: (arrayrecord_utils.FileInstruction(f"{key}0", 0, 3, 3),) for key in expected_keys},
     )
     find_files.assert_has_calls([mock.call(key, hf_access_token=hf_token) for key in expected_keys], any_order=True)
 
@@ -765,8 +779,8 @@ class ArrayRecordFileInstructionsTest(parameterized.TestCase):
       self.assertEqual(
           resolved,
           {
-              "c": (grain_data_processing._FileInstruction("c0", 0, 2, 2),),
-              "d": (grain_data_processing._FileInstruction("d0", 0, 2, 2),),
+              "c": (arrayrecord_utils.FileInstruction("c0", 0, 2, 2),),
+              "d": (arrayrecord_utils.FileInstruction("d0", 0, 2, 2),),
           },
       )
       with (
@@ -795,6 +809,115 @@ class ArrayRecordFileInstructionsTest(parameterized.TestCase):
           [mock.call(resolved["c"], reader_options=None), mock.call(resolved["d"], reader_options=None)],
           any_order=True,
       )
+
+  def test_manifest_and_slice_colocated_skip_io_and_match_direct_read(self):
+    pattern = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "assets/local_datasets/c4_en_dataset_minimal/c4/en/3.0.1/c4-train.array_record-0000[01]-of-00008",
+    )
+    shard_paths = sorted(grain_data_processing.find_data_files(pattern))
+    counts = {path: len(grain.ArrayRecordDataSource(path)) for path in shard_paths}
+    slice_pattern = f"{shard_paths[0]}[1:4]"
+
+    with tempfile.TemporaryDirectory() as td:
+      manifest_path = os.path.join(td, "manifest.json")
+      with open(manifest_path, "w", encoding="utf-8") as f:
+        json.dump(counts, f)
+      with (
+          mock.patch.object(grain_data_processing, "find_data_files", side_effect=AssertionError("Unexpected glob")),
+          mock.patch.object(
+              grain_data_processing.grain, "ArrayRecordDataSource", side_effect=AssertionError("Unexpected open")
+          ),
+      ):
+        colocated = self._resolve_on_hosts(pattern, shard_count=2, manifest_path=manifest_path)
+        slice_resolved = self._resolve_on_hosts(slice_pattern, shard_count=2)
+
+      expected = {
+          pattern: tuple(arrayrecord_utils.FileInstruction(p, 0, c, c) for p, c in counts.items()),
+      }
+      self.assertEqual(colocated, [expected, expected])
+      self.assertEqual(
+          slice_resolved,
+          [{slice_pattern: (arrayrecord_utils.FileInstruction(shard_paths[0], 1, 3, 4),)}] * 2,
+      )
+
+      ds_kwargs = {
+          "shuffle": False,
+          "shuffle_seed": 0,
+          "shuffle_buffer_size": 1,
+          "num_epoch": 1,
+          "dataloading_host_index": 0,
+          "dataloading_host_count": 1,
+          "grain_worker_count": 0,
+          "grain_num_threads": 1,
+          "grain_prefetch_buffer_size": 1,
+          "grain_data_source_max_workers": 1,
+          "elastic": True,
+      }
+      direct_ds = grain_data_processing.get_datasets(pattern, "arrayrecord", **ds_kwargs)
+      manifest_ds = grain_data_processing.get_datasets(
+          pattern, "arrayrecord", file_instructions=colocated[0], **ds_kwargs
+      )
+      slice_ds = grain_data_processing.get_datasets(
+          slice_pattern, "arrayrecord", file_instructions=slice_resolved[0], **ds_kwargs
+      )
+      direct_slice_ds = grain_data_processing.get_datasets(slice_pattern, "arrayrecord", **ds_kwargs)
+      self.assertEqual([manifest_ds[i] for i in range(len(direct_ds))], [direct_ds[i] for i in range(len(direct_ds))])
+      self.assertEqual([slice_ds[i] for i in range(3)], [direct_ds[i] for i in range(1, 4)])
+      self.assertEqual([direct_slice_ds[i] for i in range(3)], [direct_ds[i] for i in range(1, 4)])
+
+      bad_path = os.path.join(td, "bad.json")
+      with open(bad_path, "w", encoding="utf-8") as f:
+        json.dump({shard_paths[0]: -1}, f)
+      with self.assertRaisesRegex(ValueError, "must be a JSON object mapping shard paths to record counts"):
+        arrayrecord_utils.load_arrayrecord_manifest(bad_path)
+
+      with self.assertRaisesRegex(ValueError, "end < start"):
+        arrayrecord_utils.parse_arrayrecord_slice("shard[5:2]")
+
+      arrayrecord_utils.clear_arrayrecord_metadata_cache()
+      self.assertEqual(
+          [arrayrecord_utils.normalize_shard_path(p) for p in shard_paths],
+          [str(Path(p).expanduser().resolve()) for p in shard_paths],
+      )
+      self.assertEqual(arrayrecord_utils._resolve_dir.cache_info().misses, 1)  # pylint: disable=protected-access
+      self.assertEqual(
+          arrayrecord_utils._resolve_dir.cache_info().hits, len(shard_paths) - 1  # pylint: disable=protected-access
+      )
+
+      with mock.patch.object(arrayrecord_utils.epath.Path, "write_text", autospec=True) as write_text:
+        arrayrecord_utils.write_arrayrecord_manifest(
+            "gs://bucket/manifest.json", [shard_paths[0], slice_pattern], [10, 3]
+        )
+      write_text.assert_called_once()
+      self.assertEqual(write_text.call_args.args[0], arrayrecord_utils.epath.Path("gs://bucket/manifest.json"))
+      self.assertEqual(json.loads(write_text.call_args.args[1]), {shard_paths[0]: 10})
+
+      auto_path = os.path.join(td, "nested", "auto_manifest.json")
+      with self.assertRaises(FileNotFoundError):
+        self._resolve_on_hosts(pattern, shard_count=2, manifest_path=auto_path, write_manifest=False)
+      with mock.patch.object(
+          arrayrecord_utils,
+          "write_arrayrecord_manifest",
+          wraps=arrayrecord_utils.write_arrayrecord_manifest,
+      ) as write_spy:
+        written_resolved = self._resolve_on_hosts(
+            f"{pattern},0.5;{slice_pattern},0.5", shard_count=2, manifest_path=auto_path, write_manifest=True
+        )
+      write_spy.assert_called_once()
+      self.assertEqual(json.loads(arrayrecord_utils.epath.Path(auto_path).read_text(encoding="utf-8")), counts)
+      self.assertEqual(written_resolved[0][pattern], expected[pattern])
+      with (
+          mock.patch.object(grain_data_processing, "find_data_files", side_effect=AssertionError("unexpected list")),
+          mock.patch.object(
+              arrayrecord_utils.grain, "ArrayRecordDataSource", side_effect=AssertionError("unexpected open")
+          ),
+          mock.patch.object(
+              arrayrecord_utils, "write_arrayrecord_manifest", side_effect=AssertionError("unexpected rewrite")
+          ),
+      ):
+        reused = self._resolve_on_hosts(pattern, shard_count=2, manifest_path=auto_path, write_manifest=True)
+      self.assertEqual(reused, [expected, expected])
 
 
 class _SimulatedProcesses:
@@ -877,12 +1000,23 @@ class ShardedArrayRecordCountingTest(unittest.TestCase):
 
   def setUp(self):
     super().setUp()
-    grain_data_processing._clear_arrayrecord_metadata_cache()
-    self.addCleanup(grain_data_processing._clear_arrayrecord_metadata_cache)
+    arrayrecord_utils.clear_arrayrecord_metadata_cache()
+    self.addCleanup(arrayrecord_utils.clear_arrayrecord_metadata_cache)
     self.opened: list[tuple[int, str]] = []
     self.listed: list[tuple[int, str]] = []
 
-  def _run(self, num_processes, process_indices, *, listings, counts, pattern="data", mixture_config_path=None):
+  def _run(
+      self,
+      num_processes,
+      process_indices,
+      *,
+      listings,
+      counts,
+      pattern="data",
+      mixture_config_path=None,
+      manifest_path=None,
+      write_manifest=False,
+  ):
     """Runs the resolver on every simulated process; `listings[process][pattern]` is that process's glob result.
 
     `process_indices` is the loading processes, or a function from a process to the loading processes it sees.
@@ -904,20 +1038,25 @@ class ShardedArrayRecordCountingTest(unittest.TestCase):
       return _LargeSource(counts[filename])
 
     with (
-        mock.patch.object(grain_data_processing.jax, "process_index", side_effect=sim.process_index),
-        mock.patch.object(grain_data_processing.multihost_utils, "process_allgather", side_effect=sim.process_allgather),
+        mock.patch.object(arrayrecord_utils.jax, "process_index", side_effect=sim.process_index),
+        mock.patch.object(arrayrecord_utils.multihost_utils, "process_allgather", side_effect=sim.process_allgather),
         # Every simulated process has its own file listing, as separate processes would.
         mock.patch.object(
-            grain_data_processing,
+            arrayrecord_utils,
             "_find_arrayrecord_files",
             lambda p, hf_access_token=None: tuple(sorted(fake_find(p, hf_access_token))),
         ),
-        mock.patch.object(grain_data_processing.grain, "ArrayRecordDataSource", side_effect=fake_source),
-        mock.patch.object(grain_data_processing.futures, "ThreadPoolExecutor", _InlineExecutor),
+        mock.patch.object(arrayrecord_utils.grain, "ArrayRecordDataSource", side_effect=fake_source),
+        mock.patch.object(arrayrecord_utils.futures, "ThreadPoolExecutor", _InlineExecutor),
     ):
       return sim.run(
-          lambda process: grain_data_processing.resolve_arrayrecord_file_instructions(
-              pattern, indices_for(process), mixture_config_path=mixture_config_path, max_workers=2
+          lambda process: arrayrecord_utils.resolve_arrayrecord_file_instructions(
+              pattern,
+              indices_for(process),
+              mixture_config_path=mixture_config_path,
+              max_workers=2,
+              manifest_path=manifest_path,
+              write_manifest=write_manifest,
           )
       )
 
@@ -1005,10 +1144,10 @@ class ShardedArrayRecordCountingTest(unittest.TestCase):
     )
     sim = _SimulatedProcesses(2)
     with (
-        mock.patch.object(grain_data_processing.jax, "process_index", side_effect=sim.process_index),
-        mock.patch.object(grain_data_processing.multihost_utils, "process_allgather", side_effect=sim.process_allgather),
+        mock.patch.object(arrayrecord_utils.jax, "process_index", side_effect=sim.process_index),
+        mock.patch.object(arrayrecord_utils.multihost_utils, "process_allgather", side_effect=sim.process_allgather),
     ):
-      outcomes = sim.run(lambda _: grain_data_processing.resolve_arrayrecord_file_instructions(pattern, [0, 1]))
+      outcomes = sim.run(lambda _: arrayrecord_utils.resolve_arrayrecord_file_instructions(pattern, [0, 1]))
     self.assertEqual(outcomes[0], outcomes[1])
 
     ds_kwargs = {
@@ -1029,6 +1168,110 @@ class ShardedArrayRecordCountingTest(unittest.TestCase):
     self.assertGreater(len(direct_ds), 0)
     self.assertEqual([instructed_ds[i] for i in range(len(direct_ds))], [direct_ds[i] for i in range(len(direct_ds))])
 
+  def test_manifest_skips_listing_and_fails_fast_on_miss(self):
+    with tempfile.TemporaryDirectory() as td:
+      manifest_path = os.path.join(td, "manifest.json")
+      with open(manifest_path, "w", encoding="utf-8") as f:
+        json.dump({"gs://bucket/a-0": 10, "gs://bucket/a-1": 25}, f)
+
+      with self.subTest("full_manifest_hit"):
+        outcomes = self._run(4, [1, 3], listings={}, counts={}, pattern="gs://bucket/a-*", manifest_path=manifest_path)
+        self.assertEqual(self.listed, [])
+        self.assertEqual(self.opened, [])
+        self.assertIsNone(outcomes[0])
+        self.assertIsNone(outcomes[2])
+        self.assertEqual(outcomes[1], outcomes[3])
+        self.assertEqual(
+            [(i.filename, i.take) for i in outcomes[1]["gs://bucket/a-*"]],
+            [("gs://bucket/a-0", 10), ("gs://bucket/a-1", 25)],
+        )
+
+      for label, bad_pattern, expected_msg in (
+          ("manifest_miss_fails_fast", "gs://bucket/a-*,0.5;other,0.5", "No entries in ArrayRecord manifest"),
+          ("unsupported_glob_fails_fast", "gs://bucket/**/a-*", "does not support"),
+      ):
+        with self.subTest(label):
+          self.listed.clear()
+          self.opened.clear()
+          outcomes = self._run(
+              4,
+              [1, 3],
+              listings={},
+              counts={},
+              pattern=bad_pattern,
+              manifest_path=manifest_path,
+          )
+          self.assertEqual(self.listed, [])
+          self.assertEqual(self.opened, [])
+          for outcome in outcomes:
+            self.assertIsInstance(outcome, ValueError)
+          self.assertRegex(str(outcomes[1].__cause__), expected_msg)
+
+      with self.subTest("write_new_and_keep_existing_manifest"):
+        new_path = os.path.join(td, "written.json")
+        self.listed.clear()
+        self.opened.clear()
+        with mock.patch.object(
+            arrayrecord_utils,
+            "write_arrayrecord_manifest",
+            wraps=arrayrecord_utils.write_arrayrecord_manifest,
+        ) as write_spy:
+          outcomes = self._run(
+              4,
+              [1, 3],
+              listings={"default": {"gs://bucket/a-*": ["gs://bucket/a-0", "gs://bucket/a-1"]}},
+              counts={"gs://bucket/a-0": 10, "gs://bucket/a-1": 25},
+              pattern="gs://bucket/a-*",
+              manifest_path=new_path,
+              write_manifest=True,
+          )
+        write_spy.assert_called_once()
+        self.assertEqual(outcomes[1], outcomes[3])
+        self.assertEqual(
+            json.loads(arrayrecord_utils.epath.Path(new_path).read_text(encoding="utf-8")),
+            {"gs://bucket/a-0": 10, "gs://bucket/a-1": 25},
+        )
+        # Re-running with the same config (e.g., elastic restart) reuses the existing manifest with zero GCS I/O.
+        self.listed.clear()
+        self.opened.clear()
+        with mock.patch.object(
+            arrayrecord_utils, "write_arrayrecord_manifest", side_effect=AssertionError("unexpected overwrite")
+        ):
+          reused = self._run(
+              4,
+              [1, 3],
+              listings={},
+              counts={},
+              pattern="gs://bucket/a-*",
+              manifest_path=new_path,
+              write_manifest=True,
+          )
+        self.assertEqual(self.listed, [])
+        self.assertEqual(self.opened, [])
+        self.assertEqual(reused[1], outcomes[1])
+        self.assertEqual(reused[3], outcomes[3])
+        # Even with write_manifest=True, a mismatched pattern against an existing manifest fails fast without overwriting.
+        with mock.patch.object(
+            arrayrecord_utils, "write_arrayrecord_manifest", side_effect=AssertionError("unexpected overwrite")
+        ):
+          miss_outcomes = self._run(
+              4,
+              [1, 3],
+              listings={},
+              counts={},
+              pattern="gs://bucket/b-*",
+              manifest_path=new_path,
+              write_manifest=True,
+          )
+        for outcome in miss_outcomes:
+          self.assertIsInstance(outcome, ValueError)
+        self.assertEqual(self.listed, [])
+        self.assertEqual(self.opened, [])
+        self.assertEqual(
+            json.loads(arrayrecord_utils.epath.Path(new_path).read_text(encoding="utf-8")),
+            {"gs://bucket/a-0": 10, "gs://bucket/a-1": 25},
+        )
+
 
 class _StopAtGetDatasets(Exception):
   """Raised by the patched `get_datasets` to stop iterator construction once its arguments are known."""
@@ -1041,25 +1284,26 @@ class MakeGrainIteratorFileInstructionsTest(unittest.TestCase):
       os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
       "assets/local_datasets/c4_en_dataset_minimal/c4/en/3.0.1/c4-train.array_record-00000-of-00008",
   )
-  _INSTRUCTIONS = {_PATTERN: (grain_data_processing._FileInstruction(_PATTERN, 0, 5, 5),)}  # pylint: disable=protected-access
+  _INSTRUCTIONS = {_PATTERN: (arrayrecord_utils.FileInstruction(_PATTERN, 0, 5, 5),)}
 
   def _config(self, **overrides):
-    return pyconfig.initialize(
-        [sys.argv[0], get_test_config_path()],
-        per_device_batch_size=1,
-        run_name="test",
-        mesh_axes=["data"],
-        logical_axis_rules=[["batch", "data"]],
-        data_sharding=["data"],
-        base_output_directory=get_test_base_output_directory(),
-        dataset_type="grain",
-        grain_train_files=self._PATTERN,
-        grain_eval_files=self._PATTERN,
-        tokenizer_path=os.path.join(MAXTEXT_ASSETS_ROOT, "tokenizers", "tokenizer.default"),
-        enable_checkpointing=False,
-        max_target_length=_TEST_MAX_TARGET_LENGTH,
-        **overrides,
-    )
+    """Initializes a minimal Grain ArrayRecord config with optional overrides."""
+    kwargs = {
+        "per_device_batch_size": 1,
+        "run_name": "test",
+        "mesh_axes": ["data"],
+        "logical_axis_rules": [["batch", "data"]],
+        "data_sharding": ["data"],
+        "base_output_directory": get_test_base_output_directory(),
+        "dataset_type": "grain",
+        "grain_train_files": self._PATTERN,
+        "grain_eval_files": self._PATTERN,
+        "tokenizer_path": os.path.join(MAXTEXT_ASSETS_ROOT, "tokenizers", "tokenizer.default"),
+        "enable_checkpointing": False,
+        "max_target_length": _TEST_MAX_TARGET_LENGTH,
+    }
+    kwargs.update(overrides)
+    return pyconfig.initialize([sys.argv[0], get_test_config_path()], **kwargs)
 
   def _kwargs_passed_to_get_datasets(self, make_iterator, config):
     mesh = Mesh(mesh_utils.create_device_mesh((len(jax.devices()),)), config.mesh_axes)
@@ -1087,6 +1331,65 @@ class MakeGrainIteratorFileInstructionsTest(unittest.TestCase):
     ):
       with self.subTest(make_iterator=make_iterator.__name__), self.assertRaisesRegex(ValueError, "colocated"):
         make_iterator(config, mesh, [0], file_instructions=self._INSTRUCTIONS)
+
+  def test_single_host_train_and_eval_use_manifest(self):
+    arrayrecord_utils.clear_arrayrecord_metadata_cache()
+    self.addCleanup(arrayrecord_utils.clear_arrayrecord_metadata_cache)
+    with tempfile.TemporaryDirectory() as td:
+      manifest_path = os.path.join(td, "manifest.json")
+      s0 = os.path.join(td, "data-00000-of-00001")
+      with open(manifest_path, "w", encoding="utf-8") as f:
+        json.dump({s0: 12}, f)
+      pattern = os.path.join(td, "data-*")
+      cfg = self._config(
+          grain_train_files=pattern,
+          grain_eval_files=pattern,
+          grain_train_file_manifest_path=manifest_path,
+          grain_eval_file_manifest_path=manifest_path,
+          eval_interval=1,
+      )
+      mesh = Mesh(mesh_utils.create_device_mesh((len(jax.devices()),)), cfg.mesh_axes)
+      expected = {pattern: (arrayrecord_utils.FileInstruction(s0, 0, 12, 12),)}
+      for make_iterator in (
+          grain_data_processing.make_grain_train_iterator,
+          grain_data_processing.make_grain_eval_iterator,
+      ):
+        with (
+            self.subTest(make_iterator=make_iterator.__name__),
+            mock.patch.object(grain_data_processing, "find_data_files", side_effect=AssertionError("unexpected list")),
+            mock.patch.object(grain, "ArrayRecordDataSource", side_effect=AssertionError("unexpected open")),
+            mock.patch.object(grain_data_processing, "get_datasets", side_effect=_StopAtGetDatasets) as get_ds,
+        ):
+          with self.assertRaises(_StopAtGetDatasets):
+            make_iterator(cfg, mesh, [0])
+          self.assertEqual(get_ds.call_args.kwargs["file_instructions"], expected)
+
+      written_path = os.path.join(td, "single_host_written.json")
+      write_cfg = self._config(
+          grain_train_files=self._PATTERN,
+          grain_train_file_manifest_path=written_path,
+          grain_write_file_manifest=True,
+      )
+      with mock.patch.object(grain_data_processing, "get_datasets", side_effect=_StopAtGetDatasets):
+        with self.assertRaises(_StopAtGetDatasets):
+          grain_data_processing.make_grain_train_iterator(write_cfg, mesh, [0])
+      self.assertIn(
+          os.path.realpath(self._PATTERN),
+          json.loads(arrayrecord_utils.epath.Path(written_path).read_text(encoding="utf-8")),
+      )
+
+      with self.assertRaisesRegex(ValueError, "requires grain_train_file_manifest_path or grain_eval_file_manifest_path"):
+        self._config(grain_write_file_manifest=True)
+      with self.assertRaisesRegex(
+          ValueError, "distinct grain_train_file_manifest_path and grain_eval_file_manifest_path"
+      ):
+        self._config(
+            grain_train_file_manifest_path=written_path,
+            grain_eval_file_manifest_path=written_path,
+            grain_write_file_manifest=True,
+        )
+      with self.assertRaisesRegex(ValueError, "only support grain_file_type='arrayrecord'"):
+        self._config(grain_file_type="parquet", grain_train_file_manifest_path=manifest_path)
 
 
 class GrainArrayRecordProcessingTest(
@@ -1898,14 +2201,13 @@ class GrainMixtureReadOptionsBudgetTest(parameterized.TestCase):
   def test_rejects_non_positive_mixture_weights(self):
     for bad in ("a,0;b,1", "a,-0.1;b,1.1"):
       with self.assertRaisesRegex(ValueError, "must be > 0"):
-        grain_data_processing._parse_arrayrecord_patterns(bad)  # pylint: disable=protected-access
+        arrayrecord_utils.parse_arrayrecord_patterns(bad)
 
   def test_reads_gs_mixture_config_from_cloud_storage(self):
-    # pylint: disable=protected-access
     raw = json.dumps({"a": {"path": "gs://b/a*", "weight": 0.25}, "b": {"path": "gs://b/b*", "weight": 0.75}})
-    with mock.patch.object(grain_data_processing.epath.Path, "read_text", autospec=True, return_value=raw) as read_text:
-      parsed = grain_data_processing._parse_arrayrecord_patterns("", "gs://b/mix.json")
-      read_text.assert_called_once_with(grain_data_processing.epath.Path("gs://b/mix.json"), encoding="utf-8")
+    with mock.patch.object(arrayrecord_utils.epath.Path, "read_text", autospec=True, return_value=raw) as read_text:
+      parsed = arrayrecord_utils.parse_arrayrecord_patterns("", "gs://b/mix.json")
+      read_text.assert_called_once_with(arrayrecord_utils.epath.Path("gs://b/mix.json"), encoding="utf-8")
       self.assertEqual(parsed, (["a", "b"], ["gs://b/a*", "gs://b/b*"], [0.25, 0.75]))
 
 
@@ -2343,6 +2645,8 @@ class GrainElasticNumShardsAutoTest(parameterized.TestCase):
         grain_file_type="arrayrecord",
         grain_train_files="/unused/data.array_record",
         grain_train_mixture_config_path="",
+        grain_train_file_manifest_path="",
+        grain_write_file_manifest=False,
         hf_path="",
         dataset_path="",
         dataset_name="",
