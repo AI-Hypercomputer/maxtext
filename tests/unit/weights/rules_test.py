@@ -486,6 +486,35 @@ class SrcRuleTest(unittest.TestCase):
       rules.src_rule(fam_rules, no_leaves_src, expert_axis_grouped=False)
     self.assertEqual(ctx.exception.kind, "invalid_rule")
 
+  def test_src_rule_2d_expert_count_follows_src_rule_ops(self):
+    hf_key = "model.layers.0.mlp.experts.gate_proj.weight"
+    fam_rules = [rules.WeightRenaming("params-l0-experts-w", hf_key)]
+    # Canonical (E=3, 4) is stored transposed as (4, 3): the manifest must emit 3 experts, not 4.
+    stored = np.arange(12, dtype=np.float32).reshape(4, 3)
+    transposed = layout.Layout(
+        names=layout.Names.MAXTEXT,
+        leaves={"params-stored": layout.LeafSpec(stored.shape, stored.dtype)},
+        rules=(layout.LayoutRule(("params-l0-experts-w",), ("params-stored",), ({"transpose": {"axes": [1, 0]}},)),),
+        expert_axis_grouped=True,
+    )
+    hf_out = _run_manifest(rules.src_rule(fam_rules, transposed, expert_axis_grouped=False), {"params-stored": stored})
+    self.assertEqual(len(hf_out), 3)
+    for e_idx in range(3):
+      np.testing.assert_array_equal(hf_out[f"model.layers.0.mlp.experts.{e_idx}.gate_proj.weight"], stored[:, e_idx])
+
+    # A stored (5, 4) leaf split into (3, 4) + (2, 4) has no propagated expert dim, so compilation fails.
+    concat = ({"concat": {"axis": 0, "sizes": [3, 2]}},)
+    split_src = layout.Layout(
+        names=layout.Names.MAXTEXT,
+        leaves={"params-stored": layout.LeafSpec((5, 4), np.dtype(np.float32))},
+        rules=(layout.LayoutRule(("params-l0-experts-w", "params-l1-experts-w"), ("params-stored",), concat),),
+        expert_axis_grouped=True,
+    )
+    split_rules = [*fam_rules, rules.WeightRenaming("params-l1-experts-w", hf_key.replace("layers.0", "layers.1"))]
+    with self.assertRaises(errors.PlanError) as ctx:
+      rules.src_rule(split_rules, split_src, expert_axis_grouped=False)
+    self.assertEqual(ctx.exception.kind, "invalid_rule")
+
 
 if __name__ == "__main__":
   absltest.main()
