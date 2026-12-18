@@ -872,6 +872,80 @@ class PrepareWeightSyncTest(unittest.TestCase):
     self.assertEqual(reused_meta[0].d2h_s, 0.0)
     self.assertAlmostEqual(first_meta[0].d2h_s, 0.025, places=9)
 
+  def _use_vllm_torch_backend(self, decoder_block):
+    """Switches the engine to rollout_backend=vllm_torch, overriding the config's decoder_block."""
+
+    class _ConfigWithDecoderBlock:
+
+      def __init__(self, base):
+        self._base = base
+        self.decoder_block = types.SimpleNamespace(value=decoder_block)
+
+      def __getattr__(self, name):
+        return getattr(self._base, name)
+
+    self.engine._config = _ConfigWithDecoderBlock(self.engine._config)
+    self.engine._rollout_backend = "vllm_torch"
+    self.engine._use_weight_converter = False
+    self.engine._vllm_torch_layout = None
+    self.engine._vllm_torch_sampler_tp = 4
+    self.engine._mesh = mock.MagicMock()
+
+  def test_vllm_torch_backend_builds_layout_once_and_binds_its_output(self):
+    self._use_vllm_torch_backend("qwen3_5")
+    mock_sync = self._make_mock_sync()
+    converted = {"model": {"norm": {"weight": jnp.zeros((4,), jnp.bfloat16)}}}
+    with (
+        mock.patch("maxtext.integration.vllm.vllm_torch_layout.Qwen35VllmTorchLayout") as layout_cls,
+        _patch_raiden_synchronizer(side_effect=lambda **kwargs: mock_sync),
+    ):
+      layout_cls.return_value.convert.return_value = converted
+      self.engine.prepare_weight_sync()
+      self.engine._train_step = 1
+      self.engine.prepare_weight_sync()
+
+    layout_cls.assert_called_once_with(self.engine._config, self.engine._mesh, 4)
+    self.assertEqual(layout_cls.return_value.convert.call_count, 2)
+    mock_sync.bind.assert_called_with(converted)
+    self.engine._weight_converter.convert.assert_not_called()
+
+  def test_vllm_torch_backend_rejects_non_qwen3_5(self):
+    self._use_vllm_torch_backend("llama2")
+    with (
+        mock.patch("maxtext.integration.vllm.vllm_torch_layout.Qwen35VllmTorchLayout") as layout_cls,
+        _patch_raiden_synchronizer(side_effect=lambda **kwargs: self._make_mock_sync()),
+        self.assertRaisesRegex(NotImplementedError, "only implemented for decoder_block=qwen3_5"),
+    ):
+      self.engine.prepare_weight_sync()
+    layout_cls.assert_not_called()
+
+  def test_vllm_torch_backend_init_skips_weight_converter(self):
+    cfg = pyconfig.initialize(
+        [None, get_test_config_path()],
+        run_name="test_vllm_torch_init",
+        scan_layers=True,
+        num_decoder_layers=2,
+        param_scan_axis=1,
+        inhomogeneous_layer_cycle_interval=1,
+        rollout_backend="vllm_torch",
+        enable_checkpointing=False,
+    )
+    with (
+        mock.patch.object(MaxTextTrainingEngine, "_build_model", return_value=mock.MagicMock()),
+        mock.patch.object(MaxTextTrainingEngine, "_build_optimizer", return_value=mock.MagicMock()),
+        mock.patch.object(
+            maxtext_engine.train_utils,
+            "create_training_optimizer",
+            return_value=(mock.MagicMock(), mock.MagicMock()),
+        ),
+        mock.patch.object(maxtext_engine.checkpointing, "CheckpointManager"),
+        mock.patch.object(maxtext_engine.metrics_module, "MetricsLogger"),
+    ):
+      engine = MaxTextTrainingEngine(training_config=cfg, mesh=mock.MagicMock(), wrap_with_tunix_adapter=False)
+    self.assertFalse(engine._use_weight_converter)
+    self.assertIsNone(engine._vllm_torch_layout)
+    self.assertGreaterEqual(engine._vllm_torch_sampler_tp, 1)
+
 
 if __name__ == "__main__":
   absltest.main()

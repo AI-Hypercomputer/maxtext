@@ -2082,7 +2082,7 @@ use_weight_planner: false
 weight_sync_manifest_check: false
 # Tensor parallelism per replica for rollout (-1 for auto-determined)
 rollout_tensor_parallelism: -1
-# Rollout backend for trainer-side weight converter ('maxtext' or 'vllm_torchax')
+# Rollout backend for trainer-side weight converter ('maxtext', 'vllm_torchax' or 'vllm_torch' (temporary, qwen3_5 only))
 rollout_backend: "maxtext"
 # Rollout weight dtype for trainer->rollout weight conversion (empty string inherits weight_dtype)
 rollout_weight_dtype: ""
@@ -2096,8 +2096,11 @@ weight_sync_debug: false
 use_raiden_ffi: null
 # Weight load format for vLLM in converter validation
 vllm_load_format: "dummy"
-# Dtype the rollout's routed-MoE expert weights are quantized to during weight sync ("bf16" = off, "fp8", "fp4")
+# Dtype the rollout's routed-MoE expert weights are quantized to during weight sync ("bf16" = off, "fp8", "fp4").
+# rollout_backend=vllm_torch: moe_weight_block_size must equal the sampler's MOE_REQUANTIZE_BLOCK_SIZE.
 rollout_moe_dtype: "bf16"
+# rollout_backend=vllm_torch: prefix for published vLLM parameter names (e.g. "language_model.")
+vllm_torch_param_prefix: ""
 # Legacy alias of rollout_moe_dtype: "fp8"
 rollout_fp8_moe: false
 
