@@ -2980,6 +2980,22 @@ class Qwen3_8MoETest(_SingleDeviceMeshTestCase):
     expected_skewed = experts.reference_forward(x, skewed_idx, top_k_w)
     np.testing.assert_allclose(actual_skewed, expected_skewed, rtol=1e-5, atol=1e-5)
 
+  def test_reference_forward_ignores_out_of_bounds_sentinel_indices(self):
+    """Verifies reference_forward masks out-of-bounds sentinel indices (-1, num_experts) matching live executors."""
+    n, d, m, e, k = 4, 16, 8, 6, 2
+    experts = modeling_qwen3_8_flash_next.Qwen3_8Experts(
+        num_experts=e, emb_dim=d, moe_mlp_dim=m, dtype=jnp.float32, weight_dtype=jnp.float32, rngs=nnx.Rngs(0)
+    )
+    x = jax.random.normal(jax.random.key(11), (n, d), dtype=jnp.float32)
+    top_k_w = jnp.full((n, k), 0.5, dtype=jnp.float32)
+    # Token 0: all -1 sentinels; Token 1: all E sentinels; Token 2: one valid + one -1; Token 3: valid.
+    sentinel_idx = jnp.array([[-1, -1], [e, e], [2, -1], [0, 3]], dtype=jnp.int32)
+
+    ref_out = experts.reference_forward(x, sentinel_idx, top_k_w)
+    exec_out = experts(x, sentinel_idx, top_k_w)
+    np.testing.assert_array_equal(np.asarray(ref_out[:2]), 0.0)
+    np.testing.assert_allclose(np.asarray(ref_out), np.asarray(exec_out), rtol=1e-5, atol=1e-5)
+
   def test_direct_in_mesh_init_uses_sharded_gmm_executor(self):
     if len(jax.devices()) < 4:
       self.skipTest("Needs 4 devices (e.g. XLA_FLAGS=--xla_force_host_platform_device_count=4).")
