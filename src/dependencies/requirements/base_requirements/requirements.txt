@@ -25,7 +25,7 @@ math-verify
 ml-collections
 # JAX nightly requires ml-dtypes>=0.7.0, which exceeds the current JAX seed
 # locks (0.6.0 / 0.5.4); the >=0.7.0 floor is enforced in extra_deps/*_overrides.txt.
-ml-goodput-measurement
+ml-goodput-measurement>=0.3.0
 numpy
 omegaconf
 optax
