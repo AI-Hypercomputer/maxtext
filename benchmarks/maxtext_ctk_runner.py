@@ -828,7 +828,7 @@ def generate_workload_cmd(
 
   upload_metrics_to_bq_cmd = ""
   if wl_config.generate_metrics_and_upload_to_big_query and not is_pathways_headless_enabled:
-    # TODO (optionally) make it so that this upload step is done on local device instead of within the workload.
+    # TODO: Optionally make it so that this upload step is done on local device instead of within the workload.
     args = _build_args_from_config(wl_config, tuning_params)
     args_str = ""
     for k, v in args.items():

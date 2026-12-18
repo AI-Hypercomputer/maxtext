@@ -71,6 +71,36 @@ SELF_EXEMPT_FILES = frozenset(
 
 SKIP_DIR_NAMES = frozenset({".git", ".venv", "venv", "__pycache__", ".pytest_cache"})
 
+_TODO_OWNER_PATTERN = r"@?[a-zA-Z][a-zA-Z0-9_.-]*(?:@[a-zA-Z0-9.-]*)?"
+_TODO_USERNAME_TOKEN_PATTERN = rf"{_TODO_OWNER_PATTERN}(?:/{_TODO_OWNER_PATTERN})*"
+_TODO_ALLOWED_ITEM_PATTERN = r"(?:" r"b/\d+" r"|https?://[^\s,]+" r"|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+" r"|#\d+" r")"
+_TODO_BARE_ITEM_PATTERN = rf"(?:(?i:{_TODO_ALLOWED_ITEM_PATTERN})|{_TODO_USERNAME_TOKEN_PATTERN})"
+_TODO_PAREN_RE = re.compile(r"\bTODO\s*\(([^)]+)\)")
+_TODO_BARE_OWNER_RE = re.compile(
+    rf"\bTODO\s+({_TODO_BARE_ITEM_PATTERN}" rf"(?:\s*,\s*{_TODO_BARE_ITEM_PATTERN})*)\s*:(?!//)"
+)
+_ALLOWED_TODO_TAGS = frozenset({"m3"})
+_ALLOWED_TODO_ITEM_RE = re.compile(
+    rf"^{_TODO_ALLOWED_ITEM_PATTERN}$",
+    re.IGNORECASE,
+)
+_TODO_USERNAME_TOKEN_RE = re.compile(rf"^{_TODO_USERNAME_TOKEN_PATTERN}$")
+
+
+def _is_disallowed_todo_item(item: str) -> bool:
+  if not item or item.lower() in _ALLOWED_TODO_TAGS or _ALLOWED_TODO_ITEM_RE.fullmatch(item):
+    return False
+  return bool(_TODO_USERNAME_TOKEN_RE.fullmatch(item))
+
+
+def _has_todo_username(line: str) -> bool:
+  for pattern in (_TODO_PAREN_RE, _TODO_BARE_OWNER_RE):
+    for match in pattern.finditer(line):
+      for raw_item in match.group(1).split(","):
+        if _is_disallowed_todo_item(raw_item.strip()):
+          return True
+  return False
+
 
 def scan_text(rel_path: str, text: str) -> list[str]:
   """Scans text content and returns rule-only violation messages without matched values."""
@@ -81,6 +111,8 @@ def scan_text(rel_path: str, text: str) -> list[str]:
     for rule_name, pattern in RULES:
       if pattern.search(line):
         violations.append(f"{rel_path}:{line_no}: matched rule '{rule_name}'")
+    if _has_todo_username(line):
+      violations.append(f"{rel_path}:{line_no}: matched rule 'todo_personal_username'")
   return violations
 
 

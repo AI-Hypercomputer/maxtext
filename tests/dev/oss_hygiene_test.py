@@ -73,6 +73,31 @@ class OssHygieneCheckTest(unittest.TestCase):
             "developer_home_path",
             "`/usr/local/google/home/sentineluser/work/`",
         ),
+        ("todo_personal_username", "TODO(sentineluser): clean up"),
+        ("todo_personal_username", "TODO(sentinel_a, sentinel_b): clean up"),
+        ("todo_personal_username", "TODO(b/123456, sentineluser): clean up"),
+        ("todo_personal_username", "TODO(@sentineluser): clean up"),
+        ("todo_personal_username", "TODO(sentineluser@): clean up"),
+        ("todo_personal_username", "TODO(sentineluser@example.com): clean up"),
+        ("todo_personal_username", "TODO(sentinel_a/sentinel_b): clean up"),
+        (
+            "todo_personal_username",
+            "TODO(sentinel_a/sentinel_b@example.com): clean up",
+        ),
+        ("todo_personal_username", "TODO (sentineluser) clean up"),
+        ("todo_personal_username", "TODO sentineluser: clean up"),
+        ("todo_personal_username", "TODO @sentineluser: clean up"),
+        ("todo_personal_username", "TODO sentineluser@: clean up"),
+        ("todo_personal_username", "TODO sentineluser@example.com: clean up"),
+        ("todo_personal_username", "TODO sentinel_a/sentinel_b: clean up"),
+        (
+            "todo_personal_username",
+            "TODO sentinel_a/sentinel_b@example.com: clean up",
+        ),
+        ("todo_personal_username", "TODO a: clean up"),
+        ("todo_personal_username", "TODO sentinel_a, sentinel_b: clean up"),
+        ("todo_personal_username", "TODO b/123456, sentineluser: clean up"),
+        ("todo_personal_username", "TODO #1234, sentineluser: clean up"),
     ]
     with tempfile.TemporaryDirectory() as tmp_dir:
       root = pathlib.Path(tmp_dir)
@@ -121,6 +146,10 @@ class OssHygieneCheckTest(unittest.TestCase):
               "PR_TITLE": "Replace chmod 777 with 0644",
               "PR_BODY": ("Avoids chmod 777; checks short" + "n/ and experimental/" + "users/ prefixes."),
           },
+          {
+              "PR_TITLE": "Disallow TODO(alice) tags",
+              "PR_BODY": "Prevents TODO(alice) regressions.",
+          },
       ):
         cleaned = {k: v for k, v in os.environ.items() if k not in ("PR_TITLE", "PR_BODY")}
         cleaned.update(env)
@@ -149,6 +178,17 @@ class OssHygieneCheckTest(unittest.TestCase):
         "# FIXES: b/123456",
         "# Narrow chmod 0644 instead of 777",
         "# Block short" + "n/ and experimental/" + "users/ prefixes",
+        "# TODO(b/123456789, b/987654321): track follow-up",
+        "# TODO(#1234): track GitHub issue",
+        "# TODO(AI-Hypercomputer/maxtext#1234): track cross-repo issue",
+        "# TODO(https://github.com/PyCQA/pylint/issues/3352): link",
+        "# TODO(m3): move to TrainingConfig",
+        "# TODO(set this to 16 when unfused RHT is supported)",
+        "# TODO: fix later",
+        "# TODO https://github.com/PyCQA/pylint/issues/3352 clean up",
+        "# TODO gs://bucket/path clean up",
+        "# TODO b/123456789, b/987654321: track follow-up",
+        "def todo(user): return user",
     ]
     with tempfile.TemporaryDirectory() as tmp_dir:
       root = pathlib.Path(tmp_dir)

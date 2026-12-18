@@ -575,7 +575,7 @@ class MlpBlockTest(unittest.TestCase):
 
   @pytest.mark.external_serving
   def test_init(self):
-    x = jnp.array([1.0, 2.0]).reshape((1, 1, 2))  # TODO(bug): need reshape due to error
+    x = jnp.array([1.0, 2.0]).reshape((1, 1, 2))  # TODO: need reshape due to error
     self.model.init({"params": self.rng, "dropout": self.rng}, x)
 
 
