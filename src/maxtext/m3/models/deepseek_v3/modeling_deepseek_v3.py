@@ -449,8 +449,8 @@ class DeepSeekV3RoutedExperts(nnx.Module):
 
     Experts are *selected* on the biased scores and *weighted* by the unbiased
     ones, so the bias moves load without changing what a chosen expert
-    contributes. Sigmoid weights are normalized to sum to one before the
-    `routed_scaling_factor`.
+    contributes. When `norm_topk_prob` is True, sigmoid weights are normalized
+    to sum to one before the `routed_scaling_factor`.
     """
     cfg = self.config
     selection, unbiased = self.gate(x)
@@ -461,7 +461,7 @@ class DeepSeekV3RoutedExperts(nnx.Module):
       selection = jnp.where(mask > 0, selection, -jnp.inf)
     _, indices = jax.lax.top_k(selection, k=cfg.num_experts_per_tok)
     weights = jnp.take_along_axis(unbiased, indices, axis=-1)
-    if cfg.routed_score_func == "sigmoid":
+    if cfg.routed_score_func == "sigmoid" and cfg.norm_topk_prob:
       weights = weights / (jnp.sum(weights, axis=-1, keepdims=True) + 1e-20)
     weights = weights * cfg.routed_scaling_factor
     return weights.astype(cfg.dtype), indices

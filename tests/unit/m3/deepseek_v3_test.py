@@ -264,6 +264,32 @@ class DeepSeekV3Test(parameterized.TestCase):
       self.assertEqual(logits.shape, (2, 8, cfg.vocab_size))
       self.assertTrue(bool(jnp.all(jnp.isfinite(logits))))
 
+  def test_norm_topk_prob_controls_sigmoid_renormalization(self):
+    """Verifies DeepSeekV3RoutedExperts.route honors cfg.norm_topk_prob matching HF DeepSeek-V3."""
+    mesh = create_mesh(devices=jax.devices()[:1])
+    with jax.set_mesh(mesh):
+      cfg_norm = m3_test_utils.tiny_config(
+          _MODEL, dtype="float32", weight_dtype="float32", norm_topk_prob=True, routed_scaling_factor=2.5
+      )
+      cfg_unnorm = m3_test_utils.tiny_config(
+          _MODEL, dtype="float32", weight_dtype="float32", norm_topk_prob=False, routed_scaling_factor=2.5
+      )
+      m_norm = m3_models.create_model(cfg_norm, mesh, rngs=nnx.Rngs(0))
+      m_unnorm = m3_models.create_model(cfg_unnorm, mesh, rngs=nnx.Rngs(0))
+      moe_norm = next(l for l in m_norm.decoder.layers.layers if isinstance(l, DeepSeekV3MoeLayer))
+      moe_unnorm = next(l for l in m_unnorm.decoder.layers.layers if isinstance(l, DeepSeekV3MoeLayer))
+      x = jax.random.normal(jax.random.key(7), (1, 4, cfg_norm.emb_dim), dtype=jnp.float32)
+
+      w_norm, idx_norm = moe_norm.moe_block.routed_experts.route(x)
+      w_unnorm, idx_unnorm = moe_unnorm.moe_block.routed_experts.route(x)
+      _, unbiased = moe_unnorm.moe_block.routed_experts.gate(x)
+      expected_unnorm = jnp.take_along_axis(unbiased, idx_unnorm, axis=-1) * cfg_unnorm.routed_scaling_factor
+
+      np.testing.assert_array_equal(np.asarray(idx_unnorm), np.asarray(idx_norm))
+      np.testing.assert_allclose(np.asarray(jnp.sum(w_norm, axis=-1)), 2.5, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(np.asarray(w_unnorm), np.asarray(expected_unnorm), rtol=1e-5, atol=1e-5)
+      self.assertGreater(float(jnp.max(jnp.abs(jnp.sum(w_unnorm, axis=-1) - 2.5))), 1.0)
+
   def test_router_quantization_plan(self):
     mesh = create_mesh(devices=jax.devices()[:1])
     with jax.set_mesh(mesh):

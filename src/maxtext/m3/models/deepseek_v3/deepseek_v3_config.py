@@ -64,8 +64,8 @@ class DeepseekV3Config(ModelConfig):
   # The model YAMLs leave group-limited routing off; DeepSeek's reference setting is `n_group=8`, `topk_group=4`.
   n_group: int | None = Field(None, ge=1, description="Number of expert groups for group-limited routing (None: off).")
   topk_group: int | None = Field(None, ge=1, description="Expert groups each token may route to (None: off).")
-  # The model YAMLs keep the `base.yml` default (False).
-  norm_topk_prob: bool = Field(False, description="Whether to renormalize the top-k routing weights.")
+  # Match HuggingFace DeepseekV3Config (`norm_topk_prob=True`) and `deepseek3-*.yml`.
+  norm_topk_prob: bool = Field(True, description="Whether to renormalize the top-k routing weights.")
   router_aux_loss_coef: float = Field(0.0, ge=0.0, description="Load-balancing auxiliary loss weight.")
   # Runtime numerics selection (no effect on parameters or checkpoints), not architecture.
   # TODO(m3): move to a TrainingConfig kernel/numerics section once one exists.
