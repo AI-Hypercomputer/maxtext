@@ -2185,8 +2185,7 @@ ${['tpu','gpu','cpu','build','infra'].map(cat=>`<optgroup label="${catLabel[cat]
   const ns='http://www.w3.org/2000/svg';
   const LP=46,RP=12,TP=26,gap=14;
   const tEl=$('#tip');
-  const place=e=>{const ow=tEl.offsetWidth||300;let lx=e.clientX+14;if(lx+ow+8>window.innerWidth)lx=e.clientX-ow-14;
-    tEl.style.left=lx+'px';tEl.style.top=Math.max(8,e.clientY-14)+'px'};
+  const place=e=>placeTipNearPointer(tEl,e,300);
   const phaseRows=p=>WK_PHASE==='all'
     ?[{label:'Runner wait',v:p.q},{label:'Setup (image + env)',v:p.s},{label:'Tests',v:p.r}]
     :[{label:'Tests',v:p.r}];
@@ -2421,10 +2420,18 @@ function flakyCellTip(evt,id,idx){
   tEl.innerHTML=head+body;
   tEl.style.maxWidth='430px';
   tEl.style.display='block';
-  const ow=tEl.offsetWidth||280;let lx=evt.clientX+14;if(lx+ow+8>window.innerWidth)lx=evt.clientX-ow-14;
-  tEl.style.left=lx+'px';tEl.style.top=Math.max(8,evt.clientY-14)+'px';
+  placeTipNearPointer(tEl,evt,280);
 }
 function flakyTipHide(){const tEl=$('#tip');tEl.style.display='none';tEl.style.maxWidth=''}
+// Puts a tooltip by the pointer and inside the window: left of the pointer when it would run off the right edge,
+// above it when it would run off the bottom (the strips near the foot of the page), and never off the top.
+function placeTipNearPointer(tEl,evt,fallbackWidth){
+  const ow=tEl.offsetWidth||fallbackWidth,oh=tEl.offsetHeight||0;
+  let lx=evt.clientX+14;if(lx+ow+8>window.innerWidth)lx=evt.clientX-ow-14;
+  let ty=evt.clientY-14;if(ty+oh+8>window.innerHeight)ty=evt.clientY-oh-14;
+  ty=Math.min(ty,window.innerHeight-oh-8);
+  tEl.style.left=Math.max(8,lx)+'px';tEl.style.top=Math.max(8,ty)+'px';
+}
 function thDateOf(s){const p=String(s||'').trim().split(/\s+/);const mm=MONTH_IDX[p[0]];return mm===undefined?new Date(NaN):new Date(Date.UTC(2026,mm,parseInt(p[1],10)))}
 // Window for the re-run card, driven by the header date selector (UTC; mock "today" = Aug 20 UTC).
 function flakyCalc(){
@@ -2952,8 +2959,7 @@ function dockerCellTip(evt,name,day){
     +`<div style="font-size:12px;color:var(--muted);margin-top:6px">Click to open ${dockerDayRunIds(name,day).length===1?'the run':'this day&rsquo;s runs'} on GitHub.</div>`;
   tEl.style.maxWidth='430px';
   tEl.style.display='block';
-  const ow=tEl.offsetWidth||280;let lx=evt.clientX+14;if(lx+ow+8>window.innerWidth)lx=evt.clientX-ow-14;
-  tEl.style.left=lx+'px';tEl.style.top=Math.max(8,evt.clientY-14)+'px';
+  placeTipNearPointer(tEl,evt,280);
 }
 function openDockerDay(name,day){
   const w=DOCKER_WORKFLOWS.find(x=>x.workflow_name===name&&x.day===day);
