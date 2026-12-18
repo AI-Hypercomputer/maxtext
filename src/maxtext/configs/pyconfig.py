@@ -286,6 +286,25 @@ def _check_for_invalid_keys(key: str, valid_fields: set[str]) -> bool:
   return False
 
 
+def _with_field_defaults(pydantic_kwargs: dict[str, Any], config_class: type[Any]) -> dict[str, Any]:
+  """Returns a copy of `pydantic_kwargs` with every absent field filled from the config class default.
+
+  `pydantic_kwargs` only holds the keys spelled out in the YAML files and on the command line, so code
+  that must run before validation (such as `max_utils.maybe_initialize_jax_distributed_system`) cannot
+  index it by every field name. `base.yml` lists every `MaxTextConfig` field, but `post_train/rl.yml`
+  does not list every `RLConfig` field, so without the defaults the RL path raises `KeyError` on
+  `enable_single_controller` as soon as `skip_jax_distributed_system=False`.
+  """
+  filled = {}
+  for name, field in config_class.model_fields.items():
+    if field.default_factory is not None:
+      filled[name] = field.default_factory()
+    elif not field.is_required():
+      filled[name] = field.default
+  filled.update(pydantic_kwargs)
+  return filled
+
+
 def _prepare_for_pydantic(raw_keys: dict[str, Any], config_class: type[Any] = types.MaxTextConfig) -> dict[str, Any]:
   """Prepares the raw dictionary for Pydantic model instantiation."""
   pydantic_kwargs = {}
@@ -776,18 +795,20 @@ def _initialize_pydantic(argv: list[str] | None = None, config_class: type[Any] 
   if pydantic_kwargs.get("use_tokamax_splash") and pydantic_kwargs.get("use_jax_splash"):
     raise ValueError("At most one of `use_tokamax_splash` and `use_jax_splash` can be set to True.")
 
+  # Pre-validation reads see every field: a config such as post_train/rl.yml spells out only some of them.
+  filled_kwargs = _with_field_defaults(pydantic_kwargs, config_class)
   # Initialize JAX distributed system before device backend is initialized.
-  if pydantic_kwargs.get("jax_debug_log_modules"):
-    jax.config.update("jax_debug_log_modules", pydantic_kwargs["jax_debug_log_modules"])
+  if filled_kwargs.get("jax_debug_log_modules"):
+    jax.config.update("jax_debug_log_modules", filled_kwargs["jax_debug_log_modules"])
   # Do not initialize jax distributed system during pytest runs.
   if "pytest" not in sys.modules:
-    max_utils.maybe_initialize_jax_distributed_system(pydantic_kwargs)
-  if pydantic_kwargs.get("jax_cache_dir"):
-    if pydantic_kwargs.get("dump_hlo"):
+    max_utils.maybe_initialize_jax_distributed_system(filled_kwargs)
+  if filled_kwargs.get("jax_cache_dir"):
+    if filled_kwargs.get("dump_hlo"):
       max_logging.warning(
           "JAX compilation cache is disabled because dump_hlo is True. HLO dumping requires recompilation."
       )
-    elif should_skip_default_jax_cache(pydantic_kwargs, config_class):
+    elif should_skip_default_jax_cache(filled_kwargs, config_class):
       max_logging.warning(
           "JAX compilation cache is off: this is a multi-process GPU run and jax_cache_dir is the default, which is"
           " local to each host. JAX writes the cache only from process 0, so the other processes would compile alone"
@@ -797,7 +818,7 @@ def _initialize_pydantic(argv: list[str] | None = None, config_class: type[Any] 
     else:
       from jax.experimental.compilation_cache import compilation_cache  # pylint: disable=import-outside-toplevel
 
-      compilation_cache.set_cache_dir(os.path.expanduser(pydantic_kwargs["jax_cache_dir"]))
+      compilation_cache.set_cache_dir(os.path.expanduser(filled_kwargs["jax_cache_dir"]))
 
   pydantic_config = config_class(**pydantic_kwargs)
   explicit_keys = set((cli_keys | kwargs_keys | env_keys) & frozenset(config_class.model_fields.keys()))
