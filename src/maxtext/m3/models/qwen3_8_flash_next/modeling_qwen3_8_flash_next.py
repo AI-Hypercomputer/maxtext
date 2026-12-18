@@ -2953,6 +2953,7 @@ class Qwen3_8Decoder(nnx.Module):
     self.remat_policy: Callable[..., Any] | None = None
     self.remat = False
     self.dtype, self.weight_dtype = dt, wdt
+    self.gather_embed_table = bool(getattr(c, "qwen38_gather_embed_table", False))
     self.sharding = sharding or sharding_from_config(config)
     table_shape = (self.vocab_size, self.emb_dim)
     self.token_embedder = nnx.Embed(
@@ -2989,6 +2990,18 @@ class Qwen3_8Decoder(nnx.Module):
         rngs=rngs,
     )
 
+  def _embed_tokens(self, tok: jax.Array) -> jax.Array:
+    """Looks up token embeddings, optionally gathering the table in compute dtype first."""
+    if not self.gather_embed_table:
+      return shard_batch(self.token_embedder(tok), self.sharding, "token_embeds")
+    amb_mesh = jax.sharding.get_abstract_mesh()
+    w_emb = self.token_embedder.embedding[...].astype(self.dtype)
+    if not amb_mesh.empty and amb_mesh.size > 1:
+      w_emb = jax.lax.with_sharding_constraint(
+          w_emb, jax.sharding.NamedSharding(amb_mesh, jax.sharding.PartitionSpec(None, None))
+      )
+    return shard_batch(jnp.take(w_emb, tok, axis=0), self.sharding, "token_embeds")
+
   def __call__(
       self,
       decoder_input_tokens: jax.Array,
@@ -3005,7 +3018,7 @@ class Qwen3_8Decoder(nnx.Module):
     tok = decoder_input_tokens
     pos, cmask = _positions_and_conv_mask(tok, decoder_positions, decoder_segment_ids)
     pids = tok if cmask is None else jnp.where(cmask.astype(jnp.bool_), tok, self.eos_token_id)
-    tok_emb = shard_batch(self.token_embedder(tok), self.sharding, "token_embeds")
+    tok_emb = self._embed_tokens(tok)
     h, aux_list = (
         init_hyper_connection_streams(tok_emb, hc_count=self.hc_count, sharding=self.sharding),
         [],
