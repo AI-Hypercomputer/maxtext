@@ -438,6 +438,33 @@ class ProcessTestResultsTest(unittest.TestCase):
       self.assertFalse(os.path.exists(benchmark_path))
       self.assertTrue(os.path.exists(save_baseline_path))
 
+  def test_main_adds_step_times_of_passed_tests_to_the_benchmark(self):
+    """A passed test's step time goes to the dashboard; a failed test's and a CPU flavor's do not."""
+    step_time = '<properties><property name="step_time_seconds" value="{}"/></properties>'
+    classname = "tests.integration.train_full_size_model_test.TrainFullSizeModelTest"
+    with tempfile.TemporaryDirectory() as tmpdir:
+      pathlib.Path(tmpdir, "test-results-tpu-integration-1of1.xml").write_text(
+          "<testsuite>"
+          f'<testcase name="test_trains" classname="{classname}" time="60.0">{step_time.format(1.25)}</testcase>'
+          f'<testcase name="test_fails" classname="{classname}" time="60.0">{step_time.format(2.5)}'
+          '<failure message="boom"/></testcase>'
+          "</testsuite>",
+          encoding="utf-8",
+      )
+      pathlib.Path(tmpdir, "test-results-cpu-integration-1of1.xml").write_text(
+          f'<testsuite><testcase name="test_trains" classname="{classname}" time="9.0">{step_time.format(9.0)}'
+          "</testcase></testsuite>",
+          encoding="utf-8",
+      )
+      benchmark_path = os.path.join(tmpdir, "benchmark.json")
+
+      code = self._run_main([tmpdir, "--output-benchmark", benchmark_path])
+
+      self.assertEqual(code, 0)
+      with open(benchmark_path, "r", encoding="utf-8") as f:
+        step_times = {b["name"]: (b["value"], b["unit"]) for b in json.load(f) if b["name"].endswith("Step Time")}
+      self.assertEqual(step_times, {"TPU-INTEGRATION TrainFullSizeModelTest.test_trains Step Time": (1.25, "sec")})
+
   def test_cpu_excluded_from_macro_benchmarks(self):
     """Verifies that CPU suites are skipped when building macro-level benchmark entries."""
     total_times_by_job = {

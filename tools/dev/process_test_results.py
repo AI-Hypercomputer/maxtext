@@ -111,6 +111,10 @@ REPORT_SCHEDULED_ONLY_TAG = " *(scheduled_only)*"
 REPORT_MAX_ROWS = 25
 REPORT_MARKER = "<!-- maxtext-slow-test-report -->"
 
+# The JUnit property in which a training test records its step time in seconds (see train_full_size_model_test.py).
+# main() adds the value of each passed test to the dashboard data, where github-action-benchmark alerts on regressions.
+STEP_TIME_PROPERTY = "step_time_seconds"
+
 
 def extract_job_name(xml_file):
   """Extracts job/flavor name from XML filename."""
@@ -197,6 +201,18 @@ def testcase_markers(testcase):
       if prop.get("name") == "marker":
         markers.add(prop.get("value"))
   return markers
+
+
+def testcase_step_time(testcase):
+  """Returns the STEP_TIME_PROPERTY of a passed JUnit testcase, or None."""
+  if any(testcase.find(tag) is not None for tag in ("skipped", "failure", "error")):
+    return None
+  properties_elem = testcase.find("properties")
+  if properties_elem is not None:
+    for prop in properties_elem.findall("property"):
+      if prop.get("name") == STEP_TIME_PROPERTY:
+        return float(prop.get("value"))
+  return None
 
 
 def _in_modules(classname, modules):
@@ -583,6 +599,7 @@ def main():
   active_keys_by_job = {}
   corrupt_jobs = set()
   suite_stats = {}
+  step_times_by_job = {}
 
   # A shard that was cancelled or timed out leaves no result file. Its tests keep their previous baseline
   # entries and the tests that ran are recorded as usual, but the flavor's totals would be short, so they
@@ -614,6 +631,9 @@ def main():
           name = strip_xdist_group_suffix(testcase.get("name", "unknown"))
           classname = testcase.get("classname", "unknown")
           active_keys_by_job.setdefault(job_name, set()).add(f"{job_name}::{classname}.{name}")
+          step_time = testcase_step_time(testcase)
+          if step_time is not None:
+            step_times_by_job.setdefault(job_name, {})[f"{classname}.{name}"] = step_time
 
         # Micro-level regression check (enforced for non-excluded modules, warn-only for excluded); also adds the
         # test to its flavor's suite totals.
@@ -687,6 +707,14 @@ def main():
               "value": total_tests_by_job.get(job, 0),
           }
       )
+    # A test's step time doesn't depend on the other shards of its flavor, so only CPU runner noise is left out.
+    for job, step_times in sorted(step_times_by_job.items()):
+      if "cpu" in job.lower() or "decoupled" in job.lower():
+        continue
+      for full_name, step_time in sorted(step_times.items()):
+        benchmarks.append(
+            {"name": f"{job.upper()} {_short_test_name(full_name)} Step Time", "unit": "sec", "value": step_time}
+        )
 
     if not benchmarks:
       # github-action-benchmark fails on an empty list. Without the file, track_performance.yml skips that step.
