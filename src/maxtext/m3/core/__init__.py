@@ -21,10 +21,10 @@ Modules:
   * `kernels.py` — `AttentionKernel` and `SplashConfig` attention kernel dispatch.
   * `moe.py` — `MoEExecutor` routed-expert runtime and load-balance loss.
   * `remat.py` — plain-JAX remat policy helpers and trip-count-one scan barrier.
+  * `data.py` — data loading helpers on top of the MaxText input pipeline.
 
 Planned modules:
   * `interfaces.py` — shared ABCs and `CausalLMOutput`.
-  * `data.py` — data loading helpers on top of the MaxText input pipeline.
 
 Leaf layers (`nnx.Linear`, `nnx.Einsum`, `nnx.Embed`, `nnx.RMSNorm`, ...) are
 used directly from NNX and are deliberately not wrapped here.
