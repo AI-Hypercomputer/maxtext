@@ -114,15 +114,12 @@ class Llama3Config(ModelConfig):
     return out
 
   @classmethod
-  def from_config(cls, config: Any) -> "Llama3Config":
-    """Reads a `Llama3Config` as-is, or converts a legacy `pyconfig` (`llama3.1*` defaults to `rope_scaling='llama3.1'`)."""
-    if isinstance(config, cls):
-      return config
-    cfg = super().from_config(config)
-    assert isinstance(cfg, cls)
-    if cfg.rope_scaling == "default" and cfg.model_name.startswith("llama3.1"):
-      return cfg.model_copy(update={"rope_scaling": "llama3.1"})
-    return cfg
+  def _extract_pyconfig_kwargs(cls, config: Any) -> dict[str, Any]:
+    """Reads `PYCONFIG_KEYS`, defaulting `llama3.1*` legacy configs with `rope_type='default'` to `'llama3.1'`."""
+    kwargs = super()._extract_pyconfig_kwargs(config)
+    if kwargs.get("rope_scaling", "default") == "default" and str(kwargs.get("model_name", "")).startswith("llama3.1"):
+      kwargs["rope_scaling"] = "llama3.1"
+    return kwargs
 
   @classmethod
   def llama3_1_8b(cls) -> "Llama3Config":

@@ -20,7 +20,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import contextlib
-import dataclasses
 import gc
 import importlib.util
 import json
@@ -36,7 +35,7 @@ from absl.testing import parameterized
 from flax import nnx
 import jax
 import jax.numpy as jnp
-from maxtext.m3.configs import glm5_3_flash_config as glm5_config
+from maxtext.m3.models.glm5_3_flash import glm5_config
 from maxtext.m3.models.glm5_3_flash import glm5_train
 from maxtext.m3.models.glm5_3_flash import modeling_glm5_3_flash
 from tests.utils import glm5_test_utils
@@ -123,11 +122,10 @@ class HfMtpReference(_TorchModuleBase):
 def _make_cfg(
     num_hidden_layers: int = 5,
     num_nextn_predict_layers: int = 1,
-    scan_layers: bool = False,
     dtype: str = "float32",
     weight_dtype: str = "float32",
-) -> tuple[glm5_config.Glm5Config, hf_cfg.Glm5NextTextConfig]:
-  """Constructs matching mini Glm5Config and HF Glm5NextTextConfig."""
+) -> tuple[glm5_config.Glm5ModelConfig, hf_cfg.Glm5NextTextConfig]:
+  """Constructs matching mini Glm5ModelConfig and HF Glm5NextTextConfig."""
   kws = (
       "hidden_size=64 intermediate_size=128 moe_intermediate_size=32"
       " n_routed_experts=8 num_experts_per_tok=2 q_lora_rank=32 kv_lora_rank=16"
@@ -136,25 +134,26 @@ def _make_cfg(
       " linear_num_key_heads=4 linear_num_value_heads=4"
       " linear_key_head_dim=16 linear_value_head_dim=16"
   )
-  args = {k: int(v) for k, v in (s.split("=") for s in kws.split())}
+  args: dict[str, Any] = {k: int(v) for k, v in (s.split("=") for s in kws.split())}
   args.update(
       num_hidden_layers=num_hidden_layers,
       num_nextn_predict_layers=num_nextn_predict_layers,
-      scan_layers=scan_layers,
       kda_implementation="xla",
-      dtype=dtype,
-      weight_dtype=weight_dtype,
+      compute_dtype=dtype,
+      param_dtype=weight_dtype,
       vocab_size=256,
   )
-  c = glm5_config.Glm5Config.mini_config(**args)
-  hf_args = {x: args[x] for x in args if not x.startswith("linear_") and x not in {"qk_head_dim", "scan_layers"}}
+  c = glm5_config.Glm5ModelConfig.mini_config(**args)
+  hf_args = {
+      x: args[x] for x in args if not x.startswith("linear_") and x not in {"qk_head_dim", "compute_dtype", "param_dtype"}
+  }
   hf_k = (
       "vocab_size pad_token_id num_hidden_layers _attn_implementation"
       " index_kpool linear_num_heads linear_head_dim linear_conv_kernel_dim"
   ).split()
   hf_args.update(zip(hf_k, (256, 0, num_hidden_layers, "eager", 4, 4, 16, 4)))
   hf_args["mlp_layer_types"] = ["dense"] * min(3, num_hidden_layers) + ["sparse"] * max(0, num_hidden_layers - 3)
-  hf_args["layer_types"], hf_args["indexer_types"] = list(c.layer_types), list(c.indexer_types)
+  hf_args["layer_types"], hf_args["indexer_types"] = list(c.resolved_layer_types), list(c.resolved_indexer_types)
   return c, hf_cfg.Glm5NextTextConfig(**hf_args)
 
 
@@ -246,7 +245,7 @@ def _copy_backbone_hf_to_jax(
     hf_m: torch.nn.Module,
     hf_head: torch.nn.Module,
     jax_m: modeling_glm5_3_flash.Glm5Model,
-    cfg: glm5_config.Glm5Config,
+    cfg: glm5_config.Glm5ModelConfig,
 ) -> None:
   """Transfers PyTorch backbone weights into JAX Glm5Model."""
 
@@ -363,7 +362,6 @@ class Glm5MtpTest(parameterized.TestCase):
     cfg, hf_c = _make_cfg(
         num_hidden_layers=5,
         num_nextn_predict_layers=1,
-        scan_layers=False,
         dtype=dt_str,
         weight_dtype=dt_str,
     )
@@ -395,7 +393,7 @@ class Glm5MtpTest(parameterized.TestCase):
 
     cm = glm5_test_utils._fp64_mode() if is_fp64 else contextlib.nullcontext()
     with cm:
-      jax_m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=nnx.Rngs(0), place_on_devices=False)
+      jax_m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=nnx.Rngs(0), place_on_devices=False, scan_layers=False)
       self.assertIsNotNone(jax_m.mtp)
       _copy_backbone_hf_to_jax(hf_m, hf_head, jax_m, cfg)
       _copy_mtp_hf_to_jax(hf_mtp, jax_m.mtp)
@@ -444,7 +442,7 @@ class Glm5MtpTest(parameterized.TestCase):
       _, grads = nnx.value_and_grad(loss_fn)(jax_m)
 
       # Construct matching PyTorch gradient container
-      hf_grad_m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=nnx.Rngs(0), place_on_devices=False)
+      hf_grad_m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=nnx.Rngs(0), place_on_devices=False, scan_layers=False)
       with torch.no_grad():
         for p in list(hf_m.parameters()) + list(hf_head.parameters()):
           p.copy_(p.grad if p.grad is not None else torch.zeros_like(p))
@@ -540,7 +538,7 @@ class Glm5MtpTest(parameterized.TestCase):
     nh = cfg.num_attention_heads
     q_nope = cfg.qk_nope_head_dim
     v_hd = cfg.v_head_dim
-    mhc_dim = cfg.mhc_expansion_rate * h
+    mhc_dim = cfg.hc_mult * h
     inter = cfg.intermediate_size
     moe_inter = cfg.moe_intermediate_size
 
@@ -554,7 +552,7 @@ class Glm5MtpTest(parameterized.TestCase):
       hub_state[f"{lp}input_layernorm.weight"] = torch.randn(h)
       hub_state[f"{lp}post_attention_layernorm.weight"] = torch.randn(h)
 
-      lt = cfg.layer_types[l]
+      lt = cfg.resolved_layer_types[l]
       if lt == "linear_attention":
         for p in ("q", "k"):
           hub_state[f"{lp}self_attn.{p}_proj.weight"] = torch.randn(k_dim, h)
@@ -685,9 +683,9 @@ class Glm5MtpTest(parameterized.TestCase):
     self.assertEqual(jax_m.mtp.self_attn.layer_idx, glm5_config.MTP_LAYER_INDEX)
     self.assertEqual(jax_m.mtp.self_attn.indexer_type, "full")
 
-    # mtp_indexer_type != 'full' rejected by Glm5Config.__post_init__
-    with self.assertRaisesRegex(ValueError, "Shared indexer unsupported"):
-      dataclasses.replace(cfg, mtp_indexer_type="shared")
+    # mtp_indexer_type != 'full' rejected by Glm5ModelConfig validation
+    with self.assertRaisesRegex(ValueError, "mtp_indexer_type"):
+      glm5_config.Glm5ModelConfig.from_config(cfg, mtp_indexer_type="shared")
 
     # indexer_type != 'full' rejected by Glm5DsaMlaAttention.__init__
     with self.assertRaisesRegex(ValueError, "Shared indexer unsupported"):
@@ -704,9 +702,8 @@ class Glm5MtpTest(parameterized.TestCase):
 
   def test_mtp_training_gate(self):
     """Test 5: 10 @nnx.jit training steps with MTP loss, verifying loss decrease and frozen params."""
-    cfg, _ = _make_cfg(num_hidden_layers=5, num_nextn_predict_layers=1, scan_layers=False)
-    object.__setattr__(cfg, "remat_policy", "none")
-    model = modeling_glm5_3_flash.create_glm5_3_flash_model(cfg, rngs=nnx.Rngs(101))
+    cfg, _ = _make_cfg(num_hidden_layers=5, num_nextn_predict_layers=1)
+    model = modeling_glm5_3_flash.create_glm5_3_flash_model(cfg, rngs=nnx.Rngs(101), scan_layers=False)
 
     tx = glm5_train.create_glm5_optimizer(learning_rate=2e-2, weight_decay=0.1)
     optimizer = nnx.Optimizer(model, tx, wrt=nnx.Param)
@@ -866,30 +863,29 @@ class Glm5MtpTest(parameterized.TestCase):
 
   def test_mtp_vocab_tiling_loss_and_gradient_parity(self):
     """Verifies num_vocab_tiling=1 and 2 produce identical MTP loss, gradients, and engine integration (P2-56)."""
-    cfg, _ = _make_cfg(num_hidden_layers=5, num_nextn_predict_layers=1, scan_layers=False)
-    object.__setattr__(cfg, "remat_policy", "none")
-    model = modeling_glm5_3_flash.create_glm5_3_flash_model(cfg, rngs=nnx.Rngs(42))
+    cfg, _ = _make_cfg(num_hidden_layers=5, num_nextn_predict_layers=1)
+    model = modeling_glm5_3_flash.create_glm5_3_flash_model(cfg, rngs=nnx.Rngs(42), scan_layers=False)
 
     tokens = jnp.array([[2, 4, 6, 8, 10, 12, 14, 16]])
     target_tokens = jnp.array([[4, 6, 8, 10, 12, 14, 16, 18]])
     target_mask = jnp.array([[1, 1, 1, 1, 0, 1, 1, 0]], dtype=jnp.int32)
 
     # 1. Untiled (num_vocab_tiling=1)
-    object.__setattr__(model.config, "num_vocab_tiling", 1)
+    model.num_vocab_tiling = 1
     (loss_1, aux_1), grads_1 = nnx.value_and_grad(
         lambda m: modeling_glm5_3_flash.compute_glm5_loss(m, tokens, target_tokens, target_mask, is_train=True),
         has_aux=True,
     )(model)
 
     # 2. Tiled (num_vocab_tiling=2)
-    object.__setattr__(model.config, "num_vocab_tiling", 2)
+    model.num_vocab_tiling = 2
     (loss_2, aux_2), grads_2 = nnx.value_and_grad(
         lambda m: modeling_glm5_3_flash.compute_glm5_loss(m, tokens, target_tokens, target_mask, is_train=True),
         has_aux=True,
     )(model)
 
     # Reset
-    object.__setattr__(model.config, "num_vocab_tiling", 1)
+    model.num_vocab_tiling = 1
 
     np.testing.assert_allclose(float(loss_1), float(loss_2), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(float(aux_1["mtp_loss"]), float(aux_2["mtp_loss"]), rtol=1e-5, atol=1e-5)
@@ -929,7 +925,7 @@ class Glm5MtpTest(parameterized.TestCase):
       )
       np.testing.assert_allclose(
           eval_loss_val,
-          float(aux_eval["ce_loss"] + cfg.moe_lb_loss_weight * aux_eval["moe_lb_loss"]),
+          float(aux_eval["ce_loss"] + cfg.router_aux_loss_coef * aux_eval["moe_lb_loss"]),
           rtol=1e-6,
           atol=1e-6,
       )
@@ -952,7 +948,7 @@ class Glm5MtpTest(parameterized.TestCase):
     text_cfg = hf_data["text_config"]
     lin_cfg = text_cfg["linear_attn_config"]
 
-    c = glm5_config.Glm5Config(
+    c = glm5_config.Glm5ModelConfig.glm5_3_flash(
         vocab_size=text_cfg["vocab_size"],
         hidden_size=text_cfg["hidden_size"],
         num_hidden_layers=text_cfg["num_hidden_layers"],
@@ -977,13 +973,13 @@ class Glm5MtpTest(parameterized.TestCase):
         linear_key_head_dim=lin_cfg["head_dim"],
         linear_value_head_dim=lin_cfg["head_dim"],
         linear_conv_kernel_dim=lin_cfg["short_conv_kernel_size"],
-        mlp_clamp_limit=text_cfg["swiglu_limit"],
+        swiglu_limit=text_cfg["swiglu_limit"],
         routed_scaling_factor=text_cfg["routed_scaling_factor"],
         rms_norm_eps=text_cfg["rms_norm_eps"],
         linear_lower_bound=lin_cfg["gate_lower_bound"],
-        mhc_expansion_rate=text_cfg["hc_mult"],
-        mhc_sinkhorn_iters=text_cfg["hc_sinkhorn_iters"],
-        mhc_eps=text_cfg["hc_eps"],
+        hc_mult=text_cfg["hc_mult"],
+        hc_sinkhorn_iters=text_cfg["hc_sinkhorn_iters"],
+        hc_eps=text_cfg["hc_eps"],
         n_group=text_cfg["n_group"],
         topk_group=text_cfg["topk_group"],
         norm_topk_prob=text_cfg["norm_topk_prob"],
@@ -996,13 +992,12 @@ class Glm5MtpTest(parameterized.TestCase):
         ),
         indexer_types=tuple(text_cfg["indexer_types"][: text_cfg["num_hidden_layers"]]),
         num_nextn_predict_layers=1,
-        scan_layers=False,
         kda_implementation="xla",
-        dtype="bfloat16",
-        weight_dtype="bfloat16",
+        compute_dtype="bfloat16",
+        param_dtype="bfloat16",
     )
 
-    model = modeling_glm5_3_flash.Glm5Model(c, rngs=nnx.Rngs(0), place_on_devices=False)
+    model = modeling_glm5_3_flash.Glm5Model(c, rngs=nnx.Rngs(0), place_on_devices=False, scan_layers=False)
     lazy_map = glm5_test_utils._LazySafetensorsMapping(slice_path)
     glm5_ckpt.load_hf_state_into_model(model, lazy_map, ignore_mtp_layer=False)
     lazy_map.close()

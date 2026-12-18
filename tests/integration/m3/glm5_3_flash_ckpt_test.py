@@ -42,7 +42,7 @@ from etils import epath
 from flax import nnx
 import jax
 import jax.numpy as jnp
-from maxtext.m3.configs import glm5_3_flash_config as glm5_config
+from maxtext.m3.models.glm5_3_flash import glm5_config
 from maxtext.m3.models.glm5_3_flash import modeling_glm5_3_flash
 import ml_dtypes
 import numpy as np
@@ -80,11 +80,10 @@ except RuntimeError as e:
 
 def _make_cfg(
     num_hidden_layers: int = 7,
-    scan_layers: bool = True,
     dtype: str = "float32",
     weight_dtype: str = "float32",
 ):
-  """Constructs matching mini Glm5Config and HF Glm5NextTextConfig."""
+  """Constructs matching mini Glm5ModelConfig and HF Glm5NextTextConfig."""
   kws = (
       "hidden_size=64 intermediate_size=128 moe_intermediate_size=32"
       " n_routed_experts=8 num_experts_per_tok=2 q_lora_rank=32 kv_lora_rank=16"
@@ -96,21 +95,22 @@ def _make_cfg(
   args = {k: int(v) for k, v in (s.split("=") for s in kws.split())}
   args.update(
       num_hidden_layers=num_hidden_layers,
-      scan_layers=scan_layers,
       kda_implementation="xla",
       vocab_size=256,
-      dtype=dtype,
-      weight_dtype=weight_dtype,
+      compute_dtype=dtype,
+      param_dtype=weight_dtype,
   )
-  c = glm5_config.Glm5Config.mini_config(**args)
-  hf_args = {x: args[x] for x in args if not x.startswith("linear_") and x != "qk_head_dim"}
+  c = glm5_config.Glm5ModelConfig.mini_config(**args)
+  hf_args = {
+      x: args[x] for x in args if not x.startswith("linear_") and x not in ("qk_head_dim", "compute_dtype", "param_dtype")
+  }
   hf_k = (
       "vocab_size pad_token_id num_hidden_layers _attn_implementation"
       " index_kpool linear_num_heads linear_head_dim linear_conv_kernel_dim"
   ).split()
   hf_args.update(zip(hf_k, (256, 0, num_hidden_layers, "eager", 4, 4, 16, 4)))
   hf_args["mlp_layer_types"] = ["dense"] * min(3, num_hidden_layers) + ["sparse"] * max(0, num_hidden_layers - 3)
-  hf_args["layer_types"], hf_args["indexer_types"] = list(c.layer_types), list(c.indexer_types)
+  hf_args["layer_types"], hf_args["indexer_types"] = list(c.resolved_layer_types), list(c.resolved_indexer_types)
   return c, (hf_cfg.Glm5NextTextConfig(**hf_args) if HAS_TORCH else None)
 
 
@@ -271,8 +271,8 @@ class _SafeOpenTracker:
     return self._h.keys()
 
 
-def _write_config_json(cfg_path: str, cfg: glm5_config.Glm5Config) -> None:
-  """Writes non-CLI Glm5Config fields to a JSON configuration file."""
+def _write_config_json(cfg_path: str, cfg: glm5_config.Glm5ModelConfig) -> None:
+  """Writes non-CLI Glm5ModelConfig fields to a JSON configuration file."""
   with open(cfg_path, "w", encoding="utf-8") as fd:
     json.dump(
         {
@@ -298,8 +298,8 @@ def _write_config_json(cfg_path: str, cfg: glm5_config.Glm5Config) -> None:
             "index_topk": cfg.index_topk,
             "first_k_dense_replace": cfg.first_k_dense_replace,
             "kda_implementation": cfg.kda_implementation,
-            "layer_types": list(cfg.layer_types),
-            "indexer_types": list(cfg.indexer_types),
+            "layer_types": list(cfg.resolved_layer_types),
+            "indexer_types": list(cfg.resolved_indexer_types),
         },
         fd,
     )
@@ -308,7 +308,7 @@ def _write_config_json(cfg_path: str, cfg: glm5_config.Glm5Config) -> None:
 def _run_with_tracker(
     hf_dir: str,
     obx_dir: str,
-    c: glm5_config.Glm5Config,
+    c: glm5_config.Glm5ModelConfig,
     *,
     on_get: Any,
     on_enter: Any,
@@ -339,11 +339,11 @@ def _run_with_tracker(
 
 
 def _write_sharded_ckpt(
-    hf_dir: str, c: glm5_config.Glm5Config, *, num_shards: int
+    hf_dir: str, c: glm5_config.Glm5ModelConfig, *, num_shards: int
 ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
-  """Writes synthetic sharded safetensors files matching Glm5Config."""
+  """Writes synthetic sharded safetensors files matching Glm5ModelConfig."""
   abs_m = nnx.eval_shape(lambda: modeling_glm5_3_flash.Glm5Model(c, rngs=nnx.Rngs(0), place_on_devices=False))
-  b_dt = torch.float64 if c.weight_dtype == "float64" else torch.float32
+  b_dt = torch.float64 if c.param_dtype == "float64" else torch.float32
   hub: dict[str, torch.Tensor] = {}
   for s in glm5_ckpt.iter_conversion_specs(c, include_mtp=c.num_nextn_predict_layers > 0):
     sh = glm5_ckpt.resolve_target_var(abs_m, s.target_path).value.shape
@@ -361,7 +361,7 @@ def _write_sharded_ckpt(
       raise ValueError(f"Unknown spec kind: {s.kind!r}")
     for k in s.hf_keys:
       hub[k] = torch.randn(k_sh, dtype=dt)
-  if c.weight_dtype == "float64":
+  if c.param_dtype == "float64":
     hub["model.language_model.embed_tokens.weight"][0, 0] = 1.0 + 1e-12
   fp8_k = "model.language_model.layers.0.mlp.gate_proj.weight"
   sc_k = f"{fp8_k}_scale_inv"
@@ -550,11 +550,10 @@ class Glm5CkptTest(parameterized.TestCase):
     with cm:
       cfg_dt, hf_c_dt = _make_cfg(
           num_hidden_layers=7,
-          scan_layers=scan_layers,
           dtype=w_dt,
           weight_dtype=w_dt,
       )
-      cfg_dt = dataclasses.replace(cfg_dt, num_nextn_predict_layers=1)
+      cfg_dt = cfg_dt.model_copy(update={"num_nextn_predict_layers": 1})
       hf_m = hf_model.Glm5NextTextModel(hf_c_dt)
       hf_head = torch.nn.Linear(hf_c_dt.hidden_size, hf_c_dt.vocab_size, bias=False)
       raw_state = dict(hf_m.state_dict(), **{"lm_head.weight": hf_head.weight})
@@ -584,7 +583,11 @@ class Glm5CkptTest(parameterized.TestCase):
             2 * cfg_dt.hidden_size,
         )
 
-      abs_m = nnx.eval_shape(lambda: modeling_glm5_3_flash.Glm5Model(cfg_dt, rngs=nnx.Rngs(0), place_on_devices=False))
+      abs_m = nnx.eval_shape(
+          lambda: modeling_glm5_3_flash.Glm5Model(
+              cfg_dt, rngs=nnx.Rngs(0), place_on_devices=False, scan_layers=scan_layers
+          )
+      )
       abstract_leaves = jax.tree_util.tree_leaves_with_path(
           nnx.state(abs_m, (nnx.Param, modeling_glm5_3_flash.Glm5RouterBias)),
           is_leaf=lambda x: isinstance(x, nnx.Variable),
@@ -631,7 +634,6 @@ class Glm5CkptTest(parameterized.TestCase):
     # (a) _assign raises ValueError on dtype mismatch
     c_f32, hf_c_f32 = _make_cfg(
         num_hidden_layers=5,
-        scan_layers=False,
         dtype="float32",
         weight_dtype="float32",
     )
@@ -667,7 +669,6 @@ class Glm5CkptTest(parameterized.TestCase):
     # (b) Value-level test that A_log stays bit-exact fp32 under weight_dtype="bfloat16"
     c_bf16, hf_c_bf16 = _make_cfg(
         num_hidden_layers=5,
-        scan_layers=False,
         dtype="bfloat16",
         weight_dtype="bfloat16",
     )
@@ -738,7 +739,7 @@ class Glm5CkptTest(parameterized.TestCase):
   @parameterized.parameters((5, False), (13, True))
   def test_load_hf_state_into_model_parity(self, num_layers, scan_layers):
     """Verifies load_hf_state_into_model with FP8 scales, per-expert keys, and bias restoration."""
-    c, hf_c = _make_cfg(num_hidden_layers=num_layers, scan_layers=scan_layers)
+    c, hf_c = _make_cfg(num_hidden_layers=num_layers)
     hf_m = hf_model.Glm5NextTextModel(hf_c).to(torch.float32)
     hf_head = torch.nn.Linear(hf_c.hidden_size, hf_c.vocab_size, bias=False).to(torch.float32)
     _init_hf(hf_m, hf_head)
@@ -766,7 +767,7 @@ class Glm5CkptTest(parameterized.TestCase):
     hub_state["model.language_model.layers.0.mlp.gate_proj.weight"] = w0_fp8
     hub_state["model.language_model.layers.0.mlp.gate_proj.weight_scale_inv"] = s_inv
 
-    jax_m = modeling_glm5_3_flash.Glm5Model(c, rngs=nnx.Rngs(0), place_on_devices=False)
+    jax_m = modeling_glm5_3_flash.Glm5Model(c, rngs=nnx.Rngs(0), place_on_devices=False, scan_layers=scan_layers)
     glm5_ckpt.load_hf_state_into_model(jax_m, hub_state, ignore_mtp_layer=True)
 
     gate = jax_m.suffix_layers[0].mlp.gate if num_layers == 5 else jax_m.super_block.slot_0.mlp.gate
@@ -805,7 +806,7 @@ class Glm5CkptTest(parameterized.TestCase):
         moe_intermediate_size=c.moe_intermediate_size,
     )
 
-    jax_grad_m = modeling_glm5_3_flash.Glm5Model(c, rngs=nnx.Rngs(0), place_on_devices=False)
+    jax_grad_m = modeling_glm5_3_flash.Glm5Model(c, rngs=nnx.Rngs(0), place_on_devices=False, scan_layers=scan_layers)
     glm5_ckpt.load_hf_state_into_model(jax_grad_m, hub_grad_state, ignore_mtp_layer=True)
 
     leaves_jax = jax.tree.leaves(nnx.state(grads, nnx.Param))
@@ -819,7 +820,6 @@ class Glm5CkptTest(parameterized.TestCase):
     """Verifies fp64 checkpoint loading forward logits and gradient parity at <= 1e-10."""
     c, hf_c = _make_cfg(
         num_hidden_layers=5,
-        scan_layers=True,
         dtype="float64",
         weight_dtype="float64",
     )
@@ -893,7 +893,7 @@ class Glm5CkptTest(parameterized.TestCase):
 
   def test_strict_key_coverage_and_unknown_keys(self):
     """Verifies strict key validation rejects missing/unknown keys and respects ignore_mtp_layer."""
-    c, hf_c = _make_cfg(num_hidden_layers=5, scan_layers=False)
+    c, hf_c = _make_cfg(num_hidden_layers=5)
     hf_m = hf_model.Glm5NextTextModel(hf_c).to(torch.float32)
     hf_head = torch.nn.Linear(hf_c.hidden_size, hf_c.vocab_size, bias=False).to(torch.float32)
     _init_hf(hf_m, hf_head)
@@ -950,7 +950,7 @@ class Glm5CkptTest(parameterized.TestCase):
 
   def test_fp8_scale_mismatch_validation(self):
     """Verifies FP8 tensor without scale_inv and non-FP8 tensor with scale_inv raise ValueError."""
-    c, hf_c = _make_cfg(num_hidden_layers=5, scan_layers=False)
+    c, hf_c = _make_cfg(num_hidden_layers=5)
     hf_m = hf_model.Glm5NextTextModel(hf_c).to(torch.float32)
     hf_head = torch.nn.Linear(hf_c.hidden_size, hf_c.vocab_size, bias=False).to(torch.float32)
     _init_hf(hf_m, hf_head)
@@ -994,7 +994,7 @@ class Glm5CkptTest(parameterized.TestCase):
 
   def test_convert_hf_checkpoint_to_orbax_roundtrip(self):
     """Verifies convert_hf_checkpoint_to_orbax and restoration parity."""
-    c, hf_c = _make_cfg(num_hidden_layers=5, scan_layers=False)
+    c, hf_c = _make_cfg(num_hidden_layers=5)
     hf_m = hf_model.Glm5NextTextModel(hf_c).to(torch.float32)
     hf_head = torch.nn.Linear(hf_c.hidden_size, hf_c.vocab_size, bias=False).to(torch.float32)
     _init_hf(hf_m, hf_head)
@@ -1031,7 +1031,7 @@ class Glm5CkptTest(parameterized.TestCase):
 
   def test_write_mini_slice_checkpoint(self):
     """Verifies write_mini_slice_checkpoint with multi-shard index, MTP layer, and Orbax load."""
-    c, hf_c = _make_cfg(num_hidden_layers=5, scan_layers=False)
+    c, hf_c = _make_cfg(num_hidden_layers=5)
     hf_m = hf_model.Glm5NextTextModel(hf_c).to(torch.float32)
     hf_head = torch.nn.Linear(hf_c.hidden_size, hf_c.vocab_size, bias=False).to(torch.float32)
     _init_hf(hf_m, hf_head)
@@ -1152,7 +1152,7 @@ class Glm5CkptTest(parameterized.TestCase):
 
   def test_unpopulated_parameter_slot_raises(self):
     """Verifies that an unpopulated model parameter slot raises ValueError."""
-    c, hf_c = _make_cfg(num_hidden_layers=5, scan_layers=False)
+    c, hf_c = _make_cfg(num_hidden_layers=5)
     hf_m = hf_model.Glm5NextTextModel(hf_c).to(torch.float32)
     hf_head = torch.nn.Linear(hf_c.hidden_size, hf_c.vocab_size, bias=False).to(torch.float32)
     _init_hf(hf_m, hf_head)
@@ -1177,7 +1177,7 @@ class Glm5CkptTest(parameterized.TestCase):
 
   def test_assign_shape_mismatch_raises(self):
     """Verifies strict shape validation in _assign raises ValueError on shape mismatch."""
-    c, hf_c = _make_cfg(num_hidden_layers=5, scan_layers=False)
+    c, hf_c = _make_cfg(num_hidden_layers=5)
     hf_m = hf_model.Glm5NextTextModel(hf_c).to(torch.float32)
     hf_head = torch.nn.Linear(hf_c.hidden_size, hf_c.vocab_size, bias=False).to(torch.float32)
     _init_hf(hf_m, hf_head)
@@ -1196,7 +1196,7 @@ class Glm5CkptTest(parameterized.TestCase):
 
   def test_visual_prefix_keys_ignored(self):
     """Verifies multimodal visual keys (model.visual.* and visual.*) are ignored cleanly."""
-    c, hf_c = _make_cfg(num_hidden_layers=5, scan_layers=False)
+    c, hf_c = _make_cfg(num_hidden_layers=5)
     hf_m = hf_model.Glm5NextTextModel(hf_c).to(torch.float32)
     hf_head = torch.nn.Linear(hf_c.hidden_size, hf_c.vocab_size, bias=False).to(torch.float32)
     _init_hf(hf_m, hf_head)
@@ -1214,7 +1214,7 @@ class Glm5CkptTest(parameterized.TestCase):
 
   def test_convert_hf_checkpoint_slice_to_config_layers(self):
     """Verifies slice_to_config_layers opt-in flag in convert_hf_checkpoint_to_orbax."""
-    c, hf_c = _make_cfg(num_hidden_layers=5, scan_layers=False)
+    c, hf_c = _make_cfg(num_hidden_layers=5)
     hf_m = hf_model.Glm5NextTextModel(hf_c).to(torch.float32)
     hf_head = torch.nn.Linear(hf_c.hidden_size, hf_c.vocab_size, bias=False).to(torch.float32)
     _init_hf(hf_m, hf_head)
@@ -1267,7 +1267,6 @@ class Glm5CkptTest(parameterized.TestCase):
     """Verifies _convert_hf_checkpoint_to_orbax_in_memory rejects checkpoints exceeding mini-slice bounds."""
     c, _ = _make_cfg(
         num_hidden_layers=glm5_ckpt.MAX_IN_MEMORY_CONVERSION_LAYERS + 1,
-        scan_layers=False,
     )
     with tempfile.TemporaryDirectory() as hf_dir, tempfile.TemporaryDirectory() as tmp_dir:
       orbax_dir = os.path.join(tmp_dir, "orbax_ckpt")
@@ -1284,7 +1283,7 @@ class Glm5CkptTest(parameterized.TestCase):
         )
 
     # Test MAX_IN_MEMORY_CONVERSION_PARAMS header check
-    c_ok, hf_c_ok = _make_cfg(num_hidden_layers=5, scan_layers=False)
+    c_ok, hf_c_ok = _make_cfg(num_hidden_layers=5)
     hf_m = hf_model.Glm5NextTextModel(hf_c_ok).to(torch.float32)
     hf_head = torch.nn.Linear(hf_c_ok.hidden_size, hf_c_ok.vocab_size, bias=False).to(torch.float32)
     _init_hf(hf_m, hf_head)
@@ -1315,13 +1314,13 @@ class Glm5CkptTest(parameterized.TestCase):
 
   def test_iter_conversion_specs_validation(self):
     """Verifies iter_conversion_specs requires keyword-only include_mtp and validates MTP layers."""
-    c, _ = _make_cfg(num_hidden_layers=5, scan_layers=False)
+    c, _ = _make_cfg(num_hidden_layers=5)
     # 1. Missing include_mtp raises TypeError
     with self.assertRaises(TypeError):
       glm5_ckpt.iter_conversion_specs(c)  # pylint: disable=missing-kwoa
 
     # 2. include_mtp=True with num_nextn_predict_layers=0 raises ValueError
-    c_no_mtp = dataclasses.replace(c, num_nextn_predict_layers=0)
+    c_no_mtp = c.model_copy(update={"num_nextn_predict_layers": 0})
     with self.assertRaisesRegex(
         ValueError,
         "include_mtp=True requires config.num_nextn_predict_layers > 0",
@@ -1341,20 +1340,20 @@ class Glm5CkptTest(parameterized.TestCase):
     self.assertNotEmpty(moe_specs)
 
     # 5. include_mtp=True emits MTP specs (T37)
-    c_mtp = dataclasses.replace(c, num_nextn_predict_layers=1)
+    c_mtp = c.model_copy(update={"num_nextn_predict_layers": 1})
     specs_mtp = glm5_ckpt.iter_conversion_specs(c_mtp, include_mtp=True)
     self.assertTrue(any("mtp" in s.target_path for s in specs_mtp))
 
   def test_iter_conversion_specs_use_indexer_false(self):
     """Verifies iter_conversion_specs with use_indexer=False emits zero indexer specs (T35)."""
-    c, _ = _make_cfg(num_hidden_layers=5, scan_layers=False)
-    c_no_idx = dataclasses.replace(c, use_indexer=False)
+    c, _ = _make_cfg(num_hidden_layers=5)
+    c_no_idx = c.model_copy(update={"use_indexer": False})
     specs = glm5_ckpt.iter_conversion_specs(c_no_idx, include_mtp=False)
     self.assertFalse(any("indexer" in s.target_path for s in specs))
 
   def test_load_hf_state_bf16_preserves_fp32_params(self):
     """Verifies weight_dtype='bfloat16' retains float32 for sensitive parameters (T33)."""
-    c, hf_c = _make_cfg(num_hidden_layers=5, scan_layers=False, weight_dtype="bfloat16")
+    c, hf_c = _make_cfg(num_hidden_layers=5, weight_dtype="bfloat16")
     hf_m = hf_model.Glm5NextTextModel(hf_c).to(torch.float32)
     hf_head = torch.nn.Linear(hf_c.hidden_size, hf_c.vocab_size, bias=False).to(torch.float32)
     _init_hf(hf_m, hf_head)
@@ -1438,7 +1437,7 @@ class Glm5CkptTest(parameterized.TestCase):
 
   def test_lm_head_scale_inv_not_aliased(self):
     """Verifies lm_head.weight_scale_inv is not aliased to lm_head.weight."""
-    c, hf_c = _make_cfg(num_hidden_layers=5, scan_layers=False)
+    c, hf_c = _make_cfg(num_hidden_layers=5)
     hf_m = hf_model.Glm5NextTextModel(hf_c).to(torch.float32)
     hf_head = torch.nn.Linear(hf_c.hidden_size, hf_c.vocab_size, bias=False).to(torch.float32)
     _init_hf(hf_m, hf_head)
@@ -1470,7 +1469,7 @@ class Glm5CkptTest(parameterized.TestCase):
     """Verifies restore_orbax_checkpoint raises ValueError when dtype mismatches or changes."""
     with tempfile.TemporaryDirectory() as hf_dir, tempfile.TemporaryDirectory() as tmp_dir:
       obx_dir = os.path.join(tmp_dir, "obx")
-      c = _make_cfg(5, scan_layers=False, dtype="float64", weight_dtype="float64")[0]
+      c = _make_cfg(5, dtype="float64", weight_dtype="float64")[0]
       with _fp64_mode():
         _write_sharded_ckpt(hf_dir, c, num_shards=2)
         glm5_ckpt.convert_hf_checkpoint_to_orbax(
@@ -1486,7 +1485,7 @@ class Glm5CkptTest(parameterized.TestCase):
       with self.assertRaisesRegex(ValueError, "Restored leaf dtype changed during conversion"):
         glm5_ckpt.restore_orbax_checkpoint(m, obx_dir, mesh=None)
       m_fp32 = modeling_glm5_3_flash.Glm5Model(
-          _make_cfg(5, scan_layers=False)[0],
+          _make_cfg(5)[0],
           rngs=nnx.Rngs(0),
           place_on_devices=False,
       )
@@ -1497,9 +1496,8 @@ class Glm5CkptTest(parameterized.TestCase):
   def test_streaming_bit_identical_to_oracle_and_hf_source(self):
     """Verifies streaming bit-identity to source HF tensors against the in-memory reference oracle."""
     with _fp64_mode(), tempfile.TemporaryDirectory() as hf_dir, tempfile.TemporaryDirectory() as tmp_dir:
-      c = dataclasses.replace(
-          _make_cfg(7, scan_layers=False, dtype="float64", weight_dtype="float64")[0],
-          num_nextn_predict_layers=1,
+      c = _make_cfg(7, dtype="float64", weight_dtype="float64")[0].model_copy(
+          update={"num_nextn_predict_layers": 1},
       )
       hub_state, exp_s = _write_sharded_ckpt(hf_dir, c, num_shards=3)
       s_dir, i_dir = os.path.join(tmp_dir, "s"), os.path.join(tmp_dir, "i")
@@ -1522,9 +1520,8 @@ class Glm5CkptTest(parameterized.TestCase):
             slice_to_config_layers=False,
         )
       for scan_mode in (False, True):
-        cfg = dataclasses.replace(c, scan_layers=scan_mode)
-        ms = modeling_glm5_3_flash.Glm5Model(cfg, rngs=nnx.Rngs(0), place_on_devices=False)
-        mi = modeling_glm5_3_flash.Glm5Model(cfg, rngs=nnx.Rngs(0), place_on_devices=False)
+        ms = modeling_glm5_3_flash.Glm5Model(c, rngs=nnx.Rngs(0), place_on_devices=False, scan_layers=scan_mode)
+        mi = modeling_glm5_3_flash.Glm5Model(c, rngs=nnx.Rngs(0), place_on_devices=False, scan_layers=scan_mode)
         glm5_ckpt.restore_orbax_checkpoint(ms, s_dir, mesh=None)
         glm5_ckpt.restore_orbax_checkpoint(mi, i_dir, mesh=None)
         for sl, il in zip(jax.tree.leaves(nnx.state(ms)), jax.tree.leaves(nnx.state(mi))):
@@ -1548,9 +1545,8 @@ class Glm5CkptTest(parameterized.TestCase):
   def test_streaming_shard_handle_lru_bound(self):
     """Verifies at most _MAX_CONCURRENT_OPEN_SHARDS handles are concurrently open."""
     with _fp64_mode(), tempfile.TemporaryDirectory() as hf_dir, tempfile.TemporaryDirectory() as tmp_dir:
-      c = dataclasses.replace(
-          _make_cfg(7, scan_layers=False, dtype="float64", weight_dtype="float64")[0],
-          num_nextn_predict_layers=1,
+      c = _make_cfg(7, dtype="float64", weight_dtype="float64")[0].model_copy(
+          update={"num_nextn_predict_layers": 1},
       )
       _write_sharded_ckpt(hf_dir, c, num_shards=3)
       active, max_open = [0], [0]
@@ -1573,9 +1569,8 @@ class Glm5CkptTest(parameterized.TestCase):
   def test_streaming_single_load_per_key(self):
     """Verifies each tensor key in the checkpoint is loaded from shard exactly once."""
     with _fp64_mode(), tempfile.TemporaryDirectory() as hf_dir, tempfile.TemporaryDirectory() as tmp_dir:
-      c = dataclasses.replace(
-          _make_cfg(7, scan_layers=False, dtype="float64", weight_dtype="float64")[0],
-          num_nextn_predict_layers=1,
+      c = _make_cfg(7, dtype="float64", weight_dtype="float64")[0].model_copy(
+          update={"num_nextn_predict_layers": 1},
       )
       _write_sharded_ckpt(hf_dir, c, num_shards=3)
       key_load_counts: dict[str, int] = collections.defaultdict(int)
@@ -1632,7 +1627,7 @@ class Glm5CkptTest(parameterized.TestCase):
 
     def _write_local_sharded_ckpt(
         dest_hf_dir: str,
-        model_cfg: glm5_config.Glm5Config,
+        model_cfg: glm5_config.Glm5ModelConfig,
         shard_dt: torch.dtype,
         num_shards: int,
     ) -> None:
@@ -1654,7 +1649,7 @@ class Glm5CkptTest(parameterized.TestCase):
           raise ValueError(f"Unknown spec kind: {s.kind!r}")
         for k in s.hf_keys:
           hub[k] = torch.randn(k_sh, dtype=dt)
-      if model_cfg.weight_dtype == "float64":
+      if model_cfg.param_dtype == "float64":
         hub["model.language_model.embed_tokens.weight"][0, 0] = 1.0 + 1e-12
       fp8_k = "model.language_model.layers.0.mlp.gate_proj.weight"
       sc_k = f"{fp8_k}_scale_inv"
@@ -1685,22 +1680,24 @@ class Glm5CkptTest(parameterized.TestCase):
     with (
         _fp64_mode() if target_dtype == "float64" else contextlib.nullcontext()
     ), tempfile.TemporaryDirectory() as hf_dir, tempfile.TemporaryDirectory() as tmp_dir:
-      c = dataclasses.replace(
-          _make_cfg(
-              11,
-              scan_layers=scan_layers,
-              dtype=target_dtype,
-              weight_dtype=target_dtype,
-          )[0],
-          hidden_size=512,
-          intermediate_size=1024,
-          moe_intermediate_size=128,
-          n_routed_experts=24,
-          vocab_size=vocab_size,
-          num_nextn_predict_layers=1,
+      c = _make_cfg(
+          11,
+          dtype=target_dtype,
+          weight_dtype=target_dtype,
+      )[0].model_copy(
+          update={
+              "hidden_size": 512,
+              "intermediate_size": 1024,
+              "moe_intermediate_size": 128,
+              "n_routed_experts": 24,
+              "vocab_size": vocab_size,
+              "num_nextn_predict_layers": 1,
+          },
       )
       _write_local_sharded_ckpt(hf_dir, c, shard_dtype, 12)
-      abs_m = nnx.eval_shape(lambda: modeling_glm5_3_flash.Glm5Model(c, rngs=nnx.Rngs(0), place_on_devices=False))
+      abs_m = nnx.eval_shape(
+          lambda: modeling_glm5_3_flash.Glm5Model(c, rngs=nnx.Rngs(0), place_on_devices=False, scan_layers=scan_layers)
+      )
       pure_leaves = jax.tree.leaves(nnx.state(abs_m, (nnx.Param, modeling_glm5_3_flash.Glm5RouterBias)))
       pure_dict_bytes = sum(int(np.prod(v.shape)) * np.dtype(v.dtype).itemsize for v in pure_leaves)
       self.assertGreaterEqual(pure_dict_bytes, 32 * 1024 * 1024)
@@ -1833,10 +1830,11 @@ class Glm5CkptTest(parameterized.TestCase):
   def test_streaming_zarr_zstd_compressor_and_chunk_metadata(self, scan_layers: bool):
     """Verifies Zarr zstd compressor and chunking metadata across scanned and unscanned modes."""
     with tempfile.TemporaryDirectory() as hf_dir, tempfile.TemporaryDirectory() as tmp_dir:
-      c = dataclasses.replace(
-          _make_cfg(11, scan_layers=scan_layers)[0],
-          n_routed_experts=24,
-          num_nextn_predict_layers=1,
+      c = _make_cfg(11)[0].model_copy(
+          update={
+              "n_routed_experts": 24,
+              "num_nextn_predict_layers": 1,
+          },
       )
       _write_sharded_ckpt(hf_dir, c, num_shards=3)
       obx_dir = os.path.join(tmp_dir, "obx")
@@ -1993,9 +1991,8 @@ class Glm5CkptTest(parameterized.TestCase):
 
   def test_streaming_mid_run_failure_leaves_no_finalized_checkpoint(self):
     """Verifies mid-run failure leaves no finalized checkpoint or lingering temporary directory."""
-    c = dataclasses.replace(
-        _make_cfg(7, scan_layers=False)[0],
-        num_nextn_predict_layers=1,
+    c = _make_cfg(7)[0].model_copy(
+        update={"num_nextn_predict_layers": 1},
     )
 
     # (a) Mid-run failure during merge_ocdbt_per_process_files
@@ -2053,11 +2050,10 @@ class Glm5CkptTest(parameterized.TestCase):
     """Verifies streamed OCDBT checkpoint metadata matches StandardCheckpointer reference."""
     c, _ = _make_cfg(
         num_hidden_layers=3,
-        scan_layers=False,
         dtype="bfloat16",
         weight_dtype="bfloat16",
     )
-    c = dataclasses.replace(c, first_k_dense_replace=1)
+    c = c.model_copy(update={"first_k_dense_replace": 1})
     with tempfile.TemporaryDirectory() as tmpdir:
       hf_dir = os.path.join(tmpdir, "hf")
       os.makedirs(hf_dir)
@@ -2101,7 +2097,7 @@ class Glm5CkptTest(parameterized.TestCase):
 
   def test_streaming_error_branches(self):
     """Verifies streaming conversion error branches for discovery, MTP, and key mapping."""
-    c = _make_cfg(7, scan_layers=False)[0]
+    c = _make_cfg(7)[0]
     idx_fn = "model.safetensors.index.json"
     with tempfile.TemporaryDirectory() as tmp_dir:
       for name, files, exc, regex in [
@@ -2150,7 +2146,7 @@ class Glm5CkptTest(parameterized.TestCase):
       d_err = os.path.join(tmp_dir, "err")
       os.makedirs(d_err)
       hub, _ = _write_sharded_ckpt(d_err, c, num_shards=1)
-      c_mtp = dataclasses.replace(c, num_nextn_predict_layers=1)
+      c_mtp = c.model_copy(update={"num_nextn_predict_layers": 1})
       with self.assertRaisesRegex(
           ValueError,
           "ignore_mtp_layer=True cannot be used when" " config.num_nextn_predict_layers > 0",
@@ -2182,7 +2178,7 @@ class Glm5CkptTest(parameterized.TestCase):
       d_shape = os.path.join(tmp_dir, "shape_err")
       os.makedirs(d_shape)
       _write_sharded_ckpt(d_shape, c, num_shards=1)
-      c_wrong_hidden = dataclasses.replace(c, hidden_size=c.hidden_size * 2)
+      c_wrong_hidden = c.model_copy(update={"hidden_size": c.hidden_size * 2})
       with self.assertRaisesRegex(ValueError, "Shape mismatch for"):
         glm5_ckpt.convert_hf_checkpoint_to_orbax(
             d_shape,
@@ -2321,7 +2317,7 @@ class Glm5CkptTest(parameterized.TestCase):
 
       # 1. moe_gate_up expert shape mismatch (_run_work_unit in glm5_ckpt.py)
       with tempfile.TemporaryDirectory() as tmp_hf_dir:
-        c_moe = dataclasses.replace(_make_cfg(7, scan_layers=False)[0], num_nextn_predict_layers=1)
+        c_moe = _make_cfg(7)[0].model_copy(update={"num_nextn_predict_layers": 1})
         _write_sharded_ckpt(tmp_hf_dir, c_moe, num_shards=1)
         wrong_t = torch.randn(
             c_moe.moe_intermediate_size + 1,
@@ -2394,7 +2390,7 @@ class Glm5CkptTest(parameterized.TestCase):
 
       # 3. Stacked direct/transpose_2d slot 1 shape mismatch (_run_work_unit in glm5_ckpt.py)
       with tempfile.TemporaryDirectory() as tmp_hf_dir:
-        c11 = dataclasses.replace(_make_cfg(11, scan_layers=False)[0], num_nextn_predict_layers=1)
+        c11 = _make_cfg(11)[0].model_copy(update={"num_nextn_predict_layers": 1})
         _write_sharded_ckpt(tmp_hf_dir, c11, num_shards=1)
         wrong_t = torch.randn(c11.hidden_size + 1, dtype=torch.bfloat16)
         safetensors.torch.save_file(
@@ -2427,7 +2423,7 @@ class Glm5CkptTest(parameterized.TestCase):
 
   def test_assign_b_idx_bounds_raises(self):
     """Verifies that _assign bounds checks work and kwargs are required."""
-    c, _ = _make_cfg(num_hidden_layers=7, scan_layers=True)
+    c, _ = _make_cfg(num_hidden_layers=7)
     jax_m = modeling_glm5_3_flash.Glm5Model(c, rngs=nnx.Rngs(0), place_on_devices=False)
 
     with self.assertRaises(TypeError):
@@ -2551,7 +2547,7 @@ class Glm5CkptTest(parameterized.TestCase):
       self.assertNotEqual(cm.exception.code, 0)
 
   def test_cli_canonical_and_custom_config_construction(self):
-    """Verifies Glm5Config construction with explicit CLI overrides."""
+    """Verifies Glm5ModelConfig construction with explicit CLI overrides."""
     parser = glm5_ckpt.build_arg_parser()
     base_argv = [
         "--hf_checkpoint_dir",
@@ -2579,21 +2575,18 @@ class Glm5CkptTest(parameterized.TestCase):
     cfg = glm5_ckpt.create_glm5_config_from_cli_args(args)
     self.assertEqual(cfg.num_hidden_layers, 45)
     self.assertEqual(cfg.num_nextn_predict_layers, 1)
-    self.assertEqual(cfg.scan_layers, True)
-    self.assertEqual(cfg.dtype, "bfloat16")
-    self.assertEqual(cfg.weight_dtype, "bfloat16")
+    self.assertEqual(cfg.compute_dtype, "bfloat16")
+    self.assertEqual(cfg.param_dtype, "bfloat16")
     self.assertEqual(cfg.hidden_size, 4096)
     self.assertEqual(cfg.n_routed_experts, 288)
-    self.assertEqual(cfg.remat_policy, "full")
-    self.assertEqual(len(cfg.layer_types), 45)
+    self.assertEqual(len(cfg.resolved_layer_types), 45)
 
     args.num_hidden_layers = 5
     args.num_nextn_predict_layers = 0
     cfg5 = glm5_ckpt.create_glm5_config_from_cli_args(args)
     self.assertEqual(cfg5.num_hidden_layers, 5)
     self.assertEqual(cfg5.num_nextn_predict_layers, 0)
-    self.assertEqual(cfg5.remat_policy, "full")
-    self.assertEqual(len(cfg5.layer_types), 5)
+    self.assertEqual(len(cfg5.resolved_layer_types), 5)
 
     with self.assertRaises(SystemExit):
       parser.parse_args(base_argv + ["--dtype", "float32"])
@@ -2787,7 +2780,7 @@ class Glm5CkptTest(parameterized.TestCase):
 
       with open(cfg_f, "w", encoding="utf-8") as fd:
         json.dump({"unknown_field": 123}, fd)
-      with self.assertRaisesRegex(ValueError, "Unknown Glm5Config keys in config_json"):
+      with self.assertRaisesRegex(ValueError, "Unknown Glm5ModelConfig keys in config_json"):
         _run(argv)
 
       with open(cfg_f, "w", encoding="utf-8") as fd:
@@ -2826,11 +2819,10 @@ class Glm5CkptTest(parameterized.TestCase):
     """End-to-end synthetic conversion tests."""
     c, _ = _make_cfg(
         num_hidden_layers=7,
-        scan_layers=False,
         dtype="bfloat16",
         weight_dtype="bfloat16",
     )
-    c = dataclasses.replace(c, num_nextn_predict_layers=1)
+    c = c.model_copy(update={"num_nextn_predict_layers": 1})
 
     with tempfile.TemporaryDirectory() as tmpdir:
       hf_dir = os.path.join(tmpdir, "hf")
@@ -2887,11 +2879,10 @@ class Glm5CkptTest(parameterized.TestCase):
       self.assertIn("super_block", raw_ckpt)
 
       for scan_mode in (True, False):
-        c_mode = dataclasses.replace(c, scan_layers=scan_mode)
-        m = modeling_glm5_3_flash.Glm5Model(c_mode, rngs=nnx.Rngs(0), place_on_devices=False)
+        m = modeling_glm5_3_flash.Glm5Model(c, rngs=nnx.Rngs(0), place_on_devices=False, scan_layers=scan_mode)
         glm5_ckpt.restore_orbax_checkpoint(m, obx_dir, mesh=None)
 
-        m_ref = modeling_glm5_3_flash.Glm5Model(c_mode, rngs=nnx.Rngs(0), place_on_devices=False)
+        m_ref = modeling_glm5_3_flash.Glm5Model(c, rngs=nnx.Rngs(0), place_on_devices=False, scan_layers=scan_mode)
         glm5_ckpt.restore_orbax_checkpoint(m_ref, obx_dir_ref, mesh=None)
 
         if scan_mode:
@@ -2913,11 +2904,10 @@ class Glm5CkptTest(parameterized.TestCase):
     """End-to-end sliced conversion tests."""
     c, _ = _make_cfg(
         num_hidden_layers=7,
-        scan_layers=False,
         dtype="bfloat16",
         weight_dtype="bfloat16",
     )
-    c = dataclasses.replace(c, num_nextn_predict_layers=1)
+    c = c.model_copy(update={"num_nextn_predict_layers": 1})
 
     with tempfile.TemporaryDirectory() as tmpdir:
       hf_dir = os.path.join(tmpdir, "hf")
@@ -2928,7 +2918,6 @@ class Glm5CkptTest(parameterized.TestCase):
       cfg_f = os.path.join(tmpdir, "cfg.json")
       c5, _ = _make_cfg(
           num_hidden_layers=5,
-          scan_layers=False,
           dtype="bfloat16",
           weight_dtype="bfloat16",
       )
@@ -2987,7 +2976,6 @@ class Glm5CkptTest(parameterized.TestCase):
   def test_cli_standalone_entrypoint_subprocess(self):
     c, _ = _make_cfg(
         num_hidden_layers=4,
-        scan_layers=False,
         dtype="bfloat16",
         weight_dtype="bfloat16",
     )
@@ -3082,24 +3070,26 @@ class Glm5CkptTest(parameterized.TestCase):
   )
   def test_streaming_peak_memory_bound_parallel(self, target_dtype: str, scan_layers: bool):
     """Verifies parallel peak memory bounds and concurrent shard LRU limits."""
-    c = dataclasses.replace(
-        _make_cfg(
-            11,
-            scan_layers=scan_layers,
-            dtype=target_dtype,
-            weight_dtype=target_dtype,
-        )[0],
-        hidden_size=512,
-        intermediate_size=1024,
-        moe_intermediate_size=128,
-        n_routed_experts=24,
-        vocab_size=1024,
-        num_nextn_predict_layers=1,
+    c = _make_cfg(
+        11,
+        dtype=target_dtype,
+        weight_dtype=target_dtype,
+    )[0].model_copy(
+        update={
+            "hidden_size": 512,
+            "intermediate_size": 1024,
+            "moe_intermediate_size": 128,
+            "n_routed_experts": 24,
+            "vocab_size": 1024,
+            "num_nextn_predict_layers": 1,
+        },
     )
     with tempfile.TemporaryDirectory() as hf_dir, tempfile.TemporaryDirectory() as tmp_dir:
       _write_sharded_ckpt(hf_dir, c, num_shards=12)
 
-      abs_m = nnx.eval_shape(lambda: modeling_glm5_3_flash.Glm5Model(c, rngs=nnx.Rngs(0), place_on_devices=False))
+      abs_m = nnx.eval_shape(
+          lambda: modeling_glm5_3_flash.Glm5Model(c, rngs=nnx.Rngs(0), place_on_devices=False, scan_layers=scan_layers)
+      )
       specs = glm5_ckpt.iter_conversion_specs(c, include_mtp=c.num_nextn_predict_layers > 0)
 
       dt = np.dtype(jnp.dtype(target_dtype))
@@ -3428,14 +3418,15 @@ class Glm5CkptTest(parameterized.TestCase):
 
   def test_streaming_parallel_completion_order_determinism(self):
     """Verifies parallel conversion is bit-exact deterministic when later slots and expert chunks finish first."""
-    c = dataclasses.replace(
-        _make_cfg(11, scan_layers=True, dtype="bfloat16", weight_dtype="bfloat16")[0],
-        hidden_size=128,
-        intermediate_size=256,
-        moe_intermediate_size=64,
-        n_routed_experts=24,
-        vocab_size=512,
-        num_nextn_predict_layers=1,
+    c = _make_cfg(11, dtype="bfloat16", weight_dtype="bfloat16")[0].model_copy(
+        update={
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "moe_intermediate_size": 64,
+            "n_routed_experts": 24,
+            "vocab_size": 512,
+            "num_nextn_predict_layers": 1,
+        },
     )
     with tempfile.TemporaryDirectory() as hf_dir, tempfile.TemporaryDirectory() as tmp_dir:
       _write_sharded_ckpt(hf_dir, c, num_shards=3)
@@ -3535,7 +3526,7 @@ class Glm5CkptTest(parameterized.TestCase):
         self.assertTrue("HeaderTooSmall" in str(exc) or "Error while deserializing header" in str(exc))
       lru.close_all()
 
-      c, _ = _make_cfg(num_hidden_layers=3, scan_layers=False)
+      c, _ = _make_cfg(num_hidden_layers=3)
       hf_dir = os.path.join(tmp_dir, "hf")
       os.makedirs(hf_dir, exist_ok=True)
       _write_sharded_ckpt(hf_dir, c, num_shards=2)

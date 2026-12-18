@@ -14,31 +14,56 @@
 
 """Model Garden config for GLM-5.3-Flash (hybrid KDA/MLA + MoE)."""
 
-from typing import Any, ClassVar, Literal, TYPE_CHECKING
+from typing import Any, ClassVar, Literal
 
+from maxtext.configs.components import DType
 from maxtext.m3.configs.moe_config import MoEKernel
-from maxtext.m3.models.model_config import ModelConfig
-from pydantic import Field, model_validator
+from maxtext.m3.models.model_config import ModelConfig, coerce_dtype
+from pydantic import Field, ValidationInfo, field_validator, model_validator
 
-if TYPE_CHECKING:  # Annotation only: importing `glm5_3_flash_config` loads jax/flax.
-  from maxtext.m3.configs.glm5_3_flash_config import Glm5Config
-  # `training_config` imports `maxtext.m3.models`, whose registry imports this module: import it for typing only.
-  from maxtext.m3.configs.training_config import TrainingConfig
+# Hub safetensors layer index of the NextN MTP layer.
+MTP_LAYER_INDEX = 45
 
-# Remat policies `create_glm5_3_flash_model` implements.
-_GLM5_REMAT_POLICIES = ("none", "full")
+_GLM_ONLY_FIELDS: frozenset[str] = frozenset(
+    {
+        "layer_types",
+        "indexer_types",
+        "mtp_indexer_type",
+        "linear_num_key_heads",
+        "linear_num_value_heads",
+        "linear_key_head_dim",
+        "linear_value_head_dim",
+        "linear_conv_kernel_dim",
+        "linear_lower_bound",
+        "kda_implementation",
+        "dsa_attention_implementation",
+        "index_kpool",
+        "index_kpool_always_select_tail",
+        "hc_eps",
+    }
+)
 
 
-def _default_layer_types(num_hidden_layers: int) -> tuple[str, ...]:
+def default_layer_types(num_hidden_layers: int) -> tuple[str, ...]:
   """Generates the 3:1 KDA:MLA hybrid attention schedule."""
   pattern = ("linear_attention", "linear_attention", "linear_attention", "full_attention")
   return tuple(pattern[i % 4] for i in range(num_hidden_layers))
+
+
+def default_indexer_types(num_hidden_layers: int) -> tuple[str, ...]:
+  """Generates all-'full' indexer types for `num_hidden_layers`."""
+  return ("full",) * num_hidden_layers
 
 
 class Glm5ModelConfig(ModelConfig):
   """Frozen HuggingFace-native architecture configuration for GLM-5.3-Flash."""
 
   model_type: str = Field("glm5_next_text", description="HuggingFace text_config model_type identifier.")
+  # GLM-5 parity/checkpoint paths also run in float64 (`--weight_dtype=float64`, fp64 parity tests).
+  param_dtype: DType | Literal["float64"] = Field(DType.FLOAT32, description="Master parameter storage dtype.")
+  compute_dtype: DType | Literal["float64"] = Field(
+      DType.BFLOAT16, description="Forward/backward activation compute dtype."
+  )
   param_scan_axis: Literal[0] = Field(
       0, description="Scanned-layer stacking axis (GLM-5.3-Flash always stacks on axis 0)."
   )
@@ -116,6 +141,23 @@ class Glm5ModelConfig(ModelConfig):
       description="MTP loss weight folded into `aux_loss` (scaled again by `TrainingConfig.aux_loss_weight`).",
   )
 
+  @field_validator("compute_dtype", "param_dtype", mode="before")
+  @classmethod
+  def _coerce_glm5_dtype(cls, value: Any, info: ValidationInfo) -> DType | Literal["float64"]:
+    """Normalizes `DType`, strings, and NumPy/JAX dtype objects without importing JAX."""
+    raw = getattr(value, "name", None) or getattr(value, "__name__", None) or value
+    try:
+      result: DType | Literal["float64"] = "float64" if raw == "float64" else coerce_dtype(value)
+    except ValueError as err:
+      if info.field_name == "param_dtype":
+        raise ValueError(
+            f"Glm5ModelConfig.param_dtype must be one of 'float32', 'bfloat16', 'float64'; got {value!r}."
+        ) from err
+      raise
+    if info.field_name == "param_dtype" and result not in (DType.FLOAT32, DType.BFLOAT16, "float64"):
+      raise ValueError(f"Glm5ModelConfig.param_dtype must be one of 'float32', 'bfloat16', 'float64'; got {value!r}.")
+    return result
+
   @model_validator(mode="after")
   def _validate_schedules_and_invariants(self) -> "Glm5ModelConfig":
     """Validates the resolved hybrid layer/indexer schedules and MLA/KDA/MoE invariants."""
@@ -130,7 +172,9 @@ class Glm5ModelConfig(ModelConfig):
         raise ValueError(f"layer_types[{idx}] invalid: {lt!r}.")
     for idx, it in enumerate(i_types):
       if it != "full":
-        raise ValueError(f"indexer_types[{idx}] invalid: {it!r}.")
+        raise ValueError(f"Shared indexer unsupported: indexer_types[{idx}]={it!r}.")
+    if self.indexer_loss_scaling_factor != 0.0:
+      raise ValueError(f"indexer_loss_scaling_factor != 0 is unsupported (FU-D3): {self.indexer_loss_scaling_factor}.")
     if self.qk_rope_head_dim != 0:
       raise ValueError(f"GLM-5.3-Flash requires NoPE (qk_rope_head_dim=0), got {self.qk_rope_head_dim}.")
     if self.num_key_value_heads != self.num_attention_heads:
@@ -162,18 +206,28 @@ class Glm5ModelConfig(ModelConfig):
     """Per-layer attention schedule: `layer_types` with HF `deepseek_sparse_attention` mapped to `full_attention`,
     or the default 3:1 KDA:MLA pattern when unset."""
     if self.layer_types is None:
-      return _default_layer_types(self.num_hidden_layers)
+      return default_layer_types(self.num_hidden_layers)
     return tuple("full_attention" if lt == "deepseek_sparse_attention" else lt for lt in self.layer_types)
 
   @property
   def resolved_indexer_types(self) -> tuple[str, ...]:
     """Per-layer sparse indexer schedule: `indexer_types`, or all `'full'` when unset."""
-    return ("full",) * self.num_hidden_layers if self.indexer_types is None else tuple(self.indexer_types)
+    return default_indexer_types(self.num_hidden_layers) if self.indexer_types is None else tuple(self.indexer_types)
 
   @property
   def qk_head_dim(self) -> int:
     """Derived query/key head dimension (`qk_nope_head_dim + qk_rope_head_dim`)."""
     return self.qk_nope_head_dim + self.qk_rope_head_dim
+
+  @property
+  def linear_num_heads(self) -> int:
+    """Alias for `linear_num_key_heads` matching HuggingFace `linear_attn_config.num_heads`."""
+    return self.linear_num_key_heads
+
+  @property
+  def linear_head_dim(self) -> int:
+    """Alias for `linear_key_head_dim` matching HuggingFace `linear_attn_config.head_dim`."""
+    return self.linear_key_head_dim
 
   def supported_mesh_axes(self) -> frozenset[str]:
     """Mesh axes GLM-5.3-Flash implements (`MODEL_SUPPORTED_MESH_AXES`)."""
@@ -182,6 +236,14 @@ class Glm5ModelConfig(ModelConfig):
   def uses_moe_executor(self) -> bool:
     """GLM-5.3-Flash runs routed experts through `m3/core/moe.py` (`MODEL_MOE_EXECUTOR_SUPPORT`)."""
     return True
+
+  def supports_packing(self) -> bool:
+    """GLM-5.3-Flash supports unpacked `{0, 1}` segment IDs only (FU-D5)."""
+    return False
+
+  def supports_routed_bias_update(self) -> bool:
+    """GLM-5.3-Flash does not implement `routed_bias_update_rate != 0` yet (FU-D4)."""
+    return False
 
   def default_moe_kernel(self) -> MoEKernel:
     return "gmm_v2"
@@ -247,98 +309,56 @@ class Glm5ModelConfig(ModelConfig):
       "mlp_activations_limit": "swiglu_limit",
   }
 
-  # TODO(m3): Transitional. Once `modeling_glm5_3_flash.py` consumes `Glm5ModelConfig` directly (shared m3 model
-  # interface), delete this converter and the `Glm5Config` dataclass.
-  def to_glm5_config(self, train_cfg: "TrainingConfig | None" = None) -> "Glm5Config":
-    """Converts this frozen Pydantic config into a `Glm5Config` dataclass for `modeling_glm5_3_flash.py`.
-
-    Args:
-      train_cfg: Runtime settings (`transforms.scan_layers`, `transforms.remat_policy`, `num_vocab_tiling`,
-        `routed_bias_update_rate`, `data.packing`). `None` keeps `Glm5Config`'s own runtime defaults.
-    """
-    from maxtext.m3.configs.glm5_3_flash_config import Glm5Config  # pylint: disable=import-outside-toplevel
-
-    runtime: dict[str, Any] = {}
-    if train_cfg is not None:
-      remat_policy = train_cfg.transforms.remat_policy.value
-      if remat_policy not in _GLM5_REMAT_POLICIES:
-        raise ValueError(f"GLM-5.3-Flash supports remat_policy in {_GLM5_REMAT_POLICIES}; got {remat_policy!r}.")
-      runtime = {
-          "scan_layers": train_cfg.transforms.scan_layers,
-          "remat_policy": remat_policy,
-          "num_vocab_tiling": train_cfg.num_vocab_tiling,
-          "routed_bias_update_rate": train_cfg.routed_bias_update_rate,
-          "packing": train_cfg.data.packing,  # `Glm5Config` rejects packing, so this fails fast.
-      }
-
-    return Glm5Config(
-        vocab_size=self.vocab_size,
-        model_name=self.model_name or "glm5.3-flash",
-        hidden_size=self.hidden_size,
-        num_hidden_layers=self.num_hidden_layers,
-        first_k_dense_replace=self.first_k_dense_replace,
-        layer_types=self.resolved_layer_types,
-        indexer_types=self.resolved_indexer_types,
-        mtp_indexer_type=self.mtp_indexer_type,
-        linear_num_key_heads=self.linear_num_key_heads,
-        linear_num_value_heads=self.linear_num_value_heads,
-        linear_key_head_dim=self.linear_key_head_dim,
-        linear_value_head_dim=self.linear_value_head_dim,
-        linear_conv_kernel_dim=self.linear_conv_kernel_dim,
-        linear_lower_bound=self.linear_lower_bound,
-        kda_implementation=self.kda_implementation,
-        num_attention_heads=self.num_attention_heads,
-        num_key_value_heads=self.num_key_value_heads,
-        q_lora_rank=self.q_lora_rank,
-        kv_lora_rank=self.kv_lora_rank,
-        qk_nope_head_dim=self.qk_nope_head_dim,
-        qk_rope_head_dim=self.qk_rope_head_dim,
-        v_head_dim=self.v_head_dim,
-        use_indexer=self.use_indexer,
-        dsa_attention_implementation=self.dsa_attention_implementation,
-        index_n_heads=self.index_n_heads,
-        index_head_dim=self.index_head_dim,
-        index_topk=self.index_topk,
-        index_kpool=self.index_kpool,
-        index_kpool_always_select_tail=self.index_kpool_always_select_tail,
-        indexer_loss_scaling_factor=self.indexer_loss_scaling_factor,
-        intermediate_size=self.intermediate_size,
-        moe_intermediate_size=self.moe_intermediate_size,
-        n_routed_experts=self.n_routed_experts,
-        num_experts_per_tok=self.num_experts_per_tok,
-        n_shared_experts=self.n_shared_experts,
-        n_group=self.n_group,
-        topk_group=self.topk_group,
-        routed_scaling_factor=self.routed_scaling_factor,
-        norm_topk_prob=self.norm_topk_prob,
-        scoring_func=self.scoring_func,
-        mlp_clamp_limit=self.swiglu_limit,
-        moe_lb_loss_weight=self.router_aux_loss_coef,
-        mhc_expansion_rate=self.hc_mult,
-        mhc_sinkhorn_iters=self.hc_sinkhorn_iters,
-        mhc_eps=self.hc_eps,
-        rms_norm_eps=self.rms_norm_eps,
-        num_nextn_predict_layers=self.num_nextn_predict_layers,
-        mtp_loss_scaling_factor=self.mtp_loss_scaling_factor,
-        param_scan_axis=self.param_scan_axis,
-        dtype=self.compute_dtype.value,
-        weight_dtype=self.param_dtype.value,
-        **runtime,
-    )
+  @classmethod
+  def _extract_pyconfig_kwargs(cls, config: Any) -> dict[str, Any]:
+    """Reads `PYCONFIG_KEYS` and GLM-5-only fields from a legacy pyconfig object."""
+    if hasattr(config, "use_m3_model") and not config.use_m3_model:
+      raise ValueError(
+          "glm5.3-flash requires use_m3_model=True; legacy decoder_block is not supported for GLM-5.3-Flash."
+      )
+    kwargs = super()._extract_pyconfig_kwargs(config)
+    for field in _GLM_ONLY_FIELDS:
+      if hasattr(config, field):
+        kwargs[field] = getattr(config, field)
+    # KDA head counts have no `MaxTextConfig` field; default to the GLM-5.3-Flash preset value when absent.
+    kwargs.setdefault("linear_num_key_heads", 64)
+    kwargs.setdefault("linear_num_value_heads", 64)
+    return kwargs
 
   @classmethod
-  def glm5_3_flash(cls) -> "Glm5ModelConfig":
-    """Returns the `glm5.3-flash` architecture configuration."""
-    return cls(
-        model_name="glm5.3-flash",
-        hidden_size=4096,
-        intermediate_size=12288,
-        num_hidden_layers=45,
-        num_attention_heads=64,
-        num_key_value_heads=64,
-        n_routed_experts=288,
-        q_lora_rank=1536,
-        qk_nope_head_dim=256,
-        linear_num_key_heads=64,
-        linear_num_value_heads=64,
-    )
+  def from_config(cls, config: Any, **overrides: Any) -> "Glm5ModelConfig":
+    """Returns `config` if it is a `Glm5ModelConfig` (with optional overrides), else reads a pyconfig object."""
+    if "num_hidden_layers" in overrides:
+      overrides = dict(overrides)
+      if not isinstance(config, cls) or overrides["num_hidden_layers"] != config.num_hidden_layers:
+        overrides.setdefault("layer_types", None)
+        overrides.setdefault("indexer_types", None)
+    return super().from_config(config, **overrides)
+
+  @classmethod
+  def glm5_3_flash(cls, **overrides: Any) -> "Glm5ModelConfig":
+    """Returns the `glm5.3-flash` architecture configuration, with optional validated overrides."""
+    defaults: dict[str, Any] = {
+        "model_name": "glm5.3-flash",
+        "hidden_size": 4096,
+        "intermediate_size": 12288,
+        "num_hidden_layers": 45,
+        "num_attention_heads": 64,
+        "num_key_value_heads": 64,
+        "n_routed_experts": 288,
+        "q_lora_rank": 1536,
+        "qk_nope_head_dim": 256,
+        "linear_num_key_heads": 64,
+        "linear_num_value_heads": 64,
+    }
+    defaults.update(overrides)
+    return cls(**defaults)
+
+  @classmethod
+  def mini_config(cls, **overrides: Any) -> "Glm5ModelConfig":
+    """Constructs a 5-layer mini `Glm5ModelConfig` covering L0..L4 permutations."""
+    overrides = dict(overrides)
+    n = overrides.setdefault("num_hidden_layers", 5)
+    overrides.setdefault("first_k_dense_replace", min(3, n))
+    overrides.setdefault("num_nextn_predict_layers", 0)
+    return cls.glm5_3_flash(**overrides)

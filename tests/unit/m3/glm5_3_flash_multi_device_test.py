@@ -30,8 +30,8 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
-from maxtext.m3.configs import glm5_3_flash_config as glm5_config
-from maxtext.m3.configs.glm5_3_flash_config import Glm5Config
+from maxtext.m3.models.glm5_3_flash import glm5_config
+from maxtext.m3.models.glm5_3_flash.glm5_config import Glm5ModelConfig
 from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.models.glm5_3_flash import modeling_glm5_3_flash
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5KdaAttention
@@ -61,10 +61,8 @@ except RuntimeError as e:
     raise
 
 
-def _make_cfg(
-    num_hidden_layers: int = 7, scan_layers: bool = True, dtype: str = "float32", weight_dtype: str = "float32"
-):
-  """Constructs the mini Glm5Config used by glm5_3_flash_ckpt_test.py."""
+def _make_cfg(num_hidden_layers: int = 7, dtype: str = "float32", weight_dtype: str = "float32"):
+  """Constructs the mini Glm5ModelConfig used by glm5_3_flash_ckpt_test.py."""
   kws = (
       "hidden_size=64 intermediate_size=128 moe_intermediate_size=32"
       " n_routed_experts=8 num_experts_per_tok=2 q_lora_rank=32 kv_lora_rank=16"
@@ -76,13 +74,12 @@ def _make_cfg(
   args = {k: int(v) for k, v in (s.split("=") for s in kws.split())}
   args.update(
       num_hidden_layers=num_hidden_layers,
-      scan_layers=scan_layers,
       kda_implementation="xla",
       vocab_size=256,
-      dtype=dtype,
-      weight_dtype=weight_dtype,
+      compute_dtype=dtype,
+      param_dtype=weight_dtype,
   )
-  return glm5_config.Glm5Config.mini_config(**args)
+  return glm5_config.Glm5ModelConfig.mini_config(**args)
 
 
 class Glm5CkptMultiDeviceTest(parameterized.TestCase):
@@ -98,7 +95,7 @@ class Glm5CkptMultiDeviceTest(parameterized.TestCase):
     """Verifies restoring an Orbax checkpoint with different sharding branch configurations."""
     if len(jax.devices()) < 4 and "TEST_SRCDIR" not in os.environ:
       self.skipTest("Requires at least 4 JAX devices.")
-    c = _make_cfg(num_hidden_layers=7, scan_layers=True)
+    c = _make_cfg(num_hidden_layers=7)
     self.assertGreaterEqual(len(jax.devices()), 4)
     devices = np.array(jax.devices()[:4]).reshape((1, 4, 1, 1))
     mesh = jax.sharding.Mesh(devices, ("data", "fsdp", "tensor", "expert"))
@@ -247,9 +244,9 @@ class Glm5KdaMultiDeviceTest(parameterized.TestCase):
     torch.manual_seed(42)
     np.random.seed(42)
 
-  def _mini_cfg(self, kda_implementation="xla", dtype="float32", weight_dtype=None, **kwargs) -> Glm5Config:
+  def _mini_cfg(self, kda_implementation="xla", dtype="float32", weight_dtype=None, **kwargs) -> Glm5ModelConfig:
     w_dtype = weight_dtype if weight_dtype is not None else dtype
-    return Glm5Config.mini_config(
+    return Glm5ModelConfig.mini_config(
         hidden_size=64,
         linear_num_key_heads=4,
         linear_num_value_heads=4,
@@ -257,8 +254,8 @@ class Glm5KdaMultiDeviceTest(parameterized.TestCase):
         linear_value_head_dim=16,
         linear_conv_kernel_dim=4,
         kda_implementation=kda_implementation,
-        dtype=dtype,
-        weight_dtype=w_dtype,
+        compute_dtype=dtype,
+        param_dtype=w_dtype,
         **kwargs,
     )
 

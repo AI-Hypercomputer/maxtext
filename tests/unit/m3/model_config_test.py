@@ -29,7 +29,6 @@ from maxtext.configs import pyconfig
 from maxtext.configs.components import DType
 from maxtext.configs.types import MaxTextConfig
 from maxtext.m3 import models as m3_models
-from maxtext.m3.configs.glm5_3_flash_config import Glm5Config
 from maxtext.m3.configs.moe_config import MoEConfig
 from maxtext.m3.configs.training_config import TrainingConfig, TransformConfig, validate_training_config
 from maxtext.m3.core import moe as m3_moe
@@ -373,9 +372,8 @@ class ModelConfigTest(parameterized.TestCase):
         },
     )
 
-  def test_glm5_dataclass_and_hf_json_parity(self):
+  def test_glm5_hf_json_parity(self):
     full_cfg = Glm5ModelConfig.glm5_3_flash()
-    self.assertEqual(full_cfg.to_glm5_config(), Glm5Config())
     self.assertEqual(full_cfg.qk_head_dim, full_cfg.qk_nope_head_dim)
 
     hf_json_path = _REPO_ROOT / "tests" / "unit" / "m3" / "testdata" / "glm5_3_flash_config.json"
@@ -397,37 +395,22 @@ class ModelConfigTest(parameterized.TestCase):
     self.assertEqual(GraniteMoeConfig.from_config(full_cfg), full_cfg.to_granitemoe_config())
 
   def test_converters_take_runtime_settings_from_training_config(self):
-    glm5 = Glm5ModelConfig.glm5_3_flash()
     granite = GraniteMoeModelConfig.granite_3_0_1b_a400m()
     train_cfg = TrainingConfig(
         num_vocab_tiling=4,
         matmul_precision="highest",
         transforms=TransformConfig(scan_layers=False, remat_policy="none"),
-        data={"packing": False},  # GLM-5 does not support packing.
     )
-    glm = glm5.to_glm5_config(train_cfg)
-    self.assertEqual(
-        (glm.scan_layers, glm.remat_policy, glm.num_vocab_tiling, glm.routed_bias_update_rate), (False, "none", 4, 0.0)
-    )
-    # The router-bias step size now flows from TrainingConfig; GLM-5 rejects non-zero values until FU-D4 lands.
-    with self.assertRaisesRegex(ValueError, "FU-D4"):
-      glm5.to_glm5_config(TrainingConfig(routed_bias_update_rate=0.01, data={"packing": False}))
-    # Packing (on by default in `TrainingConfig`) is rejected at conversion, not on the first batch.
-    with self.assertRaisesRegex(ValueError, "packing"):
-      glm5.to_glm5_config(TrainingConfig())
     granite_dc = granite.to_granitemoe_config(train_cfg)
     self.assertEqual(
         (granite_dc.scan_layers, granite_dc.remat_policy, granite_dc.matmul_precision), (False, "none", "highest")
     )
 
-    # Without a TrainingConfig, each dataclass keeps its own runtime defaults.
-    self.assertEqual(glm5.to_glm5_config().remat_policy, Glm5Config.remat_policy)
+    # Without a TrainingConfig, GraniteMoeConfig keeps its own runtime defaults.
     self.assertEqual(granite.to_granitemoe_config().remat_policy, GraniteMoeConfig.remat_policy)
 
-    # Remat policies a family does not implement fail fast at conversion time.
+    # Remat policies GraniteMoE does not implement fail fast at conversion time.
     minimal = TrainingConfig(transforms=TransformConfig(remat_policy="minimal"))
-    with self.assertRaisesRegex(ValueError, "GLM-5.3-Flash supports remat_policy"):
-      glm5.to_glm5_config(minimal)
     self.assertEqual(granite.to_granitemoe_config(minimal).remat_policy, "minimal")
     with self.assertRaisesRegex(ValueError, "GraniteMoE supports remat_policy"):
       granite.to_granitemoe_config(TrainingConfig(transforms=TransformConfig(remat_policy="save_qkv_proj")))
@@ -572,7 +555,9 @@ class ModelConfigTest(parameterized.TestCase):
     _with(Qwen3_8FlashNextConfig.qwen3_8_flash_next(), vocab_size=256, use_ple_layer=False)
 
   def test_cross_config_validation_with_model_configs(self):
-    train_cfg = TrainingConfig(per_device_batch_size=1.0, max_target_length=16, num_vocab_tiling=4)
+    train_cfg = TrainingConfig(
+        per_device_batch_size=1.0, max_target_length=16, num_vocab_tiling=4, data={"packing": False}
+    )
     for model_cfg in (
         Qwen3Config.qwen3_0_6b(),
         Qwen3VLConfig.qwen3_vl_2b(),
@@ -581,6 +566,13 @@ class ModelConfigTest(parameterized.TestCase):
         Qwen3_8FlashNextConfig.qwen3_8_flash_next(),
     ):
       validate_training_config(model_cfg, train_cfg, mesh_shape={"data": 1, "fsdp": 1, "tensor": 2, "expert": 2})
+
+    with self.assertRaisesRegex(ValueError, "sequence packing"):
+      validate_training_config(Glm5ModelConfig.glm5_3_flash(), TrainingConfig(data={"packing": True}))
+    with self.assertRaisesRegex(ValueError, "routed_bias_update_rate"):
+      validate_training_config(
+          Glm5ModelConfig.glm5_3_flash(), TrainingConfig(data={"packing": False}, routed_bias_update_rate=0.01)
+      )
 
     with self.assertRaisesRegex(ValueError, "num_key_value_heads"):
       validate_training_config(Qwen3Config.qwen3_0_6b(), train_cfg, mesh_shape={"tensor": 16})  # 8 KV heads
@@ -612,6 +604,7 @@ class ModelConfigTest(parameterized.TestCase):
     # A `MaxTextConfig` for a registered model converts back to its preset.
     common = ["", str(_REPO_ROOT / "src" / "maxtext" / "configs" / "base.yml"), "skip_jax_distributed_system=true"]
     for model_name, extra in (
+        ("glm5.3-flash", ()),
         ("llama3.1-8b", ()),
         ("llama3.3-70b", ()),
         ("qwen3-0.6b", ()),
@@ -627,19 +620,66 @@ class ModelConfigTest(parameterized.TestCase):
     with self.assertRaisesRegex(TypeError, "GraniteMoeModelConfig"):
       Qwen3Config.from_config(GraniteMoeModelConfig.granite_3_0_1b_a400m())
 
-    # A config of the class (or a subclass) is returned as is.
+    # A config of the class (or a subclass) is returned as is, or re-validated with overrides.
     qvl = m3_test_utils.tiny_model_config("qwen3-vl-2b")
     self.assertIs(Qwen3VLConfig.from_config(qvl), qvl)
     self.assertIs(Qwen3Config.from_config(qvl), qvl)
+    qvl_fp32 = Qwen3Config.from_config(qvl, compute_dtype="float32")
+    self.assertIsInstance(qvl_fp32, Qwen3VLConfig)
+    self.assertEqual(qvl_fp32.compute_dtype, DType.FLOAT32)
+
+    # `from_config(..., **overrides)` omits `@computed_field`s on round-trip so `extra="forbid"` accepts them.
+    class _ComputedCfg(ModelConfig):
+
+      @computed_field
+      @property
+      def double_hidden(self) -> int:
+        return self.hidden_size * 2
+
+    comp = _ComputedCfg(model_type="stub", vocab_size=16, hidden_size=8, num_hidden_layers=1)
+    comp_wide = _ComputedCfg.from_config(comp, hidden_size=12)
+    self.assertEqual(comp_wide.double_hidden, 24)
+
+    # `Llama3Config.from_config` honors `**overrides` on both `Llama3Config` instances and legacy `pyconfig`s.
+    llama = Llama3Config.llama3_1_8b()
+    self.assertEqual(Llama3Config.from_config(llama, compute_dtype="float32").compute_dtype, DType.FLOAT32)
+    self.assertEqual(Llama3Config.from_config(llama, rope_scaling="default").rope_scaling, "default")
+    llama_stub = types.SimpleNamespace(
+        model_name="llama3.1-8b",
+        base_emb_dim=64,
+        base_mlp_dim=128,
+        base_num_decoder_layers=2,
+        base_num_query_heads=4,
+        base_num_kv_heads=2,
+        rope_type="default",
+    )
+    self.assertEqual(Llama3Config.from_config(llama_stub).rope_scaling, "llama3.1")
+    self.assertEqual(Llama3Config.from_config(llama_stub, rope_scaling="default").rope_scaling, "default")
+    llama_py = pyconfig.initialize([*common, "model_name=llama3.1-8b"])
+    self.assertEqual(Llama3Config.from_config(llama_py, rope_scaling="default").rope_scaling, "default")
 
   @parameterized.parameters("glm5.3-flash", "granite-3.0-1b-a400m", "llama3.1-8b", "qwen3-0.6b", "qwen3-vl-2b")
   def test_create_model_from_model_config(self, model_name):
     # Distinct compute and param dtypes, so a dropped or swapped dtype shows up.
     cfg = m3_test_utils.tiny_model_config(model_name, compute_dtype=DType.FLOAT32, param_dtype=DType.BFLOAT16)
     model = m3_models.create_model(cfg, _fsdp_mesh(model_name), rngs=nnx.Rngs(0))
-    if model_name in ("glm5.3-flash", "granite-3.0-1b-a400m"):
-      # GLM5 and GraniteMoE convert to their legacy-named configs, so check that the dtypes made it through.
+    if model_name == "granite-3.0-1b-a400m":
+      # GraniteMoE still converts to its legacy-named config, so check that the dtypes made it through.
       self.assertEqual((str(model.config.dtype), str(model.config.weight_dtype)), ("float32", "bfloat16"))
+    elif model_name == "glm5.3-flash":
+      self.assertEqual(model.config, cfg)
+      self.assertEqual(model.embed_tokens.dtype, jnp.float32)
+      self.assertEqual(model.embed_tokens.embedding[...].dtype, jnp.bfloat16)
+      # `Glm5Model` itself (not only `create_model`) accepts a `Glm5ModelConfig`.
+      with jax.set_mesh(_fsdp_mesh(model_name)):
+        direct = Glm5Model(cfg, rngs=nnx.Rngs(0), place_on_devices=False)
+        # `create_glm5_3_flash_model` accepts all `REMAT_POLICIES` via `train_cfg` and leaves `remat_policy` unset.
+        minimal_train = TrainingConfig(transforms=TransformConfig(remat_policy="minimal"), data={"packing": False})
+        minimal_m = m3_models.create_glm5_3_flash_model(
+            cfg, _fsdp_mesh(model_name), rngs=nnx.Rngs(0), train_cfg=minimal_train
+        )
+      self.assertEqual(direct.config, cfg)
+      self.assertIsNone(minimal_m.remat_policy)
     else:
       self.assertEqual(model.config, cfg)
       # Check that the dtypes reached the modules, not just `model.config`.
@@ -647,11 +687,6 @@ class ModelConfigTest(parameterized.TestCase):
       self.assertEqual((model.token_embedder.dtype, layer0.mlp.dtype), (jnp.float32, jnp.float32))
       self.assertEqual(model.token_embedder.embedding[...].dtype, jnp.bfloat16)
       self.assertEqual({x.dtype for x in jax.tree.leaves(nnx.state(layer0, nnx.Param))}, {jnp.dtype(jnp.bfloat16)})
-    if model_name == "glm5.3-flash":
-      # `Glm5Model` itself (not only `create_model`) accepts a `Glm5ModelConfig`.
-      with jax.set_mesh(_fsdp_mesh(model_name)):
-        direct = Glm5Model(cfg, rngs=nnx.Rngs(0), place_on_devices=False)
-      self.assertEqual(direct.config, cfg.to_glm5_config())
 
     batch = max(2, jax.device_count())
     tokens = jnp.ones((batch, 8), dtype=jnp.int32)
@@ -723,6 +758,41 @@ class ModelConfigTest(parameterized.TestCase):
     # `GraniteMoeConfig` defaults to `ragged_dot`, matching `GraniteMoeModelConfig.default_moe_kernel()`.
     gm_cfg = GraniteMoeConfig()
     self.assertEqual((gm_cfg.megablox, gm_cfg.use_tokamax_gmm, gm_cfg.use_gmm_v2), (False, False, False))
+    # `Glm5Model.from_maxtext_config` / `create_glm5_3_flash_model` preserve `train_cfg` runtime fields.
+    glm_tiny = m3_test_utils.tiny_model_config("glm5.3-flash")
+    glm_train = TrainingConfig(
+        num_vocab_tiling=2,
+        transforms=TransformConfig(scan_layers=False, remat_policy="full"),
+        data={"packing": False},
+    )
+    glm_axes = m3_models.MODEL_SUPPORTED_MESH_AXES["glm5.3-flash"]
+    glm_mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]).reshape([1] * len(glm_axes)), glm_axes)
+    glm_model = nnx.eval_shape(
+        lambda: m3_models.create_model(glm_tiny, glm_mesh, rngs=nnx.Rngs(0), train_cfg=glm_train, moe=glm_train.moe)
+    )
+    self.assertEqual(glm_model.config, glm_tiny)
+    self.assertFalse(glm_model.scan_layers)
+    self.assertEqual(glm_model.num_vocab_tiling, 2)
+    with self.assertRaisesRegex(ValueError, "packing"):
+      nnx.eval_shape(
+          lambda: m3_models.create_model(
+              glm_tiny,
+              glm_mesh,
+              rngs=nnx.Rngs(0),
+              train_cfg=TrainingConfig(data={"packing": True}),
+              moe=glm_train.moe,
+          )
+      )
+    with self.assertRaisesRegex(ValueError, "routed_bias_update_rate"):
+      nnx.eval_shape(
+          lambda: m3_models.create_model(
+              glm_tiny,
+              glm_mesh,
+              rngs=nnx.Rngs(0),
+              train_cfg=TrainingConfig(routed_bias_update_rate=0.005, data={"packing": False}),
+              moe=glm_train.moe,
+          )
+      )
 
   def test_create_model_rejects_qwen3_8_model_config(self):
     # Qwen3.8's layers read `pyconfig` field names (`emb_dim`, ...) that `ModelConfig` does not use.

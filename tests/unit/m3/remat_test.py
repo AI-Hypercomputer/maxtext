@@ -19,6 +19,7 @@ from collections.abc import Sequence
 import dataclasses
 import importlib.util
 import os
+import types as pytypes
 from typing import Any
 from unittest import mock
 import warnings
@@ -42,12 +43,12 @@ from maxtext.trainers.pre_train import train, train_compile
 from maxtext.utils import maxtext_utils
 from maxtext.utils import sharding as maxtext_sharding
 from maxtext.m3 import models as m3_models
-from maxtext.m3.configs import glm5_3_flash_config as glm5_config
 from maxtext.m3.core import moe as m3_moe
 from maxtext.m3.core import remat as m3_core_remat
 from maxtext.m3.core.sharding import DefaultSharding, create_mesh
 from maxtext.m3.infra import remat as m3_remat
 from maxtext.m3.infra import scan as m3_scan
+from maxtext.m3.models.glm5_3_flash import glm5_config
 from maxtext.m3.models.glm5_3_flash import modeling_glm5_3_flash
 from maxtext.m3.models.granitemoe import modeling_granitemoe
 from maxtext.m3.models.qwen3_8_flash_next import modeling_qwen3_8_flash_next
@@ -167,45 +168,54 @@ def _qwen3_8_mini_config(*, scan_layers: bool = True, remat_policy: str = "none"
   )
 
 
-class _Glm5TrainCfg(glm5_config.Glm5Config):
-  """Compact MaxText-compatible GLM-5.3 config for unit tests."""
-
-
 def _make_glm5_mini_cfg(
     *,
     num_hidden_layers: int = 5,
     scan_layers: bool = True,
     remat_policy: str = "none",
     tensors_on_device: tuple[str, ...] = (),
-) -> _Glm5TrainCfg:
-  """Constructs a compact float32 GLM-5.3 config for CPU execution across tokamax versions."""
+) -> pytypes.SimpleNamespace:
+  """Constructs a compact float32 GLM-5.3 pyconfig stub for CPU execution across tokamax versions."""
   base_cfg, _ = glm5_test_utils._make_cfg(  # pylint: disable=protected-access
       num_hidden_layers=max(num_hidden_layers, 3),
-      scan_layers=scan_layers,
       dtype="float32",
       weight_dtype="float32",
   )
-  cfg_dict = dataclasses.asdict(base_cfg)
+  overrides: dict[str, Any] = {
+      "kda_implementation": "xla",
+      # Two Sinkhorn iterations still run the unrolled normalization loop body while keeping the CPU graph small.
+      "hc_sinkhorn_iters": 2,
+  }
   if num_hidden_layers < 3:
-    cfg_dict["num_hidden_layers"] = num_hidden_layers
-    cfg_dict["layer_types"] = glm5_config.default_layer_types(num_hidden_layers)
-    cfg_dict["indexer_types"] = glm5_config.default_indexer_types(num_hidden_layers)
-  cfg_dict["kda_implementation"] = "xla"
-  # Two Sinkhorn iterations still run the unrolled normalization loop body while keeping the CPU graph small.
-  cfg_dict["mhc_sinkhorn_iters"] = 2
-  cfg_dict["remat_policy"] = remat_policy
+    overrides["num_hidden_layers"] = num_hidden_layers
+    overrides["first_k_dense_replace"] = min(base_cfg.first_k_dense_replace, num_hidden_layers)
   if importlib.util.find_spec("tokamax._src.ops.kda") is None:
-    cfg_dict["num_hidden_layers"] = 2
-    cfg_dict["first_k_dense_replace"] = 1
-    cfg_dict["layer_types"] = ("full_attention", "full_attention")
-    cfg_dict["indexer_types"] = ("full", "full")
-  cfg = _Glm5TrainCfg(**cfg_dict)
-  object.__setattr__(cfg, "use_m3_model", True)
-  object.__setattr__(cfg, "param_scan_axis", 0)
-  object.__setattr__(cfg, "tensors_on_device", list(tensors_on_device))
-  object.__setattr__(cfg, "tensors_to_offload", [])
-  object.__setattr__(cfg, "quantization", "")
-  return cfg
+    overrides.update(
+        num_hidden_layers=2,
+        first_k_dense_replace=1,
+        layer_types=("full_attention", "full_attention"),
+        indexer_types=("full", "full"),
+    )
+  model_cfg = glm5_config.Glm5ModelConfig.from_config(base_cfg, **overrides)
+  cfg_dict = dict(model_cfg.to_pyconfig_dict() or {})
+  cfg_dict.update(model_cfg.model_dump())
+  cfg_dict.update(
+      model_name="glm5.3-flash",
+      dtype="float32",
+      weight_dtype="float32",
+      scan_layers=scan_layers,
+      remat_policy=remat_policy,
+      use_m3_model=True,
+      param_scan_axis=0,
+      tensors_on_device=list(tensors_on_device),
+      tensors_to_offload=[],
+      quantization="",
+      capacity_factor=-1.0,
+      ragged_buffer_factor=-1.0,
+      moe_dropless_buffer_factor=-1.0,
+      use_ragged_sort=False,
+  )
+  return pytypes.SimpleNamespace(**cfg_dict)
 
 
 # Qwen3.8 mini settings for virtual `tpu7x-8` AOT host-offload tests (`fsdp=2 x expert=4`). 512 tokens per device keep
@@ -1691,17 +1701,15 @@ class HybridCycleAndMoESavepointTest(parameterized.TestCase):
       else:
         self.assertNotIn("skip-simplify-while-loops_trip-count-one", g1_stablehlo)
 
-    # 2. Glm5Config normalizes remat_policy=None -> none while rejecting non-str types.
-    base_glm5_cfg = glm5_config.Glm5Config.mini_config(
-        num_hidden_layers=2,
-        scan_layers=False,
-        dtype="float32",
-        weight_dtype="float32",
-    )
-    cfg_none = dataclasses.replace(base_glm5_cfg, remat_policy=None)
-    self.assertEqual(cfg_none.remat_policy, "none")
-    with self.assertRaises(TypeError):
-      dataclasses.replace(base_glm5_cfg, remat_policy=123)  # type: ignore[arg-type]
+    # 2. create_glm5_3_flash_model normalizes remat_policy=None -> none on legacy pyconfigs while rejecting non-str.
+    glm_none_cfg = _make_glm5_mini_cfg(num_hidden_layers=2, scan_layers=False, remat_policy="none")
+    glm_none_cfg.remat_policy = None
+    with jax.set_mesh(mesh_1):
+      self.assertIsNotNone(modeling_glm5_3_flash.create_glm5_3_flash_model(glm_none_cfg, mesh_1, rngs=nnx.Rngs(0)))
+      glm_bad_cfg = _make_glm5_mini_cfg(num_hidden_layers=2, scan_layers=False, remat_policy="none")
+      glm_bad_cfg.remat_policy = 123
+      with self.assertRaises(TypeError):
+        modeling_glm5_3_flash.create_glm5_3_flash_model(glm_bad_cfg, mesh_1, rngs=nnx.Rngs(0))
 
     # 3. Glm5 CPU check_model_tags + virtual-TPU (tpu7x:2x2x1) kda_implementation=mosaic cross-compile succeed.
     glm_cfg = _make_glm5_mini_cfg(

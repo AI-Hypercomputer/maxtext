@@ -16,7 +16,6 @@
 
 # pylint: disable=protected-access
 
-import dataclasses
 import importlib.util
 import os
 
@@ -25,8 +24,9 @@ from absl.testing import parameterized
 from flax import nnx
 import jax
 import jax.numpy as jnp
-from maxtext.m3.configs import glm5_3_flash_config as glm5_config
+from maxtext.m3.configs.moe_config import MoEConfig
 from maxtext.m3.core import sharding as m3_sharding
+from maxtext.m3.models.glm5_3_flash import glm5_config
 from maxtext.m3.models.glm5_3_flash import modeling_glm5_3_flash
 import numpy as np
 import pytest
@@ -43,8 +43,8 @@ pytestmark = [
 ]
 
 
-def _make_cfg() -> glm5_config.Glm5Config:
-  """Constructs a mini 11-layer Glm5Config for super-block scan tests."""
+def _make_cfg() -> glm5_config.Glm5ModelConfig:
+  """Constructs a mini 11-layer Glm5ModelConfig for super-block scan tests."""
   f = (
       "hidden_size:64 intermediate_size:128 moe_intermediate_size:32"
       " n_routed_experts:8 num_experts_per_tok:2 q_lora_rank:32 kv_lora_rank:16"
@@ -54,11 +54,11 @@ def _make_cfg() -> glm5_config.Glm5Config:
       " linear_key_head_dim:16 linear_value_head_dim:16"
   )
   k = {x.split(":")[0]: int(x.split(":")[1]) for x in f.split()}
-  return glm5_config.Glm5Config.mini_config(
+  return glm5_config.Glm5ModelConfig.mini_config(
       num_hidden_layers=11,
       kda_implementation="xla",
-      dtype="float32",
-      weight_dtype="float32",
+      compute_dtype="float32",
+      param_dtype="float32",
       vocab_size=256,
       **k,
   )
@@ -123,9 +123,7 @@ class Glm5ScanTest(parameterized.TestCase):
     self.assertIsInstance(s_idx, tuple)
     self.assertTrue(all(x is None for x in s_idx))
 
-    single_sb_dbg = modeling_glm5_3_flash.Glm5SuperBlock(
-        dataclasses.replace(cfg, enable_debug_stats=True), rngs=nnx.Rngs(0)
-    )
+    single_sb_dbg = modeling_glm5_3_flash.Glm5SuperBlock(cfg, rngs=nnx.Rngs(0), enable_debug_stats=True)
     _, _, _, s_idx_dbg, _, _, _ = single_sb_dbg(streams, return_aux=False)
     self.assertIsInstance(s_idx_dbg, tuple)
     self.assertTrue(any(x is not None for x in s_idx_dbg))
@@ -364,8 +362,8 @@ class Glm5ScanTest(parameterized.TestCase):
 
     streams = jax.random.uniform(
         jax.random.key(1),
-        (1, 16, cfg.mhc_expansion_rate, cfg.hidden_size),
-        dtype=jnp.dtype(self.cfg.dtype),
+        (1, 16, cfg.hc_mult, cfg.hidden_size),
+        dtype=jnp.dtype(self.cfg.compute_dtype.value),
     )
 
     # Under eager execution (jax.disable_jit()), scan_layers=True and scan_layers=False
@@ -554,9 +552,11 @@ class Glm5ScanTest(parameterized.TestCase):
 
   def test_scan_super_blocks_enable_debug_stats(self):
     """Verifies scan_super_blocks with enable_debug_stats=True returns non-None all_idx."""
-    cfg = dataclasses.replace(self.cfg, enable_debug_stats=True)
+    cfg = self.cfg
     num_sb = 2
-    sb = modeling_glm5_3_flash.create_stacked_super_block(cfg, num_sb, rngs=nnx.Rngs(0), place_on_devices=False)
+    sb = modeling_glm5_3_flash.create_stacked_super_block(
+        cfg, num_sb, rngs=nnx.Rngs(0), place_on_devices=False, enable_debug_stats=True
+    )
     streams = jax.random.normal(jax.random.PRNGKey(0), (2, 4, 4, cfg.hidden_size))
     _, _, _, _, all_idx, _, _ = modeling_glm5_3_flash.scan_super_blocks(
         sb,
@@ -612,14 +612,15 @@ class Glm5ScanTest(parameterized.TestCase):
       def __call__(self, name: str, logical_axes: tuple[object, ...]) -> None:
         return None
 
-    # Dense MoE keeps `moe_from_config` from resolving executor specs through the stub, which returns no specs.
+    # Dense MoE keeps `MoEExecutor.from_settings` from resolving executor specs through the stub, which returns no specs.
     with self.assertRaisesRegex(ValueError, "Expected sharding metadata on stacked variable"):
       modeling_glm5_3_flash.create_stacked_super_block(
-          dataclasses.replace(cfg, sparse_matmul=False),
+          cfg,
           2,
           rngs=nnx.Rngs(0),
           sharding=UnshardedSharding(),  # type: ignore[arg-type]
           place_on_devices=False,
+          moe=MoEConfig(kernel="dense"),
       )
 
   def test_dynamic_first_k_dense_replace(self):
@@ -644,12 +645,12 @@ class Glm5ScanTest(parameterized.TestCase):
         "linear_key_head_dim": 16,
         "linear_value_head_dim": 16,
     }
-    cfg_fk1 = glm5_config.Glm5Config.mini_config(
+    cfg_fk1 = glm5_config.Glm5ModelConfig.mini_config(
         num_hidden_layers=11,
         first_k_dense_replace=1,
         kda_implementation="xla",
-        dtype="float32",
-        weight_dtype="float32",
+        compute_dtype="float32",
+        param_dtype="float32",
         vocab_size=256,
         **k_dims,
     )
@@ -712,11 +713,11 @@ class Glm5ScanTest(parameterized.TestCase):
       modeling_glm5_3_flash.create_stacked_super_block(self.cfg, -2, rngs=nnx.Rngs(0), place_on_devices=False)
 
     # Negative guard: non-periodic schedule in factory (F19)
-    bad_lt = list(self.cfg.layer_types)
+    bad_lt = list(self.cfg.resolved_layer_types)
     bad_lt[7] = "full_attention" if bad_lt[7] == "linear_attention" else "linear_attention"
     with self.assertRaises(ValueError):
       modeling_glm5_3_flash.create_stacked_super_block(
-          dataclasses.replace(self.cfg, layer_types=tuple(bad_lt)),
+          self.cfg.model_copy(update={"layer_types": tuple(bad_lt)}),
           2,
           rngs=nnx.Rngs(0),
           place_on_devices=False,

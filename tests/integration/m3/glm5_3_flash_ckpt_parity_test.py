@@ -19,7 +19,6 @@
 from __future__ import annotations
 
 import ast
-import dataclasses
 import gc
 import hashlib
 import inspect
@@ -42,7 +41,7 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 from maxtext.configs import pyconfig
-from maxtext.m3.configs import glm5_3_flash_config as glm5_config
+from maxtext.m3.models.glm5_3_flash import glm5_config
 from maxtext.m3.models.glm5_3_flash import modeling_glm5_3_flash
 from tests.utils import glm5_test_utils
 from tests.utils import zero_gen_logits_checker
@@ -365,10 +364,8 @@ class Glm5CkptParityTest(parameterized.TestCase):
     """Initializes and loads matching weights between JAX and HuggingFace models in Hub format."""
     c, hf_c = _make_cfg(
         num_hidden_layers=num_layers,
-        scan_layers=scan_layers,
         dtype=dtype,
         weight_dtype=weight_dtype,
-        enable_debug_stats=enable_debug_stats,
     )
     hf_m = hf_model.Glm5NextTextModel(hf_c).to(torch.float32 if dtype == "float32" else torch.float64)
     hf_head = torch.nn.Linear(hf_c.hidden_size, hf_c.vocab_size, bias=False).to(
@@ -392,7 +389,13 @@ class Glm5CkptParityTest(parameterized.TestCase):
         num_experts=c.n_routed_experts,
         moe_intermediate_size=c.moe_intermediate_size,
     )
-    jax_m = modeling_glm5_3_flash.Glm5Model(c, rngs=nnx.Rngs(0), place_on_devices=False)
+    jax_m = modeling_glm5_3_flash.Glm5Model(
+        c,
+        rngs=nnx.Rngs(0),
+        place_on_devices=False,
+        scan_layers=scan_layers,
+        enable_debug_stats=enable_debug_stats,
+    )
     glm5_ckpt.load_hf_state_into_model(jax_m, hub_state, ignore_mtp_layer=True)
     return jax_m, hf_m, hf_head, hub_state
 
@@ -578,7 +581,7 @@ class Glm5CkptParityTest(parameterized.TestCase):
     out_no_debug = jax_m.forward_with_aux(tokens_jax, decoder_segment_ids=seg_ids_jax)
     self.assertNotIn("debug_stats", out_no_debug.aux)
 
-    jax_m.config = dataclasses.replace(jax_m.config, enable_debug_stats=True)
+    jax_m.enable_debug_stats = True
     out_with_debug = jax_m.forward_with_aux(tokens_jax, decoder_segment_ids=seg_ids_jax)
     self.assertIn("debug_stats", out_with_debug.aux)
     stats = out_with_debug.aux["debug_stats"]
@@ -625,7 +628,7 @@ class Glm5CkptParityTest(parameterized.TestCase):
     self.assertNotIn("layer_0_var", stats)
     self.assertNotIn(f"layer_{num_layers - 1}_mean", stats)
     self.assertNotIn(f"layer_{num_layers - 1}_var", stats)
-    expected_num_dsa = sum(1 for lt in jax_m.config.layer_types[:num_layers] if lt == "full_attention")
+    expected_num_dsa = sum(1 for lt in jax_m.config.resolved_layer_types[:num_layers] if lt == "full_attention")
     expected_num_moe = max(0, num_layers - jax_m.config.first_k_dense_replace)
     self.assertLen(stats["dsa_topk_indices"], expected_num_dsa)
     self.assertLen(stats["router_topk_indices"], expected_num_moe)
@@ -1117,8 +1120,8 @@ class Glm5CkptParityTest(parameterized.TestCase):
     )
     self.assertEqual(c.num_hidden_layers, 5)
     self.assertEqual(c.hidden_size, 4096)
-    self.assertEqual(c.mlp_clamp_limit, 10.0)
-    self.assertEqual(c.mlp_clamp_limit, hf_c.swiglu_limit)
+    self.assertEqual(c.swiglu_limit, 10.0)
+    self.assertEqual(c.swiglu_limit, hf_c.swiglu_limit)
     self.assertEqual(c.routed_scaling_factor, 2.5)
     self.assertEqual(c.routed_scaling_factor, hf_c.routed_scaling_factor)
     self.assertEqual(c.rms_norm_eps, 1e-5)
@@ -1127,17 +1130,17 @@ class Glm5CkptParityTest(parameterized.TestCase):
     self.assertEqual(c.linear_lower_bound, hf_c.linear_lower_bound)
 
     py_cfg = pyconfig.initialize(["", "src/maxtext/configs/base.yml", "model_name=glm5.3-flash"])
-    prod_yml_c = glm5_config.Glm5Config.from_maxtext_config(
+    prod_yml_c = glm5_config.Glm5ModelConfig.from_config(
         py_cfg,
         num_hidden_layers=num_layers,
-        dtype="float32",
-        weight_dtype="float32",
+        compute_dtype="float32",
+        param_dtype="float32",
         kda_implementation="xla",
     )
-    prod_default_c = glm5_config.Glm5Config(
+    prod_default_c = glm5_config.Glm5ModelConfig.glm5_3_flash(
         num_hidden_layers=num_layers,
-        dtype="float32",
-        weight_dtype="float32",
+        compute_dtype="float32",
+        param_dtype="float32",
         kda_implementation="xla",
     )
     arch_fields = (
@@ -1145,8 +1148,8 @@ class Glm5CkptParityTest(parameterized.TestCase):
         "hidden_size",
         "num_hidden_layers",
         "first_k_dense_replace",
-        "layer_types",
-        "indexer_types",
+        "resolved_layer_types",
+        "resolved_indexer_types",
         "linear_num_key_heads",
         "linear_num_value_heads",
         "linear_key_head_dim",
@@ -1160,7 +1163,6 @@ class Glm5CkptParityTest(parameterized.TestCase):
         "qk_nope_head_dim",
         "qk_rope_head_dim",
         "v_head_dim",
-        "rope_parameters",
         "use_indexer",
         "index_n_heads",
         "index_head_dim",
@@ -1177,11 +1179,11 @@ class Glm5CkptParityTest(parameterized.TestCase):
         "routed_scaling_factor",
         "norm_topk_prob",
         "scoring_func",
-        "mlp_clamp_limit",
-        "moe_lb_loss_weight",
-        "mhc_expansion_rate",
-        "mhc_sinkhorn_iters",
-        "mhc_eps",
+        "swiglu_limit",
+        "router_aux_loss_coef",
+        "hc_mult",
+        "hc_sinkhorn_iters",
+        "hc_eps",
         "rms_norm_eps",
         "num_nextn_predict_layers",
         "mtp_loss_scaling_factor",
@@ -1190,17 +1192,17 @@ class Glm5CkptParityTest(parameterized.TestCase):
       self.assertEqual(
           getattr(c, field_name),
           getattr(prod_yml_c, field_name),
-          f"Mismatch on {field_name} vs from_maxtext_config(glm5.3-flash.yml)",
+          f"Mismatch on {field_name} vs from_config(glm5.3-flash.yml)",
       )
       self.assertEqual(
           getattr(c, field_name),
           getattr(prod_default_c, field_name),
-          f"Mismatch on {field_name} vs Glm5Config()",
+          f"Mismatch on {field_name} vs Glm5ModelConfig.glm5_3_flash()",
       )
 
   def test_load_hf_model_from_fp8_slice_parity(self):
     """Verifies hermetic loading of FP8 slice via native FineGrainedFP8Config and parity with JAX."""
-    c, hf_c = _make_cfg(num_hidden_layers=4, scan_layers=False)
+    c, hf_c = _make_cfg(num_hidden_layers=4)
     _, hf_m, _, hub_state = self._prepare_model_and_hf_state(num_layers=4, scan_layers=False)
     text_cfg_dict = dict(hf_m.config.to_dict())
     vision_cfg_dict = {
@@ -1217,10 +1219,10 @@ class Glm5CkptParityTest(parameterized.TestCase):
     quantized_keys: set[str] = set()
     for k, v in hub_state.items():
       self.assertEqual(
-          _is_real_ckpt_fp8_quantized_key(k, c.layer_types),
+          _is_real_ckpt_fp8_quantized_key(k, c.resolved_layer_types),
           _is_real_ckpt_fp8_quantized_key(k, tuple(hf_c.layer_types)),
       )
-      if _is_real_ckpt_fp8_quantized_key(k, c.layer_types):
+      if _is_real_ckpt_fp8_quantized_key(k, c.resolved_layer_types):
         m, n = v.shape
         s = torch.full((math.ceil(m / 128), math.ceil(n / 128)), 1.25, dtype=torch.float32)
         exp_s = s.repeat_interleave(128, dim=0).repeat_interleave(128, dim=1)[:m, :n]
@@ -1285,7 +1287,7 @@ class Glm5CkptParityTest(parameterized.TestCase):
               msg=f"Parameter {p_name} has dtype {p.dtype}",
           )
 
-      jax_loaded = modeling_glm5_3_flash.Glm5Model(c, rngs=nnx.Rngs(0), place_on_devices=False)
+      jax_loaded = modeling_glm5_3_flash.Glm5Model(c, rngs=nnx.Rngs(0), place_on_devices=False, scan_layers=False)
       glm5_ckpt.load_hf_state_into_model(jax_loaded, hub_fp8, ignore_mtp_layer=True)
 
       np.testing.assert_allclose(
@@ -1822,8 +1824,8 @@ def _glm5_config_from_hf_text_config_dict(
     dtype: str,
     weight_dtype: str,
     kda_implementation: str,
-) -> tuple[glm5_config.Glm5Config, hf_cfg.Glm5NextTextConfig]:
-  """Constructs aligned Glm5Config and Glm5NextTextConfig with exhaustive field-by-field verification."""
+) -> tuple[glm5_config.Glm5ModelConfig, hf_cfg.Glm5NextTextConfig]:
+  """Constructs aligned Glm5ModelConfig and Glm5NextTextConfig with exhaustive field-by-field verification."""
   hf_kwargs: dict[str, Any] = {
       **text_cfg_dict,
       "num_hidden_layers": num_hidden_layers,
@@ -1834,16 +1836,16 @@ def _glm5_config_from_hf_text_config_dict(
     hf_kwargs["mlp_layer_types"] = list(text_cfg_dict["mlp_layer_types"][:num_hidden_layers])
   hf_c = hf_cfg.Glm5NextTextConfig(**hf_kwargs)
 
-  # Production Glm5Config.__post_init__ (in glm5_3_flash_config.py) validates
+  # Production Glm5ModelConfig validation checks
   # lt in {"linear_attention", "full_attention"}; HF Glm5NextTextConfig
   # names MLA layers "deepseek_sparse_attention" (or "indexed_attention" in
   # newer transformers). No production helper translates HF layer_types
   # strings, so map once here.
   maxtext_layer_types = tuple("full_attention" if lt in _HF_MLA_LAYER_TYPES else lt for lt in hf_c.layer_types)
 
-  # Note: rope_parameters, use_indexer, and mtp_loss_scaling_factor
-  # are MaxText-only fields in Glm5Config and do not exist in Glm5NextTextConfig or HF config.json.
-  c = glm5_config.Glm5Config(
+  # Note: use_indexer and mtp_loss_scaling_factor
+  # are MaxText-only fields in Glm5ModelConfig and do not exist in Glm5NextTextConfig or HF config.json.
+  c = glm5_config.Glm5ModelConfig.glm5_3_flash(
       vocab_size=hf_c.vocab_size,
       hidden_size=hf_c.hidden_size,
       num_hidden_layers=hf_c.num_hidden_layers,
@@ -1878,21 +1880,21 @@ def _glm5_config_from_hf_text_config_dict(
       routed_scaling_factor=hf_c.routed_scaling_factor,
       norm_topk_prob=hf_c.norm_topk_prob,
       scoring_func=hf_c.scoring_func,
-      mlp_clamp_limit=hf_c.swiglu_limit,
-      moe_lb_loss_weight=hf_c.router_aux_loss_coef,
-      mhc_expansion_rate=hf_c.hc_mult,
-      mhc_sinkhorn_iters=hf_c.hc_sinkhorn_iters,
-      mhc_eps=hf_c.hc_eps,
+      swiglu_limit=hf_c.swiglu_limit,
+      router_aux_loss_coef=hf_c.router_aux_loss_coef,
+      hc_mult=hf_c.hc_mult,
+      hc_sinkhorn_iters=hf_c.hc_sinkhorn_iters,
+      hc_eps=hf_c.hc_eps,
       rms_norm_eps=hf_c.rms_norm_eps,
       num_nextn_predict_layers=hf_c.num_nextn_predict_layers,
-      dtype=dtype,
-      weight_dtype=weight_dtype,
+      compute_dtype=dtype,
+      param_dtype=weight_dtype,
       kda_implementation=kda_implementation,
   )
 
   # Exhaustive shared architecture attribute equality check
-  assert c.mlp_clamp_limit == hf_c.swiglu_limit, f"{c.mlp_clamp_limit} != {hf_c.swiglu_limit}"
-  assert hf_c.mla_use_nope is True and c.rope_parameters is None
+  assert c.swiglu_limit == hf_c.swiglu_limit, f"{c.swiglu_limit} != {hf_c.swiglu_limit}"
+  assert hf_c.mla_use_nope is True and c.qk_rope_head_dim == 0
   assert (
       c.routed_scaling_factor == hf_c.routed_scaling_factor
   ), f"{c.routed_scaling_factor} != {hf_c.routed_scaling_factor}"
@@ -1903,17 +1905,19 @@ def _glm5_config_from_hf_text_config_dict(
   assert (
       c.linear_conv_kernel_dim == hf_c.linear_conv_kernel_dim
   ), f"{c.linear_conv_kernel_dim} != {hf_c.linear_conv_kernel_dim}"
-  assert c.mhc_expansion_rate == hf_c.hc_mult, f"{c.mhc_expansion_rate} != {hf_c.hc_mult}"
-  assert c.mhc_sinkhorn_iters == hf_c.hc_sinkhorn_iters, f"{c.mhc_sinkhorn_iters} != {hf_c.hc_sinkhorn_iters}"
-  assert c.mhc_eps == hf_c.hc_eps, f"{c.mhc_eps} != {hf_c.hc_eps}"
+  assert c.hc_mult == hf_c.hc_mult, f"{c.hc_mult} != {hf_c.hc_mult}"
+  assert c.hc_sinkhorn_iters == hf_c.hc_sinkhorn_iters, f"{c.hc_sinkhorn_iters} != {hf_c.hc_sinkhorn_iters}"
+  assert c.hc_eps == hf_c.hc_eps, f"{c.hc_eps} != {hf_c.hc_eps}"
   assert c.vocab_size == hf_c.vocab_size
   assert c.hidden_size == hf_c.hidden_size
   assert c.num_hidden_layers == hf_c.num_hidden_layers
   assert c.first_k_dense_replace == hf_c.first_k_dense_replace
-  assert ["full_attention" if lt in _HF_MLA_LAYER_TYPES else lt for lt in hf_c.layer_types] == list(c.layer_types)
+  assert ["full_attention" if lt in _HF_MLA_LAYER_TYPES else lt for lt in hf_c.layer_types] == list(
+      c.resolved_layer_types
+  )
   expected_mlp_layer_types = ["dense" if i < c.first_k_dense_replace else "sparse" for i in range(num_hidden_layers)]
   assert list(hf_c.mlp_layer_types) == expected_mlp_layer_types, f"{hf_c.mlp_layer_types} != {expected_mlp_layer_types}"
-  assert list(c.indexer_types) == list(hf_c.indexer_types)
+  assert list(c.resolved_indexer_types) == list(hf_c.indexer_types)
   assert c.num_attention_heads == hf_c.num_attention_heads
   assert c.num_key_value_heads == hf_c.num_key_value_heads
   assert c.q_lora_rank == hf_c.q_lora_rank
@@ -2118,7 +2122,7 @@ class Glm5RealSliceParityTest(absltest.TestCase):
       seg_ids = seg_ids_4096
       mask = mask_4096
 
-    c = dataclasses.replace(c, num_nextn_predict_layers=0, scan_layers=True, enable_debug_stats=True)
+    c = c.model_copy(update={"num_nextn_predict_layers": 0})
     self.assertEqual(c.hidden_size, text_cfg_dict["hidden_size"])
     self.assertEqual(c.intermediate_size, text_cfg_dict["intermediate_size"])
     self.assertEqual(c.num_attention_heads, text_cfg_dict["num_attention_heads"])
@@ -2131,7 +2135,13 @@ class Glm5RealSliceParityTest(absltest.TestCase):
     self.assertEqual(c.index_kpool, text_cfg_dict["index_kpool"])
 
     lazy_st = _LazySafetensorsMapping(slice_st_path)
-    jax_m = modeling_glm5_3_flash.Glm5Model(c, rngs=nnx.Rngs(0), place_on_devices=False)
+    jax_m = modeling_glm5_3_flash.Glm5Model(
+        c,
+        rngs=nnx.Rngs(0),
+        place_on_devices=False,
+        scan_layers=True,
+        enable_debug_stats=True,
+    )
     glm5_ckpt.load_hf_state_into_model(jax_m, lazy_st, ignore_mtp_layer=True)
     del lazy_st
     gc.collect()
@@ -2189,7 +2199,7 @@ class Glm5RealSliceParityTest(absltest.TestCase):
 
     results: dict[bool, dict[str, Any]] = {}
     for scan_layers in (True, False):
-      jax_m.config = dataclasses.replace(jax_m.config, scan_layers=scan_layers)
+      jax_m.scan_layers = scan_layers
 
       out = jax_m.forward_with_aux(jnp.array(tokens), decoder_segment_ids=jnp.array(seg_ids))
       single = [

@@ -22,12 +22,12 @@ import jax
 import jax.numpy as jnp
 from maxtext.common.common_types import MODEL_MODE_TRAIN
 from maxtext.configs import pyconfig
-from maxtext.m3.configs import glm5_3_flash_config
 from maxtext.m3.core.sharding import mesh_from_config
 from maxtext.m3.infra import offload as m3_offload
 from maxtext.m3.infra import remat as m3_remat
 from maxtext.m3.infra import scan as m3_scan
 from maxtext.m3 import models as m3_models
+from maxtext.m3.models.glm5_3_flash import glm5_config
 from maxtext.m3.models.glm5_3_flash import modeling_glm5_3_flash
 from maxtext.optimizers import optimizers
 from maxtext.utils import maxtext_muon_utils
@@ -322,7 +322,7 @@ class OptimizerMaskTest(parameterized.TestCase):
     self.assertIsNone(q38_no_r["decoder"]["cycles"]["qsa_3"]["mlp"]["gate"]["linear"]["kernel"])
 
     # 2. GLM-5.3-Flash stacked super_block stamps metadata, excludes _ape & norms, and keeps 2D indexer.wq_b flat.
-    glm_cfg = glm5_3_flash_config.Glm5Config.mini_config(
+    glm_cfg = glm5_config.Glm5ModelConfig.mini_config(
         vocab_size=256,
         hidden_size=64,
         intermediate_size=128,

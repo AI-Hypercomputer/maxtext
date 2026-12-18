@@ -15,7 +15,6 @@
 """Conformance spec for GLM-5.3-Flash (`m3/README.md` Invariants (1)-(7))."""
 
 from collections.abc import Mapping
-import dataclasses
 import functools
 import math
 
@@ -47,7 +46,7 @@ _BF16_RTOL = 5e-2
 # to Glm5 initializer_range=0.02 scale (matching Glm5Experts/Glm5HyperConnection).
 _MINI_RESIDUAL_PROJ_SCALE = 0.16
 
-_GLM5_MINI_CFG = glm5_3_flash.Glm5Config.mini_config(
+_GLM5_MINI_CFG = glm5_3_flash.Glm5ModelConfig.mini_config(
     vocab_size=_VOCAB_SIZE,
     hidden_size=64,
     num_hidden_layers=10,
@@ -70,22 +69,19 @@ _GLM5_MINI_CFG = glm5_3_flash.Glm5Config.mini_config(
     linear_num_value_heads=2,
     linear_key_head_dim=16,
     linear_value_head_dim=16,
-    mhc_expansion_rate=2,
-    mhc_sinkhorn_iters=1,
+    hc_mult=2,
+    hc_sinkhorn_iters=1,
     kda_implementation="xla",
-    dtype="float32",
-    weight_dtype="float32",
+    compute_dtype="float32",
+    param_dtype="float32",
 )
 
-_GLM5_MINI_BF16_CFG = dataclasses.replace(
-    _GLM5_MINI_CFG,
-    dtype="bfloat16",
-)
+_GLM5_MINI_BF16_CFG = glm5_3_flash.Glm5ModelConfig.from_config(_GLM5_MINI_CFG, compute_dtype="bfloat16")
 
-_GLM5_FULL_SCALE_CFG = glm5_3_flash.Glm5Config(
+_GLM5_FULL_SCALE_CFG = glm5_3_flash.Glm5ModelConfig.glm5_3_flash(
     kda_implementation="xla",
-    dtype="bfloat16",
-    weight_dtype="float32",
+    compute_dtype="bfloat16",
+    param_dtype="float32",
 )
 
 
@@ -109,7 +105,7 @@ def _scale_param_preserving_sharding(param: nnx.Param, scale: float) -> None:
 
 
 def _build_glm5_with_cfg(
-    base_cfg: glm5_3_flash.Glm5Config,
+    base_cfg: glm5_3_flash.Glm5ModelConfig,
     mesh: jax.sharding.Mesh,
     rngs: nnx.Rngs,
     scan_layers: bool,
@@ -126,18 +122,14 @@ def _build_glm5_with_cfg(
     raise ValueError(
         f"remat_policy must be 'none' or 'full', got {remat_policy!r}.",
     )
-  cfg = dataclasses.replace(
-      base_cfg,
-      scan_layers=scan_layers,
-      remat_policy=remat_policy,
-  )
   with jax.sharding.set_mesh(mesh):
     model = modeling_glm5_3_flash.Glm5Model(
-        cfg,
+        base_cfg,
         mesh=mesh,
         rngs=rngs,
         sharding=None,
         place_on_devices=True,
+        scan_layers=scan_layers,
     )
     # Bring synthetic embed_tokens (lecun_normal std=1/sqrt(H)) to unit RMS and
     # lecun_normal residual output projections to ~0.02 scale so 10-layer
@@ -194,22 +186,19 @@ def _build_glm5_full_scale_abstract_model(
 @functools.lru_cache(maxsize=None)
 def _cached_glm5_full_scale_abstract_model(use_tp: bool, scan_layers: bool, remat_policy: str) -> nnx.Module:
   """Memoized `nnx.eval_shape` of the full-scale `Glm5Model` keyed on `(use_tp, scan_layers, remat_policy)`."""
-  cfg = dataclasses.replace(
-      _GLM5_FULL_SCALE_CFG,
-      scan_layers=scan_layers,
-      remat_policy=remat_policy,
-  )
+  del remat_policy
   sharding = modeling_glm5_3_flash.Glm5Sharding(
       use_tp=use_tp,
       ep_size=1,
   )
   return nnx.eval_shape(
       lambda: modeling_glm5_3_flash.Glm5Model(
-          cfg,
+          _GLM5_FULL_SCALE_CFG,
           mesh=None,
           rngs=nnx.Rngs(0),
           sharding=sharding,
           place_on_devices=False,
+          scan_layers=scan_layers,
       )
   )
 
@@ -338,8 +327,7 @@ def make_glm5_3_flash_conformance_spec() -> spec.ConformanceSpec:
           ),
           spec.CheckId.PACKING_AND_PADDING_ISOLATION: spec.SkipDeclaration(
               spec.SkipStatus.NOT_APPLICABLE,
-              "Glm5Model (glm5_3_flash_config.py:36-42, 131;"
-              " modeling_glm5_3_flash.py:779) supports unpacked {0, 1}"
+              "Glm5Model (modeling_glm5_3_flash.py) supports unpacked {0, 1}"
               " decoder_segment_ids only (multi-document packing with"
               " segment_ids > 1 is not yet implemented; b/585591392).",
           ),

@@ -498,6 +498,14 @@ def validate_training_config(
     train_cfg: Frozen `TrainingConfig` for the training run.
     mesh_shape: Optional `{axis_name: size}` mapping (e.g. `mesh.shape`) for MoE kernel and divisibility checks.
   """
+  if train_cfg.data.packing and not model_cfg.supports_packing():
+    raise ValueError(f"{type(model_cfg).__name__} does not support sequence packing (data.packing=True).")
+  if train_cfg.routed_bias_update_rate != 0.0 and not model_cfg.supports_routed_bias_update():
+    raise ValueError(
+        f"{type(model_cfg).__name__} does not support routed_bias_update_rate != 0 "
+        f"(got {train_cfg.routed_bias_update_rate})."
+    )
+
   if train_cfg.num_vocab_tiling > 1:
     tokens_per_device = train_cfg.per_device_batch_size * train_cfg.max_target_length
     if not tokens_per_device.is_integer() or int(tokens_per_device) % train_cfg.num_vocab_tiling != 0:

@@ -17,7 +17,6 @@
 # pylint: disable=protected-access
 
 import contextlib
-import dataclasses
 import importlib
 import importlib.util
 import io
@@ -34,7 +33,7 @@ import jax
 import jax.numpy as jnp
 from maxtext.configs import pyconfig
 from maxtext.m3 import models as m3_models
-from maxtext.m3.configs import glm5_3_flash_config as glm5_config
+from maxtext.m3.models.glm5_3_flash import glm5_config
 from maxtext.m3.models.glm5_3_flash import glm5_flops
 from maxtext.m3.models.glm5_3_flash import glm5_train
 from maxtext.m3.models.glm5_3_flash import modeling_glm5_3_flash
@@ -67,8 +66,38 @@ pytestmark = [
 _RUN_TPU_TRAIN_TEST = flags.DEFINE_bool("run_tpu_train_test", False, "Whether to run TPU training test.")
 
 
-class _TrainConfig(glm5_config.Glm5Config, types.SimpleNamespace):
-  """MaxText-style config inheriting from Glm5Config and SimpleNamespace."""
+def _glm5_to_pyconfig_namespace(
+    model_cfg: glm5_config.Glm5ModelConfig,
+    *,
+    scan_layers: bool = True,
+    remat_policy: str = "full",
+    packing: bool = False,
+    num_vocab_tiling: int = 1,
+    **extra: Any,
+) -> types.SimpleNamespace:
+  """Builds a MaxText-style pyconfig namespace from a `Glm5ModelConfig`."""
+  cfg_dict = dict(model_cfg.to_pyconfig_dict() or {})
+  cfg_dict.update(model_cfg.model_dump())
+  for py_k, field in glm5_config.Glm5ModelConfig.PYCONFIG_KEYS.items():
+    derived = py_k[len("base_") :] if py_k.startswith("base_") else py_k
+    cfg_dict[derived] = getattr(model_cfg, field)
+  cfg_dict.update(
+      model_name=model_cfg.model_name or "glm5.3-flash",
+      dtype=model_cfg.compute_dtype.value if hasattr(model_cfg.compute_dtype, "value") else model_cfg.compute_dtype,
+      weight_dtype=model_cfg.param_dtype.value if hasattr(model_cfg.param_dtype, "value") else model_cfg.param_dtype,
+      scan_layers=scan_layers,
+      remat_policy=remat_policy,
+      packing=packing,
+      num_vocab_tiling=num_vocab_tiling,
+      use_m3_model=True,
+      quantization="",
+      capacity_factor=-1.0,
+      ragged_buffer_factor=-1.0,
+      moe_dropless_buffer_factor=-1.0,
+      use_ragged_sort=False,
+  )
+  cfg_dict.update(extra)
+  return types.SimpleNamespace(**cfg_dict)
 
 
 def _make_train_cfg(
@@ -78,43 +107,23 @@ def _make_train_cfg(
     dtype: str = "float32",
     weight_dtype: str = "float32",
     **overrides: Any,
-) -> _TrainConfig:
-  """Constructs a compact Glm5Config using shared glm5_test_utils._make_cfg."""
+) -> types.SimpleNamespace:
+  """Constructs a compact MaxText-style config namespace using shared glm5_test_utils._make_cfg."""
   base_cfg, _ = glm5_test_utils._make_cfg(
       num_hidden_layers=num_hidden_layers,
-      scan_layers=scan_layers,
       dtype=dtype,
       weight_dtype=weight_dtype,
   )
-  cfg_dict = dataclasses.asdict(base_cfg)
-  cfg_dict.update(overrides)
-  cfg_dict["remat_policy"] = remat_policy
-
-  renames = {
-      "emb_dim": "hidden_size",
-      "num_decoder_layers": "num_hidden_layers",
-      "num_query_heads": "num_attention_heads",
-      "num_kv_heads": "num_key_value_heads",
-      "mlp_dim": "intermediate_size",
-      "moe_mlp_dim": "moe_intermediate_size",
-      "first_num_dense_layers": "first_k_dense_replace",
-      "num_experts": "n_routed_experts",
-      "shared_experts": "n_shared_experts",
-      "normalization_layer_epsilon": "rms_norm_eps",
-      "indexer_n_heads": "index_n_heads",
-      "indexer_head_dim": "index_head_dim",
-      "indexer_topk": "index_topk",
-      "routed_score_func": "scoring_func",
-      "n_routing_groups": "n_group",
-      "topk_routing_group": "topk_group",
-      "sinkhorn_iterations": "mhc_sinkhorn_iters",
-      "mtp_num_layers": "num_nextn_predict_layers",
-  }
-  cfg = _TrainConfig(**cfg_dict)
-  for maxtext_name, glm_name in renames.items():
-    object.__setattr__(cfg, maxtext_name, getattr(cfg, glm_name))
-  object.__setattr__(cfg, "use_m3_model", True)
-  return cfg
+  runtime_keys = {"packing", "num_vocab_tiling", "routed_bias_update_rate", "enable_debug_stats"}
+  arch_overrides = {k: v for k, v in overrides.items() if k not in runtime_keys}
+  extra = {k: v for k, v in overrides.items() if k in runtime_keys}
+  model_cfg = glm5_config.Glm5ModelConfig.from_config(base_cfg, **arch_overrides) if arch_overrides else base_cfg
+  return _glm5_to_pyconfig_namespace(
+      model_cfg,
+      scan_layers=scan_layers,
+      remat_policy=remat_policy,
+      **extra,
+  )
 
 
 class Glm5TrainTest(absltest.TestCase):
@@ -303,7 +312,7 @@ class Glm5TrainTest(absltest.TestCase):
 
     # Verify non-unit non-zero mask values binarize identically in untiled & tiled modes
     for tiling in (1, 2):
-      cfg_t = dataclasses.replace(cfg, num_vocab_tiling=tiling)
+      cfg_t = types.SimpleNamespace(**{**vars(cfg), "num_vocab_tiling": tiling})
       m_t = modeling_glm5_3_flash.create_glm5_3_flash_model(cfg_t, rngs=nnx.Rngs(0))
       loss_unit, aux_unit = modeling_glm5_3_flash.compute_glm5_loss(
           m_t,
@@ -516,9 +525,11 @@ class Glm5TrainTest(absltest.TestCase):
       )
 
   def test_f16_validate_no_packing(self):
-    """Verifies F16 no-packing enforcement on Glm5Config and validate_no_packing."""
+    """Verifies F16 no-packing enforcement on Glm5Model and validate_no_packing."""
     with self.assertRaises(ValueError):
-      _make_train_cfg(remat_policy="none", packing=True)
+      modeling_glm5_3_flash.create_glm5_3_flash_model(
+          _make_train_cfg(remat_policy="none", packing=True), rngs=nnx.Rngs(0)
+      )
     with self.assertRaises(ValueError):
       modeling_glm5_3_flash.validate_no_packing(np.array([[1, 1, 2, 2]]))
 
@@ -711,28 +722,28 @@ class Glm5TrainTest(absltest.TestCase):
     target_mask = jnp.array([[1, 1, 1, 1, 0, 1, 1, 0]], dtype=jnp.int32)
 
     # 1. Untiled (num_vocab_tiling=1)
-    object.__setattr__(model.config, "num_vocab_tiling", 1)
+    model.num_vocab_tiling = 1
     (loss_1, aux_1), grads_1 = nnx.value_and_grad(
         lambda m: modeling_glm5_3_flash.compute_glm5_loss(m, tokens, target_tokens, target_mask, is_train=True),
         has_aux=True,
     )(model)
 
     # 2. Tiled with 2 chunks
-    object.__setattr__(model.config, "num_vocab_tiling", 2)
+    model.num_vocab_tiling = 2
     (loss_2, aux_2), grads_2 = nnx.value_and_grad(
         lambda m: modeling_glm5_3_flash.compute_glm5_loss(m, tokens, target_tokens, target_mask, is_train=True),
         has_aux=True,
     )(model)
 
     # 3. Tiled with 4 chunks
-    object.__setattr__(model.config, "num_vocab_tiling", 4)
+    model.num_vocab_tiling = 4
     (loss_4, aux_4), grads_4 = nnx.value_and_grad(
         lambda m: modeling_glm5_3_flash.compute_glm5_loss(m, tokens, target_tokens, target_mask, is_train=True),
         has_aux=True,
     )(model)
 
     # Reset
-    object.__setattr__(model.config, "num_vocab_tiling", 1)
+    model.num_vocab_tiling = 1
 
     np.testing.assert_allclose(float(loss_1), float(loss_2), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(float(loss_1), float(loss_4), rtol=1e-5, atol=1e-5)
@@ -763,10 +774,10 @@ class Glm5TrainTest(absltest.TestCase):
       np.testing.assert_allclose(np.asarray(g1), np.asarray(g4), rtol=1e-4, atol=1e-4)
 
     # Indivisible tile count raises ValueError
-    object.__setattr__(model.config, "num_vocab_tiling", 3)
+    model.num_vocab_tiling = 3
     with self.assertRaises(ValueError):
       modeling_glm5_3_flash.compute_glm5_loss(model, tokens, target_tokens, target_mask, is_train=True)
-    object.__setattr__(model.config, "num_vocab_tiling", 1)
+    model.num_vocab_tiling = 1
 
   def test_vocab_tiling_remat_saves_no_vocab_sized_residuals(self):
     """P2b-16: Verifies scan remat in tiled cross entropy saves no vocab-sized residuals in backward pass."""
@@ -895,7 +906,7 @@ class Glm5TrainTest(absltest.TestCase):
 
   def test_exact_flop_breakdown(self):
     """Verifies exact FLOP equation with and without MTP."""
-    # Independent hand derivation for Glm5Config() (B=1, S=4096, grad_accum=1, mtp_num_layers=1):
+    # Independent hand derivation for Glm5ModelConfig.glm5_3_flash() (B=1, S=4096, grad_accum=1, mtp_num_layers=1):
     # - Forward learnable weights:
     #   unembedding 5.19691042816 + mHC 0.33822867456 + dense FFN 3.710851743744
     #   + MoE FFN 78.333761028096 + KDA weights 38.359963533312 + MLA weights 10.582799417344
@@ -911,40 +922,13 @@ class Glm5TrainTest(absltest.TestCase):
     # - Total training TFLOPs = 453.754704887808 (453.755 TFLOPs;
     #   vs 455.639 TFLOPs before 1.884 TFLOPs 1x-indexer correction).
     # - Forward FLOPs/token = 151.879707262976 * 1e12 / 4096 = 37.080 GFLOP/token.
-    base_glm = glm5_config.Glm5Config()
-    cfg_dict = {f.name: getattr(base_glm, f.name) for f in dataclasses.fields(base_glm)}
-    renames = {
-        "hidden_size": "emb_dim",
-        "num_hidden_layers": "num_decoder_layers",
-        "num_attention_heads": "num_query_heads",
-        "num_key_value_heads": "num_kv_heads",
-        "intermediate_size": "mlp_dim",
-        "moe_intermediate_size": "moe_mlp_dim",
-        "first_k_dense_replace": "first_num_dense_layers",
-        "n_routed_experts": "num_experts",
-        "n_shared_experts": "shared_experts",
-        "rms_norm_eps": "normalization_layer_epsilon",
-        "index_n_heads": "indexer_n_heads",
-        "index_head_dim": "indexer_head_dim",
-        "index_topk": "indexer_topk",
-        "scoring_func": "routed_score_func",
-        "n_group": "n_routing_groups",
-        "topk_group": "topk_routing_group",
-        "mhc_sinkhorn_iters": "sinkhorn_iterations",
-        "num_nextn_predict_layers": "mtp_num_layers",
-        "moe_lb_loss_weight": "load_balance_loss_weight",
-        "mlp_clamp_limit": "mlp_activations_limit",
-    }
-    for glm_k, maxtext_k in renames.items():
-      cfg_dict[maxtext_k] = cfg_dict[glm_k]
-    cfg_dict.update(
-        model_name="glm5.3-flash",
-        use_m3_model=True,
+    base_glm = glm5_config.Glm5ModelConfig.glm5_3_flash()
+    cfg = _glm5_to_pyconfig_namespace(
+        base_glm,
         per_device_batch_size=1,
         max_target_length=4096,
         gradient_accumulation_steps=1,
     )
-    cfg = types.SimpleNamespace(**cfg_dict)
 
     tflops, weight_tflops, attn_tflops = glm5_flops.calculate_glm5_3_flash_tflops_per_device(cfg, log=False)
     self.assertAlmostEqual(tflops, 453.755, places=3)
@@ -966,7 +950,7 @@ class Glm5TrainTest(absltest.TestCase):
     # - Total MTP training delta = 24.896851673088 + 1.236950581248 + 0.078517370880
     #   = 26.212319625216 TFLOPs (26.212 TFLOPs, 5.78% of 453.755 TFLOPs, matching ~5.8% MTP share).
     # - Therefore tflops_no_mtp = 453.754704887808 - 26.212319625216 = 427.542385262592 TFLOPs (427.542 at places=3).
-    cfg_no_mtp = types.SimpleNamespace(**cfg_dict)
+    cfg_no_mtp = types.SimpleNamespace(**vars(cfg))
     cfg_no_mtp.num_nextn_predict_layers = 0
     cfg_no_mtp.mtp_num_layers = 0
     tflops_no_mtp, weight_no_mtp, attn_no_mtp = glm5_flops.calculate_glm5_3_flash_tflops_per_device(cfg_no_mtp, log=False)
@@ -976,14 +960,14 @@ class Glm5TrainTest(absltest.TestCase):
     self.assertGreater(attn_tflops, attn_no_mtp)
 
     # Test indexer 1.0x forward-only FLOP counting (P2-50)
-    cfg_no_idx = types.SimpleNamespace(**cfg_dict)
+    cfg_no_idx = types.SimpleNamespace(**vars(cfg))
     cfg_no_idx.use_indexer = False
     _, weight_no_idx, _ = glm5_flops.calculate_glm5_3_flash_tflops_per_device(cfg_no_idx, log=False)
     b_dim = cfg.per_device_batch_size
     s_dim = cfg.max_target_length
     batch_len = b_dim * s_dim
-    glm_cfg = glm5_config.Glm5Config.from_maxtext_config(cfg)
-    num_mla_layers = sum(1 for lt in glm_cfg.layer_types if lt == "full_attention")
+    glm_cfg = glm5_config.Glm5ModelConfig.from_config(cfg)
+    num_mla_layers = sum(1 for lt in glm_cfg.resolved_layer_types if lt == "full_attention")
     total_mla = num_mla_layers + glm_cfg.num_nextn_predict_layers
     expected_indexer_proj = (
         2
@@ -1001,39 +985,14 @@ class Glm5TrainTest(absltest.TestCase):
     """Verifies GLM-5.3-Flash FLOP equation produces positive deterministic TFLOPs."""
     self.assertIn("glm5.3-flash", m3_models.MODEL_FLOPS_REGISTRY)
     base_glm = _make_train_cfg(num_hidden_layers=45, scan_layers=True, remat_policy="none")
-    cfg_dict = {f.name: getattr(base_glm, f.name) for f in dataclasses.fields(base_glm)}
-    renames = {
-        "hidden_size": "emb_dim",
-        "num_hidden_layers": "num_decoder_layers",
-        "num_attention_heads": "num_query_heads",
-        "num_key_value_heads": "num_kv_heads",
-        "intermediate_size": "mlp_dim",
-        "moe_intermediate_size": "moe_mlp_dim",
-        "first_k_dense_replace": "first_num_dense_layers",
-        "n_routed_experts": "num_experts",
-        "n_shared_experts": "shared_experts",
-        "rms_norm_eps": "normalization_layer_epsilon",
-        "index_n_heads": "indexer_n_heads",
-        "index_head_dim": "indexer_head_dim",
-        "index_topk": "indexer_topk",
-        "scoring_func": "routed_score_func",
-        "n_group": "n_routing_groups",
-        "topk_group": "topk_routing_group",
-        "mhc_sinkhorn_iters": "sinkhorn_iterations",
-        "num_nextn_predict_layers": "mtp_num_layers",
-        "moe_lb_loss_weight": "load_balance_loss_weight",
-        "mlp_clamp_limit": "mlp_activations_limit",
-    }
-    for glm_k, maxtext_k in renames.items():
-      cfg_dict[maxtext_k] = cfg_dict[glm_k]
-    cfg_dict.update(
-        model_name="glm5.3-flash",
-        use_m3_model=True,
-        per_device_batch_size=2,
-        max_target_length=2048,
-        gradient_accumulation_steps=1,
+    cfg = types.SimpleNamespace(
+        **{
+            **vars(base_glm),
+            "per_device_batch_size": 2,
+            "max_target_length": 2048,
+            "gradient_accumulation_steps": 1,
+        }
     )
-    cfg = types.SimpleNamespace(**cfg_dict)
 
     tflops, weight_tflops, attn_tflops = glm5_flops.calculate_glm5_3_flash_tflops_per_device(cfg, log=False)
     self.assertGreater(tflops, 0.0)
@@ -1050,47 +1009,19 @@ class Glm5TrainTest(absltest.TestCase):
       self,
   ):
     """Verifies FLOP calculation when s_dim <= index_topk and index_kpool_always_select_tail=False (T50)."""
-    base_glm = glm5_config.Glm5Config()
-    cfg_dict = {f.name: getattr(base_glm, f.name) for f in dataclasses.fields(base_glm)}
-    renames = {
-        "hidden_size": "emb_dim",
-        "num_hidden_layers": "num_decoder_layers",
-        "num_attention_heads": "num_query_heads",
-        "num_key_value_heads": "num_kv_heads",
-        "intermediate_size": "mlp_dim",
-        "moe_intermediate_size": "moe_mlp_dim",
-        "first_k_dense_replace": "first_num_dense_layers",
-        "n_routed_experts": "num_experts",
-        "n_shared_experts": "shared_experts",
-        "rms_norm_eps": "normalization_layer_epsilon",
-        "index_n_heads": "indexer_n_heads",
-        "index_head_dim": "indexer_head_dim",
-        "index_topk": "indexer_topk",
-        "scoring_func": "routed_score_func",
-        "n_group": "n_routing_groups",
-        "topk_group": "topk_routing_group",
-        "mhc_sinkhorn_iters": "sinkhorn_iterations",
-        "num_nextn_predict_layers": "mtp_num_layers",
-        "moe_lb_loss_weight": "load_balance_loss_weight",
-        "mlp_clamp_limit": "mlp_activations_limit",
-    }
-    for glm_k, maxtext_k in renames.items():
-      cfg_dict[maxtext_k] = cfg_dict[glm_k]
-    cfg_dict.update(
-        model_name="glm5.3-flash",
-        use_m3_model=True,
+    base_glm = glm5_config.Glm5ModelConfig.glm5_3_flash(index_kpool_always_select_tail=False)
+    cfg = _glm5_to_pyconfig_namespace(
+        base_glm,
         per_device_batch_size=1,
         max_target_length=128,  # s_dim <= index_topk (2048)
         gradient_accumulation_steps=1,
-        index_kpool_always_select_tail=False,
     )
-    cfg = types.SimpleNamespace(**cfg_dict)
     tflops, weight_tflops, attn_tflops = glm5_flops.calculate_glm5_3_flash_tflops_per_device(cfg, log=False)
     self.assertGreater(tflops, 0.0)
     self.assertGreater(weight_tflops, 0.0)
     self.assertGreater(attn_tflops, 0.0)
 
-    cfg_no_idx = types.SimpleNamespace(**cfg_dict)
+    cfg_no_idx = types.SimpleNamespace(**vars(cfg))
     cfg_no_idx.use_indexer = False
     tflops_no_idx, weight_no_idx, _ = glm5_flops.calculate_glm5_3_flash_tflops_per_device(cfg_no_idx, log=False)
     self.assertGreater(weight_tflops, weight_no_idx)

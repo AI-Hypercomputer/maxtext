@@ -409,6 +409,22 @@ class TrainingConfigTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "num_experts"):
       validate_training_config(moe, valid_train, mesh_shape={"expert": 3})
 
+    class _NoPackOrRburConfig(_StubDenseConfig):
+
+      def supports_packing(self) -> bool:
+        return False
+
+      def supports_routed_bias_update(self) -> bool:
+        return False
+
+    with self.assertRaisesRegex(ValueError, "sequence packing"):
+      validate_training_config(_NoPackOrRburConfig(), TrainingConfig(data={"packing": True}))
+    with self.assertRaisesRegex(ValueError, "routed_bias_update_rate"):
+      validate_training_config(
+          _NoPackOrRburConfig(), TrainingConfig(data={"packing": False}, routed_bias_update_rate=0.01)
+      )
+    validate_training_config(_NoPackOrRburConfig(), TrainingConfig(data={"packing": False}))
+
   def test_defaults_match_base_yml(self):
     with open(os.path.join(maxtext_globals.MAXTEXT_CONFIGS_DIR, "base.yml"), encoding="utf-8") as f:
       base = yaml.safe_load(f)

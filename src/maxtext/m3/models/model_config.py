@@ -111,6 +111,14 @@ class ModelConfig(BaseModel):
     """Whether this family resolves `sharding_from_config(config)` (`MODEL_SHARDING_PRESET_SUPPORT`)."""
     return False
 
+  def supports_packing(self) -> bool:
+    """Whether this family supports multi-document sequence packing (`decoder_segment_ids > 1`)."""
+    return True
+
+  def supports_routed_bias_update(self) -> bool:
+    """Whether this family supports auxiliary-loss-free `RouterBias` updates (`routed_bias_update_rate > 0`)."""
+    return True
+
   def mesh_divisibility_constraints(self) -> dict[str, dict[str, int]]:
     """Returns `{mesh_axis: {field_name: value}}` dims that must divide evenly by that mesh axis size.
 
@@ -155,18 +163,8 @@ class ModelConfig(BaseModel):
     return out
 
   @classmethod
-  def from_config(cls, config: Any) -> "ModelConfig":
-    """Returns `config` if it is a `cls`, else a `cls` read from a `MaxTextConfig`-style object via `PYCONFIG_KEYS`.
-
-    Also reads `model_name`, `dtype` (`compute_dtype`), `weight_dtype` (`param_dtype`), and `param_scan_axis`. A key
-    that is absent or None on `config` keeps the field default; for a required field it takes the `MaxTextConfig`
-    default, as `pyconfig` would. Transitional, like `PYCONFIG_KEYS`.
-    """
-    if isinstance(config, cls):
-      return config
-    if isinstance(config, ModelConfig):
-      # Another family's config has none of the `pyconfig` keys, so reading it would silently build defaults.
-      raise TypeError(f"{cls.__name__}.from_config got a {type(config).__name__}; pass a {cls.__name__} or a pyconfig.")
+  def _extract_pyconfig_kwargs(cls, config: Any) -> dict[str, Any]:
+    """Reads `PYCONFIG_KEYS` plus common model fields from a `MaxTextConfig`-style object."""
     from maxtext.configs.types import MaxTextConfig  # pylint: disable=import-outside-toplevel
 
     keys = {
@@ -195,6 +193,25 @@ class ModelConfig(BaseModel):
       if key in PYCONFIG_NONE_VALUES and value == PYCONFIG_NONE_VALUES[key]:
         value = None
       kwargs[field] = value
+    return kwargs
+
+  @classmethod
+  def from_config(cls, config: Any, **overrides: Any) -> "ModelConfig":
+    """Returns `config` if it is a `cls` (with optional validated `overrides`), else reads a `MaxTextConfig`-style object.
+
+    Also reads `model_name`, `dtype` (`compute_dtype`), `weight_dtype` (`param_dtype`), and `param_scan_axis`. A key
+    that is absent or None on `config` keeps the field default; for a required field it takes the `MaxTextConfig`
+    default, as `pyconfig` would. Transitional, like `PYCONFIG_KEYS`.
+    """
+    if isinstance(config, cls):
+      if not overrides:
+        return config
+      return type(config).model_validate({**config.model_dump(round_trip=True), **overrides})
+    if isinstance(config, ModelConfig):
+      # Another family's config has none of the `pyconfig` keys, so reading it would silently build defaults.
+      raise TypeError(f"{cls.__name__}.from_config got a {type(config).__name__}; pass a {cls.__name__} or a pyconfig.")
+    kwargs = cls._extract_pyconfig_kwargs(config)
+    kwargs.update(overrides)
     return cls(**kwargs)
 
   @classmethod

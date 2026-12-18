@@ -258,7 +258,7 @@ class PyconfigBridgeTest(absltest.TestCase):
     # `Glm5ModelConfig.param_scan_axis` is fixed at 0 (matches `Glm5Model`'s axis-0 superblock scan).
     glm_default, _ = from_pyconfig(self._init_cfg("model_name=glm5.3-flash"))
     self.assertIsInstance(glm_default, Glm5ModelConfig)
-    self.assertEqual((glm_default.param_scan_axis, glm_default.to_glm5_config().param_scan_axis), (0, 0))
+    self.assertEqual(glm_default.param_scan_axis, 0)
     with self.assertRaisesRegex(ConfigMigrationError, "param_scan_axis"):
       from_pyconfig(self._init_cfg("model_name=glm5.3-flash", "override_model_config=true", "param_scan_axis=1"))
 
@@ -563,10 +563,22 @@ class PyconfigBridgeTest(absltest.TestCase):
     _, partial_qwen_train = from_pyconfig(partial_qwen)
     self.assertIsNone(partial_qwen_train.moe.kernel)
     partial_glm = pytypes.SimpleNamespace(
-        model_name="glm5.3-flash", model_fields_set=set(), use_gmm_v2=True, opt_type="adamw"
+        model_name="glm5.3-flash", model_fields_set=set(), use_gmm_v2=True, packing=False, opt_type="adamw"
     )
     _, partial_glm_train = from_pyconfig(partial_glm)
     self.assertIsNone(partial_glm_train.moe.kernel)
+    with self.assertRaisesRegex(ConfigMigrationError, "sequence packing"):
+      from_pyconfig(self._init_cfg("model_name=glm5.3-flash", "override_model_config=true", "packing=true"))
+    with self.assertRaisesRegex(ConfigMigrationError, "routed_bias_update_rate"):
+      from_pyconfig(
+          pytypes.SimpleNamespace(
+              model_name="glm5.3-flash",
+              model_fields_set=set(),
+              packing=False,
+              routed_bias_update_rate=0.01,
+              opt_type="adamw",
+          )
+      )
     yaml_bad_gmm_v2 = pytypes.SimpleNamespace(
         model_name="qwen3-30b-a3b",
         model_fields_set=set(),

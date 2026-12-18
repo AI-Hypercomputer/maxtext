@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import itertools
 import math
 import os
@@ -29,8 +28,9 @@ from absl.testing import absltest
 from flax import nnx
 import jax
 import jax.numpy as jnp
-from maxtext.m3.configs import glm5_3_flash_config as glm5_config
+from maxtext.m3.configs.moe_config import MoEConfig
 from maxtext.m3.core import sharding as m3_sharding
+from maxtext.m3.models.glm5_3_flash import glm5_config
 from maxtext.m3.models.glm5_3_flash import modeling_glm5_3_flash
 import numpy as np
 import pytest
@@ -76,17 +76,17 @@ class Glm5MoeTest(absltest.TestCase):
   def _assert_allclose(self, a, b, atol=1e-5, rtol=1e-5):
     np.testing.assert_allclose(np.array(a), np.array(b), atol=atol, rtol=rtol)
 
-  def _mini_cfg(self) -> glm5_config.Glm5Config:
-    return glm5_config.Glm5Config.mini_config(
+  def _mini_cfg(self) -> glm5_config.Glm5ModelConfig:
+    return glm5_config.Glm5ModelConfig.mini_config(
         hidden_size=64,
         intermediate_size=128,
         moe_intermediate_size=32,
         n_routed_experts=8,
         num_experts_per_tok=2,
-        dtype="float32",
+        compute_dtype="float32",
     )
 
-  def _hf_cfg(self, c: glm5_config.Glm5Config) -> hf_cfg.Glm5NextTextConfig:
+  def _hf_cfg(self, c: glm5_config.Glm5ModelConfig) -> hf_cfg.Glm5NextTextConfig:
     return hf_cfg.Glm5NextTextConfig(
         hidden_size=c.hidden_size,
         intermediate_size=c.intermediate_size,
@@ -97,7 +97,7 @@ class Glm5MoeTest(absltest.TestCase):
         topk_group=c.topk_group,
         norm_topk_prob=c.norm_topk_prob,
         routed_scaling_factor=c.routed_scaling_factor,
-        swiglu_limit=c.mlp_clamp_limit,
+        swiglu_limit=c.swiglu_limit,
     )
 
   def _copy_mlp(self, hf_m: hf_model.Glm5NextTextMLP, jax_m: modeling_glm5_3_flash.Glm5MLP):
@@ -109,7 +109,7 @@ class Glm5MoeTest(absltest.TestCase):
       self,
       hf_m: hf_model.Glm5NextTextMoE,
       jax_m: modeling_glm5_3_flash.Glm5MoE,
-      cfg: glm5_config.Glm5Config,
+      cfg: glm5_config.Glm5ModelConfig,
   ):
     """Copies HuggingFace MoE weights into JAX Glm5MoE module."""
     self._copy_mlp(hf_m.shared_experts, jax_m.shared_experts)
@@ -218,14 +218,14 @@ class Glm5MoeTest(absltest.TestCase):
 
   def test_moe_bfloat16_fp32_combine(self):
     """Verifies that bfloat16 Glm5MoE accumulates weighted combine in float32."""
-    cfg = glm5_config.Glm5Config.mini_config(
+    cfg = glm5_config.Glm5ModelConfig.mini_config(
         hidden_size=64,
         intermediate_size=128,
         moe_intermediate_size=32,
         n_routed_experts=8,
         num_experts_per_tok=5,
-        dtype="bfloat16",
-        weight_dtype="float32",
+        compute_dtype="bfloat16",
+        param_dtype="float32",
     )
     jax_moe = modeling_glm5_3_flash.Glm5MoE(cfg, rngs=nnx.Rngs(0))
     x = jax.random.normal(jax.random.PRNGKey(42), (2, 4, cfg.hidden_size), dtype=jnp.bfloat16)
@@ -267,7 +267,7 @@ class Glm5MoeTest(absltest.TestCase):
 
   def test_moe_grouped_routing_parity(self):
     """Verifies forward and backward parity for n_group=4, topk_group=2 with non-zero router bias."""
-    cfg = glm5_config.Glm5Config.mini_config(
+    cfg = glm5_config.Glm5ModelConfig.mini_config(
         hidden_size=64,
         intermediate_size=128,
         moe_intermediate_size=32,
@@ -275,7 +275,7 @@ class Glm5MoeTest(absltest.TestCase):
         num_experts_per_tok=4,
         n_group=4,
         topk_group=2,
-        dtype="float32",
+        compute_dtype="float32",
     )
     hf_moe = hf_model.Glm5NextTextMoE(self._hf_cfg(cfg)).to(torch.float32)
     with torch.no_grad():
@@ -362,7 +362,7 @@ class Glm5MoeTest(absltest.TestCase):
 
     # Constructor guard: scoring_func
     with self.assertRaisesRegex(ValueError, "must be 'sigmoid'"):
-      modeling_glm5_3_flash.Glm5TopkRouter(dataclasses.replace(cfg, scoring_func="softmax"), rngs=nnx.Rngs(0))
+      modeling_glm5_3_flash.Glm5TopkRouter(cfg.model_copy(update={"scoring_func": "softmax"}), rngs=nnx.Rngs(0))
 
     # Dense einsum reference parity for Glm5Experts
     exp_test = modeling_glm5_3_flash.Glm5Experts(cfg, rngs=nnx.Rngs(1))
@@ -384,8 +384,8 @@ class Glm5MoeTest(absltest.TestCase):
         e_idx = int(topk_idx[n, k_i])
         w_gu = gu_arr[e_idx]  # [H, 2, I]
         gu_val = np.einsum("h,hti->ti", np.array(x_test[n]), np.array(w_gu))
-        gate = np.minimum(gu_val[0], cfg.mlp_clamp_limit)
-        up = np.clip(gu_val[1], -cfg.mlp_clamp_limit, cfg.mlp_clamp_limit)
+        gate = np.minimum(gu_val[0], cfg.swiglu_limit)
+        up = np.clip(gu_val[1], -cfg.swiglu_limit, cfg.swiglu_limit)
         act = (gate / (1.0 + np.exp(-gate))) * up  # silu(gate) * up
         w_d = d_arr[e_idx]  # [I, H]
         out_k = np.einsum("i,ih->h", act, np.array(w_d))
@@ -393,25 +393,26 @@ class Glm5MoeTest(absltest.TestCase):
     self._assert_allclose(out_exp, ref_out, atol=1e-5)
 
   def test_ep_sharding_guard(self):
-    """Verifies ep>1 construction-time and runtime guards when sparse_matmul=False."""
+    """Verifies ep>1 construction-time and runtime guards when MoEConfig.kernel='dense'."""
     if len(jax.devices()) < 4:
       if "TEST_SRCDIR" in os.environ:
         self.fail("Expected >= 4 JAX devices under Blaze XLA_FLAGS, got" f" {len(jax.devices())}")
       self.skipTest(f"Requires >= 4 JAX devices, got {len(jax.devices())}")
-    cfg = dataclasses.replace(self._mini_cfg(), sparse_matmul=False)
+    cfg = self._mini_cfg()
+    dense_moe = MoEConfig(kernel="dense")
     mesh_ep4 = m3_sharding.create_mesh(ici={"expert": 4}, devices=jax.devices()[:4])
     shd_ep4 = modeling_glm5_3_flash.Glm5Sharding.from_mesh(mesh_ep4)
 
-    # 1. Verify Glm5MoE constructor raises NotImplementedError when sparse_matmul=False
+    # 1. Verify Glm5MoE constructor raises NotImplementedError when kernel="dense"
     with self.assertRaisesRegex(NotImplementedError, "expert parallelism"):
-      modeling_glm5_3_flash.Glm5MoE(cfg, sharding=shd_ep4, rngs=nnx.Rngs(0))
+      modeling_glm5_3_flash.Glm5MoE(cfg, sharding=shd_ep4, rngs=nnx.Rngs(0), moe=dense_moe)
 
-    # 2. Verify Glm5Experts constructor raises NotImplementedError when sparse_matmul=False
+    # 2. Verify Glm5Experts constructor raises NotImplementedError when kernel="dense"
     with self.assertRaisesRegex(NotImplementedError, "expert parallelism"):
-      modeling_glm5_3_flash.Glm5Experts(cfg, sharding=shd_ep4, rngs=nnx.Rngs(0))
+      modeling_glm5_3_flash.Glm5Experts(cfg, sharding=shd_ep4, rngs=nnx.Rngs(0), moe=dense_moe)
 
-    # 3. Construct Glm5Experts without sharding (sparse_matmul=False) and place x on mesh_ep4
-    exp_guard = modeling_glm5_3_flash.Glm5Experts(cfg, rngs=nnx.Rngs(0))
+    # 3. Construct Glm5Experts without sharding (kernel="dense") and place x on mesh_ep4
+    exp_guard = modeling_glm5_3_flash.Glm5Experts(cfg, rngs=nnx.Rngs(0), moe=dense_moe)
     x_test = jax.random.normal(jax.random.PRNGKey(0), (4, cfg.hidden_size), dtype=jnp.float32)
     topk_idx = jnp.array([[0, 2], [1, 3], [2, 0], [3, 1]], dtype=jnp.int32)
     topk_w = jax.nn.softmax(
@@ -426,24 +427,12 @@ class Glm5MoeTest(absltest.TestCase):
       jax.jit(lambda m, inp, idx, w: m(inp, idx, w))(exp_guard, x_ep4, topk_idx, topk_w)
 
   def test_sparse_matmul_false_executes_dense_without_ragged_dot(self):
-    """Verifies `sparse_matmul=False` runs dense MoE execution (`0` `ragged-dot` ops) with SwiGLU clamp parity."""
-    cfg_dense = dataclasses.replace(
-        self._mini_cfg(),
-        sparse_matmul=False,
-        mlp_clamp_limit=0.25,
-    )
-    cfg_rdot = dataclasses.replace(
-        cfg_dense,
-        sparse_matmul=True,
-        megablox=False,
-        use_tokamax_gmm=False,
-        use_gmm_v2=False,
-        hardware="tpu",
-    )
-    cfg_unclamped = dataclasses.replace(cfg_dense, mlp_clamp_limit=100.0)
-    exp_dense = modeling_glm5_3_flash.Glm5Experts(cfg_dense, rngs=nnx.Rngs(13))
-    exp_rdot = modeling_glm5_3_flash.Glm5Experts(cfg_rdot, rngs=nnx.Rngs(13))
-    exp_unclamped = modeling_glm5_3_flash.Glm5Experts(cfg_unclamped, rngs=nnx.Rngs(13))
+    """Verifies `MoEConfig(kernel='dense')` runs dense MoE execution (`0` `ragged-dot` ops) with SwiGLU clamp parity."""
+    cfg_dense = self._mini_cfg().model_copy(update={"swiglu_limit": 0.25})
+    cfg_unclamped = cfg_dense.model_copy(update={"swiglu_limit": 100.0})
+    exp_dense = modeling_glm5_3_flash.Glm5Experts(cfg_dense, rngs=nnx.Rngs(13), moe=MoEConfig(kernel="dense"))
+    exp_rdot = modeling_glm5_3_flash.Glm5Experts(cfg_dense, rngs=nnx.Rngs(13), moe=MoEConfig(kernel="ragged_dot"))
+    exp_unclamped = modeling_glm5_3_flash.Glm5Experts(cfg_unclamped, rngs=nnx.Rngs(13), moe=MoEConfig(kernel="dense"))
     exp_dense.gate_up_proj.set_value(exp_dense.gate_up_proj.get_value() * 20.0)
     exp_rdot.gate_up_proj.set_value(exp_dense.gate_up_proj.get_value())
     exp_unclamped.gate_up_proj.set_value(exp_dense.gate_up_proj.get_value())
@@ -495,13 +484,14 @@ class Glm5MoeTest(absltest.TestCase):
       self.assertGreater(float(np.max(np.abs(np.asarray(y_dense) - np.asarray(y_unclamped)))), 1e-2)
 
   def test_multidevice_sparse_matmul_false_tp_fsdp_dense(self):
-    """Verifies multi-device TP/FSDP (`ep_size == 1`) `sparse_matmul=False` runs dense without `ragged-dot`."""
+    """Verifies multi-device TP/FSDP (`ep_size == 1`) `MoEConfig(kernel='dense')` runs dense without `ragged-dot`."""
     if len(jax.devices()) < 4:
       if "TEST_SRCDIR" in os.environ:
         self.fail("Expected >= 4 JAX devices under Blaze XLA_FLAGS, got" f" {len(jax.devices())}")
       self.skipTest(f"Requires >= 4 JAX devices, got {len(jax.devices())}")
-    cfg_dense = dataclasses.replace(self._mini_cfg(), sparse_matmul=False)
-    exp_ref = modeling_glm5_3_flash.Glm5Experts(cfg_dense, rngs=nnx.Rngs(29))
+    cfg_dense = self._mini_cfg()
+    dense_moe = MoEConfig(kernel="dense")
+    exp_ref = modeling_glm5_3_flash.Glm5Experts(cfg_dense, rngs=nnx.Rngs(29), moe=dense_moe)
     x = jax.random.normal(jax.random.PRNGKey(31), (4, 2, cfg_dense.hidden_size), dtype=jnp.float32)
     idx = jnp.array(
         [[[0, 1], [2, 3]], [[4, 5], [6, 7]], [[1, 3], [5, 7]], [[0, 4], [2, -1]]],
@@ -524,7 +514,7 @@ class Glm5MoeTest(absltest.TestCase):
     mesh = m3_sharding.create_mesh(ici={"fsdp": 2, "tensor": 2}, devices=jax.devices()[:4])
     shd = modeling_glm5_3_flash.Glm5Sharding.from_mesh(mesh)
     with jax.sharding.set_mesh(mesh):
-      exp_dist = modeling_glm5_3_flash.Glm5Experts(cfg_dense, sharding=shd, rngs=nnx.Rngs(29))
+      exp_dist = modeling_glm5_3_flash.Glm5Experts(cfg_dense, sharding=shd, rngs=nnx.Rngs(29), moe=dense_moe)
       exp_dist.gate_up_proj.set_value(
           jax.device_put(exp_ref.gate_up_proj.get_value(), exp_dist.gate_up_proj.get_value().sharding)
       )
@@ -704,16 +694,15 @@ class Glm5MoeTest(absltest.TestCase):
       _check_no_expert_weight_all_gather(ctrl_hlo, forbidden_shapes)
 
   def test_router_param_dtype_independent_of_weight_dtype(self):
-    """Verifies router parameters use router_param_dtype (float32) when weight_dtype is bfloat16."""
-    cfg = glm5_config.Glm5Config.mini_config(
+    """Verifies router parameters stay float32 when param_dtype is bfloat16."""
+    cfg = glm5_config.Glm5ModelConfig.mini_config(
         hidden_size=64,
         intermediate_size=128,
         moe_intermediate_size=32,
         n_routed_experts=8,
         num_experts_per_tok=2,
-        dtype="bfloat16",
-        weight_dtype="bfloat16",
-        router_param_dtype="float32",
+        compute_dtype="bfloat16",
+        param_dtype="bfloat16",
     )
     moe = modeling_glm5_3_flash.Glm5MoE(cfg, rngs=nnx.Rngs(0))
     self.assertEqual(moe.gate.weight[...].dtype, jnp.float32)
@@ -740,21 +729,19 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
       d_var.set_value(jax.device_put(s_var.get_value(), shd) if shd is not None else jnp.asarray(s_var.get_value()))
 
   def test_single_device_and_small_token_tokamax_forward_and_vjp_parity(self):
-    cfg_ref = glm5_config.Glm5Config.mini_config(
+    cfg = glm5_config.Glm5ModelConfig.mini_config(
         hidden_size=64,
         intermediate_size=128,
         moe_intermediate_size=32,
         n_routed_experts=8,
         num_experts_per_tok=2,
-        dtype="float32",
-        weight_dtype="float32",
-        sparse_matmul=False,
+        compute_dtype="float32",
+        param_dtype="float32",
     )
-    cfg_tok = dataclasses.replace(cfg_ref, sparse_matmul=True)
-    exp_ref = modeling_glm5_3_flash.Glm5Experts(cfg_ref, rngs=nnx.Rngs(7))
+    exp_ref = modeling_glm5_3_flash.Glm5Experts(cfg, rngs=nnx.Rngs(7), moe=MoEConfig(kernel="dense"))
     with m3_sharding.allow_unsharded_construction():
       exp_tok = modeling_glm5_3_flash.Glm5Experts(
-          cfg_tok, rngs=nnx.Rngs(7), sharding=modeling_glm5_3_flash.Glm5Sharding(ep_size=2)
+          cfg, rngs=nnx.Rngs(7), sharding=modeling_glm5_3_flash.Glm5Sharding(ep_size=2)
       )
     self._sync_nnx_vars(exp_ref, exp_tok)
 
@@ -793,7 +780,7 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
     # Negative control: perturbing gate_up_proj must break output parity.
     with m3_sharding.allow_unsharded_construction():
       exp_bad = modeling_glm5_3_flash.Glm5Experts(
-          cfg_tok, rngs=nnx.Rngs(7), sharding=modeling_glm5_3_flash.Glm5Sharding(ep_size=2)
+          cfg, rngs=nnx.Rngs(7), sharding=modeling_glm5_3_flash.Glm5Sharding(ep_size=2)
       )
     self._sync_nnx_vars(exp_ref, exp_bad)
     exp_bad.gate_up_proj.set_value(exp_bad.gate_up_proj.get_value() + 2.0)
@@ -804,18 +791,17 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
     if len(devices) < 4:
       self.skipTest(f"Requires >= 4 devices; got {len(devices)}")
 
-    cfg_ref = glm5_config.Glm5Config.mini_config(
+    cfg_tok = glm5_config.Glm5ModelConfig.mini_config(
         hidden_size=64,
         intermediate_size=128,
         moe_intermediate_size=32,
         n_routed_experts=8,
         num_experts_per_tok=2,
-        dtype="float32",
-        weight_dtype="float32",
-        sparse_matmul=False,
+        compute_dtype="float32",
+        param_dtype="float32",
     )
-    cfg_tok = dataclasses.replace(cfg_ref, sparse_matmul=True)
-    moe_ref = modeling_glm5_3_flash.Glm5MoE(cfg_ref, rngs=nnx.Rngs(19))
+    dense_moe = MoEConfig(kernel="dense")
+    moe_ref = modeling_glm5_3_flash.Glm5MoE(cfg_tok, rngs=nnx.Rngs(19), moe=dense_moe)
 
     x = jax.random.normal(jax.random.PRNGKey(23), (4, 4, 64), dtype=jnp.float32)
     cot = jax.random.normal(jax.random.PRNGKey(29), x.shape, dtype=jnp.float32)
@@ -834,12 +820,12 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
     ref_gmod_flat = list(nnx.to_flat_state(ref_gmod))
     out_dec_ref, _ = nnx.jit(lambda m, inp: m(inp))(moe_ref, x_dec)
 
-    # Verify ep_size > 1 still raises NotImplementedError when sparse_matmul=False.
+    # Verify ep_size > 1 still raises NotImplementedError when kernel="dense".
     mesh_ep = m3_sharding.create_mesh(ici={"expert": 4}, devices=devices[:4])
     shd_ep = modeling_glm5_3_flash.Glm5Sharding.from_mesh(mesh_ep)
     with self.assertRaisesRegex(NotImplementedError, "expert=1"):
       with jax.sharding.set_mesh(mesh_ep):
-        modeling_glm5_3_flash.Glm5MoE(cfg_ref, rngs=nnx.Rngs(19), sharding=shd_ep)
+        modeling_glm5_3_flash.Glm5MoE(cfg_tok, rngs=nnx.Rngs(19), sharding=shd_ep, moe=dense_moe)
 
     full_expert_ag_re = rf"f32\[{cfg_tok.n_routed_experts},[0-9,]+\].*all-gather(?:-start)?\("
     h_dim = cfg_tok.hidden_size
@@ -940,7 +926,7 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
     del _nnx_wrappers
     mesh = m3_sharding.create_mesh(ici={"fsdp": 2, "tensor": 2}, devices=jax.devices()[:4])
     shd = modeling_glm5_3_flash.Glm5Sharding.from_mesh(mesh)
-    cfg = glm5_config.Glm5Config.mini_config(
+    cfg = glm5_config.Glm5ModelConfig.mini_config(
         hidden_size=64,
         intermediate_size=128,
         moe_intermediate_size=32,
@@ -964,7 +950,6 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
         num_hidden_layers=7,
         num_nextn_predict_layers=1,
         vocab_size=256,
-        scan_layers=False,
         kda_implementation="xla",
     )
     with jax.sharding.set_mesh(mesh):
@@ -975,7 +960,7 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
       self.assertIsInstance(router.e_score_correction_bias[...].sharding, jax.sharding.NamedSharding)
       self.assertEqual(router.e_score_correction_bias[...].sharding.spec, jax.sharding.PartitionSpec(None))
 
-    model = m3_models.create_model(cfg, mesh, rngs=nnx.Rngs(1))
+    model = m3_models.create_model(cfg, mesh, rngs=nnx.Rngs(1), scan_layers=False)
     unsharded_non_trivial = []
     sharded_count = 0
     for path, var in nnx.iter_graph(model):
@@ -997,28 +982,18 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
     from maxtext.m3.core import moe as m3_moe  # pylint: disable=import-outside-toplevel
 
     # (a) EP=1 Glm5Experts honors capacity_factor and ragged_buffer_factor via MoEExecutor.
-    cfg_cap = glm5_config.Glm5Config.mini_config(
+    cfg_cap = glm5_config.Glm5ModelConfig.mini_config(
         hidden_size=32,
         moe_intermediate_size=16,
         n_routed_experts=4,
         num_experts_per_tok=2,
-        sparse_matmul=True,
-        capacity_factor=0.5,
-        dtype="float32",
-        weight_dtype="float32",
+        compute_dtype="float32",
+        param_dtype="float32",
     )
-    cfg_cap_dense = glm5_config.Glm5Config.mini_config(
-        hidden_size=32,
-        moe_intermediate_size=16,
-        n_routed_experts=4,
-        num_experts_per_tok=2,
-        sparse_matmul=False,
-        capacity_factor=0.5,
-        dtype="float32",
-        weight_dtype="float32",
-    )
-    exp_cap = modeling_glm5_3_flash.Glm5Experts(cfg_cap, rngs=nnx.Rngs(7))
-    exp_cap_dense = modeling_glm5_3_flash.Glm5Experts(cfg_cap_dense, rngs=nnx.Rngs(7))
+    moe_cap = MoEConfig(kernel="gmm_v2", capacity_factor=0.5)
+    moe_cap_dense = MoEConfig(kernel="dense", capacity_factor=0.5)
+    exp_cap = modeling_glm5_3_flash.Glm5Experts(cfg_cap, rngs=nnx.Rngs(7), moe=moe_cap)
+    exp_cap_dense = modeling_glm5_3_flash.Glm5Experts(cfg_cap, rngs=nnx.Rngs(7), moe=moe_cap_dense)
     self._sync_nnx_vars(exp_cap_dense, exp_cap)
     x_skew = jax.random.normal(jax.random.PRNGKey(11), (4, 2, 32), dtype=jnp.float32)
     idx_skew = jnp.zeros((4, 2, 2), dtype=jnp.int32)  # All 16 slots target expert 0 -> cap=2 drops 14 slots!
@@ -1027,30 +1002,13 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
     out_cap_ref = exp_cap_dense(x_skew, idx_skew, w_skew)
     np.testing.assert_allclose(np.asarray(out_cap), np.asarray(out_cap_ref), rtol=1e-5, atol=1e-5)
 
-    cfg_unbounded = glm5_config.Glm5Config.mini_config(
-        hidden_size=32,
-        moe_intermediate_size=16,
-        n_routed_experts=4,
-        num_experts_per_tok=2,
-        sparse_matmul=True,
-        dtype="float32",
-        weight_dtype="float32",
-    )
-    exp_unbounded = modeling_glm5_3_flash.Glm5Experts(cfg_unbounded, rngs=nnx.Rngs(7))
+    exp_unbounded = modeling_glm5_3_flash.Glm5Experts(cfg_cap, rngs=nnx.Rngs(7))
     self._sync_nnx_vars(exp_cap_dense, exp_unbounded)
     self.assertGreater(float(jnp.max(jnp.abs(out_cap - exp_unbounded(x_skew, idx_skew, w_skew)))), 1e-3)
 
-    cfg_rbf = glm5_config.Glm5Config.mini_config(
-        hidden_size=32,
-        moe_intermediate_size=16,
-        n_routed_experts=4,
-        num_experts_per_tok=2,
-        sparse_matmul=True,
-        ragged_buffer_factor=0.25,
-        dtype="float32",
-        weight_dtype="float32",
+    exp_rbf = modeling_glm5_3_flash.Glm5Experts(
+        cfg_cap, rngs=nnx.Rngs(7), moe=MoEConfig(kernel="gmm_v2", ragged_buffer_factor=0.25)
     )
-    exp_rbf = modeling_glm5_3_flash.Glm5Experts(cfg_rbf, rngs=nnx.Rngs(7))
     self._sync_nnx_vars(exp_cap_dense, exp_rbf)
     out_rbf = exp_rbf(x_skew, idx_skew, w_skew)
     ref_rbf = m3_moe.grouped_unsharded_fused(
@@ -1068,7 +1026,7 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
     # (b) Full Glm5Model forward + backward parity & zero expert weight all-gather on fsdp=2, expert=2.
     if jax.device_count() < 4:
       self.skipTest(f"Requires >= 4 devices; got {jax.device_count()}.")
-    cfg_m = glm5_config.Glm5Config.mini_config(
+    cfg_m = glm5_config.Glm5ModelConfig.mini_config(
         hidden_size=64,
         intermediate_size=128,
         moe_intermediate_size=32,
@@ -1092,16 +1050,15 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
         num_hidden_layers=7,
         num_nextn_predict_layers=1,
         vocab_size=256,
-        scan_layers=False,
         kda_implementation="xla",
-        dtype="float32",
-        weight_dtype="float32",
+        compute_dtype="float32",
+        param_dtype="float32",
     )
     devs = jax.devices()
     mesh_1 = m3_sharding.create_mesh(ici={"fsdp": 1}, devices=devs[:1])
     mesh_ep = m3_sharding.create_mesh(ici={"fsdp": 2, "expert": 2}, devices=devs[:4])
-    model_ref = m3_models.create_model(cfg_m, mesh_1, rngs=nnx.Rngs(3))
-    model_ep = m3_models.create_model(cfg_m, mesh_ep, rngs=nnx.Rngs(3))
+    model_ref = m3_models.create_model(cfg_m, mesh_1, rngs=nnx.Rngs(3), scan_layers=False)
+    model_ep = m3_models.create_model(cfg_m, mesh_ep, rngs=nnx.Rngs(3), scan_layers=False)
     self._sync_nnx_vars(model_ref, model_ep)
 
     toks = jax.random.randint(jax.random.PRNGKey(5), (4, 8), 0, cfg_m.vocab_size, dtype=jnp.int32)
@@ -1144,7 +1101,7 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
     mesh_fsdp_tp = m3_sharding.create_mesh(ici={"fsdp": 2, "tensor": 2}, devices=devs[:4])
     shd_fsdp_tp = modeling_glm5_3_flash.Glm5Sharding.from_mesh(mesh_fsdp_tp)
     with jax.sharding.set_mesh(mesh_fsdp_tp):
-      exp_ft = modeling_glm5_3_flash.Glm5Experts(cfg_cap, rngs=nnx.Rngs(7), sharding=shd_fsdp_tp)
+      exp_ft = modeling_glm5_3_flash.Glm5Experts(cfg_cap, rngs=nnx.Rngs(7), sharding=shd_fsdp_tp, moe=moe_cap)
       self._sync_nnx_vars(exp_cap_dense, exp_ft)
       x_ft = jax.device_put(
           x_skew, jax.sharding.NamedSharding(mesh_fsdp_tp, jax.sharding.PartitionSpec("fsdp", None, None))
@@ -1173,22 +1130,18 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
     if jax.device_count() < 4:
       self.skipTest(f"Requires >= 4 devices; got {jax.device_count()}.")
     devs = jax.devices()
-    cfg_rsort = glm5_config.Glm5Config.mini_config(
+    cfg_rsort = glm5_config.Glm5ModelConfig.mini_config(
         hidden_size=32,
         moe_intermediate_size=16,
         n_routed_experts=4,
         num_experts_per_tok=2,
         n_group=2,
         topk_group=1,
-        sparse_matmul=True,
-        use_tokamax_gmm=True,
-        use_gmm_v2=True,
-        use_ragged_sort=True,
-        dtype="float32",
-        weight_dtype="float32",
+        compute_dtype="float32",
+        param_dtype="float32",
     )
-    cfg_ref = dataclasses.replace(cfg_rsort, sparse_matmul=False, use_ragged_sort=False)
-    moe_ref = modeling_glm5_3_flash.Glm5MoE(cfg_ref, rngs=nnx.Rngs(17))
+    moe_rsort = MoEConfig(kernel="gmm_v2", use_ragged_sort=True)
+    moe_ref = modeling_glm5_3_flash.Glm5MoE(cfg_rsort, rngs=nnx.Rngs(17), moe=MoEConfig(kernel="dense"))
     x3d = jax.random.normal(jax.random.PRNGKey(19), (4, 2, 32), dtype=jnp.float32)
     cot3d = jax.random.normal(jax.random.PRNGKey(23), x3d.shape, dtype=jnp.float32)
 
@@ -1205,7 +1158,7 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
     mesh_fsdp = m3_sharding.create_mesh(ici={"fsdp": 2, "tensor": 2}, devices=devs[:4])
     shd_fsdp = modeling_glm5_3_flash.Glm5Sharding.from_mesh(mesh_fsdp)
     with jax.sharding.set_mesh(mesh_fsdp):
-      moe_fsdp = modeling_glm5_3_flash.Glm5MoE(cfg_rsort, rngs=nnx.Rngs(17), sharding=shd_fsdp)
+      moe_fsdp = modeling_glm5_3_flash.Glm5MoE(cfg_rsort, rngs=nnx.Rngs(17), sharding=shd_fsdp, moe=moe_rsort)
       self._sync_nnx_vars(moe_ref, moe_fsdp)
       x_shd = jax.device_put(x3d, jax.sharding.NamedSharding(mesh_fsdp, jax.sharding.PartitionSpec("fsdp", None, None)))
       cot_shd = jax.device_put(cot3d, x_shd.sharding)
@@ -1230,7 +1183,7 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
     np.testing.assert_allclose(np.asarray(y_2d), np.asarray(ref_y).reshape(-1, 32), rtol=1e-5, atol=1e-5)
 
     # Positive control: single-device executor still routes through permute_ragged_rows/unpermute_ragged_rows.
-    exp_1d = modeling_glm5_3_flash.Glm5Experts(cfg_rsort, rngs=nnx.Rngs(17))
+    exp_1d = modeling_glm5_3_flash.Glm5Experts(cfg_rsort, rngs=nnx.Rngs(17), moe=moe_rsort)
     with (
         mock.patch.object(m3_moe, "_can_use_sparsecore_ragged_sort", return_value=True),
         mock.patch.object(m3_moe, "permute_ragged_rows", wraps=m3_moe.permute_ragged_rows) as pos_perm_spy,

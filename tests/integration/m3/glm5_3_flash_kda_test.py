@@ -28,7 +28,7 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
-from maxtext.m3.configs.glm5_3_flash_config import Glm5Config
+from maxtext.m3.models.glm5_3_flash.glm5_config import Glm5ModelConfig
 from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5KdaAttention
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5RMSNormGated
@@ -388,9 +388,9 @@ class Glm5KdaAttentionTest(parameterized.TestCase):
       dtype="float32",
       weight_dtype=None,
       **kwargs,
-  ) -> Glm5Config:
+  ) -> Glm5ModelConfig:
     w_dtype = weight_dtype if weight_dtype is not None else dtype
-    return Glm5Config.mini_config(
+    return Glm5ModelConfig.mini_config(
         hidden_size=64,
         linear_num_key_heads=4,
         linear_num_value_heads=4,
@@ -398,8 +398,8 @@ class Glm5KdaAttentionTest(parameterized.TestCase):
         linear_value_head_dim=16,
         linear_conv_kernel_dim=4,
         kda_implementation=kda_implementation,
-        dtype=dtype,
-        weight_dtype=w_dtype,
+        compute_dtype=dtype,
+        param_dtype=w_dtype,
         **kwargs,
     )
 
