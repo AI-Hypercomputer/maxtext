@@ -109,7 +109,7 @@ class TrainDPOTest(unittest.TestCase):
             return_value=SimpleNamespace(shape={"context": 2}),
         ),
         mock.patch.object(train_dpo.tokenizer, "build_tokenizer") as mock_build_tokenizer,
-        mock.patch.object(train_dpo.model_creation_utils, "from_pretrained") as mock_from_pretrained,
+        mock.patch.object(train_dpo.tunix_model_creation_utils, "from_pretrained") as mock_from_pretrained,
     ):
       with self.assertRaisesRegex(ValueError, "context_parallel_load_balance=False"):
         train_dpo.setup_trainer_state(config)

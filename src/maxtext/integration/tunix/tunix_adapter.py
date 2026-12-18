@@ -198,3 +198,15 @@ class TunixMaxTextAdapter(nnx.Module):
       return {}
 
     return self._vllm_weight_mapping.lora_to_hf_mappings()
+
+
+def apply_tunix_adapter(model: Any, config: Any, pad_id: int | None) -> TunixMaxTextAdapter:
+  """Wraps `model` in `TunixMaxTextAdapter`."""
+  use_no_op_mappings = "maxtext_config" in config.vllm_additional_config
+  wrapped = TunixMaxTextAdapter(
+      base_model=model,  # pyrefly: ignore[bad-argument-type]
+      use_no_op_mappings=use_no_op_mappings,
+      pad_id=pad_id,
+  )
+  wrapped.config = None  # pyrefly: ignore[missing-attribute]
+  return wrapped

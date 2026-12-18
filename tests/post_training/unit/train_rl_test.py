@@ -1281,7 +1281,7 @@ class RLGoodputTest(unittest.TestCase):
             return_value=(trainer_config, sampler_config, [mock.MagicMock()], [mock.MagicMock()]),
         ),
         mock.patch.object(
-            train_rl.model_creation_utils,
+            train_rl.tunix_model_creation_utils,
             "create_models_and_meshes",
             return_value=(mock.MagicMock(), mock.MagicMock(), mock.MagicMock(), mock.MagicMock(), mock.MagicMock()),
         ),
@@ -1357,7 +1357,7 @@ class RLGoodputTest(unittest.TestCase):
             return_value=SimpleNamespace(shape={"context": 2}),
         ),
         mock.patch.object(train_rl.AutoTokenizer, "from_pretrained") as mock_tokenizer,
-        mock.patch.object(train_rl.model_creation_utils, "create_models_and_meshes") as mock_create_models,
+        mock.patch.object(train_rl.tunix_model_creation_utils, "create_models_and_meshes") as mock_create_models,
     ):
       with self.assertRaisesRegex(ValueError, "context_parallel_load_balance=False"):
         train_rl.rl_train(["dummy"], {})
