@@ -290,11 +290,146 @@ class Qwen3_5MultimodalHandler(Qwen3VLMultimodalHandler):
     )(model_class)
 
 
+# vLLM's Gemma 4 processor pads the patches of every image to the same number and gives padded patches this position.
+_GEMMA4_PADDED_PATCH_POSITION = -1
+
+
+def _gemma4_patches_to_image(
+    patches: np.ndarray, positions_xy: np.ndarray, patch_size: int, num_channels: int
+) -> np.ndarray:
+  """Rebuilds the image that vLLM's Gemma 4 processor cut into patches.
+
+  Args:
+    patches: The patches of one image, shape (max_patches, patch_size * patch_size * num_channels). The real
+      patches come first, row by row, and padded patches follow.
+    positions_xy: The (x, y) grid position of each patch, shape (max_patches, 2).
+    patch_size: Side length of a patch in pixels.
+    num_channels: Number of image channels.
+
+  Returns:
+    The image without padding, shape (1, 1, height, width, num_channels).
+  """
+  num_real = int(np.count_nonzero(positions_xy[:, 0] != _GEMMA4_PADDED_PATCH_POSITION))
+  if num_real == 0:
+    raise ValueError("Gemma 4 image has no patches.")
+  grid_w, grid_h = (int(size) for size in positions_xy[:num_real].max(axis=0) + 1)
+  # The MaxText vision encoder cuts an image into patches in this order, so the encoder sees the patches unchanged.
+  row_major_xy = np.stack(np.meshgrid(np.arange(grid_w), np.arange(grid_h)), axis=-1).reshape(-1, 2)
+  if num_real != grid_w * grid_h or not np.array_equal(positions_xy[:num_real], row_major_xy):
+    raise ValueError(
+        f"Expected the {num_real} real patches of a Gemma 4 image first and in row-major order of a "
+        f"{grid_h}x{grid_w} grid."
+    )
+  # (grid_h, grid_w, patch, patch, channels) -> (grid_h, patch, grid_w, patch, channels)
+  image = patches[:num_real].reshape(grid_h, grid_w, patch_size, patch_size, num_channels).transpose(0, 2, 1, 3, 4)
+  return np.ascontiguousarray(image.reshape(1, 1, grid_h * patch_size, grid_w * patch_size, num_channels))
+
+
+# Each distinct image size triggers a separate XLA compile, as for _encode_qwen3_vl_images.
+@functools.partial(jax.jit, static_argnums=(0, 3, 4))
+def _encode_gemma4_image(
+    vision_graphdef: nnx.GraphDef,
+    vision_state: nnx.State,
+    input_images: jax.Array,
+    mesh: jax.sharding.Mesh,
+    axis_rules: tuple[Any, ...],
+) -> jax.Array:
+  """Runs the Gemma 4 vision encoder on one image under a single JIT and returns (num_tokens, emb_dim)."""
+  vision_encoder = nnx.merge(vision_graphdef, vision_state)
+  with logical_axis_rules(axis_rules):
+    image_embeddings, _ = vision_encoder(input_images=input_images, deterministic=True)
+    # Match tpu-inference's replicated embed_sharding so flatten_pad_mm_embeds needs no reshard.
+    image_embeddings = jax.lax.with_sharding_constraint(image_embeddings, NamedSharding(mesh, PartitionSpec()))
+    # Drop the batch and image axes inside JIT.
+    return image_embeddings[0, 0]
+
+
+class Gemma4MultimodalHandler:
+  """Connects vLLM's Gemma 4 processor to MaxText's vision encoder.
+
+  vLLM resizes an image to a patch grid that keeps its aspect ratio, so the number of image tokens depends on the
+  image. Images only: audio and video inputs are rejected.
+  """
+
+  def register_processor(self, model_class: type) -> None:
+    """Registers vLLM's Gemma 4 processor for the MaxText wrapper."""
+    # These imports are intentionally local. Text-only MaxText users should not
+    # need vLLM's multimodal model modules during adapter import.
+    from vllm.model_executor.models.gemma4_mm import (  # pylint: disable=import-outside-toplevel
+        Gemma4DummyInputsBuilder,
+        Gemma4MultiModalProcessor,
+        Gemma4ProcessingInfo,
+    )
+    from vllm.multimodal import MULTIMODAL_REGISTRY  # pylint: disable=import-outside-toplevel
+
+    MULTIMODAL_REGISTRY.register_processor(
+        Gemma4MultiModalProcessor,
+        info=Gemma4ProcessingInfo,
+        dummy_inputs=Gemma4DummyInputsBuilder,
+    )(model_class)
+
+  def embed_multimodal(
+      self,
+      model: Any,
+      maxtext_config: Any,
+      mesh: jax.sharding.Mesh,
+      **processor_outputs: Any,
+  ) -> list[jax.Array]:
+    """Runs the MaxText vision encoder on vLLM Gemma 4 processor outputs."""
+    for unsupported in ("pixel_values_videos", "input_features_padded"):
+      if processor_outputs.get(unsupported) is not None:
+        raise ValueError(
+            f"The vLLM multimodal handler of {maxtext_config.model_name} supports image inputs only, "
+            f"got {unsupported}."
+        )
+    if processor_outputs.get("pixel_values") is None:
+      return []
+
+    pixel_values = _pixel_values_to_numpy(processor_outputs["pixel_values"], dtype=maxtext_config.dtype_mm)
+    positions_xy = _pixel_values_to_numpy(processor_outputs["pixel_position_ids"], dtype=np.int32)
+    if pixel_values.ndim == 2:
+      # A single image can arrive without the image axis.
+      pixel_values, positions_xy = pixel_values[np.newaxis], positions_xy[np.newaxis]
+
+    vision_graphdef, vision_state = nnx.split(model.vision_encoder)
+    axis_rules = _freeze_axis_rules(maxtext_config.logical_axis_rules)
+    replicated = NamedSharding(mesh, PartitionSpec())
+
+    embeddings: list[jax.Array] = []
+    with jax.set_mesh(mesh):
+      for patches, patch_positions_xy in zip(pixel_values, positions_xy):
+        image_np = _gemma4_patches_to_image(
+            patches, patch_positions_xy, maxtext_config.patch_size_for_vit, maxtext_config.num_channels_for_vit
+        )
+        input_images = jax.make_array_from_process_local_data(replicated, image_np)
+        embeddings.append(_encode_gemma4_image(vision_graphdef, vision_state, input_images, mesh, axis_rules))
+
+    return embeddings
+
+  def num_deepstack_layers(self, maxtext_config: Any) -> int:
+    """Returns 0: Gemma 4 has no deepstack features."""
+    return 0
+
+  def placeholder_token_ids(self, hf_config: Any) -> list[int]:
+    """Returns the Gemma 4 image placeholder token ID."""
+    return [hf_config.image_token_id]
+
+  def mrope_input_positions(
+      self,
+      maxtext_config: Any,
+      input_tokens: list[int],
+      mm_features: list[Any],
+  ) -> tuple[np.ndarray, int]:
+    """Gemma 4 does not use MRoPE."""
+    raise ValueError(f"{maxtext_config.model_name} does not use MRoPE positions.")
+
+
 # The first matching prefix wins, so the dense qwen3.5-9b is listed before the prefix of the MoE models.
 _MULTIMODAL_HANDLERS: tuple[tuple[str, MultimodalHandler], ...] = (
     ("qwen3-vl", Qwen3VLMultimodalHandler()),
     ("qwen3.5-9b", Qwen3_5MultimodalHandler("Qwen3_5ProcessingInfo")),
     ("qwen3.5-", Qwen3_5MultimodalHandler("Qwen3_5MoeProcessingInfo")),
+    ("gemma4-", Gemma4MultimodalHandler()),
 )
 
 
