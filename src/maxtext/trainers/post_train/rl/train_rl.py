@@ -91,6 +91,7 @@ from maxtext.integration.vllm.maxtext_vllm_rollout import MaxTextVllmRollout
 from maxtext.trainers.post_train.rl.evaluate_rl import evaluate
 from maxtext.trainers.post_train.rl import utils_rl
 from maxtext.input_pipeline.instruction_data_processing import load_data_template_from_file
+from maxtext.integration.tunix import tunix_model_creation_utils
 from maxtext.utils import max_logging, max_utils, maxtext_utils, model_creation_utils
 from maxtext.utils.model_creation_utils import get_rollout_kwargs_for_parallelism
 
@@ -760,7 +761,7 @@ def _rl_train_impl(
 
   with maybe_record_goodput(goodput_recorder, GoodputEvent.TPU_INIT):
     reference_model, reference_mesh, actor_model, actor_mesh, rollout_mesh = (
-        model_creation_utils.create_models_and_meshes(
+        tunix_model_creation_utils.create_models_and_meshes(
             trainer_config,
             sampler_config,
             trainer_devices,

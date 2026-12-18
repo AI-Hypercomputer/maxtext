@@ -462,6 +462,17 @@ def mesh_axes_size(mesh, axes, *, label):
   return size
 
 
+def partition_size(
+    partition: str | tuple[str, ...] | None,
+    mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh,
+) -> int:
+  """Returns the total mesh-axis size used to shard a single tensor axis."""
+  size = 1
+  for axis in mesh_axes_for_dim(partition):
+    size *= mesh.shape[axis]
+  return size
+
+
 def with_axis_on_dim(axis_names, axis, dim):
   """Returns sharding axis names with one dimension replaced."""
   if axis_names is None:

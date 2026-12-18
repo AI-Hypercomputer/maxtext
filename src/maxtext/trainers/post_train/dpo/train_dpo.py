@@ -50,12 +50,12 @@ from maxtext.common.goodput import (
 from maxtext.configs import pyconfig
 from maxtext.configs.types import MaxTextConfig
 from maxtext.input_pipeline import tokenizer
+from maxtext.integration.tunix import tunix_model_creation_utils
 from maxtext.optimizers import optimizers
 from maxtext.trainers.post_train.dpo import hooks
 from maxtext.utils import max_logging
 from maxtext.utils import max_utils
 from maxtext.utils import maxtext_utils
-from maxtext.utils import model_creation_utils
 from maxtext.utils import sharding
 
 
@@ -137,7 +137,7 @@ def setup_trainer_state(mt_config, goodput_recorder=None, test_only_training_hoo
         mt_config.hf_access_token,
         trust_remote_code=getattr(mt_config, "tokenizer_trust_remote_code", False),
     )
-    model = model_creation_utils.from_pretrained(
+    model = tunix_model_creation_utils.from_pretrained(
         mt_config,
         mesh=mesh,
         wrap_with_tunix_adapter=True,

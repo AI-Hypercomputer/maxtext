@@ -15,11 +15,15 @@
 """Unit tests for model_creation_utils.py."""
 
 import dataclasses
+import subprocess
 import sys
 import tempfile
+import textwrap
 import types
+from typing import Any
 import unittest
 from unittest.mock import MagicMock, patch
+import warnings
 
 from absl.testing import absltest
 from etils import epath
@@ -2638,6 +2642,182 @@ class TestPretrainedPartialRestore(absltest.TestCase):
       np.testing.assert_array_equal(np.asarray(restored), np.asarray(stored))
     with self.subTest(name="expands_kv_heads_by_repeat"):
       np.testing.assert_array_equal(np.asarray(aligned), np.repeat(np.asarray(stored), 2, axis=1))
+
+
+class TestModelCreationUtilsIsolation(absltest.TestCase):
+  """Verifies `model_creation_utils` stays Tunix/vLLM-free on import."""
+
+  _BLOCKED_PREFIXES = (
+      "tunix",
+      "vllm",
+      "tpu_raiden",
+      "tpu_sync",
+      "maxtext.integration.tunix",
+      "maxtext.src.maxtext.integration.tunix",
+      "maxtext.integration.vllm",
+      "maxtext.src.maxtext.integration.vllm",
+  )
+
+  def test_imports_without_tunix_or_vllm_and_does_not_patch_jax(self):
+    if sys.executable:
+      script = textwrap.dedent(
+          f"""
+          import importlib
+          import importlib.abc
+          import sys
+          import jax
+
+          BLOCKED = {self._BLOCKED_PREFIXES!r}
+
+          class _Blocker(importlib.abc.MetaPathFinder):
+            def find_spec(self, fullname, path, target=None):
+              if any(fullname == p or fullname.startswith(p + ".") for p in BLOCKED):
+                raise ImportError(f"Blocked import: {{fullname}}")
+              return None
+
+          sys.meta_path.insert(0, _Blocker())
+          orig_wsc = jax.lax.with_sharding_constraint
+          orig_top_k = jax.lax.top_k
+          importlib.import_module("maxtext.src.maxtext.utils.model_creation_utils")
+          assert jax.lax.with_sharding_constraint is orig_wsc, "jax.lax.with_sharding_constraint was monkey-patched"
+          assert jax.lax.top_k is orig_top_k, "jax.lax.top_k was monkey-patched"
+          leaked = [m for m in sys.modules if any(m == p or m.startswith(p + ".") for p in BLOCKED)]
+          assert not leaked, f"Unexpected blocked imports: {{leaked}}"
+          """
+      )
+      result = subprocess.run(
+          [sys.executable, "-c", script],
+          capture_output=True,
+          text=True,
+          cwd=tempfile.gettempdir(),
+          check=False,
+      )
+      self.assertEqual(result.returncode, 0, msg=f"stderr:\n{result.stderr}\nstdout:\n{result.stdout}")
+      return
+
+    leaked = [m for m in sys.modules if any(m == p or m.startswith(p + ".") for p in self._BLOCKED_PREFIXES)]
+    self.assertEmpty(leaked)
+    self.assertFalse(getattr(jax.lax.with_sharding_constraint, "__module__", "").endswith("tunix_adapter"))
+
+
+class TestModelCreationUtilsDeprecationShims(absltest.TestCase):
+  """Verifies deprecated lazy Tunix shims on `model_creation_utils` remain functional."""
+
+  def _patch_tunix_adapter_module(self, fake_apply):
+    """Installs a fake `tunix_adapter` module without importing real Tunix deps."""
+    import maxtext as root_pkg  # pylint: disable=import-outside-toplevel
+
+    fake_tunix_adapter: Any = types.ModuleType("maxtext.src.maxtext.integration.tunix.tunix_adapter")
+    fake_tunix_adapter.apply_tunix_adapter = fake_apply
+    fake_tunix_pkg: Any = types.ModuleType("maxtext.src.maxtext.integration.tunix")
+    fake_tunix_pkg.__path__ = []
+    fake_tunix_pkg.tunix_adapter = fake_tunix_adapter
+    fake_integration_pkg: Any = types.ModuleType("maxtext.src.maxtext.integration")
+    fake_integration_pkg.__path__ = []
+    fake_integration_pkg.tunix = fake_tunix_pkg
+    return (
+        patch.object(root_pkg, "integration", fake_integration_pkg, create=True),
+        patch.dict(
+            sys.modules,
+            {
+                "maxtext.src.maxtext.integration": fake_integration_pkg,
+                "maxtext.src.maxtext.integration.tunix": fake_tunix_pkg,
+                "maxtext.src.maxtext.integration.tunix.tunix_adapter": fake_tunix_adapter,
+            },
+        ),
+    )
+
+  def test_apply_tunix_adapter_shim_emits_deprecation_and_delegates(self):
+    sentinel = MagicMock(name="wrapped_model")
+    fake_apply = MagicMock(return_value=sentinel)
+    cfg = MagicMock()
+    model = MagicMock()
+    ctx_attr, ctx_modules = self._patch_tunix_adapter_module(fake_apply)
+    with ctx_attr, ctx_modules, warnings.catch_warnings(record=True) as caught:
+      warnings.simplefilter("always")
+      out = model_creation_utils.apply_tunix_adapter(model, cfg, pad_id=42)
+    self.assertIs(out, sentinel)
+    fake_apply.assert_called_once_with(model, cfg, 42)
+    self.assertTrue(any(issubclass(w.category, DeprecationWarning) for w in caught))
+
+  def test_from_pretrained_wrap_shim_preserves_mesh_and_return_contract(self):
+    wrapped_model = MagicMock(name="wrapped_model")
+    derived_mesh = MagicMock(name="derived_mesh")
+    fake_model = MagicMock(name="raw_model", mesh=derived_mesh)
+    observed_in_ctx = []
+
+    def _fake_apply(model, cfg, pad_id):
+      observed_in_ctx.append((model, cfg, pad_id))
+      return wrapped_model
+
+    cfg = MagicMock(
+        source_checkpoint_layout="orbax",
+        convert_checkpoint_if_possible=False,
+        load_parameters_path="",
+        logical_axis_rules=(),
+    )
+    ctx_attr, ctx_modules = self._patch_tunix_adapter_module(_fake_apply)
+
+    def _run_from_pretrained(**extra_kwargs):
+      with (
+          ctx_attr,
+          ctx_modules,
+          patch.object(model_creation_utils, "verify_and_sync_scan_layers", return_value=cfg),
+          patch.object(model_creation_utils, "create_nnx_abstract_model", return_value=(MagicMock(), MagicMock())),
+          patch.object(model_creation_utils.nnx, "split", return_value=(MagicMock(), nnx.State({}))),
+          patch.object(model_creation_utils.maxtext_utils_nnx, "create_nnx_sharded_model", return_value=fake_model),
+          patch.object(model_creation_utils.nnx, "state", return_value=MagicMock()),
+          warnings.catch_warnings(record=True) as caught,
+      ):
+        warnings.simplefilter("always")
+        result = model_creation_utils.from_pretrained(cfg, **extra_kwargs)
+      return result, caught
+
+    out_derived, caught_derived = _run_from_pretrained(wrap_with_tunix_adapter=True, tokenizer_pad_id=7)
+    self.assertEqual(out_derived, (wrapped_model, derived_mesh))
+    derived_mesh.__enter__.assert_called()
+    self.assertTrue(any(issubclass(w.category, DeprecationWarning) for w in caught_derived))
+
+    explicit_mesh = MagicMock(name="explicit_mesh")
+    observed_in_ctx.clear()
+    out_explicit, caught_explicit = _run_from_pretrained(
+        mesh=explicit_mesh, wrap_with_tunix_adapter=True, tokenizer_pad_id=9
+    )
+    self.assertIs(out_explicit, wrapped_model)
+    explicit_mesh.__enter__.assert_called()
+    self.assertEqual(observed_in_ctx, [(fake_model, cfg, 9)])
+    self.assertTrue(any(issubclass(w.category, DeprecationWarning) for w in caught_explicit))
+
+  def test_create_models_and_meshes_shim_emits_deprecation(self):
+    ref_base = MagicMock(name="ref_base")
+    ref_mesh = MagicMock(name="ref_mesh")
+    ref_wrapped = MagicMock(name="ref_wrapped", base=ref_base)
+    actor_base = MagicMock(name="actor_base")
+    actor_wrapped = MagicMock(name="actor_wrapped")
+    rollout_mesh = MagicMock(name="rollout_mesh")
+    fake_apply = MagicMock(side_effect=[ref_wrapped, actor_wrapped])
+    trainer_cfg = MagicMock(load_checkpoint_only_once=True)
+    sampler_cfg = MagicMock(mesh_axes=("data",))
+    ctx_attr, ctx_modules = self._patch_tunix_adapter_module(fake_apply)
+
+    with (
+        ctx_attr,
+        ctx_modules,
+        patch.object(model_creation_utils, "from_pretrained", return_value=(ref_base, ref_mesh)) as mock_fp,
+        patch.object(model_creation_utils.maxtext_utils, "create_device_mesh", return_value=np.array([])),
+        patch.object(model_creation_utils, "Mesh", return_value=rollout_mesh),
+        patch.object(model_creation_utils.nnx, "clone", return_value=actor_base) as mock_clone,
+        warnings.catch_warnings(record=True) as caught,
+    ):
+      warnings.simplefilter("always")
+      res = model_creation_utils.create_models_and_meshes(trainer_cfg, sampler_cfg, ["t0"], ["s0"], tokenizer_pad_id=3)
+
+    self.assertEqual(res, (ref_wrapped, ref_mesh, actor_wrapped, ref_mesh, rollout_mesh))
+    mock_fp.assert_called_once_with(trainer_cfg, devices=["t0"], wrap_with_tunix_adapter=False)
+    mock_clone.assert_called_once_with(ref_base)
+    self.assertEqual(fake_apply.call_args_list[0].args, (ref_base, trainer_cfg, 3))
+    self.assertEqual(fake_apply.call_args_list[1].args, (actor_base, trainer_cfg, 3))
+    self.assertTrue(any(issubclass(w.category, DeprecationWarning) for w in caught))
 
 
 if __name__ == "__main__":
