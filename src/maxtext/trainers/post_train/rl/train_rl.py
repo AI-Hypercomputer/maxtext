@@ -91,7 +91,7 @@ from maxtext.integration.vllm.maxtext_vllm_rollout import MaxTextVllmRollout
 from maxtext.trainers.post_train.rl.evaluate_rl import evaluate
 from maxtext.trainers.post_train.rl import utils_rl
 from maxtext.input_pipeline.instruction_data_processing import load_data_template_from_file
-from maxtext.utils import max_logging, max_utils, model_creation_utils
+from maxtext.utils import max_logging, max_utils, maxtext_utils, model_creation_utils
 from maxtext.utils.model_creation_utils import get_rollout_kwargs_for_parallelism
 
 _RECURRENT_ROLLOUT_DECODER_BLOCKS = frozenset((DecoderBlockType.QWEN3_NEXT, DecoderBlockType.QWEN3_5))
@@ -363,7 +363,7 @@ def build_metrics_logging_options(
   """Returns Tunix MetricsLoggerOptions configured for ML Diagnostics or defaults."""
   backends = []
   if trainer_config.managed_mldiagnostics:
-    from tunix.rl.metrics import mldiag_backend  # pylint: disable=import-outside-toplevel
+    from tunix.rl.infra.metrics import mldiag_backend  # pylint: disable=import-outside-toplevel
 
     backends.append(mldiag_backend.MLDiagScalarBackend)
     if trainer_config.enable_tensorboard:
@@ -418,6 +418,10 @@ def build_rl_profiler_config(
       output_dir=trainer_config.tensorboard_dir,
       managed_mldiagnostics=trainer_config.managed_mldiagnostics,
       timeout_secs=timeout_secs,
+      **_kwargs_supported_by(
+          rl_cluster_lib.RLProfileConfig,
+          enable_continuous_profiling=trainer_config.enable_continuous_profiling,
+      ),
   )
 
 
@@ -434,7 +438,7 @@ def create_rl_components(  # pylint: disable=too-many-positional-arguments
 ):
   """Setup RL cluster, trainer, and optimizer."""
   # Setup optimizer
-  optimizer = utils_rl.get_optimizer(trainer_config)
+  optimizer = utils_rl.get_optimizer(trainer_config, actor_model)
 
   # Setup checkpointing
   if trainer_config.enable_checkpointing:
@@ -512,7 +516,7 @@ def create_rl_components(  # pylint: disable=too-many-positional-arguments
           mini_batch_size=trainer_config.batch_size,
           train_micro_batch_size=train_micro_batch_size,
           rollout_micro_batch_size=rollout_micro_batch_size,
-          max_seq_token_per_tpu=trainer_config.max_seq_token_per_tpu or None,
+          max_seq_tokens_per_device=trainer_config.max_seq_tokens_per_device or None,
           metrics_logging_options=metrics_logging_options,
           profiler_options=None,
           rl_profiler_config=rl_profiler_config,
@@ -711,14 +715,22 @@ def rl_train(argv: Sequence[str], kwargs: dict):
       kwargs,
       config_class=types.RLConfig,
   )
+  if getattr(trainer_config, "context_parallel_load_balance", False) and (
+      getattr(trainer_config, "ici_context_parallelism", 1) != 1
+      or getattr(trainer_config, "dcn_context_parallelism", 1) != 1
+      or getattr(trainer_config, "context_sharding", "context") != "context"
+  ):
+    trainer_mesh = maxtext_utils.get_mesh_from_config(trainer_config, trainer_devices)
+    max_utils.check_no_load_balanced_context_parallelism(trainer_config, "train_rl", mesh=trainer_mesh)
   install_pathways_multihost_profiler_patch(trainer_config.rl.profiler_max_num_hosts)
 
   # Create the ML Diagnostics run before any tunix object: `RLCluster` builds
   # `RLProfiler`, whose managed backend preflights `Xprof._ensure_initialized()`
   # and raises if no MLRun is active. Both configs are uploaded (sampler keys
-  # that differ from the trainer's are recorded as `sampler.<key>`).
+  # that differ from the trainer's are recorded as `sampler.<key>`). The run is
+  # labelled `rl_orchestrator=tunix` because MaxText RL training delegates to tunix.
   if trainer_config.managed_mldiagnostics:
-    ManagedMLDiagnostics(trainer_config, sampler_config=sampler_config)
+    ManagedMLDiagnostics(trainer_config, sampler_config=sampler_config, rl_orchestrator="TUNIX")
 
   goodput_recorder = create_goodput_recorder(trainer_config)
   record_goodput(goodput_recorder, RECORD_JOB_START_TIME)

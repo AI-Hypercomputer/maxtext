@@ -40,30 +40,15 @@ import optax
 import ml_dtypes
 from flax import nnx
 
-try:
-  from tokamax._src.ops.experimental.kda import api as tokamax_kda_api
-  from tokamax._src.ops.experimental.kda.cp_utils import ContextParallelMetadata
-
-  TOKAMAX_AVAILABLE = True
-except ImportError:
-  tokamax_kda_api = None
-  ContextParallelMetadata = None
-  TOKAMAX_AVAILABLE = False
-
+from maxtext.common.gcloud_stub import is_decoupled
 from maxtext.configs import pyconfig
 from maxtext.configs.types import KdaAttention
 from maxtext.kernels.kda import chunk_kda
-from maxtext.kernels.kda.tokamax import _MIN_TOKAMAX_VERSION, kda_api_unavailable, tokamax_chunk_kda
-from maxtext.layers import attention_kda
-from maxtext.layers.attention_kda import ShortConvolution, _l2_normalize, halo_exchange_for_conv
+from maxtext.kernels.kda.tokamax import get_cp_metadata_class
+from maxtext.layers import attention_kda_generic as attention_kda
+from maxtext.layers.attention_kda_generic import ShortConvolution, _l2_normalize, halo_exchange_for_conv
 from maxtext.layers.normalizations import RMSNorm
 from tests.utils.test_helpers import get_test_config_path
-
-# Marker policy: `tpu_only` is applied per test/class — only where a test
-# invokes the tokamax Mosaic Pallas kernel or multi-device CP. Pure
-# config / pure-op / non-CP tests (init checks, the naive recurrence, the L2
-# norm helper, standalone ShortConvolution, config guards) also run in
-# regular CPU CI, keeping fast regression coverage outside TPU testbeds.
 
 # ---------------------------------------------------------------------------
 # Precision comparison utilities (adapted from gla_compare_test.py)
@@ -173,6 +158,10 @@ class _MockKdaConfig:
     self.kda_lower_bound = -5.0
     self.max_segments_per_seq = 25
     self.context_sharding = "context"
+    self.context_parallel_load_balance = False
+    self.packing = True
+    self.kda_tokamax_implementation = "mosaic"
+    self.kda_tokamax_remat_safe = True
 
     for k, v in overrides.items():
       setattr(self, k, v)
@@ -214,7 +203,6 @@ class TestKimiDeltaAttention:
     assert attn.q_conv is None
 
   @pytest.mark.tpu_only
-  @pytest.mark.skipif(not TOKAMAX_AVAILABLE, reason="KDA API not available in the installed tokamax")
   def test_forward_no_conv(self, mesh):
     """Forward with linear_conv_kernel_dim=0 (the conv path is skipped entirely)."""
     attn = self._make_attn(mesh, linear_conv_kernel_dim=0)
@@ -224,7 +212,6 @@ class TestKimiDeltaAttention:
     assert jnp.isfinite(output).all()
 
   @pytest.mark.tpu_only
-  @pytest.mark.skipif(not TOKAMAX_AVAILABLE, reason="KDA API not available in the installed tokamax")
   def test_lower_bound_warns_without_safe_gate(self, mesh):
     """use_kda_safe_gate=False with a non-zero kda_lower_bound must warn."""
     attn = self._make_attn(mesh, use_kda_safe_gate=False, kda_lower_bound=-1.0)
@@ -241,11 +228,11 @@ class TestKimiDeltaAttention:
     A only sharpens the sigmoid, so it starts at A = 1.
     """
     safe = self._make_attn(mesh, use_kda_safe_gate=True)
-    assert jnp.all(safe.A_log.value == 0.0)
-    assert safe.A_log.value.shape == (4,)
+    assert jnp.all(safe.A_log.get_value() == 0.0)
+    assert safe.A_log.get_value().shape == (4,)
 
     softplus = self._make_attn(mesh, use_kda_safe_gate=False)
-    values = softplus.A_log.value
+    values = softplus.A_log.get_value()
     assert values.shape == (4,)
     assert bool(jnp.all(values >= 0.0)), "log(U(1, 16)) must be non-negative"
     assert bool(jnp.all(values <= jnp.log(16.0) + 1e-6))
@@ -260,7 +247,6 @@ class TestKimiDeltaAttention:
     assert hasattr(attn, "dt_bias")
 
   @pytest.mark.tpu_only
-  @pytest.mark.skipif(not TOKAMAX_AVAILABLE, reason="KDA API not available in the installed tokamax")
   def test_forward_shape(self, mesh):
     attn = self._make_attn(mesh)
     B, T, D = 2, 64, 128
@@ -270,7 +256,6 @@ class TestKimiDeltaAttention:
     assert aux is None
 
   @pytest.mark.tpu_only
-  @pytest.mark.skipif(not TOKAMAX_AVAILABLE, reason="KDA API not available in the installed tokamax")
   def test_forward_no_nan_inf(self, mesh):
     attn = self._make_attn(mesh)
     x = jax.random.normal(jax.random.PRNGKey(0), (1, 64, 128))
@@ -280,7 +265,6 @@ class TestKimiDeltaAttention:
     assert jnp.any(output != 0)
 
   @pytest.mark.tpu_only
-  @pytest.mark.skipif(not TOKAMAX_AVAILABLE, reason="KDA API not available in the installed tokamax")
   def test_sequence_padding(self, mesh):
     """Non-divisible sequence lengths should be handled via padding."""
     attn = self._make_attn(mesh)
@@ -290,7 +274,6 @@ class TestKimiDeltaAttention:
     assert output.shape == (B, T, D)
 
   @pytest.mark.tpu_only
-  @pytest.mark.skipif(not TOKAMAX_AVAILABLE, reason="KDA API not available in the installed tokamax")
   def test_deterministic(self, mesh):
     attn = self._make_attn(mesh)
     x = jax.random.normal(jax.random.PRNGKey(0), (1, 64, 128))
@@ -299,7 +282,6 @@ class TestKimiDeltaAttention:
     assert jnp.allclose(o1, o2, atol=1e-5)
 
   @pytest.mark.tpu_only
-  @pytest.mark.skipif(not TOKAMAX_AVAILABLE, reason="KDA API not available in the installed tokamax")
   def test_packed_sequences_supported(self, mesh):
     """Test that KDA supports packed sequences with segment_ids."""
     attn = self._make_attn(mesh)
@@ -320,7 +302,6 @@ class TestKimiDeltaAttention:
     assert jnp.isfinite(o).all()
 
   @pytest.mark.tpu_only
-  @pytest.mark.skipif(not TOKAMAX_AVAILABLE, reason="KDA API not available in the installed tokamax")
   def test_segment_ids_padding_alignment(self, mesh):
     """When T % 64 != 0, segment_ids should be padded along with hidden_states."""
     attn = self._make_attn(mesh)
@@ -340,7 +321,6 @@ class TestKimiDeltaAttention:
     assert jnp.isfinite(o).all()
 
   @pytest.mark.tpu_only
-  @pytest.mark.skipif(not TOKAMAX_AVAILABLE, reason="KDA API not available in the installed tokamax")
   def test_segment_ids_none_fallback(self, mesh):
     """Test that segment_ids=None falls back to legacy behavior."""
     attn = self._make_attn(mesh)
@@ -350,7 +330,6 @@ class TestKimiDeltaAttention:
     assert jnp.allclose(o1, o2, atol=1e-5)
 
   @pytest.mark.tpu_only
-  @pytest.mark.skipif(not TOKAMAX_AVAILABLE, reason="tokamax not available")
   def test_row_independence(self, mesh):
     """Hard verification: row0 and row1 use different inputs; only change row1's seg,
     assert row0 output unchanged.
@@ -380,7 +359,6 @@ class TestKimiDeltaAttention:
     )
 
   @pytest.mark.tpu_only
-  @pytest.mark.skipif(not TOKAMAX_AVAILABLE, reason="KDA API not available in the installed tokamax")
   def test_packed_segment_no_leak_within_row(self, mesh):
     """Within a single row, changing tokens in segment 2 must not affect segment 1's
     output (and vice versa). Complements test_row_independence (cross-row) by
@@ -425,7 +403,6 @@ class TestKimiDeltaAttention:
 class TestChunkKda:
   """Direct tests for the chunk_kda kernel via tokamax backend."""
 
-  @pytest.mark.skipif(not TOKAMAX_AVAILABLE, reason="tokamax not available")
   def test_basic(self):
 
     B, T, H, K, V = 1, 2048, 4, 128, 128
@@ -511,7 +488,6 @@ class TestNaiveKda:
   """Compare tokamax chunk_kda kernel against naive recurrent KDA implementation."""
 
   @pytest.mark.tpu_only
-  @pytest.mark.skipif(not TOKAMAX_AVAILABLE, reason="tokamax not available")
   def test_chunk_kda_vs_naive(self):
     """Verify chunk_kda matches the naive Delta Rule recurrence."""
 
@@ -602,7 +578,6 @@ class TestNaiveKda:
     )
 
   @pytest.mark.tpu_only
-  @pytest.mark.skipif(not TOKAMAX_AVAILABLE, reason="tokamax not available")
   def test_chunk_kda_vs_naive_bf16(self):
     """Verify chunk_kda matches naive in bfloat16 (training dtype)."""
 
@@ -651,7 +626,6 @@ class TestQkL2Norm:
     return jax.sharding.Mesh(jax.devices(), ("x",))
 
   @pytest.mark.tpu_only
-  @pytest.mark.skipif(not TOKAMAX_AVAILABLE, reason="KDA API not available in the installed tokamax")
   def test_qk_l2norm_applied_outside_kernel(self, mesh):
     """With use_qk_norm=True, Q and K should be L2-normalized before kernel call."""
     cfg = _MockKdaConfig(use_qk_norm=True)
@@ -664,7 +638,6 @@ class TestQkL2Norm:
     assert not jnp.any(jnp.isnan(output))
 
   @pytest.mark.tpu_only
-  @pytest.mark.skipif(not TOKAMAX_AVAILABLE, reason="KDA API not available in the installed tokamax")
   def test_qk_l2norm_always_on_regardless_of_flag(self, mesh):
     """KDA always L2-normalizes Q/K: the shared use_qk_norm flag does not turn it off.
 
@@ -746,7 +719,6 @@ class TestKdaBackward:
     grad_params, grad_input = grads
     return grad_params, grad_input
 
-  @pytest.mark.skipif(not TOKAMAX_AVAILABLE, reason="tokamax not available")
   def test_backward_no_nan(self, mesh):
     """Activation gradient should be free of NaN/Inf and non-zero."""
     attn = self._make_attn(mesh)
@@ -757,7 +729,6 @@ class TestKdaBackward:
     assert not jnp.any(jnp.isinf(grad_input)), "grad_input contains Inf"
     assert jnp.any(grad_input != 0), "grad_input is all zeros"
 
-  @pytest.mark.skipif(not TOKAMAX_AVAILABLE, reason="tokamax not available")
   def test_backward_deterministic(self, mesh):
     """Two VJP runs should produce identical gradients."""
     attn = self._make_attn(mesh)
@@ -767,7 +738,6 @@ class TestKdaBackward:
     _, grad2 = self._run_vjp(attn, x, mesh)
     assert jnp.allclose(grad1, grad2, atol=1e-5), "Backward is not deterministic"
 
-  @pytest.mark.skipif(not TOKAMAX_AVAILABLE, reason="tokamax not available")
   def test_weight_grads_no_nan(self, mesh):
     """Every parameter gradient should be free of NaN/Inf and non-zero."""
     attn = self._make_attn(mesh)
@@ -781,7 +751,6 @@ class TestKdaBackward:
       assert not jnp.any(jnp.isinf(g)), f"weight grad {i} contains Inf"
       assert jnp.any(g != 0), f"weight grad {i} is all zeros"
 
-  @pytest.mark.skipif(not TOKAMAX_AVAILABLE, reason="tokamax not available")
   def test_backward_bf16(self, mesh):
     """bf16 backward should produce valid gradients."""
     attn = self._make_attn(mesh, dtype=jnp.bfloat16, weight_dtype=jnp.bfloat16)
@@ -816,8 +785,7 @@ class TestKdaLayerParity:
   constraint bugs that kernel-only tests cannot see.
   """
 
-  @pytest.mark.skipif(not TOKAMAX_AVAILABLE, reason="tokamax not available")
-  def test_full_layer_mosaic_vs_xla_parity(self, monkeypatch):
+  def test_full_layer_mosaic_vs_xla_parity(self):
     mesh = jax.sharding.Mesh(jax.devices(), ("x",))
     cfg = _MockKdaConfig()
     rngs = nnx.Rngs(0)
@@ -837,12 +805,12 @@ class TestKdaLayerParity:
       return _loss(attn, x_in)
 
     # Weight gradients via the split-params pattern (see TestKdaBackward).
-    graphdef, params, other = nnx.split(attn, nnx.Param, ...)
-
-    def _loss_params(params):
-      return _loss(nnx.merge(graphdef, params, other), x)
-
     def _run():
+      graphdef, params, other = nnx.split(attn, nnx.Param, ...)
+
+      def _loss_params(params):
+        return _loss(nnx.merge(graphdef, params, other), x)
+
       o, _ = attn(x, decoder_segment_ids=seg_ids)
       return (
           jax.device_get(o),
@@ -854,15 +822,7 @@ class TestKdaLayerParity:
     o_mosaic, grad_x_mosaic, leaves_mosaic = _run()
 
     # --- XLA reference implementation, same module and weights ---
-    orig = tokamax_kda_api.kimi_delta_attention
-
-    def _xla_impl(*args, **kwargs):
-      kwargs["implementation"] = "xla"
-      return orig(*args, **kwargs)
-
-    # The adapter imports kimi_delta_attention lazily inside the function,
-    # so patching the module attribute switches the implementation.
-    monkeypatch.setattr(tokamax_kda_api, "kimi_delta_attention", _xla_impl)
+    attn.implementation = "xla"
     o_xla, grad_x_xla, leaves_xla = _run()
 
     # The two tokamax implementations are not bitwise identical — tokamax's
@@ -973,7 +933,6 @@ class TestShortConvolution:
     assert jnp.allclose(out[:, :2, :], 0.0, atol=0.0), "halo rows must be zeros on the only rank"
     assert jnp.allclose(out[:, 2:, :], x, atol=0.0)
 
-  @pytest.mark.tpu_only
   @pytest.mark.skipif(len(jax.devices()) < 2, reason="need >=2 devices for CP test")
   @pytest.mark.parametrize("layout", ["uniform", "rank_boundary", "spanning_ranks"])
   def test_short_conv_cp_halo(self, layout):
@@ -1003,7 +962,7 @@ class TestShortConvolution:
     B, T = 2, 32  # divisible by cp_size
     x = jax.random.normal(jax.random.PRNGKey(0), (B, T, features))
 
-    # Segment layouts exercising different halo/masking interactions.
+    # Document boundaries relative to the CP split.
     # T_local = T // cp_size = 16 per rank.
     if layout == "uniform":
       # No cross-segment masking; halo tokens are the true left context.
@@ -1049,6 +1008,9 @@ class TestShortConvolution:
       return conv(x_local, segment_ids=seg_local)
 
     cp_out = _conv_cp(xs, segs)
+    cp_grad = jax.grad(lambda z: jnp.square(_conv_cp(z, segs)).sum())(xs)
+    ref_grad = jax.grad(lambda z: jnp.square(conv(z, segment_ids=seg_ids)).sum())(x)
+    np.testing.assert_allclose(cp_grad, ref_grad, rtol=1e-5, atol=1e-5)
     # All-gather: replicate across context axis so we can compare.
     cp_out_full = jax.device_get(
         jax.lax.with_sharding_constraint(cp_out, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()))
@@ -1063,7 +1025,6 @@ class TestShortConvolution:
         f"max_diff={float(jnp.abs(cp_out_full - ref_out).max()):.2e}"
     )
 
-  @pytest.mark.tpu_only
   @pytest.mark.skipif(len(jax.devices()) < 2, reason="need >=2 devices for CP test")
   def test_short_conv_cp_rejects_oversized_halo(self):
     """halo_size > T_local under CP must fail clearly, not silently convolve
@@ -1124,7 +1085,6 @@ class TestKdaCp:
     n_devices = (len(devices) // cp_size) * cp_size
     return jax.sharding.Mesh(np.array(devices[:n_devices]).reshape(cp_size, -1), ("context", "x"))
 
-  @pytest.mark.skipif(not TOKAMAX_AVAILABLE, reason="tokamax not available")
   @pytest.mark.skipif(len(jax.devices()) < 2, reason="need >=2 devices for CP test")
   @pytest.mark.parametrize("cp_size", [2, 4])
   def test_kda_cp_equivalence(self, cp_size):
@@ -1134,7 +1094,9 @@ class TestKdaCp:
 
     mesh_cp = self._cp_mesh(cp_size=cp_size)
 
-    B, T, H, K, V = 2, 128, 4, 128, 128
+    # Direct kernel calls receive an aligned local sequence. The full layer
+    # separately covers short sequences that need padding before sharding.
+    B, T, H, K, V = 2, 64 * cp_size, 4, 128, 128
     key = jax.random.PRNGKey(42)
     keys = jax.random.split(key, 5)
     q = jax.nn.silu(jax.random.normal(keys[0], (B, T, H, K), dtype=jnp.float32))
@@ -1152,7 +1114,7 @@ class TestKdaCp:
 
     # --- CP run: shard along T, call chunk_kda with context_parallel_metadata ---
 
-    cp_ctx = ContextParallelMetadata(mesh=mesh_cp, axis_name="context")
+    cp_ctx = get_cp_metadata_class()(mesh=mesh_cp, axis_name="context")
 
     # Shard all inputs along T (axis 1).
     pspec_4d = jax.sharding.PartitionSpec(None, "context", None, None)
@@ -1198,7 +1160,6 @@ class TestKdaCp:
     # CP output should match reference within tolerance.
     _assert_close(cp_o_full, ref_o, "kda_cp_equivalence", atol=5e-3, rtol=1e-3)
 
-  @pytest.mark.skipif(not TOKAMAX_AVAILABLE, reason="tokamax not available")
   @pytest.mark.skipif(len(jax.devices()) < 2, reason="need >=2 devices for CP test")
   def test_kda_cp_backward(self):
     """CP backward: gradients match the non-CP reference (fwd+bwd through the CP kernels)."""
@@ -1228,7 +1189,7 @@ class TestKdaCp:
     ref_grads = jax.grad(_loss_ref, argnums=(0, 1, 2, 3, 4))(*args)
 
     # --- CP gradients: shard inputs along T, run the kernel under CP ---
-    cp_ctx = ContextParallelMetadata(mesh=mesh_cp, axis_name="context")
+    cp_ctx = get_cp_metadata_class()(mesh=mesh_cp, axis_name="context")
     pspec_4d = jax.sharding.PartitionSpec(None, "context", None, None)
     pspec_3d = jax.sharding.PartitionSpec(None, "context", None)
     pspec_2d = jax.sharding.PartitionSpec(None, "context")
@@ -1276,9 +1237,9 @@ class TestKdaCp:
     for name, tol, cg, rg in zip(names, tols, cp_grads, ref_grads):
       _assert_close(jax.device_get(cg), jax.device_get(rg), f"kda_cp_bwd_{name}", atol=tol, rtol=1e-3)
 
-  @pytest.mark.skipif(not TOKAMAX_AVAILABLE, reason="tokamax not available")
   @pytest.mark.skipif(len(jax.devices()) < 2, reason="need >=2 devices for CP test")
-  def test_kda_cp_full_layer_dummy_segments(self):
+  @pytest.mark.parametrize("cp_size", [2, 4])
+  def test_kda_cp_full_layer_dummy_segments(self, cp_size):
     """Full KimiDeltaAttention under CP without user segment_ids.
 
     Covers the layer's internal dummy-segment synthesis path (cp_size > 1
@@ -1286,8 +1247,10 @@ class TestKdaCp:
     injection and kernel-side CP metadata derivation must combine to
     reproduce the non-CP output, and the CP backward must be finite.
     """
-    cp_size = 2
+    if len(jax.devices()) < cp_size:
+      pytest.skip(f"need >={cp_size} devices for CP={cp_size}")
     mesh_cp = self._cp_mesh(cp_size=cp_size)
+    # At CP=4 this input would give only 32 tokens per rank without padding.
     B, T, D = 2, 128, 128
     x = jax.random.normal(jax.random.PRNGKey(7), (B, T, D))
 
@@ -1320,9 +1283,9 @@ class TestKdaCp:
     grad_x = jax.device_get(jax.grad(_sum_cp)(x))
     assert np.all(np.isfinite(grad_x)), "non-finite gradient through full-layer CP backward"
 
-  @pytest.mark.skipif(not TOKAMAX_AVAILABLE, reason="tokamax not available")
   @pytest.mark.skipif(len(jax.devices()) < 2, reason="need >=2 devices for CP test")
-  def test_kda_cp_full_layer_packed_segments(self):
+  @pytest.mark.parametrize("axis", ["context", "expert"])
+  def test_kda_cp_full_layer_packed_segments(self, axis):
     """Full KimiDeltaAttention under CP with multiple real packed segments.
 
     Unlike the dummy-segment test, the layouts here stress the composition
@@ -1336,15 +1299,17 @@ class TestKdaCp:
     Forward output and input/weight gradients must match the non-CP run.
     """
     cp_size = 2
-    mesh_cp = self._cp_mesh(cp_size=cp_size)
-    mesh_ref = jax.sharding.Mesh(np.array(jax.devices()), ("x",))
+    mesh_cp = jax.sharding.Mesh(np.asarray(jax.devices()[:cp_size]), (axis,))
+    mesh_ref = jax.sharding.Mesh(np.asarray(jax.devices()[:cp_size]), ("x",))
     B, T, D = 2, 128, 128
     x = jax.random.normal(jax.random.PRNGKey(11), (B, T, D))
 
     def _build(mesh):
       # Same rng seed on both meshes -> identical weights.
       # head_dim must be a multiple of 128 under CP (mosaic kernel constraint).
-      cfg = _MockKdaConfig(head_dim=128)
+      cfg = _MockKdaConfig(
+          head_dim=128, context_sharding=axis, logical_axis_rules=(("activation_batch", ("fsdp", "expert")),)
+      )
       rngs = nnx.Rngs(0)
       return attention_kda.KimiDeltaAttention(config=cfg, layer_idx=0, mesh=mesh, rngs=rngs)
 
@@ -1403,40 +1368,6 @@ class TestKdaCp:
           tol=2e-2,
       )
 
-  @pytest.mark.skipif(len(jax.devices()) < 2, reason="need >=2 devices for CP test")
-  def test_kda_cp_requires_tokamax_metadata(self, monkeypatch):
-    """If ContextParallelMetadata failed to import, CP must refuse to run.
-
-    CP without cross-rank metadata would silently split the recurrent
-    state across ranks, so the layer raises instead of degrading.
-    """
-    mesh = self._cp_mesh(cp_size=2)
-    cfg = _MockKdaConfig(head_dim=128)
-    rngs = nnx.Rngs(0)
-    attn = attention_kda.KimiDeltaAttention(config=cfg, layer_idx=0, mesh=mesh, rngs=rngs)
-
-    monkeypatch.setattr(attention_kda, "TokamaxContextParallelMetadata", None)
-    x = jax.random.normal(jax.random.PRNGKey(0), (2, 128, 128))
-    with pytest.raises(ImportError, match="ContextParallelMetadata"):
-      attn(x)
-
-  @pytest.mark.skipif(len(jax.devices()) < 2, reason="need >=2 devices for CP test")
-  def test_kda_cp_rejects_load_balance(self):
-    """KDA CP should raise ValueError when load_balance is enabled."""
-    mesh = self._cp_mesh(cp_size=2)
-    cfg = _MockKdaConfig(context_parallel_load_balance=True)
-    rngs = nnx.Rngs(0)
-    attn = attention_kda.KimiDeltaAttention(
-        config=cfg,
-        layer_idx=0,
-        mesh=mesh,
-        rngs=rngs,
-    )
-    x = jax.random.normal(jax.random.PRNGKey(0), (1, 64, 128))
-    with pytest.raises(ValueError, match="load_balance"):
-      attn(x)
-
-  @pytest.mark.skipif(not TOKAMAX_AVAILABLE, reason="tokamax not available")
   def test_kda_no_cp_without_load_balance_ok(self):
     """KDA without CP (cp_size=1) should succeed."""
     mesh = jax.sharding.Mesh(jax.devices(), ("x",))
@@ -1467,6 +1398,7 @@ def _kda_pyconfig(**kwargs):
   by default; individual tests override it to exercise the guard.
   """
   defaults = {
+      "decoder_block": "default",
       "attention_type": "kda",
       "scan_layers": False,
       "max_segments_per_seq": 4,
@@ -1479,10 +1411,99 @@ def _kda_pyconfig(**kwargs):
   )
 
 
+@pytest.mark.skipif(is_decoupled(), reason="Decoupled requirements pin Tokamax 0.0.12 without KDA")
+@pytest.mark.skipif(len(jax.devices()) < 4, reason="Requires four logical CPU devices")
+@pytest.mark.parametrize("cp_size,packed", [(2, False), (4, True)])
+def test_expert_as_context_matches_unsharded(cp_size, packed):
+  """Use real batch rules, including expert, and compare every trainable gradient."""
+  # Exercise a partial final chunk, an exact document boundary and a document
+  # spanning all four ranks. The last row ends early, leaving empty CP shards.
+  x = jax.random.normal(jax.random.key(3), (4, 253 if packed else 125, 16))
+  segments = jnp.ones(x.shape[:2], jnp.int32).at[-1, 119:].set(0)
+  if packed:
+    segments = segments.at[0, 64:].set(2).at[1, 72:].set(2)
+
+  def evaluate(degree):
+    # The reference has CP size one. For expert=2 both FSDP and
+    # expert appear in the batch rule; for expert=4 only expert is active.
+    cfg = _kda_pyconfig(
+        context_sharding="expert",
+        ici_expert_parallelism=degree,
+        ici_fsdp_parallelism=4 // degree,
+        context_parallel_load_balance=False,
+        packing=packed,
+        max_segments_per_seq=2 if packed else -1,
+        kda_tokamax_implementation="xla",
+        use_kda_safe_gate=packed,
+        kda_lower_bound=-5.0 if packed else 0.0,
+        base_emb_dim=16,
+        base_num_query_heads=2,
+        base_num_kv_heads=2,
+        head_dim=8,
+        dtype="float32",
+        weight_dtype="float32",
+    )
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:4]).reshape(4 // degree, degree), ("fsdp", "expert"))
+    module = attention_kda.KimiDeltaAttention(cfg, layer_idx=0, mesh=mesh, rngs=nnx.Rngs(0))
+    graph, params, other = nnx.split(module, nnx.Param, ...)
+
+    def loss(weights, inputs):
+      out, _ = nnx.merge(graph, weights, other)(inputs, decoder_segment_ids=segments)
+      return jnp.sum(jnp.square(out)), out
+
+    (_, out), grads = jax.jit(jax.value_and_grad(loss, (0, 1), has_aux=True))(params, x)
+    return out, grads
+
+  reference, reference_grads = evaluate(1)
+  actual, actual_grads = evaluate(cp_size)
+  np.testing.assert_allclose(actual, reference, atol=1e-5, rtol=1e-5)
+  assert bool(jnp.any(actual[:, 64:110] != 0))
+  np.testing.assert_array_equal(actual[-1, 119:], 0)
+  for (path, grad), expected in zip(
+      jax.tree_util.tree_leaves_with_path(actual_grads), jax.tree.leaves(reference_grads), strict=True
+  ):
+    _assert_rel_l2_close(grad, expected, jax.tree_util.keystr(path), tol=2e-5)
+
+
 class TestKdaConfigGuards:
   """Config-time guards for invalid KDA combinations."""
 
-  def test_kda_cp_rejects_load_balance_at_config_time(self):
+  @pytest.mark.skipif(len(jax.devices()) < 2, reason="need >=2 devices for CP test")
+  def test_kda_cp_requires_tokamax_metadata(self, monkeypatch):
+    """If ContextParallelMetadata failed to import, CP must refuse to run.
+
+    CP without cross-rank metadata would silently split the recurrent
+    state across ranks, so the layer raises instead of degrading.
+    """
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("context",))
+    cfg = _MockKdaConfig(head_dim=128)
+    rngs = nnx.Rngs(0)
+    attn = attention_kda.KimiDeltaAttention(config=cfg, layer_idx=0, mesh=mesh, rngs=rngs)
+
+    monkeypatch.setitem(sys.modules, "tokamax._src.ops.kda", None)
+    monkeypatch.setitem(sys.modules, "tokamax._src.ops.kda.cp_utils", None)
+    x = jax.random.normal(jax.random.PRNGKey(0), (2, 128, 128))
+    with pytest.raises(ImportError, match="ContextParallelMetadata"):
+      attn(x)
+
+  @pytest.mark.skipif(len(jax.devices()) < 2, reason="need >=2 devices for CP test")
+  def test_kda_cp_rejects_load_balance(self):
+    """KDA CP should raise ValueError when load_balance is enabled."""
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("context",))
+    cfg = _MockKdaConfig(context_parallel_load_balance=True)
+    rngs = nnx.Rngs(0)
+    attn = attention_kda.KimiDeltaAttention(
+        config=cfg,
+        layer_idx=0,
+        mesh=mesh,
+        rngs=rngs,
+    )
+    x = jax.random.normal(jax.random.PRNGKey(0), (1, 64, 128))
+    with pytest.raises(ValueError, match="load_balance"):
+      attn(x)
+
+  @pytest.mark.parametrize("axis", ["context", "expert"])
+  def test_kda_cp_rejects_load_balance_at_config_time(self, axis):
     """KDA under CP must reject load balancing when the config is parsed.
 
     `context_parallel_load_balance` defaults to true, so without the config
@@ -1490,10 +1511,11 @@ class TestKdaConfigGuards:
     after device allocation and weight initialization. The layer keeps its own
     runtime check as defense in depth.
     """
+    overrides = {"context_sharding": axis, f"ici_{axis}_parallelism": 2}
     with pytest.raises(ValueError, match="context_parallel_load_balance"):
-      _kda_pyconfig(ici_context_parallelism=2, context_parallel_load_balance=True)
-    cfg = _kda_pyconfig(ici_context_parallelism=2, context_parallel_load_balance=False)
-    assert cfg.ici_context_parallelism == 2
+      _kda_pyconfig(**overrides, context_parallel_load_balance=True)
+    cfg = _kda_pyconfig(**overrides, context_parallel_load_balance=False)
+    assert cfg.context_sharding == axis
 
   def test_kda_packing_requires_max_segments_at_config_time(self):
     """A packed KDA run needs a static segment bound before the data pipeline is built.
@@ -1506,6 +1528,30 @@ class TestKdaConfigGuards:
       _kda_pyconfig(packing=True, max_segments_per_seq=-1)
     cfg = _kda_pyconfig(packing=True, max_segments_per_seq=8)
     assert cfg.max_segments_per_seq == 8
+
+  @pytest.mark.parametrize("dataset_type", ["tfds", "c4_mlperf"])
+  def test_rejects_packers_without_a_segment_cap(self, dataset_type):
+    with pytest.raises(ValueError, match="does not enforce max_segments_per_seq"):
+      _kda_pyconfig(packing=True, dataset_type=dataset_type, eval_interval=-1)
+
+  def test_only_generic_decoder_routes_kda(self):
+    with pytest.raises(ValueError, match="decoder_block=default"):
+      _kda_pyconfig(decoder_block="llama2")
+
+  def test_gate_and_backend_defaults(self):
+    cfg = _kda_pyconfig(packing=False, max_segments_per_seq=-1)
+    assert cfg.kda_lower_bound == 0.0
+    assert cfg.kda_kernel == "tokamax"
+    assert cfg.kda_tokamax_implementation == "mosaic"
+    with pytest.raises(ValueError, match="kda_lower_bound"):
+      _kda_pyconfig(use_kda_safe_gate=True)
+    assert _kda_pyconfig(use_kda_safe_gate=True, kda_lower_bound=-2.0).kda_lower_bound == -2.0
+    assert _kda_pyconfig(attention_type="global").kda_lower_bound == -5.0
+
+  @pytest.mark.parametrize("overrides", [{"kda_kernel": "jax"}, {"kda_tokamax_implementation": "auto"}])
+  def test_rejects_unsupported_generic_backends(self, overrides):
+    with pytest.raises(ValueError, match="kda_kernel=tokamax"):
+      _kda_pyconfig(**overrides)
 
   def test_safe_gate_requires_valid_lower_bound(self):
     """use_kda_safe_gate=True with kda_lower_bound outside [-5,0) must be rejected."""
@@ -1576,32 +1622,11 @@ class TestKdaKernelGuards:
     with pytest.raises(NotImplementedError, match="output_final_state"):
       chunk_kda(q, k, v, g, beta, scale=0.25, output_final_state=True)
 
-  def test_tokamax_adapter_rejects_initial_state(self):
-    q, k, v, g, beta = self._dummy_inputs()
-    with pytest.raises(NotImplementedError, match="initial_state"):
-      tokamax_chunk_kda(q, k, v, g, beta, scale=0.25, initial_state=jnp.zeros((2, 16, 16)))
-
-  def test_tokamax_adapter_rejects_output_final_state(self):
-    q, k, v, g, beta = self._dummy_inputs()
-    with pytest.raises(NotImplementedError, match="output_final_state"):
-      tokamax_chunk_kda(q, k, v, g, beta, scale=0.25, output_final_state=True)
-
-  def test_missing_kda_api_error_names_required_version(self):
-    """The unavailability error must say which tokamax release is needed."""
-    with pytest.raises(ImportError) as excinfo:
-      raise kda_api_unavailable()
-    message = str(excinfo.value)
-    assert _MIN_TOKAMAX_VERSION in message, "error must name the first release shipping the KDA API"
-    assert "tokamax._src.ops.experimental.kda" in message
-    assert "pip install" in message, "error must give an actionable upgrade command"
-
-  def test_missing_kda_api_error_keeps_detail_and_cause(self):
-    """Callers can explain what needed the API, and the cause stays chained."""
-    cause = ImportError("no module named tokamax._src.ops.experimental.kda")
-    with pytest.raises(ImportError) as excinfo:
-      raise kda_api_unavailable(cause, detail="ContextParallelMetadata is unavailable.")
-    assert str(excinfo.value).startswith("ContextParallelMetadata is unavailable.")
-    assert excinfo.value.__cause__ is cause
+  def test_missing_public_op_fails_at_dispatch(self, monkeypatch):
+    monkeypatch.setitem(sys.modules, "tokamax.ops", SimpleNamespace())
+    with pytest.raises(ImportError, match="tokamax.ops.kimi_delta_attention") as caught:
+      chunk_kda(*self._dummy_inputs())
+    assert isinstance(caught.value.__cause__, AttributeError)
 
 
 # ---------------------------------------------------------------------------
@@ -1687,7 +1712,6 @@ class TestKdaE2eSmoke:
   """
 
   @pytest.mark.tpu_only
-  @pytest.mark.skipif(not TOKAMAX_AVAILABLE, reason="KDA API not available in the installed tokamax")
   def test_delayed_copy_loss_collapses(self):
     seq_len, delay, steps, batch, num_layers = 64, 5, 300, 32, 2
     cfg = SimpleNamespace(
@@ -1707,6 +1731,10 @@ class TestKdaE2eSmoke:
         kda_lower_bound=-5.0,
         max_segments_per_seq=25,
         context_sharding="context",
+        context_parallel_load_balance=False,
+        packing=False,
+        kda_tokamax_implementation="mosaic",
+        kda_tokamax_remat_safe=True,
     )
     # Delay beyond the conv receptive field, or the task is solvable without
     # any KDA state (see review of the original permutation task).

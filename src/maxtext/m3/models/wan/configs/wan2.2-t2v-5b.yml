@@ -1,0 +1,67 @@
+# Copyright 2023–2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Wan 2.2 TI2V 5B (Wan-AI/Wan2.2-TI2V-5B-Diffusers), text-to-video configuration (nested schema matching `DiffusionConfig`).
+
+defaults:
+  - wan
+  - _self_
+
+pipeline:
+  pretrained_model_name_or_path: 'Wan-AI/Wan2.2-TI2V-5B-Diffusers'
+  model_name: wan2.2
+  model_type: 'T2V'
+  # `model_type`s the pipeline implements for this model; others fail fast in sample.py. TI2V is a follow-up.
+  supported_types: ['T2V']
+  prompt: "A cat and a dog baking a cake together in a kitchen. The cat is carefully measuring flour, while the dog is stirring the batter with a wooden spoon. The kitchen is cozy, with sunlight streaming through the window."
+  prompt_2: "A cat and a dog baking a cake together in a kitchen. The cat is carefully measuring flour, while the dog is stirring the batter with a wooden spoon. The kitchen is cozy, with sunlight streaming through the window."
+  height: 704
+  width: 1280
+  fps: 24
+
+transformer:
+  # Architecture used when training from scratch (no checkpoint_directory). Values: Wan2.2-TI2V-5B.
+  num_attention_heads: 24
+  in_channels: 48
+  out_channels: 48
+  ffn_dim: 14336
+  num_layers: 30
+  pos_embed_seq_len: null
+
+autoencoder:
+  base_dim: 160
+  decoder_base_dim: 256
+  z_dim: 48
+  is_residual: True
+  in_channels: 12
+  out_channels: 12
+  patch_size: 2
+  scale_factor_temporal: 4
+  scale_factor_spatial: 16
+  # Per-channel latent statistics (z_dim entries) from Wan-AI/Wan2.2-TI2V-5B-Diffusers vae/config.json.
+  latents_mean: [
+    -0.2289, -0.0052, -0.1323, -0.2339, -0.2799, 0.0174, 0.1838, 0.1557, -0.1382, 0.0542, 0.2813, 0.0891,
+    0.157, -0.0098, 0.0375, -0.1825, -0.2246, -0.1207, -0.0698, 0.5109, 0.2665, -0.2108, -0.2158, 0.2502,
+    -0.2055, -0.0322, 0.1109, 0.1567, -0.0729, 0.0899, -0.2799, -0.123, -0.0313, -0.1649, 0.0117, 0.0723,
+    -0.2839, -0.2083, -0.052, 0.3748, 0.0152, 0.1957, 0.1433, -0.2944, 0.3573, -0.0548, -0.1681, -0.0667,
+  ]
+  latents_std: [
+    0.4765, 1.0364, 0.4514, 1.1677, 0.5313, 0.499, 0.4818, 0.5013, 0.8158, 1.0344, 0.5894, 1.0901,
+    0.6885, 0.6165, 0.8454, 0.4978, 0.5759, 0.3523, 0.7135, 0.6804, 0.5833, 1.4146, 0.8986, 0.5659,
+    0.7069, 0.5338, 0.4889, 0.4917, 0.4069, 0.4999, 0.6866, 0.4093, 0.5709, 0.6065, 0.6415, 0.4944,
+    0.5726, 1.2042, 0.5458, 1.6887, 0.3971, 1.06, 0.3943, 0.5537, 0.5444, 0.4089, 0.7468, 0.7744,
+  ]
+
+scheduler:
+  flow_shift: 5.0

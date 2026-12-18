@@ -41,7 +41,10 @@ Still imported from Tunix at runtime, i.e. the remaining port surface:
     `_bulk_align_and_unstack`; that patch goes away once the port lands.
 """
 
+import ast
 import functools
+import importlib
+import json
 import os
 from typing import Mapping, Any, Callable, Dict, Tuple, Optional
 from absl import logging
@@ -61,11 +64,71 @@ DEFAULT_TPU_NUM_LANES = 128
 MOE_MLP_WEIGHTS = frozenset({"wi", "wi_0", "wi_1", "wo"})
 
 
+class MoEFusedLayout:
+  """How the rollout expects a pre-fused MoE `wi` kernel to be laid out.
+
+  `PER_SHARD_INTERLEAVE` places each tensor-parallel shard's gate chunk
+  immediately before its up chunk, zero-padding each chunk to the GMM_v2
+  lane requirement. `CONCAT` is a plain `[gate | up]` split on the last axis.
+  """
+
+  PER_SHARD_INTERLEAVE = "per_shard_interleave"
+  CONCAT = "concat"
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+  """Coerces a config blob to a dict; it arrives as JSON, a repr, or a DictConfig."""
+  if isinstance(value, dict):
+    return value
+  if isinstance(value, str):
+    for parse in (json.loads, ast.literal_eval):
+      try:
+        parsed = parse(value)
+      except (ValueError, SyntaxError):
+        continue
+      if isinstance(parsed, dict):
+        return parsed
+    logging.warning("Could not parse config blob: %.120s", value)
+    return {}
+  if type(value).__name__ == "DictConfig":
+    omegaconf = importlib.import_module("omegaconf")
+    return omegaconf.OmegaConf.to_container(value, resolve=True)
+  return {}
+
+
 def pad_to_tpu_lanes(dim: int, lane_size: int = DEFAULT_TPU_NUM_LANES) -> int:
   """Rounds dim up to the nearest multiple of lane_size."""
   if dim <= 0:
     return 0
   return ((dim + lane_size - 1) // lane_size) * lane_size
+
+
+def get_moe_intermediate_size(hf_config: Any) -> Optional[int]:
+  """Returns the per-expert MLP dimension of a Hugging Face config, or None for a dense model.
+
+  Most MoE configs store it as `moe_intermediate_size`. Models whose MLPs are all MoE (e.g. GPT-OSS,
+  Mixtral) have no such field; their per-expert MLP dimension is `intermediate_size`.
+  """
+  moe_intermediate_size = getattr(hf_config, "moe_intermediate_size", None)
+  if moe_intermediate_size is not None:
+    return moe_intermediate_size
+  num_experts = getattr(hf_config, "num_local_experts", None) or getattr(hf_config, "num_experts", None)
+  if num_experts is not None and num_experts > 1:
+    return getattr(hf_config, "intermediate_size", None)
+  return None
+
+
+def uses_maxtext_vllm_adapter(config: Any) -> bool:
+  """Returns whether vLLM is configured to instantiate MaxTextForCausalLM."""
+  overrides = getattr(config, "vllm_hf_overrides", None)
+  if isinstance(overrides, str):
+    return "MaxTextForCausalLM" in overrides
+  if isinstance(overrides, dict):
+    architectures = overrides.get("architectures", ())
+    if isinstance(architectures, str):
+      architectures = (architectures,)
+    return "MaxTextForCausalLM" in architectures
+  return False
 
 
 def compute_padded_moe_mlp_dim(
@@ -80,7 +143,7 @@ def compute_padded_moe_mlp_dim(
   `2 * num_lanes * moe_mlp_tp_size`.
 
   Args:
-    hidden_size: Unpadded MoE intermediate size (`moe_intermediate_size`).
+    hidden_size: Unpadded MoE intermediate size (see `get_moe_intermediate_size`).
     moe_mlp_tp_size: TP degree across the MLP dimension (`tp * attn_dp`).
     num_lanes: TPU vector-register lane count. Pass the runtime-probed
       `pltpu.get_tpu_info().num_lanes` when a TPU handle is available; the default

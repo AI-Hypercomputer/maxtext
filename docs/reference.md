@@ -54,7 +54,7 @@ Key concepts including checkpointing strategies, quantization, tiling, and Mixtu
 :link: reference/kda_cp_support
 :link-type: doc
 
-Design of Kimi Delta Attention (KDA) CP support: halo exchange, per-rank recurrent state, segment handling, and constraints.
+Configure Kimi Delta Attention on the generic decoder, shard sequences across context or expert ranks, and verify packed inputs.
 ```
 ````
 

@@ -49,4 +49,4 @@ python3 -m maxtext.trainers.pre_train.train "${MAXTEXT_CONFIGS_DIR:-${MAXTEXT_RE
   tokenizer_path=${TOKENIZER_PATH} attention=flash dtype=bfloat16 \
   weight_dtype=bfloat16 megablox=False sparse_matmul=False capacity_factor=1.25
 
-# TODO(ranran): Add decoding, fine-tuning, and forward_pass_logit_checker tests after b/384580048
+# TODO: Add decoding, fine-tuning, and forward_pass_logit_checker tests after b/384580048

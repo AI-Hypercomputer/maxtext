@@ -65,12 +65,17 @@ logical_axis_rules: [
                       ['activation_batch', ['data', 'fsdp', 'fsdp_transpose', 'expert']],
                       ['activation_length', ['context']],
                       ['activation_norm_length', ['context']],
+                      ['activation_norm_length_routed', ['context']],
                       ['activation_embed', []],
+                      ['activation_embed_routed', []],
                       ['activation_stage', 'stage'],
                       # General Weights
                       ['mlp', ['fsdp_transpose']],
                       ['embed', ['fsdp', 'context', 'expert']],
                       ['embed_attn', ['fsdp', 'context', 'expert']],
+                      # Placed after embed_attn so o_b_proj ('o_lora_up_proj', 'embed_attn') keeps context sharding.
+                      ['o_lora_up_proj', ['fsdp', 'fsdp_transpose', 'expert']],
+                      ['engram_vocab', ['fsdp', 'fsdp_transpose', 'context', 'expert']],
                       ['norm', []],
                       ['layers', 'stage'],
                   ]

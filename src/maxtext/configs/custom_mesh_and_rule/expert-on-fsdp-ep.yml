@@ -52,6 +52,8 @@ logical_axis_rules: [
                       ['kv_lora', ['fsdp', 'fsdp_transpose', 'context', 'context_usp_ulysses', 'expert']],
                       ['kv_lora', ['fsdp', 'context', 'context_usp_ulysses', 'expert']],
                       ["kv_lora_up_proj", []],
+                      ['o_lora_up_proj', ['fsdp', 'fsdp_transpose', 'context', 'context_usp_ulysses', 'expert']],
+                      ['o_lora_up_proj', ['fsdp', 'context', 'context_usp_ulysses', 'expert']],
                       ['embed_attn', ['fsdp', 'fsdp_transpose', 'context', 'context_usp_ulysses', 'expert']],
                       # ==========================================
                       # Mixture of Experts (MoE)
@@ -79,7 +81,9 @@ logical_axis_rules: [
                       ['activation_batch', ['data', 'fsdp', 'fsdp_transpose', 'expert']],
                       ['activation_length', ['context', 'context_usp_ulysses']],
                       ['activation_norm_length', ['tensor_sequence', 'context', 'context_usp_ulysses']],
+                      ['activation_norm_length_routed', ['tensor_sequence', 'context', 'context_usp_ulysses']],
                       ['activation_embed', ['tensor']],
+                      ['activation_embed_routed', ['tensor']],
                       ['activation_stage', 'stage'],
                       # General Weights
                       ['mlp', ['fsdp_transpose', 'tensor', 'tensor_sequence', 'autoregressive']],
@@ -92,6 +96,7 @@ logical_axis_rules: [
                       ['layers', 'stage'],
                       ['diloco', 'diloco'],
                       ['engram_dim', ['tensor']],
+                      ['engram_vocab', ['fsdp', 'fsdp_transpose', 'context', 'context_usp_ulysses', 'context_autoregressive', 'tensor', 'tensor_sequence', 'expert', 'autoregressive']],
                       ['dense_layers', []],
                       ['moe_layers', []],
                       ['local_layers', []],

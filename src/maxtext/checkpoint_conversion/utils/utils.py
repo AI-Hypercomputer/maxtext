@@ -15,10 +15,12 @@
 """Checkpoint conversion utility functions."""
 
 import contextlib
+import functools
 import gc
 import io
 import logging
 import os
+import struct
 import tempfile
 import time
 import json
@@ -42,7 +44,8 @@ from safetensors.numpy import save_file as numpy_save_file
 from safetensors.numpy import save as numpy_save
 from safetensors.flax import save as save_flax_to_bytes
 
-from huggingface_hub import HfApi, repo_exists, snapshot_download
+from huggingface_hub import HfApi, hf_hub_download, repo_exists, snapshot_download
+from huggingface_hub.utils import EntryNotFoundError
 
 from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
 from transformers import AutoModelForCausalLM
@@ -51,7 +54,9 @@ from flax.training import train_state
 from maxtext.common import checkpointing
 from maxtext.common.gcloud_stub import gcs_storage
 from maxtext.checkpoint_conversion.utils.tensor_handling import nesting_depth, single_stack_axis, stacked_axes
+from maxtext.utils import checkpoint_dtype_utils
 from maxtext.utils import max_logging
+from maxtext.utils import sparsity_utils
 import orbax.checkpoint as ocp
 
 _storage = gcs_storage()
@@ -177,6 +182,58 @@ def convert_jax_weight_to_numpy(weight: "jax.Array", dtype_str: None | str = Non
   return np_array.reshape(expected_shape)
 
 
+def torch_tensor_to_numpy(tensor) -> np.ndarray:
+  """Converts a CPU PyTorch tensor to a NumPy array, preserving bfloat16 via `ml_dtypes.bfloat16`."""
+  import ml_dtypes  # pylint: disable=import-outside-toplevel
+  import torch  # pylint: disable=import-outside-toplevel
+
+  if tensor.dtype == torch.bfloat16:  # No native numpy bfloat16: reinterpret the bits.
+    return tensor.view(torch.uint16).numpy().view(ml_dtypes.bfloat16)
+  return tensor.numpy()
+
+
+def resolve_weight_norm_alias(key: str, available_keys) -> str:
+  """Maps legacy `weight_g`/`weight_v` keys to PyTorch 2.x `parametrizations.weight.original{0,1}` when needed."""
+  if key in available_keys:
+    return key
+  for legacy, modern in (
+      (".weight_g", ".parametrizations.weight.original0"),
+      (".weight_v", ".parametrizations.weight.original1"),
+  ):
+    if key.endswith(legacy):
+      candidate = key[: -len(legacy)] + modern
+      if candidate in available_keys:
+        return candidate
+  return key
+
+
+class PthReader:
+  """Reads single tensors (as numpy) from a PyTorch `.pth` state dict file (e.g. `Wan2.1_VAE.pth`)."""
+
+  def __init__(self, weights_path: str):
+    try:
+      import torch  # pylint: disable=import-outside-toplevel
+    except ImportError as exc:
+      raise ImportError("Reading PyTorch .pth checkpoints needs torch.") from exc
+    if not os.path.isfile(weights_path):
+      raise FileNotFoundError(f"Weights file not found: {weights_path}")
+    self.state_dict = torch.load(weights_path, map_location="cpu", weights_only=True)
+
+  def get(self, key: str) -> np.ndarray:
+    resolved = resolve_weight_norm_alias(key, self.state_dict)
+    if resolved not in self.state_dict:
+      raise KeyError(f"Checkpoint key '{key}' not found in state dict.")
+    return torch_tensor_to_numpy(self.state_dict[resolved].detach().cpu())
+
+
+CHECKPOINT_FILE_SUFFIXES = (".safetensors", ".pth", ".bin")
+
+
+def has_checkpoint_files(subdir: str) -> bool:
+  """Returns True when `subdir` contains at least one `.safetensors`, `.pth`, or `.bin` weight file."""
+  return any(name.endswith(CHECKPOINT_FILE_SUFFIXES) for name in os.listdir(subdir))
+
+
 def _process(hf_path, processed_slice, output_weights, current_hook_fns, hf_shape_map, save_dtype):
   """Applies hooks, converts a JAX slice to NumPy, and appends it to the output list, used in to_huggingface"""
   # --- Case 1: 1-to-N Splitting (hf_path is a tuple) ---
@@ -205,6 +262,89 @@ def _process(hf_path, processed_slice, output_weights, current_hook_fns, hf_shap
       processed_slice = apply_hook_fns(processed_slice, target_hf_shape, current_hook_fns)
     numpy_slice = convert_jax_weight_to_numpy(processed_slice, save_dtype).reshape(target_hf_shape)
     output_weights.append((hf_path, numpy_slice))
+
+
+@functools.lru_cache(maxsize=None)
+def _get_cached_export_sparsify_jit(rule: sparsity_utils.NMSparsityRule, axis: int):
+  """Returns a cached jitted N:M sparsifier keyed by `(rule, axis)` for export."""
+  return jax.jit(functools.partial(sparsity_utils.sparsify, how=rule, axis=axis))
+
+
+def _maybe_sparsify_outputs(output_weights, maxtext_config):
+  """Applies N:M magnitude sparsity to exported decoder weights if configured.
+
+  Uses the same layer selection (`weight_sparsity_layers`,
+  `weight_sparsity_mlp_layers`, `weight_sparsity_attn_layers`,
+  `weight_sparsity_experts_only`, `weight_sparsity_experts_only_layers`) and
+  mask (`sparsity_utils.sparsify`) as weight-only sparsity in training, so that
+  the exported weights have the
+  structure the model was trained with. Hugging Face matmul weights are laid
+  out as [..., out, in], so groups of M are taken along the last (input) axis,
+  which corresponds to the innermost contracting axis in MaxText. Runs on host
+  CPU so post-gather weights are not copied back onto a single accelerator's
+  HBM.
+  """
+  n = getattr(maxtext_config, "weight_sparsity_n", None)
+  m = getattr(maxtext_config, "weight_sparsity_m", None)
+  if n is None or m is None or getattr(maxtext_config, "quantization", ""):
+    return output_weights
+
+  decoder_block = getattr(maxtext_config, "decoder_block", "")
+  # Gemma 2 pairs two HF decoder layers (2*i local, 2*i+1 global) per MaxText layer.
+  is_paired_layers = getattr(decoder_block, "value", str(decoder_block)).lower() == "gemma2"
+  if sparsity_utils.has_submodule_sparse_layers(maxtext_config):
+    mlp_idx, attn_idx = sparsity_utils.get_sparse_submodule_layer_indices(maxtext_config)
+    if is_paired_layers:
+      mlp_layers = {hf_idx for i in (mlp_idx or ()) for hf_idx in (2 * i, 2 * i + 1)}
+      attn_layers = {hf_idx for i in (attn_idx or ()) for hf_idx in (2 * i, 2 * i + 1)}
+    else:
+      mlp_layers = set() if mlp_idx is None else set(mlp_idx)
+      attn_layers = set() if attn_idx is None else set(attn_idx)
+    target_layers = None
+    experts_only_layers = None
+  else:
+    sparse_indices = sparsity_utils.get_sparse_layer_indices(maxtext_config)
+    eo_indices = sparsity_utils.get_sparse_experts_only_layer_indices(maxtext_config)
+    if not eo_indices:
+      experts_only_layers = None
+    elif is_paired_layers:
+      experts_only_layers = {hf_idx for i in eo_indices for hf_idx in (2 * i, 2 * i + 1)}
+    else:
+      experts_only_layers = set(eo_indices)
+    if sparse_indices is None:
+      if experts_only_layers is None:
+        num_decoder_layers = getattr(maxtext_config, "num_decoder_layers", None)
+        if num_decoder_layers is None:
+          target_layers = None
+        else:
+          hf_num_layers = 2 * num_decoder_layers if is_paired_layers else num_decoder_layers
+          target_layers = set(range(hf_num_layers))
+      else:
+        target_layers = None
+    elif is_paired_layers:
+      target_layers = {hf_idx for i in sparse_indices for hf_idx in (2 * i, 2 * i + 1)}
+    else:
+      target_layers = set(sparse_indices)
+    mlp_layers = attn_layers = None
+  experts_only = bool(getattr(maxtext_config, "weight_sparsity_experts_only", False))
+  scan_layers = bool(getattr(maxtext_config, "scan_layers", False))
+  rule = sparsity_utils.NMSparsityRule(n=n, m=m)
+  cpu_device = jax.devices("cpu")[0]
+  with jax.default_device(cpu_device):
+    for i, (hf_path, weight) in enumerate(output_weights):
+      if weight.ndim >= 2 and sparsity_utils.is_sparsifiable_hf_param(
+          hf_path,
+          target_layers,
+          experts_only,
+          mlp_layers=mlp_layers,
+          attn_layers=attn_layers,
+          experts_only_layers=experts_only_layers,
+          scan_layers=scan_layers,
+      ):
+        axis = sparsity_utils.hf_param_sparsity_axis(hf_path, decoder_block)
+        sparsify_fn = _get_cached_export_sparsify_jit(rule, axis)
+        output_weights[i] = (hf_path, np.asarray(sparsify_fn(jax.device_put(weight, cpu_device))))
+  return output_weights
 
 
 def process_maxtext_param(
@@ -258,6 +398,9 @@ def process_maxtext_param(
 
   # If maxtext_param_key is not in hook_fn_map, current_hook_fns is None, indicating identity (no transformation)
   current_hook_fns = hook_fn_map.get(maxtext_param_key)
+  save_dtype = checkpoint_dtype_utils.param_save_dtype(
+      maxtext_param_key, maxtext_config.weight_dtype, model_name=getattr(maxtext_config, "model_name", None)
+  )
 
   # This list will store tuples of (hf_path, hf_weight)
   output_weights = []
@@ -272,9 +415,9 @@ def process_maxtext_param(
         output_weights,
         current_hook_fns,
         hf_shape_map,
-        save_dtype=maxtext_config.weight_dtype,
+        save_dtype=save_dtype,
     )
-    return output_weights
+    return _maybe_sparsify_outputs(output_weights, maxtext_config)
 
   # Stacked MaxText weight
   # This handles the 3 remaining cases:
@@ -308,10 +451,10 @@ def process_maxtext_param(
           output_weights,
           current_hook_fns,
           hf_shape_map,
-          save_dtype=maxtext_config.weight_dtype,
+          save_dtype=save_dtype,
       )
 
-    return output_weights
+    return _maybe_sparsify_outputs(output_weights, maxtext_config)
 
   # Case 4: Multi-axis stacked -- the exact inverse of _build_multi_axis_stacked_tensor.
   # `stacked_axes` says where the stacked axes sit in the MaxText tensor: leading for
@@ -332,7 +475,7 @@ def process_maxtext_param(
           output_weights,
           current_hook_fns,
           hf_shape_map,
-          save_dtype=maxtext_config.weight_dtype,
+          save_dtype=save_dtype,
       )
       return
     axis_to_slice = axes[level] - level
@@ -346,7 +489,7 @@ def process_maxtext_param(
 
   _emit_slices(maxtext_param_weight, hf_target_paths, 0)
 
-  return output_weights
+  return _maybe_sparsify_outputs(output_weights, maxtext_config)
 
 
 def create_huggingface_hub_repo_if_not_exist(repo_id, repo_type):
@@ -710,7 +853,7 @@ def upload_state_dict_to_gcs(state_dict: dict, gs_bucket_path: str):
       state_dict: A PyTorch model's state_dict.
       gs_bucket_path: GCS destination (e.g., "gs://my-bucket/models/model.pt").
   """
-  # TODO(shuningjin): max retries exceeded when uploading hf checkpoint for deepseek3-671b, b/457821616
+  # TODO: max retries exceeded when uploading hf checkpoint for deepseek3-671b, b/457821616
   # Standardize bucket path format
   gs_bucket_path = gs_bucket_path.removeprefix("gs://")
   bucket_name, *blob_path_parts = gs_bucket_path.split("/")
@@ -861,6 +1004,32 @@ def _recursive_update(d: dict, u: dict) -> dict:
   return d
 
 
+def _param_key_from_checkpoint_tree_path(checkpoint_tree: Any, path_tuple: tuple[Any, ...]) -> str:
+  """Derives the `-`-delimited MaxText parameter key for a leaf path in an Orbax `checkpoint_tree`."""
+  raw_keys = [getattr(e, "key", getattr(e, "idx", getattr(e, "name", e))) for e in path_tuple]
+  if isinstance(checkpoint_tree, dict) and "params" in checkpoint_tree and raw_keys and raw_keys[0] == "params":
+    actual = checkpoint_tree["params"]
+    if isinstance(actual, dict) and "params" in actual and len(path_tuple) >= 2:
+      prefix = f"{raw_keys[1]}-"
+      sub_path = path_tuple[2:]
+    else:
+      prefix = "params-"
+      sub_path = path_tuple[1:]
+  elif (
+      isinstance(checkpoint_tree, dict)
+      and "base" in checkpoint_tree
+      and isinstance(checkpoint_tree["base"], dict)
+      and raw_keys
+      and raw_keys[0] == "base"
+  ):
+    prefix = "params-"
+    sub_path = path_tuple[1:]
+  else:
+    prefix = "params-"
+    sub_path = path_tuple
+  return prefix + "-".join(param_key_parts_from_path(sub_path))
+
+
 def load_orbax_checkpoint(config) -> dict:
   """Loads Orbax checkpoints from Base and/or LoRA paths in config.
 
@@ -883,27 +1052,30 @@ def load_orbax_checkpoint(config) -> dict:
   devices = np.array(jax.devices()).reshape((-1,))
   single_device_mesh = jax.sharding.Mesh(devices, ("x",))
 
-  def create_restore_args(tree_metadata):
-    """Create restore args for unsharded restoration."""
+  def create_restore_args(tree_root, path_tuple, tree_metadata):
+    """Create restore args for unsharded restoration, preserving fp32 state when weight_dtype is bfloat16."""
     if hasattr(tree_metadata, "shape"):
       restore_dtype = None
-      if hasattr(tree_metadata, "dtype") and tree_metadata.dtype is not None:
+      raw_dtype = tree_metadata.dtype if hasattr(tree_metadata, "dtype") else None
+      if isinstance(raw_dtype, (np.dtype, jnp.dtype, type, str)):
         try:
           orig_dtype = jnp.dtype(tree_metadata.dtype)
-          if jnp.issubdtype(orig_dtype, jnp.floating) and getattr(config, "weight_dtype", None) is not None:
-            restore_dtype = jnp.dtype(config.weight_dtype)
+          weight_dtype = getattr(config, "weight_dtype", None)
+          if jnp.issubdtype(orig_dtype, jnp.floating) and weight_dtype is not None:
+            mt_key = _param_key_from_checkpoint_tree_path(tree_root, path_tuple)
+            target_dtype = checkpoint_dtype_utils.param_save_dtype(
+                mt_key, weight_dtype, model_name=getattr(config, "model_name", None)
+            )
+            restore_dtype = jnp.dtype(getattr(target_dtype, "value", target_dtype))
           else:
             restore_dtype = orig_dtype
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
           restore_dtype = None
       return ocp.ArrayRestoreArgs(
           sharding=jax.sharding.NamedSharding(single_device_mesh, jax.sharding.PartitionSpec()),
           dtype=restore_dtype,
       )
-    elif isinstance(tree_metadata, dict):
-      return {k: create_restore_args(v) for k, v in tree_metadata.items()}
-    else:
-      return None
+    return None
 
   lora_path = config.lora.lora_restore_path
   paths = [p for p in [config.load_parameters_path, lora_path] if p]
@@ -923,8 +1095,10 @@ def load_orbax_checkpoint(config) -> dict:
           checkpoint_tree = filtered_tree
           max_logging.log(f"Filtering checkpoint to exclude optimizer keys from {path}")
 
-    restore_args = jax.tree_util.tree_map(
-        lambda x: create_restore_args(x) if hasattr(x, "shape") else None,
+    restore_args = jax.tree_util.tree_map_with_path(
+        lambda path_tuple, x, tree_root=checkpoint_tree: (
+            create_restore_args(tree_root, path_tuple, x) if hasattr(x, "shape") else None
+        ),
         checkpoint_tree,
         is_leaf=lambda x: hasattr(x, "shape"),
     )
@@ -1122,11 +1296,12 @@ def load_hf_dict_from_transformers(model_id: str, token: str, revision: str | No
     model_classes = [Qwen3OmniMoeForConditionalGeneration]
   # 2. For all other models, use AutoModel cascade logic
   else:
-    from transformers import AutoModel  # pylint: disable=import-outside-toplevel
+    from transformers import AutoModel, AutoModelForImageTextToText  # pylint: disable=import-outside-toplevel
     # Fallback cascade:
     # 1. AutoModelForCausalLM (Standard text-only LLMs)
-    # 2. Base AutoModel (Final fallback)
-    model_classes = [AutoModelForCausalLM, AutoModel]
+    # 2. AutoModelForImageTextToText (Multimodal VLMs with LM head, e.g. Muse-Spark)
+    # 3. Base AutoModel (Final fallback)
+    model_classes = [AutoModelForCausalLM, AutoModelForImageTextToText, AutoModel]
 
   # Note: transformers deprecates `torch_dtype` in favor of standard `dtype` in model loading
   last_exception = None
@@ -1145,6 +1320,41 @@ def load_hf_dict_from_transformers(model_id: str, token: str, revision: str | No
     raise ValueError(error_message) from last_exception
 
   return hf_model.state_dict()
+
+
+_RAW_SAFETENSORS_DTYPES = {
+    "BOOL": np.bool_,
+    "U8": np.uint8,
+    "I8": np.int8,
+    "I16": np.int16,
+    "U16": np.uint16,
+    "I32": np.int32,
+    "U32": np.uint32,
+    "I64": np.int64,
+    "U64": np.uint64,
+    "F16": np.float16,
+    "BF16": jnp.bfloat16,
+    "F32": np.float32,
+    "F64": np.float64,
+    "F8_E4M3": jnp.float8_e4m3fn,
+    "F8_E5M2": jnp.float8_e5m2,
+    "F8_E8M0": jnp.float8_e8m0fnu,
+}
+
+
+def read_safetensor_slice(ckpt_path: str | os.PathLike[str], key: str) -> np.ndarray:
+  """Reads a single SafeTensors entry directly into a NumPy array without requiring PyTorch."""
+  with open(ckpt_path, "rb") as sf:
+    header_len = struct.unpack("<Q", sf.read(8))[0]
+    header = json.loads(sf.read(header_len))
+    if key not in header:
+      raise KeyError(f"Key {key!r} not found in {ckpt_path}")
+    entry = header[key]
+    np_dtype = np.dtype(_RAW_SAFETENSORS_DTYPES[entry["dtype"]])
+    begin, end = entry["data_offsets"]
+    sf.seek(8 + header_len + begin)
+    raw_bytes = sf.read(end - begin)
+  return np.frombuffer(raw_bytes, dtype=np_dtype).reshape(tuple(entry["shape"])).copy()
 
 
 def load_hf_dict_from_safetensors(model_id_or_path, token, revision, framework="pt"):
@@ -1171,8 +1381,66 @@ def load_hf_dict_from_safetensors(model_id_or_path, token, revision, framework="
   for ckpt_path in tqdm(ckpt_paths, total=len(ckpt_paths)):
     with safe_open(ckpt_path, framework=framework, device="cpu") as f:
       for key in f.keys():
-        hf_state_dict[key] = f.get_tensor(key)
+        try:
+          hf_state_dict[key] = f.get_tensor(key)
+        except (AttributeError, TypeError):
+          hf_state_dict[key] = read_safetensor_slice(ckpt_path, key)
   return hf_state_dict
+
+
+def load_passthrough_hf_weights_by_prefix(
+    model_id_or_path: str,
+    prefixes: tuple[str, ...],
+    token: str | None = None,
+    existing_keys: set[str] | None = None,
+) -> dict[str, np.ndarray]:
+  """Loads untouched HF tensors matching prefixes (e.g. encoder-free multimodal weights).
+
+  For Hugging Face Hub repos, resolves `model.safetensors.index.json` first and downloads only the
+  shards containing keys matching `prefixes` (falling back to `model.safetensors` for single-file
+  repos) instead of downloading the entire checkpoint.
+  """
+  skip = existing_keys or set()
+  if model_id_or_path.startswith("gs://"):
+    max_logging.warning(
+        f"Skipping HF passthrough weight load from GCS path {model_id_or_path!r}; pass a local directory or HF repo ID."
+    )
+    return {}
+  if os.path.isdir(model_id_or_path):
+    ckpt_paths = sorted(pathlib.Path(model_id_or_path).rglob("[!.]*.safetensors"))
+  else:
+    try:
+      index_path = hf_hub_download(
+          repo_id=model_id_or_path,
+          filename="model.safetensors.index.json",
+          token=token,
+      )
+    except (FileNotFoundError, OSError, EntryNotFoundError):
+      try:
+        ckpt_paths = [pathlib.Path(hf_hub_download(repo_id=model_id_or_path, filename="model.safetensors", token=token))]
+      except (FileNotFoundError, OSError, EntryNotFoundError):
+        ckpt_paths = []
+    else:
+      with open(index_path, "r", encoding="utf-8") as f:
+        weight_map = json.load(f).get("weight_map", {})
+      shard_files = sorted(
+          {shard for key, shard in weight_map.items() if key not in skip and any(key.startswith(p) for p in prefixes)}
+      )
+      ckpt_paths = [
+          pathlib.Path(hf_hub_download(repo_id=model_id_or_path, filename=shard, token=token)) for shard in shard_files
+      ]
+  passthrough: dict[str, np.ndarray] = {}
+  for ckpt_path in ckpt_paths:
+    with safe_open(ckpt_path, framework="flax", device="cpu") as f:
+      for key in f.keys():
+        if key not in skip and any(key.startswith(p) for p in prefixes):
+          try:
+            passthrough[key] = np.asarray(f.get_tensor(key))
+          except (AttributeError, TypeError):
+            passthrough[key] = read_safetensor_slice(ckpt_path, key)
+  if not passthrough:
+    max_logging.warning(f"No passthrough HF tensors matched prefixes {prefixes} in {model_id_or_path!r}.")
+  return passthrough
 
 
 def shard_jax_weights(jax_weights, device_count, mem_info):

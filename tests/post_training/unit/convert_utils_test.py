@@ -15,16 +15,21 @@
 """Tests for MaxText convert_utils functions."""
 
 import os
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 import jax.numpy as jnp
 import numpy as np
+import omegaconf
 import pytest
 
 from maxtext.integration.vllm.convert_utils import (
+    _as_dict,
     _interleave_moe_weights,
     compute_padded_moe_mlp_dim,
     DEFAULT_TPU_NUM_LANES,
+    get_moe_intermediate_size,
     is_verify_weights_enabled,
     pad_to_tpu_lanes,
     resolve_prefuse_moe_weights,
@@ -164,6 +169,24 @@ class ConvertUtilsTest(unittest.TestCase):
     self.assertEqual(compute_padded_moe_mlp_dim(2560, 2, lanes), 2560)
     self.assertIsNone(compute_padded_moe_mlp_dim(None, 4, lanes))
 
+  def test_get_moe_intermediate_size(self):
+    # Qwen3-30B-A3B: the expert MLP dim has its own field, distinct from the dense one.
+    qwen3_moe = SimpleNamespace(moe_intermediate_size=768, intermediate_size=6144, num_experts=128)
+    self.assertEqual(get_moe_intermediate_size(qwen3_moe), 768)
+    # GPT-OSS-20B: every MLP is an MoE, so the expert MLP dim is `intermediate_size`.
+    gpt_oss = SimpleNamespace(intermediate_size=2880, num_local_experts=32)
+    self.assertEqual(get_moe_intermediate_size(gpt_oss), 2880)
+    # Dense models have no expert MLP dim.
+    self.assertIsNone(get_moe_intermediate_size(SimpleNamespace(intermediate_size=14336)))
+    self.assertIsNone(get_moe_intermediate_size(SimpleNamespace(intermediate_size=14336, num_local_experts=1)))
+
+  def test_gpt_oss_moe_mlp_dim_is_padded_for_gmm_v2(self):
+    # 2880 / tp is not a multiple of 2 * lanes for any tp, so GPT-OSS always needs padding.
+    lanes = DEFAULT_TPU_NUM_LANES
+    self.assertEqual(compute_padded_moe_mlp_dim(2880, 1, lanes), 3072)
+    self.assertEqual(compute_padded_moe_mlp_dim(2880, 4, lanes), 3072)
+    self.assertEqual(compute_padded_moe_mlp_dim(2880, 8, lanes), 4096)
+
   def test_is_verify_weights_enabled(self):
     orig = os.environ.get("VERIFY_WEIGHTS")
     try:
@@ -196,6 +219,31 @@ class ConvertUtilsTest(unittest.TestCase):
       rollout_tensor_parallelism = 2
 
     self.assertEqual(resolve_rollout_tp(DummyConfig()), 2)
+
+  def test_as_dict(self):
+    raw = {"a": 1, "nested": {"b": True}}
+    with mock.patch("maxtext.integration.vllm.convert_utils.importlib.import_module") as mock_import:
+      self.assertIs(_as_dict(raw), raw)
+      self.assertEqual(_as_dict('{"a": 1, "flag": true}'), {"a": 1, "flag": True})
+      self.assertEqual(_as_dict("{'a': 1, 'flag': True}"), {"a": 1, "flag": True})
+      self.assertEqual(_as_dict(None), {})
+      self.assertEqual(_as_dict(42), {})
+      self.assertEqual(_as_dict(["not", "a", "dict"]), {})
+
+      with self.assertLogs("absl", level="WARNING") as cm:
+        self.assertEqual(_as_dict("[1, 2]"), {})
+      self.assertEqual(len(cm.output), 1)
+      self.assertIn("Could not parse config blob: [1, 2]", cm.output[0])
+
+      with self.assertLogs("absl", level="WARNING") as cm:
+        self.assertEqual(_as_dict("not: valid: {config"), {})
+      self.assertEqual(len(cm.output), 1)
+      self.assertIn("Could not parse config blob: not: valid: {config", cm.output[0])
+
+      mock_import.assert_not_called()
+
+    cfg = omegaconf.OmegaConf.create({"a": 1, "b": "${a}"})
+    self.assertEqual(_as_dict(cfg), {"a": 1, "b": 1})
 
 
 if __name__ == "__main__":

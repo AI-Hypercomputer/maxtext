@@ -69,11 +69,16 @@ logical_axis_rules: [
                       ['activation_batch', ['data', 'fsdp']],
                       ['activation_length', ['expert']],
                       ['activation_norm_length', ['expert']],
+                      ['activation_norm_length_routed', ['expert']],
                       ['activation_embed', []],
+                      ['activation_embed_routed', []],
                       ['activation_stage', 'stage'],
                       # General Weights
                       ['mlp', []],
                       ['layers', 'stage'],
                       ['embed', ['fsdp', 'expert']],
                       ['embed_attn', ['fsdp', 'expert']],
+                      # Placed after embed_attn so o_b_proj ('o_lora_up_proj', 'embed_attn') keeps expert sharding.
+                      ['o_lora_up_proj', ['fsdp']],
+                      ['engram_vocab', ['fsdp', 'expert']],
                   ]

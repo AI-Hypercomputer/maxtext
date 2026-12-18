@@ -321,7 +321,7 @@ class DeepSeekV4GroupedLinearTest(unittest.TestCase):
     print("Grouped Linear test passed successfully.")
 
 
-# TODO(parambole): This test is duplicated here to maintain debugging continuity alongside the other reference tests.
+# TODO: This test is duplicated here to maintain debugging continuity alongside the other reference tests.
 # It has also been duplicated into tests/unit/attention_test.py for CI/CD resilience, as this file is skipped in CI.
 class DeepSeekV4AttentionMaskingTest(unittest.TestCase):
   """Tests to validate AttentionOp masking logic for DeepSeek-V4 attention patterns.

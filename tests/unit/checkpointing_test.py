@@ -14,6 +14,7 @@
 
 """Unit tests for the checkpointing components."""
 
+import json
 import os
 from typing import Any
 from unittest import mock
@@ -27,6 +28,7 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 import orbax.checkpoint as ocp
+from maxtext.checkpoint_conversion.utils import hf_streaming_load
 from maxtext.checkpoint_conversion.utils import load_dynamic
 from maxtext.checkpoint_conversion.utils import tensor_handling
 from maxtext.checkpoint_conversion.utils.tensor_handling import (
@@ -410,6 +412,437 @@ class TensorHandlingTest(parameterized.TestCase):
     self.assertEqual(restored["wi_0"].sharding, sharding)
 
   @parameterized.named_parameters(
+      ("single_axis", ["gate_up_0", "gate_up_1", "gate_up_2"], (4, 3, 8)),
+      ("multi_axis", [["gate_up_0", "gate_up_1"], ["gate_up_2", "gate_up_3"]], (2, 2, 4, 8)),
+  )
+  def test_stacked_composite_leaves_are_stacked_separately(self, hf_source, leaf_shape):
+    # A stacked composite key is split slice by slice and each leaf is stacked on its own: no stacked tensor with
+    # the composite's last axis is ever built, and the leaves match splitting the stacked composite.
+    class MockConfig:
+
+      def __init__(self):
+        self.scan_layers = True
+        self.param_scan_axis = 1
+
+    flat_keys = [k for row in hf_source for k in (row if isinstance(row, list) else [row])]
+    hf_state = {
+        k: jax.device_put(np.arange(64, dtype=np.float32).reshape(4, 16) + 100 * i) for i, k in enumerate(flat_keys)
+    }
+    hf_arrays = list(hf_state.values())
+    expected = {k: np.asarray(v) for k, v in hf_state.items()}
+    composite_shapes = []
+
+    def split(weight, target_shape):
+      del target_shape
+      out = jnp.stack([weight[:, :8], weight[:, 8:]], axis=-1)
+      composite_shapes.append(out.shape)
+      return out
+
+    sharding = NamedSharding(self.mesh, PartitionSpec())
+    wi_1_mesh = Mesh(np.array(jax.devices()[: min(2, jax.device_count())]), axis_names=("x",))
+    wi_1_sharding = NamedSharding(wi_1_mesh, PartitionSpec("x"))
+    target_tree = {
+        "mlp": {
+            "wi_0": jax.ShapeDtypeStruct(shape=leaf_shape, dtype=np.float32, sharding=sharding),
+            "wi_1": jax.ShapeDtypeStruct(shape=leaf_shape, dtype=np.float32, sharding=wi_1_sharding),
+        }
+    }
+    mt_key = ("params-mlp-wi_0", "params-mlp-wi_1")
+
+    with mock.patch.object(
+        tensor_handling,
+        "_binary_chunked_stack",
+        wraps=tensor_handling._binary_chunked_stack,  # pylint: disable=protected-access
+    ) as stack:
+      restored = load_dynamic.transform_hf_state_to_mt_state(
+          hf_state, target_tree, {mt_key: hf_source}, {mt_key: split}, MockConfig()
+      )["params"]["mlp"]
+
+    # The hook still sees one HF slice at a time (4 x 8 leaves stacked on a last axis of 2) ...
+    self.assertEqual(set(composite_shapes), {(4, 8, 2)})
+    # ... but nothing stacks tensors that still have that axis.
+    for call in stack.call_args_list:
+      self.assertTrue(all(t.shape[-1] != 2 for t in call.args[0]))
+    for i, k in enumerate(flat_keys):
+      # Multi-axis: (outer, inner) leading axes; single-axis: the scan axis 1.
+      index = divmod(i, leaf_shape[1]) if len(leaf_shape) == 4 else (slice(None), i)
+      np.testing.assert_array_equal(restored["wi_0"][index], expected[k][:, :8])
+      np.testing.assert_array_equal(restored["wi_1"][index], expected[k][:, 8:])
+    self.assertEqual(restored["wi_0"].sharding, sharding)
+    self.assertEqual(restored["wi_1"].sharding, wi_1_sharding)
+    self.assertEmpty(hf_state)
+    self.assertTrue(all(a.is_deleted() for a in hf_arrays))
+
+  @parameterized.named_parameters(
+      ("unscanned", False, "gate_up.weight", (4, 8)),
+      ("scanned_single_axis", True, ["gate_up_0", "gate_up_1", "gate_up_2"], (4, 3, 8)),
+      ("scanned_multi_axis", True, [["gate_up_0", "gate_up_1"], ["gate_up_2", "gate_up_3"]], (2, 2, 4, 8)),
+  )
+  def test_unscanned_composite_and_streaming_parity(self, scan_layers, hf_source, leaf_shape):
+    # Unscanned composites keep the load-then-split path (composite_target_leaf), and transform_hf_state_to_mt_state
+    # matches hf_streaming_load bit-for-bit across unscanned and scanned composite mappings.
+    config = mock.Mock(scan_layers=scan_layers, param_scan_axis=1)
+    if isinstance(hf_source, str):
+      flat_keys = [hf_source]
+    else:
+      flat_keys = [k for row in hf_source for k in (row if isinstance(row, list) else [row])]
+    np_tensors = {k: np.arange(64, dtype=np.float32).reshape(4, 16) + 100 * i for i, k in enumerate(flat_keys)}
+    hf_state = {k: jax.device_put(v) for k, v in np_tensors.items()}
+    hf_arrays = list(hf_state.values())
+
+    def split(weight, target_shape):
+      self.assertEqual(target_shape, [(4, 8), (4, 8)])
+      return jnp.stack([weight[:, :8], weight[:, 8:]], axis=-1)
+
+    sharding = NamedSharding(self.mesh, PartitionSpec())
+    wi_1_mesh = Mesh(np.array(jax.devices()[: min(2, jax.device_count())]), axis_names=("x",))
+    wi_1_sharding = NamedSharding(wi_1_mesh, PartitionSpec("x"))
+    target_tree = {
+        "mlp": {
+            "wi_0": jax.ShapeDtypeStruct(shape=leaf_shape, dtype=np.float32, sharding=sharding),
+            "wi_1": jax.ShapeDtypeStruct(shape=leaf_shape, dtype=np.float32, sharding=wi_1_sharding),
+        }
+    }
+    mt_key = ("params-mlp-wi_0", "params-mlp-wi_1")
+    param_map = {mt_key: hf_source}
+    hook_map = {mt_key: split}
+
+    with mock.patch.object(
+        tensor_handling, "composite_target_leaf", wraps=tensor_handling.composite_target_leaf
+    ) as composite_leaf:
+      restored = load_dynamic.transform_hf_state_to_mt_state(hf_state, target_tree, param_map, hook_map, config)[
+          "params"
+      ]["mlp"]
+
+    self.assertEqual(composite_leaf.call_count, 0 if scan_layers else 1)
+    self.assertEmpty(hf_state)
+    self.assertTrue(all(a.is_deleted() for a in hf_arrays))
+    self.assertFalse(restored["wi_0"].is_deleted())
+    self.assertFalse(restored["wi_1"].is_deleted())
+    self.assertEqual(restored["wi_0"].sharding, sharding)
+    self.assertEqual(restored["wi_1"].sharding, wi_1_sharding)
+    if isinstance(hf_source, str):
+      np.testing.assert_array_equal(restored["wi_0"], np_tensors[hf_source][:, :8])
+      np.testing.assert_array_equal(restored["wi_1"], np_tensors[hf_source][:, 8:])
+
+    ckpt_dir = self.create_tempdir().full_path
+    safetensors.numpy.save_file(np_tensors, os.path.join(ckpt_dir, "model.safetensors"))
+    streamed = hf_streaming_load.load_hf_params_streaming(
+        ckpt_dir, target_tree, param_map, hook_map, config, min_bytes_to_split=0
+    )["params"]["mlp"]
+
+    for leaf_name in ("wi_0", "wi_1"):
+      self.assertEqual(streamed[leaf_name].sharding, restored[leaf_name].sharding)
+      np.testing.assert_array_equal(np.asarray(streamed[leaf_name]), np.asarray(restored[leaf_name]))
+
+  def test_transform_hf_state_keeps_shared_buffer(self):
+    # A zero-copy jax.device_put of an HF tensor already in the target sharding returns an array on the same buffer;
+    # freeing popped HF tensors must not delete the restored weight.
+    sharding = NamedSharding(self.mesh, PartitionSpec("x"))
+    expected = np.arange(16, dtype=np.float32).reshape(4, 4)
+    hf_tensor = jax.device_put(expected, sharding)
+    src_pointers = tensor_handling._buffer_pointers(hf_tensor)  # pylint: disable=protected-access
+    hf_state = {"w": hf_tensor}
+    target_tree = {"w": jax.ShapeDtypeStruct(shape=(4, 4), dtype=np.float32, sharding=sharding)}
+
+    restored = load_dynamic.transform_hf_state_to_mt_state(
+        hf_state, target_tree, {"params-w": "w"}, {}, mock.Mock(scan_layers=False)
+    )["params"]["w"]
+
+    self.assertEmpty(hf_state)
+    self.assertFalse(restored.is_deleted())
+    self.assertEqual(tensor_handling._buffer_pointers(restored), src_pointers)  # pylint: disable=protected-access
+    self.assertEqual(restored.sharding, sharding)
+    np.testing.assert_array_equal(restored, expected)
+
+  @parameterized.named_parameters(
+      ("no_hook_composite_first", False, True),
+      ("no_hook_leaf_first", False, False),
+      ("identity_hook_composite_first", True, True),
+      ("identity_hook_leaf_first", True, False),
+  )
+  def test_unscanned_composite_preserves_retained_and_frees_consumed_buffer(self, use_identity_hook, composite_first):
+    # Placing an unhooked/identity-hooked HF tensor onto a distinct Mesh with the same shard layout wraps the same
+    # device buffer in a new jax.Array (`loaded is not hf_tensor`). Splitting an unscanned composite must keep that
+    # buffer alive when another MaxText leaf still shares the HF key, and free `loaded` when it was the sole consumer.
+    read_mesh = Mesh(np.array(jax.devices()[:1]), axis_names=("process",))
+    read_sharding = NamedSharding(read_mesh, PartitionSpec("process", None, None))
+    leaf_sharding = NamedSharding(self.mesh, PartitionSpec("x", None))
+    other_sharding = NamedSharding(self.mesh, PartitionSpec("x", None, None))
+    expected = np.arange(32, dtype=np.float32).reshape(4, 4, 2)
+    mt_key = ("params-wi_0", "params-wi_1")
+    hook_map = {mt_key: lambda w, shape: w} if use_identity_hook else {}
+    config = mock.Mock(scan_layers=False)
+
+    hf_shared = jax.device_put(expected, read_sharding)
+    hf_state = {"w": hf_shared}
+    param_map = {mt_key: "w", "params-other": "w"} if composite_first else {"params-other": "w", mt_key: "w"}
+    target_tree = {
+        "wi_0": jax.ShapeDtypeStruct(shape=(4, 4), dtype=np.float32, sharding=leaf_sharding),
+        "wi_1": jax.ShapeDtypeStruct(shape=(4, 4), dtype=np.float32, sharding=leaf_sharding),
+        "other": jax.ShapeDtypeStruct(shape=(4, 4, 2), dtype=np.float32, sharding=other_sharding),
+    }
+
+    restored = load_dynamic.transform_hf_state_to_mt_state(hf_state, target_tree, param_map, hook_map, config)["params"]
+
+    self.assertEmpty(hf_state)
+    self.assertFalse(restored["wi_0"].is_deleted())
+    self.assertFalse(restored["wi_1"].is_deleted())
+    self.assertFalse(restored["other"].is_deleted())
+    np.testing.assert_array_equal(restored["wi_0"], expected[..., 0])
+    np.testing.assert_array_equal(restored["wi_1"], expected[..., 1])
+    np.testing.assert_array_equal(restored["other"], expected)
+
+    if not composite_first:
+      return
+
+    hf_single = jax.device_put(expected, read_sharding)
+    hf_state_single = {"w": hf_single}
+    seen_loaded = []
+    real_split_parts = tensor_handling._split_parts  # pylint: disable=protected-access
+
+    def spy_split_parts(tensor, num_parts, keep=()):
+      seen_loaded.append(tensor)
+      return real_split_parts(tensor, num_parts, keep)
+
+    with mock.patch.object(tensor_handling, "_split_parts", side_effect=spy_split_parts):
+      restored_single = load_dynamic.transform_hf_state_to_mt_state(
+          hf_state_single,
+          {"wi_0": target_tree["wi_0"], "wi_1": target_tree["wi_1"]},
+          {mt_key: "w"},
+          hook_map,
+          config,
+      )["params"]
+
+    self.assertEmpty(hf_state_single)
+    self.assertLen(seen_loaded, 1)
+    self.assertIsNot(seen_loaded[0], hf_single)
+    self.assertTrue(seen_loaded[0].is_deleted())
+    self.assertTrue(hf_single.is_deleted())
+    np.testing.assert_array_equal(restored_single["wi_0"], expected[..., 0])
+    np.testing.assert_array_equal(restored_single["wi_1"], expected[..., 1])
+
+  @parameterized.named_parameters(
+      ("single_axis", ["w0", "w1", "w2"], (4, 3, 4)),
+      ("multi_axis", [["w0", "w1"], ["w2", "w3"]], (2, 2, 4, 4)),
+  )
+  def test_stacked_same_shape_reshape_hook_preserves_slices_until_stacked(self, hf_source, target_shape):
+    # A same-shape `w.reshape(shape)` hook (e.g. gemma4 scanned norm scales) returns `w` without copying; slice 1's
+    # hook must not delete slice 0's buffer before stacking, and all popped slices (even with an unmatched mapping
+    # entry sharing `w0`) must be freed once the stacked weight is built.
+    config = mock.Mock(scan_layers=True, param_scan_axis=1)
+    flat_keys = [k for row in hf_source for k in (row if isinstance(row, list) else [row])]
+    np_tensors = {k: np.arange(16, dtype=np.float32).reshape(4, 4) + 10 * i for i, k in enumerate(flat_keys)}
+    read_sharding = NamedSharding(Mesh(np.array(jax.devices()[:1]), axis_names=("process",)), PartitionSpec("process"))
+    hf_state = {k: jax.device_put(v, read_sharding) for k, v in np_tensors.items()}
+    hf_arrays = list(hf_state.values())
+    sharding = NamedSharding(self.mesh, PartitionSpec(*([None] * len(target_shape))))
+    target_tree = {"scale": jax.ShapeDtypeStruct(shape=target_shape, dtype=np.float32, sharding=sharding)}
+    param_map = {"params-scale": hf_source, "params-unmatched": flat_keys[0]}
+    hook_map = {"params-scale": lambda w, shape: w.reshape(shape)}
+
+    restored = load_dynamic.transform_hf_state_to_mt_state(hf_state, target_tree, param_map, hook_map, config)["params"][
+        "scale"
+    ]
+
+    self.assertEmpty(hf_state)
+    self.assertTrue(all(a.is_deleted() for a in hf_arrays))
+    self.assertFalse(restored.is_deleted())
+    for i, k in enumerate(flat_keys):
+      index = divmod(i, target_shape[1]) if len(target_shape) == 4 else (slice(None), i)
+      np.testing.assert_array_equal(restored[index], np_tensors[k])
+
+  @parameterized.named_parameters(("tuple_first", True), ("leaf_first", False))
+  def test_tuple_hf_source_preserves_shared_buffer(self, tuple_first):
+    # A tuple HF source `("w", "scale")` whose hook returns a zero-copy view of `"w"` shares `"w"`'s buffer with any
+    # other leaf reading `"w"`, while `"scale"` is freed once consumed.
+    read_sharding = NamedSharding(Mesh(np.array(jax.devices()[:1]), axis_names=("process",)), PartitionSpec("process"))
+    dst_sharding = NamedSharding(self.mesh, PartitionSpec("x"))
+    expected = np.arange(16, dtype=np.float32).reshape(4, 4)
+    hf_w = jax.device_put(expected, read_sharding)
+    hf_scale = jax.device_put(np.ones((4, 1), dtype=np.float32), read_sharding)
+    hf_state = {"w": hf_w, "scale": hf_scale}
+    entries = [("params-a", ("w", "scale")), ("params-b", "w")]
+    param_map = dict(entries if tuple_first else reversed(entries))
+    hook_map = {"params-a": lambda raw, shape: jax.device_put(raw[0], dst_sharding), "params-b": lambda w, shape: w * 2}
+    target_tree = {
+        "a": jax.ShapeDtypeStruct(shape=(4, 4), dtype=np.float32, sharding=dst_sharding),
+        "b": jax.ShapeDtypeStruct(shape=(4, 4), dtype=np.float32, sharding=dst_sharding),
+    }
+
+    restored = load_dynamic.transform_hf_state_to_mt_state(
+        hf_state, target_tree, param_map, hook_map, mock.Mock(scan_layers=False)
+    )["params"]
+
+    self.assertEmpty(hf_state)
+    self.assertTrue(hf_scale.is_deleted())
+    self.assertFalse(restored["a"].is_deleted())
+    self.assertFalse(restored["b"].is_deleted())
+    np.testing.assert_array_equal(restored["a"], expected)
+    np.testing.assert_array_equal(restored["b"], expected * 2)
+
+  def test_delete_inputs_ignores_deleted_results(self):
+    # Already-deleted arrays in `results` (e.g. a popped HF tensor passed in `keep`) must be skipped before
+    # `jax.block_until_ready`, while live results still protect shared buffers and non-aliasing inputs are freed.
+    read_sharding = NamedSharding(Mesh(np.array(jax.devices()[:1]), axis_names=("d",)), PartitionSpec("d"))
+    dst_sharding = NamedSharding(self.mesh, PartitionSpec("x"))
+    deleted_result = jax.device_put(np.ones((4,), dtype=np.float32), dst_sharding)
+    deleted_result.delete()
+    live_result = jax.device_put(np.arange(4, dtype=np.float32), dst_sharding)
+    shared_input = jax.device_put(live_result, read_sharding)
+    copied_input = jax.device_put(np.zeros((4,), dtype=np.float32), dst_sharding)
+
+    tensor_handling._delete_inputs([deleted_result, live_result], [copied_input, shared_input])  # pylint: disable=protected-access
+
+    self.assertTrue(copied_input.is_deleted())
+    self.assertFalse(shared_input.is_deleted())
+    self.assertFalse(live_result.is_deleted())
+
+  @parameterized.named_parameters(("small", 1 << 30), ("no_unsharded_axis", 0))
+  def test_reshard_early_return_deletes_copied_input(self, limit):
+    if jax.device_count() < 2:
+      self.skipTest("Needs 2 devices (e.g. XLA_FLAGS=--xla_force_host_platform_device_count=2).")
+    expected = np.arange(8, dtype=np.float32)
+    src = jax.device_put(expected, NamedSharding(self.mesh, PartitionSpec()))
+    dst_sharding = NamedSharding(Mesh(np.array(jax.devices()[:2]), axis_names=("x",)), PartitionSpec("x"))
+
+    with mock.patch.object(tensor_handling, "_MAX_RESHARD_BYTES", limit):
+      result = tensor_handling._reshard(src, dst_sharding, delete_input=True)  # pylint: disable=protected-access
+
+    self.assertTrue(src.is_deleted())
+    self.assertFalse(result.is_deleted())
+    self.assertEqual(result.sharding, dst_sharding)
+    np.testing.assert_array_equal(result, expected)
+
+  @parameterized.named_parameters(("one", 1), ("two", 2), ("three", 3), ("seven", 7), ("eight", 8))
+  def test_pieces_are_concatenated_in_pairs(self, num_pieces):
+    # One jitted concatenate of many pieces can take several times its result in XLA temporaries, so the pieces of a
+    # reshard are joined two at a time and each pair's inputs (and intermediate pair outputs) are eagerly freed.
+    sharding = NamedSharding(self.mesh, PartitionSpec(None, "x"))
+    pieces = [jax.device_put(np.full((2, 4), i, dtype=np.float32), sharding) for i in range(num_pieces)]
+    expected = np.concatenate([np.asarray(p) for p in pieces], axis=0)
+    real_fn = tensor_handling._concatenate_fn  # pylint: disable=protected-access
+    arities = []
+    pair_outputs = []
+
+    def counting_fn(axis, shard):
+      fn = real_fn(axis, shard)
+
+      def wrapped(*args):
+        arities.append(len(args))
+        out = fn(*args)
+        pair_outputs.append(out)
+        return out
+
+      return wrapped
+
+    with mock.patch.object(tensor_handling, "_concatenate_fn", side_effect=counting_fn):
+      result = tensor_handling._concatenate_pieces(pieces, 0, sharding)  # pylint: disable=protected-access
+
+    np.testing.assert_array_equal(result, expected)
+    self.assertEqual(result.sharding, sharding)
+    self.assertLen(arities, num_pieces - 1)
+    self.assertTrue(all(a == 2 for a in arities))
+    self.assertFalse(result.is_deleted())
+    if num_pieces == 1:
+      self.assertFalse(pieces[0].is_deleted())
+    else:
+      self.assertTrue(all(p.is_deleted() for p in pieces))
+      self.assertIs(pair_outputs[-1], result)
+      self.assertTrue(all(out.is_deleted() for out in pair_outputs[:-1]))
+
+  @parameterized.named_parameters(
+      # Tensors split over all devices: one reshard of the whole stack. Host tensors: one per tensor, per inner
+      # stack and of the whole.
+      ("single_axis_on_device", ["w0", "w1"], True, 1),
+      ("single_axis_on_host", ["w0", "w1"], False, 3),
+      ("multi_axis_on_device", [["w0", "w1"], ["w2", "w3"]], True, 1),
+      ("multi_axis_on_host", [["w0", "w1"], ["w2", "w3"]], False, 7),
+  )
+  def test_tensors_split_over_all_devices_are_resharded_once(self, hf_keys, on_device, num_device_puts):
+    # A tensor split over all devices is stacked as read, inner stacks included, and only the whole stack is
+    # resharded. A host tensor is still placed one by one.
+    class MockConfig:
+
+      def __init__(self):
+        self.scan_layers = True
+        self.param_scan_axis = 0
+
+    devices = jax.devices()
+    tensors = {f"w{i}": np.full((len(devices), 4), i, dtype=np.float32) for i in range(4)}
+    expected = np.array([[tensors[k] for k in row] if isinstance(row, list) else tensors[row] for row in hf_keys])
+    if on_device:
+      read_sharding = NamedSharding(Mesh(np.array(devices), ("d",)), PartitionSpec("d"))
+      tensors = {k: jax.device_put(v, read_sharding) for k, v in tensors.items()}
+    target_sharding = NamedSharding(self.mesh, PartitionSpec(*[None] * expected.ndim))
+    target_leaf = jax.ShapeDtypeStruct(expected.shape, np.float32, sharding=target_sharding)
+
+    with mock.patch.object(jax, "device_put", wraps=jax.device_put) as device_put:
+      result = get_hf_loading_function(hf_keys, tensors.__getitem__, None, target_leaf, MockConfig())()
+
+    np.testing.assert_array_equal(result, expected)
+    self.assertEqual(device_put.call_count, num_device_puts)
+
+  def test_expert_stacks_are_not_copied_across_the_expert_axis(self):
+    # MoE weights stack (experts, layers, ...) from tensors split over all devices. The inner stack of each expert
+    # stays as read: placed with the target's sharding of its own axes only, it would be copied on every device of
+    # the expert axis (16 times its final size per device with ici_expert_parallelism=16).
+    if jax.device_count() < 4 or jax.device_count() % 2:
+      self.skipTest("Needs an even number (>= 4) of devices for an fsdp x expert mesh.")
+
+    class MockConfig:
+
+      def __init__(self):
+        self.scan_layers = True
+        self.param_scan_axis = 1
+
+    n = jax.device_count()
+    devices = np.array(jax.devices())
+    read_sharding = NamedSharding(Mesh(devices, ("d",)), PartitionSpec("d"))
+    num_experts, num_layers, embed = n // 2, 2, 4
+    rng = np.random.RandomState(0)
+    host = {f"e{e}.l{l}": rng.randn(n, embed).astype(np.float32) for e in range(num_experts) for l in range(num_layers)}
+    hf_keys = [[f"e{e}.l{l}" for l in range(num_layers)] for e in range(num_experts)]
+    expected = np.stack([np.stack([host[k].T for k in row]) for row in hf_keys])
+    tensors = {k: jax.device_put(v, read_sharding) for k, v in host.items()}
+    mesh = Mesh(devices.reshape(2, n // 2), ("fsdp", "expert"))
+    target_leaf = jax.ShapeDtypeStruct(
+        expected.shape, np.float32, sharding=NamedSharding(mesh, PartitionSpec("expert", None, "fsdp", None))
+    )
+
+    def transpose(weight, target_shape):
+      del target_shape
+      return weight.T
+
+    with mock.patch.object(jax, "device_put", wraps=jax.device_put) as device_put:
+      result = get_hf_loading_function(hf_keys, tensors.__getitem__, transpose, target_leaf, MockConfig())()
+
+    np.testing.assert_array_equal(result, expected)
+    self.assertEqual(result.sharding, target_leaf.sharding)
+    self.assertEqual(device_put.call_count, 1)
+
+  @parameterized.named_parameters(
+      # (8, 4) float32 is 128 bytes: with a 64-byte limit it moves in 2 slices along the axis the target leaves whole.
+      ("split_axis_0", PartitionSpec("x", None), 64, 2),
+      ("replicated", PartitionSpec(None, None), 64, 2),
+      ("small", PartitionSpec("x", None), 1 << 30, 1),
+  )
+  def test_large_array_is_resharded_in_slices(self, spec, limit, num_device_puts):
+    # Between two device orders, XLA can reshard by gathering the whole array on every device; slices bound that copy.
+    array = jax.device_put(np.arange(32, dtype=np.float32).reshape(8, 4))
+    sharding = NamedSharding(self.mesh, spec)
+
+    with (
+        mock.patch.object(tensor_handling, "_MAX_RESHARD_BYTES", limit),
+        mock.patch.object(jax, "device_put", wraps=jax.device_put) as device_put,
+    ):
+      result = tensor_handling._reshard(array, sharding)  # pylint: disable=protected-access
+
+    np.testing.assert_array_equal(result, np.arange(32, dtype=np.float32).reshape(8, 4))
+    self.assertEqual(result.sharding, sharding)
+    self.assertEqual(device_put.call_count, num_device_puts)
+
+  @parameterized.named_parameters(
       ("single_key", "w0", (4, 4)),
       ("single_axis_stack", ["w0", "w1"], (2, 4, 4)),
       ("multi_axis_stack", [["w0", "w1"], ["w2", "w3"]], (2, 2, 4, 4)),
@@ -481,8 +914,76 @@ class TensorHandlingTest(parameterized.TestCase):
     self.assertEqual(result.sharding, target_leaf.sharding)
 
 
+class CheckpointQuantizationConfigTest(parameterized.TestCase):
+  """safetensors_dynamic takes `quantization_config` from the checkpoint's own config.json."""
+
+  def _write(self, config):
+    directory = self.create_tempdir().full_path
+    with open(os.path.join(directory, "config.json"), "w", encoding="utf-8") as f:
+      f.write(config if isinstance(config, str) else json.dumps(config))
+    return directory
+
+  @parameterized.named_parameters(
+      ("top_level", {"quantization_config": {"weight_block_size": [128, 128]}}, {"weight_block_size": [128, 128]}),
+      ("in_text_config", {"text_config": {"quantization_config": {"fmt": "e4m3"}}}, {"fmt": "e4m3"}),
+      ("explicit_empty", {"quantization_config": {}}, {}),
+      ("none", {"hidden_size": 8}, "not quantized"),
+      ("null", {"quantization_config": None}, "not quantized"),
+      ("null_text_config", {"text_config": None}, "not quantized"),
+  )
+  def test_reads_config_json(self, config, want):
+    got = load_dynamic._checkpoint_quantization_config(self._write(config))  # pylint: disable=protected-access
+    self.assertEqual(got, want)
+
+  def test_no_config_json_is_unknown(self):
+    self.assertIsNone(load_dynamic._checkpoint_quantization_config(self.create_tempdir().full_path))  # pylint: disable=protected-access
+
+  def test_unreadable_config_json_raises(self):
+    """A host must not quietly fall back to the stock config while the others read the checkpoint's."""
+    with self.assertRaises(json.JSONDecodeError):
+      load_dynamic._checkpoint_quantization_config(self._write("{not json"))  # pylint: disable=protected-access
+
+  def test_unquantized_checkpoint_drops_the_stock_config(self):
+    """Hooks read `config.get("quantization_config", {})`, so the key must go, not become None."""
+    seen = {}
+
+    def mapping(hf_config, maxtext_config, scan_layers=False):
+      del maxtext_config, scan_layers
+      seen["config"] = hf_config
+      return {}
+
+    def hooks(hf_config, maxtext_config, scan_layers=False, saving_to_hf=False):
+      del maxtext_config, scan_layers, saving_to_hf
+      block = hf_config.get("quantization_config", {}).get("weight_block_size", 128)
+      text_block = hf_config["text_config"].get("quantization_config", {}).get("weight_block_size", 128)
+      return {"block": block, "text_block": text_block}
+
+    stock = {"quantization_config": {"weight_block_size": [64, 64]}, "text_config": {"quantization_config": {}}}
+    model = "fake-model-for-quantization-config-test"
+    with (
+        mock.patch.dict(load_dynamic.HF_MODEL_CONFIGS, {model: mock.Mock(to_dict=lambda: json.loads(json.dumps(stock)))}),
+        mock.patch.dict(load_dynamic.param_mapping.PARAM_MAPPING, {model: mapping}),
+        mock.patch.dict(load_dynamic.param_mapping.HOOK_FNS, {model: hooks}),
+    ):
+      config = mock.Mock(model_name=model, scan_layers=True)
+      _, got = load_dynamic.get_hf_config_and_mappings(config, self._write({"hidden_size": 8}))
+      self.assertEqual(got, {"block": 128, "text_block": 128})
+      self.assertNotIn("quantization_config", seen["config"])
+      _, got = load_dynamic.get_hf_config_and_mappings(config, self.create_tempdir().full_path)
+      self.assertEqual(got["block"], [64, 64])  # No config.json: the stock config stays.
+
+
 class LoadDynamicTest(parameterized.TestCase):
   """Tests for cache downloads and dynamic loading of safetensors."""
+
+  @parameterized.parameters(True, False)
+  def test_hub_cache_copies_config_json(self, has_config):
+    fs = mock.Mock()
+    fs.glob.return_value = ["org/model/model-1.safetensors", "org/model/model-2.safetensors"]
+    fs.exists.return_value = has_config
+    files = load_dynamic._hub_files_to_cache(fs, "org/model")  # pylint: disable=protected-access
+    want = ["org/model/model-1.safetensors", "org/model/model-2.safetensors"]
+    self.assertEqual(files, want + (["org/model/config.json"] if has_config else []))
 
   @mock.patch("huggingface_hub.HfFileSystem")
   @mock.patch.object(load_dynamic.storage, "Client")
@@ -527,16 +1028,20 @@ class LoadDynamicTest(parameterized.TestCase):
       with self.assertRaises(Exception):
         load_dynamic.build_gcs_cache_worker("some_repo/model.safetensors", "gs://my-bucket/cache", "token")
 
+  @parameterized.named_parameters(("default", False), ("streaming", True))
   @mock.patch.object(load_dynamic.huggingface_hub, "HfFileSystem")
   @mock.patch.object(load_dynamic.storage, "Client")
   @mock.patch.object(load_dynamic, "load_sharded_hf_state")
   @mock.patch.object(load_dynamic, "transform_hf_state_to_mt_state")
+  @mock.patch.object(load_dynamic.hf_streaming_load, "load_hf_params_streaming", return_value={"params": {}})
   @mock.patch("jax.process_index", return_value=0)
   @mock.patch("jax.experimental.multihost_utils.sync_global_devices")
   def test_load_safetensors_dynamic_from_hf_hub(
       self,
+      streaming,
       mock_sync,
       mock_process_index,
+      mock_load_streaming,
       mock_transform,
       mock_load_sharded,
       mock_storage_client,
@@ -544,11 +1049,13 @@ class LoadDynamicTest(parameterized.TestCase):
   ):
     mock_fs_instance = mock_hf_fs.return_value
     mock_fs_instance.glob.return_value = ["repo/meta-llama/model.safetensors"]
+    mock_fs_instance.exists.return_value = True  # The repo has a config.json, already in the cache.
 
     mock_client_instance = mock_storage_client.return_value
-    mock_blob = mock.MagicMock()
-    mock_blob.name = "hf_cache/repo_meta-llama/model.safetensors"
-    mock_client_instance.list_blobs.return_value = [mock_blob]
+    blobs = [mock.MagicMock(), mock.MagicMock()]
+    blobs[0].name = "hf_cache/repo_meta-llama/model.safetensors"
+    blobs[1].name = "hf_cache/repo_meta-llama/config.json"
+    mock_client_instance.list_blobs.return_value = blobs
 
     mock_load_sharded.return_value = {}
     mock_transform.return_value = {"params": {}}
@@ -561,16 +1068,83 @@ class LoadDynamicTest(parameterized.TestCase):
         self.scan_layers = True
         self.param_scan_axis = 0
         self.hf_access_token = "dummy_token"
+        self.safetensors_dynamic_streaming = streaming
 
     config = MockConfig()
 
     path = "repo/meta-llama"
-    dummy_ret_val, loaded_vars = load_dynamic.load_safetensors_dynamic_state(path, {}, config)
+    # The cached config.json is in a GCS bucket that doesn't exist; it has no quantization_config.
+    with mock.patch.object(load_dynamic, "_checkpoint_quantization_config", return_value=None) as mock_qc:
+      dummy_ret_val, loaded_vars = load_dynamic.load_safetensors_dynamic_state(path, {}, config)
+    # Only the streaming loader copies config.json to the cache and reads its quantization_config.
+    cache_dir = "gs://dummy-bucket/hf_cache/repo_meta-llama"
+    mock_qc.assert_called_once_with(cache_dir if streaming else None)
+    self.assertEqual(mock_fs_instance.exists.called, streaming)
+    (mock_load_streaming if streaming else mock_load_sharded).assert_called_once()
+    self.assertEqual((mock_load_streaming if streaming else mock_load_sharded).call_args.args[0], cache_dir)
 
     self.assertIsNone(dummy_ret_val)
     self.assertEqual(loaded_vars, {"params": {}})
     mock_hf_fs.assert_called_once_with(token="dummy_token")
     mock_sync.assert_called_once_with("dynamic_hf_download_complete")
+
+  @parameterized.named_parameters(
+      ("no_trailing_slash", "gs://dummy-bucket"),
+      ("trailing_slash", "gs://dummy-bucket/"),
+  )
+  @mock.patch.object(load_dynamic.huggingface_hub, "HfFileSystem")
+  @mock.patch.object(load_dynamic, "load_sharded_hf_state", return_value={})
+  @mock.patch.object(load_dynamic, "transform_hf_state_to_mt_state", return_value={"params": {}})
+  @mock.patch("jax.process_index", return_value=1)
+  @mock.patch("jax.experimental.multihost_utils.sync_global_devices")
+  def test_load_from_hf_hub_on_other_hosts_skips_hf_api(
+      self, base_output_directory, mock_sync, mock_process_index, mock_transform, mock_load_sharded, mock_hf_fs
+  ):
+    # Only host 0 lists and downloads the repo; the other hosts wait for it and read the GCS cache.
+    config = mock.Mock(
+        model_name="llama3.1-8b",
+        hf_access_token=None,
+        base_output_directory=base_output_directory,
+        safetensors_dynamic_streaming=False,
+    )
+
+    # The cached config.json is in a GCS bucket that doesn't exist; it has no quantization_config.
+    with mock.patch.object(load_dynamic, "_checkpoint_quantization_config", return_value=None):
+      load_dynamic.load_safetensors_dynamic_state("hf://repo/meta-llama", {}, config)
+
+    mock_hf_fs.assert_not_called()
+    mock_sync.assert_called_once_with("dynamic_hf_download_complete")
+    mock_load_sharded.assert_called_once_with("gs://dummy-bucket/hf_cache/repo_meta-llama")
+
+  @parameterized.named_parameters(("default", False, None), ("streaming", True, "gs://bucket/ckpt"))
+  @mock.patch.object(load_dynamic, "load_sharded_hf_state", return_value={})
+  @mock.patch.object(load_dynamic, "transform_hf_state_to_mt_state", return_value={"params": {}})
+  @mock.patch.object(load_dynamic.hf_streaming_load, "load_hf_params_streaming", return_value={"params": {}})
+  @mock.patch.object(load_dynamic, "get_hf_config_and_mappings", return_value=({}, {}))
+  def test_only_streaming_reads_checkpoint_config_json(
+      self, streaming, want_path, mock_mappings, mock_streaming, mock_transform, mock_sharded
+  ):
+    # The default loader keeps the stock HF config; only streaming takes the checkpoint's quantization_config.
+    config = mock.Mock(model_name="llama3.1-8b", safetensors_dynamic_streaming=streaming)
+
+    load_dynamic.load_safetensors_dynamic_state("gs://bucket/ckpt", {}, config)
+
+    self.assertEqual(mock_mappings.call_args.args, (config, want_path))
+
+  @mock.patch.object(load_dynamic, "load_sharded_hf_state")
+  @mock.patch.object(load_dynamic, "transform_hf_state_to_mt_state")
+  @mock.patch.object(load_dynamic.hf_streaming_load, "load_hf_params_streaming", return_value={"params": {}})
+  def test_streaming_flag_selects_streaming_loader(self, mock_load_streaming, mock_transform, mock_load_sharded):
+    # safetensors_dynamic_streaming=True streams the checkpoint instead of reading all of it first.
+    config = mock.Mock(model_name="llama3.1-8b", safetensors_dynamic_streaming=True)
+
+    with mock.patch.object(load_dynamic, "_checkpoint_quantization_config", return_value=None):
+      _, loaded_vars = load_dynamic.load_safetensors_dynamic_state("gs://bucket/ckpt", {}, config)
+
+    self.assertEqual(loaded_vars, {"params": {}})
+    self.assertEqual(mock_load_streaming.call_args.args[0], "gs://bucket/ckpt")
+    mock_load_sharded.assert_not_called()
+    mock_transform.assert_not_called()
 
   @parameterized.named_parameters(
       ("base", "llama3.1-8b"),
@@ -645,7 +1219,8 @@ class SourceCheckpointLoadingTest(parameterized.TestCase):
         },
     )
 
-  def test_load_safetensors_dynamic_single_key(self):
+  @parameterized.named_parameters(("default", False), ("streaming", True))
+  def test_load_safetensors_dynamic_single_key(self, streaming):
     if os.getenv("JAX_PLATFORMS") == "proxy":
       self.skipTest("SafetensorsLayout is not supported on Pathways backend.")
     # Save a single key (embedding weight) to a safetensors file
@@ -661,6 +1236,7 @@ class SourceCheckpointLoadingTest(parameterized.TestCase):
         self.scan_layers = True
         self.param_scan_axis = 0
         self.hf_access_token = None
+        self.safetensors_dynamic_streaming = streaming
 
     config = MockConfig()
 
@@ -694,6 +1270,66 @@ class SourceCheckpointLoadingTest(parameterized.TestCase):
     # Assert values match
     loaded_weight = loaded_vars["params"]["token_embedder"]["embedding"]
     np.testing.assert_allclose(loaded_weight, dummy_weight)
+
+
+class LeadingAxisShardingTest(parameterized.TestCase):
+  """On several processes, each HF tensor is split along its leading axis only and loads unchanged."""
+
+  def test_leading_axis_read_matches_values(self):
+    if os.getenv("JAX_PLATFORMS") == "proxy":
+      self.skipTest("SafetensorsLayout is not supported on Pathways backend.")
+    if jax.device_count() < 4 or jax.device_count() % 2:
+      self.skipTest("Needs an even number (>= 4) of devices for two device groups.")
+    ckpt_dir = epath.Path(self.create_tempdir().full_path)
+    rng = np.random.RandomState(0)
+    n = jax.device_count()
+    # Leading axes divisible by all devices, by the number of groups only, and by neither.
+    tensors = {
+        "model.embed_tokens.weight": rng.randn(2 * n, 6).astype(np.float32),
+        "model.layers.0.mlp.gate.weight": rng.randn(2, 5).astype(np.float16),
+        "model.norm.weight": np.array([-0.0, 0.0, 1.5], dtype=np.float32),
+        "model.position_ids": np.arange(7, dtype=np.int32),
+    }
+    safetensors.numpy.save_file(tensors, str(ckpt_dir / "model.safetensors"))
+
+    loaded = load_dynamic.load_sharded_hf_state(str(ckpt_dir), num_groups=2)
+
+    self.assertEqual(set(loaded), set(tensors))
+    for name, value in tensors.items():
+      spec = loaded[name].sharding.spec
+      self.assertTrue(all(axis is None for axis in spec[1:]), f"{name} is split along an inner axis: {spec}")
+      self.assertEqual(loaded[name].dtype, value.dtype)
+      np.testing.assert_array_equal(np.asarray(loaded[name]).view(np.uint8), value.view(np.uint8), err_msg=name)
+    self.assertEqual(loaded["model.embed_tokens.weight"].sharding.spec, PartitionSpec(("process", "local")))
+    self.assertEqual(loaded["model.layers.0.mlp.gate.weight"].sharding.spec, PartitionSpec("process"))
+    self.assertEqual(loaded["model.norm.weight"].sharding.spec, PartitionSpec())
+
+  def test_unequal_device_groups_raise(self):
+    abstract_state = {"w": jax.ShapeDtypeStruct((4,), np.float32)}
+    with self.assertRaisesRegex(ValueError, "groups of equal size"):
+      load_dynamic._leading_axis_shardings(  # pylint: disable=protected-access
+          abstract_state, jax.devices(), num_groups=jax.device_count() + 1
+      )
+
+  def test_read_without_gcs_read_ahead(self):
+    # gcsfs reads 5 MiB past each byte range by default, while each host reads one small range per tensor.
+    gcsfs = pytest.importorskip("gcsfs")
+    ckpt_dir = epath.Path(self.create_tempdir().full_path)
+    safetensors.numpy.save_file({"w": np.ones((4, 2), dtype=np.float32)}, str(ckpt_dir / "model.safetensors"))
+    block_size = gcsfs.GCSFileSystem.default_block_size
+    block_sizes_in_read = []
+
+    def load_pytree(*args, **kwargs):
+      block_sizes_in_read.append(gcsfs.GCSFileSystem.default_block_size)
+      return load_pytree.original(*args, **kwargs)
+
+    load_pytree.original = load_dynamic.ocp_v1.load_pytree
+    with mock.patch.object(load_dynamic.ocp_v1, "load_pytree", side_effect=load_pytree):
+      loaded = load_dynamic.load_sharded_hf_state(str(ckpt_dir))
+
+    self.assertEqual(block_sizes_in_read, [0])
+    self.assertEqual(gcsfs.GCSFileSystem.default_block_size, block_size)
+    np.testing.assert_array_equal(loaded["w"], np.ones((4, 2), dtype=np.float32))
 
 
 class CheckpointMetadataTest(parameterized.TestCase):
@@ -777,6 +1413,54 @@ class SaveCheckpointStepExistsTest(parameterized.TestCase):
     saved = checkpointing.save_checkpoint(manager, 5, {"w": 1})
 
     self.assertFalse(saved)
+
+
+class SaveCheckpointBackupTest(parameterized.TestCase):
+  """save_checkpoint(backup=True) asks Multi-Tier Checkpointing to back up the step."""
+
+  def test_backup_forwarded_to_multi_tier_checkpointing_manager(self):
+    manager = mock.Mock(spec=checkpointing.EmergencyReplicatorCheckpointManager)
+    manager.save.return_value = True
+
+    saved = checkpointing.save_checkpoint(manager, 5, {"w": 1}, backup=True)
+
+    self.assertTrue(saved)
+    manager.save.assert_called_once()
+    _, kwargs = manager.save.call_args
+    self.assertTrue(kwargs["backup"])
+    self.assertTrue(kwargs["force"])  # a step to back up is always saved locally
+
+  def test_backup_for_already_saved_step_surfaces_orbax_error(self):
+    # save_checkpoint is expected at most once per step; a second call with backup=True is not
+    # intercepted, so Orbax's StepAlreadyExistsError reaches the caller instead of being skipped.
+    manager = mock.Mock(spec=checkpointing.EmergencyReplicatorCheckpointManager)
+    manager.save.side_effect = ocp.checkpoint_manager.StepAlreadyExistsError("step 5 already exists")
+
+    with self.assertRaises(ocp.checkpoint_manager.StepAlreadyExistsError):
+      checkpointing.save_checkpoint(manager, 5, {"w": 1}, backup=True)
+    self.assertTrue(manager.save.call_args.kwargs["backup"])
+
+  def test_no_backup_keeps_multi_tier_checkpointing_save_call_unchanged(self):
+    manager = mock.Mock(spec=checkpointing.EmergencyReplicatorCheckpointManager)
+    manager.save.return_value = True
+
+    checkpointing.save_checkpoint(manager, 5, {"w": 1}, force=True)
+
+    _, kwargs = manager.save.call_args
+    self.assertNotIn("backup", kwargs)
+    self.assertTrue(kwargs["force"])
+
+  @parameterized.named_parameters(
+      ("standard_checkpointer", None),
+      ("single_tier_emergency_manager", checkpointing.EmergencyCheckpointManager),
+  )
+  def test_backup_rejected_without_multi_tier_checkpointing(self, manager_spec):
+    manager = mock.Mock(spec=manager_spec) if manager_spec else mock.Mock()
+    manager.use_async = False
+
+    with self.assertRaisesRegex(ValueError, "backup=True requires Multi-Tier Checkpointing"):
+      checkpointing.save_checkpoint(manager, 5, {"w": 1}, backup=True)
+    self.assertEqual(manager.mock_calls, [])  # rejected before touching the manager
 
 
 class SaveCheckpointAsyncTest(parameterized.TestCase):
@@ -1484,6 +2168,42 @@ class FlatMoeWeightsLoadTest(parameterized.TestCase):
     )
     plan = checkpointing._flat_moe_restore_plan({"wi_0": want}, {"wi_0": stored})  # pylint: disable=protected-access
     self.assertEqual(plan[("wi_0",)][1].sharding.spec, PartitionSpec(None, None, "fsdp", None))
+
+  def test_restore_plan_wo_shards_embed_dim_last(self):
+    """Restoring 3D/4D `wo` into flat layout shards FSDP on the last (`embed`) dim to match 3D checkpoints."""
+    e, l, mlp, emb = self.num_experts, self.layers, self.cols, self.rows
+    want = {
+        "wi_0": self._flat_target((e * emb, l, mlp)),
+        "wo": self._flat_target((e * mlp, l, emb)),
+        "mtp": {"wo": self._flat_target((e * mlp, emb))},
+        "single_axis": {
+            "wo": jax.ShapeDtypeStruct(
+                (e * mlp, l, emb), jnp.float32, sharding=NamedSharding(self.mesh, PartitionSpec("fsdp", None, None))
+            )
+        },
+    }
+    stored = {
+        "wi_0": jax.ShapeDtypeStruct((e, l, emb, mlp), jnp.float32),
+        "wo": jax.ShapeDtypeStruct((e, l, mlp, emb), jnp.float32),
+        "mtp": {"wo": jax.ShapeDtypeStruct((e, mlp, emb), jnp.float32)},
+        "single_axis": {"wo": jax.ShapeDtypeStruct((e, l, mlp, emb), jnp.float32)},
+    }
+    plan = checkpointing._flat_moe_restore_plan(want, stored)  # pylint: disable=protected-access
+    self.assertEqual(plan[("wi_0",)][1].sharding.spec, PartitionSpec("expert", None, "fsdp", None))
+    self.assertEqual(plan[("wo",)][1].sharding.spec, PartitionSpec("expert", None, None, "fsdp"))
+    self.assertEqual(plan[("mtp", "wo")][1].sharding.spec, PartitionSpec("expert", None, "fsdp"))
+    self.assertEqual(plan[("single_axis", "wo")][1].sharding.spec, PartitionSpec(None, None, None, "fsdp"))
+    wo_ref = np.arange(e * l * mlp * emb, dtype=np.float32).reshape(e, l, mlp, emb)
+    wo_arr = jax.device_put(jnp.asarray(wo_ref), plan[("wo",)][1].sharding)
+    flat_wo = checkpointing._flat_moe_convert(wo_arr, want["wo"])  # pylint: disable=protected-access
+    np.testing.assert_array_equal(np.asarray(flat_wo), wo_ref.transpose(0, 2, 1, 3).reshape(e * mlp, l, emb))
+
+    plan_mlp = checkpointing._flat_moe_restore_plan(  # pylint: disable=protected-access
+        want, stored, wo_shard_on_embed=False
+    )
+    self.assertEqual(plan_mlp[("wo",)][1].sharding.spec, PartitionSpec("expert", None, "fsdp", None))
+    self.assertEqual(plan_mlp[("mtp", "wo")][1].sharding.spec, PartitionSpec("expert", "fsdp", None))
+    self.assertEqual(plan_mlp[("single_axis", "wo")][1].sharding.spec, PartitionSpec(None, None, "fsdp", None))
 
 
 if __name__ == "__main__":

@@ -14,15 +14,22 @@
 
 """Tests for the new pydantic-based configuration system."""
 
+import math
 import os
+import sys
 import unittest.mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
+import jax
 from maxtext.configs import pyconfig
 from maxtext.configs import types
 from maxtext.layers import quantizations
 from maxtext.utils import globals as maxtext_globals
+from maxtext.utils import sharding
+from tests.utils.test_helpers import get_test_config_path
 import pydantic
+import yaml
 
 # Path to the base.yml config.
 _BASE_CONFIG_PATH = os.path.join(maxtext_globals.MAXTEXT_CONFIGS_DIR, "base.yml")
@@ -58,11 +65,11 @@ class ConfigTest(absltest.TestCase):
 
   def test_model_override(self):
     """Tests that model-specific configs override base.yml."""
-    argv = ["", _BASE_CONFIG_PATH, "model_name=llama2-7b", "run_name=test"]
+    argv = ["", _BASE_CONFIG_PATH, "model_name=llama3.1-8b", "run_name=test"]
     config = pyconfig.initialize(argv)
-    self.assertEqual(config.base_emb_dim, 4096)  # From llama2-7b.yml
-    self.assertEqual(config.base_num_decoder_layers, 32)  # From llama2-7b.yml
-    self.assertEqual(config.decoder_block, types.DecoderBlockType.LLAMA2)  # from llama2-7b.yml
+    self.assertEqual(config.base_emb_dim, 4096)  # From llama3.1-8b.yml
+    self.assertEqual(config.base_num_decoder_layers, 32)  # From llama3.1-8b.yml
+    self.assertEqual(config.decoder_block, types.DecoderBlockType.LLAMA2)  # from llama3.1-8b.yml
     self.assertEqual(config.steps, 150001)  # From base.yml, not overridden
 
   def test_derived_values(self):
@@ -89,6 +96,13 @@ class ConfigTest(absltest.TestCase):
     # global_batch_size_to_train_on = per_device_batch_size * num_devices * gradient_accumulation_steps
     # num_devices is mocked to 8
     self.assertEqual(config.global_batch_size_to_train_on, 8 * 8 * 2)
+
+  def test_unavailable_device_count_raises(self):
+    """Config validation raises instead of assuming 1 device, which would derive the wrong global batch size."""
+    argv = ["", _BASE_CONFIG_PATH, "run_name=test", "num_slices=1"]
+    with unittest.mock.patch("jax.devices", side_effect=RuntimeError("backend not initialized")):
+      with self.assertRaisesRegex(ValueError, "Could not determine the number of devices"):
+        pyconfig.initialize(argv)
 
   def test_validation_error(self):
     """Tests that a validation error is raised for invalid config."""
@@ -161,6 +175,81 @@ class ConfigTest(absltest.TestCase):
         else:
           self.assertTrue(any(expected in m for m in messages), messages)
 
+  def test_splash_quant_mode_validation(self):
+    common = [
+        "",
+        _BASE_CONFIG_PATH,
+        "run_name=test",
+        "attention=flash",
+        "use_tokamax_splash=True",
+    ]
+    cfg = pyconfig.initialize(common + ["sa_quant_mode=cast", "sa_fwd_pv_quant_mode=per_tensor"])
+    self.assertEqual(cfg.sa_quant_mode, "cast")
+    self.assertEqual(cfg.sa_fwd_pv_quant_mode, "per_tensor")
+
+    invalid_cases = (
+        (["sa_quant_mode=bogus"], "sa_quant_mode"),
+        (["sa_bwd_dq_quant_mode=bogus"], "sa_bwd_dq_quant_mode"),
+        (["attention=dot_product", "sa_quant_mode=cast"], "use_tokamax_splash=True and attention='flash'"),
+        (["use_tokamax_splash=False", "sa_fwd_qk_quant_mode=per_axis"], "use_tokamax_splash=True and attention='flash'"),
+        (
+            ["sa_q_prescaled_log2e=True", "sa_fwd_qk_quant_mode=cast"],
+            "sa_q_prescaled_log2e cannot be combined",
+        ),
+        (
+            [
+                "hardware=tpu",
+                "ici_context_parallelism=2",
+                "context_parallel_strategy=ring",
+                "context_parallel_load_balance=True",
+                "sa_quant_mode=per_axis",
+            ],
+            "context_parallel_strategy 'ring'",
+        ),
+        (
+            [
+                "local_context_parallel_strategy=halo",
+                "sliding_window_size=128",
+                "hardware=tpu",
+                "sa_quant_mode=cast",
+            ],
+            "local_context_parallel_strategy='halo'",
+        ),
+    )
+    mock_devices = [unittest.mock.MagicMock(slice_index=0) for _ in range(4)]
+    with unittest.mock.patch("jax.devices", return_value=mock_devices):
+      for overrides, regex in invalid_cases:
+        with self.subTest(overrides=overrides):
+          with self.assertRaisesRegex(ValueError, regex):
+            pyconfig.initialize(common + overrides)
+
+      # Load-balanced all_gather CP (both global and attention-local) with quantization is allowed.
+      cfg_all_gather_lb = pyconfig.initialize(
+          common
+          + [
+              "context_parallel_strategy=all_gather",
+              "context_parallel_load_balance=True",
+              "ici_context_parallelism=2",
+              "sa_quant_mode=per_axis",
+          ]
+      )
+      self.assertEqual(cfg_all_gather_lb.sa_quant_mode, "per_axis")
+      cfg_all_gather_attn_lb = pyconfig.initialize(
+          common
+          + [
+              "context_parallel_strategy=all_gather",
+              "context_parallel_load_balance=False",
+              "context_parallel_attention_load_balance=True",
+              "ici_context_parallelism=2",
+              "sa_quant_mode=per_axis",
+          ]
+      )
+      self.assertEqual(cfg_all_gather_attn_lb.sa_quant_mode, "per_axis")
+
+    # Unquantized fwd_qk with sa_q_prescaled_log2e=True is allowed (BF16 prescaling path).
+    cfg_bf16 = pyconfig.initialize(common + ["sa_q_prescaled_log2e=True", "sa_bwd_dv_quant_mode=per_tensor"])
+    self.assertTrue(cfg_bf16.sa_q_prescaled_log2e)
+
   def test_enable_mllog_accepted_with_eval(self):
     argv = ["", _BASE_CONFIG_PATH, "run_name=test", "steps=1", "enable_mllog=true", "eval_interval=1"]
     config = pyconfig.initialize(argv)
@@ -177,7 +266,7 @@ class ConfigTest(absltest.TestCase):
         "te_moe_block": True,
         "te_gmm_quantization": "te_no_quant",
         # Prevent the general EP validation from masking the more specific
-        # te_moe_block/use_random_routing incompatibility under test.
+        # TE-specific incompatibilities under test.
         "override_logical_axis_rules": True,
     }
     invalid_configs = (
@@ -186,7 +275,6 @@ class ConfigTest(absltest.TestCase):
             "te_moe_block=True does not currently support norm_topk_prob=True "
             "when routed_score_func is not 'sqrtsoftplus' or 'sigmoid'.",
         ),
-        ({"use_random_routing": True}, "te_moe_block=True does not support use_random_routing=True."),
         (
             {"decoder_block": types.DecoderBlockType.LLAMA4},
             "te_moe_block=True does not currently support Llama4 routing semantics.",
@@ -195,6 +283,26 @@ class ConfigTest(absltest.TestCase):
             {"te_gmm_quantization": ""},
             "te_gmm_quantization must be specified when te_moe_block=True.",
         ),
+        (
+            {"fp8_moe_fake_quant": True},
+            "te_moe_block=True does not support fp8_moe_fake_quant.",
+        ),
+        (
+            {"use_qwix_quantization": True, "quantization": "fp8_full"},
+            "te_moe_block=True does not support use_qwix_quantization=True with quantization set.",
+        ),
+        (
+            {"use_qwix_quantization": True, "quantization": "te_no_quant"},
+            "te_moe_block=True does not support use_qwix_quantization=True with quantization set.",
+        ),
+        (
+            {"te_gmm_quantization": "te_mxfp8", "unquantized_modules": ["routed_experts"]},
+            "conflicts with routed_experts in unquantized_modules.",
+        ),
+        (
+            {"te_gmm_quantization": "te_mxfp8", "unquantized_modules": ["routed_*"]},
+            "conflicts with routed_experts in unquantized_modules.",
+        ),
     )
 
     for overrides, expected_error in invalid_configs:
@@ -202,6 +310,75 @@ class ConfigTest(absltest.TestCase):
         with self.assertRaises(pydantic.ValidationError) as context:
           types.MaxTextConfig(**{**common_config, **overrides})
         self.assertIn(expected_error, str(context.exception))
+
+  def test_te_moe_block_accepts_dense_quantization_without_qwix(self):
+    common_config = {
+        "run_name": "test",
+        "num_experts": 2,
+        "base_moe_mlp_dim": 7168,
+        "first_num_dense_layers": 1,
+        "sparse_matmul": True,
+        "prefuse_moe_weights": True,
+        "te_moe_block": True,
+        "te_gmm_quantization": "te_no_quant",
+        "override_logical_axis_rules": True,
+    }
+    accepted_configs = (
+        # Qwix is only active when `quantization` is set, so qwix alone is fine.
+        {"use_qwix_quantization": True, "quantization": ""},
+        # Non-qwix dense quantization (AQT) is orthogonal to te_gmm_quantization.
+        {"use_qwix_quantization": False, "quantization": "int8"},
+        {"use_qwix_quantization": False, "quantization": ""},
+        # Keeping the experts unquantized is consistent with te_no_quant (BF16 grouped GEMM).
+        {"unquantized_modules": ["routed_experts"]},
+        # Other unquantized modules do not affect the TE MoE block, even with te_mxfp8.
+        {"te_gmm_quantization": "te_mxfp8", "unquantized_modules": ["gate"]},
+    )
+    for overrides in accepted_configs:
+      with self.subTest(overrides=overrides):
+        config = types.MaxTextConfig(**{**common_config, **overrides})
+        self.assertTrue(config.te_moe_block)
+
+  def test_te_moe_block_accepts_random_routing(self):
+    config = types.MaxTextConfig(
+        run_name="test",
+        num_experts=2,
+        base_moe_mlp_dim=7168,
+        first_num_dense_layers=1,
+        sparse_matmul=True,
+        prefuse_moe_weights=True,
+        te_moe_block=True,
+        te_gmm_quantization="te_no_quant",
+        override_logical_axis_rules=True,
+        use_random_routing=True,
+        load_balance_loss_weight=0.0,
+        routed_bias_update_rate=0.0,
+        routed_bias=False,
+    )
+    self.assertTrue(config.te_moe_block)
+    self.assertTrue(config.use_random_routing)
+
+  def test_te_moe_block_accepts_deepseek4_routing(self):
+    config = types.MaxTextConfig(
+        run_name="test",
+        num_experts=2,
+        base_moe_mlp_dim=7168,
+        first_num_dense_layers=1,
+        sparse_matmul=True,
+        prefuse_moe_weights=True,
+        te_moe_block=True,
+        te_gmm_quantization="te_no_quant",
+        override_logical_axis_rules=True,
+        decoder_block=types.DecoderBlockType.DEEPSEEK4,
+        attention="dot_product",
+        routed_score_func="sqrtsoftplus",
+        norm_topk_prob=True,
+        routed_bias=True,
+        routed_bias_update_rate=0.001,
+    )
+    self.assertTrue(config.te_moe_block)
+    self.assertTrue(config.norm_topk_prob)
+    self.assertEqual(config.routed_bias_update_rate, 0.001)
 
   def test_te_moe_disable_cudnn_gmm_fusion_requires_te_moe_block(self):
     common_config = {
@@ -469,7 +646,7 @@ class ConfigTest(absltest.TestCase):
     self.assertTrue(config.use_indexer)
     self.assertEqual(config.attention_type, "mla")
 
-  def test_indexer_all_gather_context_parallelism_rejects_attention_sink(self):
+  def test_indexer_all_gather_context_parallelism_accepts_attention_sink(self):
     argv = [
         "",
         _BASE_CONFIG_PATH,
@@ -490,8 +667,11 @@ class ConfigTest(absltest.TestCase):
     ]
     mock_devices = [unittest.mock.MagicMock(slice_index=0) for _ in range(8)]
     with unittest.mock.patch("jax.devices", return_value=mock_devices):
-      with self.assertRaisesRegex(ValueError, "does not support attention sinks"):
-        pyconfig.initialize(argv)
+      config = pyconfig.initialize(argv)
+
+    self.assertTrue(config.use_indexer)
+    self.assertTrue(config.attention_sink)
+    self.assertEqual(config.context_parallel_strategy, "all_gather")
 
   def test_tpu_tokamax_ring_config_validation_rejects_unsupported_configs(self):
     base_args = [
@@ -649,6 +829,38 @@ class ConfigTest(absltest.TestCase):
     self.assertEqual(config.ici_context_parallelism, 4)
     self.assertFalse(config.context_parallel_load_balance)
 
+  def test_tpu_ulysses_config_validation_accepts_fewer_kv_heads_than_context_ranks(
+      self,
+  ):
+    """1 (MQA) or 2 KV heads at context 4 or 8 are repeated across the context ranks."""
+    for base_num_kv_heads in (1, 2):
+      for ici_context_parallelism in (4, 8):
+        with self.subTest(
+            base_num_kv_heads=base_num_kv_heads,
+            ici_context_parallelism=ici_context_parallelism,
+        ):
+          argv = [
+              "",
+              _BASE_CONFIG_PATH,
+              "run_name=test",
+              "attention=flash",
+              "use_tokamax_splash=True",
+              "use_jax_splash=False",
+              "context_parallel_strategy=ulysses",
+              "context_parallel_load_balance=False",
+              f"ici_context_parallelism={ici_context_parallelism}",
+              "base_num_query_heads=32",
+              f"base_num_kv_heads={base_num_kv_heads}",
+              "hardware=tpu",
+              "packing=True",
+              "skip_jax_distributed_system=True",
+          ]
+          mock_devices = [unittest.mock.MagicMock(slice_index=0) for _ in range(8)]
+          with unittest.mock.patch("jax.devices", return_value=mock_devices):
+            config = pyconfig.initialize(argv)
+          self.assertEqual(config.num_kv_heads, base_num_kv_heads)
+          self.assertEqual(config.context_parallel_strategy, "ulysses")
+
   def test_tpu_ulysses_config_validation_accepts_packing(self):
     argv = [
         "",
@@ -668,6 +880,29 @@ class ConfigTest(absltest.TestCase):
     with unittest.mock.patch("jax.devices", return_value=mock_devices):
       config = pyconfig.initialize(argv)
 
+    self.assertTrue(config.packing)
+
+  def test_tpu_ulysses_config_validation_accepts_full_attention(self):
+    argv = [
+        "",
+        _BASE_CONFIG_PATH,
+        "run_name=test",
+        "attention=flash",
+        "attention_type=full",
+        "use_tokamax_splash=True",
+        "use_jax_splash=False",
+        "context_parallel_strategy=ulysses",
+        "context_parallel_load_balance=False",
+        "ici_context_parallelism=4",
+        "hardware=tpu",
+        "packing=True",
+        "skip_jax_distributed_system=True",
+    ]
+    mock_devices = [unittest.mock.MagicMock(slice_index=0) for _ in range(8)]
+    with unittest.mock.patch("jax.devices", return_value=mock_devices):
+      config = pyconfig.initialize(argv)
+
+    self.assertEqual(config.attention_type, "full")
     self.assertTrue(config.packing)
 
   def test_context_parallel_strategy_is_normalized(self):
@@ -710,14 +945,17 @@ class ConfigTest(absltest.TestCase):
     ]
     cases = [
         (["context_parallel_load_balance=True"], ["context_parallel_load_balance=False"], "load_balance"),
-        (["base_num_kv_heads=1"], [], "MQA"),
         (["base_num_query_heads=18"], [], "requires num_query_heads"),
         (["base_num_kv_heads=10"], [], "requires num_kv_heads"),
-        (["attention_type=mla"], [], "global causal attention"),
-        (["attention_type=local_sliding", "sliding_window_size=128"], [], "global causal attention"),
-        (["attention_type=chunk", "chunk_attn_window_size=128"], [], "global causal attention"),
-        (["attention_type=full"], [], "global causal attention"),
-        (["attention_type=compressed"], [], "global causal attention"),
+        (
+            ["base_num_query_heads=24", "base_num_kv_heads=6"],
+            [],
+            r"requires num_kv_heads \(6\).*or to divide it",
+        ),
+        (["attention_type=mla"], [], "global causal or full attention"),
+        (["attention_type=local_sliding", "sliding_window_size=128"], [], "global causal or full attention"),
+        (["attention_type=chunk", "chunk_attn_window_size=128"], [], "global causal or full attention"),
+        (["attention_type=compressed"], [], "global causal or full attention"),
         (["use_qk_clip=True"], [], "QK-Clip"),
         (["dq_reduction_steps=2"], [], "dq_reduction_steps"),
         (["attention=dot_product"], ["attention=flash"], "attention=flash"),
@@ -995,6 +1233,34 @@ class ConfigTest(absltest.TestCase):
         with self.assertRaises((ValueError, pydantic.ValidationError)):
           pyconfig.initialize(argv)
 
+  def test_full_attention_rejects_cudnn_flash_te_and_accepts_cudnn_flash_jax(self):
+    te_argv = [
+        "",
+        _BASE_CONFIG_PATH,
+        "run_name=test",
+        "steps=1",
+        "attention_type=full",
+        "attention=cudnn_flash_te",
+        "hardware=gpu",
+        "skip_jax_distributed_system=True",
+    ]
+    with self.assertRaisesRegex(pydantic.ValidationError, "attention='cudnn_flash_te'"):
+      pyconfig.initialize(te_argv)
+
+    jax_argv = [
+        "",
+        _BASE_CONFIG_PATH,
+        "run_name=test",
+        "steps=1",
+        "attention_type=full",
+        "attention=cudnn_flash_jax",
+        "hardware=gpu",
+        "skip_jax_distributed_system=True",
+    ]
+    config = pyconfig.initialize(jax_argv)
+    self.assertEqual(config.attention_type, "full")
+    self.assertEqual(config.attention, "cudnn_flash_jax")
+
   def test_default_attention_remains_global(self):
     config = pyconfig.initialize(["", _BASE_CONFIG_PATH, "run_name=test", "steps=1"])
 
@@ -1140,6 +1406,330 @@ class ConfigTest(absltest.TestCase):
     self.assertEqual(config.block_diffusion_logit_alignment, "shifted")
     self.assertEqual(config.block_diffusion_canvas_policy, "seed_and_mask")
 
+  def test_rampup_batch_size_validation(self):
+    """Unusable rampup settings must raise rather than silently changing the schedule.
+
+    The schedule is derived behind guards that fall through to `rampup_end_step = 0`,
+    so without validation a bad combination either disables rampup with no diagnostic
+    or, when the batch-size change is not a multiple of the increment, ramps to a
+    different final batch size than the one requested.
+    """
+    base_args = [
+        "",
+        _BASE_CONFIG_PATH,
+        "run_name=test",
+        "steps=1",
+        "enable_rampup_batch_size=True",
+        "per_device_batch_size_start=4",
+        "per_device_batch_size=16",
+        "per_device_batch_size_increment=4",
+        "global_rampup_samples=500",
+        "skip_jax_distributed_system=True",
+    ]
+    cases = [
+        (["per_device_batch_size_increment=0"], "per_device_batch_size_increment must be positive"),
+        (["per_device_batch_size_start=0"], "per_device_batch_size_start must be positive"),
+        (["global_rampup_samples=0"], "global_rampup_samples must be positive"),
+        (["per_device_batch_size=4"], "must be greater than per_device_batch_size_start"),
+        (["per_device_batch_size=2"], "must be greater than per_device_batch_size_start"),
+        (["per_device_batch_size=15"], "divisible by per_device_batch_size_increment"),
+    ]
+    mock_devices = [unittest.mock.MagicMock(slice_index=0) for _ in range(8)]
+    for bad_args, expected_regex in cases:
+      with self.subTest(bad_args=bad_args):
+        argv = base_args + bad_args
+        with unittest.mock.patch("jax.devices", return_value=mock_devices):
+          with self.assertRaisesRegex((ValueError, pydantic.ValidationError), expected_regex):
+            pyconfig.initialize(argv)
+
+    # A well-formed rampup config is still accepted and still produces a schedule.
+    with unittest.mock.patch("jax.devices", return_value=mock_devices):
+      config = pyconfig.initialize(base_args)
+    self.assertTrue(config.enable_rampup_batch_size)
+    # With 8 devices, expansion_factor_real_data=-1 (i.e. disabled) and
+    # gradient_accumulation_steps=1: global_batch_size_to_load goes 32 -> 128
+    # in 3 increments of 32, so 500 rampup samples split into ~166.67/increment,
+    # ceil'd per stage at batch sizes 32/64/96 gives 6 + 3 + 2 = 11 rampup steps.
+    self.assertEqual(config.rampup_end_step, 11)
+
+  def test_rampup_validation_skipped_when_disabled(self):
+    """The checks must not fire when rampup is off, whatever the rampup fields hold."""
+    argv = [
+        "",
+        _BASE_CONFIG_PATH,
+        "run_name=test",
+        "steps=1",
+        "enable_rampup_batch_size=False",
+        "per_device_batch_size_start=0",
+        "per_device_batch_size_increment=0",
+        "skip_jax_distributed_system=True",
+    ]
+    mock_devices = [unittest.mock.MagicMock(slice_index=0) for _ in range(8)]
+    with unittest.mock.patch("jax.devices", return_value=mock_devices):
+      config = pyconfig.initialize(argv)
+    self.assertEqual(config.rampup_end_step, 0)
+
+  def test_fractional_batch_loads_fewer_rows_with_grad_accum(self):
+    """Fractional batches with GA load only the rows the step needs.
+
+    The loader needs the rows of a whole step to be a multiple of the device
+    count, and each microbatch to split evenly over the input batch shards.
+    Context parallelism splits the positions inside a row, not the rows; on the
+    tensor axis each device holds a copy of the row. Values are
+    (global_batch_size_to_load, global_batch_size_to_train_on,
+    micro_batch_size_to_train_on).
+    """
+    base_args = [
+        "",
+        _BASE_CONFIG_PATH,
+        "run_name=test",
+        "steps=1",
+        "skip_jax_distributed_system=True",
+    ]
+    fsdp4_cp2 = ["ici_fsdp_parallelism=4", "ici_context_parallelism=2"]
+    fsdp2_cp4 = ["ici_fsdp_parallelism=2", "ici_context_parallelism=4"]
+    fsdp8 = ["ici_fsdp_parallelism=8"]
+    fsdp4_tp2 = ["ici_fsdp_parallelism=4", "ici_tensor_parallelism=2"]
+    pipeline = [
+        "ici_pipeline_parallelism=2",
+        "ici_fsdp_parallelism=2",
+        "ici_context_parallelism=2",
+    ]
+    diloco = [
+        "enable_diloco=True",
+        "ici_diloco_parallelism=2",
+        "ici_fsdp_parallelism=2",
+        "ici_context_parallelism=2",
+    ]
+    moe_ep_as_cp = [
+        "custom_mesh_and_rule=ep-as-cp",
+        "ici_fsdp_parallelism=2",
+        "ici_expert_parallelism=4",
+        "num_experts=4",
+        "base_mlp_dim=64",
+        "base_moe_mlp_dim=64",
+    ]
+    cases = [
+        # 16 -> 8 and 32 -> 8 loaded rows.
+        (fsdp4_cp2 + ["per_device_batch_size=0.5"], 2, (8, 8, 4)),
+        (fsdp2_cp4 + ["per_device_batch_size=0.25"], 4, (8, 8, 2)),
+        (fsdp4_tp2 + ["per_device_batch_size=0.5"], 2, (8, 8, 4)),
+        # Two trained rows cannot fill four batch shards: pad each microbatch
+        # to 4 rows (16, not 32), including when FSDP width comes from -1.
+        (fsdp4_cp2 + ["per_device_batch_size=0.25"], 4, (16, 8, 2)),
+        (
+            [
+                "ici_fsdp_parallelism=-1",
+                "ici_context_parallelism=2",
+                "per_device_batch_size=0.25",
+            ],
+            4,
+            (16, 8, 2),
+        ),
+        # 5 trained rows/microbatch: 6 rows would split a device's rows
+        # (24 rows, 3 per device), so it keeps 8 per microbatch as before.
+        (fsdp2_cp4 + ["per_device_batch_size=0.6875"], 4, (32, 20, 5)),
+        # Integral expansion scales rows (float field: 1.0 equals default).
+        (
+            fsdp4_cp2 + ["per_device_batch_size=0.5", "expansion_factor_real_data=1.0"],
+            2,
+            (8, 8, 4),
+        ),
+        (
+            fsdp4_cp2 + ["per_device_batch_size=0.5", "expansion_factor_real_data=2.0"],
+            2,
+            (16, 8, 4),
+        ),
+        # Expert parallelism as CP (ep-as-cp) does not split input batch rows.
+        (moe_ep_as_cp + ["per_device_batch_size=0.25"], 4, (8, 8, 2)),
+        # Unchanged: without accumulation the step itself fills the devices,
+        (fsdp4_cp2 + ["per_device_batch_size=0.5"], 1, (8, 4, 4)),
+        # without non-batch parallelism each microbatch fills the batch shards,
+        (fsdp8 + ["per_device_batch_size=0.5"], 2, (16, 8, 4)),
+        # per_device_batch_size >= 1 loads what it trains,
+        (fsdp4_cp2 + ["per_device_batch_size=1"], 2, (16, 16, 8)),
+        # micro_batch_to_train == 0 keeps the old rule (8 * 0.0625 = 0.5 -> 0),
+        (fsdp4_cp2 + ["per_device_batch_size=0.0625"], 2, (16, 0, 0)),
+        # Tunix GA loads each microbatch as a global array over every device,
+        (
+            fsdp4_cp2
+            + [
+                "per_device_batch_size=0.5",
+                "use_tunix_gradient_accumulation=True",
+            ],
+            2,
+            (16, 8, 4),
+        ),
+        # DiLoCo splits per replica, TE MoE needs FSDP x EP rows, ramp-up
+        # computes stage schedules from loaded batch sizes, and pipeline
+        # parallelism rewrites the input batch rule after batch sizes are set,
+        (diloco + ["per_device_batch_size=0.5"], 2, (16, 8, 4)),
+        (
+            fsdp4_cp2 + ["per_device_batch_size=0.5", "te_moe_block=True"],
+            2,
+            (16, 8, 4),
+        ),
+        (
+            fsdp4_cp2
+            + [
+                "enable_rampup_batch_size=True",
+                "per_device_batch_size_start=0.25",
+                "per_device_batch_size_increment=0.25",
+                "per_device_batch_size=0.75",
+                "global_rampup_samples=500",
+            ],
+            2,
+            (16, 12, 6),
+        ),
+        (pipeline + ["per_device_batch_size=0.5"], 2, (16, 8, 4)),
+        # unknown or no input batch axes count every device as a batch shard,
+        (
+            fsdp4_cp2
+            + [
+                "per_device_batch_size=0.5",
+                "input_data_sharding_logical_axes=['no_such_axis']",
+            ],
+            2,
+            (16, 8, 4),
+        ),
+        (
+            fsdp4_cp2
+            + [
+                "per_device_batch_size=0.5",
+                "input_data_sharding_logical_axes=[]",
+            ],
+            2,
+            (16, 8, 4),
+        ),
+        # and a non-integral expansion factor keeps the old rule (24, not 8).
+        (
+            fsdp4_cp2 + ["per_device_batch_size=0.5", "expansion_factor_real_data=1.5"],
+            2,
+            (24, 8, 4),
+        ),
+    ]
+    mock_devices = [unittest.mock.MagicMock(slice_index=0) for _ in range(8)]
+    for extra_args, grad_accum, expected in cases:
+      with self.subTest(extra_args=extra_args, grad_accum=grad_accum):
+        argv = (
+            base_args
+            + extra_args
+            + [
+                f"gradient_accumulation_steps={grad_accum}",
+                "eval_per_device_batch_size=0.5",
+            ]
+        )
+        with unittest.mock.patch("jax.devices", return_value=mock_devices):
+          config = pyconfig.initialize(argv)
+        self.assertEqual(
+            (
+                config.global_batch_size_to_load,
+                config.global_batch_size_to_train_on,
+                config.micro_batch_size_to_train_on,
+            ),
+            expected,
+        )
+        # Loaded steps still fill devices, and eval (no GA) is unchanged.
+        self.assertEqual(config.global_batch_size_to_load % 8, 0)
+        scale = config.expansion_factor_real_data if config.expansion_factor_real_data > 0 else 1
+        eval_rows = (
+            config.global_batch_size_to_load_eval,
+            config.global_batch_size_to_eval_on,
+        )
+        self.assertEqual(eval_rows, (int(8 * scale), 4))
+
+  def test_fractional_batch_rampup_keeps_schedule(self):
+    """Fractional ramp-up with GA > 1 keeps the loaded-batch schedule."""
+    argv = [
+        "",
+        _BASE_CONFIG_PATH,
+        "run_name=test",
+        "steps=1",
+        "skip_jax_distributed_system=True",
+        "ici_fsdp_parallelism=4",
+        "ici_context_parallelism=2",
+        "gradient_accumulation_steps=2",
+        "enable_rampup_batch_size=True",
+        "per_device_batch_size_start=0.5",
+        "per_device_batch_size_increment=0.5",
+        "per_device_batch_size=2.0",
+        "global_rampup_samples=500",
+    ]
+    mock_devices = [unittest.mock.MagicMock(slice_index=0) for _ in range(8)]
+    with unittest.mock.patch("jax.devices", return_value=mock_devices):
+      config = pyconfig.initialize(argv)
+    self.assertEqual(config.global_batch_size_to_load, 32)
+    self.assertEqual(config.global_batch_size_to_load_start, 16)
+    self.assertEqual(config.global_batch_size_to_load_increment, 16)
+    self.assertEqual(config.rampup_end_step, 32)
+
+  def test_fractional_batch_rows_across_slices(self):
+    """2 slices x (FSDP=4, CP=2), pdbs=0.25, GA=4 (64 rows loaded before).
+
+    Data parallelism over DCN doubles the batch shards, so each microbatch
+    needs 8 rows (32 per step); context parallelism over DCN does not, so 4
+    rows are enough (16 per step).
+    """
+    argv = [
+        "",
+        _BASE_CONFIG_PATH,
+        "run_name=test",
+        "steps=1",
+        "skip_jax_distributed_system=True",
+        "ici_fsdp_parallelism=4",
+        "ici_context_parallelism=2",
+        "per_device_batch_size=0.25",
+        "gradient_accumulation_steps=4",
+    ]
+    mock_devices = [unittest.mock.MagicMock(slice_index=i // 8) for i in range(16)]
+    # Explicit DCN data width, default -1 (leftover slices), and DCN CP.
+    for dcn_args, expected in (
+        (["dcn_data_parallelism=2"], (32, 16)),
+        ([], (32, 16)),
+        (["dcn_data_parallelism=1", "dcn_context_parallelism=2"], (16, 16)),
+    ):
+      with self.subTest(dcn_args=dcn_args):
+        with unittest.mock.patch("jax.devices", return_value=mock_devices):
+          config = pyconfig.initialize(argv + dcn_args)
+        self.assertEqual(config.num_slices, 2)
+        self.assertEqual(
+            (
+                config.global_batch_size_to_load,
+                config.global_batch_size_to_train_on,
+            ),
+            expected,
+        )
+
+  def test_fractional_batch_trained_rows_end_on_device_boundary(self):
+    """16 devices, FSDP=2, CP=8, pdbs=0.3125 (5 rows), GA=8 (128 before).
+
+    6 rows per microbatch would split the trained rows inside a device's rows
+    (48 rows, 3 per device), so the microbatch steps up to 8 rows (64 per step,
+    4 per device) and 40 trained rows span 10 full devices with no split.
+    """
+    argv = [
+        "",
+        _BASE_CONFIG_PATH,
+        "run_name=test",
+        "steps=1",
+        "skip_jax_distributed_system=True",
+        "ici_fsdp_parallelism=2",
+        "ici_context_parallelism=8",
+        "per_device_batch_size=0.3125",
+        "gradient_accumulation_steps=8",
+    ]
+    mock_devices = [unittest.mock.MagicMock(slice_index=0) for _ in range(16)]
+    with unittest.mock.patch("jax.devices", return_value=mock_devices):
+      config = pyconfig.initialize(argv)
+    self.assertEqual(
+        (
+            config.global_batch_size_to_load,
+            config.global_batch_size_to_train_on,
+            config.micro_batch_size_to_train_on,
+        ),
+        (64, 40, 5),
+    )
+
   @unittest.mock.patch.dict(os.environ, {pyconfig.yaml_key_to_env_key("steps"): "123"})
   def test_env_override(self):
     """Tests that environment variables override YAML values."""
@@ -1161,7 +1751,7 @@ class ConfigTest(absltest.TestCase):
     argv = [
         "",
         _BASE_CONFIG_PATH,
-        "model_name=llama3-8b",
+        "model_name=llama3.1-8b",
         "tokenizer_path=assets/tokenizer_llama3.tiktoken",
         "run_name=test",
     ]
@@ -1275,6 +1865,20 @@ class ConfigTest(absltest.TestCase):
   def test_te_moe_dispatch_remat_location(self):
     """Dispatch outputs participate in the custom remat policy."""
     name = "te_moe_dispatch_remat_location"
+    argv = ["", _BASE_CONFIG_PATH, "run_name=test", "remat_policy=custom"]
+    default_config = pyconfig.initialize(argv)
+    self.assertEqual(getattr(default_config, name), types.RematLocation.REMAT)
+    for location in ("remat", "device", "offload"):
+      with self.subTest(location=location):
+        config = pyconfig.initialize(argv + [f"{name}={location}"])
+        self.assertEqual(name in config.tensors_on_device, location == "device")
+        self.assertEqual(name in config.tensors_to_offload, location == "offload")
+    with self.assertRaises(pydantic.ValidationError):
+      pyconfig.initialize(argv + [f"{name}=invalid"])
+
+  def test_indexer_teacher_remat_location(self):
+    """The DeepSeek-V4 CSA indexer loss teacher participates in the custom remat policy."""
+    name = "indexer_teacher"
     argv = ["", _BASE_CONFIG_PATH, "run_name=test", "remat_policy=custom"]
     default_config = pyconfig.initialize(argv)
     self.assertEqual(getattr(default_config, name), types.RematLocation.REMAT)
@@ -1564,7 +2168,18 @@ class ConfigTest(absltest.TestCase):
         ),
         ("enable_diloco=true", "not supported with DiLoCo"),
         ("use_dpo=true packing=false", "not supported with DPO"),
-        ("num_experts=4", "not supported with MoE"),
+        # MoE is supported through RoutedMoE's token_mask; only the MoE implementations that bypass it are rejected.
+        ("num_experts=4 te_moe_block=true sparse_matmul=true", "not supported with MoE and `te_moe_block=True`"),
+        (
+            "num_experts=4 use_batch_split_schedule=true decoder_block=deepseek attention_type=mla",
+            "not supported with MoE and `use_batch_split_schedule=True`",
+        ),
+        ("num_experts=4 use_lineage=true", "not supported with MoE and `use_lineage=True`"),
+        ("num_experts=4 use_m3_model=true", "not supported with MoE and `use_m3_model=True`"),
+        (
+            "num_experts=4 decoder_block=kimi_linear packing=false",
+            "not supported with MoE and `decoder_block=kimi_linear`",
+        ),
         (
             "use_indexer=true attention_type=mla q_lora_rank=1536 attention=dot_product"
             " indexer_topk=8 max_target_length=64 indexer_loss_scaling_factor=0.1",
@@ -1581,6 +2196,10 @@ class ConfigTest(absltest.TestCase):
 
     for extra in (
         "use_tunix_gradient_accumulation=true gradient_accumulation_steps=1 per_device_batch_size=5",
+        # A plain MoE (RoutedMoE routes with a token_mask) is accepted.
+        "num_experts=4 num_experts_per_tok=2 base_mlp_dim=256 base_moe_mlp_dim=256 per_device_batch_size=5",
+        "num_experts=4 num_experts_per_tok=2 base_mlp_dim=256 base_moe_mlp_dim=256 sparse_matmul=false capacity_factor=1.25"
+        " per_device_batch_size=5",
         "dataset_type=grain grain_train_files=/x/* grain_use_elastic_iterator=true grain_file_type=arrayrecord"
         " packing=false colocated_python_data_input=false per_device_batch_size=5",
         "dataset_type=grain grain_train_files=/x/* grain_use_elastic_iterator=true grain_file_type=arrayrecord"
@@ -1588,6 +2207,545 @@ class ConfigTest(absltest.TestCase):
     ):
       cfg = self._elastic_config(*keep, *extra.split())
       self.assertEqual((cfg.logical_global_batch_size_to_load, cfg.global_batch_size_to_load), (100, 112))
+
+  def test_grain_elastic_iterator_with_packing_or_mixture(self):
+    """Packing or a mixture is checkpointed per data shard: accepted with auto or explicit shards, within its limits."""
+    elastic = ["dataset_type=grain", "grain_use_elastic_iterator=true", "grain_file_type=arrayrecord"]
+    packed = elastic + ["grain_train_files=/x/*", "packing=true", "grain_worker_count=0"]
+    argv = ["", _BASE_CONFIG_PATH, "run_name=test", "enable_checkpointing=false"]
+    for extra in (
+        packed,
+        elastic + ["grain_train_files=/x/*,0.3;/y/*,0.7", "packing=false", "grain_worker_count=0"],
+        elastic + ["grain_train_mixture_config_path=/m.json", "grain_worker_count=0", "grain_elastic_num_shards=8"],
+    ):
+      pyconfig.initialize(argv + extra)
+    for extra, error_regex in (
+        ("grain_worker_count=1", "requires `grain_worker_count=0`"),
+        ("expansion_factor_real_data=0.5", "requires `expansion_factor_real_data` to be -1 or 1"),
+        ("num_data_replicas_per_process=2", "requires `num_data_replicas_per_process=1`"),
+        ("use_truncation=false", "requires `use_truncation=True`"),
+    ):
+      with self.subTest(extra=extra), self.assertRaisesRegex(pydantic.ValidationError, error_regex):
+        pyconfig.initialize(argv + packed + [extra])
+
+    # Elastic training: snapshots need the MapDataset iterator's global position; every global batch mode works.
+    packed.append("per_device_batch_size=5")
+    with self.assertRaisesRegex(pydantic.ValidationError, "requires `elastic_backup_kind='checkpoint'`"):
+      self._elastic_config(*packed, "elastic_backup_kind=snapshot")
+    for mode, physical in (("scaled", 80), ("constant_padded", 112), ("constant_grad_accum", 160)):
+      cfg = self._elastic_config(*packed, "elastic_backup_kind=checkpoint", f"elastic_global_batch_size_mode={mode}")
+      self.assertEqual(cfg.global_batch_size_to_load, physical)
+
+  def test_moe_exclude_padding_from_routing_rejects_unsupported_configs(self):
+    """The flag needs routed experts and an MoE implementation that takes RoutedMoE's token_mask."""
+    argv = ["", _BASE_CONFIG_PATH, "run_name=test", "enable_checkpointing=false", "moe_exclude_padding_from_routing=true"]
+    moe = ["num_experts=4", "num_experts_per_tok=2", "base_moe_mlp_dim=256", "base_mlp_dim=256"]
+    for extra, error_regex in (
+        (["num_experts=1"], "requires num_experts > 1"),
+        (moe + ["decoder_block=kimi_linear", "packing=false"], "not supported with decoder_block=kimi_linear"),
+        (moe + ["use_m3_model=true"], "not supported with use_m3_model=True"),
+    ):
+      with self.subTest(extra=extra), self.assertRaisesRegex((ValueError, pydantic.ValidationError), error_regex):
+        pyconfig.initialize(argv + extra)
+    self.assertTrue(pyconfig.initialize(argv + moe).moe_exclude_padding_from_routing)
+
+  def test_remat_policy_none_rejects_prefetch_fsdp_weights_and_pipeline_parallelism(self):
+    """Tests that remat_policy=none is rejected with prefetch_fsdp_weights=True and pipeline parallelism."""
+    base_argv = [
+        "",
+        _BASE_CONFIG_PATH,
+        "run_name=test",
+        "enable_checkpointing=false",
+        "base_num_decoder_layers=2",
+        "per_device_batch_size=2",
+    ]
+    # Baseline: default remat_policy='full' permits FSDP weight prefetch and pipeline parallelism.
+    self.assertTrue(pyconfig.initialize([*base_argv, "prefetch_fsdp_weights=true"]).prefetch_fsdp_weights)
+    self.assertTrue(
+        pyconfig.initialize(
+            [*base_argv, "compile_topology=v5e-16", "compile_topology_num_slices=1", "ici_pipeline_parallelism=2"]
+        ).using_pipeline_parallelism
+    )
+    self.assertTrue(
+        pyconfig.initialize(
+            [*base_argv, "compile_topology=v5e-16", "compile_topology_num_slices=2", "dcn_pipeline_parallelism=2"]
+        ).using_pipeline_parallelism
+    )
+
+    # Baseline: remat_policy=none succeeds when neither prefetch_fsdp_weights nor pipeline parallelism is enabled.
+    for remat_flag in ("remat_policy=none", "remat_policy=NONE"):
+      cfg = pyconfig.initialize([*base_argv, remat_flag])
+      self.assertIsNone(cfg.remat_policy)
+    direct_ok = types.MaxTextConfig(run_name="test", enable_checkpointing=False, remat_policy="none")
+    self.assertEqual(direct_ok.remat_policy, types.RematPolicy.NONE)
+
+    # pyconfig.initialize (normalizes 'none'/'NONE' -> None before Pydantic validation).
+    for extra_flags, error_regex in (
+        (["remat_policy=none", "prefetch_fsdp_weights=true"], "not supported with prefetch_fsdp_weights=True"),
+        (["remat_policy=NONE", "prefetch_fsdp_weights=true"], "not supported with prefetch_fsdp_weights=True"),
+        (
+            ["remat_policy=none", "compile_topology=v5e-16", "ici_pipeline_parallelism=2"],
+            "not supported with pipeline parallelism",
+        ),
+        (
+            [
+                "remat_policy=none",
+                "compile_topology=v5e-16",
+                "compile_topology_num_slices=2",
+                "dcn_pipeline_parallelism=2",
+            ],
+            "not supported with pipeline parallelism",
+        ),
+    ):
+      with self.subTest(loader="pyconfig", extra_flags=extra_flags):
+        with self.assertRaisesRegex((ValueError, pydantic.ValidationError), error_regex):
+          pyconfig.initialize([*base_argv, *extra_flags])
+
+    # Direct MaxTextConfig instantiation (preserves 'none' / RematPolicy.NONE string without pyconfig normalization).
+    for remat_val in ("none", types.RematPolicy.NONE, None):
+      for bad_kwargs, error_regex in (
+          ({"prefetch_fsdp_weights": True}, "not supported with prefetch_fsdp_weights=True"),
+          ({"ici_pipeline_parallelism": 2}, "not supported with pipeline parallelism"),
+          ({"dcn_pipeline_parallelism": 2}, "not supported with pipeline parallelism"),
+      ):
+        with self.subTest(loader="direct", remat_val=remat_val, bad_kwargs=bad_kwargs):
+          with self.assertRaisesRegex(pydantic.ValidationError, error_regex):
+            types.MaxTextConfig(
+                run_name="test",
+                enable_checkpointing=False,
+                remat_policy=remat_val,
+                **bad_kwargs,
+            )
+
+  def test_plan_constant_global_batch(self):
+    """`plan_constant_global_batch` picks the least-padded (B', K') within the per-device bound, else rounds B up."""
+    # (per_device_batch_size, gradient_accumulation_steps, job_devices, live_devices, alignment, max) -> (B', K').
+    for args, expected in (
+        # Legacy (-1): keep K, round B up to cover the logical batch. 4 -> 3 slices of 32 chips.
+        ((1, 16, 128, 96, 1, -1), (2, 16)),
+        ((8, 1, 128, 96, 1, -1), (11, 1)),
+        # Bound == B: keep B, grow K; padding is less than one microbatch.
+        ((1, 16, 128, 96, 1, 1), (1, 22)),  # 2048 logical -> 2112 physical (3%), not 3072 (33%).
+        ((8, 1, 128, 96, 1, 8), (8, 2)),  # 1024 -> 1536: with K=1 nominal the padding equals the legacy B'=11 case.
+        ((1, 8, 256, 224, 1, 1), (1, 10)),  # 8 -> 7 slices: 2048 -> 2240.
+        ((1, 8, 256, 160, 1, 1), (1, 13)),  # 8 -> 5 slices: 2048 -> 2080.
+        # Bound > B: the search may raise B when that pads less (1024 on 96 devices: B'=11, K'=1 pads 32 rows).
+        ((8, 1, 128, 96, 1, 16), (11, 1)),
+        # Alignment: B' must be a multiple of 2, even when the bound equals B (96 < 100 rows, so K' = 2).
+        ((5, 1, 20, 16, 2, 5), (6, 2)),
+        ((4, 1, 20, 16, 2, 4), (4, 2)),
+        # Zero padding whenever the logical batch divides by the live microbatch.
+        ((1, 16, 20, 16, 1, 1), (1, 20)),
+        # The search never lowers B' below B: with B=8, K=2 on 128 -> 96 devices (logical 2048) the bound keeps B'=8,
+        # K'=3 (2304 rows) rather than B'=2, K'=11 (2112 rows) so the microbatch shapes and scan count stay fixed.
+        ((8, 2, 128, 96, 1, 8), (8, 3)),
+    ):
+      with self.subTest(args=args):
+        self.assertEqual(types.plan_constant_global_batch(*args), expected)
+    # Padding ties (B'=1, K'=22 and B'=2, K'=11 both pad 64 rows) go to the smaller B' (less activation memory).
+    self.assertEqual(types.plan_constant_global_batch(1, 16, 128, 96, 1, 4), (1, 22))
+    # With the bound equal to B (`constant_grad_accum`), B' = B and K' = ceil(logical / (live * B)) exactly.
+    for b, k, job, live in ((1, 16, 128, 96), (8, 1, 128, 96), (3, 4, 256, 224), (5, 1, 20, 16)):
+      with self.subTest(b=b, k=k, job=job, live=live):
+        self.assertEqual(
+            types.plan_constant_global_batch(b, k, job, live, 1, b), (b, math.ceil(b * k * job / (live * b)))
+        )
+
+  def test_elastic_constant_padded_mode_bounded_per_device_batch(self):
+    """With `elastic_max_per_device_batch_size`, the per-device batch stays bounded and accumulation steps grow."""
+    keep = ("elastic_global_batch_size_mode=constant_padded",)
+    # 20 job devices, 16 live: logical 5 * 20 = 100 is covered by B'=5 on 16 devices with K'=2 (160 physical rows).
+    cfg = self._elastic_config(*keep, "per_device_batch_size=5", "elastic_max_per_device_batch_size=5")
+    self.assertEqual(
+        (
+            cfg.per_device_batch_size,
+            cfg.gradient_accumulation_steps,
+            cfg.logical_global_batch_size_to_train_on,
+            cfg.global_batch_size_to_train_on,
+            cfg.micro_batch_size_to_train_on,
+            cfg.global_batch_size_to_load,
+        ),
+        (5.0, 2, 100, 160, 80, 160),
+    )
+    # Nominal K=16 with B=1: logical 320 = 16 live devices * 20 steps, zero padding.
+    cfg = self._elastic_config(
+        *keep, "per_device_batch_size=1", "gradient_accumulation_steps=16", "elastic_max_per_device_batch_size=1"
+    )
+    self.assertEqual(
+        (cfg.per_device_batch_size, cfg.gradient_accumulation_steps, cfg.global_batch_size_to_train_on), (1.0, 20, 320)
+    )
+    # A looser bound lets the planner raise B when that pads less: logical 80 = 5 * 16 exactly.
+    cfg = self._elastic_config(*keep, "per_device_batch_size=4", "elastic_max_per_device_batch_size=8")
+    self.assertEqual((cfg.per_device_batch_size, cfg.gradient_accumulation_steps), (5.0, 1))
+    # Pipeline alignment (step 2 on 16 live devices) is honoured without changing B=4; K grows instead.
+    cfg = self._elastic_config(
+        *keep,
+        "per_device_batch_size=4",
+        "elastic_max_per_device_batch_size=4",
+        "ici_pipeline_parallelism=4",
+        "pipeline_delay_activation_forwarding=true",
+        "base_num_decoder_layers=8",
+        "eval_interval=5",
+    )
+    self.assertEqual(
+        (cfg.per_device_batch_size, cfg.eval_per_device_batch_size, cfg.gradient_accumulation_steps), (4.0, 4.0, 2)
+    )
+    # With every slice live (or none yet), the bound changes nothing.
+    for live in (20, 0):
+      cfg = self._elastic_config(
+          *keep, "per_device_batch_size=5", "elastic_max_per_device_batch_size=5", num_live_devices=live
+      )
+      self.assertEqual((cfg.per_device_batch_size, cfg.gradient_accumulation_steps), (5.0, 1))
+    # The legacy default is unchanged, and records the nominal per-device batch for the HBM budget check.
+    cfg = self._elastic_config(*keep, "per_device_batch_size=5")
+    self.assertEqual(
+        (cfg.per_device_batch_size, cfg.gradient_accumulation_steps, cfg.elastic_nominal_per_device_batch_size),
+        (7.0, 1, 5),
+    )
+    # When the per-device batch is unchanged there is nothing to fall back to.
+    cfg = self._elastic_config(*keep, "per_device_batch_size=5", "elastic_max_per_device_batch_size=5")
+    self.assertIsNone(cfg.elastic_nominal_per_device_batch_size)
+    # logical 320 on 16 devices: B'=1 K'=20 and B'=2 K'=10 both pad nothing; the tie goes to the smaller B'.
+    cfg = self._elastic_config(
+        *keep, "per_device_batch_size=1", "gradient_accumulation_steps=16", "elastic_max_per_device_batch_size=2"
+    )
+    self.assertEqual((cfg.per_device_batch_size, cfg.gradient_accumulation_steps), (1.0, 20))
+
+    with self.assertRaisesRegex(
+        (ValueError, pydantic.ValidationError),
+        "requires `elastic_max_per_device_batch_size` to be -1 or >= `per_device_batch_size`",
+    ):
+      self._elastic_config(*keep, "per_device_batch_size=5", "elastic_max_per_device_batch_size=3")
+    # Rejected even when no resize is pending (all 20 devices live), since a later resize could change K.
+    with self.assertRaisesRegex((ValueError, pydantic.ValidationError), "may change `gradient_accumulation_steps`"):
+      self._elastic_config(
+          *keep,
+          "per_device_batch_size=5",
+          "elastic_max_per_device_batch_size=5",
+          "use_tunix_gradient_accumulation=true",
+          num_live_devices=20,
+      )
+    # FP8 quantization asserts `gradient_accumulation_steps == 1` at train time, so a bound that may grow the steps on
+    # a later resize is rejected up front, even with every device live.
+    for quantization in ("fp8", "nanoo_fp8", "fp8_gpu", "te_fp8_delayedscaling"):
+      with self.subTest(quantization=quantization):
+        with self.assertRaisesRegex(
+            (ValueError, pydantic.ValidationError), "may change `gradient_accumulation_steps`.*FP8 quantization"
+        ):
+          self._elastic_config(
+              *keep,
+              "per_device_batch_size=5",
+              "elastic_max_per_device_batch_size=5",
+              f"quantization={quantization}",
+              num_live_devices=20,
+          )
+
+  def test_elastic_constant_grad_accum_mode(self):
+    """`constant_grad_accum` keeps B and grows K to `ceil(GBS / (live * B))`; the per-device bound is implied."""
+    keep = ("elastic_global_batch_size_mode=constant_grad_accum",)
+    # 20 job devices, 16 live. (B, K) -> (B, ceil(B * 20 * K / (16 * B))) with the physical batch B * 16 * K'.
+    for b, k, expected_steps in ((5, 1, 2), (1, 16, 20), (4, 1, 2), (3, 2, 3)):
+      with self.subTest(b=b, k=k):
+        cfg = self._elastic_config(*keep, f"per_device_batch_size={b}", f"gradient_accumulation_steps={k}")
+        self.assertEqual(expected_steps, math.ceil(b * 20 * k / (16 * b)))
+        self.assertEqual(
+            (
+                cfg.per_device_batch_size,
+                cfg.gradient_accumulation_steps,
+                cfg.logical_global_batch_size_to_train_on,
+                cfg.global_batch_size_to_train_on,
+                cfg.micro_batch_size_to_train_on,
+            ),
+            (float(b), expected_steps, b * 20 * k, b * 16 * expected_steps, b * 16),
+        )
+    # Same plan as `constant_padded` with the bound set to B by hand.
+    padded = self._elastic_config(
+        "elastic_global_batch_size_mode=constant_padded", "per_device_batch_size=5", "elastic_max_per_device_batch_size=5"
+    )
+    grad_accum = self._elastic_config(*keep, "per_device_batch_size=5")
+    self.assertEqual(
+        (padded.per_device_batch_size, padded.gradient_accumulation_steps, padded.global_batch_size_to_load),
+        (grad_accum.per_device_batch_size, grad_accum.gradient_accumulation_steps, grad_accum.global_batch_size_to_load),
+    )
+    # Pipeline alignment (step 2 on 16 live devices) never changes B; K grows instead.
+    cfg = self._elastic_config(
+        *keep,
+        "per_device_batch_size=4",
+        "ici_pipeline_parallelism=4",
+        "pipeline_delay_activation_forwarding=true",
+        "base_num_decoder_layers=8",
+        "eval_interval=5",
+    )
+    self.assertEqual(
+        (cfg.per_device_batch_size, cfg.eval_per_device_batch_size, cfg.gradient_accumulation_steps), (4.0, 4.0, 2)
+    )
+    # With every slice live (or none yet) nothing changes.
+    for live in (20, 0):
+      cfg = self._elastic_config(*keep, "per_device_batch_size=5", num_live_devices=live)
+      self.assertEqual((cfg.per_device_batch_size, cfg.gradient_accumulation_steps), (5.0, 1))
+    # An explicit bound is rejected: it is implied by the mode.
+    for bound in (5, 8):
+      with self.subTest(bound=bound):
+        with self.assertRaisesRegex(
+            (ValueError, pydantic.ValidationError),
+            "`elastic_global_batch_size_mode='constant_grad_accum'`.*`elastic_max_per_device_batch_size` is implied"
+            " and must stay -1",
+        ):
+          self._elastic_config(*keep, "per_device_batch_size=5", f"elastic_max_per_device_batch_size={bound}")
+    # The steps may change on a resize, so Tunix gradient accumulation and FP8 are rejected even with every device live.
+    with self.assertRaisesRegex(
+        (ValueError, pydantic.ValidationError), "constant_grad_accum.*may change `gradient_accumulation_steps`"
+    ):
+      self._elastic_config(*keep, "per_device_batch_size=5", "use_tunix_gradient_accumulation=true", num_live_devices=20)
+    with self.assertRaisesRegex(
+        (ValueError, pydantic.ValidationError), "may change `gradient_accumulation_steps`.*FP8 quantization"
+    ):
+      self._elastic_config(*keep, "per_device_batch_size=5", "quantization=fp8", num_live_devices=20)
+    # The shared constant-mode restrictions apply with the mode's own name in the message.
+    with self.assertRaisesRegex(
+        (ValueError, pydantic.ValidationError),
+        "`elastic_global_batch_size_mode='constant_grad_accum'` requires an integer `per_device_batch_size >= 1`",
+    ):
+      self._elastic_config(*keep, "per_device_batch_size=0.5")
+
+  def test_elastic_simulate_job_devices_plans_without_pathways(self):
+    """`elastic_simulate_job_devices` sizes the logical batch for a pretended job on the present devices."""
+    argv = ["", _BASE_CONFIG_PATH, "run_name=test", "enable_checkpointing=false"]
+    devices = [unittest.mock.MagicMock(slice_index=0) for _ in range(4)]
+    with unittest.mock.patch.object(types.jax, "devices", return_value=devices, autospec=True):
+      cfg = pyconfig.initialize(
+          argv
+          + [
+              "elastic_global_batch_size_mode=constant_padded",
+              "elastic_simulate_job_devices=6",
+              "per_device_batch_size=3",
+              "elastic_max_per_device_batch_size=3",
+          ]
+      )
+      self.assertEqual(
+          (
+              cfg.elastic_enabled,
+              cfg.logical_global_batch_size_to_train_on,
+              cfg.per_device_batch_size,
+              cfg.gradient_accumulation_steps,
+              cfg.global_batch_size_to_train_on,
+          ),
+          (False, 18, 3.0, 2, 24),
+      )
+      legacy = pyconfig.initialize(
+          argv
+          + [
+              "elastic_global_batch_size_mode=constant_padded",
+              "elastic_simulate_job_devices=6",
+              "per_device_batch_size=3",
+          ]
+      )
+      self.assertEqual((legacy.per_device_batch_size, legacy.global_batch_size_to_train_on), (5.0, 20))
+      # `constant_grad_accum` plans the same simulated resize without a bound: B stays 3, K grows to 2.
+      grad_accum = pyconfig.initialize(
+          argv
+          + [
+              "elastic_global_batch_size_mode=constant_grad_accum",
+              "elastic_simulate_job_devices=6",
+              "per_device_batch_size=3",
+          ]
+      )
+      self.assertEqual(
+          (
+              grad_accum.elastic_enabled,
+              grad_accum.logical_global_batch_size_to_train_on,
+              grad_accum.per_device_batch_size,
+              grad_accum.gradient_accumulation_steps,
+              grad_accum.global_batch_size_to_train_on,
+          ),
+          (False, 18, 3.0, 2, 24),
+      )
+      with self.assertRaisesRegex(
+          (ValueError, pydantic.ValidationError), "`elastic_max_per_device_batch_size` is implied"
+      ):
+        pyconfig.initialize(
+            argv
+            + [
+                "elastic_global_batch_size_mode=constant_grad_accum",
+                "elastic_simulate_job_devices=6",
+                "per_device_batch_size=3",
+                "elastic_max_per_device_batch_size=3",
+            ]
+        )
+      # The simulation also enables the constant_padded validation.
+      with self.assertRaisesRegex((ValueError, pydantic.ValidationError), "not supported with MoE and `te_moe_block"):
+        pyconfig.initialize(
+            argv
+            + [
+                "elastic_global_batch_size_mode=constant_padded",
+                "elastic_simulate_job_devices=6",
+                "num_experts=4",
+                "te_moe_block=true",
+                "sparse_matmul=true",
+            ]
+        )
+      # Negative values and a pretended job smaller than the present devices are rejected.
+      with self.assertRaisesRegex((ValueError, pydantic.ValidationError), "`elastic_simulate_job_devices` must be >= 0"):
+        pyconfig.initialize(argv + ["elastic_global_batch_size_mode=constant_padded", "elastic_simulate_job_devices=-1"])
+      with self.assertRaisesRegex(
+          (ValueError, pydantic.ValidationError), r"\(2\) must be >= the number of present devices \(4\)"
+      ):
+        pyconfig.initialize(argv + ["elastic_global_batch_size_mode=constant_padded", "elastic_simulate_job_devices=2"])
+
+
+class Qwen3StackConfigValidationTest(absltest.TestCase):
+  """Cross-field validators of the Qwen3-235B v7x training knobs."""
+
+  _ERRORS = (ValueError, pydantic.ValidationError)
+
+  def _initialize(self, *overrides):
+    return pyconfig.initialize(["", _BASE_CONFIG_PATH, "run_name=test", "enable_checkpointing=false", *overrides])
+
+  def test_sa_context_split_requires_custom_remat(self):
+    for overrides in (["sa_context_split_device_heads=4"], ["sa_context_offload_fp8=true"]):
+      with self.subTest(overrides=overrides):
+        with self.assertRaisesRegex(self._ERRORS, "require remat_policy='custom'"):
+          self._initialize("remat_policy=full", *overrides)
+
+  def test_sa_context_split_registers_context_tensors(self):
+    config = self._initialize("remat_policy=custom", "sa_context_split_device_heads=4", "sa_context_offload_fp8=true")
+    self.assertIn("context_device", config.tensors_on_device)
+    self.assertIn("context_offload", config.tensors_to_offload)
+    # Without the context split, the custom policy keeps its plain tensor lists.
+    config = self._initialize("remat_policy=custom")
+    self.assertNotIn("context_device", config.tensors_on_device)
+    self.assertNotIn("context_offload", config.tensors_to_offload)
+
+  def test_sa_num_stacked_q_heads_validation(self):
+    with self.assertRaisesRegex(self._ERRORS, "sa_num_stacked_q_heads must be >= 1"):
+      self._initialize("sa_num_stacked_q_heads=0")
+    # 16 query heads over 4 KV heads: a GQA group of 4 queries per KV head.
+    gqa = ["base_num_query_heads=16", "base_num_kv_heads=4"]
+    with self.assertRaisesRegex(self._ERRORS, "must divide"):
+      self._initialize(*gqa, "sa_num_stacked_q_heads=3")
+    self.assertEqual(self._initialize(*gqa, "sa_num_stacked_q_heads=2").sa_num_stacked_q_heads, 2)
+
+  def test_qwix_disable_channelwise_axes_requirements(self):
+    with self.assertRaisesRegex(self._ERRORS, "requires quantization='fp8_full' and use_qwix_quantization=True"):
+      self._initialize("qwix_disable_channelwise_axes=true")
+    fp8_full = ["quantization=fp8_full", "use_qwix_quantization=true"]
+    with self.assertRaisesRegex(self._ERRORS, "requires fixed weight_quantization_calibration_method"):
+      self._initialize(*fp8_full, "weight_quantization_calibration_method=absmax", "qwix_disable_channelwise_axes=true")
+    config = self._initialize(
+        *fp8_full, "weight_quantization_calibration_method=fixed,-224,224", "qwix_disable_channelwise_axes=true"
+    )
+    self.assertTrue(config.qwix_disable_channelwise_axes)
+
+  def test_moe_fused_gmm3d_wgrad_schedule_mode_bounds(self):
+    for mode in (-1, 18):
+      with self.subTest(mode=mode):
+        with self.assertRaises(pydantic.ValidationError):
+          self._initialize(f"moe_fused_gmm3d_wgrad_schedule_mode={mode}")
+    self.assertEqual(self._initialize("moe_fused_gmm3d_wgrad_schedule_mode=17").moe_fused_gmm3d_wgrad_schedule_mode, 17)
+
+  def test_moe_tc_routing_offload_free_prerequisites(self):
+    with self.assertRaisesRegex(self._ERRORS, "requires moe_packed_routing_sort=True"):
+      self._initialize("moe_tc_routing_offload_free=true")
+    config = self._initialize("moe_packed_routing_sort=true", "moe_tc_routing_offload_free=true")
+    self.assertTrue(config.moe_tc_routing_offload_free)
+    # The ring-of-experts ragged sort needs expert parallelism > 1, so check that rule on the validator directly.
+    ring_config = unittest.mock.Mock(
+        moe_tc_routing_offload_free=True, moe_packed_routing_sort=True, use_ring_of_experts=True, use_ragged_sort=True
+    )
+    with self.assertRaisesRegex(ValueError, "does not support use_ring_of_experts=True"):
+      types.MaxTextConfig.validate_moe_tc_routing_offload_free(ring_config)
+
+  def test_moe_use_fused_gmm3d_prerequisites(self):
+    # A fully-MoE model: base_moe_mlp_dim must match base_mlp_dim (7168 in base.yml).
+    moe = ["num_experts=8", "num_experts_per_tok=2", "base_moe_mlp_dim=7168"]
+    with self.assertRaisesRegex(self._ERRORS, r"moe_use_fused_gmm3d=True requires: .*use_tokamax_gmm=True"):
+      self._initialize(*moe, "moe_use_fused_gmm3d=true")
+    config = self._initialize(
+        *moe,
+        "sparse_matmul=true",
+        "megablox=true",
+        "use_tokamax_gmm=true",
+        "use_gmm_v2=true",
+        "moe_flat_fsdp_weights=true",
+        "capacity_factor=-1",
+        "moe_use_fused_gmm3d=true",
+    )
+    self.assertTrue(config.moe_use_fused_gmm3d)
+    # The fused 3D kernel takes flattened 2D `wi`, which per-channel fake quantization cannot handle.
+    for fake_quant in ("moe_fake_quant_dtype=fp4", "moe_fake_quant_dtype=fp8", "fp8_moe_fake_quant=true"):
+      with self.subTest(fake_quant=fake_quant):
+        with self.assertRaisesRegex(self._ERRORS, r"moe_use_fused_gmm3d=True requires: .*moe_fake_quant_dtype='bf16'"):
+          self._initialize(
+              *moe,
+              "sparse_matmul=true",
+              "megablox=true",
+              "use_tokamax_gmm=true",
+              "use_gmm_v2=true",
+              "moe_flat_fsdp_weights=true",
+              "capacity_factor=-1",
+              "moe_use_fused_gmm3d=true",
+              fake_quant,
+          )
+
+  def test_sa_diag_band_skip_prerequisites(self):
+    with self.assertRaisesRegex(self._ERRORS, "sa_diag_band_skip requires use_tokamax_splash=True"):
+      self._initialize("sa_diag_band_skip=true")
+    splash = ["attention=flash", "use_tokamax_splash=true", "sa_qk_diag_skip=true", "sa_diag_band_skip=true"]
+    with self.assertRaisesRegex(self._ERRORS, "only takes effect with dq_reduction_steps=1"):
+      self._initialize(*splash, "dq_reduction_steps=0")
+    self.assertTrue(self._initialize(*splash, "dq_reduction_steps=1").sa_diag_band_skip)
+
+  def test_sa_ignore_segment_ids_accepts_single_segment_synthetic_data(self):
+    base = ["attention=flash", "dataset_type=synthetic", "sa_ignore_segment_ids=true"]
+    self.assertTrue(self._initialize(*base, "packing=true", "max_segments_per_seq=1").sa_ignore_segment_ids)
+    with self.assertRaisesRegex(self._ERRORS, "sa_ignore_segment_ids requires"):
+      self._initialize(*base, "packing=true", "max_segments_per_seq=2")
+
+  def test_rl_config_sa_context_split_requires_custom_remat(self):
+    # Tiny-model overrides that let RLConfig validate quickly on CPU.
+    overrides = {
+        "enable_checkpointing": False,
+        "base_num_decoder_layers": 1,
+        "attention": "dot_product",
+        "max_target_length": 8,
+        "base_emb_dim": 128,
+        "base_num_query_heads": 2,
+        "base_num_kv_heads": 2,
+        "base_mlp_dim": 256,
+        "max_prefill_predict_length": 4,
+        "model_name": "llama3.1-8b",
+        "override_model_config": True,
+        "weight_dtype": "bfloat16",
+        "tokenizer_path": "meta-llama/Llama-3.1-8B",
+    }
+
+    def rl_config(*cli_args):
+      return pyconfig.initialize_pydantic(
+          [sys.argv[0], get_test_config_path("post_train/rl.yml"), *cli_args],
+          config_class=types.RLConfig,
+          run_name="rl_sa_context_split_test",
+          **overrides,
+      )
+
+    with self.assertRaisesRegex(self._ERRORS, "require remat_policy='custom'"):
+      rl_config("remat_policy=full", "sa_context_split_device_heads=2")
+    config = rl_config("remat_policy=custom", "sa_context_split_device_heads=2")
+    self.assertIn("context_device", config.tensors_on_device)
+    self.assertIn("context_offload", config.tensors_to_offload)
+
+    config_qkv_dev = rl_config("remat_policy=custom", "ulysses_qkv=device")
+    self.assertIn("ulysses_qkv", config_qkv_dev.tensors_on_device)
+    self.assertNotIn("ulysses_qkv", config_qkv_dev.tensors_to_offload)
+
+    config_qkv_off = rl_config("remat_policy=custom", "ulysses_qkv=offload")
+    self.assertNotIn("ulysses_qkv", config_qkv_off.tensors_on_device)
+    self.assertIn("ulysses_qkv", config_qkv_off.tensors_to_offload)
+
+    self.assertEqual(rl_config().ulysses_pin_row_major_layout, "auto")
+    for mode in ("auto", "always", "never"):
+      self.assertEqual(rl_config(f"ulysses_pin_row_major_layout={mode}").ulysses_pin_row_major_layout, mode)
+    with self.assertRaises(pydantic.ValidationError):
+      rl_config("ulysses_pin_row_major_layout=invalid")
 
 
 class MMapDatasetConfigTest(absltest.TestCase):
@@ -1604,6 +2762,212 @@ class MMapDatasetConfigTest(absltest.TestCase):
   def test_zero_disables_merging_round_trip(self):
     config = types.MMapDataset(packing_max_segments_per_sample=0)
     self.assertEqual(config.packing_max_segments_per_sample, 0)
+
+
+class GrainReadOptionsConfigTest(absltest.TestCase):
+  """Tests pyconfig validation for Grain ReadOptions."""
+
+  def _initialize(self, *overrides):
+    return pyconfig.initialize(
+        ["", _BASE_CONFIG_PATH, "run_name=test", "enable_checkpointing=false", "dataset_type=grain", *overrides]
+    )
+
+  def test_read_options_bounds(self):
+    cfg = self._initialize(
+        "grain_train_files=/tmp/train*",
+        "grain_num_threads=0",
+        "grain_prefetch_buffer_size=0",
+        "grain_num_threads_eval=0",
+        "grain_prefetch_buffer_size_eval=0",
+    )
+    self.assertEqual((cfg.grain_num_threads, cfg.grain_prefetch_buffer_size), (0, 0))
+    with self.assertRaises(pydantic.ValidationError):
+      self._initialize("grain_train_files=/tmp/train*", "grain_num_threads=-1")
+    for file_type in ("parquet", "tfrecord"):
+      with self.assertRaisesRegex((ValueError, pydantic.ValidationError), "grain_num_threads.*must be > 0"):
+        self._initialize(f"grain_file_type={file_type}", "grain_train_files=/tmp/train*", "grain_num_threads=0")
+
+
+class OLoraUpProjShardingTest(absltest.TestCase):
+  """Ensures DeepSeek-V4/V4.1 `o_a_proj` (`o_lora_up_proj`) is sharded across base and custom rule sets."""
+
+  @staticmethod
+  def _rules_for(rules, logical_axis):
+    return [
+        (mesh_axes,) if isinstance(mesh_axes, str) else tuple(mesh_axes)
+        for name, mesh_axes in rules
+        if name == logical_axis
+    ]
+
+  def test_o_lora_up_proj_matches_kv_lora_in_default_and_custom_rules(self):
+    default_kv_rules = self._rules_for(types.DEFAULT_LOGICAL_AXIS_RULES, "kv_lora")
+    self.assertNotEmpty(default_kv_rules)
+    self.assertEqual(
+        self._rules_for(types.DEFAULT_LOGICAL_AXIS_RULES, "o_lora_up_proj"),
+        default_kv_rules,
+    )
+    base_cfg = pyconfig.initialize(["", _BASE_CONFIG_PATH, "run_name=test", "enable_checkpointing=false"])
+    base_kv_rules = self._rules_for(base_cfg.logical_axis_rules, "kv_lora")
+    self.assertNotEmpty(base_kv_rules)
+    self.assertEqual(
+        self._rules_for(base_cfg.logical_axis_rules, "o_lora_up_proj"),
+        base_kv_rules,
+    )
+
+    custom_dir = os.path.join(maxtext_globals.MAXTEXT_CONFIGS_DIR, "custom_mesh_and_rule")
+    yaml_files = [os.path.join(custom_dir, f) for f in sorted(os.listdir(custom_dir)) if f.endswith(".yml")]
+    yaml_files.append(os.path.join(maxtext_globals.MAXTEXT_CONFIGS_DIR, "post_train", "rl.yml"))
+    yaml_files.append(os.path.join(maxtext_globals.MAXTEXT_CONFIGS_DIR, "inference", "vllm.yml"))
+    self.assertNotEmpty(yaml_files)
+    for path in yaml_files:
+      with self.subTest(config=os.path.basename(path)):
+        with open(path, "r", encoding="utf-8") as f:
+          data = yaml.safe_load(f)
+        rules = data.get("logical_axis_rules", [])
+        kv_rules = self._rules_for(rules, "kv_lora")
+        self.assertNotEmpty(kv_rules)
+        self.assertEqual(self._rules_for(rules, "o_lora_up_proj"), kv_rules)
+
+  def test_deepseek4_o_a_proj_sharded_on_fsdp_for_default_and_ep_as_dp(self):
+    mock_devices = [unittest.mock.MagicMock(slice_index=0) for _ in range(8)]
+    for model_name in ("deepseek4-284b", "deepseek4-1600b", "deepseek4.1-flash", "deepseek4.1-flash-mini"):
+      for custom_rule in ("", "ep-as-dp"):
+        with self.subTest(model_name=model_name, custom_rule=custom_rule):
+          argv = [
+              "",
+              _BASE_CONFIG_PATH,
+              "run_name=test",
+              f"model_name={model_name}",
+              "ici_fsdp_parallelism=-1",
+              "ici_expert_parallelism=1",
+              "enable_checkpointing=false",
+              "skip_jax_distributed_system=true",
+          ]
+          if custom_rule:
+            argv.append(f"custom_mesh_and_rule={custom_rule}")
+          with unittest.mock.patch("jax.devices", return_value=mock_devices):
+            cfg = pyconfig.initialize(argv)
+          axis_sizes = tuple(8 if ax == "fsdp" else 1 for ax in cfg.mesh_axes)
+          abstract_mesh = jax.sharding.AbstractMesh(axis_sizes, tuple(cfg.mesh_axes))
+          o_a_spec = sharding.logical_to_mesh_axes(
+              ("o_groups", "q_heads", "o_lora_up_proj"), abstract_mesh, rules=cfg.logical_axis_rules
+          )
+          self.assertEqual(tuple(o_a_spec), (None, None, "fsdp"))
+          o_b_spec = sharding.logical_to_mesh_axes(
+              ("o_lora_up_proj", "embed_attn"), abstract_mesh, rules=cfg.logical_axis_rules
+          )
+          expected_o_b = (None, "fsdp") if custom_rule == "ep-as-dp" else ("fsdp", None)
+          self.assertEqual(tuple(o_b_spec), expected_o_b)
+
+  def test_o_b_proj_preserves_multi_axis_sharding_under_custom_rules(self):
+    custom_dir = os.path.join(maxtext_globals.MAXTEXT_CONFIGS_DIR, "custom_mesh_and_rule")
+    cases = [
+        (
+            "ep-as-dp",
+            {"fsdp": 2, "fsdp_transpose": 4, "expert": 2},
+            (None, None, "fsdp"),
+            (None, ("fsdp", "fsdp_transpose")),
+        ),
+        ("ep-as-dp", {"fsdp": 1, "fsdp_transpose": 4, "expert": 2}, (None, None, None), (None, "fsdp_transpose")),
+        ("ep-as-cp", {"fsdp": 2, "expert": 4}, (None, None, "fsdp"), (None, ("fsdp", "expert"))),
+        ("ep-as-cp", {"fsdp": 1, "expert": 4}, (None, None, None), (None, "expert")),
+        (
+            "shard-exp-on-fsdp",
+            {"fsdp": 2, "fsdp_transpose": 1, "context": 2, "expert": 2},
+            (None, None, ("fsdp", "expert")),
+            (None, ("fsdp", "context", "expert")),
+        ),
+        (
+            "pipeline-large-moe",
+            {"fsdp": 2, "tensor": 2, "expert": 4},
+            (None, "tensor", "fsdp"),
+            (None, ("fsdp", "expert")),
+        ),
+    ]
+    for rule_name, active_axes, expected_o_a, expected_o_b in cases:
+      with self.subTest(rule_name=rule_name, active_axes=active_axes):
+        with open(os.path.join(custom_dir, f"{rule_name}.yml"), "r", encoding="utf-8") as f:
+          data = yaml.safe_load(f)
+        mesh_axes = tuple(data["mesh_axes"])
+        axis_sizes = tuple(active_axes.get(ax, 1) for ax in mesh_axes)
+        abstract_mesh = jax.sharding.AbstractMesh(axis_sizes, mesh_axes)
+        rules = data["logical_axis_rules"]
+        o_a_spec = sharding.logical_to_mesh_axes(("o_groups", "q_heads", "o_lora_up_proj"), abstract_mesh, rules=rules)
+        o_b_spec = sharding.logical_to_mesh_axes(("o_lora_up_proj", "embed_attn"), abstract_mesh, rules=rules)
+        self.assertEqual(tuple(o_a_spec), expected_o_a)
+        self.assertEqual(tuple(o_b_spec), expected_o_b)
+
+  def test_cp_as_ep_dualcore_custom_mesh_and_rule(self):
+    """Tests that `custom_mesh_and_rule=cp-as-ep-dualcore` loads with `fsdp` innermost."""
+    cfg = pyconfig.initialize(
+        [
+            "",
+            get_test_config_path(),
+            "run_name=test_cp_as_ep_dualcore",
+            "skip_jax_distributed_system=True",
+            "custom_mesh_and_rule=cp-as-ep-dualcore",
+            "ici_fsdp_parallelism=-1",
+            "ici_context_parallelism=1",
+            "ici_expert_parallelism=1",
+        ]
+    )
+    self.assertEqual(list(cfg.mesh_axes), ["data", "stage", "context", "expert", "fsdp"])
+    rules_map = dict(cfg.logical_axis_rules)
+    self.assertEqual(list(rules_map["engram_vocab"]), ["context", "expert", "fsdp"])
+
+
+class DilocoConfigValidationTest(parameterized.TestCase):
+  """Config validation tests for DiLoCo sync schedule."""
+
+  @parameterized.named_parameters(
+      ("zero", 0),
+      ("negative", -4),
+  )
+  def test_config_rejects_non_positive_sync_period(self, sync_period):
+    with self.assertRaises(pydantic.ValidationError):
+      pyconfig.initialize_pydantic(
+          [
+              "",
+              get_test_config_path(),
+              "enable_diloco=true",
+              f"diloco_sync_period={sync_period}",
+          ]
+      )
+
+  @parameterized.named_parameters(
+      ("equals_effective_period", 10, 4, 8),
+      ("exceeds_effective_period", 6, 3, 7),
+  )
+  def test_config_rejects_delay_at_or_above_effective_period(self, sync_period, num_fragments, delay_v):
+    with self.assertRaisesRegex(ValueError, "num_communication_overlapping_steps"):
+      pyconfig.initialize_pydantic(
+          [
+              "",
+              get_test_config_path(),
+              "enable_diloco=true",
+              "enable_streaming_diloco=true",
+              f"num_diloco_fragments={num_fragments}",
+              "base_num_decoder_layers=6",
+              f"diloco_sync_period={sync_period}",
+              f"num_communication_overlapping_steps={delay_v}",
+          ]
+      )
+
+  def test_config_allows_delay_just_below_effective_period(self):
+    # diloco_sync_period=10 with 4 fragments rounds to steps_between_syncs=2 -> effective period 8.
+    config = pyconfig.initialize_pydantic(
+        [
+            "",
+            get_test_config_path(),
+            "enable_diloco=true",
+            "enable_streaming_diloco=true",
+            "num_diloco_fragments=4",
+            "base_num_decoder_layers=6",
+            "diloco_sync_period=10",
+            "num_communication_overlapping_steps=7",
+        ]
+    )
+    self.assertEqual(config.num_communication_overlapping_steps, 7)
 
 
 if __name__ == "__main__":

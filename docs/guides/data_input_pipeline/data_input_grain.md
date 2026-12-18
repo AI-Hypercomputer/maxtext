@@ -49,6 +49,8 @@ MOUNT_PATH=${MOUNT_PATH?} \
 
 Note that `FILE_PATH` is optional; when provided, the script runs `ls -R` for pre-filling the metadata cache (see ["Performance tuning best practices" on the Google Cloud documentation](https://docs.cloud.google.com/storage/docs/cloud-storage-fuse/performance)).
 
+ArrayRecord needs the record count of every file before the data is split between hosts. On multi-host jobs with `grain_file_type=arrayrecord`, the data-loading hosts each list the files, split the record counting among themselves and share the counts, so each file is opened once at startup to count its records however many hosts load data (for `grain_train_files`, and for `grain_eval_files` when `eval_interval > 0`; with `colocated_python_data_input=True`, the colocated hosts do the same). The loading hosts must list the same files, or startup fails with a `ValueError`. Hosts that do not load data take part in the exchange but do not read the dataset.
+
 1. Set `dataset_type=grain`, `grain_file_type={arrayrecord|parquet|tfrecord|mmap|mmap_npy}`, and `grain_train_files` in `src/maxtext/configs/base.yml` or through command line arguments. You can also stream datasets directly from Hugging Face by providing `hf://` prefix patterns in `grain_train_files` (e.g., `hf://datasets/dvruette/lm1b/**/*.parquet`), or simply specifying `hf_path` with `grain_file_type=parquet` to automatically construct the `hf://` pattern. Note that streaming directly from Hugging Face is currently only supported for datasets in the Parquet format. For gated datasets, make sure to set the `hf_access_token` config. Megatron `mmap` modes require a local or mounted filesystem path; they do not accept a `gs://` or `hf://` URI directly.
 
 2. Tune `grain_worker_count` for performance. This parameter controls the number of child processes used by Grain (more details in [behind_the_scenes](https://google-grain.readthedocs.io/en/latest/behind_the_scenes.html)). If you use a large number of workers, check your config for gcsfuse in [setup_gcsfuse.sh](https://github.com/AI-Hypercomputer/maxtext/blob/main/src/dependencies/scripts/setup_gcsfuse.sh) to avoid gcsfuse throttling.
@@ -63,7 +65,7 @@ Note that `FILE_PATH` is optional; when provided, the script runs `ls -R` for pr
    grain_train_files=/tmp/gcsfuse/dataset1.array_record*,1;/tmp/gcsfuse/dataset2.array_record*,1;/tmp/gcsfuse/dataset3.array_record*,1
    ```
 
-   **Advanced usage**: updating the data mixture when resuming training from a checkpoint. To use this feature, define the data mixture and name the datasets in a JSON file, and set the `grain_train_mixture_config_path` flag to point to this file. When resuming from a checkpoint, you can provide a new JSON file with an updated mixture. This allows for dynamic adjustment of data sources and their weights.
+   **Advanced usage**: updating the data mixture when resuming training from a checkpoint. To use this feature, define the data mixture and name the datasets in a JSON file, and set the `grain_train_mixture_config_path` flag to point to this file (a local, mounted, or `gs://` path). When resuming from a checkpoint, you can provide a new JSON file with an updated mixture. This allows for dynamic adjustment of data sources and their weights.
 
    For example, you can start a training run with a `grain_mixture.json` file:
 
@@ -141,3 +143,25 @@ In Grain checkpoints, each data-loading host has a corresponding JSON file. For 
 - **Scaling up**: For example, if you have a checkpoint from 64 data-loading hosts and want to resume training with 128. This is achieved by having a subset of the hosts load the real data, which is then sent to the other hosts. The flag `expansion_factor_real_data` (default is -1) controls this behavior. When set to a value greater than 1, the number of hosts loading real data is `total number of hosts // expansion_factor_real_data`. Each of these data-loading hosts will load `expansion_factor_real_data * per_host_batch_size_to_train`. For code integrity, the non-loading hosts use a `PlaceHolderDataIterator` to generate dummy data, which is later discarded. A user can optionally set `max_checkify=true` to enable additional checks that ensure dummy data is not used for training. In this example, you would set `expansion_factor_real_data=2` to scale from 64 to 128 hosts.
 - **Scaling down**: For example, if you have a checkpoint from 128 data-loading hosts and want to resume with 64. This is achieved by restoring multiple data iterators on each host. Set flag `expansion_factor_real_data` to have each host restore `1 / expansion_factor_real_data` data iterators. We then alternate between these iterators to produce batches. In this example, you would set `expansion_factor_real_data=0.5` to scale from 128 down to 64 hosts.
 - **Note**: In both scaling up and scaling down scenarios, the `per_device_batch_size` must remain consistent. This is because Grain records the number of iterations (batches) in the iterator's state, and changing the batch size will result in either skipping or duplicating data.
+
+1. Resuming with a different number of data-loading hosts: Grain's `ElasticIterator`
+
+Set `grain_use_elastic_iterator=true` (ArrayRecord only, with `use_truncation=true`) to read training data through Grain's `ElasticIterator` (see [`grain.experimental`](https://google-grain.readthedocs.io/en/latest/grain.experimental.html)). Its checkpoint restores with a different number of data-loading hosts, without `expansion_factor_real_data`. The eval iterator is not elastic.
+
+- **Single source without packing**: the iterator reads the dataset by index and checkpoints one global example position.
+- **Packing or a dataset mixture** (several `;`-separated `grain_train_files`, or `grain_train_mixture_config_path`): each data source is split into `grain_elastic_num_shards` (K) virtual shards, and each data-loading host checkpoints the virtual shards it holds, one `shard_state_<k>.json` file each. The checkpoint restores with any number of data-loading hosts up to K, and the mixture weights can be changed when resuming. Elements held in the packer when the checkpoint is saved are skipped on restore. This mode needs:
+  - The same K across restarts: a restore with a different K raises an error. With `grain_elastic_num_shards=0` (the default), K is computed when the run starts: for Pathways elastic training with colocated Python data input, it is the number of data-loading hosts of the full JobSet, so it does not change when slices leave or come back. Otherwise it is the current number of data-loading hosts, which changes with the host count, so set K explicitly to at least the largest number of data-loading hosts of the run. Keep K close to that number, preferably a multiple of every host count you use so that finite epochs end evenly: each data-loading host runs one thread per virtual shard it holds, for every mixture component, and MaxText logs a warning above 256 such threads.
+  - `grain_worker_count=0`. Grain does not run worker processes for this iterator yet, so parsing, tokenization and packing run in the training process.
+  - With elastic training, `elastic_backup_kind=checkpoint`: snapshots need one global data position. Every `elastic_global_batch_size_mode` works. With a constant global batch mode, each data-loading host reads its share of the logical batch, rotating so that all hosts read the same number of rows over as many steps as there are data-loading hosts, and pads its batch with zero rows; the logical global batch must be at least the number of data-loading hosts.
+  - `expansion_factor_real_data` of -1 or 1, and `num_data_replicas_per_process=1`.
+
+Example config for a packed mixture that can resume on up to 32 data-loading hosts:
+
+```yaml
+grain_file_type: 'arrayrecord'
+grain_train_mixture_config_path: '/tmp/gcsfuse/grain_mixture.json'
+grain_use_elastic_iterator: true
+grain_elastic_num_shards: 32
+grain_worker_count: 0
+packing: true
+```

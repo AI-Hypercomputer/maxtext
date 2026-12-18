@@ -36,20 +36,14 @@ from flax import nnx
 from jax.sharding import Mesh
 
 from maxtext.common.common_types import MODEL_MODE_TRAIN
+from maxtext.common.gcloud_stub import is_decoupled
 from maxtext.configs import pyconfig
 from maxtext.layers.attentions import Attention
-from maxtext.layers.attention_kda import KimiDeltaAttention
+from maxtext.layers.attention_kda_generic import KimiDeltaAttention
 from maxtext.layers import nnx_decoders
 from maxtext.models import models
 from maxtext.utils import maxtext_utils
 from tests.utils.test_helpers import get_test_config_path
-
-try:
-  from tokamax._src.ops.experimental.kda import api  # noqa: F401  # pylint: disable=unused-import
-
-  KDA_API_AVAILABLE = True
-except ImportError:
-  KDA_API_AVAILABLE = False
 
 # Small shared hyper-parameters for the integration model.
 _KDA_TEST_VOCAB = 128
@@ -107,12 +101,13 @@ class TestKdaDecoderConfig:
 
   def test_kda_decoder_layer_dispatches_to_kimi_delta(self):
     """NNXDecoderLayer builds KimiDeltaAttention when attention_type='kda'."""
-    cfg = _kda_pyconfig(per_device_batch_size=1.0)
+    cfg = _kda_pyconfig(per_device_batch_size=1.0, attention_type="global")
     mesh = Mesh(np.array(jax.devices()), (cfg.mesh_axes[0],))
     layer = nnx_decoders.NNXDecoderLayer(
         config=cfg, mesh=mesh, model_mode=MODEL_MODE_TRAIN, attention_type="kda", rngs=nnx.Rngs(0)
     )
     assert isinstance(layer.self_attention, KimiDeltaAttention)
+    assert layer.self_attention.implementation == "mosaic"
 
   def test_default_decoder_layer_keeps_attention(self):
     """Non-KDA attention types still build the regular Attention module."""
@@ -122,8 +117,61 @@ class TestKdaDecoderConfig:
     assert isinstance(layer.self_attention, Attention)
 
 
+@pytest.mark.skipif(is_decoupled(), reason="Decoupled requirements pin Tokamax 0.0.12 without KDA")
+@pytest.mark.skipif(len(jax.devices()) < 4, reason="Requires four logical CPU devices")
+def test_packed_decoder_cp_logits_and_gradients():
+  """Exercise two full-remat layers, including a reset exactly on a CP boundary."""
+  tokens = jax.random.randint(jax.random.key(1), (4, 128), 0, 32)
+  segments = jnp.ones_like(tokens).at[0, 64:].set(2).at[1, 80:].set(2).at[2, 32:].set(2).at[3, 96:].set(0)
+  positions = jnp.broadcast_to(jnp.arange(tokens.shape[1], dtype=jnp.int32), tokens.shape)
+
+  def evaluate(cp_size):
+    cfg = _kda_pyconfig(
+        base_emb_dim=16,
+        base_num_query_heads=2,
+        base_num_kv_heads=2,
+        base_mlp_dim=32,
+        head_dim=8,
+        vocab_size=32,
+        max_target_length=tokens.shape[1],
+        per_device_batch_size=1.0,
+        kda_tokamax_implementation="xla",
+        ici_context_parallelism=cp_size,
+        ici_fsdp_parallelism=4 // cp_size,
+        context_parallel_load_balance=False,
+        packing=True,
+        max_segments_per_seq=2,
+        remat_policy="full",
+    )
+    mesh = Mesh(np.array(jax.devices()[:4]).reshape(4 // cp_size, cp_size), ("fsdp", "context"))
+    model = models.Transformer(config=cfg, mesh=mesh, quant=None, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(42))
+    assert [getattr(model.decoder, f"layers_{i}").self_attention.layer_idx for i in range(2)] == [0, 1]
+    graph, params, other = nnx.split(model, nnx.Param, ...)
+
+    def loss(weights, inputs):
+      logits = nnx.merge(graph, weights, other)(
+          inputs, positions, decoder_segment_ids=segments, enable_dropout=False, model_mode=MODEL_MODE_TRAIN
+      )
+      return jnp.sum(jnp.square(logits)), logits
+
+    step = jax.jit(jax.value_and_grad(loss, has_aux=True))
+    (_, logits), grads = step(params, tokens)
+    if cp_size > 1:
+      # Changing the first document must not affect the second one even
+      # when its first convolution reads a halo from the previous rank.
+      changed = tokens.at[0, :64].set((tokens[0, :64] + 1) % 32)
+      (_, changed_logits), _ = step(params, changed)
+      np.testing.assert_array_equal(logits[0, 64:], changed_logits[0, 64:])
+    return logits, grads
+
+  expected, expected_grads = evaluate(1)
+  actual, grads = evaluate(2)
+  np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
+  for grad, ref in zip(jax.tree.leaves(grads), jax.tree.leaves(expected_grads), strict=True):
+    np.testing.assert_allclose(grad, ref, atol=1e-4, rtol=2e-5)
+
+
 @pytest.mark.tpu_only
-@pytest.mark.skipif(not KDA_API_AVAILABLE, reason="KDA API not available in the installed tokamax")
 class TestKdaDecoderTraining:
   """End-to-end training through the real decoder with the KDA variant.
 

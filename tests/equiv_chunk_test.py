@@ -44,19 +44,21 @@ def build_cfg(n_chunks):
       [None, test_helpers.get_test_config_path()],
       run_name=f"equiv_chunk_{n_chunks}",
       enable_checkpointing=False,
-      model_name="mixtral-8x7b",
+      model_name="qwen3-30b-a3b",
       override_model_config=True,
+      num_experts=8,
+      num_experts_per_tok=2,
       base_emb_dim=2048,
       base_mlp_dim=256,
       base_moe_mlp_dim=256,
       dtype="bfloat16",
       megablox=True,
       sparse_matmul=True,
-      per_device_batch_size=4,
+      per_device_batch_size=2,
       ici_expert_parallelism=2,
       use_ring_of_experts=True,
       use_ragged_sort=True,
-      max_target_length=128,
+      max_target_length=64,
       num_moe_token_chunks=n_chunks,
   )
 
@@ -93,12 +95,12 @@ def init_run(n_chunks, x_shape):
   model = build_model(cfg, mesh)
   with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
     x = jax.random.uniform(jax.random.PRNGKey(7), x_shape, dtype=cfg.dtype)
-    variables = model.init(
+    variables = linen_wrappers.init_variables(
+        model,
         {
             "params": jax.random.PRNGKey(2345),
             "dropout": jax.random.PRNGKey(2345),
         },
-        x,
     )
     return variables, x
 

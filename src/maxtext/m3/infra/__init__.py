@@ -15,17 +15,23 @@
 """Post-construction transforms applied from training setup, never from models.
 
 Modules:
-  * `scan.py` — layer stacking via `jax.lax.scan` + `maybe_apply_scan`.
-  * `quantization.py` — `maybe_quantize`: qwix int8 / fp8 by interception, over
+  * `pipeline.py` — pipeline parallelism over the `stage` mesh axis (GPipe and
+    circular schedules, ported from legacy `layers/pipeline.py`) +
+    `maybe_apply_pipeline`.
+  * `scan.py` — layer stacking via `jax.lax.scan` + `maybe_apply_scan`, and its
+    inverse `unscan` for drivers that run layers one by one (vLLM serving).
+  * `remat.py` — path-transparent remat policies, `maybe_apply_remat`, and `check_tags`.
+  * `quantization.py` — `maybe_quantize`: qwix int4 / int8 / fp4 / fp8 and OCP MX
+    (`jax_mxfp8` / `jax_mxfp4` via `jax.nn.scaled_dot_general`) by interception, over
     the projection layers of the decoder stack.
-
-Planned modules:
-  * `remat.py` — path-transparent remat wrapper + `maybe_apply_remat`.
-  * `offload.py` — `to_host` for optimizer/parameter offloading.
+  * `named_scopes.py` — `jax.named_scope` per submodule, so profiles and HLO
+    dumps read `decoder/layers/3/mlp/wi_0`.
+  * `offload.py` — `to_memory`, `HostOffloadedOptimizer`, and
+    `maybe_offload_parameters` for pinned-host optimizer/parameter offloading.
 
 Composition order is fixed, and `maxtext.m3.train.loop.setup_model` is the
 reference for it:
-`construct -> remat -> scan -> quantize -> optimizer -> host offload`.
+`construct -> pipeline -> scan -> remat -> quantize -> named scopes -> host offload -> optimizer`.
 
 None of these wrap the model in another module, and quantization leaves the
 variable tree untouched (asserted). Model files contain only zero-cost

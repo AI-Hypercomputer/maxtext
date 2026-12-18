@@ -13,12 +13,14 @@
 # limitations under the License.
 
 """Module for decoder layers"""
+
 # pylint: disable=arguments-differ
 # pylint: disable=no-name-in-module
 
 import functools
 import inspect
 import re
+import types
 from typing import Any
 import warnings
 
@@ -26,6 +28,7 @@ from flax import nnx
 from flax.core.spmd import logical_axis_rules
 import jax
 from jax.ad_checkpoint import checkpoint_name
+from jax.experimental import xla_metadata
 import jax.numpy as jnp
 from jax.sharding import Mesh
 from maxtext.common.common_types import (
@@ -37,11 +40,22 @@ from maxtext.common.common_types import (
     MODEL_MODE_TRAIN,
     MultimodalInput,
     ShardMode,
+    VisionEncoderBlockType,
     get_weight_dtype,
+    is_fp8_dtype,
+    moe_qwag_flag,
 )
 from maxtext.configs.types import check_forced_routing_support
-from maxtext.layers import attention_kda, linears, mhc, moe, normalizations, quantizations
-from maxtext.layers import fsdp_prefetch, fsdp_prefetch_inhomogeneous, nnx_scan
+from maxtext.layers import attention_kda_generic, attention_mla, linears, mhc, moe, normalizations, quantizations
+from maxtext.layers import (
+    batch_split,
+    batch_split_auto,
+    batch_split_inhomogeneous,
+    fsdp_prefetch,
+    fsdp_prefetch_inhomogeneous,
+    nnx_scan,
+)
+from maxtext.layers.attn_res import _apply_attn_res, attn_res_num_buffer_slots, init_attn_res_buffer
 from maxtext.layers.attentions import Attention
 from maxtext.layers.embeddings import Embed, PositionalEmbedding, attend_on_embedding
 from maxtext.layers.normalizations import RMSNorm
@@ -50,6 +64,7 @@ from maxtext.layers.quantizations import AqtQuantization as Quant
 from maxtext.models import (
     deepseek,
     deepseek4,
+    deepseek41,
     deepseek_batchsplit,
     deepseek_batchsplit_fp8,
     envy,
@@ -58,14 +73,18 @@ from maxtext.models import (
     gemma3,
     gemma4,
     gemma4_small,
+    glm5,
     gpt3,
     gpt_oss,
     hy4,
+    kimi_k3,
     llama2,
     llama4,
     ming,
     mistral,
     mixtral,
+    muir,
+    muse_spark,
     olmo3,
     qwen2,
     qwen3,
@@ -76,7 +95,7 @@ from maxtext.models import (
 )
 
 from maxtext.multimodal import utils as mm_utils
-from maxtext.utils import max_logging, max_utils, maxtext_utils, maxtext_utils_nnx, pipeline_utils, sharding
+from maxtext.utils import index_share_utils, max_logging, max_utils, maxtext_utils, maxtext_utils_nnx, pipeline_utils, sharding
 from maxtext.utils.sharding import create_sharding
 
 # ------------------------------------------------------------------------------
@@ -85,6 +104,10 @@ from maxtext.utils.sharding import create_sharding
 
 _FSDP_MESH_AXES = ("fsdp", "fsdp_transpose")
 _GATHERED_FSDP_WEIGHT = "gathered_fsdp_weight"
+
+# Decoder blocks scanned by NNXDecoder's generic branch whose scanned module is a block of
+# `inhomogeneous_layer_cycle_interval` layers that takes vLLM's external KV caches as a tuple, one cache per layer.
+_SCANNED_BLOCKS_WITH_PER_LAYER_KV_CACHES = (DecoderBlockType.GPT_OSS,)
 
 
 def _drop_fsdp_mesh_axes(entry):
@@ -99,10 +122,20 @@ def _drop_fsdp_mesh_axes(entry):
   return rest[0] if len(rest) == 1 else rest
 
 
+def _extend_remat_policy_with_name(policy, name):
+  """Extends a remat `policy` so residuals tagged with `name` are saved on device."""
+  keep = jax.checkpoint_policies.save_only_these_names(name)
+  return keep if policy is None else jax.checkpoint_policies.save_from_both_policies(policy, keep)
+
+
 def save_gathered_fsdp_weights_policy(policy):
   """Extend a remat policy so the hoisted FSDP weight gathers survive as residuals."""
-  keep = jax.checkpoint_policies.save_only_these_names(_GATHERED_FSDP_WEIGHT)
-  return keep if policy is None else jax.checkpoint_policies.save_from_both_policies(policy, keep)
+  return _extend_remat_policy_with_name(policy, _GATHERED_FSDP_WEIGHT)
+
+
+def _save_moe_combine_order_policy(policy):
+  """Extends boolean/full remat `policy` so `moe_combine_order` is saved on device."""
+  return _extend_remat_policy_with_name(policy, "moe_combine_order")
 
 
 def hoist_fsdp_weight_gather(params, mesh, config):
@@ -218,7 +251,7 @@ class NNXDecoderLayer(nnx.Module):
       # KDA is a self-contained recurrent attention layer (its own QKV/conv/
       # gate/beta stack + tokamax Delta-Rule kernel); it carries recurrent
       # state instead of a KV cache.
-      self.self_attention = attention_kda.KimiDeltaAttention(
+      self.self_attention = attention_kda_generic.KimiDeltaAttention(
           config=self.config,
           layer_idx=layer_idx,
           mesh=mesh,
@@ -597,6 +630,34 @@ class NNXScannedPipelineStage(nnx.Module):
     return final_carry
 
 
+def _wrap_deferred_norm_scales(params, defer_targets, mesh, psum_axes):
+  """Wraps the scanned norm scales named by `defer_targets` with `normalizations.post_scan_psum_grad`.
+
+  `defer_targets` holds the key paths (tuples of names) of the stacked `[layers, D]` scales whose layers return a
+  gradient summed over the local batch/seq shard only (`defer_scale_grad_allreduce`,
+  `defer_qk_norm_grad_allreduce`). The wrapper adds the single post-scan all-reduce over `psum_axes`. Raises if a
+  target is not in `params`: its gradient would otherwise stay per-shard without any error.
+  """
+  wrapped = set()
+
+  def _wrap(path, leaf):
+    if not isinstance(leaf, nnx.Variable):
+      return leaf
+    key_names = tuple(getattr(k, "key", getattr(k, "name", str(k))) for k in path)
+    if key_names in defer_targets:
+      wrapped.add(key_names)
+      return leaf.replace(normalizations.post_scan_psum_grad(leaf.get_value(), mesh, psum_axes))
+    return leaf
+
+  params = jax.tree_util.tree_map_with_path(_wrap, params, is_leaf=lambda x: isinstance(x, nnx.Variable))
+  if missing := set(defer_targets) - wrapped:
+    raise ValueError(
+        "defer_norm_grad_allreduce: no parameter found for the deferred norm scale(s)"
+        f" {sorted(missing)}; their gradients would stay unreduced."
+    )
+  return params
+
+
 class NNXDecoder(nnx.Module):
   """A stack of decoder layers as a part of an encoder-decoder architecture, using NNX."""
 
@@ -657,14 +718,28 @@ class NNXDecoder(nnx.Module):
       )
 
     self.scanned_layers = None
-    self.is_deepseek = self.config.decoder_block == DecoderBlockType.DEEPSEEK
+    self.is_deepseek = self.config.decoder_block in (DecoderBlockType.DEEPSEEK, DecoderBlockType.GLM5)
     self.is_deepseek4 = self.config.decoder_block == DecoderBlockType.DEEPSEEK4
+    self.is_deepseek41 = self.config.decoder_block == DecoderBlockType.DEEPSEEK41
     self.is_gemma3 = self.config.decoder_block == DecoderBlockType.GEMMA3
     self.is_gemma4 = self.config.decoder_block == DecoderBlockType.GEMMA4
     self.is_gemma4_small = self.config.decoder_block == DecoderBlockType.GEMMA4_SMALL
     self.is_qwen3_hybrid = self.config.decoder_block in (DecoderBlockType.QWEN3_NEXT, DecoderBlockType.QWEN3_5)
     self.is_ming = self.config.decoder_block == DecoderBlockType.MING
     self.is_hy4 = self.config.decoder_block == DecoderBlockType.HY4
+    self.is_kimi_linear = self.config.decoder_block == DecoderBlockType.KIMI_LINEAR
+    self.is_muse_spark = self.config.decoder_block == DecoderBlockType.MUSE_SPARK
+
+    if self.is_muse_spark:
+      self.embed_norm = muse_spark.MuseSparkRMSNorm(
+          num_features=config.emb_dim,
+          epsilon=config.normalization_layer_epsilon,
+          dtype=config.dtype,
+          weight_dtype=config.weight_dtype,
+          shard_mode=config.shard_mode,
+          with_scale=False,
+          rngs=rngs,
+      )
 
     if config.mhc_expansion_rate > 1 and config.decoder_block == DecoderBlockType.DEEPSEEK4:
       self.hc_head = mhc.DeepSeek4HyperHead(
@@ -685,7 +760,25 @@ class NNXDecoder(nnx.Module):
     """Routes layer construction through three main paths: pipeline, scanned non-pipeline, sequential."""
     config = self.config
 
-    if self.is_gemma4_small:
+    if self.is_kimi_linear and getattr(config, "using_pipeline_parallelism", False):
+      # Kimi-K3 layers are heterogeneous (KDA/MLA, dense/MoE, AttnRes block boundaries per
+      # layer index), which the pipeline stage builder cannot express. scan_layers=True is
+      # supported via an unrolled prefix/suffix around scanned cycles (_init_scanned_kimi).
+      raise ValueError("kimi_linear (Kimi-K3) does not support pipeline parallelism; do not enable pipeline parallelism.")
+
+    using_pipeline = (
+        getattr(config, "using_pipeline_parallelism", False)
+        or getattr(config, "ici_pipeline_parallelism", 1) > 1
+        or getattr(config, "dcn_pipeline_parallelism", 1) > 1
+    )
+    if self.is_muse_spark and using_pipeline:
+      raise ValueError("muse_spark does not support pipeline parallelism; do not enable pipeline parallelism.")
+
+    if self.is_deepseek41:
+      if getattr(config, "using_pipeline_parallelism", False):
+        raise ValueError("deepseek41 does not support pipeline parallelism.")
+      self._init_deepseek41_layers(rngs)
+    elif self.is_gemma4_small:
       # Gemma4 E2B/E4B: per-layer-index KV-share donor threading and a distinct attention_type
       # per layer are not expressible inside jax.lax.scan; pipeline parallelism is also unsupported.
       if getattr(config, "using_pipeline_parallelism", False) or getattr(config, "scan_layers", False):
@@ -789,8 +882,47 @@ class NNXDecoder(nnx.Module):
       self._init_scanned_ming(rngs)
     elif self.is_hy4:
       self._init_scanned_hy4(rngs)
+    elif self.is_kimi_linear:
+      self._init_scanned_kimi(rngs, mesh)
+    elif self.is_muse_spark:
+      self._init_scanned_muse_spark(rngs)
     else:
       self._init_scanned_generic(decoder_block_classes, rngs)
+
+  def _init_scanned_kimi(self, rngs, mesh):
+    """Initializes scanned Kimi-K3 layers: unrolled prefix/suffix layers around scanned cycles.
+
+    See `kimi_k3.kimi_scan_layout`. Unrolled layers keep the unscanned names (`layers_{i}`);
+    the cycles go in `scanned_blocks`, each rematerializing its own sub-layers.
+    """
+    cfg = self.config
+    num_prefix, num_blocks, suffix_start, pattern = kimi_k3.kimi_scan_layout(cfg)
+    layer_spec = kimi_k3.build_kimi_layer_spec(cfg.num_decoder_layers, cfg.full_attn_layers, cfg.first_num_dense_layers)
+    for lyr in list(range(num_prefix)) + list(range(suffix_start, cfg.num_decoder_layers)):
+      is_linear_attn, is_moe = layer_spec[lyr]
+      layer = kimi_k3.KimiK3DecoderLayer(
+          config=cfg,
+          model_mode=self.model_mode,
+          mesh=mesh,
+          rngs=rngs,
+          quant=self.quant,
+          layer_idx=lyr,
+          is_linear_attn=is_linear_attn,
+          is_moe=is_moe,
+      )
+      setattr(self, f"layers_{lyr}", layer)
+    if num_blocks > 0:
+      self.scanned_blocks = self._create_scanned_layers(
+          kimi_k3.KimiK3ScannableBlock,
+          length=num_blocks,
+          metadata_axis_name="scanned_blocks",
+          rngs=rngs,
+          layer_pattern=pattern,
+          layer_idx_offset=num_prefix,
+          remat_policy_fn=self.get_remat_policy(),
+          apply_internal_remat=True,
+      )
+    self._init_kimi_output_attn_res(rngs)
 
   def _init_scanned_deepseek4(self, rngs):
     """Initializes DeepSeek V4 scanned layers: unrolls prefix hash layers and scans remaining full blocks."""
@@ -820,13 +952,164 @@ class NNXDecoder(nnx.Module):
 
   def _get_deepseek4_remat_policy_and_cse(self):
     """Returns the scan-safe per-layer remat policy and prevent_cse flag for DeepSeek-V4."""
-    # Offloaded residuals cannot cross the trip-count-one boundary, so keep them on device.
-    save_names, offload_names = maxtext_utils.get_save_and_offload_names(self.config)
-    if save_names or offload_names:
-      policy = jax.checkpoint_policies.save_only_these_names(*(save_names + offload_names))
+    return (
+        self._get_scan_safe_remat_policy(),
+        maxtext_utils.should_prevent_cse_in_remat(self.config),
+    )
+
+  def _init_deepseek41_layers(self, rngs):
+    """DeepSeek-V4.1: `layers_{i}` when unscanned; otherwise one stack `segments_{k}` per segment of structurally
+    identical layer groups (see `deepseek41.build_segments`), each scan step being one group."""
+    config = self.config
+    specs = deepseek41.build_layer_specs(config)
+    if config.scan_layers:
+      remat_policy_fn, prevent_cse_in_remat = self._get_deepseek4_remat_policy_and_cse()
+      for k, segment in enumerate(deepseek41.build_segments(config)):
+        stack = self._create_scanned_layers(
+            deepseek41.DeepSeek41Block,
+            length=segment.repeats,
+            metadata_axis_name="layers",
+            rngs=rngs,
+            specs=tuple(specs[i] for i in segment.groups[0]),
+            remat_policy_fn=remat_policy_fn,
+            prevent_cse_in_remat=prevent_cse_in_remat,
+        )
+        setattr(self, f"segments_{k}", stack)
     else:
-      policy = self.get_remat_policy()
-    return policy, maxtext_utils.should_prevent_cse_in_remat(self.config)
+      for i, spec in enumerate(specs):
+        self._create_and_register_layer(deepseek41.DeepSeek41DecoderLayer, rngs, "layers", i, spec=spec)
+
+  def _apply_deepseek41_layers(
+      self,
+      y,
+      decoder_positions,
+      decoder_input_tokens,
+      decoder_segment_ids=None,
+      image_mask=None,
+      forced_routed_experts=None,
+      capture_dspark_targets: bool = False,
+  ):
+    """Runs the DeepSeek-V4.1 layers on the embeddings and collapses the hyper-connection copies."""
+    cfg = self.config
+    carry = deepseek41.initial_carry(y, cfg.mhc_expansion_rate)
+    y_parts = jax.typeof(y).sharding.spec.partitions if cfg.shard_mode == ShardMode.EXPLICIT else None
+    if y_parts is not None:
+      carry["pre_mix"] = jax.sharding.reshard(
+          carry["pre_mix"], jax.sharding.NamedSharding(self.mesh, jax.sharding.PartitionSpec(y_parts[0], None, None))
+      )
+    per_layer = (
+        None
+        if forced_routed_experts is None
+        else forced_routed_experts_per_layer(forced_routed_experts, cfg.num_decoder_layers)
+    )
+    dspark_targets = None
+    target_to_slot = {}
+    num_targets = 0
+    if capture_dspark_targets:
+      target_ids = list(cfg.ds41_dspark_target_layer_ids)
+      if not target_ids:
+        raise ValueError("capture_dspark_targets=True requires non-empty ds41_dspark_target_layer_ids.")
+      num_targets = len(target_ids)
+      target_to_slot = {lid: idx for idx, lid in enumerate(target_ids)}
+      dspark_targets = jnp.zeros((y.shape[0], y.shape[1], num_targets, y.shape[2]), dtype=y.dtype)
+      if y_parts is not None:
+        target_sharding = jax.sharding.NamedSharding(
+            self.mesh, jax.sharding.PartitionSpec(y_parts[0], y_parts[1], None, y_parts[2])
+        )
+        dspark_targets = jax.sharding.reshard(dspark_targets, target_sharding)
+
+    scan_kwargs = {"image_mask": image_mask} if image_mask is not None else {}
+    if cfg.scan_layers:
+      segments = deepseek41.build_segments(cfg)
+      plans = deepseek41.build_segment_carry_plans(cfg, segments)
+      self._sync_remat_policy_override(*(getattr(self, f"segments_{k}") for k in range(len(segments))))
+      layer_offset = 0
+      for k, (segment, plan) in enumerate(zip(segments, plans)):
+        carry = deepseek41.add_placeholders(carry, plan.add_before, plan.compress_ratio, cfg)
+        stack = getattr(self, f"segments_{k}")
+        seg_len = segment.repeats * segment.block_size
+        seg_fre = None
+        if per_layer is not None:
+          seg_fre = jnp.reshape(
+              per_layer[layer_offset : layer_offset + seg_len],
+              (segment.repeats, segment.block_size) + per_layer.shape[1:],
+          )
+        layer_offset += seg_len
+        seg_dspark_slots = None
+        if capture_dspark_targets and any(lid in target_to_slot for g in segment.groups for lid in g):
+          # Positive out-of-bounds sentinel `num_targets` (never -1) so non-target writes are dropped cleanly.
+          seg_dspark_slots = jnp.asarray(
+              [[target_to_slot.get(lid, num_targets) for lid in g] for g in segment.groups],
+              dtype=jnp.int32,
+          )
+          carry["dspark_targets"] = dspark_targets
+        carry, stack, _ = self._apply_layers_sequentially(
+            stack,
+            carry,
+            decoder_positions,
+            decoder_input_tokens,
+            decoder_segment_ids,
+            length=segment.repeats,
+            metadata_axis_name="layers",
+            skip_block_remat=True,
+            forced_routed_experts_scanned=seg_fre,
+            dspark_target_slots_scanned=seg_dspark_slots,
+            **scan_kwargs,
+        )
+        setattr(self, f"segments_{k}", stack)
+        if seg_dspark_slots is not None:
+          dspark_targets = carry.pop("dspark_targets")
+        carry = {key: carry[key] for key in ("h", "pre_mix") + plan.keep_after}
+    else:
+      use_remat = self.model_mode == MODEL_MODE_TRAIN and self._remat_enabled()
+      remat_policy_fn, prevent_cse = self._get_deepseek4_remat_policy_and_cse() if use_remat else (None, None)
+      for i in range(cfg.num_decoder_layers):
+        layer = getattr(self, f"layers_{i}")
+        call_kwargs = {"decoder_segment_ids": decoder_segment_ids}
+        if image_mask is not None:
+          call_kwargs["image_mask"] = image_mask
+        if per_layer is not None:
+          call_kwargs["forced_routed_experts"] = per_layer[i]
+        is_target = capture_dspark_targets and i in target_to_slot
+        if is_target:
+          carry["dspark_targets"] = dspark_targets
+          call_kwargs["dspark_target_slot"] = target_to_slot[i]
+        if use_remat:
+          carry = deepseek4._run_deepseek4_layer_remat(  # pylint: disable=protected-access
+              layer,
+              carry,
+              carry_in_xs=True,
+              decoder_positions=decoder_positions,
+              decoder_input_tokens=decoder_input_tokens,
+              **call_kwargs,
+              config=cfg,
+              policy=remat_policy_fn,
+              prevent_cse=prevent_cse,
+          )
+        else:
+          carry = layer(carry, decoder_positions, decoder_input_tokens, **call_kwargs)
+        if is_target:
+          dspark_targets = carry.pop("dspark_targets")
+    out = deepseek41.DeepSeek41DecoderLayer.hc_pre(carry["h"], carry["pre_mix"])
+    if capture_dspark_targets:
+      if cfg.shard_mode == ShardMode.EXPLICIT:
+        dt_parts = jax.typeof(dspark_targets).sharding.spec.partitions
+        if dt_parts[3] is not None:
+          dspark_targets = jax.sharding.reshard(
+              dspark_targets,
+              jax.sharding.NamedSharding(self.mesh, jax.sharding.PartitionSpec(dt_parts[0], dt_parts[1], None, None)),
+          )
+        main_hidden = jax.lax.reshape(
+            dspark_targets,
+            (y.shape[0], y.shape[1], num_targets * y.shape[2]),
+            out_sharding=jax.sharding.NamedSharding(
+                self.mesh, jax.sharding.PartitionSpec(dt_parts[0], dt_parts[1], None)
+            ),
+        )
+      else:
+        main_hidden = dspark_targets.reshape(y.shape[0], y.shape[1], num_targets * y.shape[2])
+      return out, main_hidden
+    return out
 
   def _init_scanned_deepseek(self, decoder_block_classes, rngs):
     """Initializes scanned DeepSeek layers with optional Engram support."""
@@ -1043,6 +1326,20 @@ class NNXDecoder(nnx.Module):
           rngs=rngs,
       )
 
+  def _init_scanned_muse_spark(self, rngs):
+    """Initializes Muse-Spark scanned layers: unrolls prefix layers and scans homogeneous 4-layer MoE cycles."""
+    config = self.config
+    num_prefix_layers, num_blocks = muse_spark.scan_layout(config)
+    for layer_idx in range(num_prefix_layers):
+      self._create_and_register_layer(muse_spark.MuseSparkDecoderLayer, rngs, "layers", layer_idx, layer_idx=layer_idx)
+    if num_blocks > 0:
+      self.scanned_blocks = self._create_scanned_layers(
+          muse_spark.MuseSparkScannableBlock,
+          length=num_blocks,
+          metadata_axis_name="scanned_blocks",
+          rngs=rngs,
+      )
+
   def _init_scanned_generic(self, decoder_block_classes, rngs):
     """Initializes scanned generic decoder layers."""
     config = self.config
@@ -1080,17 +1377,61 @@ class NNXDecoder(nnx.Module):
 
     if self.is_deepseek:
       self._init_sequential_deepseek(decoder_block_classes, rngs)
+    elif self.is_kimi_linear:
+      self._init_sequential_kimi(decoder_block_classes, rngs, self.mesh)
     else:
       self._init_sequential_generic(decoder_block_classes, rngs)
+
+  def _init_sequential_kimi(self, decoder_block_classes, rngs, mesh):
+    """Initializes sequential Kimi-K3 decoder layers and output AttnRes modules."""
+    del decoder_block_classes  # Heterogeneous layers are built per index below.
+    cfg = self.config
+    layer_spec = kimi_k3.build_kimi_layer_spec(cfg.num_decoder_layers, cfg.full_attn_layers, cfg.first_num_dense_layers)
+    for lyr in range(cfg.num_decoder_layers):
+      is_linear_attn, is_moe = layer_spec[lyr]
+      layer = kimi_k3.KimiK3DecoderLayer(
+          config=cfg,
+          model_mode=self.model_mode,
+          mesh=mesh,
+          rngs=rngs,
+          quant=self.quant,
+          layer_idx=lyr,
+          is_linear_attn=is_linear_attn,
+          is_moe=is_moe,
+      )
+      setattr(self, f"layers_{lyr}", layer)
+    self._init_kimi_output_attn_res(rngs)
+
+  def _init_kimi_output_attn_res(self, rngs):
+    """Creates the final (pre-decoder_norm) AttnRes pooling weights of Kimi-K3."""
+    cfg = self.config
+    self.output_attn_res_norm = RMSNorm(
+        num_features=cfg.emb_dim,
+        dtype=cfg.dtype,
+        weight_dtype=cfg.weight_dtype,
+        kernel_axes=("norm",),
+        epsilon=cfg.normalization_layer_epsilon,
+        rngs=rngs,
+    )
+    self.output_attn_res_proj = linears.DenseGeneral(
+        in_features_shape=cfg.emb_dim,
+        out_features_shape=(1,),
+        use_bias=False,
+        kernel_axes=("embed", None),
+        dtype=cfg.dtype,
+        weight_dtype=cfg.weight_dtype,
+        rngs=rngs,
+    )
 
   def _init_sequential_deepseek(self, decoder_block_classes, rngs):
     """Initializes sequential DeepSeek dense and MoE layers."""
     config = self.config
     dense_cls, moe_cls = decoder_block_classes
     for i in range(config.first_num_dense_layers):
-      self._create_and_register_layer(dense_cls, rngs, "dense_layers", i)
+      self._create_and_register_layer(dense_cls, rngs, "dense_layers", i, layer_idx=i)
     for i in range(config.num_decoder_layers - config.first_num_dense_layers):
-      self._create_and_register_layer(moe_cls, rngs, "moe_layers", i)
+      global_idx = config.first_num_dense_layers + i
+      self._create_and_register_layer(moe_cls, rngs, "moe_layers", i, layer_idx=global_idx)
 
   def _init_sequential_generic(self, decoder_block_classes, rngs):
     """Initializes sequential generic decoder layers with per-architecture layer_kwargs."""
@@ -1119,6 +1460,7 @@ class NNXDecoder(nnx.Module):
           DecoderBlockType.DEEPSEEK4,
           DecoderBlockType.MING,
           DecoderBlockType.HY4,
+          DecoderBlockType.MUSE_SPARK,
       }:
         layer_kwargs = {"layer_idx": lyr}
       elif config.decoder_block == DecoderBlockType.GPT_OSS:
@@ -1126,9 +1468,7 @@ class NNXDecoder(nnx.Module):
       elif config.decoder_block == DecoderBlockType.OLMO3:
         layer_kwargs = {"attention_type": olmo3.get_attention_type(layer_id=lyr)}
 
-      if AttentionType(config.attention_type) == AttentionType.KDA:
-        # KimiDeltaAttention records which layer of the stack it is; forward the
-        # real index rather than leaving every KDA layer tagged 0.
+      if layer_cls is NNXDecoderLayer and config.attention_type == AttentionType.KDA.value:
         layer_kwargs["layer_idx"] = lyr
 
       self._create_and_register_layer(layer_cls, rngs, "layers", lyr, **layer_kwargs)
@@ -1234,16 +1574,18 @@ class NNXDecoder(nnx.Module):
   def _apply_layer_with_remat(self, layer: nnx.Module, y: jax.Array, policy: Any, prevent_cse: bool, **kwargs):
     """Helper to cleanly apply jax.checkpoint to a single unscanned layer or block."""
 
-    graphdef, state = nnx.split(layer)
+    # Params are inputs only; just the non-Param state (e.g. RNG counters, quantization statistics) is written back.
+    graphdef, params, rest_state = nnx.split(layer, nnx.Param, ...)
 
-    def pure_layer_fn(state_in, y_in):
-      merged_layer = nnx.merge(graphdef, state_in)
+    def pure_layer_fn(params_in, rest_in, y_in):
+      merged_layer = nnx.merge(graphdef, params_in, rest_in)
       out = merged_layer(y_in, **kwargs)
-      return out, nnx.state(merged_layer)
+      _, _, new_rest = nnx.split(merged_layer, nnx.Param, ...)
+      return out, new_rest
 
     checkpointed_fn = jax.checkpoint(pure_layer_fn, policy=policy, prevent_cse=prevent_cse)
-    out, new_state = checkpointed_fn(state, y)
-    nnx.update(layer, new_state)
+    out, new_rest_state = checkpointed_fn(params, rest_state, y)
+    nnx.update(layer, new_rest_state)
 
     return out
 
@@ -1258,10 +1600,12 @@ class NNXDecoder(nnx.Module):
       unroll: int = 1,
       metadata_axis_name: str = "layers",
       forced_routed_experts_scanned=None,
+      dspark_target_slots_scanned=None,
       per_iteration_kwargs=None,
+      qwag_amax_fn=None,
       **kwargs,
   ):
-    """Runs the layer stack using nnx.scan.
+    """Runs the layer stack using nnx.scan and returns a uniform 3-tuple.
 
     This is the fuller of the two NNX scan appliers: it also threads external
     (vLLM) KV caches via a static unroll and re-applies scan-axis metadata.
@@ -1297,17 +1641,140 @@ class NNXDecoder(nnx.Module):
         its static unroll calls each iteration separately. The values are passed
         as call arguments rather than closed over, so they stay correct when the
         body is wrapped in jax.checkpoint.
+      qwag_amax_fn: Optional fn from the stacked params to the per-layer
+        (wi_0, wi_1, wo) QWAG amax, passed to each layer as moe_qwag_weight_amax.
       **kwargs: Keyword args forwarded to the layer (filtered by the layer
         signature).
 
     Returns:
-      (final_carry, updated_layers) when kv_caches_stacked is None.
-      (final_carry, updated_layers, returned_kv_stacked) otherwise.
+      (final_carry, updated_layers, returned_kv_stacked).
 
     Raises:
       ValueError: If `per_iteration_kwargs` is given without
         `kv_caches_stacked`, or does not hold one entry per iteration.
     """
+    final_carry, out_layers, returned_kv, _ = self._run_layers_sequentially(
+        layers,
+        x_in,
+        *args,
+        length=length,
+        kv_caches_stacked=kv_caches_stacked,
+        skip_block_remat=skip_block_remat,
+        unroll=unroll,
+        metadata_axis_name=metadata_axis_name,
+        forced_routed_experts_scanned=forced_routed_experts_scanned,
+        dspark_target_slots_scanned=dspark_target_slots_scanned,
+        per_iteration_kwargs=per_iteration_kwargs,
+        qwag_amax_fn=qwag_amax_fn,
+        track_indexer_state=False,
+        **kwargs,
+    )
+    return final_carry, out_layers, returned_kv
+
+  def _maybe_apply_layers_with_batch_split(
+      self,
+      layers,
+      x_in,
+      *args,
+      length: int,
+      kv_caches_stacked,
+      skip_block_remat: bool,
+      metadata_axis_name: str,
+      forced_routed_experts_scanned,
+      dspark_target_slots_scanned=None,
+      track_indexer_state: bool = False,
+      **kwargs,
+  ):
+    """Runs `layers` with `enable_batch_split` if supported, else logs why (once) and returns None."""
+    if length == 0:
+      return None
+    stack_name = f"{type(layers).__name__} ({length} layers)"
+    try:
+      bound = inspect.signature(type(layers).__call__).bind_partial(None, x_in, *args, **kwargs).arguments
+    except TypeError:
+      bound = {}
+    model_mode = bound.get("model_mode", getattr(self, "model_mode", MODEL_MODE_TRAIN))
+    blockers = {
+        f"model_mode={model_mode!r} is not training": model_mode != MODEL_MODE_TRAIN,
+        "the indexer state is tracked across layers (IndexShare)": track_indexer_state,
+        "KV caches are passed (inference/decoding)": kv_caches_stacked is not None,
+        "forced_routed_experts (router replay) is set": forced_routed_experts_scanned is not None,
+        "dspark_target_slots_scanned (DSpark target capture) is set": dspark_target_slots_scanned is not None,
+        "parameter_memory_host_offload=True": self.config.parameter_memory_host_offload,
+        "quantization stats updates are disabled": getattr(self, "disable_quant_stats_update", False),
+    }
+    blocking = [reason for reason, blocked in blockers.items() if blocked]
+    if blocking:
+      batch_split.warn_fallback(stack_name, "; ".join(blocking))
+      return None
+    reasons: list[str] = []
+    inhom_stages = batch_split_inhomogeneous.sublayer_stages(layers, reasons, config=self.config)
+    if inhom_stages is None and not reasons:
+      reasons = batch_split.unsupported_reasons(layers, self.config)
+    if reasons:
+      batch_split.warn_fallback(stack_name, "; ".join(reasons))
+      return None
+    split_reason = batch_split_auto.carry_split_reason(
+        x_in, lambda t: batch_split.local_batch_split_reason(t, self.mesh, self.config), self.config
+    )
+    if split_reason is None:
+      split_reason = batch_split.layer_args_unsupported_reason(type(layers), x_in, args, kwargs)
+    if split_reason is not None:
+      batch_split.warn_fallback(stack_name, split_reason)
+      return None
+    if inhom_stages is not None:
+      bs_res = batch_split_inhomogeneous.apply_layers_with_batch_split(
+          layers,
+          inhom_stages,
+          x_in,
+          *args,
+          length=length,
+          mesh=self.mesh,
+          config=self.config,
+          metadata_axis_name=metadata_axis_name,
+          remat_policy=self._get_scan_safe_remat_policy(),
+          prevent_cse=maxtext_utils.should_prevent_cse_in_scanned_layer_remat(self.config),
+          **kwargs,
+      )
+    else:
+      bs_res = batch_split.apply_layers_with_batch_split(
+          layers,
+          x_in,
+          *args,
+          length=length,
+          mesh=self.mesh,
+          config=self.config,
+          remat_policy=None if skip_block_remat else self.get_remat_policy(),
+          prevent_cse=maxtext_utils.should_prevent_cse_in_scanned_layer_remat(self.config),
+          **kwargs,
+      )
+    if bs_res is None:  # batch-split fell back (reason already logged)
+      return None
+    bs_carry, bs_layers, bs_kv = bs_res
+    max_logging.info(f"enable_batch_split=True: batch-splitting {stack_name}.")
+    return bs_carry, bs_layers, bs_kv, None
+
+  def _run_layers_sequentially(
+      self,
+      layers,
+      x_in,
+      *args,
+      length: int,
+      kv_caches_stacked=None,
+      skip_block_remat: bool = False,
+      unroll: int = 1,
+      metadata_axis_name: str = "layers",
+      forced_routed_experts_scanned=None,
+      dspark_target_slots_scanned=None,
+      per_iteration_kwargs=None,
+      qwag_amax_fn=None,
+      track_indexer_state: bool = False,
+      start_layer_idx: int = 0,
+      cached_indexer_state=None,
+      scan_model_mode: str | None = None,
+      **kwargs,
+  ):
+    """Internal implementation shared by `_apply_layers_sequentially` and IndexShare scan."""
     if per_iteration_kwargs is not None:
       if kv_caches_stacked is None:
         raise ValueError(
@@ -1318,33 +1785,86 @@ class NNXDecoder(nnx.Module):
         raise ValueError(
             f"per_iteration_kwargs must hold one entry per scan iteration ({length}); got {len(per_iteration_kwargs)}."
         )
+    if getattr(self.config, "enable_batch_split", False):
+      bs_out = self._maybe_apply_layers_with_batch_split(
+          layers,
+          x_in,
+          *args,
+          length=length,
+          kv_caches_stacked=kv_caches_stacked,
+          skip_block_remat=skip_block_remat,
+          metadata_axis_name=metadata_axis_name,
+          forced_routed_experts_scanned=forced_routed_experts_scanned,
+          dspark_target_slots_scanned=dspark_target_slots_scanned,
+          track_indexer_state=track_indexer_state,
+          **kwargs,
+      )
+      if bs_out is not None:
+        return bs_out
     if self.config.prefetch_fsdp_weights and not fsdp_prefetch.mesh_uses_fsdp(self.mesh):
       max_logging.info("prefetch_fsdp_weights: no FSDP mesh axis spans more than one device; using the regular scan.")
     elif (
-        self.config.prefetch_fsdp_weights
+        not track_indexer_state
+        and self.config.prefetch_fsdp_weights
         and kv_caches_stacked is None
         and forced_routed_experts_scanned is None
+        and dspark_target_slots_scanned is None
         and not self.config.parameter_memory_host_offload
         and not getattr(self, "disable_quant_stats_update", False)
     ):
-      return self._apply_layers_sequentially_prefetch(
-          layers, x_in, *args, length=length, skip_block_remat=skip_block_remat, **kwargs
+      prefetch_carry, prefetch_layers, prefetch_kv = self._apply_layers_sequentially_prefetch(
+          layers,
+          x_in,
+          *args,
+          length=length,
+          skip_block_remat=skip_block_remat,
+          metadata_axis_name=metadata_axis_name,
+          **kwargs,
       )
+      return prefetch_carry, prefetch_layers, prefetch_kv, None
     if length == 0:
       return (
           x_in,
           layers,
           kv_caches_stacked if kv_caches_stacked is not None else None,
+          cached_indexer_state,
       )
     policy = self.get_remat_policy()
     if self.config.save_fsdp_gathered_weights:
       policy = save_gathered_fsdp_weights_policy(policy)
-    prevent_cse = maxtext_utils.should_prevent_cse_in_remat(self.config)
+    prevent_cse = maxtext_utils.should_prevent_cse_in_scanned_layer_remat(self.config)
     graphdef, params, state = nnx.split(layers, nnx.Param, ...)
 
     scan_axis = self.config.param_scan_axis
     if scan_axis != 0:
       params = jax.tree.map(lambda x: jnp.moveaxis(x, scan_axis, 0) if x.ndim > scan_axis else x, params)
+
+    dynamic_graph_init = bool(getattr(self, "disable_quant_stats_update", False))
+    updated_graphdef = [graphdef]
+
+    use_kv = kv_caches_stacked is not None
+    use_forced_routing = forced_routed_experts_scanned is not None
+    use_dspark_slots = dspark_target_slots_scanned is not None
+    if use_kv and use_dspark_slots:
+      raise ValueError("dspark_target_slots_scanned cannot be combined with external kv_caches_stacked.")
+    # The call-time model_mode (layer_args[3]), like Attention._try_fused_qkv_kernel, not the construction-time one.
+    call_model_mode = args[3] if len(args) > 3 else kwargs.get("model_mode", self.model_mode)
+
+    gathered_grad_shardings = {}
+    if (
+        self.config.gather_scanned_kernels_once
+        and call_model_mode == MODEL_MODE_TRAIN
+        and not use_kv
+        and not dynamic_graph_init
+        and not self.config.parameter_memory_host_offload
+        and not self.config.prefetch_fsdp_weights
+    ):
+      params = moe.gather_scanned_kernels_once(
+          layers, params, self.mesh, self.config.logical_axis_rules, metadata_axis_name=metadata_axis_name
+      )
+      gathered_grad_shardings = moe.gathered_kernel_grad_shardings(
+          layers, self.mesh, self.config.logical_axis_rules, metadata_axis_name=metadata_axis_name
+      )
 
     layer_cls = layers.__class__
     sig = inspect.signature(layer_cls.__call__)
@@ -1357,15 +1877,57 @@ class NNXDecoder(nnx.Module):
         return {k: _extract_matching_state(v, full[k]) for k, v in template.items()}
       return full
 
-    dynamic_graph_init = bool(getattr(self, "disable_quant_stats_update", False))
-    updated_graphdef = [graphdef]
+    defer_psum_axes = (
+        normalizations.get_deferred_norm_psum_axes(self.config, self.mesh)
+        if not use_kv and not dynamic_graph_init and call_model_mode == MODEL_MODE_TRAIN
+        else ()
+    )
+    use_deferred_norm_grad = bool(defer_psum_axes)
+    use_qwag_amax = qwag_amax_fn is not None and not use_kv
 
-    use_kv = kv_caches_stacked is not None
-    use_forced_routing = forced_routed_experts_scanned is not None
+    if track_indexer_state:
+      if cached_indexer_state is None:
+        pattern = index_share_utils.parse_index_share_pattern(
+            self.config.index_share_pattern, self.config.num_decoder_layers
+        )
+        if index_share_utils.is_shared_layer(start_layer_idx, pattern):
+          raise ValueError("Shared DSA layers require top-k indices from a previous full indexer layer.")
+        indexer_model_mode = scan_model_mode if scan_model_mode is not None else kwargs.get("model_mode", self.model_mode)
+        if indexer_model_mode == MODEL_MODE_TRAIN or self.config.attention == "paged":
+          kv_len = x_in.shape[1]
+        elif indexer_model_mode == MODEL_MODE_PREFILL:
+          kv_len = self.config.max_prefill_predict_length
+        else:
+          kv_len = self.config.max_target_length
+        effective_k = min(self.config.indexer_topk, kv_len)
+        need_score = self.config.indexer_loss_scaling_factor > 0.0 and indexer_model_mode == MODEL_MODE_TRAIN
+        # The carry is `(x, IndexerShareState(topk_indices int32 [B, S, min(topk, kv_len)], indexer_score), layer_idx)`.
+        # `indexer_score` is `None` at inference and when `indexer_loss_scaling_factor == 0`; with the loss on in
+        # training it is the donor's f32 `[B, S, kv_len]` score, which S layers need for their KL term, and the scan
+        # retains one copy per layer for the backward pass (`num_layers * B * S * kv_len * 4` bytes).
+        init_indices = jnp.zeros((x_in.shape[0], x_in.shape[1], effective_k), dtype=jnp.int32)
+        init_score = jnp.zeros((x_in.shape[0], x_in.shape[1], kv_len), dtype=jnp.float32) if need_score else None
+        cached_indexer_state = attention_mla.IndexerShareState(
+            topk_indices=init_indices,
+            indexer_score=init_score,
+        )
+      init_scan_carry = (x_in, cached_indexer_state, jnp.asarray(start_layer_idx, dtype=jnp.int32))
+    else:
+      init_scan_carry = x_in
 
     def layer_fn(carry, scanned_vars):
       # Ensure metadata rank matches the sliced values
       scanned_vars = maxtext_utils_nnx.nnx_remove_scan_axis(scanned_vars, "layers")
+
+      # The QWAG amax and DSpark target slots, when present, sit at the tail of scanned_vars.
+      moe_qwag_weight_amax = None
+      if use_qwag_amax:
+        *scanned_vars, moe_qwag_weight_amax = scanned_vars
+        scanned_vars = tuple(scanned_vars)
+      dspark_target_slots_layer = None
+      if use_dspark_slots:
+        *scanned_vars, dspark_target_slots_layer = scanned_vars
+        scanned_vars = tuple(scanned_vars)
 
       # Unpack the sliced variables for THIS layer
       if use_kv:
@@ -1381,7 +1943,13 @@ class NNXDecoder(nnx.Module):
         forced_routed_experts_layer = None
         iteration_kwargs = None
 
+      if gathered_grad_shardings:
+        current_params = moe.reduce_scatter_gathered_grads(current_params, gathered_grad_shardings)
+
       if self.config.parameter_memory_host_offload:
+        # Order each block's host-to-device copy after the incoming carry so unrolled scans
+        # (e.g., Gemma 4 scanned blocks) cannot hoist every block's weights into HBM up front.
+        carry, current_params = jax.lax.optimization_barrier((carry, current_params))
         current_params = jax.tree.map(
             lambda x: jax.device_put(x, max_utils.device_space()),
             current_params,
@@ -1390,6 +1958,15 @@ class NNXDecoder(nnx.Module):
         current_params = hoist_fsdp_weight_gather(current_params, self.mesh, self.config)
 
       layer = nnx.merge(graphdef, current_params, current_state)
+      for norm_attr in ("pre_self_attention_layer_norm", "post_self_attention_layer_norm"):
+        norm_mod = getattr(layer, norm_attr, None)
+        if norm_mod is not None and hasattr(norm_mod, "defer_scale_grad_allreduce"):
+          norm_mod.defer_scale_grad_allreduce = use_deferred_norm_grad
+      self_attn = getattr(layer, "self_attention", None)
+      if self_attn is not None and hasattr(self_attn, "defer_qk_norm_grad_allreduce"):
+        self_attn.defer_qk_norm_grad_allreduce = use_deferred_norm_grad and bool(
+            getattr(self.config, "use_fused_qkv_kernel", False)
+        )
 
       # Build call kwargs, injecting per-layer kv_cache / forced routing / per-iteration kwargs when available
       call_kwargs = dict(valid_kwargs)
@@ -1397,17 +1974,35 @@ class NNXDecoder(nnx.Module):
         call_kwargs["kv_cache"] = kv_cache_layer
       if use_forced_routing:
         call_kwargs["forced_routed_experts"] = forced_routed_experts_layer
+      if use_dspark_slots:
+        call_kwargs["dspark_target_slots"] = dspark_target_slots_layer
       if iteration_kwargs:
         call_kwargs.update(iteration_kwargs)
+      if use_qwag_amax:
+        call_kwargs["moe_qwag_weight_amax"] = moe_qwag_weight_amax
 
-      layer_out = layer(carry, *args, **call_kwargs)
+      if track_indexer_state:
+        y_in, current_cached_indexer, lyr_idx = carry
+        call_kwargs["cached_indexer_state"] = current_cached_indexer
+        call_kwargs["layer_idx"] = lyr_idx
+      else:
+        y_in = carry
+
+      layer_out = layer(y_in, *args, **call_kwargs)
 
       if isinstance(layer_out, tuple):
-        new_carry = layer_out[0]
+        new_carry_y = layer_out[0]
         updated_kv = layer_out[1] if len(layer_out) > 1 else None
+        new_indexer_state = layer_out[2] if len(layer_out) > 2 else None
       else:
-        new_carry = layer_out
+        new_carry_y = layer_out
         updated_kv = None
+        new_indexer_state = None
+
+      if track_indexer_state:
+        new_carry = (new_carry_y, new_indexer_state, lyr_idx + 1)
+      else:
+        new_carry = new_carry_y
 
       # Extract the updated state to return it
       if dynamic_graph_init:
@@ -1425,9 +2020,10 @@ class NNXDecoder(nnx.Module):
         return new_carry, (new_current_state, updated_kv)
       return new_carry, new_current_state
 
-    if skip_block_remat:
-      # The scanned module applies its own remat internally; wrapping the whole
-      # body again would double-remat and recompute the entire block.
+    if skip_block_remat or not self._remat_enabled():
+      # skip_block_remat: the scanned module applies its own remat internally; wrapping the whole
+      # body again would double-remat and recompute the entire block. Remat off (`remat_policy=none`):
+      # `policy` is None here, which `jax.checkpoint` would treat as full remat.
       layer_fn_wrapped = layer_fn
     else:
       layer_fn_wrapped = jax.checkpoint(layer_fn, policy=policy, prevent_cse=prevent_cse)
@@ -1440,7 +2036,7 @@ class NNXDecoder(nnx.Module):
 
       # kv_caches_stacked is actually the original kv_caches list in this new flow
       kv_caches_list = kv_caches_stacked
-      current_carry = x_in
+      current_carry = init_scan_carry
 
       for i in range(length):
         # Statically slice the parameters and state for this layer
@@ -1456,25 +2052,49 @@ class NNXDecoder(nnx.Module):
         # Update the list in-place (mutates the list passed by reference)
         kv_caches_list[i] = updated_kv
 
+      if track_indexer_state:
+        final_carry, out_indexer_state, _ = current_carry
+      else:
+        final_carry = current_carry
+        out_indexer_state = None
+
       # We don't need to rebuild scanned_state or return it because during
       # inference with vLLM, parameters do not change and we don't need intermediates.
-      return current_carry, layers, None
+      return final_carry, layers, None, out_indexer_state
     else:
       params = maxtext_utils_nnx.nnx_ensure_scan_leading_axis(params, length)
       state = maxtext_utils_nnx.nnx_ensure_scan_leading_axis(state, length)
+
+      if use_deferred_norm_grad:
+        defer_targets = {
+            ("pre_self_attention_layer_norm", "scale"),
+            ("post_self_attention_layer_norm", "scale"),
+        }
+        if getattr(self.config, "use_fused_qkv_kernel", False):
+          defer_targets.add(("self_attention", "query_norm", "scale"))
+          defer_targets.add(("self_attention", "key_norm", "scale"))
+        params = _wrap_deferred_norm_scales(params, defer_targets, self.mesh, defer_psum_axes)
 
       if use_forced_routing:
         scan_xs = (params, state, forced_routed_experts_scanned)
       else:
         scan_xs = (params, state)
-      final_carry, scanned_state = jax.lax.scan(layer_fn_wrapped, x_in, scan_xs, unroll=unroll)
+      if use_dspark_slots:
+        scan_xs = scan_xs + (dspark_target_slots_scanned,)
+      if use_qwag_amax:
+        scan_xs = scan_xs + (qwag_amax_fn(params),)
+      scan_res_carry, scanned_state = jax.lax.scan(layer_fn_wrapped, init_scan_carry, scan_xs, unroll=unroll)
       returned_kv_stacked = None
+
+      if track_indexer_state:
+        final_carry, out_indexer_state, _ = scan_res_carry
+      else:
+        final_carry = scan_res_carry
+        out_indexer_state = None
 
       # Move the scan axis to each variable's param_scan_axis and restore its name
       # in the sharding metadata. jax.lax.scan emits it at position 0.
       scanned_state = maxtext_utils_nnx.nnx_add_and_sync_scan_axis(scanned_state, metadata_axis_name)
-
-      returned_kv_stacked = None
 
     if dynamic_graph_init:
       # If graph changed, we need to merge with the new graphdef.
@@ -1486,10 +2106,17 @@ class NNXDecoder(nnx.Module):
       nnx.update(layers, clean_state)
       out_layers = layers
 
-    return final_carry, out_layers, returned_kv_stacked if use_kv else None
+    return final_carry, out_layers, returned_kv_stacked if use_kv else None, out_indexer_state
 
   def _apply_layers_sequentially_prefetch(
-      self, layers, x_in, *args, length: int, skip_block_remat: bool = False, **kwargs
+      self,
+      layers,
+      x_in,
+      *args,
+      length: int,
+      skip_block_remat: bool = False,
+      metadata_axis_name: str = "layers",
+      **kwargs,
   ):
     """Runs the scanned layer stack with FSDP weight prefetching (see `fsdp_prefetch`).
 
@@ -1502,7 +2129,7 @@ class NNXDecoder(nnx.Module):
         "mesh": self.mesh,
         "config": self.config,
         "remat_policy": self.get_remat_policy(),
-        "prevent_cse": maxtext_utils.should_prevent_cse_in_remat(self.config),
+        "prevent_cse": maxtext_utils.should_prevent_cse_in_scanned_layer_remat(self.config),
     }
     stages = fsdp_prefetch_inhomogeneous.sublayer_stages(layers)
     if stages is not None:
@@ -1510,7 +2137,38 @@ class NNXDecoder(nnx.Module):
           layers, stages, x_in, *args, **prefetch_kwargs, **kwargs
       )
     return fsdp_prefetch.apply_layers_with_fsdp_prefetch(
-        layers, x_in, *args, skip_block_remat=skip_block_remat, **prefetch_kwargs, **kwargs
+        layers,
+        x_in,
+        *args,
+        skip_block_remat=skip_block_remat,
+        metadata_axis_name=metadata_axis_name,
+        **prefetch_kwargs,
+        **kwargs,
+    )
+
+  def _deepseek_moe_qwag_amax_fn(self):
+    """With dynamic QWAG, returns the per-layer (wi_0, wi_1, wo) amax fn for the DeepSeek MoE stack, else None."""
+    cfg = self.config
+    if moe_qwag_flag(cfg) is None or not quantizations.is_dynamic_qwag_calibration(
+        cfg.weight_quantization_calibration_method
+    ):
+      return None
+    # The precompute reads the stored params. Fall back to RoutedMoE's per-layer amax when it transforms the weights
+    # first (fp8 storage, fake quant, sparsity), when the MoE call does not take the amax (mHC), or when the params
+    # are on the host (the scan moves them to the device one layer at a time).
+    if (
+        cfg.fp8_moe
+        or getattr(cfg, "moe_quant_dtype", "bf16") != "bf16"
+        or is_fp8_dtype(get_weight_dtype(cfg, "routed_experts"))
+        or cfg.fp8_moe_fake_quant
+        or getattr(cfg, "moe_fake_quant_dtype", "bf16") != "bf16"
+        or (cfg.weight_sparsity_n and cfg.weight_sparsity_m)
+        or cfg.mhc_expansion_rate > 1
+        or cfg.parameter_memory_host_offload
+    ):
+      return None
+    return lambda params: moe.scanned_qwag_weight_amax(
+        params["DeepSeekMoeBlock_0"]["MoeBlock_0"], cfg.dtype, cfg.moe_weight_quantization_granularity
     )
 
   def get_decoder_layers(self):
@@ -1541,7 +2199,10 @@ class NNXDecoder(nnx.Module):
         DecoderBlockType.SIMPLE: [simple_layer.SimpleDecoderLayer],
         DecoderBlockType.SIMPLE_MLP: [simple_layer.SimpleMlpDecoderLayer],
         DecoderBlockType.DEEPSEEK: get_deepseek(),
+        DecoderBlockType.GLM5: [glm5.GLMDenseLayer, glm5.GLMMoELayer],
         DecoderBlockType.DEEPSEEK4: get_scannable(deepseek4.DeepSeek4DecoderLayer, deepseek4.DeepSeek4ScannableBlock),
+        # DeepSeek-V4.1 builds its own (heterogeneous) layer stacks in `_init_deepseek41_layers`.
+        DecoderBlockType.DEEPSEEK41: [deepseek41.DeepSeek41DecoderLayer],
         DecoderBlockType.GPT_OSS: get_scannable(gpt_oss.GptOssDecoderLayer, gpt_oss.GptOssScannableBlock),
         DecoderBlockType.QWEN3_NEXT: get_scannable(qwen3.Qwen3NextDecoderLayer, qwen3.Qwen3NextScannableBlock),
         DecoderBlockType.QWEN3_5: get_scannable(qwen3_5.Qwen3_5DecoderLayer, qwen3_5.Qwen3_5ScannableBlock),
@@ -1551,6 +2212,9 @@ class NNXDecoder(nnx.Module):
         DecoderBlockType.WEAVER: [weaver.WeaverMoTDecoderLayer],
         DecoderBlockType.MING: get_scannable(ming.MingDecoderLayer, ming.MingScannableBlock),
         DecoderBlockType.HY4: get_scannable(hy4.Hy4DecoderLayer, hy4.Hy4ScannableBlock),
+        DecoderBlockType.KIMI_LINEAR: [kimi_k3.KimiK3DecoderLayer],
+        DecoderBlockType.MUSE_SPARK: get_scannable(muse_spark.MuseSparkDecoderLayer, muse_spark.MuseSparkScannableBlock),
+        DecoderBlockType.MUIR: [muir.MuirDecoderLayer],
     }
 
     if cfg.decoder_block not in layer_map:
@@ -1558,6 +2222,8 @@ class NNXDecoder(nnx.Module):
 
     return layer_map[cfg.decoder_block]
 
+  # Keep MLP remat names in minimal_policy and get_remat_policy in sync with
+  # `_REMAT_PRESET_MLP_NAMES` in configs/types.py.
   def minimal_policy(self, with_context=False, with_quantization=False):
     """Helper for creating minimal checkpoint policies."""
     names = [
@@ -1575,14 +2241,68 @@ class NNXDecoder(nnx.Module):
     if with_context:
       names.append("context")
     if with_quantization:
-      names.append("quantization")
+      names.append("te_quantized_operands")
     return jax.checkpoint_policies.save_only_these_names(*names)
+
+  def _effective_remat_policy(self):
+    """Returns `remat_policy_override` when set, otherwise `config.remat_policy`."""
+    override = getattr(self, "remat_policy_override", None)
+    if override is None:
+      return self.config.remat_policy
+    return override
+
+  def _remat_enabled(self) -> bool:
+    """Returns whether decoder layers are wrapped in `jax.checkpoint`.
+
+    `get_remat_policy()` returns `None` both when remat is off (`remat_policy=none`, which pyconfig
+    turns into `None`) and for `remat_policy=full`, where `None` is `jax.checkpoint`'s full-remat
+    policy. So callers cannot tell the two apart from the policy alone.
+    """
+    remat_policy = self._effective_remat_policy()
+    return bool(remat_policy) and remat_policy != "none"
+
+  def _get_scan_safe_remat_policy(self):
+    """Returns a remat policy keeping offloaded residuals on device across trip-count-one scans."""
+    remat_policy = self._effective_remat_policy()
+    if not remat_policy or remat_policy == "none":
+      return None
+    # Offloaded residuals cannot cross the trip-count-one boundary, so keep them on device.
+    policy_cfg = types.SimpleNamespace(
+        moe_ring_pipeline_mode=self.config.moe_ring_pipeline_mode,
+        remat_policy=remat_policy,
+        tensors_on_device=self.config.tensors_on_device,
+        tensors_to_offload=self.config.tensors_to_offload,
+        context_parallel_attention_load_balance_hoist_ids=self.config.context_parallel_attention_load_balance_hoist_ids,
+    )
+    save_names, offload_names = maxtext_utils.get_save_and_offload_names(policy_cfg)
+    if offload_names:
+      log_key = (remat_policy, tuple(offload_names))
+      if getattr(self, "_logged_scan_safe_offload_key", None) != log_key:
+        self._logged_scan_safe_offload_key = log_key
+        max_logging.log(f"Per-layer scan remat ({remat_policy}): keeping offloaded residuals on device: {offload_names}")
+    if save_names or offload_names:
+      return jax.checkpoint_policies.save_only_these_names(*(save_names + offload_names))
+    return self.get_remat_policy()
+
+  def _sync_remat_policy_override(self, *blocks: nnx.Module) -> None:
+    """Propagates `remat_policy_override` (or clears stale overrides) onto child blocks."""
+    override = getattr(self, "remat_policy_override", None)
+    if override is None:
+      policy_fn = None
+      scan_safe_fn = None
+    else:
+      policy_fn = self.get_remat_policy()
+      scan_safe_fn = self._get_scan_safe_remat_policy()
+    for block in blocks:
+      block.remat_policy_override = override
+      block.remat_policy_fn_override = policy_fn
+      block.scan_safe_remat_policy_fn_override = scan_safe_fn
 
   def get_remat_policy(self):
     """Get remat policy for jax.checkpoint."""
     policy = None
     cfg = self.config
-    remat_policy = getattr(self, "remat_policy_override", None) or cfg.remat_policy
+    remat_policy = self._effective_remat_policy()
     if remat_policy and remat_policy != "none":
       if remat_policy in {"minimal_with_context", "minimal_flash"}:
         if remat_policy == "minimal_flash":
@@ -1645,40 +2365,11 @@ class NNXDecoder(nnx.Module):
             "kv_proj",
             "qkv_proj",
         )
-      elif remat_policy == "qkv_proj_offloaded":
+      elif remat_policy in {"qkv_proj_offloaded", "minimal_offloaded", "custom"}:
+        save_names, offload_names = maxtext_utils.get_save_and_offload_names(cfg)
         policy = jax.checkpoint_policies.save_and_offload_only_these_names(
-            names_which_can_be_saved=[],
-            names_which_can_be_offloaded=[
-                "query_proj",
-                "value_proj",
-                "key_proj",
-                "kv_proj",
-            ],
-            offload_src="device",
-            offload_dst="pinned_host",
-        )
-      elif remat_policy == "minimal_offloaded":
-        policy = jax.checkpoint_policies.save_and_offload_only_these_names(
-            names_which_can_be_saved=[],
-            names_which_can_be_offloaded=[
-                "query_proj",
-                "value_proj",
-                "key_proj",
-                "kv_proj",
-                "qkv_proj",
-                "out_proj",
-                "mlpwi_0",
-                "mlpwi_1",
-                "mlpwi",
-                "mlpwo",
-            ],
-            offload_src="device",
-            offload_dst="pinned_host",
-        )
-      elif remat_policy == "custom":
-        policy = jax.checkpoint_policies.save_and_offload_only_these_names(
-            names_which_can_be_saved=cfg.tensors_on_device,
-            names_which_can_be_offloaded=cfg.tensors_to_offload,
+            names_which_can_be_saved=save_names,
+            names_which_can_be_offloaded=offload_names,
             offload_src="device",
             offload_dst="pinned_host",
         )
@@ -1687,6 +2378,12 @@ class NNXDecoder(nnx.Module):
       else:
         assert remat_policy == "full", "Remat policy needs to be on list of remat policies"
         policy = None
+      if cfg.moe_ring_pipeline_mode == "combine_per_chunk" and remat_policy not in {
+          "qkv_proj_offloaded",
+          "minimal_offloaded",
+          "custom",
+      }:
+        policy = _save_moe_combine_order_policy(policy)
     return policy
 
   def get_norm_layer(self, num_features: int, rngs: nnx.Rngs):
@@ -1698,6 +2395,8 @@ class NNXDecoder(nnx.Module):
         DecoderBlockType.MIXTRAL,
         DecoderBlockType.DEEPSEEK,
         DecoderBlockType.DEEPSEEK4,
+        DecoderBlockType.GLM5,
+        DecoderBlockType.DEEPSEEK41,
         DecoderBlockType.GEMMA,
         DecoderBlockType.GEMMA2,
         DecoderBlockType.GEMMA3,
@@ -1715,6 +2414,8 @@ class NNXDecoder(nnx.Module):
         DecoderBlockType.ENVY,
         DecoderBlockType.MING,
         DecoderBlockType.HY4,
+        DecoderBlockType.KIMI_LINEAR,
+        DecoderBlockType.MUIR,
     }:
       return functools.partial(
           RMSNorm,
@@ -1739,6 +2440,14 @@ class NNXDecoder(nnx.Module):
           normalizations.Qwen3NextRMSNorm,
           num_features=num_features,
           shard_mode=self.config.shard_mode,
+          rngs=rngs,
+      )
+    elif self.config.decoder_block == DecoderBlockType.MUSE_SPARK:
+      return functools.partial(
+          muse_spark.MuseSparkRMSNorm,
+          num_features=num_features,
+          shard_mode=self.config.shard_mode,
+          with_scale=True,
           rngs=rngs,
       )
     else:
@@ -1780,10 +2489,11 @@ class NNXDecoder(nnx.Module):
       audio_masks = multimodal_input.audio_masks
 
       if image_embeddings is not None and cfg.use_multimodal:
-        if cfg.model_name in {
+        if cfg.vision_encoder_block == VisionEncoderBlockType.DEEPSEEK41 or cfg.model_name in {
             "gemma3-4b",
             "gemma3-12b",
             "gemma3-27b",
+            "gemma4-12b",
             "gemma4-26b",
             "gemma4-31b",
             "gemma4-e2b",
@@ -1804,11 +2514,23 @@ class NNXDecoder(nnx.Module):
             "weaver-mini",
             "weaver-max",
         }:
+          image_grids = getattr(multimodal_input, "image_grids", None)
+          if cfg.vision_encoder_block == VisionEncoderBlockType.DEEPSEEK41 and image_grids is not None:
+            from maxtext.models import deepseek41_vision  # pylint: disable=import-outside-toplevel
+
+            token_masks = deepseek41_vision.compute_image_span_mask(
+                image_grids,
+                span_len_max=image_embeddings.shape[-2],
+                downsample_ratio=cfg.ds41_vision_downsample_ratio,
+                image_masks=image_masks,
+            )
+          else:
+            token_masks = image_masks
           y = mm_utils.merge_mm_embeddings(
               text_embeddings=y,
               multimodal_embeddings=image_embeddings,
               mask=bidirectional_mask,
-              token_masks=image_masks,
+              token_masks=token_masks,
           )
         else:
           raise ValueError(f"Unsupported model_name for multimodal: {cfg.model_name}")
@@ -1866,7 +2588,10 @@ class NNXDecoder(nnx.Module):
       # `token_embedder` is outside the scanned decoder loop; wrap `.at[inputs].get(...)` so its
       # backward FSDP gradient reduction uses an explicit SparseCore `reduce-scatter`.
       lookup_fn = functools.partial(fsdp_prefetch.explicit_fsdp_embed_lookup, mesh=self.mesh)
-    return shared_embedding(decoder_input_tokens.astype("int32"), model_mode=model_mode, lookup_fn=lookup_fn)
+    y = shared_embedding(decoder_input_tokens.astype("int32"), model_mode=model_mode, lookup_fn=lookup_fn)
+    if self.is_muse_spark:
+      y = self.embed_norm(y)
+    return y
 
   def _reduce_mhc_streams(self, y):
     """Collapses a 4D mHC hidden state down to 3D.
@@ -1972,6 +2697,9 @@ class NNXDecoder(nnx.Module):
     if cfg.logits_via_embedding:
       # Use the transpose of embedding matrix for logit transform.
       embedding_table = shared_embedding.embedding[...]
+      if cfg.distill_fused_lm_head and model_mode == MODEL_MODE_TRAIN:
+        # Distillation computes the logits from (hidden states, embedding table) in sequence chunks.
+        return (y, embedding_table)
       attend_dtype = jnp.float32 if cfg.logits_dot_in_fp32 else cfg.dtype
       # Release the head's input and embedding cotangents together, so the backward pass does not keep
       # the [batch, length, vocab] dlogits alive until the embedding-gradient matmul (see max_utils.tie_cotangents).
@@ -2007,6 +2735,11 @@ class NNXDecoder(nnx.Module):
         )
       else:
         logits = self.logits_dense(y, out_sharding=out_sharding, kernel_all_gather_fn=kernel_all_gather_fn)
+      if self.is_muse_spark:
+        logits = logits * cfg.muse_spark_output_multiplier
+      if cfg.final_logits_soft_cap:
+        logits = logits / cfg.final_logits_soft_cap
+        logits = jnp.tanh(logits) * cfg.final_logits_soft_cap
 
     if self.config.cast_logits_to_fp32:
       logits = logits.astype(jnp.float32)
@@ -2153,6 +2886,7 @@ class NNXDecoder(nnx.Module):
       forced_routed_experts: jnp.ndarray | None = None,
       decoder_input_embeddings=None,
       skip_lm_head: bool = False,
+      capture_dspark_targets: bool = False,
   ):
     cfg = self.config
     assert decoder_input_tokens.ndim == 2  # [batch, len]
@@ -2199,7 +2933,8 @@ class NNXDecoder(nnx.Module):
 
     if hasattr(cfg, "mhc_expansion_rate"):
       mhc_expand, _ = mhc.get_functions(cfg.mhc_expansion_rate)
-      if cfg.mhc_expansion_rate > 1:
+      # DeepSeek-V4.1 expands to hyper-connection copies inside `_apply_deepseek41_layers`.
+      if cfg.mhc_expansion_rate > 1 and not self.is_deepseek41:
         # (batch, length, emb_dim) --> (batch, length, mhc_expansion_rate, emb_dim)
         y = mhc_expand(y)
 
@@ -2230,7 +2965,12 @@ class NNXDecoder(nnx.Module):
     if forced_routed_experts is not None:
       layer_kwargs["forced_routed_experts"] = forced_routed_experts
 
+    dspark_main_hidden = None
     if getattr(cfg, "using_pipeline_parallelism", False):
+      if capture_dspark_targets:
+        raise ValueError("capture_dspark_targets=True is not supported with pipeline parallelism.")
+      if cfg.enable_batch_split:
+        batch_split.warn_fallback("the pipeline-parallel stages", "pipeline parallelism is not supported")
       logical_partition_spec = (
           self.pipeline_module.get_weight_sharding()
           if (cfg.pipeline_fsdp_ag_once or cfg.pipeline_fsdp_ag_per_repeat)
@@ -2341,7 +3081,32 @@ class NNXDecoder(nnx.Module):
                   kv_caches[kv_idx] = out[1]
 
     else:
-      if self.is_gemma4_small:
+      if self.is_deepseek41:
+        if model_mode == MODEL_MODE_AUTOREGRESSIVE or previous_chunk is not None or kv_caches is not None:
+          # The DeepSeek-V4.1 layers keep no KV cache yet: a decode step or a later prefill chunk would silently
+          # attend only to its own tokens.
+          raise NotImplementedError("deepseek41 supports training and single-shot prefill only (no KV cache yet).")
+        if cfg.enable_batch_split and not cfg.scan_layers:
+          batch_split.warn_fallback("the DeepSeek-V4.1 layers", "requires scan_layers=True")
+        ds41_image_mask = bidirectional_mask if cfg.use_multimodal else None
+        ds41_out = self._apply_deepseek41_layers(
+            y,
+            decoder_positions,
+            decoder_input_tokens,
+            decoder_segment_ids,
+            image_mask=ds41_image_mask,
+            forced_routed_experts=forced_routed_experts,
+            capture_dspark_targets=capture_dspark_targets,
+        )
+        if capture_dspark_targets:
+          y, dspark_main_hidden = ds41_out
+        else:
+          y = ds41_out
+      elif capture_dspark_targets:
+        raise ValueError("capture_dspark_targets=True is only supported for decoder_block='deepseek41'.")
+      elif self.is_gemma4_small:
+        if cfg.enable_batch_split:
+          batch_split.warn_fallback("the small Gemma4 layers", "they are dense (no MoE)")
         y, kv_caches = self._apply_gemma4_small_layers(
             y,
             decoder_input_tokens,
@@ -2355,7 +3120,7 @@ class NNXDecoder(nnx.Module):
             previous_chunk=previous_chunk,
             slot=slot,
         )
-      elif cfg.scan_layers:
+      elif cfg.scan_layers and not self.is_kimi_linear:  # Kimi-K3 scans inside _apply_kimi_layers.
         if self.is_deepseek:
           if cfg.engram_layers:
             common_kwargs = {
@@ -2382,7 +3147,42 @@ class NNXDecoder(nnx.Module):
                 *layer_args,
                 **common_kwargs,
             )
+          elif cfg.use_index_share:
+            y, self.dense_layers, _, cached_indexer_state = self._run_layers_sequentially(
+                self.dense_layers,
+                y,
+                *layer_args,
+                length=cfg.first_num_dense_layers,
+                track_indexer_state=True,
+                start_layer_idx=0,
+                cached_indexer_state=None,
+                scan_model_mode=model_mode,
+                **layer_kwargs,
+            )
+
+            num_moe = cfg.num_decoder_layers - cfg.first_num_dense_layers
+
+            y, self.moe_layers, _, _ = self._run_layers_sequentially(
+                self.moe_layers,
+                y,
+                *layer_args,
+                length=num_moe,
+                qwag_amax_fn=self._deepseek_moe_qwag_amax_fn(),
+                track_indexer_state=True,
+                start_layer_idx=cfg.first_num_dense_layers,
+                cached_indexer_state=cached_indexer_state,
+                scan_model_mode=model_mode,
+                **layer_kwargs,
+            )
           else:
+            if getattr(cfg, "enable_batch_split", False) and cfg.shard_mode == ShardMode.EXPLICIT and y.ndim == 3:
+              y = sharding.maybe_shard_with_logical(
+                  y,
+                  ("activation_batch", "activation_norm_length", "activation_embed"),
+                  self.mesh,
+                  cfg.shard_mode,
+                  debug_sharding=cfg.debug_sharding,
+              )
             y, self.dense_layers, _ = self._apply_layers_sequentially(
                 self.dense_layers,
                 y,
@@ -2425,6 +3225,7 @@ class NNXDecoder(nnx.Module):
                   y,
                   *layer_args,
                   length=num_moe,
+                  qwag_amax_fn=self._deepseek_moe_qwag_amax_fn(),
                   **layer_kwargs,
               )
 
@@ -2464,6 +3265,8 @@ class NNXDecoder(nnx.Module):
           y = self._apply_ming_scanned_blocks(y, layer_args, layer_kwargs)
         elif self.is_hy4:
           y = self._apply_hy4_scanned_blocks(y, layer_args, layer_kwargs)
+        elif self.is_muse_spark:
+          y = self._apply_muse_spark_scanned_blocks(y, layer_args, layer_kwargs, kv_caches=kv_caches)
         else:
           cycle_interval = cfg.inhomogeneous_layer_cycle_interval
           scan_length = int(cfg.num_decoder_layers / cycle_interval)
@@ -2498,15 +3301,29 @@ class NNXDecoder(nnx.Module):
             # Pass the kv_caches list directly to avoid copying in jnp.stack,
             # which breaks vLLM PagedAttention in-place memory updates.
             # The _apply_layers_sequentially function will handle it by statically unrolling.
+            group_kv_caches_per_block = cfg.decoder_block in _SCANNED_BLOCKS_WITH_PER_LAYER_KV_CACHES
+            if group_kv_caches_per_block:
+              # vLLM hands over one cache per decoder layer, but a scan iteration runs a whole block of
+              # `cycle_interval` layers: the flat list would give block i only `kv_caches[i]`. Hand each block a
+              # tuple of its own layers' caches instead, and write the updated caches back to the flat list below.
+              scanned_kv_caches = maxtext_utils.prepare_kv_caches_for_scan(
+                  kv_caches, scan_length, cycle_interval, stack=False
+              )
+            else:
+              scanned_kv_caches = kv_caches
             y, self.layers, _ = self._apply_layers_sequentially(
                 self.layers,
                 y,
                 *layer_args,
                 length=scan_length,
-                kv_caches_stacked=kv_caches,
+                kv_caches_stacked=scanned_kv_caches,
                 **layer_kwargs,
             )
             # kv_caches list is updated in-place inside _apply_layers_sequentially
+            if group_kv_caches_per_block:
+              maxtext_utils.update_kv_caches_after_scan(
+                  kv_caches, scanned_kv_caches, scan_length, cycle_interval, stacked=False
+              )
           else:
             y, self.layers, _ = self._apply_layers_sequentially(
                 self.layers,
@@ -2516,12 +3333,28 @@ class NNXDecoder(nnx.Module):
                 forced_routed_experts_scanned=forced_routed_experts_scanned,
                 **layer_kwargs,
             )
+      elif self.is_kimi_linear:
+        if cfg.enable_batch_split and not cfg.scan_layers:
+          batch_split.warn_fallback("the Kimi-Linear layers", "requires scan_layers=True")
+        y, kv_caches = self._apply_kimi_layers(
+            y,
+            decoder_segment_ids,
+            decoder_positions,
+            deterministic,
+            model_mode,
+            kv_caches=kv_caches,
+            attention_metadata=attention_metadata,
+            previous_chunk=previous_chunk,
+            slot=slot,
+        )
       else:
         prevent_cse = maxtext_utils.should_prevent_cse_in_remat(cfg)
         dynamic_graph_init = bool(getattr(self, "disable_quant_stats_update", False))
 
         def pure_layer_fn(graphdef_in, state_in, y_in, kv_in, valid_kwargs):
           if cfg.parameter_memory_host_offload:
+            # Order this layer's host->device weight copy after the previous layer's output.
+            y_in, state_in = jax.lax.optimization_barrier((y_in, state_in))
             state_in = jax.tree.map(
                 lambda x: jax.device_put(x, max_utils.device_space()),
                 state_in,
@@ -2529,17 +3362,58 @@ class NNXDecoder(nnx.Module):
           merged_layer = nnx.merge(graphdef_in, state_in)
           layer_out = merged_layer(y_in, *layer_args, kv_cache=kv_in, **valid_kwargs)
           out_y, out_kv = layer_out[:2]
-          out_indexer_mask = layer_out[2] if len(layer_out) > 2 else None
-          state_out = nnx.state(merged_layer)
-
+          out_layer_aux = layer_out[2] if len(layer_out) > 2 else None
           if dynamic_graph_init:
             new_graphdef, _, _ = nnx.split(merged_layer, nnx.Param, ...)
-            return out_y, out_kv, out_indexer_mask, state_out, new_graphdef
-          else:
-            return out_y, out_kv, out_indexer_mask, state_out, graphdef_in
+            return out_y, out_kv, out_layer_aux, nnx.state(merged_layer), new_graphdef
+          # Params are not modified by the forward pass; only return the non-Param state.
+          return out_y, out_kv, out_layer_aux, nnx.state(merged_layer, nnx.Not(nnx.Param)), graphdef_in
 
         checkpointed_fn = jax.checkpoint(pure_layer_fn, policy=policy, prevent_cse=prevent_cse)
-        prev_indexer_mask = None
+        prev_layer_aux = None
+
+        def remat_layer_as_scan(layer, y, current_kwargs):
+          """Applies one rematerialized layer as a length-1 `jax.lax.scan` (`remat_unscanned_layers_with_scan`).
+
+          Each unrolled layer becomes its own while loop, which XLA does not merge or CSE across layers, so
+          rematerialization stays per layer as with `scan_layers=True`. The XLA metadata keeps XLA from
+          simplifying the trip-count-1 loop away.
+
+          Args:
+            layer: Unscanned decoder layer module to execute.
+            y: Hidden-state input tensor for this layer.
+            current_kwargs: Keyword arguments forwarded to `layer`.
+
+          Returns:
+            Output hidden-state tensor produced by `layer`.
+          """
+          graphdef_p, params, non_params = nnx.split(layer, nnx.Param, ...)
+          # Params are scan xs, not carry: a carried param would be a loop output, so a host-offloaded layer
+          # would be materialized on device (or copied back to host) around the loop on every step.
+          params_xs = jax.tree.map(lambda x: x[None], params)
+          non_params_xs = jax.tree.map(lambda x: x[None], non_params)
+
+          def body(y_c, slice_xs):
+            params_c, non_params_slice = slice_xs
+            if cfg.parameter_memory_host_offload:
+              # Stream this layer's weights host->device only once the previous layer's output exists, so that
+              # XLA cannot hoist all layers' copies ahead of compute (which keeps every layer resident in HBM).
+              y_c, params_c = jax.lax.optimization_barrier((y_c, params_c))
+              params_c = jax.tree.map(lambda x: jax.device_put(x, max_utils.device_space()), params_c)
+            merged = nnx.merge(graphdef_p, params_c, non_params_slice)
+            out_y = merged(y_c, *layer_args, kv_cache=None, **current_kwargs)[0]
+            _, _, new_non_params = nnx.split(merged, nnx.Param, ...)
+            return out_y, new_non_params
+
+          ckpt_body = jax.checkpoint(body, policy=policy, prevent_cse=prevent_cse)
+          with xla_metadata.set_xla_metadata(**{"skip-simplify-while-loops_trip-count-one": "true"}):
+            y, stacked_non_params = jax.lax.scan(ckpt_body, y, (params_xs, non_params_xs), length=1)
+          return y, jax.tree.map(lambda x: x[0], stacked_non_params), graphdef_p
+
+        # Block-boundary features for distillation: with unscanned layers, the decoder output of the layers in
+        # distill_layer_indices (all layers if unset) is sown as "block_boundary_activations".
+        boundary_feature_layers = self._resolve_boundary_feature_layers()
+        boundary_features: dict[int, jax.Array] = {}
 
         for lyr in range(cfg.num_decoder_layers):
           if self.is_deepseek:
@@ -2616,14 +3490,25 @@ class NNXDecoder(nnx.Module):
             )
 
           if self.is_hy4:
-            current_kwargs["prev_indexer_mask"] = prev_indexer_mask
+            current_kwargs["prev_indexer_mask"] = prev_layer_aux
+          elif cfg.use_index_share:
+            current_kwargs["cached_indexer_state"] = prev_layer_aux
 
-          if cfg.remat_policy != "none":
-            y, kv_cache, prev_indexer_mask, new_state, new_graphdef = checkpointed_fn(
+          if (
+              cfg.remat_unscanned_layers_with_scan
+              and self._remat_enabled()
+              and not dynamic_graph_init
+              and kv_cache is None
+              and not self.is_hy4
+              and not cfg.use_index_share
+          ):
+            y, new_state, new_graphdef = remat_layer_as_scan(layer, y, current_kwargs)
+          elif self._remat_enabled():
+            y, kv_cache, prev_layer_aux, new_state, new_graphdef = checkpointed_fn(
                 graphdef, state, y, kv_cache, current_kwargs
             )
           else:
-            y, kv_cache, prev_indexer_mask, new_state, new_graphdef = pure_layer_fn(
+            y, kv_cache, prev_layer_aux, new_state, new_graphdef = pure_layer_fn(
                 graphdef, state, y, kv_cache, current_kwargs
             )
 
@@ -2660,6 +3545,11 @@ class NNXDecoder(nnx.Module):
             visual_embeds = deepstack_visual_embeds[lyr]
             if bidirectional_mask is not None and visual_embeds is not None:
               y = deepstack_process(y, bidirectional_mask, visual_embeds)
+
+          if lyr in boundary_feature_layers:
+            boundary_features[lyr] = y
+
+        self._sow_boundary_features(boundary_feature_layers, boundary_features)
 
     assert isinstance(y, jax.Array)
 
@@ -2718,30 +3608,52 @@ class NNXDecoder(nnx.Module):
 
     expert_indices = None
     try:
+      if self.is_muse_spark and cfg.scan_layers:
+        num_prefix_layers, num_blocks = muse_spark.scan_layout(cfg)
+        expert_indices_list = []
+        for i in range(num_prefix_layers):
+          lyr = getattr(self, f"layers_{i}", None)
+          moe_blk = getattr(lyr, "moe_block", None)
+          if moe_blk is not None and hasattr(moe_blk, "selected_experts"):
+            expert_indices_list.append(jnp.expand_dims(moe_blk.selected_experts[...], axis=0))
+        if num_blocks > 0 and hasattr(self, "scanned_blocks"):
+          cycle_experts = [
+              getattr(self.scanned_blocks, f"layers_{sub_id}").moe_block.selected_experts[...]
+              for sub_id in range(cfg.inhomogeneous_layer_cycle_interval)
+              if hasattr(getattr(self.scanned_blocks, f"layers_{sub_id}").moe_block, "selected_experts")
+          ]
+          if cycle_experts:
+            stacked = jnp.stack(cycle_experts, axis=1)
+            expert_indices_list.append(jnp.reshape(stacked, (-1,) + stacked.shape[2:]))
+        if expert_indices_list:
+          expert_indices = jnp.concatenate(expert_indices_list, axis=0)
+      else:
 
-      def _path_sort_key(path):
-        key = []
-        for part in path:
-          nums = re.findall(r"\d+", str(part))
-          key.append(int(nums[0]) if nums else str(part))
-        return tuple(key)
+        def _path_sort_key(path):
+          key = []
+          for part in path:
+            nums = re.findall(r"\d+", str(part))
+            key.append(int(nums[0]) if nums else str(part))
+          return tuple(key)
 
-      intermediates = nnx.state(self, nnx.Intermediate)
-      flat_items = [
-          (path, val.value if hasattr(val, "value") else val)
-          for path, val in intermediates.flat_state()
-          if path and str(path[-1]) == "selected_experts"
-      ]
-      flat_items.sort(key=lambda item: _path_sort_key(item[0]))
-      expert_indices_list = [v for _, v in flat_items]
-      if expert_indices_list:
-        # Scanned blocks already carry a leading layer axis (3D); sequential
-        # layers are 2D and need that axis added before concatenating.
-        expert_indices_list = [v if v.ndim == 3 else jnp.expand_dims(v, axis=0) for v in expert_indices_list]
-        expert_indices = jnp.concatenate(expert_indices_list, axis=0)
+        intermediates = nnx.state(self, nnx.Intermediate)
+        flat_items = [
+            (path, val.value if hasattr(val, "value") else val)
+            for path, val in intermediates.flat_state()
+            if path and str(path[-1]) == "selected_experts"
+        ]
+        flat_items.sort(key=lambda item: _path_sort_key(item[0]))
+        expert_indices_list = [v for _, v in flat_items]
+        if expert_indices_list:
+          # Scanned blocks already carry a leading layer axis (3D); sequential
+          # layers are 2D and need that axis added before concatenating.
+          expert_indices_list = [v if v.ndim == 3 else jnp.expand_dims(v, axis=0) for v in expert_indices_list]
+          expert_indices = jnp.concatenate(expert_indices_list, axis=0)
     except Exception:  # pylint: disable=broad-exception-caught
       expert_indices = None
 
+    if capture_dspark_targets:
+      return logits, hidden_state, dspark_main_hidden
     if expert_indices is not None:
       return logits, hidden_state, kv_caches, expert_indices
     return logits, hidden_state, kv_caches
@@ -2769,7 +3681,7 @@ class NNXDecoder(nnx.Module):
 
     # 1. Unrolled prefix layers (0, 1, 2)
     is_training = model_mode == MODEL_MODE_TRAIN
-    has_remat_policy = cfg.remat_policy is not None and cfg.remat_policy != "none"
+    has_remat_policy = self._remat_enabled()
     use_remat = is_training and has_remat_policy
     remat_policy_fn, prevent_cse = self._get_deepseek4_remat_policy_and_cse() if use_remat else (None, None)
     for layer_idx in range(num_hash_layers):
@@ -2801,6 +3713,7 @@ class NNXDecoder(nnx.Module):
     num_remaining_layers = cfg.num_decoder_layers - num_hash_layers
     num_full_blocks = num_remaining_layers // 2
     if num_full_blocks > 0 and hasattr(self, "scanned_blocks"):
+      self._sync_remat_policy_override(self.scanned_blocks)
       y, self.scanned_blocks, _ = self._apply_layers_sequentially(
           self.scanned_blocks,
           y,
@@ -2820,7 +3733,7 @@ class NNXDecoder(nnx.Module):
     """Applies Ming scanned decoder blocks: unrolled prefix layers, scanned full cycles, unrolled remainder."""
     cfg = self.config
     num_prefix_layers, num_blocks, remainder_start = ming.scan_layout(cfg)
-    use_remat = bool(cfg.remat_policy and cfg.remat_policy != "none")
+    use_remat = self._remat_enabled()
     policy = self.get_remat_policy() if use_remat else None
     prevent_cse = maxtext_utils.should_prevent_cse_in_remat(cfg) if use_remat else False
 
@@ -2865,7 +3778,7 @@ class NNXDecoder(nnx.Module):
     """Applies Hy4 scanned decoder blocks: unrolled prefix layers, scanned 4-layer cycles, unrolled remainder."""
     cfg = self.config
     num_prefix_layers, num_blocks, remainder_start = hy4.scan_layout(cfg)
-    use_remat = bool(cfg.remat_policy and cfg.remat_policy != "none")
+    use_remat = self._remat_enabled()
     policy = self.get_remat_policy() if use_remat else None
     prevent_cse = maxtext_utils.should_prevent_cse_in_remat(cfg) if use_remat else False
 
@@ -2906,6 +3819,99 @@ class NNXDecoder(nnx.Module):
 
     for layer_idx in range(remainder_start, cfg.num_decoder_layers):
       y, prev_indexer_mask = apply_unrolled_layer(getattr(self, f"layers_{layer_idx}"), y, prev_indexer_mask)
+
+    return y
+
+  def _apply_muse_spark_scanned_blocks(self, y, layer_args, layer_kwargs, kv_caches=None):
+    """Applies Muse-Spark scanned decoder blocks: unrolled prefix layers followed by scanned cycles."""
+    cfg = self.config
+    cycle = cfg.inhomogeneous_layer_cycle_interval
+    num_prefix_layers, num_blocks = muse_spark.scan_layout(cfg)
+    use_remat = self._remat_enabled()
+    policy = self.get_remat_policy() if use_remat else None
+    # The prefix layers below are checkpointed outside any scan, where CSE would undo the remat, so do
+    # not use `should_prevent_cse_in_remat` (which returns False whenever `scan_layers` is set).
+    prevent_cse = (
+        not (cfg.gradient_accumulation_steps > 1 and cfg.hardware in ("gpu", "gpu_multiprocess")) if use_remat else False
+    )
+    base_kwargs = dict(layer_kwargs)
+    routed_experts = base_kwargs.pop("forced_routed_experts", None)
+    if routed_experts is not None and kv_caches is not None and num_blocks > 0:
+      raise NotImplementedError(
+          "Forced routing is not supported together with externally-managed (vLLM) kv_caches in scanned layers."
+      )
+    fre_per_layer = (
+        forced_routed_experts_per_layer(routed_experts, cfg.num_decoder_layers) if routed_experts is not None else None
+    )
+
+    per_layer_metadata = None
+    per_block_kwargs = None
+    attention_metadata = base_kwargs.get("attention_metadata")
+    if kv_caches is not None and isinstance(attention_metadata, dict):
+      del base_kwargs["attention_metadata"]
+      per_layer_metadata = [layer_attention_metadata(attention_metadata, lyr) for lyr in range(cfg.num_decoder_layers)]
+      if num_blocks > 0:
+        scanned_metadata = per_layer_metadata[num_prefix_layers:]
+        per_block_kwargs = [
+            {"attention_metadata": block_metadata}
+            for block_metadata in maxtext_utils.prepare_kv_caches_for_scan(
+                scanned_metadata, num_blocks, cycle, stack=False
+            )
+        ]
+
+    def apply_unrolled_layer(layer, inputs, layer_idx: int):
+      kw = dict(base_kwargs)
+      if fre_per_layer is not None:
+        kw["forced_routed_experts"] = fre_per_layer[layer_idx]
+      if kv_caches is not None:
+        kw["kv_cache"] = kv_caches[layer_idx]
+      if per_layer_metadata is not None:
+        kw["attention_metadata"] = per_layer_metadata[layer_idx]
+      if use_remat and kv_caches is None:
+        decoder_segment_ids, decoder_positions, deterministic, model_mode = layer_args
+        out_y, out_kv = self._apply_layer_with_remat(
+            layer,
+            inputs,
+            policy,
+            prevent_cse,
+            decoder_segment_ids=decoder_segment_ids,
+            decoder_positions=decoder_positions,
+            deterministic=deterministic,
+            model_mode=model_mode,
+            **kw,
+        )
+      else:
+        out_y, out_kv = layer(inputs, *layer_args, **kw)
+      if kv_caches is not None and out_kv is not None:
+        kv_caches[layer_idx] = out_kv
+      return out_y
+
+    for layer_idx in range(num_prefix_layers):
+      y = apply_unrolled_layer(getattr(self, f"layers_{layer_idx}"), y, layer_idx)
+
+    if num_blocks > 0 and hasattr(self, "scanned_blocks"):
+      fre_scanned = None
+      if fre_per_layer is not None:
+        fre_scanned = jnp.reshape(
+            fre_per_layer[num_prefix_layers:],
+            (num_blocks, cycle) + fre_per_layer.shape[1:],
+        )
+      scanned_kv_slice = kv_caches[num_prefix_layers:] if kv_caches is not None else None
+      grouped_kv_caches = maxtext_utils.prepare_kv_caches_for_scan(scanned_kv_slice, num_blocks, cycle, stack=False)
+      y, self.scanned_blocks, _ = self._apply_layers_sequentially(
+          self.scanned_blocks,
+          y,
+          *layer_args,
+          length=num_blocks,
+          kv_caches_stacked=grouped_kv_caches,
+          metadata_axis_name="scanned_blocks",
+          forced_routed_experts_scanned=fre_scanned,
+          per_iteration_kwargs=per_block_kwargs,
+          **base_kwargs,
+      )
+      if scanned_kv_slice is not None:
+        maxtext_utils.update_kv_caches_after_scan(scanned_kv_slice, grouped_kv_caches, num_blocks, cycle, stacked=False)
+        kv_caches[num_prefix_layers:] = scanned_kv_slice
 
     return y
 
@@ -2961,10 +3967,14 @@ class NNXDecoder(nnx.Module):
           out_kv = None
         return out_y, out_kv, nnx.state(merged_layer)
 
-      checkpointed_gemma_fn = jax.checkpoint(pure_gemma_fn, policy=policy, prevent_cse=prevent_cse)
+      remainder_gemma_fn = (
+          jax.checkpoint(pure_gemma_fn, policy=policy, prevent_cse=prevent_cse)
+          if self._remat_enabled()
+          else pure_gemma_fn
+      )
 
       graphdef, state = nnx.split(self.layers_remainder)
-      y, updated_remainder_kv, new_state = checkpointed_gemma_fn(graphdef, state, y, remainder_kv)
+      y, updated_remainder_kv, new_state = remainder_gemma_fn(graphdef, state, y, remainder_kv)
       nnx.update(self.layers_remainder, new_state)
 
       if kv_caches is not None and updated_remainder_kv is not None:
@@ -3035,6 +4045,7 @@ class NNXDecoder(nnx.Module):
       remainder_attention_metadata = tuple(per_layer_metadata[num_scanned_layers:])
 
     if scan_length > 0:
+      self._sync_remat_policy_override(self.layers)
       grouped_kv_caches = maxtext_utils.prepare_kv_caches_for_scan(kv_caches, scan_length, block_length, stack=False)
       y, self.layers, _ = self._apply_layers_sequentially(
           self.layers,
@@ -3088,6 +4099,7 @@ class NNXDecoder(nnx.Module):
     # activations across iterations (memory + overlap knob).
     block_unroll = max(1, scan_length)
     if scan_length > 0:
+      self._sync_remat_policy_override(self.scanned_blocks)
       grouped_kv_caches = maxtext_utils.prepare_kv_caches_for_scan(
           kv_caches, scan_length, attention_pattern_length, stack=False
       )
@@ -3160,6 +4172,8 @@ class NNXDecoder(nnx.Module):
         return out_res[0], (out_res[1] if len(out_res) > 1 else None)
       return out_res, None
 
+    self._sync_remat_policy_override(block)
+
     if cfg.use_qwix_quantization or cfg.lora.lora_weight_qtype:
       call_kwargs = dict(layer_kwargs)
       if remainder_kv is not None:
@@ -3168,22 +4182,25 @@ class NNXDecoder(nnx.Module):
     else:
 
       def pure_block_fn(graphdef, state_in, y_in, kv_in):
-        merged_layer = nnx.merge(graphdef, state_in)
+        merged_layer = nnx.merge(graphdef, state_in, copy=True)
         call_kwargs = dict(layer_kwargs)
         if kv_in is not None:
           call_kwargs["kv_cache"] = kv_in
         out_y, out_kv = split_output(merged_layer(y_in, *layer_args, **call_kwargs))
-        nnx.pop(merged_layer, (nnx.RngState, nnx.Intermediate))
+        nnx.pop(merged_layer, nnx.RngState)
         return out_y, out_kv, nnx.state(merged_layer)
 
-      checkpointed_block_fn = jax.checkpoint(
-          pure_block_fn,
-          policy=self.get_remat_policy(),
-          prevent_cse=maxtext_utils.should_prevent_cse_in_remat(cfg),
-      )
+      if self._remat_enabled():
+        remainder_block_fn = jax.checkpoint(
+            pure_block_fn,
+            policy=self.get_remat_policy(),
+            prevent_cse=maxtext_utils.should_prevent_cse_in_remat(cfg),
+        )
+      else:
+        remainder_block_fn = pure_block_fn
 
       graphdef, state = nnx.split(block)
-      y, updated_remainder_kv, new_state = checkpointed_block_fn(graphdef, state, y, remainder_kv)
+      y, updated_remainder_kv, new_state = remainder_block_fn(graphdef, state, y, remainder_kv)
       nnx.update(block, new_state)
 
     if kv_caches is not None and updated_remainder_kv is not None:
@@ -3191,6 +4208,29 @@ class NNXDecoder(nnx.Module):
         kv_caches[start_idx + offset] = updated_item
 
     return y
+
+  def _resolve_boundary_feature_layers(self) -> list[int]:
+    """Returns validated layer indices to sow as `block_boundary_activations`."""
+    cfg = self.config
+    if cfg.distill_beta <= 0.0:
+      return []
+    if cfg.distill_layer_indices is None:
+      return list(range(cfg.num_decoder_layers))
+    layers = list(cfg.distill_layer_indices)
+    for idx in layers:
+      if not 0 <= idx < cfg.num_decoder_layers:
+        raise ValueError(f"distill_layer_indices entry {idx} is out of range for {cfg.num_decoder_layers} layers.")
+    return layers
+
+  def _sow_boundary_features(self, boundary_feature_layers: list[int], boundary_features: dict[int, jax.Array]) -> None:
+    """Sows captured block-boundary activations stacked along axis 0."""
+    if boundary_feature_layers:
+      # [len(distill_layer_indices), batch, seq, emb], in distill_layer_indices order.
+      self.sow(
+          nnx.Intermediate,
+          "block_boundary_activations",
+          jnp.stack([boundary_features[idx] for idx in boundary_feature_layers], axis=0),
+      )
 
   def _apply_gemma4_small_layers(
       self,
@@ -3222,6 +4262,8 @@ class NNXDecoder(nnx.Module):
 
     policy = self.get_remat_policy()
     prevent_cse = maxtext_utils.should_prevent_cse_in_remat(cfg)
+    boundary_feature_layers = self._resolve_boundary_feature_layers()
+    boundary_features: dict[int, jax.Array] = {}
     for lyr in range(cfg.num_decoder_layers):
       layer = getattr(self, f"layers_{lyr}")
       donor_idx = gemma4_small.kv_donor_layer_idx(lyr, layer_types, num_kv_shared)
@@ -3252,7 +4294,7 @@ class NNXDecoder(nnx.Module):
       # When activation rematerialization is enabled (e.g. remat_policy='full' or 'minimal'
       # during training), wrap each unscanned layer in jax.checkpoint to prevent OOMs. When
       # remat is disabled (remat_policy='none' or None), call the layer directly.
-      if cfg.remat_policy and cfg.remat_policy != "none":
+      if self._remat_enabled():
         y, kv_cache = self._apply_layer_with_remat(
             layer,
             y,
@@ -3289,7 +4331,158 @@ class NNXDecoder(nnx.Module):
         )
       if kv_caches is not None and kv_cache is not None:
         kv_caches[cache_idx] = kv_cache
+      if lyr in boundary_feature_layers:
+        boundary_features[lyr] = y
 
+    self._sow_boundary_features(boundary_feature_layers, boundary_features)
+
+    return y, kv_caches
+
+  def _apply_kimi_layers(
+      self,
+      y,
+      decoder_segment_ids,
+      decoder_positions,
+      deterministic,
+      model_mode,
+      kv_caches=None,
+      attention_metadata=None,
+      previous_chunk=None,
+      slot=None,
+  ):
+    """Apply Kimi-K3 decoder layers with Attention Residuals highway."""
+    cfg = self.config
+    if cfg.scan_layers:
+      return self._apply_kimi_scanned_layers(
+          y,
+          decoder_segment_ids=decoder_segment_ids,
+          decoder_positions=decoder_positions,
+          deterministic=deterministic,
+          model_mode=model_mode,
+          kv_caches=kv_caches,
+          attention_metadata=attention_metadata,
+          previous_chunk=previous_chunk,
+          slot=slot,
+      )
+    block_residual = None
+
+    for lyr in range(cfg.num_decoder_layers):
+      kv_cache = kv_caches[lyr] if kv_caches is not None else None
+      y, block_residual, kv_cache = self._apply_kimi_unrolled_layer(
+          lyr,
+          y,
+          block_residual,
+          decoder_segment_ids=decoder_segment_ids,
+          decoder_positions=decoder_positions,
+          deterministic=deterministic,
+          model_mode=model_mode,
+          previous_chunk=previous_chunk,
+          slot=slot,
+          kv_cache=kv_cache,
+          attention_metadata=attention_metadata,
+      )
+      if kv_caches is not None and kv_cache is not None:
+        kv_caches[lyr] = kv_cache
+
+    # final output pooling before decoder_norm
+    y = _apply_attn_res(
+        prefix_sum=y,
+        block_residual=block_residual,
+        proj_weight=self.output_attn_res_proj.kernel.value,
+        norm_weight=self.output_attn_res_norm.scale.value,
+        epsilon=cfg.normalization_layer_epsilon,
+        num_blocks=None,
+    )
+    return y, kv_caches
+
+  def _apply_kimi_unrolled_layer(self, lyr, y, block_residual, **layer_kwargs):
+    """Applies Kimi-K3 layer `layers_{lyr}` (with per-layer remat), returning (y, block_residual, kv_cache)."""
+    cfg = self.config
+    layer = getattr(self, f"layers_{lyr}")
+    if cfg.remat_policy and cfg.remat_policy != "none":
+      policy = self.get_remat_policy()
+      prevent_cse = maxtext_utils.should_prevent_cse_in_remat(cfg)
+      return self._apply_layer_with_remat(layer, y, policy, prevent_cse, block_residual=block_residual, **layer_kwargs)
+    return layer(y, block_residual=block_residual, **layer_kwargs)
+
+  def _apply_kimi_scanned_layers(
+      self,
+      y,
+      *,
+      decoder_segment_ids,
+      decoder_positions,
+      deterministic,
+      model_mode,
+      kv_caches=None,
+      attention_metadata=None,
+      previous_chunk=None,
+      slot=None,
+  ):
+    """Scanned Kimi-K3: unrolled prefix, lax.scan over whole cycles, unrolled suffix.
+
+    The AttnRes highway is a fixed-shape `AttnResBuffer` (padded block slots + committed
+    count) so it can ride in the scan carry; block commits inside the scan are decided from
+    the traced layer index.
+    """
+    cfg = self.config
+    if kv_caches is not None:
+      raise NotImplementedError("Kimi-K3 scan_layers=True does not support external kv_caches.")
+    num_prefix, num_blocks, suffix_start, _ = kimi_k3.kimi_scan_layout(cfg)
+    num_slots = attn_res_num_buffer_slots(cfg.num_decoder_layers, cfg.attn_res_block_size)
+    attn_res_state = init_attn_res_buffer(y, num_slots)
+    attn_res_state = attn_res_state._replace(
+        blocks=sharding.maybe_shard_with_logical(
+            attn_res_state.blocks,
+            ("activation_batch", "activation_norm_length", None, "activation_embed"),
+            mesh=self.mesh,
+            shard_mode=cfg.shard_mode,
+            debug_sharding=cfg.debug_sharding,
+        )
+    )
+    layer_kwargs = {
+        "decoder_segment_ids": decoder_segment_ids,
+        "decoder_positions": decoder_positions,
+        "deterministic": deterministic,
+        "model_mode": model_mode,
+        "previous_chunk": previous_chunk,
+        "slot": slot,
+        "attention_metadata": attention_metadata,
+    }
+
+    for lyr in range(num_prefix):
+      y, attn_res_state, _ = self._apply_kimi_unrolled_layer(lyr, y, attn_res_state, **layer_kwargs)
+
+    if num_blocks > 0:
+      carry = (y, attn_res_state, jnp.asarray(num_prefix, jnp.int32))
+      carry, self.scanned_blocks, _ = self._apply_layers_sequentially(
+          self.scanned_blocks,
+          carry,
+          decoder_segment_ids,
+          decoder_positions,
+          deterministic,
+          model_mode,
+          length=num_blocks,
+          metadata_axis_name="scanned_blocks",
+          skip_block_remat=True,
+          previous_chunk=previous_chunk,
+          slot=slot,
+          attention_metadata=attention_metadata,
+      )
+      y, attn_res_state, _ = carry
+
+    for lyr in range(suffix_start, cfg.num_decoder_layers):
+      y, attn_res_state, _ = self._apply_kimi_unrolled_layer(lyr, y, attn_res_state, **layer_kwargs)
+
+    # final output pooling before decoder_norm
+    y = _apply_attn_res(
+        prefix_sum=y,
+        block_residual=attn_res_state.blocks,
+        proj_weight=self.output_attn_res_proj.kernel.value,
+        norm_weight=self.output_attn_res_norm.scale.value,
+        epsilon=cfg.normalization_layer_epsilon,
+        num_blocks=num_slots,
+        num_committed=attn_res_state.count,
+    )
     return y, kv_caches
 
   def get_layers(self) -> list[nnx.Module]:
@@ -3316,7 +4509,19 @@ class NNXDecoder(nnx.Module):
         if isinstance(val, (nnx.Module, list)):
           _add(val)
 
-    if self.is_deepseek:
+    if self.is_kimi_linear:
+      if self.config.scan_layers:
+        # Unrolled prefix `layers_{i}`, scanned cycles, then the unrolled suffix (see _init_scanned_kimi);
+        # the layer indices are not contiguous, so `_append_unscanned` would stop after the prefix.
+        num_prefix, _, suffix_start, _ = kimi_k3.kimi_scan_layout(self.config)
+        for lyr in range(num_prefix):
+          _add(getattr(self, f"layers_{lyr}", None))
+        _append_scanned("scanned_blocks")
+        for lyr in range(suffix_start, self.config.num_decoder_layers):
+          _add(getattr(self, f"layers_{lyr}", None))
+      else:
+        _append_unscanned("layers")
+    elif self.is_deepseek:
       _append_scanned("dense_layers")
       _append_unscanned("dense_layers")
 
@@ -3328,11 +4533,17 @@ class NNXDecoder(nnx.Module):
 
       if hasattr(self, "pipeline_module"):
         _add(getattr(self.pipeline_module, "layers", None))
+    elif self.is_muse_spark and self.config.scan_layers:
+      num_prefix_layers, _ = muse_spark.scan_layout(self.config)
+      for i in range(num_prefix_layers):
+        _add(getattr(self, f"layers_{i}", None))
+      _append_scanned("scanned_blocks")
     else:
       if hasattr(self, "pipeline_module"):
         _add(getattr(self.pipeline_module, "layers", None))
 
       _append_scanned("scanned_blocks")  # Gemma 4
+      _append_unscanned("segments")  # DeepSeek-V4.1 scanned segments
       _append_scanned("layers")
       _append_unscanned("layers")
 

@@ -43,6 +43,7 @@ logical_axis_rules: [
                       # Vocab Weights
                       ['vocab', ['model', 'expert', 'dcp']],
                       ['embed_vocab', []],
+                      ['engram_vocab', ['attn_dp', 'model', 'expert', 'attn_dp_expert', 'dcp', 'pcp']],
                       # ==========================================
                       # Attention
                       # ==========================================
@@ -66,6 +67,7 @@ logical_axis_rules: [
                       ["q_lora_up_proj", []],
                       ['kv_lora', []],
                       ["kv_lora_up_proj", []],
+                      ['o_lora_up_proj', []],
                       # ==========================================
                       # Mixture of Experts (MoE)
                       # ==========================================
@@ -88,6 +90,7 @@ logical_axis_rules: [
                       # Note activation batch and length also get used in attention and vocab
                       ['activation_batch', ['data', 'attn_dp', 'attn_dp_expert']],
                       ['activation_embed', []],
+                      ['activation_embed_routed', []],
                       # General Weights
                       ['mlp', ['attn_dp', 'model', 'expert', 'dcp']],
                       ['embed', []],

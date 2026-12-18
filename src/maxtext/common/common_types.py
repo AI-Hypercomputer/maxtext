@@ -13,14 +13,19 @@
 # limitations under the License.
 
 """Common types."""
+
 import enum
 import fnmatch
+import types
 from typing import Any, Sequence
 
 import numpy as np
 
+import jax
 import jax.numpy as jnp
+from flax import nnx
 from flax import struct
+from flax.nnx import variablelib
 
 Config = Any
 
@@ -28,6 +33,56 @@ Array = jnp.ndarray
 PRNGKey = jnp.ndarray
 DType = jnp.dtype
 Shape = Sequence[int]
+
+# `quantization` modes that do not support gradient accumulation (`gradient_accumulation_steps > 1`). Shared by the
+# config validation and the elastic HBM fallback, which must agree on when the accumulation steps may not change.
+FP8_QUANTIZATIONS_WITHOUT_GRADIENT_ACCUMULATION = ("fp8", "nanoo_fp8", "fp8_gpu", "te_fp8_delayedscaling")
+
+# Models that use DeepSeek-V3-style routing: sigmoid scores plus a correction bias that only steers top-k
+# selection, with the routing weights gathered from the pre-bias scores. `layers/moe.py` routes on it and
+# `configs/types.py` validates against it.
+DEEPSEEK_V3_ROUTING_MODEL_PREFIXES = ("deepseek3", "deepseek4", "kimi-k2", "ming", "hy4", "kimi-k3")
+
+
+def _stop_gradient(leaf):
+  """Stops the gradient of an array leaf; abstract leaves pass through."""
+  if isinstance(leaf, jax.Array):
+    return jax.lax.stop_gradient(leaf)
+  return leaf
+
+
+class UntrainableParam(nnx.Param):  # pylint: disable=abstract-method
+  """A model weight saved and loaded like `nnx.Param`, with no gradient, optimizer update or weight decay."""
+
+  @classmethod
+  def from_param(cls, param: nnx.Param):
+    """An untrainable weight with the value and metadata of `param`."""
+    return cls(param.get_raw_value(), **param.get_metadata())
+
+  def get_value(self, **kwargs):
+    value = super().get_value(**kwargs)
+    return jax.tree.map(_stop_gradient, value)
+
+
+def freeze_module(module: nnx.Module):
+  """A copy of `module` whose `nnx.Param` weights are `UntrainableParam`."""
+  converted = {}
+
+  def convert(variable):
+    if variable.__class__ is not nnx.Param:
+      return variable
+
+    # A weight held in two places stays one weight.
+    return converted.setdefault(id(variable), UntrainableParam.from_param(variable))
+
+  return jax.tree.map(convert, module, is_leaf=lambda node: isinstance(node, nnx.Variable))
+
+
+def variable_collection_name(variable_type: type[nnx.Variable]) -> str:
+  """Returns the checkpoint collection of a Variable type; UntrainableParam is stored with the regular params."""
+  if issubclass(variable_type, UntrainableParam):
+    return "params"
+  return variablelib.variable_name_from_type(variable_type, allow_register=True)
 
 
 def is_fp8_dtype(dtype: Any) -> bool:
@@ -38,6 +93,29 @@ def is_fp8_dtype(dtype: Any) -> bool:
       jnp.float8_e4m3fn,
       jnp.float8_e5m2,
   )
+
+
+def is_fp4_dtype(dtype: Any) -> bool:
+  """Checks whether a dtype is 4-bit (FP4 or INT4)."""
+  return dtype in (
+      "float4_e2m1fn",
+      "int4",
+      jnp.float4_e2m1fn,
+      jnp.int4,
+  )
+
+
+def is_quantized_weight_dtype(dtype: Any) -> bool:
+  """Checks whether a dtype is a quantized weight dtype (FP8, FP4, or INT4)."""
+  return is_fp8_dtype(dtype) or is_fp4_dtype(dtype)
+
+
+def moe_dtype_is(config: Any, field: str, dtype: str) -> bool:
+  """Whether `config.<field>` (`moe_quant_dtype`, `moe_fake_quant_dtype` or `rollout_moe_dtype`) is `dtype`.
+
+  False when `config` is None or lacks the field.
+  """
+  return config is not None and getattr(config, field, "bf16") == dtype
 
 
 def is_module_unquantized(config: Config, module_name: str) -> bool:
@@ -63,6 +141,27 @@ def get_quant(config: Config, module_name: str, quant: Any) -> Any:
   if is_module_unquantized(config, module_name):
     return None
   return quant
+
+
+def moe_qwag_flag(config: Config, require_tokamax: bool = True) -> str | None:
+  """Returns the flag whose routed-expert weights get the fp8 weight all-gather (QWAG), or None.
+
+  QWAG runs in the tokamax sparse-matmul gmm (TPU only) under the Qwix fp8_full rule, the only one that covers the
+  gmm, with fixed or exactly absmax weight calibration.
+  """
+  if not (config.shard_embed_moe_on_fsdp or config.shard_exp_on_fsdp):
+    return None
+  method = config.weight_quantization_calibration_method.lower()
+  if not (
+      config.quantization == "fp8_full"
+      and config.use_qwix_quantization
+      and config.sparse_matmul
+      and config.hardware == "tpu"
+      and (config.use_tokamax_gmm or not require_tokamax)
+      and (method.startswith("fixed") or method == "absmax")
+  ):
+    return None
+  return "shard_embed_moe_on_fsdp" if config.shard_embed_moe_on_fsdp else "shard_exp_on_fsdp"
 
 
 AxisNames = tuple[str, ...]
@@ -113,6 +212,11 @@ DECODING_ACTIVE_SEQUENCE_INDICATOR = 1
 # softmax function assigns an extremely low probability to the masked positions.
 DEFAULT_MASK_VALUE = -0.7 * float(np.finfo(np.dtype("float32")).max)
 
+# Checkpoint name of an attention layer's load-balance-ordered positions and segment ids
+# (Attention._to_load_balanced_order); remat_policy=custom saves it under
+# context_parallel_attention_load_balance_hoist_ids.
+ATTENTION_LB_IDS = "attention_lb_ids"
+
 
 @struct.dataclass
 class MultimodalInput:
@@ -120,6 +224,7 @@ class MultimodalInput:
 
   image_embeddings: Array | None = None
   image_masks: Array | None = None
+  image_grids: Array | None = None
   video_embeddings: Array | None = None
   video_masks: Array | None = None
   audio_embeddings: Array | None = None
@@ -154,10 +259,15 @@ class DecoderBlockType(enum.Enum):
   LLAMA4 = "llama4"
   OLMO3 = "olmo3"
   DEEPSEEK4 = "deepseek4"
+  DEEPSEEK41 = "deepseek41"
   ENVY = "envy"
   WEAVER = "weaver"
   MING = "ming"
   HY4 = "hy4"
+  KIMI_LINEAR = "kimi_linear"
+  GLM5 = "glm5"
+  MUSE_SPARK = "muse_spark"
+  MUIR = "muir"
 
 
 class VisionEncoderBlockType(enum.Enum):
@@ -170,6 +280,14 @@ class VisionEncoderBlockType(enum.Enum):
   GEMMA4 = "gemma4"
   QWEN3_5 = "qwen3_5"
   QWEN3_VL = "qwen3_vl"
+  DEEPSEEK41 = "deepseek41"
+
+
+class AudioDecoderBlockType(enum.Enum):
+  """Audio decoder (speech generation head) block types."""
+
+  NONE = "none"
+  MING_TALKER = "ming_talker"
 
 
 class AttentionType(enum.Enum):
@@ -179,7 +297,7 @@ class AttentionType(enum.Enum):
   MLA = "mla"
   KDA = "kda"  # Kimi Delta Attention: recurrent Delta-Rule attention, tokamax Pallas kernel
   COMPRESSED = "compressed"
-  FULL = "full"
+  FULL = "full"  # non-causal, bidirectional full attention
   BLOCK_DIFFUSION = "block_diffusion"
 
 
@@ -210,6 +328,9 @@ class CustomRule(enum.Enum):
   DEFAULT = ""
   PURE_FSDP = "pure-fsdp"
   CP_AS_EP = "cp-as-ep"  # Support CP and EP together
+  CP_AS_EP_DUALCORE = "cp-as-ep-dualcore"  # cp-as-ep with fsdp innermost for TPU7x dual-core mapping
+  CP_AS_EP_DENSE_NO_CP = "cp-as-ep-dense-no-cp"  # cp-as-ep with the dense weights on fsdp x expert, not context
+  CP_AS_EP_DENSE_FSDP = "cp-as-ep-dense-fsdp"  # cp-as-ep with the dense weights on fsdp only
   EP_AS_CP = "ep-as-cp"  # Support EP only
   PIPELINE_LARGE_MOE = "pipeline-large-moe"
   FSDP_2D = "2d-fsdp"
@@ -218,3 +339,42 @@ class CustomRule(enum.Enum):
   EXPERT_ON_FSDP_EP = "expert-on-fsdp-ep"
   FSDP_AS_DP_FOR_ATTN = "fsdp-as-dp-for-attn"
   FSDP_AS_DP_FOR_ATTN_RF = "fsdp-as-dp-for-attn-rf"  # fsdp-as-dp-for-attn with the router weight sharded on fsdp
+  TP_AS_EP = "tp-as-ep"  # Tensor axis joins expert parallelism in the routed MoE
+
+
+M3_SHARDING_PRESET_DEFAULT_ALIASES: frozenset[str] = frozenset({"", "default", "default_sharding"})
+M3_SHARDING_PRESET_ALIASES: types.MappingProxyType[str, str] = types.MappingProxyType(
+    {
+        "ep_as_dp": "ep_as_dp",
+        "epasdp": "ep_as_dp",
+        "fsdp_x_ep": "fsdp_x_ep",
+        "fsdpxep": "fsdp_x_ep",
+        "expert_on_fsdp_ep": "fsdp_x_ep",
+        "shard_exp_on_fsdp": "fsdp_x_ep",
+        "ep_as_cp": "ep_as_cp",
+        "epascp": "ep_as_cp",
+    }
+)
+
+
+def normalize_m3_sharding_preset(preset: Any) -> str:
+  """Normalizes an m3 `sharding_preset` name or enum value for alias lookup."""
+  raw = getattr(preset, "value", preset)
+  if raw is None:
+    return ""
+  if not isinstance(raw, str):
+    raise TypeError(f"Expected str or None for sharding preset name, got {type(preset).__name__}.")
+  return raw.strip().lower().replace("-", "_")
+
+
+def validate_m3_sharding_preset_name(sharding_preset: Any, *, compound_fsdp_ep: bool = False) -> str:
+  """Validates `sharding_preset` and `compound_fsdp_ep` compatibility, returning the normalized preset key."""
+  key = normalize_m3_sharding_preset(sharding_preset)
+  if key not in M3_SHARDING_PRESET_DEFAULT_ALIASES and key not in M3_SHARDING_PRESET_ALIASES:
+    raise ValueError(f"Unknown m3 sharding preset {sharding_preset!r}.")
+  if compound_fsdp_ep and key in ("default", "default_sharding"):
+    raise ValueError(
+        "compound_fsdp_ep=True cannot be combined with sharding_preset='default'; "
+        "use sharding_preset='' or 'ep_as_dp' / 'fsdp_x_ep'."
+    )
+  return key

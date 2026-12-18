@@ -14,7 +14,6 @@
 
 """Compressed Attention Layer (DeepSeek-V4)."""
 
-
 import enum
 import functools
 import math
@@ -25,6 +24,7 @@ import jax.numpy as jnp
 from jax.ad_checkpoint import checkpoint_name
 from jax.sharding import Mesh
 from maxtext.utils import max_utils
+from maxtext.utils.sharding import get_logical_axis_rules, logical_to_mesh_axes
 
 from flax import nnx
 
@@ -37,9 +37,16 @@ from maxtext.common.common_types import (
     MODEL_MODE_PREFILL,
     AttentionType,
     DEFAULT_MASK_VALUE,
+    HEAD,
 )
 
-from maxtext.layers.attention_mla import indexer_losses
+from maxtext.layers.attention_mla import (
+    finalize_grouped_head_carry,
+    indexer_losses,
+    init_grouped_head_carry,
+    reshape_head_chunks,
+    resolve_head_chunk_plan,
+)
 from maxtext.layers.attentions import Attention
 from maxtext.layers.embeddings import DeepSeekV4RotaryEmbedding
 from maxtext.layers.initializers import nd_dense_init, NdInitializer
@@ -50,6 +57,7 @@ from maxtext.inference.kvcache import KVQuant
 from maxtext.inference import kvcache
 from maxtext.utils.globals import EPS
 from maxtext.kernels.attention import csa_streamindex
+from maxtext.kernels.gpu import te_dsa
 
 
 class CSAPoolingConfig(enum.IntEnum):
@@ -475,6 +483,57 @@ def prime_prefill_cache_state(
       cache.overlap_gate.set_value(overlap_gate_to_write)
 
 
+def topk_indices_to_selection_mask_compare(top_k_indices: Array, compressed_len: int) -> Array:
+  """Marks the compressed blocks selected by the indexer by comparing every id with every block.
+
+  Materializes a `[batch, seq, k, compressed_len]` comparison and reduces it over k. XLA:TPU
+  fuses this into its consumers, so it is the default; see
+  `topk_indices_to_selection_mask_vmap` for a scatter-based alternative.
+
+  Args:
+    top_k_indices: `[batch, seq, k]` selected block ids; negative ids are invalid.
+    compressed_len: Number of compressed blocks.
+
+  Returns:
+    A `[batch, seq, compressed_len]` bool array, True where the block id appears in the
+    row's valid top-k ids.
+  """
+  valid = top_k_indices >= 0
+  entry_indices = jnp.arange(compressed_len)[None, None, :]
+  is_in_topk = jnp.expand_dims(top_k_indices, axis=-1) == entry_indices[None, ...]
+  is_valid_and_in_topk = is_in_topk & jnp.expand_dims(valid, axis=-1)
+  return jnp.any(is_valid_and_in_topk, axis=2)
+
+
+def topk_indices_to_selection_mask_vmap(top_k_indices: Array, compressed_len: int) -> Array:
+  """Marks the compressed blocks selected by the indexer by scattering the selected ids.
+
+  Enabled with `use_csa_vmap_selection_mask`. Avoids the `[batch, seq, k, compressed_len]`
+  intermediate of `topk_indices_to_selection_mask_compare`, but is slower on TPU, where XLA
+  fuses the comparison.
+
+  Args:
+    top_k_indices: `[batch, seq, k]` selected block ids; negative ids are invalid.
+    compressed_len: Number of compressed blocks.
+
+  Returns:
+    A `[batch, seq, compressed_len]` bool array, True where the block id appears in the
+    row's valid top-k ids.
+  """
+  # Scatter the selected block ids straight into the mask rather than materializing a
+  # [batch, seq, k, compressed_len] comparison and reducing it. Duplicate ids are harmless
+  # (set is idempotent). Invalid (-1) ids must map past the end: JAX wraps negative indices
+  # before mode="drop" is applied, so map -1 to compressed_len.
+  safe_indices = jnp.where(top_k_indices >= 0, top_k_indices, compressed_len)
+
+  def _row_mask(row_indices):
+    return jnp.zeros((compressed_len,), dtype=jnp.bool_).at[row_indices].set(True, mode="drop")
+
+  # vmap (rather than explicit batch/seq index arrays) emits a scatter with batch and seq as
+  # batching dims, which the SPMD partitioner keeps sharded instead of gathering the operand.
+  return jax.vmap(jax.vmap(_row_mask))(safe_indices)
+
+
 def compute_hca_padding(
     q_len: int,
     comp_len: int,
@@ -505,6 +564,25 @@ def compute_hca_padding(
   if pad_q > 0 and pad_kv_total == 0:
     pad_kv_total = block_kv
   return pad_q, pad_kv_total
+
+
+def te_compress(module: Any, hidden_states: Array, segment_ids: Array, coff: int, **te_kwargs) -> Array:
+  """`use_te_dsa`: a compressor's projections, TE pooling, then its RMSNorm and RoPE at document-relative positions.
+
+  `module` is a CSA/HCA compressor or the indexer (they share `kv_proj`, `gate_proj`, `position_bias`, `kv_norm`,
+  `rotary_emb`). Returns `[batch, seq // ratio, dim]` in shard THD order (see `te_dsa.compress`), invalid rows zero.
+  """
+  pooled, positions, valid = te_dsa.compress(
+      module.kv_proj(hidden_states),
+      module.gate_proj(hidden_states),
+      module.position_bias.value,
+      segment_ids,
+      ratio=module.compress_rate,
+      coff=coff,
+      **te_kwargs,
+  )
+  compressed = module.rotary_emb(module.kv_norm(pooled), positions, unsqueeze_dim=None)
+  return jnp.where(valid[..., None], compressed, 0).astype(pooled.dtype)
 
 
 class BaseDeepseekCompressor(nnx.Module):
@@ -1317,12 +1395,10 @@ class DeepseekV4CSACompressor(BaseDeepseekCompressor):
     # 3. Apply Dynamic Masking Logic
     k = top_k_indices.shape[-1]
     if k > 0:
-      valid = top_k_indices >= 0
-      entry_indices = jnp.arange(compressed_len)[None, None, :]
-      is_in_topk = jnp.expand_dims(top_k_indices, axis=-1) == entry_indices[None, ...]
-      is_valid_and_in_topk = is_in_topk & jnp.expand_dims(valid, axis=-1)
-
-      is_selected = jnp.any(is_valid_and_in_topk, axis=2)
+      if self.config.use_csa_vmap_selection_mask:
+        is_selected = topk_indices_to_selection_mask_vmap(top_k_indices, compressed_len)
+      else:
+        is_selected = topk_indices_to_selection_mask_compare(top_k_indices, compressed_len)
       is_selected = jnp.expand_dims(is_selected, axis=1)
 
       compressed_mask = jnp.where(is_selected, 0.0, DEFAULT_MASK_VALUE).astype(self.dtype)
@@ -1758,6 +1834,12 @@ class CompressedAttention(Attention):
     q = checkpoint_name(q, "query_proj")
     kv, _ = self.compressed_kv_projection(inputs_kv, inputs_positions, model_mode)
 
+    if self.config.use_te_dsa and model_mode == MODEL_MODE_TRAIN:
+      if self.query_pre_attn_scalar and self.query_pre_attn_scalar != 1.0:
+        q = q * self.query_pre_attn_scalar
+      attn_out = self.te_dsa_attention(inputs_kv, q, q_normed, kv, decoder_segment_ids, inputs_positions)
+      return self.project_attention_output(attn_out, inputs_positions), kv_cache
+
     current_kv_cache = kv_cache
 
     # 1. Update the Local (Sliding Window) KV Cache with the uncompressed tokens
@@ -1960,6 +2042,10 @@ class CompressedAttention(Attention):
         compress_ratio=self.compress_ratio,
     )
 
+    return self.project_attention_output(attn_out, inputs_positions), current_kv_cache
+
+  def project_attention_output(self, attn_out: Array, inputs_positions: Array) -> Array:
+    """Reverse RoPE on the attention output, then the grouped output projection."""
     # Reverse RoPE on Values
     attn_out = self._apply_rotary_embedding_v4(attn_out, inputs_positions, unsqueeze_dim=-2, reverse=True)
 
@@ -1975,10 +2061,104 @@ class CompressedAttention(Attention):
     grouped_flat = grouped_out.reshape(b, s, -1)
     # -> [batch, q_length, emb_dim]
     final_out = self.o_b_proj(grouped_flat)
-    final_out = checkpoint_name(final_out, "out_proj")
+    return checkpoint_name(final_out, "out_proj")
 
-    # Return the Tuple expected by the transformer block
-    return final_out, current_kv_cache
+  def te_dsa_attention(
+      self,
+      inputs_kv: Array,
+      q: Array,
+      q_normed: Array,
+      kv: Array,
+      decoder_segment_ids: Optional[Array],
+      inputs_positions: Array,
+  ) -> Array:
+    """`use_te_dsa` training path: TE compressor, indexer scores and sparse attention core (document-local packing).
+
+    Projections, norms, RoPE and the sink stay MaxText; `q` is pre-scaled, so the kernel's softmax scale is 1.
+    Returns the attention output `[batch, seq, heads, head_dim]` before the reverse RoPE.
+    """
+    cfg = self.config
+    batch, seq_len = inputs_kv.shape[:2]
+    if decoder_segment_ids is None:
+      decoder_segment_ids = jnp.ones((batch, seq_len), jnp.int32)
+    te_kwargs = {
+        "max_docs_row": te_dsa.max_docs_per_row(cfg.packing, cfg.max_segments_per_seq, seq_len),
+        "mesh": self.mesh,
+        "batch_axes": logical_to_mesh_axes(("activation_batch",), mesh=self.mesh, rules=get_logical_axis_rules())[0],
+    }
+    kv = checkpoint_name(kv, "kv_proj")[:, :, 0, :]
+    comp_kv, topk = None, None
+    if self.compress_ratio > 4:
+      comp_kv = te_compress(self.hca_compressor, inputs_kv, decoder_segment_ids, 1, **te_kwargs)
+    elif self.compress_ratio == 4:
+      indexer = self.csa_compressor.indexer
+      # As upstream: the indexer (and its loss) does not backpropagate into the main model.
+      index_hidden = jax.lax.stop_gradient(inputs_kv)
+      index_k = te_compress(indexer, index_hidden, decoder_segment_ids, 2, **te_kwargs)
+      index_q = indexer.q_proj(jax.lax.stop_gradient(q_normed)).reshape(
+          (batch, seq_len, indexer.index_n_heads, indexer.index_head_dim)
+      )
+      index_q = indexer.rotary_emb(index_q, inputs_positions, unsqueeze_dim=-2)
+      weights = indexer.weights_proj(index_hidden).astype(jnp.float32) * indexer.weights_scaling
+      topk = te_dsa.indexer_select(
+          index_q,
+          index_k,
+          weights,
+          decoder_segment_ids,
+          ratio=self.compress_ratio,
+          sm_scale=indexer.softmax_scale,
+          topk=indexer.index_topk,
+          **te_kwargs,
+      )
+      topk = checkpoint_name(topk, "indexer_topk_indices")
+      comp_kv = te_compress(self.csa_compressor, inputs_kv, decoder_segment_ids, 2, **te_kwargs)
+      if cfg.indexer_loss_scaling_factor > 0.0:
+        (index_k_rows, comp_rows), _, cols = te_dsa.to_row_windows(
+            [index_k, comp_kv], topk, decoder_segment_ids, ratio=self.compress_ratio, **te_kwargs
+        )
+        if cfg.te_dsa_sparse_kl:
+          target, has_valid = te_dsa.indexer_kl_teacher(
+              q, comp_rows, cols, decoder_segment_ids != 0, precision=cfg.matmul_precision
+          )
+          loss = te_dsa.te_sparse_indexer_kl_loss(
+              index_q,
+              index_k,
+              weights,
+              topk,
+              target,
+              has_valid,
+              decoder_segment_ids,
+              ratio=self.compress_ratio,
+              index_sm_scale=indexer.softmax_scale,
+              scaling_factor=cfg.indexer_loss_scaling_factor,
+              **te_kwargs,
+          )
+        else:
+          loss = te_dsa.sparse_indexer_kl_loss(
+              index_q,
+              index_k_rows,
+              weights,
+              q,
+              comp_rows,
+              cols,
+              decoder_segment_ids != 0,
+              index_sm_scale=indexer.softmax_scale,
+              scaling_factor=cfg.indexer_loss_scaling_factor,
+              precision=cfg.matmul_precision,
+          )
+        self.indexer_loss = indexer_losses(loss)
+    return te_dsa.sparse_attention(
+        q,
+        kv,
+        comp_kv,
+        self.sinks.value,
+        decoder_segment_ids,
+        topk,
+        ratio=self.compress_ratio,
+        window=self.sliding_window_size,
+        indexer_topk=cfg.indexer_topk,
+        **te_kwargs,
+    )
 
   def get_compressed_mask(
       self,
@@ -2054,7 +2234,7 @@ class CompressedAttention(Attention):
     if compressed_kv is None or indexer_score is None:
       return jnp.array(0.0, dtype=jnp.float32)
 
-    batch, q_len, heads, dim = query.shape
+    batch, q_len, _, _ = query.shape
     compressed_len = compressed_kv.shape[1]
     if compressed_len == 0:
       return jnp.array(0.0, dtype=jnp.float32)
@@ -2121,25 +2301,34 @@ class CompressedAttention(Attention):
     if head_chunk_size > 0:
       # Teacher chunks main model query heads (num_query_heads); student path
       # in DeepseekV4Indexer chunks indexer heads (indexer_n_heads).
-      num_chunks = heads // head_chunk_size
-      # query: [b, t, h, d] -> [h, b, t, d] -> [num_chunks, head_chunk_size, b, t, d]
-      q_h = query.transpose(2, 0, 1, 3).reshape(num_chunks, head_chunk_size, batch, q_len, dim)
+      plan = resolve_head_chunk_plan(query, self.config, self.mesh, HEAD, head_chunk_size)
+      q_h = reshape_head_chunks(query, plan)
 
       def scan_body_heads(carry, xs):
-        q_c = xs["q"]  # [h_chunk, b, t, d]
-        attn_chunk = jnp.einsum("hbtd, bwd -> bhtw", q_c, k_vec, precision=self.config.matmul_precision)
-        attn_chunk = attn_chunk + c_mask
+        q_c = xs["q"]  # [num_head_shards, local_chunk, b, t, d]
+        attn_chunk = jnp.einsum("ghbtd, bwd -> gbhtw", q_c, k_vec, precision=self.config.matmul_precision)
+        attn_chunk = attn_chunk + c_mask[None, ...]
 
         # Apply NaN shielding for pre-block tokens
-        safe_attn = jnp.where(valid_tokens_mask[:, None, :, None], attn_chunk, 0.0)
+        safe_attn = jnp.where(valid_tokens_mask[None, :, None, :, None], attn_chunk, 0.0)
         # Softmax covers compressed blocks only (W), ignoring the sliding window keys (S).
         probs_chunk = jax.nn.softmax(safe_attn.astype(jnp.float32), axis=-1)
-        probs_chunk_sum = jnp.sum(probs_chunk, axis=1)  # [b, t, w]
+        probs_chunk_sum = jnp.sum(probs_chunk, axis=2)  # [num_head_shards, b, t, w]
 
         return carry + probs_chunk_sum, None
 
-      init_probs = jnp.zeros((batch, q_len, compressed_len), dtype=jnp.float32)
+      init_probs = init_grouped_head_carry(batch, q_len, compressed_len, plan)
       target_probs, _ = jax.lax.scan(scan_body_heads, init_probs, {"q": q_h})
+      target_probs = finalize_grouped_head_carry(target_probs, plan)
+    elif getattr(self.config, "csa_teacher_two_pass", False):
+      # Two passes over bf16 [b, t, h, w] scores: no 4-D f32 tensor and no 4-D constant broadcast in the layer loop.
+      scores = jnp.einsum("bthd, bwd -> bthw", query, k_vec, precision=self.config.matmul_precision)
+      lse = jax.nn.logsumexp(scores.astype(jnp.float32) + teacher_mask[:, :, None, :], axis=-1, keepdims=True)
+      # Pass 2 must re-read the bf16 scores, not an f32 copy materialized by pass 1.
+      scores, lse = jax.lax.optimization_barrier((scores, lse))
+      target_probs = jnp.sum(jnp.exp(scores.astype(jnp.float32) - lse), axis=2)
+      # Mask once after the head sum (masked or fully-masked rows may be inf here).
+      target_probs = jnp.where(is_invalid_block, 0.0, target_probs)
     else:
       attention_scores = jnp.einsum("bthd, bwd -> bhtw", query, k_vec, precision=self.config.matmul_precision)
       attention_scores = attention_scores + c_mask
@@ -2156,6 +2345,10 @@ class CompressedAttention(Attention):
     # L1 normalize aggregated target distribution across compressed blocks
     target_probs = jnp.where(valid_tokens_mask[:, :, None], target_probs, 0.0)
     target_probs = target_probs / (jnp.sum(target_probs, axis=-1, keepdims=True) + EPS)
+    # The teacher is stop-gradient, so saving this (B, T, W) fp32 tensor lets the backward pass skip
+    # rematerializing the dense Q.K_comp teacher and its (B, H, T, W) fp32 softmax. Controlled by the
+    # `indexer_teacher` remat location (default 'remat': recompute, the previous behavior).
+    target_probs = checkpoint_name(target_probs, "indexer_teacher")
 
     # KL Divergence: KL(attention || indexer)
     log_target_probs = jnp.log(target_probs + EPS)

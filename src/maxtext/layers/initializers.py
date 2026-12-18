@@ -23,7 +23,7 @@ from flax import linen as nn
 from flax import nnx
 from aqt.jax.v2 import aqt_tensor
 
-from maxtext.common.common_types import Array, DType, Shape, PRNGKey, is_fp8_dtype
+from maxtext.common.common_types import Array, DType, Shape, PRNGKey, UntrainableParam, is_quantized_weight_dtype
 
 Initializer = Callable[[PRNGKey, Shape, DType], Array]
 InitializerAxis = int | tuple[int, ...]
@@ -32,7 +32,7 @@ NdInitializer = Callable[[PRNGKey, Shape, DType, InitializerAxis, InitializerAxi
 
 def _default_embed_init(key, shape, dtype=jnp.float32):
   target_dtype = dtype
-  sample_dtype = jnp.float32 if is_fp8_dtype(dtype) else dtype
+  sample_dtype = jnp.float32 if is_quantized_weight_dtype(dtype) else dtype
   fn = jax.nn.initializers.variance_scaling(1.0, "fan_in", "normal", out_axis=0)
   return fn(key, shape, sample_dtype).astype(target_dtype)
 
@@ -64,7 +64,7 @@ def nd_dense_init(scale, mode, distribution):
   def init_fn(key, shape, dtype, in_axis, out_axis):
     """Initializes an array using variance scaling with specified axes."""
     target_dtype = dtype
-    sample_dtype = jnp.float32 if is_fp8_dtype(dtype) else dtype
+    sample_dtype = jnp.float32 if is_quantized_weight_dtype(dtype) else dtype
     fn = jax.nn.initializers.variance_scaling(scale, mode, distribution, in_axis, out_axis)
     return fn(key, shape, sample_dtype).astype(target_dtype)
 
@@ -108,7 +108,7 @@ def variable_to_logically_partitioned(variable: nnx.Variable):
   if out_sharding is not None:
     if nnx.PARTITION_NAME in metadata:
       partition_name = metadata[nnx.PARTITION_NAME]
-      scan_axis = metadata.get("param_scan_axis", 0) if variable.type == nnx.Param else 0
+      scan_axis = metadata.get("param_scan_axis", 0) if variable.type in (nnx.Param, UntrainableParam) else 0
 
       sharding_list = [out_sharding] if isinstance(out_sharding, str) else list(out_sharding)
       if partition_name not in sharding_list:

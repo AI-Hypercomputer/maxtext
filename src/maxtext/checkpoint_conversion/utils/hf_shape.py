@@ -17,6 +17,8 @@
 import math
 from maxtext.m3.models.granitemoe import checkpoint_mappings_granitemoe
 
+from maxtext.utils import index_share_utils
+
 
 def GEMMA3_HF_WEIGHTS_TO_SHAPE(config):
   """Generates a shape mapping for Hugging Face Gemma3 parameters.
@@ -234,7 +236,8 @@ def GEMMA4_HF_WEIGHTS_TO_SHAPE(config):
 
     shapes[f"{hf_prefix}.self_attn.q_proj.weight"] = [q_dim, hidden_size]
     shapes[f"{hf_prefix}.self_attn.k_proj.weight"] = [kv_dim, hidden_size]
-    shapes[f"{hf_prefix}.self_attn.v_proj.weight"] = [kv_dim, hidden_size]
+    if not (text_cfg.get("attention_k_eq_v") and is_global):
+      shapes[f"{hf_prefix}.self_attn.v_proj.weight"] = [kv_dim, hidden_size]
     shapes[f"{hf_prefix}.self_attn.o_proj.weight"] = [hidden_size, q_dim]
     shapes[f"{hf_prefix}.self_attn.q_norm.weight"] = [norm_dim]
     shapes[f"{hf_prefix}.self_attn.k_norm.weight"] = [norm_dim]
@@ -267,7 +270,7 @@ def GEMMA4_HF_WEIGHTS_TO_SHAPE(config):
       shapes[f"{hf_prefix}.mlp.up_proj.weight"] = [intermediate_size, hidden_size]
       shapes[f"{hf_prefix}.mlp.down_proj.weight"] = [hidden_size, intermediate_size]
 
-  if vision_cfg:
+  if vision_cfg and vision_cfg.get("num_hidden_layers", 0) > 0:
     vis_hidden = vision_cfg["hidden_size"]
     vis_intermediate = vision_cfg["intermediate_size"]
     vis_num_layers = vision_cfg["num_hidden_layers"]
@@ -305,6 +308,29 @@ def GEMMA4_HF_WEIGHTS_TO_SHAPE(config):
       shapes[f"{vis_prefix}.mlp.gate_proj.linear.weight"] = [vis_intermediate, vis_hidden]
       shapes[f"{vis_prefix}.mlp.up_proj.linear.weight"] = [vis_intermediate, vis_hidden]
       shapes[f"{vis_prefix}.mlp.down_proj.linear.weight"] = [vis_hidden, vis_intermediate]
+  elif vision_cfg and "mm_embed_dim" in vision_cfg:
+    # Encoder-free multimodal (e.g. Gemma 4 12B): vision_embedder + embed_vision/embed_audio projections.
+    mm_embed_dim = vision_cfg["mm_embed_dim"]
+    vis_out_dim = vision_cfg.get("output_proj_dims", hidden_size)
+    model_patch_size = vision_cfg.get("model_patch_size") or (
+        vision_cfg.get("patch_size", 16) * vision_cfg.get("pooling_kernel_size", 3)
+    )
+    patch_flat = 3 * model_patch_size * model_patch_size
+    mm_posemb_size = vision_cfg.get("mm_posemb_size", 1120)
+    shapes["model.embed_vision.embedding_projection.weight"] = [hidden_size, vis_out_dim]
+    shapes["model.vision_embedder.patch_dense.weight"] = [mm_embed_dim, patch_flat]
+    shapes["model.vision_embedder.patch_dense.bias"] = [mm_embed_dim]
+    shapes["model.vision_embedder.patch_ln1.weight"] = [patch_flat]
+    shapes["model.vision_embedder.patch_ln1.bias"] = [patch_flat]
+    shapes["model.vision_embedder.patch_ln2.weight"] = [mm_embed_dim]
+    shapes["model.vision_embedder.patch_ln2.bias"] = [mm_embed_dim]
+    shapes["model.vision_embedder.pos_embedding"] = [mm_posemb_size, 2, mm_embed_dim]
+    shapes["model.vision_embedder.pos_norm.weight"] = [mm_embed_dim]
+    shapes["model.vision_embedder.pos_norm.bias"] = [mm_embed_dim]
+    audio_cfg = config.get("audio_config") or {}
+    if audio_cfg:
+      audio_proj = audio_cfg.get("output_proj_dims") or audio_cfg.get("audio_embed_dim") or audio_cfg["hidden_size"]
+      shapes["model.embed_audio.embedding_projection.weight"] = [hidden_size, audio_proj]
 
   return shapes
 
@@ -614,6 +640,59 @@ def DEEPSEEK_HF_WEIGHTS_TO_SHAPE(config):
   return mapping
 
 
+def normalize_glm_hf_config(config) -> dict:
+  """Normalizes a GLM-5.1/5.2 HF config (dict or PreTrainedConfig) so first_k_dense_replace is always populated."""
+  cfg = config.to_dict() if hasattr(config, "to_dict") else dict(config)
+  if cfg.get("first_k_dense_replace") is None:
+    mlp_layer_types = cfg.get("mlp_layer_types")
+    if isinstance(mlp_layer_types, (list, tuple)):
+      first_dense = 0
+      for layer_type in mlp_layer_types:
+        if layer_type == "dense":
+          first_dense += 1
+        else:
+          break
+      cfg["first_k_dense_replace"] = first_dense
+    else:
+      cfg["first_k_dense_replace"] = min(3, int(cfg["num_hidden_layers"]))
+  return cfg
+
+
+def _get_glm5_2_shared_layers(cfg: dict) -> set[int]:
+  """Returns the set of Shared (S) layer indices for a GLM-5.2 HF config dictionary."""
+  num_hidden_layers = int(cfg["num_hidden_layers"])
+  indexer_types = cfg.get("indexer_types")
+  if isinstance(indexer_types, (list, tuple)):
+    if len(indexer_types) != num_hidden_layers:
+      raise ValueError(f"indexer_types length ({len(indexer_types)}) must match num_hidden_layers ({num_hidden_layers}).")
+    return {i for i, t in enumerate(indexer_types) if t == "shared"}
+
+  pattern = cfg.get("index_share_pattern")
+  if isinstance(pattern, str) and pattern:
+    pattern_tuple = index_share_utils.parse_index_share_pattern(pattern, num_hidden_layers)
+    return {i for i in range(num_hidden_layers) if index_share_utils.is_shared_layer(i, pattern_tuple)}
+
+  freq = max(int(cfg.get("index_topk_freq", 4)), 1)
+  offset = int(cfg.get("index_skip_topk_offset", cfg.get("first_k_dense_replace", 3)))
+  return {i for i in range(num_hidden_layers) if (max(i - offset + 1, 0) % freq) != 0}
+
+
+def GLM5_1_HF_WEIGHTS_TO_SHAPE(config):
+  """Returns HuggingFace parameter shapes for GLM-5.1 (all decoder layers carry full DSA indexer weights)."""
+  return DEEPSEEK_HF_WEIGHTS_TO_SHAPE(normalize_glm_hf_config(config))
+
+
+def GLM5_2_HF_WEIGHTS_TO_SHAPE(config):
+  """Returns HuggingFace parameter shapes for GLM-5.2 (indexer weights emitted only on Full layers)."""
+  cfg = normalize_glm_hf_config(config)
+  shapes = DEEPSEEK_HF_WEIGHTS_TO_SHAPE(cfg)
+  shared_layers = _get_glm5_2_shared_layers(cfg)
+  if not shared_layers:
+    return shapes
+  shared_indexer_prefixes = tuple(f"model.layers.{i}.self_attn.indexer." for i in sorted(shared_layers))
+  return {k: v for k, v in shapes.items() if not (isinstance(k, str) and k.startswith(shared_indexer_prefixes))}
+
+
 def QWEN3_NEXT_HF_WEIGHTS_TO_SHAPE(config):
   """Returns mapping between HuggingFace Qwen3-Next weights path and their shape."""
   # --- Extract Core Config Values ---
@@ -825,6 +904,55 @@ def QWEN3_5_HF_WEIGHTS_TO_SHAPE(config, *, hf_prefix: str = "model.language_mode
               f"{layer_prefix}.mlp.down_proj.weight": [hidden_size, intermediate_size],
           }
       )
+
+  mtp_num_layers = config.get("mtp_num_hidden_layers", config.get("mtp_num_layers", 0)) or 0
+  if mtp_num_layers > 0:
+    mapping.update(
+        {
+            "mtp.pre_fc_norm_embedding.weight": [hidden_size],
+            "mtp.pre_fc_norm_hidden.weight": [hidden_size],
+            "mtp.fc.weight": [hidden_size, 2 * hidden_size],
+            "mtp.norm.weight": [hidden_size],
+        }
+    )
+    for mtp_idx in range(mtp_num_layers):
+      mtp_prefix = f"mtp.layers.{mtp_idx}"
+      mapping.update(
+          {
+              f"{mtp_prefix}.input_layernorm.weight": [hidden_size],
+              f"{mtp_prefix}.post_attention_layernorm.weight": [hidden_size],
+              f"{mtp_prefix}.self_attn.q_proj.weight": [2 * q_dim, hidden_size],
+              f"{mtp_prefix}.self_attn.k_proj.weight": [kv_dim, hidden_size],
+              f"{mtp_prefix}.self_attn.v_proj.weight": [kv_dim, hidden_size],
+              f"{mtp_prefix}.self_attn.o_proj.weight": [hidden_size, q_dim],
+              f"{mtp_prefix}.self_attn.q_norm.weight": [head_dim],
+              f"{mtp_prefix}.self_attn.k_norm.weight": [head_dim],
+          }
+      )
+      if num_experts > 1:
+        mapping.update(
+            {
+                f"{mtp_prefix}.mlp.gate.weight": [num_experts, hidden_size],
+                f"{mtp_prefix}.mlp.shared_expert.gate_proj.weight": [shared_expert_intermediate_size, hidden_size],
+                f"{mtp_prefix}.mlp.shared_expert.up_proj.weight": [shared_expert_intermediate_size, hidden_size],
+                f"{mtp_prefix}.mlp.shared_expert.down_proj.weight": [hidden_size, shared_expert_intermediate_size],
+                f"{mtp_prefix}.mlp.shared_expert_gate.weight": [1, hidden_size],
+            }
+        )
+        mapping.update(
+            {
+                f"{mtp_prefix}.mlp.experts.gate_up_proj": [num_experts, 2 * moe_intermediate_size, hidden_size],
+                f"{mtp_prefix}.mlp.experts.down_proj": [num_experts, hidden_size, moe_intermediate_size],
+            }
+        )
+      else:
+        mapping.update(
+            {
+                f"{mtp_prefix}.mlp.gate_proj.weight": [intermediate_size, hidden_size],
+                f"{mtp_prefix}.mlp.up_proj.weight": [intermediate_size, hidden_size],
+                f"{mtp_prefix}.mlp.down_proj.weight": [hidden_size, intermediate_size],
+            }
+        )
 
   return mapping
 
@@ -1663,6 +1791,423 @@ def HY4_HF_WEIGHTS_TO_SHAPE(config):
               f"{pfx}.mlp.shared_experts.down_proj.weight": [hidden_size, moe_intermediate_size],
           }
       )
+
+  return mapping
+
+
+# Local copies of the Kimi-K3 config helpers in `param_mapping.py` (kept in sync by
+# `kimi_k3_config_test`): this module stays dependency-free (stdlib only, no `maxtext.*` imports).
+def _kimi_k3_hf_text_config(config) -> dict:
+  """Returns the Kimi-K3 language-model HF config as a plain dict.
+
+  Accepts a dict or a `PretrainedConfig` (normalized with `.to_dict()`, which also turns
+  nested configs into dicts). The released moonshotai/Kimi-K3 `config.json`
+  (`KimiK3ForConditionalGeneration`) nests every language-model field under `text_config`,
+  so that is unwrapped when present; `hf_model_configs.kimi_k3_dict` is the already-flat
+  `text_config`. All Kimi-K3 mapping/hook/shape functions go through this helper.
+  """
+  if hasattr(config, "to_dict"):
+    config = config.to_dict()
+  if not isinstance(config, dict):
+    raise TypeError(f"kimi-k3 expects the HF config as a dict or PretrainedConfig, got {type(config).__name__}")
+  text_config = config.get("text_config")
+  if text_config is not None:
+    config = text_config.to_dict() if hasattr(text_config, "to_dict") else dict(text_config)
+  return config
+
+
+def _kimi_k3_hf_require(config: dict, key: str):
+  """Returns `config[key]`, raising instead of falling back to a production default."""
+  if config.get(key) is None:
+    raise ValueError(f"kimi-k3 checkpoint conversion requires `{key}` in the HF (text) config")
+  return config[key]
+
+
+def _kimi_k3_hf_full_attn_layers(config) -> set[int]:
+  """Returns the 0-indexed set of full-attention (MLA) layer indices.
+
+  Two sources are accepted, with an explicit index base for each rather than sniffing:
+    * `config["linear_attn_config"]["full_attn_layers"]` -- the Hugging Face field. It is
+      1-indexed by definition (`KimiLinearConfig.is_kda_layer` tests `layer_idx + 1`) and
+      is authoritative when present.
+    * `config["full_attn_layers"]` at the top level -- the MaxText convention used by
+      `kimi-k3.yml` and by test configs, 0-indexed.
+  There is no default layout: a config with neither field (or without `num_hidden_layers`)
+  raises, so a reduced config cannot silently pick up the production KDA/MLA split.
+  """
+  config = _kimi_k3_hf_text_config(config)
+  if config.get("num_hidden_layers") is None:
+    raise ValueError("kimi-k3 param mapping requires `num_hidden_layers` in the HF config")
+  num_layers = int(config["num_hidden_layers"])
+  linear_cfg = config.get("linear_attn_config") or {}
+  if linear_cfg.get("full_attn_layers") is not None:
+    full_attn_layers = {int(x) - 1 for x in linear_cfg["full_attn_layers"]}
+  elif config.get("full_attn_layers") is not None:
+    full_attn_layers = {int(x) for x in config["full_attn_layers"]}
+  else:
+    raise ValueError(
+        "kimi-k3 param mapping requires `linear_attn_config.full_attn_layers` (HF, 1-indexed) "
+        "or a top-level `full_attn_layers` (0-indexed)"
+    )
+  bad = sorted(i for i in full_attn_layers if not 0 <= i < num_layers)
+  if bad:
+    raise ValueError(f"kimi-k3 full_attn_layers resolved to out-of-range 0-indexed layers {bad} for {num_layers} layers")
+  return full_attn_layers
+
+
+def KIMI_K3_HF_WEIGHTS_TO_SHAPE(config):
+  """Returns the HF weight name -> shape map for the released moonshotai/Kimi-K3 language model.
+
+  Keys carry the `language_model.` prefix of the released `KimiK3ForConditionalGeneration`
+  checkpoint, matching `param_mapping.KIMI_K3_MAXTEXT_TO_HF_PARAM_MAPPING`. Accepts the flat
+  `text_config` dict, the nested released `config.json` dict, or a `PretrainedConfig`.
+  """
+  config = _kimi_k3_hf_text_config(config)
+
+  def req(key):
+    return int(_kimi_k3_hf_require(config, key))
+
+  hidden = req("hidden_size")
+  vocab = req("vocab_size")
+  num_layers = req("num_hidden_layers")
+  first_dense = req("first_k_dense_replace")
+  full_attn_layers = _kimi_k3_hf_full_attn_layers(config)
+  linear_cfg = config.get("linear_attn_config") or {}
+
+  lm = "language_model.model"
+  mapping = {
+      f"{lm}.embed_tokens.weight": [vocab, hidden],
+      f"{lm}.norm.weight": [hidden],
+      "language_model.lm_head.weight": [vocab, hidden],
+      f"{lm}.output_attn_res_norm.weight": [hidden],
+      f"{lm}.output_attn_res_proj.weight": [1, hidden],
+  }
+
+  for i in range(num_layers):
+    p = f"{lm}.layers.{i}"
+    mapping.update(
+        {
+            f"{p}.input_layernorm.weight": [hidden],
+            f"{p}.post_attention_layernorm.weight": [hidden],
+            f"{p}.self_attention_res_norm.weight": [hidden],
+            f"{p}.self_attention_res_proj.weight": [1, hidden],
+            f"{p}.mlp_res_norm.weight": [hidden],
+            f"{p}.mlp_res_proj.weight": [1, hidden],
+        }
+    )
+    a = f"{p}.self_attn"
+    if i in full_attn_layers:
+      heads = req("num_attention_heads")
+      q_lora, kv_lora = req("q_lora_rank"), req("kv_lora_rank")
+      nope, rope, v_dim = req("qk_nope_head_dim"), req("qk_rope_head_dim"), req("v_head_dim")
+      mapping.update(
+          {
+              f"{a}.q_a_proj.weight": [q_lora, hidden],
+              f"{a}.q_a_layernorm.weight": [q_lora],
+              f"{a}.q_b_proj.weight": [heads * (nope + rope), q_lora],
+              f"{a}.kv_a_proj_with_mqa.weight": [kv_lora + rope, hidden],
+              f"{a}.kv_a_layernorm.weight": [kv_lora],
+              f"{a}.kv_b_proj.weight": [heads * (nope + v_dim), kv_lora],
+              f"{a}.g_proj.weight": [heads * v_dim, hidden],
+              f"{a}.o_proj.weight": [hidden, heads * v_dim],
+          }
+      )
+    else:
+      kda_heads = int(_kimi_k3_hf_require(linear_cfg, "num_heads"))
+      head_dim = int(_kimi_k3_hf_require(linear_cfg, "head_dim"))
+      conv = int(_kimi_k3_hf_require(linear_cfg, "short_conv_kernel_size"))
+      proj = kda_heads * head_dim
+      mapping.update(
+          {
+              f"{a}.q_proj.weight": [proj, hidden],
+              f"{a}.k_proj.weight": [proj, hidden],
+              f"{a}.v_proj.weight": [proj, hidden],
+              f"{a}.q_conv1d.weight": [proj, 1, conv],
+              f"{a}.k_conv1d.weight": [proj, 1, conv],
+              f"{a}.v_conv1d.weight": [proj, 1, conv],
+              # The release stores A_log as [head_dim]: num_heads log-decays then zero padding.
+              f"{a}.A_log": [max(head_dim, kda_heads)],
+              f"{a}.f_a_proj.weight": [head_dim, hidden],
+              f"{a}.f_b_proj.weight": [proj, head_dim],
+              f"{a}.dt_bias": [proj],
+              f"{a}.b_proj.weight": [kda_heads, hidden],
+              f"{a}.g_proj.weight": [proj, hidden],
+              f"{a}.o_norm.weight": [head_dim],
+              f"{a}.o_proj.weight": [hidden, proj],
+          }
+      )
+
+    if i < first_dense:
+      inter = req("intermediate_size")
+      mapping.update(
+          {
+              f"{p}.mlp.gate_proj.weight": [inter, hidden],
+              f"{p}.mlp.up_proj.weight": [inter, hidden],
+              f"{p}.mlp.down_proj.weight": [hidden, inter],
+          }
+      )
+    else:
+      num_experts = req("num_experts")
+      moe_inter = req("moe_intermediate_size")
+      moe_hidden = req("routed_expert_hidden_size")
+      shared_inter = moe_inter * req("num_shared_experts")
+      m = f"{p}.block_sparse_moe"
+      mapping.update(
+          {
+              f"{m}.gate.weight": [num_experts, hidden],
+              f"{m}.gate.e_score_correction_bias": [num_experts],
+              f"{m}.routed_expert_down_proj.weight": [moe_hidden, hidden],
+              f"{m}.routed_expert_norm.weight": [moe_hidden],
+              f"{m}.routed_expert_up_proj.weight": [hidden, moe_hidden],
+              f"{m}.shared_experts.gate_proj.weight": [shared_inter, hidden],
+              f"{m}.shared_experts.up_proj.weight": [shared_inter, hidden],
+              f"{m}.shared_experts.down_proj.weight": [hidden, shared_inter],
+          }
+      )
+      for e in range(num_experts):
+        mapping[f"{m}.experts.{e}.w1.weight"] = [moe_inter, moe_hidden]
+        mapping[f"{m}.experts.{e}.w3.weight"] = [moe_inter, moe_hidden]
+        mapping[f"{m}.experts.{e}.w2.weight"] = [moe_hidden, moe_inter]
+
+  return mapping
+
+
+def DEEPSEEK_V41_HF_WEIGHTS_TO_SHAPE(config):
+  """Generates a mapping of Hugging Face parameter paths to their expected shapes for DeepSeek-V4.1."""
+  vocab_size = config["vocab_size"]
+  hidden_size = config["hidden_size"]
+  num_hidden_layers = config["num_hidden_layers"]
+  num_attention_heads = config["num_attention_heads"]
+  head_dim = config["head_dim"]
+  q_lora_rank = config["q_lora_rank"]
+  o_lora_rank = config["o_lora_rank"]
+  o_groups = config["o_groups"]
+  moe_intermediate_size = config["moe_intermediate_size"]
+  n_routed_experts = config["n_routed_experts"]
+  hc_mult = config["hc_mult"]
+  hc_dim = (2 + hc_mult) * hc_mult
+  compress_ratios = config["compress_ratios"]
+  kv_source_layer_ids = set(config["kv_source_layer_ids"])
+  index_source_layer_ids = set(config["index_source_layer_ids"])
+  index_n_heads = config["index_n_heads"]
+  index_head_dim = config["index_head_dim"]
+  engram_layer_ids = list(config["engram_layer_ids"])
+  engram_num_embeddings = list(config["engram_num_embeddings"])
+  engram_max_ngram_size = config["engram_max_ngram_size"]
+  engram_n_heads = config["engram_n_heads"]
+  engram_head_dim = config["engram_head_dim"]
+  n_hash_cols = (engram_max_ngram_size - 1) * engram_n_heads
+  has_vision = "vision_config" in config and config["vision_config"] is not None
+
+  mapping = {
+      "embed.weight": [vocab_size, hidden_size],
+      "norm.weight": [hidden_size],
+      "head.weight": [vocab_size, hidden_size],
+  }
+  for layer_idx in range(num_hidden_layers):
+    pfx = f"layers.{layer_idx}"
+    mapping.update(
+        {
+            f"{pfx}.attn_norm.weight": [hidden_size],
+            f"{pfx}.ffn_norm.weight": [hidden_size],
+            f"{pfx}.hc_attn_fn": [hc_dim, hidden_size * hc_mult],
+            f"{pfx}.hc_attn_base": [hc_dim],
+            f"{pfx}.hc_attn_scale": [3],
+            f"{pfx}.hc_ffn_fn": [hc_dim, hidden_size * hc_mult],
+            f"{pfx}.hc_ffn_base": [hc_dim],
+            f"{pfx}.hc_ffn_scale": [3],
+            f"{pfx}.attn.wq_a.weight": [q_lora_rank, hidden_size],
+            f"{pfx}.attn.q_norm.weight": [q_lora_rank],
+            f"{pfx}.attn.wq_b.weight": [num_attention_heads * head_dim, q_lora_rank],
+            f"{pfx}.attn.wkv.weight": [head_dim, hidden_size],
+            f"{pfx}.attn.kv_norm.weight": [head_dim],
+            f"{pfx}.attn.wo_a.weight": [o_groups * o_lora_rank, num_attention_heads * head_dim // o_groups],
+            f"{pfx}.attn.wo_b.weight": [hidden_size, o_groups * o_lora_rank],
+            f"{pfx}.attn.attn_sink": [num_attention_heads],
+            f"{pfx}.ffn.gate.weight": [n_routed_experts, hidden_size],
+            f"{pfx}.ffn.gate.bias": [n_routed_experts],
+            f"{pfx}.ffn.shared_experts.w1.weight": [moe_intermediate_size, hidden_size],
+            f"{pfx}.ffn.shared_experts.w2.weight": [hidden_size, moe_intermediate_size],
+            f"{pfx}.ffn.shared_experts.w3.weight": [moe_intermediate_size, hidden_size],
+        }
+    )
+    if has_vision:
+      mapping[f"{pfx}.ffn.gate.bias_vl"] = [n_routed_experts]
+    if layer_idx in kv_source_layer_ids:
+      mapping[f"{pfx}.attn.compressor.wkv.weight"] = [head_dim, hidden_size]
+      mapping[f"{pfx}.attn.compressor.norm.weight"] = [head_dim]
+      if compress_ratios[layer_idx] > 1:
+        mapping[f"{pfx}.attn.compressor.wgate.weight"] = [head_dim, hidden_size]
+    if layer_idx in index_source_layer_ids:
+      mapping[f"{pfx}.attn.indexer.wq_b.weight"] = [index_n_heads * index_head_dim, q_lora_rank]
+      mapping[f"{pfx}.attn.indexer.weights_proj.weight"] = [index_n_heads, hidden_size]
+      if layer_idx in kv_source_layer_ids:
+        mapping[f"{pfx}.attn.indexer.wk.weight"] = [index_head_dim, head_dim]
+        mapping[f"{pfx}.attn.indexer.k_norm.weight"] = [index_head_dim]
+    for exp_idx in range(n_routed_experts):
+      mapping[f"{pfx}.ffn.experts.{exp_idx}.w1.weight"] = [moe_intermediate_size, hidden_size]
+      mapping[f"{pfx}.ffn.experts.{exp_idx}.w2.weight"] = [hidden_size, moe_intermediate_size]
+      mapping[f"{pfx}.ffn.experts.{exp_idx}.w3.weight"] = [moe_intermediate_size, hidden_size]
+    if layer_idx in engram_layer_ids:
+      engram_pos = engram_layer_ids.index(layer_idx)
+      mapping[f"{pfx}.engram.embed.weight"] = [engram_num_embeddings[engram_pos], engram_head_dim]
+      mapping[f"{pfx}.engram.wkv.weight"] = [hidden_size * (hc_mult + 1), n_hash_cols * engram_head_dim]
+      mapping[f"{pfx}.engram.q_weight"] = [hc_mult, hidden_size]
+      mapping[f"{pfx}.engram.k_weight"] = [hc_mult, hidden_size]
+
+  if has_vision:
+    vcfg = config["vision_config"]
+    vis_hidden = vcfg["hidden_size"]
+    vis_inter = vcfg["intermediate_size"]
+    vis_layers = vcfg["num_hidden_layers"]
+    patch_size = vcfg["patch_size"]
+    num_channels = vcfg["num_channels"]
+    downsample_ratio = vcfg["downsample_ratio"]
+    mapping.update(
+        {
+            "vision.patch_embed.proj.weight": [vis_hidden, num_channels * patch_size * patch_size],
+            "vision.patch_embed.proj.bias": [vis_hidden],
+            "vision.norm.weight": [vis_hidden],
+            "aligner.w1.weight": [hidden_size, vis_hidden * downsample_ratio * downsample_ratio],
+            "aligner.w1.bias": [hidden_size],
+            "aligner.w2.weight": [hidden_size, hidden_size],
+            "aligner.w2.bias": [hidden_size],
+            "image_start": [hidden_size],
+            "image_end": [hidden_size],
+            "image_newline": [hidden_size],
+        }
+    )
+    for blk_idx in range(vis_layers):
+      vblk = f"vision.blocks.{blk_idx}"
+      mapping.update(
+          {
+              f"{vblk}.norm1.weight": [vis_hidden],
+              f"{vblk}.norm2.weight": [vis_hidden],
+              f"{vblk}.attn.wqkv.weight": [3 * vis_hidden, vis_hidden],
+              f"{vblk}.attn.wqkv.bias": [3 * vis_hidden],
+              f"{vblk}.attn.wo.weight": [vis_hidden, vis_hidden],
+              f"{vblk}.attn.wo.bias": [vis_hidden],
+              f"{vblk}.mlp.w1.weight": [2 * vis_inter, vis_hidden],
+              f"{vblk}.mlp.w2.weight": [vis_hidden, vis_inter],
+          }
+      )
+
+  n_mtp_layers = int(config["num_nextn_predict_layers"]) if config.get("num_nextn_predict_layers") is not None else 0
+  dspark_block_size = int(config["dspark_block_size"]) if config.get("dspark_block_size") is not None else 0
+  if n_mtp_layers > 0 and dspark_block_size > 0:
+    dspark_target_layer_ids = list(config["dspark_target_layer_ids"])
+    dspark_markov_rank = int(config["dspark_markov_rank"]) if config.get("dspark_markov_rank") is not None else 256
+    raw_dspark_experts = (
+        int(config["dspark_n_routed_experts"]) if config.get("dspark_n_routed_experts") is not None else 0
+    )
+    dspark_experts = raw_dspark_experts if raw_dspark_experts > 0 else n_routed_experts
+    for s in range(n_mtp_layers):
+      pfx = f"mtp.{s}"
+      if s == 0:
+        mapping[f"{pfx}.main_proj.weight"] = [hidden_size, len(dspark_target_layer_ids) * hidden_size]
+        mapping[f"{pfx}.main_norm.weight"] = [hidden_size]
+      mapping.update(
+          {
+              f"{pfx}.attn_norm.weight": [hidden_size],
+              f"{pfx}.ffn_norm.weight": [hidden_size],
+              f"{pfx}.hc_attn_fn": [hc_dim, hidden_size * hc_mult],
+              f"{pfx}.hc_attn_base": [hc_dim],
+              f"{pfx}.hc_attn_scale": [3],
+              f"{pfx}.hc_ffn_fn": [hc_dim, hidden_size * hc_mult],
+              f"{pfx}.hc_ffn_base": [hc_dim],
+              f"{pfx}.hc_ffn_scale": [3],
+              f"{pfx}.attn.wq_a.weight": [q_lora_rank, hidden_size],
+              f"{pfx}.attn.q_norm.weight": [q_lora_rank],
+              f"{pfx}.attn.wq_b.weight": [num_attention_heads * head_dim, q_lora_rank],
+              f"{pfx}.attn.wkv.weight": [head_dim, hidden_size],
+              f"{pfx}.attn.kv_norm.weight": [head_dim],
+              f"{pfx}.attn.wo_a.weight": [o_groups * o_lora_rank, num_attention_heads * head_dim // o_groups],
+              f"{pfx}.attn.wo_b.weight": [hidden_size, o_groups * o_lora_rank],
+              f"{pfx}.attn.attn_sink": [num_attention_heads],
+              f"{pfx}.ffn.gate.weight": [dspark_experts, hidden_size],
+              f"{pfx}.ffn.gate.bias": [dspark_experts],
+              f"{pfx}.ffn.shared_experts.w1.weight": [moe_intermediate_size, hidden_size],
+              f"{pfx}.ffn.shared_experts.w2.weight": [hidden_size, moe_intermediate_size],
+              f"{pfx}.ffn.shared_experts.w3.weight": [moe_intermediate_size, hidden_size],
+          }
+      )
+      if has_vision:
+        mapping[f"{pfx}.ffn.gate.bias_vl"] = [dspark_experts]
+      for e in range(dspark_experts):
+        mapping[f"{pfx}.ffn.experts.{e}.w1.weight"] = [moe_intermediate_size, hidden_size]
+        mapping[f"{pfx}.ffn.experts.{e}.w2.weight"] = [hidden_size, moe_intermediate_size]
+        mapping[f"{pfx}.ffn.experts.{e}.w3.weight"] = [moe_intermediate_size, hidden_size]
+      if s == n_mtp_layers - 1:
+        mapping[f"{pfx}.norm.weight"] = [hidden_size]
+        mapping[f"{pfx}.markov_head.embed.weight"] = [vocab_size, dspark_markov_rank]
+        mapping[f"{pfx}.markov_head.head.weight"] = [vocab_size, dspark_markov_rank]
+        mapping[f"{pfx}.confidence_head.proj.weight"] = [1, hidden_size + dspark_markov_rank]
+  return mapping
+
+
+def MUSE_SPARK_HF_WEIGHTS_TO_SHAPE(config):
+  """Returns mapping between HuggingFace weights path and weights shape for meta-models/Muse-Spark-Open-816B-A42B."""
+  if not isinstance(config, dict):
+    config = config.to_dict()
+  tcfg = config.get("text_config", config)
+  if not isinstance(tcfg, dict):
+    tcfg = tcfg.to_dict()
+  hidden_size = tcfg["hidden_size"]
+  intermediate_size = tcfg["intermediate_size"]
+  moe_hidden_size = tcfg.get("moe_hidden_size", hidden_size)
+  moe_intermediate_size = tcfg["moe_intermediate_size"]
+  num_hidden_layers = tcfg["num_hidden_layers"]
+  num_attention_heads = tcfg["num_attention_heads"]
+  num_key_value_heads = tcfg["num_key_value_heads"]
+  head_dim = tcfg.get("head_dim", hidden_size // num_attention_heads)
+  num_local_experts = tcfg["num_local_experts"]
+  vocab_size = tcfg["vocab_size"]
+  mlp_layer_types = tcfg.get("mlp_layer_types", ["sparse"] * num_hidden_layers)
+
+  mapping = {
+      "model.language_model.embed_tokens.weight": [vocab_size, hidden_size],
+      "model.language_model.norm.weight": [hidden_size],
+      "lm_head.weight": [vocab_size, hidden_size],
+  }
+
+  for i in range(num_hidden_layers):
+    pfx = f"model.language_model.layers.{i}"
+    is_moe = i < len(mlp_layer_types) and mlp_layer_types[i] == "sparse"
+    mapping.update(
+        {
+            f"{pfx}.input_layernorm.weight": [hidden_size],
+            f"{pfx}.self_attn.q_proj.weight": [num_attention_heads * head_dim, hidden_size],
+            f"{pfx}.self_attn.k_proj.weight": [num_key_value_heads * head_dim, hidden_size],
+            f"{pfx}.self_attn.v_proj.weight": [num_key_value_heads * head_dim, hidden_size],
+            f"{pfx}.self_attn.gate_proj.weight": [num_attention_heads * head_dim, hidden_size],
+            f"{pfx}.self_attn.o_proj.weight": [hidden_size, num_attention_heads * head_dim],
+            f"{pfx}.post_attention_residual_gate.gate": [hidden_size],
+            f"{pfx}.pre_feedforward_layernorm.weight": [hidden_size],
+            f"{pfx}.post_feedforward_layernorm.weight": [hidden_size],
+            f"{pfx}.post_feedforward_residual_gate.gate": [hidden_size],
+        }
+    )
+    if is_moe:
+      mapping.update(
+          {
+              f"{pfx}.mlp.gate.weight": [num_local_experts, hidden_size],
+              f"{pfx}.mlp.gate.e_score_correction_bias": [num_local_experts],
+              f"{pfx}.mlp.pre_expert_proj.weight": [moe_hidden_size, hidden_size],
+              f"{pfx}.mlp.pre_expert_norm.weight": [moe_hidden_size],
+              f"{pfx}.mlp.experts.gate_up_proj": [num_local_experts, 2 * moe_intermediate_size, moe_hidden_size],
+              f"{pfx}.mlp.experts.down_proj": [num_local_experts, moe_hidden_size, moe_intermediate_size],
+              f"{pfx}.mlp.experts.post_expert_norm.weight": [moe_hidden_size],
+              f"{pfx}.mlp.post_expert_proj.weight": [hidden_size, moe_hidden_size],
+          }
+      )
+    else:
+      mapping.update(
+          {
+              f"{pfx}.mlp.gate_proj.weight": [intermediate_size, hidden_size],
+              f"{pfx}.mlp.up_proj.weight": [intermediate_size, hidden_size],
+              f"{pfx}.mlp.down_proj.weight": [hidden_size, intermediate_size],
+          }
+      )
   return mapping
 
 
@@ -1673,6 +2218,7 @@ HF_SHAPE = {
     "gemma3-4b": GEMMA3_HF_WEIGHTS_TO_SHAPE,
     "gemma3-12b": GEMMA3_HF_WEIGHTS_TO_SHAPE,
     "gemma3-27b": GEMMA3_HF_WEIGHTS_TO_SHAPE,
+    "gemma4-12b": GEMMA4_HF_WEIGHTS_TO_SHAPE,
     "gemma4-26b": GEMMA4_HF_WEIGHTS_TO_SHAPE,
     "gemma4-31b": GEMMA4_HF_WEIGHTS_TO_SHAPE,
     "gemma4-e2b": GEMMA4_SMALL_HF_WEIGHTS_TO_SHAPE,
@@ -1703,6 +2249,11 @@ HF_SHAPE = {
     "deepseek4-284b": DEEPSEEKV4_HF_WEIGHTS_TO_SHAPE,
     "deepseek4-1600b": DEEPSEEKV4_HF_WEIGHTS_TO_SHAPE,
     "hy4-preview": HY4_HF_WEIGHTS_TO_SHAPE,
+    "kimi-k3": KIMI_K3_HF_WEIGHTS_TO_SHAPE,
+    "deepseek4.1-flash": DEEPSEEK_V41_HF_WEIGHTS_TO_SHAPE,
+    "deepseek4.1-flash-mini": DEEPSEEK_V41_HF_WEIGHTS_TO_SHAPE,
+    "glm5.1-744b": GLM5_1_HF_WEIGHTS_TO_SHAPE,
+    "glm5.2-744b": GLM5_2_HF_WEIGHTS_TO_SHAPE,
     "gpt-oss-20b": GPT_OSS_HF_WEIGHTS_TO_SHAPE,
     "gpt-oss-120b": GPT_OSS_HF_WEIGHTS_TO_SHAPE,
     "mixtral-8x7b": MIXTRAL_HF_WEIGHTS_TO_SHAPE,
@@ -1718,4 +2269,5 @@ HF_SHAPE = {
     "qwen3.8-flash-next": QWEN3_8_FLASH_NEXT_HF_WEIGHTS_TO_SHAPE,
     "qwen3.8-flash-next-mini": QWEN3_8_FLASH_NEXT_HF_WEIGHTS_TO_SHAPE,
     "granite-3.0-1b-a400m": checkpoint_mappings_granitemoe.GRANITEMOE_HF_WEIGHTS_TO_SHAPE,
+    "muse-spark-816b-a42b": MUSE_SPARK_HF_WEIGHTS_TO_SHAPE,
 }
