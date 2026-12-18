@@ -3291,7 +3291,7 @@ def _patch_pgle_profiler() -> None:
   # retry's raw XSpace and then discards it.
   _original_get_fdo_profile = _jax_profiler._profiler.get_fdo_profile  # pylint: disable=protected-access
 
-  def _get_fdo_profile_and_capture(xspace):
+  def _get_fdo_profile_and_capture(xspace, *args, **kwargs):
     try:
       all_costs = _load_costs_from_xspace_bytes(
           bytes(xspace),
@@ -3318,7 +3318,7 @@ def _patch_pgle_profiler() -> None:
           "gpu_collective_overlap_pass: failed to extract per-invocation costs from live PGLE data: %s",
           exc,
       )
-    return _original_get_fdo_profile(xspace)
+    return _original_get_fdo_profile(xspace, *args, **kwargs)
 
   _jax_profiler._profiler.get_fdo_profile = _get_fdo_profile_and_capture  # pylint: disable=protected-access
 
