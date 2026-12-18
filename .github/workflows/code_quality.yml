@@ -64,6 +64,20 @@ jobs:
         python3 .github/scripts/gemini_review_state_test.py
         python3 .github/scripts/gemini_investigate_state_test.py
 
+    - name: Check repository and PR hygiene
+      env:
+        PR_TITLE: ${{ github.event.pull_request.title }}
+        PR_BODY: ${{ github.event.pull_request.body }}
+      run: |
+        if [ "${{ github.event_name }}" == "pull_request" ]; then
+          git fetch origin "$GITHUB_BASE_REF"
+          MERGE_BASE=$(git merge-base "origin/$GITHUB_BASE_REF" HEAD)
+          git diff -z --name-only --diff-filter=ACMR "$MERGE_BASE" HEAD | \
+            python3 .github/scripts/check_oss_hygiene.py --root . --check-pr-env --files-from-stdin0
+        else
+          python3 .github/scripts/check_oss_hygiene.py --root . --check-pr-env
+        fi
+
     - name: Run code quality checks
       run: |
         . "$GITHUB_WORKSPACE"/venv/bin/activate
