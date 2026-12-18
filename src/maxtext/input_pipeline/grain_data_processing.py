@@ -1443,6 +1443,8 @@ def make_grain_train_iterator(
           max_workers=config.grain_data_source_max_workers,
           manifest_path=train_manifest_path,
           write_manifest=write_manifest,
+          startup_jitter_max_seconds=getattr(config, "grain_startup_jitter_max_seconds", 0.0),
+          startup_jitter_seed=config.data_shuffle_seed,
       )
     if config.grain_use_elastic_iterator:
       preprocessing_fn = functools.partial(_make_elastic_iterator, config=config, preprocessing_fn=preprocessing_fn)
@@ -1457,6 +1459,11 @@ def make_grain_train_iterator(
         elastic=config.grain_use_elastic_iterator,
         count_shards=count_shards,
         per_shard_state=uses_elastic_iter_dataset(config),
+    )
+
+  if file_instructions is None:
+    arrayrecord_utils.sleep_startup_jitter(
+        getattr(config, "grain_startup_jitter_max_seconds", 0.0), config.data_shuffle_seed, jax.process_index()
     )
 
   if 0 < config.expansion_factor_real_data < 1:
@@ -1620,6 +1627,10 @@ def make_grain_eval_iterator(
   )
 
   if not config.colocated_python_data_input:
+    if file_instructions is None:
+      arrayrecord_utils.sleep_startup_jitter(
+          getattr(config, "grain_startup_jitter_max_seconds", 0.0), config.data_shuffle_seed, jax.process_index()
+      )
     dataloading_host_index, dataloading_host_count = input_pipeline_utils.get_dataloading_shard(config, process_indices)
     eval_ds = get_ds_fn(
         dataloading_host_index=dataloading_host_index,
@@ -1639,6 +1650,8 @@ def make_grain_eval_iterator(
           max_workers=config.grain_data_source_max_workers,
           manifest_path=eval_manifest_path,
           write_manifest=write_manifest,
+          startup_jitter_max_seconds=getattr(config, "grain_startup_jitter_max_seconds", 0.0),
+          startup_jitter_seed=config.data_shuffle_seed,
       )
     global_shape = (config.global_batch_size_to_load_eval, config.max_target_length)
     return multihost_dataloading.RemoteIteratorWrapper(
