@@ -210,7 +210,7 @@ class Qwen3VLMultimodalHandler:
         raise ValueError("Multimodal feature is missing data (image_grid_thw) required for Qwen3-VL MRoPE positions.")
       mm_input = mm_feature.data.get_data()
       if mm_input.get("video_grid_thw") is not None:
-        raise ValueError("The Qwen3-VL vLLM handler does not support video inputs.")
+        raise ValueError(f"The vLLM multimodal handler of {maxtext_config.model_name} does not support video inputs.")
       grid = normalize_mm_grid_thw(mm_input.get("image_grid_thw"))
       if not grid:
         raise ValueError("Multimodal feature is missing data (image_grid_thw) required for Qwen3-VL MRoPE positions.")
@@ -256,7 +256,46 @@ def split_deepstack_embeddings(
   return token_embeds, deepstack_features, has_deepstack
 
 
-_MULTIMODAL_HANDLERS: tuple[tuple[str, MultimodalHandler], ...] = (("qwen3-vl", Qwen3VLMultimodalHandler()),)
+class Qwen3_5MultimodalHandler(Qwen3VLMultimodalHandler):
+  """Connects vLLM's Qwen3.5 processor to MaxText's vision encoder.
+
+  Qwen3.5 uses the Qwen3-VL image processor, vision tower layout and MRoPE positions, and has no deepstack
+  features. Only the processing info differs, because vLLM checks the type of the Hugging Face config in it.
+  """
+
+  def __init__(self, processing_info_name: str):
+    """Sets the vLLM processing info class to register.
+
+    Args:
+      processing_info_name: Name of a class in ``vllm.model_executor.models.qwen3_5``. The dense and the MoE
+        models have different Hugging Face config classes, so each has its own processing info.
+    """
+    self._processing_info_name = processing_info_name
+
+  def register_processor(self, model_class: type) -> None:
+    """Registers vLLM's Qwen3.5 processor for the MaxText wrapper."""
+    # These imports are intentionally local. Text-only MaxText users should not
+    # need vLLM's multimodal model modules during adapter import.
+    from vllm.model_executor.models import qwen3_5  # pylint: disable=import-outside-toplevel
+    from vllm.model_executor.models.qwen3_vl import (  # pylint: disable=import-outside-toplevel
+        Qwen3VLDummyInputsBuilder,
+        Qwen3VLMultiModalProcessor,
+    )
+    from vllm.multimodal import MULTIMODAL_REGISTRY  # pylint: disable=import-outside-toplevel
+
+    MULTIMODAL_REGISTRY.register_processor(
+        Qwen3VLMultiModalProcessor,
+        info=getattr(qwen3_5, self._processing_info_name),
+        dummy_inputs=Qwen3VLDummyInputsBuilder,
+    )(model_class)
+
+
+# The first matching prefix wins, so the dense qwen3.5-9b is listed before the prefix of the MoE models.
+_MULTIMODAL_HANDLERS: tuple[tuple[str, MultimodalHandler], ...] = (
+    ("qwen3-vl", Qwen3VLMultimodalHandler()),
+    ("qwen3.5-9b", Qwen3_5MultimodalHandler("Qwen3_5ProcessingInfo")),
+    ("qwen3.5-", Qwen3_5MultimodalHandler("Qwen3_5MoeProcessingInfo")),
+)
 
 
 def get_multimodal_handler(model_name: str | None) -> MultimodalHandler | None:
