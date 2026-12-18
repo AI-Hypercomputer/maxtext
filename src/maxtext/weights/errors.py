@@ -19,9 +19,14 @@ from typing import Literal
 
 PlanErrorKind = Literal[
     "invalid_rule",
+    "unmapped_source",
+    "unmapped_target",
+    "unfired_rule",
+    "shape_mismatch",
+    "dtype_mismatch",
     "sharding_indivisible",
     "quant_block_indivisible",
-    "dtype_mismatch",
+    "output_size_exceeded",
     "weight_spec_mismatch",
 ]
 
