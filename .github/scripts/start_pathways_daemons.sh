@@ -13,33 +13,44 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Stop leftover Pathways daemons, launch fresh ones, and wait for proxy readiness.
+# Launch the Pathways resource manager, worker, and proxy, then wait for the proxy
+# to accept connections. Fails fast if any daemon exits during startup.
 set -euo pipefail
 
-stop_existing_daemons() {
-  pkill -9 -f '/usr/pathways/run/cloud_pathways_server_sanitized' 2>/dev/null || true
-  pkill -9 -f '/usr/pathways/run/cloud_proxy_server_sanitized' 2>/dev/null || true
-  for _ in {1..10}; do
-    if ! pgrep -f '/usr/pathways/run/cloud_(pathways|proxy)_server_sanitized' >/dev/null 2>&1; then
-      return 0
-    fi
-    sleep 0.5
-  done
-  echo "ERROR: Timed out waiting for stale Pathways daemons to exit" >&2
+# Return 1 (and report the exit status) if the daemon with this PID has exited.
+check_daemon_alive() {
+  local name="$1" pid="$2" status=0
+  if kill -0 "${pid}" 2>/dev/null; then
+    return 0
+  fi
+  wait "${pid}" || status=$?
+  echo "ERROR: Pathways ${name} (pid ${pid}) exited with status ${status} during startup" >&2
   return 1
+}
+
+check_daemons_alive() {
+  check_daemon_alive "Resource Manager" "${RM_PID}" &&
+    check_daemon_alive "Worker" "${WORKER_PID}" &&
+    check_daemon_alive "Proxy" "${PROXY_PID}"
 }
 
 wait_for_proxy() {
   echo "Waiting for Pathways Proxy at 127.0.0.1:29000..."
   for _ in {1..30}; do
+    check_daemons_alive || return 1
     if python3 -c "import socket; socket.create_connection(('127.0.0.1', 29000), timeout=1)" 2>/dev/null; then
       echo "Pathways Proxy port is open and listening!"
       sleep 2  # Allow gRPC server to complete internal handshakes
+      check_daemons_alive || return 1
       return 0
     fi
     sleep 2
   done
   echo "ERROR: Pathways Proxy failed to start within 60s" >&2
+  return 1
+}
+
+dump_daemon_logs() {
   for f in /tmp/pathways_rm.log /tmp/pathways_worker.log /tmp/pathways_proxy.log; do
     if [ -e "${f}" ]; then
       echo "=== ${f} ==="
@@ -50,10 +61,7 @@ wait_for_proxy() {
         "${f}" || true
     fi
   done
-  return 1
 }
-
-stop_existing_daemons
 
 # Omit --scratch_location / --gcs_scratch_location so Pathways uses its in-memory
 # compilation cache instead of synchronous GCS cache RPCs on a cold per-run path.
@@ -64,12 +72,14 @@ TPU_SKIP_MDS_QUERY=true /usr/pathways/run/cloud_pathways_server_sanitized \
   --enforce_kernel_ipv6_support=false \
   --instance_count=1 \
   --instance_type=tpuv6e:2x2 > /tmp/pathways_rm.log 2>&1 &
+RM_PID=$!
 
 echo "Starting Pathways Worker..."
 /usr/pathways/run/cloud_pathways_server_sanitized \
   --server_port=29005 \
   --resource_manager_address=127.0.0.1:29001 \
   --enforce_kernel_ipv6_support=false > /tmp/pathways_worker.log 2>&1 &
+WORKER_PID=$!
 
 echo "Starting Pathways Proxy..."
 XLA_FLAGS="--xla_dump_to=/tmp/aot_test_dump --xla_dump_hlo_as_text --xla_dump_hlo_module_re=jit_train_step" \
@@ -78,5 +88,9 @@ XLA_FLAGS="--xla_dump_to=/tmp/aot_test_dump --xla_dump_hlo_as_text --xla_dump_hl
   --resource_manager_address=127.0.0.1:29001 \
   --xla_tpu_scoped_vmem_limit_kib=65536 \
   --xla_tpu_spmd_rng_bit_generator_unsafe=true > /tmp/pathways_proxy.log 2>&1 &
+PROXY_PID=$!
 
-wait_for_proxy
+if ! wait_for_proxy; then
+  dump_daemon_logs
+  exit 1
+fi

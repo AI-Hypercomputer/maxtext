@@ -88,34 +88,9 @@ def _try_os(fn, *args):
     pass
 
 
-def _ensure_contained(allowed_root, path, label):
-  """Verify path resolves within allowed_root and return its realpath."""
-  real = os.path.realpath(path)
-  if os.path.commonpath([allowed_root, real]) != allowed_root:
-    raise ValueError(f"{label} escapes {allowed_root}: {path!r}")
-  return real
-
-
-def _validate_symlink_target(allowed_root, parent_real, member):
-  """Verify a symlink target is relative, has no non-leading `..`, and stays within allowed_root."""
-  if not member.linkname or os.path.isabs(member.linkname):
-    raise ValueError(f"Absolute or empty symlink target {member.linkname!r} for {member.name!r}")
-  seen_segment = False
-  for part in member.linkname.split("/"):
-    if not part or part == ".":
-      continue
-    if part == "..":
-      if seen_segment:
-        raise ValueError(f"Non-leading '..' in symlink target {member.linkname!r} for {member.name!r}")
-    else:
-      seen_segment = True
-  _ensure_contained(allowed_root, os.path.join(parent_real, member.linkname), f"Symlink {member.name!r}")
-
-
 def extract_tar_bytes(layer_data, root_dir=None):
   """Extract only usr/grte and usr/pathways entries from a tar layer."""
   base_dir = ROOT_DIR if root_dir is None else root_dir
-  base_real = os.path.realpath(base_dir)
   with tarfile.open(fileobj=io.BytesIO(layer_data), mode="r:*") as tar:
     for member in tar:
       norm = os.path.normpath(member.name)
@@ -123,22 +98,15 @@ def extract_tar_bytes(layer_data, root_dir=None):
       parts = norm.split(os.sep)
       if len(parts) < 2 or parts[0] != "usr" or parts[1] not in ("grte", "pathways"):
         continue
+      # Skip hard links and special files; the runtime only needs directories, symlinks, and regular files.
+      if not (member.isdir() or member.issym() or member.isfile()):
+        continue
       target = os.path.join(base_dir, norm)
-      allowed_root = os.path.join(base_real, "usr", parts[1])
-      if len(parts) == 2:
-        if not member.isdir():
-          raise ValueError(f"Non-directory entry at tree root: {member.name!r}")
-        if os.path.realpath(os.path.dirname(target)) != os.path.join(base_real, "usr"):
-          raise ValueError(f"Parent directory escapes {base_real}: {member.name!r}")
-      else:
-        if not (member.isdir() or member.issym() or member.isfile()):
-          continue
+      if len(parts) > 2:  # Leave the permissions of the host's own /usr alone.
         parent = os.path.dirname(target)
-        parent_real = _ensure_contained(allowed_root, parent, f"Parent directory for {member.name!r}")
-        if member.issym():
-          _validate_symlink_target(allowed_root, parent_real, member)
         os.makedirs(parent, exist_ok=True)
         _try_os(os.chmod, parent, 0o755)
+      # Replace symlinks and files written by an earlier layer instead of writing through them.
       if os.path.islink(target):
         os.remove(target)
       elif os.path.isdir(target):

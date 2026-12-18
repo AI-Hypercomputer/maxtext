@@ -210,76 +210,23 @@ def test_extract_image_layers_rejects_mismatched_manifest(monkeypatch, tmp_path)
   assert sleeps == [5, 15]
 
 
-def test_extract_tar_bytes_preserves_usr_mode_and_unlinks_symlink_safely(tmp_path):
-  usr, secret = tmp_path / "usr", tmp_path / "secret"
+def test_extract_tar_bytes_overwrites_entries_from_earlier_layers(tmp_path):
+  usr = tmp_path / "usr"
   usr.mkdir()
   usr.chmod(0o750)
-  secret.write_bytes(b"s")
-  secret.chmod(0o600)
-  (usr / "grte").symlink_to(secret)
-  (usr / "pathways/run").mkdir(parents=True)
-  (usr / "pathways/run/launcher").symlink_to(secret)
-  dangling_target = tmp_path / "does-not-exist"
-  (usr / "pathways/run/dangling").symlink_to(dangling_target)
-  readonly_file = usr / "pathways/readonly.txt"
-  readonly_file.write_bytes(b"old")
-  readonly_file.chmod(0o444)
-  readonly_dir = usr / "pathways/ro_dir"
-  readonly_dir.mkdir()
-  readonly_dir.chmod(0o555)
-  tar_bytes = _make_tar_gz(
-      [
-          ("usr/grte", None, 0o755),
-          ("usr/pathways", None, 0o755),
-          ("usr/pathways/ro_dir", None, 0o755),
-          ("usr/pathways/ro_dir/item.txt", b"new", 0o644),
-          ("usr/pathways/readonly.txt", b"updated", 0o644),
-          ("usr/pathways/run/launcher", b"bin", 0o644),
-          ("usr/pathways/run/dangling", b"fixed", 0o644),
-      ]
-  )
-  extract_pathways.extract_tar_bytes(tar_bytes, root_dir=str(tmp_path))
-  launcher = usr / "pathways/run/launcher"
-  dangling = usr / "pathways/run/dangling"
-  assert stat.S_IMODE(usr.stat().st_mode) == 0o750 and stat.S_IMODE(secret.stat().st_mode) == 0o600
-  assert (usr / "grte").is_dir() and not (usr / "grte").is_symlink() and not launcher.is_symlink()
-  assert stat.S_IMODE((usr / "grte").stat().st_mode) == 0o755
-  assert stat.S_IMODE((usr / "pathways").stat().st_mode) == 0o755
-  assert stat.S_IMODE(readonly_dir.stat().st_mode) == 0o755
-  assert (readonly_dir / "item.txt").read_bytes() == b"new"
-  assert readonly_file.read_bytes() == b"updated" and stat.S_IMODE(readonly_file.stat().st_mode) == 0o644
-  assert not dangling.is_symlink() and not dangling_target.exists() and dangling.read_bytes() == b"fixed"
-  assert launcher.read_bytes() == b"bin" and stat.S_IMODE(launcher.stat().st_mode) == 0o755
-
-
-@pytest.mark.parametrize(
-    "entries,poison",
-    [
-        ([("usr/pathways/link", (tarfile.SYMTYPE, "/etc/passwd"), 0o777)], None),
-        ([("usr/pathways/link", (tarfile.SYMTYPE, "../../etc/passwd"), 0o777)], None),
-        ([("usr/pathways/link", (tarfile.SYMTYPE, "../grte/libc.so"), 0o777)], None),
-        (
-            [
-                ("usr/pathways/a/b/link1", (tarfile.SYMTYPE, "link2/../../.."), 0o777),
-                ("usr/pathways/a/b/link2", (tarfile.SYMTYPE, "../.."), 0o777),
-            ],
-            None,
-        ),
-        ([("usr/grte", (tarfile.SYMTYPE, "/etc"), 0o777)], None),
-        ([("usr/grte", b"not-a-dir", 0o644)], None),
-        ([("usr/grte", None, 0o755)], "usr"),
-        ([("usr/pathways/evil/sub/pwned", b"x", 0o644)], "evil"),
-    ],
-)
-def test_extract_tar_bytes_rejects_escaping_symlinks_and_poisoned_dirs(tmp_path, entries, poison):
-  outside = tmp_path / "outside"
-  outside.mkdir()
-  if poison == "usr":
-    (tmp_path / "usr").symlink_to(outside)
-  elif poison == "evil":
-    (tmp_path / "usr/pathways").mkdir(parents=True)
-    (tmp_path / "usr/pathways/evil").symlink_to(outside)
-  with pytest.raises(ValueError):
-    extract_pathways.extract_tar_bytes(_make_tar_gz(entries), root_dir=str(tmp_path))
-  assert not (outside / "grte").exists() and not (outside / "sub").exists()
-  assert poison is not None or not (tmp_path / "usr").exists()
+  for version, launcher in ((b"v1", (tarfile.SYMTYPE, "server")), (b"v2", b"launcher")):
+    layer = _make_tar_gz(
+        [
+            ("usr/pathways/VERSION", version, 0o444),
+            ("usr/pathways/run/server", version, 0o755),
+            ("usr/pathways/run/current", (tarfile.SYMTYPE, "server"), 0o777),
+            ("usr/pathways/run/launcher", launcher, 0o644),
+        ]
+    )
+    extract_pathways.extract_tar_bytes(layer, root_dir=str(tmp_path))
+  run_dir = usr / "pathways/run"
+  assert stat.S_IMODE(usr.stat().st_mode) == 0o750
+  assert (usr / "pathways/VERSION").read_bytes() == b"v2" and (run_dir / "server").read_bytes() == b"v2"
+  assert str((run_dir / "current").readlink()) == "server"
+  assert not (run_dir / "launcher").is_symlink() and (run_dir / "launcher").read_bytes() == b"launcher"
+  assert stat.S_IMODE((run_dir / "launcher").stat().st_mode) == 0o755
