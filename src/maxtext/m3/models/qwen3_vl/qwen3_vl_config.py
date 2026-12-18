@@ -56,6 +56,8 @@ class Qwen3VLConfig(Qwen3Config):
       (5, 11, 17),
       description="Vision encoder block indices injected via DeepStack.",
   )
+  image_token_id: int = Field(151655, description="Placeholder token ID for image patches (`<|image_pad|>`).")
+  video_token_id: int = Field(151656, description="Placeholder token ID for video patches (`<|video_pad|>`).")
 
   @model_validator(mode="after")
   def _validate_vision_and_mrope(self) -> "Qwen3VLConfig":
