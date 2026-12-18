@@ -1378,7 +1378,10 @@ def _dense_separate(
   prec = _matmul_precision(x.dtype)
   gate = checkpoint_name(jnp.einsum("bse,neh->bsnh", x, wi_0, precision=prec), "moe_gate_up")
   up = checkpoint_name(jnp.einsum("bse,neh->bsnh", x, wi_1, precision=prec), "moe_gate_up")
-  hidden = _apply_gated_activation(gate, up, activation=activation, swiglu_limit=swiglu_limit, out_dtype=x.dtype)
+  hidden = checkpoint_name(
+      _apply_gated_activation(gate, up, activation=activation, swiglu_limit=swiglu_limit, out_dtype=x.dtype),
+      "moe_swiglu_hidden",
+  )
   weighted_hidden = (hidden.astype(_COMBINE_DTYPE) * table[..., None].astype(_COMBINE_DTYPE)).astype(wo.dtype)
   return jnp.einsum("bsnh,nhe->bse", weighted_hidden, wo, precision=prec, preferred_element_type=_COMBINE_DTYPE)
 
@@ -1403,8 +1406,11 @@ def _dense_fused(
     table = checkpoint_name(combine_weights(eff_weights, eff_indices, num_experts), "moe_routing")
     prec = _matmul_precision(x.dtype)
     gu = checkpoint_name(jnp.einsum("bse,negh->bsngh", x, gate_up_proj, precision=prec), "moe_gate_up")
-    hidden = _apply_gated_activation(
-        gu[..., 0, :], gu[..., 1, :], activation=activation, swiglu_limit=swiglu_limit, out_dtype=x.dtype
+    hidden = checkpoint_name(
+        _apply_gated_activation(
+            gu[..., 0, :], gu[..., 1, :], activation=activation, swiglu_limit=swiglu_limit, out_dtype=x.dtype
+        ),
+        "moe_swiglu_hidden",
     )
     weighted_hidden = (hidden.astype(_COMBINE_DTYPE) * table[..., None].astype(_COMBINE_DTYPE)).astype(down_proj.dtype)
     return jnp.einsum("bsnh,nhe->bse", weighted_hidden, down_proj, precision=prec, preferred_element_type=_COMBINE_DTYPE)
@@ -1474,24 +1480,30 @@ def _run_local_expert_mlp(
     w_gu, w_dn = projections
     gate_up = checkpoint_name(matmul_fn(sorted_x, w_gu, group_sizes), "moe_gate_up")
     gate, up = jnp.split(gate_up, 2, axis=-1)
-    hidden = _apply_gated_activation(
-        gate,
-        up,
-        activation=activation,
-        swiglu_limit=swiglu_limit,
-        out_dtype=sorted_x.dtype,
+    hidden = checkpoint_name(
+        _apply_gated_activation(
+            gate,
+            up,
+            activation=activation,
+            swiglu_limit=swiglu_limit,
+            out_dtype=sorted_x.dtype,
+        ),
+        "moe_swiglu_hidden",
     )
     return matmul_fn(hidden, w_dn, group_sizes, preferred_element_type=out_dtype)
 
   wi_0, wi_1, wo = projections
   gate = checkpoint_name(matmul_fn(sorted_x, wi_0, group_sizes), "moe_gate_up")
   up = checkpoint_name(matmul_fn(sorted_x, wi_1, group_sizes), "moe_gate_up")
-  hidden = _apply_gated_activation(
-      gate,
-      up,
-      activation=activation,
-      swiglu_limit=swiglu_limit,
-      out_dtype=sorted_x.dtype,
+  hidden = checkpoint_name(
+      _apply_gated_activation(
+          gate,
+          up,
+          activation=activation,
+          swiglu_limit=swiglu_limit,
+          out_dtype=sorted_x.dtype,
+      ),
+      "moe_swiglu_hidden",
   )
   return matmul_fn(hidden, wo, group_sizes, preferred_element_type=out_dtype)
 
