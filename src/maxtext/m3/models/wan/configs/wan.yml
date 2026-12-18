@@ -100,6 +100,10 @@ transformer:
   use_experimental_scheduler: True
   ulysses_shards: -1
   ulysses_attention_chunks: 1
+  # Training-perf knobs (see transformer_wan.WanModel): FFN sequence chunks, and with attention="wan_flash" pad the
+  # video tokens once in the model (True) or inside the kernel (False).
+  ffn_seq_chunks: 1
+  pad_tokens_for_wan_flash: True
   flash_min_seq_length: 0
   attention_sharding_uniform: True
   mask_padding_tokens: True
@@ -343,6 +347,10 @@ trainer:
   enable_profiler: False
   skip_first_n_steps_for_profiler: 1
   profiler_steps: 1
+  # loop_diffusers: MFU denominator (dense bf16 peak TFLOP/s of one chip; TPU v6e: 918), and whether to write the
+  # trained transformer for sample.py at the end (perf runs can skip the multi-GB export).
+  peak_tflops_per_chip: 918.0
+  export_after_training: True
 
 data:
   dataset_type: "synthetic"
