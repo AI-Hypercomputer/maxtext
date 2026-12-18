@@ -18,7 +18,7 @@ llguidance<1.8.0
 loguru
 lxml
 mistral_common
-ml-goodput-measurement>=0.2.3
+ml-goodput-measurement>=0.3.0
 model-hosting-container-standards
 nanobind>=2.5.0
 openai
