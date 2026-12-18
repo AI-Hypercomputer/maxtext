@@ -866,9 +866,15 @@ class TestDeepSeek41MultimodalJitStep(unittest.TestCase):
 class TestSetupTrainLoopValidatesWeights(unittest.TestCase):
   """setup_train_loop runs the weight validation hook only for a restored state."""
 
-  def _setup_train_loop(self, was_restored, **overrides):
-    """Runs setup_train_loop on a tiny model whose state reports `was_restored`; returns its output and the hook mock."""
-    config = pyconfig.initialize(
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    cls.config = cls._tiny_config()
+    cls.diloco_config = cls._tiny_config(enable_diloco=True, num_diloco_replicas=2, dcn_diloco_parallelism=2)
+
+  @staticmethod
+  def _tiny_config(**overrides):
+    return pyconfig.initialize(
         [sys.argv[0], get_test_config_path()],
         run_name="test",
         enable_checkpointing=False,
@@ -884,6 +890,9 @@ class TestSetupTrainLoopValidatesWeights(unittest.TestCase):
         max_target_length=16,
         **overrides,
     )
+
+  def _setup_train_loop(self, config, was_restored):
+    """Runs setup_train_loop on a tiny model whose state reports `was_restored`; returns its output and the hook mock."""
     setup_training_state = maxtext_utils.setup_training_state
 
     def report(*args, **kwargs):
@@ -896,24 +905,22 @@ class TestSetupTrainLoopValidatesWeights(unittest.TestCase):
     return train_loop, mock_validate
 
   def test_validates_weights_of_a_restored_state(self):
-    train_loop, mock_validate = self._setup_train_loop(was_restored=True)
+    train_loop, mock_validate = self._setup_train_loop(self.config, was_restored=True)
     mock_validate.assert_called_once_with(train_loop[3])
 
   def test_does_not_validate_a_fresh_state(self):
-    _, mock_validate = self._setup_train_loop(was_restored=False)
+    _, mock_validate = self._setup_train_loop(self.config, was_restored=False)
     mock_validate.assert_not_called()
 
   def test_validates_the_global_weights_of_a_restored_diloco_state(self):
-    diloco = {"enable_diloco": True, "num_diloco_replicas": 2, "dcn_diloco_parallelism": 2}
-    train_loop, mock_validate = self._setup_train_loop(was_restored=True, **diloco)
+    train_loop, mock_validate = self._setup_train_loop(self.diloco_config, was_restored=True)
 
     mock_validate.assert_called_once()
     _, validated_params, _ = nnx.split(mock_validate.call_args.args[0], nnx.Param, ...)
     jax.tree.map(np.testing.assert_array_equal, validated_params.to_pure_dict(), train_loop[-1].params)
 
   def test_does_not_validate_a_fresh_diloco_state(self):
-    diloco = {"enable_diloco": True, "num_diloco_replicas": 2, "dcn_diloco_parallelism": 2}
-    _, mock_validate = self._setup_train_loop(was_restored=False, **diloco)
+    _, mock_validate = self._setup_train_loop(self.diloco_config, was_restored=False)
     mock_validate.assert_not_called()
 
 
