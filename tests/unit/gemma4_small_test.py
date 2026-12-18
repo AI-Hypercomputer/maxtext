@@ -164,27 +164,28 @@ class Gemma4SmallDecoderRematTest(unittest.TestCase):
   _PLE_DIM = 32
   _VOCAB = 256
 
-  def _build_jax_config(self, remat_policy="none"):
+  @classmethod
+  def _build_jax_config(cls, remat_policy="none"):
     """Builds a small E2B-shaped MaxText config with trimmed dimensions for fast tests."""
     return pyconfig.initialize(
-        ["", self._BASE_CONFIG_PATH],
+        ["", cls._BASE_CONFIG_PATH],
         model_name="gemma4-e2b",
         remat_policy=remat_policy,
         scan_layers=False,
         use_multimodal=False,
         override_model_config=True,
         # Override shapes for fast tests:
-        base_num_decoder_layers=self._NUM_LAYERS,
-        base_num_query_heads=self._NUM_Q_HEADS,
-        base_num_kv_heads=self._NUM_KV_HEADS,
-        base_emb_dim=self._HIDDEN_SIZE,
-        base_mlp_dim=4 * self._HIDDEN_SIZE,
-        head_dim=self._HEAD_DIM,
-        global_head_dim=self._GLOBAL_HEAD_DIM,
-        vocab_size=self._VOCAB,
-        vocab_size_per_layer_input=self._VOCAB,
-        hidden_size_per_layer_input=self._PLE_DIM,
-        num_kv_shared_layers=self._NUM_KV_SHARED,
+        base_num_decoder_layers=cls._NUM_LAYERS,
+        base_num_query_heads=cls._NUM_Q_HEADS,
+        base_num_kv_heads=cls._NUM_KV_HEADS,
+        base_emb_dim=cls._HIDDEN_SIZE,
+        base_mlp_dim=4 * cls._HIDDEN_SIZE,
+        head_dim=cls._HEAD_DIM,
+        global_head_dim=cls._GLOBAL_HEAD_DIM,
+        vocab_size=cls._VOCAB,
+        vocab_size_per_layer_input=cls._VOCAB,
+        hidden_size_per_layer_input=cls._PLE_DIM,
+        num_kv_shared_layers=cls._NUM_KV_SHARED,
         max_target_length=64,
         max_prefill_predict_length=8,
         attention="dot_product",  # avoid splash on CPU
@@ -258,19 +259,20 @@ class Gemma4SmallDecoderRematTest(unittest.TestCase):
         nnx.state(grad_remat),
     )
 
-  def _decoder_and_embedding(self):
-    cfg = self._build_jax_config()
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    cfg = cls._build_jax_config()
     mesh = Mesh(np.array(jax.devices()), axis_names=("x",))
     rngs = nnx.Rngs(0)
-    decoder = nnx_decoders.NNXDecoder(config=cfg, mesh=mesh, rngs=rngs)
-    embed = embeddings.Embed(
+    cls.decoder = nnx_decoders.NNXDecoder(config=cfg, mesh=mesh, rngs=rngs)
+    cls.embed = embeddings.Embed(
         num_embeddings=cfg.vocab_size, num_features=cfg.emb_dim, dtype=cfg.dtype, config=cfg, mesh=mesh, rngs=rngs
     )
-    return decoder, embed
 
-  def _decode(self, decoder, embed, tokens, multimodal_input):
-    logits, *_ = decoder(
-        embed,
+  def _decode(self, tokens, multimodal_input):
+    logits, *_ = self.decoder(
+        self.embed,
         tokens,
         decoder_positions=jnp.arange(tokens.shape[1])[None, :],
         deterministic=True,
@@ -280,31 +282,30 @@ class Gemma4SmallDecoderRematTest(unittest.TestCase):
     return logits
 
   def test_image_rows_look_up_the_pad_token_in_the_per_layer_embedding(self):
-    decoder, embed = self._decoder_and_embedding()
+    decoder = self.decoder
     tokens = jnp.array([[5, 7, 7, 9]])
     image_rows = jnp.array([[False, True, True, False]])
 
     with mock.patch.object(decoder, "per_layer_embedder", wraps=decoder.per_layer_embedder) as per_layer_embedder:
-      self._decode(decoder, embed, tokens, common_types.MultimodalInput(bidirectional_mask=image_rows))
+      self._decode(tokens, common_types.MultimodalInput(bidirectional_mask=image_rows))
 
     pad = gemma4_small.PAD_TOKEN_ID
     np.testing.assert_array_equal(per_layer_embedder.call_args.args[0], [[5, pad, pad, 9]])
 
   def test_input_without_an_image_mask_keeps_its_tokens_in_the_per_layer_embedding(self):
-    decoder, embed = self._decoder_and_embedding()
+    decoder = self.decoder
     tokens = jnp.array([[5, 7, 7, 9]])
 
     with mock.patch.object(decoder, "per_layer_embedder", wraps=decoder.per_layer_embedder) as per_layer_embedder:
-      self._decode(decoder, embed, tokens, common_types.MultimodalInput())
+      self._decode(tokens, common_types.MultimodalInput())
 
     np.testing.assert_array_equal(per_layer_embedder.call_args.args[0], tokens)
 
   def test_image_rows_attend_causally(self):
-    decoder, embed = self._decoder_and_embedding()
     multimodal_input = common_types.MultimodalInput(bidirectional_mask=jnp.array([[False, True, True, False]]))
 
-    logits = self._decode(decoder, embed, jnp.array([[5, 7, 7, 9]]), multimodal_input)
-    other_logits = self._decode(decoder, embed, jnp.array([[5, 7, 8, 9]]), multimodal_input)
+    logits = self._decode(jnp.array([[5, 7, 7, 9]]), multimodal_input)
+    other_logits = self._decode(jnp.array([[5, 7, 8, 9]]), multimodal_input)
 
     # Only the second image row differs, so the rows before it keep their logits.
     np.testing.assert_allclose(logits[:, :2], other_logits[:, :2], rtol=1e-6, atol=1e-6)
@@ -479,15 +480,19 @@ def _encode(encoder, patches, positions):
 class Gemma4VisionPaddedPatchTest(unittest.TestCase):
   """The padded-patch path of the vision tower."""
 
-  def setUp(self):
-    self.config, self.encoder = _tiny_vision_encoder()
-    _set_clip_bounds(self.encoder, _TIGHT_CLIP)
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    cls.config, cls.encoder = _tiny_vision_encoder()
 
     # Two images of 16 patches: a full 4x4 image, and a 4x2 image followed by 8 padded patches.
-    patch_dim = self.config.patch_size_for_vit**2 * self.config.num_channels_for_vit
-    self.patches = jax.random.uniform(jax.random.PRNGKey(0), (1, 2, 16, patch_dim))
-    self.positions = jnp.array([[_grid_positions(4, 4), _grid_positions(4, 2) + [[-1, -1]] * 8]])
-    self.is_pad = (self.positions == -1).all(axis=-1)
+    patch_dim = cls.config.patch_size_for_vit**2 * cls.config.num_channels_for_vit
+    cls.patches = jax.random.uniform(jax.random.PRNGKey(0), (1, 2, 16, patch_dim))
+    cls.positions = jnp.array([[_grid_positions(4, 4), _grid_positions(4, 2) + [[-1, -1]] * 8]])
+    cls.is_pad = (cls.positions == -1).all(axis=-1)
+
+  def setUp(self):
+    _set_clip_bounds(self.encoder, _TIGHT_CLIP)
 
   def test_token_mask_marks_the_tokens_that_hold_real_patches(self):
     # Two images of 16 patches: a full 4x4 image, and a 4x2 image followed by 8 padded patches.
@@ -546,7 +551,7 @@ class Gemma4VisionPaddedPatchTest(unittest.TestCase):
     def loss_fn(model):
       return model(patches, deterministic=True, image_position_ids=self.positions).sum()
 
-    loss, grads = nnx.value_and_grad(loss_fn)(self.encoder)
+    loss, grads = nnx.jit(nnx.value_and_grad(loss_fn))(self.encoder)
     self.assertTrue(jnp.isfinite(loss))
     for path, grad in nnx.to_flat_state(grads):
       self.assertTrue(jnp.isfinite(grad.get_value()).all(), f"non-finite gradient at {path}")
