@@ -791,8 +791,10 @@ class QwagDynamicScaleTest(parameterized.TestCase):
   @parameterized.named_parameters(
       # shard_embed wi: the amax reduces across the gathered dim 1.
       ("3d_wi_per_channel", (4, 64, 32), P("expert", "fsdp", None), 1, "per_channel"),
+      ("3d_wi_per_expert_channel", (4, 64, 32), P("expert", "fsdp", None), 1, "per_expert_channel"),
       # shard_embed wo: the scale is gathered on dim 2.
       ("3d_wo_per_channel", (4, 32, 64), P("expert", None, "fsdp"), 2, "per_channel"),
+      ("3d_wo_per_expert_channel", (4, 32, 64), P("expert", None, "fsdp"), 2, "per_expert_channel"),
       ("3d_wo_per_tensor", (4, 32, 64), P("expert", None, "fsdp"), 2, "per_tensor"),
       # shard_exp: the [E, 1, F] scale is gathered on dim 0, also with one expert per device.
       ("3d_exp_per_expert_channel", (4, 64, 32), P("fsdp", None, None), 0, "per_expert_channel"),
@@ -841,9 +843,10 @@ class QwagDynamicScaleTest(parameterized.TestCase):
 
     # Gathered qvalue is [E_local, ...] per expert shard.
     out_spec = P(None if spec[0] == "fsdp" else "expert", None, None)
+    scale_out_spec = P("expert", None, None) if (granularity == "per_expert_channel" and spec[0] == "expert") else P()
     # all_gather's output is typed as varying over "fsdp" although every fsdp shard holds the same gathered value.
     qvalue, scale = jax.jit(
-        jax.shard_map(body, mesh=mesh, in_specs=(spec, amax_spec), out_specs=(out_spec, P()), check_vma=False)
+        jax.shard_map(body, mesh=mesh, in_specs=(spec, amax_spec), out_specs=(out_spec, scale_out_spec), check_vma=False)
     )(w, amax)
 
     quantize_ref = functools.partial(
@@ -878,6 +881,164 @@ class QwagDynamicScaleTest(parameterized.TestCase):
       for layer in range(num_layers):
         expected = np.max(np.abs(w_bf16[layer]), axis=reduce_axes, keepdims=True)
         np.testing.assert_array_equal(_qwag_as_f32(amax[layer]), expected)
+
+  @parameterized.named_parameters(
+      ("tuple_0_1_per_tensor", "per_tensor", False, (0, 1)),
+      ("tuple_0_1_per_channel", "per_channel", False, (0, 1)),
+      ("tuple_0_1_per_expert_channel", "per_expert_channel", False, (0, 1)),
+      ("tuple_0_1_prefused_per_tensor", "per_tensor", True, (0, 1)),
+      ("tuple_0_1_prefused_per_channel", "per_channel", True, (0, 1)),
+      ("tuple_0_1_prefused_per_expert_channel", "per_expert_channel", True, (0, 1)),
+      ("tuple_0_2_per_expert_channel", "per_expert_channel", False, (0, 2)),
+      ("tuple_0_2_prefused_per_channel", "per_channel", True, (0, 2)),
+      ("tuple_0_4_prefused_per_expert_channel", "per_expert_channel", True, (0, 4)),
+      ("tuple_0_neg1_prefused_per_expert_channel", "per_expert_channel", True, (0, -1)),
+      ("nonzero_single_axis_1_per_expert_channel", "per_expert_channel", False, 1),
+      ("nonzero_single_axis_neg1_prefused_per_channel", "per_channel", True, -1),
+  )
+  def test_scanned_amax_supports_tuple_and_nonzero_layer_axis(self, granularity, prefused, layer_axis):
+    """Tuple and non-zero/negative `layer_axis` keep all scan dims and match per-layer amax (incl. prefused wi)."""
+    num_blocks, num_local = 2, 3
+    reduce_axes = quantizations.qwag_amax_reduce_axes(granularity, 3)
+
+    def place_scan_axes(base, target_axes):
+      # Base shape is (B, L, E, K, N) or (L, E, K, N); move leading scan dims to target positions.
+      if isinstance(target_axes, int):
+        axis = target_axes % base.ndim
+        return jnp.moveaxis(base, 0, axis)
+      axes = tuple(a % base.ndim for a in target_axes)
+      non_scan = [i for i in range(base.ndim) if i not in axes]
+      perm = [None] * base.ndim
+      for src, dst in enumerate(axes):
+        perm[dst] = src
+      for offset, dst in enumerate(non_scan):
+        perm[dst] = len(axes) + offset
+      return jnp.transpose(base, tuple(perm))
+
+    is_tuple = isinstance(layer_axis, tuple)
+    scan_shape = (num_blocks, num_local) if is_tuple else (num_local,)
+    wo_base = _qwag_weight(2, (*scan_shape, 4, 8, 16), std=0.01)
+    if prefused:
+      wi_base = _qwag_weight(0, (*scan_shape, 4, 16, 16))
+      params = {"wi": place_scan_axes(wi_base, layer_axis), "wo": place_scan_axes(wo_base, layer_axis)}
+      halves = (wi_base, wi_base) if granularity == "per_tensor" else (wi_base[..., :8], wi_base[..., 8:])
+      ref_bases = (*halves, wo_base)
+    else:
+      w0_base = _qwag_weight(0, (*scan_shape, 4, 16, 8))
+      w1_base = _qwag_weight(1, (*scan_shape, 4, 16, 8), std=0.05)
+      params = {
+          "wi_0": place_scan_axes(w0_base, layer_axis),
+          "wi_1": place_scan_axes(w1_base, layer_axis),
+          "wo": place_scan_axes(wo_base, layer_axis),
+      }
+      ref_bases = (w0_base, w1_base, wo_base)
+
+    amaxes = jax.jit(lambda p: moe.scanned_qwag_weight_amax(p, jnp.bfloat16, granularity, layer_axis=layer_axis))(params)
+    for amax, base in zip(amaxes, ref_bases, strict=True):
+      norm_axes = (layer_axis % base.ndim,) if isinstance(layer_axis, int) else tuple(a % base.ndim for a in layer_axis)
+      # Move scan axes back to leading dims to compare against base[idx].
+      other = [i for i in range(amax.ndim) if i not in norm_axes]
+      amax_leading = np.asarray(jnp.transpose(amax, (*norm_axes, *other)).astype(jnp.float32))
+      base_bf16 = np.asarray(base).astype(jnp.bfloat16).astype(np.float32)
+      for idx in np.ndindex(scan_shape):
+        expected = np.max(np.abs(base_bf16[idx]), axis=reduce_axes, keepdims=True)
+        np.testing.assert_array_equal(amax_leading[idx], expected)
+
+    # Confirm stop_gradient blocks gradients through qwag_weight_amax.
+    sample = params["wo"]
+    grad = jax.jit(
+        jax.grad(lambda w: jnp.sum(quantizations.qwag_weight_amax([w], jnp.float32, granularity, layer_axis)[0]))
+    )(sample)
+    np.testing.assert_array_equal(np.asarray(grad), np.zeros_like(np.asarray(sample)))
+
+  def test_qwag_weight_amax_layer_axis_validation(self):
+    """Rejects duplicate, out-of-range, or excess `layer_axis` entries."""
+    w = jnp.ones((2, 4, 8, 16), jnp.float32)
+    with self.assertRaisesRegex(ValueError, "Duplicate"):
+      quantizations.qwag_weight_amax([w], jnp.bfloat16, "per_channel", layer_axis=(0, 0))
+    with self.assertRaisesRegex(ValueError, "Duplicate"):
+      quantizations.qwag_weight_amax([w], jnp.bfloat16, "per_channel", layer_axis=(0, -4))
+    with self.assertRaisesRegex(ValueError, "out of range"):
+      quantizations.qwag_weight_amax([w], jnp.bfloat16, "per_channel", layer_axis=4)
+    with self.assertRaisesRegex(ValueError, "out of range"):
+      quantizations.qwag_weight_amax([w], jnp.bfloat16, "per_channel", layer_axis=-5)
+    with self.assertRaisesRegex(ValueError, "smaller than layer_axis"):
+      quantizations.qwag_weight_amax([jnp.ones((2, 2))], jnp.bfloat16, "per_tensor", layer_axis=(0, 1, 2))
+
+  def test_per_expert_channel_collectives_omit_singleton_k_dim(self):
+    """Lowered/compiled HLO runs scale all-reduce and all-gather without a singleton K=1 dim before N."""
+    mesh = self._mesh()
+
+    # 1. qwag_weight_amax all-reduce(max) across fsdp-sharded K axis (3D and nested 5D).
+    w3d = jax.device_put(_qwag_weight(7, (4, 64, 32)), NamedSharding(mesh, P("expert", "fsdp", None)))
+    hlo_3d = (
+        jax.jit(lambda w: quantizations.qwag_weight_amax([w], jnp.bfloat16, "per_expert_channel")[0])
+        .lower(w3d)
+        .compile()
+        .as_text()
+    )
+    ar_3d = [line.strip() for line in hlo_3d.splitlines() if "all-reduce(" in line]
+    self.assertTrue(ar_3d, f"Expected an all-reduce in compiled HLO:\n{hlo_3d}")
+    for line in ar_3d:
+      self.assertRegex(line, r"\[2,32\]")
+      self.assertNotIn("[2,1,32]", line)
+
+    w5d = jax.device_put(
+        _qwag_weight(8, (2, 3, 4, 64, 32)),
+        NamedSharding(mesh, P(None, None, "expert", "fsdp", None)),
+    )
+    hlo_5d = (
+        jax.jit(lambda w: quantizations.qwag_weight_amax([w], jnp.bfloat16, "per_expert_channel", layer_axis=(0, 1))[0])
+        .lower(w5d)
+        .compile()
+        .as_text()
+    )
+    ar_5d = [line.strip() for line in hlo_5d.splitlines() if "all-reduce(" in line]
+    self.assertTrue(ar_5d, f"Expected an all-reduce in compiled HLO:\n{hlo_5d}")
+    for line in ar_5d:
+      self.assertRegex(line, r"\[2,3,2,32\]")
+      self.assertNotIn("[2,3,2,1,32]", line)
+
+    # 2. _fwd_gather_weight scale all-gather squeezes singleton K dim (axis 0 for shard_exp, axis 2 for wo).
+    def lower_scale_ag(scale_shape, scale_spec, gather_dim, kept_axes, out_spec):
+      scale = jax.device_put(jnp.ones(scale_shape, jnp.bfloat16), NamedSharding(mesh, scale_spec))
+
+      def body(s):
+        q = qpl.QArray(qvalue=jnp.zeros((1, 1, 1), jnp.float8_e4m3fn), scale=s)
+        gathered = ops._fwd_gather_weight(  # pylint: disable=protected-access
+            q, [("fsdp", gather_dim)], scale_kept_axes=kept_axes
+        )
+        return gathered.scale
+
+      return (
+          jax.jit(jax.shard_map(body, mesh=mesh, in_specs=(scale_spec,), out_specs=out_spec, check_vma=False))
+          .lower(scale)
+          .as_text(dialect="hlo")
+      )
+
+    # shard_exp on dim 0: per-device scale [2, 1, 32] -> all-gather [2, 32] -> [4, 32] (no [4, 1, 32]).
+    hlo_exp = lower_scale_ag((4, 1, 32), P("fsdp", None, None), 0, (0, 2), P())
+    ag_exp = [line.strip() for line in hlo_exp.splitlines() if "all-gather(" in line and "bf16" in line]
+    self.assertTrue(ag_exp, f"Expected a scale all-gather in HLO:\n{hlo_exp}")
+    for line in ag_exp:
+      self.assertIn("bf16[4,32]", line)
+      self.assertNotIn("bf16[4,1,32]", line)
+
+    # shard_embed wo on dim 2: per-device scale [2, 1, 32] -> all-gather [2, 32] -> [2, 64] (no [2, 1, 64]).
+    hlo_wo = lower_scale_ag((4, 1, 64), P("expert", None, "fsdp"), 2, (0, 2), P("expert", None, None))
+    ag_wo = [line.strip() for line in hlo_wo.splitlines() if "all-gather(" in line and "bf16" in line]
+    self.assertTrue(ag_wo, f"Expected a scale all-gather in HLO:\n{hlo_wo}")
+    for line in ag_wo:
+      self.assertIn("bf16[2,64]", line)
+      self.assertNotIn("bf16[2,1,64]", line)
+
+    # per_channel wo on dim 2: per-device scale [1, 1, 32] -> all-gather [1, 32] -> [1, 64].
+    hlo_pc = lower_scale_ag((1, 1, 64), P(None, None, "fsdp"), 2, (2,), P())
+    ag_pc = [line.strip() for line in hlo_pc.splitlines() if "all-gather(" in line and "bf16" in line]
+    self.assertTrue(ag_pc, f"Expected a scale all-gather in HLO:\n{hlo_pc}")
+    for line in ag_pc:
+      self.assertIn("bf16[1,64]", line)
+      self.assertNotIn("bf16[1,1,64]", line)
 
   def test_gmm_requires_amax_for_dynamic_qwag(self):
     """Dynamic QWAG never quantizes a shard with its own amax: gmm raises without rhs_amax."""

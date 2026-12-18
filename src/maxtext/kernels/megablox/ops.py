@@ -540,6 +540,11 @@ def _fwd_gather_weight(
   def _gather_scale(s, axis_name, axis_idx):
     if s is None or axis_idx not in scale_kept_axes:
       return s
+    if s.ndim == 3 and s.shape[1] == 1 and axis_idx in (0, 2):
+      # Squeeze singleton K dim so all_gather runs on packed [E_local, N_local] without TPU 1 -> 8 sublane padding.
+      s2d = jnp.squeeze(s, axis=1)
+      gathered = jax.lax.all_gather(s2d, axis_name, axis=0 if axis_idx == 0 else 1, tiled=True)
+      return gathered[:, None, :]
     return jax.lax.all_gather(s, axis_name, axis=axis_idx, tiled=True)
 
   qvalue, scale, zero_point = rhs.qvalue, rhs.scale, rhs.zero_point
