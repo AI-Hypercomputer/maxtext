@@ -32,6 +32,7 @@ import numpy as np
 from maxtext.m3.models.wan import transformer_wan
 from maxtext.m3.models.wan import utils_wan
 from maxtext.m3.models.wan.transformer_wan import (
+    Timesteps,
     WanAttention,
     WanModel,
     WanRotaryPosEmbed,
@@ -149,6 +150,14 @@ class EmbeddingTest(unittest.TestCase):
     self.assertEqual(emb.shape, (3, 16))
     self.assertTrue(np.all(np.abs(np.asarray(emb)) <= 1.0 + 1e-6))
     self.assertFalse(np.allclose(np.asarray(emb[0]), np.asarray(emb[1])))
+
+  def test_timesteps_forwards_scale(self):
+    """Verifies Timesteps forwards `self.scale` to `get_sinusoidal_embeddings`."""
+    t = jnp.array([0.5, 2.0], dtype=jnp.float32)
+    proj = Timesteps(dim=16, flip_sin_to_cos=True, freq_shift=0.0, scale=1000)
+    actual = np.asarray(proj(t))
+    expected = get_sinusoidal_embeddings(t, embedding_dim=16, flip_sin_to_cos=True, freq_shift=0.0, scale=1000)
+    np.testing.assert_allclose(actual, np.asarray(expected), rtol=1e-6, atol=1e-6)
 
   def test_image_tokens_len(self):
     """Wan 2.1 I2V's 257 CLIP tokens are padded for flash attention only; the attention split uses the same length."""
