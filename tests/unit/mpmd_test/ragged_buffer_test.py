@@ -28,16 +28,23 @@ _truncate_matrix).
 """
 
 import dataclasses
+import functools
 import unittest
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from maxtext.experimental.mpmd.jax.deepseek.config import DeepSeekConfig
 from maxtext.experimental.mpmd.jax import ds_ep
 from maxtext.experimental.mpmd.jax import testing
+
+
+# One CI worker runs this file's tests back to back (pytest-xdist --dist loadgroup): a worker that enters another
+# test module clears jax's caches and collects garbage (tests/conftest.py), about a second of CI time a switch.
+pytestmark = pytest.mark.xdist_group(name="mpmd_ragged_buffer_test")
 
 EP, B, S, D, F, E, K = 2, 2, 64, 32, 16, 8, 2
 T = EP * B * S  # the EP group's tokens
@@ -126,11 +133,18 @@ def ring_moe(sc):
   )
 
 
-def run(sc, w, x):
+@functools.cache
+def ring_program(sc):
+  """jit of ring_moe(sc) and its mesh: one program a config, which the tests running it share."""
   f, mesh = ring_moe(sc)
+  return jax.jit(f), mesh
+
+
+def run(sc, w, x):
+  f, mesh = ring_program(sc)
   wspec, xspec = MESH_SPECS
   put = lambda a, s: jax.device_put(a, NamedSharding(mesh, s))
-  return np.asarray(jax.jit(f)(jax.tree.map(put, w, wspec), put(x, xspec)))
+  return np.asarray(f(jax.tree.map(put, w, wspec), put(x, xspec)))
 
 
 def routing(sc, w, xf):
@@ -216,55 +230,85 @@ class RaggedBuffer(unittest.TestCase):
     np.testing.assert_allclose(run(sc, w, x), run(scfg(-1), w, x), rtol=1e-5, atol=1e-6)
 
   def test_small_buffer_drops_like_maxtext(self):
+    """Each kernel at a factor of its own: ragged_dot's buffer a tile multiple (0.5), megablox's padded to one (0.7).
+    The every-PR check of test_small_buffer_drops_like_maxtext_every_factor (scheduled_only: both kernels at every
+    factor of DROPPING, megablox's three compiles 1 s each on a CPU core)."""
+    self.check_drops((("ragged_dot", 0.5), ("megablox", 0.7)))
+
+  # PR-time cover: test_small_buffer_drops_like_maxtext (a factor a kernel, megablox's padded)
+  @pytest.mark.scheduled_only
+  def test_small_buffer_drops_like_maxtext_every_factor(self):
     """Each kernel at a factor whose buffer is a tile multiple and at two that are not (megablox: padded)."""
+    self.check_drops([(impl, f) for impl in ("ragged_dot", "megablox") for f in DROPPING])
+
+  def check_drops(self, cases):
+    """Each (gmm_impl, factor) of `cases` drops what numpy_moe drops, and visibly so."""
     w, x = inputs()
     dropless, _ = numpy_moe(scfg(-1), w, x)
-    for impl in ("ragged_dot", "megablox"):
-      for f in DROPPING:
-        with self.subTest(impl=impl, factor=f):
-          sc = scfg(f, impl)
-          want, kept = numpy_moe(sc, w, x)
-          self.assertGreater((~kept).sum(), 0, f"the test wants drops at factor {f}")
-          got = run(sc, w, x)
-          np.testing.assert_allclose(got, want, **BF16)
-          self.assertGreater(np.abs(got - dropless).max(), 0.5, "the drops must show above the tolerance")
+    for impl, f in cases:
+      with self.subTest(impl=impl, factor=f):
+        sc = scfg(f, impl)
+        want, kept = numpy_moe(sc, w, x)
+        self.assertGreater((~kept).sum(), 0, f"the test wants drops at factor {f}")
+        got = run(sc, w, x)
+        np.testing.assert_allclose(got, want, **BF16)
+        self.assertGreater(np.abs(got - dropless).max(), 0.5, "the drops must show above the tolerance")
 
   def test_small_buffer_gradients_finite_and_match_reference(self):
     """d/dx and d/dw of a dropping buffer against jax.grad of the numpy-semantics reference (same kept rows), in
-    bf16 compute as the runs are (MaxText's unsort returns bf16, so an fp32 primal has no matching cotangent): both
-    kernels, a buffer of a tile multiple and one padded to it."""
+    bf16 compute as the runs are (MaxText's unsort returns bf16, so an fp32 primal has no matching cotangent): each
+    kernel at a factor of its own, ragged_dot's buffer a tile multiple (0.5), megablox's padded to one (0.7).  The
+    every-PR check of test_small_buffer_gradients_every_factor (scheduled_only: both kernels at both factors,
+    megablox's gradient program 2.5 s on a CPU core)."""
+    self.check_gradients((("ragged_dot", 0.5), ("megablox", 0.7)))
+
+  # PR-time cover: test_small_buffer_gradients_finite_and_match_reference (a factor a kernel, megablox's padded)
+  @pytest.mark.scheduled_only
+  def test_small_buffer_gradients_every_factor(self):
+    """test_small_buffer_gradients_finite_and_match_reference with both kernels, a buffer of a tile multiple and one
+    padded to it."""
+    self.check_gradients([(impl, f) for impl in ("ragged_dot", "megablox") for f in (0.5, 0.7)])
+
+  def check_gradients(self, cases):
+    """Each (gmm_impl, factor) of `cases`: its gradients finite and within the bf16 bounds of the reference's.  Every
+    case's ring gradients are one jitted program, and the reference's another for every case (the kept rows its
+    argument): a compile's fixed cost paid once each."""
     w, x = inputs()
     x = np.asarray(jnp.asarray(x, jnp.bfloat16).astype(jnp.float32))  # the reference sees the bf16 inputs
     xb = jnp.asarray(x, jnp.bfloat16)
     probe = np.random.default_rng(1).normal(size=x.shape).astype(np.float32)
-    for impl in ("ragged_dot", "megablox"):
-      for factor in (0.5, 0.7):
-        with self.subTest(impl=impl, factor=factor):
-          sc = scfg(factor, impl, dtype=jnp.bfloat16)
-          _, kept = numpy_moe(sc, w, x)
-          f, _ = ring_moe(sc)
-          gw, gx = jax.jit(jax.grad(lambda w, x: jnp.sum(f(w, x).astype(jnp.float32) * probe), argnums=(0, 1)))(w, xb)
-          gx = gx.astype(jnp.float32)
+    route_sc = scfg(-1, dtype=jnp.bfloat16)  # routing reads its model alone, the same at every factor and kernel
 
-          def ref(w, x, sc=sc, kept=kept):  # dense JAX, the kept rows of the numpy reference
-            xf = x.reshape(T, D)
-            idx, wts = routing(sc, w, xf)
-            wts = wts.astype(jnp.float32) * jnp.asarray(kept.reshape(T, K), jnp.float32)
-            h0 = jnp.einsum("td,tkdf->tkf", xf, w["wi_0"][idx])
-            h1 = jnp.einsum("td,tkdf->tkf", xf, w["wi_1"][idx])
-            out = jnp.einsum("tkf,tkfd->tkd", jax.nn.silu(h0) * h1, w["wo"][idx])
-            return jnp.einsum("tkd,tk->td", out, wts).reshape(x.shape)
+    def ref(w, x, kept):  # dense JAX, the kept rows of the numpy reference
+      xf = x.reshape(T, D)
+      idx, wts = routing(route_sc, w, xf)
+      wts = wts.astype(jnp.float32) * kept.reshape(T, K).astype(jnp.float32)
+      h0 = jnp.einsum("td,tkdf->tkf", xf, w["wi_0"][idx])
+      h1 = jnp.einsum("td,tkdf->tkf", xf, w["wi_1"][idx])
+      out = jnp.einsum("tkf,tkfd->tkd", jax.nn.silu(h0) * h1, w["wo"][idx])
+      return jnp.einsum("tkd,tk->td", out, wts).reshape(x.shape)
 
-          rw, rx = jax.grad(lambda w, x: jnp.sum(ref(w, x) * probe), argnums=(0, 1))(w, x)
-          self.assertTrue(all(np.isfinite(np.asarray(a, np.float32)).all() for a in jax.tree.leaves((gw, gx))))
-          np.testing.assert_allclose(np.asarray(gx), np.asarray(rx), **BF16_GRAD)
-          # A weight gradient sums a hundred bf16 products per element: its error scales with the leaf, not the
-          # element.
-          for k, a, b in [(k, gw[k], rw[k]) for k in ("wi_0", "wi_1", "wo")] + [
-              ("gate", gw["gate"]["kernel"], rw["gate"]["kernel"])
-          ]:
-            a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
-            self.assertLess(np.abs(a - b).max(), 2e-2 * np.abs(b).max(), k)
+    def probed(f):
+      return lambda w, x: jnp.sum(f(w, x).astype(jnp.float32) * probe)
+
+    scs = [scfg(factor, impl, dtype=jnp.bfloat16) for impl, factor in cases]
+    rings = [ring_moe(sc)[0] for sc in scs]
+    ring_grads = jax.jit(lambda w, x: [jax.grad(probed(f), argnums=(0, 1))(w, x) for f in rings])(w, xb)
+    ref_grads = jax.jit(jax.grad(lambda w, x, kept: probed(lambda w, x: ref(w, x, kept))(w, x), argnums=(0, 1)))
+    for (impl, factor), sc, (gw, gx) in zip(cases, scs, ring_grads):
+      with self.subTest(impl=impl, factor=factor):
+        _, kept = numpy_moe(sc, w, x)
+        gx = gx.astype(jnp.float32)
+        rw, rx = ref_grads(w, x, kept)
+        self.assertTrue(all(np.isfinite(np.asarray(a, np.float32)).all() for a in jax.tree.leaves((gw, gx))))
+        np.testing.assert_allclose(np.asarray(gx), np.asarray(rx), **BF16_GRAD)
+        # A weight gradient sums a hundred bf16 products per element: its error scales with the leaf, not the
+        # element.
+        for k, a, b in [(k, gw[k], rw[k]) for k in ("wi_0", "wi_1", "wo")] + [
+            ("gate", gw["gate"]["kernel"], rw["gate"]["kernel"])
+        ]:
+          a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
+          self.assertLess(np.abs(a - b).max(), 2e-2 * np.abs(b).max(), k)
 
 
 class AgainstMaxTextSizing(unittest.TestCase):
@@ -292,12 +336,15 @@ class AgainstMaxTextSizing(unittest.TestCase):
           self.assertEqual(ds_ep.ragged_buffer_rows(sc, tokens), None if want is None or want >= tokens * k else want)
 
   def test_group_size_clamp(self):
+    """50 random group-size vectors and buffers, both sides in one jitted program, the buffer's rows an argument: a
+    compile per vector length, where eager ops compiled each of their ops at each length."""
+    both = jax.jit(lambda gs, rows: (ds_ep.truncate_group_sizes(gs, rows), self.moe._truncate_matrix(gs[:, None], rows)))
     r = np.random.default_rng(0)
     for _ in range(50):
-      gs = jnp.asarray(r.integers(0, 40, size=int(r.integers(1, 9))), jnp.int32)
+      gs = np.asarray(r.integers(0, 40, size=int(r.integers(1, 9))), np.int32)
       rows = int(r.integers(1, 200))
-      want = self.moe._truncate_matrix(gs[:, None], rows)[:, 0]
-      np.testing.assert_array_equal(np.asarray(ds_ep.truncate_group_sizes(gs, rows)), np.asarray(want))
+      got, want = both(gs, np.int32(rows))
+      np.testing.assert_array_equal(np.asarray(got), np.asarray(want)[:, 0])
 
 
 if __name__ == "__main__":

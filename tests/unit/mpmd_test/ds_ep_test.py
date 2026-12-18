@@ -568,6 +568,23 @@ def host_weights(p, seed=0):
   ]
 
 
+def host_init(p, seed=0, scale=0.02):
+  """Weights for every chunk of `p` (a DeepSeek model's), in chunk order, by p.init's rule -- norm scales one, biases
+  zero, every other leaf ~N(0, scale^2) -- but drawn on the host, from numpy's generator: params_from_chunks places
+  them without compiling anything, where init's programs take seconds to compile on a CPU."""
+  rng = np.random.default_rng(seed)
+
+  def leaf(path, a):
+    name = getattr(path[-1], "key", None)
+    if name == "scale":
+      return np.ones(a.shape, a.dtype)
+    if name == "bias":
+      return np.zeros(a.shape, a.dtype)
+    return (scale * rng.standard_normal(a.shape)).astype(a.dtype)
+
+  return [jax.tree_util.tree_map_with_path(leaf, p._avals(ch.stage, "storage", ch)) for ch in p.chunks]
+
+
 def explicit(scfg):
   """`scfg` with typed stage programs (StageConfig.shard_mode='explicit')."""
   return dataclasses.replace(scfg, shard_mode="explicit")
@@ -984,35 +1001,48 @@ class PipelineVsReference(unittest.TestCase):
         assert_bitwise(self, got, want, what)
         print(f"{what}: {len(jax.tree.leaves(got))} leaves bitwise, loss {float(jnp.sum(got[-1])):.6f}")
 
+  def _lowers_as_fixed(self, scfg, schedule, M):
+    """Each distinct descriptor `schedule`'s order dispatches at M microbatches with the fusion plan lowers to its
+    fixed program's StableHLO text, byte for byte, under the same name -> Counter of their kinds.  Two lowerings a
+    program, ~1.8 s single-core on a CPU on MaxText's kernels: a search order at M=6 has 24 such programs, a timed one
+    at M=4 17 (their 41 in one test took ~74 s), so each order is a test of its own."""
+    p = pipe(scfg, schedule=schedule, n_micro=M, global_batch=2 * M)
+    kinds, seen = collections.Counter(), set()
+    for op in p.ops():
+      if op.desc is None or (op.c, op.desc) in seen:
+        continue
+      seen.add((op.c, op.desc))
+      av = p._desc_avals(op.c, op.desc)
+      got, want = p.program(op), legacy_program(p, op)
+      self.assertEqual(got.__name__, want.__name__, op)
+      self.assertTrue(got.lower(*av).as_text() == want.lower(*av).as_text(), (schedule, op))
+      kinds[
+          "".join(k for k, _ in op.desc)
+          + ("s" if op.self_pf else "")
+          + ("+" if op.rs_self is not None else "")
+          + ("a" if op.acc else "")
+      ] += 1
+    return kinds
+
   def test_fixed_programs_lower_as_before(self):
     """Every program the first planner's plans dispatch -- each distinct descriptor of a
-    circular search and timed order with the fusion plan (forwards with a
+    circular search order with the fusion plan (forwards with a
     gather or their own routed experts, backwards with a reduce-scatter or
     their own (search at M=6 has rs_self), the fused last chunk) -- lowers to its fixed program's
     StableHLO text, byte for byte, under the same name: nothing to recompile
     or reschedule differently on the TPU.  (B + R is bwd_reduce itself; the
-    composed parts would trace the reduce-scatter after the accumulate.)"""
-    scfg = tiny(layers=4, fsdp=1, ep=2)
-    kinds = collections.Counter()
-    for schedule, M in (("search", 6), ("timed", 4)):
-      p = pipe(scfg, schedule=schedule, n_micro=M, global_batch=2 * M)
-      seen = set()
-      for op in p.ops():
-        if op.desc is None or (op.c, op.desc) in seen:
-          continue
-        seen.add((op.c, op.desc))
-        av = p._desc_avals(op.c, op.desc)
-        got, want = p.program(op), legacy_program(p, op)
-        self.assertEqual(got.__name__, want.__name__, op)
-        self.assertTrue(got.lower(*av).as_text() == want.lower(*av).as_text(), (schedule, op))
-        kinds[
-            "".join(k for k, _ in op.desc)
-            + ("s" if op.self_pf else "")
-            + ("+" if op.rs_self is not None else "")
-            + ("a" if op.acc else "")
-        ] += 1
+    composed parts would trace the reduce-scatter after the accumulate.)  A timed order's:
+    test_fixed_programs_lower_as_before_timed."""
+    kinds = self._lowers_as_fixed(tiny(layers=4, fsdp=1, ep=2), "search", 6)
     self.assertTrue({"Fs", "FG", "F", "A", "Aa", "B", "Ba", "BR", "BRa", "B+a"} <= set(kinds), kinds)
     print(f"{sum(kinds.values())} programs lower as the fixed ones: {dict(kinds)}")
+
+  def test_fixed_programs_lower_as_before_timed(self):
+    """test_fixed_programs_lower_as_before on a circular timed order (M=4): each distinct descriptor, of every kind
+    but the search order's BR and B+a."""
+    kinds = self._lowers_as_fixed(tiny(layers=4, fsdp=1, ep=2), "timed", 4)
+    self.assertTrue({"Fs", "FG", "F", "A", "Aa", "B", "Ba", "BRa"} <= set(kinds), kinds)
+    print(f"timed: {sum(kinds.values())} programs lower as the fixed ones: {dict(kinds)}")
 
   @testing.slow
   def test_v_matches_reference(self):
@@ -1067,26 +1097,19 @@ class PipelineVsReference(unittest.TestCase):
 
   def test_stash_schedule_matches_reference(self):
     """`schedule='stash'`: a budget of three 'lite' sets per stage, so some
-    (chunk, microbatch)s stash and some do not -- against the monolith."""
-    scfg = tiny(layers=4, fsdp=1, ep=2)
-
-    def plan_check(p):
-      self.assertTrue(p.modes)
-      self.assertLess(len(p.modes), 3 * p.M)
-      self.assertTrue(all(g <= 3 * gib + 1e-9 for g in p.peak_stash_gib()))
-
-    gib = lite_gib(scfg)
-    self._check(
-        scfg,
-        vv=2,
-        mb=4,
-        gbs=8,
-        schedule="stash",
-        overlap=True,
-        plan_check=plan_check,
-        stash="lite",
-        stash_budget_gib=3 * gib,
-    )
+    (chunk, microbatch)s stash and some do not -- against the monolith.  At the smallest size that keeps that: two
+    microbatches (five of the six (chunk, microbatch)s that can stash do), three layers -- the last chunk, which
+    never stashes, the head alone (layer split (1, 1, 1, 0)) -- 128-token rows and host weights (host_init); ~67 s
+    single-core on a CPU, where four microbatches of four layers on 256-token rows took ~178 s, the monolith's
+    sixteen layer passes ~44 s of it to compile."""
+    scfg = tiny(layers=3, fsdp=1, ep=2)
+    k = dict(n_micro=2, global_batch=4, seq=128, layer_split=(1, 1, 1, 0))
+    gib = lite_gib(scfg, **k)
+    p = pipe(scfg, schedule="stash", overlap=True, stash="lite", stash_budget_gib=3 * gib, **k)
+    self.assertTrue(p.modes)
+    self.assertLess(len(p.modes), 3 * p.M)
+    self.assertTrue(all(g <= 3 * gib + 1e-9 for g in p.peak_stash_gib()))
+    compare_with_reference(self, p, True, trees=host_init(p))
 
   @testing.slow
   def test_stash_vs_remat_same_order_bitwise(self):
@@ -1296,16 +1319,16 @@ class PipelineVsReference(unittest.TestCase):
     )
 
   # ------------------------------------------------ shard_mode='explicit'
-  def test_explicit_v_cap2_bitwise_vs_auto(self):
-    """The stage programs of the DeepSeek-V3 runs across two v5p-128 slices,
-    with MaxText's kernels (megablox, the
-    ragged sort and tokamax splash, in interpret mode): V placement at M=2,
-    cap2 dispatch buffers, lax FSDP collectives, the gather embedding, top-k
-    routing and the remat'd last chunk.  shard_mode explicit gives auto's
-    gradients, sumsqs and loss, and its params, loss and gradient norm after
-    a step, bit for bit (`mode_run`)."""
+  # test_explicit_v_cap2_auto_run's auto-mode run, for test_explicit_v_cap2_bitwise_vs_auto: an xdist group of their
+  # own keeps the two on one worker, in name order (the auto run first, as CI's loadgroup runs a group)
+  _v_cap2_auto = {}
+
+  def _v_cap2_run(self, mode):
+    """`mode_run` of test_explicit_v_cap2_bitwise_vs_auto's pipeline under shard_mode `mode`, from host weights
+    (host_init: the same for both modes), its plan checked: a backward folding its own chunk's reduce-scatter
+    (rs_self) and gathers folded into other programs (pf)."""
     sc = tiny(
-        layers=4,
+        layers=3,
         random_routing=False,
         fsdp_collectives="xla",
         iota_embed=False,
@@ -1313,34 +1336,74 @@ class PipelineVsReference(unittest.TestCase):
         ragged_buffer_factor=2.0,
         **testing.stage_axes(),
     )
-    runs = []
-    for scfg in (sc, explicit(sc)):
-      p = pipe(scfg, placement="v", n_micro=2, global_batch=stage_rows(8), init_by_chunk=True)
-      self.assertTrue(p.rs_self and p.pf)
-      runs.append(mode_run(p, 2, 4, steps=1))
-    assert_same_run(self, runs[1], runs[0], "V cap2")
+    sc = explicit(sc) if mode == "explicit" else sc
+    p = pipe(sc, placement="v", n_micro=2, global_batch=stage_rows(8), seq=128, layer_split=(0, 1, 1, 1))
+    self.assertTrue(p.rs_self and p.pf)
+    return mode_run(p, 2, 4, steps=1, trees=host_init(p))
+
+  @pytest.mark.xdist_group("ds_ep_test_v_cap2")
+  def test_explicit_v_cap2_auto_run(self):
+    """test_explicit_v_cap2_bitwise_vs_auto's auto-mode run, its plan checked, kept for that test: half the two
+    modes' programs to compile, in a test of its own (~53 s single-core on a CPU)."""
+    self._v_cap2_auto["run"] = self._v_cap2_run("auto")
+
+  # Chunk 0 is the embedding alone: a chunk 0 MoE layer and its routed-expert self-prefetch, explicit against auto bit
+  # for bit, are PipelineXlaKernels.test_precompile_explicit's (the step's loss and gradient norm, on XLA's kernels).
+  @pytest.mark.xdist_group("ds_ep_test_v_cap2")
+  def test_explicit_v_cap2_bitwise_vs_auto(self):
+    """The stage programs of the DeepSeek-V3 runs across two v5p-128 slices,
+    with MaxText's kernels (megablox, the
+    ragged sort and tokamax splash, in interpret mode): V placement at M=2,
+    cap2 dispatch buffers, lax FSDP collectives, the gather embedding, top-k
+    routing and the remat'd last chunk.  shard_mode explicit gives auto's
+    gradients, sumsqs and loss, and its params, loss and gradient norm after
+    a step, bit for bit (`mode_run`).  Both from the same host weights (host_init: init's programs, one a stage and
+    mode, are not compiled), on 128-token rows: the modes' agreement is not the row length's.  Chunk 0 the embedding
+    alone (layer split (0, 1, 1, 1)).  The auto run is test_explicit_v_cap2_auto_run's where that ran first (~52 s
+    single-core on a CPU), else this test's own (~105 s); four layers, init's weights and 256-token rows took ~178 s,
+    the two modes' 28 programs on MaxText's kernels to compile."""
+    want = self._v_cap2_auto.pop("run", None) or self._v_cap2_run("auto")
+    got = self._v_cap2_run("explicit")
+    assert_same_run(self, got, want, "V cap2")
     print(
-        f'explicit == auto, V cap2 with MaxText\'s kernels: {len(runs[0]["grads"])} gradient leaves, loss '
-        f'{runs[0]["loss"]:.6f}, gnorm {runs[0]["gnorms"][0]:.6f}'
+        f'explicit == auto, V cap2 with MaxText\'s kernels: {len(want["grads"])} gradient leaves, loss '
+        f'{want["loss"]:.6f}, gnorm {want["gnorms"][0]:.6f}'
     )
 
   def test_explicit_programs_lower_as_the_fixed_ones(self):
-    """Under shard_mode explicit too, every program of a circular search and
-    timed plan with the fusion plan lowers to its fixed program's StableHLO
+    """Under shard_mode explicit too, every program of a circular search
+    plan with the fusion plan lowers to its fixed program's StableHLO
     text (test_fixed_programs_lower_as_before's check): the composed parts and
-    the hand-built prefetch / reduce programs take and return the same types."""
-    scfg = explicit(tiny(layers=4, fsdp=1, ep=2))
-    n = 0
-    for schedule, M in (("search", 6), ("timed", 4)):
-      p = pipe(scfg, schedule=schedule, n_micro=M, global_batch=2 * M)
-      for c, desc in dict.fromkeys(p.dispatched()):
-        op = next(o for o in p.ops() if (o.c, o.pair or o.desc) == (c, desc))
-        av = p._desc_avals(c, desc)
-        got, want = p.program(op), legacy_program(p, op)
-        self.assertEqual(got.__name__, want.__name__, op)
-        self.assertTrue(got.lower(*av).as_text() == want.lower(*av).as_text(), (schedule, op))
-        n += 1
-    print(f"explicit: {n} programs lower as the fixed ones")
+    the hand-built prefetch / reduce programs take and return the same types.  A timed plan's:
+    test_explicit_programs_lower_as_the_fixed_ones_timed."""
+    kinds = self._lowers_as_fixed(explicit(tiny(layers=4, fsdp=1, ep=2)), "search", 6)
+    print(f"explicit: {sum(kinds.values())} programs lower as the fixed ones")
+
+  def test_explicit_programs_lower_as_the_fixed_ones_timed(self):
+    """test_explicit_programs_lower_as_the_fixed_ones on a circular timed plan (M=4)."""
+    kinds = self._lowers_as_fixed(explicit(tiny(layers=4, fsdp=1, ep=2)), "timed", 4)
+    print(f"explicit, timed: {sum(kinds.values())} programs lower as the fixed ones")
+
+
+@contextlib.contextmanager
+def shared_stash_builds():
+  """Within it each chunk program builds a stash policy's programs once (ds_ep.ChunkPrograms.build_stash): a chunk
+  of another pipeline built alike -- the same StageConfig, chunk, mesh and microbatch shape -- gets that Stash, set on
+  it as build_stash sets it.  A build traces the chunk's forward (~0.4 s single-core on a CPU, on MaxText's kernels),
+  and a test of plans builds many pipelines of one model, whose plans read only the stash sets' bytes.  The shared
+  Stash's programs are its first chunk's: for tests that neither run nor trace them."""
+  built, build = {}, ds_ep.ChunkPrograms.build_stash
+
+  def shared(pr, policy):
+    key = (pr.scfg, pr.ch, pr.mesh, pr.act_aval.shape, pr.aux_seqs, pr.lineage_sc, policy)
+    if key not in built:
+      built[key] = build(pr, policy)
+    st = pr._stash[policy] = built[key]
+    pr.stash_avals[policy], pr.stash_bytes[policy] = st.avals, st.bytes
+    return st
+
+  with mock.patch.object(ds_ep.ChunkPrograms, "build_stash", shared):
+    yield
 
 
 @testing.needs_devices(4)
@@ -1735,6 +1798,7 @@ class ScheduleChoice(unittest.TestCase):
     three) gives way to --stash-budget-gib, and giving both is an error."""
     from maxtext.experimental.mpmd.jax import ds_ep_parity as par
 
+    self.enterContext(shared_stash_builds())  # the builds' 11 stash traces, of 3 chunk programs
     par.PRESETS["tiny-stash"] = dict(
         par.PRESETS["tiny"], schedule="stash", stash="lite", stash_sets=3, **testing.stage_axes()
     )
@@ -1757,6 +1821,7 @@ class ScheduleChoice(unittest.TestCase):
     flags with it, which build refuses outside interleaved -- and builds the paired run on that budget."""
     from maxtext.experimental.mpmd.jax import ds_ep_parity as par
 
+    self.enterContext(shared_stash_builds())  # the four pipelines' stash traces: each chunk program's once
     kw = dict(schedule="interleaved", stash="lite", **testing.stage_axes())
     for pairs in (dict(pair_stages="all"), dict(pair_stages="all", pair_gain=1.5)):
       with self.subTest(**pairs):
@@ -1888,12 +1953,14 @@ class ScheduleChoice(unittest.TestCase):
     reduce-scatter under the per-step reduce (`rs_reserve`); the budget's stash
     modes on the fixed order, binding; and what the constructor refuses."""
     sch = dsp.sched
+    self.enterContext(shared_stash_builds())  # two rows a microbatch throughout: 13 stash traces, of 3 chunk programs
     scfg = tiny(layers=4, fsdp=1, ep=2)
     gib = lite_gib(scfg)
+    built = {}
     for M in (2, 4, 8):
       for stash in (False, True):
         kw = dict(stash="lite", stash_budget_gib=2 * gib) if stash else {}
-        p = pipe(scfg, n_micro=M, global_batch=2 * M, schedule="interleaved", **kw)
+        p = built[M, stash] = pipe(scfg, n_micro=M, global_batch=2 * M, schedule="interleaved", **kw)
         tag = f"M={M} stash={stash}"
         self.check_plan(p)
         self.assertFalse(p.fuse, tag)
@@ -1935,7 +2002,7 @@ class ScheduleChoice(unittest.TestCase):
     self.check_plan(g)
     self.assertIn("groups of 4", g.schedule_name)
     self.assertEqual([a for a in g.order if g.place[a[0]] == 0][:4], [(0, "F", i) for i in range(4)])
-    self.assertNotEqual(g.order, pipe(scfg, n_micro=8, global_batch=16, schedule="interleaved").order)
+    self.assertNotEqual(g.order, built[8, False].order)
     with self.assertRaisesRegex(ValueError, "interleave_group"):
       pipe(scfg, n_micro=8, global_batch=16, schedule="breadth", interleave_group=4)
     with self.assertRaisesRegex(ValueError, "multiple of"):
@@ -2028,20 +2095,24 @@ class ScheduleChoice(unittest.TestCase):
     """Megatron's interleaved order in microbatch groups of 4, two of them at M = 8, against the monolith: the loss
     and every gradient leaf to fp32 rounding.  test_interleave_group_trains_the_same holds groups of S to groups of 4
     bit for bit, which cannot show a fault the two orders share (say in the reduce-scatter each stage folds into
-    chunk s's last backward, as both do); this can.  One row a device a microbatch: two took a quarter longer (CPU,
-    single-core, on 4 devices: 183 s against 147 s), the eight microbatches' compute in the pipeline and the
-    monolith alike."""
+    chunk s's last backward, as both do); this can.  The order and its folds are the chunks', whatever they hold, so
+    the chunks are the embedding alone, a layer, a layer and the head alone (layer split (0, 1, 1, 0): the same order,
+    those folds among its plan's): with one row a device a microbatch of 128 tokens, the reference attention and host
+    weights (host_init: no init program to compile), ~40 s single-core on a CPU, where a layer a chunk, 256-token rows
+    and tokamax splash took ~147 s, the monolith's eight microbatches of four layers ~44 s of it to compile."""
+    scfg = tiny_xla(layers=2, **testing.stage_axes())
     p = dsp.Pipeline(
-        tiny_xla(layers=4, **testing.stage_axes()),
+        dataclasses.replace(scfg, model=scfg.model.replace(attention_kernel="reference")),
         n_stages=2,
         chunks_per_stage=2,
         n_micro=8,
         global_batch=stage_rows(32),
-        seq=256,
+        seq=128,
         schedule="interleaved",
         interleave_group=4,
+        layer_split=(0, 1, 1, 0),
     )
-    compare_with_reference(self, p, True, loss_tol=1e-5, grad_tol=1e-4, sq_tol=1e-4)
+    compare_with_reference(self, p, True, loss_tol=1e-5, grad_tol=1e-4, sq_tol=1e-4, trees=host_init(p))
 
   def test_pair_schedules_at_config_a(self):
     """Config A's dims and v6e-tile costs (pair gain 1.9 ms, the table's):
@@ -2082,9 +2153,9 @@ class ScheduleChoice(unittest.TestCase):
     sim = lambda p: sch.timed_simulate(
         p.order, p.place, tiles, 1.0, fuse_last=True, modes=p.modes, fuse=p.fuse, pair_gain=p.pair_gain
     )[0]
-    mk = {}
+    mk, built = {}, {}
     for ps, want in (("all", (12, 6)), ((1,), (0, 6)), ((), (0, 0))):
-      p = dsp.Pipeline(scfg, schedule="interleaved", pair_stages=ps, **k)
+      p = built[ps] = dsp.Pipeline(scfg, schedule="interleaved", pair_stages=ps, **k)
       self.check_plan(p)
       self.assertEqual(p.pair_gain, 1.9)
       per = collections.Counter(p.place[p.order[j][0]] for j in p.fuse)
@@ -2094,7 +2165,7 @@ class ScheduleChoice(unittest.TestCase):
       self.assertAlmostEqual(mk[ps], sch.merge(streams, circ, tiles, 1.0, 1.9, n_micro=8)[2], places=6)
       self.assertIn(f"sim={mk[ps]:.1f}", p.schedule_name)
     self.assertLess(mk[()], mk[(1,)])  # at 1.9 ms a pair does not pay
-    p = dsp.Pipeline(scfg, schedule="interleaved", pair_stages="all", **k)
+    p = built["all"]
     self.assertTrue(p.rs_reserve)
     self.assertEqual((len(p.rs_self), p.final_slots), (2, [(), ()]))
     q = dsp.Pipeline(scfg, schedule="interleaved", pair_stages="all", rs_reserve=False, **k)
@@ -2165,11 +2236,11 @@ class TraceNames(unittest.TestCase):
     from maxtext.kernels.megablox import ops as mblx
 
     E, M, K, N = 4, 512, 256, 128
-    ks = jax.random.split(jax.random.key(0), 3)
-    x = jax.random.normal(ks[0], (M, K), jnp.bfloat16)
-    w = (jax.random.normal(ks[1], (E, K, N)) * 0.05).astype(jnp.bfloat16)
+    r = np.random.default_rng(0)  # on the host: an eager jax.random draw compiles a program per shape
+    x = jnp.asarray(r.standard_normal((M, K)), jnp.bfloat16)
+    w = jnp.asarray(0.05 * r.standard_normal((E, K, N)), jnp.bfloat16)
     gs = jnp.array([100, 0, 250, 162], jnp.int32)
-    ct = jax.random.normal(ks[2], (M, N), jnp.bfloat16)
+    ct = jnp.asarray(r.standard_normal((M, N)), jnp.bfloat16)
 
     def ref(x, w):
       return mblx.gmm(
@@ -2179,10 +2250,17 @@ class TraceNames(unittest.TestCase):
     def mine(x, w):
       return ds_ep.named_gmm("gmm_wi_0", TILE, True, x, w, gs, jnp.int32(0))
 
-    ya, va = jax.vjp(ref, x, w)
-    yb, vb = jax.vjp(mine, x, w)
-    np.testing.assert_array_equal(np.asarray(ya), np.asarray(yb))
-    for a, b in zip(va(ct), vb(ct)):
+    @jax.jit
+    def both(x, w, ct):
+      """Each one's output and VJP of ct, one program (eager, each op and interpreted kernel compiled on its own)."""
+      out = []
+      for f in (ref, mine):
+        y, vjp = jax.vjp(f, x, w)
+        out.append([y, *vjp(ct)])
+      return out
+
+    want, got = both(x, w, ct)
+    for a, b in zip(got, want, strict=True):
       np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
 
   def test_kernel_and_fsdp_scopes_reach_the_lowered_program(self):
@@ -2351,15 +2429,43 @@ class StashAndCompose(unittest.TestCase):
     self.stash_vs_remat(self.pr(0), policy, None, near)
     self.stash_vs_remat(self.pr(1), policy, None, near)
 
+  # stash GiB per device per (layer, microbatch) of each policy at the v6e config: the bounds of its measured value
+  V6E_STASH_GIB = {
+      "attn": (0.65, 0.80),
+      "attn_min": (0.60, 0.75),
+      "lite": (1.25, 1.45),
+      "lite_y": (2.0, 2.4),
+      "all": (4.8, 5.1),
+  }
+
   def test_stash_bytes_v6e_dims(self):
     """Stash bytes per device per (layer, microbatch) at the v6e config
     (PP2 x FSDP1 x EP2, 16 experts, mbs 2, seq 4096), from the eager
     eval_shape alone: nothing is compiled.  Measured (GiB, on top of the
     0.055 layer input every mode keeps): attn 0.713, attn_min 0.659, lite
     1.354, lite_y 2.229, all 4.973 -- the same for chunk 0, whose layer
-    input (the embedding) is a residual already."""
-    import argparse
+    input (the embedding) is a residual already: lite's here (each policy's
+    trace takes about half a second on a CPU), every policy's in
+    test_stash_bytes_v6e_dims_chunk0 on scheduled runs."""
+    bounds = self.V6E_STASH_GIB
+    got = self._v6e_stash_gib(1, bounds)
+    print("stash GiB/device/(layer, microbatch) at v6e dims: " + ", ".join(f"{p} {got[p]:.3f}" for p in bounds))
+    for pol, (lo, hi) in bounds.items():
+      self.assertTrue(lo <= got[pol] <= hi, f"{pol}: {got[pol]:.3f} GiB not in [{lo}, {hi}]")
+    self.assertEqual(sorted(bounds, key=lambda p: got[p]), ["attn_min", "attn", "lite", "lite_y", "all"])
+    self.assertEqual(self._v6e_stash_gib(0, ["lite"]), {"lite": got["lite"]})
 
+  # PR-time cover: test_stash_bytes_v6e_dims (chunk 0's lite stash)
+  @pytest.mark.scheduled_only
+  def test_stash_bytes_v6e_dims_chunk0(self):
+    """Every policy's stash of chunk 0 at the v6e config is chunk 1's (test_stash_bytes_v6e_dims, its PR-time cover,
+    holds lite's)."""
+    pols = list(self.V6E_STASH_GIB)
+    self.assertEqual(self._v6e_stash_gib(0, pols), self._v6e_stash_gib(1, pols))
+
+  def _v6e_stash_gib(self, c, policies):
+    """{policy: GiB per device of chunk c's stash per (layer, microbatch)} at the v6e config, a one-layer chunk (chunk 0
+    with the embedding), from eval_shape: nothing is compiled."""
     a = argparse.Namespace(
         vocab=32768,
         emb=7168,
@@ -2380,25 +2486,9 @@ class StashAndCompose(unittest.TestCase):
     cfg = dsp.model_config(a)
     tiling = (512, cfg.emb_dim, 512) * 3
     scfg = ds_ep.StageConfig(model=cfg, fsdp=1, ep=2, wi_tiling=tiling, wo_tiling=tiling)
-    G = 2**30
-    bounds = {
-        "attn": (0.65, 0.80),
-        "attn_min": (0.60, 0.75),
-        "lite": (1.25, 1.45),
-        "lite_y": (2.0, 2.4),
-        "all": (4.8, 5.1),
-    }
-    got = {}
-    for c in (0, 1):
-      ch = ds_ep.ChunkSpec(index=c, layers=(c,), first=c == 0, last=False, stage=0)
-      pr = ds_ep.ChunkPrograms(scfg, ch, self.mesh, mbs=2, seq=4096, denom=16.0 * 4096)
-      for pol in bounds:
-        got[c, pol] = pr.build_stash(pol).bytes / G
-    print("stash GiB/device/(layer, microbatch) at v6e dims: " + ", ".join(f"{p} {got[1, p]:.3f}" for p in bounds))
-    for pol, (lo, hi) in bounds.items():
-      self.assertEqual(got[0, pol], got[1, pol], pol)
-      self.assertTrue(lo <= got[1, pol] <= hi, f"{pol}: {got[1, pol]:.3f} GiB not in [{lo}, {hi}]")
-    self.assertEqual(sorted(bounds, key=lambda p: got[1, p]), ["attn_min", "attn", "lite", "lite_y", "all"])
+    ch = ds_ep.ChunkSpec(index=c, layers=(c,), first=c == 0, last=False, stage=0)
+    pr = ds_ep.ChunkPrograms(scfg, ch, self.mesh, mbs=2, seq=4096, denom=16.0 * 4096)
+    return {pol: pr.build_stash(pol).bytes / 2**30 for pol in policies}
 
   # PR-time cover: test_stash_bytes_v6e_dims (each mode's residuals, traced) and Schedules.test_pipeline_schedules_are_legal
   @pytest.mark.scheduled_only
@@ -2524,52 +2614,29 @@ class StashAndCompose(unittest.TestCase):
     B + R without accumulating == bwd_reduce, and in stash mode F_s + G,
     B_s + R, F_s with self_leaves and B_s with rs_self == the stash programs
     with the gather / reduce-scatter's own outputs (from the fixed programs
-    above; for rs_self, a one-layer stash backward is today's bit for bit)."""
+    above; for rs_self, a one-layer stash backward is today's bit for bit).
+    Chunk 0's here (_host_variants), chunk 1's in test_compose_host_variants_chunk1, F_s + G and B_s + R in
+    test_compose_host_variants_stash_hosts: ~54, ~53 and ~37 s single-core on a CPU, where their 25 programs took
+    ~127 s in one test."""
+    self._host_variants(self.pr(0))
+
+  # PR-time cover: ScheduleChoice.test_pair_schedules_at_config_a (the F&B pair plans) and Schedules.test_pipeline_schedules_are_legal
+  @pytest.mark.scheduled_only
+  def test_compose_host_variants_chunk1(self):
+    """test_compose_host_variants' checks of one chunk on chunk 1, a middle one."""
+    self._host_variants(self.pr(1))
+
+  # PR-time cover: ScheduleChoice.test_pair_schedules_at_config_a (the F&B pair plans) and Schedules.test_pipeline_schedules_are_legal
+  @pytest.mark.scheduled_only
+  def test_compose_host_variants_stash_hosts(self):
+    """test_compose_host_variants' F_s + G and B_s + R: chunk 0's stash forward gathering half of chunk 1's leaves,
+    and chunk 1's stash backward reduce-scattering chunk 2's gacc."""
     pd = ds_ep.pdesc
     mesh, scfg = self.mesh, self.scfg
     p0, p1, p2 = self.pr(0), self.pr(1), self.pr(2)
     sds = lambda shape, dt, spec: jax.ShapeDtypeStruct(shape, dt, sharding=NamedSharding(mesh, spec))
-    sqs = [jax.device_put(jnp.float32(1.5 + i), NamedSharding(mesh, P())) for i in range(2)]
     _, _, _, go2, _ = self.inputs(p2, seed=5)
     go2 = jax.tree.leaves(go2)
-    for pr in (p0, p1):
-      ch, c = pr.ch, pr.ch.index
-      w, x, dy, g, seed = self.inputs(pr, seed=c)
-      _, res = pr.fwd(w, x, seed)
-      st = pr.build_stash("lite")
-      _, res_s, stash = st.fwd(w, x, seed)
-      # the chunk's last backward with its own reduce-scatter
-      want = pr.bwda_reduce_self(2)(w, x, res, dy.copy(), _copy(g), seed, list(sqs))
-      prog = pr.program((pd("B", acc=True, rs_self=2),))
-      self.assert_same(prog(w, x, res, dy.copy(), _copy(g), seed, list(sqs)), want, f"c{c} B rs_self")
-      prog = pr.program((pd("B", stash="lite", acc=True, rs_self=2),))
-      self.assert_same(
-          prog(w, x, res_s, _copy(stash), dy.copy(), _copy(g), seed, list(sqs)),
-          want,
-          f"c{c} B_lite rs_self vs bwda_reduce_self",
-      )
-      # a non-accumulating backward reduce-scattering chunk 2's gacc
-      want = pr.bwd_reduce(p2.ch, accumulate=False)(w, x, res, dy.copy(), seed, _copy(go2))
-      prog = ds_ep.compose(mesh, [pr.part("B"), pr.part("R", other=p2.ch)], f"bwd_c{c}_rs2")
-      self.assert_same(prog(w, x, res, dy.copy(), seed, _copy(go2)), want, f"c{c} B+R vs bwd_reduce")
-      # the first forward gathering its own routed experts
-      specs = jax.tree.leaves(ds_ep.chunk_storage_specs(ch), is_leaf=ds_ep._is_spec)
-      shapes = jax.tree.leaves(ds_ep.chunk_shapes(scfg, ch), is_leaf=ds_ep._is_shape)
-      idx = tuple(i for i, sp in enumerate(specs) if len(sp) > 1 and sp[1] == "expert")
-      storage = _rand([sds(shapes[i], scfg.model.weight_dtype, specs[i]) for i in idx], 11)
-      wl, tdef = jax.tree.flatten(w)
-      rest = [wl[i] for i in range(len(wl)) if i not in idx]
-      want = pr.fwd_self_prefetch(idx)(rest, x, seed, storage)
-      prog = pr.program((pd("F", self_leaves=idx),))
-      self.assert_same(prog(rest, x, seed, storage), want, f"c{c} F self_leaves vs fwd_self_prefetch")
-      full = list(wl)
-      for i, v in zip(idx, want[-1]):
-        full[i] = v
-      want_s = (*st.fwd(jax.tree.unflatten(tdef, full), x, seed), want[-1])
-      prog = pr.program((pd("F", stash="lite", self_leaves=idx),))
-      self.assert_same(prog(rest, x, seed, storage), want_s, f"c{c} F_lite self_leaves")
-    # F_s + G, B_s + R: chunk 0's stash forward gathering half of chunk 1's
-    # leaves, and chunk 1's stash backward reduce-scattering chunk 2's gacc
     ch1 = p1.ch
     w0, t0, _, _, s0 = self.inputs(p0, seed=0)
     grp = ds_ep.leaf_groups(ds_ep.chunk_shapes(scfg, ch1), 2)[0]
@@ -2597,6 +2664,52 @@ class StashAndCompose(unittest.TestCase):
     prog = p1.program((pd("B", stash="lite", acc=True), pd("R", other=p2.ch)))
     self.assertEqual(prog.__name__, "bwda_c1_st_rs2")
     self.assert_same(prog(w1, x1, res1, _copy(stash1), dy1.copy(), _copy(g1), s1, _copy(go2)), want, "B_lite+R")
+
+  def _host_variants(self, pr):
+    """test_compose_host_variants' checks of chunk `pr`: its last backward with its own reduce-scatter (remat and
+    stash), a non-accumulating backward reduce-scattering chunk 2's gacc, and its first forward gathering its own
+    routed experts (remat and stash)."""
+    pd = ds_ep.pdesc
+    mesh, scfg, p2 = self.mesh, self.scfg, self.pr(2)
+    sds = lambda shape, dt, spec: jax.ShapeDtypeStruct(shape, dt, sharding=NamedSharding(mesh, spec))
+    sqs = [jax.device_put(jnp.float32(1.5 + i), NamedSharding(mesh, P())) for i in range(2)]
+    _, _, _, go2, _ = self.inputs(p2, seed=5)
+    go2 = jax.tree.leaves(go2)
+    ch, c = pr.ch, pr.ch.index
+    w, x, dy, g, seed = self.inputs(pr, seed=c)
+    _, res = pr.fwd(w, x, seed)
+    st = pr.build_stash("lite")
+    _, res_s, stash = st.fwd(w, x, seed)
+    # the chunk's last backward with its own reduce-scatter
+    want = pr.bwda_reduce_self(2)(w, x, res, dy.copy(), _copy(g), seed, list(sqs))
+    prog = pr.program((pd("B", acc=True, rs_self=2),))
+    self.assert_same(prog(w, x, res, dy.copy(), _copy(g), seed, list(sqs)), want, f"c{c} B rs_self")
+    prog = pr.program((pd("B", stash="lite", acc=True, rs_self=2),))
+    self.assert_same(
+        prog(w, x, res_s, _copy(stash), dy.copy(), _copy(g), seed, list(sqs)),
+        want,
+        f"c{c} B_lite rs_self vs bwda_reduce_self",
+    )
+    # a non-accumulating backward reduce-scattering chunk 2's gacc
+    want = pr.bwd_reduce(p2.ch, accumulate=False)(w, x, res, dy.copy(), seed, _copy(go2))
+    prog = ds_ep.compose(mesh, [pr.part("B"), pr.part("R", other=p2.ch)], f"bwd_c{c}_rs2")
+    self.assert_same(prog(w, x, res, dy.copy(), seed, _copy(go2)), want, f"c{c} B+R vs bwd_reduce")
+    # the first forward gathering its own routed experts
+    specs = jax.tree.leaves(ds_ep.chunk_storage_specs(ch), is_leaf=ds_ep._is_spec)
+    shapes = jax.tree.leaves(ds_ep.chunk_shapes(scfg, ch), is_leaf=ds_ep._is_shape)
+    idx = tuple(i for i, sp in enumerate(specs) if len(sp) > 1 and sp[1] == "expert")
+    storage = _rand([sds(shapes[i], scfg.model.weight_dtype, specs[i]) for i in idx], 11)
+    wl, tdef = jax.tree.flatten(w)
+    rest = [wl[i] for i in range(len(wl)) if i not in idx]
+    want = pr.fwd_self_prefetch(idx)(rest, x, seed, storage)
+    prog = pr.program((pd("F", self_leaves=idx),))
+    self.assert_same(prog(rest, x, seed, storage), want, f"c{c} F self_leaves vs fwd_self_prefetch")
+    full = list(wl)
+    for i, v in zip(idx, want[-1]):
+      full[i] = v
+    want_s = (*st.fwd(jax.tree.unflatten(tdef, full), x, seed), want[-1])
+    prog = pr.program((pd("F", stash="lite", self_leaves=idx),))
+    self.assert_same(prog(rest, x, seed, storage), want_s, f"c{c} F_lite self_leaves")
 
   # PR-time cover: test_stash_bytes_v6e_dims (each mode's residuals, traced) and Schedules.test_pipeline_schedules_are_legal
   @pytest.mark.scheduled_only
@@ -2665,19 +2778,6 @@ def shards_apart(a, b):
   return diff / scale if scale else (0.0 if not diff else float("inf"))
 
 
-def split_inputs(pr, seed=0):
-  """Random arguments for chunk programs `pr`'s backward cut: (w, x, res, dy, seed); the accumulator bwda takes --
-  bwd's on other random arguments (an accumulator typed unreduced, shard_mode 'explicit', takes no device_put); two
-  partial sums of squares, rs_self's."""
-  ns = NamedSharding(pr.mesh, P())
-  av = pr._part_avals("B")
-  w, x, res, dy, _ = _rand(av, seed)
-  w1, x1, res1, dy1, _ = _rand(av, seed + 1)
-  gacc = pr.bwd(w1, x1, res1, dy1, jax.device_put(jnp.int32(5 + seed), ns))[-1]
-  sqs = [jax.device_put(jnp.float32(1.5 + i), ns) for i in range(2)]
-  return (w, x, res, dy, jax.device_put(jnp.int32(3 + seed), ns)), gacc, sqs
-
-
 def _flops(compiled):
   ca = compiled.cost_analysis()
   return float((ca[0] if isinstance(ca, (list, tuple)) else ca).get("flops", 0.0))
@@ -2698,23 +2798,36 @@ def cpu_fp32_split_tol(scfg):
   return None
 
 
+# check_split's XLA modes: each one's compile options besides XLA:CPU's YNNPACK fusions off (testing.ynn_off).
+SPLIT_MODES = {"default": {}, "no excess precision": testing.NO_EXCESS_PRECISION}
+
+
 def check_split(t, scfg, ch, mbs=4, tol=None):
   """Chunk `ch`'s backward cut into I and W (ds_ep.ChunkPrograms.build_split) against the programs it is cut from,
   on one stage mesh of scfg's fsdp x ep: I then W against bwd (the chunk's first gradient write), against bwda
   (accumulating), and -- under grad_reduce 'step', where the pipeline folds a chunk's reduce-scatter into its last
   gradient write -- W with rs_self against the B part with rs_self (bwda_rs).  dx and every output leaf bit for bit,
-  under XLA's default options and with its excess precision off (testing.NO_EXCESS_PRECISION), XLA:CPU's YNNPACK
-  fusions off in both (testing.ynn_off): each program compiled with the options its fused counterpart is.
-  `tol(name, mode) -> bound`: a leaf held to max |diff| over its max |value| <= bound instead (0: bit for bit) in
-  `mode` ('default' or 'no excess precision'; pathways_test.tpu_split_tol: a TPU's contract); by default
-  cpu_fp32_split_tol's.
+  under XLA's default options and with its excess precision off (SPLIT_MODES), XLA:CPU's YNNPACK fusions off in
+  both (testing.ynn_off): each program compiled once a mode, with the options its fused counterpart is -- on random
+  arguments, bwda's accumulator the chunk's first gradient write on others as I and W make it (an accumulator typed
+  unreduced, shard_mode 'explicit', takes no device_put).  `tol(name, mode) -> bound`: a leaf held to max |diff| over
+  its max |value| <= bound instead (0: bit for bit) in `mode` ('default' or 'no excess precision';
+  pathways_test.tpu_split_tol: a TPU's contract); by default cpu_fp32_split_tol's.
 
   One trace of the backward and one I for both W's, the accumulating W adding the accumulator to the first write's
   (Split.w_adds) -- but under in-place dW, which traces bwda's backward as well (and shares I where its cut's is the
   same program, Split.i_acc).  And W is the weight gradients: its XLA flops at least SPLIT_W_SHARE_MIN and at most
   SPLIT_W_SHARE of bwda's (SPLIT_W_SHARE_SAVED under saved residuals), I's and W's together at most SPLIT_FLOPS_SUM
-  of it; under grad_reduce 'step' W holds no collective, under 'microbatch' the reduce-scatter.  -> (the
-  ChunkPrograms, {acc: Split}, {'W/B': ., '(I+W)/B': .})."""
+  of it; under grad_reduce 'step' W holds no collective, under 'microbatch' the reduce-scatter.  check_split_modes
+  in both modes against every program -> (the ChunkPrograms, {acc: Split}, {'W/B': ., '(I+W)/B': .})."""
+  return check_split_modes(t, scfg, ch, tuple(SPLIT_MODES), mbs=mbs, tol=tol)
+
+
+def check_split_modes(t, scfg, ch, modes, cases=("bwd", "bwda", "bwda_rs"), mbs=4, tol=None):
+  """check_split in the XLA modes `modes` (of SPLIT_MODES) alone, against the fused programs `cases` alone -- bwd,
+  the chunk's first gradient write, bwda an accumulating one, bwda_rs that with rs_self (under grad_reduce 'step') --
+  for a chunk whose checks take over a minute of compiles on a CPU core: a test each, W's flops shares held where
+  bwda's default mode is among them.  -> check_split's."""
   tol = cpu_fp32_split_tol(scfg) if tol is None else tol
   pd = ds_ep.pdesc
   mesh = dsp.typed_meshes(dsp.stage_meshes(1, fsdp=scfg.fsdp, ep=scfg.ep), scfg.shard_mode)[0]
@@ -2727,7 +2840,10 @@ def check_split(t, scfg, ch, mbs=4, tol=None):
   if not pr.inplace_dw:
     t.assertFalse(sps[True].i_acc)
     t.assertIs(pr.part("I", acc=True), pr.part("I"))
-  args, gacc, sqs = split_inputs(pr)
+  ns = NamedSharding(pr.mesh, P())
+  av = pr._part_avals("B")
+  args, args1 = ((*_rand(av, k)[:4], jax.device_put(jnp.int32(3 + 2 * k), ns)) for k in (0, 1))
+  sqs = [jax.device_put(jnp.float32(1.5 + i), ns) for i in range(2)]
 
   def path_names(avals):
     return [jax.tree_util.keystr(p) for p, _ in jax.tree_util.tree_flatten_with_path(avals)[0]]
@@ -2735,37 +2851,41 @@ def check_split(t, scfg, ch, mbs=4, tol=None):
   acc_names = path_names(pr._part_avals("B", acc=True)[4])  # the accumulator's leaves
   grad_names = path_names(args[0])  # the weights': the reduce-scatter's grads are their storage layout's
   step = scfg.grad_reduce == "step"
-  cases = [
-      ("bwd", pr.bwd, args, False, (), ["dx"] + acc_names),
-      ("bwda", pr.bwda, args[:4] + (gacc,) + args[4:], True, (gacc,), ["dx"] + acc_names),
-  ]
-  if step:
-    rs = pr.program((pd("B", acc=True, rs_self=len(sqs)),))
-    cases.append(
-        ("bwda_rs", rs, args[:4] + (gacc,) + args[4:] + (sqs,), True, (gacc, sqs), ["dx"] + grad_names + ["sumsq"])
-    )
-
-  def copy(tree):  # every program donates something
-    return jax.tree.map(lambda a: a.copy(), tree)
-
   flops = {}
-  for mode, opts in (
-      ("default", testing.ynn_off()),
-      ("no excess precision", {**testing.ynn_off(), **testing.NO_EXCESS_PRECISION}),
-  ):
+  for mode in modes:
+    exe = {}  # this mode's executables, by program
+
+    def compiled(prog, a, mode=mode, exe=exe):
+      if prog not in exe:
+        exe[prog] = prog.lower(*a).compile(compiler_options={**testing.ynn_off(), **SPLIT_MODES[mode]})
+      return exe[prog]
+
+    i0 = compiled(pr.program((pd("I"),)), args)
+    _, cross1 = i0(*_copy(args1))
+    w1args = (cross1, sps[False].kept_of(args1))
+    (gacc,) = compiled(pr.program((pd("W"),)), w1args)(*_copy(w1args))
+    checks = [
+        ("bwd", pr.bwd, args, False, (), ["dx"] + acc_names),
+        ("bwda", pr.bwda, args[:4] + (gacc,) + args[4:], True, (gacc,), ["dx"] + acc_names),
+    ]
+    if step:
+      rs = pr.program((pd("B", acc=True, rs_self=len(sqs)),))
+      checks.append(
+          ("bwda_rs", rs, args[:4] + (gacc,) + args[4:] + (sqs,), True, (gacc, sqs), ["dx"] + grad_names + ["sumsq"])
+      )
     i_out = {}  # per I program: one, but where in-place dW cut the accumulating W its own
-    for case, fused, fargs, acc, wtail, names in cases:
-      fc = fused.lower(*fargs).compile(compiler_options=opts)
-      want = jax.tree.leaves(fc(*copy(fargs)))
+    for case, fused, fargs, acc, wtail, names in (c for c in checks if c[0] in cases):
+      fc = compiled(fused, fargs)
+      want = jax.tree.leaves(fc(*_copy(fargs)))
       ia = sps[acc].i_acc
       if ia not in i_out:
-        ic = pr.program((pd("I", acc=ia),)).lower(*args).compile(compiler_options=opts)
-        i_out[ia] = (ic, ic(*copy(args)))
+        ic = compiled(pr.program((pd("I", acc=ia),)), args)
+        i_out[ia] = (ic, ic(*_copy(args)))
       ic, (dx, cross) = i_out[ia]
       wdesc = (pd("W", acc=acc, rs_self=len(sqs) if case == "bwda_rs" else None),)
       wargs = (cross, sps[acc].kept_of(args)) + wtail
-      wc = pr.program(wdesc).lower(*wargs).compile(compiler_options=opts)
-      got = [dx] + jax.tree.leaves(wc(*copy(wargs)))
+      wc = compiled(pr.program(wdesc), wargs)
+      got = [dx] + jax.tree.leaves(wc(*_copy(wargs)))
       t.assertEqual(len(got), len(want), f"{case}: outputs")
       for name, a, b in zip(names, got, want):
         rel, bound = shards_apart(a, b), (tol(name, mode) if tol else 0.0)
@@ -2774,10 +2894,11 @@ def check_split(t, scfg, ch, mbs=4, tol=None):
       if case == "bwda" and mode == "default":
         fb, fi, fw = _flops(fc), _flops(ic), _flops(wc)
         flops = {"W/B": fw / fb, "(I+W)/B": (fi + fw) / fb}
-  share = SPLIT_W_SHARE_SAVED if scfg.save_residuals else SPLIT_W_SHARE
-  t.assertLessEqual(flops["W/B"], share, flops)
-  t.assertGreaterEqual(flops["W/B"], SPLIT_W_SHARE_MIN, flops)
-  t.assertLessEqual(flops["(I+W)/B"], SPLIT_FLOPS_SUM, flops)
+  if flops:
+    share = SPLIT_W_SHARE_SAVED if scfg.save_residuals else SPLIT_W_SHARE
+    t.assertLessEqual(flops["W/B"], share, flops)
+    t.assertGreaterEqual(flops["W/B"], SPLIT_W_SHARE_MIN, flops)
+    t.assertLessEqual(flops["(I+W)/B"], SPLIT_FLOPS_SUM, flops)
   for acc, sp in sps.items():
     coll = {e.primitive.name for e in sp.w_jaxpr.eqns} & COLLECTIVES
     if step:
@@ -2790,8 +2911,8 @@ def check_split(t, scfg, ch, mbs=4, tol=None):
     donate = tuple(d for d, g in ((2, "res"), (3, "dy")) if (g == "dy" or scfg.save_residuals) and g not in groups)
     t.assertEqual((sp.i_donate, pr.part("I", acc=acc).donate), (donate, donate), f"acc {acc}: kept {sp.kept}")
   print(
-      f"split chunk {ch.index} ({scfg.gmm_impl}, layers {ch.layers}, dense {ch.dense}): W/B {flops['W/B']:.3f}, "
-      f"(I+W)/B {flops['(I+W)/B']:.4f}; {sps[True].stats}; kept {sps[True].kept}; I programs {len(i_out)}"
+      f"split chunk {ch.index} ({scfg.gmm_impl}, layers {ch.layers}, dense {ch.dense}; {', '.join(modes)}; "
+      f"{', '.join(cases)}): {flops}; {sps[True].stats}; kept {sps[True].kept}"
   )
   return pr, sps, flops
 
@@ -2802,11 +2923,12 @@ class SplitBackward(unittest.TestCase):
   parts 'I' and 'W') against the programs it is cut from, bit for bit (check_split): I then W against bwd, bwda and
   the B part with the chunk's own reduce-scatter (rs_self), under XLA's default options and with excess precision
   off, on one FSDP 2 x EP 2 stage mesh -- and W's XLA flops the weight gradients' share; an fp32 chunk's leaves on CPU
-  within 4 float32 ulps instead (CPU_FP32_SPLIT_TOL).  One configuration a test, for each the split supports,
-  scheduled_only (a Qwen3.5-family chunk's in ds_ep_qwen_test.QwenSplitBackward); on every PR what build_split and the
-  parts refuse (nothing traced: test_refusals) and that tolerance (test_cpu_fp32_tol).  Not here, because they change
-  no middle chunk's backward: MTP, which rides the last chunk's fused program (unsplit), and offloaded residuals,
-  which the step loop moves.
+  within 4 float32 ulps instead (CPU_FP32_SPLIT_TOL).  One configuration a test -- an XLA mode, or fused programs, a
+  test where its checks take over a minute of compiles on a CPU core (check_split_modes) -- for each the split
+  supports, scheduled_only (a Qwen3.5-family chunk's in ds_ep_qwen_test.QwenSplitBackward); on every PR what
+  build_split and the parts refuse (nothing traced: test_refusals) and that tolerance (test_cpu_fp32_tol).  Not here,
+  because they change no middle chunk's backward: MTP, which rides the last chunk's fused program (unsplit), and
+  offloaded residuals, which the step loop moves.
 
   Bit for bit: I and W run the fused backward's equations, each once, on the same operands, so they reproduce its
   values wherever XLA compiles each operation as it does in the fused program.  The one place seen where it does
@@ -2951,7 +3073,21 @@ class SplitBackward(unittest.TestCase):
   def test_routed_bias_aux_loss(self):
     """DeepSeek-V3's routing: top-k among the best groups on the scores plus the routed bias, updated from the
     expert counts (which ride the bias's gradient slot), the sequence-wise aux loss -- in fp32 (tiny_xla, the router
-    in fp32 too: float32_gate_logits) and in bf16 on megablox (the router in bf16)."""
+    in fp32 too: float32_gate_logits); in bf16 on megablox (the router in bf16) test_routed_bias_aux_loss_bf16 and
+    test_routed_bias_aux_loss_bf16_no_excess_precision, an XLA mode each."""
+    self.routed_bias_aux_loss(tiny_xla(layers=3, fsdp=2, ep=2), tuple(SPLIT_MODES))
+
+  @pytest.mark.scheduled_only
+  def test_routed_bias_aux_loss_bf16(self):
+    """test_routed_bias_aux_loss in bf16 on megablox, under XLA's default options."""
+    self.routed_bias_aux_loss(tiny(layers=3, fsdp=2, ep=2), ("default",))
+
+  @pytest.mark.scheduled_only
+  def test_routed_bias_aux_loss_bf16_no_excess_precision(self):
+    """test_routed_bias_aux_loss_bf16 with XLA's excess precision off."""
+    self.routed_bias_aux_loss(tiny(layers=3, fsdp=2, ep=2), ("no excess precision",))
+
+  def routed_bias_aux_loss(self, scfg, modes):
     feats = {
         "routed_bias": True,
         "routed_bias_update_rate": 0.01,
@@ -2960,11 +3096,10 @@ class SplitBackward(unittest.TestCase):
         "n_routing_groups": 4,
         "topk_routing_group": 2,
     }
-    for scfg, f32 in ((tiny_xla(layers=3, fsdp=2, ep=2), True), (tiny(layers=3, fsdp=2, ep=2), False)):
-      scfg = dataclasses.replace(scfg, random_routing=False, model=scfg.model.replace(**feats, float32_gate_logits=f32))
-      with self.subTest(dtype=jnp.dtype(scfg.model.dtype).name):
-        pr, _, _ = check_split(self, scfg, self.chunk(scfg, routed_bias=True))
-        self.assertTrue(pr.counting and pr.aux_seqs)
+    f32 = jnp.dtype(scfg.model.dtype) == jnp.float32  # the router in the model's dtype
+    scfg = dataclasses.replace(scfg, random_routing=False, model=scfg.model.replace(**feats, float32_gate_logits=f32))
+    pr, _, _ = check_split_modes(self, scfg, self.chunk(scfg, routed_bias=True), modes)
+    self.assertTrue(pr.counting and pr.aux_seqs)
 
   @pytest.mark.scheduled_only
   def test_float32_gate_logits(self):
@@ -3014,19 +3149,69 @@ class SplitBackward(unittest.TestCase):
   @pytest.mark.scheduled_only
   def test_batch_split(self):
     """Native batch split (split_layers): two MoE layers, each device's rows as two halves in phases closed by
-    optimization barriers -- every one in I -- and mb0's dW kernels continuing mb1's (split_dw 'acc')."""
+    optimization barriers -- every one in I -- and mb0's dW kernels continuing mb1's (split_dw 'acc'); against bwd
+    under XLA's default options (check_split_modes: against bwda in test_batch_split_accumulating, against bwda_rs in
+    test_batch_split_rs_self, each with XLA's excess precision off in its _no_excess_precision twin)."""
+    self.batch_split("default", "bwd")
+
+  @pytest.mark.scheduled_only
+  def test_batch_split_accumulating(self):
+    """test_batch_split against bwda."""
+    self.batch_split("default", "bwda")
+
+  @pytest.mark.scheduled_only
+  def test_batch_split_rs_self(self):
+    """test_batch_split against bwda_rs."""
+    self.batch_split("default", "bwda_rs")
+
+  @pytest.mark.scheduled_only
+  def test_batch_split_no_excess_precision(self):
+    """test_batch_split with XLA's excess precision off."""
+    self.batch_split("no excess precision", "bwd")
+
+  @pytest.mark.scheduled_only
+  def test_batch_split_accumulating_no_excess_precision(self):
+    """test_batch_split_accumulating with XLA's excess precision off."""
+    self.batch_split("no excess precision", "bwda")
+
+  @pytest.mark.scheduled_only
+  def test_batch_split_rs_self_no_excess_precision(self):
+    """test_batch_split_rs_self with XLA's excess precision off."""
+    self.batch_split("no excess precision", "bwda_rs")
+
+  def batch_split(self, mode, case):
     scfg = tiny(layers=3, fsdp=2, ep=2, **NATIVE_SPLIT)
-    _, sps, _ = check_split(self, scfg, self.chunk(scfg, (1, 2)), mbs=8)
+    _, sps, _ = check_split_modes(self, scfg, self.chunk(scfg, (1, 2)), (mode,), (case,), mbs=8)
     for sp in sps.values():
       self.assertEqual(sum(e.primitive.name == "optimization_barrier" for e in sp.w_jaxpr.eqns), 0)
       self.assertGreater(sum(e.primitive.name == "optimization_barrier" for e in sp.i_jaxpr.eqns), 0)
 
   @pytest.mark.scheduled_only
   def test_batch_split_dense(self):
-    """Native batch split of a chunk with a dense layer before its MoE layer."""
+    """Native batch split of a chunk with a dense layer before its MoE layer; against bwd under XLA's default options
+    (check_split_modes: against bwda and bwda_rs in test_batch_split_dense_accumulating, each with XLA's excess
+    precision off in its _no_excess_precision twin)."""
+    self.batch_split_dense("default", ("bwd",))
+
+  @pytest.mark.scheduled_only
+  def test_batch_split_dense_accumulating(self):
+    """test_batch_split_dense against bwda and bwda_rs."""
+    self.batch_split_dense("default", ("bwda", "bwda_rs"))
+
+  @pytest.mark.scheduled_only
+  def test_batch_split_dense_no_excess_precision(self):
+    """test_batch_split_dense with XLA's excess precision off."""
+    self.batch_split_dense("no excess precision", ("bwd",))
+
+  @pytest.mark.scheduled_only
+  def test_batch_split_dense_accumulating_no_excess_precision(self):
+    """test_batch_split_dense_accumulating with XLA's excess precision off."""
+    self.batch_split_dense("no excess precision", ("bwda", "bwda_rs"))
+
+  def batch_split_dense(self, mode, cases):
     scfg = tiny(layers=3, fsdp=2, ep=2, **NATIVE_SPLIT)
     scfg = dataclasses.replace(scfg, model=scfg.model.replace(first_num_dense_layers=1))
-    check_split(self, scfg, self.chunk(scfg, dense=1), mbs=8)
+    check_split_modes(self, scfg, self.chunk(scfg, dense=1), (mode,), cases, mbs=8)
 
   @pytest.mark.scheduled_only
   def test_grad_reduce_microbatch(self):
@@ -3063,10 +3248,19 @@ class SplitBackward(unittest.TestCase):
 
   @pytest.mark.scheduled_only
   def test_per_layer_tree(self):
-    """layer_tree 'per_layer': a dense and two MoE layers, one subtree each."""
+    """layer_tree 'per_layer': a dense and two MoE layers, one subtree each; under XLA's default options (with its
+    excess precision off: test_per_layer_tree_no_excess_precision)."""
+    self.per_layer_tree("default")
+
+  @pytest.mark.scheduled_only
+  def test_per_layer_tree_no_excess_precision(self):
+    """test_per_layer_tree with XLA's excess precision off."""
+    self.per_layer_tree("no excess precision")
+
+  def per_layer_tree(self, mode):
     scfg = tiny(layers=3, fsdp=2, ep=2, layer_tree="per_layer")
     scfg = dataclasses.replace(scfg, model=scfg.model.replace(first_num_dense_layers=1))
-    check_split(self, scfg, self.chunk(scfg, (1, 2), dense=1, per_layer=True))
+    check_split_modes(self, scfg, self.chunk(scfg, (1, 2), dense=1, per_layer=True), (mode,))
 
 
 # W's share of a split last chunk's fused program (check_split_last): its layers' weight gradients, 0.10 (beside an
@@ -3074,32 +3268,29 @@ class SplitBackward(unittest.TestCase):
 SPLIT_LAST_W_SHARE = (0.05, 0.45)
 
 
-def last_inputs(pr, seed=0):
-  """Random arguments for the fused last chunk's programs `pr`: (w, x, tgt[, tok], seed); the accumulator and the loss
-  accumulator fba takes -- fb's outputs on other random arguments."""
-  ns = NamedSharding(pr.mesh, P())
-  args, args1 = (_rand(pr._part_avals("A"), k) for k in (seed, seed + 1))
-  args = tuple(args[:-1]) + (jax.device_put(jnp.int32(3 + seed), ns),)
-  args1 = tuple(args1[:-1]) + (jax.device_put(jnp.int32(5 + seed), ns),)
-  out = pr.fb(*_copy(args1))
-  return args, out[-2], out[-1]
-
-
 def check_split_last(t, scfg, ch, mbs=4, tol=None):
   """The fused last chunk's program cut into AI and W (ds_ep.ChunkPrograms.build_split_last) against the programs it
   is cut from, on one stage mesh of scfg's fsdp x ep: AI then W against fb (the chunk's first gradient write) and
   against fba (accumulating, the accumulator's two parts and the loss accumulator) -- dx, the loss and every
-  accumulator leaf bit for bit, under XLA's default options and with its excess precision off
-  (testing.NO_EXCESS_PRECISION), XLA:CPU's YNNPACK fusions off in both (testing.ynn_off).  `tol(name, mode) ->
-  bound`: a leaf held to max |diff| over its max |value| <= bound instead (0: bit for bit) in `mode`, as check_split's
-  (by default cpu_fp32_split_tol's).
+  accumulator leaf bit for bit, under XLA's default options and with its excess precision off (SPLIT_MODES),
+  XLA:CPU's YNNPACK fusions off in both (testing.ynn_off), each program compiled once a mode -- on random arguments,
+  fba's accumulator and loss accumulator fb's on others.  `tol(name, mode) -> bound`: a leaf held to max |diff| over
+  its max |value| <= bound instead (0: bit for bit) in `mode`, as check_split's (by default cpu_fp32_split_tol's).
 
   One trace of the fused program, the accumulating halves adding the accumulator's parts and the loss accumulator to
   the first write's (Split.w_adds) -- but under in-place dW, which traces fba too.  W writes the layers' leaves
   (ds_ep.deferred_leaves), AI the rest -- the head's, the decoder norm's, MTP's, the routers' bias slots -- each
   once; W's XLA flops within SPLIT_LAST_W_SHARE of fba's, AI's and W's together at most SPLIT_FLOPS_SUM of it; and
   AI's temporaries no more than the fused program's and the crossing set's (an inlined remat keeps its barrier: no
-  recompute merged with the forward).  -> (the ChunkPrograms, {acc: Split}, {'W/A': ., '(AI+W)/A': .})."""
+  recompute merged with the forward).  check_split_last_modes in both modes against both programs -> (the
+  ChunkPrograms, {acc: Split}, {'W/A': ., '(AI+W)/A': .})."""
+  return check_split_last_modes(t, scfg, ch, tuple(SPLIT_MODES), mbs=mbs, tol=tol)
+
+
+def check_split_last_modes(t, scfg, ch, modes, cases=("fb", "fba"), mbs=4, tol=None):
+  """check_split_last in the XLA modes `modes` (of SPLIT_MODES) alone, against the fused programs `cases` alone (fb,
+  the chunk's first gradient write, fba an accumulating one), as check_split_modes is check_split, W's flops share
+  held where fba's default mode is among them.  -> check_split_last's."""
   tol = cpu_fp32_split_tol(scfg) if tol is None else tol
   pd = ds_ep.pdesc
   mesh = dsp.typed_meshes(dsp.stage_meshes(1, fsdp=scfg.fsdp, ep=scfg.ep), scfg.shard_mode)[0]
@@ -3113,7 +3304,8 @@ def check_split_last(t, scfg, ch, mbs=4, tol=None):
     t.assertEqual(sp.w_leaves, tuple(i for i, d in enumerate(defer) if d))
     t.assertEqual(sp.i_leaves, tuple(i for i, d in enumerate(defer) if not d))
     t.assertEqual(sp.groups, ("w", "x", "tgt") + (("tok",) if ch.mtp else ()) + ("seed",))
-  args, gacc, lacc = last_inputs(pr)
+  ns = NamedSharding(pr.mesh, P())
+  args, args1 = (tuple(_rand(pr._part_avals("A"), k)[:-1]) + (jax.device_put(jnp.int32(3 + 2 * k), ns),) for k in (0, 1))
   nt = int(bool(ch.mtp))
   names = [jax.tree_util.keystr(q) for q, _ in jax.tree_util.tree_flatten_with_path(pr._part_avals("A", True)[3 + nt])[0]]
   names = ([] if ch.first else ["dx"]) + names + ["loss"]
@@ -3123,15 +3315,15 @@ def check_split_last(t, scfg, ch, mbs=4, tol=None):
     return tuple(gl[i] for i in sp.i_leaves), tuple(gl[i] for i in sp.w_leaves)
 
   flops = {}
-  for mode, opts in (
-      ("default", testing.ynn_off()),
-      ("no excess precision", {**testing.ynn_off(), **testing.NO_EXCESS_PRECISION}),
-  ):
-    for acc, sp in sps.items():
+  for mode in modes:
+    opts = {**testing.ynn_off(), **SPLIT_MODES[mode]}
+    fb = pr.fb.lower(*args).compile(compiler_options=opts)
+    *_, gacc, lacc = fb(*_copy(args1))
+    for acc, sp in ((acc, sp) for acc, sp in sps.items() if ("fba" if acc else "fb") in cases):
       case = "fba" if acc else "fb"
       gk, gw = parts(sp, gacc)
       fargs = args[: 3 + nt] + ((gacc, lacc) if acc else ()) + args[-1:]
-      fc = (pr.fba if acc else pr.fb).lower(*fargs).compile(compiler_options=opts)
+      fc = pr.fba.lower(*fargs).compile(compiler_options=opts) if acc else fb
       want = jax.tree.leaves(fc(*_copy(fargs)))
       aargs = args[: 3 + nt] + ((gk, lacc) if acc else ()) + args[-1:]
       ic = pr.program((pd("AI", acc=acc),)).lower(*aargs).compile(compiler_options=opts)
@@ -3154,8 +3346,9 @@ def check_split_last(t, scfg, ch, mbs=4, tol=None):
       if acc and mode == "default":
         fa, fi, fw = _flops(fc), _flops(ic), _flops(wc)
         flops = {"W/A": fw / fa, "(AI+W)/A": (fi + fw) / fa}
-  t.assertTrue(SPLIT_LAST_W_SHARE[0] <= flops["W/A"] <= SPLIT_LAST_W_SHARE[1], flops)
-  t.assertLessEqual(flops["(AI+W)/A"], SPLIT_FLOPS_SUM, flops)
+  if flops:
+    t.assertTrue(SPLIT_LAST_W_SHARE[0] <= flops["W/A"] <= SPLIT_LAST_W_SHARE[1], flops)
+    t.assertLessEqual(flops["(AI+W)/A"], SPLIT_FLOPS_SUM, flops)
   for acc, sp in sps.items():
     # AI donates what A does (x; the accumulator's kept part and the loss accumulator, accumulating), but what W reads
     x = () if ch.first or any(g == "x" for g, _ in sp.kept) else (1,)
@@ -3166,9 +3359,9 @@ def check_split_last(t, scfg, ch, mbs=4, tol=None):
     if scfg.grad_reduce == "step":
       t.assertFalse(coll, f"acc {acc}: W holds collectives {coll}")
   print(
-      f"split last chunk {ch.index} ({scfg.gmm_impl}, layers {ch.layers}, mtp {ch.mtp}): W/A {flops['W/A']:.3f}, "
-      f"(AI+W)/A {flops['(AI+W)/A']:.4f}; {sps[True].stats}; kept {sps[True].kept}; deferred {len(sps[True].w_leaves)}"
-      f" of {len(defer)} leaves"
+      f"split last chunk {ch.index} ({scfg.gmm_impl}, layers {ch.layers}, mtp {ch.mtp}; {', '.join(modes)}; "
+      f"{', '.join(cases)}): {flops}; {sps[True].stats}; kept {sps[True].kept}; deferred {len(sps[True].w_leaves)} of "
+      f"{len(defer)} leaves"
   )
   return pr, sps, flops
 
@@ -3179,8 +3372,10 @@ class SplitLast(unittest.TestCase):
   (ds_ep.ChunkPrograms.build_split_last, parts 'AI' and the last chunk's 'W') against fb and fba, bit for bit
   (check_split_last), under XLA's default options and with excess precision off, on one FSDP 2 x EP 2 stage mesh --
   AI the forward, the head, the loss, the input gradient and the head's, the norm's and MTP's weight gradients (the
-  head's T x vocab logits and their cotangent never cross), W the layers' weight gradients.  One configuration a test,
-  scheduled_only; on every PR what build_split_last and the parts refuse (nothing traced: test_refusals)."""
+  head's T x vocab logits and their cotangent never cross), W the layers' weight gradients.  One configuration a test
+  (an XLA mode, or a fused program, a test where its checks take over a minute of compiles on a CPU core:
+  check_split_last_modes), scheduled_only; on every PR what build_split_last and the parts refuse (nothing traced:
+  test_refusals)."""
 
   @staticmethod
   def chunk(layers=(2,), mtp=0, routed_bias=False):
@@ -3268,7 +3463,16 @@ class SplitLast(unittest.TestCase):
   def test_mtp_routed_bias(self):
     """MTP after the head and DeepSeek-V3's routing -- top-k among the best groups on the scores plus the routed
     bias, updated from the expert counts, the sequence-wise aux loss: the MTP layer's weight gradients and every
-    router's bias slot (its layer's expert counts) stay in AI."""
+    router's bias slot (its layer's expert counts) stay in AI; under XLA's default options (with its excess precision
+    off: test_mtp_routed_bias_no_excess_precision)."""
+    self.mtp_routed_bias("default")
+
+  @pytest.mark.scheduled_only
+  def test_mtp_routed_bias_no_excess_precision(self):
+    """test_mtp_routed_bias with XLA's excess precision off."""
+    self.mtp_routed_bias("no excess precision")
+
+  def mtp_routed_bias(self, mode):
     feats = {
         "routed_bias": True,
         "routed_bias_update_rate": 0.01,
@@ -3280,7 +3484,7 @@ class SplitLast(unittest.TestCase):
     }
     scfg = tiny(layers=3, fsdp=2, ep=2, random_routing=False)
     scfg = dataclasses.replace(scfg, model=scfg.model.replace(**feats))
-    pr, sps, _ = check_split_last(self, scfg, self.chunk(mtp=1, routed_bias=True))
+    pr, sps, _ = check_split_last_modes(self, scfg, self.chunk(mtp=1, routed_bias=True), (mode,))
     self.assertTrue(pr.counting and pr.aux_seqs and pr.mtp)
     paths = [jax.tree_util.keystr(q) for q, _ in jax.tree_util.tree_flatten_with_path(pr._part_avals("A", True)[4])[0]]
     kept = {paths[i] for i in sps[True].i_leaves}
@@ -3307,9 +3511,28 @@ class SplitLast(unittest.TestCase):
   @pytest.mark.scheduled_only
   def test_batch_split(self):
     """Native batch split (split_layers): each device's rows as two halves in phases closed by optimization barriers,
-    every one in AI."""
+    every one in AI; against fb under XLA's default options (check_split_last_modes: against fba in
+    test_batch_split_accumulating, each with XLA's excess precision off in its _no_excess_precision twin)."""
+    self.batch_split("default", "fb")
+
+  @pytest.mark.scheduled_only
+  def test_batch_split_accumulating(self):
+    """test_batch_split against fba."""
+    self.batch_split("default", "fba")
+
+  @pytest.mark.scheduled_only
+  def test_batch_split_no_excess_precision(self):
+    """test_batch_split with XLA's excess precision off."""
+    self.batch_split("no excess precision", "fb")
+
+  @pytest.mark.scheduled_only
+  def test_batch_split_accumulating_no_excess_precision(self):
+    """test_batch_split_accumulating with XLA's excess precision off."""
+    self.batch_split("no excess precision", "fba")
+
+  def batch_split(self, mode, case):
     scfg = tiny(layers=4, fsdp=2, ep=2, **NATIVE_SPLIT)
-    _, sps, _ = check_split_last(self, scfg, self.chunk((2, 3)), mbs=8)
+    _, sps, _ = check_split_last_modes(self, scfg, self.chunk((2, 3)), (mode,), (case,), mbs=8)
     for sp in sps.values():
       self.assertEqual(sum(e.primitive.name == "optimization_barrier" for e in sp.w_jaxpr.eqns), 0)
 
@@ -3425,6 +3648,33 @@ def split_order(order, chunks, defer=False):
   return out
 
 
+@contextlib.contextmanager
+def shared_programs():
+  """Within it the pipelines built alike share their programs: a ds_ep.ChunkPrograms (StagePrograms) of the same
+  arguments -- StageConfig, chunk (chunks), mesh, microbatch shape -- as one built before is that one, so each of its
+  jitted programs traces, lowers and compiles once, whichever pipeline runs it first.  For checks of pipelines that
+  differ in their order or plan alone (zbh1 / zbh2 against 1F1B, fsdp_scope 'repeat' against 'step'): what they run
+  alike is one executable, what one runs otherwise its own program.  Both classes cache what they build by its
+  arguments and hold nothing of a pipeline's."""
+  made = {}
+
+  def frozen(x):
+    return tuple(map(frozen, x)) if isinstance(x, (list, tuple)) else x
+
+  def shared(cls):
+    def build(*args, **kw):
+      key = (cls, frozen(args), frozen(sorted(kw.items())))
+      if key not in made:
+        made[key] = cls(*args, **kw)
+      return made[key]
+
+    return build
+
+  with mock.patch.object(ds_ep, "ChunkPrograms", shared(ds_ep.ChunkPrograms)):
+    with mock.patch.object(ds_ep, "StagePrograms", shared(ds_ep.StagePrograms)):
+      yield
+
+
 @testing.needs_devices(4)
 class ZeroBubblePipeline(unittest.TestCase):
   """The zero-bubble schedules end to end: zbh1 and zbh2 -- each middle chunk's backward run as I, the input
@@ -3453,9 +3703,10 @@ class ZeroBubblePipeline(unittest.TestCase):
     backward it cuts -- round 2's TPU7x L4, I + W = 1.036 B -- the warning where the order simulates slower than
     1F1B's (64 microbatches), none under the default costs (I + W = B)."""
     scfg = tiny_xla(layers=3, fsdp=1, ep=1)
+    built = {}
     for name in dsp.ZB_SCHEDULES:
       with self.subTest(schedule=name), mock.patch.object(stage_ad, "trace_body", wraps=stage_ad.trace_body) as traced:
-        p = zb_pipe(scfg, name, n_stages=3, n_micro=3)
+        p = built[name] = zb_pipe(scfg, name, n_stages=3, n_micro=3)
         self.assertEqual((p.split_chunks, traced.call_count), ([1], 1))
         self.assertEqual({op.desc for op in p.ops() if op.kind == "I"}, {(ds_ep.pdesc("I"),)})
         self.assertEqual(sorted(p.order[j] for j in p.rs_self), [(0, "B", 2), (1, "W", 2)])
@@ -3478,7 +3729,7 @@ class ZeroBubblePipeline(unittest.TestCase):
       self.assertIn(" (no split chunk) sim=", what)
     p = zb_pipe(scfg, "1f1b", n_stages=3, n_micro=3)
     self.assertEqual(p.issue_order(), list(range(len(p.order))))
-    self.assertFalse(p.pace_i or zb_pipe(scfg, "zbh1", n_stages=3, n_micro=3).pace_i)  # McJAX's only (test_paced)
+    self.assertFalse(p.pace_i or built["zbh1"].pace_i)  # McJAX's only (test_paced)
     with mock.patch.object(dsp, "allocates_at_issue", return_value=True):  # devices as a TPU VM's own client's
       self.assertTrue(zb_pipe(scfg, "zbh1", n_stages=3, n_micro=3).pace_i)
       # ds_ep_aot --pathways plans one Pathways client's run on compile-only TPU devices: unpaced, as that run is
@@ -3528,26 +3779,41 @@ class ZeroBubblePipeline(unittest.TestCase):
 
   @pytest.mark.scheduled_only
   def test_three_stages(self):
-    """test_plan's pipelines run: three stages of one device, fp32 on XLA's ops (tiny_xla), the middle chunk split,
-    and with the last chunk split too (zb_split_last: its AI and W, the accumulator's two parts merged after its last
-    W).  Bit for bit with XLA:CPU's YNNPACK fusions off; with them on, as MaxText's CI runs, to their few ulps
-    (`check_zero_bubble`: up to 0.6 of its bound on 4 devices, jaxlib 0.12.0.1)."""
-    variants = [(name, kw) for kw in ({}, {"zb_split_last": True}) for name in dsp.ZB_SCHEDULES]
-    check_zero_bubble(self, tiny_xla(layers=3, fsdp=1, ep=1), variants=variants, n_stages=3, n_micro=3, ynn=True)
+    """test_plan's pipelines run: three stages of one device, fp32 on XLA's ops (tiny_xla), the middle chunk split.
+    Bit for bit with XLA:CPU's YNNPACK fusions off; with them on, as MaxText's CI runs, to their few ulps
+    (`check_zero_bubble`: up to 0.6 of its bound on 4 devices, jaxlib 0.12.0.1).  Each pipeline runs the programs it
+    has in common with 1F1B's as 1F1B's (shared_programs), here and in the three tests below."""
+    self.three_stages({})
+
+  @pytest.mark.scheduled_only
+  def test_three_stages_split_last(self):
+    """test_three_stages with the last chunk split too (zb_split_last: its AI and W, the accumulator's two parts
+    merged after its last W)."""
+    self.three_stages({"zb_split_last": True})
 
   @pytest.mark.scheduled_only
   def test_paced(self):
     """The pacing of the W buffers a TPU VM's client gets (Pipeline.pace_i, forced on: on CPU it is off) waits and
-    changes nothing: test_three_stages' pipelines, and with the last chunk split too (its AI's paced as I's are); the
-    run record's block says paced."""
-    scfg = tiny_xla(layers=3, fsdp=1, ep=1)
-    base_runs = {}  # both subtests' 1F1B pipeline: run once
+    changes nothing: test_three_stages' pipelines; the run record's block says paced."""
     with mock.patch.object(dsp, "allocates_at_issue", return_value=True):
-      for kw in ({}, {"zb_split_last": True}):
-        with self.subTest(**kw):
-          variants = [(name, kw) for name in dsp.ZB_SCHEDULES]
-          ps = check_zero_bubble(self, scfg, variants=variants, n_stages=3, n_micro=3, ynn=True, base_runs=base_runs)
-          self.assertTrue(all(p.pace_i and p.zb_record()["paced"] for p in ps))
+      ps = self.three_stages({})
+      self.assertTrue(all(p.pace_i and p.zb_record()["paced"] for p in ps))
+
+  @pytest.mark.scheduled_only
+  def test_paced_split_last(self):
+    """test_paced with the last chunk split too (its AI's paced as I's are)."""
+    with mock.patch.object(dsp, "allocates_at_issue", return_value=True):
+      ps = self.three_stages({"zb_split_last": True})
+      self.assertTrue(all(p.pace_i and p.zb_record()["paced"] for p in ps))
+
+  def three_stages(self, kw):
+    """check_zero_bubble of zbh1 and zbh2 (with `kw`) on test_plan's three stages, a row a device a microbatch (what
+    the orders change does not depend on it) -> their pipelines."""
+    variants = [(name, kw) for name in dsp.ZB_SCHEDULES]
+    with shared_programs():
+      return check_zero_bubble(
+          self, tiny_xla(layers=3, fsdp=1, ep=1), variants=variants, n_stages=3, n_micro=3, rows=1, ynn=True
+      )
 
   @pytest.mark.scheduled_only
   @ZB_NEEDS_YNN_OFF
@@ -3915,6 +4181,44 @@ def fake_v6e(x=16, y=16):
   return devs
 
 
+def update_pipe(scfg):
+  """The pipeline whose stage 0 Validation's AdamW checks update: two one-chunk stages of `scfg` (a two-layer model),
+  so stage 0 holds the embedding and one MoE layer -- every leaf shape of a stage of two chunks, in half its leaves
+  (nothing is compiled)."""
+  return pipe(scfg, chunks_per_stage=1, n_micro=2, global_batch=4)
+
+
+def stage_state(p, s=0, seed=0):
+  """Stage s's storage weights and fresh AdamW state, as p.init(key)'s params[s] and opts[s] hold them, but from the
+  host: host_init's weights (init's rule) placed by params_from_chunks, and init_opt's zeros -- mu in the stage's
+  mu_dtype, nu in each weight's dtype, an int32 count -- put on the stage's shardings.  Nothing compiles, where
+  init's programs and init_opt's zeros take seconds on a CPU."""
+  st = p.stages[s]
+  params = p.params_from_chunks(host_init(p, seed))[s]
+  zeros = lambda dt: jax.tree.map(lambda w, sh: jax.device_put(np.zeros(w.shape, dt or w.dtype), sh), params, st.s_sh)
+  count = jax.device_put(np.zeros((), np.int32), st.opt_sh["count"])
+  return params, {"mu": zeros(jnp.dtype(st.adam["mu_dtype"])), "nu": zeros(None), "count": count}
+
+
+def no_excess_update():
+  """-> update(st, *args): StagePrograms st's update compiled without XLA's excess precision
+  (testing.NO_EXCESS_PRECISION), as a chain it is held to bit for bit is -- once a program: stages whose update lowers
+  to the same text on the same mesh share one executable."""
+  exact, by_text = {}, {}
+
+  def update(st, *args):
+    if id(st) not in exact:
+      lowered = st.update.lower(*args)
+      key = (lowered.as_text(), st.mesh)
+      if key not in by_text:
+        by_text[key] = lowered.compile(compiler_options=testing.NO_EXCESS_PRECISION)
+      exact[id(st)] = by_text[key]
+    return exact[id(st)](*args)
+
+  return update
+
+
+@pytest.mark.xdist_group(name="ds_ep_test.options")  # one CI worker for it and the next three (see Kernels)
 @testing.needs_devices(4)
 class Validation(unittest.TestCase):
   """Options are checked where they are given: nothing compiles here."""
@@ -4043,29 +4347,31 @@ class Validation(unittest.TestCase):
     gradients, clipped or not, over three steps."""
     from maxtext.experimental.mpmd.jax.deepseek import train as ds_train
 
-    scfg = tiny_xla(layers=4, fsdp=1, ep=2, adam_math="optax")
+    scfg = tiny_xla(layers=2, fsdp=1, ep=2, adam_math="optax")
     scfg = dataclasses.replace(scfg, model=scfg.model.replace(weight_dtype=jnp.bfloat16))
-    p = pipe(scfg, n_micro=2, global_batch=4)
+    p = update_pipe(scfg)
     st, s = p.stages[0], 0
-    params, opts, _ = p.init(jax.random.key(1))
+    params, opts = stage_state(p, s)  # init's weights and zero moments, from the host: no init program to compile
     tc = ds_train.TrainConfig(
         steps=10, learning_rate=1e-3, warmup_steps_fraction=0.0, learning_rate_final_fraction=1.0, mu_dtype=jnp.bfloat16
     )
     sched = ds_train.learning_rate_schedule(tc)
-    ref_p = jax.tree.map(np.asarray, params[s])
-    ref_o = ds_train.adamw_init(ref_p, tc)
+    ref_p = jax.tree.map(np.asarray, params)
+    ref_o = jax.jit(ds_train.adamw_init, static_argnums=1)(ref_p, tc)  # eager: a zeros program a leaf shape
 
     @jax.jit  # one program, as MaxText's train step (XLA fuses the bf16 chain the same way)
     def chain(g, o, w):
       updates, o = ds_train.adamw_update(ds_train.clip_by_global_norm(g, 1.0), o, w, tc, sched)
       return ds_train.apply_updates(w, updates), o
 
-    got_p, got_o = params[s], opts[s]
-    for t, mag in enumerate((3.0, 0.01, 3.0)):  # global norm above, below, above the clip
-      keys = iter(jax.random.split(jax.random.key(10 + t), 64))
-      g = jax.tree.map(lambda x: (mag * jax.random.normal(next(keys), x.shape)).astype(x.dtype), ref_p)
+    got_p, got_o = params, opts
+    for t, mag in enumerate((3.0, 1e-4, 3.0)):  # global norm above (4e3), below (0.15), above the clip
+      # drawn on the host: an eager jax.random.normal compiles a program per leaf shape
+      rng = np.random.default_rng(10 + t)
+      g = jax.tree.map(lambda x: (mag * rng.standard_normal(x.shape)).astype(x.dtype), ref_p)
       norm = ds_train.global_norm(g)  # bf16, as MaxText's
       self.assertEqual(norm.dtype, jnp.bfloat16)
+      self.assertEqual(bool(norm < 1.0), t == 1)
       ref_p, ref_o = chain(g, ref_o, ref_p)
       sq = [jnp.float32(norm) ** 2] + [jnp.float32(0)] * (p.S - 1)  # sqrt gives back that norm exactly
       gs = jax.tree.map(lambda x, sh: jax.device_put(x, sh), g, st.s_sh)
@@ -4077,23 +4383,26 @@ class Validation(unittest.TestCase):
     with self.assertRaisesRegex(ValueError, "adam_math"):
       tiny_xla(layers=4, adam_math="sgd")
 
+  # the stage of the grad_dtype checks (update_pipe): fp32 weights and a bf16 reduce-scatter under adam_math 'optax'
+  GRAD_DTYPE_BASE = dict(layers=2, fsdp=1, ep=2, adam_math="optax", rs_dtype=jnp.bfloat16)
+
   def test_grad_dtype_casts_the_reduced_gradient(self):
     """grad_dtype (--grad-dtype, MaxText grad_dtype): the reduced gradient enters AdamW in it, and without one
     (None) under adam_math 'optax' in its weight's dtype.  fp32 weights and a bf16 reduce-scatter -- MaxText's
     weight_dtype=float32 grad_dtype=float32, which reduce-scatters in bf16 and casts after -- is
     maxtext.experimental.mpmd.jax.deepseek.train's chain on the bf16 gradient cast to fp32, bit for bit, clipped or
-    not, over three
-    steps, under grad_dtype float32 or None: the update of an fp32 reduce-scatter handed that gradient, not
-    grad_dtype bfloat16's (the optax chain in the bf16 gradient's dtype).  Under adam_math 'fp32' grad_dtype
-    bfloat16 rounds an fp32 reduce-scatter's gradient to bf16 first.  Every program here compiles without XLA's
-    excess precision (testing.NO_EXCESS_PRECISION): with it, jax 0.12.0.1's XLA:CPU kept the bf16 product b1 * mu
-    of the bf16 moments unrounded in the stage update, whose bf16 gradient's cast sits in the same fusion, and not in
-    the chain -- the router kernels' weights an fp32 ulp of the update apart in 5% of their elements."""
+    not, over three steps, under grad_dtype float32 or None: the update of an fp32 reduce-scatter handed that
+    gradient, not grad_dtype bfloat16's (the optax chain in the bf16 gradient's dtype).  Every program here compiles
+    without XLA's excess precision (testing.NO_EXCESS_PRECISION): with it, jax 0.12.0.1's XLA:CPU kept the bf16
+    product b1 * mu of the bf16 moments unrounded in the stage update, whose bf16 gradient's cast sits in the same
+    fusion, and not in the chain -- the router kernels' weights an fp32 ulp of the update apart in 5% of their
+    elements.  test_grad_dtype_under_fp32_adam_math holds adam_math 'fp32'; the stage without grad_dtype is
+    test_adam_math_optax_casts_gradients_to_the_weights_dtype's PR-time cover."""
     from maxtext.experimental.mpmd.jax.deepseek import train as ds_train
 
-    base = tiny_xla(layers=4, fsdp=1, ep=2, adam_math="optax", rs_dtype=jnp.bfloat16)
+    base = tiny_xla(**self.GRAD_DTYPE_BASE)
     self.assertEqual(jnp.dtype(base.model.weight_dtype), jnp.float32)
-    stage = lambda **kw: pipe(dataclasses.replace(base, **kw), n_micro=2, global_batch=4)
+    stage = lambda **kw: update_pipe(dataclasses.replace(base, **kw))
     p = stage(grad_dtype=jnp.float32)
     sts = {
         "cast": p.stages[0],
@@ -4102,33 +4411,28 @@ class Validation(unittest.TestCase):
         "bf16": stage(grad_dtype=jnp.bfloat16).stages[0],
     }
     self.assertEqual((sts["cast"].scfg.grad_dtype, sts["none"].scfg.grad_dtype), (jnp.float32, None))
-    params, opts, _ = p.init(jax.random.key(1))
+    params, opts = stage_state(p)  # init's weights and zero moments, from the host: no init program to compile
     host = lambda t: jax.tree.map(np.asarray, t)
     put = lambda t, sh: jax.tree.map(jax.device_put, t, sh)  # a fresh copy: the updates donate theirs
     tc = ds_train.TrainConfig(
         steps=10, learning_rate=1e-3, warmup_steps_fraction=0.0, learning_rate_final_fraction=1.0, mu_dtype=jnp.bfloat16
     )
     sched = ds_train.learning_rate_schedule(tc)
-    ref_p = host(params[0])
-    ref_o = ds_train.adamw_init(ref_p, tc)
-    state = {k: (host(params[0]), host(opts[0])) for k in sts}
+    ref_p = host(params)
+    ref_o = jax.jit(ds_train.adamw_init, static_argnums=1)(ref_p, tc)  # eager: a zeros program a leaf shape
+    state = {k: (host(params), host(opts)) for k in sts}
 
     @functools.partial(jax.jit, compiler_options=testing.NO_EXCESS_PRECISION)
     def chain(g, o, w):
       updates, o = ds_train.adamw_update(ds_train.clip_by_global_norm(g, 1.0), o, w, tc, sched)
       return ds_train.apply_updates(w, updates), o
 
-    exact = {}
-
-    def update(st, *args):  # st.update compiled as `chain` is, once a stage
-      if id(st) not in exact:
-        exact[id(st)] = st.update.lower(*args).compile(compiler_options=testing.NO_EXCESS_PRECISION)
-      return exact[id(st)](*args)
-
-    for t, mag in enumerate((3.0, 1e-4, 3.0)):  # global norm above (6e3), below (0.2), above the clip
-      keys = iter(jax.random.split(jax.random.key(20 + t), 64))
-      g16 = jax.tree.map(lambda x: (mag * jax.random.normal(next(keys), x.shape)).astype(jnp.bfloat16), ref_p)
-      g32 = jax.tree.map(lambda x: x.astype(jnp.float32), g16)
+    update = no_excess_update()  # st.update compiled as `chain` is (grad_dtype float32's and None's lower alike)
+    for t, mag in enumerate((3.0, 1e-4, 3.0)):  # global norm above (4e3), below (0.15), above the clip
+      # drawn on the host: an eager jax.random.normal compiles a program per leaf shape (and each cast another)
+      rng = np.random.default_rng(20 + t)
+      g16 = jax.tree.map(lambda x: (mag * rng.standard_normal(x.shape)).astype(jnp.bfloat16), ref_p)
+      g32 = jax.tree.map(lambda x: x.astype(np.float32), g16)
       norm = ds_train.global_norm(g32)  # fp32, as MaxText's under grad_dtype=float32
       self.assertEqual(bool(norm < 1.0), t == 1)
       ref_p, ref_o = chain(g32, ref_o, ref_p)
@@ -4145,19 +4449,33 @@ class Validation(unittest.TestCase):
         assert_bitwise(self, state[k][1]["mu"], ref_o["mu"], f"{k} mu step {t}")
         assert_bitwise(self, state[k][1]["nu"], ref_o["nu"], f"{k} nu step {t}")
     self.assertFalse(all(np.array_equal(a, b) for a, b in zip(jax.tree.leaves(state["bf16"][0]), jax.tree.leaves(ref_p))))
-    # adam_math 'fp32': grad_dtype bfloat16 is the update of the gradient rounded to bf16
+    with self.assertRaisesRegex(ValueError, "grad_dtype must be"):
+      tiny_xla(layers=4, grad_dtype=jnp.int32)
+
+  def test_grad_dtype_under_fp32_adam_math(self):
+    """grad_dtype under adam_math 'fp32' (test_grad_dtype_casts_the_reduced_gradient holds 'optax', on the same
+    stage): bfloat16 rounds an fp32 reduce-scatter's gradient to bf16 first -- the update of g is the update of
+    bf16(g), bit for bit, and what the stage without grad_dtype does with bf16(g), to 2 fp32 ulps.  The programs
+    compile without XLA's excess precision, as there."""
+    from maxtext.experimental.mpmd.jax.deepseek import train as ds_train
+
+    base = dataclasses.replace(tiny_xla(**self.GRAD_DTYPE_BASE), adam_math="fp32", rs_dtype=jnp.float32)
     fp = {
-        k: stage(adam_math="fp32", rs_dtype=jnp.float32, **kw).stages[0]
+        k: update_pipe(dataclasses.replace(base, **kw))
         for k, kw in (("round", dict(grad_dtype=jnp.bfloat16)), ("none", {}))
     }
-    keys = iter(jax.random.split(jax.random.key(30), 64))
-    g = jax.tree.map(lambda x: 0.01 * jax.random.normal(next(keys), x.shape, jnp.float32), ref_p)
-    rounded = jax.tree.map(lambda x: x.astype(jnp.bfloat16).astype(jnp.float32), g)
+    p = fp["none"]
+    fp = {k: q.stages[0] for k, q in fp.items()}
+    params, opts = stage_state(p)  # init's weights and zero moments, from the host: no init program to compile
+    host = lambda t: jax.tree.map(np.asarray, t)
+    put = lambda t, sh: jax.tree.map(jax.device_put, t, sh)  # a fresh copy: the updates donate theirs
+    update = no_excess_update()
+    rng = np.random.default_rng(30)  # on the host: an eager jax.random.normal compiles a program per leaf shape
+    g = jax.tree.map(lambda x: (0.01 * rng.standard_normal(x.shape)).astype(np.float32), host(params))
+    rounded = jax.tree.map(lambda x: x.astype(jnp.bfloat16).astype(np.float32), g)  # nearest even, as XLA's cast
     sq = [ds_train.global_norm(g) ** 2] + [jnp.float32(0)] * (p.S - 1)
     run = lambda st, grads: host(
-        update(
-            st, put(host(params[0]), st.s_sh), put(host(opts[0]), st.opt_sh), put(grads, st.s_sh), sq, jnp.float32(1e-3)
-        )[:2]
+        update(st, put(host(params), st.s_sh), put(host(opts), st.opt_sh), put(grads, st.s_sh), sq, jnp.float32(1e-3))[:2]
     )
     got = run(fp["round"], g)
     assert_bitwise(self, got, run(fp["round"], rounded), "fp32 adam_math, grad_dtype bfloat16: only bf16(g) counts")
@@ -4165,41 +4483,44 @@ class Validation(unittest.TestCase):
     # not bit for bit -- the two programs differ by the cast's fusion, and on jax 0.12.0.1's XLA:CPU (AVX-512 with
     # its default 256-bit vectors, excess precision or not) the router kernels' updated weights came out up to a
     # quarter of the bound apart in 10% of their elements: none with --xla_cpu_max_isa=AVX2, or on jax 0.11.1.  g
-    # itself, unrounded, moves the weight matrices 4-32x this bound (3.9-31.6x measured) but the 1-D leaves at most
-    # half of it: there the bitwise check above, only bf16(g) counts, is what catches a rounding left out.
+    # itself, unrounded, moves the weight matrices 13-33x this bound (13.0-32.7x measured) but the 1-D leaves at most
+    # a quarter of it: there the bitwise check above, only bf16(g) counts, is what catches a rounding left out.
     want = run(fp["none"], rounded)
     for a, b in zip(jax.tree.leaves(got), jax.tree.leaves(want), strict=True):
       np.testing.assert_allclose(a, b, rtol=0, atol=2 * np.finfo(np.float32).eps * float(np.max(np.abs(b))))
     self.assertFalse(
         all(np.array_equal(a, b) for a, b in zip(jax.tree.leaves(run(fp["none"], g)), jax.tree.leaves(want)))
     )
-    with self.assertRaisesRegex(ValueError, "grad_dtype must be"):
-      tiny_xla(layers=4, grad_dtype=jnp.int32)
 
+  # PR-time cover: test_grad_dtype_casts_the_reduced_gradient (its stage without grad_dtype: adam_math 'optax' on fp32
+  # weights, a bf16 gradient cast to fp32, bit for bit)
+  @pytest.mark.scheduled_only
   def test_adam_math_optax_casts_gradients_to_the_weights_dtype(self):
     """adam_math='optax' with fp32 weights: a bf16 gradient (--rs-dtype bfloat16) enters the chain cast to fp32, as
-    MaxText's does -- its bf16 reduce-scatter's result takes the fp32 parameter's dtype before optax."""
+    MaxText's does -- its bf16 reduce-scatter's result takes the fp32 parameter's dtype before optax.
+    test_grad_dtype_casts_the_reduced_gradient, whose stage without grad_dtype is this one's, bit for bit, is its
+    PR-time cover."""
     from maxtext.experimental.mpmd.jax.deepseek import train as ds_train
 
-    scfg = tiny_xla(layers=4, fsdp=1, ep=2, adam_math="optax", grad_clip=0.0)
-    p = pipe(scfg, n_micro=2, global_batch=4)
+    scfg = tiny_xla(layers=2, fsdp=1, ep=2, adam_math="optax", grad_clip=0.0)
+    p = update_pipe(scfg)
     st, s = p.stages[0], 0
-    params, opts, _ = p.init(jax.random.key(1))
-    self.assertEqual({x.dtype for x in jax.tree.leaves(params[s])}, {np.dtype(jnp.float32)})
+    params, opts = stage_state(p, s)  # init's weights and zero moments, from the host: no init program to compile
+    self.assertEqual({x.dtype for x in jax.tree.leaves(params)}, {np.dtype(jnp.float32)})
     tc = ds_train.TrainConfig(
         steps=10, learning_rate=1e-3, warmup_steps_fraction=0.0, learning_rate_final_fraction=1.0, mu_dtype=jnp.bfloat16
     )
     sched = ds_train.learning_rate_schedule(tc)
-    ref_p = jax.tree.map(np.asarray, params[s])
-    keys = iter(jax.random.split(jax.random.key(10), 64))
-    g = jax.tree.map(lambda x: (3.0 * jax.random.normal(next(keys), x.shape)).astype(jnp.bfloat16), ref_p)
+    ref_p = jax.tree.map(np.asarray, params)
+    rng = np.random.default_rng(10)  # on the host: an eager jax.random.normal compiles a program per leaf shape
+    g = jax.tree.map(lambda x: (3.0 * rng.standard_normal(x.shape)).astype(jnp.bfloat16), ref_p)
     updates, _ = jax.jit(lambda g, o, w: ds_train.adamw_update(g, o, w, tc, sched))(
-        jax.tree.map(lambda x: x.astype(jnp.float32), g), ds_train.adamw_init(ref_p, tc), ref_p
+        jax.tree.map(lambda x: x.astype(np.float32), g), jax.jit(ds_train.adamw_init, static_argnums=1)(ref_p, tc), ref_p
     )
     want = ds_train.apply_updates(ref_p, updates)
     sq = [jnp.float32(1.0)] + [jnp.float32(0)] * (p.S - 1)
     gs = jax.tree.map(lambda x, sh: jax.device_put(x, sh), g, st.s_sh)
-    got, _, _ = st.update(params[s], opts[s], gs, sq, jnp.float32(sched(0)))
+    got, _, _ = st.update(params, opts, gs, sq, jnp.float32(sched(0)))
     # Not bit for bit in fp32: the two programs fuse the chain differently (last-bit differences, 3.7e-9 at most
     # here); without the cast the chain would run in bf16 and miss by about the bf16 rounding of the updates, 1e-6.
     for i, (x, y) in enumerate(zip(jax.tree.leaves(got), jax.tree.leaves(want))):
@@ -4210,28 +4531,28 @@ class Validation(unittest.TestCase):
     unclipped chain does -- and a threshold of 2 clips it as clip_by_global_norm(2) does."""
     from maxtext.experimental.mpmd.jax.deepseek import train as ds_train
 
+    tc = ds_train.TrainConfig(
+        steps=10, learning_rate=1e-3, warmup_steps_fraction=0.0, learning_rate_final_fraction=1.0, mu_dtype=jnp.bfloat16
+    )
+    sched = ds_train.learning_rate_schedule(tc)
+    adamw = jax.jit(lambda g, o, w: ds_train.adamw_update(g, o, w, tc, sched))  # one program for both thresholds
+    init = jax.jit(ds_train.adamw_init, static_argnums=1)  # one program (eager, a zeros program a leaf shape)
     for clip in (0.0, 2.0):
-      scfg = tiny_xla(layers=4, fsdp=1, ep=2, adam_math="optax", grad_clip=clip)
+      scfg = tiny_xla(layers=2, fsdp=1, ep=2, adam_math="optax", grad_clip=clip)
       scfg = dataclasses.replace(scfg, model=scfg.model.replace(weight_dtype=jnp.bfloat16))
-      p = pipe(scfg, n_micro=2, global_batch=4)
+      p = update_pipe(scfg)
       st, s = p.stages[0], 0
-      params, opts, _ = p.init(jax.random.key(1))
-      tc = ds_train.TrainConfig(
-          steps=10, learning_rate=1e-3, warmup_steps_fraction=0.0, learning_rate_final_fraction=1.0, mu_dtype=jnp.bfloat16
-      )
-      sched = ds_train.learning_rate_schedule(tc)
-      ref_p = jax.tree.map(np.asarray, params[s])
-      keys = iter(jax.random.split(jax.random.key(10), 64))
-      g = jax.tree.map(lambda x: (3.0 * jax.random.normal(next(keys), x.shape)).astype(x.dtype), ref_p)
+      params, opts = stage_state(p, s)  # init's weights and zero moments, from the host: no init program to compile
+      ref_p = jax.tree.map(np.asarray, params)
+      rng = np.random.default_rng(10)  # on the host: an eager jax.random.normal compiles a program per leaf shape
+      g = jax.tree.map(lambda x: (3.0 * rng.standard_normal(x.shape)).astype(x.dtype), ref_p)
       norm = ds_train.global_norm(g)
       clipped = ds_train.clip_by_global_norm(g, clip) if clip else g
-      updates, _ = jax.jit(lambda g, o, w: ds_train.adamw_update(g, o, w, tc, sched))(
-          clipped, ds_train.adamw_init(ref_p, tc), ref_p
-      )
+      updates, _ = adamw(clipped, init(ref_p, tc), ref_p)
       want = ds_train.apply_updates(ref_p, updates)
       sq = [jnp.float32(norm) ** 2] + [jnp.float32(0)] * (p.S - 1)
       gs = jax.tree.map(lambda x, sh: jax.device_put(x, sh), g, st.s_sh)
-      got, _, _ = st.update(params[s], opts[s], gs, sq, jnp.float32(sched(0)))
+      got, _, _ = st.update(params, opts, gs, sq, jnp.float32(sched(0)))
       assert_bitwise(self, got, want, f"params, clip {clip}")
     with self.assertRaisesRegex(ValueError, "grad_clip"):
       tiny_xla(layers=4, grad_clip=-1.0)
@@ -4241,12 +4562,12 @@ class Validation(unittest.TestCase):
     maxtext_parity: '.'-joined keys, bfloat16 as uint16 bits) load back to the
     same weights bit for bit, in another placement too.  --data: a [gbs,
     seq + 1] token array becomes inputs [:, :-1] on the first stage and
-    targets [:, 1:] on the last."""
+    targets [:, 1:] on the last.  The weights are drawn on the host
+    (host_weights): no init program to compile."""
     scfg = tiny_xla(layers=4, fsdp=1, ep=2)
     scfg = dataclasses.replace(scfg, model=scfg.model.replace(weight_dtype=jnp.bfloat16))
     p = pipe(scfg, n_micro=2, global_batch=4)
-    params, _, _ = p.init(jax.random.key(3))
-    want = p.chunk_trees(params)
+    want = host_weights(p, 3)
     self.assertEqual({v.dtype for v in jax.tree.leaves(want)}, {jnp.dtype(jnp.bfloat16)})
     with tempfile.TemporaryDirectory() as d:
       dsp.write_chunk_files(d, want)
@@ -4646,6 +4967,7 @@ class FakeCoordinationClient:
     return self.kv[key]
 
 
+@pytest.mark.xdist_group(name="ds_ep_test.options")  # one CI worker, with Validation (see Kernels)
 @testing.needs_devices(4)
 class MultiController(unittest.TestCase):
   """What a multi-controller run decides before it compiles, checked in one
@@ -5077,6 +5399,7 @@ class Tilings(unittest.TestCase):
     self.assertEqual(dsp.resolve_tilings(ns(tiles="v6e", wi_tiling=u), self.cfg), (u, T["v6e"](self.cfg)[1]))
 
 
+@pytest.mark.xdist_group(name="ds_ep_test.options")  # one CI worker, with Validation (see Kernels)
 @testing.needs_devices(4)
 class Schedules(unittest.TestCase):
   """Every order the pipeline runs -- named or custom -- is normalized and
@@ -5109,6 +5432,7 @@ class Schedules(unittest.TestCase):
     pairs included, remat and with stash, on both placements -- passes
     validate_schedule too (with the placement and the pairs), the check a
     custom order gets; nothing is compiled."""
+    self.enterContext(shared_stash_builds())  # the stash plans' traces: each chunk program's once
     scfg = tiny_xla(fsdp=1, ep=2)
     kw = dict(n_stages=2, chunks_per_stage=2, n_micro=4, global_batch=8, seq=256)
     for name in dsp.SCHEDULES:
@@ -5220,6 +5544,13 @@ class Schedules(unittest.TestCase):
       self.assertEqual(bool(v.modes), bool(more), more)
 
 
+# CI deals ungrouped tests to its xdist workers one at a time, and a worker that turns to another module's test
+# first clears jax's caches and collects garbage (tests/conftest.py, about a second on CI's workers).  A class with a
+# setUpClass -- needs_devices' too -- stays on one worker; this one, TokamaxSplashAttention and PrefetchPins, short
+# tests without one, paid that nearly one a test.  They go to one worker now, their tests one after another
+# (xdist_group), this one with TokamaxSplashAttention; Validation, MultiController, Tilings and Schedules go together.
+# The classes with long scheduled tests keep their own groups.
+@pytest.mark.xdist_group(name="ds_ep_test.kernels")
 class Kernels(unittest.TestCase):
   """The pure-JAX expert matmuls, and how the megablox ones are reached."""
 
@@ -5231,10 +5562,9 @@ class Kernels(unittest.TestCase):
     E, El, M, K, N = 8, 4, 64, 16, 8
     gs = np.array([5, 0, 9, 7, 3, 11, 0, 6], np.int32)  # 41 rows, 23 of padding
     gid = np.concatenate([np.repeat(np.arange(E), gs), np.full(M - gs.sum(), -1)])
-    ks = jax.random.split(jax.random.key(0), 3)
-    x = jax.random.normal(ks[0], (M, K), jnp.float32)
-    w = jax.random.normal(ks[1], (El, K, N), jnp.float32)
-    ct = jax.random.normal(ks[2], (M, N), jnp.float32)
+    r = np.random.default_rng(0)  # on the host: an eager jax.random draw compiles a program per shape
+    x, w, ct = (jnp.asarray(r.standard_normal(shape), jnp.float32) for shape in ((M, K), (El, K, N), (M, N)))
+    offs = (0, 2, 4)
 
     @jax.jit
     def mine(x, w, off, ct):
@@ -5243,19 +5573,26 @@ class Kernels(unittest.TestCase):
       )
       return y, vjp(ct)
 
-    for off in (0, 2, 4):
+    def ref(x, w, off):
+      y = jnp.einsum("mk,mkn->mn", x, w[np.clip(gid - off, 0, El - 1)], precision=lax.Precision.HIGHEST)
+      return jnp.where(((gid >= off) & (gid < off + El))[:, None], y, 0)
+
+    @jax.jit
+    def refs(x, w, ct):
+      """The dense product and its VJP of ct at each offset, one program (eager, each op compiled on its own)."""
+      out = []
+      for off in offs:
+        y, vjp = jax.vjp(functools.partial(ref, off=off), x, w)
+        out.append((y, vjp(ct)))
+      return out
+
+    for off, (yb, gb) in zip(offs, refs(x, w, ct), strict=True):
       local = (gid >= off) & (gid < off + El)
-
-      def ref(x, w, off=off, local=local):
-        y = jnp.einsum("mk,mkn->mn", x, w[np.clip(gid - off, 0, El - 1)], precision=lax.Precision.HIGHEST)
-        return jnp.where(local[:, None], y, 0)
-
       ya, ga = mine(x, w, jnp.int32(off), ct)
-      yb, vb = jax.vjp(ref, x, w)
       with self.subTest(off=off):
         self.assertFalse(np.any(np.asarray(ya)[~local]))
         self.assertLess(_rel(ya, yb), 1e-5)
-        for a, b in zip(ga, vb(ct)):
+        for a, b in zip(ga, gb):
           self.assertLess(_rel(a, b), 1e-5)
     with self.assertRaises(ValueError):
       ds_ep.named_gmm("gmm_wi_0", TILE, True, x, w, jnp.asarray(gs), jnp.int32(0), impl="tokamax")
@@ -5268,10 +5605,10 @@ class Kernels(unittest.TestCase):
     (fp32: to rounding), with no add_any over the weight where those have
     one."""
     G, K, N, M = 4, 128, 256, 512
-    ks = jax.random.split(jax.random.key(1), 5)
-    w = jax.random.normal(ks[0], (G, K, N), jnp.float32) * 0.1
-    x0, x1 = (jax.random.normal(k, (M, K), jnp.float32) for k in ks[1:3])
-    c0, c1 = (jax.random.normal(k, (M, N), jnp.float32) for k in ks[3:5])
+    r = np.random.default_rng(1)  # on the host: an eager jax.random.normal compiles a program per shape
+    w = jnp.asarray(0.1 * r.standard_normal((G, K, N)), jnp.float32)
+    x0, x1 = (jnp.asarray(r.standard_normal((M, K)), jnp.float32) for _ in range(2))
+    c0, c1 = (jnp.asarray(r.standard_normal((M, N)), jnp.float32) for _ in range(2))
     gs0, gs1 = jnp.array([100, 200, 0, 212], jnp.int32), jnp.array([50, 0, 300, 162], jnp.int32)
     for impl in ("ragged_dot", "megablox"):
 
@@ -5284,7 +5621,10 @@ class Kernels(unittest.TestCase):
         return jnp.sum(y0 * c0) + jnp.sum(y1 * c1)
 
       with self.subTest(impl=impl):
-        acc, plain = (jax.grad(loss, argnums=(0, 1, 2))(w, x0, x1, a) for a in (True, False))
+        # the pair's and the plain calls' gradients, one jitted program (eager, each op and interpreted kernel compiled
+        # on its own)
+        grad = jax.grad(loss, argnums=(0, 1, 2))
+        acc, plain = jax.jit(lambda w, x0, x1, grad=grad: [grad(w, x0, x1, a) for a in (True, False)])(w, x0, x1)
         for a, b in zip(acc, plain):
           self.assertLess(_rel(a, b), 1e-6)
         adds = [
@@ -5298,36 +5638,36 @@ class Kernels(unittest.TestCase):
     place of its slice `rhs` -- megablox, interpreted: the output, dlhs (on
     every row of this shard's groups) and dW bit for bit the slice's, with and
     without acc, for the truncated ring buffer (`gs` this shard's groups only)
-    and for global group sizes at a shard offset.  ragged_dot reads the slice
-    either way (every (layer, acc) of both layouts here).  Megablox, a program
-    of interpreted kernels per read (a second or more to compile on a CPU), at
-    one read a layout: the truncated buffer's at a middle layer with acc, the
-    global sizes' at the last without; test_gmm_stacked_every_layer runs every
-    (layer, acc) of both on scheduled runs."""
-    self._gmm_stacked(megablox_layers=(((1, True),), ((2, False),)))
+    and for global group sizes at a shard offset; ragged_dot reads the slice
+    either way.  A program of interpreted kernels per megablox read (a second
+    or more to compile on a CPU), so one read a layout: the truncated
+    buffer's at a middle layer with acc, the global sizes' at the last
+    without; test_gmm_stacked_every_layer runs every (layer, acc) of both on
+    scheduled runs."""
+    self._gmm_stacked(reads=(((1, True),), ((2, False),)))
 
+  # PR-time cover: test_gmm_stacked (a read a layout)
   @pytest.mark.scheduled_only
   def test_gmm_stacked_every_layer(self):
-    """test_gmm_stacked at every (layer, acc) of both group-size layouts for
-    megablox too (~24 s single-core on a CPU, its 12 megablox programs);
-    test_gmm_stacked, a read a layout, is its PR-time cover."""
+    """test_gmm_stacked at every (layer, acc) of both group-size layouts (~21 s single-core on a CPU, its 8
+    megablox programs); test_gmm_stacked, a read a layout, is its PR-time cover."""
     every = ((0, False), (1, True), (2, False), (2, True))
-    self._gmm_stacked(megablox_layers=(every, every))
+    self._gmm_stacked(reads=(every, every))
 
-  def _gmm_stacked(self, megablox_layers):
-    """`megablox_layers`: the (layer, acc) reads megablox makes, a tuple of them for each group-size layout of
-    `cases` in turn (ragged_dot makes every read)."""
+  def _gmm_stacked(self, reads):
+    """`reads`: the (layer, acc) reads both kernels make, a tuple of them for each group-size layout of `cases` in
+    turn."""
     L, G, K, N, M = 3, 4, 128, 256, 512
-    ks = jax.random.split(jax.random.key(2), 3)
-    ws = jax.random.normal(ks[0], (L, G, K, N), jnp.float32) * 0.1
-    x = jax.random.normal(ks[1], (M, K), jnp.float32)
-    c = jax.random.normal(ks[2], (M, N), jnp.float32)
+    r = np.random.default_rng(2)  # on the host: an eager jax.random.normal compiles a program per shape (a slice too)
+    host_ws = (0.1 * r.standard_normal((L, G, K, N))).astype(np.float32)
+    ws = jnp.asarray(host_ws)
+    x = jnp.asarray(r.standard_normal((M, K)), jnp.float32)
+    c = jnp.asarray(r.standard_normal((M, N)), jnp.float32)
     cases = (
         ("truncated", jnp.array([100, 200, 0, 150], jnp.int32), 0),
         ("global, offset 4", jnp.array([30, 20, 10, 0, 100, 0, 120, 90, 50, 40, 0, 0], jnp.int32), 4),
     )
 
-    @functools.partial(jax.jit, static_argnames=("impl", "layer", "acc"))
     def side(ws, wl, x, c, gs, off, hi, impl, layer, acc):
       """The loss and its gradients in (wl, x): named_gmm told to read block `layer` of the stacked weight `ws` (megablox
       does, `wl`, that block's slice, then carrying only the weight gradient) or, with layer None, the slice `wl`."""
@@ -5346,33 +5686,51 @@ class Kernels(unittest.TestCase):
 
       return jax.value_and_grad(loss, argnums=(0, 1), has_aux=True)(wl, x)
 
+    @functools.partial(jax.jit, static_argnames=("impl", "layer", "acc"))
+    def sides(ws, wl, x, c, gs, off, hi, *, impl, layer, acc):
+      """side's read of block `layer` of the stacked weight and its read of the slice, one program."""
+      args = (ws, wl, x, c, gs, off, hi, impl)
+      return side(*args, layer, acc), side(*args, None, acc)
+
     # Eager, each value_and_grad compiled its ops and interpreted kernels one at a time, and compiling was most of the
     # test.  Jitted instead, the arrays traced (the group sizes and offset as the pipeline's are): a program for each
-    # (impl, case, layer, acc) read from the stacked weight, and one for each (impl, case, acc) read from the slice,
-    # which serves every layer (jit's cache: the slice is one shape whatever its layer).  The compiles are most of the
-    # test, so a megablox read costs what it compiles: compiled in a thread pool they took as long on CI's CPU runners,
-    # whose cores the other tests' processes keep busy.
-    every = ((0, False), (1, True), (2, False), (2, True))
+    # (impl, case, layer, acc), its stacked read and its slice read together.  The compiles are most of the test, so a
+    # megablox read costs what it compiles: compiled in a thread pool they took as long on CI's CPU runners, whose
+    # cores the other tests' processes keep busy.
     for impl in ("ragged_dot", "megablox"):
-      for (name, gs, off), megablox_reads in zip(cases, megablox_layers, strict=True):
+      for (name, gs, off), case_reads in zip(cases, reads, strict=True):
         ends = np.cumsum(np.asarray(gs))
         lo, hi = int(ends[off] - gs[off]), int(ends[off + G - 1])
-        for layer, acc in every if impl == "ragged_dot" else megablox_reads:
-          args = (ws, ws[layer], x, c, gs, jnp.int32(off), jnp.int32(hi))
+        for layer, acc in case_reads:
+          args = (ws, jnp.asarray(host_ws[layer]), x, c, gs, jnp.int32(off), jnp.int32(hi))
           with self.subTest(impl=impl, case=name, layer=layer, acc=acc):
-            (_, ya), (gwa, gxa) = side(*args, impl=impl, layer=layer, acc=acc)
-            (_, yb), (gwb, gxb) = side(*args, impl=impl, layer=None, acc=acc)
+            ((_, ya), (gwa, gxa)), ((_, yb), (gwb, gxb)) = sides(*args, impl=impl, layer=layer, acc=acc)
             np.testing.assert_array_equal(np.asarray(ya)[lo:hi], np.asarray(yb)[lo:hi])
             np.testing.assert_array_equal(np.asarray(gxa)[lo:hi], np.asarray(gxb)[lo:hi])
             np.testing.assert_array_equal(np.asarray(gwa), np.asarray(gwb))
+    narrow = jnp.asarray(host_ws[0][:, :64])
     with self.assertRaisesRegex(ValueError, "is not the"):
-      ds_ep.named_gmm("a", TILE, True, x, ws[0][:, :64], cases[0][1], jnp.int32(0), impl="ragged_dot", stacked=(ws, 0))
+      ds_ep.named_gmm("a", TILE, True, x, narrow, cases[0][1], jnp.int32(0), impl="ragged_dot", stacked=(ws, 0))
 
   def test_gmm_keep(self):
     """named_gmm(keep=Recompute(fn, args)), lean residuals': the VJP keeps `args` in the lhs's place and recomputes
     the lhs for the dW kernel -- for ragged_dot and megablox, plain, acc (a second product on the handed-on weight)
     and stacked reads, at a shard's group offset: the output and every gradient bit for bit the plain call's, and no
-    lhs-shaped residual left (without keep there is one)."""
+    lhs-shaped residual left (without keep there is one).  Megablox, a program of interpreted kernels per read (a
+    second or more to compile on a CPU), makes one read: acc on the stacked weight, the pipeline's default -- an acc
+    product, then a plain one on the handed-on weight; test_gmm_keep_every_read makes its plain, acc and stacked
+    reads apart on scheduled runs."""
+    self._gmm_keep(megablox_reads=(dict(acc=True, stacked=True),))
+
+  # PR-time cover: test_gmm_keep (megablox's acc read of the stacked weight)
+  @pytest.mark.scheduled_only
+  def test_gmm_keep_every_read(self):
+    """test_gmm_keep with megablox's plain, acc and stacked reads apart (~7 s single-core on a CPU); test_gmm_keep,
+    its acc read of the stacked weight, is its PR-time cover."""
+    self._gmm_keep(megablox_reads=({}, dict(acc=True), dict(stacked=True)))
+
+  def _gmm_keep(self, megablox_reads):
+    """`megablox_reads`: the named_gmm keywords of megablox's reads (ragged_dot makes plain, acc and stacked)."""
     L, G, K, D, N, M, T = 3, 4, 2, 128, 256, 512, 200
     r = np.random.default_rng(4)
     ws = jnp.asarray(0.1 * r.standard_normal((L, G, D, N)), jnp.float32)
@@ -5381,10 +5739,8 @@ class Kernels(unittest.TestCase):
     ct = jnp.asarray(r.standard_normal((M, N)), jnp.float32)
     gs, off = jnp.array([30, 20, 10, 0, 100, 0, 120, 90, 50, 40, 0, 0], jnp.int32), jnp.int32(4)
     rows = functools.partial(ds_ep._argsort_rows, order=order, K=K, pad=0)
-    impls = [("ragged_dot", contextlib.nullcontext)]
-    impls.append(("megablox", contextlib.nullcontext))
 
-    def loss(xt, w, impl, keep, acc=False, stacked=False):
+    def loss(xt, w, impl, keep, acc=False, stacked=False, ws=ws):
       def gmm(nm, scale, rhs, acc=False):
         f = lambda xt: rows(xt) * scale
         return ds_ep.named_gmm(
@@ -5406,20 +5762,30 @@ class Kernels(unittest.TestCase):
         return y + gmm("b", 0.5, wp)
       return gmm("a", 1.0, w)
 
-    for impl, ctx in impls:
-      for kw in ({}, dict(acc=True), dict(stacked=True)):
-        with self.subTest(impl=impl, **kw), ctx():
-          runs = {}
+    @functools.partial(jax.jit, static_argnames=("impl", "acc", "stacked"))
+    def run(xt, w, ws, ct, impl, acc=False, stacked=False):
+      """The output and its VJP of ct in (xt, w) without keep and with it, one program for each (impl, acc, stacked)
+      (eager, each op and interpreted kernel compiled on its own: ~200 programs)."""
+      out = []
+      for keep in (False, True):
+        y, vjp = jax.vjp(functools.partial(loss, impl=impl, keep=keep, acc=acc, stacked=stacked, ws=ws), xt, w)
+        out.append([y, *vjp(ct)])
+      return out
+
+    for impl, kws in (("ragged_dot", ({}, dict(acc=True), dict(stacked=True))), ("megablox", megablox_reads)):
+      for kw in kws:
+        with self.subTest(impl=impl, **kw):
+          res = {}
           for keep in (False, True):
             f = functools.partial(loss, impl=impl, keep=keep, **kw)
-            y, vjp = jax.vjp(f, xt, ws[1])
-            res = jax.eval_shape(lambda *a, f=f: jax.tree_util.tree_leaves(jax.vjp(f, *a)[1]), xt, ws[1])
-            runs[keep] = ([y, *vjp(ct)], [tuple(a.shape) for a in res])
-          for a, b in zip(runs[True][0], runs[False][0], strict=True):
+            shapes = jax.eval_shape(lambda *a, f=f: jax.tree_util.tree_leaves(jax.vjp(f, *a)[1]), xt, ws[1])
+            res[keep] = [tuple(a.shape) for a in shapes]
+          plain, kept = run(xt, ws[1], ws, ct, impl=impl, **kw)
+          for a, b in zip(kept, plain, strict=True):
             np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
-          self.assertIn((M, D), runs[False][1])
-          self.assertNotIn((M, D), runs[True][1])
-          self.assertIn((T, D), runs[True][1])
+          self.assertIn((M, D), res[False])
+          self.assertNotIn((M, D), res[True])
+          self.assertIn((T, D), res[True])
 
   def test_megablox_signature_check(self):
     """named_gmm calls MaxText's private megablox bodies by keyword and checks
@@ -5473,6 +5839,7 @@ class Kernels(unittest.TestCase):
       ds_ep._megablox()
 
 
+@pytest.mark.xdist_group(name="ds_ep_test.kernels")  # one CI worker, with Kernels (see the note above it)
 @unittest.skipUnless(HAVE_TOKAMAX, "needs tokamax")
 class TokamaxSplashAttention(unittest.TestCase):
   """deepseek.attention's 'tokamax_splash' kernel (the pipeline's and the
@@ -5480,10 +5847,27 @@ class TokamaxSplashAttention(unittest.TestCase):
   the output and all three input gradients, with MLA's unequal qk / v head
   dims, over several blocks, with and without segment ids."""
 
+  # The (sa_use_base2_exp, dtype, segment ids) cases of test_matches_reference_attention: four that hold every pair of
+  # the three settings' values.
+  PAIRWISE = ((False, "float32", False), (False, "bfloat16", True), (True, "float32", True), (True, "bfloat16", False))
+
   def test_matches_reference_attention(self):
-    """Compile-bound: interpreted, each case's kernel is a program of a couple of hundred XLA kernels.  So the eight
-    cases, and the reference once for both sa_use_base2_exp (it reads no config), are one jitted program: one
-    compile, about 4.5 s on a CPU, where the eager VJPs (every op its own compile) took 7."""
+    """Compile-bound: interpreted, each case's kernel is a program of a couple of hundred XLA kernels.  So the cases,
+    and the reference once for each (dtype, segment ids) (it reads no config), are one jitted program: one compile,
+    where the eager VJPs (every op its own compile) took 7 s.  Four cases, every pair of the settings' values among
+    them (PAIRWISE: base2 exp off and on, fp32 and bf16, with and without segment ids), ~5.5 s single-core on a CPU;
+    test_matches_reference_attention_every_case runs all eight on scheduled runs."""
+    self._check(self.PAIRWISE)
+
+  # PR-time cover: test_matches_reference_attention (every pair of the three settings' values)
+  @pytest.mark.scheduled_only
+  def test_matches_reference_attention_every_case(self):
+    """test_matches_reference_attention on all eight (sa_use_base2_exp, dtype, segment ids) cases (~7.5 s single-core
+    on a CPU); test_matches_reference_attention, four of them, is its PR-time cover."""
+    self._check(tuple(itertools.product((False, True), ("float32", "bfloat16"), (False, True))))
+
+  def _check(self, cases):
+    """The kernel against reference_attention on `cases`, (sa_use_base2_exp, dtype, segment ids) each."""
     b, t, n, dqk, dv = 2, 256, 2, 192, 128
 
     @jax.jit
@@ -5501,36 +5885,32 @@ class TokamaxSplashAttention(unittest.TestCase):
       return y, pullback(ct)
 
     @jax.jit
-    def cases(inputs, segs):
+    def run(inputs, segs):
       kernel, expected = {}, {}
-      for dt, x in inputs.items():
-        for seg in (None, segs):
-          expected[dt, seg is not None] = vjp(lambda q, k, v, seg=seg: attention.reference_attention(q, k, v, seg), *x)
-          for base2 in (False, True):
-            cfg = DeepSeekConfig(
-                attention_kernel="tokamax_splash",
-                sa_block_q=128,
-                sa_block_kv=128,
-                sa_block_kv_compute=128,
-                sa_use_base2_exp=base2,
-            )
-            kernel[base2, dt, seg is not None] = vjp(
-                lambda q, k, v, seg=seg, cfg=cfg: attention.attention_op(q, k, v, seg, cfg), *x
-            )
+      for base2, dt, seg in cases:
+        x, sg = inputs[dt], segs if seg else None
+        if (dt, seg) not in expected:
+          expected[dt, seg] = vjp(lambda q, k, v, sg=sg: attention.reference_attention(q, k, v, sg), *x)
+        cfg = DeepSeekConfig(
+            attention_kernel="tokamax_splash",
+            sa_block_q=128,
+            sa_block_kv=128,
+            sa_block_kv_compute=128,
+            sa_use_base2_exp=base2,
+        )
+        kernel[base2, dt, seg] = vjp(lambda q, k, v, sg=sg, cfg=cfg: attention.attention_op(q, k, v, sg, cfg), *x)
       return kernel, expected
 
     segs, inputs = make_inputs()  # bit for bit the eager inputs
-    kernel, expected = cases(inputs, segs)
-    for base2 in (False, True):
-      with self.subTest(sa_use_base2_exp=base2):
-        for dt, tol in (("float32", 1e-5), ("bfloat16", 2e-2)):
-          for seg in (False, True):
-            (ya, va), (yb, vb) = kernel[base2, dt, seg], expected[dt, seg]
-            with self.subTest(dtype=dt, segment_ids=seg):
-              self.assertEqual(ya.dtype, yb.dtype)
-              self.assertLess(_rel(ya, yb), tol)
-              for name, a, c in zip("qkv", va, vb):
-                self.assertLess(_rel(a, c), tol, f"d{name}")
+    kernel, expected = run(inputs, segs)
+    tols = {"float32": 1e-5, "bfloat16": 2e-2}
+    for base2, dt, seg in cases:
+      (ya, va), (yb, vb) = kernel[base2, dt, seg], expected[dt, seg]
+      with self.subTest(sa_use_base2_exp=base2, dtype=dt, segment_ids=seg):
+        self.assertEqual(ya.dtype, yb.dtype)
+        self.assertLess(_rel(ya, yb), tols[dt])
+        for name, a, c in zip("qkv", va, vb):
+          self.assertLess(_rel(a, c), tols[dt], f"d{name}")
 
   def test_base2_exp_reaches_the_kernel(self):
     """DeepSeekConfig.sa_use_base2_exp is tokamax's SplashConfig.use_base2_exp, on by default as MaxText's (the
@@ -5608,17 +5988,30 @@ class PrecompileIsDeterministic(unittest.TestCase):
       out.append(collections.Counter(seen))
     return out
 
-  def _check(self, attn):
-    runs = self._lowered(attn)
-    differ = sorted({nm for r in runs[1:] for nm, _ in (r - runs[0]) + (runs[0] - r)})
+  def _check(self, attn, runs=3):
+    """`runs` precompiles of ARGS on `attn` (_lowered) lower every program alike, the fused one among them."""
+    lowered = self._lowered(attn, runs)
+    differ = sorted({nm for r in lowered[1:] for nm, _ in (r - lowered[0]) + (lowered[0] - r)})
     self.assertEqual(differ, [], f"{attn}: programs lowered differently from run to run")
-    self.assertTrue(any("fb_c1" in nm for nm, _ in runs[0]), sorted(runs[0]))
+    self.assertTrue(any("fb_c1" in nm for nm, _ in lowered[0]), sorted(lowered[0]))
 
   @unittest.skipUnless(HAVE_TOKAMAX, "needs tokamax")
   def test_tokamax_splash(self):
+    """Two runs, ~6 s single-core on a CPU; test_tokamax_splash_three_runs adds a third on scheduled runs, and
+    test_jax_splash_three_runs runs jax's splash kernel, whose jit was never affected."""
+    self._check("tokamax_splash", runs=2)
+
+  # PR-time cover: test_tokamax_splash (two runs)
+  @unittest.skipUnless(HAVE_TOKAMAX, "needs tokamax")
+  @pytest.mark.scheduled_only
+  def test_tokamax_splash_three_runs(self):
+    """test_tokamax_splash with a third run (~8 s single-core on a CPU)."""
     self._check("tokamax_splash")
 
-  def test_jax_splash(self):
+  # PR-time cover: test_tokamax_splash (two runs, on tokamax's splash kernel: the one whose lowering raced)
+  @pytest.mark.scheduled_only
+  def test_jax_splash_three_runs(self):
+    """Three runs on jax's splash kernel (~7.5 s single-core on a CPU); test_tokamax_splash is its PR-time cover."""
     self._check("splash")
 
   def _cli_run(self, extra=()):
@@ -5655,18 +6048,20 @@ class PrecompileIsDeterministic(unittest.TestCase):
     lowered text's sha256, size and constants, the executable's sha256) and
     records them in the run record; --grad-digest N logs, in the first N
     warmup steps, a sha256 of each gradient leaf of every local chunk.  One
-    run, of one microbatch of 128-token rows (its precompile compiles 9
-    programs, not 11): ~19 s single-core on a CPU, where two runs of TINY_ARGS
-    take ~63 s.  test_cli_runs_print_alike runs those on scheduled runs."""
-    self._check_cli_log(*self._cli_run(["--mb", "1", "--seq", "128"]))
+    run of TINY_ARGS' plan on a model of no decoder layer -- chunk 0 the
+    embedding alone, chunk 1 the head alone (--layers 0 --layer-split 0,0),
+    so no program compiles a layer: ~3 s single-core on a CPU, where two runs
+    of TINY_ARGS take ~63 s.  test_cli_runs_print_alike runs those on
+    scheduled runs."""
+    self._check_cli_log(*self._cli_run(["--layers", "0", "--layer-split", "0,0"]))
 
   @pytest.mark.scheduled_only
   def test_cli_runs_print_alike(self):
-    """test_cli_prints_programs_and_grad_digests twice at TINY_ARGS' size
-    (two microbatches of 256-token rows; ~63 s single-core on a CPU): two
-    runs from scratch print the same programs and the same digests, and
-    train alike; test_cli_prints_programs_and_grad_digests is its PR-time
-    cover."""
+    """test_cli_prints_programs_and_grad_digests twice on TINY_ARGS' own
+    model (two MoE layers, two microbatches of 256-token rows; ~63 s
+    single-core on a CPU): two runs from scratch print the same programs and
+    the same digests, and train alike; test_cli_prints_programs_and_grad_digests
+    is its PR-time cover."""
     (log, rec), (log2, rec2) = self._cli_run(), self._cli_run()
     digests = self._check_cli_log(log, rec)
     self.assertEqual(rec["programs"], rec2["programs"])
@@ -5674,21 +6069,32 @@ class PrecompileIsDeterministic(unittest.TestCase):
     self.assertEqual(rec["warmup_losses"], rec2["warmup_losses"])
 
 
-def host_init(p, seed=0, scale=0.02):
-  """Weights for every chunk of `p` (a DeepSeek model's), in chunk order, by p.init's rule -- norm scales one, biases
-  zero, every other leaf ~N(0, scale^2) -- but drawn on the host, from numpy's generator: params_from_chunks places
-  them without compiling anything, where init's programs take seconds to compile on a CPU."""
-  rng = np.random.default_rng(seed)
+@contextlib.contextmanager
+def compile_once():
+  """jax's persistent compilation cache in a fresh directory for the duration, every program written to it: a program
+  whose HLO was compiled before is read back, not compiled again -- the executable XLA built from that HLO, so the
+  same outputs, bit for bit (exact_dsv3_test.compile_once's; that module imports this one)."""
+  import shutil
+  from jax.experimental.compilation_cache import compilation_cache
 
-  def leaf(path, a):
-    name = getattr(path[-1], "key", None)
-    if name == "scale":
-      return np.ones(a.shape, a.dtype)
-    if name == "bias":
-      return np.zeros(a.shape, a.dtype)
-    return (scale * rng.standard_normal(a.shape)).astype(a.dtype)
-
-  return [jax.tree_util.tree_map_with_path(leaf, p._avals(ch.stage, "storage", ch)) for ch in p.chunks]
+  cache_dir = tempfile.mkdtemp(prefix="ds_ep_programs_")
+  settings = {
+      "jax_enable_compilation_cache": True,
+      "jax_compilation_cache_dir": cache_dir,
+      "jax_persistent_cache_min_compile_time_secs": 0.0,
+      "jax_persistent_cache_min_entry_size_bytes": -1,
+  }
+  before = {k: getattr(jax.config, k) for k in settings}
+  try:
+    for k, v in settings.items():
+      jax.config.update(k, v)
+    compilation_cache.reset_cache()  # jax settles whether it uses a cache at its first compile
+    yield
+  finally:
+    for k, v in before.items():
+      jax.config.update(k, v)
+    compilation_cache.reset_cache()
+    shutil.rmtree(cache_dir, ignore_errors=True)
 
 
 @testing.needs_devices(4)
@@ -5751,16 +6157,22 @@ class PipelineXlaKernels(unittest.TestCase):
     none of the pipeline's
     hot path and weighs the experts' outputs (MaxText's order): 'combine', and 'experts', which weighs wo's input rows
     instead (Megatron-LM's order).  fp32, every token taking every expert (top-k's choices would flip on last-bit
-    differences): the same loss and gradients but for fp32 reassociation (both: loss 7.6e-8, worst leaf 1.9e-6
-    measured)."""
+    differences): the same loss and gradients but for fp32 reassociation (both: loss 7.6e-8, worst leaf 9.4e-7
+    measured).  The weighting is each MoE layer's own, whatever the pipeline's depth: two one-layer chunks, one a
+    stage (a stage's forward and backward, and the fused last chunk), one row a device a microbatch of 128 tokens,
+    the reference attention and host weights (host_init: no init program to compile) -- ~35 s single-core on a CPU,
+    where four chunks of 256-token rows and tokamax splash took ~166 s."""
     from maxtext.experimental.mpmd.jax import ds_ep_parity as par
 
     for route in ds_ep.ROUTE_WEIGHTS:
       with self.subTest(route_weights=route):
-        scfg = tiny_xla(layers=4, random_routing=False, route_weights=route, **testing.stage_axes())
-        scfg = dataclasses.replace(scfg, model=dataclasses.replace(scfg.model, num_experts_per_tok=8))
-        p = dsp.Pipeline(scfg, n_stages=2, chunks_per_stage=2, n_micro=2, global_batch=8, seq=256)
-        params, wc0 = init_params(p, jax.random.key(0))
+        scfg = tiny_xla(layers=2, random_routing=False, route_weights=route, **testing.stage_axes())
+        scfg = dataclasses.replace(
+            scfg, model=dataclasses.replace(scfg.model, num_experts_per_tok=8, attention_kernel="reference")
+        )
+        p = dsp.Pipeline(scfg, n_stages=2, chunks_per_stage=1, n_micro=2, global_batch=stage_rows(8), seq=128)
+        params = p.params_from_chunks(host_init(p))
+        wc0 = [st.gather_first(w) for st, w in zip(p.stages, params)]
         tokens = np.random.default_rng(0).integers(0, scfg.model.vocab_size, size=(p.gbs, p.seq), dtype=np.int32)
         targets = np.roll(tokens, -1, axis=1)
         loss, grads = par.mpmd_loss_and_grads(p, params, wc0, p.put_batch(tokens, targets))
@@ -6045,14 +6457,18 @@ class PipelineXlaKernels(unittest.TestCase):
     unreduced) and compiles all a step runs -- the folded gathers and
     reduce-scatters, gather_first, update_gather, the standalone reduce -- so
     the step compiles nothing, and built ahead of time it compiles the same
-    programs.  The step's loss and gradient norm are auto's, bit for bit."""
-    args = TINY_ARGS + "--vv 2 --layers 4 --gbs 8 --mb 4".split()
+    programs.  The step's loss and gradient norm are auto's, bit for bit.
+    Two microbatches hold every part named above in 14 per-microbatch programs (four took 25), and the build reads
+    back each program whose HLO `p` compiled (compile_once): ~92 s single-core on a CPU, where four microbatches and
+    the build's own compiles took ~232 s."""
+    args = TINY_ARGS + "--vv 2 --layers 4 --gbs 4 --mb 2".split()
     a = dsp.make_parser().parse_args(args + ["--shard-mode", "explicit"])
     p = dsp.build(a)
     aot = dsp.build(a, meshes=dsp.stage_meshes(a.stages, a.fsdp, a.ep, layout=a.layout), aot=True)
     self.assertTrue(p.pf and p.rs_at and p.self_pf_at is not None)
-    n, _ = p.precompile(threads=16)
-    n_aot, _ = aot.precompile(threads=16)
+    with compile_once():
+      n, _ = p.precompile(threads=16)
+      n_aot, _ = aot.precompile(threads=16)
     self.assertEqual(n, len(set(p.dispatched())) + sum(2 + bool(f) for f in p.final_slots))
     self.assertEqual(sorted(name for name, _ in aot.compiled), sorted(name for name, _ in p.compiled))
     trees, out = host_weights(p), []
@@ -6658,12 +7074,16 @@ class RepeatScope(unittest.TestCase):
 
   def bitwise(self, what, scfg, **kw):
     """`mode_run` of the repeat scope against the step scope's, under the
-    breadth-first order, bit for bit (`assert_same_run`) -> the repeat
-    pipeline."""
-    p = pipe(scfg, schedule="breadth", fsdp_scope="repeat", **kw)
-    q = pipe(scfg, schedule="breadth", fsdp_scope="step", **kw)
-    self.assertEqual((p.fsdp_scope, q.fsdp_scope), ("repeat", "step"))
-    assert_same_run(self, mode_run(p, 1, 2), mode_run(q, 1, 2), what)
+    breadth-first order, bit for bit (`assert_same_run`), from host_init's
+    weights (no init program to compile), the step scope running the
+    programs the two have in common as the repeat scope's (shared_programs)
+    -> the repeat pipeline."""
+    with shared_programs():
+      p = pipe(scfg, schedule="breadth", fsdp_scope="repeat", **kw)
+      q = pipe(scfg, schedule="breadth", fsdp_scope="step", **kw)
+      self.assertEqual((p.fsdp_scope, q.fsdp_scope), ("repeat", "step"))
+      trees = host_init(p)
+      assert_same_run(self, mode_run(p, 1, 2, trees=trees), mode_run(q, 1, 2, trees=trees), what)
     return p
 
   @pytest.mark.scheduled_only
@@ -6673,7 +7093,11 @@ class RepeatScope(unittest.TestCase):
     gradients, the stage sumsqs and the loss, then two training steps' losses,
     gradient norms and params -- at V=2, M=2, where the turnaround visit's
     backwards and the fused last chunk host the re-gathers."""
-    p = self.bitwise("V=2 M=2", tiny_xla(layers=4, fsdp=1, ep=2), n_micro=2, global_batch=4)
+    # The reference attention (tiny_xla's without tokamax), a quarter of the time less: the scopes differ in when
+    # weights are gathered, not in any layer's math.
+    scfg = tiny_xla(layers=4, fsdp=1, ep=2)
+    scfg = dataclasses.replace(scfg, model=scfg.model.replace(attention_kernel="reference"))
+    p = self.bitwise("V=2 M=2", scfg, n_micro=2, global_batch=4)
     self.assertEqual({p.order[j][1] + ("A" if p.order[j][0] == p.C - 1 else "") for j in p.pf}, {"F", "B", "FA"})
 
   @testing.slow
@@ -7109,6 +7533,7 @@ def _v6e_scfg(experts, cp, fsdp, ep, gather_axes="joint"):
   )
 
 
+@pytest.mark.xdist_group(name="ds_ep_test.PrefetchPins")  # one CI worker, its tests in a row (see Kernels)
 class PrefetchPins(unittest.TestCase):
   """--prefetch-pin: the gathers folded into a forward tied to points of its
   layers by optimization barriers -- identities, so a pinned step's values
@@ -7838,14 +8263,16 @@ class BatchSplit(unittest.TestCase):
   experts with a key of its own, which `reference` follows."""
 
   def _check(self, layers=4, overlap=True, unsplit_reference=False, small=False, **kw):
-    """`small`: the smallest pipeline that splits -- two one-layer chunks, one a stage, one microbatch of two rows a
-    device, 128-token rows -- on the reference attention and host weights (host_init); else two chunks a stage, two
-    microbatches of 256-token rows, tokamax splash attention where tokamax is installed, and init's weights."""
+    """`small`: the smallest pipeline that splits -- two chunks, one a stage, the embedding alone and then the
+    `layers` MoE layers with the head (layer split (0, layers): one program, the fused last, holds a split layer), one
+    microbatch of two rows a device, 128-token rows -- on the reference attention and host weights (host_init); else
+    two chunks a stage, two microbatches of 256-token rows, tokamax splash attention where tokamax is installed, and
+    init's weights."""
     scfg = tiny_xla(layers=layers, **NATIVE_SPLIT, **kw, **testing.stage_axes())
     shape = dict(chunks_per_stage=2, n_micro=2, global_batch=16, seq=256)
     if small:
       scfg = dataclasses.replace(scfg, model=scfg.model.replace(attention_kernel="reference"))
-      shape = dict(chunks_per_stage=1, n_micro=1, global_batch=stage_rows(8), seq=128)
+      shape = dict(chunks_per_stage=1, n_micro=1, global_batch=stage_rows(8), seq=128, layer_split=(0, layers))
     p = dsp.Pipeline(scfg, n_stages=2, overlap=overlap, **shape)
     ref = None
     if unsplit_reference:
@@ -7860,10 +8287,13 @@ class BatchSplit(unittest.TestCase):
   def test_matches_unsplit_reference(self):
     """Top-k routing, one-layer chunks, the default plan (breadth, weights
     per visit), fp32 on XLA's ops: the split step is the unsplit
-    reference's to rounding -- at `_check`'s small size, ~13 s single-core on
-    a CPU, where two chunks a stage take ~86 s.
-    test_matches_unsplit_reference_circular runs those on scheduled runs."""
-    p = self._check(layers=2, random_routing=False, unsplit_reference=True, small=True)
+    reference's to rounding -- at `_check`'s small size, one MoE layer in the
+    fused last chunk (its split forward and the VJP of the whole split chunk
+    in one program), ~7 s single-core on a CPU, where a split layer in each of
+    the two chunks takes ~12.5 s and two chunks a stage ~86 s.
+    test_matches_unsplit_reference_circular runs four, the first and the
+    middle chunks' split programs too, on scheduled runs."""
+    p = self._check(layers=1, random_routing=False, unsplit_reference=True, small=True)
     self.assertEqual((p.schedule, p.fsdp_scope), ("breadth", "repeat"))
 
   @pytest.mark.scheduled_only
@@ -7890,10 +8320,11 @@ class BatchSplit(unittest.TestCase):
     on to mb1's, so a backward adds the halves' routed-expert weight
     gradients inside the dW kernel and sums no [E / EP, D, F] leaf, where
     'sum' sums each of a layer's three; every other leaf's halves are summed
-    either way.  The forward is the same program."""
+    either way.  The forward is the same program.  On one-layer chunks: the
+    counts are a layer's, n of each in a chunk of n layers."""
     counts = {}
     for split_dw in ds_ep.SPLIT_DW:
-      scfg = tiny_xla(layers=8, split_dw=split_dw, **NATIVE_SPLIT, **testing.stage_axes())
+      scfg = tiny_xla(layers=4, split_dw=split_dw, **NATIVE_SPLIT, **testing.stage_axes())
       scfg = dataclasses.replace(scfg, model=scfg.model.replace(moe_mlp_dim=128))  # F != D
       p = pipe(scfg, n_micro=2, global_batch=16, fsdp_scope="step")
       cfg = scfg.model
@@ -9050,27 +9481,36 @@ class DenseLayers(unittest.TestCase):
   their own leaves ('dense_layers') -- or one subtree each under layer_tree
   'per_layer' (ChunkSpec.dense_kinds) -- unsplit even under batch split."""
 
-  def _scfg(self, **kw):
-    scfg = tiny_xla(layers=6, **testing.stage_axes(), **kw)
+  def _scfg(self, layers=6, **kw):
+    scfg = tiny_xla(layers=layers, **testing.stage_axes(), **kw)
     return dataclasses.replace(scfg, model=scfg.model.replace(first_num_dense_layers=2, mlp_dim=384))
 
   @pytest.mark.scheduled_only
   def test_matches_reference(self):
     """fp32 on XLA's ops: a step with two dense layers is the monolithic
-    reference's to rounding, unsplit and batch split (top-k routing).  Two
-    rows a device a microbatch, the fewest the split takes."""
-    for split in (False, True):
-      with self.subTest(batch_split=split):
-        p = dsp.Pipeline(
-            self._scfg(random_routing=False, batch_split=split, batch_split_impl="native"),
-            n_stages=2,
-            chunks_per_stage=2,
-            n_micro=2,
-            global_batch=stage_rows(16),
-            seq=256,
-            overlap=True,
-        )
-        compare_with_reference(self, p, True, loss_tol=1e-5, grad_tol=1e-4, sq_tol=1e-4)
+    reference's to rounding, unsplit (top-k routing; batch split:
+    test_matches_reference_batch_split).  Two rows a device a microbatch, the
+    fewest the split takes."""
+    self.matches_reference(batch_split=False)
+
+  @pytest.mark.scheduled_only
+  def test_matches_reference_batch_split(self):
+    """test_matches_reference batch split."""
+    self.matches_reference(batch_split=True)
+
+  def matches_reference(self, batch_split):
+    # Two MoE layers, a chunk a stage: chunk 0 is the dense layers' and a MoE layer's as at four chunks, and a middle
+    # chunk would be a MoE layer alone, as every other pipeline check's.  host_init's weights: no init program.
+    p = dsp.Pipeline(
+        self._scfg(layers=4, random_routing=False, batch_split=batch_split, batch_split_impl="native"),
+        n_stages=2,
+        chunks_per_stage=1,
+        n_micro=2,
+        global_batch=stage_rows(16),
+        seq=256,
+        overlap=True,
+    )
+    compare_with_reference(self, p, True, loss_tol=1e-5, grad_tol=1e-4, sq_tol=1e-4, trees=host_init(p))
 
   @pytest.mark.scheduled_only
   def test_dense_only_chunk_zero(self):
@@ -9078,8 +9518,13 @@ class DenseLayers(unittest.TestCase):
     whose chunk-0 backward would otherwise pair with a later chunk's forward into the slowest program pair of the
     interleaved order (DeepSeek-V3 on 16 GB200 stages) -- and under batch split it runs the plain path (no MoE layer
     to split) beside the split chunks: the monolith's numbers."""
+    # The reference attention (tiny_xla's without tokamax), a quarter of the time less: what this holds is chunk 0's
+    # plain path beside the split chunks, not attention's kernel (tokamax splash beside dense layers under batch split:
+    # test_matches_reference_batch_split).  host_init's weights: no init program.
+    scfg = self._scfg(random_routing=False, **NATIVE_SPLIT)
+    scfg = dataclasses.replace(scfg, model=scfg.model.replace(attention_kernel="reference"))
     p = dsp.Pipeline(
-        self._scfg(random_routing=False, **NATIVE_SPLIT),
+        scfg,
         n_stages=2,
         chunks_per_stage=2,
         n_micro=2,
@@ -9090,7 +9535,7 @@ class DenseLayers(unittest.TestCase):
     )
     self.assertEqual([(c.layers, c.dense) for c in p.chunks], [((), 2), ((0, 1), 0), ((2,), 0), ((3,), 0)])
     self.assertEqual([pr.split for pr in p.progs], [False, True, True, True])
-    compare_with_reference(self, p, True, loss_tol=1e-5, grad_tol=1e-4, sq_tol=1e-4)
+    compare_with_reference(self, p, True, loss_tol=1e-5, grad_tol=1e-4, sq_tol=1e-4, trees=host_init(p))
 
   @testing.slow
   def test_per_layer(self):
@@ -9193,10 +9638,10 @@ class ExpertWeights(unittest.TestCase):
   grouped matmuls read a layer's weights in place in the chunk's stacked
   leaves ('stacked', the default) or from a per-layer slice ('sliced')."""
 
-  def _calls(self, scfg, **kw):
+  def _calls(self, scfg, progs="FBA", **kw):
     """Every named_gmm call of the forward, backward and fused last-chunk
-    programs as they trace: (program, name, (stacked weight's shape, layer)
-    or None)."""
+    programs (`progs`: those of F, B and A to trace) as they trace: (program,
+    name, (stacked weight's shape, layer) or None)."""
     calls, real = [], ds_ep.named_gmm
 
     def spy(name, *a, stacked=None, **k):
@@ -9207,8 +9652,9 @@ class ExpertWeights(unittest.TestCase):
     out = {}
     with mock.patch.object(ds_ep, "named_gmm", spy):
       for prog, c, kind in (("F", 1, "F"), ("B", 1, "B"), ("A", 3, "F")):
-        op = next(o for o in p.ops() if (o.c, o.kind) == (c, kind))
-        _program_jaxpr(p, op)
+        if prog in progs:
+          op = next(o for o in p.ops() if (o.c, o.kind) == (c, kind))
+          _program_jaxpr(p, op)
     for prog, name, st in calls:
       out.setdefault(prog, []).append((name, st))
     return p, out
@@ -9217,7 +9663,10 @@ class ExpertWeights(unittest.TestCase):
   def test_programs_read_stacked(self):
     """Under 'stacked' every expert grouped matmul of every program, split or
     not, gets its layer's block of the chunk's stacked leaf -- each layer's
-    three weights at their layer index -- and under 'sliced' none does."""
+    three weights at their layer index -- and under 'sliced' none of the
+    forward's does (a program traced is about a third of a second on a CPU:
+    test_programs_read_sliced holds the backward and the fused last chunk's
+    too, on scheduled runs)."""
     for split in (False, True):
       scfg = tiny_xla(layers=8, batch_split=split, batch_split_impl="native", **testing.stage_axes())
       p, out = self._calls(scfg)
@@ -9236,8 +9685,23 @@ class ExpertWeights(unittest.TestCase):
           )
           for name, st in calls:
             self.assertEqual(st[0], want[name])
-      _, out = self._calls(dataclasses.replace(scfg, expert_weights="sliced"))
-      self.assertTrue(all(st is None for calls in out.values() for _, st in calls), split)
+      _, out = self._calls(dataclasses.replace(scfg, expert_weights="sliced"), progs="F")
+      self.assertTrue(out["F"] and all(st is None for _, st in out["F"]), split)
+
+  # PR-time cover: test_programs_read_stacked (the forward under 'sliced')
+  @testing.needs_devices(4)
+  @pytest.mark.scheduled_only
+  def test_programs_read_sliced(self):
+    """Under 'sliced' no expert grouped matmul of any program, split or not, reads the stacked leaf in place;
+    test_programs_read_stacked, the forward's, is its PR-time cover."""
+    for split in (False, True):
+      scfg = tiny_xla(
+          layers=8, batch_split=split, batch_split_impl="native", expert_weights="sliced", **testing.stage_axes()
+      )
+      _, out = self._calls(scfg)
+      with self.subTest(split=split):
+        self.assertEqual(sorted(out), ["A", "B", "F"])
+        self.assertTrue(all(calls and all(st is None for _, st in calls) for calls in out.values()))
 
   def test_flag(self):
     """--expert-weights reaches the stage config through `build`; the summary

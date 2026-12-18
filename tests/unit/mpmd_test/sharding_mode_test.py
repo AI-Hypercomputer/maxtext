@@ -40,8 +40,14 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+import pytest
 
 from maxtext.experimental.mpmd.jax import sharding_mode as mode
+
+
+# One CI worker runs this file's tests back to back (pytest-xdist --dist loadgroup): a worker that enters another
+# test module clears jax's caches and collects garbage (tests/conftest.py), about a second of CI time a switch.
+pytestmark = pytest.mark.xdist_group(name="mpmd_sharding_mode_test")
 
 # Imported at collection, as ds_ep_test does.
 try:
@@ -428,7 +434,7 @@ class ManualTest(unittest.TestCase):
     rng = np.random.default_rng(1)  # one head, one block: interpret mode
     q, kk, v = (rng.normal(size=(2, 128, 1, 128)).astype(np.float32) for _ in range(3))
     seg = np.ones((2, 128), np.int32)
-    ref = attention.reference_attention(q, kk, v, seg)
+    ref = np.asarray(jax.jit(attention.reference_attention)(q, kk, v, seg))  # eager, an op compiled at a time
 
     def op(*a):
       return attention.attention_op(*a, cfg)
@@ -438,8 +444,8 @@ class ManualTest(unittest.TestCase):
         lambda *a: jax.shard_map(op, mesh=mesh, in_specs=(b, b, b, b), out_specs=b, check_vma=False)(*a)
     ).trace(*args)
     self.assertEqual(str(traced.jaxpr).count("shard_map"), 1)
-    out = traced.lower().compile()(*args)
-    err = float(jnp.max(jnp.abs(out - ref)) / jnp.max(jnp.abs(ref)))
+    out = np.asarray(traced.lower().compile()(*args))
+    err = float(np.max(np.abs(out - ref)) / np.max(np.abs(ref)))
     self.assertLess(err, 1e-4)
 
 
