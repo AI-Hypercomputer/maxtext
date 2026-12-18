@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797612134164,
+  "lastUpdate": 1797627505987,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -92970,6 +92970,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1917.2869999999994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 526,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "James Deng",
+            "username": "JamesDeng42",
+            "email": "yujiedeng@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "ed830426d30b70a9f6bc6be8dd69114db1454ef2",
+          "message": "Honor norm_topk_prob in m3 DeepSeek-V3 sigmoid routing.\n\n`DeepSeekV3RoutedExperts.route` unconditionally renormalized top-k sigmoid weights without checking `config.norm_topk_prob`, diverging from HuggingFace `DeepseekV3TopkRouter.forward` whenever a config sets `norm_topk_prob=False` (100% of routing weights mismatched by up to 0.72 / 32.1% relative error on `deepseek3-tiny` with `norm_topk_prob=False`). Meanwhile, `deepseek3-671b.yml`, `deepseek3-tiny.yml`, and `DeepseekV3Config` omitted or defaulted `norm_topk_prob` to `False` even though official DeepSeek-V3 normalizes top-k weights (`norm_topk_prob=True`).\n\nGate sigmoid top-k weight renormalization on `config.norm_topk_prob` in `DeepSeekV3RoutedExperts.route`, and explicitly set `norm_topk_prob: true` in `deepseek3-671b.yml`, `deepseek3-tiny.yml`, and `DeepseekV3Config` so default DeepSeek-V3 behavior is preserved unchanged while `norm_topk_prob=False` is respected.\n\nPiperOrigin-RevId: 1048317059",
+          "timestamp": "2026-12-18T20:03:42Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/ed830426d30b70a9f6bc6be8dd69114db1454ef2"
+        },
+        "date": 1797627505057,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 223.86499999999995,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 268.39899999999983,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 77,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1621.493,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 146.3009999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 15,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 279.15500000000003,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 186,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1910.3560000000004,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 489,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1425.1390000000001,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 410.37200000000007,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 186,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1924.0140000000006,
             "unit": "sec"
           },
           {
