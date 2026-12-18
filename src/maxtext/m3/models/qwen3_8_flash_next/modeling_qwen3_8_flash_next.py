@@ -1343,7 +1343,8 @@ class Qwen3_8SparseAttention(nnx.Module):
       min_val = jnp.finfo(jnp.float32).min
       attn_weights = jnp.where(selected_token_mask, attn_weights, min_val)
 
-      probs = jax.nn.softmax(attn_weights.astype(jnp.float32), axis=-1).astype(value_states.dtype)
+      probs = jax.nn.softmax(attn_weights.astype(jnp.float32), axis=-1)
+      probs = jnp.where(selected_token_mask, probs, 0.0).astype(value_states.dtype)
       attn_output = jnp.einsum("bhqk,bkhd->bqhd", probs, value_states).reshape(b, s, self.num_query_heads * self.head_dim)
     attn_output = checkpoint_name(attn_output, "context")
     attn_output = (attn_output * jax.nn.sigmoid(gate.astype(jnp.float32))).astype(attn_output.dtype)

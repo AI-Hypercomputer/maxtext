@@ -1637,6 +1637,28 @@ class Qwen3_8QSAAttentionTest(_SingleDeviceMeshTestCase):
     )
     self.assertEqual((m.indexer.k_layernorm.scale[...].shape, m.q_proj.kernel[...].dtype), ((32,), jnp.float32))
 
+  def test_dense_qsa_zeroes_padded_query_output_and_dv_grad(self):
+    """Verifies dense QSA masks post-softmax probs so padded queries output 0 and leak zero dV grad."""
+    jax_attn = self._make_jax_qsa(emb_dim=64, rng_seed=0, token_budget=16)
+    self.assertEqual(jax_attn.attention_kernel, "dense")
+    b, s, emb_dim = 1, 8, 64
+    x = jnp.array(np.random.default_rng(7).standard_normal((b, s, emb_dim), dtype=np.float32))
+    pos = jnp.broadcast_to(jnp.arange(s, dtype=jnp.int32)[None, :], (b, s))
+    seg_ids = jnp.array([[1, 1, 1, 1, 0, 0, 0, 0]], dtype=jnp.int32)
+
+    out = jax_attn(x, position_ids=pos, segment_ids=seg_ids)
+    assert isinstance(out, jax.Array)
+    np.testing.assert_array_equal(np.asarray(out[:, 4:, :]), 0.0)
+
+    def pad_loss(inp: jax.Array) -> jax.Array:
+      y = jax_attn(inp, position_ids=pos, segment_ids=seg_ids)
+      assert isinstance(y, jax.Array)
+      return jnp.sum(y[:, 4:, :])
+
+    dx = jax.grad(pad_loss)(x)
+    self.assertTrue(bool(jnp.all(jnp.isfinite(dx))))
+    np.testing.assert_array_equal(np.asarray(dx[:, :4, :]), 0.0)
+
   def _make_pt_and_jax(
       self, seed: int = 0, token_budget: int = 16
   ) -> tuple[Any, Any, modeling_qwen3_8_flash_next.Qwen3_8SparseAttention]:
