@@ -53,6 +53,7 @@ from maxtext.training_engine import engine_types
 from maxtext.training_engine import inflight_throttler
 from maxtext.training_engine import metrics as metrics_module
 from maxtext.training_engine import micro_step_profiler as profiler_module
+from maxtext.training_engine import rl_engine
 from maxtext.utils import max_utils
 from maxtext.utils import maxtext_utils
 from maxtext.utils import model_creation_utils
@@ -630,8 +631,14 @@ def _filter_aligned_patch_capacity_fn(
   return _guarded
 
 
-class MaxTextTrainingEngine:
-  """Concrete trainer wrapping MaxText single-step SPMD execution for NNX models."""
+class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):
+  """Concrete trainer wrapping MaxText single-step SPMD execution for NNX models.
+
+  Subclasses `RLTrainingEngine` (and transitively `BaseTrainingEngine`) while shared and
+  RL-specific method implementations migrate into `base_engine.py` and `rl_engine.py`;
+  once migration completes, this module will become a compatibility alias to
+  `rl_engine.RLTrainingEngine`.
+  """
 
   def __init__(
       self,

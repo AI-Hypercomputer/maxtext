@@ -19,6 +19,7 @@
 import contextlib
 import dataclasses
 import functools
+import inspect
 import json
 import os
 import subprocess
@@ -40,10 +41,14 @@ from maxtext.configs import pyconfig
 from maxtext.configs import types as config_types
 from maxtext.integration.tunix import tunix_adapter
 from maxtext.optimizers import optimizers
+from maxtext.training_engine import base_engine
 from maxtext.training_engine import checkpointing
 from maxtext.training_engine import engine_types
 from maxtext.training_engine import maxtext_engine
+from maxtext.training_engine import maxtext_engine_compile
 from maxtext.training_engine import metrics as metrics_module
+from maxtext.training_engine import pretrain_engine
+from maxtext.training_engine import rl_engine
 from maxtext.utils import max_utils
 from maxtext.utils import maxtext_utils
 from tests.utils.test_helpers import get_test_config_path
@@ -329,7 +334,44 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
       maxtext_engine.MaxTextTrainingEngine(self.mock_config)
 
   def test_max_text_trainer_instantiation_with_pyconfig(self):
+    self.assertTrue(issubclass(rl_engine.RLTrainingEngine, base_engine.BaseTrainingEngine))
+    self.assertTrue(issubclass(pretrain_engine.PreTrainingEngine, base_engine.BaseTrainingEngine))
+    self.assertTrue(issubclass(maxtext_engine.MaxTextTrainingEngine, rl_engine.RLTrainingEngine))
+    unimplemented_stubs = {"from_configs"}
+    for parent_cls in (base_engine.BaseTrainingEngine, rl_engine.RLTrainingEngine):
+      for name, member in parent_cls.__dict__.items():
+        if name.startswith("_") or name in unimplemented_stubs:
+          continue
+        self.assertIn(
+            name,
+            maxtext_engine.MaxTextTrainingEngine.__dict__,
+            msg=f"MaxTextTrainingEngine must override {parent_cls.__name__}.{name}",
+        )
+        child_member = maxtext_engine.MaxTextTrainingEngine.__dict__[name]
+        if isinstance(member, property):
+          self.assertIsInstance(child_member, property, msg=name)
+          self.assertEqual(member.fset is not None, child_member.fset is not None, msg=name)
+        elif callable(getattr(parent_cls, name)):
+          parent_sig = inspect.signature(getattr(parent_cls, name))
+          child_sig = inspect.signature(getattr(maxtext_engine.MaxTextTrainingEngine, name))
+          self.assertEqual(
+              [(p.name, p.kind, p.default) for p in parent_sig.parameters.values()],
+              [(p.name, p.kind, p.default) for p in child_sig.parameters.values()],
+              msg=f"Signature drift for {parent_cls.__name__}.{name}",
+          )
+    for name in maxtext_engine_compile.AbstractMaxTextEngine.__dict__:
+      if name.startswith("_") or not hasattr(base_engine.BaseTrainingEngine, name):
+        continue
+      base_sig = inspect.signature(getattr(base_engine.BaseTrainingEngine, name))
+      abstract_sig = inspect.signature(getattr(maxtext_engine_compile.AbstractMaxTextEngine, name))
+      self.assertEqual(
+          [(p.name, p.kind, p.default) for p in base_sig.parameters.values()],
+          [(p.name, p.kind, p.default) for p in abstract_sig.parameters.values()],
+          msg=f"Signature drift for AbstractMaxTextEngine.{name}",
+      )
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
+    self.assertIsInstance(t, base_engine.BaseTrainingEngine)
+    self.assertIsInstance(t, rl_engine.RLTrainingEngine)
     t.with_loss_fn(
         lambda *args, **kwargs: (
             sft_utils.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
@@ -3215,6 +3257,8 @@ class BlockFinder(MetaPathFinder):
 sys.meta_path.insert(0, BlockFinder())
 for mod in (
     "engine_types",
+    "base_engine",
+    "pretrain_engine",
     "metrics",
     "inflight_throttler",
     "checkpointing",
