@@ -148,6 +148,8 @@ _UNSUPPORTED_FLAGS: dict[str, bool | int | str | tuple[str, ...] | None] = {
     # Mesh rules m3 does not build
     "custom_mesh_and_rule": "",
     "custom_mesh_and_rule_for_eval": "",
+    "sharding_preset": "",
+    "compound_fsdp_ep": False,
     # Parallelism axes m3 does not build (e.g. `pipeline`, `sequence`, `autoregressive`, `diloco`): every
     # `ici_*_parallelism` / `dcn_*_parallelism` field whose axis is not in `MESH_AXES`, inactive at 1.
     **{

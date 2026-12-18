@@ -70,6 +70,10 @@ class Llama3Config(ModelConfig):
     """LLaMA 3 implements `shard_mode='explicit'` (`MODEL_EXPLICIT_SHARDING_SUPPORT`)."""
     return True
 
+  def supports_sharding_presets(self) -> bool:
+    """LLaMA 3 resolves `sharding_from_config(config)` (`MODEL_SHARDING_PRESET_SUPPORT`)."""
+    return True
+
   def mesh_divisibility_constraints(self) -> dict[str, dict[str, int]]:
     """Returns dims that must divide evenly by the `tensor` mesh axis size."""
     return {

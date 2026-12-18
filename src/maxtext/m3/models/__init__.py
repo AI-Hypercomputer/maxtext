@@ -101,6 +101,32 @@ MODEL_SHARDED_RAGGED_DOT_SUPPORT: frozenset[str] = frozenset(
 MODEL_VLLM_SERVING_SUPPORT: frozenset[str] = frozenset(
     name for name, cfg in _PRESETS.items() if cfg.supports_vllm_serving()
 )
+# Models whose constructors resolve `sharding_from_config(config)` rather than hardcoding a strategy class.
+MODEL_SHARDING_PRESET_SUPPORT: frozenset[str] = frozenset(
+    name for name, cfg in _PRESETS.items() if cfg.supports_sharding_presets()
+)
+
+
+def _unsupported_preset_fields(config, *, model_name: str) -> dict[str, object]:
+  if model_name in MODEL_SHARDING_PRESET_SUPPORT or m3_sharding.is_serving_config(config):
+    return {}
+  raw_preset, preset_key, compound_fsdp_ep = m3_sharding.sharding_preset_settings(config)
+  bad: dict[str, object] = {}
+  if preset_key not in m3_sharding.M3_SHARDING_PRESET_DEFAULT_ALIASES:
+    bad["sharding_preset"] = raw_preset
+  if compound_fsdp_ep:
+    bad["compound_fsdp_ep"] = True
+  return bad
+
+
+def _validate_model_sharding_preset(config, *, model_name: str | None = None) -> None:
+  resolved_name = config.model_name if model_name is None else model_name
+  if _unsupported_preset_fields(config, model_name=resolved_name):
+    raw_preset, _, compound_fsdp_ep = m3_sharding.sharding_preset_settings(config)
+    raise ValueError(
+        f"Model {resolved_name!r} uses a custom or default-only sharding strategy and does not yet "
+        f"support sharding_preset={raw_preset!r} (compound_fsdp_ep={compound_fsdp_ep!r})."
+    )
 
 
 def _unsupported_model_mesh_settings(config) -> dict[str, object]:
@@ -121,6 +147,7 @@ def _unsupported_model_mesh_settings(config) -> dict[str, object]:
   shard_mode = m3_sharding.get_enum(config, "shard_mode", m3_sharding.ShardMode.AUTO)
   if shard_mode != m3_sharding.ShardMode.AUTO and model_name not in MODEL_EXPLICIT_SHARDING_SUPPORT:
     unsupported["shard_mode"] = shard_mode.value
+  unsupported.update(_unsupported_preset_fields(config, model_name=model_name))
   return unsupported
 
 
@@ -135,6 +162,8 @@ validate_moe_config = _m3_moe.validate_moe_config
 def validate_model_moe_config(config, *, mesh=None) -> None:
   """Validates MoE config for driver entrypoints, enforcing backend checks on `MoEExecutor` models."""
   model_name = getattr(config, "model_name", None)
+  if model_name in MODEL_REGISTRY:
+    _validate_model_sharding_preset(config, model_name=model_name)
   _m3_moe.validate_moe_config(
       config,
       check_executor_backend=model_name in MODEL_MOE_EXECUTOR_SUPPORT,
@@ -175,6 +204,8 @@ def create_model(config, mesh, *, moe: MoEConfig | None = None, **kwargs):
   shard_mode = m3_sharding.get_enum(config, "shard_mode", m3_sharding.ShardMode.AUTO)
   if serving and shard_mode != m3_sharding.ShardMode.AUTO:
     raise ValueError(f"m3 vLLM serving requires shard_mode='auto'; got {shard_mode.value!r}.")
+  if kwargs.get("sharding") is None:
+    _validate_model_sharding_preset(config)
   if mesh is not None:
     if kwargs.get("sharding") is None:
       if serving:
