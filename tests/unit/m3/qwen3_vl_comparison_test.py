@@ -32,6 +32,7 @@ from maxtext.configs import pyconfig
 from maxtext.m3.core import checkpoint as m3_checkpoint
 from maxtext.m3.core.sharding import create_mesh
 from maxtext.m3.models.qwen3_vl.modeling_qwen3_vl import create_qwen3_vl_model
+from maxtext.m3.models.qwen3_vl.qwen3_vl_config import Qwen3VLConfig
 from maxtext.utils import model_creation_utils
 from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
 import numpy as np
@@ -135,6 +136,113 @@ class Qwen3VLComparisonTest(absltest.TestCase):
 
       logits = _forward(model, tokens, images, grid_thw)
       self.assertEqual(logits.shape, (1, tokens.shape[1], cfg.vocab_size))
+
+  def _jit_create_model(self, cfg):
+    @nnx.jit
+    def _init():
+      return create_qwen3_vl_model(cfg, self.mesh)
+
+    return _init()
+
+  def test_video_placeholder_token_injects_visual_embeddings(self):
+    """Verifies `encoder_videos` and `encoder_video_masks` inject `<|video_pad|>` (151656) identically to images."""
+    cfg = pyconfig.initialize(_get_qwen3_vl_config_args(use_m3=True, reduced=True))
+    with jax.set_mesh(self.mesh):
+      model = self._jit_create_model(cfg)
+      frames_a = jnp.zeros((1, 3, 2, 32, 32), dtype=jnp.float32)
+      frames_b = jax.random.normal(jax.random.key(7), (1, 3, 2, 32, 32), dtype=jnp.float32)
+      mask_all = jnp.ones((1, 2, 32, 32), dtype=jnp.int32)
+      mask_none = jnp.zeros((1, 2, 32, 32), dtype=jnp.int32)
+      grid_thw = jnp.array([[1, 2, 2]], dtype=jnp.int32)
+      tokens_image = jnp.array([[151644, 872, 198, 151652, 151655, 151653, 151645]], dtype=jnp.int32)
+      tokens_video = jnp.array([[151644, 872, 198, 151652, 151656, 151653, 151645]], dtype=jnp.int32)
+
+      @nnx.jit
+      def _forward_video(m, dec_tokens, enc_videos, enc_video_masks, enc_grid_thw):
+        return m(
+            decoder_input_tokens=dec_tokens,
+            encoder_videos=enc_videos,
+            encoder_video_masks=enc_video_masks,
+            encoder_video_grid_thw=enc_grid_thw,
+        )
+
+      @nnx.jit
+      def _forward_image(m, dec_tokens, enc_images, enc_image_masks, enc_grid_thw):
+        return m(
+            decoder_input_tokens=dec_tokens,
+            encoder_images=enc_images,
+            encoder_image_masks=enc_image_masks,
+            encoder_video_grid_thw=enc_grid_thw,
+        )
+
+      @nnx.jit
+      def _forward_text(m, dec_tokens):
+        return m(decoder_input_tokens=dec_tokens)
+
+      logits_video_a = _forward_video(model, tokens_video, frames_a, mask_all, grid_thw)
+      logits_video_b = _forward_video(model, tokens_video, frames_b, mask_all, grid_thw)
+      logits_image_b = _forward_image(model, tokens_image, frames_b, mask_all, grid_thw)
+      logits_video_masked = _forward_video(model, tokens_video, frames_b, mask_none, grid_thw)
+      logits_text_only = _forward_text(model, tokens_video)
+
+      # Changing video pixels via `encoder_videos` must change decoder logits.
+      self.assertGreater(float(jnp.max(jnp.abs(logits_video_b - logits_video_a))), 1e-3)
+      # Visual injection via `encoder_videos` at `<|video_pad|>` matches `encoder_images` at `<|image_pad|>`.
+      np.testing.assert_allclose(np.asarray(logits_video_b), np.asarray(logits_image_b), rtol=1e-5, atol=1e-5)
+      # All-zero `encoder_video_masks` suppresses video and DeepStack injection completely.
+      np.testing.assert_allclose(np.asarray(logits_video_masked), np.asarray(logits_text_only), rtol=1e-5, atol=1e-5)
+
+  def test_custom_image_and_video_token_ids_honored(self):
+    """Verifies non-default `image_token_id` and `video_token_id` on `Qwen3VLConfig` control visual fusion."""
+    cfg = Qwen3VLConfig(
+        model_name="qwen3-vl-2b",
+        vocab_size=151936,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        tie_word_embeddings=True,
+        mrope_section=(6, 5, 5),
+        vision_hidden_size=64,
+        vision_intermediate_size=128,
+        vision_num_heads=4,
+        vision_depth=2,
+        vision_out_hidden_size=64,
+        vision_num_position_embeddings=16,
+        deepstack_visual_indexes=(1,),
+        image_token_id=42,
+        video_token_id=43,
+    )
+    with jax.set_mesh(self.mesh):
+      model = self._jit_create_model(cfg)
+      frames_zero = jnp.zeros((1, 3, 2, 32, 32), dtype=jnp.float32)
+      frames_rand = jax.random.normal(jax.random.key(11), (1, 3, 2, 32, 32), dtype=jnp.float32)
+      grid_thw = jnp.array([[1, 2, 2]], dtype=jnp.int32)
+      tokens_custom_mixed = jnp.array([[10, 42, 11, 43, 12]], dtype=jnp.int32)
+      tokens_default_ids = jnp.array([[10, 151655, 11, 151656, 12]], dtype=jnp.int32)
+
+      @nnx.jit
+      def _forward_mixed(m, dec_tokens, enc_images, enc_videos, enc_grid_thw):
+        return m(
+            decoder_input_tokens=dec_tokens,
+            encoder_images=enc_images,
+            encoder_videos=enc_videos,
+            encoder_video_grid_thw=enc_grid_thw,
+        )
+
+      # Non-default token IDs receive separate image and video streams in the same forward pass.
+      logits_base = _forward_mixed(model, tokens_custom_mixed, frames_zero, frames_zero, grid_thw)
+      logits_img_changed = _forward_mixed(model, tokens_custom_mixed, frames_rand, frames_zero, grid_thw)
+      logits_vid_changed = _forward_mixed(model, tokens_custom_mixed, frames_zero, frames_rand, grid_thw)
+      self.assertGreater(float(jnp.max(jnp.abs(logits_img_changed - logits_base))), 1e-3)
+      self.assertGreater(float(jnp.max(jnp.abs(logits_vid_changed - logits_base))), 1e-3)
+
+      # Overridden default IDs (151655 / 151656) are ignored once custom IDs are configured.
+      logits_ignored_a = _forward_mixed(model, tokens_default_ids, frames_zero, frames_zero, grid_thw)
+      logits_ignored_b = _forward_mixed(model, tokens_default_ids, frames_rand, frames_rand, grid_thw)
+      np.testing.assert_allclose(np.asarray(logits_ignored_a), np.asarray(logits_ignored_b), rtol=0.0, atol=0.0)
 
 
 if __name__ == "__main__":
