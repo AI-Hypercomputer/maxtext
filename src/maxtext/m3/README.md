@@ -39,6 +39,7 @@ m3/
   models/    # one directory per model family (model + <family>_config.py) + create_model dispatch
   train/     # m3's own training loop (one of two supported drivers)
   diffuser_pipelines/  # diffusion model inference pipelines: checkpoint loading, denoising loop, VAE decode; driven by inference/sample.py
+  kernels/   # model-family-specific Pallas kernels (diffusers/: Wan training attention); shared dispatch is core/kernels.py
 ```
 
 There is no `layers/` directory: NNX *is* the layer library.

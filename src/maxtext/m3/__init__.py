@@ -28,6 +28,8 @@ Subpackages:
   * `train` — m3's own training loop (one of two supported drivers; the other is
     `maxtext.training_engine.maxtext_engine`).
   * `diffuser_pipelines` — diffusion pipelines (Wan), driven by `maxtext/inference/sample.py`.
+  * `kernels` — model-family-specific Pallas kernels (e.g. `kernels.diffusers` attention for Wan training); shared
+    kernel dispatch stays in `core.kernels`.
 
 This package is under active development and is not yet wired into any MaxText
 entry point. See `README.md` in this directory for the architecture rules that
@@ -39,6 +41,7 @@ __all__ = [
     "core",
     "diffuser_pipelines",
     "infra",
+    "kernels",
     "models",
     "train",
 ]
