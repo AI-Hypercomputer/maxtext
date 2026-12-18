@@ -174,7 +174,8 @@ jobs:
           from pathlib import Path
 
           GROUPS = ("runs", "suites", "flaky", "queue", "workflows")
-          TOP_NAME = re.compile(r"^(meta|(%s)-\d{4}-(0[1-9]|1[0-2]))\.json$" % "|".join(GROUPS))
+          # meta.json, insights.json (the Slowed Tests and New Heavy Tests cards) and <group>-YYYY-MM.json.
+          TOP_NAME = re.compile(r"^(meta|insights|(%s)-\d{4}-(0[1-9]|1[0-2]))\.json$" % "|".join(GROUPS))
           PR_NAME = re.compile(r"^\d{1,7}\.json$")
           MAX_FILE_BYTES = 25 * 1024 * 1024
           MAX_TOTAL_BYTES = 150 * 1024 * 1024
