@@ -416,15 +416,15 @@ class Gemma4MmContractGateTest(unittest.TestCase):
     self.assertTrue(cfg.use_clipped_linears_for_vit)
 
   def test_fused_qkv_hard_fails(self):
-    with self.assertRaises(Exception):
+    with self.assertRaisesRegex(ValueError, "requires fused_qkv=False"):
       _init_gate_config(["fused_qkv=true"])
 
   def test_fused_mlp_hard_fails(self):
-    with self.assertRaises(Exception):
+    with self.assertRaisesRegex(ValueError, "requires fused_mlp=False"):
       _init_gate_config(["fused_mlp=true"])
 
   def test_clipped_linears_off_under_mm_hard_fails(self):
-    with self.assertRaises(Exception):
+    with self.assertRaisesRegex(ValueError, "requires use_clipped_linears_for_vit=True"):
       _init_gate_config(["use_clipped_linears_for_vit=false"])
 
   def test_packing_hard_fails(self):
