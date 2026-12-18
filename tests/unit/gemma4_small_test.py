@@ -495,13 +495,14 @@ class Gemma4VisionPaddedPatchTest(unittest.TestCase):
     _set_clip_bounds(self.encoder, _TIGHT_CLIP)
 
   def test_token_mask_marks_the_tokens_that_hold_real_patches(self):
-    # Two images of 16 patches: a full 4x4 image, and a 4x2 image followed by 8 padded patches.
-    positions = jnp.array([[_grid_positions(4, 4), _grid_positions(4, 2) + [[-1, -1]] * 8]])
+    _, unpooled_encoder = _tiny_vision_encoder(vision_output_length=16)
 
     # Pooled 2x2 to 4 tokens, the 4x2 image fills the top two; not pooled, one token per patch.
-    for num_tokens, expected in ((4, [[1, 1, 1, 1], [1, 1, 0, 0]]), (16, [[1] * 16, [1] * 8 + [0] * 8])):
-      _, encoder = _tiny_vision_encoder(vision_output_length=num_tokens)
-      image_masks = encoder.image_token_mask(positions)
+    for encoder, expected in (
+        (self.encoder, [[1, 1, 1, 1], [1, 1, 0, 0]]),
+        (unpooled_encoder, [[1] * 16, [1] * 8 + [0] * 8]),
+    ):
+      image_masks = encoder.image_token_mask(self.positions)
 
       # One row per image, [B * N, K], in the integer type that merge_mm_embeddings sorts by.
       self.assertEqual(image_masks.dtype, jnp.int32)
