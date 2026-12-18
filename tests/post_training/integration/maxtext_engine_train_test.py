@@ -36,7 +36,7 @@ from tests.utils.test_helpers import get_test_config_path
 import numpy as np
 import pytest
 
-# `maxtext.training_engine` imports `tunix` (`abstract_engine.py`), so this suite runs in the
+# `maxtext.training_engine` imports `tunix` (`maxtext_engine.py`), so this suite runs in the
 # post-training CI container where `google-tunix` is installed.
 pytestmark = [
     pytest.mark.post_training,

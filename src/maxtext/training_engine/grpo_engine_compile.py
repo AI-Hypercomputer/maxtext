@@ -14,14 +14,18 @@
 
 """Tunix GRPO engine and synthetic micro-batch builders for `maxtext_engine_compile`."""
 
+from __future__ import annotations
+
 import dataclasses
 import math
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import jax
 from maxtext.configs import pyconfig
-from maxtext.training_engine import abstract_engine
 import numpy as np
+
+if TYPE_CHECKING:
+  from tunix.rl.common import datatypes  # pylint: disable=g-import-not-at-top
 
 # Default pad and EOS token IDs used for AOT compilation so no tokenizer is loaded.
 GRPO_PAD_ID = 0
@@ -30,7 +34,7 @@ GRPO_EOS_ID = GRPO_PAD_ID
 
 def get_rl_micro_batch(
     config: pyconfig.HyperParameters, algo_cfg: Any, mesh: jax.sharding.Mesh
-) -> abstract_engine.RLTrainerPayload:
+) -> datatypes.RLTrainerPayload:
   """Builds a synthetic `RLTrainerPayload` micro-batch matching Tunix's orchestrator layout.
 
   Constructs synthetic rollouts with `max_prefill_predict_length` prompt tokens
@@ -138,7 +142,7 @@ def get_rl_micro_batch(
 
 def get_shaped_rl_micro_batch(
     config: pyconfig.HyperParameters, algo_cfg: Any, mesh: jax.sharding.Mesh
-) -> abstract_engine.RLTrainerPayload:
+) -> datatypes.RLTrainerPayload:
   """Returns `get_rl_micro_batch` converted to `jax.ShapeDtypeStruct` leaves with empty metadata."""
   micro_batch = get_rl_micro_batch(config, algo_cfg, mesh)
   return jax.tree.map(
@@ -149,7 +153,7 @@ def get_shaped_rl_micro_batch(
 
 def describe_rl_micro_batch(
     config: pyconfig.HyperParameters,
-    micro_batch: abstract_engine.RLTrainerPayload,
+    micro_batch: datatypes.RLTrainerPayload,
 ) -> str:
   """Formats a human-readable summary of the RL micro-batch being compiled."""
   prompt_length = config.max_prefill_predict_length
@@ -190,7 +194,7 @@ def build_grpo_engine(
     config: pyconfig.HyperParameters,
     topology_mesh: jax.sharding.Mesh,
     engine_cls: Any,
-) -> tuple[Any, abstract_engine.RLTrainerPayload]:
+) -> tuple[Any, datatypes.RLTrainerPayload]:
   """Builds an abstract engine configured for Tunix's GRPO loss and its shaped micro-batch.
 
   Constructs `GRPOConfig` from `config.grpo_config` (defaulting `temperature` to

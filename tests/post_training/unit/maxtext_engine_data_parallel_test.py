@@ -62,13 +62,13 @@ from flax import struct
 import jax
 import jax.numpy as jnp
 from maxtext.configs import pyconfig
-from maxtext.training_engine import abstract_engine
 from maxtext.training_engine import maxtext_engine
 from maxtext.utils import maxtext_utils
 import numpy as np
 import pytest
 
 from tests.utils.test_helpers import get_test_config_path
+from tunix.rl.common import datatypes
 
 # training_engine imports tunix, so these tests need the post-training dependency bundle.
 pytestmark = [pytest.mark.post_training, pytest.mark.cpu_only]
@@ -850,7 +850,7 @@ class LifecycleTest(_MULTI_DEVICE_BASE):
     """`fwd_only` settles Zero-1 moments before `compile()` and preserves them across training steps."""
 
     @struct.dataclass(frozen=True, kw_only=True)
-    class ScorePayload(abstract_engine.TrainerPayload):
+    class ScorePayload(datatypes.TrainerPayload):
       inputs: jax.Array | np.ndarray
       inputs_position: jax.Array | np.ndarray
       inputs_segmentation: jax.Array | np.ndarray

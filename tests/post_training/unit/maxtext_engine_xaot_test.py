@@ -68,7 +68,6 @@ from maxtext.configs import maxtext_engine_types
 from maxtext.configs import pyconfig
 from maxtext.integration.tunix.tunix_adapter import TunixMaxTextAdapter
 from maxtext.trainers.pre_train import train_compile as pre_train_compile
-from maxtext.training_engine import abstract_engine
 from maxtext.training_engine import grpo_engine_compile
 from maxtext.training_engine import maxtext_engine
 from maxtext.training_engine import maxtext_engine_compile
@@ -83,6 +82,7 @@ from tunix.rl.common import datatypes
 from tunix.rl.common import packing
 from tunix.rl.infra.orchestrator import batch_assembly
 from tunix.rl.infra.orchestrator import payload_builder
+from tunix.sft import utils as sft_utils
 
 # training_engine imports tunix, so these tests need the post-training dependency bundle.
 pytestmark = [pytest.mark.post_training]
@@ -2068,7 +2068,7 @@ def _tunix_loss(model, input_tokens, positions, targets, weights):
   log_probs = jax.nn.log_softmax(logits.astype(jnp.float32), axis=-1)
   target_log_probs = jnp.take_along_axis(log_probs, targets[..., None], axis=-1)[..., 0]
   weights = weights.astype(jnp.float32)
-  return abstract_engine.WeightedMetric(unreduced_sum=-(target_log_probs * weights).sum(), denominator=weights.sum())
+  return sft_utils.WeightedMetric(unreduced_sum=-(target_log_probs * weights).sum(), denominator=weights.sum())
 
 
 def _tunix_inputs(payload):

@@ -3067,7 +3067,7 @@ class SelectiveHostOffloadTest(parameterized.TestCase):
         "tunix.sft": sft,
         "tunix.sft.utils": sft_utils,
     }
-    engine_submodules = ("abstract_engine", "maxtext_engine", "metrics")
+    engine_submodules = ("maxtext_engine", "metrics")
     tracked_keys = (*stub_modules, *(f"{te_pkg_name}.{attr}" for attr in engine_submodules))
     saved_sys = {key: sys.modules[key] for key in tracked_keys if key in sys.modules}
     pkg = sys.modules.get(te_pkg_name)

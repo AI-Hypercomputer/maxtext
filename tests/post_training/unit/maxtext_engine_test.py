@@ -40,7 +40,6 @@ from maxtext.configs import pyconfig
 from maxtext.configs import types as config_types
 from maxtext.integration.tunix import tunix_adapter
 from maxtext.optimizers import optimizers
-from maxtext.training_engine import abstract_engine
 from maxtext.training_engine import checkpointing
 from maxtext.training_engine import engine_types
 from maxtext.training_engine import maxtext_engine
@@ -102,7 +101,7 @@ class _DropoutStatefulNNXModel(nnx.Module):
 
 
 @struct.dataclass(frozen=True, kw_only=True)
-class DummyPayload(abstract_engine.TrainerPayload):
+class DummyPayload(datatypes.TrainerPayload):
   token_ids: Any = dataclasses.field(default_factory=lambda: jnp.ones((2, 2)))
   token_mask: Any = dataclasses.field(default_factory=lambda: jnp.ones((2, 2)))
   pad_id: int = struct.field(pytree_node=False, default=0)
@@ -111,7 +110,7 @@ class DummyPayload(abstract_engine.TrainerPayload):
 
 
 @struct.dataclass
-class _StructuredWeightedMetric(abstract_engine.WeightedMetric):
+class _StructuredWeightedMetric(sft_utils.WeightedMetric):
   """WeightedMetric subclass storing Chan Pearson statistics of shape (3,)."""
 
   @classmethod
@@ -316,7 +315,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     mock_orbax_mgr.checkpointables_metadata.return_value = saved
 
   def test_raises_type_error_for_non_pyconfig(self):
-    invalid_config = abstract_engine.TrainingConfig()
+    invalid_config = engine_types.TrainingConfig()
     with self.assertRaises(TypeError):
       maxtext_engine.MaxTextTrainingEngine(invalid_config)  # pytype: disable=wrong-arg-types
 
@@ -333,11 +332,10 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     t.with_loss_fn(
         lambda *args, **kwargs: (
-            abstract_engine.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
+            sft_utils.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
             {},
         )
     )
-    self.assertIsInstance(t, abstract_engine.AbstractTrainingEngine)
     self.mock_from_pretrained.assert_called_once()
 
     for step in range(2):
@@ -376,7 +374,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
       # loss by it turns a stale publish into a wrong gradient, not just a wrong counter.
       model.calls.value = model.calls.value + 1.0
       return (
-          abstract_engine.WeightedMetric(
+          sft_utils.WeightedMetric(
               unreduced_sum=jnp.sum(model.weights.value) * model.calls.value,
               denominator=jnp.array(1.0),
           ),
@@ -416,7 +414,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     # against a denominator of 8.0 -> [0.25, 0.25], whose l2 norm is sqrt(2 * 0.25**2).
     t.with_loss_fn(
         lambda model, *_args, **_kwargs: (
-            abstract_engine.WeightedMetric(
+            sft_utils.WeightedMetric(
                 unreduced_sum=jnp.sum(model.weights.value),
                 denominator=jnp.array(4.0),
             ),
@@ -456,7 +454,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
       t.with_loss_fn(
           lambda model, *_args, **_kwargs: (
-              abstract_engine.WeightedMetric(
+              sft_utils.WeightedMetric(
                   unreduced_sum=jnp.sum(model.weights.get_value()) + 5.0 * jnp.sum(model.router_gate.get_value()),
                   denominator=jnp.array(1.0),
               ),
@@ -1046,7 +1044,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
       dropped = mdl.dropout(mdl.weights[...] + mdl.router_bias[...], deterministic=False)
       mdl.calls[...] = mdl.calls[...] + 1.0
       mdl.router_bias[...] = mdl.router_bias[...] + 0.05
-      return abstract_engine.WeightedMetric(unreduced_sum=jnp.sum(dropped**2), denominator=jnp.array(1.0)), {}
+      return sft_utils.WeightedMetric(unreduced_sum=jnp.sum(dropped**2), denominator=jnp.array(1.0)), {}
 
     # Uninterrupted run: step 1 -> async save at step 1 -> step 2 immediately.
     self.mock_from_pretrained.return_value = (_DropoutStatefulNNXModel(seed=5), dummy_mesh)
@@ -1124,7 +1122,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     t = maxtext_engine.MaxTextTrainingEngine(self.setup_config(enable_checkpointing=True))
     t.with_loss_fn(
         lambda *args, **kwargs: (
-            abstract_engine.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
+            sft_utils.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
             {},
         )
     )
@@ -1495,7 +1493,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     def loss_fn(*args, **kwargs):
       del args, kwargs
       return (
-          abstract_engine.WeightedMetric(unreduced_sum=jnp.array(4.0), denominator=jnp.array(2.0)),
+          sft_utils.WeightedMetric(unreduced_sum=jnp.array(4.0), denominator=jnp.array(2.0)),
           {},
       )
 
@@ -1533,7 +1531,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     def loss_fn(*args, **kwargs):
       del args, kwargs
       return (
-          abstract_engine.WeightedMetric(unreduced_sum=jnp.array(4.0), denominator=jnp.array(2.0)),
+          sft_utils.WeightedMetric(unreduced_sum=jnp.array(4.0), denominator=jnp.array(2.0)),
           {},
       )
 
@@ -1610,11 +1608,11 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     # Record WeightedMetric
     t.record_metrics(
         name="loss",
-        metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.array(20.0), denominator=jnp.array(4.0)),
+        metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array(20.0), denominator=jnp.array(4.0)),
     )
     t.record_metrics(
         name="loss",
-        metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.array(30.0), denominator=jnp.array(6.0)),
+        metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array(30.0), denominator=jnp.array(6.0)),
     )
 
     # Record scalar
@@ -1625,7 +1623,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     )
 
     step0_metrics: Any = t.get_metrics(clear_cache=True)
-    self.assertIsInstance(step0_metrics, abstract_engine.MetricsBuffer)
+    self.assertIsInstance(step0_metrics, engine_types.MetricsBuffer)
     self.assertIs(type(step0_metrics.mode), str)
     self.assertIn("loss", step0_metrics.weighted_metrics)
     self.assertIsInstance(step0_metrics.weighted_metrics["loss"].unreduced_sum, np.ndarray)
@@ -1653,12 +1651,12 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     recorder.buffer_metrics(
         train_step=0,
         name="loss",
-        metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.array(10.0), denominator=jnp.array(2.0)),
+        metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array(10.0), denominator=jnp.array(2.0)),
     )
     recorder.buffer_metrics(
         train_step=0,
         name="loss",
-        metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.array(20.0), denominator=jnp.array(4.0)),
+        metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array(20.0), denominator=jnp.array(4.0)),
     )
     recorder.buffer_metrics(
         train_step=0,
@@ -1716,7 +1714,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     recorder.buffer_metrics(
         train_step=0,
         name="loss",
-        metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.array(30.0), denominator=jnp.array(6.0)),
+        metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array(30.0), denominator=jnp.array(6.0)),
     )
     recorder.buffer_metrics(
         train_step=0,
@@ -1755,12 +1753,12 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     recorder.buffer_metrics(
         train_step=0,
         name="loss",
-        metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.array([1.0, 2.0]), denominator=jnp.array([1.0, 1.0])),
+        metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array([1.0, 2.0]), denominator=jnp.array([1.0, 1.0])),
     )
     recorder.buffer_metrics(
         train_step=0,
         name="loss",
-        metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.array(3.0), denominator=jnp.array(1.0)),
+        metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array(3.0), denominator=jnp.array(1.0)),
     )
     step_buf = recorder.get_step_metrics(0)
     self.assertEqual(step_buf.weighted_metrics["loss"].unreduced_sum.shape, (3,))
@@ -1830,7 +1828,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
   def test_metrics_recorder_rejects_mixing_weighted_metric_types_when_recorded(self):
     sample = _StructuredWeightedMetric.from_arrays(np.array([0.1, 0.9]), np.array([0.2, 0.8]))
-    plain = abstract_engine.WeightedMetric(unreduced_sum=jnp.array(1.0), denominator=jnp.array(1.0))
+    plain = sft_utils.WeightedMetric(unreduced_sum=jnp.array(1.0), denominator=jnp.array(1.0))
     recorder = metrics_module.MetricsRecorder()
     recorder.buffer_metrics(train_step=0, name="m", metric=sample, aggregation_fn=np.max)
     recorder.buffer_metrics(train_step=0, name="other", metric=plain)
@@ -1856,7 +1854,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.assertIs(step0.aggregation_fns["m"], np.max)
     self.assertIs(type(step0.weighted_metrics["m"]), _StructuredWeightedMetric)
     self.assertEqual(step0.weighted_metrics["m"].unreduced_sum.shape, (1, 3))
-    self.assertIs(type(step0.weighted_metrics["other"]), abstract_engine.WeightedMetric)
+    self.assertIs(type(step0.weighted_metrics["other"]), sft_utils.WeightedMetric)
     committed = step0.weighted_metrics["m"]
 
     # An already-flushed item of another type rejects the new item as well.
@@ -1938,7 +1936,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
       recorder.buffer_metrics(
           train_step=0,
           name="bad_wm_sum",
-          metric=abstract_engine.WeightedMetric(unreduced_sum="bad", denominator=1.0),
+          metric=sft_utils.WeightedMetric(unreduced_sum="bad", denominator=1.0),
       )
 
     with self.assertRaisesRegex(
@@ -1948,7 +1946,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
       recorder.buffer_metrics(
           train_step=0,
           name="bad_wm_shape",
-          metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.zeros((2, 3)), denominator=jnp.zeros((2, 4))),
+          metric=sft_utils.WeightedMetric(unreduced_sum=jnp.zeros((2, 3)), denominator=jnp.zeros((2, 4))),
       )
 
     self.assertEmpty(recorder._metrics_buffer)
@@ -1958,7 +1956,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     recorder.buffer_metrics(
         train_step=0,
         name="bf16_wm",
-        metric=abstract_engine.WeightedMetric(
+        metric=sft_utils.WeightedMetric(
             unreduced_sum=jnp.array(3.0, dtype=jnp.bfloat16),
             denominator=jnp.array(2.0, dtype=jnp.bfloat16),
         ),
@@ -1976,7 +1974,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
       recorder.buffer_metrics(
           train_step=0,
           name="m",
-          metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.array(1.0), denominator=jnp.array(1.0)),
+          metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array(1.0), denominator=jnp.array(1.0)),
       )
 
   def test_metrics_recorder_flush_failure_keeps_pending_items(self):
@@ -1985,7 +1983,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     recorder.buffer_metrics(
         train_step=0,
         name="loss",
-        metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.array(4.0), denominator=jnp.array(1.0)),
+        metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array(4.0), denominator=jnp.array(1.0)),
     )
     recorder.buffer_metrics(train_step=0, name="grad_norm", metric=jnp.array(1.5))
     buffer = recorder._metrics_buffer[-1]
@@ -2039,7 +2037,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
       recorder.buffer_metrics(
           train_step=0,
           name="loss",
-          metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.array(2.0 * mb), denominator=jnp.array(1.0)),
+          metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array(2.0 * mb), denominator=jnp.array(1.0)),
       )
 
     with (
@@ -2067,7 +2065,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
       recorder.buffer_metrics(
           train_step=step,
           name="loss",
-          metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.array(float(step)), denominator=jnp.array(1.0)),
+          metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array(float(step)), denominator=jnp.array(1.0)),
       )
 
     live = {id(b) for b in recorder._metrics_buffer}
@@ -2086,7 +2084,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     recorder.buffer_metrics(
         train_step=0,
         name="loss",
-        metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.array(1.0), denominator=jnp.array(1.0)),
+        metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array(1.0), denominator=jnp.array(1.0)),
     )
     recorder.cleanup()
     self.assertEmpty(recorder._pending_scalar)
@@ -2102,7 +2100,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     def _loss_fn(model, *args, **kwargs):
       return (
-          abstract_engine.WeightedMetric(
+          sft_utils.WeightedMetric(
               unreduced_sum=jnp.sum(model.weights[...]),
               denominator=jnp.array(1.0),
           ),
@@ -2127,7 +2125,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     t.with_loss_fn(
         lambda *args, **kwargs: (
-            abstract_engine.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
+            sft_utils.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
             {},
         )
     )
@@ -2182,13 +2180,13 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     payload = DummyPayload()
 
     def _loss_fn(model, *args, **kwargs):
-      return abstract_engine.LossOutput(
-          primary_loss=abstract_engine.WeightedMetric(
+      return sft_utils.LossOutput(
+          primary_loss=sft_utils.WeightedMetric(
               unreduced_sum=jnp.sum(model.weights[...]) * 8.0,
               denominator=jnp.array(4.0),
           ),
           aux_metrics={
-              "metric_a": abstract_engine.WeightedMetric(unreduced_sum=jnp.array(12.0), denominator=jnp.array(3.0)),
+              "metric_a": sft_utils.WeightedMetric(unreduced_sum=jnp.array(12.0), denominator=jnp.array(3.0)),
               "metric_b": jnp.array(0.42),
           },
       )
@@ -2254,7 +2252,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     def _loss_fn(model, **kwargs):
       seen.update(kwargs)
-      return abstract_engine.WeightedMetric(
+      return sft_utils.WeightedMetric(
           unreduced_sum=jnp.sum(model.weights[...]) * 8.0,
           denominator=jnp.array(4.0),
       )
@@ -2280,7 +2278,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
           params=params,
           is_train=is_train,
       )
-      return abstract_engine.WeightedMetric(
+      return sft_utils.WeightedMetric(
           unreduced_sum=jnp.sum(model.weights[...]) * 8.0,
           denominator=jnp.array(4.0),
       )
@@ -2347,7 +2345,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     t.with_loss_fn(
         lambda model, **kwargs: (
-            abstract_engine.WeightedMetric(jnp.array(1.0), jnp.array(1.0)),
+            sft_utils.WeightedMetric(jnp.array(1.0), jnp.array(1.0)),
             {},
         )
     )
@@ -2382,7 +2380,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     t_dummy = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     t_dummy.with_loss_fn(
         lambda model, **kwargs: (
-            abstract_engine.WeightedMetric(jnp.array(1.0), jnp.array(1.0)),
+            sft_utils.WeightedMetric(jnp.array(1.0), jnp.array(1.0)),
             {},
         )
     )
@@ -2396,7 +2394,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
   def test_gen_model_input_fn_returning_a_non_dict_raises(self):
     """The adapter's contract is a dict of kwargs; anything else fails clearly."""
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
-    t.with_loss_fn(lambda model, **kwargs: abstract_engine.WeightedMetric(jnp.array(1.0), jnp.array(1.0)))
+    t.with_loss_fn(lambda model, **kwargs: sft_utils.WeightedMetric(jnp.array(1.0), jnp.array(1.0)))
     t.with_gen_model_input_fn(lambda payload: payload)
     with self.assertRaisesRegex(TypeError, "must return a dict of loss-fn keyword arguments"):
       t.fwd_bwd(DummyPayload())
@@ -2411,7 +2409,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     def _loss_fn(model, tokens, algo_config, pad_id, eos_id):
       del tokens, algo_config, pad_id, eos_id
-      return abstract_engine.WeightedMetric(
+      return sft_utils.WeightedMetric(
           unreduced_sum=jnp.sum(model.weights[...]) * 8.0,
           denominator=jnp.array(4.0),
       )
@@ -2492,7 +2490,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     def _loss_fn(model, routed_experts):
       seen_avals.append((routed_experts.shape, routed_experts.dtype))
-      return abstract_engine.WeightedMetric(
+      return sft_utils.WeightedMetric(
           unreduced_sum=jnp.sum(model.weights[...]) * 8.0 + jnp.sum(routed_experts) * 0.0,
           denominator=jnp.array(4.0),
       )
@@ -2541,7 +2539,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     def _loss_fn(model, tokens, algo_config):
       del tokens
-      return abstract_engine.WeightedMetric(
+      return sft_utils.WeightedMetric(
           unreduced_sum=jnp.sum(model.weights[...]) * 8.0 * algo_config.scale,
           denominator=jnp.array(4.0),
       )
@@ -2566,7 +2564,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     def _loss_fn(model, tokens, algo_config):
       del tokens, algo_config
-      return abstract_engine.WeightedMetric(
+      return sft_utils.WeightedMetric(
           unreduced_sum=jnp.sum(model.weights[...]) * 8.0,
           denominator=jnp.array(4.0),
       )
@@ -2619,7 +2617,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
       model.sow(nnx.Intermediate, "probe", jnp.array(1.0))
       model.calls.value = model.calls.value + 1.0
       return (
-          abstract_engine.WeightedMetric(
+          sft_utils.WeightedMetric(
               unreduced_sum=jnp.sum(model.weights.value),
               denominator=jnp.array(1.0),
           ),
@@ -2650,7 +2648,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     def loss_fn(model, *_args, **_kwargs):
       model.calls.value = model.calls.value + 1.0
       return (
-          abstract_engine.WeightedMetric(
+          sft_utils.WeightedMetric(
               unreduced_sum=jnp.sum(model.weights.value),
               denominator=jnp.array(1.0),
           ),
@@ -2718,7 +2716,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     def _loss_fn(model, tokens, algo_config):
       del tokens
-      return abstract_engine.WeightedMetric(
+      return sft_utils.WeightedMetric(
           unreduced_sum=jnp.sum(model.weights[...]) * algo_config.scale,
           denominator=jnp.array(1.0),
       )
@@ -2758,7 +2756,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     t = maxtext_engine.MaxTextTrainingEngine(cfg)
 
     def _loss_fn(model, *_args, **_kwargs):
-      return abstract_engine.WeightedMetric(
+      return sft_utils.WeightedMetric(
           unreduced_sum=jnp.sum(model.weights[...]),
           denominator=jnp.array(1.0),
       )
@@ -2801,7 +2799,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.assertNotIsInstance(t.model.calls.value.sharding, jax.sharding.NamedSharding)
 
     def _loss_fn(model, *_args, **_kwargs):
-      return abstract_engine.WeightedMetric(
+      return sft_utils.WeightedMetric(
           unreduced_sum=jnp.sum(model.weights.value) + model.calls.value,
           denominator=jnp.array(1.0),
       )
@@ -2829,42 +2827,6 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
         f"MaxTextTrainingEngine is missing {missing}, required by tunix's AbstractTrainer. "
         "Implement them, or record why the divergence is intended.",
     )
-
-  def test_shared_types_are_tunix_classes(self):
-    """The engine's data types are Tunix's own, which is what makes a Tunix loss work.
-
-    A same-named local copy would make every isinstance check in diff_wrapper miss and
-    surface as "Unsupported return type from loss function".
-    """
-    self.assertIs(abstract_engine.LossOutput, sft_utils.LossOutput)
-    self.assertIs(abstract_engine.WeightedMetric, sft_utils.WeightedMetric)
-    self.assertIs(abstract_engine.TrainerPayload, datatypes.TrainerPayload)
-    self.assertIs(abstract_engine.RLTrainerPayload, datatypes.RLTrainerPayload)
-    self.assertIs(abstract_engine.MetricsBuffer, engine_types.MetricsBuffer)
-    self.assertIs(abstract_engine.TrainingConfig, engine_types.TrainingConfig)
-
-    tunix_metric = sft_utils.WeightedMetric(unreduced_sum=jnp.array(4.0), denominator=jnp.array(2.0))
-    self.assertIsInstance(tunix_metric, abstract_engine.WeightedMetric)
-    self.assertIsInstance(
-        sft_utils.LossOutput(primary_loss=tunix_metric, aux_metrics={}),
-        abstract_engine.LossOutput,
-    )
-
-    # Must be the sft.utils class, not a same-named one elsewhere in Tunix whose
-    # compute()/compute_scale() raise NotImplementedError -- importing that one
-    # would break gradient scaling at runtime rather than at import.
-    self.assertEqual(float(tunix_metric.compute()), 2.0)
-
-    # What actually arrives at fwd_bwd from GRPOAdapter.create_trainer_payloads.
-    rl_payload = datatypes.RLTrainerPayload(
-        prompt_ids=jnp.zeros((1, 4)),
-        prompt_mask=jnp.ones((1, 4)),
-        completion_ids=jnp.zeros((1, 4)),
-        completion_mask=jnp.ones((1, 4)),
-        advantages=jnp.zeros((1,)),
-    )
-    self.assertIsInstance(rl_payload, abstract_engine.TrainerPayload)
-    self.assertIsInstance(rl_payload, abstract_engine.RLTrainerPayload)
 
   def test_engine_types_weighted_metric_compute_matches_tunix_and_handles_zero_denom(
       self,
@@ -3071,13 +3033,13 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
         },
     )
     normalized = maxtext_engine._normalize_loss_output(loss_out, has_aux=False)
-    self.assertIsInstance(normalized, abstract_engine.LossOutput)
-    self.assertIs(type(normalized.primary_loss), abstract_engine.WeightedMetric)
+    self.assertIsInstance(normalized, sft_utils.LossOutput)
+    self.assertIs(type(normalized.primary_loss), sft_utils.WeightedMetric)
     self.assertEqual(normalized.primary_loss.eps, 1e-4)
     self.assertEqual(normalized.primary_loss.min_denom, 0.1)
     self.assertIs(
         type(normalized.aux_metrics["nested"]["plain_mt"]),
-        abstract_engine.WeightedMetric,
+        sft_utils.WeightedMetric,
     )
     self.assertEqual(normalized.aux_metrics["nested"]["plain_mt"].eps, 1e-3)
     self.assertIs(normalized.aux_metrics["nested"]["sub_mt"], sub_mt)
@@ -3088,8 +3050,8 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     bare_sub = maxtext_engine._normalize_loss_output(sub_mt, has_aux=False)
     self.assertIs(bare_sub.primary_loss, sub_mt)
     tuple_out = maxtext_engine._normalize_loss_output((plain_mt, {"aux_mt": plain_mt}), has_aux=True)
-    self.assertIs(type(tuple_out.primary_loss), abstract_engine.WeightedMetric)
-    self.assertIs(type(tuple_out.aux_metrics["aux_mt"]), abstract_engine.WeightedMetric)
+    self.assertIs(type(tuple_out.primary_loss), sft_utils.WeightedMetric)
+    self.assertIs(type(tuple_out.aux_metrics["aux_mt"]), sft_utils.WeightedMetric)
     tuple_no_aux = maxtext_engine._normalize_loss_output((plain_mt, {"aux_mt": plain_mt}), has_aux=False)
     self.assertEqual(tuple_no_aux.aux_metrics, {})
 
@@ -3186,7 +3148,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     mock_writer.add_text.assert_not_called()
 
   def test_record_metrics_normalizes_plain_engine_types_weighted_metric(self):
-    """`record_metrics` normalizes plain `engine_types.WeightedMetric` to `abstract_engine.WeightedMetric`."""
+    """`record_metrics` normalizes plain `engine_types.WeightedMetric` to `tunix.sft.utils.WeightedMetric`."""
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     t.with_loss_fn(
         lambda model, *_a, **_kw: engine_types.LossOutput(
@@ -3217,7 +3179,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     t.update()
 
     buf = t.get_metrics(clear_cache=True)
-    self.assertIs(type(buf.weighted_metrics["loss"]), abstract_engine.WeightedMetric)
+    self.assertIs(type(buf.weighted_metrics["loss"]), sft_utils.WeightedMetric)
     np.testing.assert_allclose(buf.weighted_metrics["loss"].unreduced_sum, [2.0, 4.0, 3.0])
     self.assertIs(type(buf.weighted_metrics["sub_mt"]), _MaxTextWeightedMetricSubclass)
     self.assertEqual(buf.weighted_metrics["sub_mt"].tag, "preserved")
@@ -3234,11 +3196,8 @@ from importlib.abc import MetaPathFinder
 sys.path[:] = json.loads(sys.argv[1])
 pkg = sys.argv[2]
 blocked_segments = ("tunix", "vllm", "tpu_raiden", "tpu_sync", "maxtext_utils")
-blocked_modules = (f"{pkg}.abstract_engine",)
 
 def _is_blocked(mod_name: str) -> bool:
-  if any(mod_name == m or mod_name.startswith(f"{m}.") for m in blocked_modules):
-    return True
   return any(
       mod_name == seg
       or mod_name.startswith(f"{seg}.")
@@ -3336,7 +3295,7 @@ for mod in (
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     t.with_loss_fn(
         lambda *args, **kwargs: (
-            abstract_engine.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
+            sft_utils.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
             {},
         )
     )
@@ -3390,16 +3349,16 @@ for mod in (
     """
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     empty = t.get_metrics(clear_cache=True)
-    self.assertIsInstance(empty, abstract_engine.MetricsBuffer)
+    self.assertIsInstance(empty, engine_types.MetricsBuffer)
     self.assertEqual(empty.id, maxtext_engine.EMPTY_METRICS_BUFFER_ID)
     self.assertEmpty(empty.weighted_metrics)
 
     t.record_metrics(
         name="loss",
-        metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.array(4.0), denominator=jnp.array(2.0)),
+        metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array(4.0), denominator=jnp.array(2.0)),
     )
     buf = t.get_metrics(clear_cache=True)
-    self.assertIsInstance(buf, abstract_engine.MetricsBuffer)
+    self.assertIsInstance(buf, engine_types.MetricsBuffer)
     self.assertNotIsInstance(buf, list)
     self.assertIn("loss", buf.weighted_metrics)
     # A real buffer is identified by its train step, so it never collides with the sentinel.
@@ -3500,7 +3459,7 @@ for mod in (
 
     returned = t.with_loss_fn(
         lambda *args, **kwargs: (
-            abstract_engine.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
+            sft_utils.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
             {},
         )
     )
@@ -3524,7 +3483,7 @@ for mod in (
     payload = DummyPayload()
 
     def _loss_fn(model, *args, **kwargs):
-      return abstract_engine.WeightedMetric(
+      return sft_utils.WeightedMetric(
           unreduced_sum=jnp.sum(model.weights[...]) * 8.0,
           denominator=jnp.array(4.0),
       )
@@ -3541,11 +3500,9 @@ for mod in (
     self.assertEmpty(metrics.scalar_metrics)
 
   def test_fwd_bwd_with_tunix_spelled_loss_output(self):
-    """A loss written against Tunix's API behaves identically to the MaxText spelling.
+    """A Tunix loss function returning `tunix.sft.utils.LossOutput` is accepted and reduced.
 
-    `abstract_engine.LossOutput` re-exports `tunix.sft.utils.LossOutput`, so a Tunix
-    loss function such as `algo_core.grpo_loss_fn` is accepted by the same branch. The
-    expected values mirror `test_fwd_bwd_with_loss_output_and_aux_metrics`.
+    The expected values mirror `test_fwd_bwd_with_loss_output_and_aux_metrics`.
     """
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     payload = DummyPayload()
@@ -3579,7 +3536,7 @@ for mod in (
     `unreduced_sum` is 8 * sum(w) = 24.0 over a denominator of 4.0, so the reported loss
     is 6.0 and each gradient element is 8.0 * compute_scale() = 2.0.
     """
-    return abstract_engine.WeightedMetric(unreduced_sum=jnp.sum(model.weights[...]) * 8.0, denominator=jnp.array(4.0))
+    return sft_utils.WeightedMetric(unreduced_sum=jnp.sum(model.weights[...]) * 8.0, denominator=jnp.array(4.0))
 
   def test_enable_lora_is_rejected_instead_of_silently_full_finetuning(self):
     """This engine has no LoRA path, so the flag must fail loudly."""
@@ -3625,7 +3582,7 @@ for mod in (
     self.mock_from_pretrained.return_value = (DummyNNXModel(), self.mock_from_pretrained.return_value[1])
     t = maxtext_engine.MaxTextTrainingEngine(cfg)
     t.with_loss_fn(
-        lambda model, *_a, **_k: abstract_engine.WeightedMetric(
+        lambda model, *_a, **_k: sft_utils.WeightedMetric(
             unreduced_sum=jnp.sum(model.weights[...]) * 256.0, denominator=jnp.array(257.0)
         )
     )
@@ -3647,7 +3604,7 @@ for mod in (
     self.mock_from_pretrained.return_value = (DummyNNXModel(), self.mock_from_pretrained.return_value[1])
     t = maxtext_engine.MaxTextTrainingEngine(cfg)
     t.with_loss_fn(
-        lambda model, *_a, **_k: abstract_engine.WeightedMetric(
+        lambda model, *_a, **_k: sft_utils.WeightedMetric(
             unreduced_sum=jnp.sum(model.weights[...]) * third, denominator=jnp.array(1.0)
         )
     )
@@ -3668,7 +3625,7 @@ for mod in (
     self.mock_from_pretrained.return_value = (DummyNNXModel(), self.mock_from_pretrained.return_value[1])
     t = maxtext_engine.MaxTextTrainingEngine(cfg)
     t.with_loss_fn(
-        lambda model, *_a, **_k: abstract_engine.WeightedMetric(
+        lambda model, *_a, **_k: sft_utils.WeightedMetric(
             unreduced_sum=jnp.sum(model.weights[...]) * self._SCALE, denominator=jnp.array(self._DENOMINATOR)
         )
     )
@@ -3751,7 +3708,7 @@ for mod in (
     self.mock_from_pretrained.return_value = (DummyNNXModel(), self.mock_from_pretrained.return_value[1])
     t = maxtext_engine.MaxTextTrainingEngine(cfg)
     t.with_loss_fn(
-        lambda model, *_a, **_k: abstract_engine.WeightedMetric(
+        lambda model, *_a, **_k: sft_utils.WeightedMetric(
             unreduced_sum=jnp.sum(model.weights[...]), denominator=jnp.array(257.0)
         )
     )
@@ -4068,7 +4025,7 @@ for mod in (
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     t.with_loss_fn(
         lambda *args, **kwargs: (
-            abstract_engine.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
+            sft_utils.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
             {},
         )
     )
@@ -4128,7 +4085,7 @@ for mod in (
     """Inputs land on the engine's own batch shardings, per leaf rank."""
 
     @struct.dataclass(frozen=True, kw_only=True)
-    class ScoringPayload(abstract_engine.TrainerPayload):
+    class ScoringPayload(datatypes.TrainerPayload):
       token_ids: Any
       prompt: Any
       mask: Any
@@ -4390,7 +4347,7 @@ for mod in (
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     t.with_loss_fn(
         lambda *args, **kwargs: (
-            abstract_engine.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
+            sft_utils.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
             {},
         )
     )
@@ -4421,7 +4378,7 @@ for mod in (
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     t.with_loss_fn(
         lambda m, *a, **k: (
-            abstract_engine.WeightedMetric(unreduced_sum=jnp.sum(m.weights[...]), denominator=jnp.array(1.0)),
+            sft_utils.WeightedMetric(unreduced_sum=jnp.sum(m.weights[...]), denominator=jnp.array(1.0)),
             {},
         ),
         has_aux=True,
@@ -4464,7 +4421,7 @@ for mod in (
         t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
         t.with_loss_fn(
             lambda m, *a, **k: (
-                abstract_engine.WeightedMetric(unreduced_sum=jnp.sum(m.weights[...]), denominator=jnp.array(1.0)),
+                sft_utils.WeightedMetric(unreduced_sum=jnp.sum(m.weights[...]), denominator=jnp.array(1.0)),
                 {},
             ),
             has_aux=True,
@@ -4591,7 +4548,7 @@ for mod in (
     ):
       t = maxtext_engine.MaxTextTrainingEngine(cfg)
     t.with_loss_fn(
-        lambda model, *_a, **_k: abstract_engine.WeightedMetric(
+        lambda model, *_a, **_k: sft_utils.WeightedMetric(
             unreduced_sum=jnp.sum(model.big[...] * 2.0) + jnp.sum(model.mid[...] * 3.0) + jnp.sum(model.bias[...]),
             denominator=jnp.array(2.0),
         )
@@ -4678,7 +4635,7 @@ for mod in (
     real_tx = maxtext_engine.optimizers.get_optimizer(cfg_spikes, lambda step: jnp.array(0.05))
     t_spikes = self._multi_leaf_adamw_engine(tx=real_tx, **spike_overrides)
     t_spikes.with_loss_fn(
-        lambda model, _cfg, data, *_a, **_k: abstract_engine.WeightedMetric(
+        lambda model, _cfg, data, *_a, **_k: sft_utils.WeightedMetric(
             unreduced_sum=jnp.mean(data["token_ids"])
             * (jnp.sum(model.big[...] * 2.0) + jnp.sum(model.mid[...] * 3.0) + jnp.sum(model.bias[...])),
             denominator=jnp.array(2.0),
@@ -4876,7 +4833,7 @@ for mod in (
 
     def loss_fn(model, *_args, **_kwargs):
       seen.append(self._rules_and_mesh())
-      return abstract_engine.WeightedMetric(unreduced_sum=jnp.sum(model.weights[...]), denominator=jnp.array(1.0))
+      return sft_utils.WeightedMetric(unreduced_sum=jnp.sum(model.weights[...]), denominator=jnp.array(1.0))
 
     deferred = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     deferred.with_loss_fn(loss_fn)
@@ -4901,7 +4858,7 @@ for mod in (
 
   def _nan_loss_fn(self, model, *_args, **_kwargs):
     """A loss whose gradient is NaN in every element."""
-    return abstract_engine.WeightedMetric(
+    return sft_utils.WeightedMetric(
         unreduced_sum=jnp.sum(model.weights[...]) * jnp.float32(jnp.nan), denominator=jnp.array(1.0)
     )
 
@@ -4970,7 +4927,7 @@ for mod in (
 
     t.with_loss_fn(
         lambda model, _cfg, data, *_a, **_k: (
-            abstract_engine.WeightedMetric(
+            sft_utils.WeightedMetric(
                 unreduced_sum=data["token_ids"][0, 0] * jnp.sum(model.weights[...]),
                 denominator=jnp.array(1.0),
             ),

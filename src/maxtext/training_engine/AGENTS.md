@@ -8,7 +8,7 @@ This directory is undergoing refactoring to turn `MaxTextTrainingEngine` into a 
 * Split `MaxTextTrainingEngine` into three classes with clear ownership:
   * `BaseTrainingEngine`: lean, dependency-free core owning compiled micro-batch step execution (`fwd_bwd`, `accumulate`, `update`, `eval_step`, `fwd_only`), gradient accumulation, sharding/Zero-1, optimizer host offload, and a thin checkpointing seam. It must have **zero** direct or transitive imports/dependencies on `tunix`, `vllm`, or Raiden.
   * `PreTrainingEngine(BaseTrainingEngine)`: pre-training specialization (also free of `tunix`, `vllm`, and Raiden) exposing a minimal step/metrics surface that integrates directly with MaxText's shared pre-training infrastructure.
-  * `RLTrainingEngine(BaseTrainingEngine)`: RL/post-training specialization owning Tunix adapters and `tunix.sft.utils` re-exports (`TunixMaxTextAdapter`, `tunix.sft.utils.LossOutput`, `tunix.sft.utils.WeightedMetric` via `abstract_engine.py`, preserving `test_shared_types_are_tunix_classes`), boundary normalization from `BaseTrainingEngine`'s `tunix`-free weighted-metric structs to `tunix.sft.utils.WeightedMetric`, `MetricsBuffer`/`get_metrics()`, rollout weight conversion and sync (`set_target_state`, `set_rollout_mesh_shapes`, `prepare_weight_sync`, `release_weight_sync`), and conformance to upstream `tunix.rl.train.AbstractTrainer`. Keep `MaxTextTrainingEngine = RLTrainingEngine` as a transitional alias.
+  * `RLTrainingEngine(BaseTrainingEngine)`: RL/post-training specialization owning Tunix adapters and `tunix.sft.utils` / `tunix.rl.common.datatypes` integration (`TunixMaxTextAdapter`, `tunix.sft.utils.LossOutput`, `tunix.sft.utils.WeightedMetric`), boundary normalization from `BaseTrainingEngine`'s `tunix`-free weighted-metric structs to `tunix.sft.utils.WeightedMetric`, `MetricsBuffer`/`get_metrics()`, rollout weight conversion and sync (`set_target_state`, `set_rollout_mesh_shapes`, `prepare_weight_sync`, `release_weight_sync`), and conformance to upstream `tunix.rl.train.AbstractTrainer`. Keep `MaxTextTrainingEngine = RLTrainingEngine` as a transitional alias.
 * Re-parent `AbstractMaxTextEngine` onto `BaseTrainingEngine` so non-GRPO ahead-of-time (XAOT) compilation runs with zero `tunix`, `vllm`, or Raiden dependencies, while keeping GRPO AOT (`grpo_engine_compile.py`) isolated on the RL side.
 
 ### 2. Keep `BaseTrainingEngine` Lean and Reuse Shared MaxText Infrastructure
@@ -20,7 +20,7 @@ Avoid duplicating pre-training subsystems inside `training_engine/`:
 
 ## APIs and Code Structure
 * `RLTrainingEngine` (`MaxTextTrainingEngine`) targets upstream Tunix's `tunix.rl.train.AbstractTrainer` contract. `maxtext_engine_test.py`'s `test_conforms_to_tunix_abstract_trainer` iterates `AbstractTrainer.__abstractmethods__` and reports upstream contract drift as a failing test.
-* Any public API change on `BaseTrainingEngine`, `PreTrainingEngine`, `RLTrainingEngine`, or `AbstractTrainingEngine` must be clearly justified in the PR description.
+* Any public API change on `BaseTrainingEngine`, `PreTrainingEngine`, or `RLTrainingEngine` must be clearly justified in the PR description.
 
 ## Configs
 * Place config flags in the categories that they belong to (e.g., checkpointing settings in `Checkpointing`, rollout-specific settings in `vllm` such as `vllm.rollout_fp8_moe`).

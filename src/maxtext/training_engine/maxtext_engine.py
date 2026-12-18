@@ -48,7 +48,6 @@ from maxtext.integration.vllm.convert_utils import (
 from maxtext.m3.infra import offload as m3_offload
 from maxtext.optimizers import optimizers
 from maxtext.trainers.pre_train import train as maxtext_train
-from maxtext.training_engine import abstract_engine
 from maxtext.training_engine import checkpointing
 from maxtext.training_engine import engine_types
 from maxtext.training_engine import inflight_throttler
@@ -61,6 +60,8 @@ from maxtext.utils import sharding
 from maxtext.utils import train_utils
 import numpy as np
 from orbax.checkpoint import v1 as ocp
+from tunix.rl.common import datatypes
+from tunix.sft import utils as sft_utils
 
 # `id` of the empty buffer `get_metrics` returns when no metrics have been recorded.
 # Mirrors Tunix's `PeftTrainer.get_metrics`, which returns `MetricsBuffer(id=-1)` in the
@@ -360,14 +361,14 @@ def _zero1_sharding(mesh: Any, aval: Any, base: jax.sharding.NamedSharding | Non
 
 
 def _to_tunix_weighted_metric(value: Any) -> Any:
-  """Converts plain `engine_types.WeightedMetric` to `abstract_engine.WeightedMetric`.
+  """Converts plain `engine_types.WeightedMetric` to `tunix.sft.utils.WeightedMetric`.
 
-  Preserves `abstract_engine.WeightedMetric` and all `WeightedMetric` subclasses
+  Preserves `tunix.sft.utils.WeightedMetric` and all `WeightedMetric` subclasses
   (both Tunix and MaxText) untouched. Inspects Python types only so it is safe
   during `jax.jit` tracing.
   """
   if type(value) is engine_types.WeightedMetric:  # pylint: disable=unidiomatic-typecheck
-    return abstract_engine.WeightedMetric(
+    return sft_utils.WeightedMetric(
         unreduced_sum=value.unreduced_sum,
         denominator=value.denominator,
         eps=value.eps,
@@ -384,10 +385,10 @@ def _normalize_aux_metrics(aux: Mapping[str, Any]) -> dict[str, Any]:
   }
 
 
-def _normalize_loss_output(out: Any, has_aux: bool) -> abstract_engine.LossOutput:
-  """Normalizes whatever a loss function returned into `abstract_engine.LossOutput`.
+def _normalize_loss_output(out: Any, has_aux: bool) -> sft_utils.LossOutput:
+  """Normalizes whatever a loss function returned into `tunix.sft.utils.LossOutput`.
 
-  Shared by the training and evaluation kernels. Accepts both `abstract_engine`
+  Shared by the training and evaluation kernels. Accepts both `tunix.sft.utils`
   (Tunix) and `engine_types` (MaxText) `LossOutput`/`WeightedMetric` instances
   as well as 2-element `(loss, aux)` tuples.
 
@@ -397,22 +398,22 @@ def _normalize_loss_output(out: Any, has_aux: bool) -> abstract_engine.LossOutpu
       auxiliary output worth recording.
 
   Returns:
-    The equivalent `abstract_engine.LossOutput`.
+    The equivalent `tunix.sft.utils.LossOutput`.
 
   Raises:
     TypeError: If `out` matches none of the accepted shapes.
   """
-  if isinstance(out, (abstract_engine.LossOutput, engine_types.LossOutput)):
+  if isinstance(out, (sft_utils.LossOutput, engine_types.LossOutput)):
     aux_metrics = _normalize_aux_metrics(out.aux_metrics) if isinstance(out.aux_metrics, Mapping) else out.aux_metrics
-    return abstract_engine.LossOutput(
+    return sft_utils.LossOutput(
         primary_loss=_to_tunix_weighted_metric(out.primary_loss),
         aux_metrics=aux_metrics,
     )
-  if isinstance(out, abstract_engine.WeightedMetric) or engine_types.is_weighted_metric(out):
-    return abstract_engine.LossOutput(primary_loss=_to_tunix_weighted_metric(out), aux_metrics={})
+  if isinstance(out, sft_utils.WeightedMetric) or engine_types.is_weighted_metric(out):
+    return sft_utils.LossOutput(primary_loss=_to_tunix_weighted_metric(out), aux_metrics={})
   if isinstance(out, (tuple, list)) and len(out) == 2:
     loss_val, aux = out
-    if isinstance(loss_val, abstract_engine.WeightedMetric) or engine_types.is_weighted_metric(loss_val):
+    if isinstance(loss_val, sft_utils.WeightedMetric) or engine_types.is_weighted_metric(loss_val):
       primary_loss = _to_tunix_weighted_metric(loss_val)
     elif isinstance(aux, dict) and "xent_sum" in aux and "total_weights" in aux:
       # `maxtext_train.loss_fn` (`src/maxtext/trainers/pre_train/train.py`) is shared with the
@@ -425,7 +426,7 @@ def _normalize_loss_output(out: Any, has_aux: bool) -> abstract_engine.LossOutpu
           for key in ("moe_lb_loss", "indexer_loss", "mtp_loss")
           if aux.get(key) is not None
       )
-      primary_loss = abstract_engine.WeightedMetric(
+      primary_loss = sft_utils.WeightedMetric(
           unreduced_sum=aux["xent_sum"] + aux_loss * jnp.asarray(aux["total_weights"], jnp.float32),
           denominator=aux["total_weights"],
       )
@@ -437,13 +438,13 @@ def _normalize_loss_output(out: Any, has_aux: bool) -> abstract_engine.LossOutpu
       )
 
     aux_metrics = _normalize_aux_metrics(aux) if (has_aux and isinstance(aux, dict)) else {}
-    return abstract_engine.LossOutput(
+    return sft_utils.LossOutput(
         primary_loss=primary_loss,
         aux_metrics=aux_metrics,
     )
   raise TypeError(
       f"Unsupported return type from loss function: {type(out)}. "
-      "Expected abstract_engine.LossOutput, abstract_engine.WeightedMetric, "
+      "Expected LossOutput, WeightedMetric, "
       "or a 2-element tuple/list: (loss, aux_metrics)."
   )
 
@@ -629,7 +630,7 @@ def _filter_aligned_patch_capacity_fn(
   return _guarded
 
 
-class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
+class MaxTextTrainingEngine:
   """Concrete trainer wrapping MaxText single-step SPMD execution for NNX models."""
 
   def __init__(
@@ -1035,7 +1036,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
         graphdef: Any,
         params: Any,
         rest: Any,
-        payload: abstract_engine.TrainerPayload,
+        payload: datatypes.TrainerPayload,
     ) -> Any:
       mdl = nnx.merge(graphdef, params, rest, copy=True)
       mdl.eval()
@@ -1978,7 +1979,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
 
   def compile(
       self,
-      dummy_data: abstract_engine.TrainerPayload | None = None,
+      dummy_data: datatypes.TrainerPayload | None = None,
       compiler_options: dict[str, Any] | None = None,
   ) -> None:
     """Precompiles `fwd_bwd`, `accumulate`, `update`, and `eval` ahead of time when `dummy_data` is given.
@@ -1995,7 +1996,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
       )
       return
 
-    if isinstance(dummy_data, abstract_engine.RLTrainerPayload):
+    if isinstance(dummy_data, datatypes.RLTrainerPayload):
       # Keep lazy: Tunix-free unit tests (e.g. model_sharding_test) import this module without tunix.rl.train.
       from tunix.rl.train import abstract_trainer  # pylint: disable=import-outside-toplevel
 
@@ -2006,7 +2007,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
 
   def compile_kernels(
       self,
-      dummy_data: abstract_engine.TrainerPayload,
+      dummy_data: datatypes.TrainerPayload,
       compiler_options: dict[str, Any] | None = None,
   ) -> dict[str, jax.stages.Compiled]:
     """Lowers and compiles every kernel, returning the executables without installing them."""
@@ -2029,7 +2030,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     """Turns dynamic batch leaves into `ShapeDtypeStruct`s on the engine's input data shardings."""
     return jax.tree.map(to_aval, dynamic_batch, self._batch_data_shardings(dynamic_batch))
 
-  def _lower_kernels(self, dummy_data: abstract_engine.TrainerPayload) -> dict[str, jax.stages.Lowered]:
+  def _lower_kernels(self, dummy_data: datatypes.TrainerPayload) -> dict[str, jax.stages.Lowered]:
     """Lowers `fwd_bwd`, `accumulate`, and `update` from a sample payload without running XLA."""
     if dummy_data is None:
       raise ValueError(
@@ -2052,7 +2053,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     return treedef.unflatten([next(cast) if is_uncast else g for g, is_uncast in zip(leaves, uncast)])
 
   @_profiled_step("fwd_bwd", control_profile=True)
-  def fwd_bwd(self, payload: abstract_engine.TrainerPayload) -> jax.Array:
+  def fwd_bwd(self, payload: datatypes.TrainerPayload) -> jax.Array:
     """Executes a micro-batch forward-backward pass and accumulates gradients.
 
     Args:
@@ -2179,7 +2180,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
         self._metrics_logger.write_metrics(buffer, mode=metrics_module.Mode.EVAL)
       self._eval_metrics_recorder.cleanup()
 
-  def eval_step(self, payload: abstract_engine.TrainerPayload) -> None:
+  def eval_step(self, payload: datatypes.TrainerPayload) -> None:
     """Prepares inputs, runs the evaluation, and logs eval metrics.
 
     Callers should bracket a sequence of eval_step calls with eval_context() so that the metrics
@@ -2222,7 +2223,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
   def _compile_fwd_only_for_batch(
       self,
       model: nnx.Module,
-      payload: abstract_engine.TrainerPayload,
+      payload: datatypes.TrainerPayload,
       signature: Any,
   ) -> None:
     """JIT-compiles the forward-only kernel for a single payload signature."""
@@ -2256,7 +2257,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     )
     self._compiled_fwd_only_signature = signature
 
-  def fwd_only(self, payload: abstract_engine.TrainerPayload) -> Any:
+  def fwd_only(self, payload: datatypes.TrainerPayload) -> Any:
     """Read-only: runs the registered `with_fwd_only_fn` callback on `payload`.
 
     Strips host `metadata` from `payload`, shards array leaves onto the
@@ -2445,12 +2446,12 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
             aggregation_fn=aggregation_fn,
         )
 
-  def get_metrics(self, clear_cache: bool = True) -> abstract_engine.MetricsBuffer:
+  def get_metrics(self, clear_cache: bool = True) -> engine_types.MetricsBuffer:
     """Returns the most recent step's metrics materialized on host.
 
-    One buffer accumulates per train step. Both this engine's own abstract interface and
-    Tunix's `AbstractTrainer` declare a single buffer, so callers that want every step
-    must reach for `MetricsRecorder.get_metrics_history` instead.
+    One buffer accumulates per train step. Tunix's `AbstractTrainer` declares a
+    single buffer, so callers that want every step must reach for
+    `MetricsRecorder.get_metrics_history` instead.
 
     Args:
       clear_cache: Whether to reset cached metrics after retrieval.
@@ -2465,7 +2466,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     """
     history = self._metrics_recorder.get_metrics_history(clear_cache=clear_cache)
     if not history:
-      return abstract_engine.MetricsBuffer(id=EMPTY_METRICS_BUFFER_ID)
+      return engine_types.MetricsBuffer(id=EMPTY_METRICS_BUFFER_ID)
     if len(history) > 1:
       # Returning only the newest would otherwise drop the rest without a word, which is
       # the silent-loss pattern that produced the fabricated 0.0 in the parity harness.
@@ -2479,7 +2480,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     buf = history[-1]
     weighted_host, scalar_host = jax.device_get((dict(buf.weighted_metrics), dict(buf.scalar_metrics)))
     mode = str(buf.mode.value) if isinstance(buf.mode, enum.Enum) else str(buf.mode)
-    return abstract_engine.MetricsBuffer(
+    return engine_types.MetricsBuffer(
         id=buf.id,
         weighted_metrics=weighted_host,
         scalar_metrics=scalar_host,

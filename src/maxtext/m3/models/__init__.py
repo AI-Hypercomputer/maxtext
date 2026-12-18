@@ -30,7 +30,6 @@ serving mesh with `ServingSharding` and `PagedAttentionKernel`.
 """
 
 from collections.abc import Callable
-import dataclasses
 import importlib
 import sys
 
@@ -44,6 +43,7 @@ from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.models.model_config import ModelConfig
 from maxtext.m3.models.qwen3_8_flash_next import modeling_qwen3_8_flash_next  # pylint: disable=no-name-in-module
 from maxtext.m3.models.registry import MODEL_GARDEN_REGISTRY, get_model_config
+from maxtext.training_engine import engine_types
 
 
 def create_glm5_3_flash_model(config, mesh=None, *, rngs, **kwargs):
@@ -294,27 +294,6 @@ def configure_granitemoe_engine(engine):
   return utils_granitemoe.configure_granitemoe_engine(engine)
 
 
-# A pytree, like the Tunix `WeightedMetric` it stands in for, so loss functions can return it from `jax.jit`.
-@jax.tree_util.register_dataclass
-@dataclasses.dataclass(frozen=True)
-class _FallbackWeightedMetric:
-  """Fallback WeightedMetric container used when the post-training engine bundle is absent."""
-
-  unreduced_sum: jax.Array
-  denominator: jax.Array
-
-
-def _resolve_weighted_metric_cls():
-  """Resolves canonical MaxTextTrainingEngine `WeightedMetric`, falling back cleanly in base-only installs."""
-  # pylint: disable=g-import-not-at-top,import-outside-toplevel
-  try:
-    from maxtext.training_engine import abstract_engine
-
-    return abstract_engine.WeightedMetric
-  except ImportError:
-    return _FallbackWeightedMetric
-
-
 def qwen3_8_engine_loss_fn(
     model,
     config,
@@ -326,7 +305,6 @@ def qwen3_8_engine_loss_fn(
 ):
   """`MaxTextTrainingEngine` loss adapter computing CE, router load-balancing, and train-only MTP losses."""
   del dropout_rng, params
-  metric_cls = _resolve_weighted_metric_cls()
   inputs = data["inputs"]
   targets = data["targets"]
   targets_seg = data.get("targets_segmentation")
@@ -382,7 +360,7 @@ def qwen3_8_engine_loss_fn(
   if "mtp_loss" in metrics:
     aux["mtp_loss"] = metrics["mtp_loss"]
   return (
-      metric_cls(
+      engine_types.WeightedMetric(
           unreduced_sum=(total_loss * total_weights).astype(jnp.float32),
           denominator=total_weights,
       ),
