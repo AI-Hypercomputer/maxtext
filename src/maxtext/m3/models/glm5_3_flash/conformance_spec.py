@@ -32,15 +32,15 @@ _SEQ_LEN = 8
 _ROW1_VALID_LEN = 7
 _VOCAB_SIZE = 256
 _NUM_SCANNED_BLOCKS = 2
-# TODO(yaoyuchen): Make threshold configurable via flag/input (default 128).
+# TODO: Make threshold configurable via flag/input (default 128).
 # Covers all non-APE 2-D+ weights ((64, 2) b_proj/weights_proj, (32, 1, 4)
 # conv1d); APE (2, 16)=32 is unsharded.
 _MIN_SHARDED_PARAM_ELEMENTS = 128
 _EXPERT_WEIGHT_PATTERNS = (r"\.mlp\.experts\.(gate_up_proj|down_proj)$",)
-# TODO(yaoyuchen): Make threshold configurable via flag/user input defaulting
+# TODO: Make threshold configurable via flag/user input defaulting
 # to 5e-2.
 _BF16_ATOL = 5e-2
-# TODO(yaoyuchen): Make threshold configurable via flag/user input defaulting
+# TODO: Make threshold configurable via flag/user input defaulting
 # to 5e-2.
 _BF16_RTOL = 5e-2
 # Scales synthetic lecun_normal residual output projections (std ~ 0.125) down

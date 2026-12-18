@@ -256,7 +256,7 @@ def vision_sft_preprocessing_pipeline(
           pad_id=pad_id,
       )
   )
-  # TODO(aireenmei, hengtaoguo): support packing
+  # TODO: support packing
   operations.append(
       input_pipeline_utils.PadOrTrimToMaxLength(
           config.max_target_length,

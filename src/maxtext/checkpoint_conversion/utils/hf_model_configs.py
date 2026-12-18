@@ -1110,7 +1110,7 @@ deepseek32_671b_dict = {
 }
 
 
-# TODO(shuningjin): replace with DeepseekV32Config when available in transformers library
+# TODO: replace with DeepseekV32Config when available in transformers library
 class DeepseekV32Config(PTConfig):  # pyrefly: ignore[invalid-inheritance]
   model_type = "deepseek_v32"
 
@@ -1230,7 +1230,7 @@ deepseek4_284b_dict = {
 }
 
 
-# TODO(shuningjin): replace with DeepseekV4Config when available in transformers library
+# TODO: replace with DeepseekV4Config when available in transformers library
 class DeepseekV4Config(PTConfig):  # pyrefly: ignore[invalid-inheritance]
   model_type = "deepseek_v4"
 
@@ -1765,7 +1765,7 @@ gpt_oss_120b_config = transformers.GptOssConfig(**gpt_oss_120b_dict)  # pyrefly:
 
 
 qwen3_omni_30b_a3b_config = transformers.Qwen3OmniMoeConfig(
-    # TODO(hengtaoguo): Pure-text Omni model, need to fill in visual/audio/code2wav parts
+    # TODO: Pure-text Omni model, need to fill in visual/audio/code2wav parts
     architectures=["Qwen3OmniMoeForConditionalGeneration"],
     thinker_config={
         "text_config": {

@@ -99,7 +99,7 @@ class KVCache(BaseCache):
       self,
       max_prefill_length: int,
       max_target_length: int,
-      # TODO(bvandermoon): Can we get batch, key_seq_len, value_seq_len, key_heads,
+      # TODO: Can we get batch, key_seq_len, value_seq_len, key_heads,
       # and value_heads from key/value after migrating Attention to NNX?
       batch: int,
       key_seq_len: int,
@@ -988,7 +988,7 @@ class MlaKVCache(KVCache):
       self,
       max_prefill_length: int,
       max_target_length: int,
-      # TODO(bvandermoon): Can we get batch, key_seq_len, value_seq_len,
+      # TODO: Can we get batch, key_seq_len, value_seq_len,
       # key_head_size, value_head_size, key_heads, and value_heads from
       # key/value after migrating Attention to NNX?
       batch: int,

@@ -347,7 +347,7 @@ def validate_keys(keys):
       assert keys[
           "sft_train_on_completion_only"
       ], "In multimodal SFT (use_multimodal=True, use_sft=True), sft_train_on_completion_only must be set to True"
-      # TODO(aireenmei, hengtaoguo): support packing
+      # TODO: support packing
       assert not keys["packing"], "In multimodal SFT (use_multimodal=True, use_sft=True), packing is not supported yet"
 
   if keys["decoder_block"] == "llama4":

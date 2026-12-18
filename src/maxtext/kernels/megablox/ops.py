@@ -99,7 +99,7 @@ def gmm(
     weight_gather_axes: List[Tuple[str, int]] | None = None,
     lhs_vma_axes: tuple = tuple(),
     rhs_vma_axes: tuple = tuple(),
-    # TODO(amandaliang): get rid of the qwix_rule in favor of Qwix's interception feature
+    # TODO: get rid of the qwix_rule in favor of Qwix's interception feature
     qwix_rule: qwix.QtRule | None = None,
     use_manual_quantization: bool = False,  # used in batchsplit
     use_gmm_v2: bool = False,

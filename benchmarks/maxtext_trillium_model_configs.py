@@ -19,9 +19,9 @@ from benchmarks.benchmark_utils import MaxTextModel, _add_to_model_dictionary
 from benchmarks import xla_flags_library
 from benchmarks.globals import MAXTEXT_ASSETS_ROOT
 
-# TODO(vbarr@) Abstract software features like checkpointing,
+# TODO: Abstract software features like checkpointing,
 # real data / synthetic data out of this config
-# TODO(vbarr@) Make slice dependent configurations to allow for a model's tuning
+# TODO: Make slice dependent configurations to allow for a model's tuning
 # to adjust at scales.
 
 # The minimum set of tuning params required for pathways. Does not include

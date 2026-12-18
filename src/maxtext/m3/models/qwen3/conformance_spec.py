@@ -27,10 +27,10 @@ from tests.unit.m3.conformance import spec
 _BATCH_SIZE = 2
 _SEQ_LEN = 8
 _VOCAB_SIZE = 256
-# TODO(yaoyuchen): Make threshold configurable via flag/user input defaulting
+# TODO: Make threshold configurable via flag/user input defaulting
 # to 5e-2.
 _BF16_ATOL = 5e-2
-# TODO(yaoyuchen): Make threshold configurable via flag/user input defaulting
+# TODO: Make threshold configurable via flag/user input defaulting
 # to 5e-2.
 _BF16_RTOL = 5e-2
 

@@ -1259,7 +1259,7 @@ class _PaddedElasticIterator(ElasticIterator):
     super().set_state({"global_next_index": steps * self._global_batch_size})
 
 
-# TODO(aireenmei): Remove _IterDatasetElasticIterator once Grain fixes ElasticIterator.close().
+# TODO: Remove _IterDatasetElasticIterator once Grain fixes ElasticIterator.close().
 class _IterDatasetElasticIterator(ElasticIterator):
   """`ElasticIterator` over an IterDataset whose `close` closes the base iterator."""
 
@@ -1269,7 +1269,7 @@ class _IterDatasetElasticIterator(ElasticIterator):
       it.close()
 
 
-# TODO(aireenmei): Remove _DropRemainderElasticIterator once Grain supports drop_remainder=True on
+# TODO: Remove _DropRemainderElasticIterator once Grain supports drop_remainder=True on
 # ElasticIterDatasetIterator.
 class _DropRemainderElasticIterator(_IterDatasetElasticIterator):
   """`ElasticIterator` over an IterDataset that ends at a partial batch, as the MapDataset form does.

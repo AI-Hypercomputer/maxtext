@@ -477,7 +477,7 @@ def _replicate_indivisible_mqa_kv_head_axis(
   return axis_names_kv
 
 
-# TODO(agagik): change splash_attention_mask._ComputableMask to be non protected
+# TODO: change splash_attention_mask._ComputableMask to be non protected
 class ChunkedCausalMask(splash_attention_mask._ComputableMask):  # pylint: disable=protected-access
   """Lazy chunked causal mask.
 

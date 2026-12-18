@@ -33,23 +33,23 @@ from tests.unit.m3.conformance import spec
 import numpy as np
 import optax
 
-# TODO(yaoyuchen): Make threshold configurable via flag/user input defaulting
+# TODO: Make threshold configurable via flag/user input defaulting
 # to 1e-5.
 _FP32_TOL = 1e-5
-# TODO(yaoyuchen): Make threshold configurable via flag/user input defaulting
+# TODO: Make threshold configurable via flag/user input defaulting
 # to 1e-7.
 _AUX_FLOOR = 1e-7
-# TODO(yaoyuchen): Make threshold configurable via flag/user input defaulting to 4.
+# TODO: Make threshold configurable via flag/user input defaulting to 4.
 _DRIVER_MESH_DEVICES = 4
-# TODO(yaoyuchen): Make threshold configurable via flag/user input defaulting to 8.
+# TODO: Make threshold configurable via flag/user input defaulting to 8.
 _EP_3AXIS_MESH_DEVICES = 8
-# TODO(yaoyuchen): Make threshold configurable via flag/user input defaulting to 64.
+# TODO: Make threshold configurable via flag/user input defaulting to 64.
 _MAX_POST_SPLIT_CACHE_ENTRIES = 64
-# TODO(yaoyuchen): Make threshold configurable via flag/user input defaulting to 1e-3.
+# TODO: Make threshold configurable via flag/user input defaulting to 1e-3.
 _OPT_LEARNING_RATE = 1e-3
-# TODO(yaoyuchen): Make threshold configurable via flag/user input defaulting to 0.1.
+# TODO: Make threshold configurable via flag/user input defaulting to 0.1.
 _OPT_WEIGHT_DECAY = 0.1
-# TODO(yaoyuchen): Make threshold configurable via flag/user input defaulting to 2.
+# TODO: Make threshold configurable via flag/user input defaulting to 2.
 _OPT_STEPS = 2
 _DRIVER_MESH_ICI = {"data": 1, "fsdp": 2, "tensor": 2, "expert": 1}
 _EP_2AXIS_MESH_ICI = {"data": 1, "fsdp": 2, "tensor": 1, "expert": 2}

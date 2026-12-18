@@ -641,7 +641,7 @@ def setup_train_loop(config, recorder, devices=None, elastic_retry_cache=None, m
             ),
         )
 
-    # TODO(aireenmei, hengtaoguo): support sharding in vit for multimodal
+    # TODO: support sharding in vit for multimodal
     if not config.using_pipeline_parallelism and not config.use_multimodal:
       # The vocab tensor(s) of shape [vocab, embed] (and transpose) are not sharded by stage
       sharding.assert_params_sufficiently_sharded(state_params, mesh, config.sharding_tolerance)

@@ -3623,7 +3623,7 @@ class Qwen3_8BackboneTest(_SingleDeviceMeshTestCase):
     # ~0.2. Exact cross-path logic is covered by the fp32 parity test above; here
     # bound the element-wise and mean error so gross bf16 regressions still fail
     # without depending on exact fusion decisions.
-    # TODO(chengnuojin): Follow up with the XLA team on the bf16 drift introduced by the
+    # TODO: Follow up with the XLA team on the bf16 drift introduced by the
     # ReshapeMover change that keeps data-reordering rearranges before widening converts,
     # and tighten these bounds again if it is resolved.
     out_u32, out_s32 = np.asarray(out_u, np.float32), np.asarray(out_s, np.float32)

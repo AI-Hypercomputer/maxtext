@@ -1219,7 +1219,7 @@ class GrainElasticEvalBatchingTest(_GrainArrayRecordSetup, unittest.TestCase):
         # ahead: before the packer emits a row it reads the record that no longer fits, the shard states count that
         # record as read, and a restore starts with an empty packer. The packer then groups the following records
         # into rows differently, so the restored batch is only checked to differ from the one read before the save.
-        # TODO(aireenmei): Also save each data-loading host's full iterator state (`get_state`), which restores the
+        # TODO: Also save each data-loading host's full iterator state (`get_state`), which restores the
         # packer, and restore from it when the number of hosts is unchanged, so that packing continues exactly too.
         restored_batch = next(train_iters[1])["targets"]
         if packing:
@@ -1268,7 +1268,7 @@ class GrainElasticEvalBatchingTest(_GrainArrayRecordSetup, unittest.TestCase):
     self.assertEqual({k: v.shape for k, v in batch.items()}, {k: expected_shape for k in batch})
 
 
-# TODO(aireenmei): Migrate this test to XLML
+# TODO: Migrate this test to XLML
 @pytest.mark.skip(reason="Flaky test")
 class GrainArrayRecordAutoTuneTest(_GrainArrayRecordSetup, GrainBaseProcessingTest, unittest.TestCase):
   """Test grain data processing with auto-tuning enabled (grain_worker_count=-1)."""

@@ -309,7 +309,7 @@ class ToNNX(Module):
     if updates:
       nnx_attrs = linen_vars_to_nnx_attrs(updates)
       # nnx.update(self, nnx_attrs)
-      # TODO(cgarciae): ideally we just do an update but currently dictionaries don't allow
+      # TODO: ideally we just do an update but currently dictionaries don't allow
       # insertion of new keys, we need to enable this in NNX to simplify the code below
       # to the simple nnx.update(self, nnx_attrs) above.
       for attr_name, value in nnx_attrs.items():

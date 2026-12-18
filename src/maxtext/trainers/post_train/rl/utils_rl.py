@@ -653,7 +653,7 @@ def get_optimizer(tmvp_config: Any, model: Any = None) -> optax.GradientTransfor
   # inject_hyperparams reruns make_optimizer inside jit, so read the model once here.
   frozen_paths = optimizers.untrainable_paths(model)
 
-  # TODO: @mazumdera: try optimizer offloading with adamw
+  # TODO: try optimizer offloading with adamw
   # Add gradient clipping if specified
   # Grad clipping to prevent large gradients. We find this
   # important to keep KL divergence in check.

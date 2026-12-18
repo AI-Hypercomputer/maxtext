@@ -72,7 +72,7 @@ Params = Any
 PRNGKeyType = Any
 
 
-# TODO(yuyanpeng): Should import ExistingPrefix from jetstream.engine.engine_api
+# TODO: Should import ExistingPrefix from jetstream.engine.engine_api
 @struct.dataclass
 class ExistingPrefix:
   """Represents a prefix that has already been processed."""
@@ -710,7 +710,7 @@ class MaxEngine(_BaseEngine):  # pyrefly: ignore[invalid-inheritance]
         raise ValueError("Using chunked prefill is needed for existing_prefix.")
       # NNX threads existing_prefix.cache via the nnx_cache local below.
       start_position = existing_prefix.common_prefix_tokens.shape[0]
-      # TODO(yuyanpeng): rename previous_chunk
+      # TODO: rename previous_chunk
       previous_chunk = jnp.expand_dims(existing_prefix.common_prefix_tokens, 0)
 
     full_true_length = start_position + true_length

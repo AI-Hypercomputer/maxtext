@@ -957,7 +957,7 @@ def ctk_benchmark_runner(
           disruption_configs=wl_config.disruption_configs,
       )
 
-  # TODO(@vbarr) Support batch workloads.
+  # TODO: Support batch workloads.
   for workload_name, workload_cmd in zip(workload_names, workload_cmds):
     # Starts the workloads, but does not wait for the workloads to complete.
     return_code = run_command_with_updates(workload_cmd, workload_name)

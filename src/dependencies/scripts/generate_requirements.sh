@@ -122,7 +122,7 @@ elif [[ "$BASE_REQUIREMENTS" == *post-train* ]]; then
   # MaxText temporarily requires grain-nightly instead of grain. Tunix's
   # dependency list asks for grain, a different PyPI package that installs the
   # same `grain` module, so drop that line to keep only one of them in the lock.
-  # TODO(aireenmei): Remove this filter once MaxText is back on stable grain.
+  # TODO: Remove this filter once MaxText is back on stable grain.
   {
     expand_requirements "$BASE_REQUIREMENTS"
     curl -fsSL "https://raw.githubusercontent.com/google/tunix/${TUNIX_COMMIT}/pyproject.toml" \

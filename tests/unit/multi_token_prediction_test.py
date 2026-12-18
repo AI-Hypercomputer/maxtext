@@ -118,7 +118,7 @@ class MultiTokenPredictionLayerTest(unittest.TestCase):
         expected_output_shape,
         f"Expected output shape {expected_output_shape}, but got {output_hidden_state.shape}",
     )
-    # TODO(@parambole) to check the fixed inputs in the unit test with expected values
+    # TODO: to check the fixed inputs in the unit test with expected values
     # Check dtype
     self.assertEqual(
         output_hidden_state.dtype,

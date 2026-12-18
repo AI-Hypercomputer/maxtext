@@ -1773,7 +1773,7 @@ class ComputeQwen3OmniPositions(grain.MapTransform):
     # Call the standalone get_rope_index function from multimodal_utils
     from maxtext.multimodal import processor_qwen3_omni  # pylint: disable=import-outside-toplevel
 
-    # TODO(jfacevedo/hengtaoguo): Now get_rope_index is Qwen3-Omni specific. We should generalize it for other models
+    # TODO: Now get_rope_index is Qwen3-Omni specific. We should generalize it for other models
     position_ids, mrope_position_deltas = processor_qwen3_omni.get_rope_index(
         input_ids=input_ids,
         image_grid_thw=image_grid_thw,

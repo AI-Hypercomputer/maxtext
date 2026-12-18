@@ -1138,7 +1138,7 @@ class NNXCircularPipeline(PipelineBase):
       repeat_weights,
       physical_partition_spec,
       axes_to_gather=("fsdp", "fsdp_transpose", "context", "expert"),
-      # TODO (chengnuojin) set use_shardmap=true after JAX >= 10.0.0 and use all_gather(..., to='invarying')
+      # TODO: set use_shardmap=true after JAX >= 10.0.0 and use all_gather(..., to='invarying')
       use_shardmap=False,  # using shardmap produces additional reduce-scatter in backward pass
   ):
     """Executes the FSDP-like all-gathers to fully materialize a block of weights for the BSW."""

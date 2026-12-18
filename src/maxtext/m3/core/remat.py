@@ -14,7 +14,7 @@
 
 """Plain-JAX rematerialization policy helpers and loop-barrier utilities."""
 
-# TODO(bvandermoon): Rematerialization is a performance transform, not modeling
+# TODO: Rematerialization is a performance transform, not modeling
 # logic -- models should only carry `checkpoint_name` tags. `m3/core/remat.py`
 # and model `set_remat` hooks are temporary until GLM-5.3, GraniteMoE, and
 # Qwen3.8 hand-rolled `jax.lax.scan` loops migrate into `m3/infra/scan.py`;

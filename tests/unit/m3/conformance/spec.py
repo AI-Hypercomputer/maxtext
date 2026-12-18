@@ -24,13 +24,13 @@ from flax import nnx
 import jax
 
 _SCAN_MODES = ((False, "none"), (False, "full"), (True, "none"), (True, "full"))
-# TODO(yaoyuchen): Make threshold configurable via flag/user input defaulting
+# TODO: Make threshold configurable via flag/user input defaulting
 # to 256.
 _DEFAULT_MIN_SHARDED_PARAM_ELEMENTS = 256
-# TODO(yaoyuchen): Make threshold configurable via flag/user input defaulting
+# TODO: Make threshold configurable via flag/user input defaulting
 # to 5e-2.
 _DEFAULT_BF16_ATOL = 5e-2
-# TODO(yaoyuchen): Make threshold configurable via flag/user input defaulting
+# TODO: Make threshold configurable via flag/user input defaulting
 # to 5e-2.
 _DEFAULT_BF16_RTOL = 5e-2
 _DEFAULT_FULL_SCALE_TOPOLOGIES: tuple[tuple[str, Mapping[str, int]], ...] = (

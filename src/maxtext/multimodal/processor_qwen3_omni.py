@@ -806,7 +806,7 @@ def preprocess_mm_data_qwen3_omni(config):
     processor_outputs.num_videos = 1  # Only one video for now.
 
   if config.video_path and config.use_audio_in_video:
-    # TODO(hengtaoguo): add support for separate audio files. Now only extract audio from video files.
+    # TODO: add support for separate audio files. Now only extract audio from video files.
     mt_audio = mm_utils.load_audio(config.video_path, sample_rate=SAMPLE_RATE)
     mt_audio, mt_audio_mask = pre_process_audio_qwen3_omni(mt_audio)
     processor_outputs.audio_values = mt_audio

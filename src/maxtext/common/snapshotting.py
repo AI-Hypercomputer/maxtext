@@ -91,7 +91,7 @@ def reset_snapshotter(snapshotter: Snapshotter) -> Snapshotter:
     The snapshotter for the next attempt.
   """
   new_snapshotter = Snapshotter(replica_axis_index=snapshotter.replica_axis_index)
-  # TODO(abhinavsing): Ask Orbax for a public API to reset and reuse a `Snapshotter` in place (e.g.
+  # TODO: Ask Orbax for a public API to reset and reuse a `Snapshotter` in place (e.g.
   # `Snapshotter.reset()`), and use it here. `Snapshotter.latest` only exposes the step, not the pinned arrays, and
   # `load()` consumes them onto devices, so the only way today to hand the last completed snapshot to a fresh worker
   # is to copy its private `_latest_snapshot` under its `_lock`. Both are private fields of an experimental module:
@@ -120,7 +120,7 @@ def wait_for_snapshot(snapshotter: Snapshotter, step: int) -> bool:
 
   A save that failed or was skipped still drains the queue, so this returns promptly with False in those cases.
 
-  TODO(abhinavsing): `Snapshotter.join` has no timeout. A worker blocked in `block_until_ready` on buffers of a
+  TODO: `Snapshotter.join` has no timeout. A worker blocked in `block_until_ready` on buffers of a
   slice that went away would hold this for ever if that call hangs rather than raises; ask Orbax for
   `join(timeout=...)`, and for the worker to survive exceptions other than `JaxRuntimeError`/`RuntimeError`.
 
@@ -273,7 +273,7 @@ def should_save_snapshot(config, step: int, checkpoint_manager) -> bool:
   """
   if step % config.elastic_snapshot_interval != 0:
     return False
-  # TODO(abhinavsing): Support snapshotting and checkpointing concurrently so that background checkpoint saves do not
+  # TODO: Support snapshotting and checkpointing concurrently so that background checkpoint saves do not
   # block periodic snapshots.
   if checkpoint_manager is not None and checkpointing.is_saving_in_progress(checkpoint_manager):
     max_logging.log(f"Skipping the in-memory snapshot at step {step} because a checkpoint save is in progress.")
@@ -365,7 +365,7 @@ def should_restore_snapshot(snapshotter: Snapshotter | None, checkpoint_manager)
   if checkpoint_manager is None:
     return True
   checkpoint_step = checkpointing.latest_step(checkpoint_manager)
-  # TODO(abhinavsing): Revisit whether a slightly older snapshot (e.g. a few steps behind the latest checkpoint) is
+  # TODO: Revisit whether a slightly older snapshot (e.g. a few steps behind the latest checkpoint) is
   # still faster to restore and replay than loading the checkpoint from storage.
   if checkpoint_step is not None and checkpoint_step > snapshot_step:
     max_logging.log(

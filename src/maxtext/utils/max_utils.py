@@ -709,7 +709,7 @@ def create_custom_device_mesh(
   ]
 
   per_granule_meshes = [np.reshape(reshape_mesh_to_rings(x, custom_strategy), mesh_shape) for x in per_granule_meshes]
-  # TODO(jekbradbury): handle non-uniform DCN topologies
+  # TODO: handle non-uniform DCN topologies
   granule_mesh = np.arange(len(granules)).reshape(dcn_mesh_shape)
   blocks = np.vectorize(lambda i: per_granule_meshes[i], otypes=[object])(granule_mesh)
   device_mesh = np.block(blocks.tolist())
