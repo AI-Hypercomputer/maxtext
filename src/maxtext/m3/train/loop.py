@@ -50,7 +50,7 @@ TPU auto-initializes multi-host; use the `base.yml` form or call
 `setup_model` is where infrastructure is composed, in the order every m3
 driver follows:
 
-    construct -> pipeline -> scan -> remat -> quantize -> named scopes -> host offload -> optimizer
+    construct -> pipeline -> scan -> remat -> fsdp_prefetch -> quantize -> named scopes -> host offload -> optimizer
 
 Each transform is a function from `maxtext.m3.infra`. Named scopes apply unless
 `TrainingConfig.transforms.named_scopes` is False (always, for `pyconfig`); the
@@ -122,6 +122,7 @@ from maxtext.m3.core.sharding import (
     project_spec_to_mesh,
     sharding_from_config,
 )
+from maxtext.m3.infra import fsdp_prefetch as m3_fsdp_prefetch
 from maxtext.m3.infra import offload as m3_offload
 from maxtext.m3.infra import pipeline as m3_pipeline
 from maxtext.m3.infra import quantization
@@ -169,6 +170,7 @@ def setup_model(
   model = m3_remat.maybe_apply_remat(model, config)
   sharding_obj = sharding or sharding_from_config(config)
   m3_remat.check_model_tags(model, config, mesh=mesh, sharding=sharding_obj)
+  model = m3_fsdp_prefetch.maybe_apply_fsdp_prefetch(model, config, mesh=mesh)
   if getattr(config, "quantization", "") and ambient_mesh_is_explicit():
     raise ValueError(
         "quantization is not supported with shard_mode='explicit' yet: qwix drops out_sharding on quantized matmuls. "
