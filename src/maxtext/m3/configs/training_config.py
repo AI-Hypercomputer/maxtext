@@ -348,11 +348,29 @@ class MetricsConfig(_FrozenConfig):
 
 
 class DataPipelineConfig(_FrozenConfig):
-  """Input pipeline configuration."""
+  """Input pipeline configuration.
+
+  Fields have their `base.yml` names and meanings: they select and configure one of the MaxText data loaders.
+  """
 
   dataset_type: DatasetType = Field(DatasetType.SYNTHETIC, description="Input pipeline backend.")
+  # TFDS (`dataset_type=tfds`), and Grain reading a TFDS directory (`grain_file_type=tfrecord`).
   dataset_path: str = Field("", description="Dataset root path or GCS URI.")
   dataset_name: str = Field("c4/en:3.1.0", description="Dataset name or split identifier.")
+  eval_dataset_name: str = Field("c4/en:3.1.0", description="Name of the TFDS evaluation dataset.")
+  train_split: str = Field("train", description="Dataset split for training.")
+  eval_split: str = Field("validation", description="Dataset split for evaluation.")
+  # HuggingFace (`dataset_type=hf`), and Grain reading a HuggingFace dataset (`grain_file_type=parquet`).
+  hf_path: str = Field("", description="HuggingFace dataset path or builder name (e.g. `parquet`).")
+  hf_data_dir: str | None = Field(None, description="Data directory of the HuggingFace dataset.")
+  hf_train_files: str | None = Field(None, description="Files of the HuggingFace training split.")
+  hf_eval_split: str | None = Field(None, description="Name of the HuggingFace evaluation split.")
+  hf_eval_files: str | None = Field(None, description="Files of the HuggingFace evaluation split.")
+  # Grain (`dataset_type=grain`).
+  grain_file_type: Literal["arrayrecord", "tfrecord", "parquet", "mmap", "mmap_npy"] = Field(
+      "arrayrecord",
+      description="File format `grain_train_files` and `grain_eval_files` are read as.",
+  )
   grain_train_files: str = Field("", description="Grain ArrayRecord / Parquet glob pattern for training.")
   grain_eval_files: str = Field("", description="Grain ArrayRecord / Parquet glob pattern for evaluation.")
   grain_worker_count: int = Field(1, ge=-1, description="Number of Grain worker processes (-1 enables auto-tuning).")

@@ -19,11 +19,12 @@ next-token cross entropy, no checkpointing, no eval, no metrics writer. It
 exists so an m3 model can be stepped end to end and traced; it is not a
 replacement for `maxtext.trainers.pre_train.train`.
 
-Configuration is either a typed `(ModelConfig, TrainingConfig)` pair, from the
-zero-YAML CLI (`maxtext.m3.configs.cli_parser.parse_args`) or built in code, or
-a legacy `pyconfig` object (`MaxTextConfig` / `HyperParameters`) from a
-`base.yml key=value` command line. The typed pair is translated into a
-`MaxTextConfig` (`pyconfig_bridge.to_pyconfig`), so both run the code below. The
+Configuration is a typed `(ModelConfig, TrainingConfig)` pair, from the
+zero-YAML CLI (`maxtext.m3.configs.cli_parser.parse_args`) or built in code.
+The legacy form, a `pyconfig` object (`MaxTextConfig` / `HyperParameters`) from
+a `base.yml key=value` command line, is still accepted, and still needed for
+the cases listed below. The typed pair is translated into a `MaxTextConfig`
+(`pyconfig_bridge.to_pyconfig`), so both run the code below. The
 `pyconfig` fields read here are `steps`,
 `per_device_batch_size`, `max_target_length`, `learning_rate`, the optimizer
 fields consumed by `maxtext.optimizers.optimizers.get_optimizer`,
@@ -42,9 +43,9 @@ over the mesh are rejected rather than emulated.
 `TrainingConfig` does not carry pipeline (`stage`) settings yet, and
 `to_pyconfig` does not translate `TrainingConfig.moe` yet, so a typed run has
 one pipeline stage and rejects models that use the shared MoE executor
-(`MODEL_MOE_EXECUTOR_SUPPORT`); use the `base.yml` form for those.
+(`MODEL_MOE_EXECUTOR_SUPPORT`); use the legacy `base.yml` form for those.
 Typed runs also skip `max_utils.maybe_initialize_jax_distributed_system` (Cloud
-TPU auto-initializes multi-host; use the `base.yml` form or call
+TPU auto-initializes multi-host; use the legacy `base.yml` form or call
 `jax.distributed.initialize()` first for multi-host GPU).
 
 `setup_model` is where infrastructure is composed, in the order every m3
@@ -82,7 +83,7 @@ Examples (CPU or TPU)::
       --profiling.profiler_steps=3 --base_output_directory=/tmp/m3 \\
       --run_name=qwen3_profile
 
-    # base.yml key=value:
+    # Legacy base.yml form (only for cases above not yet in typed configs):
     python3 -m maxtext.m3.train.loop src/maxtext/configs/base.yml \\
       model_name=qwen3-0.6b use_m3_model=true scan_layers=false \\
       per_device_batch_size=1 max_target_length=256 steps=8 \\
@@ -418,7 +419,7 @@ def train_loop(config) -> float:
 
 
 def main(argv: Sequence[str]) -> None:
-  """Runs `base.yml` / `key=value` command lines through `pyconfig`, and `--flag` ones through `cli_parser`.
+  """Runs `--flag` command lines through `cli_parser`, and legacy `base.yml` / `key=value` ones through `pyconfig`.
 
   Unlike `pyconfig.initialize`, the `--flag` path does not call
   `max_utils.maybe_initialize_jax_distributed_system` (`TrainingConfig` does not carry `hardware` or
