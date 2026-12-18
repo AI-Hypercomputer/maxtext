@@ -19,6 +19,7 @@ from concurrent import futures
 import dataclasses
 import functools
 import glob
+import hashlib
 import itertools
 import json
 import math
@@ -145,6 +146,22 @@ def _parse_arrayrecord_patterns(data_file_pattern, mixture_config_path=None):
   return names, patterns, weights
 
 
+def startup_jitter_seconds(max_seconds: float, seed: int, host_index: int) -> float:
+  """Returns a deterministic per-host delay in `[0, max_seconds)` derived from `seed` and `host_index`."""
+  if not max_seconds or max_seconds <= 0:
+    return 0.0
+  digest = hashlib.sha256(f"maxtext_grain_startup_jitter:{seed}:{host_index}".encode("utf-8")).digest()
+  return float(max_seconds) * int.from_bytes(digest[:8], "big") / 2**64
+
+
+def sleep_startup_jitter(max_seconds: float, seed: int, host_index: int) -> None:
+  """Sleeps a deterministic per-host delay to spread multi-host startup shard reads over time."""
+  delay = startup_jitter_seconds(max_seconds, seed, host_index)
+  if delay > 0:
+    max_logging.log(f"Grain startup jitter: host {host_index} sleeps {delay:.3f}s before reading data shards")
+    time.sleep(delay)
+
+
 _ARRAYRECORD_RECORD_COUNTS: dict[str, int] = {}
 
 
@@ -179,18 +196,23 @@ class _ColocatedArrayRecordDatasetLoader:
       mixture_config_path: str | None = None,
       hf_access_token: str | None = None,
       max_workers: int = 1,
+      startup_jitter_max_seconds: float = 0.0,
+      startup_jitter_seed: int = 0,
   ):
     self._get_ds_fn = get_ds_fn
     self._data_file_pattern = data_file_pattern
     self._mixture_config_path = mixture_config_path
     self._hf_access_token = hf_access_token
     self._max_workers = max_workers
+    self._startup_jitter_max_seconds = startup_jitter_max_seconds
+    self._startup_jitter_seed = startup_jitter_seed
     self._files_per_pattern: dict[str, tuple[str, ...]] | None = None
     self._unique_files: tuple[str, ...] = ()
     self._file_instructions: dict[str, tuple[_FileInstruction, ...]] | None = None
 
   def count_local_shards(self, shard_index: int, shard_count: int) -> tuple[int, int, int, list[int]]:
     """Lists pattern files locally and counts this host's shard slice."""
+    sleep_startup_jitter(self._startup_jitter_max_seconds, self._startup_jitter_seed, shard_index)
     _, patterns, _ = _parse_arrayrecord_patterns(self._data_file_pattern, self._mixture_config_path)
     unique_patterns = list(dict.fromkeys(patterns))
     if not unique_patterns:
@@ -1558,6 +1580,8 @@ def make_grain_train_iterator(
           mixture_config_path=config.grain_train_mixture_config_path,
           hf_access_token=config.hf_access_token,
           max_workers=config.grain_data_source_max_workers,
+          startup_jitter_max_seconds=getattr(config, "grain_startup_jitter_max_seconds", 0.0),
+          startup_jitter_seed=config.data_shuffle_seed,
       )
     if config.grain_use_elastic_iterator:
       preprocessing_fn = functools.partial(_make_elastic_iterator, config=config, preprocessing_fn=preprocessing_fn)
@@ -1572,6 +1596,11 @@ def make_grain_train_iterator(
         elastic=config.grain_use_elastic_iterator,
         count_shards=count_shards,
         per_shard_state=uses_elastic_iter_dataset(config),
+    )
+
+  if file_instructions is None:
+    sleep_startup_jitter(
+        getattr(config, "grain_startup_jitter_max_seconds", 0.0), config.data_shuffle_seed, jax.process_index()
     )
 
   if 0 < config.expansion_factor_real_data < 1:
@@ -1719,6 +1748,10 @@ def make_grain_eval_iterator(
   )
 
   if not config.colocated_python_data_input:
+    if file_instructions is None:
+      sleep_startup_jitter(
+          getattr(config, "grain_startup_jitter_max_seconds", 0.0), config.data_shuffle_seed, jax.process_index()
+      )
     dataloading_host_index, dataloading_host_count = input_pipeline_utils.get_dataloading_shard(config, process_indices)
     eval_ds = get_ds_fn(
         dataloading_host_index=dataloading_host_index,
@@ -1736,6 +1769,8 @@ def make_grain_eval_iterator(
           grain_eval_files,
           hf_access_token=config.hf_access_token,
           max_workers=config.grain_data_source_max_workers,
+          startup_jitter_max_seconds=getattr(config, "grain_startup_jitter_max_seconds", 0.0),
+          startup_jitter_seed=config.data_shuffle_seed,
       )
     global_shape = (config.global_batch_size_to_load_eval, config.max_target_length)
     return multihost_dataloading.RemoteIteratorWrapper(

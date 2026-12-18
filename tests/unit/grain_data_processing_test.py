@@ -2387,5 +2387,28 @@ class GrainElasticNumShardsAutoTest(parameterized.TestCase):
     self.assertEqual(get_ds.call_args.kwargs["elastic_num_shards"], 0)
 
 
+class GrainStartupJitterTest(unittest.TestCase):
+  """Tests deterministic per-host startup jitter calculation and config validation."""
+
+  def test_jitter_deterministic_bounded_and_validated(self):
+    jitter = grain_data_processing.startup_jitter_seconds
+    self.assertEqual(jitter(0.0, 0, 0), 0.0)
+    self.assertEqual(jitter(-1.0, 0, 0), 0.0)
+    delays = [jitter(10.0, 42, h) for h in range(4)]
+    self.assertEqual(delays, [jitter(10.0, 42, h) for h in range(4)])
+    self.assertTrue(all(0.0 <= d < 10.0 for d in delays))
+    self.assertEqual(len(set(delays)), 4)
+    self.assertNotEqual(jitter(10.0, 42, 0), jitter(10.0, 99, 0))
+    with mock.patch.object(grain_data_processing.time, "sleep") as sleep_mock:
+      grain_data_processing.sleep_startup_jitter(0.0, 42, 0)
+      sleep_mock.assert_not_called()
+      grain_data_processing.sleep_startup_jitter(10.0, 42, 1)
+      sleep_mock.assert_called_once_with(delays[1])
+    with self.assertRaises(ValueError):
+      pyconfig.initialize(
+          [sys.argv[0], get_test_config_path()], enable_checkpointing=False, grain_startup_jitter_max_seconds=-0.5
+      )
+
+
 if __name__ == "__main__":
   absltest.main()
