@@ -16,7 +16,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import gc
+import importlib
 import os
 import re
 import types
@@ -43,6 +45,7 @@ from maxtext.layers import moe
 from maxtext.layers import nnx_scan
 from maxtext.layers.initializers import nd_dense_init
 from maxtext.utils import max_logging
+from maxtext.utils import max_utils
 from maxtext.utils import maxtext_utils
 from maxtext.utils import sharding
 from tests.utils.test_helpers import get_test_config_path
@@ -151,6 +154,11 @@ class _TinyGpuMoELayer(nnx.Module):
     out, lb_loss, bias_updates = self.moe(h, model_mode=model_mode)
     if lb_loss is not None:
       self.sow(nnx.Intermediate, "moe_lb_loss", lb_loss)
+    if self.config.te_moe_block and isinstance(bias_updates, tuple) and len(bias_updates) == 3:
+      total_recv_tokens, recv_capacity_per_rank, bias_updates = bias_updates
+      self.sow(nnx.Intermediate, "te_moe_total_recv_tokens", total_recv_tokens)
+      self.sow(nnx.Intermediate, "te_moe_recv_capacity_per_rank", recv_capacity_per_rank)
+      self.sow(nnx.Intermediate, "te_moe_capacity_overflow", jnp.any(total_recv_tokens > recv_capacity_per_rank))
     if bias_updates is not None:
       self.sow(nnx.Intermediate, "moe_bias_updates", bias_updates)
     return h + out, None
@@ -198,7 +206,57 @@ def _is_gate_bias_path(path) -> bool:
   return names[-2:] == ("gate", "bias") or names[-3:] == ("gate", "bias", "value")
 
 
-def _init_stack(cfg, mesh, *, length: int, skew_expert0: bool = False):
+_TIE_FREE_ROUTING_DIMS = 8
+
+
+def _tie_free_router_rows(cfg) -> np.ndarray:
+  """Returns `[_TIE_FREE_ROUTING_DIMS, num_experts]` router rows giving each token category a well-separated top-2.
+
+  Category `c` selects routing group `c % n_routing_groups` and two adjacent in-group experts, so every expert serves
+  the same number of categories. Logits are 2.0 / 1.5 for the chosen pair, <= 0.5 for the rest of the group and -1.0
+  outside it, so top-2 and group selection have >= 1.0 logit margins that batch-split rounding cannot flip.
+  """
+  num_experts, n_groups = cfg.num_experts, cfg.n_routing_groups
+  if cfg.num_experts_per_tok != 2 or cfg.topk_routing_group != 1 or num_experts % n_groups:
+    raise ValueError("Tie-free routing expects num_experts_per_tok=2, topk_routing_group=1 and equal-size groups.")
+  group_size = num_experts // n_groups
+  rows = np.full((_TIE_FREE_ROUTING_DIMS, num_experts), -1.0)
+  for c in range(_TIE_FREE_ROUTING_DIMS):
+    base = (c % n_groups) * group_size
+    first = (c // n_groups) % group_size
+    for rank in range(group_size):
+      rows[c, base + (first + rank) % group_size] = (2.0, 1.5)[rank] if rank < 2 else 0.5 - 0.25 * (rank - 2)
+  return rows
+
+
+def _tie_free_param(cfg, path, arr: np.ndarray, matched: set[str]) -> np.ndarray:
+  """Makes routing depend only on input dims `[:_TIE_FREE_ROUTING_DIMS]`, which every layer passes through unchanged.
+
+  Zeroing those output columns of `pre_proj` and `wo` keeps them bit-exactly equal to the one-hot token category
+  from `_make_inputs(..., tie_free_routing=True)` in every layer, and the router reads only those rows.
+  """
+  names = tuple(getattr(k, "key", getattr(k, "name", str(k))) for k in path)
+  names = names[:-1] if names and names[-1] == "value" else names
+  dims = _TIE_FREE_ROUTING_DIMS
+  if names[-2:] == ("gate", "kernel"):
+    if arr.shape[0] != cfg.emb_dim or arr.shape[-1] != cfg.num_experts:
+      raise AssertionError(f"Unexpected gate.kernel shape {arr.shape}")
+    rows = _tie_free_router_rows(cfg)
+    arr = np.zeros_like(arr)
+    arr[:dims] = rows.reshape((dims,) + (1,) * (arr.ndim - 2) + (cfg.num_experts,))
+    matched.add("gate")
+  elif names[-1:] == ("pre_proj",) or names[-2:] == ("moe", "wo"):
+    if arr.shape[-1] != cfg.emb_dim:
+      raise AssertionError(f"Unexpected {names[-1]} shape {arr.shape}")
+    arr = arr.copy()
+    arr[..., :dims] = 0.0
+    matched.add(names[-1])
+  elif _is_gate_bias_path(path):
+    arr = np.zeros_like(arr)
+  return arr
+
+
+def _init_stack(cfg, mesh, *, length: int, skew_expert0: bool = False, tie_free_routing: bool = False):
   """Initializes a deterministic sharded `_TinyGpuMoELayer` stack."""
 
   def _make():
@@ -215,7 +273,9 @@ def _init_stack(cfg, mesh, *, length: int, skew_expert0: bool = False):
   abs_stack = nnx.eval_shape(_make)
   gd, abs_params, abs_state = nnx.split(abs_stack, nnx.Param, ...)
   rng = np.random.default_rng(17)
+  param_std = 0.1 * min(1.0, (32.0 / cfg.emb_dim) ** 0.5)
   skewed = False
+  tie_free_matched: set[str] = set()
 
   def _skewed_bias(shape, dtype, *, scan_axis: int):
     arr_np = np.full(shape, -10.0, dtype=np.float32)
@@ -235,7 +295,10 @@ def _init_stack(cfg, mesh, *, length: int, skew_expert0: bool = False):
       arr = _skewed_bias(leaf.shape, leaf.dtype, scan_axis=cfg.param_scan_axis)
       skewed = True
     elif jnp.issubdtype(leaf.dtype, jnp.floating):
-      arr = jnp.asarray(rng.normal(0.0, 0.1, size=leaf.shape), dtype=leaf.dtype)
+      arr_np = rng.normal(0.0, param_std, size=leaf.shape)
+      if tie_free_routing:
+        arr_np = _tie_free_param(cfg, path, arr_np, tie_free_matched)
+      arr = jnp.asarray(arr_np, dtype=leaf.dtype)
     else:
       arr = jnp.zeros(leaf.shape, dtype=leaf.dtype)
     return _put_global(arr, sh)
@@ -257,6 +320,8 @@ def _init_stack(cfg, mesh, *, length: int, skew_expert0: bool = False):
   state = jax.tree_util.tree_map_with_path(_fill_state, abs_state, state_shardings)
   if skew_expert0 and not skewed:
     raise AssertionError("skew_expert0=True did not match any gate.bias variable.")
+  if tie_free_routing and tie_free_matched != {"gate", "pre_proj", "wo"}:
+    raise AssertionError(f"tie_free_routing matched {sorted(tie_free_matched)}, expected gate/pre_proj/wo.")
   return gd, params, state
 
 
@@ -277,11 +342,16 @@ def _make_graphdef(cfg, mesh, *, length: int):
   return nnx.split(nnx.eval_shape(_make), nnx.Param, ...)[0]
 
 
-def _make_inputs(cfg, mesh):
+def _make_inputs(cfg, mesh, *, tie_free_routing: bool = False):
   """Creates deterministic sharded input activations, segment IDs, and positions."""
   batch = int(cfg.global_batch_size_to_train_on)
   seq_len = cfg.max_target_length
-  x = jnp.asarray(np.random.default_rng(7).normal(0.0, 0.5, size=(batch, seq_len, cfg.emb_dim)), dtype=cfg.dtype)
+  x_np = np.random.default_rng(7).normal(0.0, 0.5, size=(batch, seq_len, cfg.emb_dim))
+  if tie_free_routing:
+    # One-hot token category (position mod 8) in the routing dims; see `_tie_free_param`.
+    x_np[..., :_TIE_FREE_ROUTING_DIMS] = 0.0
+    x_np[:, np.arange(seq_len), np.arange(seq_len) % _TIE_FREE_ROUTING_DIMS] = 1.0
+  x = jnp.asarray(x_np, dtype=cfg.dtype)
   seg = jnp.full((batch, seq_len), DECODING_ACTIVE_SEQUENCE_INDICATOR, dtype=jnp.int32)
   pos = jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32)[None], (batch, seq_len))
   if cfg.shard_mode == ShardMode.EXPLICIT or jax.process_count() > 1:
@@ -390,6 +460,107 @@ def _gpu_ragged_a2a_compiler_options() -> dict[str, bool] | None:
   return {"xla_gpu_experimental_ragged_all_to_all_use_barrier_with_nccl": False}
 
 
+def _te_moe_gpu_skip_reason(*, require_mxfp8: bool) -> str | None:
+  """Returns a skip reason if this GPU environment cannot execute TE 3.1 MoE batch-split tests."""
+  try:
+    from maxtext.layers import batch_split_te_moe  # pylint: disable=import-outside-toplevel
+  except ImportError as exc:
+    return f"batch_split_te_moe unavailable: {exc}"
+  reason = batch_split_te_moe.check_te_moe_batch_split_supported()
+  if reason is not None:
+    return reason
+  cc = _min_gpu_compute_capability()
+  min_cc = (10, 0) if require_mxfp8 else (9, 0)
+  if cc is None or cc < min_cc:
+    return f"TE MoE batch-split requires SM >= {min_cc[0]}.{min_cc[1]}, got {cc}."
+  if jax.local_device_count() != 1:
+    try:
+      from transformer_engine.jax.cpp_extensions import ep as te_ep  # pylint: disable=import-outside-toplevel
+
+      use_borrowed = getattr(te_ep, "use_nccl_comm_from_xla", None)
+      if not callable(use_borrowed) or not use_borrowed():
+        return "TE MoE EP requires 1 local GPU per process or borrowed XLA NCCL comm."
+    except ImportError as exc:
+      return f"TE EP unavailable: {exc}"
+  return None
+
+
+@contextlib.contextmanager
+def _te_shard_guard():
+  """Enters TE's global_shard_guard with MaxText's MeshResource without swallowing body exceptions."""
+  try:
+    te_sharding = importlib.import_module("transformer_engine.jax.sharding")
+  except ImportError:
+    yield
+    return
+  mesh_resource = te_sharding.MeshResource(
+      dp_resource="data",
+      tp_resource="tensor",
+      tpsp_resource="tensor_sequence",
+      fsdp_resource="fsdp",
+      pp_resource=None,
+      cp_resource="context",
+      ep_resource="expert",
+  )
+  with te_sharding.global_shard_guard(mesh_resource):
+    yield
+
+
+_ACTIVE_TE_MOE_MESH: list[jax.sharding.Mesh | None] = [None]
+
+
+def _as_auto_mesh(mesh):
+  """Returns an AxisType.Auto view of `mesh` suitable for TE EP bootstrap/finalize."""
+  if isinstance(mesh, jax.sharding.Mesh) and any(
+      ax_type == AxisType.Explicit for ax_type in getattr(mesh, "axis_types", ())
+  ):
+    return jax.sharding.Mesh(mesh.devices, mesh.axis_names)
+  return mesh
+
+
+def _finalize_te_moe_ep(mesh=None, *, enter_shard_guard: bool = True) -> None:
+  """Finalizes any active TE NCCL-EP group and resets MaxText's cached bootstrap signature."""
+  if getattr(max_utils, "_te_moe_bootstrap_signature", None) is None:
+    _ACTIVE_TE_MOE_MESH[0] = None
+    return
+  try:
+    te_ep = importlib.import_module("transformer_engine.jax.ep")
+  except ImportError:
+    return
+  finalize_fn = getattr(te_ep, "ep_finalize", None)
+  if not callable(finalize_fn):
+    return
+  jax.effects_barrier()
+  finalize_mesh = _ACTIVE_TE_MOE_MESH[0] if _ACTIVE_TE_MOE_MESH[0] is not None else _as_auto_mesh(mesh)
+  guard_ctx = _te_shard_guard() if enter_shard_guard else contextlib.nullcontext()
+  with guard_ctx:
+    if isinstance(finalize_mesh, jax.sharding.Mesh):
+      with jax.set_mesh(finalize_mesh), finalize_mesh:
+        finalize_fn()
+    else:
+      finalize_fn()
+  max_utils._te_moe_bootstrap_signature = None  # pylint: disable=protected-access
+  _ACTIVE_TE_MOE_MESH[0] = None
+
+
+@contextlib.contextmanager
+def _te_moe_ep_context(cfg, mesh, shaped_batch):
+  """Enters TE's shard guard and bootstraps TE EP, finalizing first if switching EP topologies."""
+  with _te_shard_guard():
+    try:
+      max_utils.maybe_bootstrap_te_moe(cfg, mesh, shaped_batch)
+    except ValueError as exc:
+      if "already bootstrapped" not in str(exc):
+        raise
+      te_ep = importlib.import_module("transformer_engine.jax.ep")
+      if not callable(getattr(te_ep, "ep_finalize", None)):
+        raise
+      _finalize_te_moe_ep(mesh, enter_shard_guard=False)
+      max_utils.maybe_bootstrap_te_moe(cfg, mesh, shaped_batch)
+    _ACTIVE_TE_MOE_MESH[0] = _as_auto_mesh(mesh)
+    yield
+
+
 def _min_gpu_compute_capability() -> tuple[int, int] | None:
   """Returns the minimum local GPU `(major, minor)` compute capability, or None."""
   ccs = []
@@ -413,12 +584,21 @@ class BatchSplitGpuTest(parameterized.TestCase):
     jax.clear_caches()
     gc.collect()
 
+  @classmethod
+  def tearDownClass(cls):
+    try:
+      _finalize_te_moe_ep()
+    finally:
+      super().tearDownClass()
+
   def _require_devices(self, count: int) -> None:
     """Skips the test when fewer than `count` GPU devices are visible."""
     if jax.device_count() < count:
       self.skipTest(f"Requires at least {count} GPU devices, got {jax.device_count()}.")
 
-  def _assert_loss_and_grads_close(self, got_loss, ref_loss, got_grads, ref_grads, *, rtol=5e-2, atol=2e-2):
+  def _assert_loss_and_grads_close(
+      self, got_loss, ref_loss, got_grads, ref_grads, *, rtol=5e-2, atol=2e-2, scale_atol_to_ref=False
+  ):
     """Asserts scalar loss and every gradient leaf are finite and match within tolerance."""
     self.assertTrue(bool(np.isfinite(got_loss)), f"Non-finite loss: {got_loss}")
     self.assertTrue(bool(np.isfinite(ref_loss)), f"Non-finite ref loss: {ref_loss}")
@@ -430,8 +610,9 @@ class BatchSplitGpuTest(parameterized.TestCase):
       r_np = _to_host_np(r)
       g_np = _to_host_np(g)
       self.assertTrue(bool(np.all(np.isfinite(g_np))), f"Non-finite grad at {jax.tree_util.keystr(path)}")
+      leaf_atol = atol * max(float(np.max(np.abs(r_np))), 1e-6) if scale_atol_to_ref else atol
       np.testing.assert_allclose(
-          g_np, r_np, rtol=rtol, atol=atol, err_msg=f"Grad mismatch at {jax.tree_util.keystr(path)}"
+          g_np, r_np, rtol=rtol, atol=leaf_atol, err_msg=f"Grad mismatch at {jax.tree_util.keystr(path)}"
       )
 
   def _run_parity(self, ref_cfg, bs_cfg, *, length: int, expect_ragged: bool, skew_expert0: bool = False):
@@ -722,6 +903,139 @@ class BatchSplitGpuTest(parameterized.TestCase):
           ref_loss, ref_grads, _, _ = _run_stack(ref_cfg, mesh, gd_ref, params, state, x, seg, pos, length=2)
           te_loss, te_grads, _, _ = _run_stack(te_cfg, mesh, gd_te, params, state, x, seg, pos, length=2)
         self._assert_loss_and_grads_close(te_loss, ref_loss, te_grads, ref_grads)
+
+  @parameterized.named_parameters(
+      ("mxfp8_remat", "te_mxfp8", "remat", 1e-1, 5e-2),
+      ("mxfp8_device", "te_mxfp8", "device", 1e-1, 5e-2),
+      ("bf16_device", "te_no_quant", "device", 1e-1, 5e-2),
+  )
+  def test_te_moe_ep4_fsdp1_parity(self, te_gmm_quant: str, disp_loc: str, rtol: float, atol: float):
+    self._require_devices(4)
+    skip = _te_moe_gpu_skip_reason(require_mxfp8=te_gmm_quant == "te_mxfp8")
+    if skip is not None:
+      self.skipTest(skip)
+    common = {
+        "base_emb_dim": 512,
+        "base_mlp_dim": 256,
+        "base_moe_mlp_dim": 256,
+        "max_target_length": 64,
+        "per_device_batch_size": 4.0,
+        "ici_expert_parallelism": 4,
+        "ici_fsdp_parallelism": 1,
+        "num_experts": 8,  # 2 local experts/rank keeps int64 offsets 16B-aligned for MXFP8 requantize.
+        "num_experts_per_tok": 2,
+        "n_routing_groups": 2,
+        "topk_routing_group": 1,
+        "shard_mode": "auto",
+        "te_moe_block": True,
+        "te_gmm_quantization": te_gmm_quant,
+        "prefuse_moe_weights": True,
+        "ragged_buffer_factor": 2.0,
+        "remat_policy": "custom",
+        "decoder_layer_input": "device",
+        "te_moe_dispatch_remat_location": disp_loc,
+        "check_vma": False,
+        # TE's batch-level aux loss (sum_e P_e * N_e / T^2) is evaluated per microbatch under batch-split
+        # (as with gradient_accumulation_steps=2), so exact grad parity uses aux-loss-free DSv3 routing.
+        "load_balance_loss_weight": 0.0,
+        "routed_bias_update_rate": 0.001,
+    }
+    ref_cfg = _make_gpu_dsv3_cfg(enable_batch_split=False, **common)
+    bs_cfg = _make_gpu_dsv3_cfg(enable_batch_split=True, **common)
+    mesh = maxtext_utils.get_mesh_from_config(ref_cfg)
+    shaped_batch = maxtext_utils.get_shaped_batch(ref_cfg)
+    try:
+      with _te_moe_ep_context(ref_cfg, mesh, shaped_batch):
+        with nn_partitioning.axis_rules(ref_cfg.logical_axis_rules), jax.set_mesh(mesh):
+          gd_ref, params, state = _init_stack(ref_cfg, mesh, length=2, tie_free_routing=True)
+          gd_bs = _make_graphdef(bs_cfg, mesh, length=2)
+          x, seg, pos = _make_inputs(ref_cfg, mesh, tie_free_routing=True)
+          ref_loss, ref_grads, _, _ = _run_stack(ref_cfg, mesh, gd_ref, params, state, x, seg, pos, length=2)
+          bs_loss, bs_grads, bs_inter, _ = _run_stack(bs_cfg, mesh, gd_bs, params, state, x, seg, pos, length=2)
+    except ValueError as exc:
+      if "already bootstrapped" in str(exc):
+        self.skipTest(str(exc))
+      raise
+    self._assert_loss_and_grads_close(
+        bs_loss, ref_loss, bs_grads, ref_grads, rtol=rtol, atol=atol, scale_atol_to_ref=True
+    )
+    for key in ("te_moe_total_recv_tokens", "te_moe_recv_capacity_per_rank", "te_moe_capacity_overflow"):
+      self.assertTrue(_find_by_suffix(bs_inter, key), f"Missing {key} in {bs_inter}")
+
+  @parameterized.named_parameters(
+      ("auto_nopf", "auto", False),
+      ("auto_pf", "auto", True),
+      ("explicit_pf", "explicit", True),
+  )
+  def test_te_moe_ep2_fsdp2_parity(self, shard_mode: str, prefetch: bool):
+    self._require_devices(4)
+    skip = _te_moe_gpu_skip_reason(require_mxfp8=True)
+    if skip is not None:
+      self.skipTest(skip)
+    common = {
+        "base_emb_dim": 512,
+        "base_mlp_dim": 256,
+        "base_moe_mlp_dim": 256,
+        "max_target_length": 64,
+        "per_device_batch_size": 4.0,
+        "ici_expert_parallelism": 2,
+        "ici_fsdp_parallelism": 2,
+        "num_experts": 4,
+        "num_experts_per_tok": 2,
+        "n_routing_groups": 2,
+        "topk_routing_group": 1,
+        "shard_mode": shard_mode,
+        "te_moe_block": True,
+        "te_gmm_quantization": "te_mxfp8",
+        "prefuse_moe_weights": True,
+        "ragged_buffer_factor": 2.0,
+        "remat_policy": "custom",
+        "decoder_layer_input": "device",
+        "te_moe_dispatch_remat_location": "device",
+        "check_vma": False,
+        "prefetch_fsdp_weights": prefetch,
+        "prefetch_fsdp_defer_grad_reduce_scatter": prefetch,
+        # TE's batch-level aux loss (sum_e P_e * N_e / T^2) is evaluated per microbatch under batch-split
+        # (as with gradient_accumulation_steps=2), so exact grad parity uses aux-loss-free DSv3 routing.
+        "load_balance_loss_weight": 0.0,
+        "routed_bias_update_rate": 0.001,
+    }
+    # Monolithic te_moe.moe does not wrap AxisType.Explicit, so compare explicit bs_cfg against auto ref_cfg
+    # initialized with identical deterministic seeds.
+    ref_common = dict(common, shard_mode="auto") if shard_mode == "explicit" else common
+    ref_cfg = _make_gpu_dsv3_cfg(enable_batch_split=False, **ref_common)
+    bs_cfg = _make_gpu_dsv3_cfg(enable_batch_split=True, **common)
+    ref_mesh = maxtext_utils.get_mesh_from_config(ref_cfg)
+    bs_mesh = ref_mesh if shard_mode != "explicit" else maxtext_utils.get_mesh_from_config(bs_cfg)
+    shaped_batch = maxtext_utils.get_shaped_batch(ref_cfg)
+    try:
+      with _te_moe_ep_context(ref_cfg, ref_mesh, shaped_batch):
+        with nn_partitioning.axis_rules(ref_cfg.logical_axis_rules), jax.set_mesh(ref_mesh):
+          gd_ref, ref_params, ref_state = _init_stack(ref_cfg, ref_mesh, length=2, tie_free_routing=True)
+          ref_x, ref_seg, ref_pos = _make_inputs(ref_cfg, ref_mesh, tie_free_routing=True)
+          ref_loss, ref_grads, _, _ = _run_stack(
+              ref_cfg, ref_mesh, gd_ref, ref_params, ref_state, ref_x, ref_seg, ref_pos, length=2
+          )
+        with nn_partitioning.axis_rules(bs_cfg.logical_axis_rules), jax.set_mesh(bs_mesh):
+          if shard_mode == "explicit":
+            gd_bs, bs_params, bs_state = _init_stack(bs_cfg, bs_mesh, length=2, tie_free_routing=True)
+            bs_x, bs_seg, bs_pos = _make_inputs(bs_cfg, bs_mesh, tie_free_routing=True)
+          else:
+            gd_bs = _make_graphdef(bs_cfg, bs_mesh, length=2)
+            bs_params, bs_state = ref_params, ref_state
+            bs_x, bs_seg, bs_pos = ref_x, ref_seg, ref_pos
+          bs_loss, bs_grads, bs_inter, _ = _run_stack(
+              bs_cfg, bs_mesh, gd_bs, bs_params, bs_state, bs_x, bs_seg, bs_pos, length=2
+          )
+    except ValueError as exc:
+      if "already bootstrapped" in str(exc):
+        self.skipTest(str(exc))
+      raise
+    self._assert_loss_and_grads_close(
+        bs_loss, ref_loss, bs_grads, ref_grads, rtol=1e-1, atol=5e-2, scale_atol_to_ref=True
+    )
+    for key in ("te_moe_total_recv_tokens", "te_moe_recv_capacity_per_rank", "te_moe_capacity_overflow"):
+      self.assertTrue(_find_by_suffix(bs_inter, key), f"Missing {key} in {bs_inter}")
 
 
 if __name__ == "__main__":

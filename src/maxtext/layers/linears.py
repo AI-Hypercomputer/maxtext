@@ -147,6 +147,24 @@ def _carries_reduction_tag(x) -> bool:
   return bool(spec.reduced or spec.unreduced)
 
 
+def _explicit_axes_from_sharding(out_sharding) -> tuple[str, ...]:
+  mesh = getattr(out_sharding, "mesh", None)
+  if mesh is None:
+    return ()
+  axis_types = getattr(mesh, "axis_types", ())
+  if not axis_types:
+    return ()
+  return tuple(name for name, ax_type in zip(mesh.axis_names, axis_types) if ax_type == jax.sharding.AxisType.Explicit)
+
+
+def _requires_explicit_auto_axes(quant_dot_general) -> bool:
+  """Returns True when `quant_dot_general` returns plain ShapedArrays under EXPLICIT."""
+  if getattr(quant_dot_general, "_requires_explicit_auto_axes", False):
+    return True
+  inner = getattr(quant_dot_general, "to_nnx__module", None)
+  return bool(getattr(inner, "_requires_explicit_auto_axes", False))
+
+
 def _dot_general_in_auto_axes(inputs, kernel, dimension_numbers, precision, out_sharding):
   """`lax.dot_general` traced inside an auto-sharding region.
 
@@ -322,20 +340,35 @@ def _compute_dot_general_nnx(
   """Computes a dot_general operation that may be quantized."""
   dot_general = lax.dot_general
   matmul_precision = lax.Precision(matmul_precision)
+  if out_sharding is not None:
+    out_ndim = (inputs.ndim - len(axis)) + (kernel.ndim - len(contract_ind))
+    out_sharding = truncate_out_sharding(out_sharding, out_ndim)
+
   if quant_dot_general is not None:
     dimension_numbers = ((axis, contract_ind), ((), ()))
-    if not isinstance(quant_dot_general, nnx_wrappers.ToNNX):
-      return quant_dot_general(inputs, kernel, dimension_numbers, precision=None)
-    if initializing:
+    is_to_nnx = isinstance(quant_dot_general, nnx_wrappers.ToNNX)
+    if is_to_nnx and initializing:
       quant_dot_general.lazy_init(inputs, kernel, dimension_numbers, precision=None)
+      return quant_dot_general(inputs, kernel, dimension_numbers, precision=None, mutable=["aqt"])
+    explicit_axes = _explicit_axes_from_sharding(out_sharding) if (not initializing and out_sharding is not None) else ()
+    can_use_auto_axes = (
+        bool(explicit_axes)
+        and _requires_explicit_auto_axes(quant_dot_general)
+        and (not is_to_nnx or not jax.tree_util.tree_leaves(nnx.state(quant_dot_general)))
+    )
+    if can_use_auto_axes:
+
+      def _call_quant_dot(x, k):
+        return quant_dot_general(x, k, dimension_numbers, precision=None)
+
+      # pylint: disable-next=too-many-function-args
+      return jax.sharding.auto_axes(_call_quant_dot, out_sharding=out_sharding, axes=explicit_axes)(inputs, kernel)
+    if not is_to_nnx:
+      return quant_dot_general(inputs, kernel, dimension_numbers, precision=None)
     return quant_dot_general(inputs, kernel, dimension_numbers, precision=None, mutable=["aqt"])
 
   if compute_dtype is None:
     compute_dtype = inputs.dtype
-
-  if out_sharding is not None:
-    out_ndim = (inputs.ndim - len(axis)) + (kernel.ndim - len(contract_ind))
-    out_sharding = truncate_out_sharding(out_sharding, out_ndim)
 
   if (
       native_fp8_compute

@@ -19,6 +19,7 @@ All the functions include MaxText modules, such as Pyconfig, should be moved to 
 import collections
 from collections.abc import Mapping, Sequence
 import functools
+import inspect
 from functools import partial
 import os
 import socket
@@ -1500,6 +1501,10 @@ def transformer_engine_context():
 
 
 _te_moe_bootstrap_signature = None
+# True when the signature above came from `maybe_bootstrap_te_moe(..., compile_only=True)` (no NCCL EP).
+_te_moe_compile_only = False
+# True when `maybe_bootstrap_te_moe` halved per-call batch sizing for batch-split microbatches.
+_te_moe_halved_for_batch_split = False
 
 
 def get_te_moe_recv_capacity_per_rank():
@@ -1509,12 +1514,93 @@ def get_te_moe_recv_capacity_per_rank():
   return _te_moe_bootstrap_signature[5]
 
 
-def maybe_bootstrap_te_moe(config, mesh, shaped_batch):
-  """Eagerly initialize TransformerEngine NCCL EP for the fused MoEBlock path."""
+def get_te_moe_max_tokens_per_rank():
+  """Return the per-rank token bound used by the process-local TE bootstrap."""
+  if _te_moe_bootstrap_signature is None:
+    raise RuntimeError("TE MoE EP has not been bootstrapped yet.")
+  return _te_moe_bootstrap_signature[4]
+
+
+def is_te_moe_compile_only() -> bool:
+  """True after `maybe_bootstrap_te_moe(..., compile_only=True)` recorded EP capacities without NCCL EP."""
+  return _te_moe_compile_only
+
+
+def is_te_moe_bootstrapped_for_batch_split() -> bool:
+  """True when the active TE MoE bootstrap sized per-rank capacities for halved batch-split microbatches."""
+  return _te_moe_halved_for_batch_split
+
+
+def _te_ep_uses_borrowed_comm() -> bool:
+  """Returns True when TE EP supports multi-GPU-per-process via XLA borrowed comms."""
+  try:
+    from transformer_engine.jax.cpp_extensions import ep as tex_ep  # pylint: disable=import-outside-toplevel
+  except ImportError:
+    return False
+  fn = getattr(tex_ep, "use_nccl_comm_from_xla", None)
+  return bool(callable(fn) and fn())
+
+
+def _te_moe_batch_split_halves_batch(config, train_batch_size: int, dp_ep_size: int) -> bool:
+  """Returns True when config-level batch-split guards halve each TE MoE invocation batch size."""
+  from maxtext.layers import batch_split_auto  # pylint: disable=import-outside-toplevel
+
+  if not batch_split_auto.config_enables_batch_split(config):
+    return False
+  return train_batch_size > 0 and train_batch_size % 2 == 0 and (train_batch_size // 2) % dp_ep_size == 0
+
+
+def _set_te_local_ep_config(
+    *,
+    world_size: int,
+    rank: int,
+    ep_size: int,
+    num_ep_groups: int,
+    num_experts: int,
+    num_topk: int,
+    max_tokens_per_rank: int,
+    recv_capacity_per_rank: int,
+    hidden_dim: int,
+) -> None:
+  """Sets TE's host-side EpConfig without running device collectives or NCCL init (compile-only EP=1)."""
+  try:
+    from transformer_engine.jax.cpp_extensions import ep as tex_ep  # pylint: disable=import-outside-toplevel
+  except ImportError:
+    return
+  ep_config_cls = getattr(tex_ep, "EpConfig", None)
+  set_ep_config = getattr(tex_ep, "set_ep_config", None)
+  if ep_config_cls is None or not callable(set_ep_config):
+    return
+  ep_cfg_kwargs = {
+      "world_size": world_size,
+      "rank": rank,
+      "ep_size": ep_size,
+      "num_ep_groups": num_ep_groups,
+      "num_experts": num_experts,
+      "num_local_experts": num_experts // ep_size,
+      "max_tokens_per_rank": max_tokens_per_rank,
+      "recv_capacity_per_rank": recv_capacity_per_rank,
+      "hidden_dim": hidden_dim,
+      "num_topk": num_topk,
+  }
+  ep_cfg_params = inspect.signature(ep_config_cls).parameters
+  ep_cfg_kwargs = {k: v for k, v in ep_cfg_kwargs.items() if k in ep_cfg_params}
+  set_ep_config(ep_config_cls(**ep_cfg_kwargs))
+
+
+def maybe_bootstrap_te_moe(config, mesh, shaped_batch, *, compile_only: bool = False):
+  """Eagerly initialize TransformerEngine NCCL EP for the fused MoEBlock path.
+
+  With `compile_only=True` (ahead-of-time compilation on hosts whose devices cannot execute collectives on
+  the target topology mesh), only the exact per-rank token bound and receive capacity are computed and
+  recorded (plus TE's host-side local `EpConfig` at EP=1), without invoking `ep_bootstrap` or initializing
+  NCCL EP.
+  """
   if not getattr(config, "te_moe_block", False):
     return
 
-  if jax.local_device_count() != 1:
+  local_devices = jax.local_device_count()
+  if not compile_only and local_devices != 1 and not _te_ep_uses_borrowed_comm():
     raise ValueError(
         "te_moe_block=True requires one local device per process. Run MaxText with "
         "`test-maxtext.sh --multiprocess` or an equivalent one-GPU-per-process launcher."
@@ -1529,10 +1615,13 @@ def maybe_bootstrap_te_moe(config, mesh, shaped_batch):
   except ImportError as exc:
     raise ImportError("te_moe_block=True requires TransformerEngine with JAX EP MoE support.") from exc
 
+  data_axis = "data"
   ep_axis = "expert"
   fsdp_axis = "fsdp"
+  data_size = mesh.shape.get(data_axis, 1)
   ep_size = mesh.shape.get(ep_axis, 1)
   fsdp_size = mesh.shape.get(fsdp_axis, 1)
+  dp_ep_size = data_size * fsdp_size * ep_size
 
   loaded_batch_size, sequence_length = shaped_batch["inputs"].shape[:2]
   ga_steps = config.gradient_accumulation_steps
@@ -1540,22 +1629,35 @@ def maybe_bootstrap_te_moe(config, mesh, shaped_batch):
     raise ValueError(f"TE MoE EP loaded batch size ({loaded_batch_size}) must be divisible by GA steps ({ga_steps}).")
   # Bootstrap for one model invocation, not the full accumulated batch.
   # Cover both the loaded microbatch and the model-initialization batch.
-  batch_size = max(loaded_batch_size // ga_steps, config.micro_batch_size_to_train_on)
+  train_batch_size = max(loaded_batch_size // ga_steps, config.micro_batch_size_to_train_on)
+  halved_for_batch_split = _te_moe_batch_split_halves_batch(config, train_batch_size, dp_ep_size)
+  if halved_for_batch_split:
+    train_batch_size //= 2
+  batch_size = train_batch_size
   if config.eval_interval > 0:
     batch_size = max(batch_size, config.micro_batch_size_to_eval_on)
-  if batch_size <= 0 or batch_size % (fsdp_size * ep_size) != 0:
+  if batch_size <= 0 or batch_size % dp_ep_size != 0:
+    divisor_label = "DATA * FSDP * EP" if data_size > 1 else "FSDP * EP"
     raise ValueError(
-        f"TE MoE EP per-call batch size ({batch_size}) must be positive and divisible by FSDP * EP ({fsdp_size * ep_size})."
+        f"TE MoE EP per-call batch size ({batch_size}) must be positive and divisible by "
+        f"{divisor_label} ({dp_ep_size})."
     )
   if config.num_experts % ep_size != 0:
     raise ValueError(f"num_experts={config.num_experts} must be divisible by EP size={ep_size}.")
 
-  max_tokens_per_rank = (batch_size // (fsdp_size * ep_size)) * sequence_length
+  max_tokens_per_rank = (batch_size // dp_ep_size) * sequence_length
+  use_cudnn_fusion = not bool(getattr(config, "te_moe_disable_cudnn_gmm_fusion", False))
+  cap_extra_kwargs = (
+      {"use_cudnn_fusion": use_cudnn_fusion}
+      if "use_cudnn_fusion" in inspect.signature(get_moe_recv_capacity_per_rank).parameters
+      else {}
+  )
   worst_case_recv_capacity_per_rank = get_moe_recv_capacity_per_rank(
       num_experts=config.num_experts,
       num_experts_per_tok=config.num_experts_per_tok,
       max_tokens_per_rank=max_tokens_per_rank,
       ep_size=ep_size,
+      **cap_extra_kwargs,
   )
   recv_capacity_factor = None if config.ragged_buffer_factor <= 0 else config.ragged_buffer_factor
   recv_capacity_per_rank = get_moe_recv_capacity_per_rank(
@@ -1564,13 +1666,24 @@ def maybe_bootstrap_te_moe(config, mesh, shaped_batch):
       max_tokens_per_rank=max_tokens_per_rank,
       ep_size=ep_size,
       recv_capacity_factor=recv_capacity_factor,
+      **cap_extra_kwargs,
   )
   drop_on_overflow = recv_capacity_per_rank < worst_case_recv_capacity_per_rank
   hidden_dim = config.moe_expert_input_dim if config.moe_expert_input_dim > 0 else config.emb_dim
+  if compile_only:
+    world_size = int(np.prod(list(mesh.shape.values())))
+    rank = 0
+  else:
+    # TE ep_bootstrap requires `world_size` == mesh device count in both modes. On the
+    # borrowed-comm path (`local_devices > 1`), TE ignores `rank` for comm init (each
+    # device gets its identity from its mesh position) and uses `jax.process_index()` as
+    # the default `EpConfig.rank`.
+    world_size = jax.process_count() if local_devices == 1 else jax.device_count()
+    rank = jax.process_index()
 
   signature = (
-      jax.process_count(),
-      jax.process_index(),
+      world_size,
+      rank,
       ep_size,
       config.num_experts,
       max_tokens_per_rank,
@@ -1578,31 +1691,85 @@ def maybe_bootstrap_te_moe(config, mesh, shaped_batch):
       hidden_dim,
       drop_on_overflow,
   )
-  global _te_moe_bootstrap_signature
+  global _te_moe_bootstrap_signature, _te_moe_compile_only, _te_moe_halved_for_batch_split
+  if _te_moe_compile_only and (not compile_only or _te_moe_bootstrap_signature != signature):
+    # A compile-only record never initialized NCCL EP; allow replacing it for subsequent
+    # compile-only calls (e.g. estimator.py sweeping batch sizes via train_compile.is_oom)
+    # or a real live bootstrap.
+    _te_moe_bootstrap_signature = None
+    _te_moe_compile_only = False
+    _te_moe_halved_for_batch_split = False
   if _te_moe_bootstrap_signature == signature:
     return
   if _te_moe_bootstrap_signature is not None:
     raise ValueError(
-        f"TE MoE EP was already bootstrapped with {_te_moe_bootstrap_signature}, " f"but this run needs {signature}."
+        f"TE MoE EP was already bootstrapped with {_te_moe_bootstrap_signature}, but this run needs {signature}."
     )
 
-  with jax.set_mesh(mesh), mesh:
+  if compile_only:
+    max_logging.log(
+        "Recording TE MoE EP capacities for compile-only AoT (NCCL EP not initialized): "
+        f"world={world_size} ep={ep_size} num_experts={config.num_experts} "
+        f"max_tokens_per_rank={max_tokens_per_rank} recv_capacity_per_rank={recv_capacity_per_rank} "
+        f"hidden_dim={hidden_dim} drop_on_overflow={drop_on_overflow}"
+    )
+    if ep_size == 1:
+      _set_te_local_ep_config(
+          world_size=world_size,
+          rank=rank,
+          ep_size=ep_size,
+          num_ep_groups=data_size * fsdp_size,
+          num_experts=config.num_experts,
+          num_topk=config.num_experts_per_tok,
+          max_tokens_per_rank=max_tokens_per_rank,
+          recv_capacity_per_rank=recv_capacity_per_rank,
+          hidden_dim=hidden_dim,
+      )
+    record_ep_bootstrap_signature_for_moe(
+        num_experts=config.num_experts,
+        max_tokens_per_rank=max_tokens_per_rank,
+        recv_capacity_per_rank=recv_capacity_per_rank,
+        hidden_dim=hidden_dim,
+        ep_size=ep_size,
+    )
+    _te_moe_bootstrap_signature = signature
+    _te_moe_compile_only = True
+    _te_moe_halved_for_batch_split = halved_for_batch_split
+    return
+
+  # TE ep_bootstrap internally calls shard_map on a replicated dummy array, which
+  # rejects AxisType.Explicit meshes; mirror the exact device layout as Auto.
+  bootstrap_mesh = mesh
+  if isinstance(mesh, jax.sharding.Mesh) and any(
+      ax_type == jax.sharding.AxisType.Explicit for ax_type in getattr(mesh, "axis_types", ())
+  ):
+    bootstrap_mesh = jax.sharding.Mesh(mesh.devices, mesh.axis_names)
+
+  bootstrap_extra_kwargs = (
+      {"num_topk": config.num_experts_per_tok} if "num_topk" in inspect.signature(ep_bootstrap).parameters else {}
+  )
+
+  # Enter both set_mesh and the concrete physical mesh context: TE's _get_mesh()
+  # reads the physical mesh context first and falls back to AbstractMesh (which
+  # lacks .devices and fails under self-hosted ep_bootstrap).
+  with jax.set_mesh(bootstrap_mesh), bootstrap_mesh:
     max_logging.log(
         "Bootstrapping TE MoE EP: "
-        f"world={jax.process_count()} rank={jax.process_index()} ep={ep_size} "
+        f"world={world_size} rank={rank} ep={ep_size} "
         f"num_experts={config.num_experts} max_tokens_per_rank={max_tokens_per_rank} "
         f"recv_capacity_per_rank={recv_capacity_per_rank} hidden_dim={hidden_dim} "
         f"recv_capacity_factor={recv_capacity_factor} drop_on_overflow={drop_on_overflow}"
     )
     ep_bootstrap(
-        world_size=jax.process_count(),
-        rank=jax.process_index(),
+        world_size=world_size,
+        rank=rank,
         num_experts=config.num_experts,
         max_tokens_per_rank=max_tokens_per_rank,
         recv_capacity_per_rank=recv_capacity_per_rank,
         hidden_dim=hidden_dim,
         max_token_dtype=config.dtype,
         drop_on_overflow=drop_on_overflow,
+        **bootstrap_extra_kwargs,
     )
     record_ep_bootstrap_signature_for_moe(
         num_experts=config.num_experts,
@@ -1612,6 +1779,8 @@ def maybe_bootstrap_te_moe(config, mesh, shaped_batch):
         ep_size=ep_size,
     )
   _te_moe_bootstrap_signature = signature
+  _te_moe_compile_only = compile_only
+  _te_moe_halved_for_batch_split = halved_for_batch_split
 
 
 def maybe_pad(inputs, tile_size):

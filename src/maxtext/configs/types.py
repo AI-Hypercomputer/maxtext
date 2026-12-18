@@ -777,6 +777,14 @@ class Quantization(BaseModel):
           "'full' also overlaps attention QKV and output projections."
       ),
   )
+  te_fp8_prefetch_dense: bool = Field(
+      False,
+      description=(
+          "With quantization='te_fp8_currentscaling' on an auto-sharded GPU mesh, quantize and all-gather each "
+          "TransformerEngine dense kernel once in FP8 and reduce its weight gradient once. Under enable_batch_split, "
+          "the two microbatches' attention and shared-expert denses share that FP8 all-gather and reduce-scatter."
+      ),
+  )
 
 
 class ModelArchitecture(BaseModel):
@@ -3896,7 +3904,8 @@ class LayoutAndSharding(BaseModel):
       description=(
           "Enable generalized 2-microbatch interleaved batch-split scheduling on supported scanned MoE decoder"
           " layers. Splits each device's local batch into two microbatches and overlaps EP dispatch/combine"
-          " collectives (all-gather/reduce-scatter with ring of experts, ragged all-to-all otherwise) with"
+          " collectives (all-gather/reduce-scatter with ring of experts, TE NCCL EP with te_moe_block=True,"
+          " or ragged all-to-all otherwise) with"
           " attention and expert compute, while overlapping FSDP weight all-gathers and deferred weight-gradient"
           " reduce-scatters across full layers when prefetch_fsdp_weights=True. Requires scan_layers=True,"
           " remat_policy!='none', and sparse_matmul=True for MoE layers. Mutually exclusive with legacy"
@@ -3911,6 +3920,16 @@ class LayoutAndSharding(BaseModel):
           "SparseCore that enable_batch_split pins its EP token dispatch/combine collectives to. -1 (auto) uses the"
           " SparseCore not used by FSDP prefetch (SC0 on chips with two SparseCores, such as TPU7x). 0 or 1 pins to"
           " that SparseCore. Ignored (collectives stay unpinned) on chips without two SparseCores."
+      ),
+  )
+  batch_split_recompute_moe_input: bool = Field(
+      False,
+      description=(
+          "GPU TransformerEngine MoE (te_moe_block=True) under enable_batch_split: do not keep the two microbatches'"
+          " MoE inputs or the attention residuals from the forward. The backward reruns each layer's attention"
+          " forward one layer early (when the layer above needs those MoE inputs) and keeps its Q/K/V, fused"
+          " attention output and output projection until the layer's attention backward. This saves about two"
+          " microbatch activations per layer of HBM for a small attention-projection recompute. Ignored elsewhere."
       ),
   )
 
@@ -7489,7 +7508,12 @@ def _validate_batch_split(config: Any) -> None:
     max_logging.warning("enable_batch_split=True has no effect on dense models (num_experts <= 1).")
   else:
     rbf = getattr(config, "ragged_buffer_factor", -1.0)
-    if not config.use_ring_of_experts and getattr(config, "sparse_matmul", False) and rbf <= 0:
+    if (
+        not config.use_ring_of_experts
+        and not getattr(config, "te_moe_block", False)
+        and getattr(config, "sparse_matmul", False)
+        and rbf <= 0
+    ):
       rules = getattr(config, "logical_axis_rules", None)
       exp_axes = infer_ep_axes(rules) if rules else ("expert",)
       ep_size = _resolve_mesh_axes_size(config, exp_axes)
@@ -7510,11 +7534,6 @@ def _validate_batch_split(config: Any) -> None:
   )
   if using_pp:
     max_logging.warning("enable_batch_split=True does not batch-split the pipeline-parallel stages.")
-  if getattr(config, "te_moe_block", False):
-    max_logging.warning(
-        "enable_batch_split=True does not support te_moe_block=True;"
-        " the MoE layers will fall back to the regular/prefetch scan."
-    )
   if config.prefetch_fsdp_weights and getattr(config, "prefetch_fsdp_fp8_weights", False):
     max_logging.warning(
         "enable_batch_split=True does not support prefetch_fsdp_fp8_weights=True yet;"
@@ -12122,6 +12141,18 @@ class MaxTextConfig(
 
       if self.te_comm_gemm_overlap != TeCommGemmOverlapPolicy.DISABLED:
         self._validate_te_comm_gemm_overlap()
+    if self.te_fp8_prefetch_dense:
+      if self.quantization != "te_fp8_currentscaling":
+        raise ValueError("te_fp8_prefetch_dense=True requires quantization='te_fp8_currentscaling'.")
+      if self.te_comm_gemm_overlap != TeCommGemmOverlapPolicy.DISABLED:
+        raise ValueError("te_fp8_prefetch_dense=True requires te_comm_gemm_overlap='disabled'.")
+      if self.prefetch_fsdp_weights:
+        raise ValueError(
+            "te_fp8_prefetch_dense=True already all-gathers each dense kernel once per layer in FP8; use"
+            " prefetch_fsdp_weights=False."
+        )
+      if self.shard_mode != ShardMode.AUTO:
+        raise ValueError("te_fp8_prefetch_dense=True requires shard_mode='auto'.")
 
     constant_bound_config = getattr(self, "constant_bound_config", None)
     if isinstance(constant_bound_config, str):

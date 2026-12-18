@@ -135,7 +135,7 @@ Common fallback reasons include:
   (`forced_routed_experts`), or `parameter_memory_host_offload=True`;
 - `moe_dropless_fallback='layer'`, `log_required_ragged_buffer_factor=True`, or
   `moe_log_max_load_ratio=True` (`moe_dropless_fallback='step'` is supported);
-- `dropout_rate > 0`, `sparse_matmul=False`, `te_moe_block=True`, `moe_use_fused_gmm3d=True`,
+- `dropout_rate > 0`, `sparse_matmul=False`, `moe_use_fused_gmm3d=True`,
   `num_moe_emb_chunks > 0`, or `record_internal_nn_metrics=True`;
 - in ragged all-to-all mode (`use_ring_of_experts=False`): `decoder_block=llama4`,
   `moe_tc_ragged_3d_dispatch=True`, EP axes absent from token batch/sequence sharding, or
@@ -369,3 +369,32 @@ reducing step time versus unsplit ragged all-to-all on TPU7x.
 ![DeepSeek-V3 671B 64x GB300 EP=64 r2a_bs_on forward F1-F4 XProf trace](../../_static/batch_split_r2a_gb300_64gpu_r2a_bs_on_fwd.png)
 
 ![DeepSeek-V3 671B 64x GB300 EP=64 r2a_bs_on backward B4-B1 XProf trace](../../_static/batch_split_r2a_gb300_64gpu_r2a_bs_on_bwd.png)
+
+## TransformerEngine NCCL-EP MoE mode (`te_moe_block=True`)
+
+On NVIDIA GPUs with TransformerEngine (builds providing JAX EP/MoE symbols, e.g. TE 2.21+ / 3.1+), setting `te_moe_block=True` alongside
+`enable_batch_split=True` runs batch-split directly over TE NCCL-EP dispatch/combine,
+MXFP8/current-scaling grouped GEMM, and cuDNN CuTeDSL GLU/dGLU kernels
+(`src/maxtext/layers/batch_split_te_moe.py`).
+
+Two additional GPU-only options further reduce communication overhead and peak HBM under
+`shard_mode=auto` with `quantization=te_fp8_currentscaling`:
+
+- `te_fp8_prefetch_dense=True`: quantizes each Attention and Shared-Expert kernel shard once per
+  layer with `AmaxScope.FSDP`, prefetches the FP8 kernel 1 layer ahead in forward (2 layers ahead in
+  backward with `batch_split_recompute_moe_input=True`), shares it across both microbatches, and
+  sums `MB0 + MB1` local weight-gradient partials before a single `psum_scatter` per leaf (`2x`
+  reduction in dense AG and RS bytes).
+- `batch_split_recompute_moe_input=True`: drops stacked per-layer MoE input and MLA latent residuals
+  by linearizing layer `k-1` attention at the start of backward layer `k` while preserving `context`
+  (`O + lse`), reducing peak HBM by ~30 GiB on 64x GB300 so `pdbs=10` fits in pure HBM.
+
+### GB300 GPU DeepSeek-V3 671B (`te_moe_block=True`, 64x GB300, `EP=64`, `pdbs=8`, `seq=4096`): `BS=off` vs. `BS=on`
+
+![DeepSeek-V3 671B 64x GB300 EP=64 TE MoE BS=off forward XProf trace](../../_static/batch_split_te_moe_gb300_64gpu_pdbs8_bs_off_fwd.png)
+
+![DeepSeek-V3 671B 64x GB300 EP=64 TE MoE BS=on forward XProf trace](../../_static/batch_split_te_moe_gb300_64gpu_pdbs8_bs_on_fwd.png)
+
+![DeepSeek-V3 671B 64x GB300 EP=64 TE MoE BS=off backward XProf trace](../../_static/batch_split_te_moe_gb300_64gpu_pdbs8_bs_off_bwd.png)
+
+![DeepSeek-V3 671B 64x GB300 EP=64 TE MoE BS=on backward XProf trace](../../_static/batch_split_te_moe_gb300_64gpu_pdbs8_bs_on_bwd.png)

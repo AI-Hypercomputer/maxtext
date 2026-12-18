@@ -696,7 +696,7 @@ class AutoBoundaryToyTest(parameterized.TestCase):
         y, _, _ = self.moe(x_in, **self._static_kwargs)
         return x_in + y
 
-    # `out_sharding` is ignored on `sparse_matmul` (`te_moe_block=True` is already blocked), so callers like Mixtral pass.
+    # `out_sharding` is forwarded on TE MoE and ignored on non-TE `sparse_matmul`, so callers like Mixtral pass.
     ok_layer = _StaticLayer(nnx.Rngs(params=5), static_kwargs={"out_sharding": "placeholder_sharding"})
     c_ok, i_ok, cnt_ok, _ = _trace(ok_layer, x)
     plan_ok = bsa.build_plan(c_ok, i_ok, cnt_ok, jnp.float32, _NO_METRIC_CONSUMERS)
@@ -1564,12 +1564,95 @@ class RaggedA2AConfigTest(parameterized.TestCase):
     self.assertIn("enable_batch_split=True", bwd_desc)
     self.assertIn("g_out", bwd_desc)
 
-  def test_validate_batch_split_te_moe_block_warning(self):
-    warns = self._validate_warnings(te_moe_block=True, ragged_buffer_factor=1.5)
-    self.assertTrue(any("te_moe_block=True" in w for w in warns), f"Unexpected warnings: {warns}")
+  def test_validate_batch_split_te_moe_block_no_warning(self):
+    self.assertEqual(self._validate_warnings(te_moe_block=True, ragged_buffer_factor=1.5), [])
+    # Dropless ragged-A2A warning is suppressed when te_moe_block=True.
+    self.assertEqual(self._validate_warnings(te_moe_block=True, ragged_buffer_factor=-1.0), [])
     self.assertEqual(self._validate_warnings(te_moe_block=False, ragged_buffer_factor=1.5), [])
 
-  # PR coverage: `test_validate_batch_split_te_moe_block_warning` and existing `RaggedA2AConfigTest`.
+  def test_te_moe_config_predicates_and_support_guard(self):
+    te_cfg = types.SimpleNamespace(
+        sparse_matmul=True,
+        use_ring_of_experts=False,
+        te_moe_block=True,
+        prefuse_moe_weights=True,
+        moe_unsliced_prefused_wi=False,
+        moe_routed_output="remat",
+    )
+    self.assertTrue(bsa.uses_te_moe(te_cfg))
+    self.assertFalse(bsa.uses_ragged_a2a(te_cfg))
+    self.assertTrue(bsa.uses_route_residual(te_cfg))
+    with mock.patch.object(bsa, "_te_moe_support_reason", return_value=None):
+      self.assertEqual(bsa.unsupported_config_reasons(te_cfg), [])
+    with mock.patch.object(bsa, "_te_moe_support_reason", return_value="TransformerEngine >= 3.1 EP primitives"):
+      self.assertIn("TransformerEngine >= 3.1 EP primitives", bsa.unsupported_config_reasons(te_cfg))
+    for bad_loc in ("device", "offload"):
+      te_cfg.moe_routed_output = bad_loc
+      with mock.patch.object(bsa, "_te_moe_support_reason", return_value=None):
+        self.assertIn("moe_routed_output=='remat'", bsa.unsupported_config_reasons(te_cfg))
+
+  def test_auto_plan_te_moe_three_tuple_and_capacity_intermediates(self):
+    class _FakeTeRoutedMoE(nnx.Module):
+      """Minimal TE RoutedMoE returning 3-tuple capacity+bias aux."""
+
+      def __init__(self, rngs: nnx.Rngs):
+        self.w = nnx.Param(jnp.ones((4, 4), jnp.bfloat16))
+
+      def __call__(self, inputs, **_kwargs):  # pylint: disable=arguments-differ
+        tr = bsa.active_trace()
+        if tr is not None:
+          return tr.boundary(self, {"inputs": inputs})
+        out = jnp.einsum("bsh,hf->bsf", inputs, self.w[...])
+        lb = jnp.asarray(0.0, dtype=inputs.dtype)
+        total_recv = jnp.asarray([[inputs.shape[0] * inputs.shape[1]]], dtype=jnp.int32)
+        recv_cap = jnp.asarray(64, dtype=jnp.int32)
+        bias_upd = jnp.zeros((4,), dtype=jnp.float32)
+        return out, lb, (total_recv, recv_cap, bias_upd)
+
+    class _FakeDeepSeekTeLayer(nnx.Module):
+      """Minimal decoder layer sowing TE MoE receive-capacity intermediates."""
+
+      def __init__(self, *, illegal_overflow: bool = False, rngs: nnx.Rngs):
+        self.illegal_overflow = illegal_overflow
+        self.shared_w = nnx.Param(jnp.ones((4, 4), jnp.bfloat16) * 0.5)
+        self.routed_experts = _FakeTeRoutedMoE(rngs=rngs)
+
+      def __call__(self, inputs):  # pylint: disable=arguments-differ
+        routed, lb, aux = self.routed_experts(inputs)
+        shared = jnp.einsum("bsh,hf->bsf", inputs, self.shared_w[...])
+        total_recv, recv_cap, bias_upd = aux
+        self.sow(nnx.Intermediate, "moe_lb_loss", lb)
+        self.sow(nnx.Intermediate, "te_moe_total_recv_tokens", total_recv)
+        self.sow(nnx.Intermediate, "te_moe_recv_capacity_per_rank", recv_cap)
+        if self.illegal_overflow:
+          ov = jnp.any(routed > 0)
+        else:
+          ov = jnp.any(total_recv > recv_cap)
+        self.sow(nnx.Intermediate, "te_moe_capacity_overflow", ov)
+        self.sow(nnx.Intermediate, "moe_bias_updates", bias_upd)
+        return inputs + (routed + shared)
+
+    cfg = types.SimpleNamespace(dtype=jnp.bfloat16, te_moe_block=True, sparse_matmul=True, use_ring_of_experts=False)
+    x = jnp.ones((2, 4, 4), jnp.bfloat16)
+    with mock.patch.object(bsa, "_is_routed_moe", side_effect=lambda m: isinstance(m, _FakeTeRoutedMoE)):
+      layer = _FakeDeepSeekTeLayer(rngs=nnx.Rngs(0))
+      gd, w, s = nnx.split(layer, nnx.Param, ...)
+      unit = bsa.AutoUnit("fake_te_dsv3", cfg, engine="homogeneous")
+      plan = unit.plan(lambda w_, s_: nnx.merge(gd, w_, s_), lambda l, x_, _da, _dk: l(x_), x, w, s, (), ())
+      self.assertTrue(plan.additive)
+      self.assertEqual(plan.s_mode, "engine")
+      self.assertTrue(plan.sows_lb)
+      self.assertTrue(plan.sows_bias)
+      self.assertTrue(plan.sows_te_moe_capacity)
+
+      bad_layer = _FakeDeepSeekTeLayer(illegal_overflow=True, rngs=nnx.Rngs(1))
+      gd_b, w_b, s_b = nnx.split(bad_layer, nnx.Param, ...)
+      bad_unit = bsa.AutoUnit("fake_te_bad", cfg, engine="homogeneous")
+      with self.assertRaises(bsa.AutoFallback) as cm:
+        bad_unit.plan(lambda w_, s_: nnx.merge(gd_b, w_, s_), lambda l, x_, _da, _dk: l(x_), x, w_b, s_b, (), ())
+      self.assertEqual(cm.exception.code, "aux_transformed")
+
+  # PR coverage: `test_validate_batch_split_te_moe_block_no_warning` and existing `RaggedA2AConfigTest`.
   @pytest.mark.scheduled_only
   def test_gpu_rejects_tc_ragged_sort_and_sparse_core_pinning(self):
     for hw in ("gpu", "gpu_multiprocess"):
