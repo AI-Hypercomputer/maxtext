@@ -57,13 +57,13 @@ EXCLUDED_GCLOUD_PACKAGES = (
     "xprof",
 )
 
-# Versions this environment pins away from the source lock. tokamax imports xprof at module scope
-# from 0.0.13 onwards (still the case in 0.0.16), and maxtext imports tokamax from megablox, so with
-# xprof filtered out above every test that reaches maxtext.layers.moe fails to collect. 0.0.12 is
-# the last release that does not need xprof, so the decoupled environment stays free of the Cloud
-# clients without holding the hardware locks back. Drop this once tokamax no longer requires xprof,
-# or once xprof is safe to install here.
-PINNED_PACKAGES = {"tokamax": "tokamax==0.0.12"}
+# Versions this environment pins away from the source lock. cuda12-requirements.txt pins tokamax
+# at >=0.0.14 (via cuda12_overrides.txt), and 0.0.14..0.0.18 import xprof at module scope, which
+# fails when xprof is filtered out above. 0.0.19 guards its xprof import, so pin >=0.0.19,!=0.1.0
+# here so `uv pip install --resolution=lowest` picks 0.0.19 instead of falling back to 0.0.14
+# (and install decoupled-requirements.txt with --no-deps so tokamax's xprof>=2.23.1 dist
+# requirement does not pull google-cloud-storage / fsspec[gcs] back in).
+PINNED_PACKAGES = {"tokamax": "tokamax>=0.0.19,!=0.1.0"}
 # orbax-checkpoint>=0.12.9 declares etils[epath-gcs], which pulls gcsfs and google-cloud-storage
 # into this environment even though orbax never imports them (and uv resolves the extra regardless of
 # the filtering above). 0.12.8 is the last release without that extra; Multi-Tier Checkpointing, the
