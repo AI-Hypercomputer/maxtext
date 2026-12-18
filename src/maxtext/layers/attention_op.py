@@ -2012,6 +2012,10 @@ class AttentionOp(nnx.Module):
         dq_reduction_steps = _DEFAULT_DQ_REDUCTION_STEPS
       else:
         dq_reduction_steps = None
+      dq_accum_kwargs = {}
+      if config.sa_dq_accum_float32:
+        # Only passed when enabled so older Tokamax releases (<= 0.0.19) keep working by default.
+        dq_accum_kwargs["dq_accum_float32"] = True
       return tokamax_splash_kernel.SplashConfig(
           block_q=min(blocks.block_q, q_len),
           block_kv=min(blocks.block_kv, kv_len),
@@ -2047,6 +2051,7 @@ class AttentionOp(nnx.Module):
           use_experimental_scheduler=self.use_splash_scheduler,
           **diag_skip_kwargs,
           **quant_kwargs,
+          **dq_accum_kwargs,
       )
     return splash_attention_kernel.BlockSizes(
         block_q=min(blocks.block_q, q_len),

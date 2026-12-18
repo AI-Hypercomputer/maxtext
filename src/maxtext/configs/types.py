@@ -1606,6 +1606,14 @@ class SplashAttention(BaseModel):
       0,
       description="the number of reduction steps. For now, only 3 or all the kv steps are supported.",
   )
+  sa_dq_accum_float32: bool = Field(
+      False,
+      description=(
+          "Maps to Tokamax SplashConfig.dq_accum_float32. Accumulate Splash Attention HBM dQ reduction buffers in"
+          " float32 across all reduction paths (dq_reduction_steps 1, 3, and None) before casting once back to query"
+          " dtype. Requires use_tokamax_splash=True and attention='flash'."
+      ),
+  )
   sa_quant_mode: SplashQuantMode = Field(
       SplashQuantMode.UNQUANTIZED,
       description="Default Splash Attention quantization strategy (unquantized, cast, per_tensor, per_axis).",
@@ -11766,6 +11774,14 @@ class MaxTextConfig(
       if self.context_parallel_strategy.lower() in ("ring", "usp"):
         raise ValueError(
             "sa_dkv_reuse_scaled_q is not supported with context_parallel_strategy"
+            f" '{self.context_parallel_strategy}'; use 'all_gather' or 'ulysses'."
+        )
+    if self.sa_dq_accum_float32:
+      if not (self.use_tokamax_splash and self.attention == "flash"):
+        raise ValueError("sa_dq_accum_float32 requires use_tokamax_splash=True and attention='flash'.")
+      if self.context_parallel_strategy.lower() in ("ring", "usp"):
+        raise ValueError(
+            "sa_dq_accum_float32 is not supported with context_parallel_strategy"
             f" '{self.context_parallel_strategy}'; use 'all_gather' or 'ulysses'."
         )
     if self.sa_ignore_segment_ids:

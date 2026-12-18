@@ -1883,6 +1883,7 @@ use_max_logit_estimate: -1 # -1 means no estimate, any > 0 value will be used as
 cost_estimate_flops_fwd: -1 # -1 means using splash default cost estmiation, any >= 0 value will be used as cost estmiation for splash to overlap for communication (forward)
 cost_estimate_flops_bwd: -1 # -1 means using splash default cost estmiation, any >= 0 value will be used as cost estmiation for splash to overlap for communication (backward)
 dq_reduction_steps: 0 #the number of reduction steps. For now, only 3 or all the kv steps are supported.
+sa_dq_accum_float32: false # Accumulate Tokamax Splash HBM dQ reduction buffers in float32 (maps to SplashConfig.dq_accum_float32; requires use_tokamax_splash=true).
 ### Determine if we want to use load balance for context parallelism
 context_parallel_load_balance: true
 # Load-balance causal attention inside each attention layer only: the layer input, positions and segment ids are

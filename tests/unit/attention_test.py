@@ -967,6 +967,7 @@ def _create_mock_flash_op(
       cost_estimate_flops_fwd=-1,
       cost_estimate_flops_bwd=-1,
       dq_reduction_steps=-1,
+      sa_dq_accum_float32=False,
       use_max_logit_estimate=-1,
       shard_mode="none",
       debug_sharding=False,
@@ -1111,6 +1112,7 @@ class BlockCausalMaskTest(unittest.TestCase):
         cost_estimate_flops_fwd=-1,
         cost_estimate_flops_bwd=-1,
         dq_reduction_steps=-1,
+        sa_dq_accum_float32=False,
         local_sliding_window_size=4,
     )
     for override_key, override_val in config_overrides.items():
@@ -2328,6 +2330,7 @@ class AttentionTypeResolutionTest(unittest.TestCase):
           cost_estimate_flops_fwd=-1,
           cost_estimate_flops_bwd=-1,
           dq_reduction_steps=0,
+          sa_dq_accum_float32=False,
           use_max_logit_estimate=0,
           shard_mode="auto",
           logical_axis_rules=[("activation_length", "context")],
