@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for SPMD DiLoCo scheduling."""
+"""Unit tests for SPMD DiLoCo scheduling and state handling."""
 
 from types import SimpleNamespace
 
@@ -26,12 +26,31 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 import numpy as np
 import optax
 
+from maxtext.common.train_state_nnx import TrainStateNNX
 from maxtext.trainers.diloco import diloco
+from maxtext.trainers.diloco.utils import spmd_diloco_sync
+from maxtext.utils import diloco_sharding
 
 # Shared replica and layer counts across DiLoCo unit test suites.
 _NUM_REPLICAS = 2
 _NUM_LAYERS = 2
 _NUM_FRAGMENTS = 3
+
+
+class _TinyLinearModel(nnx.Module):
+  """Minimal pure-NNX linear model shared across DiLoCo unit tests."""
+
+  def __init__(self, *, rngs: nnx.Rngs):
+    self.dense = nnx.Linear(
+        2,
+        1,
+        kernel_init=nnx.initializers.ones_init(),
+        bias_init=nnx.initializers.zeros_init(),
+        rngs=rngs,
+    )
+
+  def __call__(self, x):
+    return self.dense(x)
 
 
 def _make_diloco_mesh(*, num_replicas: int = _NUM_REPLICAS) -> Mesh:
@@ -69,7 +88,7 @@ def _make_streaming_config(
 def _make_initial_state(mesh: Mesh, step_dtype=jnp.uint32) -> diloco.DiLoCoTrainState:
   """Builds a 2-replica DiLoCoTrainState using a uint32 step counter like Flax NNX."""
   replicated = NamedSharding(mesh, P())
-  diloco_sharding = NamedSharding(mesh, P("diloco"))
+  replica_sharding = NamedSharding(mesh, P("diloco"))
   params = {
       "decoder": {
           "layers": jnp.zeros((_NUM_LAYERS, 4), dtype=jnp.float32),
@@ -78,10 +97,10 @@ def _make_initial_state(mesh: Mesh, step_dtype=jnp.uint32) -> diloco.DiLoCoTrain
   }
   outer_params = jax.device_put(params, replicated)
   inner_model = jax.tree.map(
-      lambda x: jax.device_put(jnp.stack([x] * _NUM_REPLICAS), diloco_sharding),
+      lambda x: jax.device_put(jnp.stack([x] * _NUM_REPLICAS), replica_sharding),
       params,
   )
-  inner_step = jax.device_put(jnp.zeros((_NUM_REPLICAS,), dtype=step_dtype), diloco_sharding)
+  inner_step = jax.device_put(jnp.zeros((_NUM_REPLICAS,), dtype=step_dtype), replica_sharding)
   outer_optimizer = optax.sgd(0.5, momentum=0.0, nesterov=True)
   outer_opt_state = jax.device_put(outer_optimizer.init(outer_params), replicated)
   return diloco.DiLoCoTrainState(
@@ -261,6 +280,244 @@ class DiLoCoScheduleTest(parameterized.TestCase):
     bad_delay = _make_streaming_config(num_fragments=3, sync_period=3, delay_v=3)
     with self.assertRaisesRegex(ValueError, "num_communication_overlapping_steps"):
       diloco.build_diloco_train_step(bad_delay, _toy_inner_step)
+
+
+def _make_state_config(*, streaming: bool = False) -> SimpleNamespace:
+  """Builds a minimal config namespace for vanilla or streaming DiLoCo state tests."""
+  return SimpleNamespace(
+      enable_diloco=True,
+      enable_streaming_diloco=streaming,
+      num_diloco_replicas=_NUM_REPLICAS,
+      num_decoder_layers=_NUM_LAYERS,
+      num_diloco_fragments=2 if streaming else None,
+      diloco_sync_period=2,
+      diloco_outer_lr=0.5,
+      diloco_outer_momentum=0.9,
+      num_communication_overlapping_steps=0,
+      communication_overlapping_alpha=0.0,
+      use_sequential_layers=True,
+      param_scan_axis=0,
+      diloco_bucketize_non_scanned=False,
+  )
+
+
+def _make_train_state_nnx() -> TrainStateNNX:
+  """Constructs a fresh TrainStateNNX with Flax NNX's default uint32 OptState step."""
+  model = _TinyLinearModel(rngs=nnx.Rngs(params=jax.random.key(0)))
+  optimizer = nnx.Optimizer(model, optax.sgd(0.1), wrt=nnx.Param)
+  return TrainStateNNX(model, optimizer)
+
+
+def _make_inner_step(graphdef):
+  """Returns an NNX inner train step matching MaxText's graphdef + pure-state signature."""
+
+  def inner_step(state, batch, prng_key):
+    del prng_key  # Unused.
+    train_state = nnx.merge(graphdef, state)
+    inputs, labels = batch
+
+    def loss_fn(model):
+      return jnp.mean(jnp.square(model(inputs) - labels))
+
+    loss, grads = nnx.value_and_grad(loss_fn)(train_state.model)
+    train_state.optimizer.update(train_state.model, grads)
+    _, new_state = nnx.split(train_state)
+    return new_state, loss
+
+  return inner_step
+
+
+class SpmdDilocoStateTest(parameterized.TestCase):
+  """Tests that DiLoCoTrainState.step stays a bare uint32 array across init, AOT, and steps."""
+
+  @parameterized.named_parameters(
+      ("vanilla", False),
+      ("streaming", True),
+  )
+  def test_setup_diloco_initial_state_avoids_step1_recompilation(self, streaming):
+    """Step 0 and step 1 must share one PyTreeDef so jax.jit compiles the DiLoCo step once."""
+    mesh = _make_diloco_mesh()
+    config = _make_state_config(streaming=streaming)
+    replicated = NamedSharding(mesh, P())
+
+    with jax.set_mesh(mesh):
+      train_state = _make_train_state_nnx()
+      graphdef, pure_state = nnx.split(train_state)
+      pure_state = jax.tree.map(lambda x: jax.device_put(x, replicated), pure_state)
+      state_mesh_shardings = jax.tree.map(lambda _: replicated, pure_state)
+
+      diloco_state = spmd_diloco_sync.setup_diloco_initial_state(
+          state=pure_state,
+          config=config,
+          mesh=mesh,
+          state_mesh_shardings=state_mesh_shardings,
+      )
+      self.assertNotIsInstance(diloco_state.step, nnx.Variable)
+      self.assertIsInstance(diloco_state.step, jax.Array)
+      self.assertEqual(diloco_state.step.dtype, jnp.uint32)
+      self.assertEqual(diloco_state.step.sharding, replicated)
+
+      _, outer_params_sharding, _ = nnx.split(state_mesh_shardings.model, nnx.Param, ...)
+      outer_params_sharding = outer_params_sharding.to_pure_dict()
+      diloco_shardings = diloco.DiLoCoTrainState(
+          inner_state=diloco_sharding.add_diloco_to_sharding(state_mesh_shardings),
+          params=outer_params_sharding,
+          outer_opt_state=(optax.TraceState(trace=outer_params_sharding), optax.EmptyState()),
+          step=replicated,
+      )
+
+      raw_step = diloco.build_diloco_train_step(config, _make_inner_step(graphdef), mesh=mesh)
+      trace_count = 0
+
+      def counted_step(state, batch, prng_key):
+        nonlocal trace_count
+        trace_count += 1
+        return raw_step(state, batch, prng_key)
+
+      batch_sharding = NamedSharding(mesh, P("diloco"))
+      p_train_step = jax.jit(
+          counted_step,
+          in_shardings=(diloco_shardings, (batch_sharding, batch_sharding), None),
+          out_shardings=(diloco_shardings, None),
+          donate_argnums=0,
+      )
+
+      inputs = jax.device_put(jnp.ones((_NUM_REPLICAS, 2, 2), dtype=jnp.float32), batch_sharding)
+      labels = jax.device_put(jnp.zeros((_NUM_REPLICAS, 2, 1), dtype=jnp.float32), batch_sharding)
+
+      init_treedef = jax.tree_util.tree_structure(diloco_state)
+      state = diloco_state
+      for expected_step in range(1, 4):
+        state, _ = p_train_step(state, (inputs, labels), None)
+        self.assertEqual(int(state.step), expected_step)
+        self.assertEqual(jax.tree_util.tree_structure(state), init_treedef)
+      self.assertEqual(trace_count, 1)
+
+  def test_build_diloco_state_unwraps_step_and_avoids_step1_recompilation(self):
+    """`build_diloco_state` must unwrap `nnx.OptState` so jitted training compiles once."""
+    mesh = _make_diloco_mesh()
+    config = _make_state_config(streaming=False)
+    replicated = NamedSharding(mesh, P())
+    batch_sharding = NamedSharding(mesh, P("diloco"))
+
+    with jax.set_mesh(mesh):
+      train_state = _make_train_state_nnx()
+      graphdef, pure_state = nnx.split(train_state)
+      diloco_state, _ = diloco.build_diloco_state(config, lambda: pure_state, mesh=mesh)
+      self.assertNotIsInstance(diloco_state.step, nnx.Variable)
+      self.assertIsInstance(diloco_state.step, jax.Array)
+      self.assertEqual(diloco_state.step.dtype, jnp.uint32)
+      self.assertEqual(diloco_state.step.sharding, replicated)
+
+      raw_step = diloco.build_diloco_train_step(config, _make_inner_step(graphdef), mesh=mesh)
+      trace_count = 0
+
+      def counted_step(state, batch, prng_key):
+        nonlocal trace_count
+        trace_count += 1
+        return raw_step(state, batch, prng_key)
+
+      p_train_step = jax.jit(counted_step, donate_argnums=0)
+      inputs = jax.device_put(jnp.ones((_NUM_REPLICAS, 2, 2), dtype=jnp.float32), batch_sharding)
+      labels = jax.device_put(jnp.zeros((_NUM_REPLICAS, 2, 1), dtype=jnp.float32), batch_sharding)
+
+      init_treedef = jax.tree_util.tree_structure(diloco_state)
+      state = diloco_state
+      for expected_step in range(1, 3):
+        state, _ = p_train_step(state, (inputs, labels), None)
+        self.assertEqual(int(state.step), expected_step)
+        self.assertEqual(jax.tree_util.tree_structure(state), init_treedef)
+      self.assertEqual(trace_count, 1)
+
+  def test_build_abstract_diloco_state_matches_runtime_step_dtype_and_sharding(self):
+    """Abstract DiLoCo state must match runtime `step` PyTreeDef, `uint32` dtype, and sharding."""
+    mesh = _make_diloco_mesh()
+    config = _make_state_config(streaming=False)
+    replicated = NamedSharding(mesh, P())
+
+    with jax.set_mesh(mesh):
+      abs_train_state = nnx.eval_shape(_make_train_state_nnx)
+      _, abs_pure_state = nnx.split(abs_train_state)
+      state_mesh_shardings = jax.tree.map(lambda _: replicated, abs_pure_state)
+
+      abstract_diloco, diloco_shardings, _ = diloco.build_abstract_diloco_state(
+          config, abs_pure_state, state_mesh_shardings, mesh
+      )
+      self.assertIsInstance(abstract_diloco.step, jax.ShapeDtypeStruct)
+      self.assertEqual(
+          (abstract_diloco.step.shape, abstract_diloco.step.dtype, abstract_diloco.step.sharding),
+          ((), jnp.uint32, replicated),
+      )
+
+      concrete_train_state = _make_train_state_nnx()
+      _, concrete_pure_state = nnx.split(concrete_train_state)
+      concrete_pure_state = jax.tree.map(lambda x: jax.device_put(x, replicated), concrete_pure_state)
+      concrete_diloco = spmd_diloco_sync.setup_diloco_initial_state(
+          state=concrete_pure_state,
+          config=config,
+          mesh=mesh,
+          state_mesh_shardings=state_mesh_shardings,
+      )
+      chex.assert_trees_all_equal_shapes_and_dtypes(abstract_diloco, concrete_diloco)
+      self.assertEqual(jax.tree.map(lambda x: x.sharding, concrete_diloco), diloco_shardings)
+
+  def test_setup_diloco_initial_state_fallback_step_without_optimizer(self):
+    """When state has no optimizer attribute, fallback step is a bare uint32 zero array."""
+    mesh = _make_diloco_mesh()
+    config = _make_state_config(streaming=False)
+    replicated = NamedSharding(mesh, P())
+    params = {"w": jax.device_put(jnp.ones((2, 2), dtype=jnp.float32), replicated)}
+    shardings = {"w": replicated}
+    diloco_state = spmd_diloco_sync.setup_diloco_initial_state(
+        state=params,
+        config=config,
+        mesh=mesh,
+        state_mesh_shardings=shardings,
+    )
+    self.assertIsInstance(diloco_state.step, jax.Array)
+    self.assertEqual(diloco_state.step.dtype, jnp.uint32)
+    self.assertEqual(int(diloco_state.step), 0)
+
+  def test_setup_diloco_initial_state_normalizes_restored_diloco_state_step(self):
+    """Restored `DiLoCoTrainState` with legacy `int32` / wrapped / single-device `step` must be normalized."""
+    mesh = _make_diloco_mesh()
+    config = _make_state_config(streaming=False)
+    replicated = NamedSharding(mesh, P())
+
+    with jax.set_mesh(mesh):
+      train_state = _make_train_state_nnx()
+      _, pure_state = nnx.split(train_state)
+      device_state = jax.tree.map(lambda x: jax.device_put(x, replicated), pure_state)
+      single_replica_shardings = jax.tree.map(lambda _: replicated, device_state)
+      base_state = spmd_diloco_sync.setup_diloco_initial_state(
+          state=device_state,
+          config=config,
+          mesh=mesh,
+          state_mesh_shardings=single_replica_shardings,
+      )
+      legacy_step = nnx.OptState(jnp.array(3, dtype=jnp.int32))
+      restored_state = base_state.replace(step=legacy_step)
+
+      normalized = spmd_diloco_sync.setup_diloco_initial_state(
+          state=restored_state,
+          config=config,
+          mesh=mesh,
+          state_mesh_shardings=single_replica_shardings,
+      )
+      self.assertNotIsInstance(normalized.step, nnx.Variable)
+      self.assertIsInstance(normalized.step, jax.Array)
+      self.assertEqual(normalized.step.dtype, jnp.uint32)
+      self.assertEqual(int(normalized.step), 3)
+      self.assertEqual(normalized.step.sharding, replicated)
+
+      # Already-normalized DiLoCoTrainState passes through without reallocating `step`.
+      unchanged = spmd_diloco_sync.setup_diloco_initial_state(
+          state=normalized,
+          config=config,
+          mesh=mesh,
+          state_mesh_shardings=single_replica_shardings,
+      )
+      self.assertIs(unchanged.step, normalized.step)
 
 
 if __name__ == "__main__":
