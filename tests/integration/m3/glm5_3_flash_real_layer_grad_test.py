@@ -666,7 +666,7 @@ def _run_single_layer_grad_pass(
       loss_mask_jax = jnp.array(loss_mask_np)
 
       def _loss_fn(model):
-        logits = model(tokens_jax, decoder_segment_ids=seg_ids_jax)
+        logits = model(tokens_jax, segment_ids=seg_ids_jax).logits
         pred_logits = logits[:, :-1, :]
         target_tokens = tokens_jax[:, 1:]
         log_probs = jax.nn.log_softmax(pred_logits, axis=-1)

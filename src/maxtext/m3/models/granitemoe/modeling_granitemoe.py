@@ -34,6 +34,7 @@ from maxtext.m3.core import kernels as m3_kernels
 from maxtext.m3.core import moe as m3_moe
 from maxtext.m3.core import rope as m3_rope
 from maxtext.m3.core import sharding as m3_sharding
+from maxtext.m3.core.interfaces import CausalLM, CausalLMOutput
 import numpy as np
 
 # ==============================================================================
@@ -433,7 +434,7 @@ def init_kv_cache(
 class GraniteMoeForwardOutput(NamedTuple):
   """Detailed output returned by `GraniteMoeModel.forward_with_details`."""
 
-  logits: jax.Array
+  logits: jax.Array | None
   aux: dict[str, jax.Array]
   router_logits: jax.Array
   top_k_indices: jax.Array
@@ -1302,7 +1303,7 @@ def _resolve_remat_callable(
   )
 
 
-class GraniteMoeModel(nnx.Module):
+class GraniteMoeModel(CausalLM):
   """Self-contained GraniteMoe causal language model in pure Flax NNX (`m3`)."""
 
   def __init__(
@@ -1358,6 +1359,20 @@ class GraniteMoeModel(nnx.Module):
     """Sets the path-transparent `m3` rematerialization policy on this model."""
     self._m3_remat = remat
 
+  def apply_output_head(self, hidden_states: jax.Array) -> jax.Array:
+    """Projects post-final-norm hidden states to scaled vocabulary logits."""
+    if self.config.tie_word_embeddings:
+      # CRITICAL: Tied lm_head uses RAW unscaled embedding weights, never scaled by embedding_multiplier.
+      emb_w = self.embed_tokens.embedding[...].astype(hidden_states.dtype)
+      raw_logits = jnp.einsum("...h,vh->...v", hidden_states, emb_w, precision=self.precision)
+    else:
+      assert self.lm_head is not None
+      raw_logits = self.lm_head(hidden_states)
+
+    logits_axes = ("batch", "length", "vocab") if raw_logits.ndim == 3 else ("batch", "vocab")
+    raw_logits = _constrain_activation(self.sharding, raw_logits, "logits", logits_axes)
+    return raw_logits / jnp.asarray(self.config.logits_scaling, dtype=raw_logits.dtype)
+
   def forward_with_details(
       self,
       input_ids: jax.Array,
@@ -1371,6 +1386,7 @@ class GraniteMoeModel(nnx.Module):
       deterministic: bool = True,
       dropout_rng: jax.Array | None = None,
       rngs: nnx.Rngs | None = None,
+      return_logits: bool = True,
   ) -> GraniteMoeForwardOutput:
     """Runs GraniteMoe forward pass returning logits, aux losses, per-layer routing info, and updated KV cache."""
     use_dropout = (not deterministic) and (self.config.attention_dropout > 0.0)
@@ -1492,16 +1508,7 @@ class GraniteMoeModel(nnx.Module):
     normed = self.norm(hidden_states)
     normed = _constrain_activation(self.sharding, normed, "final_norm_out", ("batch", "length", "embed"))
 
-    if self.config.tie_word_embeddings:
-      # CRITICAL: Tied lm_head uses RAW unscaled embedding weights, never scaled by embedding_multiplier.
-      emb_w = self.embed_tokens.embedding[...].astype(normed.dtype)
-      raw_logits = jnp.einsum("bsh,vh->bsv", normed, emb_w, precision=self.precision)
-    else:
-      assert self.lm_head is not None
-      raw_logits = self.lm_head(normed)
-
-    raw_logits = _constrain_activation(self.sharding, raw_logits, "logits", ("batch", "length", "vocab"))
-    logits = raw_logits / jnp.asarray(self.config.logits_scaling, dtype=raw_logits.dtype)
+    logits = self.apply_output_head(normed) if return_logits else None
 
     # Mask padded query tokens in Switch load-balancing loss when segment_ids and/or non-cached attention_mask exist.
     lb_mask: jax.Array | None = None
@@ -1528,47 +1535,45 @@ class GraniteMoeModel(nnx.Module):
 
   def __call__(
       self,
-      input_ids: jax.Array | None = None,
+      inputs: jax.Array,
       positions: jax.Array | None = None,
       segment_ids: jax.Array | None = None,
       *,
-      decoder_input_tokens: jax.Array | None = None,
-      decoder_positions: jax.Array | None = None,
-      decoder_segment_ids: jax.Array | None = None,
+      targets: jax.Array | None = None,
+      weights: jax.Array | None = None,
+      extras: Mapping[str, jax.Array] | None = None,
+      return_logits: bool = True,
       attention_mask: jax.Array | None = None,
       kv_cache: GraniteMoeKVCache | None = None,
       cache_position: jax.Array | int | None = None,
       frozen_topk_indices: jax.Array | None = None,
       deterministic: bool = True,
-      enable_dropout: bool | None = None,
       dropout_rng: jax.Array | None = None,
       rngs: nnx.Rngs | None = None,
-      return_aux: bool = False,
-      **unused_kwargs: Any,
-  ) -> jax.Array | tuple[jax.Array, dict[str, jax.Array]]:
-    """Standard M3 forward entrypoint returning `logits` by default (`return_aux=False`) or `(logits, aux)`."""
-    del unused_kwargs
-    toks = decoder_input_tokens if input_ids is None else input_ids
-    if toks is None:
-      raise ValueError("Either `input_ids` or `decoder_input_tokens` must be provided.")
-    pos = decoder_positions if positions is None else positions
-    seg = decoder_segment_ids if segment_ids is None else segment_ids
-    det = (not enable_dropout) if enable_dropout is not None else deterministic
+  ) -> CausalLMOutput:
+    """Runs the GraniteMoe forward pass and returns `CausalLMOutput`."""
+    del targets, weights, extras
     out = self.forward_with_details(
-        toks,
-        positions=pos,
+        inputs,
+        positions=positions,
         attention_mask=attention_mask,
-        segment_ids=seg,
+        segment_ids=segment_ids,
         kv_cache=kv_cache,
         cache_position=cache_position,
         frozen_topk_indices=frozen_topk_indices,
-        deterministic=det,
+        deterministic=deterministic,
         dropout_rng=dropout_rng,
         rngs=rngs,
+        return_logits=return_logits,
     )
-    if return_aux:
-      return out.logits, out.aux
-    return out.logits
+    moe_lb_loss = out.aux["moe_lb_loss"].astype(jnp.float32)
+    aux_loss = (jnp.float32(self.config.router_aux_loss_coef) * moe_lb_loss).astype(jnp.float32)
+    return CausalLMOutput(
+        logits=out.logits,
+        hidden_states=out.hidden_states,
+        aux_loss=aux_loss,
+        aux_metrics={"moe_lb_loss": moe_lb_loss},
+    )
 
 
 # ==============================================================================
@@ -1617,19 +1622,19 @@ def compute_granitemoe_loss(
   Note: `decoder_target_mask` (`targets_segmentation`) masks ONLY `ce_loss` (never `attention_mask` or `moe_lb_loss`),
   so SFT prompt masking (`0` on prompt, `1` on response) never blinds response tokens to prompt context.
   """
-  logits, aux = model(
+  out = model(
       tokens,
       positions=decoder_positions,
-      attention_mask=attention_mask,
       segment_ids=decoder_segment_ids,
+      attention_mask=attention_mask,
       deterministic=not is_train,
       dropout_rng=dropout_rng,
-      return_aux=True,
   )
+  assert out.logits is not None
   ce_loss, xent_sum, total_weights = compute_granitemoe_cross_entropy_loss(
-      logits, decoder_target_tokens, decoder_target_mask
+      out.logits, decoder_target_tokens, decoder_target_mask
   )
-  moe_lb_loss = aux["moe_lb_loss"].astype(jnp.float32)
+  moe_lb_loss = out.aux_metrics["moe_lb_loss"].astype(jnp.float32)
   coef = model.config.router_aux_loss_coef if router_aux_loss_coef is None else router_aux_loss_coef
   total_loss = (ce_loss + jnp.float32(coef) * moe_lb_loss).astype(jnp.float32)
   metrics = {

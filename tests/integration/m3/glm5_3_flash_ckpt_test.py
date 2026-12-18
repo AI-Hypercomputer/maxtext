@@ -798,7 +798,7 @@ class Glm5CkptTest(parameterized.TestCase):
 
     (hf_logits * cot).sum().backward()
     cot_jax = jnp.array(cot.detach().cpu().numpy())
-    _, grads = nnx.value_and_grad(lambda m: jnp.sum(m(tokens) * cot_jax))(jax_m)
+    _, grads = nnx.value_and_grad(lambda m: jnp.sum(m(tokens).logits * cot_jax))(jax_m)
 
     hf_grad_state = {
         n: (p.grad.detach().clone() if hasattr(p, "grad") and p.grad is not None else torch.zeros_like(p))
@@ -867,7 +867,7 @@ class Glm5CkptTest(parameterized.TestCase):
       l_frob = float(np.linalg.norm(act_l - exp_l)) / float(np.linalg.norm(exp_l))
       self.assertLessEqual(l_frob, 1e-10, f"fp64 logits frob_rel: {l_frob}")
 
-      _, grads = nnx.value_and_grad(lambda m: jnp.sum(m(tokens) * cot_jax))(jax_m)
+      _, grads = nnx.value_and_grad(lambda m: jnp.sum(m(tokens).logits * cot_jax))(jax_m)
 
       hf_grad_state = {
           n: (p.grad.detach().clone() if hasattr(p, "grad") and p.grad is not None else torch.zeros_like(p))
@@ -1031,7 +1031,7 @@ class Glm5CkptTest(parameterized.TestCase):
       hf_logits = _hf_forward(hf_m, hf_head, ids).detach().cpu().numpy()
       np.testing.assert_allclose(
           hf_logits,
-          np.array(restored_m(jnp.array(ids.numpy()))),
+          np.array(restored_m(jnp.array(ids.numpy())).logits),
           atol=1e-4,
           rtol=1e-4,
       )
@@ -1152,7 +1152,7 @@ class Glm5CkptTest(parameterized.TestCase):
       hf_logits = _hf_forward(hf_m, hf_head, ids).detach().cpu().numpy()
       np.testing.assert_allclose(
           hf_logits,
-          np.array(restored_m(jnp.array(ids.numpy()))),
+          np.array(restored_m(jnp.array(ids.numpy())).logits),
           atol=1e-4,
           rtol=1e-4,
       )

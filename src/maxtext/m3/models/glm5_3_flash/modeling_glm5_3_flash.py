@@ -14,7 +14,7 @@
 
 """Consolidated GLM-5.3-Flash autoregressive language model in m3 format."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import contextlib
 import dataclasses
 import math
@@ -32,6 +32,7 @@ from maxtext.m3.core import kernels as m3_kernels
 from maxtext.m3.core import moe as m3_moe
 from maxtext.m3.core import remat as m3_core_remat
 from maxtext.m3.core import sharding as m3_sharding
+from maxtext.m3.core.interfaces import CausalLM, CausalLMOutput
 from maxtext.m3.models.glm5_3_flash.glm5_config import Glm5ModelConfig, MTP_LAYER_INDEX
 import numpy as np
 import optax
@@ -2244,7 +2245,7 @@ def _validate_generic_maxtext_kwargs(kwargs: dict[str, Any]) -> None:
       raise TypeError(f"Glm5Model received unexpected keyword argument: {k!r}")
 
 
-class Glm5Model(nnx.Module):
+class Glm5Model(CausalLM):
   """GLM-5.3-Flash autoregressive language model with 4-stream mHC and hybrid layers."""
 
   def __init__(
@@ -2599,65 +2600,80 @@ class Glm5Model(nnx.Module):
 
     return Glm5Output(logits=logits, hidden_states=normed, aux=aux)
 
+  def apply_output_head(self, hidden_states: jax.Array) -> jax.Array:
+    """Projects post-final-norm hidden states to output logits."""
+    return self.lm_head(hidden_states)
+
+  def trainable_mask(self, params: Any) -> Any:
+    """Marks `indexer.*` and `e_score_correction_bias` leaves as frozen (`False`)."""
+    return jax.tree_util.tree_map_with_path(lambda path, _: _is_glm5_trainable_path(path), params)
+
   def __call__(
       self,
-      decoder_input_tokens: jax.Array,
-      decoder_positions: jax.Array | None = None,
-      decoder_segment_ids: jax.Array | None = None,
+      inputs: jax.Array,
+      positions: jax.Array | None = None,
+      segment_ids: jax.Array | None = None,
       *,
-      return_aux: bool = False,
-      **kwargs: Any,
-  ) -> jax.Array | tuple[jax.Array, dict[str, Any]]:
-    """Executes full forward pass.
-
-    Args:
-      decoder_input_tokens: Token ID tensor.
-      decoder_positions: Unused in GLM-5.3-Flash m3 block layout.
-      decoder_segment_ids: Optional segment IDs for attention masking.
-      return_aux: If True, populates and returns auxiliary dict (e.g. router
-        indices/weights). Defaults to False per m3 zero-gen harness contract to
-        keep engine callers unchanged. aux["selected_block_indices"] is None if
-        and only if num_mla_layers == 0 or not self.config.use_indexer.
-      **kwargs: Generic MaxText keyword arguments validated via
-        _validate_generic_maxtext_kwargs.
-
-    Returns:
-      If return_aux is False, returns logits array.
-      If return_aux is True, returns (logits, aux).
-    """
-    out = self.forward_with_aux(
-        decoder_input_tokens,
-        decoder_positions,
-        decoder_segment_ids,
-        return_aux=return_aux,
-        **kwargs,
-    )
-    if out.logits is None:
-      raise RuntimeError("out.logits is None in Glm5Model.__call__.")
-    if return_aux:
-      return out.logits, out.aux
-    return out.logits
-
-  def logits_from_hidden_states_for_vocab_tiling(
-      self,
-      hidden_states: jax.Array,
+      targets: jax.Array | None = None,
+      weights: jax.Array | None = None,
+      extras: Mapping[str, jax.Array] | None = None,
+      return_logits: bool = True,
       deterministic: bool = True,
       **kwargs: Any,
-  ) -> jax.Array:
-    """Projects post-final-norm hidden states to output logits for vocab tiling.
+  ) -> CausalLMOutput:
+    """Runs the GLM-5.3-Flash forward pass and returns `CausalLMOutput`.
 
-    Args:
-      hidden_states: Post-final-norm hidden states, matching
-        Glm5Output.hidden_states (after collapsing the 4 mHC streams via hc_head
-        and applying self.norm).
-      deterministic: Unused flag for API parity.
-      **kwargs: Ignored keyword arguments for API parity.
-
-    Returns:
-      Output logits projected via self.lm_head.
+    When `targets` is provided and `config.num_nextn_predict_layers > 0`, runs
+    the Layer-45 MTP head and folds both MoE load-balancing and MTP losses into
+    `aux_loss` and `aux_metrics`. Call `forward_with_aux` directly when
+    per-layer router/indexer debug tensors are needed.
     """
-    del deterministic, kwargs
-    return self.lm_head(hidden_states)
+    del deterministic
+    if extras:
+      raise ValueError(f"Extras are not supported in decoder-only GLM-5.3-Flash: {sorted(extras)!r}.")
+    if "return_aux" in kwargs:
+      raise TypeError("Glm5Model.__call__() got an unexpected keyword argument 'return_aux'; use forward_with_aux().")
+    out = self.forward_with_aux(
+        inputs,
+        positions,
+        segment_ids,
+        compute_logits=return_logits,
+        **kwargs,
+    )
+    moe_lb_loss = out.aux["moe_lb_loss"].astype(jnp.float32)
+    aux_metrics: dict[str, jax.Array] = {"moe_lb_loss": moe_lb_loss}
+    if targets is not None and self.config.num_nextn_predict_layers > 0:
+      target_mask = (
+          weights
+          if weights is not None
+          else (
+              (segment_ids != 0).astype(jnp.float32)
+              if segment_ids is not None
+              else jnp.ones(targets.shape, dtype=jnp.float32)
+          )
+      )
+      mtp_loss, mtp_moe_lb_loss, moe_lb_loss = _compute_glm5_mtp_aux(
+          self,
+          out,
+          jnp.asarray(targets),
+          jnp.asarray(target_mask),
+          segment_ids,
+      )
+      aux_loss = (
+          jnp.float32(self.config.router_aux_loss_coef) * moe_lb_loss
+          + jnp.float32(self.config.mtp_loss_scaling_factor) * mtp_loss
+      ).astype(jnp.float32)
+      aux_metrics["moe_lb_loss"] = moe_lb_loss
+      aux_metrics["mtp_loss"] = mtp_loss
+      aux_metrics["mtp_moe_lb_loss"] = mtp_moe_lb_loss
+    else:
+      aux_loss = (jnp.float32(self.config.router_aux_loss_coef) * moe_lb_loss).astype(jnp.float32)
+    return CausalLMOutput(
+        logits=out.logits,
+        hidden_states=out.hidden_states,
+        aux_loss=aux_loss,
+        aux_metrics=aux_metrics,
+    )
 
   @classmethod
   def from_maxtext_config(
@@ -2841,6 +2857,73 @@ def _compute_tiled_cross_entropy(
   return ce_loss, xent_sum, total_weights
 
 
+def _compute_glm5_mtp_aux(
+    model: Glm5Model,
+    out: Glm5Output,
+    target_tokens_arr: jax.Array,
+    target_mask_arr: jax.Array,
+    seg_ids: jax.Array | None,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """Runs GLM-5 Layer-45 MTP and pools its MoE router LB stats with the backbone."""
+  if model.mtp is None:
+    raise ValueError("model.mtp is None but model.config.num_nextn_predict_layers > 0")
+  num_vocab_tiling = model.num_vocab_tiling
+  # MTP consumes post-final-norm backbone hidden states out.hidden_states
+  # (norm(hc_head(hidden_streams))), matching Megatron/DeepSeek-V3 NextN spec.
+  mtp_targets = jnp.roll(target_tokens_arr, -1, axis=-1)
+  valid_mask = target_mask_arr != 0
+  mtp_valid_mask = valid_mask & jnp.concatenate(
+      [
+          valid_mask[:, 1:],
+          jnp.zeros((valid_mask.shape[0], 1), dtype=jnp.bool_),
+      ],
+      axis=-1,
+  )
+  if num_vocab_tiling > 1:
+    mtp_normed, mtp_router_logits, _ = model.mtp(
+        out.hidden_states,
+        target_tokens_arr,
+        embed_tokens=model.embed_tokens,
+        lm_head=None,
+        decoder_segment_ids=seg_ids,
+    )
+    mtp_loss, _, _ = _compute_tiled_cross_entropy(
+        model=model,
+        hidden_states=mtp_normed,
+        decoder_target_tokens=mtp_targets,
+        decoder_target_mask=mtp_valid_mask,
+        num_vocab_tiling=num_vocab_tiling,
+    )
+  else:
+    mtp_logits, mtp_router_logits, _ = model.mtp(
+        out.hidden_states,
+        target_tokens_arr,
+        embed_tokens=model.embed_tokens,
+        lm_head=model.lm_head,
+        decoder_segment_ids=seg_ids,
+    )
+    mtp_loss, _, _ = compute_glm5_cross_entropy_loss(mtp_logits, mtp_targets, mtp_valid_mask)
+
+  mtp_lb_stats = accumulate_moe_lb_stats(
+      init_moe_lb_stats(model.config.n_routed_experts),
+      mtp_router_logits,
+      model.config.n_routed_experts,
+      model.config.num_experts_per_tok,
+      attention_mask=(seg_ids != 0) if seg_ids is not None else None,
+  )
+  mtp_moe_lb_loss = finalize_moe_lb_loss(mtp_lb_stats, model.config.n_routed_experts).astype(jnp.float32)
+
+  # Pool MTP MoE router stats with backbone MoE router stats for equal balance pressure.
+  bb_stats = out.aux["lb_stats"]
+  pooled_lb_stats = (
+      bb_stats[0] + mtp_lb_stats[0],
+      bb_stats[1] + mtp_lb_stats[1],
+      bb_stats[2] + mtp_lb_stats[2],
+  )
+  moe_lb_loss = finalize_moe_lb_loss(pooled_lb_stats, model.config.n_routed_experts).astype(jnp.float32)
+  return mtp_loss, mtp_moe_lb_loss, moe_lb_loss
+
+
 def compute_glm5_loss(
     model: Glm5Model,
     tokens: jax.Array,
@@ -2930,62 +3013,13 @@ def compute_glm5_loss(
   mtp_moe_lb_loss = jnp.zeros((), dtype=jnp.float32)
 
   if is_train and model.config.num_nextn_predict_layers > 0:
-    if model.mtp is None:
-      raise ValueError("model.mtp is None but model.config.num_nextn_predict_layers > 0")
-    # MTP consumes post-final-norm backbone hidden states out.hidden_states
-    # (norm(hc_head(hidden_streams))), matching Megatron/DeepSeek-V3 NextN spec.
-    mtp_targets = jnp.roll(target_tokens_arr, -1, axis=-1)
-    valid_mask = target_mask_arr != 0
-    mtp_valid_mask = valid_mask & jnp.concatenate(
-        [
-            valid_mask[:, 1:],
-            jnp.zeros((valid_mask.shape[0], 1), dtype=jnp.bool_),
-        ],
-        axis=-1,
+    mtp_loss, mtp_moe_lb_loss, moe_lb_loss = _compute_glm5_mtp_aux(
+        model,
+        out,
+        target_tokens_arr,
+        target_mask_arr,
+        seg_ids,
     )
-    if num_vocab_tiling > 1:
-      mtp_normed, mtp_router_logits, _ = model.mtp(
-          out.hidden_states,
-          target_tokens_arr,
-          embed_tokens=model.embed_tokens,
-          lm_head=None,
-          decoder_segment_ids=seg_ids,
-      )
-      mtp_loss, _, _ = _compute_tiled_cross_entropy(
-          model=model,
-          hidden_states=mtp_normed,
-          decoder_target_tokens=mtp_targets,
-          decoder_target_mask=mtp_valid_mask,
-          num_vocab_tiling=num_vocab_tiling,
-      )
-    else:
-      mtp_logits, mtp_router_logits, _ = model.mtp(
-          out.hidden_states,
-          target_tokens_arr,
-          embed_tokens=model.embed_tokens,
-          lm_head=model.lm_head,
-          decoder_segment_ids=seg_ids,
-      )
-      mtp_loss, _, _ = compute_glm5_cross_entropy_loss(mtp_logits, mtp_targets, mtp_valid_mask)
-
-    mtp_lb_stats = accumulate_moe_lb_stats(
-        init_moe_lb_stats(model.config.n_routed_experts),
-        mtp_router_logits,
-        model.config.n_routed_experts,
-        model.config.num_experts_per_tok,
-        attention_mask=(seg_ids != 0) if seg_ids is not None else None,
-    )
-    mtp_moe_lb_loss = finalize_moe_lb_loss(mtp_lb_stats, model.config.n_routed_experts).astype(jnp.float32)
-
-    # Pool MTP MoE router stats with backbone MoE router stats for equal balance pressure
-    bb_stats = out.aux["lb_stats"]
-    pooled_lb_stats = (
-        bb_stats[0] + mtp_lb_stats[0],
-        bb_stats[1] + mtp_lb_stats[1],
-        bb_stats[2] + mtp_lb_stats[2],
-    )
-    moe_lb_loss = finalize_moe_lb_loss(pooled_lb_stats, model.config.n_routed_experts).astype(jnp.float32)
-
     total_loss = (
         ce_loss
         + jnp.float32(model.config.router_aux_loss_coef) * moe_lb_loss
@@ -3053,6 +3087,12 @@ def glm5_loss_fn(
   )
 
 
+def _is_glm5_trainable_path(path: tuple[Any, ...]) -> bool:
+  """Returns False on frozen `indexer.*` and `e_score_correction_bias` parameter paths."""
+  path_str = jax.tree_util.keystr(path)
+  return "indexer" not in path_str and "e_score_correction_bias" not in path_str
+
+
 def trainable_mask(model_or_params: Any) -> Any:
   """Returns boolean PyTree (False on indexer.* and e_score_correction_bias)."""
   tree = (
@@ -3061,17 +3101,8 @@ def trainable_mask(model_or_params: Any) -> Any:
       else model_or_params
   )
 
-  def _is_trainable(path: tuple[Any, ...], leaf: Any) -> bool:
-    del leaf
-    path_str = jax.tree_util.keystr(path)
-    if "indexer" in path_str:
-      return False
-    if "e_score_correction_bias" in path_str:
-      return False
-    return True
-
   return jax.tree_util.tree_map_with_path(
-      _is_trainable,
+      lambda path, _: _is_glm5_trainable_path(path),
       tree,
       is_leaf=lambda x: isinstance(x, (nnx.Variable, jax.Array)),
   )
