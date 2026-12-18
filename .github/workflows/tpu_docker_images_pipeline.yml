@@ -114,6 +114,17 @@ jobs:
       device: tpu
       workflow: ${{ matrix.workflow }}
 
+  # JAX nightly can break MaxText, so a failure here doesn't open the build-failure issue in notify_failure.
+  run_nightly_smoke_tests:
+    name: Run Nightly Smoke Tests
+    needs: build_and_push_docker_images
+    if: ${{ !cancelled() && needs.build_and_push_docker_images.result == 'success' }}
+    uses: ./.github/workflows/run_smoke_tests.yml
+    with:
+      repository_name: ${{ inputs.repository_name || 'maxtext-images' }}
+      pre_training_image: maxtext_jax_nightly:${{ github.run_id }}
+      post_training_image: maxtext_post_training_nightly:${{ github.run_id }}
+
   run_e2e_tests:
     name: Run E2E tests
     needs: build_and_push_docker_images
