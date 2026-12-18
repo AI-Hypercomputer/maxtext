@@ -158,6 +158,33 @@ class ConfigTest(unittest.TestCase):
           with self.assertRaises(job.ConfigError):
             job.Config.from_env({"CI_PULSE_BUCKET": "b", name: value})
 
+  def test_the_tests_inbox_is_off_unless_set(self):
+    self.assertEqual(job.Config.from_env({"CI_PULSE_BUCKET": "b"}).tests_inbox, "")
+    self.assertEqual(job.Config.from_env({"CI_PULSE_BUCKET": "b", "CI_PULSE_TESTS_INBOX": " "}).tests_inbox, "")
+    for value, expected in (("inbox", "inbox"), (" inbox/ ", "inbox"), ("ci/inbox/", "ci/inbox")):
+      with self.subTest(value=value):
+        config = job.Config.from_env({"CI_PULSE_BUCKET": "b", "CI_PULSE_TESTS_INBOX": value})
+        self.assertEqual(config.tests_inbox, expected)
+
+  def test_the_tests_inbox_must_be_a_relative_folder(self):
+    for value in ("/inbox", "/", "a/../b", "..", "a//b", "./inbox"):
+      with self.subTest(value=value):
+        with self.assertRaisesRegex(job.ConfigError, "CI_PULSE_TESTS_INBOX"):
+          job.Config.from_env({"CI_PULSE_BUCKET": "b", "CI_PULSE_TESTS_INBOX": value})
+
+  def test_the_job_owns_tests_dir(self):
+    for args in ("--tests-dir /x", "--tests-dir=/x"):
+      with self.subTest(args=args):
+        with self.assertRaisesRegex(job.ConfigError, "--tests-dir"):
+          job.Config.from_env({"CI_PULSE_BUCKET": "b", "CI_PULSE_TICK_ARGS": args, "CI_PULSE_TESTS_INBOX": "inbox"})
+
+  def test_skip_tests_cannot_go_with_the_inbox(self):
+    with self.assertRaisesRegex(job.ConfigError, "--skip-tests"):
+      job.Config.from_env({"CI_PULSE_BUCKET": "b", "CI_PULSE_TESTS_INBOX": "inbox", "CI_PULSE_TICK_ARGS": "--skip-tests"})
+    # The rollback: --skip-tests again, with the inbox off.
+    config = job.Config.from_env({"CI_PULSE_BUCKET": "b", "CI_PULSE_TICK_ARGS": "--skip-tests --rate-floor 15"})
+    self.assertEqual((config.tests_inbox, config.tick_args), ("", ("--skip-tests", "--rate-floor", "15")))
+
 
 class NamesTest(unittest.TestCase):
 
@@ -170,6 +197,7 @@ class NamesTest(unittest.TestCase):
         "views/meta.json",
         "views/runs-2026-10.json",
         "views/pr/5599.json",
+        "views/insights.json",
     ):
       with self.subTest(name=name):
         self.assertTrue(job.is_managed(name))
@@ -184,6 +212,9 @@ class NamesTest(unittest.TestCase):
         "data/../views/meta.json",
         "other/views/meta.json",
         "data/run-2026-10.ndjson.bak",
+        "views/insights.json.tmp",
+        "inbox/101/attempt-1.done",
+        f"inbox/101/{'ab' * 32}.zip",
     ):
       with self.subTest(name=name):
         self.assertFalse(job.is_managed(name))
@@ -396,6 +427,24 @@ class RunCommandTest(unittest.TestCase):
       result = job.run_tick(config, Path(tmp) / "store", {"PATH": "/usr/bin:/bin"})
     self.assertEqual(result.exit_code, job.EXIT_USAGE)
 
+  def test_the_tests_dir_goes_after_the_store_and_before_the_tick_args(self):
+    config = job.Config(bucket="b", tick_args=("--rate-floor", "15"))
+    self.assertEqual(
+        job.tick_command(config, Path("/w/store"), Path("/w/tests-inbox"))[3:],
+        ["collector.tick", "--out", "/w/store", "--repo", job.DEFAULT_REPO, "--tests-dir", "/w/tests-inbox"]
+        + ["--rate-floor", "15"],
+    )
+    self.assertNotIn("--tests-dir", job.tick_command(config, Path("/w/store")))
+
+  def test_the_real_collector_takes_the_tests_dir(self):
+    # --skip-tests cannot go with --tests-dir, so the collector refuses before it opens a connection; the refusal
+    # shows that it received the directory.
+    config = job.Config(bucket="b", tick_args=("--skip-tests",))
+    with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+      result = job.run_tick(config, Path(tmp) / "store", {"PATH": "/usr/bin:/bin"}, Path(tmp))
+    self.assertEqual(result.exit_code, job.EXIT_USAGE)
+    self.assertIn("--tests-dir reads the test zips and --skip-tests reads none", "\n".join(result.lines))
+
 
 class ReportValuesTest(unittest.TestCase):
 
@@ -457,8 +506,8 @@ class RunTest(unittest.TestCase):
   def fake_tick(self, code: int | None, timed_out: bool = False, write: bool = True, lines: list[str] | None = None):
     """A stand-in for the collector that edits the downloaded store the way a tick would."""
 
-    def tick(config: job.Config, store_dir: Path, env: Any) -> job.TickResult:
-      del config, env
+    def tick(config: job.Config, store_dir: Path, env: Any, tests_dir: Path | None = None) -> job.TickResult:
+      del config, env, tests_dir
       self.assertTrue((store_dir / "views/meta.json").is_file(), "the tick must see the downloaded store")
       if write:
         with (store_dir / "data/run-2026-10.ndjson").open("ab") as handle:
@@ -574,8 +623,8 @@ class RunTest(unittest.TestCase):
   def test_an_empty_bucket_starts_a_new_store(self):
     self.objects.objects.clear()
 
-    def first_tick(config: job.Config, store_dir: Path, env: Any) -> job.TickResult:
-      del config, env
+    def first_tick(config: job.Config, store_dir: Path, env: Any, tests_dir: Path | None = None) -> job.TickResult:
+      del config, env, tests_dir
       (store_dir / "data").mkdir(parents=True)
       (store_dir / "data/run-2026-10.ndjson").write_bytes(b"{}\n")
       (store_dir / "views").mkdir()
@@ -600,16 +649,132 @@ class RunTest(unittest.TestCase):
   def test_a_lock_taken_away_during_the_tick_fails_the_job(self):
     good_tick = self.fake_tick(job.EXIT_OK)
 
-    def tick_losing_the_lock(config: job.Config, store_dir: Path, env: Any) -> job.TickResult:
+    def tick_losing_the_lock(
+        config: job.Config, store_dir: Path, env: Any, tests_dir: Path | None = None
+    ) -> job.TickResult:
       del self.objects.objects[".lock"]
       self.objects.put(".lock", b'{"owner": "intruder"}')
-      return good_tick(config, store_dir, env)
+      return good_tick(config, store_dir, env, tests_dir)
 
     code, last = self.run_job(tick_losing_the_lock)
     self.assertEqual(code, job.EXIT_SYNC_FAILED)
     self.assertFalse(last["ci_pulse"]["lock_released"])
     # Someone else's lock is never removed.
     self.assertEqual(json.loads(self.objects.objects[".lock"][0])["owner"], "intruder")
+
+  def recording_tick(self, seen: dict[str, Any]):
+    """A good fake tick that also writes down the tests directory it was given and what is in it."""
+    good_tick = self.fake_tick(job.EXIT_OK)
+
+    def tick(config: job.Config, store_dir: Path, env: Any, tests_dir: Path | None = None) -> job.TickResult:
+      seen["tests_dir"] = tests_dir
+      if tests_dir is not None:
+        seen["files"] = sorted(p.relative_to(tests_dir).as_posix() for p in tests_dir.rglob("*") if p.is_file())
+        seen["beside_the_store"] = tests_dir.parent == store_dir.parent
+      return good_tick(config, store_dir, env, tests_dir)
+
+    return tick
+
+  def test_the_tick_reads_a_copy_of_the_inbox(self):
+    zip_bytes = b"the bytes of a zip"
+    zip_name = f"inbox/101/{hashlib.sha256(zip_bytes).hexdigest()}.zip"
+    inbox = {zip_name: zip_bytes, "inbox/101/attempt-1.done": b"", "inbox/101/notes.txt": b"not a zip"}
+    for name, data in inbox.items():
+      self.objects.put(name, data)
+    seen: dict[str, Any] = {}
+
+    code, last = self.run_job(
+        self.recording_tick(seen), job.Config(bucket="b", workdir=str(self.tmp), tests_inbox="inbox")
+    )
+
+    self.assertEqual(code, job.EXIT_OK)
+    self.assertEqual(seen["files"], sorted(["101/attempt-1.done", zip_name[len("inbox/") :]]))
+    self.assertTrue(seen["beside_the_store"])
+    facts = last["ci_pulse"]["inbox"]
+    self.assertEqual((facts["listed"], facts["zips"], facts["markers"], facts["bad_name"]), (3, 1, 1, 1))
+    self.assertEqual(facts["bytes"], len(zip_bytes))
+    # The inbox is only read: every object is still there, and nothing under it was written or deleted.
+    for name, data in inbox.items():
+      self.assertEqual(self.objects.objects[name][0], data)
+    writes = [call for call in self.objects.calls if call[0] in ("upload", "create", "delete")]
+    self.assertEqual([name for _, name in writes if name.startswith("inbox/")], [])
+    # The store is listed folder by folder, so its download never lists the inbox as well.
+    self.assertEqual([prefix for kind, prefix in self.objects.calls if kind == "list"], ["data/", "views/", "inbox/"])
+    self.assertEqual(list(self.tmp.iterdir()), [], "the copy goes with the work directory")
+
+  def test_without_the_inbox_the_tick_gets_no_tests_dir(self):
+    self.objects.put("inbox/101/attempt-1.done", b"")
+    seen: dict[str, Any] = {}
+
+    code, last = self.run_job(self.recording_tick(seen))
+
+    self.assertEqual(code, job.EXIT_OK)
+    self.assertIsNone(seen["tests_dir"])
+    self.assertNotIn("inbox", last["ci_pulse"])
+    self.assertNotIn(("list", "inbox/"), self.objects.calls)
+
+  def test_an_inbox_that_cannot_be_listed_fails_the_job_before_the_tick(self):
+    real_list = self.objects.list
+
+    def list_objects(prefix: str) -> dict[str, job.ObjectInfo]:
+      if prefix == "inbox/":
+        raise OSError("403 Forbidden")
+      return real_list(prefix)
+
+    self.objects.list = list_objects
+    tick = mock.Mock()
+    code, last = self.run_job(tick, job.Config(bucket="b", workdir=str(self.tmp), tests_inbox="inbox"))
+
+    self.assertEqual(code, job.EXIT_SYNC_FAILED)
+    tick.assert_not_called()
+    self.assertIn("inbox: OSError", last["ci_pulse"]["error"])
+    self.assertNotIn(".lock", self.objects.objects)
+
+  def insights_tick(self, with_tests: bool):
+    """A fake tick that leaves views with one merged PR in the window, with or without test rows."""
+
+    def tick(config: job.Config, store_dir: Path, env: Any, tests_dir: Path | None = None) -> job.TickResult:
+      del config, env, tests_dir
+      InsightsViewTest.write_views(store_dir, with_tests=with_tests)
+      return job.TickResult(exit_code=job.EXIT_OK, summary="ci-metrics tick: ok | 1 run(s)")
+
+    return tick
+
+  def test_the_insights_view_goes_up_before_meta(self):
+    with mock.patch.object(email_report, "_fetch_text", return_value=json.dumps(InsightsViewTest.BASELINE)):
+      code, last = self.run_job(self.insights_tick(with_tests=True))
+
+    self.assertEqual(code, job.EXIT_OK)
+    self.assertEqual(last["ci_pulse"]["insights"]["status"], "written")
+    uploads = [name for kind, name in self.objects.calls if kind == "upload"]
+    self.assertLess(uploads.index("views/insights.json"), uploads.index("views/meta.json"))
+    self.assertEqual(uploads[-1], "views/meta.json")
+    doc = json.loads(self.objects.objects["views/insights.json"][0])
+    self.assertEqual(doc["group"], "insights")
+
+  def test_a_stale_insights_view_is_deleted_when_there_is_no_per_test_data(self):
+    self.objects.put("views/insights.json", b'{"schema_version": 1, "group": "insights"}')
+
+    with mock.patch.object(email_report, "_fetch_text", side_effect=AssertionError("fetched a baseline for nothing")):
+      code, last = self.run_job(self.insights_tick(with_tests=False))
+
+    self.assertEqual(code, job.EXIT_OK)
+    self.assertEqual(last["ci_pulse"]["insights"]["status"], "absent")
+    self.assertTrue(last["ci_pulse"]["insights"]["removed"])
+    self.assertNotIn("views/insights.json", self.objects.objects)
+    calls = self.objects.calls
+    self.assertLess(calls.index(("upload", "views/meta.json")), calls.index(("delete", "views/insights.json")))
+
+  def test_a_failing_insights_view_neither_stops_the_upload_nor_stays_stale(self):
+    self.objects.put("views/insights.json", b'{"schema_version": 1, "group": "insights"}')
+
+    with mock.patch.object(email_report, "write_insights_view", side_effect=RuntimeError("boom")):
+      code, last = self.run_job(self.fake_tick(job.EXIT_OK))
+
+    self.assertEqual(code, job.EXIT_OK)
+    self.assertEqual(last["ci_pulse"]["insights"], {"status": "failed", "error": "RuntimeError: boom"})
+    self.assertEqual(self.objects.objects["views/meta.json"][0], b'{"generated_at": "after"}')
+    self.assertNotIn("views/insights.json", self.objects.objects)
 
 
 class MainTest(unittest.TestCase):
@@ -1044,8 +1209,8 @@ class EmailReportTest(unittest.TestCase):
     )
     cfg = job.Config(bucket="b", workdir=str(self.tmp), email=self.email_cfg)
 
-    def tick_1(config: job.Config, store_dir: Path, env: Any) -> job.TickResult:
-      del config, env
+    def tick_1(config: job.Config, store_dir: Path, env: Any, tests_dir: Path | None = None) -> job.TickResult:
+      del config, env, tests_dir
       (store_dir / "views/meta.json").write_text(
           json.dumps(
               {
@@ -1084,8 +1249,8 @@ class EmailReportTest(unittest.TestCase):
     self.assertEqual(last2["ci_pulse"]["email"]["status"], "skipped")
 
     # Failure tick: sends ALERT immediately even within the 8-hour window.
-    def failing_tick(config: job.Config, store_dir: Path, env: Any) -> job.TickResult:
-      del config, store_dir, env
+    def failing_tick(config: job.Config, store_dir: Path, env: Any, tests_dir: Path | None = None) -> job.TickResult:
+      del config, store_dir, env, tests_dir
       return job.TickResult(exit_code=job.EXIT_DATA_LOST, summary="ci-metrics tick: failed")
 
     with (
@@ -1570,6 +1735,240 @@ class QueueWatchdogTest(unittest.TestCase):
     line = self.pool_line(self.watchdog(), "linux-x86-n4-16")
     self.assertIn("`linux-x86-n4-16` (CPU): 0% of 5 jobs", line)
     self.assertNotIn("unlisted label", line)
+
+
+def sha256_hex(data: bytes) -> str:
+  """Returns the lowercase hex SHA-256 of some bytes, as inbox object names carry it."""
+  return hashlib.sha256(data).hexdigest()
+
+
+class InboxDownloadTest(unittest.TestCase):
+  """`download_inbox` copies only what the tick may use, within the limits, and never fails on one object."""
+
+  def setUp(self) -> None:
+    super().setUp()
+    self.tmp = Path(tempfile.mkdtemp(prefix="ci-pulse-inbox-"))
+    self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+    self.tests_dir = self.tmp / "tests-inbox"
+    self.tests_dir.mkdir()
+    self.objects = MemoryObjects()
+
+  def copied(self) -> list[str]:
+    """The files the copy left, relative to the tests directory."""
+    return sorted(path.relative_to(self.tests_dir).as_posix() for path in self.tests_dir.rglob("*") if path.is_file())
+
+  def test_only_recent_zips_and_markers_of_the_right_shape_are_copied(self):
+    data = b"zip bytes"
+    hex_digest = sha256_hex(data)
+    hour_ago = T0 - timedelta(hours=1)
+    self.objects.put(f"inbox/101/{hex_digest}.zip", data, created=hour_ago)
+    self.objects.put("inbox/101/attempt-2.done", b"", created=hour_ago)
+    bad_names = (
+        f"inbox/101/{hex_digest.upper()}.zip",
+        f"inbox/101/{hex_digest[:-1]}.zip",
+        "inbox/101/notes.txt",
+        "inbox/101/attempt-x.done",
+        f"inbox/abc/{hex_digest}.zip",
+        f"inbox/101/sub/{hex_digest}.zip",
+        f"inbox/{hex_digest}.zip",
+        "inbox/101/../../data/state.json",
+    )
+    for name in bad_names:
+      self.objects.put(name, b"x", created=hour_ago)
+    self.objects.put("inbox/102/attempt-1.done", b"", created=T0 - job.INBOX_MAX_AGE - timedelta(seconds=1))
+    self.objects.put("inboxes/103/attempt-1.done", b"", created=hour_ago)
+    self.objects.put("data/run-2026-10.ndjson", b"{}\n", created=hour_ago)
+
+    report = job.download_inbox(self.objects, "inbox", self.tests_dir, T0)
+
+    self.assertEqual(self.copied(), sorted(["101/attempt-2.done", f"101/{hex_digest}.zip"]))
+    self.assertEqual((self.tests_dir / "101" / f"{hex_digest}.zip").read_bytes(), data)
+    self.assertEqual(
+        (report.listed, report.zips, report.markers, report.bad_name, report.too_old, report.bytes),
+        (len(bad_names) + 3, 1, 1, len(bad_names), 1, len(data)),
+    )
+    self.assertEqual([call for call in self.objects.calls if call[0] != "download"], [("list", "inbox/")])
+
+  def test_objects_over_the_zip_limit_are_not_copied(self):
+    small, big = b"1234", b"12345"
+    self.objects.put(f"inbox/101/{sha256_hex(small)}.zip", small)
+    self.objects.put(f"inbox/101/{sha256_hex(big)}.zip", big)
+
+    with mock.patch.object(job.junit, "MAX_ARTIFACT_BYTES", len(small)):
+      report = job.download_inbox(self.objects, "inbox", self.tests_dir, T0)
+
+    self.assertEqual(self.copied(), [f"101/{sha256_hex(small)}.zip"])
+    self.assertEqual((report.zips, report.too_big), (1, 1))
+
+  def test_the_total_cap_keeps_the_markers_and_the_newest_zips(self):
+    old, middle, new = b"oldest", b"mid", b"newest"
+    self.objects.put("inbox/101/attempt-1.done", b"", created=T0 - timedelta(hours=5))
+    self.objects.put(f"inbox/101/{sha256_hex(old)}.zip", old, created=T0 - timedelta(hours=3))
+    self.objects.put(f"inbox/102/{sha256_hex(middle)}.zip", middle, created=T0 - timedelta(hours=2))
+    self.objects.put(f"inbox/103/{sha256_hex(new)}.zip", new, created=T0 - timedelta(hours=1))
+
+    with mock.patch.object(job, "INBOX_MAX_TOTAL_BYTES", len(new) + len(middle) + 1):
+      report = job.download_inbox(self.objects, "inbox", self.tests_dir, T0)
+
+    self.assertEqual(self.copied(), ["101/attempt-1.done", f"102/{sha256_hex(middle)}.zip", f"103/{sha256_hex(new)}.zip"])
+    self.assertEqual((report.markers, report.zips, report.over_cap), (1, 2, 1))
+
+  def test_an_object_that_cannot_be_read_back_costs_only_itself(self):
+    good, poison = b"good zip", b"encrypted with the writer's own key"
+    self.objects.put(f"inbox/101/{sha256_hex(good)}.zip", good)
+    self.objects.put(f"inbox/101/{sha256_hex(poison)}.zip", poison)
+    real_download = self.objects.download
+
+    def download(name: str, generation: int, path: Path) -> None:
+      if sha256_hex(poison) in name:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"half")
+        raise OSError("400 the object is encrypted with a customer-supplied key")
+      real_download(name, generation, path)
+
+    self.objects.download = download
+    report = job.download_inbox(self.objects, "inbox", self.tests_dir, T0)
+
+    self.assertEqual(self.copied(), [f"101/{sha256_hex(good)}.zip"], "no half-written copy is left behind")
+    self.assertEqual((report.zips, report.failed), (1, 1))
+    self.assertIn("customer-supplied key", report.errors[0])
+
+
+class InsightsViewTest(unittest.TestCase):
+  """views/insights.json: the email's slowed and new heavy tests, for the dashboard's two cards."""
+
+  GENERATED = "2026-12-17T09:20:00Z"
+  BASELINE = {
+      "cpu-unit::pkg.mod.Slow.test_a": 60.0,
+      "cpu-unit::pkg.mod.Slow.test_b": 100.0,
+      "cpu-unit::pkg.mod.Steady.test_c": 50.0,
+  }
+
+  @staticmethod
+  def write_views(store: Path, with_tests: bool = True) -> None:
+    """Writes meta.json, a runs view with merged PRs 701 and 702 in the last 48h, and their PR views."""
+    (store / "views/pr").mkdir(parents=True, exist_ok=True)
+    (store / "views/meta.json").write_text(json.dumps({"generated_at": InsightsViewTest.GENERATED}), encoding="utf-8")
+    runs_rows = [[7001, 701, 5, "2026-12-17T05:00:00Z", "2026-12-17T04:00:00Z"]]
+    runs_rows.append([7002, 702, 5, "2026-12-17T07:00:00Z", "2026-12-17T06:00:00Z"])
+    (store / "views/runs-2026-12.json").write_text(
+        json.dumps(
+            {
+                "tables": {
+                    "runs": {"columns": ["run_id", "pr", "jobs_with_tests", "merged_at", "created_at"], "rows": runs_rows}
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    tests = {
+        701: [["cpu-unit", 1, "pkg.mod.Slow", "test_a", 130.0], ["cpu-unit", 2, "pkg.mod.Fresh", "test_new", 45.04]],
+        702: [
+            ["cpu-unit", 3, "pkg.mod.Slow", "test_a", 120.0],
+            ["cpu-unit", 1, "pkg.mod.Slow", "test_b", 150.06],
+            ["cpu-unit", 2, "pkg.mod.Steady", "test_c", 60.0],
+            ["cpu-unit", 2, "pkg.mod.Fresh", "test_short", 29.0],
+        ],
+    }
+    for pr, rows in tests.items():
+      (store / f"views/pr/{pr}.json").write_text(
+          json.dumps(
+              {
+                  "tables": {
+                      "tests": {
+                          "columns": ["flavor", "worker", "classname", "name", "duration"],
+                          "rows": rows if with_tests else [],
+                      }
+                  }
+              }
+          ),
+          encoding="utf-8",
+      )
+
+  def setUp(self) -> None:
+    super().setUp()
+    self.store = Path(tempfile.mkdtemp(prefix="ci-pulse-insights-"))
+    self.addCleanup(shutil.rmtree, self.store, ignore_errors=True)
+    self.path = self.store / email_report.INSIGHTS_VIEW_NAME
+    self.fetched: list[str] = []
+
+  def baseline(self, url: str) -> str | None:
+    """Serves per_test_baseline.json, and writes down what was asked for."""
+    self.fetched.append(url)
+    return json.dumps(self.BASELINE) if url.endswith("/per_test_baseline.json") else None
+
+  def write(self, fetcher: Any = None) -> dict[str, Any]:
+    """Writes the view the way the job does, with a fake fetcher."""
+    meta = json.loads((self.store / "views/meta.json").read_text(encoding="utf-8"))
+    return email_report.write_insights_view(self.store, meta, fetcher=fetcher or self.baseline)
+
+  def test_the_view_has_the_published_schema_and_every_flagged_test(self):
+    self.write_views(self.store)
+
+    outcome = self.write()
+
+    self.assertEqual(outcome, {"status": "written", "window": "2 merged PR(s)", "slow_tests": 2, "new_tests": 1})
+    doc = json.loads(self.path.read_text(encoding="utf-8"))
+    self.assertEqual(list(doc), ["schema_version", "group", "generated_at", "tables"])
+    self.assertEqual((doc["schema_version"], doc["group"], doc["generated_at"]), (1, "insights", self.GENERATED))
+    slow = doc["tables"]["slow_tests"]
+    self.assertEqual(
+        slow["columns"], ["flavor", "name", "max_seconds", "baseline_seconds", "delta_seconds", "pct", "last_pr"]
+    )
+    # Biggest slowdown first. test_a is flagged on both PRs: its peak, and the higher PR number.
+    self.assertEqual(
+        slow["rows"],
+        [
+            ["cpu-unit", "Slow.test_a", 130.0, 60.0, 70.0, 116.7, 702],
+            ["cpu-unit", "Slow.test_b", 150.1, 100.0, 50.1, 50.1, 702],
+        ],
+    )
+    new = doc["tables"]["new_tests"]
+    self.assertEqual(new["columns"], ["flavor", "worker", "name", "duration_seconds", "last_pr"])
+    self.assertEqual(new["rows"], [["cpu-unit", 2, "Fresh.test_new", 45.0, 701]])
+
+  def test_the_email_words_the_same_findings(self):
+    self.write_views(self.store)
+    meta = {"generated_at": self.GENERATED, "pull_requests": {}, "totals": {}}
+
+    groups = dict(email_report.build_ci_insights(self.store, meta, fetcher=self.baseline))
+
+    slowed = groups["Slowed Tests (vs. per_test_baseline.json)"]
+    self.assertEqual(len(slowed), 2)
+    self.assertTrue(
+        slowed[0].startswith("`cpu-unit` - `Slow.test_a`: up to 2m 10s vs. 1m baseline (+1m 10s / +117% on #702, #701)")
+    )
+    self.assertEqual(
+        groups["New Heavy Tests (>=30s, not yet in baseline)"],
+        ["`cpu-unit` (worker 2) - `Fresh.test_new`: 45s (on #701)"],
+    )
+
+  def test_no_test_rows_in_the_window_means_no_file(self):
+    self.write_views(self.store, with_tests=False)
+    self.path.write_text("{}", encoding="utf-8")
+
+    outcome = self.write()
+
+    self.assertEqual(outcome["status"], "absent")
+    self.assertTrue(outcome["removed"])
+    self.assertIn("no test rows", outcome["reason"])
+    self.assertFalse(self.path.exists(), "a stale file would show old findings; no file shows 'No data'")
+    self.assertEqual(self.fetched, [], "the baseline is not fetched for nothing")
+
+  def test_no_baseline_means_no_file(self):
+    self.write_views(self.store)
+    for answer in (None, "not json", "[]", "{}"):
+      with self.subTest(answer=answer):
+        self.path.write_text("{}", encoding="utf-8")
+        outcome = self.write(fetcher=lambda url, answer=answer: answer)
+        self.assertEqual(outcome["status"], "absent")
+        self.assertIn("per_test_baseline.json", outcome["reason"])
+        self.assertFalse(self.path.exists())
+
+  def test_no_meta_means_no_file(self):
+    self.assertEqual(email_report.write_insights_view(self.store, None, fetcher=self.baseline)["status"], "absent")
+    self.assertFalse(self.path.exists())
+    self.assertEqual(self.fetched, [])
 
 
 if __name__ == "__main__":
