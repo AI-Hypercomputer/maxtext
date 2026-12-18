@@ -2230,8 +2230,8 @@ class Qwen3NextSparseMoeBlock(nnx.Module):
           activations=cfg.mlp_activations,
           intermediate_dropout_rate=cfg.dropout_rate,
           dtype=cfg.dtype,
-          weight_dtype=cfg.weight_dtype,
-          quant=self.quant,
+          weight_dtype=get_weight_dtype(cfg, "shared_expert"),
+          quant=get_quant(cfg, "shared_expert", self.quant),
           model_mode=config.model_call_mode,
           rngs=rngs,
       )

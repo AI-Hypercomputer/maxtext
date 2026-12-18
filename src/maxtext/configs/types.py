@@ -670,6 +670,14 @@ class Quantization(BaseModel):
       "absmax",
       description="Quantization calibration method used for activations.",
   )
+  fp8_dense_per_channel: bool = Field(
+      False,
+      description=(
+          "quantization=serve_fp8_weight only: serve FP8 DenseGeneral layers with per-output-channel scales. "
+          "Layers without weight_block_size get per-channel scales, and the vLLM adapter requantizes block-wise "
+          "FP8 checkpoint weights to per-channel after loading, which avoids sub-channel tiling in the FP8 matmul."
+      ),
+  )
   bwd_quantization_calibration_method: str = Field(
       "absmax",
       description="Quantization calibration method used for gradients.",
@@ -7693,6 +7701,18 @@ def _validate_moe_quant_dtypes(config: Any) -> None:
     )
 
 
+def _validate_serve_fp8_dense(config: Any) -> None:
+  """Cross-field checks of the serve_fp8_weight DenseGeneral options. Shared by MaxTextConfig and RLConfig."""
+  w8a16 = config.act_quantization_calibration_method.lower() in ("none", "w8a16", "bf16")
+  if config.quantization == "serve_fp8_weight" and w8a16 and config.weight_block_size is not None:
+    if not config.fp8_dense_per_channel:
+      raise ValueError(
+          f"act_quantization_calibration_method={config.act_quantization_calibration_method!r} (W8A16) needs "
+          "per-tensor or per-channel FP8 weight scales, but weight_block_size gives block-wise scales. Set "
+          "fp8_dense_per_channel=true to requantize them to per-channel after loading."
+      )
+
+
 def _validate_weight_planner(config: Any) -> None:
   """Rejects `use_weight_planner=True` with the rollout setups the planner does not cover yet."""
   if not config.use_weight_planner:
@@ -10273,6 +10293,7 @@ class MaxTextConfig(
     _resolve_prune_shared_indexers(self)
     _validate_index_share(self)
     _validate_batch_split(self)
+    _validate_serve_fp8_dense(self)
     if self.using_pipeline_parallelism:
       if self.decoder_block == DecoderBlockType.MUSE_SPARK:
         raise ValueError("muse_spark does not support pipeline parallelism; do not enable pipeline parallelism.")
@@ -12729,6 +12750,7 @@ class RLConfig(
         enable_batch_split=self.enable_batch_split,
     )
     _validate_batch_split(self)
+    _validate_serve_fp8_dense(self)
     MaxTextConfig._validate_context_parallel_attention_load_balance(self)  # pylint: disable=protected-access
     MaxTextConfig.validate_moe_quantize_combine_bwd_method(self)
     MaxTextConfig.validate_moe_quantize_a2a_methods(self)

@@ -699,6 +699,13 @@ class MaxTextMTPForCausalLM(nnx.Module):
     hf_cfg_dict = hf_cfg_obj.to_dict() if hasattr(hf_cfg_obj, "to_dict") else None
     with self.mesh, logical_axis_rules(self.maxtext_config.logical_axis_rules):
       load_mtp_block_from_hf(self, self.maxtext_config, self.mesh, hf_ckpt_path, hf_config_dict=hf_cfg_dict)
+      # Same as the target model in MaxTextForCausalLM.load_weights.
+      if self.maxtext_config.fp8_dense_per_channel and self.maxtext_config.quantization == "serve_fp8_weight":
+        from maxtext.layers import linears  # pylint: disable=import-outside-toplevel
+
+        num_requant = linears.requantize_model_dense_fp8_to_per_channel(self.mtp_block)
+        if num_requant > 0:
+          max_logging.log(f"Requantized {num_requant} block-wise FP8 MTP DenseGeneral layers to per-channel.")
 
   def bind_target_weights(self, draft_state: nnx.State, target_state: nnx.State) -> None:
     """Zero-copy binds shared target embedding and LM head weights into `draft_state`.

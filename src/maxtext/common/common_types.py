@@ -118,13 +118,41 @@ def moe_dtype_is(config: Any, field: str, dtype: str) -> bool:
   return config is not None and getattr(config, field, "bf16") == dtype
 
 
-def is_module_unquantized(config: Config, module_name: str) -> bool:
-  """Checks whether module_name matches any pattern in config.unquantized_modules."""
+# Modules that FP8 serving checkpoints keep in `dtype` (e.g. bfloat16): embeddings, logits, routers, norms and the
+# small Qwen3-Next GDN projections/parameters. Used when FP8 weights are on and `unquantized_modules` is empty. An
+# explicit `unquantized_modules` list replaces it (e.g. to quantize `logits_dense`), so list these there to keep them.
+DEFAULT_FP8_UNQUANTIZED_MODULES = (
+    "token_embedder",
+    "logits_dense",
+    "gate",
+    "shared_expert_gate",
+    "conv1d",
+    "in_proj_ba",
+    "A_log",
+    "dt_bias",
+    "norm",
+)
+
+
+def get_unquantized_modules(config: Config, fp8: bool = False) -> tuple[str, ...]:
+  """Returns `config.unquantized_modules`, or DEFAULT_FP8_UNQUANTIZED_MODULES if it is empty and FP8 is used.
+
+  FP8 is used when `fp8` is set or `weight_dtype` is FP8.
+  """
   unquantized = getattr(config, "unquantized_modules", None) or ()
   if isinstance(unquantized, str):
     unquantized = (unquantized,)
+  if not unquantized and (fp8 or is_fp8_dtype(getattr(config, "weight_dtype", None))):
+    return DEFAULT_FP8_UNQUANTIZED_MODULES
+  return tuple(unquantized)
+
+
+def is_module_unquantized(config: Config, module_name: str, fp8: bool = False) -> bool:
+  """Checks whether module_name matches any pattern in `get_unquantized_modules(config, fp8)`."""
   leaf_name = module_name.rsplit(".", 1)[-1]
-  return any(fnmatch.fnmatch(module_name, p) or fnmatch.fnmatch(leaf_name, p) for p in unquantized)
+  return any(
+      fnmatch.fnmatch(module_name, p) or fnmatch.fnmatch(leaf_name, p) for p in get_unquantized_modules(config, fp8)
+  )
 
 
 def get_weight_dtype(config: Config, module_name: str) -> DType:
