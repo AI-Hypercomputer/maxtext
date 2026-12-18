@@ -533,7 +533,8 @@ class Gemma4VisionPaddedPatchTest(unittest.TestCase):
       for name in ("input_min", "input_max", "output_min", "output_max"):
         bound = getattr(node, name)
         loose = bound.value
-        bound.value = jnp.float32(-_TIGHT_CLIP if name.endswith("min") else _TIGHT_CLIP)
+        # Same placement as the old bound, or _encode recompiles.
+        bound.value = jax.device_put(jnp.float32(-_TIGHT_CLIP if name.endswith("min") else _TIGHT_CLIP), loose.sharding)
         clamped_embeddings = _encode(self.encoder, self.patches, self.positions)
         bound.value = loose
 
