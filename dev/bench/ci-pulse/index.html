@@ -2907,10 +2907,10 @@ function renderFlakyDocker(host){
     const stripPx=list.length*16+Math.max(0,list.length-1)*3;
     const rowMin=290+16+stripPx+16+280+34;
     const cells=list.map(d=>{
-      const dayRc=rcIn.filter(r=>r.day===d.day&&(r.pipeline?r.pipeline===(isGpu?'gpu':'tpu'):(isGpu?/GPU/i.test(r.jobName):/TPU/i.test(r.jobName))));
+      const dayRc=dockerDayRescues(name,d.day,rcIn);
       const hasFail=dayRc.some(r=>!r.rescued),hasResc=dayRc.some(r=>r.rescued);
       const st=hasFail?'background:transparent;border:2px solid var(--crit)':hasResc?'background:var(--warn)':`background:${FL_PASS_BG};border:1px solid ${FL_PASS_BORDER}`;
-      return `<div style="flex:1;height:16px;border-radius:3px;min-width:16px;${st}" title="${esc(d.day)} UTC · ${d.runs} run(s) · median ${mins(d.median_wall_seconds).toFixed(1)}m"></div>`;
+      return `<div style="flex:1;height:16px;border-radius:3px;min-width:16px;cursor:pointer;${st}" onmousemove="dockerCellTip(event,${jsArg(name)},${jsArg(d.day)})" onmouseleave="flakyTipHide()" onclick="event.stopPropagation();openDockerDay(${jsArg(name)},${jsArg(d.day)})"></div>`;
     }).join('');
     return `<div class="issue-row" style="grid-template-columns:290px 1fr 280px;min-width:${rowMin}px">
       <div style="position:sticky;left:0;z-index:2;background:var(--surface);padding-right:8px"><div style="font-size:14px;font-weight:600;color:var(--ink)">${esc(name)}</div>
@@ -2922,6 +2922,51 @@ function renderFlakyDocker(host){
   h+='</div>';
   host.innerHTML=h;
   const fls=host.querySelector('[data-flscroll]');if(fls)scrollToNewest(fls);
+}
+// The failed or retried jobs of one nightly Docker workflow on one UTC day.
+function dockerDayRescues(name,day,rescues){
+  const isGpu=/GPU/i.test(name);
+  return rescues.filter(r=>r.day===day&&(r.pipeline?r.pipeline===(isGpu?'gpu':'tpu'):(isGpu?/GPU/i.test(r.jobName):/TPU/i.test(r.jobName))));
+}
+// The run IDs a day cell opens on click: when the failures and retries of that day all belong to one run,
+// that run; otherwise none, and the click opens the workflow's runs of that day instead.
+function dockerDayRunIds(name,day){
+  return [...new Set(dockerDayRescues(name,day,DOCKER_RESCUES).map(r=>r.runId).filter(Boolean))];
+}
+function dockerCellTip(evt,name,day){
+  const w=DOCKER_WORKFLOWS.find(x=>x.workflow_name===name&&x.day===day);if(!w)return;
+  const rc=dockerDayRescues(name,day,DOCKER_RESCUES);
+  const fails=rc.filter(r=>!r.rescued),resc=rc.filter(r=>r.rescued);
+  const CAP=6,shown=[...fails,...resc].slice(0,CAP),more=rc.length-shown.length;
+  const status=fails.length
+    ?`<div style="font-size:13px;color:var(--crit)">${fails.length} job${fails.length===1?'':'s'} failed${resc.length?`, ${resc.length} passed on retry`:''}</div>`
+    :resc.length
+      ?`<div style="font-size:13px;color:var(--warn)">${resc.length} job${resc.length===1?'':'s'} failed first, passed on retry</div>`
+      :`<div style="font-size:13px;color:var(--ink2)">All jobs passed on the first attempt.</div>`;
+  const jobs=shown.map(r=>`<div style="font-size:12px;padding:1px 0;line-height:1.45"><span class="mono" style="color:var(--ink)">${esc(r.jobName)}</span> <span style="color:var(--muted)">&mdash; ${r.rescued?'passed on retry':'failed'}</span></div>`).join('')
+    +(more>0?`<div style="font-size:12px;color:var(--muted);margin-top:2px">and ${more} more.</div>`:'');
+  const tEl=$('#tip');
+  tEl.innerHTML=`<div style="font-weight:700;font-size:13px;margin-bottom:2px">${esc(day)} UTC</div>`
+    +`<div style="font-size:12px;color:var(--muted);margin-bottom:4px">${esc(name)} &middot; ${w.runs} run${w.runs===1?'':'s'} &middot; median ${mins(w.median_wall_seconds).toFixed(1)}m</div>`
+    +status+jobs
+    +`<div style="font-size:12px;color:var(--muted);margin-top:6px">Click to open ${dockerDayRunIds(name,day).length===1?'the run':'this day&rsquo;s runs'} on GitHub.</div>`;
+  tEl.style.maxWidth='430px';
+  tEl.style.display='block';
+  const ow=tEl.offsetWidth||280;let lx=evt.clientX+14;if(lx+ow+8>window.innerWidth)lx=evt.clientX-ow-14;
+  tEl.style.left=lx+'px';tEl.style.top=Math.max(8,evt.clientY-14)+'px';
+}
+function openDockerDay(name,day){
+  const w=DOCKER_WORKFLOWS.find(x=>x.workflow_name===name&&x.day===day);
+  const runIds=dockerDayRunIds(name,day);
+  const file=String((w&&w.workflow_path)||'').split('/').pop();
+  // GitHub's run search reads created:YYYY-MM-DD as that UTC day, like the cells.
+  const url=runIds.length===1
+    ?`https://github.com/${REPO}/actions/runs/${runIds[0]}`
+    :file
+      ?`https://github.com/${REPO}/actions/workflows/${encodeURIComponent(file)}?query=${encodeURIComponent('created:'+day)}`
+      :`https://github.com/${REPO}/actions?query=${encodeURIComponent(`workflow:"${name}" created:${day}`)}`;
+  flakyTipHide();
+  window.open(safeUrl(url),'_blank','noopener');
 }
 
 // ============ TOP COLLAPSIBLE CI HEALTH & TEST DURATION INSIGHTS BAR ============
