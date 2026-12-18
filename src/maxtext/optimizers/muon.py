@@ -360,7 +360,7 @@ def scale_by_muon(
 
     return MuonState(
         count=jnp.int32(0),
-        mu=optax.tree.zeros_like(params),
+        mu=optax.tree.zeros_like(params, dtype=mu_dtype),
         ns_coeffs=ns_coeffs_,
     )
 

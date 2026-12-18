@@ -374,6 +374,30 @@ class MuonTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "Not enough coeffs to perform 5 steps"):
       opt.init(params)
 
+  @parameterized.parameters(
+      (jnp.bfloat16, jnp.float32, jnp.float32),
+      (jnp.bfloat16, "float32", jnp.float32),
+      (jnp.float32, jnp.bfloat16, jnp.bfloat16),
+      (jnp.bfloat16, jnp.bfloat16, jnp.bfloat16),
+      (jnp.bfloat16, None, None),
+  )
+  def test_mu_dtype_init_and_buffer_donation(self, param_dtype, mu_dtype, expected_mu_dtype):
+    """Momentum buffer is initialized in mu_dtype and stays compatible with donate_argnums=0."""
+    if expected_mu_dtype is None:
+      expected_mu_dtype = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
+    params = {"w": jnp.ones((4, 4), dtype=param_dtype)}
+    grads = {"w": jnp.full((4, 4), 0.5, dtype=param_dtype)}
+    opt = _muon.scale_by_muon(mu_dtype=mu_dtype, ns_steps=1, use_all_to_all=False)
+    state = opt.init(params)
+    self.assertEqual(state.mu["w"].dtype, expected_mu_dtype)
+    init_dtypes = jax.tree.map(lambda x: x.dtype, state)
+
+    step = jax.jit(lambda opt_state, g, p: opt.update(g, opt_state, p), donate_argnums=0)
+    updates, next_state = step(state, grads, params)
+    self.assertEqual(next_state.mu["w"].dtype, expected_mu_dtype)
+    self.assertEqual(jax.tree.map(lambda x: x.dtype, next_state), init_dtypes)
+    self.assertTrue(jnp.all(jnp.isfinite(updates["w"])))
+
   def test_split_output_chunks_validation(self):
     """Validates split_output_chunks preconditions on rank, divisibility, and count."""
     w = jnp.ones((4, 8, 10))
