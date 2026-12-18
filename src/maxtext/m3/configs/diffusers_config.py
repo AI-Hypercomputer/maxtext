@@ -137,6 +137,12 @@ class DiffusionTransformerConfig(TransformerConfig):
   use_experimental_scheduler: bool = True
   ulysses_shards: int = -1
   ulysses_attention_chunks: int = 1
+  # Run each block's feed-forward over this many sequence chunks (bounds the live (tokens, ffn_dim) intermediate;
+  # only for an unsharded sequence, i.e. ici_context_parallelism=1).
+  ffn_seq_chunks: int = 1
+  # attention=wan_flash: pad the video tokens once in WanModel to the kernel's block-friendly length (True) or let the
+  # kernel pad inside its loads (False).
+  pad_tokens_for_wan_flash: bool = True
   attention_sharding_uniform: bool = True
   mask_padding_tokens: bool = True
   jit_initializers: bool = True
