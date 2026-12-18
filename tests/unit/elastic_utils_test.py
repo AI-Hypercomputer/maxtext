@@ -76,6 +76,7 @@ class FakeConfig:
     self.elastic_hbm_budget_fraction = 0.9
     self.use_tunix_gradient_accumulation = False
     self.quantization = ""
+    self.use_qwix_quantization = False
 
 
 class ElasticUtilsTest(parameterized.TestCase):
@@ -1257,9 +1258,22 @@ class ElasticUtilsTest(parameterized.TestCase):
   @parameterized.named_parameters(
       ("tunix", "tunix", "use_tunix_gradient_accumulation=True"),
       ("fp8", "fp8", "FP8 quantization \\(quantization='fp8'\\)"),
-      ("nanoo_fp8", "nanoo_fp8", "FP8 quantization \\(quantization='nanoo_fp8'\\)"),
+      (
+          "nanoo_fp8",
+          "nanoo_fp8",
+          "FP8 quantization \\(quantization='nanoo_fp8'\\)",
+      ),
       ("fp8_gpu", "fp8_gpu", "FP8 quantization \\(quantization='fp8_gpu'\\)"),
-      ("te_fp8_delayedscaling", "te_fp8_delayedscaling", "FP8 quantization \\(quantization='te_fp8_delayedscaling'\\)"),
+      (
+          "fp8_nanoo",
+          "fp8_nanoo",
+          "FP8 quantization \\(quantization='fp8_nanoo'\\)",
+      ),
+      (
+          "te_fp8_delayedscaling",
+          "te_fp8_delayedscaling",
+          "FP8 quantization \\(quantization='te_fp8_delayedscaling'\\)",
+      ),
   )
   def test_check_constant_padded_hbm_budget_warns_without_fallback(self, setting, reason):
     """Without a fallback the soft budget only warns: `.compile()` already fit the step, so the attempt proceeds."""
@@ -1275,11 +1289,19 @@ class ElasticUtilsTest(parameterized.TestCase):
     elastic_utils.check_constant_padded_hbm_budget(config, self._hbm_stats(temp=50))
     self.fake_logging.warning.assert_not_called()
 
-  def test_check_constant_padded_hbm_budget_falls_back_with_other_quantization(self):
-    """Quantization modes that support gradient accumulation (e.g. int8) keep the fallback."""
+  @parameterized.named_parameters(
+      ("int8", "int8", False),
+      ("fp8_qwix", "fp8", True),
+      ("fp8_e4m3_qwix", "fp8_e4m3", True),
+  )
+  def test_check_constant_padded_hbm_budget_falls_back_with_supported_quantization(
+      self, quantization, use_qwix_quantization
+  ):
+    """Quantization modes that support gradient accumulation keep the fallback."""
     self._fake_device_limit(100)
     config = self._hbm_config(nominal=1)
-    config.quantization = "int8"
+    config.quantization = quantization
+    config.use_qwix_quantization = use_qwix_quantization
     with self.assertRaises(elastic_utils.HbmBudgetExceededError):
       elastic_utils.check_constant_padded_hbm_budget(config, self._hbm_stats(temp=55))
 
