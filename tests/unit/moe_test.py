@@ -163,6 +163,7 @@ class FixedRandomRouterTest(unittest.TestCase):
         custom_mesh_and_rule="default",
         te_gmm_quantization="te_no_quant",
         te_moe_disable_cudnn_gmm_fusion=False,
+        te_moe_cudnn_native_weight_layout=False,
         float32_gate_logits=True,
         dtype=jnp.float32,
         mlp_activations=("silu", "linear"),
@@ -400,6 +401,44 @@ def collectives_and_shard_map_out_specs(jaxpr):
         collectives += sub_collectives
         out_specs += sub_out_specs
   return collectives, out_specs
+
+
+class TeMoeCudnnNativeWeightLayoutParamTest(unittest.TestCase):
+  """te_moe_cudnn_native_weight_layout stores the fused FC1 weight under its own name, with swapped axes."""
+
+  def test_native_layout_uses_distinct_param_name_and_swaps_axes(self):
+    # embed == 2 * mlp: both layouts are [E, 128, 128], so only the parameter name keeps a standard-layout
+    # checkpoint from loading silently into the native layout.
+    for native in (False, True):
+      with self.subTest(native=native):
+        cfg = pyconfig.initialize(
+            [None, get_test_config_path()],
+            run_name="te_moe_native_layout_param_test",
+            enable_checkpointing=False,
+            model_name="qwen3-30b-a3b",
+            override_model_config=True,
+            num_experts=4,
+            num_experts_per_tok=2,
+            base_emb_dim=128,
+            base_mlp_dim=64,
+            base_moe_mlp_dim=64,
+            norm_topk_prob=False,
+            sparse_matmul=True,
+            prefuse_moe_weights=True,
+            te_moe_block=True,
+            te_gmm_quantization="te_mxfp8",
+            te_moe_cudnn_native_weight_layout=native,
+            max_target_length=16,
+            per_device_batch_size=1,
+            log_config=False,
+        )
+        mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+        model = nnx.eval_shape(lambda cfg=cfg, mesh=mesh: make_moe(cfg, mesh, intermediate_dim=64))
+        self.assertEqual(hasattr(model, "wi_cudnn_native"), native)
+        self.assertEqual(hasattr(model, "wi"), not native)
+        wi = model.wi_cudnn_native if native else model.wi
+        self.assertEqual(wi.get_value().shape, (4, 128, 128))
+        self.assertEqual(wi.out_sharding, ("exp", "mlp_moe", "embed_moe") if native else ("exp", "embed_moe", "mlp_moe"))
 
 
 class TokenDroppingTest(unittest.TestCase):

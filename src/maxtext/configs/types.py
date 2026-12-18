@@ -2071,6 +2071,15 @@ class MoEGeneral(BaseModel):
       False,
       description="Quantize TE MoE weight shards before the FSDP all-gather; false quantizes after gathering.",
   )
+  te_moe_cudnn_native_weight_layout: bool = Field(
+      False,
+      description=(
+          "Store the fused TE MoE FC1 weight wi in cuDNN's native [E, 2*mlp, embed] layout, gate/up interleaved in"
+          " 32-row blocks, so te_moe.moe(..., cudnn_native_weight_layout=True) skips the per-call re-layout. The weight"
+          " is stored as `wi_cudnn_native` instead of `wi`, so checkpoints in the standard [E, embed, 2*mlp] layout fail"
+          " to load instead of loading silently into the wrong layout (the shapes match when embed == 2*mlp)."
+      ),
+  )
   te_ep_overflow_check_every_n_steps: PositiveInt = Field(
       20,
       description=(
@@ -11000,6 +11009,46 @@ class MaxTextConfig(
         raise ValueError(f"moe_use_fused_gmm3d=True requires: {', '.join(unmet)}.")
     if self.te_moe_disable_cudnn_gmm_fusion and not self.te_moe_block:
       raise ValueError("te_moe_disable_cudnn_gmm_fusion=True requires te_moe_block=True.")
+    if self.te_moe_cudnn_native_weight_layout:
+      if not (self.te_moe_block and self.prefuse_moe_weights):
+        raise ValueError(
+            "te_moe_cudnn_native_weight_layout=True requires te_moe_block=True and prefuse_moe_weights=True."
+        )
+      # The layout only pays off with the fused cuDNN GLU/dGLU, which reads it as is; the unfused grouped GEMM
+      # would convert it on every call.
+      fused_glu_unmet = [
+          requirement
+          for requirement, unmet in (
+              ("te_gmm_quantization=te_mxfp8", self.te_gmm_quantization != "te_mxfp8"),
+              ("te_moe_disable_cudnn_gmm_fusion=False", self.te_moe_disable_cudnn_gmm_fusion),
+              ("mlp_bias=False", self.mlp_bias),
+          )
+          if unmet
+      ]
+      if fused_glu_unmet:
+        raise ValueError(
+            "te_moe_cudnn_native_weight_layout=True is only useful with the fused cuDNN GLU and requires "
+            + ", ".join(fused_glu_unmet)
+            + "."
+        )
+      mlp_dim = self.padded_base_moe_mlp_dim if self.padded_base_moe_mlp_dim is not None else self.moe_mlp_dim
+      if mlp_dim % 32 != 0:
+        raise ValueError(
+            "te_moe_cudnn_native_weight_layout=True requires the MoE mlp dim (padded_base_moe_mlp_dim if set, else"
+            f" moe_mlp_dim) divisible by 32, got {mlp_dim}."
+        )
+      # These read the routed-expert wi as [E, embed, 2 * mlp]; the native layout stores [E, 2 * mlp, embed].
+      layout_sensitive = [
+          name
+          for name, enabled in (
+              ("opt_type='muon'", self.opt_type == "muon"),
+              ("moe_expert_idle_aware_update=True", self.moe_expert_idle_aware_update),
+              ("weight_sparsity_n/m", self.weight_sparsity_n is not None and self.weight_sparsity_m is not None),
+          )
+          if enabled
+      ]
+      if layout_sensitive:
+        raise ValueError(f"te_moe_cudnn_native_weight_layout=True is not supported with {', '.join(layout_sensitive)}.")
     if self.num_experts > 1:
       if self.moe_mlp_dim <= 0:
         raise ValueError("moe_mlp_dim must be positive for MoE models (num_experts > 1)")

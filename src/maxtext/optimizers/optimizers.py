@@ -815,7 +815,7 @@ def _kahan_update(u, r, p, step_size, m=None):
   return update, new_r
 
 
-_ROUTED_MOE_EXPERT_WEIGHT_NAMES = frozenset(("wi", "wi_0", "wi_1", "wo"))
+_ROUTED_MOE_EXPERT_WEIGHT_NAMES = frozenset(("wi", "wi_0", "wi_1", "wo", "wi_cudnn_native"))
 _SHARED_EXPERT_NAMES = frozenset(("shared_experts", "shared_expert"))
 
 
@@ -824,7 +824,8 @@ def _key_names(path) -> tuple[str, ...]:
 
 
 def _is_routed_moe_expert_path(path) -> bool:
-  """Returns True for routed MoE expert weights (`wi`, `wi_0`, `wi_1`, `wo` in a MoE block, not shared experts)."""
+  """Returns True for routed MoE expert weights (`wi`, `wi_0`, `wi_1`, `wo`, `wi_cudnn_native` in a MoE block, not shared
+  experts)."""
   names = _key_names(path)
   return (
       any(n in MOE_BLOCK_NAMES for n in names)
