@@ -227,6 +227,156 @@ class FsdpPrefetchOverlapTransformQueueTest(parameterized.TestCase):
     self.assertLess(pos["s_sc1"], pos["s_both"])
     self.assertLess(pos["d_sc1"], pos["d_both"])
 
+  def test_multicore_done_cap_propagates_transitively_across_shared_cores(self):
+    # Issue order: `s_sc1` (core 1) < `s_both` (cores 0,1) < `s_sc0` (core 0), with consumer slots
+    # `d_sc0 < d_sc1 < d_both`. Capping `d_both` directly against `d_sc0` without transitively
+    # capping `d_sc1` would move `d_both` ahead of `d_sc1` and break FIFO on `sparsecore:1`.
+    graph = fsdp_prefetch_overlap_transform.make_schedule_graph(
+        order=(
+            "p",
+            "s_sc1",
+            "c1",
+            "s_both",
+            "c2",
+            "s_sc0",
+            "d_sc0",
+            "u_sc0",
+            "c3",
+            "d_sc1",
+            "u_sc1",
+            "c4",
+            "d_both",
+            "u_both",
+            "root",
+        ),
+        opcodes={
+            "p": "kParameter",
+            "s_sc1": "kAsyncStart",
+            "c1": "kCustomCall",
+            "s_both": "kAsyncStart",
+            "c2": "kCustomCall",
+            "s_sc0": "kAsyncStart",
+            "d_sc0": "kAsyncDone",
+            "u_sc0": "kDot",
+            "c3": "kCustomCall",
+            "d_sc1": "kAsyncDone",
+            "u_sc1": "kDot",
+            "c4": "kCustomCall",
+            "d_both": "kAsyncDone",
+            "u_both": "kDot",
+            "root": "kTuple",
+        },
+        operands={
+            "p": (),
+            "s_sc1": ("p",),
+            "c1": ("p",),
+            "s_both": ("c1",),
+            "c2": ("c1",),
+            "s_sc0": ("c2",),
+            "d_sc0": ("s_sc0",),
+            "u_sc0": ("d_sc0",),
+            "c3": ("u_sc0",),
+            "d_sc1": ("s_sc1",),
+            "u_sc1": ("d_sc1", "c3"),
+            "c4": ("u_sc1",),
+            "d_both": ("s_both",),
+            "u_both": ("d_both", "c4"),
+            "root": ("u_both",),
+        },
+        queues={"s_sc1": "sparsecore:1", "s_both": "sparsecore:0,1", "s_sc0": "sparsecore:0"},
+    )
+    for use_compute_epochs in (False, True):
+      with self.subTest(use_compute_epochs=use_compute_epochs):
+        rescheduled = fsdp_prefetch_overlap_transform.reschedule(graph, use_compute_epochs=use_compute_epochs)
+        fsdp_prefetch_overlap_transform.validate_order(graph, rescheduled)
+        _assert_queue_fifo(self, graph, rescheduled)
+        pos = {name: i for i, name in enumerate(rescheduled)}
+        self.assertLess(pos["s_sc1"], pos["s_both"])
+        self.assertLess(pos["d_sc1"], pos["d_both"])
+
+  def test_multicore_done_cap_propagates_across_three_core_chain(self):
+    # Multi-hop overlap chain: `s_c2` (core 2) < `s_12` (1,2) < `s_01` (0,1) < `s_c0` (core 0),
+    # with `d_c0` pinned earliest so the cap must propagate transitively all the way to `d_c2`.
+    graph = fsdp_prefetch_overlap_transform.make_schedule_graph(
+        order=(
+            "p",
+            "s_c2",
+            "k1",
+            "s_12",
+            "k2",
+            "s_01",
+            "k3",
+            "s_c0",
+            "d_c0",
+            "u_c0",
+            "k4",
+            "d_c2",
+            "u_c2",
+            "k5",
+            "d_12",
+            "u_12",
+            "k6",
+            "d_01",
+            "u_01",
+            "root",
+        ),
+        opcodes={
+            "p": "kParameter",
+            "s_c2": "kAsyncStart",
+            "k1": "kCustomCall",
+            "s_12": "kAsyncStart",
+            "k2": "kCustomCall",
+            "s_01": "kAsyncStart",
+            "k3": "kCustomCall",
+            "s_c0": "kAsyncStart",
+            "d_c0": "kAsyncDone",
+            "u_c0": "kDot",
+            "k4": "kCustomCall",
+            "d_c2": "kAsyncDone",
+            "u_c2": "kDot",
+            "k5": "kCustomCall",
+            "d_12": "kAsyncDone",
+            "u_12": "kDot",
+            "k6": "kCustomCall",
+            "d_01": "kAsyncDone",
+            "u_01": "kDot",
+            "root": "kTuple",
+        },
+        operands={
+            "p": (),
+            "s_c2": ("p",),
+            "k1": ("p",),
+            "s_12": ("k1",),
+            "k2": ("k1",),
+            "s_01": ("k2",),
+            "k3": ("k2",),
+            "s_c0": ("k3",),
+            "d_c0": ("s_c0",),
+            "u_c0": ("d_c0",),
+            "k4": ("u_c0",),
+            "d_c2": ("s_c2",),
+            "u_c2": ("d_c2", "k4"),
+            "k5": ("u_c2",),
+            "d_12": ("s_12",),
+            "u_12": ("d_12", "k5"),
+            "k6": ("u_12",),
+            "d_01": ("s_01",),
+            "u_01": ("d_01", "k6"),
+            "root": ("u_01",),
+        },
+        queues={
+            "s_c2": "sparsecore:2",
+            "s_12": "sparsecore:1,2",
+            "s_01": "sparsecore:0,1",
+            "s_c0": "sparsecore:0",
+        },
+    )
+    for use_compute_epochs in (False, True):
+      with self.subTest(use_compute_epochs=use_compute_epochs):
+        rescheduled = fsdp_prefetch_overlap_transform.reschedule(graph, use_compute_epochs=use_compute_epochs)
+        fsdp_prefetch_overlap_transform.validate_order(graph, rescheduled)
+        _assert_queue_fifo(self, graph, rescheduled)
+
   def test_validate_queue_fifo_rejects_multicore_single_core_inversion(self):
     opcodes = {
         "p": "kParameter",
