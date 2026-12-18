@@ -21,12 +21,15 @@ from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 from flax import nnx
 import jax
 import jax.numpy as jnp
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 from maxtext.layers import quantizations as legacy_quantizations
+from maxtext.m3 import models as m3_models
+from maxtext.m3.configs.moe_config import MoEConfig
 from maxtext.m3.core.interfaces import CausalLM, CausalLMOutput
 from maxtext.m3.core.sharding import create_mesh
 from maxtext.m3.infra import offload as m3_offload
@@ -764,6 +767,190 @@ class InterfacesTest(absltest.TestCase):
       fallback_loss = m3_loop.loss_fn(aux_loop_model, seg_fallback_batch)
       np.testing.assert_allclose(float(fallback_loss), float(total_loop_loss), rtol=1e-5, atol=1e-5)
       self.assertIs(seen_loop_args[0][0], seg)
+
+
+_FAMILY_TO_PRESET: dict[str, tuple[str, dict[str, Any]]] = {
+    "qwen3": ("qwen3-0.6b", {}),
+    "llama3": ("llama3.1-8b", {}),
+    "qwen3_vl": ("qwen3-vl-2b", {"use_multimodal": False}),
+    "qwen3_moe": ("qwen3-30b-a3b", {}),
+    "deepseek_v3": ("deepseek3-tiny", {}),
+}
+
+
+def _build_tiny_m3_model(family: str, mesh: jax.sharding.Mesh) -> tuple[CausalLM, int]:
+  """Instantiates a tiny float32 model for a registered `m3` causal LM family."""
+  if family not in _FAMILY_TO_PRESET:
+    raise ValueError(f"Unknown m3 family: {family!r}")
+  preset, extra = _FAMILY_TO_PRESET[family]
+  cfg = m3_test_utils.tiny_model_config(preset, compute_dtype="float32", param_dtype="float32", **extra)
+  moe = MoEConfig(kernel="ragged_dot") if cfg.uses_moe_executor() else None
+  return m3_models.create_model(cfg, mesh, moe=moe, rngs=nnx.Rngs(0)), int(cfg.vocab_size)
+
+
+class RealModelsCausalLMContractTest(parameterized.TestCase):
+  """Verifies every registered `m3` causal LM family conforms to `CausalLM`."""
+
+  @parameterized.parameters("qwen3", "llama3", "qwen3_vl", "qwen3_moe", "deepseek_v3")
+  def test_family_conforms_to_causal_lm_contract(self, family: str):
+    mesh = create_mesh(devices=jax.devices()[:1])
+    model, vocab_size = _build_tiny_m3_model(family, mesh)
+    self.assertIsInstance(model, CausalLM)
+
+    batch_size, seq_len = 2, 8
+    inputs = jax.random.randint(jax.random.key(0), (batch_size, seq_len), 1, vocab_size, dtype=jnp.int32)
+    targets = jnp.roll(inputs, shift=-1, axis=-1)
+    positions = jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32), (batch_size, seq_len))
+    segment_ids = jnp.ones((batch_size, seq_len), dtype=jnp.int32)
+    weights = jnp.ones((batch_size, seq_len), dtype=jnp.float32)
+
+    @nnx.jit
+    def _run_full(m: CausalLM) -> CausalLMOutput:
+      return m(inputs, positions, segment_ids, targets=targets, weights=weights, return_logits=True, deterministic=True)
+
+    @nnx.jit
+    def _run_hidden(m: CausalLM) -> tuple[CausalLMOutput, jax.Array, jax.Array]:
+      out = m(inputs, positions, segment_ids, targets=targets, weights=weights, return_logits=False, deterministic=True)
+      assert out.hidden_states is not None
+      head_3d = m.apply_output_head(out.hidden_states)
+      flat_h = out.hidden_states.reshape(-1, out.hidden_states.shape[-1])
+      head_2d = m.apply_output_head(flat_h).reshape(batch_size, seq_len, vocab_size)
+      return out, head_3d, head_2d
+
+    with jax.set_mesh(mesh):
+      out_full = _run_full(model)
+      out_hidden, head_3d, head_2d = _run_hidden(model)
+
+    self.assertIsInstance(out_full, CausalLMOutput)
+    self.assertIsInstance(out_hidden, CausalLMOutput)
+    self.assertIsNotNone(out_full.logits)
+    self.assertIsNone(out_hidden.logits)
+    self.assertIsNotNone(out_hidden.hidden_states)
+    self.assertEqual(out_full.logits.shape, (batch_size, seq_len, vocab_size))
+    self.assertTrue(bool(jnp.all(jnp.isfinite(out_full.logits))))
+    np.testing.assert_allclose(np.asarray(head_3d), np.asarray(out_full.logits), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(head_2d), np.asarray(out_full.logits), rtol=1e-5, atol=1e-5)
+
+    params = nnx.state(model, nnx.Param)
+    mask = model.trainable_mask(params)
+    self.assertEqual(jax.tree.structure(mask), jax.tree.structure(params))
+    mask_leaves = jax.tree.leaves(mask)
+    self.assertTrue(all(isinstance(v, bool) for v in mask_leaves))
+    self.assertTrue(all(mask_leaves))
+
+  @parameterized.parameters("qwen3", "llama3")
+  def test_real_models_vocab_tiling_gradient_parity(self, family: str):
+    """Verifies tied (`qwen3`) and untied (`llama3`) real models match untiled CE value and gradients."""
+    mesh = create_mesh(devices=jax.devices()[:1])
+    model, vocab_size = _build_tiny_m3_model(family, mesh)
+    model.mesh = mesh
+    seq_len = 8
+    tiling_cfg = m3_test_utils.tiny_config("qwen3-0.6b", vocab_size=vocab_size, num_vocab_tiling=2)
+    inputs = jax.random.randint(jax.random.key(3), (1, seq_len), 1, vocab_size, dtype=jnp.int32)
+    targets = jnp.roll(inputs, shift=-1, axis=-1)
+    positions = jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32), (1, seq_len))
+    seg = jnp.array([[1, 1, 1, 1, 1, 1, 1, 0]], dtype=jnp.int32)
+    data = {"targets": targets, "targets_segmentation": seg}
+    gd, params, rest = nnx.split(model, nnx.Param, ...)
+
+    def _untiled_ce(p):
+      m = nnx.merge(gd, p, rest)
+      logits = m(inputs, positions, seg, return_logits=True, deterministic=True).logits
+      assert logits is not None
+      ce = optax.softmax_cross_entropy_with_integer_labels(logits.astype(jnp.float32), targets)
+      return jnp.sum(ce * (seg != 0).astype(jnp.float32))
+
+    def _tiled_ce(p):
+      m = nnx.merge(gd, p, rest)
+      hidden = m(inputs, positions, seg, return_logits=False, deterministic=True).hidden_states
+      total_loss, _ = vocabulary_tiling.vocab_tiling_nnx_loss(m, hidden, data, tiling_cfg, is_train=True)
+      return total_loss
+
+    with jax.set_mesh(mesh):
+      val_u, grad_u = jax.jit(jax.value_and_grad(_untiled_ce))(params)
+      val_t, grad_t = jax.jit(jax.value_and_grad(_tiled_ce))(params)
+
+    np.testing.assert_allclose(float(val_t), float(val_u), rtol=1e-4, atol=1e-4)
+    pure_t = nnx.to_pure_dict(grad_t)
+    head_grad = (
+        pure_t["token_embedder"]["embedding"] if family == "qwen3" else pure_t["decoder"]["logits_dense"]["kernel"]
+    )
+    self.assertGreater(float(jnp.max(jnp.abs(head_grad))), 0.0)
+    if family == "llama3":
+      self.assertGreater(float(jnp.max(jnp.abs(pure_t["decoder"]["decoder_norm"]["scale"]))), 0.0)
+    for g_u, g_t in zip(jax.tree.leaves(nnx.to_pure_dict(grad_u)), jax.tree.leaves(pure_t), strict=True):
+      np.testing.assert_allclose(np.asarray(g_t), np.asarray(g_u), rtol=1e-4, atol=1e-4)
+
+  def test_qwen3_vl_multimodal_trainable_mask_respects_freeze_vision_encoder_params(self):
+    """Verifies multimodal `Qwen3VLModel` `extras`/`apply_output_head` parity and `trainable_mask`."""
+    mesh = create_mesh(devices=jax.devices()[:1])
+    # Full vocabulary so the image placeholder token (151655) is in range for multimodal fusion.
+    cfg = m3_test_utils.tiny_model_config(
+        "qwen3-vl-2b", use_multimodal=True, compute_dtype="float32", param_dtype="float32", vocab_size=151936
+    )
+    frozen_model = m3_models.create_model(cfg, mesh, freeze_vision_encoder_params=True, rngs=nnx.Rngs(0))
+    frozen_params = nnx.state(frozen_model, nnx.Param)
+    frozen_mask = frozen_model.trainable_mask(frozen_params)
+    self.assertEqual(jax.tree.structure(frozen_mask), jax.tree.structure(frozen_params))
+
+    enc_flags, proj_flags, dec_flags = [], [], []
+    for path, is_trainable in jax.tree_util.tree_leaves_with_path(frozen_mask):
+      key = jax.tree_util.keystr(path, simple=True, separator=".")
+      if key.startswith("vision_encoder.Qwen3VLVisionEncoder_0."):
+        enc_flags.append(is_trainable)
+      elif key.startswith("vision_encoder.Qwen3VLVisionProjector_0."):
+        proj_flags.append(is_trainable)
+      elif key.startswith("decoder."):
+        dec_flags.append(is_trainable)
+    self.assertNotEmpty(enc_flags)
+    self.assertNotEmpty(proj_flags)
+    self.assertNotEmpty(dec_flags)
+    self.assertFalse(any(enc_flags))
+    self.assertTrue(all(proj_flags))
+    self.assertTrue(all(dec_flags))
+
+    # Exercise multimodal `extras` (`images`, `image_masks`, `video_grid_thw`) with `return_logits=False` + head parity.
+    tokens = jnp.array([[1, 151655, 2, 3]], dtype=jnp.int32)
+    positions = jnp.arange(4, dtype=jnp.int32)[None, :]
+    segment_ids = jnp.ones((1, 4), dtype=jnp.int32)
+    images = jax.random.normal(jax.random.key(1), (1, 3, 2, 32, 32), dtype=jnp.float32)
+    grid_thw = jnp.array([[1, 2, 2]], dtype=jnp.int32)
+    mask_on = jnp.ones((1, 2, 32, 32), dtype=jnp.int32)
+    mask_off = jnp.zeros((1, 2, 32, 32), dtype=jnp.int32)
+
+    @nnx.jit
+    def _run_vl(m: CausalLM, img_mask: jax.Array) -> tuple[CausalLMOutput, CausalLMOutput, jax.Array, jax.Array]:
+      extras = {"images": images, "image_masks": img_mask, "video_grid_thw": grid_thw}
+      full = m(tokens, positions, segment_ids, extras=extras, return_logits=True, deterministic=True)
+      hidden_out = m(tokens, positions, segment_ids, extras=extras, return_logits=False, deterministic=True)
+      assert hidden_out.hidden_states is not None
+      head_3d = m.apply_output_head(hidden_out.hidden_states)
+      flat_h = hidden_out.hidden_states.reshape(-1, hidden_out.hidden_states.shape[-1])
+      head_2d = m.apply_output_head(flat_h).reshape(1, 4, int(cfg.vocab_size))
+      return full, hidden_out, head_3d, head_2d
+
+    with jax.set_mesh(mesh):
+      out_full, out_hidden, head_3d, head_2d = _run_vl(frozen_model, mask_on)
+      _, out_masked_off, _, _ = _run_vl(frozen_model, mask_off)
+
+    assert out_full.logits is not None
+    assert out_hidden.hidden_states is not None
+    assert out_masked_off.hidden_states is not None
+    self.assertIsNone(out_hidden.logits)
+    self.assertTrue(bool(jnp.all(jnp.isfinite(out_full.logits))))
+    np.testing.assert_allclose(np.asarray(head_3d), np.asarray(out_full.logits), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(head_2d), np.asarray(out_full.logits), rtol=1e-5, atol=1e-5)
+    self.assertGreater(
+        float(jnp.max(jnp.abs(out_hidden.hidden_states - out_masked_off.hidden_states))),
+        0.0,
+    )
+
+    unfrozen_cfg = m3_test_utils.tiny_model_config(
+        "qwen3-vl-2b", use_multimodal=True, compute_dtype="float32", param_dtype="float32"
+    )
+    unfrozen_model = m3_models.create_model(unfrozen_cfg, mesh, freeze_vision_encoder_params=False, rngs=nnx.Rngs(0))
+    unfrozen_mask = unfrozen_model.trainable_mask(nnx.state(unfrozen_model, nnx.Param))
+    self.assertTrue(all(jax.tree.leaves(unfrozen_mask)))
 
 
 if __name__ == "__main__":

@@ -537,7 +537,8 @@ class Qwen3_5MTPTest(unittest.TestCase):
             apply_output_head=_apply_output_head,
         )
 
-      def __call__(self, **kwargs):
+      def __call__(self, *args, **kwargs):
+        del args, kwargs
         return raw_hidden, dummy_kv, None
 
     dummy_self = types.SimpleNamespace(

@@ -36,6 +36,7 @@ and `llama3.1`), vocab tiling (`num_vocab_tiling > 1`), and tied embeddings
 (`logits_via_embedding`).
 """
 
+from collections.abc import Mapping
 from typing import Any, Optional
 
 from flax import nnx
@@ -46,6 +47,7 @@ from jax.sharding import Mesh
 
 from maxtext.common.common_types import Config
 from maxtext.m3.core import kernels
+from maxtext.m3.core.interfaces import CausalLM, CausalLMOutput
 from maxtext.m3.core.rope import apply_rope
 from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.core.sharding import (
@@ -364,12 +366,15 @@ class Llama3Decoder(nnx.Module):
       y: jax.Array,
       decoder_positions: Optional[jax.Array] = None,
       decoder_segment_ids: Optional[jax.Array] = None,
-  ) -> jax.Array:
+      *,
+      return_logits: bool = True,
+  ) -> tuple[jax.Array | None, jax.Array]:
     y = self.layers(y, decoder_segment_ids=decoder_segment_ids, decoder_positions=decoder_positions)
-    return self.apply_output_head(y)
+    logits = self.apply_output_head(y) if return_logits else None
+    return logits, y
 
 
-class Llama3Model(nnx.Module):
+class Llama3Model(CausalLM):
   """Top-level LLaMA 3 autoregressive language model in m3 format."""
 
   def __init__(
@@ -419,34 +424,38 @@ class Llama3Model(nnx.Module):
     if entered_mesh:
       end_eager_placement(self)
 
-  def logits_from_hidden_states_for_vocab_tiling(
-      self,
-      hidden_states: jax.Array,
-      deterministic: bool = True,
-      model_mode: Optional[str] = None,
-      **kwargs,
-  ) -> jax.Array:
-    """Projects hidden states to logits for vocab-tiled computation."""
-    del deterministic, model_mode, kwargs
+  def apply_output_head(self, hidden_states: jax.Array) -> jax.Array:
+    """Projects pre-head hidden states to vocabulary logits."""
     return self.decoder.apply_output_head(hidden_states)
 
   def __call__(
       self,
-      decoder_input_tokens: jax.Array,
-      decoder_positions: Optional[jax.Array] = None,
-      decoder_segment_ids: Optional[jax.Array] = None,
-      **kwargs,
-  ) -> jax.Array:
-    """Returns logits of shape `(batch, length, vocab_size)`. Other keyword arguments are ignored."""
-    del kwargs
+      inputs: jax.Array,
+      positions: Optional[jax.Array] = None,
+      segment_ids: Optional[jax.Array] = None,
+      *,
+      targets: Optional[jax.Array] = None,
+      weights: Optional[jax.Array] = None,
+      extras: Optional[Mapping[str, jax.Array]] = None,
+      return_logits: bool = True,
+      deterministic: bool = True,
+  ) -> CausalLMOutput:
+    """Runs the LLaMA 3 forward pass and returns `CausalLMOutput`."""
+    del targets, weights, extras, deterministic
     s = self.sharding
-    decoder_input_tokens = s.constrain(decoder_input_tokens, "decoder_input_tokens", ("batch", "length"))
-    if decoder_positions is not None:
-      decoder_positions = s.constrain(decoder_positions, "decoder_positions", ("batch", "length"))
-    if decoder_segment_ids is not None:
-      decoder_segment_ids = s.constrain(decoder_segment_ids, "decoder_segment_ids", ("batch", "length"))
-    y = s.project(self.token_embedder, decoder_input_tokens, "embedded_inputs", ("batch", "norm_length", "embed"))
-    return self.decoder(y, decoder_positions=decoder_positions, decoder_segment_ids=decoder_segment_ids)
+    inputs = s.constrain(inputs, "decoder_input_tokens", ("batch", "length"))
+    if positions is not None:
+      positions = s.constrain(positions, "decoder_positions", ("batch", "length"))
+    if segment_ids is not None:
+      segment_ids = s.constrain(segment_ids, "decoder_segment_ids", ("batch", "length"))
+    y = s.project(self.token_embedder, inputs, "embedded_inputs", ("batch", "norm_length", "embed"))
+    logits, hidden_states = self.decoder(
+        y,
+        decoder_positions=positions,
+        decoder_segment_ids=segment_ids,
+        return_logits=return_logits,
+    )
+    return CausalLMOutput(logits=logits, hidden_states=hidden_states)
 
 
 def create_llama3_model(

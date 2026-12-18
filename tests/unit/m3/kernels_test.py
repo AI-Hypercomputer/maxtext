@@ -399,7 +399,7 @@ class TestLiveQwen3AdoptionAndScan:
       @nnx.jit
       def step_grad(m, tok, cot):
         def loss_fn(mod):
-          logits = mod(tok)
+          logits = mod(tok).logits
           return jnp.sum(logits.astype(jnp.float32) * cot), logits
 
         (_, logits), grads = nnx.value_and_grad(loss_fn, has_aux=True)(m)
@@ -489,7 +489,7 @@ class TestLiveQwen3AdoptionAndScan:
       @nnx.jit
       def step_grad(m, tok, pos, s_ids, cot):
         def loss_fn(mod):
-          logits = mod(tok, pos, decoder_segment_ids=s_ids)
+          logits = mod(tok, pos, s_ids).logits
           return jnp.sum(logits.astype(jnp.float32) * cot), logits
 
         (_, logits), grads = nnx.value_and_grad(loss_fn, has_aux=True)(m)
