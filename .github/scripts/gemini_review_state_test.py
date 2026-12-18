@@ -47,6 +47,23 @@ def _file(filename, patch, status="modified", sha="f" * 40):
   return {"filename": filename, "status": status, "patch": patch, "sha": sha}
 
 
+def _cli_event(name, session, timestamp, **attributes):
+  """Returns one log record the way Gemini CLI's telemetry file exporter writes it (pretty-printed JSON)."""
+  attributes = {"session.id": session, "event.name": name, "event.timestamp": timestamp, **attributes}
+  record = {
+      "hrTime": [0, 0],
+      "hrTimeObserved": [0, 0],
+      "resource": {"_rawAttributes": [["service.name", "gemini-cli"]]},
+      "instrumentationScope": {"name": "gemini-cli"},
+      "attributes": attributes,
+      "_body": f"{name} event",
+      "totalAttributesCount": len(attributes),
+      "_isReadonly": True,
+      "_logRecordLimits": {"attributeCountLimit": 128},
+  }
+  return json.dumps(record, indent=2) + "\n"
+
+
 def _thread(thread_id, authors, resolved=False, bodies=None, association="NONE"):
   """Returns a normalized review thread node with one comment per author."""
   bodies = bodies or ["finding"] + ["reply"] * (len(authors) - 1)
@@ -779,7 +796,13 @@ class TelemetryTest(unittest.TestCase):
     fake = FakeGitHub([dict(_summary(HEAD, submitted_at="1970-01-01T00:20:00Z"), id=9)], review_comments=2)
     with tempfile.TemporaryDirectory() as tmp:
       state.write_json(os.path.join(tmp, "review_mode.json"), self.MODE)
+      cli_log = os.path.join(tmp, "gemini-cli-telemetry.log")
+      pathlib.Path(cli_log).write_text(
+          _cli_event("gemini_cli.api_error", "s1", "2026-12-10T08:00:00.123Z", status_code=429, duration_ms=800),
+          encoding="utf-8",
+      )
       env = dict(self.ENV, FIRST_OUTCOME="success", GITHUB_STEP_SUMMARY=os.path.join(tmp, "summary.md"))
+      env["GEMINI_TELEMETRY_OUTFILE"] = cli_log
       with mock.patch.object(state, "gh_api", fake), mock.patch.dict(os.environ, env):
         state.main(
             [
@@ -796,10 +819,90 @@ class TelemetryTest(unittest.TestCase):
       with open(os.path.join(tmp, "summary.md"), encoding="utf-8") as f:
         summary = f.read()
     self.assertEqual((record["outcome"], record["inline_comments"], record["apply_status"]), ("posted", 2, ""))
+    self.assertEqual((record["schema_version"], len(record["cli_attempts"])), (2, 1))
+    self.assertEqual((record["cli_attempts"][0]["api_calls"], record["cli_attempts"][0]["api_429"]), (1, 1))
     self.assertIn("MaxText Gemini review run", summary)
+    self.assertIn("api_429: 1", summary)
+
+  def test_cli_telemetry_attempts(self):
+    def at(seconds):
+      # `event.timestamp` as Gemini CLI writes it, `seconds` after 08:00:00.
+      return f"2026-12-10T08:{seconds // 60:02d}:{seconds % 60:02d}.123Z"
+
+    text = "".join(
+        [
+            # The file is read from its tail, so it can start mid-record.
+            '      "duration_ms": 12\n  },\n  "_body": "gemini_cli.tool_call event"\n}\n',
+            _cli_event("gemini_cli.config", "s1", at(0), model="gemini-3-pro"),
+            _cli_event("gemini_cli.api_request", "s1", at(5), request_text="SECRET"),
+            _cli_event("gemini_cli.api_response", "s1", at(10), duration_ms=9000.5, response_text="SECRET"),
+            _cli_event("gemini_cli.api_request", "s1", at(15)),
+            _cli_event(
+                "gemini_cli.api_error", "s1", at(20), status_code=429, duration_ms=1500, **{"error.message": "SECRET"}
+            ),
+            _cli_event("gemini_cli.api_request", "s1", at(22)),
+            _cli_event("gemini_cli.api_error", "s1", at(25), status_code="429", duration_ms=500),
+            _cli_event("gemini_cli.tool_call", "s1", at(40), success=True, duration_ms=4000, function_args="SECRET"),
+            # Ignored: metrics and spans have no `gemini_cli.*` event name.
+            json.dumps({"resource": {}, "scopeMetrics": []}, indent=2) + "\n",
+            json.dumps({"name": "llm_call", "attributes": {"gen_ai.input.messages": "SECRET"}}, indent=2) + "\n",
+            _cli_event("gemini_cli.tool_call", "s1", at(640), success=False, duration_ms=2000),
+            # The first attempt is killed while waiting for the model, mid-write: the retry's records follow directly.
+            _cli_event("gemini_cli.api_request", "s1", at(645)),
+            '{\n  "hrTime": [\n    0,\n    0\n  ],\n  "attributes": {\n    "session.id": "s1",',
+            _cli_event("gemini_cli.config", "s2", at(1290)),
+            _cli_event("gemini_cli.api_request", "s2", at(1295)),
+            _cli_event("gemini_cli.api_response", "s2", at(1300), duration_ms=10000),
+            _cli_event("gemini_cli.tool_call", "s2", at(1310), success=True, duration_ms=1000),
+        ]
+    )
+    attempts = state.cli_telemetry_attempts(text)
+    self.assertEqual(
+        attempts,
+        [
+            {
+                "api_requests": 4,
+                "api_calls": 3,
+                "api_errors": 2,
+                "api_429": 2,
+                "api_seconds": 11,
+                "max_api_seconds": 9,
+                "tool_calls": 2,
+                "tool_errors": 1,
+                "tool_seconds": 6,
+                "max_tool_seconds": 4,
+                "span_seconds": 645,
+                "longest_gap_seconds": 600,
+                "last_event": "api_request",
+            },
+            {
+                "api_requests": 1,
+                "api_calls": 1,
+                "api_errors": 0,
+                "api_429": 0,
+                "api_seconds": 10,
+                "max_api_seconds": 10,
+                "tool_calls": 1,
+                "tool_errors": 0,
+                "tool_seconds": 1,
+                "max_tool_seconds": 1,
+                "span_seconds": 20,
+                "longest_gap_seconds": 10,
+                "last_event": "tool_call",
+            },
+        ],
+    )
+    # Counts only: no prompt, response, tool argument, or error text reaches the public record.
+    self.assertNotIn("SECRET", json.dumps(attempts))
+    self.assertEqual(state.cli_telemetry_attempts(""), [])
 
   def test_missing_state_still_writes_record(self):
-    with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""}):
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        mock.patch.dict(
+            os.environ, {"GITHUB_STEP_SUMMARY": "", "GEMINI_TELEMETRY_OUTFILE": os.path.join(tmp, "missing.log")}
+        ),
+    ):
       state.main(
           [
               "telemetry",
@@ -810,7 +913,8 @@ class TelemetryTest(unittest.TestCase):
           ]
       )
       with open(os.path.join(tmp, "telemetry.json"), encoding="utf-8") as f:
-        self.assertEqual(json.load(f)["outcome"], "not_posted")
+        record = json.load(f)
+      self.assertEqual((record["outcome"], record["cli_attempts"]), ("not_posted", []))
 
 
 class GhApiTest(unittest.TestCase):

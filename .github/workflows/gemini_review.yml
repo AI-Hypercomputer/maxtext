@@ -157,6 +157,14 @@ jobs:
           PULL_REQUEST_NUMBER: '${{ github.event.pull_request.number || github.event.issue.number }}'
           REPOSITORY: '${{ github.repository }}'
           ADDITIONAL_CONTEXT: '${{ inputs.additional_context }}'
+          # Counts-only evidence for slow, failed, and timed-out attempts (overrides the "telemetry" settings below).
+          # Gemini CLI appends its telemetry events to this file while it runs, so the file survives a step timeout
+          # that loses stdout and stderr. The telemetry step keeps only counts from it, and the file is never uploaded
+          # because it can hold the system prompt and error messages.
+          GEMINI_TELEMETRY_ENABLED: 'true'
+          GEMINI_TELEMETRY_TARGET: 'local'
+          GEMINI_TELEMETRY_OUTFILE: '${{ runner.temp }}/gemini-cli-telemetry.log'
+          GEMINI_TELEMETRY_LOG_PROMPTS: 'false'
         with: &gemini_with
           gcp_location: '${{ vars.GOOGLE_CLOUD_LOCATION }}'
           gcp_project_id: '${{ vars.GOOGLE_CLOUD_PROJECT }}'
@@ -322,6 +330,7 @@ jobs:
           ALREADY_POSTED: '${{ steps.before_retry.outputs.already_posted }}'
           RETRY_OUTCOME: '${{ steps.gemini_pr_review_retry.outcome }}'
           JOB_STATUS: '${{ job.status }}'
+          GEMINI_TELEMETRY_OUTFILE: '${{ runner.temp }}/gemini-cli-telemetry.log'
         run: |-
           python3 .github/scripts/gemini_review_state.py telemetry --output "${RUNNER_TEMP}/gemini-review-telemetry.json"
 
