@@ -2586,7 +2586,7 @@ function renderFlaky(){
   const R=getRange();
   const sKeys=new Set(SCHED_COMMITS.filter(c=>{const d=c.iso?new Date(c.iso):thDateOf(c.date);return R.has(d)}).map(c=>c.key));
   const schedNames=SCHED_RESCUES.filter(j=>j.events.some(e=>sKeys.has(e.pr))||(j.fails||[]).some(f=>sKeys.has(f.pr))).map(j=>esc(j.name));
-  if(schedNames.length)footFacts.push(`On scheduled main runs ${cal.inRange}, ${schedNames.length} job${schedNames.length===1?'':'s'} also recorded failures or retries (<a href="#" onclick="event.preventDefault();setFlakyMode('sched')" style="color:var(--accent);text-decoration:none">view Scheduled main &rarr;</a>): ${schedNames.join(', ')}.`);
+  if(schedNames.length)footFacts.push(`On scheduled main runs ${cal.inRange}, ${schedNames.length} job${schedNames.length===1?'':'s'} also recorded failures or retries (<a href="#" onclick="event.preventDefault();setFlakyMode('sched')" style="color:var(--accent);text-decoration:none">view Scheduled main &rarr;</a>).`);
   if(footFacts.length)h+=`<div data-flfoot style="font-size:13px;color:var(--muted);margin-top:10px;line-height:1.55">${footFacts.join(' ')}</div>`;
   host.innerHTML=h;
   const fls=host.querySelector('[data-flscroll]');if(fls)scrollToNewest(fls);
