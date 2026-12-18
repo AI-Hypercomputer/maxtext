@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797583376437,
+  "lastUpdate": 1797597787824,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -92746,6 +92746,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1919.659,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 526,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Surbhi Jain",
+            "username": "SurbhiJainUSC",
+            "email": "sjsurbhi@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "c40ab9e89e415b7ba998db323b1b80b31f4255ed",
+          "message": "Retire Glm5Config and run Glm5Model directly on Glm5ModelConfig.\n\nGLM-5.3-Flash previously maintained a duplicate frozen dataclass (`Glm5Config`) that mixed architecture fields with training runtime settings (`scan_layers`, `num_vocab_tiling`, `packing`, `routed_bias_update_rate`, `remat_policy`, and MoE backend booleans). With `MoEConfig` and `TrainingConfig` now passed explicitly into model construction, the shadow dataclass is redundant and created drift between `Glm5ModelConfig` and runtime behavior.\n\n* Delete `Glm5Config` and `glm5_3_flash_config.py`, moving the remaining architecture helpers (`MTP_LAYER_INDEX`, `default_layer_types`, `default_indexer_types`, `from_config`, `glm5_3_flash`, `mini_config`) onto `Glm5ModelConfig` alongside `float64` dtype support for checkpoint parity tooling.\n* Lift validated `**overrides` and `_extract_pyconfig_kwargs` onto `ModelConfig.from_config` (aligning `Llama3Config` and `Glm5ModelConfig`), add `supports_packing()` and `supports_routed_bias_update()` hooks on `ModelConfig` (returning `False` on `Glm5ModelConfig`), and enforce both in `validate_training_config`.\n* Run `Glm5Model`, its sub-modules, FLOP accounting, and checkpoint conversion directly on `Glm5ModelConfig` while preserving legacy `pyconfig` entry points via `Glm5ModelConfig.from_config`, `m3_moe.validate_moe_config`, and `MoEConfig.from_pyconfig`.\n* Store runtime controls (`scan_layers`, `num_vocab_tiling`, `enable_debug_stats`) on `Glm5Model` (populated from `train_cfg`, explicit keyword arguments, or legacy `pyconfig`), propagate `enable_debug_stats` statelessly through forward calls, enforce the `packing=False` and `routed_bias_update_rate=0.0` guards at construction, and resolve `Glm5Experts` through `m3_moe.resolve_executor` with `Glm5ModelConfig.default_moe_kernel()` as the default kernel.\n* Migrate GLM-5 conformance specs, unit tests, and integration tests to `Glm5ModelConfig` and `MoEConfig`.\n\nPiperOrigin-RevId: 1047750734",
+          "timestamp": "2026-12-18T05:09:11Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/c40ab9e89e415b7ba998db323b1b80b31f4255ed"
+        },
+        "date": 1797597786905,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 222.88299999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 264.6409999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 77,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1608.3759999999997,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 149.4179999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 15,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 282.315,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 186,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1914.6689999999996,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 489,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1442.3840000000002,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 406.1350000000001,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 186,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1912.4530000000002,
             "unit": "sec"
           },
           {
