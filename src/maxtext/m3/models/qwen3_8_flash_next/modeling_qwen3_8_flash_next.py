@@ -64,11 +64,10 @@ from maxtext.m3.models.qwen3_8_flash_next.block_sparse_attention import (
     get_length_mesh_axes,
     resolve_auto_mesh_context,
 )
+from maxtext.m3.models.qwen3_8_flash_next.qwen3_8_config import Qwen3_8FlashNextConfig
 
 get_heads_mesh_axes = _qsa_bsa.get_heads_mesh_axes
 pack_qsa_block_mask_32bit = _qsa_bsa.pack_qsa_block_mask_32bit
-from maxtext.m3.models.qwen3_8_flash_next.qwen3_8_config import Qwen3_8FlashNextConfig
-
 
 # =================================================================================================
 # Sharding helpers
@@ -2095,6 +2094,23 @@ class Qwen3_8PLELayer(nnx.Module):
 # =================================================================================================
 
 
+def _resolve_qwen3_8_moe_executor(
+    raw_config: Any,
+    cfg: Qwen3_8FlashNextConfig,
+    sharding: Sharding,
+    moe: MoEConfig | None,
+    layer_idx: int,
+) -> m3_moe.MoEExecutor:
+  """Resolves the MoE executor (and selective-layer `disp_ep_tags`) from typed or legacy config."""
+  resolved_moe = MoEConfig() if (moe is None and isinstance(raw_config, Qwen3_8FlashNextConfig)) else moe
+  moe_executor = m3_moe.resolve_executor(raw_config, sharding, moe=resolved_moe, default_kernel=cfg.default_moe_kernel())
+  if layer_idx % 4 == 0:
+    moe_executor = dataclasses.replace(moe_executor, disp_ep_tags=("moe_disp_ep", "moe_disp_ep_half", "moe_disp_ep_qtr"))
+  elif layer_idx % 2 == 0:
+    moe_executor = dataclasses.replace(moe_executor, disp_ep_tags=("moe_disp_ep", "moe_disp_ep_half"))
+  return moe_executor
+
+
 def build_ple_layer(
     config: Any,
     layer_idx: int = 1,
@@ -2103,22 +2119,23 @@ def build_ple_layer(
     rngs: nnx.Rngs,
 ) -> Qwen3_8PLELayer | None:
   """Instantiates a Qwen3_8PLELayer if configured at layer_idx, else None."""
-  if not (bool(config.use_ple_layer) and layer_idx == int(config.ple_layer_id)):
+  cfg = Qwen3_8FlashNextConfig.from_config(config)
+  if not (cfg.use_ple_layer and layer_idx == cfg.ple_layer_id):
     return None
-  c, dt, wdt = config, jnp.dtype(config.dtype), jnp.dtype(config.weight_dtype)
+  dt, wdt = jnp.dtype(cfg.compute_dtype.value), jnp.dtype(cfg.param_dtype.value)
   return Qwen3_8PLELayer(
-      eos_token_id=int(c.ple_eos_token_id),
-      emb_dim=int(c.emb_dim),
-      hc_count=int(c.hc_count),
-      vocab_size=int(c.vocab_size),
-      ple_embed_dim=int(c.ple_embed_dim),
-      ngram_size=int(c.ngram_size),
-      heads_per_ngram=int(c.heads_per_ngram),
-      ngram_vocab_size_base=int(c.ngram_vocab_size_base),
-      make_ngram_vocab_size_divisible_by=int(c.make_ngram_vocab_size_divisible_by),
-      seed=int(c.ple_seed),
-      ple_conv_kernel_size=int(c.ple_conv_kernel_size),
-      eps=float(c.normalization_layer_epsilon),
+      eos_token_id=cfg.eos_token_id,
+      emb_dim=cfg.hidden_size,
+      hc_count=cfg.hc_count,
+      vocab_size=cfg.vocab_size,
+      ple_embed_dim=cfg.ple_embed_dim,
+      ngram_size=cfg.ngram_size,
+      heads_per_ngram=cfg.heads_per_ngram,
+      ngram_vocab_size_base=cfg.ngram_vocab_size_base,
+      make_ngram_vocab_size_divisible_by=cfg.make_ngram_vocab_size_divisible_by,
+      seed=cfg.ple_seed,
+      ple_conv_kernel_size=cfg.ple_conv_kernel_size,
+      eps=cfg.rms_norm_eps,
       dtype=dt,
       weight_dtype=wdt,
       sharding=sharding,
@@ -2139,77 +2156,72 @@ class Qwen3_8DecoderLayer(nnx.Module):
       rngs: nnx.Rngs,
       moe: MoEConfig | None = None,
   ):
-    c, emb, dt, wdt = config, int(config.emb_dim), jnp.dtype(config.dtype), jnp.dtype(config.weight_dtype)
+    cfg = Qwen3_8FlashNextConfig.from_config(config)
+    emb, dt, wdt = cfg.hidden_size, jnp.dtype(cfg.compute_dtype.value), jnp.dtype(cfg.param_dtype.value)
     sharding_obj = sharding or sharding_from_config(config)
     self.sharding = sharding_obj
     ckw = {
-        "eps": float(c.normalization_layer_epsilon),
+        "eps": cfg.rms_norm_eps,
         "dtype": dt,
         "weight_dtype": wdt,
         "sharding": sharding_obj,
         "rngs": rngs,
     }
-    hc_kw = {"emb_dim": emb, "hc_count": int(c.hc_count), "hc_lowrank": int(c.hc_lowrank), **ckw}
-    cyc = int(c.inhomogeneous_layer_cycle_interval)
+    hc_kw = {"emb_dim": emb, "hc_count": cfg.hc_count, "hc_lowrank": cfg.hc_lowrank, **ckw}
+    cyc = cfg.full_attention_interval
     self.layer_type = "linear_attention" if (layer_idx % cyc) != (cyc - 1) else "full_attention"
     self.attn_hyper_connection = Qwen3_8GatedResidual(use_combine=True, **hc_kw)
     if self.layer_type == "linear_attention":
       self.linear_attn = Qwen3_8GatedDeltaNet(
           emb_dim=emb,
-          num_k_heads=int(c.gdn_num_key_heads),
-          num_v_heads=int(c.gdn_num_value_heads),
+          num_k_heads=cfg.linear_num_key_heads,
+          num_v_heads=cfg.linear_num_value_heads,
           **ckw,
-          head_k_dim=int(c.gdn_key_head_dim),
-          head_v_dim=int(c.gdn_value_head_dim),
-          chunk_size=int(c.gdn_chunk_size),
-          conv_kernel_size=int(c.gdn_conv_kernel_dim),
-          output_gate_activation=str(c.gdn_output_gate_activation),
-          chunk_inverse=str(c.gdn_chunk_inverse),
+          head_k_dim=cfg.linear_key_head_dim,
+          head_v_dim=cfg.linear_value_head_dim,
+          chunk_size=cfg.gdn_chunk_size,
+          conv_kernel_size=cfg.linear_conv_kernel_dim,
+          output_gate_activation=cfg.gdn_output_gate_activation,
+          chunk_inverse=cfg.gdn_chunk_inverse,
           remat_chunks=False,  # Synced dynamically via Qwen3_8Decoder.set_remat.
       )
     else:
       self.self_attn = Qwen3_8SparseAttention(
           emb_dim=emb,
-          num_query_heads=int(c.num_query_heads),
-          num_kv_heads=int(c.num_kv_heads),
-          head_dim=int(c.head_dim),
-          partial_rotary_factor=float(c.partial_rotary_factor),
-          rope_theta=float(c.rope_max_timescale),
+          num_query_heads=cfg.num_attention_heads,
+          num_kv_heads=cfg.num_key_value_heads,
+          head_dim=cfg.head_dim,
+          partial_rotary_factor=cfg.partial_rotary_factor,
+          rope_theta=cfg.rope_theta,
           **ckw,
-          mrope_section=tuple(c.mrope_section),
-          index_n_heads=int(c.index_n_heads),
-          index_kv_heads=int(c.index_kv_heads),
-          index_head_dim=int(c.index_head_dim),
-          token_budget=int(c.index_select_budget),
-          compress_ratio=int(c.index_select_block_size),
-          indexer_mask_mode=str(c.qsa_indexer_mask),
-          attention_kernel=str(c.qsa_attention_kernel),
-          sa_block_q=int(getattr(c, "sa_block_q", 512) or 512),
-          sa_block_kv=int(getattr(c, "sa_block_kv", 512) or 512),
+          mrope_section=cfg.mrope_section,
+          index_n_heads=cfg.indexer_n_heads,
+          index_kv_heads=cfg.indexer_kv_heads,
+          index_head_dim=cfg.indexer_head_dim,
+          token_budget=cfg.indexer_budget,
+          compress_ratio=cfg.indexer_compress_ratio,
+          indexer_mask_mode=cfg.qsa_indexer_mask,
+          attention_kernel=cfg.qsa_attention_kernel,
+          sa_block_q=int(getattr(config, "sa_block_q", 512) or 512),
+          sa_block_kv=int(getattr(config, "sa_block_kv", 512) or 512),
       )
     self.mlp_hyper_connection = Qwen3_8GatedResidual(use_combine=True, **hc_kw)
-    moe_executor = m3_moe.resolve_executor(c, sharding_obj, moe=moe, default_kernel="gmm_v2")
-    if layer_idx % 4 == 0:
-      moe_executor = dataclasses.replace(
-          moe_executor, disp_ep_tags=("moe_disp_ep", "moe_disp_ep_half", "moe_disp_ep_qtr")
-      )
-    elif layer_idx % 2 == 0:
-      moe_executor = dataclasses.replace(moe_executor, disp_ep_tags=("moe_disp_ep", "moe_disp_ep_half"))
+    moe_executor = _resolve_qwen3_8_moe_executor(config, cfg, sharding_obj, moe, layer_idx)
     self.mlp = Qwen3_8SparseMoeBlock(
         emb_dim=emb,
-        shared_expert_intermediate_size=int(c.mlp_dim),
-        moe_mlp_dim=int(c.moe_mlp_dim),
-        routed_scaling_factor=float(c.routed_scaling_factor),
-        num_experts=int(c.num_experts),
+        shared_expert_intermediate_size=cfg.shared_expert_intermediate_size,
+        moe_mlp_dim=cfg.moe_intermediate_size,
+        routed_scaling_factor=cfg.routed_scaling_factor,
+        num_experts=cfg.n_routed_experts,
         sharding=sharding_obj,
         rngs=rngs,
-        num_experts_per_tok=int(c.num_experts_per_tok),
-        norm_topk_prob=bool(c.norm_topk_prob),
+        num_experts_per_tok=cfg.num_experts_per_tok,
+        norm_topk_prob=cfg.norm_topk_prob,
         dtype=dt,
         weight_dtype=wdt,
         executor=moe_executor,
     )
-    self.ple = build_ple_layer(c, layer_idx, sharding=sharding_obj, rngs=rngs) if include_ple else None
+    self.ple = build_ple_layer(cfg, layer_idx, sharding=sharding_obj, rngs=rngs) if include_ple else None
 
   def __call__(
       self,
@@ -2353,13 +2365,11 @@ def create_scanned_cycles(
     moe: MoEConfig | None = None,
 ) -> Qwen3_8CycleBlock:
   """Creates scanned cycle block with stacked parameters along cycle axis."""
-  if int(config.inhomogeneous_layer_cycle_interval) != 4:
-    raise ValueError(
-        f"Scanned cycles require inhomogeneous_layer_cycle_interval == 4, got "
-        f"{config.inhomogeneous_layer_cycle_interval}."
-    )
-  if int(config.num_decoder_layers) % 4 != 0:
-    raise ValueError(f"Scanned cycles require num_decoder_layers to be a multiple of 4, got {config.num_decoder_layers}.")
+  cfg = Qwen3_8FlashNextConfig.from_config(config)
+  if cfg.full_attention_interval != 4:
+    raise ValueError(f"Scanned cycles require full_attention_interval == 4, got {cfg.full_attention_interval}.")
+  if cfg.num_hidden_layers % 4 != 0:
+    raise ValueError(f"Scanned cycles require num_hidden_layers to be a multiple of 4, got {cfg.num_hidden_layers}.")
   sharding_obj = sharding or sharding_from_config(config)
   sp = [
       nnx.split(
@@ -2602,19 +2612,20 @@ class Qwen3_8MTPBlock(nnx.Module):
   """Single-layer MTP draft block fusing next-token embeddings and HC streams."""
 
   def __init__(self, config: Any, *, sharding: Sharding | None = None, rngs: nnx.Rngs, moe: MoEConfig | None = None):
-    self.config, self.emb_dim = config, int(config.emb_dim)
-    self.hc_count, self.hc_lowrank = int(config.hc_count), int(config.hc_lowrank)
+    cfg = Qwen3_8FlashNextConfig.from_config(config)
+    self.config, self.emb_dim = config, cfg.hidden_size
+    self.hc_count, self.hc_lowrank = cfg.hc_count, cfg.hc_lowrank
     self.remat_policy: Callable[..., Any] | None = None
     self.remat = False
     sharding_obj = sharding or sharding_from_config(config)
     self.sharding = sharding_obj
-    dt, wdt, eps = jnp.dtype(config.dtype), jnp.dtype(config.weight_dtype), float(config.normalization_layer_epsilon)
+    dt, wdt, eps = jnp.dtype(cfg.compute_dtype.value), jnp.dtype(cfg.param_dtype.value), cfg.rms_norm_eps
     self.pre_fc_norm_embedding = Qwen3_8RMSNorm(self.emb_dim, eps=eps, sharding=sharding_obj, rngs=rngs)
     self.pre_fc_norm_hidden = Qwen3_8RMSNorm(self.hc_count * self.emb_dim, eps=eps, sharding=sharding_obj, rngs=rngs)
     l_kw = {"dtype": dt, "param_dtype": wdt, "rngs": rngs}
     self.fc_embedding = _linear(self.emb_dim, self.emb_dim, sharding_obj, "fc_embedding", ("embed", None), **l_kw)
     self.fc_hidden = _linear(self.emb_dim, self.emb_dim, sharding_obj, "fc_hidden", ("embed", None), **l_kw)
-    cyc = int(config.inhomogeneous_layer_cycle_interval)
+    cyc = cfg.full_attention_interval
     self.layers_0 = Qwen3_8DecoderLayer(
         config, layer_idx=cyc - 1, include_ple=False, sharding=sharding_obj, rngs=rngs, moe=moe
     )
@@ -2795,10 +2806,14 @@ def compute_total_loss(
     **kwargs: Any,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
   """Computes primary CE loss, router load balancing loss, and optional MTP loss."""
+  cfg = Qwen3_8FlashNextConfig.from_config(model.config)
   if router_aux_coeff is None:
-    router_aux_coeff = getattr(model.config, "load_balance_loss_weight", None)
-  if router_aux_coeff is None:
-    raise ValueError("router_aux_coeff must be specified or present in model.config.load_balance_loss_weight.")
+    if (
+        not isinstance(model.config, Qwen3_8FlashNextConfig)
+        and getattr(model.config, "load_balance_loss_weight", None) is None
+    ):
+      raise ValueError("router_aux_coeff must be specified or present in model.config.load_balance_loss_weight.")
+    router_aux_coeff = cfg.router_aux_loss_coef
   router_aux_coeff = float(router_aux_coeff)
 
   run_mtp, need_aux = use_mtp and (model.mtp is not None), router_aux_coeff > 0.0
@@ -2869,17 +2884,16 @@ def compute_total_loss(
       assert mtp_m is not None and mtp_aux_mask is not None
       mtp_loss = cross_entropy_loss(mtp_out[:, :-1, :], target_tokens[:, 1:], mask=mtp_m)
 
-  router_loss = (
-      router_load_balancing_loss(
-          aux,
-          int(model.config.num_experts),
-          mask=router_mask if router_mask is not None else target_mask,
-          mtp_mask=mtp_router_mask,
-          segment_ids=segment_ids,
-      )
-      if need_aux
-      else jnp.array(0.0, dtype=jnp.float32)
-  )
+  if need_aux:
+    router_loss = router_load_balancing_loss(
+        aux,
+        int(cfg.n_routed_experts),
+        mask=router_mask if router_mask is not None else target_mask,
+        mtp_mask=mtp_router_mask,
+        segment_ids=segment_ids,
+    )
+  else:
+    router_loss = jnp.array(0.0, dtype=jnp.float32)
   total_loss = primary_loss + router_aux_coeff * router_loss
   metrics = {"total_loss": total_loss, "primary_loss": primary_loss, "router_loss": router_loss}
 
@@ -2919,10 +2933,23 @@ def _positions_and_conv_mask(
 class Qwen3_8Decoder(nnx.Module):
   """Decoder stack with token embedding, 4-stream residual, and final mixer."""
 
-  def __init__(self, config: Any, *, sharding: Sharding | None = None, rngs: nnx.Rngs, moe: MoEConfig | None = None):
-    c, dt, wdt = config, jnp.dtype(config.dtype), jnp.dtype(config.weight_dtype)
-    self.emb_dim, self.vocab_size, self.eos_token_id = int(c.emb_dim), int(c.vocab_size), int(c.ple_eos_token_id)
-    self.num_layers, self.hc_count, self.scan_layers = int(c.num_decoder_layers), int(c.hc_count), bool(c.scan_layers)
+  def __init__(
+      self,
+      config: Any,
+      *,
+      sharding: Sharding | None = None,
+      rngs: nnx.Rngs,
+      moe: MoEConfig | None = None,
+      scan_layers: bool | None = None,
+  ):
+    cfg = Qwen3_8FlashNextConfig.from_config(config)
+    dt, wdt = jnp.dtype(cfg.compute_dtype.value), jnp.dtype(cfg.param_dtype.value)
+    self.emb_dim, self.vocab_size, self.eos_token_id = cfg.hidden_size, cfg.vocab_size, cfg.eos_token_id
+    self.num_layers, self.hc_count = cfg.num_hidden_layers, cfg.hc_count
+    if scan_layers is None:
+      self.scan_layers = True if isinstance(config, Qwen3_8FlashNextConfig) else bool(config.scan_layers)
+    else:
+      self.scan_layers = bool(scan_layers)
     self.remat_policy: Callable[..., Any] | None = None
     self.remat = False
     self.dtype, self.weight_dtype = dt, wdt
@@ -2935,16 +2962,13 @@ class Qwen3_8Decoder(nnx.Module):
         embedding_metadata=param_metadata(self.sharding, "token_embedder", ("vocab", "embed")),
         rngs=rngs,
     )
-    self.ple_layer_id = int(c.ple_layer_id) if bool(c.use_ple_layer) else None
-    if int(config.inhomogeneous_layer_cycle_interval) != 4:
-      raise ValueError(
-          f"Scanned cycles require inhomogeneous_layer_cycle_interval == 4, got "
-          f"{config.inhomogeneous_layer_cycle_interval}."
-      )
+    self.ple_layer_id = cfg.ple_layer_id if cfg.use_ple_layer else None
+    if cfg.full_attention_interval != 4:
+      raise ValueError(f"Scanned cycles require full_attention_interval == 4, got {cfg.full_attention_interval}.")
     if self.num_layers < 4 or self.num_layers % 4 != 0:
-      raise ValueError(f"Scanned cycles require num_decoder_layers to be a multiple of 4, got {self.num_layers}.")
-    if bool(config.use_ple_layer) and int(config.ple_layer_id) != 1:
-      raise ValueError(f"Scanned cycles only support ple_layer_id == 1, got {config.ple_layer_id}.")
+      raise ValueError(f"Scanned cycles require num_hidden_layers to be a multiple of 4, got {self.num_layers}.")
+    if cfg.use_ple_layer and cfg.ple_layer_id != 1:
+      raise ValueError(f"Scanned cycles only support ple_layer_id == 1, got {cfg.ple_layer_id}.")
     self.num_cycles = self.num_layers // 4
     self.num_stacked_cycles = self.num_cycles - 1
     self.first_cycle = Qwen3_8CycleBlock(config, include_ple=True, sharding=self.sharding, rngs=rngs, moe=moe)
@@ -2956,9 +2980,9 @@ class Qwen3_8Decoder(nnx.Module):
     self.hyper_connection_mixer = Qwen3_8GatedResidual(
         emb_dim=self.emb_dim,
         hc_count=self.hc_count,
-        hc_lowrank=int(config.hc_lowrank),
+        hc_lowrank=cfg.hc_lowrank,
         use_combine=False,
-        eps=float(config.normalization_layer_epsilon),
+        eps=cfg.rms_norm_eps,
         dtype=self.dtype,
         weight_dtype=self.weight_dtype,
         sharding=self.sharding,
@@ -3073,18 +3097,41 @@ class Qwen3_8FlashNextModel(nnx.Module):
       sharding: Sharding | None = None,
       rngs: nnx.Rngs,
       moe: MoEConfig | None = None,
+      train_cfg: Any = None,
+      scan_layers: bool | None = None,
   ):
-    if isinstance(config, Qwen3_8FlashNextConfig):
-      raise NotImplementedError(
-          "Building Qwen3.8-Flash-Next from a `Qwen3_8FlashNextConfig` is not supported yet: its layers read "
-          "`pyconfig` field names (`emb_dim`, `num_decoder_layers`, ...). Pass a `pyconfig` config (MoE settings "
-          "can come from `moe`) instead."
+    if train_cfg is not None:
+      if moe is None:
+        moe = train_cfg.moe
+      if train_cfg.num_vocab_tiling > 1:
+        raise ValueError(
+            f"m3 Qwen3.8-Flash-Next does not implement {{'num_vocab_tiling': {train_cfg.num_vocab_tiling}}} yet."
+        )
+      if train_cfg.routed_bias_update_rate > 0:
+        raise ValueError(
+            "m3 Qwen3.8-Flash-Next does not implement "
+            f"{{'routed_bias_update_rate': {train_cfg.routed_bias_update_rate}}} yet."
+        )
+    if scan_layers is None:
+      if train_cfg is not None:
+        scan_layers = train_cfg.transforms.scan_layers
+      else:
+        scan_layers = True if isinstance(config, Qwen3_8FlashNextConfig) else bool(config.scan_layers)
+    cfg = Qwen3_8FlashNextConfig.from_config(config)
+    if cfg.tie_word_embeddings:
+      raise ValueError(
+          "m3 Qwen3.8-Flash-Next has an untied output head; set tie_word_embeddings=False (logits_via_embedding=false)."
       )
+    if cfg.n_shared_experts != 1:
+      raise ValueError(f"m3 Qwen3.8-Flash-Next requires n_shared_experts=1; got {cfg.n_shared_experts}.")
+    if not cfg.use_qk_norm_in_gdn:
+      raise ValueError("m3 Qwen3.8-Flash-Next requires use_qk_norm_in_gdn=True.")
     entered_mesh = mesh is not None and jax.sharding.get_abstract_mesh().empty
     with enter_mesh_scope(mesh, shard_mode=getattr(config, "shard_mode", "auto")):
+      # Keep the caller's config (a `pyconfig` or a `Qwen3_8FlashNextConfig`), as in `Llama3Model`.
       self.config, self.mesh, self.quant_mode = config, mesh, quant_mode
       self.sharding = sharding or sharding_from_config(config)
-      self.decoder = Qwen3_8Decoder(config, sharding=self.sharding, rngs=rngs, moe=moe)
+      self.decoder = Qwen3_8Decoder(config, sharding=self.sharding, rngs=rngs, moe=moe, scan_layers=scan_layers)
       self.lm_head = _linear(
           self.decoder.emb_dim,
           self.decoder.vocab_size,
@@ -3095,9 +3142,9 @@ class Qwen3_8FlashNextModel(nnx.Module):
           param_dtype=self.decoder.weight_dtype,
           rngs=rngs,
       )
-      mtp_layers = int(getattr(config, "mtp_num_layers", 0))
+      mtp_layers = cfg.num_nextn_predict_layers
       if mtp_layers not in (0, 1):
-        raise ValueError(f"mtp_num_layers must be 0 or 1, got {mtp_layers}.")
+        raise ValueError(f"num_nextn_predict_layers must be 0 or 1, got {mtp_layers}.")
       self.mtp = Qwen3_8MTPBlock(config, sharding=self.sharding, rngs=rngs, moe=moe) if mtp_layers > 0 else None
     if entered_mesh:
       end_eager_placement(self)
@@ -3195,6 +3242,8 @@ def create_qwen3_8_flash_next_model(
     quant_mode_str: str = "train",
     sharding: Sharding | None = None,
     moe: MoEConfig | None = None,
+    train_cfg: Any = None,
+    scan_layers: bool | None = None,
     **_: Any,
 ) -> Qwen3_8FlashNextModel:
   """Factory function creating a Qwen3_8FlashNextModel instance."""
@@ -3205,4 +3254,6 @@ def create_qwen3_8_flash_next_model(
       sharding=sharding or sharding_from_config(config),
       rngs=rngs or nnx.Rngs(params=0),
       moe=moe,
+      train_cfg=train_cfg,
+      scan_layers=scan_layers,
   )

@@ -101,11 +101,14 @@ class RouterBias(nnx.Variable):  # pylint: disable=abstract-method
   """
 
 
+_DEFAULT_DENSE_INIT_SCALE = 1.0
+
+
 def unsupported_settings(config: Config) -> dict[str, Any]:
-  """DeepSeek-V3 settings this model does not implement, as `{field: value}`."""
+  """Legacy `pyconfig`-only DeepSeek-V3 settings this model does not implement, as `{field: value}`."""
+  if isinstance(config, DeepseekV3Config):
+    return {}
   unsupported = {}
-  if config.load_balance_loss_weight > 0:
-    unsupported["load_balance_loss_weight"] = config.load_balance_loss_weight
   if config.routed_bias_update_rate > 0:
     unsupported["routed_bias_update_rate"] = config.routed_bias_update_rate
   if config.mtp_num_layers > 0:
@@ -125,10 +128,11 @@ def unsupported_settings(config: Config) -> dict[str, Any]:
 
 def norm_kwargs(config: Config, sharding: Sharding, name: str, rngs: nnx.Rngs) -> dict[str, Any]:
   """Keyword arguments shared by every `nnx.RMSNorm` in the model, with the scale's sharding."""
+  cfg = DeepseekV3Config.from_config(config)
   return {
-      "epsilon": config.normalization_layer_epsilon,
-      "dtype": config.dtype,
-      "param_dtype": config.weight_dtype,
+      "epsilon": cfg.rms_norm_eps,
+      "dtype": jnp.dtype(cfg.compute_dtype.value),
+      "param_dtype": jnp.dtype(cfg.param_dtype.value),
       "scale_metadata": param_metadata(sharding, name, ("norm",)),
       "rngs": rngs,
   }
@@ -142,22 +146,23 @@ def norm_kwargs(config: Config, sharding: Sharding, name: str, rngs: nnx.Rngs) -
 def yarn_inv_freqs(config: Config, dim: int) -> jax.Array:
   """Inverse frequencies for YaRN-extended RoPE, shape `(dim // 2,)`, float32.
 
-  Base RoPE frequencies, scaled down by `rope_factor` in the dimensions that
+  Base RoPE frequencies, scaled down by `rope_scaling_factor` in the dimensions that
   rotate slowly (long wavelengths, which extrapolate badly) and left alone in
   the fast ones, with a linear ramp in between. The ramp's end points come
   from `beta_fast` / `beta_slow` rotation counts over the original context
   length, floored and ceiled when `rope_truncate` is set. Same float32
   arithmetic as legacy `YarnRotaryEmbedding`.
   """
+  cfg = DeepseekV3Config.from_config(config)
   half = dim // 2
-  theta, factor = config.rope_max_timescale, config.rope_factor
+  theta, factor = cfg.rope_theta, cfg.rope_scaling_factor
   freqs = 1.0 / (theta ** (2.0 * jnp.arange(half, dtype=jnp.float32) / dim))
 
   def correction_dim(num_rotations):
-    return dim * math.log(config.original_max_position_embeddings / (num_rotations * 2 * math.pi)) / (2 * math.log(theta))
+    return dim * math.log(cfg.original_max_position_embeddings / (num_rotations * 2 * math.pi)) / (2 * math.log(theta))
 
-  low, high = correction_dim(config.beta_fast), correction_dim(config.beta_slow)
-  if config.rope_truncate:
+  low, high = correction_dim(cfg.beta_fast), correction_dim(cfg.beta_slow)
+  if cfg.rope_truncate:
     low, high = math.floor(low), math.ceil(high)
   low, high = max(low, 0), min(high, dim - 1)
   if low == high:
@@ -168,9 +173,10 @@ def yarn_inv_freqs(config: Config, dim: int) -> jax.Array:
 
 
 def yarn_attention_scaling(config: Config) -> float:
-  """YaRN's output scale, `0.1 * ln(rope_factor) + 1`, when `rope_attention_scaling` asks for it."""
-  if config.rope_attention_scaling and config.rope_factor > 1:
-    return 0.1 * math.log(config.rope_factor) + 1.0
+  """YaRN's output scale, `0.1 * ln(rope_scaling_factor) + 1`, when `rope_attention_scaling` asks for it."""
+  cfg = DeepseekV3Config.from_config(config)
+  if cfg.rope_attention_scaling and cfg.rope_scaling_factor > 1:
+    return 0.1 * math.log(cfg.rope_scaling_factor) + 1.0
   return 1.0
 
 
@@ -211,23 +217,26 @@ class DeepSeekV3Attention(nnx.Module):
   """
 
   def __init__(self, config: Config, mesh: Optional[Mesh] = None, *, rngs: nnx.Rngs, sharding: Sharding):
-    self.config = config
+    cfg = DeepseekV3Config.from_config(config)
+    self.config = cfg
+    self.dtype = jnp.dtype(cfg.compute_dtype.value)
+    param_dtype = jnp.dtype(cfg.param_dtype.value)
     self.sharding = sharding
     s = sharding
     self.attention_kernel = kernels.attention_from_config(config, s, mesh=mesh)
-    self.num_heads = config.num_query_heads
-    self.qk_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
-    self.rope_scale = yarn_attention_scaling(config)
+    self.num_heads = cfg.num_attention_heads
+    self.qk_head_dim = cfg.qk_nope_head_dim + cfg.qk_rope_head_dim
+    self.rope_scale = yarn_attention_scaling(cfg)
     # DeepSeek folds YaRN's attention temperature into the softmax scale.
     self.softmax_scale = self.qk_head_dim**-0.5
-    if config.max_position_embeddings > config.original_max_position_embeddings:
-      mscale = 0.1 * config.mscale * math.log(config.rope_factor) + 1.0
+    if cfg.max_position_embeddings > cfg.original_max_position_embeddings:
+      mscale = 0.1 * cfg.mscale * math.log(cfg.rope_scaling_factor) + 1.0
       self.softmax_scale *= mscale * mscale
 
-    linear_kw = {"use_bias": False, "dtype": config.dtype, "param_dtype": config.weight_dtype, "rngs": rngs}
-    einsum_kw = {"bias_shape": None, "dtype": config.dtype, "param_dtype": config.weight_dtype, "rngs": rngs}
-    emb, heads = config.emb_dim, self.num_heads
-    if config.q_lora_rank == 0:
+    linear_kw = {"use_bias": False, "dtype": self.dtype, "param_dtype": param_dtype, "rngs": rngs}
+    einsum_kw = {"bias_shape": None, "dtype": self.dtype, "param_dtype": param_dtype, "rngs": rngs}
+    emb, heads = cfg.hidden_size, self.num_heads
+    if cfg.q_lora_rank == 0:
       self.query = nnx.Einsum(
           "...e,ehd->...hd",
           (emb, heads, self.qk_head_dim),
@@ -237,33 +246,33 @@ class DeepSeekV3Attention(nnx.Module):
     else:
       self.wq_a = nnx.Linear(
           emb,
-          config.q_lora_rank,
+          cfg.q_lora_rank,
           kernel_metadata=param_metadata(s, "wq_a", ("embed", "q_lora_up_proj")),
           **linear_kw,
       )
-      self.q_norm = nnx.RMSNorm(config.q_lora_rank, **norm_kwargs(config, s, "q_norm", rngs))
+      self.q_norm = nnx.RMSNorm(cfg.q_lora_rank, **norm_kwargs(cfg, s, "q_norm", rngs))
       self.wq_b = nnx.Einsum(
           "...r,rhd->...hd",
-          (config.q_lora_rank, heads, self.qk_head_dim),
+          (cfg.q_lora_rank, heads, self.qk_head_dim),
           kernel_metadata=param_metadata(s, "wq_b", ("q_lora", "heads", "head_dim")),
           **einsum_kw,
       )
     self.wkv_a = nnx.Linear(
         emb,
-        config.kv_lora_rank + config.qk_rope_head_dim,
+        cfg.kv_lora_rank + cfg.qk_rope_head_dim,
         kernel_metadata=param_metadata(s, "wkv_a", ("embed", "kv_lora_up_proj")),
         **linear_kw,
     )
-    self.kv_norm = nnx.RMSNorm(config.kv_lora_rank, **norm_kwargs(config, s, "kv_norm", rngs))
+    self.kv_norm = nnx.RMSNorm(cfg.kv_lora_rank, **norm_kwargs(cfg, s, "kv_norm", rngs))
     self.wkv_b = nnx.Einsum(
         "...r,rhd->...hd",
-        (config.kv_lora_rank, heads, config.qk_nope_head_dim + config.v_head_dim),
+        (cfg.kv_lora_rank, heads, cfg.qk_nope_head_dim + cfg.v_head_dim),
         kernel_metadata=param_metadata(s, "wkv_b", ("kv_lora", "heads", "head_dim")),
         **einsum_kw,
     )
     self.out = nnx.Einsum(
         "...hd,hde->...e",
-        (heads, config.v_head_dim, emb),
+        (heads, cfg.v_head_dim, emb),
         kernel_metadata=param_metadata(s, "out", ("heads", "head_dim", "embed")),
         **einsum_kw,
     )
@@ -330,7 +339,7 @@ class DeepSeekV3Attention(nnx.Module):
         segment_ids=decoder_segment_ids,
         positions=decoder_positions if use_mask_positions else None,
     )
-    out = s.constrain(out.astype(self.config.dtype), "attention_out", ("batch", "length", "heads", "head_dim"))
+    out = s.constrain(out.astype(self.dtype), "attention_out", ("batch", "length", "heads", "head_dim"))
     out = checkpoint_name(out, "attention_out")
     return checkpoint_name(self.out(out), "out_proj")
 
@@ -344,11 +353,13 @@ class DeepSeekV3MLP(nnx.Module):
   """SwiGLU MLP; also the shared experts, with `intermediate_dim` their combined width."""
 
   def __init__(self, config: Config, intermediate_dim: int, *, rngs: nnx.Rngs, sharding: Sharding):
-    self.config = config
+    cfg = DeepseekV3Config.from_config(config)
+    self.config = cfg
+    self.dtype = jnp.dtype(cfg.compute_dtype.value)
     self.sharding = sharding
     s = sharding
-    kw = {"use_bias": False, "dtype": config.dtype, "param_dtype": config.weight_dtype, "rngs": rngs}
-    emb = config.emb_dim
+    kw = {"use_bias": False, "dtype": self.dtype, "param_dtype": jnp.dtype(cfg.param_dtype.value), "rngs": rngs}
+    emb = cfg.hidden_size
     self.wi_0 = nnx.Linear(emb, intermediate_dim, kernel_metadata=param_metadata(s, "wi_0", ("embed", "mlp")), **kw)
     self.wi_1 = nnx.Linear(emb, intermediate_dim, kernel_metadata=param_metadata(s, "wi_1", ("embed", "mlp")), **kw)
     self.wo = nnx.Linear(intermediate_dim, emb, kernel_metadata=param_metadata(s, "wo", ("mlp", "embed")), **kw)
@@ -356,7 +367,7 @@ class DeepSeekV3MLP(nnx.Module):
   def __call__(self, x: jax.Array) -> jax.Array:
     gate = checkpoint_name(self.wi_0(x), "mlpwi_0")
     up = checkpoint_name(self.wi_1(x), "mlpwi_1")
-    hidden = (jax.nn.silu(gate) * up).astype(self.config.dtype)
+    hidden = (jax.nn.silu(gate) * up).astype(self.dtype)
     hidden = self.sharding.constrain(hidden, "mlp_hidden", ("batch", "length", "mlp"))
     return checkpoint_name(self.wo(hidden), "mlpwo")
 
@@ -365,24 +376,27 @@ class DeepSeekV3Router(nnx.Module):
   """Sigmoid router with a balancing bias; attribute name `gate` in the checkpoint."""
 
   def __init__(self, config: Config, *, rngs: nnx.Rngs, sharding: Sharding):
-    self.config = config
+    cfg = DeepseekV3Config.from_config(config)
+    self.config = cfg
     self.sharding = sharding
-    init = nnx.initializers.variance_scaling(config.dense_init_scale, "fan_in", "truncated_normal")
+    param_dtype = jnp.dtype(cfg.param_dtype.value)
+    dense_init_scale = _DEFAULT_DENSE_INIT_SCALE if isinstance(config, DeepseekV3Config) else config.dense_init_scale
+    init = nnx.initializers.variance_scaling(float(dense_init_scale), "fan_in", "truncated_normal")
     # The expert dimension is replicated (legacy: `kernel_axes=("embed", None)`):
     # every device needs every expert's score to route.
     self.linear = nnx.Linear(
-        config.emb_dim,
-        config.num_experts,
+        cfg.hidden_size,
+        cfg.n_routed_experts,
         use_bias=False,
-        dtype=config.dtype,
-        param_dtype=config.weight_dtype,
+        dtype=jnp.dtype(cfg.compute_dtype.value),
+        param_dtype=param_dtype,
         kernel_init=init,
         kernel_metadata=param_metadata(sharding, "gate", ("embed", None)),
         rngs=rngs,
     )
-    if config.routed_bias:
+    if isinstance(config, DeepseekV3Config) or config.routed_bias:
       self.bias = RouterBias(
-          jnp.zeros((config.num_experts,), config.weight_dtype), **param_metadata(sharding, "gate_bias", (None,))
+          jnp.zeros((cfg.n_routed_experts,), param_dtype), **param_metadata(sharding, "gate_bias", (None,))
       )
     else:
       self.bias = None
@@ -391,13 +405,13 @@ class DeepSeekV3Router(nnx.Module):
     """Returns `(scores_for_selection, scores_for_weights)`: the latter excludes the bias."""
     logits = self.linear(x)
     logits = self.sharding.constrain(logits, "router_logits", ("batch", "length", None))
-    match self.config.routed_score_func:
+    match self.config.scoring_func:
       case "sigmoid":
         scores = jax.nn.sigmoid(logits)
       case "":
         scores = logits
       case other:
-        raise ValueError(f"Unsupported routed_score_func {other!r}; expected 'sigmoid' or ''.")
+        raise ValueError(f"Unsupported scoring_func {other!r}; expected 'sigmoid' or ''.")
     if self.bias is None:
       return scores, scores
     return scores + self.bias[...].astype(scores.dtype), scores
@@ -422,25 +436,37 @@ def group_limited_mask(scores: jax.Array, *, n_routing_groups: int, topk_routing
 class DeepSeekV3RoutedExperts(nnx.Module):
   """Router plus routed experts (legacy checkpoint name: `MoeBlock_0`)."""
 
-  def __init__(self, config: Config, *, rngs: nnx.Rngs, sharding: Sharding, moe: MoEConfig | None = None):
-    self.config = config
+  def __init__(
+      self,
+      config: Config,
+      *,
+      rngs: nnx.Rngs,
+      sharding: Sharding,
+      moe: MoEConfig | None = None,
+  ):
+    cfg = DeepseekV3Config.from_config(config)
+    self.config = cfg
+    self.dtype = jnp.dtype(cfg.compute_dtype.value)
+    param_dtype = jnp.dtype(cfg.param_dtype.value)
     self.sharding = sharding
     s = sharding
-    self.executor = m3_moe.resolve_executor(config, s, moe=moe, default_kernel="gmm_v2")
+    self.executor = m3_moe.resolve_executor(
+        config,
+        s,
+        moe=MoEConfig() if (moe is None and isinstance(config, DeepseekV3Config)) else moe,
+        default_kernel=cfg.default_moe_kernel(),
+    )
     self.gate = DeepSeekV3Router(config, rngs=rngs, sharding=s)
-    num_experts, emb, mlp = config.num_experts, config.emb_dim, config.moe_mlp_dim
+    num_experts, emb, mlp = cfg.n_routed_experts, cfg.hidden_size, cfg.moe_intermediate_size
     # Legacy's axes for the expert kernels (`layers/moe.py`: in_axis 0, out_axis 1), kept so that
     # one config initializes both stacks from the same distribution.
-    init = nnx.initializers.variance_scaling(config.dense_init_scale, "fan_in", "truncated_normal", in_axis=0, out_axis=1)
+    dense_init_scale = _DEFAULT_DENSE_INIT_SCALE if isinstance(config, DeepseekV3Config) else config.dense_init_scale
+    init = nnx.initializers.variance_scaling(float(dense_init_scale), "fan_in", "truncated_normal", in_axis=0, out_axis=1)
     wi_axes = ("experts", "expert_embed", "expert_mlp")
-    self.wi_0 = nnx.Param(
-        init(rngs.params(), (num_experts, emb, mlp), config.weight_dtype), **param_metadata(s, "wi_0", wi_axes)
-    )
-    self.wi_1 = nnx.Param(
-        init(rngs.params(), (num_experts, emb, mlp), config.weight_dtype), **param_metadata(s, "wi_1", wi_axes)
-    )
+    self.wi_0 = nnx.Param(init(rngs.params(), (num_experts, emb, mlp), param_dtype), **param_metadata(s, "wi_0", wi_axes))
+    self.wi_1 = nnx.Param(init(rngs.params(), (num_experts, emb, mlp), param_dtype), **param_metadata(s, "wi_1", wi_axes))
     self.wo = nnx.Param(
-        init(rngs.params(), (num_experts, mlp, emb), config.weight_dtype),
+        init(rngs.params(), (num_experts, mlp, emb), param_dtype),
         **param_metadata(s, "wo", ("experts", "expert_mlp", "expert_embed")),
     )
 
@@ -454,20 +480,18 @@ class DeepSeekV3RoutedExperts(nnx.Module):
     """
     cfg = self.config
     selection, unbiased = self.gate(x)
-    if cfg.n_routing_groups > 0:
-      mask = group_limited_mask(
-          selection, n_routing_groups=cfg.n_routing_groups, topk_routing_group=cfg.topk_routing_group
-      )
+    if cfg.n_group is not None and cfg.topk_group is not None:
+      mask = group_limited_mask(selection, n_routing_groups=cfg.n_group, topk_routing_group=cfg.topk_group)
       selection = jnp.where(mask > 0, selection, -jnp.inf)
     _, indices = jax.lax.top_k(selection, k=cfg.num_experts_per_tok)
     weights = jnp.take_along_axis(unbiased, indices, axis=-1)
-    if cfg.routed_score_func == "sigmoid" and cfg.norm_topk_prob:
+    if cfg.scoring_func == "sigmoid" and cfg.norm_topk_prob:
       weights = weights / (jnp.sum(weights, axis=-1, keepdims=True) + 1e-20)
     weights = weights * cfg.routed_scaling_factor
-    return weights.astype(cfg.dtype), indices
+    return weights.astype(self.dtype), indices
 
   def __call__(self, x: jax.Array) -> jax.Array:
-    x = x.astype(self.config.dtype)
+    x = x.astype(self.dtype)
     weights, indices = self.route(x)
     out = self.executor(x, weights, indices, self.wi_0[...], self.wi_1[...], self.wo[...])
     return checkpoint_name(out, "mlpwo")
@@ -476,11 +500,19 @@ class DeepSeekV3RoutedExperts(nnx.Module):
 class DeepSeekV3MoE(nnx.Module):
   """Routed experts plus shared experts (legacy checkpoint name: `DeepSeekMoeBlock_0`)."""
 
-  def __init__(self, config: Config, *, rngs: nnx.Rngs, sharding: Sharding, moe: MoEConfig | None = None):
+  def __init__(
+      self,
+      config: Config,
+      *,
+      rngs: nnx.Rngs,
+      sharding: Sharding,
+      moe: MoEConfig | None = None,
+  ):
+    cfg = DeepseekV3Config.from_config(config)
     self.routed_experts = DeepSeekV3RoutedExperts(config, rngs=rngs, sharding=sharding, moe=moe)
     self.shared_experts = (
-        DeepSeekV3MLP(config, config.shared_experts * config.moe_mlp_dim, rngs=rngs, sharding=sharding)
-        if config.shared_experts > 0
+        DeepSeekV3MLP(cfg, cfg.n_shared_experts * cfg.moe_intermediate_size, rngs=rngs, sharding=sharding)
+        if cfg.n_shared_experts > 0
         else None
     )
 
@@ -500,14 +532,16 @@ class _DeepSeekV3Layer(nnx.Module):
   """Shared skeleton: pre-norm MLA, then a pre-norm feed-forward block set by the subclass."""
 
   def __init__(self, config: Config, mesh: Optional[Mesh] = None, *, rngs: nnx.Rngs, sharding: Sharding):
-    self.config = config
+    cfg = DeepseekV3Config.from_config(config)
+    self.config = cfg
+    self.dtype = jnp.dtype(cfg.compute_dtype.value)
     self.sharding = sharding
     self.pre_self_attention_layer_norm = nnx.RMSNorm(
-        config.emb_dim, **norm_kwargs(config, sharding, "pre_self_attention_layer_norm", rngs)
+        cfg.hidden_size, **norm_kwargs(cfg, sharding, "pre_self_attention_layer_norm", rngs)
     )
     self.self_attention = DeepSeekV3Attention(config, mesh, rngs=rngs, sharding=sharding)
     self.post_self_attention_layer_norm = nnx.RMSNorm(
-        config.emb_dim, **norm_kwargs(config, sharding, "post_self_attention_layer_norm", rngs)
+        cfg.hidden_size, **norm_kwargs(cfg, sharding, "post_self_attention_layer_norm", rngs)
     )
 
   def feed_forward(self, x: jax.Array) -> jax.Array:
@@ -526,16 +560,16 @@ class _DeepSeekV3Layer(nnx.Module):
         decoder_positions=decoder_positions,
         decoder_segment_ids=decoder_segment_ids,
     )
-    x = (inputs + attn_out).astype(self.config.dtype)
-    return (x + self.feed_forward(self.post_self_attention_layer_norm(x))).astype(self.config.dtype)
+    x = (inputs + attn_out).astype(self.dtype)
+    return (x + self.feed_forward(self.post_self_attention_layer_norm(x))).astype(self.dtype)
 
 
 class DeepSeekV3DenseLayer(_DeepSeekV3Layer):
-  """The first `first_num_dense_layers` layers: MLA plus an ordinary MLP."""
+  """The first `first_k_dense_replace` layers: MLA plus an ordinary MLP."""
 
   def __init__(self, config: Config, mesh: Optional[Mesh] = None, *, rngs: nnx.Rngs, sharding: Sharding):
     super().__init__(config, mesh, rngs=rngs, sharding=sharding)
-    self.mlp = DeepSeekV3MLP(config, config.mlp_dim, rngs=rngs, sharding=sharding)
+    self.mlp = DeepSeekV3MLP(self.config, self.config.intermediate_size, rngs=rngs, sharding=sharding)
 
   def feed_forward(self, x: jax.Array) -> jax.Array:
     return self.mlp(x)
@@ -572,22 +606,24 @@ class DeepSeekV3Decoder(nnx.Module):
       sharding: Sharding,
       moe: MoEConfig | None = None,
   ):
-    self.config = config
+    cfg = DeepseekV3Config.from_config(config)
+    self.config = cfg
+    self.dtype = jnp.dtype(cfg.compute_dtype.value)
     self.sharding = sharding
     s = sharding
-    num_dense = min(config.first_num_dense_layers, config.num_decoder_layers)
+    num_dense = min(cfg.first_k_dense_replace, cfg.num_hidden_layers)
     kw = {"rngs": rngs, "sharding": s}
     self.layers = nnx.Sequential(
         *(DeepSeekV3DenseLayer(config, mesh, **kw) for _ in range(num_dense)),
-        *(DeepSeekV3MoeLayer(config, mesh, moe=moe, **kw) for _ in range(config.num_decoder_layers - num_dense)),
+        *(DeepSeekV3MoeLayer(config, mesh, moe=moe, **kw) for _ in range(cfg.num_hidden_layers - num_dense)),
     )
-    self.decoder_norm = nnx.RMSNorm(config.emb_dim, **norm_kwargs(config, s, "decoder_norm", rngs))
+    self.decoder_norm = nnx.RMSNorm(cfg.hidden_size, **norm_kwargs(cfg, s, "decoder_norm", rngs))
     self.logits_dense = nnx.Linear(
-        config.emb_dim,
-        config.vocab_size,
+        cfg.hidden_size,
+        cfg.vocab_size,
         use_bias=False,
-        dtype=jnp.float32 if config.logits_dot_in_fp32 else config.dtype,
-        param_dtype=config.weight_dtype,
+        dtype=jnp.float32 if cfg.logits_dot_in_fp32 else self.dtype,
+        param_dtype=jnp.dtype(cfg.param_dtype.value),
         kernel_metadata=param_metadata(s, "logits_dense", ("embed", "vocab")),
         rngs=rngs,
     )
@@ -619,36 +655,57 @@ class DeepSeekV3Model(nnx.Module):
       rngs: nnx.Rngs,
       sharding: Optional[Sharding] = None,
       moe: MoEConfig | None = None,
+      train_cfg: Any = None,
       **kwargs,
   ):
     """Builds the model.
 
     Args:
-      config: Model configuration.
+      config: `DeepseekV3Config` or legacy pyconfig configuration.
       mesh: Device mesh of the driver, stored for drivers that read `model.mesh`.
       rngs: NNX random number generators.
       sharding: Resolves logical axis names to the mesh; `DeepSeekV3Sharding` if omitted.
         Parameters are placed from it at construction, under the mesh in scope.
-      moe: Typed MoE executor settings (`TrainingConfig.moe`); None reads `config`'s legacy MoE settings.
+      moe: Typed MoE executor settings (`TrainingConfig.moe`); None reads `train_cfg.moe`, or defaults to
+        `config.default_moe_kernel()` for `DeepseekV3Config` / legacy MoE settings for pyconfig.
+      train_cfg: Optional `TrainingConfig` supplying MoE settings and validating runtime guards.
       **kwargs: Ignored; accepted so every registered constructor takes the same call.
     """
     del kwargs
-    if config.logits_via_embedding:
-      raise ValueError("DeepSeek-V3 has an untied output head; set logits_via_embedding=false.")
+    if train_cfg is not None:
+      if moe is None:
+        moe = train_cfg.moe
+      if train_cfg.num_vocab_tiling > 1:
+        raise ValueError(f"m3 DeepSeek-V3 does not implement {{'num_vocab_tiling': {train_cfg.num_vocab_tiling}}} yet.")
+      if train_cfg.routed_bias_update_rate > 0:
+        raise ValueError(
+            f"m3 DeepSeek-V3 does not implement {{'routed_bias_update_rate': {train_cfg.routed_bias_update_rate}}} yet."
+        )
     unsupported = unsupported_settings(config)
     if unsupported:
       raise ValueError(f"m3 DeepSeek-V3 does not implement {unsupported} yet.")
+    cfg = DeepseekV3Config.from_config(config)
+    if cfg.tie_word_embeddings:
+      raise ValueError(
+          "DeepSeek-V3 has an untied output head; set tie_word_embeddings=False (logits_via_embedding=false)."
+      )
+    if cfg.router_aux_loss_coef > 0:
+      raise ValueError(
+          "m3 DeepSeek-V3 does not implement router_aux_loss_coef / "
+          f"load_balance_loss_weight={cfg.router_aux_loss_coef} yet."
+      )
     ambient = jax.sharding.get_abstract_mesh()
     if sharding is None and not ambient.empty:
       check_mesh(ambient, DEEPSEEK_V3_MESH_AXES)
+    # Keep the caller's config (a `pyconfig` or a `DeepseekV3Config`), matching `Qwen3Model` and `Llama3Model`.
     self.config = config
     self.mesh = mesh
     self.sharding = sharding or DeepSeekV3Sharding()
     self.token_embedder = nnx.Embed(
-        config.vocab_size,
-        config.emb_dim,
-        dtype=config.dtype,
-        param_dtype=config.weight_dtype,
+        cfg.vocab_size,
+        cfg.hidden_size,
+        dtype=jnp.dtype(cfg.compute_dtype.value),
+        param_dtype=jnp.dtype(cfg.param_dtype.value),
         embedding_metadata=param_metadata(self.sharding, "token_embedder", ("vocab", "embed")),
         rngs=rngs,
     )

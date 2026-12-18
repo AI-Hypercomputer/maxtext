@@ -34,6 +34,7 @@ class Qwen3MoeConfig(ModelConfig):
   head_dim: int = Field(128, gt=0, description="Per-head attention dimension.")
   rms_norm_eps: float = Field(1e-6, gt=0.0, description="RMSNorm epsilon.")
   rope_theta: float = Field(..., gt=0.0, description="RoPE base period / max timescale.")
+  rope_min_timescale: float = Field(1.0, gt=0.0, description="RoPE minimum timescale.")
   use_qk_norm: bool = Field(True, description="Whether to apply RMSNorm to Q and K before RoPE.")
   tie_word_embeddings: bool = Field(False, description="Whether input and output embeddings are tied.")
   num_experts: int = Field(..., gt=0, description="Number of routed experts.")
@@ -69,6 +70,10 @@ class Qwen3MoeConfig(ModelConfig):
     """Qwen3-MoE runs routed experts through `m3/core/moe.py` (`MODEL_MOE_EXECUTOR_SUPPORT`)."""
     return True
 
+  def supports_routed_bias_update(self) -> bool:
+    """Qwen3-MoE does not implement `routed_bias_update_rate > 0` yet."""
+    return False
+
   def default_moe_kernel(self) -> MoEKernel:
     return "gmm_v2"
 
@@ -100,6 +105,7 @@ class Qwen3MoeConfig(ModelConfig):
       "vocab_size": "vocab_size",
       "normalization_layer_epsilon": "rms_norm_eps",
       "rope_max_timescale": "rope_theta",
+      "rope_min_timescale": "rope_min_timescale",
       "use_qk_norm": "use_qk_norm",
       "logits_via_embedding": "tie_word_embeddings",
       "num_experts": "num_experts",

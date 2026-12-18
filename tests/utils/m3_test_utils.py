@@ -127,6 +127,34 @@ _TINY: dict[str, dict[str, Any]] = {
         "num_experts": 8,
         "num_experts_per_tok": 2,
     },
+    "qwen3.8-flash-next": {
+        "vocab_size": 256,
+        "hidden_size": 64,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 32,
+        "hc_lowrank": 16,
+        "shared_expert_intermediate_size": 32,
+        "moe_intermediate_size": 32,
+        "n_routed_experts": 4,
+        "num_experts_per_tok": 2,
+        "linear_key_head_dim": 16,
+        "linear_value_head_dim": 16,
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 2,
+        "gdn_chunk_size": 8,
+        "mrope_section": (2, 1, 1),
+        "indexer_n_heads": 2,
+        "indexer_head_dim": 16,
+        "indexer_budget": 8,
+        "ple_embed_dim": 64,
+        "heads_per_ngram": 2,
+        "ngram_vocab_size_base": 256,
+        "make_ngram_vocab_size_divisible_by": 4,
+        "split_ngram_parts": 4,
+        "eos_token_id": 3,
+    },
     "llama3.1-8b": {
         "vocab_size": 256,
         "hidden_size": 64,
@@ -146,6 +174,8 @@ _TINY: dict[str, dict[str, Any]] = {
         "head_dim": 16,
     },
 }
+
+TINY_MODEL_NAMES: tuple[str, ...] = tuple(sorted(_TINY))
 
 # Settings that only exist in pyconfig (run flags), applied after the `_TINY` shapes.
 _TINY_PYCONFIG: dict[str, dict[str, Any]] = {

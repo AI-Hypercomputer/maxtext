@@ -76,6 +76,12 @@ def _fsdp_mesh(model_name: str) -> jax.sharding.Mesh:
   return jax.sharding.Mesh(devices.reshape([devices.size if axis == "fsdp" else 1 for axis in axes]), axes)
 
 
+def _single_device_mesh(model_name: str) -> jax.sharding.Mesh:
+  """A 1-device mesh over `model_name`'s supported axes."""
+  axes = m3_models.MODEL_SUPPORTED_MESH_AXES[model_name]
+  return jax.sharding.Mesh(np.array(jax.devices()[:1]).reshape([1] * len(axes)), axes)
+
+
 def _with(preset: ModelConfig, **overrides: Any) -> ModelConfig:
   """Re-validates a registered preset with `overrides` (e.g. one invalid value for a validator test)."""
   return type(preset).model_validate({**preset.model_dump(), **overrides})
@@ -569,10 +575,15 @@ class ModelConfigTest(parameterized.TestCase):
 
     with self.assertRaisesRegex(ValueError, "sequence packing"):
       validate_training_config(Glm5ModelConfig.glm5_3_flash(), TrainingConfig(data={"packing": True}))
-    with self.assertRaisesRegex(ValueError, "routed_bias_update_rate"):
-      validate_training_config(
-          Glm5ModelConfig.glm5_3_flash(), TrainingConfig(data={"packing": False}, routed_bias_update_rate=0.01)
-      )
+    for model_cfg in (
+        Glm5ModelConfig.glm5_3_flash(),
+        DeepseekV3Config.deepseek3_tiny(),
+        Qwen3MoeConfig.qwen3_30b_a3b(),
+        Qwen3_8FlashNextConfig.qwen3_8_flash_next(),
+    ):
+      with self.subTest(model=model_cfg.model_name):
+        with self.assertRaisesRegex(ValueError, "routed_bias_update_rate"):
+          validate_training_config(model_cfg, TrainingConfig(data={"packing": False}, routed_bias_update_rate=0.01))
 
     with self.assertRaisesRegex(ValueError, "num_key_value_heads"):
       validate_training_config(Qwen3Config.qwen3_0_6b(), train_cfg, mesh_shape={"tensor": 16})  # 8 KV heads
@@ -658,40 +669,88 @@ class ModelConfigTest(parameterized.TestCase):
     llama_py = pyconfig.initialize([*common, "model_name=llama3.1-8b"])
     self.assertEqual(Llama3Config.from_config(llama_py, rope_scaling="default").rope_scaling, "default")
 
-  @parameterized.parameters("glm5.3-flash", "granite-3.0-1b-a400m", "llama3.1-8b", "qwen3-0.6b", "qwen3-vl-2b")
+    # `DeepseekV3Config.from_config` clamps `first_num_dense_layers` on shrunk legacy pyconfigs (explicit or default).
+    ds_req = {"base_moe_mlp_dim": 64, "num_experts": 8}
+    shrunk_explicit = DeepseekV3Config.from_config(
+        types.SimpleNamespace(num_decoder_layers=2, first_num_dense_layers=3, **ds_req)
+    )
+    self.assertEqual((shrunk_explicit.num_hidden_layers, shrunk_explicit.first_k_dense_replace), (2, 2))
+    shrunk_default = DeepseekV3Config.from_config(types.SimpleNamespace(base_num_decoder_layers=2, **ds_req))
+    self.assertEqual((shrunk_default.num_hidden_layers, shrunk_default.first_k_dense_replace), (2, 2))
+
+  def test_every_model_family_has_a_tiny_config(self):
+    covered = {type(ModelConfig.from_model_name(name)) for name in m3_test_utils.TINY_MODEL_NAMES}
+    registered = {type(factory()) for factory in MODEL_GARDEN_REGISTRY.values()}
+    self.assertEqual(covered, registered)
+
+  @parameterized.named_parameters(
+      {"testcase_name": name.replace("-", "_").replace(".", "_"), "model_name": name}
+      for name in m3_test_utils.TINY_MODEL_NAMES
+  )
   def test_create_model_from_model_config(self, model_name):
     # Distinct compute and param dtypes, so a dropped or swapped dtype shows up.
     cfg = m3_test_utils.tiny_model_config(model_name, compute_dtype=DType.FLOAT32, param_dtype=DType.BFLOAT16)
-    model = m3_models.create_model(cfg, _fsdp_mesh(model_name), rngs=nnx.Rngs(0))
+    mesh = _fsdp_mesh(model_name)
+    model = m3_models.create_model(cfg, mesh, rngs=nnx.Rngs(0))
     if model_name == "granite-3.0-1b-a400m":
       # GraniteMoE still converts to its legacy-named config, so check that the dtypes made it through.
       self.assertEqual((str(model.config.dtype), str(model.config.weight_dtype)), ("float32", "bfloat16"))
-    elif model_name == "glm5.3-flash":
+    else:
       self.assertEqual(model.config, cfg)
-      self.assertEqual(model.embed_tokens.dtype, jnp.float32)
-      self.assertEqual(model.embed_tokens.embedding[...].dtype, jnp.bfloat16)
+      # Check that `compute_dtype` (float32) and `param_dtype` (bfloat16) reached embeddings,
+      # every `nnx.Linear`/`nnx.Einsum` projection, and routed expert parameters.
+      embed = getattr(model, "embed_tokens", None) or next(
+          node for _, node in nnx.iter_graph(model) if isinstance(node, nnx.Embed)
+      )
+      self.assertEqual((embed.dtype, embed.embedding[...].dtype), (jnp.float32, jnp.bfloat16))
+      projections = [node for _, node in nnx.iter_graph(model) if isinstance(node, (nnx.Linear, nnx.Einsum))]
+      self.assertNotEmpty(projections)
+      self.assertEqual(
+          {None if proj.dtype is None else jnp.dtype(proj.dtype) for proj in projections},
+          {jnp.dtype(jnp.float32)},
+      )
+      self.assertEqual({proj.kernel[...].dtype for proj in projections}, {jnp.dtype(jnp.bfloat16)})
+      if cfg.uses_moe_executor():
+        moe_nodes = [
+            node for _, node in nnx.iter_graph(model) if isinstance(getattr(node, "executor", None), m3_moe.MoEExecutor)
+        ]
+        self.assertNotEmpty(moe_nodes)
+        routed_params = [
+            param
+            for node in moe_nodes
+            for attr in ("wi_0", "wi_1", "wo", "gate_up_proj", "down_proj")
+            if isinstance(param := getattr(node, attr, None), nnx.Param)
+        ]
+        self.assertNotEmpty(routed_params)
+        self.assertEqual({param[...].dtype for param in routed_params}, {jnp.dtype(jnp.bfloat16)})
+        moe_dtypes = [node.dtype for node in moe_nodes if hasattr(node, "dtype")]
+        if moe_dtypes:
+          self.assertEqual(
+              {None if dt is None else jnp.dtype(dt) for dt in moe_dtypes},
+              {jnp.dtype(jnp.float32)},
+          )
+    if model_name == "glm5.3-flash":
       # `Glm5Model` itself (not only `create_model`) accepts a `Glm5ModelConfig`.
-      with jax.set_mesh(_fsdp_mesh(model_name)):
+      with jax.set_mesh(mesh):
         direct = Glm5Model(cfg, rngs=nnx.Rngs(0), place_on_devices=False)
         # `create_glm5_3_flash_model` accepts all `REMAT_POLICIES` via `train_cfg` and leaves `remat_policy` unset.
         minimal_train = TrainingConfig(transforms=TransformConfig(remat_policy="minimal"), data={"packing": False})
-        minimal_m = m3_models.create_glm5_3_flash_model(
-            cfg, _fsdp_mesh(model_name), rngs=nnx.Rngs(0), train_cfg=minimal_train
-        )
+        minimal_m = m3_models.create_glm5_3_flash_model(cfg, mesh, rngs=nnx.Rngs(0), train_cfg=minimal_train)
       self.assertEqual(direct.config, cfg)
       self.assertIsNone(minimal_m.remat_policy)
-    else:
-      self.assertEqual(model.config, cfg)
-      # Check that the dtypes reached the modules, not just `model.config`.
-      layer0 = model.decoder.layers.layers[0]
-      self.assertEqual((model.token_embedder.dtype, layer0.mlp.dtype), (jnp.float32, jnp.float32))
-      self.assertEqual(model.token_embedder.embedding[...].dtype, jnp.bfloat16)
-      self.assertEqual({x.dtype for x in jax.tree.leaves(nnx.state(layer0, nnx.Param))}, {jnp.dtype(jnp.bfloat16)})
 
     batch = max(2, jax.device_count())
     tokens = jnp.ones((batch, 8), dtype=jnp.int32)
     positions = jnp.broadcast_to(jnp.arange(8)[None, :], (batch, 8))
-    self.assertEqual(nnx.jit(lambda m, t, p: m(t, p))(model, tokens, positions).shape, (batch, 8, cfg.vocab_size))
+    with jax.set_mesh(mesh):
+      self.assertEqual(nnx.jit(lambda m, t, p: m(t, p))(model, tokens, positions).shape, (batch, 8, cfg.vocab_size))
+      if model_name == "qwen3.8-flash-next":
+        # Exercise the `Qwen3_8FlashNextConfig` loss adapter (`router_aux_loss_coef` / `n_routed_experts`).
+        _, aux = nnx.jit(
+            lambda m, t: m3_models.qwen3_8_engine_loss_fn(m, cfg, {"inputs": t, "targets": t}, is_train=True)
+        )(model, tokens)
+        self.assertTrue(bool(jnp.isfinite(aux["total_loss"])))
+        self.assertTrue(bool(jnp.isfinite(aux["router_loss"])))
 
     if model_name == "qwen3-vl-2b":
       # `freeze_vision_encoder_params` is a training setting passed to the constructor, True unless overridden.
@@ -794,12 +853,84 @@ class ModelConfigTest(parameterized.TestCase):
           )
       )
 
-  def test_create_model_rejects_qwen3_8_model_config(self):
-    # Qwen3.8's layers read `pyconfig` field names (`emb_dim`, ...) that `ModelConfig` does not use.
-    with self.assertRaisesRegex(NotImplementedError, "Qwen3_8FlashNextConfig"):
-      m3_models.create_model(
-          ModelConfig.from_model_name("qwen3.8-flash-next"), _fsdp_mesh("qwen3.8-flash-next"), rngs=nnx.Rngs(0)
-      )
+  def test_create_model_typed_moe_families_with_training_config(self):
+    def executor_kinds(model) -> set[str]:
+      return {
+          node.executor.kind
+          for _, node in nnx.iter_graph(model)
+          if isinstance(getattr(node, "executor", None), m3_moe.MoEExecutor)
+      }
+
+    for model_name in ("qwen3-30b-a3b", "deepseek3-tiny", "qwen3.8-flash-next"):
+      with self.subTest(model=model_name):
+        cfg = m3_test_utils.tiny_model_config(model_name)
+        mesh = _single_device_mesh(model_name)
+        # `moe=None` with a `ModelConfig` resolves to `cfg.default_moe_kernel()` (`gmm_v2`), not `ragged_dot`.
+        omitted_moe_model = nnx.eval_shape(lambda c=cfg, m=mesh: m3_models.create_model(c, m, rngs=nnx.Rngs(0)))
+        self.assertIs(omitted_moe_model.config, cfg)
+        self.assertEqual(executor_kinds(omitted_moe_model), {"gmm_v2"})
+        # Passing `train_cfg=TrainingConfig()` alongside a legacy pyconfig resolves the default while keeping `config`.
+        legacy_cfg = m3_test_utils.tiny_config(model_name)
+        legacy_model = nnx.eval_shape(
+            lambda c=legacy_cfg, m=mesh: m3_models.create_model(c, m, rngs=nnx.Rngs(0), train_cfg=TrainingConfig())
+        )
+        self.assertEqual(executor_kinds(legacy_model), {"gmm_v2"})
+        self.assertIs(legacy_model.config, legacy_cfg)
+
+    # Qwen3.8-Flash-Next honors `train_cfg.transforms.scan_layers` and `train_cfg.moe`.
+    q38_cfg = m3_test_utils.tiny_model_config("qwen3.8-flash-next")
+    q38_mesh = _single_device_mesh("qwen3.8-flash-next")
+    q38_train = TrainingConfig(moe=MoEConfig(kernel="dense"), transforms=TransformConfig(scan_layers=False))
+    q38_model = nnx.eval_shape(lambda: m3_models.create_model(q38_cfg, q38_mesh, rngs=nnx.Rngs(0), train_cfg=q38_train))
+    self.assertFalse(q38_model.decoder.scan_layers)
+    self.assertEqual(executor_kinds(q38_model), {"dense"})
+    # `num_hidden_layers=8` exercises `create_scanned_cycles` (`num_stacked_cycles=1`) under `Qwen3_8FlashNextConfig`.
+    q38_scanned_cfg = m3_test_utils.tiny_model_config("qwen3.8-flash-next", num_hidden_layers=8)
+    q38_scanned = nnx.eval_shape(
+        lambda: m3_models.create_model(
+            q38_scanned_cfg,
+            q38_mesh,
+            rngs=nnx.Rngs(0),
+            train_cfg=TrainingConfig(transforms=TransformConfig(scan_layers=True)),
+        )
+    )
+    self.assertTrue(q38_scanned.decoder.scan_layers)
+    self.assertEqual(q38_scanned.decoder.num_stacked_cycles, 1)
+    self.assertIsNotNone(q38_scanned.decoder.cycles)
+    self.assertEqual(executor_kinds(q38_scanned), {"gmm_v2"})
+
+    # All three MoE families enforce unsupported `train_cfg` runtime guards at construction.
+    for model_name in ("qwen3-30b-a3b", "deepseek3-tiny", "qwen3.8-flash-next"):
+      cfg = m3_test_utils.tiny_model_config(model_name)
+      mesh = _single_device_mesh(model_name)
+      for kw, pat in (
+          ({"num_vocab_tiling": 2}, "num_vocab_tiling"),
+          ({"routed_bias_update_rate": 0.005}, "routed_bias_update_rate"),
+      ):
+        with self.subTest(model=model_name, guard=pat):
+          with self.assertRaisesRegex(ValueError, pat):
+            nnx.eval_shape(
+                lambda c=cfg, m=mesh, tc=TrainingConfig(**kw): m3_models.create_model(
+                    c, m, rngs=nnx.Rngs(0), train_cfg=tc
+                )
+            )
+
+    # Typed `DeepseekV3Config`, `Qwen3MoeConfig`, and `Qwen3_8FlashNextConfig` enforce unsupported-setting guards.
+    for model_name, overrides, pat in (
+        ("deepseek3-tiny", {"router_aux_loss_coef": 0.01}, "router_aux_loss_coef"),
+        ("qwen3-30b-a3b", {"router_aux_loss_coef": 0.01}, "router_aux_loss_coef"),
+        ("qwen3-30b-a3b", {"norm_topk_prob": False}, "norm_topk_prob"),
+        ("qwen3-30b-a3b", {"use_qk_norm": False}, "use_qk_norm"),
+        ("qwen3.8-flash-next", {"tie_word_embeddings": True}, "tie_word_embeddings"),
+        ("qwen3.8-flash-next", {"n_shared_experts": 0}, "n_shared_experts"),
+        ("qwen3.8-flash-next", {"n_shared_experts": 2}, "n_shared_experts"),
+        ("qwen3.8-flash-next", {"use_qk_norm_in_gdn": False}, "use_qk_norm_in_gdn"),
+    ):
+      with self.subTest(model=model_name, unsupported=pat):
+        bad_cfg = _with(m3_test_utils.tiny_model_config(model_name), **overrides)
+        mesh = _single_device_mesh(model_name)
+        with self.assertRaisesRegex(ValueError, pat):
+          nnx.eval_shape(lambda c=bad_cfg, m=mesh: m3_models.create_model(c, m, rngs=nnx.Rngs(0)))
 
 
 if __name__ == "__main__":

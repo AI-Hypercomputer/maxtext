@@ -157,6 +157,10 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
     """Qwen3.8-Flash-Next resolves `sharding_from_config(config)` (`MODEL_SHARDING_PRESET_SUPPORT`)."""
     return True
 
+  def supports_routed_bias_update(self) -> bool:
+    """Qwen3.8-Flash-Next does not implement `routed_bias_update_rate > 0` yet."""
+    return False
+
   def default_moe_kernel(self) -> MoEKernel:
     return "gmm_v2"
 

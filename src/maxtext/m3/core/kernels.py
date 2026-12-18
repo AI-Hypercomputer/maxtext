@@ -1651,7 +1651,13 @@ def _xla_attention(
   # Fast native XLA dot_product_attention path when float32_logits is enabled and
   # soft-cap / sinks are unused. XLA's implementation="xla" hardcodes BF16_BF16_F32
   # for QK^T and fp32 softmax, so float32_logits=False uses the explicit einsum path.
-  if kernel.float32_logits and sinks is None and kernel.attn_logits_soft_cap is None:
+  # Asymmetric head dims (e.g. MLA's qk_head_dim != v_head_dim) also use the einsum path.
+  if (
+      kernel.float32_logits
+      and sinks is None
+      and kernel.attn_logits_soft_cap is None
+      and query.shape[-1] == value.shape[-1]
+  ):
     q_in = query.astype(value.dtype)
     k_in = key.astype(value.dtype)
     v_in = value

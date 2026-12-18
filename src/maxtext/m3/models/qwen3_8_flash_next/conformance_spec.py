@@ -242,7 +242,7 @@ def _forward_qwen3_8(
   if not isinstance(model, qwen3_8.Qwen3_8FlashNextModel):
     raise TypeError(f"Expected Qwen3_8FlashNextModel, got {type(model).__name__}.")
   tokens, segment_ids = batch["input_ids"], batch["segment_ids"]
-  if jnp.dtype(model.config.dtype) == jnp.float32:
+  if model.decoder.dtype == jnp.float32:
     with jax.default_matmul_precision("highest"):
       logits, aux = model(tokens, None, segment_ids, return_aux=True, return_mtp=True)
   else:

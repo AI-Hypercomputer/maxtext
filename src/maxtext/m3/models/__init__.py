@@ -328,16 +328,9 @@ def qwen3_8_engine_loss_fn(
     eff_mask = seg_valid if eff_mask is None else (eff_mask * seg_valid)
   total_weights = jnp.sum(eff_mask) if eff_mask is not None else jnp.array(targets.size, dtype=jnp.float32)
 
-  router_aux_coeff = (
-      float(config.load_balance_loss_weight)
-      if config is not None and getattr(config, "load_balance_loss_weight", None) is not None
-      else None
-  )
-  mtp_loss_coeff = (
-      float(config.mtp_loss_scaling_factor)
-      if config is not None and getattr(config, "mtp_loss_scaling_factor", None) is not None
-      else None
-  )
+  cfg = modeling_qwen3_8_flash_next.Qwen3_8FlashNextConfig.from_config(config) if config is not None else None
+  router_aux_coeff = float(cfg.router_aux_loss_coef) if cfg is not None else None
+  mtp_loss_coeff = float(cfg.mtp_loss_scaling_factor) if cfg is not None else None
   total_loss, metrics = modeling_qwen3_8_flash_next.compute_total_loss(
       model=model,
       input_tokens=inputs,

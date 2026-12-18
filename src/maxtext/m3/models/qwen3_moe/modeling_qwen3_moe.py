@@ -49,21 +49,18 @@ from maxtext.m3.models.qwen3_moe.qwen3_moe_config import Qwen3MoeConfig
 
 # Mesh axes this model implements (`Qwen3MoeConfig.supported_mesh_axes()`), checked against an ambient mesh.
 QWEN3_MOE_MESH_AXES = ordered_mesh_axes(Qwen3MoeConfig.qwen3_30b_a3b().supported_mesh_axes())
+_DEFAULT_DENSE_INIT_SCALE = 1.0
 
 
 def unsupported_settings(config: Config) -> dict[str, Any]:
-  """Qwen3-MoE settings this model does not implement, as `{field: value}`."""
+  """Legacy `pyconfig`-only Qwen3-MoE settings this model does not implement, as `{field: value}`."""
+  if isinstance(config, Qwen3MoeConfig):
+    return {}
   unsupported = {}
-  if config.load_balance_loss_weight > 0:
-    unsupported["load_balance_loss_weight"] = config.load_balance_loss_weight
   if config.shared_experts > 0:
     unsupported["shared_experts"] = config.shared_experts
   if config.enable_dropout and config.dropout_rate > 0:
     unsupported["dropout_rate"] = config.dropout_rate
-  if not config.norm_topk_prob:
-    unsupported["norm_topk_prob"] = config.norm_topk_prob
-  if not config.use_qk_norm:
-    unsupported["use_qk_norm"] = config.use_qk_norm
   if config.fused_qkv:
     unsupported["fused_qkv"] = config.fused_qkv
   if config.final_logits_soft_cap:
@@ -78,10 +75,11 @@ def unsupported_settings(config: Config) -> dict[str, Any]:
 
 def norm_kwargs(config: Config, sharding: Sharding, name: str, rngs: nnx.Rngs) -> dict[str, Any]:
   """Keyword arguments shared by every `nnx.RMSNorm` in the model, with the scale's sharding."""
+  cfg = Qwen3MoeConfig.from_config(config)
   return {
-      "epsilon": config.normalization_layer_epsilon,
-      "dtype": config.dtype,
-      "param_dtype": config.weight_dtype,
+      "epsilon": cfg.rms_norm_eps,
+      "dtype": jnp.dtype(cfg.compute_dtype.value),
+      "param_dtype": jnp.dtype(cfg.param_dtype.value),
       "scale_metadata": param_metadata(sharding, name, ("norm",)),
       "rngs": rngs,
   }
@@ -95,46 +93,48 @@ class Qwen3MoeAttention(nnx.Module):
   """
 
   def __init__(self, config: Config, mesh: Optional[Mesh] = None, *, rngs: nnx.Rngs, sharding: Sharding):
-    self.config = config
+    cfg = Qwen3MoeConfig.from_config(config)
+    self.config = cfg
+    self.dtype = jnp.dtype(cfg.compute_dtype.value)
     self.sharding = sharding
     s = sharding
     self.attention_kernel = kernels.attention_from_config(config, s, mesh=mesh)
-    self.num_query_heads = config.num_query_heads
-    self.num_kv_heads = config.num_kv_heads
-    self.head_dim = config.head_dim
+    self.num_query_heads = cfg.num_attention_heads
+    self.num_kv_heads = cfg.num_key_value_heads
+    self.head_dim = cfg.head_dim
 
     kw = {
         "bias_shape": None,
-        "dtype": config.dtype,
-        "param_dtype": config.weight_dtype,
+        "dtype": self.dtype,
+        "param_dtype": jnp.dtype(cfg.param_dtype.value),
         "rngs": rngs,
     }
     self.query = nnx.Einsum(
         "...e,ehd->...hd",
-        (config.emb_dim, self.num_query_heads, self.head_dim),
+        (cfg.hidden_size, self.num_query_heads, self.head_dim),
         kernel_metadata=param_metadata(s, "query", ("embed", "heads", "head_dim")),
         **kw,
     )
     self.key = nnx.Einsum(
         "...e,ehd->...hd",
-        (config.emb_dim, self.num_kv_heads, self.head_dim),
+        (cfg.hidden_size, self.num_kv_heads, self.head_dim),
         kernel_metadata=param_metadata(s, "key", ("embed", "kv_heads", "head_dim")),
         **kw,
     )
     self.value = nnx.Einsum(
         "...e,ehd->...hd",
-        (config.emb_dim, self.num_kv_heads, self.head_dim),
+        (cfg.hidden_size, self.num_kv_heads, self.head_dim),
         kernel_metadata=param_metadata(s, "value", ("embed", "kv_heads", "head_dim")),
         **kw,
     )
     self.out = nnx.Einsum(
         "...hd,hde->...e",
-        (self.num_query_heads, self.head_dim, config.emb_dim),
+        (self.num_query_heads, self.head_dim, cfg.hidden_size),
         kernel_metadata=param_metadata(s, "out", ("heads", "head_dim", "embed")),
         **kw,
     )
-    self.query_norm = nnx.RMSNorm(num_features=self.head_dim, **norm_kwargs(config, s, "query_norm", rngs))
-    self.key_norm = nnx.RMSNorm(num_features=self.head_dim, **norm_kwargs(config, s, "key_norm", rngs))
+    self.query_norm = nnx.RMSNorm(num_features=self.head_dim, **norm_kwargs(cfg, s, "query_norm", rngs))
+    self.key_norm = nnx.RMSNorm(num_features=self.head_dim, **norm_kwargs(cfg, s, "key_norm", rngs))
 
   def __call__(
       self,
@@ -162,13 +162,13 @@ class Qwen3MoeAttention(nnx.Module):
     query = apply_rope(
         query,
         decoder_positions,
-        max_timescale=self.config.rope_max_timescale,
+        max_timescale=self.config.rope_theta,
         min_timescale=self.config.rope_min_timescale,
     )
     key = apply_rope(
         key,
         decoder_positions,
-        max_timescale=self.config.rope_max_timescale,
+        max_timescale=self.config.rope_theta,
         min_timescale=self.config.rope_min_timescale,
     )
     query = query * (self.head_dim**-0.5)
@@ -181,7 +181,7 @@ class Qwen3MoeAttention(nnx.Module):
         segment_ids=decoder_segment_ids,
         positions=decoder_positions if use_mask_positions else None,
     )
-    attn_out = s.constrain(attn_out.astype(self.config.dtype), "attention_out", ("batch", "length", "heads", "head_dim"))
+    attn_out = s.constrain(attn_out.astype(self.dtype), "attention_out", ("batch", "length", "heads", "head_dim"))
     attn_out = checkpoint_name(attn_out, "context")
     return checkpoint_name(self.out(attn_out), "out_proj")
 
@@ -190,15 +190,17 @@ class Qwen3MoeRouter(nnx.Module):
   """Linear router projecting hidden states to per-expert logits (`gate.linear`)."""
 
   def __init__(self, config: Config, *, rngs: nnx.Rngs, sharding: Sharding):
+    cfg = Qwen3MoeConfig.from_config(config)
     self.sharding = sharding
-    init = nnx.initializers.variance_scaling(config.dense_init_scale, "fan_in", "truncated_normal")
+    dense_init_scale = _DEFAULT_DENSE_INIT_SCALE if isinstance(config, Qwen3MoeConfig) else config.dense_init_scale
+    init = nnx.initializers.variance_scaling(float(dense_init_scale), "fan_in", "truncated_normal")
     # Replicated over the expert dimension so every device has all expert logits.
     self.linear = nnx.Linear(
-        config.emb_dim,
-        config.num_experts,
+        cfg.hidden_size,
+        cfg.num_experts,
         use_bias=False,
-        dtype=config.dtype,
-        param_dtype=config.weight_dtype,
+        dtype=jnp.dtype(cfg.compute_dtype.value),
+        param_dtype=jnp.dtype(cfg.param_dtype.value),
         kernel_init=init,
         kernel_metadata=param_metadata(sharding, "gate", ("embed", None)),
         rngs=rngs,
@@ -212,37 +214,48 @@ class Qwen3MoeRouter(nnx.Module):
 class Qwen3MoeBlock(nnx.Module):
   """Top-k softmax-routed sparse MoE block backed by `maxtext.m3.core.moe`."""
 
-  def __init__(self, config: Config, *, rngs: nnx.Rngs, sharding: Sharding, moe: MoEConfig | None = None):
-    self.config = config
+  def __init__(
+      self,
+      config: Config,
+      *,
+      rngs: nnx.Rngs,
+      sharding: Sharding,
+      moe: MoEConfig | None = None,
+  ):
+    cfg = Qwen3MoeConfig.from_config(config)
+    self.config = cfg
+    self.dtype = jnp.dtype(cfg.compute_dtype.value)
     self.sharding = sharding
     s = sharding
-    self.executor = m3_moe.resolve_executor(config, s, moe=moe, default_kernel="gmm_v2")
+    self.executor = m3_moe.resolve_executor(
+        config,
+        s,
+        moe=MoEConfig() if (moe is None and isinstance(config, Qwen3MoeConfig)) else moe,
+        default_kernel=cfg.default_moe_kernel(),
+    )
     self.gate = Qwen3MoeRouter(config, rngs=rngs, sharding=s)
-    num_experts, emb, mlp = config.num_experts, config.emb_dim, config.moe_mlp_dim
+    num_experts, emb, mlp = cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size
+    param_dtype = jnp.dtype(cfg.param_dtype.value)
     # Legacy's axes for the expert kernels (`layers/moe.py`: in_axis 0, out_axis 1).
-    init = nnx.initializers.variance_scaling(config.dense_init_scale, "fan_in", "truncated_normal", in_axis=0, out_axis=1)
+    dense_init_scale = _DEFAULT_DENSE_INIT_SCALE if isinstance(config, Qwen3MoeConfig) else config.dense_init_scale
+    init = nnx.initializers.variance_scaling(float(dense_init_scale), "fan_in", "truncated_normal", in_axis=0, out_axis=1)
     wi_axes = ("experts", "expert_embed", "expert_mlp")
-    self.wi_0 = nnx.Param(
-        init(rngs.params(), (num_experts, emb, mlp), config.weight_dtype), **param_metadata(s, "wi_0", wi_axes)
-    )
-    self.wi_1 = nnx.Param(
-        init(rngs.params(), (num_experts, emb, mlp), config.weight_dtype), **param_metadata(s, "wi_1", wi_axes)
-    )
+    self.wi_0 = nnx.Param(init(rngs.params(), (num_experts, emb, mlp), param_dtype), **param_metadata(s, "wi_0", wi_axes))
+    self.wi_1 = nnx.Param(init(rngs.params(), (num_experts, emb, mlp), param_dtype), **param_metadata(s, "wi_1", wi_axes))
     self.wo = nnx.Param(
-        init(rngs.params(), (num_experts, mlp, emb), config.weight_dtype),
+        init(rngs.params(), (num_experts, mlp, emb), param_dtype),
         **param_metadata(s, "wo", ("experts", "expert_mlp", "expert_embed")),
     )
 
   def route(self, x: jax.Array) -> tuple[jax.Array, jax.Array]:
     """Selects top-k experts per token and computes normalized softmax routing weights."""
-    cfg = self.config
     logits = self.gate(x)
-    top_k_logits, top_k_indices = jax.lax.top_k(logits, k=cfg.num_experts_per_tok)
-    weights = jax.nn.softmax(top_k_logits.astype(jnp.float32), axis=-1).astype(cfg.dtype)
+    top_k_logits, top_k_indices = jax.lax.top_k(logits, k=self.config.num_experts_per_tok)
+    weights = jax.nn.softmax(top_k_logits.astype(jnp.float32), axis=-1).astype(self.dtype)
     return weights, top_k_indices
 
   def __call__(self, x: jax.Array) -> jax.Array:
-    x = x.astype(self.config.dtype)
+    x = x.astype(self.dtype)
     weights, indices = self.route(x)
     out = self.executor(x, weights, indices, self.wi_0[...], self.wi_1[...], self.wo[...])
     return checkpoint_name(out, "mlpwo")
@@ -260,14 +273,16 @@ class Qwen3MoeDecoderLayer(nnx.Module):
       sharding: Sharding,
       moe: MoEConfig | None = None,
   ):
-    self.config = config
+    cfg = Qwen3MoeConfig.from_config(config)
+    self.config = cfg
+    self.dtype = jnp.dtype(cfg.compute_dtype.value)
     self.sharding = sharding
     self.pre_self_attention_layer_norm = nnx.RMSNorm(
-        config.emb_dim, **norm_kwargs(config, sharding, "pre_self_attention_layer_norm", rngs)
+        cfg.hidden_size, **norm_kwargs(cfg, sharding, "pre_self_attention_layer_norm", rngs)
     )
     self.self_attention = Qwen3MoeAttention(config, mesh, rngs=rngs, sharding=sharding)
     self.post_self_attention_layer_norm = nnx.RMSNorm(
-        config.emb_dim, **norm_kwargs(config, sharding, "post_self_attention_layer_norm", rngs)
+        cfg.hidden_size, **norm_kwargs(cfg, sharding, "post_self_attention_layer_norm", rngs)
     )
     self.moe_block = Qwen3MoeBlock(config, rngs=rngs, sharding=sharding, moe=moe)
 
@@ -284,9 +299,9 @@ class Qwen3MoeDecoderLayer(nnx.Module):
         decoder_positions=decoder_positions,
         decoder_segment_ids=decoder_segment_ids,
     )
-    x = (inputs + attn_out).astype(self.config.dtype)
+    x = (inputs + attn_out).astype(self.dtype)
     moe_out = self.moe_block(self.post_self_attention_layer_norm(x))
-    return (x + moe_out).astype(self.config.dtype)
+    return (x + moe_out).astype(self.dtype)
 
 
 class Qwen3MoeDecoder(nnx.Module):
@@ -301,19 +316,21 @@ class Qwen3MoeDecoder(nnx.Module):
       sharding: Sharding,
       moe: MoEConfig | None = None,
   ):
-    self.config = config
+    cfg = Qwen3MoeConfig.from_config(config)
+    self.config = cfg
+    self.dtype = jnp.dtype(cfg.compute_dtype.value)
     self.sharding = sharding
     s = sharding
     self.layers = nnx.Sequential(
-        *(Qwen3MoeDecoderLayer(config, mesh, rngs=rngs, sharding=s, moe=moe) for _ in range(config.num_decoder_layers))
+        *(Qwen3MoeDecoderLayer(config, mesh, rngs=rngs, sharding=s, moe=moe) for _ in range(cfg.num_hidden_layers))
     )
-    self.decoder_norm = nnx.RMSNorm(config.emb_dim, **norm_kwargs(config, s, "decoder_norm", rngs))
+    self.decoder_norm = nnx.RMSNorm(cfg.hidden_size, **norm_kwargs(cfg, s, "decoder_norm", rngs))
     self.logits_dense = nnx.Linear(
-        config.emb_dim,
-        config.vocab_size,
+        cfg.hidden_size,
+        cfg.vocab_size,
         use_bias=False,
-        dtype=jnp.float32 if config.logits_dot_in_fp32 else config.dtype,
-        param_dtype=config.weight_dtype,
+        dtype=jnp.float32 if cfg.logits_dot_in_fp32 else self.dtype,
+        param_dtype=jnp.dtype(cfg.param_dtype.value),
         kernel_metadata=param_metadata(s, "logits_dense", ("embed", "vocab")),
         rngs=rngs,
     )
@@ -349,35 +366,58 @@ class Qwen3MoeModel(nnx.Module):
       rngs: nnx.Rngs,
       sharding: Optional[Sharding] = None,
       moe: MoEConfig | None = None,
+      train_cfg: Any = None,
       **kwargs,
   ):
     """Builds the model.
 
     Args:
-      config: Model configuration.
+      config: `Qwen3MoeConfig` or legacy pyconfig configuration.
       mesh: Device mesh of the driver, stored for drivers that read `model.mesh`.
       rngs: NNX random number generators.
       sharding: Resolves logical axis names to the mesh; `DefaultSharding` if omitted.
-      moe: Typed MoE executor settings (`TrainingConfig.moe`); None reads `config`'s legacy MoE settings.
+      moe: Typed MoE executor settings (`TrainingConfig.moe`); None reads `train_cfg.moe`, or defaults to
+        `config.default_moe_kernel()` for `Qwen3MoeConfig` / legacy MoE settings for pyconfig.
+      train_cfg: Optional `TrainingConfig` supplying MoE settings and validating runtime guards.
       **kwargs: Ignored; accepted so every registered constructor takes the same call.
     """
     del kwargs
-    if config.logits_via_embedding:
-      raise ValueError("Qwen3-MoE has an untied output head; set logits_via_embedding=false.")
+    if train_cfg is not None:
+      if moe is None:
+        moe = train_cfg.moe
+      if train_cfg.num_vocab_tiling > 1:
+        raise ValueError(f"m3 Qwen3-MoE does not implement {{'num_vocab_tiling': {train_cfg.num_vocab_tiling}}} yet.")
+      if train_cfg.routed_bias_update_rate > 0:
+        raise ValueError(
+            f"m3 Qwen3-MoE does not implement {{'routed_bias_update_rate': {train_cfg.routed_bias_update_rate}}} yet."
+        )
     unsupported = unsupported_settings(config)
     if unsupported:
       raise ValueError(f"m3 Qwen3-MoE does not implement {unsupported} yet.")
+    cfg = Qwen3MoeConfig.from_config(config)
+    if cfg.tie_word_embeddings:
+      raise ValueError("Qwen3-MoE has an untied output head; set tie_word_embeddings=False (logits_via_embedding=false).")
+    if cfg.router_aux_loss_coef > 0:
+      raise ValueError(
+          "m3 Qwen3-MoE does not implement router_aux_loss_coef / "
+          f"load_balance_loss_weight={cfg.router_aux_loss_coef} yet."
+      )
+    if not cfg.norm_topk_prob:
+      raise ValueError(f"m3 Qwen3-MoE does not implement norm_topk_prob={cfg.norm_topk_prob} yet.")
+    if not cfg.use_qk_norm:
+      raise ValueError(f"m3 Qwen3-MoE does not implement use_qk_norm={cfg.use_qk_norm} yet.")
     ambient = jax.sharding.get_abstract_mesh()
     if sharding is None and not ambient.empty:
       check_mesh(ambient, QWEN3_MOE_MESH_AXES)
+    # Keep the caller's config (a `pyconfig` or a `Qwen3MoeConfig`), matching `Qwen3Model` and `Llama3Model`.
     self.config = config
     self.mesh = mesh
     self.sharding = sharding or DefaultSharding()
     self.token_embedder = nnx.Embed(
-        config.vocab_size,
-        config.emb_dim,
-        dtype=config.dtype,
-        param_dtype=config.weight_dtype,
+        cfg.vocab_size,
+        cfg.hidden_size,
+        dtype=jnp.dtype(cfg.compute_dtype.value),
+        param_dtype=jnp.dtype(cfg.param_dtype.value),
         embedding_metadata=param_metadata(self.sharding, "token_embedder", ("vocab", "embed")),
         rngs=rngs,
     )

@@ -108,6 +108,10 @@ class DeepseekV3Config(ModelConfig):
     """DeepSeek-V3 runs routed experts through `m3/core/moe.py` (`MODEL_MOE_EXECUTOR_SUPPORT`)."""
     return True
 
+  def supports_routed_bias_update(self) -> bool:
+    """DeepSeek-V3 does not implement `routed_bias_update_rate > 0` yet."""
+    return False
+
   def default_moe_kernel(self) -> MoEKernel:
     return "gmm_v2"
 
@@ -168,6 +172,16 @@ class DeepseekV3Config(ModelConfig):
       "logits_dot_in_fp32": "logits_dot_in_fp32",
       "cast_logits_to_fp32": "cast_logits_to_fp32",
   }
+
+  @classmethod
+  def _extract_pyconfig_kwargs(cls, config: Any) -> dict[str, Any]:
+    """Reads `PYCONFIG_KEYS`, clamping `first_k_dense_replace` on shrunk legacy pyconfigs."""
+    kwargs = super()._extract_pyconfig_kwargs(config)
+    n_layers = kwargs.get("num_hidden_layers")
+    n_dense = kwargs.get("first_k_dense_replace", cls.model_fields["first_k_dense_replace"].default)
+    if n_layers is not None and n_dense is not None and n_dense > n_layers:
+      kwargs["first_k_dense_replace"] = n_layers
+    return kwargs
 
   @classmethod
   def deepseek3_671b(cls) -> "DeepseekV3Config":
