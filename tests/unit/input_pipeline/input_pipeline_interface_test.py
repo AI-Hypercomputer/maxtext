@@ -36,7 +36,9 @@ def _config(**overrides):
       "colocated_python_data_input": False,
       "grain_train_files": "train*",
       "grain_train_mixture_config_path": "mixture.json",
+      "grain_train_file_manifest_path": "",
       "grain_eval_files": "eval*",
+      "grain_eval_file_manifest_path": "",
       "hf_access_token": "token",
       "grain_data_source_max_workers": 16,
       "eval_interval": 10,
@@ -91,8 +93,9 @@ class CreateDataIteratorShardCountingTest(parameterized.TestCase):
                 mixture_config_path="mixture.json",
                 hf_access_token="token",
                 max_workers=16,
+                manifest_path="",
             ),
-            mock.call("eval*", _EVAL_LOADERS, hf_access_token="token", max_workers=16),
+            mock.call("eval*", _EVAL_LOADERS, hf_access_token="token", max_workers=16, manifest_path=""),
         ],
     )
     mocks["train"].assert_not_called()

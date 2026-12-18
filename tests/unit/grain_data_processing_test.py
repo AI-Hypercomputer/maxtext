@@ -2387,5 +2387,79 @@ class GrainElasticNumShardsAutoTest(parameterized.TestCase):
     self.assertEqual(get_ds.call_args.kwargs["elastic_num_shards"], 0)
 
 
+class ArrayRecordManifestTest(unittest.TestCase):
+  """Tests JSON manifest and `filename[start:end]` resolution without listing or opening shards."""
+
+  def setUp(self):
+    super().setUp()
+    grain_data_processing._clear_arrayrecord_metadata_cache()  # pylint: disable=protected-access
+
+  def test_manifest_and_slice_skip_listing_and_opening(self):
+    with tempfile.TemporaryDirectory() as td:
+      manifest_path = os.path.join(td, "manifest.json")
+      s0 = os.path.join(td, "data-00000-of-00002")
+      s1 = os.path.join(td, "data-00001-of-00002")
+      with open(manifest_path, "w", encoding="utf-8") as f:
+        json.dump({s0: 10, s1: 25}, f)
+      pattern = os.path.join(td, "data-*")
+      loader = grain_data_processing._ColocatedArrayRecordDatasetLoader(  # pylint: disable=protected-access
+          data_file_pattern=pattern, manifest_path=manifest_path
+      )
+      with (
+          mock.patch.object(grain_data_processing, "find_data_files", side_effect=AssertionError("unexpected list")),
+          mock.patch.object(grain, "ArrayRecordDataSource", side_effect=AssertionError("unexpected open")),
+      ):
+        n_files, _, _, counts = loader.count_local_shards(0, 1)
+        instructions = loader.set_shard_counts(counts)
+        slice_loader = grain_data_processing._ColocatedArrayRecordDatasetLoader(  # pylint: disable=protected-access
+            data_file_pattern=f"{s0}[2:7]"
+        )
+        _, _, _, s_counts = slice_loader.count_local_shards(0, 1)
+        s_instructions = slice_loader.set_shard_counts(s_counts)
+      self.assertEqual((n_files, counts), (2, [10, 25]))
+      fi_cls = grain_data_processing._FileInstruction  # pylint: disable=protected-access
+      self.assertEqual(instructions, {pattern: (fi_cls(s0, 0, 10, 10), fi_cls(s1, 0, 25, 25))})
+      self.assertEqual(s_instructions, {f"{s0}[2:7]": (fi_cls(s0, 2, 5, 7),)})
+
+      bad_path = os.path.join(td, "bad.json")
+      with open(bad_path, "w", encoding="utf-8") as f:
+        json.dump({s0: -1}, f)
+      with self.assertRaises(ValueError):
+        grain_data_processing._load_arrayrecord_manifest(bad_path)  # pylint: disable=protected-access
+
+  def test_single_host_iterator_uses_manifest(self):
+    with tempfile.TemporaryDirectory() as td:
+      manifest_path = os.path.join(td, "manifest.json")
+      s0 = os.path.join(td, "data-00000-of-00001")
+      with open(manifest_path, "w", encoding="utf-8") as f:
+        json.dump({s0: 12}, f)
+      pattern = os.path.join(td, "data-*")
+      cfg = pyconfig.initialize(
+          [sys.argv[0], get_test_config_path()],
+          per_device_batch_size=1,
+          run_name="test",
+          mesh_axes=["data"],
+          logical_axis_rules=[["batch", "data"]],
+          data_sharding=["data"],
+          base_output_directory=get_test_base_output_directory(),
+          dataset_type="grain",
+          grain_train_files=pattern,
+          grain_train_file_manifest_path=manifest_path,
+          tokenizer_path=os.path.join(MAXTEXT_ASSETS_ROOT, "tokenizers", "tokenizer.default"),
+          enable_checkpointing=False,
+          max_target_length=_TEST_MAX_TARGET_LENGTH,
+      )
+      mesh = Mesh(mesh_utils.create_device_mesh((len(jax.devices()),)), cfg.mesh_axes)
+      with (
+          mock.patch.object(grain_data_processing, "find_data_files", side_effect=AssertionError("unexpected list")),
+          mock.patch.object(grain, "ArrayRecordDataSource", side_effect=AssertionError("unexpected open")),
+          mock.patch.object(grain_data_processing, "get_datasets", side_effect=_StopAtGetDatasets) as get_ds,
+      ):
+        with self.assertRaises(_StopAtGetDatasets):
+          grain_data_processing.make_grain_train_iterator(cfg, mesh, [0])
+      fi_cls = grain_data_processing._FileInstruction  # pylint: disable=protected-access
+      self.assertEqual(get_ds.call_args.kwargs["file_instructions"], {pattern: (fi_cls(s0, 0, 12, 12),)})
+
+
 if __name__ == "__main__":
   absltest.main()

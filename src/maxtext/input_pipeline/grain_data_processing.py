@@ -17,6 +17,7 @@
 from collections.abc import Sequence
 from concurrent import futures
 import dataclasses
+import fnmatch
 import functools
 import glob
 import itertools
@@ -145,7 +146,62 @@ def _parse_arrayrecord_patterns(data_file_pattern, mixture_config_path=None):
   return names, patterns, weights
 
 
+_ARRAYRECORD_SLICE_RE = re.compile(r"(.*)\[(\d+):(\d+)\]")
+_GLOB_CHARS_RE = re.compile(r"[*?\[{]")
 _ARRAYRECORD_RECORD_COUNTS: dict[str, int] = {}
+
+
+def _parse_arrayrecord_slice(path: str) -> tuple[str, int, int] | None:
+  """Returns `(filename, start, end)` when `path` is a literal `filename[start:end]` read instruction."""
+  match = _ARRAYRECORD_SLICE_RE.fullmatch(path)
+  if match is None or _GLOB_CHARS_RE.search(match.group(1)):
+    return None
+  start, end = int(match.group(2)), int(match.group(3))
+  if end < start:
+    raise ValueError(f"Invalid ArrayRecord read instruction {path!r}: end < start.")
+  return match.group(1), start, end
+
+
+def _make_file_instruction(filename: str, count: int) -> _FileInstruction:
+  """Builds a `_FileInstruction` reading `count` records of `filename` (or its `[start:end]` slice)."""
+  arrayrecord_slice = _parse_arrayrecord_slice(filename)
+  if arrayrecord_slice is not None:
+    path, start, end = arrayrecord_slice
+    return _FileInstruction(path, start, end - start, end)
+  return _FileInstruction(filename, 0, int(count), int(count))
+
+
+def _normalize_shard_path(path: str) -> str:
+  """Normalizes local paths to match `find_data_files`; URIs such as `gs://` stay unchanged."""
+  return path if "://" in path else str(Path(path).expanduser().resolve())
+
+
+@functools.cache
+def _load_arrayrecord_manifest(manifest_path: str) -> dict[str, int]:
+  """Loads a `{shard_path: num_records}` JSON manifest once per host process."""
+  manifest = json.loads(epath.Path(manifest_path).read_text(encoding="utf-8"))
+  if not isinstance(manifest, dict) or not all(
+      isinstance(path, str) and isinstance(count, int) and not isinstance(count, bool) and count >= 0
+      for path, count in manifest.items()
+  ):
+    raise ValueError(f"ArrayRecord manifest {manifest_path} must be a JSON object mapping shard paths to record counts.")
+  max_logging.log(f"Loaded ArrayRecord manifest {manifest_path} with {len(manifest)} shards")
+  return {_normalize_shard_path(path): count for path, count in manifest.items()}
+
+
+def _match_manifest_files(pattern: str, manifest: dict[str, int]) -> tuple[str, ...]:
+  """Returns sorted manifest shards matching `pattern` per path component (`*`, `?`, `[...]`; no `**`)."""
+  if "**" in pattern or "{" in pattern:
+    return ()
+  pattern_parts = _normalize_shard_path(pattern).split("/")
+  return tuple(
+      sorted(
+          path
+          for path in manifest
+          if len(path_parts := path.split("/")) == len(pattern_parts)
+          and all(map(fnmatch.fnmatchcase, path_parts, pattern_parts))
+      )
+  )
 
 
 @functools.cache
@@ -155,7 +211,10 @@ def _find_arrayrecord_files(pattern: str, hf_access_token: str | None = None) ->
 
 
 def _count_arrayrecord_file(filename: str) -> int:
-  """Counts records in a single ArrayRecord shard once per host process."""
+  """Counts records in a single ArrayRecord shard (or `[start:end]` slice without opening it) once per process."""
+  arrayrecord_slice = _parse_arrayrecord_slice(filename)
+  if arrayrecord_slice is not None:
+    return arrayrecord_slice[2] - arrayrecord_slice[1]
   count = _ARRAYRECORD_RECORD_COUNTS.get(filename)
   if count is None:
     count = len(grain.ArrayRecordDataSource(filename))
@@ -164,7 +223,8 @@ def _count_arrayrecord_file(filename: str) -> int:
 
 
 def _clear_arrayrecord_metadata_cache() -> None:
-  """Clears process-local ArrayRecord file list and record count caches."""
+  """Clears process-local ArrayRecord manifest, file list, and record count caches."""
+  _load_arrayrecord_manifest.cache_clear()
   _find_arrayrecord_files.cache_clear()
   _ARRAYRECORD_RECORD_COUNTS.clear()
 
@@ -179,15 +239,32 @@ class _ColocatedArrayRecordDatasetLoader:
       mixture_config_path: str | None = None,
       hf_access_token: str | None = None,
       max_workers: int = 1,
+      manifest_path: str | None = None,
   ):
     self._get_ds_fn = get_ds_fn
     self._data_file_pattern = data_file_pattern
     self._mixture_config_path = mixture_config_path
     self._hf_access_token = hf_access_token
     self._max_workers = max_workers
+    self._manifest_path = manifest_path or None
     self._files_per_pattern: dict[str, tuple[str, ...]] | None = None
     self._unique_files: tuple[str, ...] = ()
     self._file_instructions: dict[str, tuple[_FileInstruction, ...]] | None = None
+
+  def _list_pattern(self, pattern: str, manifest: dict[str, int] | None) -> tuple[str, ...]:
+    if _parse_arrayrecord_slice(pattern) is not None:
+      return (pattern,)
+    if manifest is not None:
+      files = _match_manifest_files(pattern, manifest)
+      if files:
+        return files
+      max_logging.warning(f"No ArrayRecord manifest entries match {pattern}; listing and counting its files.")
+    return _find_arrayrecord_files(pattern, hf_access_token=self._hf_access_token)
+
+  def _count_file(self, filename: str, manifest: dict[str, int] | None) -> int:
+    if manifest is not None and filename in manifest:
+      return manifest[filename]
+    return _count_arrayrecord_file(filename)
 
   def count_local_shards(self, shard_index: int, shard_count: int) -> tuple[int, int, int, list[int]]:
     """Lists pattern files locally and counts this host's shard slice."""
@@ -197,19 +274,16 @@ class _ColocatedArrayRecordDatasetLoader:
       self._files_per_pattern = {}
       self._unique_files = ()
       return 0, 0, 0, []
+    manifest = _load_arrayrecord_manifest(self._manifest_path) if self._manifest_path else None
     with futures.ThreadPoolExecutor(max_workers=self._max_workers) as executor:
       self._files_per_pattern = dict(
-          zip(
-              unique_patterns,
-              executor.map(
-                  functools.partial(_find_arrayrecord_files, hf_access_token=self._hf_access_token),
-                  unique_patterns,
-              ),
-          )
+          zip(unique_patterns, executor.map(functools.partial(self._list_pattern, manifest=manifest), unique_patterns))
       )
       self._unique_files = tuple(sorted(set(itertools.chain.from_iterable(self._files_per_pattern.values()))))
       local_files = self._unique_files[shard_index::shard_count]
-      local_counts = list(executor.map(_count_arrayrecord_file, local_files)) if local_files else []
+      local_counts = (
+          list(executor.map(functools.partial(self._count_file, manifest=manifest), local_files)) if local_files else []
+      )
     digest_payload = "\1".join(f"{pattern}\0" + "\0".join(files) for pattern, files in self._files_per_pattern.items())
     files_digest = zlib.crc32(digest_payload.encode("utf-8"))
     return len(self._unique_files), len(unique_patterns), files_digest, local_counts
@@ -225,8 +299,7 @@ class _ColocatedArrayRecordDatasetLoader:
       return None
     _ARRAYRECORD_RECORD_COUNTS.update((filename, int(count)) for filename, count in zip(self._unique_files, counts))
     instruction_by_file = {
-        filename: _FileInstruction(filename, 0, int(count), int(count))
-        for filename, count in zip(self._unique_files, counts)
+        filename: _make_file_instruction(filename, count) for filename, count in zip(self._unique_files, counts)
     }
     self._file_instructions = {
         pattern: tuple(instruction_by_file[filename] for filename in files)
@@ -239,6 +312,26 @@ class _ColocatedArrayRecordDatasetLoader:
     if self._get_ds_fn is None:
       raise RuntimeError("get_ds_fn must be provided to call _ColocatedArrayRecordDatasetLoader.")
     return self._get_ds_fn(file_instructions=self._file_instructions, **kwargs)
+
+
+def _resolve_local_manifest_instructions(
+    data_file_pattern: str | None,
+    manifest_path: str,
+    *,
+    mixture_config_path: str | None = None,
+    hf_access_token: str | None = None,
+    max_workers: int = 1,
+) -> dict[str, tuple[_FileInstruction, ...]] | None:
+  """Resolves `_FileInstruction`s locally using `manifest_path` for single-host / direct iterator calls."""
+  loader = _ColocatedArrayRecordDatasetLoader(
+      data_file_pattern=data_file_pattern,
+      mixture_config_path=mixture_config_path,
+      hf_access_token=hf_access_token,
+      max_workers=max_workers,
+      manifest_path=manifest_path,
+  )
+  _, _, _, counts = loader.count_local_shards(0, 1)
+  return loader.set_shard_counts(counts)
 
 
 # Status column of the first exchange in `resolve_arrayrecord_file_instructions`.
@@ -258,6 +351,7 @@ def resolve_arrayrecord_file_instructions(
     mixture_config_path: str | None = None,
     hf_access_token: str | None = None,
     max_workers: int = 1,
+    manifest_path: str | None = None,
 ) -> dict[str, tuple[_FileInstruction, ...]] | None:
   """Counts ArrayRecord records once across the data-loading processes and shares the counts.
 
@@ -275,6 +369,7 @@ def resolve_arrayrecord_file_instructions(
     mixture_config_path: Optional mixture JSON, read only by loading processes.
     hf_access_token: Token for `hf://` patterns.
     max_workers: Threads for listing and counting.
+    manifest_path: Optional JSON `{shard_path: num_records}` manifest to avoid listing/opening shards.
 
   Returns:
     Per-pattern `_FileInstruction`s on loading processes, for `get_datasets(file_instructions=...)`; `None` on
@@ -298,6 +393,7 @@ def resolve_arrayrecord_file_instructions(
       mixture_config_path=mixture_config_path,
       hf_access_token=hf_access_token,
       max_workers=max_workers,
+      manifest_path=manifest_path,
   )
 
   error = None
@@ -582,11 +678,12 @@ def get_datasets(
   if data_file_type == "arrayrecord":
     # Helper function to find files, create data source, and wrap in MapDataset
     def create_dataset_from_pattern(pattern):
-      files = (
-          file_instructions[pattern]
-          if file_instructions is not None
-          else find_data_files(pattern, hf_access_token=hf_access_token)
-      )
+      if file_instructions is not None:
+        files = file_instructions[pattern]
+      elif _parse_arrayrecord_slice(pattern) is not None:
+        files = [pattern]  # `ArrayRecordDataSource` reads `filename[start:end]` without opening the file.
+      else:
+        files = find_data_files(pattern, hf_access_token=hf_access_token)
       reader_options = (
           {"index_storage_option": grain_index_storage_option} if grain_index_storage_option is not None else None
       )
@@ -1522,6 +1619,20 @@ def make_grain_train_iterator(
       elastic_num_shards=elastic_num_shards,
       elastic_auto_slice_counts=elastic_auto_slice_counts,
   )
+  train_manifest_path = getattr(config, "grain_train_file_manifest_path", "")
+  if (
+      file_instructions is None
+      and train_manifest_path
+      and config.grain_file_type == "arrayrecord"
+      and not config.colocated_python_data_input
+  ):
+    file_instructions = _resolve_local_manifest_instructions(
+        grain_train_files,
+        train_manifest_path,
+        mixture_config_path=config.grain_train_mixture_config_path,
+        hf_access_token=config.hf_access_token,
+        max_workers=config.grain_data_source_max_workers,
+    )
   if file_instructions is not None:
     get_ds_fn = functools.partial(get_ds_fn, file_instructions=file_instructions)
 
@@ -1558,6 +1669,7 @@ def make_grain_train_iterator(
           mixture_config_path=config.grain_train_mixture_config_path,
           hf_access_token=config.hf_access_token,
           max_workers=config.grain_data_source_max_workers,
+          manifest_path=train_manifest_path,
       )
     if config.grain_use_elastic_iterator:
       preprocessing_fn = functools.partial(_make_elastic_iterator, config=config, preprocessing_fn=preprocessing_fn)
@@ -1694,6 +1806,19 @@ def make_grain_eval_iterator(
       dataset_config=dataset_config,
       split="eval",
   )
+  eval_manifest_path = getattr(config, "grain_eval_file_manifest_path", "")
+  if (
+      file_instructions is None
+      and eval_manifest_path
+      and config.grain_file_type == "arrayrecord"
+      and not config.colocated_python_data_input
+  ):
+    file_instructions = _resolve_local_manifest_instructions(
+        grain_eval_files,
+        eval_manifest_path,
+        hf_access_token=config.hf_access_token,
+        max_workers=config.grain_data_source_max_workers,
+    )
   if file_instructions is not None:
     get_ds_fn = functools.partial(get_ds_fn, file_instructions=file_instructions)
 
@@ -1736,6 +1861,7 @@ def make_grain_eval_iterator(
           grain_eval_files,
           hf_access_token=config.hf_access_token,
           max_workers=config.grain_data_source_max_workers,
+          manifest_path=eval_manifest_path,
       )
     global_shape = (config.global_batch_size_to_load_eval, config.max_target_length)
     return multihost_dataloading.RemoteIteratorWrapper(
