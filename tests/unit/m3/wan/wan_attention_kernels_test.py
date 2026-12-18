@@ -236,6 +236,15 @@ class ShortKvConfigTest(parameterized.TestCase):
     long_k = jnp.zeros((1, xa.MAX_T + 1, 2 * _D), jnp.bfloat16)
     with self.assertRaisesRegex(ValueError, "MAX_T"):
       xa.short_kv_cross_attention(q, long_k, long_k, **kw)
+    # Not [B, S|T, H*D]: a 2D k (would index k.shape[2]) or a 4D k whose third dim happens to equal H*D.
+    with self.assertRaisesRegex(ValueError, r"\[B, S\|T, H\*D\]"):
+      xa.short_kv_cross_attention(q, k[0], k[0], **kw)
+    k4 = jnp.zeros((1, 32, 2 * _D, 1), jnp.bfloat16)
+    with self.assertRaisesRegex(ValueError, r"\[B, S\|T, H\*D\]"):
+      xa.short_kv_cross_attention(q, k4, k4, **kw)
+    # H*D = 0: head_dim 0 is a multiple of 128 but must still be rejected.
+    with self.assertRaisesRegex(ValueError, "positive multiple"):
+      xa.short_kv_cross_attention(q[:, :, :0], k[:, :, :0], k[:, :, :0], **kw)
 
   @parameterized.named_parameters(("v6e", 128, 64), ("v7x", 64, 62), ("unknown", None, 64))
   def test_vmem_limit_by_capacity(self, capacity_mib, limit_mib):

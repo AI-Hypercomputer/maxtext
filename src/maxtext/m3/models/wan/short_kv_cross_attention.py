@@ -440,6 +440,8 @@ def short_kv_cross_attention(q, k, v, *, scale, heads, residual_checkpoint_name,
     ValueError: on empty q or k, T > MAX_T, mismatched shapes, a head count / head_dim the kernels do not support, or
       a TPU with less than MIN_VMEM_BYTES of VMEM per core.
   """
+  if q.ndim != 3 or k.ndim != 3 or v.ndim != 3:
+    raise ValueError(f"q, k, v must be [B, S|T, H*D]; got shapes q {q.shape} k {k.shape} v {v.shape}")
   b, s, hd = q.shape
   if s == 0:
     raise ValueError("short_kv_cross_attention needs at least one query token")
@@ -450,8 +452,8 @@ def short_kv_cross_attention(q, k, v, *, scale, heads, residual_checkpoint_name,
   if hd % heads:
     raise ValueError(f"H*D={hd} not divisible by heads={heads}")
   d = hd // heads
-  if d % NUM_LANES:
-    raise ValueError(f"head_dim must be a multiple of {NUM_LANES}, got {d}")
+  if d == 0 or d % NUM_LANES:
+    raise ValueError(f"head_dim must be a positive multiple of {NUM_LANES}, got {d}")
   scale = float(scale)
   dtype = q.dtype
   t = k.shape[1]

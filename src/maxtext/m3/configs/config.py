@@ -201,6 +201,9 @@ class CheckpointConfig(BaseModel):
   tensorboard_dir: str = ""
   metrics_dir: str = ""
   save_final_checkpoint: bool = False
+  # Write the trained model for inference (e.g. `<output_dir>/export` for `sample.py`) at the end of training; perf
+  # runs can skip the multi-GB write.
+  export_after_training: bool = True
   save_config_to_gcs: bool = False
   enable_single_replica_ckpt_restoring: bool = False
   aot_cache_dir: str = ""
