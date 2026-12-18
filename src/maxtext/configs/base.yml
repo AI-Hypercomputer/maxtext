@@ -1375,6 +1375,9 @@ grain_data_source_max_workers: 16  # Max workers for ThreadPoolExecutor when mix
 # Do not use 'offloaded' with direct gs:// paths because it can significantly degrade input performance.
 # For Cloud Storage, use a filesystem with metadata caching, such as GCSFUSE.
 grain_index_storage_option: null
+# Extra ArrayRecord reader options as 'key:value[,key:value]', merged with grain_index_storage_option.
+# Example: 'footer_prefetch_bytes:8M' reads a shard's full index footer in one request when it exceeds the 1M default.
+grain_reader_options: ''
 grain_shuffle_buffer_size: 100 # shuffle buffer when using sequential access formats such as Parquet, TFRecord.
 # Grain's ElasticIterator (ArrayRecord only): the data iterator checkpoint restores with another number of data-loading
 # hosts. With packing or a dataset mixture it is checkpointed per virtual data shard (grain_elastic_num_shards) and needs
