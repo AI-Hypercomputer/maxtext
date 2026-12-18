@@ -2673,13 +2673,14 @@ function openFlakyPop(id,pr){
       const key=x.test;
       if(!testMap[key])testMap[key]={name:x.test,cause:x.cause,count:1,prs:[pr]};
     }else{
+      // Only failures inside the selected range: falling back to a test's all-time pull requests listed
+      // months-old failures as if they had happened in the range.
       const inRange=x.prs.filter(p=>p!=='#null'&&cal.iset.has(thIdxOf(p)));
-      const total=inRange.length||x.prs.length;
-      if(!total)return;
+      if(!inRange.length)return;
       const key=x.test;
       if(!testMap[key])testMap[key]={name:x.test,cause:x.cause,count:0,prs:[]};
-      testMap[key].count+=total;
-      testMap[key].prs.push(...(inRange.length?inRange:x.prs));
+      testMap[key].count+=inRange.length;
+      testMap[key].prs.push(...inRange);
     }
   });
   // No fallback: only show tests that actually failed in this PR/job
