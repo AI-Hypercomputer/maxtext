@@ -30,6 +30,7 @@ from flax import nnx
 from flax.core.spmd import logical_axis_rules
 
 from maxtext.common import checkpointing
+from maxtext.common import common_types
 from maxtext.common import emergency_checkpointing
 from maxtext.common import train_state_nnx
 from maxtext.common.data_loader import create_dataloader
@@ -697,7 +698,7 @@ def validate_train_config(config):
     max_logging.log("WARNING: 'base_output_directory' might be pointing your local file" " system")
   assert config.steps > 0, "You must set steps or learning_rate_schedule_steps to a positive integer."
 
-  if config.quantization in ("fp8", "nanoo_fp8"):
+  if common_types.is_fp8_without_gradient_accumulation(config):
     # pylint: disable=line-too-long
     assert config.gradient_accumulation_steps == 1, (
         "fp8 can't be used with gradient_accumulation_steps right now. Please"

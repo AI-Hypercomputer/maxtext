@@ -38,11 +38,11 @@ from maxtext.common.common_types import (
     DecoderBlockType,
     M3_SHARDING_PRESET_DEFAULT_ALIASES,
     validate_m3_sharding_preset_name,
-    FP8_QUANTIZATIONS_WITHOUT_GRADIENT_ACCUMULATION,
     ReorderStrategy,
     ShardMode,
     VisionEncoderBlockType,
     is_fp8_dtype,
+    is_fp8_without_gradient_accumulation,
     is_module_unquantized,
     moe_qwag_flag,
 )
@@ -10512,7 +10512,7 @@ class MaxTextConfig(
               " `elastic_max_per_device_batch_size` set), which `use_tunix_gradient_accumulation=True` does not support",
           ),
           (
-              steps_may_change and self.quantization in FP8_QUANTIZATIONS_WITHOUT_GRADIENT_ACCUMULATION,
+              steps_may_change and is_fp8_without_gradient_accumulation(self),
               "may change `gradient_accumulation_steps` on a resize (`constant_grad_accum`, or"
               " `elastic_max_per_device_batch_size` set), which FP8 quantization does not support",
           ),
@@ -10941,7 +10941,7 @@ class MaxTextConfig(
           " add, score function, gemma4 router norm) are second-order next to the quantization error."
           " Set `quantize_router_proj=False` to keep the projection in fp32."
       )
-    if self.quantization in FP8_QUANTIZATIONS_WITHOUT_GRADIENT_ACCUMULATION and self.gradient_accumulation_steps > 1:
+    if is_fp8_without_gradient_accumulation(self) and self.gradient_accumulation_steps > 1:
       raise ValueError("FP8 quantization is not compatible with gradient accumulation.")
     if self.engram_layers:
       if not self.hf_access_token or not self.tokenizer_path:

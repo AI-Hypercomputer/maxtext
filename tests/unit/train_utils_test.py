@@ -61,6 +61,7 @@ class MockConfig:
   base_output_directory: str = "gs://test-bucket/output"
   steps: int = 100
   quantization: str = ""
+  use_qwix_quantization: bool = False
   gradient_accumulation_steps: int = 1
   packing: bool = False
   dataset_type: str = "synthetic"
@@ -258,17 +259,34 @@ class TestValidateTrainConfig(unittest.TestCase):
     with self.assertRaises(AssertionError):
       validate_train_config(config)
 
-  def test_fp8_with_grad_accumulation_raises(self):
-    """Verifies AssertionError for fp8 quantization + gradient_accumulation_steps > 1."""
-    config = MockConfig(quantization="fp8", gradient_accumulation_steps=2)
-    with self.assertRaises(AssertionError):
-      validate_train_config(config)
+  def test_delayed_scaling_fp8_with_grad_accumulation_raises(self):
+    """Verifies AssertionError for delayed-scaling FP8 quantization + gradient_accumulation_steps > 1."""
+    for quantization in (
+        "fp8",
+        "nanoo_fp8",
+        "fp8_gpu",
+        "fp8_nanoo",
+        "te_fp8_delayedscaling",
+    ):
+      with self.subTest(quantization=quantization):
+        config = MockConfig(
+            quantization=quantization,
+            use_qwix_quantization=False,
+            gradient_accumulation_steps=2,
+        )
+        with self.assertRaises(AssertionError):
+          validate_train_config(config)
 
-  def test_nanoo_fp8_with_grad_accumulation_raises(self):
-    """Verifies AssertionError for nanoo_fp8 quantization + gradient_accumulation_steps > 1."""
-    config = MockConfig(quantization="nanoo_fp8", gradient_accumulation_steps=4)
-    with self.assertRaises(AssertionError):
-      validate_train_config(config)
+  def test_qwix_fp8_with_grad_accumulation_passes(self):
+    """Verifies no error for Qwix QtProvider FP8 modes with gradient_accumulation_steps > 1."""
+    for quantization in ("fp8", "fp8_e4m3", "fp8_e5m2", "fp8_full"):
+      with self.subTest(quantization=quantization):
+        config = MockConfig(
+            quantization=quantization,
+            use_qwix_quantization=True,
+            gradient_accumulation_steps=2,
+        )
+        validate_train_config(config)  # Should not raise
 
   def test_fp8_with_single_grad_accumulation_passes(self):
     """Verifies no error for fp8 with gradient_accumulation_steps=1."""
