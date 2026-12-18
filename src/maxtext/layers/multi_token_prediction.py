@@ -724,11 +724,8 @@ class MultiTokenPredictionBlock(nnx.Module):
           reduce_mhc=False,
       )
 
-      logits_logical_axes = (
-          "activation_embed_and_logits_batch",
-          "activation_length",
-          "activation_vocab",
-      )
+      vocab_parallel = cfg.lm_head_fsdp_as_vocab_tp and model_mode == MODEL_MODE_TRAIN
+      logits_logical_axes = sharding.lm_head_logical_axes(vocab_parallel)[2]
       mtp_logits = sharding.maybe_shard_with_logical(
           mtp_logits,
           logits_logical_axes,
@@ -737,7 +734,22 @@ class MultiTokenPredictionBlock(nnx.Module):
           debug_sharding=cfg.debug_sharding,
       )
 
-      mtp_xent = _cross_entropy_with_integer_labels(mtp_logits, rolled_target_ids)
+      if vocab_parallel:
+        one_hot_targets = sharding.vocab_parallel_one_hot(
+            rolled_target_ids,
+            cfg.vocab_size,
+            self.mesh,
+            logits_logical_axes,
+            cfg.shard_mode,
+        )
+        mtp_xent, _ = max_utils.cross_entropy_with_logits(
+            mtp_logits,
+            one_hot_targets,
+            z_loss=0.0,
+            residual_dtype=jnp.dtype(cfg.dtype) if cfg.ce_bf16_logits_residual else None,
+        )
+      else:
+        mtp_xent = _cross_entropy_with_integer_labels(mtp_logits, rolled_target_ids)
       mtp_xent = sharding.maybe_shard_with_logical(
           mtp_xent,
           ("activation_embed_and_logits_batch", "activation_length"),
