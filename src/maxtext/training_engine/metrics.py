@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import dataclasses
 import enum
 import os
 from typing import Any
@@ -25,8 +26,9 @@ from absl import logging
 import jax
 import jax.numpy as jnp
 from maxtext.configs import pyconfig
-from maxtext.training_engine import abstract_engine
-from maxtext.utils import max_logging, max_utils, maxtext_utils
+from maxtext.training_engine import engine_types
+from maxtext.utils import max_logging
+from maxtext.utils import max_utils
 import numpy as np
 
 
@@ -64,7 +66,7 @@ def _has_numeric_dtype(val: Any) -> bool:
 
 def _validate_metric(name: str, metric: Any) -> None:
   """Validates that a metric has an allowable numeric type and shape."""
-  if isinstance(metric, abstract_engine.WeightedMetric):
+  if engine_types.is_weighted_metric(metric):
     sum_val = metric.unreduced_sum
     denom_val = metric.denominator
     if not isinstance(sum_val, _ALLOWED_SCALAR_ARRAY_TYPES):
@@ -137,8 +139,8 @@ def _stack_microbatches(existing: jax.Array | None, items: list[Any]) -> jax.Arr
 
 def _validate_joins_recorded(
     name: str,
-    metric: abstract_engine.WeightedMetric,
-    recorded: abstract_engine.WeightedMetric,
+    metric: engine_types.WeightedMetricLike,
+    recorded: engine_types.WeightedMetricLike,
     *,
     recorded_is_flushed: bool,
 ) -> None:
@@ -163,11 +165,13 @@ def _validate_joins_recorded(
   """
   # Exact class match: subclasses must not mix with base WeightedMetric.
   if type(metric) is not type(recorded):  # pylint: disable=unidiomatic-typecheck
-    raise TypeError(
-        f"Metric '{name}' was previously recorded as {type(recorded).__name__},"
-        f" cannot record as {type(metric).__name__}."
-    )
-  if type(metric) is abstract_engine.WeightedMetric:  # pylint: disable=unidiomatic-typecheck
+    recorded_name = type(recorded).__name__
+    metric_name = type(metric).__name__
+    if recorded_name == metric_name:
+      recorded_name = f"{type(recorded).__module__}.{type(recorded).__qualname__}"
+      metric_name = f"{type(metric).__module__}.{type(metric).__qualname__}"
+    raise TypeError(f"Metric '{name}' was previously recorded as {recorded_name}," f" cannot record as {metric_name}.")
+  if engine_types.is_plain_weighted_metric(metric):
     # Flushed through `_concat_1d`, which ravels items of any shape.
     return
   for field, value, recorded_value in (
@@ -212,14 +216,14 @@ class MetricsRecorder:
       max_buffered_steps: How many completed step buffers to retain; older ones are evicted
         as new steps start. Zero or less retains everything.
     """
-    self._metrics_buffer: list[abstract_engine.MetricsBuffer] = []
+    self._metrics_buffer: list[engine_types.MetricsBuffer] = []
     # Items recorded but not yet materialized, per live buffer. Keyed by the buffer object's
     # identity rather than its step id: `buffer_metrics` only compares against the newest
     # buffer, so the history may hold two buffers with the same id (e.g. if steps repeat or
     # are non-contiguous), and each must retain its own distinct pending items. Every place
     # a buffer leaves `_metrics_buffer` drops its key, so an identity is never reused while
     # an entry exists.
-    self._pending_weighted: dict[int, dict[str, list[abstract_engine.WeightedMetric]]] = {}
+    self._pending_weighted: dict[int, dict[str, list[engine_types.WeightedMetricLike]]] = {}
     self._pending_scalar: dict[int, dict[str, list[Any]]] = {}
     self._mode = mode
     self._max_buffered_steps = max_buffered_steps
@@ -229,7 +233,7 @@ class MetricsRecorder:
       self,
       train_step: int,
       name: str,
-      metric: abstract_engine.WeightedMetric | jax.Array | float | int | None = None,
+      metric: engine_types.WeightedMetricLike | jax.Array | float | int | None = None,
       aggregation_fn: Callable[[jax.Array], Any] | None = None,
   ) -> None:
     """Buffers a metric for the given train step (host-side; no device work until flush).
@@ -247,7 +251,7 @@ class MetricsRecorder:
     _validate_metric(name, metric)
 
     if not self._metrics_buffer or self._metrics_buffer[-1].id != train_step:
-      new_buffer = abstract_engine.MetricsBuffer(id=train_step, mode=self._mode)
+      new_buffer = engine_types.MetricsBuffer(id=train_step, mode=self._mode)
       self._metrics_buffer.append(new_buffer)
       self._evict_old_buffers()
 
@@ -282,7 +286,7 @@ class MetricsRecorder:
   def _record_metric(
       self,
       name: str,
-      metric: abstract_engine.WeightedMetric | jax.Array | float | int,
+      metric: engine_types.WeightedMetricLike | jax.Array | float | int,
       aggregation_fn: Callable[[jax.Array], Any] | None = None,
   ) -> None:
     """Records a metric into the step's pending Python list without launching XLA kernels.
@@ -297,7 +301,8 @@ class MetricsRecorder:
 
     # Every conflict is rejected before the buffer or the pending lists change, so a rejected
     # item leaves the step's other metrics flushable.
-    if isinstance(metric, abstract_engine.WeightedMetric):
+    is_weighted = engine_types.is_weighted_metric(metric)
+    if is_weighted:
       if name in self._pending_scalar.get(key, {}) or name in buffer.scalar_metrics:
         raise TypeError(f"Metric '{name}' was previously recorded as a scalar metric, cannot record as WeightedMetric.")
       pending = self._pending_weighted.get(key, {}).get(name)
@@ -310,12 +315,12 @@ class MetricsRecorder:
     if aggregation_fn is not None:
       buffer.aggregation_fns[name] = aggregation_fn
 
-    if isinstance(metric, abstract_engine.WeightedMetric):
+    if is_weighted:
       self._pending_weighted.setdefault(key, {}).setdefault(name, []).append(metric)
     else:
       self._pending_scalar.setdefault(key, {}).setdefault(name, []).append(metric)
 
-  def _flush_buffer(self, buffer: abstract_engine.MetricsBuffer) -> None:
+  def _flush_buffer(self, buffer: engine_types.MetricsBuffer) -> None:
     """Materializes pending Python lists into JAX arrays on `buffer`.
 
     All-or-nothing: every pending item is converted first, and `buffer` and the pending
@@ -332,23 +337,23 @@ class MetricsRecorder:
     if not pending_w and not pending_s:
       return
 
-    new_weighted: dict[str, abstract_engine.WeightedMetric] = {}
+    new_weighted: dict[str, engine_types.WeightedMetricLike] = {}
     for name, items in (pending_w or {}).items():
       existing = buffer.weighted_metrics.get(name)
       # The live items carry the concrete type and eps/min_denom bounds. `_record_metric`
       # only admits items of one exact type per name (and, for subclasses, one
       # per-micro-batch shape), so `existing` and every item match `template`.
       template = items[0]
-      if type(template) is abstract_engine.WeightedMetric:  # pylint: disable=unidiomatic-typecheck
+      if engine_types.is_plain_weighted_metric(template):
         prefix = [existing] if existing is not None else []
-        new_weighted[name] = abstract_engine.WeightedMetric(
+        new_weighted[name] = dataclasses.replace(
+            template,
             unreduced_sum=_concat_1d([m.unreduced_sum for m in prefix + items]),
             denominator=_concat_1d([m.denominator for m in prefix + items]),
-            eps=template.eps,
-            min_denom=template.min_denom,
         )
       else:
-        new_weighted[name] = template.replace(
+        new_weighted[name] = dataclasses.replace(
+            template,
             unreduced_sum=_stack_microbatches(
                 existing.unreduced_sum if existing is not None else None,
                 [m.unreduced_sum for m in items],
@@ -370,7 +375,7 @@ class MetricsRecorder:
     self._pending_weighted.pop(key, None)
     self._pending_scalar.pop(key, None)
 
-  def get_metrics_history(self, clear_cache: bool = True) -> list[abstract_engine.MetricsBuffer]:
+  def get_metrics_history(self, clear_cache: bool = True) -> list[engine_types.MetricsBuffer]:
     """Returns every cached step buffer and optionally clears the metrics cache.
 
     The engine's own `get_metrics` returns only the most recent buffer, per the trainer
@@ -393,7 +398,7 @@ class MetricsRecorder:
       self._pending_scalar.clear()
     return metrics_to_return
 
-  def get_step_metrics(self, step: int) -> abstract_engine.MetricsBuffer | None:
+  def get_step_metrics(self, step: int) -> engine_types.MetricsBuffer | None:
     """Returns the latest flushed metrics buffer if its ID matches `step`.
 
     Args:
@@ -450,7 +455,17 @@ class MetricsLogger:
       return
     max_utils.add_text_to_summary_writer("num_model_parameters", str(num_model_parameters), self._tb_writer)
     max_utils.add_text_to_summary_writer("libtpu_init_args", os.getenv("LIBTPU_INIT_ARGS", ""), self._tb_writer)
-    maxtext_utils.add_config_to_summary_writer(self._config, self._tb_writer)
+    if jax.process_index() == 0:
+      if hasattr(self._config, "get_keys"):
+        config_dict = self._config.get_keys()
+      elif hasattr(self._config, "model_dump"):
+        config_dict = self._config.model_dump()
+      else:
+        config_dict = dict(self._config)
+      for key, value in config_dict.items():
+        if key in pyconfig.KEYS_NO_LOGGING:
+          continue
+        max_utils.add_text_to_summary_writer(key, str(value), self._tb_writer)
 
   def _log_metrics(self, step: int, metrics: dict[str, Any], mode: Mode) -> None:
     """Logs the metrics to the console.
@@ -478,7 +493,7 @@ class MetricsLogger:
             loss,
         )
 
-  def write_metrics(self, metrics: abstract_engine.MetricsBuffer, mode: Mode = Mode.TRAIN) -> None:
+  def write_metrics(self, metrics: engine_types.MetricsBuffer, mode: Mode = Mode.TRAIN) -> None:
     """Write metrics to the console and TensorBoard.
 
     Args:
@@ -513,7 +528,7 @@ class MetricsLogger:
       )
       self._tb_writer.flush()
 
-  def process_metrics(self, metrics: abstract_engine.MetricsBuffer) -> dict[str, Any]:
+  def process_metrics(self, metrics: engine_types.MetricsBuffer) -> dict[str, Any]:
     """Reduction and processing pipeline for MetricsBuffer.
 
     Unpacks on-device weighted metrics by invoking safe compute(), extracts

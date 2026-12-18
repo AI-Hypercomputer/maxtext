@@ -34,6 +34,7 @@ from flax.core.spmd import logical_axis_rules
 import jax
 from jax.experimental.layout import Format
 import jax.numpy as jnp
+from maxtext import weights
 from maxtext.common import common_types
 from maxtext.common import train_state_nnx
 from maxtext.configs import pyconfig
@@ -49,6 +50,7 @@ from maxtext.optimizers import optimizers
 from maxtext.trainers.pre_train import train as maxtext_train
 from maxtext.training_engine import abstract_engine
 from maxtext.training_engine import checkpointing
+from maxtext.training_engine import engine_types
 from maxtext.training_engine import inflight_throttler
 from maxtext.training_engine import metrics as metrics_module
 from maxtext.training_engine import micro_step_profiler as profiler_module
@@ -57,14 +59,13 @@ from maxtext.utils import maxtext_utils
 from maxtext.utils import model_creation_utils
 from maxtext.utils import sharding
 from maxtext.utils import train_utils
-from maxtext import weights
 import numpy as np
 from orbax.checkpoint import v1 as ocp
 
 # `id` of the empty buffer `get_metrics` returns when no metrics have been recorded.
 # Mirrors Tunix's `PeftTrainer.get_metrics`, which returns `MetricsBuffer(id=-1)` in the
 # same situation. Real buffers are identified by their train step, so this cannot collide.
-EMPTY_METRICS_BUFFER_ID = -1
+EMPTY_METRICS_BUFFER_ID = engine_types.EMPTY_METRICS_BUFFER_ID
 
 # Key under which `nnx.split(TrainStateNNX(...))` stores the model's own state.
 _MODEL_STATE_KEY = "model"
@@ -83,7 +84,7 @@ _DEVICE_MEMORY_KIND = "device"
 
 # The kernels an update is made of, in the order a step runs them. `compile_kernels()` is
 # keyed by these, and so is the ahead-of-time entry point in `maxtext_engine_compile`.
-KERNEL_NAMES = ("fwd_bwd", "accumulate", "update")
+KERNEL_NAMES = engine_types.KERNEL_NAMES
 
 
 def _is_jax_dynamic(value: Any) -> bool:
@@ -358,30 +359,61 @@ def _zero1_sharding(mesh: Any, aval: Any, base: jax.sharding.NamedSharding | Non
   return None if target == base else target
 
 
-def _normalize_loss_output(out: Any, has_aux: bool) -> abstract_engine.LossOutput:
-  """Normalizes whatever a loss function returned a `LossOutput`.
+def _to_tunix_weighted_metric(value: Any) -> Any:
+  """Converts plain `engine_types.WeightedMetric` to `abstract_engine.WeightedMetric`.
 
-  Shared by the training and evaluation kernels.
+  Preserves `abstract_engine.WeightedMetric` and all `WeightedMetric` subclasses
+  (both Tunix and MaxText) untouched. Inspects Python types only so it is safe
+  during `jax.jit` tracing.
+  """
+  if type(value) is engine_types.WeightedMetric:  # pylint: disable=unidiomatic-typecheck
+    return abstract_engine.WeightedMetric(
+        unreduced_sum=value.unreduced_sum,
+        denominator=value.denominator,
+        eps=value.eps,
+        min_denom=value.min_denom,
+    )
+  return value
+
+
+def _normalize_aux_metrics(aux: Mapping[str, Any]) -> dict[str, Any]:
+  """Normalizes plain `engine_types.WeightedMetric` entries in an aux dict."""
+  return {
+      key: (_normalize_aux_metrics(value) if isinstance(value, dict) else _to_tunix_weighted_metric(value))
+      for key, value in aux.items()
+  }
+
+
+def _normalize_loss_output(out: Any, has_aux: bool) -> abstract_engine.LossOutput:
+  """Normalizes whatever a loss function returned into `abstract_engine.LossOutput`.
+
+  Shared by the training and evaluation kernels. Accepts both `abstract_engine`
+  (Tunix) and `engine_types` (MaxText) `LossOutput`/`WeightedMetric` instances
+  as well as 2-element `(loss, aux)` tuples.
 
   Args:
     out: The loss function's return value.
-    has_aux: Whether the caller considers a 2-tuple's second element to be auxiliary
-      output worth recording.
+    has_aux: Whether the caller considers a 2-tuple's second element to be
+      auxiliary output worth recording.
 
   Returns:
-    The equivalent `LossOutput`.
+    The equivalent `abstract_engine.LossOutput`.
 
   Raises:
     TypeError: If `out` matches none of the accepted shapes.
   """
-  if isinstance(out, abstract_engine.LossOutput):
-    return out
-  if isinstance(out, abstract_engine.WeightedMetric):
-    return abstract_engine.LossOutput(primary_loss=out, aux_metrics={})
+  if isinstance(out, (abstract_engine.LossOutput, engine_types.LossOutput)):
+    aux_metrics = _normalize_aux_metrics(out.aux_metrics) if isinstance(out.aux_metrics, Mapping) else out.aux_metrics
+    return abstract_engine.LossOutput(
+        primary_loss=_to_tunix_weighted_metric(out.primary_loss),
+        aux_metrics=aux_metrics,
+    )
+  if isinstance(out, abstract_engine.WeightedMetric) or engine_types.is_weighted_metric(out):
+    return abstract_engine.LossOutput(primary_loss=_to_tunix_weighted_metric(out), aux_metrics={})
   if isinstance(out, (tuple, list)) and len(out) == 2:
     loss_val, aux = out
-    if isinstance(loss_val, abstract_engine.WeightedMetric):
-      primary_loss = loss_val
+    if isinstance(loss_val, abstract_engine.WeightedMetric) or engine_types.is_weighted_metric(loss_val):
+      primary_loss = _to_tunix_weighted_metric(loss_val)
     elif isinstance(aux, dict) and "xent_sum" in aux and "total_weights" in aux:
       # `maxtext_train.loss_fn` (`src/maxtext/trainers/pre_train/train.py`) is shared with the
       # `pre_train` loop, where `aux["moe_lb_loss"]`, `aux["indexer_loss"]`, and
@@ -404,9 +436,10 @@ def _normalize_loss_output(out: Any, has_aux: bool) -> abstract_engine.LossOutpu
           "WeightedMetric, or second element to be a dict containing 'xent_sum' and 'total_weights'."
       )
 
+    aux_metrics = _normalize_aux_metrics(aux) if (has_aux and isinstance(aux, dict)) else {}
     return abstract_engine.LossOutput(
         primary_loss=primary_loss,
-        aux_metrics=aux if (has_aux and isinstance(aux, dict)) else {},
+        aux_metrics=aux_metrics,
     )
   raise TypeError(
       f"Unsupported return type from loss function: {type(out)}. "
@@ -752,7 +785,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     self._micro_step_count = 0
     # Every micro step this run has ever folded in across optimizer steps.
     self._total_micro_steps = 0
-    self._cached_losses: list[abstract_engine.WeightedMetric | jax.Array] = []
+    self._cached_losses: list[engine_types.WeightedMetricLike | jax.Array] = []
     # `create_training_optimizer` returns a raw optax GradientTransformation. `TrainStateNNX.apply_gradients`
     # calls `optimizer.update(model, grads)`, which is the nnx.Optimizer signature, and
     # `checkpointing.CheckpointState` expects an nnx.Optimizer too, so wrap it here. `wrt=nnx.Param`
@@ -2056,7 +2089,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     # Metrics are buffered locally and emitted after the corresponding `update()`.
     self._throttler.add_computation(computation=loss, metrics=None)
 
-    if isinstance(loss, abstract_engine.WeightedMetric):
+    if engine_types.is_weighted_metric(loss):
       self.record_metrics("loss", loss)
 
     if isinstance(aux, dict):
@@ -2069,7 +2102,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     self._accumulated_denominator = acc_denom
     self._micro_step_count += 1
     self._total_micro_steps += 1
-    return loss.unreduced_sum if isinstance(loss, abstract_engine.WeightedMetric) else loss
+    return loss.unreduced_sum if engine_types.is_weighted_metric(loss) else loss
 
   @_profiled_step("update")
   def update(self) -> int:
@@ -2096,7 +2129,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     if not self._config.skip_step_on_spikes:
       mean_loss = None
     elif self._cached_losses:
-      loss_values = [l.compute() if isinstance(l, abstract_engine.WeightedMetric) else l for l in self._cached_losses]
+      loss_values = [l.compute() if engine_types.is_weighted_metric(l) else l for l in self._cached_losses]
       mean_loss = jnp.mean(jnp.stack(loss_values)) if len(loss_values) > 1 else loss_values[0]
     else:
       mean_loss = jnp.array(0.0)
@@ -2169,7 +2202,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
 
     self._throttler.add_computation(computation=loss, metrics=None)
 
-    if isinstance(loss, abstract_engine.WeightedMetric):
+    if engine_types.is_weighted_metric(loss):
       self.record_metrics("loss", loss, mode=metrics_module.Mode.EVAL)
     else:
       logging.warning("Eval loss is not a WeightedMetric, so it will not be logged. Got %s.", type(loss).__name__)
@@ -2369,7 +2402,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
   def record_metrics(
       self,
       name: str,
-      metric: abstract_engine.WeightedMetric | jax.Array | float | int | dict[str, Any],
+      metric: engine_types.WeightedMetricLike | jax.Array | float | int | dict[str, Any],
       aggregation_fn: Callable[[jax.Array], Any] | None = None,
       mode: metrics_module.Mode = metrics_module.Mode.TRAIN,
   ) -> None:
@@ -2396,6 +2429,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
               mode=mode,
           )
     else:
+      metric = _to_tunix_weighted_metric(metric)
       if mode == metrics_module.Mode.TRAIN:
         self._metrics_recorder.buffer_metrics(
             train_step=self.train_step,

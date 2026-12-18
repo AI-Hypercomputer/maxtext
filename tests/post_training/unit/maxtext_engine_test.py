@@ -19,10 +19,12 @@
 import contextlib
 import dataclasses
 import functools
+import json
 import os
+import subprocess
 import sys
 import types
-from typing import Any
+from typing import Any, NamedTuple
 from unittest import mock
 
 from absl.testing import absltest
@@ -40,8 +42,10 @@ from maxtext.integration.tunix import tunix_adapter
 from maxtext.optimizers import optimizers
 from maxtext.training_engine import abstract_engine
 from maxtext.training_engine import checkpointing
+from maxtext.training_engine import engine_types
 from maxtext.training_engine import maxtext_engine
 from maxtext.training_engine import metrics as metrics_module
+from maxtext.utils import max_utils
 from maxtext.utils import maxtext_utils
 from tests.utils.test_helpers import get_test_config_path
 import numpy as np
@@ -158,6 +162,67 @@ class _StructuredWeightedMetric(abstract_engine.WeightedMetric):
     if self.min_denom is not None:
       denom = max(denom, self.min_denom)
     return total_c_xy / denom if denom else 0.0
+
+
+@struct.dataclass
+class _MaxTextWeightedMetricSubclass(engine_types.WeightedMetric):
+  """MaxText WeightedMetric subclass with an extra static field for preservation checks."""
+
+  tag: str = struct.field(default="maxtext", pytree_node=False)
+
+  def custom_summary(self) -> float:
+    return float(np.asarray(self.unreduced_sum).sum())
+
+
+class _NamedTupleWeightedMetric(NamedTuple):
+  """Non-dataclass WeightedMetricLike implementation (should be rejected by structural check)."""
+
+  unreduced_sum: jax.Array
+  denominator: jax.Array
+  eps: float | None = None
+  min_denom: float | None = None
+
+  def compute(self) -> jax.Array:
+    return self.unreduced_sum / self.denominator
+
+
+class _PlainClassWeightedMetric:
+  """Plain Python object implementing WeightedMetricLike without @dataclass."""
+
+  def __init__(self, unreduced_sum: jax.Array, denominator: jax.Array):
+    self.unreduced_sum = unreduced_sum
+    self.denominator = denominator
+    self.eps = None
+    self.min_denom = None
+
+  def compute(self) -> jax.Array:
+    return self.unreduced_sum / self.denominator
+
+
+@dataclasses.dataclass
+class _NonInitWeightedMetric:
+  """Dataclass whose `unreduced_sum` is `init=False`, incompatible with `dataclasses.replace`."""
+
+  denominator: jax.Array
+  unreduced_sum: jax.Array = dataclasses.field(init=False, default_factory=lambda: jnp.array(1.0))
+  eps: float | None = None
+  min_denom: float | None = None
+
+  def compute(self) -> jax.Array:
+    return self.unreduced_sum / self.denominator
+
+
+@struct.dataclass
+class _StandaloneCustomWeightedMetric:
+  """Custom dataclass implementing WeightedMetricLike without inheriting from WeightedMetric."""
+
+  unreduced_sum: jax.Array
+  denominator: jax.Array
+  eps: float | None = struct.field(default=None, pytree_node=False)
+  min_denom: float | None = struct.field(default=None, pytree_node=False)
+
+  def compute(self) -> jax.Array:
+    return self.unreduced_sum / self.denominator
 
 
 def _nested_tuples(value):
@@ -2775,6 +2840,8 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.assertIs(abstract_engine.WeightedMetric, sft_utils.WeightedMetric)
     self.assertIs(abstract_engine.TrainerPayload, datatypes.TrainerPayload)
     self.assertIs(abstract_engine.RLTrainerPayload, datatypes.RLTrainerPayload)
+    self.assertIs(abstract_engine.MetricsBuffer, engine_types.MetricsBuffer)
+    self.assertIs(abstract_engine.TrainingConfig, engine_types.TrainingConfig)
 
     tunix_metric = sft_utils.WeightedMetric(unreduced_sum=jnp.array(4.0), denominator=jnp.array(2.0))
     self.assertIsInstance(tunix_metric, abstract_engine.WeightedMetric)
@@ -2798,6 +2865,425 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     )
     self.assertIsInstance(rl_payload, abstract_engine.TrainerPayload)
     self.assertIsInstance(rl_payload, abstract_engine.RLTrainerPayload)
+
+  def test_engine_types_weighted_metric_compute_matches_tunix_and_handles_zero_denom(
+      self,
+  ):
+    """`engine_types.WeightedMetric` matches Tunix bounds ordering and zeroes 0/0 without NaN."""
+    cases = [
+        (6.0, 3.0, None, None, 2.0),
+        (6.0, 2.0, 1.0, None, 2.0),
+        (6.0, 1.0, None, 4.0, 1.5),
+        # `eps` is added before `min_denom` clamping: max(1.0 + 1.5, 2.0) == 2.5.
+        (5.0, 1.0, 1.5, 2.0, 2.0),
+        (5.0, 0.2, 0.3, 2.0, 2.5),
+        # Zero denominator (and zero after eps) returns 0.0 instead of NaN/Inf.
+        (5.0, 0.0, None, None, 0.0),
+        (5.0, 0.0, 0.0, None, 0.0),
+        (5.0, -0.5, 0.5, None, 0.0),
+    ]
+    for total, count, eps, min_denom, expected in cases:
+      with self.subTest(total=total, count=count, eps=eps, min_denom=min_denom):
+        mt_metric = engine_types.WeightedMetric(
+            unreduced_sum=jnp.array(total, dtype=jnp.float32),
+            denominator=jnp.array(count, dtype=jnp.float32),
+            eps=eps,
+            min_denom=min_denom,
+        )
+        tunix_metric = sft_utils.WeightedMetric(
+            unreduced_sum=jnp.array(total, dtype=jnp.float32),
+            denominator=jnp.array(count, dtype=jnp.float32),
+            eps=eps,
+            min_denom=min_denom,
+        )
+        mt_val = float(mt_metric.compute())
+        tunix_val = float(tunix_metric.compute())
+        self.assertTrue(np.isfinite(mt_val))
+        self.assertAlmostEqual(mt_val, expected, places=5)
+        self.assertAlmostEqual(mt_val, tunix_val, places=6)
+        self.assertAlmostEqual(
+            float(mt_metric.compute_scale()),
+            float(tunix_metric.compute_scale()),
+            places=6,
+        )
+
+  def test_weighted_metric_structural_predicates(self):
+    """`is_weighted_metric` and `is_plain_weighted_metric` classify plain, subclass, and class objects."""
+    plain_mt = engine_types.WeightedMetric(unreduced_sum=jnp.array(2.0), denominator=jnp.array(1.0))
+    plain_tunix = sft_utils.WeightedMetric(unreduced_sum=jnp.array(2.0), denominator=jnp.array(1.0))
+    sub_mt = _MaxTextWeightedMetricSubclass(  # pylint: disable=unexpected-keyword-arg
+        unreduced_sum=jnp.array([1.0, 2.0]), denominator=jnp.array([1.0, 1.0])
+    )
+    sub_tunix = _StructuredWeightedMetric.from_arrays(np.array([0.1, 0.9]), np.array([0.2, 0.8]))
+
+    self.assertTrue(engine_types.is_weighted_metric(plain_mt))
+    self.assertTrue(engine_types.is_plain_weighted_metric(plain_mt))
+    self.assertTrue(engine_types.is_weighted_metric(plain_tunix))
+    self.assertTrue(engine_types.is_plain_weighted_metric(plain_tunix))
+
+    self.assertTrue(engine_types.is_weighted_metric(sub_mt))
+    self.assertFalse(engine_types.is_plain_weighted_metric(sub_mt))
+    self.assertTrue(engine_types.is_weighted_metric(sub_tunix))
+    self.assertFalse(engine_types.is_plain_weighted_metric(sub_tunix))
+
+    # Class objects (not instances), non-dataclasses, init=False dataclasses, and
+    # incomplete objects must be rejected so `MetricsRecorder._flush_buffer` never fails later.
+    named_tuple_metric = _NamedTupleWeightedMetric(unreduced_sum=jnp.array(2.0), denominator=jnp.array(1.0))
+    for non_instance in (
+        engine_types.WeightedMetric,
+        sft_utils.WeightedMetric,
+        _StructuredWeightedMetric,
+        jnp.array(1.0),
+        named_tuple_metric,
+        _PlainClassWeightedMetric(unreduced_sum=jnp.array(2.0), denominator=jnp.array(1.0)),
+        _NonInitWeightedMetric(denominator=jnp.array(1.0)),
+        types.SimpleNamespace(
+            unreduced_sum=jnp.array(1.0),
+            denominator=jnp.array(1.0),
+            eps=None,
+            min_denom=None,
+        ),
+        types.SimpleNamespace(
+            unreduced_sum=jnp.array(1.0),
+            denominator=jnp.array(1.0),
+            eps=None,
+            min_denom=None,
+            compute=123,
+        ),
+    ):
+      self.assertFalse(engine_types.is_weighted_metric(non_instance))
+      self.assertFalse(engine_types.is_plain_weighted_metric(non_instance))
+
+    with self.assertRaisesRegex(TypeError, "Unsupported return type"):
+      maxtext_engine._normalize_loss_output(named_tuple_metric, has_aux=False)
+
+    # Standalone custom dataclasses (not inheriting from WeightedMetric) are
+    # valid weighted metrics but must NOT be classified as plain (they stack along axis 0).
+    standalone_custom = _StandaloneCustomWeightedMetric(
+        unreduced_sum=jnp.array([1.0, 2.0]), denominator=jnp.array([1.0, 1.0])
+    )
+    self.assertTrue(engine_types.is_weighted_metric(standalone_custom))
+    self.assertFalse(engine_types.is_plain_weighted_metric(standalone_custom))
+
+    standalone_recorder = metrics_module.MetricsRecorder()
+    for i in range(2):
+      standalone_recorder.buffer_metrics(
+          train_step=0,
+          name="standalone",
+          metric=_StandaloneCustomWeightedMetric(
+              unreduced_sum=jnp.array([1.0 + i, 2.0 + i], dtype=jnp.float32),
+              denominator=jnp.array([1.0, 1.0], dtype=jnp.float32),
+          ),
+      )
+    standalone_buf = standalone_recorder.get_step_metrics(0)
+    self.assertIs(
+        type(standalone_buf.weighted_metrics["standalone"]),
+        _StandaloneCustomWeightedMetric,
+    )
+    self.assertEqual(standalone_buf.weighted_metrics["standalone"].unreduced_sum.shape, (2, 2))
+
+  def test_metrics_recorder_handles_engine_types_plain_and_subclassed_metrics(
+      self,
+  ):
+    """MetricsRecorder flattens plain MaxText metrics, stacks subclasses, and forbids cross-framework mixing."""
+    recorder = metrics_module.MetricsRecorder()
+    for i in range(2):
+      recorder.buffer_metrics(
+          train_step=0,
+          name="plain_mt",
+          metric=engine_types.WeightedMetric(
+              unreduced_sum=jnp.array(2.0 * (i + 1)),
+              denominator=jnp.array(1.0),
+              eps=1e-6,
+              min_denom=0.5,
+          ),
+      )
+      recorder.buffer_metrics(
+          train_step=0,
+          name="sub_mt",
+          metric=_MaxTextWeightedMetricSubclass(  # pylint: disable=unexpected-keyword-arg
+              unreduced_sum=jnp.array([1.0 + i, 2.0 + i], dtype=jnp.float32),
+              denominator=jnp.array([1.0, 1.0], dtype=jnp.float32),
+              eps=1e-5,
+              min_denom=0.25,
+              tag="custom_tag",
+          ),
+      )
+
+    with self.assertRaisesRegex(
+        TypeError,
+        r"previously recorded as .*engine_types\.WeightedMetric, cannot record"
+        r" as .*tunix\.sft\.utils\.WeightedMetric",
+    ):
+      recorder.buffer_metrics(
+          train_step=0,
+          name="plain_mt",
+          metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array(1.0), denominator=jnp.array(1.0)),
+      )
+
+    buf = recorder.get_step_metrics(0)
+    self.assertIsNotNone(buf)
+    plain = buf.weighted_metrics["plain_mt"]
+    self.assertIs(type(plain), engine_types.WeightedMetric)
+    self.assertEqual(plain.eps, 1e-6)
+    self.assertEqual(plain.min_denom, 0.5)
+    np.testing.assert_array_equal(plain.unreduced_sum, [2.0, 4.0])
+    np.testing.assert_array_equal(plain.denominator, [1.0, 1.0])
+
+    sub = buf.weighted_metrics["sub_mt"]
+    self.assertIs(type(sub), _MaxTextWeightedMetricSubclass)
+    self.assertEqual(sub.tag, "custom_tag")
+    self.assertEqual(sub.eps, 1e-5)
+    self.assertEqual(sub.min_denom, 0.25)
+    self.assertEqual(sub.unreduced_sum.shape, (2, 2))
+    self.assertAlmostEqual(sub.custom_summary(), 8.0)
+
+  def test_normalize_loss_output_accepts_maxtext_and_tunix_and_preserves_subclasses(
+      self,
+  ):
+    """`_normalize_loss_output` converts plain `engine_types.WeightedMetric` and keeps subclasses intact."""
+    plain_mt = engine_types.WeightedMetric(
+        unreduced_sum=jnp.array(6.0),
+        denominator=jnp.array(2.0),
+        eps=1e-4,
+        min_denom=0.1,
+    )
+    sub_mt = _MaxTextWeightedMetricSubclass(  # pylint: disable=unexpected-keyword-arg
+        unreduced_sum=jnp.array([1.0, 2.0]),
+        denominator=jnp.array([1.0, 1.0]),
+        tag="keep_me",
+    )
+    sub_tunix = _StructuredWeightedMetric.from_arrays(np.array([0.1, 0.9]), np.array([0.2, 0.8]))
+
+    loss_out = engine_types.LossOutput(
+        primary_loss=plain_mt,
+        aux_metrics={
+            "nested": {
+                "plain_mt": engine_types.WeightedMetric(
+                    unreduced_sum=jnp.array(9.0),
+                    denominator=jnp.array(3.0),
+                    eps=1e-3,
+                ),
+                "sub_mt": sub_mt,
+                "sub_tunix": sub_tunix,
+            },
+            "scalar": jnp.array(1.25),
+        },
+    )
+    normalized = maxtext_engine._normalize_loss_output(loss_out, has_aux=False)
+    self.assertIsInstance(normalized, abstract_engine.LossOutput)
+    self.assertIs(type(normalized.primary_loss), abstract_engine.WeightedMetric)
+    self.assertEqual(normalized.primary_loss.eps, 1e-4)
+    self.assertEqual(normalized.primary_loss.min_denom, 0.1)
+    self.assertIs(
+        type(normalized.aux_metrics["nested"]["plain_mt"]),
+        abstract_engine.WeightedMetric,
+    )
+    self.assertEqual(normalized.aux_metrics["nested"]["plain_mt"].eps, 1e-3)
+    self.assertIs(normalized.aux_metrics["nested"]["sub_mt"], sub_mt)
+    self.assertIs(normalized.aux_metrics["nested"]["sub_tunix"], sub_tunix)
+    np.testing.assert_allclose(normalized.aux_metrics["scalar"], 1.25)
+
+    # Bare and 2-tuple returns preserve subclasses and convert plain engine_types.WeightedMetric.
+    bare_sub = maxtext_engine._normalize_loss_output(sub_mt, has_aux=False)
+    self.assertIs(bare_sub.primary_loss, sub_mt)
+    tuple_out = maxtext_engine._normalize_loss_output((plain_mt, {"aux_mt": plain_mt}), has_aux=True)
+    self.assertIs(type(tuple_out.primary_loss), abstract_engine.WeightedMetric)
+    self.assertIs(type(tuple_out.aux_metrics["aux_mt"]), abstract_engine.WeightedMetric)
+    tuple_no_aux = maxtext_engine._normalize_loss_output((plain_mt, {"aux_mt": plain_mt}), has_aux=False)
+    self.assertEqual(tuple_no_aux.aux_metrics, {})
+
+  def test_engine_step_and_eval_with_engine_types_weighted_metric(self):
+    """`fwd_bwd`, `update(skip_step_on_spikes=True)`, and `eval_step` handle `engine_types.WeightedMetric`."""
+    mesh = self.mock_from_pretrained.return_value[1]
+    for metric_cls in (
+        engine_types.WeightedMetric,
+        _MaxTextWeightedMetricSubclass,
+    ):
+      with self.subTest(metric_cls=metric_cls.__name__):
+        self.mock_from_pretrained.return_value = (DummyNNXModel(), mesh)
+        cfg = self.setup_config(
+            skip_step_on_spikes=True,
+            skip_step_interval=6,
+            skip_step_scaling_factor=6.0,
+        )
+        real_tx = maxtext_engine.optimizers.get_optimizer(cfg, lambda step: jnp.array(0.01))
+        with mock.patch.object(
+            maxtext_engine.train_utils,
+            "create_training_optimizer",
+            return_value=(lambda step: jnp.array(0.01), real_tx),
+        ):
+          t = maxtext_engine.MaxTextTrainingEngine(cfg)
+
+        def _loss_fn(model, *_args, _cls=metric_cls, **_kwargs):
+          return engine_types.LossOutput(
+              primary_loss=_cls(
+                  unreduced_sum=jnp.sum(model.weights[...]) * 4.0,
+                  denominator=jnp.array(2.0),
+              ),
+              aux_metrics={
+                  "kl": _cls(unreduced_sum=jnp.array(6.0), denominator=jnp.array(3.0)),
+              },
+          )
+
+        t.with_loss_fn(_loss_fn)
+        unreduced = t.fwd_bwd(DummyPayload())
+        self.assertIsInstance(unreduced, jax.Array)
+        self.assertAlmostEqual(float(unreduced), 12.0, places=4)
+        self.assertEqual(t.update(), 1)
+
+        train_buf = t.get_metrics(clear_cache=True)
+        self.assertIn("loss", train_buf.weighted_metrics)
+        self.assertIn("kl", train_buf.weighted_metrics)
+        self.assertAlmostEqual(
+            float(train_buf.weighted_metrics["kl"].compute().item()),
+            2.0,
+            places=4,
+        )
+
+        t._throttler.wait_for_all()
+        with mock.patch.object(t._metrics_logger, "write_metrics") as write_metrics:
+          with t.eval_context():
+            t.eval_step(DummyPayload())
+        write_metrics.assert_called_once()
+        eval_buf = write_metrics.call_args.args[0]
+        self.assertIn("loss", eval_buf.weighted_metrics)
+        self.assertIn("kl", eval_buf.weighted_metrics)
+
+  def test_metrics_logger_write_setup_info_redacts_secret_keys(self):
+    """`MetricsLogger.write_setup_info_to_tensorboard` logs setup on process 0 and redacts secrets."""
+    secret = "hf_test_secret_token_123"
+    cfg = self.setup_config(enable_tensorboard=True, hf_access_token=secret)
+    mock_writer = mock.MagicMock()
+    with mock.patch.object(max_utils, "initialize_summary_writer", return_value=mock_writer):
+      logger = metrics_module.MetricsLogger(cfg)
+
+    with mock.patch("jax.process_index", return_value=0):
+      logger.write_setup_info_to_tensorboard({"w": jnp.zeros((2,))})
+    entries = {call.args[0]: call.args[1] for call in mock_writer.add_text.call_args_list}
+    self.assertIn("num_model_parameters", entries)
+    self.assertIn("libtpu_init_args", entries)
+    self.assertEqual(entries.get("run_name"), "test_run")
+    self.assertNotIn("hf_access_token", entries)
+    for value in entries.values():
+      self.assertNotIn(secret, value)
+
+    # Plain dict configs also log non-secret entries while redacting KEYS_NO_LOGGING.
+    mock_writer.add_text.reset_mock()
+    logger._config = {"run_name": "dict_run", "hf_access_token": secret}
+    with mock.patch("jax.process_index", return_value=0):
+      logger.write_setup_info_to_tensorboard({"w": jnp.zeros((2,))})
+    dict_entries = {call.args[0]: call.args[1] for call in mock_writer.add_text.call_args_list}
+    self.assertEqual(dict_entries.get("run_name"), "dict_run")
+    self.assertNotIn("hf_access_token", dict_entries)
+    for value in dict_entries.values():
+      self.assertNotIn(secret, value)
+
+    # Non-zero hosts must not write TensorBoard setup text.
+    mock_writer.add_text.reset_mock()
+    with mock.patch("jax.process_index", return_value=1):
+      logger.write_setup_info_to_tensorboard({"w": jnp.zeros((2,))})
+    mock_writer.add_text.assert_not_called()
+
+  def test_record_metrics_normalizes_plain_engine_types_weighted_metric(self):
+    """`record_metrics` normalizes plain `engine_types.WeightedMetric` to `abstract_engine.WeightedMetric`."""
+    t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
+    t.with_loss_fn(
+        lambda model, *_a, **_kw: engine_types.LossOutput(
+            primary_loss=engine_types.WeightedMetric(
+                unreduced_sum=jnp.sum(model.weights[...]),
+                denominator=jnp.array(1.0),
+            ),
+            aux_metrics={},
+        )
+    )
+    t.record_metrics(
+        "loss",
+        engine_types.WeightedMetric(unreduced_sum=jnp.array(2.0), denominator=jnp.array(1.0), eps=1e-4),
+    )
+    t.record_metrics(
+        "loss",
+        sft_utils.WeightedMetric(unreduced_sum=jnp.array(4.0), denominator=jnp.array(1.0), eps=1e-4),
+    )
+    t.fwd_bwd(DummyPayload())
+    t.record_metrics(
+        "sub_mt",
+        _MaxTextWeightedMetricSubclass(  # pylint: disable=unexpected-keyword-arg
+            unreduced_sum=jnp.array([1.0, 3.0]),
+            denominator=jnp.array([1.0, 1.0]),
+            tag="preserved",
+        ),
+    )
+    t.update()
+
+    buf = t.get_metrics(clear_cache=True)
+    self.assertIs(type(buf.weighted_metrics["loss"]), abstract_engine.WeightedMetric)
+    np.testing.assert_allclose(buf.weighted_metrics["loss"].unreduced_sum, [2.0, 4.0, 3.0])
+    self.assertIs(type(buf.weighted_metrics["sub_mt"]), _MaxTextWeightedMetricSubclass)
+    self.assertEqual(buf.weighted_metrics["sub_mt"].tag, "preserved")
+
+  def test_decoupled_training_engine_modules_import_without_tunix(self):
+    """All decoupled training_engine helper modules import cleanly when Tunix/vLLM/Raiden are blocked."""
+    pkg = engine_types.__package__
+    script = """
+import importlib
+import json
+import sys
+from importlib.abc import MetaPathFinder
+
+sys.path[:] = json.loads(sys.argv[1])
+pkg = sys.argv[2]
+blocked_segments = ("tunix", "vllm", "tpu_raiden", "tpu_sync", "maxtext_utils")
+blocked_modules = (f"{pkg}.abstract_engine",)
+
+def _is_blocked(mod_name: str) -> bool:
+  if any(mod_name == m or mod_name.startswith(f"{m}.") for m in blocked_modules):
+    return True
+  return any(
+      mod_name == seg
+      or mod_name.startswith(f"{seg}.")
+      or mod_name.endswith(f".{seg}")
+      or f".{seg}." in mod_name
+      for seg in blocked_segments
+  )
+
+class BlockFinder(MetaPathFinder):
+  def find_spec(self, fullname, path=None, target=None):
+    if _is_blocked(fullname):
+      raise ModuleNotFoundError(f"Blocked import: {fullname}", name=fullname)
+    return None
+
+sys.meta_path.insert(0, BlockFinder())
+for mod in (
+    "engine_types",
+    "metrics",
+    "inflight_throttler",
+    "checkpointing",
+    "micro_step_profiler",
+    "memory_report",
+):
+  importlib.import_module(f"{pkg}.{mod}")
+  leaked = [m for m in sys.modules if _is_blocked(m)]
+  assert not leaked, f"Blocked modules loaded when importing {pkg}.{mod}: {leaked}"
+"""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            script,
+            json.dumps([p for p in sys.path if p]),
+            pkg,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=os.path.dirname(os.path.abspath(__file__)),
+    )
+    self.assertEqual(
+        result.returncode,
+        0,
+        msg=f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+    )
 
   def test_unsupported_loss_return_raises_naming_the_type(self):
     """An unrecognised return fails loudly and says what it received."""

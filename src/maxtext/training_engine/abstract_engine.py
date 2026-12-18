@@ -14,62 +14,53 @@
 
 """Trainer abstractions.
 
-Defines the core Trainer interface (`AbstractTrainingEngine`), the on-device
-`MetricsBuffer` used by the training loop, and `TrainingConfig`.
+Defines the core RL trainer interface (`AbstractTrainingEngine`), re-exports
+Tunix-free core types (`MetricsBuffer`, `TrainingConfig`) from `engine_types`,
+and re-exports Tunix's runtime trainer data types (`WeightedMetric`,
+`LossOutput`, `TrainerPayload`, `RLTrainerPayload`) through `__all__` so that
+RL callers and Tunix share one class object per type.
 
-The trainer data types shared with Tunix -- `WeightedMetric`, `LossOutput`,
-`TrainerPayload` and `RLTrainerPayload` -- are not declared here. They are
-imported from Tunix and re-exported through `__all__`, so that MaxText and Tunix
-name one class object per type; see the comment above those imports for why.
-
-Note: this module imports Tunix, so `training_engine` requires MaxText's
+Note: this module imports Tunix and therefore belongs to MaxText's
 post-training dependency bundle (`google-tunix`, declared in
-`tpu-post-train-requirements.txt`) rather than the base install. That is
-acceptable because `training_engine` is post-training tier by intent and
-nothing under `src/` imports it.
+`tpu-post-train-requirements.txt`). Helpers that do not need Tunix should import
+the Tunix-free types from `engine_types` instead.
 """
 
 from __future__ import annotations
 
 import abc
 from collections.abc import Callable
-import dataclasses
 from typing import Any
 
-import flax.struct
 import jax
-
-# The shared trainer data types below are deliberately Tunix's, re-exported
-# rather than redefined. Do not "fix" this by declaring local copies.
+# `MetricsBuffer` and `TrainingConfig` live Tunix-free in `engine_types` and are
+# re-exported here so `abstract_engine` callers see the same class objects.
 #
-# `training_engine` is driven by Tunix's TrainerWorker, so a Tunix loss function
-# (e.g. `tunix.rl.algo.algo_core.grpo_loss_fn`) returns a `tunix.sft.utils.LossOutput`.
-# MaxText previously declared its own field-identical `LossOutput`/`WeightedMetric`,
-# which made every `isinstance` check in `maxtext_engine.diff_wrapper` miss on a
-# Tunix loss and fail with "Unsupported return type from loss function". Sharing
-# the class object makes those checks pass by construction, and removes a
-# duplicate that had already drifted (the two `compute_scale` implementations
-# applied `eps` and `min_denom` in opposite orders).
+# The Tunix data types below are re-exported directly from Tunix rather than
+# aliased from local copies because RL training is driven by Tunix's
+# TrainerWorker, whose loss functions return `tunix.sft.utils.LossOutput` and
+# whose payloads arrive as `tunix.rl.common.datatypes.RLTrainerPayload`. Sharing
+# Tunix's exact class objects makes `isinstance` checks pass by construction
+# (`test_shared_types_are_tunix_classes`). Tunix-free callers construct
+# `engine_types.WeightedMetric` / `engine_types.LossOutput`, which
+# `MaxTextTrainingEngine` normalizes to `tunix.sft.utils` at the engine
+# boundary.
 #
-# `TrainerPayload` is adopted for a related reason: what actually reaches
-# `fwd_bwd` at runtime is Tunix's `RLTrainerPayload`, which was never a subclass
-# of MaxText's identically-named class, so the annotation described a type that
-# never appeared.
-#
-# `RLTrainerPayload` is re-exported alongside it because `TrainerPayload` is now an empty
-# base -- the arrays live on the subclasses, so anything reading a payload must name this
-# one. It is prompt/completion-split, not whole-row. Do not add a whole-row class here to
-# avoid the concatenation: that is the duplicate-class problem described above, and it
-# drifts the moment Tunix changes a field.
+# `RLTrainerPayload` is re-exported alongside `TrainerPayload` because
+# `TrainerPayload` is an empty base and payload arrays live on subclasses such
+# as the prompt/completion-split `RLTrainerPayload`.
 #
 # WeightedMetric must come from `tunix.sft.utils`, NOT from a same-named class
 # elsewhere in Tunix whose `compute()` and `compute_scale()` raise
 # NotImplementedError.
 #
-# `__all__` below declares them part of this module's public surface, which is what
-# keeps pylint from reporting them as unused imports. Do not use the redundant-alias
-# form (`X as X`) instead: MaxText's pylint config does not recognise that convention
-# and reports `C0414 useless-import-alias` for every one of them.
+# `__all__` below declares these re-exports part of this module's public
+# surface, which keeps pylint from reporting them as unused imports. Do not use
+# the redundant-alias form (`X as X`) instead: MaxText's pylint config does not
+# recognize that convention and reports `C0414 useless-import-alias` for every
+# one of them.
+from maxtext.training_engine.engine_types import MetricsBuffer
+from maxtext.training_engine.engine_types import TrainingConfig
 from tunix.rl.common.datatypes import RLTrainerPayload
 from tunix.rl.common.datatypes import TrainerPayload
 from tunix.sft.utils import LossOutput
@@ -84,41 +75,6 @@ __all__ = [
     "TrainingConfig",
     "WeightedMetric",
 ]
-
-
-@flax.struct.dataclass
-class MetricsBuffer:
-  """A buffer for storing and aggregating unreduced metrics on-device.
-
-  Attributes:
-    id: Identifier for the buffer (e.g., training iteration or step index).
-    weighted_metrics: Dictionary of WeightedMetric objects on accelerator HBM.
-    scalar_metrics: Dictionary of scalar JAX arrays on accelerator HBM.
-    aggregation_fns: Host-side reduction/aggregation callbacks (untraced).
-    mode: Execution mode string ("train" or "eval").
-  """
-
-  id: Any
-  weighted_metrics: dict[str, WeightedMetric] = flax.struct.field(default_factory=dict)
-  scalar_metrics: dict[str, jax.Array] = flax.struct.field(default_factory=dict)
-  aggregation_fns: dict[str, Callable[[jax.Array], Any]] = flax.struct.field(default_factory=dict, pytree_node=False)
-  mode: str = flax.struct.field(default="train", pytree_node=False)
-
-
-@dataclasses.dataclass
-class TrainingConfig:
-  """Configuration for the abstract trainer.
-
-  Defines standard hyperparameters and operational settings for the ML training
-  loop.
-  """
-
-  eval_every_n_steps: int = 0
-  max_steps: int | None = None
-  gradient_accumulation_steps: int | None = None
-  checkpoint_root_directory: str | None = None
-  metrics_prefix: str = ""
-  max_inflight_computations: int = 2
 
 
 class AbstractTrainingEngine(abc.ABC):
