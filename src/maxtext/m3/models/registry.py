@@ -76,8 +76,8 @@ def get_model_config(
   if not overrides:
     return base_cfg
   # Re-validate (not `model_copy(update=...)`) so `extra="forbid"`, bounds, and family validators still apply.
-  # `exclude_unset` keeps only explicitly set values (defaults re-apply), and `round_trip` omits `@computed_field`s
-  # so they are recomputed from the overrides. Derived dims must be `@computed_field`s, not stored fields.
+  # `exclude_unset` keeps only explicitly set values (defaults re-apply). Derived values must be plain `@property`s
+  # (not stored fields or `@computed_field`s), so they are never dumped and are recomputed from the overrides.
   merged = {**base_cfg.model_dump(round_trip=True, exclude_unset=True), **overrides}
   return type(base_cfg).model_validate(merged)
 
