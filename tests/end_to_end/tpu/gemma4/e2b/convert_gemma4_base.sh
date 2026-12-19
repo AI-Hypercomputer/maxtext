@@ -2,9 +2,8 @@
 
 # End-to-end conversion + forward-pass logit check for Gemma 4 E2B (pre-trained).
 #
-# Multimodal is gated off for E2B / E4B by `MaxTextConfig.validate_model_size`
-# and is not exercised here. See `tests/end_to_end/tpu/gemma4/Run_Gemma4.md`
-# for an overview.
+# Text only; images are checked by `test_gemma4_multimodal.sh`. See
+# `tests/end_to_end/tpu/gemma4/Run_Gemma4.md` for an overview.
 
 set -ex
 idx=$(date +%Y-%m-%d-%H-%M)

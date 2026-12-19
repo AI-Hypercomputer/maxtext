@@ -4211,13 +4211,22 @@ class NNXDecoder(nnx.Module):
       previous_chunk=None,
       slot=None,
   ):
-    """Apply Gemma 4 small (E2B/E4B) decoder layers (pure-NNX)."""
+    """Apply Gemma 4 small (E2B/E4B) decoder layers (pure-NNX).
+
+    As in Hugging Face, image tokens attend causally, so the layers get no bidirectional mask.
+    """
     cfg = self.config
-    bidirectional_mask_value = multimodal_input.bidirectional_mask if multimodal_input is not None else None
 
     per_layer_inputs = None
     if cfg.hidden_size_per_layer_input > 0 and cfg.vocab_size_per_layer_input > 0:
-      per_layer_inputs = self.per_layer_embedder(decoder_input_tokens, y)
+      ple_tokens = decoder_input_tokens
+
+      # As in Hugging Face, image placeholder rows look up the pad token in the per-layer embedding.
+      if multimodal_input is not None and multimodal_input.bidirectional_mask is not None:
+        is_image_row = multimodal_input.bidirectional_mask
+        ple_tokens = jnp.where(is_image_row, gemma4_small.PAD_TOKEN_ID, decoder_input_tokens.astype(jnp.int32))
+
+      per_layer_inputs = self.per_layer_embedder(ple_tokens, y)
 
     layer_types = gemma4_small.build_layer_types(cfg.num_decoder_layers, cfg.model_name)
     num_kv_shared = cfg.num_kv_shared_layers
@@ -4271,7 +4280,6 @@ class NNXDecoder(nnx.Module):
             model_mode=model_mode,
             previous_chunk=previous_chunk,
             slot=slot,
-            bidirectional_mask=bidirectional_mask_value,
             kv_cache=kv_cache,
             attention_metadata=attention_metadata,
             per_layer_input=ple_slice,
@@ -4287,7 +4295,6 @@ class NNXDecoder(nnx.Module):
             model_mode,
             previous_chunk=previous_chunk,
             slot=slot,
-            bidirectional_mask=bidirectional_mask_value,
             kv_cache=kv_cache,
             attention_metadata=attention_metadata,
             per_layer_input=ple_slice,

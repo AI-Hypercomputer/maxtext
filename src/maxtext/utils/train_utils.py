@@ -575,7 +575,7 @@ def setup_train_loop(config, recorder, devices=None, elastic_retry_cache=None, m
       snapshotter = None
     else:
       snapshotter = elastic_retry_cache.snapshotter
-    state, _, state_mesh_shardings, data_iterator, _ = maxtext_utils.setup_training_state(
+    state, _, state_mesh_shardings, data_iterator, was_restored = maxtext_utils.setup_training_state(
         data_iterator,
         config,
         mesh,
@@ -664,10 +664,17 @@ def setup_train_loop(config, recorder, devices=None, elastic_retry_cache=None, m
     # Don't merge the DiLoCoTrainState into the plain-model graphdef. The inner
     # train step needs that graphdef as jit_model; the wrapper passes through as state.
     train_state = state
+    if was_restored:  # pyrefly: ignore[unbound-name]
+      # DiLoCo keeps the global weights outside the model; the hook gets a copy of the abstract model that holds them.
+      restored_model = nnx.clone(model)  # pyrefly: ignore[unbound-name]
+      nnx.update(restored_model, state.params)
+      model_creation_utils.validate_loaded_weights(restored_model)
     model = state_graphdef  # pyrefly: ignore[unbound-name]
   else:
     train_state = nnx.merge(state_graphdef, state)  # pyrefly: ignore[unbound-name]
     model = train_state.model
+    if was_restored:  # pyrefly: ignore[unbound-name]
+      model_creation_utils.validate_loaded_weights(model)
 
   return (
       init_rng,
