@@ -53,6 +53,7 @@ from maxtext.common.common_types import (
     MODEL_MODE_TRAIN,
     ShardMode,
 )
+from maxtext.kernels.kda.tokamax import disable_tokamax_kda_input_checks, get_kda_op as _tokamax_kda_op
 from maxtext.layers.initializers import nd_dense_init, NdInitializer
 from maxtext.layers.linears import DenseGeneral
 from maxtext.layers.normalizations import RMSNorm, l2norm
@@ -376,44 +377,7 @@ def jax_chunk_kimi_delta_rule(
 # ==============================================================================
 # tokamax KDA kernel
 # ==============================================================================
-TOKAMAX_KDA_CHUNK_SIZE = 64  # The only chunk size the tokamax KDA backends support.
-
-
-def _tokamax_kda_op():
-  """Returns the public `tokamax.ops.kimi_delta_attention`, or raises."""
-  try:
-    from tokamax import ops as tokamax_ops  # pylint: disable=import-outside-toplevel
-
-    return tokamax_ops.kimi_delta_attention
-  except (ImportError, AttributeError) as e:
-    raise ImportError(
-        "kda_kernel='tokamax' needs a tokamax build with `tokamax.ops.kimi_delta_attention` (tokamax>=0.0.17)."
-    ) from e
-
-
-def disable_tokamax_kda_input_checks() -> None:
-  """Turns tokamax KDA's `checkify.debug_check` on `beta` into a no-op (process-wide, idempotent).
-
-  Why: the check binds an effectful `check` primitive (an `ErrorEffect`) inside the op, and JAX
-  partial eval never rematerializes effectful equations. Inside `jax.checkpoint` (per-layer
-  remat) that makes the op's whole forward "always run, always saved": its `remat_opt`
-  residuals (the f32 head-first q/k/v/gate, beta, output, ...) and its output become saved
-  activations regardless of the remat policy, and under `lax.scan` they are stacked over
-  iterations. Without the effect, `remat_opt` behaves as intended (nothing saved under
-  save-nothing remat). The check is debug-only (it does nothing unless the computation is
-  `checkify`-ed), and MaxText always feeds a sigmoid `beta`, which is in [0, 1].
-  """
-  from tokamax._src.ops.kda import base as tokamax_kda_base  # pylint: disable=import-outside-toplevel
-
-  if not hasattr(tokamax_kda_base, "_validate_beta"):
-    # Fail loudly: silently attaching an unused attribute would leave the effect in place and defeat remat.
-    raise RuntimeError(
-        "tokamax KDA no longer defines `_src.ops.kda.base._validate_beta`; update "
-        "`disable_tokamax_kda_input_checks` or set kda_tokamax_remat_safe=False."
-    )
-  if not getattr(tokamax_kda_base, "_maxtext_input_checks_disabled", False):
-    tokamax_kda_base._validate_beta = lambda beta: None  # pylint: disable=protected-access
-    tokamax_kda_base._maxtext_input_checks_disabled = True  # pylint: disable=protected-access
+TOKAMAX_KDA_CHUNK_SIZE = 64  # Default per-channel chunk size in Tokamax.
 
 
 def tokamax_kimi_delta_rule(
@@ -455,7 +419,7 @@ def tokamax_kimi_delta_rule(
     initial_state: Optional recurrent state `[B, H, K, V]` (not supported with `segment_ids`).
     output_final_state: Whether to return the final state `[B, H, K, V]` (not supported with
       `segment_ids`).
-    disable_input_checks: Call `disable_tokamax_kda_input_checks` first (keeps the op remat-friendly).
+    disable_input_checks: Disable the effectful beta check so the op can be rematerialized.
 
   Returns:
     Tuple of (output `[B, T, H, V]` in `value.dtype`, final state or None).

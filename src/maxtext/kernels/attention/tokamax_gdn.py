@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-import importlib
 from typing import Any
 
 import jax
@@ -25,6 +24,7 @@ from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 
 from maxtext.common.common_types import Array
+from maxtext.kernels.kda.tokamax import get_cp_metadata_class as _tokamax_cp_metadata_cls
 
 TOKAMAX_GDN_CHUNK_SIZE = 64
 TOKAMAX_GDN_UNPACKED_CHUNK_SIZES = (16, 32, 64, 128, 256, 512)
@@ -55,20 +55,6 @@ def _tokamax_tpu_gdn_op(*, chunk_size: int, two_pass_bf16: bool) -> Callable[...
         "gdn_two_pass_bf16=True requires a tokamax build providing "
         "`tokamax.ops.tpu.GatedDeltaNet` and `tokamax.ops.tpu.GatedDeltaNetConfig(two_pass_bf16=...)`."
     ) from e
-
-
-def _tokamax_cp_metadata_cls() -> type[Any]:
-  """Returns Tokamax KDA `ContextParallelMetadata`, or raises a clear `ImportError`."""
-  for module_path in ("tokamax._src.ops.kda", "tokamax._src.ops.kda.cp_utils"):
-    try:
-      mod = importlib.import_module(module_path)
-      return mod.ContextParallelMetadata
-    except (ImportError, AttributeError):
-      continue
-  raise ImportError(
-      "Sequence-sharded context parallelism with use_tokamax_gdn=True requires a tokamax build providing "
-      "`ContextParallelMetadata` (`tokamax._src.ops.kda.ContextParallelMetadata`)."
-  )
 
 
 def _resolve_implementation(

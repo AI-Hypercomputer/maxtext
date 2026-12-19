@@ -49,6 +49,13 @@ High-level overview of MaxText design, JAX/XLA choices, and how components inter
 
 Key concepts including checkpointing strategies, quantization, tiling, and Mixture of Experts (MoE) configuration.
 ```
+
+```{grid-item-card} 🔁 KDA Context Parallelism
+:link: reference/kda_cp_support
+:link-type: doc
+
+Configure Kimi Delta Attention on the generic decoder, shard sequences across context or expert ranks, and verify packed inputs.
+```
 ````
 
 ## 📚 API Reference
@@ -65,5 +72,6 @@ reference/models
 reference/architecture
 reference/core_concepts
 reference/mtp_cp_packing
+reference/kda_cp_support
 reference/api.rst
 ```
