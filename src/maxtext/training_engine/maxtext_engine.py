@@ -2386,6 +2386,13 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
           " trainer ICI resharding."
       )
 
+  def set_rollout_dtypes(self, dtypes: Any) -> None:
+    """Configures per-parameter rollout dtypes for target-free weight conversion."""
+    if self._use_weight_converter and self._weight_converter is not None:
+      self._weight_converter.set_rollout_dtypes(dtypes)
+    elif dtypes is not None:
+      logging.info("MaxTextTrainingEngine: use_weight_converter is False; ignoring rollout dtypes.")
+
   def _check_weight_sync_spec(self, converted_state: Any, timer: _StepTimer) -> list[str]:
     """Returns weight spec mismatches against `_target_state`, or `[]` when disabled or skipped."""
     timer.timings["manifest_check_s"] = 0.0

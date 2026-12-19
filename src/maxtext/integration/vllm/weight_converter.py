@@ -444,6 +444,14 @@ class WeightConverter:
       normalize_rollout_mesh_shapes(mesh_shapes)
       logging.info("WeightConverter: ignoring rollout mesh shapes in torchax rule mode.")
 
+  def set_rollout_dtypes(self, dtypes: Optional[Mapping[str, Any]]) -> None:
+    """Configures per-parameter rollout dtypes for target-free conversion."""
+    if self._direct is not None:
+      self._direct.set_rollout_dtypes(dtypes)
+    elif dtypes is not None:
+      normalize_rollout_dtypes(dtypes)
+      logging.info("WeightConverter: ignoring rollout dtypes in torchax rule mode.")
+
 
 # ==========================================
 # 4. Registries and Builders
@@ -539,6 +547,10 @@ _PARAM_PATH_COMPONENT_RE = re.compile(r"\[([^\]]*)\]|([^.\[\]]+)")
 _FOLDED_INDEX_RE = re.compile(r"^(.+?)_(\d+)$")
 
 
+def _is_kv_weight_path(path: str) -> bool:
+  return "key.kernel" in path or "value.kernel" in path or "key_norm.scale" in path
+
+
 def canonical_param_key(key: Union[str, Sequence[Any]]) -> str:
   """Returns the canonical dotted key matching Tunix `weight_utils.param_key`."""
   segments: List[str] = []
@@ -556,6 +568,15 @@ def canonical_param_key(key: Union[str, Sequence[Any]]) -> str:
   if segments and segments[-1] == "value":
     segments.pop()
   return ".".join(segments)
+
+
+def normalize_rollout_dtypes(
+    dtypes: Optional[Mapping[str, Any]],
+) -> Optional[Dict[str, jnp.dtype]]:
+  """Normalizes a mapping of parameter keys to JAX dtypes."""
+  if dtypes is None:
+    return None
+  return {canonical_param_key(key): normalize_dtype(dtype) for key, dtype in dtypes.items()}
 
 
 def _require_int(value: Any, label: str, *, min_value: int) -> int:
@@ -946,7 +967,9 @@ def _group_plan(
   for key in order:
     entries = grouped[key]
     source_keys, op, local_index = key
-    has_scale_target = any(str(e.target_key[-1]).endswith("_scale") for e in entries)
+    has_scale_target = any(
+        str(e.target_key[-1]).endswith("_scale") and str(e.target_key[-1]) != str(source_keys[0][-1]) for e in entries
+    )
     if src_flat is not None and source_keys[0] in src_flat:
       val = src_flat[source_keys[0]]
       is_nested = local_index is not None
@@ -1213,6 +1236,7 @@ class MaxTextToMaxTextConverter:
     self._compiled_aligned_target_free_groups: Dict[Any, Callable[..., Tuple[jax.Array, ...]]] = {}
     self._rollout_mesh_shapes: Optional[Dict[str, Tuple[int, ...]]] = None
     self._align_replicate_max_bytes: int = DEFAULT_ALIGN_REPLICATE_MAX_BYTES
+    self._rollout_dtypes: Optional[Dict[str, jnp.dtype]] = None
     self._jit_reshard_fns: Dict[jax.sharding.NamedSharding, Callable[..., Any]] = {}
     self._jit_unstack_aligned_fns: Dict[Any, Callable[..., Tuple[Any, ...]]] = {}
     self._alignment_summary_logged: bool = False
@@ -1235,6 +1259,22 @@ class MaxTextToMaxTextConverter:
 
   def _resolve_target_dtype(self):
     return normalize_dtype(self.target_dtype)
+
+  def set_rollout_dtypes(self, dtypes: Optional[Mapping[str, Any]]) -> None:
+    """Configures per-parameter rollout dtypes for target-free conversion."""
+    normalized = normalize_rollout_dtypes(dtypes)
+    if normalized == self._rollout_dtypes:
+      return
+    self._rollout_dtypes = normalized
+    self._compiled_target_free_groups.clear()
+    self._compiled_aligned_target_free_groups.clear()
+
+  def _resolve_target_dtype_for_key(self, target_key: Sequence[Any]) -> jnp.dtype:
+    if self._rollout_dtypes:
+      override = self._rollout_dtypes.get(canonical_param_key(target_key))
+      if override is not None:
+        return override
+    return self._resolve_target_dtype()
 
   def set_rollout_mesh_shapes(
       self,
@@ -1403,7 +1443,7 @@ class MaxTextToMaxTextConverter:
         unrolled_shape[1] = self.padded_base_moe_mlp_dim
       elif last_key in ("wi_0", "wi_1", "wi") and self.padded_base_moe_mlp_dim > unrolled_shape[-1]:
         unrolled_shape[-1] = self.padded_base_moe_mlp_dim
-    is_kv = "key.kernel" in path or "value.kernel" in path
+    is_kv = _is_kv_weight_path(path)
     if (
         is_kv
         and self.kv_replication > 1
@@ -1502,6 +1542,16 @@ class MaxTextToMaxTextConverter:
         continue
 
       if "layers" not in src_key:
+        if self.prefuse_moe_weights and src_key and src_key[-1] == "wi_0":
+          wi_1_key = src_key[:-1] + ("wi_1",)
+          if wi_1_key in src_flat:
+            consumed_wi_1.add(wi_1_key)
+            tgt_key = src_key[:-1] + ("wi",)
+            plan.append(_PlanEntry(tgt_key, (src_key, wi_1_key), None, "fuse_moe"))
+            continue
+        if self.prefuse_moe_weights and src_key and src_key[-1] == "wi_1":
+          if src_key[:-1] + ("wi_0",) in src_flat:
+            continue
         plan.append(_PlanEntry(src_key, (src_key,), None, "identity"))
         continue
 
@@ -1720,7 +1770,7 @@ class MaxTextToMaxTextConverter:
   ):
     """Returns target-free slices for a scanned parameter."""
     last_key = path.split(".")[-1]
-    is_kv = "key.kernel" in path or "value.kernel" in path
+    is_kv = _is_kv_weight_path(path)
     if isinstance(val, jax.ShapeDtypeStruct):
       unrolled_shape = self._unrolled_slice_shape(tuple(int(d) for d in val.shape), path)
       return tuple(
@@ -1764,22 +1814,24 @@ class MaxTextToMaxTextConverter:
       path: str,
       *,
       n_shards_override: Optional[int] = None,
+      scan_axis_override: Optional[int] = None,
   ):
     """Fuses gate/up MoE kernels without a target state."""
     del path
+    scan_axis = self.scan_axis if scan_axis_override is None else scan_axis_override
     unpadded_dim = wi_0.shape[-1]
     target_intermediate = (
         self.padded_base_moe_mlp_dim
         if (self.padded_base_moe_mlp_dim is not None and self.padded_base_moe_mlp_dim > unpadded_dim)
         else unpadded_dim
     )
-    unrolled_shape = list(wi_0.shape[: self.scan_axis] + wi_0.shape[self.scan_axis + 1 :])
+    unrolled_shape = list(wi_0.shape[:scan_axis] + wi_0.shape[scan_axis + 1 :])
     tgt_shape = tuple(unrolled_shape[:-1] + [2 * target_intermediate])
     if isinstance(wi_0, jax.ShapeDtypeStruct):
-      return tuple(jax.ShapeDtypeStruct(tgt_shape, wi_0.dtype) for _ in range(wi_0.shape[self.scan_axis]))
+      return tuple(jax.ShapeDtypeStruct(tgt_shape, wi_0.dtype) for _ in range(wi_0.shape[scan_axis]))
 
     tgt_fused_axis = len(tgt_shape) - 1
-    scan_fused_axis = tgt_fused_axis if tgt_fused_axis < self.scan_axis else tgt_fused_axis + 1
+    scan_fused_axis = tgt_fused_axis if tgt_fused_axis < scan_axis else tgt_fused_axis + 1
 
     if self.moe_fused_layout == MoEFusedLayout.PER_SHARD_INTERLEAVE:
       if self.moe_mlp_tp_size > 1:
@@ -1795,7 +1847,7 @@ class MaxTextToMaxTextConverter:
       return _fuse_and_unstack_moe(
           wi_0,
           wi_1,
-          self.scan_axis,
+          scan_axis,
           n_shards,
           tgt_shape,
           scan_fused_axis,
@@ -1809,7 +1861,7 @@ class MaxTextToMaxTextConverter:
         wi_0 = jnp.pad(wi_0, pad_spec)
         wi_1 = jnp.pad(wi_1, pad_spec)
       fused = jnp.concatenate([wi_0, wi_1], axis=scan_fused_axis)
-      return _jit_unstack(fused, self.scan_axis)
+      return _jit_unstack(fused, scan_axis)
 
     raise ConversionPlanError(f"Unknown moe_fused_layout: {self.moe_fused_layout!r}")
 
@@ -1824,12 +1876,13 @@ class MaxTextToMaxTextConverter:
   ):
     """Executes a conversion plan group without a target state."""
     path = group.source_path
-    target_dtype = self._resolve_target_dtype()
+    first_tgt_key = next((k for _, k in group.targets if not str(k[-1]).endswith("_scale")), group.targets[0][1])
+    target_dtype = self._resolve_target_dtype_for_key(first_tgt_key)
 
     if group.op == "identity":
       raw_val = src_flat[group.source_keys[0]]
       val = _cast_target_free_floating_leaf(raw_val, target_dtype, path)
-      is_kv = "key.kernel" in path or "value.kernel" in path
+      is_kv = _is_kv_weight_path(path)
       if (
           is_kv
           and self.kv_replication > 1
@@ -1858,13 +1911,34 @@ class MaxTextToMaxTextConverter:
           _cast_target_free_floating_leaf(self._take_cycle_slot(raw_0, group), calc_dtype, path),
           _cast_target_free_floating_leaf(self._take_cycle_slot(raw_1, group), calc_dtype, path),
       )
-      self._check_scan_axis(wi_0, path)
-      per_block = self._fuse_moe_bulk_target_free(wi_0, wi_1, path, n_shards_override=n_shards_override)
-      pairs = (
-          _quantize_moe_targets(group, per_block, moe_weight_block_size=self.moe_weight_block_size)
-          if is_quantized
-          else [(tgt_key, per_block[idx]) for idx, tgt_key in group.targets]
-      )
+      is_unrolled = len(group.targets) == 1 and group.targets[0][0] is None
+      if is_unrolled:
+        wi_0_in = (
+            jax.ShapeDtypeStruct((1,) + wi_0.shape, wi_0.dtype)
+            if isinstance(wi_0, jax.ShapeDtypeStruct)
+            else jnp.expand_dims(wi_0, axis=0)
+        )
+        wi_1_in = (
+            jax.ShapeDtypeStruct((1,) + wi_1.shape, wi_1.dtype)
+            if isinstance(wi_1, jax.ShapeDtypeStruct)
+            else jnp.expand_dims(wi_1, axis=0)
+        )
+        per_block = self._fuse_moe_bulk_target_free(
+            wi_0_in, wi_1_in, path, n_shards_override=n_shards_override, scan_axis_override=0
+        )
+        pairs = (
+            _quantize_moe_targets(group, per_block, moe_weight_block_size=self.moe_weight_block_size)
+            if is_quantized
+            else [(group.targets[0][1], per_block[0])]
+        )
+      else:
+        self._check_scan_axis(wi_0, path)
+        per_block = self._fuse_moe_bulk_target_free(wi_0, wi_1, path, n_shards_override=n_shards_override)
+        pairs = (
+            _quantize_moe_targets(group, per_block, moe_weight_block_size=self.moe_weight_block_size)
+            if is_quantized
+            else [(tgt_key, per_block[idx]) for idx, tgt_key in group.targets]
+        )
       if apply_post_reshard and self._rollout_mesh_shapes:
         return self._reshard_outputs(pairs, scales_only=is_quantized, src_sharding=getattr(raw_0, "sharding", None))
       return pairs
@@ -1954,7 +2028,8 @@ class MaxTextToMaxTextConverter:
     if not all(isinstance(op, jax.Array) for op in ops):
       return self._execute_group_target_free(group, src_flat)
     n_shards_override = self._resolve_target_free_moe_shards(group, ops[0])
-    target_dtype = self._resolve_target_dtype()
+    first_tgt_key = next((k for _, k in group.targets if not str(k[-1]).endswith("_scale")), group.targets[0][1])
+    target_dtype = self._resolve_target_dtype_for_key(first_tgt_key)
 
     per_target_fallback = False
     if self._rollout_mesh_shapes and group.op == "slice" and not group.is_quantized:
