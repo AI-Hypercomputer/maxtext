@@ -2575,26 +2575,30 @@ def get_quantization_rule(config: Config, model: Any = None):
     )
     return rules
 
+  # MoE expert grouped matmuls are opt-in for these recipes; types.py rejects the MoE paths where it would be a no-op.
+  moe_op_names = ("dot_general", "gmm", "ragged_dot") if config.qwix_quantize_moe_gmm else ("dot_general",)
+
   match config.quantization:
     case "int4":
-      return make_qt_rule(jnp.int4)
+      return make_qt_rule(jnp.int4, op_names=moe_op_names)
 
     case "int8":
-      return make_qt_rule(jnp.int8)
+      return make_qt_rule(jnp.int8, op_names=moe_op_names)
 
     case "fp4" | "fp4_e2m1":
-      return make_qt_rule(jnp.float4_e2m1fn)
+      return make_qt_rule(jnp.float4_e2m1fn, op_names=moe_op_names)
 
     case "fp8_e5m2":
-      return make_qt_rule(jnp.float8_e5m2)
+      return make_qt_rule(jnp.float8_e5m2, op_names=moe_op_names)
 
-    case "fp8" | "fp8_e4m3" | "fp8_gpu" | "fp8_nanoo":
+    case "fp8" | "fp8_e4m3":
+      return make_qt_rule(jnp.float8_e4m3fn, op_names=moe_op_names)
+
+    case "fp8_gpu" | "fp8_nanoo":
       return make_qt_rule(jnp.float8_e4m3fn)
 
     case "fp8_full":
       return get_fp8_full_qwix_rule_w_sparsity(config, model=model)
-    case "fp8_gpu":
-      return make_qt_rule(jnp.float8_e4m3fn)
 
     case "multipass":
       # The mode quantizes inside qwix's multipass_dot, so the rule sets no

@@ -191,6 +191,7 @@ save_quantized_params_path: ""
 model_call_mode: ""
 use_qwix_quantization: false # [DEPRECATED: AQT will be removed in a future release. It is strongly recommended to set use_qwix_quantization to true] whether to use qwix for quantization. if set to true, the model will be quantized using qwix.
 qwix_disable_channelwise_axes: false # fp8_full only: quantize GMM activations and backward cotangents with per-tensor scales (requires fixed weight calibration).
+qwix_quantize_moe_gmm: false # use_qwix_quantization=true only: also quantize the routed-expert grouped matmuls (gmm / ragged_dot) with int4, int8, fp4, fp8_e5m2, fp8 and fp8_e4m3 (fp8_full always does and rejects the flag). Only for sparse_matmul MoE on the megablox kernel (use_tokamax_gmm=false) or jax.lax.ragged_dot; on TPU the megablox kernel compiles every recipe on TPU7x, all but fp4 on v5e/v5p/v6e, and none on v4.
 use_manual_quantization: false # a flag if to use manual quantization for batch split. Only used if use_batch_split_schedule is true.
 # quantization calibration method used for weights and activations. supported methods can be found in https://github.com/google/qwix/blob/dc2a0770351c740e5ab3cce7c0efe9f7beacce9e/qwix/qconfig.py#l70-l80
 weight_quantization_calibration_method: "absmax"

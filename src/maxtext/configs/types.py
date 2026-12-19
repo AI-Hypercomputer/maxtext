@@ -660,6 +660,17 @@ class Quantization(BaseModel):
       " Tokamax gmm_v2 lacks per-row lhs_scale support); per-tensor scales remove that rescale. Numerics change"
       " (coarser cotangent scaling): gate on a real-data loss comparison.",
   )
+  qwix_quantize_moe_gmm: bool = Field(
+      False,
+      description=(
+          "use_qwix_quantization=True only: also quantize the routed-expert grouped matmuls ('gmm' and 'ragged_dot')"
+          " with the int4, int8, fp4, fp8_e5m2, fp8 and fp8_e4m3 recipes, which otherwise only quantize dot_general"
+          " (fp8_full always quantizes them and rejects the flag). Supported on the megablox gmm kernel (megablox=True,"
+          " use_tokamax_gmm=False, the TPU default) and on jax.lax.ragged_dot (megablox=False or hardware='cpu'); other"
+          " MoE paths are rejected. On TPU the megablox kernel compiles for every recipe on TPU7x, for every"
+          " recipe but fp4 on v5e/v5p/v6e, and for none on v4."
+      ),
+  )
   use_manual_quantization: bool = Field(
       False,
       description="Whether to use manual quantization for batch split. Only used if `use_batch_split_schedule=True`.",
@@ -8658,6 +8669,69 @@ def _validate_moe_gmm_fusion_mode(config: Any) -> None:
     raise ValueError(f"moe_gmm_fusion_mode={mode!r} requires: {'; '.join(unmet)}.")
 
 
+_QWIX_QUANTIZE_MOE_GMM_QUANTIZATIONS = (
+    QuantizationType.INT4,
+    QuantizationType.INT8,
+    QuantizationType.FP4,
+    QuantizationType.FP8_E5M2,
+    QuantizationType.FP8,
+    QuantizationType.FP8_E4M3,
+)
+
+
+def _validate_qwix_quantize_moe_gmm(config) -> None:
+  """Rejects `qwix_quantize_moe_gmm=True` where it would not quantize the routed experts as tested.
+
+  The flag adds "gmm" and "ragged_dot" to the recipe's Qwix rule; fp8_full's rule already has them, so it is
+  rejected there. The routed experts reach those ops, with the rule's activation, weight and gradient dtypes, only on
+  the megablox `ops.gmm` path and the `jax.lax.ragged_dot` path of sparse_matmul. The other MoE paths either never
+  call them (dense einsum, TransformerEngine, the fused gmm3d and tpu-inference kernels), take a fixed fp8_full rule
+  (batch split), quantize the activation to a dtype the hardware picks instead of the rule's (tokamax / gmm_v2), or
+  fake-quantize the weights before the grouped matmul (`fp8_moe_fake_quant` / `moe_fake_quant_dtype`), so the flag
+  would silently change nothing, skip activation quantization, or double-quantize routed experts.
+
+  Args:
+    config: The `MaxTextConfig` or `RLConfig` being validated.
+
+  Raises:
+    ValueError: If `qwix_quantize_moe_gmm=True` with an unsupported recipe or MoE path.
+  """
+  if not config.qwix_quantize_moe_gmm:
+    return
+  if not config.use_qwix_quantization:
+    raise ValueError("qwix_quantize_moe_gmm=True requires use_qwix_quantization=True.")
+  if config.quantization == QuantizationType.FP8_FULL:
+    raise ValueError(
+        "qwix_quantize_moe_gmm=True does nothing with quantization='fp8_full': fp8_full already quantizes gmm and"
+        " ragged_dot. Unset qwix_quantize_moe_gmm."
+    )
+  if config.quantization not in _QWIX_QUANTIZE_MOE_GMM_QUANTIZATIONS:
+    supported = ", ".join(q.value for q in _QWIX_QUANTIZE_MOE_GMM_QUANTIZATIONS)
+    raise ValueError(
+        f"qwix_quantize_moe_gmm=True requires quantization in ({supported}), got quantization={config.quantization!r}."
+    )
+  fake_quant_dtype = MoEQuantDtype(config.moe_fake_quant_dtype)
+  unsupported = [
+      name
+      for name, is_set in (
+          ("num_experts=1", config.num_experts == 1),
+          ("sparse_matmul=False", not config.sparse_matmul),
+          ("use_tokamax_gmm=True", config.use_tokamax_gmm),
+          ("use_gmm_v2=True", config.use_gmm_v2),
+          ("te_moe_block=True", config.te_moe_block),
+          ("use_te_grouped_gemm=True", config.use_te_grouped_gemm),
+          ("moe_use_fused_gmm3d=True", config.moe_use_fused_gmm3d),
+          ("use_batch_split_schedule=True", config.use_batch_split_schedule),
+          ("fp8_moe_fake_quant=True", config.fp8_moe_fake_quant),
+          (f"moe_fake_quant_dtype={fake_quant_dtype.value!r}", fake_quant_dtype != MoEQuantDtype.BF16),
+          (f"attention={config.attention!r}", config.attention in ("vllm_rpa", "vllm_batched_rpa")),
+      )
+      if is_set
+  ]
+  if unsupported:
+    raise ValueError(f"qwix_quantize_moe_gmm=True does not support {', '.join(unsupported)}.")
+
+
 def _validate_moe_tc_kernels(config) -> None:
   """moe_tc_combine / moe_tc_permute only replace the plain sparse_matmul unsort / token gather; reject them elsewhere."""
   for block_field in ("moe_tc_combine_block_tokens", "moe_tc_permute_block_tokens"):
@@ -11096,6 +11170,7 @@ class MaxTextConfig(
             "qwix_disable_channelwise_axes=True requires fixed weight_quantization_calibration_method,"
             f" got {self.weight_quantization_calibration_method!r}."
         )
+    _validate_qwix_quantize_moe_gmm(self)
     if self.prefetch_fsdp_fp8_weights:
       w_calib = str(self.weight_quantization_calibration_method)
       if w_calib.lower().startswith("fixed"):
@@ -13623,6 +13698,7 @@ class RLConfig(
     _resolve_moe_quant_dtype_aliases(self)
     if self.num_experts > 1:
       _validate_moe_quant_dtypes(self)
+    _validate_qwix_quantize_moe_gmm(self)
     _validate_weight_planner(self)
 
     # Dynamically inject model dimensions.

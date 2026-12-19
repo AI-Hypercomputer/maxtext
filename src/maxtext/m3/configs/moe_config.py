@@ -84,6 +84,7 @@ _UNSUPPORTED_BOOL_OFF_MOE_FIELDS: tuple[str, ...] = (
     "defer_small_all_reduces",
     "use_batch_split_schedule",
     "use_manual_quantization",
+    "qwix_quantize_moe_gmm",
     "moe_fused_gmm3d_prequant_dy",
     "moe_fused_gmm3d_early_dwo_rs",
     "moe_fused_gmm3d_sc_routed_gather",

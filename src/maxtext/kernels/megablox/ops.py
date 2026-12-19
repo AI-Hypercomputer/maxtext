@@ -163,9 +163,10 @@ def gmm(
     #   get_current_rule has to be called outside of the _gmm_fwd function.
     # 2. for batchsplit, explicitly pass the rule
     quantization_rule = qwix_rule if qwix_rule else qpl.get_current_rule("gmm")
-    # Only "fp8_full" defines a Qwix rule for GMM.
+    # "fp8_full" always defines a Qwix rule for GMM; int4, int8, fp4, fp8_e5m2, fp8 and fp8_e4m3 do with
+    # qwix_quantize_moe_gmm=True.
     # quantization_rule is None when:
-    # 1. Quantization scheme does not target GMM (e.g., "fp8", "int8").
+    # 1. Quantization scheme does not target GMM (e.g., "fp8", "int8" without qwix_quantize_moe_gmm).
     # 2. Module is excluded from quantization (e.g., MTP when quantize_mtp=False).
     if quantization_rule and not isinstance(quantization_rule, qwix.QtRule):
       raise ValueError("Expect a QtRule for quantized training.")
