@@ -2355,6 +2355,16 @@ class MoEGeneral(BaseModel):
       False,
       description="Fence m3 MoE dx with expert wgrads in backward to overlap FSDP weight-gradient reduce-scatter.",
   )
+  moe_r2a_tc_sort: bool = Field(
+      False,
+      description=(
+          "With use_ragged_sort and expert parallelism over ragged all-to-all (not ring of experts): sort and unsort"
+          " the received rows with the TensorCore ragged kernels, reading/writing the all-to-all operands in the"
+          " (rows, emb // 128, 128) layout so the full-capacity relayout copies and the capacity-sized tail select"
+          " are skipped. Uses moe_tc_ragged_flatten_block_size (defaulting 0 to 256) on the 2D GMM path."
+          " Requires emb % 1024 == 0 and tensor parallelism == 1 on TPU; otherwise falls back to SparseCore sort."
+      ),
+  )
   moe_use_direct_token_gather: bool = Field(
       False,
       description="Whether to gather tokens directly in expert order instead of materializing Top-K copies.",
@@ -8972,15 +8982,32 @@ class MaxTextConfig(
     if self.ragged_buffer_factor <= 0:
       raise ValueError("moe_tc_ragged_sort=True requires ragged_buffer_factor > 0.0.")
     if self.moe_tc_ragged_3d_gmm:
-      if not (self.use_tokamax_gmm and self.use_gmm_v2):
-        raise ValueError("moe_tc_ragged_3d_gmm=True requires use_tokamax_gmm=True and use_gmm_v2=True.")
-      unsupported = ["mlp_bias"] if self.mlp_bias else []
-      if self.ici_tensor_parallelism > 1 or self.dcn_tensor_parallelism > 1:
-        unsupported.append("tensor parallelism")
-      if self.num_moe_emb_chunks > 0:
-        unsupported.append("num_moe_emb_chunks > 0")
-      if unsupported:
-        raise ValueError(f"moe_tc_ragged_3d_gmm=True does not support: {', '.join(unsupported)}.")
+      self._validate_moe_tc_ragged_3d_gmm()
+
+  def _validate_moe_tc_ragged_3d_gmm(self):
+    """Validates common prerequisites for keeping the TC-sorted token buffer in 3D for gmm_v2."""
+    if not (self.use_tokamax_gmm and self.use_gmm_v2):
+      raise ValueError("moe_tc_ragged_3d_gmm=True requires use_tokamax_gmm=True and use_gmm_v2=True.")
+    unsupported = ["mlp_bias"] if self.mlp_bias else []
+    if self.ici_tensor_parallelism > 1 or self.dcn_tensor_parallelism > 1:
+      unsupported.append("tensor parallelism")
+    if self.num_moe_emb_chunks > 0:
+      unsupported.append("num_moe_emb_chunks > 0")
+    if unsupported:
+      raise ValueError(f"moe_tc_ragged_3d_gmm=True does not support: {', '.join(unsupported)}.")
+
+  def validate_moe_r2a_tc_sort(self):
+    """Validates that moe_r2a_tc_sort is paired with ragged all-to-all and ragged sort."""
+    if not self.moe_r2a_tc_sort:
+      return
+    if not self.use_ragged_sort:
+      raise ValueError("moe_r2a_tc_sort=True requires use_ragged_sort=True.")
+    if self.use_ring_of_experts:
+      raise ValueError("moe_r2a_tc_sort=True requires use_ring_of_experts=False.")
+    if self.use_te_grouped_gemm:
+      raise ValueError("moe_r2a_tc_sort=True is not supported with use_te_grouped_gemm=True.")
+    if self.moe_tc_ragged_3d_gmm:
+      self._validate_moe_tc_ragged_3d_gmm()
 
   def validate_moe_tc_routing_offload_free(self):
     """Validates that moe_tc_routing_offload_free is used where `RoutedMoE.permute` applies it."""
@@ -11752,6 +11779,7 @@ class MaxTextConfig(
       self.validate_moe_dropless_fallback()
       self.validate_moe_log_max_load_ratio()
       self.validate_moe_tc_ragged_sort()
+      self.validate_moe_r2a_tc_sort()
     self.validate_moe_exclude_padding_from_routing()
     _validate_moe_unsliced_prefused_wi(self)
     self.validate_num_moe_emb_chunks()
