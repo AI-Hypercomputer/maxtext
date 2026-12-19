@@ -31,7 +31,11 @@ import jax
 from jax import ad_checkpoint as adc
 from jax.experimental.compute_on import compute_on
 from jax.experimental.layout import Layout, with_layout_constraint
-from jax.experimental.pallas import tpu as pltpu
+
+try:
+  from jax.experimental.pallas import tpu as pltpu
+except ImportError:
+  pltpu = None
 from jax.experimental import xla_metadata
 import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding
@@ -471,7 +475,7 @@ def _sort_activations(
 
 def _invert_permutation(perm: jax.Array) -> jax.Array:
   """Inverse of a 1D permutation: `argsort` on TPU, O(n) unique-index scatter elsewhere."""
-  return jnp.argsort(perm) if pltpu.is_tpu_device() else sort_activations.invert_permutation(perm)
+  return jnp.argsort(perm) if pltpu is not None and pltpu.is_tpu_device() else sort_activations.invert_permutation(perm)
 
 
 def _route_activations(inputs: jax.Array, selected_experts: jax.Array) -> jax.Array:
@@ -1977,8 +1981,8 @@ def _a2a_quantize_rows(x: jax.Array, spec: A2aQuantSpec) -> tuple[jax.Array, jax
   return x_q.qvalue, x_q.scale
 
 
+_RA2A_3D_TILE_SUBLANES = 8
 _RA2A_3D_TILE_LANES = 128
-_RA2A_3D_MIN_ALIGN = 1024  # 8 sublanes * 128 lanes -> full (8, 128) tiles without dim-1 padding.
 _RA2A_UNWRITTEN_MODES = ("caller", "none", "prefix", "segments")
 
 
@@ -2004,9 +2008,23 @@ def _empty_like(prototype: jax.Array, *, shape=None, dtype=None) -> jax.Array:
   return out
 
 
-def _can_tile_ra2a_3d(x: jax.Array, *, quantized: bool = False) -> bool:
-  """Returns True when `[rows, D]` `x` maps onto `[rows, D // 128, 128]` whole `(8, 128)` tiles."""
-  if x.ndim != 2 or x.shape[1] <= 0 or x.shape[1] % _RA2A_3D_MIN_ALIGN != 0:
+def _ra2a_3d_tile_shape() -> tuple[int, int]:
+  """Returns the target TPU `(sublanes, lanes)` tile shape, falling back to `(8, 128)` off-TPU."""
+  if pltpu is not None:
+    try:
+      info = pltpu.get_tpu_info()
+      sublanes, lanes = int(info.num_sublanes), int(info.num_lanes)
+      if sublanes > 0 and lanes > 0:
+        return sublanes, lanes
+    except (ImportError, ValueError, RuntimeError, AttributeError, TypeError):
+      pass
+  return _RA2A_3D_TILE_SUBLANES, _RA2A_3D_TILE_LANES
+
+
+def _can_tile_ra2a_3d(x: jax.Array, *, quantized: bool = False, tile_shape: tuple[int, int] | None = None) -> bool:
+  """Returns True when `[rows, D]` `x` maps onto `[rows, D // lanes, lanes]` whole `(sublanes, lanes)` tiles."""
+  sublanes, lanes = _ra2a_3d_tile_shape() if tile_shape is None else tile_shape
+  if x.ndim != 2 or x.shape[1] <= 0 or x.shape[1] % (sublanes * lanes) != 0:
     return False
   return quantized or jnp.dtype(x.dtype).itemsize >= 2
 
@@ -2120,9 +2138,10 @@ def _ra2a_maybe_quantized(
 ) -> jax.Array:
   """One ragged all-to-all wire of [rows, features] `x`: plain if `spec` is None, else FP8 values and f32 scales.
 
-  Reshapes `[rows, D]` to `[rows, D // 128, 128]` when `D % 1024 == 0` (for `>= 2`-byte plain dtypes or quantized FP8
-  wires) so rows map to whole `(8, 128)` tiles instead of 2-row tiles. On quantized wires, dequantizes in 3D before
-  reshaping to 2D so the compiler fuses FP8->F32->dtype without materializing an F32 copy.
+  Reshapes `[rows, D]` to `[rows, D // lanes, lanes]` when `D % (sublanes * lanes) == 0` (for `>= 2`-byte plain
+  dtypes or quantized FP8 wires) so rows map to whole `(sublanes, lanes)` TPU tiles instead of 2-row tiles. On
+  quantized wires, dequantizes in 3D before reshaping to 2D so the compiler fuses FP8->F32->dtype without
+  materializing an F32 copy.
 
   The quantized wire sends `x` as `spec.qtype` values and dequantizes them to `x.dtype` on the receiver:
     'fixed': one ragged all-to-all of the values; the static scale is known on both sides.
@@ -2159,10 +2178,12 @@ def _ra2a_maybe_quantized(
   out_rows = output.shape[0]
   vma_proto = x if out_vma_proto is None else out_vma_proto
   if spec is None:
-    if _can_tile_ra2a_3d(x, quantized=False):
+    tile_shape = _ra2a_3d_tile_shape()
+    if _can_tile_ra2a_3d(x, quantized=False, tile_shape=tile_shape):
       d = x.shape[1]
-      in_shape = (x.shape[0], d // _RA2A_3D_TILE_LANES, _RA2A_3D_TILE_LANES)
-      out_shape = (out_rows, d // _RA2A_3D_TILE_LANES, _RA2A_3D_TILE_LANES)
+      _, tile_lanes = tile_shape
+      in_shape = (x.shape[0], d // tile_lanes, tile_lanes)
+      out_shape = (out_rows, d // tile_lanes, tile_lanes)
       buf = (
           output.reshape(out_shape)
           if unwritten_mode == "caller"
@@ -2178,10 +2199,12 @@ def _ra2a_maybe_quantized(
     raise ValueError(f"Quantized ragged all-to-all expects [rows, features] operands, got {x.shape}.")
   d = x.shape[1]
   qvalue, scale = _a2a_quantize_rows(x, spec)
-  use_3d = _can_tile_ra2a_3d(x, quantized=True)
+  tile_shape = _ra2a_3d_tile_shape()
+  use_3d = _can_tile_ra2a_3d(x, quantized=True, tile_shape=tile_shape)
   if use_3d:
-    qvalue_wire = qvalue.reshape((x.shape[0], d // _RA2A_3D_TILE_LANES, _RA2A_3D_TILE_LANES))
-    q_out_shape = (out_rows, d // _RA2A_3D_TILE_LANES, _RA2A_3D_TILE_LANES)
+    _, tile_lanes = tile_shape
+    qvalue_wire = qvalue.reshape((x.shape[0], d // tile_lanes, tile_lanes))
+    q_out_shape = (out_rows, d // tile_lanes, tile_lanes)
   else:
     qvalue_wire = qvalue
     q_out_shape = (out_rows, d)
