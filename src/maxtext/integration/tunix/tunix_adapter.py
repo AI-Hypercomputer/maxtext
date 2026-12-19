@@ -109,7 +109,7 @@ class TunixMaxTextAdapter(nnx.Module):
   ):
     super().__init__()
     self.base = base_model
-    self.use_no_op_mappings = use_no_op_mappings
+    self.use_no_op_mappings = use_no_op_mappings or self.base.config.model_name not in HF_MODEL_CONFIGS
     self._vllm_weight_mapping = (
         None
         if use_no_op_mappings
