@@ -159,6 +159,57 @@ class DenseGeneralTest(unittest.TestCase):
     with self.assertRaisesRegex(ValueError, "sliced contraction is only supported when quant is None"):
       layer(inputs, slice_bounds=(0, 3))
 
+  def test_slice_bounds_with_stateless_quantization_routes_to_quant_dot_general(self):
+    batch_size = 2
+    in_features = 4
+    n_heads = 2
+    head_dim = 8
+
+    captured_shapes = []
+
+    class _DummyStatelessQuant(quantizations.Quantization):
+      """Minimal stateless quantization stub for testing sliced contractions."""
+
+      quant_mode = "train"
+      needs_apply_rngs = False
+
+      @property
+      def supports_sliced_contraction(self) -> bool:
+        return True
+
+      def dot_general_cls(self, mesh_axes=()):
+        class _DotGeneral(nnx.Module):
+          """Minimal dot_general stub recording RHS slice shapes."""
+
+          def __call__(self, lhs, rhs, dimension_numbers, precision=None, preferred_element_type=None):  # pylint: disable=arguments-differ
+            captured_shapes.append(rhs.shape)
+            return jax.lax.dot_general(
+                lhs,
+                rhs,
+                dimension_numbers=dimension_numbers,
+                precision=precision,
+                preferred_element_type=preferred_element_type,
+            )
+
+        return _DotGeneral
+
+    layer = linears.DenseGeneral(
+        in_features_shape=in_features,
+        out_features_shape=(n_heads, head_dim),
+        use_bias=True,
+        quant=_DummyStatelessQuant(),
+        rngs=self.rngs,
+    )
+    inputs = jax.random.normal(jax.random.PRNGKey(0), (batch_size, in_features))
+    full_output = layer(inputs)
+    captured_shapes.clear()
+    slice1 = layer(inputs, slice_bounds=(0, 3))
+    slice2 = layer(inputs, slice_bounds=(3, head_dim))
+
+    self.assertEqual(captured_shapes, [(in_features, n_heads, 3), (in_features, n_heads, head_dim - 3)])
+    np.testing.assert_allclose(slice1, full_output[..., :3], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(slice2, full_output[..., 3:], rtol=1e-5, atol=1e-5)
+
   def _capture_dispatched_kernel(self, layer, inputs):
     """Runs `layer` and returns the kernel handed to the dot_general dispatcher."""
     captured = {}
