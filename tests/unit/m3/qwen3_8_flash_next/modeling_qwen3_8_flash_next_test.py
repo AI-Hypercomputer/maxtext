@@ -338,7 +338,9 @@ class Qwen3_8GDNTest(_SingleDeviceMeshTestCase):
       np.testing.assert_allclose(np.array(chunk_out), np.array(rec_out), rtol=1e-5, atol=1e-5)
       np.testing.assert_allclose(np.array(chunk_state), np.array(rec_state), rtol=1e-5, atol=1e-5)
 
-  def _make_gdn_layer(self, conv_kernel_size: int) -> modeling_qwen3_8_flash_next.Qwen3_8GatedDeltaNet:
+  def _make_gdn_layer(
+      self, conv_kernel_size: int = 4, kernel_backend: str = "auto"
+  ) -> modeling_qwen3_8_flash_next.Qwen3_8GatedDeltaNet:
     return modeling_qwen3_8_flash_next.Qwen3_8GatedDeltaNet(
         emb_dim=64,
         num_k_heads=2,
@@ -348,6 +350,7 @@ class Qwen3_8GDNTest(_SingleDeviceMeshTestCase):
         conv_kernel_size=conv_kernel_size,
         chunk_size=64,
         output_gate_activation="sigmoid",
+        kernel_backend=kernel_backend,
         dtype=jnp.float32,
         weight_dtype=jnp.float32,
         rngs=nnx.Rngs(0),
@@ -481,6 +484,198 @@ class Qwen3_8GDNTest(_SingleDeviceMeshTestCase):
           jnp.zeros((1, 4, 5), dtype=jnp.float32),
           jnp.zeros((1, 4, 5), dtype=jnp.float32),
       )
+
+  def test_gdn_tokamax_backend_selection(self):
+    """Verifies GDN kernel_backend routing, un-repeated GQA, and pre-sigmoid beta_logits."""
+    m3_kernels = modeling_qwen3_8_flash_next.m3_kernels
+    b, s, emb_dim = 2, 128, 64
+    rng = np.random.default_rng(77)
+    x = jnp.array(rng.standard_normal((b, s, emb_dim), dtype=np.float32))
+    mask = jnp.ones((b, s), dtype=jnp.int32).at[0, 96:].set(0).at[1, 112:].set(0)
+
+    mod_jax = self._make_gdn_layer(kernel_backend="jax")
+    mod_auto = self._make_gdn_layer(kernel_backend="auto")
+    mod_tk = self._make_gdn_layer(kernel_backend="tokamax")
+    nnx.update(mod_auto, nnx.state(mod_jax))
+    nnx.update(mod_tk, nnx.state(mod_jax))
+
+    out_jax = mod_jax(x, attention_mask=mask)
+    out_auto = mod_auto(x, attention_mask=mask)
+    assert isinstance(out_jax, jax.Array) and isinstance(out_auto, jax.Array)
+    np.testing.assert_allclose(np.array(out_auto), np.array(out_jax), rtol=1e-6, atol=1e-6)
+
+    with self.assertRaisesRegex(ValueError, "TPU gen >= 6"):
+      mod_tk(x, attention_mask=mask)
+
+    # Verify caller passes un-repeated H_k (2, not H_v=4), pre-sigmoid beta logits (masked to -1024.0),
+    # and effective segment_ids (with attention_mask zeros applied).
+    captured: dict[str, jax.Array | None] = {}
+
+    def _capture_gdn(q_i, k_i, v_i, g_i, b_logits_i, **kw):
+      captured["q"] = q_i
+      captured["k"] = k_i
+      captured["v"] = v_i
+      captured["g"] = g_i
+      captured["b_logits"] = b_logits_i
+      captured["segment_ids"] = kw.get("segment_ids")
+      return jnp.zeros_like(v_i)
+
+    with mock.patch.object(m3_kernels, "gated_delta_net", side_effect=_capture_gdn):
+      mod_auto(x, attention_mask=mask)
+    cap_q, cap_k, cap_v, cap_b = captured["q"], captured["k"], captured["v"], captured["b_logits"]
+    assert cap_q is not None and cap_k is not None and cap_v is not None and cap_b is not None
+    self.assertEqual(cap_q.shape[2], 2)
+    self.assertEqual(cap_k.shape[2], 2)
+    self.assertEqual(cap_v.shape[2], 4)
+    self.assertIsNone(captured["segment_ids"])
+    np.testing.assert_allclose(np.array(cap_b[0, 96:]), -1024.0)
+    expected_b = mod_auto.in_proj_b((x * mask[:, :, None]).astype(x.dtype))
+    np.testing.assert_allclose(np.array(cap_b[0, :96]), np.array(expected_b[0, :96]), rtol=1e-6)
+
+    seg = jnp.ones((b, s), dtype=jnp.int32).at[0, 48:96].set(2).at[0, 96:].set(0).at[1, 64:112].set(2).at[1, 112:].set(0)
+    mask_extra = jnp.ones((b, s), dtype=jnp.int32).at[1, 100:].set(0)
+    expected_eff_seg = jnp.where(mask_extra != 0, seg, 0)
+    with mock.patch.object(m3_kernels, "gated_delta_net", side_effect=_capture_gdn):
+      mod_auto(x, attention_mask=mask_extra, segment_ids=seg)
+    cap_seg, cap_b2 = captured["segment_ids"], captured["b_logits"]
+    assert cap_seg is not None and cap_b2 is not None
+    np.testing.assert_array_equal(np.array(cap_seg), np.array(expected_eff_seg))
+    np.testing.assert_allclose(np.array(cap_b2[0, 96:]), -1024.0)
+    np.testing.assert_allclose(np.array(cap_b2[1, 100:]), -1024.0)
+
+  def test_gdn_tokamax_xla_parity(self):
+    """Verifies Tokamax GDN XLA forward + backward parity against pure-JAX chunked GDN (masked & packed)."""
+    m3_kernels = modeling_qwen3_8_flash_next.m3_kernels
+    if not m3_kernels.tokamax_gdn_available():
+      self.skipTest("tokamax.ops.gated_delta_net is not available in this Tokamax build.")
+
+    b, s, h_k, h_v, d = 2, 128, 2, 4, 32
+    rng = np.random.default_rng(77)
+    q = jnp.array(rng.standard_normal((b, s, h_k, d), dtype=np.float32))
+    k = jnp.array(rng.standard_normal((b, s, h_k, d), dtype=np.float32))
+    v = jnp.array(rng.standard_normal((b, s, h_v, d), dtype=np.float32) * 0.2)
+    g = jnp.array(-rng.uniform(0.02, 0.3, size=(b, s, h_v)).astype(np.float32))
+    b_raw = jnp.array(rng.standard_normal((b, s, h_v)).astype(np.float32))
+    cotangent = jnp.array(rng.standard_normal((b, s, h_v, d)).astype(np.float32))
+
+    unpacked_mask = jnp.ones((b, s), dtype=jnp.int32).at[0, 96:].set(0).at[1, 112:].set(0)
+    packed_seg = (
+        jnp.ones((b, s), dtype=jnp.int32).at[0, 48:104].set(2).at[0, 104:].set(0).at[1, 72:112].set(2).at[1, 112:].set(0)
+    )
+    cases = (
+        ("masked_unpacked", unpacked_mask != 0, None),
+        ("packed_multidoc_trailing_zero", packed_seg != 0, packed_seg),
+    )
+
+    for case_name, m_bool, seg_arg in cases:
+      k_m = jnp.where(m_bool[:, :, None, None], k, 0.0)
+      v_m = jnp.where(m_bool[:, :, None, None], v, 0.0)
+      g_m = jnp.where(m_bool[:, :, None], g, 0.0)
+      b_m = jnp.where(m_bool[:, :, None], b_raw, jnp.asarray(-1024.0, dtype=jnp.float32))
+      out_mask = m_bool[:, :, None, None]
+
+      def _ref_loss(q_i, k_i, v_i, g_i, b_i, m_b=m_bool, o_m=out_mask, s_i=seg_arg):
+        q_rep = jnp.repeat(q_i, h_v // h_k, axis=2)
+        k_rep = jnp.repeat(k_i, h_v // h_k, axis=2)
+        beta_i = jnp.where(m_b[:, :, None], jax.nn.sigmoid(b_i.astype(jnp.float32)), jnp.asarray(0.0, dtype=jnp.float32))
+        out, _ = modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule(
+            q_rep, k_rep, v_i, g_i, beta_i, chunk_size=64, use_qk_l2norm_in_kernel=True, segment_ids=s_i
+        )
+        return jnp.sum(jnp.where(o_m, out.astype(jnp.float32) * cotangent, 0.0)), out
+
+      def _tk_loss(q_i, k_i, v_i, g_i, b_i, o_m=out_mask, s_i=seg_arg):
+        out = m3_kernels.gated_delta_net(
+            q_i,
+            k_i,
+            v_i,
+            g_i,
+            b_i,
+            chunk_size=64,
+            use_qk_l2norm=True,
+            segment_ids=s_i,
+            backend="tokamax",
+            _implementation="xla",
+        )
+        assert out is not None
+        return jnp.sum(jnp.where(o_m, out.astype(jnp.float32) * cotangent, 0.0)), out
+
+      (ref_val, ref_out), ref_grads = jax.jit(jax.value_and_grad(_ref_loss, argnums=(0, 1, 2, 3, 4), has_aux=True))(
+          q, k_m, v_m, g_m, b_m
+      )
+      (tk_val, tk_out), tk_grads = jax.jit(jax.value_and_grad(_tk_loss, argnums=(0, 1, 2, 3, 4), has_aux=True))(
+          q, k_m, v_m, g_m, b_m
+      )
+      np.testing.assert_allclose(np.array(tk_val), np.array(ref_val), rtol=1e-4, atol=1e-4, err_msg=case_name)
+      _assert_allclose_to_scale(
+          jnp.where(out_mask, tk_out, 0.0), jnp.where(out_mask, ref_out, 0.0), rtol=1e-4, atol_scale=1e-4
+      )
+      for g_tk, g_ref in zip(tk_grads, ref_grads):
+        self.assertTrue(np.all(np.isfinite(np.array(g_tk))), f"{case_name}: non-finite grad")
+        _assert_allclose_to_scale(g_tk, g_ref, rtol=1e-3, atol_scale=1e-4)
+
+    # Also verify packed multi-document + trailing-0 `segment_ids` crossing CP shards when >= 4 devices are available.
+    if jax.device_count() >= 4 and m3_kernels._tokamax_gdn_cp_supported():  # pylint: disable=protected-access
+      mesh = m3_sharding.create_mesh(ici={"fsdp": 2, "expert": 2}, devices=jax.devices()[:4])
+      m_bool = packed_seg != 0
+      out_mask = m_bool[:, :, None, None]
+      k_m = jnp.where(out_mask, k, 0.0)
+      v_m = jnp.where(out_mask, v, 0.0)
+      g_m = jnp.where(m_bool[:, :, None], g, 0.0)
+      b_m = jnp.where(m_bool[:, :, None], b_raw, jnp.asarray(-1024.0, dtype=jnp.float32))
+      with jax.set_mesh(mesh):
+
+        def _ref_cp_loss(q_i, k_i, v_i, g_i, b_i):
+          q_rep = jnp.repeat(q_i, h_v // h_k, axis=2)
+          k_rep = jnp.repeat(k_i, h_v // h_k, axis=2)
+          beta_i = jnp.where(
+              m_bool[:, :, None], jax.nn.sigmoid(b_i.astype(jnp.float32)), jnp.asarray(0.0, dtype=jnp.float32)
+          )
+          out = m3_kernels.context_parallel_chunk_gated_delta_rule(
+              q_rep,
+              k_rep,
+              v_i,
+              g_i,
+              beta_i,
+              batch_axes=("fsdp",),
+              length_axes=("expert",),
+              chunk_size=64,
+              use_qk_l2norm_in_kernel=True,
+              segment_ids=packed_seg,
+          )
+          return jnp.sum(jnp.where(out_mask, out.astype(jnp.float32) * cotangent, 0.0)), out
+
+        def _tk_cp_loss(q_i, k_i, v_i, g_i, b_i):
+          out = m3_kernels.gated_delta_net(
+              q_i,
+              k_i,
+              v_i,
+              g_i,
+              b_i,
+              chunk_size=64,
+              use_qk_l2norm=True,
+              batch_axes=("fsdp",),
+              length_axes=("expert",),
+              segment_ids=packed_seg,
+              backend="tokamax",
+              mesh=mesh,
+              _implementation="xla",
+          )
+          assert out is not None
+          return jnp.sum(jnp.where(out_mask, out.astype(jnp.float32) * cotangent, 0.0)), out
+
+        (ref_val, ref_out), ref_grads = jax.jit(jax.value_and_grad(_ref_cp_loss, argnums=(0, 1, 2, 3, 4), has_aux=True))(
+            q, k_m, v_m, g_m, b_m
+        )
+        (tk_val, tk_out), tk_grads = jax.jit(jax.value_and_grad(_tk_cp_loss, argnums=(0, 1, 2, 3, 4), has_aux=True))(
+            q, k_m, v_m, g_m, b_m
+        )
+        np.testing.assert_allclose(np.array(tk_val), np.array(ref_val), rtol=1e-4, atol=1e-4, err_msg="packed_cp")
+        _assert_allclose_to_scale(
+            jnp.where(out_mask, tk_out, 0.0), jnp.where(out_mask, ref_out, 0.0), rtol=1e-4, atol_scale=1e-4
+        )
+        for g_tk, g_ref in zip(tk_grads, ref_grads):
+          self.assertTrue(np.all(np.isfinite(np.array(g_tk))), "packed_cp: non-finite grad")
+          _assert_allclose_to_scale(g_tk, g_ref, rtol=1e-3, atol_scale=1e-4)
 
   @unittest.skipUnless(_HAS_QWEN4_EXP, "requires internal transformers qwen4_exp")
   def test_chunk_gated_delta_rule_pytorch_parity(self):
@@ -3888,6 +4083,7 @@ def _create_mini_config(
       "load_balance_loss_weight": 0.001,
       "gdn_output_gate_activation": "silu",
       "gdn_chunk_inverse": "block_doubling",
+      "gdn_kernel_backend": "auto",
       "qsa_indexer_mask": "gather",
       "qsa_attention_kernel": "dense",
       "ple_layer_ids": [],
