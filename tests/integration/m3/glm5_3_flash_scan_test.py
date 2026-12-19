@@ -607,9 +607,12 @@ class Glm5ScanTest(parameterized.TestCase):
     self.assertEqual(gate.sharding.spec, jax.sharding.PartitionSpec(None, "fsdp", "tensor"))
 
     # Negative test: missing sharding metadata when sharding is passed raises ValueError
-    class UnshardedSharding:
+    class UnshardedSharding(m3_sharding.Sharding):
 
-      def __call__(self, name: str, logical_axes: tuple[object, ...]) -> None:
+      def map_axis(self, axis: str, tensor_name: str, tensor_type: m3_sharding.TensorType) -> m3_sharding.MeshAxes:
+        del axis, tensor_name, tensor_type
+
+      def __call__(self, tensor_name, axes, tensor_type=m3_sharding.TensorType.WEIGHT) -> None:  # type: ignore[override]
         return None
 
     # Dense MoE keeps `MoEExecutor.from_settings` from resolving executor specs through the stub, which returns no specs.
@@ -618,7 +621,7 @@ class Glm5ScanTest(parameterized.TestCase):
           cfg,
           2,
           rngs=nnx.Rngs(0),
-          sharding=UnshardedSharding(),  # type: ignore[arg-type]
+          sharding=UnshardedSharding(),
           place_on_devices=False,
           moe=MoEConfig(kernel="dense"),
       )
