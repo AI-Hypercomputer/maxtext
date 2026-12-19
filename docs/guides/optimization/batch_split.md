@@ -335,6 +335,20 @@ weights across EP ranks via `ragged_all_to_all`, weights expert outputs on the e
 `combine` stays linear and weight-free, and carries microbatch-1 routing metadata across the scan
 boundary (`F4(L) -> F1(L+1)`).
 
+On TPU meshes, `batch_split_ragged.py` carries routing weights in a separate 1D `float32`
+`ragged_all_to_all` (except row-wise FP8 `dispatch_bwd`, which keeps the co-packed wire) so token
+rows preserve width `D` and use rank-3 `[rows, D // 128, 128]` tiling when `D % 1024 == 0`, passes
+precomputed reverse routing to custom-VJP backward legs so no extra offset `all_to_all`
+collectives are emitted, and splits receive-buffer handling by leg: uninitialized `jax.lax.empty`
+without masking on unquantized `dispatch` when tail rows need not be zero and on deferred
+quantization; `jax.lax.empty` plus post-collective `"prefix"`/`"segments"` zero masks on
+eager-quantized `dispatch`, `fixed` `dispatch_bwd`, row-wise `combine` forward, eager-quantized
+`combine_bwd`, 1D weight collectives, and rank-3 unquantized `dispatch_bwd` and `combine` forward;
+and zero-initialized buffers on unquantized `dispatch` requiring zero tail rows, `fixed`-scale
+`combine` forward (eager and pre-quantized), unquantized `combine_bwd` and `combine` VJP backward,
+row-wise FP8 `dispatch_bwd`, and untiled (`D % 1024 != 0`) unquantized token legs. Off TPU (GPU),
+per-row weight co-packing and existing receive-buffer initialization remain unchanged.
+
 Because two microbatch receive buffers are live concurrently, set `ragged_buffer_factor > 0`
 (for example `1.25` to `2.0`) at wide EP (`ici_expert_parallelism > 1`) rather than the dropless
 default `ragged_buffer_factor=-1`, and monitor `moe_has_overflow`. On TPU7x 3D torus meshes,
