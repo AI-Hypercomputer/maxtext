@@ -137,12 +137,15 @@ DEFAULT_FP8_UNQUANTIZED_MODULES = (
 def get_unquantized_modules(config: Config, fp8: bool = False) -> tuple[str, ...]:
   """Returns `config.unquantized_modules`, or DEFAULT_FP8_UNQUANTIZED_MODULES if it is empty and FP8 is used.
 
-  FP8 is used when `fp8` is set or `weight_dtype` is FP8.
+  FP8 is used when `fp8` is set, `weight_dtype` is FP8, or `fp8_dense_fake_quant` is on (so the trainer keeps the
+  same modules unquantized as the FP8 rollout).
   """
   unquantized = getattr(config, "unquantized_modules", None) or ()
   if isinstance(unquantized, str):
     unquantized = (unquantized,)
-  if not unquantized and (fp8 or is_fp8_dtype(getattr(config, "weight_dtype", None))):
+  if not unquantized and (
+      fp8 or is_fp8_dtype(getattr(config, "weight_dtype", None)) or getattr(config, "fp8_dense_fake_quant", False)
+  ):
     return DEFAULT_FP8_UNQUANTIZED_MODULES
   return tuple(unquantized)
 

@@ -44,6 +44,7 @@ from maxtext.common.common_types import (
     VisionEncoderBlockType,
     is_fp8_dtype,
     is_module_unquantized,
+    is_quantized_weight_dtype,
     moe_qwag_flag,
 )
 from maxtext.utils import gcs_utils
@@ -676,6 +677,23 @@ class Quantization(BaseModel):
           "quantization=serve_fp8_weight only: serve FP8 DenseGeneral layers with per-output-channel scales. "
           "Layers without weight_block_size get per-channel scales, and the vLLM adapter requantizes block-wise "
           "FP8 checkpoint weights to per-channel after loading, which avoids sub-channel tiling in the FP8 matmul."
+      ),
+  )
+  fp8_kv_fake_quant: bool = Field(
+      False,
+      description=(
+          "Apply FP8 (float8_e4m3fn) straight-through fake quantization to attention K/V in train mode, matching a "
+          "rollout FP8 KV cache with unit k/v scales (k_scale = v_scale = 1.0, the vLLM default): K/V are clipped to "
+          "+-448 and cast, with no scaling. Not valid for a rollout that uses calibrated KV scales."
+      ),
+  )
+  fp8_dense_fake_quant: bool = Field(
+      False,
+      description=(
+          "Train mode, unquantized (bf16/f32) trainer only: apply native FP8 (float8_e4m3fn) straight-through fake "
+          "quantization to non-MoE DenseGeneral layers to align with ServeFp8WeightQuantization on the rollout. "
+          "Layers with one contracted axis run the rollout's FP8 matmul; multi-axis contractions (e.g. Attention.out) "
+          "fake-quantize only the weight, as the rollout dequantizes them. Routed experts use moe_fake_quant_dtype."
       ),
   )
   bwd_quantization_calibration_method: str = Field(
@@ -3123,6 +3141,14 @@ class Qwen3Next(BaseModel):
           "Context parallelism mode for Gated Delta Net: 'seq' shards the sequence with cross-rank state "
           "composition, 'head' transposes via all-to-all to shard key/value head groups across context ranks, "
           "and 'auto' selects automatically."
+      ),
+  )
+  gdn_float32_compute: bool = Field(
+      False,
+      description=(
+          "Train mode, jax (non-Tokamax) Gated Delta Net only: compute beta and the chunked delta rule (L2 norm, "
+          "query scaling, WY recurrence) in float32 instead of `dtype`, matching the HF reference and the "
+          "tpu_inference Pallas GDN kernel for trainer/rollout logprob parity. Uses more activation memory."
       ),
   )
   use_tokamax_gdn: bool = Field(
@@ -7713,6 +7739,43 @@ def _validate_serve_fp8_dense(config: Any) -> None:
       )
 
 
+def _validate_fp8_fake_quant(config: Any) -> None:
+  """Checks the trainer-side FP8 parity options. Shared by MaxTextConfig and RLConfig.
+
+  `fp8_dense_fake_quant` replaces the dense layers' quantization with straight-through FP8 fake quantization of a
+  bf16/f32 trainer, so it cannot be combined with another quantization, quantized weights, or the options whose
+  dot_general paths it does not implement.
+  """
+  if config.fp8_dense_fake_quant:
+    lora = getattr(config, "lora", None)
+    conflicts = {
+        f"quantization={config.quantization!r}": bool(config.quantization),
+        "use_qwix_quantization=True": config.use_qwix_quantization,
+        f"weight_dtype={config.weight_dtype!r}": is_quantized_weight_dtype(config.weight_dtype),
+        f"weight_block_size={config.weight_block_size!r}": config.weight_block_size is not None,
+        "shard_mode='explicit'": config.shard_mode == ShardMode.EXPLICIT,
+        "gdn_in_proj_kernel_order=True": getattr(config, "gdn_in_proj_kernel_order", False),
+        "gdn_fp8_projections=True": getattr(config, "gdn_fp8_projections", False),
+        "query_proj_kernel_gather_once=True": getattr(config, "query_proj_kernel_gather_once", False),
+        "lora.enable_lora=True": bool(lora is not None and lora.enable_lora),
+        "model_call_mode='inference'": getattr(config, "model_call_mode", "") == "inference",
+    }
+    bad = [name for name, conflict in conflicts.items() if conflict]
+    if bad:
+      raise ValueError(
+          "fp8_dense_fake_quant=True is a train-mode option for an unquantized (bf16/f32) trainer and does not "
+          f"support: {', '.join(bad)}."
+      )
+  if config.gdn_float32_compute:
+    if config.decoder_block not in (DecoderBlockType.QWEN3_NEXT, DecoderBlockType.QWEN3_5):
+      raise ValueError(
+          f"gdn_float32_compute=True requires a Gated Delta Net decoder_block ('qwen3_next' or 'qwen3_5'), got "
+          f"{config.decoder_block!r}."
+      )
+    if config.use_tokamax_gdn:
+      raise ValueError("gdn_float32_compute=True applies to the jax GDN kernel and requires use_tokamax_gdn=False.")
+
+
 def _validate_weight_planner(config: Any) -> None:
   """Rejects `use_weight_planner=True` with the rollout setups the planner does not cover yet."""
   if not config.use_weight_planner:
@@ -10294,6 +10357,7 @@ class MaxTextConfig(
     _validate_index_share(self)
     _validate_batch_split(self)
     _validate_serve_fp8_dense(self)
+    _validate_fp8_fake_quant(self)
     if self.using_pipeline_parallelism:
       if self.decoder_block == DecoderBlockType.MUSE_SPARK:
         raise ValueError("muse_spark does not support pipeline parallelism; do not enable pipeline parallelism.")
@@ -12751,6 +12815,7 @@ class RLConfig(
     )
     _validate_batch_split(self)
     _validate_serve_fp8_dense(self)
+    _validate_fp8_fake_quant(self)
     MaxTextConfig._validate_context_parallel_attention_load_balance(self)  # pylint: disable=protected-access
     MaxTextConfig.validate_moe_quantize_combine_bwd_method(self)
     MaxTextConfig.validate_moe_quantize_a2a_methods(self)

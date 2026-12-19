@@ -435,12 +435,15 @@ def jax_chunk_gated_delta_rule(
   initial_dtype = query.dtype
 
   if use_qk_norm_in_gdn:
-    query = l2norm(query, dim=-1, eps=1e-6)
-    key = l2norm(key, dim=-1, eps=1e-6)
+    # Normalize in the wider of the input and compute dtypes, so a float32 `compute_dtype` (gdn_float32_compute)
+    # also gets a float32 L2 norm, as in the HF reference and the tpu_inference Pallas GDN kernel.
+    norm_dtype = jnp.promote_types(query.dtype, compute_dtype)
+    query = l2norm(query.astype(norm_dtype), dim=-1, eps=1e-6)
+    key = l2norm(key.astype(norm_dtype), dim=-1, eps=1e-6)
 
   g = g.astype(jnp.float32)
 
-  # 2. Cast inputs to the requested compute_dtype (cfg.dtype) to save memory/compute
+  # 2. Cast inputs to the requested compute_dtype (cfg.dtype, or float32 with gdn_float32_compute)
   query = query.astype(compute_dtype)
   key = key.astype(compute_dtype)
   value = value.astype(compute_dtype)
@@ -1659,8 +1662,12 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
                 or (recurrent_state is None and active_cache is None and len(prefill_cp_axes) == 1)
             )
         )
+    # gdn_float32_compute (train mode, jax kernel): beta and the chunked delta rule run in float32 to match the
+    # rollout's tpu_inference Pallas GDN kernel. Not used for prefill/decode, so the recurrent state keeps `dtype`.
+    gdn_float32 = cfg.gdn_float32_compute and model_mode == MODEL_MODE_TRAIN and not use_tokamax
+    gdn_compute_dtype = jnp.float32 if gdn_float32 else cfg.dtype
     # beta shape: (B, S, H_v)
-    beta = None if use_tokamax else jax.nn.sigmoid(b)
+    beta = None if use_tokamax else jax.nn.sigmoid(b.astype(jnp.float32) if gdn_float32 else b)
     # g shape: (B, S, H_v), computed in float32 to preserve precision for g_cumsum and A_log/dt_bias gradients
     g = -jnp.exp(A_log) * jax.nn.softplus(a.astype(jnp.float32) + dt_bias)
 
@@ -1960,7 +1967,7 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
               chunk_size=cfg.gdn_chunk_size,
               initial_state=init_h,
               use_qk_norm_in_gdn=cfg.use_qk_norm_in_gdn,
-              compute_dtype=cfg.dtype,
+              compute_dtype=gdn_compute_dtype,
               cp_axis=cp_axes_for_scan,
               segment_ids=seg_val,
               has_initial_state=has_initial_state,
@@ -2003,7 +2010,7 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
           chunk_size=cfg.gdn_chunk_size,
           initial_state=recurrent_state,
           use_qk_norm_in_gdn=cfg.use_qk_norm_in_gdn,
-          compute_dtype=cfg.dtype,
+          compute_dtype=gdn_compute_dtype,
           segment_ids=packed_segment_ids,
           chunk_inverse=chunk_inverse,
       )
@@ -2139,6 +2146,8 @@ class Qwen3NextFullAttention(nnx.Module):
         head_dim=cfg.head_dim,
         max_target_length=cfg.max_target_length,
         max_prefill_predict_length=cfg.max_prefill_predict_length,
+        float32_qk_product=cfg.float32_qk_product,
+        float32_logits=cfg.float32_logits,
         attention_kernel=cfg.attention,
         inputs_q_shape=dummy_inputs_shape,
         inputs_kv_shape=dummy_inputs_shape,

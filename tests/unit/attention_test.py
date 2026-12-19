@@ -67,7 +67,8 @@ from maxtext.layers.attention_op import (
     _make_bidirectional_block_mask,
     _resolve_attention_type,
 )
-from maxtext.layers.attentions import Attention
+from maxtext.layers import attentions
+from maxtext.layers.attentions import Attention, fp8_kv_fake_quant
 from maxtext.layers import embeddings
 from maxtext.layers import quantizations
 from maxtext.kernels.attention import jax_flash_attention
@@ -10628,6 +10629,76 @@ class MLAAbsorbedMQATest(attention_test_util.MLATestBase):
       ref_g_w, ref_g_v = jax.grad(ref_loss_fn, argnums=(0, 1))(attn_weights, value)
       np.testing.assert_allclose(g_w, ref_g_w, rtol=1e-5, atol=1e-5)
       np.testing.assert_allclose(g_v, ref_g_v, rtol=1e-5, atol=1e-5)
+
+
+class Fp8KvFakeQuantTest(parameterized.TestCase):
+  """`fp8_kv_fake_quant`: unit-scale FP8 K/V in the forward pass, straight-through gradients."""
+
+  def test_forward_clips_and_rounds_to_fp8(self):
+    x = jnp.asarray([[-1000.0, -448.0, -0.3, 0.0, 0.1234, 1.7, 300.0, 1000.0]], jnp.float32)
+    for fn in (fp8_kv_fake_quant, jax.jit(fp8_kv_fake_quant, static_argnums=1)):
+      y = fn(x, jnp.bfloat16)
+      self.assertEqual(y.dtype, x.dtype)
+      want = jnp.clip(x.astype(jnp.bfloat16), -448.0, 448.0).astype(jnp.float8_e4m3fn).astype(jnp.float32)
+      np.testing.assert_array_equal(np.asarray(y), np.asarray(want))
+      self.assertEqual(float(y[0, 0]), -448.0)
+      self.assertEqual(float(y[0, -1]), 448.0)
+      self.assertNotEqual(float(y[0, 4]), 0.1234)  # Rounded to the FP8 grid.
+
+  def test_gradient_is_straight_through(self):
+    x = jax.random.normal(jax.random.PRNGKey(0), (2, 3, 4), jnp.float32) * 600.0
+    weights = jax.random.normal(jax.random.PRNGKey(1), x.shape, jnp.float32)
+    grad_fn = jax.jit(jax.grad(lambda v: jnp.sum(fp8_kv_fake_quant(v, jnp.bfloat16) * weights)))
+    # The clip and the cast are both treated as the identity, also for clipped values.
+    np.testing.assert_array_equal(np.asarray(grad_fn(x)), np.asarray(weights))
+
+
+class Fp8KvFakeQuantAttentionTest(parameterized.TestCase):
+  """`fp8_kv_fake_quant` only changes train mode, and does nothing when off."""
+
+  # Reuse the dot-product Attention builder (tensor_parallelism=1 here).
+  # pylint: disable=protected-access
+  _TENSOR_PARALLELISM = MqaTensorParallelAttentionTest._TENSOR_PARALLELISM
+  _SEQUENCE_LENGTH = 16
+  _setup = MqaTensorParallelAttentionTest._setup
+  _inputs = MqaTensorParallelAttentionTest._inputs
+  # pylint: enable=protected-access
+
+  def _layer(self, model_mode, **overrides):
+    """Builds a dot-product Attention layer for `model_mode`; returns a function running one forward pass."""
+    config, mesh, attention = self._setup(1, 1, model_mode, **overrides)
+    inputs, positions, segment_ids = self._inputs(config, self._SEQUENCE_LENGTH)
+
+    def run():
+      with jax.set_mesh(mesh), nn_partitioning.axis_rules(config.logical_axis_rules):
+        out, _ = attention(
+            inputs,
+            inputs,
+            decoder_segment_ids=segment_ids,
+            inputs_positions=positions,
+            deterministic=True,
+            model_mode=model_mode,
+        )
+      return np.asarray(jax.device_get(out))
+
+    return run
+
+  def test_fp8_kv_fake_quant_changes_train_mode_only(self):
+    run_train = self._layer(MODEL_MODE_TRAIN, fp8_kv_fake_quant=True)
+    with mock.patch.object(attentions, "fp8_kv_fake_quant", wraps=fp8_kv_fake_quant) as spy:
+      fake_quant = run_train()
+    self.assertEqual(spy.call_count, 2)  # K and V.
+    # The same layer with the fake quantization replaced by the identity is the bf16/f32 baseline.
+    with mock.patch.object(attentions, "fp8_kv_fake_quant", side_effect=lambda x, dtype: x):
+      baseline = run_train()
+    self.assertFalse(np.array_equal(fake_quant, baseline))
+    # FP8 rounding of K/V is a small perturbation of the attention output.
+    self.assertLess(np.linalg.norm(fake_quant - baseline) / np.linalg.norm(baseline), 0.1)
+    # Prefill writes the KV cache instead; the trainer-only option does not apply there.
+    run_prefill = self._layer(MODEL_MODE_PREFILL, fp8_kv_fake_quant=True)
+    with mock.patch.object(attentions, "fp8_kv_fake_quant", wraps=fp8_kv_fake_quant) as spy:
+      run_prefill()
+    spy.assert_not_called()
 
 
 if __name__ == "__main__":
