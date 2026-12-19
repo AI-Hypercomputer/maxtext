@@ -450,13 +450,12 @@ def jax_recurrent_gated_delta_rule(
     seg_reset = jnp.moveaxis(m3_kernels.compute_segment_resets(segment_ids), 1, 0)
   else:
     seg_reset = None
-  if use_qk_l2norm_in_kernel:
-    query, key = l2norm(query, dim=-1, eps=1e-6), l2norm(key, dim=-1, eps=1e-6)
-
   b, _, h, d_k = key.shape
   d_v = value.shape[-1]
-  query = jnp.swapaxes(query.astype(jnp.float32), 1, 2) * (1.0 / jnp.sqrt(d_k))
-  key, value, beta, g = (jnp.swapaxes(x.astype(jnp.float32), 1, 2) for x in (key, value, beta, g))
+  query, key, value, beta, g = (jnp.swapaxes(x.astype(jnp.float32), 1, 2) for x in (query, key, value, beta, g))
+  if use_qk_l2norm_in_kernel:
+    query, key = l2norm(query, dim=-1, eps=1e-6), l2norm(key, dim=-1, eps=1e-6)
+  query = query * (1.0 / jnp.sqrt(d_k))
 
   init_state = _init_state((b, h, d_k, d_v), initial_state)
 
