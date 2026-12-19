@@ -21,7 +21,8 @@ indices, sums them up, and scatters the results.
 
 import array
 import functools
-from typing import Any
+import inspect
+from typing import Any, cast
 
 import jax
 from jax import core
@@ -53,6 +54,42 @@ class VectorTypeHelper:
 _I32 = VectorTypeHelper(functools.partial(ir.IntegerType.get_signless, 32))
 _F32 = VectorTypeHelper(ir.F32Type.get)
 _BF16 = VectorTypeHelper(ir.BF16Type.get)
+
+# Older jaxlib releases take a single `semaphore` in `tpu.enqueue_indirect_dma`
+# and `tpu.wait_indirect_dma` instead of separate source and target semaphores.
+# The legacy calls go through `cast(Any, ...)` because the type stubs describe
+# only the installed signature.
+_HAS_INDIRECT_DMA_SOURCE_TARGET_SEMAPHORES = "wait_target" in inspect.signature(tpu.wait_indirect_dma).parameters
+
+
+def _enqueue_indirect_dma(*, source, target, offsets, source_semaphore=None, target_semaphore=None):
+  """Calls `tpu.enqueue_indirect_dma` with the signature of the installed jaxlib."""
+  if _HAS_INDIRECT_DMA_SOURCE_TARGET_SEMAPHORES:
+    tpu.enqueue_indirect_dma(
+        source=source,
+        target=target,
+        offsets=offsets,
+        source_semaphore=source_semaphore,
+        target_semaphore=target_semaphore,
+    )
+  else:
+    semaphore = source_semaphore if target_semaphore is None else target_semaphore
+    cast(Any, tpu.enqueue_indirect_dma)(source=source, target=target, offsets=offsets, semaphore=semaphore)
+
+
+def _wait_indirect_dma(*, source, target, wait_target, source_semaphore=None, target_semaphore=None):
+  """Calls `tpu.wait_indirect_dma` with the signature of the installed jaxlib."""
+  if _HAS_INDIRECT_DMA_SOURCE_TARGET_SEMAPHORES:
+    tpu.wait_indirect_dma(
+        source=source,
+        target=target,
+        source_semaphore=source_semaphore,
+        target_semaphore=target_semaphore,
+        wait_target=wait_target,
+    )
+  else:
+    semaphore = target_semaphore if wait_target else source_semaphore
+    cast(Any, tpu.wait_indirect_dma)(semaphore=semaphore, src=source, dst=target)
 
 
 @jax.jit(
@@ -386,13 +423,18 @@ def sc_gather_reduce(
         )
         offsets = arith.addi(lin_idx_base_vec, iota)
 
-        tpu.enqueue_indirect_dma(
+        _enqueue_indirect_dma(
             source=weights_ref,
             target=dst_tile,
             offsets=offsets,
-            semaphore=sflag,
+            target_semaphore=sflag,
         )
-        tpu.wait_indirect_dma(semaphore=sflag, src=weights_ref, dst=dst_tile)
+        _wait_indirect_dma(
+            source=weights_ref,
+            target=dst_tile,
+            target_semaphore=sflag,
+            wait_target=True,
+        )
 
         return parity
 
@@ -1146,11 +1188,11 @@ def sc_gather_reduce(
             static_strides=[mem_num, 1],
         )
 
-        tpu.enqueue_indirect_dma(
+        _enqueue_indirect_dma(
             source=op_ref,
             target=scratch_0,
             offsets=offset_tile_0,
-            semaphore=sflag_0,
+            target_semaphore=sflag_0,
         )
 
         #############
@@ -1238,15 +1280,20 @@ def sc_gather_reduce(
 
           offset_tile_1, idx_parity_1 = fill_load_offset_tile(offset_tile_1, idx_tile_1, col_chunk_ij)
 
-          tpu.enqueue_indirect_dma(
+          _enqueue_indirect_dma(
               source=op_ref,
               target=scratch_1,
               offsets=offset_tile_1,
-              semaphore=sflag_1,
+              target_semaphore=sflag_1,
           )
 
           # wait stream #0
-          tpu.wait_indirect_dma(semaphore=sflag_0, src=op_ref, dst=scratch_0)
+          _wait_indirect_dma(
+              source=op_ref,
+              target=scratch_0,
+              target_semaphore=sflag_0,
+              wait_target=True,
+          )
 
           # process #0
           scratch_out_0 = perform_add(
@@ -1268,11 +1315,11 @@ def sc_gather_reduce(
                   const_lut(reduce_group_size),
               ),
           )
-          tpu.enqueue_indirect_dma(
+          _enqueue_indirect_dma(
               source=scratch_out_0,
               target=out_ref,
               offsets=offset_tile_out_0,
-              semaphore=sflag_out_0,
+              source_semaphore=sflag_out_0,
           )
 
           if topk_weights is not None:
@@ -1303,15 +1350,20 @@ def sc_gather_reduce(
 
           offset_tile_0, idx_parity_0 = fill_load_offset_tile(offset_tile_0, idx_tile_0, col_chunk_ij)
 
-          tpu.enqueue_indirect_dma(
+          _enqueue_indirect_dma(
               source=op_ref,
               target=scratch_0,
               offsets=offset_tile_0,
-              semaphore=sflag_0,
+              target_semaphore=sflag_0,
           )
 
           # wait stream #1
-          tpu.wait_indirect_dma(semaphore=sflag_1, src=op_ref, dst=scratch_1)
+          _wait_indirect_dma(
+              source=op_ref,
+              target=scratch_1,
+              target_semaphore=sflag_1,
+              wait_target=True,
+          )
 
           # # process #1
           scratch_out_1 = perform_add(
@@ -1330,17 +1382,27 @@ def sc_gather_reduce(
                   const_lut(reduce_group_size),
               ),
           )
-          tpu.enqueue_indirect_dma(
+          _enqueue_indirect_dma(
               source=scratch_out_1,
               target=out_ref,
               offsets=offset_tile_out_1,
-              semaphore=sflag_out_1,
+              source_semaphore=sflag_out_1,
           )
 
           # wait stream #0 out
-          tpu.wait_indirect_dma(semaphore=sflag_out_0, src=scratch_out_0, dst=out_ref)
+          _wait_indirect_dma(
+              source=scratch_out_0,
+              target=out_ref,
+              source_semaphore=sflag_out_0,
+              wait_target=False,
+          )
           # wait stream #1 out
-          tpu.wait_indirect_dma(semaphore=sflag_out_1, src=scratch_out_1, dst=out_ref)
+          _wait_indirect_dma(
+              source=scratch_out_1,
+              target=out_ref,
+              source_semaphore=sflag_out_1,
+              wait_target=False,
+          )
 
           # return #0 and #1
           scf.YieldOp(
@@ -1419,15 +1481,20 @@ def sc_gather_reduce(
 
         offset_tile_1, idx_parity_1 = fill_load_offset_tile(offset_tile_1, idx_tile_1, col_chunk_ij)
 
-        tpu.enqueue_indirect_dma(
+        _enqueue_indirect_dma(
             source=op_ref,
             target=scratch_1,
             offsets=offset_tile_1,
-            semaphore=sflag_1,
+            target_semaphore=sflag_1,
         )
 
         # wait stream #0
-        tpu.wait_indirect_dma(semaphore=sflag_0, src=op_ref, dst=scratch_0)
+        _wait_indirect_dma(
+            source=op_ref,
+            target=scratch_0,
+            target_semaphore=sflag_0,
+            wait_target=True,
+        )
 
         # process #0
         scratch_out_0 = perform_add(
@@ -1446,15 +1513,20 @@ def sc_gather_reduce(
                 const_lut((idx.shape[0] // num_sc // reduce_group_size) - 4),
             ),
         )
-        tpu.enqueue_indirect_dma(
+        _enqueue_indirect_dma(
             source=scratch_out_0,
             target=out_ref,
             offsets=offset_tile_out_0,
-            semaphore=sflag_out_0,
+            source_semaphore=sflag_out_0,
         )
 
         # wait stream #1
-        tpu.wait_indirect_dma(semaphore=sflag_1, src=op_ref, dst=scratch_1)
+        _wait_indirect_dma(
+            source=op_ref,
+            target=scratch_1,
+            target_semaphore=sflag_1,
+            wait_target=True,
+        )
 
         # process #1
         scratch_out_1 = perform_add(
@@ -1473,14 +1545,24 @@ def sc_gather_reduce(
                 const_lut((idx.shape[0] // num_sc // reduce_group_size) - 2),
             ),
         )
-        tpu.enqueue_indirect_dma(
+        _enqueue_indirect_dma(
             source=scratch_out_1,
             target=out_ref,
             offsets=offset_tile_out_1,
-            semaphore=sflag_out_1,
+            source_semaphore=sflag_out_1,
         )
-        tpu.wait_indirect_dma(semaphore=sflag_out_0, src=scratch_out_0, dst=out_ref)
-        tpu.wait_indirect_dma(semaphore=sflag_out_1, src=scratch_out_1, dst=out_ref)
+        _wait_indirect_dma(
+            source=scratch_out_0,
+            target=out_ref,
+            source_semaphore=sflag_out_0,
+            wait_target=False,
+        )
+        _wait_indirect_dma(
+            source=scratch_out_1,
+            target=out_ref,
+            source_semaphore=sflag_out_1,
+            wait_target=False,
+        )
 
         scf.YieldOp([])
 
