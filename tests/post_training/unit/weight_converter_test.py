@@ -932,6 +932,75 @@ class TargetFreeConversionTest(unittest.TestCase):
         with self.assertRaisesRegex(ConversionPlanError, "Unsupported target_dtype"):
           converter.convert(source, target_state=None)
 
+  def test_case_11b_target_free_olmoe3_layers_0_and_scanned_blocks(self):
+    cfg = _config(
+        inhomogeneous_layer_cycle_interval=2,
+        num_decoder_layers=6,
+        prefuse_moe_weights=True,
+    )
+    # layers_0 holds the unscanned first cycle (layers 0..1); scanned_blocks holds cycles 1..2 (layers 2..5).
+    source = {
+        "base": {
+            "token_embedder": {"embedding": _arr(16, EMB, offset=1)},
+            "decoder": {
+                "decoder_norm": {"scale": _arr(EMB, offset=2)},
+                "layers_0": {
+                    "layer_0": {
+                        "attn_in_norm": {"scale": _arr(EMB, offset=10)},
+                        "moe_block": {
+                            "wi_0": _arr(EXPERTS, EMB, 8, offset=20),
+                            "wi_1": _arr(EXPERTS, EMB, 8, offset=30),
+                        },
+                    },
+                    "layer_1": {
+                        "attn_in_norm": {"scale": _arr(EMB, offset=40)},
+                        "moe_block": {
+                            "wi_0": _arr(EXPERTS, EMB, 8, offset=50),
+                            "wi_1": _arr(EXPERTS, EMB, 8, offset=60),
+                        },
+                    },
+                },
+                "scanned_blocks": {
+                    "layer_0": {
+                        "attn_in_norm": {"scale": _arr(EMB, 2, offset=100)},
+                        "moe_block": {
+                            "wi_0": _arr(EXPERTS, 2, EMB, 8, offset=200),
+                            "wi_1": _arr(EXPERTS, 2, EMB, 8, offset=300),
+                        },
+                    },
+                    "layer_1": {
+                        "attn_in_norm": {"scale": _arr(EMB, 2, offset=400)},
+                        "moe_block": {
+                            "wi_0": _arr(EXPERTS, 2, EMB, 8, offset=500),
+                            "wi_1": _arr(EXPERTS, 2, EMB, 8, offset=600),
+                        },
+                    },
+                },
+            },
+        }
+    }
+    converter = WeightConverter(config=cfg, rollout_backend="maxtext")
+    out = converter.convert(source, target_state=None)
+    flat_out = traverse_util.flatten_dict(out)
+    for layer_idx in range(6):
+      self.assertIn(("base", "decoder", f"layers_{layer_idx}", "attn_in_norm", "scale"), flat_out)
+      self.assertIn(("base", "decoder", f"layers_{layer_idx}", "moe_block", "wi"), flat_out)
+    self.assertNotIn(("base", "decoder", "layers_0", "layer_0", "attn_in_norm", "scale"), flat_out)
+    self.assertNotIn(("base", "decoder", "scanned_blocks", "layer_0", "attn_in_norm", "scale"), flat_out)
+    # Check slice values for layers 0..5.
+    np.testing.assert_array_equal(
+        getattr(flat_out[("base", "decoder", "layers_0", "attn_in_norm", "scale")], "value"),
+        source["base"]["decoder"]["layers_0"]["layer_0"]["attn_in_norm"]["scale"],
+    )
+    np.testing.assert_array_equal(
+        getattr(flat_out[("base", "decoder", "layers_3", "attn_in_norm", "scale")], "value"),
+        source["base"]["decoder"]["scanned_blocks"]["layer_1"]["attn_in_norm"]["scale"][:, 0],
+    )
+    np.testing.assert_array_equal(
+        getattr(flat_out[("base", "decoder", "layers_5", "attn_in_norm", "scale")], "value"),
+        source["base"]["decoder"]["scanned_blocks"]["layer_1"]["attn_in_norm"]["scale"][:, 1],
+    )
+
   def test_case_12_target_free_dtype_matches_rollout_per_module_rule(self):
     """Each module is emitted in the dtype the rollout model allocates it in.
 

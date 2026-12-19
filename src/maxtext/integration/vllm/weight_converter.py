@@ -1541,7 +1541,28 @@ class MaxTextToMaxTextConverter:
       if src_key in consumed_wi_1:
         continue
 
-      if "layers" not in src_key:
+      container_info = None
+      if "layers" in src_key:
+        idx = src_key.index("layers")
+        container_info = (idx, "layers", 0)
+      elif "scanned_blocks" in src_key:
+        idx = src_key.index("scanned_blocks")
+        prefix_chk = src_key[:idx]
+        has_first_cycle = any(
+            len(k) > idx + 1
+            and k[:idx] == prefix_chk
+            and k[idx] == "layers_0"
+            and isinstance(k[idx + 1], str)
+            and re.fullmatch(r"layer_(\d+)", k[idx + 1]) is not None
+            for k in src_flat
+        )
+        container_info = (idx, "scanned_blocks", 1 if has_first_cycle else 0)
+      elif "layers_0" in src_key:
+        idx = src_key.index("layers_0")
+        if idx + 1 < len(src_key) and isinstance(src_key[idx + 1], str) and re.fullmatch(r"layer_(\d+)", src_key[idx + 1]):
+          container_info = (idx, "layers_0", 0)
+
+      if container_info is None:
         if self.prefuse_moe_weights and src_key and src_key[-1] == "wi_0":
           wi_1_key = src_key[:-1] + ("wi_1",)
           if wi_1_key in src_flat:
@@ -1555,7 +1576,7 @@ class MaxTextToMaxTextConverter:
         plan.append(_PlanEntry(src_key, (src_key,), None, "identity"))
         continue
 
-      idx = src_key.index("layers")
+      idx, container_name, cycle_offset = container_info
       prefix = src_key[:idx]
       rest = src_key[idx + 1 :]
 
@@ -1591,11 +1612,26 @@ class MaxTextToMaxTextConverter:
       wi_1_key = src_key[:-1] + ("wi_1",) if is_wi_0 else None
       fuse_moe = self.prefuse_moe_weights and is_wi_0 and (wi_1_key in src_flat)
 
+      if container_name == "layers_0":
+        if fuse_moe:
+          consumed_wi_1.add(wi_1_key)
+          for slot, _ in slot_refs:
+            tgt_key = prefix + (f"layers_{slot}",) + suffix[:-1] + ("wi",)
+            plan.append(_PlanEntry(tgt_key, (src_key, wi_1_key), None, "fuse_moe"))
+        elif self.prefuse_moe_weights and suffix and suffix[-1] == "wi_1" and (src_key[:-1] + ("wi_0",) in src_flat):
+          continue
+        else:
+          for slot, _ in slot_refs:
+            tgt_key = prefix + (f"layers_{slot}",) + suffix
+            plan.append(_PlanEntry(tgt_key, (src_key,), None, "identity"))
+        continue
+
+      num_scanned_cycles = self.num_blocks - cycle_offset
       if fuse_moe:
         consumed_wi_1.add(wi_1_key)
         for slot, local_index in slot_refs:
-          for b in range(self.num_blocks):
-            global_idx = b * self.cycle + slot
+          for b in range(num_scanned_cycles):
+            global_idx = (b + cycle_offset) * self.cycle + slot
             tgt_key = prefix + (f"layers_{global_idx}",) + suffix[:-1] + ("wi",)
             plan.append(_PlanEntry(tgt_key, (src_key, wi_1_key), b, "fuse_moe", local_index))
             if (self.fp8_moe or self.fp4_moe) and is_expert_kernel:
@@ -1607,8 +1643,8 @@ class MaxTextToMaxTextConverter:
         is_wo = bool(suffix and suffix[-1] == "wo")
         is_wi = bool(suffix and suffix[-1] in ("wi", "wi_0", "wi_1"))
         for slot, local_index in slot_refs:
-          for b in range(self.num_blocks):
-            global_idx = b * self.cycle + slot
+          for b in range(num_scanned_cycles):
+            global_idx = (b + cycle_offset) * self.cycle + slot
             tgt_key = prefix + (f"layers_{global_idx}",) + suffix
             plan.append(_PlanEntry(tgt_key, (src_key,), b, "slice", local_index))
             if (self.fp8_moe or self.fp4_moe) and is_expert_kernel and (is_wo or is_wi):
@@ -1932,7 +1968,8 @@ class MaxTextToMaxTextConverter:
             else [(group.targets[0][1], per_block[0])]
         )
       else:
-        self._check_scan_axis(wi_0, path)
+        expected_blocks = len({idx for idx, _ in group.targets if idx is not None}) or None
+        self._check_scan_axis(wi_0, path, expected_blocks=expected_blocks)
         per_block = self._fuse_moe_bulk_target_free(wi_0, wi_1, path, n_shards_override=n_shards_override)
         pairs = (
             _quantize_moe_targets(group, per_block, moe_weight_block_size=self.moe_weight_block_size)
@@ -1950,7 +1987,8 @@ class MaxTextToMaxTextConverter:
     if apply_post_reshard and slice_aligned is None and not is_quantized and self._rollout_mesh_shapes:
       slice_aligned, per_target_fallback = self._resolve_slice_group_alignment(group, raw_val, calc_dtype)
     val = _cast_target_free_floating_leaf(self._take_cycle_slot(raw_val, group), calc_dtype, path)
-    self._check_scan_axis(val, path)
+    expected_blocks = len({idx for idx, _ in group.targets if idx is not None}) or None
+    self._check_scan_axis(val, path, expected_blocks=expected_blocks)
     per_block = self._slice_bulk_target_free(
         val,
         path,
@@ -2071,15 +2109,16 @@ class MaxTextToMaxTextConverter:
     # RoutedMoE, which casts weights to compute_dtype before fake-quantization.
     is_quantized = group.is_quantized
     calc_dtype = self.compute_dtype if is_quantized else first_tgt.dtype
+    expected_blocks = len({idx for idx, _ in group.targets if idx is not None}) or None
     if group.op == "fuse_moe":
       wi_0, wi_1 = (
           _apply_dtype_cast(self._take_cycle_slot(src_flat[k], group), calc_dtype, path) for k in group.source_keys
       )
-      self._check_scan_axis(wi_0, path)
+      self._check_scan_axis(wi_0, path, expected_blocks=expected_blocks)
       per_block = self._fuse_moe_bulk(wi_0, wi_1, first_tgt, path)
     else:  # "slice"
       val = _apply_dtype_cast(self._take_cycle_slot(src_flat[group.source_keys[0]], group), calc_dtype, path)
-      self._check_scan_axis(val, path)
+      self._check_scan_axis(val, path, expected_blocks=expected_blocks)
       per_block = _bulk_align_and_unstack(val, self.scan_axis, first_tgt, path)
 
     if not is_quantized:
@@ -2131,10 +2170,11 @@ class MaxTextToMaxTextConverter:
       return jax.ShapeDtypeStruct(val.shape[:slot_axis] + val.shape[slot_axis + 1 :], val.dtype)
     return jax.lax.index_in_dim(val, group.local_index, axis=slot_axis, keepdims=False)
 
-  def _check_scan_axis(self, val, path: str) -> None:
-    if val.shape[self.scan_axis] != self.num_blocks:
+  def _check_scan_axis(self, val, path: str, expected_blocks: Optional[int] = None) -> None:
+    expected = expected_blocks if expected_blocks is not None else self.num_blocks
+    if val.shape[self.scan_axis] != expected:
       raise ConversionPlanError(
-          f"Expected {self.num_blocks} scanned blocks on axis "
+          f"Expected {expected} scanned blocks on axis "
           f"{self.scan_axis} of {path}, found shape {val.shape}. Check "
           "param_scan_axis and inhomogeneous_layer_cycle_interval."
       )
