@@ -1933,6 +1933,192 @@ class TestNNXDecoderQwen3_5(TestNNXDecoderQwen3Next):
     )
 
 
+class TestNNXDecoderQwen3HybridPipeline(TestNNXDecoderQwen3Next):
+  """Pipeline parallelism over Qwen3.5 attention cycles: num_layers_per_pipeline_stage counts decoder layers.
+
+  With scan_layers=True the module stacked per stage is the block of one cycle, so a stage of
+  num_layers_per_pipeline_stage layers holds num_layers_per_pipeline_stage / cycle blocks; with scan_layers=False it
+  holds that many decoder layers, each typed by its stage-relative index.
+  """
+
+  MODEL_CONFIG = {**_QWEN3_5_CONFIG, "inhomogeneous_layer_cycle_interval": 2}
+
+  # The inherited non-pipelined wiring tests are covered by TestNNXDecoderQwen3_5.
+  test_decoder_regroups_flat_kv_caches_per_block = None
+  test_decoder_routes_per_layer_attention_metadata_by_global_layer = None
+  test_decoder_rejects_per_layer_attention_metadata_without_kv_caches = None
+  test_decoder_keeps_layers_past_the_last_whole_block = None
+
+  def setUp(self):
+    super().setUp()
+    if jax.device_count() < 2:
+      self.skipTest("pipeline parallelism needs at least 2 devices")
+
+  def _build(self, num_decoder_layers, **overrides):
+    """Builds under the logical axis rules, as training does: the pipeline resolves its activation specs at init."""
+    cfg = _make_config(
+        **{**self.MODEL_CONFIG, "base_num_decoder_layers": num_decoder_layers, "scan_layers": True, **overrides}
+    )
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      return super()._build(num_decoder_layers, **overrides)
+
+  def _num_params(self, **overrides):
+    cfg = _make_config(**{**self.MODEL_CONFIG, **overrides})
+    _, model = model_creation_utils.create_nnx_abstract_model(cfg, maxtext_utils.get_mesh_from_config(cfg))
+    return sum(int(np.prod(x.shape)) for x in jax.tree.leaves(nnx.state(model, nnx.Param)))
+
+  def test_pipeline_builds_every_layer_once(self):
+    """The pipelined model has exactly the non-pipelined model's parameters (it used to build one block per layer)."""
+    for overrides in (
+        {"num_layers_per_pipeline_stage": 2},  # one block per stage, 2 circular repeats
+        {"num_layers_per_pipeline_stage": 4},  # two blocks per stage
+        {"num_layers_per_pipeline_stage": 4, "scan_layers_per_stage": True},
+        {"num_layers_per_pipeline_stage": 2, "pipeline_parallel_layers": 4},  # two blocks outside the pipeline
+        {"num_layers_per_pipeline_stage": 2, "scan_layers": False},
+        {"num_layers_per_pipeline_stage": 2, "scan_layers": False, "pipeline_parallel_layers": 4},
+    ):
+      with self.subTest(**overrides):
+        common = {"base_num_decoder_layers": 8, "scan_layers": overrides.get("scan_layers", True)}
+        self.assertEqual(
+            self._num_params(**{**common, "ici_pipeline_parallelism": 2, **overrides}), self._num_params(**common)
+        )
+
+  def test_optimizer_state_keeps_the_pipeline_axes(self):
+    """The optimizer state of a stage weight is sharded like the weight, [repeats, stages, ...] included.
+
+    nnx.Optimizer rebuilds every variable from its metadata, and Flax maps a `sharding_names` entry (the axis names
+    before the stage vmap, left by nnx_scan.create_scanned_layers on the block's linear-attention stack) onto
+    `out_sharding`, which used to drop the pipeline axes from the optimizer state's sharding.
+    """
+    cfg = _make_config(
+        **{
+            **self.MODEL_CONFIG,
+            "base_num_decoder_layers": 8,
+            "ici_pipeline_parallelism": 2,
+            "num_layers_per_pipeline_stage": 2,
+        }
+    )
+    create_model, _ = model_creation_utils.create_nnx_abstract_model(cfg, maxtext_utils.get_mesh_from_config(cfg))
+
+    def init_optimizer():
+      model = create_model()
+      return model, nnx.Optimizer(model, train_utils.create_training_optimizer(cfg, model)[1], wrt=nnx.Param)
+
+    model, optimizer = nnx.eval_shape(init_optimizer)
+    expected = {
+        path: var.get_metadata("out_sharding", None)
+        for path, var in nnx.to_flat_state(nnx.state(model.decoder.pipeline_module.layers, nnx.Param))
+    }
+    mu = optimizer.opt_state[0].mu["decoder"]["pipeline_module"]["layers"]
+    self.assertEqual(len(expected), len(nnx.to_flat_state(mu)))
+    for path, var in nnx.to_flat_state(mu):
+      self.assertEqual(var.get_metadata("out_sharding", None), expected[path], str(path))
+
+  def test_stage_weights_without_axis_names_get_the_pipeline_dims(self):
+    """The pipeline's weight shardings name the stacked [repeats, stages] dims of every stage weight.
+
+    GDN's A_log, dt_bias and conv1d and the Qwen RMSNorm scales are built without logical axis names. They used to get
+    P(), read as identical on every stage, which the shard_maps of the weight-gathering pipelines
+    (pipeline_fsdp_ag_per_repeat, pipeline_fsdp_ag_once) reject.
+    """
+    cfg = _make_config(
+        **{
+            **self.MODEL_CONFIG,
+            "base_num_decoder_layers": 8,
+            "scan_layers": True,
+            "ici_pipeline_parallelism": 2,
+            "num_layers_per_pipeline_stage": 2,
+            "pipeline_fsdp_ag_per_repeat": True,
+        }
+    )
+    _, model = model_creation_utils.create_nnx_abstract_model(cfg, maxtext_utils.get_mesh_from_config(cfg))
+    specs = model.decoder.pipeline_module.get_weight_sharding()
+    flat = jax.tree_util.tree_flatten_with_path(specs, is_leaf=lambda x: isinstance(x, PartitionSpec))[0]
+    for path, spec in flat:
+      self.assertNotEqual(spec, PartitionSpec(), jax.tree_util.keystr(path))
+    unnamed = {jax.tree_util.keystr(path) for path, spec in flat if spec == PartitionSpec("circular_repeats", "layers")}
+    self.assertTrue(any("A_log" in path for path in unnamed), unnamed)
+
+  def test_stage_blocks_rematerialize_their_sub_layers(self):
+    """Each cycle block remats its sub-layers, also inside the pipeline's iteration remat and with weight prefetching.
+
+    Remat of a whole stage iteration alone keeps every sub-layer's activations live at once in the backward pass (an
+    OOM at qwen3.8 scale); the iteration remat policy saves each sub-layer's input, so the nesting adds no FLOPs.
+    """
+    custom_remat_inputs = {"remat_policy": "custom", "decoder_layer_input": "remat"}
+    for overrides, internal_remat in (
+        ({}, True),
+        ({"set_remat_policy_on_pipeline_iterations": False}, True),
+        ({"pipeline_fsdp_ag_per_repeat": True}, True),
+        ({"remat_policy": "custom"}, True),  # the custom policy saves decoder_layer_input by default
+        # A custom policy that remats the sub-layer inputs makes the iteration replay every sub-layer, so nesting would
+        # add a third forward pass: the block leaves remat to the iteration, unless there is no iteration remat.
+        (custom_remat_inputs, False),
+        ({**custom_remat_inputs, "set_remat_policy_on_pipeline_iterations": False}, True),
+    ):
+      with self.subTest(**overrides):
+        cfg = _make_config(
+            **{
+                **self.MODEL_CONFIG,
+                "base_num_decoder_layers": 8,
+                "scan_layers": True,
+                "ici_pipeline_parallelism": 2,
+                "num_layers_per_pipeline_stage": 2,
+                **overrides,
+            }
+        )
+        _, model = model_creation_utils.create_nnx_abstract_model(cfg, maxtext_utils.get_mesh_from_config(cfg))
+        stage = model.decoder.pipeline_module.layers
+        block = stage.layers_0 if isinstance(stage, nnx_decoders.NNXSequentialPipelineStage) else stage
+        self.assertIsInstance(block, qwen3_5.Qwen3_5ScannableBlock)
+        self.assertEqual(block.apply_internal_remat, internal_remat)
+
+  def test_unscanned_stage_layers_follow_the_cycle(self):
+    """With scan_layers=False each stage layer gets its stage-relative layer_idx, i.e. its global attention type."""
+    cfg = _make_config(
+        **{
+            **self.MODEL_CONFIG,
+            "base_num_decoder_layers": 8,
+            "scan_layers": False,
+            "ici_pipeline_parallelism": 2,
+            "num_layers_per_pipeline_stage": 4,
+        }
+    )
+    _, model = model_creation_utils.create_nnx_abstract_model(cfg, maxtext_utils.get_mesh_from_config(cfg))
+    stage = model.decoder.pipeline_module.layers
+    cycle = cfg.inhomogeneous_layer_cycle_interval
+    for i in range(cfg.num_layers_per_pipeline_stage):
+      self.assertEqual(getattr(stage, f"layers_{i}").is_full_attention_layer, (i + 1) % cycle == 0, f"layer {i}")
+
+  def test_circular_pipeline_matches_the_non_pipelined_decoder(self):
+    """Two stages x two repeats of one block each give the non-pipelined decoder's logits for the same weights.
+
+    Block b of the scanned decoder runs on stage b % stages in repeat b // stages (see pipeline.py), so the pipeline
+    weights are the scanned blocks reshaped to [repeats, stages, ...]; a misplaced block or layer changes the logits.
+    """
+    cfg, decoder, shared_embedding = self._build(8)
+    pp_cfg, pp_decoder, _ = self._build(8, ici_pipeline_parallelism=2, num_layers_per_pipeline_stage=2)
+    self.assertEqual((pp_cfg.num_pipeline_repeats, pp_cfg.num_pipeline_microbatches), (2, 2))
+
+    stage_shape = (pp_cfg.num_pipeline_repeats, pp_cfg.ici_pipeline_parallelism)
+
+    def to_pipeline_layout(x):
+      blocks = jnp.moveaxis(x, cfg.param_scan_axis, 0)
+      return blocks.reshape(stage_shape + blocks.shape[1:])
+
+    nnx.update(pp_decoder.pipeline_module.layers, jax.tree.map(to_pipeline_layout, nnx.state(decoder.layers, nnx.Param)))
+    for name in ("decoder_norm", "logits_dense"):
+      if hasattr(decoder, name):
+        nnx.update(getattr(pp_decoder, name), nnx.state(getattr(decoder, name), nnx.Param))
+
+    # The pipeline's stage shifts are shard_maps whose specs come from the logical axis rules, as in training.
+    with jax.set_mesh(pp_decoder.mesh), nn_partitioning.axis_rules(pp_cfg.logical_axis_rules):
+      pp_logits = self._run(pp_cfg, pp_decoder, shared_embedding)
+    np.testing.assert_allclose(
+        np.asarray(pp_logits), np.asarray(self._run(cfg, decoder, shared_embedding)), rtol=1e-4, atol=1e-4
+    )
+
+
 _GPT_OSS_CONFIG = {
     "run_name": "gpt_oss_nnx_decoder_test",
     "model_name": "gpt-oss-20b",
