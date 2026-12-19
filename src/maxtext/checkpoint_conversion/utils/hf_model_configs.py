@@ -3138,6 +3138,69 @@ except AttributeError:
       }
   )  # pytype: disable=wrong-arg-types
 
+_FLINT_FULL_ATTN_LAYERS = (0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 48)
+
+flint_v1_1_dict = {
+    "architectures": ["FlintForCausalLM"],
+    "attention_bias": False,
+    "attention_dropout": 0.0,
+    "bos_token_id": 150000,
+    "decoder_sparse_step": 1,
+    "eos_token_id": [150001, 150003, 150005, 150018],
+    "head_dim": 128,
+    "hidden_act": "silu",
+    "hidden_size": 2048,
+    "initializer_range": 0.02,
+    "intermediate_size": 6144,
+    "layer_types": ["full_attention" if i in _FLINT_FULL_ATTN_LAYERS else "sliding_attention" for i in range(49)],
+    "max_position_embeddings": 262144,
+    "mlp_only_layers": [0, 1],
+    "model_type": "flint",
+    "moe_intermediate_size": 512,
+    "no_rope_layer_indices": list(_FLINT_FULL_ATTN_LAYERS),
+    "norm_topk_prob": True,
+    "num_attention_heads": 32,
+    "num_experts": 256,
+    "num_experts_per_tok": 6,
+    "num_hidden_layers": 49,
+    "num_key_value_heads": 4,
+    "output_router_logits": False,
+    "pad_token_id": 150001,
+    "rms_norm_eps": 1e-06,
+    "rope_theta": 10000.0,
+    "router_aux_loss_coef": 0.0005,
+    "router_score_function": "sigmoid",
+    "shared_expert_intermediate_size": 1024,
+    "sliding_window": 513,
+    "softmax_type": "learnable",
+    "tie_word_embeddings": False,
+    "torch_dtype": "bfloat16",
+    "use_cache": True,
+    "use_sliding_window": True,
+    "vocab_size": 150144,
+}
+
+
+class FlintV11Config(PTConfig):  # pyrefly: ignore[invalid-inheritance]
+  """Fallback for `transformers.FlintConfig` on older `transformers` releases that omit it.
+
+  Subclasses `PreTrainedConfig` with `model_type = "flint"` so exported `config.json` files do not emit
+  `model_type: null` when `transformers.FlintConfig` is unavailable, and retains `use_cache` across
+  `PreTrainedConfig.__post_init__` (which pops undeclared generation kwargs).
+  """
+
+  model_type = "flint"
+
+  def __init__(self, use_cache: bool = True, **kwargs):
+    super().__init__(**kwargs)
+    self.use_cache = use_cache
+
+
+try:
+  flint_v1_1_config = transformers.FlintConfig(**flint_v1_1_dict)  # pyrefly: ignore[missing-attribute]
+except AttributeError:
+  flint_v1_1_config = FlintV11Config(**flint_v1_1_dict)  # pytype: disable=wrong-arg-types
+
 # {maxtext model name: hf model config}
 HF_MODEL_CONFIGS = {
     "glm5.1-744b": glm5_1_744b_config,
@@ -3211,4 +3274,6 @@ HF_MODEL_CONFIGS = {
     "ming-3.0-audio-tiny-talker": ming_3_0_audio_tiny_talker_config,
     "granite-3.0-1b-a400m": granite_3_0_1b_a400m_config,
     "muse-spark-816b-a42b": muse_spark_816b_a42b_config,
+    "flint-40b": flint_v1_1_config,
+    "flint-v1.1": flint_v1_1_config,
 }

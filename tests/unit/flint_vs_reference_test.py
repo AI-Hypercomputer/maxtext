@@ -14,14 +14,16 @@
 
 """PyTorch-reference parity tests for MaxText Flint (`flint-v1.1`).
 
-Pure-JAX/NumPy config, schedule, guard, and invariant tests live in `flint_layers_test.py`
+Pure-JAX/NumPy tests live in `flint_layers_test.py` and `flint_checkpoint_conversion_test.py`
 and run on every PR `cpu-unit` job. This module is kept out of `pytest.ini --ignore` so
 scheduled `cpu-unit` runs (where `install_torch_cpu` is enabled) execute it automatically.
 """
 
 from __future__ import annotations
 
+import copy
 import dataclasses
+import hashlib
 import os
 import unittest
 
@@ -54,6 +56,7 @@ from maxtext.configs import pyconfig
 from maxtext.layers.attentions import Attention
 from maxtext.layers.normalizations import RMSNorm
 from maxtext.models import flint
+from maxtext.trainers.pre_train import train as train_lib
 from maxtext.utils import model_creation_utils
 from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
 
@@ -67,6 +70,14 @@ MINI_LAYERS = 13
 # Minimal layout hitting dense prefix, 1x2 scanned MoE cycle [SWA+RoPE, Full+NoPE], and MoE tail: (1, 1, 3).
 COMPACT_FIRST_DENSE, COMPACT_CYCLE, COMPACT_SWA_WINDOW, COMPACT_LAYERS = 1, 2, 3, 4
 ATOL, RTOL = 2e-4, 1e-4
+
+# Provenance of the in-test PyTorch reference (transcribed from `src/transformers/models/flint/`).
+REFERENCE_PROVENANCE = {
+    "transformers_commit": "16c40148f9221c948bdf09d872e8ee6c0e59ec4c",
+    "modeling_flint.py": "70ff5316663e7c578c829e09fa47004720c0255c017be6b5b4c5622be7566c34",
+    "configuration_flint.py": "17867c0caaa9eb2cf84684c54b3e8721eb779919bc74eb45f9f3e0372f61783c",
+    "hf_checkpoint": "RecursiveSI/flint-v1.1@db1fdc0fbffecf3b1df4fa2b0d44b75e5237e469",
+}
 
 
 @dataclasses.dataclass
@@ -111,6 +122,10 @@ class FlintConfigPT:
 
 if HAS_TORCH:
 
+  def upcast_pt(t: torch.Tensor) -> torch.Tensor:
+    """Upcasts to at least fp32 (preserving fp64 so `.double()` acts as a true fp64 ground truth)."""
+    return t.to(torch.promote_types(t.dtype, torch.float32))
+
   class FlintRMSNormPT(nn.Module):
     """Exact match to `FlintRMSNorm`: fp32 variance and fp32 weight multiply before output cast."""
 
@@ -121,9 +136,9 @@ if HAS_TORCH:
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
       input_dtype = hidden_states.dtype
-      x = hidden_states.to(torch.float32)
+      x = upcast_pt(hidden_states)
       x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.variance_epsilon)
-      return (self.weight.to(torch.float32) * x).to(input_dtype)
+      return (upcast_pt(self.weight) * x).to(input_dtype)
 
   class FlintMLPPT(nn.Module):
     """SwiGLU MLP without bias."""
@@ -151,7 +166,7 @@ if HAS_TORCH:
     def forward(self, hidden_states: torch.Tensor, forced_experts: torch.Tensor | None = None):
       """Computes fp32 router logits, normalized sigmoid top-k weights, and expert indices."""
       flat = hidden_states.reshape(-1, self.hidden_dim)
-      router_logits = flat.float() @ self.weight.float().T
+      router_logits = upcast_pt(flat) @ upcast_pt(self.weight).T
       probs = router_logits.sigmoid()
       if forced_experts is not None:
         selected_experts = forced_experts.reshape(-1, self.top_k).to(torch.long)
@@ -201,8 +216,9 @@ if HAS_TORCH:
     return torch.cat((-x[..., x.shape[-1] // 2 :], x[..., : x.shape[-1] // 2]), dim=-1)
 
   def compute_rope_pt(position_ids: torch.Tensor, head_dim: int, rope_theta: float, dtype: torch.dtype):
-    inv_freq = 1.0 / (rope_theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
-    freqs = position_ids[..., None].float() * inv_freq
+    compute_dtype = torch.promote_types(dtype, torch.float32)
+    inv_freq = 1.0 / (rope_theta ** (torch.arange(0, head_dim, 2, dtype=compute_dtype) / head_dim))
+    freqs = position_ids[..., None].to(compute_dtype) * inv_freq
     emb = torch.cat((freqs, freqs), dim=-1)
     return emb.cos().to(dtype), emb.sin().to(dtype)
 
@@ -263,8 +279,8 @@ if HAS_TORCH:
       k = k.reshape(bsz, self.num_heads, seq_len, self.head_dim)
       v = v[:, :, None, :, :].expand(bsz, self.num_kv_heads, self.num_kv_groups, seq_len, self.head_dim)
       v = v.reshape(bsz, self.num_heads, seq_len, self.head_dim)
-      attn_weights = torch.matmul(q.float(), k.float().transpose(2, 3)) * self.scaling + attention_mask
-      sinks = self.sinks.float().reshape(1, -1, 1, 1).expand(*attn_weights.shape[:-1], 1)
+      attn_weights = torch.matmul(upcast_pt(q), upcast_pt(k).transpose(2, 3)) * self.scaling + attention_mask
+      sinks = upcast_pt(self.sinks).reshape(1, -1, 1, 1).expand(*attn_weights.shape[:-1], 1)
       attn_probs = F.softmax(torch.cat([attn_weights, sinks], dim=-1), dim=-1)[..., :-1].to(v.dtype)
       attn_out = torch.matmul(attn_probs, v).transpose(1, 2).contiguous().reshape(bsz, seq_len, -1)
       return self.o_proj(attn_out)
@@ -949,6 +965,418 @@ class FlintBackwardReferenceParityTest(unittest.TestCase):
       with jax.set_mesh(self.mesh), nn_partitioning.axis_rules(cfg_none.logical_axis_rules):
         mt_l, _, p_none, opt_state = step_none(p_none, r_none, opt_state)
       assert_close(mt_l, pt_l, atol=2e-4, msg=f"AdamW step {step} loss parity")
+
+
+def _rel_fro(actual, expected) -> float:
+  """Relative Frobenius error `||actual - expected|| / ||expected||` in float64."""
+  a, e = np.asarray(actual, np.float64), np.asarray(expected, np.float64)
+  return float(np.linalg.norm(a - e) / max(np.linalg.norm(e), 1e-30))
+
+
+def _flat_values(state) -> dict[tuple[str, ...], np.ndarray]:
+  return {tuple(map(str, k)): np.asarray(v.get_value()) for k, v in nnx.to_flat_state(state)}
+
+
+def _maxtext_switch_lb_loss_reference(router_logs, token_mask, num_experts, top_k, weight) -> float:
+  """Recomputes MaxText's Switch-style `moe_lb_loss` for Flint's sigmoid router from PyTorch router outputs."""
+  mask = np.asarray(token_mask, np.float64)
+  bsz, seq = mask.shape
+  valid_rows = mask.sum(axis=1) > 0
+  losses = []
+  for logits, selected in router_logs:
+    logits_np = t2np(logits, np.float64).reshape(bsz, seq, num_experts)
+    selected_np = t2np(selected).reshape(bsz, seq, top_k)
+    probs = torch.softmax(torch.sigmoid(torch.tensor(logits_np)), dim=-1).numpy()
+    counts = np.zeros((bsz, seq, num_experts))
+    for slot in range(top_k):
+      counts += np.eye(num_experts)[selected_np[..., slot]]
+    denom = np.maximum(mask.sum(axis=1), 1.0)[:, None]
+    density = (counts * mask[..., None]).sum(axis=1) / denom / top_k
+    mean_probs = (probs * mask[..., None]).sum(axis=1) / denom
+    per_seq = np.where(valid_rows, (density * mean_probs).sum(axis=-1), 0.0)
+    losses.append(per_seq.sum() / (max(valid_rows.sum(), 1) * num_experts) * num_experts**2 * weight)
+  return float(np.mean(losses))
+
+
+def _load_pt_layer_into_mt(pt_layer, mt_layer):
+  tensors = {n: t2np(p, np.float32) for n, p in pt_layer.named_parameters()}
+  mapped = pt_layer_tensors_to_mt_map(pt_layer, (), tensors)
+  nnx.update(
+      mt_layer,
+      nnx.from_flat_state(
+          [
+              (path, var.replace(jnp.asarray(mapped[tuple(map(str, path))])))
+              for path, var in nnx.to_flat_state(nnx.state(mt_layer, nnx.Param))
+          ]
+      ),
+  )
+
+
+@unittest.skipUnless(HAS_TORCH, "PyTorch not available")
+@pytest.mark.scheduled_only
+class FlintExtendedReferenceParityTest(unittest.TestCase):
+  """Extended PyTorch-reference parity: masks, router top-k, extreme routing, HF loss, and block VJPs."""
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    cls.config = make_config(**_compact_overrides())
+    cls.pt_cfg = FlintConfigPT(
+        num_hidden_layers=COMPACT_LAYERS,
+        first_num_dense_layers=COMPACT_FIRST_DENSE,
+        cycle_interval=COMPACT_CYCLE,
+        sliding_window=COMPACT_SWA_WINDOW,
+    )
+    cls.mesh = make_single_mesh(cls.config)
+
+  def test_attention_mask_parity_zero_mismatches(self):
+    """Causal, sliding-window, and packed-document masks match PyTorch with zero mismatches + neg controls."""
+    seq = 10
+    seg = np.array([[1] * seq, [1] * 4 + [2] * 4 + [0] * 2], dtype=np.int32)
+    pos = np.array([list(range(seq)), list(range(4)) + list(range(4)) + [0] * 2], dtype=np.int32)
+    query = jnp.zeros((2, seq, Q_HEADS, HEAD_DIM), jnp.float32)
+    key = jnp.zeros((2, seq, KV_HEADS, HEAD_DIM), jnp.float32)
+    valid_q = seg != 0
+
+    def ref_allowed(window, use_segments=True):
+      mask = build_attention_mask_pt(
+          seq,
+          window,
+          torch.tensor(seg) if use_segments else None,
+          torch.tensor(pos) if use_segments else None,
+          batch_size=2,
+      )
+      return torch.isfinite(mask[:, 0]).numpy()
+
+    def num_mismatches(mt_allow, ref_allow):
+      return int(np.sum((mt_allow != ref_allow) & valid_q[:, :, None]))
+
+    for layer_idx, window in ((0, None), (1, COMPACT_SWA_WINDOW)):
+      # Build just the single layer rather than a full Transformer.
+      layer = flint.FlintDecoderLayer(self.config, mesh=self.mesh, layer_idx=layer_idx, rngs=nnx.Rngs(0))
+      with jax.set_mesh(self.mesh), nn_partitioning.axis_rules(self.config.logical_axis_rules):
+        mt_mask = np.asarray(
+            layer.self_attention.attention_op.generate_attention_mask(query, key, jnp.asarray(seg), MODEL_MODE_TRAIN)
+        )
+      mt_mask = mt_mask.reshape(2, seq, seq)
+      mt_allow = mt_mask if mt_mask.dtype == np.bool_ else mt_mask == 0
+      self.assertEqual(num_mismatches(mt_allow, ref_allowed(window)), 0, f"Layer {layer_idx} mask mismatches")
+      self.assertGreater(num_mismatches(mt_allow, ref_allowed(window, use_segments=False)), 0)
+      if window is not None:
+        self.assertGreater(num_mismatches(mt_allow, ref_allowed(window + 1)), 0)
+
+  def test_router_topk_agreement_with_tie_margin(self):
+    """Top-k expert ids agree on >= 99% of non-tied (> 8 ULP) tokens and weights match, with neg control."""
+    num_experts, top_k, tokens = 16, 4, 512
+    cfg = make_config(**_compact_overrides(num_experts=num_experts, num_experts_per_tok=top_k))
+    pt_router = FlintTopKRouterPT(FlintConfigPT(num_experts=num_experts, num_experts_per_tok=top_k))  # pylint: disable=possibly-used-before-assignment
+    randomize_pt_(pt_router, seed=71, std=0.3)
+    moe_block = flint.FlintDecoderLayer(cfg, mesh=self.mesh, layer_idx=1, rngs=nnx.Rngs(0)).moe_block.MoeBlock_0
+    moe_block.gate.kernel.set_value(t2j(pt_router.weight.T))
+
+    x_np = np.random.RandomState(72).randn(1, tokens, EMB).astype(np.float32)
+    ref_logits, ref_w, ref_idx = pt_router(torch.tensor(x_np))
+    ref_w_np, ref_idx_np = t2np(ref_w), t2np(ref_idx)
+    sorted_probs = -np.sort(-t2np(torch.sigmoid(ref_logits)), axis=-1)
+    boundary = sorted_probs[:, top_k - 1].astype(np.float32)
+    not_tied = (boundary - sorted_probs[:, top_k]) > 8 * np.spacing(boundary)
+    self.assertGreater(float(not_tied.mean()), 0.9)
+
+    def maxtext_topk():
+      with jax.set_mesh(self.mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+        gate_logits, pre_bias = moe_block.gate(jnp.asarray(x_np))
+        weights, indices = moe_block.get_topk(gate_logits, pre_bias)
+      return np.asarray(weights).reshape(tokens, top_k), np.asarray(indices).reshape(tokens, top_k)
+
+    def agreement(mt_idx):
+      same = np.all(np.sort(mt_idx, axis=-1) == np.sort(ref_idx_np, axis=-1), axis=-1)
+      return float(same[not_tied].mean()), same
+
+    mt_w, mt_idx = maxtext_topk()
+    rate, same = agreement(mt_idx)
+    self.assertGreaterEqual(rate, 0.99, f"Top-k agreement {rate:.4f} on non-tied tokens")
+    np.testing.assert_allclose(
+        np.take_along_axis(mt_w, np.argsort(mt_idx, axis=-1), axis=-1)[same],
+        np.take_along_axis(ref_w_np, np.argsort(ref_idx_np, axis=-1), axis=-1)[same],
+        atol=1e-6,
+        rtol=1e-5,
+    )
+    orig = moe_block.gate.kernel.get_value()
+    moe_block.gate.kernel.set_value(orig + 0.3 * jnp.asarray(np.random.RandomState(73).randn(*orig.shape), jnp.float32))
+    self.assertLess(agreement(maxtext_topk()[1])[0], 0.9)
+    moe_block.gate.kernel.set_value(orig)
+
+  def test_forced_routing_extreme_patterns_dense_and_sparse(self):
+    """All tokens on the same/last experts and single-slot routing match PyTorch for dense and sparse paths."""
+    num_layers, seq = 3, 4  # 1 dense Full + 1 MoE SWA + 1 MoE Full (> COMPACT_SWA_WINDOW=3)
+    ids_np = np.random.RandomState(74).randint(0, VOCAB, (1, seq)).astype(np.int32)
+    pos_j = jnp.arange(seq, dtype=jnp.int32)[None]
+    seg_j = jnp.ones((1, seq), dtype=jnp.int32)
+    patterns = {
+        "all on [0, 1]": [0, 1],
+        "all on last two": [EXPERTS - 1, EXPERTS - 2],
+        "single slot on last": [EXPERTS - 1, -1],
+    }
+    pt_model, _, _, _, _ = build_matched_models(
+        self.mesh, seed=75, num_layers=num_layers, compact=True, build_unscanned=False, build_scanned=False
+    )
+    refs = {}
+    forced_j = {}
+    for name, slots in patterns.items():
+      forced = np.full((1, seq, num_layers, TOPK), -1, dtype=np.int32)
+      forced[:, :, COMPACT_FIRST_DENSE:, :] = slots
+      refs[name] = pt_model(torch.tensor(ids_np, dtype=torch.long), forced_routed_experts=torch.tensor(forced))
+      forced_j[name] = jnp.asarray(forced)
+    for sparse_matmul in (False, True):
+      cfg_u = make_config(
+          **_compact_overrides(base_num_decoder_layers=num_layers, scan_layers=False), sparse_matmul=sparse_matmul
+      )
+      run_u, _, _ = make_jit_forward(build_mt_from_pt(pt_model, cfg_u, self.mesh), cfg_u, self.mesh)
+      for name in patterns:
+        out = run_u(
+            decoder_input_tokens=jnp.asarray(ids_np),
+            decoder_positions=pos_j,
+            decoder_segment_ids=seg_j,
+            forced_routed_experts=forced_j[name],
+        )
+        assert_close(out, refs[name], msg=f"{name} (sparse_matmul={sparse_matmul})")
+
+  def test_hf_labels_ignore_index_and_lb_loss_reference_parity(self):
+    """`train.loss_fn` matches HF `labels=` (`ignore_index=-100`) and reference Switch `moe_lb_loss`."""
+    bsz, seq, lb_weight = 2, 8, 0.01
+    pt_model, _, _, _, _ = build_matched_models(
+        self.mesh, seed=76, num_layers=COMPACT_LAYERS, compact=True, build_unscanned=False, build_scanned=False
+    )
+    router_logs = []
+    for layer in pt_model.layers:
+      if layer.is_moe:
+        layer.mlp.gate.register_forward_hook(lambda _m, _i, out: router_logs.append((out[0], out[2])))
+
+    ids = np.random.RandomState(77).randint(1, VOCAB, (bsz, seq + 1)).astype(np.int32)
+    seg = np.array([[1] * 3 + [2] * 3 + [0] * 2, [1] * 6 + [0] * 2], dtype=np.int32)
+    pos = np.array([list(range(3)) * 2 + [0, 0], list(range(6)) + [0, 0]], dtype=np.int32)
+    comp_mask = seg.copy()
+    comp_mask[1, :3] = 0
+
+    def make_batch(s_arr, p_arr, t_mask):
+      return {
+          "inputs": jnp.asarray(ids[:, :seq], jnp.int32),
+          "targets": jnp.asarray(ids[:, 1 : seq + 1], jnp.int32),
+          "inputs_position": jnp.asarray(p_arr, jnp.int32),
+          "inputs_segmentation": jnp.asarray(s_arr, jnp.int32),
+          "targets_segmentation": jnp.asarray(t_mask, jnp.int32),
+      }
+
+    def run_ref(batch):
+      router_logs.clear()
+      logits = pt_model(
+          torch.tensor(np.asarray(batch["inputs"]), dtype=torch.long),
+          position_ids=torch.tensor(np.asarray(batch["inputs_position"]), dtype=torch.long),
+          segment_ids=torch.tensor(np.asarray(batch["inputs_segmentation"])),
+      )
+      targets = torch.tensor(np.asarray(batch["targets"]), dtype=torch.long)
+      mask = torch.tensor(np.asarray(batch["targets_segmentation"]) != 0)
+      hf_labels = torch.where(mask, targets, torch.full_like(targets, -100))
+      hf_loss = F.cross_entropy(logits.reshape(-1, VOCAB), hf_labels.reshape(-1), ignore_index=-100)
+      return float(hf_loss), float(mask.sum()), list(router_logs)
+
+    def make_mt_runner(lb, exclude_pad):
+      cfg = make_config(
+          **_compact_overrides(scan_layers=True, per_device_batch_size=bsz),
+          load_balance_loss_weight=lb,
+          moe_exclude_padding_from_routing=exclude_pad,
+      )
+      mod = build_mt_from_pt(pt_model, cfg, self.mesh)
+      gd, params, rest = nnx.split(mod, nnx.Param, ...)
+
+      @jax.jit
+      def _run(p, r, data):
+        loss, aux = train_lib.loss_fn(nnx.merge(gd, p, r, copy=True), cfg, data, None, None, is_train=True)
+        return loss, aux["xent_sum"], aux["total_weights"], aux["moe_lb_loss"]
+
+      def run(batch):
+        with jax.set_mesh(self.mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+          return tuple(float(v) for v in _run(params, rest, dict(batch)))
+
+      return run
+
+    batch = make_batch(seg, pos, comp_mask)
+    hf_loss, weights_ref, r_logs = run_ref(batch)
+    loss, xent, weights, lb = make_mt_runner(0.0, False)(batch)
+    self.assertEqual(weights, weights_ref)
+    np.testing.assert_allclose(loss, hf_loss, rtol=1e-5)
+    np.testing.assert_allclose(xent / weights, hf_loss, rtol=1e-5)
+    self.assertEqual(lb, 0.0)
+
+    loss_m, _, _, lb_m = make_mt_runner(lb_weight, True)(batch)
+    lb_ref = _maxtext_switch_lb_loss_reference(r_logs, seg != 0, EXPERTS, TOPK, lb_weight)
+    np.testing.assert_allclose(lb_m, lb_ref, rtol=1e-5)
+    np.testing.assert_allclose(loss_m, hf_loss + lb_ref, rtol=1e-5)
+
+    seg_full = np.ones_like(seg)
+    batch_full = make_batch(seg_full, np.tile(np.arange(seq, dtype=np.int32), (bsz, 1)), seg_full)
+    _, _, r_logs_full = run_ref(batch_full)
+    _, _, _, lb_full = make_mt_runner(lb_weight, False)(batch_full)
+    np.testing.assert_allclose(
+        lb_full, _maxtext_switch_lb_loss_reference(r_logs_full, seg_full, EXPERTS, TOPK, lb_weight), rtol=1e-5
+    )
+
+  def test_decoder_block_vjp_with_random_cotangent(self):
+    """Block-level JIT VJP (input `dx` and every param grad) matches PyTorch autograd (dense & sparse)."""
+    # Dense layer 0 ignores `sparse_matmul`; layer 1 is MoE SWA (> COMPACT_SWA_WINDOW=3), layer 2 is starved MoE Full.
+    cfgs = {sm: make_config(**_compact_overrides(sparse_matmul=sm)) for sm in (False, True)}
+    for sparse_matmul, layer_idx, seq in ((False, 0, 4), (False, 1, 6), (False, 2, 2), (True, 1, 6), (True, 2, 2)):
+      cfg = cfgs[sparse_matmul]
+      pt_layer = FlintDecoderLayerPT(self.pt_cfg, layer_idx=layer_idx).train()  # pylint: disable=possibly-used-before-assignment
+      randomize_pt_(pt_layer, seed=500 + layer_idx)
+      mt_layer = flint.FlintDecoderLayer(cfg, mesh=self.mesh, layer_idx=layer_idx, rngs=nnx.Rngs(0))
+      _load_pt_layer_into_mt(pt_layer, mt_layer)
+
+      rng = np.random.RandomState(600 + layer_idx)
+      x_np = rng.randn(1, seq, EMB).astype(np.float32)
+      dy_np = rng.randn(1, seq, EMB).astype(np.float32)
+      pos_np = np.arange(seq, dtype=np.int32)[None]
+      seg_j = jnp.ones((1, seq), dtype=jnp.int32)
+      pos_j = jnp.asarray(pos_np)
+
+      x_pt = torch.tensor(x_np, requires_grad=True)
+      out_pt = pt_layer(
+          x_pt,
+          compute_rope_pt(torch.tensor(pos_np), HEAD_DIM, self.pt_cfg.rope_theta, torch.float32),
+          build_attention_mask_pt(seq, None if flint.is_full_attention_layer(layer_idx, cfg) else COMPACT_SWA_WINDOW),
+      )
+      out_pt.backward(torch.tensor(dy_np))
+
+      view = nnx.merge(*nnx.split(mt_layer), copy=True)
+      nnx.pop(view, nnx.RngState, nnx.RngCount)
+      gd, params, rest = nnx.split(view, nnx.Param, ...)
+
+      @jax.jit
+      def _vjp_step(p, r, x, dy, graphdef=gd, seg=seg_j, pos=pos_j):
+        def apply_fn(pi, xi):
+          out, _ = nnx.merge(graphdef, pi, r, copy=True)(
+              xi, decoder_segment_ids=seg, decoder_positions=pos, deterministic=True, model_mode=MODEL_MODE_TRAIN
+          )
+          return out
+
+        out, vjp_fn = jax.vjp(apply_fn, p, x)
+        return out, vjp_fn(dy)
+
+      with jax.set_mesh(self.mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+        out_mt, (d_params, d_x) = _vjp_step(params, rest, jnp.asarray(x_np), jnp.asarray(dy_np))
+
+      tag = f"layer {layer_idx} sparse_matmul={sparse_matmul}"
+      assert_close(out_mt, out_pt, msg=f"Forward {tag}")
+      assert_close(d_x, x_pt.grad, msg=f"Input dx {tag}")
+      pt_grads = {
+          n: (t2np(p.grad, np.float32) if p.grad is not None else np.zeros(p.shape, dtype=np.float32))
+          for n, p in pt_layer.named_parameters()
+      }
+      ref_grads = pt_layer_tensors_to_mt_map(pt_layer, (), pt_grads)
+      for key, grad in _flat_values(d_params).items():
+        assert_close(grad, ref_grads[key], msg=f"Param grad {key} {tag}")
+
+
+@unittest.skipUnless(HAS_TORCH, "PyTorch not available")
+@pytest.mark.scheduled_only
+class FlintFp64NoiseFloorReferenceTest(unittest.TestCase):
+  """Verifies MaxText fp32 error sits within 10x of PyTorch's fp32-vs-fp64 noise floor in true float64."""
+
+  def test_fp64_noise_floor_forward_and_all_param_grads(self):
+    num_layers, bsz, seq = COMPACT_LAYERS, 2, 6
+    mesh = make_single_mesh(make_config())
+    pt32, mu, _, cfg_u, _ = build_matched_models(
+        mesh, seed=80, num_layers=num_layers, compact=True, build_scanned=False, train=True, per_device_batch_size=bsz
+    )
+    pt64 = copy.deepcopy(pt32).double()
+
+    rng = np.random.RandomState(81)
+    ids = rng.randint(0, VOCAB, (bsz, seq)).astype(np.int32)
+    targets = rng.randint(0, VOCAB, (bsz, seq)).astype(np.int32)
+    pos_j = jnp.broadcast_to(jnp.arange(seq, dtype=jnp.int32)[None], (bsz, seq))
+    seg_j = jnp.ones((bsz, seq), dtype=jnp.int32)
+
+    def ref_loss_and_grads(model, grad_dtype):
+      model.zero_grad()
+      logits = model(torch.tensor(ids, dtype=torch.long))
+      loss = F.cross_entropy(logits.reshape(-1, VOCAB), torch.tensor(targets, dtype=torch.long).reshape(-1))
+      loss.backward()
+      grads = {
+          n: (t2np(p.grad, grad_dtype) if p.grad is not None else np.zeros(p.shape, dtype=grad_dtype))
+          for n, p in model.named_parameters()
+      }
+      return t2np(logits, np.float64), float(loss.item()), pt_model_tensors_to_mt_map(model, grads)
+
+    logits32, _, grads32_mt = ref_loss_and_grads(pt32, np.float32)
+    logits64, loss64, grads64_mt = ref_loss_and_grads(pt64, np.float64)
+
+    view = nnx.merge(*nnx.split(mu), copy=True)
+    nnx.pop(view, nnx.RngState, nnx.RngCount)
+    gd, params, rest = nnx.split(view, nnx.Param, ...)
+
+    @jax.jit
+    def _mt_step(p, r):
+      def loss_fn(q):
+        logits = nnx.merge(gd, q, r, copy=True)(
+            decoder_input_tokens=jnp.asarray(ids),
+            decoder_positions=pos_j,
+            decoder_segment_ids=seg_j,
+            enable_dropout=False,
+        )
+        return optax.softmax_cross_entropy_with_integer_labels(logits, jnp.asarray(targets)).mean(), logits
+
+      return jax.value_and_grad(loss_fn, has_aux=True)(p)
+
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_u.logical_axis_rules):
+      (loss_mt, logits_mt), grads_mt_state = _mt_step(params, rest)
+
+    noise_floor = float(np.max(np.abs(logits32 - logits64)))
+    err_mt = float(np.max(np.abs(np.asarray(logits_mt, np.float64) - logits64)))
+    self.assertLess(noise_floor, 1e-4)
+    self.assertLessEqual(err_mt, max(10 * noise_floor, 1e-6), f"MaxText err {err_mt:.2e} vs floor {noise_floor:.2e}")
+    self.assertLess(err_mt, ATOL / 10)
+    self.assertLess(abs(float(loss_mt) - loss64), 1e-5)
+
+    grads_mt = _flat_values(grads_mt_state)
+    self.assertEqual(set(grads_mt), set(grads64_mt))
+    for key, grad in grads_mt.items():
+      self.assertEqual(grads64_mt[key].dtype, np.float64, f"grads64_mt downcast at {key}")
+      self.assertGreater(float(np.linalg.norm(grads64_mt[key])), 0.0, f"Zero reference grad at {key}")
+      self.assertGreater(float(np.linalg.norm(grad)), 0.0, f"Zero MaxText grad at {key}")
+      leaf_floor = _rel_fro(grads32_mt[key], grads64_mt[key])
+      self.assertLess(leaf_floor, 1e-3, f"Unexpectedly large fp32 noise floor {leaf_floor:.2e} at {key}")
+      self.assertLessEqual(_rel_fro(grad, grads64_mt[key]), max(10 * leaf_floor, 1e-5), f"Grad error at {key}")
+
+    # Negative control: perturbing the router gate must trigger a large gradient discrepancy.
+    perturbed = nnx.merge(*nnx.split(mu), copy=True)
+    nnx.pop(perturbed, nnx.RngState, nnx.RngCount)
+    _, p_pert, r_pert = nnx.split(perturbed, nnx.Param, ...)
+    router = p_pert["decoder"]["layers_1"]["moe_block"]["MoeBlock_0"]["gate"]["kernel"]
+    router.set_value(router.get_value() + 0.5)
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_u.logical_axis_rules):
+      _, grads_pert_state = _mt_step(p_pert, r_pert)
+    grads_pert = _flat_values(grads_pert_state)
+    self.assertGreater(max(_rel_fro(grads_pert[k], grads64_mt[k]) for k in grads_pert), 1e-3)
+
+
+@unittest.skipUnless(
+    bool(os.environ.get("FLINT_TRANSFORMERS_SRC_DIR")),
+    "Set FLINT_TRANSFORMERS_SRC_DIR to verify upstream `transformers/models/flint` SHA-256 provenance.",
+)
+@pytest.mark.scheduled_only
+class FlintReferenceProvenanceTest(unittest.TestCase):
+  """Pins the upstream source that the in-test PyTorch reference was transcribed from."""
+
+  def test_reference_source_sha256(self):
+    src_dir = os.environ["FLINT_TRANSFORMERS_SRC_DIR"]
+    for filename in ("modeling_flint.py", "configuration_flint.py"):
+      with open(os.path.join(src_dir, filename), "rb") as f:
+        digest = hashlib.sha256(f.read()).hexdigest()
+      self.assertEqual(
+          digest,
+          REFERENCE_PROVENANCE[filename],
+          f"{filename} changed upstream; re-audit the in-test reference.",
+      )
 
 
 if __name__ == "__main__":
