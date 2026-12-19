@@ -254,6 +254,75 @@ class Fp4VllmParityTest(unittest.TestCase):
           np.testing.assert_array_equal(np.asarray(fake), np.asarray(deq))
 
 
+def _vllm_torchtpu_quantize_tensor(tensor, quant_dtype, axis=-1, block_size=None):
+  """JAX copy of vllm-torchtpu's `quantize_tensor` (layers/core/quantization.py) for float dtypes, use_ue8m0=False.
+
+  vllm-torchtpu calls it on the float32 weights (its FP8 MoE requant dequantizes to float32 first), so pass float32.
+  """
+  block_size = block_size or tensor.shape[axis]
+  info = jnp.finfo(quant_dtype)
+  axis = axis % tensor.ndim
+  moved = jnp.moveaxis(tensor, axis, -1)
+  num_blocks = moved.shape[-1] // block_size
+  blocked = moved.reshape(*moved.shape[:-1], num_blocks, block_size)
+  abs_max = jnp.max(jnp.abs(blocked), axis=-1, keepdims=True)
+  # "Use explicit fp32 reciprocal multiply for stable FP8 scale rounding."
+  scale = abs_max * jnp.float32(1.0 / float(info.max))
+  scale_inv = jnp.where(scale == 0, jnp.zeros_like(scale), 1.0 / scale)
+  blocked_q = jnp.clip(blocked * scale_inv, float(info.min), float(info.max))
+  tensor_q = jnp.moveaxis(blocked_q.reshape(moved.shape).astype(quant_dtype), -1, axis)
+  scale = jnp.moveaxis(scale.astype(jnp.float32)[..., 0], -1, axis)
+  return tensor_q, scale
+
+
+class Fp8VllmParityTest(unittest.TestCase):
+  """The FP8 path of quantize_weight_per_channel is byte-identical to vllm-torchtpu's FP8 requantization."""
+
+  def _inputs(self):
+    rng = np.random.default_rng(0)
+    e, k, n = 3, 128, 40
+    w = (rng.standard_normal((e, k, n)) * 0.02).astype(np.float32)
+    w[0, :, 3] = 0.0  # all-zero channel: scale 0 and codes 0 (no 1e-12 floor)
+    w[1, :64, 5] = 0.0  # all-zero K block (block 64 / 32)
+    # A channel holding every e4m3 rounding midpoint below absmax 448 * 2^-10, so ties must round the same way.
+    mids = np.array([1.0625, 1.1875, 2.125, 4.25, 8.5, 17.0, 34.0, 68.0, 136.0, 272.0, 448.0], np.float32)
+    w[2, :, 7] = np.resize(np.concatenate([mids, -mids]), k) * np.float32(2.0**-10)
+    w[2, :, 8] = w[2, :, 7] * np.float32(1.0 / 3.0)  # non power-of-two scale
+    return w
+
+  def test_matches_vllm_torchtpu_bytes(self):
+    w32 = self._inputs()
+    for dtype in (jnp.float32, jnp.bfloat16):
+      for block in (None, 32, 64):
+        with self.subTest(dtype=dtype, block=block):
+          w = jnp.asarray(w32).astype(dtype)
+          q, scale = jax.jit(lambda t, b=block: quantizations.quantize_weight_per_channel(t, block_size=b))(w)
+          ref_q, ref_scale = jax.jit(
+              lambda t, b=block: _vllm_torchtpu_quantize_tensor(t.astype(jnp.float32), jnp.float8_e4m3fn, 1, b)
+          )(w)
+          self.assertEqual(q.dtype, jnp.float8_e4m3fn)
+          self.assertEqual(scale.dtype, jnp.float32)
+          np.testing.assert_array_equal(np.asarray(q).view(np.uint8), np.asarray(ref_q).view(np.uint8))
+          np.testing.assert_array_equal(
+              np.asarray(scale).view(np.uint32), np.asarray(ref_scale).reshape(np.asarray(scale).shape).view(np.uint32)
+          )
+          self.assertEqual(float(np.asarray(scale)[0, 0, 3]), 0.0)
+          np.testing.assert_array_equal(np.asarray(q, np.float32)[0, :, 3], 0.0)
+          # The straight-through fake quantization is the dequantized rollout weight, (q * scale) in float32 then
+          # cast, as vllm-torchtpu's `dequantize_tensor`. Compared as values: `w_q + (w - w)` turns -0.0 into +0.0.
+          fake = jax.jit(lambda t, b=block: quantizations.fake_quantize_weight_per_channel(t, block_size=b))(w)
+          kb = np.asarray(scale).shape[1]
+          deq = (np.asarray(q, np.float32).reshape(3, kb, -1, 40) * np.asarray(scale)[:, :, None, :]).reshape(w.shape)
+          np.testing.assert_array_equal(
+              np.asarray(fake, np.float32), np.asarray(jnp.asarray(deq).astype(dtype), np.float32)
+          )
+
+  def test_fake_quantize_keeps_straight_through_gradient(self):
+    w = jnp.asarray(self._inputs()).astype(jnp.bfloat16)
+    grad = jax.grad(lambda t: jnp.sum(quantizations.fake_quantize_weight_per_channel(t).astype(jnp.float32)))(w)
+    np.testing.assert_array_equal(np.asarray(grad, np.float32), np.ones(w.shape, np.float32))
+
+
 class WithoutQwixInterceptionTest(unittest.TestCase):
   """The boundary hides the qwix rule (and its op rewriting) from whatever runs inside."""
 

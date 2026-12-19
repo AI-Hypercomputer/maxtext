@@ -277,12 +277,18 @@ def _quantize_fp8_tensor(xp: Any, w: Any, kw: Mapping[str, Any]) -> tuple[Any, A
   keep_axes = batch_axes | {channel_axis}
   reduce_axes = tuple(d for d in range(w.ndim) if d not in keep_axes)
   fp8_max = float(ml_dtypes.finfo(dt_fp8).max) if xp is np else float(jnp.finfo(dt_fp8).max)
-  # Divide and floor in w.dtype: NumPy would otherwise promote the scale past quantize_weight_per_channel's.
-  fp8_max_w, floor_w = xp.asarray(fp8_max, dtype=w.dtype), xp.asarray(1e-12, dtype=w.dtype)
+  # Same numerics as quantize_weight_per_channel (vllm-torchtpu's quantize_tensor): float32 absmax scale times
+  # the float32 reciprocal of fp8_max, 0 for an all-zero channel, values multiplied by the reciprocal scale.
+  w = w.astype(_wire_dtype(xp, "float32"))
   max_val = xp.max(xp.abs(w), axis=reduce_axes, keepdims=True)
-  scale = xp.maximum(max_val / fp8_max_w, floor_w).astype(dt_scale)
-  q_w = xp.clip(w / scale, -fp8_max, fp8_max).astype(dt_fp8)
-  return q_w, scale
+  scale = max_val * xp.asarray(1.0 / fp8_max, dtype=w.dtype)
+  # XLA flushes subnormals to zero, so for a tiny channel (0 < absmax < 448 * FLT_MIN) JAX gets scale 0. NumPy
+  # keeps the subnormal scale, whose reciprocal overflows to inf (0 * inf = NaN). Treat it as an all-zero channel.
+  is_zero = scale < xp.finfo(xp.float32).tiny
+  scale = xp.where(is_zero, xp.zeros_like(scale), scale)
+  scale_inv = xp.where(is_zero, xp.zeros_like(scale), 1.0 / xp.where(is_zero, xp.ones_like(scale), scale))
+  q_w = xp.clip(w * scale_inv, -fp8_max, fp8_max).astype(dt_fp8)
+  return q_w, scale.astype(dt_scale)
 
 
 _RUNTIME_SHAPE_CHECKS: Final[Mapping[str, Callable[[Sequence[Any], Mapping[str, Any]], bool]]] = {
