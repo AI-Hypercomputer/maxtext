@@ -16,6 +16,7 @@
 
 import abc
 import dataclasses
+import functools
 import gc
 import logging
 import math
@@ -43,8 +44,10 @@ from maxtext.integration.vllm.convert_utils import (
     normalize_dtype,
     pad_to_tpu_lanes,
     resolve_rollout_tp,
+    rollout_fuses_mlp_wi,
 )
 from maxtext.common.common_types import moe_dtype_is
+from maxtext.layers.linears import stack_mlp_wi_leaves
 from maxtext.layers.quantizations import quantize_weight_per_channel
 
 DEFAULT_ALIGN_REPLICATE_MAX_BYTES = 16 * 1024 * 1024
@@ -915,6 +918,37 @@ def _is_expert_tensor(val: Any, is_nested: bool, is_scanned: bool = True) -> boo
   return unrolled_ndim == 3
 
 
+@functools.partial(jax.jit, static_argnames=("scan_axis", "is_scale"))
+def _fuse_and_unstack_mlp(wi_0, wi_1, scan_axis: int, is_scale: bool) -> Tuple[jax.Array, ...]:
+  """Unstacks scanned `MlpBlock` `wi_0` / `wi_1` leaves and stacks each block into the fused `wi` layout."""
+  return tuple(
+      stack_mlp_wi_leaves((w0, w1), is_scale=is_scale)
+      for w0, w1 in zip(jnp.unstack(wi_0, axis=scan_axis), jnp.unstack(wi_1, axis=scan_axis))
+  )
+
+
+def _fused_mlp_leaf_shape(leaf_shape: Tuple[int, ...], is_scale: bool) -> Tuple[int, ...]:
+  """The fused `wi` shape `stack_mlp_wi_leaves` gives for two unscanned leaves of shape `leaf_shape`."""
+  dummy = jax.ShapeDtypeStruct(leaf_shape, jnp.float32)
+  return jax.eval_shape(lambda a, b: stack_mlp_wi_leaves((a, b), is_scale=is_scale), dummy, dummy).shape
+
+
+def _check_fused_mlp_scale_target(tgt_key, tgt_val, source_keys) -> None:
+  """Rejects fusing two per-branch `wi_0` / `wi_1` scales into one per-tensor `()` scale.
+
+  The kernels are stacked without rescaling, so a single shared scale would silently rescale the branch with the
+  smaller scale. (Quantizing the fused kernel itself to one scale is fine; its sources are kernels, not scales.)
+  """
+  is_scale_to_scale = str(tgt_key[-1]).endswith("_scale") and all(str(k[-1]).endswith("_scale") for k in source_keys)
+  if is_scale_to_scale and not tuple(getattr(tgt_val, "shape", ())):
+    raise ConversionPlanError(
+        f"Cannot fuse {', '.join('.'.join(map(str, k)) for k in source_keys)} into the per-tensor scale "
+        f"{'.'.join(map(str, tgt_key))}: the fused wi needs one scale per branch. Give the rollout per-channel or "
+        "block-wise FP8 scales (e.g. fuse the rollout's split wi_0/wi_1 in place with rollout_fused_mlp, which keeps "
+        "a (1, 2, 1) scale) or keep the rollout's wi_0/wi_1 split."
+    )
+
+
 def _group_plan(
     plan: List[_PlanEntry],
     fp8_moe: bool = False,
@@ -946,11 +980,12 @@ def _group_plan(
   for key in order:
     entries = grouped[key]
     source_keys, op, local_index = key
-    has_scale_target = any(str(e.target_key[-1]).endswith("_scale") for e in entries)
+    source_is_scale = all(str(sk[-1]).endswith("_scale") for sk in source_keys)
+    has_scale_target = any(str(e.target_key[-1]).endswith("_scale") for e in entries) and not source_is_scale
     if src_flat is not None and source_keys[0] in src_flat:
       val = src_flat[source_keys[0]]
       is_nested = local_index is not None
-      is_scanned = op in ("slice", "fuse_moe")
+      is_scanned = op in ("slice", "fuse_moe", "fuse_mlp")
       is_expert = _is_expert_tensor(val, is_nested=is_nested, is_scanned=is_scanned)
       is_moe_weight = is_expert and (op == "fuse_moe" or str(source_keys[0][-1]) in ("wi", "wi_0", "wi_1", "wo"))
     else:
@@ -1541,6 +1576,10 @@ class MaxTextToMaxTextConverter:
       wi_1_key = src_key[:-1] + ("wi_1",) if is_wi_0 else None
       fuse_moe = self.prefuse_moe_weights and is_wi_0 and (wi_1_key in src_flat)
 
+      is_mlp_wi_0 = bool(len(suffix) >= 2 and suffix[-2] == "wi_0")
+      mlp_wi_1_key = src_key[:-2] + ("wi_1", suffix[-1]) if is_mlp_wi_0 else None
+      fuse_mlp = rollout_fuses_mlp_wi(self.config) and is_mlp_wi_0 and (mlp_wi_1_key in src_flat)
+
       if fuse_moe:
         consumed_wi_1.add(wi_1_key)
         for slot, local_index in slot_refs:
@@ -1552,6 +1591,20 @@ class MaxTextToMaxTextConverter:
               tgt_scale_key = prefix + (f"layers_{global_idx}",) + suffix[:-1] + ("wi_scale",)
               plan.append(_PlanEntry(tgt_scale_key, (src_key, wi_1_key), b, "fuse_moe", local_index))
       elif self.prefuse_moe_weights and suffix and suffix[-1] == "wi_1" and (src_key[:-1] + ("wi_0",) in src_flat):
+        continue
+      elif fuse_mlp:
+        consumed_wi_1.add(mlp_wi_1_key)
+        for slot, local_index in slot_refs:
+          for b in range(self.num_blocks):
+            global_idx = b * self.cycle + slot
+            tgt_key = prefix + (f"layers_{global_idx}",) + suffix[:-2] + ("wi", suffix[-1])
+            plan.append(_PlanEntry(tgt_key, (src_key, mlp_wi_1_key), b, "fuse_mlp", local_index))
+      elif (
+          rollout_fuses_mlp_wi(self.config)
+          and len(suffix) >= 2
+          and suffix[-2] == "wi_1"
+          and (src_key[:-2] + ("wi_0", suffix[-1]) in src_flat)
+      ):
         continue
       else:
         is_wo = bool(suffix and suffix[-1] == "wo")
@@ -1593,6 +1646,17 @@ class MaxTextToMaxTextConverter:
       is_scale = str(tgt_key[-1]).endswith("_scale")
       lookup_key = tgt_key[:-1] + (str(tgt_key[-1])[:-6],) if is_scale else tgt_key
 
+      # Unscanned MlpBlock (`mtp_block`, `dense_layers`, or an unscanned `layers_N` trainer) whose rollout fuses
+      # `wi_0`/`wi_1` -> `wi`: the pair sits at the same path on both sides.
+      if len(tgt_key) >= 2 and tgt_key[-2] == "wi":
+        wi_0 = tgt_key[:-2] + ("wi_0", tgt_key[-1])
+        wi_1 = tgt_key[:-2] + ("wi_1", tgt_key[-1])
+        if wi_0 in src_flat and wi_1 in src_flat:
+          _check_fused_mlp_scale_target(tgt_key, tgt_flat[tgt_key], (wi_0, wi_1))
+          plan.append(_PlanEntry(tgt_key, (wi_0, wi_1), None, "fuse_mlp_identity"))
+          consumed.update((wi_0, wi_1))
+          continue
+
       layer_idx, prefix_len, suffix_start = _find_unrolled_layer(lookup_key)
       if layer_idx < 0:
         unmatched.append(tgt_key)
@@ -1605,9 +1669,12 @@ class MaxTextToMaxTextConverter:
 
       slot, block = layer_idx % self.cycle, layer_idx // self.cycle
       candidates = self._scanned_candidates(lookup_key, prefix_len, suffix_start, slot)
+      search_candidates = (
+          self._scanned_candidates(tgt_key, prefix_len, suffix_start, slot) + candidates if is_scale else candidates
+      )
 
       # 2. Scanned source, sliced at this block index.
-      matched = next(((c, li) for c, li in candidates if c in src_flat), None)
+      matched = next(((c, li) for c, li in search_candidates if c in src_flat), None)
       if matched is not None:
         matched_key, local_index = matched
         plan.append(_PlanEntry(tgt_key, (matched_key,), block, "slice", local_index))
@@ -1620,6 +1687,21 @@ class MaxTextToMaxTextConverter:
           wi_0, wi_1 = cand[:-1] + ("wi_0",), cand[:-1] + ("wi_1",)
           if wi_0 in src_flat and wi_1 in src_flat:
             plan.append(_PlanEntry(tgt_key, (wi_0, wi_1), block, "fuse_moe", local_index))
+            consumed.update((wi_0, wi_1))
+            break
+        else:
+          unmatched.append(tgt_key)
+        continue
+
+      # 4. Rollout fuses MlpBlock (e.g. `shared_expert` or dense `mlp`) `wi_0`/`wi_1` -> `wi`.
+      if len(tgt_key) >= 2 and tgt_key[-2] == "wi":
+        leaf_name = tgt_key[-1]
+        for cand, local_index in candidates:
+          wi_0 = cand[:-2] + ("wi_0", leaf_name)
+          wi_1 = cand[:-2] + ("wi_1", leaf_name)
+          if wi_0 in src_flat and wi_1 in src_flat:
+            _check_fused_mlp_scale_target(tgt_key, tgt_flat[tgt_key], (wi_0, wi_1))
+            plan.append(_PlanEntry(tgt_key, (wi_0, wi_1), block, "fuse_mlp", local_index))
             consumed.update((wi_0, wi_1))
             break
         else:
@@ -1869,6 +1951,27 @@ class MaxTextToMaxTextConverter:
         return self._reshard_outputs(pairs, scales_only=is_quantized, src_sharding=getattr(raw_0, "sharding", None))
       return pairs
 
+    if group.op == "fuse_mlp":
+      raw_0 = src_flat[group.source_keys[0]]
+      raw_1 = src_flat[group.source_keys[1]]
+      wi_0, wi_1 = (
+          _cast_target_free_floating_leaf(self._take_cycle_slot(raw_0, group), target_dtype, path),
+          _cast_target_free_floating_leaf(self._take_cycle_slot(raw_1, group), target_dtype, path),
+      )
+      is_scale = str(group.source_keys[0][-1]).endswith("_scale")
+      scan_axis = self._mlp_scan_axis(wi_0)
+      self._check_scan_axis(wi_0, path, scan_axis)
+      if isinstance(wi_0, jax.ShapeDtypeStruct):
+        unrolled = wi_0.shape[:scan_axis] + wi_0.shape[scan_axis + 1 :]
+        fused_shape = _fused_mlp_leaf_shape(unrolled, is_scale)
+        per_block = tuple(jax.ShapeDtypeStruct(fused_shape, wi_0.dtype) for _ in range(wi_0.shape[scan_axis]))
+      else:
+        per_block = _fuse_and_unstack_mlp(wi_0, wi_1, scan_axis, is_scale)
+      pairs = [(tgt_key, per_block[idx]) for idx, tgt_key in group.targets]
+      if apply_post_reshard and self._rollout_mesh_shapes:
+        return self._reshard_outputs(pairs, src_sharding=getattr(raw_0, "sharding", None))
+      return pairs
+
     # group.op == "slice"
     raw_val = src_flat[group.source_keys[0]]
     per_target_fallback = False
@@ -1975,7 +2078,7 @@ class MaxTextToMaxTextConverter:
       )
       self._compiled_target_free_groups[cache_key] = compiled_fn
     pairs = [(tgt_key, arr) for (_, tgt_key), arr in zip(group.targets, compiled_fn(*ops))]
-    if self._rollout_mesh_shapes and (per_target_fallback or group.op == "fuse_moe" or group.is_quantized):
+    if self._rollout_mesh_shapes and (per_target_fallback or group.op in ("fuse_moe", "fuse_mlp") or group.is_quantized):
       return self._reshard_outputs(pairs, scales_only=group.is_quantized)
     return pairs
 
@@ -1991,6 +2094,11 @@ class MaxTextToMaxTextConverter:
       out = _align_per_axis(val, first_tgt.shape, getattr(first_tgt, "sharding", None), path)
       return [(tgt_key, out) for _, tgt_key in group.targets]
 
+    if group.op == "fuse_mlp_identity":
+      wi_0, wi_1 = (_apply_dtype_cast(src_flat[k], first_tgt.dtype, path) for k in group.source_keys)
+      out = stack_mlp_wi_leaves((wi_0, wi_1), is_scale=str(group.source_keys[0][-1]).endswith("_scale"))
+      return [(tgt_key, out) for _, tgt_key in group.targets]
+
     # For FP8/FP4 MoE quantization, quantize from self.compute_dtype (the trainer's
     # `dtype`, typically bfloat16) to match the trainer's forward pass in
     # RoutedMoE, which casts weights to compute_dtype before fake-quantization.
@@ -2002,6 +2110,13 @@ class MaxTextToMaxTextConverter:
       )
       self._check_scan_axis(wi_0, path)
       per_block = self._fuse_moe_bulk(wi_0, wi_1, first_tgt, path)
+    elif group.op == "fuse_mlp":
+      wi_0, wi_1 = (
+          _apply_dtype_cast(self._take_cycle_slot(src_flat[k], group), first_tgt.dtype, path) for k in group.source_keys
+      )
+      scan_axis = self._mlp_scan_axis(wi_0)
+      self._check_scan_axis(wi_0, path, scan_axis)
+      per_block = _fuse_and_unstack_mlp(wi_0, wi_1, scan_axis, str(group.source_keys[0][-1]).endswith("_scale"))
     else:  # "slice"
       val = _apply_dtype_cast(self._take_cycle_slot(src_flat[group.source_keys[0]], group), calc_dtype, path)
       self._check_scan_axis(val, path)
@@ -2056,11 +2171,16 @@ class MaxTextToMaxTextConverter:
       return jax.ShapeDtypeStruct(val.shape[:slot_axis] + val.shape[slot_axis + 1 :], val.dtype)
     return jax.lax.index_in_dim(val, group.local_index, axis=slot_axis, keepdims=False)
 
-  def _check_scan_axis(self, val, path: str) -> None:
-    if val.shape[self.scan_axis] != self.num_blocks:
+  def _mlp_scan_axis(self, val) -> int:
+    """The scan axis of a scanned `MlpBlock` leaf: a per-tensor scale scans to `(num_blocks,)` on axis 0."""
+    return min(self.scan_axis, val.ndim - 1)
+
+  def _check_scan_axis(self, val, path: str, scan_axis: Optional[int] = None) -> None:
+    scan_axis = self.scan_axis if scan_axis is None else scan_axis
+    if val.ndim <= scan_axis or val.shape[scan_axis] != self.num_blocks:
       raise ConversionPlanError(
           f"Expected {self.num_blocks} scanned blocks on axis "
-          f"{self.scan_axis} of {path}, found shape {val.shape}. Check "
+          f"{scan_axis} of {path}, found shape {val.shape}. Check "
           "param_scan_axis and inhomogeneous_layer_cycle_interval."
       )
 

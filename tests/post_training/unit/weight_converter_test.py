@@ -328,6 +328,118 @@ class MoEFusionTest(unittest.TestCase):
     self.assertIn("wi_1", moe)
     self.assertNotIn("wi", moe)
 
+  def test_shared_expert_mlp_fusion_in_target_and_target_free_modes(self):
+    """Tests fusing MlpBlock (`shared_expert`) `wi_0`/`wi_1` into 3D `wi` (`(emb, 2, mlp)`)."""
+    source = _source_tree(True)
+    target = _target_tree(fused=True)
+    for slot in range(CYCLE):
+      base = (slot + 1) * 2000
+      source["base"]["decoder"]["layers"][f"layer_{slot}"]["moe_block"]["shared_expert"] = {
+          "wi_0": {
+              "kernel": _scanned(EMB, MOE_DIM, offset=base),
+              "kernel_scale": _scanned(1, MOE_DIM, offset=base + 10),
+          },
+          "wi_1": {
+              "kernel": _scanned(EMB, MOE_DIM, offset=base + 20),
+              "kernel_scale": _scanned(1, MOE_DIM, offset=base + 30),
+          },
+          "wo": {
+              "kernel": _scanned(MOE_DIM, EMB, offset=base + 40),
+              "kernel_scale": _scanned(1, EMB, offset=base + 50),
+          },
+      }
+    for layer in range(NUM_LAYERS):
+      target["decoder"][f"layers_{layer}"]["moe_block"]["shared_expert"] = {
+          "wi": {
+              "kernel": _arr(EMB, 2, MOE_DIM),
+              "kernel_scale": _arr(1, 2, MOE_DIM),
+          },
+          "wo": {
+              "kernel": _arr(MOE_DIM, EMB),
+              "kernel_scale": _arr(1, EMB),
+          },
+      }
+
+    out = MaxTextToMaxTextConverter(_config()).convert(source, target)
+    se0 = out["decoder"]["layers_0"]["moe_block"]["shared_expert"]
+    self.assertEqual(se0["wi"]["kernel"].shape, (EMB, 2, MOE_DIM))
+    self.assertEqual(se0["wi"]["kernel_scale"].shape, (1, 2, MOE_DIM))
+    src_se0 = source["base"]["decoder"]["layers"]["layer_0"]["moe_block"]["shared_expert"]
+    w0_expected = np.asarray(jnp.take(src_se0["wi_0"]["kernel"], 0, axis=SCAN_AXIS))
+    w1_expected = np.asarray(jnp.take(src_se0["wi_1"]["kernel"], 0, axis=SCAN_AXIS))
+    np.testing.assert_array_equal(np.asarray(se0["wi"]["kernel"])[:, 0, :], w0_expected)
+    np.testing.assert_array_equal(np.asarray(se0["wi"]["kernel"])[:, 1, :], w1_expected)
+
+    # Target-free mode fuses only when the rollout opts in with rollout_fused_mlp (prefuse_moe_weights alone does not).
+    cfg_tf = _config(rollout_fused_mlp=True, prefuse_moe_weights=True)
+    out_tf = MaxTextToMaxTextConverter(cfg_tf, prefuse_moe_weights=True).convert(source, target_state=None)
+    out_tf_root = out_tf["base"] if "base" in out_tf else out_tf
+    se0_tf = out_tf_root["decoder"]["layers_0"]["moe_block"]["shared_expert"]
+    self.assertEqual(se0_tf["wi"]["kernel"].shape, (EMB, 2, MOE_DIM))
+    self.assertEqual(se0_tf["wi"]["kernel_scale"].shape, (1, 2, MOE_DIM))
+    out_prefuse = MaxTextToMaxTextConverter(_config(prefuse_moe_weights=True), prefuse_moe_weights=True).convert(
+        source, target_state=None
+    )
+    se0_prefuse = (out_prefuse["base"] if "base" in out_prefuse else out_prefuse)["decoder"]["layers_0"]["moe_block"]
+    self.assertEqual(set(se0_prefuse["shared_expert"]), {"wi_0", "wi_1", "wo"})
+
+  def _shared_expert_per_tensor_trees(self, target_wi_scale_shape):
+    """Source / target trees whose shared_expert wi_0 and wi_1 have distinct per-tensor scales (0.1 and 5.0)."""
+    source = _source_tree(True)
+    target = _target_tree(fused=True)
+    for slot in range(CYCLE):
+      base = (slot + 1) * 2000
+      source["base"]["decoder"]["layers"][f"layer_{slot}"]["moe_block"]["shared_expert"] = {
+          "wi_0": {"kernel": _scanned(EMB, MOE_DIM, offset=base), "kernel_scale": jnp.full((NUM_BLOCKS,), 0.1)},
+          "wi_1": {"kernel": _scanned(EMB, MOE_DIM, offset=base + 20), "kernel_scale": jnp.full((NUM_BLOCKS,), 5.0)},
+          "wo": {"kernel": _scanned(MOE_DIM, EMB, offset=base + 40), "kernel_scale": _scanned(1, EMB, offset=base + 50)},
+      }
+    for layer in range(NUM_LAYERS):
+      target["decoder"][f"layers_{layer}"]["moe_block"]["shared_expert"] = {
+          "wi": {"kernel": _arr(EMB, 2, MOE_DIM), "kernel_scale": jnp.zeros(target_wi_scale_shape)},
+          "wo": {"kernel": _arr(MOE_DIM, EMB), "kernel_scale": _arr(1, EMB)},
+      }
+    return source, target
+
+  def test_mlp_fusion_keeps_per_branch_per_tensor_scales(self):
+    """Per-tensor wi_0 / wi_1 scales fuse to (1, 2, 1), like `fuse_wi_weights`; one shared () scale is rejected."""
+    want = np.array([[[0.1], [5.0]]], np.float32)
+    source, target = self._shared_expert_per_tensor_trees((1, 2, 1))
+    out = MaxTextToMaxTextConverter(_config()).convert(source, target)
+    wi = out["decoder"]["layers_5"]["moe_block"]["shared_expert"]["wi"]
+    np.testing.assert_allclose(np.asarray(wi["kernel_scale"]), want)
+
+    out_tf = MaxTextToMaxTextConverter(_config(rollout_fused_mlp=True)).convert(source, target_state=None)
+    out_tf = out_tf["base"] if "base" in out_tf else out_tf
+    wi_tf = out_tf["decoder"]["layers_5"]["moe_block"]["shared_expert"]["wi"]
+    np.testing.assert_allclose(np.asarray(wi_tf["kernel_scale"]), want)
+
+    source, target = self._shared_expert_per_tensor_trees(())
+    with self.assertRaisesRegex(ConversionPlanError, "needs one scale per branch"):
+      MaxTextToMaxTextConverter(_config()).convert(source, target)
+
+  def test_unscanned_mlp_fusion(self):
+    """An unscanned MlpBlock (e.g. `mtp_block`) fuses in place; a 1D scale becomes (1, 2, N), a bias (2, N)."""
+    source = _source_tree(True)
+    target = _target_tree(fused=True)
+    source["base"]["mtp_block"] = {
+        "mlp": {
+            "wi_0": {"kernel": _arr(EMB, MOE_DIM), "kernel_scale": _arr(MOE_DIM), "bias": _arr(MOE_DIM)},
+            "wi_1": {
+                "kernel": _arr(EMB, MOE_DIM, offset=100),
+                "kernel_scale": _arr(MOE_DIM, offset=100),
+                "bias": _arr(MOE_DIM, offset=100),
+            },
+        }
+    }
+    target["mtp_block"] = {
+        "mlp": {"wi": {"kernel": _arr(EMB, 2, MOE_DIM), "kernel_scale": _arr(1, 2, MOE_DIM), "bias": _arr(2, MOE_DIM)}}
+    }
+    wi = MaxTextToMaxTextConverter(_config()).convert(source, target)["mtp_block"]["mlp"]["wi"]
+    np.testing.assert_array_equal(np.asarray(wi["kernel"])[:, 1, :], np.asarray(_arr(EMB, MOE_DIM, offset=100)))
+    np.testing.assert_array_equal(np.asarray(wi["kernel_scale"])[0, 1], np.asarray(_arr(MOE_DIM, offset=100)))
+    np.testing.assert_array_equal(np.asarray(wi["bias"])[1], np.asarray(_arr(MOE_DIM, offset=100)))
+
 
 class CoverageValidationTest(unittest.TestCase):
   """vLLM boots on dummy weights, so an unmatched target must not be silent."""
