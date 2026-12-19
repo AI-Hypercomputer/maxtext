@@ -3162,6 +3162,21 @@ class Qwen3Next(BaseModel):
           "chunk WY/state intermediates in float32 in the Tokamax Mosaic TPU Gated Delta Net kernel."
       ),
   )
+  gdn_cp_bounded_hops: NonNegativeInt = Field(
+      0,
+      description=(
+          "If > 0, Tokamax sequence context parallelism builds each GDN head's incoming state from only this many "
+          "upstream ranks when its truncation error bound allows, sending states but not transition matrices. "
+          "Requires use_tokamax_gdn=True. 0 keeps the exact cross-rank scan."
+      ),
+  )
+  gdn_cp_exact_heads: NonNegativeInt = Field(
+      0,
+      description=(
+          "With gdn_cp_bounded_hops > 0, the number of slow-decaying GDN heads per layer and step that keep the "
+          "exact cross-rank scan. A step whose heads need more exact slots falls back to the exact scan."
+      ),
+  )
   gdn_pin_in_proj_output_layout: bool = Field(
       True,
       description=(
@@ -8716,6 +8731,8 @@ class MaxTextConfig(
     if not cfg.use_tokamax_gdn:
       if cfg.gdn_two_pass_bf16:
         raise ValueError("gdn_two_pass_bf16=True requires use_tokamax_gdn=True.")
+      if cfg.gdn_cp_bounded_hops > 0:
+        raise ValueError("gdn_cp_bounded_hops > 0 requires use_tokamax_gdn=True.")
       return
     if jax.numpy.dtype(cfg.dtype) not in (jax.numpy.bfloat16, jax.numpy.float32):
       raise ValueError(f"use_tokamax_gdn=True requires dtype in ('bfloat16', 'float32'), got {cfg.dtype!r}.")
