@@ -1198,6 +1198,7 @@ _UNSUPPORTED_TEACHER_OFFLOAD_DECODER_BLOCKS = frozenset(
         "ming",
         "hy4",
         "muse_spark",
+        "flint",
     }
 )
 _SCANNED_BLOCK_FIXED_CYCLE_LENGTHS = {

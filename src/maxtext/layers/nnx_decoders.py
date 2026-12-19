@@ -67,6 +67,7 @@ from maxtext.models import (
     deepseek_batchsplit,
     deepseek_batchsplit_fp8,
     envy,
+    flint,
     gemma,
     gemma2,
     gemma3,
@@ -361,8 +362,9 @@ class NNXDecoderLayer(nnx.Module):
 def forced_routed_experts_per_layer(forced_routed_experts: jax.Array, num_layers: int) -> jax.Array:
   """Normalizes a batch's forced_routed_experts to a per-decoder-layer stack.
 
-  Every supported architecture is homogeneous-MoE, so the layer axis is simply
-  the decoder layer index.
+  Most supported architectures are homogeneous-MoE, and decoders with a dense
+  prefix (e.g. `FLINT`) still index the layer axis by decoder layer index (with
+  `-1` / ignored slices on dense prefix layers).
 
   Args:
     forced_routed_experts: `[batch, seq, num_layers, top_k]` (per-layer) or
@@ -697,6 +699,7 @@ class NNXDecoder(nnx.Module):
     self.is_hy4 = self.config.decoder_block == DecoderBlockType.HY4
     self.is_kimi_linear = self.config.decoder_block == DecoderBlockType.KIMI_LINEAR
     self.is_muse_spark = self.config.decoder_block == DecoderBlockType.MUSE_SPARK
+    self.is_flint = self.config.decoder_block == DecoderBlockType.FLINT
 
     if self.is_muse_spark:
       self.embed_norm = muse_spark.MuseSparkRMSNorm(
@@ -741,6 +744,10 @@ class NNXDecoder(nnx.Module):
     )
     if self.is_muse_spark and using_pipeline:
       raise ValueError("muse_spark does not support pipeline parallelism; do not enable pipeline parallelism.")
+    if self.is_flint and using_pipeline:
+      raise ValueError("flint does not support pipeline parallelism; do not enable pipeline parallelism.")
+    if self.is_flint and config.parameter_memory_host_offload:
+      raise ValueError("flint does not support parameter_memory_host_offload yet.")
 
     if self.is_deepseek41:
       if getattr(config, "using_pipeline_parallelism", False):
@@ -854,6 +861,8 @@ class NNXDecoder(nnx.Module):
       self._init_scanned_kimi(rngs, mesh)
     elif self.is_muse_spark:
       self._init_scanned_muse_spark(rngs)
+    elif self.is_flint:
+      self._init_scanned_flint(rngs)
     else:
       self._init_scanned_generic(decoder_block_classes, rngs)
 
@@ -1294,19 +1303,41 @@ class NNXDecoder(nnx.Module):
           rngs=rngs,
       )
 
-  def _init_scanned_muse_spark(self, rngs):
-    """Initializes Muse-Spark scanned layers: unrolls prefix layers and scans homogeneous 4-layer MoE cycles."""
-    config = self.config
-    num_prefix_layers, num_blocks = muse_spark.scan_layout(config)
-    for layer_idx in range(num_prefix_layers):
-      self._create_and_register_layer(muse_spark.MuseSparkDecoderLayer, rngs, "layers", layer_idx, layer_idx=layer_idx)
+  def _init_scanned_prefix_cycles(self, layer_cls, block_cls, num_prefix_layers, num_blocks, remainder_start, rngs):
+    """Unrolls prefix/remainder layers and scans homogeneous block cycles between them."""
+    for layer_idx in list(range(num_prefix_layers)) + list(range(remainder_start, self.config.num_decoder_layers)):
+      self._create_and_register_layer(layer_cls, rngs, "layers", layer_idx, layer_idx=layer_idx)
     if num_blocks > 0:
       self.scanned_blocks = self._create_scanned_layers(
-          muse_spark.MuseSparkScannableBlock,
+          block_cls,
           length=num_blocks,
           metadata_axis_name="scanned_blocks",
           rngs=rngs,
       )
+
+  def _init_scanned_muse_spark(self, rngs):
+    """Initializes Muse-Spark scanned layers: unrolls prefix layers and scans homogeneous 4-layer MoE cycles."""
+    num_prefix_layers, num_blocks = muse_spark.scan_layout(self.config)
+    self._init_scanned_prefix_cycles(
+        muse_spark.MuseSparkDecoderLayer,
+        muse_spark.MuseSparkScannableBlock,
+        num_prefix_layers,
+        num_blocks,
+        self.config.num_decoder_layers,
+        rngs,
+    )
+
+  def _init_scanned_flint(self, rngs):
+    """Initializes Flint scanned layers: unrolls prefix/remainder layers and scans 4-layer MoE cycles."""
+    num_prefix_layers, num_blocks, remainder_start = flint.scan_layout(self.config)
+    self._init_scanned_prefix_cycles(
+        flint.FlintDecoderLayer,
+        flint.FlintScannableBlock,
+        num_prefix_layers,
+        num_blocks,
+        remainder_start,
+        rngs,
+    )
 
   def _init_scanned_generic(self, decoder_block_classes, rngs):
     """Initializes scanned generic decoder layers."""
@@ -1429,6 +1460,7 @@ class NNXDecoder(nnx.Module):
           DecoderBlockType.MING,
           DecoderBlockType.HY4,
           DecoderBlockType.MUSE_SPARK,
+          DecoderBlockType.FLINT,
       }:
         layer_kwargs = {"layer_idx": lyr}
       elif config.decoder_block == DecoderBlockType.GPT_OSS:
@@ -2180,6 +2212,7 @@ class NNXDecoder(nnx.Module):
         DecoderBlockType.KIMI_LINEAR: [kimi_k3.KimiK3DecoderLayer],
         DecoderBlockType.MUSE_SPARK: get_scannable(muse_spark.MuseSparkDecoderLayer, muse_spark.MuseSparkScannableBlock),
         DecoderBlockType.MUIR: [muir.MuirDecoderLayer],
+        DecoderBlockType.FLINT: get_scannable(flint.FlintDecoderLayer, flint.FlintScannableBlock),
     }
 
     if cfg.decoder_block not in layer_map:
@@ -2413,6 +2446,14 @@ class NNXDecoder(nnx.Module):
           num_features=num_features,
           shard_mode=self.config.shard_mode,
           with_scale=True,
+          rngs=rngs,
+      )
+    elif self.config.decoder_block == DecoderBlockType.FLINT:
+      return functools.partial(
+          RMSNorm,
+          num_features=num_features,
+          shard_mode=self.config.shard_mode,
+          scale_in_fp32=True,
           rngs=rngs,
       )
     else:
@@ -3232,6 +3273,8 @@ class NNXDecoder(nnx.Module):
           y = self._apply_hy4_scanned_blocks(y, layer_args, layer_kwargs)
         elif self.is_muse_spark:
           y = self._apply_muse_spark_scanned_blocks(y, layer_args, layer_kwargs, kv_caches=kv_caches)
+        elif self.is_flint:
+          y = self._apply_flint_scanned_blocks(y, layer_args, layer_kwargs, kv_caches=kv_caches)
         else:
           cycle_interval = cfg.inhomogeneous_layer_cycle_interval
           scan_length = int(cfg.num_decoder_layers / cycle_interval)
@@ -3432,8 +3475,9 @@ class NNXDecoder(nnx.Module):
 
           routed_experts = current_kwargs.pop("forced_routed_experts", None)
           if routed_experts is not None:
-            # Every supported decoder_block is homogeneous-MoE, so the layer
-            # axis is just `lyr`.
+            # The layer axis is the decoder layer index `lyr` (for decoders
+            # with a dense prefix such as Flint, dense-layer slices are `-1` /
+            # ignored).
             if routed_experts.ndim not in (3, 4):
               raise ValueError(
                   "forced_routed_experts must be [batch, seq, top_k] (3D,"
@@ -3575,23 +3619,29 @@ class NNXDecoder(nnx.Module):
     try:
       if self.is_muse_spark and cfg.scan_layers:
         num_prefix_layers, num_blocks = muse_spark.scan_layout(cfg)
-        expert_indices_list = []
-        for i in range(num_prefix_layers):
-          lyr = getattr(self, f"layers_{i}", None)
-          moe_blk = getattr(lyr, "moe_block", None)
-          if moe_blk is not None and hasattr(moe_blk, "selected_experts"):
-            expert_indices_list.append(jnp.expand_dims(moe_blk.selected_experts[...], axis=0))
-        if num_blocks > 0 and hasattr(self, "scanned_blocks"):
-          cycle_experts = [
-              getattr(self.scanned_blocks, f"layers_{sub_id}").moe_block.selected_experts[...]
-              for sub_id in range(cfg.inhomogeneous_layer_cycle_interval)
-              if hasattr(getattr(self.scanned_blocks, f"layers_{sub_id}").moe_block, "selected_experts")
-          ]
-          if cycle_experts:
-            stacked = jnp.stack(cycle_experts, axis=1)
-            expert_indices_list.append(jnp.reshape(stacked, (-1,) + stacked.shape[2:]))
-        if expert_indices_list:
-          expert_indices = jnp.concatenate(expert_indices_list, axis=0)
+        expert_indices = self._collect_prefix_scanned_selected_experts(
+            num_prefix_layers,
+            num_blocks,
+            cfg.num_decoder_layers,
+            lambda layer_mod: (
+                moe_blk.selected_experts[...]
+                if (moe_blk := getattr(layer_mod, "moe_block", None)) is not None and hasattr(moe_blk, "selected_experts")
+                else None
+            ),
+        )
+      elif self.is_flint and cfg.scan_layers:
+        num_prefix_layers, num_blocks, remainder_start = flint.scan_layout(cfg)
+
+        def _extract_flint_selected(layer_mod):
+          moe_blk = getattr(layer_mod, "moe_block", None)
+          routed = getattr(moe_blk, "MoeBlock_0", None) if moe_blk is not None else None
+          if routed is not None and hasattr(routed, "selected_experts"):
+            return routed.selected_experts[...]
+          return None
+
+        expert_indices = self._collect_prefix_scanned_selected_experts(
+            num_prefix_layers, num_blocks, remainder_start, _extract_flint_selected
+        )
       else:
 
         def _path_sort_key(path):
@@ -3616,6 +3666,15 @@ class NNXDecoder(nnx.Module):
           expert_indices = jnp.concatenate(expert_indices_list, axis=0)
     except Exception:  # pylint: disable=broad-exception-caught
       expert_indices = None
+
+    if self.is_flint and expert_indices is not None:
+      # Align `expert_indices` leading layer axis with `forced_routed_experts` (`num_decoder_layers`) using `-1`
+      # sentinels for the dense prefix layers (use `first_num_dense_layers`, not `scan_layout(cfg)[0]`, since
+      # `cycle <= 0` returns `num_prefix_layers == num_decoder_layers`).
+      num_dense = min(cfg.num_decoder_layers, cfg.first_num_dense_layers)
+      if num_dense > 0:
+        dense_pad = jnp.full((num_dense,) + expert_indices.shape[1:], -1, dtype=expert_indices.dtype)
+        expert_indices = jnp.concatenate([dense_pad, expert_indices], axis=0)
 
     if capture_dspark_targets:
       return logits, hidden_state, dspark_main_hidden
@@ -3787,14 +3846,57 @@ class NNXDecoder(nnx.Module):
 
     return y
 
-  def _apply_muse_spark_scanned_blocks(self, y, layer_args, layer_kwargs, kv_caches=None):
-    """Applies Muse-Spark scanned decoder blocks: unrolled prefix layers followed by scanned cycles."""
+  def _collect_prefix_scanned_selected_experts(
+      self, num_prefix_layers: int, num_blocks: int, remainder_start: int, extract_selected
+  ) -> jax.Array | None:
+    """Collects `selected_experts` across unrolled prefix, scanned cycles, and unrolled remainder layers.
+
+    Keeps the prefix loop even when `num_blocks == 0` (e.g. Flint with `cycle <= 0`, where `scan_layout` places all
+    layers in `[0, num_prefix_layers)`).
+    """
+    cfg = self.config
+    expert_indices_list = []
+    for i in range(num_prefix_layers):
+      sel = extract_selected(getattr(self, f"layers_{i}", None))
+      if sel is not None:
+        expert_indices_list.append(jnp.expand_dims(sel, axis=0))
+    if num_blocks > 0 and hasattr(self, "scanned_blocks"):
+      cycle_experts = [
+          sel
+          for sub_id in range(cfg.inhomogeneous_layer_cycle_interval)
+          if (sel := extract_selected(getattr(self.scanned_blocks, f"layers_{sub_id}"))) is not None
+      ]
+      if cycle_experts:
+        stacked = jnp.stack(cycle_experts, axis=1)
+        expert_indices_list.append(jnp.reshape(stacked, (-1,) + stacked.shape[2:]))
+    for i in range(remainder_start, cfg.num_decoder_layers):
+      sel = extract_selected(getattr(self, f"layers_{i}", None))
+      if sel is not None:
+        expert_indices_list.append(jnp.expand_dims(sel, axis=0))
+    if not expert_indices_list:
+      return None
+    return jnp.concatenate(expert_indices_list, axis=0)
+
+  def _apply_prefix_scanned_blocks(
+      self,
+      y,
+      layer_args,
+      layer_kwargs,
+      *,
+      num_prefix_layers: int,
+      num_blocks: int,
+      remainder_start: int,
+      remat_train_only: bool = False,
+      reject_routed_experts_with_kv: bool = False,
+      kv_caches=None,
+  ):
+    """Applies unrolled prefix layers, scanned homogeneous cycles, and optional unrolled remainder layers."""
     cfg = self.config
     cycle = cfg.inhomogeneous_layer_cycle_interval
-    num_prefix_layers, num_blocks = muse_spark.scan_layout(cfg)
-    use_remat = self._remat_enabled()
+    _, _, _, model_mode = layer_args
+    use_remat = self._remat_enabled() and (not remat_train_only or model_mode == MODEL_MODE_TRAIN)
     policy = self.get_remat_policy() if use_remat else None
-    # The prefix layers below are checkpointed outside any scan, where CSE would undo the remat, so do
+    # Unrolled prefix/remainder layers are checkpointed outside any scan, where CSE would undo remat, so do
     # not use `should_prevent_cse_in_remat` (which returns False whenever `scan_layers` is set).
     prevent_cse = (
         not (cfg.gradient_accumulation_steps > 1 and cfg.hardware in ("gpu", "gpu_multiprocess")) if use_remat else False
@@ -3804,6 +3906,11 @@ class NNXDecoder(nnx.Module):
     if routed_experts is not None and kv_caches is not None and num_blocks > 0:
       raise NotImplementedError(
           "Forced routing is not supported together with externally-managed (vLLM) kv_caches in scanned layers."
+      )
+    if reject_routed_experts_with_kv and cfg.return_routed_experts and kv_caches is not None and num_blocks > 0:
+      raise NotImplementedError(
+          "return_routed_experts is not supported together with externally-managed (vLLM) kv_caches in scanned layers;"
+          " set scan_layers=False or update _run_layers_sequentially's use_kv path to retain intermediates."
       )
     fre_per_layer = (
         forced_routed_experts_per_layer(routed_experts, cfg.num_decoder_layers) if routed_experts is not None else None
@@ -3816,7 +3923,7 @@ class NNXDecoder(nnx.Module):
       del base_kwargs["attention_metadata"]
       per_layer_metadata = [layer_attention_metadata(attention_metadata, lyr) for lyr in range(cfg.num_decoder_layers)]
       if num_blocks > 0:
-        scanned_metadata = per_layer_metadata[num_prefix_layers:]
+        scanned_metadata = per_layer_metadata[num_prefix_layers:remainder_start]
         per_block_kwargs = [
             {"attention_metadata": block_metadata}
             for block_metadata in maxtext_utils.prepare_kv_caches_for_scan(
@@ -3833,7 +3940,7 @@ class NNXDecoder(nnx.Module):
       if per_layer_metadata is not None:
         kw["attention_metadata"] = per_layer_metadata[layer_idx]
       if use_remat and kv_caches is None:
-        decoder_segment_ids, decoder_positions, deterministic, model_mode = layer_args
+        decoder_segment_ids, decoder_positions, deterministic, mode = layer_args
         out_y, out_kv = self._apply_layer_with_remat(
             layer,
             inputs,
@@ -3842,7 +3949,7 @@ class NNXDecoder(nnx.Module):
             decoder_segment_ids=decoder_segment_ids,
             decoder_positions=decoder_positions,
             deterministic=deterministic,
-            model_mode=model_mode,
+            model_mode=mode,
             **kw,
         )
       else:
@@ -3858,10 +3965,10 @@ class NNXDecoder(nnx.Module):
       fre_scanned = None
       if fre_per_layer is not None:
         fre_scanned = jnp.reshape(
-            fre_per_layer[num_prefix_layers:],
+            fre_per_layer[num_prefix_layers:remainder_start],
             (num_blocks, cycle) + fre_per_layer.shape[1:],
         )
-      scanned_kv_slice = kv_caches[num_prefix_layers:] if kv_caches is not None else None
+      scanned_kv_slice = kv_caches[num_prefix_layers:remainder_start] if kv_caches is not None else None
       grouped_kv_caches = maxtext_utils.prepare_kv_caches_for_scan(scanned_kv_slice, num_blocks, cycle, stack=False)
       y, self.scanned_blocks, _ = self._apply_layers_sequentially(
           self.scanned_blocks,
@@ -3869,6 +3976,7 @@ class NNXDecoder(nnx.Module):
           *layer_args,
           length=num_blocks,
           kv_caches_stacked=grouped_kv_caches,
+          skip_block_remat=not use_remat,
           metadata_axis_name="scanned_blocks",
           forced_routed_experts_scanned=fre_scanned,
           per_iteration_kwargs=per_block_kwargs,
@@ -3876,9 +3984,41 @@ class NNXDecoder(nnx.Module):
       )
       if scanned_kv_slice is not None:
         maxtext_utils.update_kv_caches_after_scan(scanned_kv_slice, grouped_kv_caches, num_blocks, cycle, stacked=False)
-        kv_caches[num_prefix_layers:] = scanned_kv_slice
+        kv_caches[num_prefix_layers:remainder_start] = scanned_kv_slice
+
+    for layer_idx in range(remainder_start, cfg.num_decoder_layers):
+      y = apply_unrolled_layer(getattr(self, f"layers_{layer_idx}"), y, layer_idx)
 
     return y
+
+  def _apply_muse_spark_scanned_blocks(self, y, layer_args, layer_kwargs, kv_caches=None):
+    """Applies Muse-Spark scanned decoder blocks: unrolled prefix layers followed by scanned cycles."""
+    num_prefix_layers, num_blocks = muse_spark.scan_layout(self.config)
+    return self._apply_prefix_scanned_blocks(
+        y,
+        layer_args,
+        layer_kwargs,
+        num_prefix_layers=num_prefix_layers,
+        num_blocks=num_blocks,
+        remainder_start=self.config.num_decoder_layers,
+        remat_train_only=False,
+        kv_caches=kv_caches,
+    )
+
+  def _apply_flint_scanned_blocks(self, y, layer_args, layer_kwargs, kv_caches=None):
+    """Applies Flint scanned decoder blocks: unrolled prefix, scanned 4-layer MoE cycles, unrolled remainder."""
+    num_prefix_layers, num_blocks, remainder_start = flint.scan_layout(self.config)
+    return self._apply_prefix_scanned_blocks(
+        y,
+        layer_args,
+        layer_kwargs,
+        num_prefix_layers=num_prefix_layers,
+        num_blocks=num_blocks,
+        remainder_start=remainder_start,
+        remat_train_only=True,
+        reject_routed_experts_with_kv=True,
+        kv_caches=kv_caches,
+    )
 
   def _apply_gemma3_scanned_blocks(
       self,
@@ -4498,11 +4638,17 @@ class NNXDecoder(nnx.Module):
 
       if hasattr(self, "pipeline_module"):
         _add(getattr(self.pipeline_module, "layers", None))
-    elif self.is_muse_spark and self.config.scan_layers:
-      num_prefix_layers, _ = muse_spark.scan_layout(self.config)
+    elif (self.is_muse_spark or self.is_flint) and self.config.scan_layers:
+      if self.is_muse_spark:
+        num_prefix_layers, _ = muse_spark.scan_layout(self.config)
+        remainder_start = self.config.num_decoder_layers
+      else:
+        num_prefix_layers, _, remainder_start = flint.scan_layout(self.config)
       for i in range(num_prefix_layers):
         _add(getattr(self, f"layers_{i}", None))
       _append_scanned("scanned_blocks")
+      for i in range(remainder_start, self.config.num_decoder_layers):
+        _add(getattr(self, f"layers_{i}", None))
     else:
       if hasattr(self, "pipeline_module"):
         _add(getattr(self.pipeline_module, "layers", None))
