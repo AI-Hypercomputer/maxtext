@@ -13,10 +13,11 @@
 # limitations under the License.
 """multi_token_prediction_test"""
 
+import functools
+import os
+from types import SimpleNamespace
 import unittest
 from unittest import mock
-import functools
-from types import SimpleNamespace
 from absl import logging as absl_logging
 
 
@@ -27,12 +28,12 @@ from jax.sharding import Mesh, NamedSharding
 from flax import nnx
 from flax.linen import partitioning as nn_partitioning
 
-from maxtext.configs import pyconfig
+from maxtext.configs import pyconfig, types as config_types
 from maxtext.layers import multi_token_prediction  # The class under test
 from maxtext.layers import embeddings
 from maxtext.layers import mhc
 from maxtext.layers import quantizations
-from maxtext.common.common_types import MODEL_MODE_TRAIN
+from maxtext.common.common_types import MODEL_MODE_AUTOREGRESSIVE, MODEL_MODE_TRAIN
 from maxtext.common.common_types import Config
 from maxtext.common.common_types import ShardMode
 from maxtext.layers.nnx_decoders import NNXDecoderLayer
@@ -43,6 +44,8 @@ from maxtext.utils import max_utils
 from maxtext.utils import maxtext_utils
 from maxtext.utils import model_creation_utils
 from maxtext.utils import sharding
+from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
+import yaml
 
 from tests.utils.test_helpers import get_test_config_path
 
@@ -1418,6 +1421,323 @@ class DeepSeekV4MTPForwardTest(unittest.TestCase):
 
     # 3. Assert the state handed to the output head was already collapsed to 3D
     self.assertEqual(self.test_model.decoder.last_hidden_state_ndim, 3)
+
+
+class MTPLMHeadVocabTPTest(unittest.TestCase):
+  """Verifies MultiTokenPredictionBlock honors lm_head_fsdp_as_vocab_tp during training."""
+
+  def _tiny_cfg(self, run_name, **flags):
+    """Initializes a tiny untied-head MTP Transformer config."""
+    return pyconfig.initialize(
+        [None, get_test_config_path()],
+        run_name=run_name,
+        skip_jax_distributed_system=True,
+        logits_via_embedding=False,
+        mtp_num_layers=1,
+        attention="dot_product",
+        base_emb_dim=16,
+        base_mlp_dim=32,
+        base_num_query_heads=4,
+        base_num_kv_heads=4,
+        head_dim=8,
+        max_target_length=8,
+        per_device_batch_size=1,
+        vocab_size=64,
+        **flags,
+    )
+
+  def _assert_parity(self, got, ref, *, rtol=1e-4, atol=1e-4, grad_tol=1e-4, exact=False):
+    """Asserts loss, mtp_loss, and all parameter gradients match between two runs."""
+    cmp = (
+        (lambda a, b, *_t, **kw: np.testing.assert_array_equal(a, b, **kw))
+        if exact
+        else (lambda a, b, rt, at, **kw: np.testing.assert_allclose(a, b, rtol=rt, atol=at, **kw))
+    )
+    cmp(got["loss"], ref["loss"], rtol, atol)
+    cmp(got["mtp_loss"], ref["mtp_loss"], rtol, atol)
+    self.assertEqual(got["grads"].keys(), ref["grads"].keys())
+    for name, ref_grad in ref["grads"].items():
+      cmp(got["grads"][name], ref_grad, grad_tol, grad_tol, err_msg=name)
+
+  def _run_transformer(self, **flags):
+    """Runs loss_fn and value_and_grad on a tiny Transformer with MTP enabled."""
+    cfg = self._tiny_cfg(
+        "mtp_lm_head_vocab_tp_test",
+        override_model_config=True,
+        enable_dropout=False,
+        cast_logits_to_fp32=True,
+        logits_dot_in_fp32=False,
+        base_num_decoder_layers=1,
+        shard_mode="explicit",
+        ici_data_parallelism=1,
+        ici_fsdp_parallelism=-1,
+        **flags,
+    )
+    mesh = maxtext_utils.get_mesh_from_config(cfg)
+    ce_calls, shard_axes_seen = [], []
+    orig_ce, orig_shard = max_utils.cross_entropy_with_logits, sharding.maybe_shard_with_logical
+
+    def spy_ce(logits, targets, *args, **kwargs):
+      ce_calls.append((jax.typeof(logits).sharding.spec, jax.typeof(targets).sharding.spec, kwargs.get("residual_dtype")))
+      return orig_ce(logits, targets, *args, **kwargs)
+
+    def spy_shard(tensor, logical_axes, *args, **kwargs):
+      shard_axes_seen.append(tuple(logical_axes))
+      return orig_shard(tensor, logical_axes, *args, **kwargs)
+
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules), jax.set_mesh(mesh):
+      model = models.Transformer(cfg, mesh, quant=None, rngs=nnx.Rngs(params=0, dropout=0))
+      batch, seq = jax.device_count(), cfg.max_target_length
+      k1, k2 = jax.random.split(jax.random.PRNGKey(7))
+      segs = jnp.ones((batch, seq), dtype=jnp.int32)
+      ds = NamedSharding(
+          mesh,
+          sharding.logical_to_mesh_axes(("activation_batch", "activation_length"), mesh, rules=cfg.logical_axis_rules),
+      )
+      pos = jnp.broadcast_to(jnp.arange(seq, dtype=jnp.int32), (batch, seq))
+      raw = {
+          "inputs": jax.random.randint(k1, (batch, seq), 0, cfg.vocab_size),
+          "inputs_position": pos,
+          "inputs_segmentation": segs,
+          "targets": jax.random.randint(k2, (batch, seq), 0, cfg.vocab_size),
+          "targets_segmentation": segs,
+      }
+      data = {k: jax.device_put(v, ds) for k, v in raw.items()}
+      g_all, s_all = nnx.split(model)
+      model = nnx.merge(g_all, jax.tree.map(jax.device_put, s_all, sharding.nnx_construct_named_sharding(s_all, mesh)))
+      graphdef, params, rest = nnx.split(model, nnx.Param, ...)
+
+      def loss(p):
+        loss_value, aux = pre_train.loss_fn(nnx.merge(graphdef, p, rest), cfg, data, None, None, is_train=True)
+        return loss_value, aux["mtp_loss"]
+
+      with (
+          mock.patch.object(max_utils, "cross_entropy_with_logits", spy_ce),
+          mock.patch.object(sharding, "maybe_shard_with_logical", spy_shard),
+      ):
+        (loss_value, mtp_loss), grads = jax.jit(jax.value_and_grad(loss, has_aux=True))(params)
+
+    return {
+        "loss": np.asarray(loss_value),
+        "mtp_loss": np.asarray(mtp_loss),
+        "grads": {jax.tree_util.keystr(k): np.asarray(v) for k, v in jax.tree_util.tree_leaves_with_path(grads)},
+        "ce_calls": ce_calls,
+        "shard_axes_seen": shard_axes_seen,
+        "expected_vocab_tp_spec": sharding.create_sharding(
+            mesh, sharding.lm_head_logical_axes(True)[2], rules=cfg.logical_axis_rules
+        ).spec,
+    }
+
+  def test_vocab_tp_matches_default_and_shards_mtp_logits(self):
+    """lm_head_fsdp_as_vocab_tp=True keeps MTP logits on vocab-parallel axes and matches default loss/grads."""
+    if jax.device_count() < 2:
+      self.skipTest("Requires at least 2 devices to verify FSDP vocab-parallel sharding.")
+    ref = self._run_transformer(lm_head_fsdp_as_vocab_tp=False, dtype="float32")
+    vocab_tp = self._run_transformer(lm_head_fsdp_as_vocab_tp=True, dtype="float32")
+    self.assertGreater(float(vocab_tp["mtp_loss"]), 0.0)
+    self._assert_parity(vocab_tp, ref)
+    # Both main LM head and MTP must compute vocab-parallel cross entropy on sharded logits/targets.
+    self.assertEqual((len(ref["ce_calls"]), len(vocab_tp["ce_calls"])), (1, 2))
+    expected_spec = vocab_tp["expected_vocab_tp_spec"]
+    self.assertIn("fsdp", str(expected_spec[-1]))
+    for logits_spec, targets_spec, _ in vocab_tp["ce_calls"]:
+      self.assertEqual((logits_spec, targets_spec), (expected_spec, expected_spec))
+    self.assertIn(sharding.lm_head_logical_axes(True)[2], vocab_tp["shard_axes_seen"])
+    self.assertNotIn(sharding.lm_head_logical_axes(False)[2], vocab_tp["shard_axes_seen"])
+
+  def test_vocab_tp_bf16_residual_and_non_train_negative_control(self):
+    """Forwards ce_bf16_logits_residual in train mode and skips vocab-parallel axes outside train mode."""
+    base_tp_bf = self._run_transformer(lm_head_fsdp_as_vocab_tp=True, ce_bf16_logits_residual=False, dtype="bfloat16")
+    ref_bf = self._run_transformer(lm_head_fsdp_as_vocab_tp=False, ce_bf16_logits_residual=True, dtype="bfloat16")
+    tp_bf = self._run_transformer(lm_head_fsdp_as_vocab_tp=True, ce_bf16_logits_residual=True, dtype="bfloat16")
+    self._assert_parity(tp_bf, base_tp_bf, exact=True)
+    self._assert_parity(tp_bf, ref_bf, grad_tol=1e-2)
+    self.assertEqual(len(tp_bf["ce_calls"]), 2)
+    for _, _, residual_dtype in tp_bf["ce_calls"]:
+      self.assertEqual(residual_dtype, jnp.bfloat16)
+
+    # Negative control: outside MODEL_MODE_TRAIN, MTP falls back to default axes and integer cross entropy.
+    cfg = self._tiny_cfg("mtp_vocab_tp_neg_ctrl_test", lm_head_fsdp_as_vocab_tp=True)
+    test_model = MTPBlockTestModel(
+        config=cfg, mesh=maxtext_utils.get_mesh_from_config(cfg), rngs=nnx.Rngs(params=0, dropout=0)
+    )
+    batch, seq = jax.device_count(), cfg.max_target_length
+    hidden, toks = jnp.ones((batch, seq, cfg.base_emb_dim), dtype=cfg.dtype), jnp.ones((batch, seq), dtype=jnp.int32)
+    kw = {
+        "position_ids": jnp.broadcast_to(jnp.arange(seq, dtype=jnp.int32), (batch, seq)),
+        "decoder_segment_ids": toks,
+        "model_mode": MODEL_MODE_AUTOREGRESSIVE,
+        "deterministic": True,
+    }
+    shard_axes_seen, ce_calls, orig_shard = [], [], sharding.maybe_shard_with_logical
+    with (
+        mock.patch.object(
+            sharding,
+            "maybe_shard_with_logical",
+            lambda t, axes, *a, **kw: shard_axes_seen.append(tuple(axes)) or orig_shard(t, axes, *a, **kw),
+        ),
+        mock.patch.object(max_utils, "cross_entropy_with_logits", lambda *a, **kw: ce_calls.append(1)),
+    ):
+      test_model(hidden, toks, toks, toks, **kw)
+    self.assertEqual(ce_calls, [])
+    self.assertIn(sharding.lm_head_logical_axes(False)[2], shard_axes_seen)
+    self.assertNotIn(sharding.lm_head_logical_axes(True)[2], shard_axes_seen)
+
+  def test_vocab_tp_axis_rules_validation_and_override_specs(self):
+    """Rejects invalid vocab-TP rule sets (including eval/RL/collisions) and verifies sharded specs."""
+    presets = (
+        (
+            "deepseek3-671b-2dfsdp",
+            {"ici_fsdp_parallelism": 2, "ici_fsdp_transpose_parallelism": 2},
+            {"fsdp", "fsdp_transpose"},
+            set(),
+        ),
+        ("deepseek3-671b-batchsplit", {"ici_data_parallelism": 2, "ici_fsdp_parallelism": 2}, {"fsdp"}, {"data"}),
+    )
+
+    def _preset_rules(model_name):
+      with open(os.path.join(MAXTEXT_CONFIGS_DIR, "models", f"{model_name}.yml"), encoding="utf-8") as f:
+        return list(yaml.safe_load(f)["logical_axis_rules"])
+
+    def _vr(b, a, v, rep=(), pfx=()):
+      return list(pfx) + [
+          ["activation_embed_and_logits_batch_no_fsdp", b],
+          ["activation_vocab_fsdp", a],
+          ["embed_vocab_replicated", rep],
+          ["vocab_fsdp", v],
+      ]
+
+    def _init(rn="mtp_vocab_tp_rule", **kw):
+      return pyconfig.initialize(
+          [None, get_test_config_path()],
+          run_name=rn,
+          skip_jax_distributed_system=True,
+          num_vocab_tiling=1,
+          mtp_num_layers=1,
+          lm_head_fsdp_as_vocab_tp=True,
+          shard_mode="explicit",
+          **kw,
+      )
+
+    def _ok(case, rules, **kw):
+      return _init(f"mtp_{case}", override_logical_axis_rules=True, logical_axis_rules=rules, **kw)
+
+    def _bad(case, rules_or_eval, err_pat, par, model=None):
+      kw = dict(par, model_name=model, override_model_config=True) if model else dict(par)
+      kw["custom_mesh_and_rule_for_eval" if isinstance(rules_or_eval, str) else "logical_axis_rules"] = rules_or_eval
+      if not isinstance(rules_or_eval, str):
+        kw["override_logical_axis_rules"] = True
+      with self.subTest(case=case), self.assertRaisesRegex(ValueError, err_pat):
+        _init(f"mtp_{case}", **kw)
+
+    # 1. Unmodified override presets omit the vocab-TP rules and must fail early.
+    for model_name, par, _, _ in presets:
+      with self.subTest(case=f"unmodified_{model_name}"), self.assertRaisesRegex(ValueError, "activation_vocab_fsdp"):
+        _init(f"mtp_{model_name}", model_name=model_name, override_model_config=True, **par)
+
+    # 2. Incomplete, colliding, eval-rule, TP-dropping, inferred -1, and RL rule sets.
+    f4, (m0, p0, _, _), (m1, p1, _, _) = {"ici_fsdp_parallelism": 4}, presets[0], presets[1]
+    r_2d, r_bs, dse, fs, ft = (
+        _preset_rules(m0),
+        _preset_rules(m1),
+        ["data", "stage", "expert"],
+        ["fsdp"],
+        ["fsdp", "fsdp_transpose"],
+    )
+    tp_base = [["activation_embed_and_logits_batch", ["data", "fsdp"]], ["activation_vocab", ["tensor"]]]
+    cp_par = {"ici_fsdp_parallelism": 2, "ici_context_parallelism": 2}
+    tp_par = {"ici_tensor_parallelism": 2, "ici_fsdp_parallelism": 2}
+    ft_par = {"ici_fsdp_parallelism": 1, "ici_fsdp_transpose_parallelism": 4}
+    _bad("2dfsdp_missing_fsdp_transpose", r_2d + _vr(dse, fs, ft), "fsdp_transpose", p0, m0)
+    _bad("batchsplit_drops_data", r_bs + _vr([], fs, fs), "data", p1, m1)
+    _bad("eval_rule_pure_fsdp", "pure-fsdp", "logical_axis_rules_for_eval", f4)
+    _bad(
+        "dup_vocab_fsdp_fallback",
+        _vr(["data"], ["context", "fsdp"], fs, pfx=[["activation_length", ["context"]]])
+        + [["activation_vocab_fsdp", ["tensor"]]],
+        "fsdp",
+        f4,
+    )
+    _bad("inactive_fsdp_overlap", _vr(["data", "fsdp"], ft, ["fsdp_transpose"]), "fsdp_transpose", ft_par)
+    _bad("embed_vocab_replicated_conflict", _vr(["data"], fs, fs, rep=fs), "embed_vocab_replicated", f4)
+    _bad("batch_no_fsdp_conflict", _vr(["data", "fsdp"], fs, fs), "activation_embed_and_logits_batch_no_fsdp", f4)
+    _bad("active_tp_dropped", _vr(["data"], fs, ["tensor", "fsdp"], pfx=tp_base), "tensor", tp_par)
+    _bad("batchsplit_drops_context", r_bs + _vr(dse, fs, fs), "context", cp_par, m1)
+    _ok(
+        "batchsplit_keeps_context",
+        r_bs + _vr(dse + ["context"], fs, fs),
+        model_name=m1,
+        override_model_config=True,
+        **cp_par,
+    )
+
+    # Inferred -1 resolution across ICI and multi-slice DCN (singleton accepted, >1 or non-divisible rejected).
+    fsdp_t = _vr(["data"], ["fsdp_transpose"], ["fsdp_transpose"])
+    aot = {"compile_topology": "v5p-8", "compile_topology_num_slices": 2, "ici_fsdp_transpose_parallelism": 4}
+    dcn_bad = {**aot, "dcn_data_parallelism": 1, "dcn_fsdp_parallelism": -1}
+    if jax.device_count() == 4:
+      _ok("inferred_ici_singleton", fsdp_t, ici_fsdp_transpose_parallelism=4)
+      _bad("inferred_ici_fsdp_gt1", fsdp_t, "fsdp", {"ici_fsdp_transpose_parallelism": 2})
+      _bad("nondivisible_ici_fsdp", fsdp_t, "fsdp", {"ici_fsdp_transpose_parallelism": 3})
+    _ok("inferred_dcn_singleton", fsdp_t, **aot, dcn_data_parallelism=2, dcn_fsdp_parallelism=-1)
+    _bad("inferred_dcn_fsdp_gt1", fsdp_t, "fsdp", dcn_bad)
+
+    rl_kw = {"model_name": "qwen3-4b", "lm_head_fsdp_as_vocab_tp": True}
+    self.assertTrue(config_types.RLConfig(**rl_kw).lm_head_fsdp_as_vocab_tp)
+    self.assertTrue(config_types.RLConfig(**rl_kw, **aot, logical_axis_rules=fsdp_t).lm_head_fsdp_as_vocab_tp)
+    rl_rules = _vr(["data"], fs, fs)
+    self.assertTrue(
+        config_types.RLConfig(
+            **rl_kw, mesh_axes=["data", "fsdp", "custom_ax"], ici_fsdp_parallelism=4, logical_axis_rules=rl_rules
+        ).lm_head_fsdp_as_vocab_tp
+    )
+    with self.subTest(case="rl_missing_vocab_tp"), self.assertRaisesRegex(ValueError, "activation_vocab_fsdp"):
+      config_types.RLConfig(**rl_kw, logical_axis_rules=[["activation_embed_and_logits_batch", ["data", "fsdp"]]])
+    with self.subTest(case="rl_aot_dcn_fsdp_gt1"), self.assertRaisesRegex(ValueError, "fsdp"):
+      config_types.RLConfig(**rl_kw, **dcn_bad, ici_fsdp_parallelism=1, logical_axis_rules=fsdp_t)
+
+    # 3. Valid explicit override rules initialize cleanly and shard logits, kernel, and dense one-hot targets.
+    vocab_tp_rules = _vr(
+        ["data", "stage", "expert"],
+        ["tensor", "tensor_sequence", "fsdp", "fsdp_transpose"],
+        ["tensor", "tensor_sequence", "autoregressive", "fsdp", "fsdp_transpose"],
+    )
+    _, k_ax, l_ax = sharding.lm_head_logical_axes(True)
+    for model_name, par, expected_vocab_axes, expected_batch_axes in presets:
+      with self.subTest(case=f"valid_{model_name}"):
+        cfg = _ok(
+            model_name,
+            _preset_rules(model_name) + vocab_tp_rules,
+            model_name=model_name,
+            override_model_config=True,
+            **par,
+        )
+        self.assertTrue(cfg.override_logical_axis_rules)
+        if jax.device_count() < 4:
+          continue
+        mesh = maxtext_utils.get_mesh_from_config(cfg, devices=jax.devices()[:4])
+        resolved_spec = sharding.create_sharding(mesh, l_ax, rules=cfg.logical_axis_rules).spec
+        kernel_spec = sharding.create_sharding(mesh, k_ax, rules=cfg.logical_axis_rules).spec
+        self.assertIsNone(kernel_spec[0])
+        self.assertEqual(set(sharding.mesh_axes_for_dim(kernel_spec[1])), expected_vocab_axes)
+        with nn_partitioning.axis_rules(cfg.logical_axis_rules), jax.set_mesh(mesh):
+          old_batch = sharding.create_sharding(
+              mesh, ("activation_embed_and_logits_batch", "activation_length"), rules=cfg.logical_axis_rules
+          )
+          one_hot = sharding.vocab_parallel_one_hot(
+              jax.device_put(jnp.ones((4, 64), dtype=jnp.int32), old_batch), 128, mesh, l_ax, cfg.shard_mode
+          )
+        for spec in (resolved_spec, jax.typeof(one_hot).sharding.spec):
+          self.assertEqual(set(sharding.mesh_axes_for_dim(spec[2])), expected_vocab_axes)
+          self.assertEqual(set(sharding.mesh_axes_for_dim(spec[0])), expected_batch_axes)
+        expected_local_shape = (
+            4 // int(np.prod([mesh.shape[ax] for ax in expected_batch_axes])),
+            64,
+            128 // int(np.prod([mesh.shape[ax] for ax in expected_vocab_axes])),
+        )
+        for shard in one_hot.addressable_shards:
+          self.assertEqual(shard.data.shape, expected_local_shape)
+          self.assertNotEqual(shard.data.shape, (4, 64, 128))
 
 
 if __name__ == "__main__":

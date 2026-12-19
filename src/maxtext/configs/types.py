@@ -886,8 +886,8 @@ class LogitsAndLoss(BaseModel):
           "per-token max / sum-exp for the cross-entropy backward and recompute exp(logits - max) there, instead of "
           "saving the fp32 exp_shifted [batch, length, vocab]. Loss and gradients are bitwise identical. "
           "Lowers peak memory where the loss backward is the peak. "
-          "Requires cast_logits_to_fp32=True, logits_dot_in_fp32=False and num_vocab_tiling=1; MTP and other losses "
-          "are unchanged."
+          "Requires cast_logits_to_fp32=True, logits_dot_in_fp32=False and num_vocab_tiling=1; also applies to MTP "
+          "loss when lm_head_fsdp_as_vocab_tp=True, while other losses are unchanged."
       ),
   )
   tie_lm_head_cotangents: bool = Field(
@@ -915,7 +915,7 @@ class LogitsAndLoss(BaseModel):
           "reduce-scatter of its gradient move onto the hidden state -- reducing collective traffic when "
           "fsdp*per_device_batch*length < vocab_size (small-batch regimes) -- and the weight gradient needs no "
           "collective at all. The logits come out sharded on vocab across FSDP, so the loss builds its one-hot "
-          "targets against a vocab-sharded iota rather than gathering them. Requires an untied head without MTP, "
+          "targets against a vocab-sharded iota rather than gathering them. Requires an untied head without "
           "vocab tiling, fp8 head weights, or training_objective=block_diffusion, and a vocab size divisible by "
           "the combined tensor and FSDP axes. Defaults to False (opt-in)."
       ),
@@ -7064,6 +7064,21 @@ def axes_for_logical(logical_axis_rules: list, logical_axis: str) -> tuple[str, 
   return ()
 
 
+def _resolve_logical_spec(logical_names: tuple[str, ...], rules: Any) -> tuple[tuple[str, ...], ...]:
+  """Resolves logical names to mesh-axis tuples matching `sharding.logical_to_spec`."""
+  assigned: list[tuple[str, ...] | None] = [None] * len(logical_names)
+  used: set[str] = set()
+  for rule in rules:
+    if not rule or len(rule) < 2 or rule[0] not in logical_names:
+      continue
+    pos = logical_names.index(rule[0])
+    axes = _normalize_axes(rule[1])
+    if assigned[pos] is None and used.isdisjoint(axes):
+      assigned[pos] = axes
+      used.update(axes)
+  return tuple(() if item is None else item for item in assigned)
+
+
 def infer_cp_axes(logical_axis_rules: list) -> tuple[str, ...]:
   """Infer which physical mesh axis/axes serve as Context Parallelism (CP).
 
@@ -9458,6 +9473,113 @@ class MaxTextConfig(
       raise ValueError("ce_bf16_logits_residual=True requires logits_dot_in_fp32=False.")
     elif cfg.num_vocab_tiling != 1:
       raise ValueError("ce_bf16_logits_residual=True requires num_vocab_tiling=1.")
+
+  @staticmethod
+  def validate_lm_head_fsdp_as_vocab_tp(cfg: Any) -> None:
+    """Fails a config where `lm_head_fsdp_as_vocab_tp=True` would replicate untied LM-head/MTP logits."""
+    if not cfg.lm_head_fsdp_as_vocab_tp:
+      return
+    rule_sets = [("logical_axis_rules", cfg.logical_axis_rules or ())]
+    if cfg.logical_axis_rules_for_eval and cfg.logical_axis_rules_for_eval != cfg.logical_axis_rules:
+      rule_sets.append(("logical_axis_rules_for_eval", cfg.logical_axis_rules_for_eval))
+
+    mesh_axes_list = list(cfg.mesh_axes or ())
+    axis_to_idx = {ax: idx for idx, ax in enumerate(mesh_axes_list)}
+    num_slices = cfg.num_slices if cfg.num_slices is not None and cfg.num_slices > 0 else 0
+    total_devices = cfg.num_target_devices if cfg.num_target_devices is not None and cfg.num_target_devices > 0 else 0
+    ici_devices = (
+        total_devices // num_slices if total_devices > 0 and num_slices > 0 and total_devices % num_slices == 0 else 0
+    )
+    if cfg.num_target_devices is None and cfg.compile_topology and cfg.compile_topology_num_slices > 0:
+      try:
+        spec = accelerator_to_spec_map.get_system_characteristics(cfg.compile_topology)
+        ici_devices = int(spec.devices_per_slice)
+        num_slices = int(cfg.compile_topology_num_slices)
+      except ValueError:
+        pass
+
+    def _resolve_vals(vals: Any, target: int) -> tuple[int, ...]:
+      seq = tuple(vals or ())
+      if len(seq) != len(mesh_axes_list):
+        return ()
+      if target <= 0 or seq.count(-1) != 1 or any(v <= 0 for v in seq if v != -1):
+        return seq
+      specified = prod(v for v in seq if v != -1)
+      return (
+          tuple(target // specified if v == -1 else v for v in seq) if specified > 0 and target % specified == 0 else seq
+      )
+
+    ici = _resolve_vals(cfg.ici_parallelism, ici_devices)
+    dcn = _resolve_vals(cfg.dcn_parallelism, num_slices)
+
+    def _is_active(axis: str) -> bool:
+      idx = axis_to_idx.get(axis)
+      if idx is None:
+        return False
+      ici_val = ici[idx] if ici else 1
+      dcn_val = dcn[idx] if dcn else 1
+      return ici_val not in (0, 1) or dcn_val not in (0, 1)
+
+    active_fsdp = tuple(ax for ax in ("fsdp", "fsdp_transpose") if _is_active(ax))
+    required = ("activation_embed_and_logits_batch_no_fsdp", "activation_vocab_fsdp", "vocab_fsdp")
+    tp_axes = ("tensor", "tensor_sequence", "autoregressive")
+    for rule_field, rules in rule_sets:
+      rule_keys = {rule[0] for rule in rules if rule}
+      missing = [name for name in required if name not in rule_keys]
+      if missing:
+        raise ValueError(
+            f"lm_head_fsdp_as_vocab_tp=True requires {rule_field} to define {missing}; custom or overridden "
+            "axis rule sets must define them so untied LM-head/MTP logits and dense one-hot targets are not replicated."
+        )
+      logits_batch, logits_length, logits_vocab = _resolve_logical_spec(
+          ("activation_embed_and_logits_batch_no_fsdp", "activation_length", "activation_vocab_fsdp"), rules
+      )
+      kernel_embed, kernel_vocab = _resolve_logical_spec(("embed_vocab_replicated", "vocab_fsdp"), rules)
+      base_batch, _, base_vocab = _resolve_logical_spec(
+          ("activation_embed_and_logits_batch", "activation_length", "activation_vocab"), rules
+      )
+      _, base_kernel_vocab = _resolve_logical_spec(("embed_vocab", "vocab"), rules)
+      for name, mapped in (
+          ("activation_embed_and_logits_batch_no_fsdp", logits_batch),
+          ("embed_vocab_replicated", kernel_embed),
+      ):
+        conflicting = [ax for ax in active_fsdp if ax in mapped]
+        if conflicting:
+          raise ValueError(
+              f"lm_head_fsdp_as_vocab_tp=True forbids active FSDP mesh axes {conflicting} in {rule_field} "
+              f"{name} because they conflict with vocab-parallel sharding."
+          )
+      for name, mapped in (("activation_vocab_fsdp", logits_vocab), ("vocab_fsdp", kernel_vocab)):
+        uncovered = [ax for ax in active_fsdp if ax not in mapped]
+        if uncovered:
+          raise ValueError(
+              f"lm_head_fsdp_as_vocab_tp=True requires {rule_field} {name} to cover active FSDP "
+              f"mesh axes {uncovered}, got {list(mapped)}."
+          )
+      for base_mapped, name, mapped in (
+          (base_vocab, "activation_vocab_fsdp", logits_vocab),
+          (base_kernel_vocab, "vocab_fsdp", kernel_vocab),
+      ):
+        dropped_tp = [ax for ax in base_mapped if ax in tp_axes and _is_active(ax) and ax not in mapped]
+        if dropped_tp:
+          raise ValueError(
+              f"lm_head_fsdp_as_vocab_tp=True requires {rule_field} {name} to preserve active TP "
+              f"mesh axes {dropped_tp}, got {list(mapped)}."
+          )
+      dropped_batch = [
+          ax
+          for ax in base_batch
+          if ax not in ("fsdp", "fsdp_transpose")
+          and ax not in logits_length
+          and ax not in logits_vocab
+          and _is_active(ax)
+          and ax not in logits_batch
+      ]
+      if dropped_batch:
+        raise ValueError(
+            f"lm_head_fsdp_as_vocab_tp=True requires {rule_field} activation_embed_and_logits_batch_no_fsdp to "
+            f"preserve active non-FSDP batch axes {dropped_batch} from activation_embed_and_logits_batch."
+        )
 
   @staticmethod
   def validate_query_proj_kernel_gather_once(cfg: Any) -> None:
@@ -12197,6 +12319,7 @@ class MaxTextConfig(
           "granite-3.0-1b-a400m requires use_m3_model=True; legacy decoder_block is not supported for GraniteMoe."
       )
     self.validate_ce_bf16_logits_residual(self)
+    self.validate_lm_head_fsdp_as_vocab_tp(self)
     self.validate_query_proj_kernel_gather_once(self)
     self.validate_gather_scanned_kernels_once(self)
     self.validate_scan_remat_prevent_cse(self)
@@ -12785,6 +12908,7 @@ class RLConfig(
     validate_deepseek41_dspark_parallelism(self)
 
     MaxTextConfig.validate_ce_bf16_logits_residual(self)
+    MaxTextConfig.validate_lm_head_fsdp_as_vocab_tp(self)
     MaxTextConfig.validate_query_proj_kernel_gather_once(self)
     MaxTextConfig.validate_gather_scanned_kernels_once(self)
     MaxTextConfig.validate_scan_remat_prevent_cse(self)
