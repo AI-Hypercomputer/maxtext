@@ -651,9 +651,22 @@ def apply_m3_default_named_sharding(
     path_strs = tuple(str(getattr(k, "key", getattr(k, "attr", k))) for k in path)
     metadata = a_var.get_metadata() if hasattr(a_var, "get_metadata") else {}
     scan_axis = metadata.get("param_scan_axis")
+    out_sharding = metadata.get("out_sharding")
     rank = len(getattr(a_var.get_value() if hasattr(a_var, "get_value") else a_var, "shape", ()))
-    unstacked_rank = rank - (1 if scan_axis is not None and rank >= 1 else 0)
-    if isinstance(metadata.get("out_sharding"), jax.sharding.PartitionSpec) and unstacked_rank == 1:
+    # Detect stacked 1D norms (via param_scan_axis, scanned cycles/super_block paths, or
+    # axis-0 vmap stacks whose 1D out_sharding metadata is paired with a rank-2 param)
+    # before checking unstacked_rank == 1 so they stay replicated without changing the
+    # FSDP sharding-dimension heuristic for higher-rank tensors below.
+    has_leading_scan_for_1d = scan_axis is not None or (
+        rank == 2
+        and (
+            "cycles" in path_strs
+            or "super_block" in path_strs
+            or (isinstance(out_sharding, jax.sharding.PartitionSpec) and len(out_sharding) == 1)
+        )
+    )
+    unstacked_rank = rank - (1 if has_leading_scan_for_1d and rank >= 1 else 0)
+    if isinstance(out_sharding, jax.sharding.PartitionSpec) and unstacked_rank == 1:
       return s_var
     cur_sharding = s_var.get_value() if hasattr(s_var, "get_value") else s_var
     is_unsharded = (
