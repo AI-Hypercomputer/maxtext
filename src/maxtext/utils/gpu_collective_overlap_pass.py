@@ -36,6 +36,9 @@ Steps:
      Each iteration ends with schedule.update()/verify().
   3. Finally, hoist host-offload copy starts to their earliest legal position.
 
+An async call whose wrapped root is not the profiled op (te_ep_prepare's tuple
+root) is keyed by the custom-call it runs, so its window has a latency.
+
 Call ``register()`` once before the first ``jax.jit``-compiled function runs.
 """
 
@@ -547,9 +550,182 @@ _SM_GATE_MIN_US = float(os.environ.get("COLLECTIVE_OVERLAP_SM_GATE_MIN_US", "100
 _GUARD_DONE_CONSUMERS = os.environ.get("COLLECTIVE_OVERLAP_GUARD_DONE_CONSUMERS", "1") != "0"
 
 
+# ---------------------------------------------------------------------------
+# Latency calibration (all default off: unset knobs leave every latency as is)
+# ---------------------------------------------------------------------------
+# Latency sources without calibration:
+#   static window model (hoist/chase/fill, _total_exposed_us, ...): the PGLE FDO
+#     cost (what XLA's LHS sees) for all-gather/reduce-scatter/all-reduce; the live
+#     per-invocation XSpace value for te_ep calls (_te_ep_overrides replaces PGLE's).
+#   stream model (_best_async_placement): the live per-invocation value
+#     (_collective_overrides) for collectives, else PGLE; te_ep as above.
+# In the 8-node 1F1B runs the collectives took longer in the final schedule than
+# either source says (job 4106049), so the stream model let long reduce-scatters
+# sit in the in-order comm queue ahead of ops needed soon.
+#
+# COLLECTIVE_OVERLAP_{RS,AG,AR,EP}_LATENCY_SCALE: multiply the latency of every
+#   reduce-scatter / all-gather / all-reduce / te_ep_* async op by this factor.
+# COLLECTIVE_OVERLAP_STREAM_LAT_SOURCE: stream-model latency before scaling:
+#   live (default: live per-invocation value, else PGLE), pgle (PGLE only),
+#   max (the larger of the two).
+# COLLECTIVE_OVERLAP_LATENCY_TSV: file of "<profile key><TAB><us>" lines (e.g. the
+#   per-invocation latencies measured in a previous run's profile of the same
+#   program); an entry replaces the source latency of that collective before scaling.
+# COLLECTIVE_OVERLAP_LATENCY_SCALE_STATIC=1: also apply the scales and the TSV to
+#   the static window model; default: stream model only.
+def _env_scale(name: str) -> float:
+  try:
+    v = float(os.environ.get(name, "1"))
+  except ValueError:
+    v = 1.0
+  return v if v > 0 else 1.0
+
+
+_LATENCY_SCALES = {
+    "rs": _env_scale("COLLECTIVE_OVERLAP_RS_LATENCY_SCALE"),
+    "ag": _env_scale("COLLECTIVE_OVERLAP_AG_LATENCY_SCALE"),
+    "ar": _env_scale("COLLECTIVE_OVERLAP_AR_LATENCY_SCALE"),
+    "ep": _env_scale("COLLECTIVE_OVERLAP_EP_LATENCY_SCALE"),
+}
+_STREAM_LAT_SOURCE = os.environ.get("COLLECTIVE_OVERLAP_STREAM_LAT_SOURCE", "live").strip().lower()
+if _STREAM_LAT_SOURCE not in ("live", "pgle", "max"):
+  _STREAM_LAT_SOURCE = "live"
+_LATENCY_SCALE_STATIC = os.environ.get("COLLECTIVE_OVERLAP_LATENCY_SCALE_STATIC", "0") == "1"
+_LATENCY_TSV = os.environ.get("COLLECTIVE_OVERLAP_LATENCY_TSV", "")
+# Loaded lazily (first use) from _LATENCY_TSV.
+_latency_file_overrides: dict[str, float] = {}
+_latency_file_loaded = False
+
+# AG/EP-first placement (COLLECTIVE_OVERLAP_URGENT_FIRST=1, default off). See
+# _urgent_wait_penalty and _best_async_placement.
+#   URGENT_MARGIN_US: an AG/te_ep op whose result is ready less than
+#     max(URGENT_MARGIN_US, its latency) before its done is issued is "at risk";
+#     FIFO wait that eats into that margin is the penalty.
+#   URGENT_WEIGHT: penalty weight added to the simulated total.
+#   URGENT_LONG_US: a reduce-scatter at least this long (stream-model latency)
+#     takes the latest of the equally good slots instead of the earliest.
+_URGENT_FIRST = os.environ.get("COLLECTIVE_OVERLAP_URGENT_FIRST", "0") == "1"
+_URGENT_MARGIN_US = float(os.environ.get("COLLECTIVE_OVERLAP_URGENT_MARGIN_US", "2000"))
+_URGENT_WEIGHT = float(os.environ.get("COLLECTIVE_OVERLAP_URGENT_WEIGHT", "1.0"))
+_URGENT_LONG_US = float(os.environ.get("COLLECTIVE_OVERLAP_URGENT_LONG_US", "1000"))
+#   URGENT_RS_SLOT: which near-best slot a long reduce-scatter takes.
+#     least_wait (default): the earliest slot among those whose penalty is within
+#       URGENT_PEN_TOL_US of the smallest, i.e. behind the urgent ops it would
+#       block, but not later than needed (a late RS start is itself exposed when
+#       its latency is underestimated).
+#     latest: the latest slot (then latest done).
+_URGENT_RS_SLOT = os.environ.get("COLLECTIVE_OVERLAP_URGENT_RS_SLOT", "least_wait").strip().lower()
+_URGENT_PEN_TOL_US = float(os.environ.get("COLLECTIVE_OVERLAP_URGENT_PEN_TOL_US", "50"))
+
+
+# Per-process counters of URGENT_FIRST decisions (logged at INFO per while body).
+_urgent_stats = {"decisions": 0, "differs": 0}
+_knobs_logged = False
+
+
+def _log_knobs_once() -> None:
+  """INFO line with the calibration / urgent-first settings (only if any is set)."""
+  global _knobs_logged
+  if _knobs_logged:
+    return
+  _knobs_logged = True
+  if _URGENT_FIRST or _LATENCY_TSV or _STREAM_LAT_SOURCE != "live" or any(v != 1.0 for v in _LATENCY_SCALES.values()):
+    _logger.info(
+        "gpu_collective_overlap_pass: calibration scales %s, stream latency source %s, latency tsv %r, "
+        "static model scaled %s; urgent-first %s (margin %.0f us, weight %.2f, long RS >= %.0f us).",
+        _LATENCY_SCALES,
+        _STREAM_LAT_SOURCE,
+        _LATENCY_TSV,
+        _LATENCY_SCALE_STATIC,
+        _URGENT_FIRST,
+        _URGENT_MARGIN_US,
+        _URGENT_WEIGHT,
+        _URGENT_LONG_US,
+    )
+
+
+def _latency_class(key: str) -> Optional[str]:
+  """'rs' / 'ag' / 'ar' / 'ep' for a profile key, else None."""
+  if key.startswith("reduce-scatter"):
+    return "rs"
+  if key.startswith("all-gather"):
+    return "ag"
+  if key.startswith("all-reduce"):
+    return "ar"
+  if key.startswith("te_ep"):
+    return "ep"
+  return None
+
+
+def _load_latency_file() -> None:
+  """Fills _latency_file_overrides from COLLECTIVE_OVERLAP_LATENCY_TSV (once)."""
+  global _latency_file_loaded
+  if _latency_file_loaded:
+    return
+  _latency_file_loaded = True
+  if not _LATENCY_TSV:
+    return
+  try:
+    with open(_LATENCY_TSV, encoding="utf-8") as f:
+      for line in f:
+        parts = line.split()
+        if len(parts) >= 2 and not parts[0].startswith("#"):
+          try:
+            _latency_file_overrides[parts[0]] = float(parts[1])
+          except ValueError:
+            continue
+    _logger.info(
+        "gpu_collective_overlap_pass: %d collective latencies from %s.", len(_latency_file_overrides), _LATENCY_TSV
+    )
+  except OSError as exc:
+    _logger.warning("gpu_collective_overlap_pass: cannot read %s: %s", _LATENCY_TSV, exc)
+
+
+def _calibrated(key: str, latency):
+  """`latency` (from a source) after the TSV override and the per-class scale.
+  Unknown latencies (None or <= 0) stay unknown."""
+  if latency is None or latency <= 0:
+    return latency
+  _load_latency_file()
+  measured = _latency_file_overrides.get(key)
+  if measured is not None and measured > 0:
+    latency = measured
+  cls = _latency_class(key)
+  return latency * _LATENCY_SCALES[cls] if cls is not None else latency
+
+
+def _static_latency(key: str):
+  """Latency (us) of the async op keyed `key` for the static window model, or None."""
+  latency = _profile_costs.get(key)
+  if not _LATENCY_SCALE_STATIC:
+    return latency
+  return _calibrated(key, latency)
+
+
+def _stream_latency(key: str) -> float:
+  """Latency (us) of the async op keyed `key` for the comm-stream model (0 if unknown)."""
+  live = _collective_overrides.get(key)
+  pgle = _profile_costs.get(key)
+  if _STREAM_LAT_SOURCE == "pgle":
+    latency = pgle or 0.0
+  elif _STREAM_LAT_SOURCE == "max":
+    latency = max(live or 0.0, pgle or 0.0)
+  else:
+    latency = live or pgle or 0.0
+  return _calibrated(key, latency) or 0.0
+
+
+# _opcode_str results by opcode enum name ("kGetTupleElement"): a fixed mapping.
+_opcode_str_cache: dict[str, str] = {}
+
+
 def _opcode_str(inst) -> str:
   """Hyphenated opcode string (e.g. "get-tuple-element") for an HloInstruction."""
-  return re.sub(r"(?<!^)(?=[A-Z])", "-", inst.opcode.name[1:]).lower()
+  name = inst.opcode.name
+  s = _opcode_str_cache.get(name)
+  if s is None:
+    s = _opcode_str_cache[name] = re.sub(r"(?<!^)(?=[A-Z])", "-", name[1:]).lower()
+  return s
 
 
 # Host-offload copies: XLA lowers a remat offload to a pair of async DMAs,
@@ -613,6 +789,7 @@ def _register_host_offload_copies(module) -> None:
         names.update(user.name for user in inst.users())
   _host_offload_copy_names.clear()
   _host_offload_copy_names.update(names)
+  _inst_cost_cache.clear()
   if names:
     _logger.info(
         "gpu_collective_overlap_pass [%s]: registered %d host-offload copy instruction(s) (starts and dones): %s",
@@ -843,9 +1020,82 @@ def _resolve_profile_key(async_start, comp_by_name: dict) -> str:
       comp = comp_by_name.get(m.group(1))
       if comp is not None:
         root = _computation_root(comp)
-  if root is None:
-    return async_start.name
-  return _unwrap_to_leaf_name(root, comp_by_name)
+  key = async_start.name if root is None else _unwrap_to_leaf_name(root, comp_by_name)
+  if key in _profile_costs:
+    return key
+  # The wrapped computation's root is not the profiled op: a te_ep_prepare
+  # call-start's root is a tuple of get-tuple-elements of the custom-call.
+  # The walk is cached: this runs millions of times per module.
+  wrapped = _wrapped_custom_call_cache.get(async_start.name, _NOT_CACHED)
+  if wrapped is _NOT_CACHED:
+    wrapped = _wrapped_custom_call_name(async_start, comp_by_name)
+    _wrapped_custom_call_cache[async_start.name] = wrapped
+  return wrapped or key
+
+
+# _wrapped_custom_call_name results by async start name, for the module being
+# processed (_select_module_profile clears it after applying the module's
+# profile): the result depends only on the module's structure and its costs.
+_wrapped_custom_call_cache: dict[str, Optional[str]] = {}
+_NOT_CACHED = object()
+
+
+def _select_module_profile(serialized_hlo: bytes) -> None:
+  """_apply_module_profile, then drop the lookup caches, which hold results
+  for the previous module's costs and structure."""
+  _apply_module_profile(serialized_hlo)
+  _wrapped_custom_call_cache.clear()
+  _inst_cost_cache.clear()
+
+
+def _called_computation_names(text: str) -> list:
+  """Names of the computations an instruction's text calls (to_apply= / calls=)."""
+  return _TO_APPLY_RE.findall(text) + _CALLS_RE.findall(text)
+
+
+def _wrapped_custom_call_name(async_start, comp_by_name: dict) -> Optional[str]:
+  """Name of the custom-call an async call-start/async-start runs, found by
+  walking its called computation (and nested call/async wrappers in it).
+
+  This is the name PGLE (after the "<fingerprint>::" prefix is stripped, see
+  _apply_module_profile) and the live XSpace corrections key the op's cost by:
+  the kernels are tagged with the custom-call's name, not with the wrapper's
+  root. Among the custom-calls at the shallowest level that has any, the one
+  with the largest profiled cost wins, else the first in instruction order.
+  Returns None if there is none.
+  """
+  try:
+    text = async_start.to_string()
+  except Exception:
+    return None
+  frontier = _called_computation_names(text)
+  seen: set = set()
+  for _ in range(_MAX_PROFILE_KEY_UNWRAP_HOPS):
+    custom_calls: list = []
+    nested: list = []
+    for comp_name in frontier:
+      comp = comp_by_name.get(comp_name)
+      if comp is None or comp_name in seen:
+        continue
+      seen.add(comp_name)
+      try:
+        for inst in comp.instructions():
+          opc = _opcode_str(inst)
+          if opc == "custom-call":
+            custom_calls.append(inst.name)
+          elif opc in ("call", "call-start", "async-start"):
+            nested.extend(_called_computation_names(inst.to_string()))
+      except Exception:
+        continue
+    if custom_calls:
+      costed = [n for n in custom_calls if _profile_costs.get(n)]
+      if costed:
+        return max(costed, key=lambda n: _profile_costs[n])
+      return custom_calls[0]
+    if not nested:
+      return None
+    frontier = nested
+  return None
 
 
 def _is_te_ep_call_start(inst, comp_by_name: dict) -> bool:
@@ -908,7 +1158,24 @@ _MAX_RELOCATE_CHAIN = 64
 _HEAVY_COMPUTE_MIN_US = 5.0
 
 
+# _resolve_inst_cost results by instruction name (unique within a module).
+# A cost depends only on _profile_costs, _host_offload_copy_names and the
+# module's structure, so this is cleared wherever the first two are rebuilt
+# (_select_module_profile, _register_host_offload_copies) and at the start of
+# every _reorder_to_fixed_point call. Code that edits either directly (tests)
+# must clear it too.
+_inst_cost_cache: dict[str, float] = {}
+
+
 def _resolve_inst_cost(inst, comp_by_name: dict) -> float:
+  """Profiled cost (us) of inst (cached, see _inst_cost_cache)."""
+  c = _inst_cost_cache.get(inst.name)
+  if c is None:
+    c = _inst_cost_cache[inst.name] = _resolve_inst_cost_uncached(inst, comp_by_name)
+  return c
+
+
+def _resolve_inst_cost_uncached(inst, comp_by_name: dict) -> float:
   """Profiled cost (us) of inst.
 
   A kind=kCustom fusion (e.g. dynamic-slice-fusion around te_gemm_v2_ffi plus
@@ -962,7 +1229,7 @@ def _total_exposed_us(
   for async_done, async_start in start_of_done.items():
     if async_start not in positions or async_done not in positions:
       continue
-    latency = _profile_costs.get(_resolve_profile_key(async_start, comp_by_name))
+    latency = _static_latency(_resolve_profile_key(async_start, comp_by_name))
     if latency is None or latency <= 0:
       continue
     s, d = positions[async_start], positions[async_done]
@@ -982,7 +1249,7 @@ def _priority_exposures(start_of_done: dict, seq: list, comp_by_name: dict) -> d
     key = _resolve_profile_key(async_start, comp_by_name)
     if not key.startswith(_PRIORITY_COLLECTIVE_PREFIXES):
       continue
-    latency = _profile_costs.get(key)
+    latency = _static_latency(key)
     if latency is None or latency <= 0:
       continue
     s, d = positions[async_start], positions[async_done]
@@ -1196,7 +1463,7 @@ def _find_best_blocker_position(
   for od, os_ in start_of_done.items():
     if os_ is async_start or os_ not in positions or od not in positions:
       continue
-    latency2 = _profile_costs.get(_resolve_profile_key(os_, comp_by_name))
+    latency2 = _static_latency(_resolve_profile_key(os_, comp_by_name))
     if latency2 is None or latency2 <= 0:
       continue
     s2, d2 = positions[os_], positions[od]
@@ -1418,7 +1685,13 @@ def _chase_exposed_collective_blocker_earlier(
   if chase_start_pos <= window_start_pos:
     return False, seq, positions, name_to_pos
   chase_floor, chase_chain, _ = _earliest_legal_pos(chase_start, positions, name_to_pos, comp_by_name)
-  target = min(max(chase_floor, window_start_pos + 1), window_done_pos)
+  if chase_floor > window_done_pos:
+    # The chased start depends on something at or after the window's done
+    # (e.g. a te_ep_dispatch start reading its te_ep_prepare window's done):
+    # capping the target at window_done_pos would put it before its operand
+    # (and rely on schedule.update() to repair the use-before-def).
+    return False, seq, positions, name_to_pos
+  target = max(chase_floor, window_start_pos + 1)
   if target + len(chase_chain) >= chase_start_pos:
     return False, seq, positions, name_to_pos
 
@@ -1612,7 +1885,7 @@ def _done_consumer_headroom_loss(
     async_start = start_of_done[async_done]
     if async_start is window_start or async_start not in positions or async_done not in positions:
       continue
-    latency = _profile_costs.get(_resolve_profile_key(async_start, comp_by_name))
+    latency = _static_latency(_resolve_profile_key(async_start, comp_by_name))
     if latency is None or latency <= 0:
       continue
     start_pos = positions[async_start]
@@ -1656,7 +1929,7 @@ def _compute_position_margins(
   for async_done, async_start in start_of_done.items():
     if async_start not in positions or async_done not in positions:
       continue
-    latency = _profile_costs.get(_resolve_profile_key(async_start, comp_by_name))
+    latency = _static_latency(_resolve_profile_key(async_start, comp_by_name))
     if latency is None or latency <= 0:
       continue
     s, d = positions[async_start], positions[async_done]
@@ -1884,7 +2157,7 @@ def _fill_exposed_collectives_with_heavy_compute(
       if async_start not in positions or async_done not in positions:
         continue
       profile_key = _resolve_profile_key(async_start, comp_by_name)
-      latency = _profile_costs.get(profile_key)
+      latency = _static_latency(profile_key)
       if latency is None or latency <= 0:
         continue
       start_pos = positions[async_start]
@@ -2294,7 +2567,7 @@ def _may_hoist_control_pred(pred, positions, comp_by_name) -> bool:
   return not key.startswith(_ASYNC_COLLECTIVE_PREFIXES + (_TE_EP_PREFIX,))
 
 
-def _simulate_comm_stream(order, cost: dict, lat: dict, done_start: dict, gate=None):
+def _simulate_comm_stream(order, cost: dict, lat: dict, done_start: dict, gate=None, trace=None):
   """Simulate compute (in `order`) against one FIFO communication stream.
 
   Compute ops run back to back at their cost. Every async start is queued on
@@ -2310,6 +2583,10 @@ def _simulate_comm_stream(order, cost: dict, lat: dict, done_start: dict, gate=N
   while one is running. The GEMM timeline depends on the stalls, which depend
   on the collective timeline, so it is iterated from the previous pass's GEMM
   intervals (a few passes converge).
+
+  `trace`, if a dict, receives the timeline of the last pass:
+  trace[start] = (issue time, FIFO wait, end time) for every queued start and
+  trace[done] = issue time of the done (before any stall).
   """
   intervals: list = []
   total = 0.0
@@ -2321,10 +2598,14 @@ def _simulate_comm_stream(order, cost: dict, lat: dict, done_start: dict, gate=N
     total = 0.0
     stalls = {}
     found: list = []
+    if trace is not None:
+      trace.clear()
     for inst in order:
       start = done_start.get(inst)
       if start is not None:
         e = end.get(start)
+        if trace is not None:
+          trace[inst] = t
         if e is not None and e > t:
           stalls[inst] = e - t
           total += e - t
@@ -2334,6 +2615,8 @@ def _simulate_comm_stream(order, cost: dict, lat: dict, done_start: dict, gate=N
         for gs, ge in intervals:
           if gs < begin < ge:
             begin = ge
+        if trace is not None:
+          trace[inst] = (t, comm - t if comm > t else 0.0, begin + lat[inst])
         comm = begin + lat[inst]
         end[inst] = comm
       else:
@@ -2345,6 +2628,35 @@ def _simulate_comm_stream(order, cost: dict, lat: dict, done_start: dict, gate=N
       break
     intervals = found
   return total, stalls
+
+
+def _urgent_wait_penalty(trace: dict, lat: dict, urgent_done_start: dict) -> float:
+  """FIFO wait that eats into the safety margin of urgent ops (AG-first/EP-first).
+
+  For every urgent start u (an all-gather or te_ep call; `urgent_done_start`
+  maps its done to it) with slack = (issue time of its done) - (its simulated
+  end) and margin = max(_URGENT_MARGIN_US, its latency): the penalty is how
+  much of u's FIFO wait (time queued behind earlier comm ops) pushes its slack
+  below that margin, i.e. max(0, margin - slack) - max(0, margin - slack - wait).
+  It is 0 for ops that are not queued or that finish well before they are
+  needed, and at most the wait. The margin stands for the collective-latency
+  underestimate (measured 1.3-2.5x modelled in job 4106049): an op that
+  queues behind a reduce-scatter and finishes just in time in the model is
+  late at runtime.
+  """
+  penalty = 0.0
+  for done, start in urgent_done_start.items():
+    s = trace.get(start)
+    need = trace.get(done)
+    if s is None or need is None:
+      continue
+    _, wait, end = s
+    if wait <= 0.0:
+      continue
+    margin = max(_URGENT_MARGIN_US, lat.get(start, 0.0))
+    slack = need - end
+    penalty += max(0.0, margin - slack) - max(0.0, margin - slack - wait)
+  return penalty
 
 
 def _sim_inst_cost(inst, comp_by_name: dict) -> float:
@@ -2383,6 +2695,9 @@ def _best_async_placement(
     protect=None,
     gate=None,
     diag=None,
+    urgent=None,
+    module_name="",
+    move_key="",
 ):
   """Choose where to put an async start (and its done) to minimize simulated stalls.
 
@@ -2404,8 +2719,19 @@ def _best_async_placement(
   simulated total, so a priority collective is never traded for a non-critical stall
   or for another priority collective.
 
-  Returns ((total, done_moved, base_idx), moved_chain, start_idx, done_idx, base)
-  or None; indices are into `base` (seq without the moved instructions).
+  `urgent` (COLLECTIVE_OVERLAP_URGENT_FIRST=1) maps the dones of the urgent ops
+  (all-gathers and te_ep calls) to their starts. Then every candidate is scored
+  by simulated total + _URGENT_WEIGHT * _urgent_wait_penalty (the FIFO wait it
+  makes urgent ops queue behind it, eating into their margin), and among the
+  candidates within _ASYNC_STREAM_TOL_US of the best score a long
+  reduce-scatter (latency >= _URGENT_LONG_US) takes the earliest slot among
+  those with the least penalty (or the latest slot, _URGENT_RS_SLOT=latest),
+  while every other op keeps the earliest start. key[4]/key[5]
+  are then the chosen and the current placement's score.
+
+  Returns ((total, done_moved, base_idx, priority_improved[, score, score_now]),
+  moved_chain, start_idx, done_idx, base) or None; indices are into `base` (seq
+  without the moved instructions).
   """
   start_pos = positions[async_start]
   done_pos = positions[async_done]
@@ -2468,7 +2794,8 @@ def _best_async_placement(
         if q < pb:
           continue
         order = base[:pb] + moved + [async_start] + base[pb:q] + [async_done] + base[q:]
-        total, stalls = _simulate_comm_stream(order, cost, lat, done_start, gate)
+        sim_trace = {} if urgent is not None else None
+        total, stalls = _simulate_comm_stream(order, cost, lat, done_start, gate, sim_trace)
         static_new = 0.0
         if is_priority:
           ps = pb + len(moved)
@@ -2483,18 +2810,79 @@ def _best_async_placement(
         if diag is not None:
           diag.append((total, i, False))
         pstall = sum(stalls.get(d, 0.0) for d in protect) if protect else 0.0
-        cands.append((total, q != q_cur, pb, k, q, moved, base, pstall))
+        pen = _urgent_wait_penalty(sim_trace, lat, urgent) if urgent is not None else 0.0
+        cands.append((total, q != q_cur, pb, k, q, moved, base, pstall, pen))
   if not cands:
     return None
   # Priority collectives first: only candidates within tolerance of the lowest
   # combined priority stall compete on simulated total.
   pbest = min(c[7] for c in cands)
   cands = [c for c in cands if c[7] <= pbest + 1e-6]
-  limit = min(c[0] for c in cands) + _ASYNC_STREAM_TOL_US
-  total, _moved, pb, _, q, moved, base, _ = min((c for c in cands if c[0] <= limit), key=lambda c: (c[2], -c[4]))
-  # key[3]: the chosen placement lowers the priority collectives' combined stall.
   pnow = sum(stalls_now.get(d, 0.0) for d in protect) if protect else 0.0
-  return ((round(total, 1), _moved, pb, pbest + 1e-6 < pnow), moved, pb, q, base)
+  if urgent is None:
+    limit = min(c[0] for c in cands) + _ASYNC_STREAM_TOL_US
+    total, _moved, pb, _, q, moved, base, _, _ = min((c for c in cands if c[0] <= limit), key=lambda c: (c[2], -c[4]))
+    # key[3]: the chosen placement lowers the priority collectives' combined stall.
+    return ((round(total, 1), _moved, pb, pbest + 1e-6 < pnow), moved, pb, q, base)
+  return _urgent_first_choice(
+      async_start, move_key, cands, seq, cost, lat, done_start, gate, urgent, pbest, pnow, start_pos, module_name
+  )
+
+
+def _urgent_first_choice(  # pylint: disable=too-many-positional-arguments
+    async_start, move_key, cands, seq, cost, lat, done_start, gate, urgent, pbest, pnow, start_pos, module_name
+):
+  """_best_async_placement's choice with COLLECTIVE_OVERLAP_URGENT_FIRST=1 (see there)."""
+
+  def score(c):
+    return c[0] + _URGENT_WEIGHT * c[8]
+
+  limit = min(score(c) for c in cands) + _ASYNC_STREAM_TOL_US
+  near = [c for c in cands if score(c) <= limit]
+  long_rs = _latency_class(move_key) == "rs" and lat.get(async_start, 0.0) >= _URGENT_LONG_US
+  if long_rs and _URGENT_RS_SLOT == "latest":
+    chosen = max(near, key=lambda c: (c[2], c[4]))  # latest start, then latest done
+  elif long_rs:
+    # least_wait: the earliest of the near-best slots that delay urgent ops least.
+    pmin = min(c[8] for c in near)
+    chosen = min((c for c in near if c[8] <= pmin + _URGENT_PEN_TOL_US), key=lambda c: (c[2], -c[4]))
+  else:
+    chosen = min(near, key=lambda c: (c[2], -c[4]))  # earliest start, then latest done
+  now_trace: dict = {}
+  total_now, _ = _simulate_comm_stream(seq, cost, lat, done_start, gate, now_trace)
+  pen_now = _urgent_wait_penalty(now_trace, lat, urgent)
+  score_now = total_now + _URGENT_WEIGHT * pen_now
+  old_limit = min(c[0] for c in cands) + _ASYNC_STREAM_TOL_US
+  old = min((c for c in cands if c[0] <= old_limit), key=lambda c: (c[2], -c[4]))
+  _urgent_stats["decisions"] += 1
+  if (old[2], old[4]) != (chosen[2], chosen[4]):
+    _urgent_stats["differs"] += 1
+  if _logger.isEnabledFor(logging.DEBUG):
+    _logger.debug(
+        "gpu_collective_overlap_pass [%s]: URGENTFIRST %s (latency %.1f us, %s): chose base idx %d/done %d "
+        "(total %.1f + penalty %.1f = %.1f us) of %d near-best; earliest-start rule: base idx %d/done %d "
+        "(total %.1f + penalty %.1f us); current pos %d: total %.1f + penalty %.1f = %.1f us.",
+        module_name,
+        async_start.name,
+        lat.get(async_start, 0.0),
+        f"long RS, {_URGENT_RS_SLOT} slot" if long_rs else "earliest slot",
+        chosen[2],
+        chosen[4],
+        chosen[0],
+        chosen[8],
+        score(chosen),
+        len(near),
+        old[2],
+        old[4],
+        old[0],
+        old[8],
+        start_pos,
+        total_now,
+        pen_now,
+        score_now,
+    )
+  total, _moved, pb, _, q, moved, base, _, _ = chosen
+  return ((round(total, 1), _moved, pb, pbest + 1e-6 < pnow, score(chosen), score_now), moved, pb, q, base)
 
 
 # Recursion bound when hoisting a control-predecessor whose own latest operand
@@ -2566,7 +2954,9 @@ def _hoist_async_starts_to_floor(
   sim_gate: set = set()
   n_lat_overridden = 0
   ctrl_succs: dict = {}
+  urgent_dones: dict = {}
   if _ASYNC_STREAM_MODEL:
+    _log_knobs_once()
     for inst in seq:
       if _is_async_start(inst) or _opcode_str(inst).endswith("-done"):
         sim_cost[inst] = 0.0
@@ -2579,9 +2969,11 @@ def _hoist_async_starts_to_floor(
     for d_inst, s_inst in start_of_done.items():
       try:
         key_s = _resolve_profile_key(s_inst, comp_by_name)
-        sim_lat[s_inst] = _collective_overrides.get(key_s) or _profile_costs.get(key_s, 0.0) or 0.0
+        sim_lat[s_inst] = _stream_latency(key_s)
         if key_s in _collective_overrides:
           n_lat_overridden += 1
+        if _URGENT_FIRST and _latency_class(key_s) in ("ag", "ep"):
+          urgent_dones[d_inst] = s_inst
         if key_s.startswith(_PRIORITY_COLLECTIVE_PREFIXES):
           async_dones.add(d_inst)
       except Exception:
@@ -2643,6 +3035,9 @@ def _hoist_async_starts_to_floor(
           protect=async_dones,
           gate=sim_gate,
           diag=cand_diag,
+          urgent=urgent_dones if _URGENT_FIRST else None,
+          module_name=module_name,
+          move_key=profile_key,
       )
       if cand_diag:
         top = sorted(cand_diag)[:4]
@@ -2679,7 +3074,8 @@ def _hoist_async_starts_to_floor(
       )
       if best is not None:
         key, moved, pb, q, base = best
-        if key[0] <= before + _ASYNC_STREAM_TOL_US or key[3]:
+        accept = key[4] <= key[5] + _ASYNC_STREAM_TOL_US if len(key) > 4 else key[0] <= before + _ASYNC_STREAM_TOL_US
+        if accept or key[3]:
           done_pos_old = positions[async_done]
           new_seq = base[:pb] + list(moved) + [async_start] + base[pb:q] + [async_done] + base[q:]
           if len(new_seq) == len(seq) and set(new_seq) == set(seq) and new_seq != seq:
@@ -2709,6 +3105,16 @@ def _hoist_async_starts_to_floor(
         orig_pos,
         positions[async_start],
         len(to_move),
+    )
+  if _URGENT_FIRST and _ASYNC_STREAM_MODEL:
+    _logger.info(
+        "gpu_collective_overlap_pass [%s]: urgent-first: %s simulated total exposed %.1f us after async placement; "
+        "%d placement decisions so far, %d differ from the earliest-start rule.",
+        module_name,
+        comp.name,
+        _simulate_comm_stream(seq, sim_cost, sim_lat, start_of_done, sim_gate)[0],
+        _urgent_stats["decisions"],
+        _urgent_stats["differs"],
     )
   return changed, seq, positions, name_to_pos
 
@@ -2751,7 +3157,7 @@ def _reorder_collectives(module, schedule, module_name: str) -> bool:
 
     for async_done, async_start in start_of_done.items():
       profile_key = _resolve_profile_key(async_start, comp_by_name)
-      collective_latency = _profile_costs.get(profile_key)
+      collective_latency = _static_latency(profile_key)
       if collective_latency is None or collective_latency <= 0:
         _logger.debug(
             "gpu_collective_overlap_pass [%s]: no profile entry for %s (resolved key: %s).",
@@ -2929,7 +3335,7 @@ def _log_final_exposed_summary(module, schedule, module_name: str, label: str) -
     for async_done, async_start in start_of_done.items():
       if async_start not in positions or async_done not in positions:
         continue
-      latency = _profile_costs.get(_resolve_profile_key(async_start, comp_by_name))
+      latency = _static_latency(_resolve_profile_key(async_start, comp_by_name))
       if latency is None or latency <= 0:
         continue
       s, d = positions[async_start], positions[async_done]
@@ -3037,6 +3443,7 @@ def _reorder_to_fixed_point(module, schedule, module_name: str) -> bool:
   """
   global _fill_strategy_cache
   _fill_strategy_cache = {}
+  _inst_cost_cache.clear()
   changed = False
   # _reorder_collectives reports True whenever it moved anything, but two of its
   # steps can undo each other: the hoist-to-floor step moves a start to its
@@ -3093,7 +3500,7 @@ def _compute_collective_overlap(serialized_hlo: bytes) -> Optional[bytes]:
   schedule = module.schedule()
   if schedule is None:
     return None
-  _apply_module_profile(serialized_hlo)
+  _select_module_profile(serialized_hlo)
   if not _profile_costs:
     return None
 
