@@ -666,6 +666,7 @@ class ServingSharding(Sharding):
 # such as Muon retain complete `(expert_embed, expert_mlp)` matrices per shard.
 FSDPxEP: tuple[str, str] = ("fsdp", "expert")
 FSDPxEP_2D: tuple[str, str, str] = ("fsdp", "fsdp_transpose", "expert")
+TPxEP: tuple[str, str] = ("expert", "tensor")
 
 
 def fsdp_x_ep_axes(*, two_d_fsdp: bool | None = None) -> tuple[str, ...]:
@@ -729,6 +730,61 @@ class EPasCP(DefaultSharding):
     return super().map_axis(axis, tensor_name, tensor_type)
 
 
+@dataclasses.dataclass(frozen=True)
+class CPasEP(DefaultSharding):
+  """Context axis acts as secondary Expert Parallelism in core MoE (`cp_as_ep`).
+
+  Routed-expert `experts` shards over `("context", "expert")` (or
+  `("fsdp", "context", "expert")` / `("fsdp", "fsdp_transpose", "context", "expert")`
+  when `compound_fsdp_ep=True`) while `expert_embed` weights shard over
+  `("fsdp", "fsdp_transpose")` (or `None` when `compound_fsdp_ep=True`) so
+  `"context"` is not claimed twice, and dense `embed`
+  weights shard over `("fsdp", "fsdp_transpose", "context", "expert")`.
+  """
+
+  compound_fsdp_ep: bool = False
+  two_d_fsdp: bool | None = None
+
+  def map_axis(self, axis: str, tensor_name: str, tensor_type: TensorType) -> MeshAxes:
+    match axis, tensor_type:
+      case "experts", TensorType.WEIGHT if self.compound_fsdp_ep:
+        base_fsdp = fsdp_x_ep_axes(two_d_fsdp=self.two_d_fsdp)[:-1]
+        return (*base_fsdp, "context", "expert")
+      case "experts", _:
+        return ("context", "expert")
+      case "expert_embed", _ if self.compound_fsdp_ep:
+        return None
+      case "expert_embed", TensorType.WEIGHT:
+        return ("fsdp", "fsdp_transpose")
+    return super().map_axis(axis, tensor_name, tensor_type)
+
+
+@dataclasses.dataclass(frozen=True)
+class TPasEP(DefaultSharding):
+  """Tensor axis acts as secondary Expert Parallelism in core MoE (`TPxEP`).
+
+  Routed-expert `experts` shards over `TPxEP = ("expert", "tensor")` while
+  `expert_mlp` shards over `"tensor_sequence"` so `"tensor"` is not claimed twice
+  on 3D/4D expert weights while preserving sequence-tensor parallelism. When
+  `compound_fsdp_ep=True`, `expert_embed` stays unsharded (`None`).
+  """
+
+  compound_fsdp_ep: bool = False
+  two_d_fsdp: bool | None = None
+
+  def map_axis(self, axis: str, tensor_name: str, tensor_type: TensorType) -> MeshAxes:
+    match axis, tensor_type:
+      case "experts", TensorType.WEIGHT if self.compound_fsdp_ep:
+        return (*fsdp_x_ep_axes(two_d_fsdp=self.two_d_fsdp), "tensor")
+      case "experts", _:
+        return TPxEP
+      case "expert_mlp", _:
+        return "tensor_sequence"
+      case "expert_embed", _ if self.compound_fsdp_ep:
+        return None
+    return super().map_axis(axis, tensor_name, tensor_type)
+
+
 # `attention` values that select vLLM serving: ragged paged attention over the
 # runner's paged KV caches, on the runner's mesh (`configs/inference/vllm.yml`).
 PAGED_ATTENTION_MODES = ("vllm_rpa", "vllm_batched_rpa")
@@ -743,7 +799,10 @@ SHARDING_PRESETS: dict[str, Callable[..., DefaultSharding]] = {
     "default": DefaultSharding,
     "ep_as_dp": EPasDP,
     "ep_as_cp": EPasCP,
+    "cp_as_ep": CPasEP,
+    "tp_as_ep": TPasEP,
     "fsdp_x_ep": functools.partial(EPasDP, compound_fsdp_ep=True),
+    "tp_x_ep": TPasEP,
 }
 
 
