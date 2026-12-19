@@ -20,14 +20,12 @@ from types import SimpleNamespace
 from absl.testing import absltest, parameterized
 from flax import nnx
 import jax
-import jax.numpy as jnp
 from jax.sharding import AbstractMesh, PartitionSpec as P
 from maxtext.common.common_types import M3_SHARDING_PRESET_ALIASES, M3_SHARDING_PRESET_DEFAULT_ALIASES
 from maxtext.configs import pyconfig
 from maxtext.configs.types import HardwareAndMesh
 from maxtext.m3 import models as m3_models
 from maxtext.m3.configs.config import DeviceConfig
-from maxtext.m3.core import moe as moe_lib
 from maxtext.m3.core.sharding import (
     MESH_AXIS_NAMES,
     SHARDING_PRESETS,
@@ -163,23 +161,6 @@ class ShardingStrategyPresetsTest(parameterized.TestCase):
     for bad_kw in ({"sharding_preset": "ep_as_dp"}, {"compound_fsdp_ep": True}):
       with self.assertRaisesRegex(ValueError, "requires use_m3_model=True"):
         _init_cfg(use_m3_model=False, **bad_kw)
-
-  def test_compound_moe_execution_fails_closed_until_part2(self):
-    if jax.device_count() < 4:
-      self.skipTest(f"Requires >= 4 devices; found {jax.device_count()}.")
-    mesh = create_mesh(ici={"fsdp": 2, "expert": 2}, devices=jax.devices()[:4])
-    cfg_moe = SimpleNamespace(num_experts=8, sparse_matmul=True, use_tokamax_gmm=True, use_gmm_v2=True)
-    x = jnp.zeros((4, 2, 16), dtype=jnp.float32)
-    w = jnp.full((4, 2, 2), 0.5, dtype=jnp.float32)
-    idx = jnp.zeros((4, 2, 2), dtype=jnp.int32)
-    wi0 = jnp.zeros((8, 16, 12), dtype=jnp.float32)
-    wo = jnp.zeros((8, 12, 16), dtype=jnp.float32)
-    ex_std = moe_lib.moe_from_config(cfg_moe, EPasDP())
-    ex_comp = moe_lib.moe_from_config(cfg_moe, EPasDP(compound_fsdp_ep=True))
-    with jax.set_mesh(mesh):
-      self.assertEqual(jax.jit(ex_std)(x, w, idx, wi0, wi0, wo).shape, x.shape)
-      with self.assertRaisesRegex(NotImplementedError, "at most one mesh axis"):
-        jax.jit(ex_comp)(x, w, idx, wi0, wi0, wo)
 
   def test_unsupported_model_rejects_compound_or_preset(self):
     mesh_1 = create_mesh(devices=jax.devices()[:1])
