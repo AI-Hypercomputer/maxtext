@@ -69,6 +69,7 @@ class PyconfigBridgeTest(absltest.TestCase):
         ("glm5.3-flash", (), ("--data.packing=false",)),  # Its YAML sets `packing: false` (GLM-5 doesn't support it).
         ("granite-3.0-1b-a400m", (), ()),
         ("qwen3.8-flash-next", (), ()),
+        ("qwen4-35b-a3b", (), ()),
     ]
     for model_name, py_extra, cli_extra in cases:
       with self.subTest(model=model_name):

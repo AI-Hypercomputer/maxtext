@@ -237,6 +237,17 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
   }
 
   @classmethod
+  def from_config(cls, config: Any) -> "Qwen3_8FlashNextConfig":
+    """Reads a `Qwen3_8FlashNextConfig` as-is, or converts a legacy `pyconfig` (`qwen4-*` keeps `qwen4_moe_text`)."""
+    if isinstance(config, cls):
+      return config
+    cfg = super().from_config(config)
+    assert isinstance(cfg, cls)
+    if cfg.model_type == "qwen3_next" and cfg.model_name.startswith("qwen4-"):
+      return cfg.model_copy(update={"model_type": "qwen4_moe_text"})
+    return cfg
+
+  @classmethod
   def qwen3_8_flash_next(cls) -> "Qwen3_8FlashNextConfig":
     """Returns the `qwen3.8-flash-next` architecture configuration."""
     return cls(
@@ -286,4 +297,27 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
         make_ngram_vocab_size_divisible_by=4,
         split_ngram_parts=4,
         eos_token_id=3,  # In range for the 1024-token vocabulary.
+    )
+
+  @classmethod
+  def qwen4_35b_a3b(cls) -> "Qwen3_8FlashNextConfig":
+    """Returns the `qwen4-35b-a3b` architecture configuration (`Qwen/Qwen4-35B-A3B`)."""
+    return cls(
+        model_name="qwen4-35b-a3b",
+        model_type="qwen4_moe_text",
+        hidden_size=2048,
+        num_hidden_layers=40,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        shared_expert_intermediate_size=512,
+        moe_intermediate_size=512,
+        n_routed_experts=256,
+        num_experts_per_tok=8,
+        linear_num_key_heads=16,
+        linear_num_value_heads=32,
+        hc_lowrank=256,
+        ple_embed_dim=2048,
+        ngram_vocab_size_base=10_000_000,
+        make_ngram_vocab_size_divisible_by=512,
+        num_nextn_predict_layers=0,
     )
