@@ -367,6 +367,8 @@ def test_weight_planner_rejects_unsupported(make_config, overrides, named):
         ({"fp8_moe": True}, {"moe_quant_dtype": "fp8"}),
         ({"rollout_fp8_moe": True}, {"rollout_moe_dtype": "fp8"}),
         ({"rollout_moe_dtype": "fp4"}, {"rollout_fp8_moe": False, "rollout_moe_dtype": "fp4"}),
+        # A full-FP8 rollout quantizes the routed experts to FP8 too.
+        ({"rollout_fp8_full": True}, {"rollout_fp8_moe": True, "rollout_moe_dtype": "fp8"}),
     ],
 )
 def test_moe_dtype_aliases_resolve(make_config, overrides, expected):
@@ -382,6 +384,7 @@ def test_moe_dtype_aliases_resolve(make_config, overrides, expected):
         {"fp8_moe": True, "moe_quant_dtype": "fp4"},
         {"fp8_moe_fake_quant": True, "moe_fake_quant_dtype": "fp4"},
         {"rollout_fp8_moe": True, "rollout_moe_dtype": "fp4"},
+        {"rollout_fp8_full": True, "rollout_moe_dtype": "fp4"},
     ],
 )
 def test_moe_dtype_alias_conflicts_rejected(make_config, overrides):

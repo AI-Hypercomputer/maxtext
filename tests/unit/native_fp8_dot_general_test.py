@@ -645,6 +645,76 @@ class DequantizeWeightPerChannelTest(unittest.TestCase):
     np.testing.assert_allclose(np.asarray(dequant[1]), 5.0)
 
 
+class QuantizeWeightForScaleTest(unittest.TestCase):
+  """`quantize_weight_for_scale` is the inverse of `dequantize_weight` for every scale layout it broadcasts."""
+
+  def test_round_trip_for_each_scale_layout(self):
+    w = jax.random.normal(jax.random.PRNGKey(0), (4, 8, 6), dtype=jnp.float32)
+    for scale_shape in ((), (1, 1, 6), (2, 4, 3), (4,), (6,)):
+      with self.subTest(scale_shape=scale_shape):
+        q_w, scale = quantizations.quantize_weight_for_scale(w, scale_shape)
+        self.assertEqual(q_w.dtype, jnp.float8_e4m3fn)
+        self.assertEqual(scale.shape, scale_shape)
+        dequant = quantizations.dequantize_weight(q_w, scale, compute_dtype=jnp.float32)
+        # float8_e4m3fn keeps 3 mantissa bits: at most 1/16 relative error, plus subnormals near zero.
+        np.testing.assert_allclose(np.asarray(dequant), np.asarray(w), rtol=1 / 16, atol=0.02)
+        # The block absmax lands exactly on the FP8 max.
+        self.assertEqual(float(jnp.max(jnp.abs(q_w.astype(jnp.float32)))), float(jnp.finfo(jnp.float8_e4m3fn).max))
+
+  def test_per_channel_matches_quantize_weight_per_channel_bit_exactly(self):
+    """The rollout per-channel FP8 kernel equals the trainer's `quantize_weight_per_channel` on a (1, K, N) view."""
+    w = jax.random.normal(jax.random.PRNGKey(1), (16, 8), dtype=jnp.float32).astype(jnp.bfloat16)
+    w = w.at[:, 3].set(0)  # An all-zero channel gets scale 0 and codes 0 on both paths.
+    q_w, scale = quantizations.quantize_weight_for_scale(w, (1, 8))
+    want_q, want_scale = quantizations.quantize_weight_per_channel(w[None], channel_axis=2)
+    np.testing.assert_array_equal(np.asarray(q_w.astype(jnp.float32)), np.asarray(want_q[0].astype(jnp.float32)))
+    np.testing.assert_array_equal(np.asarray(scale), np.asarray(want_scale.reshape(1, 8)))
+    # The dense helper the trainer's fp8_dense_fake_quant uses gives the same bytes.
+    dense_q, dense_scale = quantizations.quantize_dense_weight_per_channel(w, contract_axis=0)
+    np.testing.assert_array_equal(np.asarray(q_w.astype(jnp.float32)), np.asarray(dense_q.astype(jnp.float32)))
+    np.testing.assert_array_equal(np.asarray(scale), np.asarray(dense_scale.reshape(1, 8)))
+
+  def test_zero_block_and_bad_shapes(self):
+    q_w, scale = quantizations.quantize_weight_for_scale(jnp.zeros((4, 4)), (2, 2))
+    np.testing.assert_array_equal(np.asarray(scale), np.zeros((2, 2), np.float32))
+    np.testing.assert_array_equal(np.asarray(q_w.astype(jnp.float32)), np.zeros((4, 4)))
+    with self.assertRaisesRegex(ValueError, "not divisible"):
+      quantizations.quantize_weight_for_scale(jnp.ones((4, 6)), (3, 1))
+    abstract_w, abstract_s = quantizations.quantize_weight_for_scale(jax.ShapeDtypeStruct((4, 6), jnp.bfloat16), (2, 3))
+    self.assertEqual((abstract_w.dtype, abstract_s.shape), (jnp.dtype(jnp.float8_e4m3fn), (2, 3)))
+
+
+class UnquantizedModulesTest(unittest.TestCase):
+  """`get_unquantized_modules` uses DEFAULT_FP8_UNQUANTIZED_MODULES only for FP8 weights with an empty list."""
+
+  def test_fp8_defaults_apply_only_to_an_empty_list(self):
+    from maxtext.common import common_types  # pylint: disable=import-outside-toplevel
+
+    fp8_default = types.SimpleNamespace(weight_dtype="float8_e4m3fn", unquantized_modules=[])
+    self.assertEqual(common_types.get_unquantized_modules(fp8_default), common_types.DEFAULT_FP8_UNQUANTIZED_MODULES)
+    self.assertTrue(common_types.is_module_unquantized(fp8_default, "decoder.layers_3.moe_block.gate"))
+    self.assertTrue(common_types.is_module_unquantized(fp8_default, "decoder.logits_dense"))
+    self.assertFalse(common_types.is_module_unquantized(fp8_default, "decoder.layers_3.self_attention.query"))
+
+    # An explicit list replaces the defaults, e.g. to quantize `logits_dense`.
+    fp8_custom = types.SimpleNamespace(weight_dtype="float8_e4m3fn", unquantized_modules=["mlp", "gate"])
+    self.assertEqual(common_types.get_unquantized_modules(fp8_custom), ("mlp", "gate"))
+    self.assertTrue(common_types.is_module_unquantized(fp8_custom, "decoder.layers_3.moe_block.gate"))
+    self.assertFalse(common_types.is_module_unquantized(fp8_custom, "decoder.logits_dense"))
+
+  def test_non_fp8_config_is_unchanged_unless_fp8_is_requested(self):
+    from maxtext.common import common_types  # pylint: disable=import-outside-toplevel
+
+    bf16_cfg = types.SimpleNamespace(weight_dtype="bfloat16", unquantized_modules="in_proj_ba")
+    self.assertEqual(common_types.get_unquantized_modules(bf16_cfg), ("in_proj_ba",))
+    self.assertEqual(common_types.get_unquantized_modules(bf16_cfg, fp8=True), ("in_proj_ba",))
+    bf16_default = types.SimpleNamespace(weight_dtype="bfloat16", unquantized_modules=[])
+    self.assertFalse(common_types.is_module_unquantized(bf16_default, "logits_dense"))
+    # `fp8=True` (e.g. a full-FP8 rollout of a BF16 trainer) applies the FP8 defaults to an empty list.
+    self.assertTrue(common_types.is_module_unquantized(bf16_default, "decoder.logits_dense", fp8=True))
+    self.assertEqual(common_types.get_unquantized_modules(types.SimpleNamespace(), fp8=False), ())
+
+
 @pytest.mark.tpu_only
 class MoENativeFp8PerChannelTest(unittest.TestCase):
 

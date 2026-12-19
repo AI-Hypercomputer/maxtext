@@ -2104,6 +2104,12 @@ vllm_load_format: "dummy"
 rollout_moe_dtype: "bf16"
 # Legacy alias of rollout_moe_dtype: "fp8"
 rollout_fp8_moe: false
+# Opt-in: the vLLM rollout fuses each gated MlpBlock's wi_0/wi_1 into one wi after loading (2 GEMMs instead of 3),
+# and the target-free WeightConverter emits the fused wi. Not supported with LoRA.
+rollout_fused_mlp: false
+# Full-model FP8 rollout: implies rollout_moe_dtype: "fp8" and also quantizes DenseGeneral kernels (except
+# unquantized_modules, or common_types.DEFAULT_FP8_UNQUANTIZED_MODULES when it is empty) to FP8 with a kernel_scale.
+rollout_fp8_full: false
 
 # When use_jax_splash=true, force the layout of the query tensor to be [..., NUM_HEADS, HEAD_DIM, SEQ_LENGTH]
 force_q_layout: false

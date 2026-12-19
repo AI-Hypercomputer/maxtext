@@ -177,8 +177,9 @@ def quantize_weight_per_channel(
 
   The float dtypes follow vllm-torchtpu's on-load requantization exactly, for byte parity between the
   trainer's fake quantization, MaxText's rollout conversion and a vLLM rollout that requantizes the
-  same bf16 weights itself. Both use a float32 absmax scale that is 0 for an all-zero channel or block,
-  multiply the values by the reciprocal scale (0 when the scale is 0), clip to the dtype's range and cast:
+  same bf16 weights itself. Both use a float32 absmax scale that is 0 for an all-zero channel or block (and
+  for one whose scale would be subnormal, as on TPU, which flushes it), multiply the values by the reciprocal
+  scale (0 when the scale is 0), clip to the dtype's range and cast:
   - float4_e2m1fn: `quantize_to_native_fp4_kmajor`, scale = absmax / 6.
   - float8 (e4m3fn): `quantize_tensor`, scale = absmax * float32(1 / 448), a multiply by the
     float32 reciprocal rather than a division.
@@ -204,9 +205,19 @@ def quantize_weight_per_channel(
   if isinstance(w, jax.ShapeDtypeStruct):
     return jax.ShapeDtypeStruct(w.shape, dtype), jax.ShapeDtypeStruct(scale_shape, jnp.float32)
 
+  q_w, scale = _absmax_quantize(w.reshape(work_shape), reduce_axes, dtype)
+  return q_w.reshape(w.shape), scale.reshape(scale_shape)
+
+
+def _absmax_quantize(w: Array, reduce_axes: Tuple[int, ...], dtype: jnp.dtype) -> Tuple[Array, Array]:
+  """Absmax-quantizes `w` to `dtype` with one float32 scale per slice over `reduce_axes` (kept as size-1 axes).
+
+  The shared arithmetic of `quantize_weight_per_channel` and `quantize_weight_for_scale`, so the trainer's
+  fake quantization and the rollout weight conversion stay byte-identical (see `quantize_weight_per_channel`).
+  """
   is_int = jnp.issubdtype(dtype, jnp.integer)
   qmax = float(jnp.iinfo(dtype).max if is_int else jnp.finfo(dtype).max)
-  w_c = (w.astype(jnp.float32) if _is_4bit_dtype(dtype) or not is_int else w).reshape(work_shape)
+  w_c = w.astype(jnp.float32) if _is_4bit_dtype(dtype) or not is_int else w
   max_val = jnp.max(jnp.abs(w_c), axis=reduce_axes, keepdims=True)
   if not is_int:
     # vLLM-torchtpu parity (see docstring): no floor, reciprocal multiply, zero scale for zero blocks.
@@ -214,13 +225,58 @@ def quantize_weight_per_channel(
       scale = (max_val / qmax).astype(jnp.float32)
     else:
       scale = max_val * jnp.float32(1.0 / qmax)
-    scale_inv = jnp.where(scale == 0, 0.0, 1.0 / scale)
-    q_w = jnp.clip(w_c * scale_inv, -qmax, qmax).astype(dtype).reshape(w.shape)
-    return q_w, scale.reshape(scale_shape)
+    # A tiny channel (0 < absmax < qmax * FLT_MIN) gets a subnormal scale. TPU XLA flushes it to 0, as in
+    # vllm-torchtpu; backends that keep float32 subnormals would overflow 1 / scale to inf (0 * inf = NaN), so
+    # treat such a scale as 0 everywhere. This is the same as `scale == 0` wherever subnormals are flushed.
+    is_zero = scale < jnp.finfo(jnp.float32).tiny
+    scale = jnp.where(is_zero, 0.0, scale)
+    scale_inv = jnp.where(is_zero, 0.0, 1.0 / jnp.where(is_zero, 1.0, scale))
+    return jnp.clip(w_c * scale_inv, -qmax, qmax).astype(dtype), scale
   scale = jnp.maximum(max_val / qmax, 1e-12).astype(jnp.float32)
-  scaled = jnp.round(w_c / scale) if is_int else w_c / scale
-  q_w = jnp.clip(scaled, -qmax, qmax).astype(dtype).reshape(w.shape)
-  return q_w, scale.reshape(scale_shape)
+  return jnp.clip(jnp.round(w_c / scale), -qmax, qmax).astype(dtype), scale
+
+
+@functools.partial(jax.jit, static_argnames=("scale_shape", "weight_dtype", "scale_dtype"))
+def _quantize_weight_for_scale(w, scale_shape, weight_dtype, scale_dtype):
+  """Jitted body of `quantize_weight_for_scale` (static shapes and dtypes)."""
+  if len(scale_shape) > w.ndim:
+    raise ValueError(f"Scale shape {scale_shape} has a higher rank than weight shape {w.shape}.")
+  num_missing = w.ndim - len(scale_shape)
+  if num_missing and w.ndim >= 3 and w.shape[: len(scale_shape)] == scale_shape:
+    expanded = scale_shape + (1,) * num_missing  # Leading-dimension (e.g. per-expert) scale.
+  else:
+    expanded = (1,) * num_missing + scale_shape  # Per-tensor, block-wise or trailing per-channel scale.
+  if any(s <= 0 or d % s for d, s in zip(w.shape, expanded)):
+    raise ValueError(f"Weight shape {w.shape} is not divisible by scale shape {scale_shape}.")
+  # The arithmetic of `quantize_weight_per_channel`, so a per-channel scale here is bit-identical to the trainer's
+  # FP8 (fake) quantization.
+  blocks = w.reshape(tuple(n for d, s in zip(w.shape, expanded) for n in (s, d // s)))
+  q_w, scale = _absmax_quantize(blocks, tuple(range(1, 2 * w.ndim, 2)), weight_dtype)
+  return q_w.reshape(w.shape), scale.astype(scale_dtype).reshape(scale_shape)
+
+
+def quantize_weight_for_scale(
+    w: Any,
+    scale_shape: Sequence[int],
+    weight_dtype: DType = jnp.float8_e4m3fn,
+    scale_dtype: DType = jnp.float32,
+) -> Tuple[Any, Any]:
+  """Absmax-quantizes `w` to `weight_dtype` with a scale of exactly `scale_shape`: the inverse of `dequantize_weight`.
+
+  Covers the scale layouts `dequantize_weight` broadcasts: per-tensor `()`, block-wise or per-channel scales of
+  `w`'s rank (e.g. a `DenseGeneral` `weight_block_size` grid or a `(E, 1, N)` MoE scale), leading-dimension
+  (per-expert `(E,)`) and trailing (`(N,)`) scales. Shares `quantize_weight_per_channel`'s arithmetic (float32
+  scale, 0 for an all-zero block, reciprocal multiply), so `(1, N)` on an `(K, N)` weight matches it bit for bit.
+  Accepts a jax.ShapeDtypeStruct for shape inference.
+
+  Returns:
+    (quantized weight in `weight_dtype`, scale in `scale_dtype`).
+  """
+  scale_shape = tuple(int(d) for d in scale_shape)
+  weight_dtype, scale_dtype = jnp.dtype(weight_dtype), jnp.dtype(scale_dtype)
+  if isinstance(w, jax.ShapeDtypeStruct):
+    return jax.ShapeDtypeStruct(w.shape, weight_dtype), jax.ShapeDtypeStruct(scale_shape, scale_dtype)
+  return _quantize_weight_for_scale(w, scale_shape, weight_dtype, scale_dtype)
 
 
 def fake_quantize_weight_per_channel(
