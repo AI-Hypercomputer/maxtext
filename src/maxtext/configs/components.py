@@ -108,6 +108,7 @@ class LearningRateScheduleType(str, Enum):
 
   COSINE = "cosine"
   WSD = "wsd"
+  WSDS = "wsds"
 
 
 class WsdDecayStyle(str, Enum):
