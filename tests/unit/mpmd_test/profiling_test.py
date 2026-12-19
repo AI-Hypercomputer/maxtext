@@ -76,6 +76,30 @@ class ProfilingTest(unittest.TestCase):
     self.assertEqual(prof.profile_options(prof.EVERY_CHIP).advanced_configuration, prof.SPARSECORE_TRIM)
     self.assertEqual(prof.profile_options(prof.EVERY_CHIP, platform="cuda").advanced_configuration, prof.GPU_EVENT_CAPS)
 
+  def test_every_sparsecore(self):
+    """--profile-sparsecores (default SPARSECORE_TRIM's one): a count, or all -- no SparseCore count, the tile trim
+    kept; refused on a GPU, which has none."""
+    self.assertEqual(prof.sparsecore_count("all"), prof.EVERY_SPARSECORE)
+    self.assertEqual(prof.sparsecore_count("2"), 2)
+    with self.assertRaises(argparse.ArgumentTypeError):
+      prof.sparsecore_count("0")
+    self.assertEqual(
+        prof.profile_options(1, sparsecores=prof.EVERY_SPARSECORE).advanced_configuration,
+        {"tpu_num_chips_to_profile_per_task": 1, "tpu_num_sparse_core_tiles_to_trace": 1},
+    )
+    self.assertEqual(
+        prof.profile_options(prof.EVERY_CHIP, sparsecores=2).advanced_configuration,
+        {"tpu_num_sparse_cores_to_trace": 2, "tpu_num_sparse_core_tiles_to_trace": 1},
+    )
+    self.assertEqual(
+        prof.profile_options(sparsecores=None).advanced_configuration, prof.profile_options().advanced_configuration
+    )
+    with self.assertRaisesRegex(ValueError, "at least one SparseCore, not 0"):
+      prof.profile_options(sparsecores=0)
+    with self.assertRaisesRegex(ValueError, "a GPU has no SparseCore"):
+      prof.profile_options(platform="cuda", sparsecores=prof.EVERY_SPARSECORE)
+    self.assertEqual(prof.SPARSECORE_TRIM["tpu_num_sparse_cores_to_trace"], 1)  # the default trace is unchanged
+
   def test_profile_options(self):
     o = prof.profile_options(1, host_tracer_level=2)
     self.assertEqual(
