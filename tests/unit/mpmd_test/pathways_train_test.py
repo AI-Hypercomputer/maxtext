@@ -25,6 +25,7 @@ import pathwaysutils
 import pytest
 
 from maxtext.experimental.mpmd.partir import hparams as hp
+from maxtext.experimental.mpmd.partir import parity
 from maxtext.experimental.mpmd.partir import train
 
 try:
@@ -65,6 +66,66 @@ class PathwaysTrainTest(unittest.TestCase):
     self.assertEqual(result.stats.num_steps, 3)
     self.assertLess(result.stats.loss, result.stats.first_loss)
     self.assertGreater(result.throughput.tokens_per_second, 0)
+
+
+def batch_split_deepseek(**kw):
+  """deepseek3-tiny with MaxText's batch-split schedule: 1 dense and 3 MoE layers over 2 stages of 2 devices."""
+  overrides = ("n_routing_groups=4", "topk_routing_group=2") + tuple(kw.pop("maxtext_overrides", ()))
+  return hp.Hparams(
+      model_name="deepseek3-tiny",
+      num_layers=4,
+      first_num_dense_layers=1,
+      num_stages=2,
+      per_device_batch_size=4,
+      max_target_length=512,
+      batch_split=True,
+      maxtext_overrides=overrides,
+      **kw,
+  )
+
+
+@pytest.mark.tpu_only
+@unittest.skipIf(bool(_SKIP), _SKIP)
+class PathwaysBatchSplitTest(unittest.TestCase):
+  """--batch_split: each MoE layer runs MaxText's batch-split layer, which only TPUs run (Splash attention)."""
+
+  def setUp(self):
+    super().setUp()
+    if not pathwaysutils.is_pathways_backend_used():
+      self.skipTest("needs a Pathways backend (JAX_PLATFORMS=proxy): Shardy MPMD programs compile only there")
+    if len(jax.devices()) < 4:
+      self.skipTest("needs 4 devices")
+
+  def test_steps_run_and_the_loss_falls(self):
+    for parallelism in ({"expert": 2}, {"fsdp": 2}):
+      with self.subTest(**parallelism):
+        hparams = batch_split_deepseek(num_microbatches=2, steps=3, warmup_steps=1, **parallelism)
+        result = train.run_training(hparams)
+        self.assertEqual(result.stats.num_steps, 3)
+        self.assertLess(result.stats.loss, result.stats.first_loss)
+
+  def test_parity_with_one_spmd_program(self):
+    """MPMD against one SPMD program over stage 0's devices (the layer does not run on one device), float32.
+
+    Every expert is routed (topk_routing_group=4 of 4 groups, 16 of 16 experts), so that no near-tie can send a token
+    to another expert in one program than in the other.
+    """
+    hparams = batch_split_deepseek(
+        expert=2,
+        num_microbatches=2,
+        steps=3,
+        maxtext_overrides=(
+            "topk_routing_group=4",
+            "num_experts_per_tok=16",
+            "dtype=float32",
+            "matmul_precision=highest",
+        ),
+    )
+    with jax.default_matmul_precision("highest"):
+      result = parity.check_parity(hparams, floor_microbatches=1)
+    # parity.py's own defaults: loss 1e-4, parameters and step-1 gradients 1e-2 (rel. L2), each widened to 4 x the floor.
+    tolerances = (1e-4, 1e-2, 1e-2, 4.0)
+    self.assertTrue(result.passed(*tolerances), result.report(*tolerances))
 
 
 if __name__ == "__main__":
