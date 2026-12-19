@@ -131,7 +131,7 @@ def generate_maxtext_config(vllm_config: VllmConfig, *, is_draft_model: bool = F
 
   # Calculate the maximum TP size across attention and MLP dimensions
   kv_tp_size = tp * ep
-  moe_mlp_tp_size = tp * attn_dp
+  moe_mlp_tp_size = 1 if ep > 1 else tp * attn_dp
 
   # Gather information on the hidden size of MoE models to determine if padding is needed
   # to meet MLP MoE requirements for tpu-inference GMM_v2 kernel.
@@ -344,6 +344,21 @@ class MaxTextForCausalLM(nnx.Module):
       rng_key: A JAX random key for model initialization.
       mesh: The JAX mesh device for model sharding.
     """
+    try:
+      from tpu_inference.kernels.ragged_paged_attention.v3.util import get_tpu_version
+
+      is_v4 = get_tpu_version() == 4
+    except Exception:  # pylint: disable=broad-exception-caught
+      is_v4 = any("v4" in str(getattr(d, "device_kind", "")).lower() for d in mesh.devices.flat)
+    if is_v4:
+      try:
+        from maxtext.trainers.post_train.rl.train_rl_v4_pw import apply_tpu_v4_rl_patches
+
+        max_logging.log("Applying TPU v4 RL patches in MaxTextForCausalLM.")
+        apply_tpu_v4_rl_patches()
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        max_logging.warning(f"Failed to apply TPU v4 RL patches in MaxTextForCausalLM: {exc}")
+
     self.vllm_config = vllm_config
     self.cfg = vllm_config.model_config
     self.maxtext_config = _maxtext_config_for(vllm_config)
