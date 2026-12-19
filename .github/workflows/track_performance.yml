@@ -103,6 +103,7 @@ jobs:
         with:
           name: slow-test-report-${{ github.run_id }}
           path: slow_tests_report.md
+          overwrite: true # A job re-run replaces the earlier attempt's report instead of failing with HTTP 409.
 
       - name: Push per-test baseline to gh-pages
         if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
