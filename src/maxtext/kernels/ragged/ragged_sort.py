@@ -1058,6 +1058,7 @@ def a2a_ragged_sort(
     enforce_gather_fallback=False,
     enforce_gather_reduce_fallback=False,
     use_single_sparsecore=False,
+    zero_tail=True,
 ):
   """Ragged-gather variant for ``local_permute``.
 
@@ -1084,10 +1085,13 @@ def a2a_ragged_sort(
       ordering. Values at positions ``>= valid_end`` are ignored.
     valid_end: scalar ``int32`` indicating the exclusive end of the valid
       prefix.
+    zero_tail: When True (default), zero-mask rows ``[valid_end, num_tokens)``
+      in the forward buffer. When False, skip the tail select when callers only
+      consume ``[0, valid_end)``.
 
   Returns:
     A 2D ``[num_tokens, hidden]`` tensor sorted by ``sort_indices`` over the
-    valid prefix, with padded rows zeroed.
+    valid prefix, with padded rows zeroed when ``zero_tail`` is True.
   """
 
   @jax.custom_vjp
@@ -1105,9 +1109,10 @@ def a2a_ragged_sort(
         end[None],
         use_single_sparsecore=use_single_sparsecore,
     )
-    n = sort_indices.shape[0]
-    valid_mask = jnp.arange(n) < end
-    out = jnp.where(valid_mask[:, None], out, 0.0)
+    if zero_tail:
+      n = sort_indices.shape[0]
+      valid_mask = jnp.arange(n) < end
+      out = jnp.where(valid_mask[:, None], out, 0.0)
     res = (sort_indices, end, inputs.shape)
     return out, res
 
@@ -1145,6 +1150,7 @@ def a2a_ragged_unsort(
     enforce_gather_fallback=False,
     enforce_gather_reduce_fallback=False,
     use_single_sparsecore=False,
+    zero_tail=True,
 ):
   """Dual of :func:`a2a_ragged_sort`.
 
@@ -1164,6 +1170,8 @@ def a2a_ragged_unsort(
     revert_indices: 1D permutation of ``[0, num_tokens)``.
     valid_end: scalar ``int32`` indicating the exclusive end of the valid
       prefix.
+    zero_tail: When True (default), zero-mask ``grad_sorted`` rows
+      ``[valid_end, num_rows)`` in the backward pass.
 
   Returns:
     A 2D ``[num_tokens, hidden]`` tensor with rows reordered by
@@ -1206,10 +1214,11 @@ def a2a_ragged_unsort(
         end[None],
         use_single_sparsecore=use_single_sparsecore,
     )
-    num_rows = sorted_tokens_shape[0]
-    pos = jnp.arange(num_rows)
-    valid = pos < end
-    grad_sorted = jnp.where(valid[:, None], grad_sorted, jnp.zeros_like(grad_sorted))
+    if zero_tail:
+      num_rows = sorted_tokens_shape[0]
+      pos = jnp.arange(num_rows)
+      valid = pos < end
+      grad_sorted = jnp.where(valid[:, None], grad_sorted, jnp.zeros_like(grad_sorted))
 
     return grad_sorted, None, None
 
