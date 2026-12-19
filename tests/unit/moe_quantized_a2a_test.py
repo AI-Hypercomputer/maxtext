@@ -22,14 +22,17 @@ Legs of the ragged all-to-all expert-parallel path (use_ring_of_experts=False):
 """
 
 import contextlib
+import dataclasses
 import functools
 import re
+import types
 from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
 from flax.linen import partitioning as nn_partitioning
 import jax
+from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
@@ -333,15 +336,61 @@ class QuantizedA2aWireTest(parameterized.TestCase):
           bwd_method,
       )
 
+  @staticmethod
+  def _fake_pltpu(sublanes, lanes):
+    base = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_V6E, 1)
+    info = dataclasses.replace(base, num_sublanes=sublanes, num_lanes=lanes)
+    return types.SimpleNamespace(get_tpu_info=lambda: info)
+
   def test_can_tile_ra2a_3d(self):
     can_tile = moe._can_tile_ra2a_3d  # pylint: disable=protected-access
-    for dim, want_2b in ((512, False), (640, False), (768, False), (1024, True), (2048, True)):
-      self.assertEqual(can_tile(jnp.zeros((8, dim), jnp.bfloat16)), want_2b, f"bf16 dim={dim}")
-      self.assertEqual(can_tile(jnp.zeros((8, dim), jnp.float32)), want_2b, f"f32 dim={dim}")
-      self.assertFalse(can_tile(jnp.zeros((8, dim), _E4M3), quantized=False), f"raw fp8 dim={dim}")
-      self.assertEqual(can_tile(jnp.zeros((8, dim), _E4M3), quantized=True), want_2b, f"quantized fp8 dim={dim}")
+    for sublanes, lanes, cases in (
+        (8, 128, ((512, False), (640, False), (768, False), (1024, True), (2048, True), (7168, True))),
+        (16, 128, ((1024, False), (2048, True), (7168, False), (8192, True))),
+    ):
+      with mock.patch.object(moe, "pltpu", self._fake_pltpu(sublanes, lanes)):
+        for dim, want_2b in cases:
+          self.assertEqual(can_tile(jnp.zeros((8, dim), jnp.bfloat16)), want_2b, f"{sublanes}x{lanes} bf16 {dim}")
+          self.assertEqual(can_tile(jnp.zeros((8, dim), jnp.float32)), want_2b, f"{sublanes}x{lanes} f32 {dim}")
+          self.assertFalse(can_tile(jnp.zeros((8, dim), _E4M3), quantized=False), f"{sublanes}x{lanes} raw fp8 {dim}")
+          self.assertEqual(
+              can_tile(jnp.zeros((8, dim), _E4M3), quantized=True), want_2b, f"{sublanes}x{lanes} qfp8 {dim}"
+          )
     self.assertFalse(can_tile(jnp.zeros((8,), jnp.bfloat16)))
     self.assertFalse(can_tile(jnp.zeros((8, 8, 128), jnp.bfloat16)))
+
+  def test_ra2a_3d_tile_shape_fallback(self):
+    for err in (ValueError("cpu"), RuntimeError("no tpu"), AttributeError("missing"), TypeError("bad")):
+      with mock.patch.object(moe, "pltpu", types.SimpleNamespace(get_tpu_info=mock.Mock(side_effect=err))):
+        self.assertEqual(moe._ra2a_3d_tile_shape(), (8, 128))  # pylint: disable=protected-access
+    for fake in (self._fake_pltpu(0, 128), self._fake_pltpu(16, 0), self._fake_pltpu(-8, 128), None):
+      with mock.patch.object(moe, "pltpu", fake):
+        self.assertEqual(moe._ra2a_3d_tile_shape(), (8, 128))  # pylint: disable=protected-access
+    for chip in (pltpu.ChipVersion.TPU_V6E, pltpu.ChipVersion.TPU_7X):
+      real_info = pltpu.get_tpu_info_for_chip(chip, 1)
+      with mock.patch.object(moe, "pltpu", types.SimpleNamespace(get_tpu_info=lambda i=real_info: i)):
+        self.assertEqual(moe._ra2a_3d_tile_shape(), (8, 128))  # pylint: disable=protected-access
+    with mock.patch.object(moe, "pltpu", None):
+      np.testing.assert_array_equal(np.asarray(moe._invert_permutation(jnp.array([2, 0, 1]))), [1, 2, 0])  # pylint: disable=protected-access
+
+  def test_ra2a_maybe_quantized_tiling_shape(self):
+    routing = (jnp.zeros((_NUM_SHARDS,), jnp.int32),) * 4
+    rowwise = moe._parse_a2a_quant_method("rowwise", _E4M3)  # pylint: disable=protected-access
+    for tile, dim, spec, want in (
+        ((8, 128), 7168, None, [(8, 56, 128)]),
+        ((16, 128), 7168, None, [(8, 7168)]),
+        ((16, 128), 7168, rowwise, [(8, 7168), (8,)]),
+        ((16, 128), 8192, rowwise, [(8, 64, 128), (8,)]),
+        ((8, 256), 4096, None, [(8, 16, 256)]),
+        ((8, 256), 4096, rowwise, [(8, 16, 256), (8,)]),
+    ):
+      x = jnp.zeros((8, dim), jnp.bfloat16)
+      with mock.patch.object(moe, "pltpu", self._fake_pltpu(*tile)):
+        jaxpr = jax.make_jaxpr(
+            lambda u, s=spec: moe._ra2a_maybe_quantized(u, jnp.zeros_like(u), *routing, "expert", s),  # pylint: disable=protected-access
+            axis_env=[("expert", _NUM_SHARDS)],
+        )(x).jaxpr
+      self.assertEqual([e.invars[0].aval.shape for e in jaxpr.eqns if e.primitive.name == "ragged_all_to_all"], want)
 
   @parameterized.named_parameters(
       ("normal", [3, 4, 2, 5], [2, 4, 1, 3]),
@@ -702,12 +751,12 @@ class QuantizedA2aTpuTest(parameterized.TestCase):
 
   @pytest.mark.tpu_only
   @parameterized.product(
-      dim=(512, 640, 1024, 2048),
+      dim=(512, 640, 1024, 2048, 7168),
       dtype=(jnp.bfloat16, jnp.float32),
       methods=(("", ""), ("rowwise", "rowwise"), ("fixed,8", "fixed,1")),
   )
   def test_rank3_eligibility_and_bit_exactness(self, dim, dtype, methods):
-    """Rank-3 `[M, D//128, 128]` tiling activates iff `D % 1024 == 0` and is bit-exact with rank-2."""
+    """Rank-3 `[M, D//lanes, lanes]` tiling activates iff `D % (sublanes * lanes) == 0` and is bit-exact with rank-2."""
     _, routing, _, _ = self._inputs(dtype, False)
     shape = (_NUM_SHARDS * self.ROWS, dim)
     x, ct = (_spread_rows(jax.random.PRNGKey(seed), shape, dtype) for seed in (10, 11))
@@ -742,8 +791,10 @@ class QuantizedA2aTpuTest(parameterized.TestCase):
 
     fn = make_fn()
     lowered_text = fn.lower(x, ct, *routing).as_text()
-    want_rank = 3 if dim % 1024 == 0 else 2
-    rank3_shape = f"tensor<{self.ROWS}x{dim // 128}x128x"
+    info = pltpu.get_tpu_info()
+    sublanes, lanes = info.num_sublanes, info.num_lanes
+    want_rank = 3 if dim % (sublanes * lanes) == 0 else 2
+    rank3_shape = f"tensor<{self.ROWS}x{dim // lanes}x{lanes}x"
     expected_shape = rank3_shape if want_rank == 3 else f"tensor<{self.ROWS}x{dim}x"
     self.assertIn(expected_shape, lowered_text, f"dim={dim}, dtype={dtype}, methods={methods}")
     if want_rank == 2:
