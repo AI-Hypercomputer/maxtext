@@ -307,7 +307,8 @@ def apply_tpu_v4_rl_patches():
       num_p, ps, kh2p, kp, d_pad = kv_cache.shape
       m_seqs = kv_lens.shape[0]
       pps = page_indices.shape[0] // m_seqs
-      if use_causal_mask and q_scale is None and queries.shape[-1] == d_pad:
+      use_xla_rpa = os.environ.get("TPU_V4_RPA_XLA", "0") == "1" or ps > 16
+      if not use_xla_rpa and use_causal_mask and q_scale is None and queries.shape[-1] == d_pad:
         try:
           kv_pages = kv_cache.reshape(num_p, ps, kh2p * kp, d_pad)
           need_q_rep = queries.shape[1] % 2 == 1
