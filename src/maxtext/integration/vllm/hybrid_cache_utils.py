@@ -346,6 +346,7 @@ def _qwen_gdn_layer_kinds(cfg: Any) -> list[str]:
 _HYBRID_DECODER_BLOCKS = {
     "qwen3_next": (_qwen_gdn_layer_kinds, build_qwen_gdn_cache_layout),
     "qwen3_5": (_qwen_gdn_layer_kinds, build_qwen_gdn_cache_layout),
+    "olmoe3": (_qwen_gdn_layer_kinds, build_qwen_gdn_cache_layout),
 }
 
 
