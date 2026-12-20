@@ -134,11 +134,35 @@ main{max-width:1200px;margin:0 auto;padding:16px 20px 60px}
 .issue-desc strong{color:var(--ink);font-weight:600}
 .th-tooltip{position:absolute;opacity:0;pointer-events:none;transition:opacity .15s ease;background:#090D16;border:1px solid #334155;border-radius:10px;padding:12px 16px;box-shadow:0 10px 25px -5px rgba(0,0,0,0.8);z-index:50;min-width:210px}
 
+
+/* Phase 2: Review Agent tab */
+.nav-tabs{display:inline-flex;background:var(--elevated);border:1px solid var(--border);border-radius:10px;padding:3px;gap:3px}
+.nav-tab{appearance:none;border:0;background:transparent;color:var(--ink2);font:600 13px/1 var(--font);padding:7px 14px;border-radius:7px;cursor:pointer;transition:all .15s}
+.nav-tab:hover{color:var(--ink)}
+.nav-tab.on{background:#FFFFFF;color:var(--ink);box-shadow:0 1px 3px rgba(15,23,42,0.12)}
+.rev-kpis{display:grid;grid-template-columns:repeat(6,1fr);gap:12px;margin-bottom:16px}
+@media(max-width:1050px){.rev-kpis{grid-template-columns:repeat(3,1fr)}}
+@media(max-width:600px){.rev-kpis{grid-template-columns:repeat(2,1fr)}}
+.rev-bar-row{display:grid;grid-template-columns:165px 1fr 78px;align-items:center;gap:10px;padding:5px 0;font-size:13px}
+.rev-bar-track{background:var(--elevated);height:12px;border-radius:4px;overflow:hidden}
+.rev-bar-fill{height:100%;border-radius:4px}
+.rev-table{width:100%;border-collapse:collapse;font-size:13px}
+.rev-table th{text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);font-weight:600;padding:8px 10px;border-bottom:1px solid var(--grid);white-space:nowrap}
+.rev-table td{padding:7px 10px;border-bottom:1px solid var(--grid);vertical-align:middle}
+.rev-table tr:last-child td{border-bottom:0}
+.rev-table tr:hover{background:var(--elevated)}
+.rev-link{color:var(--accent);text-decoration:none;font-weight:600}
+.rev-link:hover{text-decoration:underline}
+
 </style>
 
 <header>
 <div class="hwrap">
 <div class="brand"><span class="sdot" id="hdot" style="background:var(--good)"></span><b>MaxText CI Pulse</b><span class="tag">AI-Hypercomputer/maxtext</span></div>
+<nav class="nav-tabs" aria-label="Dashboard views">
+<button type="button" class="nav-tab on" data-page="ci" onclick="switchPage('ci')">CI Health</button>
+<button type="button" class="nav-tab" data-page="reviews" onclick="switchPage('reviews')">Review Agent</button>
+</nav>
 <div class="filters">
 <select id="date-range" onchange="if(this.value==='custom'){$('#date-custom').style.display='flex';this.style.display='none'}else{setRange()}"><option value="7">Last 7 days</option><option value="14" selected>Last 14 days</option><option value="30">Last 30 days</option><option value="90">Last 90 days</option><option value="custom">Custom range…</option></select>
 <div id="date-custom" style="display:none;align-items:center;gap:6px">
@@ -205,6 +229,7 @@ main{max-width:1200px;margin:0 auto;padding:16px 20px 60px}
 <div class="card gradient-hero"><div class="ct" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap"><span>Flaky jobs and tests</span><div id="flaky-mode-bar" style="display:flex;gap:6px;flex-wrap:wrap;font-weight:400"></div></div>
 <div id="flaky"></div></div>
 </div><!-- /page-main -->
+<div id="page-reviews" style="display:none"></div>
 
 </main>
 
@@ -3380,7 +3405,7 @@ function renderHdot(){const hd=$('#hdot');if(!hd)return;const c0=getWindows().cu
 // Zoom seams: the charts zoom by dragging, and these let a test drive the same state.
 function tlZoomTo(a,b){const n=getWindows().current.length;TL_ZOOM={a:Math.max(0,a),b:Math.min(n-1,b)};renderTimeline()}
 function devZoomTo(a,b){const n=getWindows().current.length;DEV_ZOOM={a:Math.max(0,Math.min(a,n-1)),b:Math.max(0,Math.min(b,n-1))};renderDevLines()}
-function renderAll(){updateFilterStatus();renderHdot();renderInsights();renderWorker();renderTimeline();renderDevLines();renderFlaky()}
+function renderAll(){updateFilterStatus();renderHdot();renderInsights();renderWorker();renderTimeline();renderDevLines();renderFlaky();renderReviews()}
 
 // ==========================================================================
 // REAL DATA
@@ -3925,9 +3950,11 @@ function showFreshness(meta){
 
 async function boot(){
   try{
-    const views=await loadViews(VIEWS_BASE);
+    const [views,rev]=await Promise.all([loadViews(VIEWS_BASE),loadReviews(REVIEWS_BASE)]);
+    REVIEWS=rev.rows||[];REVIEWS_META=rev.meta||null;
     applyModel(adaptViews(views),views.meta&&views.meta.generated_at);
     showFreshness(views.meta);
+    switchPage(ACTIVE_PAGE);
     renderAll();
   }catch(err){
     showDataError(err);
@@ -3938,4 +3965,424 @@ async function boot(){
 // the sample data that is already in this file. Nothing sets this flag on the
 // published page.
 if(window.__CI_PULSE_MOCK__){renderAll()}else{boot()}
+
+// ==========================================================================
+// PHASE 2: REVIEW AGENT TAB (reads reviews/meta.json + reviews-YYYY-MM.json)
+// ==========================================================================
+const REVIEWS_BASE='reviews/';
+let REVIEWS=[];
+let REVIEWS_META=null;
+let ACTIVE_PAGE=(location.hash==='#reviews')?'reviews':'ci';
+
+async function loadReviews(base){
+  try{
+    const meta=await fetch(base+'meta.json',{cache:'no-cache'}).then(r=>r&&r.ok?r.json():null).catch(()=>null);
+    if(!meta||!meta.groups||!meta.groups.reviews)return{meta:null,rows:[]};
+    const months=meta.groups.reviews.months||[];
+    const files=await Promise.all(months.map(m=>fetch(`${base}reviews-${m}.json`,{cache:'no-cache'}).then(r=>r&&r.ok?r.json():null).catch(()=>null)));
+    const rows=[];
+    files.forEach(file=>{
+      const tbl=file&&file.tables&&file.tables.reviews;
+      if(tbl)rows.push(...rowsOf(tbl));
+    });
+    return{meta,rows};
+  }catch(_e){
+    return{meta:null,rows:[]};
+  }
+}
+
+function switchPage(page){
+  ACTIVE_PAGE=(page==='reviews')?'reviews':'ci';
+  document.querySelectorAll('.nav-tab').forEach(b=>b.classList.toggle('on',b.dataset.page===ACTIVE_PAGE));
+  const mainEl=document.getElementById('page-main');
+  const revEl=document.getElementById('page-reviews');
+  const insEl=document.getElementById('insights-host');
+  const hsub=document.querySelector('.hsub');
+  const hwChips=document.querySelectorAll('.filters .fchip[data-hw]');
+  const hwSep=document.querySelector('.filters > span');
+  const isRev=ACTIVE_PAGE==='reviews';
+  if(mainEl)mainEl.style.display=isRev?'none':'';
+  if(insEl)insEl.style.display=isRev?'none':'';
+  if(hsub)hsub.style.display=isRev?'none':'';
+  hwChips.forEach(c=>c.style.display=isRev?'none':'');
+  if(hwSep)hwSep.style.display=isRev?'none':'';
+  if(revEl)revEl.style.display=isRev?'':'none';
+  if(history.replaceState){history.replaceState(null,'',isRev?'#reviews':'#ci')}
+  if(isRev)renderReviews();
+}
+
+function revPct(arr,p){
+  if(!arr.length)return null;
+  const s=arr.slice().sort((a,b)=>a-b);
+  const idx=(s.length-1)*p,lo=Math.floor(idx),hi=Math.min(lo+1,s.length-1);
+  return s[lo]+(s[hi]-s[lo])*(idx-lo);
+}
+function fmtDur(sec){
+  if(sec==null||isNaN(sec))return '—';
+  const m=sec/60;
+  return m>=1?m.toFixed(1)+'m':Math.round(sec)+'s';
+}
+function fmtTok(n){
+  if(n==null||isNaN(n))return '—';
+  if(n>=1e9)return (n/1e9).toFixed(2)+'B';
+  if(n>=1e6)return (n/1e6).toFixed(1)+'M';
+  if(n>=1e3)return (n/1e3).toFixed(1)+'K';
+  return String(n);
+}
+
+function showRevTip(html,e){
+  const t=document.getElementById('tip');
+  if(!t)return;
+  t.innerHTML=html;
+  t.style.display='block';
+  moveTip(e);
+}
+function hideRevTip(){
+  const t=document.getElementById('tip');
+  if(t)t.style.display='none';
+}
+
+function renderReviews(){
+  const host=document.getElementById('page-reviews');
+  if(!host||ACTIVE_PAGE!=='reviews')return;
+  const R=getRange();
+  if(!REVIEWS.length){
+    host.innerHTML=`<div class="card"><div class="ct">Review Agent · ${esc(R.label)}</div>
+      <div style="color:var(--muted);font-size:13px">Review metrics have not been published yet (<code>reviews/meta.json</code>).</div></div>`;
+    return;
+  }
+  const rows=REVIEWS.filter(r=>{
+    const d=r.created_at?new Date(r.created_at):null;
+    return d&&!isNaN(d)&&R.has(d);
+  });
+  if(!rows.length){
+    host.innerHTML=`<div class="card"><div class="ct">Review Agent · ${esc(R.label)}</div>
+      <div style="color:var(--muted);font-size:13px">No review runs found ${esc(R.inRange)}. Try selecting Last 30 days.</div></div>`;
+    return;
+  }
+
+  const cOut=dict({posted:0,partial:0,succeeded_no_telemetry:0,failed:0,not_posted:0,cancelled:0,skipped:0});
+  const cStage=dict();
+  const cType=dict();
+  const cVerdict=dict({fixed:0,still_open:0,disputed_accept:0,disputed_reject:0});
+  let retrySaves=0,firstAttemptFails=0,inlineSum=0,inlineN=0;
+  let tokPrompt=0,tokCached=0,tokTotal=0,telCount=0;
+  const postedJobSecs=[],allJobSecs=[];
+
+  rows.forEach(r=>{
+    const o=r.outcome||'unknown';
+    const isPartial=(o==='posted'&&r.partial===true)||o==='partial';
+    if(isPartial)cOut.partial++;
+    else cOut[o]=(cOut[o]||0)+1;
+    if(r.failure_stage)cStage[r.failure_stage]=(cStage[r.failure_stage]||0)+1;
+    if(r.first_failure_type){
+      cType[r.first_failure_type]=(cType[r.first_failure_type]||0)+1;
+      firstAttemptFails++;
+      if(o==='posted'||isPartial)retrySaves++;
+    }
+    if(r.job_seconds!=null){
+      allJobSecs.push(r.job_seconds);
+      if(o==='posted'||isPartial)postedJobSecs.push(r.job_seconds);
+    }
+    if(r.inline_comments!=null&&(o==='posted'||isPartial)){
+      inlineSum+=r.inline_comments;inlineN++;
+    }
+    if(r.tokens_total!=null){
+      telCount++;
+      tokTotal+=r.tokens_total||0;
+      tokPrompt+=r.tokens_prompt||0;
+      tokCached+=r.tokens_cached||0;
+    }
+    if(r.v_fixed)cVerdict.fixed+=r.v_fixed;
+    if(r.v_still_open)cVerdict.still_open+=r.v_still_open;
+    if(r.v_disputed_accept)cVerdict.disputed_accept+=r.v_disputed_accept;
+    if(r.v_disputed_reject)cVerdict.disputed_reject+=r.v_disputed_reject;
+  });
+
+  const total=rows.length;
+  const noPost=(cOut.failed||0)+(cOut.not_posted||0);
+  const attempted=total-(cOut.skipped||0)-(cOut.cancelled||0);
+  const noPostRate=total?noPost/total*100:0;
+  const noPostExclRate=attempted?noPost/attempted*100:0;
+  const medJob=revPct(postedJobSecs,0.5),p90Job=revPct(postedJobSecs,0.9);
+  const avgInline=inlineN?(inlineSum/inlineN).toFixed(2):'—';
+  const cacheHit=tokPrompt?(tokCached/tokPrompt*100).toFixed(1)+'%':'—';
+  const targetMet=noPostRate<5;
+  const revFresh=REVIEWS_META&&REVIEWS_META.generated_at?` · Updated ${stamp(REVIEWS_META.generated_at)} UTC`:'';
+
+  let html=`<div class="card hero">
+    <div class="ct" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+      <span>Gemini PR Review Agent · ${esc(R.label)}${esc(revFresh)}</span>
+      <span class="chip ${targetMet?'pass':'fail'}">${targetMet?'Within <5% no-post target':'Above 5% no-post target ('+noPostRate.toFixed(1)+'%)'}</span>
+    </div>
+    <div style="font-size:13px;color:var(--ink2);margin-bottom:12px">Tracks reliability, latency, and token efficiency of the GitHub Gemini PR review bot against the &lt;5% no-post failure target.</div>
+    <div class="rev-kpis">
+      <div class="dtile">
+        <div class="dtile-head"><span class="dtile-name">Review Runs</span></div>
+        <div class="dtile-val">${total}</div>
+        <div class="dtile-row">${cOut.posted} posted${cOut.partial?' · '+cOut.partial+' partial':''}${cOut.succeeded_no_telemetry?' · '+cOut.succeeded_no_telemetry+' pre-tel':''}</div>
+      </div>
+      <div class="dtile ${targetMet?'':'alert'}">
+        <div class="dtile-head"><span class="dtile-name">No-Post Failure</span></div>
+        <div class="dtile-val" style="color:${targetMet?'var(--good)':'var(--crit)'}">${noPostRate.toFixed(1)}%</div>
+        <div class="dtile-row">${noPost}/${total} (${noPostExclRate.toFixed(1)}% excl. cancel)</div>
+      </div>
+      <div class="dtile">
+        <div class="dtile-head"><span class="dtile-name">Retry Saves</span></div>
+        <div class="dtile-val" style="color:var(--accent)">${retrySaves}</div>
+        <div class="dtile-row">of ${firstAttemptFails} 1st-attempt fails</div>
+      </div>
+      <div class="dtile">
+        <div class="dtile-head"><span class="dtile-name">Posted Latency</span></div>
+        <div class="dtile-val">${fmtDur(medJob)}</div>
+        <div class="dtile-row">median · p90 ${fmtDur(p90Job)}</div>
+      </div>
+      <div class="dtile">
+        <div class="dtile-head"><span class="dtile-name">Inline / Review</span></div>
+        <div class="dtile-val">${avgInline}</div>
+        <div class="dtile-row">${inlineSum} comments (${inlineN} runs)</div>
+      </div>
+      <div class="dtile">
+        <div class="dtile-head"><span class="dtile-name">Token Cache Hit</span></div>
+        <div class="dtile-val" style="color:var(--good)">${cacheHit}</div>
+        <div class="dtile-row">${fmtTok(tokTotal)} total (${telCount} runs)</div>
+      </div>
+    </div>
+  </div>`;
+
+  const byDay=dict();
+  rows.forEach(r=>{
+    const d=r.day||(r.created_at||'').slice(0,10);
+    if(!byDay[d])byDay[d]={day:d,posted:0,partial:0,succeeded_no_telemetry:0,failed:0,cancelled:0,total:0,tokCached:0,tokFresh:0,tokOut:0};
+    const b=byDay[d];
+    b.total++;
+    const o=r.outcome||'failed';
+    const isPartial=(o==='posted'&&r.partial===true)||o==='partial';
+    if(isPartial)b.partial++;
+    else if(o==='posted')b.posted++;
+    else if(o==='succeeded_no_telemetry')b.succeeded_no_telemetry++;
+    else if(o==='cancelled')b.cancelled++;
+    else b.failed++;
+    if(r.tokens_total!=null){
+      const c=r.tokens_cached||0,p=r.tokens_prompt||0;
+      b.tokCached+=c;
+      b.tokFresh+=Math.max(0,p-c);
+      b.tokOut+=(r.tokens_thoughts||0)+(r.tokens_candidates||0);
+    }
+  });
+  const days=Object.keys(byDay).sort().map(k=>byDay[k]);
+  const maxDay=Math.max(1,...days.map(d=>d.total));
+  const W=1120,H=230,PL=44,PR=48,PT=18,PB=34;
+  const cw=W-PL-PR,ch=H-PT-PB;
+  const step=cw/Math.max(1,days.length);
+  const bw=Math.max(8,Math.min(28,step*0.68));
+  const yCount=v=>PT+ch-(v/maxDay)*ch;
+  const yRate=pct=>PT+ch-(Math.min(100,pct)/100)*ch;
+
+  let svg=`<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block">`;
+  [0,0.25,0.5,0.75,1].forEach(f=>{
+    const y=PT+ch*(1-f);
+    svg+=`<line x1="${PL}" y1="${y}" x2="${W-PR}" y2="${y}" stroke="var(--grid)" stroke-width="1"/>`;
+    svg+=`<text x="${PL-8}" y="${y+4}" text-anchor="end" style="font:11px var(--mono);fill:var(--muted)">${Math.round(maxDay*f)}</text>`;
+    svg+=`<text x="${W-PR+8}" y="${y+4}" text-anchor="start" style="font:11px var(--mono);fill:var(--crit)">${Math.round(f*100)}%</text>`;
+  });
+  const y5=yRate(5);
+  svg+=`<line x1="${PL}" y1="${y5}" x2="${W-PR}" y2="${y5}" stroke="var(--good)" stroke-width="1.5" stroke-dasharray="5 4"/>`;
+  svg+=`<text x="${W-PR-4}" y="${y5-4}" text-anchor="end" style="font:600 10px var(--mono);fill:var(--good)">5% target</text>`;
+
+  const ratePts=[];
+  const segColors=[['posted','#16A34A'],['partial','#0EA5E9'],['succeeded_no_telemetry','#94A3B8'],['cancelled','#F59E0B'],['failed','#DC2626']];
+  days.forEach((d,i)=>{
+    const cx=PL+i*step+step/2,x=cx-bw/2;
+    let acc=0;
+    segColors.forEach(([key,col])=>{
+      const val=d[key]||0;if(!val)return;
+      const yTop=yCount(acc+val),yBot=yCount(acc);
+      svg+=`<rect x="${x.toFixed(1)}" y="${yTop.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1,yBot-yTop).toFixed(1)}" fill="${col}" rx="1.5"/>`;
+      acc+=val;
+    });
+    const fr=d.total?d.failed/d.total*100:0;
+    ratePts.push(`${cx.toFixed(1)},${yRate(fr).toFixed(1)}`);
+    const stride=days.length>22?3:(days.length>12?2:1);
+    if(i%stride===0||i===days.length-1){
+      svg+=`<text x="${cx.toFixed(1)}" y="${H-10}" text-anchor="middle" style="font:11px var(--mono);fill:var(--muted)">${esc(d.day.slice(5))}</text>`;
+    }
+    const tipHtml=`<div class="th">${esc(d.day)} (UTC)</div>`+
+      `<div class="trow"><span>Posted</span><span class="tv" style="color:var(--good)">${d.posted}</span></div>`+
+      (d.partial?`<div class="trow"><span>Partial</span><span class="tv" style="color:var(--accent)">${d.partial}</span></div>`:'')+
+      (d.succeeded_no_telemetry?`<div class="trow"><span>Pre-telemetry OK</span><span class="tv">${d.succeeded_no_telemetry}</span></div>`:'')+
+      `<div class="trow"><span>Failed</span><span class="tv" style="color:var(--crit)">${d.failed} (${fr.toFixed(1)}%)</span></div>`+
+      `<div class="trow"><span>Cancelled</span><span class="tv" style="color:var(--warn)">${d.cancelled}</span></div>`+
+      `<div class="trow"><span>Total</span><span class="tv">${d.total}</span></div>`;
+    svg+=`<rect x="${(PL+i*step).toFixed(1)}" y="${PT}" width="${step.toFixed(1)}" height="${ch}" fill="transparent" style="cursor:pointer" onmousemove="showRevTip(${jsArg(tipHtml)},event)" onmouseleave="hideRevTip()"/>`;
+  });
+  if(ratePts.length>1){
+    svg+=`<polyline points="${ratePts.join(' ')}" fill="none" stroke="#DC2626" stroke-width="2" stroke-linejoin="round" style="pointer-events:none"/>`;
+  }
+  svg+='</svg>';
+
+  html+=`<div class="card gradient-hero">
+    <div class="ct">Daily Review Outcomes &amp; No-Post Failure Rate (UTC)</div>
+    <div style="font-size:13px;color:var(--ink2);margin-bottom:10px">Daily review volume by outcome (bars, left axis) and no-post failure rate (red line, right axis). Hover any day for counts; aim to keep the red line below the dashed 5% target.</div>
+    <div class="leg">
+      <span><i style="background:#16A34A"></i>Posted</span>
+      <span><i style="background:#0EA5E9"></i>Partial</span>
+      <span><i style="background:#94A3B8"></i>Succeeded (pre-telemetry)</span>
+      <span><i style="background:#F59E0B"></i>Cancelled</span>
+      <span><i style="background:#DC2626"></i>Failed</span>
+      <span style="color:#DC2626;font-weight:600">━━ Failure rate % (right axis)</span>
+    </div>
+    ${svg}
+  </div>`;
+
+  const stageEntries=Object.entries(cStage).sort((a,b)=>b[1]-a[1]);
+  const maxStage=Math.max(1,...stageEntries.map(e=>e[1]));
+  const typeEntries=Object.entries(cType).sort((a,b)=>b[1]-a[1]);
+  const maxType=Math.max(1,...typeEntries.map(e=>e[1]));
+  const stageColors=dict({review:'#DC2626',startup:'#991B1B',dispatch:'#EA580C',cancelled:'#F59E0B'});
+  const typeLabels=dict({unavailable:'unavailable (503)',timed_out:'timed_out (20m cap)',other:'other',rate_limited:'rate_limited (429)',network_error:'network_error'});
+
+  let failHtml='<div style="font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;margin-bottom:6px">By Failure Stage (all non-success runs)</div>';
+  stageEntries.forEach(([k,v])=>{
+    failHtml+=`<div class="rev-bar-row">
+      <span class="mono">${esc(k)}</span>
+      <div class="rev-bar-track"><div class="rev-bar-fill" style="width:${(v/maxStage*100).toFixed(1)}%;background:${stageColors[k]||'#DC2626'}"></div></div>
+      <span class="mono" style="text-align:right">${v}</span>
+    </div>`;
+  });
+  failHtml+='<div style="font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;margin:14px 0 6px">First-Attempt Failure Type (with telemetry)</div>';
+  if(typeEntries.length){
+    typeEntries.forEach(([k,v])=>{
+      failHtml+=`<div class="rev-bar-row">
+        <span class="mono">${esc(typeLabels[k]||k)}</span>
+        <div class="rev-bar-track"><div class="rev-bar-fill" style="width:${(v/maxType*100).toFixed(1)}%;background:#8B5CF6"></div></div>
+        <span class="mono" style="text-align:right">${v}</span>
+      </div>`;
+    });
+  }else{
+    failHtml+='<div style="color:var(--muted);font-size:12px">No telemetry failures in range.</div>';
+  }
+
+  const buckets=[
+    {label:'< 2 min',min:0,max:120,n:0,col:'#16A34A'},
+    {label:'2 – 5 min',min:120,max:300,n:0,col:'#22C55E'},
+    {label:'5 – 10 min',min:300,max:600,n:0,col:'#0EA5E9'},
+    {label:'10 – 15 min',min:600,max:900,n:0,col:'#F59E0B'},
+    {label:'15 – 20 min',min:900,max:1200,n:0,col:'#F97316'},
+    {label:'20+ min (cap)',min:1200,max:Infinity,n:0,col:'#DC2626'},
+  ];
+  allJobSecs.forEach(s=>{const b=buckets.find(x=>s>=x.min&&s<x.max);if(b)b.n++});
+  const maxB=Math.max(1,...buckets.map(b=>b.n));
+  let latHtml='<div style="font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;margin-bottom:6px">Job Duration Distribution (all runs with timing)</div>';
+  buckets.forEach(b=>{
+    latHtml+=`<div class="rev-bar-row">
+      <span class="mono">${esc(b.label)}</span>
+      <div class="rev-bar-track"><div class="rev-bar-fill" style="width:${(b.n/maxB*100).toFixed(1)}%;background:${b.col}"></div></div>
+      <span class="mono" style="text-align:right">${b.n}</span>
+    </div>`;
+  });
+  const totV=cVerdict.fixed+cVerdict.still_open+cVerdict.disputed_accept+cVerdict.disputed_reject;
+  latHtml+=`<div style="font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;margin:14px 0 6px">Thread Follow-up Verdicts (${totV} total)</div>`;
+  latHtml+=`<div style="display:flex;gap:8px;flex-wrap:wrap">
+    <span class="chip pass">fixed: ${cVerdict.fixed}</span>
+    <span class="chip flaky">still_open: ${cVerdict.still_open}</span>
+    <span class="chip new">disputed_accept: ${cVerdict.disputed_accept}</span>
+    <span class="chip fail">disputed_reject: ${cVerdict.disputed_reject}</span>
+  </div>`;
+
+  html+=`<div class="grid2">
+    <div class="card"><div class="ct">Failure Breakdown</div><div style="font-size:13px;color:var(--ink2);margin-bottom:10px">Where non-success runs stopped (dispatch/startup before review vs. inside review) and first-attempt error types (503/429 retry once).</div>${failHtml}</div>
+    <div class="card"><div class="ct">Latency &amp; Thread Verdicts</div><div style="font-size:13px;color:var(--ink2);margin-bottom:10px">Job duration distribution (red 20+ min bars hit the single-attempt timeout cap) and how earlier bot threads resolved on follow-up pushes.</div>${latHtml}</div>
+  </div>`;
+
+  const tokDays=days.filter(d=>d.tokCached+d.tokFresh+d.tokOut>0);
+  let tokSvg='';
+  if(tokDays.length){
+    const maxTok=Math.max(1,...tokDays.map(d=>d.tokCached+d.tokFresh+d.tokOut));
+    const TW=1120,TH=150,TPL=56,TPR=16,TPT=12,TPB=28;
+    const tcw=TW-TPL-TPR,tch=TH-TPT-TPB;
+    const tstep=tcw/tokDays.length,tbw=Math.max(8,Math.min(30,tstep*0.68));
+    const ty=v=>TPT+tch-(v/maxTok)*tch;
+    tokSvg=`<svg viewBox="0 0 ${TW} ${TH}" style="width:100%;height:auto;display:block">`;
+    [0,0.5,1].forEach(f=>{
+      const y=TPT+tch*(1-f);
+      tokSvg+=`<line x1="${TPL}" y1="${y}" x2="${TW-TPR}" y2="${y}" stroke="var(--grid)" stroke-width="1"/>`;
+      tokSvg+=`<text x="${TPL-8}" y="${y+4}" text-anchor="end" style="font:11px var(--mono);fill:var(--muted)">${fmtTok(maxTok*f)}</text>`;
+    });
+    tokDays.forEach((d,i)=>{
+      const cx=TPL+i*tstep+tstep/2,x=cx-tbw/2;
+      let acc=0;
+      [['tokCached','#38BDF8'],['tokFresh','#3B82F6'],['tokOut','#8B5CF6']].forEach(([k,col])=>{
+        const v=d[k]||0;if(!v)return;
+        const y1=ty(acc+v),y2=ty(acc);
+        tokSvg+=`<rect x="${x.toFixed(1)}" y="${y1.toFixed(1)}" width="${tbw.toFixed(1)}" height="${Math.max(1,y2-y1).toFixed(1)}" fill="${col}" rx="1.5"/>`;
+        acc+=v;
+      });
+      const stride=tokDays.length>18?2:1;
+      if(i%stride===0||i===tokDays.length-1){
+        tokSvg+=`<text x="${cx.toFixed(1)}" y="${TH-8}" text-anchor="middle" style="font:11px var(--mono);fill:var(--muted)">${esc(d.day.slice(5))}</text>`;
+      }
+      const tipHtml=`<div class="th">${esc(d.day)} Tokens</div>`+
+        `<div class="trow"><span>Cached</span><span class="tv">${fmtTok(d.tokCached)}</span></div>`+
+        `<div class="trow"><span>Fresh Prompt</span><span class="tv">${fmtTok(d.tokFresh)}</span></div>`+
+        `<div class="trow"><span>Thoughts + Output</span><span class="tv">${fmtTok(d.tokOut)}</span></div>`+
+        `<div class="trow"><span>Total</span><span class="tv">${fmtTok(d.tokCached+d.tokFresh+d.tokOut)}</span></div>`;
+      tokSvg+=`<rect x="${(TPL+i*tstep).toFixed(1)}" y="${TPT}" width="${tstep.toFixed(1)}" height="${tch}" fill="transparent" style="cursor:pointer" onmousemove="showRevTip(${jsArg(tipHtml)},event)" onmouseleave="hideRevTip()"/>`;
+    });
+    tokSvg+='</svg>';
+  }else{
+    tokSvg='<div style="color:var(--muted);font-size:13px">No token telemetry in selected range.</div>';
+  }
+
+  const failedRows=rows.filter(r=>r.outcome==='failed'||r.outcome==='not_posted').slice().reverse().slice(0,25);
+  let tblHtml='';
+  if(failedRows.length){
+    tblHtml=`<div style="overflow-x:auto"><table class="rev-table"><thead><tr>
+      <th>Time (UTC)</th><th>PR</th><th>Stage</th><th>1st Failure Type</th><th>CLI (429 / API / Tool)</th><th>Duration</th><th>Run</th>
+    </tr></thead><tbody>`;
+    failedRows.forEach(r=>{
+      const prCell=r.pr?`<a class="rev-link mono" href="${safeUrl('https://github.com/AI-Hypercomputer/maxtext/pull/'+r.pr)}" target="_blank" rel="noopener">#${esc(r.pr)}</a>`:'<span style="color:var(--muted)">—</span>';
+      let cliCell='<span style="color:var(--muted)">—</span>';
+      if(r.cli_attempts_count!=null){
+        const bits=[];
+        if(r.cli_api_429)bits.push(r.cli_api_429+'×429');
+        if(r.cli_api_seconds!=null||r.cli_tool_seconds!=null)bits.push(`${Math.round(r.cli_api_seconds||0)}s API / ${Math.round(r.cli_tool_seconds||0)}s tool`);
+        if(r.cli_last_event)bits.push(r.cli_last_event);
+        cliCell=`<span class="mono">${esc(bits.join(' · ')||'—')}</span>`;
+      }
+      tblHtml+=`<tr>
+        <td class="mono">${esc(stamp(r.created_at))}</td>
+        <td>${prCell}</td>
+        <td><span class="chip fail">${esc(r.failure_stage||'unknown')}</span></td>
+        <td class="mono">${esc(r.first_failure_type||'no telemetry')}</td>
+        <td>${cliCell}</td>
+        <td class="mono">${fmtDur(r.job_seconds)}</td>
+        <td><a class="rev-link mono" href="${safeUrl(r.html_url)}" target="_blank" rel="noopener">Run ↗</a></td>
+      </tr>`;
+    });
+    tblHtml+='</tbody></table></div>';
+  }else{
+    tblHtml='<div style="color:var(--good);font-size:13px">No failed review runs in this range.</div>';
+  }
+
+  html+=`<div class="card">
+    <div class="ct">Daily Token Usage (runs with telemetry)</div>
+    <div style="font-size:13px;color:var(--ink2);margin-bottom:10px">Daily Gemini tokens for runs with telemetry. High cached-prompt share reduces latency and cost; fresh-prompt spikes usually indicate cache misses or large PRs.</div>
+    <div class="leg">
+      <span><i style="background:#38BDF8"></i>Cached prompt</span>
+      <span><i style="background:#3B82F6"></i>Fresh prompt</span>
+      <span><i style="background:#8B5CF6"></i>Thoughts + output</span>
+    </div>
+    ${tokSvg}
+  </div>`;
+
+  html+=`<div class="card">
+    <div class="ct">Recent Failed Review Runs (latest ${failedRows.length} of ${noPost})</div>
+    <div style="font-size:13px;color:var(--ink2);margin-bottom:10px">Latest runs that posted no review. Click a PR or Run link to inspect GitHub Actions logs directly.</div>
+    ${tblHtml}
+  </div>`;
+
+  host.innerHTML=html;
+}
+
 </script>
