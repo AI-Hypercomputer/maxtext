@@ -937,6 +937,7 @@ class TargetFreeConversionTest(unittest.TestCase):
         inhomogeneous_layer_cycle_interval=2,
         num_decoder_layers=6,
         prefuse_moe_weights=True,
+        base_num_kv_heads=2,
     )
     # layers_0 holds the unscanned first cycle (layers 0..1); scanned_blocks holds cycles 1..2 (layers 2..5).
     source = {
@@ -970,6 +971,11 @@ class TargetFreeConversionTest(unittest.TestCase):
                     },
                     "layer_1": {
                         "attn_in_norm": {"scale": _arr(EMB, 2, offset=400)},
+                        "mixer": {
+                            "attention": {
+                                "key_norm": {"scale": _arr(2, 2, 4, offset=450)},
+                            },
+                        },
                         "moe_block": {
                             "wi_0": _arr(EXPERTS, 2, EMB, 8, offset=500),
                             "wi_1": _arr(EXPERTS, 2, EMB, 8, offset=600),
@@ -979,9 +985,12 @@ class TargetFreeConversionTest(unittest.TestCase):
             },
         }
     }
-    converter = WeightConverter(config=cfg, rollout_backend="maxtext")
+    converter = WeightConverter(config=cfg, kv_tp_size=4, rollout_backend="maxtext")
     out = converter.convert(source, target_state=None)
     flat_out = traverse_util.flatten_dict(out)
+    for layer_idx in (3, 5):
+      kn = getattr(flat_out[("base", "decoder", f"layers_{layer_idx}", "mixer", "attention", "key_norm", "scale")], "value")
+      self.assertEqual(kn.shape, (4, 4))
     for layer_idx in range(6):
       self.assertIn(("base", "decoder", f"layers_{layer_idx}", "attn_in_norm", "scale"), flat_out)
       self.assertIn(("base", "decoder", f"layers_{layer_idx}", "moe_block", "wi"), flat_out)

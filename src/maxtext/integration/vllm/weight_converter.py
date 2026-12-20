@@ -1830,8 +1830,11 @@ class MaxTextToMaxTextConverter:
           pad_spec[intermediate_axis] = (0, pad_amount)
           val = jnp.pad(val, pad_spec)
 
-    if is_kv and self.kv_replication > 1 and (self.base_num_kv_heads is None or val.shape[-2] == self.base_num_kv_heads):
-      val = _jit_repeat_axes(val, ((-2, self.kv_replication),))
+    if is_kv and self.kv_replication > 1:
+      norm_scan_axis = self.scan_axis % val.ndim
+      kv_axis = val.ndim - 2 if norm_scan_axis < val.ndim - 2 else val.ndim - 3
+      if kv_axis >= 0 and (self.base_num_kv_heads is None or val.shape[kv_axis] == self.base_num_kv_heads):
+        val = _jit_repeat_axes(val, ((kv_axis, self.kv_replication),))
 
     if aligned_sharding is not None:
       if inside_jit:
