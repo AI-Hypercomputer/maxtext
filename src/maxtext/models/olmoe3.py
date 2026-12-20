@@ -2078,6 +2078,8 @@ class OLMoE3LatentRoutedMoE(moe.RoutedMoE):
       input_ids=None,
       forced_routed_experts=None,
       per_expert_scale=None,
+      token_mask=None,
+      fold_expert_scale=False,
   ):
     """Top-k routing weights, rescaled to sum to ``top_k`` as in the reference.
 
@@ -2112,6 +2114,8 @@ class OLMoE3LatentRoutedMoE(moe.RoutedMoE):
         input_ids=None,
         forced_routed_experts=forced_routed_experts,
         per_expert_scale=per_expert_scale,
+        token_mask=token_mask,
+        fold_expert_scale=fold_expert_scale,
     )
     return top_k_weights * self.num_experts_per_tok, top_k_indices
 
