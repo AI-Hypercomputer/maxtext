@@ -39,6 +39,8 @@ _NS_COEFFS_PRESET_DICT = {
     "standard": _DEFAULT_NS_COEFFS,
     "dion": _DION_NS_COEFFS,
 }
+_FP8_E4M3_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)
+_FP8_SCALE_EPS = 1e-12
 
 
 def _get_xxt_out_sharding(
@@ -136,6 +138,117 @@ def _schatten_first_newton_schulz_iteration(
   x, a = x * s, a * (s**2)
   b = coeffs[1] * a + coeffs[2] * xxt(a, flat_sharding=flat_sharding)
   return coeffs[0] * x + b_times_x(b, x, flat_sharding=flat_sharding)
+
+
+def _quantize_e4m3(x: jax.Array, axis: int) -> tuple[jax.Array, jax.Array]:
+  """Dynamically quantizes `x` to float8_e4m3fn using absmax scaling along `axis`."""
+  x_f32 = x.astype(jnp.float32)
+  amax = jnp.max(jnp.abs(x_f32), axis=axis, keepdims=True)
+  scale = jnp.maximum(amax / jnp.float32(_FP8_E4M3_MAX), jnp.float32(_FP8_SCALE_EPS))
+  x_q = jnp.clip(
+      x_f32 / scale,
+      jnp.float32(-_FP8_E4M3_MAX),
+      jnp.float32(_FP8_E4M3_MAX),
+  ).astype(jnp.float8_e4m3fn)
+  return x_q, scale
+
+
+def _xxt_fp8(
+    x: jax.Array,
+    flat_sharding: jax.sharding.NamedSharding | None = None,
+) -> jax.Array:
+  """Computes X @ X.T in float8_e4m3fn with float32 accumulation and per-row dynamic scaling."""
+  out_sharding = _get_xxt_out_sharding(flat_sharding)
+  x_q, scale = _quantize_e4m3(x, axis=-1)
+  if reshape_utils.is_explicit_axes(flat_sharding):
+    if reshape_utils.get_dim_mesh_axes(flat_sharding, x.ndim - 2):
+      # Avoid duplicate row mesh axes when multiplying scale[..., m, 1] by its transpose.
+      scale = jax.reshard(
+          scale,
+          _drop_axes_sharding(flat_sharding, x.ndim, (x.ndim - 2, x.ndim - 1)),
+      )
+    raw = jnp.einsum(
+        "...mk,...nk->...mn",
+        x_q,
+        x_q,
+        out_sharding=out_sharding,
+        preferred_element_type=jnp.float32,
+    )
+    return raw * (scale * jnp.swapaxes(scale, -1, -2))
+  res = jnp.einsum(
+      "...mk,...nk->...mn",
+      x_q,
+      x_q,
+      preferred_element_type=jnp.float32,
+  ) * (scale * jnp.swapaxes(scale, -1, -2))
+  if out_sharding is not None:
+    res = jax.lax.with_sharding_constraint(res, out_sharding)
+  return res
+
+
+def _b_times_x_fp8(
+    b: jax.Array,
+    x: jax.Array,
+    flat_sharding: jax.sharding.NamedSharding | None = None,
+) -> jax.Array:
+  """Computes B @ X in float8_e4m3fn with float32 accumulation and per-row/col dynamic scaling."""
+  b_q, scale_b = _quantize_e4m3(b, axis=-1)
+  x_q, scale_x = _quantize_e4m3(x, axis=-2)
+  if reshape_utils.is_explicit_axes(flat_sharding):
+    raw = jnp.einsum(
+        "...mk,...kn->...mn",
+        b_q,
+        x_q,
+        out_sharding=flat_sharding,
+        preferred_element_type=jnp.float32,
+    )
+    return raw * (scale_b * scale_x)
+  res = jnp.einsum(
+      "...mk,...kn->...mn",
+      b_q,
+      x_q,
+      preferred_element_type=jnp.float32,
+  ) * (scale_b * scale_x)
+  if flat_sharding is not None:
+    res = jax.lax.with_sharding_constraint(res, flat_sharding)
+  return res
+
+
+def _hollow_fp8_newton_schulz_iteration(
+    x: jax.Array,
+    coeffs: jax.Array,
+    flat_sharding: jax.sharding.NamedSharding | None = None,
+) -> jax.Array:
+  """Quintic Newton-Schulz step using FP8 matmuls with float32 hollow-diagonal splitting.
+
+  Splits A = diag(d_a) + E_a and B = diag(d_b) + E_b so the large near-unit diagonal stays in
+  float32 while only the off-diagonal residual is quantized to float8_e4m3fn (zero extra matmuls).
+  """
+  a = _xxt_fp8(x, flat_sharding=flat_sharding)
+  eye = jnp.eye(a.shape[-1], dtype=jnp.bool_)
+  zero = jnp.float32(0.0)
+  # Use masked reduction instead of jnp.diagonal to avoid gather/scatter custom calls.
+  d_a = jnp.sum(jnp.where(eye, a, zero), axis=-1)
+  e_a = jnp.where(eye, zero, a)
+  ea_sq = _xxt_fp8(e_a, flat_sharding=flat_sharding)
+  aa = ea_sq + d_a[..., :, None] * e_a + e_a * d_a[..., None, :] + jnp.where(eye, (d_a * d_a)[..., :, None], zero)
+  c0 = coeffs[0].astype(jnp.float32)
+  c1 = coeffs[1].astype(jnp.float32)
+  c2 = coeffs[2].astype(jnp.float32)
+  b = c1 * a + c2 * aa
+  d_b = jnp.sum(jnp.where(eye, b, zero), axis=-1)
+  e_b = jnp.where(eye, zero, b)
+  ebx = _b_times_x_fp8(e_b, x, flat_sharding=flat_sharding)
+  res = ((c0 + d_b)[..., :, None] * x.astype(jnp.float32) + ebx).astype(x.dtype)
+  if flat_sharding is not None:
+    res = reshape_utils.reshard_or_constrain(res, flat_sharding)
+  return res
+
+
+def _validate_ns_fp8_steps(ns_fp8_steps: int) -> None:
+  """Ensures `ns_fp8_steps` is a non-negative non-bool integer."""
+  if isinstance(ns_fp8_steps, bool) or not isinstance(ns_fp8_steps, int) or ns_fp8_steps < 0:
+    raise ValueError(f"ns_fp8_steps must be an int >= 0, got {ns_fp8_steps!r}")
 
 
 def _base_newton_schulz_iteration(
@@ -341,8 +454,19 @@ def scale_by_muon(
     preconditioning: Preconditioning = "frobenius",
     weight_dimension_numbers: WeightDimNumOrFn | None = None,
     use_all_to_all: bool = True,
+    ns_fp8_steps: int = 0,
 ) -> optax.GradientTransformation:
   """Rescale updates using Newton-Schulz operations."""
+  _validate_ns_fp8_steps(ns_fp8_steps)
+  if ns_fp8_steps > 0:
+    if preconditioning not in ("frobenius", "spectral"):
+      raise ValueError(
+          f"ns_fp8_steps > 0 is only supported with 'frobenius' or 'spectral' preconditioning, got {preconditioning!r}"
+      )
+    if isinstance(ns_steps, jax.core.Tracer):
+      raise ValueError("ns_fp8_steps > 0 requires a concrete integer ns_steps.")
+    if ns_fp8_steps > int(ns_steps):
+      raise ValueError(f"ns_fp8_steps ({ns_fp8_steps}) exceeds total Newton-Schulz steps ({int(ns_steps)}).")
   mu_dtype = jax.dtypes.canonicalize_dtype(mu_dtype)
   precond_fn = get_precond_fn(preconditioning, eps)
   ns_step_fn = functools.partial(NS_ITERATORS[preconditioning], eps=eps)
@@ -357,6 +481,12 @@ def scale_by_muon(
         raise ValueError(f"Not enough coeffs to perform {ns_steps} steps, got {ns_coeffs_.shape[0]}")
       # pyrefly: ignore[unsupported-operation]
       ns_coeffs_ = ns_coeffs_[-ns_steps:]
+    if ns_fp8_steps > 0:
+      if isinstance(ns_steps, jax.core.Tracer):
+        raise ValueError("ns_fp8_steps > 0 requires a concrete integer ns_steps.")
+      total_steps = ns_coeffs_.shape[0] if ns_coeffs_.ndim == 2 else int(ns_steps)
+      if ns_fp8_steps > total_steps:
+        raise ValueError(f"ns_fp8_steps ({ns_fp8_steps}) exceeds total Newton-Schulz steps ({total_steps}).")
 
     return MuonState(
         count=jnp.int32(0),
@@ -401,6 +531,7 @@ def scale_by_muon(
             ns_step_fn=ns_step_fn,
             dim_nums=dim_nums,
             use_all_to_all=use_all_to_all,
+            ns_fp8_steps=ns_fp8_steps,
         )
         for x, dim_nums in packed_items
     ]
@@ -554,8 +685,11 @@ def orthogonalize(
     ns_step_fn: Callable[..., jax.Array],
     dim_nums: ShardedMuonDimensionNumbers,
     use_all_to_all: bool = True,
+    *,
+    ns_fp8_steps: int = 0,
 ) -> jax.Array:
   """Apply Newton-Schulz iterations to a single leaf tensor."""
+  _validate_ns_fp8_steps(ns_fp8_steps)
   reduction_axes, output_axes = _validate_split_output_chunks(x, dim_nums)
   if dim_nums.split_output_chunks > 1:
     out_ax = output_axes[0]
@@ -637,6 +771,7 @@ def orthogonalize(
         ns_step_fn=ns_step_fn,
         dim_nums=split_dim_nums,
         use_all_to_all=use_all_to_all and not replicate_matrix,
+        ns_fp8_steps=ns_fp8_steps,
     )
     y = (
         jnp.reshape(y_split, x.shape, out_sharding=work_sharding)
@@ -654,11 +789,29 @@ def orthogonalize(
   # 4. We un-reshape and re-reshard the output tensor.
   reshape_fn, unreshape_fn, flat_sharding = get_reshape_fns(x, dim_nums, use_all_to_all=use_all_to_all)
   ns_coeffs_ = ns_coeffs.astype(x.dtype)
+  ns_coeffs_f32 = ns_coeffs.astype(jnp.float32) if ns_fp8_steps > 0 else None
 
   def apply_newton_schulz(y: jax.Array) -> jax.Array:
     y = precond_fn(y)
     if flat_sharding is not None:
       y = reshape_utils.reshard_or_constrain(y, flat_sharding)
+    if ns_fp8_steps > 0:
+      if isinstance(ns_steps, jax.core.Tracer):
+        raise ValueError("ns_fp8_steps > 0 requires a concrete integer ns_steps.")
+      total_steps = ns_coeffs_.shape[0] if ns_coeffs_.ndim == 2 else int(ns_steps)
+      if ns_fp8_steps > total_steps:
+        raise ValueError(f"ns_fp8_steps ({ns_fp8_steps}) exceeds total Newton-Schulz steps ({total_steps}).")
+      assert ns_coeffs_f32 is not None
+      for step_idx in range(total_steps):
+        if step_idx < ns_fp8_steps:
+          coeffs_step = ns_coeffs_f32 if ns_coeffs_f32.ndim == 1 else ns_coeffs_f32[step_idx]
+          y = _hollow_fp8_newton_schulz_iteration(y, coeffs_step, flat_sharding=flat_sharding)
+        else:
+          coeffs_step = ns_coeffs_ if ns_coeffs_.ndim == 1 else ns_coeffs_[step_idx]
+          y = ns_step_fn(step_idx, y, coeffs_step, flat_sharding=flat_sharding)
+        if flat_sharding is not None:
+          y = reshape_utils.reshard_or_constrain(y, flat_sharding)
+      return y
     # Unroll the fixed NS step count (typically 5) so XLA eliminates while-loop
     # carry copies and fuses across iterations.
     if ns_coeffs_.ndim == 1:
@@ -798,6 +951,7 @@ def muon(
     muon_weight_dimension_numbers: WeightDimNumOrFn | None = None,
     consistent_rms: jax.typing.ArrayLike | None = None,
     use_all_to_all: bool = True,
+    ns_fp8_steps: int = 0,
 ) -> optax.GradientTransformation:
   r"""Muon: Momentum Orthogonalized by Newton-schulz.
 
@@ -866,6 +1020,8 @@ def muon(
       uses width scaling `sqrt(max(1, fan_out / fan_in))`.
     use_all_to_all: Whether to use all-to-all communication to transfer matrix
       sharding to unsharded batch axes. Defaults to True.
+    ns_fp8_steps: Number of leading Newton-Schulz iterations to run in
+      float8_e4m3fn with float32 hollow-diagonal splitting. Defaults to 0.
 
   Returns:
     The corresponding `GradientTransformation`.
@@ -967,6 +1123,7 @@ def muon(
                   preconditioning=preconditioning,
                   weight_dimension_numbers=muon_weight_dim_nums_fn,
                   use_all_to_all=use_all_to_all,
+                  ns_fp8_steps=ns_fp8_steps,
               ),
               scale_by_shape(
                   weight_dimension_numbers=muon_weight_dim_nums_fn,

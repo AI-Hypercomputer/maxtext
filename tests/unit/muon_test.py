@@ -845,6 +845,236 @@ class MuonTest(parameterized.TestCase):
     # adaptive=True scales updates by ||g||_dual (~30-40), amplifying ~1e-6 float32 batched vs. single-head NS rounding.
     np.testing.assert_allclose(np.asarray(jax.device_get(u_flat["w"])), expected, rtol=1e-4, atol=1e-4)
 
+  def test_hollow_fp8_newton_schulz_accuracy_and_default(self):
+    """Hollow-diagonal FP8 NS leaves default unchanged, emits FP8 without gather, and matches BF16."""
+    rng = np.random.default_rng(0)
+    m, n = 64, 128
+    u_mat, _ = np.linalg.qr(rng.standard_normal((m, m), dtype=np.float32), mode="reduced")
+    v_mat, _ = np.linalg.qr(rng.standard_normal((n, m), dtype=np.float32), mode="reduced")
+    coeffs_10 = [(3.4445, -4.7750, 2.0315)] * 8 + [(2.0, -1.5, 0.5)] * 2
+
+    opt_default = _muon.scale_by_muon(ns_coeffs=coeffs_10, ns_steps=10, mu_dtype=jnp.bfloat16)
+    opt_zero = _muon.scale_by_muon(ns_coeffs=coeffs_10, ns_steps=10, mu_dtype=jnp.bfloat16, ns_fp8_steps=0)
+    opt_fp8 = _muon.scale_by_muon(ns_coeffs=coeffs_10, ns_steps=10, mu_dtype=jnp.bfloat16, ns_fp8_steps=8)
+    jitted_default, jitted_zero, jitted_fp8 = (
+        jax.jit(opt_default.update),
+        jax.jit(opt_zero.update),
+        jax.jit(opt_fp8.update),
+    )
+
+    spectral_cases = (
+        ("ill_cond_1e3", np.geomspace(1.0, 1e-3, m, dtype=np.float32), False),
+        ("power_law", (np.arange(m, dtype=np.float32) + 1.0) ** (-0.5), True),
+    )
+    for label, s_vals, check_cos in spectral_cases:
+      params = {"w": jnp.asarray((u_mat * s_vals[None, :]) @ v_mat.T, dtype=jnp.bfloat16)}
+      u_default, _ = jitted_default(params, opt_default.init(params), params)
+      u_zero, _ = jitted_zero(params, opt_zero.init(params), params)
+      np.testing.assert_array_equal(np.asarray(u_default["w"]), np.asarray(u_zero["w"]))
+
+      s_fp8 = opt_fp8.init(params)
+      if label == "ill_cond_1e3":
+        compiled_hlo = jitted_fp8.lower(params, s_fp8, params).compile().as_text()
+        self.assertIn("f8e4m3fn", compiled_hlo)
+        self.assertNotIn("gather(", compiled_hlo)
+        self.assertNotIn("scatter(", compiled_hlo)
+
+      u_fp8, _ = jitted_fp8(params, s_fp8, params)
+      out_bf16 = np.asarray(u_default["w"], dtype=np.float32)
+      out_fp8 = np.asarray(u_fp8["w"], dtype=np.float32)
+      self.assertEqual(u_fp8["w"].dtype, jnp.bfloat16)
+      self.assertTrue(np.all(np.isfinite(out_fp8)), msg=f"{label} produced non-finite output")
+      # Negative control: FP8 path must diverge slightly from BF16 rather than bypassing FP8.
+      self.assertGreater(float(np.max(np.abs(out_fp8 - out_bf16))), 1e-4)
+
+      orth_bf16 = float(np.linalg.norm(out_bf16 @ out_bf16.T - np.eye(m, dtype=np.float32)) / math.sqrt(m))
+      orth_fp8 = float(np.linalg.norm(out_fp8 @ out_fp8.T - np.eye(m, dtype=np.float32)) / math.sqrt(m))
+      self.assertLess(orth_fp8, 0.02, msg=f"{label} orth_fp8={orth_fp8}")
+      self.assertLess(abs(orth_fp8 - orth_bf16), 0.01, msg=f"{label} orth diff={abs(orth_fp8 - orth_bf16)}")
+      if check_cos:
+        cos_bf16 = float(np.sum(out_fp8 * out_bf16) / (np.linalg.norm(out_fp8) * np.linalg.norm(out_bf16)))
+        self.assertGreater(cos_bf16, 0.99, msg=f"{label} cos_bf16={cos_bf16}")
+
+    with self.assertRaisesRegex(ValueError, "ns_fp8_steps must be an int >= 0"):
+      _muon.scale_by_muon(ns_fp8_steps=-1)
+    with self.assertRaisesRegex(ValueError, "ns_fp8_steps must be an int >= 0"):
+      _muon.scale_by_muon(ns_fp8_steps=True)
+    with self.assertRaisesRegex(ValueError, "only supported with 'frobenius' or 'spectral'"):
+      _muon.scale_by_muon(preconditioning="aol", ns_fp8_steps=1)
+    with self.assertRaisesRegex(ValueError, "only supported with 'frobenius' or 'spectral'"):
+      _muon.scale_by_muon(preconditioning="schatten", ns_fp8_steps=1)
+    with self.assertRaisesRegex(ValueError, "exceeds total Newton-Schulz steps"):
+      _muon.scale_by_muon(ns_coeffs=coeffs_10, ns_steps=10, ns_fp8_steps=11)
+
+  def test_hollow_fp8_newton_schulz_cauchy_and_outlier_stability(self):
+    """Per-row/col E4M3 scaling stays finite and matches reference on Cauchy and outlier matrices."""
+    coeffs_10 = [(3.4445, -4.7750, 2.0315)] * 8 + [(2.0, -1.5, 0.5)] * 2
+    opt_ref = _muon.scale_by_muon(ns_coeffs=coeffs_10, ns_steps=10, mu_dtype=jnp.float32, ns_fp8_steps=0)
+    opt_bf16 = _muon.scale_by_muon(ns_coeffs=coeffs_10, ns_steps=10, mu_dtype=jnp.bfloat16, ns_fp8_steps=0)
+    opt_fp8 = _muon.scale_by_muon(ns_coeffs=coeffs_10, ns_steps=10, mu_dtype=jnp.bfloat16, ns_fp8_steps=8)
+    jitted_ref, jitted_bf16, jitted_fp8 = jax.jit(opt_ref.update), jax.jit(opt_bf16.update), jax.jit(opt_fp8.update)
+
+    # Deterministic Cauchy shapes/seeds that diverge under per-matrix E4M3 scaling.
+    for (m, n), seed in (((16, 1024), 9), ((128, 128), 102), ((256, 1024), 102)):
+      w_bf16 = jnp.asarray(np.random.default_rng(seed).standard_cauchy((m, n)).astype(np.float32), dtype=jnp.bfloat16)
+      p_ref, params = {"w": w_bf16.astype(jnp.float32)}, {"w": w_bf16}
+      u_ref, _ = jitted_ref(p_ref, opt_ref.init(p_ref), p_ref)
+      u_fp8, _ = jitted_fp8(params, opt_fp8.init(params), params)
+      out_ref = np.asarray(u_ref["w"], dtype=np.float32)
+      out_fp8 = np.asarray(u_fp8["w"], dtype=np.float32)
+      self.assertTrue(np.all(np.isfinite(out_fp8)), msg=f"cauchy{(m, n)}#{seed} non-finite")
+      self.assertGreater(float(np.max(np.abs(out_fp8 - out_ref))), 1e-4)
+      gram = out_fp8 @ out_fp8.T
+      sv_max = float(np.sqrt(max(0.0, np.linalg.eigvalsh(gram)[-1])))
+      self.assertLess(sv_max, 1.5, msg=f"cauchy{(m, n)}#{seed} sv_max={sv_max}")
+      orth_ref = float(np.linalg.norm(out_ref @ out_ref.T - np.eye(m, dtype=np.float32)) / math.sqrt(m))
+      orth_fp8 = float(np.linalg.norm(gram - np.eye(m, dtype=np.float32)) / math.sqrt(m))
+      self.assertLess(abs(orth_fp8 - orth_ref), 0.02, msg=f"cauchy{(m, n)}#{seed} orth {orth_fp8} vs {orth_ref}")
+
+    rng = np.random.default_rng(1)
+    m_out, n_out = 64, 128
+    base = rng.standard_normal((m_out, n_out), dtype=np.float32)
+    for label, idx in (
+        ("single_entry_1000x", (0, 0)),
+        ("row_outlier_1000x", (0, slice(None))),
+        ("col_outlier_1000x", (slice(None), 0)),
+    ):
+      mat = base.copy()
+      mat[idx] *= 1000.0
+      params = {"w": jnp.asarray(mat, dtype=jnp.bfloat16)}
+      u_bf16, _ = jitted_bf16(params, opt_bf16.init(params), params)
+      u_fp8, _ = jitted_fp8(params, opt_fp8.init(params), params)
+      out_bf16, out_fp8 = np.asarray(u_bf16["w"], dtype=np.float32), np.asarray(u_fp8["w"], dtype=np.float32)
+      self.assertTrue(np.all(np.isfinite(out_fp8)), msg=f"{label} non-finite")
+      orth_bf16 = float(np.linalg.norm(out_bf16 @ out_bf16.T - np.eye(m_out, dtype=np.float32)) / math.sqrt(m_out))
+      orth_fp8 = float(np.linalg.norm(out_fp8 @ out_fp8.T - np.eye(m_out, dtype=np.float32)) / math.sqrt(m_out))
+      self.assertLess(orth_fp8, 0.02, msg=f"{label} orth_fp8={orth_fp8}")
+      self.assertLess(abs(orth_fp8 - orth_bf16), 0.01, msg=f"{label} orth diff={abs(orth_fp8 - orth_bf16)}")
+
+    zero_row = rng.standard_normal((16, 64), dtype=np.float32)
+    zero_row[0, :] = 0.0
+    zero_col = rng.standard_normal((16, 64), dtype=np.float32)
+    zero_col[:, 0] = 0.0
+    cases = (("zero_row", zero_row), ("zero_col", zero_col), ("all_zero", np.zeros((16, 64), np.float32)))
+    for label, mat in cases:
+      params = {"w": jnp.asarray(mat, dtype=jnp.bfloat16)}
+      out = np.asarray(jitted_fp8(params, opt_fp8.init(params), params)[0]["w"], dtype=np.float32)
+      self.assertTrue(np.all(np.isfinite(out)), msg=f"{label} non-finite")
+      if label == "all_zero":
+        np.testing.assert_array_equal(out, 0.0)
+      elif label == "zero_row":
+        np.testing.assert_array_equal(out[0, :], 0.0)
+        self.assertLess(float(np.linalg.norm(out[1:] @ out[1:].T - np.eye(15)) / math.sqrt(15)), 0.02)
+      else:
+        np.testing.assert_array_equal(out[:, 0], 0.0)
+        self.assertLess(float(np.linalg.norm(out @ out.T - np.eye(16)) / 4.0), 0.02)
+
+  def test_hollow_fp8_batched_matches_unbatched(self):
+    """Batched 3D [E, m, n] FP8 Newton-Schulz matches unbatched 2D outputs bit-for-bit."""
+    coeffs_arr = jnp.asarray([(3.4445, -4.7750, 2.0315)] * 8 + [(2.0, -1.5, 0.5)] * 2, dtype=jnp.float32)
+    x_bf16 = jnp.asarray(np.random.default_rng(7).standard_normal((3, 16, 32)).astype(np.float32), dtype=jnp.bfloat16)
+    precond, ns_step = _muon.get_precond_fn("frobenius"), _muon.NS_ITERATORS["frobenius"]
+    dn_batched = _muon.ShardedMuonDimensionNumbers(reduction_axis=2, output_axis=1)
+    dn_single = _muon.ShardedMuonDimensionNumbers(reduction_axis=1, output_axis=0)
+    u_batched = jax.jit(lambda x: _muon.orthogonalize(x, coeffs_arr, 10, precond, ns_step, dn_batched, ns_fp8_steps=8))(
+        x_bf16
+    )
+    jitted_single = jax.jit(lambda x: _muon.orthogonalize(x, coeffs_arr, 10, precond, ns_step, dn_single, ns_fp8_steps=8))
+    u_slices = jnp.stack([jitted_single(x_bf16[i]) for i in range(x_bf16.shape[0])], axis=0)
+    np.testing.assert_array_equal(np.asarray(u_batched, dtype=np.float32), np.asarray(u_slices, dtype=np.float32))
+
+  def test_hollow_fp8_explicit_sharding(self):
+    """Hollow-diagonal FP8 Newton-Schulz preserves Explicit mesh sharding with and without all-to-all."""
+    devices = jax.devices()
+    if len(devices) < 4:
+      self.skipTest("Requires at least 4 devices for Explicit sharding FP8 Muon test.")
+    coeffs_10 = [(3.4445, -4.7750, 2.0315)] * 8 + [(2.0, -1.5, 0.5)] * 2
+    mesh = jax.sharding.Mesh(
+        np.array(devices[:4]).reshape((2, 2)),
+        axis_names=("fsdp", "tensor"),
+        axis_types=(jax.sharding.AxisType.Explicit, jax.sharding.AxisType.Explicit),
+    )
+    sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None, "fsdp", "tensor"))
+    w_sharded = jax.device_put(
+        jnp.asarray(np.random.default_rng(11).standard_normal((4, 16, 32)).astype(np.float32), dtype=jnp.bfloat16),
+        sharding,
+    )
+    outs = {}
+    dn_ref = {"w": _muon.ShardedMuonDimensionNumbers(2, 1)}
+    opt_ref = _muon.scale_by_muon(coeffs_10, 10, mu_dtype=jnp.bfloat16, ns_fp8_steps=8, weight_dimension_numbers=dn_ref)
+    with jax.set_mesh(mesh):
+      ref_out = self._run_w(opt_ref, jax.device_get(w_sharded))[1]
+    for use_all_to_all in (True, False):
+      opt_sh = _muon.scale_by_muon(
+          ns_coeffs=coeffs_10,
+          ns_steps=10,
+          mu_dtype=jnp.bfloat16,
+          ns_fp8_steps=8,
+          use_all_to_all=use_all_to_all,
+          weight_dimension_numbers={
+              "w": _muon.ShardedMuonDimensionNumbers(reduction_axis=2, output_axis=1, sharding=sharding)
+          },
+      )
+      with jax.set_mesh(mesh):
+        u_sh, _ = jax.jit(opt_sh.update)({"w": w_sharded}, opt_sh.init({"w": w_sharded}), {"w": w_sharded})
+      self.assertEqual(u_sh["w"].sharding, sharding)
+      out_sh = np.asarray(jax.device_get(u_sh["w"]), dtype=np.float32)
+      self.assertTrue(np.all(np.isfinite(out_sh)))
+      np.testing.assert_allclose(out_sh, ref_out, rtol=1e-4, atol=1e-4)  # Covers cross-rank bf16 rounding.
+      self.assertLess(max(float(np.linalg.norm(s @ s.T - np.eye(16)) / 4.0) for s in out_sh), 0.02)
+      outs[use_all_to_all] = out_sh
+    np.testing.assert_allclose(outs[True], outs[False], rtol=1e-4, atol=1e-4)
+
+  @staticmethod
+  def _run_w(opt, w, **extra):
+    p = {"w": w, **extra}
+    u, _ = jax.jit(opt.update)(p, opt.init(p), p)
+    return u["w"].sharding, np.asarray(jax.device_get(u["w"]), dtype=np.float32)
+
+  def test_hollow_fp8_tall_split_chunks_and_spectral(self):
+    """Covers tall matrices (m > n), split_output_chunks > 1, and spectral preconditioning."""
+    c10, rng = [(3.4445, -4.7750, 2.0315)] * 8 + [(2.0, -1.5, 0.5)] * 2, np.random.default_rng(3)
+    opt_ref = _muon.scale_by_muon(c10, 10, mu_dtype=jnp.float32, ns_fp8_steps=0)
+    opt_fp8 = _muon.scale_by_muon(c10, 10, mu_dtype=jnp.bfloat16, ns_fp8_steps=8)
+    w_tall = jnp.asarray(rng.standard_normal((64, 32)), dtype=jnp.bfloat16)
+    out_ref, out_tall = self._run_w(opt_ref, w_tall.astype(jnp.float32))[1], self._run_w(opt_fp8, w_tall)[1]
+    self.assertGreater(float(np.max(np.abs(out_tall - out_ref))), 1e-4)
+    self.assertLess(float(np.linalg.norm(out_tall.T @ out_tall - np.eye(32)) / math.sqrt(32)), 0.02)
+    w_sp = jnp.asarray(rng.standard_normal((32, 128)), dtype=jnp.bfloat16)
+    dn_sp = {"w": _muon.ShardedMuonDimensionNumbers(0, 1, split_output_chunks=2)}
+    opt_split = _muon.scale_by_muon(c10, 10, mu_dtype=jnp.bfloat16, ns_fp8_steps=8, weight_dimension_numbers=dn_sp)
+    ref_sp = np.hstack([self._run_w(opt_fp8, w_sp[:, :64])[1], self._run_w(opt_fp8, w_sp[:, 64:])[1]])
+    np.testing.assert_array_equal(self._run_w(opt_split, w_sp)[1], ref_sp)
+    w_spec = jnp.asarray(rng.standard_normal((32, 64)), dtype=jnp.float32)
+    kw = {"mu_dtype": jnp.float32, "preconditioning": "spectral"}
+    out_sp, out_sp0 = (self._run_w(_muon.scale_by_muon(c10, 10, ns_fp8_steps=k, **kw), w_spec)[1] for k in (8, 0))
+    self.assertGreater(float(np.max(np.abs(out_sp - out_sp0))), 1e-4)
+    self.assertLess(float(np.linalg.norm(out_sp @ out_sp.T - np.eye(32)) / math.sqrt(32)), 0.02)
+
+  def test_hollow_fp8_auto_sharding_and_top_level_muon(self):
+    """Covers top-level muon(), AxisType.Auto sharding, 1D ns_coeffs, and ns_fp8_steps == ns_steps."""
+    devices = jax.devices()
+    if len(devices) < 4:
+      self.skipTest("Requires at least 4 devices for Auto sharding FP8 Muon test.")
+    mesh = jax.sharding.Mesh(np.array(devices[:4]).reshape((2, 2)), ("fsdp", "tensor"), (jax.sharding.AxisType.Auto,) * 2)
+    sh = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None, "fsdp", "tensor"))
+    sh_repl = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None, None, None))
+    w_host = jnp.asarray(np.random.default_rng(13).standard_normal((4, 16, 32)), dtype=jnp.bfloat16)
+    w_sh, w_repl = jax.device_put(w_host, sh), jax.device_put(w_host, sh_repl)
+
+    def _opt(target_sh, fp8, a2a=True):
+      dn = {"w": _muon.ShardedMuonDimensionNumbers(2, 1, sharding=target_sh), "b": None}
+      kw = {"mu_dtype": jnp.bfloat16, "ns_fp8_steps": fp8, "use_all_to_all": a2a, "muon_weight_dimension_numbers": dn}
+      return _muon.muon(1.0, (3.4445, -4.7750, 2.0315), 5, **kw)
+
+    b = jnp.ones((8,), dtype=jnp.bfloat16)
+    with jax.set_mesh(mesh):
+      for a2a in (True, False):
+        got_sh, out_sh = self._run_w(_opt(sh, 5, a2a), w_sh, b=b)
+        self.assertEqual(got_sh, sh)
+        np.testing.assert_allclose(out_sh, self._run_w(_opt(sh_repl, 5, a2a), w_repl, b=b)[1], rtol=1e-4, atol=1e-4)
+      self.assertGreater(float(np.max(np.abs(out_sh - self._run_w(_opt(sh_repl, 0), w_repl, b=b)[1]))), 1e-4)
+
 
 if __name__ == "__main__":
   absltest.main()

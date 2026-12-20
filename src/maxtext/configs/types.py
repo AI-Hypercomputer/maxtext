@@ -5428,6 +5428,23 @@ class Muon(BaseModel):
           "Whether to use all-to-all communication during Newton-Schulz" " iterations in the maxtext_muon optimizer."
       ),
   )
+  muon_ns_fp8_steps: int = Field(
+      0,
+      ge=0,
+      description=(
+          "Number of leading Newton-Schulz iterations to run in float8_e4m3fn with float32 hollow-diagonal "
+          "splitting in maxtext_muon; remaining iterations run in the input dtype (0 disables FP8)."
+      ),
+  )
+
+  @field_validator("muon_ns_fp8_steps", mode="before")
+  @classmethod
+  def _reject_bool_muon_ns_fp8_steps(cls, value: Any) -> Any:
+    """Rejects bool coercion while preserving integer and numeric CLI inputs."""
+    if isinstance(value, bool):
+      raise ValueError("muon_ns_fp8_steps must be an int >= 0, not a bool.")
+    return value
+
   muon_per_head_qkv: bool = Field(
       False,
       description=(
@@ -5493,7 +5510,9 @@ class Muon(BaseModel):
 
   @model_validator(mode="after")
   def _validate_split_muon_options(self) -> "Muon":
-    """Validates split_muon-specific configuration flags."""
+    """Validates muon_type-specific configuration flags."""
+    if self.muon_ns_fp8_steps > 0 and self.muon_type not in ("maxtext", "maxtext_muon"):
+      raise ValueError(f"muon_ns_fp8_steps > 0 requires muon_type='maxtext_muon', got muon_type={self.muon_type!r}.")
     if self.muon_type == "split_muon":
       if self.muon_use_all_to_all:
         raise ValueError("split_muon does not support muon_use_all_to_all.")
@@ -6813,6 +6832,19 @@ def validate_loss_free_load_balancing(cfg) -> None:
   has_active_rate = cfg.routed_bias_update_rate > 0.0 or cfg.ds41_routed_bias_vl_update_rate > 0.0
   if cfg.routed_bias and has_active_rate and cfg.decoder_block not in _DEEPSEEK_ROUTING_BLOCKS:
     raise ValueError("Loss-free load balancing is only supported for the DeepSeek/GLM decoder block.")
+
+
+def validate_muon_ns_fp8_steps(cfg) -> None:
+  """Validates `muon_ns_fp8_steps` against the decoder block's Newton-Schulz step count."""
+  if cfg.muon_ns_fp8_steps <= 0:
+    return
+  decoder_block = DecoderBlockType(cfg.decoder_block.lower()) if isinstance(cfg.decoder_block, str) else cfg.decoder_block
+  max_ns_steps = 10 if decoder_block == DecoderBlockType.DEEPSEEK4 else 5
+  if cfg.muon_ns_fp8_steps > max_ns_steps:
+    raise ValueError(
+        f"muon_ns_fp8_steps ({cfg.muon_ns_fp8_steps}) exceeds total Newton-Schulz steps ({max_ns_steps}) "
+        f"for decoder_block={decoder_block.value!r}."
+    )
 
 
 def validate_compress_ratios(cfg) -> None:
@@ -11792,6 +11824,7 @@ class MaxTextConfig(
           f" so wkv_b can be split evenly into K and V blocks, got qk_nope_head_dim={self.qk_nope_head_dim}"
           f" and v_head_dim={self.v_head_dim}."
       )
+    validate_muon_ns_fp8_steps(self)
     if self.force_q_layout and not self.use_jax_splash:
       raise ValueError("`force_q_layout` can only be true if `use_jax_splash` is also true.")
 
@@ -12611,6 +12644,7 @@ class RLConfig(
     validate_loss_free_load_balancing(self)
     validate_compress_ratios(self)
     validate_deepseek41(self)
+    validate_muon_ns_fp8_steps(self)
 
     if self.optimizer_memory_host_offload:
       raise ValueError(
