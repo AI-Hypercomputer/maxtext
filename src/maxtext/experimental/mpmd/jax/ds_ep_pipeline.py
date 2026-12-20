@@ -108,6 +108,50 @@ if __name__ == "__main__" and not pathways.is_proxy():
   jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
 
 
+def pp_dtype_mode() -> str:
+  """MPMD_PP_DTYPE (opt-in, default 'bf16'): wire dtype for PP boundary transfers.
+
+  'bf16'/''/'0'/'off': native activation dtype (unchanged).
+  'fp8_fwd': quantize forward activations to float8_e4m3fn (bitcast uint8 + per-row f32 scale);
+             keep backward cotangents in native dtype.
+  'fp8'/'1'/'on': quantize forward activations to float8_e4m3fn and backward cotangents to
+                  float8_e5m2 (bitcast uint8 + per-row f32 scale).
+  """
+  v = os.environ.get("MPMD_PP_DTYPE", "").strip().lower()
+  if v in ("", "0", "off", "false", "bf16"):
+    return "bf16"
+  if v == "fp8_fwd":
+    return "fp8_fwd"
+  if v in ("1", "on", "true", "fp8"):
+    return "fp8"
+  raise ValueError(f"Unknown MPMD_PP_DTYPE={v!r}; expected 'bf16', 'fp8_fwd', or 'fp8'.")
+
+
+def _pp_quant_fn(mesh, spec, fp8_dtype):
+  fmax = float(jnp.finfo(fp8_dtype).max)
+  out_sh = (NamedSharding(mesh, spec), NamedSharding(mesh, spec))
+
+  @functools.partial(jax.jit, out_shardings=out_sh)
+  def _q(x):
+    xf = x.astype(jnp.float32)
+    amax = jnp.max(jnp.abs(xf), axis=2, keepdims=True)
+    scale = jnp.maximum(amax / fmax, jnp.float32(1e-30))
+    q = jnp.clip(xf / scale, -fmax, fmax).astype(fp8_dtype).view(jnp.uint8)
+    return q, scale
+
+  return _q
+
+
+def _pp_dequant_fn(mesh, spec, fp8_dtype, out_dtype):
+  out_sh = NamedSharding(mesh, spec)
+
+  @functools.partial(jax.jit, out_shardings=out_sh)
+  def _dq(q_u8, scale):
+    return (q_u8.view(fp8_dtype).astype(jnp.float32) * scale).astype(out_dtype)
+
+  return _dq
+
+
 def cache_every_process():
   """Under jax.distributed jax writes persistent-cache entries from process 0
   only (compiler._cache_write: contention on a shared filesystem such as GCS),
@@ -250,7 +294,14 @@ _OFFLOAD_KEYS = itertools.count()
 # run of PP over DCN on 2 x v5p-128, 2026-10) and the collective-permute program.
 # Between slices jax's native copy hangs and jax.experimental.transfer's
 # receiver crashes within a few pulls (2026-10, jax 0.11.1, libtpu 0.0.46).
-CROSS_SLICE_TRANSPORTS = ("relay", "ppermute")
+CROSS_SLICE_TRANSPORTS = ("relay", "ppermute", "hybrid")
+
+
+def _same_slice_pair(ma, mb):
+  """True when both stage meshes live wholly on the same slice (or neither carries slice_index)."""
+  sa = {slice_index(d) for d in ma.devices.flat}
+  sb = {slice_index(d) for d in mb.devices.flat}
+  return len(sa) == 1 and sa == sb
 
 
 def stage_slices(meshes):
@@ -409,6 +460,12 @@ def stage_meshes(n_stages=2, fsdp=2, ep=2, devices=None, layout="ep_on_chip"):
           f"devices span slices {across} (one stage per slice is --layout slices)"
       )
   if layout == "slices":
+    if os.environ.get("MPMD_MESH_AXES", "").strip():
+      from maxtext.experimental.mpmd.jax import topo_mesh  # pylint: disable=import-outside-toplevel
+
+      explicit = topo_mesh.explicit_stage_meshes(n_stages, fsdp, ep, devices)
+      if explicit is not None:
+        return explicit
     groups = slice_groups(devices)
     k = n_stages // len(groups) if n_stages % len(groups) == 0 else 0
     if not k or any(len(g) != k * per for g in groups):
@@ -1451,12 +1508,14 @@ class Pipeline:
     # switch for what only several processes need -- the global-order walk, the key-value store, the barriers, the
     # cross-process copies.
     self.multi = pathways.multi_controller() and not self.aot
-    if transport not in ("native", "ppermute", "xfer", "relay"):
-      raise ValueError(f"transport {transport!r}: want 'native', 'ppermute', 'xfer' or 'relay'")
+    if transport not in ("native", "ppermute", "xfer", "relay", "hybrid"):
+      raise ValueError(f"transport {transport!r}: want 'native', 'ppermute', 'xfer', 'relay' or 'hybrid'")
     if transport == "xfer" and not (self.multi or self.aot):
       raise ValueError(
           "transport 'xfer' (jax.experimental.transfer between hosts) needs one process per " "host (--distributed)"
       )
+    if transport == "hybrid" and not (self.multi or self.aot) and len(stage_slices(self.meshes)) > 1:
+      raise ValueError("transport 'hybrid' across slices requires one process per host (--distributed)")
     if transport == "relay" and not (self.multi or self.aot):
       raise ValueError("transport 'relay' (a host relay between processes) needs one process per host " "(--distributed)")
     self.transport = transport
@@ -1844,21 +1903,43 @@ class Pipeline:
     # ds_ep_aot --pathways, `proxy` -- are jax.device_puts under ppermute).
     act_aval = jax.ShapeDtypeStruct((self.rows, self.row_len, cfg.emb_dim), cfg.dtype)
     act = P(ds_ep.FE, None, None)
+    self._pp_dtype = pp_dtype_mode()
+    self._act_spec = act
+    self._act_dtype = cfg.dtype
+    self._pp_q_cache, self._pp_dq_cache = {}, {}
+    fp8_act_aval = (
+        jax.ShapeDtypeStruct((self.rows, self.row_len, cfg.emb_dim), jnp.uint8),
+        jax.ShapeDtypeStruct((self.rows, self.row_len, 1), jnp.float32),
+    )
+    use_fwd_fp8 = self._pp_dtype in ("fp8_fwd", "fp8")
+    fwd_aval = fp8_act_aval if use_fwd_fp8 else act_aval
     linked = {(self.place[c], self.place[c + 1]) for c in range(C - 1)}
     linked |= {(b, a) for a, b in linked}
     self.channels, self.sq_channels = {}, {}
+    self.channels_bwd = {} if self._pp_dtype == "fp8_fwd" else self.channels
     # The host-side transports (multi-controller only: refused above in one controller), each with one context per
     # pipeline: xfer's transfer server, or the relay's listener, streams and threads (`close`).
     host = self.copy_ctx = None
-    if self.multi and transport in ("xfer", "relay"):
+    has_cross_slice = any(
+        not _same_slice_pair(self.meshes[a], self.meshes[b]) for a in range(n_stages) for b in range(n_stages) if a != b
+    )
+    if self.multi and (transport in ("xfer", "relay") or (transport == "hybrid" and has_cross_slice)):
       host = {
           "xfer": (transfer.xfer_context, transfer.XferChannel),
           "relay": (transfer.RelayContext, transfer.RelayChannel),
+          "hybrid": (transfer.RelayContext, transfer.RelayChannel),
       }[transport]
       self.copy_ctx = host[0]()
+    self.sq_relay_ctx = None
+    if self.multi and transport == "native" and os.environ.get("MPMD_NATIVE_SQ_VIA_RELAY") == "1":
+      self.sq_relay_ctx = transfer.RelayContext()
     for a in range(n_stages):
       for b in range(n_stages):
-        if a == b or (self.aot and transport != "ppermute"):
+        if a == b:
+          continue
+        same_slice = _same_slice_pair(self.meshes[a], self.meshes[b])
+        use_ppermute = transport == "ppermute" or (transport == "hybrid" and same_slice)
+        if self.aot and not use_ppermute:
           continue
         src, dst = NamedSharding(self.meshes[a], act), NamedSharding(self.meshes[b], act)
         sq = (
@@ -1866,14 +1947,18 @@ class Pipeline:
             NamedSharding(self.meshes[a], P()),
             NamedSharding(self.meshes[b], P()),
         )
-        if transport == "ppermute":
+        if use_ppermute:
           if (a, b) in linked:
-            self.channels[(a, b)] = transfer.PermuteChannel(act_aval, src, dst, name=f"s{a}->s{b}")
+            self.channels[(a, b)] = transfer.PermuteChannel(fwd_aval, src, dst, name=f"s{a}->s{b}")
+            if self.channels_bwd is not self.channels:
+              self.channels_bwd[(a, b)] = transfer.PermuteChannel(act_aval, src, dst, name=f"s{a}->s{b}:bwd")
           if self.multi or (self.aot and not self.proxy):  # ahead of time: ds_ep_aot's multi-controller target
             self.sq_channels[(a, b)] = transfer.PermuteChannel(*sq, name=f"sumsq s{a}->s{b}")
         elif not self.multi:  # one controller: jax's batched device-to-device copy
           if (a, b) in linked:
-            self.channels[(a, b)] = transfer.Channel(act_aval, src, dst, name=f"s{a}->s{b}", strict=True)
+            self.channels[(a, b)] = transfer.Channel(fwd_aval, src, dst, name=f"s{a}->s{b}", strict=True)
+            if self.channels_bwd is not self.channels:
+              self.channels_bwd[(a, b)] = transfer.Channel(act_aval, src, dst, name=f"s{a}->s{b}:bwd", strict=True)
           if on_pathways(self.meshes):
             # The gradient norm's hops too (`_hop`): through the IFRT proxy a prebuilt Channel's send costs
             # ~105-155 us of host time, a jax.device_put ~150-240 us, and a step makes S(S-1) of them -- one
@@ -1883,12 +1968,21 @@ class Pipeline:
           # the channel's id (xfer's uuid prefix), the same on every process; its sumsq hop's is the next
           k = 2 * (a * n_stages + b)
           if (a, b) in linked:
-            self.channels[(a, b)] = host[1](act_aval, src, dst, self.copy_ctx, k, name=f"s{a}->s{b}")
+            self.channels[(a, b)] = host[1](fwd_aval, src, dst, self.copy_ctx, k, name=f"s{a}->s{b}")
+            if self.channels_bwd is not self.channels:
+              kb = 2 * n_stages * n_stages + 16 + (a * n_stages + b)
+              self.channels_bwd[(a, b)] = host[1](act_aval, src, dst, self.copy_ctx, kb, name=f"s{a}->s{b}:bwd")
           self.sq_channels[(a, b)] = host[1](*sq, self.copy_ctx, k + 1, name=f"sumsq s{a}->s{b}")
         else:
           if (a, b) in linked:
-            self.channels[(a, b)] = transfer.CrossProcessChannel(act_aval, src, dst, name=f"s{a}->s{b}")
-          self.sq_channels[(a, b)] = transfer.CrossProcessChannel(*sq, name=f"sumsq s{a}->s{b}")
+            self.channels[(a, b)] = transfer.CrossProcessChannel(fwd_aval, src, dst, name=f"s{a}->s{b}")
+            if self.channels_bwd is not self.channels:
+              self.channels_bwd[(a, b)] = transfer.CrossProcessChannel(act_aval, src, dst, name=f"s{a}->s{b}:bwd")
+          if self.sq_relay_ctx is not None:
+            k = 2 * (a * n_stages + b)
+            self.sq_channels[(a, b)] = transfer.RelayChannel(*sq, self.sq_relay_ctx, k + 1, name=f"sumsq s{a}->s{b}")
+          else:
+            self.sq_channels[(a, b)] = transfer.CrossProcessChannel(*sq, name=f"sumsq s{a}->s{b}")
     # MTP's copy of the token embedding (the last chunk's, ds_ep.mtp_shapes)
     # and chunk 0's table are one parameter: each step their two gradients
     # are exchanged and summed before the norm and the update (`_tie`), over
@@ -1896,20 +1990,23 @@ class Pipeline:
     # only the ppermute ones, programs to compile.
     self.tie_channels = {}
     a0, b0 = self.place[0], self.place[C - 1]
-    if self.mtp and a0 != b0 and not (self.aot and transport != "ppermute"):
-      emb_aval = jax.ShapeDtypeStruct((cfg.vocab_size, cfg.emb_dim), scfg.rs_dtype)
-      emb = P(None, ds_ep.FE)
-      for k, (a, b) in enumerate(((a0, b0), (b0, a0))):
-        src, dst = NamedSharding(self.meshes[a], emb), NamedSharding(self.meshes[b], emb)
-        name = f"tied embedding s{a}->s{b}"
-        if transport == "ppermute":
-          self.tie_channels[(a, b)] = transfer.PermuteChannel(emb_aval, src, dst, name=name)
-        elif not self.multi:
-          self.tie_channels[(a, b)] = transfer.Channel(emb_aval, src, dst, name=name, strict=True)
-        elif host:
-          self.tie_channels[(a, b)] = host[1](emb_aval, src, dst, self.copy_ctx, 2 * n_stages * n_stages + k, name=name)
-        else:
-          self.tie_channels[(a, b)] = transfer.CrossProcessChannel(emb_aval, src, dst, name=name)
+    if self.mtp and a0 != b0:
+      tie_same_slice = _same_slice_pair(self.meshes[a0], self.meshes[b0])
+      tie_ppermute = transport == "ppermute" or (transport == "hybrid" and tie_same_slice)
+      if not (self.aot and not tie_ppermute):
+        emb_aval = jax.ShapeDtypeStruct((cfg.vocab_size, cfg.emb_dim), scfg.rs_dtype)
+        emb = P(None, ds_ep.FE)
+        for k, (a, b) in enumerate(((a0, b0), (b0, a0))):
+          src, dst = NamedSharding(self.meshes[a], emb), NamedSharding(self.meshes[b], emb)
+          name = f"tied embedding s{a}->s{b}"
+          if tie_ppermute:
+            self.tie_channels[(a, b)] = transfer.PermuteChannel(emb_aval, src, dst, name=name)
+          elif not self.multi:
+            self.tie_channels[(a, b)] = transfer.Channel(emb_aval, src, dst, name=name, strict=True)
+          elif host:
+            self.tie_channels[(a, b)] = host[1](emb_aval, src, dst, self.copy_ctx, 2 * n_stages * n_stages + k, name=name)
+          else:
+            self.tie_channels[(a, b)] = transfer.CrossProcessChannel(emb_aval, src, dst, name=name)
     for k, chn in self.channels.items():
       if getattr(chn, "n_slow", 0):
         raise RuntimeError(f"{chn}: boundary would bounce through the host")
@@ -1961,9 +2058,9 @@ class Pipeline:
 
   @property
   def relay_ctx(self):
-    """The relay's context under transport 'relay' (its settings:
+    """The relay's context under transport 'relay' or 'hybrid' (its settings:
     `describe()`; where its time went: `timing()`), else None."""
-    return self.copy_ctx if self.transport == "relay" else None
+    return self.copy_ctx if self.transport in ("relay", "hybrid") else None
 
   def _runs(self, s):
     """Does this process compile and run stage s's programs: in one controller -- a Pathways client, one host's own
@@ -1987,7 +2084,7 @@ class Pipeline:
     pr = self.progs[c]
     return pr.build_split_last(acc) if c == self.C - 1 else pr.build_split(acc)
 
-  def _send(self, a, b, x):
+  def _send(self, a, b, x, *, is_bwd=False):
     """Stage a's activation / cotangent x -> stage b.  On the same stage (the
     turn of a V placement) it is already where it is needed: no copy, and
     nothing a later donation could clobber -- x has no other owner.
@@ -1999,8 +2096,33 @@ class Pipeline:
     the consumer's pop resolves (`_RelayBox`)."""
     if a == b:
       return x
-    y = self.channels[(a, b)].send_flat([x])[0]
-    return y if not self.multi or b in self.local else None
+    ch = (self.channels_bwd if is_bwd else self.channels)[(a, b)]
+    fp8_dt = None
+    if self._pp_dtype == "fp8":
+      fp8_dt = jnp.float8_e5m2 if is_bwd else jnp.float8_e4m3fn
+    elif self._pp_dtype == "fp8_fwd" and not is_bwd:
+      fp8_dt = jnp.float8_e4m3fn
+    if fp8_dt is None:
+      y = ch.send_flat([x])[0]
+      return y if not self.multi or b in self.local else None
+    if x is not None:
+      qkey = (a, fp8_dt)
+      qfn = self._pp_q_cache.get(qkey)
+      if qfn is None:
+        qfn = self._pp_q_cache[qkey] = _pp_quant_fn(self.meshes[a], self._act_spec, fp8_dt)
+      q, sc = qfn(x)
+    else:
+      q, sc = None, None
+    out = ch.send_flat([q, sc])
+    if self.multi and b not in self.local:
+      return None
+    dqkey = (b, fp8_dt)
+    dqfn = self._pp_dq_cache.get(dqkey)
+    if dqfn is None:
+      dqfn = self._pp_dq_cache[dqkey] = _pp_dequant_fn(self.meshes[b], self._act_spec, fp8_dt, self._act_dtype)
+    if self.multi or any(isinstance(it, (transfer.RelayFuture, transfer.XferFuture)) for it in out):
+      return transfer.MappedFuture(out, dqfn)
+    return dqfn(out[0], out[1])
 
   def _hop(self, t, s, x):
     """Stage t's gradient sum of squares (a replicated scalar) -> stage s, for
@@ -2716,7 +2838,8 @@ class Pipeline:
         jobs.append((st.update, (params, opt, grads, sqs, A(s, "scalar_f")), attr(st, "update"), s))
     # the boundary copies' collective-permute programs (transport 'ppermute') of
     # this process's stages: each runs on both stages' devices
-    for (a, b), ch in [*self.channels.items(), *self.sq_channels.items(), *self.tie_channels.items()]:
+    extra_ch = list(self.channels_bwd.items()) if self.channels_bwd is not self.channels else []
+    for (a, b), ch in [*self.channels.items(), *extra_ch, *self.sq_channels.items(), *self.tie_channels.items()]:
       if isinstance(ch, transfer.PermuteChannel) and (self._runs(a) or self._runs(b)):
         jobs.append((ch.prog, ch.lower_args(), attr(ch, "prog"), (a, b)))
     # MTP's tied embedding (`_tie`): the sum of its two gradients on chunk 0's stage and on the last chunk's
@@ -3007,6 +3130,48 @@ class Pipeline:
     tgts = np.roll(toks, -1, axis=1)
     return self.put_batch(toks, tgts)
 
+  def zipf_tokens(self, seed: int = 0, step: int = 0):
+    """Pure-uint32 dyadic Zipf-Mandelbrot (`s=1, q=32`) `[gbs, seq + 1]` int32 tokens
+    with 12.5% bursty per-document 4-token phrase reuse from a 32-phrase topic cache."""
+    vocab = int(self.scfg.model.vocab_size)
+    if vocab < 32:
+      raise ValueError(f"vocab_size must be >= 32, got {vocab}.")
+
+    def _mix32(x):
+      with np.errstate(over="ignore"):
+        h = np.asarray(x, dtype=np.uint32).copy()
+        h ^= h >> np.uint32(16)
+        h *= np.uint32(0x85EBCA6B)
+        h ^= h >> np.uint32(13)
+        h *= np.uint32(0xC2B2AE35)
+        h ^= h >> np.uint32(16)
+        return h
+
+    def _oct(h1, h2, q=32):
+      n_oct = max(1, ((vocab + q - 1) // q).bit_length())
+      with np.errstate(over="ignore"):
+        span = np.uint32(q) << (h1 % np.uint32(n_oct))
+        lo = span - np.uint32(q)
+        return (lo + (h2 % np.minimum(span, np.uint32(vocab) - lo))).astype(np.int32)
+
+    gbs, seq = (self.gbs, self.seq)
+    b = np.arange(gbs, dtype=np.uint32)[:, None]
+    t = np.arange(seq + 1, dtype=np.uint32)[None, :]
+    with np.errstate(over="ignore"):
+      salt = _mix32(np.asarray((seed & 0xFFFFFFFF) ^ ((step + 1) * 0x9E3779B9 & 0xFFFFFFFF), dtype=np.uint32))
+      sh = _mix32(b * np.uint32(0x85EBCA6B) ^ salt)
+      base = _oct(
+          _mix32(sh ^ (t * np.uint32(0x9E3779B9))),
+          _mix32(sh ^ (t * np.uint32(0xC2B2AE35)) ^ np.uint32(0x517CC1B7)),
+      )
+      ph = _mix32(sh ^ ((t // np.uint32(4)) * np.uint32(0x85EBCA6B)) ^ np.uint32(0x9FB21C65))
+      tslot = ((ph >> np.uint32(8)) & np.uint32(31)) * np.uint32(4) + (t % np.uint32(4))
+      topic = _oct(
+          _mix32(sh ^ (tslot * np.uint32(0x9E3779B9)) ^ np.uint32(0xA24BAED5)),
+          _mix32(sh ^ (tslot * np.uint32(0xC2B2AE35)) ^ np.uint32(0x12345678)),
+      )
+      return np.where((ph & np.uint32(7)) == np.uint32(0), topic, base).astype(np.int32)
+
   def maxtext_tokens(self, impl=None):
     """MaxText's synthetic batch (dataset_type=synthetic), bit for bit: [gbs,
     seq + 1] tokens from randint(key 0) under the PRNG MaxText draws it with
@@ -3258,10 +3423,10 @@ class Pipeline:
     (self._put_A if last else self._put_F)(st, op_f, fa, fwd_out)
     self._put_B(st, op_b, ba, bwd_out)
 
-  def _file(self, box, key, a, b, x):
+  def _file(self, box, key, a, b, x, *, is_bwd=False):
     """File stage a's output x as box[key], the input of an op on stage b
     (`_send`) -- under multi-controller JAX where stage b is local."""
-    y = self._send(a, b, x)
+    y = self._send(a, b, x, is_bwd=is_bwd)
     if not self.multi or y is not None:
       box[key] = y
 
@@ -3277,7 +3442,7 @@ class Pipeline:
       if o.kind == "F" and c != C - 1:
         self._file(st.act, (c + 1, m), s, place[c + 1], None)
       elif c != 0 and ((o.kind in ("B", "I") and c != C - 1) or (o.kind == "F" and c == C - 1)):
-        self._file(st.cotangents, (c - 1, m), s, place[c - 1], None)
+        self._file(st.cotangents, (c - 1, m), s, place[c - 1], None, is_bwd=True)
 
   def _take_F(self, st, op):
     c, m, s = op.c, op.m, op.s
@@ -3407,7 +3572,7 @@ class Pipeline:
       out, (st.gacc[c], st.lacc) = out[:-2], out[-2:]
     if c != 0:
       (dx,) = out
-      self._file(st.cotangents, (c - 1, m), s, self.place[c - 1], dx)
+      self._file(st.cotangents, (c - 1, m), s, self.place[c - 1], dx, is_bwd=True)
 
   def _take_B(self, st, op):
     c, m, s = op.c, op.m, op.s
@@ -3467,7 +3632,7 @@ class Pipeline:
     c, m, s = op.c, op.m, op.s
     self._put_acc(st, op, out)
     if c != 0:
-      self._file(st.cotangents, (c - 1, m), s, self.place[c - 1], out[0])
+      self._file(st.cotangents, (c - 1, m), s, self.place[c - 1], out[0], is_bwd=True)
 
   # The split backward (the zero-bubble schedules; ds_ep.ChunkPrograms.build_split): an I takes what its B would
   # but the accumulator, files the upstream cotangent and leaves its W buffer on the stage -- the crossing set it
@@ -3519,7 +3684,7 @@ class Pipeline:
     st.wbuf[(c, m)] = (cross, self.progs[c].build_split(op.acc).kept_of(args[:5]))
     if self.pace_i:
       st.last_i[c] = cross
-    self._file(st.cotangents, (c - 1, m), s, self.place[c - 1], dx)
+    self._file(st.cotangents, (c - 1, m), s, self.place[c - 1], dx, is_bwd=True)
 
   def _take_W(self, st, op):
     c, m = op.c, op.m
@@ -3593,6 +3758,7 @@ class Pipeline:
     # one would hold back from the other, and under 'relay' a hop's receive
     # is a future its update resolves (`transfer.resolve` passes the other
     # transports' arrays through).
+    transfer.flush_native_inflight()
     if self.multi and self.norm_reduce == "allreduce":
       total = self._global_sumsq(sq)
       zeros = self._gsq["zeros"]
@@ -3730,6 +3896,9 @@ class Pipeline:
     relay there)."""
     if self.multi and self.relay_ctx is not None:
       self.relay_ctx.close()
+    if self.multi and self.sq_relay_ctx is not None:
+      self.sq_relay_ctx.close()
+    transfer.flush_native_inflight()
 
   # --------------------------------------------------------------- report
   def lineage_sparsecore(self):
@@ -5882,7 +6051,8 @@ def make_parser():
   ap.add_argument(
       "--data",
       default="synthetic",
-      help="synthetic (numpy random tokens, targets the tokens rolled by one) | maxtext "
+      help="synthetic (numpy random tokens, targets the tokens rolled by one) | zipf "
+      "(dyadic Zipf-Mandelbrot s=1, q=32 with 12.5%% 4-token phrase reuse, deterministic) | maxtext "
       "(MaxText's dataset_type=synthetic batch, bit for bit, drawn as MaxText draws it, under "
       "threefry2x32) | "
       "npy:PATH ([gbs, seq + 1] integer tokens in [0, vocab), local or gs://; inputs "
@@ -5946,7 +6116,7 @@ def make_parser():
   ap.add_argument(
       "--transport",
       default="native",
-      choices=["native", "ppermute", "xfer", "relay"],
+      choices=["native", "ppermute", "xfer", "relay", "hybrid"],
       help="boundary copies: native (jax's copy: batched D2D in one process, its cross-host copy across "
       "processes -- on TPU v6e and v5p with jax 0.11.1 / libtpu 0.0.46 every receiving host aborts "
       "in it), ppermute (a collective-permute program over "
@@ -6697,8 +6867,8 @@ def main(argv=None):
   proxy = pathways.initialize()
   warnings.filterwarnings("ignore", message="Some donated buffers were not usable")
   a = make_parser().parse_args(argv)
-  if a.data not in ("synthetic", "maxtext") and not a.data.startswith("npy:"):
-    raise SystemExit(f"--data must be synthetic, maxtext or npy:PATH, not {a.data!r}")
+  if a.data not in ("synthetic", "zipf", "maxtext") and not a.data.startswith("npy:"):
+    raise SystemExit(f"--data must be synthetic, zipf, maxtext or npy:PATH, not {a.data!r}")
   if a.max_ahead is not None and a.max_ahead < 0:
     raise SystemExit(f"--max-ahead must be >= 0 (leave it out for no bound), not {a.max_ahead}")
   # Checked now, not where they are used, after the compile and warm-up (--bench divides by --steps there).
@@ -6929,7 +7099,12 @@ def main(argv=None):
     batch = p.synthetic_batch()
   else:
     impl = MAXTEXT_BATCH_PRNG if a.data == "maxtext" else None
-    toks = p.maxtext_tokens(impl) if impl else load_tokens(a.data[len("npy:") :])
+    if a.data == "zipf":
+      toks = p.zipf_tokens(seed=0, step=0)
+    elif impl:
+      toks = p.maxtext_tokens(impl)
+    else:
+      toks = load_tokens(a.data[len("npy:") :])
     try:
       batch = p.token_batch(toks)
     except ValueError as e:
