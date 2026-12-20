@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797784982230,
+  "lastUpdate": 1797799550238,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -94314,6 +94314,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1919.694,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 526,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Jingwei Zuo",
+            "username": "Dr-Left",
+            "email": "jzuo@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "ff317a9e8767ceea055342d835b4c84bde8c8ff5",
+          "message": "Threaded (non-SPMD) streaming DiLoCo trainer.\n\n# Description\n\nAdds `enable_threaded_diloco`, an alternative runner for streaming DiLoCo. SPMD\nDiLoCo compiles all replicas into one program. This runner starts one host thread\nper `diloco` slice in a single controller (Pathways), and each thread runs the\nregular MaxText train step on its own submesh. An outer syncer runs the Nesterov\nouter step on the learners' colocated CPU devices. At each sync step a learner\nextracts one fragment and hands it to the syncer; `num_communication_overlapping_steps`\nsteps later it applies the synced fragment. A learner waits only if that fragment\nhas not arrived by the step that applies it.\n\n-   `threaded_transport.py`: in-process mailboxes keyed by (step, fragment) that\n    buffer early messages, with a shared abort flag, a startup readiness barrier\n    reached after setup/layout-check/step 0, and progress-based steady-state\n    deadlines (reset on any mailbox `put()`), so a failure in any thread stops\n    all of them instead of deadlocking. The first abort's cause is kept, and the\n    waiters' `TransportAborted` is chained to it.\n-   `threaded_diloco.py`:\n    -   `OuterSyncer` averages the learners' fragments and runs the outer step, each\n        fragment's steps in sync-step order. With\n        `threaded_diloco_replicate_outer_step` (default), the learners' colocated\n        CPU submeshes are stacked along `diloco` into a unified `syncer_mesh` via\n        `concatenate_by_mesh_axis` / `split_by_mesh_axis`, merging fragments with\n        an XLA `all-reduce` over `diloco` while keeping each learner's result\n        local.\n    -   `Learner` builds its train state on its submesh (via the submesh hooks from\n        the previous CL). Learner 0's initial parameters seed the outer state, as\n        SPMD DiLoCo does. With `shard_optimizer_over_data`, the state is resharded\n        via `sharding.reshard_train_state` before the fragment layouts are built.\n        Every learner's transfer layout must match the first learner's\n        (`same_layout_as`) before any fragment is sent, since the syncer averages\n        fragments element by element.\n    -   Any failure, including during setup, aborts the transport (and breaks the\n        readiness barrier); the run raises the root cause and logs the other\n        threads' failures with tracebacks. A `StopTraining` root cause ends the\n        run normally.\n    -   The train loop prefetches synced fragments on a side thread, runs eval\n        before writing each step's train metrics (matching `train_loop`, with\n        `mark_eval_loop_start`), writes metrics on a bounded logging thread every\n        step (MetricLogger applies `log_period`), and times steps by completion.\n    -   Single-writer outputs (profiler, GCS metrics, metrics file, W&B, managed\n        diagnostics) belong to learner 0; every learner writes its own TensorBoard\n        run (`<run_name>_learner_<i>`). Per-learner configs also strip the\n        `diloco` axis from the eval rules and the parallelism lists.\n-   `train.run()` dispatches to `run_threaded_diloco` when the flag is set.\n-   Config: `enable_threaded_diloco`, `threaded_diloco_replicate_outer_step`,\n    `threaded_diloco_transport_timeout_seconds`. Validation requires streaming\n    DiLoCo with at least 2 replicas, a `diloco` mesh axis, overlap shorter than a\n    full sync period, and per-learner batch fields divisible by the replica count.\n    It rejects checkpointing (`enable_checkpointing`,\n    `enable_multi_tier_checkpointing`, `enable_emergency_checkpoint`),\n    `colocated_python_data_input`, `enable_rampup_batch_size`, `enable_mllog`,\n    `elastic_enabled`, and datasets other than synthetic/grain/tfds/hf\n    (`moe_dropless_fallback='step'` is already rejected with DiLoCo). The tokamax\n    GMM restriction for SPMD DiLoCo does not apply.\n\nThe schedule (which fragment syncs at which step, the apply delay, and\n`communication_overlapping_alpha`) matches SPMD streaming DiLoCo.\n\n# Tests\n\n-   New `tests/unit/threaded_diloco_test.py`: transport delivery, abort, cause\n    chaining, startup barrier and progress-based timeouts; sync schedule and\n    ordering; learner config; config validation; the cross-learner layout check;\n    the syncer for both replicate settings (including HLO `all-reduce` check and\n    overlapping-CPU fallback); prefetch races and failures; eval cadence and\n    `mark_eval_loop_start`; metrics every step; thread cleanup; and end-to-end\n    runs on 4 CPU devices (with disjoint patched `colocated_cpu_devices`) where a\n    failure in setup, the loop, the profiler or the syncer stops every thread\n    promptly and raises the injected exception.\n-   `OracleTest`: runs the real threaded trainer (with disjoint patched\n    `colocated_cpu_devices`) with a deterministic parameter update and compares\n    both learners' final parameters with a host NumPy reference of streaming\n    DiLoCo (SPMD schedule, fragment masks from the fragmenter): tau=1; tau=0 with\n    alpha=0.5 and the outer step on one learner; tau=2 with alpha=0.25 and\n    bucketization; Zero-1; learners starting apart. Mutations that drop the apply,\n    omit `move_fragment` in `_prefetch`, seed the outer state with zeros or per\n    target, or skip or delay the Zero-1 reshard make it fail.\n-   New `test_threaded_streaming_diloco_trains` in `tests/integration/diloco_test.py`:\n    end-to-end `train.main` on CPU (needs 2 devices; 2 learners, 3 fragments, tau=1,\n    bucketized), checking the metrics file has every step with a finite loss.\n-   Hardware & loss parity (`2x v6e-8` Pathways, Qwen3-8B bf16, 37 fragments,\n    `tau=5`, bucketized, synthetic data):\n    -   200-step A/B comparing the stacked `concatenate/split_by_mesh_axis` +\n        XLA:CPU `all-reduce` syncer (`v6e-cc-par2`,\n        [Pantheon](https://console.cloud.google.com/logs/query;query=resource.type%3D%22k8s_container%22%0Aresource.labels.project_id%3D%22cloud-tpu-shared-capacity%22%0Aresource.labels.location%3D%22southamerica-west1%22%0Aresource.labels.cluster_name%3D%22bodaborg-v6e-nap%22%0Aresource.labels.pod_name%3A%22v6e-cc-par2-%22%0Aseverity%3E%3DDEFAULT))\n        vs. the `move_fragment` single-target baseline (`v6e-cc-ref2`,\n        [Pantheon](https://console.cloud.google.com/logs/query;query=resource.type%3D%22k8s_container%22%0Aresource.labels.project_id%3D%22cloud-tpu-shared-capacity%22%0Aresource.labels.location%3D%22southamerica-west1%22%0Aresource.labels.cluster_name%3D%22bodaborg-v6e-nap%22%0Aresource.labels.pod_name%3A%22v6e-cc-ref2-%22%0Aseverity%3E%3DDEFAULT)):\n        both exit 0 with 0 errors, and per-learner `loss` and `perplexity` match\n        400/400 steps identically (`max|diff| = 0.000`, e.g. step 0 `12.430 / 12.433`\n        -> step 199 `6.392 / 6.557`). Combined with `OracleTest` and\n        `SpmdParityTest` (`rtol=1e-5` against SPMD streaming DiLoCo), this\n        verifies step-by-step parity.\n    -   40-step eval run (`eval_interval=39`, `v6e-cc-e2e1`,\n        [Pantheon](https://console.cloud.google.com/logs/query;query=resource.type%3D%22k8s_container%22%0Aresource.labels.project_id%3D%22cloud-tpu-shared-capacity%22%0Aresource.labels.location%3D%22southamerica-west1%22%0Aresource.labels.cluster_name%3D%22bodaborg-v6e-nap%22%0Aresource.labels.pod_name%3A%22v6e-cc-e2e1-%22%0Aseverity%3E%3DDEFAULT)):\n        exits 0, step-0 and final step-39 eval summaries finalized on their\n        respective train steps.\n\n# PR Series for threaded Streaming DiLoCo\n\nhttps://github.com/AI-Hypercomputer/maxtext/pull/5392\nhttps://github.com/AI-Hypercomputer/maxtext/pull/5393\nhttps://github.com/AI-Hypercomputer/maxtext/pull/5394\nhttps://github.com/AI-Hypercomputer/maxtext/pull/5503\nhttps://github.com/AI-Hypercomputer/maxtext/pull/5504\nhttps://github.com/AI-Hypercomputer/maxtext/pull/5505\nhttps://github.com/AI-Hypercomputer/maxtext/pull/5506\n\n# Checklist\n\nBefore submitting this PR, please make sure (put X in square brackets):\n- [x] I have performed a self-review of my code. For an optional AI review, add the `gemini-review` label.\n- [x] I have necessary comments in my code, particularly in hard-to-understand areas.\n- [x] I have run end-to-end tests tests and provided workload links above if applicable.\n- [x] I have made or will make corresponding changes to the doc if needed, including adding new documentation pages to the relevant Table of Contents (toctree directive) as explained in [our documentation](https://maxtext.readthedocs.io/en/latest/development.html#adding-new-documentation-files).\n\nPiperOrigin-RevId: 1049374622",
+          "timestamp": "2026-12-20T17:28:16Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/ff317a9e8767ceea055342d835b4c84bde8c8ff5"
+        },
+        "date": 1797799549410,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 224.68399999999994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 262.2929999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 77,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1589.9309999999998,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 148.1059999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 15,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 283.48099999999994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 186,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1919.138,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 489,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1420.5990000000004,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 406.44400000000013,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 186,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1926.2749999999996,
             "unit": "sec"
           },
           {
