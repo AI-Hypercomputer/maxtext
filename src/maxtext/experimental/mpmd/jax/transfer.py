@@ -74,7 +74,11 @@ import jax
 from jax import lax
 from jax._src import distributed
 from jax.sharding import Mesh, NamedSharding, PartitionSpec, Sharding, SingleDeviceSharding
-from jaxlib import xla_client as xc
+
+try:
+  from jaxlib import xla_client as xc
+except ModuleNotFoundError:
+  from jax._src.lib import xla_client as xc
 
 from maxtext.experimental.mpmd.jax import pathways
 
@@ -556,6 +560,47 @@ def _global_index_values(sharding, shape):
   return tuple(sharding.devices_indices_map(tuple(shape)).values())
 
 
+_NATIVE_RECV_INFLIGHT = collections.deque()
+
+
+def _native_max_inflight() -> int:
+  """Returns the optional per-process soft in-flight recv leaf cap for `CrossProcessChannel` (0 = unlimited).
+
+  Some TPU generations reserve a bounded pool of on-device receive sync flags per TensorCore.
+  Capping concurrent unready receives prevents sync-flag pool starvation under native DCN copies.
+  Because `_BATCHED_COPY` dispatches all leaves of one `send_flat` call atomically in a single
+  runtime operation, this acts as a soft pre-dispatch cap across sends: before issuing a batch
+  with `n_recv` destination leaves, prior unready receives are drained to `max(0, cap - n_recv)`
+  (so a single atomic batch with `n_recv >= cap` drains all earlier sends to 0 before running).
+  """
+  raw = os.environ.get("MPMD_NATIVE_MAX_INFLIGHT", "").strip()
+  return int(raw) if raw else 0
+
+
+def _drain_native_inflight(target_max: int) -> None:
+  """Prunes completed/deleted recv arrays and blocks oldest until `len <= target_max`."""
+  while _NATIVE_RECV_INFLIGHT:
+    head = _NATIVE_RECV_INFLIGHT[0]
+    if (hasattr(head, "is_deleted") and head.is_deleted()) or (hasattr(head, "is_ready") and head.is_ready()):
+      _NATIVE_RECV_INFLIGHT.popleft()
+      continue
+    if len(_NATIVE_RECV_INFLIGHT) <= target_max:
+      break
+    arr = _NATIVE_RECV_INFLIGHT.popleft()
+    if hasattr(arr, "is_deleted") and arr.is_deleted():
+      continue
+    try:
+      arr.block_until_ready()
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      if "deleted or donated" not in str(e).lower():
+        raise
+
+
+def flush_native_inflight() -> None:
+  """Drains all tracked in-flight `CrossProcessChannel` receive arrays."""
+  _drain_native_inflight(0)
+
+
 class CrossProcessChannel:
   """One stage boundary between stages that live on different processes.
 
@@ -690,7 +735,15 @@ class CrossProcessChannel:
             f"{self.src[i]}"
         )
       srcs.append(x)
+    cap = _native_max_inflight()
+    n_recv = sum(self.owns_dst) if cap > 0 else 0
+    if n_recv > 0:
+      _drain_native_inflight(max(0, cap - n_recv))
     out = _BATCHED_COPY(srcs, self._dev_lists, self.dst, self._copy_semantics)
+    if n_recv > 0:
+      for i, a in enumerate(out):
+        if self.owns_dst[i]:
+          _NATIVE_RECV_INFLIGHT.append(a)
     return list(out)
 
   def send(self, tree):
@@ -871,15 +924,37 @@ class PermuteChannel:
 
 
 def _host_ip():
-  """This host's address peers can reach (the pod IP on GKE hostNetwork)."""
-  s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-  try:
-    s.connect(("10.255.255.255", 1))  # no packet is sent; picks the outgoing interface
-    return s.getsockname()[0]
-  except OSError:
-    return socket.gethostbyname(socket.gethostname())
-  finally:
-    s.close()
+  """This host's address peers can reach (the pod IP on GKE hostNetwork, or on an IPv6-only host its IPv6 address)."""
+  for family, probe in ((socket.AF_INET, "10.255.255.255"), (socket.AF_INET6, "2001:4860:4860::8888")):
+    try:
+      s = socket.socket(family, socket.SOCK_DGRAM)
+    except OSError:
+      continue
+    try:
+      s.connect((probe, 1))  # no packet is sent; picks the outgoing interface
+      return s.getsockname()[0]
+    except OSError:
+      pass
+    finally:
+      s.close()
+  for family in (socket.AF_INET, socket.AF_INET6):
+    try:
+      return socket.getaddrinfo(socket.gethostname(), None, family)[0][4][0]
+    except OSError:
+      pass
+  raise OSError(f"no IPv4 or IPv6 address for {socket.gethostname()}")
+
+
+def _family(host):
+  """The socket family of a numeric address: AF_INET6 when it holds a ':'."""
+  return socket.AF_INET6 if ":" in host else socket.AF_INET
+
+
+def _hostport(host, port):
+  """host:port, an IPv6 host bracketed ([::1]:0) unless MPMD_XFER_BARE_V6=1."""
+  if ":" in host and os.environ.get("MPMD_XFER_BARE_V6", "0") != "1":
+    return f"[{host}]:{port}"
+  return f"{host}:{port}"
 
 
 def _deadline(timeout_s):
@@ -897,18 +972,32 @@ class XferContext:
   One per process: its address is published under a key of the process, so
   get it with `xfer_context()` rather than constructing another."""
 
-  def __init__(self, n_transport=None, parallel_copies=None, transfer_size=None, timeout_s=1800):
+  def __init__(
+      self,
+      n_transport=None,
+      parallel_copies=None,
+      transfer_size=None,
+      timeout_s=None,
+      ips=None,
+      pinned=None,
+      use_raw=None,
+      fast=None,
+  ):
     if _XFER_CONTEXT is not None:
       raise RuntimeError(
           "this process already has an XferContext (its address is published once): " "use transfer.xfer_context()"
       )
-    # MPMD_XFER_TRANSPORTS / _COPIES / _CHUNK_MB tune the sockets (defaults measured on v6e-256:
-    # 8.95 GB/s per host for a 1 GiB boundary).  0 means the same given or from the environment (_relay_setting).
+    # MPMD_XFER_FAST=1 selects the multi-NIC TPU roofline preset (auto PCIe PSP / eth0+dcn1 / eth1+eth2,
+    # 16 transports, 64 parallel copies, 2 MiB chunks for 3-stage D2H->TCP->H2D pipelining, use_raw_buffers=True).
+    # Any explicit MPMD_XFER_* env var overrides the preset.
+    fast = bool(int(_relay_setting(fast, "MPMD_XFER_FAST", 0)))
     n_transport = int(_relay_setting(n_transport, "MPMD_XFER_TRANSPORTS", 16))
-    parallel_copies = int(_relay_setting(parallel_copies, "MPMD_XFER_COPIES", 32))
+    parallel_copies = int(_relay_setting(parallel_copies, "MPMD_XFER_COPIES", 64 if fast else 32))
     if transfer_size is None:
-      transfer_size = int(float(_relay_setting(None, "MPMD_XFER_CHUNK_MB", 16)) * 2**20)
-    timeout_s = float(timeout_s)
+      transfer_size = int(float(_relay_setting(None, "MPMD_XFER_CHUNK_MB", 2 if fast else 16)) * 2**20)
+    else:
+      transfer_size = int(transfer_size)
+    timeout_s = float(_relay_setting(timeout_s, "MPMD_RELAY_TIMEOUT", 1800))
     # All checked before the server starts: nothing stops it again, and with no transport addresses its sender
     # CHECK-fails, taking the process down (jax 0.11.1).
     for bad, what in (
@@ -919,6 +1008,8 @@ class XferContext:
     ):
       if bad:
         raise ValueError(f"XferContext: {what}")
+    pinned = bool(int(_relay_setting(pinned, "MPMD_XFER_PINNED", 0)))
+    use_raw = bool(int(_relay_setting(use_raw, "MPMD_XFER_RAW", 1 if fast else 0)))
     self.client = distributed.global_state.client
     if self.client is None:
       raise RuntimeError(
@@ -929,23 +1020,49 @@ class XferContext:
     from jax.experimental import transfer as jxt  # pylint: disable=import-outside-toplevel
 
     self.jxt, self.timeout_s = jxt, timeout_s
+    self.timeout_ms = max(1, int(timeout_s * 1000))
     ip = os.environ.get("MPMD_XFER_IP") or _host_ip()
+    # MPMD_XFER_IPS: stripe bulk transports over several NICs (eth0,dcn1 or 'auto'), as MPMD_RELAY_IPS
+    # does for the relay; the control address stays `ip`.
+    ips_spec = _relay_setting(ips, "MPMD_XFER_IPS", "auto" if fast else "")
+    try:
+      t_ips = resolve_relay_ips(ips_spec) or [ip]
+    except ValueError:
+      if fast and ips is None and not os.environ.get("MPMD_XFER_IPS", "").strip():
+        t_ips = [ip]  # single-NIC / CPU test host without dual DCN interfaces
+      else:
+        raise
+    self.n_transport, self.parallel_copies, self.transfer_size = n_transport, parallel_copies, transfer_size
+    self.ips, self.pinned, self.use_raw = t_ips, pinned, use_raw
     backend = jax.local_devices()[0].client
+    kw = {"max_num_parallel_copies": parallel_copies, "transfer_size": transfer_size}
+    if pinned:
+      kw["supports_pinned_allocator"] = True
+    if use_raw:
+      kw["use_raw_buffers"] = True
     self.srv = jxt.start_transfer_server(
         backend,
-        f"{ip}:0",
-        [f"{ip}:0"] * n_transport,
-        max_num_parallel_copies=parallel_copies,
-        transfer_size=transfer_size,
+        _hostport(ip, 0),
+        [_hostport(t_ips[i % len(t_ips)], 0) for i in range(n_transport)],
+        **kw,
     )
     self.pid = jax.process_index()
     self.client.key_value_set(f"mpmd/xfer_addr/{self.pid}", self.srv.address())
     self._conns, self._channels = {}, {}
+    if fast and self.pid in (0, 1):
+      print(self.describe(), flush=True)
+
+  def describe(self):
+    return (
+        f"xfer p{self.pid} at {self.srv.address()}: {self.n_transport} transports over {','.join(self.ips)}, "
+        f"copies={self.parallel_copies}, chunk={self.transfer_size / 2**20:g} MiB, "
+        f"pinned={int(self.pinned)}, raw={int(self.use_raw)}"
+    )
 
   def conn(self, peer):
     """The connection to process `peer`'s transfer server, made at its first use."""
     if peer not in self._conns:
-      addr = self.client.blocking_key_value_get(f"mpmd/xfer_addr/{peer}", int(self.timeout_s * 1000))
+      addr = self.client.blocking_key_value_get(f"mpmd/xfer_addr/{peer}", self.timeout_ms)
       self._conns[peer] = self.srv.connect(addr)
     return self._conns[peer]
 
@@ -1209,6 +1326,7 @@ _RELAY_DRAIN = 1 << 20  # a reader's scratch buffer for a failed receive's late 
 # under mpmd/relay/<n>.  A context takes its number under the lock, once its address is published.
 _relay_lock = threading.Lock()
 _relay_contexts = 0
+_relay_xfer_namespaces = 0
 # RelayContext.timing's measures, in seconds: a sample per shard sent
 # (send_*), per receive completed (recv_wire, recv_dispatch), and per
 # receive its consumer resolved (recv_wait).  None of them holds a receive's
@@ -1308,14 +1426,116 @@ def host_net_settings():
   }
 
 
-def _relay_socket(sockbuf):
+def iface_addrs():
+  """Returns usable host addresses by interface (`{name: [numeric address]}`).
+
+  Collects global-scope IPv6 addresses from `/proc/net/if_inet6` (neither tentative
+  nor deprecated; permanent ones first), then IPv4 addresses via `SIOCGIFADDR`.
+  Multi-NIC TPU hosts carry DCN traffic across two high-bandwidth NICs while
+  `_host_ip` picks only the single default-route interface.
+  """
+  out = {}
+  try:
+    with open("/proc/net/if_inet6", encoding="ascii") as f:
+      rows = [line.split() for line in f]
+  except OSError:
+    rows = []
+  v6 = []
+  for r in rows:
+    if len(r) < 6:
+      continue
+    hexaddr, scope, flags, name = r[0], int(r[3], 16), int(r[4], 16), r[5]
+    if scope != 0 or flags & 0x60:  # global only; IFA_F_DEPRECATED 0x20, IFA_F_TENTATIVE 0x40
+      continue
+    addr = socket.inet_ntop(socket.AF_INET6, bytes.fromhex(hexaddr))
+    v6.append((name, not flags & 0x80, addr))  # IFA_F_PERMANENT 0x80 first
+  for name, _, addr in sorted(v6, key=lambda t: (t[0], t[1])):
+    out.setdefault(name, []).append(addr)
+  try:
+    import fcntl  # pylint: disable=import-outside-toplevel
+
+    names = sorted(os.listdir("/sys/class/net"))
+  except (ImportError, OSError):
+    names = []
+  for name in names:
+    try:
+      s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    except OSError:  # IPv6-only host
+      break
+    try:
+      raw = fcntl.ioctl(s.fileno(), 0x8915, struct.pack("256s", name[:15].encode()))  # SIOCGIFADDR
+      addr = socket.inet_ntop(socket.AF_INET, raw[20:24])
+      if not addr.startswith("127."):
+        out.setdefault(name, []).append(addr)
+    except OSError:
+      pass
+    finally:
+      s.close()
+  return out
+
+
+def resolve_relay_ips(spec, prefixes=None):
+  """Resolves `MPMD_RELAY_IPS` / `MPMD_XFER_IPS` into one numeric address per NIC.
+
+  Args:
+    spec: Comma-separated interface names (`eth1,eth2`) and/or numeric addresses,
+      `'auto'` to discover hardware PCIe PSP dual-200G NICs or known dual-NIC pairs,
+      or `''` for the default single `_host_ip` address (`[]`).
+    prefixes: Optional comma-separated interface name prefixes overriding `MPMD_RELAY_IFACES`.
+
+  Returns:
+    List of deduplicated numeric IP addresses in a single address family.
+  """
+  spec = (spec or "").strip()
+  if not spec:
+    return []
+  have = iface_addrs()
+  if spec == "auto":
+    # Multi-NIC TPU hosts expose 2x200G PCIe PSP NICs (eth0+dcn1, dcn2+dcn3, or eth1+eth2).
+    # Prefer hardware /device/psp NICs when >=2 exist so multi-NIC striping never includes a
+    # slow management interface.
+    raw_pre = prefixes or os.environ.get("MPMD_RELAY_IFACES", "")
+    psp_names = [n for n in sorted(have) if os.path.exists(f"/sys/class/net/{n}/device/psp")]
+    if raw_pre:
+      pre = tuple(p.strip() for p in raw_pre.split(",") if p.strip())
+      names = [n for n in sorted(have) if n.startswith(pre)]
+    elif len(psp_names) >= 2:
+      names = psp_names
+    elif "eth0" in have and "dcn1" in have:
+      names = ["eth0", "dcn1"]
+    elif "dcn2" in have and "dcn3" in have:
+      names = ["dcn2", "dcn3"]
+    elif "eth1" in have and "eth2" in have:
+      names = ["eth1", "eth2"]
+    else:
+      names = [n for n in sorted(have) if n.startswith(("dcn", "eth"))]
+    if not names:
+      raise ValueError(f"MPMD_RELAY_IPS=auto: no DCN/eth interface with an address here (have {have})")
+  else:
+    names = [x.strip() for x in spec.split(",") if x.strip()]
+  ips = []
+  for n in names:
+    if n in have:
+      v6 = [a for a in have[n] if ":" in a]
+      ips.append((v6 or have[n])[0])
+    elif ":" in n or n.replace(".", "").isdigit():
+      ips.append(n)
+    else:
+      raise ValueError(f"MPMD_RELAY_IPS: {n!r} is no address and no interface with one here (have {have})")
+  fams = {_family(a) for a in ips}
+  if len(fams) > 1:  # 'auto' over a dual-stack host: keep the IPv6 ones
+    ips = [a for a in ips if ":" in a]
+  return list(dict.fromkeys(ips))
+
+
+def _relay_socket(sockbuf, family=socket.AF_INET):
   """A TCP socket with Nagle off, and SO_SNDBUF / SO_RCVBUF of `sockbuf` bytes
   if asked (0: left to the kernel).  An explicit size switches the kernel's
   autotuning off and is capped at net.core.[rw]mem_max unless the process may
   force it: on the TPU VM this was written on that cap is 212992 bytes while
   autotuning grows a receive buffer to tcp_rmem's 300 MB, so the default
   leaves it alone."""
-  s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+  s = socket.socket(family, socket.SOCK_STREAM)
   s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
   if sockbuf:
     force = (32, 33) if sys.platform.startswith("linux") else (None, None)  # SO_{SND,RCV}BUFFORCE
@@ -1329,15 +1549,19 @@ def _relay_socket(sockbuf):
   return s
 
 
-def _relay_connect(addr, sockbuf, timeout_s):
+def _relay_connect(addr, sockbuf, timeout_s, src=None):
   """A stream to a peer's listener (retrying a refusal for up to a minute),
   left BLOCKING -- one sendmsg per chunk, the GIL released for all of it --
-  with the kernel's SO_SNDTIMEO bounding a peer that stops reading."""
+  with the kernel's SO_SNDTIMEO bounding a peer that stops reading.  `src`:
+  the local address to send from (multi-NIC relay: the NIC's own), else the
+  kernel's choice."""
   deadline = time.monotonic() + min(timeout_s, 60.0)
   while True:
-    s = _relay_socket(sockbuf)
+    s = _relay_socket(sockbuf, _family(addr[0]))
     s.settimeout(10.0)
     try:
+      if src:
+        s.bind((src, 0))
       s.connect(addr)
       break
     except OSError:
@@ -1510,10 +1734,88 @@ class RelayFuture:
     return f'<RelayFuture {self._r.what()} leaf {self._i}{"" if self.done() else " pending"}>'
 
 
+_PACE_MODES = {
+    "0": "",
+    "false": "",
+    "off": "",
+    "no": "",
+    "1": "1",
+    "true": "1",
+    "on": "1",
+    "yes": "1",
+    "late": "late",
+}
+
+
+def _parse_xfer_pace(val):
+  """Parses `MPMD_XFER_PACE` ('0'/'1'/'late') -> '', '1', or 'late'."""
+  if isinstance(val, bool):
+    return "1" if val else ""
+  key = str(val).strip().lower()
+  if key not in _PACE_MODES:
+    raise ValueError(f"RelayContext: MPMD_XFER_PACE={val!r}: want '0', '1', or 'late'")
+  return _PACE_MODES[key]
+
+
+class XferFuture:
+  """Lazy barrier over a pulled array matching `RelayFuture`'s contract.
+
+  When `MPMD_XFER_PACE=1` (default when `backend="xfer"`), `RelayChannel` wraps
+  each received leaf so `transfer.resolve()` blocks host dispatch until the
+  transfer completes on device, preventing intra-step HBM fragmentation. When
+  `MPMD_XFER_PACE=late`, `resolve()` records the array on `pending` and
+  returns immediately so the consumer enqueues ahead of H2D completion, while
+  the next receiver `RelayChannel.send_flat` flushes `pending` to keep
+  runahead = 1 op.
+  """
+
+  __slots__ = ("_arr", "_done", "_pending")
+
+  def __init__(self, arr, pending=None):
+    """Initializes the future around a pulled `jax.Array`."""
+    self._arr = arr
+    self._done = False
+    self._pending = pending
+
+  def done(self):
+    """Returns whether `result()` has already released this future."""
+    return self._done
+
+  def result(self):
+    """Returns the pulled array, awaiting device readiness unless deferred."""
+    if not self._done:
+      if self._pending is not None:
+        self._pending.append(self._arr)
+      else:
+        jax.block_until_ready(self._arr)
+      self._done = True
+    return self._arr
+
+  def __repr__(self):
+    return f"<XferFuture done={self._done} late={self._pending is not None}>"
+
+
+_XferFuture = XferFuture
+
+
+class MappedFuture:
+  """Wraps a sequence of pending futures/arrays and applies `fn(*resolved)` on `resolve()`."""
+
+  __slots__ = ("_items", "_fn", "_done", "_val")
+
+  def __init__(self, items, fn):
+    self._items, self._fn, self._done, self._val = tuple(items), fn, False, None
+
+  def result(self):
+    if not self._done:
+      self._val = self._fn(*(resolve(it) for it in self._items))
+      self._done = True
+    return self._val
+
+
 def resolve(x):
-  """`x` itself, or -- a RelayFuture -- the array it stands for, blocking
-  until it has arrived."""
-  return x.result() if isinstance(x, RelayFuture) else x
+  """Returns `x` itself, or blocks on a `RelayFuture`, `XferFuture`, or `MappedFuture`."""
+  return x.result() if isinstance(x, (RelayFuture, XferFuture, MappedFuture)) else x
 
 
 class _RelayUnsent:
@@ -1619,11 +1921,15 @@ class _RelayPeer:
     meanwhile (`_fail`, `abort`), which `_shut` acted on already and would
     miss a stream opened after it: that one is closed here."""
     ctx = self.ctx
-    addr, token = ctx.kv.blocking_key_value_get(f"{ctx.key}/addr/{self.pid}", int(ctx.timeout_s * 1000)).split()
-    host, port = addr.rsplit(":", 1)
+    addrs, token = ctx.kv.blocking_key_value_get(f"{ctx.key}/addr/{self.pid}", int(ctx.timeout_s * 1000)).split()
+    peers = []
+    for addr in addrs.split(","):  # one listener per NIC of the peer's (MPMD_RELAY_IPS), else one
+      host, port = addr.rsplit(":", 1)
+      peers.append((host, int(port)))
     token = bytes.fromhex(token)  # the peer's: each HELLO carries it
+    local = ctx.ips if len(ctx.ips) > 1 else [None]
     for i in range(ctx.streams):
-      s = _relay_connect((host, int(port)), ctx.sockbuf, ctx.timeout_s)
+      s = _relay_connect(peers[i % len(peers)], ctx.sockbuf, ctx.timeout_s, src=local[i % len(local)])
       with self.cv:
         if self.failed is not None:
           s.close()
@@ -1844,8 +2150,12 @@ class RelayContext:
       sockbuf_mb=None,
       send_mb=None,
       recv_mb=None,
+      ips=None,
+      backend=None,
+      pace=None,
   ):
     env = os.environ.get
+    global _relay_contexts, _relay_xfer_namespaces
     if kv is None:
       kv = distributed.global_state.client
       if kv is None:
@@ -1854,6 +2164,48 @@ class RelayContext:
         )
     self.kv = kv
     self.pid = jax.process_index() if pid is None else int(pid)
+    self._xfer = None
+    self._xfer_base = 0
+    self.xfer_pace = ""
+    self._pace_pending = []
+    backend = str(_relay_setting(backend, "MPMD_RELAY_BACKEND", "tcp")).strip().lower()
+    if backend not in ("tcp", "xfer"):
+      raise ValueError(f"RelayContext: MPMD_RELAY_BACKEND={backend!r}: want 'tcp' or 'xfer'")
+    if backend == "xfer":
+      timeout_s = float(_relay_setting(timeout_s, "MPMD_RELAY_TIMEOUT", 1800))
+      if not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise ValueError(f"RelayContext: a {timeout_s:g} s timeout (MPMD_RELAY_TIMEOUT): want more than 0")
+      self.xfer_pace = _parse_xfer_pace(_relay_setting(pace, "MPMD_XFER_PACE", "1"))
+      self.timeout_s = timeout_s
+      self.send_cap, self.recv_cap = 0, 0
+      self._lock = threading.Lock()
+      self._cv = threading.Condition(self._lock)
+      self._room = threading.Condition(self._lock)
+      self._inflight = 0
+      self._tlock = threading.Lock()
+      self._times, self._channels, self._recvs, self._peers, self._readers = {}, {}, {}, {}, []
+      self._floor, self._retired, self._dead, self._pool = {}, {}, set(), {}
+      self._streams_from, self._gone, self._gone_why = {}, set(), {}
+      self._closing = self._closed = False
+      self.received = 0
+      self._fatal = self._send_err = None
+      self._listener, self._listeners, self._lsocks, self._lsock = None, [], [], None
+      with _relay_lock:
+        if _relay_xfer_namespaces >= 255:
+          raise ValueError("RelayContext(backend='xfer'): exhausted 24-bit XferChannel namespace slots")
+        self._xfer = xfer_context(fast=True, timeout_s=timeout_s, ips=ips)
+        _relay_xfer_namespaces += 1
+        self.key = key or f"mpmd/relay/{_relay_contexts}"
+        self._xfer_base = _relay_xfer_namespaces << 16
+        self.streams = self._xfer.n_transport
+        self.chunk = self._xfer.transfer_size
+        self.sockbuf = 0
+        self.ips = list(self._xfer.ips)
+        self.address = self._xfer.srv.address()
+        self.addresses = [self.address]
+        if key is None:
+          _relay_contexts += 1
+      return
     streams = int(_relay_setting(streams, "MPMD_RELAY_STREAMS", 8))
     chunk_mb = float(_relay_setting(chunk_mb, "MPMD_RELAY_CHUNK_MB", 4))
     timeout_s = float(_relay_setting(timeout_s, "MPMD_RELAY_TIMEOUT", 1800))
@@ -1903,32 +2255,47 @@ class RelayContext:
     self._times = {}  # (measure, channel name) -> [samples, their sum, their largest,
     #   the newest _RELAY_SAMPLES of them], in seconds
     self._listener = None
+    self._listeners, self._lsocks = [], []
     # A stream's HELLO must carry it: the peers read it with the address, from the key-value store,
     # so a connection from anywhere else -- another job, a port scan -- is refused.
     self._token = secrets.token_bytes(16)
-    global _relay_contexts
+    self.ips = [] if ip else resolve_relay_ips(_relay_setting(ips, "MPMD_RELAY_IPS", ""))
+    sw = float(_relay_setting(None, "MPMD_RELAY_SWITCH_US", 0))
+    if sw > 0:
+      sys.setswitchinterval(sw * 1e-6)
     with _relay_lock:  # a number is used up only once this context has published under it
       self.key = key or f"mpmd/relay/{_relay_contexts}"
       self._key_sig = zlib.crc32(self.key.encode())
-      self._lsock = _relay_socket(self.sockbuf)  # accepted streams inherit its buffer sizes
+      if not self.ips:
+        self.ips = [ip or env("MPMD_RELAY_IP") or _host_ip()]
       try:
-        self._lsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        host = ip or env("MPMD_RELAY_IP") or _host_ip()
-        self._lsock.bind((host, int(port if port is not None else env("MPMD_RELAY_PORT") or 0)))
-        self._lsock.listen(256)
-        self.address = f"{host}:{self._lsock.getsockname()[1]}"
-        self._listener = threading.Thread(target=self._accept, name="relay-listen", daemon=True)
-        self._listener.start()
-        kv.key_value_set(f"{self.key}/addr/{self.pid}", f"{self.address} {self._token.hex()}")
-      except BaseException:  # nobody could close this context: shut its listener here
+        addrs = []
+        for host in self.ips:
+          ls = _relay_socket(self.sockbuf, _family(host))  # accepted streams inherit its buffer sizes
+          self._lsocks.append(ls)
+          ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+          ls.bind((host, int(port if port is not None else env("MPMD_RELAY_PORT") or 0)))
+          ls.listen(256)
+          addrs.append(f"{host}:{ls.getsockname()[1]}")
+        self._lsock = self._lsocks[0]
+        self.address, self.addresses = addrs[0], addrs
+        for i, ls in enumerate(self._lsocks):
+          name = "relay-listen" if len(self._lsocks) == 1 else f"relay-listen-{i}"
+          t = threading.Thread(target=self._accept, args=(ls,), name=name, daemon=True)
+          t.start()
+          self._listeners.append(t)
+        self._listener = self._listeners[0]
+        kv.key_value_set(f"{self.key}/addr/{self.pid}", f"{','.join(addrs)} {self._token.hex()}")
+      except BaseException:  # nobody could close this context: shut its listeners here
         self._closing = self._closed = True
-        try:
-          self._lsock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-          pass
-        self._lsock.close()
-        if self._listener is not None:
-          self._listener.join(1.0)
+        for ls in self._lsocks:
+          try:
+            ls.shutdown(socket.SHUT_RDWR)
+          except OSError:
+            pass
+          ls.close()
+        for t in self._listeners:
+          t.join(1.0)
         raise
       if key is None:
         _relay_contexts += 1
@@ -2080,11 +2447,12 @@ class RelayContext:
       return r
 
   # ---------------------------------------------------- the reader side
-  def _accept(self):
+  def _accept(self, lsock=None):
     """The listener thread: a reader thread per accepted connection (`_read`), until close() shuts the listener."""
+    lsock = self._lsock if lsock is None else lsock
     while True:
       try:
-        conn, _ = self._lsock.accept()
+        conn, _ = lsock.accept()
       except OSError as e:
         if self._closing:
           return  # close() shut the listener down
@@ -2498,8 +2866,35 @@ class RelayContext:
       by_ch.setdefault(ch, {})[m] = summary(n, total, top, xs)
     return {"all": {m: summary(*e) for m, e in every.items()}, "channels": by_ch}
 
+  def _flush_late(self):
+    """Awaits pulled arrays released early under `MPMD_XFER_PACE=late`, skipping buffers donated before flush."""
+    if not self._pace_pending:
+      return
+
+    def _is_live(a):
+      return not (hasattr(a, "is_deleted") and a.is_deleted())
+
+    arrs = [a for a in self._pace_pending if _is_live(a)]
+    self._pace_pending = []
+    if not arrs:
+      return
+    try:
+      jax.block_until_ready(arrs)
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      if "deleted or donated" not in str(e).lower():
+        raise
+      for a in arrs:
+        if _is_live(a):
+          try:
+            jax.block_until_ready(a)
+          except Exception as e2:  # pylint: disable=broad-exception-caught
+            if "deleted or donated" not in str(e2).lower():
+              raise
+
   def describe(self):
     """The relay's settings and this host's (`host_net_settings`), one line."""
+    if self._xfer is not None:
+      return f"relay {self.key} p{self.pid} backend=xfer pace={self.xfer_pace or '0'}: {self._xfer.describe()}"
     buf = (
         f"{self.sockbuf / 2**20:g} MiB socket buffers"
         if self.sockbuf
@@ -2508,7 +2903,7 @@ class RelayContext:
     send = f"{self.send_cap / 2**20:g} MiB" if self.send_cap else "no cap"
     recv = f"{self.recv_cap / 2**20:g} MiB" if self.recv_cap else "no cap"
     return (
-        f"relay {self.key} p{self.pid} at {self.address}: {self.streams} streams per peer, "
+        f"relay {self.key} p{self.pid} at {','.join(self.addresses)}: {self.streams} streams per peer, "
         f"{self.chunk / 2**20:g} MiB chunks, {buf}, sends on their way: {send}, unclaimed receives: {recv}, "
         f"timeout {self.timeout_s:g} s; this host: " + ", ".join(f"{k}: {v}" for k, v in host_net_settings().items())
     )
@@ -2545,6 +2940,10 @@ class RelayContext:
       self._closed = True
       self._room.notify_all()  # a send waiting for room fails now (`_admit`)
       peers = list(self._peers.values())
+    if self._xfer is not None:
+      self._closing = True
+      self._pace_pending.clear()
+      return
     deadline = time.monotonic() + timeout_s
     unflushed = [p.pid for p in peers if not p.flush(max(0.0, deadline - time.monotonic()))]
     with self._cv:
@@ -2576,21 +2975,23 @@ class RelayContext:
       p.join(time.monotonic() + 1.0)
     for _, t in readers:
       t.join(max(0.0, deadline - time.monotonic()))
-    for s in (self._lsock, *(c for c, _ in readers)):
+    for s in (*self._lsocks, *(c for c, _ in readers)):
       try:
         s.shutdown(socket.SHUT_RDWR)
       except OSError:
         pass
-    self._lsock.close()
+    for ls in self._lsocks:
+      ls.close()
     for c, t in readers:
       t.join(1.0)
       c.close()
-    self._listener.join(1.0)
+    for t in self._listeners:
+      t.join(1.0)
     with self._lock:
       self._pool.clear()  # what a live array or a reader still holds goes with it
     st = self.stats()
     running = [n for p in peers for n in p.running()]
-    running += [t.name for t in (self._listener, *(t for _, t in readers)) if t.is_alive()]
+    running += [t.name for t in (*self._listeners, *(t for _, t in readers)) if t.is_alive()]
     bad = []
     if unflushed:
       bad.append(f"sends to process(es) {unflushed} not all written")
@@ -2691,9 +3092,22 @@ class RelayChannel:
       "_sigs",
       "_send_bytes",
       "_recv_bytes",
+      "_xfer_ch",
   )
 
   def __init__(self, avals, src_shardings, dst_shardings, ctx, idx, name="rchannel"):
+    self._xfer_ch = None
+    if getattr(ctx, "_xfer", None) is not None:
+      if not 0 <= idx < (1 << 16):
+        raise ValueError(f"{name}: relay xfer channel id {idx} is not in [0, 2**16)")
+      self._xfer_ch = XferChannel(avals, src_shardings, dst_shardings, ctx._xfer, ctx._xfer_base + idx, name=name)
+      self.name, self.idx, self.ctx, self.seq = name, idx, ctx, 0
+      self.treedef, self.avals, self.n_leaves = self._xfer_ch.treedef, self._xfer_ch.avals, self._xfer_ch.n_leaves
+      self.src, self.dst = self._xfer_ch.src, self._xfer_ch.dst
+      self.owns_src, self.owns_dst = self._xfer_ch.owns_src, self._xfer_ch.owns_dst
+      self.sends, self.recvs = {}, {}
+      self._send_bytes = self._recv_bytes = 0
+      return
     flat_avals, treedef = jax.tree.flatten(avals)
     self.name, self.idx, self.ctx, self.seq = name, idx, ctx, 0
     self.treedef, self.avals, self.n_leaves = treedef, tuple(flat_avals), len(flat_avals)
@@ -2747,6 +3161,16 @@ class RelayChannel:
     elsewhere (and on the source side, which returns once its shards are
     queued).  After a send of the context failed, the source side raises,
     once it has told the destinations this one is not coming."""
+    if self._xfer_ch is not None:
+      self.ctx.check()
+      self.seq += 1
+      out = self._xfer_ch.send_flat(leaves)
+      if self.ctx.xfer_pace == "late" and self.owns_dst:
+        self.ctx._flush_late()
+      if self.ctx.xfer_pace and self.owns_dst:
+        pend = self.ctx._pace_pending if self.ctx.xfer_pace == "late" else None
+        return [XferFuture(x, pend) for x in out]
+      return out
     if not (self.owns_src or self.owns_dst):
       return [None] * self.n_leaves
     if self.owns_src:

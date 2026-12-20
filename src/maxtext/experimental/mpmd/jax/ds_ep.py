@@ -84,6 +84,7 @@ import functools
 import inspect
 import math
 import numbers
+import os
 import threading
 import warnings
 
@@ -3032,6 +3033,29 @@ def pin_compiler_options(mesh):
   return dict(PIN_COMPILER_OPTIONS) if mesh.devices.flat[0].platform == "tpu" else None
 
 
+def stage_dvfs_p_state(stage: int) -> int | None:
+  """Optional per-stage TPU DVFS P-state from `MPMD_STAGE_P_STATES` ('0:4,7:6' or '4,7,7,7,7,7,7,6')."""
+  raw = os.environ.get("MPMD_STAGE_P_STATES", "").strip()
+  if not raw:
+    return None
+  parts = [p.strip() for p in raw.split(",") if p.strip()]
+  if any(":" in p for p in parts):
+    for p in parts:
+      k, v = p.split(":", 1)
+      if int(k.strip()) == int(stage):
+        return int(v.strip())
+    return None
+  return int(parts[stage]) if 0 <= stage < len(parts) else None
+
+
+def with_stage_p_state(copts, stage: int, mesh=None):
+  """Adds `xla_tpu_dvfs_p_state` to `copts` when configured (TPU-only if `mesh` is given)."""
+  ps = stage_dvfs_p_state(stage)
+  if ps is None or (mesh is not None and mesh.devices.flat[0].platform != "tpu"):
+    return copts
+  return {**(copts or {}), "xla_tpu_dvfs_p_state": str(ps)}
+
+
 class _PinTrace(threading.local):
   """The pins of the forward this thread is tracing (precompile traces
   programs in threads): `regs` {(point, layer): [[(chunk, leaf id), value],
@@ -3511,6 +3535,7 @@ class ChunkPrograms:
       from maxtext.experimental.mpmd.jax import ds_ep_lineage  # lazily: it imports this module
 
       self._copts = {**(self._copts or {}), **(ds_ep_lineage.compiler_options(mesh) or {})} or None
+    self._copts = with_stage_p_state(self._copts, ch.stage, mesh)
     # The routed-bias update: each MoE layer's expert counts take its router
     # bias's gradient slot (count_leaves).  Without an update rate the bias
     # stays where it starts, and its slot keeps autodiff's zeros.
