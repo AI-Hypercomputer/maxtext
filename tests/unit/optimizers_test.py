@@ -3248,6 +3248,72 @@ class TestMuonLogic(parameterized.TestCase):
     with self.assertRaises(ValueError):
       optimizers.get_optimizer(config_invalid, learning_rate_schedule, model=model)
 
+  def test_muon_ns_fp8_steps_config_and_validation(self):
+    """Verifies muon_ns_fp8_steps wiring and validation for 5-step vs 10-step models."""
+    model, lr_schedule = MagicMock(), MagicMock()
+    cfg_ds4 = pyconfig.initialize(
+        [
+            "",
+            get_test_config_path(),
+            "run_name=test",
+            "opt_type=muon",
+            "muon_type=maxtext_muon",
+            "model_name=deepseek4-284b",
+            "attention=dot_product",
+            "muon_ns_fp8_steps=8",
+        ]
+    )
+    with (
+        patch.object(optimizers, "get_maxtext_muon_weight_dimension_numbers", return_value={}),
+        patch.object(optimizers, "maxtext_muon") as mock_maxtext_muon,
+    ):
+      optimizers.get_optimizer(cfg_ds4, lr_schedule, model=model)
+      self.assertEqual(mock_maxtext_muon.call_args.kwargs["ns_fp8_steps"], 8)
+
+    ds4_argv = [
+        "",
+        get_test_config_path(),
+        "run_name=test",
+        "opt_type=muon",
+        "muon_type=maxtext_muon",
+        "model_name=deepseek4-284b",
+        "attention=dot_product",
+    ]
+    self.assertEqual(pyconfig.initialize(ds4_argv, muon_ns_fp8_steps="8").muon_ns_fp8_steps, 8)
+    for bad_bool in (True, False):
+      with self.assertRaisesRegex(ValueError, "not a bool"):
+        pyconfig.initialize(ds4_argv, muon_ns_fp8_steps=bad_bool)
+    with self.assertRaisesRegex(ValueError, "not a bool"):
+      pyconfig.initialize([*ds4_argv, "muon_ns_fp8_steps=True"])
+
+    for bad_args in (
+        ["muon_type=maxtext_muon", "model_name=llama3.1-8b", "muon_ns_fp8_steps=-1"],
+        ["muon_type=optax_muon", "model_name=llama3.1-8b", "muon_ns_fp8_steps=1"],
+        ["muon_type=split_muon", "model_name=llama3.1-8b", "muon_ns_fp8_steps=1"],
+        ["muon_type=maxtext_muon", "model_name=llama3.1-8b", "muon_ns_fp8_steps=6"],
+        ["muon_type=maxtext_muon", "model_name=deepseek4-284b", "attention=dot_product", "muon_ns_fp8_steps=11"],
+    ):
+      with self.assertRaises(ValueError):
+        pyconfig.initialize(["", get_test_config_path(), "run_name=test", "opt_type=muon", *bad_args])
+
+    cfg_llama = pyconfig.initialize(
+        [
+            "",
+            get_test_config_path(),
+            "run_name=test",
+            "opt_type=muon",
+            "muon_type=maxtext_muon",
+            "model_name=llama3.1-8b",
+            "muon_ns_fp8_steps=5",
+        ]
+    )
+    object.__setattr__(cfg_llama, "muon_ns_fp8_steps", 6)
+    with (
+        patch.object(optimizers, "get_maxtext_muon_weight_dimension_numbers", return_value={}),
+        self.assertRaisesRegex(ValueError, "exceeds total Newton-Schulz steps"),
+    ):
+      optimizers.get_optimizer(cfg_llama, lr_schedule, model=model)
+
   def test_maxtext_muon_wires_named_sharding_and_mesh(self):
     """Verifies that get_optimizer forwards mesh and propagates ShardedMuonDimensionNumbers with NamedSharding."""
     devices = np.array(jax.devices()[:1]).reshape((1, 1))
