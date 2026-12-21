@@ -57,12 +57,13 @@ jobs:
          key: pre-commit-${{ hashFiles('.pre-commit-config.yaml') }}
 
     - name: Test Gemini workflow state scripts
-      # Unit tests for .github/scripts/gemini_{review,investigate}_state.py.
-      # Standard library only, so no install is needed. They live outside
-      # tests/, so pytest-based CI does not collect them.
+      # Unit tests for .github/scripts/gemini_{review,investigate}_state.py and
+      # .github/scripts/multi_model/. Standard library only, so no install is
+      # needed. They live outside tests/, so pytest-based CI does not collect them.
       run: |
         python3 .github/scripts/gemini_review_state_test.py
         python3 .github/scripts/gemini_investigate_state_test.py
+        python3 -m unittest discover -s .github/scripts/multi_model -t .github/scripts -p '*_test.py'
 
     - name: Check repository and PR hygiene
       env:
