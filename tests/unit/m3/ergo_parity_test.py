@@ -148,6 +148,37 @@ def _extract_attn_grads(attn_grad: m3_ergo.ErgoAttention, pfx: str) -> dict[str,
   }
 
 
+def _assign_moe_params(
+    moe: m3_ergo.ErgoMoE, params: Mapping[str, np.ndarray], buffers: Mapping[str, np.ndarray], pfx: str, dt: Any
+) -> None:
+  """Assigns HF MoE weights and router bias to `ErgoMoE`."""
+  moe.experts.up_proj[...] = jnp.asarray(params[f"{pfx}experts.up_proj"], dtype=dt)
+  moe.experts.down_proj[...] = jnp.asarray(params[f"{pfx}experts.down_proj"], dtype=dt)
+  moe.experts.post_expert_norm[...] = jnp.asarray(params[f"{pfx}experts.post_expert_norm.weight"], dtype=dt)
+  moe.gate.linear.kernel[...] = jnp.asarray(params[f"{pfx}gate.linear.weight"].T, dtype=dt)
+  moe.gate.e_score_correction_bias[...] = jnp.asarray(buffers[f"{pfx}gate.e_score_correction_bias"], dtype=dt)
+  moe.shared_experts.up_proj.kernel[...] = jnp.asarray(params[f"{pfx}shared_experts.up_proj.weight"].T, dtype=dt)
+  moe.shared_experts.down_proj.kernel[...] = jnp.asarray(params[f"{pfx}shared_experts.down_proj.weight"].T, dtype=dt)
+  moe.shared_experts.norm.weight[...] = jnp.asarray(params[f"{pfx}shared_experts.norm.weight"], dtype=dt)
+
+
+def _extract_moe_grads(moe_grad: m3_ergo.ErgoMoE, pfx: str) -> dict[str, np.ndarray]:
+  return {
+      f"{pfx}experts.up_proj": np.asarray(moe_grad.experts.up_proj[...]),
+      f"{pfx}experts.down_proj": np.asarray(moe_grad.experts.down_proj[...]),
+      f"{pfx}experts.post_expert_norm.weight": np.asarray(moe_grad.experts.post_expert_norm[...]),
+      f"{pfx}gate.linear.weight": np.asarray(moe_grad.gate.linear.kernel[...]).T,
+      f"{pfx}shared_experts.up_proj.weight": np.asarray(moe_grad.shared_experts.up_proj.kernel[...]).T,
+      f"{pfx}shared_experts.down_proj.weight": np.asarray(moe_grad.shared_experts.down_proj.kernel[...]).T,
+      f"{pfx}shared_experts.norm.weight": np.asarray(moe_grad.shared_experts.norm.weight[...]),
+  }
+
+
+def _canonicalize_topk(weights: np.ndarray, indices: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+  order = np.argsort(indices, axis=-1)
+  return np.take_along_axis(weights, order, axis=-1), np.take_along_axis(indices, order, axis=-1)
+
+
 @dataclasses.dataclass(frozen=True)
 class _M3DisabledConfig:
   use_m3_model: bool = False
@@ -467,6 +498,38 @@ class ErgoParityTest(absltest.TestCase):
     split_rot = jnp.concatenate([-q[..., half:], q[..., :half]], axis=-1)
     self.assertGreater(float(jnp.max(jnp.abs(m3_ergo.rotate_half_interleaved(q) - split_rot))), 1e-2)
 
+  def _verify_moe_block(self, prefix: str, hf_dict: Mapping[str, Any], dt: Any, tol: prov.Tolerance) -> None:
+    """Verifies ErgoMoE forward, grads, and router diagnostics parity."""
+    comp = f"{prefix}moe_block"
+    params, buffers, inputs, data = _load_component_bundle(comp)
+    cfg = _make_ergo_cfg(hf_dict, "float64" if dt == jnp.float64 else "float32")
+    with (
+        jax.default_matmul_precision("highest"),
+        jax.sharding.set_mesh(m3_sharding.create_mesh(devices=jax.devices()[:1])),
+    ):
+      mod = m3_ergo.ErgoMoE(cfg, rngs=nnx.Rngs(0))
+      _assign_moe_params(mod, params, buffers, "", dt)
+      x, cot = jnp.asarray(inputs["x"], dtype=dt), jnp.asarray(data["y"], dtype=dt)
+
+      def loss_fn(m: m3_ergo.ErgoMoE, x_in: jax.Array):
+        y, stats = m(x_in, return_router_stats=True)
+        return jnp.sum(y * cot), (y, stats)
+
+      ((_, (y_out, (r_log, r_w, r_idx))), (m_grad, x_grad)) = nnx.jit(
+          nnx.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True)
+      )(mod, x)
+    self._assert_close(y_out, data["out/y"], tol, f"{comp}/y")
+    self._assert_close(x_grad, data["grad/input/x"], tol, f"{comp}/grad/x")
+    for k, g_arr in _extract_moe_grads(m_grad, "").items():
+      self._assert_close(g_arr, data[f"grad/param/{k}"], tol, f"{comp}/grad/{k}")
+    if "diag/router_logits" in data:
+      cw, ci = _canonicalize_topk(
+          np.asarray(r_w).reshape(-1, cfg.num_experts_per_tok), np.asarray(r_idx).reshape(-1, cfg.num_experts_per_tok)
+      )
+      self._assert_close(r_log.reshape(-1, cfg.num_experts), data["diag/router_logits"], tol, f"{comp}/diag/logits")
+      self._assert_close(cw, data["diag/topk_weights"], tol, f"{comp}/diag/topk_weights")
+      np.testing.assert_array_equal(ci, data["diag/topk_idx"])
+
   def test_attention_packed_and_kv_decode_parity(self):
     with _x64_enabled(False):
       self._verify_attention_and_packed("", "sliding", prov.COMPONENT_HF_CONFIG, jnp.float32, _F32_TOL)
@@ -608,6 +671,156 @@ class ErgoParityTest(absltest.TestCase):
         )
         out_no_kv, _ = ref_attn(x[:, :8], positions=pos, segment_ids=seg)
         np.testing.assert_allclose(np.asarray(out_eq), np.asarray(out_no_kv), atol=1e-5, rtol=1e-5)
+
+  def test_router_fp32_and_bf16_parity(self):
+    params, buffers, inputs, data = _load_component_bundle("router")
+    cfg = _make_ergo_cfg(prov.COMPONENT_HF_CONFIG, "float32")
+    with (
+        jax.default_matmul_precision("highest"),
+        jax.sharding.set_mesh(m3_sharding.create_mesh(devices=jax.devices()[:1])),
+    ):
+      router = m3_ergo.ErgoTopkRouter(cfg, rngs=nnx.Rngs(0))
+      router_bf16 = m3_ergo.ErgoTopkRouter(
+          dataclasses.replace(cfg, dtype="bfloat16", weight_dtype="float32"), rngs=nnx.Rngs(0)
+      )
+      for r in (router, router_bf16):
+        r.linear.kernel[...] = jnp.asarray(params["linear.weight"].T, dtype=jnp.float32)
+        r.e_score_correction_bias[...] = jnp.asarray(buffers["e_score_correction_bias"], dtype=jnp.float32)
+      logits, weights, idx = router(jnp.asarray(inputs["x"], dtype=jnp.float32))
+      cw, ci = _canonicalize_topk(
+          np.asarray(weights).reshape(-1, cfg.num_experts_per_tok), np.asarray(idx).reshape(-1, cfg.num_experts_per_tok)
+      )
+      self._assert_close(logits.reshape(-1, cfg.num_experts), data["out/router_logits"], _F32_TOL, "router/logits")
+      self._assert_close(cw, data["out/topk_weights"], _F32_TOL, "router/topk_weights")
+      np.testing.assert_array_equal(ci, data["out/topk_idx"])
+
+      npz = _load_npz()
+      x_bf16 = jnp.asarray(inputs["x"].astype(ml_dtypes.bfloat16), dtype=jnp.bfloat16)
+      b_logits, b_weights, b_idx = router_bf16(x_bf16)
+      self.assertEqual(b_logits.dtype, jnp.float32)
+      bcw, bci = _canonicalize_topk(
+          np.asarray(b_weights).reshape(-1, cfg.num_experts_per_tok),
+          np.asarray(b_idx).reshape(-1, cfg.num_experts_per_tok),
+      )
+      self._assert_close(
+          b_logits.reshape(-1, cfg.num_experts), npz["router_bf16/out/router_logits"], _F32_TOL, "rbf16/log"
+      )
+      self._assert_close(bcw, npz["router_bf16/out/topk_weights"], _F32_TOL, "rbf16/w")
+      np.testing.assert_array_equal(bci, npz["router_bf16/out/topk_idx"])
+
+      forced_idx = jnp.broadcast_to(jnp.asarray([[1, 3]], dtype=jnp.int32), b_idx.shape)
+      _, f_weights, f_idx = router(x_bf16, forced_topk_indices=forced_idx)
+      np.testing.assert_array_equal(np.asarray(f_idx), np.asarray(forced_idx))
+      np.testing.assert_allclose(
+          np.sum(np.asarray(f_weights), axis=-1),
+          np.full(f_weights.shape[:-1], cfg.moe_routed_scaling_factor, dtype=np.float32),
+          atol=5e-2,
+          rtol=5e-2,
+      )
+
+  def test_moe_block_and_lb_loss_parity(self):
+    with _x64_enabled(False):
+      self._verify_moe_block("", prov.COMPONENT_HF_CONFIG, jnp.float32, _F32_TOL)
+
+    # Sharded Explicit ErgoMoE forward/grad & 1-token decode parity across EP/TP/CP meshes.
+    shd_cfg = dataclasses.replace(
+        _make_ergo_cfg(prov.MINI_HF_CONFIG, "float32"), sparse_matmul=True, use_tokamax_gmm=True, use_gmm_v2=True
+    )
+    ref_cfg = _make_ergo_cfg(prov.MINI_HF_CONFIG, "float32")
+    rng = np.random.default_rng(19)
+    one_dev_mesh = m3_sharding.create_mesh(devices=jax.devices()[:1])
+    with jax.default_matmul_precision("highest"), jax.sharding.set_mesh(one_dev_mesh):
+      ref_moe = m3_ergo.ErgoMoE(ref_cfg, rngs=nnx.Rngs(11))
+      ref_state = jax.tree.map(np.asarray, nnx.state(ref_moe))
+    for ici, shape, check_grad in (
+        ({"fsdp": 2, "expert": 2}, (4, 2), True),
+        ({"fsdp": 2, "tensor": 2}, (2, 3), True),
+        ({"fsdp": 2, "tensor": 2}, (2, 1), False),
+        ({"fsdp": 2, "context": 2}, (2, 4), True),
+        ({"fsdp": 2, "context": 2}, (2, 1), False),
+        ({"tensor": 2, "context": 2}, (2, 4), True),
+    ):
+      x_np = rng.standard_normal((*shape, ref_cfg.hidden_size)).astype(np.float32)
+      cot_np = rng.standard_normal(x_np.shape).astype(np.float32)
+
+      def _moe_loss(m: m3_ergo.ErgoMoE, h: jax.Array, c: jax.Array):
+        y = m(h)
+        return jnp.sum(y * c), y
+
+      check_2d = ici == {"fsdp": 2, "tensor": 2} and shape == (2, 3)
+      x2_np = x_np.reshape(-1, ref_cfg.hidden_size)
+      with jax.default_matmul_precision("highest"), jax.sharding.set_mesh(one_dev_mesh):
+        ((_, ref_y), (ref_mg, ref_xg)) = nnx.jit(nnx.value_and_grad(_moe_loss, argnums=(0, 1), has_aux=True))(
+            ref_moe, jnp.asarray(x_np), jnp.asarray(cot_np)
+        )
+        ref_y_np, ref_xg_np, ref_grads_np = np.asarray(ref_y), np.asarray(ref_xg), _extract_moe_grads(ref_mg, "")
+        y2_ref = np.asarray(nnx.jit(lambda m, h: m(h))(ref_moe, jnp.asarray(x2_np))) if check_2d else None
+      mesh = m3_sharding.create_mesh(ici=ici, devices=jax.devices()[:4], explicit=True)
+      with jax.default_matmul_precision("highest"), jax.set_mesh(mesh):
+        exp_moe = m3_ergo.ErgoMoE(shd_cfg, rngs=nnx.Rngs(11))
+        nnx.update(
+            exp_moe, jax.tree.map(lambda r, p: jax.device_put(jnp.asarray(r), p.sharding), ref_state, nnx.state(exp_moe))
+        )
+        x_m = jax.device_put(jnp.asarray(x_np), jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()))
+        cot_m = jax.device_put(jnp.asarray(cot_np), jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()))
+        ((_, exp_y), (exp_mg, exp_xg)) = nnx.jit(nnx.value_and_grad(_moe_loss, argnums=(0, 1), has_aux=True))(
+            exp_moe, x_m, cot_m
+        )
+        if check_2d:
+          x2_m = jax.device_put(
+              jnp.asarray(x2_np), jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("fsdp", None))
+          )
+          np.testing.assert_allclose(np.asarray(nnx.jit(lambda m, h: m(h))(exp_moe, x2_m)), y2_ref, atol=1e-4, rtol=1e-4)
+      np.testing.assert_allclose(np.asarray(exp_y), ref_y_np, atol=1e-4, rtol=1e-4)
+      if check_grad:
+        np.testing.assert_allclose(np.asarray(exp_xg), ref_xg_np, atol=1e-4, rtol=1e-4)
+        for k, g in _extract_moe_grads(exp_mg, "").items():
+          np.testing.assert_allclose(g, ref_grads_np[k], atol=1e-4, rtol=1e-4)
+
+    # Load-balancing stats & mask parity under Explicit sharding (multi-layer pool + batch=None, context=2) vs NumPy.
+    l_np, l2_np = rng.standard_normal((2, 4, 8)).astype(np.float32), rng.standard_normal((2, 4, 8)).astype(np.float32)
+    mask_np = np.array([[True, True, False, True], [True, False, True, False]], dtype=bool)
+
+    def _lb(logits_seq, mask=None):
+      st = m3_ergo.init_moe_lb_stats(8)
+      for lg in logits_seq:
+        st = m3_ergo.accumulate_moe_lb_stats(st, lg, 8, 2, attention_mask=mask)
+      return st, m3_ergo.finalize_moe_lb_loss(st, 8)
+
+    for lb_ici, b_ax in (({"fsdp": 2, "context": 2}, "fsdp"), ({"tensor": 2, "context": 2}, None)):
+      lb_mesh = m3_sharding.create_mesh(ici=lb_ici, devices=jax.devices()[:4], explicit=True)
+      with jax.set_mesh(lb_mesh):
+        spec = jax.sharding.NamedSharding(lb_mesh, jax.sharding.PartitionSpec(b_ax, "context", None))
+        l_j, l2_j = jax.device_put(jnp.asarray(l_np), spec), jax.device_put(jnp.asarray(l2_np), spec)
+        m_j = jax.device_put(jnp.asarray(mask_np), jax.sharding.NamedSharding(lb_mesh, jax.sharding.PartitionSpec()))
+        got_nomask = jax.jit(_lb)((l_j, l2_j), None)
+        got_masked = jax.jit(_lb)((l_j, l2_j), m_j)
+      sigs = [1.0 / (1.0 + np.exp(-a.reshape(-1, 8))) for a in (l_np, l2_np)]
+      tops = [np.argsort(-s_i, axis=-1, kind="stable")[:, :2] for s_i in sigs]
+      for mask_arr, (st_got, loss_got) in (
+          (np.ones(8, np.float32), got_nomask),
+          (mask_np.reshape(-1).astype(np.float32), got_masked),
+      ):
+        cnt = sum(np.bincount(t_i.reshape(-1), weights=np.repeat(mask_arr, 2), minlength=8) for t_i in tops)
+        sc_sum = sum(np.sum(s_i * mask_arr[:, None], axis=0) for s_i in sigs)
+        rows = 2.0 * np.sum(mask_arr)
+        for st_i, ref_i in zip(st_got, (cnt, sc_sum, rows)):
+          np.testing.assert_allclose(np.asarray(st_i), ref_i, atol=1e-6, rtol=1e-6)
+        np.testing.assert_allclose(
+            float(loss_got), float(np.sum((cnt / rows) * (sc_sum / rows)) * 8.0), atol=1e-6, rtol=1e-6
+        )
+
+    # Negative controls #4 & #5: wrong routed scaling and unit post_expert_norm must fail parity.
+    m_params, m_bufs, m_in, m_data = _load_component_bundle("moe_block")
+    bad_base = _make_ergo_cfg(prov.COMPONENT_HF_CONFIG, "float32")
+    with jax.default_matmul_precision("highest"), jax.sharding.set_mesh(one_dev_mesh):
+      for bad_cfg, drop_norm in ((dataclasses.replace(bad_base, moe_routed_scaling_factor=1.0), False), (bad_base, True)):
+        bad_moe = m3_ergo.ErgoMoE(bad_cfg, rngs=nnx.Rngs(0))
+        _assign_moe_params(bad_moe, m_params, m_bufs, "", jnp.float32)
+        if drop_norm:
+          bad_moe.experts.post_expert_norm[...] = jnp.ones_like(bad_moe.experts.post_expert_norm[...])
+        ok, _ = prov.compare(np.asarray(bad_moe(jnp.asarray(m_in["x"], dtype=jnp.float32))), m_data["out/y"], _F32_TOL)
+        self.assertFalse(ok)
 
 
 if __name__ == "__main__":
