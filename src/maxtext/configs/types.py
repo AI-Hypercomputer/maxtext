@@ -4601,6 +4601,13 @@ class GrainDataset(BaseModel):
           "filesystem with metadata caching, such as GCSFUSE."
       ),
   )
+  grain_reader_options: str = Field(
+      "",
+      description=(
+          "Extra ArrayRecord reader options as 'key:value[,key:value]' (e.g. 'footer_prefetch_bytes:8M'), merged with "
+          "grain_index_storage_option and passed to ArrayRecordDataSource."
+      ),
+  )
   grain_shuffle_buffer_size: int = Field(100, description="Shuffle buffer size when using Parquet or TFRecord.")
 
 
@@ -10729,6 +10736,19 @@ class MaxTextConfig(
             "`0 < max_segments_per_seq <= kda_max_num_segments` (got "
             f"max_segments_per_seq={self.max_segments_per_seq}, kda_max_num_segments={self.kda_max_num_segments})."
         )
+    reader_option_keys = []
+    for item in filter(None, (item.strip() for item in self.grain_reader_options.split(","))):
+      key, sep, value = (part.strip() for part in item.partition(":"))
+      if not sep or not key or not value:
+        raise ValueError(
+            "grain_reader_options must be 'key:value[,key:value]' (e.g. 'footer_prefetch_bytes:8M'), "
+            f"got {self.grain_reader_options!r}."
+        )
+      if key == "index_storage_option" and self.grain_index_storage_option not in (None, value):
+        raise ValueError("grain_reader_options index_storage_option conflicts with grain_index_storage_option.")
+      reader_option_keys.append(key)
+    if len(reader_option_keys) != len(set(reader_option_keys)):
+      raise ValueError(f"grain_reader_options has duplicate keys: {self.grain_reader_options!r}.")
     if self.grain_use_elastic_iterator and not self.use_truncation:
       raise ValueError(
           "`grain_use_elastic_iterator=True` requires `use_truncation=True`. "

@@ -145,6 +145,30 @@ def _parse_arrayrecord_patterns(data_file_pattern, mixture_config_path=None):
   return names, patterns, weights
 
 
+def build_arrayrecord_reader_options(
+    index_storage_option: str | None = None, reader_options: str | None = None
+) -> dict[str, str] | None:
+  """Parses `grain_reader_options` and merges `grain_index_storage_option` for `ArrayRecordDataSource`."""
+  options: dict[str, str] = {}
+  for item in (reader_options or "").split(","):
+    item = item.strip()
+    if not item:
+      continue
+    key, sep, value = (part.strip() for part in item.partition(":"))
+    if not sep or not key or not value:
+      raise ValueError(f"Expected ArrayRecord reader options as 'key:value[,key:value]', got: {reader_options!r}")
+    if key in options:
+      raise ValueError(f"Duplicate ArrayRecord reader option {key!r} in {reader_options!r}")
+    options[key] = value
+  if index_storage_option is not None:
+    if options.setdefault("index_storage_option", index_storage_option) != index_storage_option:
+      raise ValueError(
+          f"grain_reader_options sets index_storage_option:{options['index_storage_option']}, which conflicts with "
+          f"grain_index_storage_option={index_storage_option}."
+      )
+  return options or None
+
+
 _ARRAYRECORD_RECORD_COUNTS: dict[str, int] = {}
 
 
@@ -154,11 +178,11 @@ def _find_arrayrecord_files(pattern: str, hf_access_token: str | None = None) ->
   return tuple(sorted(find_data_files(pattern, hf_access_token=hf_access_token)))
 
 
-def _count_arrayrecord_file(filename: str) -> int:
+def _count_arrayrecord_file(filename: str, reader_options: dict[str, str] | None = None) -> int:
   """Counts records in a single ArrayRecord shard once per host process."""
   count = _ARRAYRECORD_RECORD_COUNTS.get(filename)
   if count is None:
-    count = len(grain.ArrayRecordDataSource(filename))
+    count = len(grain.ArrayRecordDataSource(filename, reader_options=reader_options))
     _ARRAYRECORD_RECORD_COUNTS[filename] = count
   return count
 
@@ -179,12 +203,14 @@ class _ColocatedArrayRecordDatasetLoader:
       mixture_config_path: str | None = None,
       hf_access_token: str | None = None,
       max_workers: int = 1,
+      reader_options: dict[str, str] | None = None,
   ):
     self._get_ds_fn = get_ds_fn
     self._data_file_pattern = data_file_pattern
     self._mixture_config_path = mixture_config_path
     self._hf_access_token = hf_access_token
     self._max_workers = max_workers
+    self._reader_options = reader_options
     self._files_per_pattern: dict[str, tuple[str, ...]] | None = None
     self._unique_files: tuple[str, ...] = ()
     self._file_instructions: dict[str, tuple[_FileInstruction, ...]] | None = None
@@ -209,7 +235,11 @@ class _ColocatedArrayRecordDatasetLoader:
       )
       self._unique_files = tuple(sorted(set(itertools.chain.from_iterable(self._files_per_pattern.values()))))
       local_files = self._unique_files[shard_index::shard_count]
-      local_counts = list(executor.map(_count_arrayrecord_file, local_files)) if local_files else []
+      local_counts = (
+          list(executor.map(functools.partial(_count_arrayrecord_file, reader_options=self._reader_options), local_files))
+          if local_files
+          else []
+      )
     digest_payload = "\1".join(f"{pattern}\0" + "\0".join(files) for pattern, files in self._files_per_pattern.items())
     files_digest = zlib.crc32(digest_payload.encode("utf-8"))
     return len(self._unique_files), len(unique_patterns), files_digest, local_counts
@@ -258,6 +288,7 @@ def resolve_arrayrecord_file_instructions(
     mixture_config_path: str | None = None,
     hf_access_token: str | None = None,
     max_workers: int = 1,
+    reader_options: dict[str, str] | None = None,
 ) -> dict[str, tuple[_FileInstruction, ...]] | None:
   """Counts ArrayRecord records once across the data-loading processes and shares the counts.
 
@@ -275,6 +306,7 @@ def resolve_arrayrecord_file_instructions(
     mixture_config_path: Optional mixture JSON, read only by loading processes.
     hf_access_token: Token for `hf://` patterns.
     max_workers: Threads for listing and counting.
+    reader_options: Optional `ArrayRecordDataSource` reader options dict.
 
   Returns:
     Per-pattern `_FileInstruction`s on loading processes, for `get_datasets(file_instructions=...)`; `None` on
@@ -298,6 +330,7 @@ def resolve_arrayrecord_file_instructions(
       mixture_config_path=mixture_config_path,
       hf_access_token=hf_access_token,
       max_workers=max_workers,
+      reader_options=reader_options,
   )
 
   error = None
@@ -563,6 +596,7 @@ def get_datasets(
     file_instructions=None,
     elastic_num_shards=0,
     elastic_auto_slice_counts=None,
+    grain_reader_options=None,
 ):
   """Load a Grain dataset for the selected ``grain_file_type``.
 
@@ -580,15 +614,14 @@ def get_datasets(
     if dataloading_host_index == 0:
       max_logging.log(f"Auto-computed grain_elastic_num_shards={elastic_num_shards}.")
   if data_file_type == "arrayrecord":
+    reader_options = build_arrayrecord_reader_options(grain_index_storage_option, grain_reader_options)
+
     # Helper function to find files, create data source, and wrap in MapDataset
     def create_dataset_from_pattern(pattern):
       files = (
           file_instructions[pattern]
           if file_instructions is not None
           else find_data_files(pattern, hf_access_token=hf_access_token)
-      )
-      reader_options = (
-          {"index_storage_option": grain_index_storage_option} if grain_index_storage_option is not None else None
       )
       source = grain.ArrayRecordDataSource(files, reader_options=reader_options)
       return grain.MapDataset.source(source)
@@ -1514,6 +1547,7 @@ def make_grain_train_iterator(
       grain_prefetch_buffer_size=config.grain_prefetch_buffer_size,
       grain_data_source_max_workers=config.grain_data_source_max_workers,
       grain_index_storage_option=getattr(config, "grain_index_storage_option", None),
+      grain_reader_options=getattr(config, "grain_reader_options", ""),
       mixture_config_path=config.grain_train_mixture_config_path,
       elastic=config.grain_use_elastic_iterator,
       hf_access_token=config.hf_access_token,
@@ -1558,6 +1592,9 @@ def make_grain_train_iterator(
           mixture_config_path=config.grain_train_mixture_config_path,
           hf_access_token=config.hf_access_token,
           max_workers=config.grain_data_source_max_workers,
+          reader_options=build_arrayrecord_reader_options(
+              getattr(config, "grain_index_storage_option", None), getattr(config, "grain_reader_options", "")
+          ),
       )
     if config.grain_use_elastic_iterator:
       preprocessing_fn = functools.partial(_make_elastic_iterator, config=config, preprocessing_fn=preprocessing_fn)
@@ -1690,6 +1727,7 @@ def make_grain_eval_iterator(
       grain_prefetch_buffer_size=config.grain_prefetch_buffer_size_eval,
       grain_data_source_max_workers=config.grain_data_source_max_workers,
       grain_index_storage_option=getattr(config, "grain_index_storage_option", None),
+      grain_reader_options=getattr(config, "grain_reader_options", ""),
       hf_access_token=config.hf_access_token,
       dataset_config=dataset_config,
       split="eval",
@@ -1736,6 +1774,9 @@ def make_grain_eval_iterator(
           grain_eval_files,
           hf_access_token=config.hf_access_token,
           max_workers=config.grain_data_source_max_workers,
+          reader_options=build_arrayrecord_reader_options(
+              getattr(config, "grain_index_storage_option", None), getattr(config, "grain_reader_options", "")
+          ),
       )
     global_shape = (config.global_batch_size_to_load_eval, config.max_target_length)
     return multihost_dataloading.RemoteIteratorWrapper(

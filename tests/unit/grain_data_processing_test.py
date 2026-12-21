@@ -2387,5 +2387,64 @@ class GrainElasticNumShardsAutoTest(parameterized.TestCase):
     self.assertEqual(get_ds.call_args.kwargs["elastic_num_shards"], 0)
 
 
+class ArrayRecordReaderOptionsTest(unittest.TestCase):
+  """Tests `grain_reader_options` parsing, validation, and forwarding."""
+
+  def setUp(self):
+    super().setUp()
+    grain_data_processing._clear_arrayrecord_metadata_cache()  # pylint: disable=protected-access
+
+  def test_build_and_validate_reader_options(self):
+    build = grain_data_processing.build_arrayrecord_reader_options
+    self.assertIsNone(build())
+    self.assertEqual(
+        build("in_memory", "footer_prefetch_bytes:8M, max_parallelism:0"),
+        {"footer_prefetch_bytes": "8M", "max_parallelism": "0", "index_storage_option": "in_memory"},
+    )
+    for bad in ("missing_colon", "empty_val:", ":empty_key", "a:1,a:2"):
+      with self.assertRaises(ValueError):
+        build(reader_options=bad)
+    with self.assertRaises(ValueError):
+      build("in_memory", "index_storage_option:offloaded")
+    with self.assertRaises(ValueError):
+      pyconfig.initialize(
+          [sys.argv[0], get_test_config_path()],
+          enable_checkpointing=False,
+          grain_index_storage_option="in_memory",
+          grain_reader_options="index_storage_option:offloaded",
+      )
+
+  def test_reader_options_forwarded_to_data_source_and_loader(self):
+    expected = {"footer_prefetch_bytes": "8M", "index_storage_option": "in_memory"}
+    fake_source = mock.MagicMock()
+    fake_source.__len__.return_value = 3
+    with (
+        mock.patch.object(grain_data_processing, "find_data_files", return_value=["/tmp/s0"]),
+        mock.patch.object(grain, "ArrayRecordDataSource", return_value=fake_source) as ds_cls,
+        mock.patch.object(grain.MapDataset, "source", return_value=mock.MagicMock()),
+    ):
+      grain_data_processing.get_datasets(
+          "/tmp/s*",
+          "arrayrecord",
+          shuffle=False,
+          shuffle_seed=0,
+          shuffle_buffer_size=10,
+          num_epoch=1,
+          dataloading_host_index=0,
+          dataloading_host_count=1,
+          grain_worker_count=0,
+          grain_num_threads=1,
+          grain_prefetch_buffer_size=1,
+          grain_data_source_max_workers=1,
+          grain_index_storage_option="in_memory",
+          grain_reader_options="footer_prefetch_bytes:8M",
+      )
+      loader = grain_data_processing._ColocatedArrayRecordDatasetLoader(  # pylint: disable=protected-access
+          data_file_pattern="/tmp/s*", reader_options=expected
+      )
+      loader.count_local_shards(0, 1)
+    self.assertEqual([c.kwargs["reader_options"] for c in ds_cls.call_args_list], [expected, expected])
+
+
 if __name__ == "__main__":
   absltest.main()
