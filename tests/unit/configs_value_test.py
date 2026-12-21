@@ -271,13 +271,17 @@ class ConfigTest(absltest.TestCase):
     }
     invalid_configs = (
         (
-            {"norm_topk_prob": True},
+            {"norm_topk_prob": True, "routed_score_func": "relu"},
             "te_moe_block=True does not currently support norm_topk_prob=True "
-            "when routed_score_func is not 'sqrtsoftplus' or 'sigmoid'.",
+            "when routed_score_func is not '', 'softmax', 'sqrtsoftplus', or 'sigmoid'.",
         ),
         (
             {"decoder_block": types.DecoderBlockType.LLAMA4},
             "te_moe_block=True does not currently support Llama4 routing semantics.",
+        ),
+        (
+            {"decoder_block": types.DecoderBlockType.GEMMA4},
+            "te_moe_block=True does not currently support Gemma4 routing semantics (per_expert_scale).",
         ),
         (
             {"te_gmm_quantization": ""},
@@ -379,6 +383,89 @@ class ConfigTest(absltest.TestCase):
     self.assertTrue(config.te_moe_block)
     self.assertTrue(config.norm_topk_prob)
     self.assertEqual(config.routed_bias_update_rate, 0.001)
+
+  def test_te_moe_block_accepts_qwen3_moe_routing(self):
+    for score_func in ("", "softmax"):
+      with self.subTest(routed_score_func=score_func):
+        config = types.MaxTextConfig(
+            run_name="test",
+            num_experts=4,
+            num_experts_per_tok=2,
+            base_mlp_dim=64,
+            base_moe_mlp_dim=64,
+            sparse_matmul=True,
+            prefuse_moe_weights=True,
+            te_moe_block=True,
+            te_gmm_quantization="te_no_quant",
+            override_logical_axis_rules=True,
+            decoder_block=types.DecoderBlockType.QWEN3_MOE,
+            attention="dot_product",
+            routed_score_func=score_func,
+            norm_topk_prob=True,
+        )
+        self.assertTrue(config.te_moe_block)
+        self.assertTrue(config.norm_topk_prob)
+        self.assertEqual(config.routed_score_func, score_func)
+
+    mock_devices = [unittest.mock.MagicMock(slice_index=0) for _ in range(16)]
+    with unittest.mock.patch("jax.devices", return_value=mock_devices):
+      for model_name in ("qwen3-30b-a3b", "qwen3-235b-a22b"):
+        with self.subTest(model_name=model_name):
+          cfg = pyconfig.initialize(
+              [
+                  "",
+                  _BASE_CONFIG_PATH,
+                  "run_name=test_qwen3_te_moe",
+                  f"model_name={model_name}",
+                  "hardware=gpu_multiprocess",
+                  "skip_jax_distributed_system=true",
+                  "attention=cudnn_flash_te",
+                  "max_segments_per_seq=32",
+                  "sparse_matmul=true",
+                  "prefuse_moe_weights=true",
+                  "te_moe_block=true",
+                  "te_gmm_quantization=te_no_quant",
+                  "ici_expert_parallelism=8",
+                  "ici_fsdp_parallelism=2",
+              ]
+          )
+          self.assertTrue(cfg.te_moe_block)
+          self.assertTrue(cfg.norm_topk_prob)
+          self.assertEqual(cfg.routed_score_func, "")
+
+  def test_cudnn_flash_te_packing_requires_max_segments_per_seq_on_gpu(self):
+    for hardware in ("gpu", "gpu_multiprocess"):
+      for bad_segments in (-1, 0):
+        with self.subTest(hardware=hardware, max_segments_per_seq=bad_segments):
+          with self.assertRaisesRegex(
+              pydantic.ValidationError,
+              "max_segments_per_seq must be set when using TransformerEngine attention and packing",
+          ):
+            types.MaxTextConfig(
+                run_name="test",
+                hardware=hardware,
+                attention="cudnn_flash_te",
+                packing=True,
+                max_segments_per_seq=bad_segments,
+            )
+      with self.subTest(hardware=hardware, valid="max_segments_per_seq=32"):
+        cfg = types.MaxTextConfig(
+            run_name="test",
+            hardware=hardware,
+            attention="cudnn_flash_te",
+            packing=True,
+            max_segments_per_seq=32,
+        )
+        self.assertEqual(cfg.max_segments_per_seq, 32)
+      with self.subTest(hardware=hardware, valid="packing=False"):
+        cfg = types.MaxTextConfig(
+            run_name="test",
+            hardware=hardware,
+            attention="cudnn_flash_te",
+            packing=False,
+            max_segments_per_seq=-1,
+        )
+        self.assertFalse(cfg.packing)
 
   def test_te_moe_disable_cudnn_gmm_fusion_requires_te_moe_block(self):
     common_config = {

@@ -11153,14 +11153,20 @@ class MaxTextConfig(
           raise ValueError("te_moe_quantize_before_fsdp_all_gather=True does not support 2D FSDP weight sharding.")
       if self.te_moe_block and not self.prefuse_moe_weights:
         raise ValueError("te_moe_block=True requires prefuse_moe_weights=True.")
-      if self.te_moe_block and self.norm_topk_prob and self.routed_score_func not in ["sqrtsoftplus", "sigmoid"]:
+      if (
+          self.te_moe_block
+          and self.norm_topk_prob
+          and self.routed_score_func not in ("", "softmax", "sqrtsoftplus", "sigmoid")
+      ):
         raise ValueError(
             "te_moe_block=True does not currently support norm_topk_prob=True "
-            "when routed_score_func is not 'sqrtsoftplus' or 'sigmoid'."
+            "when routed_score_func is not '', 'softmax', 'sqrtsoftplus', or 'sigmoid'."
         )
       _validate_moe_quant_dtypes(self)
       if self.te_moe_block and self.decoder_block == DecoderBlockType.LLAMA4:
         raise ValueError("te_moe_block=True does not currently support Llama4 routing semantics.")
+      if self.te_moe_block and self.decoder_block == DecoderBlockType.GEMMA4:
+        raise ValueError("te_moe_block=True does not currently support Gemma4 routing semantics (per_expert_scale).")
       if self.te_moe_block and not self.te_gmm_quantization:
         raise ValueError(
             "te_gmm_quantization must be specified when te_moe_block=True. "
@@ -11600,7 +11606,12 @@ class MaxTextConfig(
           "STRIPED reorder strategy requires Transformer Engine and is only supported on GPUs. "
           f"Got hardware={self.hardware!r}."
       )
-    if self.hardware == "gpu" and self.packing and self.attention == "cudnn_flash_te" and self.max_segments_per_seq <= 0:
+    if (
+        self.hardware in ("gpu", "gpu_multiprocess")
+        and self.packing
+        and self.attention == "cudnn_flash_te"
+        and self.max_segments_per_seq <= 0
+    ):
       raise ValueError("max_segments_per_seq must be set when using TransformerEngine attention and packing")
     dcn_product = (
         self.dcn_data_parallelism
