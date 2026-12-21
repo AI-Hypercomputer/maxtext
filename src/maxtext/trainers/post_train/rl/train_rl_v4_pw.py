@@ -307,12 +307,19 @@ def apply_tpu_v4_rl_patches():
       num_p, ps, kh2p, kp, d_pad = kv_cache.shape
       m_seqs = kv_lens.shape[0]
       pps = page_indices.shape[0] // m_seqs
-      use_xla_rpa = os.environ.get("TPU_V4_RPA_XLA", "0") == "1" or ps > 16
+      max_v2_ps = int(os.environ.get("TPU_V4_RPA_V2_MAX_PAGE_SIZE", "128"))
+      use_xla_rpa = os.environ.get("TPU_V4_RPA_XLA", "0") == "1" or ps > max_v2_ps
       if not use_xla_rpa and use_causal_mask and q_scale is None and queries.shape[-1] == d_pad:
         try:
           kv_pages = kv_cache.reshape(num_p, ps, kh2p * kp, d_pad)
           need_q_rep = queries.shape[1] % 2 == 1
           q_in = jnp.repeat(queries, 2, axis=1) if need_q_rep else queries
+          # Cap v4 RPAv2 KV buffer at 256 tokens/block (e.g. 4 pages at bs=64, 2 at bs=128)
+          # and pass num_queries_per_block explicitly so v2/kernel.py doesn't fall back to (32, 32).
+          rpa_v2_kwargs = {}
+          if ps > 16:
+            rpa_v2_kwargs["num_kv_pages_per_block"] = max(1, 256 // ps)
+            rpa_v2_kwargs["num_queries_per_block"] = 32
           out = _rpa_v2_fn(
               q_in,
               kv_pages,
@@ -326,6 +333,7 @@ def apply_tpu_v4_rl_patches():
               mask_value=mask_value,
               k_scale=k_scale,
               v_scale=v_scale,
+              **rpa_v2_kwargs,
           )
           if need_q_rep:
             out = out[:, ::2, :]
