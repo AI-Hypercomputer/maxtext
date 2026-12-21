@@ -401,6 +401,12 @@ class Fp8SteWeight(_Fp8SteCarrier):
     )
 
 
+@functools.partial(jax.tree_util.register_dataclass, data_fields=["ste", "codes", "scale"], meta_fields=["dtype"])
+@dataclass
+class Fp8SteTokens(_Fp8SteCarrier):
+  """Pre-quantized FP8 tokens `[..., K]` with per-row f32 scale `[..., 1]` and zero `ste` cotangent anchor."""
+
+
 def dequantize_weight_codes_ste(
     w: Array,
     codes: Array,

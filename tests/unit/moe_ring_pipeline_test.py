@@ -599,28 +599,6 @@ class MoeRingPipelineConfigTest(parameterized.TestCase):
           "moe_tc_ragged_weights_on_activation=False",
       ),
       (
-          "software_pipeline_with_qa2a_dispatch_fwd",
-          {
-              "ici_expert_parallelism": 2,
-              "use_ring_of_experts": True,
-              "num_moe_token_chunks": 2,
-              "moe_ring_pipeline_mode": "software_pipeline",
-              "moe_quantize_dispatch_fwd_method": "rowwise",
-          },
-          "quantizes the EP ragged all-to-all and requires use_ring_of_experts=False",
-      ),
-      (
-          "combine_per_chunk_with_qa2a_combine_fwd",
-          {
-              "ici_expert_parallelism": 2,
-              "use_ring_of_experts": True,
-              "num_moe_token_chunks": 2,
-              "moe_ring_pipeline_mode": "combine_per_chunk",
-              "moe_quantize_combine_fwd_method": "rowwise",
-          },
-          "quantizes the EP ragged all-to-all and requires use_ring_of_experts=False",
-      ),
-      (
           "row_major_rs_with_qa2a_dispatch_bwd",
           {
               "ici_expert_parallelism": 2,

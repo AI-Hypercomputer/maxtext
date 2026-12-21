@@ -15,7 +15,7 @@
 
 """MoE related Layers."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import contextlib
 import dataclasses
 import enum
@@ -40,7 +40,12 @@ from jax.sharding import PartitionSpec as P
 from maxtext.common import common_types as ctypes
 from maxtext.common.common_types import ShardMode
 from maxtext.configs import types as maxtext_types
-from maxtext.configs.types import A2A_QUANT_FORMATS, A2A_QUANT_SUPPORTED, parse_a2a_quant_method
+from maxtext.configs.types import (
+    A2A_QUANT_FORMATS,
+    A2A_QUANT_SUPPORTED,
+    parse_a2a_quant_method,
+    uses_deferred_fp8_token_dispatch,
+)
 from maxtext.kernels import megablox as mblx
 from maxtext.kernels import moe_combine_tc
 from maxtext.kernels import sort_activations
@@ -1755,7 +1760,8 @@ def _all_gather_quantized_payload(
     raise ValueError(f"Unsupported method: {method!r}. Supported: {A2A_QUANT_SUPPORTED}.")
   static = spec.scaling == "fixed"
   token_axes = tuple(range(x.ndim - num_feature_axes))
-  if not static and axis % x.ndim not in token_axes:
+  axis_norm = axis % x.ndim
+  if not static and axis_norm not in token_axes:
     raise ValueError(f"'rowwise' requires gathering along a token axis, got axis={axis}.")
 
   x_f32 = x.astype(jnp.float32)
@@ -1774,7 +1780,12 @@ def _all_gather_quantized_payload(
         channelwise_axes=token_axes,
         calibration_method="absmax",
     )
-    scale = jax.lax.all_gather(x_q.scale, axis_name=axis_name, axis=axis, tiled=tiled)
+    # Squeeze trailing size-1 dims before all_gather so TPU does not pad a minor size-1 dim to 128 lanes.
+    scale_squeezed = jnp.reshape(x_q.scale, x.shape[:-num_feature_axes])
+    gathered_scale = jax.lax.all_gather(scale_squeezed, axis_name=axis_name, axis=axis_norm, tiled=tiled)
+    gathered_qvals = jax.lax.all_gather(x_q.qvalue, axis_name=axis_name, axis=axis_norm, tiled=tiled)
+    scale = jnp.reshape(gathered_scale, (*gathered_qvals.shape[:-num_feature_axes], *(1,) * num_feature_axes))
+    return (gathered_qvals.astype(jnp.float32) * scale).astype(x.dtype)
   gathered_qvals = jax.lax.all_gather(x_q.qvalue, axis_name=axis_name, axis=axis, tiled=tiled)
   return (gathered_qvals.astype(jnp.float32) * scale).astype(x.dtype)
 
@@ -1893,29 +1904,47 @@ def _order_after(x, dep):
   return _tie(x, dep)
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(1, 2, 3, 4))
+@functools.partial(jax.custom_vjp, nondiff_argnums=(1, 2, 3, 4, 5))
 def _moe_combine_psum_scatter(
     x: jax.Array,
     axis_name: str | tuple[str, ...],
     scatter_dimension: int = 0,
     tiled: bool = True,
     bwd_method: str = "",
+    fwd_method: str = "",
 ) -> jax.Array:
-  """Evaluates psum_scatter in forward, and quantized All-Gather in backward.
+  """Ring-of-experts combine: psum_scatter (or FP8 all-to-all + f32 sum) in fwd, plain/FP8 AG in bwd.
 
   Shapes:
     Forward:
-      x: [global_batch, sequence_length, hidden_dim], where global_batch is
-        the full batch across all expert parallelism (EP) shards.
-      Output: [local_batch, sequence_length, hidden_dim], scattered along
-        scatter_dimension=0 (local_batch = global_batch // num_ep).
+      x: [global_batch, sequence_length, *features], where global_batch is across all EP shards and features are
+        (hidden_dim,) or (hidden_dim // 128, 128) with moe_tc_ragged_3d_dispatch.
+      Output: [local_batch, sequence_length, *features], scattered along scatter_dimension=0.
     Backward:
-      grads: [local_batch, sequence_length, hidden_dim], incoming cotangent.
-      Output: [global_batch, sequence_length, hidden_dim], gathered along
-        scatter_dimension=0.
-    With moe_tc_ragged_3d_dispatch, hidden_dim is split as (hidden_dim // 128, 128).
+      grads: [local_batch, sequence_length, *features], incoming cotangent.
+      Output: [global_batch, sequence_length, *features], gathered along scatter_dimension=0.
   """
-  return jax.lax.psum_scatter(x, axis_name=axis_name, scatter_dimension=scatter_dimension, tiled=tiled)
+  if not fwd_method:
+    return jax.lax.psum_scatter(x, axis_name=axis_name, scatter_dimension=scatter_dimension, tiled=tiled)
+  if scatter_dimension != 0 or not tiled or x.ndim not in (3, 4):
+    raise ValueError(
+        f"Quantized forward combine requires scatter_dimension=0, tiled=True, ndim in (3, 4), got {scatter_dimension}, "
+        f"{tiled}, shape={x.shape}."
+    )
+  spec = _parse_a2a_quant_method(fwd_method, jnp.float8_e4m3fn)
+  if spec is None or spec.scaling != "rowwise" or spec.qtype != jnp.float8_e4m3fn:
+    raise ValueError(f"Unsupported ring forward combine method: {fwd_method!r}; expected 'rowwise' or 'rowwise@e4m3'.")
+  n = jax.lax.axis_size(axis_name)
+  feat = math.prod(x.shape[2:])
+  qval_2d, scale_2d = _a2a_quantize_rows(x.reshape(-1, feat), spec)
+  qval = qval_2d.reshape(x.shape)
+  # Squeeze trailing singleton dims before all_to_all so TPU does not pad a minor size-1 dim to 128 lanes.
+  scale = scale_2d.reshape(x.shape[:2])
+  qval_a2a = jax.lax.all_to_all(qval, axis_name, split_axis=0, concat_axis=0, tiled=True)
+  scale_a2a = jax.lax.all_to_all(scale, axis_name, split_axis=0, concat_axis=0, tiled=True)
+  scale_a2a = scale_a2a.reshape((*x.shape[:2], *(1,) * (x.ndim - 2)))
+  parts = (qval_a2a.astype(jnp.float32) * scale_a2a).reshape((n, x.shape[0] // n, *x.shape[1:]))
+  return jnp.sum(parts, axis=0).astype(x.dtype)
 
 
 def _moe_combine_psum_scatter_fwd(
@@ -1924,9 +1953,10 @@ def _moe_combine_psum_scatter_fwd(
     scatter_dimension: int = 0,
     tiled: bool = True,
     bwd_method: str = "",
+    fwd_method: str = "",
 ) -> tuple[jax.Array, None]:
   """Custom VJP forward pass for _moe_combine_psum_scatter."""
-  return _moe_combine_psum_scatter(x, axis_name, scatter_dimension, tiled, bwd_method), None
+  return _moe_combine_psum_scatter(x, axis_name, scatter_dimension, tiled, bwd_method, fwd_method), None
 
 
 def _moe_combine_psum_scatter_bwd(
@@ -1934,10 +1964,12 @@ def _moe_combine_psum_scatter_bwd(
     scatter_dimension: int,
     tiled: bool,
     bwd_method: str,
+    fwd_method: str,
     res: Any,
     grads: jax.Array,
 ) -> tuple[jax.Array]:
   """Custom VJP backward pass for _moe_combine_psum_scatter."""
+  del fwd_method, res
   if not bwd_method:
     gathered_grads = jax.lax.all_gather(grads, axis_name=axis_name, tiled=tiled, axis=scatter_dimension)
     return (gathered_grads,)
@@ -1951,6 +1983,61 @@ def _moe_combine_psum_scatter_bwd(
 
 
 _moe_combine_psum_scatter.defvjp(_moe_combine_psum_scatter_fwd, _moe_combine_psum_scatter_bwd)
+
+
+def _ep_quantized_token_all_gather(
+    x: jax.Array,
+    axis_name: str | tuple[str, ...],
+    all_gather_fn: Callable[[jax.Array], jax.Array],
+    *,
+    method: str,
+    defer_dequant: bool = False,
+) -> jax.Array | quantizations.Fp8SteTokens:
+  """Ring-of-experts dispatch: EP token all-gather with rowwise e4m3 payload & squeezed f32 scale."""
+  spec = _parse_a2a_quant_method(method, jnp.float8_e4m3fn)
+  if spec is None or spec.scaling != "rowwise" or spec.qtype != jnp.float8_e4m3fn:
+    raise ValueError(f"Unsupported ring dispatch method: {method!r}; expected 'rowwise' or 'rowwise@e4m3'.")
+
+  if x.ndim not in (3, 4):
+    raise ValueError(f"Quantized token all-gather requires ndim in (3, 4), got shape={x.shape}.")
+
+  def _gather_q(z):
+    feat = math.prod(z.shape[2:])
+    qval_2d, scale_2d = _a2a_quantize_rows(z.reshape(-1, feat), spec)
+    ag_codes = all_gather_fn(qval_2d.reshape(z.shape))
+    # Squeeze trailing singleton dims before all_gather so TPU does not pad a minor size-1 dim to 128 lanes.
+    ag_scale = all_gather_fn(scale_2d.reshape(z.shape[:2]))
+    return ag_codes, ag_scale.reshape((*ag_codes.shape[:2], *(1,) * (z.ndim - 2)))
+
+  @jax.custom_vjp
+  def _gather_deferred(z):
+    ag_codes, ag_scale = _gather_q(z)
+    ste = jax.lax.broadcast(jnp.zeros((), dtype=z.dtype), ag_codes.shape)
+    return quantizations.Fp8SteTokens(ste=ste, codes=ag_codes, scale=ag_scale, dtype=jnp.dtype(z.dtype))
+
+  def _gather_deferred_fwd(z):
+    return _gather_deferred(z), None
+
+  def _gather_deferred_bwd(_, g):
+    g_arr = g.ste if isinstance(g, quantizations.Fp8SteTokens) else g
+    return (jax.lax.psum_scatter(g_arr, axis_name, scatter_dimension=0, tiled=True),)
+
+  _gather_deferred.defvjp(_gather_deferred_fwd, _gather_deferred_bwd)
+
+  @jax.custom_vjp
+  def _gather(z):
+    ag_codes, ag_scale = _gather_q(z)
+    deq_2d = _a2a_dequantize_rows(ag_codes.reshape(-1, math.prod(z.shape[2:])), ag_scale.reshape(-1, 1), z.dtype)
+    return deq_2d.reshape(ag_codes.shape)
+
+  def _gather_fwd(z):
+    return _gather(z), None
+
+  def _gather_bwd(_, g):
+    return (jax.lax.psum_scatter(g, axis_name, scatter_dimension=0, tiled=True),)
+
+  _gather.defvjp(_gather_fwd, _gather_bwd)
+  return _gather_deferred(x) if defer_dequant else _gather(x)
 
 
 _A2A_QUANT_FORMATS = dict(zip(A2A_QUANT_FORMATS, (jnp.float8_e4m3fn, jnp.float8_e5m2)))
@@ -4210,14 +4297,27 @@ class RoutedMoE(nnx.Module):
         top-k weights (the caller multiplied it into wo).
     """
     is_qarray = isinstance(inputs, qpl.QArray)
+    is_ste_tokens = isinstance(inputs, quantizations.Fp8SteTokens)
     has_per_token_scale = is_qarray and inputs.scale.size > 1
-    raw_inputs = inputs.qvalue if is_qarray else inputs
-    # reshape inputs (batch, sequence, emb) to (batch * sequence, emb)
-    inputs_shape = raw_inputs.shape
-    inputs_bsz_seq = inputs_shape[0] * inputs_shape[1]
-    scale_1d = jax.lax.stop_gradient(jnp.reshape(inputs.scale, (inputs_bsz_seq,))) if has_per_token_scale else None
-    # moe_tc_ragged_3d_dispatch: inputs arrive as (batch, seq, emb // 128, 128) and stay 3D for the TC sort.
-    inputs_2d = jnp.reshape(raw_inputs, (inputs_bsz_seq, *inputs_shape[2:]))
+    if is_ste_tokens:
+      inputs_shape = inputs.codes.shape
+      inputs_bsz_seq = inputs_shape[0] * inputs_shape[1]
+      scale_1d = None
+      ste_2d = None if inputs.ste is None else jnp.reshape(inputs.ste, (inputs_bsz_seq, *inputs_shape[2:]))
+      inputs_2d = dataclasses.replace(
+          inputs,
+          ste=ste_2d,
+          codes=jnp.reshape(inputs.codes, (inputs_bsz_seq, *inputs_shape[2:])),
+          scale=jnp.reshape(inputs.scale, (inputs_bsz_seq, 1)),
+      )
+    else:
+      raw_inputs = inputs.qvalue if is_qarray else inputs
+      # reshape inputs (batch, sequence, emb) to (batch * sequence, emb)
+      inputs_shape = raw_inputs.shape
+      inputs_bsz_seq = inputs_shape[0] * inputs_shape[1]
+      scale_1d = jax.lax.stop_gradient(jnp.reshape(inputs.scale, (inputs_bsz_seq,))) if has_per_token_scale else None
+      # moe_tc_ragged_3d_dispatch: inputs arrive as (batch, seq, emb // 128, 128) and stay 3D for the TC sort.
+      inputs_2d = jnp.reshape(raw_inputs, (inputs_bsz_seq, *inputs_shape[2:]))
     # Forced routing and token_mask both leave unused (expert id -1) slots in selected_experts.
     has_invalid_slots = has_invalid_slots or forced_routed_experts is not None or token_mask is not None
     if precomputed_topk is not None:
@@ -5561,12 +5661,13 @@ class RoutedMoE(nnx.Module):
         return unpad_out(output), rhs_out
       return unpad_out(output)
 
-    def fused_m_pad_align(tile_m: int) -> int:
+    def fused_m_pad_align(tile_m: int, *extra_dtypes) -> int:
       """Returns row-padding alignment for fused Tokamax GMMs (LCM of tile_m and TPU sublane packing)."""
       tile_m_int = int(tile_m)
       if tile_m_int <= 0:
         raise ValueError(f"Expected positive tile_m for fused Tokamax GMM row alignment, got {tile_m!r}.")
-      packing = 8 * max(1, 4 // jnp.dtype(self.dtype).itemsize)
+      min_itemsize = min(jnp.dtype(dt).itemsize for dt in (self.dtype, *extra_dtypes))
+      packing = 8 * max(1, 4 // min_itemsize)
       return math.lcm(tile_m_int, packing)
 
     def gmm_silu_local(
@@ -5581,7 +5682,13 @@ class RoutedMoE(nnx.Module):
     ):
       """Pads `inputs` and invokes `mblx.gmm_silu` for fused `[gate | up]` SwiGLU up-projection."""
       orig_rows = inputs.shape[0]
-      inputs_pad, padding_amount = max_utils.maybe_pad(inputs, fused_m_pad_align(tiling[0]))
+      is_ste_lhs = isinstance(inputs, quantizations.Fp8SteTokens)
+      pad_align = fused_m_pad_align(tiling[0], *((inputs.codes.dtype,) if is_ste_lhs else ()))
+      if is_ste_lhs:
+        padding_amount = (-orig_rows) % pad_align
+        inputs_pad = jax.tree.map(lambda a: max_utils.maybe_pad(a, pad_align)[0], inputs) if padding_amount else inputs
+      else:
+        inputs_pad, padding_amount = max_utils.maybe_pad(inputs, pad_align)
       out = mblx.gmm_silu(
           inputs_pad.astype(self.dtype),
           kernel.astype(self.dtype),
@@ -6128,6 +6235,14 @@ class RoutedMoE(nnx.Module):
             calibration_method=self.config.act_quantization_calibration_method,
             all_gather_fn=token_all_gather,
             scale_all_gather_fn=_ep_all_gather,
+        )
+      elif self.config.moe_quantize_dispatch_fwd_method:
+        x = _ep_quantized_token_all_gather(
+            x,
+            self._expert_parallelism_name,
+            token_all_gather,
+            method=self.config.moe_quantize_dispatch_fwd_method,
+            defer_dequant=uses_deferred_fp8_token_dispatch(self.config),
         )
       else:
         x = token_all_gather(x)
@@ -7217,7 +7332,12 @@ class RoutedMoE(nnx.Module):
       def _cn(t):
         return adc.checkpoint_name(t, "moe_x_sorted") if isinstance(t, jax.Array) else t
 
-      return jax.tree.map(_cn, x), jax.tree.map(_cn, routing), jax.tree.map(_cn, route_metadata)
+      if isinstance(x, quantizations.Fp8SteTokens):
+        # Tag only the compact 1-byte FP8 codes and per-row f32 scale; never tag the bf16 zero-broadcast `ste`.
+        x_tagged = dataclasses.replace(x, codes=_cn(x.codes), scale=_cn(x.scale))
+      else:
+        x_tagged = jax.tree.map(_cn, x)
+      return x_tagged, jax.tree.map(_cn, routing), jax.tree.map(_cn, route_metadata)
 
     def _up_projection(
         x,
@@ -7571,13 +7691,15 @@ class RoutedMoE(nnx.Module):
         # combine output where it is.
         output = max_utils.forward_row_major(output)
       combine_bwd_method = self.config.moe_quantize_combine_bwd_method
-      if combine_bwd_method:
+      combine_fwd_method = self.config.moe_quantize_combine_fwd_method
+      if combine_bwd_method or combine_fwd_method:
         output = _moe_combine_psum_scatter(
             output,
             self._expert_parallelism_name,
             scatter_dimension=0,
             tiled=True,
             bwd_method=combine_bwd_method,
+            fwd_method=combine_fwd_method,
         )
       else:
         output = jax.lax.psum_scatter(

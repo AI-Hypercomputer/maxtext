@@ -220,6 +220,19 @@ def ring_ragged_sort(
         for t in (topk_argsort_indices, token_indices_sorted, group_sizes_local, topk_argsort_revert_indices)
     )
 
+  outer_is_ste_tokens = isinstance(hidden_states_local, quantizations.Fp8SteTokens)
+  outer_ste_meta = (
+      (
+          hidden_states_local.codes.shape,
+          hidden_states_local.codes.dtype,
+          hidden_states_local.scale.shape,
+          hidden_states_local.scale.dtype,
+          hidden_states_local.dtype,
+      )
+      if outer_is_ste_tokens
+      else None
+  )
+
   @jax.custom_vjp
   def _ring_ragged_sort(hidden_states_local, token_indices_sorted, group_sizes_local, topk_argsort_revert_indices):
     """Gather activations to different EP shards."""
@@ -230,8 +243,10 @@ def ring_ragged_sort(
   @jax.named_scope("ragged-sort-fwd")
   def _ring_ragged_sort_fwd(hidden_states_local, token_indices_sorted, group_sizes_local, topk_argsort_revert_indices):
     """Gather activations forward pass."""
+    is_ste_tokens = isinstance(hidden_states_local, quantizations.Fp8SteTokens)
+    payload_local = hidden_states_local.codes if is_ste_tokens else hidden_states_local
 
-    num_tokens_local = hidden_states_local.shape[0]
+    num_tokens_local = payload_local.shape[0]
     shard_idx = jax.lax.axis_index(ep_name)
 
     local_num_experts = num_experts // ep_size
@@ -243,53 +258,56 @@ def ring_ragged_sort(
 
     if buffer_size is None or buffer_size >= num_tokens_local * topk:
       local_buffer_size = num_tokens_local * topk
-      x = ragged_gather(
-          hidden_states_local,
-          token_indices_sorted,
-          shard_output_start[None],
-          shard_output_end[None],
-          enforce_fallback=enforce_gather_fallback,
-          flops_override=gather_flops_override,
-          bytes_accessed_override=gather_bytes_accessed_override,
-          use_single_sparsecore=use_single_sparsecore,
-      )
-      valid_mask = (jnp.arange(local_buffer_size) >= shard_output_start) & (
-          jnp.arange(local_buffer_size) < shard_output_end
-      )
-      x = jnp.where(valid_mask[:, None], x, jnp.zeros((), x.dtype))
+      gather_indices = token_indices_sorted
+      gather_start = shard_output_start[None]
+      gather_end = shard_output_end[None]
+      idx_range = jnp.arange(local_buffer_size, dtype=jnp.int32)
+      valid_mask = (idx_range >= shard_output_start) & (idx_range < shard_output_end)
     else:
       local_buffer_size = buffer_size
       # We only gather up to the available buffer size or the actual number of
       # tokens destined for this shard's experts, whichever is smaller.
-      gather_end = jnp.minimum(shard_output_end - shard_output_start, local_buffer_size)
+      gather_limit = jnp.minimum(shard_output_end - shard_output_start, local_buffer_size)
       # Pad the indices to ensure we can safely slice a block of size `local_buffer_size`
       # starting at `shard_output_start` without going out-of-bounds during compilation.
       padded_token_indices_sorted = jnp.pad(token_indices_sorted, (0, local_buffer_size))
-      sliced_indices = jax.lax.dynamic_slice_in_dim(
+      gather_indices = jax.lax.dynamic_slice_in_dim(
           padded_token_indices_sorted,
           shard_output_start,
           local_buffer_size,
           axis=0,
       )
-      x = ragged_gather(
-          hidden_states_local,
-          sliced_indices,
-          jnp.int32(0)[None],
-          gather_end[None],
-          enforce_fallback=enforce_gather_fallback,
-          flops_override=gather_flops_override,
-          bytes_accessed_override=gather_bytes_accessed_override,
-          use_single_sparsecore=use_single_sparsecore,
+      gather_start = jnp.int32(0)[None]
+      gather_end = gather_limit[None]
+      valid_mask = jnp.arange(local_buffer_size, dtype=jnp.int32) < gather_limit
+
+    x_payload = ragged_gather(
+        payload_local,
+        gather_indices,
+        gather_start,
+        gather_end,
+        enforce_fallback=enforce_gather_fallback,
+        flops_override=gather_flops_override,
+        bytes_accessed_override=gather_bytes_accessed_override,
+        use_single_sparsecore=use_single_sparsecore,
+    )
+    # Zero invalid slots unconditionally so out-of-range garbage or NaNs in padded lanes cannot pollute GMM outputs.
+    x_payload = jnp.where(valid_mask[:, None], x_payload, jnp.zeros((), x_payload.dtype))
+    if is_ste_tokens:
+      safe_tok = jnp.where(valid_mask, gather_indices, 0)
+      scale_1d = jax.lax.optimization_barrier(jnp.where(valid_mask, hidden_states_local.scale.reshape(-1)[safe_tok], 0))
+      ste_out = jax.lax.broadcast(jnp.zeros((), dtype=hidden_states_local.dtype), x_payload.shape)
+      x = quantizations.Fp8SteTokens(
+          ste=ste_out, codes=x_payload, scale=scale_1d[:, None], dtype=hidden_states_local.dtype
       )
-      valid_mask = jnp.arange(local_buffer_size) < gather_end
-      x = jnp.where(valid_mask[:, None], x, jnp.zeros((), x.dtype))
+    else:
+      x = x_payload
 
     res = (
         topk_argsort_revert_indices,
         shard_output_start,
         shard_output_end,
         local_buffer_size,
-        hidden_states_local.shape,
     )
 
     return x, res
@@ -308,9 +326,8 @@ def ring_ragged_sort(
         shard_output_start,
         shard_output_end,
         local_buffer_size,
-        _,
     ) = res
-    g_x = g_out
+    g_x = g_out.ste if isinstance(g_out, quantizations.Fp8SteTokens) else g_out
     # Restrict to the [start, end) source range via a validity bitmask. The
     # ragged kernel packs valid rows to the front of each row-partition and
     # only iterates over the populated prefix, so we hand it the mask directly
@@ -363,6 +380,14 @@ def ring_ragged_sort(
           bytes_accessed_override=gather_reduce_bytes_accessed_override,
           use_single_sparsecore=use_single_sparsecore,
           packed_preprocess=packed_preprocess,
+      )
+    if outer_ste_meta is not None:
+      codes_shape, codes_dtype, scale_shape, scale_dtype, ste_dtype = outer_ste_meta
+      grad_hidden_states = quantizations.Fp8SteTokens(
+          ste=grad_hidden_states,
+          codes=jnp.zeros(codes_shape, dtype=codes_dtype),
+          scale=jnp.zeros(scale_shape, dtype=scale_dtype),
+          dtype=ste_dtype,
       )
     return grad_hidden_states, None, None, None
 

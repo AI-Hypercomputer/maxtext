@@ -2192,19 +2192,22 @@ class MoEGeneral(BaseModel):
   moe_quantize_dispatch_fwd_method: str = Field(
       "",
       description=(
-          "Quantization of the Token Dispatch forward EP ragged all-to-all (leg 1, use_ring_of_experts=False),"
-          " dequantized after the collective: '' = unquantized; '<scaling>[@e4m3|@e5m2]' (default E4M3) = FP8 values"
-          " with scaling 'rowwise' (dynamic f32 absmax scale per token) or 'fixed,<bound>' (static scale bound/qmax,"
-          " values clipped to +-bound, no scale collective)."
+          "Quantization of the Token Dispatch forward EP collective (leg 1, dequantized after the collective on"
+          " EP ragged all-to-all or ring EP all-gather; kept deferred as Fp8SteTokens through 1-byte SparseCore"
+          " ragged_gather into fused wi GMM when moe_fp8_native_fwd=True on ring): '' = unquantized;"
+          " '<scaling>[@e4m3|@e5m2]' (default E4M3) with scaling 'rowwise' or 'fixed,<bound>' (ring supports"
+          " 'rowwise' and 'rowwise@e4m3' only)."
       ),
   )
   moe_quantize_combine_fwd_method: str = Field(
       "",
       description=(
-          "Quantization of the Token Combine forward EP ragged all-to-all (leg 2, use_ring_of_experts=False):"
-          " same values as moe_quantize_dispatch_fwd_method. With enable_batch_split=True, the ragged wire carries"
-          " router-weighted tokens (w * h) rather than unweighted h, so a static 'fixed,<bound>' tuned on the"
-          " regular path clips different values."
+          "Quantization of the Token Combine forward EP collective (leg 2: dequantized EP ragged all-to-all when"
+          " use_ring_of_experts=False, or FP8 all-to-all + f32 sum replacing reduce-scatter when"
+          " use_ring_of_experts=True): '' = unquantized; '<scaling>[@e4m3|@e5m2]' (default E4M3; ring supports"
+          " 'rowwise' and 'rowwise@e4m3' only). With enable_batch_split=True and use_ring_of_experts=False, the"
+          " ragged wire carries router-weighted tokens (w * h) rather than unweighted h, so a static 'fixed,<bound>'"
+          " tuned on the regular path clips different values."
       ),
   )
   moe_quantize_dispatch_bwd_method: str = Field(
@@ -8182,8 +8185,23 @@ def _fp8_moe_native_fwd_unsplit_k_requirements(config: Any) -> list[tuple[bool, 
   ]
 
 
+def uses_deferred_fp8_token_dispatch(config: Any) -> bool:
+  """Returns whether `moe_fp8_native_fwd` consumes ring FP8 dispatch (`Fp8SteTokens`) directly in fused wi GMM."""
+  return (
+      bool(config.moe_fp8_native_fwd)
+      and bool(config.moe_quantize_dispatch_fwd_method)
+      and config.moe_gmm_fusion_mode in ("swiglu_fwd_bwd", "full")
+      and bool(config.use_ring_of_experts)
+      and bool(config.use_ragged_sort)
+      and not config.moe_tc_ragged_sort
+      and not config.moe_tc_ragged_3d_dispatch
+      and config.num_moe_emb_chunks <= 0
+      and config.decoder_block != DecoderBlockType.LLAMA4
+  )
+
+
 def _fp8_moe_native_fwd_tile_requirements(config: Any) -> list[tuple[bool, str]]:
-  """Tile and MXU column-size rules for `moe_fp8_native_fwd`'s full-K forward GMMs."""
+  """Tile and MXU column-size rules for `moe_fp8_native_fwd`'s forward GMMs (multi-K wi allowed on deferred FP8)."""
   if config.use_gmm_v2_heuristic_tiling:
     return []
   eval_rule = config.custom_mesh_and_rule_for_eval
@@ -8194,14 +8212,16 @@ def _fp8_moe_native_fwd_tile_requirements(config: Any) -> list[tuple[bool, str]]
       CustomRule.DEFAULT.value,
       config.custom_mesh_and_rule,
   ) or bool(eval_axis_rules and eval_axis_rules != config.logical_axis_rules)
+  deferred_wi = uses_deferred_fp8_token_dispatch(config)
   reqs: list[tuple[bool, str]] = []
-  for dim_name, dim_val, logical, tile_attr, eval_tile_attr in (
+  for dim_name, dim_val, logical, tile_attr, eval_tile_attr, allow_multi_k in (
       (
           "embed dim",
           _moe_emb_dim_if_unsharded(config),
           "activation_embed_moe",
           "wi_tile_fwd_embed_dim",
           "eval_wi_tile_fwd_embed_dim",
+          deferred_wi,
       ),
       (
           "MoE MLP dim",
@@ -8209,22 +8229,35 @@ def _fp8_moe_native_fwd_tile_requirements(config: Any) -> list[tuple[bool, str]]
           "mlp_no_fsdp",
           "wo_tile_fwd_mlp_dim",
           "eval_wo_tile_fwd_mlp_dim",
+          False,
       ),
   ):
     if dim_val is None:
       continue
     # Upstream gmm_v2 dequantizes before matmul (skipping LHS quantization) whenever size_k < mxu_column_size (256).
     reqs.append((dim_val >= 256, f"{dim_name} >= 256 (TPU MXU column size; got {dim_val})"))
+
+    def _tile_ok(t: int, dv: int = dim_val, multi_k: bool = allow_multi_k) -> bool:
+      if multi_k:
+        return t > 0 and dv % t == 0 and (t == dv or t % 128 == 0)
+      return t == dv
+
     tile = getattr(config, tile_attr)
-    reqs.append((tile == dim_val, f"{tile_attr}={dim_val}, the {dim_name} (one K tile; got {tile})"))
+    tile_desc = (
+        f"{tile_attr} dividing {dim_val} (and a multiple of 128) for pre-quantized FP8 token dispatch (got {tile})"
+        if allow_multi_k
+        else f"{tile_attr}={dim_val}, the {dim_name} (one K tile; got {tile})"
+    )
+    reqs.append((_tile_ok(tile), tile_desc))
     if separate_eval_rules and not _k_axis_splits(config, set(axes_for_logical(eval_axis_rules or [], logical))):
       eval_tile = getattr(config, eval_tile_attr)
-      reqs.append(
-          (
-              eval_tile == dim_val,
-              f"{eval_tile_attr}={dim_val} when evaluation uses separate logical axis rules (got {eval_tile})",
-          )
+      eval_desc = (
+          f"{eval_tile_attr} dividing {dim_val} (and a multiple of 128) when evaluation uses separate logical axis"
+          f" rules (got {eval_tile})"
+          if allow_multi_k
+          else f"{eval_tile_attr}={dim_val} when evaluation uses separate logical axis rules (got {eval_tile})"
       )
+      reqs.append((_tile_ok(eval_tile), eval_desc))
   return reqs
 
 
@@ -9368,7 +9401,9 @@ class MaxTextConfig(
             f"Unsupported moe_quantize_combine_bwd_method: '{method}' with use_ring_of_experts=True. "
             f"Supported options: {A2A_QUANT_SUPPORTED}."
         ) from e
-      self._warn_fixed_bwd_with_manual_gradient_accumulation({"moe_quantize_combine_bwd_method": method})
+      MaxTextConfig._warn_fixed_bwd_with_manual_gradient_accumulation(  # pylint: disable=protected-access
+          self, {"moe_quantize_combine_bwd_method": method}
+      )
 
   def _warn_fixed_bwd_with_manual_gradient_accumulation(self, bwd_knobs: dict[str, str]):
     """Warns when a backward-leg knob uses a static 'fixed' scale under manual gradient accumulation."""
@@ -9398,24 +9433,57 @@ class MaxTextConfig(
       ) from e
 
   def validate_moe_quantize_a2a_methods(self):
-    """Validates the per-leg FP8 quantization knobs of the EP ragged all-to-all (use_ring_of_experts=False)."""
+    """Validates per-leg FP8 collective quantization knobs on EP ragged all-to-all and ring-of-experts."""
+    if self.use_ring_of_experts:
+      if self.moe_quantize_dispatch_bwd_method:
+        raise ValueError(
+            f"moe_quantize_dispatch_bwd_method={self.moe_quantize_dispatch_bwd_method!r} quantizes the EP ragged"
+            " all-to-all and requires use_ring_of_experts=False. With ring of experts use"
+            " moe_quantize_dispatch_fwd_method, moe_quantize_combine_fwd_method, moe_quantize_token_all_gather,"
+            " or moe_quantize_combine_bwd_method."
+        )
+      ring_fwd_knobs = {
+          name: getattr(self, name)
+          for name in ("moe_quantize_dispatch_fwd_method", "moe_quantize_combine_fwd_method")
+          if getattr(self, name)
+      }
+      if not ring_fwd_knobs:
+        return
+      for knob, method in ring_fwd_knobs.items():
+        MaxTextConfig._validate_a2a_quant_method(knob, method)
+        scaling, _, fmt = parse_a2a_quant_method(method)
+        if scaling != "rowwise" or fmt not in (None, "e4m3"):
+          raise ValueError(f"{knob}={method!r} with use_ring_of_experts=True only supports 'rowwise' or 'rowwise@e4m3'.")
+      reqs = [
+          (self.sparse_matmul, "sparse_matmul=True"),
+          (not self.te_moe_block, "te_moe_block=False"),
+          (not self.moe_use_fused_gmm3d, "moe_use_fused_gmm3d=False"),
+          (not self.enable_batch_split, "enable_batch_split=False"),
+          (not self.use_batch_split_schedule, "use_batch_split_schedule=False"),
+      ]
+      if "moe_quantize_dispatch_fwd_method" in ring_fwd_knobs:
+        reqs += [
+            (not self.moe_quantize_token_all_gather, "moe_quantize_token_all_gather=False"),
+            (not self.moe_tc_ragged_3d_dispatch, "moe_tc_ragged_3d_dispatch=False"),
+            (self.num_moe_emb_chunks <= 0, "num_moe_emb_chunks=0"),
+            (not self.moe_pin_sparse_core_all_gathers, "moe_pin_sparse_core_all_gathers=False"),
+            (not self.moe_pin_sparse_core_ep_all_gathers, "moe_pin_sparse_core_ep_all_gathers=False"),
+        ]
+      if "moe_quantize_combine_fwd_method" in ring_fwd_knobs:
+        reqs.append((not self.moe_combine_bwd_direct_qarray, "moe_combine_bwd_direct_qarray=False"))
+      MoEGeneral._reject_unless(", ".join(f"{k}={v!r}" for k, v in ring_fwd_knobs.items()), reqs)
+      return
+
     a2a_knobs = {
         name: getattr(self, name)
         for name in (
             "moe_quantize_dispatch_fwd_method",
             "moe_quantize_combine_fwd_method",
             "moe_quantize_dispatch_bwd_method",
+            "moe_quantize_combine_bwd_method",
         )
         if getattr(self, name)
     }
-    if a2a_knobs and self.use_ring_of_experts:
-      raise ValueError(
-          f"{', '.join(f'{k}={v!r}' for k, v in a2a_knobs.items())} quantizes the EP ragged all-to-all and requires"
-          " use_ring_of_experts=False. With ring of experts use moe_quantize_token_all_gather and"
-          " moe_quantize_combine_bwd_method."
-      )
-    if not self.use_ring_of_experts and self.moe_quantize_combine_bwd_method:
-      a2a_knobs["moe_quantize_combine_bwd_method"] = self.moe_quantize_combine_bwd_method
     if not a2a_knobs:
       return
     for knob, method in a2a_knobs.items():
@@ -9437,12 +9505,13 @@ class MaxTextConfig(
       max_logging.log(
           f"WARNING: {', '.join(a2a_knobs)} has no effect with expert parallelism 1 (no EP ragged all-to-all)."
       )
-    self._warn_fixed_bwd_with_manual_gradient_accumulation(
+    MaxTextConfig._warn_fixed_bwd_with_manual_gradient_accumulation(  # pylint: disable=protected-access
+        self,
         {
             k: v
             for k, v in a2a_knobs.items()
             if k in ("moe_quantize_combine_bwd_method", "moe_quantize_dispatch_bwd_method")
-        }
+        },
     )
 
   def validate_moe_roe_packed_routing_gather(self: "MaxTextConfig | RLConfig"):

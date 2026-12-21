@@ -731,6 +731,21 @@ def _require_native_fp8_matmul_support(op_name: str, *, k_dim: int | None = None
     )
 
 
+def _require_upstream_row_lhs_scale(up_gmm: Any, fuser: Any) -> None:
+  """Raises NotImplementedError unless upstream Tokamax `gmm_v2` / `gmm_fuser` supports per-row `lhs_scale`."""
+  input_cfgs_cls = getattr(up_gmm, "InputConfigs", None)
+  has_row_scale = (
+      input_cfgs_cls is not None
+      and dataclasses.is_dataclass(input_cfgs_cls)
+      and any(f.name == "is_row_scale" for f in dataclasses.fields(input_cfgs_cls))
+  )
+  if not has_row_scale or not _fn_accepts_kwarg(getattr(fuser, "gmm_v2_fusible", None), "lhs_scale"):
+    raise NotImplementedError(
+        "Pre-quantized Fp8SteTokens in gmm_silu requires upstream Tokamax `gmm_v2` and `gmm_fuser` with "
+        "per-row `lhs_scale` (`InputConfigs.is_row_scale`, tokamax > 0.0.18)."
+    )
+
+
 def _fp8_rhs_scale(rhs: quantizations.Fp8SteWeight) -> jnp.ndarray:
   """The `[G, 1, N]` scale of an `Fp8SteWeight` as Tokamax `gmm_v2`'s `[G, 1, 1, N]` float32 `rhs_scale`."""
   return rhs.scale[:, :, None, :].astype(jnp.float32)
@@ -2256,13 +2271,14 @@ def _jitted_fused_gmm_silu(
 
   if extra_static is not None:
 
-    def _fused_gmm_silu_scaled(lhs_arr, rhs_arr, gs, g_offset, rhs_scale):
+    def _fused_gmm_silu_scaled(lhs_arr, rhs_arr, gs, g_offset, rhs_scale, lhs_scale):
       assert gmm_fuser is not None
       h_f32 = gmm_fuser.gmm_v2_fusible(
           lhs=lhs_arr,
           rhs=rhs_arr,
           group_sizes=gs,
           rhs_scale=rhs_scale,
+          lhs_scale=lhs_scale,
           group_offset=g_offset,
           tile_info=fuser_tiles,
           vmem_limit_bytes=vmem_limit_bytes,
@@ -2293,7 +2309,7 @@ def _jitted_fused_gmm_silu(
 @quantizations.without_qwix_interception
 def _call_gmm_silu(
     *,
-    lhs: jnp.ndarray,
+    lhs: jnp.ndarray | quantizations.Fp8SteTokens,
     rhs: jnp.ndarray | quantizations.Fp8SteWeight,
     group_sizes: jnp.ndarray,
     group_offset: jnp.ndarray | None,
@@ -2304,11 +2320,19 @@ def _call_gmm_silu(
 ) -> jnp.ndarray | tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
   """Calls upstream Tokamax multi-output `gmm_v2_fusible` for fused SwiGLU."""
   fuser, up_gmm, _, fusion = _require_upstream_multi_output_fuser()
+  is_ste_lhs = isinstance(lhs, quantizations.Fp8SteTokens)
   extra_static = None
   if isinstance(rhs, quantizations.Fp8SteWeight):
     fp8_kwargs = _fp8_rhs_kwargs(rhs, op_name="gmm_silu")
+    if is_ste_lhs:
+      if not rhs.native:
+        raise NotImplementedError("gmm_silu with Fp8SteTokens lhs requires native FP8 rhs (Fp8SteWeight(native=True)).")
+      _require_upstream_row_lhs_scale(up_gmm, fuser)
+      fp8_kwargs = {"maybe_quantize_lhs": False, "acc_dtype": jnp.dtype(jnp.float32)}
     _require_upstream_kwargs(fp8_kwargs, getattr(up_gmm, "gmm_v2", None), getattr(fuser, "gmm_v2_fusible", None))
     extra_static = tuple(sorted(fp8_kwargs.items()))
+  elif is_ste_lhs:
+    raise NotImplementedError("gmm_silu with Fp8SteTokens lhs requires native FP8 rhs (Fp8SteWeight(native=True)).")
   fn = _jitted_fused_gmm_silu(
       (id(fuser), id(up_gmm), id(fusion)),
       int(tiling[0]),
@@ -2321,13 +2345,15 @@ def _call_gmm_silu(
       extra_static,
   )
   if isinstance(rhs, quantizations.Fp8SteWeight):
-    return fn(lhs, rhs.codes, group_sizes, _group_offset_1d(group_offset), _fp8_rhs_scale(rhs))
+    lhs_arr = lhs.codes if is_ste_lhs else lhs
+    lhs_scale = lhs.scale if is_ste_lhs else None
+    return fn(lhs_arr, rhs.codes, group_sizes, _group_offset_1d(group_offset), _fp8_rhs_scale(rhs), lhs_scale)
   return fn(lhs, rhs, group_sizes, _group_offset_1d(group_offset))
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(4, 5, 6, 7, 8))
 def _gmm_silu_vjp(
-    lhs: jnp.ndarray,
+    lhs: jnp.ndarray | quantizations.Fp8SteTokens,
     rhs: jnp.ndarray | quantizations.Fp8SteWeight,
     group_sizes: jnp.ndarray,
     group_offset: jnp.ndarray | None,
@@ -2382,8 +2408,9 @@ def _gmm_silu_fwd(
   )
   assert isinstance(res_out, tuple)
   act, gate, up = res_out
+  lhs_res = lhs.without_ste() if isinstance(lhs, quantizations.Fp8SteTokens) else lhs
   rhs_res = rhs.without_ste() if isinstance(rhs, quantizations.Fp8SteWeight) else rhs
-  residual = (lhs, rhs_res, group_sizes, group_offset, gate, up)
+  residual = (lhs_res, rhs_res, group_sizes, group_offset, gate, up)
   if return_pre_act:
     return (act, gate, up), residual
   return act, residual
@@ -2396,7 +2423,7 @@ def _gmm_silu_bwd(
     return_pre_act: bool,
     use_dlhs_transpose_rhs: bool,
     residual: tuple[
-        jnp.ndarray,
+        jnp.ndarray | quantizations.Fp8SteTokens,
         jnp.ndarray | quantizations.Fp8SteWeight,
         jnp.ndarray,
         jnp.ndarray | None,
@@ -2404,7 +2431,7 @@ def _gmm_silu_bwd(
         jnp.ndarray,
     ],
     grad: Any,
-) -> tuple[jnp.ndarray | None, jnp.ndarray | quantizations.Fp8SteWeight | None, None, None]:
+) -> tuple[jnp.ndarray | quantizations.Fp8SteTokens | None, jnp.ndarray | quantizations.Fp8SteWeight | None, None, None]:
   """Backward pass for `_gmm_silu_vjp` (supports `symbolic_zeros=True`)."""
   del fwd_rhs_buffer_count
   lhs, rhs, group_sizes, group_offset, gate, up = residual
@@ -2436,6 +2463,9 @@ def _gmm_silu_bwd(
     dgate = dgate_f32.astype(out_dtype)
     dup = dup_f32.astype(out_dtype)
 
+  is_ste_lhs = isinstance(lhs, quantizations.Fp8SteTokens)
+  # tgmm_v2's lhs_scale is per-K (not per-row), so dequantize Fp8SteTokens for DRHS.
+  lhs_val = lhs.dequantize() if is_ste_lhs else lhs
   d_gate_up = jnp.concatenate([dgate.astype(out_dtype), dup.astype(out_dtype)], axis=-1)
   dlhs, _ = _dlhs_run_tokamax_v2(
       d_gate_up,
@@ -2449,7 +2479,7 @@ def _gmm_silu_bwd(
   )
   drhs = _drhs_run_tokamax_v2(
       d_gate_up,
-      lhs,
+      lhs_val,
       group_sizes,
       group_offset,
       rhs.shape[0],
@@ -2457,6 +2487,8 @@ def _gmm_silu_bwd(
       tiling,
       use_gmm_v2_heuristic_tiling=False,
   )
+  if is_ste_lhs:
+    dlhs = lhs.cotangent(dlhs)
   if isinstance(rhs, quantizations.Fp8SteWeight):
     drhs = rhs.cotangent(drhs)
   return dlhs, drhs, None, None
@@ -2466,7 +2498,7 @@ _gmm_silu_vjp.defvjp(_gmm_silu_fwd, _gmm_silu_bwd, symbolic_zeros=True)
 
 
 def gmm_silu(
-    lhs: jnp.ndarray,
+    lhs: jnp.ndarray | quantizations.Fp8SteTokens,
     rhs: jnp.ndarray | quantizations.Fp8SteWeight,
     group_sizes: jnp.ndarray,
     preferred_element_type: jax.typing.DTypeLike = jnp.bfloat16,
@@ -2497,7 +2529,11 @@ def gmm_silu(
   _require_upstream_multi_output_fuser()
   if lhs.ndim != 2 or rhs.ndim != 3:
     raise ValueError(f"gmm_silu expects 2D lhs and 3D rhs, got lhs={lhs.shape}, rhs={rhs.shape}.")
-  _validate_fused_m_alignment("gmm_silu", lhs.shape[0], lhs.dtype, preferred_element_type)
+  is_ste_lhs = isinstance(lhs, quantizations.Fp8SteTokens)
+  if is_ste_lhs and not (isinstance(rhs, quantizations.Fp8SteWeight) and rhs.native):
+    raise NotImplementedError("gmm_silu with Fp8SteTokens lhs requires native FP8 rhs (Fp8SteWeight(native=True)).")
+  lhs_align_dtype = lhs.codes.dtype if is_ste_lhs else lhs.dtype
+  _validate_fused_m_alignment("gmm_silu", lhs.shape[0], lhs_align_dtype, preferred_element_type)
   two_n = rhs.shape[-1]
   if two_n % 2 != 0 or (two_n // 2) % 128 != 0:
     raise ValueError(f"gmm_silu requires rhs.shape[-1] == 2*N with N % 128 == 0, got {rhs.shape}.")

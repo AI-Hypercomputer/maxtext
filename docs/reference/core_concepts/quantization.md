@@ -285,10 +285,10 @@ Backward: dx ◄──(4) Token Dispatch bwd ─── gmm ◄──(3) Token Co
 
 All four flags default to `""` (unquantized BF16):
 
-- **Token Dispatch forward (leg 1)**: `moe_quantize_dispatch_fwd_method` (default FP8 format: `e4m3`)
-- **Token Combine forward (leg 2)**: `moe_quantize_combine_fwd_method` (default FP8 format: `e4m3`)
+- **Token Dispatch forward (leg 1)**: `moe_quantize_dispatch_fwd_method` (default FP8 format: `e4m3`; also supports Ring of Experts forward EP all-gather with `rowwise` / `rowwise@e4m3` when `use_ring_of_experts=True`)
+- **Token Combine forward (leg 2)**: `moe_quantize_combine_fwd_method` (default FP8 format: `e4m3`; also supports Ring of Experts forward FP8 all-to-all + f32 sum with `rowwise` / `rowwise@e4m3` when `use_ring_of_experts=True`)
 - **Token Combine backward (leg 3)**: `moe_quantize_combine_bwd_method` (default FP8 format: `e5m2`; also supports Ring of Experts backward all-gather when `use_ring_of_experts=True`)
-- **Token Dispatch backward (leg 4)**: `moe_quantize_dispatch_bwd_method` (default FP8 format: `e5m2`)
+- **Token Dispatch backward (leg 4)**: `moe_quantize_dispatch_bwd_method` (default FP8 format: `e5m2`; requires `use_ring_of_experts=False`)
 
 ### Scaling Modes
 
@@ -299,5 +299,5 @@ Each flag accepts `"<scaling>[@e4m3|@e5m2]"`:
 
 ### Requirements
 
-- `use_ring_of_experts=False` (except `moe_quantize_combine_bwd_method`, which also supports `rowwise` and `fixed,<bound>`, with the same optional `@<format>`, under `use_ring_of_experts=True`).
+- `use_ring_of_experts=False` for `moe_quantize_dispatch_bwd_method` (under `use_ring_of_experts=True`, `moe_quantize_dispatch_fwd_method` and `moe_quantize_combine_fwd_method` support `rowwise` / `rowwise@e4m3`, and `moe_quantize_combine_bwd_method` supports `rowwise` and `fixed,<bound>` with the same optional `@<format>`).
 - `sparse_matmul=True` and `te_moe_block=False`.
