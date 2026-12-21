@@ -1010,6 +1010,17 @@ class Attention(BaseModel):
           "the missing K/V projections. Used by Gemma 4 small."
       ),
   )
+  gemma4_query_pre_attn_scalar_mode: Literal["unscaled", "rescale_32", "inv_sqrt_d"] = Field(
+      "unscaled",
+      description=(
+          "Query pre-attention scaling mode for Gemma 4 decoder layers. "
+          "'unscaled' (default) uses 1.0 for parity with released HuggingFace "
+          "checkpoints whose norm weights absorb scaling; 'rescale_32' applies "
+          "32 / head_dim (0.125 for local head_dim=256, 0.0625 for global "
+          "head_dim=512) for from-scratch training; 'inv_sqrt_d' applies "
+          "head_dim**-0.5."
+      ),
+  )
   attention_sink: bool = Field(False, description="If True, enables attention sinks.")
   float32_qk_product: bool = Field(False, description="In dot-product attention, cast query-key product to fp32.")
   float32_logits: bool = Field(

@@ -23,7 +23,14 @@ import jax.numpy as jnp
 
 from flax import nnx
 
-from maxtext.common.common_types import Config, AttentionType, MODEL_MODE_PREFILL, ShardMode, UntrainableParam
+from maxtext.common.common_types import (
+    AttentionType,
+    Config,
+    MODEL_MODE_PREFILL,
+    ShardMode,
+    UntrainableParam,
+    resolve_gemma4_query_pre_attn_scalar,
+)
 from maxtext.layers import quantizations
 from maxtext.layers.attentions import Attention
 from maxtext.layers.linears import DenseGeneral, MlpBlock
@@ -364,8 +371,9 @@ class Gemma4SmallDecoderLayer(nnx.Module):
         attn_logits_soft_cap=config.attn_logits_soft_cap,
         use_qk_norm=True,
         use_v_norm=True,
-        # HF Gemma 4 attention is unscaled (scaling=1.0); weights absorb 1/sqrt(d).
-        query_pre_attn_scalar=1.0,
+        # Default "unscaled" keeps HF scaling=1.0; opt-in modes enable
+        # from-scratch scaling.
+        query_pre_attn_scalar=resolve_gemma4_query_pre_attn_scalar(config, head_dim),
         rope_max_timescale=max_timescale,
         partial_rotary_factor=partial_rotary_factor,
         share_kv_layer=self.is_shared,
