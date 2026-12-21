@@ -191,7 +191,8 @@ def gcs_delete_directory(directory_path: str):
 
   blobs = list(bucket.list_blobs(prefix=directory_prefix))
   if blobs:
-    # Uses a ThreadPoolExecutor to delete blobs in parallel to match gsutil -m performance.
+    # Uses a ThreadPoolExecutor to delete blobs in parallel to match
+    # gcloud storage performance.
     def _delete_blob(blob):
       try:
         blob.delete()
