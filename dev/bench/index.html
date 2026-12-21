@@ -1273,9 +1273,45 @@
             }
           }
 
+          const MERGE_WINDOW_MS = 5 * 60 * 1000;
           const suites = Array.from(suitesMap.values());
           for (const s of suites) {
             s.points.sort((a, b) => a.runMs - b.runMs);
+            // Merge split duration-only and count-only points emitted by separate
+            // github-action-benchmark sets for the same commit within 5 minutes.
+            const merged = [];
+            for (const p of s.points) {
+              const cid = p.commit && p.commit.id;
+              let partner = null;
+              if (cid && (p.duration == null) !== (p.count == null)) {
+                for (let j = merged.length - 1; j >= 0; j--) {
+                  const q = merged[j];
+                  if (p.runMs - q.runMs > MERGE_WINDOW_MS) break;
+                  if (q.commit && q.commit.id === cid) {
+                    const needsDur = q.duration == null && p.duration != null && q.count != null && p.count == null;
+                    const needsCnt = q.count == null && p.count != null && q.duration != null && p.duration == null;
+                    if (needsDur || needsCnt) {
+                      partner = q;
+                      break;
+                    }
+                  }
+                }
+              }
+              if (partner) {
+                if (partner.duration == null && p.duration != null) {
+                  partner.duration = p.duration;
+                  partner.durationUnit = p.durationUnit;
+                  partner.durationExtra = p.durationExtra;
+                }
+                if (partner.count == null && p.count != null) {
+                  partner.count = p.count;
+                }
+                partner.runMs = Math.min(partner.runMs, p.runMs);
+              } else {
+                merged.push(p);
+              }
+            }
+            s.points = merged;
             const lastPt = s.points[s.points.length - 1];
             const firstPt = s.points[0];
             s.firstMs = firstPt ? firstPt.runMs : 0;

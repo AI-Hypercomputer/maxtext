@@ -170,6 +170,7 @@ main{max-width:1200px;margin:0 auto;padding:16px 20px 60px}
 <main>
 <!-- How old the numbers are. Filled from meta.json when real data loads; empty on the sample data. -->
 <div id="freshness" style="font-size:12px;color:var(--muted);margin:0 0 10px"></div>
+<div id="outage-banner" style="display:none;margin:0 0 12px;padding:10px 14px;border-radius:8px;border:1px solid rgba(245,158,11,0.45);background:var(--tint-warn);color:var(--ink);font-size:13px;line-height:1.45"></div>
 <div id="insights-host" class="card gradient-hero" style="padding:14px 18px;margin-bottom:14px"></div>
 
 <div id="page-main">
@@ -1162,7 +1163,7 @@ function openModal(c,ci,wcs,med){
   const runId=RUN_IDS[c.hash]||0;
   const runUrl=`https://github.com/${REPO}/actions/runs/${runId}`;
   const prUrl=`https://github.com/${REPO}/pull/${c.pr.replace('#','')}`;
-  const commitUrl=`https://github.com/${REPO}/commit/${c.hash}`;
+  const commitUrl=c.headSha?`https://github.com/${REPO}/commit/${c.headSha}`:'';
   const trigger=TRIGGERS[c.hash]||'unknown';
   const time=TIMES[c.hash]||'';
   const ago=timeAgo(time,TIME_ISO[c.hash]);
@@ -1316,7 +1317,7 @@ ${modalWaitBits.length?`<br><span style="color:var(--warn)">${modalWaitBits.join
 <div style="display:flex;gap:8px;margin-top:6px">
 <a href="${esc(safeUrl(runUrl))}" target="_blank" rel="noopener" style="font-size:13px;color:var(--accent);text-decoration:none;border:1px solid rgba(6,182,212,0.3);padding:3px 8px;border-radius:5px">View run ↗</a>
 <a href="${esc(safeUrl(prUrl))}" target="_blank" rel="noopener" style="font-size:13px;color:var(--accent);text-decoration:none;border:1px solid rgba(6,182,212,0.3);padding:3px 8px;border-radius:5px">PR ${esc(c.pr)} ↗</a>
-<a href="${esc(safeUrl(commitUrl))}" target="_blank" rel="noopener" style="font-size:13px;color:var(--accent);text-decoration:none;border:1px solid rgba(6,182,212,0.3);padding:3px 8px;border-radius:5px">Commit ↗</a>
+${commitUrl?`<a href="${esc(safeUrl(commitUrl))}" target="_blank" rel="noopener" style="font-size:13px;color:var(--accent);text-decoration:none;border:1px solid rgba(6,182,212,0.3);padding:3px 8px;border-radius:5px">Commit ↗</a>`:''}
 
 </div>
 </div><button class="modal-close" onclick="closeModal()">✕</button></div>
@@ -2454,7 +2455,7 @@ function flakyCalc(){
 let FLAKY_MODE='pr';
 let DOCKER_ALL=false;
 function dockerShowAll(v){DOCKER_ALL=v;renderFlaky()}
-let SCHED_COMMITS=[],SCHED_RESCUES=[],SCHED_FLAKY_TESTS=[],DOCKER_WORKFLOWS=[],DOCKER_RESCUES=[],RAW_QUEUE=[],INSIGHTS_VIEW=null;
+let SCHED_COMMITS=[],SCHED_RESCUES=[],SCHED_FLAKY_TESTS=[],DOCKER_WORKFLOWS=[],DOCKER_RESCUES=[],RAW_QUEUE=[],INSIGHTS_VIEW=null,JUNIT_OUTAGE=null;
 let PR_AUTHORS=dict(),MERGED_PRS=new Set();
 function setFlakyMode(m){FLAKY_MODE=m;renderFlaky()}
 function renderFlakyModeBar(){
@@ -3161,9 +3162,12 @@ function openQueueRef(pr,runId){
 function renderInsights(){
   const host=$('#insights-host');if(!host)return;
   const ins=computeInsights();
+  if(!ins.perTestAvailable&&(INSIGHT_TAB==='slow'||INSIGHT_TAB==='new'))INSIGHT_TAB=null;
   const cats=[
-    {key:'slow',icon:'🐢',label:'Slowed Tests',rows:ins.slowTests,noData:!ins.perTestAvailable,tone:!ins.perTestAvailable?'none':ins.slowTests.length?'warn':'good'},
-    {key:'new',icon:'🆕',label:'New Heavy Tests',rows:ins.newTests,noData:!ins.perTestAvailable,tone:!ins.perTestAvailable?'none':ins.newTests.length?'warn':'good'},
+    ...(ins.perTestAvailable?[
+      {key:'slow',icon:'🐢',label:'Slowed Tests',rows:ins.slowTests,noData:false,tone:ins.slowTests.length?'warn':'good'},
+      {key:'new',icon:'🆕',label:'New Heavy Tests',rows:ins.newTests,noData:false,tone:ins.newTests.length?'warn':'good'},
+    ]:[]),
     {key:'shard',icon:'⚖️',label:'Worker Shard Imbalance',rows:ins.shardRows,noData:false,tone:ins.shardRows.length?'warn':'good'},
     {key:'queue',icon:'⏳',label:'Runner Queue Watchdog',rows:ins.queueRows,badgeCount:ins.queueFlagCount,noData:false,tone:ins.queueRows.some(q=>q.maxQ>=15)?'crit':ins.queueFlagCount?'warn':'good'},
     {key:'suite',icon:'🚨',label:'Suite & Check Alerts',rows:ins.alertRows,noData:false,tone:ins.alertRows.some(a=>a.fails>=2)?'crit':ins.alertRows.length?'warn':'good'},
@@ -3186,7 +3190,7 @@ function renderInsights(){
     drawerH=sumBlock({key:'ins-slow',title:'Slowed tests vs. baseline',
       lead:ins.perTestAvailable
         ?'Tests whose duration in recent merged pull requests increased significantly over their historical baseline. Click a row to open the pull request.'
-        :'Per-test insights data (views/insights.json) is not published — the collector currently runs without per-test JUnit parsing, so per-test slowdowns cannot be evaluated.',
+        :'Per-test insights data (views/insights.json) is not currently published.',
       empty:ins.perTestAvailable
         ?'No slowed tests flagged in the selected range.'
         :'No per-test insights data available (views/insights.json is not published).',
@@ -3206,7 +3210,7 @@ function renderInsights(){
     drawerH=sumBlock({key:'ins-new',title:'New heavy tests (not yet in baseline)',
       lead:ins.perTestAvailable
         ?'Newly added or renamed test cases taking at least 15 seconds. Click a row to inspect the pull request.'
-        :'Per-test insights data (views/insights.json) is not published — the collector currently runs without per-test JUnit parsing, so new heavy tests cannot be detected.',
+        :'Per-test insights data (views/insights.json) is not currently published.',
       empty:ins.perTestAvailable
         ?'No new heavy tests detected in the selected range.'
         :'No per-test insights data available (views/insights.json is not published).',
@@ -3426,14 +3430,22 @@ async function loadViews(base){
     });
     out[group]=tables;
   }));
-  try{
-    const ins=await fetch(base+'insights.json',{cache:'no-cache'}).then(r=>r&&r.ok?r.json():null).catch(()=>null);
-    if(ins&&ins.tables){
-      const it=dict();
-      Object.entries(ins.tables).forEach(([name,table])=>{it[name]=rowsOf(table)});
-      out.insights=it;
-    }
-  }catch(_e){}
+  const insRefMs=Date.parse((meta&&meta.generated_at)||'')||Date.now();
+  const insCutoff=insRefMs-14*24*3600*1000;
+  const hasRecentJunit=((out.suites&&out.suites.suites)||[]).some(s=>{
+    const ts=Date.parse(s.created_at||'');
+    return !isNaN(ts)&&ts>=insCutoff&&s.collected!=null&&s.collected>0;
+  });
+  if(hasRecentJunit||(meta&&(meta.insights||(meta.groups&&meta.groups.insights)))){
+    try{
+      const ins=await fetch(base+'insights.json',{cache:'no-cache'}).then(r=>r&&r.ok?r.json():null).catch(()=>null);
+      if(ins&&ins.tables){
+        const it=dict();
+        Object.entries(ins.tables).forEach(([name,table])=>{it[name]=rowsOf(table)});
+        out.insights=it;
+      }
+    }catch(_e){}
+  }
   return out;
 }
 
@@ -3622,7 +3634,7 @@ function adaptViews(v){
           : 0);
     // counted: every job GitHub listed for the run, the GitHub-hosted checks included (o holds only the
     // TPU, GPU, CPU and build jobs).
-    commits.push({hash,pr:'#'+run.pr,title:run.title||'',author:run.author||'',
+    commits.push({hash,pr:'#'+run.pr,headSha:run.head_sha||'',title:run.title||'',author:run.author||'',
       status:run.conclusion==='success'?(rescued?'flaky':'pass'):'fail',
       attempts:run.attempts||1,selectedAttempt:run.selected_attempt??null,
       wfQueue:mins(wfQueueSec),
@@ -3874,11 +3886,33 @@ function adaptViews(v){
       pipeline:dockerRunPipeline.get(r.run_id)||'',
       iso:r.created_at,day:utcDay(r.created_at),date:stamp(r.created_at),url:r.html_url||null}));
 
+  // Detect per-test JUnit collection outage (e.g., missing/expired collector GitHub token).
+  let junitOutage=null;
+  {
+    const refMs=Date.parse((v.meta&&v.meta.generated_at)||'')||Date.now();
+    const recentCutoff=refMs-14*24*3600*1000;
+    let recentTotal=0,recentNoToken=0,lastCollectedAt=null;
+    suites.forEach(s=>{
+      const ts=Date.parse(s.created_at||'');
+      if(s.collected!=null&&s.collected>0&&s.created_at){
+        if(!lastCollectedAt||s.created_at>lastCollectedAt)lastCollectedAt=s.created_at;
+      }
+      if(!isNaN(ts)&&ts>=recentCutoff){
+        recentTotal++;
+        if(s.reason==='not_read_no_token')recentNoToken++;
+      }
+    });
+    const uncollectedRuns=Number((v.meta&&v.meta.uncollected_runs)||0);
+    if(uncollectedRuns>0||(recentTotal>0&&recentNoToken/recentTotal>=0.5)){
+      junitOutage={recentNoToken,recentTotal,lastCollectedAt,uncollectedRuns};
+    }
+  }
+
   return{jobs,labels,catLabels,commits,times,timeIso,mergedTimes,runIds,triggers,counts,runTestCounts,
     wkGroups,thCategories,thCommits,prAuthors,mergedPrs,
     rescues:Object.values(rescueByJob),flaky:Object.values(flakyByTest),
     schedCommits,schedRescues:Object.values(schedRescueByJob),schedFlakyTests:Object.values(schedFlakyByTest),
-    dockerWorkflows,dockerRescues,rawQueue:queue,insights:v.insights||null};
+    dockerWorkflows,dockerRescues,rawQueue:queue,insights:v.insights||null,junitOutage};
 }
 
 // Assigning the model is the only place the globals are written.
@@ -3893,7 +3927,7 @@ function applyModel(m,generatedAt){
   RESCUES=m.rescues;FLAKY_TESTS=m.flaky||[];
   SCHED_COMMITS=m.schedCommits||[];SCHED_RESCUES=m.schedRescues||[];SCHED_FLAKY_TESTS=m.schedFlakyTests||[];
   DOCKER_WORKFLOWS=m.dockerWorkflows||[];DOCKER_RESCUES=m.dockerRescues||[];
-  RAW_QUEUE=m.rawQueue||[];INSIGHTS_VIEW=m.insights||null;
+  RAW_QUEUE=m.rawQueue||[];INSIGHTS_VIEW=m.insights||null;JUNIT_OUTAGE=m.junitOutage||null;
   TESTS=dict();                               // per-test detail is not in the month views
   STEPS=dict();                               // nor are per-step names and timings
   if(generatedAt){const d=new Date(generatedAt);if(!isNaN(d))TODAY=d}
@@ -3921,6 +3955,23 @@ function showFreshness(meta){
   if(meta.uncollected_runs)bits.push(meta.uncollected_runs+' run(s) not read yet');
   bits.push('All dates & times in UTC');
   el.textContent=bits.join(' · ');
+  const banner=document.getElementById('outage-banner');
+  if(!banner)return;
+  if(JUNIT_OUTAGE){
+    const parts=[];
+    if(JUNIT_OUTAGE.recentNoToken>0){
+      parts.push(`${JUNIT_OUTAGE.recentNoToken.toLocaleString('en-US')} of ${JUNIT_OUTAGE.recentTotal.toLocaleString('en-US')} recent suite rows failed with <code>not_read_no_token</code>`);
+    }
+    if(JUNIT_OUTAGE.uncollectedRuns>0){
+      parts.push(`${JUNIT_OUTAGE.uncollectedRuns} run(s) uncollected`);
+    }
+    const since=JUNIT_OUTAGE.lastCollectedAt?` Last successful JUnit collection: <strong>${esc(stamp(JUNIT_OUTAGE.lastCollectedAt))} UTC</strong>.`:'';
+    banner.innerHTML=`<strong>Per-test JUnit collection outage:</strong> ${parts.join(' · ')}.${since} Per-test counts, flaky test rescues, and PR test tables are unavailable until the collector GitHub token is restored.`;
+    banner.style.display='block';
+  }else{
+    banner.style.display='none';
+    banner.innerHTML='';
+  }
 }
 
 async function boot(){
