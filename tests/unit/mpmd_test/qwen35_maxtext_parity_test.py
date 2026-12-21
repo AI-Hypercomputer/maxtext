@@ -70,13 +70,15 @@ fp32 with the fp32 kernel and one rounding, the WY factors U and W rounded to bf
 l2 norm in bf16 with its eps inside the sqrt and the GDN q scale applied after
 it in bf16, silu in fp32 then rounded (after the conv, and on the gated norm's
 gate), beta and the gates' sigmoids in bf16, the RMSNorms' rounding, the
-mRoPE's fp32 cos/sin, the router's fp32 softmax then bf16 renormalisation.
-Two of those cannot show at
-the fp32 checks' shape: Dk^-1/2 is a power of two at Dk = 16 (as at any power
-of 4), so every order of the q-scale rounding gives the same bits, and with
-top-2 routing the two bf16-rounded softmax weights already sum to 1, so the
-renormalisation is an identity.  The bf16 build therefore runs at Dk = 32 and
-top-4 (`BF16`), and the subprocess also runs the port with each of those
+mRoPE's fp32 cos/sin, the router's fp32 softmax and renormalisation before
+casting to bf16.  Two of those cannot show at the fp32 checks' shape: Dk^-1/2 is
+a power of two at Dk = 16 (as at any power of 4), so every order of the q-scale
+rounding gives the same bits, and with top-2 routing two bf16-rounded softmax
+weights already sum to 1, so moving the renormalisation into bf16 is an
+identity there (skipping fp32 renormalisation altogether is invisible in bf16
+because fp32 softmax already sums to 1 to fp32 precision).  The bf16 build
+therefore runs at Dk = 32 and top-4 (`BF16`), and the subprocess also runs the
+port with each of those
 roundings moved (`ROUNDING_MUTANTS`, and the packed conv's kernel rounded to
 bf16), with each of the GDN's November 2026 changes undone (`GDN_MUTANTS`; the
 padding zeroed before the conv on a second MaxText build, packing=false, where
@@ -164,18 +166,17 @@ ROUNDING_MUTANTS = {
         "query = query * scale",
         "query = (query.astype(jnp.float32) * jax.lax.rsqrt(jnp.float32(query.shape[-1]))" ").astype(compute_dtype)",
     ),
-    "router renormalisation in fp32": (
+    "router renormalisation in bf16": (
         moe,
         "route",
-        "weights = jax.nn.softmax(weights.astype(jnp.float32), axis=-1).astype(config.dtype)\n"
-        "  if config.norm_topk_prob:\n"
-        "    weights = weights / weights.sum(axis=-1, keepdims=True)\n",
         "weights = jax.nn.softmax(weights.astype(jnp.float32), axis=-1)\n"
         "  if config.norm_topk_prob:\n"
         "    weights = weights / weights.sum(axis=-1, keepdims=True)\n"
         "  weights = weights.astype(config.dtype)\n",
+        "weights = jax.nn.softmax(weights.astype(jnp.float32), axis=-1).astype(config.dtype)\n"
+        "  if config.norm_topk_prob:\n"
+        "    weights = weights / weights.sum(axis=-1, keepdims=True)\n",
     ),
-    "no router renormalisation": (moe, "route", "if config.norm_topk_prob:", "if False:"),
 }
 # The packed conv's rounding (gdn_packing): the fp32 kernel, not rounded to `dtype` as the plain conv's is.
 PACKED_CONV_MUTANT = (

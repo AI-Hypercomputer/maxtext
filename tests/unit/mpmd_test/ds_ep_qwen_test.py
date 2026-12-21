@@ -1541,7 +1541,7 @@ class QwenMoeVsPort(unittest.TestCase):
 
   def run_moe(self, **model):
     """-> (scfg, layer weights on the host, x, dy, y, dx, dW) of ds_ep's layer."""
-    scfg = qtiny_xla(layers=4, random_routing=False)
+    scfg = qtiny_xla(layers=4, ep=model.pop("ep", 2), random_routing=False)
     scfg = dataclasses.replace(scfg, random_routing=model.pop("random_routing", False), model=scfg.model.replace(**model))
     ch, sp, cp = stage_chunk(scfg, (0,))
 
@@ -1672,6 +1672,28 @@ class QwenMoeVsPort(unittest.TestCase):
     self.assertGreater(cross, 10 * on)
     self.assertLess(g_on, 1e-4)
     self.assertGreater(g_off, 10 * g_on)
+
+  def test_norm_topk_prob_in_bf16(self):
+    """Top-4 of 8 in bf16 at ep 1 (no cross-shard bf16 reduce): norm_topk_prob renormalises the fp32 softmax weights
+    before casting to bf16 (layers/moe.py, qwen35/moe.py:route), matching the port bit for bit -- whereas casting to
+    bf16 before dividing by sum(w) moves the output (at top-2 two bf16-rounded softmax weights already sum to 1)."""
+    scfg, lw, x, _, y, _, _ = self.run_moe(ep=1, dtype=jnp.bfloat16, num_experts_per_tok=4)
+    self.assertGreater(self.logit_gaps(scfg, lw, x)[0], 1e-4)
+    cfg = port_cfg(scfg.model)
+    hn = q_layers.rms_norm(lw["post_attention_layernorm"], x, cfg)
+    want = np.asarray(jax.jit(lambda m, h: x + q_moe.sparse_moe_block(m, h, cfg))(lw["mlp"], hn))
+    np.testing.assert_array_equal(y, want)
+
+    def bf16_route(params, h, config):
+      gate_dtype = jnp.float32 if config.float32_gate_logits else config.dtype
+      logits = jnp.asarray(h, gate_dtype) @ jnp.asarray(params["kernel"], gate_dtype)
+      w, idx = jax.lax.top_k(logits, config.num_experts_per_tok)
+      w = jax.nn.softmax(w.astype(jnp.float32), axis=-1).astype(config.dtype)
+      return (w / w.sum(axis=-1, keepdims=True) if config.norm_topk_prob else w), idx
+
+    with mock.patch.object(q_moe, "route", bf16_route):
+      stale = np.asarray(jax.jit(lambda m, h: x + q_moe.sparse_moe_block(m, h, cfg))(lw["mlp"], hn))
+    self.assertGreater(int(np.sum(y != stale)), 0, "bf16 norm_topk_prob rounding has no effect at top-4")
 
   def test_random_routing_takes_the_raw_logits(self):
     """--routing random under a Qwen model: each token's k experts drawn uniformly with replacement from the
@@ -2027,7 +2049,7 @@ class QwenSplitBackward(unittest.TestCase):
   # PR-time cover: test_cut (this chunk's backward, and the last chunk's, traced and cut)
   @pytest.mark.scheduled_only
   def test_top_k_routing(self):
-    """Top-k routing: a softmax over each token's k logits in fp32, renormalised in bf16 (norm_topk_prob)."""
+    """Top-k routing: a softmax over each token's k logits in fp32, renormalised in fp32 (norm_topk_prob)."""
     scfg = qtiny(layers=4, fsdp=2, ep=2, random_routing=False)
     check_split(self, scfg, self.chunk(scfg))
 

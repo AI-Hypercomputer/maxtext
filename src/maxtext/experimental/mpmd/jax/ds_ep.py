@@ -1424,8 +1424,8 @@ def moe_experts(w, xg, sg, key, scfg: StageConfig, pass_weights=False, stacked=N
   without the bias, sum-normalised and scaled by routed_scaling_factor
   (deepseek_scale_weights).  A Qwen3.5-family model's takes the top k of
   the raw logits (no groups, no routed bias), weighed by a softmax over
-  those k in fp32, rounded to the compute dtype and renormalised under
-  norm_topk_prob (qwen35/moe.py:route).  Under random_routing either family
+  those k in fp32, renormalised in fp32 under norm_topk_prob and rounded to
+  the compute dtype (qwen35/moe.py:route).  Under random_routing either family
   draws its k experts uniformly with replacement and weighs them by the raw
   scores (a Qwen model's raw logits), with no softmax or scaling, as
   get_topk returns early.  `with_counts`: -> (that, the expert counts [E]
@@ -1471,10 +1471,11 @@ def moe_experts(w, xg, sg, key, scfg: StageConfig, pass_weights=False, stacked=N
     wts = jnp.take_along_axis(sg, idx, axis=-1)
     if is_qwen(cfg):
       # qwen35/moe.py:route (MaxText's get_topk for qwen3_5): a softmax over
-      # the k selected logits in fp32, rounded, then renormalised in `dt`
-      wts = jax.nn.softmax(wts.astype(jnp.float32), axis=-1).astype(dt)
+      # the k selected logits in fp32, renormalised in fp32 (when set), then `dt`
+      wts = jax.nn.softmax(wts.astype(jnp.float32), axis=-1)
       if cfg.norm_topk_prob:
         wts = wts / wts.sum(-1, keepdims=True)
+      wts = wts.astype(dt)
     else:
       wts = wts / (wts.sum(-1, keepdims=True) + 1e-20) * cfg.routed_scaling_factor
   counts = jnp.zeros((E,), jnp.int32).at[idx.reshape(-1)].add(1)

@@ -21,8 +21,8 @@ path `GateLogit` + `RoutedMoE.get_topk` takes for it (layers/moe.py):
     logits = x @ gate.kernel        [B,S,X], `dtype` (fp32 with float32_gate_logits),
                                     no bias, no score function
     w, idx = top_k(logits, k)       top-k on the RAW logits
-    w = bf16(softmax(fp32(w)))      softmax over the k selected only
-    w = w / sum(w)                  norm_topk_prob, in bf16 (not an identity)
+    w = softmax(fp32(w))            softmax over the k selected only, in fp32
+    w = bf16(w / sum(w))            norm_topk_prob (when set) in fp32, then `dtype`
     out = experts(x, w, idx) + sigmoid(x @ shared_expert_gate) * shared_mlp(x)
 
 That is HF's "softmax over all experts, top-k, renormalise", up to rounding.
@@ -47,9 +47,10 @@ def route(params, x, config):
       jnp.asarray(x, gate_dtype), kernel, (((x.ndim - 1,), (0,)), ((), ())), precision=layers.precision_of(config)
   )
   weights, indices = jax.lax.top_k(logits, config.num_experts_per_tok)
-  weights = jax.nn.softmax(weights.astype(jnp.float32), axis=-1).astype(config.dtype)
+  weights = jax.nn.softmax(weights.astype(jnp.float32), axis=-1)
   if config.norm_topk_prob:
     weights = weights / weights.sum(axis=-1, keepdims=True)
+  weights = weights.astype(config.dtype)
   return weights, indices
 
 
