@@ -1013,6 +1013,60 @@ class ProcessTestResultsTest(unittest.TestCase):
     self.assertIn("`D.t_0`", out)
     self.assertIn("the Track Test Duration job log lists them all", report)
 
+  def test_output_benchmark_writes_only_durations_and_count_benchmark_writes_only_counts(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      self._write_suite(
+          os.path.join(tmpdir, "test-results-gpu-unit-1of1.xml"),
+          [
+              ("test_a", "tests.unit.some_test.SomeTest", "12.5"),
+              ("test_b", "tests.unit.some_test.SomeTest", "7.5"),
+          ],
+      )
+      duration_path = os.path.join(tmpdir, "benchmark-results.json")
+      count_path = os.path.join(tmpdir, "benchmark-counts.json")
+
+      code = self._run_main(
+          [
+              tmpdir,
+              "--output-benchmark",
+              duration_path,
+              "--output-count-benchmark",
+              count_path,
+          ]
+      )
+
+      self.assertEqual(code, 0)
+      with open(duration_path, "r", encoding="utf-8") as f:
+        duration_entries = json.load(f)
+      with open(count_path, "r", encoding="utf-8") as f:
+        count_entries = json.load(f)
+
+      self.assertEqual(
+          duration_entries,
+          [{"name": "Total GPU-UNIT Tests Duration", "unit": "sec", "value": 20.0}],
+      )
+      self.assertEqual(
+          count_entries,
+          [{"name": "Total GPU-UNIT Tests Count", "unit": "count", "value": 2}],
+      )
+
+  def test_output_count_benchmark_applies_same_exclusions_and_omits_empty_file(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      self._write_suite(
+          os.path.join(tmpdir, "test-results-tpu-unit-1of2.xml"),
+          [("test_a", "tests.unit.some_test.SomeTest", "25.0")],
+      )
+      self._write_suite(
+          os.path.join(tmpdir, "test-results-cpu-unit-1of1.xml"),
+          [("test_a", "tests.unit.some_test.SomeTest", "7.0")],
+      )
+      count_path = os.path.join(tmpdir, "benchmark-counts.json")
+
+      code = self._run_main([tmpdir, "--output-count-benchmark", count_path])
+
+      self.assertEqual(code, 0)
+      self.assertFalse(os.path.exists(count_path))
+
 
 if __name__ == "__main__":
   unittest.main()
