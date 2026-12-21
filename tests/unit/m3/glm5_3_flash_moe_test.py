@@ -32,6 +32,7 @@ from maxtext.m3.configs.moe_config import MoEConfig
 from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.models.glm5_3_flash import glm5_config
 from maxtext.m3.models.glm5_3_flash import modeling_glm5_3_flash
+from tests.utils import m3_test_utils
 import numpy as np
 import pytest
 
@@ -49,6 +50,12 @@ except ImportError:
 
 def _to_np(x):
   return x.detach().cpu().numpy()
+
+
+def _tiny_glm5_cfg(**overrides: Any) -> glm5_config.Glm5ModelConfig:
+  cfg = m3_test_utils.tiny_model_config("glm5.3-flash", **overrides)
+  assert isinstance(cfg, glm5_config.Glm5ModelConfig)
+  return cfg
 
 
 def _grad_jaxpr_text(module: nnx.Module, x: jax.Array, cot: jax.Array, *call_args: jax.Array) -> str:
@@ -77,14 +84,7 @@ class Glm5MoeTest(absltest.TestCase):
     np.testing.assert_allclose(np.array(a), np.array(b), atol=atol, rtol=rtol)
 
   def _mini_cfg(self) -> glm5_config.Glm5ModelConfig:
-    return glm5_config.Glm5ModelConfig.mini_config(
-        hidden_size=64,
-        intermediate_size=128,
-        moe_intermediate_size=32,
-        n_routed_experts=8,
-        num_experts_per_tok=2,
-        compute_dtype="float32",
-    )
+    return _tiny_glm5_cfg(n_routed_experts=8, compute_dtype="float32")
 
   def _hf_cfg(self, c: glm5_config.Glm5ModelConfig) -> hf_cfg.Glm5NextTextConfig:
     return hf_cfg.Glm5NextTextConfig(
@@ -218,10 +218,7 @@ class Glm5MoeTest(absltest.TestCase):
 
   def test_moe_bfloat16_fp32_combine(self):
     """Verifies that bfloat16 Glm5MoE accumulates weighted combine in float32."""
-    cfg = glm5_config.Glm5ModelConfig.mini_config(
-        hidden_size=64,
-        intermediate_size=128,
-        moe_intermediate_size=32,
+    cfg = _tiny_glm5_cfg(
         n_routed_experts=8,
         num_experts_per_tok=5,
         compute_dtype="bfloat16",
@@ -267,10 +264,7 @@ class Glm5MoeTest(absltest.TestCase):
 
   def test_moe_grouped_routing_parity(self):
     """Verifies forward and backward parity for n_group=4, topk_group=2 with non-zero router bias."""
-    cfg = glm5_config.Glm5ModelConfig.mini_config(
-        hidden_size=64,
-        intermediate_size=128,
-        moe_intermediate_size=32,
+    cfg = _tiny_glm5_cfg(
         n_routed_experts=16,
         num_experts_per_tok=4,
         n_group=4,
@@ -695,12 +689,8 @@ class Glm5MoeTest(absltest.TestCase):
 
   def test_router_param_dtype_independent_of_weight_dtype(self):
     """Verifies router parameters stay float32 when param_dtype is bfloat16."""
-    cfg = glm5_config.Glm5ModelConfig.mini_config(
-        hidden_size=64,
-        intermediate_size=128,
-        moe_intermediate_size=32,
+    cfg = _tiny_glm5_cfg(
         n_routed_experts=8,
-        num_experts_per_tok=2,
         compute_dtype="bfloat16",
         param_dtype="bfloat16",
     )
@@ -729,12 +719,8 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
       d_var.set_value(jax.device_put(s_var.get_value(), shd) if shd is not None else jnp.asarray(s_var.get_value()))
 
   def test_single_device_and_small_token_tokamax_forward_and_vjp_parity(self):
-    cfg = glm5_config.Glm5ModelConfig.mini_config(
-        hidden_size=64,
-        intermediate_size=128,
-        moe_intermediate_size=32,
+    cfg = _tiny_glm5_cfg(
         n_routed_experts=8,
-        num_experts_per_tok=2,
         compute_dtype="float32",
         param_dtype="float32",
     )
@@ -791,12 +777,8 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
     if len(devices) < 4:
       self.skipTest(f"Requires >= 4 devices; got {len(devices)}")
 
-    cfg_tok = glm5_config.Glm5ModelConfig.mini_config(
-        hidden_size=64,
-        intermediate_size=128,
-        moe_intermediate_size=32,
+    cfg_tok = _tiny_glm5_cfg(
         n_routed_experts=8,
-        num_experts_per_tok=2,
         compute_dtype="float32",
         param_dtype="float32",
     )
@@ -926,31 +908,18 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
     del _nnx_wrappers
     mesh = m3_sharding.create_mesh(ici={"fsdp": 2, "tensor": 2}, devices=jax.devices()[:4])
     shd = modeling_glm5_3_flash.Glm5Sharding.from_mesh(mesh)
-    cfg = glm5_config.Glm5ModelConfig.mini_config(
-        hidden_size=64,
-        intermediate_size=128,
-        moe_intermediate_size=32,
+    cfg = _tiny_glm5_cfg(
         n_routed_experts=8,
-        num_experts_per_tok=2,
         n_group=2,
         topk_group=1,
         q_lora_rank=32,
-        kv_lora_rank=16,
-        num_attention_heads=4,
-        num_key_value_heads=4,
-        qk_nope_head_dim=16,
-        v_head_dim=16,
         index_n_heads=4,
-        index_head_dim=16,
-        index_topk=8,
+        index_kpool=4,
         linear_num_key_heads=4,
         linear_num_value_heads=4,
-        linear_key_head_dim=16,
-        linear_value_head_dim=16,
         num_hidden_layers=7,
+        first_k_dense_replace=3,
         num_nextn_predict_layers=1,
-        vocab_size=256,
-        kda_implementation="xla",
     )
     with jax.sharding.set_mesh(mesh):
       router = modeling_glm5_3_flash.Glm5TopkRouter(cfg, rngs=nnx.Rngs(0), sharding=shd)
@@ -982,11 +951,9 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
     from maxtext.m3.core import moe as m3_moe  # pylint: disable=import-outside-toplevel
 
     # (a) EP=1 Glm5Experts honors capacity_factor and ragged_buffer_factor via MoEExecutor.
-    cfg_cap = glm5_config.Glm5ModelConfig.mini_config(
+    cfg_cap = _tiny_glm5_cfg(
         hidden_size=32,
         moe_intermediate_size=16,
-        n_routed_experts=4,
-        num_experts_per_tok=2,
         compute_dtype="float32",
         param_dtype="float32",
     )
@@ -1026,31 +993,19 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
     # (b) Full Glm5Model forward + backward parity & zero expert weight all-gather on fsdp=2, expert=2.
     if jax.device_count() < 4:
       self.skipTest(f"Requires >= 4 devices; got {jax.device_count()}.")
-    cfg_m = glm5_config.Glm5ModelConfig.mini_config(
-        hidden_size=64,
-        intermediate_size=128,
-        moe_intermediate_size=32,
+    cfg_m = _tiny_glm5_cfg(
         n_routed_experts=8,
-        num_experts_per_tok=2,
         n_group=2,
         topk_group=1,
         q_lora_rank=32,
-        kv_lora_rank=16,
-        num_attention_heads=4,
-        num_key_value_heads=4,
-        qk_nope_head_dim=16,
-        v_head_dim=16,
         index_n_heads=4,
-        index_head_dim=16,
         index_topk=4,
+        index_kpool=4,
         linear_num_key_heads=4,
         linear_num_value_heads=4,
-        linear_key_head_dim=16,
-        linear_value_head_dim=16,
         num_hidden_layers=7,
+        first_k_dense_replace=3,
         num_nextn_predict_layers=1,
-        vocab_size=256,
-        kda_implementation="xla",
         compute_dtype="float32",
         param_dtype="float32",
     )
@@ -1130,11 +1085,9 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
     if jax.device_count() < 4:
       self.skipTest(f"Requires >= 4 devices; got {jax.device_count()}.")
     devs = jax.devices()
-    cfg_rsort = glm5_config.Glm5ModelConfig.mini_config(
+    cfg_rsort = _tiny_glm5_cfg(
         hidden_size=32,
         moe_intermediate_size=16,
-        n_routed_experts=4,
-        num_experts_per_tok=2,
         n_group=2,
         topk_group=1,
         compute_dtype="float32",

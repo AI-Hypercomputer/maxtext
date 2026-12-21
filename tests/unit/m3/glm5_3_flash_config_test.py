@@ -35,6 +35,7 @@ from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import create_glm5_3_f
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5Model
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5Sharding
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import validate_no_packing
+from tests.utils import m3_test_utils
 import numpy as np
 
 
@@ -157,7 +158,8 @@ class Glm5ConfigTest(absltest.TestCase):
 
   def test_mini_config_invariants(self):
     exp = ("linear_attention",) * 3 + ("full_attention", "linear_attention")
-    for cfg in (Glm5ModelConfig.mini_config(), Glm5ModelConfig.glm5_3_flash(num_hidden_layers=5)):
+    for cfg in (m3_test_utils.tiny_model_config("glm5.3-flash"), Glm5ModelConfig.glm5_3_flash(num_hidden_layers=5)):
+      assert isinstance(cfg, Glm5ModelConfig)
       self.assertEqual((cfg.num_hidden_layers, cfg.resolved_layer_types), (5, exp))
       self.assertEqual(cfg.resolved_indexer_types, ("full",) * 5)
     cfg_norm = Glm5ModelConfig.glm5_3_flash(
@@ -176,7 +178,7 @@ class Glm5ConfigTest(absltest.TestCase):
     self.assertIsInstance(cfg_norm.indexer_types, tuple)
     self.assertEqual(cfg_norm.resolved_layer_types, exp)
     self.assertEqual(cfg_norm.resolved_indexer_types, ("full",) * 5)
-    cfg_fp64 = Glm5ModelConfig.mini_config(compute_dtype="float64", param_dtype=cast(Any, np.float64))
+    cfg_fp64 = m3_test_utils.tiny_model_config("glm5.3-flash", compute_dtype="float64", param_dtype=cast(Any, np.float64))
     self.assertEqual((cfg_fp64.compute_dtype, cfg_fp64.param_dtype), ("float64", "float64"))
 
   def test_from_config_identity_bypass_with_overrides(self):
@@ -209,7 +211,8 @@ class Glm5ConfigTest(absltest.TestCase):
     self.assertEqual(c_default.dsa_attention_implementation, "dense_mask")
     c_dense = Glm5ModelConfig.glm5_3_flash(dsa_attention_implementation="dense_mask")
     self.assertEqual(c_dense.dsa_attention_implementation, "dense_mask")
-    c_mini = Glm5ModelConfig.mini_config(dsa_attention_implementation="dense_mask")
+    c_mini = m3_test_utils.tiny_model_config("glm5.3-flash", dsa_attention_implementation="dense_mask")
+    assert isinstance(c_mini, Glm5ModelConfig)
     self.assertEqual(c_mini.dsa_attention_implementation, "dense_mask")
 
     dummy_cfg = pyconfig.initialize(["", "src/maxtext/configs/base.yml", "model_name=glm5.3-flash"])
@@ -607,30 +610,13 @@ class Glm5ConfigTest(absltest.TestCase):
     from maxtext.m3.configs.training_config import TrainingConfig  # pylint: disable=import-outside-toplevel
     from maxtext.m3.configs.training_config import TransformConfig  # pylint: disable=import-outside-toplevel
 
-    mini_base = Glm5ModelConfig.mini_config(
-        vocab_size=256,
-        hidden_size=64,
-        intermediate_size=128,
-        moe_intermediate_size=32,
+    mini_base = m3_test_utils.tiny_model_config(
+        "glm5.3-flash",
         num_hidden_layers=2,
-        first_k_dense_replace=1,
         num_attention_heads=2,
         num_key_value_heads=2,
         q_lora_rank=32,
-        kv_lora_rank=16,
-        qk_nope_head_dim=16,
-        v_head_dim=16,
-        index_n_heads=2,
-        index_head_dim=16,
         index_topk=4,
-        index_kpool=2,
-        linear_num_key_heads=2,
-        linear_num_value_heads=2,
-        linear_key_head_dim=16,
-        linear_value_head_dim=16,
-        n_routed_experts=4,
-        num_experts_per_tok=2,
-        kda_implementation="xla",
     )
     bf16_cfg = Glm5ModelConfig.from_config(mini_base, compute_dtype="bfloat16")
     self.assertIs(bf16_cfg.compute_dtype, DType.BFLOAT16)

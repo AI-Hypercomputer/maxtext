@@ -30,12 +30,12 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
-from maxtext.m3.models.glm5_3_flash import glm5_config
 from maxtext.m3.models.glm5_3_flash.glm5_config import Glm5ModelConfig
 from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.models.glm5_3_flash import modeling_glm5_3_flash
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5KdaAttention
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5Sharding
+from tests.utils import m3_test_utils
 import numpy as np
 import pytest
 
@@ -63,23 +63,21 @@ except RuntimeError as e:
 
 def _make_cfg(num_hidden_layers: int = 7, dtype: str = "float32", weight_dtype: str = "float32"):
   """Constructs the mini Glm5ModelConfig used by glm5_3_flash_ckpt_test.py."""
-  kws = (
-      "hidden_size=64 intermediate_size=128 moe_intermediate_size=32"
-      " n_routed_experts=8 num_experts_per_tok=2 q_lora_rank=32 kv_lora_rank=16"
-      " num_attention_heads=4 num_key_value_heads=4 qk_nope_head_dim=16"
-      " v_head_dim=16 index_n_heads=8 index_head_dim=16 index_topk=8"
-      " linear_num_key_heads=4 linear_num_value_heads=4"
-      " linear_key_head_dim=16 linear_value_head_dim=16"
-  )
-  args = {k: int(v) for k, v in (s.split("=") for s in kws.split())}
-  args.update(
+  cfg = m3_test_utils.tiny_model_config(
+      "glm5.3-flash",
       num_hidden_layers=num_hidden_layers,
-      kda_implementation="xla",
-      vocab_size=256,
+      first_k_dense_replace=min(3, num_hidden_layers),
+      n_routed_experts=8,
+      q_lora_rank=32,
+      index_n_heads=8,
+      index_kpool=4,
+      linear_num_key_heads=4,
+      linear_num_value_heads=4,
       compute_dtype=dtype,
       param_dtype=weight_dtype,
   )
-  return glm5_config.Glm5ModelConfig.mini_config(**args)
+  assert isinstance(cfg, Glm5ModelConfig)
+  return cfg
 
 
 class Glm5CkptMultiDeviceTest(parameterized.TestCase):
@@ -245,19 +243,20 @@ class Glm5KdaMultiDeviceTest(parameterized.TestCase):
     np.random.seed(42)
 
   def _mini_cfg(self, kda_implementation="xla", dtype="float32", weight_dtype=None, **kwargs) -> Glm5ModelConfig:
+    """Constructs a mini Glm5ModelConfig for KDA tests."""
     w_dtype = weight_dtype if weight_dtype is not None else dtype
-    return Glm5ModelConfig.mini_config(
-        hidden_size=64,
+    cfg = m3_test_utils.tiny_model_config(
+        "glm5.3-flash",
         linear_num_key_heads=4,
         linear_num_value_heads=4,
-        linear_key_head_dim=16,
-        linear_value_head_dim=16,
         linear_conv_kernel_dim=4,
         kda_implementation=kda_implementation,
         compute_dtype=dtype,
         param_dtype=w_dtype,
         **kwargs,
     )
+    assert isinstance(cfg, Glm5ModelConfig)
+    return cfg
 
   def test_kda_multi_device_sharding_parity(self):
     """Verifies numerical parity between sharded and unsharded Glm5KdaAttention forward and backward."""

@@ -35,6 +35,7 @@ from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5RMSNormGate
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5Sharding
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5ShortConv1d
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import l2norm
+from tests.utils import m3_test_utils
 import numpy as np
 import pytest
 
@@ -389,19 +390,20 @@ class Glm5KdaAttentionTest(parameterized.TestCase):
       weight_dtype=None,
       **kwargs,
   ) -> Glm5ModelConfig:
+    """Constructs a mini Glm5ModelConfig for KDA tests."""
     w_dtype = weight_dtype if weight_dtype is not None else dtype
-    return Glm5ModelConfig.mini_config(
-        hidden_size=64,
+    cfg = m3_test_utils.tiny_model_config(
+        "glm5.3-flash",
         linear_num_key_heads=4,
         linear_num_value_heads=4,
-        linear_key_head_dim=16,
-        linear_value_head_dim=16,
         linear_conv_kernel_dim=4,
         kda_implementation=kda_implementation,
         compute_dtype=dtype,
         param_dtype=w_dtype,
         **kwargs,
     )
+    assert isinstance(cfg, Glm5ModelConfig)
+    return cfg
 
   def _hf_layer(self) -> Glm5NextTextLinearAttention:
     """Constructs a mini HF Glm5NextTextLinearAttention reference layer."""

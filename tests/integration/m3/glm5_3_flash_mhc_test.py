@@ -27,6 +27,7 @@ import jax.numpy as jnp
 from maxtext.m3.models.glm5_3_flash import glm5_config
 from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.models.glm5_3_flash import modeling_glm5_3_flash
+from tests.utils import m3_test_utils
 import numpy as np
 import pytest
 
@@ -71,7 +72,14 @@ def _make_cfg() -> tuple[glm5_config.Glm5ModelConfig, hf_cfg.Glm5NextTextConfig]
       " linear_key_head_dim:16 linear_value_head_dim:16"
   )
   k = {x.split(":")[0]: int(x.split(":")[1]) for x in f.split()}
-  c = glm5_config.Glm5ModelConfig.mini_config(kda_implementation="xla", compute_dtype="float32", **k)
+  c = m3_test_utils.tiny_model_config(
+      "glm5.3-flash",
+      first_k_dense_replace=3,
+      index_kpool=4,
+      compute_dtype="float32",
+      **k,
+  )
+  assert isinstance(c, glm5_config.Glm5ModelConfig)
   k_hf = {x: k[x] for x in k if not x.startswith("linear_") and x != "qk_head_dim"}
   k_hf.update(
       num_hidden_layers=5,

@@ -36,6 +36,7 @@ import jax.numpy as jnp
 from maxtext.m3.models.glm5_3_flash import glm5_config
 from maxtext.m3.models.glm5_3_flash import modeling_glm5_3_flash
 from tests.utils import glm5_test_utils
+from tests.utils import m3_test_utils
 from tests.utils import zero_gen_logits_checker
 import numpy as np
 import pytest
@@ -416,7 +417,13 @@ def _construct_mini_configs(
       compute_dtype=dtype,
       param_dtype=weight_dtype,
   )
-  c = glm5_config.Glm5ModelConfig.mini_config(**args)
+  c = m3_test_utils.tiny_model_config(
+      "glm5.3-flash",
+      first_k_dense_replace=min(3, num_hidden_layers),
+      index_kpool=4,
+      **args,
+  )
+  assert isinstance(c, glm5_config.Glm5ModelConfig)
   hf_args = {
       x: args[x] for x in args if not x.startswith("linear_") and x not in ("qk_head_dim", "compute_dtype", "param_dtype")
   }

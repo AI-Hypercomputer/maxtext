@@ -29,9 +29,9 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
-from maxtext.m3.models.glm5_3_flash import glm5_config
 from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.models.glm5_3_flash import modeling_glm5_3_flash
+from tests.utils import m3_test_utils
 import numpy as np
 
 try:
@@ -45,22 +45,21 @@ _BATCH, _SEQ, _HIDDEN, _VOCAB, _TILES = 8, 24, 64, 256, 4
 
 def _make_cfg():
   """Constructs a 1-layer mini Glm5ModelConfig."""
-  kws = (
-      "intermediate_size=128 moe_intermediate_size=32 n_routed_experts=8 num_experts_per_tok=2"
-      " q_lora_rank=32 kv_lora_rank=16 num_attention_heads=4 num_key_value_heads=4 qk_nope_head_dim=16"
-      " v_head_dim=16 index_n_heads=8 index_head_dim=16 index_topk=8 linear_num_key_heads=4"
-      " linear_num_value_heads=4 linear_key_head_dim=16 linear_value_head_dim=16"
-  )
-  args = {k: int(v) for k, v in (s.split("=") for s in kws.split())}
-  args.update(
+  return m3_test_utils.tiny_model_config(
+      "glm5.3-flash",
       hidden_size=_HIDDEN,
       vocab_size=_VOCAB,
       num_hidden_layers=1,
-      kda_implementation="xla",
+      first_k_dense_replace=1,
+      n_routed_experts=8,
+      q_lora_rank=32,
+      index_n_heads=8,
+      index_kpool=4,
+      linear_num_key_heads=4,
+      linear_num_value_heads=4,
       compute_dtype="float32",
       param_dtype="float32",
   )
-  return glm5_config.Glm5ModelConfig.mini_config(**args)
 
 
 class Glm5VocabTilingMultiDeviceTest(parameterized.TestCase):

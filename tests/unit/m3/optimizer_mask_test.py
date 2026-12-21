@@ -27,12 +27,12 @@ from maxtext.m3.infra import offload as m3_offload
 from maxtext.m3.infra import remat as m3_remat
 from maxtext.m3.infra import scan as m3_scan
 from maxtext.m3 import models as m3_models
-from maxtext.m3.models.glm5_3_flash import glm5_config
 from maxtext.m3.models.glm5_3_flash import modeling_glm5_3_flash
 from maxtext.optimizers import optimizers
 from maxtext.utils import maxtext_muon_utils
 from maxtext.utils import model_creation_utils
 from maxtext.utils import muon_utils
+from tests.utils import m3_test_utils
 from tests.utils.test_helpers import get_test_config_path
 
 _DEFAULT_ADAMW_MASK = ["bias", "scale", "embedding", "embed_tokens"]
@@ -322,29 +322,17 @@ class OptimizerMaskTest(parameterized.TestCase):
     self.assertIsNone(q38_no_r["decoder"]["cycles"]["qsa_3"]["mlp"]["gate"]["linear"]["kernel"])
 
     # 2. GLM-5.3-Flash stacked super_block stamps metadata, excludes _ape & norms, and keeps 2D indexer.wq_b flat.
-    glm_cfg = glm5_config.Glm5ModelConfig.mini_config(
-        vocab_size=256,
-        hidden_size=64,
-        intermediate_size=128,
-        moe_intermediate_size=32,
+    glm_cfg = m3_test_utils.tiny_model_config(
+        "glm5.3-flash",
         num_hidden_layers=11,
         first_k_dense_replace=3,
         linear_num_key_heads=4,
         linear_num_value_heads=4,
-        linear_key_head_dim=16,
-        linear_value_head_dim=16,
-        num_attention_heads=4,
-        num_key_value_heads=4,
         q_lora_rank=32,
-        kv_lora_rank=16,
-        qk_nope_head_dim=16,
-        v_head_dim=16,
-        index_n_heads=2,
-        index_head_dim=16,
         index_topk=64,
-        n_routed_experts=4,
-        num_experts_per_tok=2,
+        index_kpool=4,
     )
+    assert isinstance(glm_cfg, modeling_glm5_3_flash.Glm5ModelConfig)
     glm_super = nnx.eval_shape(
         lambda: modeling_glm5_3_flash.create_stacked_super_block(glm_cfg, 2, rngs=nnx.Rngs(0), place_on_devices=False)
     )

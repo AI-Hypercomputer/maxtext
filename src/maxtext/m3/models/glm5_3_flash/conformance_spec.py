@@ -25,6 +25,7 @@ from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.models import glm5_3_flash
 from maxtext.m3.models.glm5_3_flash import modeling_glm5_3_flash
 from tests.unit.m3.conformance import spec
+from tests.utils import m3_test_utils
 
 _BATCH_SIZE = 4
 _SEQ_LEN = 8
@@ -46,35 +47,20 @@ _BF16_RTOL = 5e-2
 # to Glm5 initializer_range=0.02 scale (matching Glm5Experts/Glm5HyperConnection).
 _MINI_RESIDUAL_PROJ_SCALE = 0.16
 
-_GLM5_MINI_CFG = glm5_3_flash.Glm5ModelConfig.mini_config(
+_GLM5_MINI_CFG = m3_test_utils.tiny_model_config(
+    "glm5.3-flash",
     vocab_size=_VOCAB_SIZE,
-    hidden_size=64,
     num_hidden_layers=10,
-    first_k_dense_replace=1,
-    intermediate_size=128,
-    moe_intermediate_size=32,
-    n_routed_experts=4,
-    num_experts_per_tok=2,
     q_lora_rank=32,
-    kv_lora_rank=16,
     num_attention_heads=2,
     num_key_value_heads=2,
-    qk_nope_head_dim=16,
-    v_head_dim=16,
-    index_n_heads=2,
-    index_head_dim=16,
     index_topk=4,
-    index_kpool=2,
-    linear_num_key_heads=2,
-    linear_num_value_heads=2,
-    linear_key_head_dim=16,
-    linear_value_head_dim=16,
     hc_mult=2,
     hc_sinkhorn_iters=1,
-    kda_implementation="xla",
     compute_dtype="float32",
     param_dtype="float32",
 )
+assert isinstance(_GLM5_MINI_CFG, glm5_3_flash.Glm5ModelConfig)
 
 _GLM5_MINI_BF16_CFG = glm5_3_flash.Glm5ModelConfig.from_config(_GLM5_MINI_CFG, compute_dtype="bfloat16")
 

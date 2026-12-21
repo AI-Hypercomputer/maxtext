@@ -25,6 +25,7 @@ from unittest import mock
 import jax
 import jax.numpy as jnp
 from maxtext.m3.models.glm5_3_flash import glm5_config
+from tests.utils import m3_test_utils
 import numpy as np
 
 try:
@@ -67,7 +68,13 @@ def _make_cfg(
       compute_dtype=dtype,
       param_dtype=weight_dtype,
   )
-  c = glm5_config.Glm5ModelConfig.mini_config(**args)
+  c = m3_test_utils.tiny_model_config(
+      "glm5.3-flash",
+      first_k_dense_replace=min(3, num_hidden_layers),
+      index_kpool=4,
+      **args,
+  )
+  assert isinstance(c, glm5_config.Glm5ModelConfig)
   hf_args = {x: args[x] for x in args if not x.startswith("linear_") and x not in ("compute_dtype", "param_dtype")}
   hf_k = (
       "vocab_size pad_token_id num_hidden_layers _attn_implementation "

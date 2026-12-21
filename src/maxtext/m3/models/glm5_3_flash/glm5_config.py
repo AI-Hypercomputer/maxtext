@@ -353,12 +353,3 @@ class Glm5ModelConfig(ModelConfig):
     }
     defaults.update(overrides)
     return cls(**defaults)
-
-  @classmethod
-  def mini_config(cls, **overrides: Any) -> "Glm5ModelConfig":
-    """Constructs a 5-layer mini `Glm5ModelConfig` covering L0..L4 permutations."""
-    overrides = dict(overrides)
-    n = overrides.setdefault("num_hidden_layers", 5)
-    overrides.setdefault("first_k_dense_replace", min(3, n))
-    overrides.setdefault("num_nextn_predict_layers", 0)
-    return cls.glm5_3_flash(**overrides)

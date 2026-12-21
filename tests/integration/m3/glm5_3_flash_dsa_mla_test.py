@@ -33,6 +33,7 @@ from maxtext.m3.models.glm5_3_flash.glm5_config import Glm5ModelConfig
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5DsaMlaAttention
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5Model
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5Sharding
+from tests.utils import m3_test_utils
 import numpy as np
 import pytest
 
@@ -73,17 +74,11 @@ class Glm5DsaMlaTest(parameterized.TestCase):
 
   def _mini_cfg(self, **kwargs) -> Glm5ModelConfig:
     """Constructs a mini Glm5ModelConfig for NoPE-DSA-MLA tests."""
-    d = {
-        "hidden_size": 64,
+    d: dict[str, object] = {
         "q_lora_rank": 32,
-        "kv_lora_rank": 16,
-        "num_attention_heads": 4,
-        "num_key_value_heads": 4,
-        "qk_nope_head_dim": 16,
-        "v_head_dim": 16,
         "index_n_heads": 8,
-        "index_head_dim": 16,
         "index_topk": 16,
+        "index_kpool": 4,
         "compute_dtype": "float32",
     }
     if "dtype" in kwargs:
@@ -91,7 +86,9 @@ class Glm5DsaMlaTest(parameterized.TestCase):
     if "weight_dtype" in kwargs:
       kwargs["param_dtype"] = kwargs.pop("weight_dtype")
     d.update(kwargs)
-    return Glm5ModelConfig.mini_config(**d)
+    cfg = m3_test_utils.tiny_model_config("glm5.3-flash", **d)
+    assert isinstance(cfg, Glm5ModelConfig)
+    return cfg
 
   def _hf_layer(self, c: Glm5ModelConfig) -> Glm5NextTextAttention:
     """Constructs a matching HF Glm5NextTextAttention reference layer."""
