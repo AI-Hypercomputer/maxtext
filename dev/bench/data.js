@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797843114428,
+  "lastUpdate": 1797857090658,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -94762,6 +94762,118 @@ window.BENCHMARK_DATA = {
           {
             "name": "Total TPU7X-UNIT Tests Duration",
             "value": 1910.691999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 526,
+            "unit": "count"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "fa89bbd9654c951a2c7cedf074a7c7af04f02897",
+          "message": "Reshard device-resident input batches on device instead of via host\n\n# Description\n\n**Why.** On a single host (one JAX process), every step copies the whole input batch from the devices to host memory and back to the devices when context or tensor parallelism is on. `MultiHostDataLoadIterator` puts each batch on the devices with the batch dim split over all mesh axes, and the loaders then call `jax.device_put(batch, input_sharding)`. When the target shards differ from the loaded ones, `jax.device_put` on one host takes this round trip through host memory. In the TPU7x measurements below it costs 129 to 214 ms per call for a 3.23 GB batch. Multi-host runs with one JAX process per host do not have this problem: there `jax.device_put` already reshards on the devices. JAX keeps the single-host behavior by design and asks callers to use an identity `jax.jit` for an on-device reshard (jax-ml/jax#42875).\n\n**What.** Single-host runs get an on-device reshard. Multi-host runs with one JAX process per host keep their current code path.\n- Add `sharding.device_put_batch(batch, sharding)`. It returns what `jax.device_put(batch, sharding)` returns. Arrays that are fully addressable, sit on several devices and need different shards go through one cached `jax.jit(identity, out_shardings=...)` call, which moves the data between the devices.\n- Multi-host is not changed: with one JAX process per host the arrays are not fully addressable, so the helper makes the same `jax.device_put` call as before. A two-process test covers this. Host arrays and batches that need no reshard also still use `jax.device_put`.\n- With Pathways (one controller for all hosts) arrays are fully addressable, so they take the on-device path as on a single host. This is not tested.\n- `sharding` is one sharding, or a PyTree of shardings that is a prefix of the batch, for example one per batch key. The call sites pass the per-key shardings that AI-Hypercomputer/maxtext#6508 computes for DeepSeek-V4.1 multimodal batches (images are split over the batch dim only), so those batches are resharded on device too.\n- Use it in `DataLoader`, `RampUpDataLoader`, the eval loop in `train.py` and the two input reshard warm-up paths in `train_utils.py`. Each site keeps the sharding it computed before and only replaces the `jax.device_put` call.\n\nThe reshard now runs as an XLA program between two train steps. `train_step`, `eval_step` and config defaults do not change.\n\n# Tests\n\n```bash\nenv DECOUPLE_GCLOUD=TRUE JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=4 \\\n  python -m pytest -q -p no:cacheprovider tests/unit/sharding_device_put_batch_test.py \\\n  tests/unit/data_loader_test.py tests/unit/train_nnx_test.py\n```\n\nThe 27 new tests cover:\n- The helper: no `jax.device_put` call and no host copy for context-parallel and replicated targets, per-key and `None` targets, `None` batch values, a mesh with explicit axes (`shard_mode=explicit`), a batch on another mesh over the same devices, equality with `jax.device_put`, and exactly one collective in the compiled reshard.\n- The call sites: `DataLoader` with context parallelism, with tensor parallelism and with a DeepSeek-V4.1 multimodal batch (per-key shardings), `RampUpDataLoader`, the eval loop, and both warm-up flags (the batches after the warm-up compile nothing).\n- Multi-process: with two JAX CPU processes, a batch that spans them is still placed by one `jax.device_put` call.\n\nTPU7x, jax 0.12.0.1, libtpu 0.0.51. Each host loads a 3.23 GB batch. Median of 8 calls after warm-up, including `jax.block_until_ready`. In every case the placed batch has the same values as the loaded one and the target sharding.\n\nOne host (2x2x1, 8 devices, one JAX process):\n\n| Case | Before | After |\n|---|---|---|\n| `DataLoader.load_next_batch`, context parallelism 2 | `128.80 ms` | `1.72 ms` |\n| `DataLoader.load_next_batch`, tensor parallelism 2 | `206.90 ms` | `2.45 ms` |\n| `DataLoader.load_next_batch`, FSDP 8 (no reshard) | `0.253 ms` | `0.285 ms` |\n| `DataLoader.load_next_batch`, DeepSeek-V4.1 multimodal batch (per-key shardings from the loader) | `214.09 ms` | `2.44 ms` |\n| Per-key shardings passed to the helper directly (text keys over `context`, images replicated) | `210.77 ms` | `2.38 ms` |\n\nThe four reshard cases fail `jax.transfer_guard_device_to_host(\"disallow\")` before the change and pass it after. The first call after the change also compiles the reshard program once; that call is not in the medians. Earlier TPU7x runs with other JAX versions gave other times before the change for the context and tensor parallelism cases: `99 ms` and `143 ms` with jax 0.12.1 and libtpu 0.0.54, `868 ms` and `972 ms` with jax 0.11.1 and libtpu 0.0.46.\n\nTwo hosts (2x2x2, 16 devices, one JAX process per host), where the code path does not change:\n\n| Case | Before | After |\n|---|---|---|\n| `DataLoader.load_next_batch`, context parallelism 2 | `2.42 ms` | `2.71 ms` |\n| `DataLoader.load_next_batch`, tensor parallelism 2 | `2.75 ms` | `2.74 ms` |\n| `DataLoader.load_next_batch`, FSDP 16 (no reshard) | `2.45 ms` | `2.63 ms` |\n| `DataLoader.load_next_batch`, DeepSeek-V4.1 multimodal batch (per-key shardings from the loader) | `2.80 ms` | `2.83 ms` |\n| Per-key shardings passed to the helper directly (text keys over `context`, images replicated) | `2.81 ms` | `2.83 ms` |\n\nThese are the numbers of process 0; process 1 is within 0.11 ms. Each case ran once, so differences of this size are not meaningful. No case copies to the host, before or after.\n\nNot tested: Pathways and end-to-end step time of a full model.\n\n`pyink`, `pylint` and `codespell` at the versions in `.pre-commit-config.yaml` pass on `sharding.py`, `data_loader.py` and the three test files.\n\n# Checklist\n\nBefore submitting this PR, please make sure (put X in square brackets):\n- [X] I have performed a self-review of my code. For an optional AI review, add the `gemini-review` label.\n- [X] I have necessary comments in my code, particularly in hard-to-understand areas.\n- [X] I have run end-to-end tests and provided workload links above if applicable.\n- [X] I have made or will make corresponding changes to the doc if needed, including adding new documentation pages to the relevant Table of Contents (toctree directive) as explained in [our documentation](https://maxtext.readthedocs.io/en/latest/development.html#adding-new-documentation-files).\n\nPiperOrigin-RevId: 1049618373",
+          "timestamp": "2026-12-21T05:40:14Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/fa89bbd9654c951a2c7cedf074a7c7af04f02897"
+        },
+        "date": 1797857089834,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 225.80399999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 260.35999999999984,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 77,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1618.708,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 146.10899999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 15,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 280.811,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 186,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1913.3740000000003,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 489,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1431.768,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 407.2740000000001,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 186,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1907.0149999999999,
             "unit": "sec"
           },
           {
