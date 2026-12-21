@@ -120,7 +120,7 @@ def sparse_core_all_gather(x, ax_name, dim, sparse_core_id, *, to=None, on_spars
   ag_kwargs = {"axis": dim, "tiled": True}
   if to is not None:
     ag_kwargs["to"] = to
-  if sparse_core_id is None or sparse_core_id < 0 or x.ndim < 2:
+  if sparse_core_id is None or sparse_core_id < 0 or x.ndim < 2 or x.shape[dim] < 2:
     return jax.lax.all_gather(x, ax_name, **ag_kwargs)
   if dim != 0:
     x = jnp.moveaxis(x, dim, 0)
