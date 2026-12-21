@@ -40,9 +40,10 @@ logger = logging.getLogger(__name__)
 # the final norm, the LM-head dense, and the embedding table when logits are tied.
 # vocab_tiling_nnx_loss splits these out as the only params the loss differentiates.
 _OUTPUT_HEAD_PATH_KEYS = ("token_embedder", "shared_embedding", "decoder_norm", "logits_dense")
+_UNTIED_OUTPUT_HEAD_PATH_KEYS = ("decoder_norm", "logits_dense", "lm_head")
 
 
-def _is_output_head_param_path(path, _value):
+def _is_output_head_param_path(path, _value, path_keys=_OUTPUT_HEAD_PATH_KEYS):
   """Filter for nnx.split: True when the param path belongs to the output head."""
 
   # JAX path entries differ by key type: DictKey uses .key, GetAttrKey uses .name
@@ -56,10 +57,44 @@ def _is_output_head_param_path(path, _value):
     return str(k)
 
   keys = [_name(k) for k in path]
-  return any(k in keys for k in _OUTPUT_HEAD_PATH_KEYS)
+  return any(k in keys for k in path_keys)
 
 
-def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
+def _resolve_output_head_path_keys(model, config, head_path_keys):
+  """Resolves output-head submodule keys for nnx.split.
+
+  When logits are untied and an explicit output head (logits_dense or lm_head)
+  is present, excludes input embedding tables so vocab_tiling_ag_once does not
+  all-gather unused input embeddings.
+
+  Args:
+    model: NNX model instance.
+    config: MaxText training configuration.
+    head_path_keys: Optional explicit override of submodule key names.
+
+  Returns:
+    Tuple of submodule key names belonging to the output head.
+  """
+  if head_path_keys is not None:
+    return tuple(head_path_keys)
+  model_cfg = getattr(model, "config", None)
+  tied = bool(
+      getattr(config, "logits_via_embedding", False)
+      or getattr(model_cfg, "logits_via_embedding", False)
+      or getattr(model_cfg, "tie_word_embeddings", False)
+  )
+  if not tied:
+    has_untied_head = any(
+        getattr(model, attr, None) is not None
+        or (getattr(model, "decoder", None) is not None and getattr(model.decoder, attr, None) is not None)
+        for attr in ("logits_dense", "lm_head")
+    )
+    if has_untied_head:
+      return _UNTIED_OUTPUT_HEAD_PATH_KEYS
+  return _OUTPUT_HEAD_PATH_KEYS
+
+
+def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train, head_path_keys=None):
   """Computes cross-entropy loss with vocab tiling for NNX models.
 
   A `custom_vjp` runs the loss in
@@ -132,7 +167,9 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
   # rest (rngs) are passed through the custom_vjp but not differentiated. They go through
   # as primals rather than closure captures: capturing them leaks tracers across the
   # custom_vjp + lax.scan boundary, which fails for tied embeddings.
-  graphdef, head_params, other_params, rest = nnx.split(model, _is_output_head_param_path, nnx.Param, ...)
+  resolved_head_keys = _resolve_output_head_path_keys(model, config, head_path_keys)
+  output_head_filter = functools.partial(_is_output_head_param_path, path_keys=resolved_head_keys)
+  graphdef, head_params, other_params, rest = nnx.split(model, output_head_filter, nnx.Param, ...)
 
   if config.vocab_tiling_ag_once:
     # all gather the output head over the embed-sharding axes; doing it before
