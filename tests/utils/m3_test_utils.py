@@ -14,6 +14,7 @@
 
 """Helpers for m3 tests: reduced configs that keep a model small enough for CPU."""
 
+import json
 import os
 from typing import Any
 
@@ -224,8 +225,12 @@ def _tiny_pyconfig_shapes(model_name: str) -> dict[str, Any]:
 def _fmt(value) -> str:
   if isinstance(value, bool):
     return str(value).lower()
+  if value is None:
+    return "null"
   if isinstance(value, (list, tuple)):
-    return "[" + ",".join(_fmt(v) for v in value) + "]"
+    return "[" + ",".join(json.dumps(v) if isinstance(v, str) else _fmt(v) for v in value) + "]"
+  if isinstance(value, str) and not value:
+    return '""'
   return str(value)
 
 

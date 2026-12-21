@@ -57,6 +57,7 @@ from maxtext.utils import memory_report
 from maxtext.utils import model_creation_utils
 from maxtext.utils import sharding as sharding_utils
 from maxtext.utils import train_utils
+from tests.utils import m3_test_utils
 from tests.utils.test_helpers import get_test_config_path
 
 
@@ -83,36 +84,27 @@ def _get_tpu7x8_topology():
 
 def _tiny_m3_config(output_dir: str, **overrides):
   """Creates a tiny M3 configuration for testing."""
+  model_name = overrides.pop("model_name", "qwen3-0.6b")
   args = {
-      "model_name": "qwen3-0.6b",
-      "use_m3_model": "true",
-      "override_model_config": "true",
-      "base_emb_dim": "64",
-      "base_mlp_dim": "128",
-      "base_num_decoder_layers": "2",
-      "base_num_query_heads": "4",
-      "base_num_kv_heads": "2",
-      "head_dim": "16",
-      "vocab_size": "256",
-      "per_device_batch_size": "2",
-      "max_target_length": "16",
-      "steps": "4",
-      "learning_rate": "1e-3",
+      "scan_layers": True,
+      "per_device_batch_size": 2,
+      "max_target_length": 16,
+      "steps": 4,
+      "learning_rate": 1e-3,
       "dtype": "float32",
       "weight_dtype": "float32",
       "matmul_precision": "highest",
-      "enable_checkpointing": "false",
       "base_output_directory": output_dir,
       "run_name": "m3_offload_test",
   }
   num_devices = len(jax.devices())
   if num_devices >= 4:
-    args["ici_tensor_parallelism"] = "2"
-    args["ici_fsdp_parallelism"] = str(num_devices // 2)
+    args["ici_tensor_parallelism"] = 2
+    args["ici_fsdp_parallelism"] = num_devices // 2
   else:
-    args["ici_fsdp_parallelism"] = str(num_devices)
-  args.update({k: str(v) for k, v in overrides.items()})
-  return pyconfig.initialize(["", get_test_config_path()] + [f"{k}={v}" for k, v in args.items()])
+    args["ici_fsdp_parallelism"] = num_devices
+  args.update(overrides)
+  return m3_test_utils.tiny_config(model_name, **args)
 
 
 _COMPACT_TINY_1L_OVERRIDES = {
@@ -1242,37 +1234,34 @@ class RuntimeHbmTelemetryTest(parameterized.TestCase):
 
 
 def _qwen38_mini_config(output_dir: str, **overrides):
-  """Creates a compact `qwen3.8-flash-next-mini` M3 configuration for selective offload tests."""
+  """Creates a compact `qwen3.8-flash-next` M3 configuration for selective offload tests."""
   args = {
-      "model_name": "qwen3.8-flash-next-mini",
-      "override_model_config": "true",
-      "use_m3_model": "true",
-      "per_device_batch_size": "1",
-      "max_target_length": "16",
-      "steps": "4",
-      "learning_rate": "1e-3",
-      "gradient_clipping_threshold": "1.0",
-      "adam_weight_decay": "0.1",
+      "scan_layers": True,
+      "per_device_batch_size": 1,
+      "max_target_length": 16,
+      "steps": 4,
+      "learning_rate": 1e-3,
+      "gradient_clipping_threshold": 1.0,
+      "adam_weight_decay": 0.1,
       "dtype": "float32",
       "weight_dtype": "float32",
       "matmul_precision": "highest",
-      "enable_checkpointing": "false",
       "base_output_directory": output_dir,
       "run_name": "m3_selective_offload_test",
   }
   num_devices = len(jax.devices())
   if num_devices >= 4:
-    args["ici_fsdp_parallelism"] = "2"
-    args["ici_expert_parallelism"] = str(num_devices // 2)
+    args["ici_fsdp_parallelism"] = 2
+    args["ici_expert_parallelism"] = num_devices // 2
   else:
-    args["ici_fsdp_parallelism"] = str(num_devices)
-  args.update({k: str(v) for k, v in overrides.items()})
+    args["ici_fsdp_parallelism"] = num_devices
+  args.update(overrides)
   if (
       str(args.get("selective_host_offload", "false")).lower() == "true"
       and "host_offload_param_patterns" not in overrides
   ):
     args["host_offload_param_patterns"] = '["(?:^|/)ple_embedding/ngram_embedding/embedding$"]'
-  return pyconfig.initialize(["", get_test_config_path()] + [f"{k}={v}" for k, v in args.items()])
+  return m3_test_utils.tiny_config("qwen3.8-flash-next", **args)
 
 
 _HLO_DEBUG_SECTIONS = frozenset({"FileNames", "FunctionNames", "FileLocations", "StackFrames"})
@@ -2654,6 +2643,7 @@ class SelectiveHostOffloadTest(parameterized.TestCase):
         shard_mode="auto",
         ici_fsdp_parallelism="4",
         ici_expert_parallelism="2",
+        make_ngram_vocab_size_divisible_by="8",
         per_device_batch_size="1",
         max_target_length="16",
         mtp_num_layers="0",

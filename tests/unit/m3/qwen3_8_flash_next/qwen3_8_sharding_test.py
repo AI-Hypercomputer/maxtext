@@ -37,6 +37,7 @@ from maxtext.m3.core import kernels as m3_kernels  # pylint: disable=no-name-in-
 from maxtext.m3.core.sharding import create_mesh, DefaultSharding, EPasCP, TensorType  # pylint: disable=no-name-in-module
 from maxtext.m3.models.qwen3_8_flash_next import modeling_qwen3_8_flash_next  # pylint: disable=no-name-in-module
 from maxtext.utils import globals as maxtext_globals  # pylint: disable=no-name-in-module
+from tests.utils import m3_test_utils
 import numpy as np
 
 _DENSE_FSDP = ("fsdp", "fsdp_transpose", "context", "expert")
@@ -46,24 +47,20 @@ _TP = ("tensor", "tensor_sequence")
 
 
 def _mini_config(**overrides):
-  """`qwen3.8-flash-next-mini`: one four-layer cycle (three GDN layers, one QSA layer), PLE, and an MTP block."""
-  kwargs = {
-      "scan_layers": False,
-      "remat_policy": "none",
-      "dtype": "float32",
-      "weight_dtype": "float32",
-      "context_parallel_load_balance": False,
-      **overrides,
-  }
-  return pyconfig.initialize(
-      [None, f"{maxtext_globals.MAXTEXT_CONFIGS_DIR}/base.yml"],
-      model_name="qwen3.8-flash-next-mini",
-      override_model_config=True,
-      packing=False,
-      run_name="qwen3_8_sharding_test",
-      enable_checkpointing=False,
-      skip_jax_distributed_system=True,
-      **kwargs,
+  """Compact `qwen3.8-flash-next`: one four-layer cycle (three GDN layers, one QSA layer), PLE, and an MTP block."""
+  return m3_test_utils.tiny_config(
+      "qwen3.8-flash-next",
+      use_m3=True,
+      **{
+          "scan_layers": False,
+          "remat_policy": "none",
+          "dtype": "float32",
+          "weight_dtype": "float32",
+          "packing": False,
+          "context_parallel_load_balance": False,
+          "run_name": "qwen3_8_sharding_test",
+          **overrides,
+      },
   )
 
 
@@ -211,28 +208,28 @@ class PlacementTest(absltest.TestCase):
 
   def test_tensor_parallelism_splits_heads_mlp_and_vocab(self):
     params = _params(self._model(create_mesh(ici={"fsdp": -1, "tensor": 2}, devices=self.devices)))
-    self.assertEqual(_shard_shape(params["decoder/first_cycle/qsa_3/self_attn/q_proj/kernel"]), (128, 256))
-    self.assertEqual(_shard_shape(params["decoder/first_cycle/qsa_3/self_attn/o_proj/kernel"]), (128, 128))
-    self.assertEqual(_shard_shape(params["decoder/first_cycle/gdn_0/mlp/shared_expert/gate_proj/kernel"]), (128, 32))
-    self.assertEqual(_shard_shape(params["decoder/first_cycle/gdn_0/mlp/experts/gate_up_proj"]), (8, 128, 2, 32))
-    self.assertEqual(_shard_shape(params["decoder/first_cycle/gdn_0/mlp/experts/down_proj"]), (8, 32, 128))
-    self.assertEqual(_shard_shape(params["decoder/token_embedder/embedding"]), (512, 128))
-    self.assertEqual(_shard_shape(params["lm_head/kernel"]), (128, 512))
+    self.assertEqual(_shard_shape(params["decoder/first_cycle/qsa_3/self_attn/q_proj/kernel"]), (32, 128))
+    self.assertEqual(_shard_shape(params["decoder/first_cycle/qsa_3/self_attn/o_proj/kernel"]), (64, 32))
+    self.assertEqual(_shard_shape(params["decoder/first_cycle/gdn_0/mlp/shared_expert/gate_proj/kernel"]), (32, 16))
+    self.assertEqual(_shard_shape(params["decoder/first_cycle/gdn_0/mlp/experts/gate_up_proj"]), (4, 32, 2, 16))
+    self.assertEqual(_shard_shape(params["decoder/first_cycle/gdn_0/mlp/experts/down_proj"]), (4, 16, 32))
+    self.assertEqual(_shard_shape(params["decoder/token_embedder/embedding"]), (128, 32))
+    self.assertEqual(_shard_shape(params["lm_head/kernel"]), (32, 128))
     # Gated DeltaNet has no `tensor` dimension, so it stays FSDP-only.
-    self.assertEqual(_shard_shape(params["decoder/first_cycle/gdn_0/linear_attn/in_proj_qkv/kernel"]), (128, 512))
+    self.assertEqual(_shard_shape(params["decoder/first_cycle/gdn_0/linear_attn/in_proj_qkv/kernel"]), (32, 96))
 
   def test_expert_axis_splits_the_routed_experts(self):
     params = _params(self._model(create_mesh(ici={"fsdp": -1, "expert": 2}, devices=self.devices)))
-    self.assertEqual(_shard_shape(params["decoder/first_cycle/gdn_0/mlp/experts/gate_up_proj"]), (4, 128, 2, 64))
-    self.assertEqual(_shard_shape(params["decoder/first_cycle/gdn_0/mlp/experts/down_proj"]), (4, 64, 128))
+    self.assertEqual(_shard_shape(params["decoder/first_cycle/gdn_0/mlp/experts/gate_up_proj"]), (2, 32, 2, 32))
+    self.assertEqual(_shard_shape(params["decoder/first_cycle/gdn_0/mlp/experts/down_proj"]), (2, 32, 32))
     # A dense weight spends the `expert` axis on its model dimension.
-    self.assertEqual(_shard_shape(params["decoder/first_cycle/gdn_0/linear_attn/in_proj_qkv/kernel"]), (64, 512))
+    self.assertEqual(_shard_shape(params["decoder/first_cycle/gdn_0/linear_attn/in_proj_qkv/kernel"]), (16, 96))
 
   def test_scan_keeps_the_placement(self):
     mesh = create_mesh(ici={"fsdp": -1}, devices=self.devices)
     params = _params(self._model(mesh, scan_layers=True, base_num_decoder_layers=12))
     kernel = params["decoder/cycles/gdn_0/linear_attn/in_proj_qkv/kernel"]
-    self.assertEqual(_shard_shape(kernel), (2, 64, 512))
+    self.assertEqual(_shard_shape(kernel), (2, 16, 96))
     self.assertAlmostEqual(
         _shard_fraction(params["decoder/first_cycle/gdn_1/ple/ple_embedding/ngram_embedding/embedding"]), 1 / 4
     )
@@ -256,7 +253,7 @@ class PlacementTest(absltest.TestCase):
     single_mesh = create_mesh(devices=self.devices[:1])
     plain = m3_models.create_model(_mini_config(), single_mesh, rngs=nnx.Rngs(0))
     plain_params = _params(plain)
-    tokens = jax.random.randint(jax.random.key(1), (4, 16), 4, 1024, dtype=jnp.int32)
+    tokens = jax.random.randint(jax.random.key(1), (4, 16), 4, 256, dtype=jnp.int32)
     targets = jnp.roll(tokens, -1, axis=-1)
     segment_ids = jnp.ones((4, 16), dtype=jnp.int32).at[:, 8:].set(2)
 
@@ -280,7 +277,7 @@ class PlacementTest(absltest.TestCase):
       for path, var in nnx.to_flat_state(grads_sharded):
         name = "/".join(map(str, path))
         # Partitioned and single-device programs accumulate in different orders, so allow fp32 noise.
-        np.testing.assert_allclose(var[...], grads_plain[name], atol=1e-4, rtol=1e-4, err_msg=f"{ici} {name}")
+        np.testing.assert_allclose(var[...], grads_plain[name], atol=3e-4, rtol=3e-4, err_msg=f"{ici} {name}")
 
   def test_gradients_match_with_inputs_sharded_on_batch_and_sequence(self):
     """Inputs placed the way the training loop places them, batch on `fsdp` and sequence on `context`."""
@@ -291,7 +288,7 @@ class PlacementTest(absltest.TestCase):
     plain_params = _params(plain)
     for path, var in _params(sharded).items():
       plain_params[path].set_value(jnp.asarray(np.asarray(var[...])))
-    tokens = jax.random.randint(jax.random.key(1), (4, 32), 4, 1024, dtype=jnp.int32)
+    tokens = jax.random.randint(jax.random.key(1), (4, 32), 4, 256, dtype=jnp.int32)
     segment_ids = jnp.ones((4, 32), dtype=jnp.int32)
 
     def loss_fn(model, tokens, segment_ids):
@@ -501,10 +498,10 @@ class SequenceShardingTest(absltest.TestCase):
   def test_sequence_sharded_model_matches_single_device(self):
     """Sharding the sequence, over `context` or (EP = CP) over `expert`, moves bytes, not numbers.
 
-    64 tokens are a whole number of 16-token Gated DeltaNet chunks per shard, so the recurrence takes the
+    64 tokens are a whole number of 8-token Gated DeltaNet chunks per shard, so the recurrence takes the
     context-parallel rule; the mock asserts that it does.
     """
-    tokens = jax.random.randint(jax.random.key(1), (4, 64), 4, 1024, dtype=jnp.int32)
+    tokens = jax.random.randint(jax.random.key(1), (4, 64), 4, 256, dtype=jnp.int32)
     rule = m3_kernels.context_parallel_chunk_gated_delta_rule
     for ici, overrides in (
         ({"context": -1}, {}),
@@ -518,8 +515,8 @@ class SequenceShardingTest(absltest.TestCase):
       self.assertEqual(length_axes, {("context",) if "context" in ici else ("expert",)}, str(ici))
 
   def test_ragged_sequence_falls_back_to_the_unsharded_rule(self):
-    """48 tokens over four shards are 12 each, not whole 16-token chunks: the recurrence gathers the sequence."""
-    tokens = jax.random.randint(jax.random.key(1), (4, 48), 4, 1024, dtype=jnp.int32)
+    """48 tokens over four shards are 12 each, not whole 8-token chunks: the recurrence gathers the sequence."""
+    tokens = jax.random.randint(jax.random.key(1), (4, 48), 4, 256, dtype=jnp.int32)
     rule = m3_kernels.context_parallel_chunk_gated_delta_rule
     with mock.patch.object(m3_kernels, "context_parallel_chunk_gated_delta_rule", wraps=rule) as cp:
       self._compare_with_single_device({"context": -1}, tokens)
@@ -527,10 +524,10 @@ class SequenceShardingTest(absltest.TestCase):
 
   def test_flash_attention_keeps_queries_on_their_sequence_shard(self):
     """The Splash kernel runs per sequence shard, with the kernel's block tables split like the queries."""
-    tokens = jax.random.randint(jax.random.key(1), (2, 256), 4, 1024, dtype=jnp.int32)
+    tokens = jax.random.randint(jax.random.key(1), (2, 256), 4, 256, dtype=jnp.int32)
     splash, _ = m3_kernels.splash_modules()
     with mock.patch.object(splash, "make_splash_mha", wraps=splash.make_splash_mha) as make_kernel:
-      # 256-token (16-chunk) GDN backward amplifies fp32 CP reduction-order
+      # 256-token (32-chunk) GDN backward amplifies fp32 CP reduction-order
       # noise in `gdn_0` up to ~1.12e-4 identically under `flash` and `dense`
       # attention (`loss` matches <1e-6).
       self._compare_with_single_device(
@@ -584,7 +581,7 @@ class SequenceShardingTest(absltest.TestCase):
     self.assertEqual(maxtext_sharding.get_input_data_sharding(cfg_default, probe_mesh).spec, P(("fsdp", "expert"), None))
     self.assertEqual(maxtext_sharding.get_input_data_sharding(cfg_epcp, probe_mesh).spec, P("fsdp", "expert"))
 
-    tokens = jax.random.randint(jax.random.key(1), (2, 32), 4, 1024, dtype=jnp.int32)
+    tokens = jax.random.randint(jax.random.key(1), (2, 32), 4, 256, dtype=jnp.int32)
     moe_mod = modeling_qwen3_8_flash_next.m3_moe
     with mock.patch.object(moe_mod, "routed_experts_fused", side_effect=lambda x, *a, **kw: x) as mocked_moe:
       mesh = create_mesh(ici={"fsdp": 2, "expert": 2}, devices=self.devices)

@@ -48,8 +48,10 @@ from maxtext.m3.core import kernels as m3_kernels
 from maxtext.m3.core import moe as m3_moe
 from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.models.granitemoe import checkpoint_mappings_granitemoe
+from maxtext.m3.models.granitemoe import granitemoe_config
 from maxtext.m3.models.granitemoe import modeling_granitemoe
 from maxtext.m3.models.granitemoe import utils_granitemoe
+from tests.utils import m3_test_utils
 import numpy as np
 import optax
 import pytest
@@ -71,32 +73,31 @@ except ImportError:
 # so accidental expert weight transposes fail immediately.
 def _make_mini_config(**overrides: Any) -> modeling_granitemoe.GraniteMoeConfig:
   """Builds a tiny non-square GraniteMoeConfig for fast unit and parity tests."""
-  defaults: dict[str, Any] = {
-      "vocab_size": 256,
-      "hidden_size": 64,
+  model_fields = set(granitemoe_config.GraniteMoeModelConfig.model_fields)
+  model_overrides: dict[str, Any] = {
       "intermediate_size": 48,
-      "num_hidden_layers": 2,
-      "num_attention_heads": 4,
-      "num_key_value_heads": 2,
       "num_local_experts": 8,
-      "num_experts_per_tok": 2,
-      "rms_norm_eps": 1e-6,
-      "rope_theta": 10000.0,
-      "attention_bias": False,
-      "tie_word_embeddings": True,
-      "embedding_multiplier": 12.0,
-      "attention_multiplier": 0.015625,
-      "residual_multiplier": 0.22,
-      "logits_scaling": 6.0,
       "router_aux_loss_coef": 0.01,
-      "dtype": "float32",
-      "weight_dtype": "float32",
+      "compute_dtype": "float32",
+      "param_dtype": "float32",
+  }
+  runtime_overrides: dict[str, Any] = {
       "scan_layers": True,
       "remat_policy": "none",
       "matmul_precision": "highest",
   }
-  defaults.update(overrides)
-  return modeling_granitemoe.GraniteMoeConfig(**defaults)
+  for key, val in overrides.items():
+    if key == "dtype":
+      model_overrides["compute_dtype"] = val
+    elif key == "weight_dtype":
+      model_overrides["param_dtype"] = val
+    elif key in model_fields:
+      model_overrides[key] = val
+    else:
+      runtime_overrides[key] = val
+  base = m3_test_utils.tiny_model_config("granite-3.0-1b-a400m", **model_overrides)
+  assert isinstance(base, granitemoe_config.GraniteMoeModelConfig)
+  return dataclasses.replace(base.to_granitemoe_config(), **runtime_overrides)
 
 
 def _flatten_nnx_vars(state: Any) -> list[tuple[str, Any]]:

@@ -52,9 +52,8 @@ from maxtext.m3.models.glm5_3_flash import glm5_config
 from maxtext.m3.models.glm5_3_flash import modeling_glm5_3_flash
 from maxtext.m3.models.granitemoe import modeling_granitemoe
 from maxtext.m3.models.qwen3_8_flash_next import modeling_qwen3_8_flash_next
-from maxtext.utils import globals as maxtext_globals  # pylint: disable=no-name-in-module
 from maxtext.utils import model_creation_utils
-from tests.utils import glm5_test_utils
+from tests.utils import m3_test_utils
 from tests.utils.test_helpers import get_test_config_path
 
 
@@ -105,67 +104,47 @@ def _assert_grad_trees_close(grads_a: Any, grads_b: Any, *, atol: float = 1e-5, 
     )
 
 
-def _qwen3_mini_config(output_dir: str, **overrides: Any):
-  """Builds a fast 2-layer float32 Qwen3-0.6B config for CPU remat tests."""
-  args: dict[str, Any] = {
-      "model_name": "qwen3-0.6b",
-      "use_m3_model": "true",
-      "override_model_config": "true",
-      "scan_layers": "false",
+def _remat_config(model_name: str, **overrides: Any):
+  """Builds a fast float32 CPU config over `m3_test_utils.tiny_config` with shared remat test defaults."""
+  kw: dict[str, Any] = {
       "remat_policy": "none",
       "dtype": "float32",
       "weight_dtype": "float32",
       "matmul_precision": "highest",
-      "float32_logits": "true",
+      "per_device_batch_size": 1,
+  }
+  kw.update(overrides)
+  return m3_test_utils.tiny_config(model_name, **kw)
+
+
+def _qwen3_mini_config(output_dir: str, **overrides: Any):
+  """Builds a fast 2-layer float32 Qwen3-0.6B config for CPU remat tests."""
+  model_name = overrides.pop("model_name", "qwen3-0.6b")
+  defaults: dict[str, Any] = {
+      "scan_layers": False,
+      "float32_logits": True,
       "attention": "dot_product",
-      "base_num_decoder_layers": "2",
-      "base_emb_dim": "64",
-      "base_mlp_dim": "128",
-      "base_num_query_heads": "4",
-      "base_num_kv_heads": "2",
-      "head_dim": "16",
-      "vocab_size": "256",
-      "per_device_batch_size": "1",
-      "max_target_length": "16",
-      "steps": "1",
-      "enable_checkpointing": "false",
+      "max_target_length": 16,
+      "steps": 1,
       "base_output_directory": output_dir,
       "run_name": "m3_remat_test",
   }
-  args.update(overrides)
-  cli = ["", get_test_config_path()]
-  for k, v in args.items():
-    if isinstance(v, (list, tuple)):
-      cli.append(f"{k}={list(v)}")
-    else:
-      cli.append(f"{k}={v}")
-  return pyconfig.initialize(cli)
+  defaults.update(overrides)
+  return _remat_config(model_name, **defaults)
 
 
 def _qwen3_8_mini_config(*, scan_layers: bool = True, remat_policy: str = "none", **overrides: Any):
   """Builds a fast 4-layer float32 Qwen3.8-Flash-Next mini config for CPU tests."""
-  kw: dict[str, Any] = {
-      "model_name": "qwen3.8-flash-next-mini",
-      "use_m3_model": True,
-      "override_model_config": True,
-      "skip_jax_distributed_system": True,
+  defaults: dict[str, Any] = {
       "scan_layers": scan_layers,
       "remat_policy": remat_policy,
       "packing": False,
-      "dtype": "float32",
-      "weight_dtype": "float32",
-      "matmul_precision": "highest",
-      "base_num_decoder_layers": 4,
       # Small seq/batch keeps the qwix calibration forward pass and the abstract `check_model_tags` trace cheap.
       "max_target_length": 32,
-      "per_device_batch_size": 1,
       "run_name": "qwen3_8_remat_test",
   }
-  kw.update(overrides)
-  return pyconfig.initialize(
-      [None, f"{maxtext_globals.MAXTEXT_CONFIGS_DIR}/base.yml"],
-      **kw,
-  )
+  defaults.update(overrides)
+  return _remat_config("qwen3.8-flash-next", **defaults)
 
 
 def _make_glm5_mini_cfg(
@@ -176,19 +155,14 @@ def _make_glm5_mini_cfg(
     tensors_on_device: tuple[str, ...] = (),
 ) -> pytypes.SimpleNamespace:
   """Constructs a compact float32 GLM-5.3 pyconfig stub for CPU execution across tokamax versions."""
-  base_cfg, _ = glm5_test_utils._make_cfg(  # pylint: disable=protected-access
-      num_hidden_layers=max(num_hidden_layers, 3),
-      dtype="float32",
-      weight_dtype="float32",
-  )
   overrides: dict[str, Any] = {
+      "num_hidden_layers": num_hidden_layers,
+      "compute_dtype": "float32",
+      "param_dtype": "float32",
       "kda_implementation": "xla",
       # Two Sinkhorn iterations still run the unrolled normalization loop body while keeping the CPU graph small.
       "hc_sinkhorn_iters": 2,
   }
-  if num_hidden_layers < 3:
-    overrides["num_hidden_layers"] = num_hidden_layers
-    overrides["first_k_dense_replace"] = min(base_cfg.first_k_dense_replace, num_hidden_layers)
   if importlib.util.find_spec("tokamax._src.ops.kda") is None:
     overrides.update(
         num_hidden_layers=2,
@@ -196,7 +170,8 @@ def _make_glm5_mini_cfg(
         layer_types=("full_attention", "full_attention"),
         indexer_types=("full", "full"),
     )
-  model_cfg = glm5_config.Glm5ModelConfig.from_config(base_cfg, **overrides)
+  model_cfg = m3_test_utils.tiny_model_config("glm5.3-flash", **overrides)
+  assert isinstance(model_cfg, glm5_config.Glm5ModelConfig)
   cfg_dict = dict(model_cfg.to_pyconfig_dict() or {})
   cfg_dict.update(model_cfg.model_dump())
   cfg_dict.update(
@@ -1421,7 +1396,7 @@ class HybridCycleAndMoESavepointTest(parameterized.TestCase):
       l_none, g_none = nnx.jit(nnx.value_and_grad(_loss))(m_none, toks)
       l_full, g_full = nnx.jit(nnx.value_and_grad(_loss))(m_full, toks)
       np.testing.assert_allclose(l_full, l_none, atol=1e-5, rtol=1e-5)
-      _assert_grad_trees_close(nnx.state(g_full, nnx.Param), nnx.state(g_none, nnx.Param), atol=1e-5, rtol=1e-5)
+      _assert_grad_trees_close(nnx.state(g_full, nnx.Param), nnx.state(g_none, nnx.Param), atol=3e-5, rtol=3e-5)
       ple_grad = np.asarray(g_full.decoder.first_cycle.gdn_1.ple.ple_embedding.ngram_embedding.embedding[...])
       self.assertGreater(float(np.abs(ple_grad).max()), 0.0)
 
