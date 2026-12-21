@@ -87,6 +87,7 @@ jobs:
             EXTRA_ARGS+=(
               "--save-baseline" "new_per_test_baseline.json"
               "--output-benchmark" "benchmark-results.json"
+              "--output-count-benchmark" "benchmark-counts.json"
             )
           fi
           python3 tools/dev/process_test_results.py test-results \
@@ -123,10 +124,46 @@ jobs:
           cd ..
           git worktree remove gh-pages
 
+      - name: Check if main HEAD already published
+        id: check_head
+        if: ${{ hashFiles('benchmark-results.json') != '' || hashFiles('benchmark-counts.json') != '' }}
+        shell: python
+        env:
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          import json
+          import os
+          import subprocess
+
+          skip = False
+          try:
+            raw = subprocess.check_output(
+                ["git", "show", "origin/gh-pages:dev/bench/data.js"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            prefix = "window.BENCHMARK_DATA = "
+            if raw.startswith(prefix):
+              raw = raw[len(prefix):].rstrip(";")
+            data = json.loads(raw)
+            entries = (data.get("entries") or {}).get("MaxText Test Execution Times") or []
+            last_sha = (entries[-1].get("commit") or {}).get("id") if entries else None
+            if last_sha and last_sha == os.environ.get("CURRENT_SHA"):
+              skip = True
+              print(
+                  f"::notice::main HEAD {last_sha[:8]} already published in dev/bench/data.js; "
+                  "skipping duplicate benchmark publish."
+              )
+          except Exception as exc:  # pylint: disable=broad-exception-caught
+            print(f"::notice::Could not read last published SHA from dev/bench/data.js ({exc}); proceeding with publish.")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+            out.write(f"skip_publish={'true' if skip else 'false'}\n")
+
       - name: Track Test Durations (Macro-level Dashboard)
         # Only scheduled runs on main write benchmark-results.json, and not when no flavor has dashboard totals (e.g.
         # every one is CPU or partial). PR runs are judged by the suite check in process_test_results.py instead.
-        if: ${{ hashFiles('benchmark-results.json') != '' }}
+        if: ${{ hashFiles('benchmark-results.json') != '' && steps.check_head.outputs.skip_publish != 'true' }}
         uses: benchmark-action/github-action-benchmark@3d3bca03e83647895ef4f911fa57de3c7a391aaf # v1.13.0
         with:
           name: MaxText Test Execution Times
@@ -136,6 +173,22 @@ jobs:
           alert-threshold: '115%'
           comment-on-alert: true
           # Like the checks above on these runs, an alert is reported (a commit comment) without failing the run.
+          fail-on-alert: false
+          auto-push: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
+          gh-pages-branch: 'gh-pages'
+          benchmark-data-dir-path: 'dev/bench'
+
+      - name: Track Test Counts (Macro-level Dashboard)
+        # Recorded in a separate benchmark set with comment-on-alert disabled so test-count growth does not post
+        # false performance regression comments on commits.
+        if: ${{ hashFiles('benchmark-counts.json') != '' && steps.check_head.outputs.skip_publish != 'true' }}
+        uses: benchmark-action/github-action-benchmark@3d3bca03e83647895ef4f911fa57de3c7a391aaf # v1.13.0
+        with:
+          name: MaxText Test Counts
+          tool: 'customSmallerIsBetter'
+          output-file-path: benchmark-counts.json
+          github-token: ${{ github.token }}
+          comment-on-alert: false
           fail-on-alert: false
           auto-push: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
           gh-pages-branch: 'gh-pages'

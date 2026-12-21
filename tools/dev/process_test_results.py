@@ -534,7 +534,13 @@ def main():
   parser.add_argument(
       "--output-benchmark",
       type=str,
-      help="Path to save the benchmark JSON file",
+      help="Path to save the duration benchmark JSON file",
+      default=None,
+  )
+  parser.add_argument(
+      "--output-count-benchmark",
+      type=str,
+      help="Path to save the test count benchmark JSON file",
       default=None,
   )
   parser.add_argument(
@@ -660,9 +666,11 @@ def main():
     for key in [k for k in new_baseline_data if k.startswith(prefix) and k not in active_keys]:
       del new_baseline_data[key]
 
-  # Output macro-level benchmark JSON if requested
-  if args.output_benchmark:
-    benchmarks = []
+  # Output macro-level benchmark JSON files if requested. Durations and counts are emitted separately
+  # so github-action-benchmark alerts apply only to duration regressions, not test-count growth.
+  if args.output_benchmark or args.output_count_benchmark:
+    duration_benchmarks = []
+    count_benchmarks = []
     for job, total_time in sorted(total_times_by_job.items()):
       # Exclude CPU/decoupled suites (runner noise) and flavors with missing/corrupt shards or 0 active tests
       if (
@@ -673,14 +681,14 @@ def main():
           or not active_keys_by_job.get(job)
       ):
         continue
-      benchmarks.append(
+      duration_benchmarks.append(
           {
               "name": f"Total {job.upper()} Tests Duration",
               "unit": "sec",
               "value": total_time,
           }
       )
-      benchmarks.append(
+      count_benchmarks.append(
           {
               "name": f"Total {job.upper()} Tests Count",
               "unit": "count",
@@ -688,19 +696,25 @@ def main():
           }
       )
 
-    if not benchmarks:
-      # github-action-benchmark fails on an empty list. Without the file, track_performance.yml skips that step.
-      print(f"No flavor has dashboard totals in this run; {args.output_benchmark} is not written.")
-    else:
+    for out_path, entries, label in (
+        (args.output_benchmark, duration_benchmarks, "benchmark"),
+        (args.output_count_benchmark, count_benchmarks, "count benchmark"),
+    ):
+      if not out_path:
+        continue
+      if not entries:
+        # github-action-benchmark fails on an empty list. Without the file, track_performance.yml skips that step.
+        print(f"No flavor has dashboard totals in this run; {out_path} is not written.")
+        continue
       try:
-        dirname = os.path.dirname(args.output_benchmark)
+        dirname = os.path.dirname(out_path)
         if dirname:
           os.makedirs(dirname, exist_ok=True)
-        with open(args.output_benchmark, "w", encoding="utf-8") as f:
-          json.dump(benchmarks, f, indent=2)
-        print(f"Saved benchmark results to {args.output_benchmark}")
+        with open(out_path, "w", encoding="utf-8") as f:
+          json.dump(entries, f, indent=2)
+        print(f"Saved {label} results to {out_path}")
       except Exception as e:  # pylint: disable=broad-exception-caught
-        print(f"Error saving benchmark results: {e}")
+        print(f"Error saving {label} results: {e}")
         has_errors = True
 
   # Save baseline only if no critical execution/parsing errors occurred
