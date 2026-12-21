@@ -1388,6 +1388,9 @@ grain_data_source_max_workers: 16  # Max workers for ThreadPoolExecutor when mix
 # Do not use 'offloaded' with direct gs:// paths because it can significantly degrade input performance.
 # For Cloud Storage, use a filesystem with metadata caching, such as GCSFUSE.
 grain_index_storage_option: null
+# Max seconds of deterministic per-host delay (from data_shuffle_seed and host index) before reading data shards,
+# spreading simultaneous multi-host (re)starts. 0 disables it. Record order is unchanged.
+grain_startup_jitter_max_seconds: 0.0
 grain_shuffle_buffer_size: 100 # shuffle buffer when using sequential access formats such as Parquet, TFRecord.
 # Grain's ElasticIterator (ArrayRecord only): the data iterator checkpoint restores with another number of data-loading
 # hosts. With packing or a dataset mixture it is checkpointed per virtual data shard (grain_elastic_num_shards) and needs
