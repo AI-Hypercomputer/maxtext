@@ -186,6 +186,23 @@ class TransformConfig(_FrozenConfig):
   quantization: QuantizationType = Field(QuantizationType.NONE, description="Post-construction quantization recipe.")
   optimizer_memory_host_offload: bool = Field(False, description="Offload optimizer state to host RAM.")
   parameter_memory_host_offload: bool = Field(False, description="Offload parameters to pinned host RAM.")
+  prefetch_fsdp_weights: bool = Field(
+      False,
+      description=(
+          "Overlap next scanned layer's FSDP weight all-gather with current layer compute"
+          " (requires scan_layers=True and non-'none' remat_policy)."
+      ),
+  )
+
+  @model_validator(mode="after")
+  def _validate_prefetch_remat(self) -> "TransformConfig":
+    """Rejects `prefetch_fsdp_weights=True` when `remat_policy` is disabled."""
+    if self.prefetch_fsdp_weights and self.remat_policy == RematPolicy.NONE:
+      raise ValueError(
+          "remat_policy='none' is not supported with prefetch_fsdp_weights=True; the FSDP weight-prefetch"
+          " scan pipeline requires per-layer gradient checkpointing."
+      )
+    return self
 
 
 class OptimizerConfig(_FrozenConfig, AdamW):
