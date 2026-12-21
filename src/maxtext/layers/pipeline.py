@@ -554,6 +554,11 @@ class PipelineBase(nnx.Module):
     """Returns a pytree of logical-name PartitionSpecs mirroring the params state."""
 
     state = nnx.state(self.layers, pipeline_utils.is_static_param)
+    # Every stage weight is stacked [circular_repeats, layers (= stage), ...] by the vmaps in __init__, but those only
+    # add the axis names to non-empty sharding metadata. A weight built without logical axis names (e.g. a bare
+    # nnx.Param, or a norm scale with kernel_axes=()) would get P() and be read as identical on every stage, which
+    # the BSW's shard_map rejects; name its pipeline dims instead.
+    pipeline_axes = P("circular_repeats", "layers") if self.config.num_pipeline_repeats > 1 else P("layers")
 
     def get_spec(x):
       if not isinstance(x, nnx.Variable):
@@ -580,16 +585,16 @@ class PipelineBase(nnx.Module):
         sharding = metadata.get("sharding")
       # Already a PartitionSpec - pass through.
       if isinstance(sharding, P):
-        return sharding
+        return sharding or pipeline_axes
       # Happy path: tuple/list of logical axis names from nnx.Param(sharding=...).
       if isinstance(sharding, (tuple, list)):
-        return P(*sharding)
+        return P(*sharding) if sharding else pipeline_axes
       # Non-PartitionSpec wrapper with an explicit ``.spec`` attribute (kept
       # for forward compatibility with future Flax wrapper types).
       if sharding is not None and hasattr(sharding, "spec"):
         return sharding.spec
-      # Fallback: replicated sharding (valid for shard_map, unlike None).
-      return P()
+      # No logical axis names: only the pipeline dims are known to be split.
+      return pipeline_axes
 
     return jax.tree.map(get_spec, state, is_leaf=lambda x: isinstance(x, nnx.Variable))
 
@@ -760,6 +765,16 @@ class PipelineBase(nnx.Module):
 
     # Merge the batched states back into the module
     self.layers = nnx.merge(graphdef, params, rest)
+    # The vmaps above add the stage/repeat axis names to `out_sharding` only. Layers stacked by
+    # nnx_scan.create_scanned_layers (e.g. the linear-attention layers of a Qwen3-Next/Qwen3.5 block) also carry the
+    # deprecated `sharding_names` copy of their axis names, now stale, and Flax overwrites `out_sharding` with it
+    # whenever a variable is rebuilt from this metadata: nnx.Optimizer's state would be sharded without the pipeline
+    # dims (and fail to shard when they do not divide by fsdp). Drop the stale copy.
+    for _, node in nnx.iter_graph(self.layers):
+      if isinstance(node, nnx.Variable) and "sharding_names" in node.get_metadata():
+        metadata = node.get_metadata()
+        del metadata["sharding_names"]
+        node.set_metadata(metadata)
 
 
 class NNXPipeline(PipelineBase):
@@ -1171,7 +1186,7 @@ class NNXCircularPipeline(PipelineBase):
 
       def should_skip_gather(axis_name, path_keys):
         """Defines specific rule-based exceptions for gathering certain axes."""
-        if axis_name == "expert" and "MoeBlock_0" in path_keys:
+        if axis_name == "expert" and pipeline_utils.is_routed_moe_path(path_keys):
           return True
         # Add more exclusion rules for other axes here if needed in the future
         return False
@@ -1304,7 +1319,7 @@ class NNXCircularPipeline(PipelineBase):
         jax.tree_util.tree_map_with_path(
             lambda path, pps: pipeline_utils.remove_gathered_mesh_axes(
                 pps,
-                "MoeBlock_0" in [getattr(p, "key", str(p)) for p in path],
+                pipeline_utils.is_routed_moe_path([getattr(p, "key", str(p)) for p in path]),
                 axes_to_remove=["fsdp", "fsdp_transpose", "context"],
             ),
             physical_partition_spec,

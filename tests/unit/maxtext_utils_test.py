@@ -183,6 +183,22 @@ class TestNestedValueRetrieval(unittest.TestCase):
     self.assertEqual(result, expected_value)
 
 
+class TestSownMoeLbLoss(unittest.TestCase):
+  """The trainer's MoE load-balance loss, collected from the per-layer losses the decoder layers sow."""
+
+  def test_collects_values_explicitly_sharded_on_a_minor_dim(self):
+    # Under shard_mode=explicit a pipeline keeps its per-layer metrics [repeats, stages] sharded over 'stage'.
+    if jax.device_count() < 2:
+      self.skipTest("needs 2 devices")
+    mesh = jax.make_mesh((2,), ("stage",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+    with jax.set_mesh(mesh):
+      per_layer = jax.device_put(jnp.arange(6.0).reshape(3, 2), NamedSharding(mesh, PartitionSpec(None, "stage")))
+      (flat,) = jax.jit(lambda x: maxtext_utils.collect_intermediates_by_suffix({"moe_lb_loss": x}, "moe_lb_loss"))(
+          per_layer
+      )
+    np.testing.assert_array_equal(np.asarray(flat), np.arange(6.0))
+
+
 class UpdateStateParamTest(unittest.TestCase):
 
   def setUp(self):

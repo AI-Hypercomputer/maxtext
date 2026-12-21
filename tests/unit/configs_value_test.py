@@ -2748,6 +2748,67 @@ class Qwen3StackConfigValidationTest(absltest.TestCase):
       rl_config("ulysses_pin_row_major_layout=invalid")
 
 
+class Qwen3HybridPipelineConfigTest(absltest.TestCase):
+  """Qwen3-Next / Qwen3.5 pipeline stages hold whole attention cycles (num_layers_per_pipeline_stage counts layers)."""
+
+  _ERRORS = (ValueError, pydantic.ValidationError)
+
+  def _initialize(self, *overrides):
+    # A 16-device topology, so the 2-stage mesh does not depend on the test host.
+    return pyconfig.initialize(
+        [
+            "",
+            _BASE_CONFIG_PATH,
+            "run_name=test",
+            "enable_checkpointing=false",
+            "decoder_block=qwen3_5",
+            "inhomogeneous_layer_cycle_interval=4",
+            "base_num_decoder_layers=16",
+            "compile_topology=v5e-16",
+            "compile_topology_num_slices=1",
+            "ici_pipeline_parallelism=2",
+            *overrides,
+        ]
+    )
+
+  def test_one_cycle_per_stage(self):
+    config = self._initialize("num_layers_per_pipeline_stage=4")
+    self.assertEqual((config.num_pipeline_repeats, config.pipeline_parallel_layers), (2, 16))
+    # Weight prefetching stacks one module per stage: the cycle block with scan_layers=True.
+    self.assertTrue(self._initialize("num_layers_per_pipeline_stage=4", "pipeline_fsdp_ag_per_repeat=true"))
+    # Unscanned, the layers outside the pipeline need not be whole cycles (each knows its global layer index).
+    self._initialize(
+        "num_layers_per_pipeline_stage=4",
+        "scan_layers=false",
+        "base_num_decoder_layers=18",
+        "pipeline_parallel_layers=16",
+    )
+
+  def test_rejects_stages_that_split_a_cycle(self):
+    for overrides, error_regex in (
+        (["num_layers_per_pipeline_stage=2"], r"num_layers_per_pipeline_stage \(2\) to be a multiple"),
+        (["num_layers_per_pipeline_stage=4", "pipeline_parallel_layers=6"], r"pipeline_parallel_layers \(6\)"),
+        (
+            ["num_layers_per_pipeline_stage=4", "base_num_decoder_layers=18", "pipeline_parallel_layers=16"],
+            "builds the 2 layers outside the pipeline",
+        ),
+        (
+            ["num_layers_per_pipeline_stage=4", "scan_layers=false", "scan_layers_per_stage=true"],
+            "does not support scan_layers_per_stage=True",
+        ),
+        (
+            ["num_layers_per_pipeline_stage=4", "scan_layers=false", "pipeline_fsdp_ag_per_repeat=true"],
+            "only supports one layer per pipeline stage",
+        ),
+        (
+            ["num_layers_per_pipeline_stage=8", "base_num_decoder_layers=32", "pipeline_fsdp_ag_per_repeat=true"],
+            "only supports one layer per pipeline stage",
+        ),
+    ):
+      with self.subTest(overrides=overrides), self.assertRaisesRegex(self._ERRORS, error_regex):
+        self._initialize(*overrides)
+
+
 class MMapDatasetConfigTest(absltest.TestCase):
   """Tests for mmap-specific configuration defaults and accepted values."""
 
