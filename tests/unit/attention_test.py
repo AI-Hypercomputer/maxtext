@@ -963,6 +963,7 @@ def _create_mock_flash_op(
       sa_qk_diag_skip=False,
       sa_sv_diag_skip=False,
       sa_qk_diag_grid=2,
+      sa_diag_band_skip=False,
       use_tokamax_splash=use_tokamax_splash,
       use_jax_splash=False,
       cost_estimate_flops_fwd=-1,
@@ -1073,6 +1074,7 @@ class BlockCausalMaskTest(unittest.TestCase):
       sa_qk_diag_skip=False,
       sa_sv_diag_skip=False,
       sa_qk_diag_grid=2,
+      sa_diag_band_skip=False,
       **config_overrides,
   ):
     """Builds a minimal flash-attention operator for dispatch tests."""
@@ -1108,6 +1110,7 @@ class BlockCausalMaskTest(unittest.TestCase):
         sa_qk_diag_skip=sa_qk_diag_skip,
         sa_sv_diag_skip=sa_sv_diag_skip,
         sa_qk_diag_grid=sa_qk_diag_grid,
+        sa_diag_band_skip=sa_diag_band_skip,
         use_tokamax_splash=use_tokamax_splash,
         use_jax_splash=False,
         cost_estimate_flops_fwd=-1,
@@ -1400,9 +1403,40 @@ class BlockCausalMaskTest(unittest.TestCase):
         kw = capture_splash_config(op, q, query)
         if expect_diag_skip:
           self.assertEqual((kw["qk_diag_skip"], kw["sv_diag_skip"], kw["qk_diag_grid"]), (True, True, 4))
+          self.assertNotIn("diag_band_skip", kw)
         else:
           self.assertNotIn("qk_diag_skip", kw)
           self.assertNotIn("sv_diag_skip", kw)
+          self.assertNotIn("diag_band_skip", kw)
+
+        op_band = self._make_flash_op(
+            attention_type=attention_type,
+            context_parallel_size=cp_size,
+            context_parallel_load_balance=load_balanced,
+            use_tokamax_splash=True,
+            sa_qk_diag_skip=True,
+            sa_sv_diag_skip=False,
+            sa_qk_diag_grid=4,
+            sa_diag_band_skip=True,
+            dq_reduction_steps=1,
+        )
+        kw_band = capture_splash_config(op_band, q, query)
+        if expect_diag_skip:
+          self.assertIs(kw_band["diag_band_skip"], True)
+        else:
+          self.assertNotIn("diag_band_skip", kw_band)
+
+    # diag_band_skip is only forwarded when qk_diag_skip is enabled too.
+    op_sv_only = self._make_flash_op(
+        attention_type=AttentionType.GLOBAL,
+        use_tokamax_splash=True,
+        sa_qk_diag_skip=False,
+        sa_sv_diag_skip=True,
+        sa_qk_diag_grid=4,
+        sa_diag_band_skip=True,
+        dq_reduction_steps=1,
+    )
+    self.assertNotIn("diag_band_skip", capture_splash_config(op_sv_only, query, query))
 
   @unittest.skipUnless(
       hasattr(attention_op.tokamax_splash_kernel, "SplashQuantConfig"),
@@ -2328,6 +2362,7 @@ class AttentionTypeResolutionTest(unittest.TestCase):
           sa_qk_diag_skip=True,
           sa_sv_diag_skip=True,
           sa_qk_diag_grid=2,
+          sa_diag_band_skip=False,
           cost_estimate_flops_fwd=-1,
           cost_estimate_flops_bwd=-1,
           dq_reduction_steps=0,
