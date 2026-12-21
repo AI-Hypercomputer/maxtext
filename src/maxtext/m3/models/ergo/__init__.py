@@ -14,6 +14,7 @@
 
 """Amazon Ergo pure-NNX model package for MaxText `m3`."""
 
+from maxtext.m3.models.ergo.ergo_config import ErgoModelConfig
 from maxtext.m3.models.ergo.modeling_ergo import accumulate_moe_lb_stats
 from maxtext.m3.models.ergo.modeling_ergo import apply_ergo_rotary_pos_emb
 from maxtext.m3.models.ergo.modeling_ergo import compute_ergo_inv_freq
@@ -54,6 +55,7 @@ __all__ = [
     "ErgoMLP",
     "ErgoMoE",
     "ErgoModel",
+    "ErgoModelConfig",
     "ErgoOutput",
     "ErgoRMSNorm",
     "ErgoResidualGate",
