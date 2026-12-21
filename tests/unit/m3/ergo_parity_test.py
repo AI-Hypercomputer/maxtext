@@ -35,12 +35,15 @@ if not os.environ.get("TEST_SRCDIR") and str(_SRC_ROOT) not in sys.path:
   sys.path.insert(0, str(_SRC_ROOT))
 
 from absl.testing import absltest  # pylint: disable=wrong-import-position
+from absl.testing import parameterized  # pylint: disable=wrong-import-position
 from flax import nnx  # pylint: disable=wrong-import-position
 import jax  # pylint: disable=wrong-import-position
 import jax.numpy as jnp  # pylint: disable=wrong-import-position
 import ml_dtypes  # pylint: disable=wrong-import-position
 import numpy as np  # pylint: disable=wrong-import-position
 
+from maxtext.m3.infra import remat as m3_remat  # pylint: disable=wrong-import-position
+from maxtext.m3.infra import scan as m3_scan  # pylint: disable=wrong-import-position
 from maxtext.m3.core import sharding as m3_sharding  # pylint: disable=wrong-import-position
 from maxtext.m3.models import ergo as m3_ergo  # pylint: disable=wrong-import-position
 from tests.unit.m3 import ergo_provenance_test as prov  # pylint: disable=wrong-import-position
@@ -174,6 +177,43 @@ def _extract_moe_grads(moe_grad: m3_ergo.ErgoMoE, pfx: str) -> dict[str, np.ndar
   }
 
 
+_DEC_NORMS_AND_GATES = (
+    "input_layernorm",
+    "post_attention_layernorm",
+    "pre_feedforward_layernorm",
+    "post_feedforward_layernorm",
+    "attention_residual_gate",
+    "feedforward_residual_gate",
+)
+
+
+def _assign_decoder_layer_params(
+    layer: m3_ergo.ErgoDecoderLayer, params: Mapping[str, np.ndarray], buffers: Mapping[str, np.ndarray], dt: Any
+) -> None:
+  """Assigns HF decoder layer weights and buffers to `ErgoDecoderLayer`."""
+  _assign_attn_params(layer.self_attn, params, "self_attn.", dt)
+  for attr in _DEC_NORMS_AND_GATES:
+    getattr(layer, attr).weight[...] = jnp.asarray(params[f"{attr}.weight"], dtype=dt)
+  if isinstance(layer.mlp, m3_ergo.ErgoMLP):
+    layer.mlp.up_proj.kernel[...] = jnp.asarray(params["mlp.up_proj.weight"].T, dtype=dt)
+    layer.mlp.down_proj.kernel[...] = jnp.asarray(params["mlp.down_proj.weight"].T, dtype=dt)
+  else:
+    _assign_moe_params(layer.mlp, params, buffers, "mlp.", dt)
+
+
+def _extract_decoder_layer_grads(layer_grad: m3_ergo.ErgoDecoderLayer) -> dict[str, np.ndarray]:
+  """Extracts HF-keyed parameter gradients from an `ErgoDecoderLayer` grad tree."""
+  grads = _extract_attn_grads(layer_grad.self_attn, "self_attn.")
+  for attr in _DEC_NORMS_AND_GATES:
+    grads[f"{attr}.weight"] = np.asarray(getattr(layer_grad, attr).weight[...])
+  if "up_proj" in layer_grad.mlp:
+    grads["mlp.up_proj.weight"] = np.asarray(layer_grad.mlp.up_proj.kernel[...]).T
+    grads["mlp.down_proj.weight"] = np.asarray(layer_grad.mlp.down_proj.kernel[...]).T
+  else:
+    grads.update(_extract_moe_grads(layer_grad.mlp, "mlp."))
+  return grads
+
+
 def _canonicalize_topk(weights: np.ndarray, indices: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
   order = np.argsort(indices, axis=-1)
   return np.take_along_axis(weights, order, axis=-1), np.take_along_axis(indices, order, axis=-1)
@@ -184,7 +224,17 @@ class _M3DisabledConfig:
   use_m3_model: bool = False
 
 
-class ErgoParityTest(absltest.TestCase):
+class _StackHolder(nnx.Module):
+  """Owns an `nnx.Sequential` block stack for standalone infra scan/unscan tests."""
+
+  def __init__(self, seq: nnx.Sequential):
+    self.blocks = seq
+
+  def __call__(self, carry, **kw):
+    return self.blocks(carry, **kw)
+
+
+class ErgoParityTest(parameterized.TestCase):
   """Verifies Ergo m3 config invariants, primitives, attention, and parity."""
 
   def _assert_close(self, cand: Any, ref: np.ndarray, tol: prov.Tolerance, label: str) -> None:
@@ -497,6 +547,33 @@ class ErgoParityTest(absltest.TestCase):
     half = q.shape[-1] // 2
     split_rot = jnp.concatenate([-q[..., half:], q[..., :half]], axis=-1)
     self.assertGreater(float(jnp.max(jnp.abs(m3_ergo.rotate_half_interleaved(q) - split_rot))), 1e-2)
+
+  def _verify_decoder_layer(self, suffix: str) -> None:
+    """Verifies ErgoDecoderLayer forward and backward float32 parity."""
+    comp = f"decoder_layer_{suffix}"
+    layer_idx = int(_load_manifest()["components"][comp]["layer_idx"])
+    params, buffers, inputs, data = _load_component_bundle(comp)
+    cfg = _make_ergo_cfg(prov.COMPONENT_HF_CONFIG, "float32")
+    with (
+        jax.default_matmul_precision("highest"),
+        jax.sharding.set_mesh(m3_sharding.create_mesh(devices=jax.devices()[:1])),
+    ):
+      layer = m3_ergo.ErgoDecoderLayer(cfg, layer_idx, rngs=nnx.Rngs(0))
+      _assign_decoder_layer_params(layer, params, buffers, jnp.float32)
+      hidden = jnp.asarray(inputs["hidden"], dtype=jnp.float32)
+      cot = jnp.asarray(data["out"], dtype=jnp.float32)
+
+      def loss_fn(ly, h_in):
+        out = ly(h_in)[0]
+        return jnp.sum(out * cot), out
+
+      ((_, out_val), (ly_grad, h_grad)) = nnx.jit(nnx.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True))(
+          layer, hidden
+      )
+    self._assert_close(out_val, data["out/out"], _F32_TOL, f"{comp}/out")
+    self._assert_close(h_grad, data["grad/input/hidden"], _F32_TOL, f"{comp}/grad/hidden")
+    for k, g_arr in _extract_decoder_layer_grads(ly_grad).items():
+      self._assert_close(g_arr, data[f"grad/param/{k}"], _F32_TOL, f"{comp}/grad/{k}")
 
   def _verify_moe_block(self, prefix: str, hf_dict: Mapping[str, Any], dt: Any, tol: prov.Tolerance) -> None:
     """Verifies ErgoMoE forward, grads, and router diagnostics parity."""
@@ -821,6 +898,173 @@ class ErgoParityTest(absltest.TestCase):
           bad_moe.experts.post_expert_norm[...] = jnp.ones_like(bad_moe.experts.post_expert_norm[...])
         ok, _ = prov.compare(np.asarray(bad_moe(jnp.asarray(m_in["x"], dtype=jnp.float32))), m_data["out/y"], _F32_TOL)
         self.assertFalse(ok)
+
+  @parameterized.named_parameters(("dense_s", "dense_s"), ("moe_s", "moe_s"), ("moe_g", "moe_g"))
+  def test_decoder_layers_golden_parity(self, suffix: str):
+    with _x64_enabled(False):
+      self._verify_decoder_layer(suffix)
+
+  def _sb_cfg(self) -> m3_ergo.ErgoConfig:
+    return dataclasses.replace(
+        _make_ergo_cfg(prov.COMPONENT_HF_CONFIG, "float32"),
+        num_hidden_layers=12,
+        num_dense_blocks=1,
+        global_attention_every_n_layers=4,
+        sliding_window=4,
+    )
+
+  def _sb_kw(self, cfg, seg_in):
+    pos = jnp.broadcast_to(jnp.arange(seg_in.shape[1], dtype=jnp.int32)[None, :], seg_in.shape)
+    cos, sin = m3_ergo.compute_ergo_rope_tables(
+        pos, m3_ergo.compute_ergo_inv_freq(cfg.head_dim, cfg.rope_theta), jnp.float32
+    )
+    return {"positions": pos, "segment_ids": seg_in, "cos": cos, "sin": sin}
+
+  def _build_sb(self, cfg, idx, m, *, state_np=None, scan=False, remat_pol=None):
+    """Builds a 2-slot `ErgoSuperBlock` `nnx.Sequential` stack with optional scan/remat."""
+    seed = 5 if idx[0] == 0 else 8
+    mod = _StackHolder(
+        nnx.Sequential(
+            *[
+                m3_ergo.ErgoSuperBlock(cfg, base_layer_idx=bi, num_slots=2, mesh=m, rngs=nnx.Rngs(seed + i))
+                for i, bi in enumerate(idx)
+            ]
+        )
+    )
+    if state_np is not None:
+      nnx.update(
+          mod,
+          jax.tree.map(
+              lambda r, p: jax.device_put(jnp.asarray(r), p.sharding) if m.size > 1 else jnp.asarray(r),
+              state_np,
+              nnx.state(mod),
+          ),
+      )
+    if scan:
+      mod = m3_scan.apply_scan(mod, param_scan_axis=cfg.param_scan_axis)
+    return m3_remat.apply_remat(mod, remat_pol) if remat_pol is not None else mod
+
+  def _run_sb(self, cfg, seq_mod, h_in, seg_in, *, c_in=None):
+    """Runs jitted forward or `value_and_grad` over a super-block stack."""
+    b_kw = self._sb_kw(cfg, seg_in)
+
+    def _fwd(m, h):
+      h = m3_sharding.DefaultSharding().constrain(h, "decoder_in", ("batch", "norm_length", "embed"))
+      co = m(m3_ergo.ErgoSuperBlockCarry(h, m3_ergo.init_moe_lb_stats(cfg.num_experts)), **b_kw)
+      return co.hidden_states, m3_ergo.finalize_moe_lb_loss(co.lb_stats, cfg.num_experts)
+
+    if c_in is None:
+      return nnx.jit(_fwd)(seq_mod, h_in)
+
+    def _loss(m, h, c):
+      y, lb = _fwd(m, h)
+      return jnp.mean(y * c) + 0.01 * lb, (y, lb)
+
+    return nnx.jit(nnx.value_and_grad(_loss, argnums=(0, 1), has_aux=True))(seq_mod, h_in, c_in)
+
+  def _sb_inputs(self, cfg, bsz=2):
+    rng = np.random.default_rng(29)
+    h_np = rng.standard_normal((bsz, 4, cfg.hidden_size)).astype(np.float32)
+    return (
+        h_np,
+        rng.standard_normal(h_np.shape).astype(np.float32),
+        np.tile(np.array([[1, 1, 2, 0], [1, 2, 2, 0]], dtype=np.int32), (bsz // 2, 1)),
+    )
+
+  @parameterized.named_parameters(("scan", False), ("remat", True))
+  def test_superblock_scan_and_remat_parity(self, with_remat: bool):
+    cfg = self._sb_cfg()
+    h_np, cot_np, seg_np = self._sb_inputs(cfg)
+    one_dev = m3_sharding.create_mesh(devices=jax.devices()[:1])
+    remat_pol = m3_remat.resolve_policy(dataclasses.replace(cfg, remat_policy="full")) if with_remat else None
+    with jax.default_matmul_precision("highest"), jax.sharding.set_mesh(one_dev):
+      h_1, c_1, seg_1 = jnp.asarray(h_np), jnp.asarray(cot_np), jnp.asarray(seg_np)
+      seq_plain = self._build_sb(cfg, (0, 4, 8), one_dev)
+      plain_np = jax.tree.map(np.asarray, nnx.state(seq_plain))
+      cand = self._build_sb(cfg, (0, 4, 8), one_dev, state_np=plain_np, scan=True, remat_pol=remat_pol)
+      self.assertIsInstance(cand.blocks, nnx.Sequential)
+      self.assertEqual((cand.blocks.layers[0].num_layers, cand.blocks.layers[1].num_layers), (1, 2))
+      self.assertIsInstance(cand.blocks.layers[1], m3_scan.ScannedLayers)
+      if with_remat:
+        self.assertIsNotNone(cand.blocks.layers[1].remat)
+      else:
+        b_kw = self._sb_kw(cfg, seg_1)
+        carry_1 = m3_ergo.ErgoSuperBlockCarry(h_1, m3_ergo.init_moe_lb_stats(cfg.num_experts))
+        self.assertIn("scan[", str(jax.make_jaxpr(lambda m: m(carry_1, **b_kw))(cand)))
+        jax.tree.map(
+            lambda a, b: np.testing.assert_array_equal(np.asarray(a), np.asarray(b)),
+            nnx.state(m3_scan.unscan(cand, self._build_sb(cfg, (0, 4, 8), one_dev))),
+            nnx.state(seq_plain),
+        )
+      ((_, (y_pl, lb_pl)), (g_pl, hx_pl)) = self._run_sb(cfg, seq_plain, h_1, seg_1, c_in=c_1)
+      ((_, (y_c, lb_c)), (g_c, hx_c)) = self._run_sb(cfg, cand, h_1, seg_1, c_in=c_1)
+      for a, b in ((y_c, y_pl), (lb_c, lb_pl), (hx_c, hx_pl)):
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-4, rtol=1e-4)
+      g_sc = self._build_sb(cfg, (0, 4, 8), one_dev, scan=True)
+      nnx.update(g_sc, g_c)
+      g_un = nnx.state(m3_scan.unscan(g_sc, self._build_sb(cfg, (0, 4, 8), one_dev)), nnx.Param)
+      jax.tree.map(
+          lambda a, b: np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-4, rtol=1e-4), g_un, g_pl
+      )
+
+  def test_superblock_forward_unrolled_parity(self):
+    cfg = self._sb_cfg()
+    h_np, _, seg_np = self._sb_inputs(cfg)
+    one_dev = m3_sharding.create_mesh(devices=jax.devices()[:1])
+    with jax.default_matmul_precision("highest"), jax.sharding.set_mesh(one_dev):
+      h_1, seg_1 = jnp.asarray(h_np), jnp.asarray(seg_np)
+      b0 = m3_ergo.ErgoSuperBlock(cfg, base_layer_idx=0, mesh=one_dev, rngs=nnx.Rngs(5))
+      b_kw = self._sb_kw(cfg, seg_1)
+      forced_1 = jnp.zeros((2, 4, cfg.num_experts_per_tok), dtype=jnp.int32)
+      c0_in = m3_ergo.ErgoSuperBlockCarry(h_1, m3_ergo.init_moe_lb_stats(cfg.num_experts))
+      _, aux0 = nnx.jit(
+          lambda b, c, f: b.forward_unrolled(
+              c, forced_topk_indices={1: f}, return_router_diagnostics=True, layer_offset=0, **b_kw
+          )
+      )(b0, c0_in, forced_1)
+      np.testing.assert_array_equal(np.asarray(aux0["router_topk_indices"][1]), np.asarray(forced_1))
+      self.assertEqual(sorted(aux0["router_logits"].keys()), [1, 2, 3])
+      y_unroll = nnx.jit(lambda b, c: b.forward_unrolled(c, **b_kw)[0].hidden_states)(b0, c0_in)
+      y_blk = nnx.jit(lambda b, c: b(c, **b_kw).hidden_states)(b0, c0_in)
+      np.testing.assert_allclose(np.asarray(y_unroll), np.asarray(y_blk), atol=1e-5, rtol=1e-5)
+      with self.assertRaisesRegex(ValueError, "dense layer 0"):
+        b0.forward_unrolled(c0_in, positions=b_kw["positions"], forced_topk_indices={0: forced_1}, layer_offset=0)
+
+  @parameterized.named_parameters(
+      ("fsdp2_tensor2", {"fsdp": 2, "tensor": 2}, 2, True),
+      ("tensor2_context2", {"tensor": 2, "context": 2}, 2, False),
+      ("fsdp2_expert2", {"fsdp": 2, "expert": 2}, 4, False),
+  )
+  def test_superblock_explicit_mesh_parity(self, exp_ici, bsz: int, use_remat: bool):
+    cfg = self._sb_cfg()
+    shd_cfg = dataclasses.replace(cfg, sparse_matmul=True, use_tokamax_gmm=True, use_gmm_v2=True)
+    h_np, cot_np, seg_np = self._sb_inputs(cfg, bsz=bsz)
+    one_dev = m3_sharding.create_mesh(devices=jax.devices()[:1])
+    remat_pol = m3_remat.resolve_policy(dataclasses.replace(cfg, remat_policy="full"))
+    with jax.default_matmul_precision("highest"), jax.sharding.set_mesh(one_dev):
+      ref2 = self._build_sb(cfg, (4, 8), one_dev)
+      ref2_np = jax.tree.map(np.asarray, nnx.state(ref2))
+      ((_, (y_r2, lb_r2)), (_, hx_r2)) = self._run_sb(
+          cfg, ref2, jnp.asarray(h_np), jnp.asarray(seg_np), c_in=jnp.asarray(cot_np)
+      )
+      y_r2_np, lb_r2_np, hx_r2_np = np.asarray(y_r2), np.asarray(lb_r2), np.asarray(hx_r2)
+
+    exp_mesh = m3_sharding.create_mesh(ici=exp_ici, devices=jax.devices()[:4], explicit=True)
+    with jax.default_matmul_precision("highest"), jax.set_mesh(exp_mesh):
+      ns = jax.sharding.NamedSharding(exp_mesh, jax.sharding.PartitionSpec())
+      h_e, c_e, seg_e = (jax.device_put(jnp.asarray(a), ns) for a in (h_np, cot_np, seg_np))
+      exp_scan = self._build_sb(shd_cfg, (4, 8), exp_mesh, state_np=ref2_np, scan=True)
+      self.assertIsInstance(exp_scan.blocks, m3_scan.ScannedLayers)
+      self.assertEqual(exp_scan.blocks.num_layers, 2)
+      vg_cand, fwd_cand = (
+          (self._build_sb(shd_cfg, (4, 8), exp_mesh, state_np=ref2_np, scan=True, remat_pol=remat_pol), exp_scan)
+          if use_remat
+          else (exp_scan, self._build_sb(shd_cfg, (4, 8), exp_mesh, state_np=ref2_np))
+      )
+      ((_, (y_e, lb_e)), (_, hx_e)) = self._run_sb(cfg, vg_cand, h_e, seg_e, c_in=c_e)
+      y_f, lb_f = self._run_sb(cfg, fwd_cand, h_e, seg_e)
+      for got_a, ref_a in ((y_e, y_r2_np), (lb_e, lb_r2_np), (hx_e, hx_r2_np), (y_f, y_r2_np), (lb_f, lb_r2_np)):
+        np.testing.assert_allclose(np.asarray(got_a), ref_a, atol=1e-4, rtol=1e-4)
 
 
 if __name__ == "__main__":
