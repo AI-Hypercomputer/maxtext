@@ -186,11 +186,23 @@ class TransformConfig(_FrozenConfig):
   quantization: QuantizationType = Field(QuantizationType.NONE, description="Post-construction quantization recipe.")
   optimizer_memory_host_offload: bool = Field(False, description="Offload optimizer state to host RAM.")
   parameter_memory_host_offload: bool = Field(False, description="Offload parameters to pinned host RAM.")
+  decoder_layer_input: Literal["device", "offload", "remat"] = Field(
+      "device",
+      description="Where decoder_layer_input activations live across layers ('device', 'offload', or 'remat').",
+  )
+  prefetch_fsdp_fp8_weights: bool = Field(
+      False,
+      description="Prefetch quantized FP8 weights under prefetch_fsdp_weights (unsupported on m3; fails closed).",
+  )
   prefetch_fsdp_weights: bool = Field(
       False,
       description=(
-          "Overlap next scanned layer's FSDP weight all-gather with current layer compute"
-          " (requires scan_layers=True and non-'none' remat_policy)."
+          "Overlap next scanned layer's FSDP weight all-gather with current layer compute (requires"
+          " scan_layers=True and non-'none' remat_policy). Known limitation: remat_policy='minimal_offloaded'"
+          " and offloaded custom activation residuals compile and match numerics via pinned-host stack streaming,"
+          " but synchronous host-stack updates stall on TPU7x (~3.34x slower than unprefetched minimal_offloaded),"
+          " and decoder_layer_input='offload' incurs forward host-stack writes; pair with remat_policy='full' and"
+          " decoder_layer_input='device' for peak throughput."
       ),
   )
   prefetch_fsdp_defer_grad_reduce_scatter: bool = Field(
@@ -200,6 +212,12 @@ class TransformConfig(_FrozenConfig):
           " reduce-scatter to the next layer's backward step (extra HBM for one layer of unreduced grads)."
       ),
   )
+
+  @field_validator("decoder_layer_input", mode="before")
+  @classmethod
+  def _normalize_decoder_layer_input(cls, value: Any) -> str:
+    """Normalizes enum, case, and whitespace variants before Literal validation."""
+    return str(getattr(value, "value", value)).strip().lower()
 
   @model_validator(mode="after")
   def _validate_prefetch_remat(self) -> "TransformConfig":
