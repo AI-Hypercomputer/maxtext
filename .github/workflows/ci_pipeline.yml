@@ -247,7 +247,7 @@ jobs:
       !cancelled() &&
       needs.analyze_code_changes.result == 'success' &&
       needs.analyze_code_changes.outputs.run_tests == 'true'
-    runs-on: linux-x86-n4-16-buildkit
+    runs-on: linux-x86-n4-16
     container: us-docker.pkg.dev/artifact-foundry-prod/docker-3p-trusted/google/cloud-sdk:528.0.0
     timeout-minutes: 15
     outputs:
@@ -260,8 +260,8 @@ jobs:
       gpu_pre_train_image: ${{ steps.resolve.outputs.gpu_pre_train_image }}
       gpu_pre_train_tag: ${{ steps.resolve.outputs.gpu_pre_train_tag }}
       gpu_pre_train_missing: ${{ steps.resolve.outputs.gpu_pre_train_missing }}
-      # The fork and bot guard, in one place rather than on each build job.
-      can_build: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.fork == false && github.actor != 'dependabot[bot]') }}
+      # Only non-PR runs on the upstream repo build and push shared dependency images; other runs reuse cached images or fall back to venv installs.
+      can_build: ${{ github.repository == 'AI-Hypercomputer/maxtext' && github.event_name != 'pull_request' && github.event_name != 'pull_request_target' }}
     steps:
       - name: Configure Docker
         run: gcloud auth configure-docker us-docker.pkg.dev -q
@@ -325,12 +325,7 @@ jobs:
       !cancelled() &&
       needs.resolve_deps_images.outputs.tpu_pre_train_missing == 'true' &&
       needs.resolve_deps_images.outputs.can_build == 'true' &&
-      (needs.analyze_code_changes.outputs.run_pretrain_tests == 'true' ||
-      (needs.analyze_code_changes.outputs.run_heavy_tests == 'true' &&
-        (github.event_name != 'pull_request' ||
-          needs.analyze_code_changes.outputs.is_scheduled_run == 'true' ||
-          needs.analyze_code_changes.outputs.run_tpu7x_tests == 'true' ||
-          needs.analyze_code_changes.outputs.run_pathways_tests == 'true')))
+      (needs.analyze_code_changes.outputs.run_pretrain_tests == 'true' || needs.analyze_code_changes.outputs.run_heavy_tests == 'true')
     uses: ./.github/workflows/build_deps_image.yml
     with:
       repository_name: maxtext-test-images
@@ -348,11 +343,7 @@ jobs:
       !cancelled() &&
       needs.resolve_deps_images.outputs.tpu_post_train_missing == 'true' &&
       needs.resolve_deps_images.outputs.can_build == 'true' &&
-      (needs.analyze_code_changes.outputs.run_cpu_posttrain_tests == 'true' ||
-      (needs.analyze_code_changes.outputs.run_heavy_tests == 'true' &&
-        (github.event_name != 'pull_request' ||
-          needs.analyze_code_changes.outputs.is_scheduled_run == 'true' ||
-          needs.analyze_code_changes.outputs.run_tpu7x_tests == 'true')))
+      (needs.analyze_code_changes.outputs.run_cpu_posttrain_tests == 'true' || needs.analyze_code_changes.outputs.run_heavy_tests == 'true')
     uses: ./.github/workflows/build_deps_image.yml
     with:
       repository_name: maxtext-test-images

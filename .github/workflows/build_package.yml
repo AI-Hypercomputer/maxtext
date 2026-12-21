@@ -36,9 +36,8 @@ permissions:
 jobs:
   build_and_upload:
     name: Build Wheel
-    runs-on: linux-x86-n4-16-buildkit
+    runs-on: ubuntu-latest
     timeout-minutes: 15
-    container: python:3.12-slim-trixie
     outputs:
       maxtext_sha: ${{ steps.vars.outputs.maxtext_sha }}
       image_date: ${{ steps.vars.outputs.image_date }}
@@ -58,12 +57,11 @@ jobs:
           MAXTEXT_SHA="$MAXTEXT_SHA_INPUT"
           echo "maxtext_sha=${MAXTEXT_SHA}" >> "$GITHUB_OUTPUT"
           echo "image_date=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
-      - name: Install build tools
-        run: |
-          if ! command -v curl >/dev/null 2>&1; then
-            apt-get update -y && apt-get install -y --no-install-recommends curl ca-certificates
-          fi
-          python -m pip install --no-cache-dir uv
+      - name: Install uv and set the Python version
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          python-version: '3.12'
+          enable-cache: false
       - name: Set up Syft
         id: download_syft
         uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0

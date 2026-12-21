@@ -46,6 +46,10 @@ permissions:
 jobs:
   e2e_airflow_tests:
     name: E2E Airflow Tests
+    if: >-
+      github.repository == 'AI-Hypercomputer/maxtext' &&
+      github.event_name != 'pull_request' &&
+      github.event_name != 'pull_request_target'
     runs-on: linux-x86-n4-16-buildkit
     container: google/cloud-sdk:524.0.0
     steps:

@@ -98,7 +98,7 @@ jobs:
   tag_docker_image:
     name: Promote Docker Image
     needs: handle_result
-    if: needs.handle_result.result == 'success'
+    if: github.repository == 'AI-Hypercomputer/maxtext' && needs.handle_result.result == 'success'
     runs-on: linux-x86-n4-16-buildkit
     container: us-docker.pkg.dev/artifact-foundry-prod/docker-3p-trusted/google/cloud-sdk:528.0.0
     steps:

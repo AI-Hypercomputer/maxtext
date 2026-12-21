@@ -106,6 +106,10 @@ permissions:
 jobs:
   build:
     name: Build Dependencies Image
+    if: >-
+      github.repository == 'AI-Hypercomputer/maxtext' &&
+      github.event_name != 'pull_request' &&
+      github.event_name != 'pull_request_target'
     runs-on: linux-x86-n4-16-buildkit
     container: us-docker.pkg.dev/artifact-foundry-prod/docker-3p-trusted/google/cloud-sdk:528.0.0
     # Outer job cap matches GitHub's 6h default; the caller-configurable cap is

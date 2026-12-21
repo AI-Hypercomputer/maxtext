@@ -84,7 +84,7 @@ jobs:
   tag_verification_gate:
     name: Verify Release Candidate Docker Images
     needs: get_maxtext_sha
-    if: ${{ inputs.mode != 'force-publish' }}
+    if: github.repository == 'AI-Hypercomputer/maxtext' && inputs.mode != 'force-publish'
     runs-on: linux-x86-n4-16-buildkit
     container: us-docker.pkg.dev/artifact-foundry-prod/docker-3p-trusted/google/cloud-sdk:528.0.0
     strategy:
@@ -253,7 +253,7 @@ jobs:
   promote_docker_images:
     name: Promote ${{ matrix.name }} Docker Image
     needs: [get_maxtext_sha, publish_to_pypi]
-    if: ${{ inputs.mode != 'force-publish' }}
+    if: github.repository == 'AI-Hypercomputer/maxtext' && inputs.mode != 'force-publish'
     runs-on: linux-x86-n4-16-buildkit
     container: us-docker.pkg.dev/artifact-foundry-prod/docker-3p-trusted/google/cloud-sdk:528.0.0
     strategy:
