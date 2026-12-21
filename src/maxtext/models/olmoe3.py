@@ -528,12 +528,16 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
       local_rows: int,
       truncate_fn,
   ):
-    """Derives write/read mamba state slot ids from block_tables when mamba_state_indices is absent."""
+    """Derives write/read/checkpoint mamba state slot ids from block_tables when mamba_state_indices is absent."""
     block_tables = attention_metadata.block_tables
     max_reqs_per_dp = attention_metadata.seq_lens.shape[0] // dp_size
     num_blocks_per_req = block_tables.shape[0] // (max_reqs_per_dp * dp_size)
-    block_tables_2d = jnp.reshape(block_tables, (max_reqs_per_dp * dp_size, num_blocks_per_req))
-    block_tables_sliced = truncate_fn(block_tables_2d, padded_num_reqs_per_dp, dp_size)
+    del truncate_fn
+    block_tables_3d = jnp.reshape(block_tables, (dp_size, max_reqs_per_dp, num_blocks_per_req))
+    block_tables_sliced = jnp.reshape(
+        block_tables_3d[:, :padded_num_reqs_per_dp, :],
+        (dp_size * padded_num_reqs_per_dp, num_blocks_per_req),
+    )
 
     query_start_loc_reshaped = jnp.reshape(query_start_loc, (dp_size, padded_num_reqs_per_dp + 1))
     query_lens = jnp.reshape(query_start_loc_reshaped[:, 1:] - query_start_loc_reshaped[:, :-1], (-1,))
@@ -545,7 +549,26 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
 
     write_state_indices = jnp.clip(block_tables_sliced[batch_idx, write_col], 0, local_rows - 1)
     read_state_indices = jnp.clip(block_tables_sliced[batch_idx, read_col], 0, local_rows - 1)
-    return write_state_indices.astype(jnp.int32), read_state_indices.astype(jnp.int32)
+
+    ckpt_col = jnp.maximum(write_col - 1, 0)
+    raw_ckpt_slot = jnp.where(write_col > 0, block_tables_sliced[batch_idx, ckpt_col], 0)
+    ckpt_pos = write_col * mamba_block_size
+    ckpt_offset = ckpt_pos - num_computed
+    has_ckpt = (
+        (write_col > 0)
+        & (raw_ckpt_slot > 0)
+        & (raw_ckpt_slot != write_state_indices)
+        & (ckpt_offset > 0)
+        & (ckpt_offset < query_lens)
+    )
+    ckpt_state_indices = jnp.where(has_ckpt, jnp.clip(raw_ckpt_slot, 0, local_rows - 1), 0)
+    ckpt_offsets = jnp.where(has_ckpt, ckpt_offset, 0)
+    return (
+        write_state_indices.astype(jnp.int32),
+        read_state_indices.astype(jnp.int32),
+        ckpt_state_indices.astype(jnp.int32),
+        ckpt_offsets.astype(jnp.int32),
+    )
 
   def _paged_kda_forward(
       self,
@@ -621,8 +644,10 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
     if getattr(attention_metadata, "mamba_state_indices", None) is not None:
       state_indices = truncate_fn(attention_metadata.mamba_state_indices.astype(jnp.int32), padded_num_reqs_per_dp, dp_size)
       read_state_indices = state_indices
+      ckpt_state_indices = jnp.zeros_like(state_indices)
+      ckpt_offsets = jnp.zeros_like(state_indices)
     else:
-      state_indices, read_state_indices = self._mamba_block_table_slots(
+      state_indices, read_state_indices, ckpt_state_indices, ckpt_offsets = self._mamba_block_table_slots(
           attention_metadata,
           seq_lens,
           query_start_loc,
@@ -658,6 +683,8 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
         rs_idx,
         dist,
         s_lens,
+        ckpt_s_idx,
+        ckpt_offs,
     ):
       qkv = jnp.concatenate([q_loc, k_loc, v_loc], axis=-1)
       conv_w = jnp.concatenate([qc_loc, kc_loc, vc_loc], axis=0)
@@ -741,13 +768,18 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
           has_init = s_lens[r] > q_len
           r_slot = jnp.clip(rs_idx[r], 0, num_blocks - 1)
           w_slot = jnp.clip(s_idx[r], 0, num_blocks - 1)
+          ckpt_slot = jnp.clip(ckpt_s_idx[r], 0, num_blocks - 1)
+          ckpt_off = ckpt_offs[r]
+          has_ckpt = ckpt_slot > 0
 
           c_init = jnp.where(has_init, cs_cur[r_slot], jnp.zeros((conv_k - 1, dim_loc), conv_dtype))
           r_init = jnp.where(has_init, rs_cur[r_slot].astype(jnp.float32), jnp.zeros((h_loc, dk, dv), jnp.float32))
 
           def _chunk_body(ch_carry):
-            offset, c_st, r_st, o_buf = ch_carry
-            valid_len = jnp.minimum(c, q_len - offset)
+            offset, c_st, r_st, c_ckpt, r_ckpt, o_buf = ch_carry
+            rem_len = jnp.minimum(c, q_len - offset)
+            crosses_ckpt = has_ckpt & (ckpt_off > offset) & (ckpt_off < offset + rem_len)
+            valid_len = jnp.where(crosses_ckpt, ckpt_off - offset, rem_len)
             valid = c_idx < valid_len
 
             x_c = jax.lax.dynamic_slice(qkv_pad, (q_start + offset, 0), (c, dim_loc))
@@ -808,10 +840,25 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
             y_flat = y_ch.transpose(1, 0, 2).reshape(c, v_dim_loc).astype(out_dtype)
             w_tok = jnp.where(valid, q_start + offset + c_idx, n_tok)
             o_buf = o_buf.at[w_tok].set(y_flat, mode="drop")
-            return offset + c, c_st_next, r_st_next, o_buf
+            next_offset = offset + valid_len
+            at_ckpt = has_ckpt & (next_offset == ckpt_off)
+            c_ckpt_next = jnp.where(at_ckpt, c_st_next, c_ckpt)
+            r_ckpt_next = jnp.where(at_ckpt, r_st_next, r_ckpt)
+            return next_offset, c_st_next, r_st_next, c_ckpt_next, r_ckpt_next, o_buf
 
-          _, c_final, r_final, out_cur = jax.lax.while_loop(
-              lambda ch: ch[0] < q_len, _chunk_body, (jnp.int32(0), c_init, r_init, out_cur)
+          _, c_final, r_final, c_ckpt_final, r_ckpt_final, out_cur = jax.lax.while_loop(
+              lambda ch: ch[0] < q_len,
+              _chunk_body,
+              (jnp.int32(0), c_init, r_init, c_init, r_init, out_cur),
+          )
+          cs_cur = jax.lax.cond(
+              (q_len > 0) & has_ckpt, lambda arr: arr.at[ckpt_slot].set(c_ckpt_final), lambda arr: arr, cs_cur
+          )
+          rs_cur = jax.lax.cond(
+              (q_len > 0) & has_ckpt,
+              lambda arr: arr.at[ckpt_slot].set(r_ckpt_final.astype(state_dtype)),
+              lambda arr: arr,
+              rs_cur,
           )
           cs_cur = jax.lax.cond(q_len > 0, lambda arr: arr.at[w_slot].set(c_final), lambda arr: arr, cs_cur)
           rs_cur = jax.lax.cond(
@@ -847,6 +894,8 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
         read_state_indices,
         attention_metadata.request_distribution,
         seq_lens,
+        ckpt_state_indices,
+        ckpt_offsets,
     )
 
     if self.mesh is not None and (dp_size > 1 or tp_size > 1):
@@ -868,6 +917,8 @@ class OLMoE3KimiDeltaAttention(nnx.Module):
           PartitionSpec(attn_data),  # read_state_indices
           PartitionSpec(attn_data),  # distribution
           PartitionSpec(attn_data),  # seq_lens
+          PartitionSpec(attn_data),  # ckpt_state_indices
+          PartitionSpec(attn_data),  # ckpt_offsets
       )
       out_specs = (
           (
