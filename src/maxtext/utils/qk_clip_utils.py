@@ -87,7 +87,7 @@ def _scale_from_max_logits(max_logits_batch, tau, *, preserve_scan_axis: bool = 
   start_axis = 1 if preserve_scan_axis else 0
   axes = tuple(range(start_axis, max_logits_batch.ndim - 1))
   s_max = jnp.max(max_logits_batch, axis=axes) if axes else max_logits_batch
-  return jnp.minimum(1.0, tau / (s_max + 1e-6))
+  return jnp.where(s_max > tau, tau / jnp.maximum(s_max, 1e-6), 1.0)
 
 
 def _resolve_scan_axis(param, max_logits_batch, config, param_var=None):
