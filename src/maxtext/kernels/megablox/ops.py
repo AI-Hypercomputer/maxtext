@@ -713,13 +713,39 @@ def _require_upstream_kwargs(names, *fns: Any) -> None:
     raise NotImplementedError(f"Upstream Tokamax gmm_v2 / gmm_fuser lacks {missing} (requires tokamax > 0.0.18).")
 
 
+def _require_native_fp8_matmul_support(op_name: str, *, k_dim: int | None = None) -> None:
+  """Fails fast if the active TPU target does not support native `float8_e4m3fn x float8_e4m3fn` matmuls."""
+  try:
+    tpu_info = pltpu.get_tpu_info()
+  except ValueError:
+    return  # CPU unit tests without an abstract TPU mesh do not expose TPU info.
+  if not tpu_info.is_matmul_supported(jnp.float8_e4m3fn, jnp.float8_e4m3fn):
+    raise NotImplementedError(
+        f"{op_name} requires TPU hardware with native float8_e4m3fn x float8_e4m3fn matmul support (e.g. TPU7x), "
+        f"but target TPU {getattr(tpu_info, 'chip_version', tpu_info)!r} does not support it."
+    )
+  mxu_cols = getattr(tpu_info, "mxu_column_size", None)
+  if k_dim is not None and mxu_cols is not None and k_dim < mxu_cols:
+    raise ValueError(
+        f"{op_name} native FP8 forward requires contracting dim K >= {mxu_cols} (TPU MXU column size), got {k_dim}."
+    )
+
+
 def _fp8_rhs_scale(rhs: quantizations.Fp8SteWeight) -> jnp.ndarray:
   """The `[G, 1, N]` scale of an `Fp8SteWeight` as Tokamax `gmm_v2`'s `[G, 1, 1, N]` float32 `rhs_scale`."""
   return rhs.scale[:, :, None, :].astype(jnp.float32)
 
 
-def _fp8_rhs_kwargs(rhs: quantizations.Fp8SteWeight) -> dict[str, Any]:
+def _fp8_rhs_kwargs(rhs: quantizations.Fp8SteWeight, *, op_name: str = "gmm") -> dict[str, Any]:
   """Static upstream Tokamax `gmm_v2` kwargs (incl. `maybe_quantize_lhs`) for an `Fp8SteWeight` rhs."""
+  if rhs.native:
+    _require_native_fp8_matmul_support(op_name, k_dim=int(rhs.shape[1]))
+    return {
+        "maybe_quantize_lhs": True,
+        "lhs_quant_block_size": 0,
+        "lhs_f32_scale": True,
+        "acc_dtype": jnp.dtype(jnp.float32),
+    }
   return {"maybe_quantize_lhs": False, "dequant_rhs_in_vmem": True, "rhs_dequant_dtype": jnp.dtype(rhs.dtype)}
 
 
@@ -1074,7 +1100,10 @@ def _fwd_run_tokamax_v2(
   fp8_kwargs: dict[str, Any] = {}
 
   if isinstance(rhs, quantizations.Fp8SteWeight):
-    rhs_operand, rhs_scale, fp8_kwargs = rhs.codes, _fp8_rhs_scale(rhs), _fp8_rhs_kwargs(rhs)
+    rhs_operand, rhs_scale = rhs.codes, _fp8_rhs_scale(rhs)
+    fp8_kwargs = _fp8_rhs_kwargs(rhs, op_name="gmm")
+    if rhs.native and isinstance(lhs, qpl.QArray):
+      raise NotImplementedError("Native FP8 rhs cannot be paired with a pre-quantized QArray lhs.")
   elif isinstance(rhs, qpl.QArray):
     rhs_operand = rhs.qvalue
     rhs_scale = _fwd_prepare_rhs_scale(rhs)
@@ -1678,6 +1707,7 @@ def _dlhs_run_tokamax_v2(
   rhs_contract_scale = None
   if (
       isinstance(rhs, quantizations.Fp8SteWeight)
+      and rhs.vmem_dlhs
       and not out_is_3d
       and dlhs_lhs.ndim == 2
       and not is_qarray_dout
@@ -2276,7 +2306,7 @@ def _call_gmm_silu(
   fuser, up_gmm, _, fusion = _require_upstream_multi_output_fuser()
   extra_static = None
   if isinstance(rhs, quantizations.Fp8SteWeight):
-    fp8_kwargs = _fp8_rhs_kwargs(rhs)
+    fp8_kwargs = _fp8_rhs_kwargs(rhs, op_name="gmm_silu")
     _require_upstream_kwargs(fp8_kwargs, getattr(up_gmm, "gmm_v2", None), getattr(fuser, "gmm_v2_fusible", None))
     extra_static = tuple(sorted(fp8_kwargs.items()))
   fn = _jitted_fused_gmm_silu(
@@ -2655,8 +2685,10 @@ def gmm_dswiglu_bwd(
 
   out_dtype = jnp.dtype(preferred_element_type)
   rhs_contract_scale = None
-  if isinstance(wo, quantizations.Fp8SteWeight) and _can_use_rhs_contract_scale(
-      use_dlhs_transpose_rhs, False, (*tiling[:5], mlp_dim, *tiling[6:]), wo.codes.shape
+  if (
+      isinstance(wo, quantizations.Fp8SteWeight)
+      and wo.vmem_dlhs
+      and _can_use_rhs_contract_scale(use_dlhs_transpose_rhs, False, (*tiling[:5], mlp_dim, *tiling[6:]), wo.codes.shape)
   ):
     _require_upstream_kwargs(
         ("rhs_contract_scale", "rhs_dequant_dtype"),

@@ -1382,6 +1382,20 @@ def fp8_fake_quant_hoist_mode(config) -> str:
 FP8_GATHER_MODES = ("gather8", "gather8_vmem")
 
 
+def fp8_native_fwd_k_splits(mesh_shape, wi_pspec, wo_pspec, num_moe_emb_chunks: int) -> list[str]:
+  """Returns descriptions of any K-dim splits seen by the expert `shard_map` (empty means unsplit K)."""
+  splits = []
+  for name, dim, pspec in (("wi", "embed", wi_pspec), ("wo", "MoE MLP", wo_pspec)):
+    k_axis = quantizations.pspec3(pspec)[1] if pspec is not None else None
+    axes = [axis for axis in mesh_axes_for_dim(k_axis) if mesh_shape.get(axis, 1) > 1] if k_axis is not None else []
+    if axes:
+      degree = math.prod(mesh_shape[axis] for axis in axes)
+      splits.append(f"{name}'s K ({dim} dim) sharded {degree}-way over {tuple(axes)}")
+  if num_moe_emb_chunks > 0:
+    splits.append(f"wi's K in num_moe_emb_chunks={num_moe_emb_chunks} chunks")
+  return splits
+
+
 # Attached by the decoder's layer scan for the duration of one layer call to every eligible RoutedMoE in the layer:
 # {weight name: that layer's per-channel absmax}, sliced by jax.lax.scan from `stacked_fp8_fake_quant_absmax`.
 # Removed before the scan splits the layer's state so graphdef and scanned state stay unchanged.
@@ -8067,10 +8081,24 @@ class RoutedMoE(nnx.Module):
         and fp8_fake_quant_at_gather is not None
         and self.config.hardware != "cpu"
     )
-    if use_in_vmem_fp8_dequant:
+    use_fp8_native_fwd = bool(getattr(self.config, "moe_fp8_native_fwd", False)) and fp8_fake_quant_at_gather is not None
+    if use_fp8_native_fwd:
+      if k_splits := fp8_native_fwd_k_splits(self.mesh.shape, w0_in_pspec, wo_in_pspec, self.config.num_moe_emb_chunks):
+        raise ValueError(
+            "moe_fp8_native_fwd=True quantizes each activation row with one scale over the whole K dim of the"
+            f" forward GMMs, but here: {'; '.join(k_splits)}."
+        )
+    use_ste_weight = use_fp8_native_fwd or use_in_vmem_fp8_dequant
+    if use_ste_weight:
 
       def _ste_spec(spec, kernel):
-        return spec if kernel is None else quantizations.Fp8SteWeight.pspec(spec, dtype=jnp.dtype(kernel.dtype))
+        return (
+            spec
+            if kernel is None
+            else quantizations.Fp8SteWeight.pspec(
+                spec, dtype=jnp.dtype(kernel.dtype), native=use_fp8_native_fwd, vmem_dlhs=use_in_vmem_fp8_dequant
+            )
+        )
 
       in_specs = in_specs._replace(
           w0=_ste_spec(in_specs.w0, w0_kernel),
@@ -8770,7 +8798,13 @@ class RoutedMoE(nnx.Module):
           return g
 
         return quantizations.dequantize_weight_codes_ste(
-            master_weight, codes, scale, grad_transform=_grad_transform, in_vmem=use_in_vmem_fp8_dequant
+            master_weight,
+            codes,
+            scale,
+            grad_transform=_grad_transform,
+            in_vmem=use_ste_weight,
+            native=use_fp8_native_fwd,
+            vmem_dlhs=use_in_vmem_fp8_dequant,
         )
 
       w0_kernel, w1_kernel, wo_kernel = (
@@ -10717,6 +10751,12 @@ class RoutedMoE(nnx.Module):
       if wo_absmax is not None and cfg.sparse_matmul and fp8_fake_quant_hoist_mode(cfg) in FP8_GATHER_MODES:
         fp8_fake_quant_at_gather = (w0_absmax, w1_absmax, wo_absmax)
       else:
+        if getattr(cfg, "moe_fp8_native_fwd", False):
+          raise ValueError(
+              "moe_fp8_native_fwd=True needs the gather8 absmax that the decoder's layer scan attaches"
+              " (stacked_fp8_fake_quant_absmax); this RoutedMoE call has none (unscanned layers, KV-cache decode,"
+              " or a Qwix-intercepted call), so it would silently run fake QAT instead of the FP8 forward."
+          )
         w0_kernel = quantizations.fake_quantize_weight_per_channel(w0_kernel, absmax=w0_absmax)
         if w1_kernel is not None:  # None when the fused wi travels whole as w0_kernel
           w1_kernel = quantizations.fake_quantize_weight_per_channel(w1_kernel, absmax=w1_absmax)

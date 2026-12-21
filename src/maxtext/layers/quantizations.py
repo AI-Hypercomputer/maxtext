@@ -364,21 +364,34 @@ def pspec3(pspec):
   return jax.sharding.PartitionSpec(*pspec, *(None,) * (3 - len(pspec)))
 
 
-@functools.partial(jax.tree_util.register_dataclass, data_fields=["ste", "codes", "scale"], meta_fields=["dtype"])
+@functools.partial(
+    jax.tree_util.register_dataclass, data_fields=["ste", "codes", "scale"], meta_fields=["dtype", "native", "vmem_dlhs"]
+)
 @dataclass
 class Fp8SteWeight(_Fp8SteCarrier):
   """Gathered routed-expert weight codes `[G, K, N]` with a per-channel `[G, 1, N]` scale.
 
-  The Tokamax GMMs read the codes and dequantize each RHS tile in VMEM (`moe_fp8_fake_quant_hoist='gather8_vmem'`).
+  The Tokamax GMMs read the codes in VMEM dequant mode or native FP8 mode (`moe_fp8_fake_quant_hoist` /
+  `moe_fp8_native_fwd`).
   """
 
+  native: bool = False
+  vmem_dlhs: bool = True
+
   @classmethod
-  def pspec(cls, weight_pspec, *, dtype=jnp.dtype(jnp.bfloat16)):
+  def pspec(cls, weight_pspec, *, dtype=jnp.dtype(jnp.bfloat16), native: bool = False, vmem_dlhs: bool = True):
     """Returns the `shard_map` in_spec for an `Fp8SteWeight` whose codes are sharded as `weight_pspec`."""
     if weight_pspec is None:
       return None
     spec = pspec3(weight_pspec)
-    return cls(spec, spec, jax.sharding.PartitionSpec(spec[0], None, spec[2]), dtype=jnp.dtype(dtype))
+    return cls(
+        spec,
+        spec,
+        jax.sharding.PartitionSpec(spec[0], None, spec[2]),
+        dtype=jnp.dtype(dtype),
+        native=native,
+        vmem_dlhs=vmem_dlhs,
+    )
 
   @classmethod
   def concat_last(cls, first, second):
@@ -395,12 +408,13 @@ def dequantize_weight_codes_ste(
     grad_transform: Callable[[Array], Array] | None = None,
     *,
     in_vmem: bool = False,
+    native: bool = False,
+    vmem_dlhs: bool = True,
 ) -> Any:
   """Dequantizes `quantize_weight_codes_per_channel` codes, with a straight-through gradient into `w`.
 
   Forward: `(codes.astype(float32) * scale).astype(w.dtype)`, the expression `fake_quantize_weight_per_channel`
-  uses; `w` itself is not read. With `in_vmem=True`, returns an `Fp8SteWeight` carrier instead, so the Tokamax
-  GMMs dequantize each RHS tile in VMEM with the same expression.
+  uses; `w` itself is not read. With `in_vmem=True` or `native=True`, returns an `Fp8SteWeight` carrier instead.
   Backward: the output cotangent goes to `w` unchanged (after `grad_transform`, e.g. the sharding constraint
   that the transpose of a gather would apply), like the straight-through `w_q + (w - stop_gradient(w))`; the
   codes and the scale get no gradient. `codes` and `scale` may be all-gathered copies of the ones computed from
@@ -411,9 +425,16 @@ def dequantize_weight_codes_ste(
   @jax.custom_vjp
   def _dequant(w, codes, scale):
     del w
-    if in_vmem:
+    if in_vmem or native:
       # zeros_like keeps the codes' sharding, which explicit-mode meshes check at the shard_map boundary.
-      return Fp8SteWeight(jnp.zeros_like(codes, dtype=dtype), codes, scale, dtype=jnp.dtype(dtype))
+      return Fp8SteWeight(
+          jnp.zeros_like(codes, dtype=dtype),
+          codes,
+          scale,
+          dtype=jnp.dtype(dtype),
+          native=native,
+          vmem_dlhs=vmem_dlhs,
+      )
     return (codes.astype(jnp.float32) * scale).astype(dtype)
 
   def _dequant_fwd(w, codes, scale):
