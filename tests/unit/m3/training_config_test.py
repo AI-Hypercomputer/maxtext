@@ -247,11 +247,13 @@ class TrainingConfigTest(absltest.TestCase):
         AOTConfig(internal_compile=True, internal_compile_num_devices=bad_devices)
 
   def test_scoped_subconfigs_and_extra_forbid(self):
+    self.assertFalse(TrainingConfig().use_tokamax_linear_ce)
     cfg = TrainingConfig(
         base_output_directory="gs://bucket/run",
         steps=10,
         max_target_length=128,
         num_vocab_tiling=4,
+        use_tokamax_linear_ce=True,
         transforms=TransformConfig(scan_layers=False),
         optimizer=OptimizerConfig(learning_rate=1e-3),
         checkpoint=CheckpointConfig(enable_checkpointing=False),
@@ -261,6 +263,7 @@ class TrainingConfigTest(absltest.TestCase):
     self.assertEqual(cfg.steps, 10)
     self.assertEqual(cfg.max_target_length, 128)
     self.assertEqual(cfg.num_vocab_tiling, 4)
+    self.assertTrue(cfg.use_tokamax_linear_ce)
     self.assertFalse(cfg.transforms.scan_layers)
     self.assertEqual(cfg.optimizer.learning_rate, 1e-3)
     self.assertFalse(cfg.checkpoint.enable_checkpointing)

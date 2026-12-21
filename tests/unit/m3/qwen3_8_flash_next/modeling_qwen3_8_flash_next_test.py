@@ -4522,6 +4522,169 @@ class Qwen3_8MTPLossTest(_SingleDeviceMeshTestCase):
       logits = qmodel(toks)
       self.assertEqual(logits.shape, (1, 16, cfg.vocab_size))
 
+  def test_defer_lm_head_to_loss_opt_in_and_distillation_safety(self):
+    """Default __call__ always returns logits; defer_lm_head_to_loss=True skips lm_head across all call modes."""
+    cfg = _create_mini_config()
+    model = modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(cfg, rngs=nnx.Rngs(params=0))
+    self.assertTrue(getattr(model, "SUPPORTS_DEFER_LM_HEAD_TO_LOSS", False))
+    toks = jax.random.randint(jax.random.PRNGKey(9), (2, 8), 0, cfg.vocab_size)
+    pos = jnp.broadcast_to(jnp.arange(8, dtype=jnp.int32), (2, 8))
+
+    logits = model(toks, pos, decoder_target_tokens=toks)
+    self.assertIsInstance(logits, jax.Array)
+    self.assertEqual(logits.shape, (2, 8, cfg.vocab_size))
+
+    deferred = model(toks, pos, decoder_target_tokens=toks, defer_lm_head_to_loss=True)
+    self.assertIsInstance(deferred, jax.Array)
+    self.assertEqual(deferred.shape, (2, 8, cfg.emb_dim))
+    reprojected = model.lm_head(deferred)
+    np.testing.assert_allclose(np.array(reprojected), np.array(logits), rtol=1e-5, atol=1e-5)
+
+    # Also verify defer_lm_head_to_loss=True skips lm_head when return_aux / return_hidden_states / return_mtp are set.
+    def_aux_h, _ = model(toks, pos, return_aux=True, defer_lm_head_to_loss=True)
+    self.assertEqual(def_aux_h.shape, (2, 8, cfg.emb_dim))
+    np.testing.assert_allclose(np.array(model.lm_head(def_aux_h)), np.array(logits), rtol=1e-5, atol=1e-5)
+
+    def_hs_h, _ = model(toks, pos, return_hidden_states=True, defer_lm_head_to_loss=True)
+    self.assertEqual(def_hs_h.shape, (2, 8, cfg.emb_dim))
+    np.testing.assert_allclose(np.array(model.lm_head(def_hs_h)), np.array(logits), rtol=1e-5, atol=1e-5)
+
+    logits_mtp, mtp_logits = model(toks, pos, return_mtp=True)
+    def_mtp_h, def_mtp_out = model(toks, pos, return_mtp=True, defer_lm_head_to_loss=True)
+    self.assertEqual(def_mtp_h.shape, (2, 8, cfg.emb_dim))
+    self.assertEqual(def_mtp_out.shape, (2, 8, cfg.emb_dim))
+    np.testing.assert_allclose(np.array(model.lm_head(def_mtp_h)), np.array(logits_mtp), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.array(model.lm_head(def_mtp_out)), np.array(mtp_logits), rtol=1e-5, atol=1e-5)
+
+  def _assert_compute_total_loss_fused_ce_parity(self, m_ref, m_fused, vocab_size: int, seed: int):
+    """Asserts `compute_total_loss` with Tokamax linear CE matches dense CE in forward loss and all grads."""
+    m3_kernels = modeling_qwen3_8_flash_next.m3_kernels
+    nnx.update(m_fused, nnx.state(m_ref))
+
+    toks = jax.random.randint(jax.random.PRNGKey(seed), (2, 8), 0, vocab_size, dtype=jnp.int32)
+    targets = jax.random.randint(jax.random.PRNGKey(seed + 1), (2, 8), 0, vocab_size, dtype=jnp.int32)
+    seg_ids = jnp.array([[1, 1, 1, 2, 2, 2, 0, 0], [1, 1, 2, 2, 2, 2, 2, 0]], dtype=jnp.int32)
+
+    gd_ref, p_ref, rest_ref = nnx.split(m_ref, nnx.Param, ...)
+    gd_fused, p_fused, rest_fused = nnx.split(m_fused, nnx.Param, ...)
+
+    def _run(gd, params, rest):
+      return modeling_qwen3_8_flash_next.compute_total_loss(
+          nnx.merge(gd, params, rest),
+          toks,
+          targets,
+          segment_ids=seg_ids,
+          use_mtp=True,
+      )
+
+    (ref_loss, ref_metrics), ref_grads = jax.jit(jax.value_and_grad(lambda p: _run(gd_ref, p, rest_ref), has_aux=True))(
+        p_ref
+    )
+
+    orig_linear_ce = m3_kernels.linear_cross_entropy
+    tk_mod = m3_kernels._import_tokamax(required=True)  # pylint: disable=protected-access
+    assert tk_mod is not None
+    lce_calls = 0
+
+    def _xla_linear_ce(*args, **kwargs):
+      nonlocal lce_calls
+      lce_calls += 1
+      kwargs["_implementation"] = "xla"
+      return orig_linear_ce(*args, **kwargs)
+
+    with (
+        mock.patch.object(m3_kernels, "_tokamax_tpu_op_supported", return_value=True),
+        mock.patch.object(m3_kernels, "_tpu_generation_at_least", return_value=True),
+        mock.patch.object(m3_kernels, "linear_cross_entropy", side_effect=_xla_linear_ce),
+        mock.patch.object(
+            tk_mod, "linear_softmax_cross_entropy_loss", wraps=tk_mod.linear_softmax_cross_entropy_loss
+        ) as tk_spy,
+    ):
+      (fused_loss, fused_metrics), fused_grads = jax.jit(
+          jax.value_and_grad(lambda p: _run(gd_fused, p, rest_fused), has_aux=True)
+      )(p_fused)
+
+    self.assertEqual(lce_calls, 2)
+    self.assertEqual(tk_spy.call_count, 2)
+    np.testing.assert_allclose(np.asarray(fused_loss), np.asarray(ref_loss), rtol=1e-4, atol=1e-4)
+    for k in ("total_loss", "primary_loss", "mtp_loss", "router_loss"):
+      np.testing.assert_allclose(
+          np.asarray(fused_metrics[k]), np.asarray(ref_metrics[k]), rtol=1e-4, atol=1e-4, err_msg=f"metric {k}"
+      )
+    for (kp, gf), (_, gr) in zip(
+        jax.tree_util.tree_leaves_with_path(fused_grads),
+        jax.tree_util.tree_leaves_with_path(ref_grads),
+        strict=True,
+    ):
+      np.testing.assert_allclose(np.asarray(gf), np.asarray(gr), rtol=1e-4, atol=1e-4, err_msg=f"grad mismatch {kp}")
+
+  def test_compute_total_loss_tokamax_linear_ce_mtp_fwd_and_grad_parity(self):
+    """compute_total_loss with use_tokamax_linear_ce=True matches dense CE on primary and padded MTP losses."""
+    if not modeling_qwen3_8_flash_next.m3_kernels.tokamax_linear_ce_available():
+      self.skipTest("tokamax.linear_softmax_cross_entropy_loss is not available.")
+
+    cfg_ref = _create_mini_config(
+        emb_dim=128,
+        vocab_size=256,
+        num_layers=4,
+        mtp_num_layers=1,
+        dtype=jnp.float32,
+        load_balance_loss_weight=0.01,
+        mtp_loss_scaling_factor=0.3,
+        use_tokamax_linear_ce=False,
+    )
+    cfg_fused = _create_mini_config(
+        emb_dim=128,
+        vocab_size=256,
+        num_layers=4,
+        mtp_num_layers=1,
+        dtype=jnp.float32,
+        load_balance_loss_weight=0.01,
+        mtp_loss_scaling_factor=0.3,
+        use_tokamax_linear_ce=True,
+    )
+    m_ref = modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(cfg_ref, rngs=nnx.Rngs(params=0))
+    m_fused = modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(cfg_fused, rngs=nnx.Rngs(params=0))
+    self._assert_compute_total_loss_fused_ce_parity(m_ref, m_fused, cfg_ref.vocab_size, seed=31)
+
+  def test_compute_total_loss_tokamax_linear_ce_typed_config(self):
+    """Typed `(Qwen3_8FlashNextConfig, TrainingConfig)` honors `use_tokamax_linear_ce` in `compute_total_loss`."""
+    if not modeling_qwen3_8_flash_next.m3_kernels.tokamax_linear_ce_available():
+      self.skipTest("tokamax.linear_softmax_cross_entropy_loss is not available.")
+
+    from maxtext.configs import types as config_types  # pylint: disable=import-outside-toplevel
+    from maxtext.m3.configs.moe_config import MoEConfig  # pylint: disable=import-outside-toplevel
+    from maxtext.m3.configs.training_config import (  # pylint: disable=import-outside-toplevel
+        TrainingConfig,
+        TransformConfig,
+    )
+    from maxtext.m3.models.qwen3_8_flash_next.qwen3_8_config import (  # pylint: disable=import-outside-toplevel
+        Qwen3_8FlashNextConfig,
+    )
+
+    typed_cfg = Qwen3_8FlashNextConfig.qwen3_8_flash_next_mini().model_copy(
+        update={
+            "hidden_size": 128,
+            "vocab_size": 256,
+            "ple_embed_dim": 128,
+            "num_nextn_predict_layers": 1,
+            "compute_dtype": config_types.DType.FLOAT32,
+            "param_dtype": config_types.DType.FLOAT32,
+            "router_aux_loss_coef": 0.01,
+            "mtp_loss_scaling_factor": 0.3,
+        }
+    )
+    train_base = TrainingConfig(
+        moe=MoEConfig(kernel="dense"),
+        transforms=TransformConfig(scan_layers=False),
+        use_tokamax_linear_ce=False,
+    )
+    train_fused = train_base.model_copy(update={"use_tokamax_linear_ce": True})
+
+    m_ref = modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(typed_cfg, rngs=nnx.Rngs(params=0), train_cfg=train_base)
+    m_fused = modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(typed_cfg, rngs=nnx.Rngs(params=0), train_cfg=train_fused)
+    self._assert_compute_total_loss_fused_ce_parity(m_ref, m_fused, typed_cfg.vocab_size, seed=41)
+
 
 if __name__ == "__main__":
   absltest.main()

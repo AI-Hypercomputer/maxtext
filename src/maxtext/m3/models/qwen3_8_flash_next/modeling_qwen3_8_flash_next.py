@@ -2803,6 +2803,7 @@ def compute_total_loss(
     router_aux_coeff: float | None = None,
     mtp_loss_coeff: float | None = None,
     use_mtp: bool = True,
+    train_cfg: Any = None,
     **kwargs: Any,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
   """Computes primary CE loss, router load balancing loss, and optional MTP loss."""
@@ -2817,6 +2818,9 @@ def compute_total_loss(
   router_aux_coeff = float(router_aux_coeff)
 
   run_mtp, need_aux = use_mtp and (model.mtp is not None), router_aux_coeff > 0.0
+  use_fused_ce = m3_kernels.model_supports_tokamax_linear_ce(
+      model, model.config, train_cfg=train_cfg, mesh=getattr(model, "mesh", None)
+  )
 
   eff_target_mask = target_mask
   eff_router_mask = router_mask if router_mask is not None else target_mask
@@ -2868,13 +2872,25 @@ def compute_total_loss(
       segment_ids,
       return_aux=need_aux,
       return_mtp=run_mtp,
+      compute_logits=not use_fused_ce,
       **call_kwargs,
   )
   primary_out = out[0] if (run_mtp or need_aux) else out
   aux = out[1] if (run_mtp or need_aux) else None
   mtp_out = aux["mtp_logits"] if (run_mtp and need_aux) else (out[1] if run_mtp else None)
 
-  primary_loss = cross_entropy_loss(primary_out, target_tokens, mask=eff_target_mask)
+  if use_fused_ce:
+    primary_loss = m3_kernels.linear_cross_entropy(
+        primary_out,
+        target_tokens,
+        model.lm_head.kernel[...],
+        mask=eff_target_mask,
+        sharding=getattr(model, "sharding", None),
+        mesh=getattr(model, "mesh", None),
+        reduction="mean",
+    )
+  else:
+    primary_loss = cross_entropy_loss(primary_out, target_tokens, mask=eff_target_mask)
 
   mtp_loss = None
   if run_mtp and mtp_out is not None:
@@ -2882,7 +2898,19 @@ def compute_total_loss(
       mtp_loss = jnp.array(0.0, dtype=jnp.float32)
     else:
       assert mtp_m is not None and mtp_aux_mask is not None
-      mtp_loss = cross_entropy_loss(mtp_out[:, :-1, :], target_tokens[:, 1:], mask=mtp_m)
+      if use_fused_ce:
+        mtp_targets = jnp.pad(target_tokens[:, 1:], ((0, 0), (0, 1)))
+        mtp_loss = m3_kernels.linear_cross_entropy(
+            mtp_out,
+            mtp_targets,
+            model.lm_head.kernel[...],
+            mask=mtp_aux_mask,
+            sharding=getattr(model, "sharding", None),
+            mesh=getattr(model, "mesh", None),
+            reduction="mean",
+        )
+      else:
+        mtp_loss = cross_entropy_loss(mtp_out[:, :-1, :], target_tokens[:, 1:], mask=mtp_m)
 
   if need_aux:
     router_loss = router_load_balancing_loss(
@@ -3075,6 +3103,7 @@ class Qwen3_8Decoder(nnx.Module):
 class Qwen3_8FlashNextModel(nnx.Module):
   """Top-level Qwen3.8-Flash-Next model with decoder and lm_head."""
 
+  SUPPORTS_DEFER_LM_HEAD_TO_LOSS: bool = True
   _m3_layer_stack_prefixes = ("first_cycle", "cycles")
   _m3_quantization_skip_submodules = frozenset(
       {
@@ -3130,6 +3159,7 @@ class Qwen3_8FlashNextModel(nnx.Module):
     with enter_mesh_scope(mesh, shard_mode=getattr(config, "shard_mode", "auto")):
       # Keep the caller's config (a `pyconfig` or a `Qwen3_8FlashNextConfig`), as in `Llama3Model`.
       self.config, self.mesh, self.quant_mode = config, mesh, quant_mode
+      self.train_cfg = train_cfg
       self.sharding = sharding or sharding_from_config(config)
       self.decoder = Qwen3_8Decoder(config, sharding=self.sharding, rngs=rngs, moe=moe, scan_layers=scan_layers)
       self.lm_head = _linear(
@@ -3160,6 +3190,8 @@ class Qwen3_8FlashNextModel(nnx.Module):
       return_aux: bool = False,
       return_mtp: bool = False,
       next_tokens: jax.Array | None = None,
+      compute_logits: bool = True,
+      defer_lm_head_to_loss: bool = False,
       compact_router_aux: bool = False,
       router_aux_mask: jax.Array | None = None,
       mtp_router_aux_mask: jax.Array | None = None,
@@ -3168,6 +3200,7 @@ class Qwen3_8FlashNextModel(nnx.Module):
     """Forward pass computing language model logits and optional aux outputs."""
     del enable_dropout
     del kwargs
+    run_lm_head = compute_logits and not defer_lm_head_to_loss
     if return_mtp and return_hidden_states:
       raise ValueError("Simultaneous return_mtp=True and return_hidden_states=True is not supported.")
     if return_mtp:
@@ -3212,8 +3245,8 @@ class Qwen3_8FlashNextModel(nnx.Module):
           router_aux_mask=mtp_router_aux_mask if mtp_router_aux_mask is not None else router_aux_mask,
       )
       mtp_h, mtp_aux = mtp_out if return_aux else (mtp_out, None)
-      mtp_logits = shard_batch(self.lm_head(mtp_h), self.sharding, "mtp_logits")
-      logits = shard_batch(self.lm_head(h_mixed), self.sharding, "logits")
+      mtp_logits = shard_batch(self.lm_head(mtp_h), self.sharding, "mtp_logits") if run_lm_head else mtp_h
+      logits = shard_batch(self.lm_head(h_mixed), self.sharding, "logits") if run_lm_head else h_mixed
       if return_aux:
         aux_dict = {"layer_aux": aux_list, "mtp_aux": mtp_aux, "mtp_logits": mtp_logits}
         return (logits, aux_dict)
@@ -3229,9 +3262,9 @@ class Qwen3_8FlashNextModel(nnx.Module):
         router_aux_mask=router_aux_mask,
     )
     if return_hidden_states or return_aux:
-      first = shard_batch(self.lm_head(out[0]), self.sharding, "logits")
+      first = shard_batch(self.lm_head(out[0]), self.sharding, "logits") if run_lm_head else out[0]
       return (first, *out[1:])
-    return shard_batch(self.lm_head(out), self.sharding, "logits")
+    return shard_batch(self.lm_head(out), self.sharding, "logits") if run_lm_head else out
 
 
 def create_qwen3_8_flash_next_model(

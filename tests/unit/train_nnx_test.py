@@ -63,6 +63,7 @@ class _Cfg:
   indexer_loss_scaling_factor: float = 0.0
   num_vocab_tiling: int = 1
   ce_bf16_logits_residual: bool = False
+  use_tokamax_linear_ce: bool = False
   num_experts: int = 1
   moe_dropless_fallback: str | None = None
   log_moe_dropped_frac: bool = False
@@ -451,6 +452,106 @@ class TestLossFnNNX(unittest.TestCase):
     loss, aux = pre_train.loss_fn(ts.model, cfg, data, None, None, is_train=True)
     self.assertEqual(float(aux["xent_sum"]), 0.0)
     self.assertEqual(float(loss), 0.0)
+
+  def test_m3_tokamax_linear_ce_loss_fn_fwd_and_grad_parity(self):
+    """pre_train.loss_fn with use_m3_model + use_tokamax_linear_ce matches dense CE in fwd and grads."""
+    from maxtext.m3.core import kernels as m3_kernels  # pylint: disable=import-outside-toplevel
+
+    if not m3_kernels.tokamax_linear_ce_available():
+      self.skipTest("tokamax.linear_softmax_cross_entropy_loss is not available.")
+
+    class _TinyM3DeferModel(nnx.Module):
+      """Minimal M3-compatible model supporting `defer_lm_head_to_loss`."""
+
+      SUPPORTS_DEFER_LM_HEAD_TO_LOSS = True
+
+      def __init__(self, vocab_size: int, hidden: int, rngs: nnx.Rngs):
+        self.embed = nnx.Embed(vocab_size, hidden, rngs=rngs)
+        self.lm_head = nnx.Linear(hidden, vocab_size, use_bias=False, rngs=rngs)
+        self.mesh = jax.make_mesh((1, 1, 1, 1), ("data", "fsdp", "expert", "context"))
+        self.seen_defer_flags: list[bool] = []
+
+      def __call__(
+          self,
+          decoder_input_tokens,
+          decoder_positions,
+          decoder_segment_ids=None,
+          encoder_images=None,
+          encoder_image_masks=None,
+          enable_dropout=False,
+          decoder_target_tokens=None,
+          decoder_target_mask=None,
+          defer_lm_head_to_loss: bool = False,
+      ):
+        del decoder_positions, decoder_segment_ids, encoder_images, encoder_image_masks
+        del enable_dropout, decoder_target_tokens, decoder_target_mask
+        self.seen_defer_flags.append(bool(defer_lm_head_to_loss))
+        h = self.embed(decoder_input_tokens)
+        return h if defer_lm_head_to_loss else self.lm_head(h)
+
+    vocab_size, hidden = 256, 128
+    batch, seq = 2, 6
+    data = {
+        "inputs": jax.random.randint(jax.random.PRNGKey(21), (batch, seq), 0, vocab_size, dtype=jnp.int32),
+        "inputs_position": jnp.broadcast_to(jnp.arange(seq, dtype=jnp.int32), (batch, seq)),
+        "inputs_segmentation": jnp.ones((batch, seq), dtype=jnp.int32).at[:, -2:].set(0),
+        "targets": jax.random.randint(jax.random.PRNGKey(22), (batch, seq), 0, vocab_size, dtype=jnp.int32),
+        "targets_segmentation": jnp.ones((batch, seq), dtype=jnp.int32).at[:, -2:].set(0),
+    }
+
+    cfg_ref = _Cfg(use_m3_model=True, use_tokamax_linear_ce=False, vocab_size=vocab_size)
+    cfg_fused = _Cfg(use_m3_model=True, use_tokamax_linear_ce=True, vocab_size=vocab_size)
+    m_ref = _TinyM3DeferModel(vocab_size, hidden, rngs=nnx.Rngs(3))
+    m_fused = _TinyM3DeferModel(vocab_size, hidden, rngs=nnx.Rngs(3))
+    nnx.update(m_fused, nnx.state(m_ref))
+
+    gd_ref, p_ref, rest_ref = nnx.split(m_ref, nnx.Param, ...)
+    gd_fused, p_fused, rest_fused = nnx.split(m_fused, nnx.Param, ...)
+
+    def _loss_with_params(gd, params, rest, cfg):
+      model = nnx.merge(gd, params, rest)
+      loss, aux = pre_train.loss_fn(model, cfg, data, None, None, is_train=True)
+      return loss, aux["xent_sum"]
+
+    (ref_loss, ref_xent_sum), ref_grads = jax.value_and_grad(
+        lambda p: _loss_with_params(gd_ref, p, rest_ref, cfg_ref), has_aux=True
+    )(p_ref)
+
+    orig_linear_ce = m3_kernels.linear_cross_entropy
+    tk_mod = m3_kernels._import_tokamax(required=True)  # pylint: disable=protected-access
+    assert tk_mod is not None
+    lce_calls = 0
+
+    def _xla_linear_ce(*args, **kwargs):
+      nonlocal lce_calls
+      lce_calls += 1
+      kwargs["_implementation"] = "xla"
+      return orig_linear_ce(*args, **kwargs)
+
+    with (
+        mock.patch.object(m3_kernels, "_tokamax_tpu_op_supported", return_value=True),
+        mock.patch.object(m3_kernels, "_tpu_generation_at_least", return_value=True),
+        mock.patch.object(m3_kernels, "linear_cross_entropy", side_effect=_xla_linear_ce),
+        mock.patch.object(
+            tk_mod, "linear_softmax_cross_entropy_loss", wraps=tk_mod.linear_softmax_cross_entropy_loss
+        ) as tk_spy,
+    ):
+      (fused_loss, fused_xent_sum), fused_grads = jax.value_and_grad(
+          lambda p: _loss_with_params(gd_fused, p, rest_fused, cfg_fused), has_aux=True
+      )(p_fused)
+
+    self.assertEqual(lce_calls, 1)
+    self.assertEqual(tk_spy.call_count, 1)
+    self.assertEqual(m_ref.seen_defer_flags, [False])
+    self.assertEqual(m_fused.seen_defer_flags, [True])
+    np.testing.assert_allclose(np.asarray(fused_loss), np.asarray(ref_loss), rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(np.asarray(fused_xent_sum), np.asarray(ref_xent_sum), rtol=1e-4, atol=1e-4)
+    for (kp, gf), (_, gr) in zip(
+        jax.tree_util.tree_leaves_with_path(fused_grads),
+        jax.tree_util.tree_leaves_with_path(ref_grads),
+        strict=True,
+    ):
+      np.testing.assert_allclose(np.asarray(gf), np.asarray(gr), rtol=1e-4, atol=1e-4, err_msg=f"grad mismatch {kp}")
 
   def test_indexer_without_indexer_loss_keeps_xent(self):
     # With indexer_loss_scaling_factor == 0 there is no indexer loss, so the LM loss must be kept;
