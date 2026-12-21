@@ -911,8 +911,8 @@ def _call_gmm_v2(
       group_sizes=group_sizes,
       rhs_scale=rhs_scale,
       partial_sum=partial_sum,
-      tile_info=fallback_tiles,
-      preferred_element_type=preferred_element_type,
+      tile_info=fallback_tiles,  # pyrefly: ignore[bad-argument-type]
+      preferred_element_type=preferred_element_type,  # pyrefly: ignore[bad-argument-type]
       group_offset=group_offset,
       lhs_scale=lhs_scale,
       maybe_quantize_lhs=maybe_quantize_lhs,
@@ -1930,7 +1930,7 @@ def _call_tgmm_v2(
       rhs_scale=rhs_scale,
       partial_sum=partial_sum,
       precision=jax.lax.Precision.DEFAULT,
-      preferred_element_type=preferred_element_type,
+      preferred_element_type=preferred_element_type,  # pyrefly: ignore[bad-argument-type]
       group_offset=group_offset,
       tile_info=fallback_tiles,
   )
