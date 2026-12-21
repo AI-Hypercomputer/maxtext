@@ -22,6 +22,7 @@ from jax.sharding import Mesh
 
 from maxtext.common.common_types import MODEL_MODE_TRAIN
 from maxtext.m3.core.sharding import Sharding, ambient_mesh_is_explicit, sharding_from_config
+from maxtext.m3.infra import fsdp_prefetch as m3_fsdp_prefetch
 from maxtext.m3.infra import offload as m3_offload
 from maxtext.m3.infra import pipeline as m3_pipeline
 from maxtext.m3.infra import quantization
@@ -41,13 +42,14 @@ def apply_model_transforms(
     quantize_fn: Callable[[nnx.Module, Any], nnx.Module] | None = None,
     named_scopes: bool = True,
 ) -> nnx.Module:
-  """Applies pipeline, scan, remat, quantization, named scopes, and offload in canonical order."""
+  """Applies pipeline, scan, remat, fsdp_prefetch, quantization, named scopes, and offload in canonical order."""
   sharding = getattr(model, "sharding", None) or sharding
   model = m3_pipeline.maybe_apply_pipeline(model, config, mesh, sharding=sharding)
   model = m3_scan.maybe_apply_scan(model, config)
   model = m3_remat.maybe_apply_remat(model, config, model_mode=model_mode)
   if model_mode == MODEL_MODE_TRAIN:
     m3_remat.check_model_tags(model, config, mesh=mesh, sharding=sharding or sharding_from_config(config))
+  model = m3_fsdp_prefetch.maybe_apply_fsdp_prefetch(model, config, mesh=mesh, model_mode=model_mode)
   if config.quantization and ambient_mesh_is_explicit():
     raise ValueError(
         "quantization is not supported with shard_mode='explicit' yet: qwix drops out_sharding on quantized matmuls. "

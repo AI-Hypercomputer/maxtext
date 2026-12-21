@@ -21,6 +21,7 @@ Modules:
   * `scan.py` — layer stacking via `jax.lax.scan` + `maybe_apply_scan`, and its
     inverse `unscan` for drivers that run layers one by one (vLLM serving).
   * `remat.py` — path-transparent remat policies, `maybe_apply_remat`, and `check_tags`.
+  * `fsdp_prefetch.py` — double-buffered FSDP weight prefetch for `ScannedLayers`.
   * `quantization.py` — `maybe_quantize`: qwix int4 / int8 / fp4 / fp8 and OCP MX
     (`jax_mxfp8` / `jax_mxfp4` via `jax.nn.scaled_dot_general`) by interception, over
     the projection layers of the decoder stack.
@@ -34,7 +35,7 @@ Modules:
 Composition order is fixed (`maxtext.m3.infra.transforms.apply_model_transforms`
 for model transforms; `maxtext.m3.train.setup.setup_model_only` for training
 setup):
-`construct -> pipeline -> scan -> remat -> quantize -> named scopes -> host offload -> optimizer`.
+`construct -> pipeline -> scan -> remat -> fsdp_prefetch -> quantize -> named scopes -> host offload -> optimizer`.
 
 None of these wrap the model in another module, and quantization leaves the
 variable tree untouched (asserted). Model files contain only zero-cost
