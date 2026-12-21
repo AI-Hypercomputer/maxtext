@@ -32,7 +32,6 @@ from absl import logging
 from flax import nnx
 from flax.core.spmd import logical_axis_rules
 import jax
-from jax.experimental.layout import Format
 import jax.numpy as jnp
 from maxtext import weights
 from maxtext.common import common_types
@@ -49,6 +48,7 @@ from maxtext.m3.infra import offload as m3_offload
 from maxtext.optimizers import optimizers
 from maxtext.trainers.pre_train import train as maxtext_train
 from maxtext.training_engine import checkpointing
+from maxtext.training_engine import engine_sharding
 from maxtext.training_engine import engine_types
 from maxtext.training_engine import inflight_throttler
 from maxtext.training_engine import metrics as metrics_module
@@ -57,7 +57,6 @@ from maxtext.training_engine import rl_engine
 from maxtext.utils import max_utils
 from maxtext.utils import maxtext_utils
 from maxtext.utils import model_creation_utils
-from maxtext.utils import sharding
 from maxtext.utils import train_utils
 import numpy as np
 from orbax.checkpoint import v1 as ocp
@@ -68,21 +67,6 @@ from tunix.sft import utils as sft_utils
 # Mirrors Tunix's `PeftTrainer.get_metrics`, which returns `MetricsBuffer(id=-1)` in the
 # same situation. Real buffers are identified by their train step, so this cannot collide.
 EMPTY_METRICS_BUFFER_ID = engine_types.EMPTY_METRICS_BUFFER_ID
-
-# Key under which `nnx.split(TrainStateNNX(...))` stores the model's own state.
-_MODEL_STATE_KEY = "model"
-
-# Key under which `nnx.split(TrainStateNNX(...))` stores the `nnx.Optimizer`, including optax
-# state sharded by Zero-1.
-_OPTIMIZER_STATE_KEY = "optimizer"
-
-# Memory kinds for `optimizer_memory_host_offload`: the optimizer state stays in pinned host
-# memory between updates and is moved to the device only inside `_update_kernel`. Under
-# `optimizer_device_resident_gib > 0`, the largest non-scalar optimizer leaves up to that per-device
-# budget remain in `device` memory between updates and are updated in place via buffer donation,
-# while the remaining optimizer leaves stay in `pinned_host` memory.
-_HOST_MEMORY_KIND = "pinned_host"
-_DEVICE_MEMORY_KIND = "device"
 
 # The kernels an update is made of, in the order a step runs them. `compile_kernels()` is
 # keyed by these, and so is the ahead-of-time entry point in `maxtext_engine_compile`.
@@ -105,17 +89,6 @@ def _is_jax_dynamic(value: Any) -> bool:
     # carries no data either way, so tracing it is harmless and keeps the treedef intact.
     return True
   return any(isinstance(leaf, (jax.Array, jax.ShapeDtypeStruct, np.ndarray, np.generic)) for leaf in leaves)
-
-
-def _normalize_axis_rules(rules: Any) -> Any:
-  """Returns a logical axis rule set as nested tuples, so two spellings of one set compare equal.
-
-  `HyperParameters` turns `logical_axis_rules` into tuples but leaves
-  `logical_axis_rules_for_eval` as the lists the YAML held.
-  """
-  if isinstance(rules, (list, tuple)):
-    return tuple(_normalize_axis_rules(entry) for entry in rules)
-  return rules
 
 
 def _split_static_and_dynamic(batch: Any) -> tuple[Any, dict[str, Any]]:
@@ -173,192 +146,11 @@ def _batch_signature(dynamic_batch: Any, static_batch: dict[str, Any]) -> Any:
   return (treedef, shapes, static_batch)
 
 
-_REPLICATED_BATCH_DIM_WARNING = (
-    "%s with batch dim %d does not divide mesh axis %r (size %d), so that "
-    "dimension is replicated instead of sharded: every device along the axis holds and "
-    "computes the whole micro-batch, %dx the work a sharded one would do there. Results "
-    "stay correct. If it was not deliberate -- a sequence-packed micro-batch is always "
-    "size 1 and has no alternative -- make the micro-batch a multiple of the axis size."
-)
-
-
 def _strip_metadata(payload: Any) -> Any:
   """Returns `payload` with any dataclass `metadata` field cleared to `{}`."""
   if dataclasses.is_dataclass(payload) and "metadata" in payload.__dataclass_fields__:
     return dataclasses.replace(payload, metadata={})
   return payload
-
-
-# The mesh axis a data-parallel gradient all-reduce runs over. Only this one is ever tagged
-# `reduced`/`unreduced`; see `_deferred_all_reduce_shardings`.
-_DATA_AXIS = "data"
-
-
-def _tag_sharding(named_sharding: jax.sharding.NamedSharding, field: str) -> jax.sharding.NamedSharding:
-  """Marks a sharding `reduced` or `unreduced` over the data axis.
-
-  A tensor already sharded over that axis is returned untouched: it holds no cross-replica
-  partial to defer, and JAX rejects a spec that both shards and reduces over one axis
-  (`ValueError: partitions cannot overlap with reduced axes passed to PartitionSpec`).
-
-  The axes come from `get_mesh_axes_used_by_tensor_spec`, which flattens: one dimension can be
-  sharded over several axes at once, and a per-dimension check would read that nested
-  `('data', 'fsdp')` as a single unrecognised entry and tag a parameter that is in fact already
-  sharded over `data`. Applied to `.partitions` rather than to the spec, because iterating a
-  spec that already carries a tag raises.
-  """
-  if getattr(named_sharding, "memory_kind", None) == _HOST_MEMORY_KIND:
-    return named_sharding
-  if _DATA_AXIS in sharding.get_mesh_axes_used_by_tensor_spec(named_sharding.spec.partitions):
-    return named_sharding
-  return named_sharding.update(spec=named_sharding.spec.update(**{field: {_DATA_AXIS}}))
-
-
-def _deferred_all_reduce_shardings(config: Any, mesh: jax.sharding.Mesh, params_shardings: Any) -> tuple[Any, Any]:
-  """Returns `(reduced params, unreduced gradients)` sharding trees, or `(None, None)`.
-
-  Tagging the parameters that are differentiated `reduced` over the data axis makes their
-  cotangents come out `unreduced`: each replica then holds a partial sum that accumulates
-  locally across micro-batches, and the cross-replica all-reduce runs once per optimizer
-  step across the engine's separate `jax.jit` dispatches.
-
-  `(None, None)` -- the untagged status quo -- whenever the tag would be unsound:
-
-  - not explicit sharding, where reduced/unreduced specs do not exist;
-  - a mesh with any non-Explicit axis, which those specs are also rejected on. A caller can
-    hand the engine an all-Auto mesh regardless of `config.shard_mode`;
-  - any mesh axis other than "data" has size > 1. JAX requires the unreduced set to be
-    exactly the axes the gradient contracts over, and "data" is the only one the tag ever
-    names, so a second axis over any contracted dimension makes the backward pass illegal.
-    `fsdp` gets there through the batch ("unreduced axes should be equal to the contracting
-    specs. Got unreduced axes=frozenset({'data'}) and contracting spec=(('data', 'fsdp'),
-    None)") and `tensor` through the feature dimension ("... and contracting spec=('data',
-    None, 'tensor')"). Widening the tag is not the fix in either case: a parameter sharded
-    over `fsdp` or `tensor` cannot also be unreduced over it. So the rule is the blunt one
-    -- pure data parallelism or no deferral -- rather than a list of the axes known to
-    break, which is how `tensor` was missed. Read the mesh that resolved rather than
-    `config.ici_*_parallelism`, which may still be -1 (auto-fill).
-  - the batch dimension is not sharded over "data" after all, leaving no cross-replica
-    partial to defer and nothing for the tag to describe.
-  """
-  if config.shard_mode != common_types.ShardMode.EXPLICIT or bool(getattr(config, "use_m3_model", False)):
-    # Stock `flax.nnx.RMSNorm` in m3 rejects `reduced={'data'}` scale operands on pure-DP explicit meshes.
-    return None, None
-  if mesh.shape.get(_DATA_AXIS, 1) <= 1:
-    return None, None
-  if any(axis_type != jax.sharding.AxisType.Explicit for axis_type in mesh.axis_types):
-    return None, None
-  if any(size > 1 for axis, size in mesh.shape.items() if axis != _DATA_AXIS):
-    return None, None
-  try:
-    batch_axes = sharding.batch_mesh_axes(mesh, rules=config.logical_axis_rules)
-  except (KeyError, ValueError, IndexError):
-    # No usable "activation_batch" rule for this mesh: leave the gradients untagged.
-    return None, None
-  if batch_axes != frozenset({_DATA_AXIS}):
-    return None, None
-  return (
-      jax.tree.map(lambda s: _tag_sharding(s, "reduced"), params_shardings),
-      jax.tree.map(lambda s: _tag_sharding(s, "unreduced"), params_shardings),
-  )
-
-
-def _all_reduced_grad_mask(config: Any, mesh: jax.sharding.Mesh, grad_shardings: Any, params: Any) -> Any:
-  """Returns, per parameter, whether `fwd_bwd` returns its gradient uncast, or None to cast every leaf there.
-
-  Under `cast_grads_after_all_reduce`, a gradient that `fwd_bwd` sums across devices by an all-reduce
-  alone leaves it in the parameter's dtype and is cast to `grad_dtype` as it joins the running sum, in a
-  later program, where XLA cannot move the cast ahead of the all-reduce. Those are taken to be the
-  gradients of parameters sharded over none of the mesh axes that shard the input data's batch and
-  sequence dimensions, such as norm scales. Every other gradient is still cast inside `fwd_bwd`, which
-  keeps most of its output in `grad_dtype`: under fsdp, one whose parameter is sharded over such an axis
-  is reduce-scattered; one that leaves `fwd_bwd` unreduced (`_deferred_all_reduce_shardings`) is not
-  reduced there at all; and one already in `grad_dtype` has no cast to move.
-
-  None when the key is off or when no gradient qualifies.
-
-  Args:
-    config: The engine's config.
-    mesh: The engine's mesh.
-    grad_shardings: The gradients' shardings as they leave `fwd_bwd`.
-    params: The parameters, or their avals; a gradient has its parameter's dtype.
-  """
-  if not config.cast_grads_after_all_reduce:
-    return None
-  token_axes = set()
-  for entry in sharding.get_input_data_sharding(config, mesh).spec:
-    for axis in sharding.mesh_axes_for_dim(entry):
-      if mesh.shape.get(axis, 1) > 1:
-        token_axes.add(axis)
-  if not token_axes:
-    return None
-
-  grad_dtype = jnp.dtype(config.grad_dtype)
-
-  def reduced_by_all_reduce_alone(grad_sharding, param):
-    if not jnp.issubdtype(param.dtype, jnp.floating) or param.dtype == grad_dtype:
-      return False
-    spec = grad_sharding.spec
-    sharded_axes = sharding.get_mesh_axes_used_by_tensor_spec(spec.partitions)
-    return not spec.unreduced and not token_axes.intersection(sharded_axes)
-
-  mask = jax.tree.map(reduced_by_all_reduce_alone, grad_shardings, params)
-  return mask if any(jax.tree.leaves(mask)) else None
-
-
-_ZERO1_DECLINED_WARNING = (
-    "`shard_optimizer_over_data` (Zero-1) is set, but this engine cannot honour it (%s), so the "
-    "optimizer state stays replicated over the data axis. Logged once per engine instance."
-)
-
-
-def _zero1_active(config: Any, mesh: jax.sharding.Mesh) -> str | None:
-  """Returns why Zero-1 cannot run here, or None when it can.
-
-  Zero-1 shards the optimizer's parameter-shaped state over the data axis, so each replica
-  keeps and updates 1/N of the moments. The engine implements it by resharding the
-  gradients and the parameters onto that same layout inside `_update_kernel` and gathering
-  the new parameters back on the way out, which needs the reshards to be real ops on a
-  mesh whose axes are `Explicit` -- under `auto` the layout is GSPMD's to choose and these
-  would be hints it may ignore, giving a silently replicated optimizer again.
-
-  The flag being off is a reason like any other, so a single call answers "should this run"
-  rather than leaving the caller to test the flag as well.
-  """
-  if not config.shard_optimizer_over_data:
-    return "it is not enabled"
-  if config.shard_mode != common_types.ShardMode.EXPLICIT:
-    return "it needs shard_mode=explicit"
-  if mesh.shape.get(_DATA_AXIS, 1) <= 1:
-    return f"the mesh has no {_DATA_AXIS!r} axis to shard the optimizer over"
-  if any(axis_type != jax.sharding.AxisType.Explicit for axis_type in mesh.axis_types):
-    return "the mesh has non-Explicit axes"
-  return None
-
-
-def _zero1_sharding(mesh: Any, aval: Any, base: jax.sharding.NamedSharding | None) -> jax.sharding.NamedSharding | None:
-  """Returns `base` with the data axis added, or None to leave the value where it is.
-
-  Thin wrapper over the pre-train path's `add_data_to_sharding` so the parameters, the
-  gradients and the optimizer moments are placed by one function of `(shape, base
-  sharding)`. That is what makes them agree without matching up two pytrees: a moment
-  mirrors its parameter's shape and starts from its layout, so it lands on the same spec.
-  A value with no dimension the data axis divides -- a scalar `count`, an odd-sized bias --
-  comes back unchanged and stays replicated, on all three trees alike.
-  """
-  if base is None or not hasattr(aval, "shape"):
-    return None
-  try:
-    target = sharding.add_data_to_sharding(mesh, (), aval, base)
-  except AssertionError:
-    # add_data_to_sharding rejects a shape it cannot shard; leave the value replicated.
-    return None
-  # `add_data_to_sharding` may return a new NamedSharding without the base's memory kind. Keep the
-  # kind, so a pinned-host leaf (`optimizer_memory_host_offload`) stays on the host.
-  base_kind = base.memory_kind
-  if base_kind is not None and target.memory_kind != base_kind:
-    target = target.with_memory_kind(base_kind)
-  return None if target == base else target
 
 
 def _to_tunix_weighted_metric(value: Any) -> Any:
@@ -447,17 +239,6 @@ def _normalize_loss_output(out: Any, has_aux: bool) -> sft_utils.LossOutput:
       f"Unsupported return type from loss function: {type(out)}. "
       "Expected LossOutput, WeightedMetric, "
       "or a 2-element tuple/list: (loss, aux_metrics)."
-  )
-
-
-def to_aval(value: Any, target_sharding: jax.sharding.Sharding | None = None) -> Any:
-  """Returns `value` as a `jax.ShapeDtypeStruct` on `target_sharding` or its own, or unchanged if it has no shape."""
-  if not hasattr(value, "shape") or not hasattr(value, "dtype"):
-    return value
-  return jax.ShapeDtypeStruct(
-      value.shape,
-      value.dtype,
-      sharding=target_sharding if target_sharding is not None else getattr(value, "sharding", None),
   )
 
 
@@ -708,8 +489,8 @@ class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):
       )
     # `train.py` evaluates under `logical_axis_rules_for_eval`; this engine evaluates under the
     # training rules, so reject a different eval rule set rather than silently ignore it.
-    eval_rules = _normalize_axis_rules(training_config.logical_axis_rules_for_eval or ())
-    if eval_rules and eval_rules != _normalize_axis_rules(training_config.logical_axis_rules):
+    eval_rules = engine_sharding.normalize_axis_rules(training_config.logical_axis_rules_for_eval or ())
+    if eval_rules and eval_rules != engine_sharding.normalize_axis_rules(training_config.logical_axis_rules):
       raise NotImplementedError(
           "MaxTextTrainingEngine evaluates under the training logical_axis_rules and does not support separate "
           "eval rules, but logical_axis_rules_for_eval differs from them (custom_mesh_and_rule_for_eval="
@@ -1101,23 +882,8 @@ class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):
     self._rest_pure = None
     self._state_pure = None
 
-  @staticmethod
-  def _with_model_state(state_pure: Any, model_pure: Any) -> Any:
-    """Returns `state_pure` with its model subtree replaced by `model_pure`.
-
-    Through `raw_mapping` rather than `{**state_pure}`: `nnx.State` wraps children in a
-    `State` on `__getitem__`, and rebuilding from those views gives an equal-valued but
-    deeper pytree that `jax.jit` rejects as an `in_shardings` prefix mismatch.
-    """
-    return nnx.State({**state_pure.raw_mapping, _MODEL_STATE_KEY: model_pure.raw_mapping})
-
-  @staticmethod
-  def _with_optimizer_state(state_pure: Any, optimizer_pure: Any) -> Any:
-    """Returns `state_pure` with its optimizer subtree replaced by `optimizer_pure`.
-
-    Through `raw_mapping`, for the same reason as `_with_model_state`.
-    """
-    return nnx.State({**state_pure.raw_mapping, _OPTIMIZER_STATE_KEY: optimizer_pure.raw_mapping})
+  _with_model_state = staticmethod(engine_sharding.with_model_state)
+  _with_optimizer_state = staticmethod(engine_sharding.with_optimizer_state)
 
   def _refresh_pure_state(self) -> None:
     """Re-reads the model and train state as pure `nnx.State`, and caches both.
@@ -1158,206 +924,53 @@ class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):
 
   def _publish_state(self, new_state_pure: Any) -> None:
     """Adopts the update kernel's output as the cached state, re-deriving `(params, rest)`."""
-    self._params_pure, self._rest_pure = nnx.split_state(new_state_pure[_MODEL_STATE_KEY], nnx.Param, ...)
+    self._params_pure, self._rest_pure = nnx.split_state(new_state_pure[engine_sharding.MODEL_STATE_KEY], nnx.Param, ...)
     self._state_pure = new_state_pure
 
   def _note_zero1_declined(self, reason: str) -> None:
     """Logs once per engine instance when Zero-1 is enabled in config but declined."""
     if self._config.shard_optimizer_over_data and not self._zero1_warned:
       self._zero1_warned = True
-      logging.warning(_ZERO1_DECLINED_WARNING, reason)
+      logging.warning(engine_sharding.ZERO1_DECLINED_WARNING, reason)
 
   def _zero1_shardings_for(self, params_pure: Any, params_shardings: Any) -> Any:
     """Returns the Zero-1 sharding tree for the parameters, or None to keep them replicated."""
-    declined = _zero1_active(self._config, self._mesh)
+    shardings, declined = engine_sharding.zero1_shardings_for(self._config, self._mesh, params_pure, params_shardings)
     if declined is not None:
       self._note_zero1_declined(declined)
-      return None
-
-    def target(leaf, base):
-      if getattr(base, "memory_kind", None) == _HOST_MEMORY_KIND:
-        return base
-      sharded = _zero1_sharding(self._mesh, leaf, base)
-      return base if sharded is None else sharded
-
-    return jax.tree.map(target, params_pure, params_shardings)
+    return shardings
 
   def _place_leaf(self, leaf: Any, target: jax.sharding.Sharding) -> Any:
-    """Returns one train-state leaf committed to `target`.
-
-    `Format(None, target)` selects the target memory kind's default layout so arrays that already
-    carry a concrete device layout (such as tiled HBM buffers moving to linear pinned host memory)
-    are re-laid out cleanly instead of retaining an incompatible source layout. When both memory
-    kind and PartitionSpec change (e.g. Zero-1 promotion or demotion on `compile`), reshard in the
-    source memory kind first (avoiding transient replicated HBM spikes on promotion and avoiding
-    combined host-DMA dynamic-slices that require 128-lane chunk alignment on TPU), then switch
-    memory kind with the final spec.
-    """
-    src = getattr(leaf, "sharding", None)
-    if (
-        isinstance(src, jax.sharding.NamedSharding)
-        and isinstance(target, jax.sharding.NamedSharding)
-        and src.mesh == target.mesh
-        and src.memory_kind is not None
-        and src.memory_kind != target.memory_kind
-        and src.spec != target.spec
-    ):
-      leaf = jax.device_put(leaf, Format(None, target.with_memory_kind(src.memory_kind)))
-    return jax.device_put(leaf, Format(None, target))
+    """Returns one train-state leaf committed to `target`."""
+    return engine_sharding.place_leaf(leaf, target)
 
   def _optimizer_offload_enabled(self) -> bool:
     """Returns whether the optimizer state is kept in pinned host memory between updates."""
     return bool(self._config.optimizer_memory_host_offload)
 
   def _settle_state(self) -> None:
-    """Places every train-state leaf onto its target mesh, Zero-1, and host-offload sharding in one pass.
-
-    `nnx.Optimizer` builds optax's `count` and its own `step` with `jnp.zeros` under no mesh, and
-    allocates parameter-shaped moments replicated across the data axis in device memory. Settling
-    the state up front commits scalar bookkeeping leaves to the mesh, shards moments over `data`
-    when Zero-1 is active, and partitions optimizer leaves across `device` (up to
-    `optimizer_device_resident_gib` per device) and `pinned_host` memory when
-    `optimizer_memory_host_offload` is enabled. Idempotent: leaves already on their target
-    sharding are left alone.
-    """
-    state_pure = self._read_state_pure()
-    zero1 = _zero1_active(self._config, self._mesh) is None
-    offload = self._optimizer_offload_enabled()
-    selective_offload = m3_offload.is_selective_host_offload_enabled(self._config)
-    if selective_offload and float(self._config.optimizer_device_resident_gib) > 0.0:
-      raise ValueError("optimizer_device_resident_gib > 0 is not supported with selective_host_offload=True.")
-    selected_paths = m3_offload.selected_host_param_paths(self._model) if selective_offload else frozenset()
-    all_param_paths = m3_offload.collect_param_paths(self._model) if selected_paths else frozenset()
-    moved = False
-
-    def target_base_sharding(path: tuple[Any, ...], leaf: Any, *, is_optimizer: bool) -> Any:
-      if not hasattr(leaf, "shape") or not hasattr(leaf, "dtype"):
-        return None
-      base = self._mesh_sharding(leaf)
-      skip_zero1_host = (
-          is_optimizer
-          and bool(selected_paths)
-          and m3_offload.is_selective_host_opt_path(path, selected_paths, all_param_paths)
-      )
-      return (
-          (_zero1_sharding(self._mesh, leaf, base) or base) if (is_optimizer and zero1 and not skip_zero1_host) else base
-      )
-
-    def place(path: tuple[Any, ...], leaf: Any, *, is_optimizer: bool, keep_on_device: bool = False) -> Any:
-      nonlocal moved
-      # `device_put` would turn a Python scalar in the state into a device array.
-      target = target_base_sharding(path, leaf, is_optimizer=is_optimizer)
-      if target is None:
-        return leaf
-      if is_optimizer and offload and not selective_offload:
-        desired_kind = _DEVICE_MEMORY_KIND if keep_on_device else _HOST_MEMORY_KIND
-        if target.memory_kind != desired_kind:
-          target = target.with_memory_kind(desired_kind)
-      if getattr(leaf, "sharding", None) == target:
-        return leaf
-      moved = True
-      return self._place_leaf(leaf, target)
-
-    resident = None
-    if offload and not selective_offload and _OPTIMIZER_STATE_KEY in state_pure:
-      opt_subtree = state_pure.raw_mapping[_OPTIMIZER_STATE_KEY]
-      # Preserve leaf parity with `opt_subtree` for non-array Python scalars (where `None` would
-      # become a 0-leaf PyTree node and break `jax.tree.map` inside `device_resident_optimizer_mask`).
-      opt_base_shardings = jax.tree_util.tree_map_with_path(
-          lambda path, leaf: target_base_sharding(path, leaf, is_optimizer=True) or False,
-          opt_subtree,
-      )
-      resident = self._optimizer_resident_mask(opt_subtree, opt_base_shardings)
-    placed = nnx.State(
-        {
-            key: (
-                jax.tree_util.tree_map_with_path(
-                    lambda path, leaf, keep: place(path, leaf, is_optimizer=True, keep_on_device=keep),
-                    subtree,
-                    resident,
-                )
-                if key == _OPTIMIZER_STATE_KEY and resident is not None
-                else jax.tree_util.tree_map_with_path(
-                    functools.partial(place, is_optimizer=key == _OPTIMIZER_STATE_KEY), subtree
-                )
-            )
-            for key, subtree in state_pure.raw_mapping.items()
-        }
+    """Places every train-state leaf onto its target mesh, Zero-1, and host-offload sharding in one pass."""
+    placed, self._opt_resident_logged = engine_sharding.build_settled_state(
+        self._config,
+        self._mesh,
+        self._model,
+        self._read_state_pure(),
+        place_leaf_fn=self._place_leaf,
+        last_opt_resident_logged=self._opt_resident_logged,
     )
-
-    if not moved:
+    if placed is None:
       return
     with self._sharding_ctx():
       nnx.update(self.state, placed)
     self._invalidate_pure_state()
 
-  def _optimizer_resident_mask(self, optimizer_pure: Any, optimizer_shardings: Any) -> Any:
-    """Returns a boolean mask of optimizer leaves kept in device memory, or None when all are offloaded.
-
-    Uses `train_state_nnx.device_resident_optimizer_mask` to select the largest non-scalar optimizer
-    leaves (by per-device shard size under `optimizer_shardings`) up to `optimizer_device_resident_gib`.
-    """
-    gib = float(self._config.optimizer_device_resident_gib)
-    if gib == 0.0:
-      return None
-    mask, chosen, resident_bytes, offloaded_bytes = train_state_nnx.device_resident_optimizer_mask(
-        optimizer_pure,
-        optimizer_shardings,
-        device_resident_gib=gib,
-    )
-    names = tuple(path for path, _ in chosen)
-    if names != self._opt_resident_logged:
-      self._opt_resident_logged = names
-      gib_bytes = 1 << 30
-      if not chosen:
-        if offloaded_bytes > 0:
-          logging.warning(
-              "optimizer_device_resident_gib=%.6f GiB is smaller than every optimizer leaf; every leaf stays in"
-              " pinned host memory (%.3f GiB per device offloaded).",
-              gib,
-              offloaded_bytes / gib_bytes,
-          )
-        else:
-          logging.info(
-              "OPT-RESIDENT: optimizer state has no non-scalar leaves; scalar state stays in pinned host memory."
-          )
-      else:
-        logging.info(
-            "OPT-RESIDENT on: %d optimizer leaves (%.3f GiB per device, budget %.3f GiB; %.3f GiB offloaded) "
-            "stay in device memory between updates: %s",
-            len(chosen),
-            resident_bytes / gib_bytes,
-            gib,
-            offloaded_bytes / gib_bytes,
-            ", ".join(f"{path} {size / gib_bytes:.4f}" for path, size in chosen),
-        )
-    return mask if chosen else None
-
   def _reshard_model_params(self, state_pure: Any, params_shardings: Any) -> Any:
-    """Returns `state_pure` with its `nnx.Param` leaves moved onto `params_shardings`.
-
-    Used twice inside `_update_kernel`, in opposite directions: down to the Zero-1 layout
-    the optimizer state lives on, then back up to the replicated one the forward pass and
-    the kernel's `out_shardings` expect. Only parameters move -- the optimizer state is
-    already where it belongs, and the rngs and batch statistics alongside it have no
-    Zero-1 layout to speak of.
-    """
-    params_pure, rest_pure = nnx.split_state(state_pure[_MODEL_STATE_KEY], nnx.Param, ...)
-    params_pure = jax.tree.map(jax.sharding.reshard, params_pure, params_shardings)
-    return self._with_model_state(state_pure, nnx.merge_state(params_pure, rest_pure))
+    """Returns `state_pure` with its `nnx.Param` leaves moved onto `params_shardings`."""
+    return engine_sharding.reshard_model_params(state_pure, params_shardings)
 
   def _to_grad_dtype(self, x: Any, leaf_sharding: Any = None) -> Any:
     """Returns one gradient leaf, or its `jax.ShapeDtypeStruct`, in `grad_dtype`."""
-    if not hasattr(x, "dtype") or not jnp.issubdtype(x.dtype, jnp.floating):
-      return x
-    target = jnp.dtype(self._config.grad_dtype)
-    if x.dtype == target:
-      return x
-    if isinstance(x, jax.ShapeDtypeStruct):
-      return x.update(dtype=target)
-    if m3_offload.is_selective_host_offload_enabled(self._config):
-      return m3_offload.cast_grad_leaf(x, target, sharding=leaf_sharding)
-    return x.astype(target)
+    return engine_sharding.to_grad_dtype(self._config, x, leaf_sharding=leaf_sharding)
 
   def _freeze_mask_for(self, tree: Any) -> Any:
     """Returns which leaves of `tree` `trainable_parameters_mask` freezes, or None if it freezes none."""
@@ -1552,7 +1165,7 @@ class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):
       # `out_shardings` returns offloaded leaves to pinned host while resident leaves stay on device.
       state_pure = self._with_optimizer_state(
           state_pure,
-          jax.device_put(state_pure[_OPTIMIZER_STATE_KEY], optimizer_device_shardings),
+          jax.device_put(state_pure[engine_sharding.OPTIMIZER_STATE_KEY], optimizer_device_shardings),
       )
     # Where the gradients have to land before the optimizer can use them. Under Zero-1
     # that is the sharded layout the moments live on; otherwise the plain parameter one.
@@ -1627,8 +1240,8 @@ class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):
       else:
         local_state.apply_gradients(grads, stochastic_rounding_seed=sr_seed)
     _, new_state_pure = nnx.split(local_state)
-    if self._config.skip_step_on_spikes and _OPTIMIZER_STATE_KEY in new_state_pure:
-      opt_state = nnx.to_pure_dict(new_state_pure[_OPTIMIZER_STATE_KEY])["opt_state"]
+    if self._config.skip_step_on_spikes and engine_sharding.OPTIMIZER_STATE_KEY in new_state_pure:
+      opt_state = nnx.to_pure_dict(new_state_pure[engine_sharding.OPTIMIZER_STATE_KEY])["opt_state"]
       if isinstance(opt_state, dict) and "is_skipped" in opt_state:
         is_skipped_val = opt_state["is_skipped"].astype(jnp.float32)
     if self._config.skip_step_on_nan:
@@ -1697,41 +1310,30 @@ class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):
     return payload
 
   def _mesh_sharding(self, leaf: Any) -> jax.sharding.Sharding | None:
-    """Returns `leaf`'s own sharding when it lives on this mesh, else a replicated one.
-
-    Reading `.sharding` unconditionally mixes device sets inside one `jax.jit`: model
-    parameters come from `from_pretrained` as NamedShardings spanning the whole mesh,
-    while scalars the optimizer allocates eagerly (adamw's `count`) carry a
-    SingleDeviceSharding on device 0. jit rejects that combination with "Received
-    incompatible devices for jitted computation", naming two unrelated arrays and no
-    cause. Normalizing the strays to a replicated NamedSharding puts every argument on the
-    same device set, while leaving genuinely sharded parameters untouched.
-    """
-    if leaf is None:
-      return None
-    leaf_sharding = getattr(leaf, "sharding", None)
-    if isinstance(leaf_sharding, jax.sharding.NamedSharding) and leaf_sharding.mesh == self._mesh:
-      return leaf_sharding
-    return jax.sharding.NamedSharding(self._mesh, jax.sharding.PartitionSpec())
+    """Returns `leaf`'s own sharding when it lives on this mesh, else a replicated one."""
+    return engine_sharding.mesh_sharding(self._mesh, leaf)
 
   def _batch_axis_size(self, axis_names: Any) -> int:
     """Product of mesh dims backing one PartitionSpec entry (None -> 1)."""
-    if axis_names is None:
-      return 1
-    names = axis_names if isinstance(axis_names, tuple) else (axis_names,)
-    size = 1
-    for name in names:
-      size *= self._mesh.shape[name]
-    return size
+    return engine_sharding.batch_axis_size(self._mesh, axis_names)
 
   def _input_data_spec(self) -> tuple[Any, ...]:
-    """Returns the PartitionSpec entries MaxText shards a `[batch, sequence]` input by.
+    """Returns the PartitionSpec entries MaxText shards a `[batch, sequence]` input by."""
+    return engine_sharding.input_data_spec(self._config, self._mesh)
 
-    One call to `get_input_data_sharding`, which resolves
-    `config.input_data_sharding_logical_axes` against the live mesh and rules. Read once
-    per batch rather than per leaf: it is the same answer for all of them.
-    """
-    return tuple(sharding.get_input_data_sharding(self._config, self._mesh).spec)
+  def _warn_replicated_batch(self, batch_dim: int, axis_name: Any, axis_size: int, *, fwd_only: bool) -> None:
+    """Logs once per path per engine instance when a batch dim does not divide the mesh axis."""
+    warned = self._fwd_only_replicated_batch_warned if fwd_only else self._replicated_batch_warned
+    if not warned:
+      if fwd_only:
+        self._fwd_only_replicated_batch_warned = True
+        input_label = "Forward-only input"
+      else:
+        self._replicated_batch_warned = True
+        input_label = "Loss input"
+      logging.warning(
+          engine_sharding.REPLICATED_BATCH_DIM_WARNING, input_label, batch_dim, axis_name, axis_size, axis_size
+      )
 
   def _leaf_data_sharding(
       self,
@@ -1739,91 +1341,33 @@ class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):
       data_spec: tuple[Any, ...],
       fwd_only: bool = False,
   ) -> jax.sharding.NamedSharding | None:
-    """Returns where one input leaf goes, given the `[batch, sequence]` spec above.
-
-    `data_spec` describes a rank-2 input, so it cannot be used as a pytree prefix for a
-    `gen_model_input_fn` batch or `fwd_only` payload, whose leaves have mixed rank -- a rank-2
-    spec applied to a rank-1 array is an error. Each leaf instead takes the leading entries its
-    own rank can absorb, so the batch dimension stays sharded and everything below it is
-    replicated.
-
-    A leaf whose batch dim doesn't evenly divide the batch axis's mesh size replicates
-    that dim instead of sharding it -- every device holds and computes on the same data
-    with no cross-device split, which is correct (there's nothing to reduce back together
-    afterwards) but wastes compute across the axis for that micro-batch. Because that is an
-    N-fold cost, each path (`fwd_bwd` and `fwd_only`) warns once per engine instance.
-    Sequence packing reaches this from the distributed packer, whose row count is tunix's
-    `train_micro_batch_size` and defaults to 1; the colocated packer sizes its rows as
-    `fsdp * dp` and so shards cleanly by construction.
-
-    Args:
-      leaf: One input array, or None.
-      data_spec: The `[batch, sequence]` PartitionSpec entries from `_input_data_spec`.
-      fwd_only: When True, tracks warning state with `_fwd_only_replicated_batch_warned`
-        and labels the log for forward-only inputs rather than training loss inputs.
-    """
-    if leaf is None:
-      return None
-    rank = jnp.ndim(leaf)
-    spec = list(data_spec[:rank])
-    if spec and spec[0] is not None:
-      axis_size = self._batch_axis_size(spec[0])
-      if leaf.shape[0] % axis_size:
-        # Warn once per path per instance, not per leaf: this runs under a tree_map over
-        # every input leaf, and they normally share a batch dim.
-        warned = self._fwd_only_replicated_batch_warned if fwd_only else self._replicated_batch_warned
-        if not warned:
-          if fwd_only:
-            self._fwd_only_replicated_batch_warned = True
-            input_label = "Forward-only input"
-          else:
-            self._replicated_batch_warned = True
-            input_label = "Loss input"
-          logging.warning(_REPLICATED_BATCH_DIM_WARNING, input_label, leaf.shape[0], spec[0], axis_size, axis_size)
-        spec[0] = None
-    return jax.sharding.NamedSharding(self._mesh, jax.sharding.PartitionSpec(*spec))
+    """Returns where one input leaf goes, given the `[batch, sequence]` spec."""
+    return engine_sharding.leaf_data_sharding(
+        self._mesh,
+        leaf,
+        data_spec,
+        axis_size_fn=self._batch_axis_size,
+        on_indivisible_batch=functools.partial(self._warn_replicated_batch, fwd_only=fwd_only),
+    )
 
   def _batch_data_shardings(self, dynamic_batch: Any) -> Any:
-    """Builds a per-leaf sharding tree for the traced part of a training batch.
-
-    `fwd_bwd` uses this for training batches (`fwd_only=False`); `fwd_only` uses
-    `_fwd_only_data_shardings` so forward-only payloads keep rank-0/zero-width arrays
-    replicated and warn independently on indivisible batches.
-
-    Args:
-      dynamic_batch: The traced half of a loss-input batch.
-
-    Returns:
-      A sharding tree matching `dynamic_batch`'s structure.
-    """
+    """Builds a per-leaf sharding tree for the traced part of a training batch."""
     data_spec = self._input_data_spec()
     return jax.tree.map(lambda leaf: self._leaf_data_sharding(leaf, data_spec), dynamic_batch)
 
   def _align_batch_inputs(self, inputs: Any) -> Any:
     """Commits addressable `jax.Array` batch leaves whose sharding differs from the kernel's data sharding."""
     data_spec = self._input_data_spec()
-
-    def align(leaf: Any) -> Any:
-      if not isinstance(leaf, jax.Array) or not leaf.is_fully_addressable:
-        return leaf
-      target = self._leaf_data_sharding(leaf, data_spec)
-      if target is None or leaf.sharding == target:
-        return leaf
-      return jax.device_put(leaf, target)
-
-    return jax.tree.map(align, inputs)
+    return engine_sharding.align_batch_inputs(inputs, functools.partial(self._leaf_data_sharding, data_spec=data_spec))
 
   def _fwd_only_data_shardings(self, payload: Any) -> Any:
     """Builds per-leaf input shardings for `fwd_only`, keeping rank-0 and empty arrays replicated."""
     data_spec = self._input_data_spec()
-    replicated = jax.sharding.NamedSharding(self._mesh, jax.sharding.PartitionSpec())
-
-    def leaf_sharding(leaf: Any) -> jax.sharding.NamedSharding | None:
-      if jnp.ndim(leaf) == 0 or 0 in leaf.shape:
-        return replicated
-      return self._leaf_data_sharding(leaf, data_spec, fwd_only=True)
-
-    return jax.tree.map(leaf_sharding, payload)
+    return engine_sharding.fwd_only_data_shardings(
+        self._mesh,
+        payload,
+        functools.partial(self._leaf_data_sharding, data_spec=data_spec, fwd_only=True),
+    )
 
   def _build_jitted_kernels(self, dynamic_batch: Any, static_batch: dict[str, Any]) -> dict[str, Any]:
     """Builds the sharded `jax.jit` wrappers for one batch structure and populates dispatch shardings."""
@@ -1851,7 +1395,7 @@ class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):
     rest_shardings = jax.tree.map(self._mesh_sharding, rest_pure)
     batch_shardings = self._batch_data_shardings(dynamic_batch)
     # Defer cross-replica gradient reduction to `_update_kernel` under pure data parallelism.
-    self._reduced_params_shardings, self._unreduced_grad_shardings = _deferred_all_reduce_shardings(
+    self._reduced_params_shardings, self._unreduced_grad_shardings = engine_sharding.deferred_all_reduce_shardings(
         self._config, self._mesh, params_shardings
     )
     self._zero1_params_shardings = self._zero1_shardings_for(params_pure, params_shardings)
@@ -1863,14 +1407,14 @@ class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):
     else:
       self._plain_grad_shardings = params_shardings
     self._selective_grad_shardings = grad_shardings
-    if self._zero1_params_shardings is not None and _MODEL_STATE_KEY in state_mesh_shardings:
-      _, rest_model_sh = nnx.split_state(state_mesh_shardings[_MODEL_STATE_KEY], nnx.Param, ...)
+    if self._zero1_params_shardings is not None and engine_sharding.MODEL_STATE_KEY in state_mesh_shardings:
+      _, rest_model_sh = nnx.split_state(state_mesh_shardings[engine_sharding.MODEL_STATE_KEY], nnx.Param, ...)
       self._selective_state_shardings = self._with_model_state(
           state_mesh_shardings, nnx.merge_state(self._zero1_params_shardings, rest_model_sh)
       )
     else:
       self._selective_state_shardings = state_mesh_shardings
-    self._uncast_grad_mask = _all_reduced_grad_mask(self._config, self._mesh, grad_shardings, params_pure)
+    self._uncast_grad_mask = engine_sharding.all_reduced_grad_mask(self._config, self._mesh, grad_shardings, params_pure)
     self._cast_uncast_grads = None
     if self._uncast_grad_mask is not None:
       uncast_shardings = [
@@ -1886,8 +1430,8 @@ class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):
     self._optimizer_device_shardings = None
     if self._optimizer_offload_enabled() and not m3_offload.is_selective_host_offload_enabled(self._config):
       self._optimizer_device_shardings = jax.tree.map(
-          lambda s: s.with_memory_kind(_DEVICE_MEMORY_KIND),
-          state_mesh_shardings[_OPTIMIZER_STATE_KEY],
+          lambda s: s.with_memory_kind(engine_sharding.DEVICE_MEMORY_KIND),
+          state_mesh_shardings[engine_sharding.OPTIMIZER_STATE_KEY],
       )
 
     # `fwd_bwd` keeps `params` non-donated (same shard-shape would alias weights into gradients);
@@ -2031,11 +1575,11 @@ class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):
 
   def _mesh_avals(self, tree: Any) -> Any:
     """Turns array leaves into `ShapeDtypeStruct`s on their mesh shardings."""
-    return jax.tree.map(lambda leaf: to_aval(leaf, self._mesh_sharding(leaf)), tree)
+    return engine_sharding.mesh_avals(self._mesh, tree)
 
   def _batch_avals(self, dynamic_batch: Any) -> Any:
     """Turns dynamic batch leaves into `ShapeDtypeStruct`s on the engine's input data shardings."""
-    return jax.tree.map(to_aval, dynamic_batch, self._batch_data_shardings(dynamic_batch))
+    return jax.tree.map(engine_sharding.to_aval, dynamic_batch, self._batch_data_shardings(dynamic_batch))
 
   def _lower_kernels(self, dummy_data: datatypes.TrainerPayload) -> dict[str, jax.stages.Lowered]:
     """Lowers `fwd_bwd`, `accumulate`, and `update` from a sample payload without running XLA."""

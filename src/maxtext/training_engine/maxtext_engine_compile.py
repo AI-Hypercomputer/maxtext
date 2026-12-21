@@ -66,6 +66,7 @@ from maxtext.configs import maxtext_engine_types
 from maxtext.configs import pyconfig
 from maxtext.m3.infra import offload as m3_offload
 from maxtext.trainers.pre_train import train_compile as pre_train_compile
+from maxtext.training_engine import engine_sharding
 from maxtext.training_engine import grpo_engine_compile
 from maxtext.training_engine import maxtext_engine
 from maxtext.training_engine import memory_report
@@ -255,7 +256,7 @@ class AbstractMaxTextEngine(maxtext_engine.MaxTextTrainingEngine):
           " compiling is what places the optimizer state on the layout it"
           " runs on."
       )
-    return jax.tree.map(maxtext_engine.to_aval, self._read_state_pure())
+    return jax.tree.map(engine_sharding.to_aval, self._read_state_pure())
 
   def _checkpoint_dir(self) -> str:
     """Returns no directory: Orbax creates whatever it is given, and this engine can never save."""

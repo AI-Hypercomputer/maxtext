@@ -824,6 +824,7 @@ class ShardedLoopTest(parameterized.TestCase):
 
     n = len(self.devices)
     with mock.patch.dict(sys.modules, stub_modules):
+      from maxtext.training_engine import engine_sharding  # pylint: disable=import-outside-toplevel
       from maxtext.training_engine import maxtext_engine  # pylint: disable=import-outside-toplevel
 
       eng_cfg = pyconfig.initialize(
@@ -869,7 +870,7 @@ class ShardedLoopTest(parameterized.TestCase):
       eng_mesh = mesh_from_config(eng_cfg, devices=self.devices)
       with jax.set_mesh(eng_mesh):
         engine = maxtext_engine.MaxTextTrainingEngine(eng_cfg, mesh=eng_mesh)
-        self.assertIsNone(maxtext_engine._zero1_active(eng_cfg, eng_mesh))  # pylint: disable=protected-access
+        self.assertIsNone(engine_sharding.zero1_active(eng_cfg, eng_mesh))
         before = [np.asarray(p) for p in jax.tree.leaves(nnx.to_pure_dict(nnx.state(engine.model, nnx.Param)))]
         bsz, seq = int(eng_cfg.micro_batch_size_to_train_on), eng_cfg.max_target_length
         rng = np.random.default_rng(0)

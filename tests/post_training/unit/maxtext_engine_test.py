@@ -43,6 +43,7 @@ from maxtext.integration.tunix import tunix_adapter
 from maxtext.optimizers import optimizers
 from maxtext.training_engine import base_engine
 from maxtext.training_engine import checkpointing
+from maxtext.training_engine import engine_sharding
 from maxtext.training_engine import engine_types
 from maxtext.training_engine import maxtext_engine
 from maxtext.training_engine import maxtext_engine_compile
@@ -3259,6 +3260,7 @@ for mod in (
     "engine_types",
     "base_engine",
     "pretrain_engine",
+    "engine_sharding",
     "metrics",
     "inflight_throttler",
     "checkpointing",
@@ -4018,7 +4020,7 @@ for mod in (
 
     # Batch dim 1 against a 2-wide axis: indivisible, so the dim must be replicated.
     with mock.patch.object(
-        maxtext_engine.sharding,
+        engine_sharding.sharding,
         "get_input_data_sharding",
         return_value=self._sharded_batch_spec(t),
     ):
@@ -4041,7 +4043,7 @@ for mod in (
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
 
     with mock.patch.object(
-        maxtext_engine.sharding,
+        engine_sharding.sharding,
         "get_input_data_sharding",
         return_value=self._sharded_batch_spec(t),
     ):
@@ -4169,7 +4171,7 @@ for mod in (
 
     with (
         mock.patch.object(
-            maxtext_engine.sharding,
+            engine_sharding.sharding,
             "get_input_data_sharding",
             return_value=self._sharded_batch_spec(t),
         ),
@@ -4247,7 +4249,7 @@ for mod in (
     seen_rules: list[Any] = []
 
     def fn(model, unused_payload):
-      seen_rules.append(maxtext_engine.sharding.get_logical_axis_rules())
+      seen_rules.append(engine_sharding.sharding.get_logical_axis_rules())
       return jnp.sum(model.weights[...])
 
     t.with_fwd_only_fn(fn)
@@ -4256,7 +4258,7 @@ for mod in (
     self.assertLen(seen_rules, 1)
     self.assertTrue(seen_rules[0])
     # And released on exit: the scope is a loan, not a global mode switch.
-    self.assertFalse(maxtext_engine.sharding.get_logical_axis_rules())
+    self.assertFalse(engine_sharding.sharding.get_logical_axis_rules())
 
   def test_fwd_only_caches_compiled_executable_and_invalidates_on_rebind(self):
     """Caches one compiled executable with donate_argnums=() and invalidates on fn/static rebind."""
@@ -4354,7 +4356,7 @@ for mod in (
     )
     self.mock_from_pretrained.return_value = (DummyNNXModel(), mesh)
     with (
-        mock.patch.object(maxtext_engine, "_zero1_active", return_value=None),
+        mock.patch.object(engine_sharding, "zero1_active", return_value=None),
         mock.patch.object(
             maxtext_engine.train_utils,
             "create_training_optimizer",
@@ -4533,7 +4535,7 @@ for mod in (
     mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
     self.mock_from_pretrained.return_value = (DummyNNXModel(), mesh)
     with (
-        mock.patch.object(maxtext_engine, "_zero1_active", return_value=None),
+        mock.patch.object(engine_sharding, "zero1_active", return_value=None),
         mock.patch.object(
             maxtext_engine.train_utils,
             "create_training_optimizer",
@@ -4823,7 +4825,7 @@ for mod in (
 
   def _rules_and_mesh(self):
     """The logical axis rules and the abstract mesh in force right now."""
-    return maxtext_engine.sharding.get_logical_axis_rules(), jax.sharding.get_abstract_mesh()
+    return engine_sharding.sharding.get_logical_axis_rules(), jax.sharding.get_abstract_mesh()
 
   def test_build_model_uses_rules_without_mesh(self):
     """What `from_pretrained` sees when Tunix constructs the engine with a mesh.
@@ -4893,9 +4895,7 @@ for mod in (
     """`add_data_to_sharding` builds a fresh sharding; the memory kind must survive it."""
     mesh = self.mock_from_pretrained.return_value[1]
     base = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None)).with_memory_kind("pinned_host")
-    target = maxtext_engine._zero1_sharding(  # pylint: disable=protected-access
-        mesh, jax.ShapeDtypeStruct((4,), jnp.float32), base
-    )
+    target = engine_sharding.zero1_sharding(mesh, jax.ShapeDtypeStruct((4,), jnp.float32), base)
     self.assertIsNotNone(target)
     self.assertIn("data", jax.tree.leaves(tuple(target.spec)))
     self.assertEqual(target.memory_kind, "pinned_host")

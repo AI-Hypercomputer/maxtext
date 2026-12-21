@@ -62,6 +62,7 @@ from flax import struct
 import jax
 import jax.numpy as jnp
 from maxtext.configs import pyconfig
+from maxtext.training_engine import engine_sharding
 from maxtext.training_engine import maxtext_engine
 from maxtext.utils import maxtext_utils
 import numpy as np
@@ -74,7 +75,7 @@ from tunix.rl.common import datatypes
 pytestmark = [pytest.mark.post_training, pytest.mark.cpu_only]
 
 _REQUIRED_DEVICES = 4
-_DATA = maxtext_engine._DATA_AXIS  # pylint: disable=protected-access
+_DATA = engine_sharding.DATA_AXIS
 _SENTINEL = "MAXTEXT_ENGINE_DATA_PARALLEL_TESTS_PASSED"
 _RAN = re.compile(rf"{_SENTINEL} ran=(\d+)")
 _CHILD_ENV = "_MAXTEXT_DP_CHILD"
@@ -217,7 +218,7 @@ def _batch(cfg: pyconfig.HyperParameters, seed: int) -> dict[str, np.ndarray]:
 
 def _no_deferral():
   """Patches the deferral gate shut, leaving everything else about the engine identical."""
-  return mock.patch.object(maxtext_engine, "_deferred_all_reduce_shardings", return_value=(None, None))
+  return mock.patch.object(engine_sharding, "deferred_all_reduce_shardings", return_value=(None, None))
 
 
 def _axes(spec) -> list[str]:
@@ -518,7 +519,7 @@ class GateTest(_MULTI_DEVICE_BASE):
     cfg, mesh = self._situation(overrides, auto_axis_mesh)
     shardings = {"w": jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())}
 
-    reduced, unreduced = maxtext_engine._deferred_all_reduce_shardings(cfg, mesh, shardings)  # pylint: disable=protected-access
+    reduced, unreduced = engine_sharding.deferred_all_reduce_shardings(cfg, mesh, shardings)
 
     if deferral:
       self.assertEqual(reduced["w"].spec.reduced, {_DATA})
@@ -538,7 +539,7 @@ class GateTest(_MULTI_DEVICE_BASE):
     # The flag on, so that what is being read is the situation and not the flag.
     cfg, mesh = self._situation(overrides, auto_axis_mesh, shard_optimizer_over_data=True)
 
-    declined = maxtext_engine._zero1_active(cfg, mesh)  # pylint: disable=protected-access
+    declined = engine_sharding.zero1_active(cfg, mesh)
 
     if zero1_declined_for is None:
       self.assertIsNone(declined)
@@ -547,7 +548,7 @@ class GateTest(_MULTI_DEVICE_BASE):
 
   def test_the_zero1_gate_declines_when_the_flag_is_off(self):
     """The flag being off is a reason like any other, so one call answers "should this run"."""
-    self.assertIsNotNone(maxtext_engine._zero1_active(_config(), _mesh()))  # pylint: disable=protected-access
+    self.assertIsNotNone(engine_sharding.zero1_active(_config(), _mesh()))
 
   @parameterized.named_parameters(
       ("over_data_alone", jax.sharding.PartitionSpec(_DATA)),
@@ -561,7 +562,7 @@ class GateTest(_MULTI_DEVICE_BASE):
     mesh = _mesh()
     shardings = {"w": jax.sharding.NamedSharding(mesh, spec)}
 
-    reduced, unreduced = maxtext_engine._deferred_all_reduce_shardings(_config(), mesh, shardings)  # pylint: disable=protected-access
+    reduced, unreduced = engine_sharding.deferred_all_reduce_shardings(_config(), mesh, shardings)
 
     self.assertEmpty(reduced["w"].spec.reduced)
     self.assertEmpty(unreduced["w"].spec.unreduced)
@@ -575,7 +576,7 @@ class LeafPlacementTest(_MULTI_DEVICE_BASE):
     replicated = jax.sharding.PartitionSpec(*(None,) * len(shape))
     base = jax.sharding.NamedSharding(mesh, replicated if spec is None else spec)
     aval = jax.ShapeDtypeStruct(shape, jax.numpy.float32)
-    return maxtext_engine._zero1_sharding(mesh, aval, base)  # pylint: disable=protected-access
+    return engine_sharding.zero1_sharding(mesh, aval, base)
 
   def test_adds_the_data_axis_to_the_first_dimension_that_divides(self):
     self.assertEqual(self._place((128, 64)).spec, jax.sharding.PartitionSpec(_DATA, None))
