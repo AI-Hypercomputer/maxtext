@@ -1179,6 +1179,10 @@ class AgainstMaxText(unittest.TestCase):
     )
     self.assertEqual(os.listdir(d), [])
 
+  # By hand (MAXTEXT_MPMD_SLOW_TESTS=1), not nightly: MaxText's trainer twice (the 1- and 2-device control) and the
+  # three pipeline arms, five steps each, took 450 s on CI's nightly run, past its 120 s cap for one test; the DeepSeek
+  # test_exact_trains_as_maxtext_fp32 (109 s) keeps the nightly check that a MaxText bump trains the same.
+  @testing.slow
   def test_qwen_trains_as_maxtext_fp32(self):
     """End to end in fp32 (weights and compute; the pure-JAX kernels) on Qwen3.8-2.4T's layers at tiny widths:
     `init --model qwen3.8-2.4t-a95b`, then MaxText's trainer (its qwen3_5 decoder, scanned blocks, the partial RoPE

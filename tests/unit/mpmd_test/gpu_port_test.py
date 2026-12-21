@@ -138,6 +138,7 @@ from tests.unit.mpmd_test.ds_ep_test import (
     tiny_xla,
 )
 from tests.unit.mpmd_test.ds_ep_qwen_test import Q_TINY, Q_TINY_ARGS, qtiny_xla
+from tests.unit.mpmd_test.exact_dsv3_test import compile_once
 from tests.unit.mpmd_test.ragged_buffer_test import (
     DROPPING,
     MESH_SPECS as RB_SPECS,
@@ -1433,22 +1434,27 @@ class TokamaxPipeline(unittest.TestCase):
   def test_bf16_bitwise_without_excess_precision(self):
     """With XLA:CPU's excess precision off (--xla_allow_excess_precision=false, in a fresh interpreter: XLA reads its
     flags once) a bf16 step under split_dw 'sum' is bit for bit too: the bf16 differences are XLA's fusion-dependent
-    rounding, not the port's."""
+    rounding, not the port's.  On one chunk a stage and 128-token sequences (each kernel's bits do not depend on
+    those), and the interpreter keeps this process's other XLA flags (in a CPU test run tests/conftest.py's compile
+    flags, about a third off its compiles) but its device count and YNN setting."""
     script = textwrap.dedent(
         """
         import json
         from tests.unit.mpmd_test import gpu_port_test as t
-        args = t.E2E_ARGS + ['--dtype', 'bfloat16', '--rs-dtype', 'bfloat16', '--split-dw', 'sum']
+        args = t.E2E_ARGS + ['--dtype', 'bfloat16', '--rs-dtype', 'bfloat16', '--split-dw', 'sum', '--vv', '1',
+                             '--layers', '2', '--seq', '128']
         got, want = t.pipeline_step(args + t.TOKAMAX_ARGS), t.pipeline_step(args + t.RAGGED_ARGS)
         print(json.dumps(dict(loss=got[1] == want[1], sumsq=got[2] == want[2],
                               leaves=[bool((a == b).all()) for (_, a), (_, b) in zip(got[3], want[3])])))
         """
     )
+    drop = ("--xla_force_host_platform_device_count=", "--xla_allow_excess_precision=", testing.YNN_FLAG + "=")
+    flags = [f for f in os.environ.get("XLA_FLAGS", "").split() if not f.startswith(drop)]
     env = dict(
         os.environ,
         JAX_PLATFORMS="cpu",
         PYTHONPATH=testing.child_pythonpath(__name__),
-        XLA_FLAGS="--xla_force_host_platform_device_count=8 --xla_allow_excess_precision=false",
+        XLA_FLAGS=" ".join(flags + ["--xla_force_host_platform_device_count=8", "--xla_allow_excess_precision=false"]),
     )
     out = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=1200)
     self.assertEqual(out.returncode, 0, out.stderr[-3000:])
@@ -2558,7 +2564,9 @@ class DirectExperts(unittest.TestCase):
   split, fp32 storage and compute): every chunk's routed leaves are read in place, the prefetch plans and the update's
   gathers leave them out, the loop's weights hold the storage buffers themselves -- every step, the chunks the
   update gathers and those a prefetch brings (the first stage's later chunk, Pipeline._install) -- and three steps
-  train bit for bit as with the copy (off): losses, norms, every parameter."""
+  train bit for bit as with the copy (off): losses, norms, every parameter.  Qwen3.8's take two steps of 128-token
+  sequences: the second runs on the update's gathers as every later one does, and what is compared does not depend on
+  the sizes.  The two pipelines' programs are alike but for the gathers: each compiled once (compile_once)."""
 
   TAIL = [
       "--stages",
@@ -2584,19 +2592,34 @@ class DirectExperts(unittest.TestCase):
       "interleaved",
   ]
 
+  # test_deepseek's and test_qwen's pipelines (base flags) and steps
+  DEEPSEEK = (TINY_ARGS + ["--layers", "4"], 3)
+  QWEN = (Q_TINY_ARGS + ["--layer-split", "", "--attn", "reference", "--seq", "128"], 2)
+
+  @classmethod
+  def setUpClass(cls):
+    # The copy runs (--direct-experts off) the in-place runs are held to (`copy_run`'s memo), and one compile cache:
+    # the two pipelines' programs are alike but for the gathers.  CI runs a class's tests on one worker in name order:
+    # test_copies_deepseek and test_copies_qwen, by name the first, run the copies, so test_deepseek and test_qwen run
+    # the in-place pipelines alone, on programs compiled already.  A test run alone runs its copy itself.
+    cls.copies = {}
+    cls.enterClassContext(compile_once())
+
   @staticmethod
-  def watch(p):
+  def watch(p, ids=None):
     """Watch the weights `p`'s step loop runs on: as the loop starts (the update's gathers, through Pipeline._whole)
-    and as a prefetch completes a chunk's (Pipeline._install), each in-place leaf against the step's params, by
-    buffer.  -> {(stage, slot, 'update' or 'prefetch'): [whether each was the storage's own buffer, every time]}."""
+    and as a prefetch completes a chunk's (Pipeline._install), each of a chunk's leaves `ids(chunk)` names (default:
+    the in-place ones) against the step's params, by buffer.  -> {(stage, slot, 'update' or 'prefetch'): [whether
+    each was the storage's own buffer, every time]}."""
     ptr = lambda a: a.addressable_shards[0].data.unsafe_buffer_pointer()
+    ids = ids or (lambda ch: p.direct.get(ch.index, ()))
     seen, run, install = {}, p._run, p._install
 
     def note(how, params, s, i, w):
-      ids = p.direct.get(p.stage_chunks[s][i].index, ())
-      if ids and w is not None:
+      js = ids(p.stage_chunks[s][i])
+      if js and w is not None:
         got, own = jax.tree.leaves(w), jax.tree.leaves(params[s][i])
-        seen.setdefault((s, i, how), []).extend(ptr(got[j]) == ptr(own[j]) for j in ids)
+        seen.setdefault((s, i, how), []).extend(ptr(got[j]) == ptr(own[j]) for j in js)
 
     def watched_run(params, wc, batch, overlap):
       for s, ws in enumerate(wc):
@@ -2623,11 +2646,11 @@ class DirectExperts(unittest.TestCase):
     self.assertIn("prefetch", {k[2] for k in seen})
     self.assertTrue(all(all(v) for v in seen.values()), seen)
 
-  def run_steps(self, base, mode, steps=3):
-    """`steps` steps of the pipeline `base` + TAIL builds under --direct-experts `mode`, its loop watched -> (the
-    pipeline, what `watch` saw, every step's (loss partials, gradient norm), the final params' leaves)."""
+  def run_steps(self, base, mode, steps=3, ids=None):
+    """`steps` steps of the pipeline `base` + TAIL builds under --direct-experts `mode`, its loop watched (`ids`) ->
+    (the pipeline, what `watch` saw, every step's (loss partials, gradient norm), the final params' leaves)."""
     p = dsp.build(dsp.make_parser().parse_args(base + self.TAIL + ["--direct-experts", mode]))
-    seen = self.watch(p)
+    seen = self.watch(p, ids)
     params, opts, wc0 = p.init(jax.random.key(0))
     lrs, batch = p.lr_arrays(1e-3), p.synthetic_batch()
     out = []
@@ -2637,9 +2660,29 @@ class DirectExperts(unittest.TestCase):
     leaves = [np.asarray(x) for x in jax.tree.leaves(params)]
     return p, seen, out, leaves
 
-  def check(self, base):
-    p0, _, n0, w0 = self.run_steps(base, "off")
-    p1, seen, n1, w1 = self.run_steps(base, "on")
+  def copy_run(self, base, steps):
+    """run_steps under --direct-experts off, every routed leaf watched -- once a pipeline (the class's memo)."""
+    key = (tuple(base), steps)
+    if key not in self.copies:
+      self.copies[key] = self.run_steps(base, "off", steps, ids=ds_ep.routed_leaf_ids)
+    return self.copies[key]
+
+  def check_copies(self, base, steps):
+    """The copy run of `base` (copy_run): no leaf read in place, and every chunk's routed leaves are compute copies,
+    never the storage's own buffers, each time the loop takes them (a prefetched chunk among them) -- what
+    --direct-experts on saves, and the run its in-place twin is held to."""
+    p, seen, _, _ = self.copy_run(base, steps)
+    self.assertEqual(p.direct, {})
+    self.assertEqual(
+        {k[:2] for k in seen},
+        {(s, i) for s in range(p.S) for i, ch in enumerate(p.stage_chunks[s]) if ds_ep.routed_leaf_ids(ch)},
+    )
+    self.assertIn("prefetch", {k[2] for k in seen})
+    self.assertFalse(any(any(v) for v in seen.values()), seen)
+
+  def check(self, base, steps=3):
+    p0, _, n0, w0 = self.copy_run(base, steps)
+    p1, seen, n1, w1 = self.run_steps(base, "on", steps)
     self.assertEqual(p0.direct, {})
     self.assertEqual(p1.direct, {ch.index: ds_ep.routed_leaf_ids(ch) for ch in p1.chunks})
     self.assertTrue(all(len(v) == 3 for v in p1.direct.values()))  # wi_0, wi_1, wo
@@ -2658,12 +2701,22 @@ class DirectExperts(unittest.TestCase):
     self.assertIn("read in place (fsdp 1: no compute copy)", p1.summary())
 
   @pytest.mark.scheduled_only
+  def test_copies_deepseek(self):
+    """check_copies of test_deepseek's pipeline (setUpClass: this test runs the copy test_deepseek reads)."""
+    self.check_copies(*self.DEEPSEEK)
+
+  @pytest.mark.scheduled_only
+  def test_copies_qwen(self):
+    """check_copies of test_qwen's pipeline (setUpClass: this test runs the copy test_qwen reads)."""
+    self.check_copies(*self.QWEN)
+
+  @pytest.mark.scheduled_only
   def test_deepseek(self):
-    self.check(TINY_ARGS + ["--layers", "4"])
+    self.check(*self.DEEPSEEK)
 
   @pytest.mark.scheduled_only
   def test_qwen(self):
-    self.check(Q_TINY_ARGS + ["--layer-split", "", "--attn", "reference"])
+    self.check(*self.QWEN)
 
   @pytest.mark.scheduled_only
   def test_one_host_gather_and_repeat_scope(self):

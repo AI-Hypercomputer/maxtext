@@ -40,12 +40,13 @@ This file pins what the conversion adds:
     placements, ragged and dense, against the single-device model at the
     measured fp32 floor.
 
-The default set takes a few seconds on 4 fake CPU devices:
+The default set takes about 11 s on one CPU core, with 4 fake CPU devices:
     JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=4 \\
         python3 -m pytest tests/unit/mpmd_test/qwen35_explicit_test.py
 """
 
 import ast
+import functools
 import pathlib
 import re
 import unittest
@@ -65,6 +66,7 @@ from maxtext.experimental.mpmd.jax.qwen35 import model as qm
 from maxtext.experimental.mpmd.jax.qwen35 import train as qt
 from maxtext.experimental.mpmd.jax import sharding_mode as mode
 from maxtext.experimental.mpmd.jax.sharding_mode import ShardPolicy
+
 
 AUTO, EXPLICIT = AxisType.Auto, AxisType.Explicit
 OPS = pathlib.Path(_ops.__file__)
@@ -126,6 +128,10 @@ def _fsdp_spec(avals, n_shards, axis="fsdp"):
 
 
 # --------------------------------------------------------- today's program
+# The classes that run on every PR alone share one CI worker (xdist_group): a worker that enters another test module
+# clears jax's caches and collects garbage (tests/conftest.py), about a second of CI time a switch.  The classes
+# with scheduled tests are left to spread over the workers, so that a scheduled run does not serialize them.
+@pytest.mark.xdist_group(name="qwen35_explicit_test.every_pr")
 class OpsTodaysExpressionTest(unittest.TestCase):
   """Under none and auto (the stage mesh in context, as a caller entering
   `manual`'s regions traces it), every `_ops` body is the expression part 1
@@ -243,6 +249,7 @@ class OpsTodaysExpressionTest(unittest.TestCase):
 
 
 # -------------------------------------------------------------- call sites
+@pytest.mark.xdist_group(name="qwen35_explicit_test.every_pr")
 class OpsCallSiteTest(unittest.TestCase):
   """`_ops` is the port's one sharding seam, and inside it every sharding
   decision is `mode`'s (the model code makes no sharding call of its own): no
@@ -289,6 +296,7 @@ class OpsCallSiteTest(unittest.TestCase):
 
 
 # ------------------------------------------------------------ custom VJPs
+@pytest.mark.xdist_group(name="qwen35_explicit_test.every_pr")
 class CustomVjpTest(unittest.TestCase):
   """`gdn.unit_lower_inv` (E1) on an Explicit 2-device mesh, the batch of
   matrices sharded: each matrix is inverted (and differentiated) on its own
@@ -324,53 +332,88 @@ class CustomVjpTest(unittest.TestCase):
 
 
 # ----------------------------------------------------------------- the GDN
+def _gdn_loss(p, x, s, c):
+  return jnp.sum(gdn.gated_delta_net(p, x, s, c) ** 2)
+
+
+@functools.cache
+def _gdn_programs(cfg):
+  """GdnLayerTest's two programs for `cfg`, jitted once a config: the loss of one Gated DeltaNet layer and its
+  gradients with respect to the weights and x, unsharded (`(p, x, s) -> (loss, (dp, dx))`) and traced with
+  `_mesh(EXPLICIT)` in context."""
+  vg = jax.value_and_grad(lambda p, x, s: _gdn_loss(p, x, s, cfg), argnums=(0, 1))
+  return jax.jit(vg), jax.jit(_in(_mesh(EXPLICIT), vg))
+
+
 class GdnLayerTest(unittest.TestCase):
   """One Gated DeltaNet layer, fwd + bwd, on an Explicit 2-device mesh with
   FSDP-stored weights (each projection left sharded, its matmul typed like
-  the activation), its core inline and per device."""
+  the activation), its core inline and per device.  On every PR the plain
+  path and the packed one, a config each (two programs each, the unsharded
+  layer's and the explicit one's); test_every_layout (scheduled_only) adds
+  the packed path on the padding alone and under the shift conv."""
 
   def setUp(self):
     if len(jax.devices()) < 2:
       self.skipTest("needs 2 devices")
 
-  def test_inline_core(self):
-    """E1-E4: the core typed op by op.  The per-device core ('manual') is
-    ExplicitModelTest's (scheduled_only)."""
+  @staticmethod
+  def padding():
+    """Two rows of 20 tokens, padding at the end of the second."""
     seg = np.ones((2, 20), np.int32)
     seg[1, 15:] = 0  # padding on the path
-    for packing in (True, False):
-      with self.subTest(gdn_packing=packing):
-        self.check(small(gdn_packing=packing), seg)
+    return seg
 
-  def test_packed_documents(self):
-    """gdn_packing's path -- the segmented conv (both forms), the canonical
-    documents, the per-document masks and cumulative decay -- typed op by op:
-    two documents in a row, padding inside the other and at its end."""
+  @staticmethod
+  def documents():
+    """Two documents in a row, padding inside the other and at its end."""
     seg = np.ones((2, 20), np.int32)
     seg[0, 7:] = 2
     seg[1, 3:5] = 0
     seg[1, 15:] = 0
+    return seg
+
+  def test_inline_core(self):
+    """E1-E4: the core typed op by op, on the plain path (gdn_packing off:
+    the causal conv and the delta rule on whole rows), padding on it.  The
+    packed path is test_packed_documents'; this padding on it too, and the
+    per-device core ('manual'), are test_every_layout's and
+    ExplicitModelTest's (scheduled_only)."""
+    self.check(small(gdn_packing=False), self.padding())
+
+  def test_packed_documents(self):
+    """gdn_packing's path -- the segmented conv, the canonical documents,
+    the per-document masks and cumulative decay -- typed op by op: two
+    documents in a row, padding inside the other and at its end.  The conv
+    form here; the shift form is test_every_layout's (scheduled_only)."""
+    self.check(small(), self.documents())
+
+  # PR-time cover: test_inline_core and test_packed_documents (the plain path and the packed one, conv form)
+  @pytest.mark.scheduled_only
+  def test_every_layout(self):
+    """test_inline_core's padding on both paths (gdn_packing on and off),
+    and test_packed_documents' documents under both conv forms
+    (gdn_conv_impl)."""
+    for packing in (True, False):
+      with self.subTest(gdn_packing=packing):
+        self.check(small(gdn_packing=packing), self.padding())
     for conv in qc.GDN_CONV_IMPLS:
       with self.subTest(gdn_conv_impl=conv):
-        self.check(small(gdn_conv_impl=conv), seg)
+        self.check(small(gdn_conv_impl=conv), self.documents())
 
   def check(self, cfg, seg):
     stacked = qm.gdn_layer_avals(cfg, 1)["attention"]
-    p = _layer(realize({"a": stacked})["a"])
+    p = _layer(jax.tree.map(np.asarray, realize({"a": stacked})["a"]))  # sliced on the host
     rng = np.random.default_rng(0)
     x = rng.standard_normal((2, 20, cfg.emb_dim)).astype(np.float32)
-
-    def f(p, x, s, c):
-      return jnp.sum(gdn.gated_delta_net(p, x, s, c) ** 2)
-
-    vg = jax.value_and_grad(f, argnums=(0, 1))
-    ref_l, ref_g = jax.jit(vg, static_argnums=3)(p, x, seg, cfg)
+    unsharded, sharded = _gdn_programs(cfg)
+    ref_l, ref_g = unsharded(p, x, seg)
     mesh = _mesh(EXPLICIT)
     specs = _layer_specs(_fsdp_spec({"a": stacked}, 2)["a"])
     self.assertTrue(any(s != P() for s in jax.tree.leaves(specs, is_leaf=lambda s: isinstance(s, P))))
     ps = jax.tree.map(lambda a, s: _put(mesh, a, s), p, specs)
     xs, ss = _put(mesh, x, P("fsdp")), _put(mesh, seg, P("fsdp"))
-    loss, (gp, gx) = jax.jit(_in(mesh, lambda p, x, s: vg(p, x, s, cfg)))(ps, xs, ss)
+    loss, (gp, gx) = sharded(ps, xs, ss)
     self.assertLess(abs(float(loss) - float(ref_l)) / abs(float(ref_l)), 1e-6)
     err, where = _tree_relerr((gp, gx), ref_g)
     self.assertLess(err, 1e-5, where)
@@ -380,6 +423,7 @@ class GdnLayerTest(unittest.TestCase):
 
 
 # ------------------------------------------------------------------ config
+@pytest.mark.xdist_group(name="qwen35_explicit_test.every_pr")
 class ConfigTest(unittest.TestCase):
 
   def test_new_knobs_are_checked_at_construction(self):

@@ -18,21 +18,28 @@ Triton kernels, against the lax.scan it replaces.
 
 CPU (any machine): the configuration and its refusals, and the restructured math -- the recurrence's outputs h and
 vn, the chunk outputs batched over the chunks, and the hand-written VJP -- with the two kernels swapped for a JAX
-emulation of exactly what they compute, against the scan's output and jax.grad of it.  GPU: the kernels themselves,
-against the scan, run with
+emulation of exactly what they compute, against the scan's output and jax.grad of it: one shape a property on every
+PR, the shape sweeps scheduled_only.  GPU: the kernels themselves, against the scan, run with
 `JAX_PLATFORMS=cuda XLA_FLAGS= python -m pytest tests/unit/mpmd_test/gdn_kernels_test.py`.
 """
 
+import functools
 import unittest
 from unittest import mock
 
 import jax
 import jax.numpy as jnp
+import numpy as np
+import pytest
 
 from maxtext.experimental.mpmd.jax.qwen35 import config as qc
 from maxtext.experimental.mpmd.jax.qwen35 import gdn, gdn_triton
 from maxtext.experimental.mpmd.jax.qwen35 import model as qm
 from maxtext.experimental.mpmd.jax import testing
+
+# One CI worker runs this file's tests back to back (pytest-xdist --dist loadgroup): a worker that enters another
+# test module clears jax's caches and collects garbage (tests/conftest.py), about a second of CI time a switch.
+pytestmark = pytest.mark.xdist_group(name="gdn_kernels_test.scan_reference")
 
 # The Triton kernels' packages: no requirements file of the package brings them (testing.requires_gpu).
 TRITON = ("triton", "jax_triton")
@@ -49,6 +56,17 @@ def inputs(b, s, h, d, seed=0, dtype=jnp.float32):
   return (q, k, v, g, beta), ct
 
 
+def host_inputs(b, s, h, d, seed=0):
+  """`inputs`' fp32 draws, from numpy's generator on the host: no eager random op to compile a shape."""
+  rng = np.random.default_rng(seed)
+  f32 = lambda x: np.asarray(x, np.float32)
+  q, k, v = (f32(rng.standard_normal((b, s, h, d))) for _ in range(3))
+  g = f32(-np.logaddexp(0.0, rng.standard_normal((b, s, h))) * 0.3)  # -softplus(N(0, 1)) * 0.3
+  beta = f32(1 / (1 + np.exp(-rng.standard_normal((b, s, h)))))
+  ct = f32(rng.standard_normal((b, s, h, d)))
+  return (q, k, v, g, beta), ct
+
+
 def grouped(args, rep):
   """`inputs`' (q, k, v, g, beta) with H / rep key heads -- q and k every rep-th head -- for H value heads: value head
   j reads key head j // rep (MaxText's GQA-like Gated DeltaNet, Qwen3.5's 2:1 and 4:1)."""
@@ -58,22 +76,40 @@ def grouped(args, rep):
 
 # (b, s, value heads, d, chunk, seed, value heads a key head): padded S, a key head for 2, 3 and 4 value heads
 GROUPED = ((2, 64, 6, 16, 16, 0, 3), (1, 100, 4, 32, 32, 1, 4), (2, 45, 4, 16, 16, 2, 2))
+# The shapes the CPU classes check on every PR, each path against the same scan run (`scan_reference`): padded S in
+# both, chunks of 32 and 16, one batch row and two, a key head a value head and one for 2 (GROUPED's last)
+PR_SHAPE, PR_GROUPED = (1, 100, 2, 32, 32, 1), GROUPED[2]
 
 
-def run(impl, args, ct, chunk, cdt):
-  """The rule's output and the gradients of <o, ct> with respect to q, k, v, g, beta."""
+def run(impl, args, ct, chunk, cdt, primal=True):
+  """The rule's output and the gradients of <o, ct> with respect to q, k, v, g, beta, in one program: the gradients
+  its VJP at ct in the output's dtype (the cotangent the gradient of sum(o.astype(fp32) * ct) brings it), the output
+  the undifferentiated rule's (`primal`), else the VJP's forward's (a forward fewer to compile)."""
   f = lambda *a: gdn.chunk_gated_delta_rule(*a, chunk, True, cdt, scan_impl=impl)
-  out = jax.jit(f)(*args)
-  grads = jax.jit(jax.grad(lambda *a: jnp.sum(f(*a).astype(jnp.float32) * ct), argnums=(0, 1, 2, 3, 4)))(*args)
-  return (out,) + tuple(grads)
+
+  def out_and_grads(ct, *a):
+    out, vjp = jax.vjp(f, *a)
+    return (f(*a) if primal else out,) + tuple(vjp(ct.astype(out.dtype)))
+
+  return jax.jit(out_and_grads)(ct, *args)
 
 
 def rel(a, b):
-  a, b = jnp.asarray(a, jnp.float32), jnp.asarray(b, jnp.float32)
-  return float(jnp.max(jnp.abs(a - b)) / (jnp.max(jnp.abs(b)) + 1e-30))
+  a, b = np.asarray(a, np.float32), np.asarray(b, np.float32)
+  return float(np.max(np.abs(a - b)) / (np.max(np.abs(b)) + np.float32(1e-30)))
 
 
 NAMES = ("o", "dq", "dk", "dv", "dg", "dbeta")
+
+
+@functools.cache
+def scan_reference(b, s, h, d, chunk, seed, rep=1):
+  """`run('scan', ...)` in fp32 on `host_inputs(b, s, h, d, seed)` with a key head for `rep` value heads, the output
+  the VJP's forward's -- on the scan path the rule's own forward (its one custom VJP, unit_lower_inv's, runs the
+  primal forward) -- as host arrays: computed once a shape for RestructuredMath and FusedMath, which hold both
+  kernel paths to it (one xdist group, so one CI worker computes it once)."""
+  args, ct = host_inputs(b, s, h, d, seed)
+  return tuple(np.asarray(x) for x in run("scan", grouped(args, rep), ct, chunk, jnp.float32, primal=False))
 
 
 # --- a JAX emulation of exactly what the two kernels compute (per (b, h); chunks on axis 1) ---
@@ -220,24 +256,29 @@ class Config(unittest.TestCase):
     self.assertEqual(qc.Qwen35Config(gdn_scan_impl="triton").gdn_scan_impl, "triton")
     with self.assertRaisesRegex(ValueError, "gdn_scan_impl"):
       qc.Qwen35Config(gdn_scan_impl="pallas")
-    args, _ = inputs(1, 32, 2, 16)
+    # the rule traced, not run: each refusal is raised as it is traced (eagerly, every op up to it would compile)
+    args = tuple(jax.ShapeDtypeStruct(s, jnp.float32) for s in ((1, 32, 2, 16),) * 3 + ((1, 32, 2),) * 2)
+
+    def rule(scan_impl, **kw):
+      return jax.eval_shape(lambda *a: gdn.chunk_gated_delta_rule(*a, 16, True, jnp.float32, scan_impl, **kw), *args)
+
     if jax.default_backend() != "gpu":
       with self.assertRaisesRegex(ValueError, "needs a GPU"):
-        gdn.chunk_gated_delta_rule(*args, 16, True, jnp.float32, scan_impl="triton")
+        rule("triton")
     with (
         mock.patch.object(jax, "default_backend", lambda: "gpu"),
         mock.patch("maxtext.experimental.mpmd.jax.sharding_mode.context_mode", lambda: "auto"),
         self.assertRaisesRegex(ValueError, "gdn_core='manual'"),
     ):
-      gdn.chunk_gated_delta_rule(*args, 16, True, jnp.float32, scan_impl="triton")
+      rule("triton")
     with self.assertRaisesRegex(ValueError, "'scan' or 'triton'"):
-      gdn.chunk_gated_delta_rule(*args, 16, True, jnp.float32, scan_impl="pallas")
+      rule("pallas")
     # Packed documents: the kernels restart no state at a document, so the rule refuses segment ids on any backend,
     # before the GPU check, and so does a GDN layer given them under gdn_packing (the single-controller model passes
     # them always: qwen35.train, all one for unpacked rows); gdn_packing=False keeps them out of the rule.
-    ones = jnp.ones((1, 32), jnp.int32)
+    ones = np.ones((1, 32), np.int32)
     with self.assertRaisesRegex(ValueError, "no packed documents"):
-      gdn.chunk_gated_delta_rule(*args, 16, True, jnp.float32, scan_impl="triton", segment_ids=ones)
+      rule("triton", segment_ids=ones)
     for packing, refusal in ((True, "no packed documents"), (False, "needs a GPU")):
       if not packing and jax.default_backend() == "gpu":  # past the refusal it runs the kernels there
         continue
@@ -266,13 +307,19 @@ class Config(unittest.TestCase):
       gdn_triton.inter_chunk(*(jnp.zeros((1, 1, 1, 16, 16)),) * 4, jnp.zeros((1, 1, 1, 16)), precision="bf16")
 
 
+# The CPU classes' references: scan_reference's runs, one a shape for both classes on one CI worker.
+SCAN_REFERENCES = pytest.mark.xdist_group(name="gdn_kernels_test.scan_reference")
+
+
+@SCAN_REFERENCES
 class RestructuredMath(unittest.TestCase):
   """The kernel path's math with the kernels emulated in JAX (`emulated_fwd` / `emulated_bwd`, what the kernels
   compute, step for step): the recurrence's outputs feed the chunk outputs batched over the chunks, and the
   hand-written VJP -- du, dw, dKd (-> dk and the decay's de), da, dq_g (-> dq and e^g's) -- must give jax.grad
   of the scan, in fp32 to fp32 rounding (1e-5 of each tensor's largest entry), padded S included.  A wrong VJP term
   is caught (the control:
-  the state decay's gradient dropped)."""
+  the state decay's gradient dropped).  On every PR one shape a check (PR_SHAPE, PR_GROUPED), against scan runs
+  shared with FusedMath (`scan_reference`); the shape sweeps are scheduled_only."""
 
   def setUp(self):
     self._ctx = mock.patch.object(gdn, "_triton_context", lambda: None)
@@ -283,14 +330,13 @@ class RestructuredMath(unittest.TestCase):
     self.addCleanup(unfused.stop)
 
   def check(self, b, s, h, d, chunk, seed, tol=1e-5, rep=1):
-    args, ct = inputs(b, s, h, d, seed)
-    args = grouped(args, rep)
-    want = run("scan", args, ct, chunk, jnp.float32)
+    args, ct = host_inputs(b, s, h, d, seed)
+    want = scan_reference(b, s, h, d, chunk, seed, rep)
     with (
         mock.patch.object(gdn_triton, "_fwd_call", emulated_fwd),
         mock.patch.object(gdn_triton, "_bwd_call", emulated_bwd),
     ):
-      got = run("triton", args, ct, chunk, jnp.float32)
+      got = run("triton", grouped(args, rep), ct, chunk, jnp.float32)
     self.assertEqual([x.shape for x in got], [x.shape for x in want])
     errs = {n: rel(g, w) for n, g, w in zip(NAMES, got, want)}
     for n, err in errs.items():
@@ -298,13 +344,28 @@ class RestructuredMath(unittest.TestCase):
     return errs
 
   def test_against_the_scan(self):
+    """PR_SHAPE: S padded to four chunks of 32.  The every-PR check of test_against_the_scan_every_shape
+    (scheduled_only: three shapes, S a multiple of the chunk too, chunks of 16 and 32)."""
+    self.check(*PR_SHAPE)
+
+  # PR-time cover: test_against_the_scan (the same check on one padded shape)
+  @pytest.mark.scheduled_only
+  def test_against_the_scan_every_shape(self):
     for shape in ((2, 64, 3, 16, 16, 0), (1, 100, 2, 32, 16, 1), (2, 45, 2, 16, 32, 2)):
       with self.subTest(shape=shape):
         self.check(*shape)
 
   def test_grouped_heads(self):
     """Fewer key heads than value heads (`grouped`): the kernels take q and k repeated to the value heads
-    (chunk_gated_delta_rule's heads()), and dq and dk come back at the key heads, each a group's sum."""
+    (chunk_gated_delta_rule's heads()), and dq and dk come back at the key heads, each a group's sum -- here a key
+    head for 2 value heads, S padded (PR_GROUPED).  The every-PR check of test_grouped_heads_every_shape
+    (scheduled_only: every GROUPED shape, a key head for 3 and 4 value heads too)."""
+    *shape, rep = PR_GROUPED
+    self.check(*shape, rep=rep)
+
+  # PR-time cover: test_grouped_heads (the same check at a key head for 2 value heads)
+  @pytest.mark.scheduled_only
+  def test_grouped_heads_every_shape(self):
     for *shape, rep in GROUPED:
       with self.subTest(shape=shape, rep=rep):
         self.check(*shape, rep=rep)
@@ -320,15 +381,17 @@ class RestructuredMath(unittest.TestCase):
     broken = jax.custom_vjp(primal, nondiff_argnums=(7, 8))
     broken.defvjp(gdn_triton._scan_fwd, no_decay_grad)
     with mock.patch.object(gdn_triton, "scan", broken), self.assertRaisesRegex(AssertionError, r"\('dg', "):
-      self.check(2, 64, 3, 16, 16, 0)
+      self.check(*PR_SHAPE)
 
 
+@SCAN_REFERENCES
 class FusedMath(unittest.TestCase):
   """FUSED (`gdn_triton.chunk_rule`: the WY factors, the triangular solve, the intra-chunk output and the whole
   backward on per-chunk kernels) with every kernel swapped for a JAX emulation of exactly what it computes
   (`EMULATED`): the output and all five input gradients must be the scan's and jax.grad of it, in fp32 to fp32
   rounding (1e-5 of each tensor's largest entry), padded S included; a wrong backward term is caught (the control:
-  the WY factors' decay gradient dropped)."""
+  the WY factors' decay gradient dropped).  On every PR one shape a check (PR_SHAPE, PR_GROUPED), against scan
+  runs shared with RestructuredMath (`scan_reference`); the shape sweeps are scheduled_only."""
 
   def setUp(self):
     ctx = mock.patch.object(gdn, "_triton_context", lambda: None)
@@ -336,14 +399,13 @@ class FusedMath(unittest.TestCase):
     self.addCleanup(ctx.stop)
 
   def check(self, b, s, h, d, chunk, seed, patches=None, rep=1):
-    args, ct = inputs(b, s, h, d, seed)
-    args = grouped(args, rep)
-    want = run("scan", args, ct, chunk, jnp.float32)
+    args, ct = host_inputs(b, s, h, d, seed)
+    want = scan_reference(b, s, h, d, chunk, seed, rep)
     with (
         mock.patch.multiple(gdn_triton, **dict(EMULATED, **(patches or {}))),
         mock.patch.object(gdn_triton, "FUSED", True),
     ):
-      got = run("triton", args, ct, chunk, jnp.float32)
+      got = run("triton", grouped(args, rep), ct, chunk, jnp.float32)
     self.assertEqual([x.shape for x in got], [x.shape for x in want])
     errs = {n: rel(g, w) for n, g, w in zip(NAMES, got, want)}
     for n, err in errs.items():
@@ -351,13 +413,28 @@ class FusedMath(unittest.TestCase):
     return errs
 
   def test_against_the_scan(self):
+    """PR_SHAPE: S padded to four chunks of 32.  The every-PR check of test_against_the_scan_every_shape
+    (scheduled_only: three shapes, S a multiple of the chunk too, chunks of 16, 32 and 64)."""
+    self.check(*PR_SHAPE)
+
+  # PR-time cover: test_against_the_scan (the same check on one padded shape)
+  @pytest.mark.scheduled_only
+  def test_against_the_scan_every_shape(self):
     for shape in ((2, 64, 3, 16, 16, 0), (1, 100, 2, 32, 32, 1), (2, 150, 2, 16, 64, 2)):
       with self.subTest(shape=shape):
         self.check(*shape)
 
   def test_grouped_heads(self):
     """Fewer key heads than value heads (`grouped`), as RestructuredMath's: the fused kernels too take q and k
-    repeated to the value heads, and dq and dk come back at the key heads."""
+    repeated to the value heads, and dq and dk come back at the key heads -- here a key head for 2 value heads, S
+    padded (PR_GROUPED).  The every-PR check of test_grouped_heads_every_shape (scheduled_only: every GROUPED
+    shape)."""
+    *shape, rep = PR_GROUPED
+    self.check(*shape, rep=rep)
+
+  # PR-time cover: test_grouped_heads (the same check at a key head for 2 value heads)
+  @pytest.mark.scheduled_only
+  def test_grouped_heads_every_shape(self):
     for *shape, rep in GROUPED:
       with self.subTest(shape=shape, rep=rep):
         self.check(*shape, rep=rep)
@@ -368,7 +445,7 @@ class FusedMath(unittest.TestCase):
       return dk, dv, dbeta, jnp.zeros_like(dg)
 
     with self.assertRaisesRegex(AssertionError, r"\('dg', "):
-      self.check(2, 64, 3, 16, 16, 0, patches=dict(_wy_bwd_call=no_decay_grad))
+      self.check(*PR_SHAPE, patches=dict(_wy_bwd_call=no_decay_grad))
 
   def test_shapes_it_takes(self):
     self.assertEqual(gdn_triton.FUSED_CHUNKS, (16, 32, 64))

@@ -38,6 +38,7 @@ from maxtext.experimental.mpmd.jax import ds_ep_pipeline as dsp
 from maxtext.experimental.mpmd.jax import ds_ep_progbench as pb
 from maxtext.experimental.mpmd.jax import testing
 from maxtext.experimental.mpmd.jax import transfer
+from tests.unit.mpmd_test.exact_dsv3_test import compile_once
 
 # 2 stages of fsdp 1 x ep 2 (4 devices) at tiny widths, on XLA's ops; --vv and --layers by test.
 TINY = (
@@ -45,6 +46,10 @@ TINY = (
     "--seq 256 --sa-block 128 --sa-block-kv-compute 128 --gmm-impl ragged_dot --ragged-sort off "
     "--attn reference --routing topk --stages 2 --fsdp 1 --ep 2 --gbs 4 --mb 2"
 ).split()
+
+
+def setUpModule():
+  testing.require_cpu()
 
 
 @functools.cache
@@ -65,6 +70,10 @@ def zero_bubble():
   return dsp.Pipeline(base.scfg, n_stages=2, chunks_per_stage=2, n_micro=2, global_batch=4, seq=256, schedule=order)
 
 
+# The classes that run on every PR alone share one CI worker (xdist_group), and with it the cached pipelines
+# (zero_bubble): a worker that enters another test module also clears jax's caches and collects garbage
+# (tests/conftest.py).  EveryProgram, scheduled, is left to spread over the workers.
+@pytest.mark.xdist_group(name="ds_ep_progbench_test.every_pr")
 class Bench(unittest.TestCase):
   """`bench`, with a stand-in program and a tiny real one: one untimed warm-up run, then --reps timed ones, each on
   fresh copies of what the program donates -- made once the last run's are gone -- and the rest as it is."""
@@ -124,6 +133,7 @@ class Bench(unittest.TestCase):
     cap.assert_not_called()
 
 
+@pytest.mark.xdist_group(name="ds_ep_progbench_test.every_pr")
 @testing.needs_devices(4)
 class Chunks(unittest.TestCase):
   """The chunk each --prog runs on (`pick_chunk`): its default, and a clean refusal (SystemExit) where the program
@@ -209,6 +219,7 @@ class Chunks(unittest.TestCase):
       self.assertEqual(jax.tree.structure(opt["mu"]), jax.tree.structure(params))
 
 
+@pytest.mark.xdist_group(name="ds_ep_progbench_test.every_pr")
 @testing.needs_devices(4)
 class Arguments(unittest.TestCase):
   """What `program_and_args` hands a program, `materialize` returning the abstract arguments themselves and the
@@ -263,21 +274,17 @@ class Arguments(unittest.TestCase):
 
 @testing.needs_devices(4)
 class EveryProgram(unittest.TestCase):
-  """Every --prog on the tiny pipelines, its program and arguments (`program_and_args`) timed once on CPU."""
+  """Every --prog on the tiny pipelines, its program and arguments (`program_and_args`) timed once on CPU, a test a
+  family of programs: the plain ones, the stash ones, a split backward's."""
 
-  # PR-time cover: Bench.test_warmup_and_copies (the timing loop), Chunks (each program's chunk and descriptor) and
-  # Arguments (what each takes, nothing compiled)
-  @pytest.mark.filterwarnings("ignore:Some donated buffers were not usable")
-  @pytest.mark.scheduled_only
-  def test_runs(self):
-    """Each program runs on the arguments program_and_args makes; a split W hosting a reduce-scatter (zero_bubble's
-    1W0) on the crossing set its I makes of the random inputs -- group sizes among them -- not on random integers."""
-    key = jax.random.key(0)
-    cases = [(tiny("--vv", "2", "--layers", "4"), prog, None) for prog in pb.PROGS]
-    cases += [
-        (tiny("--vv", "3", "--layers", "6", "--mb", "4", "--gbs", "8"), "bwd_rs_s", None),
-        (zero_bubble(), "bwd_rs", 1),
-    ]
+  @classmethod
+  def setUpClass(cls):
+    # `materialize` draws each argument leaf with a program of its own: compiled once a leaf shape, not once a leaf
+    cls.enterClassContext(compile_once())
+
+  def run_progs(self, cases, key):
+    """Each (pipeline, --prog, --chunk) of `cases` runs on the arguments program_and_args makes from `key` -> the last
+    case's (pipeline, chunk, arguments)."""
     last = None
     for p, prog, c in cases:
       c = pb.pick_chunk(p, prog, c)
@@ -286,8 +293,40 @@ class EveryProgram(unittest.TestCase):
           label, fn, args_ = pb.program_and_args(p, prog, c, 0, "lite", key)
           self.assertTrue(math.isfinite(pb.bench(label, fn, args_, "{}", 1)))
       last = p, c, args_
+    return last
+
+  # PR-time cover: Bench.test_warmup_and_copies (the timing loop), Chunks (each program's chunk and descriptor) and
+  # Arguments (what each takes, nothing compiled)
+  @pytest.mark.filterwarnings("ignore:Some donated buffers were not usable")
+  @pytest.mark.scheduled_only
+  def test_runs(self):
+    """Each plain program -- a forward, a backward, their gather and reduce-scatter hosts, the update -- runs on the
+    arguments program_and_args makes."""
+    plain = [prog for prog in pb.PROGS if prog not in pb.STASH_PROGS + ("bwdi", "bwdwa")]
+    self.run_progs([(tiny("--vv", "2", "--layers", "4"), prog, None) for prog in plain], jax.random.key(0))
+
+  # PR-time cover: Bench.test_warmup_and_copies (the timing loop), Chunks (each program's chunk and descriptor) and
+  # Arguments (what each takes, nothing compiled)
+  @pytest.mark.filterwarnings("ignore:Some donated buffers were not usable")
+  @pytest.mark.scheduled_only
+  def test_runs_stash(self):
+    """Each stash program runs on the arguments program_and_args makes, and bwd_rs_s at 3 chunks a stage too."""
+    cases = [(tiny("--vv", "2", "--layers", "4"), prog, None) for prog in pb.STASH_PROGS]
+    cases.append((tiny("--vv", "3", "--layers", "6", "--mb", "4", "--gbs", "8"), "bwd_rs_s", None))
+    self.run_progs(cases, jax.random.key(0))
+
+  # PR-time cover: Bench.test_warmup_and_copies (the timing loop), Chunks (each program's chunk and descriptor) and
+  # Arguments (what each takes, nothing compiled)
+  @pytest.mark.filterwarnings("ignore:Some donated buffers were not usable")
+  @pytest.mark.scheduled_only
+  def test_runs_split(self):
+    """A split backward's I and W run on the arguments program_and_args makes, and a split W hosting a reduce-scatter
+    (zero_bubble's 1W0) on the crossing set its I makes of the random inputs -- group sizes among them -- not on
+    random integers."""
+    key = jax.random.key(0)
+    cases = [(tiny("--vv", "2", "--layers", "4"), prog, None) for prog in ("bwdi", "bwdwa")]
+    p, c, args_ = self.run_progs(cases + [(zero_bubble(), "bwd_rs", 1)], key)
     # the last case's W: its crossing set is the I's of the same inputs (bench copies what the W donates)
-    p, c, args_ = last
     op, _, _ = pb.host_op(p, c, 0, "bwd_rs")
     pr = p.progs[c]
     w, x, seed, res, _ = pb.chunk_forward(p, pr, key)
