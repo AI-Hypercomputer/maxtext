@@ -348,6 +348,8 @@ def apply_remat(model: nnx.Module, remat: Remat | None) -> nnx.Module:
     elif remat is not None:
       replacement = RematSequential(*container.layers, remat=remat)
       replacement.layers = container.layers
+      if (prior_prefetch := getattr(container, "fsdp_prefetch", None)) is not None:
+        setattr(replacement, "fsdp_prefetch", prior_prefetch)
       if not path:
         model = replacement
       else:
