@@ -4176,6 +4176,131 @@ class CudnnFlashJaxInferenceTest(unittest.TestCase):
       )
     self.assertEqual(mock_dot_product_attention.call_args.kwargs["mask_type"], "no_mask")
 
+  def test_cudnn_flash_jax_mla_routing_and_fallbacks(self):
+    gpu_device = types.SimpleNamespace(platform="gpu")
+    gpu_mesh = types.SimpleNamespace(devices=np.array([gpu_device]), shape={"context": 1})
+    seg_ids = jnp.array([[1, 1, 2, 2]], dtype=jnp.int32)
+
+    cases = (
+        ("unpacked_mla_no_segs", AttentionType.MLA, 192, 128, False, -1, None, True, 91000, None, "causal"),
+        ("unpacked_mla_with_segs", AttentionType.MLA, 192, 128, False, -1, seg_ids, True, 91000, None, "padding_causal"),
+        (
+            "packed_mla_falls_back",
+            AttentionType.MLA,
+            192,
+            128,
+            True,
+            4,
+            seg_ids,
+            True,
+            91000,
+            "mismatched Q/K and V head dims",
+            None,
+        ),
+        (
+            "pre_hopper_mla_falls_back",
+            AttentionType.MLA,
+            192,
+            128,
+            False,
+            -1,
+            None,
+            False,
+            91000,
+            "Hopper\\+.*cuDNN >= 9\\.10",
+            None,
+        ),
+        (
+            "old_cudnn_mla_falls_back",
+            AttentionType.MLA,
+            192,
+            128,
+            False,
+            -1,
+            None,
+            True,
+            90800,
+            "Hopper\\+.*cuDNN >= 9\\.10",
+            None,
+        ),
+        (
+            "pre_hopper_large_head_dim_falls_back",
+            AttentionType.GLOBAL,
+            192,
+            192,
+            False,
+            -1,
+            None,
+            False,
+            91000,
+            "Hopper\\+",
+            None,
+        ),
+    )
+
+    for (
+        name,
+        attn_type,
+        qk_dim,
+        v_dim,
+        packing,
+        max_segs,
+        decoder_seg_ids,
+        is_hopper,
+        cudnn_ver,
+        expect_warn,
+        expect_mask,
+    ) in cases:
+      with self.subTest(case=name):
+        config = types.SimpleNamespace(
+            attention_type=attn_type.value,
+            context_sharding="context",
+            ulysses_context_sharding="context_usp_ulysses",
+            context_parallel_strategy="all_gather",
+            local_context_parallel_strategy="",
+            ici_context_autoregressive_parallelism=0,
+            packing=packing,
+            max_segments_per_seq=max_segs,
+            dataset_type="grain",
+        )
+        jax_op = AttentionOp(
+            config=config,
+            mesh=gpu_mesh,
+            attention_kernel="cudnn_flash_jax",
+            max_target_length=4,
+            num_query_heads=2,
+            num_kv_heads=2,
+            attention_type=attn_type,
+        )
+        q = jnp.zeros((1, 4, 2, qk_dim), dtype=jnp.bfloat16)
+        k = jnp.zeros((1, 4, 2, qk_dim), dtype=jnp.bfloat16)
+        v = jnp.zeros((1, 4, 2, v_dim), dtype=jnp.bfloat16)
+        mock_dot_product_attention = mock.Mock(return_value=(jnp.zeros_like(v), jnp.zeros((1, 2, 4))))
+        fused_attention_module = types.ModuleType("jax._src.cudnn.fused_attention_stablehlo")
+        fused_attention_module.dot_product_attention = mock_dot_product_attention
+        fused_attention_module.MaskType = types.SimpleNamespace(
+            NO_MASK="no_mask", PADDING="padding", CAUSAL="causal", PADDING_CAUSAL="padding_causal"
+        )
+        fused_attention_module.check_compute_capability = mock.Mock(return_value=is_hopper)
+        fused_attention_module.check_cudnn_version = mock.Mock(return_value=cudnn_ver)
+        with (
+            mock.patch.dict(sys.modules, {"jax._src.cudnn.fused_attention_stablehlo": fused_attention_module}),
+            mock.patch.object(jax_op, "apply_attention_dot", return_value=(jnp.zeros_like(v), None, None)) as dot_mock,
+        ):
+          if expect_warn is not None:
+            with self.assertWarnsRegex(RuntimeWarning, expect_warn):
+              jax_op(q, k, v, decoder_segment_ids=decoder_seg_ids, inputs_positions=None, model_mode=MODEL_MODE_TRAIN)
+            dot_mock.assert_called_once()
+            mock_dot_product_attention.assert_not_called()
+          else:
+            with warnings.catch_warnings(record=True) as caught:
+              warnings.simplefilter("always", RuntimeWarning)
+              jax_op(q, k, v, decoder_segment_ids=decoder_seg_ids, inputs_positions=None, model_mode=MODEL_MODE_TRAIN)
+            self.assertEqual([w for w in caught if issubclass(w.category, RuntimeWarning)], [])
+            dot_mock.assert_not_called()
+            mock_dot_product_attention.assert_called_once()
+            self.assertEqual(mock_dot_product_attention.call_args.kwargs["mask_type"], expect_mask)
+
 
 class FlashAttentionKvHeadShardingTest(unittest.TestCase):
   """Tests K/V head sharding for TPU flash attention."""
