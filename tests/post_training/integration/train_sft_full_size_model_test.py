@@ -22,9 +22,11 @@ import json
 import math
 import os
 import shutil
+import statistics
 import tempfile
 import unittest
 
+import jax
 import pytest
 
 pytest.importorskip("tunix")
@@ -38,6 +40,9 @@ from maxtext.utils.globals import MAXTEXT_ASSETS_ROOT, MAXTEXT_CONFIGS_DIR
 class TrainSFTFullSizeModelTest(unittest.TestCase):
   """Runs SFT on the shipped model configs for a few steps."""
 
+  # pytest's record_property, set by the fixture below. It stays None when unittest runs the test, without a JUnit file.
+  record_property = None
+
   def setUp(self):
     super().setUp()
     self.test_dir = tempfile.mkdtemp(prefix="train_sft_full_size_model_test_")
@@ -45,6 +50,10 @@ class TrainSFTFullSizeModelTest(unittest.TestCase):
   def tearDown(self):
     shutil.rmtree(self.test_dir, ignore_errors=True)
     super().tearDown()
+
+  @pytest.fixture(autouse=True)
+  def _record_property(self, record_property):
+    self.record_property = record_property
 
   @pytest.mark.tpu_only
   # PR coverage: `LoraE2ENnxIntegrationTest.test_qlora_e2e_qwen3_sft_nf4` (SFT on a tiny Qwen3) in lora_e2e_nnx_test.py.
@@ -54,6 +63,9 @@ class TrainSFTFullSizeModelTest(unittest.TestCase):
 
     Unlike the tiny models in train_sft_test.py, the real size also catches compile and HBM failures.
     """
+    # conftest defaults TPU tests to O0, which skips latency hiding and other optimizations, so the step time on the
+    # dashboard would not be the one of a real run. conftest restores the level after each test.
+    jax.config.update("jax_optimization_level", "O2")
     metrics_file = os.path.join(self.test_dir, "metrics.txt")
     config = pyconfig.initialize(
         ["", os.path.join(MAXTEXT_CONFIGS_DIR, "post_train", "sft.yml")],
@@ -76,10 +88,15 @@ class TrainSFTFullSizeModelTest(unittest.TestCase):
     )
     trainer, _ = train_sft.train(config, goodput_recorder=None)
     with open(metrics_file, "rt", encoding="utf8") as f:
-      losses = [json.loads(line)["learning/loss"] for line in f if line.strip()]
+      metrics = [json.loads(line) for line in f if line.strip()]
+    losses = [m["learning/loss"] for m in metrics]
     self.assertEqual(trainer.train_steps, 5)
     self.assertEqual(len(losses), 5)
     self.assertTrue(all(math.isfinite(loss) for loss in losses), losses)
+    # The first step includes the compile. Tunix calls the hook after it fetches the loss of a step, so the other steps
+    # include their device time. tools/dev/process_test_results.py charts the property on the dashboard.
+    if self.record_property is not None:
+      self.record_property("step_time_seconds", statistics.median(m["perf/step_time_seconds"] for m in metrics[1:]))
 
 
 if __name__ == "__main__":
