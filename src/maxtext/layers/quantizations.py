@@ -2684,18 +2684,39 @@ def qwag_amax_kept_axes(granularity: str, ndim: int) -> tuple[int, ...]:
 
 
 def qwag_weight_amax(
-    weights: Sequence[jax.Array], dtype: DType, granularity: str, layer_axis: int | None = None
+    weights: Sequence[jax.Array],
+    dtype: DType,
+    granularity: str,
+    layer_axis: int | tuple[int, ...] | None = None,
 ) -> tuple[jax.Array, ...]:
-  """Per-`granularity` amax of each weight (keepdims, no grad); `layer_axis` is a kept scan axis.
+  """Per-`granularity` amax of each weight (keepdims, no grad); `layer_axis` holds kept scan axis/axes.
 
   Taken before the cast to `dtype`: same result (rounding is monotonic), no cast copy.
   """
+  if layer_axis is None:
+    raw_layer_axes: tuple[int, ...] = ()
+  elif isinstance(layer_axis, int):
+    raw_layer_axes = (layer_axis,)
+  else:
+    raw_layer_axes = tuple(layer_axis)
+
   amaxes = []
   for w in weights:
-    axes = qwag_amax_reduce_axes(granularity, w.ndim if layer_axis is None else w.ndim - 1)
-    if layer_axis is not None:
-      axes = tuple(a + (a >= layer_axis) for a in axes)
-    amaxes.append(jax.lax.stop_gradient(jnp.max(jnp.abs(w), axis=axes, keepdims=True).astype(dtype)))
+    if w.ndim < len(raw_layer_axes):
+      raise ValueError(f"Weight rank {w.ndim} is smaller than layer_axis count {len(raw_layer_axes)} ({layer_axis!r}).")
+    norm_axes = []
+    for axis in raw_layer_axes:
+      if not -w.ndim <= axis < w.ndim:
+        raise ValueError(f"layer_axis {axis} out of range for weight rank {w.ndim}.")
+      norm_axes.append(axis % w.ndim)
+    layer_set = set(norm_axes)
+    if len(layer_set) != len(norm_axes):
+      raise ValueError(f"Duplicate entries in layer_axis={layer_axis!r} for weight rank {w.ndim}.")
+    non_layer_axes = tuple(i for i in range(w.ndim) if i not in layer_set)
+    base_axes = qwag_amax_reduce_axes(granularity, len(non_layer_axes))
+    axes = tuple(non_layer_axes[a] for a in base_axes)
+    amax = jnp.max(jnp.abs(w), axis=axes, keepdims=True).astype(dtype)
+    amaxes.append(jax.lax.stop_gradient(amax))
   return tuple(amaxes)
 
 

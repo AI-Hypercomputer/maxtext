@@ -2271,6 +2271,7 @@ class Qwen3NextSparseMoeBlock(nnx.Module):
       intermediate_sharding: jax.sharding.NamedSharding | None = None,
       out_sharding: jax.sharding.NamedSharding | None = None,
       token_mask: jnp.ndarray | None = None,
+      moe_qwag_weight_amax: tuple[jax.Array, jax.Array, jax.Array] | None = None,
   ) -> tuple[Array, Array | None]:
     """Applies the sparse MoE block to the input hidden states.
 
@@ -2284,6 +2285,8 @@ class Qwen3NextSparseMoeBlock(nnx.Module):
         `ShardMode.EXPLICIT`.
       token_mask: Optional (batch, seq) bool, True for real tokens; see
         `RoutedMoE.__call__`.
+      moe_qwag_weight_amax: Optional precomputed `(wi_0, wi_1, wo)` amax for
+        dynamic QWAG weight quantization.
 
     Returns:
       A tuple containing:
@@ -2297,6 +2300,7 @@ class Qwen3NextSparseMoeBlock(nnx.Module):
         out_sharding=out_sharding,
         forced_routed_experts=forced_routed_experts,
         token_mask=token_mask,
+        moe_qwag_weight_amax=moe_qwag_weight_amax,
     )
 
     if not self.use_shared_expert:
@@ -2457,9 +2461,20 @@ class Qwen3NextScannableBlock(nnx.Module):
         rngs=rngs,
     )
 
-  def _run_layer(self, layer, y, layer_kwargs, kv_cache=None, forced_routed_experts=None):
+  def _run_layer(
+      self,
+      layer,
+      y,
+      layer_kwargs,
+      kv_cache=None,
+      forced_routed_experts=None,
+      moe_qwag_weight_amax=None,
+  ):
     """Invokes one Qwen3NextDecoderLayer, returning (output, updated_kv_cache)."""
-    out = layer(y, **layer_kwargs, kv_cache=kv_cache, forced_routed_experts=forced_routed_experts)
+    call_kwargs = dict(layer_kwargs)
+    if moe_qwag_weight_amax is not None:
+      call_kwargs["moe_qwag_weight_amax"] = moe_qwag_weight_amax
+    out = layer(y, **call_kwargs, kv_cache=kv_cache, forced_routed_experts=forced_routed_experts)
     return out if isinstance(out, tuple) else (out, None)
 
   @property
@@ -2469,7 +2484,7 @@ class Qwen3NextScannableBlock(nnx.Module):
     remat_policy = self.config.remat_policy if override is None else override
     return self.apply_internal_remat and bool(remat_policy) and remat_policy != "none"
 
-  def _scan_local_layers(self, y, layer_kwargs, forced_routed_experts=None):
+  def _scan_local_layers(self, y, layer_kwargs, forced_routed_experts=None, moe_qwag_weight_amax=None):
     """Runs the local (linear attention / GatedDeltaNet) layers via a per-layer rematerialized jax.lax.scan."""
     remat = self._remat_enabled
     override = getattr(self, "remat_policy_override", None)
@@ -2477,15 +2492,18 @@ class Qwen3NextScannableBlock(nnx.Module):
       local_remat_policy = self.remat_policy_fn
     else:
       local_remat_policy = getattr(self, "remat_policy_fn_override", None)
-    if forced_routed_experts is None:
+    if forced_routed_experts is None and moe_qwag_weight_amax is None:
+      xs = None
 
       def apply_fn(layer, carry):
         return self._run_layer(layer, carry, layer_kwargs)[0]
 
     else:
+      xs = (forced_routed_experts, moe_qwag_weight_amax)
 
-      def apply_fn(layer, carry, routing):
-        return self._run_layer(layer, carry, layer_kwargs, forced_routed_experts=routing)[0]
+      def apply_fn(layer, carry, layer_xs):
+        routing, amax = layer_xs
+        return self._run_layer(layer, carry, layer_kwargs, forced_routed_experts=routing, moe_qwag_weight_amax=amax)[0]
 
     return nnx_scan.apply_scanned_layers(
         self.local_layers,
@@ -2493,29 +2511,34 @@ class Qwen3NextScannableBlock(nnx.Module):
         length=self.num_local,
         param_scan_axis=self.config.param_scan_axis,
         apply_fn=apply_fn,
-        xs=forced_routed_experts,
+        xs=xs,
         remat=remat,
         remat_policy=local_remat_policy if remat else None,
         prevent_cse=maxtext_utils.should_prevent_cse_in_remat(self.config) if remat else True,
     )
 
-  def _scan_global_layer(self, y, layer_kwargs, forced_routed_experts=None):
+  def _scan_global_layer(self, y, layer_kwargs, forced_routed_experts=None, moe_qwag_weight_amax=None):
     """Runs the single global-attention layer inside a length-1 jax.lax.scan."""
     cfg = self.config
     graphdef_g, params_g, intermediate_g, other_g = nnx.split(self.global_layer, nnx.Param, nnx.Intermediate, ...)
-    # The params ride in as scan xs rather than in the carry: a carried value the body returns
-    # unchanged is a loop invariant, so XLA may hoist the layer's FSDP weight all-gathers out of
+    # The params (and optional precomputed amax) ride in as scan xs rather than in the carry: a carried value
+    # the body returns unchanged is a loop invariant, so XLA may hoist the layer's FSDP weight all-gathers out of
     # the trip-count-one loop into the enclosing block scan, where they no longer overlap this layer.
     params_xs = jax.tree.map(lambda x: x[None], params_g)
     intermediate_xs = jax.tree.map(lambda x: x[None], intermediate_g)
+    amax_xs = None if moe_qwag_weight_amax is None else jax.tree.map(lambda x: x[None], moe_qwag_weight_amax)
     carried_param_paths = {path for path, _ in nnx.to_flat_state(params_g)}
 
     def run_global_layer(carry, xs):
       hidden_states, other = carry
-      params_slice, intermediate_slice = xs
+      params_slice, intermediate_slice, amax_slice = xs
       layer = nnx.merge(graphdef_g, params_slice, intermediate_slice, other)
       new_hidden_states = self._run_layer(
-          layer, hidden_states, layer_kwargs, forced_routed_experts=forced_routed_experts
+          layer,
+          hidden_states,
+          layer_kwargs,
+          forced_routed_experts=forced_routed_experts,
+          moe_qwag_weight_amax=amax_slice,
       )[0]
       _, new_params, new_intermediate, new_other = nnx.split(layer, nnx.Param, nnx.Intermediate, ...)
       # As in `nnx_scan.apply_scanned_layers`: the params fed in come back unchanged and are dropped,
@@ -2547,7 +2570,7 @@ class Qwen3NextScannableBlock(nnx.Module):
       (y, final_other), (stacked_intermediate, stacked_created_params) = jax.lax.scan(
           run_global_layer,
           (y, other_g),
-          (params_xs, intermediate_xs),
+          (params_xs, intermediate_xs, amax_xs),
           length=1,
       )
 
@@ -2621,6 +2644,7 @@ class Qwen3NextScannableBlock(nnx.Module):
       kv_cache=None,
       attention_metadata=None,
       forced_routed_experts=None,
+      moe_qwag_weight_amax=None,
   ) -> tuple[Array, None]:
     """Applies the block of decoder layers to the input carry.
 
@@ -2637,6 +2661,11 @@ class Qwen3NextScannableBlock(nnx.Module):
       forced_routed_experts: Optional router replay indices for this block,
         shaped `[num_of_layers, batch, seq, top_k]` -- one slice per sub-layer,
         in block order (the local layers first, the full-attention layer last).
+      moe_qwag_weight_amax: Optional `(local_amax, global_amax)` precomputed
+        dynamic-QWAG amax tuple for this block, where `local_amax` holds
+        `(wi_0, wi_1, wo)` stacked along leading axis `num_local` (or `None`)
+        and `global_amax` holds `(wi_0, wi_1, wo)` for the global layer (or
+        `None`).
       # ... other arguments are broadcasted to each iteration.
 
     Returns:
@@ -2688,13 +2717,14 @@ class Qwen3NextScannableBlock(nnx.Module):
         raise NotImplementedError("Forced routing is not supported together with externally-managed kv caches.")
       return self._forward_with_external_kv_cache(inputs, kv_cache, layer_kwargs, sub_layer_attention_metadata)
 
+    local_amax, global_amax = (None, None) if moe_qwag_weight_amax is None else moe_qwag_weight_amax
     y = inputs
     if self.local_layers is not None:
       local_routing = None if forced_routed_experts is None else forced_routed_experts[: self.num_local]
-      y = self._scan_local_layers(y, layer_kwargs, local_routing)
+      y = self._scan_local_layers(y, layer_kwargs, local_routing, moe_qwag_weight_amax=local_amax)
     if self.global_layer is not None:
       global_routing = None if forced_routed_experts is None else forced_routed_experts[self.num_local]
-      y = self._scan_global_layer(y, layer_kwargs, global_routing)
+      y = self._scan_global_layer(y, layer_kwargs, global_routing, moe_qwag_weight_amax=global_amax)
 
     if cfg.scan_layers:
       return y, None
@@ -2830,7 +2860,14 @@ class Qwen3NextDecoderLayer(nnx.Module):
     """Builds the sparse MoE block."""
     return Qwen3NextSparseMoeBlock(config=self.config, mesh=self.mesh, quant=self.quant, rngs=rngs)
 
-  def _apply_mlp(self, hidden_states, deterministic, forced_routed_experts, token_mask=None):
+  def _apply_mlp(
+      self,
+      hidden_states,
+      deterministic,
+      forced_routed_experts,
+      token_mask=None,
+      moe_qwag_weight_amax=None,
+  ):
     """Runs the block built by `_make_mlp`, returning `(output, load_balance_loss)`."""
     return self.mlp(
         hidden_states,
@@ -2839,6 +2876,7 @@ class Qwen3NextDecoderLayer(nnx.Module):
         intermediate_sharding=self.mlp_intermediate_sharding,
         out_sharding=self.out_sharding,
         token_mask=token_mask,
+        moe_qwag_weight_amax=moe_qwag_weight_amax,
     )
 
   def __call__(
@@ -2853,6 +2891,7 @@ class Qwen3NextDecoderLayer(nnx.Module):
       kv_cache: None | dict[str, Array] = None,
       attention_metadata: None | dict[str, Any] = None,
       forced_routed_experts: jnp.ndarray | None = None,
+      moe_qwag_weight_amax: tuple[jax.Array, jax.Array, jax.Array] | None = None,
   ):
     # Unpack inputs if it's a tuple (e.g. from a previous layer returning (hidden_states, kv_cache))
     if isinstance(inputs, tuple):
@@ -2908,6 +2947,7 @@ class Qwen3NextDecoderLayer(nnx.Module):
         deterministic,
         forced_routed_experts,
         token_mask=moe.routing_token_mask(self.config, decoder_segment_ids, model_mode),
+        moe_qwag_weight_amax=moe_qwag_weight_amax,
     )
 
     # Keep the load balancing loss so it can be collected and added to the total loss during training. It is

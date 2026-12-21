@@ -25,6 +25,7 @@ Tests cover:
 
 # pylint: disable=unbalanced-tuple-unpacking
 import collections.abc
+import contextlib
 import os
 import re
 import shutil
@@ -61,6 +62,7 @@ from maxtext.integration.tunix.weight_mapping import raiden_unscan
 from maxtext.layers import fsdp_prefetch
 from maxtext.layers import fsdp_prefetch_inhomogeneous
 from maxtext.layers import linears
+from maxtext.layers import moe
 from maxtext.layers import nnx_decoders
 from maxtext.layers import nnx_scan
 from maxtext.layers import normalizations
@@ -1931,6 +1933,357 @@ class TestNNXDecoderQwen3_5(TestNNXDecoderQwen3Next):
         rtol=1e-3,
         atol=1e-3,
     )
+
+
+class TestQwen3HybridMoEQwagAmaxHoisting(unittest.TestCase):
+  """Verifies pre-scan QWAG weight amax hoisting for scanned Qwen3-Next and Qwen3.5 blocks."""
+
+  def _build_decoder(self, model_cfg, num_decoder_layers=6, cycle_interval=3, **overrides):
+    cfg = _make_config(
+        **{
+            **model_cfg,
+            "base_num_decoder_layers": num_decoder_layers,
+            "inhomogeneous_layer_cycle_interval": cycle_interval,
+            "scan_layers": True,
+            **overrides,
+        }
+    )
+    mesh = _make_mesh(cfg)
+
+    def _init():
+      dec = NNXDecoder(config=cfg, mesh=mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(params=0, dropout=1))
+      emb = Embed(
+          num_embeddings=cfg.vocab_size,
+          num_features=cfg.emb_dim,
+          dtype=cfg.dtype,
+          config=cfg,
+          mesh=mesh,
+          rngs=nnx.Rngs(params=0),
+      )
+      return dec, emb
+
+    decoder, emb = nnx.jit(_init)()
+    return cfg, mesh, decoder, emb
+
+  def _scale_distinct_expert_weights(self, decoder, scan_axis, num_blocks, num_local):
+    """Multiplies each (block, slot) RoutedMoE kernel by a distinct prime so swapped scan axes cannot hide."""
+    local_routed = decoder.layers.local_layers.mlp.routed_experts
+    block_scales = jnp.arange(1, num_blocks + 1, dtype=jnp.float32) * 0.7 + 0.5
+    slot_scales = jnp.arange(1, num_local + 1, dtype=jnp.float32) * 1.9 + 1.0
+    for idx, attr in enumerate(("wi_0", "wi_1", "wo")):
+      w = getattr(local_routed, attr).value
+      w_lead = jnp.moveaxis(w, scan_axis, 0) if scan_axis != 0 else w
+      inner_axis = scan_axis + 1 if 0 < scan_axis < w_lead.ndim - 1 else 1
+      b_shape = [1] * w_lead.ndim
+      b_shape[0] = num_blocks
+      s_shape = [1] * w_lead.ndim
+      s_shape[inner_axis] = num_local
+      scaled_lead = (w_lead * block_scales.reshape(b_shape) * slot_scales.reshape(s_shape) * (1.0 + 0.3 * idx)).astype(
+          w.dtype
+      )
+      scaled = jnp.moveaxis(scaled_lead, 0, scan_axis) if scan_axis != 0 else scaled_lead
+      getattr(local_routed, attr).value = scaled
+
+    global_routed = decoder.layers.global_layer.mlp.routed_experts
+    for idx, attr in enumerate(("wi_0", "wi_1", "wo")):
+      w = getattr(global_routed, attr).value
+      w_lead = jnp.moveaxis(w, scan_axis, 0) if scan_axis != 0 else w
+      b_shape = [1] * w_lead.ndim
+      b_shape[0] = num_blocks
+      scaled_lead = (w_lead * (block_scales * 2.3).reshape(b_shape) * (1.0 + 0.4 * idx)).astype(w.dtype)
+      scaled = jnp.moveaxis(scaled_lead, 0, scan_axis) if scan_axis != 0 else scaled_lead
+      getattr(global_routed, attr).value = scaled
+
+  def test_qwen3_hybrid_amax_fn_guards(self):
+    """Returns None when dynamic QWAG is inactive or for dense (num_experts=1) Qwen3.5; covers helper lambdas."""
+
+    def _stub_decoder(model_cfg, **overrides):
+      cfg = _make_config(
+          **{
+              **model_cfg,
+              "base_num_decoder_layers": 4,
+              "inhomogeneous_layer_cycle_interval": 2,
+              "scan_layers": True,
+              **overrides,
+          }
+      )
+      dec = object.__new__(NNXDecoder)
+      object.__setattr__(dec, "config", cfg)
+      return dec
+
+    # Default config has no QWAG enabled -> None.
+    dec_off = _stub_decoder(_QWEN3_NEXT_CONFIG)
+    self.assertIsNone(dec_off._qwen3_hybrid_moe_qwag_amax_fn())  # pylint: disable=protected-access
+    self.assertIsNone(dec_off._deepseek_moe_qwag_amax_fn())  # pylint: disable=protected-access
+
+    # Fixed (non-dynamic) calibration -> None even if moe_qwag_flag matches.
+    dec_fixed = _stub_decoder(_QWEN3_NEXT_CONFIG, weight_quantization_calibration_method="fixed,-224,224")
+    with mock.patch.object(nnx_decoders, "moe_qwag_flag", return_value="shard_exp_on_fsdp"):
+      self.assertIsNone(dec_fixed._qwen3_hybrid_moe_qwag_amax_fn())  # pylint: disable=protected-access
+
+    # Dense Qwen3.5 (num_experts=1) -> None even when dynamic QWAG flag is set.
+    dec_dense = _stub_decoder(
+        _QWEN3_5_CONFIG,
+        num_experts=1,
+        weight_quantization_calibration_method="absmax",
+    )
+    with mock.patch.object(nnx_decoders, "moe_qwag_flag", return_value="shard_exp_on_fsdp"):
+      self.assertIsNone(dec_dense._qwen3_hybrid_moe_qwag_amax_fn())  # pylint: disable=protected-access
+
+    # Dynamic QWAG active -> DeepSeek amax fn computes expected shapes on synthetic weights, and Qwen3 hybrid
+    # amax fn with cycle_interval=1 (no local_layers) returns (None, global_amax).
+    dec_dyn = _stub_decoder(
+        _QWEN3_5_CONFIG,
+        base_num_decoder_layers=2,
+        inhomogeneous_layer_cycle_interval=1,
+        base_mlp_dim=_QWEN3_5_CONFIG["base_moe_mlp_dim"],
+        weight_quantization_calibration_method="absmax",
+        moe_weight_quantization_granularity="per_expert_channel",
+    )
+    routed_params = {
+        "wi_0": jnp.ones((2, 4, 4, 8), dtype=jnp.float32),
+        "wi_1": jnp.ones((2, 4, 4, 8), dtype=jnp.float32),
+        "wo": jnp.ones((2, 4, 8, 4), dtype=jnp.float32),
+    }
+    expected_shapes = ((2, 4, 1, 8), (2, 4, 1, 8), (2, 4, 1, 4))
+    with mock.patch.object(nnx_decoders, "moe_qwag_flag", return_value="shard_exp_on_fsdp"):
+      ds_amax_fn = dec_dyn._deepseek_moe_qwag_amax_fn()  # pylint: disable=protected-access
+      self.assertIsNotNone(ds_amax_fn)
+      ds_amax = ds_amax_fn({"DeepSeekMoeBlock_0": {"MoeBlock_0": routed_params}})
+      self.assertEqual(tuple(a.shape for a in ds_amax), expected_shapes)
+
+      amax_fn = dec_dyn._qwen3_hybrid_moe_qwag_amax_fn()  # pylint: disable=protected-access
+      self.assertIsNotNone(amax_fn)
+      local_amax, global_amax = amax_fn({"global_layer": {"mlp": {"routed_experts": routed_params}}})
+      self.assertIsNone(local_amax)
+      self.assertIsNotNone(global_amax)
+      self.assertEqual(tuple(a.shape for a in global_amax), expected_shapes)
+      self.assertEqual(amax_fn({}), (None, None))
+
+  def _assert_hoisted_amax_fwd_bwd_parity(
+      self,
+      model_cfg,
+      scan_axis,
+      granularity,
+      use_forced_routing,
+      *,
+      remat_policy: str = "none",
+      stub_attention: bool = False,
+  ):
+    """Checks bit-exact forward and backward parity between hoisted and unhoisted dynamic QWAG amax."""
+    orig_routed_call = moe.RoutedMoE.__call__
+    num_layers, cycle = 8, 4  # 2 blocks x (3 local + 1 global) so num_blocks (2) != num_local (3).
+    num_blocks, num_local = num_layers // cycle, cycle - 1
+    cfg, _, decoder, shared_embedding = self._build_decoder(
+        model_cfg,
+        num_decoder_layers=num_layers,
+        cycle_interval=cycle,
+        param_scan_axis=scan_axis,
+        weight_quantization_calibration_method="absmax",
+        moe_weight_quantization_granularity=granularity,
+        remat_policy=remat_policy,
+    )
+    self._scale_distinct_expert_weights(decoder, scan_axis, num_blocks, num_local)
+
+    batch = cfg.global_batch_size_to_train_on
+    seq = cfg.max_target_length
+    ids = jax.random.randint(jax.random.PRNGKey(3), (batch, seq), 0, cfg.vocab_size)
+    segment_ids = jnp.full((batch, seq), DECODING_ACTIVE_SEQUENCE_INDICATOR)
+    positions = jnp.broadcast_to(jnp.arange(seq)[None], (batch, seq))
+    forced_routing = None
+    if use_forced_routing:
+      forced_routing = jax.random.randint(
+          jax.random.PRNGKey(5), (batch, seq, num_layers, cfg.num_experts_per_tok), 0, cfg.num_experts
+      )
+
+    expected_e = cfg.num_experts if granularity == "per_expert_channel" else 1
+    expected_shapes = (
+        (expected_e, 1, cfg.moe_mlp_dim),
+        (expected_e, 1, cfg.moe_mlp_dim),
+        (expected_e, 1, cfg.emb_dim),
+    )
+
+    # Verify scanned local/global weight amax shapes directly before executing the scan.
+    with mock.patch.object(nnx_decoders, "moe_qwag_flag", return_value="shard_exp_on_fsdp"):
+      amax_fn = decoder._qwen3_hybrid_moe_qwag_amax_fn()  # pylint: disable=protected-access
+      self.assertIsNotNone(amax_fn)
+    graphdef, params, rest = nnx.split(decoder, nnx.Param, ...)
+    _, layer_params, _ = nnx.split(decoder.layers, nnx.Param, ...)
+    moved_layer_params = (
+        jax.tree.map(lambda x: jnp.moveaxis(x, scan_axis, 0) if x.ndim > scan_axis else x, layer_params)
+        if scan_axis != 0
+        else layer_params
+    )
+    local_amax, global_amax = amax_fn(moved_layer_params)
+    for a, exp_tail in zip(local_amax, expected_shapes, strict=True):
+      self.assertEqual(a.shape, (num_blocks, num_local, *exp_tail))
+    for a, exp_tail in zip(global_amax, expected_shapes, strict=True):
+      self.assertEqual(a.shape, (num_blocks, *exp_tail))
+
+    def run_fwd_bwd(hoist: bool):
+      seen_amax = []
+
+      def spy_routed_call(routed_self, inputs, *args, moe_qwag_weight_amax=None, **kwargs):
+        seen_amax.append(None if moe_qwag_weight_amax is None else tuple(a.shape for a in moe_qwag_weight_amax))
+        out, lb_loss, extra = orig_routed_call(
+            routed_self, inputs, *args, moe_qwag_weight_amax=moe_qwag_weight_amax, **kwargs
+        )
+        # Mix the amax values into `out` so any wrong layer/block/expert/channel slice alters both logits and grads.
+        if moe_qwag_weight_amax is None:
+          amax_tuple = quantizations.qwag_weight_amax(
+              (routed_self.wi_0.value, routed_self.wi_1.value, routed_self.wo.value),
+              routed_self.dtype,
+              granularity,
+          )
+        else:
+          amax_tuple = moe_qwag_weight_amax
+        w0_a, w1_a, wo_a = amax_tuple
+        # Dot against per-channel weights to preserve sensitivity to every (expert, channel) entry.
+        tag = (
+            jnp.sum(w0_a * jnp.arange(1, w0_a.size + 1, dtype=w0_a.dtype).reshape(w0_a.shape))
+            + jnp.sum(w1_a * jnp.arange(1, w1_a.size + 1, dtype=w1_a.dtype).reshape(w1_a.shape))
+            + jnp.sum(wo_a * jnp.arange(1, wo_a.size + 1, dtype=wo_a.dtype).reshape(wo_a.shape))
+        )
+        return out + 1e-4 * jax.lax.stop_gradient(tag).astype(out.dtype), lb_loss, extra
+
+      def loss_fn(p):
+        dec = nnx.merge(graphdef, p, rest)
+        logits, _, _ = dec(
+            shared_embedding,
+            ids,
+            decoder_positions=positions,
+            decoder_segment_ids=segment_ids,
+            deterministic=True,
+            model_mode=MODEL_MODE_TRAIN,
+            forced_routed_experts=forced_routing,
+        )
+        return jnp.sum(logits**2), logits
+
+      qwag_ret = "shard_exp_on_fsdp" if hoist else None
+      with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(nnx_decoders, "moe_qwag_flag", return_value=qwag_ret))
+        stack.enter_context(mock.patch.object(moe.RoutedMoE, "__call__", spy_routed_call))
+        if stub_attention:
+
+          def _stub_attn(_self, hidden_states, *args, **kwargs):
+            del args, kwargs
+            return hidden_states, None
+
+          stack.enter_context(mock.patch.object(qwen3.Qwen3NextGatedDeltaNet, "__call__", _stub_attn))
+          stack.enter_context(mock.patch.object(qwen3.Qwen3NextFullAttention, "__call__", _stub_attn))
+        (loss, logits), grads = jax.jit(jax.value_and_grad(loss_fn, has_aux=True))(params)
+      return loss, logits, grads, seen_amax
+
+    ref_loss, ref_logits, ref_grads, ref_seen = run_fwd_bwd(hoist=False)
+    opt_loss, opt_logits, opt_grads, opt_seen = run_fwd_bwd(hoist=True)
+
+    # Two inner traced calls inside Qwen3NextScannableBlock: local_layers scan + global_layer scan.
+    self.assertEqual(ref_seen, [None, None])
+    self.assertEqual(opt_seen, [expected_shapes, expected_shapes])
+    np.testing.assert_array_equal(np.asarray(opt_loss), np.asarray(ref_loss))
+    np.testing.assert_array_equal(np.asarray(opt_logits), np.asarray(ref_logits))
+    for (path_r, leaf_r), (path_o, leaf_o) in zip(ref_grads.flat_state(), opt_grads.flat_state(), strict=True):
+      self.assertEqual(path_r, path_o)
+      np.testing.assert_array_equal(
+          np.asarray(leaf_o.value), np.asarray(leaf_r.value), err_msg=f"grad mismatch at {path_r}"
+      )
+
+  # Scheduled only: the fast PR test below covers axis-1 moveaxis, per_expert_channel, forced routing,
+  # remat, and Qwen3_5DecoderLayer._apply_mlp; these cross-product variants also exercise full attention/GDN.
+  @pytest.mark.scheduled_only
+  def test_qwen3_next_hoisted_amax_axis0_per_expert_channel(self):
+    self._assert_hoisted_amax_fwd_bwd_parity(_QWEN3_NEXT_CONFIG, 0, "per_expert_channel", False)
+
+  @pytest.mark.scheduled_only
+  def test_qwen3_next_hoisted_amax_axis1_per_expert_channel(self):
+    self._assert_hoisted_amax_fwd_bwd_parity(_QWEN3_NEXT_CONFIG, 1, "per_expert_channel", False)
+
+  @pytest.mark.scheduled_only
+  def test_qwen3_5_hoisted_amax_axis0_per_channel_with_forced_routing(self):
+    self._assert_hoisted_amax_fwd_bwd_parity(_QWEN3_5_CONFIG, 0, "per_channel", True)
+
+  @pytest.mark.scheduled_only
+  def test_qwen3_5_hoisted_amax_axis1_per_expert_channel(self):
+    self._assert_hoisted_amax_fwd_bwd_parity(_QWEN3_5_CONFIG, 1, "per_expert_channel", False)
+
+  def test_qwen3_5_hoisted_amax_axis1_per_expert_channel_with_forced_routing(self):
+    self._assert_hoisted_amax_fwd_bwd_parity(
+        _QWEN3_5_CONFIG,
+        1,
+        "per_expert_channel",
+        True,
+        remat_policy="minimal",
+        stub_attention=True,
+    )
+
+  def test_scannable_block_direct_hoisted_vs_unhoisted_with_forced_routing_combos(self):
+    """Covers Qwen3_5ScannableBlock direct calls for all 4 (routing, amax) combos under jax.jit."""
+    orig_call = moe.RoutedMoE.__call__
+
+    def _make_recorder(orig_fn, out_list):
+      def _spy(routed_self, inputs, *args, moe_qwag_weight_amax=None, **kwargs):
+        out_list.append(moe_qwag_weight_amax is not None)
+        return orig_fn(routed_self, inputs, *args, moe_qwag_weight_amax=moe_qwag_weight_amax, **kwargs)
+
+      return _spy
+
+    cfg = _make_config(**{**_QWEN3_5_CONFIG, "inhomogeneous_layer_cycle_interval": 3, "param_scan_axis": 0})
+    mesh = _make_mesh(cfg)
+    block = nnx.jit(
+        lambda: qwen3_5.Qwen3_5ScannableBlock(config=cfg, mesh=mesh, model_mode=MODEL_MODE_TRAIN, rngs=nnx.Rngs(0))
+    )()
+    x = jax.random.normal(jax.random.PRNGKey(1), (1, cfg.max_target_length, cfg.emb_dim), dtype=jnp.float32)
+    positions = jnp.arange(cfg.max_target_length)[None, :]
+    segment_ids = jnp.ones((1, cfg.max_target_length), dtype=jnp.int32)
+    routing = jax.random.randint(
+        jax.random.PRNGKey(2),
+        (block.num_of_layers, 1, cfg.max_target_length, cfg.num_experts_per_tok),
+        0,
+        cfg.num_experts,
+    )
+    _, local_p, _ = nnx.split(block.local_layers, nnx.Param, ...)
+    local_amax = moe.scanned_qwag_weight_amax(
+        local_p["mlp"]["routed_experts"], cfg.dtype, "per_expert_channel", layer_axis=0
+    )
+    _, global_p, _ = nnx.split(block.global_layer, nnx.Param, ...)
+    global_routed = global_p["mlp"]["routed_experts"]
+    global_amax = quantizations.qwag_weight_amax(
+        (global_routed["wi_0"].get_value(), global_routed["wi_1"].get_value(), global_routed["wo"].get_value()),
+        cfg.dtype,
+        "per_expert_channel",
+    )
+
+    def _stub_attn(_self, hidden_states, *args, **kwargs):
+      del args, kwargs
+      return hidden_states, None
+
+    graphdef, state = nnx.split(block)
+    for use_routing in (False, True):
+      r_arg = routing if use_routing else None
+      seen = []
+      with (
+          mock.patch.object(moe.RoutedMoE, "__call__", _make_recorder(orig_call, seen)),
+          mock.patch.object(qwen3.Qwen3NextGatedDeltaNet, "__call__", _stub_attn),
+          mock.patch.object(qwen3.Qwen3NextFullAttention, "__call__", _stub_attn),
+      ):
+        ref = jax.jit(
+            lambda st, h, r: nnx.merge(graphdef, st)(
+                h, segment_ids, positions, True, MODEL_MODE_TRAIN, forced_routed_experts=r
+            )
+        )(state, x, r_arg)
+        opt = jax.jit(
+            lambda st, h, r, amax: nnx.merge(graphdef, st)(
+                h,
+                segment_ids,
+                positions,
+                True,
+                MODEL_MODE_TRAIN,
+                forced_routed_experts=r,
+                moe_qwag_weight_amax=amax,
+            )
+        )(state, x, r_arg, (local_amax, global_amax))
+      self.assertEqual(seen, [False, False, True, True])
+      np.testing.assert_array_equal(np.asarray(opt), np.asarray(ref))
 
 
 _GPT_OSS_CONFIG = {

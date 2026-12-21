@@ -2111,17 +2111,17 @@ class NNXDecoder(nnx.Module):
         **kwargs,
     )
 
-  def _deepseek_moe_qwag_amax_fn(self):
-    """With dynamic QWAG, returns the per-layer (wi_0, wi_1, wo) amax fn for the DeepSeek MoE stack, else None."""
+  def _can_precompute_moe_qwag_amax(self) -> bool:
+    """Whether dynamic QWAG weight amax can be hoisted and precomputed before a layer scan."""
     cfg = self.config
     if moe_qwag_flag(cfg) is None or not quantizations.is_dynamic_qwag_calibration(
         cfg.weight_quantization_calibration_method
     ):
-      return None
+      return False
     # The precompute reads the stored params. Fall back to RoutedMoE's per-layer amax when it transforms the weights
     # first (fp8 storage, fake quant, sparsity), when the MoE call does not take the amax (mHC), or when the params
     # are on the host (the scan moves them to the device one layer at a time).
-    if (
+    return not (
         cfg.fp8_moe
         or getattr(cfg, "moe_quant_dtype", "bf16") != "bf16"
         or is_fp8_dtype(get_weight_dtype(cfg, "routed_experts"))
@@ -2130,11 +2130,53 @@ class NNXDecoder(nnx.Module):
         or (cfg.weight_sparsity_n and cfg.weight_sparsity_m)
         or cfg.mhc_expansion_rate > 1
         or cfg.parameter_memory_host_offload
-    ):
+    )
+
+  def _deepseek_moe_qwag_amax_fn(self):
+    """With dynamic QWAG, returns the per-layer (wi_0, wi_1, wo) amax fn for the DeepSeek MoE stack, else None."""
+    if not self._can_precompute_moe_qwag_amax():
       return None
     return lambda params: moe.scanned_qwag_weight_amax(
-        params["DeepSeekMoeBlock_0"]["MoeBlock_0"], cfg.dtype, cfg.moe_weight_quantization_granularity
+        params["DeepSeekMoeBlock_0"]["MoeBlock_0"],
+        self.config.dtype,
+        self.config.moe_weight_quantization_granularity,
     )
+
+  def _qwen3_hybrid_moe_qwag_amax_fn(self):
+    """With dynamic QWAG, returns the per-block (local_amax, global_amax) fn for Qwen3 hybrid scans, else None."""
+    cfg = self.config
+    if not self._can_precompute_moe_qwag_amax() or getattr(cfg, "num_experts", 1) <= 1:
+      return None
+
+    def _compute(params):
+      local_amax = None
+      if "local_layers" in params and params["local_layers"]:
+        routed = params["local_layers"]["mlp"]["routed_experts"]
+        wo = routed["wo"]
+        wo_val = wo.get_value() if isinstance(wo, nnx.Variable) else wo
+        scan_axis = cfg.param_scan_axis
+        # `_run_layers_sequentially` already moved the outer block scan axis from `scan_axis` to axis 0.
+        # `inner_ndim` (`wo_val.ndim - 1`, e.g., 4 for stacked `[num_local, E, K, N]`) is the rank of the stacked
+        # `local_layers` parameter checked by `nnx_scan.create_scanned_layers`, not the per-layer weight rank (3).
+        # `create_scanned_layers` placed `num_local` at `scan_axis` whenever `inner_ndim > scan_axis`, so after
+        # the outer shift it sits at `scan_axis + 1` (else axis 1 when `scan_axis == 0` or `>= inner_ndim`).
+        inner_axis = scan_axis + 1 if 0 < scan_axis < wo_val.ndim - 1 else 1
+        local_amax = moe.scanned_qwag_weight_amax(
+            routed, cfg.dtype, cfg.moe_weight_quantization_granularity, layer_axis=(0, inner_axis)
+        )
+        if inner_axis != 1:
+          local_amax = jax.tree.map(lambda a: jnp.moveaxis(a, inner_axis, 1), local_amax)
+      global_amax = None
+      if "global_layer" in params and params["global_layer"]:
+        global_amax = moe.scanned_qwag_weight_amax(
+            params["global_layer"]["mlp"]["routed_experts"],
+            cfg.dtype,
+            cfg.moe_weight_quantization_granularity,
+            layer_axis=0,
+        )
+      return (local_amax, global_amax)
+
+    return _compute
 
   def get_decoder_layers(self):
     """Retrieves decoder layer classes based on config using a dictionary lookup."""
@@ -4021,6 +4063,7 @@ class NNXDecoder(nnx.Module):
           skip_block_remat=True,
           forced_routed_experts_scanned=forced_routed_experts_scanned,
           per_iteration_kwargs=per_block_kwargs,
+          qwag_amax_fn=self._qwen3_hybrid_moe_qwag_amax_fn(),
           **layer_kwargs,
       )
       maxtext_utils.update_kv_caches_after_scan(kv_caches, grouped_kv_caches, scan_length, block_length, stacked=False)
