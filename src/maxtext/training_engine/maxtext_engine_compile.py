@@ -126,7 +126,7 @@ def _rehome_aval(aval: Any, mesh: jax.sharding.Mesh) -> Any:
   return jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=target)
 
 
-class AbstractMaxTextEngine(maxtext_engine.MaxTextTrainingEngine):
+class AbstractMaxTextEngine(maxtext_engine.MaxTextTrainingEngine):  # pylint: disable=abstract-method
   """A `MaxTextTrainingEngine` whose weights and moments are shapes rather than arrays.
 
   Enough to trace and compile every kernel, which is all `compile_kernels()`

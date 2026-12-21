@@ -412,7 +412,7 @@ def _filter_aligned_patch_capacity_fn(
   return _guarded
 
 
-class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):
+class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):  # pylint: disable=abstract-method
   """Concrete trainer wrapping MaxText single-step SPMD execution for NNX models.
 
   Subclasses `RLTrainingEngine` (and transitively `BaseTrainingEngine`) while shared and
