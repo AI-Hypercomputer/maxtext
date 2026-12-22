@@ -8204,10 +8204,20 @@ class RoutedMoE(nnx.Module):
         and self.config.hardware != "cpu"
     )
     use_fp8_native_fwd = bool(getattr(self.config, "moe_fp8_native_fwd", False)) and fp8_fake_quant_at_gather is not None
+    fp8_native_lhs_block_size = int(self.config.moe_fp8_native_fwd_lhs_block_size) if use_fp8_native_fwd else 0
+    fp8_native_lhs_f32_scale = bool(self.config.moe_fp8_native_fwd_lhs_f32_scale) if use_fp8_native_fwd else True
+    fp8_native_acc_dtype = (
+        jnp.dtype(self.config.moe_fp8_native_fwd_acc_dtype) if use_fp8_native_fwd else jnp.dtype(jnp.float32)
+    )
     if use_fp8_native_fwd:
       if k_splits := fp8_native_fwd_k_splits(self.mesh.shape, w0_in_pspec, wo_in_pspec, self.config.num_moe_emb_chunks):
+        scale_desc = (
+            "one scale over the whole K dim"
+            if fp8_native_lhs_block_size == 0
+            else f"{fp8_native_lhs_block_size}-column K blocks over an unsplit K dim"
+        )
         raise ValueError(
-            "moe_fp8_native_fwd=True quantizes each activation row with one scale over the whole K dim of the"
+            f"moe_fp8_native_fwd=True quantizes each activation row with {scale_desc} of the"
             f" forward GMMs, but here: {'; '.join(k_splits)}."
         )
     use_ste_weight = use_fp8_native_fwd or use_in_vmem_fp8_dequant
@@ -8218,7 +8228,13 @@ class RoutedMoE(nnx.Module):
             spec
             if kernel is None
             else quantizations.Fp8SteWeight.pspec(
-                spec, dtype=jnp.dtype(kernel.dtype), native=use_fp8_native_fwd, vmem_dlhs=use_in_vmem_fp8_dequant
+                spec,
+                dtype=jnp.dtype(kernel.dtype),
+                native=use_fp8_native_fwd,
+                vmem_dlhs=use_in_vmem_fp8_dequant,
+                lhs_quant_block_size=fp8_native_lhs_block_size,
+                lhs_f32_scale=fp8_native_lhs_f32_scale,
+                acc_dtype=fp8_native_acc_dtype,
             )
         )
 
@@ -8927,6 +8943,9 @@ class RoutedMoE(nnx.Module):
             in_vmem=use_ste_weight,
             native=use_fp8_native_fwd,
             vmem_dlhs=use_in_vmem_fp8_dequant,
+            lhs_quant_block_size=fp8_native_lhs_block_size,
+            lhs_f32_scale=fp8_native_lhs_f32_scale,
+            acc_dtype=fp8_native_acc_dtype,
         )
 
       w0_kernel, w1_kernel, wo_kernel = (

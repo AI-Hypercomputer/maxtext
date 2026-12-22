@@ -178,10 +178,20 @@ class ConfigValidationTest(parameterized.TestCase):
   def test_flags_defined_and_off_by_default(self):
     with open(os.path.join(MAXTEXT_CONFIGS_DIR, "base.yml"), "r", encoding="utf-8") as f:
       base = yaml.safe_load(f)
-    self.assertIn("moe_fp8_native_fwd", config_types.MoEGeneral.model_fields)
-    self.assertIn("moe_fp8_native_fwd", base)
-    self.assertFalse(base["moe_fp8_native_fwd"])
-    self.assertFalse(_pycfg().moe_fp8_native_fwd)
+    for flag, expected in (
+        ("moe_fp8_native_fwd", False),
+        ("moe_fp8_native_fwd_lhs_block_size", 0),
+        ("moe_fp8_native_fwd_lhs_f32_scale", True),
+        ("moe_fp8_native_fwd_acc_dtype", "float32"),
+    ):
+      self.assertIn(flag, config_types.MoEGeneral.model_fields)
+      self.assertIn(flag, base)
+      self.assertEqual(base[flag], expected)
+    cfg = _pycfg()
+    self.assertFalse(cfg.moe_fp8_native_fwd)
+    self.assertEqual(cfg.moe_fp8_native_fwd_lhs_block_size, 0)
+    self.assertTrue(cfg.moe_fp8_native_fwd_lhs_f32_scale)
+    self.assertEqual(cfg.moe_fp8_native_fwd_acc_dtype, "float32")
 
   def test_accepts_valid_configs_and_alias_on_maxtext_and_rl_config(self):
     for cls in (config_types.MaxTextConfig, config_types.RLConfig):
@@ -339,8 +349,90 @@ class ConfigValidationTest(parameterized.TestCase):
       config_types.RLConfig(**kwargs)
 
   def test_m3_rejects_native_flag(self):
-    with self.assertRaisesRegex(ValueError, "moe_fp8_native_fwd"):
-      m3_moe.validate_moe_config(types.SimpleNamespace(num_experts=4, moe_fp8_native_fwd=True))
+    for field, val in (
+        ("moe_fp8_native_fwd", True),
+        ("moe_fp8_native_fwd_lhs_block_size", 512),
+        ("moe_fp8_native_fwd_lhs_f32_scale", False),
+        ("moe_fp8_native_fwd_acc_dtype", "bfloat16"),
+    ):
+      with self.subTest(field=field):
+        with self.assertRaisesRegex(ValueError, field):
+          m3_moe.validate_moe_config(types.SimpleNamespace(num_experts=4, **{field: val}))
+
+  def test_lhs_block_size_scale_and_acc_dtype_validation(self):
+    for bad_bs in (-128, -1, 1, 64, 100, True, "512"):
+      with self.subTest(bad_bs=bad_bs):
+        with self.assertRaises(ValueError):
+          config_types.MaxTextConfig(**_valid_native_kwargs(moe_fp8_native_fwd_lhs_block_size=bad_bs))
+    for bad_acc in ("float16", "bf16", "fp32"):
+      with self.subTest(bad_acc=bad_acc):
+        with self.assertRaises(ValueError):
+          config_types.MaxTextConfig(**_valid_native_kwargs(moe_fp8_native_fwd_acc_dtype=bad_acc))
+    # Valid tuning knobs are ignored when moe_fp8_native_fwd=False (default-off neutrality).
+    off_cfg = config_types.MaxTextConfig(
+        **_valid_native_kwargs(
+            moe_fp8_native_fwd=False,
+            moe_fp8_native_fwd_lhs_block_size=512,
+            moe_fp8_native_fwd_lhs_f32_scale=False,
+            moe_fp8_native_fwd_acc_dtype="bfloat16",
+            wi_tile_fwd_embed_dim=128,
+        )
+    )
+    self.assertFalse(off_cfg.moe_fp8_native_fwd)
+    self.assertEqual(off_cfg.moe_fp8_native_fwd_lhs_block_size, 512)
+
+  def test_block_wise_lhs_allows_multi_k_tiles_on_maxtext_and_rl_config(self):
+    # Qwen3.8-2.4T-like geometry (emb=8192, mlp=2048) with 512-col BF16 scaling and multi-K tiles (no FP8 dispatch).
+    q24t = _valid_native_kwargs(
+        base_emb_dim=8192,
+        base_mlp_dim=2048,
+        base_moe_mlp_dim=2048,
+        moe_fp8_native_fwd_lhs_block_size=512,
+        moe_fp8_native_fwd_lhs_f32_scale=False,
+        moe_fp8_native_fwd_acc_dtype="bfloat16",
+        wi_tile_fwd_embed_dim=2048,
+        wi_tile_fwd_mlp_dim=4096,
+        wo_tile_fwd_mlp_dim=1024,
+        wo_tile_dlhs_mlp_dim=2048,
+    )
+    for cls in (config_types.MaxTextConfig, config_types.RLConfig):
+      cfg = cls(**q24t)
+      self.assertEqual(cfg.moe_fp8_native_fwd_lhs_block_size, 512)
+      self.assertFalse(cfg.moe_fp8_native_fwd_lhs_f32_scale)
+      self.assertEqual(cfg.moe_fp8_native_fwd_acc_dtype, "bfloat16")
+      # dim < lhs_block_size stays valid with a single full-K tile.
+      small_cfg = cls(**_valid_native_kwargs(moe_fp8_native_fwd_lhs_block_size=512))
+      self.assertEqual(small_cfg.wi_tile_fwd_embed_dim, _EMB)
+      # Separate eval rules accept valid multi-K tiles too.
+      eval_cfg = cls(
+          **{
+              **q24t,
+              "custom_mesh_and_rule_for_eval": "pure-fsdp",
+              "eval_wi_tile_fwd_embed_dim": 4096,
+              "eval_wi_tile_fwd_mlp_dim": 4096,
+              "eval_wo_tile_fwd_mlp_dim": 1024,
+          }
+      )
+      self.assertEqual(eval_cfg.eval_wi_tile_fwd_embed_dim, 4096)
+    # Multi-K tile must divide dim and be a multiple of moe_fp8_native_fwd_lhs_block_size.
+    for overrides, expected_regex in (
+        ({"wi_tile_fwd_embed_dim": 256}, "wi_tile_fwd_embed_dim=8192 or dividing 8192 as a multiple of.*512"),
+        ({"wi_tile_fwd_embed_dim": 3072}, "wi_tile_fwd_embed_dim=8192 or dividing 8192 as a multiple of.*512"),
+        ({"wo_tile_fwd_mlp_dim": 256}, "wo_tile_fwd_mlp_dim=2048 or dividing 2048 as a multiple of.*512"),
+        (
+            {
+                "custom_mesh_and_rule_for_eval": "pure-fsdp",
+                "eval_wi_tile_fwd_embed_dim": 256,
+                "eval_wi_tile_fwd_mlp_dim": 4096,
+                "eval_wo_tile_fwd_mlp_dim": 1024,
+            },
+            "eval_wi_tile_fwd_embed_dim=8192 or dividing 8192 as a multiple of.*512",
+        ),
+    ):
+      with self.subTest(overrides=overrides):
+        for cls in (config_types.MaxTextConfig, config_types.RLConfig):
+          with self.assertRaisesRegex(ValueError, expected_regex):
+            cls(**{**q24t, **overrides})
 
 
 def _skip_if_no_tokamax_native_fp8(test_case: absltest.TestCase) -> None:
@@ -455,11 +547,11 @@ class RuntimeGuardsAndOpsTest(parameterized.TestCase):
       with self.assertRaisesRegex(ValueError, "contracting dim K >= 256"):
         megablox_ops._require_native_fp8_matmul_support("gmm_silu", k_dim=128)  # pylint: disable=protected-access
 
-  def test_native_ops_forward_exact_lhs_quant_kwargs_to_tokamax(self):
-    _skip_if_no_tokamax_native_fp8(self)
+  def _trace_native_ops_kwargs(self, run_fn, *trace_args) -> list[tuple[str, dict[str, object]]]:
+    """Traces `run_fn` on an abstract single-core TPU7x mesh and records Tokamax GMM kwargs."""
     tpu_dev = jax.sharding.AbstractDevice(device_kind="TPU7x", num_cores=1, platform="tpu")
     single_mesh = jax.sharding.AbstractMesh((), (), abstract_device=tpu_dev)
-    recorded: list[tuple[str, dict]] = []
+    recorded: list[tuple[str, dict[str, object]]] = []
     orig_fusible = megablox_ops.gmm_fuser.gmm_v2_fusible
     orig_call_v2 = megablox_ops._call_gmm_v2  # pylint: disable=protected-access
 
@@ -478,29 +570,79 @@ class RuntimeGuardsAndOpsTest(parameterized.TestCase):
         mock.patch.object(megablox_ops.gmm_fuser, "gmm_v2_fusible", side_effect=spy_fusible),
         mock.patch.object(megablox_ops, "_call_gmm_v2", side_effect=spy_call_v2),
     ):
-      emb, mlp = 512, 384
-      lhs = jax.ShapeDtypeStruct((256, emb), jnp.bfloat16)
-      wi = quantizations.Fp8SteWeight(
-          jax.ShapeDtypeStruct((4, emb, 2 * mlp), jnp.bfloat16),
-          jax.ShapeDtypeStruct((4, emb, 2 * mlp), jnp.float8_e4m3fn),
-          jax.ShapeDtypeStruct((4, 1, 2 * mlp), jnp.float32),
-          native=True,
-      )
-      wo = quantizations.Fp8SteWeight(
-          jax.ShapeDtypeStruct((4, mlp, emb), jnp.bfloat16),
-          jax.ShapeDtypeStruct((4, mlp, emb), jnp.float8_e4m3fn),
-          jax.ShapeDtypeStruct((4, 1, emb), jnp.float32),
-          native=True,
-      )
-      gs = jax.ShapeDtypeStruct((4,), jnp.int32)
-      wi_tiling = (128, emb, 2 * mlp, 128, 256, 256, 128, 256, 256)
-      wo_tiling = (128, mlp, 256, 128, 256, mlp, 128, 256, 256)
+      jax.jit(run_fn).trace(*trace_args)
+    return recorded
 
-      def run_ops(x, w1, w2, g):
-        act, gate, up = megablox_ops.gmm_silu(x, w1, g, tiling=wi_tiling, return_pre_act=True)
-        return megablox_ops.gmm_dswiglu(act, w2, gate, up, g, tiling=wo_tiling)
+  def _lower_routed_moe_tpu7x_mlir(self, cfg, intermediate_dim: int) -> str:
+    """Lowers `RoutedMoE` forward and backward under an abstract TPU7x mesh and returns StableHLO text."""
+    tpu_dev = jax.sharding.AbstractDevice(device_kind="TPU7x", num_cores=1, platform="tpu")
+    axis_sizes = {a: 1 for a in cfg.mesh_axes} | {"fsdp": 2, "expert": 2}
+    mesh = jax.sharding.AbstractMesh(
+        tuple(axis_sizes.values()),
+        tuple(axis_sizes),
+        axis_types=(AxisType.Auto,) * len(axis_sizes),
+        abstract_device=tpu_dev,
+    )
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      abstract_layer = nnx.eval_shape(
+          lambda: moe.RoutedMoE(
+              num_experts=_EXPERTS,
+              num_experts_per_tok=_TOP_K,
+              mesh=mesh,
+              kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+              kernel_axes=("embed", "mlp"),
+              intermediate_dim=intermediate_dim,
+              weight_dtype=cfg.weight_dtype,
+              dtype=cfg.dtype,
+              config=cfg,
+              rngs=nnx.Rngs(params=0),
+          )
+      )
+    graphdef, abs_params, rest = nnx.split(abstract_layer, nnx.Param, ...)
+    param_shardings = sharding.nnx_construct_named_sharding(abs_params, mesh)
+    abstract_params = jax.tree.map(
+        lambda a, s: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=s), abs_params, param_shardings
+    )
+    x = jax.ShapeDtypeStruct((4, _SEQ, cfg.base_emb_dim), jnp.bfloat16)
 
-      jax.jit(run_ops).trace(lhs, wi, wo, gs)
+    def loss_fn(p, xx):
+      layer = nnx.merge(graphdef, p, rest, copy=True)
+      per_weight = {
+          "wi": jnp.max(jnp.abs(jax.lax.stop_gradient(layer.wi[...].astype(cfg.dtype))), axis=1, keepdims=True),
+          "wo": jnp.max(jnp.abs(jax.lax.stop_gradient(layer.wo[...].astype(cfg.dtype))), axis=1, keepdims=True),
+      }
+      with moe.fp8_hoisted_absmax_attached(layer, [()], [per_weight]):
+        out, lb_loss, _ = layer(xx)
+      return jnp.sum(out.astype(jnp.float32)) + (0.0 if lb_loss is None else lb_loss.astype(jnp.float32))
+
+    with jax.sharding.use_abstract_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      return jax.jit(jax.value_and_grad(loss_fn)).trace(abstract_params, x).lower(lowering_platforms=("tpu",)).as_text()
+
+  def test_native_ops_forward_exact_lhs_quant_kwargs_to_tokamax(self):
+    _skip_if_no_tokamax_native_fp8(self)
+    emb, mlp = 512, 384
+    lhs = jax.ShapeDtypeStruct((256, emb), jnp.bfloat16)
+    wi = quantizations.Fp8SteWeight(
+        jax.ShapeDtypeStruct((4, emb, 2 * mlp), jnp.bfloat16),
+        jax.ShapeDtypeStruct((4, emb, 2 * mlp), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((4, 1, 2 * mlp), jnp.float32),
+        native=True,
+    )
+    wo = quantizations.Fp8SteWeight(
+        jax.ShapeDtypeStruct((4, mlp, emb), jnp.bfloat16),
+        jax.ShapeDtypeStruct((4, mlp, emb), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((4, 1, emb), jnp.float32),
+        native=True,
+    )
+    gs = jax.ShapeDtypeStruct((4,), jnp.int32)
+    wi_tiling = (128, emb, 2 * mlp, 128, 256, 256, 128, 256, 256)
+    wo_tiling = (128, mlp, 256, 128, 256, mlp, 128, 256, 256)
+
+    def run_ops(x, w1, w2, g):
+      act, gate, up = megablox_ops.gmm_silu(x, w1, g, tiling=wi_tiling, return_pre_act=True)
+      return megablox_ops.gmm_dswiglu(act, w2, gate, up, g, tiling=wo_tiling)
+
+    recorded = self._trace_native_ops_kwargs(run_ops, lhs, wi, wo, gs)
     self.assertLen(recorded, 2)
     for name, kw in recorded:
       with self.subTest(callee=name):
@@ -509,6 +651,87 @@ class RuntimeGuardsAndOpsTest(parameterized.TestCase):
         self.assertEqual(ukw["lhs_quant_block_size"], 0)
         self.assertTrue(ukw["lhs_f32_scale"])
         self.assertEqual(ukw["acc_dtype"], jnp.float32)
+
+  def test_native_ops_forward_custom_block_size_scale_and_acc_dtype_to_tokamax(self):
+    _skip_if_no_tokamax_native_fp8(self)
+    emb, mlp = 1024, 1024
+    lhs = jax.ShapeDtypeStruct((256, emb), jnp.bfloat16)
+    ste_lhs = quantizations.Fp8SteTokens(
+        jax.ShapeDtypeStruct((256, emb), jnp.bfloat16),
+        jax.ShapeDtypeStruct((256, emb), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((256, 1), jnp.float32),
+    )
+    wi = quantizations.Fp8SteWeight(
+        jax.ShapeDtypeStruct((4, emb, 2 * mlp), jnp.bfloat16),
+        jax.ShapeDtypeStruct((4, emb, 2 * mlp), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((4, 1, 2 * mlp), jnp.float32),
+        native=True,
+        lhs_quant_block_size=512,
+        lhs_f32_scale=False,
+        acc_dtype=jnp.dtype(jnp.bfloat16),
+    )
+    wo = quantizations.Fp8SteWeight(
+        jax.ShapeDtypeStruct((4, mlp, emb), jnp.bfloat16),
+        jax.ShapeDtypeStruct((4, mlp, emb), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((4, 1, emb), jnp.float32),
+        native=True,
+        lhs_quant_block_size=512,
+        lhs_f32_scale=False,
+        acc_dtype=jnp.dtype(jnp.bfloat16),
+    )
+    gs = jax.ShapeDtypeStruct((4,), jnp.int32)
+    wi_tiling = (128, 512, 2 * mlp, 128, 256, 256, 128, 256, 256)
+    wo_tiling = (128, 512, 256, 128, 256, mlp, 128, 256, 256)
+
+    def run_ops(x, x_ste, w1, w2, g):
+      act, gate, up = megablox_ops.gmm_silu(x, w1, g, tiling=wi_tiling, return_pre_act=True)
+      out = megablox_ops.gmm_dswiglu(act, w2, gate, up, g, tiling=wo_tiling)
+      ste_act = megablox_ops.gmm_silu(x_ste, w1, g, tiling=wi_tiling, return_pre_act=False)
+      return out, ste_act
+
+    recorded = self._trace_native_ops_kwargs(run_ops, lhs, ste_lhs, wi, wo, gs)
+    self.assertLen(recorded, 3)
+    for name, kw in recorded[:2]:
+      with self.subTest(callee=name):
+        ukw = kw if name == "gmm_v2_fusible" else kw["upstream_kwargs"]
+        self.assertTrue(kw["maybe_quantize_lhs"])
+        self.assertEqual(ukw["lhs_quant_block_size"], 512)
+        self.assertFalse(ukw["lhs_f32_scale"])
+        self.assertEqual(ukw["acc_dtype"], jnp.bfloat16)
+    ste_name, ste_kw = recorded[2]
+    self.assertEqual(ste_name, "gmm_v2_fusible")
+    self.assertFalse(ste_kw["maybe_quantize_lhs"])
+    self.assertEqual(ste_kw["acc_dtype"], jnp.bfloat16)
+
+  def test_native_ops_reject_misaligned_multi_k_tile_k_for_block_size(self):
+    _skip_if_no_tokamax_native_fp8(self)
+    emb, mlp = 1536, 512
+    lhs = jax.ShapeDtypeStruct((256, emb), jnp.bfloat16)
+    ste_lhs = quantizations.Fp8SteTokens(
+        jax.ShapeDtypeStruct((256, emb), jnp.bfloat16),
+        jax.ShapeDtypeStruct((256, emb), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((256, 1), jnp.float32),
+    )
+    wi = quantizations.Fp8SteWeight(
+        jax.ShapeDtypeStruct((4, emb, 2 * mlp), jnp.bfloat16),
+        jax.ShapeDtypeStruct((4, emb, 2 * mlp), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((4, 1, 2 * mlp), jnp.float32),
+        native=True,
+        lhs_quant_block_size=512,
+    )
+    gs = jax.ShapeDtypeStruct((4,), jnp.int32)
+    misaligned_tiling = (128, 768, 2 * mlp, 128, 256, 256, 128, 256, 256)
+    tpu_dev = jax.sharding.AbstractDevice(device_kind="TPU7x", num_cores=1, platform="tpu")
+    single_mesh = jax.sharding.AbstractMesh((), (), abstract_device=tpu_dev)
+    with jax.sharding.use_abstract_mesh(single_mesh):
+      with self.assertRaisesRegex(ValueError, "divisible by lhs_quant_block_size"):
+        jax.jit(lambda x, w, g: megablox_ops.gmm_silu(x, w, g, tiling=misaligned_tiling)).trace(lhs, wi, gs)
+      with self.assertRaisesRegex(ValueError, "divisible by lhs_quant_block_size"):
+        jax.jit(
+            lambda x, w, g: megablox_ops.gmm(x, w, g, tiling=misaligned_tiling, use_tokamax_backend=True, use_gmm_v2=True)
+        ).trace(lhs, wi, gs)
+      # Pre-quantized Fp8SteTokens does not quantize along K in-kernel and stays unconstrained by lhs_quant_block_size.
+      jax.jit(lambda x, w, g: megablox_ops.gmm_silu(x, w, g, tiling=misaligned_tiling)).trace(ste_lhs, wi, gs)
 
   def test_upstream_gmm_v2_full_k_lhs_quant_requires_single_k_tile(self):
     _skip_if_no_tokamax_native_fp8(self)
@@ -635,50 +858,44 @@ class RuntimeGuardsAndOpsTest(parameterized.TestCase):
             "per_device_batch_size": 1,
         }
     )
-    tpu_dev = jax.sharding.AbstractDevice(device_kind="TPU7x", num_cores=1, platform="tpu")
-    axis_sizes = {a: 1 for a in cfg.mesh_axes} | {"fsdp": 2, "expert": 2}
-    mesh = jax.sharding.AbstractMesh(
-        tuple(axis_sizes.values()),
-        tuple(axis_sizes),
-        axis_types=(AxisType.Auto,) * len(axis_sizes),
-        abstract_device=tpu_dev,
-    )
-    with nn_partitioning.axis_rules(cfg.logical_axis_rules):
-      abstract_layer = nnx.eval_shape(
-          lambda: moe.RoutedMoE(
-              num_experts=_EXPERTS,
-              num_experts_per_tok=_TOP_K,
-              mesh=mesh,
-              kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
-              kernel_axes=("embed", "mlp"),
-              intermediate_dim=_MOE_MLP,
-              weight_dtype=cfg.weight_dtype,
-              dtype=cfg.dtype,
-              config=cfg,
-              rngs=nnx.Rngs(params=0),
-          )
-      )
-    graphdef, abs_params, rest = nnx.split(abstract_layer, nnx.Param, ...)
-    param_shardings = sharding.nnx_construct_named_sharding(abs_params, mesh)
-    abstract_params = jax.tree.map(
-        lambda a, s: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=s), abs_params, param_shardings
-    )
-    x = jax.ShapeDtypeStruct((4, _SEQ, 1024), jnp.bfloat16)
+    mlir = self._lower_routed_moe_tpu7x_mlir(cfg, intermediate_dim=_MOE_MLP)
+    self.assertIn("lhs_f32_scale", mlir)
+    self.assertIn("rhs_contract_dequant", mlir)
 
-    def loss_fn(p, xx):
-      layer = nnx.merge(graphdef, p, rest, copy=True)
-      per_weight = {
-          "wi": jnp.max(jnp.abs(jax.lax.stop_gradient(layer.wi[...].astype(cfg.dtype))), axis=1, keepdims=True),
-          "wo": jnp.max(jnp.abs(jax.lax.stop_gradient(layer.wo[...].astype(cfg.dtype))), axis=1, keepdims=True),
-      }
-      with moe.fp8_hoisted_absmax_attached(layer, [()], [per_weight]):
-        out, lb_loss, _ = layer(xx)
-      return jnp.sum(out.astype(jnp.float32)) + (0.0 if lb_loss is None else lb_loss.astype(jnp.float32))
-
-    with jax.sharding.use_abstract_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
-      mlir = jax.jit(jax.value_and_grad(loss_fn)).trace(abstract_params, x).lower(lowering_platforms=("tpu",)).as_text()
-      self.assertIn("lhs_f32_scale", mlir)
-      self.assertIn("rhs_contract_dequant", mlir)
+  def test_tpu7x_routed_moe_lowering_for_block_wise_multi_k_without_fp8_dispatch(self):
+    _skip_if_no_tokamax_native_fp8(self)
+    # Use block_size=256 (non-default; backward DLHS omits lhs_quant_block_size and emits 512)
+    # with tile_k=512 so the MLIR assertion checks forward block-wise wiring non-vacuously.
+    cfg = _pycfg(
+        **{
+            **_NATIVE,
+            "base_emb_dim": 1024,
+            "base_mlp_dim": 1024,
+            "base_moe_mlp_dim": 1024,
+            "wi_tile_fwd_embed_dim": 512,
+            "wi_tile_fwd_mlp_dim": 2048,
+            "wo_tile_fwd_mlp_dim": 512,
+            "wo_tile_dlhs_mlp_dim": 1024,
+            "moe_fp8_fake_quant_hoist": "gather8_vmem",
+            "moe_fp8_native_fwd_lhs_block_size": 256,
+            "moe_fp8_native_fwd_lhs_f32_scale": False,
+            "moe_fp8_native_fwd_acc_dtype": "bfloat16",
+            "moe_gmm_fusion_mode": "swiglu_fwd_bwd",
+            "moe_gmm_v2_dlhs_transpose_rhs": True,
+            "use_ring_of_experts": True,
+            "use_ragged_sort": True,
+            "ici_fsdp_parallelism": 2,
+            "ici_expert_parallelism": 2,
+            "custom_mesh_and_rule": "cp-as-ep",
+            "per_device_batch_size": 1,
+        }
+    )
+    mlir = self._lower_routed_moe_tpu7x_mlir(cfg, intermediate_dim=1024)
+    self.assertNotIn("lhs_f32_scale", mlir)
+    self.assertIn("rhs_contract_dequant", mlir)
+    self.assertIn("tk_512", mlir)
+    self.assertIn(r"\22acc_dtype\22:\22bfloat16\22", mlir)
+    self.assertIn(r"\22lhs_cfgs.quant_block_size\22:256", mlir)
 
 
 @pytest.mark.tpu_only
@@ -848,6 +1065,149 @@ class NativeFp8TpuTest(parameterized.TestCase):
     }
     for stage, limit in limits.items():
       self.assertLess(diffs[stage], limit, f"stage={stage} exceeded {limit}: {diffs}")
+
+  def test_tpu7x_block_wise_bf16_scale_multi_k_parity(self):
+    if jax.devices()[0].platform != "tpu":
+      self.skipTest("Requires TPU devices.")
+    _skip_if_no_tokamax_native_fp8(self)
+    rng = np.random.default_rng(17)
+    emb, mlp, experts, block_size = 1024, 1024, 4, 512
+    w_wi = jnp.asarray(rng.standard_normal((experts, emb, 2 * mlp)) * 0.02, jnp.bfloat16)
+    w_wo = jnp.asarray(rng.standard_normal((experts, mlp, emb)) * 0.02, jnp.bfloat16)
+    c_wi, s_wi = quantizations.quantize_weight_codes_per_channel(w_wi)
+    c_wo, s_wo = quantizations.quantize_weight_codes_per_channel(w_wo)
+    # Uneven, sublane- and tile_m-straddling groups with an empty group and an all-zero activation row.
+    gs_list = (37, 0, 107, 64)
+    m_rows = sum(gs_list)
+    x_np = (rng.standard_normal((m_rows, emb)) * 0.2).astype(np.float32)
+    x_np[7] = 0.0
+    x = jnp.asarray(x_np, jnp.bfloat16)
+    dout = jnp.asarray(rng.standard_normal((m_rows, emb)) * 0.5, jnp.bfloat16)
+    gs = jnp.array(gs_list, jnp.int32)
+    starts = tuple(int(v) for v in np.cumsum((0, *gs_list[:-1])))
+
+    def _run_block_ref(acc_dtype):
+      def ref_q_block_bf16_ste(a):
+        qmax = float(jnp.finfo(jnp.float8_e4m3fn).max)
+        a_bf16 = a.astype(jnp.bfloat16).reshape(a.shape[0], a.shape[1] // block_size, block_size)
+        s = jnp.max(jnp.abs(a_bf16), axis=-1, keepdims=True) / qmax
+        s_inv = jnp.where(s == 0, 0, 1 / s)
+        q_blk = (a_bf16 * s_inv).astype(jnp.float8_e4m3fn)
+        return q_blk, s
+
+      def ref_block_grouped_mm(a_in, w_codes, w_scale, w_master):
+        q_blk, a_scale = ref_q_block_bf16_ste(a_in)
+        w_f32 = w_master.astype(jnp.float32)
+        w_q = w_codes.astype(jnp.float32) * w_scale
+        w_ste = jax.lax.stop_gradient(w_q) + (w_f32 - jax.lax.stop_gradient(w_f32))
+        n_blocks = a_in.shape[1] // block_size
+        parts = []
+        for i, (st, n) in enumerate(zip(starts, gs_list)):
+          if n == 0:
+            continue
+          acc = jnp.zeros((n, w_master.shape[2]), dtype=jnp.float32)
+          for b in range(n_blocks):
+            c0, c1 = b * block_size, (b + 1) * block_size
+            a_b_q = q_blk[st : st + n, b, :].astype(jnp.float32)
+            a_b_raw = a_in[st : st + n, c0:c1].astype(jnp.float32)
+            a_b_s = a_scale[st : st + n, b, :].astype(jnp.float32)
+            a_b_ste = jax.lax.stop_gradient(a_b_q * a_b_s) + (a_b_raw - jax.lax.stop_gradient(a_b_raw))
+            blk_mm = jnp.matmul(a_b_ste, w_ste[i, c0:c1, :])
+            # Match gmm_v2 forward per-block accumulation dtype while keeping STE backward in f32.
+            blk_q = blk_mm.astype(acc_dtype).astype(jnp.float32)
+            acc = acc + jax.lax.stop_gradient(blk_q) + (blk_mm - jax.lax.stop_gradient(blk_mm))
+            acc_q = acc.astype(acc_dtype).astype(jnp.float32)
+            acc = jax.lax.stop_gradient(acc_q) + (acc - jax.lax.stop_gradient(acc))
+          parts.append(acc)
+        return jnp.concatenate(parts, axis=0)
+
+      def ref_loss(x_in, wi_w, wo_w):
+        with jax.default_matmul_precision("highest"):
+          h = ref_block_grouped_mm(x_in, c_wi, s_wi, wi_w)
+          g, u = jnp.split(h, 2, axis=-1)
+          act = g * jax.nn.sigmoid(g) * u
+          out = ref_block_grouped_mm(act, c_wo, s_wo, wo_w)
+        return jnp.sum(out * dout.astype(jnp.float32)), out.astype(jnp.bfloat16)
+
+      return jax.jit(jax.value_and_grad(ref_loss, argnums=(0, 1, 2), has_aux=True))(x, w_wi, w_wo)
+
+    def _run_native(wi_tile_k, wo_tile_k, acc_dtype):
+      cur_wi_tiling = (128, wi_tile_k, 2 * mlp, 128, 256, 256, 128, 256, 256)
+      cur_wo_tiling = (128, wo_tile_k, 256, 128, 256, mlp, 128, 256, 256)
+
+      def native_loss(x_in, wi_w, wo_w):
+        wi_use = quantizations.dequantize_weight_codes_ste(
+            wi_w,
+            c_wi,
+            s_wi,
+            native=True,
+            vmem_dlhs=True,
+            lhs_quant_block_size=block_size,
+            lhs_f32_scale=False,
+            acc_dtype=acc_dtype,
+        )
+        wo_use = quantizations.dequantize_weight_codes_ste(
+            wo_w,
+            c_wo,
+            s_wo,
+            native=True,
+            vmem_dlhs=True,
+            lhs_quant_block_size=block_size,
+            lhs_f32_scale=False,
+            acc_dtype=acc_dtype,
+        )
+        act, gate, up = megablox_ops.gmm_silu(
+            x_in,
+            wi_use,
+            gs,
+            preferred_element_type=jnp.bfloat16,
+            tiling=cur_wi_tiling,
+            return_pre_act=True,
+            use_dlhs_transpose_rhs=True,
+        )
+        out = megablox_ops.gmm_dswiglu(
+            act,
+            wo_use,
+            gate,
+            up,
+            gs,
+            preferred_element_type=jnp.bfloat16,
+            tiling=cur_wo_tiling,
+            use_dlhs_transpose_rhs=True,
+        )
+        return jnp.sum(out.astype(jnp.float32) * dout.astype(jnp.float32)), out
+
+      return jax.jit(jax.value_and_grad(native_loss, argnums=(0, 1, 2), has_aux=True))(x, w_wi, w_wo)
+
+    def _rel_l2(got, want):
+      g_f, w_f = np.asarray(got, np.float32), np.asarray(want, np.float32)
+      return float(np.linalg.norm(g_f - w_f) / np.linalg.norm(w_f))
+
+    # Multi-K (tile_k=512 on both wi and wo) must match single-K (tile_k=emb/mlp) tightly under 512-col blocks.
+    f32_mk = _run_native(512, 512, jnp.float32)
+    (_, out_f32_mk), (dx_f32_mk, dwi_f32_mk, dwo_f32_mk) = f32_mk
+    (_, out_f32_sk), (dx_f32_sk, dwi_f32_sk, dwo_f32_sk) = _run_native(emb, mlp, jnp.float32)
+    for name, a, b in (
+        ("out", out_f32_mk, out_f32_sk),
+        ("dx", dx_f32_mk, dx_f32_sk),
+        ("dwi", dwi_f32_mk, dwi_f32_sk),
+        ("dwo", dwo_f32_mk, dwo_f32_sk),
+    ):
+      self.assertLess(_rel_l2(a, b), 1e-3, f"multi-K vs single-K drift on {name}")
+
+    # Verify both float32 and bfloat16 accumulation against matching block-wise BF16-scale references.
+    for acc_dtype in (jnp.float32, jnp.bfloat16):
+      with self.subTest(acc_dtype=str(acc_dtype)):
+        (_, out_got), (dx_got, dwi_got, dwo_got) = (
+            f32_mk if acc_dtype == jnp.float32 else _run_native(512, 512, acc_dtype)
+        )
+        (_, out_ref), (dx_ref, dwi_ref, dwo_ref) = _run_block_ref(acc_dtype)
+        for arr in (out_got, dx_got, dwi_got, dwo_got):
+          self.assertTrue(bool(np.all(np.isfinite(np.asarray(arr, np.float32)))))
+        self.assertLess(_rel_l2(out_got, out_ref), 3e-2)
+        self.assertLess(_rel_l2(dx_got, dx_ref), 2e-2)
+        self.assertLess(_rel_l2(dwi_got, dwi_ref), 5e-2)
+        self.assertLess(_rel_l2(dwo_got, dwo_ref), 5e-2)
 
 
 if __name__ == "__main__":

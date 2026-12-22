@@ -751,15 +751,25 @@ def _fp8_rhs_scale(rhs: quantizations.Fp8SteWeight) -> jnp.ndarray:
   return rhs.scale[:, :, None, :].astype(jnp.float32)
 
 
-def _fp8_rhs_kwargs(rhs: quantizations.Fp8SteWeight, *, op_name: str = "gmm") -> dict[str, Any]:
+def _fp8_rhs_kwargs(
+    rhs: quantizations.Fp8SteWeight,
+    *,
+    op_name: str = "gmm",
+    tile_k: int | None = None,
+) -> dict[str, Any]:
   """Static upstream Tokamax `gmm_v2` kwargs (incl. `maybe_quantize_lhs`) for an `Fp8SteWeight` rhs."""
   if rhs.native:
-    _require_native_fp8_matmul_support(op_name, k_dim=int(rhs.shape[1]))
+    k_dim, block_size = int(rhs.shape[1]), int(rhs.lhs_quant_block_size)
+    _require_native_fp8_matmul_support(op_name, k_dim=k_dim)
+    if block_size > 0 and tile_k is not None and tile_k < k_dim and tile_k % block_size != 0:
+      raise ValueError(
+          f"{op_name} requires tile_k ({tile_k}) == K ({k_dim}) or divisible by lhs_quant_block_size ({block_size})."
+      )
     return {
         "maybe_quantize_lhs": True,
-        "lhs_quant_block_size": 0,
-        "lhs_f32_scale": True,
-        "acc_dtype": jnp.dtype(jnp.float32),
+        "lhs_quant_block_size": block_size,
+        "lhs_f32_scale": bool(rhs.lhs_f32_scale),
+        "acc_dtype": jnp.dtype(rhs.acc_dtype),
     }
   return {"maybe_quantize_lhs": False, "dequant_rhs_in_vmem": True, "rhs_dequant_dtype": jnp.dtype(rhs.dtype)}
 
@@ -1116,7 +1126,7 @@ def _fwd_run_tokamax_v2(
 
   if isinstance(rhs, quantizations.Fp8SteWeight):
     rhs_operand, rhs_scale = rhs.codes, _fp8_rhs_scale(rhs)
-    fp8_kwargs = _fp8_rhs_kwargs(rhs, op_name="gmm")
+    fp8_kwargs = _fp8_rhs_kwargs(rhs, op_name="gmm", tile_k=None if use_gmm_v2_heuristic_tiling else int(tiling[1]))
     if rhs.native and isinstance(lhs, qpl.QArray):
       raise NotImplementedError("Native FP8 rhs cannot be paired with a pre-quantized QArray lhs.")
   elif isinstance(rhs, qpl.QArray):
@@ -2323,12 +2333,12 @@ def _call_gmm_silu(
   is_ste_lhs = isinstance(lhs, quantizations.Fp8SteTokens)
   extra_static = None
   if isinstance(rhs, quantizations.Fp8SteWeight):
-    fp8_kwargs = _fp8_rhs_kwargs(rhs, op_name="gmm_silu")
+    fp8_kwargs = _fp8_rhs_kwargs(rhs, op_name="gmm_silu", tile_k=None if is_ste_lhs else int(tiling[1]))
     if is_ste_lhs:
       if not rhs.native:
         raise NotImplementedError("gmm_silu with Fp8SteTokens lhs requires native FP8 rhs (Fp8SteWeight(native=True)).")
       _require_upstream_row_lhs_scale(up_gmm, fuser)
-      fp8_kwargs = {"maybe_quantize_lhs": False, "acc_dtype": jnp.dtype(jnp.float32)}
+      fp8_kwargs = {"maybe_quantize_lhs": False, "acc_dtype": jnp.dtype(rhs.acc_dtype)}
     _require_upstream_kwargs(fp8_kwargs, getattr(up_gmm, "gmm_v2", None), getattr(fuser, "gmm_v2_fusible", None))
     extra_static = tuple(sorted(fp8_kwargs.items()))
   elif is_ste_lhs:

@@ -97,6 +97,7 @@ _UNSUPPORTED_BOOL_OFF_MOE_FIELDS: tuple[str, ...] = (
 _UNSUPPORTED_BOOL_ON_MOE_FIELDS: tuple[str, ...] = (
     "float32_weight_sum",
     "use_custom_sort_vjp",
+    "moe_fp8_native_fwd_lhs_f32_scale",
     "moe_tc_ragged_mask_padding",
     "moe_fused_gmm3d_gmm_combine",
     "moe_fused_gmm3d_split_gate_bwd",
@@ -118,6 +119,7 @@ _UNSUPPORTED_ENUM_STR_MOE_FIELDS: dict[str, str] = {
     "moe_quant_dtype": "bf16",
     "moe_fake_quant_dtype": "bf16",
     "moe_fp8_fake_quant_hoist": "off",
+    "moe_fp8_native_fwd_acc_dtype": "float32",
     "moe_gmm_fusion_mode": "none",
 }
 
@@ -130,6 +132,7 @@ _UNSUPPORTED_INT_MOE_FIELDS: dict[str, int] = {
     "te_ep_overflow_check_every_n_steps": 20,
     "num_moe_token_chunks": 1,
     "num_moe_emb_chunks": 0,
+    "moe_fp8_native_fwd_lhs_block_size": 0,
     "expert_replicas_per_device": 0,
     "expert_replica_max_send": 4,
     "retry_dropless_first_steps": 0,

@@ -365,7 +365,9 @@ def pspec3(pspec):
 
 
 @functools.partial(
-    jax.tree_util.register_dataclass, data_fields=["ste", "codes", "scale"], meta_fields=["dtype", "native", "vmem_dlhs"]
+    jax.tree_util.register_dataclass,
+    data_fields=["ste", "codes", "scale"],
+    meta_fields=["dtype", "native", "vmem_dlhs", "lhs_quant_block_size", "lhs_f32_scale", "acc_dtype"],
 )
 @dataclass
 class Fp8SteWeight(_Fp8SteCarrier):
@@ -377,9 +379,22 @@ class Fp8SteWeight(_Fp8SteCarrier):
 
   native: bool = False
   vmem_dlhs: bool = True
+  lhs_quant_block_size: int = 0
+  lhs_f32_scale: bool = True
+  acc_dtype: Any = jnp.dtype(jnp.float32)
 
   @classmethod
-  def pspec(cls, weight_pspec, *, dtype=jnp.dtype(jnp.bfloat16), native: bool = False, vmem_dlhs: bool = True):
+  def pspec(
+      cls,
+      weight_pspec,
+      *,
+      dtype=jnp.dtype(jnp.bfloat16),
+      native: bool = False,
+      vmem_dlhs: bool = True,
+      lhs_quant_block_size: int = 0,
+      lhs_f32_scale: bool = True,
+      acc_dtype=jnp.dtype(jnp.float32),
+  ):
     """Returns the `shard_map` in_spec for an `Fp8SteWeight` whose codes are sharded as `weight_pspec`."""
     if weight_pspec is None:
       return None
@@ -391,6 +406,9 @@ class Fp8SteWeight(_Fp8SteCarrier):
         dtype=jnp.dtype(dtype),
         native=native,
         vmem_dlhs=vmem_dlhs,
+        lhs_quant_block_size=int(lhs_quant_block_size),
+        lhs_f32_scale=bool(lhs_f32_scale),
+        acc_dtype=jnp.dtype(acc_dtype),
     )
 
   @classmethod
@@ -416,6 +434,9 @@ def dequantize_weight_codes_ste(
     in_vmem: bool = False,
     native: bool = False,
     vmem_dlhs: bool = True,
+    lhs_quant_block_size: int = 0,
+    lhs_f32_scale: bool = True,
+    acc_dtype: DType = jnp.float32,
 ) -> Any:
   """Dequantizes `quantize_weight_codes_per_channel` codes, with a straight-through gradient into `w`.
 
@@ -440,6 +461,9 @@ def dequantize_weight_codes_ste(
           dtype=jnp.dtype(dtype),
           native=native,
           vmem_dlhs=vmem_dlhs,
+          lhs_quant_block_size=int(lhs_quant_block_size),
+          lhs_f32_scale=bool(lhs_f32_scale),
+          acc_dtype=jnp.dtype(acc_dtype),
       )
     return (codes.astype(jnp.float32) * scale).astype(dtype)
 

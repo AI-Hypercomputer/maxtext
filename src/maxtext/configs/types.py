@@ -1741,11 +1741,51 @@ class MoEGeneral(BaseModel):
       False,
       description=(
           "Native float8_e4m3fn forward GMMs for routed experts on TPU Tokamax GMM v2. With moe_fp8_fake_quant_hoist"
-          " in ('gather8', 'gather8_vmem'), quantizes activations in-kernel (dynamic full-K f32 scale per row) and"
-          " accumulates in float32. 'gather8' uses XLA weight dequantization in backward DLHS; 'gather8_vmem' uses"
-          " VMEM RHS dequantization (`rhs_contract_scale`). Requires hardware='tpu', moe_gmm_fusion_mode in"
-          " ('swiglu_fwd_bwd', 'full'), unsplit K >= 256, and single-K-tile forward GMMs inside scan_layers."
+          " in ('gather8', 'gather8_vmem'), quantizes activations in-kernel (defaults to dynamic full-K f32 scale per"
+          " row and float32 accumulation; configurable via moe_fp8_native_fwd_lhs_block_size,"
+          " moe_fp8_native_fwd_lhs_f32_scale, and moe_fp8_native_fwd_acc_dtype). 'gather8' uses XLA weight"
+          " dequantization in backward DLHS; 'gather8_vmem' uses VMEM RHS dequantization (`rhs_contract_scale`)."
+          " Requires hardware='tpu', moe_gmm_fusion_mode in ('swiglu_fwd_bwd', 'full'), and unsplit K >= 256 inside"
+          " scan_layers."
       ),
+  )
+  moe_fp8_native_fwd_lhs_block_size: int = Field(
+      0,
+      description=(
+          "Dynamic LHS activation quantization block size along K for moe_fp8_native_fwd. 0 uses full-K per-row"
+          " quantization (requires a single K-tile unless deferred FP8 ring dispatch is active). A positive multiple"
+          " of 128 (e.g. 512 to match vllm-torchtpu / Tokamax gmm_v2) enables block-wise scaling and multi-K forward"
+          " tiles without FP8 token dispatch. Ignored when moe_fp8_native_fwd=False (and on wi when deferred FP8"
+          " ring dispatch pre-quantizes tokens)."
+      ),
+  )
+  moe_fp8_native_fwd_lhs_f32_scale: bool = Field(
+      True,
+      description=(
+          "Whether moe_fp8_native_fwd computes dynamic LHS block scales in float32 (True) or in the input activation"
+          " dtype such as bfloat16 (False, matching vllm-torchtpu / Tokamax gmm_v2 default). Ignored when"
+          " moe_fp8_native_fwd=False (and on wi when deferred FP8 ring dispatch pre-quantizes tokens)."
+      ),
+  )
+  moe_fp8_native_fwd_acc_dtype: Literal["float32", "bfloat16"] = Field(
+      "float32",
+      description=(
+          "Accumulator dtype for moe_fp8_native_fwd forward GMMs ('float32' or 'bfloat16', matching vllm-torchtpu /"
+          " Tokamax gmm_v2 default). Ignored when moe_fp8_native_fwd=False."
+      ),
+  )
+
+  @classmethod
+  def _check_moe_fp8_native_fwd_lhs_block_size(cls, v: Any) -> int:
+    """Rejects bool coercion, non-integers, negative values, and positive sizes not divisible by 128."""
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+      raise ValueError(f"moe_fp8_native_fwd_lhs_block_size must be 0 or a positive multiple of 128; got {v!r}.")
+    if v > 0 and v % 128 != 0:
+      raise ValueError(f"Positive moe_fp8_native_fwd_lhs_block_size must be a multiple of 128; got {v}.")
+    return v
+
+  _validate_moe_fp8_native_fwd_lhs_block_size = field_validator("moe_fp8_native_fwd_lhs_block_size", mode="before")(
+      _check_moe_fp8_native_fwd_lhs_block_size
   )
   _default_moe_quant_dtypes = field_validator("moe_quant_dtype", "moe_fake_quant_dtype", mode="before")(
       _moe_quant_dtype_or_bf16
@@ -8209,7 +8249,7 @@ def uses_deferred_fp8_token_dispatch(config: Any) -> bool:
 
 
 def _fp8_moe_native_fwd_tile_requirements(config: Any) -> list[tuple[bool, str]]:
-  """Tile and MXU column-size rules for `moe_fp8_native_fwd`'s forward GMMs (multi-K wi allowed on deferred FP8)."""
+  """Tile and MXU column-size rules for `moe_fp8_native_fwd` (multi-K allowed on deferred FP8 or block LHS)."""
   if config.use_gmm_v2_heuristic_tiling:
     return []
   eval_rule = config.custom_mesh_and_rule_for_eval
@@ -8221,8 +8261,9 @@ def _fp8_moe_native_fwd_tile_requirements(config: Any) -> list[tuple[bool, str]]
       config.custom_mesh_and_rule,
   ) or bool(eval_axis_rules and eval_axis_rules != config.logical_axis_rules)
   deferred_wi = uses_deferred_fp8_token_dispatch(config)
+  lhs_block_size = int(config.moe_fp8_native_fwd_lhs_block_size)
   reqs: list[tuple[bool, str]] = []
-  for dim_name, dim_val, logical, tile_attr, eval_tile_attr, allow_multi_k in (
+  for dim_name, dim_val, logical, tile_attr, eval_tile_attr, is_deferred in (
       (
           "embed dim",
           _moe_emb_dim_if_unsharded(config),
@@ -8245,27 +8286,36 @@ def _fp8_moe_native_fwd_tile_requirements(config: Any) -> list[tuple[bool, str]]
     # Upstream gmm_v2 dequantizes before matmul (skipping LHS quantization) whenever size_k < mxu_column_size (256).
     reqs.append((dim_val >= 256, f"{dim_name} >= 256 (TPU MXU column size; got {dim_val})"))
 
-    def _tile_ok(t: int, dv: int = dim_val, multi_k: bool = allow_multi_k) -> bool:
-      if multi_k:
-        return t > 0 and dv % t == 0 and (t == dv or t % 128 == 0)
+    multi_k_align = 128 if is_deferred else lhs_block_size
+
+    def _tile_ok(t: int, dv: int = dim_val, align: int = multi_k_align) -> bool:
+      if align > 0:
+        return t > 0 and dv % t == 0 and (t == dv or t % align == 0)
       return t == dv
 
+    def _tile_desc(
+        attr: str,
+        val: int,
+        context: str,
+        dv: int = dim_val,
+        deferred: bool = is_deferred,
+        name: str = dim_name,
+    ) -> str:
+      if deferred:
+        return f"{attr} dividing {dv} (and a multiple of 128) for pre-quantized FP8 token dispatch{context} (got {val})"
+      if lhs_block_size > 0:
+        return (
+            f"{attr}={dv} or dividing {dv} as a multiple of moe_fp8_native_fwd_lhs_block_size={lhs_block_size}"
+            f"{context} (got {val})"
+        )
+      return f"{attr}={dv}, the {name} (one K tile){context} (got {val})"
+
     tile = getattr(config, tile_attr)
-    tile_desc = (
-        f"{tile_attr} dividing {dim_val} (and a multiple of 128) for pre-quantized FP8 token dispatch (got {tile})"
-        if allow_multi_k
-        else f"{tile_attr}={dim_val}, the {dim_name} (one K tile; got {tile})"
-    )
-    reqs.append((_tile_ok(tile), tile_desc))
+    reqs.append((_tile_ok(tile), _tile_desc(tile_attr, tile, "")))
     if separate_eval_rules and not _k_axis_splits(config, set(axes_for_logical(eval_axis_rules or [], logical))):
       eval_tile = getattr(config, eval_tile_attr)
-      eval_desc = (
-          f"{eval_tile_attr} dividing {dim_val} (and a multiple of 128) when evaluation uses separate logical axis"
-          f" rules (got {eval_tile})"
-          if allow_multi_k
-          else f"{eval_tile_attr}={dim_val} when evaluation uses separate logical axis rules (got {eval_tile})"
-      )
-      reqs.append((_tile_ok(eval_tile), eval_desc))
+      eval_ctx = " when evaluation uses separate logical axis rules"
+      reqs.append((_tile_ok(eval_tile), _tile_desc(eval_tile_attr, eval_tile, eval_ctx)))
   return reqs
 
 

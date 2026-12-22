@@ -359,9 +359,19 @@ fp8_moe_fake_quant: false
 # after the gather. gather8_vmem: dequantize the gathered codes in VMEM inside Tokamax GMM v2 instead.
 moe_fp8_fake_quant_hoist: "off"
 # With moe_fp8_fake_quant_hoist in ("gather8", "gather8_vmem"), run the routed-expert wi/wo forward GMMs natively in
-# float8_e4m3fn on TPU Tokamax GMM v2 (dynamic full-K f32 per-row activation quantization, f32 accumulation). Backward
-# uses bf16/f32 DLHS/TGMM ("gather8": XLA weight dequant; "gather8_vmem": VMEM RHS dequant via rhs_contract_scale).
+# float8_e4m3fn on TPU Tokamax GMM v2 (defaults to full-K f32 dynamic per-row activation quantization and f32
+# accumulation; tune via moe_fp8_native_fwd_lhs_block_size / _lhs_f32_scale / _acc_dtype). Backward uses bf16/f32
+# DLHS/TGMM ("gather8": XLA weight dequant; "gather8_vmem": VMEM RHS dequant via rhs_contract_scale).
 moe_fp8_native_fwd: false
+# Dynamic LHS activation quantization K-block size for moe_fp8_native_fwd: 0 = full-K (single scale per row; requires
+# a single K-tile unless deferred FP8 ring dispatch is active); positive multiple of 128 (e.g. 512 to match
+# vllm-torchtpu / Tokamax gmm_v2 default) enables block-wise scaling and multi-K forward tiles without FP8 dispatch.
+moe_fp8_native_fwd_lhs_block_size: 0
+# Dynamic LHS scale computation dtype for moe_fp8_native_fwd: true computes block scales in float32; false uses the
+# input dtype (bfloat16, matching vllm-torchtpu / Tokamax gmm_v2 default).
+moe_fp8_native_fwd_lhs_f32_scale: true
+# Accumulator dtype for moe_fp8_native_fwd forward GMMs: "float32" or "bfloat16" (vllm-torchtpu / gmm_v2 default).
+moe_fp8_native_fwd_acc_dtype: "float32"
 # K-dimension block size for MoE weight quantization scales; null keeps per-channel scales.
 moe_weight_block_size: null
 # false: routed experts keep their activations unquantized in the fused MoE kernel (W8A16 / W4A16 with
