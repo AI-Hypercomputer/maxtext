@@ -1,0 +1,133 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# Temporary diagnostic probe for slow Upload Test Results XML on ct6e-180-4tpu.
+name: Diag ct6e Upload Artifact
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  resolve_image:
+    name: Resolve TPU Pretrain Deps Tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tpu_tag: ${{ steps.tag.outputs.tpu_tag }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - id: tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          tpu_tag=$(bash src/dependencies/scripts/compute_deps_tag.sh --device=tpu --workflow=pre-training --tf=false)
+          echo "tpu_tag=${tpu_tag}" >> "$GITHUB_OUTPUT"
+  probe_ct6e:
+    name: Probe ct6e Upload Artifact
+    needs: [resolve_image]
+    runs-on: linux-x86-ct6e-180-4tpu
+    timeout-minutes: 20
+    env:
+      NODE_OPTIONS: "--dns-result-order=ipv4first"
+    container:
+      image: us-docker.pkg.dev/${{ vars.PROJECT_NAME || 'tpu-prod-env-multipod' }}/maxtext-test-images/maxtext_tpu_pre_train_deps_ci:${{ needs.resolve_image.outputs.tpu_tag }} # zizmor: ignore[unpinned-images]
+      options: "--init --privileged"
+    steps:
+      - name: Checkout MaxText
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Diagnose env, filesystem, and Node 24 startup
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "=== Timestamp & host ==="
+          date -u +"%Y-%m-%dT%H:%M:%S.%3NZ"
+          uname -a
+          nproc
+          echo "=== Relevant env ==="
+          env | grep -iE '^(NODE_|ACTIONS_|RUNNER_|GITHUB_WORKSPACE|HTTP_PROXY|HTTPS_PROXY|NO_PROXY)' | sort || true
+          echo "=== Mounts & disk ==="
+          df -hT . /tmp /__w 2>&1 || true
+          ls -la /__e /__w /__w/_actions 2>&1 || true
+          echo "=== Workspace root entry count & readdir time ==="
+          time ls -la . | wc -l
+          echo "=== Node 24 direct startup + readdir test ==="
+          NODE24=$(ls /__e/node24/bin/node /__e/node20/bin/node "$(command -v node || true)" 2>/dev/null | head -n 1 || true)
+          echo "NODE24=${NODE24}"
+          if [ -n "${NODE24}" ]; then
+            time "${NODE24}" -e 'const fs=require("fs"); const t0=Date.now(); const n=fs.readdirSync(".").length; console.log("node_ok ms="+(Date.now()-t0)+" entries="+n+" NODE_OPTIONS="+process.env.NODE_OPTIONS);'
+          fi
+          echo "=== Network IPv4 vs IPv6 probe ==="
+          for url in "https://results-receiver.actions.githubusercontent.com/" "https://github.com/" "https://cli.codecov.io/latest/linux/codecov"; do
+            echo "--- $url ---"
+            curl -4 -I -sS --max-time 10 -o /dev/null -w 'ipv4 code=%{http_code} dns=%{time_namelookup} conn=%{time_connect} tls=%{time_appconnect} total=%{time_total}\n' "$url" || echo "ipv4 failed"
+            curl -6 -I -sS --max-time 10 -o /dev/null -w 'ipv6 code=%{http_code} dns=%{time_namelookup} conn=%{time_connect} tls=%{time_appconnect} total=%{time_total}\n' "$url" || echo "ipv6 failed/timeout"
+          done
+          echo "=== Create 2.4KB dummy JUnit XMLs ==="
+          python3 - <<'PYEOF'
+          import os
+          body = '<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite name="pytest" tests="1">' + ('<!-- pad -->' * 200) + '<testcase classname="t" name="t" time="0.1"/></testsuite></testsuites>\n'
+          for p in ["test-results-diag-1of1.xml", "/tmp/diag-xml/test-results-diag-1of1.xml"]:
+            os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+              f.write(body)
+          PYEOF
+          ls -lh test-results-diag-1of1.xml /tmp/diag-xml/test-results-diag-1of1.xml
+      - name: "Upload A: glob in workspace (current config)"
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: diag-upload-a-${{ github.run_id }}
+          path: test-results-*.xml
+          retention-days: 1
+      - name: "Upload B: exact literal path in workspace (no glob)"
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: diag-upload-b-${{ github.run_id }}
+          path: test-results-diag-1of1.xml
+          retention-days: 1
+      - name: "Upload C: exact literal path in /tmp (off PVC)"
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: diag-upload-c-${{ github.run_id }}
+          path: /tmp/diag-xml/test-results-diag-1of1.xml
+          retention-days: 1
+      - name: "Upload D: second glob in workspace (checks 1st-call warmup)"
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: diag-upload-d-${{ github.run_id }}
+          path: test-results-*.xml
+          retention-days: 1
+      - name: "Upload E: glob with --no-network-family-autoselection"
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        env:
+          NODE_OPTIONS: "--dns-result-order=ipv4first --no-network-family-autoselection"
+        with:
+          name: diag-upload-e-${{ github.run_id }}
+          path: test-results-*.xml
+          retention-days: 1
+      - name: "Download A: first download-artifact@v7 call (2.4KB)"
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: diag-upload-a-${{ github.run_id }}
+          path: /tmp/diag-dl-a
+      - name: "Download B: second download-artifact@v7 call (2.4KB)"
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: diag-upload-b-${{ github.run_id }}
+          path: /tmp/diag-dl-b
