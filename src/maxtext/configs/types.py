@@ -2226,9 +2226,9 @@ class MoEGeneral(BaseModel):
           " FP8 scale per token; 'fixed,<bound>' = static per-tensor scale bound/qmax, values beyond +-bound saturate"
           " (e.g. 'fixed,1.0', 'fixed,57344'); with use_ring_of_experts=False also 'block,<size>' (dynamic f32 absmax"
           " scale per token and run of <size> contiguous features). Each takes an optional '@e4m3' / '@e5m2' suffix"
-          " (default E5M2). With enable_batch_split=True and use_ring_of_experts=False, the ragged wire carries"
-          " unweighted output cotangents (g_out) rather than w * g_out, so a static 'fixed,<bound>' tuned on the"
-          " regular path clips different values."
+          " (default E5M2), or '@e4m3_sr' / '@e5m2_sr' for stochastic rounding (ragged all-to-all only). With"
+          " enable_batch_split=True and use_ring_of_experts=False, the ragged wire carries unweighted output cotangents"
+          " (g_out) rather than w * g_out, so a static 'fixed,<bound>' tuned on the regular path clips different values."
       ),
   )
   moe_quantize_dispatch_fwd_method: str = Field(
@@ -2237,9 +2237,10 @@ class MoEGeneral(BaseModel):
           "Quantization of the Token Dispatch forward EP collective (leg 1, dequantized after the collective on"
           " EP ragged all-to-all or ring EP all-gather; kept deferred as Fp8SteTokens through 1-byte SparseCore"
           " ragged_gather into fused wi GMM when moe_fp8_native_fwd=True on ring): '' = unquantized;"
-          " '<scaling>[@e4m3|@e5m2]' (default E4M3) with scaling 'rowwise', 'block,<size>' (ragged all-to-all only;"
-          " dynamic f32 absmax scale per token and run of <size> contiguous features; requires feature dim divisible"
-          " by <size>), or 'fixed,<bound>' (ring supports 'rowwise' and 'rowwise@e4m3' only)."
+          " '<scaling>[@e4m3|@e5m2|@e4m3_sr|@e5m2_sr]' (default E4M3; '_sr' uses stochastic rounding, ragged all-to-all"
+          " only) with scaling 'rowwise', 'block,<size>' (ragged all-to-all only; dynamic f32 absmax scale per token"
+          " and run of <size> contiguous features; requires feature dim divisible by <size>), or 'fixed,<bound>' (ring"
+          " supports 'rowwise' and 'rowwise@e4m3' only)."
       ),
   )
   moe_quantize_combine_fwd_method: str = Field(
@@ -2247,12 +2248,13 @@ class MoEGeneral(BaseModel):
       description=(
           "Quantization of the Token Combine forward EP collective (leg 2: dequantized EP ragged all-to-all when"
           " use_ring_of_experts=False, or FP8 all-to-all + f32 sum replacing reduce-scatter when"
-          " use_ring_of_experts=True): '' = unquantized; '<scaling>[@e4m3|@e5m2]' (default E4M3) with scaling"
-          " 'rowwise', 'block,<size>' (ragged all-to-all only; dynamic f32 absmax scale per token and run of"
-          " <size> contiguous features; requires feature shard dim divisible by <size>), or 'fixed,<bound>' (ring"
-          " supports 'rowwise' and 'rowwise@e4m3' only). With enable_batch_split=True and"
-          " use_ring_of_experts=False, the ragged wire carries router-weighted tokens (w * h) rather than unweighted"
-          " h, so a static 'fixed,<bound>' tuned on the regular path clips different values."
+          " use_ring_of_experts=True): '' = unquantized; '<scaling>[@e4m3|@e5m2|@e4m3_sr|@e5m2_sr]' (default E4M3; '_sr'"
+          " uses stochastic rounding, ragged all-to-all only) with scaling 'rowwise', 'block,<size>' (ragged all-to-all"
+          " only; dynamic f32 absmax scale per token and run of <size> contiguous features; requires feature shard dim"
+          " divisible by <size>), or 'fixed,<bound>' (ring supports 'rowwise' and 'rowwise@e4m3' only). With"
+          " enable_batch_split=True and use_ring_of_experts=False, the ragged wire carries router-weighted tokens"
+          " (w * h) rather than unweighted h, so a static 'fixed,<bound>' tuned on the regular path clips different"
+          " values."
       ),
   )
   moe_quantize_dispatch_bwd_method: str = Field(
@@ -2261,7 +2263,7 @@ class MoEGeneral(BaseModel):
           "Quantization of the Token Dispatch backward EP ragged all-to-all (leg 4, use_ring_of_experts=False):"
           " '', 'rowwise', 'block,<size>' (dynamic f32 absmax scale per token and run of <size> contiguous features),"
           " or 'fixed,<bound>' (static scale bound/qmax, values beyond +-bound saturate), each with an optional"
-          " '@e4m3' / '@e5m2' suffix (default E5M2)."
+          " '@e4m3' / '@e5m2' / '@e4m3_sr' / '@e5m2_sr' suffix (default E5M2; '_sr' uses stochastic rounding)."
       ),
   )
   moe_quantize_a2a_pack_scales: bool = Field(
@@ -7770,8 +7772,11 @@ def plan_constant_global_batch(
 
 # FP8 quantization methods of the MoE EP ragged all-to-all (`moe_quantize_*_method`), parsed once for the config
 # validation below and for layers/moe.py.
-A2A_QUANT_FORMATS = ("e4m3", "e5m2")
-A2A_QUANT_SUPPORTED = "'', 'rowwise[@e4m3|@e5m2]', 'block,<size>[@e4m3|@e5m2]', 'fixed,<bound>[@e4m3|@e5m2]'"
+A2A_QUANT_FORMATS = ("e4m3", "e5m2", "e4m3_sr", "e5m2_sr")
+A2A_QUANT_SUPPORTED = (
+    "'', 'rowwise[@e4m3|@e5m2|@e4m3_sr|@e5m2_sr]', 'block,<size>[@e4m3|@e5m2|@e4m3_sr|@e5m2_sr]',"
+    " 'fixed,<bound>[@e4m3|@e5m2|@e4m3_sr|@e5m2_sr]'"
+)
 _ROE_COMBINE_BWD_SUPPORTED = "'', 'rowwise[@e4m3|@e5m2]', 'fixed,<bound>[@e4m3|@e5m2]'"
 
 
@@ -7784,11 +7789,11 @@ def parse_a2a_quant_method(method: str) -> tuple[str, float | int | None, str | 
 
   Args:
     method: 'rowwise', 'block,<size>' (a positive base-10 integer block size), or 'fixed,<bound>' (a positive finite
-      bound), each with an optional '@e4m3' / '@e5m2' suffix.
+      bound), each with an optional '@e4m3' / '@e5m2' / '@e4m3_sr' / '@e5m2_sr' suffix.
 
   Returns:
     (scaling, param, fmt): 'rowwise', 'block', or 'fixed'; the integer block size for 'block', the float bound for
-    'fixed', else None; and 'e4m3' / 'e5m2', or None when '@<format>' is omitted.
+    'fixed', else None; and one of `A2A_QUANT_FORMATS`, or None when '@<format>' is omitted.
 
   Raises:
     A2aQuantMethodNotImplementedError: For 'tensor' scaling.
@@ -9477,10 +9482,11 @@ class MaxTextConfig(
     if self.moe_quantize_combine_bwd_method and self.use_ring_of_experts:
       method = self.moe_quantize_combine_bwd_method
       try:
-        scaling, _, _ = parse_a2a_quant_method(method)
-        # The ring's quantized all-gather (moe._all_gather_quantized_payload) implements these two scalings only.
-        if scaling not in ("rowwise", "fixed"):
-          raise ValueError(f"scaling {scaling!r} is not implemented on the ring of experts all-gather")
+        scaling, _, fmt = parse_a2a_quant_method(method)
+        # The ring's quantized all-gather (moe._all_gather_quantized_payload) implements these two scalings only
+        # (round-to-nearest-even; stochastic rounding `_sr` is ragged all-to-all only).
+        if scaling not in ("rowwise", "fixed") or (fmt is not None and fmt.endswith("_sr")):
+          raise ValueError(f"method {method!r} is not implemented on the ring of experts all-gather")
       except ValueError as e:
         raise ValueError(
             f"Unsupported moe_quantize_combine_bwd_method: '{method}' with use_ring_of_experts=True. "
@@ -9504,15 +9510,14 @@ class MaxTextConfig(
       )
 
   @staticmethod
-  def _validate_a2a_quant_method(knob: str, method: str) -> tuple[str, float | int | None]:
+  def _validate_a2a_quant_method(knob: str, method: str) -> tuple[str, float | int | None, str | None]:
     """Validates one EP ragged all-to-all quantization method, on any leg, with the parser layers/moe.py uses.
 
     Returns:
-      (scaling, param): ('rowwise', None), ('block', block_size), or ('fixed', bound).
+      (scaling, param, fmt): ('rowwise', None, fmt), ('block', block_size, fmt), or ('fixed', bound, fmt).
     """
     try:
-      scaling, param, _ = parse_a2a_quant_method(method)
-      return scaling, param
+      return parse_a2a_quant_method(method)
     except A2aQuantMethodNotImplementedError as e:
       raise ValueError(
           f"{knob}={method!r} is not implemented on the EP ragged all-to-all. Supported: {A2A_QUANT_SUPPORTED}."
@@ -9595,7 +9600,11 @@ class MaxTextConfig(
     else:
       tp = _resolve_mesh_axes_size(self, ("tensor",))
     for knob, method in a2a_knobs.items():
-      scaling, param = MaxTextConfig._validate_a2a_quant_method(knob, method)
+      scaling, param, fmt = MaxTextConfig._validate_a2a_quant_method(knob, method)
+      if fmt is not None and fmt.endswith("_sr") and (self.enable_batch_split or self.use_batch_split_schedule):
+        raise ValueError(
+            f"{knob}={method!r} is not supported with enable_batch_split=True or use_batch_split_schedule=True."
+        )
       if scaling == "block":
         if self.enable_batch_split or self.use_batch_split_schedule:
           raise ValueError(
