@@ -18,7 +18,7 @@ RUN mkdir -p /airlock-apt-methods && \
 FROM $BASEIMAGE AS dependencies
 ARG USE_AIRLOCK=false
 
-# Install system dependencies (including C++20 compiler for vLLM) and Google Cloud SDK
+# Install system dependencies (including C++20 compiler for vLLM and libgoogle-perftools4 for opt-in TCMalloc via LD_PRELOAD) and Google Cloud SDK
 # (uses Airlock apt repo when USE_AIRLOCK=true)
 RUN --mount=type=bind,from=airlock-bootstrap,source=/airlock-apt-methods,target=/tmp/airlock-apt-methods \
     --mount=type=secret,id=credentials,target=/tmp/airlock_credentials.json,required=false \
@@ -30,7 +30,7 @@ RUN --mount=type=bind,from=airlock-bootstrap,source=/airlock-apt-methods,target=
         printf "deb [trusted=yes] ar+https://us-apt.pkg.dev/remote/artifact-foundry-prod/debian-3p-remote-%s %s main\ndeb [trusted=yes] ar+https://us-apt.pkg.dev/remote/artifact-foundry-prod/debian-3p-remote-%s-security %s-security main\n" "$CODENAME" "$CODENAME" "$CODENAME" "$CODENAME" > /etc/apt/sources.list; \
     fi && \
     apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y && \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc-12 g++-12 build-essential cmake ninja-build curl gnupg && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc-12 g++-12 build-essential cmake ninja-build curl gnupg libgoogle-perftools4 && \
     curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg > /tmp/apt-key.gpg && \
     gpg --dearmor --yes -o /usr/share/keyrings/cloud.google.gpg /tmp/apt-key.gpg && \
     rm -f /tmp/apt-key.gpg && \
