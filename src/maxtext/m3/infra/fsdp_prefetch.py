@@ -12,7 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Double-buffered FSDP weight-prefetch scan pipeline and runner for m3 layers."""
+"""Double-buffered FSDP weight-prefetch scan pipeline and runner for m3 layers.
+
+Streams `minimal_offloaded` / offloaded `custom` residuals and `decoder_layer_input='offload'` via `pinned_host`
+stacks (`y(k-1)` overlaps `bwd(k)`; offloaded activation stacks are synchronous and ~3.34x slower on TPU7x than
+unprefetched `minimal_offloaded`, so prefer `remat_policy='full'` + `decoder_layer_input='device'` for throughput).
+"""
 
 import collections
 from collections.abc import Callable
@@ -86,11 +91,47 @@ def _uses_sparse_core_gather(
   return True
 
 
+def _merge_offload_residual_layout(
+    raw_layout: common.ResidualLayout,
+    dev_layout: common.ResidualLayout,
+    raw_origins: tuple[Any, ...] | None = None,
+    dev_origins: tuple[Any, ...] | None = None,
+) -> common.ResidualLayout:
+  """Attaches `raw_layout.saved_offload_mask` in `dev_layout` order, failing closed on schema or order drift."""
+  n_dev, n_raw = len(dev_layout.saved_avals), len(raw_layout.saved_avals)
+  if n_dev != n_raw or n_dev != len(raw_layout.saved_offload_mask):
+    raise ValueError(f"Device-only remat rewrite changed saved residual leaf count ({n_dev} vs {n_raw}).")
+  if raw_origins is None and dev_origins is None:
+    pairs = zip(raw_layout.saved_avals, raw_layout.saved_offload_mask, dev_layout.saved_avals, strict=True)
+  else:
+    if raw_origins is None or dev_origins is None or len(raw_origins) != n_raw or len(dev_origins) != n_dev:
+      raise ValueError("Residual producer origins must match saved residual leaf counts.")
+    if (
+        any(k is None for k in raw_origins)
+        or len(set(raw_origins)) != n_raw
+        or len(set(dev_origins)) != n_dev
+        or set(raw_origins) != set(dev_origins)
+    ):
+      raise ValueError("Device-only remat rewrite changed saved residual producer correspondence.")
+    raw_entries = dict(
+        zip(raw_origins, zip(raw_layout.saved_avals, raw_layout.saved_offload_mask, strict=True), strict=True)
+    )
+    pairs = ((*raw_entries[dk], da) for dk, da in zip(dev_origins, dev_layout.saved_avals, strict=True))
+  aligned_mask = []
+  for i, (ra, is_off, da) in enumerate(pairs):
+    if (ra.shape, ra.dtype) != (da.shape, da.dtype):
+      raise ValueError(
+          f"Device-only remat rewrite changed saved residual leaf {i} ({ra.shape}/{ra.dtype} vs {da.shape}/{da.dtype})."
+      )
+    aligned_mask.append(is_off)
+  return dev_layout._replace(saved_offload_mask=tuple(aligned_mask))
+
+
 _PrefetchCtx = collections.namedtuple(
     "_PrefetchCtx",
     "mesh explicit extra_batch_axes leaf_scan_axes layer_specs params_treedef rest_treedef "
     "has_rest kw_treedef kw_is_array static_kw_leaves diff_kw_mask remat_policy "
-    "defer_grad_reduce_scatter sparse_core_id layout_cache",
+    "defer_grad_reduce_scatter offload_layer_inputs sparse_core_id layout_cache",
 )
 
 
@@ -198,25 +239,34 @@ def _prefetch_setup(graphdef, params_leaves, rest_leaves, dyn_kw_leaves, ctx: _P
 
   rs_fn.tag_flags = tag_flags
 
-  remat_layer = jax.checkpoint(layer_pure, policy=ctx.remat_policy, prevent_cse=False)
+  raw_remat_layer = jax.checkpoint(layer_pure, policy=ctx.remat_policy, prevent_cse=False)
+  dev_remat_layer = jax.checkpoint(layer_pure, policy=m3_core_remat.scan_safe_policy(ctx.remat_policy), prevent_cse=False)
 
   def layout_fn(carry_in, w, layer_rest):
     w_sh = tuple((jax.typeof(p).shape, jax.typeof(p).dtype) for p in jax.tree_util.tree_leaves(w))
     c_sh = tuple((jax.typeof(c).shape, jax.typeof(c).dtype) for c in consts)
     key = (id(graphdef), ctx.params_treedef, ctx.rest_treedef, ctx.kw_treedef, ctx.diff_kw_mask, w_sh, c_sh)
-    return ctx.layout_cache(
-        key,
-        lambda: common.vjp_residual_layout(
-            remat_layer, carry_in, w, layer_rest, consts, diff_kw_mask=ctx.diff_kw_mask, has_aux=True
-        ),
-    )
+
+    def _build():
+      raw_layout = common.vjp_residual_layout(
+          raw_remat_layer, carry_in, w, layer_rest, consts, diff_kw_mask=ctx.diff_kw_mask, has_aux=True
+      )
+      if any(raw_layout.saved_offload_mask):
+        dev_layout = common.vjp_residual_layout(
+            dev_remat_layer, carry_in, w, layer_rest, consts, diff_kw_mask=ctx.diff_kw_mask, has_aux=True
+        )
+        return _merge_offload_residual_layout(raw_layout, dev_layout, raw_layout.saved_origins, dev_layout.saved_origins)
+      return raw_layout
+
+    return ctx.layout_cache(key, _build)
 
   def fwd_layer(carry_in, w, layer_rest, layout):
     if not layout.saved_avals:
       carry_out, new_rest = layer_pure(carry_in, w, layer_rest, consts)
       return carry_out, new_rest, ()
+    active_remat = dev_remat_layer if any(layout.saved_offload_mask) else raw_remat_layer
     carry_out, vjp_fn, new_rest = jax.vjp(
-        lambda c_, w_, dc_: remat_layer(
+        lambda c_, w_, dc_: active_remat(
             c_, w_, layer_rest, common.merge_diff_consts(dc_, nondiff_consts, ctx.diff_kw_mask)
         ),
         carry_in,
@@ -247,24 +297,61 @@ def _custom_vjp_prefetch_pipeline_fwd(graphdef, carry_in, params_leaves, rest_le
   layout = layout_fn(carry_in, w_0, common.slice_at(rest, 0))
   w_curr = gather_fn(common.slice_at(params, 1))
   y, new_rest_0, saved_0 = fwd_layer(carry_in, w_0, common.slice_at(rest, 0), layout)
-  ordered, ys_mid, saved_mid, rest_mid = _has_multi_trip_loop(length), None, None, None
+  ordered = _has_multi_trip_loop(length)
+  offload_mask = layout.saved_offload_mask
+  offload_saved = ordered and any(offload_mask)
+  ys_mid, saved_mid, saved_host_bufs, rest_mid = None, None, None, None
   if length > 2:
+    offload_mid = ctx.offload_layer_inputs and ordered
 
     def body(carry, xs):
-      y_k, w_k = carry
+      y_k, w_k, ys_buf, s_bufs = carry
       rest_k, next_idx = xs
       params_next = common.slice_at(params, next_idx)
       if ordered:
         y_k, params_next = jax.lax.optimization_barrier((y_k, params_next))
       w_next = gather_fn(params_next)
       y_out, new_rest_k, saved_k = fwd_layer(y_k, w_k, rest_k, layout)
-      return (y_out, w_next), (y_k, saved_k, new_rest_k if ctx.has_rest else None)
+      rest_out = new_rest_k if ctx.has_rest else None
+      if offload_saved:
+        new_s_bufs, dev_saved_k = [], []
+        for s_leaf, buf, is_off in zip(saved_k, s_bufs, offload_mask, strict=True):
+          if is_off:
+            new_s_bufs.append(common.host_stack_write(buf, s_leaf, next_idx - 2))
+            dev_saved_k.append(None)
+          else:
+            new_s_bufs.append(None)
+            dev_saved_k.append(s_leaf)
+        s_bufs, saved_out = tuple(new_s_bufs), tuple(dev_saved_k)
+      else:
+        saved_out = saved_k
+      if offload_mid:
+        ys_buf = common.host_stack_write(ys_buf, y_k, next_idx - 2)
+        return (y_out, w_next, ys_buf, s_bufs), (None, saved_out, rest_out)
+      return (y_out, w_next, ys_buf, s_bufs), (y_k, saved_out, rest_out)
 
-    (y, w_curr), (ys_mid, saved_mid, rest_mid) = jax.lax.scan(
-        body, (y, w_curr), (common.slice_range(rest, 1, length - 1), jnp.arange(2, length, dtype=jnp.int32)), unroll=2
+    ys_buf = common.host_stack_buffer(y, length - 2) if offload_mid else None
+    s_bufs_init = (
+        tuple(common.host_stack_buffer(s, length - 2) if f else None for s, f in zip(saved_0, offload_mask, strict=True))
+        if offload_saved
+        else None
     )
+    (y, w_curr, ys_buf, saved_host_bufs), (ys_mid, saved_mid, rest_mid) = jax.lax.scan(
+        body,
+        (y, w_curr, ys_buf, s_bufs_init),
+        (common.slice_range(rest, 1, length - 1), jnp.arange(2, length, dtype=jnp.int32)),
+        unroll=2,
+    )
+    if offload_mid:
+      ys_mid = ys_buf
   y_last_in = y
   final_y, new_rest_last, saved_last = fwd_layer(y_last_in, w_curr, common.slice_at(rest, length - 1), layout)
+  if offload_saved:
+    saved_0, saved_last = (
+        tuple(common.with_memory_kind(s, "pinned_host") if f else s for s, f in zip(sv, offload_mask, strict=True))
+        for sv in (saved_0, saved_last)
+    )
+    saved_mid = (saved_mid, saved_host_bufs)
   if ctx.has_rest:
     if length > 2:
       new_rest_full = jax.tree.map(
@@ -287,13 +374,32 @@ def _custom_vjp_prefetch_pipeline_bwd(graphdef, length, ctx, res, g_out):
       graphdef, params_leaves, rest_leaves, dyn_kw_leaves, ctx
   )
   last = length - 1
+  ordered = _has_multi_trip_loop(length)
+  offload_mid = ctx.offload_layer_inputs and ordered
   params_last, params_prev_init = common.slice_at(params, last), common.slice_at(params, last - 1)
-  g, params_last, params_prev_init = jax.lax.optimization_barrier((g, params_last, params_prev_init))
+  if offload_mid:
+    y_prev_idx_init = jnp.asarray(last - 2, jnp.int32)
+    g, params_last, params_prev_init, y_prev_idx_init = jax.lax.optimization_barrier(
+        (g, params_last, params_prev_init, y_prev_idx_init)
+    )
+  else:
+    y_prev_idx_init = None
+    g, params_last, params_prev_init = jax.lax.optimization_barrier((g, params_last, params_prev_init))
   w_last = gather_fn(params_last)
   layout = layout_fn(y_last_in, w_last, common.slice_at(rest, last))
+  offload_mask = layout.saved_offload_mask
+  offload_saved = ordered and any(offload_mask)
+  if offload_saved:
+    saved_mid, saved_host_bufs = saved_mid
+    saved_last = tuple(
+        common.with_memory_kind(s, "device") if is_off else s for s, is_off in zip(saved_last, offload_mask, strict=True)
+    )
+  else:
+    saved_host_bufs = None
   w_prev = gather_fn(params_prev_init)
+  # Prefetch layer (L-2)'s offloaded input concurrently with bwd(L-1) so PCIe H2D completes before bwd(L-2).
+  y_prev_init = common.host_stack_read(ys_mid, y_prev_idx_init) if offload_mid else None
   g, dw, d_kw = layer_vjp_fn(y_last_in, w_last, common.slice_at(rest, last), g, saved_last, layout)
-  ordered = _has_multi_trip_loop(length)
 
   def write(d_acc, dw_tree, idx, which):
     acc_leaves, treedef = jax.tree_util.tree_flatten(d_acc)
@@ -318,11 +424,20 @@ def _custom_vjp_prefetch_pipeline_bwd(graphdef, length, ctx, res, g_out):
   if length > 2:
 
     def body(carry, xs):
-      g_k, w_k, d_acc, pending_rs, d_kw_acc = carry
+      g_k, w_k, y_carry, d_acc, pending_rs, d_kw_acc = carry
       y_k, saved_k, rest_k, k_idx = xs
+      if offload_mid:
+        y_k = y_carry
+      if offload_saved:
+        saved_k = tuple(
+            common.host_stack_read(buf, k_idx - 1) if is_off else s_leaf
+            for s_leaf, buf, is_off in zip(saved_k, saved_host_bufs, offload_mask, strict=True)
+        )
       params_prev = common.slice_at(params, k_idx - 1)
       if ordered:
-        g_k, y_k, saved_k, params_prev = jax.lax.optimization_barrier((g_k, y_k, saved_k, params_prev))
+        g_k, y_k, saved_k, params_prev, k_idx = jax.lax.optimization_barrier((g_k, y_k, saved_k, params_prev, k_idx))
+      # Overlap H2D prefetch of layer (k-1)'s offloaded input with bwd(k); on k=1 `maximum(k-2, 0)` is discarded.
+      y_km1 = common.host_stack_read(ys_mid, jnp.maximum(k_idx - 2, 0)) if offload_mid else None
       d_acc = write(d_acc, rs_fn(pending_rs, "tagged"), k_idx + 1, "tagged")
       w_km1 = gather_fn(params_prev)
       g_km1, dw_k, d_kw_k = layer_vjp_fn(y_k, w_k, rest_k, g_k, saved_k, layout)
@@ -330,17 +445,22 @@ def _custom_vjp_prefetch_pipeline_bwd(graphdef, length, ctx, res, g_out):
       d_kw_acc = tuple(acc + dk for acc, dk in zip(d_kw_acc, d_kw_k, strict=True))
       if ordered:
         g_km1, dw_k, d_kw_acc = jax.lax.optimization_barrier((g_km1, dw_k, d_kw_acc))
-      return (g_km1, w_km1, write(d_acc, dw_k, k_idx, "untagged"), deferred(dw_k), d_kw_acc), None
+      return (g_km1, w_km1, y_km1, write(d_acc, dw_k, k_idx, "untagged"), deferred(dw_k), d_kw_acc), None
 
+    ys_xs = jnp.zeros((length - 2, 0), jnp.int8) if offload_mid else ys_mid
     ks = jnp.arange(1, length - 1, dtype=jnp.int32)
-    (g, w_prev, d_params, pending, d_kw), _ = jax.lax.scan(
+    (g, w_prev, _, d_params, pending, d_kw), _ = jax.lax.scan(
         body,
-        (g, w_prev, d_params, pending, d_kw),
-        (ys_mid, saved_mid, common.slice_range(rest, 1, length - 1), ks),
+        (g, w_prev, y_prev_init, d_params, pending, d_kw),
+        (ys_xs, saved_mid, common.slice_range(rest, 1, length - 1), ks),
         reverse=True,
         unroll=2,
     )
   d_params = write(d_params, rs_fn(pending, "tagged"), 1, "tagged")
+  if offload_saved:
+    saved_0 = tuple(
+        common.with_memory_kind(s, "device") if is_off else s for s, is_off in zip(saved_0, offload_mask, strict=True)
+    )
   g, dw0, d_kw0 = layer_vjp_fn(carry_in, w_prev, common.slice_at(rest, 0), g, saved_0, layout)
   d_kw = tuple(acc + dk for acc, dk in zip(d_kw, d_kw0, strict=True))
   d_params = write(d_params, rs_fn(dw0), 0, "all")
@@ -377,6 +497,7 @@ def run_prefetch_pipeline(
     kw_is_array: tuple[bool, ...] = (),
     static_kw_leaves: tuple[Any, ...] = (),
     defer_grad_reduce_scatter: bool = False,
+    offload_layer_inputs: bool = False,
     sparse_core_id: int | None = None,
     enable_overlap_transform: bool = True,
     return_rest: bool = False,
@@ -402,6 +523,9 @@ def run_prefetch_pipeline(
   batch_axes = tuple(a for a in common.DEFAULT_BATCH_AXES if a in active_axes and mesh.shape.get(a, 1) > 1)
   diff_kw_mask = tuple(jax.dtypes.issubdtype(jax.typeof(x).dtype, jnp.inexact) for x in dyn_kw_leaves)
   layout_box: dict[Any, common.ResidualLayout] = {}
+  # Layer inputs live in `(carry_in, ys_mid, y_last_in)` (on device or streamed via host stack); keep
+  # `decoder_layer_input` on device inside per-layer checkpointing so raw/dev layouts match without double offloads.
+  remat_policy = common.keep_layer_inputs_on_device(remat_policy)
 
   def cache_fn(k, build):
     return layout_box[k] if k in layout_box else layout_box.setdefault(k, build())
@@ -417,6 +541,7 @@ def run_prefetch_pipeline(
       diff_kw_mask,
       remat_policy,
       defer_grad_reduce_scatter,
+      offload_layer_inputs,
       sparse_core_id,
       cache_fn,
   )
@@ -483,6 +608,7 @@ class FsdpPrefetchRunner:
   """Static, path-transparent prefetch runner attached to `ScannedLayers.fsdp_prefetch` (non-Param `rest` is non-diff)."""
 
   defer_grad_reduce_scatter: bool = False
+  offload_layer_inputs: bool = False
   sparse_core_id: int | None = None
   enable_overlap_transform: bool = True
   mesh: Any = None
@@ -536,6 +662,7 @@ class FsdpPrefetchRunner:
         kw_is_array=kw_is_array,
         static_kw_leaves=tuple(x for x, a in zip(kw_all, kw_is_array, strict=True) if not a),
         defer_grad_reduce_scatter=self.defer_grad_reduce_scatter,
+        offload_layer_inputs=self.offload_layer_inputs,
         sparse_core_id=sc_id,
         enable_overlap_transform=self.enable_overlap_transform,
         return_rest=True,
@@ -555,6 +682,7 @@ def apply_fsdp_prefetch(
     model: nnx.Module,
     *,
     defer_grad_reduce_scatter: bool = False,
+    offload_layer_inputs: bool = False,
     sparse_core_id: int | None = None,
     enable_overlap_transform: bool = True,
     mesh: Any = None,
@@ -562,6 +690,7 @@ def apply_fsdp_prefetch(
   """Attaches `FsdpPrefetchRunner` to every `ScannedLayers` (or `nnx.Sequential`) in `model`."""
   runner = FsdpPrefetchRunner(
       defer_grad_reduce_scatter=defer_grad_reduce_scatter,
+      offload_layer_inputs=offload_layer_inputs,
       sparse_core_id=sparse_core_id,
       enable_overlap_transform=enable_overlap_transform,
       mesh=mesh,
@@ -605,10 +734,20 @@ def maybe_apply_fsdp_prefetch(
     using_pp = False
   if using_pp or getattr(config, "ici_pipeline_parallelism", 1) > 1 or getattr(config, "dcn_pipeline_parallelism", 1) > 1:
     raise ValueError("prefetch_fsdp_weights=True is not supported with pipeline parallelism (stage > 1).")
+  if config.prefetch_fsdp_fp8_weights:
+    raise ValueError("prefetch_fsdp_fp8_weights=True is not supported in m3 FSDP weight prefetch yet.")
   defer_grad = bool(config.prefetch_fsdp_defer_grad_reduce_scatter)
+  dli = str(getattr(config.decoder_layer_input, "value", config.decoder_layer_input)).strip().lower()
+  if dli not in ("device", "offload", "remat"):
+    raise ValueError(f"Unknown decoder_layer_input {config.decoder_layer_input!r}; expected device, offload, or remat.")
   resolved_mesh = mesh if isinstance(mesh, (Mesh, AbstractMesh)) else None
   if defer_grad and resolved_mesh is not None and resolved_mesh.shape.get("tensor_sequence", 1) > 1:
     raise ValueError(
         "prefetch_fsdp_defer_grad_reduce_scatter=True is not supported when mesh axis 'tensor_sequence' > 1."
     )
-  return apply_fsdp_prefetch(model, defer_grad_reduce_scatter=defer_grad, mesh=resolved_mesh)
+  return apply_fsdp_prefetch(
+      model,
+      defer_grad_reduce_scatter=defer_grad,
+      offload_layer_inputs=dli == "offload",
+      mesh=resolved_mesh,
+  )
