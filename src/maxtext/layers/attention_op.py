@@ -122,6 +122,31 @@ def _cudnn_supports_packed_layout() -> bool:
   return bool(check_fn("9.0"))
 
 
+def _cudnn_supports_mla_head_dims(q_head_dim: int, v_head_dim: int) -> bool:
+  """Returns True when JAX's cuDNN SDPA backend supports the given Q/V head dims.
+
+  Mirrors `jax._src.cudnn.fused_attention_stablehlo.check_is_flash_attention`:
+  - `q_head_dim != v_head_dim` requires Hopper+ (sm90+) and cuDNN >= 9.10 (91000).
+  - `q_head_dim > 128` requires Hopper+ (sm90+), with `q_head_dim <= 256` and `q_head_dim % 8 == 0`.
+  """
+  if q_head_dim == v_head_dim and q_head_dim <= 128:
+    return True
+  fused_attention_stablehlo = importlib.import_module("jax._src.cudnn.fused_attention_stablehlo")
+  cc_fn = getattr(fused_attention_stablehlo, "check_compute_capability", None)
+  is_hopper = True if cc_fn is None else bool(cc_fn("9.0"))
+  if not is_hopper or q_head_dim > 256 or q_head_dim % 8 != 0:
+    return False
+  if q_head_dim != v_head_dim:
+    ver_fn = getattr(fused_attention_stablehlo, "check_cudnn_version", None)
+    if ver_fn is not None:
+      try:
+        if int(ver_fn()) < 91000:
+          return False
+      except RuntimeError:
+        return False
+  return True
+
+
 def _extract_cudnn_packed_seqlens_and_offsets(
     segment_ids: Array,
     max_segments_per_seq: int,
@@ -2287,7 +2312,7 @@ class AttentionOp(nnx.Module):
             "use attention='dot_product' on other hardware."
         )
       fallback_reason = None
-      if self.attention_type not in (AttentionType.GLOBAL, AttentionType.FULL):
+      if self.attention_type not in (AttentionType.GLOBAL, AttentionType.FULL, AttentionType.MLA):
         fallback_reason = f"attention_type={self.attention_type.value} is not supported"
       elif cp_size > 1:
         fallback_reason = f"context parallelism (cp_size={cp_size}) is not supported"
@@ -2301,13 +2326,23 @@ class AttentionOp(nnx.Module):
         fallback_reason = "indexer_mask/compressed_mask is not supported"
       elif model_mode != MODEL_MODE_AUTOREGRESSIVE and query.shape[1] != key.shape[1]:
         fallback_reason = f"mismatched query/key sequence lengths ({query.shape[1]} != {key.shape[1]}) are not supported"
-      elif (
-          model_mode != MODEL_MODE_AUTOREGRESSIVE
-          and decoder_segment_ids is not None
-          and not _cudnn_supports_packed_layout()
-          and self._resolve_cudnn_jax_max_segments(decoder_segment_ids.shape[1], strict=False) is not None
-      ):
-        fallback_reason = "packed sequence attention requires Hopper+ (sm90+) GPU architecture"
+      if fallback_reason is None:
+        uses_packed_offsets = (
+            model_mode != MODEL_MODE_AUTOREGRESSIVE
+            and decoder_segment_ids is not None
+            and self._resolve_cudnn_jax_max_segments(decoder_segment_ids.shape[1], strict=False) is not None
+        )
+        if uses_packed_offsets and not _cudnn_supports_packed_layout():
+          fallback_reason = "packed sequence attention requires Hopper+ (sm90+) GPU architecture"
+        elif uses_packed_offsets and query.shape[-1] != value.shape[-1]:
+          fallback_reason = (
+              f"packed sequence attention with mismatched Q/K and V head dims "
+              f"({query.shape[-1]} != {value.shape[-1]}) is not supported"
+          )
+        elif not _cudnn_supports_mla_head_dims(query.shape[-1], value.shape[-1]):
+          fallback_reason = (
+              f"head dims (qk={query.shape[-1]}, v={value.shape[-1]}) require Hopper+ (sm90+) and cuDNN >= 9.10"
+          )
 
       if fallback_reason is not None:
         warnings.warn(
