@@ -469,6 +469,31 @@ class SequenceShardingTest(absltest.TestCase):
       for got, ref in zip(grads, ref_grads):
         np.testing.assert_allclose(got, ref, atol=1e-5, rtol=1e-4, err_msg=str(ici))
 
+  def test_multi_axis_context_parallel_delta_rule_uses_point_to_point_collectives(self):
+    """A sequence sharded over two mesh axes composes shard states with `ppermute`, never an `all-gather`."""
+    b, s, h, d_k, d_v, chunk = 1, 32, 2, 8, 8, 8
+    keys = jax.random.split(jax.random.key(0), 5)
+    inputs = (
+        jax.random.normal(keys[0], (b, s, h, d_k)),
+        jax.random.normal(keys[1], (b, s, h, d_k)),
+        jax.random.normal(keys[2], (b, s, h, d_v)),
+        -jax.nn.softplus(jax.random.normal(keys[3], (b, s, h))),
+        jax.nn.sigmoid(jax.random.normal(keys[4], (b, s, h))),
+    )
+    segment_ids = jnp.ones((b, s), jnp.int32).at[:, s // 2 + 3 :].set(2)
+
+    def loss(*args):
+      out = m3_kernels.context_parallel_chunk_gated_delta_rule(
+          *args, batch_axes=(), length_axes=("context", "expert"), chunk_size=chunk, segment_ids=segment_ids
+      )
+      return jnp.sum(out**2)
+
+    mesh = create_mesh(ici={"context": 2, "expert": 2}, devices=self.devices)
+    with jax.set_mesh(mesh):
+      hlo = jax.jit(jax.grad(loss, argnums=(0, 1, 2, 3, 4))).lower(*inputs).compile().as_text()
+    self.assertNotRegex(hlo, r"\ball-gather(?:-start)?\(")
+    self.assertRegex(hlo, r"\bcollective-permute(?:-start)?\(")
+
   def _compare_with_single_device(self, ici, tokens, *, devices=None, atol=1e-4, rtol=1e-4, **overrides):
     """Loss and gradients of a model built on `ici` against the same weights on one device."""
     targets = jnp.roll(tokens, -1, axis=-1)
