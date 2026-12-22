@@ -19,6 +19,12 @@ from __future__ import annotations
 import os
 import sys
 
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
+if __name__ == "__main__" and "TEST_SRCDIR" not in os.environ:
+  for _candidate_path in (os.path.join(_REPO_ROOT, "src"), _REPO_ROOT):
+    if os.path.isdir(_candidate_path) and _candidate_path not in sys.path:
+      sys.path.append(_candidate_path)
+
 if "pytest" not in sys.modules and "--xla_force_host_platform_device_count" not in os.environ.get("XLA_FLAGS", ""):
   existing_xla = os.environ.get("XLA_FLAGS", "").strip()
   os.environ["XLA_FLAGS"] = f"{existing_xla} --xla_force_host_platform_device_count=8".strip()
@@ -115,6 +121,47 @@ def _rel_l2_error(got: np.ndarray, ref: np.ndarray) -> float:
   ref_f64 = np.asarray(ref, dtype=np.float64)
   denom = max(float(np.linalg.norm(ref_f64)), 1e-12)
   return float(np.linalg.norm(got_f64 - ref_f64) / denom)
+
+
+_PARENT_RUNNER_ENV_VARS = (
+    "XML_OUTPUT_FILE",
+    "TEST_SHARD_INDEX",
+    "TEST_TOTAL_SHARDS",
+    "TEST_SHARD_STATUS_FILE",
+    "TESTBRIDGE_TEST_ONLY",
+)
+
+
+def _build_8dev_subprocess_env_and_cmd(
+    ndev: int,
+    ref_cache_file: str,
+    test_target: str,
+    *,
+    base_env: Mapping[str, str] | None = None,
+) -> tuple[dict[str, str], list[str]]:
+  """Builds isolated environment and command for the 8-device CPU subprocess."""
+  src_env = os.environ if base_env is None else base_env
+  child_env = {k: v for k, v in src_env.items() if k not in _PARENT_RUNNER_ENV_VARS}
+  cleaned_xla = " ".join(
+      re.sub(r"--xla_force_host_platform_device_count=\d+", "", child_env.get("XLA_FLAGS", "")).split()
+  )
+  child_env["XLA_FLAGS"] = f"{cleaned_xla} --xla_force_host_platform_device_count={ndev}".strip()
+  child_env["JAX_PLATFORMS"] = "cpu"
+  child_env["GRANITEMOE_ONLY_8DEV_SUBPROCESS"] = "1"
+  child_env["GRANITEMOE_REF_CACHE_FILE"] = ref_cache_file
+
+  pp_entries = [p for p in child_env.get("PYTHONPATH", "").split(os.pathsep) if p]
+  if m3_test_utils.__name__.startswith("maxtext."):
+    pp_entries.extend(os.path.abspath(p) for p in sys.path if p)
+  else:
+    src_dir = os.path.join(_REPO_ROOT, "src")
+    if os.path.isdir(src_dir):
+      pp_entries.append(src_dir)
+    pp_entries.append(_REPO_ROOT)
+  child_env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(pp_entries))
+
+  cmd = [sys.executable, os.path.abspath(__file__), test_target] if sys.executable else [sys.argv[0], test_target]
+  return child_env, cmd
 
 
 def _get_devices(count: int) -> list[jax.Device]:
@@ -884,9 +931,80 @@ class GraniteMoeConformanceTest(absltest.TestCase):
         ]
     )
 
+  def test_check8_8dev_subprocess_env_includes_repo_root_and_preserves_pythonpath(self):
+    target = "GraniteMoeConformanceTest.test_check8_remaining_meshes_and_8dev_compound_parity"
+    src_dir = os.path.join(_REPO_ROOT, "src")
+    for mock_mod_name, expect_repo_root in (
+        ("tests.utils.m3_test_utils", True),
+        ("maxtext.tests.utils.m3_test_utils", False),
+    ):
+      with mock.patch.object(m3_test_utils, "__name__", mock_mod_name):
+        child_env, cmd = _build_8dev_subprocess_env_and_cmd(
+            8,
+            "/tmp/ref.npz",
+            target,
+            base_env={
+                "PYTHONPATH": "/custom/path",
+                "XLA_FLAGS": (
+                    "--xla_backend_optimization_level=0 "
+                    "--xla_force_host_platform_device_count=4 "
+                    "--xla_cpu_multi_thread_eigen=false"
+                ),
+                "XML_OUTPUT_FILE": "/tmp/parent.xml",
+                "TEST_TOTAL_SHARDS": "16",
+                "TEST_SHARD_INDEX": "3",
+                "TEST_SHARD_STATUS_FILE": "/tmp/shard.status",
+                "TESTBRIDGE_TEST_ONLY": "OtherTest.*",
+            },
+        )
+      self.assertEqual(child_env["JAX_PLATFORMS"], "cpu")
+      self.assertEqual(child_env["GRANITEMOE_ONLY_8DEV_SUBPROCESS"], "1")
+      self.assertEqual(child_env["GRANITEMOE_REF_CACHE_FILE"], "/tmp/ref.npz")
+      self.assertEqual(
+          child_env["XLA_FLAGS"],
+          "--xla_backend_optimization_level=0 --xla_cpu_multi_thread_eigen=false "
+          "--xla_force_host_platform_device_count=8",
+      )
+      for var in _PARENT_RUNNER_ENV_VARS:
+        self.assertNotIn(var, child_env)
+      pp_parts = child_env["PYTHONPATH"].split(os.pathsep)
+      self.assertEqual(pp_parts[0], "/custom/path")
+      if expect_repo_root:
+        self.assertIn(_REPO_ROOT, pp_parts)
+        if os.path.isdir(src_dir):
+          self.assertIn(src_dir, pp_parts)
+          self.assertLess(pp_parts.index(src_dir), pp_parts.index(_REPO_ROOT))
+      else:
+        for sys_entry in (os.path.abspath(p) for p in sys.path if p):
+          self.assertIn(sys_entry, pp_parts)
+      self.assertEqual(cmd[-1], target)
+
+    with mock.patch.object(sys, "executable", ""):
+      _, fallback_cmd = _build_8dev_subprocess_env_and_cmd(8, "/tmp/ref.npz", target, base_env={})
+      self.assertEqual(fallback_cmd, [sys.argv[0], target])
+
+    if sys.executable:
+      env_without_pp = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+      live_env, _ = _build_8dev_subprocess_env_and_cmd(8, "/tmp/ref.npz", target, base_env=env_without_pp)
+      probe = (
+          "import importlib.util, sys; "
+          "missing = [m for m in sys.argv[1:] if importlib.util.find_spec(m) is None]; "
+          "assert not missing, f'Unresolvable in child: {missing}'"
+      )
+      with tempfile.TemporaryDirectory() as probe_cwd:
+        proc = subprocess.run(
+            [sys.executable, "-P", "-c", probe, m3_test_utils.__name__, pyconfig.__name__],
+            cwd=probe_cwd,
+            env=live_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+      self.assertEqual(proc.returncode, 0, msg=f"Child import probe failed:\n{proc.stdout}\n{proc.stderr}")
+
   @pytest.mark.scheduled_only
   def test_check8_remaining_meshes_and_8dev_compound_parity(self):
-    # Remaining meshes, including the 8-device compound mesh that re-runs this test in a subprocess.
+    """Remaining meshes, including the 8-device compound mesh that re-runs this test in a subprocess."""
     self._run_check8_multi_mesh(
         [
             ("fsdp2_ep2", {"fsdp": 2, "expert": 2}, 4),
@@ -950,18 +1068,13 @@ class GraniteMoeConformanceTest(absltest.TestCase):
           tmp_ref_path = tf.name
           np.savez(tf, __loss__=np.asarray(ref_loss), __lb_loss__=np.asarray(ref_aux["moe_lb_loss"]), **ref_grad_flat)
         try:
-          child_env = os.environ.copy()
-          cleaned_xla = re.sub(r"--xla_force_host_platform_device_count=\d+", "", child_env.get("XLA_FLAGS", "")).strip()
-          child_env["XLA_FLAGS"] = f"{cleaned_xla} --xla_force_host_platform_device_count={ndev}".strip()
-          child_env["JAX_PLATFORMS"] = "cpu"
-          child_env["GRANITEMOE_ONLY_8DEV_SUBPROCESS"] = "1"
-          child_env["GRANITEMOE_REF_CACHE_FILE"] = tmp_ref_path
+          child_env, cmd = _build_8dev_subprocess_env_and_cmd(
+              ndev,
+              tmp_ref_path,
+              f"GraniteMoeConformanceTest.{self._testMethodName}",
+          )
           proc = subprocess.run(
-              [
-                  sys.executable,
-                  os.path.abspath(__file__),
-                  f"GraniteMoeConformanceTest.{self._testMethodName}",
-              ],
+              cmd,
               env=child_env,
               capture_output=True,
               text=True,
