@@ -7116,7 +7116,8 @@ class FusedMoeNativeFp8Test(unittest.TestCase):
       ref_out, _, _ = ref(inputs)
     out_np = np.array(out, dtype=np.float32)
     ref_np = np.array(ref_out, dtype=np.float32)
-    np.testing.assert_allclose(out_np, ref_np, rtol=2e-2, atol=2e-2)
+    # Dynamic float8_e4m3fn activation quantization has 3 mantissa bits (~6% step), so scale atol for O(1) outputs.
+    np.testing.assert_allclose(out_np, ref_np, rtol=5e-2, atol=1.2e-1)
 
   def test_fp4_moe_matches_bf16_with_dequantized_weights(self):
     """moe_quant_dtype='fp4' keeps weight_dtype=bfloat16 and stores only the routed experts in float4_e2m1fn,

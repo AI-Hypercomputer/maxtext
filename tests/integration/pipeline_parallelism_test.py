@@ -322,6 +322,9 @@ class PipelineParallelismTest(parameterized.TestCase):
         base_mlp_dim=64,
         attention_type="mla",
         shared_experts=1,
+        # Run in float32 so circular vs. sequential parity is not dominated by bf16 rounding across 8 MoE layers.
+        dtype="float32",
+        matmul_precision="highest",
     )
     self.assert_pipeline_matches_sequential_output_and_grad(
         config, single_pipeline_stage_class=linen_wrappers.DeepSeekMoELayerToLinen
