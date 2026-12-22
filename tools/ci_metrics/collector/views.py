@@ -824,6 +824,18 @@ def _is_submit_push_run(run: rows.RunRow, final_head: str, merged_at: str | None
   return created >= merged - timedelta(seconds=SUBMIT_PUSH_SECONDS)
 
 
+def _is_post_merge_zero_job_run(data: MonthData, run: rows.RunRow, merged_at: str | None) -> bool:
+  """True when a run was created at/after merge and executed zero jobs (e.g. auto-cancelled on merge)."""
+  selected = data.selected_attempt(run.run_id)
+  if selected is None or selected.split.jobs_counted != 0:
+    return False
+  created = parse_timestamp(run.created_at)
+  merged = parse_timestamp(merged_at)
+  if created is None or merged is None:
+    return False
+  return created >= merged
+
+
 def _newest_run(candidates: Sequence[rows.RunRow]) -> rows.RunRow:
   """The most recently created run, by run id when two share a creation time."""
   return max(candidates, key=lambda run: (run.created_at or "", run.run_id))
@@ -867,6 +879,10 @@ def _prefer_runs_that_tested(data: MonthData) -> None:
       earlier = [run for run in siblings if run.head_sha != final_head and _tested_with_result(data, run.run_id)]
       if earlier:
         chosen = _newest_run(earlier)
+    if _is_post_merge_zero_job_run(data, chosen, held.run.pr_merged_at):
+      tested_any = [run for run in siblings if run.run_id != chosen.run_id and _tested_with_result(data, run.run_id)]
+      if tested_any:
+        chosen = _newest_run(tested_any)
     data.merged_pr_runs[number] = chosen.run_id
 
 
@@ -937,19 +953,36 @@ def _suite_record(entry: RunAttempt, suite: rows.SuiteRow, flavors: set[str]) ->
   }
 
 
+def _attempt_window(entry: RunAttempt) -> tuple[datetime, datetime] | None:
+  """Returns the active (start, end) window of a single attempt, excluding inter-attempt idle gaps."""
+  if entry.attempt > 1:
+    start = (
+        parse_timestamp(entry.split.first_created_at)
+        or parse_timestamp(entry.run.run_started_at)
+        or parse_timestamp(entry.run.created_at)
+    )
+  else:
+    start = (
+        parse_timestamp(entry.run.run_started_at)
+        or parse_timestamp(entry.split.first_created_at)
+        or parse_timestamp(entry.run.created_at)
+    )
+  end = parse_timestamp(entry.split.last_completed_at) or parse_timestamp(entry.run.updated_at)
+  if start is None or end is None or end < start:
+    return None
+  return (start, end)
+
+
 def _overlap_counts(data: MonthData) -> dict[int, int]:
-  """Counts, for every published run, how many other runs were in flight at the same time."""
+  """Counts, for every published run, how many other runs were in flight during its selected attempt."""
   windows: dict[int, tuple[datetime, datetime]] = {}
   for run_id in sorted(data.kept_run_ids | {key[0] for key in data.attempts}):
-    last = data.last_attempt(run_id)
-    first = data.first_attempt(run_id)
-    if last is None or first is None:
+    selected = data.selected_attempt(run_id)
+    if selected is None:
       continue
-    start = parse_timestamp(last.run.created_at) or parse_timestamp(first.split.first_created_at)
-    end = parse_timestamp(last.split.last_completed_at) or parse_timestamp(last.run.updated_at)
-    if start is None or end is None or end < start:
-      continue
-    windows[run_id] = (start, end)
+    window = _attempt_window(selected)
+    if window is not None:
+      windows[run_id] = window
 
   starts = sorted(window[0] for window in windows.values())
   ends = sorted(window[1] for window in windows.values())
