@@ -868,6 +868,7 @@ class _FakeRoutedMoE:
       wi_0_bias: jax.Array | None = None,
       wi_1_bias: jax.Array | None = None,
       wo_bias: jax.Array | None = None,
+      native_layout: bool = False,
   ):
     self.mesh = mesh
     self.num_experts = num_experts
@@ -891,6 +892,7 @@ class _FakeRoutedMoE:
         te_moe_block=True,
         te_gmm_quantization=te_gmm_quantization,
         te_moe_disable_cudnn_gmm_fusion=disable_cudnn,
+        te_moe_cudnn_native_weight_layout=native_layout,
         te_moe_quantize_before_fsdp_all_gather=quant_before_fsdp_ag,
         shard_mode=shard_mode,
         mlp_activations=["silu"],
@@ -912,6 +914,11 @@ class _FakeRoutedMoE:
 
   def should_update_load_balance(self) -> bool:
     return self.config.routed_bias_update_rate > 0.0
+
+  @property
+  def wi_cudnn_native(self):
+    # With native_layout=True the tests store the [E, 2N, K] weight in `wi`; RoutedMoE names it `wi_cudnn_native`.
+    return self.wi
 
   # Bind real RoutedMoE hook methods so tests exercise moe.py delegation directly.
   _batch_split_use_te_moe = moe.RoutedMoE._batch_split_use_te_moe  # pylint: disable=protected-access
@@ -1215,6 +1222,121 @@ class BatchSplitTeMoeTest(unittest.TestCase):
           self.assertEqual(bias_upd.shape, (e,))
 
   @pytest.mark.scheduled_only
+  def test_native_fc1_layout_matches_standard(self):
+    """The cuDNN-native [E, 2N, K] FC1 storage gives the standard layout's outputs and (re-laid-out) gradients."""
+    mesh = _make_mesh({"expert": 4}, explicit=False)
+    e, k, h, n_ffn, recv_cap = 4, 2, 512, 64, 16
+    k1, k2, k3, k4 = jax.random.split(jax.random.PRNGKey(0), 4)
+    x = jax.random.normal(k1, (4, 2, h), jnp.bfloat16) * 0.25
+    gate_k = jax.random.normal(k2, (h, e), jnp.bfloat16) * 0.1
+    wi = jax.random.normal(k3, (e, h, 2 * n_ffn), jnp.bfloat16) * 0.1
+    wo = jax.random.normal(k4, (e, n_ffn, h), jnp.bfloat16) * 0.1
+
+    def _to_native(w):  # [E, K, 2N] gate|up -> [E, 2N, K] with gate/up in 32-row blocks
+      gate, up = jnp.split(w, 2, axis=-1)
+      blocks = gate.shape[-1] // 32
+      packed = jnp.stack((gate.reshape(*gate.shape[:-1], blocks, 32), up.reshape(*up.shape[:-1], blocks, 32)), axis=-2)
+      return packed.reshape(w.shape).transpose(0, 2, 1)
+
+    def _run(native, gmm_q, disable_cudnn):
+      mods, calls = _install_fake_te(ep_size=4, num_experts=e, num_procs=4, recv_cap=recv_cap, cudnn_available=True)
+      with (
+          mock.patch.dict(sys.modules, mods),
+          mock.patch.object(max_utils, "_te_moe_bootstrap_signature", (4, 0, 4, e, 2, recv_cap, h, False)),
+          jax.set_mesh(mesh),
+      ):
+        w = _to_native(wi) if native else wi
+        m = _FakeRoutedMoE(
+            mesh=mesh,
+            shard_mode=ShardMode.AUTO,
+            num_experts=e,
+            num_experts_per_tok=k,
+            gate_kernel=gate_k,
+            wi=w,
+            wo=wo,
+            te_gmm_quantization=gmm_q,
+            disable_cudnn=disable_cudnn,
+            load_balance_loss_weight=0.05,
+            routed_bias_update_rate=0.001,
+            wi_kernel_axes=("exp", "mlp", "embed") if native else ("exp", "embed", "mlp"),
+            native_layout=native,
+        )
+        _, out, _, grads = jax.jit(self._run_staged_fwd_bwd(m, x))(x, gate_k, w, wo)
+        return np.asarray(out, np.float32), [np.asarray(g, np.float32) for g in grads], calls["grouped_gemm_glu"]
+
+    out, grads, glu_calls = _run(False, "te_mxfp8", False)
+    n_out, n_grads, n_glu_calls = _run(True, "te_mxfp8", False)
+    self.assertGreater(glu_calls, 0)
+    self.assertGreater(n_glu_calls, 0)
+    self.assertEqual(n_grads[2].shape, (e, 2 * n_ffn, h))
+    self.assertGreater(float(np.abs(grads[2]).max()), 1e-2)
+    np.testing.assert_allclose(n_out, out, rtol=1e-2, atol=1e-3)
+    np.testing.assert_allclose(
+        n_grads[2], np.asarray(_to_native(jnp.asarray(grads[2])), np.float32), rtol=1e-2, atol=1e-3
+    )
+    for n_g, g in zip((n_grads[0], n_grads[1], n_grads[3]), (grads[0], grads[1], grads[3])):
+      np.testing.assert_allclose(n_g, g, rtol=1e-2, atol=1e-3)
+    # The native layout is only used with the fused GLU: without it the experts stage refuses to run.
+    with self.assertRaisesRegex(ValueError, "requires the fused cuDNN GLU"):
+      _run(True, "te_mxfp8", True)
+
+  def test_native_fc1_layout_matches_standard_with_quantized_fsdp_gather(self):
+    """Native vs standard FC1 storage under FSDP=2 quantize-before-all-gather, sharding embed or the gated mlp axis."""
+    mesh = _make_mesh({"fsdp": 2, "expert": 2}, explicit=False)
+    # 2N = 256 (8 blocks of 32): the standard run's gated-axis gather is followed by a non-trivial gate/up interleave.
+    e, k, h, n_ffn, recv_cap = 4, 2, 128, 128, 32
+    k1, k2, k3, k4 = jax.random.split(jax.random.PRNGKey(2), 4)
+    x = jax.random.normal(k1, (4, 2, h), jnp.bfloat16) * 0.2
+    gate_k = jax.random.normal(k2, (h, e), jnp.bfloat16) * 0.1
+    wi = jax.random.normal(k3, (e, h, 2 * n_ffn), jnp.bfloat16) * 0.1
+    wo = jax.random.normal(k4, (e, n_ffn, h), jnp.bfloat16) * 0.1
+
+    def _to_native(w):
+      gate, up = jnp.split(w, 2, axis=-1)
+      blocks = gate.shape[-1] // 32
+      packed = jnp.stack((gate.reshape(*gate.shape[:-1], blocks, 32), up.reshape(*up.shape[:-1], blocks, 32)), axis=-2)
+      return packed.reshape(w.shape).transpose(0, 2, 1)
+
+    def _run(native, rules):
+      mods, _ = _install_fake_te(ep_size=2, num_experts=e, num_procs=4, recv_cap=recv_cap, cudnn_available=True)
+      with (
+          mock.patch.dict(sys.modules, mods),
+          mock.patch.object(max_utils, "_te_moe_bootstrap_signature", (4, 0, 2, e, 2, recv_cap, h, False)),
+          nn.logical_axis_rules(rules),
+          jax.set_mesh(mesh),
+      ):
+        w = _to_native(wi) if native else wi
+        m = _FakeRoutedMoE(
+            mesh=mesh,
+            shard_mode=ShardMode.AUTO,
+            num_experts=e,
+            num_experts_per_tok=k,
+            gate_kernel=gate_k,
+            wi=w,
+            wo=wo,
+            te_gmm_quantization="te_mxfp8",
+            quant_before_fsdp_ag=True,
+            wi_kernel_axes=("exp", "mlp", "embed") if native else ("exp", "embed", "mlp"),
+            native_layout=native,
+        )
+        _, out, _, grads = jax.jit(self._run_staged_fwd_bwd(m, x))(x, gate_k, w, wo)
+        return np.asarray(out, np.float32), [np.asarray(g, np.float32) for g in grads]
+
+    for shard_name, rules in (
+        ("embed_on_fsdp", (("exp", "expert"), ("embed", "fsdp"), ("mlp", None))),
+        ("mlp_on_fsdp", (("exp", "expert"), ("embed", None), ("mlp", "fsdp"))),
+    ):
+      with self.subTest(shard=shard_name):
+        out, grads = _run(False, rules)
+        n_out, n_grads = _run(True, rules)
+        self.assertGreater(float(np.abs(grads[2]).max()), 1e-2)
+        np.testing.assert_allclose(n_out, out, rtol=1e-2, atol=1e-3)
+        np.testing.assert_allclose(
+            n_grads[2], np.asarray(_to_native(jnp.asarray(grads[2])), np.float32), rtol=1e-2, atol=1e-3
+        )
+        for n_g, g in zip((n_grads[0], n_grads[1], n_grads[3]), (grads[0], grads[1], grads[3])):
+          np.testing.assert_allclose(n_g, g, rtol=1e-2, atol=1e-3)
+
   def test_ep1_and_ep4_explicit_sharding_and_auto_axes(self):
     """Tests both ep_size==1 (_EpLocalPermuteHandle) and ep_size>1 under ShardMode.EXPLICIT."""
     e, k, h, n_ffn, recv_cap = 4, 2, 64, 64, 32

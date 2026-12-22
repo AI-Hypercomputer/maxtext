@@ -17,6 +17,9 @@
 # These tests directly exercise the private checkpoint compatibility helper.
 # pylint: disable=protected-access
 
+import numpy as np
+import pytest
+
 from maxtext.layers import moe
 
 
@@ -92,8 +95,36 @@ def test_te_moe_weight_layout_is_standard_when_supported():
   assert moe._get_te_moe_weight_layout_kwargs(te_moe) == {"cudnn_native_weight_layout": False}
 
 
+def test_te_moe_weight_layout_can_be_native():
+  def te_moe(*, cudnn_native_weight_layout=None):
+    del cudnn_native_weight_layout
+
+  assert moe._get_te_moe_weight_layout_kwargs(te_moe, native=True) == {"cudnn_native_weight_layout": True}
+
+
+def test_te_moe_native_weight_layout_requires_te_support():
+  def te_moe():
+    pass
+
+  with pytest.raises(ValueError, match="requires TransformerEngine with cudnn_native_weight_layout"):
+    moe._get_te_moe_weight_layout_kwargs(te_moe, native=True)
+
+
 def test_te_moe_weight_layout_is_omitted_for_older_signature():
   def te_moe():
     pass
 
   assert not moe._get_te_moe_weight_layout_kwargs(te_moe)
+
+
+def test_to_cudnn_native_wi_interleaves_gate_and_up():
+  experts, k, n = 2, 3, 64
+  wi = np.arange(experts * k * 2 * n, dtype=np.float32).reshape(experts, k, 2 * n)
+  native = np.asarray(moe._to_cudnn_native_wi(wi))
+
+  assert native.shape == (experts, 2 * n, k)
+  gate, up = wi[..., :n], wi[..., n:]
+  for block in range(n // 32):
+    cols = slice(32 * block, 32 * (block + 1))
+    np.testing.assert_array_equal(native[:, 64 * block : 64 * block + 32, :], gate[..., cols].swapaxes(-1, -2))
+    np.testing.assert_array_equal(native[:, 64 * block + 32 : 64 * (block + 1), :], up[..., cols].swapaxes(-1, -2))

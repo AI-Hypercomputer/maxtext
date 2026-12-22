@@ -222,14 +222,27 @@ def _get_te_moe_cudnn_gmm_fusion_kwargs(disable_cudnn_gmm_fusion: bool) -> dict[
   return {"use_cudnn_fusion": False} if disable_cudnn_gmm_fusion else {}
 
 
-def _get_te_moe_weight_layout_kwargs(moe_fn) -> dict[str, bool]:
-  """Declare MaxText's standard [E, K, 2N] FC1 storage when TE accepts the layout flag.
+def _get_te_moe_weight_layout_kwargs(moe_fn, native: bool = False) -> dict[str, bool]:
+  """Declare MaxText's FC1 storage when TE accepts the layout flag.
 
-  TE infers the layout from the FC1 shape, which is ambiguous when K == 2N (e.g. DeepSeek V4).
+  Standard storage is [E, K, 2N]; native (te_moe_cudnn_native_weight_layout) is cuDNN's [E, 2N, K] with gate/up
+  interleaved in 32-row blocks. TE infers the layout from the FC1 shape, which is ambiguous when K == 2N
+  (e.g. DeepSeek V4).
   """
   if "cudnn_native_weight_layout" in inspect.signature(moe_fn).parameters:
-    return {"cudnn_native_weight_layout": False}
+    return {"cudnn_native_weight_layout": native}
+  if native:
+    raise ValueError("te_moe_cudnn_native_weight_layout=True requires TransformerEngine with cudnn_native_weight_layout.")
   return {}
+
+
+def _to_cudnn_native_wi(wi: jax.Array) -> jax.Array:
+  """[..., K, 2N] = [gate | up] -> cuDNN-native [..., 2N, K] with gate/up interleaved in 32-row blocks."""
+  n = wi.shape[-1] // 2
+  lead = wi.shape[:-1]
+  gate = wi[..., :n].reshape(*lead, n // 32, 32)
+  up = wi[..., n:].reshape(*lead, n // 32, 32)
+  return jnp.stack((gate, up), axis=-2).reshape(*lead, 2 * n).swapaxes(-1, -2)
 
 
 @jax.custom_vjp
@@ -3196,6 +3209,10 @@ class RoutedMoE(nnx.Module):
         # wo's rows are mlp but reuse the "embed_moe" logical name to get the same (expert, fsdp) dim-0 sharding.
         self.wi_kernel_axes = (CompoundLogicalAxis(("exp", "embed_moe")), "mlp_moe")
         self.wo_kernel_axes = (CompoundLogicalAxis(("exp", "embed_moe")), None)
+    if getattr(self.config, "te_moe_cudnn_native_weight_layout", False) and len(self.wi_kernel_axes) == 3:
+      # cuDNN-native FC1 storage [E, 2 * mlp, embed]: same logical axes as [E, embed, 2 * mlp], dims 1 and 2 swapped.
+      axis0, axis1, axis2 = self.wi_kernel_axes
+      self.wi_kernel_axes = (axis0, axis2, axis1)
 
     if self.config.attention in ("vllm_rpa", "vllm_batched_rpa"):
       # vLLM uses 'model' as the tensor parallelism axis name
@@ -3369,16 +3386,20 @@ class RoutedMoE(nnx.Module):
       # zeros are materialized locally in __call__ (matching DenseGeneral).
       pass
     elif self.config.prefuse_moe_weights:
-      self.wi = nnx.Param(
-          self.kernel_init(
-              self.rngs.params(),
-              (num_experts, self.moe_expert_input_dim, moe_intermediate_dim * 2),
-              weight_dtype,
-              kernel_in_axis,
-              kernel_out_axis,
-          ),
-          out_sharding=self.wi_kernel_axes,
+      wi_init = self.kernel_init(
+          self.rngs.params(),
+          (num_experts, self.moe_expert_input_dim, moe_intermediate_dim * 2),
+          weight_dtype,
+          kernel_in_axis,
+          kernel_out_axis,
       )
+      if getattr(self.config, "te_moe_cudnn_native_weight_layout", False):
+        # Same draw as the standard layout, re-laid out once at init (identical model, different storage). A distinct
+        # name makes standard-layout checkpoints fail to load instead of loading silently when embed == 2 * mlp.
+        wi_init = _to_cudnn_native_wi(wi_init)
+        self.wi_cudnn_native = nnx.Param(wi_init, out_sharding=self.wi_kernel_axes)
+      else:
+        self.wi = nnx.Param(wi_init, out_sharding=self.wi_kernel_axes)
       self.wo = nnx.Param(
           self.kernel_init(
               self.rngs.params(),
@@ -10434,7 +10455,9 @@ class RoutedMoE(nnx.Module):
 
     checkpoint_kwargs = _get_te_moe_checkpoint_kwargs(te_moe.moe)
     cudnn_gmm_fusion_kwargs = _get_te_moe_cudnn_gmm_fusion_kwargs(self.config.te_moe_disable_cudnn_gmm_fusion)
-    weight_layout_kwargs = _get_te_moe_weight_layout_kwargs(te_moe.moe)
+    weight_layout_kwargs = _get_te_moe_weight_layout_kwargs(
+        te_moe.moe, getattr(self.config, "te_moe_cudnn_native_weight_layout", False)
+    )
 
     # Older TE versions take the router arguments directly and do not return expert counts.
     supports_router_info = hasattr(te_moe, "RouterComputationInfo")
@@ -10738,7 +10761,8 @@ class RoutedMoE(nnx.Module):
             input_ids=input_ids,
         )
       gate_kernel = jnp.asarray(self.gate.kernel[...], self.dtype)
-      wi_kernel = jnp.asarray(self.wi[...], self.dtype)
+      wi_param = self.wi_cudnn_native if getattr(cfg, "te_moe_cudnn_native_weight_layout", False) else self.wi
+      wi_kernel = jnp.asarray(wi_param[...], self.dtype)
       wo_kernel = jnp.asarray(self.wo[...], self.dtype)
       if self.per_expert_scale is not None:
         wo_kernel = wo_kernel * jnp.asarray(self.per_expert_scale[...], self.dtype)[:, None, None]

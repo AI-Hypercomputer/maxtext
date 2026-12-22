@@ -28,6 +28,7 @@ _UNSUPPORTED_BOOL_OFF_MOE_FIELDS: tuple[str, ...] = (
     "use_te_grouped_gemm",
     "te_moe_block",
     "te_moe_disable_cudnn_gmm_fusion",
+    "te_moe_cudnn_native_weight_layout",
     "te_moe_quantize_before_fsdp_all_gather",
     "fp8_moe",
     "fp8_moe_fake_quant",

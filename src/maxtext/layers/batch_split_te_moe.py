@@ -328,6 +328,16 @@ def _get_min_device_compute_capability() -> int | None:
     return None
 
 
+def _native_fc1_layout(m) -> bool:
+  """Whether the FC1 weight is stored in cuDNN's native [E, 2N, K] layout (`te_moe_cudnn_native_weight_layout`)."""
+  return bool(getattr(m.config, "te_moe_cudnn_native_weight_layout", False))
+
+
+def _fc1_param(m):
+  """The FC1 parameter: `wi` ([E, K, 2N], gate|up) or `wi_cudnn_native` ([E, 2N, K], gate/up in 32-row blocks)."""
+  return m.wi_cudnn_native if _native_fc1_layout(m) else m.wi
+
+
 def _should_use_cudnn_glu_fusion(
     m,
     *,
@@ -346,7 +356,9 @@ def _should_use_cudnn_glu_fusion(
     return False
   if has_fc1_bias:
     return False
-  if len(wi_shape) != 3 or wi_shape[1] != hidden or wi_shape[2] % 64 != 0:
+  native = _native_fc1_layout(m)
+  k_axis, gated_axis = (2, 1) if native else (1, 2)
+  if len(wi_shape) != 3 or wi_shape[k_axis] != hidden or wi_shape[gated_axis] % 64 != 0:
     return False
   if jnp.dtype(compute_dtype) not in (jnp.bfloat16, jnp.float16):
     return False
@@ -550,16 +562,21 @@ def _prepare_fc1_weight(
     quantizer,
     *,
     use_cudnn_fusion: bool,
+    native_layout: bool,
     quant_before_fsdp_ag: bool,
     fsdp_axis: str | None,
     fsdp_size: int,
     sharded_axis: int | None,
 ):
-  """Quantizes standard [E, K, 2N] FC1 weights and runs optional MXFP8 FSDP AG."""
+  """Quantizes FC1 weights and runs optional MXFP8 FSDP AG.
+
+  Standard [E, K, 2N] (gate|up) storage is packed into 32-col gate/up pairs for the fused cuDNN GLU. Native
+  [E, 2N, K] storage is already the fused kernel's operand (it is only used with the fused GLU).
+  """
   from transformer_engine.jax import cpp_extensions as tex  # pylint: disable=import-outside-toplevel
 
-  convert_after_gather = use_cudnn_fusion and quant_before_fsdp_ag and sharded_axis == 2
-  if use_cudnn_fusion and not convert_after_gather:
+  convert_after_gather = use_cudnn_fusion and not native_layout and quant_before_fsdp_ag and sharded_axis == 2
+  if use_cudnn_fusion and not native_layout and not convert_after_gather:
     gate, up = jnp.split(wi, 2, axis=-1)
     wi = tex.pack_gated_activation_pair(gate, up)
 
@@ -945,6 +962,7 @@ def _ffn_fwd_per_shard(
     num_local_experts: int,
     activation_type: str,
     use_cudnn_jax_fusion: bool,
+    native_layout: bool,
     quant_before_fsdp_ag: bool,
     fsdp_axis: str | None,
     fsdp_size: int,
@@ -980,6 +998,7 @@ def _ffn_fwd_per_shard(
       wi,
       fc1_qs.kernel,
       use_cudnn_fusion=use_cudnn_jax_fusion,
+      native_layout=native_layout,
       quant_before_fsdp_ag=quant_before_fsdp_ag,
       fsdp_axis=fsdp_axis,
       fsdp_size=fsdp_size,
@@ -988,7 +1007,8 @@ def _ffn_fwd_per_shard(
 
   if use_cudnn_jax_fusion:
     casted_x_lhs = casted_sorted_x.get_tensor(usage=TensorUsage.LHS)
-    casted_wi_rhs = casted_wi.get_tensor(usage=TensorUsage.RHS)
+    # Native storage quantized along K is already the kernel's [E, 2N, K] operand (rowwise, the LHS form).
+    casted_wi_rhs = casted_wi.get_tensor(usage=TensorUsage.LHS if native_layout else TensorUsage.RHS)
     combined = casted_wi_rhs.data.size // (num_local_experts * hidden)
     padded_offsets = jnp.cumsum(group_sizes, dtype=jnp.int32)
     prob = recv_w_flat[:, None, None]
@@ -1000,7 +1020,11 @@ def _ffn_fwd_per_shard(
         intermediate_scale_col,
     ) = tex.grouped_gemm_glu(
         casted_x_lhs.data.reshape(sorted_x.shape[0], hidden, 1),
-        casted_wi_rhs.data.reshape(num_local_experts, hidden, combined).transpose(0, 2, 1),
+        (
+            casted_wi_rhs.data.reshape(num_local_experts, combined, hidden)
+            if native_layout
+            else casted_wi_rhs.data.reshape(num_local_experts, hidden, combined).transpose(0, 2, 1)
+        ),
         casted_x_lhs.scale_inv,
         casted_wi_rhs.scale_inv,
         padded_offsets,
@@ -1074,7 +1098,7 @@ def _ffn_fwd_per_shard(
 
   residuals = (
       casted_sorted_x.get_tensor(usage=TensorUsage.LHS_TRANS).checkpoint(fc1_qs.x),
-      casted_wi.get_tensor(usage=TensorUsage.RHS_TRANS).checkpoint(fc1_qs.kernel),
+      casted_wi.get_tensor(usage=TensorUsage.RHS if native_layout else TensorUsage.RHS_TRANS).checkpoint(fc1_qs.kernel),
       combined_out if use_cudnn_jax_fusion else gate_proj_out,
       up_proj_out,
       casted_intermediate.get_tensor(usage=TensorUsage.LHS_TRANS).checkpoint(fc2_qs.x),
@@ -1099,6 +1123,7 @@ def _ffn_bwd_per_shard(
     activation_type: str,
     has_bias: bool,
     use_cudnn_jax_fusion: bool,
+    native_layout: bool,
 ):
   """Single-shard grouped FFN backward mirror of `_ffn_fwd_per_shard`."""
   from transformer_engine.jax import cpp_extensions as tex  # pylint: disable=import-outside-toplevel
@@ -1181,14 +1206,22 @@ def _ffn_bwd_per_shard(
   d_sorted_x = tex.grouped_gemm(
       casted_d_combined.get_tensor(usage=TensorUsage.LHS),
       casted_wi_rhs_trans,
-      contracting_dims=((1,), (2,)),
+      contracting_dims=((1,), (1 if native_layout else 2,)),
   )
-  d_wi = tex.grouped_gemm(
-      casted_sorted_x_lhs_trans,
-      casted_d_combined.get_tensor(usage=TensorUsage.RHS),
-      contracting_dims=((0,), (0,)),
-  )
-  if use_cudnn_jax_fusion:
+  if native_layout:
+    # dY^T @ X directly produces the native [E, 2N, K] gradient, without a transpose or repack.
+    d_wi = tex.grouped_gemm(
+        casted_d_combined.get_tensor(usage=TensorUsage.LHS_TRANS),
+        casted_sorted_x_lhs_trans,
+        contracting_dims=((0,), (0,)),
+    )
+  else:
+    d_wi = tex.grouped_gemm(
+        casted_sorted_x_lhs_trans,
+        casted_d_combined.get_tensor(usage=TensorUsage.RHS),
+        contracting_dims=((0,), (0,)),
+    )
+  if use_cudnn_jax_fusion and not native_layout:
     d_wi_gate, d_wi_up = tex.unpack_gated_activation_pair(d_wi)
     d_wi = jnp.concatenate([d_wi_gate, d_wi_up], axis=-1)
 
@@ -1422,7 +1455,7 @@ def _expert_weight_plans(
   """Resolves the expert weights (with `per_expert_scale` folded into `wo`) and their FFN shard plans."""
   mesh = layout["mesh"]
   shard_mode = m.config.shard_mode
-  wi_param = m.wi[...]
+  wi_param = _fc1_param(m)[...]
   wo_param = m.wo[...]
   if m.per_expert_scale is not None:
     scale = jnp.asarray(m.per_expert_scale[...], wo_param.dtype)
@@ -1593,6 +1626,7 @@ def experts(
   wi_1_bias = jnp.asarray(m.wi_1_bias[...], compute_dtype) if has_bias else None
   wo_bias = jnp.asarray(m.wo_bias[...], compute_dtype) if has_bias else None
 
+  native_layout = _native_fc1_layout(m)
   use_cudnn_jax_fusion = _should_use_cudnn_glu_fusion(
       m,
       hidden=hidden,
@@ -1602,6 +1636,12 @@ def experts(
       has_fc1_bias=has_bias,
       quantizer_sets=quantizer_sets,
   )
+  if native_layout and not use_cudnn_jax_fusion:
+    raise ValueError(
+        "te_moe_cudnn_native_weight_layout=True requires the fused cuDNN GLU, which is unavailable here (it needs"
+        " SiLU/SiTU, MXFP8 grouped quantizers, a BF16/FP16 compute dtype, SM100 or newer and a cuDNN Frontend with"
+        " the JAX grouped GLU)."
+    )
 
   # Checkpoint dispatched activations before the custom_vjp so `batch_split`'s
   # `preserve_named_inputs={"te_moe_dispatch_remat_location"}` enables
@@ -1673,6 +1713,7 @@ def experts(
           num_local_experts=num_local_experts,
           activation_type=activation_type,
           use_cudnn_jax_fusion=use_cudnn_jax_fusion,
+          native_layout=native_layout,
           quant_before_fsdp_ag=quant_before_fsdp_ag,
           fsdp_axis=fsdp_axis,
           fsdp_size=layout["fsdp_size"],
@@ -1737,6 +1778,7 @@ def experts(
           activation_type=activation_type,
           has_bias=has_bias,
           use_cudnn_jax_fusion=use_cudnn_jax_fusion,
+          native_layout=native_layout,
       )
       if use_carriers:
         # Fold the other microbatch's unreduced partial in before the single reduction.
@@ -1838,7 +1880,7 @@ def experts(
       te_recv_capacity=route_ag.recv_capacity,
   )
   if return_wgrad_hooks:
-    hooks = ((m.wi[...], carriers[0]), (m.wo[...], carriers[1])) if use_carriers else ()
+    hooks = ((_fc1_param(m)[...], carriers[0]), (m.wo[...], carriers[1])) if use_carriers else ()
     return expert_outputs, None, aux, hooks
   return expert_outputs, None, aux
 
