@@ -419,5 +419,113 @@ class QuantizeFp4KmajorTest(unittest.TestCase):
       vllm_torch_layout.quantize_fp4_kmajor(jnp.zeros((1, 96, 8)), 64)
 
 
+class Qwen35VllmTorchLayoutFp8TrainerFp4RolloutTest(unittest.TestCase):
+  """FP8 fake-quant trainer (moe_weight_block_size=None) feeding an FP4 sampler with MOE_REQUANTIZE_BLOCK_SIZE=256.
+
+  `moe_fake_quant_dtype='fp8'` (required by `moe_fp8_native_fwd`) rejects any `moe_weight_block_size`, so the rollout's
+  FP4 K-block comes from `rollout_moe_weight_block_size`. Uses H=512 and I=256 so block 256 divides both K dims.
+  """
+
+  EMB = 512
+  MOE_DIM = 256  # Already a multiple of 128: no [gate | pad | up | pad] padding.
+  BLOCK = 256
+
+  @classmethod
+  def _make_config(cls, **overrides):
+    """Tiny qwen3_5 config with an FP8 fake-quant trainer and an FP4 rollout."""
+    kwargs = {
+        "run_name": "qwen35_vllm_torch_fp8_trainer_test",
+        "enable_checkpointing": False,
+        "log_config": False,
+        "skip_jax_distributed_system": True,
+        "override_model_config": True,
+        "model_name": "qwen3.5-35b-a3b",
+        "base_num_decoder_layers": NUM_LAYERS,
+        "num_experts": NUM_EXPERTS,
+        "num_experts_per_tok": 2,
+        "base_emb_dim": cls.EMB,
+        "base_num_query_heads": 2,
+        "base_num_kv_heads": 2,
+        "head_dim": 32,
+        "base_mlp_dim": cls.MOE_DIM,
+        "base_moe_mlp_dim": cls.MOE_DIM,
+        "gdn_key_head_dim": 16,
+        "gdn_value_head_dim": 16,
+        "gdn_num_key_heads": 2,
+        "gdn_num_value_heads": 2,
+        "gdn_chunk_size": 4,
+        "use_mrope": False,
+        "vocab_size": 128,
+        "max_target_length": 16,
+        "max_prefill_predict_length": 16,
+        "per_device_batch_size": 1.0,
+        "weight_dtype": "float32",
+        "megablox": False,
+        "rollout_backend": "vllm_torch",
+        "moe_fake_quant_dtype": "fp8",
+        "rollout_moe_dtype": "fp4",
+    }
+    kwargs.update(overrides)
+    return pyconfig.initialize([sys.argv[0], get_test_config_path()], **kwargs)
+
+  @classmethod
+  def setUpClass(cls):
+    """Builds the H=512 / I=256 qwen3_5 model once for the class."""
+    super().setUpClass()
+    cls.cfg = cls._make_config(rollout_moe_weight_block_size=cls.BLOCK)
+    mesh = Mesh(maxtext_utils.create_device_mesh(cls.cfg), cls.cfg.mesh_axes)
+    rngs = maxtext_utils_nnx.create_nnx_rngs(cls.cfg, rng_key=jax.random.PRNGKey(0))
+    with nn_partitioning.axis_rules(cls.cfg.logical_axis_rules):
+      model = model_creation_utils.from_config(cls.cfg, mesh=mesh, rngs=rngs, model_mode=ctypes.MODEL_MODE_TRAIN)
+    cls.mesh = mesh
+    cls.state = nnx.state(model, nnx.Param)
+
+  @classmethod
+  def _convert(cls, cfg):
+    out = vllm_torch_layout.Qwen35VllmTorchLayout(cfg, cls.mesh, 1).convert(cls.state)
+    return {".".join(k): v for k, v in flatten_dict(out).items()}
+
+  def test_config_keeps_trainer_per_channel(self):
+    """The trainer stays per-channel while the layout uses the rollout block."""
+    self.assertTrue(self.cfg.fp8_moe_fake_quant)
+    self.assertIsNone(self.cfg.moe_weight_block_size)
+    self.assertEqual(self.cfg.rollout_moe_weight_block_size, self.BLOCK)
+    layout = vllm_torch_layout.Qwen35VllmTorchLayout(self.cfg, self.mesh, 1)
+    self.assertEqual(layout.moe_block_size, self.BLOCK)
+
+  def test_fp4_block_256_shapes_and_bytes_match_vllm_torchtpu_requant(self):
+    out = self._convert(self.cfg)
+    bf16 = self._convert(self._make_config(moe_fake_quant_dtype="bf16", rollout_moe_dtype="bf16"))
+    for layer in range(NUM_LAYERS):
+      p = f"model.layers.{layer}.{_ROUTED}"
+      self.assertEqual(out[p + "w13_weight"].dtype, jnp.float4_e2m1fn)
+      self.assertEqual(out[p + "w13_weight"].shape, (NUM_EXPERTS, self.EMB, 2 * self.MOE_DIM))
+      self.assertEqual(out[p + "w13_weight_scale_inv"].shape, (NUM_EXPERTS, self.EMB // self.BLOCK, 1, 2 * self.MOE_DIM))
+      self.assertEqual(out[p + "w2_weight"].shape, (NUM_EXPERTS, self.MOE_DIM, self.EMB))
+      self.assertEqual(out[p + "w2_weight_scale_inv"].shape, (NUM_EXPERTS, self.MOE_DIM // self.BLOCK, 1, self.EMB))
+      for name in ("w13", "w2"):
+        # The sampler's own on-load requant (MOE_REQUANTIZE_BLOCK_SIZE=256) of the same bf16 expert weights.
+        w_kn = jnp.asarray(np.asarray(bf16[p + f"{name}_weight"], np.float32))
+        ref_q, ref_s = _vllm_torchtpu_quantize_to_native_fp4_kmajor(w_kn, self.BLOCK)
+        np.testing.assert_array_equal(_bits(out[p + f"{name}_weight"]), _bits(ref_q), err_msg=f"{p}{name}")
+        np.testing.assert_array_equal(
+            np.asarray(out[p + f"{name}_weight_scale_inv"]).view(np.uint32),
+            np.asarray(ref_s).view(np.uint32),
+            err_msg=f"{p}{name} scale",
+        )
+
+  def test_without_rollout_block_falls_back_to_per_channel(self):
+    """Without rollout_moe_weight_block_size the FP8 trainer can only export per-channel FP4 (one K block)."""
+    out = self._convert(self._make_config())
+    p = f"model.layers.0.{_ROUTED}"
+    self.assertEqual(out[p + "w13_weight_scale_inv"].shape[1], 1)
+    self.assertEqual(out[p + "w2_weight_scale_inv"].shape[1], 1)
+
+  def test_moe_weight_block_size_still_rejected_with_fp8_fake_quant(self):
+    """The trainer-side block size stays incompatible with FP8 fake quant."""
+    with self.assertRaisesRegex(ValueError, "moe_fake_quant_dtype='fp8'"):
+      self._make_config(moe_weight_block_size=self.BLOCK)
+
+
 if __name__ == "__main__":
   unittest.main()

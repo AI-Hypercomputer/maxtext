@@ -77,8 +77,11 @@ vllm-torchtpu's FP4 MoE requantization (``MOE_REQUANTIZE_WEIGHT_DTYPE=fp4``,
   zero-padded to ``I_al``).
 * ``mlp.experts.routed_experts.w2_weight_scale_inv`` float32 ``[E, I_al // B, 1, H]``.
 
-``B`` is ``moe_weight_block_size``, which must equal the sampler's
-``MOE_REQUANTIZE_BLOCK_SIZE``, or the whole K (per-channel scales) when unset. The
+``B`` is ``rollout_moe_weight_block_size`` (falling back to ``moe_weight_block_size``;
+see ``weight_converter.rollout_moe_weight_block_size``), which must equal the sampler's
+``MOE_REQUANTIZE_BLOCK_SIZE``, or the whole K (per-channel scales) when both are unset. The
+rollout block is separate so a trainer whose own MoE quantization must stay per-channel
+(``moe_fake_quant_dtype=fp8`` / ``moe_fp8_native_fwd``) can still feed a K-blocked FP4 sampler. The
 quantizer is MaxText's ``quantize_weight_per_channel``, whose FP4 path is byte-identical
 to vllm-torchtpu's ``quantize_to_native_fp4_kmajor`` (see ``quantize_fp4_kmajor``). The
 4-bit leaves are packed two per byte into a ``float8_e4m3fnuz`` carrier by Tunix's Raiden
@@ -106,6 +109,7 @@ import jax.numpy as jnp
 from flax.traverse_util import flatten_dict, unflatten_dict
 from jax.sharding import NamedSharding, PartitionSpec as P
 
+from maxtext.integration.vllm.weight_converter import rollout_moe_weight_block_size
 from maxtext.layers import quantizations
 
 logger = logging.getLogger(__name__)
@@ -261,7 +265,7 @@ class Qwen35VllmTorchLayout:
       raise NotImplementedError(
           f"rollout_backend=vllm_torch supports rollout_moe_dtype bf16, fp8 or fp4, not {moe_dtype}."
       )
-    self.moe_block_size = config.moe_weight_block_size
+    self.moe_block_size = rollout_moe_weight_block_size(config)
     self.name_prefix = config.vllm_torch_param_prefix
 
   # ---------------------------------------------------------------- sharding

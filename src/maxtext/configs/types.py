@@ -6248,8 +6248,8 @@ class VLLM(BaseModel):
       MoEQuantDtype.BF16,
       description=(
           "Dtype the WeightConverter quantizes the routed-MoE expert weights to for the rollout: 'bf16' (none), 'fp8' or "
-          "'fp4' (see moe_quant_dtype). With rollout_backend='vllm_torch', moe_weight_block_size must equal the "
-          "sampler's MOE_REQUANTIZE_BLOCK_SIZE."
+          "'fp4' (see moe_quant_dtype). With rollout_backend='vllm_torch', rollout_moe_weight_block_size (else "
+          "moe_weight_block_size) must equal the sampler's MOE_REQUANTIZE_BLOCK_SIZE."
       ),
   )
   rollout_fp8_moe: bool = Field(False, description="Alias of rollout_moe_dtype='fp8'.")

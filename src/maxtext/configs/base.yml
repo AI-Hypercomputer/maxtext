@@ -2126,7 +2126,8 @@ use_raiden_ffi: null
 # Weight load format for vLLM in converter validation
 vllm_load_format: "dummy"
 # Dtype the rollout's routed-MoE expert weights are quantized to during weight sync ("bf16" = off, "fp8", "fp4").
-# rollout_backend=vllm_torch: moe_weight_block_size must equal the sampler's MOE_REQUANTIZE_BLOCK_SIZE.
+# rollout_backend=vllm_torch: rollout_moe_weight_block_size (else moe_weight_block_size) must equal the sampler's
+# MOE_REQUANTIZE_BLOCK_SIZE.
 rollout_moe_dtype: "bf16"
 # rollout_backend=vllm_torch: prefix for published vLLM parameter names (e.g. "language_model.")
 vllm_torch_param_prefix: ""
