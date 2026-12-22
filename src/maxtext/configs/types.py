@@ -1750,6 +1750,10 @@ class MoEGeneral(BaseModel):
   _default_moe_quant_dtypes = field_validator("moe_quant_dtype", "moe_fake_quant_dtype", mode="before")(
       _moe_quant_dtype_or_bf16
   )
+  moe_lhs_fake_quant_block_size: None | PositiveInt = Field(
+      None,
+      description="K-dim block size for FP8 fake-quant of routed-MoE LHS activations.",
+  )
   moe_weight_block_size: None | PositiveInt = Field(
       None,
       description=(

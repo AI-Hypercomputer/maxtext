@@ -1383,6 +1383,26 @@ def fp8_fake_quant_hoist_mode(config) -> str:
   return "" if mode == "off" else mode
 
 
+def _fake_quantize_moe_lhs_blockwise(inputs: jax.Array, block_size: int) -> jax.Array:
+  """STE blockwise FP8 E4M3 fake quantization along the last (K) dimension."""
+  k_dim = inputs.shape[-1]
+  if k_dim % block_size != 0:
+    raise ValueError(
+        f"MoE LHS contracting dim {k_dim} must be divisible by moe_lhs_fake_quant_block_size {block_size}."
+    )
+  qmax = float(jnp.finfo(jnp.float8_e4m3fn).max)
+  x_f32 = inputs.astype(jnp.float32).reshape(*inputs.shape[:-1], k_dim // block_size, block_size)
+  amax = jnp.max(jnp.abs(x_f32), axis=-1, keepdims=True)
+  scale = amax * jnp.float32(1.0 / qmax)
+  safe_scale = jnp.where(scale == 0, jnp.float32(1.0), scale)
+  scale_inv = jnp.where(scale == 0, jnp.float32(0.0), jnp.float32(1.0) / safe_scale)
+  q = jnp.clip(x_f32 * scale_inv, -qmax, qmax).astype(jnp.float8_e4m3fn)
+  q = jax.lax.optimization_barrier(q)
+  x_q = (q.astype(jnp.float32) * scale).reshape(inputs.shape).astype(inputs.dtype)
+  x_q = jax.lax.stop_gradient(x_q)
+  return x_q + (inputs - jax.lax.stop_gradient(inputs))
+
+
 # Hoist modes that all-gather float8_e4m3fn weight codes instead of the bf16 fake-quantized weights.
 FP8_GATHER_MODES = ("gather8", "gather8_vmem")
 
@@ -5515,6 +5535,9 @@ class RoutedMoE(nnx.Module):
         partial_sum = jnp.pad(partial_sum, ((0, padding_amount),) + ((0, 0),) * (partial_sum.ndim - 1))
       if not isinstance(inputs, qpl.QArray):
         inputs = inputs.astype(self.dtype)
+        lhs_fq_bs = getattr(self.config, "moe_lhs_fake_quant_block_size", None)
+        if lhs_fq_bs is not None:
+          inputs = _fake_quantize_moe_lhs_blockwise(inputs, lhs_fq_bs)
       if not is_native_kernel:
         kernel = kernel.astype(self.dtype)
       lhs_quantize_dtype, rhs_quantize_dtype = get_quantization_dtypes()

@@ -364,6 +364,8 @@ moe_fp8_fake_quant_hoist: "off"
 moe_fp8_native_fwd: false
 # K-dimension block size for MoE weight quantization scales; null keeps per-channel scales.
 moe_weight_block_size: null
+# K-dimension block size for STE FP8 E4M3 fake quantization of routed-MoE LHS activations; null disables it.
+moe_lhs_fake_quant_block_size: null
 # false: routed experts keep their activations unquantized in the fused MoE kernel (W8A16 / W4A16 with
 # float32 accumulation, tpu-inference fused_moe_func quantize_lhs=False) instead of dynamic per-row FP8.
 fused_moe_quantize_lhs: true
