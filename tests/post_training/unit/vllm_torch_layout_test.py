@@ -362,6 +362,57 @@ class Qwen35VllmTorchLayoutTest(unittest.TestCase):
     self.assertTrue(all(k.startswith("language_model.") for k in out))
     self.assertIn("language_model.model.layers.0.mlp.experts.routed_experts.w13_weight_scale_inv", out)
 
+  def test_mtp_export_bf16_fp8_fp4(self):
+    cfg_bf16 = self._make_config(mtp_num_layers=1)
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg_bf16), cfg_bf16.mesh_axes)
+    rngs = maxtext_utils_nnx.create_nnx_rngs(cfg_bf16, rng_key=jax.random.PRNGKey(7))
+    with nn_partitioning.axis_rules(cfg_bf16.logical_axis_rules):
+      model = model_creation_utils.from_config(cfg_bf16, mesh=mesh, rngs=rngs, model_mode=ctypes.MODEL_MODE_TRAIN)
+    mtp_state = nnx.state(model, nnx.Param)
+
+    def _conv(cfg):
+      nested = vllm_torch_layout.convert_for_vllm_torch(mtp_state, cfg, mesh, sampler_tp=2)
+      return {".".join(k): v for k, v in flatten_dict(nested).items()}
+
+    # BF16: 4 top-level mtp.* + 12 mtp.layers.0.* (2 norms + gate + 2 routed + 3 shared + 4 attn) = 16
+    bf16_out = _conv(cfg_bf16)
+    mtp_bf16 = {k: v for k, v in bf16_out.items() if k.startswith("mtp.")}
+    self.assertEqual(len(mtp_bf16), 16, msg=sorted(mtp_bf16))
+    self.assertEqual(tuple(mtp_bf16["mtp.pre_fc_norm_embedding.weight"].shape), (EMB,))
+    self.assertEqual(tuple(mtp_bf16["mtp.pre_fc_norm_hidden.weight"].shape), (EMB,))
+    self.assertEqual(tuple(mtp_bf16["mtp.norm.weight"].shape), (EMB,))
+    self.assertEqual(tuple(mtp_bf16["mtp.fc.weight"].shape), (2 * EMB, EMB))
+    self.assertEqual(mtp_bf16["mtp.fc.weight"].dtype, jnp.bfloat16)
+    self.assertEqual(tuple(mtp_bf16["mtp.layers.0." + _ROUTED + "w13_weight"].shape), (NUM_EXPERTS, EMB, 2 * MOE_DIM))
+    self.assertEqual(tuple(mtp_bf16["mtp.layers.0." + _ROUTED + "w2_weight"].shape), (NUM_EXPERTS, MOE_DIM, EMB))
+
+    # FP4 & FP8: +2 scale_inv tensors -> 18 mtp.* tensors, matching reference quantizer bitwise
+    for dtype, block, ref_fn in (
+        ("fp4", 64, lambda w: _vllm_torchtpu_quantize_to_native_fp4_kmajor(w, 64)),
+        ("fp8", None, lambda w: _vllm_torchtpu_quantize_tensor_fp8(np.asarray(w, np.float32).transpose(0, 2, 1), None)),
+    ):
+      with self.subTest(dtype=dtype):
+        cfg_q = self._make_config(mtp_num_layers=1, rollout_moe_dtype=dtype, moe_weight_block_size=block)
+        q_out = _conv(cfg_q)
+        mtp_q = {k: v for k, v in q_out.items() if k.startswith("mtp.")}
+        self.assertEqual(len(mtp_q), 18, msg=sorted(mtp_q))
+        w13_q = mtp_q["mtp.layers.0." + _ROUTED + "w13_weight"]
+        w13_s = mtp_q["mtp.layers.0." + _ROUTED + "w13_weight_scale_inv"]
+        self.assertEqual(tuple(w13_q.shape), (NUM_EXPERTS, EMB, 2 * MOE_DIM_ALIGNED))
+        self.assertEqual(w13_s.dtype, jnp.float32)
+        # Verify padded BF16 MTP expert matches reference quantizer bitwise
+        w13_bf16 = np.asarray(mtp_bf16["mtp.layers.0." + _ROUTED + "w13_weight"])
+        w2_bf16 = np.asarray(mtp_bf16["mtp.layers.0." + _ROUTED + "w2_weight"])
+        w13_pad_nk, _ = _vllm_torchtpu_pad_w13_w2(w13_bf16.transpose(0, 2, 1), w2_bf16.transpose(0, 2, 1))
+        rq, rs = ref_fn(jnp.asarray(w13_pad_nk.transpose(0, 2, 1), jnp.bfloat16))
+        np.testing.assert_array_equal(_bits(w13_q), _bits(rq))
+        np.testing.assert_array_equal(np.asarray(w13_s).view(np.uint32), np.asarray(rs).view(np.uint32))
+
+    # Prefix propagation applies to mtp.* keys too
+    pref_out = _conv(self._make_config(mtp_num_layers=1, rollout_moe_dtype="fp4", vllm_torch_param_prefix="lm."))
+    self.assertIn("lm.mtp.fc.weight", pref_out)
+    self.assertIn("lm.mtp.layers.0." + _ROUTED + "w13_weight_scale_inv", pref_out)
+
 
 class QuantizeFp8KmajorTest(unittest.TestCase):
   """quantize_fp8_kmajor is bit-identical to vllm-torchtpu's quantize_tensor, including zero blocks."""
