@@ -6032,6 +6032,10 @@ class MultimodalGeneral(BaseModel):
 
   use_multimodal: bool = Field(False, description="Enable multimodal capabilities.")
   attention_for_vit: str = Field("dot_product", description="The attention algorithm to use for vision encoder.")
+  use_clipped_linears_for_vit: bool = Field(
+      False,
+      description="Gemma 4 E2B/E4B: clamp the vision projections with the clip bounds of the checkpoint.",
+  )
   vision_encoder_block: VisionEncoderBlockType = Field(
       VisionEncoderBlockType.NONE,
       description="The style of VisionEncoderBlock to use (e.g., 'gemma3', 'llama4').",
@@ -11624,10 +11628,16 @@ class MaxTextConfig(
           f"{self.model_name} requires scan_layers=False (per-layer KV sharing is incompatible with scanned layers)."
       )
     if self.use_multimodal:
-      # Gemma 4 small (E2B / E4B) only supports text for now; multimodal
-      # support is pending clipped-linears in the vision encoder.
       if self.model_name in ("gemma4-e2b", "gemma4-e4b"):
-        raise ValueError(f"Multimodal is not yet supported for {self.model_name}; only text inputs are supported.")
+        if not self.use_clipped_linears_for_vit:
+          raise ValueError(f"Multimodal for {self.model_name} requires use_clipped_linears_for_vit=True.")
+
+        # Every projection has its own clip bounds, so projections cannot be fused.
+        if self.fused_qkv:
+          raise ValueError(f"Multimodal for {self.model_name} requires fused_qkv=False.")
+        if self.fused_mlp:
+          raise ValueError(f"Multimodal for {self.model_name} requires fused_mlp=False.")
+
       if self.model_name == "gemma4-12b":
         raise ValueError("Multimodal is not yet supported for gemma4-12b; only text inputs are supported.")
       valid_mm_models = (
@@ -11636,6 +11646,8 @@ class MaxTextConfig(
           "gemma3-27b",
           "gemma4-26b",
           "gemma4-31b",
+          "gemma4-e2b",
+          "gemma4-e4b",
           "llama4-17b-16e",
           "llama4-17b-128e",
           "qwen3-omni-30b-a3b",

@@ -1454,6 +1454,16 @@ def _resolve_pretrained_restore_checkpointer_and_metadata(
   return ckptr, metadata
 
 
+def validate_loaded_weights(model: nnx.Module) -> None:
+  """Runs `validate_loaded_weights()` of every submodule that defines it; call it after weights were loaded."""
+  for path, module in nnx.iter_graph(model):
+    if isinstance(module, nnx.Module) and hasattr(module, "validate_loaded_weights"):
+      try:
+        module.validate_loaded_weights()
+      except ValueError as e:
+        raise ValueError(f"{'/'.join(map(str, path))}: {e}") from e
+
+
 # pylint: disable=too-many-positional-arguments
 def _adjust_target_for_moe_fusion(target, meta_tree, is_nnx, use_value_wrapper=True):
   """Splits fused `wi` / 3D `wi_scale` targets back into `wi_0`/`wi_1` (+ scales) for unfused Orbax restore."""
@@ -1893,6 +1903,9 @@ def from_pretrained(
             "(e.g. a scanned checkpoint loaded with scan_layers=False, or vice versa). "
             "Please ensure the checkpoint format matches the scan_layers setting."
         )
+
+    if loads_safetensors_dynamic or config.load_parameters_path:
+      validate_loaded_weights(model)
 
     if wrap_with_tunix_adapter:
       model = apply_tunix_adapter(model, config, tokenizer_pad_id)

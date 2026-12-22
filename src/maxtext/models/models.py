@@ -225,6 +225,7 @@ class Transformer(nnx.Module):
       encoder_images: jax.Array | None = None,
       encoder_image_masks: jax.Array | None = None,
       encoder_image_grids: jax.Array | None = None,
+      encoder_image_position_ids: jax.Array | None = None,
       encoder_videos: jax.Array | None = None,
       encoder_video_masks: jax.Array | None = None,
       encoder_video_grid_thw: jax.Array | None = None,
@@ -284,6 +285,7 @@ class Transformer(nnx.Module):
         encoder_images=encoder_images,
         encoder_image_masks=encoder_image_masks,
         encoder_image_grids=encoder_image_grids,
+        encoder_image_position_ids=encoder_image_position_ids,
         encoder_videos=encoder_videos,
         encoder_video_masks=encoder_video_masks,
         encoder_video_grid_thw=encoder_video_grid_thw,
@@ -385,6 +387,7 @@ class Transformer(nnx.Module):
       encoder_images: jax.Array | None = None,
       encoder_image_masks: jax.Array | None = None,
       encoder_image_grids: jax.Array | None = None,
+      encoder_image_position_ids: jax.Array | None = None,
       encoder_videos: jax.Array | None = None,
       encoder_video_masks: jax.Array | None = None,
       encoder_video_grid_thw: jax.Array | None = None,
@@ -411,7 +414,10 @@ class Transformer(nnx.Module):
           input_masks=encoder_image_masks,
           deterministic=not enable_dropout,
           image_grids=encoder_image_grids,
+          image_position_ids=encoder_image_position_ids,
       )
+      if encoder_image_position_ids is not None:
+        encoder_image_masks = self.vision_encoder.image_token_mask(encoder_image_position_ids)
       bidirectional_mask_image = mm_processor.get_bidirectional_mask_vision(
           self.config, decoder_input_tokens, is_video=False
       )
