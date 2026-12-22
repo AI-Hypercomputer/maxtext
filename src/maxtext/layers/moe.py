@@ -4832,7 +4832,6 @@ class RoutedMoE(nnx.Module):
             unsort_intermediate,
             (self.num_experts_per_tok, num_combine_tokens, -1),
         )
-        einsum_subscripts = "KBE,KB -> BE"
       else:
         unsort_intermediate = _sort_activations(
             intermediate,
@@ -4845,21 +4844,40 @@ class RoutedMoE(nnx.Module):
             unsort_intermediate,
             (reshaped_weights.shape[0], self.num_experts_per_tok, -1),
         )
-        einsum_subscripts = "BKE,BK -> BE"
       with jax.named_scope("weight_sum"):
-        matmul_precision = jax.lax.Precision(self.config.matmul_precision)
         if self.config.decoder_block == ctypes.DecoderBlockType.LLAMA4:
           # For Llama4, combine using weights of 1 for selected experts
           reshaped_weights = jnp.ones_like(reshaped_weights)
         if self.config.float32_weight_sum:
           reshaped_intermediate = reshaped_intermediate.astype(jnp.float32)
           reshaped_weights = reshaped_weights.astype(jnp.float32)
-        output = jnp.einsum(
-            einsum_subscripts,
-            reshaped_intermediate,
-            reshaped_weights,
-            precision=matmul_precision,
-        )
+        if use_transposed_combine:
+          if 2 <= self.num_experts_per_tok <= 4:
+            # For narrow sublane extents (K in {2, 3, 4}), lower the transposed
+            # (K, B, E) top-k weighted sum directly as broadcast-multiply and a
+            # sum over K rather than a no-free-RHS-dim dot_general
+            # ("KBE,KB -> BE"). Emitting multiply + reduce directly avoids a
+            # post-layout dot strength-reduction and narrow-sublane reduce
+            # relayout tiling mismatch on TPU7x, while keeping K = 1 and K >= 5
+            # (including K = 8 under EP > 1 or FSDP prefetch) on einsum with
+            # config.matmul_precision.
+            output = jnp.sum(reshaped_intermediate * reshaped_weights[:, :, None], axis=0)
+          else:
+            matmul_precision = jax.lax.Precision(self.config.matmul_precision)
+            output = jnp.einsum(
+                "KBE,KB -> BE",
+                reshaped_intermediate,
+                reshaped_weights,
+                precision=matmul_precision,
+            )
+        else:
+          matmul_precision = jax.lax.Precision(self.config.matmul_precision)
+          output = jnp.einsum(
+              "BKE,BK -> BE",
+              reshaped_intermediate,
+              reshaped_weights,
+              precision=matmul_precision,
+          )
     return output.reshape(batch_size, sequence_length, -1).astype(self.dtype)
 
   @staticmethod
