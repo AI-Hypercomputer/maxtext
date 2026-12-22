@@ -504,12 +504,16 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
       output_gate_activation: str,
       chunk_inverse: str = "block_doubling",
       remat_chunks: bool = True,
+      kernel_backend: str = "auto",
       rngs: nnx.Rngs,
   ):
     if chunk_inverse not in ("solve", "block_doubling"):
       raise ValueError(f"Expected chunk_inverse in ('solve', 'block_doubling'), got {chunk_inverse!r}.")
+    if kernel_backend not in ("auto", "tokamax", "jax"):
+      raise ValueError(f"Expected kernel_backend in ('auto', 'tokamax', 'jax'), got {kernel_backend!r}.")
     self.emb_dim, self.chunk_size, self.chunk_inverse = emb_dim, chunk_size, chunk_inverse
     self.remat_chunks = bool(remat_chunks)
+    self.kernel_backend = kernel_backend
     self.num_k_heads, self.num_v_heads = num_k_heads, num_v_heads
     if num_v_heads % num_k_heads != 0:
       raise ValueError(f"num_v_heads ({num_v_heads}) must be divisible by num_k_heads ({num_k_heads}).")
@@ -620,7 +624,6 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
 
     b_proj = checkpoint_name(self.in_proj_b(hidden_states), "qkv_proj")
     a_proj = checkpoint_name(self.in_proj_a(hidden_states), "qkv_proj")
-    beta = jax.nn.sigmoid(b_proj)
     g = -jnp.exp(self.A_log[...].astype(jnp.float32)) * jax.nn.softplus(
         a_proj.astype(jnp.float32) + self.dt_bias[...].astype(jnp.float32)
     )
@@ -630,62 +633,94 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
     key = mixed_qkv[..., kd : kd * 2].reshape(b, s, self.num_k_heads, self.head_k_dim)
     value = mixed_qkv[..., kd * 2 :].reshape(b, s, self.num_v_heads, self.head_v_dim)
 
+    b_logits = b_proj
+    mask: jax.Array | None = None
     if attention_mask is not None or eff_seg is not None:
       mask = (attention_mask != 0) if eff_seg is None else (eff_seg != 0)
       key = jnp.where(mask[:, :, None, None], key, 0.0)
       value = jnp.where(mask[:, :, None, None], value, 0.0)
       g = jnp.where(mask[:, :, None], g, 0.0)
+      # -1024.0 is exact in fp16/bf16/fp32 and guarantees sigmoid(-1024.0) == 0.0 with zero grad on padded tokens.
+      b_logits = jnp.where(mask[:, :, None], b_proj, jnp.asarray(-1024.0, dtype=b_proj.dtype))
 
-    if s == 1 and initial_state is not None:
-      if self.num_v_heads // self.num_k_heads > 1:
-        rep = self.num_v_heads // self.num_k_heads
-        query, key = jnp.repeat(query, rep, axis=2), jnp.repeat(key, rep, axis=2)
-      core_attn_out, last_state = jax_recurrent_gated_delta_rule(
+    tokamax_out: jax.Array | None = None
+    if initial_state is None and not output_final_state and s > 1 and self.kernel_backend != "jax":
+      gdn_batch_axes = batch_axes
+      if not gdn_batch_axes and self.sharding is not None:
+        mesh = jax.sharding.get_abstract_mesh()
+        cand_batch = tuple(ax for ax in get_batch_mesh_axes(self.sharding) if ax in mesh.axis_names)
+        if cand_batch and not mesh.empty and b % math.prod(mesh.shape[ax] for ax in cand_batch) == 0:
+          gdn_batch_axes = cand_batch
+      tokamax_out = m3_kernels.gated_delta_net(
           query,
           key,
           value,
-          g=g,
-          beta=beta,
-          initial_state=initial_state,
-          output_final_state=output_final_state,
-          use_qk_l2norm_in_kernel=True,
-          segment_ids=eff_seg,
-      )
-    elif length_axes:
-      eff_remat = self.remat_chunks if remat_chunks is None else bool(remat_chunks)
-      core_attn_out, last_state = (
-          m3_kernels.context_parallel_chunk_gated_delta_rule(
-              query,
-              key,
-              value,
-              g=g,
-              beta=beta,
-              batch_axes=batch_axes,
-              length_axes=length_axes,
-              chunk_size=self.chunk_size,
-              use_qk_l2norm_in_kernel=True,
-              chunk_inverse=self.chunk_inverse,
-              segment_ids=eff_seg,
-              remat_chunks=eff_remat,
-          ),
-          None,
-      )
-    else:
-      eff_remat = self.remat_chunks if remat_chunks is None else bool(remat_chunks)
-      core_attn_out, last_state = jax_chunk_gated_delta_rule(
-          query,
-          key,
-          value,
-          g=g,
-          beta=beta,
+          g,
+          b_logits,
           chunk_size=self.chunk_size,
-          initial_state=initial_state,
-          output_final_state=output_final_state,
-          use_qk_l2norm_in_kernel=True,
-          chunk_inverse=self.chunk_inverse,
+          use_qk_l2norm=True,
+          batch_axes=gdn_batch_axes,
+          length_axes=length_axes,
           segment_ids=eff_seg,
-          remat_chunks=eff_remat,
+          backend=self.kernel_backend,
       )
+
+    if tokamax_out is not None:
+      core_attn_out, last_state = tokamax_out, None
+    else:
+      beta = jax.nn.sigmoid(b_proj.astype(jnp.float32))
+      if mask is not None:
+        beta = jnp.where(mask[:, :, None], beta, jnp.asarray(0.0, dtype=jnp.float32))
+      if s == 1 and initial_state is not None:
+        if self.num_v_heads // self.num_k_heads > 1:
+          rep = self.num_v_heads // self.num_k_heads
+          query, key = jnp.repeat(query, rep, axis=2), jnp.repeat(key, rep, axis=2)
+        core_attn_out, last_state = jax_recurrent_gated_delta_rule(
+            query,
+            key,
+            value,
+            g=g,
+            beta=beta,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=True,
+            segment_ids=eff_seg,
+        )
+      elif length_axes:
+        eff_remat = self.remat_chunks if remat_chunks is None else bool(remat_chunks)
+        core_attn_out, last_state = (
+            m3_kernels.context_parallel_chunk_gated_delta_rule(
+                query,
+                key,
+                value,
+                g=g,
+                beta=beta,
+                batch_axes=batch_axes,
+                length_axes=length_axes,
+                chunk_size=self.chunk_size,
+                use_qk_l2norm_in_kernel=True,
+                chunk_inverse=self.chunk_inverse,
+                segment_ids=eff_seg,
+                remat_chunks=eff_remat,
+            ),
+            None,
+        )
+      else:
+        eff_remat = self.remat_chunks if remat_chunks is None else bool(remat_chunks)
+        core_attn_out, last_state = jax_chunk_gated_delta_rule(
+            query,
+            key,
+            value,
+            g=g,
+            beta=beta,
+            chunk_size=self.chunk_size,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=True,
+            chunk_inverse=self.chunk_inverse,
+            segment_ids=eff_seg,
+            remat_chunks=eff_remat,
+        )
     core_attn_out = checkpoint_name(core_attn_out, "context")
     core_normed = self.norm(core_attn_out, z).reshape(b, s, self.value_dim)
     out = checkpoint_name(self.out_proj(core_normed), "out_proj")
@@ -2184,6 +2219,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
           output_gate_activation=cfg.gdn_output_gate_activation,
           chunk_inverse=cfg.gdn_chunk_inverse,
           remat_chunks=False,  # Synced dynamically via Qwen3_8Decoder.set_remat.
+          kernel_backend=cfg.gdn_kernel_backend,
       )
     else:
       self.self_attn = Qwen3_8SparseAttention(
