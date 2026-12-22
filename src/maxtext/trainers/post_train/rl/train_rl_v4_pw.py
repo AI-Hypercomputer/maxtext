@@ -381,7 +381,7 @@ def apply_tpu_v4_rl_patches():
 
     if _gtv_moe() == 4:
       _ti_envs.ONEHOT_MOE_PERMUTE_THRESHOLD = max(
-          getattr(_ti_envs, "ONEHOT_MOE_PERMUTE_THRESHOLD", 0), 1048576
+          getattr(_ti_envs, "ONEHOT_MOE_PERMUTE_THRESHOLD", 0), 512
       )
       _ti_envs.ENABLE_RS_KERNEL = False
 
