@@ -162,11 +162,56 @@ def call_with_stage_axis_auto(fn, stage_mesh, *args):
   Like `jax.sharding.auto_axes(fn, axes="stage")`, except that the outputs keep the shardings `fn` gave them on the
   other (Explicit) axes, which are only known once it has been traced.
   """
-  with jax.sharding.use_abstract_mesh(stage_mesh.abstract_mesh):
-    args = jax.tree.map(lambda a: reshard(a, remove_mesh_axis_from_spec(jax.typeof(a).sharding.spec, "stage")), args)
-    out = fn(*args)
-    out_specs = jax.tree.map(lambda o: jax.typeof(o).sharding.spec, out)
-  return jax.tree.map(lambda o, spec: reshard(o, P("stage", *spec.partitions[1:])), out, out_specs)
+
+  def _has_ur(aval):
+    spec = getattr(getattr(aval, "sharding", None), "spec", None)
+    mat = getattr(aval, "manual_axis_type", None) or getattr(aval, "mat", None)
+    return any(
+        holder is not None and (getattr(holder, "reduced", None) or getattr(holder, "unreduced", None))
+        for holder in (spec, mat)
+    )
+
+  def _aval_mesh(avals, params):
+    for a in avals:
+      m = getattr(getattr(a, "sharding", None), "mesh", None)
+      if m is not None and not m.empty:
+        return m
+    for key in ("dst_sharding", "out_sharding", "sharding"):
+      m = getattr(params.get(key), "mesh", None)
+      if m is not None and not m.empty:
+        return m
+    return stage_mesh.abstract_mesh
+
+  # JAX's scan no longer hoists loop-invariant residuals during AD, and its broadcast_in_dim / convert_element_type
+  # rules drop `reduced`/`unreduced` tags on mixed Auto/Explicit meshes like `stage_mesh`, breaking scan's residual
+  # buffer dynamic_update_slice. Keep any op whose output still carries a `reduced`/`unreduced` tag (such as `reshard`
+  # onto `stage_mesh`, weight dtype casts, or views) unsaveable so scan forwards the weight from the outer Explicit mesh
+  # instead of stacking a stage-mesh copy per iteration, while untagged activations and matmuls remain saveable.
+  # TODO(b/599835889): Remove once JAX keeps `reduced`/`unreduced` tags on mixed Auto/Explicit meshes. Note: any outer
+  # `jax.checkpoint` policy that saves tagged ops overrides this inner policy.
+  def _no_ur_output_policy(prim, *avals, **params):
+    call_jaxpr = params.get("call_jaxpr")
+    if call_jaxpr is not None and hasattr(call_jaxpr, "out_avals"):
+      out_avals = call_jaxpr.out_avals
+    else:
+      with jax.sharding.use_abstract_mesh(_aval_mesh(avals, params)):
+        out_avals, _ = prim.abstract_eval(*avals, **params)
+      if not prim.multiple_results:
+        out_avals = (out_avals,)
+    return not any(_has_ur(a) for a in out_avals)
+
+  def _inner(*inner_args):
+    with jax.sharding.use_abstract_mesh(stage_mesh.abstract_mesh):
+      mapped = jax.tree.map(
+          lambda a: reshard(a, remove_mesh_axis_from_spec(jax.typeof(a).sharding.spec, "stage")), inner_args
+      )
+      out = fn(*mapped)
+      out_specs = jax.tree.map(lambda o: jax.typeof(o).sharding.spec, out)
+    return jax.tree.map(lambda o, spec: reshard(o, P("stage", *spec.partitions[1:])), out, out_specs)
+
+  if any(_has_ur(jax.typeof(a)) for a in jax.tree.leaves(args)):
+    return jax.checkpoint(_inner, policy=_no_ur_output_policy, prevent_cse=False)(*args)
+  return _inner(*args)
 
 
 def remove_mesh_axis_from_spec(spec, axis_name):
