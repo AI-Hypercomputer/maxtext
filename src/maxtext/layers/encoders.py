@@ -121,6 +121,7 @@ class VisionEncoder(nnx.Module):
       video_grid_thw=None,
       deterministic=False,
       image_grids=None,
+      image_position_ids=None,
   ):
     # vision encoder output, frozen params in many cases
     encoder = getattr(self, self.encoder_name)
@@ -133,6 +134,8 @@ class VisionEncoder(nnx.Module):
       encoder_output = encoder(
           input_images, deterministic=deterministic, image_grids=image_grids, image_masks=input_masks
       )
+    elif self.vision_encoder_block == VisionEncoderBlockType.GEMMA4 and image_position_ids is not None:
+      encoder_output = encoder(input_images, deterministic=deterministic, image_position_ids=image_position_ids)
     else:
       encoder_output = encoder(input_images, deterministic=deterministic)
     deep_feats = None
@@ -155,6 +158,12 @@ class VisionEncoder(nnx.Module):
       embeddings = projector(embeddings)
 
     return embeddings, deep_feats
+
+  def image_token_mask(self, image_position_ids):
+    """Marks the image tokens that hold real patches, for patches given with their positions; [B * N, K]."""
+    if self.vision_encoder_block != VisionEncoderBlockType.GEMMA4:
+      raise ValueError(f"vision_encoder_block={self.vision_encoder_block.value!r} does not take image position ids.")
+    return getattr(self, self.encoder_name).image_token_mask(image_position_ids)
 
 
 class MultimodalMLPProjector(nnx.Module):
