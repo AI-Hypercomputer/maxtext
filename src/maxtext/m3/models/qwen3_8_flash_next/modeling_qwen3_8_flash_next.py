@@ -94,6 +94,20 @@ def _linear(
   return nnx.Linear(in_features, out_features, use_bias=False, kernel_metadata=meta, **kwargs)
 
 
+def _can_fuse_linears(*linears: Any) -> bool:
+  """Returns True only when all modules are plain, unwrapped nnx.Linear without custom dot/quant/LoRA."""
+  for mod in linears:
+    if type(mod) is not nnx.Linear:  # pylint: disable=unidiomatic-typecheck
+      return False
+    if getattr(mod, "dot_general", jax.lax.dot_general) is not jax.lax.dot_general:
+      return False
+    if getattr(mod, "precision", None) is not None:
+      return False
+    if hasattr(mod, "lora_a") or hasattr(mod, "weight_scale"):
+      return False
+  return True
+
+
 def _depthwise_conv1d(
     features: int,
     kernel_size: int,
@@ -504,12 +518,16 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
       output_gate_activation: str,
       chunk_inverse: str = "block_doubling",
       remat_chunks: bool = True,
+      fuse_shared_projections: bool = False,
+      fuse_gdn_z: bool = False,
       rngs: nnx.Rngs,
   ):
     if chunk_inverse not in ("solve", "block_doubling"):
       raise ValueError(f"Expected chunk_inverse in ('solve', 'block_doubling'), got {chunk_inverse!r}.")
     self.emb_dim, self.chunk_size, self.chunk_inverse = emb_dim, chunk_size, chunk_inverse
     self.remat_chunks = bool(remat_chunks)
+    self.fuse_shared_projections = bool(fuse_shared_projections)
+    self.fuse_gdn_z = bool(fuse_gdn_z)
     self.num_k_heads, self.num_v_heads = num_k_heads, num_v_heads
     if num_v_heads % num_k_heads != 0:
       raise ValueError(f"num_v_heads ({num_v_heads}) must be divisible by num_k_heads ({num_k_heads}).")
@@ -570,6 +588,35 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
       return ()
     return length_axes
 
+  def _project_inputs(
+      self, hidden_states: jax.Array
+  ) -> tuple[jax.Array, jax.Array | None, jax.Array | None, jax.Array | None]:
+    """Projects GDN inputs, optionally concatenating shared-input weights into one GEMM."""
+    if not self.fuse_shared_projections:
+      return checkpoint_name(self.in_proj_qkv(hidden_states), "qkv_proj"), None, None, None
+    mods = [self.in_proj_qkv, self.in_proj_b, self.in_proj_a]
+    if self.fuse_gdn_z:
+      mods.append(self.in_proj_z)
+    if not _can_fuse_linears(*mods):
+      return checkpoint_name(self.in_proj_qkv(hidden_states), "qkv_proj"), None, None, None
+    dt = self.dtype
+    w_parts = [
+        self.in_proj_qkv.kernel[...].astype(dt),
+        self.in_proj_b.kernel[...].astype(dt),
+        self.in_proj_a.kernel[...].astype(dt),
+    ]
+    if self.fuse_gdn_z:
+      w_parts.append(self.in_proj_z.kernel[...].astype(dt))
+    w_cat = jnp.concatenate(w_parts, axis=1)
+    qkv_ba = checkpoint_name(jnp.dot(hidden_states.astype(dt), w_cat), "qkv_proj")
+    c_dim = self.in_proj_qkv.out_features
+    hv = self.num_v_heads
+    qkv = qkv_ba[..., :c_dim]
+    b_raw = qkv_ba[..., c_dim : c_dim + hv]
+    a_raw = qkv_ba[..., c_dim + hv : c_dim + 2 * hv]
+    z_fused = qkv_ba[..., c_dim + 2 * hv :] if self.fuse_gdn_z else None
+    return qkv, b_raw, a_raw, z_fused
+
   def __call__(
       self,
       hidden_states: jax.Array,
@@ -590,7 +637,7 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
     if eff_seg is not None:
       hidden_states = jnp.where((eff_seg != 0)[:, :, None], hidden_states, 0)
 
-    qkv = checkpoint_name(self.in_proj_qkv(hidden_states), "qkv_proj")
+    qkv, b_raw, a_raw, z_fused = self._project_inputs(hidden_states)
     length_axes = self._context_parallel_axes(s, initial_state, output_final_state)
     batch_axes = ()
     conv_prec = jax.lax.Precision.HIGHEST if jnp.dtype(self.dtype) != jnp.bfloat16 else None
@@ -616,10 +663,12 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
     else:
       conv_out = _causal_conv1d(self.conv1d, qkv, segment_ids=eff_seg)
     mixed_qkv = jax.nn.silu(conv_out)
-    z = checkpoint_name(self.in_proj_z(hidden_states), "qkv_proj").reshape(b, s, self.num_v_heads, self.head_v_dim)
+    z = (
+        z_fused if z_fused is not None else checkpoint_name(self.in_proj_z(hidden_states), "qkv_proj")
+    ).reshape(b, s, self.num_v_heads, self.head_v_dim)
 
-    b_proj = checkpoint_name(self.in_proj_b(hidden_states), "qkv_proj")
-    a_proj = checkpoint_name(self.in_proj_a(hidden_states), "qkv_proj")
+    b_proj = b_raw if b_raw is not None else checkpoint_name(self.in_proj_b(hidden_states), "qkv_proj")
+    a_proj = a_raw if a_raw is not None else checkpoint_name(self.in_proj_a(hidden_states), "qkv_proj")
     beta = jax.nn.sigmoid(b_proj)
     g = -jnp.exp(self.A_log[...].astype(jnp.float32)) * jax.nn.softplus(
         a_proj.astype(jnp.float32) + self.dt_bias[...].astype(jnp.float32)
@@ -820,6 +869,7 @@ class Qwen3_8QSAIndexer(nnx.Module):
       return_token_mask: bool = True,
       *,
       doc_start: jax.Array | None = None,
+      precomputed_qk: jax.Array | None = None,
   ) -> tuple[jax.Array | None, jax.Array]:
     """Computes sparse token mask (B, 1, S, S) and document-local block indices (B, S, topk).
 
@@ -852,7 +902,7 @@ class Qwen3_8QSAIndexer(nnx.Module):
       mod = nnx.merge(gd_ix, jax.tree.map(jax.lax.stop_gradient, params_ix), rest_ix)
 
     curr_cos, curr_sin = full_cos[:, -s:, :], full_sin[:, -s:, :]
-    qk = mod.index_qk_proj(hidden_states)
+    qk = precomputed_qk if precomputed_qk is not None else mod.index_qk_proj(hidden_states)
     q_dim = self.index_n_heads * self.index_head_dim
     q = mod.q_layernorm(qk[..., :q_dim].reshape(b, s, self.index_n_heads, self.index_head_dim))
     q_rot = apply_rotary_pos_emb(q, cos=curr_cos, sin=curr_sin, unsqueeze_dim=2)
@@ -1036,6 +1086,7 @@ class Qwen3_8SparseAttention(nnx.Module):
       attention_kernel: str = "dense",
       sa_block_q: int = 512,
       sa_block_kv: int = 512,
+      fuse_shared_projections: bool = False,
       rngs: nnx.Rngs,
   ):
     self.sharding = sharding or DefaultSharding()
@@ -1047,6 +1098,8 @@ class Qwen3_8SparseAttention(nnx.Module):
     self.attention_kernel = attention_kernel
     self.sa_block_q = int(sa_block_q)
     self.sa_block_kv = int(sa_block_kv)
+    self.fuse_shared_projections = bool(fuse_shared_projections)
+    self.dtype = dtype
 
     # Projection features are head-major (`q_proj` packs each head's query and gate together), so a contiguous split
     # of the flattened feature dimension is a split over heads.
@@ -1246,6 +1299,35 @@ class Qwen3_8SparseAttention(nnx.Module):
         kv_sharded_on_length=kv_sharded_on_length,
     )
 
+  def _project_qkv_and_indexer(
+      self, hidden_states: jax.Array, *, skip_indexer: bool
+  ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array | None]:
+    """Projects Q, K, V and optionally stop-gradient indexer QK via a single fused GEMM."""
+    if not self.fuse_shared_projections:
+      return self.q_proj(hidden_states), self.k_proj(hidden_states), self.v_proj(hidden_states), None
+    dt = self.dtype
+    fuse_idx_proj = (not skip_indexer) and (self.attention_kernel == "flash")
+    mods = [self.q_proj, self.k_proj, self.v_proj]
+    if fuse_idx_proj:
+      mods.append(self.indexer.index_qk_proj)
+    if not _can_fuse_linears(*mods):
+      return self.q_proj(hidden_states), self.k_proj(hidden_states), self.v_proj(hidden_states), None
+    w_parts = [
+        self.q_proj.kernel[...].astype(dt),
+        self.k_proj.kernel[...].astype(dt),
+        self.v_proj.kernel[...].astype(dt),
+    ]
+    if fuse_idx_proj:
+      w_parts.append(jax.lax.stop_gradient(self.indexer.index_qk_proj.kernel[...].astype(dt)))
+    qkv_all = jnp.dot(hidden_states.astype(dt), jnp.concatenate(w_parts, axis=1))
+    q_dim = self.q_proj.out_features
+    kv_dim = self.k_proj.out_features
+    q_raw = qkv_all[..., :q_dim]
+    k_raw = qkv_all[..., q_dim : q_dim + kv_dim]
+    v_raw = qkv_all[..., q_dim + kv_dim : q_dim + 2 * kv_dim]
+    precomputed_idx_qk = jax.lax.stop_gradient(qkv_all[..., q_dim + 2 * kv_dim :]) if fuse_idx_proj else None
+    return q_raw, k_raw, v_raw, precomputed_idx_qk
+
   def __call__(
       self,
       hidden_states: jax.Array,
@@ -1291,7 +1373,11 @@ class Qwen3_8SparseAttention(nnx.Module):
         seg_for_doc = ctx_ds.constrain(seg_for_doc, jax.sharding.PartitionSpec(ctx_ds.batch_spec(b), None))
         shared_doc_start = _compute_qsa_doc_start(seg_for_doc)
 
-    if self.attention_kernel == "flash" and s <= self.indexer.token_budget and not return_selected_blocks:
+    skip_indexer = self.attention_kernel == "flash" and s <= self.indexer.token_budget and not return_selected_blocks
+    q_raw, k_raw, v_raw, precomputed_idx_qk = self._project_qkv_and_indexer(
+        hidden_states, skip_indexer=skip_indexer
+    )
+    if skip_indexer:
       selected_token_mask, selected_block_indices = None, jnp.zeros((b, s, self.indexer.block_topk), dtype=jnp.int32)
     else:
       selected_token_mask, selected_block_indices = self.indexer(
@@ -1301,11 +1387,8 @@ class Qwen3_8SparseAttention(nnx.Module):
           segment_ids=segment_ids,
           return_token_mask=(self.attention_kernel == "dense"),
           doc_start=shared_doc_start,
+          precomputed_qk=precomputed_idx_qk,
       )
-
-    q_raw = self.q_proj(hidden_states)
-    k_raw = self.k_proj(hidden_states)
-    v_raw = self.v_proj(hidden_states)
     q_and_gate = checkpoint_name(q_raw, "query_proj").reshape(b, s, self.num_query_heads, 2 * self.head_dim)
     query_states = self.q_norm(q_and_gate[..., : self.head_dim])
     gate = q_and_gate[..., self.head_dim :].reshape(b, s, self.num_query_heads * self.head_dim)
@@ -1651,9 +1734,8 @@ class Qwen3_8TopKRouter(nnx.Module):
         emb_dim, num_experts, sharding, "router", ("embed", None), dtype=dtype, param_dtype=weight_dtype, rngs=rngs
     )
 
-  def __call__(self, hidden_states: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Computes routing weights, selected experts, and full float32 router probabilities."""
-    router_logits = self.linear(hidden_states)
+  def from_logits(self, router_logits: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Computes routing weights, selected experts, and full float32 probabilities from precomputed logits."""
     router_probs = jax.nn.softmax(router_logits.astype(jnp.float32), axis=-1)
     router_top_value, router_indices = _top_k_dense_vjp(router_probs, self.num_experts_per_tok)
     if self.norm_topk_prob:
@@ -1663,6 +1745,10 @@ class Qwen3_8TopKRouter(nnx.Module):
         "moe_routing",
     )
     return routing_weights, router_indices, router_probs
+
+  def __call__(self, hidden_states: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Computes routing weights, selected experts, and full float32 router probabilities."""
+    return self.from_logits(self.linear(hidden_states))
 
 
 class Qwen3_8SparseMoeBlock(nnx.Module):
@@ -1682,6 +1768,7 @@ class Qwen3_8SparseMoeBlock(nnx.Module):
       *,
       shared_expert_intermediate_size: int,
       executor: m3_moe.MoEExecutor | None = None,
+      fuse_shared_projections: bool = False,
       rngs: nnx.Rngs,
   ):
     if shared_expert_intermediate_size <= 0:
@@ -1694,6 +1781,7 @@ class Qwen3_8SparseMoeBlock(nnx.Module):
     self.norm_topk_prob = norm_topk_prob
     self.routed_scaling_factor = routed_scaling_factor
     self.dtype = dtype
+    self.fuse_shared_projections = bool(fuse_shared_projections)
 
     self.gate = Qwen3_8TopKRouter(
         emb_dim=emb_dim,
@@ -1727,6 +1815,30 @@ class Qwen3_8SparseMoeBlock(nnx.Module):
     kw = {"dtype": dtype, "param_dtype": weight_dtype, "rngs": rngs}
     self.shared_expert_gate = _linear(emb_dim, 1, sharding, "shared_expert_gate", ("embed", None), **kw)
 
+  def _run_fused_shared_and_router(
+      self, states_3d: jax.Array
+  ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Fuses shared expert gate/up, shared expert gate logit, and router into one GEMM."""
+    dt = self.dtype
+    w_cat = jnp.concatenate(
+        [
+            self.shared_expert.gate_proj.kernel[...].astype(dt),
+            self.shared_expert.up_proj.kernel[...].astype(dt),
+            self.shared_expert_gate.kernel[...].astype(dt),
+            self.gate.linear.kernel[...].astype(dt),
+        ],
+        axis=1,
+    )
+    proj_all = checkpoint_name(jnp.dot(states_3d.astype(dt), w_cat), "mlpwi_0")
+    i_sh = self.shared_expert_intermediate_size
+    sh_gate = jax.nn.silu(proj_all[..., :i_sh])
+    sh_up = proj_all[..., i_sh : 2 * i_sh]
+    shared_out = checkpoint_name(self.shared_expert.down_proj(sh_gate * sh_up), "mlpwo")
+    sg_logit = proj_all[..., 2 * i_sh : 2 * i_sh + 1]
+    shared_gate = jax.nn.sigmoid(sg_logit.astype(jnp.float32)).astype(shared_out.dtype)
+    routing_weights, router_indices, router_probs = self.gate.from_logits(proj_all[..., 2 * i_sh + 1 :])
+    return shared_out, shared_gate, routing_weights, router_indices, router_probs
+
   def __call__(
       self,
       hidden_states: jax.Array,
@@ -1736,10 +1848,22 @@ class Qwen3_8SparseMoeBlock(nnx.Module):
     orig_shape = hidden_states.shape
     states_3d = hidden_states[:, None, :] if hidden_states.ndim == 2 else hidden_states
 
-    routing_weights, router_indices, router_probs = self.gate(states_3d)
-    routed_out = self.experts(states_3d, router_indices, routing_weights)
-    shared_out = self.shared_expert(states_3d)
-    shared_gate = jax.nn.sigmoid(self.shared_expert_gate(states_3d).astype(jnp.float32)).astype(shared_out.dtype)
+    can_fuse_moe = self.fuse_shared_projections and _can_fuse_linears(
+        self.shared_expert.gate_proj,
+        self.shared_expert.up_proj,
+        self.shared_expert_gate,
+        self.gate.linear,
+    )
+    if can_fuse_moe:
+      shared_out, shared_gate, routing_weights, router_indices, router_probs = self._run_fused_shared_and_router(
+          states_3d
+      )
+      routed_out = self.experts(states_3d, router_indices, routing_weights)
+    else:
+      routing_weights, router_indices, router_probs = self.gate(states_3d)
+      routed_out = self.experts(states_3d, router_indices, routing_weights)
+      shared_out = self.shared_expert(states_3d)
+      shared_gate = jax.nn.sigmoid(self.shared_expert_gate(states_3d).astype(jnp.float32)).astype(shared_out.dtype)
 
     combined = (routed_out + shared_gate * shared_out).reshape(orig_shape)
     if return_router_topk:
@@ -2167,6 +2291,9 @@ class Qwen3_8DecoderLayer(nnx.Module):
         "sharding": sharding_obj,
         "rngs": rngs,
     }
+    fuse_shared = bool(getattr(cfg, "qwen38_fuse_shared_projections", False))
+    if fuse_shared and (bool(getattr(config, "quantization", "")) or bool(getattr(config, "lora_rank", 0))):
+      raise ValueError("qwen38_fuse_shared_projections is not supported when quantization or LoRA is enabled.")
     hc_kw = {"emb_dim": emb, "hc_count": cfg.hc_count, "hc_lowrank": cfg.hc_lowrank, **ckw}
     cyc = cfg.full_attention_interval
     self.layer_type = "linear_attention" if (layer_idx % cyc) != (cyc - 1) else "full_attention"
@@ -2184,6 +2311,8 @@ class Qwen3_8DecoderLayer(nnx.Module):
           output_gate_activation=cfg.gdn_output_gate_activation,
           chunk_inverse=cfg.gdn_chunk_inverse,
           remat_chunks=False,  # Synced dynamically via Qwen3_8Decoder.set_remat.
+          fuse_shared_projections=fuse_shared,
+          fuse_gdn_z=bool(getattr(cfg, "qwen38_fuse_gdn_z", False)),
       )
     else:
       self.self_attn = Qwen3_8SparseAttention(
@@ -2204,6 +2333,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
           attention_kernel=cfg.qsa_attention_kernel,
           sa_block_q=int(getattr(config, "sa_block_q", 512) or 512),
           sa_block_kv=int(getattr(config, "sa_block_kv", 512) or 512),
+          fuse_shared_projections=fuse_shared,
       )
     self.mlp_hyper_connection = Qwen3_8GatedResidual(use_combine=True, **hc_kw)
     moe_executor = _resolve_qwen3_8_moe_executor(config, cfg, sharding_obj, moe, layer_idx)
@@ -2220,6 +2350,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
         dtype=dt,
         weight_dtype=wdt,
         executor=moe_executor,
+        fuse_shared_projections=fuse_shared,
     )
     self.ple = build_ple_layer(cfg, layer_idx, sharding=sharding_obj, rngs=rngs) if include_ple else None
 

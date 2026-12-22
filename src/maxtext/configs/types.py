@@ -3311,6 +3311,22 @@ class Qwen3_8FlashNext(BaseModel):
           " 32-bit packed block bitmap when s > index_select_budget."
       ),
   )
+  qwen38_fuse_shared_projections: bool = Field(
+      False,
+      description=(
+          "Checkpoint-compatible matrix enlargement for Qwen3.8: concatenate input-shared projections at runtime"
+          " (MoE shared gate+up+shared_gate+router, GDN qkv+a+b, QSA q+k+v+index_qk) into single GEMMs. Not supported"
+          " with quantization or LoRA. Changes remat names (MoE fused output is tagged 'mlpwi_0' without 'mlpwi_1';"
+          " GDN fused output is tagged 'qkv_proj'), and may add resharding when output dims are TP-sharded."
+      ),
+  )
+  qwen38_fuse_gdn_z: bool = Field(
+      False,
+      description=(
+          "Opt-in (requires qwen38_fuse_shared_projections=True): also fuse GDN in_proj_z into the shared GDN input"
+          " projection GEMM."
+      ),
+  )
   use_ple_layer: bool = Field(False, description="Whether to use Per-Layer Embedding (PLE).")
   ple_layer_id: int = Field(
       1, description="0-indexed layer where PLE is applied (corresponds to HF 1-indexed ple_layer_ids=[2])."
