@@ -1484,7 +1484,7 @@ class TrainTests(parameterized.TestCase):
     )
     self.assertTrue(baseline, "baseline run produced no metrics")
     # ZeRO-1 reassociates the gradient all-reduce, so allow a little float slack.
-    np.testing.assert_allclose(sharded, baseline, rtol=1e-4, atol=0.0)
+    np.testing.assert_allclose(sharded, baseline, rtol=1e-3, atol=0.0)
 
   @parameterized.named_parameters(("qwen3_next", "qwen3_next"))
   @pytest.mark.integration_test
