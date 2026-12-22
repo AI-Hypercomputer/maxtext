@@ -1420,5 +1420,69 @@ class DeepSeekV4MTPForwardTest(unittest.TestCase):
     self.assertEqual(self.test_model.decoder.last_hidden_state_ndim, 3)
 
 
+class CeBf16LogitsResidualTest(unittest.TestCase):
+  """`ce_bf16_logits_residual` leaves the main loss, the MTP loss and every gradient bitwise unchanged."""
+
+  def _build(self, ce_bf16_logits_residual):
+    """(config, mesh, model) of a one-layer Transformer with one MTP layer."""
+    cfg = pyconfig.initialize(
+        [None, get_test_config_path()],
+        run_name="ce_bf16_logits_residual_test",
+        skip_jax_distributed_system=True,
+        mtp_num_layers=1,
+        mtp_loss_scaling_factor=0.1,
+        ce_bf16_logits_residual=ce_bf16_logits_residual,
+        z_loss_multiplier=1e-4,
+        attention="dot_product",
+        enable_dropout=False,
+        base_num_decoder_layers=1,
+        base_emb_dim=16,
+        base_mlp_dim=32,
+        base_num_query_heads=4,
+        base_num_kv_heads=4,
+        head_dim=8,
+        max_target_length=8,
+        per_device_batch_size=1,
+        vocab_size=128,
+    )
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    return cfg, mesh, models.Transformer(cfg, mesh, quant=None, rngs=nnx.Rngs(params=0, dropout=0))
+
+  def test_losses_and_grads_bitwise_equal(self):
+    batch, seq = jax.device_count(), 8
+    key = jax.random.PRNGKey(7)
+    data = {
+        "inputs": jax.random.randint(key, (batch, seq), 0, 128),
+        "inputs_position": jnp.arange(seq, dtype=jnp.int32).reshape(1, -1).repeat(batch, axis=0),
+        "inputs_segmentation": jnp.ones((batch, seq), dtype=jnp.int32),
+        "targets": jax.random.randint(jax.random.PRNGKey(8), (batch, seq), 0, 128),
+        "targets_segmentation": jnp.ones((batch, seq), dtype=jnp.int32),
+    }
+    results = []
+    ref_state = None
+    for flag in (False, True):
+      cfg, mesh, model = self._build(flag)
+      if ref_state is None:
+        ref_state = nnx.state(model)
+      else:
+        nnx.update(model, ref_state)
+      graphdef, params, rest = nnx.split(model, nnx.Param, ...)
+
+      def loss(p, cfg=cfg, graphdef=graphdef, rest=rest):
+        total, aux = pre_train.loss_fn(nnx.merge(graphdef, p, rest), cfg, data, None, None, is_train=True)
+        return total, (aux["mtp_loss"], aux["z_loss"])
+
+      with jax.set_mesh(mesh):
+        results.append(jax.jit(jax.value_and_grad(loss, has_aux=True))(params))
+    ((loss_ref, (mtp_ref, z_ref)), grads_ref), ((loss_on, (mtp_on, z_on)), grads_on) = results  # pylint: disable=unbalanced-tuple-unpacking
+    self.assertGreater(float(mtp_ref), 0.0)
+    np.testing.assert_array_equal(loss_on, loss_ref)
+    np.testing.assert_array_equal(mtp_on, mtp_ref)
+    np.testing.assert_array_equal(z_on, z_ref)
+    for (path_ref, g_ref), (path, g) in zip(nnx.to_flat_state(grads_ref), nnx.to_flat_state(grads_on), strict=True):
+      self.assertEqual(path, path_ref)
+      np.testing.assert_array_equal(g.get_value(), g_ref.get_value(), err_msg=f"grad {path}")
+
+
 if __name__ == "__main__":
   unittest.main()

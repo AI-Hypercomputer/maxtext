@@ -64,6 +64,13 @@ Overlap the FSDP all-gather of the next layer's weights with the current layer's
 Interleave two microbatches across an 8-phase pipeline to hide Expert-Parallel MoE token collectives under compute.
 ```
 
+```{grid-item-card} ⏩ Dual-pipe Gradient Accumulation
+:link: optimization/dualpipe_training
+:link-type: doc
+
+Experimental layer-level 1F1B schedule that overlaps one microbatch's backward with the next microbatch's forward.
+```
+
 ```{grid-item-card} 🔀 Shard Mode: explicit vs auto
 :link: optimization/shard_mode_performance
 :link-type: doc
@@ -93,4 +100,5 @@ optimization/pallas_kernels_performance.md
 optimization/benchmark_and_performance.md
 optimization/shard_mode_performance.md
 optimization/pipeline_parallelism_profiling.md
+optimization/dualpipe_training.md
 ```
