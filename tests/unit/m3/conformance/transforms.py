@@ -40,10 +40,23 @@ class _TransformConfig:
 
 
 @dataclasses.dataclass(frozen=True)
-class ProjectedSharding(m3_sharding.DefaultSharding):
-  """Projects `DefaultSharding` `PartitionSpec`s onto a target `AbstractMesh` during 0-HBM `nnx.eval_shape`."""
+class ProjectedSharding(m3_sharding.Sharding):
+  """Projects a strategy's `PartitionSpec`s onto a target `AbstractMesh` during 0-HBM `nnx.eval_shape`.
+
+  `rules` supplies the logical-axis rules: `DefaultSharding`, or a family
+  extension such as `DeepSeekV3Sharding`.
+  """
 
   target_mesh: jax.sharding.AbstractMesh
+  rules: m3_sharding.Sharding = m3_sharding.DefaultSharding()
+
+  def map_axis(
+      self,
+      axis: str,
+      tensor_name: str,
+      tensor_type: m3_sharding.TensorType,
+  ) -> m3_sharding.MeshAxes:
+    return self.rules.map_axis(axis, tensor_name, tensor_type)
 
   def __call__(
       self,

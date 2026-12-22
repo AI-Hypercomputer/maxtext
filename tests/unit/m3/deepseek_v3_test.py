@@ -27,6 +27,7 @@ settings the model refuses, and the m3 loop.
 
 import math
 import re
+from typing import Any
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -38,6 +39,7 @@ import numpy as np
 from maxtext.m3 import models as m3_models
 from maxtext.m3.core.sharding import create_mesh
 from maxtext.m3.infra import quantization
+from maxtext.m3.infra import remat as m3_remat
 from maxtext.m3.infra import scan as m3_scan
 from maxtext.m3.models.deepseek_v3.modeling_deepseek_v3 import (
     DeepSeekV3DenseLayer,
@@ -238,6 +240,69 @@ class DeepSeekV3Test(parameterized.TestCase):
       self.assertEqual([run.num_layers for run in runs], [1, 2])
       self.assertLess(len(m3_test_utils.flat_params(scanned)), num_params)
       np.testing.assert_allclose(_m3_logits(scanned, batch), expected, rtol=1e-5, atol=1e-5)
+
+  @parameterized.named_parameters(
+      ("scan_axis0_no_remat", 0, "none"),
+      ("scan_axis0_full_remat", 0, "full"),
+      ("scan_axis1_full_remat", 1, "full"),
+  )
+  def test_scanned_and_remat_forward_backward_parity(self, param_scan_axis: int, remat_policy: str):
+    """Scanned (and fully rematerialized) dense and MoE runs match the unscanned model's loss and every gradient."""
+    mesh = create_mesh(devices=jax.devices()[:1])
+    with jax.set_mesh(mesh), jax.default_matmul_precision("highest"):
+      cfg = m3_test_utils.tiny_config(_MODEL, dtype="float32", weight_dtype="float32", param_scan_axis=param_scan_axis)
+      model = m3_models.create_model(cfg, mesh, rngs=nnx.Rngs(0))
+      batch = _random_batch(cfg)
+
+      @nnx.jit
+      def forward_loss_and_grad(m, b):
+        def loss_fn(mod):
+          logits = _m3_logits(mod, b)
+          return _cross_entropy(logits, b, cfg), logits
+
+        (loss, logits), grads = nnx.value_and_grad(loss_fn, has_aux=True)(m)
+        return logits, loss, grads
+
+      expected_logits, expected_loss, expected_grads = forward_loss_and_grad(model, batch)
+      flat_expected = m3_test_utils.flat_params(expected_grads)
+
+      scanned = m3_scan.apply_scan(model, param_scan_axis=cfg.param_scan_axis)
+      n_dense = cfg.first_num_dense_layers
+      runs = list(scanned.decoder.layers)
+      self.assertEqual([run.num_layers for run in runs], [n_dense, cfg.num_decoder_layers - n_dense])
+      if remat_policy == "full":
+        scanned = m3_remat.apply_remat(scanned, m3_remat.Remat(policy=jax.checkpoint_policies.nothing_saveable))
+        for run in scanned.decoder.layers:
+          self.assertIsNotNone(run.remat)
+
+      got_logits, got_loss, got_grads = forward_loss_and_grad(scanned, batch)
+      np.testing.assert_allclose(got_logits, expected_logits, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(got_loss, expected_loss, rtol=1e-5, atol=1e-5)
+
+      # Unscanned layer `i` lives in run 0 (dense) or run 1 (MoE) at `decoder.layers.layers.{run}`; stack each run's
+      # per-layer grads along `param_scan_axis` to compare every leaf against the two `ScannedLayers`.
+      layer_buckets: dict[tuple[Any, ...], dict[int, jax.Array]] = {}
+      expected_stacked: dict[tuple[Any, ...], jax.Array] = {}
+      for path, grad in flat_expected.items():
+        if len(path) >= 4 and path[:3] == ("decoder", "layers", "layers") and isinstance(path[3], int):
+          run_idx, layer_idx = (0, path[3]) if path[3] < n_dense else (1, path[3] - n_dense)
+          layer_buckets.setdefault(("decoder", "layers", "layers", run_idx) + path[4:], {})[layer_idx] = grad
+        else:
+          expected_stacked[path] = grad
+      self.assertNotEmpty(layer_buckets)
+      for stacked_path, by_idx in layer_buckets.items():
+        ordered = [by_idx[i] for i in range(len(by_idx))]
+        axis = min(cfg.param_scan_axis, ordered[0].ndim)
+        expected_stacked[stacked_path] = jnp.stack(ordered, axis=axis)
+
+      flat_got = m3_test_utils.flat_params(got_grads)
+      self.assertEqual(set(flat_got), set(expected_stacked))
+      for path, got_grad in flat_got.items():
+        got_np = np.asarray(got_grad.astype(jnp.float32))
+        exp_np = np.asarray(expected_stacked[path].astype(jnp.float32))
+        self.assertTrue(np.all(np.isfinite(got_np)), f"Non-finite gradient at {path}")
+        self.assertGreater(float(np.max(np.abs(got_np))), 0.0, f"Zero gradient at {path}")
+        np.testing.assert_allclose(got_np, exp_np, rtol=1e-5, atol=1e-5, err_msg=f"Gradient mismatch at {path}")
 
   def test_first_num_dense_layers_clamped_to_num_decoder_layers(self):
     mesh = create_mesh(devices=jax.devices()[:1])
