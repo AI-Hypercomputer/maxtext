@@ -3936,6 +3936,39 @@ for mod in (
     ).primary_loss
     np.testing.assert_allclose(np.asarray(plain.unreduced_sum), 10.0)
 
+    # CausalLM models emit an already-weighted `aux["aux_loss"]`; use it instead of summing
+    # unweighted `moe_lb_loss` / `mtp_loss` / `indexer_loss` metrics with weight 1.0.
+    weighted_causal = maxtext_engine._normalize_loss_output(
+        (
+            jnp.array(0.0, jnp.float32),
+            {
+                "xent_sum": jnp.array(12.0, jnp.float32),
+                "total_weights": jnp.array(4.0, jnp.float32),
+                "aux_loss": jnp.array(0.25, jnp.float32),
+                "moe_lb_loss": jnp.array(10.0, jnp.float32),
+                "mtp_loss": jnp.array(5.0, jnp.float32),
+                "indexer_loss": jnp.array(0.0, jnp.float32),
+            },
+        ),
+        has_aux=True,
+    ).primary_loss
+    np.testing.assert_allclose(np.asarray(weighted_causal.unreduced_sum), 12.0 + 0.25 * 4.0, rtol=1e-6)
+    zero_causal = maxtext_engine._normalize_loss_output(
+        (
+            jnp.array(0.0, jnp.float32),
+            {
+                "xent_sum": jnp.array(12.0, jnp.float32),
+                "total_weights": jnp.array(4.0, jnp.float32),
+                "aux_loss": jnp.array(0.0, jnp.float32),
+                "moe_lb_loss": jnp.array(10.0, jnp.float32),
+                "mtp_loss": jnp.array(0.0, jnp.float32),
+                "indexer_loss": jnp.array(0.0, jnp.float32),
+            },
+        ),
+        has_aux=True,
+    ).primary_loss
+    np.testing.assert_allclose(np.asarray(zero_causal.unreduced_sum), 12.0, rtol=1e-6)
+
   def test_model_and_state_setters_drop_the_compiled_gradient_masks(self):
     """The cast and freeze masks belong to the parameter tree of the last compile; a setter replaces that tree."""
     mask_cfg = self.setup_config(trainable_parameters_mask=["^(?!weights).*"], cast_grads_after_all_reduce=True)

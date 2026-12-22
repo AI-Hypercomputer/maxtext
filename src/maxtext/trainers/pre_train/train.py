@@ -94,6 +94,7 @@ from maxtext.utils import maxtext_utils_nnx
 from maxtext.utils import train_utils
 from maxtext.utils import mllog_utils
 from maxtext.utils import gpu_collective_overlap_pass
+from maxtext.m3.core.interfaces import CausalLM
 from maxtext.m3.infra import offload as m3_offload
 from maxtext.utils.gradient_accumulation import gradient_accumulation_loss_and_grad
 from maxtext.utils.vocabulary_tiling import vocab_tiling_nnx_loss
@@ -252,19 +253,51 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
     use_m3_tokamax_ce = m3_kernels_mod.model_supports_tokamax_linear_ce(
         model, config, require_defer_lm_head=True, mesh=getattr(model, "mesh", None)
     )
-  defer_lm_head_kwargs = {"defer_lm_head_to_loss": True} if use_m3_tokamax_ce else {}
   # Flax NNX model: forward pass, then pop Intermediates sown during it.
-  logits = model(
-      decoder_input_tokens=data["inputs"],
-      decoder_positions=data["inputs_position"],
-      decoder_segment_ids=data["inputs_segmentation"],
-      **encoder_kwargs,
-      enable_dropout=config.enable_dropout if is_train else False,
-      decoder_target_tokens=data["targets"],
-      decoder_target_mask=data["targets_segmentation"],
-      **forced_routing_kwargs,
-      **defer_lm_head_kwargs,
-  )
+  # TODO(m3): Remove this CausalLM bridge once use_m3_model=true migrates off legacy `train.py`
+  # onto the m3 training engine (`M3Trainer` / `PreTrainingEngine`).
+  if isinstance(model, CausalLM):
+    if forced_routing_kwargs:
+      raise NotImplementedError(f"forced_routed_experts is not supported by CausalLM model {type(model).__name__}.")
+    if "audios" in data and config.use_audio:
+      raise NotImplementedError(f"encoder_audios is not supported by CausalLM model {type(model).__name__}.")
+    if config.use_multimodal and not is_video and data.get("image_grids") is not None:
+      raise NotImplementedError(f"encoder_image_grids is not supported by CausalLM model {type(model).__name__}.")
+    if config.use_multimodal and not is_video and "image_position_ids" in data:
+      raise NotImplementedError(f"encoder_image_position_ids is not supported by CausalLM model {type(model).__name__}.")
+    extras: dict[str, jax.Array] = {}
+    if config.use_multimodal:
+      if encoder_images is not None:
+        extras["images"] = encoder_images
+      if encoder_image_masks is not None:
+        extras["image_masks"] = encoder_image_masks
+      if is_video and data.get("video_grid_thw") is not None:
+        extras["video_grid_thw"] = data["video_grid_thw"]
+    m3_out = model(
+        data["inputs"],
+        data["inputs_position"],
+        data["inputs_segmentation"],
+        targets=data["targets"] if is_train else None,
+        weights=(data["targets_segmentation"] != 0).astype(jnp.float32) if is_train else None,
+        extras=extras or None,
+        return_logits=config.num_vocab_tiling <= 1 and not use_m3_tokamax_ce and not (is_dense_warmup and is_train),
+        deterministic=not (config.enable_dropout and is_train),
+    )
+    logits = m3_out.logits
+  else:
+    defer_lm_head_kwargs = {"defer_lm_head_to_loss": True} if use_m3_tokamax_ce else {}
+    m3_out = None
+    logits = model(
+        decoder_input_tokens=data["inputs"],
+        decoder_positions=data["inputs_position"],
+        decoder_segment_ids=data["inputs_segmentation"],
+        **encoder_kwargs,
+        enable_dropout=config.enable_dropout if is_train else False,
+        decoder_target_tokens=data["targets"],
+        decoder_target_mask=data["targets_segmentation"],
+        **forced_routing_kwargs,
+        **defer_lm_head_kwargs,
+    )
   # mtp_losses, mtp_acceptance, and indexer_losses subclass nnx.Intermediate,
   # and nnx type filters match subclasses. Pop them before the generic
   # Intermediate pop below so they are harvested under their own collections.
@@ -300,12 +333,17 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
     xent_sum = 0.0
     total_z_loss = 0.0
   elif config.num_vocab_tiling > 1:
-    hidden_state_key = ("decoder", "hidden_states")
-    hidden_states = maxtext_utils.get_nested_value(intermediate_outputs, hidden_state_key)[0]
+    if m3_out is not None:
+      hidden_states = m3_out.hidden_states
+    else:
+      hidden_state_key = ("decoder", "hidden_states")
+      hidden_states = maxtext_utils.get_nested_value(intermediate_outputs, hidden_state_key)[0]
     xent_sum, total_z_loss = vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train)
   elif use_m3_tokamax_ce and m3_kernels_mod is not None:
+    ce_hidden_states = m3_out.hidden_states if m3_out is not None else logits
+    assert ce_hidden_states is not None
     xent_sum = m3_kernels_mod.linear_cross_entropy(
-        logits,
+        ce_hidden_states,
         data["targets"],
         model.lm_head.kernel[...],
         mask=(data["targets_segmentation"] != 0),
@@ -315,6 +353,7 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
     )
     total_z_loss = jnp.array(0.0, dtype=jnp.float32)
   else:
+    assert logits is not None
     if is_block_diffusion:
       logits = block_diffusion_target_alignment.align_logits_to_targets(
           logits,
@@ -405,36 +444,46 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
       return total + aux_loss * jnp.asarray(total_weights, jnp.float32)
     return total + aux_loss
 
-  # Calculate and Add MTP Loss
   mtp_loss = 0.0
-  if config.mtp_num_layers > 0 and is_train:
-    mtp_loss = calculate_mtp_loss(intermediate_outputs, config)
-    loss = _add_aux_loss(loss, mtp_loss)
-
-  # Calculate and add auxiliary Indexer loss
   indexer_loss = 0.0
-  if config.use_indexer and config.indexer_loss_scaling_factor > 0.0:
-    # Recursively collect per-layer indexer losses across all scanned transformer layers.
-    indexer_losses_list = maxtext_utils.collect_intermediates_by_suffix(intermediate_outputs, "indexer_loss")
-    if indexer_losses_list:
-      indexer_loss = jnp.mean(jnp.concatenate([jnp.atleast_1d(x) for x in indexer_losses_list]))
-      # Injects loss into scalar objective to drive backward gradients for indexer weights.
-      loss = _add_aux_loss(loss, indexer_loss)
-    else:
-      max_logging.debug("No Indexer loss found. Defaulting to 0.0.")
-
-  # get MoE load balance loss
   moe_lb_loss = 0.0
-  if config.num_experts > 1:
-    moe_lb_losses = maxtext_utils.collect_intermediates_by_suffix(intermediate_outputs, "moe_lb_loss")
-    if moe_lb_losses:
-      lb_losses = jnp.concatenate(moe_lb_losses)
-      # Megatron-LM (MoEAuxLossAutoScaler) adds every MoE layer's aux loss to the objective, so routers
-      # that use its seq_aux_loss sum over layers (decoder + MTP); other routers keep the average.
-      moe_lb_loss = jnp.sum(lb_losses) if moe.uses_megatron_seq_aux_loss(config) else jnp.mean(lb_losses)
-      loss = _add_aux_loss(loss, moe_lb_loss)
-    else:
-      max_logging.debug("\nNo MoE load balance loss found. Defaulting to 0.0.")
+  if m3_out is not None:
+    if m3_out.aux_loss is not None:
+      loss = _add_aux_loss(loss, m3_out.aux_loss)
+    if "mtp_loss" in m3_out.aux_metrics:
+      mtp_loss = m3_out.aux_metrics["mtp_loss"]
+    if "moe_lb_loss" in m3_out.aux_metrics:
+      moe_lb_loss = m3_out.aux_metrics["moe_lb_loss"]
+    if "indexer_loss" in m3_out.aux_metrics:
+      indexer_loss = m3_out.aux_metrics["indexer_loss"]
+  else:
+    # Calculate and Add MTP Loss
+    if config.mtp_num_layers > 0 and is_train:
+      mtp_loss = calculate_mtp_loss(intermediate_outputs, config)
+      loss = _add_aux_loss(loss, mtp_loss)
+
+    # Calculate and add auxiliary Indexer loss
+    if config.use_indexer and config.indexer_loss_scaling_factor > 0.0:
+      # Recursively collect per-layer indexer losses across all scanned transformer layers.
+      indexer_losses_list = maxtext_utils.collect_intermediates_by_suffix(intermediate_outputs, "indexer_loss")
+      if indexer_losses_list:
+        indexer_loss = jnp.mean(jnp.concatenate([jnp.atleast_1d(x) for x in indexer_losses_list]))
+        # Injects loss into scalar objective to drive backward gradients for indexer weights.
+        loss = _add_aux_loss(loss, indexer_loss)
+      else:
+        max_logging.debug("No Indexer loss found. Defaulting to 0.0.")
+
+    # get MoE load balance loss
+    if config.num_experts > 1:
+      moe_lb_losses = maxtext_utils.collect_intermediates_by_suffix(intermediate_outputs, "moe_lb_loss")
+      if moe_lb_losses:
+        lb_losses = jnp.concatenate(moe_lb_losses)
+        # Megatron-LM (MoEAuxLossAutoScaler) adds every MoE layer's aux loss to the objective, so routers
+        # that use its seq_aux_loss sum over layers (decoder + MTP); other routers keep the average.
+        moe_lb_loss = jnp.sum(lb_losses) if moe.uses_megatron_seq_aux_loss(config) else jnp.mean(lb_losses)
+        loss = _add_aux_loss(loss, moe_lb_loss)
+      else:
+        max_logging.debug("\nNo MoE load balance loss found. Defaulting to 0.0.")
 
   # get MoE routed bias term updates
   moe_bias_updates = None
@@ -472,6 +521,10 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
       "mtp_loss": mtp_loss,
       "batch_stats": (intermediate_outputs.get("batch_stats", None) if hasattr(intermediate_outputs, "get") else None),
   }
+  if m3_out is not None:
+    # Carry the weighted `aux_loss` explicitly so `gradient_accumulation_loss_and_grad` and
+    # `MaxTextTrainingEngine._normalize_loss_output` do not sum unweighted `aux_metrics` with weight 1.0.
+    aux["aux_loss"] = m3_out.aux_loss if m3_out.aux_loss is not None else jnp.array(0.0, dtype=jnp.float32)
   te_moe_block = getattr(config, "te_moe_block", False)
   if te_moe_block:
     overflow_values = maxtext_utils.collect_intermediates_by_suffix(intermediate_outputs, "te_moe_capacity_overflow")

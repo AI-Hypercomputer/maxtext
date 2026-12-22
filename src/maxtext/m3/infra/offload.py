@@ -1217,6 +1217,7 @@ def _offloaded_model_class(cls: type[nnx.Module]) -> type[nnx.Module]:
   subcls = _OFFLOADED_MODEL_CLASSES.get(cls)
   if subcls is None:
     parent_call = cls.__call__
+    parent_apply_output_head = getattr(cls, "apply_output_head", None)
     parent_vocab_tiling = getattr(cls, "logits_from_hidden_states_for_vocab_tiling", None)
 
     def _with_device_params(self: Any, fn: Any, *args: Any, **kwargs: Any) -> Any:
@@ -1248,6 +1249,9 @@ def _offloaded_model_class(cls: type[nnx.Module]) -> type[nnx.Module]:
     def _call(self: Any, *args: Any, **kwargs: Any) -> Any:
       return _with_device_params(self, parent_call, *args, **kwargs)
 
+    def _apply_output_head(self: Any, *args: Any, **kwargs: Any) -> Any:
+      return _with_device_params(self, parent_apply_output_head, *args, **kwargs)
+
     def _vocab_tiling(self: Any, *args: Any, **kwargs: Any) -> Any:
       return _with_device_params(self, parent_vocab_tiling, *args, **kwargs)
 
@@ -1258,6 +1262,8 @@ def _offloaded_model_class(cls: type[nnx.Module]) -> type[nnx.Module]:
         "_is_host_offloaded_params": True,
         "__call__": _call,
     }
+    if parent_apply_output_head is not None:
+      namespace["apply_output_head"] = _apply_output_head
     if parent_vocab_tiling is not None:
       namespace["logits_from_hidden_states_for_vocab_tiling"] = _vocab_tiling
 

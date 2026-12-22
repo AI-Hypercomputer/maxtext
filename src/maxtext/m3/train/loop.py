@@ -115,6 +115,7 @@ from maxtext.m3.configs import cli_parser
 from maxtext.m3.configs.pyconfig_bridge import to_pyconfig
 from maxtext.m3.configs.training_config import validate_training_config
 from maxtext.m3.core import kernels as m3_kernels
+from maxtext.m3.core.interfaces import CausalLM, CausalLMOutput
 from maxtext.m3.core.sharding import (
     Sharding,
     TensorType,
@@ -247,8 +248,24 @@ def make_synthetic_batch(config, mesh: Mesh, spec: P | Sharding, key: jax.Array)
 
 
 def loss_fn(model: nnx.Module, batch: dict[str, jax.Array]) -> jax.Array:
-  """Mean next-token cross entropy, computed in float32."""
-  logits = model(batch["inputs"], batch["positions"])
+  """Mean next-token cross entropy (plus optional `CausalLMOutput.aux_loss`), computed in float32."""
+  if isinstance(model, CausalLM):
+    segment_ids = batch.get("segment_ids")
+    if segment_ids is None:
+      segment_ids = batch.get("inputs_segmentation")
+    out = model(
+        batch["inputs"],
+        batch["positions"],
+        segment_ids,
+        targets=batch.get("targets"),
+        deterministic=False,
+    )
+    is_causal_out = True
+    logits = out.logits
+  else:
+    out = model(batch["inputs"], batch["positions"])
+    is_causal_out = isinstance(out, CausalLMOutput)
+    logits = out.logits if is_causal_out else out
   with jax.named_scope("cross_entropy"):
     logits_fp32 = logits.astype(jnp.float32)
     if not jax.sharding.get_abstract_mesh().empty and ambient_mesh_is_explicit():
@@ -260,7 +277,10 @@ def loss_fn(model: nnx.Module, batch: dict[str, jax.Array]) -> jax.Array:
       )(logits_fp32, batch["targets"])
     else:
       losses = optax.softmax_cross_entropy_with_integer_labels(logits_fp32, batch["targets"])
-    return jnp.mean(losses)
+    loss = jnp.mean(losses)
+  if is_causal_out and out.aux_loss is not None:
+    loss = loss + jnp.asarray(out.aux_loss, jnp.float32)
+  return loss
 
 
 @nnx.jit(donate_argnums=(0, 1))

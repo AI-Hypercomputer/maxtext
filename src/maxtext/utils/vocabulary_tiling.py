@@ -39,24 +39,47 @@ logger = logging.getLogger(__name__)
 # Submodule names whose params are used by logits_from_hidden_states_for_vocab_tiling:
 # the final norm, the LM-head dense, and the embedding table when logits are tied.
 # vocab_tiling_nnx_loss splits these out as the only params the loss differentiates.
-_OUTPUT_HEAD_PATH_KEYS = ("token_embedder", "shared_embedding", "decoder_norm", "logits_dense")
+# TODO(m3): Remove HF-named m3 keys (`lm_head`, `final_norm`, `embed_tokens`, final `norm`) once
+# use_m3_model=true vocab tiling migrates off legacy `train.py` / `vocabulary_tiling.py`.
+_OUTPUT_HEAD_PATH_KEYS = (
+    "token_embedder",
+    "shared_embedding",
+    "decoder_norm",
+    "final_norm",
+    "logits_dense",
+    "lm_head",
+)
+_FINAL_NORM_CONTAINERS = ("model", "language_model", "decoder")
 
 
-def _is_output_head_param_path(path, _value):
-  """Filter for nnx.split: True when the param path belongs to the output head."""
-
+def _path_key_name(key):
   # JAX path entries differ by key type: DictKey uses .key, GetAttrKey uses .name
   # in newer Flax and .attr in older. Check all three so the filter survives
   # version upgrades.
-  def _name(k):
-    for attr in ("key", "attr", "name"):
-      v = getattr(k, attr, None)
-      if v is not None:
-        return str(v)
-    return str(k)
+  for attr in ("key", "attr", "name"):
+    v = getattr(key, attr, None)
+    if v is not None:
+      return str(v)
+  return str(key)
 
-  keys = [_name(k) for k in path]
-  return any(k in keys for k in _OUTPUT_HEAD_PATH_KEYS)
+
+def _make_output_head_param_filter(model):
+  """Returns an `nnx.split` filter matching only output-head params for `model`."""
+  # Include HF `embed_tokens` only when tied (no separate `lm_head`, or `tie_word_embeddings=True`)
+  # so untied models do not all-gather the full input embedding table under `vocab_tiling_ag_once`.
+  tied_embed_tokens = getattr(model, "lm_head", None) is None or bool(
+      getattr(getattr(model, "config", None), "tie_word_embeddings", False)
+  )
+  head_keys = _OUTPUT_HEAD_PATH_KEYS + (("embed_tokens",) if tied_embed_tokens else ())
+
+  def _is_output_head_param_path(path, _value):
+    keys = [_path_key_name(k) for k in path]
+    is_final_norm = (bool(keys) and keys[0] == "norm") or (
+        len(keys) >= 2 and keys[0] in _FINAL_NORM_CONTAINERS and keys[1] == "norm"
+    )
+    return is_final_norm or any(k in keys for k in head_keys)
+
+  return _is_output_head_param_path
 
 
 def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
@@ -132,7 +155,7 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
   # rest (rngs) are passed through the custom_vjp but not differentiated. They go through
   # as primals rather than closure captures: capturing them leaks tracers across the
   # custom_vjp + lax.scan boundary, which fails for tied embeddings.
-  graphdef, head_params, other_params, rest = nnx.split(model, _is_output_head_param_path, nnx.Param, ...)
+  graphdef, head_params, other_params, rest = nnx.split(model, _make_output_head_param_filter(model), nnx.Param, ...)
 
   if config.vocab_tiling_ag_once:
     # all gather the output head over the embed-sharding axes; doing it before

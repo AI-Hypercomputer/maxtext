@@ -41,6 +41,7 @@ from jax.sharding import AxisType, Mesh
 from maxtext.common import train_state_nnx
 from maxtext.common.common_types import ShardMode
 from maxtext.configs import pyconfig
+from maxtext.m3.core.interfaces import CausalLM
 from maxtext.optimizers import optimizers
 from maxtext.trainers.diloco import diloco
 from maxtext.trainers.pre_train import train
@@ -142,6 +143,10 @@ def _collect_nnx_activation_shardings(create_model_fn, config, mesh):
 
   def _nnx_forward(decoder_input_tokens, decoder_positions, decoder_segment_ids):
     model_instance = create_model_fn()
+    # TODO(m3): Remove this CausalLM bridge once use_m3_model=true AOT compilation migrates off
+    # legacy `train_compile.py` onto `M3Trainer.compile_aot()`.
+    if isinstance(model_instance, CausalLM):
+      return model_instance(decoder_input_tokens, decoder_positions, decoder_segment_ids)
     return model_instance(
         decoder_input_tokens=decoder_input_tokens,
         decoder_positions=decoder_positions,

@@ -214,11 +214,16 @@ def _normalize_loss_output(out: Any, has_aux: bool) -> sft_utils.LossOutput:
       # `aux["mtp_loss"]` must remain per-microbatch normalized means for metric logging. Scale
       # them by `total_weights` here to reconstruct the token-weighted sum for `WeightedMetric`
       # aggregation across variable-token micro-batches.
-      aux_loss = sum(
-          jnp.asarray(aux[key], jnp.float32)
-          for key in ("moe_lb_loss", "indexer_loss", "mtp_loss")
-          if aux.get(key) is not None
-      )
+      if "aux_loss" in aux and aux["aux_loss"] is not None:
+        # `CausalLM` models emit their weighted auxiliary objective in `aux["aux_loss"]` while keeping
+        # `aux["moe_lb_loss"]` / `aux["mtp_loss"]` / `aux["indexer_loss"]` unweighted for logging.
+        aux_loss = jnp.asarray(aux["aux_loss"], jnp.float32)
+      else:
+        aux_loss = sum(
+            jnp.asarray(aux[key], jnp.float32)
+            for key in ("moe_lb_loss", "indexer_loss", "mtp_loss")
+            if aux.get(key) is not None
+        )
       primary_loss = sft_utils.WeightedMetric(
           unreduced_sum=aux["xent_sum"] + aux_loss * jnp.asarray(aux["total_weights"], jnp.float32),
           denominator=aux["total_weights"],

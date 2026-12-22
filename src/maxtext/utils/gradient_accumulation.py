@@ -182,9 +182,10 @@ def gradient_accumulation_loss_and_grad(
       with loop_unroll_ctx:
         (_, aux), cur_batch_gradient = grad_func(model, config, data, rng, ga_params, is_train=True)
     acc_grad_and_loss["loss"] += aux["xent_sum"] + aux.get("dpo_loss", 0.0)
-    acc_grad_and_loss["moe_lb_loss"] += aux["moe_lb_loss"]
-    acc_grad_and_loss["indexer_loss"] += aux["indexer_loss"]
-    acc_grad_and_loss["mtp_loss"] += aux["mtp_loss"]
+    if "aux_loss" in aux and aux["aux_loss"] is not None:
+      acc_grad_and_loss["aux_loss"] += aux["aux_loss"]
+    else:
+      acc_grad_and_loss["aux_loss"] += aux["moe_lb_loss"] + aux["indexer_loss"] + aux["mtp_loss"]
     acc_grad_and_loss["grad"] = jax.tree_util.tree_map(lambda x, y: x + y, cur_batch_gradient, acc_grad_and_loss["grad"])
     acc_grad_and_loss["total_weights"] += aux["total_weights"]
     return acc_grad_and_loss, aux
@@ -203,9 +204,7 @@ def gradient_accumulation_loss_and_grad(
       "loss": 0.0,  # accumulates xent_sum across microbatches
       "grad": init_grad,
       "total_weights": 0,
-      "moe_lb_loss": 0.0,
-      "indexer_loss": 0.0,
-      "mtp_loss": 0.0,
+      "aux_loss": 0.0,
       "ga_params": ga_params,
   }
   if is_nnx:
@@ -216,12 +215,7 @@ def gradient_accumulation_loss_and_grad(
   )
   has_weights = grad_and_loss["total_weights"] > 0
   denominator = jnp.maximum(grad_and_loss["total_weights"], 1)
-  loss = (
-      grad_and_loss["loss"] / denominator
-      + grad_and_loss["moe_lb_loss"] / config.gradient_accumulation_steps
-      + grad_and_loss["indexer_loss"] / config.gradient_accumulation_steps
-      + grad_and_loss["mtp_loss"] / config.gradient_accumulation_steps
-  )
+  loss = grad_and_loss["loss"] / denominator + grad_and_loss["aux_loss"] / config.gradient_accumulation_steps
   loss = jnp.where(has_weights, loss, 0.0)
   raw_grads = grad_and_loss["grad"]
   if data_parallel_active:
@@ -242,8 +236,8 @@ def gradient_accumulation_loss_and_grad(
   aux = jax.tree.map(lambda x: jnp.sum(x, axis=0), aux)  # pytype: disable=module-attr
   # The auxiliary losses are per-microbatch means; the step's value is their mean over microbatches (as in `loss`
   # above), not their sum, so the logged learning/{moe_lb,indexer,mtp}_loss match GA=1.
-  for key in ("moe_lb_loss", "indexer_loss", "mtp_loss"):
-    if key in aux:
+  for key in ("aux_loss", "moe_lb_loss", "indexer_loss", "mtp_loss"):
+    if aux.get(key) is not None:
       aux[key] = aux[key] / config.gradient_accumulation_steps
   text_bias_rate = float(getattr(config, "routed_bias_update_rate", 0.0))
   vl_rate = resolve_vl_bias_update_rate(config)
