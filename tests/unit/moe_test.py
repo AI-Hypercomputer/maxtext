@@ -17,6 +17,7 @@ import contextlib
 import dataclasses
 import functools
 import hashlib
+import importlib.metadata
 import re
 import sys
 from types import SimpleNamespace
@@ -34,6 +35,7 @@ import jax.numpy as jnp
 from jax.experimental.pallas import tpu as pltpu
 import ml_dtypes
 import numpy as np
+from packaging.version import InvalidVersion, Version
 import qwix
 import qwix.pallas as qpl
 from jax.sharding import Mesh, PartitionSpec as P
@@ -5442,6 +5444,26 @@ class QuantizedMoeTest(parameterized.TestCase):
 
     return model
 
+  @staticmethod
+  def _gmm_v2_ep_compiler_options(cfg: Config) -> dict[str, bool] | None:
+    """Returns compiler options to bypass an XLA TPU7x gather_fusion bug on libtpu < 0.0.52."""
+    if not (
+        cfg.ici_expert_parallelism > 1
+        and cfg.quantization
+        and cfg.use_gmm_v2
+        and any("TPU7x" in d.device_kind for d in jax.devices())
+    ):
+      return None
+    try:
+      libtpu_version = Version(importlib.metadata.version("libtpu"))
+    except (importlib.metadata.PackageNotFoundError, InvalidVersion):
+      return None
+    if libtpu_version < Version("0.0.52"):
+      # Workaround for XLA TPU7x gather_fusion retiling-copy bug fixed in libtpu >= 0.0.52.
+      # TODO(b/543017989): Remove once OSS CI upgrades to libtpu >= 0.0.52.
+      return {"xla_tpu_offload_all_supported_gathers_to_sparsecore": True}
+    return None
+
   def _run_moe_loss_and_grad(
       self,
       cfg: Config,
@@ -5449,6 +5471,7 @@ class QuantizedMoeTest(parameterized.TestCase):
       hidden_states: jax.Array,
       variables=None,
       return_variables: bool = False,
+      compiler_options: dict[str, bool] | None = None,
   ):
     """Executes forward pass, loss calculation, and backward gradients for RoutedMoE."""
     devices_array = maxtext_utils.create_device_mesh(cfg)
@@ -5462,7 +5485,8 @@ class QuantizedMoeTest(parameterized.TestCase):
         loss = loss + lb_loss.astype(jnp.float32)
       return loss, out
 
-    loss_and_grad = jax.jit(jax.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True))
+    jit_kwargs = {"compiler_options": compiler_options} if compiler_options else {}
+    loss_and_grad = jax.jit(jax.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True), **jit_kwargs)
 
     with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
       if variables is None:
@@ -5512,7 +5536,6 @@ class QuantizedMoeTest(parameterized.TestCase):
           ("tokamax_v2_fp8_dynamic", "fp8_full", True, True, False, 1, True, "per_tensor"),
       ]
   )
-  @pytest.mark.skip_on_tpu7x  # TODO(b/543017989): Investigate correctness failures
   @pytest.mark.tpu_only
   def test_gmm_grad_equivalence(
       self,
@@ -5629,9 +5652,52 @@ class QuantizedMoeTest(parameterized.TestCase):
         shard_embed_moe_on_fsdp=shard_embed_moe_on_fsdp,
     )
     reuse_vars = variables_ref if (ici_expert_parallelism == 1 and not shard_embed_moe_on_fsdp) else None
-    tree_tgt = self._run_moe_loss_and_grad(cfg_tgt, rng_model, hidden_states, variables=reuse_vars)
+    tree_tgt = self._run_moe_loss_and_grad(
+        cfg_tgt,
+        rng_model,
+        hidden_states,
+        variables=reuse_vars,
+        compiler_options=self._gmm_v2_ep_compiler_options(cfg_tgt),
+    )
 
     compare_tree(tree_ref, tree_tgt, 0.22 if quantization else 0.012)
+
+  def test_gmm_v2_ep_compiler_options(self):
+    """Verifies TPU7x libtpu < 0.0.52 compiler_options gating for quantized gmm_v2 EP."""
+    expected = {"xla_tpu_offload_all_supported_gathers_to_sparsecore": True}
+    base_cfg = SimpleNamespace(ici_expert_parallelism=4, quantization="fp8_full", use_gmm_v2=True)
+    tpu7x = [SimpleNamespace(device_kind="TPU7x")]
+
+    with mock.patch.object(jax, "devices", return_value=tpu7x):
+      for version in ("0.0.51", "0.0.52.dev20261025"):
+        with mock.patch.object(importlib.metadata, "version", return_value=version):
+          self.assertEqual(self._gmm_v2_ep_compiler_options(base_cfg), expected)
+
+      for version in ("0.0.52", "0.0.55", "invalid"):
+        with mock.patch.object(importlib.metadata, "version", return_value=version):
+          self.assertIsNone(self._gmm_v2_ep_compiler_options(base_cfg))
+
+      with mock.patch.object(
+          importlib.metadata,
+          "version",
+          side_effect=importlib.metadata.PackageNotFoundError("libtpu"),
+      ):
+        self.assertIsNone(self._gmm_v2_ep_compiler_options(base_cfg))
+
+      for overrides in (
+          {"ici_expert_parallelism": 1},
+          {"quantization": ""},
+          {"use_gmm_v2": False},
+      ):
+        cfg = SimpleNamespace(**{**vars(base_cfg), **overrides})
+        with mock.patch.object(importlib.metadata, "version", return_value="0.0.51"):
+          self.assertIsNone(self._gmm_v2_ep_compiler_options(cfg))
+
+    with (
+        mock.patch.object(jax, "devices", return_value=[SimpleNamespace(device_kind="TPU v6 lite")]),
+        mock.patch.object(importlib.metadata, "version", return_value="0.0.51"),
+    ):
+      self.assertIsNone(self._gmm_v2_ep_compiler_options(base_cfg))
 
   def _run_moe_quantize_token_all_gather(
       self,
