@@ -48,7 +48,12 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh
 from maxtext.common import checkpointing
-from maxtext.common.common_types import MODEL_MODE_AUTOREGRESSIVE, MODEL_MODE_TRAIN
+from maxtext.common.common_types import (
+    MODEL_MODE_AUTOREGRESSIVE,
+    MODEL_MODE_TRAIN,
+    is_fp8_dtype,
+    is_quantized_weight_dtype,
+)
 from maxtext.configs import pyconfig
 from maxtext.experimental.lineage import lineage_adapter
 from maxtext.integration.tunix.tunix_adapter import TunixMaxTextAdapter
@@ -1454,17 +1459,117 @@ def _resolve_pretrained_restore_checkpointer_and_metadata(
   return ckptr, metadata
 
 
+# Quantized weights that carry a companion `<weight>_scale` leaf in FP8 models.
+_FP8_SCALED_WEIGHTS = ("wi", "wi_0", "wi_1", "wo", "kernel")
+
+
+def _unquantized_ckpt_dtype(target, meta_tree, weight_key):
+  """Stored dtype of an unquantized checkpoint weight that the model holds in FP8 with a scale, else None.
+
+  The model holds `weight_key` and `<weight_key>_scale`; the checkpoint holds the weight (or `wi_0`/`wi_1` for a
+  fused `wi`) in a non-quantized dtype and no scale. Such a weight restores in its stored dtype, since casting it to
+  FP8 without a scale would saturate it, and `_quantize_unquantized_fp8_weights` quantizes it after restore.
+  """
+  if (
+      weight_key not in _FP8_SCALED_WEIGHTS
+      or weight_key not in target
+      or f"{weight_key}_scale" not in target
+      or f"{weight_key}_scale" in meta_tree
+  ):
+    return None
+  # Only FP8 model weights are quantized after restore; other scaled weights (e.g. FP4 MoE experts) keep the plain
+  # restore path, which then fails loudly on the missing scale instead of after a full-precision restore.
+  tgt_entry = target[weight_key]
+  if isinstance(tgt_entry, dict) and "value" in tgt_entry:
+    tgt_entry = tgt_entry["value"]
+  tgt_dtype = getattr(tgt_entry, "dtype", None) or getattr(getattr(tgt_entry, "value", None), "dtype", None)
+  if not is_fp8_dtype(tgt_dtype):
+    return None
+  ckpt_key = "wi_0" if weight_key == "wi" and "wi" not in meta_tree and "wi_1" in meta_tree else weight_key
+  meta_entry = meta_tree.get(ckpt_key)
+  if isinstance(meta_entry, dict) and "value" in meta_entry:
+    meta_entry = meta_entry["value"]
+  stored = getattr(meta_entry, "dtype", None)
+  return None if stored is None or is_quantized_weight_dtype(stored) else stored
+
+
+def _quantize_unquantized_fp8_weights(ckpt_tree, model_arrays_tree, compute_dtype=None, scan_axis=None):
+  """Quantizes unquantized checkpoint weights to the model's FP8 dtype and fills their missing `*_scale` leaves.
+
+  Runs after fusion and shape alignment, on every `_FP8_SCALED_WEIGHTS` leaf whose model weight is FP8 and whose
+  `<weight>_scale` the model holds but the checkpoint lacks (see `_unquantized_ckpt_dtype`). The scale takes the
+  model's scale shape (per-tensor, block-wise or per-channel), so the result is what `dequantize_weight` expects.
+
+  Args:
+    ckpt_tree: The restored checkpoint (nested dicts).
+    model_arrays_tree: The model's arrays, same structure.
+    compute_dtype: The weights are cast to this dtype (`config.dtype`) before quantizing, as the WeightConverter and
+      the trainer's FP8 fake quantization do, so all three give the same bytes.
+    scan_axis: `param_scan_axis` of a scanned model. A scanned per-tensor scale is `(num_layers,)` while its kernel
+      is `(K, num_layers, N)`; it is quantized per layer along this axis.
+  """
+  if not isinstance(ckpt_tree, dict) or not isinstance(model_arrays_tree, dict):
+    return ckpt_tree
+  new_node = {}
+  for k, v in ckpt_tree.items():
+    new_node[k] = (
+        _quantize_unquantized_fp8_weights(v, model_arrays_tree[k], compute_dtype, scan_axis) if isinstance(v, dict) else v
+    )
+  for weight_key in _FP8_SCALED_WEIGHTS:
+    scale_key = f"{weight_key}_scale"
+    if weight_key not in new_node or scale_key in new_node or scale_key not in model_arrays_tree:
+      continue
+    w_model, scale_model = model_arrays_tree[weight_key], model_arrays_tree[scale_key]
+    w_ckpt = new_node[weight_key]
+    if not is_fp8_dtype(w_model.dtype) or is_quantized_weight_dtype(w_ckpt.dtype):
+      continue
+    w_src = w_ckpt.astype(compute_dtype) if compute_dtype is not None else w_ckpt
+    scale_shape = _scanned_per_tensor_scale_shape(w_model.shape, scale_model.shape, scan_axis) or scale_model.shape
+    q_w, scale = quantizations.quantize_weight_for_scale(w_src, scale_shape, w_model.dtype, scale_model.dtype)
+    new_node[weight_key] = jax.device_put(q_w, w_model.sharding)
+    new_node[scale_key] = jax.device_put(scale.reshape(scale_model.shape), scale_model.sharding)
+    if isinstance(w_ckpt, jax.Array):
+      w_ckpt.delete()  # Free the high-precision copy before quantizing the next weight.
+  return new_node
+
+
+def _scanned_per_tensor_scale_shape(weight_shape, scale_shape, scan_axis):
+  """The full-rank scale shape `(1, .., L, .., 1)` of a scanned per-tensor `(L,)` scale, or None for other scales.
+
+  `create_scanned_layers` stacks a per-tensor `()` scale to `(L,)` but the kernel to `(..., L at scan_axis, ...)`;
+  `quantize_weight_for_scale` would right-align `(L,)` with the last kernel axis instead.
+  """
+  # A scanned DenseGeneral kernel has at least 3 axes; unscanned layers never hold a 1D scale.
+  if scan_axis is None or len(scale_shape) != 1 or len(weight_shape) < 3 or len(weight_shape) <= scan_axis:
+    return None
+  if weight_shape[scan_axis] != scale_shape[0]:
+    return None
+  return (1,) * scan_axis + tuple(scale_shape) + (1,) * (len(weight_shape) - scan_axis - 1)
+
+
 # pylint: disable=too-many-positional-arguments
 def _adjust_target_for_moe_fusion(target, meta_tree, is_nnx, use_value_wrapper=True):
-  """Splits fused `wi` / 3D `wi_scale` targets back into `wi_0`/`wi_1` (+ scales) for unfused Orbax restore."""
+  """Adjusts the model's restore target to the checkpoint layout for Orbax restore.
+
+  Splits fused `wi` / 3D `wi_scale` targets back into `wi_0`/`wi_1` (+ scales). For an FP8 model loading an
+  unquantized checkpoint, drops the `*_scale` leaves the checkpoint lacks and restores the weights in their stored
+  dtype (see `_unquantized_ckpt_dtype`).
+  """
   if not hasattr(target, "items") or not hasattr(meta_tree, "items"):
     return target
   new_target = {}
   for k, v in target.items():
+    if k.endswith("_scale") and _unquantized_ckpt_dtype(target, meta_tree, k[: -len("_scale")]) is not None:
+      continue  # Populated by `_quantize_unquantized_fp8_weights` after restore.
+    unquantized_dtype = _unquantized_ckpt_dtype(target, meta_tree, k)
     if k == "wi" and "wi" not in meta_tree and "wi_0" in meta_tree and "wi_1" in meta_tree:
       arr = v if (not is_nnx or not use_value_wrapper) else v["value"]
       half_dim = arr.shape[-1] // 2
-      half_spec = jax.ShapeDtypeStruct(shape=arr.shape[:-1] + (half_dim,), dtype=arr.dtype, sharding=arr.sharding)
+      half_spec = jax.ShapeDtypeStruct(
+          shape=arr.shape[:-1] + (half_dim,),
+          dtype=arr.dtype if unquantized_dtype is None else unquantized_dtype,
+          sharding=arr.sharding,
+      )
       if not is_nnx or not use_value_wrapper:
         new_target["wi_0"] = half_spec
         new_target["wi_1"] = half_spec
@@ -1486,6 +1591,10 @@ def _adjust_target_for_moe_fusion(target, meta_tree, is_nnx, use_value_wrapper=T
       else:
         new_target["wi_0_scale"] = {"value": half_spec}
         new_target["wi_1_scale"] = {"value": half_spec}
+    elif unquantized_dtype is not None:
+      arr = v if (not is_nnx or not use_value_wrapper) else v["value"]
+      spec = jax.ShapeDtypeStruct(shape=arr.shape, dtype=unquantized_dtype, sharding=arr.sharding)
+      new_target[k] = spec if (not is_nnx or not use_value_wrapper) else {"value": spec}
     else:
       new_target[k] = _adjust_target_for_moe_fusion(
           v,
@@ -1875,6 +1984,12 @@ def from_pretrained(
           return _align_checkpoint_to_model_shapes(ckpt, model_arr, axes)
 
         checkpoint = _walk_align(checkpoint, model_arrays, specs)
+        checkpoint = _quantize_unquantized_fp8_weights(
+            checkpoint,
+            model_arrays,
+            compute_dtype=config.dtype,
+            scan_axis=config.param_scan_axis if config.scan_layers else None,
+        )
         nnx.update(model, checkpoint)
         unrestored = [
             jax.tree_util.keystr(path)

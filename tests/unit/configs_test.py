@@ -367,6 +367,8 @@ def test_weight_planner_rejects_unsupported(make_config, overrides, named):
         ({"fp8_moe": True}, {"moe_quant_dtype": "fp8"}),
         ({"rollout_fp8_moe": True}, {"rollout_moe_dtype": "fp8"}),
         ({"rollout_moe_dtype": "fp4"}, {"rollout_fp8_moe": False, "rollout_moe_dtype": "fp4"}),
+        # A full-FP8 rollout quantizes the routed experts to FP8 too.
+        ({"rollout_fp8_full": True}, {"rollout_fp8_moe": True, "rollout_moe_dtype": "fp8"}),
     ],
 )
 def test_moe_dtype_aliases_resolve(make_config, overrides, expected):
@@ -382,11 +384,29 @@ def test_moe_dtype_aliases_resolve(make_config, overrides, expected):
         {"fp8_moe": True, "moe_quant_dtype": "fp4"},
         {"fp8_moe_fake_quant": True, "moe_fake_quant_dtype": "fp4"},
         {"rollout_fp8_moe": True, "rollout_moe_dtype": "fp4"},
+        {"rollout_fp8_full": True, "rollout_moe_dtype": "fp4"},
     ],
 )
 def test_moe_dtype_alias_conflicts_rejected(make_config, overrides):
   with pytest.raises(ValidationError, match="conflicts with"):
     make_config(**overrides)
+
+
+@pytest.mark.parametrize("make_config", [_base_config_with, _rl_config_with])
+def test_rollout_fp8_full_config_checks(make_config):
+  # The alias is checked first, so the error names rollout_fp8_full rather than the derived rollout_fp8_moe.
+  with pytest.raises(ValidationError, match="rollout_fp8_full=True quantizes the routed experts to FP8 and conflicts"):
+    make_config(rollout_fp8_full=True, rollout_moe_dtype="fp4")
+  # MoE: the routed experts use per-channel FP8 scales, so block-wise dense scales are rejected with a clear error.
+  moe = {"num_experts": 8, "base_moe_mlp_dim": 7168} if make_config is _base_config_with else {"num_experts": 8}
+  with pytest.raises(ValidationError, match="rollout_fp8_full=True on a MoE model"):
+    make_config(**moe, rollout_fp8_full=True, weight_block_size=128)
+  make_config(**moe, rollout_fp8_full=True)
+
+
+def test_rollout_fp8_full_block_wise_on_a_dense_model():
+  config = _base_config_with(rollout_fp8_full=True, weight_block_size=128)
+  assert config.rollout_fp8_full and config.rollout_fp8_moe
 
 
 @pytest.mark.parametrize(

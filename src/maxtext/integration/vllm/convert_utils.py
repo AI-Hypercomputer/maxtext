@@ -527,7 +527,8 @@ def _align_per_axis(
     return arr
 
   last_key = key_path.split(".")[-1]
-  if last_key in MOE_MLP_WEIGHTS:
+  # MoE weights and their scales are zero-padded (a padded scale only multiplies zero-padded codes).
+  if last_key in MOE_MLP_WEIGHTS or (last_key.endswith("_scale") and last_key[: -len("_scale")] in MOE_MLP_WEIGHTS):
     if isinstance(tgt_sharding, jax.sharding.NamedSharding):
       mesh = tgt_sharding.mesh
       pad_specs = []
