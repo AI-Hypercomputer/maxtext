@@ -4540,14 +4540,13 @@ class DatasetGeneral(BaseModel):
 
   @model_validator(mode="after")
   def validate_rampup_batch_size(self) -> "DatasetGeneral":
-    """Rejects rampup settings that would otherwise disable rampup silently.
+    """Rejects rampup settings that would otherwise misconfigure or skip rampup.
 
-    `MaxTextConfig` derives the rampup schedule behind guards that fall through
-    to `rampup_end_step = 0`, so an unusable combination leaves rampup switched
-    off with no diagnostic. A non-multiple increment is worse: the floor
-    division truncates and the schedule ends at a batch size the user never
-    asked for. These are the checks the legacy config performed in
-    `pyconfig_deprecated.validate_rampup_batch_size`.
+    Without validation, non-positive parameters or `per_device_batch_size <=
+    per_device_batch_size_start` leave rampup unusable, and a non-multiple
+    increment truncates the floor division so the schedule ends at a batch size
+    the user never asked for. These are the checks the legacy config performed
+    in `pyconfig_deprecated.validate_rampup_batch_size`.
     """
     if not self.enable_rampup_batch_size:
       return self
@@ -6749,18 +6748,12 @@ class DerivedValues(BaseModel):
       description="The full path to the managed mldiagnostics directory, derived from `run_name`.",
   )
 
-  rampup_end_step: None | int = Field(None, description="The step at which the batch size ramp-up phase concludes.")
   tensors_on_device: None | list[str] = Field(
       None, description="List of tensors to keep on device memory for custom remat."
   )
   tensors_to_offload: None | list[str] = Field(
       None, description="List of tensors to offload to host memory for custom remat."
   )
-  global_batch_size_to_load_start: None | int = Field(None, description="Starting global batch size for rampup.")
-  global_batch_size_to_load_increment: None | int = Field(
-      None, description="Increment for global batch size during rampup."
-  )
-  rampup_samples_per_increment_to_load: None | float = Field(None, description="Samples per increment for rampup.")
 
 
 # ----------------------------------------------------------------------------
@@ -10627,49 +10620,35 @@ class MaxTextConfig(
         1,
     )
 
-    # Calculate ramp-up batch size parameters if enabled.
-    if self.enable_rampup_batch_size:
-      (
-          self.global_batch_size_to_load_start,
-          _,
-          _,
-      ) = calculate_global_batch_sizes(
-          self.per_device_batch_size_start,
-          self.expansion_factor_real_data,
-          self.num_target_devices,
-          self.gradient_accumulation_steps,
-      )
-      (
-          self.global_batch_size_to_load_increment,
-          _,
-          _,
-      ) = calculate_global_batch_sizes(
-          self.per_device_batch_size_increment,
-          self.expansion_factor_real_data,
-          self.num_target_devices,
-          self.gradient_accumulation_steps,
-      )
-      diff_batch_size = self.global_batch_size_to_load - self.global_batch_size_to_load_start
-      if self.global_batch_size_to_load_increment > 0:
-        num_increments = diff_batch_size // self.global_batch_size_to_load_increment
-        if num_increments > 0:
-          rampup_samples_per_increment = self.global_rampup_samples / num_increments
-          self.rampup_samples_per_increment_to_load = rampup_samples_per_increment
-          total_rampup_steps = 0
-          current_batch_size = self.global_batch_size_to_load_start
-          for _ in range(int(num_increments)):
-            steps_for_this_stage = (
-                math.ceil(rampup_samples_per_increment / current_batch_size) if current_batch_size > 0 else 0
+    # Validate ramp-up batch size parameters against target devices if enabled.
+    if self.enable_rampup_batch_size and self.num_target_devices > 0:
+      raw_global_start = self.num_target_devices * self.per_device_batch_size_start
+      raw_global_increment = self.num_target_devices * self.per_device_batch_size_increment
+      global_start = int(round(raw_global_start))
+      global_increment = int(round(raw_global_increment))
+      global_end = int(round(self.num_target_devices * self.per_device_batch_size))
+      if global_start < 1 or not math.isclose(raw_global_start, global_start, rel_tol=0.0, abs_tol=1e-9):
+        raise ValueError(
+            "num_target_devices * per_device_batch_size_start must be a positive integer when "
+            f"enable_rampup_batch_size=True, got {self.num_target_devices} * "
+            f"{self.per_device_batch_size_start} = {raw_global_start}."
+        )
+      if global_increment < 1 or not math.isclose(raw_global_increment, global_increment, rel_tol=0.0, abs_tol=1e-9):
+        raise ValueError(
+            "num_target_devices * per_device_batch_size_increment must be a positive integer when "
+            f"enable_rampup_batch_size=True, got {self.num_target_devices} * "
+            f"{self.per_device_batch_size_increment} = {raw_global_increment}."
+        )
+      if self.gradient_accumulation_steps > 1:
+        stage_batch_size = global_start
+        while stage_batch_size < global_end:
+          if stage_batch_size % self.gradient_accumulation_steps != 0:
+            raise ValueError(
+                f"Rampup stage global batch size ({stage_batch_size}) on {self.num_target_devices} "
+                f"target devices must be divisible by gradient_accumulation_steps "
+                f"({self.gradient_accumulation_steps}) when enable_rampup_batch_size=True."
             )
-            total_rampup_steps += steps_for_this_stage
-            current_batch_size += self.global_batch_size_to_load_increment
-          self.rampup_end_step = total_rampup_steps
-        else:
-          self.rampup_end_step = 0
-      else:
-        self.rampup_end_step = 0
-    else:
-      self.rampup_end_step = 0
+          stage_batch_size = min(stage_batch_size + global_increment, global_end)
 
     # G. CALCULATE/SET OTHER DERIVED VALUES, E.G. PIPELINE CONFIG
     self._validate_te_quantized_operands(self)

@@ -34,7 +34,10 @@ from jax.sharding import Mesh
 from orbax.checkpoint import v1 as ocp
 import pytest
 
+from maxtext.common import checkpointing
 from maxtext.common import grain_utility
+from maxtext.common import metric_logger as metric_logger_module
+from maxtext.common.data_loader import RampUpDataLoader
 from maxtext.configs import pyconfig
 from maxtext.input_pipeline import multihost_dataloading
 from maxtext.trainers.pre_train import train
@@ -960,6 +963,102 @@ class TrainLoopCleanupTest(unittest.TestCase):
     mock_wait.assert_not_called()
     ckpt_mgr.close.assert_not_called()
     train_iter.close.assert_called_once()
+
+
+class TestSetupTrainLoopRampupExternalRestore(unittest.TestCase):
+  """Tests setup_train_loop reconciles rampup_manager and data_loader with load_full_state_path."""
+
+  def test_setup_train_loop_reconciles_rampup_with_external_full_state_restore(self):
+    num_devices = jax.device_count()
+    restored_step = 5
+    expected_batch_size = 2 * num_devices
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      config = pyconfig.initialize(
+          [None, get_test_config_path()],
+          run_name="ext_restore_step_5",
+          base_output_directory=tmpdir,
+          base_emb_dim=32,
+          base_mlp_dim=32,
+          base_num_query_heads=2,
+          base_num_kv_heads=2,
+          base_num_decoder_layers=1,
+          head_dim=16,
+          max_target_length=32,
+          vocab_size=64,
+          dataset_type="synthetic",
+          enable_checkpointing=True,
+          enable_goodput_recording=False,
+          enable_checkpoint_cloud_logger=False,
+          monitor_goodput=False,
+          enable_rampup_batch_size=True,
+          per_device_batch_size_start=1.0,
+          per_device_batch_size_increment=1.0,
+          per_device_batch_size=4.0,
+          global_rampup_samples=15 * num_devices,
+          steps=12,
+          load_full_state_path="/fake/ext_ckpt/items",
+          skip_jax_distributed_system=True,
+      )
+
+      def _fake_load_state_if_possible(
+          checkpoint_manager,
+          data_iterator,
+          load_parameters_path,
+          load_full_state_path,
+          concurrent_gb,
+          abstract_state,
+          *args,
+          **kwargs,
+      ):
+        del data_iterator, load_parameters_path, concurrent_gb, args, kwargs
+        self.assertIsNone(checkpointing.latest_step(checkpoint_manager))
+        self.assertEqual(load_full_state_path, "/fake/ext_ckpt/items")
+        overlay = abstract_state.to_pure_dict()
+        overlay["optimizer"]["step"] = np.array(restored_step, dtype=np.int32)
+        return {"items": overlay}, None
+
+      with mock.patch.object(
+          maxtext_utils.checkpointing, "load_state_if_possible", side_effect=_fake_load_state_if_possible
+      ):
+        (
+            _,
+            checkpoint_manager,
+            _,
+            model,
+            _,
+            lr_schedule,
+            _,
+            data_loader,
+            rampup_manager,
+            _,
+            train_state,
+        ) = train_utils.setup_train_loop(config, recorder=None)
+
+      try:
+        self.assertEqual(train.get_first_step(model, train_state), restored_step)
+        self.assertIsNotNone(rampup_manager)
+        self.assertEqual(rampup_manager.global_batch_size_current, expected_batch_size)
+        self.assertIs(type(data_loader), RampUpDataLoader)
+
+        batch = data_loader.load_next_batch(rampup_manager=rampup_manager)
+        self.assertEqual(batch["inputs"].shape[0], expected_batch_size)
+
+        with (
+            mock.patch.object(metric_logger_module.max_utils, "initialize_summary_writer", return_value=None),
+            mock.patch.object(metric_logger_module.max_utils, "add_text_to_summary_writer"),
+            mock.patch.object(metric_logger_module.maxtext_utils, "add_config_to_summary_writer"),
+            mock.patch.object(metric_logger_module.max_logging, "log"),
+        ):
+          logger = metric_logger_module.MetricLogger(config, lr_schedule, start_step=restored_step)
+          logger.write_setup_info_to_tensorboard({"w": np.zeros((1,), dtype=np.float32)})
+        metrics = {"scalar": {}}
+        logger.record_train_metrics(metrics, step=restored_step, step_time=0.5)
+        steady_tokens = maxtext_utils.calculate_tokens_training_per_device(config)
+        self.assertAlmostEqual(metrics["scalar"]["perf/per_device_tokens"], steady_tokens * 0.50, places=8)
+      finally:
+        if checkpoint_manager is not None:
+          checkpoint_manager.close()
 
 
 if __name__ == "__main__":

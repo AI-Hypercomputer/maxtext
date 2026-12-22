@@ -26,14 +26,18 @@ from unittest.mock import MagicMock, PropertyMock, patch
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
 from maxtext.configs import pyconfig
+from maxtext.common import metric_logger as metric_logger_module
 from maxtext.common.data_loader import DataLoader, RampUpDataLoader
+from maxtext.common.data_loader import create_dataloader
 from maxtext.input_pipeline.multihost_dataloading import MultiHostDataLoadIterator
 from maxtext.utils import exceptions
+from maxtext.utils import maxtext_utils
 from maxtext.utils import sharding
 from maxtext.utils import train_utils
 from maxtext.utils.maxtext_utils import create_device_mesh, get_shaped_batch
 from maxtext.common.gcloud_stub import is_decoupled
 from maxtext.utils.rampup_batch import RampupBatchManager
+from maxtext.utils.rampup_batch import create_rampup_manager
 from tests.utils.test_helpers import get_test_config_path
 
 
@@ -264,6 +268,43 @@ class DataLoaderTest(unittest.TestCase):
     batch = data_loader.load_next_batch(rampup_manager=rampup_manager)
     self.assertEqual(batch.shape, (mm_rampup_cfg.num_target_devices, mm_rampup_cfg.max_target_length))
     self.assertTrue((np.asarray(batch) == 1).all())
+
+  def test_rampup_dataloader_and_metric_logger_step_alignment(self):
+    """Verifies RampUpDataLoader output batch shapes match MetricLogger recorded tokens/TFLOPs at every step."""
+    num_devices = self.config_rampup.num_target_devices
+    full_batch_size = int(self.config_rampup.per_device_batch_size * num_devices)
+    full_shape = [full_batch_size, self.config_rampup.max_target_length]
+    self.mock_data_iterator.__next__.return_value = {"inputs": np.ones(full_shape, dtype=np.int32)}
+    full_tflops, _, _ = maxtext_utils.calculate_tflops_training_per_device(self.config_rampup, log=False)
+
+    for start_step in (0, 1, 5, 10):
+      with self.subTest(start_step=start_step):
+        rampup_manager = create_rampup_manager(self.config_rampup, start_step)
+        data_loader = create_dataloader(self.config_rampup, self.mesh, self.mock_data_iterator, None, rampup_manager)
+        with (
+            patch.object(metric_logger_module.max_utils, "initialize_summary_writer", return_value=None),
+            patch.object(metric_logger_module.max_utils, "add_text_to_summary_writer"),
+            patch.object(metric_logger_module.maxtext_utils, "add_config_to_summary_writer"),
+            patch.object(metric_logger_module.max_logging, "log"),
+        ):
+          logger = metric_logger_module.MetricLogger(self.config_rampup, lambda step: 1e-4, start_step=start_step)
+          logger.write_setup_info_to_tensorboard({"w": np.zeros((1,), dtype=np.float32)})
+
+        for step in range(start_step, 12):
+          # Match train.py execution order: load_next_batch (which calls rampup_manager.update())
+          # runs BEFORE train_step and MetricLogger.record_train_metrics.
+          batch = data_loader.load_next_batch(rampup_manager=rampup_manager)
+          metrics = {"scalar": {}}
+          logger.record_train_metrics(metrics, step=step, step_time=0.5)
+
+          expected_total_tokens = batch["inputs"].shape[0] * self.config_rampup.max_target_length
+          recorded_total_tokens = metrics["scalar"]["perf/per_device_tokens"] * num_devices
+          self.assertAlmostEqual(recorded_total_tokens, expected_total_tokens, places=8)
+          self.assertAlmostEqual(
+              metrics["scalar"]["perf/per_device_tflops"] / full_tflops,
+              batch["inputs"].shape[0] / full_batch_size,
+              places=10,
+          )
 
 
 class DataLoaderOnDeviceReshardTest(unittest.TestCase):

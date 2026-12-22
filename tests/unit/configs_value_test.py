@@ -1407,13 +1407,7 @@ class ConfigTest(absltest.TestCase):
     self.assertEqual(config.block_diffusion_canvas_policy, "seed_and_mask")
 
   def test_rampup_batch_size_validation(self):
-    """Unusable rampup settings must raise rather than silently changing the schedule.
-
-    The schedule is derived behind guards that fall through to `rampup_end_step = 0`,
-    so without validation a bad combination either disables rampup with no diagnostic
-    or, when the batch-size change is not a multiple of the increment, ramps to a
-    different final batch size than the one requested.
-    """
+    """Unusable rampup settings must raise rather than silently misconfiguring the schedule."""
     base_args = [
         "",
         _BASE_CONFIG_PATH,
@@ -1433,6 +1427,29 @@ class ConfigTest(absltest.TestCase):
         (["per_device_batch_size=4"], "must be greater than per_device_batch_size_start"),
         (["per_device_batch_size=2"], "must be greater than per_device_batch_size_start"),
         (["per_device_batch_size=15"], "divisible by per_device_batch_size_increment"),
+        (
+            ["per_device_batch_size_start=0.25", "per_device_batch_size_increment=0.0625", "per_device_batch_size=0.75"],
+            "must be a positive integer",
+        ),
+        (
+            [
+                "per_device_batch_size_start=0.1875",
+                "per_device_batch_size_increment=0.1875",
+                "per_device_batch_size=0.75",
+            ],
+            "must be a positive integer",
+        ),
+        (
+            [
+                "ici_fsdp_parallelism=4",
+                "ici_context_parallelism=2",
+                "gradient_accumulation_steps=2",
+                "per_device_batch_size_start=0.375",
+                "per_device_batch_size_increment=0.375",
+                "per_device_batch_size=0.75",
+            ],
+            "divisible by gradient_accumulation_steps",
+        ),
     ]
     mock_devices = [unittest.mock.MagicMock(slice_index=0) for _ in range(8)]
     for bad_args, expected_regex in cases:
@@ -1442,15 +1459,10 @@ class ConfigTest(absltest.TestCase):
           with self.assertRaisesRegex((ValueError, pydantic.ValidationError), expected_regex):
             pyconfig.initialize(argv)
 
-    # A well-formed rampup config is still accepted and still produces a schedule.
+    # A well-formed rampup config is still accepted.
     with unittest.mock.patch("jax.devices", return_value=mock_devices):
       config = pyconfig.initialize(base_args)
     self.assertTrue(config.enable_rampup_batch_size)
-    # With 8 devices, expansion_factor_real_data=-1 (i.e. disabled) and
-    # gradient_accumulation_steps=1: global_batch_size_to_load goes 32 -> 128
-    # in 3 increments of 32, so 500 rampup samples split into ~166.67/increment,
-    # ceil'd per stage at batch sizes 32/64/96 gives 6 + 3 + 2 = 11 rampup steps.
-    self.assertEqual(config.rampup_end_step, 11)
 
   def test_rampup_validation_skipped_when_disabled(self):
     """The checks must not fire when rampup is off, whatever the rampup fields hold."""
@@ -1467,7 +1479,7 @@ class ConfigTest(absltest.TestCase):
     mock_devices = [unittest.mock.MagicMock(slice_index=0) for _ in range(8)]
     with unittest.mock.patch("jax.devices", return_value=mock_devices):
       config = pyconfig.initialize(argv)
-    self.assertEqual(config.rampup_end_step, 0)
+    self.assertFalse(config.enable_rampup_batch_size)
 
   def test_fractional_batch_loads_fewer_rows_with_grad_accum(self):
     """Fractional batches with GA load only the rows the step needs.
@@ -1639,7 +1651,7 @@ class ConfigTest(absltest.TestCase):
         self.assertEqual(eval_rows, (int(8 * scale), 4))
 
   def test_fractional_batch_rampup_keeps_schedule(self):
-    """Fractional ramp-up with GA > 1 keeps the loaded-batch schedule."""
+    """Fractional ramp-up with GA > 1 keeps the full loaded batch size."""
     argv = [
         "",
         _BASE_CONFIG_PATH,
@@ -1659,9 +1671,6 @@ class ConfigTest(absltest.TestCase):
     with unittest.mock.patch("jax.devices", return_value=mock_devices):
       config = pyconfig.initialize(argv)
     self.assertEqual(config.global_batch_size_to_load, 32)
-    self.assertEqual(config.global_batch_size_to_load_start, 16)
-    self.assertEqual(config.global_batch_size_to_load_increment, 16)
-    self.assertEqual(config.rampup_end_step, 32)
 
   def test_fractional_batch_rows_across_slices(self):
     """2 slices x (FSDP=4, CP=2), pdbs=0.25, GA=4 (64 rows loaded before).

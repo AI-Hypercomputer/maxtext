@@ -2079,7 +2079,6 @@ class TestStepDiagnosticsNNX(unittest.TestCase):
     cfg, metrics = self._run(True)
     logger = metric_logger.MetricLogger.__new__(metric_logger.MetricLogger)  # skip __init__
     logger.config = pytypes.SimpleNamespace(
-        rampup_end_step=0,
         hide_profiler_step_metric=False,
         elastic_enabled=False,
         num_experts=1,

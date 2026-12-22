@@ -163,6 +163,18 @@ def start_eval_cache_prefill(eval_data_iterator):
   return thread
 
 
+def get_first_step_from_state(state) -> int:
+  """Returns the 0-indexed starting step from an NNX, nnx.State, dict, or DiLoCo state."""
+  if hasattr(state, "inner_state"):  # DiLoCoTrainState (NNX DiLoCo)
+    step_node = state.step
+  elif isinstance(state, dict) or (isinstance(state, nnx.State) and "optimizer" in state):
+    step_node = state["optimizer"]["step"]
+  else:
+    step_node = state.optimizer.step
+  step_val = step_node.get_value() if hasattr(step_node, "get_value") else step_node
+  return int(step_val)
+
+
 def create_training_optimizer(config, model, mesh=None):
   """Creates the optimizer and learning rate schedule."""
   learning_rate_schedule = maxtext_utils.create_learning_rate_schedule(config)
@@ -522,7 +534,6 @@ def setup_train_loop(config, recorder, devices=None, elastic_retry_cache=None, m
 
   with maybe_record_goodput(recorder, GoodputEvent.TRAINING_PREPARATION):
     data_iterator, eval_data_iterator = create_data_iterator(config, mesh)
-    rampup_manager = create_rampup_manager(config, checkpoint_manager)
     # Validate context parallelism with packing configuration
     context_parallel_strategy = config.context_parallel_strategy.lower()
     if context_parallel_size > 1 and config.packing:
@@ -542,31 +553,6 @@ def setup_train_loop(config, recorder, devices=None, elastic_retry_cache=None, m
           and not (context_parallel_strategy == "ring" and config.context_parallel_load_balance)
       ):
         raise ValueError("Packing is only supported for load balanced ring attention with context parallelism for GPU.")
-
-    # Apply reordering wrapper to data iterators if context parallelism is enabled.
-    # `reordered_cp_size` is the single source of truth for the permutation the
-    # batch carries; consumers that assume it (the LoadBalanced* Splash masks,
-    # MTP's shift-by-one) read the same helper rather than re-deriving it.
-    data_iterator_for_loader = data_iterator
-    reorder_cp_size = max_utils.reordered_cp_size(config, mesh)
-    with jax.set_mesh(mesh):
-      if reorder_cp_size > 1:
-        # Determine load balancing reorder strategy (resolves AUTO).
-        reorder_strategy = max_utils.resolve_reorder_strategy(config)
-        reorder_fn = maxtext_utils.get_reorder_callable(
-            reorder_cp_size,
-            config.shard_mode,
-            reorder_strategy,
-            config.hardware,
-        )
-        # data_iterator itself stays unwrapped because checkpointing dispatches on
-        # its concrete type; only batch consumers receive the reordered view.
-        data_iterator_for_loader = _reorder_data_iterator_for_loader(reorder_fn, data_iterator)
-        if eval_data_iterator:
-          eval_data_iterator = _ReorderedDataIterator(reorder_fn, eval_data_iterator)
-
-    # Create data_loader AFTER reordering wrapper is applied
-    data_loader = create_dataloader(config, mesh, data_iterator_for_loader, recorder, rampup_manager)
 
     shaped_batch = maxtext_utils.get_shaped_batch(config)
     max_utils.maybe_bootstrap_te_moe(config, mesh, shaped_batch)
@@ -642,6 +628,36 @@ def setup_train_loop(config, recorder, devices=None, elastic_retry_cache=None, m
                 mesh=step_mesh, spec=jax.sharding.PartitionSpec()
             ),
         )
+
+    # Apply reordering wrapper to data iterators if context parallelism is enabled.
+    # `reordered_cp_size` is the single source of truth for the permutation the
+    # batch carries; consumers that assume it (the LoadBalanced* Splash masks,
+    # MTP's shift-by-one) read the same helper rather than re-deriving it.
+    data_iterator_for_loader = data_iterator
+    reorder_cp_size = max_utils.reordered_cp_size(config, mesh)
+    with jax.set_mesh(mesh):
+      if reorder_cp_size > 1:
+        # Determine load balancing reorder strategy (resolves AUTO).
+        reorder_strategy = max_utils.resolve_reorder_strategy(config)
+        reorder_fn = maxtext_utils.get_reorder_callable(
+            reorder_cp_size,
+            config.shard_mode,
+            reorder_strategy,
+            config.hardware,
+        )
+        # data_iterator itself stays unwrapped because checkpointing dispatches on
+        # its concrete type; only batch consumers receive the reordered view.
+        data_iterator_for_loader = _reorder_data_iterator_for_loader(reorder_fn, data_iterator)
+        if eval_data_iterator:
+          eval_data_iterator = _ReorderedDataIterator(reorder_fn, eval_data_iterator)
+
+    # Reconcile rampup batch manager against the restored training step (covering
+    # external `load_full_state_path` restores where `checkpoint_manager` is empty).
+    completed_steps = get_first_step_from_state(state) if config.enable_rampup_batch_size else 0
+    rampup_manager = create_rampup_manager(config, completed_steps)
+
+    # Create data_loader AFTER reordering wrapper and rampup reconciliation are applied
+    data_loader = create_dataloader(config, mesh, data_iterator_for_loader, recorder, rampup_manager)
 
     # TODO: support sharding in vit for multimodal
     if not config.using_pipeline_parallelism and not config.use_multimodal:

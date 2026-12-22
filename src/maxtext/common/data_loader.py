@@ -194,7 +194,7 @@ def create_dataloader(config, mesh, data_iterator, goodput_recorder, rampup_mana
   """
   Create the dataloader
   """
-  if rampup_manager and rampup_manager.num_accum_samples < config.global_rampup_samples:
+  if rampup_manager and rampup_manager.global_batch_size_current < rampup_manager.global_batch_size_end:
     return RampUpDataLoader(config, mesh, data_iterator, goodput_recorder)
   else:
     return DataLoader(config, mesh, data_iterator, goodput_recorder)
