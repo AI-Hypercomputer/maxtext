@@ -3247,7 +3247,7 @@ class Qwen3MoeDecoderLayer(AttentionWithNorm):
         attention_metadata=attention_metadata,
     )
 
-    mlp_lnx, load_balance_loss, _ = self.moe_block(
+    mlp_lnx, load_balance_loss, moe_bias_updates = self.moe_block(
         hidden_states,
         out_sharding=self.out_sharding,
         token_mask=moe.routing_token_mask(self.config, decoder_segment_ids, model_mode),
@@ -3255,6 +3255,15 @@ class Qwen3MoeDecoderLayer(AttentionWithNorm):
     mlp_lnx = self._maybe_shard_with_logical(mlp_lnx, self.activation_axis_names)
     if self.config.load_balance_loss_weight > 0.0 and load_balance_loss is not None:
       self.moe_lb_loss = nnx.Intermediate(load_balance_loss)
+    if self.config.te_moe_block and moe_bias_updates is not None:
+      total_recv_tokens, recv_capacity_per_rank, _ = moe_bias_updates
+      self.sow(nnx.Intermediate, "te_moe_total_recv_tokens", total_recv_tokens)
+      self.sow(nnx.Intermediate, "te_moe_recv_capacity_per_rank", recv_capacity_per_rank)
+      self.sow(
+          nnx.Intermediate,
+          "te_moe_capacity_overflow",
+          jnp.any(total_recv_tokens > recv_capacity_per_rank),
+      )
 
     layer_output = intermediate_inputs + mlp_lnx
     layer_output = self._maybe_shard_with_logical(layer_output, self.activation_axis_names)
