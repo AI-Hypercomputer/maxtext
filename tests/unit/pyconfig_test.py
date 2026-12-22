@@ -156,14 +156,19 @@ class PyconfigTest(unittest.TestCase):
       )
 
     self.assertEqual(initialize().moe_dropless_fallback, "step")
+    for overrides in (
+        {"optimizer_memory_host_offload": True},
+        {"parameter_memory_host_offload": True},
+        {"optimizer_memory_host_offload": True, "parameter_memory_host_offload": True},
+    ):
+      with self.subTest(**overrides):
+        self.assertEqual(initialize(**overrides).moe_dropless_fallback, "step")
     for overrides, message in (
         ({"enable_diloco": True, "dcn_diloco_parallelism": 2}, "not supported with enable_diloco"),
         ({"compiled_trainstep_file": "/tmp/train_step.pickle"}, "not supported with compiled_trainstep_file"),
-        ({"optimizer_memory_host_offload": True}, "not supported with optimizer_memory_host_offload"),
-        ({"parameter_memory_host_offload": True}, "not supported with .*parameter_memory_host_offload"),
         (
             {"selective_host_offload": True, "host_offload_param_patterns": ["(?:^|/)embedding$"]},
-            "not supported with .*or selective_host_offload",
+            "not supported with selective_host_offload=True",
         ),
     ):
       with self.subTest(**overrides), self.assertRaisesRegex(ValueError, message):

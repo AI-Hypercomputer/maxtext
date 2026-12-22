@@ -523,6 +523,8 @@ def _rollback_on_overflow(new_state, old_leaves, has_moe_overflow):
     return new_state
 
   def _select(new, old):
+    if new is old:
+      return new
     dtype = getattr(new, "dtype", None)
     if dtype is not None and jnp.issubdtype(dtype, jax.dtypes.extended):
       # NNX never updates typed PRNG keys in place; their stream counts are rolled back.
@@ -701,7 +703,9 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
   del dropout_rng  # unused for NNX (kept for jit signature parity)
   # pylint: disable=too-many-nested-blocks
   # --- Per-path initialization ---
-  input_state_leaves = jax.tree_util.tree_leaves(state) if config.moe_dropless_fallback == "step" else None
+  pre_step_leaves_by_key = (
+      {k: jax.tree_util.tree_leaves(v) for k, v in state.items()} if config.moe_dropless_fallback == "step" else None
+  )
   state = nnx.merge(model, state)  # reconstruct TrainStateNNX
   loss_model, loss_params, loss_rng = state.model, None, None
   selective_offload = m3_offload.has_selective_host_offload(state.model)
@@ -750,6 +754,8 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
           frozen_shardings = _filter_shardings_for_tree(ga_params_shardings, frozen_params)
           nnx.update(state.model, jax.device_put(frozen_params, frozen_shardings))
         ga_params_shardings = curr_param_shardings
+      if pre_step_leaves_by_key is not None and "model" in pre_step_leaves_by_key:
+        pre_step_leaves_by_key["model"] = jax.tree_util.tree_leaves(nnx.state(state.model, nnx.Not(nnx.Intermediate)))
     loss, aux, raw_grads = gradient_accumulation_loss_and_grad(
         loss_fn,
         config,
@@ -813,6 +819,8 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
           is_leaf=lambda x: isinstance(x, nnx.Variable),
       )
       nnx.update(state.model, curr_params)
+    if pre_step_leaves_by_key is not None and config.parameter_memory_host_offload and "model" in pre_step_leaves_by_key:
+      pre_step_leaves_by_key["model"] = jax.tree_util.tree_leaves(nnx.state(state.model, nnx.Not(nnx.Intermediate)))
 
     def diff_wrapper(curr_params, custom_params, rest, config, data):
       local_model = nnx.merge(model_graphdef, curr_params, custom_params, rest, copy=True)
@@ -901,6 +909,10 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
     opt_state = nnx.state(state.optimizer)
     new_opt_state = jax.device_put(opt_state, device_opt_shardings)
     nnx.update(state.optimizer, new_opt_state)
+    if pre_step_leaves_by_key is not None and "optimizer" in pre_step_leaves_by_key:
+      pre_step_leaves_by_key["optimizer"] = jax.tree_util.tree_leaves(
+          nnx.state(state.optimizer, nnx.Not(nnx.Intermediate))
+      )
   sr_seed = config.init_weights_seed if config.param_update_stochastic_rounding else None
   is_lazy_sparse = selective_offload and config.selective_host_offload_optimizer_mode == "lazy_sparse"
   compute_param_norm = (not config.optimizer_memory_host_offload and not is_lazy_sparse) or bool(
@@ -1106,8 +1118,19 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
   # vars (mtp_losses/mtp_acceptance/indexer_losses) before returning. They are
   # absent from state_mesh_shardings and would cause a structure mismatch.
   out_state = nnx.state(new_state, nnx.Not(nnx.Intermediate))
-  if input_state_leaves is not None and has_moe_overflow is not None:
-    out_state = _rollback_on_overflow(out_state, input_state_leaves, has_moe_overflow)
+  if pre_step_leaves_by_key is not None and has_moe_overflow is not None:
+    if set(out_state.keys()) != set(pre_step_leaves_by_key.keys()):
+      raise ValueError(
+          "moe_dropless_fallback='step': cannot roll back the step -- state top-level keys "
+          f"changed from {sorted(pre_step_leaves_by_key.keys())} to {sorted(out_state.keys())}."
+      )
+    if isinstance(out_state, nnx.State):
+      rolled = type(out_state)({})
+      for k, v in out_state.items():
+        rolled[k] = _rollback_on_overflow(v, pre_step_leaves_by_key[k], has_moe_overflow)
+      out_state = rolled
+    else:
+      out_state = {k: _rollback_on_overflow(v, pre_step_leaves_by_key[k], has_moe_overflow) for k, v in out_state.items()}
   return out_state, metrics
 
 

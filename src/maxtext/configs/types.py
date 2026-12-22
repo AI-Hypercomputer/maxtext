@@ -8683,11 +8683,8 @@ class MaxTextConfig(
         raise ValueError(f"{prefix} is not supported with enable_diloco=True.")
       if self.compiled_trainstep_file:
         raise ValueError(f"{prefix} is not supported with compiled_trainstep_file.")
-      if self.optimizer_memory_host_offload or self.parameter_memory_host_offload or self.selective_host_offload:
-        raise ValueError(
-            f"{prefix} is not supported with optimizer_memory_host_offload, parameter_memory_host_offload, "
-            "or selective_host_offload."
-        )
+      if self.selective_host_offload:
+        raise ValueError(f"{prefix} is not supported with selective_host_offload=True.")
 
   def validate_retry_dropless_first_steps_and_first_phase_buffer(self):
     """Validates retry_dropless_first_steps, first_phase_ragged_buffer_factor and the REQUIRED_RBF probe."""
