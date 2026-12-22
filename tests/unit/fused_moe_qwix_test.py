@@ -322,6 +322,24 @@ class Fp8VllmParityTest(unittest.TestCase):
     grad = jax.grad(lambda t: jnp.sum(quantizations.fake_quantize_weight_per_channel(t).astype(jnp.float32)))(w)
     np.testing.assert_array_equal(np.asarray(grad, np.float32), np.ones(w.shape, np.float32))
 
+  def test_tiny_channel_gets_zero_scale_and_codes(self):
+    """A channel with 0 < absmax < qmax * FLT_MIN would get a subnormal scale: it must quantize like a zero channel
+    (scale 0, codes 0, no NaN) whether or not the backend flushes float32 subnormals."""
+    w = np.zeros((1, 4, 3), np.float32)
+    w[0, :, 0] = [5e-38, -3e-38, 2e-38, 0.0]  # normal float32 values; absmax / 448 and absmax / 6 are subnormal
+    w[0, :, 1] = [1.0, -2.0, 0.5, 3.0]
+    for dtype in (jnp.float8_e4m3fn, jnp.float4_e2m1fn):
+      with self.subTest(dtype=dtype):
+        q, scale = jax.jit(lambda t, d=dtype: quantizations.quantize_weight_per_channel(t, weight_dtype=d))(
+            jnp.asarray(w)
+        )
+        self.assertEqual(float(np.asarray(scale)[0, 0, 0]), 0.0)
+        np.testing.assert_array_equal(np.asarray(q, np.float32)[0, :, 0], 0.0)
+        self.assertGreater(float(np.asarray(scale)[0, 0, 1]), 0.0)
+        fake = quantizations.fake_quantize_weight_per_channel(jnp.asarray(w), weight_dtype=dtype)
+        self.assertFalse(np.any(np.isnan(np.asarray(fake, np.float32))))
+        np.testing.assert_array_equal(np.asarray(fake, np.float32)[0, :, 0], 0.0)
+
 
 class WithoutQwixInterceptionTest(unittest.TestCase):
   """The boundary hides the qwix rule (and its op rewriting) from whatever runs inside."""

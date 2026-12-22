@@ -41,7 +41,9 @@ from flax import nnx  # pylint: disable=wrong-import-position
 from flax import traverse_util  # pylint: disable=wrong-import-position
 
 from maxtext.common.common_types import get_weight_dtype
+from maxtext.configs import pyconfig
 from maxtext.integration.vllm import weight_converter
+from maxtext.layers import quantizations
 from maxtext.integration.vllm.weight_converter import (
     ConversionPlanError,
     MaxTextToMaxTextConverter,
@@ -55,6 +57,8 @@ from maxtext.integration.vllm.weight_converter import (
     _to_pure_dict,
     _triggers_tpu_compact_tile_bitcast_bug,
 )
+from maxtext.utils import model_creation_utils
+from tests.utils.test_helpers import get_test_config_path
 
 pytestmark = pytest.mark.post_training
 
@@ -80,6 +84,8 @@ def _config(**overrides):
       dtype="bfloat16",
       fp8_moe=False,
       rollout_fp8_moe=False,
+      rollout_fp8_full=False,
+      weight_block_size=None,
       kv_tp_size=1,
       moe_mlp_tp_size=1,
   )
@@ -448,6 +454,38 @@ class MoEFusionTest(unittest.TestCase):
       np.testing.assert_array_equal(np.asarray(mlp_tf["wi"][name], np.float32), np.asarray(wi[name], np.float32))
 
 
+class NestedCycleSlotTest(unittest.TestCase):
+  """`_take_cycle_slot` finds the nested `local_layers` slot axis, also for rank-2 per-tensor scale leaves."""
+
+  def test_slot_axis_for_kernels_and_per_tensor_scales(self):
+    # pylint: disable=protected-access
+    converter = MaxTextToMaxTextConverter(_config())  # param_scan_axis=1
+    group = pytypes.SimpleNamespace(local_index=1, source_path="decoder.layers.local_layers.mlp.wi_0.kernel_scale")
+    # A per-tensor () scale nests to (cycle - 1, num_blocks): slots on axis 0.
+    scale = _arr(CYCLE - 1, NUM_BLOCKS)
+    np.testing.assert_array_equal(np.asarray(converter._take_cycle_slot(scale, group)), np.asarray(scale[1]))
+    abstract = converter._take_cycle_slot(jax.ShapeDtypeStruct((CYCLE - 1, NUM_BLOCKS), jnp.float32), group)
+    self.assertEqual(abstract.shape, (NUM_BLOCKS,))
+    # A kernel keeps its slots on scan_axis + 1.
+    kernel = _arr(EMB, NUM_BLOCKS, CYCLE - 1, MOE_DIM)
+    np.testing.assert_array_equal(np.asarray(converter._take_cycle_slot(kernel, group)), np.asarray(kernel[:, :, 1]))
+
+
+class TargetFreeMlpFusionScopeTest(unittest.TestCase):
+  """Target-free fusion only covers MlpBlocks, which the rollout adapter fuses."""
+
+  def test_kimi_dense_mlp_stays_split(self):
+    source = _source_tree(True)
+    mlp = {"wi_0": {"kernel": _arr(EMB, MOE_DIM)}, "wi_1": {"kernel": _arr(EMB, MOE_DIM)}}
+    source["base"]["mtp_block"] = {"mlp": mlp}
+    for decoder_block, want in (("default", {"wi"}), ("kimi_linear", {"wi_0", "wi_1"})):
+      with self.subTest(decoder_block=decoder_block):
+        cfg = _config(rollout_fused_mlp=True, decoder_block=decoder_block)
+        self.assertEqual(MaxTextToMaxTextConverter(cfg).fuse_mlp, decoder_block == "default")
+        out = MaxTextToMaxTextConverter(cfg).convert(source, target_state=None)
+        self.assertEqual(set((out["base"] if "base" in out else out)["mtp_block"]["mlp"]), want)
+
+
 class CoverageValidationTest(unittest.TestCase):
   """vLLM boots on dummy weights, so an unmatched target must not be silent."""
 
@@ -652,6 +690,7 @@ def _profile_conversion_worker(is_streaming, result_queue):
       dtype="bfloat16",
       fp8_moe=False,
       rollout_fp8_moe=False,
+      rollout_fp8_full=False,
       inhomogeneous_layer_cycle_interval=cycle,
       num_decoder_layers=num_layers,
       param_scan_axis=1,
@@ -820,6 +859,7 @@ class TargetFreeConversionTest(unittest.TestCase):
         dtype="bfloat16",
         fp8_moe=False,
         rollout_fp8_moe=False,
+        rollout_fp8_full=False,
         num_decoder_layers=4,
         inhomogeneous_layer_cycle_interval=1,
         param_scan_axis=1,
@@ -1069,6 +1109,7 @@ class TargetFreeConversionTest(unittest.TestCase):
         moe_mlp_tp_size=1,
         fp8_moe=False,
         rollout_fp8_moe=False,
+        rollout_fp8_full=False,
         weight_dtype=jnp.dtype(jnp.bfloat16),
         dtype=jnp.dtype(jnp.bfloat16),
         float32_gate_logits=True,
@@ -2067,8 +2108,6 @@ class TargetFreeConversionTest(unittest.TestCase):
 
   def test_case_29_bf16_trainer_to_fp4_moe_rollout(self):
     """Tests BF16 trainer to FP4 MoE rollout (per-channel and K-block) and parity with FP4 fake quantization."""
-    from maxtext.layers import quantizations  # pylint: disable=import-outside-toplevel
-
     for k_blocks in (1, 2):
       with self.subTest(k_blocks=k_blocks):
         source = _source_tree(True)
@@ -2169,6 +2208,538 @@ class TargetFreeConversionTest(unittest.TestCase):
         self.assertEqual(wo.dtype, jnp.float4_e2m1fn)
         self.assertEqual(wi_scale.shape, (EXPERTS, expected_wi_k, MOE_DIM * 2))
         self.assertEqual(wo_scale.shape, (EXPERTS, expected_wo_k, EMB))
+
+
+def _leaf(tree, *path):
+  """The array at `path` in a converted tree, unwrapping nnx.Param."""
+  node = tree
+  for key in path:
+    node = node[key]
+  return getattr(node, "value", node)
+
+
+def _layer_slice(source, slot, *path, block=0):
+  """Block `block` of the scanned trainer leaf `layers.layer_{slot}.<path>`."""
+  return jnp.take(_leaf(source["base"]["decoder"]["layers"][f"layer_{slot}"], *path), block, axis=SCAN_AXIS)
+
+
+class Fp8FullRolloutConversionTest(unittest.TestCase):
+  """`rollout_fp8_full`: FP8 DenseGeneral kernels with a `kernel_scale`, on top of the FP8 routed-MoE experts."""
+
+  def _source(self):
+    source = _source_tree(True)
+    source["base"]["decoder"]["logits_dense"] = {"kernel": _arr(EMB, 16, offset=700)}
+    source["base"]["decoder"]["proj"] = {"kernel": _arr(EMB, 16, offset=900)}
+    return source
+
+  def _assert_dequantizes_to(self, q_w, scale, want):
+    self.assertEqual(q_w.dtype, jnp.float8_e4m3fn)
+    deq = quantizations.dequantize_weight(q_w, scale, compute_dtype=jnp.float32)
+    want = np.asarray(jnp.asarray(want).astype(jnp.bfloat16).astype(jnp.float32))
+    np.testing.assert_allclose(np.asarray(deq), want, rtol=1 / 16, atol=float(np.abs(want).max()) * 2**-9)
+
+  def test_bf16_trainer_to_fp8_full_rollout_target(self):
+    """Each rollout `kernel_scale` (per-tensor, block-wise, per-channel) gets an FP8 kernel quantized to its shape."""
+    source = self._source()
+    target = _target_tree(fused=True)
+    target["decoder"]["logits_dense"] = {"kernel": _arr(EMB, 16)}
+    target["decoder"]["proj"] = {
+        "kernel": jnp.zeros((EMB, 16), jnp.float8_e4m3fn),
+        "kernel_scale": jnp.ones((1, 16), jnp.float32),
+    }
+    for layer in range(NUM_LAYERS):
+      block = target["decoder"][f"layers_{layer}"]
+      moe = block["moe_block"]
+      moe["wi"] = moe["wi"].astype(jnp.float8_e4m3fn)
+      moe["wi_scale"] = jnp.ones((EXPERTS, 1, MOE_DIM * 2), dtype=jnp.float32)
+      moe["wo"] = moe["wo"].astype(jnp.float8_e4m3fn)
+      moe["wo_scale"] = jnp.ones((EXPERTS, 1, EMB), dtype=jnp.float32)
+      if layer % CYCLE == CYCLE - 1:
+        block["self_attention"]["query"] = {
+            "kernel": jnp.zeros((EMB, 2, 4), jnp.float8_e4m3fn),
+            "kernel_scale": jnp.ones((), jnp.float32),
+        }
+      else:
+        block["linear_attention"]["conv"] = {
+            "kernel": jnp.zeros((EMB, 1, 4), jnp.float8_e4m3fn),
+            "kernel_scale": jnp.ones((2, 1, 2), jnp.float32),
+        }
+
+    converter = MaxTextToMaxTextConverter(_config(), moe_fused_layout=MoEFusedLayout.CONCAT, fp8_full=True)
+    self.assertTrue(converter.fp8_moe)  # `fp8_full` implies FP8 routed experts.
+    out = converter.convert(source, target)
+
+    layer_7 = out["decoder"]["layers_7"]  # Slot 3, block 1.
+    self.assertEqual(_leaf(layer_7, "self_attention", "query", "kernel_scale").shape, ())
+    self._assert_dequantizes_to(
+        _leaf(layer_7, "self_attention", "query", "kernel"),
+        _leaf(layer_7, "self_attention", "query", "kernel_scale"),
+        _layer_slice(source, 3, "self_attention", "query", "kernel", block=1),
+    )
+    q_w, scale = quantizations.quantize_weight_for_scale(
+        _layer_slice(source, 1, "linear_attention", "conv", "kernel").astype(jnp.bfloat16), (2, 1, 2)
+    )
+    np.testing.assert_array_equal(
+        np.asarray(_leaf(out, "decoder", "layers_1", "linear_attention", "conv", "kernel").astype(jnp.float32)),
+        np.asarray(q_w.astype(jnp.float32)),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(_leaf(out, "decoder", "layers_1", "linear_attention", "conv", "kernel_scale")), np.asarray(scale)
+    )
+    # Unscanned (`identity`) kernel with a per-channel scale.
+    self._assert_dequantizes_to(
+        _leaf(out, "decoder", "proj", "kernel"),
+        _leaf(out, "decoder", "proj", "kernel_scale"),
+        source["base"]["decoder"]["proj"]["kernel"],
+    )
+    # Routed experts use the FP8 MoE path's per-channel scales.
+    moe_0 = out["decoder"]["layers_0"]["moe_block"]
+    self.assertEqual(_leaf(moe_0, "wo_scale").shape, (EXPERTS, 1, EMB))
+    self._assert_dequantizes_to(_leaf(moe_0, "wo"), _leaf(moe_0, "wo_scale"), _layer_slice(source, 0, "moe_block", "wo"))
+    # Leaves without a rollout scale keep their (high-precision) values.
+    np.testing.assert_array_equal(
+        np.asarray(_leaf(out, "decoder", "logits_dense", "kernel")),
+        np.asarray(source["base"]["decoder"]["logits_dense"]["kernel"]),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(_leaf(moe_0, "gate", "kernel")), np.asarray(_layer_slice(source, 0, "moe_block", "gate", "kernel"))
+    )
+
+  def test_bf16_trainer_to_fp8_full_rollout_with_fused_shared_expert_wi(self):
+    """#6043 x #6044: a BF16 trainer's split shared_expert wi_0/wi_1 -> the FP8 rollout's fused wi + kernel_scale."""
+    source = _source_tree(True)
+    target = _target_tree(fused=True)
+    for slot in range(CYCLE):
+      base = (slot + 1) * 2000
+      source["base"]["decoder"]["layers"][f"layer_{slot}"]["moe_block"]["shared_expert"] = {
+          "wi_0": {"kernel": _scanned(EMB, MOE_DIM, offset=base)},
+          "wi_1": {"kernel": _scanned(EMB, MOE_DIM, offset=base + 20)},
+          "wo": {"kernel": _scanned(MOE_DIM, EMB, offset=base + 40)},
+      }
+    for layer in range(NUM_LAYERS):
+      moe = target["decoder"][f"layers_{layer}"]["moe_block"]
+      moe["wi"] = moe["wi"].astype(jnp.float8_e4m3fn)
+      moe["wi_scale"] = jnp.ones((EXPERTS, 1, MOE_DIM * 2), dtype=jnp.float32)
+      moe["wo"] = moe["wo"].astype(jnp.float8_e4m3fn)
+      moe["wo_scale"] = jnp.ones((EXPERTS, 1, EMB), dtype=jnp.float32)
+      moe["shared_expert"] = {
+          "wi": {"kernel": jnp.zeros((EMB, 2, MOE_DIM), jnp.float8_e4m3fn), "kernel_scale": jnp.ones((1, 2, MOE_DIM))},
+          "wo": {"kernel": jnp.zeros((MOE_DIM, EMB), jnp.float8_e4m3fn), "kernel_scale": jnp.ones((1, EMB))},
+      }
+    src_se = source["base"]["decoder"]["layers"]["layer_0"]["moe_block"]["shared_expert"]
+    want_wi = jnp.stack(
+        [jnp.take(src_se["wi_0"]["kernel"], 1, axis=SCAN_AXIS), jnp.take(src_se["wi_1"]["kernel"], 1, axis=SCAN_AXIS)],
+        axis=-2,
+    )
+    # The trainer keeps fused_mlp=False; with a target state the rollout's fused layout decides.
+    for prefuse in (False, True):
+      with self.subTest(prefuse_moe_weights=prefuse):
+        converter = MaxTextToMaxTextConverter(
+            _config(fused_mlp=False, prefuse_moe_weights=prefuse), moe_fused_layout=MoEFusedLayout.CONCAT, fp8_full=True
+        )
+        out = converter.convert(source, target)
+        se = out["decoder"]["layers_4"]["moe_block"]["shared_expert"]  # Slot 0, block 1.
+        self.assertEqual(_leaf(se, "wi", "kernel_scale").shape, (1, 2, MOE_DIM))
+        self._assert_dequantizes_to(_leaf(se, "wi", "kernel"), _leaf(se, "wi", "kernel_scale"), want_wi)
+        self._assert_dequantizes_to(
+            _leaf(se, "wo", "kernel"),
+            _leaf(se, "wo", "kernel_scale"),
+            jnp.take(src_se["wo"]["kernel"], 1, axis=SCAN_AXIS),
+        )
+
+  def test_fp8_full_quantizes_fused_unscanned_mlp_wi(self):
+    """An unscanned MlpBlock (`mtp_block`) of a BF16 trainer -> the FP8 rollout's fused wi + kernel_scale."""
+    wi_0, wi_1 = _arr(EMB, MOE_DIM), _arr(EMB, MOE_DIM, offset=100)
+    want_wi = jnp.stack([wi_0, wi_1], axis=-2)
+    source = self._source()
+    source["base"]["mtp_block"] = {"mlp": {"wi_0": {"kernel": wi_0}, "wi_1": {"kernel": wi_1}}}
+
+    # Target-free: the rollout opts in with rollout_fused_mlp.
+    cfg = _config(prefuse_moe_weights=True, rollout_fp8_full=True, rollout_fused_mlp=True)
+    out = weight_converter.WeightConverter(config=cfg, rollout_backend="maxtext").convert(source, target_state=None)
+    mlp = (out["base"] if "base" in out else out)["mtp_block"]["mlp"]
+    self.assertEqual(set(mlp), {"wi"})
+    self.assertEqual(_leaf(mlp, "wi", "kernel").dtype, jnp.float8_e4m3fn)
+    self._assert_dequantizes_to(_leaf(mlp, "wi", "kernel"), _leaf(mlp, "wi", "kernel_scale"), want_wi)
+
+    # With a target state: the rollout's fused wi and per-tensor kernel_scale decide.
+    source = _source_tree(True)
+    source["base"]["mtp_block"] = {"mlp": {"wi_0": {"kernel": wi_0}, "wi_1": {"kernel": wi_1}}}
+    target = _target_tree(fused=True)
+    for layer in range(NUM_LAYERS):  # rollout_fp8_full also quantizes the routed experts.
+      moe = target["decoder"][f"layers_{layer}"]["moe_block"]
+      moe["wi"] = moe["wi"].astype(jnp.float8_e4m3fn)
+      moe["wi_scale"] = jnp.ones((EXPERTS, 1, MOE_DIM * 2), dtype=jnp.float32)
+      moe["wo"] = moe["wo"].astype(jnp.float8_e4m3fn)
+      moe["wo_scale"] = jnp.ones((EXPERTS, 1, EMB), dtype=jnp.float32)
+    target["mtp_block"] = {
+        "mlp": {"wi": {"kernel": jnp.zeros((EMB, 2, MOE_DIM), jnp.float8_e4m3fn), "kernel_scale": jnp.ones(())}}
+    }
+    converter = MaxTextToMaxTextConverter(_config(), moe_fused_layout=MoEFusedLayout.CONCAT, fp8_full=True)
+    mlp = converter.convert(source, target)["mtp_block"]["mlp"]
+    self.assertEqual(_leaf(mlp, "wi", "kernel_scale").shape, ())
+    self._assert_dequantizes_to(_leaf(mlp, "wi", "kernel"), _leaf(mlp, "wi", "kernel_scale"), want_wi)
+
+  def test_target_free_fp8_full_quantizes_fused_shared_expert_wi(self):
+    """Target-free #6043 x #6044: fused_mlp + rollout_fp8_full quantizes the fused wi with its own kernel_scale."""
+    for block_size, wi_scale in ((None, ()), (2, (4, 1, 3))):
+      with self.subTest(weight_block_size=block_size):
+        source = self._source()
+        for slot in range(CYCLE):
+          base = (slot + 1) * 2000
+          source["base"]["decoder"]["layers"][f"layer_{slot}"]["moe_block"]["shared_expert"] = {
+              "wi_0": {"kernel": _scanned(EMB, MOE_DIM, offset=base)},
+              "wi_1": {"kernel": _scanned(EMB, MOE_DIM, offset=base + 20)},
+              "wo": {"kernel": _scanned(MOE_DIM, EMB, offset=base + 40)},
+          }
+        cfg = _config(prefuse_moe_weights=True, rollout_fp8_full=True, fused_mlp=True, weight_block_size=block_size)
+        out = weight_converter.WeightConverter(config=cfg, rollout_backend="maxtext").convert(source, target_state=None)
+        out = out["base"] if "base" in out else out
+        se = out["decoder"]["layers_4"]["moe_block"]["shared_expert"]  # Slot 0, block 1.
+        src_se = source["base"]["decoder"]["layers"]["layer_0"]["moe_block"]["shared_expert"]
+        want_wi = jnp.stack(
+            [
+                jnp.take(src_se["wi_0"]["kernel"], 1, axis=SCAN_AXIS),
+                jnp.take(src_se["wi_1"]["kernel"], 1, axis=SCAN_AXIS),
+            ],
+            axis=-2,
+        )
+        self.assertNotIn("wi_0", se)
+        self.assertEqual(_leaf(se, "wi", "kernel").shape, (EMB, 2, MOE_DIM))
+        self.assertEqual(_leaf(se, "wi", "kernel_scale").shape, wi_scale)
+        self._assert_dequantizes_to(_leaf(se, "wi", "kernel"), _leaf(se, "wi", "kernel_scale"), want_wi)
+
+  def test_target_free_follows_the_rollout_fused_wi_for_unfused_trainer(self):
+    """Target-free, BF16 trainer with fused_mlp=False: fuse wi_0/wi_1 when the rollout adapter does.
+
+    The adapter fuses MlpBlock wi only with the opt-in rollout_fused_mlp (`convert_utils.rollout_fuses_mlp_wi`),
+    with or without prefuse_moe_weights (required for Qwen3.5 rollouts).
+    """
+    cases = (
+        ({"prefuse_moe_weights": True, "rollout_fused_mlp": True}, False),
+        ({"prefuse_moe_weights": True, "rollout_fused_mlp": True}, True),
+        ({"prefuse_moe_weights": False, "rollout_fused_mlp": True}, True),
+    )
+    for flags, fp8_full in cases:
+      with self.subTest(**flags, rollout_fp8_full=fp8_full):
+        source = self._source()
+        for slot in range(CYCLE):
+          base = (slot + 1) * 2000
+          source["base"]["decoder"]["layers"][f"layer_{slot}"]["moe_block"]["shared_expert"] = {
+              "wi_0": {"kernel": _scanned(EMB, MOE_DIM, offset=base)},
+              "wi_1": {"kernel": _scanned(EMB, MOE_DIM, offset=base + 20)},
+              "wo": {"kernel": _scanned(MOE_DIM, EMB, offset=base + 40)},
+          }
+        cfg = _config(rollout_fp8_full=fp8_full, fused_mlp=False, **flags)
+        out = weight_converter.WeightConverter(config=cfg, rollout_backend="maxtext").convert(source, target_state=None)
+        out = out["base"] if "base" in out else out
+        for layer in range(NUM_LAYERS):
+          se = out["decoder"][f"layers_{layer}"]["moe_block"]["shared_expert"]
+          # Same names as the fused rollout model: `wi.kernel` (+ `wi.kernel_scale`), no `wi_0`/`wi_1`.
+          self.assertEqual(set(se["wi"]), {"kernel", "kernel_scale"} if fp8_full else {"kernel"})
+          self.assertNotIn("wi_0", se)
+          self.assertNotIn("wi_1", se)
+        se = out["decoder"]["layers_4"]["moe_block"]["shared_expert"]  # Slot 0, block 1.
+        src_se = source["base"]["decoder"]["layers"]["layer_0"]["moe_block"]["shared_expert"]
+        want_wi = jnp.stack(
+            [
+                jnp.take(src_se["wi_0"]["kernel"], 1, axis=SCAN_AXIS),
+                jnp.take(src_se["wi_1"]["kernel"], 1, axis=SCAN_AXIS),
+            ],
+            axis=-2,
+        )
+        if fp8_full:
+          self._assert_dequantizes_to(_leaf(se, "wi", "kernel"), _leaf(se, "wi", "kernel_scale"), want_wi)
+        else:
+          np.testing.assert_array_equal(
+              np.asarray(_leaf(se, "wi", "kernel"), np.float32), np.asarray(want_wi, np.float32)
+          )
+
+  def test_kernel_scale_target_without_fp8_full_raises(self):
+    target = _target_tree(fused=True)
+    target["decoder"]["layers_3"]["self_attention"]["query"]["kernel_scale"] = jnp.ones((), jnp.float32)
+    converter = MaxTextToMaxTextConverter(_config(), moe_fused_layout=MoEFusedLayout.CONCAT)
+    with self.assertRaisesRegex(weight_converter.ConversionPlanError, "Set rollout_fp8_full"):
+      converter.convert(_source_tree(True), target)
+
+  def test_target_free_fp8_full_skips_unquantized_modules(self):
+    """Target-free: kernels outside unquantized_modules (the FP8 defaults when it is empty) get a kernel_scale."""
+    cases = (
+        # Empty list: DEFAULT_FP8_UNQUANTIZED_MODULES keeps `gate` and `logits_dense` unquantized.
+        ([], None, (), (), ("gate", "logits_dense")),
+        ([], 2, (4, 1, 2), (4, 8), ("gate", "logits_dense")),
+        # An explicit list replaces the defaults: `gate`/`logits_dense` are quantized.
+        (["linear_attention"], None, (), (), ("conv",)),
+    )
+    for unquantized_modules, block_size, query_scale, proj_scale, unscaled in cases:
+      with self.subTest(unquantized_modules=unquantized_modules, weight_block_size=block_size):
+        cfg = _config(
+            prefuse_moe_weights=True,
+            rollout_fp8_full=True,
+            unquantized_modules=unquantized_modules,
+            weight_block_size=block_size,
+        )
+        source = self._source()
+        converter = weight_converter.WeightConverter(config=cfg, rollout_backend="maxtext")
+        self.assertTrue(converter.fp8_moe)
+        out = converter.convert(source, target_state=None)
+        out = out["base"] if "base" in out else out
+
+        query = out["decoder"]["layers_3"]["self_attention"]["query"]
+        self.assertEqual(_leaf(query, "kernel_scale").shape, query_scale)
+        self._assert_dequantizes_to(
+            _leaf(query, "kernel"),
+            _leaf(query, "kernel_scale"),
+            _layer_slice(source, 3, "self_attention", "query", "kernel"),
+        )
+        proj = out["decoder"]["proj"]
+        self.assertEqual(_leaf(proj, "kernel_scale").shape, proj_scale)
+        self._assert_dequantizes_to(
+            _leaf(proj, "kernel"), _leaf(proj, "kernel_scale"), source["base"]["decoder"]["proj"]["kernel"]
+        )
+        moe_0 = out["decoder"]["layers_0"]["moe_block"]
+        self.assertEqual(_leaf(moe_0, "wi").dtype, jnp.float8_e4m3fn)
+        self.assertEqual(_leaf(moe_0, "wi_scale").shape, (EXPERTS, 1, MOE_DIM * 2))
+        modules = {
+            "conv": out["decoder"]["layers_0"]["linear_attention"]["conv"],
+            "gate": moe_0["gate"],
+            "logits_dense": out["decoder"]["logits_dense"],
+        }
+        for name, module in modules.items():
+          # `conv` is an `nnx.Conv` by name: target-free conversion never gives it a kernel_scale.
+          if name in unscaled or name == "conv":
+            self.assertNotIn("kernel_scale", module, name)
+            self.assertNotEqual(_leaf(module, "kernel").dtype, jnp.float8_e4m3fn, name)
+          else:
+            self.assertEqual(_leaf(module, "kernel").dtype, jnp.float8_e4m3fn, name)
+            self.assertIn("kernel_scale", module, name)
+
+  def test_prequantized_trainer_passes_weights_and_scales_through(self):
+    """An FP8 trainer's weights and scales are copied, with (wi_0_scale, wi_1_scale) fused into wi_scale like wi."""
+    source = _source_tree(True)
+    for slot in range(CYCLE):
+      block = source["base"]["decoder"]["layers"][f"layer_{slot}"]
+      moe = block["moe_block"]
+      for name, out_dim in (("wi_0", MOE_DIM), ("wi_1", MOE_DIM), ("wo", EMB)):
+        moe[name] = (moe[name] % 7).astype(jnp.float8_e4m3fn)
+        moe[f"{name}_scale"] = _scanned(EXPERTS, 1, out_dim, offset=slot * 100 + len(name)) * 0.01
+      if slot == CYCLE - 1:
+        query = block["self_attention"]["query"]
+        query["kernel"] = (query["kernel"] % 5).astype(jnp.float8_e4m3fn)
+        query["kernel_scale"] = _scanned(1, 2, 4, offset=slot)
+    target = _target_tree(fused=True)
+    for layer in range(NUM_LAYERS):
+      block = target["decoder"][f"layers_{layer}"]
+      moe = block["moe_block"]
+      moe["wi"] = moe["wi"].astype(jnp.float8_e4m3fn)
+      moe["wi_scale"] = jnp.ones((EXPERTS, 1, MOE_DIM * 2), dtype=jnp.float32)
+      moe["wo"] = moe["wo"].astype(jnp.float8_e4m3fn)
+      moe["wo_scale"] = jnp.ones((EXPERTS, 1, EMB), dtype=jnp.float32)
+      if layer % CYCLE == CYCLE - 1:
+        block["self_attention"]["query"] = {
+            "kernel": jnp.zeros((EMB, 2, 4), jnp.float8_e4m3fn),
+            "kernel_scale": jnp.ones((1, 2, 4), jnp.float32),
+        }
+
+    out = MaxTextToMaxTextConverter(_config(fp8_moe=True), moe_fused_layout=MoEFusedLayout.CONCAT).convert(source, target)
+
+    def as_f32(x):
+      return np.asarray(jnp.asarray(x).astype(jnp.float32))
+
+    for layer, slot, block_idx in ((0, 0, 0), (7, 3, 1)):
+      moe = out["decoder"][f"layers_{layer}"]["moe_block"]
+      for name in ("wi", "wi_scale"):
+        suffix = name[len("wi") :]
+        halves = [_layer_slice(source, slot, "moe_block", f"{h}{suffix}", block=block_idx) for h in ("wi_0", "wi_1")]
+        want = jnp.concatenate(halves, axis=-1)
+        np.testing.assert_array_equal(as_f32(_leaf(moe, name)), as_f32(want), err_msg=f"layers_{layer}.{name}")
+      for name in ("wo", "wo_scale"):
+        np.testing.assert_array_equal(
+            as_f32(_leaf(moe, name)), as_f32(_layer_slice(source, slot, "moe_block", name, block=block_idx))
+        )
+    query = out["decoder"]["layers_7"]["self_attention"]["query"]
+    for name in ("kernel", "kernel_scale"):
+      np.testing.assert_array_equal(
+          as_f32(_leaf(query, name)), as_f32(_layer_slice(source, 3, "self_attention", "query", name, block=1))
+      )
+
+  def _prequantized_source(self, query_scale):
+    """A pre-quantized FP8 trainer: FP8 MoE experts with per-channel scales and an FP8 attention `query`."""
+    source = _source_tree(True)
+    for slot in range(CYCLE):
+      block = source["base"]["decoder"]["layers"][f"layer_{slot}"]
+      moe = block["moe_block"]
+      for name, out_dim in (("wi_0", MOE_DIM), ("wi_1", MOE_DIM), ("wo", EMB)):
+        moe[name] = (moe[name] % 7).astype(jnp.float8_e4m3fn)
+        moe[f"{name}_scale"] = _scanned(EXPERTS, 1, out_dim, offset=slot * 100 + len(name)) * 0.01
+      if slot == CYCLE - 1:
+        query = block["self_attention"]["query"]
+        query["kernel"] = (query["kernel"] % 5).astype(jnp.float8_e4m3fn)
+        query["kernel_scale"] = query_scale(slot)
+    return source
+
+  def test_scanned_per_tensor_scale_passes_through(self):
+    """A scanned per-tensor `(num_blocks,)` scale is sliced on axis 0, not `param_scan_axis` (target and target-free)."""
+    source = self._prequantized_source(lambda slot: jnp.asarray([0.5, 2.0], jnp.float32) * (slot + 1))
+    target = _target_tree(fused=False)
+    for layer in range(NUM_LAYERS):
+      block = target["decoder"][f"layers_{layer}"]
+      moe = block["moe_block"]
+      for name, out_dim in (("wi_0", MOE_DIM), ("wi_1", MOE_DIM), ("wo", EMB)):
+        moe[name] = moe[name].astype(jnp.float8_e4m3fn)
+        moe[f"{name}_scale"] = jnp.ones((EXPERTS, 1, out_dim), jnp.float32)
+      if layer % CYCLE == CYCLE - 1:
+        block["self_attention"]["query"] = {
+            "kernel": jnp.zeros((EMB, 2, 4), jnp.float8_e4m3fn),
+            "kernel_scale": jnp.ones((), jnp.float32),
+        }
+    out = MaxTextToMaxTextConverter(_config(fp8_moe=True), moe_fused_layout=MoEFusedLayout.CONCAT).convert(source, target)
+    out_tf = weight_converter.WeightConverter(config=_config(rollout_fp8_moe=True), rollout_backend="maxtext").convert(
+        source, target_state=None
+    )
+    out_tf = out_tf["base"] if "base" in out_tf else out_tf
+    for tree in (out, out_tf):
+      for layer, want in ((3, 2.0), (7, 8.0)):  # Slot 3: blocks 0 and 1 of [0.5, 2.0] * 4.
+        query = tree["decoder"][f"layers_{layer}"]["self_attention"]["query"]
+        self.assertEqual(_leaf(query, "kernel").dtype, jnp.float8_e4m3fn)
+        np.testing.assert_array_equal(np.asarray(_leaf(query, "kernel_scale")), np.float32(want))
+
+  def test_target_free_prequantized_trainer_passes_through(self):
+    """Target-free: a pre-quantized trainer keeps its FP8 weights and float32 scales; no scale is synthesized."""
+    source = self._prequantized_source(lambda slot: _scanned(1, 2, 4, offset=slot))
+    cfg = _config(rollout_fp8_full=True)
+    out = weight_converter.WeightConverter(config=cfg, rollout_backend="maxtext").convert(source, target_state=None)
+    out = out["base"] if "base" in out else out
+    moe = out["decoder"]["layers_4"]["moe_block"]  # Slot 0, block 1.
+    for name in ("wi_0", "wi_1", "wo"):
+      self.assertEqual(_leaf(moe, name).dtype, jnp.float8_e4m3fn)
+      np.testing.assert_array_equal(
+          np.asarray(_leaf(moe, name).astype(jnp.float32)),
+          np.asarray(_layer_slice(source, 0, "moe_block", name, block=1).astype(jnp.float32)),
+      )
+      self.assertEqual(_leaf(moe, f"{name}_scale").dtype, jnp.float32)
+      want_scale = _layer_slice(source, 0, "moe_block", f"{name}_scale", block=1)
+      np.testing.assert_array_equal(np.asarray(_leaf(moe, f"{name}_scale")), np.asarray(want_scale))
+    query = out["decoder"]["layers_7"]["self_attention"]["query"]
+    self.assertEqual(set(query), {"kernel", "kernel_scale"})
+    np.testing.assert_array_equal(
+        np.asarray(_leaf(query, "kernel_scale")),
+        np.asarray(_layer_slice(source, 3, "self_attention", "query", "kernel_scale", block=1)),
+    )
+    # Fusing pre-quantized wi_0/wi_1 and their scales needs the rollout target state.
+    with self.assertRaisesRegex(weight_converter.ConversionPlanError, "pass the rollout target_state"):
+      weight_converter.WeightConverter(
+          config=_config(rollout_fp8_full=True, prefuse_moe_weights=True), rollout_backend="maxtext"
+      ).convert(source, target_state=None)
+
+  def test_prequantized_scale_passthrough_edge_cases(self):
+    """1D (per-expert) scales cannot fuse into a pre-fused wi_scale; padded split targets zero-pad the scales."""
+    source = self._prequantized_source(lambda slot: _scanned(1, 2, 4, offset=slot))
+    for slot in range(CYCLE):
+      moe = source["base"]["decoder"]["layers"][f"layer_{slot}"]["moe_block"]
+      for name in ("wi_0", "wi_1"):
+        moe[f"{name}_scale"] = _scanned(EXPERTS, offset=slot)
+    target = _target_tree(fused=True)
+    for layer in range(NUM_LAYERS):
+      moe = target["decoder"][f"layers_{layer}"]["moe_block"]
+      moe["wi"] = moe["wi"].astype(jnp.float8_e4m3fn)
+      moe["wi_scale"] = jnp.ones((EXPERTS, 1, MOE_DIM * 2), jnp.float32)
+    with self.assertRaisesRegex(weight_converter.ConversionPlanError, "needs per-channel or block-wise"):
+      MaxTextToMaxTextConverter(_config(fp8_moe=True), moe_fused_layout=MoEFusedLayout.CONCAT).convert(source, target)
+
+    # Padded split rollout experts: weights and their per-channel scales are zero-padded alike.
+    source = self._prequantized_source(lambda slot: _scanned(1, 2, 4, offset=slot))
+    padded = MOE_DIM + 2
+    target = _target_tree(fused=False, wo_intermediate=padded)
+    for layer in range(NUM_LAYERS):
+      block = target["decoder"][f"layers_{layer}"]
+      moe = block["moe_block"]
+      for name in ("wi_0", "wi_1"):
+        moe[name] = jnp.zeros((EXPERTS, EMB, padded), jnp.float8_e4m3fn)
+        moe[f"{name}_scale"] = jnp.ones((EXPERTS, 1, padded), jnp.float32)
+      moe["wo"] = moe["wo"].astype(jnp.float8_e4m3fn)
+      moe["wo_scale"] = jnp.ones((EXPERTS, 1, EMB), jnp.float32)
+      if layer % CYCLE == CYCLE - 1:
+        block["self_attention"]["query"] = {
+            "kernel": jnp.zeros((EMB, 2, 4), jnp.float8_e4m3fn),
+            "kernel_scale": jnp.ones((1, 2, 4), jnp.float32),
+        }
+    out = MaxTextToMaxTextConverter(_config(fp8_moe=True), moe_fused_layout=MoEFusedLayout.CONCAT).convert(source, target)
+    scale = np.asarray(_leaf(out, "decoder", "layers_0", "moe_block", "wi_0_scale"))
+    self.assertEqual(scale.shape, (EXPERTS, 1, padded))
+    np.testing.assert_array_equal(scale[..., :MOE_DIM], np.asarray(_layer_slice(source, 0, "moe_block", "wi_0_scale")))
+    np.testing.assert_array_equal(scale[..., MOE_DIM:], 0)
+
+
+class Fp8FullRealTrainerStateTest(unittest.TestCase):
+  """`rollout_fp8_full` target-free conversion of a real (abstract) Qwen3.5 trainer parameter state.
+
+  Uses the trainer's own key structure (`nnx.state(model, nnx.Param)` of a scanned Qwen3-Next model with nested
+  `local_layers` / `global_layer` cycle slots), not a hand-written dict.
+  """
+
+  def test_qwen3_5_trainer_state_gets_every_dense_kernel_scale(self):
+    config = pyconfig.initialize(
+        ["", get_test_config_path()],
+        model_name="qwen3.5-35b-a3b",
+        override_model_config=True,
+        run_name="fp8_full_real_trainer_state_test",
+        base_emb_dim=32,
+        base_mlp_dim=32,
+        base_moe_mlp_dim=32,
+        base_num_query_heads=4,
+        base_num_kv_heads=1,
+        head_dim=16,
+        vocab_size=64,
+        num_experts=4,
+        num_experts_per_tok=2,
+        shared_experts=1,
+        gdn_key_head_dim=8,
+        gdn_value_head_dim=8,
+        gdn_num_key_heads=2,
+        gdn_num_value_heads=4,
+        gdn_chunk_size=4,
+        base_num_decoder_layers=8,
+        num_decoder_layers=8,
+        max_target_length=8,
+        per_device_batch_size=1.0,
+        use_mrope=False,
+        scan_layers=True,
+        sparse_matmul=True,
+        attention="dot_product",
+        dtype="bfloat16",
+        weight_dtype="float32",
+        rollout_weight_dtype="bfloat16",
+        prefuse_moe_weights=True,
+        rollout_fused_mlp=True,
+        rollout_fp8_full=True,
+        enable_checkpointing=False,
+    )
+    _, model = model_creation_utils.create_nnx_abstract_model(config)
+    params = nnx.state(model, nnx.Param)
+    converter = WeightConverter(config=config, rollout_backend="maxtext", prefuse_moe_weights=True)
+    out = converter.convert(params, target_state=None)
+    out = out["base"] if "base" in out else out
+    flat = {".".join(map(str, k)): v for k, v in traverse_util.flatten_dict(_to_pure_dict(out)).items()}
+
+    gdn = ("attention.in_proj_qkvz", "attention.out_proj")
+    full_attention = tuple(f"attention.attention.{name}" for name in ("query", "key", "value", "out"))
+    # rollout_fused_mlp: the rollout adapter fuses the shared expert's wi_0/wi_1, so the converter does too.
+    shared_expert = ("mlp.shared_expert.wi", "mlp.shared_expert.wo")
+    unquantized = ("attention.in_proj_ba", "attention.conv1d", "mlp.routed_experts.gate", "mlp.shared_expert_gate")
+    for layer in range(config.num_decoder_layers):
+      prefix = f"decoder.layers_{layer}."
+      dense = (full_attention if layer % 4 == 3 else gdn) + shared_expert
+      for module in dense:
+        with self.subTest(layer=layer, module=module):
+          self.assertEqual(flat[prefix + module + ".kernel"].dtype, jnp.float8_e4m3fn)
+          self.assertIn(prefix + module + ".kernel_scale", flat)
+      for module in unquantized if layer % 4 != 3 else unquantized[2:]:
+        with self.subTest(layer=layer, module=module):
+          self.assertNotIn(prefix + module + ".kernel_scale", flat)
+      self.assertIn(prefix + "mlp.routed_experts.wi_scale", flat)
+      self.assertNotIn(prefix + "mlp.shared_expert.wi_0.kernel", flat)
+    self.assertNotIn("decoder.logits_dense.kernel_scale", flat)
 
 
 if __name__ == "__main__":

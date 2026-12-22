@@ -762,7 +762,9 @@ class MaxTextForCausalLM(nnx.Module):
             f"load_scanned_parameters_path left {len(unloaded)} abstract leaf/leaves unpopulated; "
             f"first keys: {unloaded[:10]}"
         )
-      self.model = nnx.data(nnx.merge(graphdef, state))
+      model = nnx.merge(graphdef, state)
+      self._maybe_fuse_mlp_wi(model)
+      self.model = nnx.data(model)
       patch_raiden_worker_h2d()
       return
 
@@ -779,18 +781,23 @@ class MaxTextForCausalLM(nnx.Module):
         num_requant = linears.requantize_model_dense_fp8_to_per_channel(model)
         if num_requant > 0:
           max_logging.log(f"Requantized {num_requant} block-wise FP8 DenseGeneral layers to per-channel.")
-      if getattr(self.maxtext_config, "rollout_fused_mlp", False):
-        if self.maxtext_config.lora.enable_lora:
-          raise ValueError("rollout_fused_mlp=True removes the MlpBlock wi_0/wi_1 modules that LoRA adapts.")
-        num_fused = linears.fuse_model_mlp_wi(model)
-        if num_fused > 0:
-          max_logging.log(f"Fused {num_fused} MlpBlock wi_0/wi_1 projections into 3D wi.")
+      self._maybe_fuse_mlp_wi(model)
       if self.maxtext_config.lora.enable_lora:
         model = lora_utils.apply_lora_to_model(model, self.mesh, self.maxtext_config)
         if self.maxtext_config.lora.lora_restore_path:
           lora_utils.restore_lora_from_path(model, self.maxtext_config)
       self.model = nnx.data(model)
     patch_raiden_worker_h2d()
+
+  def _maybe_fuse_mlp_wi(self, model: nnx.Module) -> None:
+    """With `rollout_fused_mlp`, fuses every MlpBlock's loaded `wi_0`/`wi_1` into one `wi` (all load paths)."""
+    if not getattr(self.maxtext_config, "rollout_fused_mlp", False):
+      return
+    if self.maxtext_config.lora.enable_lora:
+      raise ValueError("rollout_fused_mlp=True removes the MlpBlock wi_0/wi_1 modules that LoRA adapts.")
+    num_fused = linears.fuse_model_mlp_wi(model)
+    if num_fused > 0:
+      max_logging.log(f"Fused {num_fused} MlpBlock wi_0/wi_1 projections into 3D wi.")
 
   def get_mrope_input_positions(
       self,

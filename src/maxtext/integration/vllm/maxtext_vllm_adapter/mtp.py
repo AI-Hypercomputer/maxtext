@@ -690,6 +690,7 @@ class MaxTextMTPForCausalLM(nnx.Module):
     load_format = getattr(getattr(self.vllm_config, "load_config", None), "load_format", None)
     if not hf_ckpt_path:
       if load_format == "dummy":
+        self._maybe_fuse_mlp_wi()  # Keep the layout the WeightConverter syncs into.
         return
       raise ValueError(
           "No HuggingFace checkpoint path configured for MTP weights "
@@ -706,6 +707,18 @@ class MaxTextMTPForCausalLM(nnx.Module):
         num_requant = linears.requantize_model_dense_fp8_to_per_channel(self.mtp_block)
         if num_requant > 0:
           max_logging.log(f"Requantized {num_requant} block-wise FP8 MTP DenseGeneral layers to per-channel.")
+    self._maybe_fuse_mlp_wi()
+
+  def _maybe_fuse_mlp_wi(self) -> None:
+    """Same as the target model: with `rollout_fused_mlp`, fuses the MTP block's MlpBlock `wi_0`/`wi_1` into `wi`."""
+    if not getattr(self.maxtext_config, "rollout_fused_mlp", False):
+      return
+    from maxtext.layers import linears  # pylint: disable=import-outside-toplevel
+
+    with self.mesh, logical_axis_rules(self.maxtext_config.logical_axis_rules):
+      num_fused = linears.fuse_model_mlp_wi(self.mtp_block)
+    if num_fused > 0:
+      max_logging.log(f"Fused {num_fused} MTP MlpBlock wi_0/wi_1 projections into 3D wi.")
 
   def bind_target_weights(self, draft_state: nnx.State, target_state: nnx.State) -> None:
     """Zero-copy binds shared target embedding and LM head weights into `draft_state`.
