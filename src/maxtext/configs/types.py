@@ -878,6 +878,14 @@ class MTP(BaseModel):
       False,
       description="Reuse the main decoder's token embeddings instead of a second lookup.",
   )
+  mtp_stop_gradient_to_backbone: bool = Field(
+      False,
+      description=(
+          "If True, applies jax.lax.stop_gradient on backbone hidden states, "
+          "token embeddings, and shared lm_head weights inside MTP so MTP CE "
+          "loss only updates MTP head parameters."
+      ),
+  )
   mtp_norm_main_hidden_state: bool = Field(
       False,
       description=(

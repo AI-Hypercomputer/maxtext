@@ -139,6 +139,9 @@ class TunixMaxTextAdapter(nnx.Module):
       forced_routed_experts: Optional[Array] = None,
       segment_ids: Optional[Array] = None,
       skip_lm_head: bool = False,
+      decoder_target_tokens: Optional[Array] = None,
+      decoder_target_mask: Optional[Array] = None,
+      run_mtp: bool = False,
   ) -> Tuple[Array, None]:
     """Forward compatible with Tunix Trainers default loss.
 
@@ -162,8 +165,11 @@ class TunixMaxTextAdapter(nnx.Module):
         decoder_input_tokens=input_tokens,
         decoder_positions=positions,
         decoder_segment_ids=decoder_segment_ids,
+        decoder_target_tokens=decoder_target_tokens,
+        decoder_target_mask=decoder_target_mask,
         forced_routed_experts=forced_routed_experts,
         skip_lm_head=skip_lm_head,
+        run_mtp=run_mtp,
     )
     return outputs, None
 

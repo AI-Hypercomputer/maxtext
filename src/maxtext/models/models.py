@@ -155,7 +155,7 @@ class Transformer(nnx.Module):
     )
 
     # If MTP is enabled via config, set up the MTP block.
-    if getattr(self.config, "mtp_num_layers", 0) > 0:
+    if run_mtp and getattr(self.config, "mtp_num_layers", 0) > 0:
       # Get the list of layer blueprints for the current model.
       layer_types = self.decoder.get_decoder_layers()
       # For MTP, we use the DecoderLayer blueprint to ensure architectural consistency.
@@ -241,6 +241,7 @@ class Transformer(nnx.Module):
       forced_routed_experts: jnp.ndarray | None = None,
       decoder_input_embeddings: jax.Array | None = None,
       skip_lm_head: bool = False,
+      run_mtp: bool = True,
       deepstack_visual_embeds: list[jax.Array] | None = None,
       deepstack_visual_mask: jax.Array | None = None,
   ):

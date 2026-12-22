@@ -15,15 +15,23 @@
 """MaxText vLLM adapter package."""
 
 import os
-from tpu_inference.logger import init_logger
-from tpu_inference.models.common.model_loader import register_model
-from maxtext.integration.vllm.hybrid_cache_utils import tpu_inference_supports_jax_hybrid_models
-from .adapter import MaxTextForCausalLM
-from .mtp import MaxTextMTPForCausalLM
-from .multimodal import get_multimodal_handler
+try:
+  from tpu_inference.logger import init_logger
+  from tpu_inference.models.common.model_loader import register_model
+  from maxtext.integration.vllm.hybrid_cache_utils import tpu_inference_supports_jax_hybrid_models
+  from .adapter import MaxTextForCausalLM
+  from .mtp import MaxTextMTPForCausalLM
+  from .multimodal import get_multimodal_handler
 
-
-logger = init_logger(__name__)
+  logger = init_logger(__name__)
+except ImportError:
+  init_logger = None  # type: ignore[assignment]
+  register_model = None  # type: ignore[assignment]
+  tpu_inference_supports_jax_hybrid_models = None  # type: ignore[assignment]
+  MaxTextForCausalLM = None  # type: ignore[assignment]
+  MaxTextMTPForCausalLM = None  # type: ignore[assignment]
+  get_multimodal_handler = None  # type: ignore[assignment]
+  logger = None  # type: ignore[assignment]
 
 
 def register(config=None):
