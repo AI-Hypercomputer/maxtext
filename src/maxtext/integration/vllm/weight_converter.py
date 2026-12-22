@@ -876,6 +876,18 @@ def _pads_last_moe_axis(last_key: str, unrolled_ndim: int) -> bool:
   return last_key in ("wi_0", "wi_1", "wi") or (last_key in ("wi_0_scale", "wi_1_scale") and unrolled_ndim == 3)
 
 
+# Decoder blocks whose gated MLPs are not `MlpBlock`s (e.g. Kimi's `KimiDenseMLP`, which also names its projections
+# `wi_0`/`wi_1`): `linears.fuse_model_mlp_wi` never fuses them, so target-free conversion must keep them split.
+_DECODER_BLOCKS_WITHOUT_FUSABLE_MLP = frozenset({"kimi_linear"})
+
+
+def _target_free_fuses_mlp_wi(config: Any) -> bool:
+  """Whether target-free conversion emits fused `wi` for `wi_0`/`wi_1` pairs, matching the rollout adapter."""
+  decoder_block = getattr(config, "decoder_block", None)
+  decoder_block = getattr(decoder_block, "value", decoder_block)
+  return rollout_fuses_mlp_wi(config) and decoder_block not in _DECODER_BLOCKS_WITHOUT_FUSABLE_MLP
+
+
 def _cast_target_free_floating_leaf(val: Any, target_dtype: Any, path: str) -> Any:
   """Casts floating-point leaves to `target_dtype`, leaving non-floating leaves untouched."""
   if target_dtype is None or not hasattr(val, "dtype"):
@@ -1311,7 +1323,7 @@ class MaxTextToMaxTextConverter:
       self.prefuse_moe_weights = getattr(config, "prefuse_moe_weights", False)
     # Target-free conversion fuses MlpBlock wi_0/wi_1 into wi exactly when the rollout adapter does, also when the
     # trainer itself keeps fused_mlp=False (its parameter tree and checkpoints stay split).
-    self.fuse_mlp = fuse_mlp if fuse_mlp is not None else rollout_fuses_mlp_wi(config)
+    self.fuse_mlp = fuse_mlp if fuse_mlp is not None else _target_free_fuses_mlp_wi(config)
     self.padded_base_moe_mlp_dim = getattr(config, "padded_base_moe_mlp_dim", None)
     self.compute_dtype = normalize_dtype(config.dtype)
     cfg_rollout_dtype = getattr(config, "rollout_weight_dtype", None) or None
@@ -1575,7 +1587,7 @@ class MaxTextToMaxTextConverter:
       return None, False
     slot_sharded = False
     if group.local_index is not None:
-      slot_axis = self.scan_axis + 1
+      slot_axis = self._cycle_slot_axis(len(raw_shape))
       if len(raw_shape) <= slot_axis:
         return None, False
       scanned_shape = raw_shape[:slot_axis] + raw_shape[slot_axis + 1 :]
@@ -2433,6 +2445,16 @@ class MaxTextToMaxTextConverter:
       moe_block_size = None
     return _quantize_moe_targets(group, per_block, moe_weight_block_size=moe_block_size)
 
+  def _cycle_slot_axis(self, ndim: int) -> int:
+    """Axis of the nested cycle-slot dim in a `local_layers` leaf of rank `ndim`.
+
+    Normally `scan_axis + 1`. A per-tensor `()` scale has no axis at `param_scan_axis`, so the nested scan stacks it to
+    `(cycle - 1, num_blocks)` for `param_scan_axis=1` (slots on axis 0), or with the slots on axis 1 otherwise.
+    """
+    if ndim == 2 and ndim <= self.scan_axis + 1:
+      return 0 if self.scan_axis == 1 else 1
+    return self.scan_axis + 1
+
   def _take_cycle_slot(self, val, group: _PlanGroup):
     """Drops the nested cycle-slot axis from a `local_layers` source.
 
@@ -2440,7 +2462,7 @@ class MaxTextToMaxTextConverter:
     """
     if group.local_index is None:
       return val
-    slot_axis = self.scan_axis + 1
+    slot_axis = self._cycle_slot_axis(val.ndim)
     if val.ndim <= slot_axis or val.shape[slot_axis] != self.cycle - 1:
       raise ConversionPlanError(
           f"Expected a nested cycle-slot axis of {self.cycle - 1} slots "

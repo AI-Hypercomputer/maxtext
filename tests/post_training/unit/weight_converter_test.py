@@ -454,6 +454,38 @@ class MoEFusionTest(unittest.TestCase):
       np.testing.assert_array_equal(np.asarray(mlp_tf["wi"][name], np.float32), np.asarray(wi[name], np.float32))
 
 
+class NestedCycleSlotTest(unittest.TestCase):
+  """`_take_cycle_slot` finds the nested `local_layers` slot axis, also for rank-2 per-tensor scale leaves."""
+
+  def test_slot_axis_for_kernels_and_per_tensor_scales(self):
+    # pylint: disable=protected-access
+    converter = MaxTextToMaxTextConverter(_config())  # param_scan_axis=1
+    group = pytypes.SimpleNamespace(local_index=1, source_path="decoder.layers.local_layers.mlp.wi_0.kernel_scale")
+    # A per-tensor () scale nests to (cycle - 1, num_blocks): slots on axis 0.
+    scale = _arr(CYCLE - 1, NUM_BLOCKS)
+    np.testing.assert_array_equal(np.asarray(converter._take_cycle_slot(scale, group)), np.asarray(scale[1]))
+    abstract = converter._take_cycle_slot(jax.ShapeDtypeStruct((CYCLE - 1, NUM_BLOCKS), jnp.float32), group)
+    self.assertEqual(abstract.shape, (NUM_BLOCKS,))
+    # A kernel keeps its slots on scan_axis + 1.
+    kernel = _arr(EMB, NUM_BLOCKS, CYCLE - 1, MOE_DIM)
+    np.testing.assert_array_equal(np.asarray(converter._take_cycle_slot(kernel, group)), np.asarray(kernel[:, :, 1]))
+
+
+class TargetFreeMlpFusionScopeTest(unittest.TestCase):
+  """Target-free fusion only covers MlpBlocks, which the rollout adapter fuses."""
+
+  def test_kimi_dense_mlp_stays_split(self):
+    source = _source_tree(True)
+    mlp = {"wi_0": {"kernel": _arr(EMB, MOE_DIM)}, "wi_1": {"kernel": _arr(EMB, MOE_DIM)}}
+    source["base"]["mtp_block"] = {"mlp": mlp}
+    for decoder_block, want in (("default", {"wi"}), ("kimi_linear", {"wi_0", "wi_1"})):
+      with self.subTest(decoder_block=decoder_block):
+        cfg = _config(rollout_fused_mlp=True, decoder_block=decoder_block)
+        self.assertEqual(MaxTextToMaxTextConverter(cfg).fuse_mlp, decoder_block == "default")
+        out = MaxTextToMaxTextConverter(cfg).convert(source, target_state=None)
+        self.assertEqual(set((out["base"] if "base" in out else out)["mtp_block"]["mlp"]), want)
+
+
 class CoverageValidationTest(unittest.TestCase):
   """vLLM boots on dummy weights, so an unmatched target must not be silent."""
 
