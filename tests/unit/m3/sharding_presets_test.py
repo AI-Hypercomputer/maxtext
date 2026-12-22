@@ -212,7 +212,8 @@ class ShardingStrategyPresetsTest(parameterized.TestCase):
       with self.assertRaisesRegex(ValueError, "does not implement"):
         mesh_from_config(bad_cfg, devices=jax.devices()[:1])
     expected_supported = (
-        "llama3.1-8b llama3.1-70b llama3.1-405b llama3.3-70b " "qwen3-0.6b qwen3.8-flash-next qwen3.8-flash-next-mini"
+        "llama3.1-8b llama3.1-70b llama3.1-405b llama3.3-70b "
+        "qwen3-0.6b qwen3.8-flash-next qwen3.8-flash-next-mini qwen4-35b-a3b"
     ).split()
     self.assertEqual(m3_models.MODEL_SHARDING_PRESET_SUPPORT, frozenset(expected_supported))
 

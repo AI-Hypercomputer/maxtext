@@ -278,6 +278,7 @@ ModelName = Literal[
     "qwen3-next-80b-a3b",
     "qwen3.8-flash-next",
     "qwen3.8-flash-next-mini",
+    "qwen4-35b-a3b",
     "qwen3-omni-30b-a3b",
     "qwen3-custom-30b-a3b",
     "qwen3.5-9b",
@@ -12770,6 +12771,10 @@ class MaxTextConfig(
       raise ValueError(
           "granite-3.0-1b-a400m requires use_m3_model=True; legacy decoder_block is not supported for GraniteMoe."
       )
+    if self.model_name == "qwen4-35b-a3b" and not self.use_m3_model:
+      raise ValueError(
+          "qwen4-35b-a3b requires use_m3_model=True; legacy decoder_block is not supported for Qwen4-35B-A3B."
+      )
     self.validate_ce_bf16_logits_residual(self)
     self.validate_query_proj_kernel_gather_once(self)
     self.validate_gather_scanned_kernels_once(self)
@@ -13361,6 +13366,10 @@ class RLConfig(
     self.dcn_parallelism = _resolve_parallelism(self.dcn_parallelism, dcn_map, self.mesh_axes)
     validate_deepseek41_dspark_parallelism(self)
 
+    if self.model_name == "qwen4-35b-a3b" and not self.use_m3_model:
+      raise ValueError(
+          "qwen4-35b-a3b requires use_m3_model=True; legacy decoder_block is not supported for Qwen4-35B-A3B."
+      )
     MaxTextConfig.validate_ce_bf16_logits_residual(self)
     MaxTextConfig.validate_query_proj_kernel_gather_once(self)
     MaxTextConfig.validate_gather_scanned_kernels_once(self)

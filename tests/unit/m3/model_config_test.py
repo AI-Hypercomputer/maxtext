@@ -271,6 +271,7 @@ class ModelConfigTest(parameterized.TestCase):
         "llama3.1-70b": Llama3Config,
         "llama3.1-405b": Llama3Config,
         "llama3.3-70b": Llama3Config,
+        "qwen4-35b-a3b": Qwen3_8FlashNextConfig,
     }
     for name, expected_cls in expected_types.items():
       self.assertIs(type(ModelConfig.from_model_name(name)), expected_cls)
@@ -560,6 +561,24 @@ class ModelConfigTest(parameterized.TestCase):
     # Only PLE uses `eos_token_id`, so a smaller vocab with PLE off does not need a new one.
     _with(Qwen3_8FlashNextConfig.qwen3_8_flash_next(), vocab_size=256, use_ple_layer=False)
 
+    qwen4_cfg = Qwen3_8FlashNextConfig.from_model_name("qwen4-35b-a3b")
+    self.assertEqual(
+        (
+            qwen4_cfg.model_type,
+            qwen4_cfg.hidden_size,
+            qwen4_cfg.num_hidden_layers,
+            qwen4_cfg.num_attention_heads,
+            qwen4_cfg.n_routed_experts,
+            qwen4_cfg.num_experts_per_tok,
+            qwen4_cfg.linear_num_value_heads,
+            qwen4_cfg.hc_lowrank,
+            qwen4_cfg.ngram_vocab_size_base,
+            qwen4_cfg.make_ngram_vocab_size_divisible_by,
+            qwen4_cfg.num_nextn_predict_layers,
+        ),
+        ("qwen4_moe_text", 2048, 40, 16, 256, 8, 32, 256, 10_000_000, 512, 0),
+    )
+
   def test_cross_config_validation_with_model_configs(self):
     train_cfg = TrainingConfig(
         per_device_batch_size=1.0, max_target_length=16, num_vocab_tiling=4, data={"packing": False}
@@ -570,6 +589,7 @@ class ModelConfigTest(parameterized.TestCase):
         Glm5ModelConfig.glm5_3_flash(),
         GraniteMoeModelConfig.granite_3_0_1b_a400m(),
         Qwen3_8FlashNextConfig.qwen3_8_flash_next(),
+        Qwen3_8FlashNextConfig.qwen4_35b_a3b(),
     ):
       validate_training_config(model_cfg, train_cfg, mesh_shape={"data": 1, "fsdp": 1, "tensor": 2, "expert": 2})
 
@@ -621,6 +641,7 @@ class ModelConfigTest(parameterized.TestCase):
         ("qwen3-0.6b", ()),
         ("qwen3-vl-2b", ("scan_layers=false",)),
         ("qwen3.8-flash-next", ()),
+        ("qwen4-35b-a3b", ()),
     ):
       with self.subTest(model=model_name):
         preset = ModelConfig.from_model_name(model_name)

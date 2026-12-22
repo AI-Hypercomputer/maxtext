@@ -48,6 +48,7 @@ from maxtext.m3.core import sharding as m3_sharding  # pylint: disable=no-name-i
 from maxtext.m3.infra import remat as m3_remat  # pylint: disable=no-name-in-module
 from maxtext.m3.models.qwen3_8_flash_next import modeling_qwen3_8_flash_next  # pylint: disable=no-name-in-module
 from maxtext.utils import globals as maxtext_globals  # pylint: disable=no-name-in-module
+from tests.utils import m3_test_utils
 import numpy as np
 import pytest
 
@@ -3792,7 +3793,7 @@ class Qwen3_8BackboneTest(_SingleDeviceMeshTestCase):
     cu, cs = (_get_mini_config(scan_layers=s, base_num_decoder_layers=8) for s in (False, True))
     mu, ms = (m3_models.create_model(c, mesh=None) for c in (cu, cs))
     self.assertIsInstance(mu, modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel)
-    self.assertTrue({"qwen3.8-flash-next", "qwen3.8-flash-next-mini"}.issubset(m3_models.MODEL_REGISTRY))
+    self.assertTrue({"qwen3.8-flash-next", "qwen3.8-flash-next-mini", "qwen4-35b-a3b"}.issubset(m3_models.MODEL_REGISTRY))
     modeling_qwen3_8_flash_next.copy_unscanned_to_scanned(mu, ms)
     toks = jnp.array([[3, 17, 42, 88, 3, 50, 61, 99]], dtype=jnp.int32)
     pos, cmask = jnp.broadcast_to(jnp.arange(8, dtype=jnp.int32), (1, 8)), jnp.ones((1, 8), dtype=jnp.int32)
@@ -3865,6 +3866,54 @@ class Qwen3_8BackboneTest(_SingleDeviceMeshTestCase):
     with self.assertRaises(ValueError):
       c = _get_mini_config(scan_layers=True, base_num_decoder_layers=6)
       m3_models.create_model(c, mesh=None)
+
+  def test_qwen4_35b_a3b_preset_and_m3_guard(self):
+    """Verifies YAML-free `qwen4-35b-a3b` preset resolution, `use_m3_model` guard, and `mtp_num_layers=0` forward."""
+    base_yml = f"{maxtext_globals.MAXTEXT_CONFIGS_DIR}/base.yml"
+    full_cfg = pyconfig.initialize(
+        [None, base_yml],
+        model_name="qwen4-35b-a3b",
+        run_name="qwen4_preset_test",
+        skip_jax_distributed_system=True,
+    )
+    self.assertTrue(full_cfg.use_m3_model)
+    self.assertEqual(full_cfg.emb_dim, 2048)
+    self.assertEqual(full_cfg.num_decoder_layers, 40)
+    self.assertEqual(full_cfg.num_experts, 256)
+    self.assertEqual(full_cfg.num_experts_per_tok, 8)
+    self.assertEqual(full_cfg.hc_lowrank, 256)
+    self.assertEqual(full_cfg.ngram_vocab_size_base, 10_000_000)
+    self.assertEqual(full_cfg.make_ngram_vocab_size_divisible_by, 512)
+    self.assertEqual(full_cfg.mtp_num_layers, 0)
+    preset = m3_models.get_model_config("qwen4-35b-a3b")
+    self.assertEqual(type(preset).from_config(full_cfg), preset)
+
+    with self.assertRaisesRegex(ValueError, "qwen4-35b-a3b requires use_m3_model=True"):
+      pyconfig.initialize(
+          [None, base_yml],
+          model_name="qwen4-35b-a3b",
+          override_model_config=True,
+          use_m3_model=False,
+          run_name="qwen4_guard_test",
+          skip_jax_distributed_system=True,
+      )
+
+    cs = m3_test_utils.tiny_config(
+        "qwen4-35b-a3b",
+        scan_layers=True,
+        packing=False,
+        dtype="float32",
+        weight_dtype="float32",
+        run_name="qwen4_mini_test",
+    )
+    ms = m3_models.create_model(cs, mesh=None)
+    self.assertIsInstance(ms, modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel)
+    self.assertIsNone(ms.mtp)
+    toks = jnp.array([[3, 17, 42, 88, 3, 50, 61, 99]], dtype=jnp.int32)
+    pos, cmask = jnp.broadcast_to(jnp.arange(8, dtype=jnp.int32), (1, 8)), jnp.ones((1, 8), dtype=jnp.int32)
+    ls = _jit_forward()(ms, toks, pos, cmask)
+    self.assertEqual(ls.shape, (1, 8, cs.vocab_size))
+    self.assertTrue(np.all(np.isfinite(np.array(ls))))
 
   def test_copy_unscanned_to_scanned_validation(self):
     """Verifies copy_unscanned_to_scanned rejects mismatched layer counts and PLE placement."""

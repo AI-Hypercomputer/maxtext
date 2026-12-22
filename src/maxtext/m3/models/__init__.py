@@ -413,6 +413,7 @@ MODEL_ENGINE_CONFIG_REGISTRY: dict[str, Callable] = {
     "granitemoe": configure_granitemoe_engine,
     "qwen3.8-flash-next": configure_qwen3_8_flash_next_engine,
     "qwen3.8-flash-next-mini": configure_qwen3_8_flash_next_engine,
+    "qwen4-35b-a3b": configure_qwen3_8_flash_next_engine,
 }
 
 

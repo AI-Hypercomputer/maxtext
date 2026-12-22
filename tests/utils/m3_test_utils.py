@@ -30,6 +30,36 @@ from maxtext.m3.models.model_config import ModelConfig
 from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
 from tests.utils.test_helpers import get_test_config_path
 
+# Shared tiny overrides for the Qwen3.8-Flash-Next / Qwen4 hybrid architecture family.
+_QWEN3_8_TINY: dict[str, Any] = {
+    "vocab_size": 256,
+    "hidden_size": 64,
+    "num_hidden_layers": 4,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "head_dim": 32,
+    "hc_lowrank": 16,
+    "shared_expert_intermediate_size": 32,
+    "moe_intermediate_size": 32,
+    "n_routed_experts": 4,
+    "num_experts_per_tok": 2,
+    "linear_key_head_dim": 16,
+    "linear_value_head_dim": 16,
+    "linear_num_key_heads": 2,
+    "linear_num_value_heads": 2,
+    "gdn_chunk_size": 8,
+    "mrope_section": (2, 1, 1),
+    "indexer_n_heads": 2,
+    "indexer_head_dim": 16,
+    "indexer_budget": 8,
+    "ple_embed_dim": 64,
+    "heads_per_ngram": 2,
+    "ngram_vocab_size_base": 256,
+    "make_ngram_vocab_size_divisible_by": 4,
+    "split_ngram_parts": 4,
+    "eos_token_id": 3,
+}
+
 # `ModelConfig` field overrides that shrink a registered preset to a CPU-sized model. `tiny_config` maps them to
 # pyconfig keys through the family's `PYCONFIG_KEYS`, so both paths build the same shapes.
 _TINY: dict[str, dict[str, Any]] = {
@@ -128,34 +158,8 @@ _TINY: dict[str, dict[str, Any]] = {
         "num_experts": 8,
         "num_experts_per_tok": 2,
     },
-    "qwen3.8-flash-next": {
-        "vocab_size": 256,
-        "hidden_size": 64,
-        "num_hidden_layers": 4,
-        "num_attention_heads": 4,
-        "num_key_value_heads": 2,
-        "head_dim": 32,
-        "hc_lowrank": 16,
-        "shared_expert_intermediate_size": 32,
-        "moe_intermediate_size": 32,
-        "n_routed_experts": 4,
-        "num_experts_per_tok": 2,
-        "linear_key_head_dim": 16,
-        "linear_value_head_dim": 16,
-        "linear_num_key_heads": 2,
-        "linear_num_value_heads": 2,
-        "gdn_chunk_size": 8,
-        "mrope_section": (2, 1, 1),
-        "indexer_n_heads": 2,
-        "indexer_head_dim": 16,
-        "indexer_budget": 8,
-        "ple_embed_dim": 64,
-        "heads_per_ngram": 2,
-        "ngram_vocab_size_base": 256,
-        "make_ngram_vocab_size_divisible_by": 4,
-        "split_ngram_parts": 4,
-        "eos_token_id": 3,
-    },
+    "qwen3.8-flash-next": _QWEN3_8_TINY,
+    "qwen4-35b-a3b": _QWEN3_8_TINY,
     "llama3.1-8b": {
         "vocab_size": 256,
         "hidden_size": 64,

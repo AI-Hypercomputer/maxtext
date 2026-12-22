@@ -718,19 +718,16 @@ class SequenceShardingTest(absltest.TestCase):
     mesh = create_mesh(ici={"fsdp": 2, "expert": 2}, devices=self.devices[:4])
     self.assertEqual(max_sharding.get_input_data_sharding(cfg, mesh).spec, P("fsdp", "expert"))
 
-  def test_configure_qwen3_8_engine_wires_loss_fn_with_mtp_and_router_aux(self):
-    """`configure_qwen3_8_flash_next_engine` wires train/eval loss_fn, SFT router masking, and indexer freezing."""
+  @staticmethod
+  def _make_engine_stub(mdl, model_name):
+    """Builds a minimal engine stub verifying `configure_engine` hooks."""
     from types import SimpleNamespace  # pylint: disable=import-outside-toplevel
     import optax  # pylint: disable=import-outside-toplevel
-
-    cfg = _mini_config(mtp_num_layers=1, load_balance_loss_weight=0.05, mtp_loss_scaling_factor=0.3)
-    mesh = create_mesh(ici={"fsdp": 2}, devices=self.devices[:2])
-    model = modeling_qwen3_8_flash_next.create_qwen3_8_flash_next_model(cfg, mesh=mesh, rngs=nnx.Rngs(params=0))
 
     class _EngineStub:
       """Minimal engine stub verifying configure_engine hooks."""
 
-      def __init__(self, mdl, model_name):
+      def __init__(self):
         self._model = mdl
         self._config = SimpleNamespace(model_name=model_name)
         self._tx = optax.adamw(learning_rate=1e-3, weight_decay=0.1)
@@ -751,7 +748,15 @@ class SequenceShardingTest(absltest.TestCase):
       def _build_optimizer(self, tx):
         return nnx.Optimizer(self._model, tx, wrt=nnx.Param)
 
-    stub = _EngineStub(model, "qwen3.8-flash-next-mini")
+    return _EngineStub()
+
+  def test_configure_qwen3_8_engine_wires_loss_fn_with_mtp_and_router_aux(self):
+    """`configure_qwen3_8_flash_next_engine` wires train/eval loss_fn, SFT router masking, and indexer freezing."""
+    cfg = _mini_config(mtp_num_layers=1, load_balance_loss_weight=0.05, mtp_loss_scaling_factor=0.3)
+    mesh = create_mesh(ici={"fsdp": 2}, devices=self.devices[:2])
+    model = modeling_qwen3_8_flash_next.create_qwen3_8_flash_next_model(cfg, mesh=mesh, rngs=nnx.Rngs(params=0))
+
+    stub = self._make_engine_stub(model, "qwen3.8-flash-next-mini")
     m3_models.configure_engine(stub)
     self.assertIsNotNone(stub.loss_fn)
     self.assertTrue(stub.has_aux)
@@ -871,6 +876,72 @@ class SequenceShardingTest(absltest.TestCase):
     self.assertIsInstance(opt_state, dict)
     self.assertIn("is_skipped", opt_state)
 
+  def test_configure_qwen4_engine_wires_loss_fn_and_freezes_indexer(self):
+    """`configure_engine` dispatches `qwen4-35b-a3b` to `configure_qwen3_8_flash_next_engine`."""
+    self.assertIs(
+        m3_models.MODEL_ENGINE_CONFIG_REGISTRY["qwen4-35b-a3b"],
+        m3_models.configure_qwen3_8_flash_next_engine,
+    )
+    cfg = m3_test_utils.tiny_config(
+        "qwen4-35b-a3b",
+        load_balance_loss_weight=0.05,
+        scan_layers=True,
+        remat_policy="none",
+        packing=False,
+        dtype="float32",
+        weight_dtype="float32",
+        context_parallel_load_balance=False,
+        run_name="qwen4_engine_test",
+    )
+    self.assertEqual(cfg.mtp_num_layers, 0)
+    mesh = create_mesh(devices=self.devices[:1])
+    model = modeling_qwen3_8_flash_next.create_qwen3_8_flash_next_model(cfg, mesh=mesh, rngs=nnx.Rngs(params=0))
+    self.assertIsNone(model.mtp)
+
+    stub = self._make_engine_stub(model, "qwen4-35b-a3b")
+    m3_models.configure_engine(stub)
+    self.assertIs(stub.loss_fn, m3_models.qwen3_8_engine_loss_fn)
+    self.assertTrue(stub.has_aux)
+    self.assertIsNone(stub.gen_model_input_fn)
+
+    b, s = 1, 8
+    batch = {
+        "inputs": jnp.arange(b * s, dtype=jnp.int32).reshape(b, s) % cfg.vocab_size,
+        "targets": (jnp.arange(b * s, dtype=jnp.int32).reshape(b, s) + 1) % cfg.vocab_size,
+        "targets_segmentation": jnp.ones((b, s), dtype=jnp.int32),
+        "inputs_segmentation": jnp.ones((b, s), dtype=jnp.int32),
+        "inputs_position": jnp.broadcast_to(jnp.arange(s, dtype=jnp.int32), (b, s)),
+    }
+
+    @nnx.jit
+    def _loss_step(m, data):
+      return stub.loss_fn(m, cfg, data, is_train=True)
+
+    @nnx.jit
+    def _opt_step(m, opt, grads):
+      opt.update(m, grads)
+
+    indexer_before = {
+        p: np.array(v)
+        for p, v in jax.tree_util.tree_leaves_with_path(nnx.state(model, nnx.Param))
+        if ".self_attn.indexer." in f".{jax.tree_util.keystr(p, simple=True, separator='.')}"
+    }
+    lm_head_before = np.array(model.lm_head.kernel[...])
+    self.assertNotEmpty(indexer_before)
+
+    with mesh:
+      metric, aux = _loss_step(model, batch)
+      unit_grads = jax.tree_util.tree_map(jnp.ones_like, nnx.state(model, nnx.Param))
+      _opt_step(model, stub._optimizer, unit_grads)  # pylint: disable=protected-access
+
+    self.assertTrue(np.isfinite(float(metric.unreduced_sum / metric.denominator)))
+    self.assertGreater(float(aux["moe_lb_loss"]), 0.0)
+    self.assertNotIn("mtp_loss", aux)
+    self.assertGreater(float(np.max(np.abs(np.array(model.lm_head.kernel[...]) - lm_head_before))), 0.0)
+    for p, v in jax.tree_util.tree_leaves_with_path(nnx.state(model, nnx.Param)):
+      if p in indexer_before:
+        np.testing.assert_array_equal(np.array(v), indexer_before[p])
+
   def test_rl_config_ep_as_cp_rewrites_logical_axis_rules(self):
     """`RLConfig` rewrites `logical_axis_rules` and matching `logical_axis_rules_for_eval` for `ep_as_cp`."""
     from maxtext.configs import types as config_types  # pylint: disable=import-outside-toplevel
@@ -893,6 +964,9 @@ class SequenceShardingTest(absltest.TestCase):
     eval_rules_map = {rule[0]: list(rule[1]) for rule in cfg.logical_axis_rules_for_eval}
     self.assertNotIn("expert", eval_rules_map["activation_batch"])
     self.assertIn("expert", eval_rules_map["activation_length"])
+
+    with self.assertRaisesRegex(ValueError, "qwen4-35b-a3b requires use_m3_model=True"):
+      config_types.RLConfig(model_name="qwen4-35b-a3b", tokenizer_path="dummy", use_m3_model=False)
 
   def test_checkpoint_names_emitted_and_gdn_context_tag(self):
     """Both GDN and QSA sublayers emit savepoint tags including `moe_disp_ep_qtr`/`moe_disp_ep_half`."""
