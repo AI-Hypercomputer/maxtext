@@ -111,6 +111,13 @@ from maxtext.layers import quantizations
 logger = logging.getLogger(__name__)
 
 _LAYER_SLOT_RE = re.compile(r"^layer_(\d+)$")
+_MTP_LAYER_RE = re.compile(r"^mtp_block\.mtp_layer_(\d+)\.(.+)$")
+_MTP_TOP_SUFFIX_MAP: tuple[tuple[str, str], ...] = (
+    ("embedding_norm.scale", "mtp.pre_fc_norm_embedding.weight"),
+    ("hidden_state_norm.scale", "mtp.pre_fc_norm_hidden.weight"),
+    ("projection.kernel", "mtp.fc.weight"),
+    ("final_norm.scale", "mtp.norm.weight"),
+)
 
 # Routed-expert parameters live under vllm-torchtpu's VllmMoERunner wrapper (`mlp.experts.routed_experts.*`);
 # `mlp.experts.gate` / `mlp.experts._shared_experts` are aliases of `mlp.gate` / `mlp.shared_expert`.
@@ -456,6 +463,50 @@ class Qwen35VllmTorchLayout:
         "lm_head.weight": self._bf16(p["decoder.logits_dense.kernel"].T),  # [V, H]
     }
 
+  def _mtp_top(self, p: dict[str, jax.Array]) -> dict[str, jax.Array]:
+    """Converts depth-1 MTP wrapper parameters (`mtp.*`)."""
+    out: dict[str, jax.Array] = {}
+    for mt_suffix, out_name in _MTP_TOP_SUFFIX_MAP:
+      key = f"mtp_block.mtp_layer_1.mtp_1_{mt_suffix}"
+      if key in p:
+        # MaxText `mtp_1_projection.kernel` is [2*H, H], matching vllm-torchtpu's flipped `mtp.fc.weight`.
+        out[out_name] = self._bf16(p[key])
+    return out
+
+  def _convert_mtp(self, mtp_flat: dict[str, jax.Array], out: dict[str, jax.Array]) -> None:
+    """Converts MTP wrapper (`mtp.*`) and per-depth transformer layers (`mtp.layers.<d>.*`)."""
+    mtp_top: dict[str, jax.Array] = {}
+    mtp_layers: dict[int, dict[str, jax.Array]] = {}
+    for full_key, arr in mtp_flat.items():
+      m = _MTP_LAYER_RE.match(full_key)
+      if not m:
+        continue
+      k_idx = int(m.group(1))
+      rest = m.group(2)
+      tl_prefix = f"mtp_{k_idx}_transformer_layer."
+      if rest.startswith(tl_prefix):
+        mtp_layers.setdefault(k_idx - 1, {})[rest[len(tl_prefix) :]] = arr
+      elif k_idx == 1:
+        mtp_top[full_key] = arr
+
+    if mtp_top:
+      out.update(self._run("mtp_top", self._mtp_top, mtp_top))
+
+    for depth, params in sorted(mtp_layers.items()):
+      is_attn = self._is_attention_slot(params)
+      names = sorted(params)
+
+      def mtp_layer_fn(*arrays, _names=names, _is_attn=is_attn):
+        p = dict(zip(_names, arrays))
+        o: dict[str, jax.Array] = {}
+        self._common(p, "", o)
+        (self._attn if _is_attn else self._gdn)(p, "", o)
+        return o
+
+      res = self._run(f"mtp_layer{depth}-attn{is_attn}", mtp_layer_fn, *[params[k] for k in names])
+      for k, v in res.items():
+        out[f"mtp.layers.{depth}." + k] = v
+
   # ----------------------------------------------------------------- driver
   def _is_attention_slot(self, slot_params: dict[str, jax.Array]) -> bool:
     return any(k.startswith("attention.attention.") for k in slot_params)
@@ -463,8 +514,10 @@ class Qwen35VllmTorchLayout:
   def convert(self, state: Any) -> dict:
     """Returns a nested dict {model: {layers: {"<l>": {...}}}, lm_head: ...} of jax arrays."""
     flat = _strip_base(flatten_dict(_pure_dict(state)))
-    top = {k: v for k, v in flat.items() if ".layers." not in k}
-    layers = {k: v for k, v in flat.items() if ".layers." in k}
+    mtp = {k: v for k, v in flat.items() if k.startswith("mtp_block.")}
+    non_mtp = {k: v for k, v in flat.items() if not k.startswith("mtp_block.")}
+    top = {k: v for k, v in non_mtp.items() if ".layers." not in k}
+    layers = {k: v for k, v in non_mtp.items() if ".layers." in k}
     out: dict[str, jax.Array] = {}
     out.update(self._run("top", self._top, top))
 
@@ -529,6 +582,9 @@ class Qwen35VllmTorchLayout:
           res = self._run(tag, layer_fn, *args)
           for k, v in res.items():
             out[f"model.layers.{layer}." + k] = v
+
+    if mtp:
+      self._convert_mtp(mtp, out)
 
     # Finish reading the trainer params before handing the tree back: the next train step donates
     # its state buffers, and the FP4 path is long enough to still be running when that update is
