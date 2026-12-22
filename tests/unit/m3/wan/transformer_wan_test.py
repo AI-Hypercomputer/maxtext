@@ -135,6 +135,18 @@ class WanModelTest(parameterized.TestCase):
     np.testing.assert_allclose(np.asarray(remat_loss), np.asarray(loss(model(None), 3)), rtol=1e-6)
     self.assertNotEqual(float(remat_loss), float(loss(rematted, 4)))  # dropout is active
 
+  def test_per_token_timestep_preserves_image_embeddings(self):
+    """2D per-token timestep must preserve `encoder_hidden_states_image` and match 1D when constant."""
+    model = WanModel(rngs=nnx.Rngs(0), image_dim=8, scan_layers=False, **_CONFIG)
+    latents, t_1d, text = _inputs()
+    t_2d = jnp.broadcast_to(t_1d[:, None], (_BATCH, _FRAMES * (_HEIGHT // 2) * (_WIDTH // 2)))
+    img = jax.random.normal(jax.random.key(10), (_BATCH, 4, 8))
+    out_2d = np.asarray(model(latents, t_2d, text, encoder_hidden_states_image=img))
+    np.testing.assert_allclose(
+        out_2d, np.asarray(model(latents, t_1d, text, encoder_hidden_states_image=img)), rtol=1e-5, atol=1e-5
+    )
+    self.assertFalse(np.allclose(out_2d, np.asarray(model(latents, t_2d, text, encoder_hidden_states_image=img + 1.0))))
+
 
 class EmbeddingTest(unittest.TestCase):
 
@@ -276,6 +288,21 @@ class RopeLayoutTest(unittest.TestCase):
     self.assertEqual(text_out.dtype, jnp.bfloat16)
     self.assertIsNone(img_out)
     self.assertIsNone(attn_mask)
+
+  def test_attention_rope_bfloat16_uses_float32_precision(self):
+    attn = WanAttention(rngs=nnx.Rngs(0), query_dim=48, heads=2, dim_head=self._HEAD_DIM, attention_kernel="dot_product")
+    num_tokens = self._FRAMES * (self._HEIGHT // 2) * (self._WIDTH // 2)
+    freqs = _reference_wan_rope(self._HEAD_DIM, self._MAX_SEQ_LEN, self._FRAMES, self._HEIGHT // 2, self._WIDTH // 2)
+    xq = jnp.asarray(np.random.default_rng(7).standard_normal((2, 2, num_tokens, self._HEAD_DIM)), dtype=jnp.bfloat16)
+    q_out, _ = attn._apply_rope(xq, xq, jnp.asarray(freqs, jnp.complex64))  # pylint: disable=protected-access
+    ref_q = _reference_apply_rotary_emb(np.asarray(xq, np.float32), freqs)
+    self.assertEqual(q_out.dtype, jnp.bfloat16)
+    # 1 bf16 ULP (~8e-3 at max |x| ~ 3); naive bf16-cast rotation exceeds 2e-2.
+    self.assertLess(float(np.max(np.abs(np.asarray(q_out, np.float32) - ref_q))), 1.5e-2)
+
+  def test_attention_norm_k_uses_eps(self):
+    attn = WanAttention(rngs=nnx.Rngs(0), query_dim=16, heads=2, dim_head=8, eps=1e-2, attention_kernel="dot_product")
+    self.assertEqual(attn.norm_k.epsilon, 1e-2)
 
 
 class _Identity(nnx.Module):

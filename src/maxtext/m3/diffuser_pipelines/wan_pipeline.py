@@ -940,10 +940,10 @@ class WanPipeline(DiffusionPipeline):
 
   def _denormalize_latents(self, latents: jax.Array) -> jax.Array:
     """Denormalizes latents using VAE statistics."""
-    dtype = self.config.transformer.activations_dtype
+    dtype = self.config.autoencoder.vae_dtype
     latents_mean = jnp.array(self.vae.latents_mean, dtype=dtype).reshape(1, self.vae.z_dim, 1, 1, 1)
-    latents_std = 1.0 / jnp.array(self.vae.latents_std, dtype=dtype).reshape(1, self.vae.z_dim, 1, 1, 1)
-    latents = latents / latents_std + latents_mean
+    latents_std = jnp.array(self.vae.latents_std, dtype=dtype).reshape(1, self.vae.z_dim, 1, 1, 1)
+    latents = latents * latents_std + latents_mean
     return latents
 
   def _decode_latents_to_video(self, latents: jax.Array, trace: Optional[dict] = None) -> np.ndarray:
@@ -1022,7 +1022,7 @@ class WanPipeline(DiffusionPipeline):
           mesh=vae_mesh,
           rngs=rngs,
           config=config.autoencoder,
-          weights_dtype=config.transformer.weights_dtype,
+          weights_dtype=config.autoencoder.vae_weights_dtype,
           restored_checkpoint=restored_checkpoint,
       )
 
@@ -1206,10 +1206,15 @@ class WanPipeline(DiffusionPipeline):
         prompt_embeds, negative_prompt_embeds = self.encode_prompt(
             prompt=prompt,
             negative_prompt=negative_prompt,
+            num_videos_per_prompt=num_videos_per_prompt,
             max_sequence_length=max_sequence_length,
             prompt_embeds=prompt_embeds,
             negative_prompt_embeds=negative_prompt_embeds,
         )
+        prompt_embeds = prompt_embeds.astype(self.config.transformer.activations_dtype)
+        if negative_prompt_embeds is not None:
+          negative_prompt_embeds = negative_prompt_embeds.astype(self.config.transformer.activations_dtype)
+        batch_size = prompt_embeds.shape[0]
     if debug_timers:
       max_logging.log(f"[cond] encode_prompt {time.perf_counter() - t_probe:.1f}s")
       t_probe = time.perf_counter()

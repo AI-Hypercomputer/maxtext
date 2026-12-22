@@ -242,7 +242,7 @@ class WanRMS_norm(nnx.Module):
       rngs: nnx.Rngs,
       channel_first: bool = True,
       images: bool = True,
-      eps: float = 1e-6,
+      eps: float = 1e-12,
       use_bias: bool = False,
       dtype: jnp.dtype = jnp.float32,
       weights_dtype: jnp.dtype = jnp.float32,
@@ -261,9 +261,9 @@ class WanRMS_norm(nnx.Module):
       self.bias = 0
 
   def __call__(self, x: jax.Array) -> jax.Array:
-    x = x.astype(self.dtype)
-    normalized = jnp.linalg.norm(x, ord=2, axis=(1 if self.channel_first else -1), keepdims=True)
-    normalized = x / jnp.maximum(normalized, self.eps)
+    x_f32 = x.astype(jnp.float32)
+    normalized = jnp.linalg.norm(x_f32, ord=2, axis=(1 if self.channel_first else -1), keepdims=True)
+    normalized = (x_f32 / jnp.maximum(normalized, self.eps)).astype(self.dtype)
     normalized = normalized * self.scale * self.gamma
     if self.bias:
       return (normalized + self.bias.value).astype(self.dtype)
@@ -313,10 +313,7 @@ class Identity(nnx.Module):
 
 
 class ZeroPaddedConv2D(nnx.Module):
-  """Module for adding padding before conv.
-
-  Currently it does not add any padding.
-  """
+  """2D strided conv with asymmetric right/bottom zero padding matching diffusers ZeroPad2d((0, 1, 0, 1))."""
 
   def __init__(
       self,
@@ -336,6 +333,7 @@ class ZeroPaddedConv2D(nnx.Module):
         dim,
         kernel_size=kernel_size,
         strides=stride,
+        padding="VALID",
         use_bias=True,
         rngs=rngs,
         kernel_init=nnx.initializers.xavier_uniform(),
@@ -346,6 +344,7 @@ class ZeroPaddedConv2D(nnx.Module):
     )
 
   def __call__(self, x):
+    x = jnp.pad(x, ((0, 0), (0, 1), (0, 1), (0, 0)), mode="constant", constant_values=0.0)
     return self.conv(x)
 
 
