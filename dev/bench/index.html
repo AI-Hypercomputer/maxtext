@@ -1207,6 +1207,9 @@
           return '#0284C7';
         }
 
+        // Known stray / partial-run commits in historical data.js that skew All-time stats
+        const EXCLUDED_COMMIT_PREFIXES = ['188af874fb7d'];
+
         function parseDataset(rawData) {
           const suitesMap = new Map();
           let newestMs = 0;
@@ -1217,6 +1220,9 @@
             for (let idx = 0; idx < entries.length; idx++) {
               const entry = entries[idx];
               const commit = entry.commit || {};
+              // Filter out accidental PR-branch entries (e.g., /pull/4290, /pull/4659) and known partial runs
+              if (commit.url && /\/pull\/\d+\//.test(commit.url)) continue;
+              if (commit.id && EXCLUDED_COMMIT_PREFIXES.some(p => commit.id.startsWith(p))) continue;
               const commitMs = Date.parse(commit.timestamp || '') || 0;
               const runMs = typeof entry.date === 'number' && entry.date > 0 ? entry.date : commitMs;
               if (runMs > newestMs) newestMs = runMs;
@@ -1375,20 +1381,70 @@
           const maxDur = wDurs.length ? Math.max(...wDurs) : null;
           const wCnts = wPts.filter(p => p.count != null).map(p => p.count);
           const countDelta = wCnts.length >= 2 ? wCnts[wCnts.length - 1] - wCnts[0] : 0;
-          return { wPts, baselineMed, deltaPct, minDur, maxDur, countDelta };
+          const prevCnts = wCnts.slice(0, -1);
+          const baselineMedCount = median(prevCnts.length >= 3 ? prevCnts : wCnts);
+          const countDeltaFromMed =
+            suite.latestCount != null && baselineMedCount != null
+              ? Math.round(suite.latestCount - baselineMedCount)
+              : 0;
+          const countShiftPct =
+            baselineMedCount && baselineMedCount > 0 ? (countDeltaFromMed / baselineMedCount) * 100 : 0;
+          const countChanged = Math.abs(countShiftPct) > 5;
+          const countDriven = Boolean(countChanged && countDeltaFromMed > 0 && deltaPct != null && deltaPct > 0);
+          return {
+            wPts,
+            baselineMed,
+            deltaPct,
+            minDur,
+            maxDur,
+            countDelta,
+            baselineMedCount,
+            countDeltaFromMed,
+            countShiftPct,
+            countChanged,
+            countDriven,
+          };
         }
 
-        function deltaChipHtml(pct) {
+        function deltaChipHtml(pct, winStats) {
           if (pct == null || !Number.isFinite(pct)) {
             return '<span class="delta-chip delta-flat">—</span>';
           }
           const sign = pct > 0 ? '+' : '';
-          const txt = sign + pct.toFixed(1) + '%';
+          let txt = sign + pct.toFixed(1) + '%';
+          let title = '';
           let cls = 'delta-flat';
-          if (pct >= 15) cls = 'delta-crit';
-          else if (pct >= 6) cls = 'delta-warn';
-          else if (pct <= -4) cls = 'delta-good';
-          return '<span class="delta-chip ' + cls + '">' + txt + '</span>';
+          if (winStats && winStats.countChanged && winStats.countDeltaFromMed !== 0) {
+            const cSign = winStats.countDeltaFromMed > 0 ? '+' : '';
+            txt += ' (' + cSign + winStats.countDeltaFromMed + ' tests)';
+            title =
+              'Test count shifted by ' +
+              cSign +
+              winStats.countDeltaFromMed +
+              ' vs window median (' +
+              Math.round(winStats.baselineMedCount) +
+              ' → ' +
+              Math.round(winStats.baselineMedCount + winStats.countDeltaFromMed) +
+              ')';
+          }
+          if (winStats && winStats.countDriven) {
+            cls = 'delta-flat';
+          } else if (pct >= 15) {
+            cls = 'delta-crit';
+          } else if (pct >= 6) {
+            cls = 'delta-warn';
+          } else if (pct <= -4) {
+            cls = 'delta-good';
+          }
+          return (
+            '<span class="delta-chip ' +
+            cls +
+            '"' +
+            (title ? ' title="' + esc(title) + '"' : '') +
+            '>' +
+            esc(txt) +
+            '</span>'
+          );
         }
 
         // Interactive SVG Chart Renderer (zero external dependencies, crisp vector output)
@@ -1839,7 +1895,7 @@
                       ' &ndash; ' +
                       esc(formatDateShort(suite.lastMs)) +
                       '</span>'
-                    : deltaChipHtml(winStats.deltaPct)) +
+                    : deltaChipHtml(winStats.deltaPct, winStats)) +
                 '</div>' +
                 '<div class="suite-card-sub">' + esc(suite.stage) + '</div>' +
               '</div>' +
@@ -2003,11 +2059,15 @@
           const activeKpiPool = kpiPool.filter(s => !s.archived);
           const overAlert = activeKpiPool.filter(s => {
             const st = statsByKey.get(s.key);
-            return st && st.deltaPct != null && st.deltaPct >= 15;
+            return st && st.deltaPct != null && st.deltaPct >= 15 && !st.countDriven;
+          });
+          const countDrivenOver = activeKpiPool.filter(s => {
+            const st = statsByKey.get(s.key);
+            return st && st.deltaPct != null && st.deltaPct >= 15 && st.countDriven;
           });
           const nearAlert = activeKpiPool.filter(s => {
             const st = statsByKey.get(s.key);
-            return st && st.deltaPct != null && st.deltaPct >= 8 && st.deltaPct < 15;
+            return st && st.deltaPct != null && st.deltaPct >= 8 && st.deltaPct < 15 && !st.countDriven;
           });
 
           const suiteCardLabel = hasSearch
@@ -2097,7 +2157,10 @@
               : 'Compared against ' +
                 (state.rangeDays > 0 ? state.rangeDays + 'd rolling' : 'all-time') +
                 ' suite median' +
-                (isFiltered ? ' (' + activeKpiPool.length + ' shown)' : '');
+                (isFiltered ? ' (' + activeKpiPool.length + ' shown)' : '') +
+                (countDrivenOver.length > 0
+                  ? ' · ' + countDrivenOver.length + ' excluded (test count grew)'
+                  : '');
 
           main.innerHTML = '';
 
@@ -2296,7 +2359,7 @@
                               '</div></td>' +
                               '<td><span class="runner-tag" title="' + esc(s.device + ' · ' + s.runner) + '">' + esc(s.device) + ' &middot; ' + esc(shortRunner) + '</span></td>' +
                               '<td class="num"><strong>' + esc(formatDurationHuman(s.latestDuration)) + '</strong> <span style="color:var(--muted)">(' + esc(formatSecCompact(s.latestDuration)) + ')</span></td>' +
-                              '<td class="num">' + (s.archived ? '<span class="archived-pill">Stopped ' + esc(formatDateShort(s.lastMs)) + '</span>' : deltaChipHtml(wSt ? wSt.deltaPct : null)) + '</td>' +
+                              '<td class="num">' + (s.archived ? '<span class="archived-pill">Stopped ' + esc(formatDateShort(s.lastMs)) + '</span>' : deltaChipHtml(wSt ? wSt.deltaPct : null, wSt)) + '</td>' +
                               '<td class="num" style="color:var(--ink2)">' + (minD != null ? esc(formatDurationHuman(minD)) + ' &ndash; ' + esc(formatDurationHuman(maxD)) : '—') + '</td>' +
                               '<td class="num">' + (s.latestCount != null ? s.latestCount : '—') + '</td>' +
                               '<td class="num" style="color:var(--muted)">' +
