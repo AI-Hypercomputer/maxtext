@@ -6252,6 +6252,15 @@ class VLLM(BaseModel):
       ),
   )
   rollout_fp8_moe: bool = Field(False, description="Alias of rollout_moe_dtype='fp8'.")
+  rollout_moe_weight_block_size: None | PositiveInt = Field(
+      None,
+      description=(
+          "K-dimension block size of the rollout's FP4 routed-MoE expert scales written during weight sync; must "
+          "match the sampler's FP4 block size. None uses moe_weight_block_size. Lets the trainer keep per-channel "
+          "MoE quantization (e.g. moe_fake_quant_dtype='fp8' / moe_fp8_native_fwd, which require "
+          "moe_weight_block_size=None) while feeding a K-blocked FP4 rollout. Only valid with rollout_moe_dtype='fp4'."
+      ),
+  )
   rollout_fused_mlp: bool = Field(
       False,
       description=(
@@ -7841,6 +7850,11 @@ def _validate_moe_quant_dtypes(config: Any) -> None:
     raise ValueError(
         "fp8_moe / rollout_fp8_moe requires weight_block_size=None and moe_weight_block_size=None "
         "(per-channel scaling)."
+    )
+  if config.rollout_moe_weight_block_size is not None and config.rollout_moe_dtype != MoEQuantDtype.FP4:
+    raise ValueError(
+        "rollout_moe_weight_block_size only sets the K-block size of FP4 rollout expert scales; it requires "
+        f"rollout_moe_dtype='fp4' (got {MoEQuantDtype(config.rollout_moe_dtype).value!r})."
     )
 
 

@@ -2129,6 +2129,9 @@ vllm_load_format: "dummy"
 rollout_moe_dtype: "bf16"
 # Legacy alias of rollout_moe_dtype: "fp8"
 rollout_fp8_moe: false
+# K-block size of the FP4 rollout's routed-MoE expert scales (rollout_moe_dtype="fp4"); null uses moe_weight_block_size.
+# Set it to keep the trainer's MoE quantization per-channel (e.g. moe_fake_quant_dtype="fp8") with a K-blocked FP4 rollout.
+rollout_moe_weight_block_size: null
 # Opt-in: the vLLM rollout fuses each gated MlpBlock's wi_0/wi_1 into one wi after loading (2 GEMMs instead of 3),
 # and the target-free WeightConverter emits the fused wi. Not supported with LoRA.
 rollout_fused_mlp: false

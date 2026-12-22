@@ -1075,6 +1075,18 @@ def _reject_fp8_and_fp4_moe(fp8_moe: bool, fp4_moe: bool) -> None:
     )
 
 
+def rollout_moe_weight_block_size(config) -> Optional[int]:
+  """K-block size of the rollout's quantized routed-MoE expert scales (None = per-channel).
+
+  `rollout_moe_weight_block_size` overrides `moe_weight_block_size`, so a trainer whose own MoE quantization must
+  stay per-channel (`moe_fake_quant_dtype='fp8'`, `moe_fp8_native_fwd`) can still feed a K-blocked FP4 rollout.
+  """
+  if config is None:
+    return None
+  block_size = getattr(config, "rollout_moe_weight_block_size", None)
+  return block_size if block_size is not None else getattr(config, "moe_weight_block_size", None)
+
+
 def _config_fp4_moe(config) -> bool:
   """Whether `config` asks for FP4 routed-MoE weights on the trainer or the rollout side."""
   return moe_dtype_is(config, "moe_quant_dtype", "fp4") or moe_dtype_is(config, "rollout_moe_dtype", "fp4")
@@ -1204,7 +1216,7 @@ class MaxTextToMaxTextConverter:
     self.fp8_moe = fp8_moe if fp8_moe is not None else bool(config.fp8_moe or config.rollout_fp8_moe)
     self.fp4_moe = fp4_moe if fp4_moe is not None else _config_fp4_moe(config)
     _reject_fp8_and_fp4_moe(self.fp8_moe, self.fp4_moe)
-    self.moe_weight_block_size = getattr(config, "moe_weight_block_size", None)
+    self.moe_weight_block_size = rollout_moe_weight_block_size(config)
     self.moe_fused_layout = moe_fused_layout
     self.allow_unused_source_keys = allow_unused_source_keys
     self.debug = debug
