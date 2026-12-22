@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797943309164,
+  "lastUpdate": 1797957961629,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -95626,6 +95626,133 @@ window.BENCHMARK_DATA = {
           {
             "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
             "value": 0.133244,
+            "unit": "sec"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Shuning Jin",
+            "username": "shuningjin",
+            "email": "shuningjin@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "cc3ffdfbfcdb749b4da685023bdbde76a6319c06",
+          "message": "MoE dropless fallback: Support moe_dropless_fallback='step' with host offload\n\n# Description\n\nEnables `moe_dropless_fallback='step'` with `optimizer_memory_host_offload` and `parameter_memory_host_offload`.\n\n## Why\n\nLarge MoE runs (e.g., `qwen3.8-2.4t-a95b` on 512 TPU chips) need host offload to fit in HBM, so validation previously blocked them from using step-level dropless fallback. `train_step` snapshotted state leaves at entry while offloaded tensors still resided in `pinned_host`, then ran `_rollback_on_overflow`'s `jnp.where` against updated device HBM tensors, mixing host and device memory spaces.\n\n## What\n\n- **`train.py`:** Refresh the `model` snapshot after parameters move to device (both GA and non-GA paths) and the `optimizer` snapshot after optimizer state moves to device. Skip `jnp.where` for untouched leaves (`new is old`, e.g., frozen LoRA weights), and rebuild `nnx.State` without changing its PyTree structure.\n- **`types.py` and `moe_configuration.md`:** Allow `optimizer_memory_host_offload` and `parameter_memory_host_offload` with `moe_dropless_fallback='step'`; keep rejecting `enable_diloco`, `compiled_trainstep_file`, and `selective_host_offload`.\n- **Tests:** Update `pyconfig_test.py` validation checks and add dynamic-overflow rollback and parity tests in `train_nnx_test.py` covering optimizer offload (full and partial), parameter offload, combined offload, gradient accumulation, and LoRA.\n\n# Tests\n\n- `train_nnx_test.py` (CPU, 1 device): 67 passed, 1 skipped (needs 4 devices).\n- `train_nnx_test.py` (`TestMoeStepFallbackHostOffloadNNX`, 1-chip TPU): 4 passed (25.8 s, zero extra host RAM).\n- `pyconfig_test.py` (`test_step_dropless_fallback_rejects_unreplayable_combinations`, CPU): 1 passed.\n- `moe_prefuse_and_fallback_test.py` (CPU, 4 shards): 17 passed.\n\nPrior pre-rebase AOT check (`qwen3.8-2.4t-a95b`, 512 TPU chips, `FSDP=128`, `EP=8`, `optimizer_memory_host_offload=true`, `ragged_buffer_factor=3.0`):\n\n| Metric | `fallback=None` | `fallback='step'` (`train` / `dropless`) |\n| :--- | ---: | ---: |\n| Peak HBM | 76.10 GiB | 73.00 / 91.77 GiB |\n| Pinned host (`host_temp`) | 17.66 GiB (`0.00`) | 17.66 GiB (`0.00`) |\n| Host copies (H2D + D2H) | 150 (75 + 75, 75.85 GB) | 150 (75 + 75, 75.85 GB) |\n\n72/75 offloaded optimizer tensors fuse the rollback `select` into the AdamW `kLoop` fusion (the other 3 are scalar counters).\n\n# Checklist\n\nBefore submitting this PR, please make sure (put X in square brackets):\n- [x] I have performed a self-review of my code. For an optional AI review, add the `gemini-review` label.\n- [x] I have necessary comments in my code, particularly in hard-to-understand areas.\n- [x] I have run end-to-end tests and provided workload links above if applicable.\n- [x] I have made or will make corresponding changes to the doc if needed, including adding new documentation pages to the relevant Table of Contents (toctree directive) as explained in [our documentation](https://maxtext.readthedocs.io/en/latest/development.html#adding-new-documentation-files).\n\nPiperOrigin-RevId: 1050585219",
+          "timestamp": "2026-12-22T08:57:32Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/cc3ffdfbfcdb749b4da685023bdbde76a6319c06"
+        },
+        "date": 1797957960765,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 230.49499999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 257.4699999999998,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 77,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1689.3319999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 150.98399999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 15,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 281.976,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 186,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1924.0129999999995,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 491,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1493.1419999999998,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 405.91900000000015,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 186,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1932.248,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 531,
+            "unit": "count"
+          },
+          {
+            "name": "TPU-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.199753,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU-POST-TRAINING-INTEGRATION TrainSFTFullSizeModelTest.test_qwen3_4b_sft_trains Step Time",
+            "value": 0.203781201998936,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.125068,
             "unit": "sec"
           }
         ]
