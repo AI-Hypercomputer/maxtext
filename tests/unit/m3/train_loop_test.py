@@ -18,6 +18,7 @@ import glob
 import math
 import os
 import re
+from types import SimpleNamespace
 from unittest import mock
 
 from absl.testing import absltest
@@ -31,8 +32,11 @@ from maxtext.common.common_types import UntrainableParam
 from maxtext.configs import pyconfig
 from maxtext.m3.configs.pyconfig_bridge import from_pyconfig, to_pyconfig
 from maxtext.m3.configs.training_config import MeshConfig, TrainingConfig, TransformConfig
+from maxtext.m3.core.interfaces import CausalLMOutput
 from maxtext.m3.core.sharding import DefaultSharding, create_mesh
 from maxtext.m3.infra import quantization
+from maxtext.m3.infra import transforms as m3_transforms
+from maxtext.m3.models.granitemoe import modeling_granitemoe
 from maxtext.m3.models.qwen3.qwen3_config import Qwen3Config
 from maxtext.m3.train import loop
 from tests.utils import m3_test_utils
@@ -96,11 +100,16 @@ class TrainLoopTest(absltest.TestCase):
     config = _tiny_config(self.output_dir)
     mesh = create_mesh()
 
-    with mock.patch.object(loop, "make_optimizer", wraps=loop.make_optimizer) as make_optimizer:
+    with mock.patch.object(loop.optimizers, "get_optimizer", wraps=loop.optimizers.get_optimizer) as get_optimizer:
       with jax.set_mesh(mesh):
         model, _ = loop.setup_model(config, mesh)
 
-    make_optimizer.assert_called_once_with(config, model)
+    get_optimizer.assert_called_once_with(config, config.learning_rate, model, mesh=mesh)
+    sub_args = {"ici_fsdp_parallelism": 2, "ici_tensor_parallelism": 1, "opt_type": "muon", "muon_type": "maxtext_muon"}
+    sub_cfg = _tiny_config(self.output_dir, **sub_args)
+    sub_mesh = create_mesh(ici={"fsdp": 2}, devices=jax.devices()[:2])
+    with jax.set_mesh(sub_mesh):
+      loop.setup_model(sub_cfg, sub_mesh)
 
   def test_optimizer_leaves_untrainable_weights_alone(self):
     config = _tiny_config(self.output_dir, opt_type="adamw", adam_weight_decay=0.5, learning_rate=1.0)
@@ -313,6 +322,89 @@ class TrainLoopTest(absltest.TestCase):
       (yml_cfg,), _ = train_loop.call_args
       self.assertIsInstance(yml_cfg, pyconfig.HyperParameters)
       self.assertEqual((yml_cfg.model_name, yml_cfg.steps), ("qwen3-0.6b", 1))
+
+  def test_moe_aux_loss_and_router_grads_and_missing_aux_fail_fast(self):
+    gm_args = {"model_name": "granite-3.0-1b-a400m", "base_emb_dim": 32, "base_mlp_dim": 64, "base_moe_mlp_dim": 64}
+    gm_args |= {"num_experts": 4, "num_experts_per_tok": 2, "per_device_batch_size": 1, "max_target_length": 8}
+    cfg = _tiny_config(self.output_dir, **gm_args, load_balance_loss_weight=0.5, dtype="float32", weight_dtype="float32")
+    mesh = create_mesh()
+    with jax.set_mesh(mesh):
+      model, _ = loop.setup_model(cfg, mesh)
+      batch = loop.make_synthetic_batch(cfg, mesh, loop.batch_spec(DefaultSharding()), jax.random.key(1))
+      ref_loss, _ = nnx.jit(
+          lambda m, b: modeling_granitemoe.compute_granitemoe_loss(
+              model=m, tokens=b["inputs"], decoder_target_tokens=b["targets"], decoder_positions=b["positions"]
+          )
+      )(model, batch)
+      loss, grads = nnx.jit(nnx.value_and_grad(loop.loss_fn))(model, batch)
+    np.testing.assert_allclose(float(loss), float(ref_loss), rtol=1e-5, atol=1e-5)
+    self.assertGreater(float(jnp.linalg.norm(grads.layers.block_sparse_moe.router.weight[...])), 0.0)
+    with (
+        mock.patch.object(
+            type(model), "__call__", return_value=jnp.zeros(batch["inputs"].shape + (cfg.vocab_size,), jnp.float32)
+        ),
+        self.assertRaisesRegex(ValueError, "return.*logits, aux"),
+    ):
+      loop.loss_fn(model, batch)
+
+    class _RouterSeqModel(nnx.Module):
+      """Toy router sequence module returning `(logits, [router_aux])` on `return_aux=True`."""
+
+      def __init__(self):
+        self.config = SimpleNamespace(num_experts=2, router_aux_loss_coef=0.0, load_balance_loss_weight=0.5)
+        self.gate = nnx.Param(jnp.array([1.0, -1.0], dtype=jnp.float32))
+
+      def __call__(self, inputs, positions, *, return_aux=False):
+        del positions
+        probs = jax.nn.softmax(jnp.broadcast_to(self.gate[...], (inputs.size, 2)), axis=-1)
+        logits = jnp.zeros(inputs.shape + (4,), dtype=jnp.float32)
+        aux = [{"router_probs": probs, "router_indices": jnp.argmax(probs, axis=-1, keepdims=True)}]
+        return (logits, aux) if return_aux else logits
+
+    seq_m = _RouterSeqModel()
+    zeros_t = jnp.zeros((batch["inputs"].shape[0], 2), jnp.int32)
+    seq_b = {"inputs": batch["inputs"][:, :2], "targets": zeros_t, "positions": batch["positions"][:, :2]}
+    seq_loss, seq_g = nnx.jit(nnx.value_and_grad(loop.loss_fn))(seq_m, seq_b)
+    np.testing.assert_allclose(float(seq_loss), np.log(4.0) + 0.5 * 2.0 / (1.0 + np.exp(-2.0)), rtol=1e-6)
+    seq_m.config = SimpleNamespace(num_experts=2, router_aux_loss_coef=0.0, load_balance_loss_weight=-0.1)
+    with self.assertRaisesRegex(ValueError, "Negative MoE"):
+      loop.loss_fn(seq_m, seq_b)
+    self.assertGreater(float(jnp.linalg.norm(seq_g.gate[...])), 0.0)
+
+    class _TwoArgMoE(nnx.Module):
+      config = SimpleNamespace(num_experts=4, load_balance_loss_weight=0.5)
+      causal = True
+
+      def __call__(self, inputs, _pos):
+        logits = jnp.zeros(inputs.shape + (4,), jnp.float32)
+        return CausalLMOutput(logits=logits, aux_loss=jnp.float32(0.25)) if self.causal else logits
+
+    class _KwargsMoE(_TwoArgMoE):
+
+      def __call__(self, inputs, _pos, **_kw):
+        return super().__call__(inputs, _pos)
+
+    for moe_mod in (_TwoArgMoE(), _KwargsMoE()):
+      np.testing.assert_allclose(float(loop.loss_fn(moe_mod, seq_b)), np.log(4.0) + 0.25, rtol=1e-6)
+    raw_m = _TwoArgMoE()
+    raw_m.causal = False
+    with self.assertRaisesRegex(ValueError, "return_aux=True.*CausalLMOutput"):
+      loop.loss_fn(raw_m, seq_b)
+
+  def test_apply_model_transforms_uses_model_sharding_for_remat_tag_check(self):
+    config = _tiny_config(self.output_dir, remat_policy="none")
+    mesh = create_mesh()
+    custom_sharding = DefaultSharding()
+    model = SimpleNamespace(sharding=custom_sharding)
+    with (
+        mock.patch.object(m3_transforms.m3_pipeline, "maybe_apply_pipeline", side_effect=lambda m, *_, **__: m) as pipe_m,
+        mock.patch.object(m3_transforms.m3_remat, "check_model_tags") as check_tags_m,
+        mock.patch.object(m3_transforms, "sharding_from_config", side_effect=AssertionError("unexpected fallback")),
+    ):
+      out = m3_transforms.apply_model_transforms(model, config, mesh, sharding=None, named_scopes=False)
+    self.assertIs(out, model)
+    self.assertIs(pipe_m.call_args.kwargs["sharding"], custom_sharding)
+    self.assertIs(check_tags_m.call_args.kwargs["sharding"], custom_sharding)
 
 
 if __name__ == "__main__":
