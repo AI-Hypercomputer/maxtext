@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797972247134,
+  "lastUpdate": 1797986972402,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -95880,6 +95880,133 @@ window.BENCHMARK_DATA = {
           {
             "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
             "value": 0.132285,
+            "unit": "sec"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Surbhi Jain",
+            "username": "SurbhiJainUSC",
+            "email": "sjsurbhi@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "cea83c84735419b8743e696ae08bbbf44dca84d9",
+          "message": "Add CausalLM contract in m3/core and wire shared caller dispatch.\n\nModel families under `m3` currently accept different forward arguments and return heterogeneous tuples or bare logit arrays, forcing shared drivers to branch per model and blocking shared vocabulary-tiled cross-entropy, auxiliary loss folding, and frozen parameter masks.\n\nIntroduce `CausalLM` as an abstract `nnx.Module` base class and `CausalLMOutput` as a frozen JAX PyTree dataclass carrying optional `logits`, `hidden_states`, `aux_loss`, and `aux_metrics`. Callers can pass `return_logits=False` to skip materializing full vocabulary logits and invoke `apply_output_head` over hidden states (which also backs the legacy vocab-tiling hook), and can use `trainable_mask` to obtain a boolean PyTree matching parameter structure for selective freezing.\n\nUpdate shared pre-training (`train.py` with fail-fast guards on unsupported `CausalLM` inputs and weighted `aux[\"aux_loss\"]` propagation through `gradient_accumulation.py` and `MaxTextTrainingEngine._normalize_loss_output`), AOT compilation (`train_compile.py`), vocabulary tiling (`vocabulary_tiling.py`), Tokamax fused linear CE, Qwix quantization (`layers/quantizations.py`), host-offload (`m3/infra/offload.py`), and minimal loop (`m3/train/loop.py`) entry points to dispatch on `CausalLM` / `CausalLMOutput` while leaving existing `m3` model families unchanged; models will adopt this contract in stacked follow-up changes.\n\nPiperOrigin-RevId: 1051146430",
+          "timestamp": "2026-12-22T23:57:32Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/cea83c84735419b8743e696ae08bbbf44dca84d9"
+        },
+        "date": 1797986971581,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 225.52899999999994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 41,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 267.2629999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 80,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1687.2320000000004,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 149.83499999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 15,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 282.959,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 186,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1929.2530000000002,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 492,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1446.3650000000002,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 150,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 412.7920000000001,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 186,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 1965.7340000000004,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 532,
+            "unit": "count"
+          },
+          {
+            "name": "TPU-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.199044,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU-POST-TRAINING-INTEGRATION TrainSFTFullSizeModelTest.test_qwen3_4b_sft_trains Step Time",
+            "value": 0.20345847244607285,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.081146,
             "unit": "sec"
           }
         ]
