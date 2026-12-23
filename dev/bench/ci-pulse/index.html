@@ -702,6 +702,7 @@ function wallClock(c,hwFilter){
 // ============ TIMELINE ============
 // Brush-zoom state: null = all commits; {a,b} = inclusive index range into COMMITS
 let TL_ZOOM=null;
+let TL_SCROLL_TIMER=null;
 function tlZoomOut(){
   if(!TL_ZOOM)return;
   const n=getWindows().current.length;
@@ -751,18 +752,23 @@ function niceStep(max,target){
   return Math.max(1,10*mag);
 }
 
-function renderTimeline(){
-  const host=$('#timeline');host.innerHTML='';
+function renderTimeline(preserveScrollLeft,forcedYmax,prevYmax){
+  const host=$('#timeline');
+  const keepScroll=typeof preserveScrollLeft==='number'?preserveScrollLeft:null;
+  const hostW=host.clientWidth||CHART_BOX;
+  host.innerHTML='';
   const ns='http://www.w3.org/2000/svg';
   const LP=36,RP=10,TP=70,PLOT=228;
   let W=CHART_BOX;   // widened below, once the number of bars is known  // H and B follow the axis-label form, set once the bar count is known
   let H=TP+PLOT+44,B=44;
   const svg=document.createElementNS(ns,'svg');
-  svg.style.cssText='display:block;width:100%';   // min-width is set once W is known
-  const el=(t,a)=>{const e=document.createElementNS(ns,t);for(const[k,v]of Object.entries(a))e.setAttribute(k,v);svg.appendChild(e);return e};
+  svg.style.cssText='display:block;width:100%;overflow:hidden';   // min-width is set once W is known
+  const plotG=document.createElementNS(ns,'g');
+  const el=(t,a,parent)=>{const e=document.createElementNS(ns,t);for(const[k,v]of Object.entries(a))e.setAttribute(k,v);(parent||plotG).appendChild(e);return e};
   const defs=document.createElementNS(ns,'defs');
   defs.innerHTML='<filter id="pillShadow" x="-50%" y="-50%" width="200%" height="200%"><feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#000000" flood-opacity="0.5"/></filter>';
   svg.appendChild(defs);
+  svg.appendChild(plotG);
 
   // The chart draws the merged PRs inside the selected date range (newest-first, like COMMITS).
   const win=getWindows(),LIST=win.current;
@@ -780,14 +786,26 @@ function renderTimeline(){
   const off=TL_ZOOM?TL_ZOOM.a:0;
   const VIEW=TL_ZOOM?LIST.slice(TL_ZOOM.a,TL_ZOOM.b+1):LIST;
   const viewTotals=VIEW.map((c,vi)=>totals[off+vi]);
-  const ymax=niceTop(Math.max(...viewTotals),5);
   const barGap=16;
   W=chartWidth(VIEW.length,LP,RP);
   const barW=(W-LP-RP)/VIEW.length-barGap;
-  B=axisBottomPad(barW+barGap);H=TP+PLOT+B;
+  const stepPx=barW+barGap;
+  // Viewport-adaptive Y-axis: scale to the bars currently visible in the horizontal viewport.
+  const visibleYmaxAt=scrollLeft=>{
+    const d0=Math.max(0,Math.floor((scrollLeft-LP)/stepPx));
+    const d1=Math.min(VIEW.length-1,Math.ceil((scrollLeft+hostW-LP)/stepPx));
+    const viStart=Math.max(0,VIEW.length-1-d1);
+    const viEnd=Math.min(VIEW.length-1,VIEW.length-1-d0);
+    let m=0;
+    for(let vi=viStart;vi<=viEnd;vi++){if(viewTotals[vi]>m)m=viewTotals[vi]}
+    return niceTop(Math.max(m,20),5);
+  };
+  const initScroll=keepScroll!==null?keepScroll:Math.max(0,W-hostW);
+  const ymax=forcedYmax!=null?forcedYmax:visibleYmaxAt(initScroll);
+  B=axisBottomPad(stepPx);H=TP+PLOT+B;
   svg.setAttribute('viewBox',`0 0 ${W} ${H}`);
   svg.style.minWidth=W+'px';
-  const py=v=>TP+(1-v/ymax)*(H-B-TP);
+  const py=v=>TP+(1-Math.min(v,ymax)/ymax)*(H-B-TP);
 
   // The median of the runs in range that ran something (a run with no job is left out, see ranSomething)
   const median=runMedian(wcs,HW);
@@ -801,9 +819,10 @@ function renderTimeline(){
 
   // Grid
   const yStep=niceStep(ymax,5),yTicks=[];
-  for(let v=0;v<=ymax;v+=yStep){
+  for(let v=0;v<=ymax+0.001;v+=yStep){
     el('line',{x1:LP,y1:py(v),x2:W-RP,y2:py(v),stroke:'var(--grid)','stroke-dasharray':'2,2'});
-    if(v%20===0){el('text',{x:LP-6,y:py(v)+4,'text-anchor':'end','font-size':'11',fill:'var(--muted)','font-family':'var(--mono)'}).textContent=fmtTick(v);yTicks.push({y:py(v),label:fmtTick(v)})}
+    el('text',{x:LP-6,y:py(v)+4,'text-anchor':'end','font-size':'11',fill:'var(--muted)','font-family':'var(--mono)'}).textContent=fmtTick(v);
+    yTicks.push({y:py(v),label:fmtTick(v)});
   }
   // Median (drawn only when it fits the zoomed scale)
   if(median!==null&&median<=ymax&&medRuns>=5){  // a median of fewer than 5 runs says little
@@ -975,7 +994,7 @@ function renderTimeline(){
         });
       }
       if(isReg||isFail){
-        const boxV=Math.max(barTopVal,wc.total);
+        const boxV=Math.min(ymax,Math.max(barTopVal,wc.total));
         el('rect',{x:x-2.5,y:py(boxV)-2.5,width:barW+5,height:(boxV/ymax*(H-B-TP))+5,fill:'none',stroke:isFail?'#EF4444':'#F59E0B','stroke-width':2,rx:4,'stroke-dasharray':isFail?'':'5,3'});
       }
     }
@@ -1045,12 +1064,33 @@ function renderTimeline(){
       ?`<span style="color:var(--accent);font-weight:600">Zoomed in: ${VIEW.length} of ${LIST.length} merged pull requests (#${esc(VIEW[VIEW.length-1].hash)} to #${esc(VIEW[0].hash)})</span>
 <button style="${btn}" onclick="tlZoomOut()">− Zoom out</button>
 <button style="${btn}" onclick="tlZoomReset()">Show all merged pull requests</button>`
-      :`<span style="color:var(--muted)">${rangeCovers(win,LIST)}. Every bar is one merged pull request, oldest on the left and newest on the right. Drag across the chart to zoom into a range; double-click the chart to reset. The ▲ ✕ ↻ marks expand into full labels when you zoom in.</span>`;
+      :`<span style="color:var(--muted)">${rangeCovers(win,LIST)}. Every bar is one merged pull request, oldest on the left and newest on the right. Drag across the chart to zoom into a range; double-click the chart to reset. The ▲ ✕ ↻ marks expand into full labels when you zoom in. Y-axis scales automatically to the visible range.</span>`;
   }
 
   host.appendChild(svg);
   pinYAxis(host,LP,H,yTicks);
-  scrollToNewest(host);
+  if(keepScroll!==null){host.scrollLeft=keepScroll}else{scrollToNewest(host)}
+  if(typeof prevYmax==='number'&&prevYmax>0&&prevYmax!==ymax){
+    const ratio=Math.max(0.15,Math.min(6,ymax/prevYmax));
+    plotG.style.transformOrigin=`0px ${H-B}px`;
+    plotG.style.transform=`scaleY(${ratio})`;
+    const pin=host.querySelector('.yaxis-pin');
+    if(pin){pin.style.opacity='0.3';pin.style.transition='opacity 220ms ease-out'}
+    requestAnimationFrame(()=>{
+      requestAnimationFrame(()=>{
+        plotG.style.transition='transform 280ms cubic-bezier(0.22, 1, 0.36, 1)';
+        plotG.style.transform='scaleY(1)';
+        if(pin)pin.style.opacity='1';
+      });
+    });
+  }
+  host.onscroll=()=>{
+    if(TL_SCROLL_TIMER)clearTimeout(TL_SCROLL_TIMER);
+    TL_SCROLL_TIMER=setTimeout(()=>{
+      const nextY=visibleYmaxAt(host.scrollLeft);
+      if(nextY!==ymax)renderTimeline(host.scrollLeft,nextY,ymax);
+    },180);
+  };
 }
 
 // A wide chart opens scrolled to its right end, where the newest merged pull requests are. A chart
@@ -1348,7 +1388,7 @@ ${split?`<span style="display:flex;align-items:center;gap:5px;font-size:13px"><s
 <span style="display:flex;align-items:center;gap:5px;font-size:13px"><span style="width:14px;height:10px;border-radius:2px;background:var(--tpu);display:inline-block"></span><span style="color:var(--ink2)">TPU</span></span>
 <span style="display:flex;align-items:center;gap:5px;font-size:13px"><span style="width:14px;height:10px;border-radius:2px;background:var(--gpu);display:inline-block"></span><span style="color:var(--ink2)">GPU</span></span>
 <span style="display:flex;align-items:center;gap:5px;font-size:13px"><span style="width:14px;height:10px;border-radius:2px;background:var(--cpu);display:inline-block"></span><span style="color:var(--ink2)">CPU</span></span>
-<span style="flex-basis:100%;font-size:12px;color:var(--muted)">Jobs that take only seconds are not listed: the ten Setup Parameters jobs, All Required Tests Passed, All Notebooks Passed, Notify failed build and Track Test Performance. Click a job row to expand it. ${split?'':'GitHub does not publish per-step timings in the data this page reads, so a job opens on the three times that are recorded: the wait for a runner, the setup, and the test run. '}Sorting keeps the category headings and orders the jobs inside each one. The table opens sorted by Total, shortest first. Click Queue, ${split?'Image, Env':'Setup'}, Run, or Total to sort by that time; click the same header again to flip the order. Click the Job header to restore the original job order.</span>
+<span style="flex-basis:100%;font-size:12px;color:var(--muted)">Jobs that take only seconds are not listed: the ten Setup Parameters jobs, All Required Tests Passed, All Notebooks Passed, Notify failed build and Track Test Performance. Click a job row to expand it. ${split?'':'GitHub does not publish per-step timings in the data this page reads, so a job opens on the three times that are recorded: the wait for a runner, the setup, and the test run. '}Sorting keeps the category headings and orders the jobs inside each one. The table opens sorted by Total, longest first. Click Queue, ${split?'Image, Env':'Setup'}, Run, or Total to sort by that time; click the same header again to flip the order. Click the Job header to restore the original job order.</span>
 </div>
 <table>
 <thead><tr>${jtTh(jid,'','Job','','Restore the original job order')}<th>Lane</th><th>Machine</th>${jtTh(jid,'q','Queue','','Sort by queue wait')}${split?jtTh(jid,'img','Image','','Sort by image pull time')+jtTh(jid,'env','Env','','Sort by environment setup time'):jtTh(jid,'setup','Setup','','Sort by setup time')}${jtTh(jid,'r','Run','','Sort by run time')}${jtTh(jid,'total','Total','','Sort by total time')}<th>Waterfall</th><th>Status</th></tr></thead>
@@ -1356,7 +1396,7 @@ ${split?`<span style="display:flex;align-items:center;gap:5px;font-size:13px"><s
 
   // Mark the column the table opened on, the same arrow a click would leave.
   const jArr=$('#modal').querySelector(`[data-jt="${jid}"][data-jtkey="total"] .jtarr`);
-  if(jArr)jArr.textContent=' \u25B2';
+  if(jArr)jArr.textContent=' \u25BC';
 
   $('#overlay').classList.add('on');
   document.body.style.overflow='hidden';
@@ -1551,22 +1591,31 @@ ${wCommits.length?`<div><span class="mono">${rangeCovers(w,wCommits)}</span></di
   // Crosshair (shared)
   const crossV=el('line',{x1:0,y1:TP,x2:0,y2:TP+plotH,stroke:'rgba(248,250,252,0.2)','stroke-width':1,'stroke-dasharray':'3,3',opacity:0});
 
-  // Lines per device
+  // Lines per device (break line on PRs with no jobs for that device instead of dropping to 0m)
   DEVS.forEach(d=>{
-    const pts=VIEW.map((c,vi)=>{const ai=off+vi;const p=series[d.key][ai];return{x:xOf(vi),y:py(p.v),hash:c.hash,...p,anom:anomFlags[d.key][ai]}});
+    const pts=VIEW.map((c,vi)=>{const ai=off+vi;const p=series[d.key][ai];const missing=!p.parts.length&&!p.failedOut;return{x:xOf(vi),y:py(p.v),hash:c.hash,...p,missing,anom:anomFlags[d.key][ai]}});
     const dimmed=HW!=='all'&&HW!==d.key;
     const op=dimmed?0.15:1;
 
-    // Bezier
-    let lineD=`M ${pts[0].x.toFixed(1)},${pts[0].y.toFixed(1)}`;
-    for(let j=1;j<pts.length;j++){
-      const p0=pts[j-1],p1=pts[j];const cp=(p1.x-p0.x)*0.3;
-      lineD+=` C ${(p0.x+cp).toFixed(1)},${p0.y.toFixed(1)} ${(p1.x-cp).toFixed(1)},${p1.y.toFixed(1)} ${p1.x.toFixed(1)},${p1.y.toFixed(1)}`;
+    // Segmented Bezier path: break across missing points
+    let lineD='';
+    let prev=null;
+    for(let j=0;j<pts.length;j++){
+      const cur=pts[j];
+      if(cur.missing){prev=null;continue}
+      if(!prev){
+        lineD+=(lineD?' ':'')+`M ${cur.x.toFixed(1)},${cur.y.toFixed(1)}`;
+      }else{
+        const cp=(cur.x-prev.x)*0.3;
+        lineD+=` C ${(prev.x+cp).toFixed(1)},${prev.y.toFixed(1)} ${(cur.x-cp).toFixed(1)},${cur.y.toFixed(1)} ${cur.x.toFixed(1)},${cur.y.toFixed(1)}`;
+      }
+      prev=cur;
     }
-    el('path',{d:lineD,fill:'none',stroke:d.color,'stroke-width':2,'stroke-linecap':'round','stroke-linejoin':'round',opacity:op});
+    if(lineD)el('path',{d:lineD,fill:'none',stroke:d.color,'stroke-width':2,'stroke-linecap':'round','stroke-linejoin':'round',opacity:op});
 
-    // Dots + anomaly rings + failure marks
+    // Dots + anomaly rings + failure marks (skip missing device points)
     pts.forEach(pt=>{
+      if(pt.missing)return;
       el('circle',{cx:pt.x,cy:pt.y,r:pt.anom?3.5:2.5,fill:pt.failedOut?'#EF4444':d.color,stroke:'var(--surface)','stroke-width':1.5,opacity:op,'data-dev':d.key,'data-pr':pt.hash,'data-val':pt.v.toFixed(2)});
       if(pt.anom)el('circle',{cx:pt.x,cy:pt.y,r:6.5,fill:'none',stroke:'#F59E0B','stroke-width':1.5,opacity:op});
       if(pt.failedOut){
@@ -1576,10 +1625,20 @@ ${wCommits.length?`<div><span class="mono">${rangeCovers(w,wCommits)}</span></di
 
   });
 
-  // Endpoint labels, nudged apart when they overlap. A device with no job in the newest run shown gets a
-  // dash rather than reading "0m".
-  const eps=DEVS.map(d=>{const p=series[d.key][off];const dimmed=HW!=='all'&&HW!==d.key;return{label:d.label,color:d.color,v:p.v,none:!p.parts.length,y:py(p.v),op:dimmed?0.15:1}}).sort((a,b)=>a.y-b.y);
+  // Endpoint labels clamped above the X-axis so they never overlap the last X-axis date label.
+  const eps=DEVS.map(d=>{
+    const p=series[d.key][off];
+    const dimmed=HW!=='all'&&HW!==d.key;
+    const rawY=py(p.v);
+    return{label:d.label,color:d.color,v:p.v,none:!p.parts.length,y:Math.min(rawY,TP+plotH-8),op:dimmed?0.15:1};
+  }).sort((a,b)=>a.y-b.y);
   for(let i=1;i<eps.length;i++)if(eps[i].y<eps[i-1].y+13)eps[i].y=eps[i-1].y+13;
+  // Pull back up from bottom edge if nudging pushed labels past the plot floor
+  const maxEpY=TP+plotH-6;
+  for(let i=eps.length-1;i>=0;i--){
+    const limit=i===eps.length-1?maxEpY:eps[i+1].y-13;
+    if(eps[i].y>limit)eps[i].y=limit;
+  }
   const lastX=xOf(0);
   eps.forEach(p=>{el('text',{x:lastX+8,y:p.y+3,'font-size':'12','font-weight':'700',fill:p.color,'font-family':'var(--mono)',opacity:p.op}).textContent=p.label+' '+(p.none?'—':fmt(p.v)+'m')});
 
@@ -1709,9 +1768,9 @@ function rangeCovers(w,list){
 // ============ PAGE SWITCH ============
 
 // ============ HW, AUTHOR & TIME-OF-DAY FILTERS ============
-$$('.fchip[data-hw]').forEach(btn=>{btn.addEventListener('click',()=>{HW=btn.dataset.hw;$$('.fchip[data-hw]').forEach(b=>b.classList.toggle('on',b===btn));renderAll()})});
-$$('.fchip[data-author]').forEach(btn=>{btn.addEventListener('click',()=>{AUTHOR_FILTER=btn.dataset.author;$$('.fchip[data-author]').forEach(b=>b.classList.toggle('on',b===btn));TL_ZOOM=null;DEV_ZOOM=null;renderAll()})});
-$$('.fchip[data-tod]').forEach(btn=>{btn.addEventListener('click',()=>{TIME_FILTER=btn.dataset.tod;$$('.fchip[data-tod]').forEach(b=>b.classList.toggle('on',b===btn));TL_ZOOM=null;DEV_ZOOM=null;renderAll()})});
+$$('.fchip[data-hw]').forEach(btn=>{btn.addEventListener('click',()=>{HW=btn.dataset.hw;$$('.fchip[data-hw]').forEach(b=>b.classList.toggle('on',b===btn));syncUrlState();renderAll()})});
+$$('.fchip[data-author]').forEach(btn=>{btn.addEventListener('click',()=>{AUTHOR_FILTER=btn.dataset.author;$$('.fchip[data-author]').forEach(b=>b.classList.toggle('on',b===btn));TL_ZOOM=null;DEV_ZOOM=null;syncUrlState();renderAll()})});
+$$('.fchip[data-tod]').forEach(btn=>{btn.addEventListener('click',()=>{TIME_FILTER=btn.dataset.tod;$$('.fchip[data-tod]').forEach(b=>b.classList.toggle('on',b===btn));TL_ZOOM=null;DEV_ZOOM=null;syncUrlState();renderAll()})});
 
 // ============ TEST SUITE HEALTH (integrated from bench analysis) ============
 let TH_COMMITS = [
@@ -2347,7 +2406,8 @@ ${breakdown(p,sl.label)}
       });
     });
     prAxisLabelAuto(svg,ns,x0+slotW/2,H-B,c.hash,slotW+gap);
-    el('text',{x:x0+slotW/2,y:y(groupVal[i])-5,'text-anchor':'middle','font-size':'11',fill:'#94A3B8','font-family':'var(--mono)'}).textContent=fmtTick(+groupVal[i].toFixed(1));
+    const hasAnyTime=groupVal[i]>0;
+    el('text',{x:x0+slotW/2,y:y(groupVal[i])-5,'text-anchor':'middle','font-size':'11',fill:'#94A3B8','font-family':'var(--mono)'}).textContent=hasAnyTime?fmtTick(+groupVal[i].toFixed(1)):'—';
     if(c.status==='fail')el('text',{x:x0+slotW/2,y:y(groupVal[i])-16,'text-anchor':'middle','font-size':'12','font-weight':'700',fill:'#EF4444','font-family':'var(--font)'}).textContent='✕';
   });
   host.appendChild(svg);
@@ -3414,8 +3474,72 @@ async function loadPrDetailIntoModal(hash,runUrl){
   }catch(_e){}
 }
 
-// Range change = new window everywhere: drop both brush zooms (they index the drawn list), then redraw.
-function setRange(){TL_ZOOM=null;DEV_ZOOM=null;renderAll()}
+// URL query parameter synchronization (range, from, to, hw, author, tod)
+function applyUrlState(){
+  try{
+    const sp=new URLSearchParams(location.search);
+    const r=sp.get('range');
+    if(r&&['7','14','30','90','custom'].includes(r)){
+      const sel=$('#date-range');
+      if(sel)sel.value=r;
+      if(r==='custom'){
+        const df=sp.get('from'),dt=sp.get('to');
+        if(df&&$('#d-from'))$('#d-from').value=df;
+        if(dt&&$('#d-to'))$('#d-to').value=dt;
+        if($('#date-custom'))$('#date-custom').style.display='flex';
+        if(sel)sel.style.display='none';
+      }
+    }
+    const hw=sp.get('hw');
+    if(hw&&['all','tpu','gpu','cpu'].includes(hw)){
+      HW=hw;
+      $$('.fchip[data-hw]').forEach(b=>b.classList.toggle('on',b.dataset.hw===hw));
+    }
+    const au=sp.get('author');
+    if(au&&['all','human','copybara'].includes(au)){
+      AUTHOR_FILTER=au;
+      $$('.fchip[data-author]').forEach(b=>b.classList.toggle('on',b.dataset.author===au));
+    }
+    const tod=sp.get('tod');
+    if(tod&&['all','us_peak'].includes(tod)){
+      TIME_FILTER=tod;
+      $$('.fchip[data-tod]').forEach(b=>b.classList.toggle('on',b.dataset.tod===tod));
+    }
+  }catch(_e){}
+}
+function syncUrlState(){
+  try{
+    const sp=new URLSearchParams();
+    const sel=$('#date-range');
+    const r=sel?sel.value:'14';
+    if(r&&r!=='14')sp.set('range',r);
+    if(r==='custom'){
+      const df=$('#d-from')&&$('#d-from').value;
+      const dt=$('#d-to')&&$('#d-to').value;
+      if(df)sp.set('from',df);
+      if(dt)sp.set('to',dt);
+    }
+    if(HW&&HW!=='all')sp.set('hw',HW);
+    if(AUTHOR_FILTER&&AUTHOR_FILTER!=='all')sp.set('author',AUTHOR_FILTER);
+    if(TIME_FILTER&&TIME_FILTER!=='all')sp.set('tod',TIME_FILTER);
+    const qs=sp.toString();
+    const nextUrl=location.pathname+(qs?'?'+qs:'')+location.hash;
+    history.replaceState(null,'',nextUrl);
+  }catch(_e){}
+}
+
+// Range change = new window everywhere: drop both brush zooms, lazy-load any needed months, then redraw.
+async function setRange(){
+  TL_ZOOM=null;DEV_ZOOM=null;syncUrlState();
+  if(!window.__CI_PULSE_MOCK__&&VIEW_CACHE.meta){
+    const loadedMore=await ensureMonthsForActiveRange(VIEWS_BASE);
+    if(loadedMore){
+      applyModel(adaptViews(VIEW_CACHE.merged),VIEW_CACHE.meta&&VIEW_CACHE.meta.generated_at);
+      showFreshness(VIEW_CACHE.meta);
+    }
+  }
+  renderAll();
+}
 function renderHdot(){const hd=$('#hdot');if(!hd)return;const c0=getWindows().current[0];hd.style.background=c0?(c0.status==='fail'?'var(--crit)':c0.status==='flaky'?'var(--warn)':'var(--good)'):'var(--muted)';hd.title=c0?`The newest merged pull request in this range (${c0.pr}) ${c0.status==='fail'?'failed':c0.status==='flaky'?'passed only after a re-run':'passed'}.`:'No merged pull request falls inside this date range.'}
 // Zoom seams: the charts zoom by dragging, and these let a test drive the same state.
 function tlZoomTo(a,b){const n=getWindows().current.length;TL_ZOOM={a:Math.max(0,a),b:Math.min(n-1,b)};renderTimeline()}
@@ -3450,22 +3574,82 @@ function rowsOf(table){
   return table.rows.map(r=>{const o={};for(let i=0;i<cols.length;i++)o[cols[i]]=r[i];return o});
 }
 
-// meta.json is the index: it says which month files exist for each group, so
-// the page never guesses a filename and never asks for one that is not there.
-async function loadViews(base){
-  const meta=await getJSON(base+'meta.json');
-  const out={meta:meta};
-  await Promise.all(VIEW_GROUPS.map(async group=>{
-    const months=(meta.groups&&meta.groups[group]&&meta.groups[group].months)||[];
-    const files=await Promise.all(months.map(m=>getJSON(`${base}${group}-${m}.json`)));
+// Lazy monthly view loader: fetches only months intersecting the active date range (plus a 30-day buffer
+// for rolling baselines) on initial load, and downloads older months on demand when the user widens the range.
+const VIEW_CACHE={meta:null,byGroupMonth:dict(),loadedMonths:new Set(),merged:null};
+
+function monthsNeededForRange(meta){
+  const allMonths=new Set();
+  VIEW_GROUPS.forEach(g=>((meta.groups&&meta.groups[g]&&meta.groups[g].months)||[]).forEach(m=>allMonths.add(m)));
+  const sorted=[...allMonths].sort();
+  if(!sorted.length)return[];
+  const refDate=meta&&meta.generated_at&&!isNaN(Date.parse(meta.generated_at))?new Date(meta.generated_at):new Date();
+  const sel=$('#date-range');
+  const v=sel?sel.value:'14';
+  if(v==='90')return sorted;
+  let fromMs;
+  if(v==='custom'&&$('#d-from')&&$('#d-from').value){
+    fromMs=Date.parse($('#d-from').value+'T00:00:00Z')-31*24*3600*1000;
+  }else{
+    const days=parseInt(v,10)||14;
+    // Include a 30-day rolling baseline buffer before the visible window
+    fromMs=refDate.getTime()-(days+31)*24*3600*1000;
+  }
+  if(isNaN(fromMs))return sorted;
+  const fromD=new Date(fromMs);
+  const minMonth=`${fromD.getUTCFullYear()}-${String(fromD.getUTCMonth()+1).padStart(2,'0')}`;
+  const picked=sorted.filter(m=>m>=minMonth);
+  return picked.length?picked:sorted.slice(-1);
+}
+
+function rebuildMergedViews(){
+  const meta=VIEW_CACHE.meta;
+  const out={meta,insights:VIEW_CACHE.merged?VIEW_CACHE.merged.insights:null};
+  VIEW_GROUPS.forEach(group=>{
+    const months=((meta.groups&&meta.groups[group]&&meta.groups[group].months)||[]).filter(m=>VIEW_CACHE.byGroupMonth[`${group}|${m}`]);
     const tables=dict();
-    files.forEach(file=>{
+    months.forEach(m=>{
+      const file=VIEW_CACHE.byGroupMonth[`${group}|${m}`];
       Object.entries((file&&file.tables)||{}).forEach(([name,table])=>{
         (tables[name]=tables[name]||[]).push(...rowsOf(table));
       });
     });
     out[group]=tables;
+  });
+  VIEW_CACHE.merged=out;
+  return out;
+}
+
+async function ensureMonthsForActiveRange(base){
+  const meta=VIEW_CACHE.meta;
+  if(!meta)return false;
+  const needed=monthsNeededForRange(meta).filter(m=>!VIEW_CACHE.loadedMonths.has(m));
+  if(!needed.length)return false;
+  const fEl=document.getElementById('freshness');
+  const prevTxt=fEl?fEl.innerHTML:'';
+  if(fEl)fEl.textContent=`Loading ${needed.length} month${needed.length===1?'':'s'} of CI data (${needed.join(', ')})…`;
+  await Promise.all(VIEW_GROUPS.map(async group=>{
+    const avail=new Set((meta.groups&&meta.groups[group]&&meta.groups[group].months)||[]);
+    const toFetch=needed.filter(m=>avail.has(m)&&!VIEW_CACHE.byGroupMonth[`${group}|${m}`]);
+    await Promise.all(toFetch.map(async m=>{
+      VIEW_CACHE.byGroupMonth[`${group}|${m}`]=await getJSON(`${base}${group}-${m}.json`);
+    }));
   }));
+  needed.forEach(m=>VIEW_CACHE.loadedMonths.add(m));
+  rebuildMergedViews();
+  if(fEl&&prevTxt)fEl.innerHTML=prevTxt;
+  return true;
+}
+
+// meta.json is the index: it says which month files exist for each group, so
+// the page never guesses a filename and never asks for one that is not there.
+async function loadViews(base){
+  const fEl=document.getElementById('freshness');
+  if(fEl)fEl.textContent='Loading CI Pulse data…';
+  const meta=await getJSON(base+'meta.json');
+  VIEW_CACHE.meta=meta;
+  await ensureMonthsForActiveRange(base);
+  const out=VIEW_CACHE.merged;
   const insRefMs=Date.parse((meta&&meta.generated_at)||'')||Date.now();
   const insCutoff=insRefMs-14*24*3600*1000;
   const hasRecentJunit=((out.suites&&out.suites.suites)||[]).some(s=>{
@@ -3991,10 +4175,18 @@ function showFreshness(meta){
   const el=document.getElementById('freshness');
   if(!el||!meta)return;
   const bits=[];
-  if(meta.generated_at)bits.push('Data collected '+stamp(meta.generated_at)+' UTC');
+  let staleHtml='';
+  if(meta.generated_at){
+    bits.push('Data collected '+stamp(meta.generated_at)+' UTC');
+    const ageH=(Date.now()-Date.parse(meta.generated_at))/3600000;
+    if(Number.isFinite(ageH)&&ageH>6){
+      const ageTxt=ageH>=48?Math.floor(ageH/24)+'d ago':Math.round(ageH)+'h ago';
+      staleHtml=` · <span style="color:var(--warn);font-weight:600">Stale data (last updated ${esc(ageTxt)})</span>`;
+    }
+  }
   if(meta.uncollected_runs)bits.push(meta.uncollected_runs+' run(s) not read yet');
   bits.push('All dates & times in UTC');
-  el.textContent=bits.join(' · ');
+  el.innerHTML=esc(bits.join(' · '))+staleHtml;
   const banner=document.getElementById('outage-banner');
   if(!banner)return;
   if(JUNIT_OUTAGE){
@@ -4016,6 +4208,7 @@ function showFreshness(meta){
 
 async function boot(){
   try{
+    applyUrlState();
     const views=await loadViews(VIEWS_BASE);
     applyModel(adaptViews(views),views.meta&&views.meta.generated_at);
     showFreshness(views.meta);
