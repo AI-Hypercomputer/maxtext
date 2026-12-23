@@ -57,7 +57,7 @@ _PROJECTIONS = (nnx.Linear, nnx.LinearGeneral, nnx.Einsum)
 # The decoder stack (`layers/<i>`, `layers_<i>`, or `layers` when scanned) and everything under it.
 _LAYER_STACK = re.compile(r"decoder/layers(_\d+)?(/|$)")
 # MoE router attribute names (HF and legacy both use `gate`).
-_ROUTERS = frozenset({"gate"})
+_ROUTERS = frozenset({"gate", "shared_expert_gate"})
 # `jax.lax.ragged_dot` binds `ragged_dot_general`; `jax.nn.scaled_dot_general` binds `scaled_matmul_wrapper`.
 _MATMULS = frozenset({"dot_general", "ragged_dot_general", "scaled_matmul_wrapper"})
 # Legacy knobs m3 doesn't implement, with their "off" value. Setting one raises.
@@ -76,6 +76,21 @@ _UNSUPPORTED_WHEN_SET = {
     "weight_block_size": None,
     "unquantized_modules": [],
 }
+
+
+def check_qwix_enabled(config) -> None:
+  """Raises if `config.quantization` requires Qwix on an m3 model while `use_qwix_quantization` is false."""
+  if not getattr(config, "quantization", ""):
+    return
+  name = getattr(config.quantization, "value", config.quantization)
+  the_recipe = RECIPES.get(name)
+  if the_recipe is not None and the_recipe.mx_mode is not None:
+    return
+  if not getattr(config, "use_qwix_quantization", True):
+    raise ValueError(
+        f"quantization={name!r} with use_qwix_quantization=false means AQT in legacy MaxText; "
+        "m3 only supports qwix. Set use_qwix_quantization=true."
+    )
 
 
 def unsupported_settings(config) -> dict[str, Any]:
@@ -511,10 +526,7 @@ def maybe_quantize(model: nnx.Module, config, *example_args: Any, **example_kwar
     fwd_cfg = _mx_config(name, the_recipe.mx_mode)
     bwd_cfg = _mx_config(name, the_recipe.mx_gradient_mode)
   elif not getattr(config, "use_qwix_quantization", True):
-    raise ValueError(
-        f"quantization={name!r} with use_qwix_quantization=false means AQT in legacy MaxText; "
-        "m3 only supports qwix. Set use_qwix_quantization=true."
-    )
+    check_qwix_enabled(config)
   unsupported = unsupported_settings(config)
   if unsupported:
     raise ValueError(f"quantization={name!r}: m3 doesn't support {unsupported} (see m3/README.md).")
