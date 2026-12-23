@@ -2736,6 +2736,76 @@ qwen3_8_flash_next_mini_dict = {
 }
 qwen3_8_flash_next_mini_config = PTConfig(**qwen3_8_flash_next_mini_dict)
 
+qwen4_35b_a3b_text_dict = {
+    **{k: v for k, v in qwen3_8_flash_next_text_dict.items() if k != "mtp"},
+    "hc_lowrank": 256,
+    "hidden_size": 2048,
+    "layer_types": [
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+    ]
+    * 10,
+    "linear_num_value_heads": 32,
+    "make_ngram_vocab_size_divisible_by": 512,
+    "max_position_embeddings": 1048576,
+    "model_type": "qwen4_moe_text",
+    "moe_intermediate_size": 512,
+    "mtp_num_hidden_layers": 0,
+    "num_mtp_layers": 0,
+    "ngram_vocab_size_base": 10000000,
+    "num_attention_heads": 16,
+    "num_experts": 256,
+    "num_experts_per_tok": 8,
+    "num_hidden_layers": 40,
+    "ple_embed_dim": 2048,
+    "shared_expert_intermediate_size": 512,
+}
+
+qwen4_35b_a3b_vision_dict = {
+    **qwen3_8_flash_next_vision_dict,
+    "model_type": "qwen4_moe_vision",
+    "out_hidden_size": 2048,
+}
+
+qwen4_35b_a3b_dict = {
+    **qwen3_8_flash_next_dict,
+    "architectures": ["Qwen4MoeForConditionalGeneration"],
+    "model_type": "qwen4_moe",
+    "text_config": qwen4_35b_a3b_text_dict,
+    "transformers_version": "5.26.0.dev0",
+    "vision_config": qwen4_35b_a3b_vision_dict,
+}
+
+
+class Qwen4MoeTextConfig(PTConfig):  # pyrefly: ignore[invalid-inheritance]
+  """Minimal stand-in for `Qwen4MoeTextConfig` (not yet in transformers)."""
+
+  model_type = "qwen4_moe_text"
+  use_cache: bool = True
+
+
+class Qwen4MoeConfig(PTConfig):  # pyrefly: ignore[invalid-inheritance]
+  """Minimal stand-in for `Qwen4MoeConfig` (not yet in transformers)."""
+
+  model_type = "qwen4_moe"
+  if hasattr(PTConfig, "sub_configs_defaults"):
+    sub_configs_defaults = {"text_config": Qwen4MoeTextConfig}
+  else:
+    sub_configs = {"text_config": Qwen4MoeTextConfig}
+
+  def __init__(self, text_config=None, **kwargs):
+    if text_config is None:
+      text_config = Qwen4MoeTextConfig()
+    elif isinstance(text_config, dict):
+      text_config = Qwen4MoeTextConfig(**text_config)
+    self.text_config = text_config
+    super().__init__(**kwargs)
+
+
+qwen4_35b_a3b_config = Qwen4MoeConfig(**qwen4_35b_a3b_dict)
+
 hy4_preview_dict = {
     "architectures": ["HYV4ForCausalLM"],
     "attention_bias": False,
@@ -3196,6 +3266,7 @@ HF_MODEL_CONFIGS = {
     "qwen3-next-80b-a3b": qwen3_next_80b_a3b_config,
     "qwen3.8-flash-next": qwen3_8_flash_next_config,
     "qwen3.8-flash-next-mini": qwen3_8_flash_next_mini_config,
+    "qwen4-35b-a3b": qwen4_35b_a3b_config,
     "qwen3.5-397b-a17b": qwen3_5_397b_a17b_config,
     "qwen3.5-397b-a17b-fp8": qwen3_5_397b_a17b_config,
     "qwen3.5-35b-a3b": qwen3_5_35b_a3b_config,
