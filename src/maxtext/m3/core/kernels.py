@@ -4008,3 +4008,51 @@ def gated_delta_net(
       out_specs=spec4,
       check_vma=False,
   )(q_in, k_in, v_in, g_in, b_in)
+
+
+def active_activation_mesh_axes(
+    sharding: Sharding | None,
+    logical_axis: str,
+    tensor_name: str | None = None,
+) -> tuple[str, ...]:
+  """Returns active (`size > 1`) mesh axes mapped to `logical_axis` when a multi-device mesh is set."""
+  mesh = jax.sharding.get_abstract_mesh()
+  if mesh.empty or mesh.size <= 1:
+    return ()
+  spec = (sharding or DefaultSharding())(tensor_name or logical_axis, (logical_axis,), TensorType.ACTIVATION)
+  return tuple(ax for ax in mesh_axis_names(spec[0]) if mesh.shape.get(ax, 1) > 1)
+
+
+def resolve_auto_mesh(
+    probe: Any = None,
+) -> tuple[jax.sharding.Mesh | jax.sharding.AbstractMesh, jax.sharding.Mesh | None, bool]:
+  """Resolves `(abstract_mesh, concrete_mesh, use_sharding)` for `Auto`-mode multi-device `shard_map`."""
+  mesh = jax.sharding.get_abstract_mesh()
+  if mesh.empty or mesh.size <= 1 or any(t == jax.sharding.AxisType.Explicit for t in mesh.axis_types):
+    return mesh, None, False
+  concrete_mesh: jax.sharding.Mesh | None = None
+  try:
+    cand_mesh = jax.sharding.get_mesh()
+    if isinstance(cand_mesh, jax.sharding.Mesh) and not cand_mesh.empty:
+      concrete_mesh = cand_mesh
+  except ValueError:
+    concrete_mesh = None
+  if concrete_mesh is None and probe is not None:
+    raw_probe = getattr(probe, "primal", probe)
+    if isinstance(getattr(raw_probe, "sharding", None), jax.sharding.SingleDeviceSharding):
+      return mesh, None, False
+  return mesh, concrete_mesh, True
+
+
+def effective_decoder_segment_ids(
+    config: Any,
+    decoder_segment_ids: jax.Array | None,
+) -> jax.Array | None:
+  """Drops uniform single-segment `decoder_segment_ids` when `sa_ignore_segment_ids=True` (non-elastic)."""
+  if decoder_segment_ids is None or config is None:
+    return decoder_segment_ids
+  if not bool(getattr(config, "sa_ignore_segment_ids", False)):
+    return decoder_segment_ids
+  if getattr(config, "logical_global_batch_size_to_load", None) is not None:
+    return decoder_segment_ids
+  return None
