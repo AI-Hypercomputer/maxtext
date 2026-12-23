@@ -52,6 +52,9 @@ CANDIDATE = "candidate"
 CROSSCHECK = "crosscheck"
 MERGE = "merge"
 COMMANDS = {CANDIDATE: "maxtext-review-candidate", CROSSCHECK: "maxtext-review-crosscheck", MERGE: "maxtext-review-merge"}
+# Where the workflow writes the prompt data from `cli build-crosscheck` and `cli build-merge`.
+CROSSCHECK_INPUT = ".gemini/multi_model_crosscheck.md"
+MERGE_INPUT = ".gemini/multi_model_merge.md"
 
 THINKING_LEVELS = ("minimal", "low", "medium", "high", "xhigh")
 DEFAULT_TIMEOUT_SECONDS = 20 * 60  # The review workflow's limit for one model step.

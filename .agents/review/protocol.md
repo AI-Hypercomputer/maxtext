@@ -2,7 +2,8 @@
 
 <!--
 Shared review execution protocol for MaxText. Used alongside root AGENTS.md by:
-  - GitHub PR reviews: .gemini/commands/maxtext-review.toml (Gemini CLI).
+  - GitHub PR reviews: .gemini/commands/maxtext-review*.toml (Gemini CLI): the
+    single-model review and the multi-model review steps.
   - Google-internal CL reviews: an internal Code Review Agent skill (not
     exported to GitHub).
   - Local pre-PR self-reviews by coding agents.

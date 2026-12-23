@@ -2,7 +2,7 @@
 
 <!--
 Shared domain checklist for MaxText authoring and code review. Referenced from
-AGENTS.md, the GitHub PR review (.gemini/commands/maxtext-review.toml), and an
+AGENTS.md, the GitHub PR reviews (.gemini/commands/maxtext-review*.toml), and an
 internal Code Review Agent skill. Keep it platform-neutral.
 -->
 
