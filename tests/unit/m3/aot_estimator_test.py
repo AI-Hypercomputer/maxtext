@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for abstract sharding verifier and AbstractMesh/explicit setup."""
+"""Unit tests for abstract sharding verifier and virtual-TPU AOT HBM estimator."""
 
+import gc
 import math
+import os
+import tracemalloc
+from types import SimpleNamespace
 from unittest import mock
 from absl.testing import absltest
 from flax import nnx
@@ -69,8 +73,17 @@ def _init_config(model_name: str, **overrides):
   )
 
 
+def _virt(m: str, topo: str, fsdp: int, tp: int, ep: int = 1, **kw):
+  extra = {"compile_topology": topo} if topo else {}
+  return _init_config(m, ici_fsdp_parallelism=fsdp, ici_tensor_parallelism=tp, ici_expert_parallelism=ep, **extra, **kw)
+
+
+def _big_cpu_arr_ids() -> set[int]:
+  return {id(a) for a in jax.live_arrays("cpu") if np.issubdtype(a.dtype, np.floating) and a.nbytes >= 1024 * 1024}
+
+
 class AOTEstimatorUnitTest(absltest.TestCase):
-  """Tests abstract sharding, AbstractMesh/explicit setup, and validation controls."""
+  """Tests abstract sharding, AbstractMesh/explicit setup, virtual-TPU AOT HBM, and validation controls."""
 
   def test_trace_abstract_sharding_and_capabilities(self):
     if len(jax.devices()) < 4:
@@ -135,6 +148,23 @@ class AOTEstimatorUnitTest(absltest.TestCase):
         aot_estimator.detect_model_capabilities({"layer.w": P("expert_embed", None)})["expert_parallelism"],
         st.NOT_APPLICABLE,
     )
+    dmc, tr = aot_estimator.detect_model_capabilities, aot_estimator.trace_abstract_sharding
+    self.assertEqual(dmc({"conv.k": P(("fsdp", "expert"))})["expert_parallelism"], st.NOT_APPLICABLE)
+    self.assertEqual(dmc({"moe_block.wi": P(("fsdp", "expert"))})["expert_parallelism"], st.SUPPORTED)
+    self.assertEqual(dmc({"experts.wi": P(("fsdp", "expert"), "context")})["expert_parallelism"], st.SUPPORTED)
+    self.assertEqual(dmc({"moe.gate": P(("fsdp", "context", "expert"))})["expert_parallelism"], st.NOT_APPLICABLE)
+    q_cp1 = _init_config("qwen3-0.6b", base_num_decoder_layers=1, context_parallel_load_balance=False)
+    cp_tsp_kw = {"base_num_decoder_layers": 1, "ici_context_parallelism": 2, "ici_tensor_sequence_parallelism": 2}
+    cp_tsp_cfg = _init_config("qwen3-0.6b", context_parallel_load_balance=False, **cp_tsp_kw)
+    abs_m, ax8, ax4 = jax.sharding.AbstractMesh, m3_sharding.MESH_AXIS_NAMES, ("data", "fsdp", "tensor", "expert")
+    for cfg_i, m_i, exp in (
+        (q_cp1, abs_m((1, 1, 2, 1, 2, 1, 1, 1), ax8), (st.SUPPORTED, st.NOT_APPLICABLE)),
+        (q_cp1, abs_m((1, 1, 2, 1, 1, 1, 2, 1), ax8), (st.NOT_APPLICABLE, st.SUPPORTED)),
+        (cp_cfg, _cpu_mesh(), (st.NOT_APPLICABLE, st.NOT_APPLICABLE)),
+        (cp_tsp_cfg, abs_m((1, 2, 2, 1), ax4), (st.NOT_APPLICABLE, st.NOT_APPLICABLE)),
+    ):
+      af = tr(cfg_i, mesh=m_i, include_optimizer=False).active_features
+      self.assertEqual((af["context_parallelism"], af["tensor_sequence_parallelism"]), exp)
 
   def test_maxtext_muon_and_abstract_mesh_explicit_mode(self):
     if len(jax.devices()) < 4:
@@ -176,6 +206,16 @@ class AOTEstimatorUnitTest(absltest.TestCase):
         include_optimizer=False,
     )
     self.assertEqual(rep_def.param_shardings["token_embedder.embedding"].mesh.axis_types, (AxisType.Auto,) * 8)
+    c_devs = np.array(jax.devices()[:4]).reshape((1, 1, 1, 1, 1, 4, 1, 1))
+    caller_m = Mesh(c_devs, m3_sharding.MESH_AXIS_NAMES, axis_types=(AxisType.Explicit,) * 8)
+    cfg_iso, orig_s = _init_config("qwen3-0.6b", base_num_decoder_layers=1), aot_estimator.m3_setup.setup_model_only
+    with mock.patch.object(aot_estimator.m3_setup, "setup_model_only", wraps=orig_s) as sp:
+      aot_estimator.trace_abstract_sharding(cfg_iso, mesh=mesh, include_optimizer=False)
+      with jax.set_mesh(caller_m):
+        aot_estimator.trace_abstract_sharding(cfg_iso, mesh=mesh, include_optimizer=False)
+    s0, s1 = (c.kwargs["quant_inputs"][0].sharding for c in sp.call_args_list)
+    self.assertEqual(s0, s1)
+    self.assertIn("fsdp", s1.spec[0])
 
   def test_negative_controls_moe_and_mesh_validation(self):
     if len(jax.devices()) < 4:
@@ -204,6 +244,137 @@ class AOTEstimatorUnitTest(absltest.TestCase):
           mesh=mesh,
           include_optimizer=False,
       )
+
+  def test_topology_capacity_collectives_and_virtual_probes(self):
+    cap_fn, devs_fn = aot_estimator.get_topology_hbm_capacity_bytes, aot_estimator.get_virtual_topology_devices
+    for topo in ("tpu7x-8", "TPU7X-128"):
+      self.assertEqual(cap_fn(topo), 101_724_450_816)
+    for topo, g in (("v5p-8", 95), ("v6e-8", 32), ("v5e-16", 16), ("v4-8", 32), ("cpu", 95)):
+      self.assertEqual(cap_fn(topo), g * (1024**3))
+    for bad in ("unknown-999", "", "   ", "tpu7x:2x2x1"):
+      with self.assertRaisesRegex(ValueError, "Unsupported topology"):
+        cap_fn(bad)
+      if bad != "unknown-999":
+        with self.assertRaises(ValueError):
+          devs_fn(bad)
+    with self.assertRaisesRegex(ValueError, "num_slices must be >= 1"):
+      devs_fn("tpu7x-8", num_slices=0)
+    with self.assertRaisesRegex(ValueError, "topology or config.compile_topology"):
+      aot_estimator.get_virtual_topology_mesh(_init_config("qwen3-0.6b", base_num_decoder_layers=1), topology="")
+    self.assertFalse(hasattr(aot_estimator.has_libtpu_topology_support, "cache_info"))
+    po, top, util = mock.patch.object, aot_estimator.topologies, aot_estimator.importlib.util
+    no_pjrt = po(top, "get_topology_desc", side_effect=AssertionError("no PJRT init"))
+    with mock.patch.dict(os.environ, {"JAX_PLATFORMS": "proxy"}, clear=False), no_pjrt:
+      self.assertFalse(aot_estimator.has_libtpu_topology_support())
+    with mock.patch.dict(os.environ, {"JAX_PLATFORMS": "cpu"}, clear=False):
+      with po(util, "find_spec", return_value=object()), no_pjrt:
+        self.assertTrue(aot_estimator.has_libtpu_topology_support())
+      for pkw, exp_ok in (({"return_value": SimpleNamespace(devices=[1])}, True), ({"side_effect": RuntimeError}, False)):
+        with po(util, "find_spec", return_value=None), po(top, "get_topology_desc", **pkw):
+          self.assertEqual(aot_estimator.has_libtpu_topology_support(), exp_ok)
+    hlo = (
+        "HloModule m\nENTRY e {\n  ROOT %a = bf16[8] all-gather(%p0)\n"
+        "  %b = (bf16[4], bf16[8]) all-gather-start(\n    %p1)\n  %c = bf16[8] all-gather-done(%b)\n"
+        "  %d = bf16[4] reduce-scatter(%p2)\n  %e = (f32[]) all-reduce(%p3)\n"
+        "  %a2a = bf16[8] all-to-all(%p4)\n  %f = bf16[8] ragged-all-to-all(%p4)\n"
+        '  %g = bf16[8] custom-call(%p4), custom_call_target="tpu_ragged_all_to_all"\n'
+        '  %u = bf16[8] custom-call(%p4), custom_call_target="other", metadata={op_name="ragged_all_to_all"}\n'
+        "  %p = bf16[8] collective-permute-start(%p0)\n}"
+    )
+    c_hlo = aot_estimator.count_hlo_collectives
+    self.assertEqual(c_hlo(hlo), dict(zip(aot_estimator.COLLECTIVE_KINDS, (2, 1, 1, 1, 2, 1))))
+
+  def test_cpu_mesh_offload_and_live_tpu_hbm_gates(self):
+    if len(jax.devices()) < 4:
+      self.skipTest("Requires at least 4 host CPU devices.")
+    mesh, st, est_fn = _cpu_mesh(fsdp=2, tensor=2), aot_estimator.CapabilityStatus, aot_estimator.compile_aot_hbm_estimate
+    cfg_base = _init_config("qwen3-0.6b", base_num_decoder_layers=2, optimizer_memory_host_offload=False)
+    eb = est_fn(cfg_base, mesh=mesh)
+    self.assertEqual(eb.resident_peak_bytes, eb.argument_bytes + eb.output_bytes - eb.alias_bytes + eb.temp_bytes)
+    cap_o = eb.capabilities["optimizer_offload"]
+    self.assertEqual((eb.fits_in_hbm, eb.host_arg_bytes, cap_o), (True, 0, st.NOT_APPLICABLE))
+    self.assertTrue(eb.collective_counts["all-gather"] > 0 and eb.collective_counts["all-reduce"] > 0)
+    off_kw = {"base_num_decoder_layers": 2, "optimizer_memory_host_offload": True, "parameter_memory_host_offload": True}
+    cfg_off = _init_config("qwen3-0.6b", **off_kw)
+    eo = est_fn(cfg_off, mesh=mesh, hbm_capacity_bytes=eb.resident_peak_bytes - 1024)
+    self.assertTrue(eo.host_arg_bytes > 0 and eo.device_arg_bytes < eb.device_arg_bytes and eo.fits_in_hbm)
+    self.assertLess(eo.resident_peak_bytes, eb.resident_peak_bytes)
+    self.assertLess(est_fn(cfg_base, mesh=mesh, include_optimizer=False).argument_bytes, eb.argument_bytes)
+    self.assertFalse(est_fn(cfg_base, mesh=mesh, hbm_capacity_bytes=1024, include_optimizer=False).fits_in_hbm)
+    pat = "(?:^|/)ple_embedding/ngram_embedding/embedding$"
+    sk = {"selective_host_offload": True, "gradient_clipping_threshold": 1.0, "host_offload_param_patterns": [pat]}
+    es = est_fn(_init_config("qwen3.8-flash-next-mini", **sk), mesh=mesh)
+    self.assertTrue(es.fits_in_hbm and es.host_arg_bytes > 0 and es.resident_peak_bytes > 0)
+    with jax.set_mesh(mesh):
+      cfg_m = _init_config("qwen3-0.6b", base_num_decoder_layers=1, opt_type="muon", muon_type="maxtext_muon")
+      self.assertGreater(est_fn(cfg_m, mesh=mesh).resident_peak_bytes, 0)
+    res_cap, po = getattr(aot_estimator, "_resolve_hbm_capacity_bytes"), mock.patch.object
+
+    def _tpu_m(dk, sd=None):
+      ms = (lambda: sd) if sd else mock.Mock(side_effect=NotImplementedError)
+      dev = SimpleNamespace(platform="tpu", device_kind=dk, memory_stats=ms)
+      return SimpleNamespace(devices=np.array([dev]), shape={})
+
+    self.assertEqual(res_cap(_tpu_m("TPU7x", {"bytes_limit": 88_000_000_000}), "tpu", None), (88_000_000_000, "tpu7x"))
+    self.assertEqual(res_cap(_tpu_m("TPU v6 lite"), "tpu", None), (32 * (1024**3), "v6e"))
+    m_keys = ("argument", "output", "alias", "temp", "host_argument", "host_output", "host_temp")
+    fmem = SimpleNamespace(**{f"{k}_size_in_bytes": v for k, v in zip(m_keys, (1024, 1024, 0, 1024, 4096, 0, 0))})
+    fmem.peak_memory_in_bytes = 101_724_450_817
+    fcmp = SimpleNamespace(memory_analysis=lambda: fmem, as_text=lambda: "")
+    with (
+        po(aot_estimator, "_mesh_platform", return_value="tpu"),
+        po(aot_estimator.jax, "default_backend", return_value="tpu"),
+        po(aot_estimator.m3_setup.train_step, "lower", return_value=SimpleNamespace(compile=lambda **_: fcmp)),
+    ):
+      est_tpu = est_fn(cfg_off, mesh=mesh, topology="tpu7x-8")
+    self.assertEqual((est_tpu.hbm_capacity_bytes, est_tpu.fits_in_hbm), (101_724_450_816, False))
+
+  def test_virtual_tpu7x_single_and_128_tracemalloc(self):
+    if not aot_estimator.has_libtpu_topology_support():
+      self.skipTest("Requires libtpu virtual topology support.")
+    self.assertLen(aot_estimator.get_virtual_topology_devices("TPU7X-8"), 8)
+    gc.collect()
+    base_ids, est_fn = _big_cpu_arr_ids(), aot_estimator.compile_aot_hbm_estimate
+    okw = {"base_num_decoder_layers": 1, "optimizer_memory_host_offload": True}
+    e8 = est_fn(_virt("qwen3-0.6b", "tpu7x-8", 4, 2, **okw))
+    g8 = (e8.topology, e8.num_slices, e8.hbm_capacity_bytes, e8.fits_in_hbm)
+    self.assertEqual(g8, ("tpu7x-8", 1, 101_724_450_816, True))
+    was_t = tracemalloc.is_tracing()
+    (tracemalloc.reset_peak if was_t else tracemalloc.start)()
+    base_py = tracemalloc.get_traced_memory()[0]
+    try:
+      e128 = est_fn(_virt("qwen3-0.6b", "tpu7x-128", 64, 2, **okw))
+      peak_py = tracemalloc.get_traced_memory()[1] - base_py
+    finally:
+      if not was_t:
+        tracemalloc.stop()
+    self.assertTrue(e128.fits_in_hbm and e128.device_arg_bytes * 8 < e8.device_arg_bytes)
+    self.assertLess(e128.host_arg_bytes * 8, e8.host_arg_bytes)
+    self.assertLess(peak_py, ((e128.device_arg_bytes + e128.host_arg_bytes) * 128) // 4)
+    gc.collect()
+    self.assertEqual(_big_cpu_arr_ids() - base_ids, set())
+
+  def test_virtual_tpu_v6e_multislice_and_splash(self):
+    if not aot_estimator.has_libtpu_topology_support():
+      self.skipTest("Requires libtpu virtual topology support.")
+    est_fn = aot_estimator.compile_aot_hbm_estimate
+    v_kw = {"compile_topology_num_slices": 2, "base_num_decoder_layers": 1, "dcn_data_parallelism": 2}
+    ev = est_fn(_virt("granite-3.0-1b-a400m", "v6e-8", 2, 2, 2, **v_kw))
+    gv = (ev.hbm_capacity_bytes, ev.num_slices, ev.mesh_shape["data"], ev.fits_in_hbm)
+    self.assertEqual(gv, (32 * (1024**3), 2, 2, True))
+    v_m = aot_estimator.get_virtual_topology_mesh(_virt("qwen3-0.6b", "", 4, 2), topology="tpu7x-8")
+    self.assertLen(v_m.devices.flat, 8)
+    sp_kw = {"hardware": "cpu", "base_num_decoder_layers": 1, "max_target_length": 128, "attention": "splash"}
+    cfg_sp = _virt("qwen3-0.6b", "", -1, 2, **sp_kw)
+    self.assertTrue(est_fn(cfg_sp, topology="tpu7x-8", include_optimizer=False).fits_in_hbm)
+
+  def test_virtual_tpu_qwen3_8_collectives(self):
+    if not aot_estimator.has_libtpu_topology_support():
+      self.skipTest("Requires libtpu virtual topology support.")
+    fn = aot_estimator.compile_aot_hbm_estimate
+    est_q38 = fn(_virt("qwen3.8-flash-next-mini", "tpu7x-8", 2, 2, 2, scan_layers=True), include_optimizer=False)
+    for kind in aot_estimator.COLLECTIVE_KINDS:
+      self.assertGreater(est_q38.collective_counts[kind], 0, f"Missing collective {kind}")
 
 
 if __name__ == "__main__":
