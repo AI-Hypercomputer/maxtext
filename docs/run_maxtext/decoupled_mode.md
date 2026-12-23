@@ -57,7 +57,8 @@ Optional environment variables:
 ```bash
 uv venv --seed .venv_decoupled
 source .venv_decoupled/bin/activate
-uv pip install --resolution=lowest \
+# --no-deps: decoupled-requirements.txt is a complete filtered lock; keeps tokamax from pulling xprof.
+uv pip install --no-deps --resolution=lowest \
   -r src/dependencies/requirements/generated_requirements/decoupled-requirements.txt
 # MaxText itself requires the Google Cloud packages, so install it without its dependencies.
 uv pip install --no-deps maxtext-*-py3-none-any.whl
