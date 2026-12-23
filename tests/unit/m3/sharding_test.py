@@ -49,6 +49,7 @@ import numpy as np
 from maxtext.m3.core import sharding as sharding_lib
 from maxtext.m3.core.sharding import DefaultSharding
 from maxtext.m3.core.sharding import EPasCP
+from maxtext.m3.core.sharding import EPasDP
 from maxtext.m3.core.sharding import MESH_AXIS_NAMES
 from maxtext.m3.core.sharding import ServingSharding
 from maxtext.m3.core.sharding import Sharding
@@ -606,6 +607,38 @@ class DefaultShardingTest(parameterized.TestCase):
         sharding_from_config(SimpleNamespace(attention="vllm_rpa", sharding_preset="ep_as_cp")),
         ServingSharding(),
     )
+    self.assertEqual(
+        sharding_from_config(
+            SimpleNamespace(compound_fsdp_ep=True, ici_fsdp_transpose_parallelism=1, dcn_fsdp_transpose_parallelism=1)
+        ),
+        EPasDP(compound_fsdp_ep=True),
+    )
+    self.assertEqual(
+        sharding_from_config(
+            SimpleNamespace(
+                sharding_preset="ep_as_cp",
+                compound_fsdp_ep=True,
+                ici_fsdp_transpose_parallelism=1,
+                dcn_fsdp_transpose_parallelism=1,
+            )
+        ),
+        EPasCP(compound_fsdp_ep=True),
+    )
+
+  def test_compound_fsdp_ep_weight_and_activation_rules(self):
+    for shd in (EPasDP(compound_fsdp_ep=True), EPasCP(compound_fsdp_ep=True)):
+      self.assertEqual(
+          shd("gate_up_proj", ("experts", "expert_embed", None, "expert_mlp"), TensorType.WEIGHT),
+          P(("fsdp", "expert"), None, None, ("tensor", "tensor_sequence")),
+      )
+      self.assertEqual(
+          shd("down_proj", ("experts", "expert_mlp", "expert_embed"), TensorType.WEIGHT),
+          P(("fsdp", "expert"), ("tensor", "tensor_sequence"), None),
+      )
+      self.assertEqual(
+          shd("moe_act", ("experts", "expert_embed"), TensorType.ACTIVATION),
+          P("expert", None),
+      )
 
   @parameterized.parameters(
       "embed",

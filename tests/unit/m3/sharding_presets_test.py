@@ -46,6 +46,7 @@ from maxtext.m3.core.sharding import (
 )
 from maxtext.utils import model_creation_utils
 from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
+import numpy as np
 from tests.utils import m3_test_utils
 
 
@@ -164,22 +165,30 @@ class ShardingStrategyPresetsTest(parameterized.TestCase):
       with self.assertRaisesRegex(ValueError, "requires use_m3_model=True"):
         _init_cfg(use_m3_model=False, **bad_kw)
 
-  def test_compound_moe_execution_fails_closed_until_part2(self):
+  def test_compound_moe_execution_matches_standard_ep(self):
     if jax.device_count() < 4:
       self.skipTest(f"Requires >= 4 devices; found {jax.device_count()}.")
     mesh = create_mesh(ici={"fsdp": 2, "expert": 2}, devices=jax.devices()[:4])
     cfg_moe = SimpleNamespace(num_experts=8, sparse_matmul=True, use_tokamax_gmm=True, use_gmm_v2=True)
-    x = jnp.zeros((4, 2, 16), dtype=jnp.float32)
+    rng = np.random.default_rng(7)
+    x = jnp.asarray(rng.standard_normal((4, 2, 16)), dtype=jnp.float32)
     w = jnp.full((4, 2, 2), 0.5, dtype=jnp.float32)
-    idx = jnp.zeros((4, 2, 2), dtype=jnp.int32)
-    wi0 = jnp.zeros((8, 16, 12), dtype=jnp.float32)
-    wo = jnp.zeros((8, 12, 16), dtype=jnp.float32)
+    idx = jnp.asarray(rng.integers(0, 8, size=(4, 2, 2)), dtype=jnp.int32)
+    wi0 = jnp.asarray(rng.standard_normal((8, 16, 12)) * 0.2, dtype=jnp.float32)
+    wi1 = jnp.asarray(rng.standard_normal((8, 16, 12)) * 0.2, dtype=jnp.float32)
+    wo = jnp.asarray(rng.standard_normal((8, 12, 16)) * 0.2, dtype=jnp.float32)
     ex_std = moe_lib.moe_from_config(cfg_moe, EPasDP())
     ex_comp = moe_lib.moe_from_config(cfg_moe, EPasDP(compound_fsdp_ep=True))
     with jax.set_mesh(mesh):
-      self.assertEqual(jax.jit(ex_std)(x, w, idx, wi0, wi0, wo).shape, x.shape)
-      with self.assertRaisesRegex(NotImplementedError, "at most one mesh axis"):
-        jax.jit(ex_comp)(x, w, idx, wi0, wi0, wo)
+      out_std, grads_std = jax.jit(
+          jax.value_and_grad(lambda a, b, c, d: jnp.sum(ex_std(a, w, idx, b, c, d) ** 2), argnums=(0, 1, 2, 3))
+      )(x, wi0, wi1, wo)
+      out_comp, grads_comp = jax.jit(
+          jax.value_and_grad(lambda a, b, c, d: jnp.sum(ex_comp(a, w, idx, b, c, d) ** 2), argnums=(0, 1, 2, 3))
+      )(x, wi0, wi1, wo)
+      np.testing.assert_allclose(np.asarray(out_comp), np.asarray(out_std), rtol=1e-4, atol=1e-4)
+      for g_comp, g_std in zip(grads_comp, grads_std):
+        np.testing.assert_allclose(np.asarray(g_comp), np.asarray(g_std), rtol=1e-4, atol=1e-4)
 
   def test_unsupported_model_rejects_compound_or_preset(self):
     mesh_1 = create_mesh(devices=jax.devices()[:1])
