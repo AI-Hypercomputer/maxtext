@@ -7048,6 +7048,49 @@ def validate_te_dsa(cfg) -> None:
     raise ValueError(f"`te_dsa_sparse_kl=True` requires `indexer_topk=512` (TE's sparse KL), got {cfg.indexer_topk}.")
 
 
+def validate_deepseek4_packing(cfg) -> None:
+  """Rejects unsupported packed configurations for DeepSeek-V4."""
+  if cfg.decoder_block != DecoderBlockType.DEEPSEEK4:
+    return
+  # RLConfig omits MMapDataset; MaxTextConfig omits RLDataset.
+  is_mmap_packed = (
+      cfg.dataset_type == DatasetType.GRAIN
+      and cfg.grain_file_type in ("mmap", "mmap_npy")
+      and bool(getattr(cfg, "reset_attention_mask", False))
+  )
+  is_rl_packed = getattr(cfg, "max_seq_tokens_per_device", 0) > 0
+  # `create_data_iterator` asserts `config.packing` for all `c4_mlperf` configs (even when stream-chunked).
+  is_c4_mlperf = cfg.dataset_type == DatasetType.C4MLPERF
+  reasons = []
+  disable = []
+  if cfg.packing:
+    reasons.append("packing=True")
+    disable.append("packing=False")
+  if is_mmap_packed:
+    reasons.append("grain_file_type in ('mmap', 'mmap_npy') with reset_attention_mask=True")
+    disable.append("reset_attention_mask=False")
+  if is_rl_packed:
+    reasons.append("max_seq_tokens_per_device > 0")
+    disable.append("max_seq_tokens_per_device=0")
+  if is_c4_mlperf:
+    reasons.append("dataset_type='c4_mlperf'")
+    disable.append("dataset_type='tfds'")
+  if not reasons:
+    return
+  if cfg.use_te_dsa:
+    if not cfg.packing:
+      raise ValueError(
+          f"deepseek4 with use_te_dsa=True and {', '.join(reasons)} requires "
+          "packing=True (with override_model_config=True)."
+      )
+    return
+  # Unaligned packed document offsets shift CSA/HCA compression blocks and
+  # RoPE positions on the XLA path.
+  raise ValueError(
+      f"deepseek4 does not support packed sequences yet: set {', '.join(disable)} (or enable use_te_dsa=True on GPU)."
+  )
+
+
 def validate_deepseek41(cfg) -> None:
   """Checks the DeepSeek-V4.1 layer layout the decoder relies on (see `maxtext.models.deepseek41`).
 
@@ -11281,6 +11324,7 @@ class MaxTextConfig(
       validate_te_dsa(self)
     elif self.te_dsa_sparse_kl:
       raise ValueError("`te_dsa_sparse_kl=True` requires `use_te_dsa=True`.")
+    validate_deepseek4_packing(self)
     if self.te_mhc and self.hardware not in ("gpu", "gpu_multiprocess"):
       raise ValueError("`te_mhc=True` requires NVIDIA GPU hardware.")
     if self.mla_qk_head_chunk_size > 0:
@@ -13358,6 +13402,11 @@ class RLConfig(
     _validate_distill_remat_and_features(self)
     _validate_offline_grpo(self)
     _validate_distill_fused_lm_head(self)
+    if self.use_te_dsa:
+      validate_te_dsa(self)
+    elif self.te_dsa_sparse_kl:
+      raise ValueError("`te_dsa_sparse_kl=True` requires `use_te_dsa=True`.")
+    validate_deepseek4_packing(self)
     MaxTextConfig._apply_dense_grad_reduce(self, require_rule=False)  # pylint: disable=protected-access
     MaxTextConfig._validate_moe_wo_fsdp_on_mlp(self, require_rule=False)  # pylint: disable=protected-access
     _resolve_prune_shared_indexers(self)

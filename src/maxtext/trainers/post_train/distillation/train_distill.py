@@ -1268,6 +1268,23 @@ def validate_config(student_config, teacher_config=None, is_offline: bool = Fals
   max_utils.check_no_load_balanced_context_parallelism(student_config, "train_distill", mesh=mesh)
   if not is_offline and teacher_config is not None:
     max_utils.check_no_load_balanced_context_parallelism(teacher_config, "train_distill (teacher)", mesh=mesh)
+    student_packing = getattr(student_config, "packing", False)
+    student_reset_mask = getattr(student_config, "reset_attention_mask", False)
+    student_is_mmap_packed = (
+        getattr(student_config, "dataset_type", None) == "grain"
+        and getattr(student_config, "grain_file_type", None) in ("mmap", "mmap_npy")
+        and isinstance(student_reset_mask, bool)
+        and student_reset_mask
+    )
+    student_is_packed = (isinstance(student_packing, bool) and student_packing) or student_is_mmap_packed
+    teacher_packing = getattr(teacher_config, "packing", None)
+    if student_is_packed and isinstance(teacher_packing, bool) and not teacher_packing:
+      raise ValueError(
+          "Online distillation cannot feed packed student batches into a teacher with packing=False "
+          f"(student_packing={student_packing}, student_mmap_packed={student_is_mmap_packed}, "
+          "teacher_packing=False). Set packing=False (and disable Grain mmap reset_attention_mask) "
+          "on the student or enable packing on the teacher."
+      )
   share_frozen = getattr(student_config, "distill_share_frozen_teacher_weights", False)
   if isinstance(share_frozen, bool) and share_frozen:
     if not getattr(student_config, "student_params_to_update", None):

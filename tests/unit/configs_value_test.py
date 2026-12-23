@@ -375,6 +375,7 @@ class ConfigTest(absltest.TestCase):
         override_logical_axis_rules=True,
         decoder_block=types.DecoderBlockType.DEEPSEEK4,
         attention="dot_product",
+        packing=False,
         routed_score_func="sqrtsoftplus",
         norm_topk_prob=True,
         routed_bias=True,
@@ -3089,6 +3090,178 @@ class DilocoConfigValidationTest(parameterized.TestCase):
         ]
     )
     self.assertEqual(config.num_communication_overlapping_steps, 7)
+
+
+class DeepSeek4PackingGuardTest(absltest.TestCase):
+  """Tests that DeepSeek-V4 rejects packed sequences on the XLA path."""
+
+  def test_deepseek4_defaults_to_unpacked_and_rejects_packing(self):
+    for model_name in ("deepseek4-tiny", "deepseek4-284b", "deepseek4-1600b"):
+      cfg = pyconfig.initialize(
+          ["", get_test_config_path(), "run_name=ds4_unpacked", f"model_name={model_name}"],
+      )
+      self.assertFalse(cfg.packing)
+    with self.assertRaisesRegex(ValueError, "deepseek4 does not support packed sequences yet: set packing=False"):
+      pyconfig.initialize(
+          [
+              "",
+              get_test_config_path(),
+              "run_name=ds4_packed",
+              "model_name=deepseek4-tiny",
+              "packing=true",
+              "override_model_config=true",
+          ],
+      )
+    gpu_packed_args = [
+        "",
+        get_test_config_path(),
+        "run_name=ds4_packed_te",
+        "model_name=deepseek4-284b",
+        "hardware=gpu",
+        "indexer_sparse_training=true",
+        "packing=true",
+        "override_model_config=true",
+    ]
+    with self.assertRaisesRegex(ValueError, "deepseek4 does not support packed sequences yet: set packing=False"):
+      pyconfig.initialize(gpu_packed_args + ["use_te_dsa=false"])
+    cfg_te = pyconfig.initialize(gpu_packed_args + ["use_te_dsa=true"])
+    self.assertTrue(cfg_te.packing)
+
+  def test_deepseek4_rejects_prepacked_grain_mmap_and_rl_packing(self):
+    for file_type in ("mmap", "mmap_npy"):
+      with self.assertRaisesRegex(
+          ValueError, "deepseek4 does not support packed sequences yet: set reset_attention_mask=False"
+      ):
+        pyconfig.initialize(
+            [
+                "",
+                get_test_config_path(),
+                "run_name=ds4_mmap_xla",
+                "model_name=deepseek4-tiny",
+                "dataset_type=grain",
+                f"grain_file_type={file_type}",
+                "grain_train_files=/x/*",
+            ],
+        )
+      cfg_mmap_unpacked = pyconfig.initialize(
+          [
+              "",
+              get_test_config_path(),
+              f"run_name=ds4_{file_type}_no_reset",
+              "model_name=deepseek4-tiny",
+              "dataset_type=grain",
+              f"grain_file_type={file_type}",
+              "grain_train_files=/x/*",
+              "reset_attention_mask=false",
+          ],
+      )
+      self.assertFalse(cfg_mmap_unpacked.reset_attention_mask)
+    with self.assertRaisesRegex(ValueError, "requires packing=True"):
+      pyconfig.initialize(
+          [
+              "",
+              get_test_config_path(),
+              "run_name=ds4_mmap_te_unpacked",
+              "model_name=deepseek4-284b",
+              "hardware=gpu",
+              "use_te_dsa=true",
+              "indexer_sparse_training=true",
+              "dataset_type=grain",
+              "grain_file_type=mmap",
+              "grain_train_files=/x/*",
+          ],
+      )
+    with self.assertRaisesRegex(ValueError, "NVIDIA GPU"):
+      pyconfig.initialize(
+          [
+              "",
+              get_test_config_path(),
+              "run_name=ds4_mmap_te_cpu",
+              "model_name=deepseek4-tiny",
+              "hardware=cpu",
+              "use_te_dsa=true",
+              "dataset_type=grain",
+              "grain_file_type=mmap",
+              "grain_train_files=/x/*",
+          ],
+      )
+    with self.assertRaisesRegex(ValueError, "deepseek4 does not support packed sequences yet: set packing=False"):
+      types.RLConfig(
+          run_name="ds4_rl_packed",
+          decoder_block=types.DecoderBlockType.DEEPSEEK4,
+          attention="dot_product",
+          packing=True,
+      )
+    with self.assertRaisesRegex(
+        ValueError, "deepseek4 does not support packed sequences yet: set max_seq_tokens_per_device=0"
+    ):
+      types.RLConfig(
+          run_name="ds4_rl_tokens",
+          decoder_block=types.DecoderBlockType.DEEPSEEK4,
+          attention="dot_product",
+          packing=False,
+          max_seq_tokens_per_device=2048,
+      )
+    rl_gpu_te_kwargs = {
+        "decoder_block": types.DecoderBlockType.DEEPSEEK4,
+        "attention": "dot_product",
+        "hardware": "gpu",
+        "use_te_dsa": True,
+        "base_num_query_heads": 64,
+        "base_num_kv_heads": 1,
+        "head_dim": 512,
+        "sliding_window_size": 128,
+        "max_seq_tokens_per_device": 2048,
+    }
+    with self.assertRaisesRegex(ValueError, "requires packing=True"):
+      types.RLConfig(run_name="ds4_rl_te_gpu_unpacked", packing=False, **rl_gpu_te_kwargs)
+    cfg_rl_te = types.RLConfig(run_name="ds4_rl_te_gpu_packed", packing=True, **rl_gpu_te_kwargs)
+    self.assertTrue(cfg_rl_te.packing)
+    with self.assertRaisesRegex(ValueError, "NVIDIA GPU"):
+      types.RLConfig(
+          run_name="ds4_rl_te_cpu",
+          decoder_block=types.DecoderBlockType.DEEPSEEK4,
+          attention="dot_product",
+          hardware="cpu",
+          use_te_dsa=True,
+          packing=False,
+          max_seq_tokens_per_device=2048,
+      )
+    with self.assertRaisesRegex(ValueError, "te_dsa_sparse_kl=True"):
+      types.RLConfig(
+          run_name="ds4_rl_sparse_kl",
+          decoder_block=types.DecoderBlockType.DEEPSEEK4,
+          attention="dot_product",
+          packing=False,
+          te_dsa_sparse_kl=True,
+      )
+
+  def test_deepseek4_rejects_c4_mlperf_without_te_dsa_packing(self):
+    base = ["", get_test_config_path(), "run_name=ds4_c4", "model_name=deepseek4-tiny", "dataset_type=c4_mlperf"]
+    for extra in (
+        ["use_stream_chunking=false"],
+        ["use_stream_chunking=true"],
+        ["tokenize_train_data=false"],
+    ):
+      with self.subTest(extra=extra):
+        with self.assertRaisesRegex(
+            ValueError, "deepseek4 does not support packed sequences yet: set dataset_type='tfds'"
+        ):
+          pyconfig.initialize(base + extra)
+    gpu_c4_args = [
+        "",
+        get_test_config_path(),
+        "run_name=ds4_c4_te",
+        "model_name=deepseek4-284b",
+        "hardware=gpu",
+        "use_te_dsa=true",
+        "indexer_sparse_training=true",
+        "dataset_type=c4_mlperf",
+    ]
+    with self.assertRaisesRegex(ValueError, "requires packing=True"):
+      pyconfig.initialize(gpu_c4_args + ["use_stream_chunking=true"])
+    cfg_te = pyconfig.initialize(gpu_c4_args + ["packing=true", "override_model_config=true"])
+    self.assertTrue(cfg_te.packing)
 
 
 if __name__ == "__main__":

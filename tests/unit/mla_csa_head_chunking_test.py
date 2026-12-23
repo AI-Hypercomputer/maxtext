@@ -123,6 +123,7 @@ class GroupedCarryHeadChunkingTest(parameterized.TestCase):
     else:
       extra_args = [
           "decoder_block=deepseek4",
+          "packing=false",
           "attention_type=compressed",
           "base_num_kv_heads=1",
           "head_dim=32",

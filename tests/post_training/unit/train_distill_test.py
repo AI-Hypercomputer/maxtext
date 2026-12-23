@@ -4486,6 +4486,44 @@ class DistillationConfigValidationTest(parameterized.TestCase):
       with mock.patch.object(jax, "process_count", return_value=1):
         train_distill.validate_config(SimpleNamespace(**{**base, "dataset_type": "synthetic"}), is_offline=False)
 
+  def test_validate_config_rejects_packed_student_with_unpacked_teacher(self):
+    """validate_config rejects packed online students paired with an unpacked teacher."""
+    base = {
+        "context_parallel_load_balance": False,
+        "ici_context_parallelism": 1,
+        "dcn_context_parallelism": 1,
+        "context_sharding": "context",
+    }
+    unpacked_teacher = SimpleNamespace(**base, packing=False)
+    packed_teacher = SimpleNamespace(**base, packing=True)
+    packed_cases = [("explicit_packing", SimpleNamespace(**base, packing=True))]
+    for file_type in ("mmap", "mmap_npy"):
+      mmap_student = SimpleNamespace(
+          **base,
+          packing=False,
+          dataset_type="grain",
+          grain_file_type=file_type,
+          reset_attention_mask=True,
+      )
+      packed_cases.append((f"grain_{file_type}", mmap_student))
+    for name, student in packed_cases:
+      with self.subTest(name=f"reject_{name}"):
+        with self.assertRaisesRegex(ValueError, "packed student batches into a teacher with packing=False"):
+          train_distill.validate_config(student, unpacked_teacher, is_offline=False)
+      with self.subTest(name=f"allow_offline_{name}"):
+        train_distill.validate_config(student, unpacked_teacher, is_offline=True)
+      with self.subTest(name=f"allow_packed_teacher_{name}"):
+        train_distill.validate_config(student, packed_teacher, is_offline=False)
+    mmap_no_reset = SimpleNamespace(
+        **base,
+        packing=False,
+        dataset_type="grain",
+        grain_file_type="mmap",
+        reset_attention_mask=False,
+    )
+    train_distill.validate_config(mmap_no_reset, unpacked_teacher, is_offline=False)
+    train_distill.validate_config(SimpleNamespace(**base, packing=False), packed_teacher, is_offline=False)
+
 
 if __name__ == "__main__":
   absltest.main()
