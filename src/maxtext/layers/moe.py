@@ -49,6 +49,7 @@ from maxtext.configs.types import (
 from maxtext.kernels import megablox as mblx
 from maxtext.kernels import moe_combine_tc
 from maxtext.kernels import sort_activations
+from maxtext.kernels.ragged.ragged_gather import ragged_gather_1d
 from maxtext.kernels.ragged.ragged_sort import a2a_ragged_sort
 from maxtext.kernels.ragged.ragged_sort import a2a_ragged_unsort
 from maxtext.kernels.ragged.ragged_sort import ring_ragged_sort
@@ -656,6 +657,9 @@ def _window_token_scale(
     count: jax.Array,
     cap: int,
     start: jax.Array | None = None,
+    *,
+    use_single_sparsecore: bool = False,
+    enforce_fallback: bool = False,
 ) -> jax.Array:
   """Gathers per-token scales into a truncated ragged buffer of `cap` rows.
 
@@ -669,15 +673,23 @@ def _window_token_scale(
     count: number of valid rows in the buffer.
     cap: buffer size (rows).
     start: offset of this shard's window in `token_ids_sorted`, or None if already windowed.
+    use_single_sparsecore: If True, launch `ragged_gather_1d` on a single SparseCore.
+    enforce_fallback: If True, force the pure-JAX fallback in `ragged_gather_1d`.
 
   Returns:
     (cap,) scale per buffer row.
   """
-  if start is not None:
-    token_ids_sorted = jax.lax.dynamic_slice_in_dim(jnp.pad(token_ids_sorted, (0, cap)), start, cap, axis=0)
-  valid = jnp.arange(cap, dtype=jnp.int32) < count
-  safe_ids = jnp.where(valid, jnp.clip(token_ids_sorted, 0, scale_1d.shape[0] - 1), 0)
-  return jnp.where(valid, scale_1d[safe_ids], jnp.zeros((), scale_1d.dtype))
+  return ragged_gather_1d(
+      scale_1d,
+      token_ids_sorted,
+      cap,
+      valid_start=jnp.int32(0),
+      valid_end=count,
+      src_offset=start,
+      fill_value=0.0,
+      use_single_sparsecore=use_single_sparsecore,
+      enforce_fallback=enforce_fallback,
+  )
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(2,))
@@ -4589,6 +4601,8 @@ class RoutedMoE(nnx.Module):
             tc_routing.count,
             sorted_inputs.shape[0],
             start=None if tc_routing.windowed else tc_routing.start,
+            use_single_sparsecore=self.config.ragged_sort_use_single_sparsecore,
+            enforce_fallback=self.config.ragged_gather_fallback,
         )
     elif use_ragged_in_permute:
       if skip_token_gather:
@@ -4625,12 +4639,26 @@ class RoutedMoE(nnx.Module):
         start = group_offsets[shard_idx * local_num_experts]
         end = group_offsets[(shard_idx + 1) * local_num_experts]
         if cap >= total_slots:
-          iota = jnp.arange(cap, dtype=jnp.int32)
-          valid = (iota >= start) & (iota < end)
-          sorted_scale_1d = jnp.where(valid, scale_1d[token_ids_sorted], jnp.ones((), scale_1d.dtype))
+          sorted_scale_1d = ragged_gather_1d(
+              scale_1d,
+              token_ids_sorted,
+              cap,
+              valid_start=start,
+              valid_end=end,
+              src_offset=None if token_ids_sorted.shape[0] == cap else jnp.int32(0),
+              fill_value=1.0,
+              use_single_sparsecore=self.config.ragged_sort_use_single_sparsecore,
+              enforce_fallback=self.config.ragged_gather_fallback,
+          )
         else:
           sorted_scale_1d = _window_token_scale(
-              scale_1d, token_ids_sorted, jnp.minimum(end - start, cap), cap, start=start
+              scale_1d,
+              token_ids_sorted,
+              jnp.minimum(end - start, cap),
+              cap,
+              start=start,
+              use_single_sparsecore=self.config.ragged_sort_use_single_sparsecore,
+              enforce_fallback=self.config.ragged_gather_fallback,
           )
       if tag_routing_fn is None and self.config.moe_routing_index_math == "sort":
         # moe_routing_maps=remat: unpermute re-derives the permutation in its backward (existing behavior).
@@ -4740,7 +4768,13 @@ class RoutedMoE(nnx.Module):
             use_custom_sort_vjp,
         )
       if has_per_token_scale:
-        sorted_scale_1d = scale_1d[sorted_selected_experts // self.num_experts_per_tok]
+        sorted_scale_1d = ragged_gather_1d(
+            scale_1d,
+            sorted_selected_experts // self.num_experts_per_tok,
+            sorted_selected_experts.shape[0],
+            use_single_sparsecore=self.config.ragged_sort_use_single_sparsecore,
+            enforce_fallback=self.config.ragged_gather_fallback,
+        )
 
       # Preserve integer/FP8 payload when inputs are QArray; avoid premature cast to self.dtype.
       if not is_qarray and sorted_inputs is not None:
