@@ -4692,7 +4692,51 @@ class GrainDataset(BaseModel):
           "filesystem with metadata caching, such as GCSFUSE."
       ),
   )
+  grain_train_file_manifest_path: PathStr = Field(
+      "",
+      description=(
+          "Optional JSON manifest mapping training ArrayRecord shard paths to record counts; startup resolves "
+          "patterns against it without listing or opening shards."
+      ),
+  )
+  grain_eval_file_manifest_path: PathStr = Field(
+      "", description="Optional JSON manifest mapping eval ArrayRecord shard paths to record counts."
+  )
+  grain_write_file_manifest: bool = Field(
+      False,
+      description=(
+          "If True and grain_train_file_manifest_path or grain_eval_file_manifest_path does not exist yet, count "
+          "shards normally and write the resolved {shard_path: num_records} JSON manifest from loading host 0 for "
+          "reuse in subsequent runs. Existing manifest files are kept unchanged and never overwritten."
+      ),
+  )
   grain_shuffle_buffer_size: int = Field(100, description="Shuffle buffer size when using Parquet or TFRecord.")
+
+  @model_validator(mode="after")
+  def validate_grain_file_manifest(self) -> "GrainDataset":
+    """Validates ArrayRecord file manifest config fields."""
+    has_manifest_path = bool(self.grain_train_file_manifest_path or self.grain_eval_file_manifest_path)
+    if has_manifest_path and self.grain_file_type != "arrayrecord":
+      raise ValueError(
+          "grain_train_file_manifest_path and grain_eval_file_manifest_path only support "
+          f"grain_file_type='arrayrecord', got {self.grain_file_type!r}."
+      )
+    if self.grain_write_file_manifest:
+      if not has_manifest_path:
+        raise ValueError(
+            "grain_write_file_manifest=True requires grain_train_file_manifest_path or "
+            "grain_eval_file_manifest_path to be set."
+        )
+      if (
+          self.grain_train_file_manifest_path
+          and self.grain_eval_file_manifest_path
+          and self.grain_train_file_manifest_path == self.grain_eval_file_manifest_path
+      ):
+        raise ValueError(
+            "grain_write_file_manifest=True requires distinct grain_train_file_manifest_path and "
+            "grain_eval_file_manifest_path when both are configured."
+        )
+    return self
 
 
 class MMapDataset(BaseModel):

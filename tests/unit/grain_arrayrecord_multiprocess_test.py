@@ -14,17 +14,21 @@
 
 """Sharded ArrayRecord record counting across two real JAX CPU processes, as on a 2-host slice."""
 
+import json
 import os
 import re
 import socket
 import subprocess
 import sys
+import tempfile
 from unittest import mock
 
 from absl.testing import absltest
 import grain.python as grain
 import jax
+from jax.experimental import multihost_utils
 
+from maxtext.input_pipeline import arrayrecord_utils
 from maxtext.input_pipeline import grain_data_processing
 
 _PATTERN = os.path.join(
@@ -33,9 +37,19 @@ _PATTERN = os.path.join(
 )
 
 
-def _run_scenario(name, process_indices, pattern, real_source, real_find, *, expect_error=False):
+def _run_scenario(
+    name,
+    process_indices,
+    pattern,
+    real_source,
+    real_find,
+    *,
+    manifest_path=None,
+    write_manifest=False,
+    expect_error=False,
+):
   """Runs one resolver scenario on this process and prints its summary line."""
-  grain_data_processing._clear_arrayrecord_metadata_cache()  # pylint: disable=protected-access
+  arrayrecord_utils.clear_arrayrecord_metadata_cache()
   opened, listed = [], []
 
   def source(filename, **kwargs):
@@ -47,11 +61,13 @@ def _run_scenario(name, process_indices, pattern, real_source, real_find, *, exp
     return real_find(data_file_pattern, hf_access_token=hf_access_token)
 
   with (
-      mock.patch.object(grain_data_processing.grain, "ArrayRecordDataSource", side_effect=source),
+      mock.patch.object(arrayrecord_utils.grain, "ArrayRecordDataSource", side_effect=source),
       mock.patch.object(grain_data_processing, "find_data_files", side_effect=find),
   ):
     try:
-      result = grain_data_processing.resolve_arrayrecord_file_instructions(pattern, process_indices, max_workers=4)
+      result = arrayrecord_utils.resolve_arrayrecord_file_instructions(
+          pattern, process_indices, max_workers=4, manifest_path=manifest_path, write_manifest=write_manifest
+      )
     except ValueError as e:
       if not expect_error:
         raise
@@ -79,6 +95,17 @@ def _run_worker():
     failure_pattern = "/no/such/dir/c4-train.array_record-*" if process_id == 1 else _PATTERN
     _run_scenario("both", [0, 1], _PATTERN, real_source, real_find)
     _run_scenario("only_second", [1], _PATTERN, real_source, real_find)
+    _run_scenario(
+        "write_manifest",
+        [0, 1],
+        _PATTERN,
+        real_source,
+        real_find,
+        manifest_path=os.environ["MANIFEST_PATH"],
+        write_manifest=True,
+    )
+    multihost_utils.sync_global_devices("manifest_written")
+    _run_scenario("manifest", [0, 1], _PATTERN, real_source, real_find, manifest_path=os.environ["MANIFEST_PATH"])
     _run_scenario("failure", [0, 1], failure_pattern, real_source, real_find, expect_error=True)
   finally:
     jax.distributed.shutdown()
@@ -87,7 +114,7 @@ def _run_worker():
 class GrainArrayRecordTwoProcessTest(absltest.TestCase):
   """`resolve_arrayrecord_file_instructions` across two real JAX CPU processes (2 devices each)."""
 
-  def _run(self):
+  def _run(self, manifest_path):
     """Runs both workers across all scenarios in one session; returns `[(returncode, output)]` per process."""
     env = {
         k: v
@@ -100,6 +127,7 @@ class GrainArrayRecordTwoProcessTest(absltest.TestCase):
             "JAX_CPU_COLLECTIVES_IMPLEMENTATION": "gloo",
             "XLA_FLAGS": "--xla_force_host_platform_device_count=2",
             "PYTHONPATH": os.pathsep.join(sys.path),
+            "MANIFEST_PATH": manifest_path,
         }
     )
     with socket.socket() as listener:
@@ -133,7 +161,11 @@ class GrainArrayRecordTwoProcessTest(absltest.TestCase):
     return result, int(records), int(opened), listed == "True"
 
   def test_sharded_counting_across_two_processes(self):
-    runs = self._run()
+    with tempfile.TemporaryDirectory() as td:
+      manifest_path = os.path.join(td, "manifest.json")
+      runs = self._run(manifest_path)
+      with open(manifest_path, "r", encoding="utf-8") as f:
+        written_manifest = json.load(f)
     for process_id, (returncode, output) in enumerate(runs):
       self.assertEqual(returncode, 0, f"process {process_id} failed:\n{output}")
 
@@ -149,6 +181,15 @@ class GrainArrayRecordTwoProcessTest(absltest.TestCase):
       first, second = (self._summary("only_second", output) for _, output in runs)
       self.assertEqual(first, ("none", 0, 0, False))
       self.assertEqual((second[0], second[2], second[3]), ("8", 8, True))
+
+    with self.subTest("write_then_reuse_manifest"):
+      both_records = self._summary("both", runs[0][1])[1]
+      self.assertLen(written_manifest, 8)
+      self.assertEqual(sum(written_manifest.values()), both_records)
+      write_summaries = [self._summary("write_manifest", output) for _, output in runs]
+      self.assertEqual(write_summaries, [("8", both_records, 4, True), ("8", both_records, 4, True)])
+      reuse_summaries = [self._summary("manifest", output) for _, output in runs]
+      self.assertEqual(reuse_summaries, [("8", both_records, 0, False), ("8", both_records, 0, False)])
 
     with self.subTest("listing_failure_raises_on_both"):
       for process_id, (_, output) in enumerate(runs):
