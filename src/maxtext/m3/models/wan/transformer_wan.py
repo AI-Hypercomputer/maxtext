@@ -16,6 +16,7 @@
 
 import contextlib
 import dataclasses
+import functools
 import math
 from typing import Any, Callable, Dict, Optional, Tuple, Union
 
@@ -71,17 +72,33 @@ AxisNames = tuple[str, ...]
 
 
 class FP32LayerNorm(nnx.Module):
-  """LayerNorm computed in float32 for numerical stability."""
+  """LayerNorm computed in float32 for numerical stability.
 
-  def __init__(self, rngs: nnx.Rngs, dim: int, eps: float, elementwise_affine: bool):
+  `use_fast_variance=False` computes the two-pass `E[(x - E[x])^2]` variance (as PyTorch does) instead of
+  `E[x^2] - E[x]^2`, which loses precision on residual streams with a large mean.
+  """
+
+  def __init__(
+      self,
+      rngs: nnx.Rngs,
+      dim: int,
+      eps: float,
+      elementwise_affine: bool,
+      use_fast_variance: bool = True,
+      sharding: Sharding | None = None,
+  ):
+    norm_meta = param_metadata(sharding, "layer_norm_param", ("norm",)) if elementwise_affine else {}
     self.layer_norm = nnx.LayerNorm(
         rngs=rngs,
         num_features=dim,
         epsilon=eps,
         use_bias=elementwise_affine,
         use_scale=elementwise_affine,
+        use_fast_variance=use_fast_variance,
         param_dtype=jnp.float32,
         dtype=jnp.float32,
+        scale_metadata=norm_meta,
+        bias_metadata=norm_meta,
     )
 
   def __call__(self, inputs: jax.Array) -> jax.Array:
@@ -1290,13 +1307,30 @@ class PixArtAlphaTextProjection(nnx.Module):
 # =============================================================================
 
 
-def get_frequencies(max_seq_len: int, theta: int, attention_head_dim: int):
-  """Return per-axis (t, h, w) complex rotary frequencies."""
+@functools.lru_cache(maxsize=16)
+def _get_1d_rotary_pos_embed_float64(dim: int, max_seq_len: int, theta: float) -> np.ndarray:
+  """Host `get_1d_rotary_pos_embed`: float64 angles, cos / sin rounded once to complex64 (<= 0.5 float32 ulp)."""
+  inv_freq = 1.0 / np.power(theta, np.arange(0, dim, 2, dtype=np.float64)[: (dim // 2)] / float(dim))
+  angles = np.outer(np.arange(max_seq_len, dtype=np.float64), inv_freq)
+  freqs = (np.cos(angles) + 1j * np.sin(angles)).astype(np.complex64)
+  freqs.setflags(write=False)
+  return freqs
+
+
+def get_frequencies(max_seq_len: int, theta: int, attention_head_dim: int, host_float64: bool = False):
+  """Return per-axis (t, h, w) complex rotary frequencies.
+
+  `host_float64=True` builds the tables in float64 on the host (cos / sin within 0.5 float32 ulp at every position)
+  instead of from float32 angles, whose rounding error grows with the position.
+  """
   h_dim = w_dim = 2 * (attention_head_dim // 6)
   t_dim = attention_head_dim - h_dim - w_dim
   freqs = []
   for dim in [t_dim, h_dim, w_dim]:
-    freq = get_1d_rotary_pos_embed(dim, max_seq_len, theta, freqs_dtype=jnp.float32)
+    if host_float64:
+      freq = _get_1d_rotary_pos_embed_float64(dim, max_seq_len, theta)
+    else:
+      freq = get_1d_rotary_pos_embed(dim, max_seq_len, theta, freqs_dtype=jnp.float32)
     freqs.append(freq)
   freqs = jnp.concatenate(freqs, axis=1)
   t_size = attention_head_dim // 2 - 2 * (attention_head_dim // 6)
@@ -1320,20 +1354,27 @@ class WanRotaryPosEmbed(nnx.Module):
       patch_size: Tuple[int, int, int],
       max_seq_len: int,
       theta: float = 10000.0,
+      host_float64: bool = False,
   ):
     self.attention_head_dim = attention_head_dim
     self.patch_size = patch_size
     self.max_seq_len = max_seq_len
     self.theta = theta
+    self.host_float64 = host_float64
 
-  def __call__(self, hidden_states: jax.Array) -> jax.Array:
+  def __call__(self, hidden_states: jax.Array, start_frame: Union[int, jax.Array] = 0) -> jax.Array:
+    """Frequencies of the (f, h, w) latent grid; `start_frame` offsets the frame positions (causal chunks)."""
     _, num_frames, height, width, _ = hidden_states.shape
     p_t, p_h, p_w = self.patch_size
     ppf, pph, ppw = num_frames // p_t, height // p_h, width // p_w
 
-    freqs_split = get_frequencies(self.max_seq_len, self.theta, self.attention_head_dim)
+    freqs_split = get_frequencies(self.max_seq_len, self.theta, self.attention_head_dim, host_float64=self.host_float64)
 
-    freqs_f = jnp.expand_dims(jnp.expand_dims(freqs_split[0][:ppf], axis=1), axis=1)
+    if isinstance(start_frame, int) and start_frame == 0:
+      freqs_f = freqs_split[0][:ppf]
+    else:
+      freqs_f = jax.lax.dynamic_slice_in_dim(freqs_split[0], jnp.asarray(start_frame, jnp.int32), ppf, axis=0)
+    freqs_f = jnp.expand_dims(jnp.expand_dims(freqs_f, axis=1), axis=1)
     freqs_f = jnp.broadcast_to(freqs_f, (ppf, pph, ppw, freqs_split[0].shape[-1]))
 
     freqs_h = jnp.expand_dims(jnp.expand_dims(freqs_split[1][:pph], axis=0), axis=2)
@@ -1364,6 +1405,10 @@ class WanTimeTextImageEmbedding(nnx.Module):
       precision: jax.lax.Precision = None,
       flash_min_seq_length: int = 4096,
       sharding: Sharding | None = None,
+      # Compute / weight dtype and precision of the text projection (default float32, independent of `dtype`).
+      text_embedder_dtype: Optional[jnp.dtype] = None,
+      text_embedder_weights_dtype: Optional[jnp.dtype] = None,
+      text_embedder_precision: Optional[jax.lax.Precision] = None,
   ):
     self.timesteps_proj = Timesteps(dim=time_freq_dim, flip_sin_to_cos=True, freq_shift=0)
     self.time_embedder = TimestepEmbedding(
@@ -1393,6 +1438,9 @@ class WanTimeTextImageEmbedding(nnx.Module):
         in_features=text_embed_dim,
         hidden_size=dim,
         act_fn="gelu_tanh",
+        dtype=jnp.float32 if text_embedder_dtype is None else text_embedder_dtype,
+        weights_dtype=jnp.float32 if text_embedder_weights_dtype is None else text_embedder_weights_dtype,
+        precision=text_embedder_precision,
         sharding=sharding,
     )
 
@@ -1563,6 +1611,7 @@ class WanFeedForward(nnx.Module):
         precision=precision,
         kernel_init=nnx.initializers.xavier_uniform(),
         kernel_metadata=param_metadata(sharding, "ffn_proj_out_kernel", ("mlp", "embed")),
+        bias_metadata=param_metadata(sharding, "ffn_proj_out_bias", ("embed",)),
     )
 
   def conditional_named_scope(self, name: str):

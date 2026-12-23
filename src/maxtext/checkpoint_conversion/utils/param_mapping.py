@@ -6240,6 +6240,139 @@ class LINGBOT_VA_HF_TO_MAXTEXT:
     return mapping, hooks
 
 
+class LINGBOT_HF_TO_MAXTEXT:  # pylint: disable=invalid-name
+  """Parameter mappings and transform hooks for LingBot-World (`lingbot-world-fast`, `lingbot-world-base-cam`).
+
+  `transformer` / `transformer_2` map native `WanModelFast` safetensors weights to `LingBotModel`;
+  `vae` and `text_encoder` delegate directly to `WAN2_1_HF_TO_MAXTEXT`.
+  """
+
+  COMPONENTS = {
+      "transformer": "maxtext.m3.models.lingbot.transformer_lingbot.LingBotModel",
+      "transformer_2": "maxtext.m3.models.lingbot.transformer_lingbot.LingBotModel",
+      "vae": "maxtext.m3.models.wan.autoencoder_kl_wan.AutoencoderKLWan",
+      "text_encoder": "maxtext.m3.models.wan.text_encoder_wan.UMT5EncoderModel",
+  }
+  FP32_PARAM_KEYWORDS = (
+      "norm",
+      "time_embedder",
+      "time_proj",
+      "modulation",
+      "head-head",
+  )
+
+  @staticmethod
+  def param_mapping(component, hf_config, scan_layers=False):
+    """Returns `{maxtext_key: hf_key | [hf_key per layer]}` for one component."""
+    return LINGBOT_HF_TO_MAXTEXT._build(component, hf_config, scan_layers)[0]
+
+  @staticmethod
+  def hook_fns(component, hf_config, scan_layers=False):
+    """Returns `{maxtext_key: hook(weight, target_shape)}` for one component."""
+    return LINGBOT_HF_TO_MAXTEXT._build(component, hf_config, scan_layers)[1]
+
+  @staticmethod
+  def param_dtype(component, maxtext_key, weights_dtype):
+    """Storage dtype of a converted param: transformer experts -> `weights_dtype` except FP32_PARAM_KEYWORDS."""
+    if component not in ("transformer", "transformer_2"):
+      return None
+    keep_fp32 = any(k in maxtext_key.lower() for k in LINGBOT_HF_TO_MAXTEXT.FP32_PARAM_KEYWORDS)
+    return np.dtype(np.float32) if keep_fp32 else np.dtype(jnp.dtype(weights_dtype))
+
+  @staticmethod
+  def _build(component, hf_config, scan_layers):
+    """Builds `(param_mapping, hook_fns)` for `component`."""
+    cfg = hf_config.to_dict() if hasattr(hf_config, "to_dict") else hf_config
+    if component in ("vae", "text_encoder"):
+      return (
+          WAN2_1_HF_TO_MAXTEXT.param_mapping(component, cfg, scan_layers),
+          WAN2_1_HF_TO_MAXTEXT.hook_fns(component, cfg, scan_layers),
+      )
+    if component not in ("transformer", "transformer_2"):
+      raise ValueError(f"Unsupported LingBot component: {component!r}")
+
+    mapping, hooks = {}, {}
+
+    def transpose(x, target_shape):
+      del target_shape
+      return np.swapaxes(x, 0, 1)
+
+    def conv(x, target_shape):
+      del target_shape
+      if x.ndim < 3:
+        raise ValueError(f"conv hook expects at least 3D kernel, got shape {x.shape}")
+      return np.transpose(x, (*range(2, x.ndim), 1, 0))
+
+    def add(mt_key, hf_key, hook=None):
+      mapping[mt_key] = hf_key
+      if hook is not None:
+        hooks[mt_key] = hook
+
+    # 1. Top-level patch / camera / text / time stems & final head (21 keys).
+    add("patch_embedding-kernel", "patch_embedding.weight", conv)
+    add("patch_embedding-bias", "patch_embedding.bias")
+    add("patch_embedding_wancamctrl-kernel", "patch_embedding_wancamctrl.weight", transpose)
+    add("patch_embedding_wancamctrl-bias", "patch_embedding_wancamctrl.bias")
+    add("c2ws_hidden_states_layer1-kernel", "c2ws_hidden_states_layer1.weight", transpose)
+    add("c2ws_hidden_states_layer1-bias", "c2ws_hidden_states_layer1.bias")
+    add("c2ws_hidden_states_layer2-kernel", "c2ws_hidden_states_layer2.weight", transpose)
+    add("c2ws_hidden_states_layer2-bias", "c2ws_hidden_states_layer2.bias")
+    for mt, hf in (
+        ("condition_embedder-text_embedder-linear_1", "text_embedding.0"),
+        ("condition_embedder-text_embedder-linear_2", "text_embedding.2"),
+        ("condition_embedder-time_embedder-linear_1", "time_embedding.0"),
+        ("condition_embedder-time_embedder-linear_2", "time_embedding.2"),
+        ("condition_embedder-time_proj", "time_projection.1"),
+    ):
+      add(f"{mt}-kernel", f"{hf}.weight", transpose)
+      add(f"{mt}-bias", f"{hf}.bias")
+    add("head-head-kernel", "head.head.weight", transpose)
+    add("head-head-bias", "head.head.bias")
+    add("head-modulation", "head.modulation")
+
+    # 2. Transformer blocks (35 keys per layer -> 1,400 keys for 40 layers, 1,421 total).
+    num_layers = int(cfg.get("num_layers", 40))
+
+    def add_block_linear(mt_prefix, hf_tmpl):
+      if scan_layers:
+        add(f"{mt_prefix}-kernel", [hf_tmpl.format(i=i) + ".weight" for i in range(num_layers)], transpose)
+        add(f"{mt_prefix}-bias", [hf_tmpl.format(i=i) + ".bias" for i in range(num_layers)])
+      else:
+        for i in range(num_layers):
+          add(f"blocks-{i}-{mt_prefix[7:]}-kernel", hf_tmpl.format(i=i) + ".weight", transpose)
+          add(f"blocks-{i}-{mt_prefix[7:]}-bias", hf_tmpl.format(i=i) + ".bias")
+
+    def add_block_param(mt_suffix, hf_tmpl, hook=None):
+      if scan_layers:
+        add(f"blocks-{mt_suffix}", [hf_tmpl.format(i=i) for i in range(num_layers)], hook)
+      else:
+        for i in range(num_layers):
+          add(f"blocks-{i}-{mt_suffix}", hf_tmpl.format(i=i), hook)
+
+    for proj in ("q", "k", "v", "o"):
+      add_block_linear(f"blocks-self_attn-{proj}", f"blocks.{{i}}.self_attn.{proj}")
+      add_block_linear(f"blocks-cross_attn-{proj}", f"blocks.{{i}}.cross_attn.{proj}")
+
+    add_block_param("self_attn-norm_q-scale", "blocks.{i}.self_attn.norm_q.weight")
+    add_block_param("self_attn-norm_k-scale", "blocks.{i}.self_attn.norm_k.weight")
+    add_block_param("cross_attn-norm_q-scale", "blocks.{i}.cross_attn.norm_q.weight")
+    add_block_param("cross_attn-norm_k-scale", "blocks.{i}.cross_attn.norm_k.weight")
+
+    add_block_param("norm3-layer_norm-scale", "blocks.{i}.norm3.weight")
+    add_block_param("norm3-layer_norm-bias", "blocks.{i}.norm3.bias")
+
+    add_block_linear("blocks-ffn-act_fn-proj", "blocks.{i}.ffn.0")
+    add_block_linear("blocks-ffn-proj_out", "blocks.{i}.ffn.2")
+
+    add_block_linear("blocks-cam_injector_layer1", "blocks.{i}.cam_injector_layer1")
+    add_block_linear("blocks-cam_injector_layer2", "blocks.{i}.cam_injector_layer2")
+    add_block_linear("blocks-cam_scale_layer", "blocks.{i}.cam_scale_layer")
+    add_block_linear("blocks-cam_shift_layer", "blocks.{i}.cam_shift_layer")
+
+    add_block_param("modulation", "blocks.{i}.modulation")
+    return mapping, hooks
+
+
 def _qwen3_8_flash_next_hf_config_dict(config):
   """Returns the HF config as a dict, accepting a `PreTrainedConfig` (e.g. `HF_MODEL_CONFIGS[...]`) or a dict."""
   if hasattr(config, "to_dict"):
