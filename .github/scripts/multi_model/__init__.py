@@ -21,6 +21,8 @@ the deterministic pieces around those model calls:
 - `schema`: the findings, cross-check, and merge formats, parsed strictly from model output.
 - `validator`: diff parsing, line and evidence checks, de-duplication against open bot threads, and sanitizing.
 - `combiner`: the untrusted data sections of the cross-check and merge prompts, and the merge rules.
+- `poster`: renders the final review and posts it as one COMMENT review, once per workflow run.
+- `cli`: the subcommands that the workflow runs between model steps.
 
 Standard library only. Run the tests from the repository root with:
 
