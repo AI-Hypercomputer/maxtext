@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798001001238,
+  "lastUpdate": 1798015315815,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -96134,6 +96134,133 @@ window.BENCHMARK_DATA = {
           {
             "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
             "value": 0.124959,
+            "unit": "sec"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Shuning Jin",
+            "username": "shuningjin",
+            "email": "shuningjin@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "c0f770a8eea1fc3e05f078ad973acbbfa1e74a17",
+          "message": "MoE EP ragged all-to-all: Use ragged_gather and block-split permute\n\n# Description\n\n## Problem\n\n- **SparseCore sort/unsort bottleneck:** `a2a_ragged_sort` backward and `a2a_ragged_unsort` forward previously called `ragged_gather_reduce` with `reduce_group_size=1` for a 1-to-1 permutation, casting through float32 and balancing less evenly across SparseCores than `ragged_gather`.\n- **`local_permute` overhead on the A2A receive path:** Building per-row local expert IDs with `jnp.repeat` over the full dispatch buffer introduced an expensive repeat op.\n- **Out-of-bounds AQT scale lookup on padding rows:** In `jax_ragged_dot_gmm`, padding rows carry `expert_assignments == local_expert_size`, which indexes `kernel.scale` out of bounds without `mode=\"clip\"`.\n\n## Changes\n\n- **`ragged_sort.py`:** Replace `ragged_gather_reduce` with 1-to-1 `ragged_gather` in `a2a_ragged_sort` backward and `a2a_ragged_unsort` forward (bf16-native, balanced across SparseCores), wire `enforce_gather_fallback` through all four fwd/bwd paths, and zero padded rows. Add `prefix_only=False` to `a2a_ragged_sort` so non-prefix callers gather over `[0, n)` in backward and mask rows where `idx_inv >= valid_end`.\n- **`layers/moe.py`:** Replace `jnp.repeat` in `local_permute` (`is_offset=False`) with a cumsum and scatter-add block-split indicator, pass `prefix_only=not is_offset` to `a2a_ragged_sort`, and add `mode=\"clip\"` to the AQT scale lookup in `jax_ragged_dot_gmm`. Rebases on PR #6872's uninitialized dispatch-buffer and `fwd_unwritten` handling.\n- **Tests:** Add `moe_a2a_ragged_sort_tpu_test.py` covering block-split `local_permute`, 1-to-1 sort/unsort parity (including `prefix_only`, `valid_end=0`, and non-prefix backward), OOB AQT scale clipping, and 8-device TPU A2A-vs-RoE and NaN-empty dispatch-tail parity. Update `ragged_gather_reduce_spmem_cap_test.py` (PR #6670) to pass `enforce_gather_fallback=True`.\n\n# Tests\n\n- `ragged_gather_reduce_spmem_cap_test.py` (CPU, OSS scratch export): 9 passed (22 subtests).\n- `moe_combine_test.py` (CPU): 7 passed.\n- `m3/granitemoe_test.py` (CPU): 16/16 shards passed.\n- `moe_a2a_ragged_sort_tpu_test.py` (4-chip / 8-device v7x): 13 passed, 0 failed (94.8s).\n- `pre-commit` (`codespell`, `pylint`, `pyink`): passed.\n\n## End-to-end test\n\n- **Setup:** Qwen3.5-35B-A3B on 64 v7x chips with `EP=8` on the ragged all-to-all (`use_ring_of_experts=False`) path.\n- **Step-time (20 steps):** TPU step time improved from 22,502 ms to 15,505 ms (-31.1%), bundling `num_moe_token_chunks` 1 -> 2 and SparseCore `ragged_all_to_all` offload alongside these changes (15,020 ms with `gdn_states=device`).\n- **Convergence (3,001-step BF16 run):** `eval@3000 = 2.6911` (4-ev -0.024%, tr100 +0.009%, 0 overflows) vs. BF16 Ring of Experts baseline (`eval@3000 = 2.6892`).\n\n# Checklist\n\nBefore submitting this PR, please make sure (put X in square brackets):\n- [x] I have performed a self-review of my code. For an optional AI review, add the `gemini-review` label.\n- [x] I have necessary comments in my code, particularly in hard-to-understand areas.\n- [x] I have run end-to-end tests and provided workload links above if applicable.\n- [x] I have made or will make corresponding changes to the doc if needed, including adding new documentation pages to the relevant Table of Contents (toctree directive) as explained in [our documentation](https://maxtext.readthedocs.io/en/latest/development.html#adding-new-documentation-files).\n\nPiperOrigin-RevId: 1051375774",
+          "timestamp": "2026-12-23T07:38:46Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/c0f770a8eea1fc3e05f078ad973acbbfa1e74a17"
+        },
+        "date": 1798015314817,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 229.10099999999994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 42,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 263.392,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 81,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1678.857,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 153,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 149.0619999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 15,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 283.23099999999994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 188,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 1969.009,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 596,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1453.2849999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 153,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 412.97300000000007,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 188,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 2102.4810000000007,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 642,
+            "unit": "count"
+          },
+          {
+            "name": "TPU-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.186722,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU-POST-TRAINING-INTEGRATION TrainSFTFullSizeModelTest.test_qwen3_4b_sft_trains Step Time",
+            "value": 0.2041517545003444,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.09933,
             "unit": "sec"
           }
         ]
