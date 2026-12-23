@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798015315815,
+  "lastUpdate": 1798029937372,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -96261,6 +96261,133 @@ window.BENCHMARK_DATA = {
           {
             "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
             "value": 0.09933,
+            "unit": "sec"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Shuning Jin",
+            "username": "shuningjin",
+            "email": "shuningjin@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "2316395d5d729d4eaae7e50ea5d7b4d8b03163e0",
+          "message": "MoE GMM v2: Fuse per-row DLHS scales and partial_sum\n\n# Description\n\nReduces routed-MoE activation and activation-gradient quantization overhead by folding per-row scales and `partial_sum` into Tokamax `gmm_v2` backward input-gradient (DLHS) execution (openxla/tokamax#2255), removing separate post-kernel multiply and add ops.\n\n**Scope:** Applicable when `use_tokamax_gmm=true`, `use_gmm_v2=true`, `moe_accumulate_wi_dlhs=true`, and `prefuse_moe_weights=false` (regardless of `moe_quantize_token_all_gather`). Activates when the backward gradient or forward token input carries a per-row scale (scalar-only cases already use #5501):\n\n- Backward gradient: dynamic per-row calibration (for example, `fp8_full` with `absmax` and default `qwix_disable_channelwise_axes=false`).\n- Forward token input: pre-quantized per-row `QArray` (for example, `moe_quantize_token_all_gather=true`), multiplied with the gradient scale when both exist.\n\n## Changes\n\n- **Fold per-row scales into the kernel:** In the Tokamax v2 DLHS dispatch path, multiply scalar and per-row scales in `float32` into shape `(M, 1)` and pass them with `partial_sum` (when set) to upstream Tokamax `gmm_v2`. Existing 2D, 3D, heuristic-tiling, and default-off paths remain unchanged.\n- **Fall back when unsupported:** Share the upstream capability check introduced in #7191 so older Tokamax builds keep the external multiply and add path. Empty inputs (`M == 0`), non-row scales, and `tail_chunks=True` take the same fallback.\n- **Preserve in-VMEM weight dequantization:** Skip scale fusion (including scalar and `M == 1` scales, while still allowing `partial_sum` fusion when no scales are present) when an `Fp8SteWeight` with `vmem_dlhs=True` qualifies for `rhs_contract_scale` (#7189). Upstream `gmm_v2` rejects combining both, so fusing here would otherwise force dense weight dequantization.\n- **Docs and tests:** Update descriptions for `moe_accumulate_wi_dlhs` and `qwix_disable_channelwise_axes`, and add CPU dispatch and TPU parity tests with compiled HLO fusion checks.\n\n# Tests\n\n- `tests/unit/megablox_upstream_tokamax_test.py` (CPU): 85 passed, 0 skipped, 0 failed (21 new cases).\n- `tests/unit/megablox_upstream_tokamax_test.py` (v7x and v6e): 43 passed, 0 skipped, 0 failed on each (7 new cases).\n- End-to-end / op-level timing: No isolated run for this change; verified with the unit, TPU parity, and compiled HLO checks above.\n\n# Checklist\n\nBefore submitting this PR, please make sure (put X in square brackets):\n- [x] I have performed a self-review of my code. For an optional AI review, add the `gemini-review` label.\n- [x] I have necessary comments in my code, particularly in hard-to-understand areas.\n- [x] I have run end-to-end tests and provided workload links above if applicable.\n- [x] I have made or will make corresponding changes to the doc if needed, including adding new documentation pages to the relevant Table of Contents (toctree directive) as explained in [our documentation](https://maxtext.readthedocs.io/en/latest/development.html#adding-new-documentation-files).\n\nPiperOrigin-RevId: 1051484362",
+          "timestamp": "2026-12-23T11:08:24Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/2316395d5d729d4eaae7e50ea5d7b4d8b03163e0"
+        },
+        "date": 1798029936379,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 231.39099999999993,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 42,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 263.6269999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 81,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1691.176,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 153,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 153.4329999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 15,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 281.651,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 188,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 2002.1439999999989,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 659,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1481.354,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 153,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 408.5910000000002,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 188,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 2131.764,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 706,
+            "unit": "count"
+          },
+          {
+            "name": "TPU-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.19455,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU-POST-TRAINING-INTEGRATION TrainSFTFullSizeModelTest.test_qwen3_4b_sft_trains Step Time",
+            "value": 0.20424642047146335,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.110297,
             "unit": "sec"
           }
         ]
