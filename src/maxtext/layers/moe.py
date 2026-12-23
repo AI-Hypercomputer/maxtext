@@ -1763,7 +1763,9 @@ def _all_gather_quantized_payload(
   """
   spec = _parse_a2a_quant_method(method, qtype)
   if spec is None or spec.scaling not in ("rowwise", "fixed"):
-    raise ValueError(f"Unsupported method: {method!r}. Supported: {A2A_QUANT_SUPPORTED}.")
+    raise ValueError(
+        f"Unsupported method: {method!r}. Supported: '', 'rowwise[@e4m3|@e5m2]', 'fixed,<bound>[@e4m3|@e5m2]'."
+    )
   static = spec.scaling == "fixed"
   token_axes = tuple(range(x.ndim - num_feature_axes))
   axis_norm = axis % x.ndim
@@ -2050,25 +2052,28 @@ _A2A_QUANT_FORMATS = dict(zip(A2A_QUANT_FORMATS, (jnp.float8_e4m3fn, jnp.float8_
 
 
 class A2aQuantSpec(NamedTuple):
-  """A parsed EP ragged all-to-all quantization method `<scaling>[@<format>]`.
+  """A parsed EP ragged all-to-all quantization method `<scaling>[,<arg>][@<format>]`.
 
   Attributes:
-    scaling: 'rowwise' (dynamic absmax scale per row) or 'fixed' (static per-tensor scale `bound / qmax`).
+    scaling: 'rowwise' (dynamic absmax scale per row), 'block' (dynamic absmax scale per row and run of `block_size`
+      contiguous features), or 'fixed' (static per-tensor scale `bound / qmax`).
     qtype: FP8 wire dtype of the values.
     bound: 'fixed' only: values are clipped to [-bound, bound].
+    block_size: 'block' only: positive integer number of contiguous features sharing one f32 scale.
   """
 
   scaling: str
   qtype: jnp.dtype
   bound: float | None = None
+  block_size: int | None = None
 
 
 def _parse_a2a_quant_method(method: str, default_qtype: jnp.dtype) -> A2aQuantSpec | None:
   """Parses a ragged all-to-all quantization method; returns None for '' (unquantized).
 
   Args:
-    method: '' or `<scaling>[@<format>]`, with scaling 'rowwise' or 'fixed,<bound>' (bound > 0) and format 'e4m3'
-      or 'e5m2'.
+    method: '' or `<scaling>[,<arg>][@<format>]`, with scaling 'rowwise', 'block,<size>' (positive integer block size),
+      or 'fixed,<bound>' (bound > 0) and format 'e4m3' or 'e5m2'.
     default_qtype: Wire dtype when the '@<format>' suffix is omitted.
 
   Returns:
@@ -2080,26 +2085,50 @@ def _parse_a2a_quant_method(method: str, default_qtype: jnp.dtype) -> A2aQuantSp
   if not method:
     return None
   try:
-    scaling, bound, fmt = parse_a2a_quant_method(method)
+    scaling, param, fmt = parse_a2a_quant_method(method)
   except ValueError as e:
     raise ValueError(
         f"Unsupported ragged all-to-all quantization method: {method!r}. Supported: {A2A_QUANT_SUPPORTED}."
     ) from e
-  return A2aQuantSpec(scaling, _A2A_QUANT_FORMATS[fmt] if fmt else default_qtype, bound)
+  qtype = _A2A_QUANT_FORMATS[fmt] if fmt else default_qtype
+  if scaling == "block":
+    assert isinstance(param, int)
+    return A2aQuantSpec(scaling, qtype, block_size=param)
+  return A2aQuantSpec(scaling, qtype, bound=param)
 
 
 def _a2a_quantize_rows(x: jax.Array, spec: A2aQuantSpec) -> tuple[jax.Array, jax.Array]:
   """Quantizes [rows, features] `x` in f32 math.
 
   Returns:
-    (qvalue, scale): `spec.qtype` values of `x`'s shape and the f32 scale: [rows, 1] ('rowwise') or the static
-    [1, 1] scale ('fixed').
+    (qvalue, scale): `spec.qtype` values of `x`'s shape and the f32 scale: [rows, 1] ('rowwise'),
+    [rows, features // block_size] ('block'), or the static [1, 1] scale ('fixed').
   """
   x_f32 = x.astype(jnp.float32)
   if spec.scaling == "fixed":
     # Same quantizer as the 'fixed' branch of `_all_gather_quantized_payload`: values beyond the bound saturate.
     x_q = qpl.quantize(x_f32, qtype=spec.qtype, channelwise_axes=(), calibration_method=f"fixed,{spec.bound}")
     return x_q.qvalue, x_q.scale
+  if spec.scaling == "block":
+    rows, features = x.shape
+    block = spec.block_size
+    if block is None or block <= 0:
+      raise ValueError(f"'block' ragged all-to-all quantization requires a positive block_size, got {block!r}.")
+    if features % block:
+      raise ValueError(
+          f"'block,{block}' ragged all-to-all quantization needs features ({features}) divisible by {block}."
+      )
+    num_blocks = features // block
+    # All-zero blocks get scale 1 (qwix guards tiny scales), so they stay 0 and never produce NaN.
+    x_q = qpl.quantize(
+        x_f32.reshape(rows, num_blocks, block),
+        qtype=spec.qtype,
+        channelwise_axes=(0, 1),
+        calibration_method="absmax",
+    )
+    return x_q.qvalue.reshape(rows, features), x_q.scale.reshape(rows, num_blocks)
+  if spec.scaling != "rowwise":
+    raise ValueError(f"Unsupported ragged all-to-all scaling: {spec.scaling!r}.")
   # All-zero rows get scale 1 (qwix guards tiny scales), so they stay 0 and never produce NaN.
   x_q = qpl.quantize(x_f32, qtype=spec.qtype, channelwise_axes=(0,), calibration_method="absmax")
   return x_q.qvalue, x_q.scale
@@ -2110,26 +2139,31 @@ _RA2A_3D_MIN_ALIGN = 1024  # 8 sublanes * 128 lanes -> full (8, 128) tiles witho
 _RA2A_UNWRITTEN_MODES = ("caller", "none", "prefix", "segments")
 
 
+def _match_vma(arr: jax.Array, prototype: jax.Array) -> jax.Array:
+  """Promotes `arr`'s manual axis types to match `prototype` under `shard_map(check_vma=True)`."""
+  want = getattr(jax.typeof(prototype), "mat", None)
+  have = getattr(jax.typeof(arr), "mat", None)
+  if want is None or have is None:
+    return arr
+  missing_varying = tuple(sorted(want.varying - have.varying))
+  if missing_varying:
+    arr = jax.lax.pcast(arr, missing_varying, to="varying")
+  for ax in sorted(want.reduced - have.reduced):
+    arr = jax.lax.pcast(arr, ax, to="reduced")
+  for ax in sorted(want.unreduced - have.unreduced):
+    if ax not in jax.typeof(arr).mat.varying:
+      arr = jax.lax.pcast(arr, ax, to="varying")
+    arr = jax.lax.pcast(arr, ax, to="unreduced")
+  return arr
+
+
 def _empty_like(prototype: jax.Array, *, shape=None, dtype=None) -> jax.Array:
   """Returns `jax.lax.empty` matching `prototype`'s manual axis types under `shard_map(check_vma=True)`."""
   out = jax.lax.empty(
       prototype.shape if shape is None else shape,
       prototype.dtype if dtype is None else dtype,
   )
-  want = getattr(jax.typeof(prototype), "mat", None)
-  have = getattr(jax.typeof(out), "mat", None)
-  if want is None or have is None:
-    return out
-  missing_varying = tuple(sorted(want.varying - have.varying))
-  if missing_varying:
-    out = jax.lax.pcast(out, missing_varying, to="varying")
-  for ax in sorted(want.reduced - have.reduced):
-    out = jax.lax.pcast(out, ax, to="reduced")
-  for ax in sorted(want.unreduced - have.unreduced):
-    if ax not in jax.typeof(out).mat.varying:
-      out = jax.lax.pcast(out, ax, to="varying")
-    out = jax.lax.pcast(out, ax, to="unreduced")
-  return out
+  return _match_vma(out, prototype)
 
 
 def _can_tile_ra2a_3d(x: jax.Array, *, quantized: bool = False) -> bool:
@@ -2170,7 +2204,30 @@ def _apply_unwritten_mask(
 
 def _a2a_dequantize_rows(qvalue: jax.Array, scale: jax.Array, dtype: jnp.dtype) -> jax.Array:
   """Inverse of `_a2a_quantize_rows`: values times their f32 scale, cast to `dtype`."""
-  return (qvalue.astype(jnp.float32) * scale).astype(dtype)
+  if scale.ndim == 0 or scale.shape[-1] == 1:
+    return (qvalue.astype(jnp.float32) * scale).astype(dtype)
+  rows, features = qvalue.shape
+  num_blocks = scale.shape[-1]
+  if features % num_blocks:
+    raise ValueError(f"Features ({features}) must be divisible by num_blocks ({num_blocks}).")
+  values = qvalue.astype(jnp.float32).reshape(rows, num_blocks, features // num_blocks)
+  return (values * scale[..., None]).reshape(rows, features).astype(dtype)
+
+
+def _a2a_pack_rows(qvalue: jax.Array, scale: jax.Array) -> jax.Array:
+  """Packs FP8 values [rows, H] and f32 scales [rows, nb] into one uint8 [rows, H + 4 * nb] wire row (bit exact)."""
+  rows = qvalue.shape[0]
+  value_bytes = jax.lax.bitcast_convert_type(qvalue, jnp.uint8)
+  scale_bytes = jax.lax.bitcast_convert_type(scale.astype(jnp.float32), jnp.uint8).reshape(rows, -1)
+  return jnp.concatenate([value_bytes, scale_bytes], axis=1)
+
+
+def _a2a_unpack_rows(packed: jax.Array, features: int, qtype: jnp.dtype) -> tuple[jax.Array, jax.Array]:
+  """Inverse of `_a2a_pack_rows`; returns (values [rows, features] in `qtype`, f32 scales [rows, nb])."""
+  rows = packed.shape[0]
+  qvalue = jax.lax.bitcast_convert_type(packed[:, :features], qtype)
+  scale = jax.lax.bitcast_convert_type(packed[:, features:].reshape(rows, -1, 4), jnp.float32)
+  return qvalue, scale
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(3,))
@@ -2245,6 +2302,7 @@ def _ra2a_maybe_quantized(
     unwritten_mode: Literal["caller", "none", "prefix", "segments"] = "caller",
     local_out_offsets: jax.Array | None = None,
     out_vma_proto: jax.Array | None = None,
+    pack_scales: bool = False,
 ) -> jax.Array:
   """One ragged all-to-all wire of [rows, features] `x`: plain if `spec` is None, else FP8 values and f32 scales.
 
@@ -2254,7 +2312,10 @@ def _ra2a_maybe_quantized(
 
   The quantized wire sends `x` as `spec.qtype` values and dequantizes them to `x.dtype` on the receiver:
     'fixed': one ragged all-to-all of the values; the static scale is known on both sides.
-    'rowwise': a second ragged all-to-all of the f32 scales on the same offsets.
+    'rowwise' / 'block', `pack_scales` False (default): a second ragged all-to-all of the f32 scales on the same
+      offsets (`[rows]` for one scale/row, `[rows, num_blocks]` otherwise).
+    'rowwise' / 'block', `pack_scales` True: the f32 scale bytes are appended to each row's value bytes, and one
+      uint8 ragged all-to-all (`[rows, H + 4 * num_blocks]`) moves both.
 
   `unwritten_mode` controls rows that receive no data:
     'caller': plain wire keeps `output` as-is; quantized wire zero-initializes its receive buffers.
@@ -2270,6 +2331,7 @@ def _ra2a_maybe_quantized(
     local_out_offsets: Per-source write offsets on this receiver, required when `unwritten_mode='segments'`.
     out_vma_proto: Optional array whose manual axis types the receiver buffer should match when
       `unwritten_mode != 'caller'` (defaults to `x`; used in backward to preserve the primal operand's VMA).
+    pack_scales: Whether to pack the f32 scales into the value rows as a single uint8 collective.
   """
   if unwritten_mode not in _RA2A_UNWRITTEN_MODES:
     raise ValueError(f"Unsupported unwritten_mode: {unwritten_mode!r}.")
@@ -2286,6 +2348,12 @@ def _ra2a_maybe_quantized(
   )
   out_rows = output.shape[0]
   vma_proto = x if out_vma_proto is None else out_vma_proto
+
+  def ra2a_into(operand: jax.Array, buf: jax.Array) -> jax.Array:
+    # JAX <= 0.12.0.1 drops `operand`'s VMA in ragged_all_to_all abstract eval; match `vma_proto` on the receive
+    # buffer so an unvarying caller buffer under check_vma=True does not insert pvary/psum_invariant in backward.
+    return ra2a(operand, _match_vma(buf, vma_proto))
+
   if spec is None:
     if _can_tile_ra2a_3d(x, quantized=False):
       d = x.shape[1]
@@ -2296,16 +2364,29 @@ def _ra2a_maybe_quantized(
           if unwritten_mode == "caller"
           else _empty_like(vma_proto, shape=out_shape, dtype=x.dtype)
       )
-      y = ra2a(x.reshape(in_shape), buf).reshape((out_rows, d))
+      y = ra2a_into(x.reshape(in_shape), buf).reshape((out_rows, d))
     else:
       buf = output if unwritten_mode == "caller" else _empty_like(vma_proto, shape=output.shape, dtype=x.dtype)
-      y = ra2a(x, buf)
+      y = ra2a_into(x, buf)
     return _apply_unwritten_mask(y, recv_sizes, unwritten_mode, local_out_offsets)
 
   if x.ndim != 2:
     raise ValueError(f"Quantized ragged all-to-all expects [rows, features] operands, got {x.shape}.")
   d = x.shape[1]
   qvalue, scale = _a2a_quantize_rows(x, spec)
+  if pack_scales and spec.scaling != "fixed":
+    packed = _a2a_pack_rows(qvalue, scale)
+    packed_shape = (out_rows, packed.shape[1])
+    packed_buf = (
+        jnp.zeros_like(output, dtype=jnp.uint8, shape=packed_shape)
+        if unwritten_mode == "caller"
+        else _empty_like(vma_proto, shape=packed_shape, dtype=jnp.uint8)
+    )
+    received = ra2a_into(packed, packed_buf)
+    recv_qvalue, recv_scale = _a2a_unpack_rows(received, d, spec.qtype)
+    y = _a2a_dequantize_rows(recv_qvalue, recv_scale, x.dtype)
+    return _apply_unwritten_mask(y, recv_sizes, unwritten_mode, local_out_offsets)
+
   use_3d = _can_tile_ra2a_3d(x, quantized=True)
   if use_3d:
     qvalue_wire = qvalue.reshape((x.shape[0], d // _RA2A_3D_TILE_LANES, _RA2A_3D_TILE_LANES))
@@ -2314,31 +2395,41 @@ def _ra2a_maybe_quantized(
     qvalue_wire = qvalue
     q_out_shape = (out_rows, d)
 
-  # zeros_like keeps the VMA of `output` for 'caller'; non-'caller' modes use _empty_like and mask in 2D.
+  # zeros_like preserves `output`'s VMA before ra2a_into promotes it; non-'caller' modes use _empty_like and mask in 2D.
   q_buf = (
       jnp.zeros_like(output, dtype=spec.qtype, shape=q_out_shape)
       if unwritten_mode == "caller"
       else _empty_like(vma_proto, shape=q_out_shape, dtype=spec.qtype)
   )
-  recv_qvalue = ra2a(qvalue_wire, q_buf)
+  recv_qvalue = ra2a_into(qvalue_wire, q_buf)
   if spec.scaling == "fixed":
     y = _a2a_dequantize_rows(recv_qvalue, scale, x.dtype)
   else:
+    num_blocks = scale.shape[1]
+    # A single f32 scale per row is sent as [rows], multi-block scales as [rows, num_blocks]. XLA:TPU pads each row
+    # to a (1, 128) f32 tile (512 B/row) for any num_blocks <= 128, matching rowwise's 512 B/row scale tile without
+    # bitcast/pad.
+    scale_shape = (out_rows,) if num_blocks == 1 else (out_rows, num_blocks)
     scale_buf = (
-        jnp.zeros_like(output, dtype=jnp.float32, shape=(out_rows,))
+        jnp.zeros_like(output, dtype=jnp.float32, shape=scale_shape)
         if unwritten_mode == "caller"
-        else _empty_like(vma_proto, shape=(out_rows,), dtype=jnp.float32)
+        else _empty_like(vma_proto, shape=scale_shape, dtype=jnp.float32)
     )
-    # One f32 scale per row, sent as [rows].
-    recv_scale = ra2a(scale.reshape(-1), scale_buf)
-    scale_bcast = recv_scale[:, None, None] if use_3d else recv_scale[:, None]
-    y = _a2a_dequantize_rows(recv_qvalue, scale_bcast, x.dtype)
+    recv_scale = ra2a_into(scale.reshape((scale.shape[0], *scale_shape[1:])), scale_buf)
+    if use_3d and num_blocks == 1:
+      y = _a2a_dequantize_rows(recv_qvalue, recv_scale[:, None, None], x.dtype)
+    elif use_3d and num_blocks == d // _RA2A_3D_TILE_LANES:
+      y = _a2a_dequantize_rows(recv_qvalue, recv_scale[:, :, None], x.dtype)
+    else:
+      recv_qvalue_2d = recv_qvalue.reshape((out_rows, d)) if use_3d else recv_qvalue
+      y = _a2a_dequantize_rows(recv_qvalue_2d, recv_scale.reshape((out_rows, num_blocks)), x.dtype)
+      use_3d = False
   if use_3d:
     y = y.reshape((out_rows, d))
   return _apply_unwritten_mask(y, recv_sizes, unwritten_mode, local_out_offsets)
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(6, 7, 8, 9, 10, 11, 12))
+@functools.partial(jax.custom_vjp, nondiff_argnums=(6, 7, 8, 9, 10, 11, 12, 13))
 def _ragged_all_to_all_vjp(
     x: jax.Array,
     output: jax.Array,
@@ -2353,6 +2444,7 @@ def _ragged_all_to_all_vjp(
     has_rev_routing: bool,
     fwd_unwritten: str,
     bwd_unwritten: str,
+    pack_scales: bool = False,
 ) -> jax.Array:
   """custom_vjp core of `_quantized_ragged_all_to_all`; `operand_rows` is `x.shape[0]`."""
   del rev_routing, bwd_local_out_offsets, bwd_method, operand_rows, has_rev_routing, bwd_unwritten
@@ -2368,6 +2460,7 @@ def _ragged_all_to_all_vjp(
       _parse_a2a_quant_method(fwd_method, jnp.float8_e4m3fn),
       unwritten_mode=fwd_unwritten,
       local_out_offsets=fwd_local_out_offsets if fwd_unwritten == "segments" else None,
+      pack_scales=pack_scales,
   )
 
 
@@ -2385,6 +2478,7 @@ def _ragged_all_to_all_vjp_fwd(
     has_rev_routing,
     fwd_unwritten,
     bwd_unwritten,
+    pack_scales,
 ):
   """Custom VJP forward pass: keeps only the integer routing as residuals."""
   y = _ragged_all_to_all_vjp(
@@ -2401,6 +2495,7 @@ def _ragged_all_to_all_vjp_fwd(
       has_rev_routing,
       fwd_unwritten,
       bwd_unwritten,
+      pack_scales,
   )
   # Carry a 0-element prototype so backward matches x's manual axis types even when `output` differs (e.g. replicated batch).
   x_vma_proto = _empty_like(x, shape=(0,), dtype=x.dtype)
@@ -2415,6 +2510,7 @@ def _ragged_all_to_all_vjp_bwd(
     has_rev_routing,
     fwd_unwritten,
     bwd_unwritten,
+    pack_scales,
     res,
     g,
 ):
@@ -2451,6 +2547,7 @@ def _ragged_all_to_all_vjp_bwd(
       unwritten_mode=bwd_unwritten,
       local_out_offsets=bwd_local_out_offsets if bwd_unwritten == "segments" else None,
       out_vma_proto=x_vma_proto,
+      pack_scales=pack_scales,
   )
   return dx, None, None, None, None, None
 
@@ -2469,6 +2566,7 @@ def _quantized_ragged_all_to_all_vjp(
     fwd_method: str,
     bwd_method: str,
     operand_rows: int,
+    pack_scales: bool = False,
 ) -> jax.Array:
   """Backward-compatible 10-arg `custom_vjp` wrapper around `_ragged_all_to_all_vjp`."""
   routing = (input_offsets, send_sizes, output_offsets, recv_sizes)
@@ -2486,6 +2584,7 @@ def _quantized_ragged_all_to_all_vjp(
       False,
       "caller",
       "caller",
+      pack_scales,
   )
 
 
@@ -2505,18 +2604,19 @@ def _quantized_ragged_all_to_all(
     bwd_unwritten: Literal["caller", "none", "prefix", "segments"] = "caller",
     fwd_local_out_offsets: jax.Array | None = None,
     bwd_local_out_offsets: jax.Array | None = None,
+    pack_scales: bool = False,
 ) -> jax.Array:
   """`jax.lax.ragged_all_to_all` with optional FP8 wire quantization, 3D tiling, and unwritten-row masking.
 
   Args:
     x, output, input_offsets, send_sizes, output_offsets, recv_sizes, axis_name: As in `jax.lax.ragged_all_to_all`.
       `output` gets no cotangent under the custom VJP.
-    fwd_method: Quantization of the forward wire (`x`): '' or `<scaling>[@<format>]` (see `_parse_a2a_quant_method`);
-      the format defaults to E4M3. With 'fixed,<bound>' the backward passes the cotangent through unmasked (a plain
-      straight-through estimator): unlike qwix's `clip_gradient_to_calibration`, it does not zero the gradient of
-      forward-saturated elements.
+    fwd_method: Quantization of the forward wire (`x`): '' or `<scaling>[,<arg>][@<format>]` (see
+      `_parse_a2a_quant_method`); the format defaults to E4M3. With 'fixed,<bound>' the backward passes the cotangent
+      through unmasked (a plain straight-through estimator): unlike qwix's `clip_gradient_to_calibration`, it does not
+      zero the gradient of forward-saturated elements.
     bwd_method: Quantization of the backward wire (the cotangent of the result, sent back along the reversed routes):
-      '' or `<scaling>[@<format>]` as for `fwd_method`; the format defaults to E5M2. With 'fixed,<bound>' the
+      '' or `<scaling>[,<arg>][@<format>]` as for `fwd_method`; the format defaults to E5M2. With 'fixed,<bound>' the
       cotangent is clipped to [-bound, bound] (values beyond it saturate) and sent with the static scale bound / qmax.
     rev_routing: Optional precomputed `(input_offsets, send_sizes, output_offsets, recv_sizes)` for the reverse
       backward collective, avoiding backward `all_to_all` offset exchanges.
@@ -2525,6 +2625,8 @@ def _quantized_ragged_all_to_all(
     bwd_unwritten: Same as `fwd_unwritten`, applied to the backward receive buffer.
     fwd_local_out_offsets: Per-source write offsets on this receiver, required when `fwd_unwritten='segments'`.
     bwd_local_out_offsets: Per-source write offsets on the backward receiver, required when `bwd_unwritten='segments'`.
+    pack_scales: Whether to pack dynamic f32 scales with FP8 values into a single uint8 collective (see
+      `_ra2a_maybe_quantized`).
 
   Returns:
     The received rows in `x.dtype`.
@@ -2575,6 +2677,7 @@ def _quantized_ragged_all_to_all(
       has_rev_routing,
       fwd_unwritten,
       bwd_unwritten,
+      pack_scales,
   )
 
 
@@ -2967,7 +3070,9 @@ def _ep_combine_bwd_all_gather_sc(
   if spec is None:
     return _ep_all_gather_sc(g, axis_name, mesh=mesh, core_id=core_id, axis=scatter_dimension, tiled=tiled)
   if spec.scaling not in ("rowwise", "fixed"):
-    raise ValueError(f"Unsupported method: {bwd_method!r}. Supported: {A2A_QUANT_SUPPORTED}.")
+    raise ValueError(
+        f"Unsupported method: {bwd_method!r}. Supported: '', 'rowwise[@e4m3|@e5m2]', 'fixed,<bound>[@e4m3|@e5m2]'."
+    )
   num_feature_axes = g.ndim - 2
   static = spec.scaling == "fixed"
   token_axes = tuple(range(g.ndim - num_feature_axes))
@@ -6627,6 +6732,7 @@ class RoutedMoE(nnx.Module):
               fwd_unwritten=fwd_unwritten,
               bwd_unwritten=bwd_unwritten,
               bwd_local_out_offsets=input_offsets if ragged_buffer_factor > 0.0 else None,
+              pack_scales=self.config.moe_quantize_a2a_pack_scales,
           )
           if getattr(self.config, "log_required_ragged_buffer_factor", False):
             required_rbf = self.required_ragged_buffer_factor(
@@ -7006,6 +7112,7 @@ class RoutedMoE(nnx.Module):
           axis_name=self._expert_parallelism_name,
           fwd_method=self.config.moe_quantize_combine_fwd_method,
           bwd_method="" if self.config.use_ring_of_experts else self.config.moe_quantize_combine_bwd_method,
+          pack_scales=self.config.moe_quantize_a2a_pack_scales,
       )
       if is_batch_sharded_by_expert:
         # locally unpermute back to the original order

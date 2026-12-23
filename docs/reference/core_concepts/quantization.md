@@ -295,9 +295,11 @@ All four flags default to `""` (unquantized BF16):
 Each flag accepts `"<scaling>[@e4m3|@e5m2]"`:
 
 - `rowwise`: Dynamic per-token f32 `absmax` scaling. Sends two `ragged_all_to_all` collectives on the same routing offsets—FP8 values (`[rows, H]`) and per-token f32 scales (`[rows]`).
+- `block,<size>`: Dynamic per-token, per-block f32 `absmax` scaling over contiguous runs of `<size>` features (`use_ring_of_experts=False` only; `<size>` must be a positive integer dividing the wire width—`expert_input_dim` for dispatch legs 1/4, `expert_input_dim // tp` for combine legs 2/3). Sends FP8 values (`[rows, H]`) and per-block f32 scales (`[rows, H // <size>]`, or `[rows]` when `H == <size>`) by default (`moe_quantize_a2a_pack_scales=false`). Setting `moe_quantize_a2a_pack_scales=true` packs the dynamic `rowwise` / `block,<size>` scales into a single `uint8` `ragged_all_to_all` (`[rows, H + 4 * nb]`).
 - `fixed,<bound>`: Static scaling (`scale = bound / qmax`, clipping inputs to `[-bound, bound]`). Sends a single FP8 `ragged_all_to_all` (`[rows, H]`) with no dynamic reduction and no scale collective. Bounds must be positive finite floats tuned per leg. Backward-leg bounds (legs 3 and 4, and the Ring of Experts combine backward) are absolute cotangent magnitudes that depend on loss normalization (global batch size, sequence length and `gradient_accumulation_steps`; manual gradient accumulation differentiates the unnormalized `xent_sum`, scaling cotangents by the token count per step), so retune them when those change. With E5M2 (about 30 binades of normal range), generous backward bounds lose almost no precision while avoiding silent clipping.
 
 ### Requirements
 
 - `use_ring_of_experts=False` for `moe_quantize_dispatch_bwd_method` (under `use_ring_of_experts=True`, `moe_quantize_dispatch_fwd_method` and `moe_quantize_combine_fwd_method` support `rowwise` / `rowwise@e4m3`, and `moe_quantize_combine_bwd_method` supports `rowwise` and `fixed,<bound>` with the same optional `@<format>`).
+- `use_ring_of_experts=False`, `enable_batch_split=False`, and `use_batch_split_schedule=False` for `block,<size>` and `moe_quantize_a2a_pack_scales=true`.
 - `sparse_matmul=True` and `te_moe_block=False`.

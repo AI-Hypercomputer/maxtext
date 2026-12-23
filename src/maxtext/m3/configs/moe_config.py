@@ -50,6 +50,7 @@ _UNSUPPORTED_BOOL_OFF_MOE_FIELDS: tuple[str, ...] = (
     "moe_pin_sparse_core_fsdp_all_gathers",
     "moe_pin_sparse_core_fsdp_all_gathers_fwd_only",
     "moe_quantize_token_all_gather",
+    "moe_quantize_a2a_pack_scales",
     "moe_accumulate_chunk_wgrad",
     "moe_accumulate_wi_dlhs",
     "moe_gmm_v2_dlhs_transpose_rhs",
