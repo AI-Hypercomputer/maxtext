@@ -19,10 +19,13 @@ from collections.abc import Callable, Mapping, Sequence
 import dataclasses
 import hashlib
 import importlib
+import inspect
 import sys
 from typing import Any
 from etils import epath
+import jax
 import jax.numpy as jnp
+from maxtext.m3.core.interfaces import CausalLM, CausalLMOutput
 import numpy as np
 
 # Deterministic golden batch corpus spanning English prose, code/JSON/LaTeX math,
@@ -736,12 +739,52 @@ def load_golden_npz(path: str | epath.Path) -> dict[str, object]:
     return out
 
 
+def _extract_causal_lm_prefill_outputs(model: CausalLM, toks: jax.Array, *, return_aux: bool) -> tuple[Any, Any]:
+  """Dispatches a `CausalLM` model for prefill logits and optional routing/indexer aux."""
+  if return_aux and hasattr(model, "forward_with_details"):
+    sig = inspect.signature(model.forward_with_details)
+    if "return_aux" in sig.parameters:
+      res = model.forward_with_details(toks, return_aux=True)
+    else:
+      res = model.forward_with_details(toks)
+  elif return_aux and hasattr(model, "forward_with_aux"):
+    res = model.forward_with_aux(toks, return_aux=True)
+  else:
+    res = model(toks)
+
+  if isinstance(res, CausalLMOutput):
+    logits = res.logits
+    aux = (res.aux_metrics or None) if return_aux else None
+  elif isinstance(res, tuple) and len(res) == 2:
+    logits, aux = res
+  elif hasattr(res, "logits"):
+    logits = res.logits
+    aux = getattr(res, "aux", None)
+    if (
+        return_aux
+        and getattr(res, "top_k_indices", None) is not None
+        and (aux is None or (isinstance(aux, Mapping) and "router_indices" not in aux and "layer_aux" not in aux))
+    ):
+      aux = {**(aux if isinstance(aux, Mapping) else {}), "router_indices": res.top_k_indices}
+  else:
+    logits, aux = res, None
+
+  if logits is None:
+    raise ValueError(f"{type(model).__name__} returned None logits in extract_model_prefill_outputs.")
+  return logits, aux
+
+
 def extract_model_prefill_outputs(model: Any, tokens: np.ndarray, *, return_aux: bool = True) -> dict[str, Any]:
   """Executes prefill forward pass and extracts logits and optional routing/indexer aux."""
   toks, out = jnp.asarray(tokens, dtype=jnp.int32), {"tokens": np.asarray(tokens, dtype=np.int64)}
-  res = model(toks, return_aux=True) if return_aux else model(toks)
-  is_pair = return_aux and isinstance(res, tuple) and len(res) == 2
-  logits, aux = res if is_pair else (res[0] if isinstance(res, (tuple, list)) else res, None)
+  if isinstance(model, CausalLM):
+    logits, aux = _extract_causal_lm_prefill_outputs(model, toks, return_aux=return_aux)
+  else:
+    res = model(toks, return_aux=True) if return_aux else model(toks)
+    is_pair = return_aux and isinstance(res, tuple) and len(res) == 2
+    logits, aux = res if is_pair else (res[0] if isinstance(res, (tuple, list)) else res, None)
+    if logits is None:
+      raise ValueError("Model returned None logits in extract_model_prefill_outputs.")
   out["logits"] = np.asarray(logits, dtype=np.float32)
   if aux is not None:
     layer_auxes = aux["layer_aux"] if isinstance(aux, Mapping) and "layer_aux" in aux else aux

@@ -587,7 +587,7 @@ class SequenceShardingTest(absltest.TestCase):
       mesh = create_mesh(ici={"fsdp": 2, "expert": 2}, devices=self.devices)
       model = m3_models.create_model(cfg_epcp, mesh, rngs=nnx.Rngs(0))
       with jax.set_mesh(mesh):
-        out = model(tokens)
+        out = model(tokens).logits
       self.assertEqual(out.shape, (2, 32, cfg_epcp.vocab_size))
     self.assertGreater(mocked_moe.call_count, 0)
     for call in mocked_moe.call_args_list:

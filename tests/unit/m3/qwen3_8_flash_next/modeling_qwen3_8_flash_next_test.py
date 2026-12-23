@@ -43,13 +43,17 @@ import jax
 import jax.numpy as jnp
 from maxtext.configs import pyconfig  # pylint: disable=no-name-in-module
 from maxtext.m3 import models as m3_models
-from maxtext.m3.infra import quantization as m3_quantization  # pylint: disable=no-name-in-module
+from maxtext.m3.configs.moe_config import MoEConfig
 from maxtext.m3.core import sharding as m3_sharding  # pylint: disable=no-name-in-module
+from maxtext.m3.core.interfaces import CausalLM, CausalLMOutput
+from maxtext.m3.infra import quantization as m3_quantization  # pylint: disable=no-name-in-module
 from maxtext.m3.infra import remat as m3_remat  # pylint: disable=no-name-in-module
 from maxtext.m3.models.qwen3_8_flash_next import modeling_qwen3_8_flash_next  # pylint: disable=no-name-in-module
 from maxtext.utils import globals as maxtext_globals  # pylint: disable=no-name-in-module
+from maxtext.utils.vocabulary_tiling import vocab_tiling_nnx_loss
 from tests.utils import m3_test_utils
 import numpy as np
+import optax
 import pytest
 
 torch: Any
@@ -3781,7 +3785,7 @@ def _jit_forward(**call_kwargs):
   The backbone tests run 4-8 layer GDN + MoE + QSA models; eager calls dispatch every op separately (minutes per
   forward on CPU), while a jitted forward compiles once per model graph.
   """
-  return nnx.jit(lambda m, t, p, s: m(t, decoder_positions=p, decoder_segment_ids=s, **call_kwargs))
+  return nnx.jit(lambda m, t, p, s: m.forward_with_details(t, decoder_positions=p, decoder_segment_ids=s, **call_kwargs))
 
 
 @pytest.mark.cpu_only
@@ -4355,10 +4359,14 @@ class Qwen3_8MTPLossTest(_SingleDeviceMeshTestCase):
     model = modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(cfg, rngs=nnx.Rngs(params=0))
     self.assertIsNotNone(model.mtp)
     tokens = jax.random.randint(jax.random.PRNGKey(3), (2, 8), 0, 128)
-    self.assertEqual(model(tokens, return_mtp=False).shape, (2, 8, 128))
-    logits, mtp_logits = model(tokens, return_mtp=True)
+    out = model(tokens)
+    self.assertIsNotNone(out.logits)
+    assert out.logits is not None
+    self.assertEqual(out.logits.shape, (2, 8, 128))
+    self.assertEqual(model.forward_with_details(tokens, return_mtp=False).shape, (2, 8, 128))
+    logits, mtp_logits = model.forward_with_details(tokens, return_mtp=True)
     self.assertEqual((logits.shape, mtp_logits.shape), ((2, 8, 128), (2, 8, 128)))
-    logits_aux, aux_dict = model(tokens, return_mtp=True, return_aux=True)
+    logits_aux, aux_dict = model.forward_with_details(tokens, return_mtp=True, return_aux=True)
     self.assertEqual(logits_aux.shape, (2, 8, 128))
     self.assertTrue({"layer_aux", "mtp_logits", "mtp_aux"}.issubset(aux_dict))
     self.assertIn("router_probs", aux_dict["mtp_aux"])
@@ -4496,7 +4504,7 @@ class Qwen3_8MTPLossTest(_SingleDeviceMeshTestCase):
     model = modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(cfg, rngs=nnx.Rngs(params=0))
     toks = jnp.array([[10, 20, 30, 40]], dtype=jnp.int32)
     seg_ids = jnp.array([[1, 1, 2, 0]], dtype=jnp.int32)
-    logits, mtp_logits = model(toks, decoder_segment_ids=seg_ids, return_mtp=True)
+    logits, mtp_logits = model.forward_with_details(toks, decoder_segment_ids=seg_ids, return_mtp=True)
     self.assertEqual(logits.shape, (1, 4, 128))
     self.assertEqual(mtp_logits.shape, (1, 4, 128))
     same_seg = (seg_ids != 0) & (seg_ids == jnp.pad(seg_ids[:, 1:], ((0, 0), (0, 1))))
@@ -4511,7 +4519,7 @@ class Qwen3_8MTPLossTest(_SingleDeviceMeshTestCase):
     model = modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(_create_mini_config(), rngs=nnx.Rngs(params=0))
     toks = jnp.array([[1, 2, 3, 4]], dtype=jnp.int32)
     with self.assertRaises(ValueError):
-      model(toks, return_mtp=True, return_hidden_states=True)
+      model.forward_with_details(toks, return_mtp=True, return_hidden_states=True)
 
     block = modeling_qwen3_8_flash_next.Qwen3_8MTPBlock(_create_mini_config(), rngs=nnx.Rngs(params=0))
     with self.assertRaises(ValueError):
@@ -4581,7 +4589,7 @@ class Qwen3_8MTPLossTest(_SingleDeviceMeshTestCase):
       eff_mask = tgt_mask * (seg_ids != 0).astype(jnp.float32)
       mtp_m = tgt_mask[:, 1:] * ((seg_ids[:, :-1] == seg_ids[:, 1:]) & (seg_ids[:, :-1] != 0)).astype(jnp.float32)
       mtp_aux_mask = jnp.pad(mtp_m, ((0, 0), (0, 1)))
-      _, compact_aux = model(
+      _, compact_aux = model.forward_with_details(
           inp,
           None,
           seg_ids,
@@ -4602,7 +4610,7 @@ class Qwen3_8MTPLossTest(_SingleDeviceMeshTestCase):
         self.assertEqual(layer_stat["router_prob_sum"].shape, (cfg.num_experts,))
 
       def _legacy_loss(m):
-        out = m(inp, None, seg_ids, return_aux=True, return_mtp=use_mtp, compact_router_aux=False)
+        out = m.forward_with_details(inp, None, seg_ids, return_aux=True, return_mtp=use_mtp, compact_router_aux=False)
         logits, aux = out[0], out[1]
         p_loss = modeling_qwen3_8_flash_next.cross_entropy_loss(logits, tgt, mask=eff_mask)
         r_loss = modeling_qwen3_8_flash_next.router_load_balancing_loss(
@@ -4743,7 +4751,8 @@ class Qwen3_8MTPLossTest(_SingleDeviceMeshTestCase):
         ex_args = m3_quantization.example_inputs(qcfg)
         qmodel = m3_quantization.maybe_quantize(model, qcfg, *ex_args)
         toks = jnp.ones((1, 16), dtype=jnp.int32)
-        logits = qmodel(toks)
+        logits = qmodel(toks).logits
+        self.assertIsNotNone(logits)
         self.assertEqual(logits.shape, (1, 16, cfg.vocab_size))
 
   def test_legacy_qwix_maybe_quantize_model_skips_model_submodules(self):
@@ -4769,38 +4778,46 @@ class Qwen3_8MTPLossTest(_SingleDeviceMeshTestCase):
       self.assertIn("ple_embedding", skip_rule.module_path)
       qmodel = legacy_quantizations.maybe_quantize_model(model, cfg)
       toks = jnp.ones((1, 16), dtype=jnp.int32)
-      logits = qmodel(toks)
+      logits = qmodel(toks).logits
+      self.assertIsNotNone(logits)
       self.assertEqual(logits.shape, (1, 16, cfg.vocab_size))
 
   def test_defer_lm_head_to_loss_opt_in_and_distillation_safety(self):
-    """Default __call__ always returns logits; defer_lm_head_to_loss=True skips lm_head across all call modes."""
+    """Default __call__ always returns logits; return_logits=False skips lm_head across CausalLM and detail modes."""
     cfg = _create_mini_config()
     model = modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(cfg, rngs=nnx.Rngs(params=0))
+    self.assertIsInstance(model, CausalLM)
     self.assertTrue(getattr(model, "SUPPORTS_DEFER_LM_HEAD_TO_LOSS", False))
     toks = jax.random.randint(jax.random.PRNGKey(9), (2, 8), 0, cfg.vocab_size)
     pos = jnp.broadcast_to(jnp.arange(8, dtype=jnp.int32), (2, 8))
 
-    logits = model(toks, pos, decoder_target_tokens=toks)
-    self.assertIsInstance(logits, jax.Array)
+    out = model(toks, pos, targets=toks)
+    self.assertIsNotNone(out.logits)
+    assert out.logits is not None
+    logits = out.logits
     self.assertEqual(logits.shape, (2, 8, cfg.vocab_size))
 
-    deferred = model(toks, pos, decoder_target_tokens=toks, defer_lm_head_to_loss=True)
-    self.assertIsInstance(deferred, jax.Array)
-    self.assertEqual(deferred.shape, (2, 8, cfg.emb_dim))
-    reprojected = model.lm_head(deferred)
+    deferred_out = model(toks, pos, targets=toks, return_logits=False)
+    self.assertIsNone(deferred_out.logits)
+    self.assertIsNotNone(deferred_out.hidden_states)
+    assert deferred_out.hidden_states is not None
+    self.assertEqual(deferred_out.hidden_states.shape, (2, 8, cfg.emb_dim))
+    reprojected = model.apply_output_head(deferred_out.hidden_states)
+    reprojected_2d = model.apply_output_head(deferred_out.hidden_states.reshape(-1, cfg.emb_dim)).reshape(logits.shape)
     np.testing.assert_allclose(np.array(reprojected), np.array(logits), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.array(reprojected_2d), np.array(logits), rtol=1e-5, atol=1e-5)
 
-    # Also verify defer_lm_head_to_loss=True skips lm_head when return_aux / return_hidden_states / return_mtp are set.
-    def_aux_h, _ = model(toks, pos, return_aux=True, defer_lm_head_to_loss=True)
+    # Also verify return_logits=False skips lm_head when return_aux / return_hidden_states / return_mtp are set.
+    def_aux_h, _ = model.forward_with_details(toks, pos, return_aux=True, return_logits=False)
     self.assertEqual(def_aux_h.shape, (2, 8, cfg.emb_dim))
     np.testing.assert_allclose(np.array(model.lm_head(def_aux_h)), np.array(logits), rtol=1e-5, atol=1e-5)
 
-    def_hs_h, _ = model(toks, pos, return_hidden_states=True, defer_lm_head_to_loss=True)
+    def_hs_h, _ = model.forward_with_details(toks, pos, return_hidden_states=True, return_logits=False)
     self.assertEqual(def_hs_h.shape, (2, 8, cfg.emb_dim))
     np.testing.assert_allclose(np.array(model.lm_head(def_hs_h)), np.array(logits), rtol=1e-5, atol=1e-5)
 
-    logits_mtp, mtp_logits = model(toks, pos, return_mtp=True)
-    def_mtp_h, def_mtp_out = model(toks, pos, return_mtp=True, defer_lm_head_to_loss=True)
+    logits_mtp, mtp_logits = model.forward_with_details(toks, pos, return_mtp=True)
+    def_mtp_h, def_mtp_out = model.forward_with_details(toks, pos, return_mtp=True, return_logits=False)
     self.assertEqual(def_mtp_h.shape, (2, 8, cfg.emb_dim))
     self.assertEqual(def_mtp_out.shape, (2, 8, cfg.emb_dim))
     np.testing.assert_allclose(np.array(model.lm_head(def_mtp_h)), np.array(logits_mtp), rtol=1e-5, atol=1e-5)
@@ -4903,7 +4920,6 @@ class Qwen3_8MTPLossTest(_SingleDeviceMeshTestCase):
       self.skipTest("tokamax.linear_softmax_cross_entropy_loss is not available.")
 
     from maxtext.configs import types as config_types  # pylint: disable=import-outside-toplevel
-    from maxtext.m3.configs.moe_config import MoEConfig  # pylint: disable=import-outside-toplevel
     from maxtext.m3.configs.training_config import (  # pylint: disable=import-outside-toplevel
         TrainingConfig,
         TransformConfig,
@@ -4971,6 +4987,124 @@ class Qwen3_8MTPLossTest(_SingleDeviceMeshTestCase):
           qmodel, ("decoder/first_cycle/gdn_0/linear_attn/in_proj_qkv",), jnp.float8_e4m3fn, *ex_args
       )
       self.assertGreater(quant_counts["decoder/first_cycle/gdn_0/linear_attn/in_proj_qkv"], 0)
+
+
+@pytest.mark.cpu_only
+class Qwen3_8CausalLMContractTest(absltest.TestCase):  # pylint: disable=invalid-name
+  """Verifies `Qwen3_8FlashNextModel` `trainable_mask`, aux-loss invariance, guards, and tiled head grads."""
+
+  def test_causal_lm_contract_masks_guards_and_vocab_tiling_grads(self):
+    mesh = m3_sharding.create_mesh(devices=jax.devices()[:1])
+    cfg = m3_test_utils.tiny_model_config("qwen3.8-flash-next", compute_dtype="float32", param_dtype="float32")
+    moe = MoEConfig(kernel="ragged_dot") if cfg.uses_moe_executor() else None
+    model = m3_models.create_model(cfg, mesh, moe=moe, rngs=nnx.Rngs(0))
+    assert isinstance(model, modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel)
+    vocab_size = int(cfg.vocab_size)
+
+    # 1. `trainable_mask` freezes decoder & MTP `*.self_attn.indexer.*` only.
+    params = nnx.state(model, nnx.Param)
+    mask = model.trainable_mask(params)
+    self.assertEqual(jax.tree.structure(mask), jax.tree.structure(params))
+    dec_indexer_flags, mtp_indexer_flags, other_attn_flags, other_flags = [], [], [], []
+    for path, is_trainable in jax.tree_util.tree_leaves_with_path(mask):
+      self.assertIsInstance(is_trainable, bool)
+      key = jax.tree_util.keystr(path, simple=True, separator=".")
+      if ".self_attn.indexer." in f".{key}":
+        if key.startswith("decoder."):
+          dec_indexer_flags.append(is_trainable)
+        elif key.startswith("mtp.layers_0.self_attn.indexer."):
+          mtp_indexer_flags.append(is_trainable)
+        else:
+          self.fail(f"Unexpected indexer parameter path outside decoder/mtp.layers_0: {key}")
+      elif ".self_attn." in f".{key}":
+        other_attn_flags.append(is_trainable)
+      else:
+        other_flags.append(is_trainable)
+    self.assertNotEmpty(dec_indexer_flags)
+    self.assertNotEmpty(mtp_indexer_flags)
+    self.assertNotEmpty(other_attn_flags)
+    self.assertNotEmpty(other_flags)
+    self.assertFalse(any(dec_indexer_flags))
+    self.assertFalse(any(mtp_indexer_flags))
+    self.assertTrue(all(other_attn_flags))
+    self.assertTrue(all(other_flags))
+
+    # 2. `moe_lb_loss` is invariant to target `weights` while `mtp_loss` responds, and unsupported inputs fail fast.
+    inputs = jax.random.randint(jax.random.key(7), (2, 8), 1, vocab_size, dtype=jnp.int32)
+    targets = jnp.roll(inputs, shift=-1, axis=-1)
+    positions = jnp.broadcast_to(jnp.arange(8, dtype=jnp.int32), (2, 8))
+    segment_ids = jnp.ones((2, 8), dtype=jnp.int32)
+    full_weights = jnp.ones((2, 8), dtype=jnp.float32)
+    prompt_masked_weights = jnp.array([[0, 0, 0, 0, 1, 1, 1, 1], [0, 0, 0, 0, 0, 0, 0, 0]], dtype=jnp.float32)
+
+    @nnx.jit
+    def _run_forward(m: CausalLM, w: jax.Array) -> CausalLMOutput:
+      return m(inputs, positions, segment_ids, targets=targets, weights=w, return_logits=False)
+
+    with jax.set_mesh(mesh):
+      out_full = _run_forward(model, full_weights)
+      out_masked = _run_forward(model, prompt_masked_weights)
+    self.assertIsNone(out_full.logits)
+    self.assertIsNone(out_masked.logits)
+    assert out_full.aux_loss is not None
+    self.assertTrue(bool(jnp.isfinite(out_full.aux_loss)))
+    self.assertGreater(float(out_full.aux_metrics["moe_lb_loss"]), 0.0)
+    self.assertNotAlmostEqual(
+        float(out_masked.aux_metrics["mtp_loss"]), float(out_full.aux_metrics["mtp_loss"]), places=4
+    )
+    np.testing.assert_allclose(
+        np.asarray(out_masked.aux_metrics["moe_lb_loss"]),
+        np.asarray(out_full.aux_metrics["moe_lb_loss"]),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    with self.assertRaisesRegex(ValueError, "multimodal extras"):
+      model(inputs, positions, segment_ids, extras={"images": jnp.zeros((2, 1))})
+    with self.assertRaisesRegex(NotImplementedError, "num_vocab_tiling"):
+      model(
+          inputs,
+          positions,
+          segment_ids,
+          targets=targets,
+          return_logits=False,
+          train_cfg=SimpleNamespace(use_tokamax_linear_ce=False, num_vocab_tiling=2),
+      )
+    with self.assertRaises(TypeError):
+      model(inputs, positions, segment_ids, return_aux=True)  # type: ignore[call-arg]
+    with self.assertRaises(TypeError):
+      model(inputs, positions, segment_ids, defer_lm_head_to_loss=True)  # type: ignore[call-arg]
+
+    # 3. Untied `lm_head` gets exact non-zero gradients under `vocab_tiling_nnx_loss`.
+    with jax.set_mesh(mesh):
+      model.mesh = mesh
+      tiling_cfg = m3_test_utils.tiny_config("qwen3-0.6b", vocab_size=vocab_size, num_vocab_tiling=2)
+      r_inputs = inputs[:1]
+      r_targets = targets[:1]
+      r_pos = positions[:1]
+      r_seg = jnp.array([[1, 1, 1, 1, 1, 1, 1, 0]], dtype=jnp.int32)
+      r_data = {"targets": r_targets, "targets_segmentation": r_seg}
+      r_gd, r_params, r_rest = nnx.split(model, nnx.Param, ...)
+
+      def _untiled_ce(p):
+        m = nnx.merge(r_gd, p, r_rest)
+        logits = m(r_inputs, r_pos, r_seg, return_logits=True).logits
+        assert logits is not None
+        ce = optax.softmax_cross_entropy_with_integer_labels(logits.astype(jnp.float32), r_targets)
+        return jnp.sum(ce * (r_seg != 0).astype(jnp.float32))
+
+      def _tiled_ce(p):
+        m = nnx.merge(r_gd, p, r_rest)
+        hidden = m(r_inputs, r_pos, r_seg, return_logits=False).hidden_states
+        total_loss, _ = vocab_tiling_nnx_loss(m, hidden, r_data, tiling_cfg, is_train=True)
+        return total_loss
+
+      val_u, grad_u = jax.jit(jax.value_and_grad(_untiled_ce))(r_params)
+      val_t, grad_t = jax.jit(jax.value_and_grad(_tiled_ce))(r_params)
+      np.testing.assert_allclose(float(val_t), float(val_u), rtol=1e-4, atol=1e-4)
+      head_u = nnx.to_pure_dict(grad_u)["lm_head"]["kernel"]
+      head_t = nnx.to_pure_dict(grad_t)["lm_head"]["kernel"]
+      self.assertGreater(float(jnp.max(jnp.abs(head_t))), 0.0)
+      np.testing.assert_allclose(np.asarray(head_t), np.asarray(head_u), rtol=1e-4, atol=1e-4)
 
 
 if __name__ == "__main__":

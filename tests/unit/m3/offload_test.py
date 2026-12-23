@@ -3276,7 +3276,7 @@ class SelectiveHostOffloadTest(parameterized.TestCase):
         )
 
       def _fwd_cb(mdl, pld):
-        return mdl(pld["inputs"], pld["inputs_position"], pld["inputs_segmentation"])
+        return mdl(pld["inputs"], pld["inputs_position"], pld["inputs_segmentation"]).logits
 
       def _compile_eval_and_fwd_hlos(eng):
         model_live = eng._live_model()  # pylint: disable=protected-access
