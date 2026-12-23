@@ -226,6 +226,35 @@ def make_batch_fn(
   if config.dataset_type == "lerobot":
     if action_shape is None:
       raise ValueError("dataset_type='lerobot' requires a video-action model with action_shape.")
+    sharding = NamedSharding(mesh, P(_BATCH_AXES))
+    num_procs = jax.process_count()
+    proc_idx = jax.process_index()
+    try:
+      import ml_dtypes  # pylint: disable=import-outside-toplevel
+
+      text_dtype = ml_dtypes.bfloat16
+    except ImportError:
+      text_dtype = np.float32
+    if num_procs > 1 and latent_shape[0] % num_procs == 0:
+      batches = lerobot_batches(
+          config.train_data_dir,
+          latent_shape[0] // num_procs,
+          seed + proc_idx * 100003,
+          obs_cam_keys=obs_cam_keys,
+          latent_frames=latent_shape[2],
+          text_len=text_shape[1],
+          action_dim=action_shape[1],
+          action_per_frame=action_shape[3],
+          used_action_ids=used_action_ids,
+          norm_stat=norm_stat,
+          text_dtype=text_dtype,
+      )
+
+      def to_global_local(_):
+        host = next(batches)
+        return {k: jax.make_array_from_process_local_data(sharding, v) for k, v in host.items()}
+
+      return to_global_local
     batches = lerobot_batches(
         config.train_data_dir,
         latent_shape[0],
@@ -237,6 +266,7 @@ def make_batch_fn(
         action_per_frame=action_shape[3],
         used_action_ids=used_action_ids,
         norm_stat=norm_stat,
+        text_dtype=text_dtype,
     )
   else:
     batches = tfrecord_batches(config.train_data_dir, latent_shape[0], seed)
