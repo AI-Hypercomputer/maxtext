@@ -5095,27 +5095,32 @@ class RoutedMoE(nnx.Module):
     # In this case the `input` data has been received from the batch shards and
     # needs to be reorganized in order of local Expert IDs.
     else:
-      base_indices = jnp.mod(jnp.arange(local_sizes.shape[0]), local_expert_size)
-      expert_indices = jnp.repeat(base_indices, local_sizes, total_repeat_length=inputs.shape[0])
+      exclusive_repeats = jnp.roll(local_sizes, shift=1).at[0].set(0)
+      scatter_indices = jnp.cumsum(exclusive_repeats)
+      block_split_indicators = jnp.zeros((inputs.shape[0],), dtype=jnp.int32).at[scatter_indices].add(1, mode="drop")
+      chunk_idx = jnp.cumsum(block_split_indicators) - 1
       valid_count = jnp.sum(local_group_size)
       expert_indices = jnp.where(
-          jnp.arange(inputs.shape[0]) < valid_count,
-          expert_indices,
+          jnp.arange(inputs.shape[0], dtype=jnp.int32) < valid_count,
+          jnp.mod(chunk_idx, local_expert_size),
           local_expert_size,
       )
 
     sorted_indices = jnp.argsort(expert_indices)
     if use_ragged_sort:
-      # Only the first `valid_end` rows of `inputs` carry actual tokens for
-      # this shard (`local_group_size.sum()`), the remainder is padding from
-      # the worst-case ragged buffer. Restricting the gather to that prefix
-      # makes both forward and backward proportional to the routed token count.
+      # `sorted_indices[:valid_end]` packs this shard's `local_group_size.sum()`
+      # valid rows into the output prefix (the remainder is padding). For
+      # `is_offset=False`, valid input rows also occupy `[0, valid_end)`, so
+      # `prefix_only=True` restricts both forward and backward gathers to
+      # `[0, valid_end)`. For `is_offset=True`, valid input rows can be
+      # non-prefix, so `prefix_only=False` gathers over `[0, n)` in backward.
       valid_end = jnp.sum(local_group_size).astype(jnp.int32)
       sorted_inputs = a2a_ragged_sort(
           inputs,
           sorted_indices,
           valid_end,
           use_single_sparsecore=use_single_sparsecore,
+          prefix_only=not is_offset,
       )
     else:
       sorted_inputs = _sort_activations(inputs, sorted_indices, use_custom_sort_vjp)
@@ -5475,7 +5480,7 @@ class RoutedMoE(nnx.Module):
         )
       if isinstance(kernel, aqt.QTensor):
         # Multiply outputs by the kernely scale
-        scales = jnp.take(kernel.scale[0].squeeze(), indices=expert_assignments, axis=0)
+        scales = jnp.take(kernel.scale[0].squeeze(), indices=expert_assignments, axis=0, mode="clip")
         if padding_amount > 0:
           scales = jax.lax.pad(
               scales,

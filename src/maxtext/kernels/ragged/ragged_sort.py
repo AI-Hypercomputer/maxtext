@@ -1088,6 +1088,7 @@ def a2a_ragged_sort(
     enforce_gather_fallback=False,
     enforce_gather_reduce_fallback=False,
     use_single_sparsecore=False,
+    prefix_only=False,
 ):
   """Ragged-gather variant for ``local_permute``.
 
@@ -1101,11 +1102,11 @@ def a2a_ragged_sort(
     ``out[i] = inputs[sort_indices[i]]`` for ``i in [0, valid_end)``;
     other rows are zero.
 
-  Backward (gather-reduce):
-    ``g_inputs[sort_indices[i]] += g_out[i]`` for ``i in [0, valid_end)``.
-    Because ``sort_indices`` is a permutation, each input row receives exactly
-    one contribution; we model this as a ``ragged_gather_reduce`` with
-    ``reduce_group_size=1`` along the inverse permutation.
+  Backward:
+    ``g_inputs[sort_indices[i]] = g_out[i]`` for ``i in [0, valid_end)``;
+    other rows are zero. Because ``sort_indices`` is a permutation, each input
+    row receives exactly one contribution, so we use ``ragged_gather`` along
+    the inverse permutation (bf16-native and balanced across SparseCores).
 
   Args:
     inputs: 2D ``[num_tokens, hidden]`` tensor whose valid rows live in the
@@ -1114,11 +1115,18 @@ def a2a_ragged_sort(
       ordering. Values at positions ``>= valid_end`` are ignored.
     valid_end: scalar ``int32`` indicating the exclusive end of the valid
       prefix.
+    prefix_only: static bool. When ``True``, caller guarantees that
+      ``sort_indices[:valid_end]`` is a permutation of ``[0, valid_end)``, so
+      backward only gathers ``[0, valid_end)``. When ``False``, backward
+      gathers over ``[0, num_tokens)`` and masks rows where
+      ``idx_inv >= valid_end`` so non-prefix valid rows receive exact
+      gradients.
 
   Returns:
     A 2D ``[num_tokens, hidden]`` tensor sorted by ``sort_indices`` over the
     valid prefix, with padded rows zeroed.
   """
+  del enforce_gather_reduce_fallback
 
   @jax.custom_vjp
   def _a2a_ragged_sort(inputs, sort_indices, valid_end):
@@ -1133,33 +1141,34 @@ def a2a_ragged_sort(
         sort_indices,
         start[None],
         end[None],
+        enforce_fallback=enforce_gather_fallback,
         use_single_sparsecore=use_single_sparsecore,
     )
     n = sort_indices.shape[0]
     valid_mask = jnp.arange(n) < end
-    out = jnp.where(valid_mask[:, None], out, 0.0)
+    out = jnp.where(valid_mask[:, None], out, jnp.zeros_like(out))
     res = (sort_indices, end, inputs.shape)
     return out, res
 
   @jax.named_scope("local-ragged-sort-bwd")
   def _a2a_ragged_sort_bwd(res, g_out):
     sort_indices, end, _ = res
+    start = jnp.int32(0)
     n = sort_indices.shape[0]
-    valid_rows_mask = jnp.arange(n) < end
-    # g_inputs[sort_indices[i]] += g_out[i], for i in [0, end). This is a
-    # ragged scatter-add, which we express as a gather-reduce along the inverse
-    # permutation: each input row j receives exactly one contribution from
-    # output row i where sort_indices[i] == j.
+    # g_inputs[sort_indices[i]] = g_out[i], for i in [0, end). Because
+    # sort_indices is a permutation, gather along the inverse permutation.
     idx_inv = jnp.argsort(sort_indices)
-    grad_inputs = ragged_gather_reduce(
+    gather_end = end if prefix_only else jnp.int32(n)
+    grad_inputs = ragged_gather(
         g_out,
         idx_inv,
-        topk_weights=jnp.ones((n,), dtype=jnp.float32),
-        valid_rows_mask=valid_rows_mask[idx_inv],
-        reduce_group_size=1,
-        enforce_fallback=enforce_gather_reduce_fallback,
+        start[None],
+        gather_end[None],
+        enforce_fallback=enforce_gather_fallback,
         use_single_sparsecore=use_single_sparsecore,
     )
+    valid_mask = (jnp.arange(n) < end) if prefix_only else (idx_inv < end)
+    grad_inputs = jnp.where(valid_mask[:, None], grad_inputs, jnp.zeros_like(grad_inputs))
     # custom_vjp must return one gradient per primal arg; valid_end is integer
     # and non-differentiable, so we return None for it.
     return grad_inputs, None, None
@@ -1199,6 +1208,7 @@ def a2a_ragged_unsort(
     A 2D ``[num_tokens, hidden]`` tensor with rows reordered by
     ``revert_indices`` over the valid prefix and zero elsewhere.
   """
+  del enforce_gather_reduce_fallback
 
   @jax.custom_vjp
   def _a2a_ragged_unsort(sorted_tokens, revert_indices, valid_end):
@@ -1209,16 +1219,16 @@ def a2a_ragged_unsort(
     start = jnp.int32(0)
     end = valid_end.astype(jnp.int32) if hasattr(valid_end, "astype") else jnp.int32(valid_end)
     n = revert_indices.shape[0]
-    valid_rows_mask = jnp.arange(n) < end
-    out = ragged_gather_reduce(
+    out = ragged_gather(
         sorted_tokens,
         revert_indices,
-        topk_weights=jnp.ones((n,), dtype=jnp.float32),
-        valid_rows_mask=valid_rows_mask,
-        reduce_group_size=1,
-        enforce_fallback=enforce_gather_reduce_fallback,
+        start[None],
+        end[None],
+        enforce_fallback=enforce_gather_fallback,
         use_single_sparsecore=use_single_sparsecore,
     )
+    valid_mask = jnp.arange(n) < end
+    out = jnp.where(valid_mask[:, None], out, jnp.zeros_like(out))
     res = (revert_indices, end, sorted_tokens.shape, start)
     return out, res
 
@@ -1234,6 +1244,7 @@ def a2a_ragged_unsort(
         idx_inv,
         start[None],
         end[None],
+        enforce_fallback=enforce_gather_fallback,
         use_single_sparsecore=use_single_sparsecore,
     )
     num_rows = sorted_tokens_shape[0]
