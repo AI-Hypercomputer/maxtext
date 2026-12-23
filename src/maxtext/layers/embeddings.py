@@ -233,10 +233,13 @@ def attend_on_embedding(
   # Expressing the transpose as dimension numbers keeps both consumers on one
   # cast and leaves the gradient in the table's own axis order. Under `auto`
   # this is a no-op -- XLA already folded the `.T` away.
+  # Cast to the configured activation dtype (matching `Embed.__call__`), not a
+  # literal bfloat16, so float32 runs do not round the embedding table before
+  # contracting. bfloat16 runs are unchanged.
   return jnp.einsum(
       "...e,ve->...v",
       query,
-      jnp.asarray(embedding_table, jnp.bfloat16),
+      jnp.asarray(embedding_table, config.dtype),
       preferred_element_type=attend_dtype,
       out_sharding=out_sharding,
   )

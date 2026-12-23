@@ -122,6 +122,22 @@ class EmbedTest(unittest.TestCase):
     self.assertEqual(got.shape, table.shape)
     np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-6)
 
+  def test_attend_on_embedding_preserves_float32_table(self):
+    """When `config.dtype` is float32, `attend_on_embedding` does not round the table through bfloat16."""
+    fp32_cfg = pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        run_name="test_fp32",
+        enable_checkpointing=False,
+        max_target_length=128,
+        dtype="float32",
+    )
+    table = jnp.full((8, 4), 1.0 + 1e-4, dtype=jnp.float32)
+    query = jnp.ones((1, 4), dtype=jnp.float32)
+    got = embeddings.attend_on_embedding(query, table, jnp.float32, fp32_cfg)
+    expected = jnp.dot(query, table.T)
+    np.testing.assert_allclose(got, expected, rtol=1e-6, atol=1e-6)
+    self.assertFalse(np.allclose(got, jnp.full_like(got, 4.0), atol=1e-5))
+
 
 class RotaryEmbeddingTest(unittest.TestCase):
   """Tests for RotaryEmbedding."""
