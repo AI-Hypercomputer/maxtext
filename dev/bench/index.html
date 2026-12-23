@@ -1105,6 +1105,7 @@
 
         const ARCHIVED_STALE_MS = 14 * 24 * 3600 * 1000; // >14 days behind newest dataset entry => archived
         const ALERT_RATIO = 1.15; // Matches alert-threshold: '115%' in track_performance.yml
+        const WARN_DELTA_PCT = 8; // Unified amber warning threshold for table chips and KPI summary
 
         const state = {
           rangeDays: 30, // 7, 14, 30, 90, 0 (All)
@@ -1431,7 +1432,7 @@
             cls = 'delta-flat';
           } else if (pct >= 15) {
             cls = 'delta-crit';
-          } else if (pct >= 6) {
+          } else if (pct >= WARN_DELTA_PCT) {
             cls = 'delta-warn';
           } else if (pct <= -4) {
             cls = 'delta-good';
@@ -1497,18 +1498,36 @@
           let yMax = maxV + (maxV - yMin || maxV * 0.1 || 1) * 0.12;
           if (yMax <= yMin) yMax = yMin + 1;
 
-          const xAt = i => (valid.length === 1 ? padL + plotW / 2 : padL + (i / (valid.length - 1)) * plotW);
+          // Pick clean, unit-consistent Y-axis ticks (all minutes when >= 10m, else clean seconds or integer counts)
+          const useMinUnit = unit === 'sec' && yMax >= 600;
+          const tickScale = useMinUnit ? 60 : 1;
+          const rawSpan = (yMax - yMin) / tickScale;
+          const niceSteps = [1, 2, 5, 10, 15, 20, 25, 30, 50, 60, 100, 150, 200, 250, 500, 1000];
+          const targetStep = rawSpan / 4;
+          let stepUnits = niceSteps.find(s => s >= targetStep) || Math.ceil(targetStep / 100) * 100;
+          if (stepUnits <= 0) stepUnits = 1;
+          const stepVal = stepUnits * tickScale;
+          yMin = yScaleMode === 'zero' ? 0 : Math.floor(yMin / stepVal) * stepVal;
+          yMax = Math.ceil(yMax / stepVal) * stepVal;
+          if (yMax <= yMin) yMax = yMin + stepVal;
+
+          // Time-proportional X-axis so multi-day CI outages are visually proportional to time elapsed
+          const firstMs = valid[0].pt.runMs;
+          const lastMs = valid[valid.length - 1].pt.runMs;
+          const timeSpanMs = lastMs - firstMs;
+          const xAt = i =>
+            valid.length === 1 || timeSpanMs <= 0
+              ? padL + plotW / 2
+              : padL + ((valid[i].pt.runMs - firstMs) / timeSpanMs) * plotW;
           const yAt = v => padT + plotH - ((v - yMin) / (yMax - yMin)) * plotH;
 
-          // Y gridlines (4 ticks)
-          const yTicks = 4;
+          // Y gridlines with consistent units
           let gridHtml = '';
-          for (let t = 0; t <= yTicks; t++) {
-            const tv = yMin + ((yMax - yMin) * t) / yTicks;
+          for (let tv = yMin; tv <= yMax + stepVal * 0.01; tv += stepVal) {
             const ty = yAt(tv);
             const label =
               unit === 'sec'
-                ? tv >= 600
+                ? useMinUnit
                   ? Math.round(tv / 60) + 'm'
                   : Math.round(tv) + 's'
                 : Math.round(tv).toString();
@@ -1531,11 +1550,9 @@
               '</text>';
           }
 
-          // X ticks (up to 6 evenly spaced)
-          const firstMs = valid[0].pt.runMs;
-          const lastMs = valid[valid.length - 1].pt.runMs;
-          const spanDays = Math.max(1, (lastMs - firstMs) / (24 * 3600 * 1000));
-          const xTickCount = Math.min(5, valid.length);
+          // X ticks (up to 5 evenly spaced in time)
+          const spanDays = Math.max(1, timeSpanMs / (24 * 3600 * 1000));
+          const xTickCount = valid.length === 1 || timeSpanMs <= 0 ? 1 : 5;
           let xAxisHtml = '';
           if (xTickCount === 1) {
             const tx = xAt(0);
@@ -1545,12 +1562,13 @@
               '" y="' +
               (H - 7) +
               '" text-anchor="middle" fill="#64748B" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">' +
-              esc(formatAxisDate(valid[0].pt.runMs, spanDays)) +
+              esc(formatAxisDate(firstMs, spanDays)) +
               '</text>';
           } else {
             for (let k = 0; k < xTickCount; k++) {
-              const vi = Math.round((k * (valid.length - 1)) / (xTickCount - 1));
-              const tx = xAt(vi);
+              const frac = k / (xTickCount - 1);
+              const tMs = firstMs + frac * timeSpanMs;
+              const tx = padL + frac * plotW;
               const anchor = k === 0 ? 'start' : k === xTickCount - 1 ? 'end' : 'middle';
               xAxisHtml +=
                 '<text x="' +
@@ -1560,7 +1578,7 @@
                 '" text-anchor="' +
                 anchor +
                 '" fill="#64748B" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">' +
-                esc(formatAxisDate(valid[vi].pt.runMs, spanDays)) +
+                esc(formatAxisDate(tMs, spanDays)) +
                 '</text>';
             }
           }
@@ -1743,7 +1761,7 @@
               const c = chosenPt.commit || {};
               const sha = (c.id || '').slice(0, 7) || 'unknown';
               const firstLine = String(c.message || '').split('\n')[0].slice(0, 90);
-              const author = (c.committer && c.committer.username) || (c.author && c.author.username) || '';
+              const author = (c.author && c.author.username) || (c.committer && c.committer.username) || '';
               // Compare the newest point against the selected window's baseline median.
               const medRef = baselineMed != null ? baselineMed : suite.median7d;
               const medLbl = winLbl || '7d';
@@ -1895,7 +1913,12 @@
                       ' &ndash; ' +
                       esc(formatDateShort(suite.lastMs)) +
                       '</span>'
-                    : deltaChipHtml(winStats.deltaPct, winStats)) +
+                    : deltaChipHtml(winStats.deltaPct, winStats) +
+                      (newestMs - suite.lastMs > FRESH_MS
+                        ? '<span class="delta-chip delta-warn" title="Last reported ' +
+                          esc(formatUtcShort(suite.lastMs)) +
+                          '">Stale</span>'
+                        : '')) +
                 '</div>' +
                 '<div class="suite-card-sub">' + esc(suite.stage) + '</div>' +
               '</div>' +
@@ -2067,7 +2090,7 @@
           });
           const nearAlert = activeKpiPool.filter(s => {
             const st = statsByKey.get(s.key);
-            return st && st.deltaPct != null && st.deltaPct >= 8 && st.deltaPct < 15 && !st.countDriven;
+            return st && st.deltaPct != null && st.deltaPct >= WARN_DELTA_PCT && st.deltaPct < 15 && !st.countDriven;
           });
 
           const suiteCardLabel = hasSearch
@@ -2184,7 +2207,7 @@
               '<strong>CI/CD Pipeline &amp; Benchmark Rules</strong>' +
               '<ul>' +
                 '<li><strong>Source:</strong> Scheduled runs of <code>ci_pipeline.yml</code> (every 4 hours on <code>main</code>) execute sharded suites via <code>run_tests_coordinator.yml</code> and aggregate JUnit XML artifacts in <code>tools/dev/process_test_results.py</code>.</li>' +
-                '<li><strong>Duration &amp; Thresholds:</strong> Summed test execution seconds across all worker shards of each flavor (<code>customSmallerIsBetter</code>). CI comments on the commit when a suite takes more than <strong>115%</strong> of the previous recorded result. The red dashed line on the charts is a different reference: 115% of the selected window\'s median. PR runs also enforce per-test (+20% &amp; +15s/+30s) and like-for-like suite growth (&gt;1.20x &amp; +300s) checks.</li>' +
+                '<li><strong>Duration &amp; Thresholds:</strong> Summed test execution seconds across all worker shards of each flavor (<code>customSmallerIsBetter</code>). CI comments on the commit when a suite takes more than <strong>115%</strong> of the most recent recorded entry with a different commit ID. The red dashed line on the charts is a different reference: 115% of the selected window\'s median. PR runs also enforce per-test (+20% &amp; +15s/+30s) and like-for-like suite growth (&gt;1.20x &amp; +300s) checks.</li>' +
                 '<li><strong>Why CPU &amp; Decoupled are Archived:</strong> CPU runner noise caused false alerts, so <code>CPU-*</code> flavors (since Aug 4) and <code>DECOUPLED</code> (since Oct 15) are left out of <code>data.js</code>. The <code>CPU-TORCH-REFERENCE</code> flavor was removed on Jul 30. CPU flavors that still run are still timed in <code>per_test_baseline.json</code>.</li>' +
                 '<li><strong>Commit on a point:</strong> the head of <code>main</code> when the result was recorded. It can be newer than the commit that run tested.</li>' +
               '</ul>' +
@@ -2319,6 +2342,11 @@
             return state.sortDir > 0 ? ' &#9652;' : ' &#9662;';
           }
 
+          function ariaSortVal(col) {
+            if (state.sortCol !== col) return 'none';
+            return state.sortDir > 0 ? 'ascending' : 'descending';
+          }
+
           const tableCard = document.createElement('section');
           tableCard.className = 'b-card';
           tableCard.innerHTML =
@@ -2332,13 +2360,13 @@
                   '<table class="suite-table">' +
                     '<thead>' +
                       '<tr>' +
-                        '<th data-sort="suite">Suite' + sortArrow('suite') + '</th>' +
-                        '<th data-sort="order">Device &amp; Runner' + sortArrow('order') + '</th>' +
-                        '<th class="num" data-sort="duration">Latest Duration' + sortArrow('duration') + '</th>' +
-                        '<th class="num" data-sort="delta">vs. ' + esc(winLbl) + ' Median' + sortArrow('delta') + '</th>' +
+                        '<th data-sort="suite" tabindex="0" aria-sort="' + ariaSortVal('suite') + '">Suite' + sortArrow('suite') + '</th>' +
+                        '<th data-sort="order" tabindex="0" aria-sort="' + ariaSortVal('order') + '">Device &amp; Runner' + sortArrow('order') + '</th>' +
+                        '<th class="num" data-sort="duration" tabindex="0" aria-sort="' + ariaSortVal('duration') + '">Latest Duration' + sortArrow('duration') + '</th>' +
+                        '<th class="num" data-sort="delta" tabindex="0" aria-sort="' + ariaSortVal('delta') + '">vs. ' + esc(winLbl) + ' Median' + sortArrow('delta') + '</th>' +
                         '<th class="num">Window Min &ndash; Max</th>' +
-                        '<th class="num" data-sort="tests">Tests' + sortArrow('tests') + '</th>' +
-                        '<th class="num" data-sort="updated">Latest Run' + sortArrow('updated') + '</th>' +
+                        '<th class="num" data-sort="tests" tabindex="0" aria-sort="' + ariaSortVal('tests') + '">Tests' + sortArrow('tests') + '</th>' +
+                        '<th class="num" data-sort="updated" tabindex="0" aria-sort="' + ariaSortVal('updated') + '">Latest Run' + sortArrow('updated') + '</th>' +
                       '</tr>' +
                     '</thead>' +
                     '<tbody>' +
@@ -2353,9 +2381,13 @@
                           const shortRunner = s.runner.replace(/^linux-x86-/, '');
                           const shortRunTime = s.lastMs ? new Date(s.lastMs).toISOString().slice(5, 16).replace('T', ' ') : '—';
                           return (
-                            '<tr data-jump="' + esc(cardId) + '">' +
+                            '<tr data-jump="' + esc(cardId) + '" tabindex="0">' +
                               '<td><div class="suite-name-cell"><span class="hw-dot" style="background:' + s.color + '"></span><span>' + esc(s.key) + '</span>' +
-                              (s.archived ? '<span class="archived-pill">Archived</span>' : '') +
+                              (s.archived
+                                ? '<span class="archived-pill">Archived</span>'
+                                : newestMs - s.lastMs > FRESH_MS
+                                  ? '<span class="delta-chip delta-warn" title="Last reported ' + esc(formatUtcShort(s.lastMs)) + '">Stale</span>'
+                                  : '') +
                               '</div></td>' +
                               '<td><span class="runner-tag" title="' + esc(s.device + ' · ' + s.runner) + '">' + esc(s.device) + ' &middot; ' + esc(shortRunner) + '</span></td>' +
                               '<td class="num"><strong>' + esc(formatDurationHuman(s.latestDuration)) + '</strong> <span style="color:var(--muted)">(' + esc(formatSecCompact(s.latestDuration)) + ')</span></td>' +
@@ -2416,7 +2448,10 @@
           if (archivedToShow.length > 0) {
             const details = document.createElement('details');
             details.className = 'archived-details';
-            if (state.hwFilter === 'archived' || state.search) details.open = true;
+            if (state.hwFilter === 'archived' || state.search || state.archivedOpen) details.open = true;
+            details.addEventListener('toggle', () => {
+              state.archivedOpen = details.open;
+            });
 
             details.innerHTML =
               '<summary>' +
@@ -2486,7 +2521,7 @@
           }
 
           main.querySelectorAll('th[data-sort]').forEach(th => {
-            th.addEventListener('click', () => {
+            const triggerSort = () => {
               const col = th.dataset.sort;
               if (state.sortCol === col) {
                 state.sortDir = -state.sortDir;
@@ -2495,11 +2530,18 @@
                 state.sortDir = col === 'duration' || col === 'delta' || col === 'tests' || col === 'updated' ? -1 : 1;
               }
               renderDashboard(model);
+            };
+            th.addEventListener('click', triggerSort);
+            th.addEventListener('keydown', ev => {
+              if (ev.key === 'Enter' || ev.key === ' ') {
+                ev.preventDefault();
+                triggerSort();
+              }
             });
           });
 
           main.querySelectorAll('tr[data-jump]').forEach(row => {
-            row.addEventListener('click', ev => {
+            const triggerJump = ev => {
               if (ev.target && ev.target.closest('a')) return;
               const target = document.getElementById(row.dataset.jump);
               if (target) {
@@ -2508,6 +2550,13 @@
                 target.scrollIntoView({ behavior: 'smooth', block: 'center' });
                 target.classList.add('flash-target');
                 setTimeout(() => target.classList.remove('flash-target'), 1400);
+              }
+            };
+            row.addEventListener('click', triggerJump);
+            row.addEventListener('keydown', ev => {
+              if (ev.key === 'Enter' || ev.key === ' ') {
+                ev.preventDefault();
+                triggerJump(ev);
               }
             });
           });
@@ -2542,7 +2591,9 @@
           });
 
           buttons.forEach(button => {
-            button.classList.toggle('active', button.dataset.view === viewName);
+            const isActive = button.dataset.view === viewName;
+            button.classList.toggle('active', isActive);
+            button.setAttribute('aria-pressed', isActive ? 'true' : 'false');
           });
 
           // CI Pulse has a header of its own (title, repository, when its data was collected), so on that tab the
@@ -2572,6 +2623,10 @@
           window.addEventListener('resize', measureChrome);
         }
         measureChrome();
+
+        window.addEventListener('hashchange', () => {
+          setActiveView(location.hash === '#ci' ? 'ci' : 'benchmarks');
+        });
 
         // Open on whichever tab the URL asks for, so the CI Pulse tab survives a
         // reload and can be linked to.
