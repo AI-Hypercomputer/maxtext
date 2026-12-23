@@ -1089,6 +1089,7 @@ def a2a_ragged_sort(
     enforce_gather_reduce_fallback=False,
     use_single_sparsecore=False,
     prefix_only=False,
+    zero_tail=True,
 ):
   """Ragged-gather variant for ``local_permute``.
 
@@ -1121,10 +1122,13 @@ def a2a_ragged_sort(
       gathers over ``[0, num_tokens)`` and masks rows where
       ``idx_inv >= valid_end`` so non-prefix valid rows receive exact
       gradients.
+    zero_tail: When True (default), zero-mask padded rows in forward (and
+      when ``prefix_only=True``, in backward). When False, skip trailing tail
+      masks when callers only consume ``[0, valid_end)``.
 
   Returns:
     A 2D ``[num_tokens, hidden]`` tensor sorted by ``sort_indices`` over the
-    valid prefix, with padded rows zeroed.
+    valid prefix, with padded rows zeroed when ``zero_tail`` is True.
   """
   del enforce_gather_reduce_fallback
 
@@ -1144,9 +1148,10 @@ def a2a_ragged_sort(
         enforce_fallback=enforce_gather_fallback,
         use_single_sparsecore=use_single_sparsecore,
     )
-    n = sort_indices.shape[0]
-    valid_mask = jnp.arange(n) < end
-    out = jnp.where(valid_mask[:, None], out, jnp.zeros_like(out))
+    if zero_tail:
+      n = sort_indices.shape[0]
+      valid_mask = jnp.arange(n) < end
+      out = jnp.where(valid_mask[:, None], out, jnp.zeros_like(out))
     res = (sort_indices, end, inputs.shape)
     return out, res
 
@@ -1167,8 +1172,9 @@ def a2a_ragged_sort(
         enforce_fallback=enforce_gather_fallback,
         use_single_sparsecore=use_single_sparsecore,
     )
-    valid_mask = (jnp.arange(n) < end) if prefix_only else (idx_inv < end)
-    grad_inputs = jnp.where(valid_mask[:, None], grad_inputs, jnp.zeros_like(grad_inputs))
+    if zero_tail or not prefix_only:
+      valid_mask = (jnp.arange(n) < end) if prefix_only else (idx_inv < end)
+      grad_inputs = jnp.where(valid_mask[:, None], grad_inputs, jnp.zeros_like(grad_inputs))
     # custom_vjp must return one gradient per primal arg; valid_end is integer
     # and non-differentiable, so we return None for it.
     return grad_inputs, None, None
@@ -1184,6 +1190,7 @@ def a2a_ragged_unsort(
     enforce_gather_fallback=False,
     enforce_gather_reduce_fallback=False,
     use_single_sparsecore=False,
+    zero_tail=True,
 ):
   """Dual of :func:`a2a_ragged_sort`.
 
@@ -1203,6 +1210,10 @@ def a2a_ragged_unsort(
     revert_indices: 1D permutation of ``[0, num_tokens)``.
     valid_end: scalar ``int32`` indicating the exclusive end of the valid
       prefix.
+    zero_tail: When True (default), zero-mask padded rows ``[valid_end, n)``
+      in forward and ``grad_sorted`` rows ``[valid_end, num_rows)`` in
+      backward. When False, skip tail masks when callers only consume
+      ``[0, valid_end)``.
 
   Returns:
     A 2D ``[num_tokens, hidden]`` tensor with rows reordered by
@@ -1227,8 +1238,9 @@ def a2a_ragged_unsort(
         enforce_fallback=enforce_gather_fallback,
         use_single_sparsecore=use_single_sparsecore,
     )
-    valid_mask = jnp.arange(n) < end
-    out = jnp.where(valid_mask[:, None], out, jnp.zeros_like(out))
+    if zero_tail:
+      valid_mask = jnp.arange(n) < end
+      out = jnp.where(valid_mask[:, None], out, jnp.zeros_like(out))
     res = (revert_indices, end, sorted_tokens.shape, start)
     return out, res
 
@@ -1247,10 +1259,11 @@ def a2a_ragged_unsort(
         enforce_fallback=enforce_gather_fallback,
         use_single_sparsecore=use_single_sparsecore,
     )
-    num_rows = sorted_tokens_shape[0]
-    pos = jnp.arange(num_rows)
-    valid = pos < end
-    grad_sorted = jnp.where(valid[:, None], grad_sorted, jnp.zeros_like(grad_sorted))
+    if zero_tail:
+      num_rows = sorted_tokens_shape[0]
+      pos = jnp.arange(num_rows)
+      valid = pos < end
+      grad_sorted = jnp.where(valid[:, None], grad_sorted, jnp.zeros_like(grad_sorted))
 
     return grad_sorted, None, None
 
