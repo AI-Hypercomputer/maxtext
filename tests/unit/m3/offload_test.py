@@ -15,9 +15,11 @@
 """Unit tests for `maxtext.m3.infra.offload` and runtime TPU HBM telemetry."""
 
 import contextlib
+import inspect
 import io
 import os
 import re
+from types import SimpleNamespace
 from unittest import mock
 import warnings
 
@@ -979,6 +981,46 @@ class RuntimeHbmTelemetryTest(parameterized.TestCase):
     offloaded_cls_with = m3_offload._offloaded_model_class(_BaseWithTiling)  # pylint: disable=protected-access
     self.assertFalse(hasattr(offloaded_cls_without, "logits_from_hidden_states_for_vocab_tiling"))
     self.assertTrue(hasattr(offloaded_cls_with, "logits_from_hidden_states_for_vocab_tiling"))
+
+  def test_offloaded_model_class_preserves_signatures_and_non_callable(self):  # pylint: disable=protected-access
+    """Verifies wrapped methods preserve `inspect.signature` and non-callable modules stay non-callable."""
+
+    class _NoAuxModel(nnx.Module):
+
+      def __call__(self, inputs, pos):
+        return inputs, pos
+
+      def apply_output_head(self, hidden):
+        return hidden
+
+      def logits_from_hidden_states_for_vocab_tiling(self, hidden_chunk, deterministic=False):
+        return hidden_chunk, deterministic
+
+    class _AuxModel(nnx.Module):
+
+      def __call__(self, inputs, pos, *, return_aux=False):
+        return (inputs, pos) if return_aux else inputs
+
+    class _NonCallableModule(nnx.Module):
+      pass
+
+    offload_cfg = SimpleNamespace(parameter_memory_host_offload=True)
+    raw_no_aux = _NoAuxModel()
+    off_no_aux = m3_offload.maybe_offload_parameters(raw_no_aux, offload_cfg)
+    self.assertEqual(inspect.signature(off_no_aux), inspect.signature(raw_no_aux))
+    self.assertEqual(
+        inspect.signature(off_no_aux.apply_output_head),
+        inspect.signature(raw_no_aux.apply_output_head),
+    )
+    self.assertEqual(
+        inspect.signature(off_no_aux.logits_from_hidden_states_for_vocab_tiling),
+        inspect.signature(raw_no_aux.logits_from_hidden_states_for_vocab_tiling),
+    )
+    raw_aux = _AuxModel()
+    off_aux = m3_offload.maybe_offload_parameters(raw_aux, offload_cfg)
+    self.assertEqual(inspect.signature(off_aux), inspect.signature(raw_aux))
+    off_non_callable = m3_offload.maybe_offload_parameters(_NonCallableModule(), offload_cfg)
+    self.assertFalse(callable(off_non_callable))
 
   @parameterized.named_parameters(
       ("scanned_none", True, "none"),
