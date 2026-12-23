@@ -135,6 +135,7 @@ gemma4_31b_dict["text_config"].update(  # pyrefly: ignore[no-matching-overload]
         * 10,
         "num_attention_heads": 32,
         "num_experts": None,
+        "moe_intermediate_size": None,
         "num_global_key_value_heads": 4,
         "num_hidden_layers": 60,
         "num_key_value_heads": 16,
@@ -350,11 +351,34 @@ try:
   gemma4_e2b_config = transformers.Gemma4Config(**gemma4_e2b_dict)  # pyrefly: ignore[missing-attribute]
   gemma4_e4b_config = transformers.Gemma4Config(**gemma4_e4b_dict)  # pyrefly: ignore[missing-attribute]
 except AttributeError:
-  # Graceful fallback to raw dict-based PTConfig if Gemma 4 natively is missing
-  gemma4_26b_config = PTConfig(**gemma4_26b_dict)  # pytype: disable=wrong-arg-types
-  gemma4_31b_config = PTConfig(**gemma4_31b_dict)  # pytype: disable=wrong-arg-types
-  gemma4_e2b_config = PTConfig(**gemma4_e2b_dict)  # pytype: disable=wrong-arg-types
-  gemma4_e4b_config = PTConfig(**gemma4_e4b_dict)  # pytype: disable=wrong-arg-types
+  # Graceful fallback to PTConfig subclasses if Gemma 4 is missing natively
+  class _Gemma4TextConfig(PTConfig):  # pyrefly: ignore[invalid-inheritance]
+    """Minimal stand-in for `Gemma4TextConfig` (when unavailable in transformers)."""
+
+    model_type = "gemma4_text"
+    use_cache: bool = True
+
+  class _Gemma4Config(PTConfig):  # pyrefly: ignore[invalid-inheritance]
+    """Minimal stand-in for `Gemma4Config` (when unavailable in transformers)."""
+
+    model_type = "gemma4"
+    if hasattr(PTConfig, "sub_configs_defaults"):
+      sub_configs_defaults = {"text_config": _Gemma4TextConfig}
+    else:
+      sub_configs = {"text_config": _Gemma4TextConfig}
+
+    def __init__(self, text_config=None, **kwargs):
+      if text_config is None:
+        text_config = _Gemma4TextConfig()
+      elif isinstance(text_config, dict):
+        text_config = _Gemma4TextConfig(**text_config)
+      self.text_config = text_config
+      super().__init__(**kwargs)
+
+  gemma4_26b_config = _Gemma4Config(**gemma4_26b_dict)
+  gemma4_31b_config = _Gemma4Config(**gemma4_31b_dict)
+  gemma4_e2b_config = _Gemma4Config(**gemma4_e2b_dict)
+  gemma4_e4b_config = _Gemma4Config(**gemma4_e4b_dict)
 
 
 gemma3_4b_config = transformers.Gemma3Config(
