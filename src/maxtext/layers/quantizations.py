@@ -195,6 +195,13 @@ def quantize_weight_per_channel(
     (quantized weight in `weight_dtype`, float32 scale).
   """
   dtype = jnp.dtype(weight_dtype)
+  if not isinstance(w, jax.ShapeDtypeStruct):
+    # Callers often cast the weight down (e.g. f32 params -> bf16) right before quantizing. On TPU, XLA may
+    # treat such a cast as excess precision and fold it into the float32 math below, so the weight would be
+    # quantized from the raw f32 values instead of the bf16 values the caller passed. Values on a rounding
+    # midpoint then land on a different code (and absmax scales change). The barrier keeps the input exactly
+    # as given.
+    w = jax.lax.optimization_barrier(w)
   if block_size:
     if absmax is not None:
       raise ValueError("Precomputed absmax is only supported with per-channel quantization (block_size=None).")
