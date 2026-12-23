@@ -36,6 +36,7 @@ from maxtext.checkpoint_conversion.utils import hf_shape
 from maxtext.checkpoint_conversion.utils import param_mapping
 from maxtext.configs import pyconfig
 from maxtext.m3.core import sharding as m3_sharding
+from maxtext.m3.models.granitemoe import granitemoe_config
 from maxtext.m3.models.granitemoe import modeling_granitemoe
 from maxtext.m3.models.granitemoe import utils_granitemoe
 import ml_dtypes
@@ -307,7 +308,7 @@ class GraniteMoeRealWeightTpuParityTest(absltest.TestCase):
     _ensure_orbax_pathways_compat()
     from maxtext.checkpoint_conversion.utils import utils as conversion_utils  # pylint: disable=g-import-not-at-top,import-outside-toplevel
 
-    cfg = modeling_granitemoe.GraniteMoeConfig.from_hf_config_json(self.hf_dir)
+    cfg = granitemoe_config.GraniteMoeModelConfig.from_hf_config_json(self.hf_dir)
     self.assertEqual(cfg.vocab_size, 49155)
     self.assertEqual(cfg.hidden_size, 1024)
     self.assertEqual(cfg.intermediate_size, 512)

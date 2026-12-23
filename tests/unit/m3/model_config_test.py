@@ -39,7 +39,6 @@ from maxtext.m3.models.deepseek_v3.deepseek_v3_config import DeepseekV3Config
 from maxtext.m3.models.glm5_3_flash.glm5_config import Glm5ModelConfig
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5Model
 from maxtext.m3.models.granitemoe.granitemoe_config import GraniteMoeModelConfig
-from maxtext.m3.models.granitemoe.modeling_granitemoe import GraniteMoeConfig
 from maxtext.m3.models.llama3 import modeling_llama3
 from maxtext.m3.models.llama3.llama3_config import Llama3Config
 from maxtext.m3.models.model_config import ModelConfig, coerce_dtype
@@ -395,33 +394,6 @@ class ModelConfigTest(parameterized.TestCase):
     self.assertEqual(len(resized.resolved_layer_types), 8)
     self.assertEqual(len(resized.resolved_indexer_types), 8)
 
-  def test_granitemoe_dataclass_and_from_config_parity(self):
-    full_cfg = GraniteMoeModelConfig.granite_3_0_1b_a400m()
-    self.assertEqual(full_cfg.to_granitemoe_config(), GraniteMoeConfig(dtype="bfloat16"))
-
-    self.assertEqual(GraniteMoeConfig.from_config(full_cfg), full_cfg.to_granitemoe_config())
-
-  def test_converters_take_runtime_settings_from_training_config(self):
-    granite = GraniteMoeModelConfig.granite_3_0_1b_a400m()
-    train_cfg = TrainingConfig(
-        num_vocab_tiling=4,
-        matmul_precision="highest",
-        transforms=TransformConfig(scan_layers=False, remat_policy="none"),
-    )
-    granite_dc = granite.to_granitemoe_config(train_cfg)
-    self.assertEqual(
-        (granite_dc.scan_layers, granite_dc.remat_policy, granite_dc.matmul_precision), (False, "none", "highest")
-    )
-
-    # Without a TrainingConfig, GraniteMoeConfig keeps its own runtime defaults.
-    self.assertEqual(granite.to_granitemoe_config().remat_policy, GraniteMoeConfig.remat_policy)
-
-    # Remat policies GraniteMoE does not implement fail fast at conversion time.
-    minimal = TrainingConfig(transforms=TransformConfig(remat_policy="minimal"))
-    self.assertEqual(granite.to_granitemoe_config(minimal).remat_policy, "minimal")
-    with self.assertRaisesRegex(ValueError, "GraniteMoE supports remat_policy"):
-      granite.to_granitemoe_config(TrainingConfig(transforms=TransformConfig(remat_policy="save_qkv_proj")))
-
   def test_supported_mesh_axes_match_model_registry(self):
     # Every m3 model has mesh axes; preset models take `supported_mesh_axes()` in `MESH_AXIS_NAMES` order.
     self.assertEqual(set(m3_models.MODEL_SUPPORTED_MESH_AXES), set(m3_models.MODEL_REGISTRY))
@@ -713,43 +685,39 @@ class ModelConfigTest(parameterized.TestCase):
     cfg = m3_test_utils.tiny_model_config(model_name, compute_dtype=DType.FLOAT32, param_dtype=DType.BFLOAT16)
     mesh = _fsdp_mesh(model_name)
     model = m3_models.create_model(cfg, mesh, rngs=nnx.Rngs(0))
-    if model_name == "granite-3.0-1b-a400m":
-      # GraniteMoE still converts to its legacy-named config, so check that the dtypes made it through.
-      self.assertEqual((str(model.config.dtype), str(model.config.weight_dtype)), ("float32", "bfloat16"))
-    else:
-      self.assertEqual(model.config, cfg)
-      # Check that `compute_dtype` (float32) and `param_dtype` (bfloat16) reached embeddings,
-      # every `nnx.Linear`/`nnx.Einsum` projection, and routed expert parameters.
-      embed = getattr(model, "embed_tokens", None) or next(
-          node for _, node in nnx.iter_graph(model) if isinstance(node, nnx.Embed)
-      )
-      self.assertEqual((embed.dtype, embed.embedding[...].dtype), (jnp.float32, jnp.bfloat16))
-      projections = [node for _, node in nnx.iter_graph(model) if isinstance(node, (nnx.Linear, nnx.Einsum))]
-      self.assertNotEmpty(projections)
-      self.assertEqual(
-          {None if proj.dtype is None else jnp.dtype(proj.dtype) for proj in projections},
-          {jnp.dtype(jnp.float32)},
-      )
-      self.assertEqual({proj.kernel[...].dtype for proj in projections}, {jnp.dtype(jnp.bfloat16)})
-      if cfg.uses_moe_executor():
-        moe_nodes = [
-            node for _, node in nnx.iter_graph(model) if isinstance(getattr(node, "executor", None), m3_moe.MoEExecutor)
-        ]
-        self.assertNotEmpty(moe_nodes)
-        routed_params = [
-            param
-            for node in moe_nodes
-            for attr in ("wi_0", "wi_1", "wo", "gate_up_proj", "down_proj")
-            if isinstance(param := getattr(node, attr, None), nnx.Param)
-        ]
-        self.assertNotEmpty(routed_params)
-        self.assertEqual({param[...].dtype for param in routed_params}, {jnp.dtype(jnp.bfloat16)})
-        moe_dtypes = [node.dtype for node in moe_nodes if hasattr(node, "dtype")]
-        if moe_dtypes:
-          self.assertEqual(
-              {None if dt is None else jnp.dtype(dt) for dt in moe_dtypes},
-              {jnp.dtype(jnp.float32)},
-          )
+    self.assertEqual(model.config, cfg)
+    # Check that `compute_dtype` (float32) and `param_dtype` (bfloat16) reached embeddings,
+    # every `nnx.Linear`/`nnx.Einsum` projection, and routed expert parameters.
+    embed = getattr(model, "embed_tokens", None) or next(
+        node for _, node in nnx.iter_graph(model) if isinstance(node, nnx.Embed)
+    )
+    self.assertEqual((embed.dtype, embed.embedding[...].dtype), (jnp.float32, jnp.bfloat16))
+    projections = [node for _, node in nnx.iter_graph(model) if isinstance(node, (nnx.Linear, nnx.Einsum))]
+    self.assertNotEmpty(projections)
+    self.assertEqual(
+        {None if proj.dtype is None else jnp.dtype(proj.dtype) for proj in projections},
+        {jnp.dtype(jnp.float32)},
+    )
+    self.assertEqual({proj.kernel[...].dtype for proj in projections}, {jnp.dtype(jnp.bfloat16)})
+    if cfg.uses_moe_executor():
+      moe_nodes = [
+          node for _, node in nnx.iter_graph(model) if isinstance(getattr(node, "executor", None), m3_moe.MoEExecutor)
+      ]
+      self.assertNotEmpty(moe_nodes)
+      routed_params = [
+          param
+          for node in moe_nodes
+          for attr in ("wi_0", "wi_1", "wo", "gate_up_proj", "down_proj")
+          if isinstance(param := getattr(node, attr, None), nnx.Param)
+      ]
+      self.assertNotEmpty(routed_params)
+      self.assertEqual({param[...].dtype for param in routed_params}, {jnp.dtype(jnp.bfloat16)})
+      moe_dtypes = [node.dtype for node in moe_nodes if hasattr(node, "dtype")]
+      if moe_dtypes:
+        self.assertEqual(
+            {None if dt is None else jnp.dtype(dt) for dt in moe_dtypes},
+            {jnp.dtype(jnp.float32)},
+        )
     if model_name == "glm5.3-flash":
       # `Glm5Model` itself (not only `create_model`) accepts a `Glm5ModelConfig`.
       with jax.set_mesh(mesh):
@@ -840,9 +808,24 @@ class ModelConfigTest(parameterized.TestCase):
           )
       )
     self.assertEqual({n.executor.kind for n in executor_nodes(direct_qwen_moe)}, {"gmm_v2"})
-    # `GraniteMoeConfig` defaults to `ragged_dot`, matching `GraniteMoeModelConfig.default_moe_kernel()`.
-    gm_cfg = GraniteMoeConfig()
-    self.assertEqual((gm_cfg.megablox, gm_cfg.use_tokamax_gmm, gm_cfg.use_gmm_v2), (False, False, False))
+    # `GraniteMoeModel` / `create_granitemoe_model` preserve `train_cfg` runtime fields and default to `ragged_dot`.
+    granite_tiny = m3_test_utils.tiny_model_config("granite-3.0-1b-a400m")
+    granite_train = TrainingConfig(
+        matmul_precision="highest",
+        transforms=TransformConfig(scan_layers=False, remat_policy="full"),
+    )
+    granite_axes = m3_models.MODEL_SUPPORTED_MESH_AXES["granite-3.0-1b-a400m"]
+    granite_mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]).reshape([1] * len(granite_axes)), granite_axes)
+    granite_model = nnx.eval_shape(
+        lambda: m3_models.create_model(
+            granite_tiny, granite_mesh, rngs=nnx.Rngs(0), train_cfg=granite_train, moe=granite_train.moe
+        )
+    )
+    self.assertEqual(granite_model.config, granite_tiny)
+    self.assertFalse(granite_model.scan_layers)
+    self.assertEqual(granite_model.remat_policy, "full")
+    self.assertEqual(granite_model.matmul_precision, "highest")
+    self.assertEqual({n.executor.kind for n in executor_nodes(granite_model)}, {"ragged_dot"})
     # `Glm5Model.from_maxtext_config` / `create_glm5_3_flash_model` preserve `train_cfg` runtime fields.
     glm_tiny = m3_test_utils.tiny_model_config("glm5.3-flash")
     glm_train = TrainingConfig(

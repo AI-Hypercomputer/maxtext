@@ -1616,28 +1616,35 @@ class HybridCycleAndMoESavepointTest(parameterized.TestCase):
       )
       granite_tags = m3_remat.checkpoint_names(granite_model, jnp.ones((1, 16), dtype=jnp.int32))
     self.assertIn("moe_routed_output", granite_tags)
-    self.assertEqual(granite_model.config.remat_policy, "custom")
-    self.assertEqual(modeling_granitemoe.GraniteMoeConfig(remat_policy="custom").remat_policy, "custom")
+    self.assertEqual(granite_model.remat_policy, "custom")
+    granite_tiny = m3_test_utils.tiny_model_config(
+        "granite-3.0-1b-a400m",
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        num_local_experts=4,
+        num_experts_per_tok=2,
+        compute_dtype="float32",
+        param_dtype="float32",
+    )
     self.assertEqual(
-        modeling_granitemoe.GraniteMoeConfig.from_config({"remat_policy": "minimal_offloaded"}).remat_policy,
+        modeling_granitemoe.GraniteMoeModel(granite_tiny, remat_policy="custom", rngs=nnx.Rngs(0)).remat_policy,
+        "custom",
+    )
+    self.assertEqual(
+        modeling_granitemoe.GraniteMoeModel(
+            granite_tiny, remat_policy="minimal_offloaded", rngs=nnx.Rngs(0)
+        ).remat_policy,
         "minimal_offloaded",
     )
     with self.assertRaises(ValueError):
-      modeling_granitemoe.GraniteMoeConfig(remat_policy="bogus_policy")
-    with self.assertRaises(ValueError):
-      modeling_granitemoe.GraniteMoeConfig.from_config({"remat_policy": "bogus_policy"})
+      modeling_granitemoe.GraniteMoeModel(granite_tiny, remat_policy="bogus_policy", rngs=nnx.Rngs(0))
     standalone_custom = modeling_granitemoe.GraniteMoeModel(
-        modeling_granitemoe.GraniteMoeConfig(
-            vocab_size=64,
-            hidden_size=32,
-            intermediate_size=32,
-            num_hidden_layers=1,
-            num_attention_heads=4,
-            num_key_value_heads=2,
-            num_local_experts=4,
-            num_experts_per_tok=2,
-            remat_policy="custom",
-        ),
+        granite_tiny,
+        remat_policy="custom",
         rngs=nnx.Rngs(0),
     )
     with self.assertRaises(ValueError):

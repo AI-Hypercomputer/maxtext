@@ -14,19 +14,17 @@
 
 """Model Garden config for the GraniteMoE model family."""
 
-from typing import Any, ClassVar, Literal, TYPE_CHECKING
+from collections.abc import Mapping
+import json
+import os
+import types
+from typing import Any, ClassVar, Literal
 
+from maxtext.configs.components import DType
 from maxtext.m3.configs.moe_config import MoEKernel
+from maxtext.m3.models.model_config import coerce_dtype
 from maxtext.m3.models.model_config import ModelConfig
 from pydantic import Field, model_validator
-
-if TYPE_CHECKING:  # Annotation only: importing `modeling_granitemoe` loads jax/flax.
-  # `training_config` imports `maxtext.m3.models`, whose registry imports this module: import it for typing only.
-  from maxtext.m3.configs.training_config import TrainingConfig
-  from maxtext.m3.models.granitemoe import modeling_granitemoe
-
-# Remat policies `modeling_granitemoe.GraniteMoeConfig` accepts.
-_GRANITEMOE_REMAT_POLICIES = ("none", "full", "minimal")
 
 
 class GraniteMoeModelConfig(ModelConfig):
@@ -133,50 +131,42 @@ class GraniteMoeModelConfig(ModelConfig):
       "load_balance_loss_weight": "router_aux_loss_coef",
   }
 
-  def to_granitemoe_config(self, train_cfg: "TrainingConfig | None" = None) -> "modeling_granitemoe.GraniteMoeConfig":
-    """Converts this frozen config into `modeling_granitemoe.GraniteMoeConfig`.
+  @classmethod
+  def _extract_pyconfig_kwargs(cls, config: Any) -> dict[str, Any]:
+    """Reads `PYCONFIG_KEYS` and GraniteMoE-only fields from a legacy pyconfig or mapping."""
+    if isinstance(config, Mapping):
+      config = types.SimpleNamespace(**config)
+    if hasattr(config, "use_m3_model") and not config.use_m3_model:
+      raise ValueError("GraniteMoe requires use_m3_model=True.")
+    kwargs = super()._extract_pyconfig_kwargs(config)
+    # Accept GraniteMoE-only and HF-native field names when given a legacy pyconfig, HF PreTrainedConfig, or dict.
+    for field in cls.model_fields:
+      if hasattr(config, field):
+        val = getattr(config, field)
+        if val is not None:
+          if cls.model_fields[field].annotation is DType:
+            val = coerce_dtype(val)
+          kwargs[field] = val
+    return kwargs
 
-    Args:
-      train_cfg: Runtime settings (`transforms.scan_layers`, `transforms.remat_policy`, `matmul_precision`).
-        `None` keeps `GraniteMoeConfig`'s own runtime defaults.
-    """
-    from maxtext.m3.models.granitemoe.modeling_granitemoe import GraniteMoeConfig  # pylint: disable=import-outside-toplevel
-
-    runtime: dict[str, Any] = {}
-    if train_cfg is not None:
-      remat_policy = train_cfg.transforms.remat_policy.value
-      if remat_policy not in _GRANITEMOE_REMAT_POLICIES:
-        raise ValueError(f"GraniteMoE supports remat_policy in {_GRANITEMOE_REMAT_POLICIES}; got {remat_policy!r}.")
-      runtime = {
-          "scan_layers": train_cfg.transforms.scan_layers,
-          "remat_policy": remat_policy,
-          "matmul_precision": train_cfg.matmul_precision.value,
-      }
-
-    return GraniteMoeConfig(
-        vocab_size=self.vocab_size,
-        hidden_size=self.hidden_size,
-        intermediate_size=self.intermediate_size,
-        num_hidden_layers=self.num_hidden_layers,
-        num_attention_heads=self.num_attention_heads,
-        num_key_value_heads=self.num_key_value_heads,
-        num_local_experts=self.num_local_experts,
-        num_experts_per_tok=self.num_experts_per_tok,
-        rms_norm_eps=self.rms_norm_eps,
-        rope_theta=self.rope_theta,
-        attention_bias=self.attention_bias,
-        attention_dropout=self.attention_dropout,
-        hidden_act=self.hidden_act,
-        tie_word_embeddings=self.tie_word_embeddings,
-        embedding_multiplier=self.embedding_multiplier,
-        attention_multiplier=self.attention_multiplier,
-        residual_multiplier=self.residual_multiplier,
-        logits_scaling=self.logits_scaling,
-        router_aux_loss_coef=self.router_aux_loss_coef,
-        dtype=self.compute_dtype.value,
-        weight_dtype=self.param_dtype.value,
-        **runtime,
-    )
+  @classmethod
+  def from_hf_config_json(
+      cls,
+      path_or_dict: str | os.PathLike[str] | Mapping[str, Any],
+      **overrides: Any,
+  ) -> "GraniteMoeModelConfig":
+    """Loads `GraniteMoeModelConfig` from an HF `config.json` file, directory, or parsed dict."""
+    if isinstance(path_or_dict, Mapping):
+      raw = dict(path_or_dict)
+    else:
+      cfg_path = os.fspath(path_or_dict)
+      if os.path.isdir(cfg_path):
+        cfg_path = os.path.join(cfg_path, "config.json")
+      with open(cfg_path, "r", encoding="utf-8") as f:
+        raw = json.load(f)
+    filtered = {k: v for k, v in raw.items() if k in cls.model_fields and v is not None}
+    filtered.update(overrides)
+    return cls(**filtered)
 
   @classmethod
   def granite_3_0_1b_a400m(cls) -> "GraniteMoeModelConfig":

@@ -23,7 +23,6 @@ from maxtext.m3.models.granitemoe.modeling_granitemoe import compute_granitemoe_
 from maxtext.m3.models.granitemoe.modeling_granitemoe import compute_granitemoe_loss
 from maxtext.m3.models.granitemoe.modeling_granitemoe import create_granitemoe_model
 from maxtext.m3.models.granitemoe.modeling_granitemoe import GraniteMoeAttention
-from maxtext.m3.models.granitemoe.modeling_granitemoe import GraniteMoeConfig
 from maxtext.m3.models.granitemoe.modeling_granitemoe import GraniteMoeDecoderLayer
 from maxtext.m3.models.granitemoe.modeling_granitemoe import GraniteMoeExperts
 from maxtext.m3.models.granitemoe.modeling_granitemoe import GraniteMoeForwardOutput
@@ -44,7 +43,6 @@ __all__ = [
     "GRANITEMOE_MAXTEXT_TO_HF_PARAM_HOOK_FN",
     "GRANITEMOE_MAXTEXT_TO_HF_PARAM_MAPPING",
     "GraniteMoeAttention",
-    "GraniteMoeConfig",
     "GraniteMoeDecoderLayer",
     "GraniteMoeExperts",
     "GraniteMoeForwardOutput",

@@ -16,44 +16,33 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 import dataclasses
 import math
-import json
-import os
 from typing import Any, NamedTuple
 
 from flax import nnx
 import jax
 from jax.ad_checkpoint import checkpoint_name
 import jax.numpy as jnp
-from maxtext.m3.configs.moe_config import MoEConfig
-from maxtext.m3.core import remat as m3_core_remat
 from jax.sharding import PartitionSpec as P
+from maxtext.m3.configs.moe_config import MoEConfig
 from maxtext.m3.core import kernels as m3_kernels
 from maxtext.m3.core import moe as m3_moe
+from maxtext.m3.core import remat as m3_core_remat
 from maxtext.m3.core import rope as m3_rope
 from maxtext.m3.core import sharding as m3_sharding
+from maxtext.m3.models.granitemoe.granitemoe_config import GraniteMoeModelConfig
 import numpy as np
 
 # ==============================================================================
-# Section 1: Configuration & 4-Axis Logical Sharding
+# Section 1: Configuration Helpers & 4-Axis Logical Sharding
 # ==============================================================================
-
-_GRANITEMOE_ONLY_DEFAULTS: dict[str, Any] = {
-    "embedding_multiplier": 12.0,
-    "attention_multiplier": 0.015625,
-    "residual_multiplier": 0.22,
-    "logits_scaling": 6.0,
-    "attention_bias": False,
-    "attention_dropout": 0.0,
-    "hidden_act": "silu",
-    "matmul_precision": "default",
-}
 
 
 def _resolve_jnp_dtype(dt: Any) -> jnp.dtype:
-  """Resolves a string, NumPy dtype, or JAX dtype into a `jnp.dtype`."""
+  """Resolves a `DType`, string, NumPy dtype, or JAX dtype into a `jnp.dtype`."""
+  dt = getattr(dt, "value", dt)
   if isinstance(dt, jnp.dtype):
     return dt
   if isinstance(dt, np.dtype):
@@ -65,9 +54,10 @@ def _resolve_jnp_dtype(dt: Any) -> jnp.dtype:
   return jnp.dtype(dt)
 
 
-def _resolve_precision(precision_name: str) -> jax.lax.Precision:
-  """Maps config precision string to `jax.lax.Precision`."""
-  match precision_name:
+def _resolve_precision(precision_name: Any) -> jax.lax.Precision:
+  """Maps config precision string or enum to `jax.lax.Precision`."""
+  name = str(getattr(precision_name, "value", precision_name)).lower()
+  match name:
     case "highest" | "float32":
       return jax.lax.Precision.HIGHEST
     case "high":
@@ -78,207 +68,17 @@ def _resolve_precision(precision_name: str) -> jax.lax.Precision:
       raise ValueError(f"Unsupported matmul_precision {precision_name!r}.")
 
 
-@dataclasses.dataclass(frozen=True)
-class GraniteMoeConfig:
-  """Configuration for GraniteMoe (`ibm-granite/granite-3.0-1b-a400m-instruct` defaults)."""
-
-  vocab_size: int = 49155
-  hidden_size: int = 1024
-  intermediate_size: int = 512
-  num_hidden_layers: int = 24
-  num_attention_heads: int = 16
-  num_key_value_heads: int = 8
-  num_local_experts: int = 32
-  num_experts_per_tok: int = 8
-  rms_norm_eps: float = 1e-6
-  rope_theta: float = 10000.0
-  attention_bias: bool = False
-  attention_dropout: float = 0.0
-  hidden_act: str = "silu"
-  tie_word_embeddings: bool = True
-  embedding_multiplier: float = 12.0
-  attention_multiplier: float = 0.015625
-  residual_multiplier: float = 0.22
-  logits_scaling: float = 6.0
-  router_aux_loss_coef: float = 0.0
-  dtype: str = "float32"
-  weight_dtype: str = "float32"
-  scan_layers: bool = True
-  remat_policy: str = "none"
-  matmul_precision: str = "default"
-  sparse_matmul: bool = True
-  use_tokamax_gmm: bool = False
-  use_gmm_v2: bool = False
-  megablox: bool = False
-  capacity_factor: float = -1.0
-  ragged_buffer_factor: float = -1.0
-  moe_dropless_buffer_factor: float = -1.0
-  use_ragged_sort: bool = False
-  hardware: str = "tpu"
-
-  def __post_init__(self) -> None:
-    if self.hidden_size <= 0 or self.hidden_size % self.num_attention_heads != 0:
-      raise ValueError(
-          f"hidden_size ({self.hidden_size}) must be positive and divisible by "
-          f"num_attention_heads ({self.num_attention_heads})."
-      )
-    if (self.hidden_size // self.num_attention_heads) % 2 != 0:
-      raise ValueError(f"head_dim ({self.head_dim}) must be even for RoPE.")
-    if self.num_key_value_heads <= 0 or self.num_attention_heads % self.num_key_value_heads != 0:
-      raise ValueError(
-          f"num_attention_heads ({self.num_attention_heads}) must be divisible by "
-          f"num_key_value_heads ({self.num_key_value_heads})."
-      )
-    if not 1 <= self.num_experts_per_tok <= self.num_local_experts:
-      raise ValueError(f"num_experts_per_tok ({self.num_experts_per_tok}) must be in [1, {self.num_local_experts}].")
-    if self.logits_scaling == 0.0:
-      raise ValueError("logits_scaling must be non-zero.")
-    if not 0.0 <= self.attention_dropout < 1.0:
-      raise ValueError(f"attention_dropout ({self.attention_dropout}) must be in [0.0, 1.0).")
-    if self.hidden_act != "silu":
-      raise ValueError(f"GraniteMoe supports hidden_act='silu', got {self.hidden_act!r}.")
-    r_pol = "none" if self.remat_policy is None else self.remat_policy
-    if not isinstance(r_pol, str):
-      raise TypeError(f"GraniteMoeConfig.remat_policy must be a str, got {type(r_pol).__name__}.")
-    r_pol_lower = r_pol.lower()
-    if r_pol_lower not in m3_core_remat.REMAT_POLICIES:
-      raise ValueError(f"Unsupported remat_policy {self.remat_policy!r}; expected one of {m3_core_remat.REMAT_POLICIES}.")
-    if r_pol_lower != self.remat_policy:
-      object.__setattr__(self, "remat_policy", r_pol_lower)
-    for bool_attr in ("sparse_matmul", "use_tokamax_gmm", "use_gmm_v2", "megablox", "use_ragged_sort"):
-      val = getattr(self, bool_attr)
-      if not isinstance(val, bool):
-        raise ValueError(f"{bool_attr} must be a bool; got {val!r}.")
-    dbf = self.moe_dropless_buffer_factor
-    if isinstance(dbf, bool) or not isinstance(dbf, (int, float)):
-      raise ValueError(f"moe_dropless_buffer_factor must be a float (-1.0, 0.0, or > 0.0); got {dbf!r}.")
-    dbf_val = float(dbf)
-    if not math.isfinite(dbf_val) or (dbf_val < 0.0 and dbf_val != -1.0):
-      raise ValueError(f"moe_dropless_buffer_factor must be -1.0 (auto), 0.0 (unbounded), or > 0.0; got {dbf!r}.")
-    if self.ragged_buffer_factor > 0.0 and dbf_val > 0.0:
-      raise ValueError("ragged_buffer_factor > 0 and moe_dropless_buffer_factor > 0 cannot both be set.")
-    if self.capacity_factor > 0.0 and dbf_val > 0.0:
-      raise ValueError("capacity_factor > 0 and moe_dropless_buffer_factor > 0 cannot both be set.")
-
-  @property
-  def head_dim(self) -> int:
-    return self.hidden_size // self.num_attention_heads
-
-  @classmethod
-  def from_config(cls, config: Any, **overrides: Any) -> GraniteMoeConfig:
-    """Builds `GraniteMoeConfig` from `GraniteMoeConfig`, M3 `BaseConfig`, `MaxTextConfig`, HF config, or dict."""
-    if isinstance(config, cls):
-      if not overrides:
-        return config
-      rep = dict(overrides)
-      return dataclasses.replace(config, **rep)
-
-    if hasattr(config, "use_m3_model") and not getattr(config, "use_m3_model"):
-      raise ValueError("GraniteMoe requires use_m3_model=True.")
-
-    def _get(primary: str, *fallbacks: str, default: Any = dataclasses.MISSING) -> Any:
-      for key in (primary, *fallbacks):
-        if isinstance(config, Mapping) and key in config and config[key] is not None:
-          return config[key]
-        if not isinstance(config, Mapping) and hasattr(config, key):
-          val = getattr(config, key)
-          if val is not None:
-            return val
-      if default is not dataclasses.MISSING:
-        return default
-      raise KeyError(f"Missing required GraniteMoe config field {primary!r} (checked {(primary, *fallbacks)}).")
-
-    dtype_val = _get("dtype", "activations_dtype", "compute_dtype", default="float32")
-    weight_dtype_val = _get("weight_dtype", "weights_dtype", "param_dtype", default="float32")
-    remat_val = _get("remat_policy", default="none")
-    if remat_val is None or remat_val is False:
-      remat_val = "none"
-    elif remat_val is True:
-      remat_val = "full"
-    else:
-      remat_val = str(getattr(remat_val, "value", remat_val)).lower()
-
-    mp_val = _get("matmul_precision", default=_GRANITEMOE_ONLY_DEFAULTS["matmul_precision"])
-    mp_str = str(getattr(mp_val, "value", mp_val)).lower()
-
-    def _raw_bool(key: str, default: bool) -> Any:
-      if isinstance(config, Mapping) and key in config:
-        return config[key]
-      if not isinstance(config, Mapping) and hasattr(config, key):
-        return getattr(config, key)
-      return default
-
-    kwargs: dict[str, Any] = {
-        "vocab_size": int(_get("vocab_size", default=49155)),
-        "hidden_size": int(_get("hidden_size", "emb_dim", "base_emb_dim", default=1024)),
-        "intermediate_size": int(
-            _get("intermediate_size", "moe_mlp_dim", "base_moe_mlp_dim", "mlp_dim", "base_mlp_dim", default=512)
-        ),
-        "num_hidden_layers": int(_get("num_hidden_layers", "num_decoder_layers", "base_num_decoder_layers", default=24)),
-        "num_attention_heads": int(_get("num_attention_heads", "num_query_heads", "base_num_query_heads", default=16)),
-        "num_key_value_heads": int(_get("num_key_value_heads", "num_kv_heads", "base_num_kv_heads", default=8)),
-        "num_local_experts": int(_get("num_local_experts", "num_experts", default=32)),
-        "num_experts_per_tok": int(_get("num_experts_per_tok", default=8)),
-        "rms_norm_eps": float(_get("rms_norm_eps", "normalization_layer_epsilon", default=1e-6)),
-        "rope_theta": float(_get("rope_theta", "rope_max_timescale", default=10000.0)),
-        "attention_bias": bool(_get("attention_bias", default=_GRANITEMOE_ONLY_DEFAULTS["attention_bias"])),
-        "attention_dropout": float(_get("attention_dropout", default=_GRANITEMOE_ONLY_DEFAULTS["attention_dropout"])),
-        "hidden_act": str(_get("hidden_act", default=_GRANITEMOE_ONLY_DEFAULTS["hidden_act"])),
-        "tie_word_embeddings": bool(_get("tie_word_embeddings", "logits_via_embedding", default=True)),
-        "embedding_multiplier": float(
-            _get("embedding_multiplier", default=_GRANITEMOE_ONLY_DEFAULTS["embedding_multiplier"])
-        ),
-        "attention_multiplier": float(
-            _get("attention_multiplier", default=_GRANITEMOE_ONLY_DEFAULTS["attention_multiplier"])
-        ),
-        "residual_multiplier": float(
-            _get("residual_multiplier", default=_GRANITEMOE_ONLY_DEFAULTS["residual_multiplier"])
-        ),
-        "logits_scaling": float(_get("logits_scaling", default=_GRANITEMOE_ONLY_DEFAULTS["logits_scaling"])),
-        "router_aux_loss_coef": float(_get("router_aux_loss_coef", "load_balance_loss_weight", default=0.0)),
-        "dtype": _resolve_jnp_dtype(dtype_val).name,
-        "weight_dtype": _resolve_jnp_dtype(weight_dtype_val).name,
-        "scan_layers": bool(_get("scan_layers", default=True)),
-        "remat_policy": str(remat_val),
-        "matmul_precision": mp_str,
-        "sparse_matmul": _raw_bool("sparse_matmul", True),
-        "use_tokamax_gmm": _raw_bool("use_tokamax_gmm", False),
-        "use_gmm_v2": _raw_bool("use_gmm_v2", False),
-        "megablox": _raw_bool("megablox", False),
-        "capacity_factor": float(_get("capacity_factor", default=-1.0)),
-        "ragged_buffer_factor": float(_get("ragged_buffer_factor", default=-1.0)),
-        "moe_dropless_buffer_factor": (
-            -1.0
-            if (raw_dbf := _get("moe_dropless_buffer_factor", default=-1.0)) is None
-            else (raw_dbf if isinstance(raw_dbf, bool) or not isinstance(raw_dbf, (int, float)) else float(raw_dbf))
-        ),
-        "use_ragged_sort": _raw_bool("use_ragged_sort", False),
-        "hardware": str(_get("hardware", default="tpu")),
-    }
-    kwargs.update(overrides)
-    return cls(**kwargs)
-
-  from_maxtext_config = from_config
-
-  @classmethod
-  def from_hf_config_json(
-      cls,
-      path_or_dict: str | os.PathLike[str] | Mapping[str, Any],
-      **overrides: Any,
-  ) -> GraniteMoeConfig:
-    """Loads `GraniteMoeConfig` from an HF `config.json` file, directory, or parsed dict."""
-    if isinstance(path_or_dict, Mapping):
-      raw = dict(path_or_dict)
-    else:
-      cfg_path = os.fspath(path_or_dict)
-      if os.path.isdir(cfg_path):
-        cfg_path = os.path.join(cfg_path, "config.json")
-      with open(cfg_path, "r", encoding="utf-8") as f:
-        raw = json.load(f)
-    allowed = {f.name for f in dataclasses.fields(cls)}
-    filtered = {k: v for k, v in raw.items() if k in allowed and v is not None}
-    filtered.update(overrides)
-    return cls(**filtered)
+def _normalize_remat_policy(remat_policy: Any) -> str:
+  """Validates and normalizes `remat_policy` against `m3_core_remat.REMAT_POLICIES`."""
+  if remat_policy is None:
+    return "none"
+  r_pol = getattr(remat_policy, "value", remat_policy)
+  if not isinstance(r_pol, str):
+    raise TypeError(f"remat_policy must be a str, got {type(r_pol).__name__}.")
+  r_pol_lower = r_pol.lower()
+  if r_pol_lower not in m3_core_remat.REMAT_POLICIES:
+    raise ValueError(f"Unsupported remat_policy {remat_policy!r}; expected one of {m3_core_remat.REMAT_POLICIES}.")
+  return r_pol_lower
 
 
 @dataclasses.dataclass(frozen=True)
@@ -304,9 +104,9 @@ class GraniteMoeSharding(m3_sharding.Sharding):
   def from_mesh(
       cls,
       mesh: jax.sharding.Mesh,
-      config: GraniteMoeConfig | None = None,
+      config: GraniteMoeModelConfig | None = None,
   ) -> GraniteMoeSharding:
-    """Builds `GraniteMoeSharding` from a driver `Mesh` and optional `GraniteMoeConfig`."""
+    """Builds `GraniteMoeSharding` from a driver `Mesh` and optional `GraniteMoeModelConfig`."""
     required = {"data", "fsdp", "tensor", "expert"}
     axis_names = set(mesh.axis_names)
     if not required.issubset(axis_names):
@@ -406,7 +206,7 @@ class GraniteMoeKVCache(NamedTuple):
 
 
 def init_kv_cache(
-    config: GraniteMoeConfig,
+    config: GraniteMoeModelConfig,
     batch_size: int,
     max_seq_len: int,
     *,
@@ -415,7 +215,7 @@ def init_kv_cache(
     sharding: GraniteMoeSharding | None = None,
 ) -> GraniteMoeKVCache:
   """Allocates an empty zero-initialized external `GraniteMoeKVCache` without mutating model state."""
-  dt = _resolve_jnp_dtype(config.dtype if dtype is None else dtype)
+  dt = _resolve_jnp_dtype(config.compute_dtype if dtype is None else dtype)
   shape = (config.num_hidden_layers, batch_size, max_seq_len, config.num_key_value_heads, config.head_dim)
   k = jnp.zeros(shape, dtype=dt)
   v = jnp.zeros(shape, dtype=dt)
@@ -475,10 +275,11 @@ class GraniteMoeAttention(nnx.Module):
 
   def __init__(
       self,
-      config: GraniteMoeConfig,
+      config: GraniteMoeModelConfig,
       *,
       sharding: m3_sharding.Sharding | None = None,
       rngs: nnx.Rngs,
+      matmul_precision: str = "default",
   ):
     if rngs is None:
       raise ValueError("GraniteMoeAttention requires a non-None nnx.Rngs instance.")
@@ -490,11 +291,11 @@ class GraniteMoeAttention(nnx.Module):
     self.rope_theta = config.rope_theta
     self.attention_multiplier = config.attention_multiplier
     self.attention_dropout = float(config.attention_dropout)
-    self.precision = _resolve_precision(config.matmul_precision)
+    self.precision = _resolve_precision(matmul_precision)
     self.sharding = sharding
 
-    act_dt = _resolve_jnp_dtype(config.dtype)
-    w_dt = _resolve_jnp_dtype(config.weight_dtype)
+    act_dt = _resolve_jnp_dtype(config.compute_dtype)
+    w_dt = _resolve_jnp_dtype(config.param_dtype)
     use_bias = config.attention_bias
 
     q_spec = sharding("q_proj", ("embed", "heads")) if sharding else None
@@ -750,7 +551,7 @@ class GraniteMoeTopKRouter(nnx.Module):
 
   def __init__(
       self,
-      config: GraniteMoeConfig,
+      config: GraniteMoeModelConfig,
       *,
       sharding: m3_sharding.Sharding | None = None,
       rngs: nnx.Rngs,
@@ -760,7 +561,7 @@ class GraniteMoeTopKRouter(nnx.Module):
     self.hidden_size = config.hidden_size
     self.num_experts = config.num_local_experts
     self.top_k = config.num_experts_per_tok
-    w_dt = _resolve_jnp_dtype(config.weight_dtype)
+    w_dt = _resolve_jnp_dtype(config.param_dtype)
     spec = sharding("router", ("embed", None)) if sharding is not None else None
     init_val = nnx.initializers.normal(stddev=0.02)(rngs.params(), (self.hidden_size, self.num_experts), w_dt)
     self.weight = nnx.Param(init_val, out_sharding=spec)
@@ -790,11 +591,12 @@ class GraniteMoeExperts(nnx.Module):
 
   def __init__(
       self,
-      config: GraniteMoeConfig,
+      config: GraniteMoeModelConfig,
       *,
       sharding: m3_sharding.Sharding | None = None,
       rngs: nnx.Rngs,
       moe: MoEConfig | None = None,
+      matmul_precision: str = "default",
   ):
     if rngs is None:
       raise ValueError("GraniteMoeExperts requires a non-None nnx.Rngs instance.")
@@ -802,14 +604,18 @@ class GraniteMoeExperts(nnx.Module):
     self.hidden_size = config.hidden_size
     self.intermediate_size = config.intermediate_size
     self.top_k = config.num_experts_per_tok
-    self.precision = _resolve_precision(config.matmul_precision)
+    self.precision = _resolve_precision(matmul_precision)
     self.sharding = sharding
     self.executor = m3_moe.resolve_executor(
-        config, sharding, moe=moe, default_kernel="ragged_dot", allow_sharded_ragged_dot=True
+        config,
+        sharding,
+        moe=moe or MoEConfig(),
+        default_kernel=config.default_moe_kernel(),
+        allow_sharded_ragged_dot=True,
     )
     self.sparse_matmul = self.executor.kind != "dense"
 
-    w_dt = _resolve_jnp_dtype(config.weight_dtype)
+    w_dt = _resolve_jnp_dtype(config.param_dtype)
     gu_spec = sharding("gate_up_proj", ("experts", "embed_exp", None, "mlp")) if sharding else None
     down_spec = sharding("down_proj", ("experts", "mlp", "embed_exp")) if sharding else None
 
@@ -1057,11 +863,12 @@ class GraniteMoeMoE(nnx.Module):
 
   def __init__(
       self,
-      config: GraniteMoeConfig,
+      config: GraniteMoeModelConfig,
       *,
       sharding: m3_sharding.Sharding | None = None,
       rngs: nnx.Rngs,
       moe: MoEConfig | None = None,
+      matmul_precision: str = "default",
   ):
     if rngs is None:
       raise ValueError("GraniteMoeMoE requires a non-None nnx.Rngs instance.")
@@ -1069,7 +876,7 @@ class GraniteMoeMoE(nnx.Module):
     self.top_k = config.num_experts_per_tok
     self.sharding = sharding
     self.router = GraniteMoeTopKRouter(config, sharding=sharding, rngs=rngs)
-    self.experts = GraniteMoeExperts(config, sharding=sharding, rngs=rngs, moe=moe)
+    self.experts = GraniteMoeExperts(config, sharding=sharding, rngs=rngs, moe=moe, matmul_precision=matmul_precision)
 
   def __call__(
       self,
@@ -1149,25 +956,28 @@ class GraniteMoeDecoderLayer(nnx.Module):
 
   def __init__(
       self,
-      config: GraniteMoeConfig,
+      config: GraniteMoeModelConfig,
       *,
       sharding: m3_sharding.Sharding | None = None,
       rngs: nnx.Rngs,
       moe: MoEConfig | None = None,
+      matmul_precision: str = "default",
   ):
     if rngs is None:
       raise ValueError("GraniteMoeDecoderLayer requires a non-None nnx.Rngs instance.")
-    w_dt = _resolve_jnp_dtype(config.weight_dtype)
+    w_dt = _resolve_jnp_dtype(config.param_dtype)
     self.residual_multiplier = config.residual_multiplier
     self.sharding = sharding
     self.input_layernorm = GraniteMoeRMSNorm(
         config.hidden_size, eps=config.rms_norm_eps, param_dtype=w_dt, sharding=sharding
     )
-    self.self_attn = GraniteMoeAttention(config, sharding=sharding, rngs=rngs)
+    self.self_attn = GraniteMoeAttention(config, sharding=sharding, rngs=rngs, matmul_precision=matmul_precision)
     self.post_attention_layernorm = GraniteMoeRMSNorm(
         config.hidden_size, eps=config.rms_norm_eps, param_dtype=w_dt, sharding=sharding
     )
-    self.block_sparse_moe = GraniteMoeMoE(config, sharding=sharding, rngs=rngs, moe=moe)
+    self.block_sparse_moe = GraniteMoeMoE(
+        config, sharding=sharding, rngs=rngs, moe=moe, matmul_precision=matmul_precision
+    )
 
   def __call__(
       self,
@@ -1214,17 +1024,18 @@ class GraniteMoeDecoderLayer(nnx.Module):
 
 
 def _create_stacked_decoder_layers(
-    config: GraniteMoeConfig,
+    config: GraniteMoeModelConfig,
     *,
     sharding: m3_sharding.Sharding | None,
     mesh: jax.sharding.Mesh | None,
     rngs: nnx.Rngs,
     moe: MoEConfig | None = None,
+    matmul_precision: str = "default",
 ) -> GraniteMoeDecoderLayer:
   """Constructs `num_hidden_layers` stacked `GraniteMoeDecoderLayer` placed onto `NamedSharding(mesh, P(None, ...))`."""
 
   def _init_single(r: nnx.Rngs) -> GraniteMoeDecoderLayer:
-    return GraniteMoeDecoderLayer(config, sharding=sharding, rngs=r, moe=moe)
+    return GraniteMoeDecoderLayer(config, sharding=sharding, rngs=r, moe=moe, matmul_precision=matmul_precision)
 
   forked_rngs = rngs.split(config.num_hidden_layers)
   stacked = nnx.vmap(_init_single, in_axes=0, out_axes=0)(forked_rngs)
@@ -1307,45 +1118,98 @@ class GraniteMoeModel(nnx.Module):
 
   def __init__(
       self,
-      config: GraniteMoeConfig,
-      *,
+      config: Any,
       mesh: jax.sharding.Mesh | None = None,
+      *,
       sharding: GraniteMoeSharding | m3_sharding.Sharding | None = None,
       rngs: nnx.Rngs,
       moe: MoEConfig | None = None,
+      train_cfg: Any = None,
+      scan_layers: bool | None = None,
+      remat_policy: str | None = None,
+      matmul_precision: str | None = None,
   ):
     if rngs is None:
       raise ValueError("GraniteMoeModel requires a non-None nnx.Rngs instance.")
-    self.config = config
+    is_model_cfg = isinstance(config, GraniteMoeModelConfig)
+    model_cfg = config if is_model_cfg else GraniteMoeModelConfig.from_config(config)
+    if moe is None:
+      if train_cfg is not None:
+        moe = train_cfg.moe
+      elif not is_model_cfg:
+        m3_moe.validate_moe_config(config, require_moe=True, mesh=mesh, allow_sharded_ragged_dot=True)
+        moe = MoEConfig.from_pyconfig(config)
+    resolved_moe = (
+        moe
+        if (moe is not None and moe.kernel is not None)
+        else (moe or MoEConfig()).model_copy(update={"kernel": model_cfg.default_moe_kernel()})
+    )
+
+    if scan_layers is not None:
+      self.scan_layers = bool(scan_layers)
+    elif train_cfg is not None:
+      self.scan_layers = bool(train_cfg.transforms.scan_layers)
+    elif not is_model_cfg:
+      self.scan_layers = bool(getattr(config, "scan_layers", True))
+    else:
+      self.scan_layers = True
+
+    if remat_policy is not None:
+      self.remat_policy = _normalize_remat_policy(remat_policy)
+    elif train_cfg is not None:
+      self.remat_policy = _normalize_remat_policy(train_cfg.transforms.remat_policy)
+    elif not is_model_cfg:
+      self.remat_policy = _normalize_remat_policy(getattr(config, "remat_policy", "none"))
+    else:
+      self.remat_policy = "none"
+
+    if matmul_precision is not None:
+      mp_raw = matmul_precision
+    elif train_cfg is not None:
+      mp_raw = train_cfg.matmul_precision
+    elif not is_model_cfg:
+      mp_raw = getattr(config, "matmul_precision", "default")
+    else:
+      mp_raw = "default"
+    self.matmul_precision = str(getattr(mp_raw, "value", mp_raw)).lower()
+    self.precision = _resolve_precision(self.matmul_precision)
+
+    self.config = model_cfg
     self._m3_remat: Any = _REMAT_UNSET
     self.mesh = mesh
     if sharding is None and mesh is not None and not mesh.empty:
-      sharding = GraniteMoeSharding.from_mesh(mesh, config)
+      sharding = GraniteMoeSharding.from_mesh(mesh, model_cfg)
     self.sharding = sharding
-    self.precision = _resolve_precision(config.matmul_precision)
 
-    act_dt = _resolve_jnp_dtype(config.dtype)
-    w_dt = _resolve_jnp_dtype(config.weight_dtype)
+    act_dt = _resolve_jnp_dtype(model_cfg.compute_dtype)
+    w_dt = _resolve_jnp_dtype(model_cfg.param_dtype)
 
     emb_spec = sharding("embed_tokens", ("vocab", "embed")) if sharding else None
     self.embed_tokens = nnx.Embed(
-        num_embeddings=config.vocab_size,
-        features=config.hidden_size,
+        num_embeddings=model_cfg.vocab_size,
+        features=model_cfg.hidden_size,
         dtype=act_dt,
         param_dtype=w_dt,
         embedding_metadata={"out_sharding": emb_spec} if emb_spec is not None else {},
         rngs=rngs,
     )
-    self.layers = _create_stacked_decoder_layers(config, sharding=sharding, mesh=mesh, rngs=rngs, moe=moe)
-    self.norm = GraniteMoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps, param_dtype=w_dt, sharding=sharding)
+    self.layers = _create_stacked_decoder_layers(
+        model_cfg,
+        sharding=sharding,
+        mesh=mesh,
+        rngs=rngs,
+        moe=resolved_moe,
+        matmul_precision=self.matmul_precision,
+    )
+    self.norm = GraniteMoeRMSNorm(model_cfg.hidden_size, eps=model_cfg.rms_norm_eps, param_dtype=w_dt, sharding=sharding)
 
-    if config.tie_word_embeddings:
+    if model_cfg.tie_word_embeddings:
       self.lm_head = None
     else:
       lm_spec = sharding("lm_head", ("embed", "vocab")) if sharding else None
       self.lm_head = nnx.Linear(
-          config.hidden_size,
-          config.vocab_size,
+          model_cfg.hidden_size,
+          model_cfg.vocab_size,
           use_bias=False,
           dtype=act_dt,
           param_dtype=w_dt,
@@ -1388,7 +1252,7 @@ class GraniteMoeModel(nnx.Module):
       positions = start + jnp.arange(seq_len, dtype=jnp.int32)[None, :]
       positions = jnp.broadcast_to(positions, (bsz, seq_len))
 
-    act_dt = _resolve_jnp_dtype(self.config.dtype)
+    act_dt = _resolve_jnp_dtype(self.config.compute_dtype)
     hidden_states = self.embed_tokens(input_ids).astype(act_dt) * jnp.asarray(
         self.config.embedding_multiplier, dtype=act_dt
     )
@@ -1434,19 +1298,19 @@ class GraniteMoeModel(nnx.Module):
         if (
             self._m3_remat is not _REMAT_UNSET
             and self._m3_remat is not None
-            and self.config.scan_layers
+            and self.scan_layers
             and self.config.num_hidden_layers == 1
         )
         else self._m3_remat
     )
     layer_fn = _resolve_remat_callable(
         _run_one_layer,
-        self.config.remat_policy,
+        self.remat_policy,
         remat_ov,
-        prevent_cse=not self.config.scan_layers,
+        prevent_cse=not self.scan_layers,
     )
 
-    if self.config.scan_layers:
+    if self.scan_layers:
       scan_xs = (
           params_state,
           non_params_state,
@@ -1679,6 +1543,10 @@ def create_granitemoe_model(
     quant_mode_str: str | None = None,
     sharding: GraniteMoeSharding | m3_sharding.Sharding | None = None,
     moe: MoEConfig | None = None,
+    train_cfg: Any = None,
+    scan_layers: bool | None = None,
+    remat_policy: str | None = None,
+    matmul_precision: str | None = None,
     **overrides: Any,
 ) -> GraniteMoeModel:
   """Constructs `GraniteMoeModel` eagerly sharded on `mesh` (`model.mesh is mesh`), supporting `nnx.eval_shape`."""
@@ -1686,16 +1554,39 @@ def create_granitemoe_model(
     raise ValueError("rngs must be provided as a non-None nnx.Rngs instance.")
   if quant_mode_str not in (None, "", "train", "serve", "convert"):
     raise ValueError(f"Unsupported quant_mode_str for GraniteMoe: {quant_mode_str!r}.")
-  if not isinstance(config, GraniteMoeConfig) and getattr(config, "quantization", None) not in (None, ""):
+  if not isinstance(config, GraniteMoeModelConfig) and getattr(config, "quantization", None) not in (None, ""):
     raise ValueError(f"Quantization is unsupported for GraniteMoe: {getattr(config, 'quantization', None)!r}.")
 
-  granite_cfg = GraniteMoeConfig.from_config(config, **overrides)
+  if overrides:
+    if not isinstance(config, GraniteMoeModelConfig):
+      if moe is None and train_cfg is None:
+        m3_moe.validate_moe_config(config, require_moe=True, mesh=mesh, allow_sharded_ragged_dot=True)
+        moe = MoEConfig.from_pyconfig(config)
+      if scan_layers is None and train_cfg is None:
+        scan_layers = bool(getattr(config, "scan_layers", True))
+      if remat_policy is None and train_cfg is None:
+        remat_policy = getattr(config, "remat_policy", "none")
+      if matmul_precision is None and train_cfg is None:
+        matmul_precision = getattr(config, "matmul_precision", "default")
+    model_input: Any = GraniteMoeModelConfig.from_config(config, **overrides)
+  else:
+    model_input = config
+
+  model_kw: dict[str, Any] = {
+      "mesh": mesh,
+      "sharding": sharding,
+      "rngs": rngs,
+      "moe": moe,
+      "train_cfg": train_cfg,
+      "scan_layers": scan_layers,
+      "remat_policy": remat_policy,
+      "matmul_precision": matmul_precision,
+  }
   if mesh is not None and not mesh.empty:
-    resolved_sharding = sharding if sharding is not None else GraniteMoeSharding.from_mesh(mesh, granite_cfg)
     is_tracing = isinstance(jnp.zeros(()), jax.core.Tracer)
     if is_tracing:
       with nnx.use_eager_sharding(False):
-        return GraniteMoeModel(granite_cfg, mesh=mesh, sharding=resolved_sharding, rngs=rngs, moe=moe)
+        return GraniteMoeModel(model_input, **model_kw)
     with jax.sharding.set_mesh(mesh), nnx.use_eager_sharding(True):
-      return GraniteMoeModel(granite_cfg, mesh=mesh, sharding=resolved_sharding, rngs=rngs, moe=moe)
-  return GraniteMoeModel(granite_cfg, mesh=mesh, sharding=sharding, rngs=rngs, moe=moe)
+      return GraniteMoeModel(model_input, **model_kw)
+  return GraniteMoeModel(model_input, **model_kw)

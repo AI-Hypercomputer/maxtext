@@ -50,6 +50,7 @@ from maxtext.checkpoint_conversion.utils import hf_shape
 from maxtext.checkpoint_conversion.utils import param_mapping
 from maxtext.configs import pyconfig
 from maxtext.m3 import models as m3_models
+from maxtext.m3.configs.moe_config import MoEConfig
 from maxtext.m3.core import kernels as m3_kernels
 from maxtext.m3.core import moe as m3_moe
 from maxtext.m3.core import sharding as m3_sharding
@@ -77,9 +78,8 @@ except ImportError:
 
 # Non-square synthetic dimensions (2 * intermediate_size = 96 != hidden_size = 64)
 # so accidental expert weight transposes fail immediately.
-def _make_mini_config(**overrides: Any) -> modeling_granitemoe.GraniteMoeConfig:
-  """Builds a tiny non-square GraniteMoeConfig for fast unit and parity tests."""
-  model_fields = set(granitemoe_config.GraniteMoeModelConfig.model_fields)
+def _make_mini_config(**overrides: Any) -> granitemoe_config.GraniteMoeModelConfig:
+  """Builds a tiny non-square GraniteMoeModelConfig for fast unit and parity tests."""
   model_overrides: dict[str, Any] = {
       "intermediate_size": 48,
       "num_local_experts": 8,
@@ -87,23 +87,16 @@ def _make_mini_config(**overrides: Any) -> modeling_granitemoe.GraniteMoeConfig:
       "compute_dtype": "float32",
       "param_dtype": "float32",
   }
-  runtime_overrides: dict[str, Any] = {
-      "scan_layers": True,
-      "remat_policy": "none",
-      "matmul_precision": "highest",
-  }
   for key, val in overrides.items():
     if key == "dtype":
       model_overrides["compute_dtype"] = val
     elif key == "weight_dtype":
       model_overrides["param_dtype"] = val
-    elif key in model_fields:
-      model_overrides[key] = val
     else:
-      runtime_overrides[key] = val
+      model_overrides[key] = val
   base = m3_test_utils.tiny_model_config("granite-3.0-1b-a400m", **model_overrides)
   assert isinstance(base, granitemoe_config.GraniteMoeModelConfig)
-  return dataclasses.replace(base.to_granitemoe_config(), **runtime_overrides)
+  return base
 
 
 def _flatten_nnx_vars(state: Any) -> list[tuple[str, Any]]:
@@ -336,14 +329,24 @@ class GraniteMoeConformanceTest(absltest.TestCase):
 
   def test_check1_scan_equivalence_and_path_transparency(self):
     mesh = m3_sharding.create_mesh(devices=_get_devices(1))
-    cfg_scan = _make_mini_config(scan_layers=True, remat_policy="none")
-    cfg_unroll = _make_mini_config(scan_layers=False, remat_policy="none")
+    cfg = _make_mini_config()
 
     with self.assertRaises((TypeError, ValueError)):
-      modeling_granitemoe.create_granitemoe_model(cfg_scan, mesh=mesh, rngs=None)  # type: ignore[arg-type]
+      modeling_granitemoe.create_granitemoe_model(
+          cfg,
+          mesh=mesh,
+          rngs=None,  # type: ignore[arg-type]
+          scan_layers=True,
+          remat_policy="none",
+          matmul_precision="highest",
+      )
 
-    model_scan = modeling_granitemoe.create_granitemoe_model(cfg_scan, mesh=mesh, rngs=nnx.Rngs(0))
-    model_unroll = modeling_granitemoe.create_granitemoe_model(cfg_unroll, mesh=mesh, rngs=nnx.Rngs(1))
+    model_scan = modeling_granitemoe.create_granitemoe_model(
+        cfg, mesh=mesh, rngs=nnx.Rngs(0), scan_layers=True, remat_policy="none", matmul_precision="highest"
+    )
+    model_unroll = modeling_granitemoe.create_granitemoe_model(
+        cfg, mesh=mesh, rngs=nnx.Rngs(1), scan_layers=False, remat_policy="none", matmul_precision="highest"
+    )
 
     meta_scan = [
         (p, type(v), v.get_raw_value().shape, v.get_raw_value().dtype)
@@ -360,7 +363,7 @@ class GraniteMoeConformanceTest(absltest.TestCase):
       self.assertFalse(hasattr(node, "layer_idx"), f"Submodule {path} must not store Python int layer_idx.")
 
     nnx.update(model_unroll, nnx.clone(nnx.state(model_scan)))
-    tokens = jax.random.randint(jax.random.PRNGKey(7), (2, 12), 0, cfg_scan.vocab_size)
+    tokens = jax.random.randint(jax.random.PRNGKey(7), (2, 12), 0, cfg.vocab_size)
     # Jitted forwards: eager dispatch of the unrolled layers is much slower than one compile per variant.
     fwd = nnx.jit(lambda m, t: m(t))
     fwd_aux = nnx.jit(lambda m, t: m(t, return_aux=True))
@@ -377,11 +380,12 @@ class GraniteMoeConformanceTest(absltest.TestCase):
     )
 
     # Also verify `attention_dropout > 0` is active when `deterministic=False` and matches across scan vs unroll.
+    drop_cfg = _make_mini_config(attention_dropout=0.25)
     drop_scan = modeling_granitemoe.create_granitemoe_model(
-        _make_mini_config(scan_layers=True, attention_dropout=0.25), mesh=mesh, rngs=nnx.Rngs(0)
+        drop_cfg, mesh=mesh, rngs=nnx.Rngs(0), scan_layers=True, matmul_precision="highest"
     )
     drop_unroll = modeling_granitemoe.create_granitemoe_model(
-        _make_mini_config(scan_layers=False, attention_dropout=0.25), mesh=mesh, rngs=nnx.Rngs(1)
+        drop_cfg, mesh=mesh, rngs=nnx.Rngs(1), scan_layers=False, matmul_precision="highest"
     )
     nnx.update(drop_scan, nnx.clone(nnx.state(model_scan)))
     nnx.update(drop_unroll, nnx.clone(nnx.state(model_scan)))
@@ -395,8 +399,10 @@ class GraniteMoeConformanceTest(absltest.TestCase):
 
   def test_check2_all_leaf_and_all_expert_grad_health(self):
     mesh = m3_sharding.create_mesh(devices=_get_devices(1))
-    cfg = _make_mini_config(scan_layers=True, router_aux_loss_coef=0.05, tie_word_embeddings=False)
-    model = modeling_granitemoe.create_granitemoe_model(cfg, mesh=mesh, rngs=nnx.Rngs(3))
+    cfg = _make_mini_config(router_aux_loss_coef=0.05, tie_word_embeddings=False)
+    model = modeling_granitemoe.create_granitemoe_model(
+        cfg, mesh=mesh, rngs=nnx.Rngs(3), scan_layers=True, matmul_precision="highest"
+    )
 
     all_vars = _flatten_nnx_vars(nnx.state(model))
     self.assertNotEmpty(all_vars)
@@ -434,8 +440,9 @@ class GraniteMoeConformanceTest(absltest.TestCase):
 
   def test_check3_remat_equivalence_and_non_param_state_stability(self):
     mesh = m3_sharding.create_mesh(devices=_get_devices(1))
+    cfg = _make_mini_config()
     ref_model = modeling_granitemoe.create_granitemoe_model(
-        _make_mini_config(scan_layers=False, remat_policy="none"), mesh=mesh, rngs=nnx.Rngs(5)
+        cfg, mesh=mesh, rngs=nnx.Rngs(5), scan_layers=False, remat_policy="none", matmul_precision="highest"
     )
     ref_state = nnx.clone(nnx.state(ref_model))
 
@@ -465,9 +472,12 @@ class GraniteMoeConformanceTest(absltest.TestCase):
           if (scan_layers, remat_policy) == (False, "none"):
             continue
           var_model = modeling_granitemoe.create_granitemoe_model(
-              _make_mini_config(scan_layers=scan_layers, remat_policy=remat_policy),
+              cfg,
               mesh=mesh,
               rngs=nnx.Rngs(99),
+              scan_layers=scan_layers,
+              remat_policy=remat_policy,
+              matmul_precision="highest",
           )
           nnx.update(var_model, nnx.clone(ref_state))
           (var_loss, var_aux), var_grads = _eval_loss_and_grads(var_model)
@@ -720,8 +730,10 @@ class GraniteMoeConformanceTest(absltest.TestCase):
     def _pos(p: int) -> jax.Array:
       return jnp.asarray(p, dtype=jnp.int32)
 
-    cfg = _make_mini_config(scan_layers=scan_layers)
-    model = modeling_granitemoe.create_granitemoe_model(cfg, mesh=mesh, rngs=nnx.Rngs(17))
+    cfg = _make_mini_config()
+    model = modeling_granitemoe.create_granitemoe_model(
+        cfg, mesh=mesh, rngs=nnx.Rngs(17), scan_layers=scan_layers, matmul_precision="highest"
+    )
     seq = jax.random.randint(jax.random.PRNGKey(31), (1, 8), 0, cfg.vocab_size)
 
     with jax.sharding.set_mesh(mesh):
@@ -805,7 +817,7 @@ class GraniteMoeConformanceTest(absltest.TestCase):
       hf_cfg_obj: Any = hf_model_configs.HF_MODEL_CONFIGS["granite-3.0-1b-a400m"]
       hf_cfg_dict: dict[str, Any] = hf_cfg_obj.to_dict()
     except ImportError:
-      hf_cfg_dict = dataclasses.asdict(modeling_granitemoe.GraniteMoeConfig())
+      hf_cfg_dict = granitemoe_config.GraniteMoeModelConfig.granite_3_0_1b_a400m().model_dump()
       hf_cfg_obj = hf_cfg_dict
 
     expected_hf_shapes = hf_shape.HF_SHAPE["granite-3.0-1b-a400m"](hf_cfg_dict)
@@ -877,10 +889,10 @@ class GraniteMoeConformanceTest(absltest.TestCase):
           self.assertEqual(diff, 0.0, f"Non-zero roundtrip diff on {k} (tie={tie}, dt={dt})")
 
         if proc_mt_param is not None:
-          mini_hf_cfg = dataclasses.asdict(cfg)
-          mini_pmap = param_mapping.PARAM_MAPPING["granite-3.0-1b-a400m"](mini_hf_cfg, cfg, scan_layers=cfg.scan_layers)
+          mini_hf_cfg = cfg.model_dump()
+          mini_pmap = param_mapping.PARAM_MAPPING["granite-3.0-1b-a400m"](mini_hf_cfg, cfg, scan_layers=True)
           mini_hooks_hf = param_mapping.HOOK_FNS["granite-3.0-1b-a400m"](
-              mini_hf_cfg, cfg, scan_layers=cfg.scan_layers, saving_to_hf=True
+              mini_hf_cfg, cfg, scan_layers=True, saving_to_hf=True
           )
           mini_shapes = hf_shape.HF_SHAPE["granite-3.0-1b-a400m"](mini_hf_cfg)
           exported_via_central: dict[str, np.ndarray] = {}
@@ -889,7 +901,7 @@ class GraniteMoeConformanceTest(absltest.TestCase):
               (),
               {
                   "param_scan_axis": 0,
-                  "scan_layers": cfg.scan_layers,
+                  "scan_layers": True,
                   "weight_dtype": dt,
                   "base_num_decoder_layers": cfg.num_hidden_layers,
               },
@@ -1017,13 +1029,15 @@ class GraniteMoeConformanceTest(absltest.TestCase):
   def _run_check8_multi_mesh(self, mesh_specs: list[tuple[str, dict[str, int], int]]):
     """Check 8 on each `(name, mesh axes, device count)` in `mesh_specs` against a single-device reference."""
     # Reference single-device forward + backward values in fp32 (Precision.HIGHEST).
-    cfg = _make_mini_config(scan_layers=True, router_aux_loss_coef=0.05)
+    cfg = _make_mini_config(router_aux_loss_coef=0.05)
     tokens_np = np.random.default_rng(7).integers(0, cfg.vocab_size, size=(8, 4), dtype=np.int32)
     targets_np = np.random.default_rng(8).integers(0, cfg.vocab_size, size=(8, 4), dtype=np.int32)
     mask_np = np.ones((8, 4), dtype=np.int32)
 
     mesh_1 = m3_sharding.create_mesh(devices=_get_devices(1))
-    ref_model = modeling_granitemoe.create_granitemoe_model(cfg, mesh=mesh_1, rngs=nnx.Rngs(41))
+    ref_model = modeling_granitemoe.create_granitemoe_model(
+        cfg, mesh=mesh_1, rngs=nnx.Rngs(41), scan_layers=True, matmul_precision="highest"
+    )
     ref_gdef, ref_params_st, ref_rest_st = nnx.split(ref_model, nnx.Param, ...)
     ref_pure = jax.tree.map(np.asarray, nnx.to_pure_dict(ref_params_st))
 
@@ -1090,7 +1104,9 @@ class GraniteMoeConformanceTest(absltest.TestCase):
         )
         continue
       mesh = m3_sharding.create_mesh(ici=ici, devices=_get_devices(ndev))
-      model = modeling_granitemoe.create_granitemoe_model(cfg, mesh=mesh, rngs=nnx.Rngs(41))
+      model = modeling_granitemoe.create_granitemoe_model(
+          cfg, mesh=mesh, rngs=nnx.Rngs(41), scan_layers=True, matmul_precision="highest"
+      )
       checkpoint_mappings_granitemoe.load_pure_dict_into_model(model, ref_pure)
       forbidden = _forbidden_expert_shapes(model, tp_size=int(mesh.shape["tensor"]))
 
@@ -1243,8 +1259,7 @@ class GraniteMoeConformanceTest(absltest.TestCase):
             mesh_4,
             rngs=nnx.Rngs(0),
             quant_mode_str="train",
-            use_tokamax_gmm=True,
-            use_gmm_v2=True,
+            moe=MoEConfig(kernel="gmm_v2"),
             **mini_overrides,
         )
     )
@@ -1306,16 +1321,15 @@ class GraniteMoeGoldenParityAndPerturbTest(absltest.TestCase):
     for label in ("tied", "untied"):
       case = payload["cases"][label]
       tie = bool(case["tie_word_embeddings"])
-      cfg = modeling_granitemoe.GraniteMoeConfig(
+      cfg = granitemoe_config.GraniteMoeModelConfig(
           tie_word_embeddings=tie,
-          dtype="float32",
-          weight_dtype="float32",
-          scan_layers=True,
-          remat_policy="none",
-          matmul_precision="highest",
+          compute_dtype="float32",
+          param_dtype="float32",
           **cfg_raw,
       )
-      m3_model = modeling_granitemoe.create_granitemoe_model(cfg, mesh=mesh, rngs=nnx.Rngs(0))
+      m3_model = modeling_granitemoe.create_granitemoe_model(
+          cfg, mesh=mesh, rngs=nnx.Rngs(0), scan_layers=True, remat_policy="none", matmul_precision="highest"
+      )
       np_sd = _build_deterministic_hf_weights(cfg_raw, tie=tie, seed=int(case["seed"]))
       checkpoint_mappings_granitemoe.load_hf_weights_into_model(m3_model, np_sd)
 
@@ -1364,17 +1378,16 @@ class GraniteMoeGoldenParityAndPerturbTest(absltest.TestCase):
     payload = self._load_golden()
     cfg_raw = payload["config"]
     case = payload["cases"]["tied"]
-    cfg = modeling_granitemoe.GraniteMoeConfig(
+    cfg = granitemoe_config.GraniteMoeModelConfig(
         tie_word_embeddings=True,
-        dtype="float32",
-        weight_dtype="float32",
-        scan_layers=True,
-        remat_policy="none",
-        matmul_precision="highest",
+        compute_dtype="float32",
+        param_dtype="float32",
         **cfg_raw,
     )
     mesh = m3_sharding.create_mesh(devices=_get_devices(1))
-    base_model = modeling_granitemoe.create_granitemoe_model(cfg, mesh=mesh, rngs=nnx.Rngs(0))
+    base_model = modeling_granitemoe.create_granitemoe_model(
+        cfg, mesh=mesh, rngs=nnx.Rngs(0), scan_layers=True, remat_policy="none", matmul_precision="highest"
+    )
     checkpoint_mappings_granitemoe.load_hf_weights_into_model(
         base_model, _build_deterministic_hf_weights(cfg_raw, tie=True, seed=int(case["seed"]))
     )
@@ -1392,8 +1405,10 @@ class GraniteMoeGoldenParityAndPerturbTest(absltest.TestCase):
     _assert_parity(base_model)
 
     def _clone_with_cfg(**cfg_overrides: Any) -> modeling_granitemoe.GraniteMoeModel:
-      new_cfg = dataclasses.replace(base_model.config, **cfg_overrides)
-      cloned = modeling_granitemoe.create_granitemoe_model(new_cfg, mesh=mesh, rngs=nnx.Rngs(0))
+      new_cfg = granitemoe_config.GraniteMoeModelConfig.from_config(base_model.config, **cfg_overrides)
+      cloned = modeling_granitemoe.create_granitemoe_model(
+          new_cfg, mesh=mesh, rngs=nnx.Rngs(0), scan_layers=True, remat_policy="none", matmul_precision="highest"
+      )
       nnx.update(cloned, nnx.clone(nnx.state(base_model)))
       return cloned
 
@@ -1473,26 +1488,26 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
       d_var.set_value(jax.device_put(s_var.get_value(), shd) if shd is not None else jnp.asarray(s_var.get_value()))
 
   def test_sparse_matmul_config_validation_and_sharding_axes(self):
-    self.assertTrue(modeling_granitemoe.GraniteMoeConfig().sparse_matmul)
-    self.assertFalse(_make_mini_config(sparse_matmul=False).sparse_matmul)
-    for bad_bool in ("yes", "false", 1, 0, None):
-      with self.assertRaisesRegex(ValueError, "sparse_matmul must be a bool"):
-        _make_mini_config(sparse_matmul=bad_bool)
-      with self.assertRaisesRegex(ValueError, "sparse_matmul must be a bool"):
-        modeling_granitemoe.GraniteMoeConfig.from_maxtext_config(types.SimpleNamespace(sparse_matmul=bad_bool))
-      with self.assertRaisesRegex(ValueError, "sparse_matmul must be a bool"):
-        modeling_granitemoe.GraniteMoeConfig.from_maxtext_config(
-            modeling_granitemoe.GraniteMoeConfig(), sparse_matmul=bad_bool
-        )
-      for bool_flag in ("use_tokamax_gmm", "use_gmm_v2", "megablox", "use_ragged_sort"):
-        with self.assertRaisesRegex(ValueError, f"{bool_flag} must be a bool"):
-          modeling_granitemoe.GraniteMoeConfig.from_maxtext_config(types.SimpleNamespace(**{bool_flag: bad_bool}))
-        with self.assertRaisesRegex(ValueError, f"{bool_flag} must be a bool"):
-          modeling_granitemoe.GraniteMoeConfig.from_maxtext_config({bool_flag: bad_bool})
+    self.assertEqual(granitemoe_config.GraniteMoeModelConfig.granite_3_0_1b_a400m().default_moe_kernel(), "ragged_dot")
+    mini = _make_mini_config(hidden_size=32, intermediate_size=16, num_local_experts=4, num_experts_per_tok=2)
+    exp_default = modeling_granitemoe.GraniteMoeExperts(mini, rngs=nnx.Rngs(0), matmul_precision="highest")
+    self.assertTrue(exp_default.sparse_matmul)
+    self.assertEqual(exp_default.executor.kind, "ragged_dot")
+    exp_dense = modeling_granitemoe.GraniteMoeExperts(
+        mini, rngs=nnx.Rngs(0), moe=MoEConfig(kernel="dense"), matmul_precision="highest"
+    )
+    self.assertFalse(exp_dense.sparse_matmul)
+    self.assertEqual(exp_dense.executor.kind, "dense")
 
-    ns = types.SimpleNamespace(sparse_matmul=True)
-    self.assertTrue(modeling_granitemoe.GraniteMoeConfig.from_maxtext_config(ns).sparse_matmul)
-    self.assertFalse(modeling_granitemoe.GraniteMoeConfig.from_maxtext_config(ns, sparse_matmul=False).sparse_matmul)
+    with self.assertRaises(ValueError):
+      MoEConfig(kernel="bogus_kernel")  # type: ignore[arg-type]
+    with self.assertRaises(ValueError):
+      MoEConfig.from_pyconfig(
+          types.SimpleNamespace(sparse_matmul=True, megablox=False, use_tokamax_gmm=False, use_gmm_v2=True)
+      )
+    for bad_bool in ("not_a_bool", None):
+      with self.assertRaises(ValueError):
+        MoEConfig(use_ragged_sort=bad_bool)  # type: ignore[arg-type]
 
     ns_moe = types.SimpleNamespace(
         sparse_matmul=True,
@@ -1501,23 +1516,22 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
         megablox=False,
         capacity_factor=1.25,
         ragged_buffer_factor=1.5,
+        moe_dropless_buffer_factor=-1.0,
         use_ragged_sort=True,
-        hardware="cpu",
     )
-    c_moe = modeling_granitemoe.GraniteMoeConfig.from_maxtext_config(ns_moe)
-    self.assertTrue(c_moe.use_tokamax_gmm)
-    self.assertFalse(c_moe.use_gmm_v2)
-    self.assertFalse(c_moe.megablox)
-    self.assertEqual(c_moe.capacity_factor, 1.25)
-    self.assertEqual(c_moe.ragged_buffer_factor, 1.5)
-    self.assertTrue(c_moe.use_ragged_sort)
-    self.assertEqual(c_moe.hardware, "cpu")
+    moe_cfg = MoEConfig.from_pyconfig(ns_moe)
+    self.assertEqual(moe_cfg.kernel, "tokamax")
+    self.assertEqual(moe_cfg.capacity_factor, 1.25)
+    self.assertEqual(moe_cfg.ragged_buffer_factor, 1.5)
+    self.assertTrue(moe_cfg.use_ragged_sort)
     mesh_1 = m3_sharding.create_mesh(devices=jax.devices()[:1])
     with jax.set_mesh(mesh_1):
       exp_moe = modeling_granitemoe.GraniteMoeExperts(
-          dataclasses.replace(c_moe, hidden_size=32, intermediate_size=16, num_local_experts=4, num_experts_per_tok=2),
+          mini,
           sharding=modeling_granitemoe.GraniteMoeSharding(),
           rngs=nnx.Rngs(0),
+          moe=moe_cfg,
+          matmul_precision="highest",
       )
     self.assertEqual(exp_moe.executor.kind, "tokamax")
     self.assertEqual(exp_moe.executor.capacity_factor, 1.25)
@@ -1529,23 +1543,25 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
         use_tokamax_gmm=True,
         use_gmm_v2=True,
         megablox=False,
+        capacity_factor=-1.0,
+        ragged_buffer_factor=-1.0,
         moe_dropless_buffer_factor=1.5,
-        hardware="cpu",
+        use_ragged_sort=False,
     )
-    c_dbf = modeling_granitemoe.GraniteMoeConfig.from_maxtext_config(ns_dbf)
-    self.assertEqual(c_dbf.moe_dropless_buffer_factor, 1.5)
+    moe_dbf = MoEConfig.from_pyconfig(ns_dbf)
+    self.assertEqual(moe_dbf.dropless_buffer_factor, 1.5)
     with jax.set_mesh(mesh_1):
       exp_dbf = modeling_granitemoe.GraniteMoeExperts(
-          dataclasses.replace(c_dbf, hidden_size=32, intermediate_size=16, num_local_experts=4, num_experts_per_tok=2),
+          mini,
           sharding=modeling_granitemoe.GraniteMoeSharding(),
           rngs=nnx.Rngs(0),
+          moe=moe_dbf,
+          matmul_precision="highest",
       )
     self.assertEqual(exp_dbf.executor.dropless_buffer_factor, 1.5)
     for bad_dbf in (True, -2.0):
-      with self.assertRaisesRegex(ValueError, "moe_dropless_buffer_factor"):
-        modeling_granitemoe.GraniteMoeConfig.from_maxtext_config(
-            types.SimpleNamespace(moe_dropless_buffer_factor=bad_dbf)
-        )
+      with self.assertRaises(ValueError):
+        MoEConfig(dropless_buffer_factor=bad_dbf)
 
     shd = modeling_granitemoe.GraniteMoeSharding()
     self.assertEqual(
@@ -1558,18 +1574,15 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
     if len(devices) < 4:
       self.skipTest(f"Requires >= 4 devices; got {len(devices)}.")
     mesh_ep4 = m3_sharding.create_mesh(ici={"expert": 4}, devices=devices[:4])
-    cfg_ep_dbf = _make_mini_config(
-        num_local_experts=8,
-        sparse_matmul=True,
-        use_tokamax_gmm=True,
-        use_gmm_v2=True,
-        moe_dropless_buffer_factor=1.5,
-    )
+    cfg_ep_dbf = _make_mini_config(num_local_experts=8)
+    moe_ep_dbf = MoEConfig(kernel="gmm_v2", dropless_buffer_factor=1.5)
     with jax.set_mesh(mesh_ep4):
       exp_ep_dbf = modeling_granitemoe.GraniteMoeExperts(
           cfg_ep_dbf,
           sharding=modeling_granitemoe.GraniteMoeSharding(ep_size=4, num_experts=8),
           rngs=nnx.Rngs(0),
+          moe=moe_ep_dbf,
+          matmul_precision="highest",
       )
       with self.assertRaisesRegex(NotImplementedError, "moe_dropless_buffer_factor"):
         exp_ep_dbf(
@@ -1579,14 +1592,15 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
         )
 
   def test_single_device_tokamax_forward_vjp_parity(self):
-    cfg_ref = _make_mini_config(sparse_matmul=False)
-    cfg_tok = _make_mini_config(sparse_matmul=True, use_tokamax_gmm=True, use_gmm_v2=True)
-    exp_ref = modeling_granitemoe.GraniteMoeExperts(cfg_ref, rngs=nnx.Rngs(5))
-    exp_tok = modeling_granitemoe.GraniteMoeExperts(cfg_tok, rngs=nnx.Rngs(5))
+    cfg = _make_mini_config()
+    moe_dense = MoEConfig(kernel="dense")
+    moe_gmm_v2 = MoEConfig(kernel="gmm_v2")
+    exp_ref = modeling_granitemoe.GraniteMoeExperts(cfg, rngs=nnx.Rngs(5), moe=moe_dense, matmul_precision="highest")
+    exp_tok = modeling_granitemoe.GraniteMoeExperts(cfg, rngs=nnx.Rngs(5), moe=moe_gmm_v2, matmul_precision="highest")
     self._sync_nnx_vars(exp_ref, exp_tok)
 
     # Small token count (2 * 3 = 6 tokens * top_k=2 -> M=12 < 128) + sentinel -1 unassigned slot (F6, F8).
-    x = jax.random.normal(jax.random.PRNGKey(13), (2, 3, cfg_ref.hidden_size), dtype=jnp.float32)
+    x = jax.random.normal(jax.random.PRNGKey(13), (2, 3, cfg.hidden_size), dtype=jnp.float32)
     idx = jnp.array([[[0, 1], [2, -1], [4, 5]], [[1, 3], [6, 7], [0, -1]]], dtype=jnp.int32)
     gates = jnp.array(
         [[[0.6, 0.4], [1.0, 0.9], [0.5, 0.5]], [[0.7, 0.3], [0.2, 0.8], [1.0, 0.5]]],
@@ -1618,18 +1632,18 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
     )
 
     # Negative control: perturbing gate_up_proj breaks output parity.
-    exp_bad = modeling_granitemoe.GraniteMoeExperts(cfg_tok, rngs=nnx.Rngs(5))
+    exp_bad = modeling_granitemoe.GraniteMoeExperts(cfg, rngs=nnx.Rngs(5), moe=moe_gmm_v2, matmul_precision="highest")
     self._sync_nnx_vars(exp_ref, exp_bad)
     exp_bad.gate_up_proj.set_value(exp_bad.gate_up_proj.get_value() + 2.0)
     self.assertGreater(float(jnp.max(jnp.abs(exp_bad(x, idx, gates) - out_ref))), 1e-3)
 
     # Single-device ragged_dot capacity_factor and ragged_buffer_factor parity vs dense.
-    cfg_cap_d = _make_mini_config(sparse_matmul=False, capacity_factor=0.5)
-    cfg_cap_r = _make_mini_config(
-        sparse_matmul=True, use_tokamax_gmm=False, use_gmm_v2=False, capacity_factor=0.5, hardware="cpu"
+    exp_cap_d = modeling_granitemoe.GraniteMoeExperts(
+        cfg, rngs=nnx.Rngs(5), moe=MoEConfig(kernel="dense", capacity_factor=0.5), matmul_precision="highest"
     )
-    exp_cap_d = modeling_granitemoe.GraniteMoeExperts(cfg_cap_d, rngs=nnx.Rngs(5))
-    exp_cap_r = modeling_granitemoe.GraniteMoeExperts(cfg_cap_r, rngs=nnx.Rngs(5))
+    exp_cap_r = modeling_granitemoe.GraniteMoeExperts(
+        cfg, rngs=nnx.Rngs(5), moe=MoEConfig(kernel="ragged_dot", capacity_factor=0.5), matmul_precision="highest"
+    )
     self._sync_nnx_vars(exp_ref, exp_cap_d)
     self._sync_nnx_vars(exp_ref, exp_cap_r)
     idx_skew = jnp.zeros_like(idx)
@@ -1645,13 +1659,14 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
     devices = jax.devices()
     if len(devices) < 4:
       self.skipTest(f"Requires >= 4 devices; got {len(devices)}.")
-    cfg_ref = _make_mini_config(sparse_matmul=False)
-    cfg_tok = _make_mini_config(sparse_matmul=True, use_tokamax_gmm=True, use_gmm_v2=True)
+    cfg = _make_mini_config()
+    moe_dense = MoEConfig(kernel="dense")
+    moe_gmm_v2 = MoEConfig(kernel="gmm_v2")
 
-    def _moe_forbidden_shapes(cfg: modeling_granitemoe.GraniteMoeConfig, tp_size: int) -> dict[tuple[int, ...], str]:
-      n_exp = cfg.num_local_experts
-      h_dim = cfg.hidden_size
-      i_dim = cfg.intermediate_size
+    def _moe_forbidden_shapes(m_cfg: granitemoe_config.GraniteMoeModelConfig, tp_size: int) -> dict[tuple[int, ...], str]:
+      n_exp = m_cfg.num_local_experts
+      h_dim = m_cfg.hidden_size
+      i_dim = m_cfg.intermediate_size
       forbidden: dict[tuple[int, ...], str] = {
           (n_exp, h_dim, 2, i_dim): "experts.gate_up_proj",
           (n_exp, h_dim, 2 * i_dim): "experts.gate_up_proj[collapsed]",
@@ -1666,8 +1681,8 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
         forbidden[(n_exp, i_tp, h_dim)] = "experts.down_proj[tp_shard]"
       return forbidden
 
-    moe_ref = modeling_granitemoe.GraniteMoeMoE(cfg_ref, rngs=nnx.Rngs(31))
-    x3d = jax.random.normal(jax.random.PRNGKey(37), (4, 4, cfg_ref.hidden_size), dtype=jnp.float32)
+    moe_ref = modeling_granitemoe.GraniteMoeMoE(cfg, rngs=nnx.Rngs(31), moe=moe_dense, matmul_precision="highest")
+    x3d = jax.random.normal(jax.random.PRNGKey(37), (4, 4, cfg.hidden_size), dtype=jnp.float32)
     cot3d = jax.random.normal(jax.random.PRNGKey(41), x3d.shape, dtype=jnp.float32)
 
     @nnx.jit
@@ -1682,9 +1697,9 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
     _, ref_y, ref_gmod, ref_dx = _ref_moe_step(moe_ref, x3d, cot3d)
     ref_gmod_flat = list(nnx.to_flat_state(ref_gmod))
 
-    full_expert_ag_re = rf"f32\[{cfg_tok.num_local_experts},[0-9,]+\].*all-gather(?:-start)?\("
-    h_dim = cfg_tok.hidden_size
-    i_dim = cfg_tok.intermediate_size
+    full_expert_ag_re = rf"f32\[{cfg.num_local_experts},[0-9,]+\].*all-gather(?:-start)?\("
+    h_dim = cfg.hidden_size
+    i_dim = cfg.intermediate_size
     local_expert_wt_ag_re = (
         rf"f32\[[0-9]+,{h_dim},2,{i_dim}\].*all-gather(?:-start)?\(|"
         rf"f32\[[0-9]+,{i_dim},{h_dim}\].*all-gather(?:-start)?\("
@@ -1692,9 +1707,11 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
 
     for ici in ({"data": 4}, {"fsdp": 2, "expert": 2}, {"fsdp": 2, "tensor": 2}):
       mesh = m3_sharding.create_mesh(ici=ici, devices=devices[:4])
-      shd = modeling_granitemoe.GraniteMoeSharding.from_mesh(mesh, cfg_tok)
+      shd = modeling_granitemoe.GraniteMoeSharding.from_mesh(mesh, cfg)
       with jax.set_mesh(mesh):
-        moe_tok = modeling_granitemoe.GraniteMoeMoE(cfg_tok, sharding=shd, rngs=nnx.Rngs(31))
+        moe_tok = modeling_granitemoe.GraniteMoeMoE(
+            cfg, sharding=shd, rngs=nnx.Rngs(31), moe=moe_gmm_v2, matmul_precision="highest"
+        )
         self._sync_nnx_vars(moe_ref, moe_tok)
         x_shd = jax.device_put(
             x3d,
@@ -1712,7 +1729,7 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
           return loss_v, y_v, gmod_v, dx_v
 
         hlo = _step.lower(moe_tok, x_shd, cot_shd).compile().as_text()
-        forbidden = _moe_forbidden_shapes(cfg_tok, tp_size=int(mesh.shape["tensor"]))
+        forbidden = _moe_forbidden_shapes(cfg, tp_size=int(mesh.shape["tensor"]))
         _assert_zero_expert_all_gather(hlo, forbidden, tag=f"granite_tokamax_{ici}")
         full_expert_ag = re.findall(full_expert_ag_re, hlo)
         self.assertEmpty(
@@ -1754,19 +1771,20 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
           )
 
     # Non-compound EP > 1 layout (6 experts on fsdp=2, expert=2: 6 % (2*2) != 0, 6 % 2 == 0).
-    cfg_nc_ref = _make_mini_config(num_local_experts=6, sparse_matmul=False)
-    cfg_nc_tok = _make_mini_config(num_local_experts=6, sparse_matmul=True, use_tokamax_gmm=True, use_gmm_v2=True)
-    moe_nc_ref = modeling_granitemoe.GraniteMoeMoE(cfg_nc_ref, rngs=nnx.Rngs(43))
-    x_dec = jax.random.normal(jax.random.PRNGKey(47), (1, 1, cfg_nc_ref.hidden_size), dtype=jnp.float32)
+    cfg_nc = _make_mini_config(num_local_experts=6)
+    moe_nc_ref = modeling_granitemoe.GraniteMoeMoE(cfg_nc, rngs=nnx.Rngs(43), moe=moe_dense, matmul_precision="highest")
+    x_dec = jax.random.normal(jax.random.PRNGKey(47), (1, 1, cfg_nc.hidden_size), dtype=jnp.float32)
     _, ref_nc_y, ref_nc_gmod, ref_nc_dx = _ref_moe_step(moe_nc_ref, x3d, cot3d)
     ref_nc_gmod_flat = list(nnx.to_flat_state(ref_nc_gmod))
     ref_nc_dec_y, _, _ = nnx.jit(lambda m, inp: m(inp))(moe_nc_ref, x_dec)
 
     mesh_nc = m3_sharding.create_mesh(ici={"fsdp": 2, "expert": 2}, devices=devices[:4])
-    shd_nc = modeling_granitemoe.GraniteMoeSharding.from_mesh(mesh_nc, cfg_nc_tok)
+    shd_nc = modeling_granitemoe.GraniteMoeSharding.from_mesh(mesh_nc, cfg_nc)
     self.assertFalse(shd_nc.compound_ep)
     with jax.set_mesh(mesh_nc):
-      moe_nc_tok = modeling_granitemoe.GraniteMoeMoE(cfg_nc_tok, sharding=shd_nc, rngs=nnx.Rngs(43))
+      moe_nc_tok = modeling_granitemoe.GraniteMoeMoE(
+          cfg_nc, sharding=shd_nc, rngs=nnx.Rngs(43), moe=moe_gmm_v2, matmul_precision="highest"
+      )
       self._sync_nnx_vars(moe_nc_ref, moe_nc_tok)
       x_nc_shd = jax.device_put(
           x3d,
@@ -1784,9 +1802,9 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
         return loss_v, y_v, gmod_v, dx_v
 
       hlo_nc = _step_nc.lower(moe_nc_tok, x_nc_shd, cot_nc_shd).compile().as_text()
-      forbidden_nc = _moe_forbidden_shapes(cfg_nc_tok, tp_size=int(mesh_nc.shape["tensor"]))
+      forbidden_nc = _moe_forbidden_shapes(cfg_nc, tp_size=int(mesh_nc.shape["tensor"]))
       _assert_zero_expert_all_gather(hlo_nc, forbidden_nc, tag="granite_tokamax_non_compound_fsdp2_ep2")
-      full_nc_ag = re.findall(rf"f32\[{cfg_nc_tok.num_local_experts},[0-9,]+\].*all-gather(?:-start)?\(", hlo_nc)
+      full_nc_ag = re.findall(rf"f32\[{cfg_nc.num_local_experts},[0-9,]+\].*all-gather(?:-start)?\(", hlo_nc)
       self.assertEmpty(
           full_nc_ag,
           msg=f"Found forbidden full-expert weight all-gather on non-compound EP=2: {full_nc_ag}",
@@ -1812,22 +1830,33 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
       np.testing.assert_allclose(np.asarray(nc_dec_y_tok), np.asarray(ref_nc_dec_y), rtol=1e-4, atol=1e-4)
 
     # Compound EP (fsdp=2, expert=2) capacity_factor & ragged_buffer_factor parity vs dense.
-    cfg_c_cap_d = _make_mini_config(sparse_matmul=False, capacity_factor=0.5)
-    cfg_c_cap_t = _make_mini_config(sparse_matmul=True, use_tokamax_gmm=True, use_gmm_v2=True, capacity_factor=0.5)
-    cfg_c_rbf_t = _make_mini_config(sparse_matmul=True, use_tokamax_gmm=True, use_gmm_v2=True, ragged_buffer_factor=0.25)
     mesh_c = m3_sharding.create_mesh(ici={"fsdp": 2, "expert": 2}, devices=devices[:4])
-    shd_c = modeling_granitemoe.GraniteMoeSharding.from_mesh(mesh_c, cfg_c_cap_t)
+    shd_c = modeling_granitemoe.GraniteMoeSharding.from_mesh(mesh_c, cfg)
     self.assertTrue(shd_c.compound_ep)
-    exp_c_ref = modeling_granitemoe.GraniteMoeExperts(cfg_c_cap_d, rngs=nnx.Rngs(53))
-    exp_c_unb = modeling_granitemoe.GraniteMoeExperts(_make_mini_config(sparse_matmul=False), rngs=nnx.Rngs(53))
+    exp_c_ref = modeling_granitemoe.GraniteMoeExperts(
+        cfg, rngs=nnx.Rngs(53), moe=MoEConfig(kernel="dense", capacity_factor=0.5), matmul_precision="highest"
+    )
+    exp_c_unb = modeling_granitemoe.GraniteMoeExperts(cfg, rngs=nnx.Rngs(53), moe=moe_dense, matmul_precision="highest")
     self._sync_nnx_vars(exp_c_ref, exp_c_unb)
-    idx_c_skew = jnp.zeros((4, 4, cfg_c_cap_t.num_experts_per_tok), dtype=jnp.int32)
-    gates_c = jnp.full((4, 4, cfg_c_cap_t.num_experts_per_tok), 0.5, dtype=jnp.float32)
+    idx_c_skew = jnp.zeros((4, 4, cfg.num_experts_per_tok), dtype=jnp.int32)
+    gates_c = jnp.full((4, 4, cfg.num_experts_per_tok), 0.5, dtype=jnp.float32)
     y_c_cap_ref = exp_c_ref(x3d, idx_c_skew, gates_c)
     y_c_unb_ref = exp_c_unb(x3d, idx_c_skew, gates_c)
     with jax.set_mesh(mesh_c):
-      exp_c_cap = modeling_granitemoe.GraniteMoeExperts(cfg_c_cap_t, sharding=shd_c, rngs=nnx.Rngs(53))
-      exp_c_rbf = modeling_granitemoe.GraniteMoeExperts(cfg_c_rbf_t, sharding=shd_c, rngs=nnx.Rngs(53))
+      exp_c_cap = modeling_granitemoe.GraniteMoeExperts(
+          cfg,
+          sharding=shd_c,
+          rngs=nnx.Rngs(53),
+          moe=MoEConfig(kernel="gmm_v2", capacity_factor=0.5),
+          matmul_precision="highest",
+      )
+      exp_c_rbf = modeling_granitemoe.GraniteMoeExperts(
+          cfg,
+          sharding=shd_c,
+          rngs=nnx.Rngs(53),
+          moe=MoEConfig(kernel="gmm_v2", ragged_buffer_factor=0.25),
+          matmul_precision="highest",
+      )
       self._sync_nnx_vars(exp_c_ref, exp_c_cap)
       self._sync_nnx_vars(exp_c_ref, exp_c_rbf)
       act_s = jax.sharding.NamedSharding(mesh_c, jax.sharding.PartitionSpec(("data", "fsdp", "expert"), None, None))
@@ -1845,14 +1874,15 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
     if len(devices) < 4:
       self.skipTest(f"Requires >= 4 devices; got {len(devices)}.")
 
-    for num_experts, ici, exec_overrides in (
-        (6, {"fsdp": 4}, {"use_tokamax_gmm": True, "use_gmm_v2": False}),
-        (3, {"fsdp": 2, "tensor": 2}, {"use_tokamax_gmm": True, "use_gmm_v2": True}),
+    for num_experts, ici, kernel in (
+        (6, {"fsdp": 4}, "tokamax"),
+        (3, {"fsdp": 2, "tensor": 2}, "gmm_v2"),
     ):
-      cfg_ref = _make_mini_config(num_local_experts=num_experts, sparse_matmul=False)
-      cfg_sp = _make_mini_config(num_local_experts=num_experts, sparse_matmul=True, **exec_overrides)
-      moe_ref = modeling_granitemoe.GraniteMoeMoE(cfg_ref, rngs=nnx.Rngs(71))
-      x3d = jax.random.normal(jax.random.PRNGKey(73), (4, 4, cfg_ref.hidden_size), dtype=jnp.float32)
+      cfg = _make_mini_config(num_local_experts=num_experts)
+      moe_ref = modeling_granitemoe.GraniteMoeMoE(
+          cfg, rngs=nnx.Rngs(71), moe=MoEConfig(kernel="dense"), matmul_precision="highest"
+      )
+      x3d = jax.random.normal(jax.random.PRNGKey(73), (4, 4, cfg.hidden_size), dtype=jnp.float32)
       cot3d = jax.random.normal(jax.random.PRNGKey(79), x3d.shape, dtype=jnp.float32)
 
       @nnx.jit
@@ -1868,13 +1898,15 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
       ref_gmod_flat = list(nnx.to_flat_state(ref_gmod))
 
       mesh = m3_sharding.create_mesh(ici=ici, devices=devices[:4])
-      shd = modeling_granitemoe.GraniteMoeSharding.from_mesh(mesh, cfg_sp)
+      shd = modeling_granitemoe.GraniteMoeSharding.from_mesh(mesh, cfg)
       self.assertFalse(shd.compound_ep)
       self.assertEqual(shd.ep_size, 1)
       self.assertGreater(shd.fsdp_size, 1)
 
       with jax.set_mesh(mesh):
-        moe_sp = modeling_granitemoe.GraniteMoeMoE(cfg_sp, sharding=shd, rngs=nnx.Rngs(71))
+        moe_sp = modeling_granitemoe.GraniteMoeMoE(
+            cfg, sharding=shd, rngs=nnx.Rngs(71), moe=MoEConfig(kernel=kernel), matmul_precision="highest"
+        )
         self._sync_nnx_vars(moe_ref, moe_sp)
         x_shd = jax.device_put(
             x3d, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(("data", "fsdp", "expert"), None, None))
@@ -1913,12 +1945,12 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
     if len(devices) < 4:
       self.skipTest(f"Requires >= 4 devices; got {len(devices)}.")
 
-    cfg_ref = _make_mini_config(num_local_experts=6, sparse_matmul=False)
-    cfg_rsort = _make_mini_config(
-        num_local_experts=6, sparse_matmul=True, use_tokamax_gmm=True, use_gmm_v2=True, use_ragged_sort=True
+    cfg_nc = _make_mini_config(num_local_experts=6)
+    moe_rsort = MoEConfig(kernel="gmm_v2", use_ragged_sort=True)
+    moe_ref = modeling_granitemoe.GraniteMoeMoE(
+        cfg_nc, rngs=nnx.Rngs(71), moe=MoEConfig(kernel="dense"), matmul_precision="highest"
     )
-    moe_ref = modeling_granitemoe.GraniteMoeMoE(cfg_ref, rngs=nnx.Rngs(71))
-    x3d = jax.random.normal(jax.random.PRNGKey(73), (4, 4, cfg_ref.hidden_size), dtype=jnp.float32)
+    x3d = jax.random.normal(jax.random.PRNGKey(73), (4, 4, cfg_nc.hidden_size), dtype=jnp.float32)
     cot3d = jax.random.normal(jax.random.PRNGKey(79), x3d.shape, dtype=jnp.float32)
 
     @nnx.jit
@@ -1932,10 +1964,12 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
 
     ref_y, _, ref_dx = _step(moe_ref, x3d, cot3d)
     mesh_nc = m3_sharding.create_mesh(ici={"fsdp": 4}, devices=devices[:4])
-    shd_nc = modeling_granitemoe.GraniteMoeSharding.from_mesh(mesh_nc, cfg_rsort)
+    shd_nc = modeling_granitemoe.GraniteMoeSharding.from_mesh(mesh_nc, cfg_nc)
     self.assertFalse(shd_nc.compound_ep)
     with jax.set_mesh(mesh_nc):
-      moe_nc = modeling_granitemoe.GraniteMoeMoE(cfg_rsort, sharding=shd_nc, rngs=nnx.Rngs(71))
+      moe_nc = modeling_granitemoe.GraniteMoeMoE(
+          cfg_nc, sharding=shd_nc, rngs=nnx.Rngs(71), moe=moe_rsort, matmul_precision="highest"
+      )
       self._sync_nnx_vars(moe_ref, moe_nc)
       x_shd = jax.device_put(
           x3d, jax.sharding.NamedSharding(mesh_nc, jax.sharding.PartitionSpec(("data", "fsdp", "expert"), None, None))
@@ -1958,19 +1992,14 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
     np.testing.assert_allclose(np.asarray(dx_nc), np.asarray(ref_dx), rtol=1e-4, atol=1e-4)
 
     # Positive control: compound shard_map still enables permute_ragged_rows/unpermute_ragged_rows.
-    cfg_ep = _make_mini_config(
-        num_local_experts=8,
-        sparse_matmul=True,
-        use_tokamax_gmm=True,
-        use_gmm_v2=True,
-        use_ragged_sort=True,
-        hardware="cpu",
-    )
+    cfg_ep = _make_mini_config(num_local_experts=8)
     mesh_ep = m3_sharding.create_mesh(ici={"fsdp": 2, "expert": 2}, devices=devices[:4])
     shd_ep = modeling_granitemoe.GraniteMoeSharding.from_mesh(mesh_ep, cfg_ep)
     self.assertTrue(shd_ep.compound_ep)
     with jax.set_mesh(mesh_ep):
-      moe_ep = modeling_granitemoe.GraniteMoeMoE(cfg_ep, sharding=shd_ep, rngs=nnx.Rngs(71))
+      moe_ep = modeling_granitemoe.GraniteMoeMoE(
+          cfg_ep, sharding=shd_ep, rngs=nnx.Rngs(71), moe=moe_rsort, matmul_precision="highest"
+      )
       x_ep = jax.device_put(
           x3d, jax.sharding.NamedSharding(mesh_ep, jax.sharding.PartitionSpec(("data", "fsdp", "expert"), None, None))
       )
@@ -1983,17 +2012,18 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
         self.assertNotEmpty(ep_unperm_spy.call_args_list)
 
   def test_single_device_sparse_matmul_false_executes_dense_without_ragged_dot(self):
-    cfg_dense = _make_mini_config(sparse_matmul=False)
-    cfg_rdot = _make_mini_config(
-        sparse_matmul=True, megablox=False, use_tokamax_gmm=False, use_gmm_v2=False, hardware="tpu"
+    cfg = _make_mini_config()
+    exp_dense = modeling_granitemoe.GraniteMoeExperts(
+        cfg, rngs=nnx.Rngs(11), moe=MoEConfig(kernel="dense"), matmul_precision="highest"
     )
-    exp_dense = modeling_granitemoe.GraniteMoeExperts(cfg_dense, rngs=nnx.Rngs(11))
-    exp_rdot = modeling_granitemoe.GraniteMoeExperts(cfg_rdot, rngs=nnx.Rngs(11))
+    exp_rdot = modeling_granitemoe.GraniteMoeExperts(
+        cfg, rngs=nnx.Rngs(11), moe=MoEConfig(kernel="ragged_dot"), matmul_precision="highest"
+    )
     self.assertEqual(exp_dense.executor.kind, "dense")
     self.assertEqual(exp_rdot.executor.kind, "ragged_dot")
     self._sync_nnx_vars(exp_dense, exp_rdot)
 
-    x = jax.random.normal(jax.random.PRNGKey(21), (2, 3, cfg_dense.hidden_size), dtype=jnp.float32)
+    x = jax.random.normal(jax.random.PRNGKey(21), (2, 3, cfg.hidden_size), dtype=jnp.float32)
     idx = jnp.array([[[0, 1], [2, -1], [4, 5]], [[1, 3], [6, 7], [0, -1]]], dtype=jnp.int32)
     gates = jnp.array(
         [[[0.6, 0.4], [1.0, 0.9], [0.5, 0.5]], [[0.7, 0.3], [0.2, 0.8], [1.0, 0.5]]],
@@ -2036,8 +2066,9 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
     if jax.device_count() < 4:
       self.skipTest(f"Requires >= 4 JAX devices; got {jax.device_count()}.")
     devices = jax.devices()[:4]
-    cfg_dense = _make_mini_config(sparse_matmul=False)
-    moe_ref = modeling_granitemoe.GraniteMoeMoE(cfg_dense, rngs=nnx.Rngs(51))
+    cfg_dense = _make_mini_config()
+    moe_dense = MoEConfig(kernel="dense")
+    moe_ref = modeling_granitemoe.GraniteMoeMoE(cfg_dense, rngs=nnx.Rngs(51), moe=moe_dense, matmul_precision="highest")
     x3d = jax.random.normal(jax.random.PRNGKey(53), (4, 4, cfg_dense.hidden_size), dtype=jnp.float32)
     cot3d = jax.random.normal(jax.random.PRNGKey(59), x3d.shape, dtype=jnp.float32)
 
@@ -2058,7 +2089,9 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
       shd = modeling_granitemoe.GraniteMoeSharding.from_mesh(mesh, cfg_dense)
       self.assertTrue(shd.compound_ep)
       with jax.set_mesh(mesh):
-        moe_dist = modeling_granitemoe.GraniteMoeMoE(cfg_dense, sharding=shd, rngs=nnx.Rngs(51))
+        moe_dist = modeling_granitemoe.GraniteMoeMoE(
+            cfg_dense, sharding=shd, rngs=nnx.Rngs(51), moe=moe_dense, matmul_precision="highest"
+        )
         self._sync_nnx_vars(moe_ref, moe_dist)
         x_shd = jax.device_put(
             x3d,
@@ -2076,7 +2109,9 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
 
     # Inferred-mesh call outside `jax.set_mesh` also executes dense without ragged-dot.
     mesh_ft = m3_sharding.create_mesh(ici={"fsdp": 2, "tensor": 2}, devices=devices)
-    exp_unshd = modeling_granitemoe.GraniteMoeExperts(cfg_dense, rngs=nnx.Rngs(61))
+    exp_unshd = modeling_granitemoe.GraniteMoeExperts(
+        cfg_dense, rngs=nnx.Rngs(61), moe=moe_dense, matmul_precision="highest"
+    )
     idx3d = jnp.zeros((4, 4, cfg_dense.num_experts_per_tok), dtype=jnp.int32)
     w3d = jnp.full((4, 4, cfg_dense.num_experts_per_tok), 0.5, dtype=jnp.float32)
     x_ft = jax.device_put(x3d, jax.sharding.NamedSharding(mesh_ft, jax.sharding.PartitionSpec("fsdp", None, None)))
@@ -2084,12 +2119,14 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
     self.assertNotIn("ragged-dot", hlo_inf)
 
     # Non-compound EP > 1 (`6 % (2 * 2) != 0`) still raises NotImplementedError under `sparse_matmul=False`.
-    cfg_nc_dense = _make_mini_config(num_local_experts=6, sparse_matmul=False)
+    cfg_nc_dense = _make_mini_config(num_local_experts=6)
     mesh_nc = m3_sharding.create_mesh(ici={"fsdp": 2, "expert": 2}, devices=devices)
     shd_nc = modeling_granitemoe.GraniteMoeSharding.from_mesh(mesh_nc, cfg_nc_dense)
     self.assertFalse(shd_nc.compound_ep)
     with jax.set_mesh(mesh_nc):
-      moe_nc_dense = modeling_granitemoe.GraniteMoeMoE(cfg_nc_dense, sharding=shd_nc, rngs=nnx.Rngs(67))
+      moe_nc_dense = modeling_granitemoe.GraniteMoeMoE(
+          cfg_nc_dense, sharding=shd_nc, rngs=nnx.Rngs(67), moe=moe_dense, matmul_precision="highest"
+      )
       x_nc = jax.device_put(
           x3d, jax.sharding.NamedSharding(mesh_nc, jax.sharding.PartitionSpec(("data", "fsdp", "expert"), None, None))
       )
@@ -2128,7 +2165,7 @@ def _extract_hf_router_logits(out: Any, num_experts: int) -> Any:
 class GraniteMoePyTorchParityAndPerturbTest(absltest.TestCase):
   """Verifies module-level, E2E forward/backward/loss parity, and `PerturbSpec` negative controls vs HF PyTorch."""
 
-  def _make_hf_config(self, m3_cfg: modeling_granitemoe.GraniteMoeConfig) -> Any:
+  def _make_hf_config(self, m3_cfg: granitemoe_config.GraniteMoeModelConfig) -> Any:
     """Constructs a matching HuggingFace GraniteMoeConfig in eager attention mode."""
     hf_cfg = hf_granitemoe_cfg.GraniteMoeConfig(  # pylint: disable=unexpected-keyword-arg
         vocab_size=m3_cfg.vocab_size,
@@ -2156,7 +2193,7 @@ class GraniteMoePyTorchParityAndPerturbTest(absltest.TestCase):
 
   def _build_paired_models(
       self,
-      m3_cfg: modeling_granitemoe.GraniteMoeConfig,
+      m3_cfg: granitemoe_config.GraniteMoeModelConfig,
       *,
       seed: int = 123,
   ) -> tuple[Any, modeling_granitemoe.GraniteMoeModel, jax.sharding.Mesh]:
@@ -2171,7 +2208,9 @@ class GraniteMoePyTorchParityAndPerturbTest(absltest.TestCase):
           param.copy_(1.0 + 0.15 * torch.randn_like(param))
 
     mesh = m3_sharding.create_mesh(devices=_get_devices(1))
-    m3_model = modeling_granitemoe.create_granitemoe_model(m3_cfg, mesh=mesh, rngs=nnx.Rngs(0))
+    m3_model = modeling_granitemoe.create_granitemoe_model(
+        m3_cfg, mesh=mesh, rngs=nnx.Rngs(0), matmul_precision="highest"
+    )
     checkpoint_mappings_granitemoe.load_hf_weights_into_model(m3_model, hf_model.state_dict())
     return hf_model, m3_model, mesh
 
@@ -2389,8 +2428,10 @@ class GraniteMoePyTorchParityAndPerturbTest(absltest.TestCase):
     _assert_parity(base_model)
 
     def _clone_with_cfg(**cfg_overrides: Any) -> modeling_granitemoe.GraniteMoeModel:
-      new_cfg = dataclasses.replace(base_model.config, **cfg_overrides)
-      cloned = modeling_granitemoe.create_granitemoe_model(new_cfg, mesh=mesh, rngs=nnx.Rngs(0))
+      new_cfg = granitemoe_config.GraniteMoeModelConfig.from_config(base_model.config, **cfg_overrides)
+      cloned = modeling_granitemoe.create_granitemoe_model(
+          new_cfg, mesh=mesh, rngs=nnx.Rngs(0), scan_layers=True, remat_policy="none", matmul_precision="highest"
+      )
       nnx.update(cloned, nnx.clone(nnx.state(base_model)))
       return cloned
 
@@ -2440,7 +2481,9 @@ class GraniteMoePyTorchParityAndPerturbTest(absltest.TestCase):
     for label in ("tied", "untied"):
       case = payload["cases"][label]
       tie = bool(case["tie_word_embeddings"])
-      m3_cfg = modeling_granitemoe.GraniteMoeConfig(tie_word_embeddings=tie, **cfg_raw)
+      m3_cfg = granitemoe_config.GraniteMoeModelConfig(
+          tie_word_embeddings=tie, compute_dtype="float32", param_dtype="float32", **cfg_raw
+      )
       hf_model = hf_granitemoe_mod.GraniteMoeForCausalLM(self._make_hf_config(m3_cfg)).to(torch.float32).eval()
       np_sd = _build_deterministic_hf_weights(cfg_raw, tie=tie, seed=int(case["seed"]))
       with torch.no_grad():
