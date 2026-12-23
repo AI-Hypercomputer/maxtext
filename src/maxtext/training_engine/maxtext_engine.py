@@ -2663,16 +2663,24 @@ class MaxTextTrainingEngine:
 
           if self._rollout_backend == "vllm_torch":
             if self._vllm_torch_layout is None:
-              from maxtext.integration.vllm import vllm_torch_layout  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+              decoder_block = self._config.decoder_block.value
+              if decoder_block == "qwen3_5":
+                from maxtext.integration.vllm import vllm_torch_layout  # pylint: disable=g-import-not-at-top,import-outside-toplevel
 
-              if self._config.decoder_block.value != "qwen3_5":
-                raise NotImplementedError(
-                    "rollout_backend=vllm_torch is only implemented for decoder_block=qwen3_5 "
-                    f"(got {self._config.decoder_block.value})"
+                self._vllm_torch_layout = vllm_torch_layout.Qwen35VllmTorchLayout(
+                    self._config, self._mesh, self._vllm_torch_sampler_tp
                 )
-              self._vllm_torch_layout = vllm_torch_layout.Qwen35VllmTorchLayout(
-                  self._config, self._mesh, self._vllm_torch_sampler_tp
-              )
+              elif decoder_block == "deepseek4":
+                from maxtext.integration.vllm import vllm_torch_deepseek4  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+
+                self._vllm_torch_layout = vllm_torch_deepseek4.DeepSeek4VllmTorchLayout(
+                    self._config, self._mesh, self._vllm_torch_sampler_tp
+                )
+              else:
+                raise NotImplementedError(
+                    "rollout_backend=vllm_torch is only implemented for decoder_block in ('qwen3_5', 'deepseek4') "
+                    f"(got {decoder_block})"
+                )
             converted_state = self._vllm_torch_layout.convert(params_state)
           elif self._use_weight_converter:
             converted_state = self._weight_converter.convert(params_state, target_state=self._target_state)
