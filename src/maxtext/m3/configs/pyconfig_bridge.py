@@ -277,6 +277,7 @@ def _check_moe_flags(preset: ModelConfig, pyd_cfg: Any, explicit_keys: set[str])
         ("ragged_buffer_factor", -1.0),
         ("moe_dropless_buffer_factor", -1.0),
         ("use_ragged_sort", False),
+        ("moe_bwd_wgrad_overlap", False),
     ):
       if key in explicit_keys:
         continue
