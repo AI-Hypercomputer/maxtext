@@ -30,6 +30,7 @@ from maxtext.configs.components import (
     RematPolicy,
     WsdDecayStyle,
 )
+from maxtext.m3.configs.moe_config import MoEConfig
 from maxtext.m3.models.model_config import ModelConfig
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, SecretStr, StrictInt, field_validator, model_validator
 
@@ -428,6 +429,7 @@ class TrainingConfig(_FrozenConfig):
   aot: AOTConfig = Field(default_factory=AOTConfig)
   orbax_storage: OrbaxStorageConfig = Field(default_factory=OrbaxStorageConfig)
   profiling: ProfilingConfig = Field(default_factory=ProfilingConfig)
+  moe: MoEConfig = Field(default_factory=MoEConfig)
 
   @model_validator(mode="after")
   def _validate_cross_fields(self) -> "TrainingConfig":
@@ -441,17 +443,60 @@ class TrainingConfig(_FrozenConfig):
     return self
 
 
+def _validate_moe(
+    model_cfg: ModelConfig,
+    train_cfg: TrainingConfig,
+    mesh_shape: Mapping[str, int] | None = None,
+) -> None:
+  """Checks the resolved MoE kernel against the mesh.
+
+  `ragged_dot` cannot shard experts or the expert MLP unless the family runs it in its own `shard_map`, and
+  `use_ragged_sort` needs a sharded kernel. The same rules run at model construction in `validate_moe_config`.
+  """
+  if model_cfg.num_routed_experts() == 0:
+    if train_cfg.moe != MoEConfig():
+      raise ValueError(
+          f"Dense model {type(model_cfg).__name__} does not accept non-default MoE settings: {train_cfg.moe!r}."
+      )
+    return
+  kernel = train_cfg.moe.kernel or model_cfg.default_moe_kernel()
+  if kernel is None:
+    raise ValueError(
+        f"MoE model {type(model_cfg).__name__} has num_routed_experts()={model_cfg.num_routed_experts()} "
+        "but default_moe_kernel() is None and train_cfg.moe.kernel is unset."
+    )
+  if train_cfg.moe.use_ragged_sort and kernel not in ("gmm_v2", "tokamax"):
+    raise ValueError(f"moe.use_ragged_sort=True requires a sharded kernel (gmm_v2 or tokamax); got {kernel!r}.")
+  if kernel == "ragged_dot" and not model_cfg.supports_sharded_ragged_dot():
+    sharded = {
+        f"{network}.{axis}": getattr(axes, axis)
+        for network, axes in (("ici", train_cfg.mesh.ici), ("dcn", train_cfg.mesh.dcn))
+        for axis in ("expert", "tensor", "tensor_sequence")
+        if getattr(axes, axis) != 1  # `-1` auto-fill counts as sharded.
+    }
+    if mesh_shape is not None:
+      for axis in ("expert", "tensor", "tensor_sequence"):
+        size = int(mesh_shape.get(axis, 1))
+        if size > 1:
+          sharded[f"mesh.{axis}"] = size
+    if sharded:
+      raise ValueError(
+          f"moe.kernel='ragged_dot' needs expert = tensor = tensor_sequence = 1 for {type(model_cfg).__name__}; "
+          f"got {sharded}. Use gmm_v2 or tokamax, which shard tokens with `shard_map`."
+      )
+
+
 def validate_training_config(
     model_cfg: ModelConfig,
     train_cfg: TrainingConfig,
     mesh_shape: Mapping[str, int] | None = None,
 ) -> None:
-  """Validates cross-config invariants: vocab tiling, per-family mesh-axis support, and mesh divisibility.
+  """Validates cross-config invariants: vocab tiling, per-family mesh-axis support, MoE kernel, and mesh divisibility.
 
   Args:
     model_cfg: Frozen `ModelConfig` subclass for the target model family.
     train_cfg: Frozen `TrainingConfig` for the training run.
-    mesh_shape: Optional `{axis_name: size}` mapping (e.g. `mesh.shape`) for divisibility checks.
+    mesh_shape: Optional `{axis_name: size}` mapping (e.g. `mesh.shape`) for MoE kernel and divisibility checks.
   """
   if train_cfg.num_vocab_tiling > 1:
     tokens_per_device = train_cfg.per_device_batch_size * train_cfg.max_target_length
@@ -472,6 +517,8 @@ def validate_training_config(
     raise ValueError(
         f"{type(model_cfg).__name__} does not support mesh axes {unsupported}; supported axes: {sorted(supported)}."
     )
+
+  _validate_moe(model_cfg, train_cfg, mesh_shape=mesh_shape)
 
   if mesh_shape is None:
     return

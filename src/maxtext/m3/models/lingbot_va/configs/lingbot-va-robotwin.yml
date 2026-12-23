@@ -1,0 +1,73 @@
+# Copyright 2023–2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# LingBot-VA RoboTwin 2.0 post-training config (`robbyant/robotwin-clean-and-aug-lerobot`).
+# Matches `va_robotwin_train_cfg.py` in `Robbyant/lingbot-va` / `agile-robots-tpuv7`.
+
+defaults:
+  - lingbot-va-base
+  - _self_
+
+pipeline:
+  env_type: "robotwin_tshape"
+  height: 256
+  width: 320
+  num_frames: 33
+  frame_chunk_size: 2
+  attn_window: 72
+  action_per_frame: 16
+  obs_cam_keys: [
+    "observation.images.cam_high",
+    "observation.images.cam_left_wrist",
+    "observation.images.cam_right_wrist",
+  ]
+  used_action_channel_ids: [0, 1, 2, 3, 4, 5, 6, 28, 7, 8, 9, 10, 11, 12, 13, 29]
+  norm_stat:
+    q01: [
+      -0.06172713458538055, -3.6716461181640625e-05, -0.08783501386642456,
+      -1.0, -1.0, -1.0, -1.0, -0.3547105032205582, -1.3113021850585938e-06,
+      -0.11975435614585876, -1.0, -1.0, -1.0, -1.0,
+      0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ]
+    q99: [
+      0.3462600058317184, 0.39966784834861746, 0.14745532035827624,
+      1.0, 1.0, 1.0, 1.0, 0.034201726913452024, 0.39142737388610793,
+      0.1792279863357542, 1.0, 1.0, 1.0, 1.0,
+      0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0,
+    ]
+
+scheduler:
+  flow_shift: 5.0
+  action_flow_shift: 1.0
+
+data:
+  dataset_type: "lerobot"
+  train_data_dir: ""
+
+trainer:
+  learning_rate: 1.0e-5
+  remat_policy: "CUSTOM"
+  max_train_steps: 20
+  log_period: 1
+  per_device_batch_size: 16
+  optimizer:
+    adam_b1: 0.9
+    adam_b2: 0.95
+    adam_weight_decay: 0.1
+
+device:
+  ici_data_parallelism: 1
+  ici_fsdp_parallelism: 64
+  ici_context_parallelism: 1
+  ici_tensor_parallelism: 1

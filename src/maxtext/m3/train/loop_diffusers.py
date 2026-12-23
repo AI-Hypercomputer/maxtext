@@ -26,7 +26,8 @@ existing diffusion registries:
 - `DIFFUSERS_PARAM_MAPPING[model_name].COMPONENTS` names the transformer and VAE classes. The batch shapes come from
   their static `vae_cls.latent_shape(vae_config, ...)` and `transformer_cls.text_embedding_shape(...)`.
 - the transformer kwargs come from the Wan pipeline's `_wan_model_kwargs` (TODO: a model-agnostic pipeline hook), so
-  training and sampling build the same model; the loop adds `remat_policy` (`REMAT_POLICIES`).
+  training and sampling build the same model; the loop adds `remat_policy` (`m3.infra.remat.remat_policy`, incl.
+  `custom` with `trainer.names_which_can_be_saved` / `trainer.names_which_can_be_offloaded`).
 
 The transformer is restored from a converted checkpoint (`checkpoint_directory`, written by
 `checkpoint_conversion/to_maxtext_diffusers.py`) as `weights_dtype` master weights, sharded directly onto the mesh,
@@ -40,7 +41,9 @@ Fields read: `max_train_steps`, `learning_rate`, the `trainer.optimizer` fields 
 (`ici_*` / `dcn_*_parallelism`, `core.sharding.mesh_from_config`), the model runtime fields (`_wan_model_kwargs`)
 and the profiler fields (`enable_profiler`, `skip_first_n_steps_for_profiler`,
 `profiler_steps`; the trace is written under `tensorboard_dir`).
-`gradient_accumulation_steps > 1` and batch sizes that do not split over the mesh are rejected rather than emulated.
+`gradient_accumulation_steps > 1` runs micro-steps through `optax.MultiSteps`; batch sizes that do not split over the
+mesh are rejected rather than emulated. Each logged step reports model TFLOP/s per chip and MFU
+(`trainer.peak_tflops_per_chip`); `trainer.export_after_training=False` skips the final export (perf runs).
 
 Example (Wan 2.1 14B on one TPU v6e-8 host; float32 master weights fit with unscanned layers)::
 
@@ -84,6 +87,7 @@ from maxtext.m3.diffuser_pipelines.pipeline_utils import (
     merge_component_config,
     profiler_enabled,
 )
+from maxtext.m3.infra import remat as m3_remat
 
 # TODO: Wan-specific model kwargs; move them behind a pipeline / model hook (e.g. a `DiffusionPipeline.transformer_kwargs`
 # classmethod, with `state_shardings` in `pipeline_utils`) when a second model family is trained.
@@ -96,27 +100,47 @@ from maxtext.utils import max_logging
 # Mesh axes the batch dimension is split over (the `activation_batch` rule of the diffusion ymls).
 _BATCH_AXES = ("data", "fsdp")
 
-# `remat_policy` -> the `jax.checkpoint` policy of each transformer layer (None: no remat).
-# TODO: replace with `maxtext.m3.infra.remat.remat_policy(...)` once #6249 (generic m3 remat, same policy names plus
-# custom per-tensor save / offload) lands; #6111 (Wan remat PR6) is superseded by #6249 + this trainer PR.
-REMAT_POLICIES = {
-    "NONE": None,
-    "FULL": jax.checkpoint_policies.nothing_saveable,
-    "MATMUL_WITHOUT_BATCH": jax.checkpoint_policies.dots_with_no_batch_dims_saveable,
-}
+# `remat_policy` -> the `jax.checkpoint` policy of each transformer layer (None: no remat), from the shared m3 table
+# (case-insensitive). `custom` saves the `checkpoint_name`-tagged tensors in `names_which_can_be_saved` in HBM, offloads
+# those in `names_which_can_be_offloaded` to pinned host memory and recomputes the rest (e.g.
+# `names_which_can_be_offloaded=["hidden_states","self_attn"]`: each layer's input and the self-attention kernel's
+# residuals go to the host, so the backward never re-runs the attention forward).
+remat_policy = m3_remat.remat_policy
 
 
-def remat_policy(name: str):
-  """The `jax.checkpoint` policy for `config.remat_policy` (case-insensitive), or None for no remat."""
-  if name.upper() not in REMAT_POLICIES:
-    raise ValueError(f"loop_diffusers supports remat_policy in {sorted(REMAT_POLICIES)}; got {name!r}.")
-  return REMAT_POLICIES[name.upper()]
+def train_tflops_per_sample(
+    transformer_config: dict,
+    latent_shape: tuple,
+    text_len: int,
+    action_shape: tuple | None = None,
+) -> float:
+  """Model TFLOPs of one training sample (forward + backward = 3 x forward) of a DiT, full non-causal attention.
+
+  Per token per layer (forward): self-attn QKVO 8D^2, cross-attn Q/O 4D^2, FFN 4DF, self-attn scores+AV 4SD,
+  cross-attn scores+AV 4TD (cross-attn K/V on the text tokens is negligible). The count used for Wan 2.1 14B and its
+  GPU baseline (b/572019856: 19.57 PFLOP / sample at S = 75,600). For Teacher-Forcing video-action models
+  (`action_shape` given), S = 2 * (L_v + L_a) (`[noisy_vid, cond_vid, noisy_act, cond_act]`). Recompute is not counted.
+  """
+  d = transformer_config["num_attention_heads"] * transformer_config["attention_head_dim"]
+  f = transformer_config["ffn_dim"]
+  p_t, p_h, p_w = transformer_config.get("patch_size", (1, 2, 2))
+  _, _, frames, height, width = latent_shape
+  s = (frames // p_t) * (height // p_h) * (width // p_w)
+  if action_shape is not None:
+    l_a = action_shape[2] * action_shape[3] * action_shape[4]
+    s = 2 * (s + l_a)
+  per_token_layer = 12 * d * d + 4 * d * f + 4 * s * d + 4 * text_len * d
+  return 3 * transformer_config["num_layers"] * per_token_layer * s / 1e12
 
 
 def make_optimizer(
-    trainer: config_lib.TrainerConfig, opt: config_lib.OptimizerConfig
+    trainer: config_lib.TrainerConfig, opt: config_lib.OptimizerConfig, gradient_accumulation_steps: int = 1
 ) -> tuple[optax.GradientTransformation, optax.Schedule]:
-  """AdamW with linear warmup to `learning_rate` then constant (MaxDiffusion's WarmupHold), optional clipping."""
+  """AdamW with linear warmup to `learning_rate` then constant (MaxDiffusion's WarmupHold), optional clipping.
+
+  With `gradient_accumulation_steps` k > 1, every train step is a micro-step: `optax.MultiSteps` averages the
+  gradients of k micro-steps in float32 and applies the update on every k-th one (the schedule counts updates).
+  """
   schedule_steps = opt.learning_rate_schedule_steps if opt.learning_rate_schedule_steps > 0 else trainer.max_train_steps
   warmup_steps = int(schedule_steps * opt.warmup_steps_fraction)
   schedule = optax.constant_schedule(trainer.learning_rate)
@@ -128,6 +152,8 @@ def make_optimizer(
     tx = optax.chain(optax.clip_by_global_norm(opt.max_grad_norm), tx)
   if opt.opt_enable_grad_clipping:
     tx = optax.chain(optax.clip(opt.max_grad_value), tx)
+  if gradient_accumulation_steps > 1:
+    tx = optax.MultiSteps(tx, every_k_schedule=gradient_accumulation_steps)
   return tx, schedule
 
 
@@ -214,6 +240,7 @@ def make_batch_fn(
     used_action_ids: tuple[int, ...] = (),
     obs_cam_keys: tuple[str, ...] = (),
     norm_stat=None,
+    env_type: str = "",
 ) -> Callable[[int], dict]:
   """`step -> batch` of global arrays sharded along the batch dimension, for `config.dataset_type`."""
   key = jax.random.key(seed)
@@ -237,6 +264,7 @@ def make_batch_fn(
         action_per_frame=action_shape[3],
         used_action_ids=used_action_ids,
         norm_stat=norm_stat,
+        env_type=env_type,
     )
   else:
     batches = tfrecord_batches(config.train_data_dir, latent_shape[0], seed)
@@ -543,24 +571,34 @@ def export_for_inference(
 
 
 def _log_step(
-    step: int, metrics: dict, last: tuple[int, float], samples_per_step: int
+    step: int,
+    metrics: dict,
+    last: tuple[int, float],
+    samples_per_step: int,
+    step_tflops_per_chip: float = 0.0,
+    peak_tflops_per_chip: float = 0.0,
 ) -> tuple[float, tuple[int, float]]:
   """Blocks until `step` finishes, logs it, and returns its (window-mean) loss and `(step, completion time)`.
 
   `last` is the previously logged `(step, completion time)`; step time and `metrics["loss"]` are means over the steps
-  in between.
+  in between. With `step_tflops_per_chip` (model TFLOPs of one step per chip) the line adds TFLOP/s/chip and MFU
+  against `peak_tflops_per_chip`.
   """
   metrics = {k: float(v) for k, v in jax.device_get(metrics).items()}
   done = time.perf_counter()
   step_time = (done - last[1]) / (step - last[0])
   heap = (jax.local_devices()[0].memory_stats() or {}).get("peak_bytes_in_use", 0) / 2**30
+  perf = ""
+  if step_tflops_per_chip and peak_tflops_per_chip:
+    tflops = step_tflops_per_chip / step_time
+    perf = f"TFLOP/s/chip {tflops:.1f}, MFU {100 * tflops / peak_tflops_per_chip:.2f}%, "
   extra = ""
   if "video_loss" in metrics and "action_loss" in metrics:
     extra = f" (video {metrics['video_loss']:.5f}, action {metrics['action_loss']:.5f})"
   max_logging.log(
       f"step {step}: mean loss {metrics['loss']:.5f}{extra}, grad_norm {metrics['grad_norm']:.4f}, "
-      f"lr {metrics['learning_rate']:.3e}, {step_time:.3f}s, {samples_per_step / step_time:.2f} samples/s, "
-      f"peak heap {heap:.2f} GiB"
+      f"lr {metrics['learning_rate']:.3e}, step_time {step_time:.3f}s, {samples_per_step / step_time:.2f} samples/s, "
+      f"{perf}peak heap {heap:.2f} GiB"
   )
   return metrics["loss"], (step, done)
 
@@ -572,11 +610,10 @@ def train_loop(config) -> float:
     raise ValueError("checkpoint.output_dir is required.")
   if not config.checkpoint.tensorboard_dir:
     config.checkpoint.tensorboard_dir = os.path.join(output_dir, "tensorboard", "")
-  if config.trainer.gradient_accumulation_steps > 1:
-    raise ValueError(
-        "loop_diffusers does not accumulate gradients; got "
-        f"gradient_accumulation_steps={config.trainer.gradient_accumulation_steps}."
-    )
+  grad_accum = max(config.trainer.gradient_accumulation_steps, 1)
+  # MFU denominator (dense bf16 peak of one chip; TPU v6e: 918 TFLOP/s) and the final export, from `trainer` in wan.yml.
+  peak_tflops_per_chip = float(getattr(config.trainer, "peak_tflops_per_chip", 918.0))
+  export_after_training = bool(getattr(config.trainer, "export_after_training", True))
 
   mesh = mesh_from_config(config.device)
   checkpoint_dir = config.checkpoint.checkpoint_directory or ""
@@ -597,10 +634,16 @@ def train_loop(config) -> float:
     raise ValueError("Training from scratch needs transformer architecture fields (e.g. `num_layers`) in the config.")
   batch = int(config.trainer.global_batch_size_to_train_on)
   is_va_model = hasattr(transformer_cls, "forward_train")
+  env_type = str(getattr(config.pipeline, "env_type", "") or "")
   num_cams = len(getattr(config.pipeline, "obs_cam_keys", ())) or 1
-  latent_shape = vae_cls.latent_shape(
-      vae_config, batch, config.pipeline.num_frames, config.pipeline.height, config.pipeline.width * num_cams
-  )
+  if env_type == "robotwin_tshape":
+    latent_shape = vae_cls.latent_shape(
+        vae_config, batch, config.pipeline.num_frames, config.pipeline.height * 3 // 2, config.pipeline.width
+    )
+  else:
+    latent_shape = vae_cls.latent_shape(
+        vae_config, batch, config.pipeline.num_frames, config.pipeline.height, config.pipeline.width * num_cams
+    )
   text_shape = transformer_cls.text_embedding_shape(transformer_config, batch, config.text_encoder.max_sequence_length)
   action_shape = None
   used_action_ids: tuple[int, ...] = ()
@@ -623,19 +666,29 @@ def train_loop(config) -> float:
   kwargs = merge_component_config(transformer_cls, dict(config.transformer), transformer_config)
   kwargs["dtype"] = config.transformer.activations_dtype
   kwargs["sharding"] = WanSharding.from_rules(config.device.logical_axis_rules, WAN_MESH_AXES)
-  kwargs["remat_policy"] = remat_policy(config.trainer.remat_policy)
+  kwargs["remat_policy"] = remat_policy(
+      config.trainer.remat_policy, config.trainer.names_which_can_be_saved, config.trainer.names_which_can_be_offloaded
+  )
   max_train_steps = config.trainer.max_train_steps
   log_period = max(config.trainer.log_period, 1)
+  tflops_per_sample = train_tflops_per_sample(kwargs, latent_shape, text_shape[1], action_shape=action_shape)
+  # Per-chip model TFLOPs of one train step (one micro-step under gradient accumulation).
+  step_tflops_per_chip = tflops_per_sample * latent_shape[0] / jax.device_count()
 
   with jax.set_mesh(mesh):
     model = create_model(config.trainer.seed, transformer_cls, kwargs, mesh, checkpoint_dir)
-    tx, schedule = make_optimizer(config.trainer, config.trainer.optimizer)
+    tx, schedule = make_optimizer(config.trainer, config.trainer.optimizer, grad_accum)
     optimizer = nnx.Optimizer(model, tx, wrt=nnx.Param)
     num_params = sum(x.size for x in jax.tree.leaves(nnx.state(model, nnx.Param)))
     max_logging.log(
         f"loop_diffusers: {num_params / 1e9:.2f}B params, latents {latent_shape}, text {text_shape}, "
         f"mesh {dict(mesh.shape)}, weights {config.transformer.weights_dtype}, "
         f"activations {config.transformer.activations_dtype}"
+    )
+    max_logging.log(
+        f"loop_diffusers: {tflops_per_sample:.1f} TFLOP / sample, micro-batch {latent_shape[0]}, gradient "
+        f"accumulation {grad_accum} (global batch {latent_shape[0] * grad_accum}), {jax.device_count()} chips, "
+        f"{jax.process_count()} processes"
     )
 
     scheduler, _ = FlaxFlowMatchScheduler.from_config({"shift": config.scheduler.flow_shift}, dtype=jnp.float32)
@@ -668,6 +721,7 @@ def train_loop(config) -> float:
         used_action_ids=used_action_ids,
         obs_cam_keys=tuple(getattr(config.pipeline, "obs_cam_keys", ())),
         norm_stat=getattr(config.pipeline, "norm_stat", None),
+        env_type=env_type,
     )
     rng = jax.random.key(config.trainer.seed)
     # xprof window: skip the first steps (compilation), then trace `profiler_steps` steps.
@@ -678,6 +732,8 @@ def train_loop(config) -> float:
     # one step queued. Step time and loss are averaged over the steps since the previous log (the per-step loss is
     # noisy: every step draws new timesteps and noise); step 0's time includes compilation.
     loss, pending, last, loss_sum, metrics, tracing = float("nan"), None, (-1, time.perf_counter()), 0.0, None, False
+    bench_step_times: list[float] = []
+    bench_warmup = 5 if max_train_steps > 5 else 1
     try:
       for step in range(max_train_steps):
         if profiler is not None and step == first_profiled:
@@ -688,7 +744,10 @@ def train_loop(config) -> float:
           metrics = step_fn(batch_fn(step), jax.random.fold_in(rng, step))
         loss_sum = loss_sum + metrics["loss"]  # on device: does not wait for the step
         if pending is not None:
-          loss, last = _log_step(*pending, last, latent_shape[0])
+          prev_s, prev_t = last
+          loss, last = _log_step(*pending, last, latent_shape[0], step_tflops_per_chip, peak_tflops_per_chip)
+          if pending[0] >= bench_warmup and pending[0] > prev_s:
+            bench_step_times.append((last[1] - prev_t) / (pending[0] - prev_s))
         pending = None
         if step == 0 or (step + 1) % log_period == 0 or step + 1 == max_train_steps:
           pending, loss_sum = (step, {**metrics, "loss": loss_sum / (step - last[0])}), 0.0
@@ -703,8 +762,59 @@ def train_loop(config) -> float:
       if tracing:  # a step raised inside the profiled window
         profiler.stop()
     if pending is not None:
-      loss, last = _log_step(*pending, last, latent_shape[0])
+      prev_s, prev_t = last
+      loss, last = _log_step(*pending, last, latent_shape[0], step_tflops_per_chip, peak_tflops_per_chip)
+      if pending[0] >= bench_warmup and pending[0] > prev_s:
+        bench_step_times.append((last[1] - prev_t) / (pending[0] - prev_s))
+    if bench_step_times:
+      import statistics as _stats
+      sorted_dt = sorted(bench_step_times)
+      mean_dt = _stats.mean(bench_step_times)
+      med_dt = _stats.median(bench_step_times)
+      p90_dt = sorted_dt[min(len(sorted_dt) - 1, int(math.ceil(0.9 * len(sorted_dt))) - 1)]
+      p_t, p_h, p_w = kwargs.get("patch_size", (1, 2, 2))
+      tok_per_sample = (latent_shape[2] // p_t) * (latent_shape[3] // p_h) * (latent_shape[4] // p_w)
+      if action_shape is not None:
+        tok_per_sample = 2 * (tok_per_sample + action_shape[2] * action_shape[3] * action_shape[4])
+      total_active_tok = tok_per_sample * latent_shape[0]
+      devices = jax.device_count()
+      # On TPU v7x (2 TensorCores/chip), peak_tflops_per_chip is passed as 1153.5 per device.
+      tc_per_chip = 2 if abs(peak_tflops_per_chip - 1153.5) < 1.0 else 1
+      phys_chips = max(1, devices // tc_per_chip)
+      tok_s_chip = total_active_tok / (mean_dt * phys_chips)
+      tflops_dense_chip = (step_tflops_per_chip * tc_per_chip) / mean_dt
+      mfu_dense_pct = 100.0 * tflops_dense_chip / (peak_tflops_per_chip * tc_per_chip)
+      # Sparse-density FLOPs matching wan_va/train.py (_estimate_step_flops)
+      n_layers = int(kwargs["num_layers"])
+      d_model = int(kwargs["num_attention_heads"]) * int(kwargs["attention_head_dim"])
+      ffn_d = int(kwargs["ffn_dim"])
+      attn_density = 1.0
+      if is_va_model:
+        from maxtext.m3.models.lingbot_va.transformer_lingbot_va import _build_teacher_forcing_mask_np
+        _m = _build_teacher_forcing_mask_np(
+            latent_shape, action_shape, int(config.pipeline.frame_chunk_size), int(config.pipeline.attn_window), (p_t, p_h, p_w)
+        )
+        attn_density = float(_m.mean())
+      lin_params = n_layers * (6 * d_model * d_model + 2 * d_model * ffn_d)
+      flops_sparse_sample = (
+          6.0 * lin_params * tok_per_sample
+          + 12.0 * n_layers * (tok_per_sample ** 2) * d_model * attn_density
+          + 12.0 * n_layers * tok_per_sample * text_shape[1] * d_model
+      )
+      tflops_sparse_chip = (flops_sparse_sample * latent_shape[0]) / (mean_dt * phys_chips * 1e12)
+      mfu_sparse_pct = 100.0 * tflops_sparse_chip / (peak_tflops_per_chip * tc_per_chip)
+      max_logging.log(
+          f"UBENCH_METRICS step_time={mean_dt:.6f} step_time_median={med_dt:.6f} step_time_p90={p90_dt:.6f} "
+          f"tokens_active_per_second_per_chip={tok_s_chip:.2f} "
+          f"tflops_dense_per_chip={tflops_dense_chip:.2f} mfu_dense_pct={mfu_dense_pct:.2f} "
+          f"tflops_sparse_per_chip={tflops_sparse_chip:.2f} mfu_sparse_pct={mfu_sparse_pct:.2f} "
+          f"attn_density={attn_density:.5f} global_batch_size={latent_shape[0]} "
+          f"seq_len_per_sample={tok_per_sample} active_tokens_per_chip={total_active_tok // phys_chips} "
+          f"physical_chips={phys_chips} measured_steps={len(bench_step_times)}"
+      )
 
+    if not export_after_training:
+      return loss
     export_dir = os.path.join(output_dir, "export")
     # The export records the param layout it is written in, so `sample.py` (or a resumed run) restores it with any
     # `scan_layers` setting; a from-scratch `transformer_config` (the yml's) has none.
