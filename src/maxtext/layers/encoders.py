@@ -18,7 +18,7 @@ import jax
 from flax import nnx
 from jax.sharding import Mesh
 
-from maxtext.common.common_types import AudioDecoderBlockType, Config, VisionEncoderBlockType
+from maxtext.common.common_types import AudioDecoderBlockType, Config, VisionEncoderBlockType, freeze_module
 from maxtext.layers import linears
 
 
@@ -30,6 +30,9 @@ class VisionEncoder(nnx.Module):
     self.mesh = mesh
     self.rngs = rngs
     self.encoder_name, self.projector_name = self._setup_vision_encoder_layers()
+
+    if config.freeze_vision_encoder_params:
+      setattr(self, self.encoder_name, freeze_module(getattr(self, self.encoder_name)))
 
   def _setup_vision_encoder_layers(self):
     """Setup vision encoder layers specific to the model, instantiate NNX modules."""
@@ -85,6 +88,13 @@ class VisionEncoder(nnx.Module):
           self, encoder_name, qwen3_vl_vision.Qwen3VLVisionEncoder(config=self.config, mesh=self.mesh, rngs=self.rngs)
       )
       setattr(self, projector_name, qwen3_vl_vision.Qwen3VLVisionProjector(config=self.config, rngs=self.rngs))
+    elif self.vision_encoder_block == VisionEncoderBlockType.DEEPSEEK41:
+      from maxtext.models import deepseek41_vision  # pylint: disable=import-outside-toplevel
+
+      encoder_name = "DeepSeek41VisionEncoder_0"
+      projector_name = "DeepSeek41VisionProjector_0"
+      setattr(self, encoder_name, deepseek41_vision.DeepSeek41VisionEncoder(config=self.config, rngs=self.rngs))
+      setattr(self, projector_name, deepseek41_vision.DeepSeek41VisionProjector(config=self.config, rngs=self.rngs))
     else:
       supported_blocks = [block.value for block in VisionEncoderBlockType if block != VisionEncoderBlockType.NONE]
       raise ValueError(
@@ -104,13 +114,28 @@ class VisionEncoder(nnx.Module):
 
     return encoder_name, projector_name
 
-  def __call__(self, input_images, input_masks=None, video_grid_thw=None, deterministic=False):
+  def __call__(
+      self,
+      input_images,
+      input_masks=None,
+      video_grid_thw=None,
+      deterministic=False,
+      image_grids=None,
+      image_position_ids=None,
+  ):
     # vision encoder output, frozen params in many cases
     encoder = getattr(self, self.encoder_name)
+    is_ds41_dynamic = self.vision_encoder_block == VisionEncoderBlockType.DEEPSEEK41 and image_grids is not None
     if self.vision_encoder_block.value.startswith("qwen3") and input_masks is not None:
       encoder_output = encoder(
           input_images, video_mask=input_masks, video_grid_thw=video_grid_thw, deterministic=deterministic
       )
+    elif is_ds41_dynamic:
+      encoder_output = encoder(
+          input_images, deterministic=deterministic, image_grids=image_grids, image_masks=input_masks
+      )
+    elif self.vision_encoder_block == VisionEncoderBlockType.GEMMA4 and image_position_ids is not None:
+      encoder_output = encoder(input_images, deterministic=deterministic, image_position_ids=image_position_ids)
     else:
       encoder_output = encoder(input_images, deterministic=deterministic)
     deep_feats = None
@@ -127,9 +152,18 @@ class VisionEncoder(nnx.Module):
 
     # vision embedder / projection layer, not frozen in most cases, trained / finetuned together with main model
     projector = getattr(self, self.projector_name)
-    embeddings = projector(embeddings)
+    if is_ds41_dynamic:
+      embeddings = projector(embeddings, image_grids=image_grids, image_masks=input_masks)
+    else:
+      embeddings = projector(embeddings)
 
     return embeddings, deep_feats
+
+  def image_token_mask(self, image_position_ids):
+    """Marks the image tokens that hold real patches, for patches given with their positions; [B * N, K]."""
+    if self.vision_encoder_block != VisionEncoderBlockType.GEMMA4:
+      raise ValueError(f"vision_encoder_block={self.vision_encoder_block.value!r} does not take image position ids.")
+    return getattr(self, self.encoder_name).image_token_mask(image_position_ids)
 
 
 class MultimodalMLPProjector(nnx.Module):
@@ -217,6 +251,9 @@ class AudioEncoder(nnx.Module):
     self.mesh = mesh
     self.rngs = rngs
     self.encoder_name, self.projector_name = self._setup_audio_encoder_layers()
+
+    if config.freeze_audio_encoder_params:
+      setattr(self, self.encoder_name, freeze_module(getattr(self, self.encoder_name)))
 
   def _setup_audio_encoder_layers(self):
     """Setup audio encoder layers specific to the model, instantiate NNX modules."""

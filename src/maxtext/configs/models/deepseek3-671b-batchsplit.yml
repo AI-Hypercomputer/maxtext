@@ -68,6 +68,7 @@ logical_axis_rules: [
     ['activation_batch_attn', ['data', 'fsdp', 'expert', 'context']],
     ['activation_batch_moe', ['data', 'fsdp', 'expert', 'context']],
     ['activation_embed_and_logits_batch', ['data', 'fsdp', 'expert', 'context']],
+    ['activation_embed_and_logits_batch_sequence', ['data', 'fsdp', 'expert', 'context']],
     ['activation_kv_batch', ['data', 'fsdp', 'expert', 'context']],
     ['activation_norm_length', []],
     ['activation_norm_length_routed', []],

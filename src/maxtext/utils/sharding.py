@@ -18,6 +18,7 @@
 import collections
 from collections.abc import Iterable, Mapping
 import contextlib
+import functools
 import inspect  # for debugging only
 import math
 from pathlib import Path
@@ -47,6 +48,31 @@ def clear_input_shardings_dump():
 
 def get_input_data_sharding(config, mesh, rules=None):
   """Get the input data sharding for the model"""
+  raw_preset = getattr(config, "sharding_preset", "")
+  raw_preset = (
+      "" if raw_preset is None else str(getattr(raw_preset, "value", raw_preset)).strip().lower().replace("-", "_")
+  )
+  custom_rule = getattr(config, "custom_mesh_and_rule", None)
+  is_default_custom_rule = custom_rule in (None, "") or getattr(custom_rule, "value", None) == ""
+  if (
+      (rules is None or rules == getattr(config, "logical_axis_rules", None))
+      and bool(getattr(config, "use_m3_model", False))
+      and raw_preset not in ("", "default", "default_sharding")
+      and is_default_custom_rule
+      and not bool(getattr(config, "override_logical_axis_rules", False))
+      and tuple(getattr(config, "input_data_sharding_logical_axes", ()))
+      == ("activation_embed_and_logits_batch", "activation_norm_length")
+  ):
+    from maxtext.m3.core import sharding as m3_sharding  # pylint: disable=import-outside-toplevel
+
+    strategy = m3_sharding.sharding_from_config(config)
+    spec = m3_sharding.project_spec_to_mesh(
+        strategy("input_tokens", ("batch", "norm_length"), m3_sharding.TensorType.ACTIVATION),
+        mesh,
+    )
+    if getattr(config, "enable_diloco", False):
+      spec = P("diloco", *spec)
+    return NamedSharding(mesh, remove_size_one_mesh_axis(spec, mesh))
   if rules is None:
     rules = config.logical_axis_rules
   if config.enable_diloco:
@@ -70,6 +96,210 @@ def get_tunix_data_sharding_axis(config, mesh) -> tuple | None:
   ):
     return tuple(get_input_data_sharding(config, mesh).spec)
   return None
+
+
+def is_ds41_multimodal(config) -> bool:
+  """Returns True when DeepSeek-V4.1 multimodal image batch handling applies."""
+  if not bool(getattr(config, "use_multimodal", False)):
+    return False
+  vis_block = getattr(config, "vision_encoder_block", None)
+  return getattr(vis_block, "value", vis_block) == "deepseek41"
+
+
+def _ds41_leading_batch_sharding(batch_sharding, trailing_ndim: int, enable_diloco: bool):
+  """Returns a NamedSharding preserving only leading batch axes plus `trailing_ndim` replicated axes."""
+  if batch_sharding is None or not hasattr(batch_sharding, "mesh") or not hasattr(batch_sharding, "spec"):
+    return batch_sharding
+  spec = batch_sharding.spec
+  if len(spec) == 0:
+    leading_spec = ()
+  elif enable_diloco:
+    batch_axis = spec[1] if len(spec) >= 2 else None
+    leading_spec = (spec[0], batch_axis) + (None,) * trailing_ndim
+  else:
+    leading_spec = (spec[0],) + (None,) * trailing_ndim
+  return NamedSharding(batch_sharding.mesh, P(*leading_spec))
+
+
+def get_ds41_image_sharding(batch_sharding, enable_diloco: bool):
+  """Returns an explicit NamedSharding for DeepSeek-V4.1 multimodal images.
+
+  Shards only along leading batch axes so `num_images < context_parallelism`
+  never partitions axis 1 of `images`.
+  """
+  return _ds41_leading_batch_sharding(batch_sharding, trailing_ndim=3, enable_diloco=enable_diloco)
+
+
+def get_ds41_image_mask_sharding(batch_sharding, enable_diloco: bool):
+  """Returns leading-batch NamedSharding for DeepSeek-V4.1 `[B, N]` (or DiLoCo `[R, B//R, N]`) `image_masks`."""
+  return _ds41_leading_batch_sharding(batch_sharding, trailing_ndim=1, enable_diloco=enable_diloco)
+
+
+def get_ds41_image_grid_sharding(batch_sharding, enable_diloco: bool):
+  """Returns leading-batch NamedSharding for DeepSeek-V4.1 `[B, N, 2]` (or DiLoCo `[R, B//R, N, 2]`) `image_grids`."""
+  return _ds41_leading_batch_sharding(batch_sharding, trailing_ndim=2, enable_diloco=enable_diloco)
+
+
+def get_input_batch_sharding(config, data_sharding, batch_keys=None):
+  """Returns per-key batch shardings for DS4.1 multimodal batches, or `data_sharding` unchanged."""
+  if isinstance(data_sharding, dict):
+    return {k: data_sharding[k] for k in batch_keys} if batch_keys is not None else data_sharding
+  if not is_ds41_multimodal(config) or not hasattr(data_sharding, "mesh") or not hasattr(data_sharding, "spec"):
+    return data_sharding
+  if batch_keys is None:
+    keys = [
+        "inputs",
+        "inputs_position",
+        "inputs_segmentation",
+        "targets",
+        "targets_position",
+        "targets_segmentation",
+    ]
+    if getattr(config, "training_objective", "causal_lm") == "block_diffusion":
+      keys.extend(["corruption_mask", "targets_loss_mask"])
+    if getattr(config, "video_max_grid_t", None) is None:
+      keys.append("images")
+      if getattr(config, "dataset_type", "synthetic") in ("grain", "hf") or bool(
+          getattr(config, "ds41_dynamic_vision_grid", False)
+      ):
+        keys.extend(["image_masks", "image_grids"])
+    else:
+      keys.extend(["images", "image_masks", "video_grid_thw"])
+    if bool(getattr(config, "use_audio", False)):
+      keys.append("audios")
+  else:
+    keys = list(batch_keys)
+    if "images" not in keys and "image_masks" not in keys and "image_grids" not in keys:
+      return data_sharding
+  enable_diloco = bool(getattr(config, "enable_diloco", False))
+  img_shd = get_ds41_image_sharding(data_sharding, enable_diloco)
+  img_mask_shd = get_ds41_image_mask_sharding(data_sharding, enable_diloco)
+  img_grid_shd = get_ds41_image_grid_sharding(data_sharding, enable_diloco)
+  return {
+      k: (
+          img_shd
+          if k == "images"
+          else img_mask_shd
+          if k == "image_masks"
+          else img_grid_shd
+          if k == "image_grids"
+          else data_sharding
+      )
+      for k in keys
+  }
+
+
+def get_batch_sharding_for_batch(config, data_sharding, batch):
+  """Returns per-key batch shardings when `batch` is a dict, or `data_sharding` unchanged."""
+  if not isinstance(batch, dict):
+    return data_sharding
+  return get_input_batch_sharding(config, data_sharding, batch_keys=batch.keys())
+
+
+def _reshard_leaves(leaves):
+  return leaves
+
+
+@functools.lru_cache(maxsize=16)
+def _on_device_reshard_fn(shardings):
+  """Returns a jitted identity over a tuple of arrays whose outputs have `shardings`, one per array.
+
+  No donation: `DataLoader.last_batch` (reused with `reuse_example_batch`) and
+  `RampUpDataLoader.batch_buffer` keep the input batch alive.
+  """
+  return jax.jit(_reshard_leaves, out_shardings=shardings)
+
+
+def _reshards_through_host(x, sharding) -> bool:
+  """Whether `jax.device_put(x, sharding)` may copy `x` through host memory.
+
+  On one host, `jax.device_put` builds the shards of the new sharding from the
+  existing ones only when each new shard equals an old shard. Otherwise it copies
+  the whole array to host memory (`jax.Array._value`) and back to the devices.
+  This happens when an array sharded over several devices moves to a sharding on
+  the same mesh devices whose shards differ, e.g. a batch split over
+  ('fsdp', 'context') on dim 0 moving to P('fsdp', 'context') (context
+  parallelism), or over ('fsdp', 'tensor') moving to P('fsdp') (tensor
+  parallelism). Returns True for every such change of shards on the same device
+  order, which also covers a few cases (e.g. a pure permutation of shards) that
+  `jax.device_put` copies device to device.
+
+  Arrays that are not fully addressable (several JAX processes) return False:
+  `jax.device_put` already reshards them on device. With one controller
+  (Pathways) every array is fully addressable, so multi-host arrays return True,
+  as in `reshard_train_state`.
+  """
+  if isinstance(x, Tracer) or not isinstance(x, jax.Array):
+    return False
+  if not isinstance(sharding, NamedSharding) or not isinstance(x.sharding, NamedSharding):
+    return False
+  if not isinstance(sharding.mesh, jax.sharding.Mesh) or len(sharding.spec) > x.ndim:
+    return False  # Let `jax.device_put` report invalid targets.
+  if not x.is_fully_addressable or x.sharding.num_devices < 2:
+    return False
+  if x.sharding.memory_kind != sharding.memory_kind:
+    return False
+  if x.sharding.mesh != sharding.mesh and tuple(x.sharding.mesh.devices.flat) != tuple(sharding.mesh.devices.flat):
+    return False  # Another device order or device set: not this path.
+  return not x.sharding.is_equivalent_to(sharding, x.ndim)
+
+
+def _leaf_shardings(batch, sharding) -> list:
+  """Returns the target sharding of each leaf of `batch`, in `jax.tree.leaves(batch)` order.
+
+  `sharding` is one target for every leaf, or a PyTree of targets whose
+  structure is a prefix of `batch` (e.g. one per batch key), as `jax.device_put`
+  accepts. A target applies to every leaf below its position. As in
+  `jax.device_put`, a target can be None, which leaves a device array where it is.
+  """
+  targets = []
+  try:
+    jax.tree.map(
+        lambda target, subtree: targets.extend([target] * len(jax.tree.leaves(subtree))),
+        sharding,
+        batch,
+        is_leaf=lambda target: target is None,  # None is a target here, not an empty subtree.
+    )
+  except ValueError as e:
+    raise ValueError("`sharding` must be one sharding or a PyTree of shardings that is a prefix of `batch`.") from e
+  return targets
+
+
+def device_put_batch(batch: Any, sharding: Any) -> Any:
+  """Places every leaf of `batch` with its sharding, resharding device arrays on device.
+
+  Returns the same values and shardings as `jax.device_put(batch, sharding)`.
+  Leaves for which `_reshards_through_host` holds go through one jitted identity
+  call instead, which moves the data between devices (one all-to-all for
+  context parallelism). If no leaf needs that, this is exactly
+  `jax.device_put(batch, sharding)`: host arrays are transferred as before, and
+  a leaf that already has the target shards is not copied.
+
+  Args:
+    batch: PyTree of NumPy arrays or `jax.Array`s.
+    sharding: One `jax.sharding.Sharding` for every leaf, or a PyTree of
+      shardings whose structure is a prefix of `batch` (e.g. one per batch key).
+
+  Returns:
+    PyTree with the structure of `batch` whose leaves have their sharding.
+  """
+  leaves, treedef = jax.tree.flatten(batch)
+  targets = _leaf_shardings(batch, sharding)
+  on_device = [_reshards_through_host(x, target) for x, target in zip(leaves, targets, strict=True)]
+  if not any(on_device):
+    return jax.device_put(batch, sharding)
+  placements = list(zip(leaves, targets, on_device, strict=True))
+  to_reshard = tuple(x for x, _, m in placements if m)
+  reshard_targets = tuple(target for _, target, m in placements if m)
+  # Under jax.disable_jit(), a jitted function runs as plain Python and ignores
+  # out_shardings. Run compiled, matching jax.device_put (dispatch.apply_primitive).
+  with jax.disable_jit(False):
+    resharded = iter(_on_device_reshard_fn(reshard_targets)(to_reshard))
+  rest = [x for x, _, m in placements if not m]
+  rest_targets = [target for _, target, m in placements if not m]
+  put = iter(jax.device_put(rest, rest_targets) if rest else [])
+  out = [next(resharded) if m else next(put) for m in on_device]
+  return jax.tree.unflatten(treedef, out)
 
 
 def get_logical_axis_rules():
@@ -162,7 +392,13 @@ def _get_sharding_desc(inputs, extra_stack_level):
 
 
 def maybe_shard_with_name(
-    inputs, named_sharding, shard_mode, debug_sharding=False, extra_stack_level=0, sharding_desc="", logical_axes=None
+    inputs,
+    named_sharding,
+    shard_mode,
+    debug_sharding=False,
+    extra_stack_level=0,
+    sharding_desc="",
+    logical_axes=None,
 ):
   """
   In auto shardmode, this function hints inputs follow given named_sharding.
@@ -195,10 +431,21 @@ def maybe_shard_with_name(
       logical_axes = tuple(logical_axes)
 
     pspec = remove_size_one_mesh_axis(getattr(named_sharding, "spec"), getattr(named_sharding, "mesh"))
-    log_key = (sharding_desc, str(jax.typeof(inputs)), tuple(pspec), extra_stack_level)
+    log_key = (
+        sharding_desc,
+        str(jax.typeof(inputs)),
+        tuple(pspec),
+        extra_stack_level,
+    )
     if log_key not in _LOGGED_ACTIVATION_SHARDINGS:
-      max_logging.info(f"{sharding_desc} Logical: {log_key[1]:.<60} {logical_axes}.", stacklevel=3 + extra_stack_level)
-      max_logging.info(f"{sharding_desc} Physical: {log_key[1]:.<60} {log_key[2]}.", stacklevel=3 + extra_stack_level)
+      max_logging.info(
+          f"{sharding_desc} Logical: {log_key[1]:.<60} {logical_axes}.",
+          stacklevel=3 + extra_stack_level,
+      )
+      max_logging.info(
+          f"{sharding_desc} Physical: {log_key[1]:.<60} {log_key[2]}.",
+          stacklevel=3 + extra_stack_level,
+      )
       _LOGGED_ACTIVATION_SHARDINGS.add(log_key)
 
       _ACTIVATION_SHARDINGS_DUMP.append(
@@ -239,7 +486,14 @@ def maybe_shard_with_pspec(
 
 
 def maybe_shard_with_logical(
-    inputs, logical_axes, mesh, shard_mode, rules=None, debug_sharding=False, extra_stack_level=0, sharding_desc=""
+    inputs,
+    logical_axes,
+    mesh,
+    shard_mode,
+    rules=None,
+    debug_sharding=False,
+    extra_stack_level=0,
+    sharding_desc="",
 ):
   """
   A wrapper of maybe_shard_with_name when logical axes are inputs
@@ -330,6 +584,11 @@ def with_axis_on_dim(axis_names, axis, dim):
   return axes
 
 
+# `nnx.Variable` metadata key: when true, `get_nnx_var_named_sharding_with_scan_axis` drops the mesh axes that do not
+# divide the variable's shape (`adjust_pspec_for_indivisible_shapes`) instead of failing with an `IndivisibleError`.
+DROP_INDIVISIBLE_SHARDING_AXES = "drop_indivisible_sharding_axes"
+
+
 def adjust_pspec_for_indivisible_shapes(spec: P, shape: tuple[int, ...], mesh) -> P:
   """Removes physical mesh axes from spec where array dimension is not divisible by the mesh axis size."""
   if spec is None or mesh is None or not shape:
@@ -418,6 +677,15 @@ def get_nnx_var_named_sharding_with_scan_axis(v: nnx.Variable, mesh) -> nnx.Vari
       if 0 < orig_len < len(pspec):
         pspec = P(*pspec[:orig_len])
 
+  if metadata.get(DROP_INDIVISIBLE_SHARDING_AXES) and pspec is not None and mesh is not None:
+    adjusted_pspec = adjust_pspec_for_indivisible_shapes(pspec, tuple(val.shape), mesh)
+    if adjusted_pspec != pspec:
+      max_logging.log(
+          f"Sharding {pspec} does not divide a variable of shape {tuple(val.shape)} on mesh {dict(mesh.shape)}; using"
+          f" {adjusted_pspec} instead."
+      )
+      pspec = adjusted_pspec
+
   # pyrefly: ignore[bad-argument-type]
   return v.replace(NamedSharding(mesh, pspec))
 
@@ -465,7 +733,9 @@ def apply_m3_default_named_sharding(
   Falls back to the largest non-data/non-stage mesh axis when
   fsdp/fsdp_transpose are absent.
   """
-  shard_axes = tuple(a for a in ("fsdp", "fsdp_transpose", "context") if a in mesh.axis_names and int(mesh.shape[a]) > 1)
+  shard_axes = tuple(
+      a for a in ("fsdp", "fsdp_transpose", "context", "expert") if a in mesh.axis_names and int(mesh.shape[a]) > 1
+  )
   if not shard_axes:
     fallback_axes = [
         (a, int(mesh.shape[a])) for a in mesh.axis_names if a not in ("data", "stage") and int(mesh.shape[a]) > 1
@@ -546,7 +816,9 @@ class CompoundLogicalAxis(tuple):
 
 # NNX walks every tuple as a pytree node, so JAX must flatten this subclass too (it treats unregistered ones as leaves).
 jax.tree_util.register_pytree_node(
-    CompoundLogicalAxis, lambda x: (tuple(x), None), lambda _, children: CompoundLogicalAxis(children)
+    CompoundLogicalAxis,
+    lambda x: (tuple(x), None),
+    lambda _, children: CompoundLogicalAxis(children),
 )
 
 
@@ -626,7 +898,10 @@ def vocab_parallel_one_hot(targets, num_classes, mesh, logical_axes, shard_mode,
     # `out_sharding` only accepts explicit mesh axes, so under auto the iota is laid out
     # by constraining it after the fact and letting GSPMD sink the sharding into it.
     vocab_ids = maybe_shard_with_pspec(
-        jax.lax.broadcasted_iota(targets.dtype, shape, targets.ndim), out_sharding.spec, mesh, shard_mode
+        jax.lax.broadcasted_iota(targets.dtype, shape, targets.ndim),
+        out_sharding.spec,
+        mesh,
+        shard_mode,
     )
   return (vocab_ids == targets[..., None]).astype(dtype)
 
@@ -653,9 +928,17 @@ def lm_head_logical_axes(vocab_parallel: bool):
   """
   if vocab_parallel:
     return (
-        ("activation_embed_and_logits_batch_no_fsdp", "activation_length", "activation_embed"),
+        (
+            "activation_embed_and_logits_batch_no_fsdp",
+            "activation_length",
+            "activation_embed",
+        ),
         ("embed_vocab_replicated", "vocab_fsdp"),
-        ("activation_embed_and_logits_batch_no_fsdp", "activation_length", "activation_vocab_fsdp"),
+        (
+            "activation_embed_and_logits_batch_no_fsdp",
+            "activation_length",
+            "activation_vocab_fsdp",
+        ),
     )
   return (
       None,
@@ -904,7 +1187,10 @@ def assert_params_sufficiently_sharded(params, mesh, tolerance):
   # Check if the amount of unsharded parameters is within the tolerance and
   # raise an exception if it is not.
   _raise_if_unsharded_exceeds_tolerance(
-      unsharded_params_total_size, total_num_params, tolerance, problematic_tensors_details
+      unsharded_params_total_size,
+      total_num_params,
+      tolerance,
+      problematic_tensors_details,
   )
 
 
@@ -1089,13 +1375,26 @@ def maybe_update_params_sharding_with_opt_nnx(
         continue  # skip MaskedNode / other non-sharding placeholders
       mu_lookup.setdefault(path, mu_value)
 
+  preserve_model_memory_kind = config.optimizer_memory_host_offload or bool(
+      getattr(config, "selective_host_offload", False)  # jmp-waiver: SILENT_CONFIG_FALLBACK
+  )
+
   def _update_model_var(path, var):
     if path in mu_lookup:
-      return var.replace(mu_lookup[path])
+      new_sharding = mu_lookup[path]
+      # Preserve parameter memory_kind (device vs pinned_host) when optimizer host offload or
+      # selective host offload is active, or when mu itself lives in pinned_host.
+      if preserve_model_memory_kind or new_sharding.memory_kind == "pinned_host":
+        old_val = var.get_value()
+        if isinstance(old_val, NamedSharding) and new_sharding.memory_kind != old_val.memory_kind:
+          new_sharding = new_sharding.with_memory_kind(old_val.memory_kind)
+      return var.replace(new_sharding)
     return var
 
   new_model_shardings = jax.tree_util.tree_map_with_path(
-      _update_model_var, model_shardings, is_leaf=lambda x: isinstance(x, nnx.Variable)
+      _update_model_var,
+      model_shardings,
+      is_leaf=lambda x: isinstance(x, nnx.Variable),
   )
   # Use jax.tree_util.tree_map (identity) to create a new nnx.State via JAX's unflatten
   # mechanism (not the nnx.State constructor). This is critical because:
@@ -1150,7 +1449,9 @@ def _raw_key_sharding(raw: jax.Array, key_sharding: NamedSharding, key_ndim: int
   """Sharding for `jax.random.key_data(key)`: the key's spec, with the trailing key-data dims replicated."""
   spec = tuple(key_sharding.spec) + (None,) * (key_ndim - len(key_sharding.spec))
   target = NamedSharding(
-      key_sharding.mesh, P(*spec, *([None] * (raw.ndim - key_ndim))), memory_kind=key_sharding.memory_kind
+      key_sharding.mesh,
+      P(*spec, *([None] * (raw.ndim - key_ndim))),
+      memory_kind=key_sharding.memory_kind,
   )
   if (
       getattr(raw, "_committed", False)

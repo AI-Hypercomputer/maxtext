@@ -217,6 +217,15 @@ def assert_arrays_all_close(actual, desired, *, atol=None, rtol=None):
   chex.assert_trees_all_close(actual, desired, atol=atol, rtol=rtol)
 
 
+def _has_upstream_tokamax() -> bool:
+  return (
+      megablox_ops.gmm_fuser is not None
+      and megablox_ops.tokamax_gmm_v2 is not None
+      and megablox_ops.tokamax_tgmm_v2 is not None
+      and megablox_ops.op_fusion is not None
+  )
+
+
 class GmmDispatchTest(parameterized.TestCase):
   """CPU-compatible routing tests; the TPU kernels are mocked."""
 
@@ -237,7 +246,14 @@ class GmmDispatchTest(parameterized.TestCase):
 
     # None exercises the public helper default for backward compatibility.
     kwargs = {} if use_dlhs_transpose_rhs is None else {"use_dlhs_transpose_rhs": use_dlhs_transpose_rhs}
-    with mock.patch.object(megablox_ops.gmm_v2, "gmm_v2", return_value=expected) as gmm_v2_mock:
+    use_upstream = _has_upstream_tokamax()
+    with contextlib.ExitStack() as stack:
+      fork_mock = stack.enter_context(mock.patch.object(megablox_ops.gmm_v2, "gmm_v2", return_value=expected))
+      up_mock = (
+          stack.enter_context(mock.patch.object(megablox_ops.tokamax_gmm_v2, "gmm_v2", return_value=expected))
+          if _has_upstream_tokamax()
+          else None
+      )
       actual, lhs_scale_applied = megablox_ops._dlhs_run_tokamax_v2(  # pylint: disable=protected-access
           dlhs_dout=dlhs_dout,
           rhs=rhs,
@@ -249,17 +265,28 @@ class GmmDispatchTest(parameterized.TestCase):
           **kwargs,
       )
 
-    call_kwargs = gmm_v2_mock.call_args.kwargs
+    active_mock = up_mock if use_upstream else fork_mock
+    inactive_mock = fork_mock if use_upstream else up_mock
+    assert active_mock is not None
+    active_mock.assert_called_once()
+    if inactive_mock is not None:
+      inactive_mock.assert_not_called()
+    call_kwargs = active_mock.call_args.kwargs
     expected_transpose_rhs = bool(use_dlhs_transpose_rhs) and jax.dtypes.itemsize_bits(rhs_dtype) >= 8
     expected_rhs = rhs if expected_transpose_rhs else rhs.swapaxes(1, 2)
     self.assertIs(actual, expected)
     self.assertFalse(lhs_scale_applied)
     self.assertEqual(call_kwargs["transpose_rhs"], expected_transpose_rhs)
     self.assertTrue(bool(jnp.array_equal(call_kwargs["rhs"], expected_rhs)))
-    expected_tiling = (
-        gmm_backend.calculate_tiling if use_gmm_v2_heuristic_tiling else gmm_backend.TileSizes(512, 1024, 512)
-    )
-    self.assertEqual(call_kwargs["tile_info"], expected_tiling)
+    if use_upstream and use_gmm_v2_heuristic_tiling:
+      self.assertNotIn("tile_info", call_kwargs)
+    else:
+      expected_tiling = (
+          megablox_ops.tokamax_gmm_v2.TileSizes(512, 1024, 512, bucket_base=512)
+          if use_upstream
+          else (gmm_backend.calculate_tiling if use_gmm_v2_heuristic_tiling else gmm_backend.TileSizes(512, 1024, 512))
+      )
+      self.assertEqual(call_kwargs["tile_info"], expected_tiling)
     self.assertTrue(call_kwargs["maybe_quantize_lhs"])
 
   @parameterized.product(
@@ -310,12 +337,28 @@ class GmmDispatchTest(parameterized.TestCase):
     def reference_loss(lhs, rhs, partial_sum):
       return jnp.sum(mock_gmm(lhs, rhs, partial_sum=partial_sum) ** 2)
 
-    with mock.patch.object(megablox_ops.gmm_v2, "gmm_v2", side_effect=mock_gmm) as gmm_mock:
-      with mock.patch.object(megablox_ops.tgmm_v2, "tgmm_v2", side_effect=mock_tgmm):
-        actual = jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2)))(lhs, rhs, partial_sum)
+    use_upstream = _has_upstream_tokamax()
+    with contextlib.ExitStack() as stack:
+      fork_mock = stack.enter_context(mock.patch.object(megablox_ops.gmm_v2, "gmm_v2", side_effect=mock_gmm))
+      stack.enter_context(mock.patch.object(megablox_ops.tgmm_v2, "tgmm_v2", side_effect=mock_tgmm))
+      up_mock = None
+      if _has_upstream_tokamax():
+        up_mock = stack.enter_context(mock.patch.object(megablox_ops.tokamax_gmm_v2, "gmm_v2", side_effect=mock_gmm))
+        stack.enter_context(mock.patch.object(megablox_ops.tokamax_tgmm_v2, "tgmm_v2", side_effect=mock_tgmm))
+      actual = jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2)))(lhs, rhs, partial_sum)
     expected = jax.jit(jax.value_and_grad(reference_loss, argnums=(0, 1, 2)))(lhs, rhs, partial_sum)
     chex.assert_trees_all_close(actual, expected, atol=1e-4, rtol=1e-5)
-    self.assertEqual(gmm_mock.call_args.kwargs["transpose_rhs"], bool(use_dlhs_transpose_rhs))
+    active_mock = up_mock if use_upstream else fork_mock
+    inactive_mock = fork_mock if use_upstream else up_mock
+    assert active_mock is not None
+    self.assertEqual(active_mock.call_args.kwargs["transpose_rhs"], bool(use_dlhs_transpose_rhs))
+    if use_upstream and has_partial_sum:
+      # Forward partial_sum stays on the forked kernel (remat safety), while backward DLHS uses upstream.
+      self.assertEqual(fork_mock.call_count, 1)
+      self.assertIsNotNone(fork_mock.call_args.kwargs["partial_sum"])
+      self.assertEqual(active_mock.call_count, 1)
+    elif inactive_mock is not None:
+      inactive_mock.assert_not_called()
 
 
 # gmm_v2's tail chunks (`gmm_v2(tail_chunks=True)`; MaxText's moe_gmm_v2_tail_chunks). On TPU7x, a gmm_v2 tile whose
@@ -614,13 +657,26 @@ class TailChunksDispatchTest(parameterized.TestCase):
       out = megablox_ops.gmm(lhs, rhs, group_sizes, use_tokamax_backend=True, use_gmm_v2=True, **kwargs)
       return jnp.sum(out**2)
 
-    with mock.patch.object(megablox_ops.gmm_v2, "gmm_v2", side_effect=mock_gmm) as gmm_mock:
-      with mock.patch.object(megablox_ops.tgmm_v2, "tgmm_v2", side_effect=mock_tgmm):
-        jax.jit(jax.grad(loss, argnums=(0, 1)))(lhs, rhs)
+    use_fork = bool(tail_chunks) or not _has_upstream_tokamax()
+    with contextlib.ExitStack() as stack:
+      fork_mock = stack.enter_context(mock.patch.object(megablox_ops.gmm_v2, "gmm_v2", side_effect=mock_gmm))
+      stack.enter_context(mock.patch.object(megablox_ops.tgmm_v2, "tgmm_v2", side_effect=mock_tgmm))
+      up_mock = None
+      if _has_upstream_tokamax():
+        up_mock = stack.enter_context(mock.patch.object(megablox_ops.tokamax_gmm_v2, "gmm_v2", side_effect=mock_gmm))
+        stack.enter_context(mock.patch.object(megablox_ops.tokamax_tgmm_v2, "tgmm_v2", side_effect=mock_tgmm))
+      jax.jit(jax.grad(loss, argnums=(0, 1)))(lhs, rhs)
     # The forward and the input gradient.
-    calls = gmm_mock.call_args_list
-    self.assertGreaterEqual(len(calls), 2)
-    self.assertEqual({c.kwargs["tail_chunks"] for c in calls}, {bool(tail_chunks)})
+    if use_fork:
+      calls = fork_mock.call_args_list
+      self.assertGreaterEqual(len(calls), 2)
+      self.assertEqual({c.kwargs["tail_chunks"] for c in calls}, {bool(tail_chunks)})
+      if up_mock is not None:
+        up_mock.assert_not_called()
+    else:
+      assert up_mock is not None
+      self.assertGreaterEqual(len(up_mock.call_args_list), 2)
+      fork_mock.assert_not_called()
 
 
 # MaxText's gmm tiling (forward, input gradient, weight gradient; each tile_m, tile_k, tile_n) at gemma4-26b's v7x
@@ -634,19 +690,27 @@ _ROUTING_PATTERNS = ("uniform", "short", "skewed", "edge", "padded", "local_grou
 _BF16 = jnp.dtype(jnp.bfloat16)
 
 
+_UNIFIED_TAIL_CHUNK_ROWS = 32768
+_UNIFIED_TAIL_CHUNK_GROUPS = 128
+
+
 def _routing(pattern: str) -> tuple[np.ndarray, int, int, int]:
   """Returns (group_sizes, rows, group_offset, local groups) of a routing pattern.
 
-  The mean group sizes keep every call of GmmV2TailChunksTpuTest inside the gate.
+  The mean group sizes keep every call of GmmV2TailChunksTpuTest inside the gate. Patterns that do not specifically
+  test a non-tile-multiple `m` (`padded`) or expert sharding (`local_groups`) share the static shape
+  (`_UNIFIED_TAIL_CHUNK_ROWS`, `_UNIFIED_TAIL_CHUNK_GROUPS`) so `gmm_v2` compiles once per call config and reuses the
+  compiled Pallas executable across routing patterns.
 
   Args:
     pattern: One of _ROUTING_PATTERNS.
   """
   rng = np.random.default_rng(0)
-  groups, offset, extra_rows = 128, 0, 0
-  if pattern == "uniform":  # ~1024 rows per group: gemma4-26b at 16384 tokens per device, 32 of its experts.
-    groups = 32
-    sizes = np.bincount(rng.integers(0, groups, groups * 1024), minlength=groups)
+  groups, offset, extra_rows = _UNIFIED_TAIL_CHUNK_GROUPS, 0, 0
+  rows = _UNIFIED_TAIL_CHUNK_ROWS
+  if pattern == "uniform":  # ~1024 rows per active group (32 active experts, remaining 96 empty): sum == rows.
+    active = 32
+    sizes = np.pad(np.bincount(rng.integers(0, active, active * 1024), minlength=active), (0, groups - active))
   elif pattern == "short":  # ~120 rows per group: gemma4-26b at about 2048 tokens per device.
     sizes = np.bincount(rng.integers(0, groups, groups * 120), minlength=groups)
   elif pattern == "skewed":  # Zipf-like sizes off the tile grid; six groups empty.
@@ -655,20 +719,22 @@ def _routing(pattern: str) -> tuple[np.ndarray, int, int, int]:
     sizes = np.floor(weights / weights.sum() * groups * 256).astype(np.int64)
     sizes[np.argmax(sizes)] += groups * 256 - sizes.sum()
     sizes = rng.permutation(sizes)
-  elif pattern in ("edge", "padded"):  # The boundary sizes, the other groups empty; "padded" adds unrouted rows.
+  elif pattern in ("edge", "padded"):  # The boundary sizes, the other groups empty; "padded" uses non-tile-multiple m.
     sizes = rng.permutation(np.pad(np.array(_EDGE_SIZES), (0, groups - len(_EDGE_SIZES))))
-    extra_rows = 333 if pattern == "padded" else 0
+    if pattern == "padded":
+      extra_rows = 333
+      # gmm_v2 zero-fills unrouted rows in whole 16-row sublanes (MaxText pads the rows to a tile multiple).
+      rows = -(-(int(sizes.sum()) + extra_rows) // 16) * 16
   elif pattern == "local_groups":  # Expert sharding: groups 0-1 and 38-39 are another shard's.
     groups, offset = 40, 2
     sizes = np.bincount(rng.integers(0, groups, groups * 1024), minlength=groups)
-  elif pattern == "long":  # 768 rows per group: no tile of 1024 rows is short, so the kernel runs without the chunks.
-    groups = 32
-    sizes = np.full(groups, 768)
+    rows = -(-int(sizes.sum()) // 16) * 16
+  elif pattern == "long":  # 768 rows per active group: no tile of 1024 rows is short, so the kernel skips tail chunks.
+    active = 32
+    sizes = np.pad(np.full(active, 768), (0, groups - active))
   else:
     raise ValueError(f"Unknown pattern {pattern!r}.")
   local_groups = groups - 4 if pattern == "local_groups" else groups
-  # gmm_v2 zero-fills unrouted rows in whole 16-row sublanes (MaxText pads the rows to a tile multiple).
-  rows = -(-(int(sizes.sum()) + extra_rows) // 16) * 16
   return sizes.astype(np.int32), rows, offset, local_groups
 
 
@@ -688,19 +754,19 @@ def _random_operands(m: int, k: int, n: int, groups: int, transpose_rhs: bool) -
   return lhs, rhs
 
 
-def _run_recording_configs(fn, *args):
-  """Runs jit(fn)(*args). Returns the outputs as numpy arrays and the GmmConfigs of each gmm_v2 call."""
-  jax.clear_caches()  # gmm_v2 is jitted: retrace it, so that make_gmm_configs runs again.
+def _compile_recording_configs(fn, *args):
+  """Compiles `jax.jit(fn)` on `args`, clearing only `gmm_v2`'s trace cache so `make_gmm_configs` runs."""
+  gmm_backend.gmm_v2.clear_cache()
   configs = []
   make_gmm_configs = gmm_backend.make_gmm_configs
 
-  def recording_make_gmm_configs(*args, **kwargs):
-    configs.append(make_gmm_configs(*args, **kwargs))  # pylint: disable=missing-kwoa
+  def recording_make_gmm_configs(*c_args, **c_kwargs):
+    configs.append(make_gmm_configs(*c_args, **c_kwargs))  # pylint: disable=missing-kwoa
     return configs[-1]
 
   with mock.patch.object(gmm_backend, "make_gmm_configs", side_effect=recording_make_gmm_configs):
-    out = jax.block_until_ready(jax.jit(fn)(*args))
-  return jax.tree.map(np.asarray, out), configs
+    compiled = jax.jit(fn).lower(*args).compile()
+  return compiled, configs
 
 
 # Every call with every pattern for one call per chunk size; the other calls with two patterns.
@@ -712,6 +778,7 @@ _GMM_V2_TAIL_CHUNK_CASES = [
 
 
 @pytest.mark.tpu_only
+@pytest.mark.tpu7x_only
 class GmmV2TailChunksTpuTest(parameterized.TestCase):
   """On TPU7x, tail chunks must not change any output bit.
 
@@ -719,6 +786,22 @@ class GmmV2TailChunksTpuTest(parameterized.TestCase):
   routing makes the kernel run the chunks (except for the "long" routing, which has no short tile), and with it off
   (the default). It then requires the same bits.
   """
+
+  @classmethod
+  def tearDownClass(cls):
+    if hasattr(cls, "_compiled_cache"):
+      delattr(cls, "_compiled_cache")
+    super().tearDownClass()
+
+  def _run_cached_recording_configs(self, cache_key, fn, *args):
+    """Runs `fn(*args)` using a class-cached compiled executable and returns `(np_out, recorded_configs)`."""
+    cache = getattr(self.__class__, "_compiled_cache", {})
+    if cache_key not in cache:
+      cache[cache_key] = _compile_recording_configs(fn, *args)
+      setattr(self.__class__, "_compiled_cache", cache)
+    compiled, configs = cache[cache_key]
+    out = jax.block_until_ready(compiled(*args))
+    return jax.tree.map(np.asarray, out), configs
 
   def setUp(self):
     super().setUp()
@@ -758,8 +841,12 @@ class GmmV2TailChunksTpuTest(parameterized.TestCase):
       )
 
     args = (lhs, rhs, jnp.asarray(sizes), jnp.asarray([offset], jnp.int32))
-    on, on_configs = _run_recording_configs(functools.partial(gmm, tail_chunks=True), *args)
-    off, off_configs = _run_recording_configs(functools.partial(gmm, tail_chunks=False), *args)
+    on, on_configs = self._run_cached_recording_configs(
+        ("gmm_v2", call, m, sizes.shape[0], local_groups, True), functools.partial(gmm, tail_chunks=True), *args
+    )
+    off, off_configs = self._run_cached_recording_configs(
+        ("gmm_v2", call, m, sizes.shape[0], local_groups, False), functools.partial(gmm, tail_chunks=False), *args
+    )
     self.assertEqual([c.tail_chunks for c in on_configs], [True])
     self.assertEqual([c.tail_chunks for c in off_configs], [False])
     self.assertEqual(_runs_tail_chunks(sizes, offset, local_groups, tiles[0], transpose_rhs), pattern != "long")
@@ -792,11 +879,15 @@ class GmmV2TailChunksTpuTest(parameterized.TestCase):
       return (out, *vjp(dout))
 
     args = (lhs, rhs, dout, jnp.asarray(sizes))
-    on, on_configs = _run_recording_configs(functools.partial(fwd_bwd, tail_chunks=True), *args)
-    off, off_configs = _run_recording_configs(functools.partial(fwd_bwd, tail_chunks=False), *args)
+    on, on_configs = self._run_cached_recording_configs(
+        ("maxtext_gmm", which, m, groups, True), functools.partial(fwd_bwd, tail_chunks=True), *args
+    )
+    off, off_configs = self._run_cached_recording_configs(
+        ("maxtext_gmm", which, m, groups, False), functools.partial(fwd_bwd, tail_chunks=False), *args
+    )
     # gmm_v2 runs the forward and the input gradient. tgmm_v2 runs the weight gradient; tail chunks leave it alone.
     self.assertEqual([c.tail_chunks for c in on_configs], [True, True])
-    self.assertEqual([c.tail_chunks for c in off_configs], [False, False])
+    self.assertEqual([c.tail_chunks for c in off_configs], [] if _has_upstream_tokamax() else [False, False])
     self.assertTrue(all(_runs_tail_chunks(sizes, 0, groups, 1024, transpose) for transpose in (False, True)))
     for name, actual, expected in zip(("out", "dlhs", "drhs"), on, off):
       self._assert_same_bits(actual, expected, f"{which} {pattern} {name}")
@@ -1786,6 +1877,265 @@ class GmmTest(parameterized.TestCase):
       atol, rtol = 5e-2, 5e-2  # Unquantized Path (bfloat16 precision diffs)
 
     chex.assert_trees_all_close(actual, expected, atol=atol, rtol=rtol)
+
+
+class GmmV2CalculateTilingTest(parameterized.TestCase):
+  """CPU unit tests for forked gmm_v2 calculate_tiling tile_m heuristics."""
+
+  @parameterized.named_parameters(
+      {
+          "testcase_name": "64mib_faster_fp8_stays_128",
+          "vmem_mib": 64,
+          "bf16_ops": 100,
+          "fp8_ops": 200,
+          "mxu_col": 256,
+          "expected_tile_m": 128,
+      },
+      {
+          "testcase_name": "128mib_no_fp8_stays_128",
+          "vmem_mib": 128,
+          "bf16_ops": 100,
+          "fp8_ops": 0,
+          "mxu_col": 128,
+          "expected_tile_m": 128,
+      },
+      {
+          "testcase_name": "128mib_equal_fp8_stays_128",
+          "vmem_mib": 128,
+          "bf16_ops": 100,
+          "fp8_ops": 100,
+          "mxu_col": 256,
+          "expected_tile_m": 128,
+      },
+      {
+          "testcase_name": "128mib_faster_fp8_uses_256",
+          "vmem_mib": 128,
+          "bf16_ops": 100,
+          "fp8_ops": 200,
+          "mxu_col": 256,
+          "expected_tile_m": 256,
+      },
+  )
+  def test_calculate_tiling_scales_tile_m_by_vmem_and_fp8_capability(
+      self, vmem_mib, bf16_ops, fp8_ops, mxu_col, expected_tile_m
+  ):
+    fake_info = mock.Mock(
+        vmem_capacity_bytes=vmem_mib * 1024 * 1024,
+        bf16_ops_per_second=bf16_ops,
+        fp8_ops_per_second=fp8_ops,
+        mxu_column_size=mxu_col,
+        num_lanes=128,
+    )
+    dims = gmm_backend.Dimensions(
+        size_m=4096, size_k=1024, size_n=1024, size_group=8, size_lhs_group=8, size_lhs_sublane=8
+    )
+    bf16_cfg = gmm_backend.InputConfigs(quant_dtype=None, quant_block_size=None, dtype=jnp.bfloat16)
+    fp8_cfg = gmm_backend.InputConfigs(quant_dtype=jnp.float8_e4m3fn, quant_block_size=None, dtype=jnp.float8_e4m3fn)
+    vmem_limit = int(vmem_mib * 1024 * 1024 * 0.9)
+    with mock.patch.object(gmm_backend.pltpu, "get_tpu_info", autospec=True, return_value=fake_info):
+      bf16_tiles = gmm_backend.calculate_tiling(dims, bf16_cfg, bf16_cfg, vmem_limit)
+      fp8_tiles = gmm_backend.calculate_tiling(dims, fp8_cfg, fp8_cfg, vmem_limit)
+    self.assertEqual(bf16_tiles.tile_m, expected_tile_m)
+    self.assertEqual(fp8_tiles.tile_m, expected_tile_m)
+
+  def test_calculate_tiling_non_int_tpu_info_falls_back_to_128(self):
+    fake_info = mock.Mock(
+        vmem_capacity_bytes=None,
+        bf16_ops_per_second=None,
+        fp8_ops_per_second=None,
+        mxu_column_size=256,
+        num_lanes=128,
+    )
+    dims = gmm_backend.Dimensions(
+        size_m=4096, size_k=1024, size_n=1024, size_group=8, size_lhs_group=8, size_lhs_sublane=8
+    )
+    bf16_cfg = gmm_backend.InputConfigs(quant_dtype=None, quant_block_size=None, dtype=jnp.bfloat16)
+    with mock.patch.object(gmm_backend.pltpu, "get_tpu_info", autospec=True, return_value=fake_info):
+      tiles = gmm_backend.calculate_tiling(dims, bf16_cfg, bf16_cfg, 64 * 1024 * 1024)
+    self.assertEqual(tiles.tile_m, 128)
+
+  @parameterized.named_parameters(
+      {
+          "testcase_name": "bf16_bf16_sub256_unaligned_200_keeps_128",
+          "size_m": 200,
+          "lhs_dtype": jnp.bfloat16,
+          "lhs_quant": None,
+          "rhs_dtype": jnp.bfloat16,
+          "expected_tile_m": 128,
+      },
+      {
+          "testcase_name": "bf16_bf16_sub256_odd_199_keeps_128",
+          "size_m": 199,
+          "lhs_dtype": jnp.bfloat16,
+          "lhs_quant": None,
+          "rhs_dtype": jnp.bfloat16,
+          "expected_tile_m": 128,
+      },
+      {
+          "testcase_name": "bf16_bf16_exact_256_uses_256",
+          "size_m": 256,
+          "lhs_dtype": jnp.bfloat16,
+          "lhs_quant": None,
+          "rhs_dtype": jnp.bfloat16,
+          "expected_tile_m": 256,
+      },
+      {
+          "testcase_name": "bf16_fp8_asymmetric_large_scales_64_to_128",
+          "size_m": 4096,
+          "lhs_dtype": jnp.bfloat16,
+          "lhs_quant": None,
+          "rhs_dtype": jnp.float8_e4m3fn,
+          "expected_tile_m": 128,
+      },
+      {
+          "testcase_name": "bf16_fp8_asymmetric_sub128_100_keeps_64",
+          "size_m": 100,
+          "lhs_dtype": jnp.bfloat16,
+          "lhs_quant": None,
+          "rhs_dtype": jnp.float8_e4m3fn,
+          "expected_tile_m": 64,
+      },
+      {
+          "testcase_name": "fp8_bf16_asymmetric_large_stays_capped_at_256",
+          "size_m": 4096,
+          "lhs_dtype": jnp.float8_e4m3fn,
+          "lhs_quant": jnp.float8_e4m3fn,
+          "rhs_dtype": jnp.bfloat16,
+          "expected_tile_m": 256,
+      },
+      {
+          "testcase_name": "fp8_bf16_asymmetric_sub256_200_clamps_to_200",
+          "size_m": 200,
+          "lhs_dtype": jnp.float8_e4m3fn,
+          "lhs_quant": jnp.float8_e4m3fn,
+          "rhs_dtype": jnp.bfloat16,
+          "expected_tile_m": 200,
+      },
+  )
+  def test_calculate_tiling_guards_small_unaligned_and_asymmetric_dtypes(
+      self, size_m, lhs_dtype, lhs_quant, rhs_dtype, expected_tile_m
+  ):
+    fake_info = mock.Mock(
+        vmem_capacity_bytes=128 * 1024 * 1024,
+        bf16_ops_per_second=100,
+        fp8_ops_per_second=200,
+        mxu_column_size=256,
+        num_lanes=128,
+    )
+    dims = gmm_backend.Dimensions(
+        size_m=size_m, size_k=1024, size_n=1024, size_group=8, size_lhs_group=8, size_lhs_sublane=32
+    )
+    lhs_cfg = gmm_backend.InputConfigs(quant_dtype=lhs_quant, quant_block_size=None, dtype=lhs_dtype)
+    rhs_cfg = gmm_backend.InputConfigs(quant_dtype=None, quant_block_size=None, dtype=rhs_dtype)
+    with mock.patch.object(gmm_backend.pltpu, "get_tpu_info", autospec=True, return_value=fake_info):
+      tiles = gmm_backend.calculate_tiling(dims, lhs_cfg, rhs_cfg, int(128 * 1024 * 1024 * 0.9))
+    self.assertEqual(tiles.tile_m, expected_tile_m)
+
+  def test_make_gmm_configs_3d_sub256_unaligned_size_m_succeeds_on_high_vmem(self):
+    """Sub-256 unaligned 3D lhs / 3D out shapes keep tile_m=128 and pass make_gmm_configs validation."""
+    fake_info = mock.Mock(
+        vmem_capacity_bytes=128 * 1024 * 1024,
+        bf16_ops_per_second=100,
+        fp8_ops_per_second=200,
+        mxu_column_size=256,
+        num_lanes=128,
+        get_sublane_tiling=mock.Mock(return_value=32),
+    )
+    rhs = jnp.zeros((2, 1024, 1024), jnp.bfloat16)
+    group_offset = jnp.zeros((1,), jnp.int32)
+    with mock.patch.object(gmm_backend.pltpu, "get_tpu_info", autospec=True, return_value=fake_info):
+      cfg_3d_lhs = gmm_backend.make_gmm_configs(
+          lhs=jnp.zeros((200, 8, 128), jnp.bfloat16),
+          rhs=rhs,
+          rhs_scale=None,
+          rhs_bias=None,
+          partial_sum=None,
+          group_sizes=jnp.array([100, 100], jnp.int32),
+          group_offset=group_offset,
+          tile_info=gmm_backend.calculate_tiling,
+          vmem_limit_bytes=int(128 * 1024 * 1024 * 0.9),
+          out_dtype=jnp.bfloat16,
+          acc_dtype=None,
+          maybe_quantize_lhs=True,
+          zero_initialize=True,
+      )
+      cfg_3d_out = gmm_backend.make_gmm_configs(
+          lhs=jnp.zeros((199, 1024), jnp.bfloat16),
+          rhs=rhs,
+          rhs_scale=None,
+          rhs_bias=None,
+          partial_sum=None,
+          group_sizes=jnp.array([100, 99], jnp.int32),
+          group_offset=group_offset,
+          tile_info=gmm_backend.calculate_tiling,
+          vmem_limit_bytes=int(128 * 1024 * 1024 * 0.9),
+          out_dtype=jnp.bfloat16,
+          acc_dtype=None,
+          maybe_quantize_lhs=True,
+          zero_initialize=True,
+          out_is_3d=True,
+      )
+    self.assertEqual(cfg_3d_lhs.tiles.tile_m, 128)
+    self.assertEqual(cfg_3d_out.tiles.tile_m, 128)
+
+
+@pytest.mark.tpu_only
+class GmmV2TileM256TpuParityTest(parameterized.TestCase):
+  """Exercises forked gmm_v2 at tile_m=256 (and asymmetric bf16xFP8 tile_m=128) against baseline tiling on TPU."""
+
+  def setUp(self):
+    super().setUp()
+    if jax.default_backend() != "tpu":
+      self.skipTest("TPU only")
+
+  @parameterized.named_parameters(
+      {
+          "testcase_name": "bf16_bf16_256_vs_128",
+          "quant_rhs": False,
+          "maybe_quantize_lhs": False,
+          "tm_hi": 256,
+          "tm_lo": 128,
+      },
+      {
+          "testcase_name": "bf16_fp8_128_vs_64",
+          "quant_rhs": True,
+          "maybe_quantize_lhs": False,
+          "tm_hi": 128,
+          "tm_lo": 64,
+      },
+      {
+          "testcase_name": "fp8_fp8_256_vs_128",
+          "quant_rhs": True,
+          "maybe_quantize_lhs": True,
+          "tm_hi": 256,
+          "tm_lo": 128,
+      },
+  )
+  def test_forked_gmm_v2_tile_m_256_and_asymmetric_128_parity(
+      self, quant_rhs: bool, maybe_quantize_lhs: bool, tm_hi: int, tm_lo: int
+  ):
+    m, k, n, g = 1024, 1024, 512, 4
+    gs = jnp.array([200, 0, 317, 507], jnp.int32)
+    k0, k1 = jax.random.split(jax.random.key(71), 2)
+    lhs = (jax.random.normal(k0, (m, k), jnp.float32) * 0.25).astype(jnp.bfloat16)
+    rhs_bf16 = (jax.random.normal(k1, (g, k, n), jnp.float32) * 0.05).astype(jnp.bfloat16)
+    if quant_rhs:
+      rhs, rhs_scale = quantize_tensor(rhs_bf16.astype(jnp.float32), jnp.float8_e4m3fn, axis=1, block_size=k)
+      rhs_scale = jnp.expand_dims(rhs_scale, axis=2)
+    else:
+      rhs, rhs_scale = rhs_bf16, None
+
+    gmm_kwargs = {
+        "preferred_element_type": jnp.bfloat16,
+        "maybe_quantize_lhs": maybe_quantize_lhs,
+    }
+    y_hi = gmm_backend.gmm_v2(
+        lhs, rhs, gs, rhs_scale=rhs_scale, tile_info=gmm_backend.TileSizes(tm_hi, 512, 256), **gmm_kwargs
+    )
+    y_lo = gmm_backend.gmm_v2(
+        lhs, rhs, gs, rhs_scale=rhs_scale, tile_info=gmm_backend.TileSizes(tm_lo, 512, 256), **gmm_kwargs
+    )
+    np.testing.assert_allclose(y_hi.astype(jnp.float32), y_lo.astype(jnp.float32), rtol=2e-2, atol=2e-2)
 
 
 if __name__ == "__main__":

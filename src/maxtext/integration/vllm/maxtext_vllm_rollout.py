@@ -22,11 +22,9 @@ converters and scanned MaxText-to-MaxText state unrolling. The converters handle
   - Layer-norm and LM-head transposes
 """
 
-import ast
 import contextlib
 import copy
 import inspect
-import json
 import logging
 import re
 import time
@@ -37,7 +35,12 @@ from flax import nnx
 from flax.traverse_util import flatten_dict, unflatten_dict
 import jax
 import jax.numpy as jnp
-from maxtext.integration.vllm.convert_utils import MOE_MLP_WEIGHTS, _sharding_summary, uses_maxtext_vllm_adapter
+from maxtext.integration.vllm.convert_utils import (
+    MOE_MLP_WEIGHTS,
+    _as_dict,
+    _sharding_summary,
+    uses_maxtext_vllm_adapter,
+)
 from maxtext.integration.vllm.torchax_converter.gemma4_moe import Gemma4MaxTextToVLLMConverter
 from maxtext.integration.vllm.torchax_converter.qwen35_moe import Qwen35MaxTextToVLLMConverter
 from maxtext.integration.vllm.torchax_converter.qwen3_moe import Qwen3MaxTextToVLLMConverter
@@ -154,27 +157,6 @@ def _create_model_converter(
   # For all other models, return None to fallback to transfer_state_with_mappings()
 
   return None
-
-
-def _as_dict(value: Any) -> dict:
-  """Coerces a config blob to a dict; it arrives as JSON, a repr, or a DictConfig."""
-  if isinstance(value, dict):
-    return value
-  if isinstance(value, str):
-    for parse in (json.loads, ast.literal_eval):
-      try:
-        parsed = parse(value)
-      except (ValueError, SyntaxError):
-        continue
-      if isinstance(parsed, dict):
-        return parsed
-    logging.warning("Could not parse vllm_additional_config: %.120s", value)
-    return {}
-  if type(value).__name__ == "DictConfig":
-    from omegaconf import OmegaConf  # pylint: disable=import-outside-toplevel
-
-    return OmegaConf.to_container(value, resolve=True)
-  return {}
 
 
 def requires_maxtext_scanned_weight_unroll(config: Any) -> bool:

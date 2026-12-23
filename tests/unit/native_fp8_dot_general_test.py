@@ -25,6 +25,7 @@ Validates two things per tensor family:
      directly.
 """
 
+import types
 import unittest
 import pytest
 
@@ -112,7 +113,8 @@ class NativeFp8DotGeneralTest(unittest.TestCase):
     # Confirm qwix took the fast path by comparing against forced _fast_dot_general.
     rhs = qwix.QArray(qvalue=w_jax, scale=s_jax)
     dnums = (((1,), (1,)), ((), ()))
-    fast_out = qwix_dg._fast_dot_general(lhs, rhs, dnums, preferred_element_type=jnp.float32)  # pylint: disable=protected-access
+    fast_dot_general = qwix_dg._fast_dot_general  # pylint: disable=protected-access
+    fast_out = fast_dot_general(lhs, rhs, dnums, preferred_element_type=jnp.float32)
     np.testing.assert_array_equal(
         out, np.asarray(fast_out), err_msg=f"{key_w}: qwix.dot_general did not dispatch to the native fast path"
     )
@@ -291,7 +293,8 @@ class NativeFp8DotGeneralPerTensorTest(unittest.TestCase):
     single-string config), and DenseGeneral, MlpBlock, and RoutedMoE clear
     ServeFp8WeightQuantization when unquantized."""
     from types import SimpleNamespace  # pylint: disable=import-outside-toplevel
-    from maxtext.common.common_types import ShardMode, get_quant, get_weight_dtype, is_module_unquantized  # pylint: disable=import-outside-toplevel
+    # pylint: disable-next=import-outside-toplevel
+    from maxtext.common.common_types import ShardMode, get_quant, get_weight_dtype, is_fp8_dtype, is_module_unquantized
 
     cfg_str = SimpleNamespace(
         weight_dtype="float8_e4m3fn",
@@ -300,6 +303,27 @@ class NativeFp8DotGeneralPerTensorTest(unittest.TestCase):
     )
     self.assertTrue(is_module_unquantized(cfg_str, "in_proj_ba"))
     self.assertFalse(is_module_unquantized(cfg_str, "in_proj"))
+
+    cfg_default = SimpleNamespace(
+        weight_dtype="float8_e4m3fn",
+        dtype="bfloat16",
+        unquantized_modules=[],
+    )
+    for mod in (
+        "token_embedder",
+        "logits_dense",
+        "gate",
+        "shared_expert_gate",
+        "conv1d",
+        "in_proj_ba",
+        "A_log",
+        "dt_bias",
+        "norm",
+    ):
+      self.assertTrue(is_module_unquantized(cfg_default, mod), mod)
+      self.assertEqual(get_weight_dtype(cfg_default, mod), "bfloat16", mod)
+    self.assertFalse(is_module_unquantized(cfg_default, "in_proj_qkvz"))
+    self.assertEqual(get_weight_dtype(cfg_default, "in_proj_qkvz"), "float8_e4m3fn")
 
     cfg = SimpleNamespace(
         weight_dtype="float8_e4m3fn",
@@ -368,6 +392,27 @@ class NativeFp8DotGeneralPerTensorTest(unittest.TestCase):
     self.assertIsNone(mlp.wi_0.kernel_scale)
     self.assertIsNone(mlp.wo.quant)
     self.assertIsNone(mlp.wo.kernel_scale)
+
+    # `unquantized_modules=["shared_expert"]` (without "mlp"): the shared expert's MlpBlock stays bf16, with no
+    # FP8 kernels or `kernel_scale` leaves from the "mlp" FP8 weight config.
+    cfg_shared = SimpleNamespace(**{**vars(cfg), "unquantized_modules": ["shared_expert"]})
+    shared_expert = linears.MlpBlock(
+        config=cfg_shared,
+        mesh=None,
+        in_features=16,
+        intermediate_dim=32,
+        activations=("silu", "linear"),
+        dtype=jnp.bfloat16,
+        weight_dtype=get_weight_dtype(cfg_shared, "shared_expert"),
+        quant=get_quant(cfg_shared, "shared_expert", serve_quant),
+        rngs=nnx.Rngs(params=0, dropout=1),
+    )
+    for dense in (shared_expert.wi_0, shared_expert.wi_1, shared_expert.wo):
+      self.assertIsNone(dense.quant)
+      self.assertIsNone(dense.kernel_scale)
+      self.assertEqual(dense.kernel[...].dtype, jnp.bfloat16)
+    # The "mlp" module itself is still FP8 in this config.
+    self.assertTrue(is_fp8_dtype(get_weight_dtype(cfg_shared, "mlp")))
 
     routed_moe = moe.RoutedMoE(
         config=cfg,
@@ -642,7 +687,9 @@ class MoENativeFp8PerChannelTest(unittest.TestCase):
     )
 
     relerr = float(jnp.max(jnp.abs(out_native - out_baseline)) / (jnp.max(jnp.abs(out_baseline)) + 1e-12))
-    self.assertLess(relerr, 1e-4, f"MoE GMM v2 native vs dequant baseline relerr={relerr:.3e}")
+    # Upstream Tokamax pre-matmul dequant (when K < mxu_column_size, e.g. K=128 on v6e/TPU7x)
+    # casts rhs_scale to lhs.dtype (bf16) before multiplying, giving ~1 bf16 ULP (~5.3e-3) vs f32 dequant.
+    self.assertLess(relerr, 1e-2, f"MoE GMM v2 native vs dequant baseline relerr={relerr:.3e}")
 
 
 class NativeFp8StaticActScaleTest(unittest.TestCase):
@@ -783,6 +830,474 @@ class ServeFp8ActCalibrationModesTest(unittest.TestCase):
     quant = quantizations.ServeFp8WeightQuantization(act_calibration_method="fixed,-224,224")
     with self.assertRaisesRegex(ValueError, "w1_lhs_scale"):
       moe.fused_moe_lhs_scale_kwargs(quant, self._fused_moe_without_lhs_scales)
+
+  @staticmethod
+  def _fused_moe_with_quantize_lhs(hidden_states, quantize_lhs=True):
+    """Stands in for a tpu-inference fused_moe_func with the quantize_lhs option."""
+    del quantize_lhs
+    return hidden_states
+
+  def test_fused_moe_quantize_lhs_false_keeps_unquantized_expert_activations(self):
+    config = types.SimpleNamespace(fused_moe_quantize_lhs=False)
+    # MoE-only weight quantization (moe_quant_dtype 'fp8' / 'fp4') has no quant object; serve_fp8_weight has one.
+    for quant in (None, quantizations.ServeFp8WeightQuantization(act_calibration_method="fixed,-224,224")):
+      self.assertEqual(
+          moe.fused_moe_lhs_scale_kwargs(quant, self._fused_moe_with_quantize_lhs, config), {"quantize_lhs": False}
+      )
+
+  def test_fused_moe_quantize_lhs_default_keeps_kernel_default(self):
+    config = types.SimpleNamespace(fused_moe_quantize_lhs=True)
+    self.assertEqual(moe.fused_moe_lhs_scale_kwargs(None, self._fused_moe_with_quantize_lhs, config), {})
+
+  def test_fused_moe_quantize_lhs_false_with_old_tpu_inference_fails_loudly(self):
+    config = types.SimpleNamespace(fused_moe_quantize_lhs=False)
+    with self.assertRaisesRegex(ValueError, "quantize_lhs"):
+      moe.fused_moe_lhs_scale_kwargs(None, self._fused_moe_without_lhs_scales, config)
+
+
+class FastNonMoeFp8DenseOptimizationsTest(unittest.TestCase):
+  """Tests 3D per-channel scale detection, blockwise-to-per-channel requantization,
+  and shared activation pre-quantization across sibling projections."""
+
+  def test_3d_rank_matched_per_channel_scale_uses_per_channel_scheme(self):
+    embed, heads, head_dim = 512, 4, 32
+    rng = np.random.default_rng(7)
+    w_float = rng.uniform(-1.0, 1.0, size=(embed, heads, head_dim)).astype(np.float32)
+    scale_3d = rng.uniform(0.01, 0.05, size=(1, heads, head_dim)).astype(np.float32)
+    w_q = np.clip(w_float / scale_3d, -448.0, 448.0).astype(ml_dtypes.float8_e4m3fn)
+
+    self.assertEqual(
+        quantizations.resolve_fp8_scale_scheme((embed, heads, head_dim), (1, heads, head_dim), 0), "per_channel"
+    )
+
+    act = jnp.asarray((rng.normal(size=(4, embed)).astype(np.float32) * 0.02).astype(ml_dtypes.bfloat16))
+    out_3d = quantizations.native_fp8_dot_general(
+        act, jnp.asarray(w_q), jnp.asarray(scale_3d), 128, (1,), (0,), compute_dtype=jnp.float32
+    )
+    out_2d = quantizations.native_fp8_dot_general(
+        act, jnp.asarray(w_q), jnp.asarray(scale_3d[0]), None, (1,), (0,), compute_dtype=jnp.float32
+    )
+    np.testing.assert_array_equal(np.asarray(out_3d), np.asarray(out_2d))
+
+  def test_requantize_blockwise_to_per_channel_2d_and_3d(self):
+    w_np, s_np = _load_real("attn_w", "attn_s")  # (512, 4096), (4, 32)
+    out_dim, in_dim = w_np.shape
+    quant = quantizations.ServeFp8WeightQuantization()
+
+    layer_2d = linears.DenseGeneral(
+        in_features_shape=in_dim,
+        out_features_shape=out_dim,
+        weight_dtype=jnp.float8_e4m3fn,
+        dtype=jnp.bfloat16,
+        block_size=128,
+        kernel_axes=("embed", "mlp"),
+        quant=quant,
+        rngs=nnx.Rngs(0),
+    )
+    layer_2d.kernel[...] = jnp.asarray(w_np.T)
+    layer_2d.kernel_scale[...] = jnp.asarray(s_np.T)
+
+    heads, head_dim = 4, 128
+    layer_3d = linears.DenseGeneral(
+        in_features_shape=in_dim,
+        out_features_shape=(heads, head_dim),
+        weight_dtype=jnp.float8_e4m3fn,
+        dtype=jnp.bfloat16,
+        block_size=128,
+        kernel_axes=("embed_attn", "q_heads", "kv"),
+        quant=quant,
+        rngs=nnx.Rngs(1),
+    )
+    layer_3d.kernel[...] = jnp.asarray(w_np.T.reshape(in_dim, heads, head_dim))
+    layer_3d.kernel_scale[...] = jnp.asarray(s_np.T.reshape(32, heads, 1))
+
+    rng = np.random.default_rng(11)
+    x = jnp.asarray((rng.normal(size=(4, in_dim)).astype(np.float32) * 0.02).astype(ml_dtypes.bfloat16))
+    out_2d_before = np.asarray(layer_2d(x), dtype=np.float32)
+    out_3d_before = np.asarray(layer_3d(x), dtype=np.float32)
+
+    class _Container(nnx.Module):
+
+      def __init__(self, l2, l3):
+        self.l2 = l2
+        self.l3 = l3
+
+    container = _Container(layer_2d, layer_3d)
+    converted = linears.requantize_model_dense_fp8_to_per_channel(container)
+    self.assertEqual(converted, 2)
+    self.assertEqual(layer_2d.kernel_scale[...].shape, (1, out_dim))
+    self.assertEqual(layer_3d.kernel_scale[...].shape, (1, heads, head_dim))
+    self.assertIsNone(layer_2d.block_size)
+    self.assertIsNone(layer_3d.block_size)
+    # Second call is a no-op since both layers are now per-channel.
+    self.assertEqual(linears.requantize_model_dense_fp8_to_per_channel(container), 0)
+
+    out_2d_after = np.asarray(layer_2d(x), dtype=np.float32)
+    out_3d_after = np.asarray(layer_3d(x), dtype=np.float32)
+    relerr_2d = float(np.max(np.abs(out_2d_before - out_2d_after)) / (np.max(np.abs(out_2d_before)) + 1e-12))
+    relerr_3d = float(np.max(np.abs(out_3d_before - out_3d_after)) / (np.max(np.abs(out_3d_before)) + 1e-12))
+    self.assertLess(relerr_2d, 0.05)
+    self.assertLess(relerr_3d, 0.05)
+
+  def test_shared_activation_pre_quantization_reduces_reductions_and_is_bit_identical(self):
+    w_np, s_np = _load_real("attn_w", "attn_s")
+    out_dim, in_dim = w_np.shape
+    block_size = in_dim // s_np.shape[1]
+    quant = quantizations.ServeFp8WeightQuantization()
+
+    proj_a = linears.DenseGeneral(
+        in_features_shape=in_dim,
+        out_features_shape=out_dim,
+        weight_dtype=jnp.float8_e4m3fn,
+        dtype=jnp.bfloat16,
+        block_size=block_size,
+        kernel_axes=("embed", "mlp"),
+        quant=quant,
+        rngs=nnx.Rngs(0),
+    )
+    proj_b = linears.DenseGeneral(
+        in_features_shape=in_dim,
+        out_features_shape=out_dim,
+        weight_dtype=jnp.float8_e4m3fn,
+        dtype=jnp.bfloat16,
+        block_size=block_size,
+        kernel_axes=("embed", "mlp"),
+        quant=quant,
+        rngs=nnx.Rngs(1),
+    )
+    proj_a.kernel[...] = jnp.asarray(w_np.T)
+    proj_a.kernel_scale[...] = jnp.asarray(s_np.T)
+    proj_b.kernel[...] = jnp.asarray(np.roll(w_np.T, 1, axis=1))
+    proj_b.kernel_scale[...] = jnp.asarray(s_np.T)
+
+    rng = np.random.default_rng(19)
+    x = jnp.asarray((rng.normal(size=(2, 4, in_dim)).astype(np.float32) * 0.02).astype(ml_dtypes.bfloat16))
+
+    def unshared_fn(inp):
+      return proj_a(inp), proj_b(inp)
+
+    def shared_fn(inp):
+      q_inp = linears.maybe_quantize_shared_fp8_activations(inp, (proj_a, proj_b))
+      return proj_a(q_inp), proj_b(q_inp)
+
+    out_unshared_a, out_unshared_b = unshared_fn(x)
+    out_shared_a, out_shared_b = shared_fn(x)
+    np.testing.assert_array_equal(np.asarray(out_unshared_a), np.asarray(out_shared_a))
+    np.testing.assert_array_equal(np.asarray(out_unshared_b), np.asarray(out_shared_b))
+
+    jaxpr_unshared = str(jax.make_jaxpr(unshared_fn)(x))
+    jaxpr_shared = str(jax.make_jaxpr(shared_fn)(x))
+    self.assertEqual(jaxpr_unshared.count("reduce_max"), 2)
+    self.assertEqual(jaxpr_shared.count("reduce_max"), 1)
+
+  def test_fp8_dense_fake_quant_matches_native_fp8_forward_and_preserves_ste_gradients(self):
+    in_dim, out_dim = 128, 64
+    rng = np.random.default_rng(23)
+    w_bf16 = jnp.asarray((rng.normal(size=(in_dim, out_dim)).astype(np.float32) * 0.05).astype(ml_dtypes.bfloat16))
+    x = jnp.asarray((rng.normal(size=(4, in_dim)).astype(np.float32) * 0.05).astype(ml_dtypes.bfloat16))
+
+    fake_quant = quantizations.ServeFp8WeightQuantization(fake_quant=True)
+    layer_fq = linears.DenseGeneral(
+        in_features_shape=in_dim,
+        out_features_shape=out_dim,
+        weight_dtype=jnp.bfloat16,
+        dtype=jnp.bfloat16,
+        kernel_axes=("embed", "mlp"),
+        quant=fake_quant,
+        rngs=nnx.Rngs(0),
+    )
+    layer_fq.kernel.value = w_bf16
+
+    q_kernel, w_scale = quantizations.quantize_dense_weight_per_channel(w_bf16, contract_axis=0)
+    self.assertEqual(w_scale.shape, (1, out_dim))
+
+    def native_fp8(inp):
+      return quantizations.native_fp8_dot_general(inp, q_kernel, w_scale, None, (1,), (0,), compute_dtype=jnp.bfloat16)
+
+    out_fq = layer_fq(x)
+    np.testing.assert_array_equal(np.asarray(out_fq), np.asarray(native_fp8(x)))
+    # The custom VJP keeps the lowered forward pass at the FP8 GEMM only (no extra unquantized GEMM).
+    graphdef, state = nnx.split(layer_fq)
+    fq_hlo = jax.jit(lambda st, inp: nnx.merge(graphdef, st)(inp)).lower(state, x).as_text()
+    self.assertEqual(fq_hlo.count("dot_general"), jax.jit(native_fp8).lower(x).as_text().count("dot_general"))
+
+    # Straight-through gradients: the same as the unquantized dot_general with the cotangent of the FP8 output.
+    def loss_fn(model, inp):
+      y = model(inp)
+      return jnp.sum(y.astype(jnp.float32) ** 2)
+
+    grad_model, grad_x = nnx.grad(loss_fn, argnums=(0, 1))(layer_fq, x)
+    g = (2.0 * out_fq.astype(jnp.float32)).astype(jnp.bfloat16)
+    _, pullback = jax.vjp(lambda a, w: jax.lax.dot_general(a, w, (((1,), (0,)), ((), ()))), x, w_bf16)
+    expected_grad_x, expected_grad_w = pullback(g)
+    np.testing.assert_array_equal(np.asarray(grad_model.kernel[...]), np.asarray(expected_grad_w))
+    np.testing.assert_array_equal(np.asarray(grad_x), np.asarray(expected_grad_x))
+
+    # The same under jit: the custom VJP (non-differentiable static arguments) traces and compiles.
+    @nnx.jit
+    def jit_forward(model, inp):
+      return model(inp)
+
+    np.testing.assert_array_equal(np.asarray(jit_forward(layer_fq, x)), np.asarray(jax.jit(native_fp8)(x)))
+    jit_grad_model, jit_grad_x = nnx.jit(nnx.grad(loss_fn, argnums=(0, 1)))(layer_fq, x)
+
+    @jax.jit
+    def jit_expected_grads(cotangent):
+      return jax.vjp(lambda a, w: jax.lax.dot_general(a, w, (((1,), (0,)), ((), ()))), x, w_bf16)[1](cotangent)
+
+    jit_expected_grad_x, jit_expected_grad_w = jit_expected_grads(g)
+    np.testing.assert_array_equal(np.asarray(jit_grad_model.kernel[...]), np.asarray(jit_expected_grad_w))
+    np.testing.assert_array_equal(np.asarray(jit_grad_x), np.asarray(jit_expected_grad_x))
+
+  def test_fp8_dense_fake_quant_multi_axis_contraction_fake_quantizes_the_weight(self):
+    # Attention.out-style layer: contracts (heads, head_dim). The rollout dequantizes such FP8 weights.
+    heads, head_dim, out_dim = 2, 32, 16
+    rng = np.random.default_rng(37)
+    w = jnp.asarray((rng.normal(size=(heads, head_dim, out_dim)).astype(np.float32) * 0.05).astype(ml_dtypes.bfloat16))
+    x = jnp.asarray((rng.normal(size=(3, heads, head_dim)).astype(np.float32)).astype(ml_dtypes.bfloat16))
+    layer = linears.DenseGeneral(
+        in_features_shape=(heads, head_dim),
+        out_features_shape=out_dim,
+        axis=(-2, -1),
+        weight_dtype=jnp.bfloat16,
+        dtype=jnp.bfloat16,
+        kernel_axes=("heads", "kv", "embed"),
+        quant=quantizations.ServeFp8WeightQuantization(fake_quant=True),
+        rngs=nnx.Rngs(0),
+    )
+    layer.kernel.value = w
+    q_w, scale = quantizations.quantize_dense_weight_per_channel(w.reshape(heads * head_dim, out_dim), contract_axis=0)
+    w_q = quantizations.dequantize_weight(q_w, scale, compute_dtype=jnp.bfloat16).reshape(w.shape)
+    dims = (((1, 2), (0, 1)), ((), ()))
+    np.testing.assert_array_equal(np.asarray(layer(x)), np.asarray(jax.lax.dot_general(x, w_q, dims)))
+    self.assertFalse(np.array_equal(np.asarray(w_q), np.asarray(w)))
+
+    grad_w = nnx.grad(lambda m: jnp.sum(m(x).astype(jnp.float32)))(layer).kernel[...]
+    want_grad_w = jax.grad(lambda k: jnp.sum(jax.lax.dot_general(x, k, dims).astype(jnp.float32)))(w)
+    np.testing.assert_array_equal(np.asarray(grad_w), np.asarray(want_grad_w))
+
+  def test_serve_fp8_without_fake_quant_keeps_unquantized_dot_for_bf16_kernel(self):
+    in_dim, out_dim = 128, 64
+    rng = np.random.default_rng(29)
+    w_bf16 = jnp.asarray((rng.normal(size=(in_dim, out_dim)).astype(np.float32) * 0.05).astype(ml_dtypes.bfloat16))
+    x = jnp.asarray((rng.normal(size=(4, in_dim)).astype(np.float32) * 0.05).astype(ml_dtypes.bfloat16))
+    expected = jax.lax.dot_general(x, w_bf16, (((1,), (0,)), ((), ())))
+    # native_fp8_compute alone (ServeFp8WeightQuantization(fake_quant=False)) must not take the STE path.
+    out = linears._compute_dot_general_nnx(  # pylint: disable=protected-access
+        x,
+        w_bf16,
+        (1,),
+        (0,),
+        "default",
+        None,
+        False,
+        compute_dtype=jnp.bfloat16,
+        native_fp8_compute=True,
+        fp8_fake_quant=False,
+    )
+    np.testing.assert_array_equal(np.asarray(out), np.asarray(expected))
+
+  def test_quantize_dense_weight_per_channel_keeps_fractional_fp8_values(self):
+    # Values below 0.5 after scaling must survive (no integer rounding before the FP8 cast).
+    w = jnp.asarray([[448.0, 0.25], [0.3, -2.0], [-1.0, 1.75]], dtype=jnp.float32)
+    q_w, scale = quantizations.quantize_dense_weight_per_channel(w, contract_axis=0)
+    self.assertEqual(scale.shape, (1, 2))
+    np.testing.assert_allclose(np.asarray(scale), [[1.0, 2.0 / 448.0]], rtol=1e-6)
+    deq = np.asarray(q_w.astype(jnp.float32) * scale)
+    np.testing.assert_allclose(deq, np.asarray(w), rtol=0.07)
+    self.assertNotEqual(float(q_w[1, 0].astype(jnp.float32)), 0.0)
+    # 3D (embed, heads, head_dim) kernel: one scale per (head, head_dim) channel.
+    w3 = jnp.asarray(np.random.default_rng(3).normal(size=(16, 2, 4)).astype(np.float32))
+    q3, s3 = quantizations.quantize_dense_weight_per_channel(w3, contract_axis=0)
+    self.assertEqual(q3.shape, w3.shape)
+    self.assertEqual(s3.shape, (1, 2, 4))
+    np.testing.assert_allclose(np.asarray(s3), np.max(np.abs(np.asarray(w3)), axis=0, keepdims=True) / 448.0, rtol=1e-6)
+
+  def test_requantize_reshards_scale_like_kernel(self):
+    if jax.device_count() < 4:
+      self.skipTest("needs 4 devices")
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:4]), ("x",))
+    in_dim, out_dim, block = 512, 256, 128
+    layer = linears.DenseGeneral(
+        in_features_shape=in_dim,
+        out_features_shape=out_dim,
+        weight_dtype=jnp.float8_e4m3fn,
+        dtype=jnp.bfloat16,
+        block_size=block,
+        kernel_axes=("embed", "mlp"),
+        quant=quantizations.ServeFp8WeightQuantization(),
+        rngs=nnx.Rngs(0),
+    )
+    rng = np.random.default_rng(5)
+    kernel = rng.uniform(-1.0, 1.0, size=(in_dim, out_dim)).astype(ml_dtypes.float8_e4m3fn)
+    scale = rng.uniform(0.01, 0.05, size=(in_dim // block, out_dim // block)).astype(np.float32)
+    P = jax.sharding.PartitionSpec
+    layer.kernel[...] = jax.device_put(jnp.asarray(kernel), jax.sharding.NamedSharding(mesh, P(None, "x")))
+    # Block-wise scale sharded along the contracted axis, which becomes size 1 after requantization.
+    layer.kernel_scale[...] = jax.device_put(jnp.asarray(scale), jax.sharding.NamedSharding(mesh, P("x", None)))
+    self.assertTrue(layer.requantize_blockwise_to_per_channel())
+    new_scale = layer.kernel_scale[...]
+    self.assertEqual(new_scale.shape, (1, out_dim))
+    self.assertEqual(new_scale.sharding.spec, P(None, "x"))
+    self.assertEqual(layer.kernel[...].sharding.spec, P(None, "x"))
+
+  def test_dense_per_channel_quant_gives_per_channel_scale_shape(self):
+    layer = linears.DenseGeneral(
+        in_features_shape=64,
+        out_features_shape=(2, 8),
+        weight_dtype=jnp.float8_e4m3fn,
+        dtype=jnp.bfloat16,
+        kernel_axes=("embed", "q_heads", "kv"),
+        quant=quantizations.ServeFp8WeightQuantization(dense_per_channel=True),
+        rngs=nnx.Rngs(0),
+    )
+    self.assertEqual(layer.kernel_scale[...].shape, (1, 2, 8))
+    layer_default = linears.DenseGeneral(
+        in_features_shape=64,
+        out_features_shape=(2, 8),
+        weight_dtype=jnp.float8_e4m3fn,
+        dtype=jnp.bfloat16,
+        kernel_axes=("embed", "q_heads", "kv"),
+        quant=quantizations.ServeFp8WeightQuantization(),
+        rngs=nnx.Rngs(0),
+    )
+    self.assertEqual(layer_default.kernel_scale[...].shape, ())
+
+  def test_fp8_unquantized_modules_defaults_and_custom_list(self):
+    # pylint: disable-next=import-outside-toplevel
+    from maxtext.common.common_types import DEFAULT_FP8_UNQUANTIZED_MODULES, get_unquantized_modules, is_module_unquantized
+
+    # FP8 weights with no custom list: the shared defaults.
+    fp8_default = types.SimpleNamespace(weight_dtype="float8_e4m3fn", unquantized_modules=[])
+    self.assertEqual(get_unquantized_modules(fp8_default), DEFAULT_FP8_UNQUANTIZED_MODULES)
+    self.assertTrue(is_module_unquantized(fp8_default, "gate"))
+    self.assertFalse(is_module_unquantized(fp8_default, "in_proj_qkvz"))
+    # An explicit list replaces the defaults, e.g. to quantize logits_dense for an MTP draft.
+    fp8_custom = types.SimpleNamespace(weight_dtype="float8_e4m3fn", unquantized_modules=["norm", "mtp_projection"])
+    self.assertEqual(get_unquantized_modules(fp8_custom), ("norm", "mtp_projection"))
+    self.assertFalse(is_module_unquantized(fp8_custom, "logits_dense"))
+    # The trainer's FP8 fake quantization keeps the same modules unquantized as an FP8 rollout.
+    fake_quant = types.SimpleNamespace(weight_dtype="bfloat16", unquantized_modules=[], fp8_dense_fake_quant=True)
+    self.assertEqual(get_unquantized_modules(fake_quant), DEFAULT_FP8_UNQUANTIZED_MODULES)
+    # Without FP8, nothing is added (unless fp8=True is requested, as the WeightConverter does).
+    bf16 = types.SimpleNamespace(weight_dtype="bfloat16", unquantized_modules=[])
+    self.assertEqual(get_unquantized_modules(bf16), ())
+    self.assertTrue(is_module_unquantized(bf16, "gate", fp8=True))
+
+  def test_w8a16_rejects_block_wise_scales(self):
+    w_q = jnp.zeros((256, 128), jnp.float8_e4m3fn)
+    block_scale = jnp.ones((2, 1), jnp.float32)  # 128-row blocks along the contracted axis.
+    x = jnp.ones((4, 256), jnp.bfloat16)
+    for calib in ("w8a16", "none", "bf16"):
+      with self.assertRaisesRegex(ValueError, "fp8_dense_per_channel=true"):
+        quantizations.native_fp8_dot_general(
+            x, w_q, block_scale, 128, (1,), (0,), compute_dtype=jnp.bfloat16, act_calibration_method=calib
+        )
+
+  def test_w8a16_with_block_wise_weights_needs_fp8_dense_per_channel_in_config(self):
+    # pylint: disable-next=import-outside-toplevel
+    from maxtext.configs import pyconfig
+    # pylint: disable-next=import-outside-toplevel
+    from tests.utils.test_helpers import get_test_config_path
+
+    common = {
+        "run_name": "w8a16_config_test",
+        "enable_checkpointing": False,
+        "quantization": "serve_fp8_weight",
+        "weight_dtype": "float8_e4m3fn",
+        "act_quantization_calibration_method": "w8a16",
+        "weight_block_size": 128,
+    }
+    with self.assertRaisesRegex(ValueError, "fp8_dense_per_channel=true"):
+      pyconfig.initialize(["", get_test_config_path()], **common)
+    config = pyconfig.initialize(["", get_test_config_path()], fp8_dense_per_channel=True, **common)
+    self.assertTrue(config.fp8_dense_per_channel)
+
+  def test_requantize_skips_dequantize_only_and_scanned_layers(self):
+    def block_wise_layer(quant, in_features=256, out_features=128, kernel_shape=None):
+      layer = linears.DenseGeneral(
+          in_features_shape=in_features,
+          out_features_shape=out_features,
+          weight_dtype=jnp.float8_e4m3fn,
+          dtype=jnp.bfloat16,
+          block_size=128,
+          kernel_axes=("embed", "mlp"),
+          quant=quant,
+          rngs=nnx.Rngs(0),
+      )
+      if kernel_shape is not None:
+        layer.kernel = nnx.Param(jnp.zeros(kernel_shape, jnp.float8_e4m3fn))
+      return layer
+
+    # quant=None: the layer dequantizes, so block-wise precision is kept.
+    self.assertFalse(block_wise_layer(None).requantize_blockwise_to_per_channel())
+    # A scanned (L, K, N) kernel does not match the layer's (K, N) features.
+    scanned = block_wise_layer(quantizations.ServeFp8WeightQuantization(), kernel_shape=(3, 256, 128))
+    self.assertFalse(scanned.requantize_blockwise_to_per_channel())
+    self.assertTrue(block_wise_layer(quantizations.ServeFp8WeightQuantization()).requantize_blockwise_to_per_channel())
+
+  def test_w8a16_native_fp8_dot_general_and_shared_activations_bypass(self):
+    in_dim, out_dim = 128, 64
+    rng = np.random.default_rng(31)
+    w_bf16 = jnp.asarray((rng.normal(size=(in_dim, out_dim)).astype(np.float32) * 0.05).astype(ml_dtypes.bfloat16))
+    x = jnp.asarray((rng.normal(size=(2, 4, in_dim)).astype(np.float32) * 0.05).astype(ml_dtypes.bfloat16))
+
+    fp8_max = float(jnp.finfo(jnp.float8_e4m3fn).max)
+    w_f32 = w_bf16.astype(jnp.float32)
+    w_amax = jnp.max(jnp.abs(w_f32), axis=0, keepdims=True)
+    w_scale = jnp.where(w_amax == 0, 1.0, w_amax / fp8_max).astype(jnp.float32)
+    q_kernel = jnp.clip(w_f32 / w_scale, -fp8_max, fp8_max).astype(jnp.float8_e4m3fn)
+
+    self.assertTrue(quantizations.is_no_act_quantization("w8a16"))
+    self.assertTrue(quantizations.is_no_act_quantization("none"))
+    self.assertFalse(quantizations.is_no_act_quantization("absmax"))
+
+    out_w8a16 = quantizations.native_fp8_dot_general(
+        x, q_kernel, w_scale, None, (2,), (0,), compute_dtype=jnp.bfloat16, act_calibration_method="w8a16"
+    )
+    expected_w8a16 = (
+        jax.lax.dot_general(x, q_kernel, (((2,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+        * w_scale.reshape(1, 1, out_dim)
+    ).astype(jnp.bfloat16)
+    np.testing.assert_array_equal(np.asarray(out_w8a16), np.asarray(expected_w8a16))
+
+    jaxpr_w8a16 = str(
+        jax.make_jaxpr(
+            lambda inp: quantizations.native_fp8_dot_general(
+                inp, q_kernel, w_scale, None, (2,), (0,), compute_dtype=jnp.bfloat16, act_calibration_method="w8a16"
+            )
+        )(x)
+    )
+    self.assertEqual(jaxpr_w8a16.count("reduce_max"), 0)
+
+    quant_w8a16 = quantizations.ServeFp8WeightQuantization(act_calibration_method="w8a16")
+    proj_a = linears.DenseGeneral(
+        in_features_shape=in_dim,
+        out_features_shape=out_dim,
+        weight_dtype=jnp.float8_e4m3fn,
+        dtype=jnp.bfloat16,
+        kernel_axes=("embed", "mlp"),
+        quant=quant_w8a16,
+        scale_shape=(1, out_dim),
+        rngs=nnx.Rngs(0),
+    )
+    proj_b = linears.DenseGeneral(
+        in_features_shape=in_dim,
+        out_features_shape=out_dim,
+        weight_dtype=jnp.float8_e4m3fn,
+        dtype=jnp.bfloat16,
+        kernel_axes=("embed", "mlp"),
+        quant=quant_w8a16,
+        scale_shape=(1, out_dim),
+        rngs=nnx.Rngs(1),
+    )
+    proj_a.kernel[...] = q_kernel
+    proj_a.kernel_scale[...] = w_scale
+    proj_b.kernel[...] = q_kernel
+    proj_b.kernel_scale[...] = w_scale
+
+    shared_inp = linears.maybe_quantize_shared_fp8_activations(x, (proj_a, proj_b))
+    self.assertIs(shared_inp, x)
 
 
 if __name__ == "__main__":

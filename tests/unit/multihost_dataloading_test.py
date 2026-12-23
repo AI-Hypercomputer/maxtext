@@ -171,6 +171,14 @@ class MultihostDataloadingTest(parameterized.TestCase):
     sec_batch = next(self.multihost_gen)
     self.assertFalse(np.array_equal(first_batch, sec_batch, equal_nan=True))
 
+  def test_checkpoint_shard(self):
+    self.assertIsNone(self.multihost_gen.checkpoint_shard)
+    it = multihost_dataloading.MultiHostDataLoadIterator(iter([]), self.mesh, checkpoint_shard=(1, 2))
+    self.assertEqual(it.checkpoint_shard, (1, 2))
+    for bad in ((2, 2), (-1, 2)):
+      with self.subTest(checkpoint_shard=bad), self.assertRaisesRegex(ValueError, "0 <= index < count"):
+        multihost_dataloading.MultiHostDataLoadIterator(iter([]), self.mesh, checkpoint_shard=bad)
+
   @parameterized.named_parameters(*_get_test_mesh_shapes_named())
   def test_remote_iterator_wrapper_save_state(self, mesh_shape):
     if jax.default_backend() == "gpu":
@@ -386,6 +394,24 @@ class MultihostDataloadingTest(parameterized.TestCase):
     self.addCleanup(wrapper.close)
     self.assertEqual(received, [[large_count, 13]])
 
+  def test_int64_round_trip(self):
+    rows = np.array([[0, -1, (3 << 32) + 7]], dtype=np.int64)
+    packed = multihost_dataloading.pack_int64_rows(rows)
+    self.assertEqual(packed.dtype, np.int32)
+    self.assertEqual(packed.shape, (1, 3, 2))
+    np.testing.assert_array_equal(multihost_dataloading.unpack_int64_rows(packed), rows)
+
+  def test_combine_shard_count_rows_uses_host_label(self):
+    # 2 loading hosts counting 5 shards: host 0 has shards 0, 2, 4; host 1 has shards 1, 3.
+    rows = np.array([[5, 2, 12345, 0, 2, 10, 30, 50], [5, 2, 12345, 1, 2, 20, 40, -1]], dtype=np.int64)
+    counts, num_patterns = multihost_dataloading.combine_shard_count_rows(rows, host_label="loading hosts")
+    self.assertEqual(counts.tolist(), [10, 20, 30, 40, 50])
+    self.assertEqual(num_patterns, 2)
+
+    rows[1, 2] = 99999
+    with self.assertRaisesRegex(ValueError, "Loading hosts resolved inconsistent shard file lists"):
+      multihost_dataloading.combine_shard_count_rows(rows, host_label="loading hosts")
+
   def test_exchange_shard_counts_combines_multi_host_slices_and_detects_mismatch(self):
     wrapper = multihost_dataloading.RemoteIteratorWrapper.__new__(multihost_dataloading.RemoteIteratorWrapper)
     wrapper.cpu_mesh = Mesh(np.array(jax.devices()[:1]), ("x",))
@@ -520,8 +546,12 @@ class MultihostDataloadingTest(parameterized.TestCase):
 
     with SINGLETON_OBJECT_STORE._lock:
       SINGLETON_OBJECT_STORE._storage.clear()
-      SINGLETON_OBJECT_STORE._storage["mtc_checkpointer_uid"] = _ObjectState(is_being_initialized=False, obj=mtc_obj)
-      SINGLETON_OBJECT_STORE._storage["old_iterator_uid"] = _ObjectState(is_being_initialized=False, obj=old_iter)
+      SINGLETON_OBJECT_STORE._storage["mtc_checkpointer_uid"] = _ObjectState(  # pyrefly: ignore[unsupported-operation]
+          is_being_initialized=False, obj=mtc_obj
+      )
+      SINGLETON_OBJECT_STORE._storage["old_iterator_uid"] = _ObjectState(  # pyrefly: ignore[unsupported-operation]
+          is_being_initialized=False, obj=old_iter
+      )
 
     def dummy_get_ds(dataloading_host_index, dataloading_host_count):
       del dataloading_host_index, dataloading_host_count
@@ -680,6 +710,380 @@ class MultihostDataloadingTest(parameterized.TestCase):
     grain_it = MockGrainRootIterator()
     multihost_dataloading._terminate_iterator_workers(grain_it)
     self.assertTrue(grain_it._workers[0].terminated)
+
+  def test_reset_closes_previous_local_iterator(self):
+    """reset() must close the previous local_iterator before constructing a new one."""
+    created = []
+
+    class _ClosableIterator:
+
+      def __init__(self, batch):
+        self.batch = batch
+        self.close_calls = 0
+
+      def __iter__(self):
+        return self
+
+      def __next__(self):
+        return self.batch
+
+      def close(self):
+        self.close_calls += 1
+
+    class _ReusableLoader:
+
+      def __init__(self, batch):
+        self.batch = batch
+
+      def __iter__(self):
+        it = _ClosableIterator(self.batch)
+        created.append(it)
+        return it
+
+    batch_size = len(jax.devices())
+    batch = {"inputs": np.ones((batch_size, 4), dtype=np.int32)}
+    mh_iter = multihost_dataloading.MultiHostDataLoadIterator(_ReusableLoader(batch), self.mesh)
+    try:
+      self.assertLen(created, 1)
+      self.assertEqual(created[0].close_calls, 0)
+
+      mh_iter.reset()
+      self.assertLen(created, 2)
+      self.assertEqual(created[0].close_calls, 1)
+      self.assertEqual(created[1].close_calls, 0)
+    finally:
+      mh_iter.close()
+    self.assertEqual(created[1].close_calls, 1)
+
+  def test_close_is_idempotent_and_clears_references(self):
+    """close() must be idempotent and clear local_iterator and last_local_data."""
+    close_calls = 0
+
+    class _ClosableIterator:
+
+      def __init__(self, batch):
+        self.batch = batch
+
+      def __iter__(self):
+        return self
+
+      def __next__(self):
+        return self.batch
+
+      def close(self):
+        nonlocal close_calls
+        close_calls += 1
+
+    class _Loader:
+
+      def __init__(self, batch):
+        self.batch = batch
+
+      def __iter__(self):
+        return _ClosableIterator(self.batch)
+
+    batch_size = len(jax.devices())
+    batch = {"inputs": np.arange(batch_size * 4, dtype=np.int32).reshape(batch_size, 4)}
+    mh_iter = multihost_dataloading.MultiHostDataLoadIterator(_Loader(batch), self.mesh)
+    next(mh_iter)
+    self.assertIsNotNone(mh_iter.local_iterator)
+    self.assertIsNotNone(mh_iter.last_local_data)
+
+    mh_iter.close()
+    self.assertEqual(close_calls, 1)
+    self.assertIsNone(mh_iter.local_iterator)
+    self.assertIsNone(mh_iter.last_local_data)
+
+    # Second close must be a no-op.
+    mh_iter.close()
+    self.assertEqual(close_calls, 1)
+
+  def test_last_local_data_stores_shape_dtype_struct_and_pads(self):
+    """last_local_data stores only ShapeDtypeStruct so raw batch arrays are not pinned."""
+    batch_size = len(jax.devices())
+    raw_batch = {"inputs": np.full((batch_size, 4), 7, dtype=np.int32)}
+    mh_iter = multihost_dataloading.MultiHostDataLoadIterator([raw_batch], self.mesh, generate_padding_batch=True)
+    try:
+      first = next(mh_iter)
+      np.testing.assert_array_equal(np.asarray(first["inputs"]), raw_batch["inputs"])
+      self.assertIsNotNone(mh_iter.last_local_data)
+      assert mh_iter.last_local_data is not None
+      self.assertIsInstance(mh_iter.last_local_data["inputs"], jax.ShapeDtypeStruct)
+      self.assertEqual(mh_iter.last_local_data["inputs"].shape, (batch_size, 4))
+      self.assertEqual(mh_iter.last_local_data["inputs"].dtype, np.int32)
+
+      # After exhaustion, generate_padding_batch=True yields a zero batch of matching shape/dtype.
+      pad_batch = next(mh_iter)
+      self.assertTrue(mh_iter.out_of_data)
+      np.testing.assert_array_equal(np.asarray(pad_batch["inputs"]), np.zeros((batch_size, 4), dtype=np.int32))
+      self.assertEqual(pad_batch["inputs"].dtype, np.int32)
+    finally:
+      mh_iter.close()
+
+  def test_cleanup_all_iterators_drains_grain_async_del_pool_non_destructively(self):
+    """cleanup_all_iterators() drains in-flight Grain async del tasks without closing the pool."""
+    from multiprocessing import pool as mp_pool
+    import threading
+    import types
+    import grain.python  # pylint: disable=import-outside-toplevel
+
+    # Guard against Grain relocating or renaming the private async-del pool attribute.
+    self.assertTrue(hasattr(grain.python.SharedMemoryArray, "_del_thread_pool"))
+
+    del_pool = mp_pool.ThreadPool(1)
+    task_started = threading.Event()
+    release_task = threading.Event()
+    drain_finished = threading.Event()
+    completed = []
+
+    def _gated_unlink():
+      task_started.set()
+      release_task.wait(timeout=5.0)
+      completed.append("first")
+
+    try:
+      fake_shm_cls = types.SimpleNamespace(_del_thread_pool=del_pool)
+      fake_mod = types.SimpleNamespace(SharedMemoryArray=fake_shm_cls)
+      del_pool.apply_async(_gated_unlink)
+      self.assertTrue(task_started.wait(timeout=5.0))
+
+      def _run_cleanup():
+        with mock.patch.dict(sys.modules, {"grain._src.python.ipc.shared_memory_array": fake_mod}):
+          with mock.patch.object(multihost_dataloading, "_cleanup_orphaned_multiprocessing_processes"):
+            multihost_dataloading.cleanup_all_iterators()
+        drain_finished.set()
+
+      cleanup_thread = threading.Thread(target=_run_cleanup)
+      cleanup_thread.start()
+      try:
+        # Drain must stay blocked while the queued unlink task is still running.
+        self.assertFalse(drain_finished.wait(timeout=0.05))
+        self.assertEqual(completed, [])
+      finally:
+        release_task.set()
+        cleanup_thread.join(timeout=5.0)
+
+      self.assertTrue(drain_finished.is_set())
+      self.assertEqual(completed, ["first"])
+      # Pool must remain usable for elastic re-entry.
+      self.assertEqual(del_pool.apply(lambda: "reentry_ok"), "reentry_ok")
+    finally:
+      del_pool.close()
+      del_pool.join()
+
+  def test_close_then_reset_reentry_and_closed_next_raises(self):
+    """next() after close() raises RuntimeError, and reset() / iter() restore iteration."""
+    batch_size = len(jax.devices())
+    raw_batch = {"inputs": np.full((batch_size, 4), 3, dtype=np.int32)}
+    mh_iter = multihost_dataloading.MultiHostDataLoadIterator([raw_batch], self.mesh)
+    try:
+      mh_iter.close()
+      with self.assertRaisesRegex(RuntimeError, "closed MultiHostDataLoadIterator"):
+        next(mh_iter)
+
+      mh_iter.reset()
+      out = next(mh_iter)
+      np.testing.assert_array_equal(np.asarray(out["inputs"]), raw_batch["inputs"])
+
+      # reset() followed immediately by close() must clear _reset_and_unread so iter() rebuilds cleanly.
+      mh_iter.reset()
+      mh_iter.close()
+      out_after_iter = next(iter(mh_iter))
+      np.testing.assert_array_equal(np.asarray(out_after_iter["inputs"]), raw_batch["inputs"])
+    finally:
+      mh_iter.close()
+
+  def test_close_after_exhausted_padding_batch_raises_runtime_error(self):
+    """Closing an exhausted generate_padding_batch=True iterator must fail with RuntimeError on next()."""
+    batch_size = len(jax.devices())
+    raw_batch = {"inputs": np.full((batch_size, 4), 5, dtype=np.int32)}
+    mh_iter = multihost_dataloading.MultiHostDataLoadIterator([raw_batch], self.mesh, generate_padding_batch=True)
+    try:
+      next(mh_iter)
+      next(mh_iter)  # exhausts data -> sets out_of_data=True and yields padding batch
+      self.assertTrue(mh_iter.out_of_data)
+
+      mh_iter.close()
+      self.assertFalse(mh_iter.out_of_data)
+      with self.assertRaisesRegex(RuntimeError, "closed MultiHostDataLoadIterator"):
+        next(mh_iter)
+    finally:
+      mh_iter.close()
+
+  def test_reset_does_not_close_self_iterator_dataloader(self):
+    """reset() must not close the dataloader when iter(dataloader) returns dataloader itself."""
+    batch_size = len(jax.devices())
+    batch = {"inputs": np.ones((batch_size, 4), dtype=np.int32)}
+
+    class _SelfIteratorLoader:
+
+      def __init__(self):
+        self.close_calls = 0
+
+      def __iter__(self):
+        return self
+
+      def __next__(self):
+        return batch
+
+      def close(self):
+        self.close_calls += 1
+
+    loader = _SelfIteratorLoader()
+    mh_iter = multihost_dataloading.MultiHostDataLoadIterator(loader, self.mesh)
+    try:
+      mh_iter.reset()
+      self.assertEqual(loader.close_calls, 0)
+    finally:
+      mh_iter.close()
+    self.assertEqual(loader.close_calls, 1)
+
+  def test_to_shape_dtype_struct_handles_non_numpy_dtype(self):
+    """_to_shape_dtype_struct falls back to np.asarray when .dtype is not directly NumPy-compatible."""
+
+    class _CustomTensorLike:
+
+      shape = (2, 4)
+      dtype = object()  # Not convertible via np.dtype(...)
+
+      def __array__(self, dtype=None):
+        return np.zeros((2, 4), dtype=dtype or np.int32)
+
+    struct = multihost_dataloading._to_shape_dtype_struct(_CustomTensorLike())
+    self.assertIsInstance(struct, jax.ShapeDtypeStruct)
+    self.assertEqual(struct.shape, (2, 4))
+    self.assertEqual(struct.dtype, np.int32)
+
+  def test_close_iterators_only_closes_specified_iterators(self):
+    """close_iterators() closes wrapped, listed, and single targets without closing unrelated iterators."""
+    from maxtext.utils import train_utils
+
+    batch_size = len(jax.devices())
+    batch = {"inputs": np.ones((batch_size, 4), dtype=np.int32)}
+    owned = multihost_dataloading.MultiHostDataLoadIterator([batch], self.mesh)
+    owned_diloco = multihost_dataloading.MultiHostDataLoadIterator([batch], self.mesh)
+    owned_single = multihost_dataloading.MultiHostDataLoadIterator([batch], self.mesh)
+    unrelated = multihost_dataloading.MultiHostDataLoadIterator([batch], self.mesh)
+    wrapped_owned = train_utils._ReorderedDataIterator(lambda x: x, owned)  # pylint: disable=protected-access
+    try:
+      multihost_dataloading.close_iterators(([wrapped_owned, owned_diloco], None))
+      self.assertIsNone(owned.local_iterator)
+      self.assertIsNone(owned_diloco.local_iterator)
+      # Passing a single iterator directly must close it without iterating/consuming batches.
+      multihost_dataloading.close_iterators(owned_single)
+      self.assertIsNone(owned_single.local_iterator)
+
+      self.assertIsNotNone(unrelated.local_iterator)
+      out = next(unrelated)
+      np.testing.assert_array_equal(np.asarray(out["inputs"]), batch["inputs"])
+    finally:
+      unrelated.close()
+
+  def test_remote_iterator_close_is_idempotent_and_reset_reopens(self):
+    """RemoteIterator.close() is idempotent and reset() clears _closed so later close() runs."""
+    created_iters = []
+    created_loaders = []
+
+    class _ClosableIter:
+
+      def __init__(self):
+        self.close_calls = 0
+
+      def __iter__(self):
+        return self
+
+      def __next__(self):
+        return {"inputs": np.ones((1, 2), dtype=np.int32)}
+
+      def close(self):
+        self.close_calls += 1
+
+    class _ClosableLoader:
+
+      def __init__(self):
+        self.close_calls = 0
+
+      def __iter__(self):
+        it = _ClosableIter()
+        created_iters.append(it)
+        return it
+
+      def close(self):
+        self.close_calls += 1
+
+    def _get_ds(dataloading_host_index, dataloading_host_count):
+      del dataloading_host_index, dataloading_host_count
+      loader = _ClosableLoader()
+      created_loaders.append(loader)
+      return loader
+
+    remote_it = multihost_dataloading.RemoteIterator(
+        get_ds_fn=_get_ds,
+        preprocessing_fn=lambda dataset: dataset,
+        global_shape=(1, 2),
+        checkpoint_path="/tmp",
+        elastic=False,
+    )
+    remote_it.shard_index = 0
+    remote_it.shard_count = 1
+    remote_it.reset()
+
+    with mock.patch.object(multihost_dataloading, "_cleanup_orphaned_multiprocessing_processes"):
+      remote_it.close()
+      self.assertTrue(remote_it._closed)
+      self.assertEqual(created_iters[0].close_calls, 1)
+      self.assertEqual(created_loaders[0].close_calls, 1)
+
+      # Second close() without reset() must be a no-op.
+      remote_it.close()
+      self.assertEqual(created_iters[0].close_calls, 1)
+      self.assertEqual(created_loaders[0].close_calls, 1)
+
+      # reset() after close() must not double-close dataloader[0], and a second reset() without
+      # an intervening close() must close iterator[1] and dataloader[1] before rebuilding.
+      remote_it.reset()
+      self.assertFalse(remote_it._closed)
+      self.assertEqual(created_loaders[0].close_calls, 1)
+
+      remote_it.reset()
+      self.assertEqual(created_iters[1].close_calls, 1)
+      self.assertEqual(created_loaders[1].close_calls, 1)
+      self.assertEqual(created_iters[2].close_calls, 0)
+      self.assertEqual(created_loaders[2].close_calls, 0)
+
+      remote_it.close()
+      self.assertEqual(created_iters[2].close_calls, 1)
+      self.assertEqual(created_loaders[2].close_calls, 1)
+
+      # If reset() fails after closing the active iterator, a subsequent close() must not double-close.
+      remote_it.reset()
+      remote_it.get_ds_fn = mock.Mock(side_effect=RuntimeError("boom"))
+      with self.assertRaisesRegex(RuntimeError, "boom"):
+        remote_it.reset()
+      self.assertTrue(remote_it._closed)
+      self.assertEqual(created_iters[3].close_calls, 1)
+      self.assertEqual(created_loaders[3].close_calls, 1)
+      remote_it.close()
+      self.assertEqual(created_iters[3].close_calls, 1)
+      self.assertEqual(created_loaders[3].close_calls, 1)
+
+  def test_remote_iterator_wrapper_close_idempotent_and_reset_reopens(self):
+    """RemoteIteratorWrapper.reset() clears _closed so a later close() delegates again."""
+    wrapper = multihost_dataloading.RemoteIteratorWrapper.__new__(multihost_dataloading.RemoteIteratorWrapper)
+    wrapper._closed = False
+    wrapper.dummy_array = object()
+    wrapper.local_iterator = mock.Mock()
+
+    wrapper.close()
+    wrapper.close()
+    wrapper.local_iterator.close.assert_called_once_with(wrapper.dummy_array)
+
+    wrapper.reset()
+    wrapper.local_iterator.reset.assert_called_once()
+    self.assertFalse(wrapper._closed)
+
+    wrapper.close()
+    self.assertEqual(wrapper.local_iterator.close.call_count, 2)
 
 
 if __name__ == "__main__":

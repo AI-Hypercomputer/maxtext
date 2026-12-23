@@ -21,7 +21,8 @@ Follow this execution order when onboarding a new model:
 | **9** | Mini-Model-Verification | Run [mini-model-verification](mini_verification.md) on trimmed/mini checkpoints | Trimmed/mini model parity against PyTorch reference | Record mini-model-verification metrics |
 | **10** | Full Checkpoint & Verification | Convert full `scanned` & `unscanned` checkpoints; run multi-token masked prefill ([logits_checker.md](logits_checker.md)) & training/SFT checks | `scanned` & `unscanned` masked prefill parity and training stability | Record full run commands & metrics |
 | **11** | FLOPs, Benchmark & Roofline | `src/maxtext/utils/maxtext_utils.py` & [performance_and_roofline.md](performance_and_roofline.md) | Unit-tested TFLOPs, TPU training benchmark (XPlane + HLO HBM), and analytical vs measured roofline report | Record benchmark & roofline summary |
-| **12** | Handover Wrap-up | `{model_name}_handover.md` in MaxText repository root | Complete summary of pitfalls, gotchas, and full CLI commands | Mark all phases `DONE` |
+| **12** | Handover Wrap-up | `{model_name}_handover.md` in MaxText repository root | Complete summary of pitfalls, gotchas, and full CLI commands | Finalize structured Sec 4 pitfalls (`Wiki Distillation: PENDING`); mark bring-up phases `DONE` |
+| **13** | Wiki Distillation | Proposed diff to `.agents/skills/model-bringup/references/wiki/` (separate PR/commit) | 4-gate admission, current-repo symbol check, OSS sanitization, and human approval ([wiki_distillation.md](wiki_distillation.md)) | Stamp `Wiki Distillation` (`PROPOSED` / `DISTILLED` / `SKIPPED`) |
 
 ---
 
@@ -84,7 +85,11 @@ Maintain `{model_name}_handover.md` under the MaxText repository root so archite
 - **Command & Artifacts**: Benchmark command (including `LIBTPU_INIT_ARGS`), console log, HLO memory report, XPlane profile paths, and roofline report link.
 
 ## 4. Bugs & Model-Specific Pitfalls
-- Concise list of bugs encountered, root causes, fixes, and architectural gotchas.
+- **Wiki Distillation**: PENDING <!-- PROPOSED (<YYYY-MM-DD>) | DISTILLED (<page.md>, <YYYY-MM-DD>) | SKIPPED (no reusable pitfalls) -->
+
+| Phase | Symptom / Blocker | Root Cause | Verified Fix & Impact | Reusable? |
+| :--- | :--- | :--- | :--- | :--- |
+| *Example (Phase 4)* | *AOT compile HBM OOM at 256 chips during scanned MoE smoke test* | *Default `param_scan_axis=1` allocates extra XLA transpose scratch buffers* | *Set `param_scan_axis=0` + `optimizer_memory_host_offload=true`; peak HBM 157 GiB -> 53 GiB (Sec 3.5)* | *Existing: `hbm_verification.md` (values: `Existing: <page.md>` \| `New Topic` \| `One-off` \| `TBD`)* |
 ```
 
 ---

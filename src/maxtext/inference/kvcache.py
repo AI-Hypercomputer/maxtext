@@ -69,7 +69,9 @@ class KVQuant:
     if self.axis_cfg == "dkv":
       reduced_axes = {axis_names.index(CACHE_KV)}
     elif self.axis_cfg == "heads_and_dkv":
-      reduced_axes = {axis_names.index(CACHE_HEADS), axis_names.index(CACHE_KV)}
+      # The heads axis is CACHE_HEADS_NONE when it is replicated (e.g. MQA's single head).
+      heads_axis = CACHE_HEADS if CACHE_HEADS in axis_names else CACHE_HEADS_NONE
+      reduced_axes = {axis_names.index(heads_axis), axis_names.index(CACHE_KV)}
     else:
       raise ValueError(f"Invalid KV quant axis cfg: {self.axis_cfg}")
     return tuple(i for i in range(len(axis_names)) if i not in reduced_axes)
@@ -97,7 +99,7 @@ class KVCache(BaseCache):
       self,
       max_prefill_length: int,
       max_target_length: int,
-      # TODO(bvandermoon): Can we get batch, key_seq_len, value_seq_len, key_heads,
+      # TODO: Can we get batch, key_seq_len, value_seq_len, key_heads,
       # and value_heads from key/value after migrating Attention to NNX?
       batch: int,
       key_seq_len: int,
@@ -986,7 +988,7 @@ class MlaKVCache(KVCache):
       self,
       max_prefill_length: int,
       max_target_length: int,
-      # TODO(bvandermoon): Can we get batch, key_seq_len, value_seq_len,
+      # TODO: Can we get batch, key_seq_len, value_seq_len,
       # key_head_size, value_head_size, key_heads, and value_heads from
       # key/value after migrating Attention to NNX?
       batch: int,

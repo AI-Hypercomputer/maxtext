@@ -68,6 +68,7 @@ logical_axis_rules: [
                       ['embed_router', ['fsdp']],
                       ['q_lora', ['fsdp']],
                       ['kv_lora', ['fsdp']],
+                      ['o_lora_up_proj', ['fsdp']],
                       ['norm', ['tensor']],
                       ['layers', 'stage'],
                       ['cache_heads', ['tensor']],
@@ -75,4 +76,5 @@ logical_axis_rules: [
                       ['exp_with_fsdp', 'fsdp'],
                       ['paged_kv_heads', ['tensor']],
                       ['engram_dim', ['tensor']],
+                      ['engram_vocab', ['fsdp', 'context', 'tensor', 'expert']],
                     ]

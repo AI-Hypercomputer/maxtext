@@ -53,6 +53,7 @@ HF_IDS = {
     "gemma3-4b": "google/gemma-3-4b-it",  # hf multi-modal should also support the pure-text
     "gemma3-12b": "google/gemma-3-12b-it",
     "gemma3-27b": "google/gemma-3-27b-it",
+    "gemma4-12b": "google/gemma-4-12B-it",
     "gemma4-26b": "google/gemma-4-26b-a4b-it",
     "gemma4-31b": "google/gemma-4-31b-it",
     "gemma4-e2b": "google/gemma-4-E2B-it",
@@ -79,6 +80,7 @@ HF_IDS = {
     "llama3.1-70b-Instruct": "meta-llama/Llama-3.1-70B-Instruct",
     "llama3.1-70b": "meta-llama/Llama-3.1-70B",
     "llama3.1-405b": "meta-llama/Llama-3.1-405B",
+    "llama3.3-70b": "meta-llama/Llama-3.3-70B-Instruct",
     "qwen3-30b-a3b": "Qwen/Qwen3-30B-A3B-Thinking-2507",
     "qwen3-30b-a3b-base": "Qwen/Qwen3-30B-A3B-Base",
     "qwen3-235b-a22b": "Qwen/Qwen3-235B-A22B-Thinking-2507",
@@ -89,12 +91,16 @@ HF_IDS = {
     "deepseek4-284b": "deepseek-ai/DeepSeek-V4-Flash",
     "deepseek4-1600b": "deepseek-ai/DeepSeek-V4-Pro",
     "kimi-k3": "moonshotai/Kimi-K3",
+    "deepseek4.1-flash": "deepseek-ai/DeepSeek-V4.1-Flash",
+    # The mini (parity-test) model has no HF repo of its own: this is only for its (shared) tokenizer.
+    "deepseek4.1-flash-mini": "deepseek-ai/DeepSeek-V4.1-Flash",
     "gpt-oss-20b": "unsloth/gpt-oss-20b-BF16",
     "gpt-oss-120b": "unsloth/gpt-oss-120b-BF16",
     "qwen3-omni-30b-a3b": "Qwen/Qwen3-Omni-30B-A3B-Instruct",
     "qwen3-next-80b-a3b": "Qwen/Qwen3-Next-80B-A3B-Instruct",
     "qwen3.8-flash-next": "Qwen/Qwen3.8-Flash-Next",
     "qwen3.8-flash-next-mini": "Qwen/Qwen3.8-Flash-Next",
+    "qwen4-35b-a3b": "Qwen/Qwen4-35B-A3B",
     "qwen3.5-397b-a17b": "Qwen/Qwen3.5-397B-A17B",
     "qwen3.5-397b-a17b-fp8": "Qwen/Qwen3.5-397B-A17B-FP8",
     "qwen3.5-35b-a3b": "Qwen/Qwen3.5-35B-A3B",
@@ -117,6 +123,7 @@ HF_IDS = {
     "ming-3.0-audio-tiny": "inclusionAI/Ming-3.0-audio-tiny",
     "ming-3.0-audio-tiny-talker": "inclusionAI/Ming-3.0-audio-tiny",  # convert with --hf_model_path=<snapshot>/talker
     "hy4-preview": "tencent/Hy4-preview",
+    "muse-spark-816b-a42b": "meta-models/Muse-Spark-Open-816B-A42B",
     # "default" is not HF model, but adding to to avoid confusing warning about tokenizer_path
     "default": DEFAULT_TOKENIZER_PATH,
 }

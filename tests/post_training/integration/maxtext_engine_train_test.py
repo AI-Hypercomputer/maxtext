@@ -36,7 +36,7 @@ from tests.utils.test_helpers import get_test_config_path
 import numpy as np
 import pytest
 
-# `maxtext.training_engine` imports `tunix` (`abstract_engine.py`), so this suite runs in the
+# `maxtext.training_engine` imports `tunix` (`maxtext_engine.py`), so this suite runs in the
 # post-training CI container where `google-tunix` is installed.
 pytestmark = [
     pytest.mark.post_training,
@@ -171,14 +171,20 @@ class MaxTextEngineTrainTest(absltest.TestCase):
       np.testing.assert_array_equal(np.asarray(unsplit[key]), arr, err_msg=key)
 
   def test_log_peak_memory_tolerates_a_device_without_memory_stats(self):
-    """A Pathways device raises from `memory_stats()`; that must not end the run."""
-    device = mock.Mock()
-    device.memory_stats.side_effect = jax.errors.JaxRuntimeError(
-        "INVALID_ARGUMENT: MemoryStats is only supported for addressable PjRt devices."
-    )
-    with mock.patch.object(jax, "local_devices", return_value=[device]):
-      engine_train_script.log_peak_memory()
-    device.memory_stats.assert_called_once_with()
+    """A device that raises from `memory_stats()` must not end the run.
+
+    Pathways devices raise `JaxRuntimeError`; backends without memory stats raise
+    `NotImplementedError`.
+    """
+    for error in (
+        jax.errors.JaxRuntimeError("INVALID_ARGUMENT: MemoryStats is only supported for addressable PjRt devices."),
+        NotImplementedError(),
+    ):
+      device = mock.Mock()
+      device.memory_stats.side_effect = error
+      with mock.patch.object(jax, "local_devices", return_value=[device]):
+        engine_train_script.log_peak_memory()
+      device.memory_stats.assert_called_once_with()
 
   def test_train_main_matches_pre_train(self):
     """Runs `train.main()` on `qwen3-0.6b` and verifies parameter parity with `pre_train.train_loop`."""

@@ -46,6 +46,7 @@ RUN update-alternatives --install /usr/bin/python3 python3 /usr/local/bin/python
     update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-12 100
 
 # Upgrade pip, setuptools, wheel, uv and clean up ensurepip bundled cache
+ENV PIP_NO_CACHE_DIR=1
 RUN python3 -m pip install --upgrade --no-cache-dir pip setuptools wheel uv && \
     python3 -c 'import ensurepip, os, shutil; shutil.rmtree(os.path.join(os.path.dirname(ensurepip.__file__), "_bundled"), ignore_errors=True)'
 
@@ -86,9 +87,6 @@ COPY ${PACKAGE_DIR}/dependencies/requirements/ src/dependencies/requirements/
 COPY ${PACKAGE_DIR}/dependencies/scripts/ src/dependencies/scripts/
 COPY ${PACKAGE_DIR}/maxtext/integration/vllm/ src/maxtext/integration/vllm/
 
-# Copy the custom libtpu.so file if it exists
-COPY libtpu.so* /root/custom_libtpu/
-
 # Install dependencies - these steps are cached unless the copied files change
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,from=airlock-bootstrap,source=/airlock-apt-methods,target=/tmp/airlock-apt-methods \
@@ -111,7 +109,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         echo "deb http://deb.debian.org/debian ${CODENAME} main" > /etc/apt/sources.list; \
     fi && \
     rm -f /usr/lib/apt/methods/ar+https && \
-    rm -rf /deps/src/maxtext
+    rm -rf /deps/src/maxtext /root/.cache/pip
 
 ENV PYTHONPATH="/deps/src${PYTHONPATH:+:${PYTHONPATH}}"
 

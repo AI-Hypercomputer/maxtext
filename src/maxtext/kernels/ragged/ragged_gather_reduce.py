@@ -13,7 +13,6 @@
 # limitations under the License.
 
 """Ragged gather reduce kernel implementation from tpu-inference."""
-# Source from experimental/users/kyuyeunk/vllm/kernels/sparse_core/ragged_gather_reduce.py
 
 import functools
 import math

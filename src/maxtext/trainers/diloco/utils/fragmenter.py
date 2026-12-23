@@ -193,7 +193,7 @@ class FragmentedTreeManipulator:
       is_scanned = (
           bool(scanned_regex.search(serialized_path))
           and hasattr(v, "shape")
-          and len(v.shape) > 0
+          and len(v.shape) > param_scan_axis
           and v.shape[param_scan_axis] == num_layers
       )
       keypath_to_is_scanned[keystr] = is_scanned

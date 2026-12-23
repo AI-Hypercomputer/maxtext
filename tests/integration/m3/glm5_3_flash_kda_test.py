@@ -28,14 +28,14 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
-from maxtext.m3.configs.glm5_3_flash_config import Glm5Config
-from maxtext.m3.configs.glm5_3_flash_config import Glm5Sharding
-from maxtext.m3.configs.glm5_3_flash_config import validate_no_packing
+from maxtext.m3.models.glm5_3_flash.glm5_config import Glm5ModelConfig
 from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5KdaAttention
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5RMSNormGated
+from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5Sharding
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5ShortConv1d
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import l2norm
+from tests.utils import m3_test_utils
 import numpy as np
 import pytest
 
@@ -389,20 +389,21 @@ class Glm5KdaAttentionTest(parameterized.TestCase):
       dtype="float32",
       weight_dtype=None,
       **kwargs,
-  ) -> Glm5Config:
+  ) -> Glm5ModelConfig:
+    """Constructs a mini Glm5ModelConfig for KDA tests."""
     w_dtype = weight_dtype if weight_dtype is not None else dtype
-    return Glm5Config.mini_config(
-        hidden_size=64,
+    cfg = m3_test_utils.tiny_model_config(
+        "glm5.3-flash",
         linear_num_key_heads=4,
         linear_num_value_heads=4,
-        linear_key_head_dim=16,
-        linear_value_head_dim=16,
         linear_conv_kernel_dim=4,
         kda_implementation=kda_implementation,
-        dtype=dtype,
-        weight_dtype=w_dtype,
+        compute_dtype=dtype,
+        param_dtype=w_dtype,
         **kwargs,
     )
+    assert isinstance(cfg, Glm5ModelConfig)
+    return cfg
 
   def _hf_layer(self) -> Glm5NextTextLinearAttention:
     """Constructs a mini HF Glm5NextTextLinearAttention reference layer."""
@@ -669,10 +670,7 @@ class Glm5KdaAttentionTest(parameterized.TestCase):
     _sharded(layer.o_proj.kernel, P("tensor", "fsdp"))
 
   def test_loud_guards(self):
-    """Verifies loud ValueError checks for packing and backend selection."""
-    with self.assertRaisesRegex(ValueError, "FU-D5"):
-      validate_no_packing(np.array([[1, 2]]))
-
+    """Verifies loud ValueError checks for backend selection."""
     err = "kda_implementation must be one of"
     for invalid_val in (["xla"], 123, "unsupported_backend"):
       bad_cfg = self._mini_cfg()

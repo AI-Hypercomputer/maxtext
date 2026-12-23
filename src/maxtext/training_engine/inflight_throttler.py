@@ -19,7 +19,7 @@ from typing import Any
 
 import jax
 from maxtext.configs import pyconfig
-from maxtext.training_engine import abstract_engine
+from maxtext.training_engine import engine_types
 from maxtext.training_engine import metrics as metrics_module
 
 
@@ -35,9 +35,9 @@ class InflightThrottler:
     """
     self._inflight_queue = queue.Queue[Any](maxsize=config.max_inflight_computations)
     self._metrics_logger = metrics_logger
-    self._pending_metrics: abstract_engine.MetricsBuffer | None = None
+    self._pending_metrics: engine_types.MetricsBuffer | None = None
 
-  def add_computation(self, computation: Any, metrics: abstract_engine.MetricsBuffer | None) -> None:
+  def add_computation(self, computation: Any, metrics: engine_types.MetricsBuffer | None) -> None:
     """Adds an active on-device computation to the queue."""
     self._inflight_queue.put((jax.tree.leaves(computation), metrics))
     # Flushed here, not in `wait_for_next`: the caller has just dispatched, so the blocking

@@ -15,6 +15,7 @@
 """Operations used by Grain"""
 
 import dataclasses
+import inspect
 import re
 import warnings
 from threading import current_thread
@@ -114,6 +115,7 @@ def reformat_prompt(
     image_placeholder,
     model_name,
     video_placeholder="<|video|>",
+    audio_placeholder="<|audio|>",
 ):
   """reformat prompt for multimodal SFT"""
   media = example.get("images")
@@ -130,6 +132,8 @@ def reformat_prompt(
       num_images=0 if contains_video else len(media),
       video_placeholder=video_placeholder,
       num_videos=len(media) if contains_video else 0,
+      audio_placeholder=audio_placeholder,
+      num_audios=int(example.get("audios") is not None),
   )
   return example
 
@@ -194,11 +198,17 @@ def prepend_bos(example, column_name, bos_id):
   return example
 
 
-def prepare_text_for_image_fusion(example, column_name, config):
-  """prepare text for image fusion for multimodal SFT"""
+def prepare_text_for_image_fusion(example, column_name, config, media_column="images"):
+  """prepare text for image (or audio, `media_column="audios"`) fusion for multimodal SFT"""
   example[column_name] = mm_processor.prepare_text_for_image_fusion(
-      tokens=example[column_name], config=config, processor_output=example["images"]
+      tokens=example[column_name], config=config, processor_output=example[media_column]
   )
+  return example
+
+
+def pre_process_audio_sft(example, config):
+  """Featurizes the "audios" clip into a static-shape `PreprocessorOutput` for audio SFT."""
+  example["audios"] = mm_processor.preprocess_audio_for_training(example["audios"], config)
   return example
 
 
@@ -556,15 +566,17 @@ class SFTPromptMasking(grain.MapTransform):
 
 @dataclasses.dataclass
 class SFTPromptMaskingVision(grain.MapTransform):
-  """SFT prompt masking for multimodal"""
+  """SFT prompt masking for multimodal. Preserves any media columns (e.g. 'images', 'audios')."""
 
-  def __init__(self, query_column, response_column, max_target_length, pad_id):
+  def __init__(self, query_column, response_column, max_target_length, pad_id, media_columns=("images",)):
     self.query_column = query_column
     self.response_column = response_column
     self.max_target_length = max_target_length
     self.pad_id = pad_id
+    self.media_columns = (media_columns,) if isinstance(media_columns, str) else tuple(media_columns)
 
   def map(self, element):
+    """Concatenates query and response tokens, masking query tokens from targets."""
     inputs = np.concatenate((element[self.query_column], element[self.response_column]))
     targets = np.concatenate(
         (
@@ -572,11 +584,14 @@ class SFTPromptMaskingVision(grain.MapTransform):
             element[self.response_column],
         )
     )
-    return {
+    out = {
         "inputs": np.asarray(inputs[: self.max_target_length], dtype=np.int32),
         "targets": np.asarray(targets[: self.max_target_length], dtype=np.int32),
-        "images": element["images"],
     }
+    for col in self.media_columns:
+      if col in element:
+        out[col] = element[col]
+    return out
 
 
 @dataclasses.dataclass
@@ -696,6 +711,33 @@ class GCSTFRecordIterDataset(TFRecordIterDataset):
     return _GCSTFRecordDatasetIterator(self._path)
 
 
+def format_sharegpt(example):
+  """Convert a ShareGPT conversation into query and response fields."""
+  query = ""
+  response = ""
+  conversations = example.get("conversations", [])
+  if not isinstance(conversations, list):
+    raise TypeError(f"Expected 'conversations' to be a list, got {type(conversations).__name__}.")
+  for turn in conversations:
+    if not isinstance(turn, dict):
+      continue
+    if turn.get("from") == "human":
+      query = turn.get("value", "")
+    elif turn.get("from") == "gpt":
+      response = turn.get("value", "")
+      break
+  example["query"] = query
+  example["response"] = [response]
+  return example
+
+
+def maybe_format_sharegpt(element, text_columns):
+  """Element-wise ShareGPT conversion used by `dataset_type=hf` vision SFT when the query column is absent."""
+  if "conversations" in element and text_columns[0] not in element:
+    return format_sharegpt(element)
+  return element
+
+
 def make_tfrecord_iter_dataset(path: str):
   """Returns the appropriate TFRecordIterDataset for local or GCS paths."""
   if path.startswith("gs://"):
@@ -710,6 +752,97 @@ def make_parquet_iter_dataset(path: str, hf_access_token: str | None = None):
 
     return grain.experimental.ParquetIterDataset(path, filesystem=HfFileSystem(token=hf_access_token))
   return grain.experimental.ParquetIterDataset(path)
+
+
+# TODO: Delete this workaround once Grain fixes HFIterDataset double-sharding (drop the `_hf_iter`
+# sharding block and rely on `set_slice`, like `ParquetIterDataset`) and MaxText requires that release.
+class ShardOnceHFIterDataset(grain.experimental.HFIterDataset):
+  """`HFIterDataset` that is sharded across Grain workers exactly once.
+
+  In grain 0.2.19, `mp_prefetch` shards each worker's copy via `set_slice`, and the iterator then
+  shards it again by its multiprocessing context. With 2 workers each worker reads 1/4 of the data
+  (half is silently dropped); with more workers than half the shards it fails. Marking the
+  iterator as already sharded after `set_slice` keeps only the first sharding.
+  """
+
+  _sliced = False
+
+  def set_slice(self, sl: slice, sequential_slice: bool = False) -> None:
+    super().set_slice(sl, sequential_slice)
+    self._sliced = True
+
+  def __iter__(self):
+    iterator = super().__iter__()
+    if self._sliced:
+      iterator._sharded = True  # pylint: disable=protected-access
+    return iterator
+
+
+def make_hf_streaming_iter_dataset(
+    path: str,
+    *,
+    name: str | None = None,
+    data_dir: str | None = None,
+    data_files: str | list[str] | None = None,
+    split: str = "train",
+    hf_access_token: str | None = None,
+    dataloading_host_index: int = 0,
+    dataloading_host_count: int = 1,
+    grain_worker_count: int = 0,
+    num_epoch: int = 1,
+    shuffle: bool = False,
+    shuffle_seed: int = 0,
+):
+  """Returns a Grain `IterDataset` streaming a Hugging Face dataset via `datasets.load_dataset`.
+
+  Accepts the same inputs as `dataset_type=hf`: a Hub repo id or a builder name (`json`, `csv`,
+  `text`, `parquet`, `arrow`, ...) with `data_files` pointing at local, `gs://` or `hf://` paths.
+  When `shuffle` is True, shard (file) order is shuffled once with `shuffle_seed`. The dataset is
+  then split across data-loading hosts with `split_dataset_by_node` (by file when the shard count
+  is divisible by the host count, by example otherwise) and wrapped in
+  `grain.experimental.HFIterDataset`, which shards it further across Grain worker processes and
+  checkpoints the stream position.
+  """
+  import datasets  # pylint: disable=import-outside-toplevel
+  from datasets.distributed import split_dataset_by_node  # pylint: disable=import-outside-toplevel
+
+  ds = datasets.load_dataset(
+      path,
+      name=name or None,
+      data_dir=data_dir or None,
+      data_files=data_files or None,
+      split=split,
+      streaming=True,
+      token=hf_access_token or None,
+  )
+  if shuffle:
+    # Shuffles shard (file) order without wrapping in HF's BufferShuffledExamplesIterable
+    # (`ds.shuffle(..., buffer_size=1)` still prefetches 1 example into an uncheckpointed buffer
+    # and drops it on `load_state_dict`). Example-level shuffling is done by Grain's checkpointed
+    # `WindowShuffleIterDataset` in `get_datasets`.
+    ds._ex_iterable = ds._ex_iterable.shuffle_data_sources(  # pylint: disable=protected-access
+        np.random.default_rng(shuffle_seed)
+    )
+    ds._prepare_ex_iterable_for_iteration()  # pylint: disable=protected-access
+  if dataloading_host_count > 1:
+    if ds.num_shards % dataloading_host_count == 0:
+      ds = ds.shard(num_shards=dataloading_host_count, index=dataloading_host_index, contiguous=False)
+    else:
+      max_logging.warning(
+          f"Hugging Face dataset {path} has {ds.num_shards} shards, which is not divisible by "
+          f"{dataloading_host_count} data-loading hosts. "
+          "Every host reads every shard and keeps 1/host_count of the examples, which is slow."
+      )
+      split_kwargs = {"strategy": "examples"} if "strategy" in inspect.signature(split_dataset_by_node).parameters else {}
+      ds = split_dataset_by_node(ds, rank=dataloading_host_index, world_size=dataloading_host_count, **split_kwargs)
+  if grain_worker_count > 1 and ds.num_shards < grain_worker_count:
+    raise ValueError(
+        f"grain_worker_count ({grain_worker_count}) exceeds the number of Hugging Face dataset shards per host "
+        f"({ds.num_shards}). Lower grain_worker_count to at most {ds.num_shards}."
+    )
+  if num_epoch > 1:
+    ds = ds.repeat(num_epoch)
+  return ShardOnceHFIterDataset(ds)
 
 
 def compute_file_sharding(file_count, host_index, host_count):
@@ -859,6 +992,19 @@ class NormalizeFeatures(grain.MapTransform):
       return {col: element[col][0].decode() for col in self.column_names}
     else:
       return {col: element[col] for col in self.column_names}
+
+
+@dataclasses.dataclass
+class AddDefaultPromptIfMissing(grain.MapTransform):
+  """Populates `prompt_column` with `default_prompt` when absent from a dict element."""
+
+  prompt_column: str
+  default_prompt: str
+
+  def map(self, element: dict[str, Any]) -> dict[str, Any]:
+    if isinstance(element, dict) and self.prompt_column not in element:
+      return {**element, self.prompt_column: self.default_prompt}
+    return element
 
 
 @dataclasses.dataclass
@@ -1020,6 +1166,25 @@ class PadOrTrimToMaxLength(grain.MapTransform):
           f"registered in `PadOrTrimToMaxLength`. Qwen models use native dynamic grids and must be "
           f"registered to bypass image padding."
       )
+    elif vision_block == "deepseek41":
+      max_num_items = self.max_num_images_per_example if self.max_num_images_per_example > 0 else 1
+
+      def _pad_ds41(tensor: np.ndarray, label: str) -> np.ndarray:
+        if tensor.shape[0] > max_num_items:
+          raise ValueError(f"Number of {label} ({tensor.shape[0]}) exceeds the maximum allowed ({max_num_items}).")
+        if tensor.shape[0] < max_num_items:
+          pad_shape = (max_num_items - tensor.shape[0],) + tensor.shape[1:]
+          pad_arr = np.zeros(pad_shape, dtype=tensor.dtype)
+          tensor = np.concatenate([tensor, pad_arr], axis=0) if tensor.size > 0 else pad_arr
+        return tensor
+
+      preprocessed_image.pixel_values = _pad_ds41(preprocessed_image.pixel_values, "images")
+      if preprocessed_image.pixel_mask is not None:
+        preprocessed_image.pixel_mask = _pad_ds41(preprocessed_image.pixel_mask, "masks")
+      image_grids = getattr(preprocessed_image, "image_grids", None)
+      if image_grids is not None:
+        preprocessed_image.image_grids = _pad_ds41(image_grids, "image_grids")  # type: ignore[attr-defined]
+      return preprocessed_image
 
     # Determine the maximum number of images/masks allowed.
     image_offsets = mm_processor.get_image_offsets(self.config, preprocessed_image)
@@ -1079,9 +1244,9 @@ class PadOrTrimToMaxLength(grain.MapTransform):
         self.config is not None and getattr(self.config, "training_objective", "causal_lm") == "block_diffusion"
     )
     for data_column in data_columns:
-      if data_column not in ("images", "completion_mask"):
+      if data_column not in ("images", "audios", "completion_mask"):
         if isinstance(element[data_column], mm_utils.PreprocessorOutput):
-          raise TypeError("Only 'images' column can be of type PreprocessorOutput.")
+          raise TypeError("Only 'images' and 'audios' columns can be of type PreprocessorOutput.")
 
         if preserve_pad_valued_tokens:
           element[f"{data_column}_segmentation"] = np.ones(
@@ -1114,6 +1279,8 @@ class PadOrTrimToMaxLength(grain.MapTransform):
 
         element["images"] = self._pad_image_and_mask(element["images"])  # pyrefly: ignore[bad-argument-type]
 
+      elif key == "audios":
+        pass  # already a static-shape PreprocessorOutput (see `ExtractAudios`)
       elif key == "completion_mask" or (preserve_pad_valued_tokens and key.endswith(("_segmentation", "_position"))):
         element[key] = self._pad_text(element[key], self.max_length, 0)  # pyrefly: ignore[bad-argument-type]
       elif "true_length" not in key:
@@ -1161,8 +1328,27 @@ class ExtractImagesAndMasks(grain.MapTransform):
     pixel_grid_thw = getattr(preprocessed_image, "pixel_grid_thw", None)
     if pixel_grid_thw is not None:
       output["image_grid_thw"] = pixel_grid_thw
+    image_grids = getattr(preprocessed_image, "image_grids", None)
+    if image_grids is not None:
+      output["image_grids"] = image_grids
 
     return output
+
+
+@dataclasses.dataclass
+class ExtractAudios(grain.MapTransform):
+  """Replaces the "audios" `PreprocessorOutput` with its `[T_mel, n_mels]` features (one clip per example).
+
+  The clip length is already encoded as the number of audio placeholder tokens in "inputs".
+  """
+
+  def map(self, element: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    audios = element.get("audios")
+    if audios is None:
+      return element
+    if not isinstance(audios, mm_utils.PreprocessorOutput):
+      raise TypeError(f"'audios' must be of type PreprocessorOutput, but got {type(audios)}")
+    return {**element, "audios": np.asarray(audios.audio_values[0], dtype=np.float32)}
 
 
 @dataclasses.dataclass
@@ -1182,10 +1368,11 @@ class FoldImagesIntoBatch(grain.MapTransform):
   """
 
   model_name: str | None = None
+  config: Any = None
 
   def __post_init__(self):
     """Initializes the target shape after the dataclass is created."""
-    self.target_shape = mm_processor.get_dummy_image_shape_for_init(self.model_name)
+    self.target_shape = mm_processor.get_dummy_image_shape_for_init(self.model_name, config=self.config)
 
   def map(self, element: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
     """Applies the folding transformation to the 'images' field if present."""
@@ -1205,6 +1392,16 @@ class FoldImagesIntoBatch(grain.MapTransform):
         element["second_per_grids"] = second_per_grids.reshape(-1)
       return element
 
+    image_grids = element.get("image_grids")
+    if image_grids is not None:
+      if images.ndim > 4:
+        element["images"] = images.reshape(-1, *images.shape[-3:])
+        image_masks = element.get("image_masks")
+        if image_masks is not None and image_masks.ndim > 2:
+          element["image_masks"] = image_masks.reshape(-1, image_masks.shape[-1])
+        element["image_grids"] = image_grids.reshape(-1, *image_grids.shape[-2:])
+      return element
+
     # If ndim is greater than the expected ndim for a batched image tensor,
     # it implies an extra dimension (e.g., number of images per example)
     # that needs to be folded into the batch dimension.
@@ -1219,28 +1416,26 @@ class FoldImagesIntoBatch(grain.MapTransform):
     return element
 
 
-def shift_right(x, axis=1):
-  """Shift the input to the right by padding and slicing on axis."""
-  pad_widths = [(0, 0)] * len(x.shape)
-  pad_widths[axis] = (1, 0)
-  slices = [
-      slice(None),
-  ] * len(x.shape)
-  slices[axis] = slice(0, -1)
-  padded = np.pad(x, pad_widths, mode="constant", constant_values=x.dtype.type(0))
-  return padded[tuple(slices)]
-
-
 def shift_left(x, pad_id, axis=1):
-  """Shift to the left and pad."""
-  pad_widths = [(0, 0)] * len(x.shape)
-  pad_widths[axis] = (0, 1)
-  slices = [
-      slice(None),
-  ] * len(x.shape)
-  slices[axis] = slice(1, None)
-  padded = np.pad(x, pad_widths, mode="constant", constant_values=x.dtype.type(pad_id))
-  return padded[tuple(slices)]
+  """Shift to the left and pad, returning a C-contiguous array.
+
+  Grain's shared-memory transfer skips non-C-contiguous arrays and falls back
+  to pickling them through the ``multiprocessing.Queue`` OS pipe (64 KiB on
+  Linux). Allocating a C-contiguous output directly avoids extra copies and
+  ensures shifted ``targets`` batches use shared memory.
+  """
+  result = np.empty(x.shape, dtype=x.dtype, order="C")
+  if x.shape[axis] == 0:
+    return result
+  src_slices = [slice(None)] * x.ndim
+  dst_slices = [slice(None)] * x.ndim
+  pad_slices = [slice(None)] * x.ndim
+  src_slices[axis] = slice(1, None)
+  dst_slices[axis] = slice(None, -1)
+  pad_slices[axis] = -1
+  result[tuple(dst_slices)] = x[tuple(src_slices)]
+  result[tuple(pad_slices)] = x.dtype.type(pad_id)
+  return result
 
 
 def shift_and_refine(x, ignored_ids, axis=1):
@@ -1697,7 +1892,7 @@ class ComputeQwen3OmniPositions(grain.MapTransform):
     # Call the standalone get_rope_index function from multimodal_utils
     from maxtext.multimodal import processor_qwen3_omni  # pylint: disable=import-outside-toplevel
 
-    # TODO(jfacevedo/hengtaoguo): Now get_rope_index is Qwen3-Omni specific. We should generalize it for other models
+    # TODO: Now get_rope_index is Qwen3-Omni specific. We should generalize it for other models
     position_ids, mrope_position_deltas = processor_qwen3_omni.get_rope_index(
         input_ids=input_ids,
         image_grid_thw=image_grid_thw,
@@ -1755,6 +1950,18 @@ def get_all_replicas_batch_size(config, batch_size: int) -> int:
   return batch_size * get_data_replica(config)[1]
 
 
+def get_loading_host_shard(process_indices: list[int], shard_offset: int = 0, shards_per_host: int = 1):
+  """Returns `(host_shard_index, host_shard_count)` of this process among the processes that load real data.
+
+  Loading host `h` (its position in `process_indices`) owns host shards `shard_offset * num_hosts + h` for
+  `shard_offset < shards_per_host`. Unlike `get_dataloading_shard`, the result does not split a host shard among
+  data replicas. When every process loads data and `shards_per_host == 1`, it is
+  `(jax.process_index(), jax.process_count())`.
+  """
+  num_hosts = len(process_indices)
+  return shard_offset * num_hosts + process_indices.index(jax.process_index()), num_hosts * shards_per_host
+
+
 def get_dataloading_shard(config, process_indices: list[int], shard_offset: int = 0, shards_per_host: int = 1):
   """Returns `(shard_index, shard_count)` of the data this process and data replica should load.
 
@@ -1764,6 +1971,5 @@ def get_dataloading_shard(config, process_indices: list[int], shard_offset: int 
   `shard_count` shards must scale the replica's batch with `get_all_replicas_batch_size`.
   """
   replica_index, num_replicas = get_data_replica(config)
-  num_hosts = len(process_indices)
-  host_shard = shard_offset * num_hosts + process_indices.index(jax.process_index())
-  return host_shard * num_replicas + replica_index, num_hosts * shards_per_host * num_replicas
+  host_shard, host_shard_count = get_loading_host_shard(process_indices, shard_offset, shards_per_host)
+  return host_shard * num_replicas + replica_index, host_shard_count * num_replicas

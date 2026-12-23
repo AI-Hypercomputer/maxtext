@@ -17,13 +17,16 @@
 import unittest
 from unittest import mock
 
+from absl.testing import parameterized
+
 import jax
 import jax.numpy as jnp
 
 from maxtext.kernels.ragged import ragged_gather_reduce_v2
+from maxtext.kernels.ragged import ragged_sort
 
 
-class RaggedGatherReduceSpmemCapTest(unittest.TestCase):
+class RaggedGatherReduceSpmemCapTest(parameterized.TestCase):
   """Verifies large-input col_chunk_size caps and col_size divisibility invariants."""
 
   def test_small_and_boundary_inputs_leave_col_chunk_size_unchanged(self):
@@ -115,6 +118,44 @@ class RaggedGatherReduceSpmemCapTest(unittest.TestCase):
     self.assertEqual(len(captured_cfgs), 1)
     self.assertEqual(captured_cfgs[0].col_chunk_size, 256)
     self.assertEqual(captured_cfgs[0].col_size % captured_cfgs[0].col_chunk_size, 0)
+
+  @parameterized.named_parameters(
+      ("bfloat16", jnp.bfloat16),
+      ("float32", jnp.float32),
+  )
+  def test_fallback_preserves_input_dtype(self, dtype):
+    """Verifies fallback ragged_gather_reduce matches SparseCore output dtype."""
+    x = jax.random.normal(jax.random.key(0), (8, 16), dtype=dtype)
+    indices = jnp.arange(16, dtype=jnp.int32) % 8
+    weights = jnp.ones((16,), dtype=jnp.float32)
+    valid = jnp.ones((16,), dtype=jnp.bool_)
+
+    out = ragged_gather_reduce_v2.ragged_gather_reduce(
+        x, indices, weights, valid, reduce_group_size=2, enforce_fallback=True
+    )
+    self.assertEqual(out.dtype, dtype)
+
+  @parameterized.named_parameters(
+      ("bfloat16", jnp.bfloat16),
+      ("float32", jnp.float32),
+  )
+  def test_a2a_ragged_sort_unsort_grad_preserves_dtype(self, dtype):
+    """Verifies a2a_ragged_sort/unsort VJP does not fail on float32 inputs."""
+    x = jax.random.normal(jax.random.key(1), (8, 16), dtype=dtype)
+    perm = jnp.array([2, 0, 5, 1, 7, 3, 4, 6], dtype=jnp.int32)
+    inv = jnp.argsort(perm)
+    valid_end = jnp.int32(6)
+
+    def loss_fn(x_):
+      sorted_x = ragged_sort.a2a_ragged_sort(
+          x_, perm, valid_end, enforce_gather_fallback=True, enforce_gather_reduce_fallback=True
+      )
+      unsorted_x = ragged_sort.a2a_ragged_unsort(sorted_x * 2.0, inv, valid_end, enforce_gather_reduce_fallback=True)
+      return jnp.sum(unsorted_x.astype(jnp.float32))
+
+    gx = jax.jit(jax.grad(loss_fn))(x)
+    self.assertEqual(gx.dtype, dtype)
+    self.assertTrue(bool(jnp.all(jnp.isfinite(gx))))
 
 
 if __name__ == "__main__":

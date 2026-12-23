@@ -208,7 +208,7 @@ normal GKE cluster administration workflow.
 
 ### Replica resize: continuing on fewer slices
 
-The demo above waits for every slice to come back (`elastic_min_slice_count: -1`). Setting `elastic_min_slice_count` below the number of slices in the job lets training continue on the surviving slices instead (*replica resize*). The mesh is rebuilt and the train step recompiled for the live slices, and the data iterator must be grain's `ElasticIterator` (`grain_use_elastic_iterator=true`) or synthetic data, whose state is a single global position that can be restored onto a different number of hosts.
+The demo above waits for every slice to come back (`elastic_min_slice_count: -1`). Setting `elastic_min_slice_count` below the number of slices in the job lets training continue on the surviving slices instead (*replica resize*). The mesh is rebuilt and the train step recompiled for the live slices, and the data iterator must be grain's `ElasticIterator` (`grain_use_elastic_iterator=true`) or synthetic data, whose state can be restored onto a different number of hosts (see the [Grain pipeline guide](../guides/data_input_pipeline/data_input_grain.md) for packing and dataset mixtures).
 
 #### Keeping the global batch size constant
 

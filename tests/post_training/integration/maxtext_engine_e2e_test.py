@@ -26,12 +26,14 @@ from flax import struct
 import jax
 import jax.numpy as jnp
 from maxtext.configs import pyconfig
-from maxtext.training_engine import abstract_engine
+from maxtext.training_engine import engine_types
 from maxtext.training_engine import maxtext_engine
 from maxtext.utils import maxtext_utils
 from tests.utils.test_helpers import get_test_config_path
 import optax
 import pytest
+from tunix.rl.common import datatypes
+from tunix.sft import utils as sft_utils
 
 # training_engine imports tunix, so these tests need the post-training dependency bundle.
 # The engine's default staging transport is Raiden, whose synchronizer ships with the
@@ -40,7 +42,7 @@ import pytest
 # failure where it does not -- rather than passing or failing on which tunix happens to
 # be installed.
 try:
-  importlib.import_module("tunix.dist_rl.weight_sync.raiden_synchronizer")
+  importlib.import_module("tunix.rl.weight_sync.raiden_synchronizer")
   _RAIDEN_AVAILABLE = True
 except ImportError:
   _RAIDEN_AVAILABLE = False
@@ -56,7 +58,7 @@ class DummyNNXModel(nnx.Module):
 
 
 @struct.dataclass(frozen=True, kw_only=True)
-class DummyPayload(abstract_engine.TrainerPayload):
+class DummyPayload(datatypes.TrainerPayload):
   """Dummy payload for testing."""
 
   token_ids: Any = dataclasses.field(default_factory=lambda: jnp.ones((2, 2)))
@@ -80,13 +82,13 @@ class TrainingLoopRunner:
 
   def run(
       self,
-      train_dataloader: Iterator[abstract_engine.TrainerPayload],
-      eval_dataloader: Iterator[abstract_engine.TrainerPayload],
+      train_dataloader: Iterator[datatypes.TrainerPayload],
+      eval_dataloader: Iterator[datatypes.TrainerPayload],
       num_minibatches: int,
-      dummy_compile_payload: abstract_engine.TrainerPayload | None = None,
-  ) -> list[abstract_engine.MetricsBuffer]:
+      dummy_compile_payload: datatypes.TrainerPayload | None = None,
+  ) -> list[engine_types.MetricsBuffer]:
     """Executes the full training loop and returns step metric buffers."""
-    history: list[abstract_engine.MetricsBuffer] = []
+    history: list[engine_types.MetricsBuffer] = []
 
     _ = self.trainer.restore_checkpoint()
     if dummy_compile_payload is not None:
@@ -176,7 +178,7 @@ class MaxTextTrainingEngineE2ETest(absltest.TestCase):
 
     trainer_instance.with_loss_fn(
         lambda *args, **kwargs: (
-            abstract_engine.WeightedMetric(unreduced_sum=jnp.array(0.25), denominator=jnp.array(1.0)),
+            sft_utils.WeightedMetric(unreduced_sum=jnp.array(0.25), denominator=jnp.array(1.0)),
             {},
         )
     )
@@ -188,7 +190,7 @@ class MaxTextTrainingEngineE2ETest(absltest.TestCase):
         eval_interval=2,
     )
 
-    def payload_generator() -> Iterator[abstract_engine.TrainerPayload]:
+    def payload_generator() -> Iterator[datatypes.TrainerPayload]:
       while True:
         yield DummyPayload()
 
@@ -206,7 +208,7 @@ class MaxTextTrainingEngineE2ETest(absltest.TestCase):
 
     self.assertLen(history, 4)
     for metrics_buf in history:
-      self.assertIsInstance(metrics_buf, abstract_engine.MetricsBuffer)
+      self.assertIsInstance(metrics_buf, engine_types.MetricsBuffer)
     self.assertEqual(trainer_instance.train_step, 4)
 
     mock_start_trace.assert_called_once()

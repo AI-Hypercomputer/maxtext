@@ -24,12 +24,13 @@ import jax
 import jax.numpy as jnp
 from maxtext.configs import pyconfig
 from maxtext.configs import types
-from maxtext.training_engine import abstract_engine
 from maxtext.training_engine import maxtext_engine
 from maxtext.training_engine import micro_step_profiler
 from maxtext.utils import maxtext_utils
 import pytest
 from tests.utils.test_helpers import get_test_config_path
+from tunix.rl.common import datatypes
+from tunix.sft import utils as sft_utils
 
 pytestmark = [pytest.mark.post_training]
 
@@ -65,7 +66,7 @@ def _mesh(cfg: pyconfig.HyperParameters) -> jax.sharding.Mesh:
 
 
 @struct.dataclass(frozen=True, kw_only=True)
-class DummyPayload(abstract_engine.TrainerPayload):
+class DummyPayload(datatypes.TrainerPayload):
   token_ids: Any = dataclasses.field(default_factory=lambda: jnp.ones((2, 2)))
   token_mask: Any = dataclasses.field(default_factory=lambda: jnp.ones((2, 2)))
 
@@ -75,7 +76,7 @@ def _engine(cfg: pyconfig.HyperParameters, mesh: jax.sharding.Mesh) -> maxtext_e
   engine = maxtext_engine.MaxTextTrainingEngine(cfg, mesh=mesh)
   return engine.with_loss_fn(
       lambda *args, **kwargs: (
-          abstract_engine.WeightedMetric(unreduced_sum=jnp.array(0.25), denominator=jnp.array(1.0)),
+          sft_utils.WeightedMetric(unreduced_sum=jnp.array(0.25), denominator=jnp.array(1.0)),
           {},
       )
   )

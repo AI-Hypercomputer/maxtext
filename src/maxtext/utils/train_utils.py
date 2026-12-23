@@ -67,8 +67,9 @@ def prepare_before_run_start(
 
   if config.warm_input_reshard_before_run_start:
     # The loader builds each host batch as a global array sharded over all mesh axes
-    # (multihost_dataloading._form_global_array) and then device_puts it to the input sharding, which compiles a
-    # reshard program on first use. Warm that path with an all-zero synthetic batch (no training data).
+    # (multihost_dataloading._form_global_array) and then places it with sharding.device_put_batch, which on one host
+    # compiles an on-device reshard program on first use. Warm that path with an all-zero synthetic batch (no training
+    # data).
     t = time.perf_counter()
     local_rows = config.global_batch_size_to_load // jax.process_count()
 
@@ -76,15 +77,17 @@ def prepare_before_run_start(
       local = np.zeros((local_rows,) + tuple(leaf.shape[1:]), dtype=leaf.dtype)
       return multihost_dataloading._form_global_array((), local, mesh)  # pylint: disable=protected-access
 
-    warm = jax.device_put(jax.tree.map(_synthetic_global, shaped_batch), data_loader.input_data_shardings)
+    warm_shardings = sharding.get_input_batch_sharding(config, data_loader.input_data_shardings, shaped_batch.keys())
+    warm = sharding.device_put_batch(jax.tree.map(_synthetic_global, shaped_batch), warm_shardings)
     jax.block_until_ready(warm)
     del warm
     timings.append(f"input reshard warm {time.perf_counter() - t:.3f} s")
 
   if config.warm_eval_input_reshard_before_run_start and shaped_eval_batch is not None:
     # The eval loop forms each host batch as a global array over all mesh axes
-    # (MultiHostDataLoadIterator._get_next_batch_sharded -> _form_global_array) and then device_puts it to the eval
-    # input sharding (train.py eval loop). Warm that path with an all-zero synthetic eval batch (no eval data).
+    # (MultiHostDataLoadIterator._get_next_batch_sharded -> _form_global_array) and then places it with
+    # sharding.device_put_batch on the eval input sharding (train.py eval loop). Warm that path with an all-zero synthetic
+    # eval batch (no eval data).
     t = time.perf_counter()
     local_rows_eval = config.global_batch_size_to_load_eval // jax.process_count()
 
@@ -92,8 +95,12 @@ def prepare_before_run_start(
       local = np.zeros((local_rows_eval,) + tuple(leaf.shape[1:]), dtype=leaf.dtype)
       return multihost_dataloading._form_global_array((), local, mesh)  # pylint: disable=protected-access
 
-    eval_input_sharding = sharding.get_input_data_sharding(config, mesh, rules=config.logical_axis_rules_for_eval)
-    warm_eval = jax.device_put(jax.tree.map(_synthetic_global_eval, shaped_eval_batch), eval_input_sharding)
+    eval_input_sharding = sharding.get_input_batch_sharding(
+        config,
+        sharding.get_input_data_sharding(config, mesh, rules=config.logical_axis_rules_for_eval),
+        shaped_eval_batch.keys(),
+    )
+    warm_eval = sharding.device_put_batch(jax.tree.map(_synthetic_global_eval, shaped_eval_batch), eval_input_sharding)
     jax.block_until_ready(warm_eval)
     del warm_eval
     timings.append(f"eval input reshard warm {time.perf_counter() - t:.3f} s")
@@ -154,6 +161,18 @@ def start_eval_cache_prefill(eval_data_iterator):
   thread = threading.Thread(target=_run, name="eval_cache_prefill", daemon=True)
   thread.start()
   return thread
+
+
+def get_first_step_from_state(state) -> int:
+  """Returns the 0-indexed starting step from an NNX, nnx.State, dict, or DiLoCo state."""
+  if hasattr(state, "inner_state"):  # DiLoCoTrainState (NNX DiLoCo)
+    step_node = state.step
+  elif isinstance(state, dict) or (isinstance(state, nnx.State) and "optimizer" in state):
+    step_node = state["optimizer"]["step"]
+  else:
+    step_node = state.optimizer.step
+  step_val = step_node.get_value() if hasattr(step_node, "get_value") else step_node
+  return int(step_val)
 
 
 def create_training_optimizer(config, model, mesh=None):
@@ -232,11 +251,36 @@ def create_checkpoint_manager(config, mesh, init_state_fn):
   return checkpoint_manager
 
 
-def jit_train_step(config, model, state, state_mesh_shardings, data_sharding, train_step, params_shardings, mesh=None):
+def _jit_batch_sharding(config, data_sharding):
+  """Returns `None` for unserialized DS4.1 multimodal jit steps unless a dict sharding is provided.
+
+  DS4.1 multimodal batches arrive already sharded per key by DataLoader,
+  SyntheticDataIterator, warmup, or get_shaped_batch, and their keys vary across
+  text-only, multimodal, image_masks, and router-replay steps. Letting jax.jit
+  inherit per-array shardings avoids a fixed 7-key pytree structure check on
+  `in_shardings[1]` while preserving `data_sharding` for serialized AOT loads.
+  """
+  if config.compiled_trainstep_file == "" and sharding.is_ds41_multimodal(config) and not isinstance(data_sharding, dict):
+    return None
+  return data_sharding
+
+
+def jit_train_step(
+    config,
+    model,
+    state,
+    state_mesh_shardings,
+    data_sharding,
+    train_step,
+    params_shardings,
+    mesh=None,
+):
   """Returns a JIT-compiled train step function, which is loaded from a file if specified in the config."""
+  batch_data_sharding = _jit_batch_sharding(config, data_sharding)
   if config.enable_diloco:
     functional_train = train_step
-    in_shardings = (state_mesh_shardings, data_sharding, None)  # State, batch, rng
+    batch_sharding = sharding.get_input_batch_sharding(config, batch_data_sharding)
+    in_shardings = (state_mesh_shardings, batch_sharding, None)  # State, batch, rng
     out_shardings = (state_mesh_shardings, None)  # State, metrics
     static_argnums = ()  # We partial out the static argnums of model and config
     donate_argnums = 0  # This is the index of the state - we allow the compiler to make use of this memory.
@@ -248,7 +292,12 @@ def jit_train_step(config, model, state, state_mesh_shardings, data_sharding, tr
         static_argnums,
         donate_argnums,
     ) = maxtext_utils.get_functional_train_with_signature(
-        train_step, data_sharding, state_mesh_shardings, model, config, params_shardings
+        train_step,
+        batch_data_sharding,
+        state_mesh_shardings,
+        model,
+        config,
+        params_shardings,
     )
 
   # Define the compilation of functional_train, either by loading the compiled version or wrapping a new one in a jit
@@ -258,9 +307,16 @@ def jit_train_step(config, model, state, state_mesh_shardings, data_sharding, tr
     execution_mesh = mesh if mesh is not None else model.mesh
     execution_devices = execution_mesh.devices.flatten().tolist()
     # Need to pass train signature and state to determine i/o shapes of train_state for now.
-    with jax.set_mesh(execution_mesh), logical_axis_rules(config.logical_axis_rules):
+    with (
+        jax.set_mesh(execution_mesh),
+        logical_axis_rules(config.logical_axis_rules),
+    ):
       p_train_step = maxtext_utils.load_compiled(
-          config, functional_train, state, execution_devices, data_sharding=data_sharding
+          config,
+          functional_train,
+          state,
+          execution_devices,
+          data_sharding=data_sharding,
       )
     max_logging.log("Loaded compiled function!")
   else:
@@ -271,6 +327,9 @@ def jit_train_step(config, model, state, state_mesh_shardings, data_sharding, tr
         out_shardings=out_shardings,
         static_argnums=static_argnums,
         donate_argnums=donate_argnums,
+        # Keep overwritten state leaves (e.g. Qwix FP8 statistics) eligible for donation.
+        # Pruning their unused inputs forces fresh output buffers and can fragment device memory.
+        keep_unused=True,
         compiler_options=compiler_options or None,
     )
 
@@ -279,13 +338,16 @@ def jit_train_step(config, model, state, state_mesh_shardings, data_sharding, tr
 
 def jit_eval_step(config, model, state_mesh_shardings, data_sharding, eval_step):
   """Returns a JIT-compiled eval step function."""
+  batch_data_sharding = _jit_batch_sharding(config, data_sharding)
   (
       functional_eval,
       in_shardings,
       out_shardings,
       static_argnums,
       donate_argnums,
-  ) = maxtext_utils.get_functional_eval_with_signature(eval_step, data_sharding, state_mesh_shardings, model, config)
+  ) = maxtext_utils.get_functional_eval_with_signature(
+      eval_step, batch_data_sharding, state_mesh_shardings, model, config
+  )
 
   p_eval_step = None
   if config.compiled_trainstep_file == "":
@@ -306,7 +368,26 @@ def aot_compile_step(p_step, lower_args, compiler_options=None, prefix=""):
   """Lowers and compiles p_step ahead of time (warms the executable cache) and prints its memory stats."""
   jit_compiler_options = getattr(getattr(p_step, "_jit_info", None), "compiler_options_kvs", ())
   compile_options = None if (not compiler_options or jit_compiler_options) else compiler_options
-  compiled = p_step.lower(*lower_args).compile(compiler_options=compile_options)
+  lowered = p_step.lower(*lower_args)
+  cur_mesh = jax.sharding.get_abstract_mesh()
+  explicit_axes = tuple(
+      name
+      for name, axis_type in zip(cur_mesh.axis_names, cur_mesh.axis_types)
+      if axis_type == jax.sharding.AxisType.Explicit
+  )
+  if explicit_axes:
+    # Lowering already captured explicit shardings. During compile(), JAX runs `custom_partitioning`
+    # callbacks (e.g. Transformer Engine fused attention) under the ambient abstract mesh; leaving
+    # Explicit axes active wraps callback ops in `Sharding` custom calls that survive past SPMD and
+    # fail at codegen. Relax only Explicit axes to Auto while keeping `axis_names` intact (TE reads
+    # `get_abstract_mesh().axis_names`). Lazy compiles bypassing `aot_compile_step` (such as
+    # `jax_enable_pgle=True` or direct `jax.jit` calls inside `jax.set_mesh(explicit_mesh)`) are not
+    # covered here.
+    auto_mesh = cur_mesh.update_axis_types({name: jax.sharding.AxisType.Auto for name in explicit_axes})
+    with jax.sharding.use_abstract_mesh(auto_mesh):
+      compiled = lowered.compile(compiler_options=compile_options)
+  else:
+    compiled = lowered.compile(compiler_options=compile_options)
   max_utils.print_compiled_memory_stats(compiled.memory_analysis(), prefix=prefix)
   return compiled
 
@@ -330,12 +411,22 @@ def jit_train_and_eval_step(
           f"enable_diloco requires state_mesh_shardings to be a DiLoCoTrainState, got {type(state_mesh_shardings)}."
       )
     train_step = diloco.build_diloco_train_step(
-        config, train_step_partial, mesh=mesh, outer_params_shardings=state_mesh_shardings.params
+        config,
+        train_step_partial,
+        mesh=mesh,
+        outer_params_shardings=state_mesh_shardings.params,
     )
   data_sharding_for_train = sharding.get_input_data_sharding(config, mesh, rules=config.logical_axis_rules)
   data_sharding_for_eval = sharding.get_input_data_sharding(config, mesh, rules=config.logical_axis_rules_for_eval)
   p_train_step = jit_train_step(
-      config, model, state, state_mesh_shardings, data_sharding_for_train, train_step, params_shardings, mesh=mesh
+      config,
+      model,
+      state,
+      state_mesh_shardings,
+      data_sharding_for_train,
+      train_step,
+      params_shardings,
+      mesh=mesh,
   )
   p_eval_step = None
   if eval_data_iterator:
@@ -404,7 +495,9 @@ def setup_train_loop(config, recorder, devices=None, elastic_retry_cache=None, m
       # Build the mesh, or take the one from the previous elastic attempt if it ran on the same slices.
       # `elastic_retry_cache` is None outside elastic training, in which case the mesh is simply built.
       mesh = elastic_utils.get_or_build(
-          elastic_retry_cache, "mesh", functools.partial(maxtext_utils.get_mesh_from_config, config, devices)
+          elastic_retry_cache,
+          "mesh",
+          functools.partial(maxtext_utils.get_mesh_from_config, config, devices),
       )
     context_parallel_size = mesh.shape.get(config.context_sharding, 1)
     # Create abstract NNX model. Like the mesh, it is reused across elastic attempts on the same slices: it holds
@@ -424,7 +517,12 @@ def setup_train_loop(config, recorder, devices=None, elastic_retry_cache=None, m
           if getattr(getattr(config, "lora", None), "enable_lora", False)
           else nnx.Param
       )
-      optimizer = nnx.Optimizer(model, tx, wrt=wrt)
+      if bool(getattr(config, "selective_host_offload", False)):
+        from maxtext.m3.infra import offload as m3_offload  # pylint: disable=import-outside-toplevel
+
+        optimizer = m3_offload.make_optimizer(model, tx, config, wrt=wrt)
+      else:
+        optimizer = nnx.Optimizer(model, tx, wrt=wrt)
       return train_state_nnx.TrainStateNNX(model, optimizer)
 
     init_state_fn = create_train_state_fn
@@ -436,11 +534,15 @@ def setup_train_loop(config, recorder, devices=None, elastic_retry_cache=None, m
 
   with maybe_record_goodput(recorder, GoodputEvent.TRAINING_PREPARATION):
     data_iterator, eval_data_iterator = create_data_iterator(config, mesh)
-    rampup_manager = create_rampup_manager(config, checkpoint_manager)
     # Validate context parallelism with packing configuration
     context_parallel_strategy = config.context_parallel_strategy.lower()
     if context_parallel_size > 1 and config.packing:
-      if context_parallel_strategy not in ("all_gather", "ring", "ulysses", "usp"):
+      if context_parallel_strategy not in (
+          "all_gather",
+          "ring",
+          "ulysses",
+          "usp",
+      ):
         raise ValueError(
             "Context parallelism with sequence packing supports context_parallel_strategy='all_gather', 'ring', "
             "'ulysses', or 'usp'."
@@ -452,28 +554,6 @@ def setup_train_loop(config, recorder, devices=None, elastic_retry_cache=None, m
       ):
         raise ValueError("Packing is only supported for load balanced ring attention with context parallelism for GPU.")
 
-    # Apply reordering wrapper to data iterators if context parallelism is enabled.
-    # `reordered_cp_size` is the single source of truth for the permutation the
-    # batch carries; consumers that assume it (the LoadBalanced* Splash masks,
-    # MTP's shift-by-one) read the same helper rather than re-deriving it.
-    data_iterator_for_loader = data_iterator
-    reorder_cp_size = max_utils.reordered_cp_size(config, mesh)
-    with jax.set_mesh(mesh):
-      if reorder_cp_size > 1:
-        # Determine load balancing reorder strategy (resolves AUTO).
-        reorder_strategy = max_utils.resolve_reorder_strategy(config)
-        reorder_fn = maxtext_utils.get_reorder_callable(
-            reorder_cp_size, config.shard_mode, reorder_strategy, config.hardware
-        )
-        # data_iterator itself stays unwrapped because checkpointing dispatches on
-        # its concrete type; only batch consumers receive the reordered view.
-        data_iterator_for_loader = _reorder_data_iterator_for_loader(reorder_fn, data_iterator)
-        if eval_data_iterator:
-          eval_data_iterator = _ReorderedDataIterator(reorder_fn, eval_data_iterator)
-
-    # Create data_loader AFTER reordering wrapper is applied
-    data_loader = create_dataloader(config, mesh, data_iterator_for_loader, recorder, rampup_manager)
-
     shaped_batch = maxtext_utils.get_shaped_batch(config)
     max_utils.maybe_bootstrap_te_moe(config, mesh, shaped_batch)
 
@@ -483,8 +563,13 @@ def setup_train_loop(config, recorder, devices=None, elastic_retry_cache=None, m
       snapshotter = None
     else:
       snapshotter = elastic_retry_cache.snapshotter
-    state, _, state_mesh_shardings, data_iterator, _ = maxtext_utils.setup_training_state(
-        data_iterator, config, mesh, checkpoint_manager, init_state_fn, snapshotter=snapshotter
+    state, _, state_mesh_shardings, data_iterator, was_restored = maxtext_utils.setup_training_state(
+        data_iterator,
+        config,
+        mesh,
+        checkpoint_manager,
+        init_state_fn,
+        snapshotter=snapshotter,
     )
     if getattr(getattr(config, "lora", None), "enable_lora", False) and getattr(config.lora, "lora_restore_path", None):
       # Restore standalone LoRA adapter weights onto the base model state after initialization.
@@ -544,7 +629,37 @@ def setup_train_loop(config, recorder, devices=None, elastic_retry_cache=None, m
             ),
         )
 
-    # TODO(aireenmei, hengtaoguo): support sharding in vit for multimodal
+    # Apply reordering wrapper to data iterators if context parallelism is enabled.
+    # `reordered_cp_size` is the single source of truth for the permutation the
+    # batch carries; consumers that assume it (the LoadBalanced* Splash masks,
+    # MTP's shift-by-one) read the same helper rather than re-deriving it.
+    data_iterator_for_loader = data_iterator
+    reorder_cp_size = max_utils.reordered_cp_size(config, mesh)
+    with jax.set_mesh(mesh):
+      if reorder_cp_size > 1:
+        # Determine load balancing reorder strategy (resolves AUTO).
+        reorder_strategy = max_utils.resolve_reorder_strategy(config)
+        reorder_fn = maxtext_utils.get_reorder_callable(
+            reorder_cp_size,
+            config.shard_mode,
+            reorder_strategy,
+            config.hardware,
+        )
+        # data_iterator itself stays unwrapped because checkpointing dispatches on
+        # its concrete type; only batch consumers receive the reordered view.
+        data_iterator_for_loader = _reorder_data_iterator_for_loader(reorder_fn, data_iterator)
+        if eval_data_iterator:
+          eval_data_iterator = _ReorderedDataIterator(reorder_fn, eval_data_iterator)
+
+    # Reconcile rampup batch manager against the restored training step (covering
+    # external `load_full_state_path` restores where `checkpoint_manager` is empty).
+    completed_steps = get_first_step_from_state(state) if config.enable_rampup_batch_size else 0
+    rampup_manager = create_rampup_manager(config, completed_steps)
+
+    # Create data_loader AFTER reordering wrapper and rampup reconciliation are applied
+    data_loader = create_dataloader(config, mesh, data_iterator_for_loader, recorder, rampup_manager)
+
+    # TODO: support sharding in vit for multimodal
     if not config.using_pipeline_parallelism and not config.use_multimodal:
       # The vocab tensor(s) of shape [vocab, embed] (and transpose) are not sharded by stage
       sharding.assert_params_sufficiently_sharded(state_params, mesh, config.sharding_tolerance)
@@ -556,16 +671,28 @@ def setup_train_loop(config, recorder, devices=None, elastic_retry_cache=None, m
       logical_annotations_params = None
 
       max_utils.print_non_trivial_mesh_axis(model.mesh)  # pyrefly: ignore[missing-attribute]
-      maxtext_utils.print_shardings_params(state_params, state_mesh_shardings_params, mesh, logical_annotations_params)
+      maxtext_utils.print_shardings_params(
+          state_params,
+          state_mesh_shardings_params,
+          mesh,
+          logical_annotations_params,
+      )
 
   if config.enable_diloco:
     # Don't merge the DiLoCoTrainState into the plain-model graphdef. The inner
     # train step needs that graphdef as jit_model; the wrapper passes through as state.
     train_state = state
+    if was_restored:  # pyrefly: ignore[unbound-name]
+      # DiLoCo keeps the global weights outside the model; the hook gets a copy of the abstract model that holds them.
+      restored_model = nnx.clone(model)  # pyrefly: ignore[unbound-name]
+      nnx.update(restored_model, state.params)
+      model_creation_utils.validate_loaded_weights(restored_model)
     model = state_graphdef  # pyrefly: ignore[unbound-name]
   else:
     train_state = nnx.merge(state_graphdef, state)  # pyrefly: ignore[unbound-name]
     model = train_state.model
+    if was_restored:  # pyrefly: ignore[unbound-name]
+      model_creation_utils.validate_loaded_weights(model)
 
   return (
       init_rng,
@@ -602,10 +729,11 @@ def validate_train_config(config):
         " use other quantization or set gradient_accumulation_steps to 1"
     )
 
-  if config.packing and config.dataset_type == "synthetic":
+  if config.packing and config.dataset_type == "synthetic" and config.max_segments_per_seq < 2:
     max_logging.log(
-        "WARNING: Sequence packing is essentially ignored for synthetic data. "
-        "Please use a real dataset to use sequence packing."
+        "WARNING: Sequence packing is essentially ignored for synthetic data when "
+        "max_segments_per_seq < 2. Set max_segments_per_seq >= 2 or use a real "
+        "dataset to use sequence packing."
     )
 
 
@@ -644,7 +772,21 @@ def maybe_apply_dcn_throttling(config):
 
   max_logging.log(f"Applying tc egress limit of {rate} (burst: {burst}, latency: {latency}) on {interface}...")
   try:
-    cmd = ["tc", "qdisc", "add", "dev", interface, "root", "tbf", "rate", rate, "burst", burst, "latency", latency]
+    cmd = [
+        "tc",
+        "qdisc",
+        "add",
+        "dev",
+        interface,
+        "root",
+        "tbf",
+        "rate",
+        rate,
+        "burst",
+        burst,
+        "latency",
+        latency,
+    ]
     subprocess.run(cmd, check=True)
     max_logging.log("DCN Bandwidth throttling applied successfully.")
   except Exception as e:  # pylint: disable=broad-exception-caught

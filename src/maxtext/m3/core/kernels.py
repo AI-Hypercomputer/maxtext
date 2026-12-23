@@ -28,6 +28,10 @@ on `Auto` mesh axes inside `jax.jit` and `ScannedLayers`. Because
 them as static module attributes across `nnx.split`, `nnx.merge`, `jax.jit`,
 and layer scan transforms.
 
+vLLM serving (`attention` in `PAGED_ATTENTION_MODES`) resolves a
+`PagedAttentionKernel` through the same `attention_from_config`; models call
+it with the external paged KV cache the runner owns.
+
 Note: `KernelBackend.TOKAMAX` (`"tokamax"`) routes to upstream
 `tokamax.dot_product_attention`, whereas `KernelBackend.SPLASH` (`"splash"`) bridges
 `maxtext.kernels.tokamax_splash_attention` for `tpu7x` `SEQ_MINOR`, `max_logit_value`,
@@ -35,11 +39,16 @@ and 2x GQA head stacking until those experimental `_src` features are exposed in
 PyPI `tokamax`'s public API.
 """
 
+import contextlib
 import dataclasses
 import enum
 import functools
 import importlib
+import inspect
+import logging
 import math
+import os
+import re
 import sys
 from typing import Any, Literal
 
@@ -50,7 +59,13 @@ import numpy as np
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 
-from maxtext.m3.core.sharding import DefaultSharding, MeshAxes, Sharding, TensorType
+from maxtext.m3.core.sharding import (
+    PAGED_ATTENTION_MODES,
+    DefaultSharding,
+    MeshAxes,
+    Sharding,
+    TensorType,
+)
 
 
 class KernelBackend(enum.StrEnum):
@@ -67,7 +82,9 @@ VALID_KERNEL_BACKENDS: tuple[str, ...] = tuple(b.value for b in KernelBackend)
 AttentionBackend = Literal["auto", "jax", "xla", "tokamax", "splash", "cudnn"] | KernelBackend
 
 _SPLASH_TILE_ALIGNMENT = 128
-_VALID_ATTENTION_MODES = ("dot_product", "flash", "autoselected", "cudnn_flash_te") + VALID_KERNEL_BACKENDS + ("xla",)
+_VALID_ATTENTION_MODES = (
+    ("dot_product", "flash", "autoselected", "cudnn_flash_te") + VALID_KERNEL_BACKENDS + ("xla",) + PAGED_ATTENTION_MODES
+)
 _VALID_ATTENTION_TYPES = ("global", "local_sliding", "mla")
 _VALID_QKV_LAYOUTS = ("HEAD_DIM_MINOR", "SEQ_MINOR")
 _LEGACY_BACKEND_ALIASES: dict[str, KernelBackend] = {
@@ -88,11 +105,49 @@ def _cfg_attr(source: Any, name: str, default: Any = None) -> Any:
   return default if val is None else val
 
 
-@functools.lru_cache(maxsize=1)
-def _import_splash() -> tuple[Any, Any, type[Any]]:
-  """Lazily imports Tokamax Pallas Splash attention modules and builds `_StackedGQAMask`."""
-  from maxtext.kernels.tokamax_splash_attention import splash_attention_kernel as mtk_splash  # pylint: disable=import-outside-toplevel
-  from maxtext.kernels.tokamax_splash_attention import splash_attention_mask as mtk_mask  # pylint: disable=import-outside-toplevel
+_logger = logging.getLogger(__name__)
+_LOGGED_KERNEL_DISPATCHES: set[str] = set()
+
+_ROOT_PKG = (__package__ or __name__.rpartition(".")[0]).rsplit(".m3.", 1)[0]
+_UPSTREAM_SPLASH_KERNEL_MOD = "tokamax._src.ops.splash_attention.splash_attention_kernel"
+_UPSTREAM_SPLASH_MASK_MOD = "tokamax._src.ops.splash_attention.splash_attention_mask"
+_VENDORED_SPLASH_KERNEL_MOD = f"{_ROOT_PKG}.kernels.tokamax_splash_attention.splash_attention_kernel"
+_VENDORED_SPLASH_MASK_MOD = f"{_ROOT_PKG}.kernels.tokamax_splash_attention.splash_attention_mask"
+
+_UPSTREAM_SPLASH_GUARD_MODS = (
+    "tokamax",
+    "tokamax._src.ops.splash_attention",
+    _UPSTREAM_SPLASH_KERNEL_MOD,
+    _UPSTREAM_SPLASH_MASK_MOD,
+)
+_VENDORED_SPLASH_GUARD_MODS = (
+    f"{_ROOT_PKG}.kernels.tokamax_splash_attention",
+    _VENDORED_SPLASH_KERNEL_MOD,
+    _VENDORED_SPLASH_MASK_MOD,
+    "maxtext.kernels.tokamax_splash_attention",
+    "maxtext.kernels.tokamax_splash_attention.splash_attention_kernel",
+    "maxtext.kernels.tokamax_splash_attention.splash_attention_mask",
+)
+
+
+def log_kernel_dispatch(key: str, message: str) -> None:
+  """Logs a resolved kernel backend once per process at trace time."""
+  if key not in _LOGGED_KERNEL_DISPATCHES:
+    _LOGGED_KERNEL_DISPATCHES.add(key)
+    _logger.info("[m3.kernels] %s", message)
+
+
+_log_kernel_dispatch = log_kernel_dispatch
+
+
+def _any_module_disabled(mod_names: tuple[str, ...]) -> bool:
+  """Returns True if any module name in `mod_names` is explicitly disabled via `sys.modules[name] = None`."""
+  return any(name in sys.modules and sys.modules[name] is None for name in mod_names)
+
+
+@functools.lru_cache(maxsize=4)
+def _build_stacked_gqa_mask_cls(mtk_mask: Any) -> type[Any]:
+  """Constructs and caches `_StackedGQAMask` bound to a specific Splash mask module."""
 
   class _StackedGQAMask(mtk_mask._ComputableMask):  # pylint: disable=protected-access
     """Computable mask for 2x query-head sequence folding (`q_idx // group_size` token mapping)."""
@@ -151,7 +206,57 @@ def _import_splash() -> tuple[Any, Any, type[Any]]:
           )
       )
 
-  return mtk_splash, mtk_mask, _StackedGQAMask
+  return _StackedGQAMask
+
+
+def _import_splash_pair() -> tuple[Any, Any, bool]:
+  """Imports Splash `(kernel_mod, mask_mod, is_upstream)`, preferring upstream Tokamax."""
+  if not _any_module_disabled(_UPSTREAM_SPLASH_GUARD_MODS):
+    try:
+      mtk_splash = importlib.import_module(_UPSTREAM_SPLASH_KERNEL_MOD)
+      mtk_mask = importlib.import_module(_UPSTREAM_SPLASH_MASK_MOD)
+      _log_kernel_dispatch("splash_upstream", f"Splash Attention resolved to upstream {_UPSTREAM_SPLASH_KERNEL_MOD}")
+      return mtk_splash, mtk_mask, True
+    except ImportError:
+      pass
+  if _any_module_disabled(_VENDORED_SPLASH_GUARD_MODS):
+    raise ImportError("Tokamax Splash attention modules are disabled in sys.modules.")
+  mtk_splash = importlib.import_module(_VENDORED_SPLASH_KERNEL_MOD)
+  mtk_mask = importlib.import_module(_VENDORED_SPLASH_MASK_MOD)
+  _log_kernel_dispatch("splash_vendored", f"Splash Attention fell back to vendored {_VENDORED_SPLASH_KERNEL_MOD}")
+  return mtk_splash, mtk_mask, False
+
+
+def _import_splash() -> tuple[Any, Any, type[Any]]:
+  """Lazily imports Tokamax Pallas Splash attention modules and builds `_StackedGQAMask`."""
+  mtk_splash, mtk_mask, _ = _import_splash_pair()
+  return mtk_splash, mtk_mask, _build_stacked_gqa_mask_cls(mtk_mask)
+
+
+def splash_modules() -> tuple[Any, Any]:
+  """Returns the active `(splash_attention_kernel, splash_attention_mask)` modules, preferring upstream Tokamax."""
+  mtk_splash, mtk_mask, _ = _import_splash_pair()
+  return mtk_splash, mtk_mask
+
+
+def splash_is_upstream() -> bool:
+  """Returns True when `splash_modules()` resolves to upstream `tokamax._src.ops.splash_attention`."""
+  try:
+    _, _, is_upstream = _import_splash_pair()
+    return is_upstream
+  except ImportError:
+    return False
+
+
+def largest_splash_block(seq_len: int, max_block: int = 512) -> int:
+  """Returns the largest 128-aligned block size <= `max_block` that evenly divides `seq_len`."""
+  if seq_len < _SPLASH_TILE_ALIGNMENT or seq_len % _SPLASH_TILE_ALIGNMENT != 0:
+    raise ValueError(f"Splash sequence length must be a positive multiple of {_SPLASH_TILE_ALIGNMENT}; got {seq_len}.")
+  cap = min(int(max_block), int(seq_len))
+  for candidate in range((cap // _SPLASH_TILE_ALIGNMENT) * _SPLASH_TILE_ALIGNMENT, 0, -_SPLASH_TILE_ALIGNMENT):
+    if seq_len % candidate == 0:
+      return candidate
+  return _SPLASH_TILE_ALIGNMENT
 
 
 def _import_tokamax(*, required: bool = False) -> Any | None:
@@ -169,15 +274,9 @@ def _import_tokamax(*, required: bool = False) -> Any | None:
 
 
 def splash_available() -> bool:
-  """Returns True when the Tokamax Splash attention package can be imported."""
-  root_pkg = (__package__ or __name__.rpartition(".")[0]).rsplit(".m3.", 1)[0]
-  splash_pkg = f"{root_pkg}.kernels.tokamax_splash_attention"
-  for suffix in ("", ".splash_attention_kernel", ".splash_attention_mask"):
-    mod_name = f"{splash_pkg}{suffix}"
-    if mod_name in sys.modules and sys.modules[mod_name] is None:
-      return False
+  """Returns True when either upstream or vendored Tokamax Splash attention can be imported."""
   try:
-    _import_splash()
+    _import_splash_pair()
     return True
   except ImportError:
     return False
@@ -186,6 +285,169 @@ def splash_available() -> bool:
 def tokamax_available() -> bool:
   """Returns True when the `tokamax` package can be imported."""
   return _import_tokamax(required=False) is not None
+
+
+def _tokamax_cross_compile_enabled() -> bool:
+  """Returns True when Tokamax cross-compilation is explicitly enabled for AOT lowering on non-TPU hosts."""
+  if not tokamax_available():
+    return False
+  try:
+    cfg = importlib.import_module("tokamax._src.config")
+    return bool(cfg.cross_compile.value)
+  except Exception:  # pylint: disable=broad-exception-caught
+    return False
+
+
+def _tokamax_tpu_op_supported(mesh: Any = None) -> bool:
+  """Returns True when Tokamax Op TPU lowering can run (TPU mesh with live TPU backend or cross_compile)."""
+  if not is_tpu_mesh(mesh):
+    return False
+  return jax.default_backend() == "tpu" or _tokamax_cross_compile_enabled()
+
+
+def _parse_tpu_generation(device_kind: str) -> int | None:
+  """Parses a TPU generation integer from a JAX `device_kind` string (e.g. 'TPU v4', 'TPU7x')."""
+  match = re.search(r"tpu[\s_-]*v?(\d+)", device_kind.lower())
+  return int(match.group(1)) if match else None
+
+
+def _tpu_generation_at_least(min_gen: int, mesh: Any = None) -> bool:
+  """Returns True when the live TPU or virtual AOT TPU mesh generation is at least `min_gen`.
+
+  On a live TPU backend, fails closed (`False` with a warning) if `pltpu.get_tpu_info()` fails.
+  On non-TPU backends (e.g. CPU AOT compilation or unit-test mocks), parses `device_kind` from the
+  active mesh when present and intentionally defaults to `True` (logging a one-time warning) when
+  the mesh carries no parseable TPU generation string so unannotated AOT meshes targeting modern
+  TPUs are not silently downgraded.
+  """
+  if jax.default_backend() == "tpu":
+    try:
+      from jax.experimental.pallas import tpu as pltpu  # pylint: disable=import-outside-toplevel
+
+      return int(pltpu.get_tpu_info().generation) >= min_gen
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      if "tpu_gen_live_query_failed" not in _LOGGED_KERNEL_DISPATCHES:
+        _LOGGED_KERNEL_DISPATCHES.add("tpu_gen_live_query_failed")
+        _logger.warning(
+            "[m3.kernels] Failed to query live TPU generation via pltpu.get_tpu_info(); assuming < %d: %s",
+            min_gen,
+            exc,
+        )
+      return False
+  active_mesh = _active_mesh_or_none(mesh)
+  if active_mesh is not None:
+    devices = active_mesh.devices if isinstance(active_mesh, jax.sharding.Mesh) else None
+    if devices is not None and getattr(devices, "size", 0) > 0:
+      sample = devices.flat[0]
+    else:
+      sample = getattr(active_mesh, "abstract_device", None)
+    kind = getattr(sample, "device_kind", None)
+    if isinstance(kind, str) and kind:
+      parsed = _parse_tpu_generation(kind)
+      if parsed is not None:
+        return parsed >= min_gen
+  warn_key = f"tpu_gen_unannotated_default_{min_gen}"
+  if warn_key not in _LOGGED_KERNEL_DISPATCHES:
+    _LOGGED_KERNEL_DISPATCHES.add(warn_key)
+    _logger.warning(
+        "[m3.kernels] Active non-TPU mesh has no parseable TPU generation; defaulting _tpu_generation_at_least(%d) to True.",
+        min_gen,
+    )
+  return True
+
+
+_REQUIRED_NATIVE_GDN_PARAMS = frozenset(
+    {
+        "query",
+        "key",
+        "value",
+        "gate",
+        "beta",
+        "initial_state",
+        "output_final_state",
+        "use_qk_l2norm",
+        "use_gate_in_kernel",
+        "use_beta_sigmoid_in_kernel",
+        "chunk_size",
+        "segment_ids",
+        "context_parallel_metadata",
+        "residual_checkpoint_name",
+        "implementation",
+    }
+)
+
+
+@functools.lru_cache(maxsize=4)
+def _native_gdn_supports_signature(gdn_fn: Any) -> bool:
+  """Returns True when `gdn_fn` matches natural-layout `tokamax.ops.gated_delta_net`."""
+  try:
+    params = inspect.signature(gdn_fn).parameters
+  except (TypeError, ValueError):
+    return False
+  if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+    return True
+  return _REQUIRED_NATIVE_GDN_PARAMS.issubset(params)
+
+
+def tokamax_gdn_available() -> bool:
+  """Returns True when upstream exposes `tokamax.ops.gated_delta_net`."""
+  if _any_module_disabled(("tokamax", "tokamax.ops", "tokamax._src.ops.kda", "tokamax._src.ops.kda.api")):
+    return False
+  tk = _import_tokamax(required=False)
+  if tk is None:
+    return False
+  gdn_fn = getattr(getattr(tk, "ops", None), "gated_delta_net", None)
+  return callable(gdn_fn) and _native_gdn_supports_signature(gdn_fn)
+
+
+def _tokamax_gdn_cp_supported() -> bool:
+  """Returns True when `tokamax_gdn` can resolve `ContextParallelMetadata` for sequence-CP."""
+  from maxtext.kernels.attention import tokamax_gdn  # pylint: disable=import-outside-toplevel
+
+  try:
+    cp_cls = tokamax_gdn._tokamax_cp_metadata_cls()  # pylint: disable=protected-access
+    params = inspect.signature(cp_cls).parameters
+  except (ImportError, TypeError, ValueError):
+    return False
+  return "cp_residual_checkpoint_name" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def tokamax_gmm_v2_available() -> bool:
+  """Returns True when upstream `tokamax.ragged_dot` exposes `mosaic_tpu_v2`."""
+  # `mosaic_tpu_v2` delegates to `tokamax._src.ops.gmm_v2`, so disabling those modules also disables it.
+  if _any_module_disabled(
+      (
+          "tokamax",
+          "tokamax._src.ops.ragged_dot",
+          "tokamax._src.ops.ragged_dot.api",
+          "tokamax._src.ops.gmm_v2",
+          "tokamax._src.ops.gmm_v2.gmm_v2",
+          "tokamax._src.ops.gmm_v2.tgmm_v2",
+      )
+  ):
+    return False
+  tk = _import_tokamax(required=False)
+  if tk is None or not hasattr(tk, "ragged_dot") or not hasattr(tk, "RaggedDotGroupSizes"):
+    return False
+  try:
+    rd_api = importlib.import_module("tokamax._src.ops.ragged_dot.api")
+    return "mosaic_tpu_v2" in getattr(rd_api, "IMPLEMENTATIONS", {})
+  except ImportError:
+    return False
+
+
+def tokamax_linear_ce_available() -> bool:
+  """Returns True when upstream `tokamax.linear_softmax_cross_entropy_loss` is importable."""
+  if _any_module_disabled(
+      (
+          "tokamax",
+          "tokamax._src.ops.linear_softmax_cross_entropy_loss",
+          "tokamax._src.ops.linear_softmax_cross_entropy_loss.api",
+      )
+  ):
+    return False
+  tk = _import_tokamax(required=False)
+  return tk is not None and hasattr(tk, "linear_softmax_cross_entropy_loss")
 
 
 def parse_kernel_backend(
@@ -653,26 +915,34 @@ class SplashConfig:
     block_kv_dkv_compute = _clamp_splash_block(
         min(self.block_kv_dkv_compute, block_kv_dkv), kv_length, "block_kv_dkv_compute"
     )
-    return mtk_splash.SplashConfig(
-        block_q=block_q,
-        block_kv=block_kv,
-        block_kv_compute=block_kv_compute,
-        block_q_dkv=block_q_dkv,
-        block_kv_dkv=block_kv_dkv,
-        block_kv_dkv_compute=block_kv_dkv_compute,
-        use_fused_bwd_kernel=True,
-        q_layout=_parse_qkv_layout(self.q_layout, "q_layout"),
-        k_layout=_parse_qkv_layout(self.k_layout, "k_layout"),
-        v_layout=_parse_qkv_layout(self.v_layout, "v_layout"),
-        residual_checkpoint_name=self.residual_checkpoint_name,
-        attn_logits_soft_cap=attn_logits_soft_cap,
-        fuse_reciprocal=self.fuse_reciprocal,
-        use_base2_exp=self.use_base2_exp,
-        max_logit_const=self.max_logit_const,
-        interpret=interpret,
-        use_experimental_scheduler=self.use_experimental_scheduler,
-        bwd_dkv_megacore=self.bwd_dkv_megacore,
-    )
+    kwargs: dict[str, Any] = {
+        "block_q": block_q,
+        "block_kv": block_kv,
+        "block_kv_compute": block_kv_compute,
+        "block_q_dkv": block_q_dkv,
+        "block_kv_dkv": block_kv_dkv,
+        "block_kv_dkv_compute": block_kv_dkv_compute,
+        "use_fused_bwd_kernel": True,
+        "q_layout": _parse_qkv_layout(self.q_layout, "q_layout"),
+        "k_layout": _parse_qkv_layout(self.k_layout, "k_layout"),
+        "v_layout": _parse_qkv_layout(self.v_layout, "v_layout"),
+        "residual_checkpoint_name": self.residual_checkpoint_name,
+        "attn_logits_soft_cap": attn_logits_soft_cap,
+        "fuse_reciprocal": self.fuse_reciprocal,
+        "use_base2_exp": self.use_base2_exp,
+        "max_logit_const": self.max_logit_const,
+        "interpret": interpret,
+        "use_experimental_scheduler": self.use_experimental_scheduler,
+        "bwd_dkv_megacore": self.bwd_dkv_megacore,
+    }
+    supported_fields = {f.name for f in dataclasses.fields(mtk_splash.SplashConfig)}
+    if self.bwd_dkv_megacore and "bwd_dkv_megacore" not in supported_fields:
+      raise ValueError(
+          "SplashConfig.bwd_dkv_megacore=True is not supported by the active Tokamax SplashConfig "
+          f"({mtk_splash.__name__})."
+      )
+    filtered_kwargs = {k: v for k, v in kwargs.items() if k in supported_fields}
+    return mtk_splash.SplashConfig(**filtered_kwargs)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -733,6 +1003,107 @@ class AttentionKernel:
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class PagedAttentionKernel:
+  """Static descriptor for ragged paged attention over an external paged KV cache, for vLLM serving.
+
+  The serving counterpart of `AttentionKernel`, resolved by the same
+  `attention_from_config` when `attention` is one of `PAGED_ATTENTION_MODES`.
+  It differs in what it is called with: vLLM hands the model one flat batch of
+  scheduled tokens from many requests, and the history each token attends to
+  lives in the paged KV cache the `tpu-inference` runner owns. The kernel
+  writes this step's keys and values into the cache and attends over each
+  request's pages, so the cache is an argument and a result rather than
+  module state (`m3/README.md`, engine invariants), and causal masking comes
+  from `attention_metadata` instead of positions or segment ids.
+
+  `mesh` is the runner's mesh, the one the model is built on: the kernel
+  shards over its axes by name (`tpu_inference` `ShardingAxisName`).
+  """
+
+  mesh: Any
+  sliding_window: int | None = None
+  attn_logits_soft_cap: float | None = None
+  use_batched_rpa: bool = False
+
+  def __post_init__(self) -> None:
+    if self.mesh is None:
+      raise ValueError("PagedAttentionKernel needs the serving mesh the model is built on; got mesh=None.")
+    if self.sliding_window is not None and int(self.sliding_window) <= 0:
+      raise ValueError(f"PagedAttentionKernel.sliding_window must be > 0 when set; got {self.sliding_window!r}.")
+    if self.attn_logits_soft_cap is not None and float(self.attn_logits_soft_cap) <= 0.0:
+      raise ValueError(
+          f"PagedAttentionKernel.attn_logits_soft_cap must be > 0 when set; got {self.attn_logits_soft_cap!r}."
+      )
+
+  def __call__(
+      self,
+      query: jax.Array,
+      key: jax.Array,
+      value: jax.Array,
+      *,
+      kv_cache: jax.Array,
+      attention_metadata: Any,
+      sinks: jax.Array | None = None,
+  ) -> tuple[jax.Array, jax.Array]:
+    """Attends `query` over the paged cache, after writing `key` and `value` into it.
+
+    Args:
+      query: `[tokens, length, heads, head_dim]`, already scaled and position-encoded.
+      key: `[tokens, length, kv_heads, head_dim]`, position-encoded.
+      value: `[tokens, length, kv_heads, head_dim]`.
+      kv_cache: This layer's paged KV cache, as allocated by the runner.
+      attention_metadata: This layer's `tpu_inference` `AttentionMetadata`
+        (`seq_lens`, `block_tables`, `query_start_loc`, `request_distribution`).
+      sinks: Optional per-head attention sinks.
+
+    Returns:
+      The attention output, shaped like `query`, and the updated cache.
+    """
+    rpa = _import_ragged_paged_attention(use_batched_rpa=self.use_batched_rpa)
+    kwargs = {} if self.attn_logits_soft_cap is None else {"attn_logits_soft_cap": self.attn_logits_soft_cap}
+    out, kv_cache = rpa(
+        self.mesh,
+        query.reshape(-1, *query.shape[2:]),
+        key.reshape(-1, *key.shape[2:]),
+        value.reshape(-1, *value.shape[2:]),
+        kv_cache,
+        attention_metadata.seq_lens,
+        attention_metadata.block_tables,
+        attention_metadata.query_start_loc,
+        attention_metadata.request_distribution,
+        sinks,
+        1.0,  # sm_scale: the model scales the query
+        self.sliding_window,
+        update_kv_cache=True,
+        **kwargs,
+    )
+    return out.reshape(query.shape), kv_cache
+
+
+def layer_attention_metadata(attention_metadata: Any, layer_idx: int) -> Any:
+  """Returns layer `layer_idx`'s metadata: `attention_metadata` itself, or its `layer.<i>` / `<i>` entry when grouped."""
+  if isinstance(attention_metadata, dict):
+    return attention_metadata.get(f"layer.{layer_idx}", attention_metadata.get(layer_idx))
+  return attention_metadata
+
+
+def _import_ragged_paged_attention(*, use_batched_rpa: bool = False) -> Any:
+  """Returns `tpu_inference`'s sharded ragged paged attention, which only a serving install has."""
+  if use_batched_rpa:
+    os.environ["USE_BATCHED_RPA_KERNEL"] = "1"
+  try:
+    # pylint: disable=import-outside-toplevel
+    # pytype: disable=import-error
+    from tpu_inference.layers.common.attention_interface import sharded_ragged_paged_attention
+  except ImportError as e:
+    raise ImportError(
+        f"attention in {PAGED_ATTENTION_MODES} runs tpu-inference's ragged paged attention kernel, which needs the "
+        "vLLM serving dependencies (see docs/install_maxtext.md, `maxtext[tpu-post-train]`)."
+    ) from e
+  return sharded_ragged_paged_attention
+
+
 XLA_ATTENTION = AttentionKernel("xla")
 JAX_ATTENTION = AttentionKernel(KernelBackend.JAX)
 AUTO_ATTENTION = AttentionKernel(KernelBackend.AUTO)
@@ -751,6 +1122,9 @@ def validate_attention_config(config: Any, *, mesh: Any = None) -> None:
   attention_mode = _cfg_attr(config, "attention", "autoselected")
   if attention_mode not in _VALID_ATTENTION_MODES:
     raise ValueError(f"m3 supports attention in {_VALID_ATTENTION_MODES}; got {attention_mode!r}.")
+  if attention_mode in PAGED_ATTENTION_MODES:
+    _validate_paged_attention_config(config, mesh=mesh)
+    return
 
   explicit_kb = _cfg_attr(config, "kernel_backend", None)
   parsed_explicit_kb = parse_kernel_backend(explicit_kb, allow_legacy_aliases=True) if explicit_kb is not None else None
@@ -854,6 +1228,66 @@ def validate_attention_config(config: Any, *, mesh: Any = None) -> None:
     SplashConfig.from_config(config, local=attention_type == "local_sliding")
 
 
+def _validate_paged_attention_config(config: Any, *, mesh: Any = None) -> None:
+  """Validates the settings ragged paged attention reads, refusing the ones it cannot honor."""
+  attention_mode = _cfg_attr(config, "attention")
+  attention_type = _cfg_attr(config, "attention_type", "global")
+  attention_type = getattr(attention_type, "value", attention_type)
+  if attention_type not in ("global", "local_sliding"):
+    raise ValueError(
+        f"attention={attention_mode!r} supports attention_type in ('global', 'local_sliding'); got {attention_type!r}."
+    )
+  if attention_type == "local_sliding":
+    _require_positive_sliding_window(config)
+  explicit_kb = _cfg_attr(config, "kernel_backend", None)
+  if explicit_kb is not None and parse_kernel_backend(explicit_kb, allow_legacy_aliases=True) != KernelBackend.AUTO:
+    raise ValueError(
+        f"attention={attention_mode!r} runs tpu-inference's ragged paged attention kernel; "
+        f"kernel_backend={explicit_kb!r} cannot be combined with it."
+    )
+  if bool(_cfg_attr(config, "sa_gqa_head_stacking", False)):
+    raise ValueError(f"sa_gqa_head_stacking=True is a Splash attention setting; got attention={attention_mode!r}.")
+  quantization = _cfg_attr(config, "quantization", "")
+  if quantization:
+    raise ValueError(f"quantization={quantization!r} is not supported with attention={attention_mode!r} in m3 yet.")
+  if mesh is not None:
+    mesh_shape = dict(mesh.shape)
+    for axis in ("dcp", "pcp"):
+      if int(mesh_shape.get(axis, 1)) > 1:
+        raise ValueError(
+            f"attention={attention_mode!r} does not implement context parallelism in m3 yet; "
+            f"got a mesh with {axis}={mesh_shape[axis]}."
+        )
+
+
+def paged_attention_from_config(
+    config: Any,
+    *,
+    mesh: Any,
+    causal: bool = True,
+    sliding_window: int | None = None,
+    attn_logits_soft_cap: float | None = None,
+) -> PagedAttentionKernel:
+  """Resolves the serving `PagedAttentionKernel` from `config` on the serving `mesh`."""
+  _validate_paged_attention_config(config, mesh=mesh)
+  if not causal:
+    raise ValueError(f"attention={_cfg_attr(config, 'attention')!r} only supports causal=True in m3; got causal=False.")
+  attention_type = _cfg_attr(config, "attention_type", "global")
+  attention_type = getattr(attention_type, "value", attention_type)
+  if sliding_window is None and attention_type == "local_sliding":
+    sliding_window = _require_positive_sliding_window(config)
+  if attn_logits_soft_cap is None:
+    cfg_cap = _cfg_attr(config, "attn_logits_soft_cap", None)
+    if cfg_cap is not None and float(cfg_cap) > 0.0:
+      attn_logits_soft_cap = float(cfg_cap)
+  return PagedAttentionKernel(
+      mesh=mesh,
+      sliding_window=sliding_window,
+      attn_logits_soft_cap=attn_logits_soft_cap,
+      use_batched_rpa=_cfg_attr(config, "attention") == "vllm_batched_rpa",
+  )
+
+
 def _splash_layout_problem(
     *,
     num_q_heads: int,
@@ -941,9 +1375,17 @@ def attention_from_config(
     causal: bool = True,
     sliding_window: int | None = None,
     attn_logits_soft_cap: float | None = None,
-) -> AttentionKernel:
-  """Resolves an `AttentionKernel` from `config` and `sharding` without touching traced inputs."""
+) -> AttentionKernel | PagedAttentionKernel:
+  """Resolves an attention kernel from `config` and `sharding` without touching traced inputs.
+
+  An `AttentionKernel`, or `PagedAttentionKernel` when `attention` is one of
+  `PAGED_ATTENTION_MODES` (for vLLM serving with an external paged KV cache).
+  """
   validate_attention_config(config, mesh=mesh)
+  if _cfg_attr(config, "attention", "autoselected") in PAGED_ATTENTION_MODES:
+    return paged_attention_from_config(
+        config, mesh=mesh, causal=causal, sliding_window=sliding_window, attn_logits_soft_cap=attn_logits_soft_cap
+    )
   resolved_sharding = sharding or DefaultSharding()
 
   attention_type = _cfg_attr(config, "attention_type", "global")
@@ -1280,7 +1722,13 @@ def _xla_attention(
   # Fast native XLA dot_product_attention path when float32_logits is enabled and
   # soft-cap / sinks are unused. XLA's implementation="xla" hardcodes BF16_BF16_F32
   # for QK^T and fp32 softmax, so float32_logits=False uses the explicit einsum path.
-  if kernel.float32_logits and sinks is None and kernel.attn_logits_soft_cap is None:
+  # Asymmetric head dims (e.g. MLA's qk_head_dim != v_head_dim) also use the einsum path.
+  if (
+      kernel.float32_logits
+      and sinks is None
+      and kernel.attn_logits_soft_cap is None
+      and query.shape[-1] == value.shape[-1]
+  ):
     q_in = query.astype(value.dtype)
     k_in = key.astype(value.dtype)
     v_in = value
@@ -1604,6 +2052,75 @@ def _has_non_unit_unpacked_positions(positions: jax.Array | None, segment_ids: j
   return bool(pos_np.shape[-1] > 1 and not np.all(np.diff(pos_np, axis=-1) == 1))
 
 
+@functools.partial(jax.custom_vjp, nondiff_argnums=(0, 1))
+def _call_splash_preserve_sinks_dtype(
+    mtk_splash: Any,
+    sinks_dtype: Any,
+    kern_l: Any,
+    qi: jax.Array,
+    ki: jax.Array,
+    vi: jax.Array,
+    sqi: jax.Array | None,
+    ski: jax.Array | None,
+    sinks_vec: jax.Array,
+    mlv_vec: jax.Array | None,
+) -> jax.Array:
+  """Calls a Splash kernel while ensuring `dsinks` matches `sinks_vec.dtype`.
+
+  Upstream `tokamax._src.ops.splash_attention._splash_attention_bwd` reduces
+  `sinks_exp.astype(o.dtype) * o * do`, returning a `bfloat16` cotangent for
+  `float32` `sinks` under `bfloat16` activations. Casting `dsinks` back to
+  `sinks_dtype` prevents JAX cotangent dtype mismatches when `sinks` has
+  another consumer or crosses `shard_map`.
+  """
+  del sinks_dtype
+  seg = None if sqi is None else mtk_splash.SegmentIds(sqi, ski)
+  return kern_l(qi, ki, vi, seg, sinks_vec, max_logit_value=mlv_vec)
+
+
+def _call_splash_preserve_sinks_dtype_fwd(
+    mtk_splash: Any,
+    sinks_dtype: Any,
+    kern_l: Any,
+    qi: jax.Array,
+    ki: jax.Array,
+    vi: jax.Array,
+    sqi: jax.Array | None,
+    ski: jax.Array | None,
+    sinks_vec: jax.Array,
+    mlv_vec: jax.Array | None,
+) -> tuple[jax.Array, Any]:
+  """Forward pass for `_call_splash_preserve_sinks_dtype`, capturing the inner VJP."""
+  del sinks_dtype
+
+  def _fn(q_: jax.Array, k_: jax.Array, v_: jax.Array, s_: jax.Array) -> jax.Array:
+    seg = None if sqi is None else mtk_splash.SegmentIds(sqi, ski)
+    return kern_l(q_, k_, v_, seg, s_, max_logit_value=mlv_vec)
+
+  out, vjp_fn = jax.vjp(_fn, qi, ki, vi, sinks_vec)
+  return out, vjp_fn
+
+
+def _call_splash_preserve_sinks_dtype_bwd(
+    mtk_splash: Any,
+    sinks_dtype: Any,
+    vjp_fn: Any,
+    do: jax.Array,
+) -> tuple[None, jax.Array, jax.Array, jax.Array, None, None, jax.Array | None, None]:
+  """Backward pass for `_call_splash_preserve_sinks_dtype`, casting `dsinks` back to `sinks_dtype`."""
+  del mtk_splash
+  dq, dk, dv, dsinks = vjp_fn(do)
+  if dsinks is not None and dsinks.dtype != sinks_dtype:
+    dsinks = dsinks.astype(sinks_dtype)
+  return None, dq, dk, dv, None, None, dsinks, None
+
+
+_call_splash_preserve_sinks_dtype.defvjp(
+    _call_splash_preserve_sinks_dtype_fwd,
+    _call_splash_preserve_sinks_dtype_bwd,
+)
+
+
 def _splash_attention(
     query: jax.Array,
     key: jax.Array,
@@ -1793,8 +2310,21 @@ def _splash_attention(
     mlv_vec = None if mlv_l is None else jnp.broadcast_to(mlv_l, (eff_hq,))
     sinks_vec = None if sinks_l is None else sinks_l.astype(jnp.float32)
 
-    if seg_q_eff is None:
-      out_swapped = jax.vmap(lambda qi, ki, vi: kern_l(qi, ki, vi, None, sinks_vec, max_logit_value=mlv_vec))(
+    if sinks_vec is not None:
+      if seg_q_eff is None:
+        out_swapped = jax.vmap(
+            lambda qi, ki, vi: _call_splash_preserve_sinks_dtype(
+                mtk_splash, sinks_vec.dtype, kern_l, qi, ki, vi, None, None, sinks_vec, mlv_vec
+            )
+        )(q_swapped, k_swapped, v_swapped)
+      else:
+        out_swapped = jax.vmap(
+            lambda qi, ki, vi, sqi, ski: _call_splash_preserve_sinks_dtype(
+                mtk_splash, sinks_vec.dtype, kern_l, qi, ki, vi, sqi, ski, sinks_vec, mlv_vec
+            )
+        )(q_swapped, k_swapped, v_swapped, seg_q_eff, seg_kvl)
+    elif seg_q_eff is None:
+      out_swapped = jax.vmap(lambda qi, ki, vi: kern_l(qi, ki, vi, None, None, max_logit_value=mlv_vec))(
           q_swapped, k_swapped, v_swapped
       )
     else:
@@ -1804,7 +2334,7 @@ def _splash_attention(
               ki,
               vi,
               mtk_splash.SegmentIds(sqi, ski),
-              sinks_vec,
+              None,
               max_logit_value=mlv_vec,
           )
       )(q_swapped, k_swapped, v_swapped, seg_q_eff, seg_kvl)
@@ -1990,3 +2520,1491 @@ def dot_product_attention(
         max_logit_value=max_logit_value,
     )
   raise ValueError(f"Unsupported attention backend: {resolved_backend!r}.")
+
+
+# ==============================================================================
+# Pure-JAX Chunked Gated DeltaNet & Context-Parallel Sequence Recurrence / Conv1D
+# ==============================================================================
+
+
+def _l2norm_f32(x: jax.Array, dim: int = -1, eps: float = 1e-6) -> jax.Array:
+  """L2 normalization computed in float32, preserving input dtype."""
+  x_f32 = x.astype(jnp.float32)
+  inv_norm = jax.lax.rsqrt(jnp.sum(x_f32 * x_f32, axis=dim, keepdims=True) + eps)
+  return (x_f32 * inv_norm).astype(x.dtype)
+
+
+def _block_doubling_unit_lower_inverse_impl(s_mat: jax.Array, chunk_size: int) -> jax.Array:
+  """Computes the exact inverse of `(I + s_mat)` for strictly lower-triangular `s_mat` via MXU matmuls.
+
+  Bottom-up block doubling: starting from `1x1` blocks (`inverse = I`), each level merges adjacent
+  `b x b` diagonal blocks whose inverses `A11^-1` and `A22^-1` are already known, using
+  `[[A11, 0], [A21, A22]]^-1 = [[A11^-1, 0], [-A22^-1 A21 A11^-1, A22^-1]]`.
+  """
+  prec = jax.lax.Precision.HIGHEST
+  ar = jnp.arange(chunk_size)
+  inv = jnp.broadcast_to(jnp.eye(chunk_size, dtype=jnp.float32), s_mat.shape)
+  b = 1
+  while b < chunk_size:
+    cross = ((ar[:, None] // (2 * b)) == (ar[None, :] // (2 * b))) & ((ar[:, None] // b) == (ar[None, :] // b) + 1)
+    off = jnp.matmul(jnp.matmul(inv, jnp.where(cross, s_mat, 0.0), precision=prec), inv, precision=prec)
+    inv = inv - jnp.where(cross, off, 0.0)
+    b *= 2
+  return inv
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(1,))
+def _block_doubling_unit_lower_inverse_f32(s_mat: jax.Array, chunk_size: int) -> jax.Array:
+  """float32-only core of the block-doubling inverse with an analytical 2-matmul VJP."""
+  return _block_doubling_unit_lower_inverse_impl(s_mat, chunk_size)
+
+
+def _block_doubling_unit_lower_inverse_fwd(s_mat: jax.Array, chunk_size: int) -> tuple[jax.Array, jax.Array]:
+  inv = _block_doubling_unit_lower_inverse_impl(s_mat, chunk_size)
+  return inv, inv
+
+
+def _block_doubling_unit_lower_inverse_bwd(chunk_size: int, inv: jax.Array, d_inv: jax.Array) -> tuple[jax.Array]:
+  prec = jax.lax.Precision.HIGHEST
+  inv_t = jnp.swapaxes(inv, -1, -2)
+  d_s = -jnp.matmul(jnp.matmul(inv_t, d_inv, precision=prec), inv_t, precision=prec)
+  mask = jnp.tril(jnp.ones((chunk_size, chunk_size), dtype=bool), k=-1)
+  return (jnp.where(mask, d_s, 0.0),)
+
+
+_block_doubling_unit_lower_inverse_f32.defvjp(
+    _block_doubling_unit_lower_inverse_fwd,
+    _block_doubling_unit_lower_inverse_bwd,
+)
+
+
+def block_doubling_unit_lower_inverse(s_mat: jax.Array, chunk_size: int) -> jax.Array:
+  """Computes `(I + s_mat)^-1` with an analytical 2-matmul VJP instead of differentiating through `log2(C)` stages."""
+  return _block_doubling_unit_lower_inverse_f32(s_mat.astype(jnp.float32), chunk_size)
+
+
+def compute_segment_resets(segment_ids: jax.Array, prev_last_seg: jax.Array | None = None) -> jax.Array:
+  """Returns boolean mask [B, S] that is True where state resets before a packed segment."""
+  seg = segment_ids.astype(jnp.int32)
+  valid = seg != 0
+  if prev_last_seg is None:
+    prev_seg = jnp.concatenate([seg[:, :1], seg[:, :-1]], axis=1)
+    had_valid_before = jnp.cumsum(valid.astype(jnp.int32), axis=1) > valid.astype(jnp.int32)
+    return valid & (seg != prev_seg) & had_valid_before
+  return valid & (seg != jnp.concatenate([prev_last_seg.astype(jnp.int32), seg[:, :-1]], axis=1))
+
+
+def _solve_gdn_chunk_terms(
+    k_in: jax.Array,
+    v_raw_i: jax.Array,
+    beta_i: jax.Array,
+    g_raw_i: jax.Array,
+    seg_c_i: jax.Array | None,
+    seg_group_c_i: jax.Array | None,
+    prev_group_i: jax.Array | None,
+    chunk_size: int,
+    chunk_inverse: str,
+    rep: int,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, Any, Any, Any]:
+  """Computes `(v_inv, k_cumdecay, decay_mask, g_cumsum, from_prev, in_last, keep_carry)` for one chunk."""
+  b, h_k, _, d_k = k_in.shape
+  h, _, d_v = v_raw_i.shape[1:]
+  prec = jax.lax.Precision.HIGHEST
+  beta_ci = jnp.expand_dims(beta_i, -1)
+  v_beta_i = v_raw_i * beta_ci
+  if seg_c_i is None or seg_group_c_i is None or prev_group_i is None:
+    g_i = jnp.cumsum(g_raw_i, axis=-1)
+    dm_i = jnp.tril(jnp.exp(jnp.tril(jnp.expand_dims(g_i, -1) - jnp.expand_dims(g_i, -2))))
+    strict_decay_i = jnp.tril(dm_i, k=-1)
+    from_prev_i = in_last_i = keep_carry_i = None
+  else:
+    tril_f32 = jnp.tril(jnp.ones((chunk_size, chunk_size), dtype=jnp.float32))
+    # Reset g cumsum per contiguous segment run (keeping trailing pad in the run so g==0 preserves end cumsum).
+    same_run_ij = seg_group_c_i[:, :, None] == seg_group_c_i[:, None, :]
+    g_i = jnp.matmul(g_raw_i, jnp.swapaxes(jnp.where(same_run_ij, tril_f32, 0.0), -1, -2), precision=prec)
+    g_diff_i = jnp.expand_dims(g_i, -1) - jnp.expand_dims(g_i, -2)
+    from_prev_i = ((seg_c_i != 0) & (seg_group_c_i == prev_group_i[:, None]))[:, None, :]
+    in_last_i = ((seg_c_i != 0) & (seg_group_c_i == seg_group_c_i[:, -1:]))[:, None, :]
+    keep_carry_i = (seg_group_c_i[:, -1] == prev_group_i)[:, None]
+    tril_mask = tril_f32.astype(jnp.bool_)
+    same_seg_ij = (
+        (seg_c_i[:, None, :, None] != 0)
+        & (seg_c_i[:, None, None, :] != 0)
+        & (seg_group_c_i[:, None, :, None] == seg_group_c_i[:, None, None, :])
+    )
+    causal_same = same_seg_ij & tril_mask
+    dm_i = jnp.where(causal_same, jnp.exp(jnp.where(causal_same, g_diff_i, 0.0)), 0.0)
+    strict_decay_i = jnp.where(same_seg_ij & jnp.tril(tril_mask, k=-1), dm_i, 0.0)
+
+  kk_i = jnp.matmul(k_in, jnp.swapaxes(k_in, -1, -2), precision=prec)
+  if rep == 1:
+    k_beta_i, s_mat_i = k_in * beta_ci, kk_i * beta_ci * strict_decay_i
+  else:
+    beta_grp_i = beta_ci.reshape(b, h_k, rep, chunk_size, 1)
+    k_beta_i = (k_in[:, :, None, :, :] * beta_grp_i).reshape(b, h, chunk_size, d_k)
+    s_mat_i = (kk_i[:, :, None, :, :] * beta_grp_i).reshape(b, h, chunk_size, chunk_size) * strict_decay_i
+  k_beta_g_i = (
+      k_beta_i * jnp.expand_dims(jnp.exp(g_i), -1)
+      if from_prev_i is None
+      else jnp.where(
+          from_prev_i[..., None], k_beta_i * jnp.expand_dims(jnp.exp(jnp.where(from_prev_i, g_i, 0.0)), -1), 0.0
+      )
+  )
+  rhs_i = jnp.concatenate([v_beta_i, k_beta_g_i], axis=-1)
+  if chunk_inverse == "block_doubling":
+    solved_i = jnp.matmul(block_doubling_unit_lower_inverse(s_mat_i, chunk_size), rhs_i, precision=prec)
+  else:
+    i_plus_s_i = jnp.eye(chunk_size, dtype=jnp.float32) + s_mat_i
+    solved_i = jax.scipy.linalg.solve_triangular(i_plus_s_i, rhs_i, lower=True, unit_diagonal=True)
+  v_i, k_cd_i = jnp.split(solved_i, [d_v], axis=-1)
+  return v_i, k_cd_i, dm_i, g_i, from_prev_i, in_last_i, keep_carry_i
+
+
+def _gdn_chunk_inputs(
+    query: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    g: jax.Array,
+    beta: jax.Array,
+    chunk_size: int,
+    use_qk_l2norm_in_kernel: bool,
+    chunk_inverse: str,
+    segment_ids: jax.Array | None = None,
+    prev_last_seg: jax.Array | None = None,
+) -> tuple[tuple[Any, ...], tuple[int, int, int, int]]:
+  """Shared chunked GDN per-chunk input builder with optional cross-shard `prev_last_seg`."""
+  if chunk_inverse not in ("solve", "block_doubling"):
+    raise ValueError(f"Expected chunk_inverse in ('solve', 'block_doubling'), got {chunk_inverse!r}.")
+  if segment_ids is not None and segment_ids.shape != (query.shape[0], query.shape[1]):
+    raise ValueError(f"segment_ids shape {segment_ids.shape} must match (batch, seq_len)={query.shape[:2]}.")
+  if segment_ids is not None:
+    valid_tok = segment_ids != 0
+    query, key, value = (jnp.where(valid_tok[:, :, None, None], x, 0.0) for x in (query, key, value))
+    beta, g = (jnp.where(valid_tok[:, :, None], x, 0.0) for x in (beta, g))
+  if use_qk_l2norm_in_kernel:
+    query, key = _l2norm_f32(query, dim=-1, eps=1e-6), _l2norm_f32(key, dim=-1, eps=1e-6)
+
+  query, key, value, beta, g = (jnp.swapaxes(x.astype(jnp.float32), 1, 2) for x in (query, key, value, beta, g))
+  b, h_k, s, d_k = key.shape
+  if query.shape[1] != h_k:
+    raise ValueError(f"Expected query heads ({query.shape[1]}) to match key heads ({h_k}).")
+  h = value.shape[1]
+  if h % h_k != 0:
+    raise ValueError(f"Expected value heads ({h}) divisible by key heads ({h_k}).")
+  d_v = value.shape[-1]
+  pad_size = (chunk_size - s % chunk_size) % chunk_size
+  seg = None if segment_ids is None else segment_ids.astype(jnp.int32)
+  if pad_size > 0:
+    query, key, value = (jnp.pad(x, ((0, 0), (0, 0), (0, pad_size), (0, 0))) for x in (query, key, value))
+    beta, g = (jnp.pad(x, ((0, 0), (0, 0), (0, pad_size))) for x in (beta, g))
+    if seg is not None:
+      seg = jnp.pad(seg, ((0, 0), (0, pad_size)), constant_values=0)
+
+  total_s = s + pad_size
+  num_chunks = total_s // chunk_size
+  query = (query * (1.0 / jnp.sqrt(d_k))).reshape(b, h_k, num_chunks, chunk_size, d_k)
+  key = key.reshape(b, h_k, num_chunks, chunk_size, d_k)
+  value_c = value.reshape(b, h, num_chunks, chunk_size, d_v)
+  beta_raw = beta.reshape(b, h, num_chunks, chunk_size)
+  g_raw = g.reshape(b, h, num_chunks, chunk_size)
+  q_t, k_t = jnp.moveaxis(query, 2, 0), jnp.moveaxis(key, 2, 0)
+  v_t, b_t, g_t = (jnp.moveaxis(x, 2, 0) for x in (value_c, beta_raw, g_raw))
+
+  if seg is None:
+    seg_t: tuple[Any, Any, Any] = (None, None, None)
+  else:
+    seg_group = jnp.cumsum(compute_segment_resets(seg, prev_last_seg=prev_last_seg).astype(jnp.int32), axis=1)
+    seg_c, seg_group_c = seg.reshape(b, num_chunks, chunk_size), seg_group.reshape(b, num_chunks, chunk_size)
+    first_prev = seg_group_c[:, :1, 0] if prev_last_seg is None else jnp.zeros((b, 1), dtype=jnp.int32)
+    prev_chunk_group = jnp.concatenate([first_prev, seg_group_c[:, :-1, -1]], axis=1)
+    seg_t = (jnp.moveaxis(seg_c, 1, 0), jnp.moveaxis(seg_group_c, 1, 0), jnp.moveaxis(prev_chunk_group, 1, 0))
+
+  return (q_t, k_t, v_t, b_t, g_t, *seg_t), (b, h, d_k, d_v)
+
+
+def gdn_chunk_inputs(
+    query: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    g: jax.Array,
+    beta: jax.Array,
+    chunk_size: int,
+    use_qk_l2norm_in_kernel: bool,
+    chunk_inverse: str,
+    segment_ids: jax.Array | None = None,
+) -> tuple[tuple[Any, ...], tuple[int, int, int, int]]:
+  """Per-chunk inputs of the chunked delta rule, chunk axis leading, and the `(B, H, D_k, D_v)` state shape."""
+  return _gdn_chunk_inputs(
+      query, key, value, g, beta, chunk_size, use_qk_l2norm_in_kernel, chunk_inverse, segment_ids=segment_ids
+  )
+
+
+def _chunk_boundary_decay(
+    k_i: jax.Array, g_i: jax.Array, in_last_i: jax.Array | None, keep_carry_i: jax.Array | None
+) -> tuple[jax.Array, jax.Array]:
+  """Computes carry-decay and key-decay factors at chunk end, zeroed across segment resets."""
+  if in_last_i is None or keep_carry_i is None:
+    return jnp.expand_dims(jnp.exp(g_i[..., -1:]), -1), k_i * jnp.expand_dims(jnp.exp(g_i[..., -1:] - g_i), -1)
+  decay_last = jnp.where(
+      keep_carry_i[..., None, None], jnp.expand_dims(jnp.exp(jnp.where(keep_carry_i, g_i[..., -1], 0.0)), (-1, -2)), 0.0
+  )
+  k_decay = jnp.where(
+      in_last_i[..., None], k_i * jnp.expand_dims(jnp.exp(jnp.where(in_last_i, g_i[..., -1:] - g_i, 0.0)), -1), 0.0
+  )
+  return decay_last, k_decay
+
+
+def gdn_chunk_scan(
+    xs: tuple[Any, ...],
+    init_state: jax.Array,
+    *,
+    chunk_inverse: str = "block_doubling",
+    remat_chunks: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+  """Carries the recurrent state over chunks; returns the final state and the `(B, H, S_padded, D_v)` output."""
+  prec = jax.lax.Precision.HIGHEST
+  b, h, d_k, _ = init_state.shape
+  h_k, chunk_size = xs[0].shape[2], xs[0].shape[3]
+  rep = h // h_k
+
+  def _chunk_step(carry, step_xs):
+    q_in, k_in, *solve_args = step_xs
+    v_i, k_cd_i, dm_i, g_i, from_prev_i, in_last_i, keep_carry_i = _solve_gdn_chunk_terms(
+        k_in, *solve_args, chunk_size, chunk_inverse, rep
+    )
+    qk = jnp.matmul(q_in, jnp.swapaxes(k_in, -1, -2), precision=prec)
+    if rep > 1:
+      qk = jnp.broadcast_to(qk[:, :, None, :, :], (b, h_k, rep, chunk_size, chunk_size)).reshape(
+          b, h, chunk_size, chunk_size
+      )
+      q_i = jnp.broadcast_to(q_in[:, :, None, :, :], (b, h_k, rep, chunk_size, d_k)).reshape(b, h, chunk_size, d_k)
+      k_i = jnp.broadcast_to(k_in[:, :, None, :, :], (b, h_k, rep, chunk_size, d_k)).reshape(b, h, chunk_size, d_k)
+    else:
+      q_i, k_i = q_in, k_in
+    v_new = v_i - jnp.matmul(k_cd_i, carry, precision=prec)
+    q_g = (
+        q_i * jnp.expand_dims(jnp.exp(g_i), -1)
+        if from_prev_i is None
+        else jnp.where(from_prev_i[..., None], q_i * jnp.expand_dims(jnp.exp(jnp.where(from_prev_i, g_i, 0.0)), -1), 0.0)
+    )
+    attn_inter = jnp.matmul(q_g, carry, precision=prec)
+    core_out = attn_inter + jnp.matmul(qk * dm_i, v_new, precision=prec)
+    decay_last, k_decay = _chunk_boundary_decay(k_i, g_i, in_last_i, keep_carry_i)
+    return carry * decay_last + jnp.matmul(jnp.swapaxes(k_decay, -1, -2), v_new, precision=prec), core_out
+
+  step_fn = jax.checkpoint(_chunk_step, prevent_cse=False) if remat_chunks else _chunk_step
+  final_state, core_chunks = jax.lax.scan(step_fn, init_state, xs)
+  core_out = jnp.moveaxis(core_chunks, 0, 2)
+  b, h, num_chunks, chunk_size, d_v = core_out.shape
+  return final_state, core_out.reshape(b, h, num_chunks * chunk_size, d_v)
+
+
+@functools.partial(jax.checkpoint, static_argnums=(1, 2, 3))
+def _gdn_chunk_transfer(
+    xs: tuple[Any, ...],
+    state_shape: tuple[int, int, int, int],
+    chunk_inverse: str = "block_doubling",
+    remat_chunks: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+  """Computes the affine map `S_out = A @ S_in + B` that a shard's chunks apply to the recurrent state."""
+  b, h, d_k, d_v = state_shape
+  k_all = xs[1]
+  h_k, chunk_size = k_all.shape[2], k_all.shape[3]
+  rep = h // h_k
+  prec = jax.lax.Precision.HIGHEST
+
+  def _step(carry, step_xs):
+    _, k_in, *solve_args = step_xs
+    v_i, k_cd_i, _, g_i, _, in_last_i, keep_carry_i = _solve_gdn_chunk_terms(
+        k_in, *solve_args, chunk_size, chunk_inverse, rep
+    )
+    k_i = (
+        jnp.broadcast_to(k_in[:, :, None, :, :], (b, h_k, rep, chunk_size, d_k)).reshape(b, h, chunk_size, d_k)
+        if rep > 1
+        else k_in
+    )
+    v_ext = jnp.concatenate([jnp.zeros((*v_i.shape[:-1], d_k), v_i.dtype), v_i], axis=-1)
+    v_new = v_ext - jnp.matmul(k_cd_i, carry, precision=prec)
+    decay_last, k_decay = _chunk_boundary_decay(k_i, g_i, in_last_i, keep_carry_i)
+    return carry * decay_last + jnp.matmul(jnp.swapaxes(k_decay, -1, -2), v_new, precision=prec), None
+
+  step_fn = jax.checkpoint(_step, prevent_cse=False) if remat_chunks else _step
+  eye = jnp.broadcast_to(jnp.eye(d_k, dtype=jnp.float32), (b, h, d_k, d_k))
+  init = jnp.concatenate([eye, jnp.zeros((b, h, d_k, d_v), jnp.float32)], axis=-1)
+  final, _ = jax.lax.scan(step_fn, init, xs)
+  return final[..., :d_k], final[..., d_k:]
+
+
+def _length_shard_id(mesh: Any, length_axes: tuple[str, ...]) -> Any:
+  """Linearized shard index along `length_axes` inside `jax.shard_map`."""
+  if len(length_axes) == 1:
+    return jax.lax.axis_index(length_axes[0])
+  shard_id: Any = 0
+  for ax in length_axes:
+    shard_id = shard_id * int(mesh.shape[ax]) + jax.lax.axis_index(ax)
+  return shard_id
+
+
+def _shift_right_array(arr: jax.Array, mesh: Any, length_axes: tuple[str, ...]) -> tuple[jax.Array, Any]:
+  """Shifts `arr` from shard `i - 1` to shard `i` across `length_axes`, zeroing shard `0`."""
+  num_shards = math.prod(int(mesh.shape[ax]) for ax in length_axes)
+  if len(length_axes) == 1:
+    cp_ax = length_axes[0]
+    perm = [(i, (i + 1) % num_shards) for i in range(num_shards)]
+    recv, shard_id = jax.lax.ppermute(arr, cp_ax, perm), jax.lax.axis_index(cp_ax)
+  else:
+    gathered, shard_id = jax.lax.all_gather(arr, length_axes, axis=0, tiled=False), _length_shard_id(mesh, length_axes)
+    recv = gathered[jnp.maximum(shard_id - 1, 0)]
+  return jnp.where(shard_id == 0, jnp.zeros_like(recv), recv), shard_id
+
+
+def context_parallel_chunk_gated_delta_rule(
+    query: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    g: jax.Array,
+    beta: jax.Array,
+    *,
+    batch_axes: tuple[str, ...],
+    length_axes: tuple[str, ...],
+    chunk_size: int = 64,
+    use_qk_l2norm_in_kernel: bool = True,
+    chunk_inverse: str = "block_doubling",
+    segment_ids: jax.Array | None = None,
+    remat_chunks: bool = True,
+) -> jax.Array:
+  """Chunked Gated DeltaNet over a sequence sharded along `length_axes` (zero initial state)."""
+  if segment_ids is not None and segment_ids.shape != (query.shape[0], query.shape[1]):
+    raise ValueError(f"segment_ids shape {segment_ids.shape} must match (batch, seq_len)={query.shape[:2]}.")
+  mesh = jax.sharding.get_abstract_mesh()
+  init_dtype = value.dtype
+  num_shards = math.prod(int(mesh.shape[ax]) for ax in length_axes)
+  if key.shape[1] % (num_shards * chunk_size) != 0:
+    raise ValueError(
+        f"Sequence length {key.shape[1]} must be a multiple of {num_shards} sequence shards x chunk_size {chunk_size}."
+    )
+  batch_entry = batch_axes if batch_axes else None
+  spec4 = P(batch_entry, length_axes, None, None)
+  spec3 = P(batch_entry, length_axes, None)
+  spec_seg = P(batch_entry, length_axes)
+  prec = jax.lax.Precision.HIGHEST
+
+  def _per_shard(q_l, k_l, v_l, g_l, beta_l, seg_l=None):
+    prev_last = None if seg_l is None else _shift_right_array(seg_l[:, -1:].astype(jnp.int32), mesh, length_axes)[0]
+    xs, state_shape = _gdn_chunk_inputs(
+        q_l,
+        k_l,
+        v_l,
+        g_l,
+        beta_l,
+        chunk_size,
+        use_qk_l2norm_in_kernel,
+        chunk_inverse,
+        segment_ids=seg_l,
+        prev_last_seg=prev_last,
+    )
+    a_loc, b_loc = _gdn_chunk_transfer(xs, state_shape, chunk_inverse, remat_chunks)
+    if len(length_axes) == 1:
+      cp_ax = length_axes[0]
+      shard_id = jax.lax.axis_index(cp_ax)
+      a_run, b_run = a_loc, b_loc
+      step = 1
+      while step < num_shards:
+        fwd = [(i, (i + step) % num_shards) for i in range(num_shards)]
+        a_recv = jax.lax.ppermute(a_run, cp_ax, fwd)
+        b_recv = jax.lax.ppermute(b_run, cp_ax, fwd)
+        a_cmp = jnp.matmul(a_run, a_recv, precision=prec)
+        b_cmp = jnp.matmul(a_run, b_recv, precision=prec) + b_run
+        live = shard_id >= step
+        a_run = jnp.where(live, a_cmp, a_run)
+        b_run = jnp.where(live, b_cmp, b_run)
+        step *= 2
+      state_in, _ = _shift_right_array(b_run, mesh, length_axes)
+    else:
+      a_all = jax.lax.all_gather(a_loc, length_axes, axis=0, tiled=False)
+      b_all = jax.lax.all_gather(b_loc, length_axes, axis=0, tiled=False)
+      shard_id = _length_shard_id(mesh, length_axes)
+
+      def _fold(state, step_xs):
+        a_i, b_i, i = step_xs
+        nxt = jnp.matmul(a_i, state, precision=prec) + b_i
+        return jnp.where(i < shard_id, nxt, state), None
+
+      state_in, _ = jax.lax.scan(_fold, jnp.zeros(state_shape, jnp.float32), (a_all, b_all, jnp.arange(num_shards)))
+    state_in = checkpoint_name(state_in, "context")
+    _, core_out = gdn_chunk_scan(xs, state_in, chunk_inverse=chunk_inverse, remat_chunks=remat_chunks)
+    return jnp.swapaxes(core_out, 1, 2).astype(init_dtype)
+
+  in_specs = (spec4, spec4, spec4, spec3, spec3) + (() if segment_ids is None else (spec_seg,))
+  args = (query, key, value, g, beta) + (() if segment_ids is None else (segment_ids.astype(jnp.int32),))
+  return jax.shard_map(_per_shard, mesh=mesh, in_specs=in_specs, out_specs=spec4, check_vma=False)(*args)
+
+
+def causal_conv1d_from_window(
+    x_padded: jax.Array, kernel_f32: jax.Array, seg_win: jax.Array, cur_seg: jax.Array, out_dtype: Any
+) -> jax.Array:
+  """Computes depthwise causal 1D conv in float32 over a segment window, resetting across boundaries."""
+  w_len, s = kernel_f32.shape[0], cur_seg.shape[1]
+  run_valid = cur_seg != 0
+  terms = []
+  for k in range(w_len - 1, -1, -1):
+    if k < w_len - 1:
+      run_valid = run_valid & (seg_win[:, k : k + s] == cur_seg)
+    terms.append(jnp.where(run_valid[:, :, None], x_padded[:, k : k + s, :], 0.0) * kernel_f32[k])
+  while len(terms) > 1:
+    nxt = [terms[i] + terms[i + 1] for i in range(0, len(terms) - 1, 2)]
+    if len(terms) % 2 == 1:
+      nxt.append(terms[-1])
+    terms = nxt
+  return terms[0].astype(out_dtype)
+
+
+def context_parallel_causal_conv1d(
+    x: jax.Array,
+    kernel: jax.Array,
+    *,
+    batch_axes: tuple[str, ...],
+    length_axes: tuple[str, ...],
+    sharding: Sharding | None = None,
+    dtype: Any = jnp.bfloat16,
+    segment_ids: jax.Array | None = None,
+    precision: jax.lax.Precision | None = None,
+) -> jax.Array:
+  """Causal depthwise 1D convolution over a sequence sharded along `length_axes` via halo exchange."""
+  if segment_ids is not None and segment_ids.shape != (x.shape[0], x.shape[1]):
+    raise ValueError(f"segment_ids shape {segment_ids.shape} must match (batch, seq_len)={x.shape[:2]}.")
+  mesh = jax.sharding.get_abstract_mesh()
+  num_shards = math.prod(int(mesh.shape[ax]) for ax in length_axes)
+  kernel_size = kernel.shape[0]
+  halo_len = kernel_size - 1
+  if halo_len > 0 and x.shape[1] // num_shards < halo_len:
+    raise ValueError(f"Per-shard sequence length ({x.shape[1] // num_shards}) must be >= kernel_size - 1 ({halo_len}).")
+  chan_spec = (sharding or DefaultSharding())("conv1d", (None, None, "conv_channels"), TensorType.WEIGHT)
+  channel_axes = tuple(
+      ax
+      for ax in mesh_axis_names(chan_spec[2])
+      if mesh.shape.get(ax, 1) > 1 and ax not in batch_axes and ax not in length_axes
+  )
+  if channel_axes and x.shape[-1] % math.prod(int(mesh.shape[ax]) for ax in channel_axes) != 0:
+    channel_axes = ()
+  batch_entry = batch_axes if batch_axes else None
+  chan_entry = channel_axes if channel_axes else None
+  x_spec = P(batch_entry, length_axes, chan_entry)
+  k_spec = P(None, None, chan_entry)
+
+  def _per_shard(x_l: jax.Array, k_l: jax.Array, seg_l: jax.Array | None = None) -> jax.Array:
+    x_l, k_l = x_l.astype(dtype), k_l.astype(dtype)
+    if seg_l is not None:
+      seg_l = seg_l.astype(jnp.int32)
+      x_l = jnp.where((seg_l != 0)[:, :, None], x_l, 0)
+    if halo_len > 0:
+      left_halo, _ = _shift_right_array(x_l[:, -halo_len:, :], mesh, length_axes)
+      left_halo = checkpoint_name(left_halo, "context")
+      x_padded = jnp.concatenate([left_halo, x_l], axis=1)
+    else:
+      x_padded = x_l
+    if seg_l is not None:
+      seg_win = (
+          seg_l
+          if halo_len <= 0
+          else jnp.concatenate([_shift_right_array(seg_l[:, -halo_len:], mesh, length_axes)[0], seg_l], axis=1)
+      )
+      return causal_conv1d_from_window(
+          x_padded.astype(jnp.float32), jnp.squeeze(k_l, axis=1).astype(jnp.float32), seg_win, seg_l, dtype
+      )
+    c_loc = x_l.shape[-1]
+    return jax.lax.conv_general_dilated(
+        lhs=x_padded,
+        rhs=k_l,
+        window_strides=(1,),
+        padding="VALID",
+        dimension_numbers=("NWC", "WIO", "NWC"),
+        feature_group_count=c_loc,
+        precision=precision,
+    )
+
+  in_specs = (x_spec, k_spec) + (() if segment_ids is None else (P(batch_entry, length_axes),))
+  args = (x, kernel) + (() if segment_ids is None else (segment_ids.astype(jnp.int32),))
+  return jax.shard_map(_per_shard, mesh=mesh, in_specs=in_specs, out_specs=x_spec, check_vma=False)(*args)
+
+
+# ==============================================================================
+# Unified Tokamax MoE Grouped MatMul (GMM v2 / TGMM v2)
+# ==============================================================================
+
+_TOKAMAX_GMM_M_ALIGN = 256
+_TOKAMAX_GMM_KN_ALIGN = 128
+
+
+def _align_up(value: int, multiple: int) -> int:
+  """Rounds `value` up to a positive multiple of `multiple`."""
+  return max(multiple, ((int(value) + multiple - 1) // multiple) * multiple)
+
+
+def _matmul_precision(dtype: Any) -> jax.lax.Precision:
+  """Returns single-pass MXU `DEFAULT` for `bfloat16` and `HIGHEST` otherwise."""
+  if jnp.dtype(dtype) == jnp.dtype(jnp.bfloat16):
+    return jax.lax.Precision.DEFAULT
+  return jax.lax.Precision.HIGHEST
+
+
+def _pallas_matmul_precision_context(dtype: Any, *, force_fp32: bool = False) -> contextlib.AbstractContextManager[Any]:
+  """Enables `float32` MXU passes inside Pallas `gmm_v2`/`tgmm_v2` on `float32` inputs or `HIGHEST` precision."""
+  if force_fp32 or jnp.dtype(dtype) == jnp.dtype(jnp.float32):
+    return jax.default_matmul_precision("float32")
+  return contextlib.nullcontext()
+
+
+def _tokamax_ragged_dot_call(
+    lhs_pad: jax.Array,
+    rhs_pad: jax.Array,
+    group_sizes: Any,
+    out_dtype: Any,
+    precision: jax.lax.Precision,
+    implementation: str,
+) -> jax.Array:
+  """Invokes `tokamax.ragged_dot` with the requested Mosaic implementation."""
+  tk = _import_tokamax(required=True)
+  assert tk is not None
+  return tk.ragged_dot(
+      lhs=lhs_pad,
+      rhs=rhs_pad,
+      group_sizes=group_sizes,
+      preferred_element_type=out_dtype,
+      precision=precision,
+      implementation=implementation,
+  )
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5, 6))
+def _tokamax_ragged_dot(
+    lhs_pad: jax.Array,
+    rhs_pad: jax.Array,
+    group_sizes: jax.Array,
+    m_pad: int,
+    out_dtype: Any,
+    precision: jax.lax.Precision,
+    implementation: str,
+) -> jax.Array:
+  """Calls `tokamax.ragged_dot` and enforces operand tangent dtypes in backward."""
+  tk = _import_tokamax(required=True)
+  assert tk is not None
+  return _tokamax_ragged_dot_call(
+      lhs_pad, rhs_pad, tk.RaggedDotGroupSizes(group_sizes, m_pad), out_dtype, precision, implementation
+  )
+
+
+def _tokamax_ragged_dot_fwd(
+    lhs_pad: jax.Array,
+    rhs_pad: jax.Array,
+    group_sizes: jax.Array,
+    m_pad: int,
+    out_dtype: Any,
+    precision: jax.lax.Precision,
+    implementation: str,
+) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array]]:
+  """Forward rule for `_tokamax_ragged_dot` preserving `(lhs_pad, rhs_pad, group_sizes)`."""
+  tk = _import_tokamax(required=True)
+  assert tk is not None
+  out = _tokamax_ragged_dot_call(
+      lhs_pad, rhs_pad, tk.RaggedDotGroupSizes(group_sizes, m_pad), out_dtype, precision, implementation
+  )
+  return out, (lhs_pad, rhs_pad, group_sizes)
+
+
+def _tokamax_ragged_dot_bwd(
+    m_pad: int,
+    out_dtype: Any,
+    precision: jax.lax.Precision,
+    implementation: str,
+    residuals: tuple[jax.Array, jax.Array, jax.Array],
+    grad: jax.Array,
+) -> tuple[jax.Array, jax.Array, None]:
+  """Backward rule for `_tokamax_ragged_dot` casting operand tangents to input dtypes."""
+  # Tokamax's Mosaic VJP can return `drhs` in `preferred_element_type` (e.g., f32) instead of
+  # `rhs.dtype` (bf16), which fails `jax.lax.cond` cotangent dtype matching in overflow rounds.
+  # Pass plain `group_sizes` (not `RaggedDotGroupSizes`, whose tree_unflatten rejects `object()`
+  # sentinels under `jax.lax.cond` + `jax.checkpoint`) into `jax.vjp`.
+  del m_pad
+  lhs_pad, rhs_pad, group_sizes = residuals
+  _, vjp_fn = jax.vjp(
+      lambda l, r: _tokamax_ragged_dot_call(l, r, group_sizes, out_dtype, precision, implementation),
+      lhs_pad,
+      rhs_pad,
+  )
+  dlhs, drhs = vjp_fn(grad)
+  return dlhs.astype(lhs_pad.dtype), drhs.astype(rhs_pad.dtype), None
+
+
+_tokamax_ragged_dot.defvjp(_tokamax_ragged_dot_fwd, _tokamax_ragged_dot_bwd)
+
+
+def _run_tokamax_ragged_dot(
+    lhs_safe: jax.Array,
+    rhs: jax.Array,
+    group_sizes_i32: jax.Array,
+    *,
+    out_dtype: Any,
+    valid_rows: jax.Array,
+    implementation: str,
+    precision: jax.lax.Precision | None = None,
+    cast_tangent_dtypes: bool = False,
+) -> jax.Array:
+  """Pads inputs to Tokamax tile alignment, invokes `tokamax.ragged_dot`, and masks padding rows."""
+  tk = _import_tokamax(required=True)
+  assert tk is not None
+  m, k = lhs_safe.shape
+  _, _, n = rhs.shape
+  m_pad = _align_up(m, _TOKAMAX_GMM_M_ALIGN)
+  k_pad = _align_up(k, _TOKAMAX_GMM_KN_ALIGN)
+  n_pad = _align_up(n, _TOKAMAX_GMM_KN_ALIGN)
+  lhs_pad = jnp.pad(lhs_safe, ((0, m_pad - m), (0, k_pad - k)))
+  rhs_pad = jnp.pad(rhs, ((0, 0), (0, k_pad - k), (0, n_pad - n)))
+  eff_prec = _matmul_precision(jnp.result_type(lhs_safe.dtype, rhs.dtype)) if precision is None else precision
+  if cast_tangent_dtypes and (out_dtype != lhs_pad.dtype or out_dtype != rhs_pad.dtype):
+    out_pad = _tokamax_ragged_dot(
+        lhs_pad,
+        rhs_pad,
+        group_sizes_i32,
+        m_pad,
+        out_dtype,
+        eff_prec,
+        implementation,
+    )
+  else:
+    out_pad = _tokamax_ragged_dot_call(
+        lhs_pad,
+        rhs_pad,
+        tk.RaggedDotGroupSizes(group_sizes_i32, m_pad),
+        out_dtype,
+        eff_prec,
+        implementation,
+    )
+  out = out_pad[:m, :n].astype(out_dtype)
+  return jnp.where(valid_rows, out, jnp.zeros((), dtype=out_dtype))
+
+
+def _load_gmm_v2_backends() -> tuple[Any, Any]:
+  """Loads upstream Tokamax `gmm_v2` and `tgmm_v2` modules.
+
+  Falls back to MaxText's deprecated forked kernels only when `tokamax==0.0.12`
+  (decoupled CI) raises `ImportError`.
+  """
+  # Public `tokamax.ragged_dot` does not expose `transpose_rhs`, `float32` MXU
+  # `default_matmul_precision`, or explicit `tgmm_v2` backward kernels required
+  # by the `gmm_v2` custom VJP.
+  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  try:
+    from tokamax._src.ops.gmm_v2 import gmm_v2
+    from tokamax._src.ops.gmm_v2 import tgmm_v2
+  except ImportError:
+    from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_gmm_kernel as gmm_v2
+    from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_tgmm_kernel as tgmm_v2
+  # pylint: enable=g-import-not-at-top,import-outside-toplevel
+  return gmm_v2, tgmm_v2
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5, 6))
+def _pallas_grouped_matmul(
+    lhs: jax.Array,
+    rhs: jax.Array,
+    group_sizes: jax.Array,
+    backend_kind: str,
+    is_tpu: bool,
+    out_dtype: Any = None,
+    precision: jax.lax.Precision | None = None,
+) -> jax.Array:
+  """Upstream Tokamax `gmm_v2` custom VJP (used for `float32` precision, mixed output dtype, AOT, or older Tokamax)."""
+  eff_out_dtype = jnp.dtype(lhs.dtype if out_dtype is None else out_dtype)
+  compute_dtype = jnp.result_type(lhs.dtype, rhs.dtype)
+  eff_prec = _matmul_precision(compute_dtype) if precision is None else precision
+  group_sizes_i32 = group_sizes.astype(jnp.int32)
+  valid_count = jnp.sum(group_sizes_i32)
+  valid_rows = (jnp.arange(lhs.shape[0], dtype=jnp.int32) < valid_count)[:, None]
+  lhs_safe = jnp.where(valid_rows, lhs, jnp.zeros((), dtype=lhs.dtype))
+
+  if backend_kind in ("gmm_v2", "tokamax"):
+    if not is_tpu:
+      out = jax.lax.ragged_dot(
+          lhs_safe,
+          rhs,
+          group_sizes_i32,
+          precision=eff_prec,
+          preferred_element_type=jnp.float32,
+      ).astype(eff_out_dtype)
+      return jnp.where(valid_rows, out, jnp.zeros((), dtype=eff_out_dtype))
+
+    gmm_v2, _ = _load_gmm_v2_backends()
+
+    m, k = lhs.shape
+    _, _, n = rhs.shape
+    m_pad = _align_up(m, _TOKAMAX_GMM_M_ALIGN)
+    k_pad = _align_up(k, _TOKAMAX_GMM_KN_ALIGN)
+    n_pad = _align_up(n, _TOKAMAX_GMM_KN_ALIGN)
+    lhs_pad = jnp.pad(lhs_safe, ((0, m_pad - m), (0, k_pad - k)))
+    rhs_pad = jnp.pad(rhs, ((0, 0), (0, k_pad - k), (0, n_pad - n)))
+    with _pallas_matmul_precision_context(compute_dtype, force_fp32=eff_prec == jax.lax.Precision.HIGHEST):
+      out_pad = gmm_v2.gmm_v2(
+          lhs=lhs_pad,
+          rhs=rhs_pad,
+          group_sizes=group_sizes_i32,
+          rhs_scale=None,
+          preferred_element_type=eff_out_dtype,
+          maybe_quantize_lhs=False,
+      )
+    out = out_pad[:m, :n].astype(eff_out_dtype)
+    return jnp.where(valid_rows, out, jnp.zeros((), dtype=eff_out_dtype))
+
+  raise ValueError(f"Unsupported Pallas grouped matmul backend {backend_kind!r}.")
+
+
+def _pallas_grouped_matmul_fwd(
+    lhs: jax.Array,
+    rhs: jax.Array,
+    group_sizes: jax.Array,
+    backend_kind: str,
+    is_tpu: bool,
+    out_dtype: Any = None,
+    precision: jax.lax.Precision | None = None,
+) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array]]:
+  """Forward pass for `_pallas_grouped_matmul` custom VJP."""
+  out = _pallas_grouped_matmul(lhs, rhs, group_sizes, backend_kind, is_tpu, out_dtype, precision)
+  return out, (lhs, rhs, group_sizes.astype(jnp.int32))
+
+
+def _pallas_grouped_matmul_bwd(
+    backend_kind: str,
+    is_tpu: bool,
+    out_dtype: Any,
+    precision: jax.lax.Precision | None,
+    residuals: tuple[jax.Array, jax.Array, jax.Array],
+    grad: jax.Array,
+) -> tuple[jax.Array, jax.Array, None]:
+  """Backward pass for the upstream Tokamax `gmm_v2` / `tgmm_v2` custom VJP."""
+  eff_out_dtype = jnp.dtype(residuals[0].dtype if out_dtype is None else out_dtype)
+  lhs, rhs, group_sizes = residuals
+  m, k = lhs.shape
+  num_groups, _, n = rhs.shape
+  valid_count = jnp.sum(group_sizes)
+  valid_rows = (jnp.arange(m, dtype=jnp.int32) < valid_count)[:, None]
+  lhs_safe = jnp.where(valid_rows, lhs, jnp.zeros((), dtype=lhs.dtype))
+  compute_dtype = jnp.result_type(lhs.dtype, rhs.dtype)
+  eff_prec = _matmul_precision(compute_dtype) if precision is None else precision
+
+  if backend_kind in ("gmm_v2", "tokamax"):
+    if not is_tpu:
+      _, vjp_fn = jax.vjp(
+          lambda l, r: jax.lax.ragged_dot(
+              l,
+              r,
+              group_sizes,
+              precision=eff_prec,
+              preferred_element_type=jnp.float32,
+          ).astype(eff_out_dtype),
+          lhs_safe,
+          rhs,
+      )
+      grad_safe = jnp.where(valid_rows, grad.astype(eff_out_dtype), jnp.zeros((), dtype=eff_out_dtype))
+      dlhs, drhs = vjp_fn(grad_safe)
+      dlhs = jnp.where(valid_rows, dlhs, jnp.zeros((), dtype=lhs.dtype))
+      return dlhs, drhs, None
+
+    gmm_v2, tgmm_v2 = _load_gmm_v2_backends()
+
+    m_pad = _align_up(m, _TOKAMAX_GMM_M_ALIGN)
+    k_pad = _align_up(k, _TOKAMAX_GMM_KN_ALIGN)
+    n_pad = _align_up(n, _TOKAMAX_GMM_KN_ALIGN)
+    lhs_pad = jnp.pad(lhs_safe, ((0, m_pad - m), (0, k_pad - k)))
+    rhs_pad = jnp.pad(rhs, ((0, 0), (0, k_pad - k), (0, n_pad - n)))
+    grad_safe = jnp.where(valid_rows, grad.astype(lhs.dtype), jnp.zeros((), dtype=lhs.dtype))
+    grad_pad = jnp.pad(grad_safe, ((0, m_pad - m), (0, n_pad - n)))
+    kernel_transpose_rhs = jax.dtypes.itemsize_bits(rhs_pad.dtype) >= 8
+    dlhs_rhs = rhs_pad if kernel_transpose_rhs else rhs_pad.swapaxes(1, 2)
+    with _pallas_matmul_precision_context(compute_dtype, force_fp32=eff_prec == jax.lax.Precision.HIGHEST):
+      dlhs_pad = gmm_v2.gmm_v2(
+          lhs=grad_pad,
+          rhs=dlhs_rhs,
+          group_sizes=group_sizes,
+          rhs_scale=None,
+          preferred_element_type=lhs_pad.dtype,
+          maybe_quantize_lhs=False,
+          transpose_rhs=kernel_transpose_rhs,
+      )
+      drhs_pad = tgmm_v2.tgmm_v2(
+          lhs=lhs_pad,
+          rhs=grad_pad,
+          group_sizes=group_sizes,
+          num_actual_groups=num_groups,
+          rhs_scale=None,
+          precision=eff_prec,
+          preferred_element_type=rhs_pad.dtype,
+      )
+    dlhs = jnp.where(valid_rows, dlhs_pad[:m, :k].astype(lhs.dtype), jnp.zeros((), dtype=lhs.dtype))
+    return dlhs, drhs_pad[:, :k, :n].astype(rhs.dtype), None
+
+  raise ValueError(f"Unsupported Pallas grouped matmul backend {backend_kind!r}.")
+
+
+_pallas_grouped_matmul.defvjp(_pallas_grouped_matmul_fwd, _pallas_grouped_matmul_bwd)
+
+
+def grouped_matmul(
+    lhs: jax.Array,
+    rhs: jax.Array,
+    group_sizes: jax.Array,
+    *,
+    backend: str = "ragged_dot",
+    is_tpu: bool = False,
+    preferred_element_type: Any = None,
+    precision: jax.lax.Precision | None = None,
+    cast_tangent_dtypes: bool = False,
+) -> jax.Array:
+  """Unified grouped matmul dispatcher across `ragged_dot`, `tokamax` (`mosaic`), and `gmm_v2` (`mosaic_tpu_v2`).
+
+  Strictly honors `backend`:
+    - `'ragged_dot'` (or `is_tpu=False`): `jax.lax.ragged_dot`.
+    - `'tokamax'`: `tokamax.ragged_dot(..., implementation='mosaic')`.
+    - `'gmm_v2'`: public `tokamax.ragged_dot(..., implementation='mosaic_tpu_v2')` on TPU gen >= 5 when
+      inputs are non-`float32`, `preferred_element_type` matches both input dtypes, and live TPU or
+      `tokamax_cross_compile` is active. `float32` precision, mixed output dtype (e.g. `bfloat16` inputs
+      with `preferred_element_type=jnp.float32`, where `mosaic_tpu_v2` backward passes mixed dtypes to
+      `tgmm_v2`), AOT lowering, or older Tokamax route through `_pallas_grouped_matmul` backed by
+      upstream `tokamax._src.ops.gmm_v2.{gmm_v2,tgmm_v2}` (falling back to the deprecated fork only on
+      `tokamax==0.0.12` ImportError), preserving `float32` MXU precision for `float32` inputs and casting
+      backward gradients to `lhs.dtype` for mixed output dtypes. On TPU gen < 5 (e.g. v4, where
+      `tokamax` Mosaic ragged dot VJP raises `NotImplementedError`), falls back directly to
+      `jax.lax.ragged_dot`.
+  """
+  if backend not in ("ragged_dot", "gmm_v2", "tokamax"):
+    raise ValueError(f"Unknown grouped matmul backend {backend!r}; expected 'ragged_dot', 'gmm_v2', or 'tokamax'.")
+
+  out_dtype = jnp.dtype(lhs.dtype if preferred_element_type is None else preferred_element_type)
+  group_sizes_i32 = group_sizes.astype(jnp.int32)
+  valid_rows = (jnp.arange(lhs.shape[0], dtype=jnp.int32) < jnp.sum(group_sizes_i32))[:, None]
+  lhs_safe = jnp.where(valid_rows, lhs, jnp.zeros((), dtype=lhs.dtype))
+  compute_dtype = jnp.result_type(lhs.dtype, rhs.dtype)
+  eff_prec = _matmul_precision(compute_dtype) if precision is None else precision
+
+  if backend == "ragged_dot" or not is_tpu:
+    out = jax.lax.ragged_dot(
+        lhs_safe,
+        rhs,
+        group_sizes_i32,
+        precision=eff_prec,
+        preferred_element_type=jnp.float32,
+    ).astype(out_dtype)
+    return jnp.where(valid_rows, out, jnp.zeros((), dtype=out_dtype))
+
+  if backend == "tokamax":
+    _log_kernel_dispatch(
+        "gmm_tokamax_mosaic",
+        "MoE grouped_matmul(backend='tokamax') resolved to public tokamax.ragged_dot(implementation='mosaic')",
+    )
+    return _run_tokamax_ragged_dot(
+        lhs_safe,
+        rhs,
+        group_sizes_i32,
+        out_dtype=out_dtype,
+        valid_rows=valid_rows,
+        implementation="mosaic",
+        precision=eff_prec,
+        cast_tangent_dtypes=cast_tangent_dtypes,
+    )
+
+  # backend == "gmm_v2" on TPU.
+  if not _tpu_generation_at_least(5):
+    _log_kernel_dispatch(
+        "gmm_v2_v4_ragged_dot",
+        "MoE grouped_matmul(backend='gmm_v2') fell back to jax.lax.ragged_dot on TPU gen < 5",
+    )
+    out = jax.lax.ragged_dot(
+        lhs_safe,
+        rhs,
+        group_sizes_i32,
+        precision=eff_prec,
+        preferred_element_type=jnp.float32,
+    ).astype(out_dtype)
+    return jnp.where(valid_rows, out, jnp.zeros((), dtype=out_dtype))
+
+  can_run_tokamax_tpu = jax.default_backend() == "tpu" or _tokamax_cross_compile_enabled()
+  is_f32 = jnp.dtype(compute_dtype) == jnp.dtype(jnp.float32) or eff_prec == jax.lax.Precision.HIGHEST
+  has_mixed_out_dtype = out_dtype != jnp.dtype(lhs.dtype) or out_dtype != jnp.dtype(rhs.dtype)
+  if not is_f32 and not has_mixed_out_dtype and can_run_tokamax_tpu and tokamax_gmm_v2_available():
+    _log_kernel_dispatch(
+        "gmm_tokamax_v2",
+        "MoE grouped_matmul(backend='gmm_v2') resolved to public tokamax.ragged_dot(implementation='mosaic_tpu_v2')",
+    )
+    return _run_tokamax_ragged_dot(
+        lhs_safe,
+        rhs,
+        group_sizes_i32,
+        out_dtype=out_dtype,
+        valid_rows=valid_rows,
+        implementation="mosaic_tpu_v2",
+        precision=eff_prec,
+        cast_tangent_dtypes=cast_tangent_dtypes,
+    )
+
+  if is_f32:
+    reason = "float32 precision"
+  elif has_mixed_out_dtype:
+    reason = "mixed output dtype"
+  else:
+    reason = "AOT or no mosaic_tpu_v2"
+  _log_kernel_dispatch(
+      f"gmm_v2_custom_vjp_{reason}",
+      f"MoE grouped_matmul(backend='gmm_v2') routed to upstream tokamax._src.ops.gmm_v2 custom VJP ({reason})",
+  )
+  return _pallas_grouped_matmul(lhs, rhs, group_sizes_i32, backend, is_tpu, out_dtype, eff_prec)
+
+
+# ==============================================================================
+# Unified Tokamax Fused Linear Softmax Cross-Entropy
+# ==============================================================================
+
+
+def _resolve_linear_ce_param_axes(
+    sharding: Sharding | None,
+    lm_head_kernel_shape: tuple[int, int],
+    mesh: Any,
+) -> tuple[MeshAxes, MeshAxes]:
+  """Resolves `(embed_entry, vocab_entry)` for `lm_head.kernel` `(H, V)` using M3 param divisibility rules."""
+  if sharding is None or mesh is None:
+    return None, None
+  raw_spec = sharding("lm_head", ("embed", "vocab"), TensorType.WEIGHT)
+  embed_ax = resolve_mesh_axes(mesh, raw_spec[0])
+  vocab_ax = resolve_mesh_axes(mesh, raw_spec[1])
+  h_dim, v_dim = int(lm_head_kernel_shape[0]), int(lm_head_kernel_shape[1])
+  if embed_ax is not None and h_dim % mesh_axis_size(mesh, embed_ax) != 0:
+    embed_ax = None
+  if vocab_ax is not None and v_dim % mesh_axis_size(mesh, vocab_ax) != 0:
+    vocab_ax = None
+  return embed_ax, vocab_ax
+
+
+def can_use_tokamax_linear_ce(
+    lm_head_kernel_shape: tuple[int, int],
+    *,
+    dtype: Any,
+    weight_dtype: Any,
+    sharding: Sharding | None = None,
+    mesh: Any = None,
+    z_loss_multiplier: float = 0.0,
+    enabled: bool = True,
+) -> bool:
+  """Returns True when Tokamax Pallas fused linear cross-entropy can safely run on the active TPU (gen >= 5) mesh."""
+  if not enabled or float(z_loss_multiplier) != 0.0:
+    return False
+  active_mesh = _active_mesh_or_none(mesh)
+  if not _tokamax_tpu_op_supported(active_mesh):
+    return False
+  if not _tpu_generation_at_least(5, active_mesh):
+    return False
+  if not tokamax_linear_ce_available():
+    return False
+  if jnp.dtype(dtype) not in (jnp.bfloat16, jnp.float32):
+    return False
+  if jnp.dtype(weight_dtype) not in (jnp.bfloat16, jnp.float32):
+    return False
+  h_dim, v_dim = int(lm_head_kernel_shape[0]), int(lm_head_kernel_shape[1])
+  if h_dim % 128 != 0 or v_dim % 128 != 0:
+    return False
+  _, vocab_ax = _resolve_linear_ce_param_axes(sharding, (h_dim, v_dim), active_mesh)
+  if active_mesh is not None and vocab_ax is not None and mesh_axis_size(active_mesh, vocab_ax) > 1:
+    return False
+  return True
+
+
+def _config_disables_tokamax_linear_ce(cfg: Any) -> bool:
+  """Returns True when a pyconfig, `TrainingConfig`, or `ModelConfig` sets an incompatible loss/head option."""
+  if cfg is None:
+    return False
+  if int(getattr(cfg, "num_vocab_tiling", 1)) > 1:
+    return True
+  if float(getattr(cfg, "z_loss_multiplier", 0.0) or 0.0) != 0.0:
+    return True
+  if float(getattr(cfg, "final_logits_soft_cap", None) or 0.0) != 0.0:
+    return True
+  transforms_cfg = getattr(cfg, "transforms", None)
+  if bool(getattr(cfg, "parameter_memory_host_offload", False)) or bool(
+      getattr(transforms_cfg, "parameter_memory_host_offload", False)
+  ):
+    return True
+  lora_cfg = getattr(cfg, "lora", None)
+  lora_enabled = (
+      bool(lora_cfg.get("enable_lora", False))
+      if isinstance(lora_cfg, dict)
+      else bool(getattr(lora_cfg, "enable_lora", False))
+  )
+  if lora_enabled or bool(getattr(cfg, "enable_lora", False)):
+    return True
+  if bool(getattr(cfg, "logits_dot_in_fp32", False)):
+    return True
+  return False
+
+
+def _resolve_config_dtype(
+    primary_cfg: Any,
+    fallback_cfg: Any,
+    primary_attr: str,
+    typed_attr: str,
+    fallback: Any,
+) -> Any:
+  """Resolves dtype from legacy `dtype`/`weight_dtype` or typed `ModelConfig` `compute_dtype`/`param_dtype`."""
+  for cfg in (primary_cfg, fallback_cfg):
+    if cfg is None:
+      continue
+    raw = getattr(cfg, primary_attr, None)
+    if raw is None:
+      raw = getattr(cfg, typed_attr, None)
+    if raw is not None:
+      return getattr(raw, "value", raw)
+  return fallback
+
+
+def model_supports_tokamax_linear_ce(
+    model: Any,
+    config: Any,
+    *,
+    train_cfg: Any = None,
+    require_defer_lm_head: bool = False,
+    mesh: Any = None,
+) -> bool:
+  """Checks whether `model` and `config`/`train_cfg` support opt-in Tokamax fused linear cross-entropy on TPU."""
+  model_cfg = getattr(model, "config", None)
+  model_train_cfg = getattr(model, "train_cfg", None)
+  if train_cfg is not None:
+    runtime_cfg = train_cfg
+  elif model_train_cfg is not None and (
+      config is None or config is model_cfg or not hasattr(config, "use_tokamax_linear_ce")
+  ):
+    runtime_cfg = model_train_cfg
+  else:
+    runtime_cfg = config
+  if not bool(getattr(runtime_cfg, "use_tokamax_linear_ce", False)):
+    return False
+  for cfg_src in (runtime_cfg, config, model_cfg):
+    if _config_disables_tokamax_linear_ce(cfg_src):
+      return False
+  if require_defer_lm_head and not bool(getattr(model, "SUPPORTS_DEFER_LM_HEAD_TO_LOSS", False)):
+    return False
+  lm_head = getattr(model, "lm_head", None)
+  if lm_head is None or not hasattr(lm_head, "kernel") or getattr(lm_head, "bias", None) is not None:
+    return False
+  kernel_param = lm_head.kernel
+  kernel_val = kernel_param[...] if hasattr(kernel_param, "__getitem__") else kernel_param
+  kernel_shape = tuple(int(d) for d in kernel_val.shape)
+  if len(kernel_shape) != 2:
+    return False
+  dtype = _resolve_config_dtype(config, model_cfg, "dtype", "compute_dtype", kernel_val.dtype)
+  weight_dtype = _resolve_config_dtype(config, model_cfg, "weight_dtype", "param_dtype", kernel_val.dtype)
+  return can_use_tokamax_linear_ce(
+      kernel_shape,
+      dtype=dtype,
+      weight_dtype=weight_dtype,
+      sharding=getattr(model, "sharding", None),
+      mesh=mesh or getattr(model, "mesh", None),
+      z_loss_multiplier=0.0,
+      enabled=True,
+  )
+
+
+def linear_cross_entropy(
+    hidden_states: jax.Array,
+    targets: jax.Array,
+    lm_head_kernel: jax.Array,
+    *,
+    mask: jax.Array | None = None,
+    sharding: Sharding | None = None,
+    mesh: Any = None,
+    reduction: Literal["mean", "sum"] = "mean",
+    backend: Literal["auto", "tokamax", "jax"] = "auto",
+    _implementation: str | tuple[str, ...] | None = None,
+) -> jax.Array:
+  """Computes linear projection + softmax cross-entropy, using Tokamax fused Pallas kernel on TPU gen >= 5.
+
+  When `lm_head_kernel` `(H, V)` is sharded along `H` (e.g. FSDP/expert parameter sharding), keeps
+  `lm_head_kernel` sharded in `shard_map` `in_specs` and runs `jax.lax.all_gather` inside the body so
+  autodiff transposes the weight gradient into `psum_scatter` instead of a full replicated all-reduce.
+  """
+  if reduction not in ("mean", "sum"):
+    raise ValueError(f"Expected reduction in ('mean', 'sum'); got {reduction!r}.")
+  if backend not in ("auto", "tokamax", "jax"):
+    raise ValueError(f"Expected backend in ('auto', 'tokamax', 'jax'); got {backend!r}.")
+
+  active_mesh = _active_mesh_or_none(mesh)
+  use_tokamax = False
+  if backend == "tokamax":
+    if not tokamax_linear_ce_available():
+      raise ImportError("backend='tokamax' requested, but tokamax.linear_softmax_cross_entropy_loss is unavailable.")
+    if _implementation is None and not can_use_tokamax_linear_ce(
+        (lm_head_kernel.shape[0], lm_head_kernel.shape[1]),
+        dtype=hidden_states.dtype,
+        weight_dtype=lm_head_kernel.dtype,
+        sharding=sharding,
+        mesh=active_mesh,
+        z_loss_multiplier=0.0,
+        enabled=True,
+    ):
+      raise ValueError(
+          "backend='tokamax' requested for linear_cross_entropy, but mesh/shapes/sharding are ineligible "
+          f"(hidden_states={hidden_states.shape}, lm_head_kernel={lm_head_kernel.shape})."
+      )
+    use_tokamax = True
+  elif backend == "auto":
+    use_tokamax = can_use_tokamax_linear_ce(
+        (lm_head_kernel.shape[0], lm_head_kernel.shape[1]),
+        dtype=hidden_states.dtype,
+        weight_dtype=lm_head_kernel.dtype,
+        sharding=sharding,
+        mesh=active_mesh,
+        z_loss_multiplier=0.0,
+        enabled=True,
+    )
+
+  if not use_tokamax:
+    logits = jnp.matmul(
+        hidden_states,
+        lm_head_kernel.astype(hidden_states.dtype),
+        preferred_element_type=jnp.float32,
+    ).astype(jnp.float32)
+    log_probs = jax.nn.log_softmax(logits, axis=-1)
+    t_i32 = targets.astype(jnp.int32)
+    if mask is not None:
+      valid = mask != 0
+      t_safe = jnp.where(valid, t_i32, 0)
+      per_tok = -jnp.take_along_axis(log_probs, t_safe[..., None], axis=-1).squeeze(-1)
+      m_f32 = mask.astype(jnp.float32)
+      loss_sum = jnp.sum(per_tok * m_f32)
+      if reduction == "sum":
+        return loss_sum.astype(jnp.float32)
+      return (loss_sum / jnp.maximum(jnp.sum(m_f32), 1.0)).astype(jnp.float32)
+    per_tok = -jnp.take_along_axis(log_probs, t_i32[..., None], axis=-1).squeeze(-1)
+    loss_sum = jnp.sum(per_tok)
+    if reduction == "sum":
+      return loss_sum.astype(jnp.float32)
+    return (loss_sum / jnp.array(float(targets.size), dtype=jnp.float32)).astype(jnp.float32)
+
+  tk = _import_tokamax(required=True)
+  assert tk is not None
+  b, s, h_dim = hidden_states.shape
+  v_dim = lm_head_kernel.shape[1]
+
+  batch_entry: MeshAxes = None
+  length_entry: MeshAxes = None
+  embed_entry: MeshAxes = None
+  if active_mesh is not None and sharding is not None:
+    act_spec = sharding("linear_ce_hidden", ("batch", "norm_length", "embed"), TensorType.ACTIVATION)
+    cand_b = resolve_mesh_axes(active_mesh, act_spec[0])
+    cand_l = resolve_mesh_axes(active_mesh, act_spec[1])
+    if cand_l is None:
+      alt_spec = sharding("linear_ce_hidden", ("batch", "length", "embed"), TensorType.ACTIVATION)
+      cand_l = resolve_mesh_axes(active_mesh, alt_spec[1])
+    if cand_b is not None and b % mesh_axis_size(active_mesh, cand_b) == 0:
+      batch_entry = cand_b
+    if cand_l is not None and s % mesh_axis_size(active_mesh, cand_l) == 0:
+      length_entry = cand_l
+    embed_entry, vocab_entry = _resolve_linear_ce_param_axes(sharding, (h_dim, v_dim), active_mesh)
+    if vocab_entry is not None and mesh_axis_size(active_mesh, vocab_entry) > 1:
+      raise ValueError(f"Tokamax linear_cross_entropy requires unsharded vocab; got vocab_axes={vocab_entry!r}.")
+
+  def _per_shard(
+      h_l: jax.Array,
+      t_l: jax.Array,
+      m_l: jax.Array | None,
+      w_l: jax.Array,
+  ) -> jax.Array:
+    b_l, s_l, _ = h_l.shape
+    w_cast = w_l.astype(h_l.dtype) if w_l.dtype != h_l.dtype else w_l
+    w_full = jax.lax.all_gather(w_cast, embed_entry, axis=0, tiled=True) if embed_entry is not None else w_cast
+    x_flat = h_l.reshape(b_l * s_l, h_dim)
+    t_flat = t_l.reshape(b_l * s_l).astype(jnp.int32)
+    if m_l is not None:
+      t_safe = jnp.where(m_l.reshape(b_l * s_l) != 0, t_flat, 0)
+    else:
+      t_safe = t_flat
+    impl: Any = _implementation if _implementation is not None else "mosaic_tpu"
+    _log_kernel_dispatch(
+        f"linear_ce_tokamax_{impl}_{embed_entry}",
+        f"Linear CE resolved to tokamax.linear_softmax_cross_entropy_loss(implementation={impl!r}, "
+        f"local_tokens={b_l * s_l}, H={h_dim}, V={v_dim}, w_embed_axes={embed_entry!r})",
+    )
+    per_tok = tk.linear_softmax_cross_entropy_loss(
+        x_flat,
+        t_safe,
+        w_full,
+        reduction="none",
+        implementation=impl,
+    )
+    return per_tok.reshape(b_l, s_l).astype(jnp.float32)
+
+  mask_aligned: jax.Array | None = mask
+  if active_mesh is None or (batch_entry is None and length_entry is None and embed_entry is None):
+    per_tok = _per_shard(hidden_states, targets, mask, lm_head_kernel)
+  else:
+    h_spec = P(batch_entry, length_entry, None)
+    t_spec = P(batch_entry, length_entry)
+    m_spec = t_spec if mask is not None else None
+    w_spec = P(embed_entry, None)
+    h_in = ensure_explicit_spec(hidden_states, h_spec, active_mesh)
+    t_in = ensure_explicit_spec(targets, t_spec, active_mesh)
+    m_in = ensure_explicit_spec(mask, m_spec, active_mesh)
+    w_in = ensure_explicit_spec(lm_head_kernel, w_spec, active_mesh)
+    mask_aligned = m_in
+    per_tok = jax.shard_map(
+        _per_shard,
+        mesh=active_mesh,
+        in_specs=(h_spec, t_spec, m_spec, w_spec),
+        out_specs=t_spec,
+        check_vma=False,
+    )(h_in, t_in, m_in, w_in)
+
+  if mask_aligned is not None:
+    m_f32 = mask_aligned.astype(jnp.float32)
+    loss_sum = jnp.sum(per_tok * m_f32)
+    if reduction == "sum":
+      return loss_sum.astype(jnp.float32)
+    return (loss_sum / jnp.maximum(jnp.sum(m_f32), 1.0)).astype(jnp.float32)
+
+  loss_sum = jnp.sum(per_tok)
+  if reduction == "sum":
+    return loss_sum.astype(jnp.float32)
+  return (loss_sum / jnp.array(float(targets.size), dtype=jnp.float32)).astype(jnp.float32)
+
+
+# ==============================================================================
+# Unified Tokamax Gated DeltaNet (delegates to shared `kernels/attention/tokamax_gdn.py`)
+# ==============================================================================
+
+
+def _tpu_gdn_supported(mesh: Any = None) -> bool:
+  """Returns True on a live TPU gen >= 6 backend (`tokamax_gdn` does not support CPU->TPU cross-compile)."""
+  if not is_tpu_mesh(mesh) or jax.default_backend() != "tpu":
+    return False
+  return _tpu_generation_at_least(6, mesh)
+
+
+def _relabel_segment_ids_on_resets(seg_l: jax.Array, cp_axis_name: str | None) -> jax.Array:
+  """Assigns monotonic positive run IDs so zero-padding gaps reset state identically to `compute_segment_resets`."""
+  seg_pos = jax.lax.stop_gradient(jnp.maximum(seg_l.astype(jnp.int32), 0))
+  if cp_axis_name is None:
+    prev_last = jnp.zeros((seg_pos.shape[0], 1), dtype=jnp.int32)
+  else:
+    cp_size = jax.lax.axis_size(cp_axis_name)
+    rank = jax.lax.axis_index(cp_axis_name)
+    shifted = jax.lax.ppermute(seg_pos[:, -1:], cp_axis_name, [(i, (i + 1) % cp_size) for i in range(cp_size)])
+    prev_last = jnp.where(rank == 0, 0, shifted)
+  resets = compute_segment_resets(seg_pos, prev_last_seg=prev_last).astype(jnp.int32)
+  local_ids = jnp.cumsum(resets, axis=1)
+  if cp_axis_name is not None:
+    cp_size = jax.lax.axis_size(cp_axis_name)
+    rank = jax.lax.axis_index(cp_axis_name)
+    all_totals = jax.lax.all_gather(local_ids[:, -1:], cp_axis_name, axis=0)
+    rank_mask = (jnp.arange(cp_size, dtype=jnp.int32) < rank)[:, None, None]
+    offset = jnp.sum(jnp.where(rank_mask, all_totals, 0), axis=0)
+    local_ids = local_ids + offset
+  return jnp.where(seg_pos > 0, local_ids, 0)
+
+
+def gated_delta_net(
+    query: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    g: jax.Array,
+    beta_logits: jax.Array,
+    *,
+    chunk_size: int = 64,
+    use_qk_l2norm: bool = True,
+    batch_axes: tuple[str, ...] = (),
+    length_axes: tuple[str, ...] = (),
+    segment_ids: jax.Array | None = None,
+    backend: str = "auto",
+    mesh: Any = None,
+    _implementation: str = "mosaic",
+) -> jax.Array | None:
+  """Executes Gated DeltaNet via `maxtext.kernels.attention.tokamax_gdn.tokamax_chunk_gated_delta_rule`.
+
+  Delegates directly to the shared adapter around public `tokamax.ops.gated_delta_net` with
+  `use_gate_in_kernel=False` and `use_beta_sigmoid_in_kernel=True` (skipping `base.GatedDeltaNet`'s
+  effectful post-sigmoid `checkify.debug_check` under remat). Grouped query/key heads
+  (`num_v_heads % num_k_heads == 0`) are accepted without prior `jnp.repeat`.
+
+  Args:
+    query: `(B, S, H_QK, K)` query tensor.
+    key: `(B, S, H_QK, K)` key tensor.
+    value: `(B, S, H_V, V)` value tensor.
+    g: `(B, S, H_V)` pre-activated natural-log decay (`<= 0`).
+    beta_logits: `(B, S, H_V)` pre-sigmoid beta logits (sigmoid is computed inside the kernel).
+    chunk_size: Recurrence chunk size (`(16, 32, 64, 128, 256, 512)` unpacked; `(16, 32, 64, 128)` for packed/CP).
+    use_qk_l2norm: Whether to apply L2 normalization to `query` and `key` inside the kernel.
+    batch_axes: Mesh axis names sharding the batch dimension (`B`).
+    length_axes: Mesh axis names sharding the sequence dimension (`S`, sequence context parallel).
+    segment_ids: Optional `(B, S)` packed document segment IDs (`<= 0` for padding). Relabeled monotonically
+      across resets so interior masked-out gaps isolate recurrent state identically to `compute_segment_resets`.
+    backend: `'auto'` (returns `None` if ineligible so caller falls back to pure-JAX),
+      `'tokamax'` (fails closed with an exception if ineligible), or `'jax'` (always returns `None`).
+    mesh: Optional JAX mesh; defaults to the active mesh in scope.
+
+  Returns:
+    `(B, S, H_V, V)` attention output cast to `value.dtype`, or `None` when pure-JAX fallback should be used.
+  """
+  if backend not in ("auto", "tokamax", "jax"):
+    raise ValueError(f"Unknown GDN kernel backend {backend!r}; expected 'auto', 'tokamax', or 'jax'.")
+  if backend == "jax":
+    return None
+
+  fail_closed = backend == "tokamax"
+
+  def _reject(msg: str, exc_cls: type[Exception] = ValueError) -> None:
+    if fail_closed:
+      raise exc_cls(msg)
+
+  active_mesh = _active_mesh_or_none(mesh)
+  if _implementation == "mosaic" and not _tpu_gdn_supported(active_mesh):
+    return _reject(
+        "GDN backend 'tokamax' requires a live TPU gen >= 6 backend (offline CPU->TPU cross-compilation is unsupported).",
+        ValueError,
+    )
+  if not tokamax_gdn_available():
+    return _reject(
+        "GDN backend 'tokamax' requested, but `tokamax.ops.gated_delta_net` is unavailable in this Tokamax build.",
+        ImportError,
+    )
+
+  from maxtext.kernels.attention import tokamax_gdn  # pylint: disable=import-outside-toplevel
+
+  b, s, num_k_heads, head_k_dim = query.shape
+  num_v_heads, head_v_dim = value.shape[2], value.shape[-1]
+  if segment_ids is not None and segment_ids.shape != (b, s):
+    return _reject(f"Tokamax GDN requires segment_ids shape {(b, s)}; got {segment_ids.shape}.")
+  if head_k_dim < 1 or head_k_dim > 256:
+    return _reject(f"Tokamax GDN requires head_k_dim in [1, 256]; got {head_k_dim}.")
+  if (
+      query.dtype not in (jnp.bfloat16, jnp.float32)
+      or key.dtype not in (jnp.bfloat16, jnp.float32)
+      or value.dtype not in (jnp.bfloat16, jnp.float32)
+  ):
+    return _reject(
+        "Tokamax GDN requires bfloat16 or float32 inputs; "
+        f"got query={query.dtype}, key={key.dtype}, value={value.dtype}."
+    )
+  if query.shape[2] != key.shape[2]:
+    return _reject(f"Tokamax GDN requires query and key head counts to match; got {query.shape[2]} vs {key.shape[2]}.")
+  if num_k_heads <= 0 or num_v_heads <= 0 or num_v_heads % num_k_heads != 0:
+    return _reject(
+        f"Tokamax GDN requires num_v_heads ({num_v_heads}) to be a positive multiple of num_k_heads ({num_k_heads})."
+    )
+
+  eff_batch_axes = tuple(
+      ax
+      for ax in batch_axes
+      if active_mesh is not None and ax in active_mesh.axis_names and int(active_mesh.shape[ax]) > 1
+  )
+  eff_length_axes = tuple(
+      ax
+      for ax in length_axes
+      if active_mesh is not None and ax in active_mesh.axis_names and int(active_mesh.shape[ax]) > 1
+  )
+  if eff_batch_axes and b % math.prod(int(active_mesh.shape[ax]) for ax in eff_batch_axes) != 0:
+    eff_batch_axes = ()
+
+  cp_size = math.prod(int(active_mesh.shape[ax]) for ax in eff_length_axes) if (active_mesh and eff_length_axes) else 1
+  allowed_chunks = (
+      tokamax_gdn.TOKAMAX_GDN_PACKED_OR_SEQ_CP_CHUNK_SIZES
+      if (cp_size > 1 or segment_ids is not None)
+      else tokamax_gdn.TOKAMAX_GDN_UNPACKED_CHUNK_SIZES
+  )
+  if isinstance(chunk_size, bool) or chunk_size not in allowed_chunks:
+    return _reject(f"Tokamax GDN requires chunk_size in {allowed_chunks}; got {chunk_size}.")
+
+  if cp_size > 1:
+    if len(eff_length_axes) != 1:
+      return _reject(f"Tokamax GDN context parallelism requires a single length mesh axis; got {eff_length_axes}.")
+    if not _tokamax_gdn_cp_supported():
+      return _reject(
+          "Tokamax GDN sequence context parallelism requires `ContextParallelMetadata` in this Tokamax build.",
+          ImportError,
+      )
+    if _implementation == "mosaic" and (head_k_dim % 128 != 0 or head_v_dim % 128 != 0):
+      return _reject(
+          f"Tokamax GDN context parallelism requires K, V divisible by 128; got K={head_k_dim}, V={head_v_dim}."
+      )
+    if s % (cp_size * chunk_size) != 0:
+      return _reject(f"Sequence length {s} must be divisible by cp_size * chunk_size ({cp_size * chunk_size}).")
+  elif s % chunk_size != 0:
+    return _reject(f"Sequence length {s} must be divisible by chunk_size ({chunk_size}).")
+
+  _log_kernel_dispatch(
+      f"gdn_tokamax_native_cp{cp_size}_{_implementation}",
+      f"GDN resolved to tokamax_gdn.tokamax_chunk_gated_delta_rule(implementation={_implementation!r}, "
+      f"use_qk_l2norm={use_qk_l2norm}, cp_size={cp_size}, chunk_size={chunk_size})",
+  )
+
+  out_dtype = value.dtype
+  cp_axis_name = eff_length_axes[0] if cp_size > 1 else None
+
+  def _run_local(
+      q_l: jax.Array,
+      k_l: jax.Array,
+      v_l: jax.Array,
+      g_l: jax.Array,
+      b_l: jax.Array,
+      seg_l: jax.Array | None = None,
+  ) -> jax.Array:
+    relabelled_seg = None if seg_l is None else _relabel_segment_ids_on_resets(seg_l, cp_axis_name)
+    out_l, _ = tokamax_gdn.tokamax_chunk_gated_delta_rule(
+        query=q_l,
+        key=k_l,
+        value=v_l,
+        g=g_l,
+        b=b_l,
+        chunk_size=chunk_size,
+        initial_state=None,
+        output_final_state=False,
+        use_qk_norm_in_gdn=use_qk_l2norm,
+        compute_dtype=out_dtype,
+        mesh=active_mesh if cp_axis_name is not None else None,
+        cp_axis=cp_axis_name,
+        segment_ids=relabelled_seg,
+        residual_checkpoint_name=tokamax_gdn.TOKAMAX_GDN_RESIDUAL_CHECKPOINT_NAME,
+        cp_residual_checkpoint_name="context",
+        implementation=_implementation,
+    )
+    return out_l.astype(out_dtype)
+
+  mesh_size = math.prod(int(active_mesh.shape[ax]) for ax in active_mesh.axis_names) if active_mesh is not None else 1
+  has_explicit_axis = active_mesh is not None and any(
+      t == jax.sharding.AxisType.Explicit for t in getattr(active_mesh, "axis_types", ())
+  )
+  if active_mesh is None or (mesh_size <= 1 and not has_explicit_axis):
+    seg_arg = None if segment_ids is None else segment_ids.astype(jnp.int32)
+    return _run_local(query, key, value, g, beta_logits, seg_arg)
+
+  b_entry: MeshAxes = eff_batch_axes[0] if len(eff_batch_axes) == 1 else (eff_batch_axes or None)
+  l_entry: MeshAxes = eff_length_axes[0] if len(eff_length_axes) == 1 else (eff_length_axes or None)
+  spec4 = P(b_entry, l_entry, None, None)
+  spec3 = P(b_entry, l_entry, None)
+  spec2 = P(b_entry, l_entry)
+
+  q_in = ensure_explicit_spec(query, spec4, active_mesh)
+  k_in = ensure_explicit_spec(key, spec4, active_mesh)
+  v_in = ensure_explicit_spec(value, spec4, active_mesh)
+  g_in = ensure_explicit_spec(g, spec3, active_mesh)
+  b_in = ensure_explicit_spec(beta_logits, spec3, active_mesh)
+  if segment_ids is not None:
+    seg_in = ensure_explicit_spec(segment_ids.astype(jnp.int32), spec2, active_mesh)
+    return jax.shard_map(
+        _run_local,
+        mesh=active_mesh,
+        in_specs=(spec4, spec4, spec4, spec3, spec3, spec2),
+        out_specs=spec4,
+        check_vma=False,
+    )(q_in, k_in, v_in, g_in, b_in, seg_in)
+
+  return jax.shard_map(
+      _run_local,
+      mesh=active_mesh,
+      in_specs=(spec4, spec4, spec4, spec3, spec3),
+      out_specs=spec4,
+      check_vma=False,
+  )(q_in, k_in, v_in, g_in, b_in)

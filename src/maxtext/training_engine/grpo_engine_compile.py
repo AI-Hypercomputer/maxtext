@@ -14,14 +14,18 @@
 
 """Tunix GRPO engine and synthetic micro-batch builders for `maxtext_engine_compile`."""
 
+from __future__ import annotations
+
 import dataclasses
 import math
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import jax
 from maxtext.configs import pyconfig
-from maxtext.training_engine import abstract_engine
 import numpy as np
+
+if TYPE_CHECKING:
+  from tunix.rl.common import datatypes  # pylint: disable=g-import-not-at-top
 
 # Default pad and EOS token IDs used for AOT compilation so no tokenizer is loaded.
 GRPO_PAD_ID = 0
@@ -30,7 +34,7 @@ GRPO_EOS_ID = GRPO_PAD_ID
 
 def get_rl_micro_batch(
     config: pyconfig.HyperParameters, algo_cfg: Any, mesh: jax.sharding.Mesh
-) -> abstract_engine.RLTrainerPayload:
+) -> datatypes.RLTrainerPayload:
   """Builds a synthetic `RLTrainerPayload` micro-batch matching Tunix's orchestrator layout.
 
   Constructs synthetic rollouts with `max_prefill_predict_length` prompt tokens
@@ -40,7 +44,7 @@ def get_rl_micro_batch(
   into payloads via `payload_builder.create_trainer_payloads`, and assembles one
   micro-batch
   using Tunix's `create_batch_assembler`:
-  - When `config.max_seq_token_per_tpu > 0`, uses `SequencePackedBatchAssembler`
+  - When `config.max_seq_tokens_per_device > 0`, uses `SequencePackedBatchAssembler`
     with one packed row per data-parallel shard (`fsdp * data * fsdp_transpose *
     expert`)
     and at most `config.max_segments_per_packed_row` sequences per row.
@@ -50,10 +54,10 @@ def get_rl_micro_batch(
   Populates `routed_experts` when `config.router_replay=True` and reference
   log-probabilities when `algo_cfg.requires_reference_kl=True`.
   """
-  from tunix.dist_rl.common import datatypes  # pylint: disable=g-import-not-at-top,import-outside-toplevel
-  from tunix.dist_rl.orchestrator import batch_assembly  # pylint: disable=g-import-not-at-top,import-outside-toplevel
-  from tunix.dist_rl.orchestrator import payload_builder  # pylint: disable=g-import-not-at-top,import-outside-toplevel
-  from tunix.rl import packing  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.common import datatypes  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.common import packing  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.infra.orchestrator import batch_assembly  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.infra.orchestrator import payload_builder  # pylint: disable=g-import-not-at-top,import-outside-toplevel
 
   prompt_length = config.max_prefill_predict_length
   completion_length = config.max_target_length - prompt_length
@@ -79,7 +83,7 @@ def get_rl_micro_batch(
           train_micro_batch_size=int(config.micro_batch_size_to_train_on),
           max_prompt_length=prompt_length,
           max_response_length=completion_length,
-          max_seq_token_per_tpu=config.max_seq_token_per_tpu or None,
+          max_seq_tokens_per_device=config.max_seq_tokens_per_device or None,
           max_segments_per_packed_row=config.max_segments_per_packed_row or None,
           num_data_shards=num_data_shards,
       ),
@@ -138,7 +142,7 @@ def get_rl_micro_batch(
 
 def get_shaped_rl_micro_batch(
     config: pyconfig.HyperParameters, algo_cfg: Any, mesh: jax.sharding.Mesh
-) -> abstract_engine.RLTrainerPayload:
+) -> datatypes.RLTrainerPayload:
   """Returns `get_rl_micro_batch` converted to `jax.ShapeDtypeStruct` leaves with empty metadata."""
   micro_batch = get_rl_micro_batch(config, algo_cfg, mesh)
   return jax.tree.map(
@@ -149,7 +153,7 @@ def get_shaped_rl_micro_batch(
 
 def describe_rl_micro_batch(
     config: pyconfig.HyperParameters,
-    micro_batch: abstract_engine.RLTrainerPayload,
+    micro_batch: datatypes.RLTrainerPayload,
 ) -> str:
   """Formats a human-readable summary of the RL micro-batch being compiled."""
   prompt_length = config.max_prefill_predict_length
@@ -190,7 +194,7 @@ def build_grpo_engine(
     config: pyconfig.HyperParameters,
     topology_mesh: jax.sharding.Mesh,
     engine_cls: Any,
-) -> tuple[Any, abstract_engine.RLTrainerPayload]:
+) -> tuple[Any, datatypes.RLTrainerPayload]:
   """Builds an abstract engine configured for Tunix's GRPO loss and its shaped micro-batch.
 
   Constructs `GRPOConfig` from `config.grpo_config` (defaulting `temperature` to
@@ -198,9 +202,9 @@ def build_grpo_engine(
   `TunixMaxTextAdapter`, and attaches the policy loss and model input mapping
   (including `compute_logps_chunk_size` when `config.logps_chunk_size > 0`).
   """
-  from tunix.rl import algo_core  # pylint: disable=g-import-not-at-top,import-outside-toplevel
-  from tunix.rl import algorithm_config  # pylint: disable=g-import-not-at-top,import-outside-toplevel
-  from tunix.rl import function_registry  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.algo import algo_core  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.algo import algorithm_config  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+  from tunix.rl.algo import function_registry  # pylint: disable=g-import-not-at-top,import-outside-toplevel
 
   grpo_kwargs = dict(config.grpo_config)
   temperature = grpo_kwargs.pop("temperature", config.decode_sampling_temperature)

@@ -25,7 +25,7 @@ import jax.numpy as jnp
 from flax import nnx
 from typing import Optional, Any
 
-from maxtext.common.common_types import Config, AttentionType, MODEL_MODE_PREFILL, ShardMode
+from maxtext.common.common_types import Config, AttentionType, MODEL_MODE_PREFILL, ShardMode, UntrainableParam
 from maxtext.layers import initializers
 from maxtext.layers import moe
 from maxtext.layers import nnx_scan
@@ -38,7 +38,7 @@ from maxtext.layers.normalizations import RMSNorm, align_scale_with_normalized_a
 from maxtext.layers.quantizations import AqtQuantization as Quant
 from maxtext.utils import max_utils
 from maxtext.utils import maxtext_utils
-from maxtext.utils.sharding import create_sharding, get_logical_axis_rules, maybe_shard_with_logical, with_logical_constraint
+from maxtext.utils.sharding import create_sharding, get_logical_axis_rules, maybe_shard_with_logical, truncate_out_sharding, with_logical_constraint
 
 
 GEMMA4_ATTENTION_PATTERN = (
@@ -54,6 +54,54 @@ GEMMA4_ATTENTION_PATTERN = (
 def get_attention_type(layer_id):
   layer_id %= len(GEMMA4_ATTENTION_PATTERN)
   return GEMMA4_ATTENTION_PATTERN[layer_id]
+
+
+def _mul_aligned_scale(
+    x: jax.Array,
+    scale: jax.Array,
+    mesh: Mesh,
+    shard_mode: ShardMode,
+    check_vma: bool = True,
+    out_sharding: jax.sharding.NamedSharding | None = None,
+) -> jax.Array:
+  """Multiplies `x` `[..., K]` by aligned 1-D `scale` `[K]` on VPU while preserving `reduced` FSDP tags."""
+  if shard_mode != ShardMode.EXPLICIT:
+    return x * scale
+  scale_spec = getattr(getattr(jax.typeof(scale), "sharding", None), "spec", None)
+  if scale_spec is None or not scale_spec.reduced:
+    return x * scale
+  x_spec = getattr(getattr(jax.typeof(x), "sharding", None), "spec", None)
+  if x_spec is None or mesh is None:
+    eff_out = truncate_out_sharding(out_sharding, x.ndim) if out_sharding is not None else None
+    return jnp.einsum("...k,k->...k", x, scale, out_sharding=eff_out)
+  x_parts = tuple(x_spec.partitions) + (None,) * max(0, x.ndim - len(x_spec.partitions))
+  contract_axes = {
+      a
+      for entry in x_parts[:-1]
+      for a in ((entry,) if isinstance(entry, str) else (entry or ()))
+      if mesh.shape.get(a, 1) > 1
+  }
+  reduced_set = frozenset(scale_spec.reduced)
+  if not reduced_set.issubset(contract_axes):
+    eff_out = truncate_out_sharding(out_sharding, x.ndim) if out_sharding is not None else None
+    return jnp.einsum("...k,k->...k", x, scale, out_sharding=eff_out)
+  reduced_axes = tuple(sorted(reduced_set))
+  extra_axes = tuple(sorted(contract_axes - reduced_set))
+  x_full_spec = jax.sharding.PartitionSpec(*x_parts)
+
+  def _mul_local(x_l, s_l):
+    s_v = jax.lax.pcast(s_l, reduced_axes, to="varying")
+    if extra_axes:
+      s_v = jax.lax.pcast(s_v, extra_axes, to="varying")
+    return x_l * s_v
+
+  return jax.shard_map(
+      _mul_local,
+      mesh=mesh,
+      in_specs=(x_full_spec, scale_spec),
+      out_specs=x_full_spec,
+      check_vma=check_vma,
+  )(x, scale)
 
 
 class Gemma4MoE(nnx.Module):
@@ -129,6 +177,7 @@ class Gemma4MoE(nnx.Module):
       out_sharding: jax.sharding.NamedSharding | None = None,
       forced_routed_experts: jax.Array | None = None,
       token_mask: jax.Array | None = None,
+      model_mode: str | None = None,
   ) -> tuple[jax.Array, Optional[jax.Array], Optional[jax.Array]]:
     shared_experts = self.moe_block.shared_experts(
         inputs, intermediate_sharding=intermediate_sharding, out_sharding=out_sharding
@@ -148,7 +197,17 @@ class Gemma4MoE(nnx.Module):
       # The router scale ("norm") and the activation's last axis ("activation_embed") can be on different
       # mesh axes, depending on the logical axis rules.
       router_scale = align_scale_with_normalized_axis(router_scale, unscaled_norm)
-    gate_inputs = unscaled_norm * root_size * router_scale
+    if getattr(self.config, "enable_batch_split", False):
+      gate_inputs = _mul_aligned_scale(
+          unscaled_norm * root_size,
+          router_scale,
+          self.mesh,
+          self.config.shard_mode,
+          self.config.check_vma,
+          out_sharding,
+      )
+    else:
+      gate_inputs = unscaled_norm * root_size * router_scale
 
     # 3. Pass both to routed_moe
     routed_experts, load_balance_loss, moe_bias_updates = self.moe_block.routed_moe(
@@ -157,6 +216,7 @@ class Gemma4MoE(nnx.Module):
         out_sharding=out_sharding,
         forced_routed_experts=forced_routed_experts,
         token_mask=token_mask,
+        model_mode=model_mode,
     )
     routed_experts = self.post_feedforward_layernorm_2(routed_experts, out_sharding=out_sharding)
 
@@ -347,7 +407,7 @@ class Gemma4DecoderLayer(nnx.Module):
     else:
       self.post_ffw_norm = None
 
-    self.layer_scalar = nnx.Param(jnp.ones((1,), dtype=config.weight_dtype), sharding=(None,))
+    self.layer_scalar = UntrainableParam(jnp.ones((1,), dtype=config.weight_dtype), sharding=(None,))
 
   def __call__(
       self,
@@ -415,6 +475,7 @@ class Gemma4DecoderLayer(nnx.Module):
           out_sharding=self.out_sharding,
           forced_routed_experts=forced_routed_experts,
           token_mask=moe.routing_token_mask(cfg, decoder_segment_ids, model_mode),
+          model_mode=model_mode,
       )
       if self.config.load_balance_loss_weight > 0.0 and load_balance_loss is not None:
         self.sow(nnx.Intermediate, "moe_lb_loss", load_balance_loss)

@@ -116,7 +116,14 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         rngs=rngs,
     )
 
-  def _apply_mlp(self, hidden_states, deterministic, forced_routed_experts, token_mask=None):
+  def _apply_mlp(
+      self,
+      hidden_states,
+      deterministic,
+      forced_routed_experts,
+      token_mask=None,
+      moe_qwag_weight_amax=None,
+  ):
     """Applies the MoE block when `num_experts > 1`, otherwise the dense MLP.
 
     Args:
@@ -125,12 +132,19 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
       forced_routed_experts: Expert indices to replay in the MoE router, or None; ignored by the dense MLP.
       token_mask: Optional `[batch, seq]` mask of real (non-padding) tokens, forwarded to the MoE block so padded
         rows stay out of routing; ignored by the dense MLP.
+      moe_qwag_weight_amax: Optional precomputed `(wi_0, wi_1, wo)` dynamic-QWAG amax tuple for routed experts.
 
     Returns:
       A tuple of the MLP output and the MoE load-balance loss (None for the dense MLP).
     """
     if getattr(self.config, "num_experts", 1) > 1:
-      return super()._apply_mlp(hidden_states, deterministic, forced_routed_experts, token_mask=token_mask)
+      return super()._apply_mlp(
+          hidden_states,
+          deterministic,
+          forced_routed_experts,
+          token_mask=token_mask,
+          moe_qwag_weight_amax=moe_qwag_weight_amax,
+      )
     # A dense MLP routes nothing, so there is no routing to replay and no load-balance loss.
     mlp_output = self.mlp(
         hidden_states,

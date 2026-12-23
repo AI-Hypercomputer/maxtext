@@ -36,7 +36,7 @@ or an orchestrator:
 
 From a checkout of the [`google/tunix`](https://github.com/google/tunix)
 repository, run a distributed RL recipe on the shared launcher
-(`tunix/dist_rl/launch/common/launch.sh`, `cluster_config.target=k8s`) with
+(`tunix/deployment/launch/launch.sh`, `cluster_config.target=k8s`) with
 `--dry-run` so it prints the rendered Kubernetes `JobSet` manifests without
 submitting them to the cluster. For example, with the MLPerf Qwen3.5-35B-A3B
 recipe:

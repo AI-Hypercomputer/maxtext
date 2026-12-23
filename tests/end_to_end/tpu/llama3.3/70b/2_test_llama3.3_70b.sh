@@ -49,7 +49,7 @@ export UNSCANNED_CKPT_PATH=${BASE_OUTPUT_PATH}/${RUN_NAME}/checkpoints/0/items
 # export CONVERTED_CHECKPOINT=gs://maxtext-model-checkpoints/llama3.3-70b-instruct/2025-02-15-07-58/scanned/0/items
 # export UNSCANNED_CKPT_PATH=gs://maxtext-model-checkpoints/llama3.3-70b-instruct/2025-02-15-07-58/unscanned/checkpoints/0/items
 
-# TODO(mohitkhatwani): Fix XLAResourceExhaustion when loading unscanned model
+# TODO: Fix XLAResourceExhaustion when loading unscanned model
 # # We run decoding on the `UNSCANNED_CKPT_PATH` for efficient decoding on the unscanned version of the checkpoint. Note that this checkpoint only has parameters and no optimizer state.
 # # So, we use it by specifying`load_parameters_path=${CONVERTED_CHECKPOINT}`
 # python3 -m maxtext.inference.decode src/maxtext/configs/base.yml tokenizer_path="${MAXTEXT_ASSETS_ROOT:-${MAXTEXT_PKG_DIR:-${MAXTEXT_REPO_ROOT:-$PWD}/src/maxtext/assets/tokenizers}}"/tokenizer_llama3.tiktoken load_parameters_path=${UNSCANNED_CKPT_PATH} per_device_batch_size=1 run_name=runner_$(date +%Y-%m-%d-%H-%M) max_prefill_predict_length=4 max_target_length=16 dataset_type=synthetic async_checkpointing=false scan_layers=false model_name=${MODEL_VARIATION} attention=dot_product prompt="I love to"

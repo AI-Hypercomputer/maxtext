@@ -76,7 +76,7 @@ def add_arguments_to_parser(parser):
   return parser
 
 
-@pytest.mark.external_training  # Calls gsutil to pull tokenizer.
+@pytest.mark.external_training  # Calls gcloud storage to pull tokenizer.
 class DistillationDataProcessingTest(unittest.TestCase):
 
   @classmethod

@@ -68,7 +68,6 @@ from maxtext.configs import maxtext_engine_types
 from maxtext.configs import pyconfig
 from maxtext.integration.tunix.tunix_adapter import TunixMaxTextAdapter
 from maxtext.trainers.pre_train import train_compile as pre_train_compile
-from maxtext.training_engine import abstract_engine
 from maxtext.training_engine import grpo_engine_compile
 from maxtext.training_engine import maxtext_engine
 from maxtext.training_engine import maxtext_engine_compile
@@ -77,12 +76,13 @@ from maxtext.utils import maxtext_utils
 from tests.utils.test_helpers import get_test_config_path
 import numpy as np
 import pytest
-from tunix.dist_rl.common import datatypes
-from tunix.dist_rl.orchestrator import batch_assembly
-from tunix.dist_rl.orchestrator import payload_builder
-from tunix.rl import algo_core
-from tunix.rl import algorithm_config
-from tunix.rl import packing
+from tunix.rl.algo import algo_core
+from tunix.rl.algo import algorithm_config
+from tunix.rl.common import datatypes
+from tunix.rl.common import packing
+from tunix.rl.infra.orchestrator import batch_assembly
+from tunix.rl.infra.orchestrator import payload_builder
+from tunix.sft import utils as sft_utils
 
 # training_engine imports tunix, so these tests need the post-training dependency bundle.
 pytestmark = [pytest.mark.post_training]
@@ -1562,14 +1562,14 @@ class GrpoCompileTest(parameterized.TestCase):
     self.assertContainsSubset({"pg_clipfrac", "log_ratio/abs_mean", "kl"}, set(aux))
     self.assertNotIn("xent_sum", aux)
 
-    # The payload is among `fwd_bwd`'s arguments, beside the model. `jax.jit` drops the arguments a program
-    # never reads, which for this loss is the prompt mask.
+    # The payload is among `fwd_bwd`'s arguments, beside the model; Tunix's GRPO loss reads every
+    # field of `micro_batch` (including `prompt_mask` via `explicit_token_mask`), so `jax.jit` keeps
+    # the whole payload.
     state = engine.train_state_avals()
     rows = _by_kernel(memory_report.memory_report(compiled, state))
-    unread = _tree_bytes(micro_batch.prompt_mask)
     self.assertEqual(
         rows["fwd_bwd"].argument,
-        _subtree_bytes(state, "model") + _tree_bytes(micro_batch) - unread,
+        _subtree_bytes(state, "model") + _tree_bytes(micro_batch),
     )
 
     lines = output.splitlines()
@@ -1616,20 +1616,19 @@ class GrpoCompileTest(parameterized.TestCase):
 
   def test_main_compiles_maxtext_loss_by_default(self):
     """`maxtext`, the default, compiles MaxText's own loss on a pre-training batch, with no Tunix adapter."""
+    # The default is `maxtext`, so passing `loss=maxtext` explicitly would compile the identical program.
     self.assertEqual(_config(data_parallelism=1).loss, "maxtext")
-    for extra in ((), ("loss=maxtext",)):
-      with self.subTest(extra=extra):
-        output, engine, micro_batch, compiled = _run_main_and_capture(self, *extra)
+    output, engine, micro_batch, compiled = _run_main_and_capture(self)
 
-        self.assertNotIsInstance(engine.model, TunixMaxTextAdapter)
-        self.assertIsNone(engine._loss_fn)
-        self.assertIsNone(engine._gen_model_input_fn)
-        self.assertEqual(
-            micro_batch,
-            maxtext_engine_compile.get_shaped_micro_batch(engine._config),
-        )
-        self.assertIn("xent_sum", compiled["fwd_bwd"].out_info[1])
-        self.assertNotIn("GRPO", output)
+    self.assertNotIsInstance(engine.model, TunixMaxTextAdapter)
+    self.assertIsNone(engine._loss_fn)
+    self.assertIsNone(engine._gen_model_input_fn)
+    self.assertEqual(
+        micro_batch,
+        maxtext_engine_compile.get_shaped_micro_batch(engine._config),
+    )
+    self.assertIn("xent_sum", compiled["fwd_bwd"].out_info[1])
+    self.assertNotIn("GRPO", output)
 
   def test_rejects_unknown_loss(self):
     with self.assertRaisesRegex(ValueError, r"loss\s+Input should be 'maxtext' or 'grpo'"):
@@ -1670,7 +1669,7 @@ class GrpoCompileTest(parameterized.TestCase):
 
     self.assertEqual(
         (
-            cfg.max_seq_token_per_tpu,
+            cfg.max_seq_tokens_per_device,
             cfg.max_segments_per_packed_row,
             cfg.router_replay,
         ),
@@ -1691,7 +1690,7 @@ _FSDP_BY_EXPERT = AbstractMesh((2, 2), ("fsdp", "expert"))
 
 
 class GrpoPackingCompileTest(parameterized.TestCase):
-  """`max_seq_token_per_tpu`: the micro-batch Tunix's `SequencePackedBatchAssembler` builds."""
+  """`max_seq_tokens_per_device`: the micro-batch Tunix's `SequencePackedBatchAssembler` builds."""
 
   @parameterized.named_parameters(
       # Two 32-token rollouts fill a 64-token row, under the cap of three. `GRPOConfig`'s defaults, so the
@@ -1716,7 +1715,7 @@ class GrpoPackingCompileTest(parameterized.TestCase):
     mesh; the two sequences `per_device_batch_size` gives do not decide it.
     """
     cfg = _grpo_config(
-        f"max_seq_token_per_tpu={tokens}",
+        f"max_seq_tokens_per_device={tokens}",
         f"max_segments_per_packed_row={segments}",
     )
     algo_cfg = _grpo_config_obj(temperature=1.0, **grpo_config)
@@ -1767,7 +1766,7 @@ class GrpoPackingCompileTest(parameterized.TestCase):
   )
   def test_packed_rows_follow_the_mesh(self, sizes, names, rows):
     """A packed micro-batch has a row per device of the axes the batch is split over, not a set number of sequences."""
-    cfg = _grpo_config("max_seq_token_per_tpu=32")
+    cfg = _grpo_config("max_seq_tokens_per_device=32")
     algo_cfg = _grpo_config_obj(temperature=1.0)
 
     micro_batch = grpo_engine_compile.get_shaped_rl_micro_batch(cfg, algo_cfg, AbstractMesh(sizes, names))
@@ -1783,7 +1782,7 @@ class GrpoPackingCompileTest(parameterized.TestCase):
     is 7, a count no other dimension of this model has.
     """
     packing_overrides = (
-        "max_seq_token_per_tpu=64",
+        "max_seq_tokens_per_device=64",
         "max_segments_per_packed_row=6",
     )
     output, engine, micro_batch, compiled = _run_main_and_capture(self, *_grpo_overrides(*packing_overrides))
@@ -1816,7 +1815,7 @@ class GrpoPackingCompileTest(parameterized.TestCase):
 
   def test_micro_batch_follows_the_compiled_mesh(self):
     """The packed micro-batch `main` compiles for has a row per device of the mesh it compiles for, not of this host."""
-    cfg = _grpo_config("max_seq_token_per_tpu=32")
+    cfg = _grpo_config("max_seq_tokens_per_device=32")
 
     with mock.patch.object(maxtext_engine_compile, "AbstractMaxTextEngine"):
       _, micro_batch = maxtext_engine_compile._engine_and_micro_batch(cfg, _FSDP_BY_EXPERT)
@@ -1825,12 +1824,12 @@ class GrpoPackingCompileTest(parameterized.TestCase):
 
   def test_rejects_a_row_shorter_than_a_rollout(self):
     """Tunix's own check: 31 tokens cannot hold a 32-token rollout."""
-    cfg = _grpo_config("max_seq_token_per_tpu=31")
+    cfg = _grpo_config("max_seq_tokens_per_device=31")
     algo_cfg = _grpo_config_obj(temperature=1.0)
 
     with self.assertRaisesRegex(
         ValueError,
-        r"max_seq_token_per_tpu=31 is smaller than the longest possible" r" sequence",
+        r"=31 is smaller than the longest possible sequence",
     ):
       grpo_engine_compile.get_rl_micro_batch(cfg, algo_cfg, _FSDP_BY_EXPERT)
 
@@ -1838,17 +1837,47 @@ class GrpoPackingCompileTest(parameterized.TestCase):
     for option, value in (
         ("grpo_config", "{beta: 0.0}"),
         ("logps_chunk_size", 4),
-        ("max_seq_token_per_tpu", 64),
+        ("max_seq_tokens_per_device", 64),
         ("router_replay", True),
     ):
       with self.subTest(option=option):
         with self.assertRaisesRegex(ValueError, rf"so {option} would be ignored"):
           _config(f"{option}={value}", data_parallelism=1)
-    with self.assertRaisesRegex(ValueError, r"so it needs max_seq_token_per_tpu"):
+    with self.assertRaisesRegex(ValueError, r"so it needs max_seq_tokens_per_device"):
       _grpo_config("max_segments_per_packed_row=4")
     with self.assertRaisesRegex(
         ValueError,
-        r"max_seq_token_per_tpu\s+Input should be greater than" r" or equal to 0",
+        r"max_seq_tokens_per_device\s+Input should be greater than" r" or equal to 0",
+    ):
+      _grpo_config("max_seq_tokens_per_device=-1")
+
+  def test_deprecated_max_seq_token_per_tpu_alias(self):
+    """Deprecated `max_seq_token_per_tpu` maps to `max_seq_tokens_per_device` with warning and conflict check."""
+    with mock.patch.object(maxtext_engine_types.pydantic_types.max_logging, "warning") as mock_warn:
+      cfg = _grpo_config("max_seq_token_per_tpu=32")
+    self.assertEqual(cfg.max_seq_tokens_per_device, 32)
+    self.assertNotIn("max_seq_token_per_tpu", cfg.get_keys())
+    alias_warnings = [c.args[0] for c in mock_warn.call_args_list if "max_seq_token_per_tpu" in c.args[0]]
+    self.assertLen(alias_warnings, 1)
+    self.assertIn("max_seq_tokens_per_device", alias_warnings[0])
+
+    with mock.patch.object(maxtext_engine_types.pydantic_types.max_logging, "warning") as mock_warn:
+      zero_alias_cfg = maxtext_engine_types.CompileConfig(
+          loss="grpo",
+          max_seq_tokens_per_device=64,
+          max_seq_token_per_tpu=0,
+      )
+    self.assertEqual(zero_alias_cfg.max_seq_tokens_per_device, 64)
+    zero_alias_warnings = [c.args[0] for c in mock_warn.call_args_list if "max_seq_token_per_tpu" in c.args[0]]
+    self.assertLen(zero_alias_warnings, 1)
+
+    with self.assertRaisesRegex(ValueError, r"Conflicting values.*\(64\).*\(32\)"):
+      _grpo_config("max_seq_tokens_per_device=64", "max_seq_token_per_tpu=32")
+    with self.assertRaisesRegex(ValueError, r"so max_seq_tokens_per_device would be ignored"):
+      _config("max_seq_token_per_tpu=32", data_parallelism=1)
+    with self.assertRaisesRegex(
+        ValueError,
+        r"max_seq_tokens_per_device\s+Input should be greater than or equal to 0",
     ):
       _grpo_config("max_seq_token_per_tpu=-1")
 
@@ -1887,7 +1916,7 @@ class GrpoRouterReplayCompileTest(parameterized.TestCase):
     cfg = _grpo_config(
         *_QWEN35_OVERRIDES,
         "router_replay=True",
-        "max_seq_token_per_tpu=64",
+        "max_seq_tokens_per_device=64",
     )
     algo_cfg = _grpo_config_obj(temperature=1.0)
     assembler = batch_assembly.SequencePackedBatchAssembler(
@@ -1926,8 +1955,8 @@ class GrpoRouterReplayCompileTest(parameterized.TestCase):
 
   def test_main_compiles_packed_micro_batch_without_replay(self):
     """When the packed micro-batch has no routing, router replay leaves the program as it is, and the report says why."""
-    packed = _grpo_overrides(*_QWEN35_OVERRIDES, "max_seq_token_per_tpu=64")
-    probe_cfg = _grpo_config(*_QWEN35_OVERRIDES, "router_replay=True", "max_seq_token_per_tpu=64")
+    packed = _grpo_overrides(*_QWEN35_OVERRIDES, "max_seq_tokens_per_device=64")
+    probe_cfg = _grpo_config(*_QWEN35_OVERRIDES, "router_replay=True", "max_seq_tokens_per_device=64")
     probe_algo = _grpo_config_obj(temperature=1.0)
     if (
         grpo_engine_compile.get_rl_micro_batch(
@@ -2039,7 +2068,7 @@ def _tunix_loss(model, input_tokens, positions, targets, weights):
   log_probs = jax.nn.log_softmax(logits.astype(jnp.float32), axis=-1)
   target_log_probs = jnp.take_along_axis(log_probs, targets[..., None], axis=-1)[..., 0]
   weights = weights.astype(jnp.float32)
-  return abstract_engine.WeightedMetric(unreduced_sum=-(target_log_probs * weights).sum(), denominator=weights.sum())
+  return sft_utils.WeightedMetric(unreduced_sum=-(target_log_probs * weights).sum(), denominator=weights.sum())
 
 
 def _tunix_inputs(payload):

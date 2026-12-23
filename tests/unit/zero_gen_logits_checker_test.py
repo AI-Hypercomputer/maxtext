@@ -75,10 +75,12 @@ class ZeroGenLogitsCheckerTest(parameterized.TestCase):
     self.assertTrue(np.isfinite(loss))
     with self.assertRaises(ValueError):
       checker.compute_masked_ce_loss(np.zeros((1, 2, 10)), np.array([[1, 99]]), shift=False)
-    logits_jax, targets = np.random.randn(2, 16, 10), np.random.randint(0, 10, size=(2, 16))
+    rng = np.random.default_rng(0)
+    logits_jax = rng.standard_normal((2, 16, 10))
+    targets = rng.integers(0, 10, size=(2, 16))
     self.assertTrue(checker.check_tinymmlu_loss_delta(logits_jax, logits_jax + 1e-6, targets)["passed"])
     corrupt_logits = logits_jax.copy()
-    corrupt_logits[..., 0] += 0.5
+    corrupt_logits[np.arange(2)[:, None], np.arange(15), targets[:, 1:]] -= 0.5
     self.assertFalse(checker.check_tinymmlu_loss_delta(logits_jax, corrupt_logits, targets)["passed"])
 
   def test_golden_npz_roundtrip_and_prefill_runners(self):

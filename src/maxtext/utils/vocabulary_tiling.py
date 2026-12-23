@@ -15,6 +15,8 @@
 """Functions for vocabulary tiling (VT)"""
 
 import functools
+import logging
+import math
 
 from flax import nnx
 
@@ -26,32 +28,58 @@ from maxtext.utils.sharding import (
     get_logical_axis_rules,
     get_physical_spec_without_axes,
     FSDP_MESH_AXES,
+    mesh_axes_for_dim,
 )
 from maxtext.common.common_types import ShardMode
 from maxtext.utils import max_utils
+
+logger = logging.getLogger(__name__)
 
 
 # Submodule names whose params are used by logits_from_hidden_states_for_vocab_tiling:
 # the final norm, the LM-head dense, and the embedding table when logits are tied.
 # vocab_tiling_nnx_loss splits these out as the only params the loss differentiates.
-_OUTPUT_HEAD_PATH_KEYS = ("token_embedder", "shared_embedding", "decoder_norm", "logits_dense")
+# TODO(m3): Remove HF-named m3 keys (`lm_head`, `final_norm`, `embed_tokens`, final `norm`) once
+# use_m3_model=true vocab tiling migrates off legacy `train.py` / `vocabulary_tiling.py`.
+_OUTPUT_HEAD_PATH_KEYS = (
+    "token_embedder",
+    "shared_embedding",
+    "decoder_norm",
+    "final_norm",
+    "logits_dense",
+    "lm_head",
+)
+_FINAL_NORM_CONTAINERS = ("model", "language_model", "decoder")
 
 
-def _is_output_head_param_path(path, _value):
-  """Filter for nnx.split: True when the param path belongs to the output head."""
-
+def _path_key_name(key):
   # JAX path entries differ by key type: DictKey uses .key, GetAttrKey uses .name
   # in newer Flax and .attr in older. Check all three so the filter survives
   # version upgrades.
-  def _name(k):
-    for attr in ("key", "attr", "name"):
-      v = getattr(k, attr, None)
-      if v is not None:
-        return str(v)
-    return str(k)
+  for attr in ("key", "attr", "name"):
+    v = getattr(key, attr, None)
+    if v is not None:
+      return str(v)
+  return str(key)
 
-  keys = [_name(k) for k in path]
-  return any(k in keys for k in _OUTPUT_HEAD_PATH_KEYS)
+
+def _make_output_head_param_filter(model):
+  """Returns an `nnx.split` filter matching only output-head params for `model`."""
+  # Include HF `embed_tokens` only when tied (no separate `lm_head`, or `tie_word_embeddings=True`)
+  # so untied models do not all-gather the full input embedding table under `vocab_tiling_ag_once`.
+  tied_embed_tokens = getattr(model, "lm_head", None) is None or bool(
+      getattr(getattr(model, "config", None), "tie_word_embeddings", False)
+  )
+  head_keys = _OUTPUT_HEAD_PATH_KEYS + (("embed_tokens",) if tied_embed_tokens else ())
+
+  def _is_output_head_param_path(path, _value):
+    keys = [_path_key_name(k) for k in path]
+    is_final_norm = (bool(keys) and keys[0] == "norm") or (
+        len(keys) >= 2 and keys[0] in _FINAL_NORM_CONTAINERS and keys[1] == "norm"
+    )
+    return is_final_norm or any(k in keys for k in head_keys)
+
+  return _is_output_head_param_path
 
 
 def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
@@ -127,7 +155,7 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
   # rest (rngs) are passed through the custom_vjp but not differentiated. They go through
   # as primals rather than closure captures: capturing them leaks tracers across the
   # custom_vjp + lax.scan boundary, which fails for tied embeddings.
-  graphdef, head_params, other_params, rest = nnx.split(model, _is_output_head_param_path, nnx.Param, ...)
+  graphdef, head_params, other_params, rest = nnx.split(model, _make_output_head_param_filter(model), nnx.Param, ...)
 
   if config.vocab_tiling_ag_once:
     # all gather the output head over the embed-sharding axes; doing it before
@@ -148,21 +176,127 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
     chunk_logits = local_model.logits_from_hidden_states_for_vocab_tiling(hidden_chunk, deterministic, model_mode)
     return _maybe_shard_with_name(chunk_logits, chunked_logits_spec)
 
+  batch_axes = mesh_axes_for_dim(label_spec.spec[0])
+  batch_shard_factor = math.prod(model.mesh.shape[ax] for ax in batch_axes)
+  seq_axes = mesh_axes_for_dim(label_spec.spec[1])
+  seq_shard_factor = math.prod(model.mesh.shape[ax] for ax in seq_axes)
+
+  # Tiling directly via reshape((B, S, E) -> (T, B*S//T, E)) splits the sharded
+  # batch axis across the replicated tile axis, forcing XLA to insert all-to-all
+  # collectives on 1D FSDP and full-batch all-gathers under 2D (data, fsdp).
+  # When each device's local sequence length is divisible by num_vocab_tiling and
+  # merging (batch, seq) preserves the exact physical axis order of
+  # activation_embed_and_logits_batch_sequence (e.g., no expert-before-context
+  # inversion under simultaneous EP > 1 and CP > 1), factor num_vocab_tiling out
+  # of seq_len instead so every reshape/transpose is 100% device-local.
+  seq_tile_div = config.num_vocab_tiling * seq_shard_factor
+  axes_order_compatible = (
+      batch_axes + seq_axes == mesh_axes_for_dim(reshaped_data_spec.spec[1])
+      and tuple(hidden_spec.spec[:2]) == tuple(label_spec.spec)
+      and tuple(reshaped_hidden_spec.spec[:2]) == tuple(reshaped_data_spec.spec)
+  )
+  batch_divisible_for_cp = seq_shard_factor == 1 or (hidden_states.shape[0] % batch_shard_factor == 0)
+  tile_along_seq = (hidden_states.shape[1] % seq_tile_div == 0) and axes_order_compatible and batch_divisible_for_cp
+  # Under sequence sharding (e.g., CP > 1) with > 1 local batch row per batch
+  # shard, flattening (B, S // T) directly into (B * S // T) interleaves local
+  # batch rows across sequence shards and triggers an all-to-all. Factor
+  # (batch_shards, seq_shards) outermost so every shard's tokens stay contiguous.
+  group_cp_batch_shards = tile_along_seq and (seq_shard_factor > 1) and (hidden_states.shape[0] > batch_shard_factor)
+  if not tile_along_seq and batch_shard_factor > 1:
+    logger.warning(
+        "Vocabulary tiling falling back to cross-shard 2D reshape (seq_len=%d, num_vocab_tiling=%d, "
+        "batch_axes=%s, seq_axes=%s, merged_axes=%s).",
+        hidden_states.shape[1],
+        config.num_vocab_tiling,
+        batch_axes,
+        seq_axes,
+        mesh_axes_for_dim(reshaped_data_spec.spec[1]),
+    )
+
+  seq_split_hidden_spec = create_sharding(
+      model.mesh,
+      ("activation_embed_and_logits_batch", "activation_length", "num_tile", "activation_embed"),
+  )
+  seq_transposed_hidden_spec = create_sharding(
+      model.mesh,
+      ("num_tile", "activation_embed_and_logits_batch", "activation_length", "activation_embed"),
+  )
+  seq_split_data_spec = create_sharding(
+      model.mesh,
+      ("activation_embed_and_logits_batch", "activation_length", "num_tile"),
+  )
+  seq_transposed_data_spec = create_sharding(
+      model.mesh,
+      ("num_tile", "activation_embed_and_logits_batch", "activation_length"),
+  )
+  cp_split_hidden_spec = jax.sharding.NamedSharding(
+      model.mesh,
+      jax.sharding.PartitionSpec(label_spec.spec[0], None, label_spec.spec[1], None, None, hidden_spec.spec[2]),
+  )
+  cp_transposed_hidden_spec = jax.sharding.NamedSharding(
+      model.mesh,
+      jax.sharding.PartitionSpec(None, label_spec.spec[0], label_spec.spec[1], None, None, hidden_spec.spec[2]),
+  )
+  cp_split_data_spec = jax.sharding.NamedSharding(
+      model.mesh,
+      jax.sharding.PartitionSpec(label_spec.spec[0], None, label_spec.spec[1], None, None),
+  )
+  cp_transposed_data_spec = jax.sharding.NamedSharding(
+      model.mesh,
+      jax.sharding.PartitionSpec(None, label_spec.spec[0], label_spec.spec[1], None, None),
+  )
+
   def _prepare_chunks(hidden_states, labels, segmentation):
     batch_size, seq_len, emb_dim = hidden_states.shape
-    vocab_tile_size = (batch_size * seq_len) // config.num_vocab_tiling
+    num_tiles = config.num_vocab_tiling
+    vocab_tile_size = (batch_size * seq_len) // num_tiles
 
-    reshaped_hidden_states = _reshape(
-        hidden_states,
-        (config.num_vocab_tiling, vocab_tile_size, emb_dim),
-        reshaped_hidden_spec,
-    )
-    reshaped_labels = _reshape(labels, (config.num_vocab_tiling, vocab_tile_size), reshaped_data_spec)
-    reshaped_segmentation = _reshape(
-        segmentation,
-        (config.num_vocab_tiling, vocab_tile_size),
-        reshaped_data_spec,
-    )
+    if group_cp_batch_shards:
+      local_bs = batch_size // batch_shard_factor
+      local_seq_per_tile = seq_len // (seq_shard_factor * num_tiles)
+
+      def _split_cp_local(x, split_spec, trans_spec, out_spec, trailing=()):
+        x_split = _reshape(
+            x,
+            (batch_shard_factor, local_bs, seq_shard_factor, local_seq_per_tile, num_tiles) + trailing,
+            split_spec,
+        )
+        perm = (4, 0, 2, 1, 3) + tuple(range(5, 5 + len(trailing)))
+        x_trans = _maybe_shard_with_name(jnp.transpose(x_split, perm), trans_spec)
+        return _reshape(x_trans, (num_tiles, vocab_tile_size) + trailing, out_spec)
+
+      reshaped_hidden_states = _split_cp_local(
+          hidden_states, cp_split_hidden_spec, cp_transposed_hidden_spec, reshaped_hidden_spec, (emb_dim,)
+      )
+      reshaped_labels = _split_cp_local(labels, cp_split_data_spec, cp_transposed_data_spec, reshaped_data_spec)
+      reshaped_segmentation = _split_cp_local(
+          segmentation, cp_split_data_spec, cp_transposed_data_spec, reshaped_data_spec
+      )
+    elif tile_along_seq:
+      seq_per_tile = seq_len // num_tiles
+      h_split = _reshape(hidden_states, (batch_size, seq_per_tile, num_tiles, emb_dim), seq_split_hidden_spec)
+      h_trans = _maybe_shard_with_name(jnp.transpose(h_split, (2, 0, 1, 3)), seq_transposed_hidden_spec)
+      reshaped_hidden_states = _reshape(h_trans, (num_tiles, vocab_tile_size, emb_dim), reshaped_hidden_spec)
+
+      l_split = _reshape(labels, (batch_size, seq_per_tile, num_tiles), seq_split_data_spec)
+      l_trans = _maybe_shard_with_name(jnp.transpose(l_split, (2, 0, 1)), seq_transposed_data_spec)
+      reshaped_labels = _reshape(l_trans, (num_tiles, vocab_tile_size), reshaped_data_spec)
+
+      s_split = _reshape(segmentation, (batch_size, seq_per_tile, num_tiles), seq_split_data_spec)
+      s_trans = _maybe_shard_with_name(jnp.transpose(s_split, (2, 0, 1)), seq_transposed_data_spec)
+      reshaped_segmentation = _reshape(s_trans, (num_tiles, vocab_tile_size), reshaped_data_spec)
+    else:
+      reshaped_hidden_states = _reshape(
+          hidden_states,
+          (num_tiles, vocab_tile_size, emb_dim),
+          reshaped_hidden_spec,
+      )
+      reshaped_labels = _reshape(labels, (num_tiles, vocab_tile_size), reshaped_data_spec)
+      reshaped_segmentation = _reshape(
+          segmentation,
+          (num_tiles, vocab_tile_size),
+          reshaped_data_spec,
+      )
     return (
         reshaped_hidden_states,
         reshaped_labels,
@@ -305,7 +439,29 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
     grad_reshaped_hidden_states = (grad_reshaped_hidden_states.astype(jnp.float32) * loss_cotangent).astype(
         grad_reshaped_hidden_states.dtype
     )
-    grad_reshaped_hidden_states = _reshape(grad_reshaped_hidden_states, (batch_size, seq_len, emb_dim), hidden_spec)
+    if group_cp_batch_shards:
+      num_tiles = config.num_vocab_tiling
+      local_bs = batch_size // batch_shard_factor
+      local_seq_per_tile = seq_len // (seq_shard_factor * num_tiles)
+      g_6d = _reshape(
+          grad_reshaped_hidden_states,
+          (num_tiles, batch_shard_factor, seq_shard_factor, local_bs, local_seq_per_tile, emb_dim),
+          cp_transposed_hidden_spec,
+      )
+      g_trans = _maybe_shard_with_name(jnp.transpose(g_6d, (1, 3, 2, 4, 0, 5)), cp_split_hidden_spec)
+      grad_reshaped_hidden_states = _reshape(g_trans, (batch_size, seq_len, emb_dim), hidden_spec)
+    elif tile_along_seq:
+      num_tiles = config.num_vocab_tiling
+      seq_per_tile = seq_len // num_tiles
+      g_4d = _reshape(
+          grad_reshaped_hidden_states,
+          (num_tiles, batch_size, seq_per_tile, emb_dim),
+          seq_transposed_hidden_spec,
+      )
+      g_trans = _maybe_shard_with_name(jnp.transpose(g_4d, (1, 2, 0, 3)), seq_split_hidden_spec)
+      grad_reshaped_hidden_states = _reshape(g_trans, (batch_size, seq_len, emb_dim), hidden_spec)
+    else:
+      grad_reshaped_hidden_states = _reshape(grad_reshaped_hidden_states, (batch_size, seq_len, emb_dim), hidden_spec)
 
     # Return explicit zeros for other_params and rest, not None. With None, JAX builds
     # the zero cotangents with the wrong layer-axis order for scanned params, and the

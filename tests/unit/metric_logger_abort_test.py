@@ -25,6 +25,10 @@ import jax.numpy as jnp
 from maxtext.common import metric_logger as metric_logger_module
 from maxtext.common.metric_logger import MetadataKey
 from maxtext.common.metric_logger import MetricLogger
+from maxtext.configs import pyconfig
+from maxtext.utils import maxtext_utils
+from maxtext.utils import rampup_batch
+from tests.utils.test_helpers import get_test_config_path
 import numpy as np
 
 # pylint: disable=missing-function-docstring
@@ -169,7 +173,6 @@ class MetricLoggerLogMetricsTest(unittest.TestCase):
   def test_log_training_metrics_elastic_enabled(self):
     logger = MetricLogger.__new__(MetricLogger)
     logger.config = SimpleNamespace(
-        rampup_end_step=-1,
         hide_profiler_step_metric=False,
         num_experts=1,
         mtp_num_layers=0,
@@ -207,7 +210,6 @@ class MetricLoggerLogMetricsTest(unittest.TestCase):
   def test_log_training_metrics_elastic_disabled(self):
     logger = MetricLogger.__new__(MetricLogger)
     logger.config = SimpleNamespace(
-        rampup_end_step=-1,
         hide_profiler_step_metric=False,
         num_experts=1,
         mtp_num_layers=0,
@@ -250,7 +252,6 @@ class MoeDroplessFallbackLogTest(unittest.TestCase):
   def _make_logger(self):
     logger = MetricLogger.__new__(MetricLogger)  # skip __init__
     logger.config = SimpleNamespace(
-        rampup_end_step=0,
         hide_profiler_step_metric=False,
         num_experts=1,
         mtp_num_layers=0,
@@ -319,13 +320,55 @@ class MoeDroplessFallbackLogTest(unittest.TestCase):
     self.assertNotIn("eval/moe_dropless_fallback_layers", cumulative)
 
 
+class PostTrainEvalLogTest(unittest.TestCase):
+  """Tests eval logging of the scalars written by the post-training eval hook."""
+
+  def _eval_logged(self, num_experts=1, mtp_num_layers=0, extra_scalars=None):
+    logger = MetricLogger.__new__(MetricLogger)  # skip __init__
+    logger.config = SimpleNamespace(num_experts=num_experts, mtp_num_layers=mtp_num_layers, use_indexer=False)
+    # The only eval scalars set by `BaseTrainingHooks.on_eval_step_end` in trainers/post_train/hooks.py.
+    metrics = {
+        "scalar": {
+            "eval/total_loss": 2.0,
+            "eval/avg_loss": 1.0,
+            "eval/total_weights": 8.0,
+            "eval/avg_perplexity": 2.7,
+            **(extra_scalars or {}),
+        }
+    }
+    with mock.patch.object(metric_logger_module.max_logging, "log") as log:
+      logger.log_metrics(metrics, step=0, metric_type="eval")
+    return [c.args[0] for c in log.call_args_list]
+
+  def test_moe_eval_without_moe_lb_loss(self):
+    lines = self._eval_logged(num_experts=8)
+    self.assertTrue(any("Completed eval after train step 0, loss=1.000" in l for l in lines))
+    self.assertFalse(any("avg_moe_lb_loss" in l for l in lines))
+
+  def test_mtp_eval_without_mtp_metrics(self):
+    lines = self._eval_logged(mtp_num_layers=1)
+    self.assertTrue(any("Completed eval after train step 0, loss=1.000" in l for l in lines))
+    self.assertFalse(any("mtp" in l for l in lines))
+
+  def test_pretrain_eval_logs_moe_and_mtp_metrics(self):
+    lines = self._eval_logged(
+        num_experts=8,
+        mtp_num_layers=1,
+        extra_scalars={
+            "eval/avg_moe_lb_loss": 0.25,
+            "eval/avg_mtp_loss": 0.5,
+            "eval/avg_mtp_acceptance_rate_percent": 40.0,
+        },
+    )
+    self.assertTrue(any("avg_moe_lb_loss=0.250, avg_mtp_loss=0.500, avg_mtp_acceptance_rate=40.00%" in l for l in lines))
+
+
 class MetricLoggerHostMaterializationTest(unittest.TestCase):
   """Tests host-CPU LR evaluation and batched jax.device_get scalar reads."""
 
   def _make_logger(self):
     logger = MetricLogger.__new__(MetricLogger)  # skip __init__
     logger.config = SimpleNamespace(
-        rampup_end_step=0,
         hide_profiler_step_metric=False,
         num_experts=1,
         mtp_num_layers=0,
@@ -529,6 +572,191 @@ class MetricLoggerHostMaterializationTest(unittest.TestCase):
     self.assertAlmostEqual(cum["eval/total_weights"], 3.0, places=5)
     self.assertAlmostEqual(cum["eval/moe_lb_loss"], 0.2, places=5)
     self.assertAlmostEqual(cum["eval/z_loss"], 0.05, places=5)
+
+
+class MetricLoggerRampupTest(unittest.TestCase):
+  """Tests TFLOPs/s and Tokens/s tracking and logging during batch size rampup."""
+
+  _TINY_MODEL_KWARGS = {
+      "run_name": "rampup_metric_test",
+      "enable_checkpointing": False,
+      "enable_tensorboard": False,
+      "gcs_metrics": False,
+      "managed_mldiagnostics": False,
+      "enable_wandb": False,
+      "skip_jax_distributed_system": True,
+      "base_emb_dim": 64,
+      "base_mlp_dim": 64,
+      "base_num_query_heads": 4,
+      "base_num_kv_heads": 4,
+      "base_num_decoder_layers": 1,
+      "head_dim": 16,
+      "max_target_length": 128,
+      "vocab_size": 128,
+  }
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    cls.rampup_config = pyconfig.initialize(
+        [None, get_test_config_path()],
+        **cls._TINY_MODEL_KWARGS,
+        enable_rampup_batch_size=True,
+        per_device_batch_size_start=1.0,
+        per_device_batch_size_increment=1.0,
+        per_device_batch_size=4.0,
+        global_rampup_samples=3 * (1 * jax.device_count() * 5),
+        log_period=4,
+        steps=12,
+    )
+    cls.static_config = pyconfig.initialize(
+        [None, get_test_config_path()],
+        **cls._TINY_MODEL_KWARGS,
+        enable_rampup_batch_size=False,
+        per_device_batch_size=4.0,
+        steps=4,
+    )
+    cls.full_tflops, _, _ = maxtext_utils.calculate_tflops_training_per_device(cls.rampup_config, log=False)
+    cls.full_tokens = maxtext_utils.calculate_tokens_training_per_device(cls.rampup_config)
+    cls.lr_schedule = staticmethod(lambda step: jnp.float32(1e-4))
+
+  @classmethod
+  def tearDownClass(cls):
+    cls.rampup_config = None
+    cls.static_config = None
+    super().tearDownClass()
+
+  def _init_logger(self, config, start_step=0):
+    with (
+        mock.patch.object(metric_logger_module.max_utils, "initialize_summary_writer", return_value=None),
+        mock.patch.object(metric_logger_module.max_utils, "add_text_to_summary_writer"),
+        mock.patch.object(metric_logger_module.maxtext_utils, "add_config_to_summary_writer"),
+        mock.patch.object(metric_logger_module.max_logging, "log"),
+    ):
+      logger = MetricLogger(config, self.lr_schedule, start_step=start_step)
+      logger.write_setup_info_to_tensorboard({"w": np.zeros((1,), dtype=np.float32)})
+    return logger
+
+  def test_rampup_steps_and_post_rampup_boundary_metrics_and_logs(self):
+    expected_scales = [0.25] * 5 + [0.50] * 3 + [0.75] * 2 + [1.00] * 2
+    step_time = 0.5
+    logger = self._init_logger(self.rampup_config)
+
+    for step, scale in enumerate(expected_scales):
+      with self.subTest(step=step):
+        metrics = {"scalar": {"learning/loss": 1.5, "learning/total_weights": 128}}
+        logger.record_train_metrics(metrics, step=step, step_time=step_time)
+        exp_tflops = self.full_tflops * scale
+        exp_tflops_per_sec = exp_tflops / step_time
+        exp_tokens = self.full_tokens * scale
+        exp_tokens_per_sec = exp_tokens / step_time
+
+        self.assertAlmostEqual(metrics["scalar"]["perf/per_device_tflops"], exp_tflops, places=10)
+        self.assertAlmostEqual(metrics["scalar"]["perf/per_device_tflops_per_sec"], exp_tflops_per_sec, places=10)
+        self.assertAlmostEqual(metrics["scalar"]["perf/per_device_tokens"], exp_tokens, places=10)
+        self.assertAlmostEqual(metrics["scalar"]["perf/per_device_tokens_per_sec"], exp_tokens_per_sec, places=10)
+
+        with (
+            mock.patch.object(metric_logger_module.elastic_utils, "elastic_enabled", return_value=False),
+            mock.patch.object(metric_logger_module.max_logging, "log") as mock_log,
+        ):
+          logger.log_metrics(metrics, step=step, metric_type="train")
+        log_line = mock_log.call_args[0][0]
+        self.assertIn(f"completed step: {step}", log_line)
+        self.assertIn(f"TFLOP/s/device: {exp_tflops_per_sec:.3f}", log_line)
+        self.assertIn(f"Tokens/s/device: {exp_tokens_per_sec:.3f}", log_line)
+        if step < 10:
+          self.assertIn("[Rampup Batch Size Phase]", log_line)
+        else:
+          self.assertNotIn("[Rampup Batch Size Phase]", log_line)
+
+  def test_rampup_profiler_hidden_step_still_hides_perf_log(self):
+    cfg = self.rampup_config.replace(
+        hide_profiler_step_metric=True,
+        profiler=type(self.rampup_config.profiler)("xplane"),
+        skip_first_n_steps_for_profiler=2,
+        profiler_steps=2,
+    )
+    logger = self._init_logger(cfg)
+    metrics = {"scalar": {"learning/loss": 1.0, "learning/total_weights": 128}}
+    logger.record_train_metrics(metrics, step=2, step_time=0.5)
+
+    self.assertAlmostEqual(metrics["scalar"]["perf/per_device_tflops"], self.full_tflops * 0.25, places=10)
+    self.assertAlmostEqual(metrics["scalar"]["perf/per_device_tokens"], self.full_tokens * 0.25, places=10)
+
+    with (
+        mock.patch.object(metric_logger_module.elastic_utils, "elastic_enabled", return_value=False),
+        mock.patch.object(metric_logger_module.max_logging, "log") as mock_log,
+    ):
+      logger.log_metrics(metrics, step=2, metric_type="train")
+
+    log_line = mock_log.call_args[0][0]
+    self.assertIn("[Rampup Batch Size Phase], completed profiler activation/deactivation step: 2", log_line)
+    self.assertNotIn("TFLOP/s/device", log_line)
+    self.assertNotIn("Tokens/s/device", log_line)
+
+  def test_rampup_disabled_parity(self):
+    logger = self._init_logger(self.static_config)
+    metrics = {"scalar": {"learning/loss": 1.0, "learning/total_weights": 128}}
+    logger.record_train_metrics(metrics, step=0, step_time=0.5)
+
+    self.assertEqual(metrics["scalar"]["perf/per_device_tflops"], self.full_tflops)
+    self.assertEqual(metrics["scalar"]["perf/per_device_tflops_per_sec"], self.full_tflops / 0.5)
+    self.assertEqual(metrics["scalar"]["perf/per_device_tokens"], self.full_tokens)
+    self.assertEqual(metrics["scalar"]["perf/per_device_tokens_per_sec"], self.full_tokens / 0.5)
+
+    with (
+        mock.patch.object(metric_logger_module.elastic_utils, "elastic_enabled", return_value=False),
+        mock.patch.object(metric_logger_module.max_logging, "log") as mock_log,
+    ):
+      logger.log_metrics(metrics, step=0, metric_type="train")
+
+    log_line = mock_log.call_args[0][0]
+    self.assertNotIn("[Rampup Batch Size Phase]", log_line)
+    self.assertIn(f"TFLOP/s/device: {self.full_tflops / 0.5:.3f}", log_line)
+    self.assertIn(f"Tokens/s/device: {self.full_tokens / 0.5:.3f}", log_line)
+
+  def test_fractional_batch_and_grad_accum_rampup(self):
+    mock_devices = [mock.MagicMock(slice_index=0) for _ in range(8)]
+    with mock.patch("jax.devices", return_value=mock_devices):
+      frac_cfg = pyconfig.initialize(
+          [None, get_test_config_path()],
+          **self._TINY_MODEL_KWARGS,
+          ici_fsdp_parallelism=4,
+          ici_context_parallelism=2,
+          gradient_accumulation_steps=2,
+          enable_rampup_batch_size=True,
+          per_device_batch_size_start=0.25,
+          per_device_batch_size_increment=0.25,
+          per_device_batch_size=0.75,
+          global_rampup_samples=24,
+      )
+
+    # Stage 0 (steps 0..5): global_batch=2 (2 vs steady=12 -> scale 1/6, 32 tokens/device).
+    # Stage 1 (steps 6..8): global_batch=4 (4 vs steady=12 -> scale 1/3, 64 tokens/device).
+    # Post-rampup (step 9+): steady=12 (192 tokens/device).
+    self.assertEqual(rampup_batch.get_rampup_stage_schedule(frac_cfg), ((6, 2), (9, 4)))
+
+    frac_logger = self._init_logger(frac_cfg)
+    frac_full_tflops, _, _ = maxtext_utils.calculate_tflops_training_per_device(frac_cfg, log=False)
+    frac_full_tokens = maxtext_utils.calculate_tokens_training_per_device(frac_cfg)
+    self.assertEqual(frac_full_tokens, 192.0)
+
+    cases = ((0, 1.0 / 6.0, True), (5, 1.0 / 6.0, True), (6, 1.0 / 3.0, True), (9, 1.0, False))
+    for step, exp_scale, exp_rampup in cases:
+      metrics = {"scalar": {"learning/loss": 1.0, "learning/total_weights": 64}}
+      frac_logger.record_train_metrics(metrics, step=step, step_time=0.5)
+      self.assertAlmostEqual(metrics["scalar"]["perf/per_device_tflops"], frac_full_tflops * exp_scale, places=10)
+      self.assertAlmostEqual(metrics["scalar"]["perf/per_device_tokens"], frac_full_tokens * exp_scale, places=10)
+      with (
+          mock.patch.object(metric_logger_module.elastic_utils, "elastic_enabled", return_value=False),
+          mock.patch.object(metric_logger_module.max_logging, "log") as mock_log,
+      ):
+        frac_logger.log_metrics(metrics, step=step, metric_type="train")
+      if exp_rampup:
+        self.assertIn("[Rampup Batch Size Phase]", mock_log.call_args[0][0])
+      else:
+        self.assertNotIn("[Rampup Batch Size Phase]", mock_log.call_args[0][0])
 
 
 if __name__ == "__main__":

@@ -828,7 +828,7 @@ def generate_workload_cmd(
 
   upload_metrics_to_bq_cmd = ""
   if wl_config.generate_metrics_and_upload_to_big_query and not is_pathways_headless_enabled:
-    # TODO (optionally) make it so that this upload step is done on local device instead of within the workload.
+    # TODO: Optionally make it so that this upload step is done on local device instead of within the workload.
     args = _build_args_from_config(wl_config, tuning_params)
     args_str = ""
     for k, v in args.items():
@@ -957,7 +957,7 @@ def ctk_benchmark_runner(
           disruption_configs=wl_config.disruption_configs,
       )
 
-  # TODO(@vbarr) Support batch workloads.
+  # TODO: Support batch workloads.
   for workload_name, workload_cmd in zip(workload_names, workload_cmds):
     # Starts the workloads, but does not wait for the workloads to complete.
     return_code = run_command_with_updates(workload_cmd, workload_name)

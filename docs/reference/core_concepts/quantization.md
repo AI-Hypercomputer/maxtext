@@ -234,7 +234,7 @@ Requirements:
 - Weight calibration that gives every shard the same scale, via `weight_quantization_calibration_method`:
   - Static: starting with `fixed`. Always one per-tensor scale.
 
-  - Dynamic: exactly `absmax`, taken over the whole weight (before the layer scan for scanned DeepSeek layers, per layer otherwise). `moe_weight_quantization_granularity` (used only with `absmax`) sets its shape for an `[E, K, N]` weight:
+  - Dynamic: exactly `absmax`, taken over the whole weight (before the layer scan for scanned DeepSeek and Qwen3-Next / Qwen3.5 layers, per layer otherwise). `moe_weight_quantization_granularity` (used only with `absmax`) sets its shape for an `[E, K, N]` weight:
 
     - `per_channel` (default): `[1, 1, N]` over all experts. The non-QWAG GMM also uses `[1, 1, N]`, but per expert-parallel shard.
     - `per_tensor`: `[1, 1, 1]`.
@@ -274,7 +274,7 @@ Requirements:
 
 ## Quantized Ragged All-to-All for MoE Expert Parallelism
 
-With standard Expert Parallelism (`use_ring_of_experts=False`), each MoE layer executes four `ragged_all_to_all` collectives across the EP mesh axis: Token Dispatch and Token Combine in both forward and backward passes. MaxText allows each collective to be quantized to FP8 independently, halving the collective value payload from BF16 to FP8 and dequantizing back to model dtype immediately after receive.
+With standard Expert Parallelism (`use_ring_of_experts=False`), each MoE layer executes four `ragged_all_to_all` collectives across the EP mesh axis: Token Dispatch and Token Combine in both forward and backward passes. MaxText allows each collective to be quantized to FP8 independently, halving the collective value payload from BF16 to FP8 and dequantizing back to model dtype immediately after receive. When the feature dimension `H` is divisible by 1024, operands are reshaped to `[rows, H // 128, 128]` on the wire so rows map onto whole `(8, 128)` tiles, and quantized wires dequantize in 3D before reshaping back to `[rows, H]`. Receive buffers are allocated uninitialized (`jax.lax.empty`): unwritten rows are either zero-masked on the receiver (`prefix` or `segments` `unwritten_mode`, or `caller` mode) or left uninitialized (`none` `unwritten_mode`) when downstream ops only read valid rows.
 
 ### Collective Legs & Flags
 
@@ -285,10 +285,10 @@ Backward: dx ◄──(4) Token Dispatch bwd ─── gmm ◄──(3) Token Co
 
 All four flags default to `""` (unquantized BF16):
 
-- **Token Dispatch forward (leg 1)**: `moe_quantize_dispatch_fwd_method` (default FP8 format: `e4m3`)
-- **Token Combine forward (leg 2)**: `moe_quantize_combine_fwd_method` (default FP8 format: `e4m3`)
+- **Token Dispatch forward (leg 1)**: `moe_quantize_dispatch_fwd_method` (default FP8 format: `e4m3`; also supports Ring of Experts forward EP all-gather with `rowwise` / `rowwise@e4m3` when `use_ring_of_experts=True`)
+- **Token Combine forward (leg 2)**: `moe_quantize_combine_fwd_method` (default FP8 format: `e4m3`; also supports Ring of Experts forward FP8 all-to-all + f32 sum with `rowwise` / `rowwise@e4m3` when `use_ring_of_experts=True`)
 - **Token Combine backward (leg 3)**: `moe_quantize_combine_bwd_method` (default FP8 format: `e5m2`; also supports Ring of Experts backward all-gather when `use_ring_of_experts=True`)
-- **Token Dispatch backward (leg 4)**: `moe_quantize_dispatch_bwd_method` (default FP8 format: `e5m2`)
+- **Token Dispatch backward (leg 4)**: `moe_quantize_dispatch_bwd_method` (default FP8 format: `e5m2`; requires `use_ring_of_experts=False`)
 
 ### Scaling Modes
 
@@ -299,5 +299,5 @@ Each flag accepts `"<scaling>[@e4m3|@e5m2]"`:
 
 ### Requirements
 
-- `use_ring_of_experts=False` (except `moe_quantize_combine_bwd_method`, which also supports `rowwise` and `fixed,<bound>`, with the same optional `@<format>`, under `use_ring_of_experts=True`).
+- `use_ring_of_experts=False` for `moe_quantize_dispatch_bwd_method` (under `use_ring_of_experts=True`, `moe_quantize_dispatch_fwd_method` and `moe_quantize_combine_fwd_method` support `rowwise` / `rowwise@e4m3`, and `moe_quantize_combine_bwd_method` supports `rowwise` and `fixed,<bound>` with the same optional `@<format>`).
 - `sparse_matmul=True` and `te_moe_block=False`.
