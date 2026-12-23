@@ -49,6 +49,7 @@ from maxtext.configs.types import (
 from maxtext.kernels import megablox as mblx
 from maxtext.kernels import moe_combine_tc
 from maxtext.kernels import sort_activations
+from maxtext.kernels.ragged import a2a_quant_pallas
 from maxtext.kernels.ragged.ragged_gather import ragged_gather_1d
 from maxtext.kernels.ragged.ragged_sort import a2a_ragged_sort
 from maxtext.kernels.ragged.ragged_sort import a2a_ragged_unsort
@@ -2315,6 +2316,8 @@ def _ra2a_maybe_quantized(
     local_out_offsets: jax.Array | None = None,
     out_vma_proto: jax.Array | None = None,
     pack_scales: bool = False,
+    use_pallas: bool | None = None,
+    pallas_vmem_budget_bytes: int | None = None,
 ) -> jax.Array:
   """One ragged all-to-all wire of [rows, features] `x`: plain if `spec` is None, else FP8 values and f32 scales.
 
@@ -2325,9 +2328,10 @@ def _ra2a_maybe_quantized(
   The quantized wire sends `x` as `spec.qtype` values and dequantizes them to `x.dtype` on the receiver:
     'fixed': one ragged all-to-all of the values; the static scale is known on both sides.
     'rowwise' / 'block', `pack_scales` False (default): a second ragged all-to-all of the f32 scales on the same
-      offsets (`[rows]` for one scale/row, `[rows, num_blocks]` otherwise).
+      offsets (`[rows]` for one scale/row, `[rows, num_blocks]` otherwise, or `[rows, align_to(num_blocks, 128)]`
+      on the Pallas TPU path).
     'rowwise' / 'block', `pack_scales` True: the f32 scale bytes are appended to each row's value bytes, and one
-      uint8 ragged all-to-all (`[rows, H + 4 * num_blocks]`) moves both.
+      uint8 ragged all-to-all (`[rows, H + 4 * num_blocks]`, or padded byte-planes on the Pallas TPU path) moves both.
 
   `unwritten_mode` controls rows that receive no data:
     'caller': plain wire keeps `output` as-is; quantized wire zero-initializes its receive buffers.
@@ -2344,6 +2348,10 @@ def _ra2a_maybe_quantized(
     out_vma_proto: Optional array whose manual axis types the receiver buffer should match when
       `unwritten_mode != 'caller'` (defaults to `x`; used in backward to preserve the primal operand's VMA).
     pack_scales: Whether to pack the f32 scales into the value rows as a single uint8 collective.
+    use_pallas: Whether to use the Mosaic TPU Pallas quantize/dequantize kernels when shapes/dtypes qualify.
+      `None` auto-detects TPU from `jax.devices()`; `False` forces the pure-JAX fallback.
+    pallas_vmem_budget_bytes: Optional double-buffered scoped VMEM tile budget forwarded to the Pallas kernel
+      (used on CPU-hosted AOT compiles targeting TPU v4/v5e/v5p).
   """
   if unwritten_mode not in _RA2A_UNWRITTEN_MODES:
     raise ValueError(f"Unsupported unwritten_mode: {unwritten_mode!r}.")
@@ -2385,6 +2393,106 @@ def _ra2a_maybe_quantized(
   if x.ndim != 2:
     raise ValueError(f"Quantized ragged all-to-all expects [rows, features] operands, got {x.shape}.")
   d = x.shape[1]
+  run_pallas = (
+      (use_pallas is not False)
+      and jnp.dtype(output.dtype) == jnp.dtype(x.dtype)
+      and a2a_quant_pallas.can_use_pallas_a2a_quant(
+          x,
+          spec.qtype,
+          spec.scaling,
+          block_size=spec.block_size,
+          bound=spec.bound,
+          is_tpu=use_pallas,
+          vmem_budget_bytes=pallas_vmem_budget_bytes,
+      )
+      and a2a_quant_pallas.can_use_pallas_a2a_quant(
+          output,
+          spec.qtype,
+          spec.scaling,
+          block_size=spec.block_size,
+          bound=spec.bound,
+          is_tpu=use_pallas,
+          vmem_budget_bytes=pallas_vmem_budget_bytes,
+      )
+  )
+  if run_pallas:
+    if pack_scales and spec.scaling != "fixed":
+      packed = a2a_quant_pallas.pallas_a2a_quantize(
+          x,
+          spec.qtype,
+          block_size=spec.block_size,
+          pack_scales=True,
+          vmem_budget_bytes=pallas_vmem_budget_bytes,
+      )
+      packed_shape = (out_rows, packed.shape[1])
+      packed_buf = (
+          jnp.zeros_like(output, dtype=jnp.uint8, shape=packed_shape)
+          if unwritten_mode == "caller"
+          else _empty_like(vma_proto, shape=packed_shape, dtype=jnp.uint8)
+      )
+      received = ra2a_into(packed, packed_buf)
+      y = a2a_quant_pallas.pallas_a2a_dequantize(
+          received,
+          None,
+          x.dtype,
+          features=d,
+          qtype=spec.qtype,
+          block_size=spec.block_size,
+          pack_scales=True,
+          vmem_budget_bytes=pallas_vmem_budget_bytes,
+      )
+      return _apply_unwritten_mask(y, recv_sizes, unwritten_mode, local_out_offsets)
+
+    if spec.scaling == "fixed":
+      qvalue, _ = a2a_quant_pallas.pallas_a2a_quantize(
+          x, spec.qtype, bound=spec.bound, vmem_budget_bytes=pallas_vmem_budget_bytes
+      )
+      scale_pad = None
+    else:
+      qvalue, scale_pad = a2a_quant_pallas.pallas_a2a_quantize(
+          x,
+          spec.qtype,
+          block_size=spec.block_size,
+          pack_scales=False,
+          vmem_budget_bytes=pallas_vmem_budget_bytes,
+      )
+    use_3d = _can_tile_ra2a_3d(x, quantized=True)
+    if use_3d:
+      qvalue_wire = qvalue.reshape((x.shape[0], d // _RA2A_3D_TILE_LANES, _RA2A_3D_TILE_LANES))
+      q_out_shape = (out_rows, d // _RA2A_3D_TILE_LANES, _RA2A_3D_TILE_LANES)
+    else:
+      qvalue_wire = qvalue
+      q_out_shape = (out_rows, d)
+    q_buf = (
+        jnp.zeros_like(output, dtype=spec.qtype, shape=q_out_shape)
+        if unwritten_mode == "caller"
+        else _empty_like(vma_proto, shape=q_out_shape, dtype=spec.qtype)
+    )
+    recv_qvalue = ra2a_into(qvalue_wire, q_buf)
+    recv_qvalue_2d = recv_qvalue.reshape((out_rows, d)) if use_3d else recv_qvalue
+    if spec.scaling == "fixed":
+      y = a2a_quant_pallas.pallas_a2a_dequantize(
+          recv_qvalue_2d, None, x.dtype, bound=spec.bound, vmem_budget_bytes=pallas_vmem_budget_bytes
+      )
+    else:
+      assert scale_pad is not None
+      scale_shape = (out_rows, scale_pad.shape[1])
+      scale_buf = (
+          jnp.zeros_like(output, dtype=jnp.float32, shape=scale_shape)
+          if unwritten_mode == "caller"
+          else _empty_like(vma_proto, shape=scale_shape, dtype=jnp.float32)
+      )
+      recv_scale = ra2a_into(scale_pad, scale_buf)
+      y = a2a_quant_pallas.pallas_a2a_dequantize(
+          recv_qvalue_2d,
+          recv_scale,
+          x.dtype,
+          block_size=spec.block_size,
+          pack_scales=False,
+          vmem_budget_bytes=pallas_vmem_budget_bytes,
+      )
+    return _apply_unwritten_mask(y, recv_sizes, unwritten_mode, local_out_offsets)
+
   qvalue, scale = _a2a_quantize_rows(x, spec)
   if pack_scales and spec.scaling != "fixed":
     packed = _a2a_pack_rows(qvalue, scale)
@@ -2441,7 +2549,7 @@ def _ra2a_maybe_quantized(
   return _apply_unwritten_mask(y, recv_sizes, unwritten_mode, local_out_offsets)
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(6, 7, 8, 9, 10, 11, 12, 13))
+@functools.partial(jax.custom_vjp, nondiff_argnums=(6, 7, 8, 9, 10, 11, 12, 13, 14, 15))
 def _ragged_all_to_all_vjp(
     x: jax.Array,
     output: jax.Array,
@@ -2457,6 +2565,8 @@ def _ragged_all_to_all_vjp(
     fwd_unwritten: str,
     bwd_unwritten: str,
     pack_scales: bool = False,
+    use_pallas: bool | None = None,
+    pallas_vmem_budget_bytes: int | None = None,
 ) -> jax.Array:
   """custom_vjp core of `_quantized_ragged_all_to_all`; `operand_rows` is `x.shape[0]`."""
   del rev_routing, bwd_local_out_offsets, bwd_method, operand_rows, has_rev_routing, bwd_unwritten
@@ -2473,6 +2583,8 @@ def _ragged_all_to_all_vjp(
       unwritten_mode=fwd_unwritten,
       local_out_offsets=fwd_local_out_offsets if fwd_unwritten == "segments" else None,
       pack_scales=pack_scales,
+      use_pallas=use_pallas,
+      pallas_vmem_budget_bytes=pallas_vmem_budget_bytes,
   )
 
 
@@ -2491,6 +2603,8 @@ def _ragged_all_to_all_vjp_fwd(
     fwd_unwritten,
     bwd_unwritten,
     pack_scales,
+    use_pallas,
+    pallas_vmem_budget_bytes,
 ):
   """Custom VJP forward pass: keeps only the integer routing as residuals."""
   y = _ragged_all_to_all_vjp(
@@ -2508,6 +2622,8 @@ def _ragged_all_to_all_vjp_fwd(
       fwd_unwritten,
       bwd_unwritten,
       pack_scales,
+      use_pallas,
+      pallas_vmem_budget_bytes,
   )
   # Carry a 0-element prototype so backward matches x's manual axis types even when `output` differs (e.g. replicated batch).
   x_vma_proto = _empty_like(x, shape=(0,), dtype=x.dtype)
@@ -2523,6 +2639,8 @@ def _ragged_all_to_all_vjp_bwd(
     fwd_unwritten,
     bwd_unwritten,
     pack_scales,
+    use_pallas,
+    pallas_vmem_budget_bytes,
     res,
     g,
 ):
@@ -2560,11 +2678,27 @@ def _ragged_all_to_all_vjp_bwd(
       local_out_offsets=bwd_local_out_offsets if bwd_unwritten == "segments" else None,
       out_vma_proto=x_vma_proto,
       pack_scales=pack_scales,
+      use_pallas=use_pallas,
+      pallas_vmem_budget_bytes=pallas_vmem_budget_bytes,
   )
   return dx, None, None, None, None, None
 
 
 _ragged_all_to_all_vjp.defvjp(_ragged_all_to_all_vjp_fwd, _ragged_all_to_all_vjp_bwd)
+
+
+def _mesh_pallas_tpu_opts(mesh: Mesh | jax.sharding.AbstractMesh) -> tuple[bool, int | None]:
+  """Returns `(use_pallas, vmem_budget_bytes)` inferred from `mesh` (supports `Mesh` and `AbstractMesh`)."""
+  if isinstance(mesh, jax.sharding.AbstractMesh):
+    dev = getattr(mesh, "abstract_device", None)
+  else:
+    devices = getattr(mesh, "devices", None)
+    dev = devices.flat[0] if devices is not None and getattr(devices, "size", 0) > 0 else None
+  if dev is None or getattr(dev, "platform", None) != "tpu":
+    return False, None
+  gen = a2a_quant_pallas.tpu_generation_from_device_kind(str(getattr(dev, "device_kind", "") or ""))
+  budget = a2a_quant_pallas.default_vmem_budget_bytes(gen) if gen is not None and gen <= 5 else None
+  return True, budget
 
 
 def _quantized_ragged_all_to_all_vjp(
@@ -2579,6 +2713,8 @@ def _quantized_ragged_all_to_all_vjp(
     bwd_method: str,
     operand_rows: int,
     pack_scales: bool = False,
+    use_pallas: bool | None = None,
+    pallas_vmem_budget_bytes: int | None = None,
 ) -> jax.Array:
   """Backward-compatible 10-arg `custom_vjp` wrapper around `_ragged_all_to_all_vjp`."""
   routing = (input_offsets, send_sizes, output_offsets, recv_sizes)
@@ -2597,6 +2733,8 @@ def _quantized_ragged_all_to_all_vjp(
       "caller",
       "caller",
       pack_scales,
+      use_pallas,
+      pallas_vmem_budget_bytes,
   )
 
 
@@ -2617,6 +2755,8 @@ def _quantized_ragged_all_to_all(
     fwd_local_out_offsets: jax.Array | None = None,
     bwd_local_out_offsets: jax.Array | None = None,
     pack_scales: bool = False,
+    use_pallas: bool | None = None,
+    pallas_vmem_budget_bytes: int | None = None,
 ) -> jax.Array:
   """`jax.lax.ragged_all_to_all` with optional FP8 wire quantization, 3D tiling, and unwritten-row masking.
 
@@ -2639,6 +2779,9 @@ def _quantized_ragged_all_to_all(
     bwd_local_out_offsets: Per-source write offsets on the backward receiver, required when `bwd_unwritten='segments'`.
     pack_scales: Whether to pack dynamic f32 scales with FP8 values into a single uint8 collective (see
       `_ra2a_maybe_quantized`).
+    use_pallas: Optional override forwarded to `_ra2a_maybe_quantized`.
+    pallas_vmem_budget_bytes: Optional double-buffered scoped VMEM tile budget override forwarded to
+      `_ra2a_maybe_quantized`.
 
   Returns:
     The received rows in `x.dtype`.
@@ -2690,6 +2833,8 @@ def _quantized_ragged_all_to_all(
       fwd_unwritten,
       bwd_unwritten,
       pack_scales,
+      use_pallas,
+      pallas_vmem_budget_bytes,
   )
 
 
@@ -6757,6 +6902,7 @@ class RoutedMoE(nnx.Module):
           bwd_unwritten = "segments" if ragged_buffer_factor > 0.0 else "none"
 
           # Token Dispatch: leg 1 (forward) and leg 4 (backward) of the EP ragged all-to-all.
+          use_pallas, pallas_vmem_budget = _mesh_pallas_tpu_opts(self.mesh)
           x = _quantized_ragged_all_to_all(
               x,
               output_shape,
@@ -6772,6 +6918,8 @@ class RoutedMoE(nnx.Module):
               bwd_unwritten=bwd_unwritten,
               bwd_local_out_offsets=input_offsets if ragged_buffer_factor > 0.0 else None,
               pack_scales=self.config.moe_quantize_a2a_pack_scales,
+              use_pallas=use_pallas,
+              pallas_vmem_budget_bytes=pallas_vmem_budget,
           )
           if getattr(self.config, "log_required_ragged_buffer_factor", False):
             required_rbf = self.required_ragged_buffer_factor(
@@ -7146,12 +7294,15 @@ class RoutedMoE(nnx.Module):
       """Unsort tokens and return them to original shards using ragged all-to-all."""
       # Token Combine: leg 2 (forward) and leg 3 (backward) of the EP ragged all-to-all. With ring of experts,
       # moe_quantize_combine_bwd_method applies to the ring's all-gather instead.
+      use_pallas, pallas_vmem_budget = _mesh_pallas_tpu_opts(self.mesh)
       combine_ra2a = functools.partial(
           _quantized_ragged_all_to_all,
           axis_name=self._expert_parallelism_name,
           fwd_method=self.config.moe_quantize_combine_fwd_method,
           bwd_method="" if self.config.use_ring_of_experts else self.config.moe_quantize_combine_bwd_method,
           pack_scales=self.config.moe_quantize_a2a_pack_scales,
+          use_pallas=use_pallas,
+          pallas_vmem_budget_bytes=pallas_vmem_budget,
       )
       if is_batch_sharded_by_expert:
         # locally unpermute back to the original order
