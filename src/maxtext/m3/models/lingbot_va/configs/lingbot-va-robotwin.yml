@@ -54,6 +54,21 @@ scheduler:
 data:
   dataset_type: "lerobot"
   train_data_dir: ""
+  cfg_prob: 0.1
+  empty_emb_path: ""
+
+transformer:
+  flash_block_sizes:
+    block_q: 512
+    block_kv_compute: 512
+    block_kv: 512
+    block_q_dkv: 512
+    block_kv_dkv: 512
+    block_kv_dkv_compute: 512
+    block_q_dq: 512
+    block_kv_dq: 512
+    use_fused_bwd_kernel: True
+    use_base2_exp: True
 
 trainer:
   learning_rate: 1.0e-5
@@ -65,6 +80,8 @@ trainer:
     adam_b1: 0.9
     adam_b2: 0.95
     adam_weight_decay: 0.1
+    opt_enable_grad_global_norm_clipping: True
+    max_grad_norm: 2.0
 
 device:
   ici_data_parallelism: 1

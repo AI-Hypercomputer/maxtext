@@ -198,23 +198,27 @@ def _to_int_path(path: tuple) -> tuple:
 
 
 def resolve_flash_block_sizes(config: dict):
-  """Returns Tokamax `BlockSizes` when `attention == 'flash'` and `flash_block_sizes` is set, else None."""
+  """Returns Tokamax `BlockSizes` when `attention` uses Splash (`flash`/`wan_flash`) and `flash_block_sizes` is set."""
   fbs = config.get("flash_block_sizes")
-  if config.get("attention") != "flash" or not fbs:
+  if config.get("attention") not in ("flash", "wan_flash") or not fbs:
     return None
   if isinstance(fbs, dict):
     # Lazy import: tokamax is an optional TPU-only dependency.
     from maxtext.m3.models.wan.utils_wan import BlockSizes  # pylint: disable=import-outside-toplevel
 
-    return BlockSizes(
-        block_q=fbs["block_q"],
-        block_kv_compute=fbs["block_kv_compute"],
-        block_kv=fbs["block_kv"],
-        block_q_dkv=fbs["block_q_dkv"],
-        block_kv_dkv=fbs["block_kv_dkv"],
-        block_kv_dkv_compute=fbs["block_kv_dkv_compute"],
-        use_fused_bwd_kernel=True,
-    )
+    kwargs = {
+        "block_q": fbs["block_q"],
+        "block_kv_compute": fbs["block_kv_compute"],
+        "block_kv": fbs["block_kv"],
+        "block_q_dkv": fbs["block_q_dkv"],
+        "block_kv_dkv": fbs["block_kv_dkv"],
+        "block_kv_dkv_compute": fbs["block_kv_dkv_compute"],
+        "use_fused_bwd_kernel": fbs.get("use_fused_bwd_kernel", True),
+    }
+    for opt_key in ("block_q_dq", "block_kv_dq", "use_base2_exp", "use_experimental_scheduler"):
+      if opt_key in fbs and fbs[opt_key] is not None:
+        kwargs[opt_key] = fbs[opt_key]
+    return BlockSizes(**kwargs)
   return fbs
 
 

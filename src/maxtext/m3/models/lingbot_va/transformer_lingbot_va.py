@@ -162,6 +162,7 @@ def _splash_masked_attention(
     flash_block_sizes: Optional[BlockSizes],
     q_spec: P,
     residual_checkpoint_name: Optional[str] = "self_attn",
+    segment_ids_1d: Optional[jax.Array] = None,
 ) -> jax.Array:
   """TPU SplashAttention with a static 2D NumPy boolean mask `(L, L)`, skipping masked-out tiles."""
   mesh = jax.sharding.get_abstract_mesh()
@@ -178,7 +179,7 @@ def _splash_masked_attention(
   kv_block = max(block_sizes.block_kv, block_sizes.block_kv_dkv or 0)
   spec = P(q_spec[0], q_spec[1], None, None)
 
-  def local_attention(lq, lk, lv):
+  def local_attention(lq, lk, lv, lseg=None):
     local_q, local_kv, head_dim = lq.shape[2], lk.shape[2], lq.shape[3]
     lq = _pad_axis(_pad_axis(lq, 2, q_block), 3, 128)
     lk = _pad_axis(_pad_axis(lk, 2, kv_block), 3, 128)
@@ -194,10 +195,28 @@ def _splash_masked_attention(
         q_seq_shards=1,
         save_residuals=False,
     )
-    out = jax.vmap(kernel, in_axes=(0, 0, 0))(lq, lk, lv)
+    if lseg is None:
+      out = jax.vmap(kernel, in_axes=(0, 0, 0))(lq, lk, lv)
+    else:
+      q_pad = lq.shape[2] - local_q
+      kv_pad = lk.shape[2] - local_kv
+      q_seg = (
+          jnp.concatenate([lseg, jnp.broadcast_to(lseg[:, :1], (lseg.shape[0], q_pad))], axis=1) if q_pad > 0 else lseg
+      )
+      kv_seg = (
+          jnp.concatenate([lseg, jnp.full((lseg.shape[0], kv_pad), -1, dtype=lseg.dtype)], axis=1) if kv_pad > 0 else lseg
+      )
+      seg_ids = tokamax_splash.SegmentIds(q=q_seg, kv=kv_seg)
+      out = jax.vmap(kernel, in_axes=(0, 0, 0, 0))(lq, lk, lv, seg_ids)
     return out[:, :, :local_q, :head_dim].astype(lq.dtype)
 
-  out = jax.shard_map(local_attention, mesh=mesh, in_specs=(spec, spec, spec), out_specs=spec, check_vma=False)(q, k, v)
+  if segment_ids_1d is None:
+    out = jax.shard_map(local_attention, mesh=mesh, in_specs=(spec, spec, spec), out_specs=spec, check_vma=False)(q, k, v)
+  else:
+    seg_spec = P(q_spec[0], None)
+    out = jax.shard_map(
+        local_attention, mesh=mesh, in_specs=(spec, spec, spec, seg_spec), out_specs=spec, check_vma=False
+    )(q, k, v, segment_ids_1d.astype(jnp.int32))
   out = jnp.transpose(out, (0, 2, 1, 3))
   return out.reshape(out.shape[0], out.shape[1], -1)
 
@@ -439,6 +458,7 @@ class LingBotVAAttention(nnx.Module):
       cache_slots: Optional[jax.Array] = None,
       attention_mask: Optional[jax.Array] = None,
       splash_mask_np: Optional[np.ndarray] = None,
+      splash_segment_ids: Optional[jax.Array] = None,
   ) -> Tuple[jax.Array, Optional[jax.Array], Optional[jax.Array]]:
     batch, q_len, _ = q_in.shape
     kv_len = k_in.shape[1]
@@ -446,6 +466,22 @@ class LingBotVAAttention(nnx.Module):
     query = checkpoint_name(self.norm_q(self.query(q_in).astype(jnp.float32)).astype(q_in.dtype), "query_proj")
     key = checkpoint_name(self.norm_k(self.key(k_in).astype(jnp.float32)).astype(k_in.dtype), "key_proj")
     value = checkpoint_name(self.value(v_in), "value_proj")
+
+    # Under `wan_flash`, unmasked cross-attention to short text sequences (<= 2048) dispatches directly to
+    # `short_kv_cross_attention` in 3D `[B, S, H*D]` layout (avoiding [B, H, S, D] transposes and Splash overhead).
+    if (
+        rotary_emb is None
+        and layer_k_cache is None
+        and attention_mask is None
+        and splash_mask_np is None
+        and self.attention == "wan_flash"
+        and kv_len <= 2048
+        and q_len != kv_len
+        and self.dim_head == 128
+    ):
+      out = self.attention_op.apply_attention(query, key, value, attention_mask=None).astype(query.dtype)
+      out = checkpoint_name(self.proj_attn(out), "attn_output")
+      return out, None, None
 
     query = query.reshape(batch, q_len, self.heads, self.dim_head)
     key = key.reshape(batch, kv_len, self.heads, self.dim_head)
@@ -470,11 +506,7 @@ class LingBotVAAttention(nnx.Module):
       key_for_attn = key
       val_for_attn = value
 
-    if (
-        splash_mask_np is not None
-        and self.attention in ("flash", "wan_flash")
-        and q_len >= self.flash_min_seq_length
-    ):
+    if splash_mask_np is not None and self.attention in ("flash", "wan_flash") and q_len >= self.flash_min_seq_length:
       out = _splash_masked_attention(
           query,
           key_for_attn,
@@ -485,9 +517,10 @@ class LingBotVAAttention(nnx.Module):
           flash_block_sizes=self.flash_block_sizes,
           q_spec=self.attention_op.q_spec,
           residual_checkpoint_name="self_attn",
+          segment_ids_1d=splash_segment_ids,
       ).astype(query.dtype)
     elif attn_mask is not None and attn_mask.ndim == 4:
-      # 4D Teacher-Forcing causal mask `(1, 1, Q, KV)` used during training.
+      # 4D Teacher-Forcing causal mask `(1 or B, 1, Q, KV)` used during training.
       out = jax.nn.dot_product_attention(
           query,
           key_for_attn,
@@ -589,6 +622,7 @@ class LingBotVATransformerBlock(nnx.Module):
       self_attn_mask: Optional[jax.Array] = None,
       cross_attn_mask: Optional[jax.Array] = None,
       splash_mask_np: Optional[np.ndarray] = None,
+      splash_segment_ids: Optional[jax.Array] = None,
       frame_token_idx: Optional[jax.Array] = None,
   ) -> Tuple[jax.Array, Optional[jax.Array], Optional[jax.Array]]:
     hidden_states = constrain(
@@ -599,6 +633,7 @@ class LingBotVATransformerBlock(nnx.Module):
     # Computing the fp32 AdaLN table per frame (F << L) and indexing by `frame_token_idx` avoids materializing
     # a giant (B, L, 6, C) fp32 tensor in every layer (~512x smaller at 512x512x2 cams).
     table = self.adaln_scale_shift_table[...][None, :, :, :] + temb.astype(jnp.float32)
+
     def _mod(i: int) -> jax.Array:
       t = table[:, :, i, :]
       return t[:, frame_token_idx, :] if frame_token_idx is not None else t
@@ -616,6 +651,7 @@ class LingBotVATransformerBlock(nnx.Module):
         cache_slots=cache_slots,
         attention_mask=self_attn_mask,
         splash_mask_np=splash_mask_np,
+        splash_segment_ids=splash_segment_ids,
     )
     hidden_states = (hidden_states.astype(jnp.float32) + attn_out.astype(jnp.float32) * _mod(2)).astype(
         hidden_states.dtype
@@ -633,13 +669,9 @@ class LingBotVATransformerBlock(nnx.Module):
     hidden_states = hidden_states + cross_out
 
     # 3. Feed-forward
-    norm_h = (self.norm3(hidden_states.astype(jnp.float32)) * (1.0 + _mod(4)) + _mod(3)).astype(
-        hidden_states.dtype
-    )
+    norm_h = (self.norm3(hidden_states.astype(jnp.float32)) * (1.0 + _mod(4)) + _mod(3)).astype(hidden_states.dtype)
     ff_out = checkpoint_name(self.ffn(norm_h, deterministic=True), "ffn_activation")
-    hidden_states = (hidden_states.astype(jnp.float32) + ff_out.astype(jnp.float32) * _mod(5)).astype(
-        hidden_states.dtype
-    )
+    hidden_states = (hidden_states.astype(jnp.float32) + ff_out.astype(jnp.float32) * _mod(5)).astype(hidden_states.dtype)
     return hidden_states, new_k_cache, new_v_cache
 
 
@@ -944,6 +976,7 @@ class LingBotVATransformer(nnx.Module):
       text_emb: jax.Array,
       video_grid_id: Optional[jax.Array] = None,
       action_grid_id: Optional[jax.Array] = None,
+      latent_mask: Optional[jax.Array] = None,
       *,
       chunk_size: int = 4,
       window_size: int = 30,
@@ -1026,15 +1059,37 @@ class LingBotVATransformer(nnx.Module):
     splash_mask_np = _build_teacher_forcing_mask_np(
         noisy_latents.shape, noisy_actions.shape, chunk_size, window_size, self.patch_size
     )
-    self_attn_mask = jnp.asarray(splash_mask_np)[None, None, :, :]
+    splash_segment_ids = None
+    if latent_mask is not None:
+      # Isolate valid frames (seg=1) from zero-padded short-episode tail frames (seg=0).
+      frame_valid = latent_mask.astype(jnp.int32)  # (B, F)
+      vid_seg = jnp.repeat(frame_valid, v_spatial, axis=1)
+      act_seg = jnp.repeat(frame_valid, a_spatial, axis=1)
+      splash_segment_ids = jnp.concatenate([vid_seg, vid_seg, act_seg, act_seg], axis=1)
+      splash_segment_ids = constrain(
+          self.sharding, splash_segment_ids, "splash_segment_ids", ("activation_batch", "activation_length")
+      )
+      same_seg = splash_segment_ids[:, None, :, None] == splash_segment_ids[:, None, None, :]
+      self_attn_mask = jnp.asarray(splash_mask_np)[None, None, :, :] & same_seg
+    else:
+      self_attn_mask = jnp.asarray(splash_mask_np)[None, None, :, :]
 
     block_fn = self._maybe_remat(
-        lambda blk, h, e, t, r, m: blk(
-            h, e, t, r, self_attn_mask=m, splash_mask_np=splash_mask_np, frame_token_idx=frame_token_idx
+        lambda blk, h, e, t, r, m, seg: blk(
+            h,
+            e,
+            t,
+            r,
+            self_attn_mask=m,
+            splash_mask_np=splash_mask_np,
+            splash_segment_ids=seg,
+            frame_token_idx=frame_token_idx,
         )[0]
     )
     for block in self.blocks:
-      hidden_states = block_fn(block, hidden_states, text_hidden_states, timestep_proj, rotary_emb, self_attn_mask)
+      hidden_states = block_fn(
+          block, hidden_states, text_hidden_states, timestep_proj, rotary_emb, self_attn_mask, splash_segment_ids
+      )
 
     table = self.scale_shift_table[...][None, :, :, :] + temb.astype(jnp.float32)[:, :, None, :]
     shift = table[:, :, 0, :][:, frame_token_idx, :]

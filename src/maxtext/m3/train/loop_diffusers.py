@@ -57,6 +57,7 @@ Example (Wan 2.1 14B on one TPU v6e-8 host; float32 master weights fit with unsc
 import functools
 import math
 import os
+import statistics
 import time
 from collections.abc import Callable, Sequence
 
@@ -141,7 +142,8 @@ def make_optimizer(
   With `gradient_accumulation_steps` k > 1, every train step is a micro-step: `optax.MultiSteps` averages the
   gradients of k micro-steps in float32 and applies the update on every k-th one (the schedule counts updates).
   """
-  schedule_steps = opt.learning_rate_schedule_steps if opt.learning_rate_schedule_steps > 0 else trainer.max_train_steps
+  default_steps = max(trainer.max_train_steps // max(gradient_accumulation_steps, 1), 1)
+  schedule_steps = opt.learning_rate_schedule_steps if opt.learning_rate_schedule_steps > 0 else default_steps
   warmup_steps = int(schedule_steps * opt.warmup_steps_fraction)
   schedule = optax.constant_schedule(trainer.learning_rate)
   if warmup_steps > 0:
@@ -250,13 +252,30 @@ def make_batch_fn(
     else:
       fn = _synthetic_batch_fn(latent_shape, text_shape, mesh)
     return lambda step: fn(key if config.dataset_type == "synthetic_repeat" else jax.random.fold_in(key, step))
+
+  sharding = NamedSharding(mesh, P(_BATCH_AXES))
   if config.dataset_type == "lerobot":
     if action_shape is None:
       raise ValueError("dataset_type='lerobot' requires a video-action model with action_shape.")
+    cfg_prob = float(getattr(config, "cfg_prob", 0.0) or 0.0)
+    empty_emb_path = str(getattr(config, "empty_emb_path", "") or "")
+    # In multi-host FSDP/DP runs, shard LeRobot episode loading per host so each host materializes only
+    # its local batch shard instead of duplicating the full global batch on every process.
+    addr_map = sharding.addressable_devices_indices_map(latent_shape)
+    local_slices = sorted(
+        {(idx[0].start or 0, idx[0].stop or latent_shape[0]) for idx in addr_map.values() if isinstance(idx[0], slice)}
+    )
+    total_local = sum(stop - start for start, stop in local_slices)
+    disjoint = all(local_slices[i][1] <= local_slices[i + 1][0] for i in range(len(local_slices) - 1))
+    use_local_shards = (
+        jax.process_count() > 1 and disjoint and total_local > 0 and total_local * jax.process_count() == latent_shape[0]
+    )
+    load_batch_size = total_local if use_local_shards else latent_shape[0]
+    load_seed = seed + 10007 * jax.process_index() if use_local_shards else seed
     batches = lerobot_batches(
         config.train_data_dir,
-        latent_shape[0],
-        seed,
+        load_batch_size,
+        load_seed,
         obs_cam_keys=obs_cam_keys,
         latent_frames=latent_shape[2],
         text_len=text_shape[1],
@@ -265,10 +284,34 @@ def make_batch_fn(
         used_action_ids=used_action_ids,
         norm_stat=norm_stat,
         env_type=env_type,
+        cfg_prob=cfg_prob,
+        empty_emb_path=empty_emb_path,
     )
+    if use_local_shards:
+      slice_offsets: dict[tuple[int, int], tuple[int, int]] = {}
+      cursor = 0
+      for start, stop in local_slices:
+        slice_offsets[(start, stop)] = (cursor, cursor + (stop - start))
+        cursor += stop - start
+
+      def to_global_local(_):
+        host = next(batches)
+
+        def _slice_local(idx, arr):
+          s = idx[0]
+          lo, hi = slice_offsets[(s.start or 0, s.stop or latent_shape[0])]
+          return arr[(slice(lo, hi),) + idx[1:]]
+
+        return {
+            k: jax.make_array_from_callback(
+                (latent_shape[0], *v.shape[1:]), sharding, lambda idx, v=v: _slice_local(idx, v)
+            )
+            for k, v in host.items()
+        }
+
+      return to_global_local
   else:
     batches = tfrecord_batches(config.train_data_dir, latent_shape[0], seed)
-  sharding = NamedSharding(mesh, P(_BATCH_AXES))
 
   def to_global(_):
     # Every process reads the same batch; each device takes its shard (multi-host safe).
@@ -301,22 +344,45 @@ def _flow_match_per_frame(
     scheduler: FlaxFlowMatchScheduler,
     clean: jax.Array,
     rng: jax.Array,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-  """Applies per-frame flow-matching noise to `(B, C, F, H, W)` -> `(noisy, target, timesteps, weight)`."""
-  t_rng, n_rng = jax.random.split(rng)
+    noisy_cond_prob: float = 0.0,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+  """Applies per-frame discrete flow-matching noise to `(B, C, F, H, W)`.
+
+  Matches `wan_va/train.py:_add_noise`: samples discrete timestep indices `[0, num_train_timesteps)` into the
+  scheduler's training schedule so `sigmas`, `timesteps`, and `linear_timesteps_weights` align exactly, and
+  optionally adds low-noise conditioning perturbations (`cond_id in [0.5 * N, N)`) with probability `noisy_cond_prob`.
+
+  Returns `(noisy, cond, target, timesteps, cond_timesteps, weight)`.
+  """
+  t_rng, n_rng, ct_rng, cn_rng, cp_rng = jax.random.split(rng, 5)
   b, _, f = clean.shape[:3]
-  timesteps = scheduler.sample_timesteps(t_rng, b * f).reshape(b, f)
-  t_norm = timesteps.astype(jnp.float32) / scheduler.config.num_train_timesteps
-  sigma = (1.0 - t_norm) * scheduler.config.sigma_min + t_norm * scheduler.config.sigma_max
-  sigma_5d = sigma[:, None, :, None, None].astype(clean.dtype)
+  n_steps = int(scheduler.config.num_train_timesteps)
+  train_state = scheduler.set_timesteps(scheduler.create_state(), num_inference_steps=n_steps, training=True)
+
+  timestep_ids = jax.random.randint(t_rng, (b, f), 0, n_steps)
+  timesteps = train_state.timesteps[timestep_ids]
+  sigmas = train_state.sigmas[timestep_ids]
+  weight = train_state.linear_timesteps_weights[timestep_ids]
+
+  sigma_5d = sigmas[:, None, :, None, None].astype(clean.dtype)
   noise = jax.random.normal(n_rng, clean.shape, clean.dtype)
   noisy = (1.0 - sigma_5d) * clean + sigma_5d * noise
   target = noise - clean
-  train_state = scheduler.set_timesteps(
-      scheduler.create_state(), num_inference_steps=scheduler.config.num_train_timesteps, training=True
-  )
-  weight = scheduler.training_weight(train_state, timesteps.reshape(-1)).reshape(b, f)
-  return noisy, target, timesteps, weight
+
+  if noisy_cond_prob > 0.0:
+    min_id = int(0.5 * n_steps)
+    cond_ids = jax.random.randint(ct_rng, (b, f), min_id, n_steps)
+    use_noisy = jax.random.uniform(cp_rng, (b,)) < noisy_cond_prob
+    cond_timesteps = jnp.where(use_noisy[:, None], train_state.timesteps[cond_ids], jnp.zeros_like(timesteps))
+    cond_sigmas = jnp.where(use_noisy[:, None], train_state.sigmas[cond_ids], jnp.zeros_like(sigmas))
+    cond_sigma_5d = cond_sigmas[:, None, :, None, None].astype(clean.dtype)
+    cond_noise = jax.random.normal(cn_rng, clean.shape, clean.dtype)
+    cond = (1.0 - cond_sigma_5d) * clean + cond_sigma_5d * cond_noise
+  else:
+    cond_timesteps = jnp.zeros_like(timesteps)
+    cond = clean
+
+  return noisy, cond, target, timesteps, cond_timesteps, weight
 
 
 def va_loss_fn(
@@ -327,24 +393,28 @@ def va_loss_fn(
     action_scheduler: FlaxFlowMatchScheduler,
     chunk_size: int = 4,
     window_size: int = 30,
+    noisy_cond_prob: float = 0.5,
 ) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
   """Joint Teacher-Forcing video+action flow-matching MSE loss (returns `(total_loss, (video_loss, action_loss))`)."""
   vid_rng, act_rng = jax.random.split(rng)
   latents = batch["latents"]
   actions = batch["actions"]
   actions_mask = batch["actions_mask"].astype(jnp.float32)
+  latent_mask = batch.get("latent_mask")
 
-  noisy_latents, vid_target, vid_t, vid_w = _flow_match_per_frame(video_scheduler, latents, vid_rng)
-  noisy_actions, act_target, act_t, act_w = _flow_match_per_frame(action_scheduler, actions, act_rng)
+  noisy_latents, cond_latents, vid_target, vid_t, vid_cond_t, vid_w = _flow_match_per_frame(
+      video_scheduler, latents, vid_rng, noisy_cond_prob=noisy_cond_prob
+  )
+  noisy_actions, cond_actions, act_target, act_t, act_cond_t, act_w = _flow_match_per_frame(
+      action_scheduler, actions, act_rng, noisy_cond_prob=0.0
+  )
   noisy_actions = noisy_actions * actions_mask
   act_target = act_target * actions_mask
-  cond_actions = actions * actions_mask
+  cond_actions = cond_actions * actions_mask
 
-  vid_cond_t = jnp.zeros_like(vid_t)
-  act_cond_t = jnp.zeros_like(act_t)
   vid_pred, act_pred = model.forward_train(
       noisy_latents,
-      latents,
+      cond_latents,
       vid_t,
       vid_cond_t,
       noisy_actions,
@@ -352,20 +422,32 @@ def va_loss_fn(
       act_t,
       act_cond_t,
       batch["encoder_hidden_states"],
+      latent_mask=latent_mask,
       chunk_size=chunk_size,
       window_size=window_size,
   )
 
   vid_mse = jnp.square(vid_target.astype(jnp.float32) - vid_pred.astype(jnp.float32))
   vid_mse = vid_mse * vid_w[:, None, :, None, None]
-  vid_loss = jnp.mean(vid_mse)
+  if latent_mask is not None:
+    frame_valid_v = latent_mask.astype(jnp.float32)
+    vid_loss_per_frame = jnp.mean(vid_mse, axis=(1, 3, 4))
+    vid_loss = jnp.sum(vid_loss_per_frame * frame_valid_v) / jnp.maximum(jnp.sum(frame_valid_v), 1.0)
+  else:
+    vid_loss = jnp.mean(vid_mse)
 
   act_mse = jnp.square(act_target.astype(jnp.float32) - act_pred.astype(jnp.float32))
   act_mse = act_mse * act_w[:, None, :, None, None] * actions_mask
-  # Frame-wise masked mean matching `wan_va/train.py`.
+  # Frame-wise masked mean matching `wan_va/train.py`, excluding zero-padded tail frames.
   act_loss_per_frame = jnp.sum(act_mse, axis=(1, 3, 4))
   act_mask_per_frame = jnp.sum(actions_mask, axis=(1, 3, 4))
-  act_loss = jnp.mean(act_loss_per_frame / (act_mask_per_frame + 1e-6))
+  if latent_mask is not None:
+    frame_valid_a = latent_mask.astype(jnp.float32) * (act_mask_per_frame > 0).astype(jnp.float32)
+    act_loss = jnp.sum((act_loss_per_frame / (act_mask_per_frame + 1e-6)) * frame_valid_a) / jnp.maximum(
+        jnp.sum(frame_valid_a), 1.0
+    )
+  else:
+    act_loss = jnp.mean(act_loss_per_frame / (act_mask_per_frame + 1e-6))
 
   return vid_loss + act_loss, (vid_loss, act_loss)
 
@@ -379,6 +461,8 @@ def make_va_train_step(
     *,
     chunk_size: int = 4,
     window_size: int = 30,
+    noisy_cond_prob: float = 0.5,
+    grad_accum: int = 1,
 ):
   """`(model, optimizer, batch, rng) -> metrics` for joint video+action Teacher-Forcing models."""
 
@@ -392,22 +476,31 @@ def make_va_train_step(
         action_scheduler,
         chunk_size=chunk_size,
         window_size=window_size,
+        noisy_cond_prob=noisy_cond_prob,
     )
     optimizer.update(model, grads)
     nnx.update(model, jax.lax.with_sharding_constraint(nnx.state(model, nnx.Param), param_shardings))
     nnx.update(optimizer, jax.lax.with_sharding_constraint(nnx.state(optimizer), opt_shardings))
+    opt_step = jnp.maximum((optimizer.step[...] - 1) // grad_accum, 0)
     return {
         "loss": loss,
         "video_loss": video_loss,
         "action_loss": action_loss,
         "grad_norm": optax.tree.norm(grads),
-        "learning_rate": schedule(optimizer.step[...] - 1),
+        "learning_rate": schedule(opt_step),
     }
 
   return train_step
 
 
-def make_train_step(scheduler: FlaxFlowMatchScheduler, schedule: optax.Schedule, param_shardings, opt_shardings):
+def make_train_step(
+    scheduler: FlaxFlowMatchScheduler,
+    schedule: optax.Schedule,
+    param_shardings,
+    opt_shardings,
+    *,
+    grad_accum: int = 1,
+):
   """`(model, optimizer, batch, rng) -> metrics`, one forward/backward/update; mutates `model` and `optimizer`.
 
   The updated params / optimizer state are constrained to their input shardings, so the second step sees the same
@@ -420,7 +513,8 @@ def make_train_step(scheduler: FlaxFlowMatchScheduler, schedule: optax.Schedule,
     optimizer.update(model, grads)
     nnx.update(model, jax.lax.with_sharding_constraint(nnx.state(model, nnx.Param), param_shardings))
     nnx.update(optimizer, jax.lax.with_sharding_constraint(nnx.state(optimizer), opt_shardings))
-    return {"loss": loss, "grad_norm": optax.tree.norm(grads), "learning_rate": schedule(optimizer.step[...] - 1)}
+    opt_step = jnp.maximum((optimizer.step[...] - 1) // grad_accum, 0)
+    return {"loss": loss, "grad_norm": optax.tree.norm(grads), "learning_rate": schedule(opt_step)}
 
   return train_step
 
@@ -603,6 +697,13 @@ def _log_step(
   return metrics["loss"], (step, done)
 
 
+def _physical_chip_count() -> int:
+  """Counts physical accelerator chips (grouping multi-core chips such as TPU v7x's 2 TensorCores/chip by coords)."""
+  devices = jax.devices()
+  coords = {(d.process_index, tuple(d.coords)) for d in devices if hasattr(d, "coords")}
+  return len(coords) if coords else len(devices)
+
+
 def train_loop(config) -> float:
   """Builds (restores or initializes) the transformer, runs `max_train_steps` steps, exports, returns the last loss."""
   output_dir = config.checkpoint.output_dir
@@ -691,13 +792,16 @@ def train_loop(config) -> float:
         f"{jax.process_count()} processes"
     )
 
-    scheduler, _ = FlaxFlowMatchScheduler.from_config({"shift": config.scheduler.flow_shift}, dtype=jnp.float32)
     param_shardings = place_state(model, (nnx.Param,), mesh)
     opt_shardings = place_state(optimizer, (), mesh)
     if is_va_model:
-      action_scheduler, _ = FlaxFlowMatchScheduler.from_config(
-          {"shift": config.scheduler.action_flow_shift}, dtype=jnp.float32
+      scheduler, _ = FlaxFlowMatchScheduler.from_config(
+          {"shift": config.scheduler.flow_shift, "sigma_min": 0.0, "extra_one_step": True}, dtype=jnp.float32
       )
+      action_scheduler, _ = FlaxFlowMatchScheduler.from_config(
+          {"shift": config.scheduler.action_flow_shift, "sigma_min": 0.0, "extra_one_step": True}, dtype=jnp.float32
+      )
+      noisy_cond_prob = float(getattr(config.pipeline, "noisy_cond_prob", 0.5))
       train_step = make_va_train_step(
           scheduler,
           action_scheduler,
@@ -706,9 +810,12 @@ def train_loop(config) -> float:
           opt_shardings,
           chunk_size=int(config.pipeline.frame_chunk_size),
           window_size=int(config.pipeline.attn_window),
+          noisy_cond_prob=noisy_cond_prob,
+          grad_accum=grad_accum,
       )
     else:
-      train_step = make_train_step(scheduler, schedule, param_shardings, opt_shardings)
+      scheduler, _ = FlaxFlowMatchScheduler.from_config({"shift": config.scheduler.flow_shift}, dtype=jnp.float32)
+      train_step = make_train_step(scheduler, schedule, param_shardings, opt_shardings, grad_accum=grad_accum)
     # Walk the model and optimizer graphs once, so `nnx.jit` does not split and merge them on every step.
     step_fn = nnx.cached_partial(train_step, model, optimizer)
     batch_fn = make_batch_fn(
@@ -732,8 +839,24 @@ def train_loop(config) -> float:
     # one step queued. Step time and loss are averaged over the steps since the previous log (the per-step loss is
     # noisy: every step draws new timesteps and noise); step 0's time includes compilation.
     loss, pending, last, loss_sum, metrics, tracing = float("nan"), None, (-1, time.perf_counter()), 0.0, None, False
-    bench_step_times: list[float] = []
-    bench_warmup = 5 if max_train_steps > 5 else 1
+    bench_opt_step_times: list[float] = []
+    num_opt_steps = max_train_steps // grad_accum
+    bench_warmup_opt = 5 if num_opt_steps > 5 else 1
+    last_opt_done: float | None = None
+
+    def _record_opt_timing(done_step: int, done_ts: float, prev_step: int, prev_ts: float) -> None:
+      nonlocal last_opt_done
+      if grad_accum == 1:
+        if done_step >= bench_warmup_opt and done_step > prev_step:
+          bench_opt_step_times.append((done_ts - prev_ts) / (done_step - prev_step))
+        return
+      if (done_step + 1) % grad_accum != 0:
+        return
+      opt_idx = (done_step + 1) // grad_accum - 1
+      if last_opt_done is not None and opt_idx >= bench_warmup_opt:
+        bench_opt_step_times.append(done_ts - last_opt_done)
+      last_opt_done = done_ts
+
     try:
       for step in range(max_train_steps):
         if profiler is not None and step == first_profiled:
@@ -746,10 +869,14 @@ def train_loop(config) -> float:
         if pending is not None:
           prev_s, prev_t = last
           loss, last = _log_step(*pending, last, latent_shape[0], step_tflops_per_chip, peak_tflops_per_chip)
-          if pending[0] >= bench_warmup and pending[0] > prev_s:
-            bench_step_times.append((last[1] - prev_t) / (pending[0] - prev_s))
+          _record_opt_timing(pending[0], last[1], prev_s, prev_t)
         pending = None
-        if step == 0 or (step + 1) % log_period == 0 or step + 1 == max_train_steps:
+        if (
+            step == 0
+            or (step + 1) % log_period == 0
+            or (grad_accum > 1 and log_period <= grad_accum and (step + 1) % grad_accum == 0)
+            or step + 1 == max_train_steps
+        ):
           pending, loss_sum = (step, {**metrics, "loss": loss_sum / (step - last[0])}), 0.0
         if tracing and step == last_profiled:
           jax.block_until_ready(metrics)
@@ -764,25 +891,23 @@ def train_loop(config) -> float:
     if pending is not None:
       prev_s, prev_t = last
       loss, last = _log_step(*pending, last, latent_shape[0], step_tflops_per_chip, peak_tflops_per_chip)
-      if pending[0] >= bench_warmup and pending[0] > prev_s:
-        bench_step_times.append((last[1] - prev_t) / (pending[0] - prev_s))
-    if bench_step_times:
-      import statistics as _stats
-      sorted_dt = sorted(bench_step_times)
-      mean_dt = _stats.mean(bench_step_times)
-      med_dt = _stats.median(bench_step_times)
+      _record_opt_timing(pending[0], last[1], prev_s, prev_t)
+    if bench_opt_step_times:
+      sorted_dt = sorted(bench_opt_step_times)
+      mean_dt = statistics.mean(bench_opt_step_times)
+      med_dt = statistics.median(bench_opt_step_times)
       p90_dt = sorted_dt[min(len(sorted_dt) - 1, int(math.ceil(0.9 * len(sorted_dt))) - 1)]
       p_t, p_h, p_w = kwargs.get("patch_size", (1, 2, 2))
       tok_per_sample = (latent_shape[2] // p_t) * (latent_shape[3] // p_h) * (latent_shape[4] // p_w)
       if action_shape is not None:
         tok_per_sample = 2 * (tok_per_sample + action_shape[2] * action_shape[3] * action_shape[4])
-      total_active_tok = tok_per_sample * latent_shape[0]
+      global_batch_opt = latent_shape[0] * grad_accum
+      total_active_tok = tok_per_sample * global_batch_opt
       devices = jax.device_count()
-      # On TPU v7x (2 TensorCores/chip), peak_tflops_per_chip is passed as 1153.5 per device.
-      tc_per_chip = 2 if abs(peak_tflops_per_chip - 1153.5) < 1.0 else 1
-      phys_chips = max(1, devices // tc_per_chip)
+      phys_chips = _physical_chip_count()
+      tc_per_chip = max(1, devices // phys_chips)
       tok_s_chip = total_active_tok / (mean_dt * phys_chips)
-      tflops_dense_chip = (step_tflops_per_chip * tc_per_chip) / mean_dt
+      tflops_dense_chip = (step_tflops_per_chip * grad_accum * tc_per_chip) / mean_dt
       mfu_dense_pct = 100.0 * tflops_dense_chip / (peak_tflops_per_chip * tc_per_chip)
       # Sparse-density FLOPs matching wan_va/train.py (_estimate_step_flops)
       n_layers = int(kwargs["num_layers"])
@@ -790,27 +915,32 @@ def train_loop(config) -> float:
       ffn_d = int(kwargs["ffn_dim"])
       attn_density = 1.0
       if is_va_model:
-        from maxtext.m3.models.lingbot_va.transformer_lingbot_va import _build_teacher_forcing_mask_np
+        from maxtext.m3.models.lingbot_va.transformer_lingbot_va import _build_teacher_forcing_mask_np  # pylint: disable=import-outside-toplevel
+
         _m = _build_teacher_forcing_mask_np(
-            latent_shape, action_shape, int(config.pipeline.frame_chunk_size), int(config.pipeline.attn_window), (p_t, p_h, p_w)
+            latent_shape,
+            action_shape,
+            int(config.pipeline.frame_chunk_size),
+            int(config.pipeline.attn_window),
+            (p_t, p_h, p_w),
         )
         attn_density = float(_m.mean())
       lin_params = n_layers * (6 * d_model * d_model + 2 * d_model * ffn_d)
       flops_sparse_sample = (
           6.0 * lin_params * tok_per_sample
-          + 12.0 * n_layers * (tok_per_sample ** 2) * d_model * attn_density
+          + 12.0 * n_layers * (tok_per_sample**2) * d_model * attn_density
           + 12.0 * n_layers * tok_per_sample * text_shape[1] * d_model
       )
-      tflops_sparse_chip = (flops_sparse_sample * latent_shape[0]) / (mean_dt * phys_chips * 1e12)
+      tflops_sparse_chip = (flops_sparse_sample * global_batch_opt) / (mean_dt * phys_chips * 1e12)
       mfu_sparse_pct = 100.0 * tflops_sparse_chip / (peak_tflops_per_chip * tc_per_chip)
       max_logging.log(
           f"UBENCH_METRICS step_time={mean_dt:.6f} step_time_median={med_dt:.6f} step_time_p90={p90_dt:.6f} "
           f"tokens_active_per_second_per_chip={tok_s_chip:.2f} "
           f"tflops_dense_per_chip={tflops_dense_chip:.2f} mfu_dense_pct={mfu_dense_pct:.2f} "
           f"tflops_sparse_per_chip={tflops_sparse_chip:.2f} mfu_sparse_pct={mfu_sparse_pct:.2f} "
-          f"attn_density={attn_density:.5f} global_batch_size={latent_shape[0]} "
+          f"attn_density={attn_density:.5f} global_batch_size={global_batch_opt} grad_accum={grad_accum} "
           f"seq_len_per_sample={tok_per_sample} active_tokens_per_chip={total_active_tok // phys_chips} "
-          f"physical_chips={phys_chips} measured_steps={len(bench_step_times)}"
+          f"physical_chips={phys_chips} measured_steps={len(bench_opt_step_times)}"
       )
 
     if not export_after_training:

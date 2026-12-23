@@ -135,7 +135,8 @@ def _align_and_normalize_actions(
     actions = np.concatenate([left_act, actions[:, 7:8], right_act, actions[:, 15:16]], axis=1)
 
   # Pad leading frame-0 conditioning steps (matching `LatentLeRobotDataset._action_post_process`).
-  pad_lead = frame_stride * action_per_frame
+  # Wan 2.2 VAE temporal downsample factor is 4, so frame 0 corresponds to `frame_stride * 4` raw action steps.
+  pad_lead = frame_stride * 4
   actions = np.pad(actions, ((pad_lead, 0), (0, 0)), mode="constant", constant_values=0.0)
   required = latent_num_frames * action_per_frame
   if actions.shape[0] < required:
@@ -225,6 +226,31 @@ def _load_raw_episode(
   return cat_latents, actions, actions_mask, text_emb.astype(np.float32)
 
 
+def _load_empty_emb(
+    data_dir: str,
+    target_text_len: int,
+    empty_emb_path: str = "",
+) -> np.ndarray | None:
+  """Loads `<data_dir>/empty_emb.pt` (or explicit `empty_emb_path`) for CFG text dropout, if present."""
+  path = empty_emb_path or os.path.join(data_dir, "empty_emb.pt")
+  if not path or not os.path.isfile(path):
+    return None
+  import torch  # pylint: disable=import-outside-toplevel
+
+  emb = torch.load(path, map_location="cpu", weights_only=False)
+  if hasattr(emb, "float"):
+    emb = emb.float().numpy()
+  else:
+    emb = np.asarray(emb, dtype=np.float32)
+  while emb.ndim > 2 and emb.shape[0] == 1:
+    emb = emb[0]
+  if emb.shape[0] >= target_text_len:
+    emb = emb[:target_text_len]
+  else:
+    emb = np.pad(emb, ((0, target_text_len - emb.shape[0]), (0, 0)), mode="constant")
+  return emb.astype(np.float32)
+
+
 def _crop_or_pad_episode(
     cat_latents: np.ndarray,
     actions: np.ndarray,
@@ -233,8 +259,10 @@ def _crop_or_pad_episode(
     *,
     target_latent_frames: int,
     rng: np.random.Generator,
+    cfg_prob: float = 0.0,
+    empty_emb: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
-  """Randomly crops or pads a cached episode to `target_latent_frames`."""
+  """Randomly crops or pads a cached episode to `target_latent_frames`, emitting a boolean `latent_mask`."""
   latent_num_frames = cat_latents.shape[1]
   if latent_num_frames >= target_latent_frames:
     max_offset = latent_num_frames - target_latent_frames
@@ -242,16 +270,24 @@ def _crop_or_pad_episode(
     cat_latents = cat_latents[:, offset : offset + target_latent_frames]
     actions = actions[:, offset : offset + target_latent_frames]
     actions_mask = actions_mask[:, offset : offset + target_latent_frames]
+    latent_mask = np.ones((target_latent_frames,), dtype=np.bool_)
   else:
     pad_f = target_latent_frames - latent_num_frames
     cat_latents = np.pad(cat_latents, ((0, 0), (0, pad_f), (0, 0), (0, 0)), mode="constant")
     actions = np.pad(actions, ((0, 0), (0, pad_f), (0, 0), (0, 0)), mode="constant")
     actions_mask = np.pad(actions_mask, ((0, 0), (0, pad_f), (0, 0), (0, 0)), mode="constant")
+    latent_mask = np.concatenate(
+        [np.ones((latent_num_frames,), dtype=np.bool_), np.zeros((pad_f,), dtype=np.bool_)], axis=0
+    )
+
+  if cfg_prob > 0.0 and empty_emb is not None and float(rng.random()) < cfg_prob:
+    text_emb = empty_emb
 
   return {
       "latents": cat_latents,
       "actions": actions,
       "actions_mask": actions_mask,
+      "latent_mask": latent_mask,
       "encoder_hidden_states": text_emb,
   }
 
@@ -296,11 +332,14 @@ def lerobot_batches(
     used_action_ids: Sequence[int] = (),
     norm_stat: Mapping[str, Sequence[float]] | None = None,
     env_type: str = "",
+    cfg_prob: float = 0.0,
+    empty_emb_path: str = "",
     cache_episodes: int = 256,
     prefetch: int = 4,
 ) -> Iterator[dict[str, np.ndarray]]:
   """Infinite seeded iterator of stacked NumPy batches with LRU episode caching and background prefetch."""
   entries = _discover_episode_entries(data_dir, obs_cam_keys)
+  empty_emb = _load_empty_emb(data_dir, text_len, empty_emb_path) if cfg_prob > 0.0 else None
   rng = np.random.default_rng(seed)
   order = np.arange(len(entries))
   cache: OrderedDict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = OrderedDict()
@@ -333,7 +372,15 @@ def lerobot_batches(
       idx = int(order[cursor_ref[0]])
       cursor_ref[0] += 1
       raw = _get_episode(idx)
-      samples.append(_crop_or_pad_episode(*raw, target_latent_frames=latent_frames, rng=rng))
+      samples.append(
+          _crop_or_pad_episode(
+              *raw,
+              target_latent_frames=latent_frames,
+              rng=rng,
+              cfg_prob=cfg_prob,
+              empty_emb=empty_emb,
+          )
+      )
     return {k: np.stack([s[k] for s in samples], axis=0) for k in samples[0]}
 
   if prefetch <= 0:

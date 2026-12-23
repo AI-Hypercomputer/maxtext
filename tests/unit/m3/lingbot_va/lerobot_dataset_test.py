@@ -134,11 +134,59 @@ def test_lerobot_batches_shapes_mask_and_norm(tmp_path):
   assert batch["latents"].shape == (2, 8, 3, 4, 8)  # 2 cams concatenated along width (4 + 4)
   assert batch["actions"].shape == (2, 6, 3, 3, 1)
   assert batch["actions_mask"].shape == (2, 6, 3, 3, 1)
+  assert batch["latent_mask"].shape == (2, 3)
+  assert np.all(batch["latent_mask"])
   assert batch["encoder_hidden_states"].shape == (2, 8, 32)
   assert np.all(batch["actions_mask"][:, :4])
   assert not np.any(batch["actions_mask"][:, 4:])
   assert np.all(batch["actions"][:, 4:] == 0.0)
   assert np.all(np.isfinite(batch["actions"]))
+
+
+def test_robotwin_action_pad_lead_and_short_episode_mask_and_cfg(tmp_path):
+  """Verifies RoboTwin pad_lead=frame_stride*4 alignment, short-episode latent_mask, and CFG empty_emb dropout."""
+  from maxtext.m3.train.lerobot_dataset import _align_and_normalize_actions  # pylint: disable=import-outside-toplevel
+
+  # RoboTwin has frame_stride=4, action_per_frame=16 -> pad_lead must be frame_stride*4 = 16 (1 latent frame),
+  # NOT frame_stride*action_per_frame = 64 (4 latent frames).
+  raw_actions = np.arange(1, 1 + 48 * 4, dtype=np.float32).reshape(48, 4)
+  frame_ids = np.arange(0, 48, 4, dtype=np.int64)  # stride=4
+  aligned, mask = _align_and_normalize_actions(
+      raw_actions,
+      start_frame=0,
+      frame_ids=frame_ids,
+      latent_num_frames=4,
+      action_dim=6,
+      action_per_frame=16,
+      used_action_ids=(0, 1, 2, 3),
+      norm_stat=None,
+      env_type="",
+  )
+  assert np.all(aligned[:4, 0, :, 0] == 0.0), "Frame 0 must be zero-padded conditioning lead"
+  np.testing.assert_allclose(aligned[:4, 1, 0, 0], raw_actions[0])
+  np.testing.assert_allclose(aligned[:4, 1, 15, 0], raw_actions[15])
+  assert np.all(mask[:4])
+
+  # Short episode (4 latent frames < target 6) emits latent_mask=[T,T,T,T,F,F] and honors cfg_prob=1.0.
+  _write_mock_lerobot_dataset(tmp_path, num_episodes=1, latent_frames=4)
+  empty_emb = torch.full((8, 32), 7.5, dtype=torch.bfloat16)
+  torch.save(empty_emb, tmp_path / "empty_emb.pt")
+  gen = lerobot_batches(
+      str(tmp_path),
+      batch_size=1,
+      seed=0,
+      obs_cam_keys=("observation.images.agentview_rgb", "observation.images.eye_in_hand_rgb"),
+      latent_frames=6,
+      text_len=8,
+      action_dim=6,
+      action_per_frame=3,
+      used_action_ids=(0, 1, 2, 3),
+      cfg_prob=1.0,
+      prefetch=0,
+  )
+  batch = next(gen)
+  np.testing.assert_array_equal(batch["latent_mask"][0], [True, True, True, True, False, False])
+  np.testing.assert_allclose(batch["encoder_hidden_states"][0], np.full((8, 32), 7.5, dtype=np.float32))
 
 
 def test_train_loop_lingbot_va_lerobot_end_to_end(tmp_path):

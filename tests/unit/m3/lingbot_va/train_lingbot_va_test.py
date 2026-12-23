@@ -206,3 +206,93 @@ def test_train_loop_lingbot_va_synthetic_and_export(tmp_path):
   assert exported_cfg["num_layers"] == _TINY_CONFIG["num_layers"]
   assert exported_cfg["action_dim"] == _TINY_CONFIG["action_dim"]
   assert exported_cfg["scan_layers"] is False
+
+
+def test_va_loss_masked_tail_padding_invariance_and_noisy_cond():
+  """Zero-padded short-episode tail frames contribute zero loss/grad contamination when `latent_mask` is set."""
+  mesh = _make_mesh()
+  vid_sched, _ = FlaxFlowMatchScheduler.from_config(
+      {"shift": 5.0, "sigma_min": 0.0, "extra_one_step": True}, dtype=jnp.float32
+  )
+  act_sched, _ = FlaxFlowMatchScheduler.from_config(
+      {"shift": 1.0, "sigma_min": 0.0, "extra_one_step": True}, dtype=jnp.float32
+  )
+  with jax.set_mesh(mesh):
+    model = _make_model()
+    batch_a = _make_batch(seed=10)
+    mask = jnp.array([[True, True, False, False], [True, True, True, False]])
+    batch_a["latent_mask"] = mask
+    batch_a["actions_mask"] = batch_a["actions_mask"] & mask[:, None, :, None, None]
+    batch_a["actions"] = jnp.where(batch_a["actions_mask"], batch_a["actions"], 0.0)
+
+    # Perturb the padded frames heavily; loss and grads must be invariant to masked-out tail values.
+    batch_b = dict(batch_a)
+    pad_5d = ~mask[:, None, :, None, None]
+    batch_b["latents"] = jnp.where(pad_5d, 123.0, batch_a["latents"])
+
+    (loss_a, (vl_a, al_a)), grads_a = nnx.value_and_grad(loop_diffusers.va_loss_fn, has_aux=True)(
+        model, batch_a, jax.random.key(3), vid_sched, act_sched, chunk_size=2, window_size=4, noisy_cond_prob=0.5
+    )
+    (loss_b, (vl_b, al_b)), grads_b = nnx.value_and_grad(loop_diffusers.va_loss_fn, has_aux=True)(
+        model, batch_b, jax.random.key(3), vid_sched, act_sched, chunk_size=2, window_size=4, noisy_cond_prob=0.5
+    )
+    np.testing.assert_allclose(float(loss_a), float(loss_b), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(float(vl_a), float(vl_b), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(float(al_a), float(al_b), rtol=1e-5, atol=1e-5)
+    for (path, ga), (_, gb) in zip(nnx.to_flat_state(grads_a), nnx.to_flat_state(grads_b)):
+      np.testing.assert_allclose(np.asarray(ga[...]), np.asarray(gb[...]), rtol=1e-4, atol=1e-4, err_msg=str(path))
+
+
+def test_resolve_flash_block_sizes_wan_flash_and_grad_accum_lr():
+  """Verifies `resolve_flash_block_sizes` works for `wan_flash` and logged LR indexes opt steps under GA > 1."""
+  from maxtext.m3.diffuser_pipelines import pipeline_utils  # pylint: disable=import-outside-toplevel
+
+  fbs_cfg = {
+      "attention": "wan_flash",
+      "flash_block_sizes": {
+          "block_q": 512,
+          "block_kv_compute": 512,
+          "block_kv": 512,
+          "block_q_dkv": 512,
+          "block_kv_dkv": 512,
+          "block_kv_dkv_compute": 512,
+          "block_q_dq": 512,
+          "block_kv_dq": 512,
+          "use_fused_bwd_kernel": True,
+          "use_base2_exp": True,
+      },
+  }
+  resolved = pipeline_utils.resolve_flash_block_sizes(fbs_cfg)
+  assert resolved is not None
+  assert resolved.block_q == 512
+  assert resolved.block_q_dq == 512
+  assert resolved.use_fused_bwd_kernel is True
+  assert resolved.use_base2_exp is True
+
+  mesh = _make_mesh()
+  vid_sched, _ = FlaxFlowMatchScheduler.from_config(
+      {"shift": 5.0, "sigma_min": 0.0, "extra_one_step": True}, dtype=jnp.float32
+  )
+  act_sched, _ = FlaxFlowMatchScheduler.from_config(
+      {"shift": 1.0, "sigma_min": 0.0, "extra_one_step": True}, dtype=jnp.float32
+  )
+  with jax.set_mesh(mesh):
+    model = _make_model()
+    batch = _make_batch()
+    trainer = config_lib.TrainerConfig(learning_rate=1e-3, max_train_steps=8, gradient_accumulation_steps=2)
+    opt_cfg = config_lib.OptimizerConfig(warmup_steps_fraction=0.5)  # 4 opt steps -> 2 warmup opt steps
+    tx, schedule = loop_diffusers.make_optimizer(trainer, opt_cfg, gradient_accumulation_steps=2)
+    optimizer = nnx.Optimizer(model, tx, wrt=nnx.Param)
+    train_step = loop_diffusers.make_va_train_step(
+        vid_sched,
+        act_sched,
+        schedule,
+        loop_diffusers.place_state(model, (nnx.Param,), mesh),
+        loop_diffusers.place_state(optimizer, (), mesh),
+        chunk_size=2,
+        window_size=4,
+        grad_accum=2,
+    )
+    lrs = [float(train_step(model, optimizer, batch, jax.random.key(s))["learning_rate"]) for s in range(6)]
+    # Micro-steps (0,1)->opt 0 (lr=0), (2,3)->opt 1 (lr=5e-4), (4,5)->opt 2 (lr=1e-3)
+    np.testing.assert_allclose(lrs, [0.0, 0.0, 5e-4, 5e-4, 1e-3, 1e-3], atol=1e-7)

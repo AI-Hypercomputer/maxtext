@@ -40,6 +40,7 @@ pipeline:
   obs_cam_keys: ["observation.images.top", "observation.images.wrist"]
   used_action_channel_ids: [0, 1, 2, 3, 4, 28]
   norm_stat: null
+  noisy_cond_prob: 0.5
   input_img_path: ""
   save_actions_path: ""
 
@@ -93,6 +94,10 @@ device:
   ici_data_parallelism: 1
   ici_context_parallelism: 1
   ici_tensor_parallelism: -1
+
+data:
+  cfg_prob: 0.1
+  empty_emb_path: ""
 
 trainer:
   seed: 0
