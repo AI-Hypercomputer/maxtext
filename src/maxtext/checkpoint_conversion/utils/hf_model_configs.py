@@ -143,6 +143,87 @@ gemma4_31b_dict["text_config"].update(  # pyrefly: ignore[no-matching-overload]
 )
 
 
+gemma4_12b_dict = {
+    "architectures": ["Gemma4UnifiedForConditionalGeneration"],
+    "audio_config": {
+        "audio_embed_dim": 640,
+        "audio_samples_per_token": 640,
+        "hidden_size": 640,
+        "initializer_range": 0.02,
+        "model_type": "gemma4_unified_audio",
+        "output_proj_dims": 640,
+        "rms_norm_eps": 1e-06,
+    },
+    "audio_token_id": 258881,
+    "boa_token_id": 256000,
+    "boi_token_id": 255999,
+    "dtype": "bfloat16",
+    "eoa_token_index": 258883,
+    "eoi_token_id": 258882,
+    "eos_token_id": [1, 106],
+    "image_token_id": 258880,
+    "initializer_range": 0.02,
+    "model_type": "gemma4_unified",
+    "text_config": {
+        "attention_bias": False,
+        "attention_dropout": 0.0,
+        "attention_k_eq_v": True,
+        "bos_token_id": 2,
+        "dtype": "bfloat16",
+        "eos_token_id": 1,
+        "final_logit_softcapping": 30.0,
+        "global_head_dim": 512,
+        "head_dim": 256,
+        "hidden_activation": "gelu_pytorch_tanh",
+        "hidden_size": 3840,
+        "initializer_range": 0.02,
+        "intermediate_size": 15360,
+        "layer_types": (["sliding_attention"] * 5 + ["full_attention"]) * 8,
+        "max_position_embeddings": 262144,
+        "model_type": "gemma4_unified_text",
+        "num_attention_heads": 16,
+        "num_global_key_value_heads": 1,
+        "num_hidden_layers": 48,
+        "num_key_value_heads": 8,
+        "num_kv_shared_layers": 0,
+        "pad_token_id": 0,
+        "rms_norm_eps": 1e-06,
+        "rope_parameters": {
+            "full_attention": {"partial_rotary_factor": 0.25, "rope_theta": 1_000_000.0, "rope_type": "proportional"},
+            "sliding_attention": {"rope_theta": 10_000.0, "rope_type": "default"},
+        },
+        "sliding_window": 1024,
+        "tie_word_embeddings": True,
+        "use_bidirectional_attention": "vision",
+        "use_cache": True,
+        "use_double_wide_mlp": False,
+        "vocab_size": 262144,
+    },
+    "tie_word_embeddings": True,
+    "video_token_id": 258884,
+    "vision_config": {
+        "mm_embed_dim": 3840,
+        "mm_posemb_size": 1120,
+        "model_patch_size": 48,
+        "model_type": "gemma4_unified_vision",
+        "num_soft_tokens": 280,
+        "output_proj_dims": 3840,
+        "patch_size": 16,
+        "pooling_kernel_size": 3,
+        "rms_norm_eps": 1e-06,
+    },
+}
+try:
+  gemma4_12b_config = transformers.Gemma4UnifiedConfig(**gemma4_12b_dict)  # pyrefly: ignore[missing-attribute]
+except AttributeError:
+  gemma4_12b_config = PTConfig(
+      **{
+          **gemma4_12b_dict,
+          "text_config": PTConfig(**gemma4_12b_dict["text_config"]),  # pytype: disable=wrong-arg-types
+      }
+  )  # pytype: disable=wrong-arg-types
+
+
 gemma4_e2b_dict = {
     "architectures": ["Gemma4ForConditionalGeneration"],
     "audio_config": None,
@@ -564,6 +645,26 @@ qwen3_4b_config = transformers.Qwen3Config(
     rope_theta=1000000.0,
     tie_word_embeddings=True,
     torch_dtype="bfloat16",
+)
+
+qwen3_4b_thinking_2507_config = transformers.Qwen3Config(
+    architectures=["Qwen3ForCausalLM"],
+    vocab_size=151936,
+    hidden_size=2560,
+    intermediate_size=9728,
+    num_hidden_layers=36,
+    num_attention_heads=32,
+    num_key_value_heads=8,
+    head_dim=128,
+    hidden_act="silu",
+    max_position_embeddings=262144,
+    max_window_layers=36,
+    rms_norm_eps=1.0e-6,
+    rope_theta=5000000.0,
+    tie_word_embeddings=True,
+    torch_dtype="bfloat16",
+    bos_token_id=151643,
+    eos_token_id=151645,
 )
 
 qwen3_8b_config = transformers.Qwen3Config(
@@ -1009,7 +1110,7 @@ deepseek32_671b_dict = {
 }
 
 
-# TODO(shuningjin): replace with DeepseekV32Config when available in transformers library
+# TODO: replace with DeepseekV32Config when available in transformers library
 class DeepseekV32Config(PTConfig):  # pyrefly: ignore[invalid-inheritance]
   model_type = "deepseek_v32"
 
@@ -1129,7 +1230,7 @@ deepseek4_284b_dict = {
 }
 
 
-# TODO(shuningjin): replace with DeepseekV4Config when available in transformers library
+# TODO: replace with DeepseekV4Config when available in transformers library
 class DeepseekV4Config(PTConfig):  # pyrefly: ignore[invalid-inheritance]
   model_type = "deepseek_v4"
 
@@ -1380,6 +1481,136 @@ class KimiK3Config(PTConfig):  # pyrefly: ignore[invalid-inheritance]
 kimi_k3_config = KimiK3Config(**kimi_k3_dict)
 
 
+# Text model settings of https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/config.json (`text_config`).
+deepseek41_flash_dict = {
+    "architectures": ["DeepseekV41ForCausalLM"],
+    "model_type": "deepseek_v41_text",
+    "bos_token_id": 0,
+    "eos_token_id": 1,
+    "pad_token_id": 2,
+    "vocab_size": 129280,
+    "hidden_size": 5120,
+    "moe_intermediate_size": 2304,
+    "num_hidden_layers": 40,
+    "num_attention_heads": 64,
+    "num_key_value_heads": 1,
+    "head_dim": 512,
+    "qk_rope_head_dim": 64,
+    "q_lora_rank": 1280,
+    "o_lora_rank": 1024,
+    "o_groups": 8,
+    "hidden_act": "silu",
+    "swiglu_limit": 10.0,
+    "rms_norm_eps": 1e-20,
+    "tie_word_embeddings": False,
+    "max_position_embeddings": 1048576,
+    "rope_theta": 10000,
+    "rope_scaling": {
+        "rope_type": "yarn",
+        "factor": 16,
+        "beta_fast": 32,
+        "beta_slow": 1,
+        "original_max_position_embeddings": 65536,
+    },
+    "n_routed_experts": 384,
+    "n_shared_experts": 1,
+    "num_experts_per_tok": 6,
+    "scoring_func": "sqrtsoftplus",
+    "topk_method": "noaux_tc",
+    "norm_topk_prob": True,
+    "routed_scaling_factor": 1.5,
+    "sliding_window": 128,
+    "compress_ratios": [0, 0] + [2] * 18 + [1] * 20 + [0, 0, 0],
+    "compress_rope_theta": 160000,
+    "kv_source_layer_ids": [2, 8, 14, 20],
+    "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36],
+    "index_n_heads": 32,
+    "index_head_dim": 128,
+    "index_topk": 512,
+    "candidate_source_layer_id": 20,
+    "candidate_topk_blocks": 2048,
+    "candidate_block_size": 8,
+    "hc_mult": 4,
+    "hc_sinkhorn_iters": 20,
+    "hc_eps": 1e-06,
+    "engram_layer_ids": [1, 14],
+    "engram_num_embeddings": [384006168, 384016682],
+    "engram_max_ngram_size": 4,
+    "engram_vocab_size": 16000000,
+    "engram_n_heads": 8,
+    "engram_head_dim": 256,
+    "engram_pad_token_id": 2,
+    "engram_compressed_vocab_size": 99092,
+    "num_nextn_predict_layers": 3,
+    "dspark_block_size": 5,
+    "dspark_noise_token_id": 128799,
+    "dspark_target_layer_ids": [37, 38, 39],
+    "dspark_markov_rank": 256,
+    "dspark_n_routed_experts": 128,
+    "dspark_num_experts_per_tok": 3,
+    "torch_dtype": "bfloat16",
+    "vision_config": {
+        "hidden_size": 1024,
+        "intermediate_size": 2816,
+        "num_hidden_layers": 32,
+        "num_attention_heads": 16,
+        "patch_size": 14,
+        "num_channels": 3,
+        "downsample_ratio": 3,
+        "rope_theta": 10000,
+    },
+    "quantization_config": {
+        "quant_method": "fp8",
+        "activation_scheme": "dynamic",
+        "weight_block_size": [32, 32],
+        "scale_fmt": "ue8m0",
+        "expert_dtype": "fp4",
+    },
+}
+
+# Mini DeepSeek-V4.1-Flash config for bring-up / parity tests.
+deepseek41_flash_mini_dict = {
+    # The mini checkpoint is unquantized: leave `quantization_config` out (a None value breaks `to_dict()`).
+    **{k: v for k, v in deepseek41_flash_dict.items() if k != "quantization_config"},
+    "num_hidden_layers": 14,
+    "n_routed_experts": 8,
+    "compress_ratios": [0, 0, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1],
+    "kv_source_layer_ids": [2, 4, 6, 8],
+    "index_source_layer_ids": [2, 4, 6, 8, 10, 12],
+    "index_topk": 4,
+    "candidate_source_layer_id": 8,
+    "candidate_topk_blocks": 8,
+    "engram_layer_ids": [1, 6],
+    "engram_num_embeddings": [242682, 247712],
+    "engram_vocab_size": 10000,
+    "num_nextn_predict_layers": 0,
+    "dspark_block_size": 0,
+    "dspark_target_layer_ids": [],
+    "dspark_n_routed_experts": 0,
+    "dspark_num_experts_per_tok": 0,
+}
+
+
+# TODO: replace with the transformers config class once DeepSeek-V4.1 is available in transformers.
+class DeepseekV41Config(PTConfig):  # pyrefly: ignore[invalid-inheritance]
+  """Hugging Face configuration for DeepSeek-V4.1 checkpoint conversion."""
+
+  model_type = "deepseek_v41_text"
+
+  def __init__(self, **kwargs):
+    self.max_position_embeddings = kwargs.get("max_position_embeddings", 1048576)
+    quant_cfg = kwargs.pop("quantization_config", None)
+    super().__init__(**kwargs)
+    if quant_cfg is not None:
+      self.quantization_config = quant_cfg
+    elif hasattr(self, "quantization_config") and self.quantization_config is None:
+      del self.quantization_config
+
+
+deepseek41_flash_config = DeepseekV41Config(**deepseek41_flash_dict)
+deepseek41_flash_mini_config = DeepseekV41Config(**deepseek41_flash_mini_dict)
+
+
 # from https://huggingface.co/openai/gpt-oss-20b/blob/main/config.json
 # remove mxfp4 quantization_config, since we are using bf16
 gpt_oss_20b_dict = {
@@ -1534,7 +1765,7 @@ gpt_oss_120b_config = transformers.GptOssConfig(**gpt_oss_120b_dict)  # pyrefly:
 
 
 qwen3_omni_30b_a3b_config = transformers.Qwen3OmniMoeConfig(
-    # TODO(hengtaoguo): Pure-text Omni model, need to fill in visual/audio/code2wav parts
+    # TODO: Pure-text Omni model, need to fill in visual/audio/code2wav parts
     architectures=["Qwen3OmniMoeForConditionalGeneration"],
     thinker_config={
         "text_config": {
@@ -2810,6 +3041,103 @@ try:
 except AttributeError:
   glm5_2_744b_config = PTConfig(**glm5_2_744b_dict)  # pytype: disable=wrong-arg-types
 
+muse_spark_816b_a42b_dict = {
+    "architectures": ["MuseSparkForConditionalGeneration"],
+    "audio_config": {
+        "conv_kernel_size": 7,
+        "depths": [2, 2, 2, 2],
+        "hidden_act": "gelu",
+        "hidden_sizes": [256, 512, 1024, 2048],
+        "initializer_range": 0.02,
+        "mlp_ratio": 4.0,
+        "model_type": "muse_spark_audio",
+        "num_hidden_layers": 4,
+        "out_hidden_size": 8192,
+        "patch_sizes": [16, 6, 5, 4],
+        "rms_norm_eps": 1e-06,
+    },
+    "audio_token_id": 200038,
+    "dtype": "bfloat16",
+    "image_token_id": 200092,
+    "model_type": "muse_spark",
+    "out_hidden_size": 6144,
+    "projector_hidden_act": "gelu",
+    "projector_hidden_size": 4096,
+    "text_config": {
+        "attention_bias": False,
+        "attention_dropout": 0.0,
+        "bos_token_id": 200000,
+        "eos_token_id": 200001,
+        "final_logit_softcapping": 20.0,
+        "head_dim": 64,
+        "hidden_act": "silu",
+        "hidden_size": 8192,
+        "initializer_range": 0.02,
+        "intermediate_size": 16384,
+        "layer_rope_theta": [0 if (62 - 1 - i) % 4 == 0 else 500000.0 for i in range(62)],
+        "layer_types": ["full_attention" if (62 - 1 - i) % 4 == 0 else "sliding_attention" for i in range(62)],
+        "max_position_embeddings": 1048576,
+        "mlp_layer_types": ["sparse"] * 62,
+        "model_type": "muse_spark_text",
+        "moe_hidden_size": 4096,
+        "moe_intermediate_size": 4096,
+        "num_attention_heads": 128,
+        "num_experts_per_tok": 8,
+        "num_hidden_layers": 62,
+        "num_key_value_heads": 16,
+        "num_local_experts": 256,
+        "num_shared_experts": 0,
+        "output_multiplier": 0.17677669529663687,
+        "pad_token_id": 200018,
+        "post_norm_eps": 1e-08,
+        "qk_scale_factor": 5.4730064863875,
+        "residual_gate_temperature": 0.3,
+        "rms_norm_eps": 1e-05,
+        "rope_parameters": {
+            "rope_theta": 500000.0,
+            "rope_type": "default",
+        },
+        "routed_scaling_factor": 1.0,
+        "sliding_window": 2048,
+        "tie_word_embeddings": False,
+        "use_cache": True,
+        "vocab_size": 202048,
+    },
+    "transformers_version": "5.18.0.dev0",
+    "video_token_id": 200091,
+    "vision_config": {
+        "hidden_act": "gelu",
+        "hidden_size": 1536,
+        "intermediate_size": 8960,
+        "layer_norm_eps": 1e-05,
+        "layer_types": (["window_attention"] * 3 + ["full_attention"]) * 12 + ["window_attention", "full_attention"],
+        "max_position_embeddings": 1024,
+        "merge_size": 2,
+        "model_type": "muse_spark_vision",
+        "num_attention_heads": 16,
+        "num_hidden_layers": 50,
+        "patch_size": 14,
+        "patch_temporal": 2,
+        "pos_emb_height": 32,
+        "pos_emb_width": 32,
+        "rope_parameters": {
+            "rope_theta": 10000,
+            "rope_type": "axial",
+        },
+    },
+}
+try:
+  muse_spark_816b_a42b_config = transformers.MuseSparkConfig(
+      **muse_spark_816b_a42b_dict
+  )  # pyrefly: ignore[missing-attribute]
+except AttributeError:
+  muse_spark_816b_a42b_config = PTConfig(
+      **{
+          **muse_spark_816b_a42b_dict,
+          "text_config": PTConfig(**muse_spark_816b_a42b_dict["text_config"]),  # pytype: disable=wrong-arg-types
+      }
+  )  # pytype: disable=wrong-arg-types
+
 # {maxtext model name: hf model config}
 HF_MODEL_CONFIGS = {
     "glm5.1-744b": glm5_1_744b_config,
@@ -2820,6 +3148,7 @@ HF_MODEL_CONFIGS = {
     "gemma3-4b": gemma3_4b_config,
     "gemma3-12b": gemma3_12b_config,
     "gemma3-27b": gemma3_27b_config,
+    "gemma4-12b": gemma4_12b_config,
     "gemma4-26b": gemma4_26b_config,
     "gemma4-31b": gemma4_31b_config,
     "gemma4-e2b": gemma4_e2b_config,
@@ -2832,7 +3161,7 @@ HF_MODEL_CONFIGS = {
     "qwen3-1.7b-base": qwen3_1_7b_config,
     "qwen3-4b": qwen3_4b_config,
     "qwen3-4b-base": qwen3_4b_config,
-    "qwen3-4b-thinking-2507": qwen3_4b_config,
+    "qwen3-4b-thinking-2507": qwen3_4b_thinking_2507_config,
     "qwen3-8b": qwen3_8b_config,
     "qwen3-8b-base": qwen3_8b_config,
     "qwen3-14b": qwen3_14b_config,
@@ -2859,6 +3188,8 @@ HF_MODEL_CONFIGS = {
     "deepseek4-1600b": deepseek4_1600b_config,
     "hy4-preview": hy4_preview_config,
     "kimi-k3": kimi_k3_config,
+    "deepseek4.1-flash": deepseek41_flash_config,
+    "deepseek4.1-flash-mini": deepseek41_flash_mini_config,
     "gpt-oss-20b": gpt_oss_20b_config,
     "gpt-oss-120b": gpt_oss_120b_config,
     "qwen3-omni-30b-a3b": qwen3_omni_30b_a3b_config,
@@ -2879,4 +3210,5 @@ HF_MODEL_CONFIGS = {
     "ming-3.0-audio-tiny": ming_3_0_audio_tiny_config,
     "ming-3.0-audio-tiny-talker": ming_3_0_audio_tiny_talker_config,
     "granite-3.0-1b-a400m": granite_3_0_1b_a400m_config,
+    "muse-spark-816b-a42b": muse_spark_816b_a42b_config,
 }

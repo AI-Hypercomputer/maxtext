@@ -377,7 +377,7 @@ def build_metrics_logging_options(
   """Returns Tunix MetricsLoggerOptions configured for ML Diagnostics or defaults."""
   backends = []
   if trainer_config.managed_mldiagnostics:
-    from tunix.rl.metrics import mldiag_backend  # pylint: disable=import-outside-toplevel
+    from tunix.rl.infra.metrics import mldiag_backend  # pylint: disable=import-outside-toplevel
 
     backends.append(mldiag_backend.MLDiagScalarBackend)
     if trainer_config.enable_tensorboard:
@@ -432,6 +432,10 @@ def build_rl_profiler_config(
       output_dir=trainer_config.tensorboard_dir,
       managed_mldiagnostics=trainer_config.managed_mldiagnostics,
       timeout_secs=timeout_secs,
+      **_kwargs_supported_by(
+          rl_cluster_lib.RLProfileConfig,
+          enable_continuous_profiling=trainer_config.enable_continuous_profiling,
+      ),
   )
 
 
@@ -448,7 +452,7 @@ def create_rl_components(  # pylint: disable=too-many-positional-arguments
 ):
   """Setup RL cluster, trainer, and optimizer."""
   # Setup optimizer
-  optimizer = utils_rl.get_optimizer(trainer_config)
+  optimizer = utils_rl.get_optimizer(trainer_config, actor_model)
 
   # Setup checkpointing
   if trainer_config.enable_checkpointing:
@@ -526,7 +530,7 @@ def create_rl_components(  # pylint: disable=too-many-positional-arguments
           mini_batch_size=trainer_config.batch_size,
           train_micro_batch_size=train_micro_batch_size,
           rollout_micro_batch_size=rollout_micro_batch_size,
-          max_seq_token_per_tpu=trainer_config.max_seq_token_per_tpu or None,
+          max_seq_tokens_per_device=trainer_config.max_seq_tokens_per_device or None,
           metrics_logging_options=metrics_logging_options,
           profiler_options=None,
           rl_profiler_config=rl_profiler_config,

@@ -19,6 +19,7 @@
 import sys
 import types
 import unittest
+from unittest import mock
 
 from flax import nnx
 import jax
@@ -26,8 +27,9 @@ import jax.numpy as jnp
 from jax.sharding import Mesh
 import numpy as np
 
-from maxtext.common.common_types import MODEL_MODE_AUTOREGRESSIVE
+from maxtext.common.common_types import AttentionType, MODEL_MODE_AUTOREGRESSIVE
 from maxtext.configs import pyconfig
+from maxtext.layers import attentions
 from maxtext.models import qwen3
 from maxtext.models.qwen3 import Qwen3NextGatedDeltaNet
 from tests.utils.test_helpers import get_test_config_path
@@ -75,6 +77,8 @@ def _install_tpu_inference_stubs(captured):
     del b, a, args
     captured["state_indices"] = kwargs.get("state_indices")
     captured["read_state_indices"] = kwargs.get("read_state_indices")
+    captured["read_offsets"] = kwargs.get("read_offsets")
+    captured["num_spec_tokens"] = kwargs.get("num_spec_tokens")
     num_tokens = mixed_qkv.shape[0]
     out = jnp.zeros((num_tokens, recurrent_state.shape[1] * recurrent_state.shape[-1]), dtype=mixed_qkv.dtype)
     return (conv_state, recurrent_state), out
@@ -86,9 +90,63 @@ def _install_tpu_inference_stubs(captured):
       kwargs.setdefault("state_indices", args[9])
     return run_jax_gdn_attention(*args[:5], **kwargs)
 
+  def _resolve_gdn_state_slots(
+      attn_metadata,
+      *,
+      seq_lens,
+      query_start_loc,
+      padded_num_reqs_per_dp,
+      dp_size,
+      num_local_rows,
+      mamba_block_size,
+      num_spec_tokens=0,
+  ):
+    gdn_read_offsets = getattr(attn_metadata, "gdn_read_offsets", None)
+    if gdn_read_offsets is None:
+      gdn_read_offsets = getattr(getattr(attn_metadata, "mamba", None), "read_offsets", None)
+    mamba_state_indices = qwen3.resolve_mamba_state_indices(attn_metadata)
+    read_offsets = None
+    if not mamba_block_size and mamba_state_indices is not None:
+      state_indices = mamba_state_indices[:padded_num_reqs_per_dp].astype(jnp.int32)
+      read_state_indices = state_indices
+      if num_spec_tokens > 0 and gdn_read_offsets is not None:
+        read_offsets = jnp.maximum(gdn_read_offsets[:padded_num_reqs_per_dp].astype(jnp.int32), 0)
+    else:
+      block_tables = attn_metadata.block_tables[:padded_num_reqs_per_dp]
+      query_lens = query_start_loc[1:] - query_start_loc[:-1]
+      num_computed = seq_lens - query_lens
+      read_col = jnp.maximum(num_computed - 1, 0) // mamba_block_size
+      write_col = jnp.maximum(seq_lens - 1, 0) // mamba_block_size
+      batch_idx = jnp.arange(seq_lens.shape[0])
+      state_indices = jnp.clip(block_tables[batch_idx, write_col], 0, num_local_rows - 1).astype(jnp.int32)
+      read_state_indices = jnp.clip(block_tables[batch_idx, read_col], 0, num_local_rows - 1).astype(jnp.int32)
+      del dp_size
+
+    def _kernel_kwargs():
+      kw = {"read_state_indices": read_state_indices}
+      if read_offsets is not None:
+        kw["read_offsets"] = read_offsets
+        kw["num_spec_tokens"] = num_spec_tokens
+      return kw
+
+    def _apply_boundary_copies(conv, rec, mesh):
+      del mesh
+      captured["boundary_copies_called"] = captured.get("boundary_copies_called", 0) + 1
+      return conv + 1.0, rec + 2.0
+
+    return types.SimpleNamespace(
+        state_indices=state_indices,
+        read_state_indices=read_state_indices,
+        read_offsets=read_offsets,
+        num_spec_tokens=num_spec_tokens if read_offsets is not None else 0,
+        kernel_kwargs=_kernel_kwargs,
+        apply_boundary_copies=_apply_boundary_copies,
+    )
+
   for name in _STUB_MODULES:
     sys.modules[name] = types.ModuleType(name)
   sys.modules["tpu_inference.layers.common.gdn_attention"].run_jax_gdn_attention = _positional_aware
+  sys.modules["tpu_inference.layers.common.gdn_attention"].resolve_gdn_state_slots = _resolve_gdn_state_slots
   sys.modules["tpu_inference.layers.common.sharding"].ShardingAxisName = types.SimpleNamespace(
       ATTN_DATA=None, ATTN_HEAD=None, MODEL=None
   )
@@ -247,15 +305,15 @@ class Qwen3GdnAlignCallTest(unittest.TestCase):
     np.testing.assert_array_equal(np.asarray(self.captured["state_indices"]), [3])
     np.testing.assert_array_equal(np.asarray(self.captured["read_state_indices"]), [3])
 
-  def _call_with_metadata(self, cfg, metadata):
+  def _call_with_metadata(self, cfg, metadata, seq_len=8):
     mesh = Mesh(np.array(jax.devices()[:1]).reshape([1] * len(cfg.mesh_axes)), cfg.mesh_axes)
-    layer = qwen3.Qwen3NextGatedDeltaNet(config=cfg, mesh=mesh, rngs=nnx.Rngs(0), inputs_shape=(1, 8, cfg.emb_dim))
+    layer = qwen3.Qwen3NextGatedDeltaNet(config=cfg, mesh=mesh, rngs=nnx.Rngs(0), inputs_shape=(1, seq_len, cfg.emb_dim))
     kv_cache = (
         jnp.zeros((16, cfg.gdn_conv_kernel_dim - 1, 3 * 32), dtype=jnp.float32),
         jnp.zeros((16, cfg.gdn_num_value_heads, 32, 32), dtype=jnp.float32),
     )
-    layer(
-        jnp.ones((1, 8, cfg.emb_dim), dtype=cfg.dtype),
+    return layer(
+        jnp.ones((1, seq_len, cfg.emb_dim), dtype=cfg.dtype),
         kv_cache=kv_cache,
         attention_metadata=metadata,
         model_mode=MODEL_MODE_AUTOREGRESSIVE,
@@ -292,6 +350,76 @@ class Qwen3GdnAlignCallTest(unittest.TestCase):
     self.assertIn("state_indices", self.captured, "paged path was not taken")
     np.testing.assert_array_equal(np.asarray(self.captured["state_indices"]), [12])
     np.testing.assert_array_equal(np.asarray(self.captured["read_state_indices"]), [11])
+
+  def test_spec_decode_forwards_read_offsets_and_num_spec_tokens(self):
+    metadata = types.SimpleNamespace(
+        seq_lens=jnp.asarray([9, 0], dtype=jnp.int32),
+        query_start_loc=jnp.asarray([0, 4, 4], dtype=jnp.int32),
+        block_tables=jnp.asarray([[10, 11, 12, 13], [0, 0, 0, 0]], dtype=jnp.int32),
+        request_distribution=jnp.asarray([1, 1, 1], dtype=jnp.int32),
+        padded_num_reqs=1,
+        mamba_state_indices=jnp.asarray([4, 8], dtype=jnp.int32),
+        gdn_read_offsets=jnp.asarray([2, 0], dtype=jnp.int32),
+    )
+    _, updated_kv = self._call_with_metadata(
+        _gdn_config(gdn_mamba_block_size=0, vllm_num_spec_tokens=3), metadata, seq_len=4
+    )
+
+    np.testing.assert_array_equal(np.asarray(self.captured["state_indices"]), [4])
+    np.testing.assert_array_equal(np.asarray(self.captured["read_offsets"]), [2])
+    self.assertEqual(self.captured["num_spec_tokens"], 3)
+    self.assertEqual(self.captured.get("boundary_copies_called"), 1)
+    np.testing.assert_allclose(np.asarray(updated_kv[0]), 1.0)
+    np.testing.assert_allclose(np.asarray(updated_kv[1]), 2.0)
+
+  def test_legacy_tpu_inference_without_resolve_gdn_state_slots(self):
+    """Falls back cleanly when older tpu-inference lacks resolve_gdn_state_slots (and fails loud for spec decode)."""
+    delattr(sys.modules["tpu_inference.layers.common.gdn_attention"], "resolve_gdn_state_slots")
+    metadata = types.SimpleNamespace(
+        seq_lens=jnp.asarray([9], dtype=jnp.int32),
+        query_start_loc=jnp.asarray([0, 4], dtype=jnp.int32),
+        block_tables=jnp.asarray([[10, 11, 12, 13]], dtype=jnp.int32),
+        request_distribution=jnp.asarray([0, 0, 1], dtype=jnp.int32),
+        padded_num_reqs=1,
+        mamba_state_indices=None,
+    )
+    self._call_with_metadata(_gdn_config(gdn_mamba_block_size=4), metadata)
+    np.testing.assert_array_equal(np.asarray(self.captured["state_indices"]), [12])
+    np.testing.assert_array_equal(np.asarray(self.captured["read_state_indices"]), [11])
+
+    with self.assertRaises(ImportError):
+      self._call_with_metadata(_gdn_config(gdn_mamba_block_size=4, vllm_num_spec_tokens=3), metadata)
+
+  def test_attention_forward_serve_vllm_passes_decode_query_size_for_spec_decode(self):
+    attn = object.__new__(attentions.Attention)
+    object.__setattr__(attn, "mesh", None)
+    object.__setattr__(attn, "dtype", jnp.float32)
+    object.__setattr__(attn, "attention_type", AttentionType.GLOBAL)
+    object.__setattr__(attn, "share_kv_layer", False)
+    object.__setattr__(
+        attn, "config", types.SimpleNamespace(attention="vllm_rpa", attention_sink=False, vllm_num_spec_tokens=3)
+    )
+    object.__setattr__(attn, "sinks", None)
+
+    q = jnp.ones((1, 4, 2, 32), dtype=jnp.float32)
+    k = jnp.ones((1, 4, 2, 32), dtype=jnp.float32)
+    v = jnp.ones((1, 4, 2, 32), dtype=jnp.float32)
+    kv_cache = [jnp.zeros((4, 16, 2, 32), dtype=jnp.float32)]
+    md = types.SimpleNamespace(
+        seq_lens=jnp.asarray([8], dtype=jnp.int32),
+        block_tables=jnp.asarray([0], dtype=jnp.int32),
+        query_start_loc=jnp.asarray([0, 4], dtype=jnp.int32),
+        request_distribution=jnp.asarray([1, 1, 1], dtype=jnp.int32),
+    )
+
+    mock_rpa = mock.MagicMock(return_value=(jnp.ones((4, 2, 32), dtype=jnp.float32), kv_cache[0]))
+    ai_mod = types.ModuleType("tpu_inference.layers.common.attention_interface")
+    ai_mod.sharded_ragged_paged_attention = mock_rpa
+    with mock.patch.dict(sys.modules, {"tpu_inference.layers.common.attention_interface": ai_mod}):
+      attn.forward_serve_vllm(q, k, v, rpa_kv_cache=kv_cache, rpa_metadata=md)
+
+    mock_rpa.assert_called_once()
+    self.assertEqual(mock_rpa.call_args.kwargs.get("decode_query_size"), 4)
 
 
 class ResolveMambaStateIndicesTest(unittest.TestCase):

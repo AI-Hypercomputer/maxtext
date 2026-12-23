@@ -13,6 +13,7 @@
 # limitations under the License.
 
 """Qwen3 family of model decoder layers."""
+
 # pylint: disable=arguments-differ
 # pylint: disable=no-name-in-module
 
@@ -50,6 +51,7 @@ from maxtext.inference import kvcache
 from maxtext.kernels.attention import gdn_cp
 from maxtext.kernels.attention import gdn_fp8_projections
 from maxtext.kernels.attention import gdn_packing
+from maxtext.kernels.attention import tokamax_gdn
 from maxtext.layers import attentions
 from maxtext.layers import initializers as max_initializers
 from maxtext.layers import moe
@@ -66,7 +68,6 @@ from maxtext.utils import max_logging
 from maxtext.utils import max_utils
 from maxtext.utils import maxtext_utils
 from maxtext.utils.sharding import (
-    apply_layout_constraint,
     create_sharding,
     get_logical_axis_rules,
     logical_to_mesh_axes,
@@ -126,12 +127,16 @@ def resolve_gdn_cp_mode(
 ) -> tuple[bool, bool]:
   """Resolves `(use_head_sharded_cp, use_seq_sharded_cp)` and validates CP constraints."""
   gdn_cp_mode = getattr(cfg, "gdn_cp_mode", "auto")
+  if gdn_cp_mode not in ("auto", "seq", "head"):
+    raise ValueError(f"Invalid gdn_cp_mode={gdn_cp_mode!r}; must be one of ('auto', 'seq', 'head').")
+
   if gdn_cp_mode == "head":
     if cp_size > 1 and (cp_size > num_k_heads or num_k_heads % cp_size != 0):
       raise ValueError(
           f"GDN head-sharded CP requires num_k_heads ({num_k_heads}) to be divisible by cp_size ({cp_size})."
       )
     use_head_sharded_cp = cp_size > 1 and model_mode != MODEL_MODE_AUTOREGRESSIVE
+    use_seq_sharded_cp = False
   elif gdn_cp_mode == "auto":
     use_head_sharded_cp = (
         prefer_head_cp
@@ -139,12 +144,11 @@ def resolve_gdn_cp_mode(
         and (num_k_heads % cp_size == 0)
         and model_mode != MODEL_MODE_AUTOREGRESSIVE
     )
-  elif gdn_cp_mode == "seq":
-    use_head_sharded_cp = False
+    use_seq_sharded_cp = cp_size > 1 and model_mode != MODEL_MODE_AUTOREGRESSIVE and not use_head_sharded_cp
   else:
-    raise ValueError(f"Invalid gdn_cp_mode={gdn_cp_mode!r}; must be one of ('auto', 'seq', 'head').")
+    use_head_sharded_cp = False
+    use_seq_sharded_cp = cp_size > 1 and model_mode != MODEL_MODE_AUTOREGRESSIVE
 
-  use_seq_sharded_cp = cp_size > 1 and model_mode != MODEL_MODE_AUTOREGRESSIVE and not use_head_sharded_cp
   if (use_head_sharded_cp or use_seq_sharded_cp) and getattr(cfg, "context_parallel_load_balance", False):
     raise ValueError("GDN does not support context_parallel_load_balance.")
   return use_head_sharded_cp, use_seq_sharded_cp
@@ -153,28 +157,6 @@ def resolve_gdn_cp_mode(
 _GDN_FP8_LOGGED: set[str] = set()
 _GDN_GATED_NORM_LAYOUT_LOGGED: set[str] = set()
 _GDN_IN_PROJ_KERNEL_ORDER_LOGGED: set[str] = set()
-
-
-@functools.partial(jax.custom_vjp, nondiff_argnums=(1,))
-def _forward_layout_constraint(x: Array, major_to_minor: tuple[int, ...]) -> Array:
-  """Constrains `x` to `major_to_minor` in the forward pass only, leaving its backward cotangent unconstrained."""
-  return apply_layout_constraint(x, major_to_minor)
-
-
-def _forward_layout_constraint_fwd(x: Array, major_to_minor: tuple[int, ...]):
-  return apply_layout_constraint(x, major_to_minor), None
-
-
-def _forward_layout_constraint_bwd(_major_to_minor, _res, cotangent):
-  return (cotangent,)
-
-
-_forward_layout_constraint.defvjp(_forward_layout_constraint_fwd, _forward_layout_constraint_bwd)
-
-
-def _forward_row_major(x: Array) -> Array:
-  """Constrains `x` to row-major layout in the forward pass only."""
-  return _forward_layout_constraint(x, tuple(range(x.ndim)))
 
 
 def _pin_gdn_gated_norm_layout(x: Array, mode: str) -> Array:
@@ -188,9 +170,9 @@ def _pin_gdn_gated_norm_layout(x: Array, mode: str) -> Array:
       msg = f"GDN gated-norm output pinned row-major {where}"
     max_logging.log(f"[gdn_gated_norm_layout] mode={mode}: {msg}")
   if mode == "token_minor":
-    return _forward_layout_constraint(x, (0, 2, 3, 1))
+    return max_utils.forward_layout_constraint(x, (0, 2, 3, 1))
   if mode == "natural":
-    return _forward_row_major(x)
+    return max_utils.forward_row_major(x)
   if mode == "natural_fwd_bwd":
     return pin_row_major_with_cotangent(x)
   raise ValueError(f"gdn_gated_norm_layout must be 'auto', 'natural', 'natural_fwd_bwd' or 'token_minor', got {mode!r}.")
@@ -453,12 +435,15 @@ def jax_chunk_gated_delta_rule(
   initial_dtype = query.dtype
 
   if use_qk_norm_in_gdn:
-    query = l2norm(query, dim=-1, eps=1e-6)
-    key = l2norm(key, dim=-1, eps=1e-6)
+    # Normalize in the wider of the input and compute dtypes, so a float32 `compute_dtype` (gdn_float32_compute)
+    # also gets a float32 L2 norm, as in the HF reference and the tpu_inference Pallas GDN kernel.
+    norm_dtype = jnp.promote_types(query.dtype, compute_dtype)
+    query = l2norm(query.astype(norm_dtype), dim=-1, eps=1e-6)
+    key = l2norm(key.astype(norm_dtype), dim=-1, eps=1e-6)
 
   g = g.astype(jnp.float32)
 
-  # 2. Cast inputs to the requested compute_dtype (cfg.dtype) to save memory/compute
+  # 2. Cast inputs to the requested compute_dtype (cfg.dtype, or float32 with gdn_float32_compute)
   query = query.astype(compute_dtype)
   key = key.astype(compute_dtype)
   value = value.astype(compute_dtype)
@@ -1151,28 +1136,7 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
       dp_size: int,
       local_rows: int,
   ):
-    """Resolves the write and read mamba slots from the mamba block table.
-
-    Used under mamba prefix caching, where vLLM checkpoints the recurrent state
-    per block rather than keeping one resident slot per request: a request
-    resumes from the block covering its last already-computed token and writes
-    to the block covering its last token, so the two differ whenever a step
-    crosses a block boundary.
-
-    Args:
-      attention_metadata: vLLM attention metadata for this step.
-      seq_lens: Per-request total sequence lengths, truncated to the active
-        request bucket.
-      query_start_loc: Per-request token offsets, truncated to the active
-        request bucket.
-      mamba_block_size: Tokens per mamba block.
-      padded_num_reqs_per_dp: Active request bucket size per DP rank.
-      dp_size: Number of DP ranks.
-      local_rows: Rows of mamba state resident on one DP rank.
-
-    Returns:
-      A `(write_state_indices, read_state_indices)` pair, both rank-local.
-    """
+    """Fallback slot resolver for older tpu-inference pins lacking `resolve_gdn_state_slots`."""
     block_tables = attention_metadata.block_tables
     num_reqs_total = attention_metadata.seq_lens.shape[0]
     block_tables = jnp.reshape(block_tables, (num_reqs_total, -1))
@@ -1190,8 +1154,6 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
     write_col = jnp.maximum(seq_lens - 1, 0) // mamba_block_size
     batch_idx = jnp.arange(seq_lens.shape[0])
 
-    # The kernel DMAs these ids with bounds checks disabled, so clamp them here
-    # to keep an out-of-range id from halting the core.
     write_state_indices = jnp.clip(block_tables_sliced[batch_idx, write_col], 0, local_rows - 1)
     read_state_indices = jnp.clip(block_tables_sliced[batch_idx, read_col], 0, local_rows - 1)
     return write_state_indices.astype(jnp.int32), read_state_indices.astype(jnp.int32)
@@ -1358,17 +1320,20 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
       # vLLM PAGED STATE PATH: use tpu_inference fused conv + ragged delta-rule.
       # =========================================================================
       try:
-        from tpu_inference.layers.common.gdn_attention import run_jax_gdn_attention  # pylint: disable=import-outside-toplevel # pytype: disable=import-error
+        from tpu_inference.layers.common import gdn_attention as tpu_gdn_attention  # pylint: disable=import-outside-toplevel # pytype: disable=import-error
         from tpu_inference.layers.common.sharding import ShardingAxisName  # pylint: disable=import-outside-toplevel # pytype: disable=import-error
         from tpu_inference.layers.common.utils import (  # pylint: disable=import-outside-toplevel # pytype: disable=import-error
             reorder_concatenated_tensor_for_sharding,
             truncate_sharded_tensor,
         )
         from tpu_inference.utils import get_mesh_shape_product  # pylint: disable=import-outside-toplevel # pytype: disable=import-error
-      except ImportError as e:
+
+        run_jax_gdn_attention = tpu_gdn_attention.run_jax_gdn_attention
+      except (ImportError, AttributeError) as e:
         raise ImportError(
             "GDN attention kernel require the vllm-tpu package. Please install it with `pip install vllm-tpu`."
         ) from e
+      resolve_gdn_state_slots = getattr(tpu_gdn_attention, "resolve_gdn_state_slots", None)
 
       attn_data = ShardingAxisName.ATTN_DATA
       # Head axis for the GDN kernel + the producer-side reshapes. Default ATTN_HEAD
@@ -1419,24 +1384,43 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
           dp_size,
       )
 
-      if mamba_state_indices is not None:
-        # Resident per-request slot: the same slot is read and written.
-        state_indices = truncate_sharded_tensor(
-            mamba_state_indices.astype(jnp.int32),
-            padded_num_reqs_per_dp,
-            dp_size,
-        )
-        read_state_indices = state_indices
-      else:
-        state_indices, read_state_indices = self._mamba_block_table_slots(
+      num_spec_tokens = cfg.vllm_num_spec_tokens
+      local_rows = max(conv_state_paged.shape[0] // dp_size, 1)
+      if resolve_gdn_state_slots is not None:
+        slots = resolve_gdn_state_slots(
             attention_metadata,
-            seq_lens,
-            query_start_loc,
-            mamba_block_size,
-            padded_num_reqs_per_dp,
-            dp_size,
-            local_rows=max(conv_state_paged.shape[0] // dp_size, 1),
+            seq_lens=seq_lens,
+            query_start_loc=query_start_loc,
+            padded_num_reqs_per_dp=padded_num_reqs_per_dp,
+            dp_size=dp_size,
+            num_local_rows=local_rows,
+            mamba_block_size=mamba_block_size or 0,
+            num_spec_tokens=num_spec_tokens,
         )
+        state_indices = slots.state_indices
+        kernel_kwargs = slots.kernel_kwargs()
+      else:
+        if num_spec_tokens > 0:
+          raise ImportError("GDN speculative decoding requires tpu-inference with `resolve_gdn_state_slots`.")
+        slots = None
+        if mamba_state_indices is not None:
+          state_indices = truncate_sharded_tensor(
+              mamba_state_indices.astype(jnp.int32),
+              padded_num_reqs_per_dp,
+              dp_size,
+          )
+          read_state_indices = state_indices
+        else:
+          state_indices, read_state_indices = self._mamba_block_table_slots(
+              attention_metadata,
+              seq_lens,
+              query_start_loc,
+              mamba_block_size,
+              padded_num_reqs_per_dp,
+              dp_size,
+              local_rows=local_rows,
+          )
+        kernel_kwargs = {"read_state_indices": read_state_indices}
 
       (
           new_conv_state_paged,
@@ -1461,8 +1445,12 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
           self.head_v_dim,
           cfg.gdn_conv_kernel_dim,
           mesh=self.mesh,
-          read_state_indices=read_state_indices,
+          **kernel_kwargs,
       )
+      if slots is not None:
+        new_conv_state_paged, new_recurrent_state_paged = slots.apply_boundary_copies(
+            new_conv_state_paged, new_recurrent_state_paged, self.mesh
+        )
 
       # Reshape GDN output and apply gated norm + out projection.
       gdn_output = gdn_output.reshape(batch, seq_len, self.num_v_heads, self.head_v_dim)
@@ -1620,16 +1608,66 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
     # =========================================================================
     A_log = jnp.asarray(self.A_log[...], dtype=jnp.float32)
     dt_bias = jnp.asarray(self.dt_bias[...], dtype=jnp.float32)
-    if cfg.shard_mode == ShardMode.EXPLICIT:
+    # Batch split can trace this layer without an ambient abstract mesh; only then fall back to `self.mesh`.
+    bs_needs_concrete_mesh = getattr(cfg, "enable_batch_split", False) and jax.sharding.get_abstract_mesh().empty
+    a_sharding = getattr(jax.typeof(a), "sharding", None)
+    has_active_mesh = isinstance(a_sharding, jax.sharding.NamedSharding) and (
+        not bs_needs_concrete_mesh
+        or (self.mesh is not None and not getattr(a_sharding, "mesh", jax.sharding.AbstractMesh((), ())).empty)
+    )
+
+    def _reshard_pspec(arr, spec):
+      target = jax.sharding.NamedSharding(self.mesh, spec) if bs_needs_concrete_mesh else spec
+      return jax.sharding.reshard(arr, target)
+
+    if cfg.shard_mode == ShardMode.EXPLICIT and has_active_mesh:
       # Both are stored replicated but broadcast against (B, S, H_v) activations whose
       # head axis is sharded, and explicit sharding requires broadcast operands to
       # agree -- the same fix `align_scale_with_normalized_axis` applies to the norm
       # scales.
       head_spec = jax.sharding.PartitionSpec(jax.typeof(a).sharding.spec[-1])
-      A_log = jax.sharding.reshard(A_log, head_spec)
-      dt_bias = jax.sharding.reshard(dt_bias, head_spec)
+      A_log = _reshard_pspec(A_log, head_spec)
+      dt_bias = _reshard_pspec(dt_bias, head_spec)
+    is_ar_decode = seq_len == 1 and model_mode == MODEL_MODE_AUTOREGRESSIVE
+    use_tokamax = False
+    if cfg.use_tokamax_gdn and model_mode != MODEL_MODE_AUTOREGRESSIVE:
+      if model_mode == MODEL_MODE_TRAIN:
+        use_tokamax = True
+      else:
+        if self.mesh is not None:
+          _, prefill_cp_axes, _, _ = get_gdn_cp_sharding_info(cfg, self.mesh)
+          prefill_cp_size = math.prod(self.mesh.shape[ax] for ax in prefill_cp_axes) if prefill_cp_axes else 1
+          prefill_head_cp, prefill_seq_cp = resolve_gdn_cp_mode(
+              cfg, prefill_cp_size, self.num_k_heads, model_mode, prefer_head_cp=True
+          )
+        else:
+          prefill_cp_axes = ()
+          prefill_cp_size = 1
+          prefill_head_cp = False
+          prefill_seq_cp = False
+        allowed_prefill_chunks = (
+            tokamax_gdn.TOKAMAX_GDN_PACKED_OR_SEQ_CP_CHUNK_SIZES
+            if (packed_segment_ids is not None or prefill_seq_cp)
+            else tokamax_gdn.TOKAMAX_GDN_UNPACKED_CHUNK_SIZES
+        )
+        local_prefill_seq_len = seq_len // prefill_cp_size if prefill_seq_cp else seq_len
+        use_tokamax = (
+            cfg.gdn_chunk_size in allowed_prefill_chunks
+            and (not prefill_seq_cp or seq_len % prefill_cp_size == 0)
+            and local_prefill_seq_len > 0
+            and local_prefill_seq_len % cfg.gdn_chunk_size == 0
+            and (
+                prefill_cp_size == 1
+                or prefill_head_cp
+                or (recurrent_state is None and active_cache is None and len(prefill_cp_axes) == 1)
+            )
+        )
+    # gdn_float32_compute (train mode, jax kernel): beta and the chunked delta rule run in float32 to match the
+    # rollout's tpu_inference Pallas GDN kernel. Not used for prefill/decode, so the recurrent state keeps `dtype`.
+    gdn_float32 = cfg.gdn_float32_compute and model_mode == MODEL_MODE_TRAIN and not use_tokamax
+    gdn_compute_dtype = jnp.float32 if gdn_float32 else cfg.dtype
     # beta shape: (B, S, H_v)
-    beta = jax.nn.sigmoid(b)
+    beta = None if use_tokamax else jax.nn.sigmoid(b.astype(jnp.float32) if gdn_float32 else b)
     # g shape: (B, S, H_v), computed in float32 to preserve precision for g_cumsum and A_log/dt_bias gradients
     g = -jnp.exp(A_log) * jax.nn.softplus(a.astype(jnp.float32) + dt_bias)
 
@@ -1644,7 +1682,8 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
     # `jax_chunk_gated_delta_rule` and `jax_ar_gated_delta_rule` so L2 norm,
     # query scaling, and intra-chunk K @ K^T / Q @ K^T matmuls run at H_k heads.
     chunk_inverse = getattr(cfg, "gdn_chunk_inverse", "block_doubling")
-    if seq_len == 1 and model_mode == MODEL_MODE_AUTOREGRESSIVE:
+    if is_ar_decode:
+      assert beta is not None
       core_attn_out, next_recurrent_state = jax_ar_gated_delta_rule(
           query,
           key,
@@ -1655,24 +1694,27 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
           use_qk_norm_in_gdn=cfg.use_qk_norm_in_gdn,
           compute_dtype=cfg.dtype,
       )
-    elif self.mesh is not None:
+    elif self.mesh is not None and (cfg.shard_mode != ShardMode.EXPLICIT or has_active_mesh):
       logical_rules, cp_axes_active, cp_axis_for_pspec, cp_len = get_gdn_cp_sharding_info(cfg, self.mesh)
       cp_size = math.prod(self.mesh.shape[ax] for ax in cp_axes_active) if cp_axes_active else 1
-      use_head_cp, _ = resolve_gdn_cp_mode(cfg, cp_size, self.num_k_heads, model_mode, prefer_head_cp=False)
+      use_head_cp, _ = resolve_gdn_cp_mode(cfg, cp_size, self.num_k_heads, model_mode, prefer_head_cp=use_tokamax)
       if use_head_cp and seq_len % cp_size != 0:
         raise ValueError(
             f"GDN head-sharded CP requires sequence length ({seq_len}) to be divisible by cp_size ({cp_size})."
         )
       has_initial_state = recurrent_state is not None
-      recurrent_state_arg = (
-          recurrent_state
-          if recurrent_state is not None
-          else jnp.zeros(
-              (batch, self.num_v_heads, self.head_k_dim, self.head_v_dim),
-              dtype=cfg.dtype,
-              out_sharding=state_sharding,
-          )
-      )
+      if use_tokamax:
+        recurrent_state_arg = recurrent_state
+      else:
+        recurrent_state_arg = (
+            recurrent_state
+            if recurrent_state is not None
+            else jnp.zeros(
+                (batch, self.num_v_heads, self.head_k_dim, self.head_v_dim),
+                dtype=cfg.dtype,
+                out_sharding=state_sharding,
+            )
+        )
       if use_head_cp:
         base_qkv_pspec = logical_to_mesh_axes((KV_BATCH, None, gdn_head_axis, None), mesh=self.mesh, rules=logical_rules)
         mesh_batch = base_qkv_pspec[0]
@@ -1736,13 +1778,14 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
           dims=(0,),
           allow_remove_axes=True,
       )
-      state_pspec = remove_incompatible_mesh_axes_from_partition_spec(
-          state_pspec,
-          recurrent_state_arg.shape,
-          self.mesh,
-          dims=(0,),
-          allow_remove_axes=True,
-      )
+      if recurrent_state_arg is not None:
+        state_pspec = remove_incompatible_mesh_axes_from_partition_spec(
+            state_pspec,
+            recurrent_state_arg.shape,
+            self.mesh,
+            dims=(0,),
+            allow_remove_axes=True,
+        )
       if use_head_cp:
         out_qkv_pspec = remove_incompatible_mesh_axes_from_partition_spec(
             out_qkv_pspec,
@@ -1751,86 +1794,213 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
             dims=(0,),
             allow_remove_axes=True,
         )
-        out_state_pspec = remove_incompatible_mesh_axes_from_partition_spec(
-            out_state_pspec,
-            recurrent_state_arg.shape,
-            self.mesh,
-            dims=(0,),
-            allow_remove_axes=True,
-        )
+        if recurrent_state_arg is not None:
+          out_state_pspec = remove_incompatible_mesh_axes_from_partition_spec(
+              out_state_pspec,
+              recurrent_state_arg.shape,
+              self.mesh,
+              dims=(0,),
+              allow_remove_axes=True,
+          )
       else:
         out_qkv_pspec = qkv_pspec
         out_state_pspec = state_pspec
-      if packed_segment_ids is not None:
-        seg_pspec = remove_incompatible_mesh_axes_from_partition_spec(
-            jax.sharding.PartitionSpec(qkv_pspec[0], qkv_pspec[1]),
-            packed_segment_ids.shape,
-            self.mesh,
-            dims=(0,),
-            allow_remove_axes=True,
+
+      if use_tokamax:
+        b_sharded = b
+        # `g_beta_pspec` already stripped incompatible batch axes for `g.shape[0] == packed_segment_ids.shape[0]`.
+        seg_pspec = (
+            jax.sharding.PartitionSpec(g_beta_pspec[0], g_beta_pspec[1])
+            if packed_segment_ids is not None
+            else jax.sharding.PartitionSpec()
         )
+
+        if cfg.shard_mode == ShardMode.EXPLICIT:
+          query = _reshard_pspec(query, qkv_pspec)
+          key = _reshard_pspec(key, qkv_pspec)
+          value = _reshard_pspec(value, qkv_pspec)
+          g = _reshard_pspec(g, g_beta_pspec)
+          b_sharded = _reshard_pspec(b, g_beta_pspec)
+          if recurrent_state_arg is not None:
+            recurrent_state_arg = _reshard_pspec(recurrent_state_arg, state_pspec)
+          if packed_segment_ids is not None:
+            packed_segment_ids = _reshard_pspec(packed_segment_ids, seg_pspec)
+
+        if not has_initial_state:
+
+          @functools.partial(
+              jax.shard_map,
+              mesh=self.mesh,
+              in_specs=(
+                  qkv_pspec,  # query
+                  qkv_pspec,  # key
+                  qkv_pspec,  # value
+                  g_beta_pspec,  # g
+                  g_beta_pspec,  # b
+                  seg_pspec,  # segment_ids
+              ),
+              out_specs=out_qkv_pspec,
+              check_vma=False,
+          )
+          def shard_mapped_tokamax_delta_rule(q, k, v, g_val, b_val, seg_val):
+            out, _ = tokamax_gdn.tokamax_chunk_gated_delta_rule(
+                query=q,
+                key=k,
+                value=v,
+                g=g_val,
+                b=b_val,
+                chunk_size=cfg.gdn_chunk_size,
+                initial_state=None,
+                output_final_state=False,
+                use_qk_norm_in_gdn=cfg.use_qk_norm_in_gdn,
+                compute_dtype=cfg.dtype,
+                two_pass_bf16=cfg.gdn_two_pass_bf16,
+                mesh=self.mesh,
+                cp_axis=cp_axes_for_scan,
+                segment_ids=seg_val,
+            )
+            if use_head_cp:
+              out = jax.lax.all_to_all(out, axis_name=cp_axis_for_pspec, split_axis=1, concat_axis=2, tiled=True)
+            return out
+
+          core_attn_out = shard_mapped_tokamax_delta_rule(query, key, value, g, b_sharded, packed_segment_ids)
+          next_recurrent_state = None
+        else:
+          assert recurrent_state_arg is not None
+
+          @functools.partial(
+              jax.shard_map,
+              mesh=self.mesh,
+              in_specs=(
+                  qkv_pspec,  # query
+                  qkv_pspec,  # key
+                  qkv_pspec,  # value
+                  g_beta_pspec,  # g
+                  g_beta_pspec,  # b
+                  state_pspec,  # initial_state
+                  seg_pspec,  # segment_ids
+              ),
+              out_specs=(
+                  out_qkv_pspec,  # core_attn_out
+                  out_state_pspec,  # final_state
+              ),
+              check_vma=False,
+          )
+          def shard_mapped_tokamax_delta_rule_with_state(q, k, v, g_val, b_val, init_h, seg_val):
+            out, next_state = tokamax_gdn.tokamax_chunk_gated_delta_rule(
+                query=q,
+                key=k,
+                value=v,
+                g=g_val,
+                b=b_val,
+                chunk_size=cfg.gdn_chunk_size,
+                initial_state=init_h,
+                output_final_state=True,
+                use_qk_norm_in_gdn=cfg.use_qk_norm_in_gdn,
+                compute_dtype=cfg.dtype,
+                two_pass_bf16=cfg.gdn_two_pass_bf16,
+                mesh=self.mesh,
+                cp_axis=cp_axes_for_scan,
+                segment_ids=seg_val,
+            )
+            if use_head_cp:
+              out = jax.lax.all_to_all(out, axis_name=cp_axis_for_pspec, split_axis=1, concat_axis=2, tiled=True)
+              if next_state is not None:
+                next_state = jax.lax.all_gather(next_state, axis_name=cp_axis_for_pspec, axis=1, tiled=True)
+            return out, next_state
+
+          core_attn_out, next_recurrent_state = shard_mapped_tokamax_delta_rule_with_state(
+              query, key, value, g, b_sharded, recurrent_state_arg, packed_segment_ids
+          )
       else:
-        seg_pspec = jax.sharding.PartitionSpec()
-
-      if cfg.shard_mode == ShardMode.EXPLICIT:
-        # shard_map manualises the mesh axes it is given and will not insert a reshard
-        # for an operand whose layout differs from `in_specs`, so hand it arrays that
-        # already match.
-        query = jax.sharding.reshard(query, qkv_pspec)
-        key = jax.sharding.reshard(key, qkv_pspec)
-        value = jax.sharding.reshard(value, qkv_pspec)
-        g = jax.sharding.reshard(g, g_beta_pspec)
-        beta = jax.sharding.reshard(beta, g_beta_pspec)
-        recurrent_state_arg = jax.sharding.reshard(recurrent_state_arg, state_pspec)
+        assert beta is not None
+        assert recurrent_state_arg is not None
         if packed_segment_ids is not None:
-          packed_segment_ids = jax.sharding.reshard(packed_segment_ids, seg_pspec)
+          seg_pspec = remove_incompatible_mesh_axes_from_partition_spec(
+              jax.sharding.PartitionSpec(qkv_pspec[0], qkv_pspec[1]),
+              packed_segment_ids.shape,
+              self.mesh,
+              dims=(0,),
+              allow_remove_axes=True,
+          )
+        else:
+          seg_pspec = jax.sharding.PartitionSpec()
 
-      @functools.partial(
-          jax.shard_map,
-          mesh=self.mesh,
-          in_specs=(
-              qkv_pspec,  # query
-              qkv_pspec,  # key
-              qkv_pspec,  # value
-              g_beta_pspec,  # g
-              g_beta_pspec,  # beta
-              state_pspec,  # initial_state
-              seg_pspec,  # segment_ids
-          ),
-          out_specs=(
-              out_qkv_pspec,  # core_attn_out
-              out_state_pspec,  # final_state
-          ),
-          check_vma=False,
-      )
-      def shard_mapped_delta_rule(q, k, v, g_val, beta_val, init_h, seg_val):
-        out, next_state = jax_chunk_gated_delta_rule(
-            query=q,
-            key=k,
-            value=v,
-            g=g_val,
-            beta=beta_val,
-            chunk_size=cfg.gdn_chunk_size,
-            initial_state=init_h,
-            use_qk_norm_in_gdn=cfg.use_qk_norm_in_gdn,
-            compute_dtype=cfg.dtype,
-            cp_axis=cp_axes_for_scan,
-            segment_ids=seg_val,
-            has_initial_state=has_initial_state,
-            chunk_inverse=chunk_inverse,
+        if cfg.shard_mode == ShardMode.EXPLICIT:
+          # shard_map manualises the mesh axes it is given and will not insert a reshard
+          # for an operand whose layout differs from `in_specs`, so hand it arrays that
+          # already match.
+          query = _reshard_pspec(query, qkv_pspec)
+          key = _reshard_pspec(key, qkv_pspec)
+          value = _reshard_pspec(value, qkv_pspec)
+          g = _reshard_pspec(g, g_beta_pspec)
+          beta = _reshard_pspec(beta, g_beta_pspec)
+          recurrent_state_arg = _reshard_pspec(recurrent_state_arg, state_pspec)
+          if packed_segment_ids is not None:
+            packed_segment_ids = _reshard_pspec(packed_segment_ids, seg_pspec)
+
+        @functools.partial(
+            jax.shard_map,
+            mesh=self.mesh,
+            in_specs=(
+                qkv_pspec,  # query
+                qkv_pspec,  # key
+                qkv_pspec,  # value
+                g_beta_pspec,  # g
+                g_beta_pspec,  # beta
+                state_pspec,  # initial_state
+                seg_pspec,  # segment_ids
+            ),
+            out_specs=(
+                out_qkv_pspec,  # core_attn_out
+                out_state_pspec,  # final_state
+            ),
+            check_vma=False,
         )
-        if use_head_cp:
-          out = jax.lax.all_to_all(out, axis_name=cp_axis_for_pspec, split_axis=1, concat_axis=2, tiled=True)
-          if has_initial_state and next_state is not None:
-            next_state = jax.lax.all_gather(next_state, axis_name=cp_axis_for_pspec, axis=1, tiled=True)
-        return out, next_state
+        def shard_mapped_delta_rule(q, k, v, g_val, beta_val, init_h, seg_val):
+          out, next_state = jax_chunk_gated_delta_rule(
+              query=q,
+              key=k,
+              value=v,
+              g=g_val,
+              beta=beta_val,
+              chunk_size=cfg.gdn_chunk_size,
+              initial_state=init_h,
+              use_qk_norm_in_gdn=cfg.use_qk_norm_in_gdn,
+              compute_dtype=gdn_compute_dtype,
+              cp_axis=cp_axes_for_scan,
+              segment_ids=seg_val,
+              has_initial_state=has_initial_state,
+              chunk_inverse=chunk_inverse,
+          )
+          if use_head_cp:
+            out = jax.lax.all_to_all(out, axis_name=cp_axis_for_pspec, split_axis=1, concat_axis=2, tiled=True)
+            if has_initial_state and next_state is not None:
+              next_state = jax.lax.all_gather(next_state, axis_name=cp_axis_for_pspec, axis=1, tiled=True)
+          return out, next_state
 
-      core_attn_out, next_recurrent_state = shard_mapped_delta_rule(
-          query, key, value, g, beta, recurrent_state_arg, packed_segment_ids
-      )
+        core_attn_out, next_recurrent_state = shard_mapped_delta_rule(
+            query, key, value, g, beta, recurrent_state_arg, packed_segment_ids
+        )
       if cfg.shard_mode == ShardMode.EXPLICIT and head_sharding is not None:
         core_attn_out = jax.sharding.reshard(core_attn_out, head_sharding)
+    elif use_tokamax:
+      core_attn_out, next_recurrent_state = tokamax_gdn.tokamax_chunk_gated_delta_rule(
+          query,
+          key,
+          value,
+          g,
+          b,
+          chunk_size=cfg.gdn_chunk_size,
+          initial_state=recurrent_state,
+          output_final_state=recurrent_state is not None,
+          use_qk_norm_in_gdn=cfg.use_qk_norm_in_gdn,
+          compute_dtype=cfg.dtype,
+          two_pass_bf16=cfg.gdn_two_pass_bf16,
+          segment_ids=packed_segment_ids,
+      )
     else:
+      assert beta is not None
       core_attn_out, next_recurrent_state = jax_chunk_gated_delta_rule(
           query,
           key,
@@ -1840,7 +2010,7 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
           chunk_size=cfg.gdn_chunk_size,
           initial_state=recurrent_state,
           use_qk_norm_in_gdn=cfg.use_qk_norm_in_gdn,
-          compute_dtype=cfg.dtype,
+          compute_dtype=gdn_compute_dtype,
           segment_ids=packed_segment_ids,
           chunk_inverse=chunk_inverse,
       )
@@ -1892,7 +2062,7 @@ class Qwen3NextGatedDeltaNet(nnx.Module):
     # Shape from (B, S, H_v, D_v) -> (B, S, value_dim)
     gated_output = jnp.reshape(gated_output_reshaped, (batch, seq_len, -1), out_sharding=flat_sharding)
     if out_proj_token_minor:
-      gated_output = _forward_layout_constraint(gated_output, (0, 2, 1))
+      gated_output = max_utils.forward_layout_constraint(gated_output, (0, 2, 1))
 
     # Final output shape: (B, S, E)
     if use_fp8_projections:
@@ -1976,6 +2146,8 @@ class Qwen3NextFullAttention(nnx.Module):
         head_dim=cfg.head_dim,
         max_target_length=cfg.max_target_length,
         max_prefill_predict_length=cfg.max_prefill_predict_length,
+        float32_qk_product=cfg.float32_qk_product,
+        float32_logits=cfg.float32_logits,
         attention_kernel=cfg.attention,
         inputs_q_shape=dummy_inputs_shape,
         inputs_kv_shape=dummy_inputs_shape,
@@ -2067,8 +2239,8 @@ class Qwen3NextSparseMoeBlock(nnx.Module):
           activations=cfg.mlp_activations,
           intermediate_dropout_rate=cfg.dropout_rate,
           dtype=cfg.dtype,
-          weight_dtype=cfg.weight_dtype,
-          quant=self.quant,
+          weight_dtype=get_weight_dtype(cfg, "shared_expert"),
+          quant=get_quant(cfg, "shared_expert", self.quant),
           model_mode=config.model_call_mode,
           rngs=rngs,
       )
@@ -2099,6 +2271,7 @@ class Qwen3NextSparseMoeBlock(nnx.Module):
       intermediate_sharding: jax.sharding.NamedSharding | None = None,
       out_sharding: jax.sharding.NamedSharding | None = None,
       token_mask: jnp.ndarray | None = None,
+      moe_qwag_weight_amax: tuple[jax.Array, jax.Array, jax.Array] | None = None,
   ) -> tuple[Array, Array | None]:
     """Applies the sparse MoE block to the input hidden states.
 
@@ -2112,6 +2285,8 @@ class Qwen3NextSparseMoeBlock(nnx.Module):
         `ShardMode.EXPLICIT`.
       token_mask: Optional (batch, seq) bool, True for real tokens; see
         `RoutedMoE.__call__`.
+      moe_qwag_weight_amax: Optional precomputed `(wi_0, wi_1, wo)` amax for
+        dynamic QWAG weight quantization.
 
     Returns:
       A tuple containing:
@@ -2125,6 +2300,7 @@ class Qwen3NextSparseMoeBlock(nnx.Module):
         out_sharding=out_sharding,
         forced_routed_experts=forced_routed_experts,
         token_mask=token_mask,
+        moe_qwag_weight_amax=moe_qwag_weight_amax,
     )
 
     if not self.use_shared_expert:
@@ -2285,9 +2461,20 @@ class Qwen3NextScannableBlock(nnx.Module):
         rngs=rngs,
     )
 
-  def _run_layer(self, layer, y, layer_kwargs, kv_cache=None, forced_routed_experts=None):
+  def _run_layer(
+      self,
+      layer,
+      y,
+      layer_kwargs,
+      kv_cache=None,
+      forced_routed_experts=None,
+      moe_qwag_weight_amax=None,
+  ):
     """Invokes one Qwen3NextDecoderLayer, returning (output, updated_kv_cache)."""
-    out = layer(y, **layer_kwargs, kv_cache=kv_cache, forced_routed_experts=forced_routed_experts)
+    call_kwargs = dict(layer_kwargs)
+    if moe_qwag_weight_amax is not None:
+      call_kwargs["moe_qwag_weight_amax"] = moe_qwag_weight_amax
+    out = layer(y, **call_kwargs, kv_cache=kv_cache, forced_routed_experts=forced_routed_experts)
     return out if isinstance(out, tuple) else (out, None)
 
   @property
@@ -2297,7 +2484,7 @@ class Qwen3NextScannableBlock(nnx.Module):
     remat_policy = self.config.remat_policy if override is None else override
     return self.apply_internal_remat and bool(remat_policy) and remat_policy != "none"
 
-  def _scan_local_layers(self, y, layer_kwargs, forced_routed_experts=None):
+  def _scan_local_layers(self, y, layer_kwargs, forced_routed_experts=None, moe_qwag_weight_amax=None):
     """Runs the local (linear attention / GatedDeltaNet) layers via a per-layer rematerialized jax.lax.scan."""
     remat = self._remat_enabled
     override = getattr(self, "remat_policy_override", None)
@@ -2305,15 +2492,18 @@ class Qwen3NextScannableBlock(nnx.Module):
       local_remat_policy = self.remat_policy_fn
     else:
       local_remat_policy = getattr(self, "remat_policy_fn_override", None)
-    if forced_routed_experts is None:
+    if forced_routed_experts is None and moe_qwag_weight_amax is None:
+      xs = None
 
       def apply_fn(layer, carry):
         return self._run_layer(layer, carry, layer_kwargs)[0]
 
     else:
+      xs = (forced_routed_experts, moe_qwag_weight_amax)
 
-      def apply_fn(layer, carry, routing):
-        return self._run_layer(layer, carry, layer_kwargs, forced_routed_experts=routing)[0]
+      def apply_fn(layer, carry, layer_xs):
+        routing, amax = layer_xs
+        return self._run_layer(layer, carry, layer_kwargs, forced_routed_experts=routing, moe_qwag_weight_amax=amax)[0]
 
     return nnx_scan.apply_scanned_layers(
         self.local_layers,
@@ -2321,29 +2511,34 @@ class Qwen3NextScannableBlock(nnx.Module):
         length=self.num_local,
         param_scan_axis=self.config.param_scan_axis,
         apply_fn=apply_fn,
-        xs=forced_routed_experts,
+        xs=xs,
         remat=remat,
         remat_policy=local_remat_policy if remat else None,
         prevent_cse=maxtext_utils.should_prevent_cse_in_remat(self.config) if remat else True,
     )
 
-  def _scan_global_layer(self, y, layer_kwargs, forced_routed_experts=None):
+  def _scan_global_layer(self, y, layer_kwargs, forced_routed_experts=None, moe_qwag_weight_amax=None):
     """Runs the single global-attention layer inside a length-1 jax.lax.scan."""
     cfg = self.config
     graphdef_g, params_g, intermediate_g, other_g = nnx.split(self.global_layer, nnx.Param, nnx.Intermediate, ...)
-    # The params ride in as scan xs rather than in the carry: a carried value the body returns
-    # unchanged is a loop invariant, so XLA may hoist the layer's FSDP weight all-gathers out of
+    # The params (and optional precomputed amax) ride in as scan xs rather than in the carry: a carried value
+    # the body returns unchanged is a loop invariant, so XLA may hoist the layer's FSDP weight all-gathers out of
     # the trip-count-one loop into the enclosing block scan, where they no longer overlap this layer.
     params_xs = jax.tree.map(lambda x: x[None], params_g)
     intermediate_xs = jax.tree.map(lambda x: x[None], intermediate_g)
+    amax_xs = None if moe_qwag_weight_amax is None else jax.tree.map(lambda x: x[None], moe_qwag_weight_amax)
     carried_param_paths = {path for path, _ in nnx.to_flat_state(params_g)}
 
     def run_global_layer(carry, xs):
       hidden_states, other = carry
-      params_slice, intermediate_slice = xs
+      params_slice, intermediate_slice, amax_slice = xs
       layer = nnx.merge(graphdef_g, params_slice, intermediate_slice, other)
       new_hidden_states = self._run_layer(
-          layer, hidden_states, layer_kwargs, forced_routed_experts=forced_routed_experts
+          layer,
+          hidden_states,
+          layer_kwargs,
+          forced_routed_experts=forced_routed_experts,
+          moe_qwag_weight_amax=amax_slice,
       )[0]
       _, new_params, new_intermediate, new_other = nnx.split(layer, nnx.Param, nnx.Intermediate, ...)
       # As in `nnx_scan.apply_scanned_layers`: the params fed in come back unchanged and are dropped,
@@ -2375,7 +2570,7 @@ class Qwen3NextScannableBlock(nnx.Module):
       (y, final_other), (stacked_intermediate, stacked_created_params) = jax.lax.scan(
           run_global_layer,
           (y, other_g),
-          (params_xs, intermediate_xs),
+          (params_xs, intermediate_xs, amax_xs),
           length=1,
       )
 
@@ -2449,6 +2644,7 @@ class Qwen3NextScannableBlock(nnx.Module):
       kv_cache=None,
       attention_metadata=None,
       forced_routed_experts=None,
+      moe_qwag_weight_amax=None,
   ) -> tuple[Array, None]:
     """Applies the block of decoder layers to the input carry.
 
@@ -2465,6 +2661,11 @@ class Qwen3NextScannableBlock(nnx.Module):
       forced_routed_experts: Optional router replay indices for this block,
         shaped `[num_of_layers, batch, seq, top_k]` -- one slice per sub-layer,
         in block order (the local layers first, the full-attention layer last).
+      moe_qwag_weight_amax: Optional `(local_amax, global_amax)` precomputed
+        dynamic-QWAG amax tuple for this block, where `local_amax` holds
+        `(wi_0, wi_1, wo)` stacked along leading axis `num_local` (or `None`)
+        and `global_amax` holds `(wi_0, wi_1, wo)` for the global layer (or
+        `None`).
       # ... other arguments are broadcasted to each iteration.
 
     Returns:
@@ -2516,13 +2717,14 @@ class Qwen3NextScannableBlock(nnx.Module):
         raise NotImplementedError("Forced routing is not supported together with externally-managed kv caches.")
       return self._forward_with_external_kv_cache(inputs, kv_cache, layer_kwargs, sub_layer_attention_metadata)
 
+    local_amax, global_amax = (None, None) if moe_qwag_weight_amax is None else moe_qwag_weight_amax
     y = inputs
     if self.local_layers is not None:
       local_routing = None if forced_routed_experts is None else forced_routed_experts[: self.num_local]
-      y = self._scan_local_layers(y, layer_kwargs, local_routing)
+      y = self._scan_local_layers(y, layer_kwargs, local_routing, moe_qwag_weight_amax=local_amax)
     if self.global_layer is not None:
       global_routing = None if forced_routed_experts is None else forced_routed_experts[self.num_local]
-      y = self._scan_global_layer(y, layer_kwargs, global_routing)
+      y = self._scan_global_layer(y, layer_kwargs, global_routing, moe_qwag_weight_amax=global_amax)
 
     if cfg.scan_layers:
       return y, None
@@ -2658,7 +2860,14 @@ class Qwen3NextDecoderLayer(nnx.Module):
     """Builds the sparse MoE block."""
     return Qwen3NextSparseMoeBlock(config=self.config, mesh=self.mesh, quant=self.quant, rngs=rngs)
 
-  def _apply_mlp(self, hidden_states, deterministic, forced_routed_experts, token_mask=None):
+  def _apply_mlp(
+      self,
+      hidden_states,
+      deterministic,
+      forced_routed_experts,
+      token_mask=None,
+      moe_qwag_weight_amax=None,
+  ):
     """Runs the block built by `_make_mlp`, returning `(output, load_balance_loss)`."""
     return self.mlp(
         hidden_states,
@@ -2667,6 +2876,7 @@ class Qwen3NextDecoderLayer(nnx.Module):
         intermediate_sharding=self.mlp_intermediate_sharding,
         out_sharding=self.out_sharding,
         token_mask=token_mask,
+        moe_qwag_weight_amax=moe_qwag_weight_amax,
     )
 
   def __call__(
@@ -2681,6 +2891,7 @@ class Qwen3NextDecoderLayer(nnx.Module):
       kv_cache: None | dict[str, Array] = None,
       attention_metadata: None | dict[str, Any] = None,
       forced_routed_experts: jnp.ndarray | None = None,
+      moe_qwag_weight_amax: tuple[jax.Array, jax.Array, jax.Array] | None = None,
   ):
     # Unpack inputs if it's a tuple (e.g. from a previous layer returning (hidden_states, kv_cache))
     if isinstance(inputs, tuple):
@@ -2736,6 +2947,7 @@ class Qwen3NextDecoderLayer(nnx.Module):
         deterministic,
         forced_routed_experts,
         token_mask=moe.routing_token_mask(self.config, decoder_segment_ids, model_mode),
+        moe_qwag_weight_amax=moe_qwag_weight_amax,
     )
 
     # Keep the load balancing loss so it can be collected and added to the total loss during training. It is
@@ -3035,7 +3247,7 @@ class Qwen3MoeDecoderLayer(AttentionWithNorm):
         attention_metadata=attention_metadata,
     )
 
-    mlp_lnx, load_balance_loss, _ = self.moe_block(
+    mlp_lnx, load_balance_loss, moe_bias_updates = self.moe_block(
         hidden_states,
         out_sharding=self.out_sharding,
         token_mask=moe.routing_token_mask(self.config, decoder_segment_ids, model_mode),
@@ -3043,6 +3255,15 @@ class Qwen3MoeDecoderLayer(AttentionWithNorm):
     mlp_lnx = self._maybe_shard_with_logical(mlp_lnx, self.activation_axis_names)
     if self.config.load_balance_loss_weight > 0.0 and load_balance_loss is not None:
       self.moe_lb_loss = nnx.Intermediate(load_balance_loss)
+    if self.config.te_moe_block and moe_bias_updates is not None:
+      total_recv_tokens, recv_capacity_per_rank, _ = moe_bias_updates
+      self.sow(nnx.Intermediate, "te_moe_total_recv_tokens", total_recv_tokens)
+      self.sow(nnx.Intermediate, "te_moe_recv_capacity_per_rank", recv_capacity_per_rank)
+      self.sow(
+          nnx.Intermediate,
+          "te_moe_capacity_overflow",
+          jnp.any(total_recv_tokens > recv_capacity_per_rank),
+      )
 
     layer_output = intermediate_inputs + mlp_lnx
     layer_output = self._maybe_shard_with_logical(layer_output, self.activation_axis_names)

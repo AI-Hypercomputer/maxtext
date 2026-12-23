@@ -19,7 +19,7 @@ data pipeline. We use a tiny NNX module that mimics the call signature the
 production loss_fn uses (decoder_input_tokens, decoder_positions, ...).
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import datetime
 import functools
 import inspect
@@ -31,18 +31,19 @@ from flax import nnx
 from flax.nnx import variablelib
 import jax
 import jax.numpy as jnp
-from maxtext.layers import moe
-from maxtext.layers import nnx_scan
 import numpy as np
-from maxtext.common import train_state_nnx
+import optax
+
 from maxtext.common import metric_logger
 from maxtext.common import profiler
+from maxtext.common import train_state_nnx
 from maxtext.common.metric_logger import record_activation_metrics
+from maxtext.layers import moe
+from maxtext.layers import nnx_scan
+from maxtext.layers.multi_token_prediction import mtp_losses
 from maxtext.optimizers import optimizers
 from maxtext.trainers.pre_train import train as pre_train
-from maxtext.layers.multi_token_prediction import mtp_losses
 from maxtext.utils import gradient_accumulation
-import optax
 
 
 @dataclass
@@ -61,8 +62,11 @@ class _Cfg:
   indexer_sparse_training: bool = False
   indexer_loss_scaling_factor: float = 0.0
   num_vocab_tiling: int = 1
+  ce_bf16_logits_residual: bool = False
+  use_tokamax_linear_ce: bool = False
   num_experts: int = 1
   moe_dropless_fallback: str | None = None
+  log_moe_dropped_frac: bool = False
   routed_bias: bool = False
   routed_bias_update_rate: float = 0.0
   scan_layers: bool = True
@@ -73,15 +77,20 @@ class _Cfg:
   gradient_accumulation_steps: int = 1
   shard_optimizer_over_data: bool = False
   optimizer_memory_host_offload: bool = False
+  optimizer_device_resident_gib: float = 0.0
   parameter_memory_host_offload: bool = False
+  selective_host_offload: bool = False
+  host_offload_param_patterns: tuple[str, ...] = ()
   gradient_clipping_threshold: float = 0.0
   grad_dtype: jnp.dtype = jnp.float32
   record_internal_nn_metrics: bool = False
   skip_step_on_spikes: bool = False
+  param_update_stochastic_rounding: bool = False
   shard_mode: int = 0  # ShardMode.AUTO
   debug_sharding: bool = False
   weight_sparsity_n: int = 0
   weight_sparsity_m: int = 0
+  lora: pytypes.SimpleNamespace = field(default_factory=lambda: pytypes.SimpleNamespace(enable_lora=False))
 
 
 class _TinyDecoder(nnx.Module):
@@ -222,7 +231,7 @@ class _MoEBiasStub(nnx.Module):
     self.sow(
         nnx.Intermediate,
         "moe_bias_updates",
-        jnp.full(self.sow_shape, self.update_val),
+        jnp.full(self.sow_shape, self.update_val, dtype=jnp.float32),
     )
 
 
@@ -277,6 +286,30 @@ class _TinyDecoderMoEOverflow(_TinyDecoder):
   def __call__(self, decoder_input_tokens, decoder_positions, **kwargs):
     out = super().__call__(decoder_input_tokens, decoder_positions, **kwargs)
     self.sow(nnx.Intermediate, "moe_has_overflow", jnp.bool_(self.has_overflow))
+    return out
+
+
+class _MoEDroppedFracStub(nnx.Module):
+  """Sows one layer's moe_dropped_frac intermediate like RoutedMoE.sparse_matmul."""
+
+  def __init__(self, dropped_frac: float):
+    self.dropped_frac = dropped_frac
+
+  def __call__(self):
+    self.sow(nnx.Intermediate, "moe_dropped_frac", jnp.array([self.dropped_frac], dtype=jnp.float32))
+
+
+class _TinyDecoderMoEDroppedFrac(_TinyDecoder):
+  """`_TinyDecoder` with MoE layer stubs that sow `moe_dropped_frac`."""
+
+  def __init__(self, vocab_size: int, hidden: int, rngs: nnx.Rngs, dropped_fracs: tuple[float, ...]):
+    super().__init__(vocab_size, hidden, rngs=rngs)
+    self.moe_layers = nnx.List([_MoEDroppedFracStub(f) for f in dropped_fracs])
+
+  def __call__(self, decoder_input_tokens, decoder_positions, **kwargs):
+    out = super().__call__(decoder_input_tokens, decoder_positions, **kwargs)
+    for layer in self.moe_layers:
+      layer()
     return out
 
 
@@ -395,6 +428,16 @@ class TestLossFnNNX(unittest.TestCase):
 
     self.assertTrue(jnp.isfinite(loss))
 
+  def test_image_position_ids_in_the_batch_reach_the_model(self):
+    cfg, ts = _build_state()
+    cfg.use_multimodal = True
+    data = _make_data(batch=cfg.micro_batch_size_to_train_on, vocab=cfg.vocab_size)
+    data["image_position_ids"] = jnp.zeros((cfg.micro_batch_size_to_train_on, 4, 2), jnp.int32)
+
+    # _TinyDecoder has no such argument, so the call fails exactly when the positions are passed.
+    with self.assertRaisesRegex(TypeError, "encoder_image_position_ids"):
+      pre_train.loss_fn(ts.model, cfg, data, None, None, is_train=True)
+
   def test_indexer_dense_warmup_skips_xent(self):
     cfg, ts = _build_state()
     cfg.use_indexer = True
@@ -420,6 +463,147 @@ class TestLossFnNNX(unittest.TestCase):
     self.assertEqual(float(aux["xent_sum"]), 0.0)
     self.assertEqual(float(loss), 0.0)
 
+  def test_m3_tokamax_linear_ce_loss_fn_fwd_and_grad_parity(self):
+    """pre_train.loss_fn with use_m3_model + use_tokamax_linear_ce matches dense CE for legacy and CausalLM."""
+    from maxtext.m3.core import kernels as m3_kernels  # pylint: disable=import-outside-toplevel
+    from maxtext.m3.core.interfaces import (  # pylint: disable=import-outside-toplevel
+        CausalLM,
+        CausalLMOutput,
+    )
+
+    if not m3_kernels.tokamax_linear_ce_available():
+      self.skipTest("tokamax.linear_softmax_cross_entropy_loss is not available.")
+
+    class _TinyM3DeferModel(nnx.Module):
+      """Minimal M3-compatible model supporting `defer_lm_head_to_loss`."""
+
+      SUPPORTS_DEFER_LM_HEAD_TO_LOSS = True
+
+      def __init__(self, vocab_size: int, hidden: int, rngs: nnx.Rngs):
+        self.embed = nnx.Embed(vocab_size, hidden, rngs=rngs)
+        self.lm_head = nnx.Linear(hidden, vocab_size, use_bias=False, rngs=rngs)
+        self.mesh = jax.make_mesh((1, 1, 1, 1), ("data", "fsdp", "expert", "context"))
+        self.seen_defer_flags: list[bool] = []
+
+      def __call__(
+          self,
+          decoder_input_tokens,
+          decoder_positions,
+          decoder_segment_ids=None,
+          encoder_images=None,
+          encoder_image_masks=None,
+          enable_dropout=False,
+          decoder_target_tokens=None,
+          decoder_target_mask=None,
+          defer_lm_head_to_loss: bool = False,
+      ):
+        del decoder_positions, decoder_segment_ids, encoder_images, encoder_image_masks
+        del enable_dropout, decoder_target_tokens, decoder_target_mask
+        self.seen_defer_flags.append(bool(defer_lm_head_to_loss))
+        h = self.embed(decoder_input_tokens)
+        return h if defer_lm_head_to_loss else self.lm_head(h)
+
+    class _TinyCausalDeferModel(CausalLM):
+      """Minimal `CausalLM` model supporting deferred `lm_head` via `return_logits=False`."""
+
+      SUPPORTS_DEFER_LM_HEAD_TO_LOSS = True
+
+      def __init__(self, vocab_size: int, hidden: int, rngs: nnx.Rngs):
+        self.embed = nnx.Embed(vocab_size, hidden, rngs=rngs)
+        self.lm_head = nnx.Linear(hidden, vocab_size, use_bias=False, rngs=rngs)
+        self.mesh = jax.make_mesh((1, 1, 1, 1), ("data", "fsdp", "expert", "context"))
+        self.seen_return_logits: list[bool] = []
+
+      def apply_output_head(self, hidden_states: jax.Array) -> jax.Array:
+        return self.lm_head(hidden_states)
+
+      def __call__(
+          self,
+          inputs,
+          positions=None,
+          segment_ids=None,
+          *,
+          targets=None,
+          weights=None,
+          extras=None,
+          return_logits: bool = True,
+          deterministic: bool = True,
+      ) -> CausalLMOutput:
+        del positions, segment_ids, targets, weights, extras, deterministic
+        self.seen_return_logits.append(bool(return_logits))
+        h = self.embed(inputs)
+        logits = self.apply_output_head(h) if return_logits else None
+        return CausalLMOutput(logits=logits, hidden_states=h)
+
+    vocab_size, hidden = 256, 128
+    batch, seq = 2, 6
+    data = {
+        "inputs": jax.random.randint(jax.random.PRNGKey(21), (batch, seq), 0, vocab_size, dtype=jnp.int32),
+        "inputs_position": jnp.broadcast_to(jnp.arange(seq, dtype=jnp.int32), (batch, seq)),
+        "inputs_segmentation": jnp.ones((batch, seq), dtype=jnp.int32).at[:, -2:].set(0),
+        "targets": jax.random.randint(jax.random.PRNGKey(22), (batch, seq), 0, vocab_size, dtype=jnp.int32),
+        "targets_segmentation": jnp.ones((batch, seq), dtype=jnp.int32).at[:, -2:].set(0),
+    }
+
+    cfg_ref = _Cfg(use_m3_model=True, use_tokamax_linear_ce=False, vocab_size=vocab_size)
+    cfg_fused = _Cfg(use_m3_model=True, use_tokamax_linear_ce=True, vocab_size=vocab_size)
+    tk_mod = m3_kernels._import_tokamax(required=True)  # pylint: disable=protected-access
+    assert tk_mod is not None
+    orig_linear_ce = m3_kernels.linear_cross_entropy
+
+    def _loss_with_params(gd, params, rest, cfg):
+      model = nnx.merge(gd, params, rest)
+      loss, aux = pre_train.loss_fn(model, cfg, data, None, None, is_train=True)
+      return loss, aux["xent_sum"]
+
+    for model_cls, flag_attr, expected_ref, expected_fused in (
+        (_TinyM3DeferModel, "seen_defer_flags", [False], [True]),
+        (_TinyCausalDeferModel, "seen_return_logits", [True], [False]),
+    ):
+      m_ref = model_cls(vocab_size, hidden, rngs=nnx.Rngs(3))
+      m_fused = model_cls(vocab_size, hidden, rngs=nnx.Rngs(3))
+      nnx.update(m_fused, nnx.state(m_ref))
+
+      gd_ref, p_ref, rest_ref = nnx.split(m_ref, nnx.Param, ...)
+      gd_fused, p_fused, rest_fused = nnx.split(m_fused, nnx.Param, ...)
+
+      (ref_loss, ref_xent_sum), ref_grads = jax.value_and_grad(
+          lambda p, gd=gd_ref, rest=rest_ref: _loss_with_params(gd, p, rest, cfg_ref), has_aux=True
+      )(p_ref)
+
+      lce_calls = 0
+
+      def _xla_linear_ce(*args, **kwargs):
+        nonlocal lce_calls
+        lce_calls += 1
+        kwargs["_implementation"] = "xla"
+        return orig_linear_ce(*args, **kwargs)
+
+      with (
+          mock.patch.object(m3_kernels, "_tokamax_tpu_op_supported", return_value=True),
+          mock.patch.object(m3_kernels, "_tpu_generation_at_least", return_value=True),
+          mock.patch.object(m3_kernels, "linear_cross_entropy", side_effect=_xla_linear_ce),
+          mock.patch.object(
+              tk_mod, "linear_softmax_cross_entropy_loss", wraps=tk_mod.linear_softmax_cross_entropy_loss
+          ) as tk_spy,
+      ):
+        (fused_loss, fused_xent_sum), fused_grads = jax.value_and_grad(
+            lambda p, gd=gd_fused, rest=rest_fused: _loss_with_params(gd, p, rest, cfg_fused), has_aux=True
+        )(p_fused)
+
+      self.assertEqual(lce_calls, 1)
+      self.assertEqual(tk_spy.call_count, 1)
+      self.assertEqual(getattr(m_ref, flag_attr), expected_ref)
+      self.assertEqual(getattr(m_fused, flag_attr), expected_fused)
+      np.testing.assert_allclose(np.asarray(fused_loss), np.asarray(ref_loss), rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(np.asarray(fused_xent_sum), np.asarray(ref_xent_sum), rtol=1e-4, atol=1e-4)
+      for (kp, gf), (_, gr) in zip(
+          jax.tree_util.tree_leaves_with_path(fused_grads),
+          jax.tree_util.tree_leaves_with_path(ref_grads),
+          strict=True,
+      ):
+        np.testing.assert_allclose(np.asarray(gf), np.asarray(gr), rtol=1e-4, atol=1e-4, err_msg=f"grad mismatch {kp}")
+
   def test_indexer_without_indexer_loss_keeps_xent(self):
     # With indexer_loss_scaling_factor == 0 there is no indexer loss, so the LM loss must be kept;
     # skipping it would make the total objective zero.
@@ -441,7 +625,12 @@ class TestLossFnNNX(unittest.TestCase):
     data = _make_data(batch=cfg.micro_batch_size_to_train_on, vocab=cfg.vocab_size)
 
     loss_without_indexer, _ = pre_train.loss_fn(
-        _TinyDecoder(cfg.vocab_size, hidden=4, rngs=nnx.Rngs(0)), cfg, data, None, None, is_train=True
+        _TinyDecoder(cfg.vocab_size, hidden=4, rngs=nnx.Rngs(0)),
+        cfg,
+        data,
+        None,
+        None,
+        is_train=True,
     )
 
     loss, aux = pre_train.loss_fn(model, cfg, data, None, None, is_train=True)
@@ -461,7 +650,12 @@ class TestTrainStepNNX(unittest.TestCase):
 
     data = _make_data(batch=cfg.micro_batch_size_to_train_on, vocab=cfg.vocab_size)
     new_state, metrics = pre_train.train_step(
-        state_graphdef, cfg, state_mesh_shardings=None, params_shardings=None, state=state_pure, data=data
+        state_graphdef,
+        cfg,
+        state_mesh_shardings=None,
+        params_shardings=None,
+        state=state_pure,
+        data=data,
     )
     # NNX path returns nnx.State (via nnx.state(new_state)) and a metrics dict.
     self.assertIsInstance(new_state, nnx.State)
@@ -477,7 +671,12 @@ class TestTrainStepNNX(unittest.TestCase):
     pre_step = int(state_pure.optimizer.step.get_value())
     data = _make_data(batch=cfg.micro_batch_size_to_train_on, vocab=cfg.vocab_size)
     new_state, _ = pre_train.train_step(
-        state_graphdef, cfg, state_mesh_shardings=None, params_shardings=None, state=state_pure, data=data
+        state_graphdef,
+        cfg,
+        state_mesh_shardings=None,
+        params_shardings=None,
+        state=state_pure,
+        data=data,
     )
     self.assertEqual(int(new_state.optimizer.step.get_value()), pre_step + 1)
 
@@ -488,7 +687,12 @@ class TestTrainStepNNX(unittest.TestCase):
     state_graphdef, state_pure = nnx.split(ts)
     data = _make_data(batch=cfg.micro_batch_size_to_train_on, vocab=cfg.vocab_size)
     new_state, metrics = pre_train.train_step(
-        state_graphdef, cfg, state_mesh_shardings=None, params_shardings=None, state=state_pure, data=data
+        state_graphdef,
+        cfg,
+        state_mesh_shardings=None,
+        params_shardings=None,
+        state=state_pure,
+        data=data,
     )
     self.assertIsInstance(new_state, nnx.State)
     self.assertTrue(jnp.isfinite(metrics["scalar"]["learning/loss"]))
@@ -535,6 +739,155 @@ class TestTrainStepNNX(unittest.TestCase):
     # The custom gradient is 3.0. It must not be replaced by the old state (2.0).
     np.testing.assert_allclose(np.asarray(new_state.model.custom_state.get_value()), 3.0)
 
+  def test_parameter_host_offload_with_lora_and_missing_lora_stub(self):
+    """Verifies parameter_memory_host_offload filters params_shardings for LoRA and guards missing .lora."""
+
+    class _TinyDecoderWithLoRA(_TinyDecoder):
+      """`_TinyDecoder` carrying both frozen `nnx.Param` and trainable `nnx.LoRAParam`."""
+
+      def __init__(self, vocab_size: int, hidden: int, rngs: nnx.Rngs):
+        super().__init__(vocab_size, hidden, rngs=rngs)
+        self.lora_delta = nnx.LoRAParam(jnp.zeros((hidden, vocab_size), dtype=jnp.float32))
+
+      def __call__(self, decoder_input_tokens, decoder_positions, **kwargs):
+        logits = super().__call__(decoder_input_tokens, decoder_positions, **kwargs)
+        h = self.embed(decoder_input_tokens)
+        return logits + h @ self.lora_delta.get_value()
+
+    cfg = _Cfg(parameter_memory_host_offload=True)
+    cfg.lora = pytypes.SimpleNamespace(enable_lora=True)
+    model = _TinyDecoderWithLoRA(cfg.vocab_size, hidden=4, rngs=nnx.Rngs(0))
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]).reshape((1, 1, 1, 1)), ("data", "fsdp", "expert", "context"))
+    model.mesh = mesh
+    ns = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    _, all_params, _ = nnx.split(model, nnx.Param, ...)
+    params_shardings = jax.tree.map(
+        lambda v: v.from_metadata(ns, v.get_metadata()),
+        all_params,
+        is_leaf=lambda x: isinstance(x, nnx.Variable),
+    )
+    frozen_before = np.asarray(model.proj.kernel.get_value()).copy()
+    ts = train_state_nnx.TrainStateNNX(
+        model,
+        nnx.Optimizer(model, optax.sgd(0.1), wrt=nnx.LoRAParam),
+    )
+    state_graphdef, state_pure = nnx.split(ts)
+    data = _make_data(batch=cfg.micro_batch_size_to_train_on, vocab=cfg.vocab_size)
+    new_state, metrics = pre_train.train_step(
+        state_graphdef, cfg, state_mesh_shardings=None, params_shardings=params_shardings, state=state_pure, data=data
+    )
+    self.assertTrue(jnp.isfinite(metrics["scalar"]["learning/loss"]))
+    np.testing.assert_array_equal(np.asarray(new_state.model.proj.kernel.get_value()), frozen_before)
+    self.assertGreater(float(jnp.max(jnp.abs(new_state.model.lora_delta.get_value()))), 0.0)
+
+    # Also verify GA > 1 with parameter_memory_host_offload=True when config stub has no `.lora` attribute.
+    cfg_ga, ts_ga = _build_state()
+    ts_ga.model.mesh = mesh
+    cfg_ga.parameter_memory_host_offload = True
+    cfg_ga.gradient_accumulation_steps = 2
+    stub_no_lora = pytypes.SimpleNamespace(**{k: v for k, v in vars(cfg_ga).items() if k != "lora"})
+    _, ga_all_params, _ = nnx.split(ts_ga.model, nnx.Param, ...)
+    ga_shardings = jax.tree.map(
+        lambda v: v.from_metadata(ns, v.get_metadata()),
+        ga_all_params,
+        is_leaf=lambda x: isinstance(x, nnx.Variable),
+    )
+    ga_graphdef, ga_pure = nnx.split(ts_ga)
+    ga_data = _make_data(batch=cfg_ga.micro_batch_size_to_train_on * 2, vocab=cfg_ga.vocab_size)
+    new_ga_state, ga_metrics = pre_train.train_step(
+        ga_graphdef,
+        stub_no_lora,
+        state_mesh_shardings=None,
+        params_shardings=ga_shardings,
+        state=ga_pure,
+        data=ga_data,
+    )
+    self.assertEqual(int(new_ga_state.optimizer.step.get_value()), 1)
+    self.assertTrue(jnp.isfinite(ga_metrics["scalar"]["learning/loss"]))
+
+    # GA > 1 + LoRA + parameter_memory_host_offload when params_shardings omits LoRAParam (falls back to Space.Device).
+    partial_lora_shardings = jax.tree.map(
+        lambda v: v.from_metadata(ns, v.get_metadata()),
+        nnx.split(model, nnx.Param, ...)[1],
+        is_leaf=lambda x: isinstance(x, nnx.Variable),
+    )
+    del partial_lora_shardings["lora_delta"]
+    cfg_lora_ga = _Cfg(parameter_memory_host_offload=True, gradient_accumulation_steps=2)
+    cfg_lora_ga.lora = pytypes.SimpleNamespace(enable_lora=True)
+    model_lga = _TinyDecoderWithLoRA(cfg_lora_ga.vocab_size, hidden=4, rngs=nnx.Rngs(0))
+    model_lga.mesh = mesh
+    ts_lga = train_state_nnx.TrainStateNNX(
+        model_lga,
+        nnx.Optimizer(model_lga, optax.sgd(0.1), wrt=nnx.LoRAParam),
+    )
+    lga_graphdef, lga_pure = nnx.split(ts_lga)
+    lga_data = _make_data(batch=cfg_lora_ga.micro_batch_size_to_train_on * 2, vocab=cfg_lora_ga.vocab_size)
+    new_lga_state, lga_metrics = pre_train.train_step(
+        lga_graphdef,
+        cfg_lora_ga,
+        state_mesh_shardings=None,
+        params_shardings=partial_lora_shardings,
+        state=lga_pure,
+        data=lga_data,
+    )
+    self.assertTrue(jnp.isfinite(lga_metrics["scalar"]["learning/loss"]))
+    self.assertGreater(float(jnp.max(jnp.abs(new_lga_state.model.lora_delta.get_value()))), 0.0)
+
+    # Both params_shardings=None and state_mesh_shardings=None fail closed with ValueError.
+    _, ts_none_ga = _build_state()
+    ts_none_ga.model.mesh = mesh
+    none_gd, none_pure = nnx.split(ts_none_ga)
+    for bad_cfg, bad_data in (
+        (_Cfg(gradient_accumulation_steps=2), lga_data),
+        (_Cfg(parameter_memory_host_offload=True), data),
+    ):
+      with self.assertRaisesRegex(ValueError, "requires `params_shardings` or `state_mesh_shardings`"):
+        pre_train.train_step(
+            none_gd, bad_cfg, state_mesh_shardings=None, params_shardings=None, state=none_pure, data=bad_data
+        )
+
+    # Verify GA > 1 + enable_lora=True + partial params_shardings (only LoRA keys) with pinned_host frozen weights.
+    cfg_ga_lora = _Cfg(parameter_memory_host_offload=True, gradient_accumulation_steps=2)
+    cfg_ga_lora.lora = pytypes.SimpleNamespace(enable_lora=True)
+    model_ga_lora = _TinyDecoderWithLoRA(cfg_ga_lora.vocab_size, hidden=4, rngs=nnx.Rngs(1))
+    model_ga_lora.mesh = mesh
+    host_ns = ns.with_memory_kind("pinned_host")
+    _, all_lora_model_params, _ = nnx.split(model_ga_lora, nnx.Param, ...)
+    nnx.update(
+        model_ga_lora,
+        jax.tree.map(
+            lambda v: v.replace(jax.device_put(v.get_raw_value(), host_ns)),
+            all_lora_model_params,
+            is_leaf=lambda x: isinstance(x, nnx.Variable),
+        ),
+    )
+    _, lora_only_params, _ = nnx.split(model_ga_lora, nnx.LoRAParam, ...)
+    partial_lora_shardings = jax.tree.map(
+        lambda v: v.replace(ns),
+        lora_only_params,
+        is_leaf=lambda x: isinstance(x, nnx.Variable),
+    )
+    frozen_ga_before = np.asarray(model_ga_lora.proj.kernel.get_raw_value()).copy()
+    ts_ga_lora = train_state_nnx.TrainStateNNX(
+        model_ga_lora,
+        nnx.Optimizer(model_ga_lora, optax.sgd(0.1), wrt=nnx.LoRAParam),
+    )
+    ga_lora_gdef, ga_lora_pure = nnx.split(ts_ga_lora)
+    ga_lora_data = _make_data(batch=cfg_ga_lora.micro_batch_size_to_train_on * 2, vocab=cfg_ga_lora.vocab_size)
+    new_ga_lora_state, ga_lora_metrics = jax.jit(
+        lambda st, d: pre_train.train_step(
+            ga_lora_gdef,
+            cfg_ga_lora,
+            state_mesh_shardings=None,
+            params_shardings=partial_lora_shardings,
+            state=st,
+            data=d,
+        )
+    )(ga_lora_pure, ga_lora_data)
+    self.assertTrue(jnp.isfinite(ga_lora_metrics["scalar"]["learning/loss"]))
+    np.testing.assert_array_equal(np.asarray(new_ga_lora_state.model.proj.kernel.get_value()), frozen_ga_before)
+    self.assertGreater(float(jnp.max(jnp.abs(new_ga_lora_state.model.lora_delta.get_value()))), 0.0)
+
 
 class TestMoeOverflowLoggingNNX(unittest.TestCase):
   """Covers train_step/eval_step surfacing has_moe_overflow for training_loop_iteration's retry branches."""
@@ -546,11 +899,17 @@ class TestMoeOverflowLoggingNNX(unittest.TestCase):
     return cfg, train_state_nnx.TrainStateNNX(model, optimizer)
 
   def _metrics(self, has_overflow, step_fallback):
+    """Runs one train_step on the overflow stub model and returns metrics."""
     cfg, ts = self._build_state(has_overflow, step_fallback)
     state_graphdef, state_pure = nnx.split(ts)
     data = _make_data(batch=cfg.micro_batch_size_to_train_on, vocab=cfg.vocab_size)
     _, metrics = pre_train.train_step(
-        state_graphdef, cfg, state_mesh_shardings=None, params_shardings=None, state=state_pure, data=data
+        state_graphdef,
+        cfg,
+        state_mesh_shardings=None,
+        params_shardings=None,
+        state=state_pure,
+        data=data,
     )
     return metrics
 
@@ -597,7 +956,12 @@ class TestMoeOverflowLoggingNNX(unittest.TestCase):
 
     def step(state, data):
       return pre_train.train_step(
-          state_graphdef, cfg, state_mesh_shardings=None, params_shardings=None, state=state, data=data
+          state_graphdef,
+          cfg,
+          state_mesh_shardings=None,
+          params_shardings=None,
+          state=state,
+          data=data,
       )
 
     new_state, _ = (jax.jit(step) if jit else step)(state_pure, data)
@@ -609,7 +973,10 @@ class TestMoeOverflowLoggingNNX(unittest.TestCase):
         before, after = self._before_after(has_overflow=True, step_fallback=True, jit=jit)
         self.assertEqual(len(before), len(after))
         for i, (b, a) in enumerate(zip(before, after)):
-          self.assertTrue(bool(jnp.array_equal(b, a)), f"state leaf {i} changed despite a token-drop rollback")
+          self.assertTrue(
+              bool(jnp.array_equal(b, a)),
+              f"state leaf {i} changed despite a token-drop rollback",
+          )
 
   def test_state_advances_without_overflow(self):
     for jit in (False, True):
@@ -620,6 +987,67 @@ class TestMoeOverflowLoggingNNX(unittest.TestCase):
             any(not bool(jnp.array_equal(b, a)) for b, a in zip(before, after)),
             "train_step left the state untouched with has_overflow=False -- the rollback test proves nothing.",
         )
+
+
+class TestMoeDroppedFracLoggingNNX(unittest.TestCase):
+  """Covers loss_fn and train_step forwarding of sowed `moe_dropped_frac` intermediates."""
+
+  def _build_state(self, dropped_fracs: tuple[float, ...], log_moe_dropped_frac: bool):
+    cfg = _Cfg(log_moe_dropped_frac=log_moe_dropped_frac)
+    model = _TinyDecoderMoEDroppedFrac(cfg.vocab_size, hidden=4, rngs=nnx.Rngs(0), dropped_fracs=dropped_fracs)
+    optimizer = nnx.Optimizer(model, optax.sgd(0.01), wrt=nnx.Param)
+    return cfg, train_state_nnx.TrainStateNNX(model, optimizer)
+
+  def test_loss_fn_and_train_step_forward_moe_dropped_frac(self):
+    cfg, ts = self._build_state((0.25, 0.75), log_moe_dropped_frac=True)
+    data = _make_data(batch=cfg.micro_batch_size_to_train_on, vocab=cfg.vocab_size)
+    _, aux = pre_train.loss_fn(ts.model, cfg, data, None, None, is_train=True)
+    self.assertIn("moe_dropped_frac", aux)
+    self.assertEqual(aux["moe_dropped_frac"].shape, (2,))
+    self.assertAlmostEqual(float(aux["moe_dropped_frac"][0]), 0.25, places=6)
+    self.assertAlmostEqual(float(aux["moe_dropped_frac"][1]), 0.75, places=6)
+
+    state_graphdef, state_pure = nnx.split(ts)
+    _, metrics = pre_train.train_step(
+        state_graphdef,
+        cfg,
+        state_mesh_shardings=None,
+        params_shardings=None,
+        state=state_pure,
+        data=data,
+    )
+    self.assertIn("moe_dropped_frac", metrics)
+    self.assertAlmostEqual(float(metrics["moe_dropped_frac"][0]), 0.25, places=6)
+    self.assertAlmostEqual(float(metrics["moe_dropped_frac"][1]), 0.75, places=6)
+
+    object.__setattr__(cfg, "ragged_buffer_factor", 0.5)
+    with mock.patch.object(pre_train.max_logging, "log") as log:
+      line = pre_train._maybe_log_step0_moe_dropped_frac(  # pylint: disable=protected-access
+          cfg, step=0, start_step=0, metrics=metrics
+      )
+    self.assertEqual(
+        line,
+        "MOE_DROPPED_FRAC step=0 ragged_buffer_factor=0.5 mean=0.500000 max=0.750000"
+        " per_layer=[0.250000,0.750000] program=normal",
+    )
+    log.assert_called_once_with(line)
+
+  def test_key_absent_when_flag_off(self):
+    cfg, ts = self._build_state((0.25, 0.75), log_moe_dropped_frac=False)
+    data = _make_data(batch=cfg.micro_batch_size_to_train_on, vocab=cfg.vocab_size)
+    _, aux = pre_train.loss_fn(ts.model, cfg, data, None, None, is_train=True)
+    self.assertNotIn("moe_dropped_frac", aux)
+
+    state_graphdef, state_pure = nnx.split(ts)
+    _, metrics = pre_train.train_step(
+        state_graphdef,
+        cfg,
+        state_mesh_shardings=None,
+        params_shardings=None,
+        state=state_pure,
+        data=data,
+    )
+    self.assertNotIn("moe_dropped_frac", metrics)
 
 
 class TestEvalStepNNX(unittest.TestCase):
@@ -643,7 +1071,8 @@ class TestEvalStepNNX(unittest.TestCase):
 
 class TestSkipStepOnSpikesNNX(unittest.TestCase):
   """The NNX optimizer must actually skip a loss/grad spike — i.e. apply_gradients forwards
-  loss/grad_norm to the GradientTransformationExtraArgs, and a skipped step freezes params."""
+  loss/grad_norm to the GradientTransformationExtraArgs, and a skipped step freezes params.
+  """
 
   def _is_skipped(self, optimizer):
     return bool(nnx.to_pure_dict(nnx.state(optimizer))["opt_state"]["is_skipped"])
@@ -672,6 +1101,42 @@ class TestSkipStepOnSpikesNNX(unittest.TestCase):
 
 class TestRoutedBiasReadNNX(unittest.TestCase):
   """loss_fn must find the DeepSeek `moe_bias_updates` intermediate on the NNX (model-rooted) shape."""
+
+  def test_deepseek4_bias_dtype_stable_across_train_steps(self):
+    """Float32 routing updates must not change the train state's input types."""
+    for bias_dtype in (jnp.bfloat16, jnp.float32):
+      for bias_shape in ((3,), (2, 3)):
+        with self.subTest(dtype=bias_dtype, shape=bias_shape):
+          self._check_deepseek4_bias_dtype(bias_dtype, bias_shape)
+
+  def _check_deepseek4_bias_dtype(self, bias_dtype, bias_shape):
+    """Run three steps with the same sharding and verify stable state dtypes."""
+    cfg = _Cfg(model_name="deepseek4-tiny", routed_bias=True, routed_bias_update_rate=0.001)
+    model = _TinyDecoderMoEBias(cfg.vocab_size, hidden=4, rngs=nnx.Rngs(0))
+    model.decoder = _MoEBiasStub(bias_shape, bias_shape, update_val=cfg.routed_bias_update_rate)
+    model.decoder.gate.bias = moe.MoEBiasVar(jnp.zeros(bias_shape, dtype=bias_dtype))
+    optimizer = nnx.Optimizer(model, optax.sgd(0.01), wrt=nnx.Param)
+    graphdef, state = nnx.split(train_state_nnx.TrainStateNNX(model, optimizer))
+    state = jax.device_put(state, jax.sharding.NamedSharding(model.mesh, jax.sharding.PartitionSpec()))
+    data = _make_data(batch=cfg.micro_batch_size_to_train_on, vocab=cfg.vocab_size)
+    traces = []
+
+    @jax.jit
+    def step(state, data):
+      traces.append(None)
+      return pre_train.train_step(graphdef, cfg, None, None, state, data)
+
+    with jax.set_mesh(model.mesh):
+      for step_index in range(3):
+        state, _ = step(state, data)
+        bias = state.model.decoder.gate.bias.value
+        self.assertEqual(bias.dtype, bias_dtype)
+        np.testing.assert_allclose(
+            np.asarray(bias, dtype=np.float32),
+            (step_index + 1) * cfg.routed_bias_update_rate,
+            rtol=0.01,
+        )
+    self.assertEqual(len(traces), 1)
 
   def test_routed_bias_update_found_by_suffix(self):
     cfg = _Cfg()
@@ -905,8 +1370,16 @@ class _TinyDecoderAuxLosses(_TinyDecoder):
   def __call__(self, decoder_input_tokens, decoder_positions, **kwargs):
     out = super().__call__(decoder_input_tokens, decoder_positions, **kwargs)
     h = self.embed(decoder_input_tokens)
-    self.sow(nnx.Intermediate, "moe_lb_loss", jnp.atleast_1d(jnp.mean(jax.nn.sigmoid(h @ self.lb_w[...]))))
-    self.sow(indexer_losses, "indexer_loss", jnp.mean(jnp.sin(h @ self.indexer_w[...]) ** 2))
+    self.sow(
+        nnx.Intermediate,
+        "moe_lb_loss",
+        jnp.atleast_1d(jnp.mean(jax.nn.sigmoid(h @ self.lb_w[...]))),
+    )
+    self.sow(
+        indexer_losses,
+        "indexer_loss",
+        jnp.mean(jnp.sin(h @ self.indexer_w[...]) ** 2),
+    )
     self.mtp_block(h)
     return out
 
@@ -964,7 +1437,13 @@ class TestGradientAccumulationAuxLosses(unittest.TestCase):
     data = self._data()
     ga_model = _TinyDecoderAuxLosses(8, hidden=4, rngs=nnx.Rngs(0))
     ga_loss, aux, ga_grads = gradient_accumulation.gradient_accumulation_loss_and_grad(
-        pre_train.loss_fn, self._cfg(2, 4), ga_model, None, _params_shardings(ga_model), dict(data), None
+        pre_train.loss_fn,
+        self._cfg(2, 4),
+        ga_model,
+        None,
+        _params_shardings(ga_model),
+        dict(data),
+        None,
     )
     self.assertGreater(float(aux["mtp_loss"]), 0.0)
     self.assertGreater(float(aux["indexer_loss"]), 0.0)
@@ -1005,8 +1484,16 @@ class TestRecordActivationMetricsParity(unittest.TestCase):
 
   def test_scanned_layout_linen_matches_nnx(self):
     num_layers = 3
-    mean, std, fz = jnp.array([0.1, 0.2, 0.3]), jnp.array([1.0, 1.1, 1.2]), jnp.array([0.5, 0.4, 0.3])
-    triples = {"activation_mean": (mean,), "activation_stdev": (std,), "activation_fraction_zero": (fz,)}
+    mean, std, fz = (
+        jnp.array([0.1, 0.2, 0.3]),
+        jnp.array([1.0, 1.1, 1.2]),
+        jnp.array([0.5, 0.4, 0.3]),
+    )
+    triples = {
+        "activation_mean": (mean,),
+        "activation_stdev": (std,),
+        "activation_fraction_zero": (fz,),
+    }
     # Linen scanned: intermediates/decoder/decoder/<key>[0][layer]
     linen = {"intermediates": {"decoder": {"decoder": triples}}}
     # NNX scanned: model-rooted, one stacked array per key (no "intermediates" prefix)
@@ -1062,7 +1549,17 @@ class TestTrainingLoopIterationEvalRetry(unittest.TestCase):
       train_calls=None,
       with_first_phase=False,
       first_phase_overflow=False,
+      normal_overflow=False,
       required_rbf=None,
+      start_step=-1,
+      ragged_buffer_factor=1.0,
+      moe_dropped_frac=None,
+      first_phase_dropped_frac=None,
+      dropless_dropped_frac=None,
+      mesh=None,
+      eval_batches=None,
+      eval_input_sharding=None,
+      seen_eval_batches=None,
   ):
     """Runs training_loop_iteration with fake step fns and returns (eval loss used, dropless call count).
 
@@ -1070,32 +1567,42 @@ class TestTrainingLoopIterationEvalRetry(unittest.TestCase):
     "normal", "first_phase" or "dropless" to it. with_first_phase adds a fake p_train_step_first_phase whose
     metrics report has_moe_overflow=first_phase_overflow. required_rbf (a list) turns on
     log_required_ragged_buffer_factor and makes every fake train step return it as metrics["moe_required_rbf"].
+    mesh, eval_batches and eval_input_sharding replace the single-device mesh, the one dummy eval batch and the
+    None eval input sharding. When seen_eval_batches is a list, each batch the eval step receives is appended to it.
     """
 
-    def _train_metrics(overflow=False):
-      metrics = {"scalar": {}, "scalars": {}, "has_moe_overflow": jnp.bool_(overflow)}
+    def _train_metrics(overflow=False, dropped_frac=None):
+      metrics = {
+          "scalar": {},
+          "scalars": {},
+          "has_moe_overflow": jnp.bool_(overflow),
+      }
       if required_rbf is not None:
         metrics["moe_required_rbf"] = jnp.array(required_rbf, dtype=jnp.float32)
+      if dropped_frac is not None:
+        metrics["moe_dropped_frac"] = jnp.array(dropped_frac, dtype=jnp.float32)
       return metrics
 
     def p_train_step(state, batch, *rng_args):
       del batch, rng_args
       if train_calls is not None:
         train_calls.append("normal")
-      return state, _train_metrics()
+      return state, _train_metrics(overflow=normal_overflow, dropped_frac=moe_dropped_frac)
 
     def p_train_step_dropless(state, batch, *rng_args):
       del batch, rng_args
       train_calls.append("dropless")
-      return state, _train_metrics()
+      return state, _train_metrics(dropped_frac=dropless_dropped_frac)
 
     def p_train_step_first_phase(state, batch, *rng_args):
       del batch, rng_args
       train_calls.append("first_phase")
-      return state, _train_metrics(overflow=first_phase_overflow)
+      return state, _train_metrics(overflow=first_phase_overflow, dropped_frac=first_phase_dropped_frac)
 
     def p_eval_step(state, batch, *rng_args):
-      del state, batch, rng_args
+      del state, rng_args
+      if seen_eval_batches is not None:
+        seen_eval_batches.append(batch)
       metrics = {"scalar": {"evaluation/total_loss": jnp.array(self._PRIMARY_LOSS)}}
       if step_fallback:
         metrics["has_moe_overflow"] = jnp.bool_(has_overflow)
@@ -1108,12 +1615,14 @@ class TestTrainingLoopIterationEvalRetry(unittest.TestCase):
       dropless_calls.append(1)
       return {"scalar": {"evaluation/total_loss": jnp.array(self._DROPLESS_LOSS)}}
 
-    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]).reshape(1), ("data",))
+    if mesh is None:
+      mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]).reshape(1), ("data",))
     cfg = pytypes.SimpleNamespace(
         elastic_enabled=False,
         enable_diloco=False,
         moe_dropless_fallback="step" if step_fallback else None,
         retry_dropless_first_steps=retry_dropless_first_steps,
+        ragged_buffer_factor=ragged_buffer_factor,
         first_phase_ragged_buffer_factor=5.0 if with_first_phase else 0.0,
         log_required_ragged_buffer_factor=required_rbf is not None,
         logical_axis_rules_for_eval=(),
@@ -1140,7 +1649,7 @@ class TestTrainingLoopIterationEvalRetry(unittest.TestCase):
         "recorder": None,
         "checkpoint_manager": None,
         "data_iterator": None,
-        "eval_data_iterator": [jnp.zeros((1,))],
+        "eval_data_iterator": [jnp.zeros((1,))] if eval_batches is None else eval_batches,
         "metric_logger_instance": metric_logger_instance,
         "prof": prof,
     }
@@ -1150,7 +1659,7 @@ class TestTrainingLoopIterationEvalRetry(unittest.TestCase):
         "logical_axis_rules_for_eval": (),
         "eval_interval": 1,
         "eval_steps": 0,
-        "start_step": -1,  # != step, so the print_mem_stats branch is skipped
+        "start_step": start_step,
         "eval_start_step": 0,
         "dump_hlo": False,
         "dump_step": -1,
@@ -1160,7 +1669,7 @@ class TestTrainingLoopIterationEvalRetry(unittest.TestCase):
         "dump_hlo_delete_local_after": False,
         "dump_hlo_upload_all": False,
     }
-    with mock.patch.object(pre_train.sharding, "get_input_data_sharding", return_value=None):
+    with mock.patch.object(pre_train.sharding, "get_input_data_sharding", return_value=eval_input_sharding):
       pre_train.training_loop_iteration(jax_device_state, python_vars, immutable_data)
 
     eval_call = next(
@@ -1188,6 +1697,34 @@ class TestTrainingLoopIterationEvalRetry(unittest.TestCase):
     used_loss, dropless_call_count = self._run(step_fallback=False, has_overflow=True, with_dropless=True)
     self.assertEqual(used_loss, self._PRIMARY_LOSS)
     self.assertEqual(dropless_call_count, 0)
+
+  def test_eval_loop_reshards_device_batches_on_device(self):
+    """The eval loop places device-resident eval batches with sharding.device_put_batch, not jax.device_put."""
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices (e.g. XLA_FLAGS=--xla_force_host_platform_device_count=4).")
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:4]).reshape(2, 2), ("fsdp", "context"))
+    # Batch dim split over every mesh axis, as MultiHostDataLoadIterator loads an eval batch.
+    loaded = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(("fsdp", "context")))
+    # Batch over fsdp and sequence over context, as the eval input sharding with context parallelism.
+    target = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("fsdp", "context"))
+    host_batch = {"inputs": np.arange(8 * 16, dtype=np.int32).reshape(8, 16)}
+    eval_batches = [jax.device_put(host_batch, loaded) for _ in range(2)]
+    seen_eval_batches = []
+    # On one host, jax.device_put would copy such a batch through host memory; the eval loop must not use it.
+    with mock.patch.object(jax, "device_put", autospec=True, side_effect=AssertionError("device_put must not be called")):
+      self._run(
+          step_fallback=False,
+          has_overflow=False,
+          with_dropless=False,
+          mesh=mesh,
+          eval_batches=eval_batches,
+          eval_input_sharding=target,
+          seen_eval_batches=seen_eval_batches,
+      )
+    self.assertEqual(len(seen_eval_batches), 2)
+    for batch in seen_eval_batches:
+      self.assertTrue(batch["inputs"].sharding.is_equivalent_to(target, 2))
+      np.testing.assert_array_equal(np.asarray(batch["inputs"]), host_batch["inputs"])
 
   def test_first_steps_run_dropless_train_program(self):
     # step 0, start_step -1: step - start_step = 1 < retry_dropless_first_steps = 2.
@@ -1268,7 +1805,64 @@ class TestTrainingLoopIterationEvalRetry(unittest.TestCase):
           required_rbf=[1.5, 3.25],
       )
     lines = [c.args[0] for c in log.call_args_list if c.args and str(c.args[0]).startswith("REQUIRED_RBF")]
-    self.assertEqual(lines, ["REQUIRED_RBF step=0 max=3.2500 per_layer=[1.5000,3.2500] program=first_phase"])
+    self.assertEqual(
+        lines,
+        ["REQUIRED_RBF step=0 max=3.2500 per_layer=[1.5000,3.2500] program=first_phase"],
+    )
+
+  def test_logs_step0_moe_dropped_frac_overflow_before_dropless_replay(self):
+    """Step-0 capped overflow logs dropped fraction before dropless replay overwrites metrics."""
+    train_calls = []
+    with mock.patch.object(pre_train.max_logging, "log") as log:
+      with mock.patch.object(pre_train.max_utils, "print_mem_stats"):
+        self._run(
+            step_fallback=True,
+            has_overflow=False,
+            with_dropless=True,
+            train_calls=train_calls,
+            normal_overflow=True,
+            start_step=0,
+            ragged_buffer_factor=0.5,
+            moe_dropped_frac=[0.75, 0.25],
+            dropless_dropped_frac=[0.0, 0.0],
+        )
+    self.assertEqual(train_calls, ["normal", "dropless"])
+    lines = [c.args[0] for c in log.call_args_list if c.args and str(c.args[0]).startswith("MOE_DROPPED_FRAC")]
+    self.assertEqual(
+        lines,
+        [
+            "MOE_DROPPED_FRAC step=0 ragged_buffer_factor=0.5 mean=0.500000 max=0.750000"
+            " per_layer=[0.750000,0.250000] program=normal",
+            "MOE_DROPPED_FRAC step=0 ragged_buffer_factor=-1.0 mean=0.000000 max=0.000000"
+            " per_layer=[0.000000,0.000000] program=dropless",
+        ],
+    )
+
+  def test_logs_step0_moe_dropped_frac_first_phase_factor(self):
+    """Step-0 first-phase run logs first_phase_ragged_buffer_factor rather than config.ragged_buffer_factor."""
+    train_calls = []
+    with mock.patch.object(pre_train.max_logging, "log") as log:
+      with mock.patch.object(pre_train.max_utils, "print_mem_stats"):
+        self._run(
+            step_fallback=True,
+            has_overflow=False,
+            with_dropless=True,
+            retry_dropless_first_steps=2,
+            train_calls=train_calls,
+            with_first_phase=True,
+            start_step=0,
+            ragged_buffer_factor=0.5,
+            first_phase_dropped_frac=[0.1, 0.3],
+        )
+    self.assertEqual(train_calls, ["first_phase"])
+    lines = [c.args[0] for c in log.call_args_list if c.args and str(c.args[0]).startswith("MOE_DROPPED_FRAC")]
+    self.assertEqual(
+        lines,
+        [
+            "MOE_DROPPED_FRAC step=0 ragged_buffer_factor=5.0 mean=0.200000 max=0.300000"
+            " per_layer=[0.100000,0.300000] program=first_phase",
+        ],
+    )
 
 
 def _state_checksum(state):
@@ -1302,7 +1896,12 @@ class TestWarmupProgramsInInit(unittest.TestCase):
     eval_fn = functools.partial(pre_train.eval_step, graphdef, cfg)
     p_train = jax.jit(train_fn, donate_argnums=(0,) if donate else ())
     p_eval = jax.jit(eval_fn)
-    return state, p_train, p_eval, model.mesh  # the loop's mesh context must be the model's mesh
+    return (
+        state,
+        p_train,
+        p_eval,
+        model.mesh,
+    )  # the loop's mesh context must be the model's mesh
 
   def _check_state_unchanged(self, donate):
     """Warms train (twice, as normal and dropless) and eval programs and checks every state leaf is bit-identical."""
@@ -1320,7 +1919,11 @@ class TestWarmupProgramsInInit(unittest.TestCase):
     changed = [not np.array_equal(a, b) for a, b in zip(before, _state_checksum(new_state))]
     self.assertGreaterEqual(sum(changed), 3)
 
-    programs = [("train", "train", p_train), ("train_dropless", "train", p_train), ("eval", "eval", p_eval)]
+    programs = [
+        ("train", "train", p_train),
+        ("train_dropless", "train", p_train),
+        ("eval", "eval", p_eval),
+    ]
     pre_train.warmup_programs(programs, state, mesh, (), (), batch, batch, copy_train_state=donate)
 
     self.assertFalse(any(leaf.is_deleted() for leaf in jax.tree_util.tree_leaves(state)))
@@ -1373,11 +1976,20 @@ class TestWarmupProgramsInInit(unittest.TestCase):
     state, p_train, _, mesh = self._routed_bias_programs(cfg, donate=False)
     shaped = self._shaped(mesh)  # NamedSharding like the loader's input_data_shardings
     pre_train.warmup_programs(
-        [("train", "train", p_train)], state, mesh, (), (), pre_train.make_synthetic_batch(cfg, shaped), None
+        [("train", "train", p_train)],
+        state,
+        mesh,
+        (),
+        (),
+        pre_train.make_synthetic_batch(cfg, shaped),
+        None,
     )
     self.assertEqual(p_train._cache_size(), 1)  # pylint: disable=protected-access
     # The loop's first step: a real batch with the same shapes and sharding hits the warmed entry.
-    real = jax.device_put({k: np.zeros(v.shape, v.dtype) for k, v in shaped.items()}, shaped["inputs"].sharding)
+    real = jax.device_put(
+        {k: np.zeros(v.shape, v.dtype) for k, v in shaped.items()},
+        shaped["inputs"].sharding,
+    )
     with jax.set_mesh(mesh), pre_train.logical_axis_rules(()):
       p_train(state, real)
     self.assertEqual(p_train._cache_size(), 1)  # pylint: disable=protected-access
@@ -1401,11 +2013,18 @@ class TestWarmupProgramsInInit(unittest.TestCase):
     order = []
     names = ("init_print", "init_stop", "run_start", "block_start")
     patches = [
-        mock.patch.object(pre_train.mllog_utils, n, side_effect=lambda *a, _n=n, **k: order.append(_n)) for n in names
+        mock.patch.object(
+            pre_train.mllog_utils,
+            n,
+            side_effect=lambda *a, _n=n, **k: order.append(_n),
+        )
+        for n in names
     ]
     patches.append(
         mock.patch.object(
-            pre_train.multihost_utils, "sync_global_devices", side_effect=lambda *_: order.append("barrier")
+            pre_train.multihost_utils,
+            "sync_global_devices",
+            side_effect=lambda *_: order.append("barrier"),
         )
     )
     python_vars = {"last_step_completion": None}
@@ -1425,7 +2044,17 @@ class TestWarmupProgramsInInit(unittest.TestCase):
 
   def test_run_start_after_warmup_and_barrier(self):
     order, python_vars = self._clock_order(with_warmup=True)
-    self.assertEqual(order, ["init_print", "warmup", "barrier", "init_stop", "run_start", "block_start"])
+    self.assertEqual(
+        order,
+        [
+            "init_print",
+            "warmup",
+            "barrier",
+            "init_stop",
+            "run_start",
+            "block_start",
+        ],
+    )
     self.assertIsNotNone(python_vars["last_step_completion"])  # step 0's step time excludes the warmup
 
   def test_knob_off_keeps_original_mllog_sequence_without_barrier(self):
@@ -1452,7 +2081,11 @@ class TestStepDiagnosticsNNX(unittest.TestCase):
     cfg = _Cfg(gradient_clipping_threshold=1e-3, moe_dropless_fallback="step")
     cfg.log_step_diagnostics = log_step_diagnostics
     if model_cls == "bias":
-      cfg.routed_bias, cfg.routed_bias_update_rate, cfg.mtp_num_layers = True, 0.001, 2
+      cfg.routed_bias, cfg.routed_bias_update_rate, cfg.mtp_num_layers = (
+          True,
+          0.001,
+          2,
+      )
       model = _TinyDecoderMoEBiasWithMTP(cfg.vocab_size, hidden=4, rngs=nnx.Rngs(0), num_mtp_layers=2)
     else:
       model = _TinyDecoderMoEOverflow(cfg.vocab_size, hidden=4, rngs=nnx.Rngs(0), has_overflow=True)
@@ -1460,7 +2093,12 @@ class TestStepDiagnosticsNNX(unittest.TestCase):
     state_graphdef, state_pure = nnx.split(train_state_nnx.TrainStateNNX(model, optimizer))
     data = _make_data(batch=cfg.micro_batch_size_to_train_on, vocab=cfg.vocab_size)
     _, metrics = pre_train.train_step(
-        state_graphdef, cfg, state_mesh_shardings=None, params_shardings=None, state=state_pure, data=data
+        state_graphdef,
+        cfg,
+        state_mesh_shardings=None,
+        params_shardings=None,
+        state=state_pure,
+        data=data,
     )
     return cfg, metrics
 
@@ -1492,7 +2130,6 @@ class TestStepDiagnosticsNNX(unittest.TestCase):
     cfg, metrics = self._run(True)
     logger = metric_logger.MetricLogger.__new__(metric_logger.MetricLogger)  # skip __init__
     logger.config = pytypes.SimpleNamespace(
-        rampup_end_step=0,
         hide_profiler_step_metric=False,
         elastic_enabled=False,
         num_experts=1,
@@ -1501,7 +2138,11 @@ class TestStepDiagnosticsNNX(unittest.TestCase):
         log_step_diagnostics=True,
     )
     scalars = {k: float(v) for k, v in metrics["scalar"].items()}
-    perf = ("perf/step_time_seconds", "perf/per_device_tflops_per_sec", "perf/per_device_tokens_per_sec")
+    perf = (
+        "perf/step_time_seconds",
+        "perf/per_device_tflops_per_sec",
+        "perf/per_device_tokens_per_sec",
+    )
     scalars.update({k: 1.0 for k in perf})
     with mock.patch.object(metric_logger.max_logging, "log") as log:
       logger.log_metrics({"scalar": scalars}, step=3, metric_type="train")
@@ -1509,7 +2150,10 @@ class TestStepDiagnosticsNNX(unittest.TestCase):
     self.assertIn("completed step: 3", line)
     self.assertIn("diag: raw_grad_norm=", line)
     diag = line.split("diag: ")[1].split(",")[0].split()
-    self.assertEqual([d.split("=")[0] for d in diag], [n for n, _ in metric_logger.STEP_DIAGNOSTICS_KEYS])
+    self.assertEqual(
+        [d.split("=")[0] for d in diag],
+        [n for n, _ in metric_logger.STEP_DIAGNOSTICS_KEYS],
+    )
     for d in diag:
       self.assertTrue(np.isfinite(float(d.split("=")[1])), d)
     self.assertIn("moe_bias_checksum=2.100000000e+01", line)
@@ -1612,6 +2256,454 @@ class TestNNXNamedScopeContext(unittest.TestCase):
     with profiler.nnx_named_scope_context():
       hlo = jax.jit(mod.__call__).lower(x).as_text(debug_info=True)
     self.assertIn("_Attn/query_norm/rsqrt", hlo)
+
+
+class TestOptimizerDeviceResidentBudgetTrainStep(unittest.TestCase):
+  """Tests multi-step pre_train.train_step with optimizer_memory_host_offload=True and partial HBM budget."""
+
+  def test_partial_device_resident_budget_matches_full_offload_bit_exact(self):
+    tx = optax.adamw(learning_rate=1e-3, weight_decay=0.01)
+
+    def _make_cfg(budget_gib: float) -> _Cfg:
+      cfg = _Cfg(
+          gradient_accumulation_steps=2,
+          grad_dtype=jnp.float32,
+          optimizer_memory_host_offload=True,
+          optimizer_device_resident_gib=budget_gib,
+      )
+      cfg.global_batch_size_to_train_on = cfg.micro_batch_size_to_train_on * cfg.gradient_accumulation_steps
+      cfg.max_target_length = 4
+      return cfg
+
+    # _TinyDecoder(vocab=8, hidden=16) has f32 AdamW leaves:
+    # - embed.embedding: (8, 16) * 4 = 512 B (mu and nu)
+    # - proj.kernel:     (16, 8) * 4 = 512 B (mu and nu)
+    # - proj.bias:       (8,)    * 4 =  32 B (mu and nu)
+    # Budget 1060 B (~1e-6 GiB) keeps 2 x 512 B + 1 x 32 B = 1056 B on device and offloads the remaining leaves!
+    cfg_zero = _make_cfg(0.0)
+    cfg_part = _make_cfg(1060 / float(1 << 30))
+
+    m_zero = _TinyDecoder(cfg_zero.vocab_size, hidden=16, rngs=nnx.Rngs(7))
+    m_part = _TinyDecoder(cfg_part.vocab_size, hidden=16, rngs=nnx.Rngs(7))
+    ts_zero = train_state_nnx.TrainStateNNX(m_zero, nnx.Optimizer(m_zero, tx, wrt=nnx.Param))
+    ts_part = train_state_nnx.TrainStateNNX(m_part, nnx.Optimizer(m_part, tx, wrt=nnx.Param))
+
+    g_zero, s_zero = nnx.split(ts_zero)
+    g_part, s_part = nnx.split(ts_part)
+
+    repl_untagged = jax.sharding.NamedSharding(m_part.mesh, jax.sharding.PartitionSpec())
+    repl_dev = repl_untagged.with_memory_kind("device")
+    repl_host = repl_untagged.with_memory_kind("pinned_host")
+
+    # Full offload (0.0 GiB): model on device, all optimizer leaves on pinned_host.
+    shardings_zero = jax.tree.map(lambda _: repl_dev, s_zero)
+    shardings_zero.optimizer = jax.tree.map(lambda _: repl_host, s_zero.optimizer)
+
+    # Partial budget (> 0.0 GiB): partition_optimizer_memory_shardings splits optimizer leaves
+    # across {"device", "pinned_host"}.
+    abstract_part = jax.tree.map(
+        lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=repl_untagged),
+        s_part,
+    )
+    base_shardings_part = jax.tree.map(lambda _: repl_untagged, s_part)
+    shardings_part = train_state_nnx.partition_optimizer_memory_shardings(
+        abstract_part,
+        base_shardings_part,
+        device_resident_gib=cfg_part.optimizer_device_resident_gib,
+    )
+    opt_kinds = {s.memory_kind for s in jax.tree.leaves(shardings_part.optimizer)}
+    self.assertEqual(opt_kinds, {"device", "pinned_host"})
+
+    _, params_shardings_zero, _ = nnx.split(shardings_zero.model, nnx.Param, ...)
+    _, params_shardings_part, _ = nnx.split(shardings_part.model, nnx.Param, ...)
+    s_zero = jax.device_put(s_zero, shardings_zero)
+    s_part = jax.device_put(s_part, shardings_part)
+
+    jitted_zero = jax.jit(
+        functools.partial(pre_train.train_step, g_zero, cfg_zero, shardings_zero, params_shardings_zero),
+        in_shardings=(shardings_zero, None),
+        out_shardings=(shardings_zero, None),
+        donate_argnums=(0,),
+    )
+    jitted_part = jax.jit(
+        functools.partial(pre_train.train_step, g_part, cfg_part, shardings_part, params_shardings_part),
+        in_shardings=(shardings_part, None),
+        out_shardings=(shardings_part, None),
+        donate_argnums=(0,),
+    )
+
+    total_batch = cfg_part.micro_batch_size_to_train_on * cfg_part.gradient_accumulation_steps
+    data = _make_data(batch=total_batch, vocab=cfg_part.vocab_size)
+    resident_before = None
+    for step_idx in range(2):
+      if step_idx == 1:
+        resident_before = [
+            arr
+            for arr in jax.tree.leaves(s_part["optimizer"])
+            if isinstance(arr, jax.Array) and arr.ndim > 0 and arr.sharding.memory_kind == "device"
+        ]
+        self.assertTrue(resident_before)
+      data["inputs"] = jnp.mod(jnp.arange(total_batch * 4, dtype=jnp.int32).reshape(total_batch, 4) + step_idx, 8)
+      data["targets"] = jnp.mod(data["inputs"] + 1, 8)
+      with jax.set_mesh(m_zero.mesh):
+        s_zero, met_zero = jitted_zero(s_zero, data)
+      with jax.set_mesh(m_part.mesh):
+        s_part, met_part = jitted_part(s_part, data)
+
+      if resident_before is not None:
+        self.assertTrue(all(arr.is_deleted() for arr in resident_before))
+      self.assertTrue(jnp.isfinite(met_part["scalar"]["learning/loss"]))
+      np.testing.assert_array_equal(
+          np.asarray(met_part["scalar"]["learning/loss"]),
+          np.asarray(met_zero["scalar"]["learning/loss"]),
+      )
+      live_opt_kinds = {
+          arr.sharding.memory_kind for arr in jax.tree.leaves(s_part["optimizer"]) if isinstance(arr, jax.Array)
+      }
+      self.assertEqual(live_opt_kinds, {"device", "pinned_host"})
+
+    self.assertEqual(int(s_part["optimizer"]["step"].get_value()), 2)
+    for leaf_part, leaf_zero in zip(jax.tree.leaves(s_part), jax.tree.leaves(s_zero)):
+      np.testing.assert_array_equal(np.asarray(leaf_part), np.asarray(leaf_zero))
+
+
+class _TinyDecoderDynamicMoEOverflow(_TinyDecoder):
+  """`_TinyDecoder` whose sown `moe_has_overflow` depends on `decoder_input_tokens` at runtime."""
+
+  def __init__(self, vocab_size: int, hidden: int, rngs: nnx.Rngs, overflow_token: int):
+    super().__init__(vocab_size, hidden, rngs=rngs)
+    self.overflow_token = overflow_token
+
+  def __call__(self, decoder_input_tokens, decoder_positions, **kwargs):
+    out = super().__call__(decoder_input_tokens, decoder_positions, **kwargs)
+    self.sow(nnx.Intermediate, "moe_has_overflow", jnp.any(decoder_input_tokens == self.overflow_token))
+    return out
+
+
+class TestMoeStepFallbackHostOffloadNNX(unittest.TestCase):
+  """Covers moe_dropless_fallback='step' with optimizer and parameter host offload under jit + donate_argnums.
+
+  Uses a runtime data-dependent overflow signal so XLA cannot constant-fold `jnp.where(has_moe_overflow, old, new)`,
+  exercising a single compiled `train_step` for both normal advance and in-graph rollback.
+  """
+
+  def _make_cfg(
+      self,
+      *,
+      moe_dropless_fallback: str | None = "step",
+      opt_offload: bool = False,
+      param_offload: bool = False,
+      device_resident_gib: float = 0.0,
+      ga_steps: int = 1,
+      enable_lora: bool = False,
+  ) -> _Cfg:
+    """Builds a minimal _Cfg for step-fallback host-offload tests."""
+    cfg = _Cfg(
+        moe_dropless_fallback=moe_dropless_fallback,
+        gradient_accumulation_steps=ga_steps,
+        grad_dtype=jnp.float32,
+        optimizer_memory_host_offload=opt_offload,
+        optimizer_device_resident_gib=device_resident_gib,
+        parameter_memory_host_offload=param_offload,
+    )
+    cfg.global_batch_size_to_train_on = cfg.micro_batch_size_to_train_on * ga_steps
+    cfg.max_target_length = 4
+    cfg.lora = pytypes.SimpleNamespace(enable_lora=enable_lora)
+    return cfg
+
+  def _make_batch(self, cfg: _Cfg, *, overflow: bool, offset: int = 0):
+    """Builds a synthetic batch with optional dynamic MoE overflow trigger."""
+    total_batch = cfg.micro_batch_size_to_train_on * cfg.gradient_accumulation_steps
+    data = _make_data(batch=total_batch, seq=cfg.max_target_length, vocab=cfg.vocab_size)
+    # Token `cfg.vocab_size - 1` triggers dynamic overflow; keep non-overflow tokens in [0, vocab_size - 2].
+    inputs = jnp.mod(
+        jnp.arange(total_batch * cfg.max_target_length, dtype=jnp.int32).reshape(total_batch, cfg.max_target_length)
+        + offset,
+        cfg.vocab_size - 1,
+    )
+    if overflow:
+      inputs = inputs.at[0, 0].set(cfg.vocab_size - 1)
+    data["inputs"] = inputs
+    data["targets"] = jnp.mod(inputs + 1, cfg.vocab_size)
+    return data
+
+  def _build_fixture(
+      self,
+      *,
+      moe_dropless_fallback: str | None = "step",
+      opt_offload: bool = False,
+      param_offload: bool = False,
+      device_resident_gib: float = 0.0,
+      ga_steps: int = 1,
+  ):
+    """Builds state, shardings, and a jitted train_step with host offload."""
+    cfg = self._make_cfg(
+        moe_dropless_fallback=moe_dropless_fallback,
+        opt_offload=opt_offload,
+        param_offload=param_offload,
+        device_resident_gib=device_resident_gib,
+        ga_steps=ga_steps,
+    )
+    tx = optax.adamw(learning_rate=1e-3, weight_decay=0.01)
+    model = _TinyDecoderDynamicMoEOverflow(cfg.vocab_size, hidden=16, rngs=nnx.Rngs(7), overflow_token=cfg.vocab_size - 1)
+    ts = train_state_nnx.TrainStateNNX(model, nnx.Optimizer(model, tx, wrt=nnx.Param))
+    graphdef, state_pure = nnx.split(ts)
+
+    repl_untagged = jax.sharding.NamedSharding(model.mesh, jax.sharding.PartitionSpec())
+    repl_dev = repl_untagged.with_memory_kind("device")
+    repl_host = repl_untagged.with_memory_kind("pinned_host")
+
+    shardings = jax.tree.map(lambda _: repl_dev, state_pure)
+    if opt_offload and device_resident_gib > 0.0:
+      abstract_state = jax.tree.map(
+          lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=repl_untagged),
+          state_pure,
+      )
+      base_shardings = jax.tree.map(lambda _: repl_untagged, state_pure)
+      shardings = train_state_nnx.partition_optimizer_memory_shardings(
+          abstract_state,
+          base_shardings,
+          device_resident_gib=device_resident_gib,
+      )
+      shardings.model = jax.tree.map(lambda _: repl_dev, state_pure.model)
+    elif opt_offload:
+      shardings.optimizer = jax.tree.map(lambda _: repl_host, state_pure.optimizer)
+
+    if param_offload:
+      _, param_sharding_tree, _ = nnx.split(shardings, nnx.Param, ...)
+      param_sharding_tree = jax.tree.map(lambda _: repl_host, param_sharding_tree)
+      nnx.update(shardings, param_sharding_tree)
+
+    _, params_shardings, _ = nnx.split(shardings.model, nnx.Param, ...)
+    state_pure = jax.device_put(state_pure, shardings)
+
+    jitted_step = jax.jit(
+        functools.partial(pre_train.train_step, graphdef, cfg, shardings, params_shardings),
+        in_shardings=(shardings, None),
+        out_shardings=(shardings, None),
+        donate_argnums=(0,),
+    )
+    return cfg, model.mesh, shardings, state_pure, jitted_step
+
+  def _leaf_memory_kinds(self, tree):
+    return [arr.sharding.memory_kind for arr in jax.tree.leaves(tree) if isinstance(arr, jax.Array)]
+
+  def _assert_state_equal(self, got_state, expected_leaves):
+    got_leaves = _state_checksum(got_state)
+    self.assertEqual(len(got_leaves), len(expected_leaves))
+    for i, (g, e) in enumerate(zip(got_leaves, expected_leaves)):
+      np.testing.assert_array_equal(g, e, err_msg=f"state leaf {i} mismatch")
+
+  def _assert_state_allclose(self, got_state, expected_leaves):
+    got_leaves = _state_checksum(got_state)
+    self.assertEqual(len(got_leaves), len(expected_leaves))
+    for i, (g, e) in enumerate(zip(got_leaves, expected_leaves)):
+      if np.issubdtype(g.dtype, np.floating):
+        np.testing.assert_allclose(g, e, rtol=1e-6, atol=1e-7, err_msg=f"state leaf {i} mismatch")
+      else:
+        np.testing.assert_array_equal(g, e, err_msg=f"state leaf {i} mismatch")
+
+  def test_optimizer_host_offload_rollback_and_advance(self):
+    _, mesh_base, _, s_base, step_base = self._build_fixture(opt_offload=False)
+    cfg_off, mesh_off, shardings_off, s_off, step_off = self._build_fixture(opt_offload=True)
+    expected_opt_kinds = [s.memory_kind for s in jax.tree.leaves(shardings_off.optimizer)]
+    self.assertEqual(set(expected_opt_kinds), {"pinned_host"})
+
+    batch0 = self._make_batch(cfg_off, overflow=False, offset=0)
+    # 1. has_overflow=False: matches baseline (exact loss/int, allclose float state) and preserves pinned_host.
+    input_arrays_ok = [a for a in jax.tree.leaves(s_off) if isinstance(a, jax.Array)]
+    with jax.set_mesh(mesh_base):
+      s_base_1, met_base_1 = step_base(s_base, batch0)
+    with jax.set_mesh(mesh_off):
+      s_off_1, met_off_1 = step_off(s_off, batch0)
+
+    self.assertFalse(bool(met_off_1["has_moe_overflow"]))
+    self.assertEqual(int(s_off_1["optimizer"]["step"].get_value()), 1)
+    np.testing.assert_array_equal(
+        np.asarray(met_off_1["scalar"]["learning/loss"]),
+        np.asarray(met_base_1["scalar"]["learning/loss"]),
+    )
+    self._assert_state_allclose(s_off_1, _state_checksum(s_base_1))
+    self.assertEqual(self._leaf_memory_kinds(s_off_1.optimizer), expected_opt_kinds)
+    self.assertTrue(all(a.is_deleted() for a in input_arrays_ok))
+
+    # 2. has_overflow=True (from non-zero step-1 Adam mu/nu/step): bit-exact rollback + donation + pinned_host.
+    pre_rollback = _state_checksum(s_off_1)
+    input_arrays_ovf = [a for a in jax.tree.leaves(s_off_1) if isinstance(a, jax.Array)]
+    batch1 = self._make_batch(cfg_off, overflow=True, offset=1)
+    with jax.set_mesh(mesh_off):
+      s_off_rb, met_off_rb = step_off(s_off_1, batch1)
+
+    self.assertEqual(step_off._cache_size(), 1)  # pylint: disable=protected-access
+    self.assertTrue(bool(met_off_rb["has_moe_overflow"]))
+    self.assertEqual(int(s_off_rb["optimizer"]["step"].get_value()), 1)
+    self._assert_state_equal(s_off_rb, pre_rollback)
+    self.assertEqual(self._leaf_memory_kinds(s_off_rb.optimizer), expected_opt_kinds)
+    self.assertTrue(all(a.is_deleted() for a in input_arrays_ovf))
+
+  def test_partial_optimizer_device_resident_rollback_and_advance(self):
+    # Budget 1060 B keeps a subset of f32 AdamW leaves on device and offloads the rest to pinned_host.
+    budget_gib = 1060 / float(1 << 30)
+    _, mesh_full, _, s_full, step_full = self._build_fixture(opt_offload=True, device_resident_gib=0.0)
+    cfg_part, mesh_part, shardings_part, s_part, step_part = self._build_fixture(
+        opt_offload=True, device_resident_gib=budget_gib
+    )
+    expected_opt_kinds = [s.memory_kind for s in jax.tree.leaves(shardings_part.optimizer)]
+    self.assertEqual(set(expected_opt_kinds), {"device", "pinned_host"})
+
+    batch0 = self._make_batch(cfg_part, overflow=False, offset=0)
+    with jax.set_mesh(mesh_full):
+      s_full_1, met_full_1 = step_full(s_full, batch0)
+    with jax.set_mesh(mesh_part):
+      s_part_1, met_part_1 = step_part(s_part, batch0)
+
+    self.assertFalse(bool(met_part_1["has_moe_overflow"]))
+    self.assertEqual(int(s_part_1["optimizer"]["step"].get_value()), 1)
+    np.testing.assert_array_equal(
+        np.asarray(met_part_1["scalar"]["learning/loss"]),
+        np.asarray(met_full_1["scalar"]["learning/loss"]),
+    )
+    self._assert_state_equal(s_part_1, _state_checksum(s_full_1))
+    self.assertEqual(self._leaf_memory_kinds(s_part_1.optimizer), expected_opt_kinds)
+
+    pre_rollback = _state_checksum(s_part_1)
+    input_arrays_ovf = [a for a in jax.tree.leaves(s_part_1) if isinstance(a, jax.Array)]
+    batch1 = self._make_batch(cfg_part, overflow=True, offset=1)
+    with jax.set_mesh(mesh_part):
+      s_part_rb, met_part_rb = step_part(s_part_1, batch1)
+
+    self.assertEqual(step_part._cache_size(), 1)  # pylint: disable=protected-access
+    self.assertTrue(bool(met_part_rb["has_moe_overflow"]))
+    self.assertEqual(int(s_part_rb["optimizer"]["step"].get_value()), 1)
+    self._assert_state_equal(s_part_rb, pre_rollback)
+    self.assertEqual(self._leaf_memory_kinds(s_part_rb.optimizer), expected_opt_kinds)
+    self.assertTrue(all(a.is_deleted() for a in input_arrays_ovf))
+
+  def test_parameter_host_offload_and_combined_offload_rollback_and_advance(self):
+    cases = (
+        {"param_offload": True, "opt_offload": False, "ga_steps": 1},
+        {"param_offload": True, "opt_offload": False, "ga_steps": 2},
+        {"param_offload": True, "opt_offload": True, "ga_steps": 1},
+        {"param_offload": True, "opt_offload": True, "ga_steps": 2},
+    )
+    base_by_ga = {}
+    for ga_steps in (1, 2):
+      cfg_base, mesh_base, _, s_base, step_base = self._build_fixture(
+          opt_offload=False, param_offload=False, ga_steps=ga_steps
+      )
+      with jax.set_mesh(mesh_base):
+        s_base_1, met_base_1 = step_base(s_base, self._make_batch(cfg_base, overflow=False, offset=0))
+      base_by_ga[ga_steps] = (
+          np.asarray(met_base_1["scalar"]["learning/loss"]),
+          _state_checksum(s_base_1),
+      )
+    for case in cases:
+      with self.subTest(**case):
+        base_loss, base_state = base_by_ga[case["ga_steps"]]
+        _, mesh_nofb, _, s_nofb, step_nofb = self._build_fixture(moe_dropless_fallback=None, **case)
+        cfg_off, mesh_off, shardings_off, s_off, step_off = self._build_fixture(**case)
+        _, expected_param_shardings, _ = nnx.split(shardings_off.model, nnx.Param, ...)
+        expected_param_kinds = [s.memory_kind for s in jax.tree.leaves(expected_param_shardings)]
+        self.assertEqual(set(expected_param_kinds), {"pinned_host"})
+        expected_opt_kinds = [s.memory_kind for s in jax.tree.leaves(shardings_off.optimizer)]
+        self.assertEqual(set(expected_opt_kinds), {"pinned_host"} if case["opt_offload"] else {"device"})
+
+        batch0 = self._make_batch(cfg_off, overflow=False, offset=0)
+        with jax.set_mesh(mesh_nofb):
+          s_nofb_1, met_nofb_1 = step_nofb(s_nofb, batch0)
+        with jax.set_mesh(mesh_off):
+          s_off_1, met_off_1 = step_off(s_off, batch0)
+
+        self.assertFalse(bool(met_off_1["has_moe_overflow"]))
+        self.assertEqual(int(s_off_1["optimizer"]["step"].get_value()), 1)
+        np.testing.assert_array_equal(
+            np.asarray(met_off_1["scalar"]["learning/loss"]),
+            base_loss,
+        )
+        np.testing.assert_array_equal(
+            np.asarray(met_off_1["scalar"]["learning/loss"]),
+            np.asarray(met_nofb_1["scalar"]["learning/loss"]),
+        )
+        # Within float32 tolerance (rtol=1e-6, atol=1e-7) vs both baselines; integer leaves exact.
+        self._assert_state_allclose(s_off_1, _state_checksum(s_nofb_1))
+        self._assert_state_allclose(s_off_1, base_state)
+        _, out_params_1, _ = nnx.split(s_off_1.model, nnx.Param, ...)
+        self.assertEqual(self._leaf_memory_kinds(out_params_1), expected_param_kinds)
+        self.assertEqual(self._leaf_memory_kinds(s_off_1.optimizer), expected_opt_kinds)
+
+        pre_rollback = _state_checksum(s_off_1)
+        input_arrays_ovf = [a for a in jax.tree.leaves(s_off_1) if isinstance(a, jax.Array)]
+        batch1 = self._make_batch(cfg_off, overflow=True, offset=1)
+        with jax.set_mesh(mesh_off):
+          s_off_rb, met_off_rb = step_off(s_off_1, batch1)
+
+        self.assertEqual(step_off._cache_size(), 1)  # pylint: disable=protected-access
+        self.assertTrue(bool(met_off_rb["has_moe_overflow"]))
+        self.assertEqual(int(s_off_rb["optimizer"]["step"].get_value()), 1)
+        self._assert_state_equal(s_off_rb, pre_rollback)
+        _, out_params_rb, _ = nnx.split(s_off_rb.model, nnx.Param, ...)
+        self.assertEqual(self._leaf_memory_kinds(out_params_rb), expected_param_kinds)
+        self.assertEqual(self._leaf_memory_kinds(s_off_rb.optimizer), expected_opt_kinds)
+        self.assertTrue(all(a.is_deleted() for a in input_arrays_ovf))
+
+  def test_parameter_host_offload_lora_rollback_and_advance(self):
+    """Untouched LoRA frozen params stay pinned_host without cross-memory-space select."""
+
+    class _TinyDecoderDynamicMoEOverflowLoRA(_TinyDecoderDynamicMoEOverflow):
+
+      def __init__(self, vocab_size: int, hidden: int, rngs: nnx.Rngs, overflow_token: int):
+        super().__init__(vocab_size, hidden, rngs=rngs, overflow_token=overflow_token)
+        self.lora_delta = nnx.LoRAParam(jnp.zeros((hidden, vocab_size), dtype=jnp.float32))
+
+      def __call__(self, decoder_input_tokens, decoder_positions, **kwargs):
+        logits = super().__call__(decoder_input_tokens, decoder_positions, **kwargs)
+        return logits + self.embed(decoder_input_tokens) @ self.lora_delta.get_value()
+
+    tx = optax.adamw(learning_rate=1e-2, weight_decay=0.01)
+    for ga_steps in (1, 2):
+      with self.subTest(ga_steps=ga_steps):
+        cfg = self._make_cfg(param_offload=True, opt_offload=True, ga_steps=ga_steps, enable_lora=True)
+        model = _TinyDecoderDynamicMoEOverflowLoRA(
+            cfg.vocab_size, hidden=8, rngs=nnx.Rngs(3), overflow_token=cfg.vocab_size - 1
+        )
+        graphdef, state_pure = nnx.split(
+            train_state_nnx.TrainStateNNX(model, nnx.Optimizer(model, tx, wrt=nnx.LoRAParam))
+        )
+
+        repl_untagged = jax.sharding.NamedSharding(model.mesh, jax.sharding.PartitionSpec())
+        repl_host = repl_untagged.with_memory_kind("pinned_host")
+        shardings = jax.tree.map(lambda _, s=repl_host: s, state_pure)
+        _, params_shardings, _ = nnx.split(shardings.model, nnx.Param, ...)
+        state_pure = jax.device_put(state_pure, shardings)
+
+        step = jax.jit(
+            functools.partial(pre_train.train_step, graphdef, cfg, shardings, params_shardings),
+            in_shardings=(shardings, None),
+            out_shardings=(shardings, None),
+            donate_argnums=(0,),
+        )
+
+        frozen_init = np.asarray(state_pure.model.proj.kernel.get_value()).copy()
+        batch0 = self._make_batch(cfg, overflow=False, offset=0)
+        with jax.set_mesh(model.mesh):
+          state_1, met_1 = step(state_pure, batch0)
+        self.assertFalse(bool(met_1["has_moe_overflow"]))
+        self.assertEqual(int(state_1["optimizer"]["step"].get_value()), 1)
+        np.testing.assert_array_equal(np.asarray(state_1.model.proj.kernel.get_value()), frozen_init)
+        self.assertGreater(float(jnp.max(jnp.abs(state_1.model.lora_delta.get_value()))), 0.0)
+        self.assertEqual(state_1.model.proj.kernel.get_value().sharding.memory_kind, "pinned_host")
+        self.assertEqual(state_1.model.lora_delta.get_value().sharding.memory_kind, "pinned_host")
+
+        pre_rb = _state_checksum(state_1)
+        batch1 = self._make_batch(cfg, overflow=True, offset=1)
+        with jax.set_mesh(model.mesh):
+          state_rb, met_rb = step(state_1, batch1)
+        self.assertEqual(step._cache_size(), 1)  # pylint: disable=protected-access
+        self.assertTrue(bool(met_rb["has_moe_overflow"]))
+        self.assertEqual(int(state_rb["optimizer"]["step"].get_value()), 1)
+        self._assert_state_equal(state_rb, pre_rb)
+        self.assertEqual(state_rb.model.proj.kernel.get_value().sharding.memory_kind, "pinned_host")
+        self.assertEqual(state_rb.model.lora_delta.get_value().sharding.memory_kind, "pinned_host")
 
 
 if __name__ == "__main__":

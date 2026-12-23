@@ -152,7 +152,7 @@ class PyconfigTest(unittest.TestCase):
       os.makedirs(deprecated_models_dir, exist_ok=True)
 
       shutil.copyfile(
-          os.path.join(MAXTEXT_CONFIGS_DIR, "models", "gemma-2b.yml"),
+          os.path.join(MAXTEXT_CONFIGS_DIR, "models", "deprecated", "gemma-2b.yml"),
           os.path.join(deprecated_models_dir, "gemma-2b.yml"),
       )
       shutil.copyfile(

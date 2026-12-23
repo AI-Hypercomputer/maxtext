@@ -37,6 +37,7 @@ from maxtext.utils import max_logging
 from maxtext.utils import max_utils
 from maxtext.utils import maxtext_utils
 from maxtext.utils import elastic_utils
+from maxtext.utils import rampup_batch
 from collections import defaultdict
 
 mldiag, _ = mldiagnostics_modules()
@@ -164,10 +165,12 @@ class MetricLogger:
   # Lazily resolved local CPU device for host-side LR schedule evaluation
   # (_UNSET: not yet queried; None: unavailable or disabled after fallback).
   _host_cpu_device = _UNSET
+  _rampup_stages: tuple[tuple[int, int], ...] = ()
 
   def __init__(self, config, learning_rate_schedule, start_step=0):
     self.writer = max_utils.initialize_summary_writer(config.tensorboard_dir, config.run_name, config.enable_tensorboard)
     self.config = config
+    self._rampup_stages = rampup_batch.get_rampup_stage_schedule(config) if config.enable_rampup_batch_size else ()
     self.metadata = {}
     self.running_gcs_metrics = [] if config.gcs_metrics else None
     self.performance_metric_queue = self.get_performance_metric_queue(config)
@@ -239,13 +242,31 @@ class MetricLogger:
     else:
       self._log_eval_metrics(metrics, step)
 
+  def _is_rampup_step(self, step: int) -> bool:
+    """Returns True when `step` executes with a reduced rampup batch size."""
+    return bool(self._rampup_stages) and 0 <= step < self._rampup_stages[-1][0]
+
+  def _get_rampup_batch_scale(self, step: int) -> float | None:
+    """Returns active-to-target batch ratio for a rampup `step`, or `None` outside rampup."""
+    if not self._rampup_stages or step < 0 or step >= self._rampup_stages[-1][0]:
+      return None
+    for stage_end_step, stage_global_batch_size in self._rampup_stages:
+      if step < stage_end_step:
+        steady_global_batch = (
+            self.config.num_target_devices * self.config.per_device_batch_size * self.config.gradient_accumulation_steps
+        )
+        if steady_global_batch <= 0:
+          return None
+        return stage_global_batch_size / steady_global_batch
+    return None
+
   def _log_training_metrics(self, metrics, step):
     """Handles training-specific metric logging."""
     # Skip logging if in profiler activation/deactivation steps
     # TODO(b/456828037): Switch to subprocess profiling to avoid timing artifacts at boundary steps.
     scalars = metrics["scalar"]
     loss = scalars["learning/loss"]
-    is_rampup = step < self.config.rampup_end_step
+    is_rampup = self._is_rampup_step(step)
     is_metric_hidden_step = self.config.hide_profiler_step_metric and self._is_profiler_boundary_step(step)
 
     # Start building the log parts
@@ -270,10 +291,6 @@ class MetricLogger:
                 f"live slice count: {len(elastic_utils.live_slice_indices(self.config))}",
             ]
         )
-
-    # Add performance metrics only if strictly NOT in rampup phase
-    # TODO(b/452468482): Enable performance metric (TFLOPs, Tokens/s) tracking during batch size rampup.
-    if not is_rampup and not is_metric_hidden_step:
       log_parts.extend(
           [
               f"TFLOP/s/device: {scalars['perf/per_device_tflops_per_sec']:.3f}",
@@ -336,9 +353,10 @@ class MetricLogger:
         f"total_weights={scalars['eval/total_weights']}",
         f"avg_z_loss={scalars.get('eval/avg_z_loss', 0.0):.3f}",
     ]
-    if self.config.num_experts > 1:
+    # Post-training eval (trainers/post_train/hooks.py) does not compute the MoE or MTP eval losses.
+    if self.config.num_experts > 1 and "eval/avg_moe_lb_loss" in scalars:
       log_parts.append(f"avg_moe_lb_loss={scalars['eval/avg_moe_lb_loss']:.3f}")
-    if getattr(self.config, "mtp_num_layers", 0) > 0:
+    if getattr(self.config, "mtp_num_layers", 0) > 0 and "eval/avg_mtp_loss" in scalars:
       log_parts.extend(
           [
               f"avg_mtp_loss={scalars['eval/avg_mtp_loss']:.3f}",
@@ -642,15 +660,16 @@ class MetricLogger:
     metrics["scalar"].update({"perf/step_time_seconds": step_time})
     lr = self._evaluate_learning_rate_on_host(step)
     metrics["scalar"].update({"learning/current_learning_rate": lr})
-    if step >= self.config.rampup_end_step:
-      metrics["scalar"].update({"perf/per_device_tflops": self.metadata[MetadataKey.PER_DEVICE_TFLOPS]})
-      metrics["scalar"].update(
-          {"perf/per_device_tflops_per_sec": (self.metadata[MetadataKey.PER_DEVICE_TFLOPS] / step_time)}
-      )
-      metrics["scalar"].update({"perf/per_device_tokens": self.metadata[MetadataKey.PER_DEVICE_TOKENS]})
-      metrics["scalar"].update(
-          {"perf/per_device_tokens_per_sec": (self.metadata[MetadataKey.PER_DEVICE_TOKENS] / step_time)}
-      )
+    per_device_tflops = self.metadata[MetadataKey.PER_DEVICE_TFLOPS]
+    per_device_tokens = self.metadata[MetadataKey.PER_DEVICE_TOKENS]
+    rampup_scale = self._get_rampup_batch_scale(step)
+    if rampup_scale is not None:
+      per_device_tflops = per_device_tflops * rampup_scale
+      per_device_tokens = per_device_tokens * rampup_scale
+    metrics["scalar"].update({"perf/per_device_tflops": per_device_tflops})
+    metrics["scalar"].update({"perf/per_device_tflops_per_sec": per_device_tflops / step_time})
+    metrics["scalar"].update({"perf/per_device_tokens": per_device_tokens})
+    metrics["scalar"].update({"perf/per_device_tokens_per_sec": per_device_tokens / step_time})
     if self.performance_metric_queue:
       self.performance_metric_queue.put(step_time)
 

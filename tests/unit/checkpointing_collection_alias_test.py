@@ -258,6 +258,27 @@ class TestRestoreAcrossCollections(unittest.TestCase):
 
     np.testing.assert_array_equal(np.asarray(restored["gate_bias"]), np.arange(3, dtype=np.float32))
 
+  def test_train_state_nnx_aux_restores_custom_collection(self):
+    """Train-state checkpoints store non-Param NNX variables under `nnx_aux/model`."""
+    weights = _legacy_weights()
+    gate = weights.pop("gate_bias")
+    root = self._dir + "/train_state_ckpt"
+    context = checkpointing.checkpoint_context.build_context(use_ocdbt=True, use_zarr3=True)
+    with context:
+      checkpointing.ocp.save(
+          root,
+          {"params": {"params": weights}, "nnx_aux": {"model": {"gate_bias": gate}}},
+          checkpointable_name="items",
+          overwrite=True,
+      )
+
+    restored = checkpointing.load_params_from_path(root + "/items", _abstract_for(_PromotedModel), 8).to_pure_dict()
+
+    np.testing.assert_array_equal(np.asarray(restored["gate_bias"]), np.arange(3, dtype=np.float32))
+    np.testing.assert_array_equal(
+        np.asarray(restored["linear"]["kernel"]), np.asarray(_legacy_weights()["linear"]["kernel"])
+    )
+
 
 class TestAliasLegacyCollections(unittest.TestCase):
   """Unit coverage of the rescue itself, where failures name the exact branch."""

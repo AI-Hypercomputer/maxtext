@@ -29,7 +29,7 @@ from flax import nnx
 from flax import struct
 import jax
 import jax.numpy as jnp
-from jaxtyping import Array, Int32, Key, PyTree, UInt32
+from jaxtyping import Array, Key, PyTree, UInt32
 from maxtext.configs import pyconfig
 from maxtext.trainers.diloco import utils as diloco_utils
 from maxtext.utils import diloco_sharding
@@ -42,7 +42,7 @@ Metrics = PyTree
 OptState = optax.OptState
 InnerOptStates = optax.OptState
 PRNGKey = Key[Array, ""] | UInt32[Array, "2"]
-Step = Int32[Array, ""]
+Step = UInt32[Array, ""]
 
 
 class DiLoCoTrainState(struct.PyTreeNode):
@@ -108,8 +108,12 @@ def build_abstract_diloco_state(
   model_params_sharding = model_params_sharding.to_pure_dict()  # pyrefly: ignore[missing-attribute]
   outer_opt_state = jax.eval_shape(outer_optimizer.init, model_params)
 
-  # Create abstract step
-  abstract_step = jax.ShapeDtypeStruct((), jnp.int32)
+  # Create abstract step matching runtime `inner_state.optimizer.step[0]` dtype and replicated sharding.
+  raw_step = getattr(getattr(abstract_state, "optimizer", None), "step", None)
+  step_leaf = raw_step.get_value() if isinstance(raw_step, nnx.Variable) else raw_step
+  step_dtype = getattr(step_leaf, "dtype", jnp.uint32)
+  step_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+  abstract_step = jax.ShapeDtypeStruct((), step_dtype, sharding=step_sharding)
 
   # Build abstract DiLoCo state
   diloco_state = DiLoCoTrainState(
@@ -131,7 +135,7 @@ def build_abstract_diloco_state(
       inner_state=inner_state_shardings,
       params=model_params_sharding,
       outer_opt_state=outer_opt_state_sharding,
-      step=None,  # pyrefly: ignore[bad-argument-type]
+      step=step_sharding,  # pyrefly: ignore[bad-argument-type]
   )
 
   return diloco_state, diloco_state_shardings, inner_state_shardings
@@ -163,7 +167,18 @@ def build_diloco_state(
     outer_params = outer_params.to_pure_dict()  # pyrefly: ignore[missing-attribute]
     outer_opt_state = outer_optimizer.init(outer_params)
     outer_opt_state_sharding = jax.tree_util.tree_map(lambda x: x.sharding, outer_opt_state)
-    step = state.optimizer.step
+    # Unwrap `nnx.OptState` to a bare replicated array so step 0 matches `inner_state.optimizer.step[0]`
+    # and avoids a second XLA compilation on step 1.
+    raw_step = state.optimizer.step
+    step = raw_step.get_value() if isinstance(raw_step, nnx.Variable) else raw_step
+    if mesh is not None and isinstance(step, jax.Array) and not isinstance(step, jax.core.Tracer):
+      # `jit_train_step` expects `step` replicated across `mesh`, matching `inner_state.optimizer.step[0]`.
+      # If `initialize_state()` placed `step` on `SingleDeviceSharding`, `device_put` prevents a step-0
+      # `in_shardings` mismatch or step-1 recompile; when `step` is already replicated on `mesh`, the
+      # sharding check skips `device_put` (which is also a no-op for an identical `NamedSharding`).
+      step_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+      if step.sharding != step_sharding:
+        step = jax.device_put(step, step_sharding)
     return (
         DiLoCoTrainState(inner_state=inner_state, params=outer_params, outer_opt_state=outer_opt_state, step=step),
         outer_opt_state_sharding,
@@ -178,6 +193,8 @@ def build_vanilla_diloco_train_step(
     mesh: jax.sharding.Mesh | None = None,
 ) -> Callable[[DiLoCoTrainState, Batch, PRNGKey], tuple[DiLoCoTrainState, Metrics]]:
   """Convert a local state and train step into vanilla DiLoCo train step."""
+  if config.diloco_sync_period <= 0:
+    raise ValueError(f"diloco_sync_period must be positive, got {config.diloco_sync_period}.")
   outer_optimizer = optax.sgd(
       config.diloco_outer_lr,
       momentum=config.diloco_outer_momentum,
@@ -196,7 +213,7 @@ def build_vanilla_diloco_train_step(
     )
 
     state = jax.lax.cond(
-        new_step % config.diloco_sync_period == 0,
+        (new_step > 0) & (new_step % config.diloco_sync_period == 0),
         lambda s: diloco_utils.synchronize_full_state(s, outer_optimizer, mesh=mesh),
         lambda x: x,
         state,
@@ -222,9 +239,13 @@ def build_streaming_diloco_train_step(
       momentum=config.diloco_outer_momentum,
       nesterov=True,
   )
+  if config.diloco_sync_period <= 0:
+    raise ValueError(f"diloco_sync_period must be positive, got {config.diloco_sync_period}.")
   num_fragments = config.num_diloco_fragments
   steps_between_syncs, period = diloco_utils.get_streaming_schedule(config)
   delay_v = config.num_communication_overlapping_steps
+  if delay_v < 0 or delay_v >= period:
+    raise ValueError(f"num_communication_overlapping_steps ({delay_v}) must be in [0, {period}) for streaming DiLoCo.")
   alpha = config.communication_overlapping_alpha
 
   @drjax.program(placements={"diloco": config.num_diloco_replicas})
@@ -259,8 +280,10 @@ def build_streaming_diloco_train_step(
 
     state = jax.lax.cond(is_sync_step, do_sync, lambda s: s, state)
 
-    # Step 2: Apply the synced parameters (with delay V)
-    is_apply_step = (new_step - delay_v > 0) & ((new_step - delay_v) % steps_between_syncs == 0)
+    # Step 2: Apply the synced parameters (with delay V).
+    # Compare before subtracting because `inner_state.optimizer.step` is `uint32` in Flax NNX,
+    # so `new_step - delay_v` underflows when `new_step < delay_v`.
+    is_apply_step = (new_step > delay_v) & ((new_step - delay_v) % steps_between_syncs == 0)
 
     def do_apply(s):
       frag_idx = ((new_step - delay_v) % period) // steps_between_syncs

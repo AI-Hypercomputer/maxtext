@@ -564,8 +564,8 @@ class GptOssAttentionTest(unittest.TestCase):
         "packing": packing,
     }
     if packing:
-      # Required by configs/types.py when hardware=gpu, packing, and cudnn_flash_te. dataset_type
-      # is left at base.yml's tfds so this combination actually takes the THD packed branch.
+      # Required by configs/types.py when hardware=gpu, packing, and cudnn_flash_te;
+      # max_segments_per_seq >= 2 also selects the THD packed branch for synthetic data.
       cfg_kwargs["max_segments_per_seq"] = 32
     if is_local:
       cfg_kwargs["attention_type"] = "local_sliding"

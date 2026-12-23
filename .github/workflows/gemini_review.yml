@@ -74,7 +74,7 @@ jobs:
         id: 'mint_identity_token'
         if: |-
           ${{ vars.APP_ID }}
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: '${{ vars.APP_ID }}'
           private-key: '${{ secrets.APP_PRIVATE_KEY }}'
@@ -103,6 +103,19 @@ jobs:
             --arg pr "${PULL_REQUEST_NUMBER}" \
             --arg context "${ADDITIONAL_CONTEXT}" \
             '{repository: $repo, pull_request_number: $pr, additional_context: $context}' > .gemini/context.json
+          cat <<'EOF' > .geminiignore
+          .geminiignore
+          !.gemini/context.json
+          !.gemini/review_mode.json
+          !.gemini/review_delta.md
+          !.gemini/previous_threads.json
+          !.gemini/other_findings.json
+          !.agents/
+          .agents/*
+          !.agents/review/
+          .agents/review/*
+          !.agents/review/*.md
+          EOF
         env:
           REPOSITORY: '${{ github.repository }}'
           PULL_REQUEST_NUMBER: '${{ github.event.pull_request.number || github.event.issue.number }}'
@@ -144,6 +157,14 @@ jobs:
           PULL_REQUEST_NUMBER: '${{ github.event.pull_request.number || github.event.issue.number }}'
           REPOSITORY: '${{ github.repository }}'
           ADDITIONAL_CONTEXT: '${{ inputs.additional_context }}'
+          # Counts-only evidence for slow, failed, and timed-out attempts (overrides the "telemetry" settings below).
+          # Gemini CLI appends its telemetry events to this file while it runs, so the file survives a step timeout
+          # that loses stdout and stderr. The telemetry step keeps only counts from it, and the file is never uploaded
+          # because it can hold the system prompt and error messages.
+          GEMINI_TELEMETRY_ENABLED: 'true'
+          GEMINI_TELEMETRY_TARGET: 'local'
+          GEMINI_TELEMETRY_OUTFILE: '${{ runner.temp }}/gemini-cli-telemetry.log'
+          GEMINI_TELEMETRY_LOG_PROMPTS: 'false'
         with: &gemini_with
           gcp_location: '${{ vars.GOOGLE_CLOUD_LOCATION }}'
           gcp_project_id: '${{ vars.GOOGLE_CLOUD_PROJECT }}'
@@ -165,6 +186,18 @@ jobs:
               "telemetry": {
                 "enabled": false,
                 "target": "gcp"
+              },
+              "security": {
+                "environmentVariableRedaction": {
+                  "enabled": true,
+                  "allowed": [
+                    "ISSUE_TITLE",
+                    "ISSUE_BODY",
+                    "PULL_REQUEST_NUMBER",
+                    "REPOSITORY",
+                    "ADDITIONAL_CONTEXT"
+                  ]
+                }
               },
               "mcpServers": {
                 "github": {
@@ -192,16 +225,21 @@ jobs:
                 }
               },
               "tools": {
-                "shell": {
-                  "allowEnv": [
-                    "ISSUE_TITLE",
-                    "ISSUE_BODY",
-                    "PULL_REQUEST_NUMBER",
-                    "REPOSITORY",
-                    "ADDITIONAL_CONTEXT"
-                  ],
-                  "allowCommands": ["cat", "echo", "grep", "head", "tail"]
-                }
+                "core": [
+                  "read_file",
+                  "grep_search",
+                  "glob",
+                  "list_directory"
+                ],
+                "allowed": [
+                  "mcp_github_add_comment_to_pending_review",
+                  "mcp_github_get_commit",
+                  "mcp_github_get_file_contents",
+                  "mcp_github_issue_read",
+                  "mcp_github_pull_request_read",
+                  "mcp_github_pull_request_review_write",
+                  "mcp_github_search_code"
+                ]
               }
             }
           # Not named gemini-review: run-gemini-cli copies its own commands,
@@ -292,6 +330,7 @@ jobs:
           ALREADY_POSTED: '${{ steps.before_retry.outputs.already_posted }}'
           RETRY_OUTCOME: '${{ steps.gemini_pr_review_retry.outcome }}'
           JOB_STATUS: '${{ job.status }}'
+          GEMINI_TELEMETRY_OUTFILE: '${{ runner.temp }}/gemini-cli-telemetry.log'
         run: |-
           python3 .github/scripts/gemini_review_state.py telemetry --output "${RUNNER_TEMP}/gemini-review-telemetry.json"
 
@@ -299,7 +338,7 @@ jobs:
         if: |-
           ${{ always() && steps.telemetry.outcome == 'success' }}
         continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: 'gemini-review-telemetry-${{ github.event.pull_request.number || github.event.issue.number }}-${{ github.run_id }}-${{ github.run_attempt }}'
           path: '${{ runner.temp }}/gemini-review-telemetry.json'

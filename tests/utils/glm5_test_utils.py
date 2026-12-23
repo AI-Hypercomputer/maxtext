@@ -24,7 +24,8 @@ from unittest import mock
 
 import jax
 import jax.numpy as jnp
-from maxtext.m3.configs import glm5_3_flash_config as glm5_config
+from maxtext.m3.models.glm5_3_flash import glm5_config
+from tests.utils import m3_test_utils
 import numpy as np
 
 try:
@@ -45,12 +46,10 @@ MINI_SLICE_DIR = "/dev/shm/hf_mini/glm5_3_flash_5layers"
 
 def _make_cfg(
     num_hidden_layers: int = 7,
-    scan_layers: bool = True,
     dtype: str = "float32",
     weight_dtype: str = "float32",
     index_topk: int = 8,
-    enable_debug_stats: bool = False,
-) -> tuple[glm5_config.Glm5Config, hf_cfg.Glm5NextTextConfig | None]:
+) -> tuple[glm5_config.Glm5ModelConfig, hf_cfg.Glm5NextTextConfig | None]:
   """Constructs aligned JAX and HuggingFace model configurations with mini dimensions."""
   kws = (
       "hidden_size=64 intermediate_size=128 moe_intermediate_size=32"
@@ -60,27 +59,31 @@ def _make_cfg(
       " linear_num_value_heads=4 linear_key_head_dim=16"
       " linear_value_head_dim=16"
   )
-  args = {k: int(v) for k, v in (s.split("=") for s in kws.split())}
+  args: dict[str, Any] = {k: int(v) for k, v in (s.split("=") for s in kws.split())}
   args.update(
       num_hidden_layers=num_hidden_layers,
-      scan_layers=scan_layers,
       index_topk=index_topk,
       kda_implementation="xla",
       vocab_size=256,
-      dtype=dtype,
-      weight_dtype=weight_dtype,
-      enable_debug_stats=enable_debug_stats,
+      compute_dtype=dtype,
+      param_dtype=weight_dtype,
   )
-  c = glm5_config.Glm5Config.mini_config(**args)
-  hf_args = {x: args[x] for x in args if not x.startswith("linear_") and x != "enable_debug_stats"}
+  c = m3_test_utils.tiny_model_config(
+      "glm5.3-flash",
+      first_k_dense_replace=min(3, num_hidden_layers),
+      index_kpool=4,
+      **args,
+  )
+  assert isinstance(c, glm5_config.Glm5ModelConfig)
+  hf_args = {x: args[x] for x in args if not x.startswith("linear_") and x not in ("compute_dtype", "param_dtype")}
   hf_k = (
       "vocab_size pad_token_id num_hidden_layers _attn_implementation "
       "index_kpool linear_num_heads linear_head_dim linear_conv_kernel_dim"
   ).split()
   hf_args.update(zip(hf_k, (256, 0, num_hidden_layers, "eager", 4, 4, 16, 4)))
-  hf_args["mlp_layer_types"] = ["dense"] * 3 + ["sparse"] * (num_hidden_layers - 3)
-  hf_args["layer_types"] = list(c.layer_types)
-  hf_args["indexer_types"] = list(c.indexer_types)
+  hf_args["mlp_layer_types"] = ["dense"] * min(3, num_hidden_layers) + ["sparse"] * max(0, num_hidden_layers - 3)
+  hf_args["layer_types"] = list(c.resolved_layer_types)
+  hf_args["indexer_types"] = list(c.resolved_indexer_types)
   return c, (hf_cfg.Glm5NextTextConfig(**hf_args) if HAS_TORCH else None)
 
 

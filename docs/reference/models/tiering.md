@@ -41,3 +41,21 @@ For each of the TPU platforms listed below, we present a list of optimized model
 \[1\]: Performance results are subject to variations based on system configuration, software versions, and other factors. These benchmarks represent point-in-time measurements under specific conditions.
 
 \[2\]: Some older TFLOPS/s results are impacted by an updated calculation for causal attention ([PR #1988](https://github.com/AI-Hypercomputer/maxtext/pull/1988)), which halves the attention FLOPs. This change particularly affects configurations with large sequence lengths. For more details, please refer to the [performance metrics guide](performance-metrics).
+
+## Deprecated Model Configs
+
+Under the MaxText Model Lifecycle & Deprecation Policy, legacy model YAML
+configs have been moved to `src/maxtext/configs/models/deprecated/`:
+
+- **GPT-3:** `gpt3-52k`, `gpt3-6b`, `gpt3-22b`, `gpt3-175b`
+- **Gemma 1 & 2:** `gemma-2b`, `gemma-7b`, `gemma2-2b`, `gemma2-9b`, `gemma2-27b`
+- **Llama 2 & 3:** `llama2-7b`, `llama2-13b`, `llama2-70b`, `llama3-8b`, `llama3-70b`, `llama3-405b`
+- **Mistral / Mixtral:** `mistral-7b`, `mixtral-8x7b`, `mixtral-8x22b`
+- **DeepSeek V2:** `deepseek2-16b`, `deepseek2-236b`
+- **Qwen 2.5:** `qwen2.5-1.5b`, `qwen2.5-7b`, `qwen2.5-14b`
+
+During Phase 1, passing any of these values to `model_name=<model>` continues to
+work via automatic fallback to `models/deprecated/<model>.yml` and emits a
+`DeprecationWarning`. New workloads should migrate to retained model families
+(`llama3.1`, `llama3.3`, `llama4`, `gemma3`, `gemma4`, `qwen3`, `qwen3.5`,
+`deepseek3`, `deepseek3.2`, `deepseek4`, `gpt-oss`).

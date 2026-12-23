@@ -133,7 +133,7 @@ num_batches: 4
 # and/or async sampling and training.
 train_micro_batch_size: -1
 rollout_micro_batch_size: -1
-max_seq_token_per_tpu: 0  # > 0 packs sequences into rows of this many tokens for training; 0 = one padded row per sequence
+max_seq_tokens_per_device: 0  # > 0 packs sequences into rows of this many tokens for training; 0 = one padded row per sequence
 # Keep `num_test_batches` low so that evaluation runs quickly. It can be
 # increased to a max. of 330 (if batch size is 4).
 num_test_batches: 5  # 200
@@ -333,6 +333,8 @@ logical_axis_rules: [
       ['kv_lora', ['fsdp', 'fsdp_transpose', 'context', 'expert']],
       ['kv_lora', ['fsdp', 'context', 'expert']],
       ["kv_lora_up_proj", []],
+      ['o_lora_up_proj', ['fsdp', 'fsdp_transpose', 'context', 'expert']],
+      ['o_lora_up_proj', ['fsdp', 'context', 'expert']],
 
       # Mixture of Experts (MoE)
       ['activation_batch_moe', ['data', 'fsdp', 'fsdp_transpose', 'expert']],
@@ -366,6 +368,7 @@ logical_axis_rules: [
       ['layers', 'stage'],
       ['diloco', 'diloco'],
       ['engram_dim', ['tensor']],
+      ['engram_vocab', ['fsdp', 'fsdp_transpose', 'context', 'context_usp_ulysses', 'context_autoregressive', 'tensor', 'tensor_sequence', 'expert', 'autoregressive']],
       ['dense_layers', []],
       ['moe_layers', []],
       ['local_layers', []],

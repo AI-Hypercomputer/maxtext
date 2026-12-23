@@ -25,15 +25,14 @@ On a tiny real decoder with one MLP kernel frozen, trained by AdamW:
 - the lowered `fwd_bwd` has one `dot_general` fewer, shaped like the frozen kernel, and none added;
 - `fwd_bwd` returns exactly zero for the frozen kernel, where the reference computes a non-zero gradient;
 - every other gradient, the running sums, each update's gradient norm and the trained weights are
-  bitwise equal: under fsdp, under the deferred data-parallel all-reduce, and on the eager path, which
-  does not cache the mask;
+  bitwise equal under fsdp and under the deferred data-parallel all-reduce;
 - control: a stop that also hits one trainable kernel is caught, and the comparison names that kernel.
 These run in a subprocess with four CPU devices, for the reason given in
 `maxtext_engine_data_parallel_test.py`: a sharded mesh needs more than one device, and the device count is
 fixed before this file is imported.
 
 On a one-layer Qwen3.5 MoE, with the MLPerf RL recipes' own mask, which freezes the router: the same
-comparison through Tunix's router replay payload and loss. It runs on one device, in the pytest process.
+comparison through `train.loss_fn`. It runs on one device, in the pytest process.
 """
 
 import collections
@@ -56,7 +55,6 @@ import jax
 import jax.numpy as jnp
 from maxtext.configs import pyconfig
 from maxtext.models import models
-from maxtext.training_engine import abstract_engine
 from maxtext.training_engine import maxtext_engine
 from maxtext.utils import maxtext_utils
 from tests.utils.test_helpers import get_test_config_path
@@ -133,16 +131,17 @@ def _moe_rig_cfg(**kwargs) -> pyconfig.HyperParameters:
   )
 
 
-def _moe_rig_payload(first_token: int = 10) -> abstract_engine.RLTrainerPayload:
-  """One 8-token row in the completion half, as the sequence-packed batch assembler emits it."""
+def _moe_rig_batch(first_token: int = 10) -> dict[str, jax.Array]:
+  """One 8-token row shaped for `maxtext.trainers.pre_train.train.loss_fn`."""
   token_ids = jnp.arange(8, dtype=jnp.int32)[None, :] + first_token
-  return abstract_engine.RLTrainerPayload(
-      prompt_ids=jnp.zeros((1, 0), dtype=jnp.int32),
-      prompt_mask=jnp.zeros((1, 0), dtype=jnp.int32),
-      completion_ids=token_ids,
-      completion_mask=jnp.ones_like(token_ids),
-      advantages=jnp.zeros((1,), dtype=jnp.float32),
-  )
+  ones = jnp.ones_like(token_ids)
+  return {
+      "inputs": token_ids,
+      "inputs_position": jnp.arange(8, dtype=jnp.int32)[None, :],
+      "inputs_segmentation": ones,
+      "targets": jnp.roll(token_ids, -1, axis=-1),
+      "targets_segmentation": ones.at[:, -1].set(0),
+  }
 
 
 class FrozenGradSubprocessTest(absltest.TestCase):
@@ -335,13 +334,12 @@ def _run(
   return run
 
 
-def _train(stop=None, *, eager: bool = False, steps: int = 2, micro_batches: int = 2, **overrides) -> dict[str, Any]:
+def _train(stop=None, *, steps: int = 2, micro_batches: int = 2, **overrides) -> dict[str, Any]:
   """`_run` on the tiny decoder, with `_stop_frozen_gradients` replaced by `stop` for the whole run, tracing included."""
   with _with_stop(stop):
     cfg = _config(**overrides)
     engine = maxtext_engine.MaxTextTrainingEngine(cfg, mesh=maxtext_utils.get_mesh_from_config(cfg))
-    if not eager:
-      engine.compile(_batch(cfg, 0))
+    engine.compile(_batch(cfg, 0))
     seeds = np.arange(steps * micro_batches).reshape(steps, micro_batches) + 1
     return _run(
         engine,
@@ -351,9 +349,9 @@ def _train(stop=None, *, eager: bool = False, steps: int = 2, micro_batches: int
 
 
 @functools.cache
-def _reference(eager: bool = False, steps: int = 2, mesh: str = "fsdp") -> dict[str, Any]:
+def _reference(steps: int = 2, mesh: str = "fsdp") -> dict[str, Any]:
   """`_train` with nothing stopped, the program before `_stop_frozen_gradients`; cached, as several tests share it."""
-  return _train(_no_stop, eager=eager, steps=steps, **(_DEFERRED if mesh == "deferred" else _FSDP))
+  return _train(_no_stop, steps=steps, **(_DEFERRED if mesh == "deferred" else _FSDP))
 
 
 def _fwd_bwd_dots(stop=None) -> collections.Counter[str]:
@@ -372,8 +370,8 @@ def _fwd_bwd_dots(stop=None) -> collections.Counter[str]:
 def _train_moe_rig(stop=None) -> dict[str, Any]:
   """`_run` on the one-layer Qwen3.5 MoE rig (`_moe_rig_cfg`), with the recipes' router mask.
 
-  Through Tunix's router replay payload and loss, and `compile(None)` as Tunix's `TrainerWorker` calls
-  it, so the kernels compile on the first `fwd_bwd`. Two updates of two micro-batches.
+  Uses the engine's built-in `train.loss_fn` path and `compile(None)` so the kernels compile on
+  the first `fwd_bwd`. Two updates of two micro-batches.
   """
   with _with_stop(stop):
     cfg = _moe_rig_cfg(
@@ -385,12 +383,10 @@ def _train_moe_rig(stop=None) -> dict[str, Any]:
     model = models.Transformer(config=cfg, mesh=mesh, quant=None, model_mode="train", rngs=nnx.Rngs(0))
     with mock.patch.object(maxtext_engine.model_creation_utils, "from_pretrained", return_value=model):
       engine = maxtext_engine.MaxTextTrainingEngine(cfg, mesh=mesh)
-    engine.with_gen_model_input_fn(maxtext_engine.router_replay_gen_model_input_fn)
-    engine.with_loss_fn(maxtext_engine.make_router_replay_loss_fn(cfg), has_aux=True)
     engine.compile(None)
     return _run(
         engine,
-        [[_moe_rig_payload(10), _moe_rig_payload(20)], [_moe_rig_payload(30), _moe_rig_payload(40)]],
+        [[_moe_rig_batch(10), _moe_rig_batch(20)], [_moe_rig_batch(30), _moe_rig_batch(40)]],
         zero_frozen_before_update=stop is _no_stop,
     )
 
@@ -453,12 +449,6 @@ class FrozenGradientTest(_FrozenGradientChecks, _MULTI_DEVICE_BASE):
     self.assertTrue(run["mask_cached"], "the compiled path did not cache the mask")
     self.assertEqual(run["deferred"], mesh == "deferred", "the deferral is not what this case is about")
     self._assert_frozen_gradient_skipped_and_nothing_else_changed(run, _reference(mesh=mesh), _FROZEN)
-
-  def test_eager_path_computes_the_mask_and_stops_the_same_gradient(self):
-    """Without `compile()` the mask is never cached; `_freeze_mask_for` computes it from the parameters."""
-    run = _train(eager=True, steps=1)
-    self.assertFalse(run["mask_cached"], "the mask was cached, so the eager fallback did not run")
-    self._assert_frozen_gradient_skipped_and_nothing_else_changed(run, _reference(eager=True, steps=1), _FROZEN)
 
   def test_control_a_stop_on_a_trainable_kernel_is_caught(self):
     """Control: the same comparison, against a stop that also hits one trainable kernel, fails and names it."""

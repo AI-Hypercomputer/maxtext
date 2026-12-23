@@ -15,6 +15,7 @@
 """Consolidated GLM-5.3-Flash autoregressive language model in m3 format."""
 
 from collections.abc import Sequence
+import contextlib
 import dataclasses
 import math
 from typing import Any, Literal, cast
@@ -22,19 +23,105 @@ import typing
 
 from flax import nnx
 import jax
+from jax.ad_checkpoint import checkpoint_name
 import jax.numpy as jnp
 from jax.sharding import Mesh
 from jax.typing import DTypeLike
+from maxtext.m3.configs.moe_config import MoEConfig
+from maxtext.m3.core import kernels as m3_kernels
+from maxtext.m3.core import moe as m3_moe
+from maxtext.m3.core import remat as m3_core_remat
 from maxtext.m3.core import sharding as m3_sharding
-from maxtext.m3.configs import glm5_3_flash_config as glm5_config
+from maxtext.m3.models.glm5_3_flash.glm5_config import Glm5ModelConfig, MTP_LAYER_INDEX
+import numpy as np
 import optax
+
+# pylint: disable=too-many-positional-arguments,abstract-method,too-many-function-args,no-name-in-module,import-outside-toplevel
+
+
+def _resolve_jnp_dtype(dt: Any) -> jnp.dtype:
+  """Resolves a `DType`, string, or dtype object into a JAX dtype."""
+  name = getattr(dt, "value", dt)
+  if isinstance(name, str):
+    return getattr(jnp, name)
+  return jnp.dtype(name)
+
+
+@dataclasses.dataclass(frozen=True)
+class Glm5Sharding(m3_sharding.Sharding):
+  """Logical-axis sharding rules for GLM-5.3-Flash."""
+
+  fsdp_axis: str = "fsdp"
+  dp_axis: str = "data"
+  ep_axis: str = "expert"
+  tp_axis: str = "tensor"
+  use_tp: bool = False
+  ep_in_batch: bool = False
+  ep_size: int = 1
+
+  @classmethod
+  def from_mesh(cls, mesh: jax.sharding.Mesh) -> "Glm5Sharding":
+    """Constructs Glm5Sharding from a jax.sharding.Mesh inspecting axis names."""
+    axis_names = set(mesh.axis_names)
+    required = {"data", "fsdp", "tensor", "expert"}
+    if not required.issubset(axis_names):
+      raise ValueError(
+          f"Unsupported mesh axis_names {mesh.axis_names}; expected ('data',"
+          f" 'fsdp', 'tensor', 'expert'), missing {required - axis_names}."
+      )
+    for ax in mesh.axis_names:
+      if ax not in required and mesh.shape[ax] > 1:
+        raise NotImplementedError(
+            f"Mesh axis {ax!r} has size {mesh.shape[ax]} > 1, which is not yet" " supported in Glm5Sharding."
+        )
+    use_tp = mesh.shape["tensor"] > 1
+    ep_size = int(mesh.shape["expert"])
+    return cls(use_tp=use_tp, ep_in_batch=ep_size > 1, ep_size=ep_size)
+
+  def map_axis(
+      self,
+      axis: str,
+      tensor_name: str,
+      tensor_type: m3_sharding.TensorType,
+  ) -> m3_sharding.MeshAxes:
+    """Maps a logical axis name to mesh axis names for parameters or activations."""
+    act = tensor_type == m3_sharding.TensorType.ACTIVATION
+    if axis == "batch":
+      if act:
+        if self.ep_in_batch or self.ep_size > 1:
+          return (self.dp_axis, self.fsdp_axis, self.ep_axis)
+        return (self.dp_axis, self.fsdp_axis)
+      return None
+    if axis in {"expert", "experts"}:
+      return None if act else self.ep_axis
+    if axis == "expert_embed":
+      return None if act else self.fsdp_axis
+    if axis in {"embed", "q_lora", "kv_lora"}:
+      if act:
+        return None
+      return (self.fsdp_axis, self.ep_axis) if (self.ep_in_batch or self.ep_size > 1) else self.fsdp_axis
+    if axis in {"vocab", "heads", "kv", "mlp", "expert_mlp"}:
+      return self.tp_axis if self.use_tp else None
+    if axis == "norm" or (axis == "length" and act):
+      return None
+    msg = f"Unknown axis {axis!r} for {tensor_name!r} ({tensor_type})."
+    raise KeyError(msg)
+
+
+def validate_no_packing(decoder_segment_ids: Any) -> None:
+  """Host-side only (np.asarray): raises ValueError if decoder_segment_ids has packed segments (> 1)."""
+  if decoder_segment_ids is None:
+    return
+  if bool((np.asarray(decoder_segment_ids) > 1).any()):
+    msg = f"Packed sequences unsupported (FU-D5): {decoder_segment_ids}."
+    raise ValueError(msg)
 
 
 def _make_lin(dt: DTypeLike, p_dt: DTypeLike, sharding, rngs: nnx.Rngs):
   """Constructs a Linear layer factory closure with sharding metadata."""
 
   def _lin(in_f: int, out_f: int, name: str, axes: tuple[str | None, ...]):
-    km = {"sharding": sharding(name, axes)} if sharding else {}
+    km = m3_sharding.param_metadata(sharding, name, axes) if sharding else {}
     return nnx.Linear(
         in_f,
         out_f,
@@ -100,10 +187,10 @@ class Glm5RMSNormGated(nnx.Module):
     self.param_dtype = param_dtype
     self.sharding = sharding
 
-    spec = sharding("norm", ("norm",)) if sharding else None
+    meta = m3_sharding.param_metadata(sharding, "norm", ("norm",)) if sharding else {}
     self.weight = nnx.Param(
         jnp.ones((hidden_size,), dtype=param_dtype),
-        out_sharding=spec,
+        **meta,
     )
 
   def __call__(self, hidden_states: jax.Array, gate: jax.Array) -> jax.Array:
@@ -146,7 +233,7 @@ class Glm5ShortConv1d(nnx.Module):
     self.param_dtype = param_dtype
     self.sharding = sharding
 
-    spec = sharding("conv1d", ("heads", None, None)) if sharding else None
+    meta = m3_sharding.param_metadata(sharding, "conv1d", ("heads", None, None)) if sharding else {}
     bound = 1.0 / math.sqrt(kernel_size)
     w_init = jax.random.uniform(
         rngs.params(),
@@ -155,7 +242,7 @@ class Glm5ShortConv1d(nnx.Module):
         minval=-bound,
         maxval=bound,
     ).astype(param_dtype)
-    self.weight = nnx.Param(w_init, out_sharding=spec)
+    self.weight = nnx.Param(w_init, **meta)
 
   def __call__(self, x: jax.Array) -> jax.Array:
     """Forward pass for causal depthwise 1D conv + SiLU.
@@ -181,8 +268,8 @@ class Glm5KdaAttention(nnx.Module):
   """Kimi Delta Attention (KDA) layer for GLM-5.3-Flash.
 
   Supports unpacked sequences only (`decoder_segment_ids` entries in `{0, 1}`
-  where `0` is padding and `1` is the single active document, enforced at the
-  config/entry boundary by `validate_no_packing`).
+  where `0` is padding and `1` is the single active document; `Glm5Model`
+  rejects `packing=True`).
 
   `kda_implementation` selects the execution backend with no silent fallback:
   - `"xla"`: Tokamax token-by-token recurrence reference for unit tests.
@@ -192,7 +279,7 @@ class Glm5KdaAttention(nnx.Module):
 
   def __init__(
       self,
-      config: glm5_config.Glm5Config,
+      config: Glm5ModelConfig,
       *,
       sharding: m3_sharding.Sharding | None = None,
       rngs: nnx.Rngs,
@@ -214,8 +301,8 @@ class Glm5KdaAttention(nnx.Module):
     self.head_dim = config.linear_key_head_dim
     self.qkv_dim = self.num_heads * self.head_dim
 
-    self.dtype = getattr(jnp, config.dtype)
-    self.param_dtype = getattr(jnp, config.weight_dtype)
+    self.dtype = _resolve_jnp_dtype(config.compute_dtype)
+    self.param_dtype = _resolve_jnp_dtype(config.param_dtype)
 
     _lin = _make_lin(self.dtype, self.param_dtype, sharding, rngs)
 
@@ -240,8 +327,8 @@ class Glm5KdaAttention(nnx.Module):
     self.f_a_proj = _lin(h, d, "f_a_proj", ("embed", None))
     self.f_b_proj = _lin(d, q, "f_b_proj", (None, "heads"))
 
-    s_h = sharding("A_log", ("heads",)) if sharding else None
-    s_dt = sharding("dt_bias", ("heads",)) if sharding else None
+    m_h = m3_sharding.param_metadata(sharding, "A_log", ("heads",)) if sharding else {}
+    m_dt = m3_sharding.param_metadata(sharding, "dt_bias", ("heads",)) if sharding else {}
     if config.linear_lower_bound is not None:
       a_log_init = jnp.zeros((n,), dtype=jnp.float32)
     else:
@@ -255,7 +342,7 @@ class Glm5KdaAttention(nnx.Module):
       a_log_init = jnp.log(a_init)
     self.A_log = nnx.Param(
         a_log_init,
-        out_sharding=s_h,
+        **m_h,
     )
 
     log_dt = jax.random.uniform(
@@ -267,7 +354,7 @@ class Glm5KdaAttention(nnx.Module):
     )
     dt = jnp.maximum(jnp.exp(log_dt), 1e-4)
     dt_bias_init = (dt + jnp.log(-jnp.expm1(-dt))).astype(jnp.float32)
-    self.dt_bias = nnx.Param(dt_bias_init, out_sharding=s_dt)
+    self.dt_bias = nnx.Param(dt_bias_init, **m_dt)
 
     self.b_proj = _lin(h, n, "b_proj", ("embed", "heads"))
     self.g_a_proj = _lin(h, d, "g_a_proj", ("embed", None))
@@ -306,9 +393,9 @@ class Glm5KdaAttention(nnx.Module):
       hidden_states = jnp.where(mask, hidden_states, 0)
 
     # Q, K, V projections followed by causal depthwise conv1d + SiLU
-    q = self.q_conv1d(self.q_proj(hidden_states))
-    k = self.k_conv1d(self.k_proj(hidden_states))
-    v = self.v_conv1d(self.v_proj(hidden_states))
+    q = self.q_conv1d(checkpoint_name(self.q_proj(hidden_states), "query_proj"))
+    k = self.k_conv1d(checkpoint_name(self.k_proj(hidden_states), "key_proj"))
+    v = self.v_conv1d(checkpoint_name(self.v_proj(hidden_states), "value_proj"))
 
     # Low-rank forget gate & beta
     f = self.f_b_proj(self.f_a_proj(hidden_states))
@@ -333,27 +420,32 @@ class Glm5KdaAttention(nnx.Module):
     # Tokamax KDA
     # Lazy import keeps modeling_glm5_3_flash importable when tokamax<0.0.16 (e.g., GPU/decoupled CI).
     # pylint: disable=g-import-not-at-top,import-outside-toplevel
+    from tokamax import config as tokamax_config
     from tokamax._src.ops.kda import api as tokamax_kda
     # pylint: disable-next=unused-import
     from tokamax._src.ops.kda import pallas_mosaic_tpu as _tokamax_kda_mosaic  # buildcleaner: keep
     # pylint: enable=g-import-not-at-top,import-outside-toplevel
 
     impl = cast(tokamax_kda.Implementation, self.kda_implementation)
+    abs_mesh = jax.sharding.get_abstract_mesh()
+    mesh_platform = getattr(getattr(abs_mesh, "abstract_device", None), "platform", "")
+    is_tpu_cross_compile = not abs_mesh.empty and mesh_platform == "tpu" and jax.default_backend() != "tpu"
 
     def _run_kda(q_arg, k_arg, v_arg, f_arg, beta_arg, a_log_arg, dt_bias_arg):
-      out, _ = tokamax_kda.kimi_delta_attention(
-          query=q_arg,
-          key=k_arg,
-          value=v_arg,
-          gate=f_arg,
-          beta=beta_arg,
-          a_log=a_log_arg,
-          delta_time_bias=dt_bias_arg,
-          use_gate_in_kernel=True,
-          lower_bound=self.config.linear_lower_bound,
-          use_qk_l2norm=False,
-          implementation=impl,
-      )
+      with tokamax_config.cross_compile(True) if is_tpu_cross_compile else contextlib.nullcontext():
+        out, _ = tokamax_kda.kimi_delta_attention(
+            query=q_arg,
+            key=k_arg,
+            value=v_arg,
+            gate=f_arg,
+            beta=beta_arg,
+            a_log=a_log_arg,
+            delta_time_bias=dt_bias_arg,
+            use_gate_in_kernel=True,
+            lower_bound=self.config.linear_lower_bound,
+            use_qk_l2norm=False,
+            implementation=impl,
+        )
       return out
 
     if self.sharding is not None and not jax.sharding.get_abstract_mesh().empty:
@@ -392,7 +484,7 @@ class Glm5KdaAttention(nnx.Module):
     g_low = self.g_a_proj(hidden_states)
     g = self.g_b_proj(g_low).reshape(head_shape)
     normed = self.o_norm(attn_out, g)
-    output = self.o_proj(normed.reshape(b, s, self.qkv_dim))
+    output = checkpoint_name(self.o_proj(normed.reshape(b, s, self.qkv_dim)), "out_proj")
 
     if mask is not None:
       output = jnp.where(mask, output, 0)
@@ -421,8 +513,8 @@ class Glm5RMSNorm(nnx.Module):
       sharding: m3_sharding.Sharding | None = None,
   ):
     self.eps = eps
-    spec = sharding("norm", ("norm",)) if sharding else None
-    self.weight = nnx.Param(jnp.ones((d,), dtype=param_dtype), out_sharding=spec)
+    meta = m3_sharding.param_metadata(sharding, "norm", ("norm",)) if sharding else {}
+    self.weight = nnx.Param(jnp.ones((d,), dtype=param_dtype), **meta)
 
   def __call__(self, x: jax.Array) -> jax.Array:
     in_dt, x32 = x.dtype, x.astype(jnp.float32)
@@ -443,9 +535,10 @@ class Glm5LayerNorm(nnx.Module):
       sharding: m3_sharding.Sharding | None = None,
   ):
     self.eps = eps
-    spec = sharding("norm", ("norm",)) if sharding else None
-    self.weight = nnx.Param(jnp.ones((d,), dtype=param_dtype), out_sharding=spec)
-    self.bias = nnx.Param(jnp.zeros((d,), dtype=param_dtype), out_sharding=spec)
+    w_meta = m3_sharding.param_metadata(sharding, "norm", ("norm",)) if sharding else {}
+    b_meta = m3_sharding.param_metadata(sharding, "norm", ("norm",)) if sharding else {}
+    self.weight = nnx.Param(jnp.ones((d,), dtype=param_dtype), **w_meta)
+    self.bias = nnx.Param(jnp.zeros((d,), dtype=param_dtype), **b_meta)
 
   def __call__(self, x: jax.Array) -> jax.Array:
     in_dt, x32 = x.dtype, x.astype(jnp.float32)
@@ -462,7 +555,7 @@ class Glm5Indexer(nnx.Module):
 
   def __init__(
       self,
-      config: glm5_config.Glm5Config,
+      config: Glm5ModelConfig,
       *,
       sharding: m3_sharding.Sharding | None = None,
       rngs: nnx.Rngs,
@@ -475,8 +568,8 @@ class Glm5Indexer(nnx.Module):
     self.index_kpool = config.index_kpool
     self.index_kpool_always_select_tail = config.index_kpool_always_select_tail
 
-    dt = getattr(jnp, config.dtype)
-    p_dt = getattr(jnp, config.weight_dtype)
+    dt = _resolve_jnp_dtype(config.compute_dtype)
+    p_dt = _resolve_jnp_dtype(config.param_dtype)
     lin = _make_lin(dt, p_dt, sharding, rngs)
 
     self.wq_b = lin(q_rank, n_heads * d, "wq_b", ("q_lora", "heads"))
@@ -490,15 +583,15 @@ class Glm5Indexer(nnx.Module):
     self.weights_proj = lin(h, n_heads, "weights_proj", ("embed", None))
 
     s_ape = (None, None)
-    ape_spec = sharding("index_kpool_compress_ape", s_ape) if sharding else None
+    ape_meta = m3_sharding.param_metadata(sharding, "index_kpool_compress_ape", s_ape) if sharding else {}
     ape_init = jnp.zeros((self.index_kpool, d), dtype=p_dt)
-    self.index_kpool_compress_ape = nnx.Param(ape_init, out_sharding=ape_spec)
+    self.index_kpool_compress_ape = nnx.Param(ape_init, **ape_meta)
 
     s_gate = (None, "embed")
     g_name = "index_kpool_compress_gate"
-    gate_spec = sharding(g_name, s_gate) if sharding else None
+    gate_meta = m3_sharding.param_metadata(sharding, g_name, s_gate) if sharding else {}
     gate_init = jnp.ones((d, h), dtype=p_dt)
-    self.index_kpool_compress_gate = nnx.Param(gate_init, out_sharding=gate_spec)
+    self.index_kpool_compress_gate = nnx.Param(gate_init, **gate_meta)
 
   def __call__(
       self,
@@ -608,7 +701,7 @@ class Glm5DsaMlaAttention(nnx.Module):
 
   def __init__(
       self,
-      config: glm5_config.Glm5Config,
+      config: Glm5ModelConfig,
       layer_idx: int,
       *,
       indexer_type: str,
@@ -620,7 +713,7 @@ class Glm5DsaMlaAttention(nnx.Module):
     self.config, self.layer_idx = config, layer_idx
     self.indexer_type = indexer_type
     self.sharding = sharding
-    if config.qk_rope_head_dim != 0 or config.rope_parameters is not None:
+    if config.qk_rope_head_dim != 0:
       raise ValueError(f"NoPE violation: {config.qk_rope_head_dim=}.")
     ilsf = config.indexer_loss_scaling_factor
     if ilsf != 0.0:
@@ -635,8 +728,8 @@ class Glm5DsaMlaAttention(nnx.Module):
     self.qk_nope_head_dim = qk_dim
     self.v_head_dim = v_dim
 
-    dt = getattr(jnp, config.dtype)
-    p_dt = getattr(jnp, config.weight_dtype)
+    dt = _resolve_jnp_dtype(config.compute_dtype)
+    p_dt = _resolve_jnp_dtype(config.param_dtype)
     lin = _make_lin(dt, p_dt, sharding, rngs)
     eps = config.rms_norm_eps
 
@@ -758,8 +851,7 @@ class Glm5DsaMlaAttention(nnx.Module):
 
     Supports unpacked sequences only (`decoder_segment_ids` entries in `{0, 1}`
     where `0` is padding and `1` is the single active document; packing is
-    rejected by `Glm5Config(packing=False)` (`ValueError` raised in
-    `Glm5Config.__post_init__` when `packing=True`); TODO: add sequence packing
+    rejected by `Glm5Model` when `packing=True`; TODO: add sequence packing
     support).
 
     Args:
@@ -780,12 +872,12 @@ class Glm5DsaMlaAttention(nnx.Module):
 
     q_resid = self.q_a_layernorm(self.q_a_proj(hidden_states))
     q_heads, qk_dim = self.num_heads, self.qk_nope_head_dim
-    q = self.q_b_proj(q_resid).reshape(b, s, q_heads, qk_dim)
+    q = checkpoint_name(self.q_b_proj(q_resid), "query_proj").reshape(b, s, q_heads, qk_dim)
     q = q.transpose(0, 2, 1, 3)
 
     kv_compressed = self.kv_a_proj_with_mqa(hidden_states)
     kv_dim = qk_dim + self.v_head_dim
-    kv = self.kv_b_proj(self.kv_a_layernorm(kv_compressed))
+    kv = checkpoint_name(self.kv_b_proj(self.kv_a_layernorm(kv_compressed)), "kv_proj")
     kv = kv.reshape(b, s, q_heads, kv_dim).transpose(0, 2, 1, 3)
     k, v = jnp.split(kv, [qk_dim], axis=-1)
 
@@ -808,11 +900,11 @@ class Glm5DsaMlaAttention(nnx.Module):
       out = self._call_dense_mask(q, k, v, mask, decoder_segment_ids)
     else:
       raise ValueError(
-          "Unsupported Glm5Config.dsa_attention_implementation:" f" {self.config.dsa_attention_implementation!r}."
+          "Unsupported Glm5ModelConfig.dsa_attention_implementation:" f" {self.config.dsa_attention_implementation!r}."
       )
 
-    out = out.transpose(0, 2, 1, 3).reshape(b, s, -1)
-    out = self.o_proj(out)
+    out = checkpoint_name(out.transpose(0, 2, 1, 3).reshape(b, s, -1), "context")
+    out = checkpoint_name(self.o_proj(out), "out_proj")
     if self.sharding:
       axes = ("batch", "length", "embed")
       out = self.sharding.constrain(out, "mla_out", axes)
@@ -835,7 +927,7 @@ class Glm5MLP(nnx.Module):
 
   def __init__(
       self,
-      config: glm5_config.Glm5Config,
+      config: Glm5ModelConfig,
       intermediate_size: int,
       *,
       rngs: nnx.Rngs,
@@ -844,9 +936,9 @@ class Glm5MLP(nnx.Module):
     self.config = config
     self.hidden_size = h = config.hidden_size
     self.intermediate_size = inter = intermediate_size
-    self.swiglu_limit = config.mlp_clamp_limit
+    self.swiglu_limit = config.swiglu_limit
 
-    dt, p_dt = getattr(jnp, config.dtype), getattr(jnp, config.weight_dtype)
+    dt, p_dt = _resolve_jnp_dtype(config.compute_dtype), _resolve_jnp_dtype(config.param_dtype)
 
     _lin = _make_lin(dt, p_dt, sharding, rngs)
 
@@ -855,9 +947,9 @@ class Glm5MLP(nnx.Module):
     self.down_proj = _lin(inter, h, "down_proj", ("mlp", "embed"))
 
   def __call__(self, x: jax.Array) -> jax.Array:
-    gate = jnp.minimum(self.gate_proj(x), self.swiglu_limit)
-    up = jnp.clip(self.up_proj(x), -self.swiglu_limit, self.swiglu_limit)
-    return self.down_proj(jax.nn.silu(gate) * up)
+    gate = jnp.minimum(checkpoint_name(self.gate_proj(x), "mlpwi_0"), self.swiglu_limit)
+    up = jnp.clip(checkpoint_name(self.up_proj(x), "mlpwi_1"), -self.swiglu_limit, self.swiglu_limit)
+    return checkpoint_name(self.down_proj(jax.nn.silu(gate) * up), "mlpwo")
 
 
 class Glm5TopkRouter(nnx.Module):
@@ -865,7 +957,7 @@ class Glm5TopkRouter(nnx.Module):
 
   def __init__(
       self,
-      config: glm5_config.Glm5Config,
+      config: Glm5ModelConfig,
       *,
       rngs: nnx.Rngs,
       sharding: m3_sharding.Sharding | None = None,
@@ -883,14 +975,15 @@ class Glm5TopkRouter(nnx.Module):
     self.routed_scaling_factor = config.routed_scaling_factor
     self.norm_topk_prob = config.norm_topk_prob
 
-    r_p_dt = getattr(jnp, config.router_param_dtype)
-    w_spec = sharding("router_weight", ("embed", None)) if sharding else None
-    b_spec = sharding("router_bias", (None,)) if sharding else None
+    # Router weights and score-correction bias are always kept in float32.
+    r_p_dt = jnp.float32
+    w_meta = m3_sharding.param_metadata(sharding, "router_weight", ("embed", None)) if sharding else {}
+    b_meta = m3_sharding.param_metadata(sharding, "router_bias", (None,)) if sharding else {}
     w_init = nnx.initializers.normal(0.02)(rngs.params(), (h, e), r_p_dt)
-    self.weight = nnx.Param(w_init, out_sharding=w_spec)
+    self.weight = nnx.Param(w_init, **w_meta)
     self.e_score_correction_bias = Glm5RouterBias(
         jnp.zeros((e,), dtype=r_p_dt),
-        sharding=b_spec,
+        **b_meta,
     )
 
   def __call__(
@@ -933,18 +1026,21 @@ class Glm5TopkRouter(nnx.Module):
 class Glm5Experts(nnx.Module):
   """Collection of expert weights stored as 3D/4D tensors.
 
-  Replicated-EP (expert == 1) global-dispatch jax.lax.ragged_dot reference
-  implementation (when data or fsdp > 1, GSPMD all-gathers the [B*S*K]
-  token-expert indices for global argsort and ragged_dot; expert > 1 is rejected
-  by Glm5Experts and Glm5MoE).
+  Dispatches multi-rank EP (`ep_size > 1`), `fsdp == 1` TPU `tokamax`/`gmm_v2`,
+  and `fsdp == 1` opt-in `MoEExecutor` options (`capacity_factor`,
+  `ragged_buffer_factor`, `use_ragged_sort`) via `MoEExecutor.fused` /
+  `grouped_unsharded_fused`, while keeping `ep_size == 1, fsdp > 1` (and default
+  CPU `ep_size == 1`) on GSPMD `jax.lax.ragged_dot` so `expert_embed='fsdp'`
+  stays sharded without a full-expert weight `all-gather`.
   """
 
   def __init__(
       self,
-      config: glm5_config.Glm5Config,
+      config: Glm5ModelConfig,
       *,
       rngs: nnx.Rngs,
       sharding: m3_sharding.Sharding | None = None,
+      moe: MoEConfig | None = None,
   ):
     if rngs is None:
       raise ValueError("rngs must be provided.")
@@ -954,33 +1050,63 @@ class Glm5Experts(nnx.Module):
     self.hidden_size = h
     self.intermediate_size = inter
     self.num_experts, self.top_k = e, config.num_experts_per_tok
-    self.swiglu_limit = config.mlp_clamp_limit
+    self.swiglu_limit = config.swiglu_limit
     self.sharding = sharding
-    self.ep_axis = sharding.ep_axis if isinstance(sharding, glm5_config.Glm5Sharding) else "expert"
-    if isinstance(sharding, glm5_config.Glm5Sharding) and sharding.ep_size > 1:
-      raise NotImplementedError(
-          f"Glm5Experts expert parallelism ({self.ep_axis}={sharding.ep_size} >"
-          " 1) requires shard_map EP dispatch (follow-up F34)."
-      )
-    mesh = jax.sharding.get_abstract_mesh()
-    if not mesh.empty and self.ep_axis in mesh.shape and mesh.shape[self.ep_axis] > 1:
-      raise NotImplementedError(
-          "Glm5Experts expert parallelism"
-          f" ({self.ep_axis}={mesh.shape[self.ep_axis]} > 1) requires shard_map"
-          " EP dispatch (follow-up F34)."
-      )
+    self.executor = m3_moe.resolve_executor(
+        config,
+        sharding or Glm5Sharding(),
+        moe=moe or MoEConfig(),
+        default_kernel=config.default_moe_kernel(),
+    )
+    self.sparse_matmul = self.executor.kind != "dense"
+    self.ep_axis = sharding.ep_axis if isinstance(sharding, Glm5Sharding) else "expert"
+    if self.executor.kind not in m3_moe.SHARDED_EXECUTOR_KINDS:
+      if isinstance(sharding, Glm5Sharding) and sharding.ep_size > 1:
+        raise NotImplementedError(
+            f"Glm5Experts expert parallelism ({self.ep_axis}={sharding.ep_size} >"
+            " 1) requires shard_map EP dispatch (follow-up F34)."
+        )
+      mesh = jax.sharding.get_abstract_mesh()
+      if not mesh.empty and self.ep_axis in mesh.shape and mesh.shape[self.ep_axis] > 1:
+        raise NotImplementedError(
+            "Glm5Experts expert parallelism"
+            f" ({self.ep_axis}={mesh.shape[self.ep_axis]} > 1) requires shard_map"
+            " EP dispatch (follow-up F34)."
+        )
 
-    p_dt = getattr(jnp, config.weight_dtype)
-    gu_axes = ("expert", "embed", None, "mlp")
-    d_axes = ("expert", "mlp", "embed")
-    gu_spec = sharding("gate_up_proj", gu_axes) if sharding else None
-    d_spec = sharding("down_proj", d_axes) if sharding else None
+    p_dt = _resolve_jnp_dtype(config.param_dtype)
+    gu_axes = ("experts", "expert_embed", None, "expert_mlp")
+    d_axes = ("experts", "expert_mlp", "expert_embed")
+    gu_kw = m3_sharding.param_metadata(sharding, "gate_up_proj", gu_axes) if sharding else {}
+    d_kw = m3_sharding.param_metadata(sharding, "down_proj", d_axes) if sharding else {}
 
     gu_init = nnx.initializers.normal(0.02)(rngs.params(), (e, h, 2, inter), p_dt)
-    self.gate_up_proj = nnx.Param(gu_init, sharding=gu_spec)
+    self.gate_up_proj = nnx.Param(gu_init, **gu_kw)
 
     d_init = nnx.initializers.normal(0.02)(rngs.params(), (e, inter, h), p_dt)
-    self.down_proj = nnx.Param(d_init, out_sharding=d_spec)
+    self.down_proj = nnx.Param(d_init, **d_kw)
+
+  def _resolve_ep_size_and_mesh(
+      self,
+      hidden_states: jax.Array,
+  ) -> tuple[int, Any, jax.sharding.Mesh | jax.sharding.AbstractMesh | None]:
+    """Resolves active/inferred mesh and expert-parallelism size for `hidden_states`."""
+    shd_ep_size = self.sharding.ep_size if isinstance(self.sharding, Glm5Sharding) else 1
+    amb_mesh = jax.sharding.get_abstract_mesh()
+    inferred_mesh = None
+    if amb_mesh.empty:
+      for arr in (hidden_states, self.gate_up_proj[...]):
+        arr_shd = jax.typeof(arr).sharding
+        if isinstance(arr_shd, jax.sharding.NamedSharding) and not arr_shd.mesh.empty:
+          inferred_mesh = arr_shd.mesh
+          break
+    active_mesh = amb_mesh if not amb_mesh.empty else (inferred_mesh.abstract_mesh if inferred_mesh is not None else None)
+    mesh_ep_size = (
+        int(active_mesh.shape[self.ep_axis])
+        if active_mesh is not None and not active_mesh.empty and self.ep_axis in active_mesh.shape
+        else 1
+    )
+    return max(shd_ep_size, mesh_ep_size), active_mesh, inferred_mesh
 
   def __call__(
       self,
@@ -988,66 +1114,214 @@ class Glm5Experts(nnx.Module):
       topk_indices: jax.Array,
       topk_weights: jax.Array,
   ) -> jax.Array:
-    if isinstance(self.sharding, glm5_config.Glm5Sharding) and self.sharding.ep_size > 1:
+    orig_shape = hidden_states.shape
+    dt = hidden_states.dtype
+    gu = self.gate_up_proj[...].astype(dt)
+    d_w = self.down_proj[...].astype(dt)
+    ep_size, active_mesh, inferred_mesh = self._resolve_ep_size_and_mesh(hidden_states)
+    fsdp_ax = self.sharding.fsdp_axis if isinstance(self.sharding, Glm5Sharding) else "fsdp"
+    mesh_fsdp_size = (
+        int(active_mesh.shape[fsdp_ax])
+        if active_mesh is not None and not active_mesh.empty and fsdp_ax in active_mesh.shape
+        else 1
+    )
+    is_tpu_exec = (
+        m3_kernels.is_tpu_mesh(active_mesh)
+        if active_mesh is not None and not active_mesh.empty
+        else (jax.default_backend() == "tpu")
+    )
+    has_exec_opts = (
+        self.executor.capacity_factor > 0.0 or self.executor.ragged_buffer_factor > 0.0 or self.executor.use_ragged_sort
+    )
+    # On FSDP > 1, EP == 1, MoEExecutor (tokamax/gmm_v2) Mosaic kernels inside shard_map cannot preserve
+    # GSPMD FSDP expert-weight sharding without compound sharding, so fall through to GSPMD jax.lax.ragged_dot.
+    use_executor = (
+        self.executor.kind in m3_moe.SHARDED_EXECUTOR_KINDS
+        and (ep_size > 1 or (mesh_fsdp_size == 1 and (is_tpu_exec or has_exec_opts)))
+    ) or (self.executor.kind == "ragged_dot" and mesh_fsdp_size == 1 and has_exec_opts)
+
+    if use_executor:
+      if hidden_states.ndim == 2:
+        x_3d = hidden_states[:, None, :]
+        idx_3d = topk_indices[:, None, :]
+        w_3d = topk_weights[:, None, :].astype(jnp.float32)
+      elif hidden_states.ndim == 3:
+        x_3d = hidden_states
+        idx_3d = topk_indices
+        w_3d = topk_weights.astype(jnp.float32)
+      else:
+        raise ValueError(f"Expected 2D or 3D hidden_states; got {hidden_states.shape}.")
+
+      def _run_with_mesh(mesh_obj: Any) -> jax.Array:
+        exec_cfg = self.executor
+        x_in, w_in, idx_in = x_3d, w_3d, idx_3d
+        reshaped_to_tokens = False
+        batch_ax = m3_kernels.resolve_mesh_axes(mesh_obj, exec_cfg.batch)
+        batch_shards = m3_kernels.mesh_axis_size(mesh_obj, batch_ax)
+        mesh_ep = m3_kernels.mesh_axis_size(mesh_obj, m3_kernels.resolve_mesh_axes(mesh_obj, exec_cfg.experts))
+        if x_in.shape[0] % batch_shards != 0:
+          total_tokens = x_in.shape[0] * x_in.shape[1]
+          if total_tokens % batch_shards == 0:
+            x_in = x_in.reshape(total_tokens, 1, x_in.shape[2])
+            w_in = w_in.reshape(total_tokens, 1, w_in.shape[2])
+            idx_in = idx_in.reshape(total_tokens, 1, idx_in.shape[2])
+            reshaped_to_tokens = True
+          elif mesh_ep == 1:
+            exec_cfg = dataclasses.replace(exec_cfg, batch=None)
+          elif total_tokens % mesh_ep == 0:
+            x_in = x_in.reshape(total_tokens, 1, x_in.shape[2])
+            w_in = w_in.reshape(total_tokens, 1, w_in.shape[2])
+            idx_in = idx_in.reshape(total_tokens, 1, idx_in.shape[2])
+            reshaped_to_tokens = True
+            exec_cfg = dataclasses.replace(exec_cfg, batch=exec_cfg.experts)
+          else:
+            pad_tok = mesh_ep - (total_tokens % mesh_ep)
+            x_in = jnp.pad(x_in.reshape(total_tokens, 1, x_in.shape[2]), ((0, pad_tok), (0, 0), (0, 0)))
+            w_in = jnp.pad(w_in.reshape(total_tokens, 1, w_in.shape[2]), ((0, pad_tok), (0, 0), (0, 0)))
+            idx_in = jnp.pad(
+                idx_in.reshape(total_tokens, 1, idx_in.shape[2]),
+                ((0, pad_tok), (0, 0), (0, 0)),
+                constant_values=-1,
+            )
+            reshaped_to_tokens = True
+            exec_cfg = dataclasses.replace(exec_cfg, batch=exec_cfg.experts)
+        y = exec_cfg.fused(
+            x_in,
+            w_in,
+            idx_in,
+            gu,
+            d_w,
+            swiglu_limit=self.swiglu_limit,
+        )
+        if reshaped_to_tokens:
+          y = y[: x_3d.shape[0] * x_3d.shape[1]].reshape(x_3d.shape)
+        return y
+
+      if inferred_mesh is not None and jax.sharding.get_abstract_mesh().empty:
+        with jax.sharding.use_abstract_mesh(inferred_mesh.abstract_mesh):
+          out_3d = _run_with_mesh(inferred_mesh.abstract_mesh)
+      elif active_mesh is not None and not active_mesh.empty:
+        out_3d = _run_with_mesh(active_mesh)
+      else:
+        out_3d = m3_moe.grouped_unsharded_fused(
+            x_3d,
+            w_3d,
+            idx_3d,
+            gu,
+            d_w,
+            executor=self.executor,
+            swiglu_limit=self.swiglu_limit,
+            is_tpu=is_tpu_exec,
+        )
+      return out_3d.reshape(orig_shape).astype(dt)
+
+    if isinstance(self.sharding, Glm5Sharding) and self.sharding.ep_size > 1:
       raise NotImplementedError(
           f"Glm5Experts.__call__ with {self.ep_axis} > 1 requires shard_map EP"
           f" dispatch (follow-up F34); got ep_size={self.sharding.ep_size}."
       )
-    mesh = None
-    x_shd = jax.typeof(hidden_states).sharding
-    param_shd = jax.typeof(self.gate_up_proj.value).sharding
-    if isinstance(x_shd, jax.sharding.NamedSharding):
-      mesh = x_shd.mesh
-    elif isinstance(param_shd, jax.sharding.NamedSharding):
-      mesh = param_shd.mesh
-    elif not jax.sharding.get_abstract_mesh().empty:
-      mesh = jax.sharding.get_abstract_mesh()
-
-    if mesh is not None and not mesh.empty:
-      if self.ep_axis in mesh.shape and mesh.shape[self.ep_axis] > 1:
+    if active_mesh is not None and not active_mesh.empty:
+      if self.ep_axis in active_mesh.shape and active_mesh.shape[self.ep_axis] > 1:
         raise NotImplementedError(
             f"Glm5Experts.__call__ with {self.ep_axis} > 1 requires shard_map"
             " EP dispatch (follow-up F34); got mesh"
-            f" {self.ep_axis}={mesh.shape[self.ep_axis]}."
+            f" {self.ep_axis}={active_mesh.shape[self.ep_axis]}."
         )
 
-    flat_idx = topk_indices.reshape(-1)
-    flat_w = topk_weights.reshape(-1, 1).astype(jnp.float32)
-    perm = jnp.argsort(flat_idx)
-    sorted_h = hidden_states[perm // self.top_k]
-    inv_perm = jnp.argsort(perm)
-    group_sizes = jnp.bincount(flat_idx, length=self.num_experts)
+    if self.executor.kind == "dense":
+      if hidden_states.ndim == 2:
+        x_3d = hidden_states[:, None, :]
+        idx_3d = topk_indices[:, None, :]
+        w_3d = topk_weights[:, None, :].astype(jnp.float32)
+      elif hidden_states.ndim == 3:
+        x_3d = hidden_states
+        idx_3d = topk_indices
+        w_3d = topk_weights.astype(jnp.float32)
+      else:
+        raise ValueError(f"Expected 2D or 3D hidden_states; got {hidden_states.shape}.")
 
-    dt = hidden_states.dtype
-    gu = self.gate_up_proj[...].astype(dt)
+      if inferred_mesh is not None and jax.sharding.get_abstract_mesh().empty:
+        with jax.sharding.use_abstract_mesh(inferred_mesh.abstract_mesh):
+          out_3d = self.executor.fused(
+              x_3d,
+              w_3d,
+              idx_3d,
+              gu,
+              d_w,
+              swiglu_limit=self.swiglu_limit,
+          )
+      elif active_mesh is not None and not active_mesh.empty:
+        out_3d = self.executor.fused(
+            x_3d,
+            w_3d,
+            idx_3d,
+            gu,
+            d_w,
+            swiglu_limit=self.swiglu_limit,
+        )
+      else:
+        out_3d = m3_moe.grouped_unsharded_fused(
+            x_3d,
+            w_3d,
+            idx_3d,
+            gu,
+            d_w,
+            executor=self.executor,
+            swiglu_limit=self.swiglu_limit,
+        )
+      return out_3d.reshape(orig_shape).astype(dt)
+
+    h_2d = hidden_states.reshape(-1, orig_shape[-1])
+    total_slots = topk_indices.size
+    flat_idx = topk_indices.reshape(total_slots).astype(jnp.int32)
+    is_valid = (flat_idx >= 0) & (flat_idx < self.num_experts)
+    safe_idx = jnp.where(is_valid, flat_idx, 0).astype(jnp.int32)
+    if self.executor.capacity_factor > 0.0:
+      cap = max(1, int(math.ceil((total_slots / self.num_experts) * self.executor.capacity_factor)))
+      is_valid = m3_moe.truncate_slots_by_capacity(safe_idx, is_valid, num_experts=self.num_experts, expert_cap=cap)
+    if self.executor.ragged_buffer_factor > 0.0:
+      buf_cap = max(1, int(math.ceil(total_slots * self.executor.ragged_buffer_factor)))
+      is_valid = m3_moe.truncate_slots_by_buffer(safe_idx, is_valid, num_experts=self.num_experts, buf_cap=buf_cap)
+    bucket = jnp.where(is_valid, safe_idx, self.num_experts)
+    flat_w = jnp.where(is_valid, topk_weights.reshape(total_slots), 0).reshape(total_slots, 1).astype(jnp.float32)
+    perm = jnp.argsort(bucket, stable=True)
+    inv_perm = jnp.argsort(perm)
+    sorted_valid = is_valid[perm][:, None]
+    zero_scalar = jnp.zeros((), dtype=dt)
+    group_sizes = jnp.bincount(safe_idx, weights=is_valid.astype(jnp.int32), length=self.num_experts).astype(jnp.int32)
+    # Keep SparseCore ragged_sort off outside shard_map (FSDP > 1, EP == 1 runs under GSPMD).
+    sorted_h = jnp.where(sorted_valid, h_2d[perm // self.top_k], zero_scalar)
+
+    rdot_prec = jax.lax.Precision.DEFAULT if (is_tpu_exec and dt == jnp.bfloat16) else jax.lax.Precision.HIGHEST
     gate = jax.lax.ragged_dot(
         sorted_h,
         gu[:, :, 0, :],
         group_sizes=group_sizes,
         preferred_element_type=dt,
-        precision=jax.lax.Precision.HIGHEST,
+        precision=rdot_prec,
     )
     up = jax.lax.ragged_dot(
         sorted_h,
         gu[:, :, 1, :],
         group_sizes=group_sizes,
         preferred_element_type=dt,
-        precision=jax.lax.Precision.HIGHEST,
+        precision=rdot_prec,
     )
     gate = jnp.minimum(gate, self.swiglu_limit)
     up = jnp.clip(up, -self.swiglu_limit, self.swiglu_limit)
-    act = jax.nn.silu(gate) * up
-    d_w = self.down_proj[...].astype(dt)
+    act = jnp.where(sorted_valid, jax.nn.silu(gate) * up, zero_scalar)
     sorted_out = jax.lax.ragged_dot(
         act,
         d_w,
         group_sizes=group_sizes,
         preferred_element_type=dt,
-        precision=jax.lax.Precision.HIGHEST,
+        precision=rdot_prec,
     )
-    n = hidden_states.shape[0]
-    weighted = (sorted_out[inv_perm].astype(jnp.float32) * flat_w).reshape(n, self.top_k, -1)
-    return jnp.sum(weighted, axis=1).astype(dt)
+    sorted_out = jnp.where(sorted_valid, sorted_out, zero_scalar)
+    unsorted_out = sorted_out[inv_perm]
+    n = h_2d.shape[0]
+    weighted = (unsorted_out.astype(jnp.float32) * flat_w).reshape(n, self.top_k, -1)
+    return checkpoint_name(jnp.sum(weighted, axis=1).reshape(orig_shape).astype(dt), "moe_routed_output")
 
 
 class Glm5MoE(nnx.Module):
@@ -1055,28 +1329,31 @@ class Glm5MoE(nnx.Module):
 
   def __init__(
       self,
-      config: glm5_config.Glm5Config,
+      config: Glm5ModelConfig,
       *,
       rngs: nnx.Rngs,
       sharding: m3_sharding.Sharding | None = None,
+      moe: MoEConfig | None = None,
   ):
     self.config = config
-    self.ep_axis = sharding.ep_axis if isinstance(sharding, glm5_config.Glm5Sharding) else "expert"
-    if isinstance(sharding, glm5_config.Glm5Sharding) and sharding.ep_size > 1:
-      raise NotImplementedError(
-          f"Glm5MoE expert parallelism ({self.ep_axis}={sharding.ep_size} > 1)"
-          " requires all-to-all dispatch (planned for G8); single-host bringup"
-          f" requires {self.ep_axis}=1."
-      )
-    mesh = jax.sharding.get_abstract_mesh()
-    if not mesh.empty and self.ep_axis in mesh.shape and mesh.shape[self.ep_axis] > 1:
-      raise NotImplementedError(
-          "Glm5MoE expert parallelism"
-          f" ({self.ep_axis}={mesh.shape[self.ep_axis]} > 1) requires"
-          " all-to-all dispatch (planned for G8); single-host bringup requires"
-          f" {self.ep_axis}=1."
-      )
-    self.experts = Glm5Experts(config, rngs=rngs, sharding=sharding)
+    self.ep_axis = sharding.ep_axis if isinstance(sharding, Glm5Sharding) else "expert"
+    kernel = (moe.kernel if moe is not None else None) or config.default_moe_kernel()
+    if kernel == "dense":
+      if isinstance(sharding, Glm5Sharding) and sharding.ep_size > 1:
+        raise NotImplementedError(
+            f"Glm5MoE expert parallelism ({self.ep_axis}={sharding.ep_size} > 1)"
+            " requires all-to-all dispatch (planned for G8); single-host bringup"
+            f" requires {self.ep_axis}=1."
+        )
+      mesh = jax.sharding.get_abstract_mesh()
+      if not mesh.empty and self.ep_axis in mesh.shape and mesh.shape[self.ep_axis] > 1:
+        raise NotImplementedError(
+            "Glm5MoE expert parallelism"
+            f" ({self.ep_axis}={mesh.shape[self.ep_axis]} > 1) requires"
+            " all-to-all dispatch (planned for G8); single-host bringup requires"
+            f" {self.ep_axis}=1."
+        )
+    self.experts = Glm5Experts(config, rngs=rngs, sharding=sharding, moe=moe)
     self.gate = Glm5TopkRouter(config, rngs=rngs, sharding=sharding)
     self.shared_experts = Glm5MLP(
         config,
@@ -1089,12 +1366,11 @@ class Glm5MoE(nnx.Module):
     orig_shape = hidden_states.shape
     h_flat = hidden_states.reshape(-1, orig_shape[-1])
     router_logits, topk_weights, topk_indices, router_probs = self.gate(h_flat)
-    expert_out = self.experts(h_flat, topk_indices, topk_weights)
-    expert_out = expert_out.reshape(orig_shape)
-    shared_out = self.shared_experts(hidden_states)
     topk_reshaped = topk_indices.reshape(orig_shape[:-1] + (self.config.num_experts_per_tok,))
     weights_reshaped = topk_weights.reshape(orig_shape[:-1] + (self.config.num_experts_per_tok,))
     probs_reshaped = router_probs.reshape(orig_shape[:-1] + (self.config.n_routed_experts,))
+    expert_out = self.experts(hidden_states, topk_reshaped, weights_reshaped)
+    shared_out = self.shared_experts(hidden_states)
     return expert_out + shared_out, (
         router_logits,
         topk_reshaped,
@@ -1216,35 +1492,35 @@ class Glm5HyperConnection(nnx.Module):
 
   def __init__(
       self,
-      config: glm5_config.Glm5Config,
+      config: Glm5ModelConfig,
       *,
       rngs: nnx.Rngs,
       sharding: m3_sharding.Sharding | None = None,
   ):
     if rngs is None:
       raise ValueError("rngs must be provided to Glm5HyperConnection.")
-    self.config, self.hc_mult = config, config.mhc_expansion_rate
-    self.hc_sinkhorn_iters = config.mhc_sinkhorn_iters
+    self.config, self.hc_mult = config, config.hc_mult
+    self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
     self.input_norm = Glm5UnweightedRMSNorm(eps=config.rms_norm_eps)
 
-    p_dt = getattr(jnp, config.weight_dtype)
+    p_dt = _resolve_jnp_dtype(config.param_dtype)
     mix = (2 + self.hc_mult) * self.hc_mult
     fn_init = nnx.initializers.normal(0.02)(rngs.params(), (self.hc_mult * config.hidden_size, mix), p_dt)
     self.fn = nnx.Param(
         fn_init,
-        out_sharding=sharding("mhc_fn", ("embed", None)) if sharding else None,
+        **(m3_sharding.param_metadata(sharding, "mhc_fn", ("embed", None)) if sharding else {}),
     )
     self.base = nnx.Param(
         jnp.zeros((mix,), dtype=p_dt),
-        out_sharding=sharding("mhc_base", (None,)) if sharding else None,
+        **(m3_sharding.param_metadata(sharding, "mhc_base", (None,)) if sharding else {}),
     )
     self.scale = nnx.Param(
         jnp.ones((3,), dtype=p_dt),
-        out_sharding=sharding("mhc_scale", (None,)) if sharding else None,
+        **(m3_sharding.param_metadata(sharding, "mhc_scale", (None,)) if sharding else {}),
     )
 
   def __call__(self, hidden_streams: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-    hc, eps = self.hc_mult, self.config.mhc_eps
+    hc, eps = self.hc_mult, self.config.hc_eps
     b, s = hidden_streams.shape[:2]
     flat = self.input_norm(hidden_streams.reshape(b, s, -1).astype(jnp.float32))
     fn_w = self.fn[...].astype(jnp.float32)
@@ -1293,21 +1569,22 @@ class Glm5DecoderLayer(nnx.Module):
 
   def __init__(
       self,
-      config: glm5_config.Glm5Config,
+      config: Glm5ModelConfig,
       layer_idx: int,
       *,
       rngs: nnx.Rngs,
       sharding: m3_sharding.Sharding | None = None,
+      moe: MoEConfig | None = None,
+      enable_debug_stats: bool = False,
   ):
     if not 0 <= layer_idx < config.num_hidden_layers:
       raise ValueError(f"layer_idx {layer_idx} out of range [0, {config.num_hidden_layers}).")
     self.config, self.layer_idx = config, layer_idx
-    if config.layer_types is None or config.indexer_types is None:
-      raise ValueError("config.layer_types and config.indexer_types must not be None.")
-    block_type = config.layer_types[layer_idx]
+    self.enable_debug_stats = enable_debug_stats
+    block_type = config.resolved_layer_types[layer_idx]
     self.block_type = block_type
     self.layer_type = block_type
-    p_dt = getattr(jnp, config.weight_dtype)
+    p_dt = _resolve_jnp_dtype(config.param_dtype)
 
     if block_type == "linear_attention":
       self.self_attn = Glm5KdaAttention(config, sharding=sharding, rngs=rngs)
@@ -1315,7 +1592,7 @@ class Glm5DecoderLayer(nnx.Module):
       self.self_attn = Glm5DsaMlaAttention(
           config,
           layer_idx,
-          indexer_type=config.indexer_types[layer_idx],
+          indexer_type=config.resolved_indexer_types[layer_idx],
           sharding=sharding,
           rngs=rngs,
       )
@@ -1324,7 +1601,7 @@ class Glm5DecoderLayer(nnx.Module):
 
     self.is_moe = layer_idx >= config.first_k_dense_replace
     self.mlp = (
-        Glm5MoE(config, sharding=sharding, rngs=rngs)
+        Glm5MoE(config, sharding=sharding, rngs=rngs, moe=moe)
         if self.is_moe
         else Glm5MLP(config, config.intermediate_size, sharding=sharding, rngs=rngs)
     )
@@ -1347,6 +1624,7 @@ class Glm5DecoderLayer(nnx.Module):
       decoder_segment_ids: jax.Array | None = None,
       *,
       return_aux: bool,
+      enable_debug_stats: bool | None = None,
   ) -> tuple[
       jax.Array,
       jax.Array | None,
@@ -1355,8 +1633,10 @@ class Glm5DecoderLayer(nnx.Module):
       jax.Array | None,
       jax.Array | None,
   ]:
+    hidden_streams = checkpoint_name(hidden_streams, "decoder_layer_input")
     p, c, col = self.attn_hc(hidden_streams)
-    need_indexer = return_aux or self.config.enable_debug_stats
+    debug_stats = self.enable_debug_stats if enable_debug_stats is None else enable_debug_stats
+    need_indexer = return_aux or debug_stats
     if isinstance(self.self_attn, Glm5DsaMlaAttention):
       a_out = self.self_attn(
           self.input_layernorm(col),
@@ -1422,18 +1702,22 @@ class Glm5SuperBlock(nnx.Module):
 
   def __init__(
       self,
-      config: glm5_config.Glm5Config,
+      config: Glm5ModelConfig,
       *,
       rngs: nnx.Rngs,
       sharding: m3_sharding.Sharding | None = None,
+      moe: MoEConfig | None = None,
+      enable_debug_stats: bool = False,
   ):
     self.config = config
+    self.enable_debug_stats = enable_debug_stats
     fk = config.first_k_dense_replace
     # Slots 0..3 correspond to layers fk..fk+3 (1 MLA + 3 KDA, all with MoE).
-    self.slot_0 = Glm5DecoderLayer(config, fk + 0, rngs=rngs, sharding=sharding)
-    self.slot_1 = Glm5DecoderLayer(config, fk + 1, rngs=rngs, sharding=sharding)
-    self.slot_2 = Glm5DecoderLayer(config, fk + 2, rngs=rngs, sharding=sharding)
-    self.slot_3 = Glm5DecoderLayer(config, fk + 3, rngs=rngs, sharding=sharding)
+    slot_kw = {"rngs": rngs, "sharding": sharding, "moe": moe, "enable_debug_stats": enable_debug_stats}
+    self.slot_0 = Glm5DecoderLayer(config, fk + 0, **slot_kw)
+    self.slot_1 = Glm5DecoderLayer(config, fk + 1, **slot_kw)
+    self.slot_2 = Glm5DecoderLayer(config, fk + 2, **slot_kw)
+    self.slot_3 = Glm5DecoderLayer(config, fk + 3, **slot_kw)
 
   def __call__(
       self,
@@ -1444,6 +1728,7 @@ class Glm5SuperBlock(nnx.Module):
       return_router_logits: bool = True,
       *,
       return_aux: bool,
+      enable_debug_stats: bool | None = None,
   ) -> tuple[
       jax.Array,
       jax.Array | None,
@@ -1456,6 +1741,7 @@ class Glm5SuperBlock(nnx.Module):
     num_experts = self.config.n_routed_experts
     top_k = self.config.num_experts_per_tok
     attn_mask = (decoder_segment_ids != 0) if decoder_segment_ids is not None else None
+    debug_stats = self.enable_debug_stats if enable_debug_stats is None else enable_debug_stats
 
     def _call_slot(
         slot: Glm5DecoderLayer,
@@ -1474,6 +1760,7 @@ class Glm5SuperBlock(nnx.Module):
           streams,
           decoder_segment_ids=decoder_segment_ids,
           return_aux=return_aux,
+          enable_debug_stats=debug_stats,
       )
       if r is None or rt is None:
         raise ValueError("Super-block slots must all be MoE with non-None router logits and" " indices.")
@@ -1544,12 +1831,14 @@ class Glm5SuperBlock(nnx.Module):
 
 
 def create_stacked_super_block(
-    config: glm5_config.Glm5Config,
+    config: Glm5ModelConfig,
     num_super_blocks: int,
     *,
     rngs: nnx.Rngs,
     sharding: m3_sharding.Sharding | None = None,
     place_on_devices: bool,
+    moe: MoEConfig | None = None,
+    enable_debug_stats: bool = False,
 ) -> Glm5SuperBlock:
   """Constructs a stacked Glm5SuperBlock with leading dimension num_super_blocks."""
   if num_super_blocks <= 0:
@@ -1557,11 +1846,9 @@ def create_stacked_super_block(
 
   fk, lt, it = (
       config.first_k_dense_replace,
-      config.layer_types,
-      config.indexer_types,
+      config.resolved_layer_types,
+      config.resolved_indexer_types,
   )
-  if lt is None or it is None:
-    raise ValueError(f"layer_types and indexer_types must not be None, got {lt=}, {it=}")
   if fk + 4 * num_super_blocks > config.num_hidden_layers:
     raise ValueError(
         f"Required {fk + 4 * num_super_blocks} layers for {num_super_blocks}"
@@ -1575,11 +1862,13 @@ def create_stacked_super_block(
         raise ValueError(f"Non-periodic schedule at layer {idx}: {lt[idx]!r} / {it[idx]!r}.")
 
   def _init_single(r: nnx.Rngs) -> Glm5SuperBlock:
-    return Glm5SuperBlock(config, rngs=r, sharding=sharding)
+    return Glm5SuperBlock(config, rngs=r, sharding=sharding, moe=moe, enable_debug_stats=enable_debug_stats)
 
   forked_rngs = rngs.split(num_super_blocks)
   stacked_block = nnx.vmap(_init_single, in_axes=0, out_axes=0)(forked_rngs)
   graphdef, state = nnx.split(stacked_block)
+
+  scan_meta = {nnx.PARTITION_NAME: "layers", "param_scan_axis": 0}
 
   def _update_var(path, var):
     if isinstance(var, nnx.Variable):
@@ -1591,7 +1880,7 @@ def create_stacked_super_block(
           raise ValueError(
               "place_on_devices=True requires a non-empty NamedSharding mesh" f" on stacked parameters at {path}."
           )
-        return var
+        return var.replace(**scan_meta)
       orig_spec = orig_sh.spec if isinstance(orig_sh, jax.sharding.NamedSharding) else orig_sh
       if not isinstance(orig_spec, jax.sharding.PartitionSpec):
         raise ValueError(f"Unsupported sharding metadata type at {path}: {type(orig_sh)}")
@@ -1610,8 +1899,8 @@ def create_stacked_super_block(
           )
         new_sh = jax.sharding.NamedSharding(mesh, new_spec)
         placed_val = jax.device_put(raw_val, new_sh)
-        return var.replace(placed_val, out_sharding=new_spec)
-      return var.replace(raw_val, out_sharding=new_spec)
+        return var.replace(placed_val, out_sharding=new_spec, **scan_meta)
+      return var.replace(raw_val, out_sharding=new_spec, **scan_meta)
     return var
 
   updated_state = jax.tree_util.tree_map_with_path(_update_var, state, is_leaf=lambda x: isinstance(x, nnx.Variable))
@@ -1647,6 +1936,7 @@ def scan_super_blocks(
     return_router_logits: bool,
     lb_stats: tuple[jax.Array, jax.Array, jax.Array] | None = None,
     return_aux: bool,
+    enable_debug_stats: bool | None = None,
 ) -> tuple[
     jax.Array,
     list[jax.Array],
@@ -1665,6 +1955,7 @@ def scan_super_blocks(
     )
 
   cfg = super_block.config
+  debug_stats = super_block.enable_debug_stats if enable_debug_stats is None else enable_debug_stats
   num_experts = cfg.n_routed_experts
   cur_lb_init = lb_stats if lb_stats is not None else init_moe_lb_stats(num_experts)
 
@@ -1673,6 +1964,13 @@ def scan_super_blocks(
   if not leaves:
     raise ValueError("super_block has no parameters.")
   num_super_blocks = leaves[0].shape[0]
+  if remat_policy is not None and not callable(remat_policy):
+    raise ValueError(f"remat_policy must be None or callable: {remat_policy!r}.")
+  eff_remat_policy = (
+      m3_core_remat.scan_safe_policy(remat_policy)
+      if (scan_layers and num_super_blocks == 1 and remat_policy is not None)
+      else remat_policy
+  )
 
   def step_fn(carry_in: Any, xs_i: tuple[Any, Any]) -> tuple[Any, Any]:
     p_i, np_i = xs_i
@@ -1689,32 +1987,33 @@ def scan_super_blocks(
     ) = block(
         carry,
         decoder_segment_ids=decoder_segment_ids,
-        remat_policy=remat_policy,
+        remat_policy=eff_remat_policy,
         cur_lb=cur_lb,
         return_router_logits=return_router_logits,
         return_aux=return_aux,
+        enable_debug_stats=debug_stats,
     )
     r_out = block_r_logits if return_router_logits else None
     rt_out = block_r_indices if (return_router_logits or return_aux) else None
-    idx_out = block_idx if (return_aux or cfg.enable_debug_stats) else None
+    idx_out = block_idx if (return_aux or debug_stats) else None
     rw_out = block_r_weights if return_aux else None
     rp_out = block_r_probs if return_aux else None
     carry_out = (carry, cur_lb)
     return carry_out, (r_out, rt_out, idx_out, rw_out, rp_out)
 
-  if remat_policy is not None and not callable(remat_policy):
-    raise ValueError(f"remat_policy must be None or callable: {remat_policy!r}.")
   step_exec = step_fn
   init_carry = (hidden_streams, cur_lb_init)
 
   if scan_layers:
+    with m3_core_remat.trip_count_one_scan_barrier(num_super_blocks == 1 and eff_remat_policy is not None):
+      scan_out = jax.lax.scan(step_exec, init_carry, (params, non_params))
     (final_streams, final_lb), (
         scanned_r,
         scanned_rt,
         scanned_idx,
         scanned_rw,
         scanned_rp,
-    ) = jax.lax.scan(step_exec, init_carry, (params, non_params))
+    ) = scan_out
     all_router_logits = (
         [scanned_r[b, s] for b in range(num_super_blocks) for s in range(4)]
         if (return_router_logits and scanned_r is not None)
@@ -1760,7 +2059,7 @@ def scan_super_blocks(
       if (return_router_logits or return_aux) and rt_step is not None:
         for s in range(4):
           all_router_topk.append(rt_step[s])
-      if (return_aux or cfg.enable_debug_stats) and idx_step is not None:
+      if (return_aux or debug_stats) and idx_step is not None:
         all_idx_list.append(idx_step)
       if return_aux and rw_step is not None:
         for s in range(4):
@@ -1805,21 +2104,22 @@ class Glm5Mtp(nnx.Module):
 
   def __init__(
       self,
-      config: glm5_config.Glm5Config,
+      config: Glm5ModelConfig,
       *,
       sharding: m3_sharding.Sharding | None = None,
       rngs: nnx.Rngs,
+      moe: MoEConfig | None = None,
   ):
     self.config = config
     self.sharding = sharding
     h = config.hidden_size
     eps = config.rms_norm_eps
-    dt = getattr(jnp, config.dtype)
-    p_dt = getattr(jnp, config.weight_dtype)
+    dt = _resolve_jnp_dtype(config.compute_dtype)
+    p_dt = _resolve_jnp_dtype(config.param_dtype)
 
     self.enorm = Glm5RMSNorm(h, eps=eps, param_dtype=p_dt, sharding=sharding)
     self.hnorm = Glm5RMSNorm(h, eps=eps, param_dtype=p_dt, sharding=sharding)
-    eh_meta = {"sharding": sharding("eh_proj", ("embed", None))} if sharding else {}
+    eh_meta = m3_sharding.param_metadata(sharding, "eh_proj", ("embed", None)) if sharding else {}
     self.eh_proj = nnx.Linear(
         2 * h,
         h,
@@ -1833,13 +2133,13 @@ class Glm5Mtp(nnx.Module):
     self.input_layernorm = Glm5RMSNorm(h, eps=eps, param_dtype=p_dt, sharding=sharding)
     self.self_attn = Glm5DsaMlaAttention(
         config,
-        layer_idx=glm5_config.MTP_LAYER_INDEX,
+        layer_idx=MTP_LAYER_INDEX,
         indexer_type=config.mtp_indexer_type,
         sharding=sharding,
         rngs=rngs,
     )
     self.post_attention_layernorm = Glm5RMSNorm(h, eps=eps, param_dtype=p_dt, sharding=sharding)
-    self.mlp = Glm5MoE(config, sharding=sharding, rngs=rngs)
+    self.mlp = Glm5MoE(config, sharding=sharding, rngs=rngs, moe=moe)
     self.shared_head_norm = Glm5RMSNorm(h, eps=eps, param_dtype=p_dt, sharding=sharding)
 
   def __call__(
@@ -1905,7 +2205,7 @@ class Glm5Embedding(nnx.Embed):
 
   def __init__(
       self,
-      config: glm5_config.Glm5Config,
+      config: Glm5ModelConfig,
       *,
       rngs: nnx.Rngs,
       sharding: m3_sharding.Sharding | None = None,
@@ -1915,9 +2215,9 @@ class Glm5Embedding(nnx.Embed):
     super().__init__(
         num_embeddings=config.vocab_size,
         features=config.hidden_size,
-        dtype=getattr(jnp, config.dtype),
-        param_dtype=getattr(jnp, config.weight_dtype),
-        embedding_metadata={"sharding": sharding("embed", ("vocab", "embed"))} if sharding else {},
+        dtype=_resolve_jnp_dtype(config.compute_dtype),
+        param_dtype=_resolve_jnp_dtype(config.param_dtype),
+        embedding_metadata=m3_sharding.param_metadata(sharding, "embed", ("vocab", "embed")) if sharding else {},
         rngs=rngs,
     )
 
@@ -1949,32 +2249,89 @@ class Glm5Model(nnx.Module):
 
   def __init__(
       self,
-      config: glm5_config.Glm5Config,
+      config: Any,
       mesh: Mesh | None = None,
       *,
       rngs: nnx.Rngs,
       sharding: m3_sharding.Sharding | None = None,
       place_on_devices: bool,
+      moe: MoEConfig | None = None,
+      train_cfg: Any = None,
+      scan_layers: bool | None = None,
+      num_vocab_tiling: int | None = None,
+      enable_debug_stats: bool | None = None,
   ):
     if not isinstance(place_on_devices, bool):
       raise TypeError("place_on_devices must be a bool, got" f" {type(place_on_devices).__name__}")
     if rngs is None:
       raise ValueError("rngs must be provided as a non-None nnx.Rngs instance.")
-    self.config = glm5_config.Glm5Config.from_maxtext_config(config)
+    is_model_cfg = isinstance(config, Glm5ModelConfig)
+    if train_cfg is not None:
+      packing, rbur = bool(train_cfg.data.packing), train_cfg.routed_bias_update_rate
+    elif not is_model_cfg:
+      packing, rbur = bool(getattr(config, "packing", False)), getattr(config, "routed_bias_update_rate", 0.0)
+    else:
+      packing, rbur = False, 0.0
+    if packing:
+      raise ValueError("packing=True unsupported for GLM-5.3-Flash (FU-D5).")
+    if rbur != 0.0:
+      raise ValueError(f"routed_bias_update_rate must be 0 (FU-D4): {rbur}.")
+
+    model_cfg = config if is_model_cfg else Glm5ModelConfig.from_config(config)
+    if moe is None:
+      if train_cfg is not None:
+        moe = train_cfg.moe
+      elif not is_model_cfg:
+        m3_moe.validate_moe_config(config, require_moe=True, mesh=mesh)
+        moe = MoEConfig.from_pyconfig(config)
+    default_scan_layers = (
+        train_cfg.transforms.scan_layers
+        if train_cfg is not None
+        else (True if is_model_cfg else bool(getattr(config, "scan_layers", True)))
+    )
+    default_num_vocab_tiling = (
+        train_cfg.num_vocab_tiling
+        if train_cfg is not None
+        else (1 if is_model_cfg else int(getattr(config, "num_vocab_tiling", 1)))
+    )
+    default_enable_debug_stats = False if is_model_cfg else bool(getattr(config, "enable_debug_stats", False))
+
+    self.config = model_cfg
+    self.scan_layers = default_scan_layers if scan_layers is None else bool(scan_layers)
+    self.num_vocab_tiling = default_num_vocab_tiling if num_vocab_tiling is None else int(num_vocab_tiling)
+    if self.num_vocab_tiling < 1:
+      raise ValueError(f"num_vocab_tiling must be >= 1; got {self.num_vocab_tiling}.")
+    self.enable_debug_stats = default_enable_debug_stats if enable_debug_stats is None else bool(enable_debug_stats)
+    resolved_moe = (
+        moe
+        if (moe is not None and moe.kernel is not None)
+        else (moe or MoEConfig()).model_copy(update={"kernel": model_cfg.default_moe_kernel()})
+    )
     self.mesh = mesh
     if sharding is None and mesh is not None:
-      sharding = glm5_config.Glm5Sharding.from_mesh(mesh)
+      sharding = Glm5Sharding.from_mesh(mesh)
     self.sharding = sharding
     self.remat_policy: Any = None
 
     cfg = self.config
     if cfg.first_k_dense_replace < 0 or (cfg.first_k_dense_replace == 0 and cfg.num_hidden_layers > 1):
       raise ValueError("first_k_dense_replace must be >= 1 unless num_hidden_layers == 1.")
-    dt, p_dt = getattr(jnp, cfg.dtype), getattr(jnp, cfg.weight_dtype)
+    dt, p_dt = _resolve_jnp_dtype(cfg.compute_dtype), _resolve_jnp_dtype(cfg.param_dtype)
     self.embed_tokens = Glm5Embedding(cfg, rngs=rngs, sharding=sharding)
 
     num_prefix = min(cfg.num_hidden_layers, cfg.first_k_dense_replace)
-    self.prefix_layers = nnx.List([Glm5DecoderLayer(cfg, i, rngs=rngs, sharding=sharding) for i in range(num_prefix)])
+    layer_kw = {
+        "rngs": rngs,
+        "sharding": sharding,
+        "moe": resolved_moe,
+        "enable_debug_stats": self.enable_debug_stats,
+    }
+    self.prefix_layers = nnx.List(
+        [
+            Glm5DecoderLayer(cfg, i, rngs=rngs, sharding=sharding, enable_debug_stats=self.enable_debug_stats)
+            for i in range(num_prefix)
+        ]
+    )
     rem = cfg.num_hidden_layers - num_prefix
     num_super_blocks, num_suffix = rem // 4, rem % 4
     self.super_block = (
@@ -1984,14 +2341,14 @@ class Glm5Model(nnx.Module):
             rngs=rngs,
             sharding=sharding,
             place_on_devices=place_on_devices,
+            moe=resolved_moe,
+            enable_debug_stats=self.enable_debug_stats,
         )
         if num_super_blocks > 0
         else None
     )
     suffix_start = num_prefix + 4 * num_super_blocks
-    self.suffix_layers = nnx.List(
-        [Glm5DecoderLayer(cfg, suffix_start + i, rngs=rngs, sharding=sharding) for i in range(num_suffix)]
-    )
+    self.suffix_layers = nnx.List([Glm5DecoderLayer(cfg, suffix_start + i, **layer_kw) for i in range(num_suffix)])
 
     self.hc_head = Glm5HyperHead()
     self.norm = Glm5RMSNorm(
@@ -2000,7 +2357,7 @@ class Glm5Model(nnx.Module):
         param_dtype=p_dt,
         sharding=sharding,
     )
-    lm_meta = {"sharding": sharding("lm_head", ("embed", "vocab"))} if sharding else {}
+    lm_meta = m3_sharding.param_metadata(sharding, "lm_head", ("embed", "vocab")) if sharding else {}
     self.lm_head = nnx.Linear(
         cfg.hidden_size,
         cfg.vocab_size,
@@ -2011,7 +2368,11 @@ class Glm5Model(nnx.Module):
         kernel_metadata=lm_meta,
         rngs=rngs,
     )
-    self.mtp = Glm5Mtp(cfg, sharding=sharding, rngs=rngs) if cfg.num_nextn_predict_layers > 0 else None
+    self.mtp = Glm5Mtp(cfg, sharding=sharding, rngs=rngs, moe=resolved_moe) if cfg.num_nextn_predict_layers > 0 else None
+
+  def set_remat(self, remat: Any) -> None:
+    """Updates the per-layer activation checkpointing policy in place."""
+    apply_glm5_remat(self, policy=m3_core_remat.policy_callable(remat))
 
   def forward_with_aux(
       self,
@@ -2043,29 +2404,13 @@ class Glm5Model(nnx.Module):
     _validate_generic_maxtext_kwargs(kwargs)
     del decoder_positions
     x = self.embed_tokens(decoder_input_tokens)
-    hidden_streams = jnp.repeat(x[:, :, None, :], self.config.mhc_expansion_rate, axis=2)
+    hidden_streams = jnp.repeat(x[:, :, None, :], self.config.hc_mult, axis=2)
     if self.sharding is not None:
       hidden_streams = self.sharding.constrain(hidden_streams, "hidden_streams", ("batch", "length", None, "embed"))
     cfg = self.config
-
-    # Synchronize enable_debug_stats to child layers and super_block so model.config
-    # is single source of truth at call time (T40).
-    def _sync_cfg(m):
-      if m.config.enable_debug_stats != cfg.enable_debug_stats:
-        m.config = dataclasses.replace(m.config, enable_debug_stats=cfg.enable_debug_stats)
-
-    for l in self.prefix_layers:
-      _sync_cfg(l)
-    if self.super_block is not None:
-      _sync_cfg(self.super_block)
-      for s in range(4):
-        _sync_cfg(getattr(self.super_block, f"slot_{s}"))
-    for l in self.suffix_layers:
-      _sync_cfg(l)
-
     attention_mask = (decoder_segment_ids != 0) if decoder_segment_ids is not None else None
 
-    keep_debug = bool(cfg.enable_debug_stats)
+    keep_debug = bool(self.enable_debug_stats)
     keep_router_logits = keep_debug
 
     router_logits_list: list[jax.Array] = []
@@ -2091,6 +2436,7 @@ class Glm5Model(nnx.Module):
                   s,
                   decoder_segment_ids=decoder_segment_ids,
                   return_aux=return_aux,
+                  enable_debug_stats=keep_debug,
               ),
               policy=self.remat_policy,
               prevent_cse=True,
@@ -2101,6 +2447,7 @@ class Glm5Model(nnx.Module):
               streams,
               decoder_segment_ids=decoder_segment_ids,
               return_aux=return_aux,
+              enable_debug_stats=keep_debug,
           )
         if idx_topk is not None and cfg.use_indexer:
           dsa_topk_indices_list.append(idx_topk)
@@ -2143,9 +2490,7 @@ class Glm5Model(nnx.Module):
 
     # 2. Super-Blocks (F49 Heterogeneous Slot Alignment)
     if self.super_block is not None:
-      layer_types = cfg.layer_types
-      if layer_types is None:
-        raise ValueError("cfg.layer_types must not be None when super_block is present.")
+      layer_types = cfg.resolved_layer_types
 
       (
           hidden_streams,
@@ -2159,11 +2504,12 @@ class Glm5Model(nnx.Module):
           self.super_block,
           hidden_streams,
           decoder_segment_ids=decoder_segment_ids,
-          scan_layers=cfg.scan_layers,
+          scan_layers=self.scan_layers,
           remat_policy=self.remat_policy,
           return_router_logits=keep_router_logits,
           lb_stats=lb_stats,
           return_aux=return_aux,
+          enable_debug_stats=keep_debug,
       )
 
       if sb_idx is not None and cfg.use_indexer:
@@ -2213,7 +2559,7 @@ class Glm5Model(nnx.Module):
       moe_lb_loss = finalize_moe_lb_loss(lb_stats, cfg.n_routed_experts)
 
     aux: dict[str, Any] = {
-        "router_logits": (tuple(router_logits_list) if cfg.enable_debug_stats else ()),
+        "router_logits": (tuple(router_logits_list) if self.enable_debug_stats else ()),
         "moe_lb_loss": moe_lb_loss,
         "lb_stats": lb_stats,
     }
@@ -2324,18 +2670,16 @@ class Glm5Model(nnx.Module):
       place_on_devices: bool,
       **kwargs: Any,
   ) -> "Glm5Model":
-    """Constructs a Glm5Model from MaxText configuration."""
+    """Constructs a Glm5Model from a `Glm5ModelConfig` or legacy MaxText configuration."""
     if not isinstance(place_on_devices, bool):
       raise TypeError("place_on_devices must be a bool, got" f" {type(place_on_devices).__name__}")
     if rngs is None:
       raise ValueError("rngs must be provided as a non-None nnx.Rngs instance.")
-    if not isinstance(config, glm5_config.Glm5Config) and config.quantization not in (None, ""):
+    if not isinstance(config, Glm5ModelConfig) and getattr(config, "quantization", None) not in (None, ""):
       raise ValueError("Quantization is unsupported for GLM-5.3-Flash:" f" {config.quantization!r}.")
     if quant_mode_str not in (None, "", "train", "serve", "convert"):
       raise ValueError("Runtime quantization is unsupported for GLM-5.3-Flash:" f" {quant_mode_str!r}.")
-    if kwargs:
-      raise TypeError("Unexpected keyword arguments in from_maxtext_config:" f" {sorted(kwargs)!r}.")
-    return cls(config=config, mesh=mesh, rngs=rngs, place_on_devices=place_on_devices)
+    return cls(config=config, mesh=mesh, rngs=rngs, place_on_devices=place_on_devices, **kwargs)
 
 
 Glm5ForCausalLM = Glm5Model
@@ -2346,9 +2690,10 @@ def create_glm5_3_flash_model(
     mesh: Mesh | None = None,
     *,
     rngs: nnx.Rngs,
+    train_cfg: Any = None,
     **kwargs: Any,
 ) -> Glm5Model:
-  """Creates a Glm5Model instance from MaxText config and mesh."""
+  """Creates a Glm5Model instance from a `Glm5ModelConfig` (with optional `train_cfg`) or legacy pyconfig."""
   if "place_on_devices" in kwargs:
     raise TypeError(
         "place_on_devices is fixed to False in create_glm5_3_flash_model;"
@@ -2356,22 +2701,24 @@ def create_glm5_3_flash_model(
         " directly instead."
     )
   if "remat_policy" in kwargs:
-    raise TypeError("remat_policy must be configured via config.remat_policy, not as a" " keyword argument.")
-  if not hasattr(config, "remat_policy"):
-    raise AttributeError("config must define 'remat_policy'.")
-  remat_policy = config.remat_policy
-  if not isinstance(remat_policy, str):
-    raise TypeError(f"remat_policy must be a str, got {type(remat_policy).__name__}.")
-  if remat_policy == "none":
-    policy = None
-  elif remat_policy == "full":
-    policy = jax.checkpoint_policies.nothing_saveable
-  else:
-    raise ValueError(
-        f"Unsupported remat_policy for GLM-5.3-Flash: {remat_policy!r}." " Supported policies: ('none', 'full')."
-    )
-  model = Glm5Model.from_maxtext_config(config, mesh, rngs=rngs, place_on_devices=False, **kwargs)
-  return apply_glm5_remat(model, policy=policy)
+    raise TypeError("remat_policy must be configured via config.remat_policy or train_cfg, not as a keyword argument.")
+  remat_policy: Any = None
+  if train_cfg is not None:
+    remat_policy = train_cfg.transforms.remat_policy.value
+  elif not isinstance(config, Glm5ModelConfig):
+    if not hasattr(config, "remat_policy"):
+      raise AttributeError("config must define 'remat_policy'.")
+    remat_policy = "none" if config.remat_policy is None else config.remat_policy
+  if remat_policy is not None:
+    if not isinstance(remat_policy, str):
+      raise TypeError(f"remat_policy must be a str, got {type(remat_policy).__name__}.")
+    if remat_policy.lower() not in m3_core_remat.REMAT_POLICIES:
+      raise ValueError(
+          f"Unsupported remat_policy for GLM-5.3-Flash: {remat_policy!r}."
+          f" Supported policies: {m3_core_remat.REMAT_POLICIES}."
+      )
+  model = Glm5Model.from_maxtext_config(config, mesh, rngs=rngs, place_on_devices=False, train_cfg=train_cfg, **kwargs)
+  return apply_glm5_remat(model, policy=None)
 
 
 # ============================================================================
@@ -2433,16 +2780,33 @@ def _compute_tiled_cross_entropy(
     logits = model.logits_from_hidden_states_for_vocab_tiling(hidden_states)
     return compute_glm5_cross_entropy_loss(logits, decoder_target_tokens, decoder_target_mask)
 
-  b, s, emb_dim = hidden_states.shape
+  b, s, _ = hidden_states.shape
   total_tokens = b * s
   if total_tokens % num_vocab_tiling != 0:
     raise ValueError(
         f"Batch tokens ({b} * {s} = {total_tokens}) must be divisible by" f" num_vocab_tiling={num_vocab_tiling}."
     )
   tile_size = total_tokens // num_vocab_tiling
-  hidden_tiles = hidden_states.reshape((num_vocab_tiling, tile_size, emb_dim))
-  targets_tiles = jnp.asarray(decoder_target_tokens).reshape((num_vocab_tiling, tile_size))
-  mask_tiles = (jnp.asarray(decoder_target_mask) != 0).astype(jnp.float32).reshape((num_vocab_tiling, tile_size))
+
+  def _to_tiles(x: jax.Array) -> jax.Array:
+    """Splits flattened tokens into strided tiles: tile `t` holds tokens `t, t + T, t + 2T, ...`.
+
+    A contiguous `(T, tile_size)` split moves the batch sharding onto the scanned tile axis: the hidden
+    states are then all-gathered or all-to-all'd once in each of fwd and bwd, and every scan step
+    all-reduces a full global tile of logits across the batch shards. Keeping the batch-major token axis
+    second keeps each tile batch-sharded and the scanned axis unsharded, as long as `tile_size` is a
+    multiple of the batch shard count; otherwise the tiles fall back to gathered hidden states. The
+    cross-entropy sum does not depend on the token order.
+    """
+    return jnp.swapaxes(x.reshape((tile_size, num_vocab_tiling) + x.shape[2:]), 0, 1)
+
+  hidden_tiles = _to_tiles(hidden_states)
+  targets_tiles = _to_tiles(jnp.asarray(decoder_target_tokens))
+  mask_tiles = _to_tiles((jnp.asarray(decoder_target_mask) != 0).astype(jnp.float32))
+  if model.sharding is not None:
+    hidden_tiles = model.sharding.constrain(hidden_tiles, "vocab_tile_hidden", (None, "batch", "embed"))
+    targets_tiles = model.sharding.constrain(targets_tiles, "vocab_tile_tokens", (None, "batch"))
+    mask_tiles = model.sharding.constrain(mask_tiles, "vocab_tile_tokens", (None, "batch"))
 
   total_weights = jnp.sum(mask_tiles).astype(jnp.float32)
 
@@ -2535,7 +2899,7 @@ def compute_glm5_loss(
   seg_ids = jnp.asarray(decoder_segment_ids) if decoder_segment_ids is not None else None
   positions = jnp.asarray(decoder_positions) if decoder_positions is not None else None
 
-  num_vocab_tiling = model.config.num_vocab_tiling
+  num_vocab_tiling = model.num_vocab_tiling
   if num_vocab_tiling > 1:
     out = model.forward_with_aux(
         tokens_arr,
@@ -2624,11 +2988,11 @@ def compute_glm5_loss(
 
     total_loss = (
         ce_loss
-        + jnp.float32(model.config.moe_lb_loss_weight) * moe_lb_loss
+        + jnp.float32(model.config.router_aux_loss_coef) * moe_lb_loss
         + jnp.float32(model.config.mtp_loss_scaling_factor) * mtp_loss
     ).astype(jnp.float32)
   else:
-    total_loss = (ce_loss + jnp.float32(model.config.moe_lb_loss_weight) * moe_lb_loss).astype(jnp.float32)
+    total_loss = (ce_loss + jnp.float32(model.config.router_aux_loss_coef) * moe_lb_loss).astype(jnp.float32)
 
   aux_metrics = {
       "ce_loss": ce_loss,

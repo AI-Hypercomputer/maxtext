@@ -447,6 +447,7 @@ class MingMLA(attention_mla.MLA):
     value = checkpoint_name(value, "value_proj")
 
     out = self.attention_op(query, key, value, decoder_segment_ids, inputs_positions, model_mode, cached_values)
+    out = self._reshard_hybrid_ulysses_out(out, self.out_axis_names, model_mode)
 
     gate = jax.nn.sigmoid(self.g_proj(inputs_q).astype(jnp.float32))  # [B, S, H]
     out = (out.astype(jnp.float32) * gate[..., None]).astype(out.dtype)

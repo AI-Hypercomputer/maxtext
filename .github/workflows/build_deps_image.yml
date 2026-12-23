@@ -106,6 +106,10 @@ permissions:
 jobs:
   build:
     name: Build Dependencies Image
+    if: >-
+      github.repository == 'AI-Hypercomputer/maxtext' &&
+      github.event_name != 'pull_request' &&
+      github.event_name != 'pull_request_target'
     runs-on: linux-x86-n4-16-buildkit
     container: us-docker.pkg.dev/artifact-foundry-prod/docker-3p-trusted/google/cloud-sdk:528.0.0
     # Outer job cap matches GitHub's 6h default; the caller-configurable cap is
@@ -200,6 +204,17 @@ jobs:
           echo "${inspect_out}"
           if ! grep -Eq '^Driver:[[:space:]]+remote$' <<< "${inspect_out}"; then
             echo "::error::Docker Buildx is not using the remote BuildKit builder at tcp://localhost:1234."
+            exit 1
+          fi
+
+      - name: Reject local custom libtpu in build context
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          local_libtpu=(libtpu.so*)
+          if [[ "${#local_libtpu[@]}" -gt 0 ]]; then
+            echo "::error::Unexpected local libtpu.so* file(s) in build context: ${local_libtpu[*]}"
             exit 1
           fi
 

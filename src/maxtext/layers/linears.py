@@ -147,6 +147,24 @@ def _carries_reduction_tag(x) -> bool:
   return bool(spec.reduced or spec.unreduced)
 
 
+def _explicit_axes_from_sharding(out_sharding) -> tuple[str, ...]:
+  mesh = getattr(out_sharding, "mesh", None)
+  if mesh is None:
+    return ()
+  axis_types = getattr(mesh, "axis_types", ())
+  if not axis_types:
+    return ()
+  return tuple(name for name, ax_type in zip(mesh.axis_names, axis_types) if ax_type == jax.sharding.AxisType.Explicit)
+
+
+def _requires_explicit_auto_axes(quant_dot_general) -> bool:
+  """Returns True when `quant_dot_general` returns plain ShapedArrays under EXPLICIT."""
+  if getattr(quant_dot_general, "_requires_explicit_auto_axes", False):
+    return True
+  inner = getattr(quant_dot_general, "to_nnx__module", None)
+  return bool(getattr(inner, "_requires_explicit_auto_axes", False))
+
+
 def _dot_general_in_auto_axes(inputs, kernel, dimension_numbers, precision, out_sharding):
   """`lax.dot_general` traced inside an auto-sharding region.
 
@@ -211,7 +229,7 @@ def _align_bias_with_output(bias: Array, output: Array, shard_mode: ShardMode, d
 # Logical axis a custom rule set maps to every mesh axis the tokens are sharded over when it keeps the dense weights
 # off some of them (cp-as-ep-dense-no-cp, cp-as-ep-dense-fsdp); see `route_dense_weight_grad`.
 DENSE_GRAD_AXIS = "embed_grad"
-_DENSE_EMBED_AXES = ("embed", "embed_attn", "q_lora", "kv_lora")
+_DENSE_EMBED_AXES = ("embed", "embed_attn", "q_lora", "kv_lora", "o_lora_up_proj")
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(1, 2))
@@ -255,12 +273,12 @@ def route_dense_weight_grad(kernel: Array, kernel_axes: tuple[None | str, ...]) 
   GSPMD partitions the unrouted gradient as a reduction+slice over the weight's sharded axes plus an all-reduce of
   the shard over the replicated token axes, which XLA:TPU backend passes fold into a combined full-weight all-reduce
   across all token axes followed by a local slice. Under a rule set that maps `embed_grad` to the token axes, the
-  backward of every kernel with an `embed`, `embed_attn`, `q_lora`, or `kv_lora` dimension instead constrains the
-  gradient to the kernel's axes with that dimension on `embed_grad` (one reduce-scatter over all of the token axes'
-  devices), and then, across an optimization barrier, to the kernel's own sharding (an all-gather of that shard over
-  the axes the weight is replicated on). When no abstract mesh is active (e.g. `with mesh:` in MaxEngine or vLLM),
-  under rules that do not map `embed_grad`, or when the tensor dimension is not divisible by the `embed_grad` shard
-  count, the kernel is returned unchanged.
+  backward of every kernel with an `embed`, `embed_attn`, `q_lora`, `kv_lora`, or `o_lora_up_proj` dimension instead
+  constrains the gradient to the kernel's axes with that dimension on `embed_grad` (one reduce-scatter over all of the
+  token axes' devices), and then, across an optimization barrier, to the kernel's own sharding (an all-gather of that
+  shard over the axes the weight is replicated on). When no abstract mesh is active (e.g. `with mesh:` in MaxEngine or
+  vLLM), under rules that do not map `embed_grad`, or when the tensor dimension is not divisible by the `embed_grad`
+  shard count, the kernel is returned unchanged.
 
   Args:
     kernel: The kernel, as the dot product consumes it.
@@ -303,6 +321,89 @@ def route_dense_weight_grad(kernel: Array, kernel_axes: tuple[None | str, ...]) 
   return _reshard_cotangent(kernel, via, to)
 
 
+def _fp8_fake_quant_forward(
+    inputs, kernel, axis, contract_ind, compute_dtype, precision, out_sharding, act_calibration_method
+):
+  """The rollout's native FP8 matmul: per-output-channel FP8 kernel, FP8 activations per `act_calibration_method`."""
+  # `kernel` is already in compute dtype (DenseGeneral casts unquantized kernels), which is what the
+  # WeightConverter quantizes for the rollout.
+  q_kernel, w_scale = quantizations.quantize_dense_weight_per_channel(kernel, contract_axis=contract_ind[0])
+  return quantizations.native_fp8_dot_general(
+      inputs,
+      q_kernel,
+      w_scale,
+      None,
+      axis,
+      contract_ind,
+      compute_dtype=compute_dtype,
+      precision=precision,
+      out_sharding=out_sharding,
+      act_calibration_method=act_calibration_method,
+  )
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(2, 3, 4, 5, 6, 7))
+def _fp8_fake_quant_dot_general(
+    inputs, kernel, axis, contract_ind, compute_dtype, precision, out_sharding, act_calibration_method
+):
+  """Straight-through FP8 fake quantization of an unquantized kernel (`fp8_dense_fake_quant`).
+
+  The forward pass is the rollout's native FP8 matmul, so trainer logprobs match an FP8 rollout. The backward
+  pass is the transpose of the unquantized `dot_general` (straight-through). The custom VJP keeps the forward
+  pass at one GEMM, instead of also running the unquantized GEMM only to take its gradient.
+  """
+  return _fp8_fake_quant_forward(
+      inputs, kernel, axis, contract_ind, compute_dtype, precision, out_sharding, act_calibration_method
+  )
+
+
+def _fp8_fake_quant_dot_fwd(
+    inputs, kernel, axis, contract_ind, compute_dtype, precision, out_sharding, act_calibration_method
+):
+  """Forward rule of `_fp8_fake_quant_dot_general`: the FP8 matmul, keeping the unquantized operands."""
+  out = _fp8_fake_quant_forward(
+      inputs, kernel, axis, contract_ind, compute_dtype, precision, out_sharding, act_calibration_method
+  )
+  return out, (inputs, kernel)
+
+
+def _fp8_fake_quant_dot_bwd(
+    axis, contract_ind, compute_dtype, precision, out_sharding, act_calibration_method, residuals, out_grad
+):
+  """Backward rule of `_fp8_fake_quant_dot_general`: the transpose of the unquantized dot_general."""
+  del compute_dtype, out_sharding, act_calibration_method
+  inputs, kernel = residuals
+  dimension_numbers = ((axis, contract_ind), ((), ()))
+
+  def dot(lhs, rhs):
+    return lax.dot_general(lhs, rhs, dimension_numbers, precision=precision)
+
+  # Cotangent in the unquantized dot's output dtype; the transposes compute only the two gradient GEMMs.
+  out_grad = out_grad.astype(jnp.result_type(inputs, kernel))
+  (inputs_grad,) = jax.linear_transpose(lambda lhs: dot(lhs, kernel), inputs)(out_grad)
+  (kernel_grad,) = jax.linear_transpose(lambda rhs: dot(inputs, rhs), kernel)(out_grad)
+  return inputs_grad, kernel_grad
+
+
+_fp8_fake_quant_dot_general.defvjp(_fp8_fake_quant_dot_fwd, _fp8_fake_quant_dot_bwd)
+
+
+def _fake_quantize_dense_kernel(kernel, num_contract_axes: int):
+  """Per-output-channel FP8 fake quantization of a kernel whose leading `num_contract_axes` axes are contracted.
+
+  The forward value is the dequantized FP8 weight (one scale per output channel over all contracted axes, as
+  `fp8_dense_per_channel` stores it on the rollout); the gradient passes through to `kernel`.
+  """
+  shape = kernel.shape
+  q_kernel, scale = quantizations.quantize_dense_weight_per_channel(
+      kernel.reshape(math.prod(shape[:num_contract_axes]), -1), contract_axis=0
+  )
+  # The barrier keeps XLA from folding the dtype -> fp8 -> dtype converts into a no-op.
+  q_kernel = jax.lax.optimization_barrier(q_kernel)
+  w_q = dequantize_weight(q_kernel, scale, compute_dtype=kernel.dtype).reshape(shape)
+  return jax.lax.stop_gradient(w_q) + (kernel - jax.lax.stop_gradient(kernel))
+
+
 def _compute_dot_general_nnx(
     inputs,
     kernel,
@@ -318,24 +419,42 @@ def _compute_dot_general_nnx(
     scale_block_size: int | tuple[int, ...] | None = None,
     act_calibration_method: str = "absmax",
     weight_grad_in_kernel_order: bool = False,
+    fp8_fake_quant: bool = False,
 ):
   """Computes a dot_general operation that may be quantized."""
   dot_general = lax.dot_general
   matmul_precision = lax.Precision(matmul_precision)
+  # `inputs` may be a pre-quantized `qwix.QArray` (maybe_quantize_shared_fp8_activations).
+  inputs_ndim = inputs.qvalue.ndim if isinstance(inputs, quantizations.qwix.QArray) else inputs.ndim
+  if out_sharding is not None:
+    out_ndim = (inputs_ndim - len(axis)) + (kernel.ndim - len(contract_ind))
+    out_sharding = truncate_out_sharding(out_sharding, out_ndim)
+
   if quant_dot_general is not None:
     dimension_numbers = ((axis, contract_ind), ((), ()))
-    if not isinstance(quant_dot_general, nnx_wrappers.ToNNX):
-      return quant_dot_general(inputs, kernel, dimension_numbers, precision=None)
-    if initializing:
+    is_to_nnx = isinstance(quant_dot_general, nnx_wrappers.ToNNX)
+    if is_to_nnx and initializing:
       quant_dot_general.lazy_init(inputs, kernel, dimension_numbers, precision=None)
+      return quant_dot_general(inputs, kernel, dimension_numbers, precision=None, mutable=["aqt"])
+    explicit_axes = _explicit_axes_from_sharding(out_sharding) if (not initializing and out_sharding is not None) else ()
+    can_use_auto_axes = (
+        bool(explicit_axes)
+        and _requires_explicit_auto_axes(quant_dot_general)
+        and (not is_to_nnx or not jax.tree_util.tree_leaves(nnx.state(quant_dot_general)))
+    )
+    if can_use_auto_axes:
+
+      def _call_quant_dot(x, k):
+        return quant_dot_general(x, k, dimension_numbers, precision=None)
+
+      # pylint: disable-next=too-many-function-args
+      return jax.sharding.auto_axes(_call_quant_dot, out_sharding=out_sharding, axes=explicit_axes)(inputs, kernel)
+    if not is_to_nnx:
+      return quant_dot_general(inputs, kernel, dimension_numbers, precision=None)
     return quant_dot_general(inputs, kernel, dimension_numbers, precision=None, mutable=["aqt"])
 
   if compute_dtype is None:
-    compute_dtype = inputs.dtype
-
-  if out_sharding is not None:
-    out_ndim = (inputs.ndim - len(axis)) + (kernel.ndim - len(contract_ind))
-    out_sharding = truncate_out_sharding(out_sharding, out_ndim)
+    compute_dtype = inputs.qvalue.dtype if isinstance(inputs, quantizations.qwix.QArray) else inputs.dtype
 
   if (
       native_fp8_compute
@@ -357,6 +476,23 @@ def _compute_dot_general_nnx(
         out_sharding=out_sharding,
         act_calibration_method=act_calibration_method,
     )
+
+  if fp8_fake_quant and not is_fp8_dtype(kernel.dtype) and kernel_scale is None:
+    if len(axis) == 1 and len(contract_ind) == 1:
+      return _fp8_fake_quant_dot_general(
+          inputs,
+          kernel,
+          tuple(axis),
+          tuple(contract_ind),
+          compute_dtype,
+          matmul_precision,
+          out_sharding,
+          act_calibration_method,
+      )
+    # Multi-axis contraction (e.g. `Attention.out` over (heads, head_dim)): native_fp8_dot_general takes one
+    # contracted axis, so the FP8 rollout dequantizes such weights and runs an unquantized matmul. Match it by
+    # fake-quantizing only the weight (straight-through), then fall through to the regular dot_general.
+    kernel = _fake_quantize_dense_kernel(kernel, len(contract_ind))
 
   if kernel_scale is not None or is_fp8_dtype(getattr(kernel, "dtype", None)):
     kernel = dequantize_weight(kernel, kernel_scale, compute_dtype=compute_dtype)
@@ -504,7 +640,11 @@ class DenseGeneral(nnx.Module):
       scale_dtype = weight_quant.scale_dtype
       if block_size is None:
         block_size = weight_quant.block_size
-    if isinstance(quant, quantizations.ServeFp8WeightQuantization) and not is_fp8_dtype(weight_dtype):
+    if (
+        isinstance(quant, quantizations.ServeFp8WeightQuantization)
+        and not is_fp8_dtype(weight_dtype)
+        and not quant.fake_quant
+    ):
       quant = None
 
     self.in_features_shape = canonicalize_tuple(in_features_shape)
@@ -578,6 +718,8 @@ class DenseGeneral(nnx.Module):
         else:
           block_sizes = (block_size[0],) * len(kernel_shape)
         resolved_scale_shape = tuple(d if d < b else d // b for d, b in zip(kernel_shape, block_sizes))
+      elif isinstance(self.quant, quantizations.ServeFp8WeightQuantization) and self.quant.dense_per_channel:
+        resolved_scale_shape = (1,) * len(self.in_features_shape) + self.out_features_shape
       else:
         resolved_scale_shape = ()
 
@@ -721,13 +863,19 @@ class DenseGeneral(nnx.Module):
     Returns:
       The transformed input.
     """
-    inputs = jnp.asarray(inputs, self.dtype)
-    norm_axis = normalize_axes(self.axis, inputs.ndim)
+    if isinstance(inputs, quantizations.qwix.QArray):
+      inputs_shape = inputs.qvalue.shape
+      inputs_ndim = inputs.qvalue.ndim
+    else:
+      inputs = jnp.asarray(inputs, self.dtype)
+      inputs_shape = inputs.shape
+      inputs_ndim = inputs.ndim
+    norm_axis = normalize_axes(self.axis, inputs_ndim)
 
     for i, ax in enumerate(norm_axis):
-      if inputs.shape[ax] != self.in_features_shape[i]:
+      if inputs_shape[ax] != self.in_features_shape[i]:
         raise ValueError(
-            f"Input dimension {inputs.shape[ax]} at axis {ax} "
+            f"Input dimension {inputs_shape[ax]} at axis {ax} "
             f"does not match expected input feature size {self.in_features_shape[i]}"
         )
 
@@ -821,6 +969,7 @@ class DenseGeneral(nnx.Module):
           scale_block_size=self.block_size,
           act_calibration_method=self.quant.act_calibration_method if native_fp8_compute else "absmax",
           weight_grad_in_kernel_order=weight_grad_in_kernel_order,
+          fp8_fake_quant=native_fp8_compute and self.quant.fake_quant,
       )
 
     if self.bias is not None:
@@ -831,6 +980,124 @@ class DenseGeneral(nnx.Module):
       bias = _align_bias_with_output(bias, output, self.shard_mode, self.debug_sharding)
       output += bias
     return output
+
+  def requantize_blockwise_to_per_channel(self) -> bool:
+    """Converts a block-wise FP8 kernel and scale in-place to per-output-channel FP8."""
+    # Only layers that run native_fp8_dot_general (ServeFp8WeightQuantization) benefit; dequantize-only FP8 layers
+    # (quant=None) keep their block-wise precision.
+    if (
+        self.kernel_scale is None
+        or not isinstance(self.quant, quantizations.ServeFp8WeightQuantization)
+        or quantizations.in_serve_mode(self.quant)
+        or len(self.axis) != 1
+    ):
+      return False
+    kernel = _extract_param_value(self.kernel)
+    kernel_scale = _extract_param_value(self.kernel_scale)
+    if not is_fp8_dtype(getattr(kernel, "dtype", None)):
+      return False
+    # A scanned (stacked) kernel has an extra leading layer axis; the contraction axis 0 would then be wrong.
+    if kernel.ndim != len(self.in_features_shape) + len(self.out_features_shape):
+      return False
+    if quantizations.resolve_fp8_scale_scheme(kernel.shape, kernel_scale.shape, 0) != "block_wise":
+      return False
+    q_kernel, per_channel_scale = quantizations.requantize_blockwise_fp8_to_per_channel(
+        kernel, kernel_scale, contract_axis=0
+    )
+    padded_kernel_axes = self.kernel_axes + (None,) * (len(kernel.shape) - len(self.kernel_axes))
+    resolved_scale_axes = tuple(
+        ax if s_dim > 1 else None for ax, s_dim in zip(padded_kernel_axes, per_channel_scale.shape)
+    )
+    # The new `nnx.Param` sharding below is only metadata: also place the arrays. Keep the kernel's
+    # sharding, and shard every non-contracted scale axis like the matching kernel axis (the old
+    # block-wise scale may have been sharded along the contracted axis, which is now 1).
+    kernel_sharding = getattr(kernel, "sharding", None)
+    if isinstance(kernel_sharding, NamedSharding):
+      kernel_spec = tuple(kernel_sharding.spec) + (None,) * (kernel.ndim - len(kernel_sharding.spec))
+      scale_spec = PartitionSpec(*(p if s_dim > 1 else None for p, s_dim in zip(kernel_spec, per_channel_scale.shape)))
+      q_kernel = jax.device_put(q_kernel, kernel_sharding)
+      per_channel_scale = jax.device_put(per_channel_scale, NamedSharding(kernel_sharding.mesh, scale_spec))
+    self.kernel[...] = q_kernel
+    self.scale_axes = resolved_scale_axes
+    self.kernel_scale = nnx.Param(per_channel_scale, sharding=resolved_scale_axes)
+    self.block_size = None
+    return True
+
+
+def _extract_param_value(param):
+  """Extracts the underlying array value from an nnx.Param or State wrapper."""
+  if hasattr(param, "get_value"):
+    val = param.get_value()
+  elif isinstance(param, (dict, nnx.State)) and "value" in param:
+    val = param["value"]
+  else:
+    val = getattr(param, "value", param)
+  if hasattr(val, "value"):
+    val = val.value
+  return val
+
+
+def maybe_quantize_shared_fp8_activations(inputs: Any, modules: Sequence[Any]):
+  """Pre-quantizes `inputs` once into a `qwix.QArray` if all sibling `DenseGeneral`
+  modules use `ServeFp8WeightQuantization` with identical activation quantization settings.
+  """
+  if len(modules) < 2 or isinstance(inputs, quantizations.qwix.QArray):
+    return inputs
+
+  shared_config = None
+  for m in modules:
+    if (
+        not isinstance(m, DenseGeneral)
+        or not isinstance(m.quant, quantizations.ServeFp8WeightQuantization)
+        or quantizations.in_serve_mode(m.quant)
+        or m.kernel_scale is None
+        or len(m.axis) != 1
+    ):
+      return inputs
+    kernel = _extract_param_value(m.kernel)
+    kernel_scale = _extract_param_value(m.kernel_scale)
+    if not is_fp8_dtype(getattr(kernel, "dtype", None)):
+      return inputs
+    norm_axis = normalize_axes(m.axis, inputs.ndim)
+    lhs_axis = norm_axis[0]
+    rhs_axis = 0
+    scheme = quantizations.resolve_fp8_scale_scheme(kernel.shape, kernel_scale.shape, rhs_axis)
+    calib = m.quant.act_calibration_method
+    if quantizations.is_no_act_quantization(calib):
+      # W8A16: nothing to pre-quantize (block-wise scales are rejected in native_fp8_dot_general).
+      return inputs
+    if quantizations.is_static_calibration(calib) or scheme in ("per_tensor", "per_channel"):
+      eff_scheme = "per_channel"
+      rhs_block_size = None
+    else:
+      eff_scheme = "block_wise"
+      rhs_block_size = m.block_size[rhs_axis] if isinstance(m.block_size, (list, tuple)) else m.block_size
+      if rhs_block_size is None:
+        rhs_block_size = kernel.shape[rhs_axis] // kernel_scale.shape[rhs_axis]
+    cfg_key = (lhs_axis, eff_scheme, rhs_block_size, m.dtype, calib)
+    if shared_config is None:
+      shared_config = cfg_key
+    elif shared_config != cfg_key:
+      return inputs
+
+  lhs_axis, eff_scheme, rhs_block_size, compute_dtype, calib = shared_config
+  return quantizations.quantize_fp8_activations(
+      inputs,
+      lhs_axis=lhs_axis,
+      scheme=eff_scheme,
+      rhs_block_size=rhs_block_size,
+      compute_dtype=compute_dtype,
+      act_calibration_method=calib,
+  )
+
+
+def requantize_model_dense_fp8_to_per_channel(model: nnx.Module) -> int:
+  """Converts all block-wise FP8 `DenseGeneral` layers in `model` to per-channel FP8."""
+  count = 0
+  for _, node in nnx.iter_graph(model):
+    if isinstance(node, DenseGeneral) and node.requantize_blockwise_to_per_channel():
+      count += 1
+  return count
 
 
 class Dropout(nnx.Dropout):
@@ -883,6 +1150,7 @@ class MlpBlock(nnx.Module):
       *,
       rngs: nnx.Rngs,
       activations_limit: float | None = None,
+      act_quant_fn: Callable[[Array], Array] | None = None,
   ) -> None:
     """A MlpBlock module.
 
@@ -904,14 +1172,16 @@ class MlpBlock(nnx.Module):
       out_sharding: Named sharding of outputs
       activations_limit: If set, DeepSeek SwiGLU clamp on the pre-activations of a 2-activation GLU:
         the gate (index 0) is clipped above at the limit, the linear branch (index 1) to [-limit, limit].
+      act_quant_fn: If set, applied to the inputs of the up projections and of the down projection (activation
+        quantize -> dequantize round trip of a quantized-GEMM model).
     """
     if activations_limit is not None and len(activations) != 2:
       raise ValueError(f"activations_limit requires a 2-activation GLU, got activations={activations}.")
     self.activations_limit = activations_limit
+    self.act_quant_fn = act_quant_fn
     if is_module_unquantized(config, "mlp"):
       weight_dtype = get_weight_dtype(config, "mlp")
       quant = get_quant(config, "mlp", quant)
-
     self.config = config
     self.mesh = mesh
     self.in_features = in_features
@@ -942,17 +1212,20 @@ class MlpBlock(nnx.Module):
     else:
       self.intermediate_logical = ("activation_batch", "activation_length", "activation_mlp")
 
-    weight_quant = quantizations.get_weight_quant_config(config, "mlp")
+    # The caller resolves `weight_dtype` for its own module name (e.g. "shared_expert"); an unquantized MLP must not
+    # get the "mlp" FP8 weight config back, which would re-enable FP8 kernels and `kernel_scale` leaves.
+    weight_quant = quantizations.get_weight_quant_config(config, "mlp") if is_fp8_dtype(weight_dtype) else None
     block_size = weight_quant.block_size if weight_quant is not None else getattr(config, "weight_block_size", None)
+    self._use_fused_wi = bool(config.fused_mlp)
 
-    if config.fused_mlp:
+    if self._use_fused_wi:
       self.wi = DenseGeneral(
           in_features_shape=in_features,
           out_features_shape=(len(self.activations), self.intermediate_dim),
           dtype=self.dtype,
           weight_dtype=self.weight_dtype,
           kernel_init=self.kernel_init,
-          kernel_axes=("embed", "num_activations", "mlp"),
+          kernel_axes=("embed", None, "mlp"),
           quant=self.quant,
           use_bias=self.use_bias,
           shard_mode=self.config.shard_mode,
@@ -1032,6 +1305,7 @@ class MlpBlock(nnx.Module):
         DecoderBlockType.LLAMA4,
         DecoderBlockType.OLMO3,
         DecoderBlockType.ENVY,
+        DecoderBlockType.MUIR,
     ):
       return functools.partial(normalizations.RMSNorm, num_features=num_features)
     elif self.config.decoder_block == DecoderBlockType.GPT3:
@@ -1063,27 +1337,47 @@ class MlpBlock(nnx.Module):
 
     if self.mlp_layer_norm is not None:
       inputs = self.mlp_layer_norm(inputs)
+    if self.act_quant_fn is not None:
+      inputs = self.act_quant_fn(inputs)
 
     # Iterate over specified MLP input activation functions.
     # e.g. ('relu',) or ('gelu', 'linear') for gated-gelu.
     activations = []
     is_situ_glu = tuple(self.activations) == ("situ_gate", "situ_linear")
-    if cfg.fused_mlp:
-      x = self.wi(inputs, out_sharding=intermediate_sharding)
+    # Batch split constrains the intermediate activations to the caller's (per-microbatch) pspec.
+    use_caller_pspec = intermediate_sharding is not None and getattr(cfg, "enable_batch_split", False)
+    if self._use_fused_wi:
+      wi_out_sharding = intermediate_sharding
+      if wi_out_sharding is not None and len(wi_out_sharding.spec) == len(self.intermediate_logical):
+        spec = tuple(wi_out_sharding.spec)
+        fused_spec = PartitionSpec(*(spec[:2] + (None,) + spec[2:]))
+        wi_out_sharding = NamedSharding(wi_out_sharding.mesh, fused_spec, memory_kind=wi_out_sharding.memory_kind)
+      x = self.wi(inputs, out_sharding=wi_out_sharding)
 
       # Enforce fused activations don't shard on num_activations axis
-      fused_intermediate_logical = self.intermediate_logical[:2] + (None,) + self.intermediate_logical[2:]
-      x = self._maybe_shard_with_logical(x, fused_intermediate_logical)
+      if use_caller_pspec:
+        ispec = tuple(intermediate_sharding.spec)
+        fused_pspec = PartitionSpec(*(ispec[:2] + (None,) + ispec[2:]))
+        x = maybe_shard_with_pspec(x, fused_pspec, self.mesh, cfg.shard_mode, debug_sharding=cfg.debug_sharding)
+      else:
+        fused_intermediate_logical = self.intermediate_logical[:2] + (None,) + self.intermediate_logical[2:]
+        x = self._maybe_shard_with_logical(x, fused_intermediate_logical)
 
       x = checkpoint_name(x, "mlpwi")
       for idx, act_fn in enumerate(self.activations):
-        y = self._clip_glu_input(idx, x[:, :, idx, ...])
+        y = x[:, :, idx, ...]
+        if cfg.activations_in_float32:
+          y = y.astype(jnp.float32)
+        y = self._clip_glu_input(idx, y)
         activations.append(y if is_situ_glu else _convert_to_activation_function(act_fn)(y))
     else:
-      for idx, act_fn in enumerate(self.activations):
+      dense_modules = [
+          getattr(self, "wi" if len(self.activations) == 1 else f"wi_{idx}") for idx in range(len(self.activations))
+      ]
+      shared_inputs = maybe_quantize_shared_fp8_activations(inputs, dense_modules)
+      for idx, (act_fn, module) in enumerate(zip(self.activations, dense_modules)):
         dense_name = "wi" if len(self.activations) == 1 else f"wi_{idx}"
-        module = getattr(self, dense_name)
-        x = module(inputs, out_sharding=intermediate_sharding)
+        x = module(shared_inputs, out_sharding=intermediate_sharding)
         x = checkpoint_name(x, "mlp" + dense_name)
         if cfg.activations_in_float32:
           x = x.astype(jnp.float32)
@@ -1098,11 +1392,111 @@ class MlpBlock(nnx.Module):
       x = functools.reduce(operator.mul, activations).astype(self.dtype)
     # Apply dropout and final dense output projection.
     x = self.dropout(x, deterministic=deterministic)  # Broadcast along length.
-    x = self._maybe_shard_with_logical(x, self.intermediate_logical)
+    if use_caller_pspec:
+      x = maybe_shard_with_pspec(
+          x, intermediate_sharding.spec, self.mesh, cfg.shard_mode, debug_sharding=cfg.debug_sharding
+      )
+    else:
+      x = self._maybe_shard_with_logical(x, self.intermediate_logical)
+    if self.act_quant_fn is not None:
+      x = self.act_quant_fn(x)
     output = self.wo(x, out_sharding=out_sharding)
 
     output = checkpoint_name(output, "mlpwo")
     return output
+
+  def fuse_wi_weights(self) -> bool:
+    """Fuses separate `wi_0`, `wi_1`, ... `DenseGeneral` layers in-place into `self.wi`.
+
+    Leaves the module unchanged (returns False) unless every branch is an unscanned 2D kernel without a stateful
+    quantizer (AQT / Qwix train or convert state) and all branches have the same `kernel_scale` and `bias` layout.
+    """
+    if self._use_fused_wi or len(self.activations) <= 1:
+      return False
+    modules = [getattr(self, f"wi_{idx}", None) for idx in range(len(self.activations))]
+    if any(m is None or quantizations.in_serve_mode(m.quant) or m.quant_dot_general is not None for m in modules):
+      return False
+    kernels = [_extract_param_value(m.kernel) for m in modules]
+    # A scanned (stacked) kernel has an extra layer axis, so the branch axis would land in the wrong place.
+    if any(k.ndim != 2 for k in kernels) or len({k.shape for k in kernels}) != 1:
+      return False
+    scales = [None if m.kernel_scale is None else _extract_param_value(m.kernel_scale) for m in modules]
+    biases = [None if m.bias is None else _extract_param_value(m.bias) for m in modules]
+    for leaves in (scales, biases):
+      if any(x is None for x in leaves):
+        if not all(x is None for x in leaves):
+          return False
+      elif len({x.shape for x in leaves}) != 1:
+        return False
+
+    fused_kernel = stack_mlp_wi_leaves(kernels, is_scale=False)
+    fused_scale = None if scales[0] is None else stack_mlp_wi_leaves(scales, is_scale=True)
+    fused_bias = None if biases[0] is None else stack_mlp_wi_leaves(biases, is_scale=False)
+
+    # Rebuild `wi` from the branches' own settings, without `weight_quant`: it would reset the dtype and a
+    # `block_size` that was cleared after loading (e.g. by `requantize_model_dense_fp8_to_per_channel`).
+    block_size = modules[0].block_size
+    self.wi = DenseGeneral(
+        in_features_shape=self.in_features,
+        out_features_shape=(len(self.activations), self.intermediate_dim),
+        dtype=self.dtype,
+        weight_dtype=modules[0].weight_dtype,
+        kernel_init=lambda *args, **kwargs: fused_kernel,
+        kernel_axes=("embed", None, "mlp"),
+        quant=modules[0].quant,
+        use_bias=fused_bias is not None,
+        shard_mode=self.config.shard_mode,
+        weight_grad_in_kernel_order=self.config.dense_weight_grad_in_kernel_order,
+        matmul_precision=self.config.matmul_precision,
+        mesh=self.mesh,
+        use_two_stage_all_gather=self.config.dense_fsdp_use_two_stage_all_gather,
+        debug_sharding=self.config.debug_sharding,
+        has_scale=fused_scale is not None,
+        scale_dtype=fused_scale.dtype if fused_scale is not None else jnp.float32,
+        block_size=block_size,
+        scale_shape=fused_scale.shape if fused_scale is not None else None,
+        kernel_scale_init=(lambda *args, **kwargs: fused_scale) if fused_scale is not None else None,
+        rngs=nnx.Rngs(params=0),
+    )
+    self.wi.kernel = nnx.Param(fused_kernel, sharding=self.wi.kernel_axes)
+    if fused_scale is not None:
+      padded_kernel_axes = self.wi.kernel_axes + (None,) * (len(fused_kernel.shape) - len(self.wi.kernel_axes))
+      resolved_scale_axes = tuple(ax if s_dim > 1 else None for ax, s_dim in zip(padded_kernel_axes, fused_scale.shape))
+      self.wi.scale_axes = resolved_scale_axes
+      self.wi.kernel_scale = nnx.Param(fused_scale, sharding=resolved_scale_axes)
+    if fused_bias is not None:
+      bias_axes = self.wi.kernel_axes[-len(self.wi.out_features_shape) :]
+      self.wi.bias = nnx.Param(fused_bias, sharding=bias_axes)
+
+    for idx in range(len(self.activations)):
+      delattr(self, f"wi_{idx}")
+    self._use_fused_wi = True
+    return True
+
+
+def stack_mlp_wi_leaves(leaves: Sequence[Any], is_scale: bool) -> Any:
+  """Stacks the per-branch leaves of an unscanned `MlpBlock`'s `wi_0`, `wi_1`, ... into its fused `wi` layout.
+
+  Kernels `(K, N)` -> `(K, B, N)`, biases `(N,)` -> `(B, N)` and block-wise scales `(K/b, N/b)` -> `(K/b, B, N/b)`
+  stack on axis -2. A per-tensor `()` scale becomes `(1, B, 1)` and a 1D `(N,)` scale `(1, B, N)`, so each branch
+  keeps its own scale (one shared scalar would rescale the branch with the smaller scale). Shared by
+  `MlpBlock.fuse_wi_weights` and the WeightConverter's `fuse_mlp` ops so both emit the same shapes.
+  """
+  num_branches = len(leaves)
+  if is_scale and leaves[0].ndim == 0:
+    return jnp.stack(leaves).reshape(1, num_branches, 1)
+  if is_scale and leaves[0].ndim == 1:
+    return jnp.stack(leaves)[None]
+  return jnp.stack(leaves, axis=-2)
+
+
+def fuse_model_mlp_wi(model: nnx.Module) -> int:
+  """Fuses separate `wi_0`/`wi_1` projections into `wi` across all `MlpBlock`s in `model`."""
+  count = 0
+  for _, node in nnx.iter_graph(model):
+    if isinstance(node, MlpBlock) and node.fuse_wi_weights():
+      count += 1
+  return count
 
 
 class DeepSeekV4GroupedLinear(nnx.Module):
@@ -1194,6 +1588,7 @@ class DeepSeekV4GroupedLinear(nnx.Module):
       max_logging.log("linear.py: Moving parameter grouped_linear kernel to device")
       kernel = jax.device_put(kernel, max_utils.device_space())
     kernel = jnp.asarray(kernel, self.dtype)
+    kernel = route_dense_weight_grad(kernel, self.kernel_axes)
 
     # Perform a batched matrix multiplication using einsum with explicit precision.
     # We use jnp.einsum instead of explicitly flattening and using lax.dot_general

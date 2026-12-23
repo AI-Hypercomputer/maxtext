@@ -27,10 +27,15 @@ import jax.extend as jex
 import jax.numpy as jnp
 import numpy as np
 
+from maxtext.common.common_types import UntrainableParam
 from maxtext.configs import pyconfig
+from maxtext.m3.configs.pyconfig_bridge import from_pyconfig, to_pyconfig
+from maxtext.m3.configs.training_config import MeshConfig, TrainingConfig, TransformConfig
 from maxtext.m3.core.sharding import DefaultSharding, create_mesh
 from maxtext.m3.infra import quantization
+from maxtext.m3.models.qwen3.qwen3_config import Qwen3Config
 from maxtext.m3.train import loop
+from tests.utils import m3_test_utils
 from tests.utils.test_helpers import get_test_config_path
 
 
@@ -86,6 +91,63 @@ class TrainLoopTest(absltest.TestCase):
   def test_train_loop_returns_finite_loss(self):
     loss = loop.train_loop(_tiny_config(self.output_dir))
     self.assertTrue(math.isfinite(loss), f"loss={loss}")
+
+  def test_setup_model_builds_the_optimizer_with_the_model(self):
+    config = _tiny_config(self.output_dir)
+    mesh = create_mesh()
+
+    with mock.patch.object(loop, "make_optimizer", wraps=loop.make_optimizer) as make_optimizer:
+      with jax.set_mesh(mesh):
+        model, _ = loop.setup_model(config, mesh)
+
+    make_optimizer.assert_called_once_with(config, model)
+
+  def test_optimizer_leaves_untrainable_weights_alone(self):
+    config = _tiny_config(self.output_dir, opt_type="adamw", adam_weight_decay=0.5, learning_rate=1.0)
+    model = nnx.Dict(kernel=nnx.Param(jnp.ones(2)), fixed=UntrainableParam(jnp.ones(2)))
+
+    optimizer = nnx.Optimizer(model, loop.make_optimizer(config, model), wrt=nnx.Param)
+    optimizer.update(model, jax.tree.map(jnp.zeros_like, nnx.state(model, nnx.Param)))
+
+    np.testing.assert_array_equal(model.fixed[...], jnp.ones(2))
+    self.assertFalse(jnp.array_equal(model.kernel[...], jnp.ones(2)))
+
+  def test_train_loop_with_host_offload_matches_baseline_and_avoids_per_step_traversal(self):
+    base_loss = loop.train_loop(_tiny_config(self.output_dir, dtype="float32", weight_dtype="float32", steps=3))
+    with (
+        mock.patch.object(nnx, "state", wraps=nnx.state) as state_spy,
+        mock.patch.object(nnx.graphlib, "flatten", wraps=nnx.graphlib.flatten) as flatten_spy,
+    ):
+      offload_loss_2 = loop.train_loop(
+          _tiny_config(
+              self.output_dir,
+              dtype="float32",
+              weight_dtype="float32",
+              steps=2,
+              optimizer_memory_host_offload="true",
+              parameter_memory_host_offload="true",
+          )
+      )
+      state_calls_2, flatten_calls_2 = state_spy.call_count, flatten_spy.call_count
+
+      state_spy.reset_mock()
+      flatten_spy.reset_mock()
+      offload_loss_3 = loop.train_loop(
+          _tiny_config(
+              self.output_dir,
+              dtype="float32",
+              weight_dtype="float32",
+              steps=3,
+              optimizer_memory_host_offload="true",
+              parameter_memory_host_offload="true",
+          )
+      )
+      state_calls_3, flatten_calls_3 = state_spy.call_count, flatten_spy.call_count
+
+    self.assertTrue(math.isfinite(offload_loss_2))
+    self.assertAlmostEqual(offload_loss_3, base_loss, places=5)
+    self.assertEqual(state_calls_2, state_calls_3)
+    self.assertEqual(flatten_calls_2, flatten_calls_3)
 
   def test_train_loop_writes_xplane_profile(self):
     config = _tiny_config(self.output_dir, profiler="xplane", skip_first_n_steps_for_profiler=1, profiler_steps=1)
@@ -173,6 +235,84 @@ class TrainLoopTest(absltest.TestCase):
     """`per_device_batch_size=0.5` never splits: batch 0 on one device, n // 2 on n devices."""
     with self.assertRaisesRegex(ValueError, "does not split over"):
       loop.train_loop(_tiny_config(self.output_dir, per_device_batch_size=0.5))
+
+  def _tiny_typed_configs(self, **train_overrides) -> tuple[Qwen3Config, TrainingConfig]:
+    """A tiny typed `(Qwen3Config, TrainingConfig)` pair for CPU tests; `train_overrides` are `TrainingConfig` fields."""
+    model_cfg = m3_test_utils.tiny_model_config("qwen3-0.6b", float32_logits=False)
+    train_kwargs = {
+        "run_name": "m3_loop_typed_test",
+        "base_output_directory": self.output_dir,
+        "per_device_batch_size": 2.0,
+        "max_target_length": 16,
+        "steps": 3,
+        "transforms": TransformConfig(scan_layers=False),
+        **train_overrides,
+    }
+    return model_cfg, TrainingConfig(**train_kwargs)
+
+  def test_typed_train_loop_matches_pyconfig_loss(self):
+    legacy_cfg = _tiny_config(self.output_dir, steps=2)
+    bridged = from_pyconfig(legacy_cfg)
+    legacy_loss = loop.train_loop(legacy_cfg)
+    typed_loss = loop.train_loop(bridged)
+    self.assertTrue(math.isfinite(typed_loss))
+    self.assertAlmostEqual(typed_loss, legacy_loss, places=6)
+
+    # Non-Qwen3 dense families (`llama3`) execute cleanly with zero-YAML typed configs.
+    llama_cfg = m3_test_utils.tiny_model_config("llama3.1-8b")
+    self.assertTrue(math.isfinite(loop.train_loop((llama_cfg, self._tiny_typed_configs(steps=1)[1]))))
+
+  def test_setup_model_named_scopes_toggle(self):
+    model_cfg, tx_on = self._tiny_typed_configs(transforms=TransformConfig(scan_layers=False, named_scopes=True))
+    _, tx_off = self._tiny_typed_configs(transforms=TransformConfig(scan_layers=False, named_scopes=False))
+    mesh = create_mesh()
+    with jax.set_mesh(mesh):
+      rt = to_pyconfig(model_cfg, tx_on)
+      batch = jax.eval_shape(
+          lambda k: loop.make_synthetic_batch(rt, mesh, loop.batch_spec(DefaultSharding()), k),
+          jax.random.key(0),
+      )
+      model_on, opt_on = nnx.eval_shape(lambda: loop.setup_model(rt, mesh, named_scopes=tx_on.transforms.named_scopes))
+      mlir_on = re.sub(r"\w+\(|\)", "", loop.train_step.lower(model_on, opt_on, batch).as_text(debug_info=True))
+      self.assertIn("decoder/layers/0/mlp/wi_0/", mlir_on)
+
+      model_off, opt_off = nnx.eval_shape(
+          lambda: loop.setup_model(to_pyconfig(model_cfg, tx_off), mesh, named_scopes=tx_off.transforms.named_scopes)
+      )
+      mlir_off = re.sub(r"\w+\(|\)", "", loop.train_step.lower(model_off, opt_off, batch).as_text(debug_info=True))
+      self.assertNotIn("decoder/layers/0/mlp/wi_0/", mlir_off)
+
+  def test_typed_validation_errors(self):
+    model_cfg, train_cfg = self._tiny_typed_configs()
+    with self.assertRaisesRegex(TypeError, "1-tuple"):
+      loop.train_loop((model_cfg,))
+    # Models on the shared MoE executor need backend settings `to_pyconfig` does not translate yet.
+    with self.assertRaisesRegex(NotImplementedError, "MoE executor"):
+      loop.train_loop((m3_test_utils.tiny_model_config("granite-3.0-1b-a400m"), train_cfg))
+    if jax.device_count() >= 2:
+      bad_kv_cfg = m3_test_utils.tiny_model_config("qwen3-0.6b", num_key_value_heads=1)
+      with self.assertRaisesRegex(ValueError, "num_key_value_heads"):
+        loop.train_loop((bad_kv_cfg, self._tiny_typed_configs(mesh=MeshConfig(ici={"tensor": 2}))[1]))
+      cp_mesh = loop.mesh_from_config(
+          to_pyconfig(model_cfg, self._tiny_typed_configs(mesh=MeshConfig(ici={"context": 2}))[1])
+      )
+      self.assertEqual(cp_mesh.shape["context"], 2)
+
+  def test_main_dispatches_zero_yaml_and_yaml_command_lines(self):
+    with mock.patch.object(loop, "train_loop") as train_loop:
+      loop.main(["loop.py", "--model_name=qwen3-0.6b", "--transforms.scan_layers=false", "--steps=1"])
+    ((model_cfg, train_cfg),), _ = train_loop.call_args
+    self.assertIsInstance(model_cfg, Qwen3Config)
+    self.assertFalse(train_cfg.transforms.scan_layers)
+    self.assertEqual(train_cfg.steps, 1)
+
+    # Legacy `base.yml` and bare `key=value` CLIs stay on `pyconfig`, keeping every setting `TrainingConfig` lacks.
+    for prefix in ([get_test_config_path()], []):
+      with mock.patch.object(loop, "train_loop") as train_loop:
+        loop.main(["loop.py", *prefix, "model_name=qwen3-0.6b", "steps=1", "skip_jax_distributed_system=true"])
+      (yml_cfg,), _ = train_loop.call_args
+      self.assertIsInstance(yml_cfg, pyconfig.HyperParameters)
+      self.assertEqual((yml_cfg.model_name, yml_cfg.steps), ("qwen3-0.6b", 1))
 
 
 if __name__ == "__main__":

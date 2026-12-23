@@ -28,8 +28,8 @@ You can use a single Vertex AI Tensorboard instance to track and compare metrics
 
 ## Prerequisites
 
-- Enable [Vertex AI API](https://docs.cloud.google.com/gemini-enterprise-agent-platform/machine-learning/start/cloud-environment#set_up_a_project) in your Google Cloud console.
-- Assign [Vertex AI User IAM role](https://docs.cloud.google.com/gemini-enterprise-agent-platform/machine-learning/general/access-control#aiplatform.user) to the service account used by the TPU VMs. This is required to create and access the Vertex AI Tensorboard in Google Cloud console. If you are using Cluster Toolkit for MaxText, the necessary Vertex AI User IAM role can be granted via the cluster configuration or cluster policy path; legacy XPK setups handled this automatically.
+- Enable [Vertex AI API](https://docs.cloud.google.com/gemini/platform/machine-learning/start/cloud-environment#set_up_a_project) in your Google Cloud console.
+- Assign [Vertex AI User IAM role](https://docs.cloud.google.com/gemini/platform/machine-learning/general/access-control#aiplatform.user) to the service account used by the TPU VMs. This is required to create and access the Vertex AI Tensorboard in Google Cloud console. If you are using Cluster Toolkit for MaxText, the necessary Vertex AI User IAM role can be granted via the cluster configuration or cluster policy path; legacy XPK setups handled this automatically.
 
 ## Upload logs to Vertex AI Tensorboard
 
@@ -68,7 +68,7 @@ vertex_tensorboard_region: ""
 
 **Scenario 2: Running MaxText on GCE**
 
-Set `use_vertex_tensorboard=True` to upload logs in `config.tensorboard_dir` to a Tensorboard instance in Vertex AI. You can manually create a Tensorboard instance named `<config.vertex_tensorboard_project>-tb-instance` and an Experiment named `config.run_name` in Vertex AI on Google Cloud console. Otherwise, MaxText will create those resources for you when `use_vertex_tensorboard=True`. Note that Vertex AI is available in only [these](https://docs.cloud.google.com/gemini-enterprise-agent-platform/machine-learning/general/locations#available-regions) regions.
+Set `use_vertex_tensorboard=True` to upload logs in `config.tensorboard_dir` to a Tensorboard instance in Vertex AI. You can manually create a Tensorboard instance named `<config.vertex_tensorboard_project>-tb-instance` and an Experiment named `config.run_name` in Vertex AI on Google Cloud console. Otherwise, MaxText will create those resources for you when `use_vertex_tensorboard=True`. Note that Vertex AI is available in only [these](https://docs.cloud.google.com/gemini/platform/machine-learning/general/locations#available-regions) regions.
 
 **Scenario 2.1: Configuration to upload logs to Vertex AI Tensorboard**
 

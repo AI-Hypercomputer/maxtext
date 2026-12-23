@@ -19,9 +19,13 @@
 import contextlib
 import dataclasses
 import functools
+import inspect
+import json
 import os
+import subprocess
+import sys
 import types
-from typing import Any
+from typing import Any, NamedTuple
 from unittest import mock
 
 from absl.testing import absltest
@@ -37,10 +41,16 @@ from maxtext.configs import pyconfig
 from maxtext.configs import types as config_types
 from maxtext.integration.tunix import tunix_adapter
 from maxtext.optimizers import optimizers
-from maxtext.training_engine import abstract_engine
+from maxtext.training_engine import base_engine
 from maxtext.training_engine import checkpointing
+from maxtext.training_engine import engine_sharding
+from maxtext.training_engine import engine_types
 from maxtext.training_engine import maxtext_engine
+from maxtext.training_engine import maxtext_engine_compile
 from maxtext.training_engine import metrics as metrics_module
+from maxtext.training_engine import pretrain_engine
+from maxtext.training_engine import rl_engine
+from maxtext.utils import max_utils
 from maxtext.utils import maxtext_utils
 from tests.utils.test_helpers import get_test_config_path
 import numpy as np
@@ -49,11 +59,11 @@ import orbax.checkpoint as ocp_v0
 from orbax.checkpoint import pathways as ocp_pathways
 from orbax.checkpoint import v1 as ocp
 import pytest
-from tunix.dist_rl.common import datatypes
-from tunix.dist_rl.train import abstract_trainer
-from tunix.rl import algo_core
-from tunix.rl import algorithm_config
 from tunix.rl import common as rl_common
+from tunix.rl.algo import algo_core
+from tunix.rl.algo import algorithm_config
+from tunix.rl.common import datatypes
+from tunix.rl.train import abstract_trainer
 from tunix.sft import utils as sft_utils
 
 # training_engine imports tunix, so these tests need the post-training dependency bundle.
@@ -82,13 +92,142 @@ class DummyStatefulNNXModel(nnx.Module):
     self.calls = nnx.BatchStat(jnp.array(0.0))
 
 
+class _TestRouterBiasVar(nnx.Variable):
+  """Custom non-Param variable mirroring MoE router bias state."""
+
+
+class _DropoutStatefulNNXModel(nnx.Module):
+  """Minimal NNX model carrying Param, RngState (dropout), BatchStat, and a custom Variable."""
+
+  def __init__(self, seed: int = 0):
+    self.weights = nnx.Param(jnp.array([1.0, -2.0, 0.5, 1.5], dtype=jnp.float32))
+    self.dropout = nnx.Dropout(rate=0.5, rngs=nnx.Rngs(dropout=seed))
+    self.calls = nnx.BatchStat(jnp.array(0.0, dtype=jnp.float32))
+    self.router_bias = _TestRouterBiasVar(jnp.array([0.1, -0.2, 0.3, -0.4], dtype=jnp.float32))
+
+
 @struct.dataclass(frozen=True, kw_only=True)
-class DummyPayload(abstract_engine.TrainerPayload):
+class DummyPayload(datatypes.TrainerPayload):
   token_ids: Any = dataclasses.field(default_factory=lambda: jnp.ones((2, 2)))
   token_mask: Any = dataclasses.field(default_factory=lambda: jnp.ones((2, 2)))
   pad_id: int = struct.field(pytree_node=False, default=0)
   temperature: float = struct.field(pytree_node=False, default=1.0)
   metadata: dict[str, Any] = struct.field(pytree_node=False, default_factory=dict)
+
+
+@struct.dataclass
+class _StructuredWeightedMetric(sft_utils.WeightedMetric):
+  """WeightedMetric subclass storing Chan Pearson statistics of shape (3,)."""
+
+  @classmethod
+  def from_arrays(cls, x: np.ndarray, y: np.ndarray, *, min_denom: float = 1e-12) -> "_StructuredWeightedMetric":
+    """Builds the Chan sufficient statistics of one micro-batch of `(x, y)` pairs."""
+    n = float(len(x))
+    if n == 0.0:
+      return cls(  # pylint: disable=unexpected-keyword-arg
+          unreduced_sum=jnp.zeros((3,), dtype=jnp.float32),
+          denominator=jnp.zeros((3,), dtype=jnp.float32),
+          min_denom=min_denom,
+      )
+    mx = float(np.mean(x))
+    my = float(np.mean(y))
+    dx = x - mx
+    dy = y - my
+    return cls(  # pylint: disable=unexpected-keyword-arg
+        unreduced_sum=jnp.asarray(
+            [
+                float(np.sum(dx * dy)),
+                float(np.sum(dx * dx)),
+                float(np.sum(dy * dy)),
+            ],
+            jnp.float32,
+        ),
+        denominator=jnp.asarray([n, mx, my], jnp.float32),
+        min_denom=min_denom,
+    )
+
+  def reduce_stacked(self) -> float:
+    """Combines per-microbatch (M, 3) statistics via Chan's parallel formula."""
+    sums = np.atleast_2d(np.asarray(self.unreduced_sum, dtype=np.float64))
+    denoms = np.atleast_2d(np.asarray(self.denominator, dtype=np.float64))
+    ns, mean_xs, mean_ys = denoms[:, 0], denoms[:, 1], denoms[:, 2]
+    total_n = float(ns.sum())
+    if total_n <= 0.0:
+      return 0.0
+    gx = float((ns * mean_xs).sum() / total_n)
+    gy = float((ns * mean_ys).sum() / total_n)
+    dx = mean_xs - gx
+    dy = mean_ys - gy
+    total_c_xy = float(sums[:, 0].sum() + (ns * dx * dy).sum())
+    total_c_xx = float(sums[:, 1].sum() + (ns * dx * dx).sum())
+    total_c_yy = float(sums[:, 2].sum() + (ns * dy * dy).sum())
+    denom = float(np.sqrt(max(total_c_xx * total_c_yy, 0.0)))
+    if self.eps is not None:
+      denom += self.eps
+    if self.min_denom is not None:
+      denom = max(denom, self.min_denom)
+    return total_c_xy / denom if denom else 0.0
+
+
+@struct.dataclass
+class _MaxTextWeightedMetricSubclass(engine_types.WeightedMetric):
+  """MaxText WeightedMetric subclass with an extra static field for preservation checks."""
+
+  tag: str = struct.field(default="maxtext", pytree_node=False)
+
+  def custom_summary(self) -> float:
+    return float(np.asarray(self.unreduced_sum).sum())
+
+
+class _NamedTupleWeightedMetric(NamedTuple):
+  """Non-dataclass WeightedMetricLike implementation (should be rejected by structural check)."""
+
+  unreduced_sum: jax.Array
+  denominator: jax.Array
+  eps: float | None = None
+  min_denom: float | None = None
+
+  def compute(self) -> jax.Array:
+    return self.unreduced_sum / self.denominator
+
+
+class _PlainClassWeightedMetric:
+  """Plain Python object implementing WeightedMetricLike without @dataclass."""
+
+  def __init__(self, unreduced_sum: jax.Array, denominator: jax.Array):
+    self.unreduced_sum = unreduced_sum
+    self.denominator = denominator
+    self.eps = None
+    self.min_denom = None
+
+  def compute(self) -> jax.Array:
+    return self.unreduced_sum / self.denominator
+
+
+@dataclasses.dataclass
+class _NonInitWeightedMetric:
+  """Dataclass whose `unreduced_sum` is `init=False`, incompatible with `dataclasses.replace`."""
+
+  denominator: jax.Array
+  unreduced_sum: jax.Array = dataclasses.field(init=False, default_factory=lambda: jnp.array(1.0))
+  eps: float | None = None
+  min_denom: float | None = None
+
+  def compute(self) -> jax.Array:
+    return self.unreduced_sum / self.denominator
+
+
+@struct.dataclass
+class _StandaloneCustomWeightedMetric:
+  """Custom dataclass implementing WeightedMetricLike without inheriting from WeightedMetric."""
+
+  unreduced_sum: jax.Array
+  denominator: jax.Array
+  eps: float | None = struct.field(default=None, pytree_node=False)
+  min_denom: float | None = struct.field(default=None, pytree_node=False)
+
+  def compute(self) -> jax.Array:
+    return self.unreduced_sum / self.denominator
 
 
 def _nested_tuples(value):
@@ -182,7 +321,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     mock_orbax_mgr.checkpointables_metadata.return_value = saved
 
   def test_raises_type_error_for_non_pyconfig(self):
-    invalid_config = abstract_engine.TrainingConfig()
+    invalid_config = engine_types.TrainingConfig()
     with self.assertRaises(TypeError):
       maxtext_engine.MaxTextTrainingEngine(invalid_config)  # pytype: disable=wrong-arg-types
 
@@ -190,15 +329,56 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     with self.assertRaises(ValueError):
       self.setup_config(model_name="")
 
+  def test_raises_value_error_when_model_builder_returns_no_mesh(self):
+    self.mock_from_pretrained.return_value = (DummyNNXModel(), None)
+    with self.assertRaisesRegex(ValueError, r"Model builder must provide or derive a device mesh\."):
+      maxtext_engine.MaxTextTrainingEngine(self.mock_config)
+
   def test_max_text_trainer_instantiation_with_pyconfig(self):
+    self.assertTrue(issubclass(rl_engine.RLTrainingEngine, base_engine.BaseTrainingEngine))
+    self.assertTrue(issubclass(pretrain_engine.PreTrainingEngine, base_engine.BaseTrainingEngine))
+    self.assertTrue(issubclass(maxtext_engine.MaxTextTrainingEngine, rl_engine.RLTrainingEngine))
+    unimplemented_stubs = {"from_configs"}
+    for parent_cls in (base_engine.BaseTrainingEngine, rl_engine.RLTrainingEngine):
+      for name, member in parent_cls.__dict__.items():
+        if name.startswith("_") or name in unimplemented_stubs:
+          continue
+        self.assertIn(
+            name,
+            maxtext_engine.MaxTextTrainingEngine.__dict__,
+            msg=f"MaxTextTrainingEngine must override {parent_cls.__name__}.{name}",
+        )
+        child_member = maxtext_engine.MaxTextTrainingEngine.__dict__[name]
+        if isinstance(member, property):
+          self.assertIsInstance(child_member, property, msg=name)
+          self.assertEqual(member.fset is not None, child_member.fset is not None, msg=name)
+        elif callable(getattr(parent_cls, name)):
+          parent_sig = inspect.signature(getattr(parent_cls, name))
+          child_sig = inspect.signature(getattr(maxtext_engine.MaxTextTrainingEngine, name))
+          self.assertEqual(
+              [(p.name, p.kind, p.default) for p in parent_sig.parameters.values()],
+              [(p.name, p.kind, p.default) for p in child_sig.parameters.values()],
+              msg=f"Signature drift for {parent_cls.__name__}.{name}",
+          )
+    for name in maxtext_engine_compile.AbstractMaxTextEngine.__dict__:
+      if name.startswith("_") or not hasattr(base_engine.BaseTrainingEngine, name):
+        continue
+      base_sig = inspect.signature(getattr(base_engine.BaseTrainingEngine, name))
+      abstract_sig = inspect.signature(getattr(maxtext_engine_compile.AbstractMaxTextEngine, name))
+      self.assertEqual(
+          [(p.name, p.kind, p.default) for p in base_sig.parameters.values()],
+          [(p.name, p.kind, p.default) for p in abstract_sig.parameters.values()],
+          msg=f"Signature drift for AbstractMaxTextEngine.{name}",
+      )
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
+    self.assertIsInstance(t, base_engine.BaseTrainingEngine)
+    self.assertIsInstance(t, rl_engine.RLTrainingEngine)
     t.with_loss_fn(
         lambda *args, **kwargs: (
-            abstract_engine.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
+            sft_utils.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
             {},
         )
     )
-    self.assertIsInstance(t, abstract_engine.AbstractTrainingEngine)
     self.mock_from_pretrained.assert_called_once()
 
     for step in range(2):
@@ -221,9 +401,8 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     Three conditions have to hold at once for the cache to be involved, and no other test
     here meets all three: the model must have non-`Param` state (otherwise `_publish_model_rest`
-    is vacuous), `compile()` must be called (the cache is seeded by `_compile_for_batch`, so
-    the eager path never touches it), and `update()` must run (only that reaches
-    `_publish_state`). Two steps rather than one, because the interesting failure is the
+    is vacuous), `compile()` or a training step must run (seeding the pure-state cache), and
+    `update()` must run (to exercise `_publish_state`). Two steps rather than one, because the interesting failure is the
     second step reading a stale or wrongly-partitioned cache written by the first.
     """
     mesh = jax.sharding.Mesh(
@@ -238,7 +417,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
       # loss by it turns a stale publish into a wrong gradient, not just a wrong counter.
       model.calls.value = model.calls.value + 1.0
       return (
-          abstract_engine.WeightedMetric(
+          sft_utils.WeightedMetric(
               unreduced_sum=jnp.sum(model.weights.value) * model.calls.value,
               denominator=jnp.array(1.0),
           ),
@@ -255,7 +434,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
       t.fwd_bwd(payload)
       t.update()
 
-    self.assertIsNotNone(t._params_pure, "the pure-state cache fell back to re-splitting the graph")
+    self.assertIsNotNone(t._params_pure, "the pure-state cache was unexpectedly cleared")
     # `nnx.update` is the publish barrier: the live module must track the cache.
     self.assertEqual(float(t.model.calls.value), 2.0)
     self.assertGreater(float(np.abs(np.asarray(t.model.weights.value) - before).max()), 0.0)
@@ -278,7 +457,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     # against a denominator of 8.0 -> [0.25, 0.25], whose l2 norm is sqrt(2 * 0.25**2).
     t.with_loss_fn(
         lambda model, *_args, **_kwargs: (
-            abstract_engine.WeightedMetric(
+            sft_utils.WeightedMetric(
                 unreduced_sum=jnp.sum(model.weights.value),
                 denominator=jnp.array(4.0),
             ),
@@ -318,51 +497,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
       t.with_loss_fn(
           lambda model, *_args, **_kwargs: (
-              abstract_engine.WeightedMetric(
-                  unreduced_sum=jnp.sum(model.weights.get_value()) + 5.0 * jnp.sum(model.router_gate.get_value()),
-                  denominator=jnp.array(1.0),
-              ),
-              {},
-          )
-      )
-      payload = DummyPayload()
-      t.fwd_bwd(payload)
-      t.update()
-
-      np.testing.assert_allclose(np.asarray(t.model.router_gate.get_value()), [10.0, 10.0])
-      self.assertFalse(np.allclose(np.asarray(t.model.weights.get_value()), [1.0, 2.0]))
-
-      metrics = t.get_metrics(clear_cache=True)
-      recorded_norm = float(np.asarray(metrics.scalar_metrics["gradient_norm"]).reshape(-1)[0])
-      # Without masking, the norm would include router_gate: sqrt(1^2 + 1^2 + 5^2 + 5^2) = sqrt(52) = 7.211.
-      # With masking, it reflects only the weights (around sqrt(2) = 1.414).
-      self.assertIsNone(t._freeze_mask)
-      self.assertLess(recorded_norm, 2.0)
-      self.assertGreater(recorded_norm, 0.0)
-
-  def test_trainable_parameters_mask_compiled(self):
-    """trainable_parameters_mask works in compiled mode."""
-
-    class MoEModel(nnx.Module):
-
-      def __init__(self):
-        self.router_gate = nnx.Param(jnp.array([10.0, 10.0]))
-        self.weights = nnx.Param(jnp.array([1.0, 2.0]))
-
-    moe_model = MoEModel()
-    dummy_mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(self.mock_config), self.mock_config.mesh_axes)
-    self.mock_from_pretrained.return_value = (moe_model, dummy_mesh)
-
-    config = self.setup_config(trainable_parameters_mask=["^(?!.*router_gate).*"])
-    base_opt = optax.sgd(0.1)
-    tx = optimizers.apply_trainable_parameters_mask(base_opt, config)
-
-    with mock.patch.object(maxtext_engine.train_utils, "create_training_optimizer", return_value=(lambda s: 0.1, tx)):
-      t = maxtext_engine.MaxTextTrainingEngine(config)
-
-      t.with_loss_fn(
-          lambda model, *_args, **_kwargs: (
-              abstract_engine.WeightedMetric(
+              sft_utils.WeightedMetric(
                   unreduced_sum=jnp.sum(model.weights.get_value()) + 5.0 * jnp.sum(model.router_gate.get_value()),
                   denominator=jnp.array(1.0),
               ),
@@ -379,6 +514,8 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
       metrics = t.get_metrics(clear_cache=True)
       recorded_norm = float(np.asarray(metrics.scalar_metrics["gradient_norm"]).reshape(-1)[0])
+      # Without masking, the norm would include router_gate: sqrt(1^2 + 1^2 + 5^2 + 5^2) = sqrt(52) = 7.211.
+      # With masking, it reflects only the weights (around sqrt(2) = 1.414).
       self.assertIsNotNone(t._freeze_mask)
       self.assertLess(recorded_norm, 2.0)
       self.assertGreater(recorded_norm, 0.0)
@@ -453,6 +590,55 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.assertEqual(context.asynchronous.timeout_secs, 600)
     # None keeps every checkpoint.
     self.assertIsNone(kwargs["preservation_policy"].n)
+
+  @mock.patch.object(checkpointing.ocp.training, "Checkpointer")
+  def test_max_text_trainer_checkpoint_multiprocessing_options(self, mock_checkpointer):
+    mp_options = ocp.options.MultiprocessingOptions(
+        primary_host=0, active_processes={0}, barrier_sync_key_prefix="trainer"
+    )
+
+    _ = maxtext_engine.MaxTextTrainingEngine(
+        self.setup_config(enable_checkpointing=True), checkpoint_multiprocessing_options=mp_options
+    )
+
+    self.assertEqual(mock_checkpointer.call_args.kwargs["context"].multiprocessing, mp_options)
+    self.assertEqual(self.mock_from_pretrained.call_args.kwargs["multiprocessing_options"], mp_options.v0())
+
+  def test_checkpoint_manager_round_trip_with_active_processes(self):
+    config = self.setup_config(enable_checkpointing=True)
+    # Orbax creates the root directory from the primary host of `active_processes`.
+    checkpoint_dir = os.path.join(config.checkpoint_dir, "trainer_only")
+    mp_options = ocp.options.MultiprocessingOptions(primary_host=0, active_processes={0})
+    try:
+      manager = checkpointing.CheckpointManager(checkpoint_dir, config, multiprocessing_options=mp_options)
+    except NotImplementedError:
+      self.skipTest("Requires orbax-checkpoint with google/orbax@82a088d702 (google/orbax#3827).")
+    model = DummyNNXModel()
+
+    self.assertTrue(os.path.isdir(checkpoint_dir))
+    self.assertTrue(manager.save_checkpoint(1, checkpointing.CheckpointState(model=model)))
+    manager.wait_until_finished()
+    model.weights.set_value(jnp.zeros_like(model.weights.get_value()))
+    step, _ = manager.restore_checkpoint(checkpointing.CheckpointState(model=model))
+    manager.close()
+
+    self.assertEqual(step, 1)
+    np.testing.assert_array_equal(model.weights.get_value(), [1.0, 2.0])
+
+  def test_checkpoint_manager_rejects_invalid_multiprocessing_options(self):
+    config = self.setup_config(enable_checkpointing=True)
+    with self.assertRaisesRegex(ValueError, "must be in active_processes"):
+      checkpointing.CheckpointManager(
+          config.checkpoint_dir,
+          config,
+          multiprocessing_options=ocp.options.MultiprocessingOptions(primary_host=0, active_processes={4, 5}),
+      )
+    with self.assertRaisesRegex(ValueError, "must be non-empty"):
+      checkpointing.CheckpointManager(
+          config.checkpoint_dir,
+          config,
+          multiprocessing_options=ocp.options.MultiprocessingOptions(primary_host=None, active_processes=set()),
+      )
 
   @mock.patch.object(checkpointing.ocp.training, "Checkpointer")
   def test_checkpoint_manager_omits_initial_save_policy_when_save_checkpoint_on_start_is_false(self, mock_checkpointer):
@@ -806,6 +992,157 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     mock_orbax_mgr.save_checkpointables_async.assert_not_called()
     self.assertIsNone(t._checkpoint_manager._in_flight_step)
+    self.assertEmpty(t._checkpoint_manager._in_flight_non_param_refs)
+
+  def test_async_save_pins_non_param_refs_until_on_complete(self):
+    model = _DropoutStatefulNNXModel(seed=7)
+    t = maxtext_engine.MaxTextTrainingEngine(self.setup_config(enable_checkpointing=True, async_checkpointing=True))
+    mock_orbax_mgr = self._mock_orbax_manager(t)
+    callbacks = []
+    fake_response = mock.MagicMock()
+    fake_response.on_complete.side_effect = callbacks.append
+    mock_orbax_mgr.save_checkpointables_async.return_value = fake_response
+
+    _, non_params_before = nnx.split_state(nnx.state(model), nnx.Param, ...)
+    old_non_param_refs = jax.tree.leaves(non_params_before)
+    param_array = model.weights.get_value()
+    # Expect 4 non-Param leaves: dropout RNG key, dropout RNG counter, BatchStat, and custom bias.
+    self.assertLen(old_non_param_refs, 4)
+
+    self.assertTrue(t._checkpoint_manager.save_checkpoint(step=1, checkpoint_state=checkpointing.CheckpointState(model)))
+    pinned = t._checkpoint_manager._in_flight_non_param_refs
+    self.assertLen(pinned, 4)
+    self.assertEqual({id(x) for x in pinned}, {id(x) for x in old_non_param_refs})
+    self.assertNotIn(id(param_array), {id(x) for x in pinned})
+    self.assertLen(callbacks, 1)
+
+    # Simulate fwd_bwd replacing every non-Param buffer on the live model.
+    replacement = _DropoutStatefulNNXModel(seed=99)
+    _, new_non_params = nnx.split_state(nnx.state(replacement), nnx.Param, ...)
+    nnx.update(model, new_non_params)
+
+    refcounts_while_pinned = [sys.getrefcount(x) for x in old_non_param_refs]
+    callbacks[0](True)
+    self.assertEmpty(t._checkpoint_manager._in_flight_non_param_refs)
+    refcounts_after_complete = [sys.getrefcount(x) for x in old_non_param_refs]
+    for before, after in zip(refcounts_while_pinned, refcounts_after_complete):
+      self.assertEqual(after, before - 1)
+
+  def test_async_save_releases_refs_on_failure_and_ignores_stale_callback(self):
+    model = _DropoutStatefulNNXModel(seed=3)
+    t = maxtext_engine.MaxTextTrainingEngine(self.setup_config(enable_checkpointing=True, async_checkpointing=True))
+    mock_orbax_mgr = self._mock_orbax_manager(t)
+    callbacks = []
+
+    def _fake_async_save(*args, **kwargs):
+      del args, kwargs
+      resp = mock.MagicMock()
+      resp.on_complete.side_effect = callbacks.append
+      return resp
+
+    mock_orbax_mgr.save_checkpointables_async.side_effect = _fake_async_save
+
+    t._checkpoint_manager.save_checkpoint(step=1, checkpoint_state=checkpointing.CheckpointState(model))
+    self.assertLen(t._checkpoint_manager._in_flight_non_param_refs, 4)
+
+    # Background save failure: on_complete does not fire, so wait_until_finished must release refs.
+    mock_orbax_mgr.wait.side_effect = RuntimeError("storage error")
+    with self.assertRaisesRegex(RuntimeError, "storage error"):
+      t._checkpoint_manager.wait_until_finished()
+    self.assertIsNone(t._checkpoint_manager._in_flight_step)
+    self.assertEmpty(t._checkpoint_manager._in_flight_non_param_refs)
+
+    # Start a second save with fresh non-Param buffers; firing step 1's stale callback must not clear step 2.
+    mock_orbax_mgr.wait.side_effect = None
+    _, step2_non_params = nnx.split_state(nnx.state(_DropoutStatefulNNXModel(seed=11)), nnx.Param, ...)
+    nnx.update(model, step2_non_params)
+    step2_refs = jax.tree.leaves(step2_non_params)
+    t._checkpoint_manager.save_checkpoint(step=2, checkpoint_state=checkpointing.CheckpointState(model))
+    self.assertEqual({id(x) for x in t._checkpoint_manager._in_flight_non_param_refs}, {id(x) for x in step2_refs})
+
+    callbacks[0](True)
+    self.assertLen(t._checkpoint_manager._in_flight_non_param_refs, 4)
+    callbacks[1](True)
+    self.assertEmpty(t._checkpoint_manager._in_flight_non_param_refs)
+
+  def test_async_save_param_only_model_skips_pinning(self):
+    t = maxtext_engine.MaxTextTrainingEngine(self.setup_config(enable_checkpointing=True, async_checkpointing=True))
+    mock_orbax_mgr = self._mock_orbax_manager(t)
+    fake_response = mock.MagicMock()
+    mock_orbax_mgr.save_checkpointables_async.return_value = fake_response
+
+    self.assertTrue(
+        t._checkpoint_manager.save_checkpoint(step=1, checkpoint_state=checkpointing.CheckpointState(DummyNNXModel()))
+    )
+    self.assertEmpty(t._checkpoint_manager._in_flight_non_param_refs)
+    fake_response.on_complete.assert_not_called()
+
+  def test_async_checkpoint_exact_resume_preserves_dropout_and_non_param_state(self):
+    ckpt_dir = self.create_tempdir().full_path
+    dummy_mesh = self.mock_from_pretrained.return_value[1]
+    payload = DummyPayload(token_ids=jnp.ones((2, 2)), token_mask=jnp.ones((2, 2)))
+
+    def dropout_loss_fn(mdl, cfg, batch, *_, is_train=True):
+      del cfg, batch, is_train
+      dropped = mdl.dropout(mdl.weights[...] + mdl.router_bias[...], deterministic=False)
+      mdl.calls[...] = mdl.calls[...] + 1.0
+      mdl.router_bias[...] = mdl.router_bias[...] + 0.05
+      return sft_utils.WeightedMetric(unreduced_sum=jnp.sum(dropped**2), denominator=jnp.array(1.0)), {}
+
+    # Uninterrupted run: step 1 -> async save at step 1 -> step 2 immediately.
+    self.mock_from_pretrained.return_value = (_DropoutStatefulNNXModel(seed=5), dummy_mesh)
+    cfg_a = self.setup_config(
+        enable_checkpointing=True,
+        async_checkpointing=True,
+        checkpoint_dir=ckpt_dir,
+        save_checkpoint_on_completion=False,
+    )
+    engine_a = maxtext_engine.MaxTextTrainingEngine(cfg_a)
+    self.addCleanup(engine_a.close)
+    engine_a.with_loss_fn(dropout_loss_fn)
+    engine_a.compile(payload)
+
+    engine_a.fwd_bwd(payload)
+    engine_a.update()
+    w_step1 = np.array(engine_a.model.weights[...])
+    count_step1 = int(engine_a.model.dropout.rngs.count[...])
+    self.assertGreater(count_step1, 0)
+
+    engine_a.save_checkpoint(step=1, force=True)
+    # Step 2 replaces all non-Param state immediately while step 1's async save may still be in flight.
+    engine_a.fwd_bwd(payload)
+    engine_a.update()
+    engine_a._checkpoint_manager.wait_until_finished()
+
+    w_uninterrupted = np.array(engine_a.model.weights[...])
+    calls_uninterrupted = float(engine_a.model.calls[...])
+    bias_uninterrupted = np.array(engine_a.model.router_bias[...])
+    count_uninterrupted = int(engine_a.model.dropout.rngs.count[...])
+    self.assertFalse(np.allclose(w_uninterrupted, w_step1))
+
+    # Resumed run: fresh model -> restore step 1 -> step 2 must match uninterrupted run bit-for-bit.
+    self.mock_from_pretrained.return_value = (_DropoutStatefulNNXModel(seed=5), dummy_mesh)
+    cfg_b = self.setup_config(
+        enable_checkpointing=True,
+        async_checkpointing=True,
+        checkpoint_dir=ckpt_dir,
+        save_checkpoint_on_completion=False,
+    )
+    engine_b = maxtext_engine.MaxTextTrainingEngine(cfg_b)
+    self.addCleanup(engine_b.close)
+    engine_b.with_loss_fn(dropout_loss_fn)
+    engine_b.restore_checkpoint(step=1)
+    self.assertEqual(int(engine_b.model.dropout.rngs.count[...]), count_step1)
+    self.assertEqual(float(engine_b.model.calls[...]), 1.0)
+
+    engine_b.compile(payload)
+    engine_b.fwd_bwd(payload)
+    engine_b.update()
+
+    np.testing.assert_array_equal(np.array(engine_b.model.weights[...]), w_uninterrupted)
+    self.assertEqual(float(engine_b.model.calls[...]), calls_uninterrupted)
+    np.testing.assert_array_equal(np.array(engine_b.model.router_bias[...]), bias_uninterrupted)
+    self.assertEqual(int(engine_b.model.dropout.rngs.count[...]), count_uninterrupted)
 
   def test_save_checkpoint_skips_if_already_saved(self):
     mock_config = self.setup_config(enable_checkpointing=True)
@@ -828,7 +1165,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     t = maxtext_engine.MaxTextTrainingEngine(self.setup_config(enable_checkpointing=True))
     t.with_loss_fn(
         lambda *args, **kwargs: (
-            abstract_engine.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
+            sft_utils.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
             {},
         )
     )
@@ -1199,7 +1536,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     def loss_fn(*args, **kwargs):
       del args, kwargs
       return (
-          abstract_engine.WeightedMetric(unreduced_sum=jnp.array(4.0), denominator=jnp.array(2.0)),
+          sft_utils.WeightedMetric(unreduced_sum=jnp.array(4.0), denominator=jnp.array(2.0)),
           {},
       )
 
@@ -1237,7 +1574,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     def loss_fn(*args, **kwargs):
       del args, kwargs
       return (
-          abstract_engine.WeightedMetric(unreduced_sum=jnp.array(4.0), denominator=jnp.array(2.0)),
+          sft_utils.WeightedMetric(unreduced_sum=jnp.array(4.0), denominator=jnp.array(2.0)),
           {},
       )
 
@@ -1314,11 +1651,11 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     # Record WeightedMetric
     t.record_metrics(
         name="loss",
-        metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.array(20.0), denominator=jnp.array(4.0)),
+        metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array(20.0), denominator=jnp.array(4.0)),
     )
     t.record_metrics(
         name="loss",
-        metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.array(30.0), denominator=jnp.array(6.0)),
+        metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array(30.0), denominator=jnp.array(6.0)),
     )
 
     # Record scalar
@@ -1329,7 +1666,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     )
 
     step0_metrics: Any = t.get_metrics(clear_cache=True)
-    self.assertIsInstance(step0_metrics, abstract_engine.MetricsBuffer)
+    self.assertIsInstance(step0_metrics, engine_types.MetricsBuffer)
     self.assertIs(type(step0_metrics.mode), str)
     self.assertIn("loss", step0_metrics.weighted_metrics)
     self.assertIsInstance(step0_metrics.weighted_metrics["loss"].unreduced_sum, np.ndarray)
@@ -1357,12 +1694,12 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     recorder.buffer_metrics(
         train_step=0,
         name="loss",
-        metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.array(10.0), denominator=jnp.array(2.0)),
+        metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array(10.0), denominator=jnp.array(2.0)),
     )
     recorder.buffer_metrics(
         train_step=0,
         name="loss",
-        metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.array(20.0), denominator=jnp.array(4.0)),
+        metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array(20.0), denominator=jnp.array(4.0)),
     )
     recorder.buffer_metrics(
         train_step=0,
@@ -1420,7 +1757,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     recorder.buffer_metrics(
         train_step=0,
         name="loss",
-        metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.array(30.0), denominator=jnp.array(6.0)),
+        metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array(30.0), denominator=jnp.array(6.0)),
     )
     recorder.buffer_metrics(
         train_step=0,
@@ -1459,12 +1796,12 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     recorder.buffer_metrics(
         train_step=0,
         name="loss",
-        metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.array([1.0, 2.0]), denominator=jnp.array([1.0, 1.0])),
+        metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array([1.0, 2.0]), denominator=jnp.array([1.0, 1.0])),
     )
     recorder.buffer_metrics(
         train_step=0,
         name="loss",
-        metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.array(3.0), denominator=jnp.array(1.0)),
+        metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array(3.0), denominator=jnp.array(1.0)),
     )
     step_buf = recorder.get_step_metrics(0)
     self.assertEqual(step_buf.weighted_metrics["loss"].unreduced_sum.shape, (3,))
@@ -1476,6 +1813,130 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     recorder.buffer_metrics(train_step=1, name="grad_norm", metric=jnp.array(0.5))
     step_buf = recorder.get_step_metrics(1)
     self.assertEqual(step_buf.scalar_metrics["grad_norm"].shape, (1,))
+
+  def test_metrics_recorder_preserves_weighted_metric_subclass_and_stacks_axis0(
+      self,
+  ):
+    """Subclasses retain their type and stack along axis 0 across flushes."""
+    recorder = metrics_module.MetricsRecorder()
+    x0 = np.array([0.1, 0.4, 0.7, 0.9], dtype=np.float64)
+    y0 = np.array([0.12, 0.38, 0.72, 0.85], dtype=np.float64)
+    recorder.buffer_metrics(
+        train_step=0,
+        name="corr",
+        metric=_StructuredWeightedMetric.from_arrays(x0, y0),
+    )
+
+    step0 = recorder.get_step_metrics(0)
+    self.assertIsNotNone(step0)
+    stored0 = step0.weighted_metrics["corr"]
+    self.assertIs(type(stored0), _StructuredWeightedMetric)
+    self.assertEqual(stored0.unreduced_sum.shape, (1, 3))
+    self.assertEqual(stored0.denominator.shape, (1, 3))
+    self.assertEqual(stored0.min_denom, 1e-12)
+    self.assertAlmostEqual(stored0.reduce_stacked(), float(np.corrcoef(x0, y0)[0, 1]), places=6)
+
+    # Unequal micro-batches (including an empty 0-count micro-batch): single
+    # flush and incremental mid-step flush produce identical (4, 3) statistics
+    # matching global np.corrcoef.
+    rng = np.random.default_rng(42)
+    xs = [rng.uniform(0.01, 0.99, size=n) for n in (3, 17, 0, 11)]
+    ys = [np.clip(x + rng.normal(0.0, 0.05, size=len(x)), 0.001, 0.999) for x in xs]
+    items = [_StructuredWeightedMetric.from_arrays(x, y) for x, y in zip(xs, ys)]
+
+    rec_all = metrics_module.MetricsRecorder()
+    for item in items:
+      rec_all.buffer_metrics(train_step=1, name="corr", metric=item)
+    stored_all = rec_all.get_step_metrics(1).weighted_metrics["corr"]
+    self.assertIs(type(stored_all), _StructuredWeightedMetric)
+    self.assertEqual(stored_all.unreduced_sum.shape, (4, 3))
+    self.assertEqual(stored_all.denominator.shape, (4, 3))
+
+    rec_inc = metrics_module.MetricsRecorder()
+    for item in items[:2]:
+      rec_inc.buffer_metrics(train_step=1, name="corr", metric=item)
+    mid = rec_inc.get_step_metrics(1).weighted_metrics["corr"]
+    self.assertEqual(mid.unreduced_sum.shape, (2, 3))
+    for item in items[2:]:
+      rec_inc.buffer_metrics(train_step=1, name="corr", metric=item)
+    stored_inc = rec_inc.get_step_metrics(1).weighted_metrics["corr"]
+    self.assertIs(type(stored_inc), _StructuredWeightedMetric)
+    self.assertEqual(stored_inc.unreduced_sum.shape, (4, 3))
+    np.testing.assert_allclose(stored_inc.unreduced_sum, stored_all.unreduced_sum)
+    np.testing.assert_allclose(stored_inc.denominator, stored_all.denominator)
+
+    expected_r = float(np.corrcoef(np.concatenate(xs), np.concatenate(ys))[0, 1])
+    self.assertAlmostEqual(stored_all.reduce_stacked(), expected_r, places=6)
+    self.assertAlmostEqual(stored_inc.reduce_stacked(), expected_r, places=6)
+
+  def test_metrics_recorder_rejects_mixing_weighted_metric_types_when_recorded(self):
+    sample = _StructuredWeightedMetric.from_arrays(np.array([0.1, 0.9]), np.array([0.2, 0.8]))
+    plain = sft_utils.WeightedMetric(unreduced_sum=jnp.array(1.0), denominator=jnp.array(1.0))
+    recorder = metrics_module.MetricsRecorder()
+    recorder.buffer_metrics(train_step=0, name="m", metric=sample, aggregation_fn=np.max)
+    recorder.buffer_metrics(train_step=0, name="other", metric=plain)
+    pending_key = id(recorder._metrics_buffer[-1])
+
+    # A pending item of another type rejects the new item at the offending
+    # `buffer_metrics` call, in both directions.
+    with self.assertRaisesRegex(
+        TypeError,
+        r"previously recorded as _StructuredWeightedMetric, cannot record as WeightedMetric",
+    ):
+      recorder.buffer_metrics(train_step=0, name="m", metric=plain, aggregation_fn=np.min)
+    with self.assertRaisesRegex(
+        TypeError,
+        r"previously recorded as WeightedMetric, cannot record as _StructuredWeightedMetric",
+    ):
+      recorder.buffer_metrics(train_step=0, name="other", metric=sample)
+
+    # The rejected items left no trace, so the step's valid metrics still flush.
+    self.assertLen(recorder._pending_weighted[pending_key]["m"], 1)
+    self.assertLen(recorder._pending_weighted[pending_key]["other"], 1)
+    step0 = recorder.get_step_metrics(0)
+    self.assertIs(step0.aggregation_fns["m"], np.max)
+    self.assertIs(type(step0.weighted_metrics["m"]), _StructuredWeightedMetric)
+    self.assertEqual(step0.weighted_metrics["m"].unreduced_sum.shape, (1, 3))
+    self.assertIs(type(step0.weighted_metrics["other"]), sft_utils.WeightedMetric)
+    committed = step0.weighted_metrics["m"]
+
+    # An already-flushed item of another type rejects the new item as well.
+    with self.assertRaisesRegex(
+        TypeError,
+        r"previously recorded as _StructuredWeightedMetric, cannot record as WeightedMetric",
+    ):
+      recorder.buffer_metrics(train_step=0, name="m", metric=plain)
+    self.assertEmpty(recorder._pending_weighted)
+    self.assertIs(recorder.get_step_metrics(0).weighted_metrics["m"], committed)
+
+  def test_metrics_recorder_rejects_subclass_shape_change_when_recorded(self):
+    sample = _StructuredWeightedMetric.from_arrays(np.array([0.1, 0.9]), np.array([0.2, 0.8]))
+    reshaped = _StructuredWeightedMetric(  # pylint: disable=unexpected-keyword-arg
+        unreduced_sum=jnp.zeros((2,), dtype=jnp.float32),
+        denominator=jnp.zeros((2,), dtype=jnp.float32),
+    )
+    recorder = metrics_module.MetricsRecorder()
+    recorder.buffer_metrics(train_step=0, name="m", metric=sample)
+
+    # Against a pending item, shapes are compared per micro-batch.
+    with self.assertRaisesRegex(
+        ValueError,
+        r"unreduced_sum shape \(2,\) does not match the per-micro-batch shape \(3,\)",
+    ):
+      recorder.buffer_metrics(train_step=0, name="m", metric=reshaped)
+    stored = recorder.get_step_metrics(0).weighted_metrics["m"]
+    self.assertEqual(stored.unreduced_sum.shape, (1, 3))
+
+    # Against the flushed entry, the leading micro-batch axis is ignored.
+    with self.assertRaisesRegex(
+        ValueError,
+        r"unreduced_sum shape \(2,\) does not match the per-micro-batch shape \(3,\)",
+    ):
+      recorder.buffer_metrics(train_step=0, name="m", metric=reshaped)
+    recorder.buffer_metrics(train_step=0, name="m", metric=sample)
+    stored = recorder.get_step_metrics(0).weighted_metrics["m"]
+    self.assertEqual(stored.unreduced_sum.shape, (2, 3))
+    self.assertEqual(stored.denominator.shape, (2, 3))
 
   def test_metrics_recorder_keeps_same_id_buffers_apart(self):
     """Two history buffers with the same step id never share pending items.
@@ -1518,7 +1979,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
       recorder.buffer_metrics(
           train_step=0,
           name="bad_wm_sum",
-          metric=abstract_engine.WeightedMetric(unreduced_sum="bad", denominator=1.0),
+          metric=sft_utils.WeightedMetric(unreduced_sum="bad", denominator=1.0),
       )
 
     with self.assertRaisesRegex(
@@ -1528,7 +1989,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
       recorder.buffer_metrics(
           train_step=0,
           name="bad_wm_shape",
-          metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.zeros((2, 3)), denominator=jnp.zeros((2, 4))),
+          metric=sft_utils.WeightedMetric(unreduced_sum=jnp.zeros((2, 3)), denominator=jnp.zeros((2, 4))),
       )
 
     self.assertEmpty(recorder._metrics_buffer)
@@ -1538,7 +1999,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     recorder.buffer_metrics(
         train_step=0,
         name="bf16_wm",
-        metric=abstract_engine.WeightedMetric(
+        metric=sft_utils.WeightedMetric(
             unreduced_sum=jnp.array(3.0, dtype=jnp.bfloat16),
             denominator=jnp.array(2.0, dtype=jnp.bfloat16),
         ),
@@ -1556,7 +2017,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
       recorder.buffer_metrics(
           train_step=0,
           name="m",
-          metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.array(1.0), denominator=jnp.array(1.0)),
+          metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array(1.0), denominator=jnp.array(1.0)),
       )
 
   def test_metrics_recorder_flush_failure_keeps_pending_items(self):
@@ -1565,7 +2026,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     recorder.buffer_metrics(
         train_step=0,
         name="loss",
-        metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.array(4.0), denominator=jnp.array(1.0)),
+        metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array(4.0), denominator=jnp.array(1.0)),
     )
     recorder.buffer_metrics(train_step=0, name="grad_norm", metric=jnp.array(1.5))
     buffer = recorder._metrics_buffer[-1]
@@ -1619,7 +2080,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
       recorder.buffer_metrics(
           train_step=0,
           name="loss",
-          metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.array(2.0 * mb), denominator=jnp.array(1.0)),
+          metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array(2.0 * mb), denominator=jnp.array(1.0)),
       )
 
     with (
@@ -1647,7 +2108,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
       recorder.buffer_metrics(
           train_step=step,
           name="loss",
-          metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.array(float(step)), denominator=jnp.array(1.0)),
+          metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array(float(step)), denominator=jnp.array(1.0)),
       )
 
     live = {id(b) for b in recorder._metrics_buffer}
@@ -1666,7 +2127,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     recorder.buffer_metrics(
         train_step=0,
         name="loss",
-        metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.array(1.0), denominator=jnp.array(1.0)),
+        metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array(1.0), denominator=jnp.array(1.0)),
     )
     recorder.cleanup()
     self.assertEmpty(recorder._pending_scalar)
@@ -1682,7 +2143,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     def _loss_fn(model, *args, **kwargs):
       return (
-          abstract_engine.WeightedMetric(
+          sft_utils.WeightedMetric(
               unreduced_sum=jnp.sum(model.weights[...]),
               denominator=jnp.array(1.0),
           ),
@@ -1707,7 +2168,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     t.with_loss_fn(
         lambda *args, **kwargs: (
-            abstract_engine.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
+            sft_utils.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
             {},
         )
     )
@@ -1762,13 +2223,13 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     payload = DummyPayload()
 
     def _loss_fn(model, *args, **kwargs):
-      return abstract_engine.LossOutput(
-          primary_loss=abstract_engine.WeightedMetric(
+      return sft_utils.LossOutput(
+          primary_loss=sft_utils.WeightedMetric(
               unreduced_sum=jnp.sum(model.weights[...]) * 8.0,
               denominator=jnp.array(4.0),
           ),
           aux_metrics={
-              "metric_a": abstract_engine.WeightedMetric(unreduced_sum=jnp.array(12.0), denominator=jnp.array(3.0)),
+              "metric_a": sft_utils.WeightedMetric(unreduced_sum=jnp.array(12.0), denominator=jnp.array(3.0)),
               "metric_b": jnp.array(0.42),
           },
       )
@@ -1834,7 +2295,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     def _loss_fn(model, **kwargs):
       seen.update(kwargs)
-      return abstract_engine.WeightedMetric(
+      return sft_utils.WeightedMetric(
           unreduced_sum=jnp.sum(model.weights[...]) * 8.0,
           denominator=jnp.array(4.0),
       )
@@ -1860,7 +2321,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
           params=params,
           is_train=is_train,
       )
-      return abstract_engine.WeightedMetric(
+      return sft_utils.WeightedMetric(
           unreduced_sum=jnp.sum(model.weights[...]) * 8.0,
           denominator=jnp.array(4.0),
       )
@@ -1927,7 +2388,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     t.with_loss_fn(
         lambda model, **kwargs: (
-            abstract_engine.WeightedMetric(jnp.array(1.0), jnp.array(1.0)),
+            sft_utils.WeightedMetric(jnp.array(1.0), jnp.array(1.0)),
             {},
         )
     )
@@ -1962,7 +2423,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     t_dummy = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     t_dummy.with_loss_fn(
         lambda model, **kwargs: (
-            abstract_engine.WeightedMetric(jnp.array(1.0), jnp.array(1.0)),
+            sft_utils.WeightedMetric(jnp.array(1.0), jnp.array(1.0)),
             {},
         )
     )
@@ -1976,7 +2437,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
   def test_gen_model_input_fn_returning_a_non_dict_raises(self):
     """The adapter's contract is a dict of kwargs; anything else fails clearly."""
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
-    t.with_loss_fn(lambda model, **kwargs: abstract_engine.WeightedMetric(jnp.array(1.0), jnp.array(1.0)))
+    t.with_loss_fn(lambda model, **kwargs: sft_utils.WeightedMetric(jnp.array(1.0), jnp.array(1.0)))
     t.with_gen_model_input_fn(lambda payload: payload)
     with self.assertRaisesRegex(TypeError, "must return a dict of loss-fn keyword arguments"):
       t.fwd_bwd(DummyPayload())
@@ -1991,7 +2452,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     def _loss_fn(model, tokens, algo_config, pad_id, eos_id):
       del tokens, algo_config, pad_id, eos_id
-      return abstract_engine.WeightedMetric(
+      return sft_utils.WeightedMetric(
           unreduced_sum=jnp.sum(model.weights[...]) * 8.0,
           denominator=jnp.array(4.0),
       )
@@ -2008,29 +2469,25 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     return t
 
   def test_compiled_path_closes_over_non_array_loss_arguments(self):
-    """A batch mixing arrays with plain objects still compiles, and matches eager.
-
-    `algo_config` is not a JAX type, so passing it as a jit argument fails outright. It
-    has to be closed over instead. Comparing gradients against the eager path is what
-    proves the closed-over values actually reached the loss rather than being dropped.
-    """
+    """A batch mixing arrays with plain objects compiles cleanly in both AOT and lazy modes."""
     algo_config = types.SimpleNamespace(beta=0.0, epsilon=0.2)
 
-    eager = self._engine_with_mixed_batch(algo_config)
-    eager.fwd_bwd(DummyPayload())
-    self.assertFalse(eager._compiled, "an engine that never called compile() must stay eager")
+    lazy = self._engine_with_mixed_batch(algo_config)
+    self.assertFalse(lazy._compiled)
+    lazy.fwd_bwd(DummyPayload())
+    self.assertTrue(lazy._compiled)
 
-    compiled = self._engine_with_mixed_batch(algo_config)
-    compiled.compile(DummyPayload())
-    self.assertTrue(compiled._compiled)
-    compiled.fwd_bwd(DummyPayload())
+    aot = self._engine_with_mixed_batch(algo_config)
+    aot.compile(DummyPayload())
+    self.assertTrue(aot._compiled)
+    aot.fwd_bwd(DummyPayload())
 
     np.testing.assert_allclose(
-        compiled._accumulated_grads["weights"],
-        eager._accumulated_grads["weights"],
+        aot._accumulated_grads["weights"],
+        lazy._accumulated_grads["weights"],
         rtol=1e-5,
     )
-    np.testing.assert_allclose(compiled._accumulated_grads["weights"], jnp.array([8.0, 8.0]), rtol=1e-5)
+    np.testing.assert_allclose(aot._accumulated_grads["weights"], jnp.array([8.0, 8.0]), rtol=1e-5)
 
   def test_compile_without_dummy_data_defers_to_first_fwd_bwd(self):
     """`compile(None)` cannot know input shapes, so it defers instead of failing.
@@ -2051,20 +2508,40 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.assertTrue(t._compiled)
     np.testing.assert_allclose(t._accumulated_grads["weights"], jnp.array([8.0, 8.0]), rtol=1e-5)
 
+  def test_strip_metadata(self):
+    """`_strip_metadata` clears dataclass `metadata` fields and leaves plain dicts untouched."""
+    plain_batch = {"inputs": np.zeros((2, 4), dtype=np.int32)}
+    self.assertIs(maxtext_engine._strip_metadata(plain_batch), plain_batch)
+    self.assertEqual(maxtext_engine._strip_metadata(DummyPayload(metadata={"tag": object()})).metadata, {})
+
   def test_compile_expands_routed_experts_placeholder_from_config(self):
-    """`compile()` expands a `(B, S, 0, 0)` `routed_experts` placeholder using config."""
-    # pyconfig objects are read-only, so build a config with the routing dims instead
-    # of mutating `self.mock_config`.
-    config = self.setup_config(override_model_config=True, base_num_decoder_layers=3, num_experts_per_tok=4)
+    """`compile()` expands and encodes `(B, S, 0, 0)` `routed_experts` placeholders.
+
+    `DummyNNXModel` defines no `.config` attribute, exercising `resolve_dummy_routed_experts`'s
+    fallback to `self._config` alongside `routed_experts_encode_fn`.
+    """
+    config = self.setup_config(
+        override_model_config=True,
+        base_num_decoder_layers=3,
+        num_experts_per_tok=4,
+        num_experts=16,
+        base_mlp_dim=64,
+        base_moe_mlp_dim=64,
+    )
     t = maxtext_engine.MaxTextTrainingEngine(config)
-    seen_shapes = []
+    seen_avals = []
 
     def _loss_fn(model, routed_experts):
-      seen_shapes.append(routed_experts.shape)
-      return abstract_engine.WeightedMetric(
+      seen_avals.append((routed_experts.shape, routed_experts.dtype))
+      return sft_utils.WeightedMetric(
           unreduced_sum=jnp.sum(model.weights[...]) * 8.0 + jnp.sum(routed_experts) * 0.0,
           denominator=jnp.array(4.0),
       )
+
+    def _encode_fn(arr, *, num_experts):
+      self.assertEqual(arr.shape, (2, 8, 3, 4))
+      self.assertEqual(num_experts, 16)
+      return arr.astype(np.uint8)
 
     t.with_loss_fn(_loss_fn)
     t.with_gen_model_input_fn(lambda payload: {"routed_experts": payload.routed_experts})
@@ -2076,14 +2553,16 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
         completion_mask=np.ones((2, 5), dtype=np.int32),
         advantages=np.zeros((2,), dtype=np.float32),
         routed_experts=np.empty((2, 8, 0, 0), dtype=np.int16),
+        metadata={"routed_experts_encode_fn": _encode_fn, "step_tag": object()},
     )
     t.compile(dummy_payload)
     self.assertTrue(t._compiled)
-    self.assertIn((2, 8, 3, 4), seen_shapes)
+    self.assertIn(((2, 8, 3, 4), jnp.dtype(jnp.uint8)), seen_avals)
 
     real_payload = dataclasses.replace(
         dummy_payload,
-        routed_experts=np.zeros((2, 8, 3, 4), dtype=np.int16),
+        routed_experts=np.zeros((2, 8, 3, 4), dtype=np.uint8),
+        metadata={"step_tag": object()},
     )
     with mock.patch.object(t, "_compile_for_batch", wraps=t._compile_for_batch) as mock_compile:
       t.fwd_bwd(real_payload)
@@ -2103,7 +2582,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     def _loss_fn(model, tokens, algo_config):
       del tokens
-      return abstract_engine.WeightedMetric(
+      return sft_utils.WeightedMetric(
           unreduced_sum=jnp.sum(model.weights[...]) * 8.0 * algo_config.scale,
           denominator=jnp.array(4.0),
       )
@@ -2122,27 +2601,18 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     t.fwd_bwd(DummyPayload())
     np.testing.assert_allclose(t._accumulated_grads["weights"], jnp.array([24.0, 24.0]), rtol=1e-5)
 
-  def test_uncomparable_static_arguments_warn_once(self):
-    """An uncomparable static argument recompiles every step, and says so once.
-
-    Failing towards recompilation is right for correctness, but its cost is unbounded: if
-    the comparison always raises, every fwd_bwd recompiles. XLA's cache can disguise that
-    as merely a slow run, so it must be diagnosable -- and warning per step would itself
-    be the noise.
-    """
+  def test_uncomparable_static_arguments_raise_type_error(self):
+    """An uncomparable static loss argument fails fast instead of triggering per-step recompiles."""
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
 
     def _loss_fn(model, tokens, algo_config):
       del tokens, algo_config
-      return abstract_engine.WeightedMetric(
+      return sft_utils.WeightedMetric(
           unreduced_sum=jnp.sum(model.weights[...]) * 8.0,
           denominator=jnp.array(4.0),
       )
 
     t.with_loss_fn(_loss_fn)
-    # A fresh object per call holding an array: equality compares elementwise, so bool()
-    # is ambiguous. Reusing one instance would short-circuit on identity and stay
-    # comparable, which is why today's functools.partial adapter is unaffected.
     t.with_gen_model_input_fn(
         lambda payload: {
             "tokens": payload.token_ids,
@@ -2151,26 +2621,16 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     )
     t.compile(DummyPayload())
 
-    with self.assertLogs(level="WARNING") as logs:
-      for _ in range(3):
-        t.fwd_bwd(DummyPayload())
+    with self.assertRaisesRegex(TypeError, "Static loss arguments") as fwd_ctx:
+      t.fwd_bwd(DummyPayload())
+    self.assertIsInstance(fwd_ctx.exception.__cause__, ValueError)
 
-    matching = [line for line in logs.output if "Could not compare" in line]
-    self.assertLen(matching, 1, f"expected exactly one warning, got {len(matching)}")
-    self.assertIn("recompile on EVERY fwd_bwd", matching[0])
-    # Names the culprit. The halves are compared separately precisely so that a
-    # badly-behaved treedef cannot be reported as the caller's static arguments.
-    self.assertIn("static loss arguments", matching[0])
-    # Correctness is unaffected: it still recompiles rather than reusing a stale kernel.
-    self.assertTrue(t._compiled)
+    with self.assertRaisesRegex(TypeError, "Static loss arguments") as eval_ctx:
+      t.eval_step(DummyPayload())
+    self.assertIsInstance(eval_ctx.exception.__cause__, ValueError)
 
-  def test_uncomparable_batch_structure_is_reported_as_structure(self):
-    """A structural comparison failure must not be blamed on static loss arguments.
-
-    The signature is one tuple, so comparing it whole would funnel any misbehaving
-    treedef or shape entry into the static-argument message and send a reader looking at
-    their `gen_model_input_fn` for a fault that is not there.
-    """
+  def test_uncomparable_batch_structure_propagates_without_static_arg_message(self):
+    """A structural signature comparison error propagates directly without blaming static arguments."""
 
     class _Hostile:
       # `__eq__`, not `__ne__`: tuple comparison probes its elements with `==`.
@@ -2182,16 +2642,100 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     t = self._engine_with_mixed_batch(types.SimpleNamespace(beta=0.0))
     t.compile(DummyPayload())
-    # Corrupt only the structural half; the static half stays perfectly comparable.
     t._compiled_signature = (_Hostile(), (), t._compiled_signature[2])
 
-    with self.assertLogs(level="WARNING") as logs:
+    with self.assertRaisesRegex(ValueError, "hostile structural comparison"):
       t.fwd_bwd(DummyPayload())
 
-    matching = [line for line in logs.output if "Could not compare" in line]
-    self.assertLen(matching, 1)
-    self.assertIn("batch structure", matching[0])
-    self.assertNotIn("static loss arguments", matching[0])
+  def test_sown_intermediates_do_not_widen_cached_model_rest(self):
+    """Ephemeral `sow(nnx.Intermediate, ...)` outputs are stripped so cached pure state stays valid."""
+    mesh = jax.sharding.Mesh(
+        maxtext_utils.create_device_mesh(self.mock_config),
+        self.mock_config.mesh_axes,
+    )
+    self.mock_from_pretrained.return_value = (DummyStatefulNNXModel(), mesh)
+    t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
+
+    def loss_fn(model, *_args, **_kwargs):
+      model.sow(nnx.Intermediate, "probe", jnp.array(1.0))
+      model.calls.value = model.calls.value + 1.0
+      return (
+          sft_utils.WeightedMetric(
+              unreduced_sum=jnp.sum(model.weights.value),
+              denominator=jnp.array(1.0),
+          ),
+          {},
+      )
+
+    t.with_loss_fn(loss_fn)
+    # Seed a stale intermediate before compilation so `_refresh_pure_state`'s pop is covered too.
+    t.model.sow(nnx.Intermediate, "stale", jnp.array(0.0))
+    before = np.asarray(t.model.weights.value).copy()
+    for _ in range(2):
+      t.fwd_bwd(DummyPayload())
+      t.update()
+
+    self.assertEmpty(jax.tree.leaves(nnx.state(t.model, nnx.Intermediate)))
+    self.assertIsNotNone(t._params_pure)  # pylint: disable=protected-access
+    self.assertIsNotNone(t._rest_pure)  # pylint: disable=protected-access
+    self.assertEqual(float(t.model.calls.value), 2.0)
+    self.assertFalse(np.allclose(np.asarray(t.model.weights.value), before))
+
+  def test_preexisting_intermediates_stay_consistent_across_fwd_only_eval_and_train(self):
+    """Pre-existing `nnx.Intermediate` variables are stripped across `fwd_only`, `eval_step`, and training."""
+    mesh = jax.sharding.Mesh(
+        maxtext_utils.create_device_mesh(self.mock_config),
+        self.mock_config.mesh_axes,
+    )
+
+    def loss_fn(model, *_args, **_kwargs):
+      model.calls.value = model.calls.value + 1.0
+      return (
+          sft_utils.WeightedMetric(
+              unreduced_sum=jnp.sum(model.weights.value),
+              denominator=jnp.array(1.0),
+          ),
+          {},
+      )
+
+    payload = DummyPayload(
+        token_ids=np.ones((2, 2), dtype=np.float32),
+        token_mask=np.ones((2, 2), dtype=np.float32),
+    )
+
+    # Path 1: `fwd_only` before `compile()` must not bake a stale intermediate into `_compiled_fwd_only`.
+    self.mock_from_pretrained.return_value = (DummyStatefulNNXModel(), mesh)
+    t_fwd = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
+    t_fwd.with_loss_fn(loss_fn)
+    t_fwd.with_fwd_only_fn(lambda model, p: jnp.sum(model.weights.value) + jnp.sum(p.token_ids))
+    t_fwd.model.sow(nnx.Intermediate, "stale", jnp.array(0.0))
+
+    out_before = t_fwd.fwd_only(payload)
+    compiled_fwd_only = t_fwd._compiled_fwd_only
+    self.assertEmpty(jax.tree.leaves(nnx.state(t_fwd.model, nnx.Intermediate)))
+
+    t_fwd.compile(payload)
+    t_fwd.fwd_bwd(payload)
+    t_fwd.update()
+    out_after = t_fwd.fwd_only(payload)
+    self.assertIs(t_fwd._compiled_fwd_only, compiled_fwd_only)
+    self.assertNotAlmostEqual(float(out_after), float(out_before))
+
+    # Path 2: deferred `compile(None)` -> `eval_step` -> `fwd_bwd` -> `eval_step` must share one `rest` structure.
+    self.mock_from_pretrained.return_value = (DummyStatefulNNXModel(), mesh)
+    t_eval = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
+    t_eval.with_loss_fn(loss_fn)
+    t_eval.model.sow(nnx.Intermediate, "stale", jnp.array(0.0))
+
+    t_eval.compile(None)
+    t_eval.eval_step(payload)
+    compiled_eval = t_eval._compiled_eval
+    self.assertEmpty(jax.tree.leaves(nnx.state(t_eval.model, nnx.Intermediate)))
+
+    t_eval.fwd_bwd(payload)
+    t_eval.update()
+    t_eval.eval_step(payload)
+    self.assertIs(t_eval._compiled_eval, compiled_eval)
 
   def test_compiled_kernel_is_rebuilt_when_the_batch_shape_changes(self):
     """A differently-shaped batch recompiles rather than raising a sharding mismatch.
@@ -2207,6 +2751,106 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     self.assertNotEqual(first_signature, t._compiled_signature)
     self.assertTrue(t._compiled)
+
+  def test_compile_kernels_and_failed_compile_preserve_compiled_state(self):
+    """`compile_kernels` and failed compiles leave `_compiled` and `_compiled_signature` intact."""
+    holder = [types.SimpleNamespace(scale=1.0)]
+    t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
+
+    def _loss_fn(model, tokens, algo_config):
+      del tokens
+      return sft_utils.WeightedMetric(
+          unreduced_sum=jnp.sum(model.weights[...]) * algo_config.scale,
+          denominator=jnp.array(1.0),
+      )
+
+    t.with_loss_fn(_loss_fn)
+    t.with_gen_model_input_fn(lambda payload: {"tokens": payload.token_ids, "algo_config": holder[0]})
+
+    compiled_kernels = t.compile_kernels(DummyPayload())
+    self.assertEqual(set(compiled_kernels), set(maxtext_engine.KERNEL_NAMES))
+    self.assertFalse(t._compiled)
+    self.assertIsNone(t._compiled_signature)
+    self.assertIsNone(t._compiled_fwd_bwd)
+
+    with mock.patch.object(jax.stages.Lowered, "compile", side_effect=RuntimeError("boom")):
+      with self.assertRaisesRegex(RuntimeError, "boom"):
+        t.compile(DummyPayload())
+    self.assertFalse(t._compiled)
+    self.assertIsNone(t._compiled_signature)
+
+    t.compile(DummyPayload())
+    self.assertTrue(t._compiled)
+    sig_a = t._compiled_signature
+    self.assertIsNotNone(sig_a)
+
+    holder[0] = types.SimpleNamespace(scale=3.0)
+    t.compile_kernels(DummyPayload())
+    self.assertEqual(t._compiled_signature, sig_a)
+
+    t.fwd_bwd(DummyPayload())
+    self.assertNotEqual(t._compiled_signature, sig_a)
+    np.testing.assert_allclose(t._accumulated_grads["weights"], jnp.array([3.0, 3.0]), rtol=1e-5)
+    t.update()
+
+  def test_compile_xla_flags_forwarded_on_lazy_fwd_bwd_and_eval(self):
+    """`config.compile_xla_flags` reaches `.compile()` for both lazy `eval_step` and `fwd_bwd`."""
+    cfg = self.setup_config(compile_xla_flags="--xla_cpu_enable_fast_math=False")
+    t = maxtext_engine.MaxTextTrainingEngine(cfg)
+
+    def _loss_fn(model, *_args, **_kwargs):
+      return sft_utils.WeightedMetric(
+          unreduced_sum=jnp.sum(model.weights[...]),
+          denominator=jnp.array(1.0),
+      )
+
+    t.with_loss_fn(_loss_fn)
+    orig_compile = jax.stages.Lowered.compile
+    seen_options: list[dict[str, Any] | None] = []
+
+    def _recording_compile(lowered_self, *args, **kwargs):
+      seen_options.append(kwargs.get("compiler_options"))
+      return orig_compile(lowered_self, *args, **kwargs)
+
+    with mock.patch.object(jax.stages.Lowered, "compile", new=_recording_compile):
+      t.eval_step(DummyPayload())
+      t.fwd_bwd(DummyPayload())
+
+    self.assertLen(seen_options, 4)
+    self.assertEqual(seen_options, [{"xla_cpu_enable_fast_math": "False"}] * 4)
+
+  def test_align_batch_inputs_and_step0_eval_handle_unplaced_leaves(self):
+    """`_align_batch_inputs` places rank-0/empty leaves and step-0 `eval_step` settles state."""
+    mesh = jax.sharding.Mesh(
+        maxtext_utils.create_device_mesh(self.mock_config),
+        self.mock_config.mesh_axes,
+    )
+    self.mock_from_pretrained.return_value = (DummyStatefulNNXModel(), mesh)
+    t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
+
+    batch = {"scalar": jnp.array(2.0), "empty": jnp.zeros((2, 0), dtype=jnp.int32)}
+    self.assertNotIsInstance(batch["scalar"].sharding, jax.sharding.NamedSharding)
+    self.assertNotIsInstance(batch["empty"].sharding, jax.sharding.NamedSharding)
+    aligned = t._align_batch_inputs(batch)
+    expected = t._batch_data_shardings(batch)
+    self.assertIsInstance(aligned["scalar"].sharding, jax.sharding.NamedSharding)
+    self.assertEqual(aligned["scalar"].sharding, expected["scalar"])
+    self.assertIsInstance(aligned["empty"].sharding, jax.sharding.NamedSharding)
+    self.assertEqual(aligned["empty"].sharding, expected["empty"])
+
+    self.assertNotIsInstance(t.model.weights.value.sharding, jax.sharding.NamedSharding)
+    self.assertNotIsInstance(t.model.calls.value.sharding, jax.sharding.NamedSharding)
+
+    def _loss_fn(model, *_args, **_kwargs):
+      return sft_utils.WeightedMetric(
+          unreduced_sum=jnp.sum(model.weights.value) + model.calls.value,
+          denominator=jnp.array(1.0),
+      )
+
+    t.with_loss_fn(_loss_fn)
+    t.eval_step(DummyPayload())
+    self.assertIsInstance(t.model.weights.value.sharding, jax.sharding.NamedSharding)
+    self.assertIsInstance(t.model.calls.value.sharding, jax.sharding.NamedSharding)
 
   def test_conforms_to_tunix_abstract_trainer(self):
     """Every method Tunix's AbstractTrainer requires exists on the engine.
@@ -2227,39 +2871,424 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
         "Implement them, or record why the divergence is intended.",
     )
 
-  def test_shared_types_are_tunix_classes(self):
-    """The engine's data types are Tunix's own, which is what makes a Tunix loss work.
+  def test_engine_types_weighted_metric_compute_matches_tunix_and_handles_zero_denom(
+      self,
+  ):
+    """`engine_types.WeightedMetric` matches Tunix bounds ordering and zeroes 0/0 without NaN."""
+    cases = [
+        (6.0, 3.0, None, None, 2.0),
+        (6.0, 2.0, 1.0, None, 2.0),
+        (6.0, 1.0, None, 4.0, 1.5),
+        # `eps` is added before `min_denom` clamping: max(1.0 + 1.5, 2.0) == 2.5.
+        (5.0, 1.0, 1.5, 2.0, 2.0),
+        (5.0, 0.2, 0.3, 2.0, 2.5),
+        # Zero denominator (and zero after eps) returns 0.0 instead of NaN/Inf.
+        (5.0, 0.0, None, None, 0.0),
+        (5.0, 0.0, 0.0, None, 0.0),
+        (5.0, -0.5, 0.5, None, 0.0),
+    ]
+    for total, count, eps, min_denom, expected in cases:
+      with self.subTest(total=total, count=count, eps=eps, min_denom=min_denom):
+        mt_metric = engine_types.WeightedMetric(
+            unreduced_sum=jnp.array(total, dtype=jnp.float32),
+            denominator=jnp.array(count, dtype=jnp.float32),
+            eps=eps,
+            min_denom=min_denom,
+        )
+        tunix_metric = sft_utils.WeightedMetric(
+            unreduced_sum=jnp.array(total, dtype=jnp.float32),
+            denominator=jnp.array(count, dtype=jnp.float32),
+            eps=eps,
+            min_denom=min_denom,
+        )
+        mt_val = float(mt_metric.compute())
+        tunix_val = float(tunix_metric.compute())
+        self.assertTrue(np.isfinite(mt_val))
+        self.assertAlmostEqual(mt_val, expected, places=5)
+        self.assertAlmostEqual(mt_val, tunix_val, places=6)
+        self.assertAlmostEqual(
+            float(mt_metric.compute_scale()),
+            float(tunix_metric.compute_scale()),
+            places=6,
+        )
 
-    A same-named local copy would make every isinstance check in diff_wrapper miss and
-    surface as "Unsupported return type from loss function".
-    """
-    self.assertIs(abstract_engine.LossOutput, sft_utils.LossOutput)
-    self.assertIs(abstract_engine.WeightedMetric, sft_utils.WeightedMetric)
-    self.assertIs(abstract_engine.TrainerPayload, datatypes.TrainerPayload)
-    self.assertIs(abstract_engine.RLTrainerPayload, datatypes.RLTrainerPayload)
-
-    tunix_metric = sft_utils.WeightedMetric(unreduced_sum=jnp.array(4.0), denominator=jnp.array(2.0))
-    self.assertIsInstance(tunix_metric, abstract_engine.WeightedMetric)
-    self.assertIsInstance(
-        sft_utils.LossOutput(primary_loss=tunix_metric, aux_metrics={}),
-        abstract_engine.LossOutput,
+  def test_weighted_metric_structural_predicates(self):
+    """`is_weighted_metric` and `is_plain_weighted_metric` classify plain, subclass, and class objects."""
+    plain_mt = engine_types.WeightedMetric(unreduced_sum=jnp.array(2.0), denominator=jnp.array(1.0))
+    plain_tunix = sft_utils.WeightedMetric(unreduced_sum=jnp.array(2.0), denominator=jnp.array(1.0))
+    sub_mt = _MaxTextWeightedMetricSubclass(  # pylint: disable=unexpected-keyword-arg
+        unreduced_sum=jnp.array([1.0, 2.0]), denominator=jnp.array([1.0, 1.0])
     )
+    sub_tunix = _StructuredWeightedMetric.from_arrays(np.array([0.1, 0.9]), np.array([0.2, 0.8]))
 
-    # Must be the sft.utils class, not the same-named one in tunix.dist_rl.metrics
-    # whose compute()/compute_scale() raise NotImplementedError -- importing that one
-    # would break gradient scaling at runtime rather than at import.
-    self.assertEqual(float(tunix_metric.compute()), 2.0)
+    self.assertTrue(engine_types.is_weighted_metric(plain_mt))
+    self.assertTrue(engine_types.is_plain_weighted_metric(plain_mt))
+    self.assertTrue(engine_types.is_weighted_metric(plain_tunix))
+    self.assertTrue(engine_types.is_plain_weighted_metric(plain_tunix))
 
-    # What actually arrives at fwd_bwd from GRPOAdapter.create_trainer_payloads.
-    rl_payload = datatypes.RLTrainerPayload(
-        prompt_ids=jnp.zeros((1, 4)),
-        prompt_mask=jnp.ones((1, 4)),
-        completion_ids=jnp.zeros((1, 4)),
-        completion_mask=jnp.ones((1, 4)),
-        advantages=jnp.zeros((1,)),
+    self.assertTrue(engine_types.is_weighted_metric(sub_mt))
+    self.assertFalse(engine_types.is_plain_weighted_metric(sub_mt))
+    self.assertTrue(engine_types.is_weighted_metric(sub_tunix))
+    self.assertFalse(engine_types.is_plain_weighted_metric(sub_tunix))
+
+    # Class objects (not instances), non-dataclasses, init=False dataclasses, and
+    # incomplete objects must be rejected so `MetricsRecorder._flush_buffer` never fails later.
+    named_tuple_metric = _NamedTupleWeightedMetric(unreduced_sum=jnp.array(2.0), denominator=jnp.array(1.0))
+    for non_instance in (
+        engine_types.WeightedMetric,
+        sft_utils.WeightedMetric,
+        _StructuredWeightedMetric,
+        jnp.array(1.0),
+        named_tuple_metric,
+        _PlainClassWeightedMetric(unreduced_sum=jnp.array(2.0), denominator=jnp.array(1.0)),
+        _NonInitWeightedMetric(denominator=jnp.array(1.0)),
+        types.SimpleNamespace(
+            unreduced_sum=jnp.array(1.0),
+            denominator=jnp.array(1.0),
+            eps=None,
+            min_denom=None,
+        ),
+        types.SimpleNamespace(
+            unreduced_sum=jnp.array(1.0),
+            denominator=jnp.array(1.0),
+            eps=None,
+            min_denom=None,
+            compute=123,
+        ),
+    ):
+      self.assertFalse(engine_types.is_weighted_metric(non_instance))
+      self.assertFalse(engine_types.is_plain_weighted_metric(non_instance))
+
+    with self.assertRaisesRegex(TypeError, "Unsupported return type"):
+      maxtext_engine._normalize_loss_output(named_tuple_metric, has_aux=False)
+
+    # Standalone custom dataclasses (not inheriting from WeightedMetric) are
+    # valid weighted metrics but must NOT be classified as plain (they stack along axis 0).
+    standalone_custom = _StandaloneCustomWeightedMetric(
+        unreduced_sum=jnp.array([1.0, 2.0]), denominator=jnp.array([1.0, 1.0])
     )
-    self.assertIsInstance(rl_payload, abstract_engine.TrainerPayload)
-    self.assertIsInstance(rl_payload, abstract_engine.RLTrainerPayload)
+    self.assertTrue(engine_types.is_weighted_metric(standalone_custom))
+    self.assertFalse(engine_types.is_plain_weighted_metric(standalone_custom))
+
+    standalone_recorder = metrics_module.MetricsRecorder()
+    for i in range(2):
+      standalone_recorder.buffer_metrics(
+          train_step=0,
+          name="standalone",
+          metric=_StandaloneCustomWeightedMetric(
+              unreduced_sum=jnp.array([1.0 + i, 2.0 + i], dtype=jnp.float32),
+              denominator=jnp.array([1.0, 1.0], dtype=jnp.float32),
+          ),
+      )
+    standalone_buf = standalone_recorder.get_step_metrics(0)
+    self.assertIs(
+        type(standalone_buf.weighted_metrics["standalone"]),
+        _StandaloneCustomWeightedMetric,
+    )
+    self.assertEqual(standalone_buf.weighted_metrics["standalone"].unreduced_sum.shape, (2, 2))
+
+  def test_metrics_recorder_handles_engine_types_plain_and_subclassed_metrics(
+      self,
+  ):
+    """MetricsRecorder flattens plain MaxText metrics, stacks subclasses, and forbids cross-framework mixing."""
+    recorder = metrics_module.MetricsRecorder()
+    for i in range(2):
+      recorder.buffer_metrics(
+          train_step=0,
+          name="plain_mt",
+          metric=engine_types.WeightedMetric(
+              unreduced_sum=jnp.array(2.0 * (i + 1)),
+              denominator=jnp.array(1.0),
+              eps=1e-6,
+              min_denom=0.5,
+          ),
+      )
+      recorder.buffer_metrics(
+          train_step=0,
+          name="sub_mt",
+          metric=_MaxTextWeightedMetricSubclass(  # pylint: disable=unexpected-keyword-arg
+              unreduced_sum=jnp.array([1.0 + i, 2.0 + i], dtype=jnp.float32),
+              denominator=jnp.array([1.0, 1.0], dtype=jnp.float32),
+              eps=1e-5,
+              min_denom=0.25,
+              tag="custom_tag",
+          ),
+      )
+
+    with self.assertRaisesRegex(
+        TypeError,
+        r"previously recorded as .*engine_types\.WeightedMetric, cannot record"
+        r" as .*tunix\.sft\.utils\.WeightedMetric",
+    ):
+      recorder.buffer_metrics(
+          train_step=0,
+          name="plain_mt",
+          metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array(1.0), denominator=jnp.array(1.0)),
+      )
+
+    buf = recorder.get_step_metrics(0)
+    self.assertIsNotNone(buf)
+    plain = buf.weighted_metrics["plain_mt"]
+    self.assertIs(type(plain), engine_types.WeightedMetric)
+    self.assertEqual(plain.eps, 1e-6)
+    self.assertEqual(plain.min_denom, 0.5)
+    np.testing.assert_array_equal(plain.unreduced_sum, [2.0, 4.0])
+    np.testing.assert_array_equal(plain.denominator, [1.0, 1.0])
+
+    sub = buf.weighted_metrics["sub_mt"]
+    self.assertIs(type(sub), _MaxTextWeightedMetricSubclass)
+    self.assertEqual(sub.tag, "custom_tag")
+    self.assertEqual(sub.eps, 1e-5)
+    self.assertEqual(sub.min_denom, 0.25)
+    self.assertEqual(sub.unreduced_sum.shape, (2, 2))
+    self.assertAlmostEqual(sub.custom_summary(), 8.0)
+
+  def test_normalize_loss_output_accepts_maxtext_and_tunix_and_preserves_subclasses(
+      self,
+  ):
+    """`_normalize_loss_output` converts plain `engine_types.WeightedMetric` and keeps subclasses intact."""
+    plain_mt = engine_types.WeightedMetric(
+        unreduced_sum=jnp.array(6.0),
+        denominator=jnp.array(2.0),
+        eps=1e-4,
+        min_denom=0.1,
+    )
+    sub_mt = _MaxTextWeightedMetricSubclass(  # pylint: disable=unexpected-keyword-arg
+        unreduced_sum=jnp.array([1.0, 2.0]),
+        denominator=jnp.array([1.0, 1.0]),
+        tag="keep_me",
+    )
+    sub_tunix = _StructuredWeightedMetric.from_arrays(np.array([0.1, 0.9]), np.array([0.2, 0.8]))
+
+    loss_out = engine_types.LossOutput(
+        primary_loss=plain_mt,
+        aux_metrics={
+            "nested": {
+                "plain_mt": engine_types.WeightedMetric(
+                    unreduced_sum=jnp.array(9.0),
+                    denominator=jnp.array(3.0),
+                    eps=1e-3,
+                ),
+                "sub_mt": sub_mt,
+                "sub_tunix": sub_tunix,
+            },
+            "scalar": jnp.array(1.25),
+        },
+    )
+    normalized = maxtext_engine._normalize_loss_output(loss_out, has_aux=False)
+    self.assertIsInstance(normalized, sft_utils.LossOutput)
+    self.assertIs(type(normalized.primary_loss), sft_utils.WeightedMetric)
+    self.assertEqual(normalized.primary_loss.eps, 1e-4)
+    self.assertEqual(normalized.primary_loss.min_denom, 0.1)
+    self.assertIs(
+        type(normalized.aux_metrics["nested"]["plain_mt"]),
+        sft_utils.WeightedMetric,
+    )
+    self.assertEqual(normalized.aux_metrics["nested"]["plain_mt"].eps, 1e-3)
+    self.assertIs(normalized.aux_metrics["nested"]["sub_mt"], sub_mt)
+    self.assertIs(normalized.aux_metrics["nested"]["sub_tunix"], sub_tunix)
+    np.testing.assert_allclose(normalized.aux_metrics["scalar"], 1.25)
+
+    # Bare and 2-tuple returns preserve subclasses and convert plain engine_types.WeightedMetric.
+    bare_sub = maxtext_engine._normalize_loss_output(sub_mt, has_aux=False)
+    self.assertIs(bare_sub.primary_loss, sub_mt)
+    tuple_out = maxtext_engine._normalize_loss_output((plain_mt, {"aux_mt": plain_mt}), has_aux=True)
+    self.assertIs(type(tuple_out.primary_loss), sft_utils.WeightedMetric)
+    self.assertIs(type(tuple_out.aux_metrics["aux_mt"]), sft_utils.WeightedMetric)
+    tuple_no_aux = maxtext_engine._normalize_loss_output((plain_mt, {"aux_mt": plain_mt}), has_aux=False)
+    self.assertEqual(tuple_no_aux.aux_metrics, {})
+
+  def test_engine_step_and_eval_with_engine_types_weighted_metric(self):
+    """`fwd_bwd`, `update(skip_step_on_spikes=True)`, and `eval_step` handle `engine_types.WeightedMetric`."""
+    mesh = self.mock_from_pretrained.return_value[1]
+    for metric_cls in (
+        engine_types.WeightedMetric,
+        _MaxTextWeightedMetricSubclass,
+    ):
+      with self.subTest(metric_cls=metric_cls.__name__):
+        self.mock_from_pretrained.return_value = (DummyNNXModel(), mesh)
+        cfg = self.setup_config(
+            skip_step_on_spikes=True,
+            skip_step_interval=6,
+            skip_step_scaling_factor=6.0,
+        )
+        real_tx = maxtext_engine.optimizers.get_optimizer(cfg, lambda step: jnp.array(0.01))
+        with mock.patch.object(
+            maxtext_engine.train_utils,
+            "create_training_optimizer",
+            return_value=(lambda step: jnp.array(0.01), real_tx),
+        ):
+          t = maxtext_engine.MaxTextTrainingEngine(cfg)
+
+        def _loss_fn(model, *_args, _cls=metric_cls, **_kwargs):
+          return engine_types.LossOutput(
+              primary_loss=_cls(
+                  unreduced_sum=jnp.sum(model.weights[...]) * 4.0,
+                  denominator=jnp.array(2.0),
+              ),
+              aux_metrics={
+                  "kl": _cls(unreduced_sum=jnp.array(6.0), denominator=jnp.array(3.0)),
+              },
+          )
+
+        t.with_loss_fn(_loss_fn)
+        unreduced = t.fwd_bwd(DummyPayload())
+        self.assertIsInstance(unreduced, jax.Array)
+        self.assertAlmostEqual(float(unreduced), 12.0, places=4)
+        self.assertEqual(t.update(), 1)
+
+        train_buf = t.get_metrics(clear_cache=True)
+        self.assertIn("loss", train_buf.weighted_metrics)
+        self.assertIn("kl", train_buf.weighted_metrics)
+        self.assertAlmostEqual(
+            float(train_buf.weighted_metrics["kl"].compute().item()),
+            2.0,
+            places=4,
+        )
+
+        t._throttler.wait_for_all()
+        with mock.patch.object(t._metrics_logger, "write_metrics") as write_metrics:
+          with t.eval_context():
+            t.eval_step(DummyPayload())
+        write_metrics.assert_called_once()
+        eval_buf = write_metrics.call_args.args[0]
+        self.assertIn("loss", eval_buf.weighted_metrics)
+        self.assertIn("kl", eval_buf.weighted_metrics)
+
+  def test_metrics_logger_write_setup_info_redacts_secret_keys(self):
+    """`MetricsLogger.write_setup_info_to_tensorboard` logs setup on process 0 and redacts secrets."""
+    secret = "hf_test_secret_token_123"
+    cfg = self.setup_config(enable_tensorboard=True, hf_access_token=secret)
+    mock_writer = mock.MagicMock()
+    with mock.patch.object(max_utils, "initialize_summary_writer", return_value=mock_writer):
+      logger = metrics_module.MetricsLogger(cfg)
+
+    with mock.patch("jax.process_index", return_value=0):
+      logger.write_setup_info_to_tensorboard({"w": jnp.zeros((2,))})
+    entries = {call.args[0]: call.args[1] for call in mock_writer.add_text.call_args_list}
+    self.assertIn("num_model_parameters", entries)
+    self.assertIn("libtpu_init_args", entries)
+    self.assertEqual(entries.get("run_name"), "test_run")
+    self.assertNotIn("hf_access_token", entries)
+    for value in entries.values():
+      self.assertNotIn(secret, value)
+
+    # Plain dict configs also log non-secret entries while redacting KEYS_NO_LOGGING.
+    mock_writer.add_text.reset_mock()
+    logger._config = {"run_name": "dict_run", "hf_access_token": secret}
+    with mock.patch("jax.process_index", return_value=0):
+      logger.write_setup_info_to_tensorboard({"w": jnp.zeros((2,))})
+    dict_entries = {call.args[0]: call.args[1] for call in mock_writer.add_text.call_args_list}
+    self.assertEqual(dict_entries.get("run_name"), "dict_run")
+    self.assertNotIn("hf_access_token", dict_entries)
+    for value in dict_entries.values():
+      self.assertNotIn(secret, value)
+
+    # Non-zero hosts must not write TensorBoard setup text.
+    mock_writer.add_text.reset_mock()
+    with mock.patch("jax.process_index", return_value=1):
+      logger.write_setup_info_to_tensorboard({"w": jnp.zeros((2,))})
+    mock_writer.add_text.assert_not_called()
+
+  def test_record_metrics_normalizes_plain_engine_types_weighted_metric(self):
+    """`record_metrics` normalizes plain `engine_types.WeightedMetric` to `tunix.sft.utils.WeightedMetric`."""
+    t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
+    t.with_loss_fn(
+        lambda model, *_a, **_kw: engine_types.LossOutput(
+            primary_loss=engine_types.WeightedMetric(
+                unreduced_sum=jnp.sum(model.weights[...]),
+                denominator=jnp.array(1.0),
+            ),
+            aux_metrics={},
+        )
+    )
+    t.record_metrics(
+        "loss",
+        engine_types.WeightedMetric(unreduced_sum=jnp.array(2.0), denominator=jnp.array(1.0), eps=1e-4),
+    )
+    t.record_metrics(
+        "loss",
+        sft_utils.WeightedMetric(unreduced_sum=jnp.array(4.0), denominator=jnp.array(1.0), eps=1e-4),
+    )
+    t.fwd_bwd(DummyPayload())
+    t.record_metrics(
+        "sub_mt",
+        _MaxTextWeightedMetricSubclass(  # pylint: disable=unexpected-keyword-arg
+            unreduced_sum=jnp.array([1.0, 3.0]),
+            denominator=jnp.array([1.0, 1.0]),
+            tag="preserved",
+        ),
+    )
+    t.update()
+
+    buf = t.get_metrics(clear_cache=True)
+    self.assertIs(type(buf.weighted_metrics["loss"]), sft_utils.WeightedMetric)
+    np.testing.assert_allclose(buf.weighted_metrics["loss"].unreduced_sum, [2.0, 4.0, 3.0])
+    self.assertIs(type(buf.weighted_metrics["sub_mt"]), _MaxTextWeightedMetricSubclass)
+    self.assertEqual(buf.weighted_metrics["sub_mt"].tag, "preserved")
+
+  def test_decoupled_training_engine_modules_import_without_tunix(self):
+    """All decoupled training_engine helper modules import cleanly when Tunix/vLLM/Raiden are blocked."""
+    pkg = engine_types.__package__
+    script = """
+import importlib
+import json
+import sys
+from importlib.abc import MetaPathFinder
+
+sys.path[:] = json.loads(sys.argv[1])
+pkg = sys.argv[2]
+blocked_segments = ("tunix", "vllm", "tpu_raiden", "tpu_sync", "maxtext_utils")
+
+def _is_blocked(mod_name: str) -> bool:
+  return any(
+      mod_name == seg
+      or mod_name.startswith(f"{seg}.")
+      or mod_name.endswith(f".{seg}")
+      or f".{seg}." in mod_name
+      for seg in blocked_segments
+  )
+
+class BlockFinder(MetaPathFinder):
+  def find_spec(self, fullname, path=None, target=None):
+    if _is_blocked(fullname):
+      raise ModuleNotFoundError(f"Blocked import: {fullname}", name=fullname)
+    return None
+
+sys.meta_path.insert(0, BlockFinder())
+for mod in (
+    "engine_types",
+    "base_engine",
+    "pretrain_engine",
+    "engine_sharding",
+    "metrics",
+    "inflight_throttler",
+    "checkpointing",
+    "micro_step_profiler",
+    "memory_report",
+):
+  importlib.import_module(f"{pkg}.{mod}")
+  leaked = [m for m in sys.modules if _is_blocked(m)]
+  assert not leaked, f"Blocked modules loaded when importing {pkg}.{mod}: {leaked}"
+"""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            script,
+            json.dumps([p for p in sys.path if p]),
+            pkg,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=os.path.dirname(os.path.abspath(__file__)),
+    )
+    self.assertEqual(
+        result.returncode,
+        0,
+        msg=f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+    )
 
   def test_unsupported_loss_return_raises_naming_the_type(self):
     """An unrecognised return fails loudly and says what it received."""
@@ -2312,7 +3341,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     t.with_loss_fn(
         lambda *args, **kwargs: (
-            abstract_engine.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
+            sft_utils.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
             {},
         )
     )
@@ -2366,16 +3395,16 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     """
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     empty = t.get_metrics(clear_cache=True)
-    self.assertIsInstance(empty, abstract_engine.MetricsBuffer)
+    self.assertIsInstance(empty, engine_types.MetricsBuffer)
     self.assertEqual(empty.id, maxtext_engine.EMPTY_METRICS_BUFFER_ID)
     self.assertEmpty(empty.weighted_metrics)
 
     t.record_metrics(
         name="loss",
-        metric=abstract_engine.WeightedMetric(unreduced_sum=jnp.array(4.0), denominator=jnp.array(2.0)),
+        metric=sft_utils.WeightedMetric(unreduced_sum=jnp.array(4.0), denominator=jnp.array(2.0)),
     )
     buf = t.get_metrics(clear_cache=True)
-    self.assertIsInstance(buf, abstract_engine.MetricsBuffer)
+    self.assertIsInstance(buf, engine_types.MetricsBuffer)
     self.assertNotIsInstance(buf, list)
     self.assertIn("loss", buf.weighted_metrics)
     # A real buffer is identified by its train step, so it never collides with the sentinel.
@@ -2476,7 +3505,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     returned = t.with_loss_fn(
         lambda *args, **kwargs: (
-            abstract_engine.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
+            sft_utils.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
             {},
         )
     )
@@ -2500,7 +3529,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     payload = DummyPayload()
 
     def _loss_fn(model, *args, **kwargs):
-      return abstract_engine.WeightedMetric(
+      return sft_utils.WeightedMetric(
           unreduced_sum=jnp.sum(model.weights[...]) * 8.0,
           denominator=jnp.array(4.0),
       )
@@ -2517,11 +3546,9 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.assertEmpty(metrics.scalar_metrics)
 
   def test_fwd_bwd_with_tunix_spelled_loss_output(self):
-    """A loss written against Tunix's API behaves identically to the MaxText spelling.
+    """A Tunix loss function returning `tunix.sft.utils.LossOutput` is accepted and reduced.
 
-    `abstract_engine.LossOutput` re-exports `tunix.sft.utils.LossOutput`, so a Tunix
-    loss function such as `algo_core.grpo_loss_fn` is accepted by the same branch. The
-    expected values mirror `test_fwd_bwd_with_loss_output_and_aux_metrics`.
+    The expected values mirror `test_fwd_bwd_with_loss_output_and_aux_metrics`.
     """
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     payload = DummyPayload()
@@ -2555,7 +3582,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     `unreduced_sum` is 8 * sum(w) = 24.0 over a denominator of 4.0, so the reported loss
     is 6.0 and each gradient element is 8.0 * compute_scale() = 2.0.
     """
-    return abstract_engine.WeightedMetric(unreduced_sum=jnp.sum(model.weights[...]) * 8.0, denominator=jnp.array(4.0))
+    return sft_utils.WeightedMetric(unreduced_sum=jnp.sum(model.weights[...]) * 8.0, denominator=jnp.array(4.0))
 
   def test_enable_lora_is_rejected_instead_of_silently_full_finetuning(self):
     """This engine has no LoRA path, so the flag must fail loudly."""
@@ -2588,13 +3615,11 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.assertFalse(cfg.skip_step_on_nan)
     self.assertNotIn("step_skipped", buffer.scalar_metrics)
 
-  @parameterized.named_parameters(("eager", False), ("compiled", True))
-  def test_bf16_grads_divided_by_float32_denominator(self, compiled):
+  def test_bf16_grads_divided_by_float32_denominator(self):
     """bf16 accumulated gradients are divided by the float32 denominator, not by a bf16 cast of it.
 
     bf16 holds integers exactly only up to 256, so a denominator of 257 casts to 256. The
-    expected gradient is 256/257 rounded once to bf16 (0.99609375), not 1.0. Checked on both the
-    eager and the compiled path.
+    expected gradient is 256/257 rounded once to bf16 (0.99609375), not 1.0.
     """
     cfg = self.setup_config(gradient_clipping_threshold=0.0, grad_dtype="bfloat16")
     expected = float(jnp.asarray(np.float32(256.0) / np.float32(257.0)).astype(jnp.bfloat16))
@@ -2603,21 +3628,19 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.mock_from_pretrained.return_value = (DummyNNXModel(), self.mock_from_pretrained.return_value[1])
     t = maxtext_engine.MaxTextTrainingEngine(cfg)
     t.with_loss_fn(
-        lambda model, *_a, **_k: abstract_engine.WeightedMetric(
+        lambda model, *_a, **_k: sft_utils.WeightedMetric(
             unreduced_sum=jnp.sum(model.weights[...]) * 256.0, denominator=jnp.array(257.0)
         )
     )
-    if compiled:
-      t.compile(DummyPayload())
+    t.compile(DummyPayload())
     t.fwd_bwd(DummyPayload())
     t.update()
     grad_norm = t.get_metrics(clear_cache=True).scalar_metrics["gradient_norm"]
     # Both elements equal, so the norm is sqrt(2) times the normalized gradient.
     np.testing.assert_allclose(np.asarray(grad_norm), [np.sqrt(2.0) * expected], rtol=1e-6)
 
-  @parameterized.named_parameters(("eager", False), ("compiled", True))
-  def test_grads_accumulate_in_grad_dtype(self, compiled):
-    """Micro-batch gradients are accumulated in `grad_dtype`, on the eager and the compiled path."""
+  def test_grads_accumulate_in_grad_dtype(self):
+    """Micro-batch gradients are accumulated in `grad_dtype`."""
     cfg = self.setup_config(gradient_clipping_threshold=0.0, grad_dtype="bfloat16")
     third = np.float32(1.0) / np.float32(3.0)
     num_micro_batches = 4
@@ -2627,12 +3650,11 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.mock_from_pretrained.return_value = (DummyNNXModel(), self.mock_from_pretrained.return_value[1])
     t = maxtext_engine.MaxTextTrainingEngine(cfg)
     t.with_loss_fn(
-        lambda model, *_a, **_k: abstract_engine.WeightedMetric(
+        lambda model, *_a, **_k: sft_utils.WeightedMetric(
             unreduced_sum=jnp.sum(model.weights[...]) * third, denominator=jnp.array(1.0)
         )
     )
-    if compiled:
-      t.compile(DummyPayload())
+    t.compile(DummyPayload())
     for _ in range(num_micro_batches):
       t.fwd_bwd(DummyPayload())
 
@@ -2644,20 +3666,16 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
   _DENOMINATOR = 3.0
   _MICRO_BATCHES = 4
 
-  def _run_scaled_micro_batches(self, cfg, compiled):
-    """Folds `_MICRO_BATCHES` micro-batches of gradient `_SCALE` over `_DENOMINATOR` tokens into a fresh engine.
-
-    On the eager path, or through the compiled kernels if `compiled` is set.
-    """
+  def _run_scaled_micro_batches(self, cfg):
+    """Folds `_MICRO_BATCHES` micro-batches of gradient `_SCALE` over `_DENOMINATOR` tokens into a fresh engine."""
     self.mock_from_pretrained.return_value = (DummyNNXModel(), self.mock_from_pretrained.return_value[1])
     t = maxtext_engine.MaxTextTrainingEngine(cfg)
     t.with_loss_fn(
-        lambda model, *_a, **_k: abstract_engine.WeightedMetric(
+        lambda model, *_a, **_k: sft_utils.WeightedMetric(
             unreduced_sum=jnp.sum(model.weights[...]) * self._SCALE, denominator=jnp.array(self._DENOMINATOR)
         )
     )
-    if compiled:
-      t.compile(DummyPayload())
+    t.compile(DummyPayload())
     for _ in range(self._MICRO_BATCHES):
       t.fwd_bwd(DummyPayload())
     expected_sum = np.float32(0.0)
@@ -2665,15 +3683,14 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
       expected_sum = np.float32(expected_sum + self._SCALE)
     return t, expected_sum, np.float32(expected_sum / np.float32(self._DENOMINATOR * self._MICRO_BATCHES))
 
-  @parameterized.named_parameters(("eager", False), ("compiled", True))
-  def test_float32_grad_dtype_stays_float32(self, compiled):
+  def test_float32_grad_dtype_stays_float32(self):
     """Under grad_dtype=float32 the default is float32 end to end: nothing is rounded through bf16.
 
     Checks the values, not just the dtype, so a bf16 rounding anywhere between the sum and the
     optimizer fails here.
     """
     cfg = self.setup_config(gradient_clipping_threshold=0.0, grad_dtype="float32")
-    t, expected_sum, expected_mean = self._run_scaled_micro_batches(cfg, compiled)
+    t, expected_sum, expected_mean = self._run_scaled_micro_batches(cfg)
     for leaf in jax.tree.leaves(t._accumulated_grads):  # pylint: disable=protected-access
       self.assertEqual(leaf.dtype, jnp.float32)
       np.testing.assert_array_equal(np.asarray(leaf), np.full(leaf.shape, expected_sum))
@@ -2682,8 +3699,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     grad_norm = t.get_metrics(clear_cache=True).scalar_metrics["gradient_norm"]
     np.testing.assert_allclose(np.asarray(grad_norm), [np.sqrt(2.0) * float(expected_mean)], rtol=1e-6)
 
-  @parameterized.named_parameters(("eager", False), ("compiled", True))
-  def test_bf16_weights_accumulate_in_float32(self, compiled):
+  def test_bf16_weights_accumulate_in_float32(self):
     """Accumulates micro-batch gradients in `grad_dtype` (float32) even when parameters are bfloat16."""
     cfg = self.setup_config(gradient_clipping_threshold=0.0, grad_dtype="float32")
     model = DummyNNXModel()
@@ -2691,8 +3707,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.mock_from_pretrained.return_value = (model, self.mock_from_pretrained.return_value[1])
     t = maxtext_engine.MaxTextTrainingEngine(cfg)
     t.with_loss_fn(self._weighted_loss_fn)
-    if compiled:
-      t.compile(DummyPayload())
+    t.compile(DummyPayload())
     t.fwd_bwd(DummyPayload())
     t.fwd_bwd(DummyPayload())
     for leaf in jax.tree.leaves(t._accumulated_grads):  # pylint: disable=protected-access
@@ -2728,9 +3743,8 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     np.testing.assert_array_equal(np.asarray(t._accumulated_grads["weights"]), [24.0, 24.0])
     np.testing.assert_array_equal(np.asarray(t._accumulated_denominator), np.float32(12.0))
 
-  @parameterized.named_parameters(("eager", False), ("compiled", True))
-  def test_denominator_is_summed_exactly_past_bfloat16_precision(self, compiled):
-    """The loss denominator is summed in float32 on both paths, whatever `grad_dtype` is.
+  def test_denominator_is_summed_exactly_past_bfloat16_precision(self):
+    """The loss denominator is summed in float32 whatever `grad_dtype` is.
 
     Token counts above 256 are not all representable in bfloat16, and every other test keeps the
     total small enough that a bfloat16 sum would still be exact -- so this is the one test that sees
@@ -2740,12 +3754,11 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.mock_from_pretrained.return_value = (DummyNNXModel(), self.mock_from_pretrained.return_value[1])
     t = maxtext_engine.MaxTextTrainingEngine(cfg)
     t.with_loss_fn(
-        lambda model, *_a, **_k: abstract_engine.WeightedMetric(
+        lambda model, *_a, **_k: sft_utils.WeightedMetric(
             unreduced_sum=jnp.sum(model.weights[...]), denominator=jnp.array(257.0)
         )
     )
-    if compiled:
-      t.compile(DummyPayload())
+    t.compile(DummyPayload())
     for _ in range(3):
       t.fwd_bwd(DummyPayload())
     # 257 lies between the bfloat16 neighbours 256 and 258.
@@ -2845,27 +3858,6 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
         t.update()
         self.assertEqual(self._memory_kinds(nnx.state(t.state.optimizer)), {"pinned_host"})
 
-  def test_optimizer_offload_on_eager_path(self):
-    """`optimizer_memory_host_offload` also applies on the eager path, where `compile()` is never called.
-
-    It changes placement only: two eager steps give the same weights and moments with it off.
-    """
-    trained = []
-    for offload in (False, True):
-      t = self._adam_engine(optimizer_memory_host_offload=offload)
-      expected = {"pinned_host"} if offload else {"device"}
-      for _ in range(2):
-        t.fwd_bwd(DummyPayload())
-        # Off HBM from the first forward pass, as a compile would have moved it.
-        self.assertEqual(self._memory_kinds(nnx.state(t.state.optimizer)), expected)
-        t.fwd_bwd(DummyPayload())
-        t.update()
-        self.assertEqual(self._memory_kinds(nnx.state(t.state.optimizer)), expected)
-        self.assertEqual(self._memory_kinds(nnx.state(t.state.model, nnx.Param)), {"device"})
-      self.assertFalse(t._compiled)  # pylint: disable=protected-access
-      trained.append(jax.device_get((nnx.state(t.state.model, nnx.Param), nnx.state(t.state.optimizer))))
-    jax.tree.map(np.testing.assert_array_equal, trained[0], trained[1])
-
   def test_optimizer_offload_settles_at_init(self):
     """Optimizer state is offloaded in `__init__` before any `compile`, `eval_step`, or `fwd_bwd`."""
     without_offload = self._adam_engine(optimizer_memory_host_offload=False)
@@ -2880,64 +3872,17 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     t.eval_step(DummyPayload())
     self.assertEqual(self._memory_kinds(nnx.state(t.state.optimizer)), {"pinned_host"})
 
-  def test_optimizer_offload_on_eager_path_skips_zero1(self):
-    """Eager `fwd_bwd`/`update` with host offload skips Zero-1 even when config enables Zero-1."""
-    data_parallelism = min(2, jax.device_count())
-    tensor_parallelism = jax.device_count() // data_parallelism
-    trained = []
-    for offload in (False, True):
-      cfg = self.setup_config(
-          gradient_clipping_threshold=0.0,
-          optimizer_memory_host_offload=offload,
-          shard_optimizer_over_data=True,
-          shard_mode="explicit",
-          ici_fsdp_parallelism=1,
-          ici_data_parallelism=data_parallelism,
-          ici_tensor_parallelism=tensor_parallelism,
-      )
-      mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
-      self.mock_from_pretrained.return_value = (DummyNNXModel(), mesh)
-      with (
-          mock.patch.object(maxtext_engine, "_zero1_active", return_value=None),
-          mock.patch.object(
-              maxtext_engine.train_utils,
-              "create_training_optimizer",
-              return_value=(lambda step: jnp.array(0.1), optax.adam(0.1)),
-          ),
-      ):
-        t = maxtext_engine.MaxTextTrainingEngine(cfg)
-        t.with_loss_fn(self._weighted_loss_fn)
-        expected_kind = {"pinned_host"} if offload else {"device"}
-        self.assertEqual(self._memory_kinds(nnx.state(t.state.optimizer)), expected_kind)
-        for _ in range(2):
-          t.fwd_bwd(DummyPayload())
-          self.assertEqual(self._memory_kinds(nnx.state(t.state.optimizer)), expected_kind)
-          t.update()
-          self.assertEqual(self._memory_kinds(nnx.state(t.state.optimizer)), expected_kind)
-        opt_specs = [
-            leaf.sharding.spec
-            for leaf in jax.tree.leaves(nnx.state(t.state.optimizer))
-            if isinstance(getattr(leaf, "sharding", None), jax.sharding.NamedSharding) and leaf.ndim > 0
-        ]
-        if offload:
-          self.assertTrue(opt_specs)
-        self.assertFalse(any("data" in jax.tree.leaves(tuple(spec)) for spec in opt_specs))
-        self.assertFalse(t._compiled)  # pylint: disable=protected-access
-        trained.append(jax.device_get((nnx.state(t.state.model, nnx.Param), nnx.state(t.state.optimizer))))
-    jax.tree.map(np.testing.assert_array_equal, trained[0], trained[1])
-
   def test_update_after_state_setter_swaps_optimizer(self):
     """The `state` setter drops the previous compile's optimizer shardings.
 
     Replacing `state` clears any accumulated gradients and compiled shardings, so the next
-    `fwd_bwd`/`update` step works cleanly with the new optimizer (SGD replacing Adam) on both the
-    compiled and eager paths, with and without offload.
+    `fwd_bwd`/`update` step compiles against the new optimizer (SGD replacing Adam) cleanly, with
+    and without host offload.
     """
     for offload in (False, True):
       with self.subTest(offload=offload):
         expected = {"pinned_host"} if offload else {"device"}
 
-        # Compiled path: `state` setter drops compiled state so the next step recompiles for SGD.
         t = self._adam_engine(optimizer_memory_host_offload=offload)
         t.compile(DummyPayload())
         t.fwd_bwd(DummyPayload())
@@ -2951,20 +3896,6 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
         # `_weighted_loss_fn`'s gradient is 2.0 per element, so SGD at 0.1 moves each weight by 0.2.
         np.testing.assert_allclose(before - np.asarray(t.state.model.weights[...]), [0.2, 0.2], atol=1e-6)
         self.assertEqual(self._memory_kinds(nnx.state(t.state.optimizer)), expected)
-
-        # Eager path: `update()` runs eagerly against the new optimizer tree after `state` is swapped.
-        eager = self._adam_engine(optimizer_memory_host_offload=offload)
-        eager.fwd_bwd(DummyPayload())
-        eager.update()
-        before_eager = np.asarray(eager.state.model.weights[...])
-
-        eager.state = train_state_nnx.TrainStateNNX(
-            eager.model, nnx.Optimizer(eager.model, optax.sgd(0.1), wrt=nnx.Param)
-        )
-        eager.fwd_bwd(DummyPayload())
-        eager.update()
-        np.testing.assert_allclose(before_eager - np.asarray(eager.state.model.weights[...]), [0.2, 0.2], atol=1e-6)
-        self.assertEqual(self._memory_kinds(nnx.state(eager.state.optimizer)), expected)
 
   def test_maxtext_loss_aux_losses_are_scaled_into_the_differentiated_sum(self):
     """`maxtext_train.loss_fn`'s normalized aux losses are weighted by the token count, as its own objective is.
@@ -3004,6 +3935,39 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
         (jnp.array(0.0), {"xent_sum": jnp.array(10.0), "total_weights": jnp.array(4.0)}), has_aux=False
     ).primary_loss
     np.testing.assert_allclose(np.asarray(plain.unreduced_sum), 10.0)
+
+    # CausalLM models emit an already-weighted `aux["aux_loss"]`; use it instead of summing
+    # unweighted `moe_lb_loss` / `mtp_loss` / `indexer_loss` metrics with weight 1.0.
+    weighted_causal = maxtext_engine._normalize_loss_output(
+        (
+            jnp.array(0.0, jnp.float32),
+            {
+                "xent_sum": jnp.array(12.0, jnp.float32),
+                "total_weights": jnp.array(4.0, jnp.float32),
+                "aux_loss": jnp.array(0.25, jnp.float32),
+                "moe_lb_loss": jnp.array(10.0, jnp.float32),
+                "mtp_loss": jnp.array(5.0, jnp.float32),
+                "indexer_loss": jnp.array(0.0, jnp.float32),
+            },
+        ),
+        has_aux=True,
+    ).primary_loss
+    np.testing.assert_allclose(np.asarray(weighted_causal.unreduced_sum), 12.0 + 0.25 * 4.0, rtol=1e-6)
+    zero_causal = maxtext_engine._normalize_loss_output(
+        (
+            jnp.array(0.0, jnp.float32),
+            {
+                "xent_sum": jnp.array(12.0, jnp.float32),
+                "total_weights": jnp.array(4.0, jnp.float32),
+                "aux_loss": jnp.array(0.0, jnp.float32),
+                "moe_lb_loss": jnp.array(10.0, jnp.float32),
+                "mtp_loss": jnp.array(0.0, jnp.float32),
+                "indexer_loss": jnp.array(0.0, jnp.float32),
+            },
+        ),
+        has_aux=True,
+    ).primary_loss
+    np.testing.assert_allclose(np.asarray(zero_causal.unreduced_sum), 12.0, rtol=1e-6)
 
   def test_model_and_state_setters_drop_the_compiled_gradient_masks(self):
     """The cast and freeze masks belong to the parameter tree of the last compile; a setter replaces that tree."""
@@ -3089,7 +4053,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     # Batch dim 1 against a 2-wide axis: indivisible, so the dim must be replicated.
     with mock.patch.object(
-        maxtext_engine.sharding,
+        engine_sharding.sharding,
         "get_input_data_sharding",
         return_value=self._sharded_batch_spec(t),
     ):
@@ -3112,7 +4076,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
 
     with mock.patch.object(
-        maxtext_engine.sharding,
+        engine_sharding.sharding,
         "get_input_data_sharding",
         return_value=self._sharded_batch_spec(t),
     ):
@@ -3140,7 +4104,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     t.with_loss_fn(
         lambda *args, **kwargs: (
-            abstract_engine.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
+            sft_utils.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
             {},
         )
     )
@@ -3186,17 +4150,21 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.assertEqual(float(t.state.model.calls.value), 0.0)
     np.testing.assert_allclose(np.asarray(t.state.model.weights.value), np.array([1.0, 2.0]))
 
-    # Nothing about the in-flight step moved, and the pure cache stays empty.
+    # Nothing about the in-flight step moved, and the cached pure weights remain untouched.
     self.assertEqual(t._micro_step_count, micro_steps_before)  # pylint: disable=protected-access
     self.assertEqual(t.train_step, train_step_before)
-    self.assertIsNone(t._params_pure)  # pylint: disable=protected-access
+    self.assertIsNotNone(t._params_pure)  # pylint: disable=protected-access
+    np.testing.assert_allclose(
+        np.asarray(t._params_pure["weights"].value),  # pylint: disable=protected-access
+        np.array([1.0, 2.0]),
+    )
     jax.tree.map(np.testing.assert_array_equal, grads_before, t._accumulated_grads)  # pylint: disable=protected-access
 
   def test_fwd_only_places_arrays_where_a_compiled_step_would(self):
     """Inputs land on the engine's own batch shardings, per leaf rank."""
 
     @struct.dataclass(frozen=True, kw_only=True)
-    class ScoringPayload(abstract_engine.TrainerPayload):
+    class ScoringPayload(datatypes.TrainerPayload):
       token_ids: Any
       prompt: Any
       mask: Any
@@ -3236,7 +4204,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
     with (
         mock.patch.object(
-            maxtext_engine.sharding,
+            engine_sharding.sharding,
             "get_input_data_sharding",
             return_value=self._sharded_batch_spec(t),
         ),
@@ -3314,7 +4282,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     seen_rules: list[Any] = []
 
     def fn(model, unused_payload):
-      seen_rules.append(maxtext_engine.sharding.get_logical_axis_rules())
+      seen_rules.append(engine_sharding.sharding.get_logical_axis_rules())
       return jnp.sum(model.weights[...])
 
     t.with_fwd_only_fn(fn)
@@ -3323,7 +4291,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.assertLen(seen_rules, 1)
     self.assertTrue(seen_rules[0])
     # And released on exit: the scope is a loan, not a global mode switch.
-    self.assertFalse(maxtext_engine.sharding.get_logical_axis_rules())
+    self.assertFalse(engine_sharding.sharding.get_logical_axis_rules())
 
   def test_fwd_only_caches_compiled_executable_and_invalidates_on_rebind(self):
     """Caches one compiled executable with donate_argnums=() and invalidates on fn/static rebind."""
@@ -3402,8 +4370,8 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     t.model = StaticOffsetModel(offset=100.0)
     self.assertAlmostEqual(float(t.fwd_only(DummyPayload())), 103.0)
 
-  def test_fwd_only_skips_zero1_when_uncompiled_and_preserves_when_compiled(self):
-    """`fwd_only` avoids Zero-1 sharding on eager engines and keeps it once compiled."""
+  def test_fwd_only_settles_and_preserves_zero1_sharding(self):
+    """`fwd_only` settles optimizer state onto Zero-1 before `compile()` and preserves it afterwards."""
     data_parallelism = min(2, jax.device_count())
     tensor_parallelism = jax.device_count() // data_parallelism
     cfg = self.setup_config(
@@ -3421,7 +4389,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     )
     self.mock_from_pretrained.return_value = (DummyNNXModel(), mesh)
     with (
-        mock.patch.object(maxtext_engine, "_zero1_active", return_value=None),
+        mock.patch.object(engine_sharding, "zero1_active", return_value=None),
         mock.patch.object(
             maxtext_engine.train_utils,
             "create_training_optimizer",
@@ -3433,17 +4401,16 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
       t.with_fwd_only_fn(lambda model, payload: jnp.sum(model.weights[...]) + jnp.sum(payload.token_ids))
 
       _ = t.fwd_only(DummyPayload())
-      t.fwd_bwd(DummyPayload())
-      t.update()
-      self.assertFalse(t._compiled)  # pylint: disable=protected-access
-      eager_specs = [
+      pre_compile_opt_specs = [
           leaf.sharding.spec
-          for leaf in jax.tree.leaves((nnx.state(t.state.model, nnx.Param), nnx.state(t.state.optimizer)))
+          for leaf in jax.tree.leaves(nnx.state(t.state.optimizer))
           if isinstance(getattr(leaf, "sharding", None), jax.sharding.NamedSharding) and leaf.ndim > 0
       ]
-      self.assertFalse(any("data" in jax.tree.leaves(tuple(spec)) for spec in eager_specs))
+      self.assertTrue(any("data" in jax.tree.leaves(tuple(spec)) for spec in pre_compile_opt_specs))
 
       t.compile(DummyPayload())
+      t.fwd_bwd(DummyPayload())
+      t.update()
       self.assertTrue(t._compiled)  # pylint: disable=protected-access
       t.with_fwd_only_fn(lambda model, payload: jnp.sum(model.weights[...]) * payload.temperature)
       _ = t.fwd_only(DummyPayload())
@@ -3459,7 +4426,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     t.with_loss_fn(
         lambda *args, **kwargs: (
-            abstract_engine.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
+            sft_utils.WeightedMetric(unreduced_sum=jnp.array(0.5), denominator=jnp.array(1.0)),
             {},
         )
     )
@@ -3490,7 +4457,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     t.with_loss_fn(
         lambda m, *a, **k: (
-            abstract_engine.WeightedMetric(unreduced_sum=jnp.sum(m.weights[...]), denominator=jnp.array(1.0)),
+            sft_utils.WeightedMetric(unreduced_sum=jnp.sum(m.weights[...]), denominator=jnp.array(1.0)),
             {},
         ),
         has_aux=True,
@@ -3533,7 +4500,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
         t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
         t.with_loss_fn(
             lambda m, *a, **k: (
-                abstract_engine.WeightedMetric(unreduced_sum=jnp.sum(m.weights[...]), denominator=jnp.array(1.0)),
+                sft_utils.WeightedMetric(unreduced_sum=jnp.sum(m.weights[...]), denominator=jnp.array(1.0)),
                 {},
             ),
             has_aux=True,
@@ -3565,8 +4532,8 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
         current_step = t.train_step
         self.assertEqual(t.update(), current_step)
 
-  def test_state_setter_clears_model_and_optimizer_when_lacking_them(self):
-    """Assigning `engine.state` to None or an object lacking model/optimizer does not retain old ones."""
+  def test_setters_reject_invalid_types(self):
+    """Assigning invalid objects or None to `model`, `optimizer`, or `state` raises TypeError."""
     t = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     self.assertIsNotNone(t.model)
     self.assertIsNotNone(t.optimizer)
@@ -3574,13 +4541,18 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     class IncompleteState:
       pass
 
-    t.state = IncompleteState()
-    self.assertIsNone(t.model)
-    self.assertIsNone(t.optimizer)
-
-    t.state = None
-    self.assertIsNone(t.model)
-    self.assertIsNone(t.optimizer)
+    with self.assertRaises(TypeError):
+      t.model = None
+    with self.assertRaises(TypeError):
+      t.optimizer = None
+    with self.assertRaises(TypeError):
+      t.state = IncompleteState()
+    with self.assertRaises(TypeError):
+      t.state = None
+    with self.assertRaises(TypeError):
+      t.state = train_state_nnx.TrainStateNNX(t.model, None)
+    with self.assertRaises(TypeError):
+      t.state = train_state_nnx.TrainStateNNX(object(), t.optimizer)
 
   def test_settle_state_places_and_shards_in_a_single_pass(self):
     """`_settle_state` places unplaced leaves on the mesh and shards optimizer state in a single pass."""
@@ -3596,7 +4568,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
     self.mock_from_pretrained.return_value = (DummyNNXModel(), mesh)
     with (
-        mock.patch.object(maxtext_engine, "_zero1_active", return_value=None),
+        mock.patch.object(engine_sharding, "zero1_active", return_value=None),
         mock.patch.object(
             maxtext_engine.train_utils,
             "create_training_optimizer",
@@ -3634,6 +4606,229 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     t.with_loss_fn(self._weighted_loss_fn)
     return t
 
+  def _multi_leaf_adamw_engine(self, *, mesh=None, tx=None, **config_overrides):
+    """Returns an engine over a 3-parameter dummy model (64 B, 32 B, and 8 B float32 weights) with AdamW."""
+
+    class MultiLeafDummyModel(nnx.Module):
+
+      def __init__(self):
+        self.big = nnx.Param(jnp.arange(16, dtype=jnp.float32).reshape(4, 4) * 0.1)  # 64 B replicated
+        self.mid = nnx.Param(jnp.arange(8, dtype=jnp.float32).reshape(4, 2) * 0.1)  # 32 B replicated
+        self.bias = nnx.Param(jnp.array([0.5, -0.5], dtype=jnp.float32))  # 8 B replicated
+
+    cfg = self.setup_config(gradient_clipping_threshold=0.0, **config_overrides)
+    target_mesh = mesh if mesh is not None else self.mock_from_pretrained.return_value[1]
+    self.mock_from_pretrained.return_value = (MultiLeafDummyModel(), target_mesh)
+    chosen_tx = optax.adamw(0.05, weight_decay=0.01) if tx is None else tx
+    with mock.patch.object(
+        maxtext_engine.train_utils,
+        "create_training_optimizer",
+        return_value=(lambda step: jnp.array(0.05), chosen_tx),
+    ):
+      t = maxtext_engine.MaxTextTrainingEngine(cfg)
+    t.with_loss_fn(
+        lambda model, *_a, **_k: sft_utils.WeightedMetric(
+            unreduced_sum=jnp.sum(model.big[...] * 2.0) + jnp.sum(model.mid[...] * 3.0) + jnp.sum(model.bias[...]),
+            denominator=jnp.array(2.0),
+        )
+    )
+    return t
+
+  def test_optimizer_device_resident_preserves_numerics_and_donates_resident_leaves(self):
+    """Compiled steps match bit-for-bit, keep budgeted leaves on device, donate them in place, and warn if none fit."""
+    trained = []
+    for overrides in (
+        {},
+        {"optimizer_memory_host_offload": True, "optimizer_device_resident_gib": 140 / 2**30},
+    ):
+      t = self._multi_leaf_adamw_engine(**overrides)
+      t.compile(DummyPayload())
+      resident_before = None
+      for step_idx in range(2):
+        if step_idx == 1 and overrides:
+          resident_before = [
+              leaf
+              for leaf in jax.tree.leaves(nnx.state(t.state.optimizer))
+              if getattr(leaf, "ndim", 0) > 0 and leaf.sharding.memory_kind == "device"
+          ]
+          self.assertLen(resident_before, 3)
+        p1 = DummyPayload(token_ids=jnp.ones((2, 2)) * (step_idx + 1))
+        p2 = DummyPayload(token_ids=jnp.ones((2, 2)) * (step_idx + 2))
+        t.fwd_bwd(p1)
+        t.fwd_bwd(p2)
+        t.update()
+        if resident_before is not None:
+          self.assertEqual([leaf.is_deleted() for leaf in resident_before], [True, True, True])
+        if overrides:
+          # Multi-size model (big=64 B, mid=32 B, bias=8 B for mu and nu): budget 140 B keeps
+          # big.mu + big.nu + bias.mu on device and offloads mid + bias.nu + scalar count/step.
+          opt_state = t.state.optimizer.opt_state[0]
+          self.assertEqual(opt_state.mu["big"].get_value().sharding.memory_kind, "device")
+          self.assertEqual(opt_state.nu["big"].get_value().sharding.memory_kind, "device")
+          self.assertEqual(opt_state.mu["bias"].get_value().sharding.memory_kind, "device")
+          self.assertEqual(opt_state.nu["bias"].get_value().sharding.memory_kind, "pinned_host")
+          self.assertEqual(opt_state.mu["mid"].get_value().sharding.memory_kind, "pinned_host")
+          self.assertEqual(opt_state.nu["mid"].get_value().sharding.memory_kind, "pinned_host")
+          self.assertEqual(opt_state.count.get_value().sharding.memory_kind, "pinned_host")
+          self.assertEqual(t.state.optimizer.step.get_value().sharding.memory_kind, "pinned_host")
+          self.assertEqual(self._memory_kinds(nnx.state(t.state.model, nnx.Param)), {"device"})
+      trained.append(jax.device_get((nnx.state(t.state.model, nnx.Param), nnx.state(t.state.optimizer))))
+    jax.tree.map(np.testing.assert_array_equal, trained[0], trained[1])
+
+    # Budget smaller than every leaf logs a warning and keeps every optimizer leaf in pinned_host.
+    with self.assertLogs(level="WARNING") as logs:
+      t_small = self._adam_engine(optimizer_memory_host_offload=True, optimizer_device_resident_gib=4 / 2**30)
+    self.assertTrue(any("smaller than every optimizer leaf" in line for line in logs.output), logs.output)
+    t_small.fwd_bwd(DummyPayload())
+    t_small.update()
+    self.assertEqual(self._memory_kinds(nnx.state(t_small.state.optimizer)), {"pinned_host"})
+
+  def test_optimizer_device_resident_auto_compile_spikes_and_zero1(self):
+    """Covers auto-compiled execution, skip_step_on_spikes, and Zero-1 interaction under a partial HBM budget."""
+    # 1. Auto-compiled path (without explicit `compile()`) numerical parity and residency preservation:
+    auto_results = []
+    for overrides in (
+        {},
+        {"optimizer_memory_host_offload": True, "optimizer_device_resident_gib": 140 / 2**30},
+    ):
+      t = self._multi_leaf_adamw_engine(**overrides)
+      for _ in range(2):
+        t.fwd_bwd(DummyPayload())
+        t.fwd_bwd(DummyPayload())
+        t.update()
+        if overrides:
+          self.assertEqual(self._memory_kinds(nnx.state(t.state.optimizer)), {"device", "pinned_host"})
+      self.assertTrue(t._compiled)
+      auto_results.append(jax.device_get((nnx.state(t.state.model, nnx.Param), nnx.state(t.state.optimizer))))
+    jax.tree.map(np.testing.assert_array_equal, auto_results[0], auto_results[1])
+
+    # 2. Compiled `skip_step_on_spikes=True` with partial `optimizer_device_resident_gib > 0`:
+    spike_overrides = {
+        "optimizer_memory_host_offload": True,
+        "optimizer_device_resident_gib": 140 / 2**30,
+        "skip_step_on_spikes": True,
+        "skip_step_interval": 6,
+        "skip_step_scaling_factor": 6.0,
+    }
+    cfg_spikes = self.setup_config(gradient_clipping_threshold=0.0, **spike_overrides)
+    real_tx = maxtext_engine.optimizers.get_optimizer(cfg_spikes, lambda step: jnp.array(0.05))
+    t_spikes = self._multi_leaf_adamw_engine(tx=real_tx, **spike_overrides)
+    t_spikes.with_loss_fn(
+        lambda model, _cfg, data, *_a, **_k: sft_utils.WeightedMetric(
+            unreduced_sum=jnp.mean(data["token_ids"])
+            * (jnp.sum(model.big[...] * 2.0) + jnp.sum(model.mid[...] * 3.0) + jnp.sum(model.bias[...])),
+            denominator=jnp.array(2.0),
+        )
+    )
+    t_spikes.compile(DummyPayload(token_ids=jnp.ones((4, 2))))
+    for s in (1.0, 1.1):
+      t_spikes.fwd_bwd(DummyPayload(token_ids=jnp.full((4, 2), s)))
+      t_spikes.update()
+      np.testing.assert_array_equal(
+          np.asarray(t_spikes.get_metrics(clear_cache=True).scalar_metrics["step_skipped"]), [0.0]
+      )
+      self.assertEqual(self._memory_kinds(nnx.state(t_spikes.state.optimizer)), {"device", "pinned_host"})
+
+    weights_before_spike = jax.device_get(nnx.state(t_spikes.state.model, nnx.Param))
+    t_spikes.fwd_bwd(DummyPayload(token_ids=jnp.full((4, 2), 1000.0)))
+    t_spikes.update()
+    np.testing.assert_array_equal(
+        np.asarray(t_spikes.get_metrics(clear_cache=True).scalar_metrics["step_skipped"]), [1.0]
+    )
+    jax.tree.map(
+        np.testing.assert_array_equal,
+        weights_before_spike,
+        jax.device_get(nnx.state(t_spikes.state.model, nnx.Param)),
+    )
+    self.assertEqual(self._memory_kinds(nnx.state(t_spikes.state.optimizer)), {"device", "pinned_host"})
+
+    # 3. Zero-1 (`shard_optimizer_over_data=True`): per-device shard bytes shrink under Zero-1 and preserve parity.
+    if jax.device_count() >= 2:
+      data_parallelism = min(2, jax.device_count())
+      tensor_parallelism = jax.device_count() // data_parallelism
+      z1_states = []
+      for gib in (0.0, 40 / 2**30):
+        z1_overrides = {
+            "optimizer_memory_host_offload": True,
+            "optimizer_device_resident_gib": gib,
+            "shard_optimizer_over_data": True,
+            "shard_mode": "explicit",
+            "ici_fsdp_parallelism": 1,
+            "ici_data_parallelism": data_parallelism,
+            "ici_tensor_parallelism": tensor_parallelism,
+        }
+        cfg_z1 = self.setup_config(gradient_clipping_threshold=0.0, **z1_overrides)
+        mesh_z1 = jax.sharding.Mesh(
+            maxtext_utils.create_device_mesh(cfg_z1),
+            cfg_z1.mesh_axes,
+            axis_types=(jax.sharding.AxisType.Explicit,) * len(cfg_z1.mesh_axes),
+        )
+        t_z1 = self._multi_leaf_adamw_engine(mesh=mesh_z1, **z1_overrides)
+        if gib > 0.0:
+          # Under Zero-1 (`__init__` settles Zero-1 up front), `big.mu` (64 B global) shards over
+          # `data=2` to 32 B/device (<= 40 B budget) and is placed in `device` memory right away.
+          self.assertEqual(t_z1.state.optimizer.opt_state[0].mu["big"].get_value().sharding.memory_kind, "device")
+        t_z1.compile(DummyPayload(token_ids=jnp.ones((4, 2))))
+        if gib > 0.0:
+          self.assertEqual(t_z1.state.optimizer.opt_state[0].mu["big"].get_value().sharding.memory_kind, "device")
+        for _ in range(2):
+          t_z1.fwd_bwd(DummyPayload(token_ids=jnp.ones((4, 2))))
+          t_z1.update()
+        if gib > 0.0:
+          self.assertEqual(self._memory_kinds(nnx.state(t_z1.state.optimizer)), {"device", "pinned_host"})
+        z1_states.append(jax.device_get((nnx.state(t_z1.state.model, nnx.Param), nnx.state(t_z1.state.optimizer))))
+      jax.tree.map(np.testing.assert_array_equal, z1_states[0], z1_states[1])
+
+  def test_optimizer_device_resident_checkpoint_save_and_restore_round_trip(self):
+    """Orbax save/restore round-trip preserves mixed device/pinned_host placement and bit-exact continuation."""
+    budget_gib = 140 / 2**30
+    ckpt_dir = self.create_tempdir().full_path
+    t_src = self._multi_leaf_adamw_engine(
+        enable_checkpointing=True,
+        checkpoint_dir=ckpt_dir,
+        optimizer_memory_host_offload=True,
+        optimizer_device_resident_gib=budget_gib,
+    )
+    t_src.compile(DummyPayload())
+    for step_idx in range(2):
+      t_src.fwd_bwd(DummyPayload(token_ids=jnp.ones((2, 2)) * (step_idx + 1)))
+      t_src.fwd_bwd(DummyPayload(token_ids=jnp.ones((2, 2)) * (step_idx + 2)))
+      t_src.update()
+
+    expected_kinds = [
+        leaf.sharding.memory_kind
+        for leaf in jax.tree.leaves(nnx.state(t_src.state.optimizer))
+        if hasattr(leaf, "sharding")
+    ]
+    self.assertEqual(set(expected_kinds), {"device", "pinned_host"})
+    t_src.save_checkpoint(metadata={"step": t_src.train_step}, force=True)
+
+    next_payload = DummyPayload(token_ids=jnp.ones((2, 2)) * 5.0)
+    t_src.fwd_bwd(next_payload)
+    t_src.update()
+    expected_step3 = jax.device_get((nnx.state(t_src.state.model, nnx.Param), nnx.state(t_src.state.optimizer)))
+
+    t_dst = self._multi_leaf_adamw_engine(
+        enable_checkpointing=True,
+        checkpoint_dir=ckpt_dir,
+        optimizer_memory_host_offload=True,
+        optimizer_device_resident_gib=budget_gib,
+    )
+    self.assertEqual(t_dst.restore_checkpoint(), {"step": 2})
+    self.assertEqual(t_dst.train_step, 2)
+    restored_kinds = [
+        leaf.sharding.memory_kind
+        for leaf in jax.tree.leaves(nnx.state(t_dst.state.optimizer))
+        if hasattr(leaf, "sharding")
+    ]
+    self.assertEqual(restored_kinds, expected_kinds)
+    t_dst.compile(DummyPayload())
+    t_dst.fwd_bwd(next_payload)
+    t_dst.update()
+    self.assertEqual(t_dst.train_step, 3)
+    restored_after_step3 = jax.device_get((nnx.state(t_dst.state.model, nnx.Param), nnx.state(t_dst.state.optimizer)))
+    jax.tree.map(np.testing.assert_array_equal, expected_step3, restored_after_step3)
+
   def test_parameter_offload_is_rejected(self):
     """The engine has no parameter-offload path, so the flag must fail loudly."""
     with self.assertRaisesRegex(NotImplementedError, "parameter_memory_host_offload"):
@@ -3663,7 +4858,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
 
   def _rules_and_mesh(self):
     """The logical axis rules and the abstract mesh in force right now."""
-    return maxtext_engine.sharding.get_logical_axis_rules(), jax.sharding.get_abstract_mesh()
+    return engine_sharding.sharding.get_logical_axis_rules(), jax.sharding.get_abstract_mesh()
 
   def test_build_model_uses_rules_without_mesh(self):
     """What `from_pretrained` sees when Tunix constructs the engine with a mesh.
@@ -3711,70 +4906,59 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     """The eval kernel traces under the config's rules and the engine mesh, as `fwd_bwd`'s does.
 
     Tunix's `TrainerWorker.compile()` passes no dummy data, so `eval_step` is where the eval
-    kernel is first traced on that path. Covers both the deferred-compile path and the eager one,
-    and compares by value, so a wrong rule set or a missing mesh fails too.
+    kernel is first traced and compiled on that path.
     """
     seen = []
 
     def loss_fn(model, *_args, **_kwargs):
       seen.append(self._rules_and_mesh())
-      return abstract_engine.WeightedMetric(unreduced_sum=jnp.sum(model.weights[...]), denominator=jnp.array(1.0))
+      return sft_utils.WeightedMetric(unreduced_sum=jnp.sum(model.weights[...]), denominator=jnp.array(1.0))
 
     deferred = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
     deferred.with_loss_fn(loss_fn)
-    deferred.compile(None)  # What Tunix's worker does: no dummy payload, so nothing is built yet.
+    deferred.compile(None)
     deferred.eval_step(DummyPayload())
 
-    self.mock_from_pretrained.return_value = (DummyNNXModel(), self.mock_from_pretrained.return_value[1])
-    eager = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
-    eager.with_loss_fn(loss_fn)
-    eager.eval_step(DummyPayload())
-
-    self.assertLen(seen, 2)
-    for engine, (rules, abstract_mesh) in zip((deferred, eager), seen):
-      self.assertEqual(rules, self.mock_config.logical_axis_rules)
-      self.assertEqual(abstract_mesh, engine._mesh.abstract_mesh)  # pylint: disable=protected-access
+    self.assertLen(seen, 1)
+    rules, abstract_mesh = seen[0]
+    self.assertEqual(rules, self.mock_config.logical_axis_rules)
+    self.assertEqual(abstract_mesh, deferred._mesh.abstract_mesh)  # pylint: disable=protected-access
 
   def test_zero1_sharding_keeps_memory_kind(self):
     """`add_data_to_sharding` builds a fresh sharding; the memory kind must survive it."""
     mesh = self.mock_from_pretrained.return_value[1]
     base = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None)).with_memory_kind("pinned_host")
-    target = maxtext_engine._zero1_sharding(  # pylint: disable=protected-access
-        mesh, jax.ShapeDtypeStruct((4,), jnp.float32), base
-    )
+    target = engine_sharding.zero1_sharding(mesh, jax.ShapeDtypeStruct((4,), jnp.float32), base)
     self.assertIsNotNone(target)
     self.assertIn("data", jax.tree.leaves(tuple(target.spec)))
     self.assertEqual(target.memory_kind, "pinned_host")
 
   def _nan_loss_fn(self, model, *_args, **_kwargs):
     """A loss whose gradient is NaN in every element."""
-    return abstract_engine.WeightedMetric(
+    return sft_utils.WeightedMetric(
         unreduced_sum=jnp.sum(model.weights[...]) * jnp.float32(jnp.nan), denominator=jnp.array(1.0)
     )
 
   def test_skip_step_on_nan_leaves_the_state_unchanged(self):
     """A non-finite gradient norm skips the step: weights and optimizer state are left as they were."""
-    for compiled in (False, True):
-      with self.subTest(compiled=compiled):
-        t = self._adam_engine(skip_step_on_nan=True)
-        t.with_loss_fn(self._nan_loss_fn)
-        if compiled:
-          t.compile(DummyPayload())
-        before = jax.device_get((nnx.state(t.state.model, nnx.Param), nnx.state(t.state.optimizer)))
-        t.fwd_bwd(DummyPayload())
-        self.assertEqual(t.update(), 1, "a skipped step still counts as a step")
-        after = jax.device_get((nnx.state(t.state.model, nnx.Param), nnx.state(t.state.optimizer)))
-        jax.tree.map(np.testing.assert_array_equal, before, after)
-        metrics = t.get_metrics(clear_cache=True).scalar_metrics
-        self.assertTrue(np.isnan(np.asarray(metrics["gradient_norm"])).all())
-        np.testing.assert_array_equal(np.asarray(metrics["step_skipped"]), [1.0])
+    t = self._adam_engine(skip_step_on_nan=True)
+    t.with_loss_fn(self._nan_loss_fn)
+    t.compile(DummyPayload())
+    before = jax.device_get((nnx.state(t.state.model, nnx.Param), nnx.state(t.state.optimizer)))
+    t.fwd_bwd(DummyPayload())
+    self.assertEqual(t.update(), 1, "a skipped step still counts as a step")
+    after = jax.device_get((nnx.state(t.state.model, nnx.Param), nnx.state(t.state.optimizer)))
+    jax.tree.map(np.testing.assert_array_equal, before, after)
+    metrics = t.get_metrics(clear_cache=True).scalar_metrics
+    self.assertTrue(np.isnan(np.asarray(metrics["gradient_norm"])).all())
+    np.testing.assert_array_equal(np.asarray(metrics["step_skipped"]), [1.0])
 
-        # The next finite step trains normally.
-        t.with_loss_fn(self._weighted_loss_fn)
-        t.fwd_bwd(DummyPayload())
-        t.update()
-        np.testing.assert_array_equal(np.asarray(t.get_metrics(clear_cache=True).scalar_metrics["step_skipped"]), [0.0])
-        self.assertFalse(np.array_equal(np.asarray(t.state.model.weights[...]), jax.tree.leaves(before[0])[0]))
+    # The next finite step trains normally.
+    t.with_loss_fn(self._weighted_loss_fn)
+    t.fwd_bwd(DummyPayload())
+    t.update()
+    np.testing.assert_array_equal(np.asarray(t.get_metrics(clear_cache=True).scalar_metrics["step_skipped"]), [0.0])
+    self.assertFalse(np.array_equal(np.asarray(t.state.model.weights[...]), jax.tree.leaves(before[0])[0]))
 
   def test_without_skip_step_on_nan_a_nan_step_is_applied(self):
     """With the guard off by default, a NaN gradient reaches the weights, and no flag is recorded."""
@@ -3818,11 +5002,10 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.assertIn("is_skipped", opt_state)
     self.assertIsInstance(t.state.optimizer.opt_state["inner_state"].inner_states["frozen"].inner_state, optax.EmptyState)
 
-    scale = {"val": 1.0}
     t.with_loss_fn(
-        lambda model, *_a, **_k: (
-            abstract_engine.WeightedMetric(
-                unreduced_sum=scale["val"] * jnp.sum(model.weights[...]),
+        lambda model, _cfg, data, *_a, **_k: (
+            sft_utils.WeightedMetric(
+                unreduced_sum=data["token_ids"][0, 0] * jnp.sum(model.weights[...]),
                 denominator=jnp.array(1.0),
             ),
             {},
@@ -3831,14 +5014,12 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     )
     # Two warmup steps establish the rolling baseline, then a spike triggers `is_skipped`.
     for s in (1.0, 1.1):
-      scale["val"] = s
-      t.fwd_bwd(DummyPayload())
+      t.fwd_bwd(DummyPayload(token_ids=jnp.full((2, 2), s, dtype=jnp.float32)))
       t.update()
       np.testing.assert_array_equal(np.asarray(t.get_metrics(clear_cache=True).scalar_metrics["step_skipped"]), [0.0])
 
     weights_before_spike = np.asarray(t.state.model.weights[...]).copy()
-    scale["val"] = 1000.0
-    t.fwd_bwd(DummyPayload())
+    t.fwd_bwd(DummyPayload(token_ids=jnp.full((2, 2), 1000.0, dtype=jnp.float32)))
     t.update()
     np.testing.assert_array_equal(np.asarray(t.get_metrics(clear_cache=True).scalar_metrics["step_skipped"]), [1.0])
     np.testing.assert_array_equal(np.asarray(t.state.model.weights[...]), weights_before_spike)

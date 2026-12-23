@@ -284,12 +284,19 @@ class StreamingLoadTest(parameterized.TestCase):
     )
     return restored, target_tree, hf_tensors, param_map, hook_map, config
 
-  @parameterized.product(
-      model=("llama", "mixtral"),
-      scan_layers=(True, False),
-      dtype=(jnp.float32, jnp.bfloat16),
-      read_bytes_per_host=(0, None),  # One read call per layer, or one call for everything.
-      prefetch=(True, False),
+  # Pairwise (2-way) covering array over the five binary factors: 8 rows instead of the full 32-case product, plus
+  # one row so mixtral + scan_layers keeps a per-layer-read (prefetching) case: prefetch is a no-op when
+  # read_bytes_per_host=None. read_bytes_per_host=0 means one read call per layer; None means one call for everything.
+  @parameterized.parameters(
+      {"model": "llama", "scan_layers": True, "dtype": jnp.float32, "read_bytes_per_host": 0, "prefetch": True},
+      {"model": "llama", "scan_layers": True, "dtype": jnp.bfloat16, "read_bytes_per_host": 0, "prefetch": False},
+      {"model": "llama", "scan_layers": False, "dtype": jnp.float32, "read_bytes_per_host": None, "prefetch": True},
+      {"model": "llama", "scan_layers": False, "dtype": jnp.bfloat16, "read_bytes_per_host": None, "prefetch": False},
+      {"model": "mixtral", "scan_layers": True, "dtype": jnp.float32, "read_bytes_per_host": None, "prefetch": False},
+      {"model": "mixtral", "scan_layers": True, "dtype": jnp.bfloat16, "read_bytes_per_host": None, "prefetch": True},
+      {"model": "mixtral", "scan_layers": False, "dtype": jnp.float32, "read_bytes_per_host": 0, "prefetch": False},
+      {"model": "mixtral", "scan_layers": False, "dtype": jnp.bfloat16, "read_bytes_per_host": 0, "prefetch": True},
+      {"model": "mixtral", "scan_layers": True, "dtype": jnp.float32, "read_bytes_per_host": 0, "prefetch": True},
   )
   def test_matches_in_memory_transform(self, model, scan_layers, dtype, read_bytes_per_host, prefetch):
     got, target_tree, hf_tensors, param_map, hook_map, config = self._load(
@@ -542,6 +549,32 @@ class StreamingLoadTest(parameterized.TestCase):
     for request in requests:
       call_bytes = sum(hf_streaming_load._nbytes(sds) for sds in request.values())  # pylint: disable=protected-access
       self.assertLessEqual(call_bytes, 2 * layer_bytes)
+
+  def test_mtp_layer_group_and_call_name(self):
+    """DeepSeek-V4.1 `mtp.{s}.*` keys keep the 2-tuple `(str, int)` contract and sort after `layers.*`."""
+    # pylint: disable=protected-access
+    self.assertEqual(hf_streaming_load._layer_group("layers.39.attn.wq_a.weight"), ("", 39))
+    self.assertEqual(hf_streaming_load._layer_group("mtp.0.main_proj.weight"), ("mtp.", 0))
+    self.assertEqual(hf_streaming_load._layer_group("mtp.1.ffn.experts.0.w1.weight"), ("mtp.", 1))
+    self.assertEqual(hf_streaming_load._layer_group("mtp.2.markov_head.head.weight"), ("mtp.", 2))
+    self.assertEqual(hf_streaming_load._layer_group("model.mtp.0.attn.wq_a.weight"), ("model.mtp.", 0))
+    groups = sorted(
+        {
+            hf_streaming_load._layer_group("embed.weight"),
+            hf_streaming_load._layer_group("layers.0.attn.wq_a.weight"),
+            hf_streaming_load._layer_group("layers.39.attn.wq_a.weight"),
+            hf_streaming_load._layer_group("mtp.0.main_proj.weight"),
+            hf_streaming_load._layer_group("mtp.1.attn.wq_a.weight"),
+            hf_streaming_load._layer_group("mtp.2.norm.weight"),
+        }
+    )
+    self.assertEqual(groups, [("", -1), ("", 0), ("", 39), ("mtp.", 0), ("mtp.", 1), ("mtp.", 2)])
+    fake_writes = [
+        hf_streaming_load._Write((), (), "mtp.0.main_proj.weight"),
+        hf_streaming_load._Write((), (), "mtp.1.attn.wq_a.weight"),
+        hf_streaming_load._Write((), (), "mtp.2.norm.weight"),
+    ]
+    self.assertEqual(hf_streaming_load._call_name(fake_writes), "mtp.0-2")
 
   def test_no_budget_reads_everything_in_one_call(self):
     requests = self._read_calls(read_bytes_per_host=None)

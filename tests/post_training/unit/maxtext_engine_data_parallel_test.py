@@ -62,19 +62,20 @@ from flax import struct
 import jax
 import jax.numpy as jnp
 from maxtext.configs import pyconfig
-from maxtext.training_engine import abstract_engine
+from maxtext.training_engine import engine_sharding
 from maxtext.training_engine import maxtext_engine
 from maxtext.utils import maxtext_utils
 import numpy as np
 import pytest
 
 from tests.utils.test_helpers import get_test_config_path
+from tunix.rl.common import datatypes
 
 # training_engine imports tunix, so these tests need the post-training dependency bundle.
 pytestmark = [pytest.mark.post_training, pytest.mark.cpu_only]
 
 _REQUIRED_DEVICES = 4
-_DATA = maxtext_engine._DATA_AXIS  # pylint: disable=protected-access
+_DATA = engine_sharding.DATA_AXIS
 _SENTINEL = "MAXTEXT_ENGINE_DATA_PARALLEL_TESTS_PASSED"
 _RAN = re.compile(rf"{_SENTINEL} ran=(\d+)")
 _CHILD_ENV = "_MAXTEXT_DP_CHILD"
@@ -217,7 +218,7 @@ def _batch(cfg: pyconfig.HyperParameters, seed: int) -> dict[str, np.ndarray]:
 
 def _no_deferral():
   """Patches the deferral gate shut, leaving everything else about the engine identical."""
-  return mock.patch.object(maxtext_engine, "_deferred_all_reduce_shardings", return_value=(None, None))
+  return mock.patch.object(engine_sharding, "deferred_all_reduce_shardings", return_value=(None, None))
 
 
 def _axes(spec) -> list[str]:
@@ -451,7 +452,6 @@ _SITUATIONS = (
         "testcase_name": "purely_data_parallel",
         "overrides": {},
         "auto_axis_mesh": False,
-        "no_mesh": False,
         "deferral": True,
         "zero1_declined_for": None,
     },
@@ -459,7 +459,6 @@ _SITUATIONS = (
         "testcase_name": "auto_shard_mode",
         "overrides": {"shard_mode": "auto"},
         "auto_axis_mesh": False,
-        "no_mesh": False,
         "deferral": False,
         "zero1_declined_for": "explicit",
     },
@@ -470,7 +469,6 @@ _SITUATIONS = (
         "testcase_name": "auto_axis_mesh_in_explicit_mode",
         "overrides": {},
         "auto_axis_mesh": True,
-        "no_mesh": False,
         "deferral": False,
         "zero1_declined_for": "Explicit",
     },
@@ -478,7 +476,6 @@ _SITUATIONS = (
         "testcase_name": "no_data_replicas",
         "overrides": {"ici_data_parallelism": 1, "ici_tensor_parallelism": _REQUIRED_DEVICES},
         "auto_axis_mesh": False,
-        "no_mesh": False,
         "deferral": False,
         "zero1_declined_for": _DATA,
     },
@@ -489,7 +486,6 @@ _SITUATIONS = (
         "testcase_name": "fsdp_also_shards_the_batch",
         "overrides": {"ici_data_parallelism": 2, "ici_fsdp_parallelism": 2},
         "auto_axis_mesh": False,
-        "no_mesh": False,
         "deferral": False,
         "zero1_declined_for": _CONFIG_REJECTS,
     },
@@ -501,17 +497,8 @@ _SITUATIONS = (
         "testcase_name": "tensor_shards_the_features",
         "overrides": {"ici_data_parallelism": 2, "ici_tensor_parallelism": 2},
         "auto_axis_mesh": False,
-        "no_mesh": False,
         "deferral": False,
         "zero1_declined_for": None,
-    },
-    {
-        "testcase_name": "no_mesh_at_all",
-        "overrides": {},
-        "auto_axis_mesh": False,
-        "no_mesh": True,
-        "deferral": False,
-        "zero1_declined_for": "mesh",
     },
 )
 
@@ -519,22 +506,20 @@ _SITUATIONS = (
 class GateTest(_MULTI_DEVICE_BASE):
   """Both gates must decline widely: a tag or a reshard in the wrong place is a hard error."""
 
-  def _situation(self, overrides, auto_axis_mesh, no_mesh, **extra):
+  def _situation(self, overrides, auto_axis_mesh, **extra):
     """Returns `(config, mesh)` for one row of the table above."""
     cfg, mesh = _rig(**overrides, **extra)
     if auto_axis_mesh:
       mesh = jax.sharding.Mesh(mesh.devices, mesh.axis_names)
-    return cfg, None if no_mesh else mesh
+    return cfg, mesh
 
   @parameterized.named_parameters(*_SITUATIONS)
-  def test_the_deferral_gate(self, overrides, auto_axis_mesh, no_mesh, deferral, zero1_declined_for):
+  def test_the_deferral_gate(self, overrides, auto_axis_mesh, deferral, zero1_declined_for):
     del zero1_declined_for  # read by the companion test below.
-    cfg, mesh = self._situation(overrides, auto_axis_mesh, no_mesh)
-    # `_deferred_all_reduce_shardings` needs somewhere to put the tag; the mesh it is placed
-    # on is irrelevant to the decision, which is why the no-mesh row can still pass one in.
-    shardings = {"w": jax.sharding.NamedSharding(_mesh(), jax.sharding.PartitionSpec())}
+    cfg, mesh = self._situation(overrides, auto_axis_mesh)
+    shardings = {"w": jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())}
 
-    reduced, unreduced = maxtext_engine._deferred_all_reduce_shardings(cfg, mesh, shardings)  # pylint: disable=protected-access
+    reduced, unreduced = engine_sharding.deferred_all_reduce_shardings(cfg, mesh, shardings)
 
     if deferral:
       self.assertEqual(reduced["w"].spec.reduced, {_DATA})
@@ -543,7 +528,7 @@ class GateTest(_MULTI_DEVICE_BASE):
       self.assertEqual((None, None), (reduced, unreduced))
 
   @parameterized.named_parameters(*_SITUATIONS)
-  def test_the_zero1_gate(self, overrides, auto_axis_mesh, no_mesh, deferral, zero1_declined_for):
+  def test_the_zero1_gate(self, overrides, auto_axis_mesh, deferral, zero1_declined_for):
     del deferral  # read by the companion test above.
     if zero1_declined_for == _CONFIG_REJECTS:
       # Never reaches the gate: `MaxTextConfig` refuses the combination while validating.
@@ -552,9 +537,9 @@ class GateTest(_MULTI_DEVICE_BASE):
       return
 
     # The flag on, so that what is being read is the situation and not the flag.
-    cfg, mesh = self._situation(overrides, auto_axis_mesh, no_mesh, shard_optimizer_over_data=True)
+    cfg, mesh = self._situation(overrides, auto_axis_mesh, shard_optimizer_over_data=True)
 
-    declined = maxtext_engine._zero1_active(cfg, mesh)  # pylint: disable=protected-access
+    declined = engine_sharding.zero1_active(cfg, mesh)
 
     if zero1_declined_for is None:
       self.assertIsNone(declined)
@@ -563,7 +548,7 @@ class GateTest(_MULTI_DEVICE_BASE):
 
   def test_the_zero1_gate_declines_when_the_flag_is_off(self):
     """The flag being off is a reason like any other, so one call answers "should this run"."""
-    self.assertIsNotNone(maxtext_engine._zero1_active(_config(), _mesh()))  # pylint: disable=protected-access
+    self.assertIsNotNone(engine_sharding.zero1_active(_config(), _mesh()))
 
   @parameterized.named_parameters(
       ("over_data_alone", jax.sharding.PartitionSpec(_DATA)),
@@ -577,7 +562,7 @@ class GateTest(_MULTI_DEVICE_BASE):
     mesh = _mesh()
     shardings = {"w": jax.sharding.NamedSharding(mesh, spec)}
 
-    reduced, unreduced = maxtext_engine._deferred_all_reduce_shardings(_config(), mesh, shardings)  # pylint: disable=protected-access
+    reduced, unreduced = engine_sharding.deferred_all_reduce_shardings(_config(), mesh, shardings)
 
     self.assertEmpty(reduced["w"].spec.reduced)
     self.assertEmpty(unreduced["w"].spec.unreduced)
@@ -591,7 +576,7 @@ class LeafPlacementTest(_MULTI_DEVICE_BASE):
     replicated = jax.sharding.PartitionSpec(*(None,) * len(shape))
     base = jax.sharding.NamedSharding(mesh, replicated if spec is None else spec)
     aval = jax.ShapeDtypeStruct(shape, jax.numpy.float32)
-    return maxtext_engine._zero1_sharding(mesh, aval, base)  # pylint: disable=protected-access
+    return engine_sharding.zero1_sharding(mesh, aval, base)
 
   def test_adds_the_data_axis_to_the_first_dimension_that_divides(self):
     self.assertEqual(self._place((128, 64)).spec, jax.sharding.PartitionSpec(_DATA, None))
@@ -843,8 +828,8 @@ class LifecycleTest(_MULTI_DEVICE_BASE):
     Two things have to survive it. The moments are already on the Zero-1 layout, so
     re-placing them has to be a no-op -- adding the data axis a second time produces
     `P(('data', 'data'), ...)`, which `NamedSharding` rejects outright and which would take
-    the whole engine down. And the accumulator is live and `unreduced`, so it has to be
-    conformed onto whatever the new compilation expects rather than fed to it as-is.
+    the whole engine down. And the live `unreduced` accumulator keeps the same sharding
+    across batch-shape recompiles and must remain valid for the new executable.
     """
     cfg, mesh = _rig(shard_optimizer_over_data=True)
     with jax.set_mesh(mesh):
@@ -862,54 +847,11 @@ class LifecycleTest(_MULTI_DEVICE_BASE):
     for path, leaf in moments.items():
       self.assertEqual(_axes(leaf.sharding.spec).count(_DATA), 1, f"{path} was sharded over {_DATA!r} twice")
 
-  def test_compile_kernels_mid_eager_step_keeps_accumulator_sharding_in_sync(self):
-    """`compile_kernels()` partway through an eager step leaves accumulation coherent.
-
-    When `compile_kernels()` runs between two eager `fwd_bwd` calls under `shard_mode=explicit`,
-    `_compile_for_batch` conforms the live accumulator onto `unreduced` deferral shardings and
-    sets `_reduced_params_shardings`; keeping that dispatch state intact lets the next eager
-    `fwd_bwd` and `update()` finish the step cleanly without `ShardingTypeError`.
-    """
-    cfg, mesh = _rig(shard_optimizer_over_data=True)
-    with jax.set_mesh(mesh):
-      baseline = maxtext_engine.MaxTextTrainingEngine(cfg, mesh=mesh)
-      engine = maxtext_engine.MaxTextTrainingEngine(cfg, mesh=mesh)
-      try:
-        baseline.fwd_bwd(_batch(cfg, 0))
-        baseline.fwd_bwd(_batch(cfg, 1))
-        baseline.update()
-        expected = _params(baseline)
-
-        before = {path: np.asarray(leaf) for path, leaf in _params(engine).items()}
-        engine.fwd_bwd(_batch(cfg, 0))
-        engine.compile_kernels(_batch(cfg, 0))
-        engine.fwd_bwd(_batch(cfg, 1))
-        step = engine.update()
-        actual = _params(engine)
-      finally:
-        engine.close()
-        baseline.close()
-
-    self.assertEqual(step, 1)
-    self.assertTrue(
-        any(not np.array_equal(np.asarray(actual[k]), before[k]) for k in before),
-        "update() ran without moving any parameter",
-    )
-    self.assertCountEqual(expected, actual)
-    for path, want in expected.items():
-      np.testing.assert_allclose(
-          np.asarray(actual[path]),
-          np.asarray(want),
-          rtol=1e-5,
-          atol=1e-5,
-          err_msg=f"eager step with mid-step compile_kernels diverged: parameter {path}",
-      )
-
   def test_fwd_only_with_zero1_and_compiled_training_lifecycle(self):
-    """`fwd_only` handles eager pre-compile and compiled Zero-1 post-update weights without breaking Zero-1."""
+    """`fwd_only` settles Zero-1 moments before `compile()` and preserves them across training steps."""
 
     @struct.dataclass(frozen=True, kw_only=True)
-    class ScorePayload(abstract_engine.TrainerPayload):
+    class ScorePayload(datatypes.TrainerPayload):
       inputs: jax.Array | np.ndarray
       inputs_position: jax.Array | np.ndarray
       inputs_segmentation: jax.Array | np.ndarray
@@ -935,12 +877,12 @@ class LifecycleTest(_MULTI_DEVICE_BASE):
       engine = maxtext_engine.MaxTextTrainingEngine(cfg, mesh=mesh)
       engine.with_fwd_only_fn(score_fn)
 
-      # Eager pre-compile `fwd_only` keeps optimizer moments unsharded over `data`.
+      # Pre-compile `fwd_only` settles optimizer moments onto Zero-1 sharding over `data`.
       score_before = engine.fwd_only(payload)
-      moments_eager = _moments(engine)
-      self.assertNotEmpty(moments_eager)
-      for path, leaf in moments_eager.items():
-        self.assertNotIn(_DATA, _axes(leaf.sharding.spec), f"{path} was sharded before compile()")
+      moments_before = _moments(engine)
+      self.assertNotEmpty(moments_before)
+      for path, leaf in moments_before.items():
+        self.assertIn(_DATA, _axes(leaf.sharding.spec), f"{path} was not Zero-1 sharded by fwd_only()")
 
       # Compile and run a training step under Zero-1.
       engine.compile(raw)
@@ -1187,45 +1129,6 @@ class GradCastTest(_MULTI_DEVICE_BASE):
     finally:
       on_engine.close()
       off_engine.close()
-
-  def test_pure_state_fallback_keeps_uncast_grad_mask_in_sync_with_compiled_kernels(self):
-    """Verifies `_disable_pure_state` keeps `_uncast_grad_mask` synced with compiled kernels and bf16 sums."""
-    engine, cfg = _gc_engine(cast_grads_after_all_reduce=True)
-    try:
-      self.assertIsNotNone(engine._uncast_grad_mask)  # pylint: disable=protected-access
-      self.assertIsNotNone(engine._cast_uncast_grads)  # pylint: disable=protected-access
-      self.assertTrue(any(jax.tree_util.tree_leaves(engine._uncast_grad_mask)))  # pylint: disable=protected-access
-
-      b0, b1 = _batch(cfg, 0), _batch(cfg, 1)
-      initial_bits = _gc_bits(nnx.state(engine.state.model, nnx.Param))
-
-      engine.fwd_bwd(b0)
-      engine.fwd_bwd(b1)
-      expected_grad_bits = _gc_bits(engine._accumulated_grads)  # pylint: disable=protected-access
-      engine.reset_accumulation()
-
-      engine._disable_pure_state("test")  # pylint: disable=protected-access
-      self.assertIsNone(engine._params_pure)  # pylint: disable=protected-access
-      self.assertIsNotNone(engine._uncast_grad_mask)  # pylint: disable=protected-access
-      self.assertIsNotNone(engine._cast_uncast_grads)  # pylint: disable=protected-access
-
-      engine.fwd_bwd(b0)
-      engine.fwd_bwd(b1)
-      actual_grads = engine._accumulated_grads  # pylint: disable=protected-access
-      self.assertTrue(
-          all(leaf.dtype == jnp.bfloat16 for leaf in jax.tree_util.tree_leaves(actual_grads)),
-          "Accumulated grads must stay in grad_dtype (bfloat16) after pure-state fallback.",
-      )
-      self._assert_bitwise_equal(_gc_bits(actual_grads), expected_grad_bits, "fallback accumulated grads")
-
-      engine.update()
-      updated_bits = _gc_bits(nnx.state(engine.state.model, nnx.Param))
-      self.assertTrue(
-          any(not np.array_equal(initial_val, updated_bits[k]) for k, initial_val in initial_bits.items()),
-          "update() after pure-state fallback must modify parameters.",
-      )
-    finally:
-      engine.close()
 
 
 _SUITE = (

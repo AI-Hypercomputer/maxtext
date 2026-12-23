@@ -42,14 +42,15 @@ kernel is written to its own file, suffixed with the kernel name.
 By default (`loss=maxtext`), the kernels are compiled with MaxText's pre-training cross-entropy
 loss. Passing `loss=grpo` wraps the model with `TunixMaxTextAdapter` and compiles Tunix's GRPO
 loss against a synthetic `RLTrainerPayload` micro-batch (configurable via `grpo_config`,
-`logps_chunk_size`, `max_seq_token_per_tpu`, `max_segments_per_packed_row`, and `router_replay`;
+`logps_chunk_size`, `max_seq_tokens_per_device`, `max_segments_per_packed_row`, and `router_replay`;
 see `maxtext_engine_types.CompileConfig`).
 
 In addition to each kernel's raw `memory_analysis()`, `main` prints a per-device memory summary
-table and the overall `TRAIN-KERNEL DEVICE PEAK`. The summary subtracts aliased (donated) buffers that
-XLA counts in both arguments and outputs, and adds state that remains resident in HBM while a
-kernel runs without being passed as an argument (optimizer state and the running gradient accumulator
-during `fwd_bwd`, and model and optimizer state during `accumulate`).
+table and the overall
+`TRAIN-KERNEL DEVICE PEAK`. The summary subtracts aliased (donated) buffers that XLA counts in
+both arguments and outputs, and adds state that remains resident in HBM while a kernel runs
+without being passed as an argument (optimizer state and the running gradient accumulator during
+`fwd_bwd`, and model and optimizer state during `accumulate`).
 """
 
 from collections.abc import Sequence
@@ -63,7 +64,9 @@ from maxtext.common import common_types
 from maxtext.common import train_state_nnx
 from maxtext.configs import maxtext_engine_types
 from maxtext.configs import pyconfig
+from maxtext.m3.infra import offload as m3_offload
 from maxtext.trainers.pre_train import train_compile as pre_train_compile
+from maxtext.training_engine import engine_sharding
 from maxtext.training_engine import grpo_engine_compile
 from maxtext.training_engine import maxtext_engine
 from maxtext.training_engine import memory_report
@@ -111,12 +114,19 @@ def _rehome_aval(aval: Any, mesh: jax.sharding.Mesh) -> Any:
   """
   if not hasattr(aval, "shape") or not hasattr(aval, "dtype"):
     return aval
-  spec = getattr(getattr(aval, "sharding", None), "spec", None)
-  target = jax.sharding.NamedSharding(mesh, spec) if spec is not None else None
+  sharding = getattr(aval, "sharding", None)
+  spec = getattr(sharding, "spec", None)
+  if spec is not None:
+    target = jax.sharding.NamedSharding(mesh, spec)
+    memory_kind = getattr(sharding, "memory_kind", None)
+    if memory_kind is not None and target.memory_kind != memory_kind:
+      target = target.with_memory_kind(memory_kind)
+  else:
+    target = None
   return jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=target)
 
 
-class AbstractMaxTextEngine(maxtext_engine.MaxTextTrainingEngine):
+class AbstractMaxTextEngine(maxtext_engine.MaxTextTrainingEngine):  # pylint: disable=abstract-method
   """A `MaxTextTrainingEngine` whose weights and moments are shapes rather than arrays.
 
   Enough to trace and compile every kernel, which is all `compile_kernels()`
@@ -158,6 +168,7 @@ class AbstractMaxTextEngine(maxtext_engine.MaxTextTrainingEngine):
         wrap_with_tunix_adapter=wrap_with_tunix_adapter,
         tokenizer_pad_id=tokenizer_pad_id,
     )
+    self._kernels_compiled = False
 
   def _build_model(self, wrap_with_tunix_adapter: bool, tokenizer_pad_id: int | None) -> Any:
     """Returns the model with `jax.ShapeDtypeStruct` weights on their real shardings.
@@ -201,10 +212,14 @@ class AbstractMaxTextEngine(maxtext_engine.MaxTextTrainingEngine):
 
     def build(model_state):
       model = nnx.merge(model_graphdef, model_state)
-      return train_state_nnx.TrainStateNNX(model, nnx.Optimizer(model, tx, wrt=nnx.Param))
+      if m3_offload.is_selective_host_offload_enabled(self._config):
+        opt = m3_offload.make_optimizer(model, tx, self._config, wrt=nnx.Param, dense_host_grads=True)
+      else:
+        opt = nnx.Optimizer(model, tx, wrt=nnx.Param)
+      return train_state_nnx.TrainStateNNX(model, opt)
 
     propagation_mesh = _propagation_mesh(self._mesh)
-    state_graphdef, _ = nnx.split(nnx.eval_shape(build, model_pure))
+    state_graphdef, abs_state_pure = nnx.split(nnx.eval_shape(build, model_pure))
     with self._sharding_ctx():
       # Displaces the real mesh for this trace only: the graph trace above needs none, and a
       # stand-in set around it collides with the config's own AbstractMesh under `shard_mode=auto`.
@@ -213,7 +228,20 @@ class AbstractMaxTextEngine(maxtext_engine.MaxTextTrainingEngine):
             lambda model_state: nnx.split(build(model_state))[1],
             jax.tree.map(lambda aval: _rehome_aval(aval, propagation_mesh), model_pure),
         )
-    return nnx.merge(state_graphdef, jax.tree.map(lambda aval: _rehome_aval(aval, self._mesh), state_pure))
+    rehomed = jax.tree.map(lambda aval: _rehome_aval(aval, self._mesh), state_pure)
+    if m3_offload.is_selective_host_offload_enabled(self._config):
+      rehomed = m3_offload.apply_selective_memory_kind_to_shardings(abs_state_pure, rehomed)
+    return nnx.merge(state_graphdef, rehomed)
+
+  def compile_kernels(
+      self,
+      dummy_data: Any,
+      compiler_options: dict[str, Any] | None = None,
+  ) -> dict[str, jax.stages.Compiled]:
+    """Lowers and compiles every kernel, recording that train-state shardings are settled."""
+    compiled = super().compile_kernels(dummy_data, compiler_options)
+    self._kernels_compiled = True
+    return compiled
 
   def train_state_avals(self) -> Any:
     """Returns a copy of the pure train state as avals on their compiled shardings.
@@ -222,13 +250,13 @@ class AbstractMaxTextEngine(maxtext_engine.MaxTextTrainingEngine):
     on
     its final Zero-1 layout.
     """
-    if not self._compiled:
+    if not self._kernels_compiled:
       raise RuntimeError(
           "train_state_avals() is only meaningful after compile_kernels():"
           " compiling is what places the optimizer state on the layout it"
           " runs on."
       )
-    return jax.tree.map(maxtext_engine._to_aval, self._read_state_pure())  # pylint: disable=protected-access
+    return jax.tree.map(engine_sharding.to_aval, self._read_state_pure())
 
   def _checkpoint_dir(self) -> str:
     """Returns no directory: Orbax creates whatever it is given, and this engine can never save."""
