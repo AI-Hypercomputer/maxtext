@@ -637,8 +637,10 @@ class BatchSplitInhomogeneousRobustnessTest(_ParityTestBase):
     }
     ref_cfg = bsit._make_qwen_hybrid_config(enable_batch_split=False, **common)  # pylint: disable=protected-access
     bs_cfg = bsit._make_qwen_hybrid_config(enable_batch_split=True, **common)  # pylint: disable=protected-access
-    # bf16 weight gradients are summed per microbatch, so only the backward reduction order differs.
-    self._assert_parity(ref_cfg, bs_cfg, engine=_NESTED, rtol=5e-2, atol=5e-2, loss_rtol=0.0, loss_atol=0.0)
+    # bf16 weight and activation gradients are summed per microbatch; with unit-scale per-expert fan_in MoE weights
+    # (#6986) across 8 hybrid GDN + MoE layers, backward reduction reassociation reaches ~0.16 abs / ~0.08 rel on one
+    # conv1d.kernel element while forward loss matches bitwise.
+    self._assert_parity(ref_cfg, bs_cfg, engine=_NESTED, rtol=8e-2, atol=1e-1, loss_rtol=0.0, loss_atol=0.0)
 
   def test_gemma4_bf16_parity(self):
     common = {"num_blocks": 1, "dtype": "bfloat16", "shard_mode": "explicit", "load_balance_loss_weight": 0.01}

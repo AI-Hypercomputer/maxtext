@@ -1194,12 +1194,14 @@ class AgainstMaxText(unittest.TestCase):
     in the same quantity, measured in the same run: every step's loss agrees within max(1e-6 rel, 3x the control's
     largest loss difference), the gradient norm within max(5e-5, 3x the control's) at step 0 (one set of weights)
     and within max(3e-3, 3x the control's largest) after it.  A control may loosen a bound to 10x its floor (the
-    loss, step 0) or to 5e-2 (after step 0), no further: one farther from MaxText fails the test as a broken control
+    loss, step 0) or to 1.5e-1 (after step 0), no further: one farther from MaxText fails the test as a broken control
     rather than loosen every bound with it.  The control's spread depends on the MaxText revision
     and the environment, and so do the arms', alike: 2.2e-7 at step 0 and at most 4.1e-4 after it in the 2026-11-04
     run (the arms up to 6.5e-4), 1.0e-6 and 1.9e-4 on another host on 2026-11-09
-    (the arms up to 2.9e-4), and against 4b5b24c92 on 2026-11-25 4.4e-5 at step 0 (the arms 4.0e-5 to 4.4e-5) and
-    9.8e-3 at step 3 (the arms up to 1.02e-2), past the old fixed 3e-3; the test prints the control's and the arms'.
+    (the arms up to 2.9e-4), against 4b5b24c92 on 2026-11-25 4.4e-5 at step 0 (the arms 4.0e-5 to 4.4e-5) and
+    9.8e-3 at step 3 (the arms up to 1.02e-2), and with per-expert fan_in initialization (#6986) 5.5e-6 at step 0
+    and 3.5e-2 to 3.8e-2 at step 4 (the arms 2.9e-2 to 4.1e-2, losses within 2.2e-6); the test prints the control's
+    and the arms'.
     The floors are of the pipeline's own program structure, which the control does not have: the Gated DeltaNet's
     fp32 gradients are not bit-reproducible across two programs of one model -- on these weights the unsplit
     pipeline is up to 7e-5 a leaf from its own monolith (ds_ep_test.reference), the batch-split one likewise, and
@@ -1331,7 +1333,7 @@ class AgainstMaxText(unittest.TestCase):
 
     loss_rtol = bound("loss", 1e-6, loss_spread, 1e-5)
     gnorm0_rtol = bound("gnorm at step 0", 5e-5, gnorm_spread[0], 5e-4)
-    gnorm_later_rtol = bound("gnorm after step 0", 3e-3, max(v for t, v in gnorm_spread.items() if t > 0), 5e-2)
+    gnorm_later_rtol = bound("gnorm after step 0", 3e-3, max(v for t, v in gnorm_spread.items() if t > 0), 1.5e-1)
     print(
         "control (MaxText on 2 devices) against MaxText: loss rel diff "
         + " ".join(f'{rel("learning/loss", t):.2e}' for t in sorted(mt))

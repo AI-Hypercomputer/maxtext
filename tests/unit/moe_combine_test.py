@@ -20,6 +20,7 @@ These paths index in (k, tokens) order so the combine sums over a major axis ins
 reshaping the [tokens * k, emb] activations to [tokens, k, emb].
 """
 
+import collections
 import types
 import unittest
 
@@ -50,6 +51,8 @@ def _fake_moe(
     decoder_block=ctypes.DecoderBlockType.DEEPSEEK,
     prefetch_fsdp_weights=False,
     ep_size=1,
+    hardware="tpu",
+    mesh=None,
 ):
   """The attributes `RoutedMoE.unpermute` reads on its generic (no ragged sort / TC routing) branch."""
   config = types.SimpleNamespace(
@@ -60,9 +63,11 @@ def _fake_moe(
       matmul_precision="highest",
       decoder_block=decoder_block,
       float32_weight_sum=float32_weight_sum,
+      hardware=hardware,
   )
   return types.SimpleNamespace(
       config=config,
+      mesh=mesh,
       num_experts_per_tok=k,
       dtype=jnp.float32,
       get_expert_parallelism_size=lambda: ep_size,
@@ -273,6 +278,35 @@ class UnpermuteReferenceTest(unittest.TestCase):
 
         stablehlo = jax.jit(unpermute_preserved_fn).lower(inter, weights).as_text()
         self.assertIn("stablehlo.dot_general", stablehlo)
+
+    host_mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",))
+    host_is_non_tpu = jax.devices()[0].platform != "tpu"
+    fake_abstract_dev = collections.namedtuple("_FakeAbstractDevice", ("platform",))
+    abstract_tpu_mesh = jax.sharding.AbstractMesh((1,), ("data",), abstract_device=fake_abstract_dev("tpu"))
+    abstract_cpu_mesh = jax.sharding.AbstractMesh((1,), ("data",), abstract_device=fake_abstract_dev("cpu"))
+    platform_cases = (
+        ("config_cpu", 2, {"hardware": "cpu"}, True),
+        ("concrete_host_mesh", 4, {"hardware": "tpu", "mesh": host_mesh}, host_is_non_tpu),
+        ("abstract_tpu_mesh", 3, {"hardware": "cpu", "mesh": abstract_tpu_mesh}, False),
+        ("abstract_cpu_mesh", 3, {"hardware": "tpu", "mesh": abstract_cpu_mesh}, True),
+    )
+    for label, k, kwargs, expect_dot_general in platform_cases:
+      with self.subTest(platform_case=label, k=k):
+        selected = _routing(rng, num_tokens, k, num_experts)
+        sort_idx = jnp.asarray(np.argsort(selected.reshape(-1), kind="stable").astype(np.int32))
+        inter = jnp.ones((num_tokens * k, emb), dtype=jnp.bfloat16)
+        weights = jnp.ones((batch, seq, k), dtype=jnp.bfloat16)
+        fake = _fake_moe(k, float32_weight_sum=False, prefetch_fsdp_weights=False, ep_size=1, **kwargs)
+        fake.dtype = jnp.bfloat16
+
+        def unpermute_platform_fn(i, wt, fk=fake, si=sort_idx):
+          return moe.RoutedMoE.unpermute(fk, i, si, wt, batch, seq)
+
+        stablehlo = jax.jit(unpermute_platform_fn).lower(inter, weights).as_text()
+        if expect_dot_general:
+          self.assertIn("stablehlo.dot_general", stablehlo)
+        else:
+          self.assertNotIn("stablehlo.dot_general", stablehlo)
 
 
 class UnrouteReferenceTest(unittest.TestCase):

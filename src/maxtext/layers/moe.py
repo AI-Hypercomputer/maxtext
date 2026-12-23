@@ -4991,15 +4991,22 @@ class RoutedMoE(nnx.Module):
           reshaped_intermediate = reshaped_intermediate.astype(jnp.float32)
           reshaped_weights = reshaped_weights.astype(jnp.float32)
         if use_transposed_combine:
-          if 2 <= self.num_experts_per_tok <= 4:
-            # For narrow sublane extents (K in {2, 3, 4}), lower the transposed
-            # (K, B, E) top-k weighted sum directly as broadcast-multiply and a
-            # sum over K rather than a no-free-RHS-dim dot_general
-            # ("KBE,KB -> BE"). Emitting multiply + reduce directly avoids a
-            # post-layout dot strength-reduction and narrow-sublane reduce
-            # relayout tiling mismatch on TPU7x, while keeping K = 1 and K >= 5
-            # (including K = 8 under EP > 1 or FSDP prefetch) on einsum with
-            # config.matmul_precision.
+          mesh = getattr(self, "mesh", None)
+          if isinstance(mesh, jax.sharding.AbstractMesh):
+            mesh_platform = getattr(mesh.abstract_device, "platform", getattr(self.config, "hardware", "tpu"))
+          elif mesh is not None and getattr(mesh, "devices", None) is not None and mesh.devices.size > 0:
+            mesh_platform = mesh.devices.flat[0].platform
+          else:
+            mesh_platform = getattr(self.config, "hardware", "tpu")
+          if mesh_platform == "tpu" and 2 <= self.num_experts_per_tok <= 4:
+            # For narrow sublane extents (K in {2, 3, 4}) on TPU, lower the
+            # transposed (K, B, E) top-k weighted sum directly as
+            # broadcast-multiply and a sum over K rather than a no-free-RHS-dim
+            # dot_general ("KBE,KB -> BE"). Emitting multiply + reduce directly
+            # avoids a post-layout dot strength-reduction and narrow-sublane
+            # reduce relayout tiling mismatch on TPU7x, while keeping CPU/GPU
+            # (where dot_general accumulates in fp32 and matches "BKE,BK -> BE")
+            # and TPU K = 1 / K >= 5 on einsum with config.matmul_precision.
             output = jnp.sum(reshaped_intermediate * reshaped_weights[:, :, None], axis=0)
           else:
             matmul_precision = jax.lax.Precision(self.config.matmul_precision)
