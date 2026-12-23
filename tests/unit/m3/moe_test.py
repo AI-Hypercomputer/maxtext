@@ -2947,6 +2947,7 @@ class TPUExecutionParityTest(parameterized.TestCase):
           use_gmm_v2=True,
           moe_ep_allgather_tc=True,
           moe_fp8=True,
+          moe_fused_bwd_quant=True,
           moe_tc_ragged_flatten_block_size=512,
           ragged_buffer_factor=1.25,
       )
@@ -5059,8 +5060,10 @@ class MoEBF16OptsTest(parameterized.TestCase):
     self.assertEqual(cfg.row_scale_placement, "tc")
     self.assertFalse(cfg.tc_ragged_3d_gmm)
     self.assertEqual(cfg.tc_ragged_flatten_block_size, 0)
+    self.assertFalse(cfg.fused_bwd_quant)
     ex = m3_moe.MoEExecutor.from_settings(cfg, sharding=DefaultSharding())
     self.assertFalse(ex.bwd_wgrad_overlap)
+    self.assertFalse(ex.fused_bwd_quant)
     ex_resolved = m3_moe.resolve_executor(minimal_ns, DefaultSharding())
     self.assertEqual(ex_resolved, ex)
     cfg_on = MoEConfig.from_pyconfig(
@@ -5073,6 +5076,7 @@ class MoEBF16OptsTest(parameterized.TestCase):
             moe_row_scale_placement="sc",
             moe_tc_ragged_3d_gmm=True,
             moe_tc_ragged_flatten_block_size=128,
+            moe_fused_bwd_quant=True,
         )
     )
     self.assertTrue(cfg_on.bwd_wgrad_overlap)
@@ -5082,6 +5086,7 @@ class MoEBF16OptsTest(parameterized.TestCase):
     self.assertEqual(cfg_on.row_scale_placement, "sc")
     self.assertTrue(cfg_on.tc_ragged_3d_gmm)
     self.assertEqual(cfg_on.tc_ragged_flatten_block_size, 128)
+    self.assertTrue(cfg_on.fused_bwd_quant)
     ex_on = m3_moe.MoEExecutor.from_settings(cfg_on, sharding=DefaultSharding())
     self.assertTrue(ex_on.bwd_wgrad_overlap)
     self.assertTrue(ex_on.ep_allgather_tc)
@@ -5090,6 +5095,7 @@ class MoEBF16OptsTest(parameterized.TestCase):
     self.assertEqual(ex_on.row_scale_placement, "sc")
     self.assertTrue(ex_on.tc_3d_gmm)
     self.assertEqual(ex_on.tc_ragged_flatten_block_size, 128)
+    self.assertTrue(ex_on.fused_bwd_quant)
     with self.assertRaisesRegex(ValueError, "bwd_wgrad_overlap=True requires a non-dense kernel"):
       MoEConfig(kernel="dense", bwd_wgrad_overlap=True)
 
@@ -5706,6 +5712,7 @@ class FP8AndTCRaggedMoETest(parameterized.TestCase):
           use_gmm_v2=True,
           moe_ep_allgather_tc=ep_allgather_tc,
           moe_fp8=moe_fp8,
+          moe_fused_bwd_quant=moe_fp8,
           ragged_buffer_factor=1.5,
       )
       exec_hoist = m3_moe.moe_from_config(cfg, sharding)
@@ -5843,6 +5850,21 @@ class FP8AndTCRaggedMoETest(parameterized.TestCase):
       self.assertTrue(np.all(np.isfinite(va)), msg=f"Non-finite values in compound overflow {name}")
       cos = float(np.dot(va, vr) / (np.linalg.norm(va) * np.linalg.norm(vr) + 1e-12))
       self.assertGreater(cos, 0.99, msg=f"Low compound A2A FP8 overflow cosine on {name}: {cos}")
+
+  def test_moe_fused_bwd_quant_requires_moe_fp8(self):
+    """`validate_moe_config` rejects `moe_fused_bwd_quant=True` when `moe_fp8=False`."""
+    with self.assertRaisesRegex(ValueError, "moe_fused_bwd_quant=True requires moe_fp8=True"):
+      m3_moe.validate_moe_config(
+          SimpleNamespace(
+              num_experts=4,
+              sparse_matmul=True,
+              use_tokamax_gmm=True,
+              use_gmm_v2=True,
+              moe_fp8=False,
+              moe_fused_bwd_quant=True,
+          ),
+          check_executor_backend=True,
+      )
 
 
 if __name__ == "__main__":

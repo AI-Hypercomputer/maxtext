@@ -65,6 +65,8 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
   # TODO(m3): move to a TrainingConfig kernel section once one exists.
   gdn_chunk_inverse: Literal["solve", "block_doubling"] = Field("block_doubling")
   gdn_kernel_backend: Literal["auto", "tokamax", "jax"] = Field("auto")
+  use_hc_pallas: bool = Field(False)
+  use_gdn_conv_pallas: bool = Field(False)
 
   # RoPE & interleaved M-RoPE
   rope_theta: float = Field(10_000_000.0, gt=0.0)
@@ -215,6 +217,8 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
       "use_qk_norm_in_gdn": "use_qk_norm_in_gdn",
       "gdn_chunk_inverse": "gdn_chunk_inverse",
       "gdn_kernel_backend": "gdn_kernel_backend",
+      "use_hc_pallas": "use_hc_pallas",
+      "use_gdn_conv_pallas": "use_gdn_conv_pallas",
       "rope_max_timescale": "rope_theta",
       "partial_rotary_factor": "partial_rotary_factor",
       "mrope_section": "mrope_section",

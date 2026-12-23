@@ -47,6 +47,8 @@ from jax.ad_checkpoint import checkpoint_name
 import jax.numpy as jnp
 import numpy as np
 from maxtext.m3.configs.moe_config import MoEConfig
+from maxtext.m3.core import gdn_pallas as m3_gdn_pallas
+from maxtext.m3.core import hc_pallas as m3_hc_pallas
 from maxtext.m3.core import kernels as m3_kernels
 from maxtext.m3.core import moe as m3_moe
 from maxtext.m3.core import qsa_pallas as m3_qsa_pallas
@@ -332,11 +334,15 @@ class Qwen3_8GatedResidual(nnx.Module):
       dtype: Any = jnp.bfloat16,
       weight_dtype: Any = jnp.bfloat16,
       sharding: Sharding | None = None,
+      enable_hc_pallas: bool = False,
       rngs: nnx.Rngs,
   ):
     self.emb_dim, self.hc_count = emb_dim, hc_count
     self.hc_lowrank, self.use_combine = hc_lowrank, use_combine
+    self.eps = eps
     self.dtype, self.weight_dtype = dtype, weight_dtype
+    self.sharding = sharding
+    self.enable_hc_pallas = bool(enable_hc_pallas)
 
     # The concatenated `hc_count * emb_dim` stream dimension is the model dimension of these weights.
     hc_dim = hc_count * emb_dim
@@ -352,6 +358,25 @@ class Qwen3_8GatedResidual(nnx.Module):
         _linear(hc_dim, hc_count, sharding, "block_inject_weight", ("embed", None), align_fp8_embed=False, **kw)
         if use_combine
         else None
+    )
+
+  def _hc_pallas_before(self, hyper_input: jax.Array, *, include_inject: bool) -> Any:
+    """Dispatches `mix_input` or `before_block` to `hc_pallas` when eligible."""
+    fn = m3_hc_pallas.try_hc_before_block if include_inject else m3_hc_pallas.try_hc_mix_input
+    return fn(
+        hyper_input,
+        enabled=self.enable_hc_pallas,
+        emb_dim=self.emb_dim,
+        hc_count=self.hc_count,
+        hc_lowrank=self.hc_lowrank,
+        eps=self.eps,
+        dtype=self.dtype,
+        sharding=self.sharding,
+        hc_norm_scale=self.hc_norm.scale,
+        down_proj=self.input_mix_weight_down,
+        up_proj=self.input_mix_weight_up,
+        inject_proj=self.block_inject_weight,
+        skip_submodules=Qwen3_8FlashNextModel._m3_quantization_skip_submodules,  # pylint: disable=protected-access
     )
 
   def _mix_from_down(self, normed: jax.Array, raw_down: jax.Array, out_dtype: Any) -> jax.Array:
@@ -377,6 +402,8 @@ class Qwen3_8GatedResidual(nnx.Module):
     """Mixes multiple residual streams into a single representation."""
     if hyper_input.shape[-1] != self.hc_count * self.emb_dim:
       raise ValueError(f"Expected {self.hc_count * self.emb_dim} features, got {hyper_input.shape[-1]}.")
+    if (out := self._hc_pallas_before(hyper_input, include_inject=False)) is not None:
+      return out
     return self._mix(self.hc_norm(hyper_input), hyper_input.dtype)
 
   def before_block(self, hyper_input: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -385,6 +412,8 @@ class Qwen3_8GatedResidual(nnx.Module):
       raise ValueError(f"Expected {self.hc_count * self.emb_dim} features, got {hyper_input.shape[-1]}.")
     if self.block_inject_weight is None:
       raise ValueError("block_inject_weight is None (use_combine=False).")
+    if (out := self._hc_pallas_before(hyper_input, include_inject=True)) is not None:
+      return out
     normed = self.hc_norm(hyper_input)
     raw_down = self.input_mix_weight_down(normed)
     raw_inject = self.block_inject_weight(normed)
@@ -398,6 +427,20 @@ class Qwen3_8GatedResidual(nnx.Module):
       injection_weights: jax.Array,
   ) -> jax.Array:
     """Injects block output into hyper-connection residual streams."""
+    if (
+        out := m3_hc_pallas.try_hc_combine(
+            hyper_input,
+            block_output,
+            injection_weights,
+            enabled=self.enable_hc_pallas,
+            emb_dim=self.emb_dim,
+            hc_count=self.hc_count,
+            hc_lowrank=self.hc_lowrank,
+            dtype=self.dtype,
+            sharding=self.sharding,
+        )
+    ) is not None:
+      return out
     if (
         self.emb_dim % 128 == 0
         and self.hc_count <= 8
@@ -571,6 +614,7 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
       chunk_inverse: str = "block_doubling",
       remat_chunks: bool = True,
       kernel_backend: str = "auto",
+      enable_conv_pallas: bool = False,
       rngs: nnx.Rngs,
   ):
     if chunk_inverse not in ("solve", "block_doubling"):
@@ -580,6 +624,7 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
     self.emb_dim, self.chunk_size, self.chunk_inverse = emb_dim, chunk_size, chunk_inverse
     self.remat_chunks = bool(remat_chunks)
     self.kernel_backend = kernel_backend
+    self.enable_conv_pallas = bool(enable_conv_pallas)
     self.num_k_heads, self.num_v_heads = num_k_heads, num_v_heads
     if num_v_heads % num_k_heads != 0:
       raise ValueError(f"num_v_heads ({num_v_heads}) must be divisible by num_k_heads ({num_k_heads}).")
@@ -663,29 +708,57 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
     qkv = checkpoint_name(self.in_proj_qkv(hidden_states), "qkv_proj")
     length_axes = self._context_parallel_axes(s, initial_state, output_final_state)
     batch_axes = ()
-    conv_prec = jax.lax.Precision.HIGHEST if jnp.dtype(self.dtype) != jnp.bfloat16 else None
-    if length_axes:
-      batch_axes = get_batch_mesh_axes(self.sharding)
-      mesh = jax.sharding.get_abstract_mesh()
-      if b % math.prod(mesh.shape[ax] for ax in batch_axes) != 0:
-        batch_axes = ()
-      s_local = s // math.prod(mesh.shape[ax] for ax in length_axes)
-      if s_local >= self.conv1d.kernel[...].shape[0] - 1:
-        conv_out = m3_kernels.context_parallel_causal_conv1d(
+    pallas_conv = (
+        m3_gdn_pallas.try_gdn_conv_silu_l2norm(
             qkv,
-            self.conv1d.kernel[...],
-            batch_axes=batch_axes,
-            length_axes=length_axes,
-            sharding=self.sharding,
+            enabled=self.enable_conv_pallas,
+            conv_kernel_param=self.conv1d.kernel,
+            conv_use_bias=self.conv1d.use_bias,
             dtype=self.dtype,
-            segment_ids=eff_seg,
-            precision=conv_prec,
+            num_k_heads=self.num_k_heads,
+            num_v_heads=self.num_v_heads,
+            head_k_dim=self.head_k_dim,
+            head_v_dim=self.head_v_dim,
+            sharding=self.sharding,
+            length_axes=length_axes,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
         )
+        if eff_seg is None
+        else None
+    )
+    if pallas_conv is not None:
+      query, key, value, batch_axes = pallas_conv
+      prenormed = True
+    else:
+      conv_prec = jax.lax.Precision.HIGHEST if jnp.dtype(self.dtype) != jnp.bfloat16 else None
+      if length_axes:
+        batch_axes = get_batch_mesh_axes(self.sharding)
+        mesh = jax.sharding.get_abstract_mesh()
+        if b % math.prod(mesh.shape[ax] for ax in batch_axes) != 0:
+          batch_axes = ()
+        s_local = s // math.prod(mesh.shape[ax] for ax in length_axes)
+        if s_local >= self.conv1d.kernel[...].shape[0] - 1:
+          conv_out = m3_kernels.context_parallel_causal_conv1d(
+              qkv,
+              self.conv1d.kernel[...],
+              batch_axes=batch_axes,
+              length_axes=length_axes,
+              sharding=self.sharding,
+              dtype=self.dtype,
+              segment_ids=eff_seg,
+              precision=conv_prec,
+          )
+        else:
+          conv_out = _causal_conv1d(self.conv1d, qkv, segment_ids=eff_seg)
       else:
         conv_out = _causal_conv1d(self.conv1d, qkv, segment_ids=eff_seg)
-    else:
-      conv_out = _causal_conv1d(self.conv1d, qkv, segment_ids=eff_seg)
-    mixed_qkv = jax.nn.silu(conv_out)
+      mixed_qkv = jax.nn.silu(conv_out)
+      kd = self.key_dim
+      query = mixed_qkv[..., :kd].reshape(b, s, self.num_k_heads, self.head_k_dim)
+      key = mixed_qkv[..., kd : kd * 2].reshape(b, s, self.num_k_heads, self.head_k_dim)
+      value = mixed_qkv[..., kd * 2 :].reshape(b, s, self.num_v_heads, self.head_v_dim)
+      prenormed = False
     z = checkpoint_name(self.in_proj_z(hidden_states), "qkv_proj").reshape(b, s, self.num_v_heads, self.head_v_dim)
 
     b_proj = checkpoint_name(self.in_proj_b(hidden_states), "qkv_proj")
@@ -693,11 +766,6 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
     g = -jnp.exp(self.A_log[...].astype(jnp.float32)) * jax.nn.softplus(
         a_proj.astype(jnp.float32) + self.dt_bias[...].astype(jnp.float32)
     )
-
-    kd = self.key_dim
-    query = mixed_qkv[..., :kd].reshape(b, s, self.num_k_heads, self.head_k_dim)
-    key = mixed_qkv[..., kd : kd * 2].reshape(b, s, self.num_k_heads, self.head_k_dim)
-    value = mixed_qkv[..., kd * 2 :].reshape(b, s, self.num_v_heads, self.head_v_dim)
 
     b_logits = b_proj
     mask: jax.Array | None = None
@@ -724,7 +792,7 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
           g,
           b_logits,
           chunk_size=self.chunk_size,
-          use_qk_l2norm=True,
+          use_qk_l2norm=not prenormed,
           batch_axes=gdn_batch_axes,
           length_axes=length_axes,
           segment_ids=eff_seg,
@@ -749,7 +817,7 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
             beta=beta,
             initial_state=initial_state,
             output_final_state=output_final_state,
-            use_qk_l2norm_in_kernel=True,
+            use_qk_l2norm_in_kernel=not prenormed,
             segment_ids=eff_seg,
         )
       elif length_axes:
@@ -764,7 +832,7 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
                 batch_axes=batch_axes,
                 length_axes=length_axes,
                 chunk_size=self.chunk_size,
-                use_qk_l2norm_in_kernel=True,
+                use_qk_l2norm_in_kernel=not prenormed,
                 chunk_inverse=self.chunk_inverse,
                 segment_ids=eff_seg,
                 remat_chunks=eff_remat,
@@ -782,7 +850,7 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
             chunk_size=self.chunk_size,
             initial_state=initial_state,
             output_final_state=output_final_state,
-            use_qk_l2norm_in_kernel=True,
+            use_qk_l2norm_in_kernel=not prenormed,
             chunk_inverse=self.chunk_inverse,
             segment_ids=eff_seg,
             remat_chunks=eff_remat,
@@ -1919,6 +1987,14 @@ def _is_host_resident_array(value: jax.Array, param: nnx.Variable | None = None)
   return False
 
 
+def _is_plain_linear(module: Any) -> bool:
+  """Returns True for an unquantized `nnx.Linear` (incl. `add_named_scopes` and skipped Qwix paths)."""
+  return m3_kernels.is_plain_linear(
+      module,
+      skip_submodules=Qwen3_8FlashNextModel._m3_quantization_skip_submodules,  # pylint: disable=protected-access
+  )
+
+
 def _is_plain_embed(module: Any) -> bool:
   """Returns True for a plain `nnx.Embed` (including `add_named_scopes` wrappers), excluding custom subclasses."""
   cls = type(module)
@@ -2354,7 +2430,13 @@ class Qwen3_8DecoderLayer(nnx.Module):
         "sharding": sharding_obj,
         "rngs": rngs,
     }
-    hc_kw = {"emb_dim": emb, "hc_count": cfg.hc_count, "hc_lowrank": cfg.hc_lowrank, **ckw}
+    hc_kw = {
+        "emb_dim": emb,
+        "hc_count": cfg.hc_count,
+        "hc_lowrank": cfg.hc_lowrank,
+        "enable_hc_pallas": cfg.use_hc_pallas,
+        **ckw,
+    }
     cyc = cfg.full_attention_interval
     self.layer_type = "linear_attention" if (layer_idx % cyc) != (cyc - 1) else "full_attention"
     self.attn_hyper_connection = Qwen3_8GatedResidual(use_combine=True, **hc_kw)
@@ -2372,6 +2454,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
           chunk_inverse=cfg.gdn_chunk_inverse,
           remat_chunks=False,  # Synced dynamically via Qwen3_8Decoder.set_remat.
           kernel_backend=cfg.gdn_kernel_backend,
+          enable_conv_pallas=cfg.use_gdn_conv_pallas,
       )
     else:
       self.self_attn = Qwen3_8SparseAttention(
@@ -2829,6 +2912,7 @@ class Qwen3_8MTPBlock(nnx.Module):
         dtype=dt,
         weight_dtype=wdt,
         sharding=sharding_obj,
+        enable_hc_pallas=bool(getattr(config, "use_hc_pallas", False)),
         rngs=rngs,
     )
 
@@ -3213,6 +3297,7 @@ class Qwen3_8Decoder(nnx.Module):
         dtype=self.dtype,
         weight_dtype=self.weight_dtype,
         sharding=self.sharding,
+        enable_hc_pallas=bool(getattr(config, "use_hc_pallas", False)),
         rngs=rngs,
     )
 

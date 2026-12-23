@@ -39,6 +39,7 @@ and 2x GQA head stacking until those experimental `_src` features are exposed in
 PyPI `tokamax`'s public API.
 """
 
+from collections.abc import Collection
 import contextlib
 import dataclasses
 import enum
@@ -4056,3 +4057,75 @@ def effective_decoder_segment_ids(
   if getattr(config, "logical_global_batch_size_to_load", None) is not None:
     return decoder_segment_ids
   return None
+
+
+def last_axis_unsharded(x: jax.Array) -> bool:
+  """Returns False only when an `Explicit` mesh shards `x`'s trailing dimension."""
+  mesh = jax.sharding.get_abstract_mesh()
+  if mesh.empty or not any(t == jax.sharding.AxisType.Explicit for t in mesh.axis_types):
+    return True
+  spec = getattr(getattr(jax.typeof(x), "sharding", None), "spec", None)
+  return spec is None or len(spec) < x.ndim or spec[-1] is None
+
+
+def is_host_resident_array(value: jax.Array, param: Any = None) -> bool:
+  """Returns True when `value` (or its `nnx.Variable` metadata) resides in host memory."""
+  if isinstance(value, jax.core.Tracer):
+    space = getattr(getattr(value, "aval", None), "memory_space", None)
+    if space is not None:
+      return space == jax.memory.Space.Host
+  kind = getattr(getattr(value, "sharding", None), "memory_kind", None)
+  if kind in ("pinned_host", "unpinned_host"):
+    return True
+  if param is not None:
+    return param.get_metadata("memory_kind", default=None) in ("pinned_host", "unpinned_host")
+  return False
+
+
+def is_plain_linear(module: Any, *, skip_submodules: Collection[str] = ()) -> bool:
+  """Returns True for an unquantized `nnx.Linear` (incl. `add_named_scopes` and `skip_submodules` Qwix paths)."""
+  from flax import nnx  # pylint: disable=import-outside-toplevel
+
+  cls = type(module)
+  while "_m3_named_scope" in vars(cls):
+    cls = cls.__bases__[0]
+  if cls is not nnx.Linear:
+    return False
+  qwix_path = getattr(module, "qwix_path", None)
+  if qwix_path is None:
+    return True
+  parts = qwix_path if isinstance(qwix_path, (tuple, list)) else str(qwix_path).split("/")
+  return any(str(part) in skip_submodules for part in parts)
+
+
+def resolve_pallas_token_sharding(
+    x: jax.Array,
+    sharding: Sharding | None,
+) -> tuple[bool, Any, tuple[Any, ...], int]:
+  """Resolves `Auto` mesh + leading token `PartitionSpec` entries for per-shard Pallas execution."""
+  mesh, concrete_mesh, use_sharding = resolve_auto_mesh(probe=x)
+  if not mesh.empty and any(t == jax.sharding.AxisType.Explicit for t in mesh.axis_types):
+    return False, None, (), 0
+  shmap_mesh = (concrete_mesh if concrete_mesh is not None else mesh) if use_sharding else None
+  sharding_obj = sharding or DefaultSharding()
+  if use_sharding:
+    batch_axes = active_activation_mesh_axes(sharding_obj, "batch")
+    b_shards = math.prod(int(mesh.shape[ax]) for ax in batch_axes) if batch_axes else 1
+    if b_shards > 1 and x.shape[0] % b_shards != 0:
+      return False, None, (), 0
+    b_entry = batch_axes if (batch_axes and b_shards > 1) else None
+    if x.ndim == 3:
+      norm_len_axes = active_activation_mesh_axes(sharding_obj, "norm_length")
+      l_shards = math.prod(int(mesh.shape[ax]) for ax in norm_len_axes) if norm_len_axes else 1
+      if l_shards > 1 and x.shape[1] % l_shards != 0:
+        return False, None, (), 0
+      l_entry = norm_len_axes if (norm_len_axes and l_shards > 1) else None
+      lead_specs: tuple[Any, ...] = (b_entry, l_entry)
+      local_tokens = (x.shape[0] // (b_shards if b_entry else 1)) * (x.shape[1] // (l_shards if l_entry else 1))
+    else:
+      lead_specs = (b_entry,)
+      local_tokens = x.shape[0] // (b_shards if b_entry else 1)
+  else:
+    lead_specs = (None,) * (x.ndim - 1)
+    local_tokens = x.size // x.shape[-1]
+  return True, shmap_mesh, lead_specs, local_tokens
