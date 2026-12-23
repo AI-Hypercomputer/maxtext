@@ -26,7 +26,7 @@ from maxtext.weights import ops
 from maxtext.weights import plan as w_plan
 from maxtext.weights.errors import PlanError
 from maxtext.weights.layout import Layout, LayoutRule, LeafSpec, Names, ScanInfo
-from maxtext.weights.rules import Add, Drop, Synthesize, Tie, Transpose, WeightConverter, WeightRenaming
+from maxtext.weights.rules import Add, Concat, Drop, Synthesize, Tie, Transpose, WeightConverter, WeightRenaming
 
 
 def _leaf(shape: tuple[int, ...], dtype: np.dtype = np.dtype(np.float32), sharding=None) -> LeafSpec:
@@ -567,6 +567,61 @@ class BuildPlanCoalescingTest(unittest.TestCase):
       self.assertEqual(ctx.exception.kind, "output_size_exceeded")
       chunked = w_plan.build_plan(fam, sh_src, dev_dst, layers_per_chunk=1)
     self.assertEqual([len(g.targets) for g in chunked.groups], [3, 3])
+
+  def test_multi_output_scanned_target_host_and_non_uniform_fallback(self):
+    src = Layout(names=Names.HF, leaves={f"hf.l{i}.gate_up": _leaf((8, 4)) for i in range(2)})
+    dst = Layout(
+        names=Names.MAXTEXT,
+        rules=(
+            LayoutRule(("mt.l0.wi_0", "mt.l1.wi_0"), ("mt.scanned.wi_0",), ({"stack": {"axis": 1}},)),
+            LayoutRule(("mt.l0.wi_1", "mt.l1.wi_1"), ("mt.scanned.wi_1",), ({"stack": {"axis": 1}},)),
+        ),
+    )
+    rules = [
+        WeightConverter((f"mt.l{i}.wi_0", f"mt.l{i}.wi_1"), f"hf.l{i}.gate_up", [Concat(0, (4, 4))]) for i in range(2)
+    ]
+    plan = w_plan.build_plan(rules, src, dst)
+    self.assertEqual(len(plan.groups), 1)
+    grp = plan.groups[0]
+    self.assertEqual(grp.mode, "scanned_target_host")
+    self.assertEqual(grp.source_slices, (("hf.l0.gate_up",), ("hf.l1.gate_up",)))
+    self.assertEqual(grp.target_write_axes, {"mt.scanned.wi_0": (1,), "mt.scanned.wi_1": (1,)})
+    self.assertEqual(grp.target_write_indices["mt.scanned.wi_0"], ((0,), (1,)))
+    self.assertEqual(set(grp.target_slice_key), {"mt.scanned.wi_0", "mt.scanned.wi_1"})
+
+    # Layer 1 carries an extra transpose, so the slices are not uniform -> falls back to unscanned.
+    non_uni = w_plan.build_plan(
+        [
+            rules[0],
+            WeightConverter(("mt.l1.wi_0", "mt.l1.wi_1"), "hf.l1.gate_up", [Concat(0, (4, 4)), Transpose((1, 0))]),
+        ],
+        Layout(names=Names.HF, leaves={"hf.l0.gate_up": _leaf((8, 4)), "hf.l1.gate_up": _leaf((4, 8))}),
+        dst,
+    )
+    self.assertEqual(len(non_uni.groups), 1)
+    self.assertEqual(non_uni.groups[0].mode, "unscanned")
+    self.assertEqual(set(non_uni.targets), {"mt.scanned.wi_0", "mt.scanned.wi_1"})
+
+  def test_scanned_target_host_one_axis_stack_fed_by_per_layer_dst_ops(self):
+    transpose = ({"transpose": {"axes": (1, 0)}},)
+    dst = Layout(
+        names=Names.MAXTEXT,
+        rules=(
+            LayoutRule(("mt.l0.w",), ("__tmp__:t0",), transpose),
+            LayoutRule(("mt.l1.w",), ("__tmp__:t1",), transpose),
+            LayoutRule(("__tmp__:t0", "__tmp__:t1"), ("mt.scanned.w",), ({"stack": {"axis": 0}},)),
+        ),
+    )
+    src = Layout(names=Names.HF, leaves={f"hf.l{i}.w": _leaf((8, 4)) for i in range(2)})
+    plan = w_plan.build_plan([WeightRenaming(f"mt.l{i}.w", f"hf.l{i}.w") for i in range(2)], src, dst)
+    self.assertEqual(len(plan.groups), 1)
+    grp = plan.groups[0]
+    self.assertEqual(grp.mode, "scanned_target_host")
+    self.assertEqual(grp.source_slices, (("hf.l0.w",), ("hf.l1.w",)))
+    self.assertEqual(grp.stages, (w_plan.PlanStage(("in_0",), ("__t_0",), transpose),))
+    self.assertEqual(grp.target_slice_key, {"mt.scanned.w": "__t_0"})
+    self.assertEqual(grp.target_write_axes, {"mt.scanned.w": (0,)})
+    self.assertEqual(grp.target_write_indices, {"mt.scanned.w": ((0,), (1,))})
 
   def test_scanned_to_scanned_and_inverse_add_cancellation(self):
     scan = ScanInfo(num_layers=8, cycle=4, scan_axis=1)
