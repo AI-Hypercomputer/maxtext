@@ -278,12 +278,20 @@ def _check_moe_flags(preset: ModelConfig, pyd_cfg: Any, explicit_keys: set[str])
         ("moe_dropless_buffer_factor", -1.0),
         ("use_ragged_sort", False),
         ("moe_bwd_wgrad_overlap", False),
+        ("moe_ep_allgather_tc", False),
+        ("moe_fp8", False),
+        ("moe_ep_combine_mode", "auto"),
+        ("moe_row_scale_placement", "tc"),
+        ("moe_tc_ragged_3d_gmm", False),
+        ("moe_tc_ragged_flatten_block_size", 0),
     ):
       if key in explicit_keys:
         continue
       val = getattr(pyd_cfg, key, inactive)
       if isinstance(inactive, bool):
         active = bool(val) != inactive
+      elif isinstance(inactive, str):
+        active = val is not None and str(_plain_value(val)).strip().lower() != inactive
       else:
         active = val is not None and (
             isinstance(val, bool) or not isinstance(val, (int, float)) or float(val) != inactive
