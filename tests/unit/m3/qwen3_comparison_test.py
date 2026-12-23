@@ -30,11 +30,11 @@ import jax.numpy as jnp
 from jax.sharding import Mesh
 import numpy as np
 
+from maxtext.common import train_state_nnx
 from maxtext.common.common_types import (
     MODEL_MODE_TRAIN,
 )
 from maxtext.configs import pyconfig
-from maxtext.m3.core import checkpoint as m3_checkpoint
 from maxtext.utils import max_utils, model_creation_utils
 from tests.utils.test_helpers import get_test_config_path
 
@@ -109,7 +109,7 @@ class Qwen3ComparisonTest(unittest.TestCase):
     p_new = nnx.state(abs_new, nnx.Param)
 
     flat_old = dict(p_old.flat_state())
-    flat_new = dict(nnx.to_flat_state(nnx.State(m3_checkpoint.to_legacy_layer_names(p_new))))
+    flat_new = dict(nnx.to_flat_state(nnx.State(train_state_nnx.to_legacy_layer_names(p_new))))
 
     self.assertEqual(
         len(flat_old), len(flat_new), f"Parameter counts differ: old has {len(flat_old)}, new has {len(flat_new)}"
@@ -135,7 +135,7 @@ class Qwen3ComparisonTest(unittest.TestCase):
         model_old = model_creation_utils.create_model(cfg_old, mesh=mesh, rngs=rngs, model_mode=MODEL_MODE_TRAIN)
         model_new = model_creation_utils.create_model(cfg_new, mesh=mesh, rngs=rngs, model_mode=MODEL_MODE_TRAIN)
         p_old = nnx.state(model_old, nnx.Param)
-        nnx.update(model_new, m3_checkpoint.from_legacy_layer_names(p_old))
+        nnx.update(model_new, train_state_nnx.from_legacy_layer_names(p_old))
       cached = (cfg_old, mesh, model_old, model_new)
       setattr(self.__class__, "_cached_parity_models", cached)
     return cached
@@ -187,7 +187,7 @@ class Qwen3ComparisonTest(unittest.TestCase):
 
       flat_g_old = dict(nnx.state(grads_old, nnx.Param).flat_state())
       flat_g_new = dict(
-          nnx.to_flat_state(nnx.State(m3_checkpoint.to_legacy_layer_names(nnx.state(grads_new, nnx.Param))))
+          nnx.to_flat_state(nnx.State(train_state_nnx.to_legacy_layer_names(nnx.state(grads_new, nnx.Param))))
       )
 
       for key in sorted(flat_g_old.keys()):

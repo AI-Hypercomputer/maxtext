@@ -48,11 +48,41 @@ class TestSaveDecisionPolicy(unittest.TestCase):
     policies = ocp_v1.training.save_decision_policies
     policy = checkpoint_context.build_save_decision_policy(save_interval_steps=7, enable_autocheckpoint=True)
     self.assertIsInstance(policy, policies.AnySavePolicy)
+    self.assertEqual(
+        [type(p) for p in policy.policies],
+        [policies.FixedIntervalPolicy, policies.PreemptionCheckpointingPolicy],
+    )
 
   def test_autocheckpoint_without_interval(self):
     policies = ocp_v1.training.save_decision_policies
     policy = checkpoint_context.build_save_decision_policy(enable_autocheckpoint=True)
     self.assertIsInstance(policy, policies.PreemptionCheckpointingPolicy)
+
+  def test_save_checkpoint_on_start_appends_initial_save_policy(self):
+    policies = ocp_v1.training.save_decision_policies
+    interval_only = checkpoint_context.build_save_decision_policy(save_interval_steps=7, save_checkpoint_on_start=True)
+    self.assertIsInstance(interval_only, policies.AnySavePolicy)
+    self.assertEqual(
+        [type(p) for p in interval_only.policies],
+        [policies.FixedIntervalPolicy, policies.InitialSavePolicy],
+    )
+    self.assertEqual(interval_only.policies[0].interval, 7)
+
+    with_auto = checkpoint_context.build_save_decision_policy(
+        save_interval_steps=7, enable_autocheckpoint=True, save_checkpoint_on_start=True
+    )
+    self.assertIsInstance(with_auto, policies.AnySavePolicy)
+    self.assertEqual(
+        [type(p) for p in with_auto.policies],
+        [policies.FixedIntervalPolicy, policies.PreemptionCheckpointingPolicy, policies.InitialSavePolicy],
+    )
+
+    auto_only = checkpoint_context.build_save_decision_policy(enable_autocheckpoint=True, save_checkpoint_on_start=True)
+    self.assertIsInstance(auto_only, policies.AnySavePolicy)
+    self.assertEqual(
+        [type(p) for p in auto_only.policies],
+        [policies.PreemptionCheckpointingPolicy, policies.InitialSavePolicy],
+    )
 
   def test_continuous_takes_precedence_over_autocheckpoint(self):
     policies = ocp_v1.training.save_decision_policies
@@ -60,12 +90,15 @@ class TestSaveDecisionPolicy(unittest.TestCase):
         save_interval_steps=7,
         enable_continuous_checkpointing=True,
         enable_autocheckpoint=True,
+        save_checkpoint_on_start=True,
     )
     self.assertIsInstance(policy, policies.ContinuousCheckpointingPolicy)
 
   def test_missing_interval_raises_value_error(self):
     with self.assertRaises(ValueError):
       checkpoint_context.build_save_decision_policy()
+    with self.assertRaises(ValueError):
+      checkpoint_context.build_save_decision_policy(save_checkpoint_on_start=True)
 
 
 class TestPreservationPolicy(unittest.TestCase):
