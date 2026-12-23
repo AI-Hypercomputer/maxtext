@@ -655,10 +655,10 @@ class Quantization(BaseModel):
       False,
       description="fp8_full only: quantize GMM activations and backward cotangents with one per-tensor scale instead"
       " of one scale per token row (Qwix QtRule.disable_channelwise_axes). With a dynamic"
-      " bwd_quantization_calibration_method (e.g. absmax), per-row cotangent scales keep the wi_0/wi_1 DLHS"
-      " gradients from being accumulated inside gmm_v2 (moe_accumulate_wi_dlhs) and add a per-row rescale of"
-      " the weight-gradient cotangent; per-tensor scales remove both. Numerics change (coarser cotangent"
-      " scaling): gate on a real-data loss comparison.",
+      " bwd_quantization_calibration_method (e.g. absmax), per-row cotangent scales add a per-row rescale of"
+      " the weight-gradient cotangent (and fall back to unfused DLHS wi_0/wi_1 scaling/addition when upstream"
+      " Tokamax gmm_v2 lacks per-row lhs_scale support); per-tensor scales remove that rescale. Numerics change"
+      " (coarser cotangent scaling): gate on a real-data loss comparison.",
   )
   use_manual_quantization: bool = Field(
       False,
@@ -1956,8 +1956,8 @@ class MoEGeneral(BaseModel):
       description=(
           "Route the routed-MoE wi_1 GMM input through the wi_0 GMM so that in the backward pass the wi_1 DLHS"
           " is accumulated in place into the wi_0 DLHS (gmm_v2 partial_sum) instead of summed by a separate add."
-          " Also folds per-tensor DLHS scales into the gmm_v2 kernel for all MoE GMMs. Requires"
-          " use_tokamax_gmm=True, use_gmm_v2=True and prefuse_moe_weights=False."
+          " Also folds per-tensor (and, when upstream Tokamax supports it, per-row) DLHS scales into the gmm_v2"
+          " kernel for all MoE GMMs. Requires use_tokamax_gmm=True, use_gmm_v2=True and prefuse_moe_weights=False."
       ),
   )
   moe_flat_fsdp_weights: bool = Field(
