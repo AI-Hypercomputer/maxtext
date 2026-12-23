@@ -18,6 +18,7 @@ Planned modules:
   * `state.py` — optimizer construction.
   * `loss.py` — cross entropy plus auxiliary losses.
   * `step.py` — train/eval step functions.
+  * `setup.py` — shared model/optimizer setup, `batch_spec`, `loss_fn`, and `train_step`.
   * `loop.py` — training loop and infrastructure composition site.
   * `loop_diffusers.py` — the diffusion (flow-matching) training loop (Wan 2.x).
 
