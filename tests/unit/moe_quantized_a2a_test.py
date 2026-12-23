@@ -40,6 +40,7 @@ import qwix
 import qwix.pallas as qpl
 
 from maxtext.configs import pyconfig
+from maxtext.kernels.ragged import a2a_quant_pallas
 from maxtext.layers import moe
 from maxtext.layers import nnx_wrappers
 from maxtext.layers.initializers import nd_dense_init, variable_to_logically_partitioned
@@ -59,7 +60,129 @@ _A2A_KNOBS = (*_FWD_KNOBS, _BWD_KNOBS[0])  # moe_quantize_combine_bwd_method als
 def _qtype(method, forward):
   """FP8 wire dtype of a method: its '@<format>', else E4M3 forward and E5M2 backward."""
   fmt = method.partition("@")[2]
-  return {"e4m3": _E4M3, "e5m2": _E5M2}[fmt] if fmt else (_E4M3 if forward else _E5M2)
+  return {"e4m3": _E4M3, "e5m2": _E5M2, "e4m3_sr": _E4M3, "e5m2_sr": _E5M2}[fmt] if fmt else (_E4M3 if forward else _E5M2)
+
+
+def _fp8_brackets(x_f32, qtype):
+  """Returns `(lower, upper)` neighbor brackets in `qtype` surrounding clipped `float32` `x_f32`."""
+  qt = jnp.dtype(qtype)
+  finfo = jnp.finfo(qt)
+  x_c = jnp.clip(x_f32.astype(jnp.float32), jnp.float32(finfo.min), jnp.float32(finfo.max))
+  x_cast = x_c.astype(qt)
+  x_f = x_cast.astype(jnp.float32)
+  lo = jnp.where(x_f > x_c, jnp.nextafter(x_cast, jnp.asarray(finfo.min, qt)), x_cast)
+  hi = jnp.where(x_f < x_c, jnp.nextafter(x_cast, jnp.asarray(finfo.max, qt)), x_cast)
+  return lo, hi
+
+
+def _sr_scaled_ref(x, qtype, *, block_size=None, bound=None, use_recip=True):
+  """Computes exact clipped `float32` pre-rounding values for fixed, rowwise, or block scaling."""
+  x_f32, qmax = x.astype(jnp.float32), float(jnp.finfo(qtype).max)
+  if bound is not None:
+    return jnp.clip(x_f32 / jnp.float32(a2a_quant_pallas.fixed_scale_f32(bound, qmax)), -qmax, qmax)
+  rows, features = x_f32.shape
+  eff = features if block_size is None else block_size
+  x_blk = x_f32.reshape(rows, features // eff, eff)
+  raw_scale = jnp.max(jnp.abs(x_blk), axis=-1, keepdims=True) / jnp.float32(qmax)
+  is_tiny = raw_scale <= jnp.float32(a2a_quant_pallas.SCALE_FLOOR_F32)
+  safe_scale = jnp.where(is_tiny, jnp.float32(1.0), raw_scale)
+  if use_recip:
+    scaled = jnp.clip(x_blk * jnp.where(is_tiny, jnp.float32(0.0), jnp.float32(1.0) / safe_scale), -qmax, qmax)
+  else:
+    scaled = jnp.where(is_tiny, 0.0, jnp.clip(x_blk / safe_scale, -qmax, qmax))
+  return scaled.reshape(rows, features)
+
+
+def _assert_sr_in_brackets(
+    test_case, q_got, x, qtype, *, block_size=None, bound=None, use_recip=True, allow_recip_ulp=False
+):
+  """Asserts every element of `q_got` is finite and lies inside its exact FP8 `{lower, upper}` bracket."""
+  # Compare finite float32 values rather than raw uint8 bits so TPU v5e/v5p/v6e `e4m3b11fnuz` emulation
+  # (`-0.0 -> +0.0`) passes identically to v7x.
+  q_f32 = np.asarray(q_got, np.float32)
+  test_case.assertTrue(np.all(np.isfinite(q_f32)))
+  scaled_ref = _sr_scaled_ref(x, qtype, block_size=block_size, bound=bound, use_recip=use_recip)
+  lower, upper = _fp8_brackets(scaled_ref, qtype)
+  lo_f32 = np.asarray(lower.astype(jnp.float32), np.float32)
+  hi_f32 = np.asarray(upper.astype(jnp.float32), np.float32)
+  in_bracket = (q_f32 == lo_f32) | (q_f32 == hi_f32)
+  if allow_recip_ulp and use_recip and bound is None:
+    finfo = jnp.finfo(qtype)
+    lo_prev_f32 = np.asarray(jnp.nextafter(lower, jnp.asarray(finfo.min, qtype)).astype(jnp.float32), np.float32)
+    hi_next_f32 = np.asarray(jnp.nextafter(upper, jnp.asarray(finfo.max, qtype)).astype(jnp.float32), np.float32)
+    s_lo = np.asarray(scaled_ref, np.float32)
+    tol = 4e-6 * np.maximum(np.abs(s_lo), 1.0)
+    near = (np.abs(s_lo - lo_f32) <= tol) | (np.abs(s_lo - hi_f32) <= tol)
+    in_bracket = in_bracket | (near & ((q_f32 == lo_prev_f32) | (q_f32 == hi_next_f32)))
+  test_case.assertTrue(np.all(in_bracket), f"Out-of-bracket SR: {qtype} blk={block_size} bound={bound}")
+
+
+def _assert_mc_unbiased(test_case, bias_1d, vals_1d, qtype, eff_n, *, max_z_limit=5.0, max_mean_z=None):
+  """Asserts 1-D Monte Carlo SR bias has 0 error on exact FP8 values and bounded z-scores elsewhere."""
+  lo, hi = _fp8_brackets(jnp.asarray(vals_1d, jnp.float32), qtype)
+  lo_np, hi_np = np.asarray(lo.astype(jnp.float32), np.float64), np.asarray(hi.astype(jnp.float32), np.float64)
+  span = hi_np - lo_np
+  p = np.where(span > 0.0, (np.asarray(vals_1d, np.float64) - lo_np) / np.where(span > 0.0, span, 1.0), 0.0)
+  se = np.sqrt(p * (1.0 - p)) * span / np.sqrt(eff_n)
+  nz = span > 0.0
+  np.testing.assert_array_equal(bias_1d[~nz], 0.0)
+  z = np.abs(bias_1d[nz]) / se[nz]
+  test_case.assertLess(float(np.max(z)), max_z_limit, f"Unbiasedness violation for {qtype}: max_z={np.max(z):.3f}")
+  if max_mean_z is not None:
+    test_case.assertLess(float(np.mean(z)), max_mean_z, f"Systematic bias for {qtype}: mean_abs_z={np.mean(z):.3f}")
+
+
+def _run_pallas_sr_case(test_case, scaling, dtype, qtype, pack_scales, use_recip=True, *, interpret=False):
+  """Runs one `pallas_a2a_quantize` SR bracket + RTNE-scale + edge-row saturation check (CPU interpret or TPU)."""
+  rows, features = (32, 256) if interpret else (64, 2048 if scaling == "block,1024" else 1024)
+  qmax = float(jnp.finfo(qtype).max)
+  x = _spread_rows(jax.random.PRNGKey(19 if interpret else 101), (rows, features), dtype)
+  top_below = float(jnp.asarray(qmax * 0.99, dtype))
+  edge_vals = (0.0, -0.0, 1e-35, qmax, -qmax, top_below, -top_below, 1e-6)
+  for idx, val in enumerate(edge_vals):
+    x = x.at[idx].set(jnp.asarray(val, dtype))
+  x = x.at[5, ::128].set(qmax).at[6, ::128].set(-qmax)
+  seed = jnp.array([123 if interpret else 4242], jnp.uint32)
+  qfn, dqfn = a2a_quant_pallas.pallas_a2a_quantize, a2a_quant_pallas.pallas_a2a_dequantize
+  run = (lambda fn, *a: fn(*a)) if interpret else (lambda fn, *a: jax.jit(fn)(*a))
+  sr_kw = {"stochastic_rounding": True, "interpret": interpret}
+  if scaling == "fixed":
+    x = x.at[8].set(jnp.asarray(1e6, dtype)).at[9].set(jnp.asarray(-1e6, dtype))
+    bound, blk = 8.0, None
+    q_got, s_got = run(lambda t, sd: qfn(t, qtype, bound=bound, sr_seed=sd, **sr_kw), x, seed)
+    y_got = run(lambda q: dqfn(q, None, dtype, bound=bound, interpret=interpret), q_got)
+    scale_val = np.float32(a2a_quant_pallas.fixed_scale_f32(bound, qmax))
+    np.testing.assert_array_equal(np.asarray(s_got), np.full((1, 1), scale_val))
+  else:
+    bound, blk = None, (None if scaling == "rowwise" else int(scaling.split(",")[1]))
+    nb = features // (features if blk is None else blk)
+    dyn_kw = {"block_size": blk, "use_recip": use_recip, "interpret": interpret}
+    if pack_scales:
+      packed = run(lambda t, sd: qfn(t, qtype, pack_scales=True, stochastic_rounding=True, sr_seed=sd, **dyn_kw), x, seed)
+      q_got = jax.lax.bitcast_convert_type(packed[:, :features], qtype)
+      dq_kw = {"features": features, "qtype": qtype, "block_size": blk, "pack_scales": True, "interpret": interpret}
+      y_got = run(lambda p: dqfn(p, None, dtype, **dq_kw), packed)
+    else:
+      _, s_rtne = run(lambda t: qfn(t, qtype, **dyn_kw), x)
+      q_got, s_pad = run(lambda t, sd: qfn(t, qtype, stochastic_rounding=True, sr_seed=sd, **dyn_kw), x, seed)
+      test_case.assertTrue(np.all(np.isfinite(np.asarray(s_pad))))
+      np.testing.assert_array_equal(np.asarray(s_pad), np.asarray(s_rtne))
+      np.testing.assert_array_equal(np.asarray(s_pad)[:, nb:], 0.0)
+      y_got = run(lambda q, s: dqfn(q, s, dtype, block_size=blk, interpret=interpret), q_got, s_pad)
+
+  _assert_sr_in_brackets(
+      test_case, q_got, x, qtype, block_size=blk, bound=bound, use_recip=use_recip, allow_recip_ulp=not interpret
+  )
+  q_f32, y_f32 = np.asarray(q_got, np.float32), np.asarray(y_got, np.float32)
+  test_case.assertTrue(np.all(np.isfinite(y_f32)))
+  # Row 2 (1e-35) is flushed to zero only under dynamic scaling (`is_tiny`); in fixed mode SR can round it up with p=2**-24.
+  zero_rows = 2 if scaling == "fixed" else 3
+  np.testing.assert_array_equal(q_f32[:zero_rows], 0.0)
+  np.testing.assert_array_equal(y_f32[:zero_rows], 0.0)
+  if scaling == "fixed":
+    np.testing.assert_array_equal(q_f32[8], qmax)
+    np.testing.assert_array_equal(q_f32[9], -qmax)
+  return x
 
 
 def _mantissa_bits(qtype):
@@ -188,6 +311,82 @@ class QuantizedA2aConfigTest(parameterized.TestCase):
   def test_fixed_accepted_on_backward_legs(self, knob, method):
     cfg = _config(f"qa2a_fixed_bwd_{knob}", **{knob: method})
     self.assertEqual(getattr(cfg, knob), method)
+
+  def test_sr_suffix_accepted_on_a2a(self):
+    """Accepts `@e4m3_sr` / `@e5m2_sr` on all 4 A2A legs (including `pack_scales=True`)."""
+    cfg_a2a = _config(
+        "qa2a_sr_all",
+        base_emb_dim=512,
+        moe_quantize_dispatch_fwd_method="rowwise@e4m3_sr",
+        moe_quantize_combine_fwd_method="block,128@e4m3_sr",
+        moe_quantize_combine_bwd_method="block,256@e5m2_sr",
+        moe_quantize_dispatch_bwd_method="fixed,4.0@e5m2_sr",
+    )
+    self.assertEqual(cfg_a2a.moe_quantize_dispatch_fwd_method, "rowwise@e4m3_sr")
+    self.assertEqual(cfg_a2a.moe_quantize_combine_fwd_method, "block,128@e4m3_sr")
+    self.assertEqual(cfg_a2a.moe_quantize_combine_bwd_method, "block,256@e5m2_sr")
+    self.assertEqual(cfg_a2a.moe_quantize_dispatch_bwd_method, "fixed,4.0@e5m2_sr")
+    cfg_packed = _config(
+        "qa2a_sr_packed",
+        base_emb_dim=512,
+        moe_quantize_dispatch_fwd_method="block,128@e4m3_sr",
+        moe_quantize_combine_bwd_method="rowwise@e5m2_sr",
+        moe_quantize_a2a_pack_scales=True,
+    )
+    self.assertTrue(cfg_packed.moe_quantize_a2a_pack_scales)
+
+  def test_sr_suffix_rejected_on_ring_of_experts(self):
+    """Ring-of-Experts rejects `_sr` suffixes on `MaxTextConfig` and `RLConfig` across all leg paths."""
+    rl_legs = (
+        ("moe_quantize_dispatch_fwd_method", "rowwise@e4m3_sr"),
+        ("moe_quantize_combine_fwd_method", "rowwise@e5m2_sr"),
+        ("moe_quantize_combine_bwd_method", "rowwise@e5m2_sr"),
+    )
+    extra_cbwd = (
+        ("moe_quantize_combine_bwd_method", "fixed,4.0@e4m3_sr"),
+        ("moe_quantize_combine_bwd_method", "block,128@e4m3_sr"),
+    )
+    for knob, method in rl_legs + extra_cbwd:
+      pat = (
+          re.escape(f"'{method}' with use_ring_of_experts=True")
+          if knob == "moe_quantize_combine_bwd_method"
+          else re.escape(f"{knob}={method!r} with use_ring_of_experts=True")
+      )
+      with self.subTest(knob=knob, method=method):
+        with self.assertRaisesRegex(ValueError, pat):
+          _config(f"qa2a_sr_roe_{knob}", base_emb_dim=512, use_ring_of_experts=True, **{knob: method})
+        if (knob, method) in rl_legs:
+          with self.assertRaisesRegex(ValueError, pat):
+            pyconfig.types.RLConfig(
+                run_name=f"qa2a_rl_sr_roe_{knob}", model_name="qwen3-4b", use_ring_of_experts=True, **{knob: method}
+            )
+
+  @parameterized.parameters("enable_batch_split", "use_batch_split_schedule")
+  def test_batch_split_rejects_sr_suffix(self, batch_split_flag):
+    """Batch split rejects `_sr` suffixes on all 4 A2A legs."""
+    for knob, method in (
+        ("moe_quantize_dispatch_fwd_method", "rowwise@e4m3_sr"),
+        ("moe_quantize_combine_fwd_method", "fixed,4.0@e4m3_sr"),
+        ("moe_quantize_combine_bwd_method", "rowwise@e5m2_sr"),
+        ("moe_quantize_dispatch_bwd_method", "block,128@e5m2_sr"),
+    ):
+      with self.assertRaisesRegex(
+          ValueError,
+          re.escape(f"{knob}={method!r} is not supported with enable_batch_split=True"),
+      ):
+        _config(
+            f"qa2a_sr_{batch_split_flag}_{knob}",
+            base_emb_dim=512,
+            **{knob: method, batch_split_flag: True},
+        )
+
+  @parameterized.parameters("rowwise@e4m3_sr2", "rowwise@sr", "rowwise@e3m4_sr", "block,128@sr", "fixed,1.0@e3m4_sr")
+  def test_invalid_sr_suffix_rejected(self, bad):
+    """Invalid `_sr` suffixes are rejected on both A2A and Ring-of-Experts."""
+    with self.assertRaisesRegex(ValueError, "Unsupported"):
+      _config("qa2a_sr_bad_a2a", base_emb_dim=512, moe_quantize_dispatch_fwd_method=bad)
+    with self.assertRaisesRegex(ValueError, "Unsupported"):
+      _config("qa2a_sr_bad_roe", base_emb_dim=512, use_ring_of_experts=True, moe_quantize_combine_bwd_method=bad)
 
   @parameterized.parameters(
       (_FWD_KNOBS[0], "tensor"),
@@ -397,17 +596,27 @@ class QuantizedA2aWireTest(parameterized.TestCase):
     self.assertEqual(parse("rowwise", _E4M3), spec("rowwise", _E4M3))
     self.assertEqual(parse("rowwise", _E5M2), spec("rowwise", _E5M2))
     self.assertEqual(parse("rowwise@e5m2", _E4M3), spec("rowwise", _E5M2))
+    self.assertEqual(parse("rowwise@e4m3_sr", _E5M2), spec("rowwise", _E4M3, stochastic_rounding=True))
+    self.assertEqual(parse("rowwise@e5m2_sr", _E4M3), spec("rowwise", _E5M2, stochastic_rounding=True))
     self.assertEqual(parse("block,128", _E4M3), spec("block", _E4M3, block_size=128))
+    self.assertEqual(parse("block,128@e4m3_sr", _E5M2), spec("block", _E4M3, block_size=128, stochastic_rounding=True))
     self.assertEqual(parse("block,256@e5m2", _E4M3), spec("block", _E5M2, block_size=256))
+    self.assertEqual(parse("block,256@e5m2_sr", _E4M3), spec("block", _E5M2, block_size=256, stochastic_rounding=True))
     self.assertEqual(parse("block,512", _E5M2), spec("block", _E5M2, block_size=512))
     self.assertEqual(parse("block,512@e4m3", _E5M2), spec("block", _E4M3, block_size=512))
     self.assertEqual(parse("fixed,448", _E4M3), spec("fixed", _E4M3, 448.0))
     self.assertEqual(parse("fixed,2.5e-3@e5m2", _E4M3), spec("fixed", _E5M2, 2.5e-3))
+    self.assertEqual(parse("fixed,4.0@e4m3_sr", _E5M2), spec("fixed", _E4M3, 4.0, stochastic_rounding=True))
+    self.assertEqual(parse("fixed,4.0@e5m2_sr", _E4M3), spec("fixed", _E5M2, 4.0, stochastic_rounding=True))
+    self.assertFalse(parse("rowwise@e4m3", _E5M2).stochastic_rounding)
 
   @parameterized.parameters(
       "foo",
       "rowwise@",
       "rowwise@e3m4",
+      "rowwise@e4m3_sr2",
+      "rowwise@sr",
+      "rowwise@e3m4_sr",
       "block",
       "block,",
       "block,0",
@@ -421,6 +630,8 @@ class QuantizedA2aWireTest(parameterized.TestCase):
       "block,128,2",
       "block,128@",
       "block,128@e3m4",
+      "block,128@e4m3_sr2",
+      "block,128@sr",
       "block512",
       "block256",
       "block1024@e5m2",
@@ -429,6 +640,8 @@ class QuantizedA2aWireTest(parameterized.TestCase):
       "fixed,0",
       "fixed,-2",
       "fixed,x",
+      "fixed,1.0@sr",
+      "fixed,1.0@e3m4_sr",
   )
   def test_parse_rejects(self, method):
     with self.assertRaisesRegex(ValueError, "Unsupported ragged all-to-all quantization method"):
@@ -457,12 +670,39 @@ class QuantizedA2aWireTest(parameterized.TestCase):
     want = [jnp.dtype(qtype).name] + ([jnp.dtype(jnp.float32).name] if scale_gathered else [])
     self.assertEqual(_all_gather_dtypes(jaxpr), sorted(want), method)
 
-  @parameterized.parameters("fixed", "fixed,-1", "rowwise@bad", "block,128", "block,512@e5m2", "")
+  @parameterized.parameters(
+      "fixed",
+      "fixed,-1",
+      "rowwise@bad",
+      "block,128",
+      "block,512@e5m2",
+      "rowwise@e4m3_sr",
+      "rowwise@e5m2_sr",
+      "fixed,1.0@e4m3_sr",
+      "fixed,1.0@e5m2_sr",
+      "block,128@e4m3_sr",
+      "",
+  )
   def test_ring_all_gather_rejects_invalid_methods(self, method):
-    with self.assertRaises(ValueError):
+    with self.assertRaisesRegex(ValueError, "Unsupported"):
       moe._all_gather_quantized_payload(  # pylint: disable=protected-access
           jnp.ones((8, 512), jnp.bfloat16), "expert", axis=0, tiled=True, method=method
       )
+
+  def test_ring_helpers_reject_sr(self):
+    """Ring-of-Experts runtime helpers reject `_sr` suffixes."""
+    mesh = Mesh(np.array(jax.devices()[:1]), ("expert",))
+    x_3d = jnp.ones((2, 4, 16), jnp.bfloat16)
+    for bad in ("rowwise@e4m3_sr", "rowwise@e5m2_sr", "fixed,1.0@e4m3_sr", "block,128@e4m3_sr"):
+      with self.assertRaisesRegex(ValueError, "Unsupported"):
+        moe._ep_combine_bwd_all_gather_sc(  # pylint: disable=protected-access
+            x_3d, "expert", mesh=mesh, core_id=None, bwd_method=bad
+        )
+    for bad in ("rowwise@e4m3_sr", "rowwise@e5m2_sr"):
+      with self.assertRaisesRegex(ValueError, "Unsupported"):
+        moe._moe_combine_psum_scatter(x_3d, "expert", fwd_method=bad)  # pylint: disable=protected-access
+      with self.assertRaisesRegex(ValueError, "Unsupported"):
+        moe._ep_quantized_token_all_gather(x_3d, "expert", lambda z: z, method=bad)  # pylint: disable=protected-access
 
   def test_fixed_backward_traces_one_fp8_ragged_all_to_all(self):
     """'fixed' backward wire: one FP8 ragged all-to-all of the cotangent and no scale collective.
@@ -639,6 +879,503 @@ class QuantizedA2aWireTest(parameterized.TestCase):
               jnp.ones((4, features), jnp.float32), moe.A2aQuantSpec("block", _E4M3, block_size=block_size)
           )
 
+  @parameterized.named_parameters(
+      ("rowwise_bf16_e4m3", None, jnp.bfloat16, _E4M3, 1024),
+      ("rowwise_f32_e5m2", None, jnp.float32, _E5M2, 1024),
+      ("b128_bf16_e4m3", 128, jnp.bfloat16, _E4M3, 512),
+      ("b128_f32_e5m2", 128, jnp.float32, _E5M2, 512),
+      ("b256_bf16_e5m2", 256, jnp.bfloat16, _E5M2, 512),
+      ("b256_f32_e4m3", 256, jnp.float32, _E4M3, 512),
+      ("b512_bf16_e5m2", 512, jnp.bfloat16, _E5M2, 512),
+      ("b512_f32_e4m3", 512, jnp.float32, _E4M3, 512),
+  )
+  def test_pallas_interpret_dynamic_parity(self, block_size, dtype, qtype, features):
+    """Pallas interpret dynamic quant/dequant matches pure-JAX on normal rows and handles edge rows cleanly."""
+    rows = 32
+    eff = features if block_size is None else block_size
+    nb = features // eff
+    x = _spread_rows(jax.random.PRNGKey(7), (rows, features), dtype)
+    x = x.at[0].set(0.0)
+    x = x.at[1, :128].set(0.0)
+    x = x.at[2].set(jnp.asarray(1e-35, dtype))
+    x = x.at[3].set(jnp.asarray(1e-20, dtype))
+
+    q_got, s_pad = a2a_quant_pallas.pallas_a2a_quantize(
+        x, qtype, block_size=block_size, pack_scales=False, interpret=True
+    )
+    y_got = a2a_quant_pallas.pallas_a2a_dequantize(
+        q_got, s_pad, dtype, block_size=block_size, pack_scales=False, interpret=True
+    )
+    packed = a2a_quant_pallas.pallas_a2a_quantize(x, qtype, block_size=block_size, pack_scales=True, interpret=True)
+    y_pak = a2a_quant_pallas.pallas_a2a_dequantize(
+        packed, None, dtype, features=features, qtype=qtype, block_size=block_size, pack_scales=True, interpret=True
+    )
+
+    s_pad_np = np.asarray(s_pad)
+    y_got_np = np.asarray(y_got, np.float32)
+    self.assertEqual(s_pad_np.shape, (rows, a2a_quant_pallas.scale_padded_cols(nb)))
+    self.assertEqual(packed.shape, (rows, a2a_quant_pallas.packed_row_width(features, nb)))
+    self.assertTrue(np.all(np.isfinite(s_pad_np)))
+    self.assertTrue(np.all(np.isfinite(y_got_np)))
+    np.testing.assert_array_equal(s_pad_np[:, nb:], 0.0)
+    np.testing.assert_array_equal(y_got_np[0], 0.0)
+    np.testing.assert_array_equal(y_got_np[1, :128], 0.0)
+    np.testing.assert_array_equal(y_got_np[2], 0.0)
+    self.assertTrue(np.all(y_got_np[3] > 0.0), "4*tiny scale floor must preserve 1e-20 rows")
+    np.testing.assert_array_equal(np.asarray(y_pak, np.float32), y_got_np)
+
+    # Half-ULP error bound across all rows (including edge rows).
+    want = np.asarray(x, np.float32)
+    bscale = np.repeat(s_pad_np[:, :nb], eff, axis=1)
+    out_rounding = 2.0**-8 if dtype == jnp.bfloat16 else 0.0
+    tol = (2.0 ** -(_mantissa_bits(qtype) + 1) + out_rounding) * np.abs(want) + 0.5 * float(
+        jnp.finfo(qtype).smallest_subnormal
+    ) * bscale
+    self.assertLessEqual(float(np.max(np.abs(y_got_np - want) - tol * 1.001)), 0.0)
+
+    # Exact scale and qvalue match against JIT-compiled pure-JAX on normal rows (4:),
+    # matching XLA's constant-divisor rewrite inside `pallas_call(..., interpret=True)`.
+    spec = moe.A2aQuantSpec("rowwise" if block_size is None else "block", qtype, block_size=block_size)
+    q_ref, s_ref = jax.jit(lambda t: moe._a2a_quantize_rows(t, spec))(x)  # pylint: disable=protected-access
+    y_ref = jax.jit(lambda q, s: moe._a2a_dequantize_rows(q, s, dtype))(q_ref, s_ref)  # pylint: disable=protected-access
+    np.testing.assert_array_equal(s_pad_np[4:, :nb], np.asarray(s_ref)[4:])
+    np.testing.assert_array_equal(_bits(q_got)[4:], _bits(q_ref)[4:])
+    np.testing.assert_array_equal(y_got_np[4:], np.asarray(y_ref, np.float32)[4:])
+    if qtype == _E5M2 and block_size in (None, 128):
+      tiny_x = jnp.full((32, features), jnp.asarray(1e-34, dtype), dtype=dtype)
+      tq, ts = a2a_quant_pallas.pallas_a2a_quantize(tiny_x, qtype, block_size=block_size, interpret=True)
+      ty = a2a_quant_pallas.pallas_a2a_dequantize(tq, ts, dtype, block_size=block_size, interpret=True)
+      np.testing.assert_array_equal(np.asarray(ty, np.float32), 0.0)
+      np.testing.assert_array_equal(np.asarray(ts)[:, :nb], 1.0)
+
+  @parameterized.named_parameters(
+      ("bf16_e4m3_8", jnp.bfloat16, _E4M3, 8.0),
+      ("bf16_e5m2_small", jnp.bfloat16, _E5M2, 0.00125),
+      ("f32_e4m3_small", jnp.float32, _E4M3, 0.00125),
+      ("f32_e5m2_8", jnp.float32, _E5M2, 8.0),
+  )
+  def test_pallas_interpret_fixed_parity(self, dtype, qtype, bound):
+    """Pallas interpret fixed-bound quant/dequant matches pure-JAX bit for bit."""
+    x = _spread_rows(jax.random.PRNGKey(11), (32, 256), dtype)
+    spec = moe.A2aQuantSpec("fixed", qtype, bound=bound)
+    q_ref, s_ref = moe._a2a_quantize_rows(x, spec)  # pylint: disable=protected-access
+    y_ref = moe._a2a_dequantize_rows(q_ref, s_ref, dtype)  # pylint: disable=protected-access
+    q_got, s_got = a2a_quant_pallas.pallas_a2a_quantize(x, qtype, bound=bound, interpret=True)
+    y_got = a2a_quant_pallas.pallas_a2a_dequantize(q_got, None, dtype, bound=bound, interpret=True)
+    np.testing.assert_array_equal(np.asarray(s_got), np.asarray(s_ref))
+    np.testing.assert_array_equal(_bits(q_got), _bits(q_ref))
+    np.testing.assert_array_equal(np.asarray(y_got, np.float32), np.asarray(y_ref, np.float32))
+
+  def test_pallas_guard_and_fallback(self):
+    """`can_use_pallas_a2a_quant` checks backend, tiling, SR gen guard, and VMEM budget; validates errors."""
+    ok = jnp.zeros((96, 1024), jnp.bfloat16)
+    self.assertTrue(
+        a2a_quant_pallas.can_use_pallas_a2a_quant(
+            ok, _E4M3, "block", block_size=128, is_tpu=True, tpu_generation=5, stochastic_rounding=True
+        )
+    )
+    self.assertFalse(
+        a2a_quant_pallas.can_use_pallas_a2a_quant(
+            ok, _E4M3, "block", block_size=128, is_tpu=True, tpu_generation=4, stochastic_rounding=True
+        )
+    )
+    with self.assertRaisesRegex(ValueError, "stochastic_rounding=True"):
+      a2a_quant_pallas.pallas_a2a_quantize(ok, _E4M3, sr_seed=1, interpret=True)
+    with self.assertRaisesRegex(ValueError, "stochastic_rounding=True"):
+      a2a_quant_pallas.pallas_a2a_quantize(ok, _E4M3, fingerprint_input=True, interpret=True)
+    # Python ints outside uint32 range wrap modulo 2**32 without OverflowError.
+    np.testing.assert_array_equal(
+        np.asarray(a2a_quant_pallas.hash_random_bits_u32((4,), -1, salt_u32=-2)),
+        np.asarray(a2a_quant_pallas.hash_random_bits_u32((4,), 0xFFFFFFFF, salt_u32=0xFFFFFFFE)),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(a2a_quant_pallas.hash_random_bits_u32((4,), 2**32, salt_u32=2**32 + 7)),
+        np.asarray(a2a_quant_pallas.hash_random_bits_u32((4,), 0, salt_u32=7)),
+    )
+    self.assertTrue(a2a_quant_pallas.can_use_pallas_a2a_quant(ok, _E4M3, "block", block_size=128, is_tpu=True))
+    self.assertFalse(a2a_quant_pallas.can_use_pallas_a2a_quant(ok, _E4M3, "block", block_size=128, is_tpu=False))
+    self.assertFalse(
+        a2a_quant_pallas.can_use_pallas_a2a_quant(jnp.zeros((24, 1024), jnp.bfloat16), _E4M3, "rowwise", is_tpu=True)
+    )
+    self.assertFalse(
+        a2a_quant_pallas.can_use_pallas_a2a_quant(jnp.zeros((64, 300), jnp.bfloat16), _E4M3, "rowwise", is_tpu=True)
+    )
+    self.assertFalse(a2a_quant_pallas.can_use_pallas_a2a_quant(ok, _E4M3, "block", block_size=64, is_tpu=True))
+    self.assertFalse(a2a_quant_pallas.can_use_pallas_a2a_quant(ok, _E4M3, "fixed", bound=1e39, is_tpu=True))
+    self.assertFalse(
+        a2a_quant_pallas.can_use_pallas_a2a_quant(
+            jax.ShapeDtypeStruct((32, 196608), jnp.float32), _E4M3, "rowwise", is_tpu=True
+        )
+    )
+    self.assertFalse(
+        a2a_quant_pallas.can_use_pallas_a2a_quant(
+            jax.ShapeDtypeStruct((32, 196608), jnp.float32), _E4M3, "fixed", bound=8.0, is_tpu=True
+        )
+    )
+    # Generation-aware scoped VMEM budget: 12 MiB on TPU gen <= 5 vs 28 MiB on gen >= 6.
+    self.assertEqual(a2a_quant_pallas.default_vmem_budget_bytes(4), 12 * 1024 * 1024)
+    self.assertEqual(a2a_quant_pallas.default_vmem_budget_bytes(5), 12 * 1024 * 1024)
+    self.assertEqual(a2a_quant_pallas.default_vmem_budget_bytes(6), 28 * 1024 * 1024)
+    self.assertEqual(a2a_quant_pallas.default_vmem_budget_bytes(7), 28 * 1024 * 1024)
+    for kind, expected_gen in (
+        ("TPU v4", 4),
+        ("TPU v5e", 5),
+        ("TPU v5p", 5),
+        ("TPU v5 lite", 5),
+        ("TPU v6 lite", 6),
+        ("TPU v6e", 6),
+        ("TPU7x", 7),
+        ("TPU 8i", 8),
+        ("cpu", None),
+        ("NVIDIA H100", None),
+        ("", None),
+    ):
+      self.assertEqual(a2a_quant_pallas.tpu_generation_from_device_kind(kind), expected_gen, kind)
+    for bad_qmax in (0.0, -1.0, float("nan"), float("inf")):
+      with self.assertRaisesRegex(ValueError, "qmax must be positive and finite"):
+        a2a_quant_pallas.fixed_scale_f32(8.0, bad_qmax)
+    mid_width = jax.ShapeDtypeStruct((32, 40960), jnp.float32)  # ~12.53 MiB double-buffered min tile
+    self.assertFalse(
+        a2a_quant_pallas.can_use_pallas_a2a_quant(mid_width, _E4M3, "rowwise", is_tpu=True, tpu_generation=5)
+    )
+    self.assertTrue(a2a_quant_pallas.can_use_pallas_a2a_quant(mid_width, _E4M3, "rowwise", is_tpu=True, tpu_generation=6))
+    self.assertFalse(a2a_quant_pallas.can_use_pallas_a2a_quant(ok, _E4M3, "rowwise", is_tpu=True, vmem_budget_bytes=1024))
+    # Direct callers fail fast when row width exceeds scoped VMEM budget.
+    # pylint: disable=protected-access
+    with self.assertRaisesRegex(ValueError, "scoped VMEM budget"):
+      a2a_quant_pallas.pallas_a2a_quantize(ok, _E4M3, vmem_budget_bytes=1024, interpret=True)
+    with self.assertRaisesRegex(ValueError, "scoped VMEM budget"):
+      a2a_quant_pallas._select_block_rows(32, 40960, 4, 128, budget_bytes=12 * 1024 * 1024)
+
+    # AOT mesh helper recognizes both concrete Mesh and AbstractMesh device_kind values.
+    def _mock_mesh(platform, kind):
+      dev_arr = np.empty((1,), dtype=object)
+      dev_arr[0] = mock.NonCallableMock(platform=platform, device_kind=kind)
+      return mock.NonCallableMock(devices=dev_arr)
+
+    self.assertEqual(moe._mesh_pallas_tpu_opts(_mock_mesh("cpu", "cpu")), (False, None, None))
+    self.assertEqual(moe._mesh_pallas_tpu_opts(_mock_mesh("tpu", "TPU v5e")), (True, 12 * 1024 * 1024, 5))
+    self.assertEqual(moe._mesh_pallas_tpu_opts(_mock_mesh("tpu", "TPU v4")), (True, 12 * 1024 * 1024, 4))
+    self.assertEqual(moe._mesh_pallas_tpu_opts(_mock_mesh("tpu", "TPU7x")), (True, None, 7))
+    self.assertEqual(moe._mesh_pallas_tpu_opts(jax.sharding.AbstractMesh((4,), ("ep",))), (False, None, None))
+    for kind, platform, expected_opts in (
+        ("TPU v4", "tpu", (True, 12 * 1024 * 1024, 4)),
+        ("TPU v5e", "tpu", (True, 12 * 1024 * 1024, 5)),
+        ("TPU v6e", "tpu", (True, None, 6)),
+        ("TPU7x", "tpu", (True, None, 7)),
+        ("cpu", "cpu", (False, None, None)),
+    ):
+      abs_mesh = jax.sharding.AbstractMesh((4,), ("ep",), abstract_device=jax.sharding.AbstractDevice(kind, 1, platform))
+      self.assertEqual(moe._mesh_pallas_tpu_opts(abs_mesh), expected_opts, kind)
+
+    # CPU-hosted AOT targeting TPU v4 keeps RTNE on Pallas but routes `_sr` legs to pure-JAX fallback.
+    v4_use, v4_budget, v4_gen = moe._mesh_pallas_tpu_opts(
+        jax.sharding.AbstractMesh((4,), ("expert",), abstract_device=jax.sharding.AbstractDevice("TPU v4", 1, "tpu"))
+    )
+    self.assertEqual((v4_use, v4_budget, v4_gen), (True, 12 * 1024 * 1024, 4))
+    x_v4 = jnp.zeros((32, 256), jnp.bfloat16)
+    rt_v4 = (jnp.zeros((_NUM_SHARDS,), jnp.int32),) * 4
+    with mock.patch.object(a2a_quant_pallas, "pallas_a2a_quantize", wraps=a2a_quant_pallas.pallas_a2a_quantize) as q_spy:
+      sr_spec = moe._parse_a2a_quant_method("block,128@e4m3_sr", _E4M3)
+      jax.make_jaxpr(
+          lambda t, out: moe._ra2a_maybe_quantized(
+              t,
+              out,
+              *rt_v4,
+              "expert",
+              sr_spec,
+              use_pallas=v4_use,
+              pallas_vmem_budget_bytes=v4_budget,
+              pallas_tpu_generation=v4_gen,
+          ),
+          axis_env=[("expert", _NUM_SHARDS)],
+      )(x_v4, x_v4)
+      self.assertEqual(q_spy.call_count, 0)
+      rtne_spec = moe._parse_a2a_quant_method("block,128@e4m3", _E4M3)
+      jax.make_jaxpr(
+          lambda t, out: moe._ra2a_maybe_quantized(
+              t,
+              out,
+              *rt_v4,
+              "expert",
+              rtne_spec,
+              use_pallas=v4_use,
+              pallas_vmem_budget_bytes=v4_budget,
+              pallas_tpu_generation=v4_gen,
+          ),
+          axis_env=[("expert", _NUM_SHARDS)],
+      )(x_v4, x_v4)
+      self.assertEqual(q_spy.call_count, 1)
+
+    # `_as_u32_scalar` and `software_stochastic_round` reject bool/float inputs.
+    for bad_scalar in (True, np.bool_(False)):
+      with self.assertRaisesRegex(ValueError, "got bool"):
+        a2a_quant_pallas._as_u32_scalar(bad_scalar)
+    with self.assertRaisesRegex(ValueError, "Expected integer dtype"):
+      a2a_quant_pallas._as_u32_scalar(1.5)
+    with self.assertRaisesRegex(ValueError, "Expected integer dtype"):
+      a2a_quant_pallas._as_u32_scalar(jnp.array([True]))
+    x_sr_chk = jnp.zeros((4,), jnp.float32)
+    for bad_bits in (jnp.zeros((4,), jnp.bool_), jnp.zeros((4,), jnp.float32)):
+      with self.assertRaisesRegex(ValueError, "integer dtype"):
+        a2a_quant_pallas.software_stochastic_round(x_sr_chk, bad_bits, _E4M3)
+    # ManualAxisType merge helper merges varying/reduced/unreduced and rejects pairwise overlap.
+    mat_cls = jax.sharding.ManualAxisType
+    a_disjoint = mat_cls(varying=frozenset({"dp"}), reduced=frozenset({"ep"}))
+    b_disjoint = mat_cls(varying=frozenset({"tp"}))
+    merged = a2a_quant_pallas._merge_manual_axis_type(a_disjoint, b_disjoint)
+    self.assertEqual(merged.varying, frozenset({"dp", "tp"}))
+    self.assertEqual(merged.reduced, frozenset({"ep"}))
+    merged_ru = a2a_quant_pallas._merge_manual_axis_type(
+        mat_cls(varying=frozenset({"dp"})),
+        mat_cls(reduced=frozenset({"r"}), unreduced=frozenset({"u"})),
+    )
+    self.assertEqual(merged_ru.varying, frozenset({"dp"}))
+    self.assertEqual(merged_ru.reduced, frozenset({"r"}))
+    self.assertEqual(merged_ru.unreduced, frozenset({"u"}))
+    for left, right in (
+        (a_disjoint, mat_cls(varying=frozenset({"ep"}))),
+        (mat_cls(unreduced=frozenset({"ep"})), mat_cls(varying=frozenset({"ep"}))),
+        (mat_cls(varying=frozenset({"dp"})), mat_cls(reduced=frozenset({"dp"}))),
+        (mat_cls(varying=frozenset({"dp"})), mat_cls(unreduced=frozenset({"dp"}))),
+        (mat_cls(reduced=frozenset({"ep"})), mat_cls(unreduced=frozenset({"ep"}))),
+    ):
+      with self.assertRaisesRegex(ValueError, "overlap across varying/reduced/unreduced"):
+        a2a_quant_pallas._merge_manual_axis_type(left, right)
+    with (
+        mock.patch.object(a2a_quant_pallas, "_manual_axis_type", return_value=mat_cls(unreduced=frozenset({"ep"}))),
+        self.assertRaisesRegex(ValueError, "unreduced manual axes"),
+    ):
+      a2a_quant_pallas.pallas_a2a_quantize(ok, _E4M3, interpret=True)
+    # pylint: enable=protected-access
+    with self.assertRaisesRegex(ValueError, "bound must be positive and float32-finite"):
+      a2a_quant_pallas.pallas_a2a_quantize(ok, _E4M3, bound=1e39, interpret=True)
+    with self.assertRaisesRegex(NotImplementedError, "Unsupported scale_dtype"):
+      a2a_quant_pallas.pallas_a2a_quantize(ok, _E4M3, scale_dtype=jnp.bfloat16, interpret=True)
+    with self.assertRaisesRegex(NotImplementedError, "Unsupported scale_dtype"):
+      a2a_quant_pallas.pallas_a2a_dequantize(
+          jnp.zeros((96, 1024), _E4M3),
+          jnp.ones((96, 128), jnp.float32),
+          jnp.bfloat16,
+          scale_dtype=jnp.bfloat16,
+          interpret=True,
+      )
+
+  def test_pallas_interpret_tuning_kwargs(self):
+    """Tuning kwargs (`use_recip`, `br`, `sr`, `lane_mode`) preserve parity and handle zero rows."""
+    features = 512
+    x = _spread_rows(jax.random.PRNGKey(13), (64, features), jnp.bfloat16).at[0].set(0.0)
+    want = np.asarray(x, np.float32)
+    b128_ref = None
+
+    for block_size in (128, None):
+      eff = features if block_size is None else block_size
+      nb = features // eff
+      q_rec, s_rec = a2a_quant_pallas.pallas_a2a_quantize(
+          x, _E4M3, block_size=block_size, pack_scales=False, use_recip=True, interpret=True
+      )
+      q_div, s_div = a2a_quant_pallas.pallas_a2a_quantize(
+          x, _E4M3, block_size=block_size, pack_scales=False, use_recip=False, interpret=True
+      )
+      s_rec_np, s_div_np = np.asarray(s_rec), np.asarray(s_div)
+      np.testing.assert_array_equal(s_div_np, s_rec_np)
+      np.testing.assert_array_equal(s_div_np[0, :nb], 1.0)
+      np.testing.assert_array_equal(s_div_np[:, nb:], 0.0)
+
+      y_rec = a2a_quant_pallas.pallas_a2a_dequantize(
+          q_rec, s_rec, jnp.bfloat16, block_size=block_size, pack_scales=False, interpret=True
+      )
+      y_div = a2a_quant_pallas.pallas_a2a_dequantize(
+          q_div, s_div, jnp.bfloat16, block_size=block_size, pack_scales=False, interpret=True
+      )
+      y_rec_np = np.asarray(y_rec, np.float32)
+      y_div_np = np.asarray(y_div, np.float32)
+      for arr in (s_div_np, np.asarray(q_rec, np.float32), np.asarray(q_div, np.float32), y_rec_np, y_div_np):
+        self.assertTrue(np.all(np.isfinite(arr)))
+      np.testing.assert_array_equal(np.asarray(q_rec, np.float32)[0], 0.0)
+      np.testing.assert_array_equal(np.asarray(q_div, np.float32)[0], 0.0)
+      np.testing.assert_array_equal(y_rec_np[0], 0.0)
+      np.testing.assert_array_equal(y_div_np[0], 0.0)
+
+      bscale = np.repeat(s_div_np[:, :nb], eff, axis=1)
+      tol = (2.0 ** -(_mantissa_bits(_E4M3) + 1) + 2.0**-8) * np.abs(want) + 0.5 * float(
+          jnp.finfo(_E4M3).smallest_subnormal
+      ) * bscale
+      self.assertLessEqual(float(np.max(np.abs(y_div_np - want) - tol * 1.001)), 0.0)
+
+      q_tile, s_tile = a2a_quant_pallas.pallas_a2a_quantize(
+          x, _E4M3, block_size=block_size, pack_scales=False, br=32, sr=32, interpret=True
+      )
+      y_tile = a2a_quant_pallas.pallas_a2a_dequantize(
+          q_tile, s_tile, jnp.bfloat16, block_size=block_size, pack_scales=False, br=32, sr=32, interpret=True
+      )
+      np.testing.assert_array_equal(_bits(q_tile), _bits(q_rec))
+      np.testing.assert_array_equal(np.asarray(s_tile), s_rec_np)
+      np.testing.assert_array_equal(np.asarray(y_tile, np.float32), y_rec_np)
+      if block_size == 128:
+        b128_ref = (q_rec, s_rec, y_rec_np)
+
+    assert b128_ref is not None
+    q_128, s_128, y_slice_unpacked = b128_ref
+    packed_128 = a2a_quant_pallas.pallas_a2a_quantize(x, _E4M3, block_size=128, pack_scales=True, interpret=True)
+    y_slice_packed = np.asarray(
+        a2a_quant_pallas.pallas_a2a_dequantize(
+            packed_128,
+            None,
+            jnp.bfloat16,
+            features=features,
+            qtype=_E4M3,
+            block_size=128,
+            pack_scales=True,
+            lane_mode="slice",
+            interpret=True,
+        ),
+        np.float32,
+    )
+    for lane_mode in ("sum_mask", "max_mask"):
+      y_unpacked = a2a_quant_pallas.pallas_a2a_dequantize(
+          q_128, s_128, jnp.bfloat16, block_size=128, pack_scales=False, lane_mode=lane_mode, interpret=True
+      )
+      np.testing.assert_array_equal(np.asarray(y_unpacked, np.float32), y_slice_unpacked)
+      y_packed = a2a_quant_pallas.pallas_a2a_dequantize(
+          packed_128,
+          None,
+          jnp.bfloat16,
+          features=features,
+          qtype=_E4M3,
+          block_size=128,
+          pack_scales=True,
+          lane_mode=lane_mode,
+          interpret=True,
+      )
+      np.testing.assert_array_equal(np.asarray(y_packed, np.float32), y_slice_packed)
+
+    with self.assertRaisesRegex(ValueError, "Unknown lane_mode"):
+      a2a_quant_pallas.pallas_a2a_dequantize(
+          q_128, s_128, jnp.bfloat16, block_size=128, lane_mode="invalid", interpret=True
+      )
+
+  def test_pallas_interpret_loop_and_chunk(self):
+    """Covers `lax.fori_loop` row tiling and multi-chunk `block_size>512` division under interpret mode."""
+    # 17 row tiles (br=544, sr=32) exercises the lax.fori_loop branch of _for_row_tiles.
+    x_loop = _spread_rows(jax.random.PRNGKey(17), (544, 256), jnp.bfloat16)
+    spec_loop = moe.A2aQuantSpec("block", _E4M3, block_size=128)
+    ql_ref, sl_ref = _jit_quantize_rows(x_loop, spec_loop)
+    yl_ref = _jit_dequantize_rows(ql_ref, sl_ref, jnp.bfloat16)
+    ql_got, sl_got = a2a_quant_pallas.pallas_a2a_quantize(x_loop, _E4M3, block_size=128, br=544, sr=32, interpret=True)
+    yl_got = a2a_quant_pallas.pallas_a2a_dequantize(
+        ql_got, sl_got, jnp.bfloat16, block_size=128, br=544, sr=32, interpret=True
+    )
+    np.testing.assert_array_equal(np.asarray(sl_got)[:, :2], np.asarray(sl_ref))
+    np.testing.assert_array_equal(np.asarray(yl_got, np.float32), np.asarray(yl_ref, np.float32))
+
+    # Multi-chunk block_size=1536 (>512, cw=512) with division (`use_recip=False`).
+    x_chunk = _spread_rows(jax.random.PRNGKey(18), (32, 1536), jnp.bfloat16).at[0].set(0.0)
+    qc_got, sc_got = a2a_quant_pallas.pallas_a2a_quantize(
+        x_chunk, _E4M3, block_size=1536, use_recip=False, interpret=True
+    )
+    yc_got = a2a_quant_pallas.pallas_a2a_dequantize(qc_got, sc_got, jnp.bfloat16, block_size=1536, interpret=True)
+    spec_chunk = moe.A2aQuantSpec("rowwise", _E4M3)
+    qc_ref, sc_ref = _jit_quantize_rows(x_chunk, spec_chunk)
+    yc_ref = _jit_dequantize_rows(qc_ref, sc_ref, jnp.bfloat16)
+    np.testing.assert_array_equal(np.asarray(yc_got, np.float32)[0], 0.0)
+    np.testing.assert_array_equal(np.asarray(sc_got)[1:, :1], np.asarray(sc_ref)[1:])
+    np.testing.assert_array_equal(np.asarray(yc_got, np.float32)[1:], np.asarray(yc_ref, np.float32)[1:])
+
+  @parameterized.named_parameters(
+      ("rowwise_bf16_e4m3_sr", "rowwise@e4m3_sr", jnp.bfloat16),
+      ("block128_f32_e5m2_sr", "block,128@e5m2_sr", jnp.float32),
+      ("fixed_bf16_e4m3_sr", "fixed,8.0@e4m3_sr", jnp.bfloat16),
+  )
+  def test_a2a_quantize_rows_sr_bracket_and_edge_safety(self, method, dtype):
+    """Pure-JAX `_a2a_quantize_rows` SR obeys exact FP8 brackets and handles zero/tiny rows cleanly."""
+    rows, features = 8, 256
+    x = _spread_rows(jax.random.PRNGKey(23), (rows, features), dtype)
+    x = x.at[0].set(0.0).at[1].set(jnp.asarray(1e-35, dtype)).at[2, :128].set(0.0)
+    spec = moe._parse_a2a_quant_method(method, _E4M3)  # pylint: disable=protected-access
+    assert spec is not None
+
+    @jax.jit
+    def run(x_in):
+      q, s = moe._a2a_quantize_rows(x_in, spec, sr_seed=42)  # pylint: disable=protected-access
+      return q, s, moe._a2a_dequantize_rows(q, s, dtype)  # pylint: disable=protected-access
+
+    q_got, s_got, y = run(x)
+    self.assertEqual(q_got.dtype, spec.qtype)
+    self.assertTrue(np.all(np.isfinite(np.asarray(s_got))))
+    self.assertTrue(np.all(np.isfinite(np.asarray(y, np.float32))))
+    if spec.scaling == "fixed":
+      assert spec.bound is not None
+      scale_f32 = a2a_quant_pallas.fixed_scale_f32(spec.bound, float(jnp.finfo(spec.qtype).max))
+      np.testing.assert_array_equal(np.asarray(s_got), np.full((1, 1), np.float32(scale_f32)))
+    else:
+      eff = features if spec.block_size is None else spec.block_size
+      self.assertEqual(s_got.shape, (rows, features // eff))
+    _assert_sr_in_brackets(self, q_got, x, spec.qtype, block_size=spec.block_size, bound=spec.bound, use_recip=False)
+    q_np = np.asarray(q_got, np.float32)
+    zero_rows = 1 if spec.scaling == "fixed" else 2
+    np.testing.assert_array_equal(q_np[:zero_rows], 0.0)
+    np.testing.assert_array_equal(q_np[2, :128], 0.0)
+
+  @parameterized.parameters(_E4M3, _E5M2)
+  def test_software_sr_unbiased_monte_carlo(self, qtype):
+    """2000-trial Monte Carlo check confirms `software_stochastic_round` + `hash_random_bits_u32` is unbiased."""
+    qmax, n_trials = float(jnp.finfo(qtype).max), 2000
+    lo_vals = [0.0, -0.0, 1e-4, -1e-4, 1e-3, -1e-3, 0.03, -0.03, 0.37]
+    hi_vals = [1.3125, -1.3125, 3.7, -17.3, 100.5, qmax * (1.0 - 1.0 / 32.0), qmax, -qmax]
+    vals = jnp.asarray(lo_vals + hi_vals, dtype=jnp.float32)
+
+    @jax.jit
+    def accumulate_bias():
+      def body(i, acc):
+        bits = a2a_quant_pallas.hash_random_bits_u32(vals.shape, seed_u32=i + 17)
+        return acc + (a2a_quant_pallas.software_stochastic_round(vals, bits, qtype).astype(jnp.float32) - vals)
+
+      return jax.lax.fori_loop(0, n_trials, body, jnp.zeros_like(vals)) / float(n_trials)
+
+    _assert_mc_unbiased(self, np.asarray(accumulate_bias(), np.float64), vals, qtype, n_trials, max_z_limit=4.5)
+
+  @parameterized.named_parameters(
+      ("rowwise_bf16_e4m3", "rowwise", jnp.bfloat16, _E4M3, False),
+      ("block128_bf16_e4m3_packed", "block,128", jnp.bfloat16, _E4M3, True),
+      ("fixed_f32_e5m2", "fixed", jnp.float32, _E5M2, False),
+  )
+  def test_pallas_interpret_sr_brackets_and_edges(self, scaling, dtype, qtype, pack_scales):
+    """Interpret-mode SR obeys exact FP8 brackets, RTNE scale parity, zero/tiny/saturation edges, and seed checks."""
+    x = _run_pallas_sr_case(self, scaling, dtype, qtype, pack_scales, interpret=True)
+    if scaling == "fixed":
+      for bad_seed in (True, np.bool_(False), jnp.zeros((2,), jnp.uint32), jnp.zeros((1,), jnp.float32)):
+        with self.assertRaisesRegex(ValueError, "sr_seed must"):
+          a2a_quant_pallas.pallas_a2a_quantize(x, qtype, stochastic_rounding=True, sr_seed=bad_seed, interpret=True)
+
+  @parameterized.named_parameters(("bf16_e4m3", jnp.bfloat16, _E4M3), ("f32_e5m2", jnp.float32, _E5M2))
+  def test_pallas_interpret_sr_independence_and_fingerprint(self, dtype, qtype):
+    """Interpret-mode SR varies across tiles, row tiles, blocks, seeds, and all 4 `fingerprint_input` points."""
+    qmax, qfn = float(jnp.finfo(qtype).max), a2a_quant_pallas.pallas_a2a_quantize
+    kw = {"sr": 32, "stochastic_rounding": True, "fingerprint_input": True, "interpret": True}
+    # Cross-tile (br=64), cross-row-tile (sr=32), and cross-seed independence (eager avoids XLA:CPU loop-compile cliff).
+    x_grid = jnp.full((128, 128), 1.3125, dtype=dtype)
+    b_s7 = _bits(qfn(x_grid, qtype, bound=qmax, br=64, sr_seed=7, **kw)[0])
+    b_s8 = _bits(qfn(x_grid, qtype, bound=qmax, br=64, sr_seed=8, **kw)[0])
+    for a, b in ((b_s7[:64], b_s7[64:]), (b_s7[:32], b_s7[32:64]), (b_s7, b_s8)):
+      self.assertFalse(np.array_equal(a, b))
+    # Jitted 4-point `fingerprint_input=True` determinism & mutation sensitivity across all 4 sampled coordinates.
+    rows, features = 32, 256
+    x_fp, s17 = jnp.full((rows, features), 1.3125, dtype=dtype), jnp.array([17], jnp.uint32)
+    q_fp = jax.jit(lambda t, sd: qfn(t, qtype, bound=qmax, br=rows, sr_seed=sd, **kw)[0])
+    b0 = _bits(q_fp(x_fp, s17))
+    np.testing.assert_array_equal(b0, _bits(q_fp(x_fp, s17)))
+    for r, c in ((0, 0), (rows // 3, features // 3), ((2 * rows) // 3, (2 * features) // 3), (rows - 1, features - 1)):
+      bm = _bits(q_fp(x_fp.at[r, c].set(jnp.asarray(2.5, dtype)), s17))
+      self.assertFalse(np.array_equal(bm[1:6, 1:64], b0[1:6, 1:64]), f"coord=({r},{c}) {dtype} {qtype}")
+    # Cross-block independence and bracket invariant under dynamic block,128 with `fingerprint_input=True`.
+    x_blk = jnp.full((32, features), 1.3125, dtype=dtype).at[:, 0].set(qmax).at[:, 128].set(qmax)
+    qb, sb = qfn(x_blk, qtype, block_size=128, br=32, sr_seed=7, **kw)
+    bb = _bits(qb)
+    self.assertFalse(np.array_equal(bb[:, 1:128], bb[:, 129:256]))
+    self.assertTrue(np.all(np.isfinite(np.asarray(sb))))
+    _assert_sr_in_brackets(self, qb, x_blk, qtype, block_size=128)
+
 
 def _routing(full, rows_per_shard, seed=0):
   """Per-shard ragged all-to-all parameters, each [shards, shards] int32.
@@ -661,7 +1398,9 @@ def _routing(full, rows_per_shard, seed=0):
   return sizes, tuple(jnp.asarray(a, jnp.int32) for a in (input_offsets, sizes, output_offsets, recv_sizes))
 
 
-def _ra2a_fwd_and_grad(mesh, impl, fwd_method, bwd_method, check_vma=False, remat=False, pack_scales=False):
+def _ra2a_fwd_and_grad(
+    mesh, impl, fwd_method, bwd_method, check_vma=False, remat=False, pack_scales=False, use_pallas=None
+):
   """jit(x, ct, *routing) -> (y, dx) for one ragged all-to-all over the `expert` axis of `mesh`.
 
   impl: 'jax' (jax.lax.ragged_all_to_all), 'vjp' (the custom_vjp core) or 'wrapper' (`_quantized_ragged_all_to_all`).
@@ -675,10 +1414,17 @@ def _ra2a_fwd_and_grad(mesh, impl, fwd_method, bwd_method, check_vma=False, rema
       return jax.lax.ragged_all_to_all(x, output, *routing, axis_name="expert")
     if impl == "vjp":  # The custom_vjp core, also with both methods ''.
       return moe._quantized_ragged_all_to_all_vjp(  # pylint: disable=protected-access
-          x, output, *routing, "expert", fwd_method, bwd_method, x.shape[0], pack_scales
+          x, output, *routing, "expert", fwd_method, bwd_method, x.shape[0], pack_scales, use_pallas=use_pallas
       )
     return moe._quantized_ragged_all_to_all(  # pylint: disable=protected-access
-        x, output, *routing, axis_name="expert", fwd_method=fwd_method, bwd_method=bwd_method, pack_scales=pack_scales
+        x,
+        output,
+        *routing,
+        axis_name="expert",
+        fwd_method=fwd_method,
+        bwd_method=bwd_method,
+        pack_scales=pack_scales,
+        use_pallas=use_pallas,
     )
 
   if remat:
@@ -694,16 +1440,18 @@ def _ra2a_fwd_and_grad(mesh, impl, fwd_method, bwd_method, check_vma=False, rema
   return fn
 
 
-def _ra2a_wire_forward(mesh, spec, pack_scales):
+def _ra2a_wire_forward(mesh, spec, pack_scales, check_vma=False, use_pallas=None):
   """jit(x, *routing) -> y: forward of one `_ra2a_maybe_quantized` wire over the `expert` axis of `mesh`."""
 
   def per_shard(x, input_offsets, send_sizes, output_offsets, recv_sizes):
     routing = (input_offsets[0], send_sizes[0], output_offsets[0], recv_sizes[0])
     return moe._ra2a_maybe_quantized(  # pylint: disable=protected-access
-        x, jnp.zeros(x.shape, x.dtype), *routing, "expert", spec, pack_scales=pack_scales
+        x, jnp.zeros(x.shape, x.dtype), *routing, "expert", spec, pack_scales=pack_scales, use_pallas=use_pallas
     )
 
-  return jax.jit(jax.shard_map(per_shard, mesh=mesh, in_specs=(P("expert"),) * 5, out_specs=P("expert"), check_vma=False))
+  return jax.jit(
+      jax.shard_map(per_shard, mesh=mesh, in_specs=(P("expert"),) * 5, out_specs=P("expert"), check_vma=check_vma)
+  )
 
 
 def _ragged_all_to_all_results(hlo):
@@ -1312,6 +2060,555 @@ class QuantizedA2aRevRoutingTpuTest(_QuantizedA2aTpuBase):
     np.testing.assert_array_equal(dx_np, np.asarray(dx_ref, np.float32).reshape(_NUM_SHARDS, in_rows, self.DIM))
 
 
+@pytest.mark.tpu_only
+class QuantizedA2aPallasTpuTest(_QuantizedA2aTpuBase):
+  """Fused Mosaic TPU Pallas quantization kernels inside `shard_map(check_vma=True)`."""
+
+  @parameterized.product(
+      method=("rowwise@e4m3", "block,128@e4m3", "block,256@e4m3", "block,512@e5m2", "fixed,8@e4m3"),
+      pack_scales=(False, True),
+  )
+  def test_pallas_matches_jax_fallback_on_tpu(self, method, pack_scales):
+    """Pallas wire matches the pure-JAX fallback under check_vma=True on spread bf16 and edge rows."""
+    if method.startswith("fixed") and pack_scales:
+      self.skipTest("fixed scaling has no dynamic scales to pack.")
+    sizes, routing, x, _ = self._inputs(jnp.bfloat16, False)
+    for s in range(_NUM_SHARDS):
+      base = s * self.ROWS
+      x = x.at[base].set(0.0)
+      x = x.at[base + 1, :128].set(0.0)
+      x = x.at[base + 2].set(jnp.asarray(1e-35, jnp.bfloat16))
+    spec = moe._parse_a2a_quant_method(method, _E4M3)  # pylint: disable=protected-access
+    plain = np.asarray(_ra2a_wire_forward(self.mesh, None, False, check_vma=True)(x, *routing), np.float32)
+    got = np.asarray(
+        _ra2a_wire_forward(self.mesh, spec, pack_scales, check_vma=True, use_pallas=True)(x, *routing), np.float32
+    )
+    ref = np.asarray(
+        _ra2a_wire_forward(self.mesh, spec, pack_scales, check_vma=True, use_pallas=False)(x, *routing), np.float32
+    )
+    valid_rows = sizes.sum(axis=0)
+    self.assertTrue(np.all(np.isfinite(got)))
+    self._assert_tail_zero(got, valid_rows, f"pallas {method} pack={pack_scales}")
+
+    # Received all-zero rows, all-zero 128-blocks, and FTZ 1e-35 rows must be exact 0.
+    zero_row_mask = np.all(plain == 0.0, axis=-1)
+    tiny_row_mask = np.all(plain == np.float32(jnp.asarray(1e-35, jnp.bfloat16)), axis=-1)
+    zero_blk_mask = np.all(plain[:, :128] == 0.0, axis=-1)
+    self.assertTrue(np.any(zero_row_mask))
+    self.assertTrue(np.any(tiny_row_mask))
+    self.assertTrue(np.any(zero_blk_mask & ~zero_row_mask))
+    np.testing.assert_array_equal(got[zero_row_mask], 0.0)
+    np.testing.assert_array_equal(got[tiny_row_mask], 0.0)
+    np.testing.assert_array_equal(got[zero_blk_mask, :128], 0.0)
+
+    if spec.scaling == "fixed":
+      np.testing.assert_array_equal(got, ref)
+      return
+
+    if pack_scales:
+      unpacked = np.asarray(
+          _ra2a_wire_forward(self.mesh, spec, False, check_vma=True, use_pallas=True)(x, *routing), np.float32
+      )
+      np.testing.assert_array_equal(got, unpacked)
+
+    eff = self.DIM if spec.block_size is None else spec.block_size
+    nb = self.DIM // eff
+    amax = np.max(np.abs(plain.reshape(-1, nb, eff)), axis=-1, keepdims=True)
+    qmax = float(jnp.finfo(spec.qtype).max)
+    raw_scale = amax / qmax
+    bscale = np.where(raw_scale <= a2a_quant_pallas.SCALE_FLOOR_F32, 1.0, raw_scale)
+    bscale = np.repeat(bscale.reshape(-1, nb), eff, axis=1)
+    tol = (2.0 ** -(_mantissa_bits(spec.qtype) + 1) + 2.0**-8) * np.abs(plain) + 0.5 * float(
+        jnp.finfo(spec.qtype).smallest_subnormal
+    ) * bscale
+    max_excess = float(np.max(np.abs(got - plain) - tol * 1.001))
+    self.assertLessEqual(max_excess, 0.0, f"{method} pack={pack_scales}: max_excess={max_excess}")
+    self.assertTrue(np.all(np.isfinite(ref)))
+    max_fallback_excess = float(np.max(np.abs(got - ref) - 2.0 * tol * 1.001))
+    self.assertLessEqual(
+        max_fallback_excess,
+        0.0,
+        f"{method} pack={pack_scales}: max_fallback_excess={max_fallback_excess}",
+    )
+
+  @parameterized.parameters(
+      ("block,128@e4m3", False),
+      ("block,128@e4m3", True),
+      ("rowwise@e4m3", False),
+      ("fixed,8@e4m3", False),
+  )
+  def test_pallas_hlo_emits_tpu_custom_call(self, method, pack_scales):
+    """Compiled TPU HLO lowers Pallas quantize/dequantize to `tpu_custom_call` and excludes it when off."""
+    _, routing, x, _ = self._inputs(jnp.bfloat16, False)
+    spec = moe._parse_a2a_quant_method(method, _E4M3)  # pylint: disable=protected-access
+    fn = _ra2a_wire_forward(self.mesh, spec, pack_scales, check_vma=True, use_pallas=True)
+    hlo = fn.lower(x, *routing).compile().as_text()
+    self.assertIn("tpu_custom_call", hlo)
+    self.assertIn("pallas_a2a_quantize", hlo)
+    self.assertIn("pallas_a2a_dequantize", hlo)
+    fn_off = _ra2a_wire_forward(self.mesh, spec, pack_scales, check_vma=True, use_pallas=False)
+    hlo_off = fn_off.lower(x, *routing).compile().as_text()
+    self.assertNotIn("pallas_a2a_", hlo_off)
+
+  @parameterized.named_parameters(
+      ("block128_unpacked", "block,128@e4m3", "block,128@e5m2", False),
+      ("block128_packed", "block,128@e4m3", "block,128@e5m2", True),
+      ("fixed", "fixed,8@e4m3", "fixed,8@e5m2", False),
+  )
+  def test_pallas_vjp_grad_matches_jax_fallback(self, fwd_method, bwd_method, pack_scales):
+    """4-chip TPU `custom_vjp` forward and backward gradients match pure-JAX fallback (`check_vma=True`)."""
+    _, routing, x, ct, y_plain, dx_plain = self._ref(jnp.bfloat16, False)
+    y_got, dx_got = _ra2a_fwd_and_grad(
+        self.mesh, "wrapper", fwd_method, bwd_method, check_vma=True, pack_scales=pack_scales, use_pallas=True
+    )(x, ct, *routing)
+    y_ref, dx_ref = _ra2a_fwd_and_grad(
+        self.mesh, "wrapper", fwd_method, bwd_method, check_vma=True, pack_scales=pack_scales, use_pallas=False
+    )(x, ct, *routing)
+    y_got_np, dx_got_np = np.asarray(y_got, np.float32), np.asarray(dx_got, np.float32)
+    y_ref_np, dx_ref_np = np.asarray(y_ref, np.float32), np.asarray(dx_ref, np.float32)
+    self.assertTrue(np.all(np.isfinite(y_got_np)))
+    self.assertTrue(np.all(np.isfinite(dx_got_np)))
+    if fwd_method.startswith("fixed"):
+      np.testing.assert_array_equal(y_got_np, y_ref_np)
+      np.testing.assert_array_equal(dx_got_np, dx_ref_np)
+      return
+    for label, got_np, ref_np, plain, method, qtype in (
+        ("fwd", y_got_np, y_ref_np, y_plain, fwd_method, _E4M3),
+        ("bwd", dx_got_np, dx_ref_np, dx_plain, bwd_method, _E5M2),
+    ):
+      bs = _block_size(method) or self.DIM
+      nb = self.DIM // bs
+      amax = np.max(np.abs(plain.reshape(-1, nb, bs)), axis=-1, keepdims=True)
+      raw_scale = amax / float(jnp.finfo(qtype).max)
+      bscale = np.repeat(
+          np.where(raw_scale <= a2a_quant_pallas.SCALE_FLOOR_F32, 1.0, raw_scale).reshape(-1, nb), bs, axis=1
+      )
+      tol = (2.0 ** -(_mantissa_bits(qtype) + 1) + 2.0**-8) * np.abs(plain) + 0.5 * float(
+          jnp.finfo(qtype).smallest_subnormal
+      ) * bscale
+      self.assertLessEqual(float(np.max(np.abs(got_np - ref_np) - 2.0 * tol * 1.001)), 0.0, f"{label} {method}")
+
+  def test_pallas_fori_loop_tpu_lowering(self):
+    """TPU Mosaic lowers `_for_row_tiles` `lax.fori_loop` with `pl.multiple_of` (>16 row tiles)."""
+    x = _spread_rows(jax.random.PRNGKey(29), (544, 256), jnp.bfloat16)
+    q_got, s_got = jax.jit(lambda t: a2a_quant_pallas.pallas_a2a_quantize(t, _E4M3, block_size=128, br=544, sr=32))(x)
+    y_got = jax.jit(
+        lambda q, s: a2a_quant_pallas.pallas_a2a_dequantize(q, s, jnp.bfloat16, block_size=128, br=544, sr=32)
+    )(q_got, s_got)
+    q_ref, s_ref = _jit_quantize_rows(x, moe.A2aQuantSpec("block", _E4M3, block_size=128))
+    y_ref = _jit_dequantize_rows(q_ref, s_ref, jnp.bfloat16)
+    s_ref_np = np.asarray(s_ref)
+    np.testing.assert_array_equal(np.asarray(s_got)[:, :2], s_ref_np)
+    y_got_np = np.asarray(y_got, np.float32)
+    want_np = np.asarray(x, np.float32)
+    self.assertTrue(np.all(np.isfinite(y_got_np)))
+    bscale = np.repeat(s_ref_np, 128, axis=1)
+    tol = (2.0 ** -(_mantissa_bits(_E4M3) + 1) + 2.0**-8) * np.abs(want_np) + 0.5 * float(
+        jnp.finfo(_E4M3).smallest_subnormal
+    ) * bscale
+    self.assertLessEqual(float(np.max(np.abs(y_got_np - want_np) - tol * 1.001)), 0.0)
+    self.assertLessEqual(float(np.max(np.abs(y_got_np - np.asarray(y_ref, np.float32)) - 2.0 * tol * 1.001)), 0.0)
+
+  def test_pallas_multigroup_tpu_parity(self):
+    """Multi-scale-group (`num_blocks=129`, `scale_padded_cols=256`) unpacked and packed round-trip on TPU."""
+    features_mg = 129 * 128
+    x_mg = jax.random.normal(jax.random.PRNGKey(19), (32, features_mg), dtype=jnp.bfloat16)
+    qm, sm = jax.jit(lambda t: a2a_quant_pallas.pallas_a2a_quantize(t, _E4M3, block_size=128, pack_scales=False))(x_mg)
+    self.assertEqual(sm.shape, (32, 256))
+    np.testing.assert_array_equal(np.asarray(sm)[:, 129:], 0.0)
+    ym = jax.jit(
+        lambda q, s: a2a_quant_pallas.pallas_a2a_dequantize(q, s, jnp.bfloat16, block_size=128, pack_scales=False)
+    )(qm, sm)
+    pm = jax.jit(lambda t: a2a_quant_pallas.pallas_a2a_quantize(t, _E4M3, block_size=128, pack_scales=True))(x_mg)
+    self.assertEqual(pm.shape, (32, features_mg + 4 * 256))
+    ym_pak = jax.jit(
+        lambda p: a2a_quant_pallas.pallas_a2a_dequantize(
+            p, None, jnp.bfloat16, features=features_mg, qtype=_E4M3, block_size=128, pack_scales=True
+        )
+    )(pm)
+    np.testing.assert_array_equal(
+        np.asarray(jax.lax.bitcast_convert_type(ym_pak, jnp.uint16)),
+        np.asarray(jax.lax.bitcast_convert_type(ym, jnp.uint16)),
+    )
+    qm_ref, sm_ref = _jit_quantize_rows(x_mg, moe.A2aQuantSpec("block", _E4M3, block_size=128))
+    y_ref = _jit_dequantize_rows(qm_ref, sm_ref, jnp.bfloat16)
+    sm_ref_np = np.asarray(sm_ref)
+    np.testing.assert_array_equal(np.asarray(sm)[:, :129], sm_ref_np)
+    ym_np = np.asarray(ym, np.float32)
+    want_np = np.asarray(x_mg, np.float32)
+    self.assertTrue(np.all(np.isfinite(ym_np)))
+    bscale = np.repeat(sm_ref_np, 128, axis=1)
+    tol = (2.0 ** -(_mantissa_bits(_E4M3) + 1) + 2.0**-8) * np.abs(want_np) + 0.5 * float(
+        jnp.finfo(_E4M3).smallest_subnormal
+    ) * bscale
+    self.assertLessEqual(float(np.max(np.abs(ym_np - np.asarray(y_ref, np.float32)) - 2.0 * tol * 1.001)), 0.0)
+
+
+class _StochasticRoundingTpuBase(parameterized.TestCase):
+  """Shared 4-chip TPU mesh setup for stochastic rounding tests."""
+
+  def setUp(self):
+    super().setUp()
+    if jax.devices()[0].platform != "tpu":
+      self.skipTest("Needs a TPU.")
+    if jax.device_count() < _NUM_SHARDS:
+      self.skipTest(f"Needs {_NUM_SHARDS} devices.")
+    self.mesh = Mesh(np.array(jax.devices()[:_NUM_SHARDS]), ("expert",))
+
+  def _require_hardware_sr_tpu(self):
+    gen = a2a_quant_pallas._resolve_tpu_generation()  # pylint: disable=protected-access
+    if gen is not None and gen < 5:
+      self.skipTest(f"Hardware pltpu.stochastic_round requires TPU gen >= 5 (got gen={gen}).")
+
+
+@pytest.mark.tpu_only
+class StochasticRoundingKernelTpuTest(_StochasticRoundingTpuBase):
+  """4-chip TPU hardware SR kernel verification (brackets, anti-CSE PRNG, fingerprint, HLO/VMA)."""
+
+  def setUp(self):
+    super().setUp()
+    self._require_hardware_sr_tpu()
+
+  @parameterized.named_parameters(
+      ("rowwise_bf16_e4m3_recip", "rowwise", jnp.bfloat16, _E4M3, False, True),
+      ("rowwise_f32_e5m2_packed_div", "rowwise", jnp.float32, _E5M2, True, False),
+      ("block128_bf16_e4m3_recip", "block,128", jnp.bfloat16, _E4M3, False, True),
+      ("block128_f32_e5m2_packed", "block,128", jnp.float32, _E5M2, True, True),
+      ("block256_bf16_e4m3_packed_div", "block,256", jnp.bfloat16, _E4M3, True, False),
+      ("block1024_bf16_e4m3_recip", "block,1024", jnp.bfloat16, _E4M3, False, True),
+      ("block1024_f32_e5m2_packed_div", "block,1024", jnp.float32, _E5M2, True, False),
+      ("fixed_bf16_e4m3", "fixed", jnp.bfloat16, _E4M3, False, True),
+      ("fixed_f32_e5m2", "fixed", jnp.float32, _E5M2, False, True),
+  )
+  def test_pallas_sr_bracket_and_saturation(self, scaling, dtype, qtype, pack_scales, use_recip):
+    """Hardware `pltpu.stochastic_round` stays inside exact FP8 brackets with zero NaN/Inf on edge rows."""
+    _run_pallas_sr_case(self, scaling, dtype, qtype, pack_scales, use_recip=use_recip, interpret=False)
+
+  @parameterized.parameters(_E4M3, _E5M2)
+  def test_pallas_sr_prng_independence_anti_cse(self, qtype):
+    """Verifies TPU `pltpu.prng_random_bits` is NOT CSE-merged across tiles, row tiles, blocks, chunks, or seeds."""
+    qmax, val, qfn = float(jnp.finfo(qtype).max), np.float32(1.3125), a2a_quant_pallas.pallas_a2a_quantize
+    p_expected = 0.5 if jnp.dtype(qtype) == jnp.dtype(_E4M3) else 0.25
+    upper_bit = int(_bits(jnp.asarray(1.375 if jnp.dtype(qtype) == jnp.dtype(_E4M3) else 1.5, dtype=qtype)))
+    p_eq = p_expected**2 + (1.0 - p_expected) ** 2
+
+    def _assert_indep(label, a_bits, b_bits):
+      self.assertFalse(np.array_equal(a_bits, b_bits), f"{label}: identical arrays (PRNG CSE bug!)")
+      se = np.sqrt(p_eq * (1.0 - p_eq) / a_bits.size)
+      self.assertLess(abs(float(np.mean(a_bits == b_bits)) - p_eq), max(6.0 * se, 0.02), label)
+
+    def _q_bits(x_in, seed_int, **kw):
+      fn = jax.jit(lambda t, sd: qfn(t, qtype, stochastic_rounding=True, sr_seed=sd, **kw)[0])
+      return _bits(fn(x_in, jnp.array([seed_int], jnp.uint32)))
+
+    x_fix = jnp.full((256, 512), val, jnp.float32)
+    q_fix = jax.jit(lambda t, sd: qfn(t, qtype, bound=qmax, br=128, sr=32, stochastic_rounding=True, sr_seed=sd)[0])
+    b_s0 = _bits(q_fix(x_fix, jnp.array([0], jnp.uint32)))
+    np.testing.assert_array_equal(b_s0, _bits(q_fix(x_fix, jnp.array([0], jnp.uint32))))
+    b_s1 = _bits(q_fix(x_fix, jnp.array([1], jnp.uint32)))
+    self.assertEqual(q_fix._cache_size(), 1, "Changing sr_seed must not recompile.")  # pylint: disable=protected-access
+    se_p = np.sqrt(p_expected * (1.0 - p_expected) / b_s0.size)
+    self.assertLess(abs(float(np.mean(b_s0 == upper_bit)) - p_expected), 5.0 * se_p)
+    b_loop = _q_bits(jnp.full((640, 512), val, jnp.float32), 11, bound=qmax, br=640, sr=32)
+    b_blk = _q_bits(
+        jnp.full((128, 512), val, jnp.float32).at[:, ::128].set(qmax), 29, block_size=128, br=128, sr=128, use_recip=False
+    )
+    b_row = _q_bits(
+        jnp.full((128, 2048), val, jnp.float32).at[:, 0].set(qmax), 53, block_size=None, br=128, sr=128, use_recip=False
+    )
+    for label, a_bits, b_bits in (
+        ("seed", b_s0, b_s1),
+        ("tile", b_s0[:128], b_s0[128:]),
+        ("unroll_01", b_s0[:32], b_s0[32:64]),
+        ("unroll_12", b_s0[32:64], b_s0[64:96]),
+        ("fori_01", b_loop[:32], b_loop[32:64]),
+        ("fori_019", b_loop[:32], b_loop[608:640]),
+        ("blk_01", b_blk[:, 1:128], b_blk[:, 129:256]),
+        ("blk_12", b_blk[:, 129:256], b_blk[:, 257:384]),
+        ("blk_23", b_blk[:, 257:384], b_blk[:, 385:512]),
+        ("chunk_01", b_row[:, 1:1024], b_row[:, 1025:2048]),
+    ):
+      _assert_indep(label, a_bits, b_bits)
+
+  @parameterized.product(dtype=(jnp.bfloat16, jnp.float32), qtype=(_E4M3, _E5M2))
+  def test_pallas_sr_fingerprint_input_tpu_sensitivity(self, dtype, qtype):
+    """In-kernel `fingerprint_input=True` varies SR bits on all 4 sample points with 0 recompiles and exact brackets."""
+    br, rows, features, qmax = 128, 256, 256, float(jnp.finfo(qtype).max)
+    qfn = a2a_quant_pallas.pallas_a2a_quantize
+    kw = {"stochastic_rounding": True, "fingerprint_input": True}
+    x, seed = jnp.full((rows, features), 1.3125, dtype=dtype), jnp.array([12345], jnp.uint32)
+    q_fn = jax.jit(lambda t, sd: qfn(t, qtype, bound=qmax, br=br, sr=32, sr_seed=sd, **kw)[0])
+    b0 = _bits(q_fn(x, seed))
+    np.testing.assert_array_equal(b0, _bits(q_fn(x, seed)))
+    p_expected = 0.5 if jnp.dtype(qtype) == jnp.dtype(_E4M3) else 0.25
+    p_eq = p_expected**2 + (1.0 - p_expected) ** 2
+    self.assertFalse(np.array_equal(b0[:br], b0[br:]))
+    se_tile = np.sqrt(p_eq * (1.0 - p_eq) / b0[:br].size)
+    self.assertLess(abs(float(np.mean(b0[:br] == b0[br:])) - p_eq), max(6.0 * se_tile, 0.02))
+    for r, c in ((0, 0), (br // 3, features // 3), ((2 * br) // 3, (2 * features) // 3), (br - 1, features - 1)):
+      bm = _bits(q_fn(x.at[r, c].set(jnp.asarray(2.0, dtype)), seed))
+      self.assertFalse(np.array_equal(bm[1:16, 1:120], b0[1:16, 1:120]), f"({r},{c}) {dtype} {qtype}")
+      self.assertLess(abs(float(np.mean(bm[1:32, 1:120] == b0[1:32, 1:120])) - p_eq), 0.08)
+      np.testing.assert_array_equal(bm[br:], b0[br:])
+    self.assertEqual(q_fn._cache_size(), 1, "Input variation must not recompile.")  # pylint: disable=protected-access
+    x_sp = _spread_rows(jax.random.PRNGKey(131), (rows, features), dtype)
+    x_sp = x_sp.at[0].set(0.0).at[1].set(jnp.asarray(1e-35, dtype))
+    pack = jnp.dtype(dtype) == jnp.dtype(jnp.float32)
+    out = jax.jit(lambda t, sd: qfn(t, qtype, block_size=128, pack_scales=pack, use_recip=False, sr_seed=sd, **kw))(
+        x_sp, seed
+    )
+    qf = jax.lax.bitcast_convert_type(out[:, :features], qtype) if pack else out[0]
+    _assert_sr_in_brackets(self, qf, x_sp, qtype, block_size=128, use_recip=False)
+    np.testing.assert_array_equal(np.asarray(qf, np.float32)[:2], 0.0)
+
+  def test_pallas_sr_hlo_and_vma(self):
+    """Compiled SR HLO has 0 HBM RNG ops, <= RTNE `bf16` copy relayouts, expected wires, and clean `check_vma=True`."""
+    rows, dim, sp = 64, 1024, P("expert")
+    qfn = a2a_quant_pallas.pallas_a2a_quantize
+    _, routing = _routing(full=False, rows_per_shard=rows, seed=7)
+    x = jnp.ones((_NUM_SHARDS * rows, dim), jnp.bfloat16)
+    cases = (
+        ("rowwise@e4m3_sr", False),
+        ("block,128@e4m3_sr", False),
+        ("block,128@e4m3_sr", True),
+        ("fixed,4.0@e4m3_sr", False),
+    )
+    for method, pack in cases:
+      spec = moe._parse_a2a_quant_method(method, _E4M3)  # pylint: disable=protected-access
+      fn = _ra2a_wire_forward(self.mesh, spec, pack, check_vma=True, use_pallas=True)
+      hlo = fn.lower(x, *routing).compile().as_text()
+      self.assertIn("tpu_custom_call", hlo, method)
+      self.assertIn("_sr", hlo, method)
+      for bad in ("rng-bit-generator", "threefry", "philox"):
+        self.assertNotIn(bad, hlo.lower(), f"Unexpected HBM RNG {bad!r} for {method} pack={pack}")
+      payloads = sorted((dt, dims[0], int(np.prod(dims))) for dt, dims in _ragged_all_to_all_results(hlo))
+      if pack:
+        self.assertLen(payloads, 1)
+        self.assertEqual(payloads[0][:2], ("u8", rows))
+        self.assertGreaterEqual(payloads[0][2], rows * a2a_quant_pallas.packed_row_width(dim, dim // 128))
+      elif method.startswith("fixed"):
+        self.assertEqual(payloads, [("f8e4m3fn", rows, rows * dim)])
+      else:
+        self.assertEqual(payloads, sorted([("f8e4m3fn", rows, rows * dim), ("f32", rows, rows * 128)]))
+
+    # Transposed input adds 0 extra `bf16` copy relayouts vs RTNE.
+    x_t = jnp.ones((_NUM_SHARDS, dim, 128), jnp.bfloat16)
+    _, routing_t = _routing(full=False, rows_per_shard=128, seed=7)
+
+    def _bf16_copies(method: str) -> int:
+      spec = moe._parse_a2a_quant_method(method, _E4M3)  # pylint: disable=protected-access
+      ra2a = moe._ra2a_maybe_quantized  # pylint: disable=protected-access
+
+      def per_shard(a, io, ss, oo, rs):
+        x2 = jnp.swapaxes(a, 1, 2).reshape(-1, dim)
+        return ra2a(
+            x2, jnp.zeros_like(x2), io[0], ss[0], oo[0], rs[0], "expert", spec, pack_scales=False, use_pallas=True
+        )
+
+      fn = jax.jit(jax.shard_map(per_shard, mesh=self.mesh, in_specs=(sp,) * 5, out_specs=sp, check_vma=True))
+      return sum(
+          1 for ln in fn.lower(x_t, *routing_t).compile().as_text().splitlines() if " = bf16[" in ln and " copy(" in ln
+      )
+
+    rtne_copies = _bf16_copies("block,128@e4m3")
+    self.assertLessEqual(_bf16_copies("block,128@e4m3_sr"), rtne_copies)
+    self.assertLessEqual(_bf16_copies("rowwise@e4m3_sr"), rtne_copies)
+
+    # 2-D `(data, expert)` mesh check_vma=True: replicated `x` + varying `_sr_axis_seed` yields distinct shards.
+    mesh_2d = Mesh(np.array(jax.devices()[:4]).reshape(2, 2), ("data", "expert"))
+    x_rep = _spread_rows(jax.random.PRNGKey(137), (2 * rows, 512), jnp.bfloat16).reshape(2, rows, 512)
+    axis_seed = moe._sr_axis_seed  # pylint: disable=protected-access
+    rep_kw = {"block_size": 128, "stochastic_rounding": True, "fingerprint_input": True}
+
+    def _rep(a):
+      return qfn(a[0], _E4M3, sr_seed=axis_seed(axis_name="expert"), **rep_kw)[0][None, None, ...]
+
+    out_rep = jax.jit(
+        jax.shard_map(_rep, mesh=mesh_2d, in_specs=P("data"), out_specs=P("data", "expert"), check_vma=True)
+    )(x_rep)
+    self.assertEqual(out_rep.shape, (2, 2, rows, 512))
+    self.assertTrue(np.all(np.isfinite(np.asarray(out_rep, np.float32))))
+    self.assertFalse(np.array_equal(_bits(out_rep[:, 0]), _bits(out_rep[:, 1])))
+
+    # Invariant `sr_seed` inside `shard_map(check_vma=True)` across all 3 scaling paths.
+    x_3d = _spread_rows(jax.random.PRNGKey(139), (_NUM_SHARDS * rows, dim), jnp.bfloat16).reshape(_NUM_SHARDS, rows, dim)
+    inv_seed = jnp.array([42], jnp.uint32)
+    for method in ("rowwise@e4m3_sr", "block,128@e4m3_sr", "fixed,4.0@e5m2_sr"):
+      blk = 128 if method.startswith("block") else None
+      bnd = 4.0 if method.startswith("fixed") else None
+
+      def _inv(a, m=method, b=blk, d=bnd):
+        return qfn(a[0], _qtype(m, False), block_size=b, bound=d, stochastic_rounding=True, sr_seed=inv_seed)[0][None]
+
+      q_inv = jax.jit(jax.shard_map(_inv, mesh=self.mesh, in_specs=sp, out_specs=sp, check_vma=True))(x_3d)
+      self.assertTrue(np.all(np.isfinite(np.asarray(q_inv, np.float32))), method)
+
+
+@pytest.mark.tpu_only
+class StochasticRoundingMonteCarloTpuTest(_StochasticRoundingTpuBase):
+  """2000-seed TPU Monte Carlo unbiasedness tests for hardware `pltpu.stochastic_round`."""
+
+  def setUp(self):
+    super().setUp()
+    self._require_hardware_sr_tpu()
+
+  @parameterized.named_parameters(
+      ("rowwise_e4m3", "rowwise", _E4M3, False),
+      ("rowwise_e5m2", "rowwise", _E5M2, False),
+      ("block128_e4m3", "block,128", _E4M3, False),
+      ("block128_e5m2", "block,128", _E5M2, False),
+      ("fixed_e4m3", "fixed", _E4M3, False),
+      ("fixed_e5m2", "fixed", _E5M2, False),
+      ("block128_e4m3_fp", "block,128", _E4M3, True),
+  )
+  def test_pallas_sr_monte_carlo_unbiased(self, scaling, qtype, fingerprint_input):
+    """2000-seed TPU Monte Carlo (`eff_n=64000`) validates unbiased `pltpu.stochastic_round` on mixed values."""
+    rows, features, n_trials, qmax = 32, 256, 2000, float(jnp.finfo(qtype).max)
+    qfn, dqfn = a2a_quant_pallas.pallas_a2a_quantize, a2a_quant_pallas.pallas_a2a_dequantize
+    vals_1d = np.linspace(-12.3, 12.3, features, dtype=np.float32)
+    vals_1d[1:9] = [5e-4, -5e-4, 1e-3, -1e-3, 1e-2, -1e-2, 0.13, -0.13]
+    vals_1d[9:16] = [0.37, 1.3125, -1.3125, 2.6, 5.7, 19.3, -41.7]
+    vals_1d[0], vals_1d[128] = qmax, qmax
+    x = jnp.broadcast_to(jnp.asarray(vals_1d), (rows, features))
+    blk = None if scaling == "rowwise" else 128
+    dyn_kw = {"block_size": blk, "use_recip": False, "stochastic_rounding": True, "fingerprint_input": fingerprint_input}
+
+    @jax.jit
+    def run_mc(x_in):
+      def body(i, acc):
+        sd = (i + jnp.uint32(100)).reshape((1,))
+        if scaling == "fixed":
+          dq = qfn(x_in, qtype, bound=qmax, stochastic_rounding=True, sr_seed=sd)[0].astype(jnp.float32)
+        else:
+          q, s_pad = qfn(x_in, qtype, sr_seed=sd, **dyn_kw)
+          dq = dqfn(q, s_pad, jnp.float32, block_size=blk)
+        return acc + (dq - x_in)
+
+      return jax.lax.fori_loop(0, n_trials, body, jnp.zeros((rows, features), jnp.float32)) / float(n_trials)
+
+    col_bias = np.mean(np.asarray(run_mc(x), np.float64), axis=0)
+    _assert_mc_unbiased(self, col_bias, vals_1d, qtype, n_trials * rows, max_mean_z=1.15)
+
+
+@pytest.mark.tpu_only
+class StochasticRoundingRa2aTpuTest(_StochasticRoundingTpuBase):
+  """4-chip TPU `ragged_all_to_all` SR tests (hardware SR on v5+, software SR fallback on v4)."""
+
+  _ref_cache: dict[bool, tuple] = {}
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    cls._ref_cache = {}
+
+  @classmethod
+  def tearDownClass(cls):
+    cls._ref_cache.clear()
+    super().tearDownClass()
+
+  def _sr_inputs(self, method, shape, seed):
+    if method.startswith("fixed"):
+      x = (jax.random.normal(jax.random.PRNGKey(seed), shape, jnp.float32) * 4.0).astype(jnp.bfloat16)
+      ct = (jax.random.normal(jax.random.PRNGKey(seed + 1), shape, jnp.float32) * 4.0).astype(jnp.bfloat16)
+      return x, ct
+    return _spread_rows(jax.random.PRNGKey(seed), shape, jnp.bfloat16), _spread_rows(
+        jax.random.PRNGKey(seed + 1), shape, jnp.bfloat16
+    )
+
+  def _cached_unquantized_ref(self, is_fixed: bool):
+    """Returns cached `(routing, x, ct, y_ref, dx_ref)` for the unquantized TPU reference."""
+    cache = type(self)._ref_cache
+    assert isinstance(cache, dict)
+    if is_fixed not in cache:
+      rows, dim = 64, 1024
+      _, routing = _routing(full=True, rows_per_shard=rows, seed=91)
+      x, ct = self._sr_inputs("fixed" if is_fixed else "rowwise", (_NUM_SHARDS * rows, dim), seed=92)
+      y_ref, dx_ref = _ra2a_fwd_and_grad(self.mesh, "jax", "", "", check_vma=True)(x, ct, *routing)
+      cache[is_fixed] = (
+          routing,
+          x,
+          ct,
+          np.asarray(y_ref, np.float32),
+          np.asarray(dx_ref, np.float32),
+      )
+    return cache[is_fixed]
+
+  @parameterized.parameters(
+      ("rowwise@e4m3_sr", False), ("block,128@e4m3_sr", False), ("block,128@e5m2_sr", True), ("fixed,64@e4m3_sr", False)
+  )
+  def test_ra2a_sr_check_vma(self, method, pack_scales):
+    """`_quantized_ragged_all_to_all` forward + backward runs cleanly with SR under `check_vma=True`."""
+    routing, x, ct, y_ref, dx_ref = self._cached_unquantized_ref(method.startswith("fixed"))
+    y, dx = _ra2a_fwd_and_grad(self.mesh, "wrapper", method, method, check_vma=True, pack_scales=pack_scales)(
+        x, ct, *routing
+    )
+    self.assertEqual((y.dtype, dx.dtype), (jnp.bfloat16, jnp.bfloat16))
+    self.assertTrue(np.all(np.isfinite(np.asarray(y, np.float32))) and np.all(np.isfinite(np.asarray(dx, np.float32))))
+    tol = 0.25 if method.endswith("e5m2_sr") else 0.15
+    self.assertLess(_rel_err(y, y_ref), tol)
+    self.assertLess(_rel_err(dx, dx_ref), tol)
+
+  @parameterized.parameters(
+      ("rowwise@e4m3_sr", False), ("block,128@e4m3_sr", False), ("block,128@e5m2_sr", True), ("fixed,64@e4m3_sr", False)
+  )
+  def test_ra2a_sr_unwritten_prefix_3d_tiling(self, method, pack_scales):
+    """SR works with `unwritten_mode='prefix'`, `D=1024` 3D tiling, `_nan_empty`, and `check_vma=True`."""
+    rows, dim, sp = 64, 1024, P("expert")
+    sizes_np, _ = _routing(full=False, rows_per_shard=rows, seed=95)
+    # pylint: disable-next=protected-access
+    _, fwd_r, rev_r, fwd_loc_oo, bwd_loc_oo = _QuantizedA2aTpuBase._build_routing_pair(sizes_np, rows)
+    x, ct = self._sr_inputs(method, (_NUM_SHARDS * rows, dim), seed=96)
+    qra2a = moe._quantized_ragged_all_to_all  # pylint: disable=protected-access
+    sr_kw = {
+        "axis_name": "expert",
+        "fwd_method": method,
+        "bwd_method": method,
+        "fwd_unwritten": "prefix",
+        "bwd_unwritten": "prefix",
+        "pack_scales": pack_scales,
+    }
+
+    def per_shard(x_l, io, ss, oo, rs, rio, rss, roo, rrs, f_oo, b_oo):
+      out = jax.lax.empty((rows, dim), x_l.dtype)
+      rev = (rio[0], rss[0], roo[0], rrs[0])
+      return qra2a(
+          x_l,
+          out,
+          io[0],
+          ss[0],
+          oo[0],
+          rs[0],
+          rev_routing=rev,
+          fwd_local_out_offsets=f_oo[0],
+          bwd_local_out_offsets=b_oo[0],
+          **sr_kw,
+      )
+
+    def _make_fn():
+      sharded = jax.shard_map(per_shard, mesh=self.mesh, in_specs=(sp,) * 11, out_specs=sp, check_vma=True)
+
+      @jax.jit
+      def fn(x_in, ct_in, *args):
+        y, vjp = jax.vjp(lambda u: sharded(u, *args), x_in)
+        return y, vjp(ct_in)[0]
+
+      return fn
+
+    args = (*fwd_r, *rev_r, fwd_loc_oo, bwd_loc_oo)
+    if not pack_scales:
+      self.assertIn(f"tensor<{rows}x{dim // 128}x128x", _make_fn().lower(x, ct, *args).as_text())
+    with mock.patch("jax.lax.empty", side_effect=_nan_empty) as empty_spy:
+      y, dx = _make_fn()(x, ct, *args)
+    self.assertGreater(empty_spy.call_count, 0)
+    y_np, dx_np = np.asarray(y, np.float32).reshape(_NUM_SHARDS, rows, dim), np.asarray(dx, np.float32).reshape(
+        _NUM_SHARDS, rows, dim
+    )
+    self.assertTrue(np.all(np.isfinite(y_np)) and np.all(np.isfinite(dx_np)))
+    for s in range(_NUM_SHARDS):
+      np.testing.assert_array_equal(y_np[s, int(sizes_np.sum(axis=0)[s]) :], 0.0)
+      np.testing.assert_array_equal(dx_np[s, int(sizes_np.sum(axis=1)[s]) :], 0.0)
+
+
 def _nan_empty(shape, dtype, **kwargs):
   """Stand-in for `jax.lax.empty` that makes uninitialized memory visible as NaN (0xFF for packed uint8)."""
   del kwargs
@@ -1413,6 +2710,10 @@ def _case(name, knobs, gmm_v2=False, ragged_sort=True, **overrides):
 
 _ROWWISE_ALL = dict.fromkeys(_FWD_KNOBS + _BWD_KNOBS, "rowwise")
 _BLOCK128_ALL = dict.fromkeys(_FWD_KNOBS + _BWD_KNOBS, "block,128")
+_BLOCK128_SR_ALL = {
+    **dict.fromkeys(_FWD_KNOBS, "block,128@e4m3_sr"),
+    **dict.fromkeys(_BWD_KNOBS, "block,128@e5m2_sr"),
+}
 _BLOCK512_ALL = dict.fromkeys(_FWD_KNOBS + _BWD_KNOBS, "block,512")
 _ROWWISE_BWD = dict.fromkeys(_BWD_KNOBS, "rowwise")
 # Combine bound matches the 16x larger `wo` scale after PR #6986 (fan_in 16384 -> 64 on deepseek3-tiny).
@@ -1422,6 +2723,7 @@ _MOE_CASES = (
     # Plain gmms (deepseek3-tiny, float32) with XLA sort; also covers check_vma, which ragged sort does not support yet.
     _case("rowwise_all_check_vma", _ROWWISE_ALL, ragged_sort=False, check_vma=True),
     _case("block128_all_check_vma", _BLOCK128_ALL, ragged_sort=False, check_vma=True, base_emb_dim=512),
+    _case("block128_sr_all_check_vma", _BLOCK128_SR_ALL, ragged_sort=False, check_vma=True, base_emb_dim=512),
     # qwix fp8_full tokamax gmm_v2 (Mixtral, bf16): leg 1 is dequantized after the collective and quantized again.
     _case("rowwise_leg1", {_LEG1: "rowwise"}, True),
     _case("fixed_leg1", {_LEG1: "fixed,64"}, True),

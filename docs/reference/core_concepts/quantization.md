@@ -292,7 +292,7 @@ All four flags default to `""` (unquantized BF16):
 
 ### Scaling Modes
 
-Each flag accepts `"<scaling>[@e4m3|@e5m2]"`:
+Each flag accepts `"<scaling>[@e4m3|@e5m2|@e4m3_sr|@e5m2_sr]"` (where `@e4m3_sr` and `@e5m2_sr` enable unbiased stochastic rounding on `use_ring_of_experts=False` using fused TPU hardware `pltpu.stochastic_round` and on-chip PRNG when eligible, with a deterministic pure-JAX fallback otherwise):
 
 - `rowwise`: Dynamic per-token f32 `absmax` scaling. Sends two `ragged_all_to_all` collectives on the same routing offsets—FP8 values (`[rows, H]`) and per-token f32 scales (`[rows]`).
 - `block,<size>`: Dynamic per-token, per-block f32 `absmax` scaling over contiguous runs of `<size>` features (`use_ring_of_experts=False` only; `<size>` must be a positive integer dividing the wire width—`expert_input_dim` for dispatch legs 1/4, `expert_input_dim // tp` for combine legs 2/3). Sends FP8 values (`[rows, H]`) and per-block f32 scales (`[rows, H // <size>]`, or `[rows]` when `H == <size>`) by default (`moe_quantize_a2a_pack_scales=false`). Setting `moe_quantize_a2a_pack_scales=true` packs the dynamic `rowwise` / `block,<size>` scales into a single `uint8` `ragged_all_to_all` (`[rows, H + 4 * nb]`).
@@ -300,6 +300,6 @@ Each flag accepts `"<scaling>[@e4m3|@e5m2]"`:
 
 ### Requirements
 
-- `use_ring_of_experts=False` for `moe_quantize_dispatch_bwd_method` (under `use_ring_of_experts=True`, `moe_quantize_dispatch_fwd_method` and `moe_quantize_combine_fwd_method` support `rowwise` / `rowwise@e4m3`, and `moe_quantize_combine_bwd_method` supports `rowwise` and `fixed,<bound>` with the same optional `@<format>`).
-- `use_ring_of_experts=False`, `enable_batch_split=False`, and `use_batch_split_schedule=False` for `block,<size>` and `moe_quantize_a2a_pack_scales=true`.
+- `use_ring_of_experts=False` for `moe_quantize_dispatch_bwd_method` (under `use_ring_of_experts=True`, `moe_quantize_dispatch_fwd_method` and `moe_quantize_combine_fwd_method` support `rowwise` / `rowwise@e4m3`, and `moe_quantize_combine_bwd_method` supports `rowwise` and `fixed,<bound>` with optional `@e4m3` / `@e5m2` only—not `_sr`).
+- `use_ring_of_experts=False`, `enable_batch_split=False`, and `use_batch_split_schedule=False` for `block,<size>`, `@e4m3_sr` / `@e5m2_sr`, and `moe_quantize_a2a_pack_scales=true`.
 - `sparse_matmul=True` and `te_moe_block=False`.

@@ -224,10 +224,11 @@ def _ragged_wire_a2a(
   from maxtext.layers import moe  # pylint: disable=import-outside-toplevel
 
   input_offsets, send_sizes, output_offsets, recv_sizes = params
+  # Keep batch_split_ragged on pure-JAX for consistent TPU vs CPU-AOT behavior until Pallas unification is benchmarked.
   if is_bwd:
     spec = moe._parse_a2a_quant_method(bwd_method, jnp.float8_e5m2)  # pylint: disable=protected-access
     return moe._ra2a_maybe_quantized(  # pylint: disable=protected-access
-        x, output, input_offsets, send_sizes, output_offsets, recv_sizes, axis_name, spec
+        x, output, input_offsets, send_sizes, output_offsets, recv_sizes, axis_name, spec, use_pallas=False
     )
   return moe._quantized_ragged_all_to_all(  # pylint: disable=protected-access
       x,
@@ -239,6 +240,7 @@ def _ragged_wire_a2a(
       axis_name=axis_name,
       fwd_method=fwd_method,
       bwd_method=bwd_method,
+      use_pallas=False,
   )
 
 
@@ -362,8 +364,9 @@ def _ra2a_dispatch_quantized_vjp_bwd(  # pylint: disable=too-many-positional-arg
   del fwd_method, out_rows
   rev = _reverse_ra2a_params(*res, axis_name)
   bwd_spec = moe._parse_a2a_quant_method(bwd_method, jnp.float8_e5m2)  # pylint: disable=protected-access
+  # Keep batch_split_ragged on pure-JAX for consistent TPU vs CPU-AOT behavior until Pallas unification is benchmarked.
   dx = moe._ra2a_maybe_quantized(  # pylint: disable=protected-access
-      g, jnp.zeros_like(g, shape=(operand_rows, *g.shape[1:])), *rev, axis_name, bwd_spec
+      g, jnp.zeros_like(g, shape=(operand_rows, *g.shape[1:])), *rev, axis_name, bwd_spec, use_pallas=False
   )
   return dx, None, None, None, None
 
@@ -445,7 +448,7 @@ def _ra2a_prequant_vjp_bwd(  # pylint: disable=too-many-positional-arguments
     dx = _ra2a_dispatch_quantized_impl(g, *rev, axis_name, bwd_spec, operand_rows)
   else:
     dx = moe._ra2a_maybe_quantized(  # pylint: disable=protected-access
-        g, jnp.zeros_like(g, shape=(operand_rows, *g.shape[1:])), *rev, axis_name, None
+        g, jnp.zeros_like(g, shape=(operand_rows, *g.shape[1:])), *rev, axis_name, None, use_pallas=False
     )
   return dx, None, None, None, None, None
 
