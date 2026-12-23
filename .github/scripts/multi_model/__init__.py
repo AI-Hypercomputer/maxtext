@@ -19,6 +19,7 @@ findings, a fresh primary pass verifies the secondary findings, and one COMMENT 
 the deterministic pieces around those model calls:
 
 - `schema`: the findings, cross-check, and merge formats, parsed strictly from model output.
+- `validator`: diff parsing, line and evidence checks, de-duplication against open bot threads, and sanitizing.
 
 Standard library only. Run the tests from the repository root with:
 
