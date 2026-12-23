@@ -611,7 +611,8 @@ class MultiTokenPredictionBlock(nnx.Module):
           "Multi-layer segment tracking alignment is not yet implemented."
       )
 
-    mtp_hidden_state = main_hidden_state
+    stop_grad = bool(getattr(cfg, "mtp_stop_gradient_to_backbone", False))
+    mtp_hidden_state = jax.lax.stop_gradient(main_hidden_state) if stop_grad else main_hidden_state
 
     # Rolling variables move prediction window one token to the right per iteration.
     rolled_input_ids = input_ids
@@ -685,6 +686,8 @@ class MultiTokenPredictionBlock(nnx.Module):
           model_mode=self.decoder.model_mode,
           **embedding_kwargs,
       )
+      if stop_grad:
+        target_token_embedding = jax.lax.stop_gradient(target_token_embedding)
 
       mtp_layer = getattr(self, f"mtp_layer_{k}")
       mtp_hidden_state = mtp_layer(
@@ -722,6 +725,7 @@ class MultiTokenPredictionBlock(nnx.Module):
           model_mode,
           normalize_y=False,
           reduce_mhc=False,
+          stop_gradient_weights=stop_grad,
       )
 
       logits_logical_axes = (

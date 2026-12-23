@@ -1649,6 +1649,7 @@ def from_pretrained(
       is_nnx_checkpoint = True
       has_base_key = False
       use_value_wrapper = False
+      defer_mtp_from_hf = False
       if (
           "params" in metadata.item_metadata.tree.keys()
           and "params" in metadata.item_metadata.tree.get("params", {}).keys()
@@ -1668,6 +1669,18 @@ def from_pretrained(
         # Linen checkpoints keep non-trainable variables (e.g. `Tid2EidVar`) in
         # collections beside "params"; restore the model leaves they hold too.
         ckpt_collections = metadata.item_metadata.tree["params"]
+        if (
+            getattr(config, "mtp_num_layers", 0) > 0
+            and getattr(config, "mtp_hf_checkpoint_path", "")
+            and "mtp_block" in target_for_restore
+            and "mtp_block" not in ckpt_collections.get("params", {})
+        ):
+          defer_mtp_from_hf = True
+          target_for_restore = {k: v for k, v in target_for_restore.items() if k != "mtp_block"}
+          max_logging.log(
+              f"Checkpoint '{config.load_parameters_path}' does not contain 'mtp_block'; "
+              f"will warm-start mtp_block from HF checkpoint '{config.mtp_hf_checkpoint_path}'."
+          )
         item_to_restore = {
             "params": {
                 "params": _intersect_with_metadata(target_for_restore, ckpt_collections["params"])
@@ -1781,6 +1794,18 @@ def from_pretrained(
             True,
             use_value_wrapper=use_value_wrapper,
         )
+        if (
+            getattr(config, "mtp_num_layers", 0) > 0
+            and getattr(config, "mtp_hf_checkpoint_path", "")
+            and "mtp_block" in target_for_restore
+            and "mtp_block" not in meta_tree_for_params
+        ):
+          defer_mtp_from_hf = True
+          target_for_restore = {k: v for k, v in target_for_restore.items() if k != "mtp_block"}
+          max_logging.log(
+              f"Checkpoint '{config.load_parameters_path}' does not contain 'mtp_block'; "
+              f"will warm-start mtp_block from HF checkpoint '{config.mtp_hf_checkpoint_path}'."
+          )
         item_to_restore = {"base": target_for_restore} if has_base_key else target_for_restore
         restore_args = _fix_restore_args_for_shape_mismatch(
             ocp.checkpoint_utils.construct_restore_args(target_for_restore), meta_tree_for_params, mesh
@@ -1886,6 +1911,11 @@ def from_pretrained(
 
         checkpoint = _walk_align(checkpoint, model_arrays, specs)
         nnx.update(model, checkpoint)
+        if defer_mtp_from_hf:
+          from maxtext.integration.vllm.maxtext_vllm_adapter.mtp import load_mtp_block_from_hf  # pylint: disable=import-outside-toplevel
+
+          with logical_axis_rules(config.logical_axis_rules):
+            load_mtp_block_from_hf(model, config, mesh, config.mtp_hf_checkpoint_path)
         unrestored = [
             jax.tree_util.keystr(path)
             for path, leaf in jax.tree_util.tree_flatten_with_path(nnx.state(model))[0]

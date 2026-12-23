@@ -328,6 +328,7 @@ float32_gate_logits: false
 # the number of auxiliary prediction layers to use for mtp.
 # set to 0 to disable the feature.
 mtp_num_layers: 0
+mtp_stop_gradient_to_backbone: false
 # the scaling factor (lambda) for the mtp auxiliary loss. the final loss is:
 # main_loss + mtp_loss_scaling_factor * avg_mtp_loss
 mtp_loss_scaling_factor: 0.1
