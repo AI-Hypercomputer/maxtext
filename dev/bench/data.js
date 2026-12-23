@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798044262762,
+  "lastUpdate": 1798058816807,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -96515,6 +96515,133 @@ window.BENCHMARK_DATA = {
           {
             "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
             "value": 0.136562,
+            "unit": "sec"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "James Deng",
+            "username": "JamesDeng42",
+            "email": "yujiedeng@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "392b86bdc378919e96275733445395a7ce5b0713",
+          "message": "Wire video inputs and typed visual token IDs in m3 Qwen3-VL.\n\nTwo gaps prevented video inputs from injecting visual and DeepStack features in m3 Qwen3-VL:\n1. `Qwen3VLModel.__call__` dropped `encoder_videos` and `encoder_video_masks` (passed by `train.py` and `maxengine.py` with `encoder_images=None`) into `**kwargs`, while `Qwen3VLDecoder.__call__` ignored `multimodal_input.video_embeddings` and `video_masks`.\n2. `Qwen3VLDecoder.__call__` hardcoded `image_pad_token_id = 151655` instead of reading `image_token_id` / `video_token_id` from config, so `<|video_pad|>` (`151656`) tokens were ignored (0.0 logit delta when changing video pixels).\n\nAdd typed `image_token_id` (default 151655) and `video_token_id` (default 151656) fields to `Qwen3VLConfig` matching HuggingFace `Qwen3VLConfig`. Accept `encoder_videos` and `encoder_video_masks` in `Qwen3VLModel.__call__` to encode video frames and populate `MultimodalInput.video_embeddings` / `video_masks` and `deepstack_video_embeds`, and merge both image and video modalities into their configured placeholder token positions in `Qwen3VLDecoder.__call__` (preserving backward compatibility when video frames are passed via `encoder_images` alone).\n\nPiperOrigin-RevId: 1051763090",
+          "timestamp": "2026-12-23T19:57:01Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/392b86bdc378919e96275733445395a7ce5b0713"
+        },
+        "date": 1798058815712,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 227.76799999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 42,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 267.0809999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 81,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1694.4699999999998,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 153,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 162.04399999999993,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 15,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 281.96000000000004,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 188,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 2004.018999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 659,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1468.556,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 153,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 410.6440000000001,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 188,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 2126.925999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 706,
+            "unit": "count"
+          },
+          {
+            "name": "TPU-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.198347,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU-POST-TRAINING-INTEGRATION TrainSFTFullSizeModelTest.test_qwen3_4b_sft_trains Step Time",
+            "value": 0.20362915296573192,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.138051,
             "unit": "sec"
           }
         ]
