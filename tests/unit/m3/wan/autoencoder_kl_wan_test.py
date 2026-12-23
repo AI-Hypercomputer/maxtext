@@ -24,6 +24,7 @@ pytest.importorskip("diffusers")  # maxtext.m3.models.wan needs diffusers (TPU p
 # pylint: disable=wrong-import-position
 from flax import nnx
 import jax
+import jax.numpy as jnp
 import numpy as np
 
 from maxtext.m3.models.wan.autoencoder_kl_wan import (
@@ -31,6 +32,8 @@ from maxtext.m3.models.wan.autoencoder_kl_wan import (
     AutoencoderKLWanCache,
     AvgDown3D,
     DupUp3D,
+    WanRMS_norm,
+    ZeroPaddedConv2D,
     patchify,
     unpatchify,
 )
@@ -168,6 +171,21 @@ class PatchifyTest(unittest.TestCase):
     for patch_size in (None, 1):
       np.testing.assert_array_equal(np.asarray(patchify(x, patch_size)), x)
       np.testing.assert_array_equal(np.asarray(unpatchify(x, patch_size)), x)
+
+
+class VaePrimitivesTest(unittest.TestCase):
+  """Regression tests for `ZeroPaddedConv2D` asymmetric padding and `WanRMS_norm` precision."""
+
+  def test_zero_padded_conv2d_odd_shape(self):
+    conv = ZeroPaddedConv2D(dim=2, kernel_size=(3, 3), stride=(2, 2), rngs=nnx.Rngs(0))
+    # ZeroPad2d((0, 1, 0, 1)) + VALID 3x3 stride-2 conv maps 3x3 -> 1x1 (SAME gave 2x2).
+    self.assertEqual(conv(jnp.ones((1, 3, 3, 2), dtype=jnp.float32)).shape, (1, 1, 1, 2))
+
+  def test_wan_rms_norm_small_values(self):
+    norm = WanRMS_norm(dim=8, rngs=nnx.Rngs(0), channel_first=False, images=False)
+    x = (np.random.default_rng(0).standard_normal((1, 2, 4, 4, 8)) * 1e-7).astype(np.float32)
+    denom = np.maximum(np.linalg.norm(x, ord=2, axis=-1, keepdims=True), 1e-12)
+    np.testing.assert_allclose(np.asarray(norm(jnp.asarray(x))), (x / denom) * np.sqrt(8.0), rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":

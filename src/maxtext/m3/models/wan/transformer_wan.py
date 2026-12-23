@@ -706,6 +706,7 @@ class WanAttention(nnx.Module):
       self.norm_k = nnx.RMSNorm(
           num_features=self.inner_dim,
           rngs=rngs,
+          epsilon=eps,
           dtype=dtype,
           scale_init=nnx.initializers.ones,
           scale_metadata=param_metadata(sharding, "attn_k_norm_scale", ("norm",)),
@@ -748,29 +749,31 @@ class WanAttention(nnx.Module):
       )
 
   def _apply_rope(self, xq: jax.Array, xk: jax.Array, freqs_cis: jax.Array) -> Tuple[jax.Array, jax.Array]:
-    """Apply rotary embeddings to query and key."""
-    # 1. Extract cos and sin, keeping them in native bfloat16
-    cos = jnp.real(freqs_cis).astype(xq.dtype)
-    sin = jnp.imag(freqs_cis).astype(xq.dtype)
+    """Apply rotary embeddings to query and key in float32, matching diffusers precision."""
+    # 1. Extract cos and sin in float32 (do not downcast to bf16 before rotation)
+    cos = jnp.real(freqs_cis)
+    sin = jnp.imag(freqs_cis)
 
-    # 2. Reshape the last dimension into pairs
-    xq_reshaped = xq.reshape(*xq.shape[:-1], -1, 2)
-    xk_reshaped = xk.reshape(*xk.shape[:-1], -1, 2)
+    # 2. Upcast and reshape the last dimension into pairs
+    xq_f32 = xq.astype(jnp.float32)
+    xk_f32 = xk.astype(jnp.float32)
+    xq_reshaped = xq_f32.reshape(*xq.shape[:-1], -1, 2)
+    xk_reshaped = xk_f32.reshape(*xk.shape[:-1], -1, 2)
 
     # 3. Unbind the pairs
     xq_0, xq_1 = xq_reshaped[..., 0], xq_reshaped[..., 1]
     xk_0, xk_1 = xk_reshaped[..., 0], xk_reshaped[..., 1]
 
-    # 4. Pure real arithmetic (XLA will fuse these instantly into FMA instructions)
+    # 4. Pure real arithmetic in float32 (XLA fuses into FMA instructions)
     xq_out_0 = xq_0 * cos - xq_1 * sin
     xq_out_1 = xq_0 * sin + xq_1 * cos
 
     xk_out_0 = xk_0 * cos - xk_1 * sin
     xk_out_1 = xk_0 * sin + xk_1 * cos
 
-    # 5. Stack and reshape back to original
-    xq_out = jnp.stack([xq_out_0, xq_out_1], axis=-1).reshape(xq.shape)
-    xk_out = jnp.stack([xk_out_0, xk_out_1], axis=-1).reshape(xk.shape)
+    # 5. Stack, reshape back to original, and cast to input dtype
+    xq_out = jnp.stack([xq_out_0, xq_out_1], axis=-1).reshape(xq.shape).astype(xq.dtype)
+    xk_out = jnp.stack([xk_out_0, xk_out_1], axis=-1).reshape(xk.shape).astype(xk.dtype)
 
     return xq_out, xk_out
 
@@ -1464,8 +1467,11 @@ class WanTimeTextImageEmbedding(nnx.Module):
       encoder_hidden_states: jax.Array,
       encoder_hidden_states_image: Optional[jax.Array] = None,
       skip_embeddings: bool = False,
+      timestep_seq_len: Optional[int] = None,
   ):
     timestep = self.timesteps_proj(timestep)
+    if timestep_seq_len is not None:
+      timestep = timestep.reshape(-1, timestep_seq_len, timestep.shape[-1])
     temb = self.time_embedder(timestep)
     with jax.named_scope("time_proj"):
       timestep_proj = self.time_proj(self.act_fn(temb))
@@ -2143,37 +2149,28 @@ class WanModel(nnx.Module):
     per_token_t = timestep.ndim == 2
     with self.conditional_named_scope("condition_embedder"):
       if per_token_t:
-        # Per-token timestep: process time and text embeddings separately.
-        # This matches the official WAN 2.2 TI2V pipeline where first-frame
-        # tokens receive timestep=0 (clean) and other tokens receive timestep=t.
         bt, sl = timestep.shape
-        t_flat = timestep.reshape(-1)  # [B*seq_len]
-        t_sinusoidal = self.condition_embedder.timesteps_proj(t_flat)  # [B*sl, freq_dim]
-        t_sinusoidal = t_sinusoidal.reshape(bt, sl, -1)  # [B, sl, freq_dim]
-        temb = self.condition_embedder.time_embedder(t_sinusoidal)  # [B, sl, dim]
-        with jax.named_scope("time_proj"):
-          timestep_proj = self.condition_embedder.time_proj(self.condition_embedder.act_fn(temb))  # [B, sl, dim*6]
-        timestep_proj = timestep_proj.reshape(bt, sl, 6, -1)  # [B, sl, 6, dim]
-        # Text processing
-        if kv_cache is None:
-          encoder_hidden_states_out = self.condition_embedder.text_embedder(encoder_hidden_states)
-        else:
-          encoder_hidden_states_out = encoder_hidden_states
-        encoder_hidden_states_image_out = None
-        encoder_attention_mask_out = None
+        ts_input = timestep.reshape(-1)
+        ts_seq_len = sl
       else:
-        (
-            temb,
-            timestep_proj,
-            encoder_hidden_states_out,
-            encoder_hidden_states_image_out,
-            encoder_attention_mask_out,
-        ) = self.condition_embedder(
-            timestep,
-            encoder_hidden_states,
-            encoder_hidden_states_image,
-            skip_embeddings=(kv_cache is not None),
-        )
+        ts_input = timestep
+        ts_seq_len = None
+      (
+          temb,
+          timestep_proj,
+          encoder_hidden_states_out,
+          encoder_hidden_states_image_out,
+          encoder_attention_mask_out,
+      ) = self.condition_embedder(
+          ts_input,
+          encoder_hidden_states,
+          encoder_hidden_states_image,
+          skip_embeddings=(kv_cache is not None),
+          timestep_seq_len=ts_seq_len,
+      )
+      if per_token_t:
+        timestep_proj = timestep_proj.reshape(bt, sl, 6, -1)  # [B, sl, 6, dim]
+      else:
         timestep_proj = timestep_proj.reshape(timestep_proj.shape[0], 6, -1)
 
     if encoder_attention_mask is None:
