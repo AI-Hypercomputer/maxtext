@@ -320,20 +320,36 @@ def apply_tpu_v4_rl_patches():
           if ps > 16:
             rpa_v2_kwargs["num_kv_pages_per_block"] = max(1, 256 // ps)
             rpa_v2_kwargs["num_queries_per_block"] = 32
-          out = _rpa_v2_fn(
-              q_in,
-              kv_pages,
-              kv_lens,
-              page_indices.reshape(m_seqs, pps),
-              cu_q_lens,
-              distribution[2:3],
-              sm_scale=sm_scale,
-              sliding_window=sliding_window,
-              soft_cap=soft_cap,
-              mask_value=mask_value,
-              k_scale=k_scale,
-              v_scale=v_scale,
-              **rpa_v2_kwargs,
+          def _run_rpa_v2(operands):
+            q_op, kv_op, kvl_op, pi_op, cuq_op, nseq_op = operands
+            return _rpa_v2_fn(
+                q_op,
+                kv_op,
+                kvl_op,
+                pi_op,
+                cuq_op,
+                nseq_op,
+                sm_scale=sm_scale,
+                sliding_window=sliding_window,
+                soft_cap=soft_cap,
+                mask_value=mask_value,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                **rpa_v2_kwargs,
+            )
+
+          def _empty_rpa_v2(operands):
+            return jnp.zeros_like(operands[0])
+
+          # Guard against empty batches (e.g. capture_model warmup with distribution=[0, 0, 0]):
+          # RPAv2's prefetch_first_kv_blk() starts an async DMA on sems[0] before the
+          # sequence loop, which is never awaited if num_seqs == 0 (E0200 core halt).
+          has_work = (distribution[2] > 0) & (cu_q_lens[distribution[2]] > 0)
+          out = jax.lax.cond(
+              has_work,
+              _run_rpa_v2,
+              _empty_rpa_v2,
+              (q_in, kv_pages, kv_lens, page_indices.reshape(m_seqs, pps), cu_q_lens, distribution[2:3]),
           )
           if need_q_rep:
             out = out[:, ::2, :]
