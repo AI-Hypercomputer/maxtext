@@ -75,8 +75,8 @@ logical_axis_rules: [
                       ['activation_mlp_moe', ['attn_dp', 'model']],
                       ['activation_exp', ['attn_dp_expert', 'expert', 'dcp']],
                       # MoE Weights
-                      ['exp', ['attn_dp_expert', 'expert', 'dcp']],
-                      ['mlp_moe', ['attn_dp', 'model']],
+                      ['exp', ['attn_dp_expert', 'expert', 'model', 'dcp']],
+                      ['mlp_moe', ['attn_dp']],
                       ['embed_moe', []],
                       ['embed_router', []],
                       # ==========================================
