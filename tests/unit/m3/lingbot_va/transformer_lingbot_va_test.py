@@ -29,7 +29,7 @@ from flax.traverse_util import flatten_dict
 import jax
 import jax.numpy as jnp
 from maxtext.checkpoint_conversion.to_maxtext_diffusers import model_index_components
-from maxtext.checkpoint_conversion.utils.param_mapping import DIFFUSERS_PARAM_MAPPING, LINGBOT_VA_HF_TO_MAXTEXT
+from maxtext.checkpoint_conversion.utils.param_mapping import DIFFUSER_TO_MAXTEXT
 from maxtext.checkpoint_conversion.utils.utils import apply_hook_fns, validate_and_filter_param_map_keys
 from maxtext.inference import sample
 from maxtext.m3.configs import config as config_lib
@@ -98,8 +98,10 @@ def _convert_torch_state_dict(torch_sd: dict, model_config: dict) -> dict:
   params_abs = nnx.state(model_abs, nnx.Param).to_pure_dict()
   target_shapes = {"-".join(map(str, path)): tuple(leaf.shape) for path, leaf in flatten_dict(params_abs).items()}
 
-  param_map = LINGBOT_VA_HF_TO_MAXTEXT.param_mapping("transformer", model_config, scan_layers=False)
-  hook_fns = LINGBOT_VA_HF_TO_MAXTEXT.hook_fns("transformer", model_config, scan_layers=False)
+  yml = "src/maxtext/m3/models/lingbot_va/configs/lingbot-va-base.yml"
+  mapper = DIFFUSER_TO_MAXTEXT.from_config(config_lib.initialize(["x", yml], unittest=True))
+  param_map = mapper.param_mapping("transformer", model_config, scan_layers=False)
+  hook_fns = mapper.hook_fns("transformer", model_config, scan_layers=False)
   mt_keys = validate_and_filter_param_map_keys(param_map.keys(), set(target_shapes))
 
   nested = {}
@@ -132,18 +134,19 @@ def test_config_and_pipeline_registry():
 
 
 def test_param_mapping_registry_and_coverage():
-  """Verifies every NNX transformer parameter is covered by LINGBOT_VA_HF_TO_MAXTEXT."""
-  assert DIFFUSERS_PARAM_MAPPING["lingbot-va"] is LINGBOT_VA_HF_TO_MAXTEXT
+  """Verifies every NNX transformer parameter is covered by DIFFUSER_TO_MAXTEXT via lingbot-va-base.yml."""
+  yml = "src/maxtext/m3/models/lingbot_va/configs/lingbot-va-base.yml"
+  mapper = DIFFUSER_TO_MAXTEXT.from_config(config_lib.initialize(["x", yml], unittest=True))
   model_abs = nnx.eval_shape(
       lambda: LingBotVATransformer(rngs=nnx.Rngs(0), dtype=jnp.float32, weights_dtype=jnp.float32, **_TINY_CONFIG)
   )
   params_abs = nnx.state(model_abs, nnx.Param).to_pure_dict()
   target_keys = {"-".join(map(str, path)) for path in flatten_dict(params_abs)}
-  param_map = LINGBOT_VA_HF_TO_MAXTEXT.param_mapping("transformer", _TINY_CONFIG, scan_layers=False)
+  param_map = mapper.param_mapping("transformer", _TINY_CONFIG, scan_layers=False)
   matched = validate_and_filter_param_map_keys(param_map.keys(), target_keys)
   assert set(matched) == target_keys
   with pytest.raises(ValueError, match="scan_layers"):
-    LINGBOT_VA_HF_TO_MAXTEXT.param_mapping("transformer", _TINY_CONFIG, scan_layers=True)
+    mapper.param_mapping("transformer", _TINY_CONFIG, scan_layers=True)
 
 
 def test_model_index_components_fallback_filters_non_checkpoints(tmp_path):
@@ -158,8 +161,10 @@ def test_model_index_components_fallback_filters_non_checkpoints(tmp_path):
   (tmp_path / "extra_ckpt").mkdir()
   (tmp_path / "extra_ckpt" / "weights.pth").write_bytes(b"w")
 
+  yml = "src/maxtext/m3/models/lingbot_va/configs/lingbot-va-base.yml"
+  mapper = DIFFUSER_TO_MAXTEXT.from_config(config_lib.initialize(["x", yml], unittest=True))
   assert model_index_components(str(tmp_path)) == {"transformer", "vae", "extra_ckpt"}
-  assert model_index_components(str(tmp_path), known_components=LINGBOT_VA_HF_TO_MAXTEXT.COMPONENTS) == {
+  assert model_index_components(str(tmp_path), known_components=mapper.COMPONENTS) == {
       "transformer",
       "vae",
   }

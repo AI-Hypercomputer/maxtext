@@ -23,7 +23,7 @@ from typing import List, Optional, Sequence, Union
 from flax import nnx
 import jax
 import jax.numpy as jnp
-from maxtext.checkpoint_conversion.utils.param_mapping import LINGBOT_VA_HF_TO_MAXTEXT
+from maxtext.checkpoint_conversion.utils.param_mapping import DIFFUSER_TO_MAXTEXT
 from maxtext.inference import aot_cache
 from maxtext.m3.configs.diffusers_config import DiffusionConfig
 from maxtext.m3.diffuser_pipelines.pipeline_utils import (
@@ -130,12 +130,13 @@ class LingBotVAPipeline(WanPipeline):
       graphdef, state, rest_of_state = nnx.split(model, nnx.Param, ...)
       logical_sharding = dict(nnx.to_flat_state(state_shardings(state, mesh)))
       flat_state = dict(nnx.to_flat_state(state))
+    fp32_keywords = DIFFUSER_TO_MAXTEXT.from_config(config).FP32_PARAM_KEYWORDS
     params = jax.tree_util.tree_map_with_path(
         lambda path, x: cast_with_exclusion(
             path,
             x,
             jnp.dtype(config.transformer.weights_dtype),
-            extra_exclusions=LINGBOT_VA_HF_TO_MAXTEXT.FP32_PARAM_KEYWORDS,
+            extra_exclusions=fp32_keywords,
         ),
         params,
     )

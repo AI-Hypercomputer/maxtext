@@ -88,3 +88,43 @@ scheduler:
   flow_shift: 3.0
   guidance_scale: 4.5
   num_inference_steps: 40
+
+param_mapping:
+  supports_scan_layers: False
+  fp32_param_keywords: ["norm", "time_embedder", "time_proj", "scale_shift_table", "causal_audio_encoder"]
+  component_mappings:
+    transformer:
+      preset: "wan_s2v_transformer"
+    vae:
+      preset: "wan_native_vae"
+    text_encoder:
+      preset: "umt5_native"
+    audio_encoder:
+      preset: "wav2vec2"
+  native_component_layout:
+    transformer:
+      subfolder: ""
+      config_file: "config.json"
+      config_section: "transformer"
+    vae:
+      subfolder: ""
+      weights_file: "Wan2.1_VAE.pth"
+      config_section: "autoencoder"
+    text_encoder:
+      subfolder: ""
+      weights_file: "models_t5_umt5-xxl-enc-bf16.pth"
+      config_section: "text_encoder"
+    audio_encoder:
+      subfolder: "wav2vec2-large-xlsr-53-english"
+      config_file: "config.json"
+  native_download_patterns:
+    - "config.json"
+    - "diffusion_pytorch_model*.safetensors*"
+    - "Wan2.1_VAE.pth"
+    - "models_t5_umt5-xxl-enc-bf16.pth"
+    - "google/umt5-xxl/*"
+    - "wav2vec2-large-xlsr-53-english/config.json"
+    - "wav2vec2-large-xlsr-53-english/preprocessor_config.json"
+    - "wav2vec2-large-xlsr-53-english/vocab.json"
+    - "wav2vec2-large-xlsr-53-english/special_tokens_map.json"
+    - "wav2vec2-large-xlsr-53-english/model.safetensors"

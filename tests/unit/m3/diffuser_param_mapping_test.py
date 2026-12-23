@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for the diffusers -> MaxText checkpoint conversion of Wan 2.1 (WAN2_1_HF_TO_MAXTEXT)."""
+"""Tests for the unified diffusers -> MaxText checkpoint conversion mapper (`DIFFUSER_TO_MAXTEXT`)."""
 
 import json
 import os
@@ -37,8 +37,9 @@ from maxtext.checkpoint_conversion.to_maxtext_diffusers import (
     model_index_components,
     model_init_config,
 )
-from maxtext.checkpoint_conversion.utils.param_mapping import DIFFUSERS_PARAM_MAPPING, WAN2_1_HF_TO_MAXTEXT
+from maxtext.checkpoint_conversion.utils.param_mapping import DIFFUSER_TO_MAXTEXT
 from maxtext.checkpoint_conversion.utils.utils import validate_and_filter_param_map_keys
+from maxtext.m3.configs import config as config_lib
 from maxtext.m3.models.wan import AutoencoderKLWan, CLIPVisionModel, UMT5EncoderModel, WanModel
 from maxtext.m3.models.wan.autoencoder_kl_wan import AutoencoderKLWanCache
 
@@ -154,10 +155,70 @@ def _hf_shape(maxtext_key, target_shape, hook_name):
 
 class Wan21ParamMappingTest(parameterized.TestCase):
 
-  def test_registered(self):
-    self.assertIs(DIFFUSERS_PARAM_MAPPING["wan2.1"], WAN2_1_HF_TO_MAXTEXT)
-    self.assertIs(DIFFUSERS_PARAM_MAPPING["wan2.2"], WAN2_1_HF_TO_MAXTEXT)
-    self.assertEqual(set(WAN2_1_HF_TO_MAXTEXT.COMPONENTS), {"transformer", "vae", "text_encoder", "image_encoder"})
+  def test_default_and_yaml_configs(self):
+    default_mapper = DIFFUSER_TO_MAXTEXT()
+    self.assertEqual(set(default_mapper.COMPONENTS), {"transformer", "vae", "text_encoder", "image_encoder"})
+    self.assertTrue(default_mapper.supports_scan_layers)
+
+    t2v_cfg = config_lib.initialize(["x", "src/maxtext/m3/models/wan/configs/wan2.1-t2v-14b.yml"], unittest=True)
+    t2v_mapper = DIFFUSER_TO_MAXTEXT.from_config(t2v_cfg)
+    self.assertEqual(set(t2v_mapper.COMPONENTS), {"transformer", "vae", "text_encoder"})
+    self.assertTrue(t2v_mapper.supports_scan_layers)
+
+    i2v_cfg = config_lib.initialize(["x", "src/maxtext/m3/models/wan/configs/wan2.1-i2v-14b-480p.yml"], unittest=True)
+    i2v_mapper = DIFFUSER_TO_MAXTEXT.from_config(i2v_cfg)
+    self.assertEqual(set(i2v_mapper.COMPONENTS), {"transformer", "vae", "text_encoder", "image_encoder"})
+
+    s2v_cfg = config_lib.initialize(["x", "src/maxtext/m3/models/wan/configs/wan2.2-s2v-14b.yml"], unittest=True)
+    s2v_mapper = DIFFUSER_TO_MAXTEXT.from_config(s2v_cfg)
+    self.assertEqual(set(s2v_mapper.COMPONENTS), {"transformer", "vae", "text_encoder", "audio_encoder"})
+    self.assertFalse(s2v_mapper.supports_scan_layers)
+    self.assertIsNotNone(s2v_mapper.NATIVE_COMPONENT_LAYOUT)
+    self.assertIsNotNone(s2v_mapper.NATIVE_DOWNLOAD_PATTERNS)
+
+    lingbot_cfg = config_lib.initialize(
+        ["x", "src/maxtext/m3/models/lingbot_va/configs/lingbot-va-base.yml"], unittest=True
+    )
+    lingbot_mapper = DIFFUSER_TO_MAXTEXT.from_config(lingbot_cfg)
+    self.assertEqual(set(lingbot_mapper.COMPONENTS), {"transformer", "vae", "text_encoder"})
+    self.assertFalse(lingbot_mapper.supports_scan_layers)
+
+  def test_declarative_rules(self):
+    mapper = DIFFUSER_TO_MAXTEXT(
+        {
+            "supports_scan_layers": False,
+            "component_mappings": {
+                "transformer": {
+                    "extra_linears": {"my_proj": "hf_proj"},
+                    "extra_convs": {"my_conv": "hf_conv"},
+                    "extra_params": {"my_scale": "hf_scale", "my_gamma": ["hf_gamma", "reshape"]},
+                    "extra_indexed_groups": [
+                        {
+                            "count_key": "num_groups",
+                            "default_count": 2,
+                            "linears": {"grp-{i}-fc": "grp.{i}.fc"},
+                            "params": {"grp-{i}-norm": "grp.{i}.norm.weight"},
+                        }
+                    ],
+                }
+            },
+        }
+    )
+    pmap = mapper.param_mapping("transformer", {"num_groups": 2}, scan_layers=False)
+    hooks = mapper.hook_fns("transformer", {"num_groups": 2}, scan_layers=False)
+    self.assertEqual(pmap["my_proj-kernel"], "hf_proj.weight")
+    self.assertEqual(pmap["my_proj-bias"], "hf_proj.bias")
+    self.assertEqual(hooks["my_proj-kernel"].__name__, "transpose")
+    self.assertEqual(pmap["my_conv-kernel"], "hf_conv.weight")
+    self.assertEqual(hooks["my_conv-kernel"].__name__, "conv")
+    self.assertEqual(pmap["my_scale"], "hf_scale")
+    self.assertNotIn("my_scale", hooks)
+    self.assertEqual(pmap["my_gamma"], "hf_gamma")
+    self.assertEqual(hooks["my_gamma"].__name__, "reshape")
+    self.assertEqual(pmap["grp-1-fc-kernel"], "grp.1.fc.weight")
+    self.assertEqual(pmap["grp-0-norm"], "grp.0.norm.weight")
+    with self.assertRaises(ValueError):
+      mapper.param_mapping("transformer", {"num_groups": 2}, scan_layers=True)
 
   @parameterized.named_parameters(
       ("transformer_t2v", "transformer", _TRANSFORMER_CONFIG, False),
@@ -170,9 +231,10 @@ class Wan21ParamMappingTest(parameterized.TestCase):
       ("image_encoder", "image_encoder", _IMAGE_ENCODER_CONFIG, False),
   )
   def test_mapping_covers_model(self, component, config, scan_layers):
+    mapper = DIFFUSER_TO_MAXTEXT()
     target = _abstract_shapes(component, config, scan_layers)
-    mapping = WAN2_1_HF_TO_MAXTEXT.param_mapping(component, config, scan_layers)
-    hooks = WAN2_1_HF_TO_MAXTEXT.hook_fns(component, config, scan_layers)
+    mapping = mapper.param_mapping(component, config, scan_layers)
+    hooks = mapper.hook_fns(component, config, scan_layers)
     # Raises if any model param has no mapping entry.
     keys = validate_and_filter_param_map_keys(mapping.keys(), set(target))
     self.assertLen(keys, len(target))
@@ -192,7 +254,7 @@ class Wan21ParamMappingTest(parameterized.TestCase):
     self.assertLen(set(hf_keys), len(hf_keys), "an HF tensor is mapped twice")
 
   def test_param_dtype(self):
-    dtype = WAN2_1_HF_TO_MAXTEXT.param_dtype
+    dtype = DIFFUSER_TO_MAXTEXT().param_dtype
     self.assertEqual(dtype("transformer", "blocks-0-attn1-query-kernel", "bfloat16"), np.dtype("bfloat16"))
     for key in (
         "blocks-0-norm2-layer_norm-scale",
@@ -244,7 +306,7 @@ class Wan21ParamMappingTest(parameterized.TestCase):
       with self.subTest(name), tempfile.TemporaryDirectory() as repo_dir:
         with open(os.path.join(repo_dir, "model_index.json"), "w", encoding="utf-8") as f:
           json.dump(index, f)
-        self.assertEqual(model_index_components(repo_dir) & set(WAN2_1_HF_TO_MAXTEXT.COMPONENTS), expected[name])
+        self.assertEqual(model_index_components(repo_dir) & set(DIFFUSER_TO_MAXTEXT().COMPONENTS), expected[name])
 
 
 @unittest.skipIf(torch is None, "needs torch (Hugging Face reference UMT5EncoderModel)")
@@ -275,7 +337,7 @@ class UMT5ConversionParityTest(unittest.TestCase):
     with tempfile.TemporaryDirectory() as repo_dir:  # laid out like a diffusers repo's `text_encoder/` folder
       hf_model.save_pretrained(os.path.join(repo_dir, "text_encoder"))
       state, model_config = convert_diffusers_component(
-          repo_dir, "text_encoder", WAN2_1_HF_TO_MAXTEXT, scan_layers=False, weights_dtype=np.float32
+          repo_dir, "text_encoder", DIFFUSER_TO_MAXTEXT(), scan_layers=False, weights_dtype=np.float32
       )
     self.assertEqual(model_config["num_layers"], self._HF_CONFIG["num_layers"])
     self.assertTrue(model_config["is_gated_act"])
@@ -311,7 +373,7 @@ class CLIPConversionParityTest(unittest.TestCase):
     with tempfile.TemporaryDirectory() as repo_dir:
       hf_model.save_pretrained(os.path.join(repo_dir, "image_encoder"))
       state, model_config = convert_diffusers_component(
-          repo_dir, "image_encoder", WAN2_1_HF_TO_MAXTEXT, scan_layers=False, weights_dtype=np.float32
+          repo_dir, "image_encoder", DIFFUSER_TO_MAXTEXT(), scan_layers=False, weights_dtype=np.float32
       )
     self.assertEqual(model_config["num_hidden_layers"], _IMAGE_ENCODER_CONFIG["num_hidden_layers"])
 
@@ -352,7 +414,7 @@ def _convert(hf_model, component):
   with tempfile.TemporaryDirectory() as repo_dir:  # laid out like a diffusers repo's `<component>/` folder
     hf_model.save_pretrained(os.path.join(repo_dir, component))
     return convert_diffusers_component(
-        repo_dir, component, WAN2_1_HF_TO_MAXTEXT, scan_layers=False, weights_dtype=np.float32
+        repo_dir, component, DIFFUSER_TO_MAXTEXT(), scan_layers=False, weights_dtype=np.float32
     )
 
 
