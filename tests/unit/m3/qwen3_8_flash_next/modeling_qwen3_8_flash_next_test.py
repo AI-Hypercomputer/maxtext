@@ -852,6 +852,46 @@ class Qwen3_8GDNTest(_SingleDeviceMeshTestCase):
     _assert_allclose_to_scale(dx_n, dx_s)
     _assert_allclose_to_scale(grads_n.in_proj_qkv.kernel[...], grads_s.in_proj_qkv.kernel[...])
 
+  def test_bf16_gdn_kernels_avoid_l2norm_bf16_roundtrip(self):
+    """Verifies bfloat16 GDN chunked and recurrent kernels keep Q/K L2 normalization in float32."""
+    rng = np.random.default_rng(42)
+    b, s, h, d_k, d_v = 1, 64, 2, 32, 32
+    q_bf16 = jnp.array(rng.standard_normal((b, s, h, d_k)), dtype=jnp.bfloat16)
+    k_bf16 = jnp.array(rng.standard_normal((b, s, h, d_k)), dtype=jnp.bfloat16)
+    v_bf16 = jnp.array(rng.standard_normal((b, s, h, d_v)), dtype=jnp.bfloat16)
+    beta = jnp.array(rng.uniform(0.1, 0.9, size=(b, s, h)), dtype=jnp.float32)
+    g = jnp.array(-rng.uniform(0.01, 0.3, size=(b, s, h)), dtype=jnp.float32)
+
+    _, chunk_state_bf16 = modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule(
+        q_bf16, k_bf16, v_bf16, g, beta, chunk_size=32, output_final_state=True, use_qk_l2norm_in_kernel=True
+    )
+    _, chunk_state_f32 = modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule(
+        q_bf16.astype(jnp.float32),
+        k_bf16.astype(jnp.float32),
+        v_bf16.astype(jnp.float32),
+        g,
+        beta,
+        chunk_size=32,
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=True,
+    )
+    _, rec_state_bf16 = modeling_qwen3_8_flash_next.jax_recurrent_gated_delta_rule(
+        q_bf16, k_bf16, v_bf16, g, beta, output_final_state=True, use_qk_l2norm_in_kernel=True
+    )
+    _, rec_state_f32 = modeling_qwen3_8_flash_next.jax_recurrent_gated_delta_rule(
+        q_bf16.astype(jnp.float32),
+        k_bf16.astype(jnp.float32),
+        v_bf16.astype(jnp.float32),
+        g,
+        beta,
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=True,
+    )
+    assert chunk_state_bf16 is not None and chunk_state_f32 is not None
+    assert rec_state_bf16 is not None and rec_state_f32 is not None
+    np.testing.assert_allclose(np.asarray(chunk_state_bf16), np.asarray(chunk_state_f32), rtol=0.0, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(rec_state_bf16), np.asarray(rec_state_f32), rtol=0.0, atol=1e-6)
+
 
 # =================================================================================================
 # Gated DeltaNet recurrence numerics

@@ -2528,10 +2528,10 @@ def dot_product_attention(
 
 
 def _l2norm_f32(x: jax.Array, dim: int = -1, eps: float = 1e-6) -> jax.Array:
-  """L2 normalization computed in float32, preserving input dtype."""
+  """L2 normalization computed and returned in float32."""
   x_f32 = x.astype(jnp.float32)
   inv_norm = jax.lax.rsqrt(jnp.sum(x_f32 * x_f32, axis=dim, keepdims=True) + eps)
-  return (x_f32 * inv_norm).astype(x.dtype)
+  return x_f32 * inv_norm
 
 
 def _block_doubling_unit_lower_inverse_impl(s_mat: jax.Array, chunk_size: int) -> jax.Array:
@@ -2681,10 +2681,9 @@ def _gdn_chunk_inputs(
     valid_tok = segment_ids != 0
     query, key, value = (jnp.where(valid_tok[:, :, None, None], x, 0.0) for x in (query, key, value))
     beta, g = (jnp.where(valid_tok[:, :, None], x, 0.0) for x in (beta, g))
+  query, key, value, beta, g = (jnp.swapaxes(x.astype(jnp.float32), 1, 2) for x in (query, key, value, beta, g))
   if use_qk_l2norm_in_kernel:
     query, key = _l2norm_f32(query, dim=-1, eps=1e-6), _l2norm_f32(key, dim=-1, eps=1e-6)
-
-  query, key, value, beta, g = (jnp.swapaxes(x.astype(jnp.float32), 1, 2) for x in (query, key, value, beta, g))
   b, h_k, s, d_k = key.shape
   if query.shape[1] != h_k:
     raise ValueError(f"Expected query heads ({query.shape[1]}) to match key heads ({h_k}).")

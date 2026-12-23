@@ -1711,6 +1711,33 @@ def test_gated_delta_net_relabels_segment_gaps_non_cp_and_cp():
     np.testing.assert_array_equal(np.asarray(out_exp[:, :, 0, 0], dtype=np.int32), expected_gap)
 
 
+def test_gdn_chunk_inputs_avoids_bf16_l2norm_roundtrip():
+  """Verifies GDN Q/K L2 normalization stays in float32 without truncating back to bfloat16."""
+  rng = np.random.default_rng(0)
+  b, s, h, d = 1, 16, 2, 32
+  q_bf16 = jnp.array(rng.standard_normal((b, s, h, d)), dtype=jnp.bfloat16)
+  k_bf16 = jnp.array(rng.standard_normal((b, s, h, d)), dtype=jnp.bfloat16)
+  v_bf16 = jnp.array(rng.standard_normal((b, s, h, d)), dtype=jnp.bfloat16)
+  g_f32 = jnp.array(-rng.uniform(0.01, 0.2, size=(b, s, h)), dtype=jnp.float32)
+  beta_f32 = jnp.array(rng.uniform(0.1, 0.9, size=(b, s, h)), dtype=jnp.float32)
+
+  (q_from_bf16, k_from_bf16, *_), _ = kernels.gdn_chunk_inputs(
+      q_bf16, k_bf16, v_bf16, g_f32, beta_f32, chunk_size=16, use_qk_l2norm_in_kernel=True, chunk_inverse="block_doubling"
+  )
+  (q_from_f32, k_from_f32, *_), _ = kernels.gdn_chunk_inputs(
+      q_bf16.astype(jnp.float32),
+      k_bf16.astype(jnp.float32),
+      v_bf16.astype(jnp.float32),
+      g_f32,
+      beta_f32,
+      chunk_size=16,
+      use_qk_l2norm_in_kernel=True,
+      chunk_inverse="block_doubling",
+  )
+  np.testing.assert_allclose(np.asarray(q_from_bf16), np.asarray(q_from_f32), rtol=0.0, atol=1e-6)
+  np.testing.assert_allclose(np.asarray(k_from_bf16), np.asarray(k_from_f32), rtol=0.0, atol=1e-6)
+
+
 if __name__ == "__main__":
   import os  # pylint: disable=import-outside-toplevel
   from absl import app  # pylint: disable=import-outside-toplevel
