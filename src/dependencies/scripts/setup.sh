@@ -360,6 +360,10 @@ if [[ $MODE == "nightly" ]]; then
     python3 -m uv pip show jaxlib && python3 -m uv pip uninstall jaxlib
     python3 -m uv pip show libtpu && python3 -m uv pip uninstall libtpu
 
+    # JAX nightly can need a newer NumPy than the requirements install, and --pre below would then upgrade NumPy to a
+    # pre-release (TensorFlow 2.20 can't be imported with NumPy 2.6.0rc1). Upgrade NumPy to its latest release first.
+    python3 -m uv pip install -U numpy
+
     if [[ $DEVICE == "tpu" ]]; then
         if [[ -n "$JAX_VERSION" ]]; then
             echo -e "\nInstalling jax-nightly, jaxlib-nightly ${JAX_VERSION}"
