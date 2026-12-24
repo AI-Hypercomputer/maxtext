@@ -798,38 +798,79 @@ class LingBotVATransformerBlock(nnx.Module):
     hidden_states = checkpoint_name(hidden_states, "hidden_states")
     # temb: (B, L_or_F, 6, C); adaln_scale_shift_table: (1, 6, C) -> (B, L_or_F, 6, C).
     # Computing the fp32 AdaLN table per frame (F << L) avoids materializing a giant (B, L, 6, C) fp32 tensor
-    # in every layer. Packed mode (`packed_layout = (l_f, v_spatial, a_spatial, tail_pad)`) expands per-frame
-    # modulation via pure split/broadcast/concat (zero lax.gather / lax.scatter_add in XLA TPU lowering).
+    # in every layer. In packed mode (`packed_layout = (l_f, v_spatial, a_spatial, tail_pad)`), apply per-frame
+    # modulation directly on `(B, l_f, spatial, C)` slices via pure `(B, l_f, 1, C)` broadcast so XLA neither
+    # lowers `lax.gather`/`scatter_add` nor hoists materialized `(B, l_f, v_sp + a_sp, C)` fp32 modulation
+    # buffers across all 30 unrolled layers.
     table = self.adaln_scale_shift_table[...][None, :, :, :] + temb.astype(jnp.float32)
 
     def _mod(i: int) -> jax.Array:
       t = table[:, :, i, :]
-      if packed_layout is not None:
-        l_f, v_sp, a_sp, tail_pad = packed_layout
-        b, _, c = t.shape
-        t_cv, t_ca, t_nv, t_na = jnp.split(t[:, : 4 * l_f, :], 4, axis=1)
-        clean_m = jnp.concatenate(
-            [
-                jnp.broadcast_to(t_cv[:, :, None, :], (b, l_f, v_sp, c)),
-                jnp.broadcast_to(t_ca[:, :, None, :], (b, l_f, a_sp, c)),
-            ],
-            axis=2,
-        ).reshape(b, l_f * (v_sp + a_sp), c)
-        noisy_m = jnp.concatenate(
-            [
-                jnp.broadcast_to(t_nv[:, :, None, :], (b, l_f, v_sp, c)),
-                jnp.broadcast_to(t_na[:, :, None, :], (b, l_f, a_sp, c)),
-            ],
-            axis=2,
-        ).reshape(b, l_f * (v_sp + a_sp), c)
-        out = jnp.concatenate([clean_m, noisy_m], axis=1)
-        if tail_pad > 0:
-          out = jnp.pad(out, ((0, 0), (0, tail_pad), (0, 0)))
-        return out
       return t[:, frame_token_idx, :] if frame_token_idx is not None else t
 
+    def _apply_shift_scale(x: jax.Array, shift_i: int, scale_i: int) -> jax.Array:
+      if packed_layout is None:
+        return x * (1.0 + _mod(scale_i)) + _mod(shift_i)
+      l_f, v_sp, a_sp, tail_pad = packed_layout
+      b, _, c = x.shape
+      hpf = v_sp + a_sp
+      half = l_f * hpf
+      sh_cv, sh_ca, sh_nv, sh_na = jnp.split(table[:, : 4 * l_f, shift_i, :], 4, axis=1)
+      sc_cv, sc_ca, sc_nv, sc_na = jnp.split(table[:, : 4 * l_f, scale_i, :], 4, axis=1)
+      xc = x[:, :half, :].reshape(b, l_f, hpf, c)
+      xn = x[:, half : 2 * half, :].reshape(b, l_f, hpf, c)
+      oc = jnp.concatenate(
+          [
+              xc[:, :, :v_sp, :] * (1.0 + sc_cv[:, :, None, :]) + sh_cv[:, :, None, :],
+              xc[:, :, v_sp:, :] * (1.0 + sc_ca[:, :, None, :]) + sh_ca[:, :, None, :],
+          ],
+          axis=2,
+      ).reshape(b, half, c)
+      on = jnp.concatenate(
+          [
+              xn[:, :, :v_sp, :] * (1.0 + sc_nv[:, :, None, :]) + sh_nv[:, :, None, :],
+              xn[:, :, v_sp:, :] * (1.0 + sc_na[:, :, None, :]) + sh_na[:, :, None, :],
+          ],
+          axis=2,
+      ).reshape(b, half, c)
+      out = jnp.concatenate([oc, on], axis=1)
+      if tail_pad > 0:
+        out = jnp.concatenate([out, x[:, 2 * half :, :]], axis=1)
+      return out
+
+    def _apply_gate_residual(residual: jax.Array, x: jax.Array, gate_i: int) -> jax.Array:
+      if packed_layout is None:
+        return residual + x * _mod(gate_i)
+      l_f, v_sp, a_sp, tail_pad = packed_layout
+      b, _, c = x.shape
+      hpf = v_sp + a_sp
+      half = l_f * hpf
+      g_cv, g_ca, g_nv, g_na = jnp.split(table[:, : 4 * l_f, gate_i, :], 4, axis=1)
+      rc = residual[:, :half, :].reshape(b, l_f, hpf, c)
+      rn = residual[:, half : 2 * half, :].reshape(b, l_f, hpf, c)
+      xc = x[:, :half, :].reshape(b, l_f, hpf, c)
+      xn = x[:, half : 2 * half, :].reshape(b, l_f, hpf, c)
+      oc = jnp.concatenate(
+          [
+              rc[:, :, :v_sp, :] + xc[:, :, :v_sp, :] * g_cv[:, :, None, :],
+              rc[:, :, v_sp:, :] + xc[:, :, v_sp:, :] * g_ca[:, :, None, :],
+          ],
+          axis=2,
+      ).reshape(b, half, c)
+      on = jnp.concatenate(
+          [
+              rn[:, :, :v_sp, :] + xn[:, :, :v_sp, :] * g_nv[:, :, None, :],
+              rn[:, :, v_sp:, :] + xn[:, :, v_sp:, :] * g_na[:, :, None, :],
+          ],
+          axis=2,
+      ).reshape(b, half, c)
+      out = jnp.concatenate([oc, on], axis=1)
+      if tail_pad > 0:
+        out = jnp.concatenate([out, residual[:, 2 * half :, :]], axis=1)
+      return out
+
     # 1. Self-attention
-    norm_h = (self.norm1(hidden_states.astype(jnp.float32)) * (1.0 + _mod(1)) + _mod(0)).astype(hidden_states.dtype)
+    norm_h = _apply_shift_scale(self.norm1(hidden_states.astype(jnp.float32)), 0, 1).astype(hidden_states.dtype)
     attn_out, new_k_cache, new_v_cache = self.attn1(
         norm_h,
         norm_h,
@@ -844,7 +885,7 @@ class LingBotVATransformerBlock(nnx.Module):
         splash_segment_ids=splash_segment_ids,
         dynamic_mask_pair=dynamic_sa_mask_pair,
     )
-    hidden_states = (hidden_states.astype(jnp.float32) + attn_out.astype(jnp.float32) * _mod(2)).astype(
+    hidden_states = _apply_gate_residual(hidden_states.astype(jnp.float32), attn_out.astype(jnp.float32), 2).astype(
         hidden_states.dtype
     )
 
@@ -861,9 +902,11 @@ class LingBotVATransformerBlock(nnx.Module):
     hidden_states = hidden_states + cross_out
 
     # 3. Feed-forward
-    norm_h = (self.norm3(hidden_states.astype(jnp.float32)) * (1.0 + _mod(4)) + _mod(3)).astype(hidden_states.dtype)
+    norm_h = _apply_shift_scale(self.norm3(hidden_states.astype(jnp.float32)), 3, 4).astype(hidden_states.dtype)
     ff_out = checkpoint_name(self.ffn(norm_h, deterministic=True), "ffn_activation")
-    hidden_states = (hidden_states.astype(jnp.float32) + ff_out.astype(jnp.float32) * _mod(5)).astype(hidden_states.dtype)
+    hidden_states = _apply_gate_residual(hidden_states.astype(jnp.float32), ff_out.astype(jnp.float32), 5).astype(
+        hidden_states.dtype
+    )
     return hidden_states, new_k_cache, new_v_cache
 
 
