@@ -59,10 +59,15 @@ def _deferred_norm_unavailable_reason(config: Any, mesh: Any) -> str | None:
   if getattr(config, "decoder_block", None) not in (
       DecoderBlockType.QWEN3,
       DecoderBlockType.QWEN3_MOE,
+      DecoderBlockType.DEEPSEEK4,
       "qwen3",
       "qwen3_moe",
+      "deepseek4",
   ):
-    return f"decoder_block={getattr(config, 'decoder_block', None)!r} (supported decoder blocks: qwen3, qwen3_moe)"
+    return (
+        f"decoder_block={getattr(config, 'decoder_block', None)!r}"
+        " (supported decoder blocks: qwen3, qwen3_moe, deepseek4)"
+    )
   if getattr(config, "shard_mode", ShardMode.AUTO) != ShardMode.AUTO:
     return "shard_mode != auto"
   return None
@@ -77,28 +82,51 @@ def _warn_deferred_norm_unavailable(reason: str) -> None:
   )
 
 
-def get_deferred_norm_psum_axes(config: Any, mesh: Any) -> tuple[str, ...]:
+def _resolve_deferred_norm_specs(mesh: Any, rules: Any):
+  """Resolves normalized scale and `(batch, seq, embed)` mesh axis specs under `rules`."""
+  norm_axes = maxtext_sharding.logical_to_mesh_axes(("norm",), mesh, rules=rules)
+  act_axes = maxtext_sharding.logical_to_mesh_axes(
+      ("activation_batch", "activation_norm_length", "activation_embed"), mesh, rules=rules
+  )
+  parts = tuple(act_axes) + (None,) * max(0, 3 - len(act_axes))
+  return norm_axes, parts[:3]
+
+
+def get_deferred_norm_psum_axes(config: Any, mesh: Any, input_shape: tuple[int, ...] | None = None) -> tuple[str, ...]:
   """Returns batch/FSDP mesh axes for deferred post-scan RMSNorm scale all-reduces, or `()` when disabled.
 
-  When `defer_norm_grad_allreduce` is set but the deferral cannot apply, a warning is logged once per
-  reason and `()` is returned so callers fall back to the standard path.
+  When `input_shape` is given, also checks that active `logical_axis_rules` and divisible `(batch, seq)`
+  dimensions support the deferred sharding layout. Logs once per reason and returns `()` on fallback.
   """
   if not getattr(config, "defer_norm_grad_allreduce", False):
     return ()
   reason = _deferred_norm_unavailable_reason(config, mesh)
   if reason is None:
-    rules = maxtext_sharding.get_logical_axis_rules() or getattr(config, "logical_axis_rules", None)
-    norm_axes = maxtext_sharding.logical_to_mesh_axes(("norm",), mesh, rules=rules)
-    act_axes = maxtext_sharding.logical_to_mesh_axes(
-        ("activation_batch", "activation_norm_length", "activation_embed"), mesh, rules=rules
-    )
-    if (norm_axes and norm_axes[0] is not None) or (len(act_axes) >= 3 and act_axes[2] is not None):
-      reason = "the norm scale or the embedding activations are sharded"
+    active_rules = maxtext_sharding.get_logical_axis_rules()
+    # Runtime callers pass `input_shape` and require live `logical_axis_rules` just like `RMSNorm.__call__`.
+    rules = active_rules if input_shape is not None else (active_rules or getattr(config, "logical_axis_rules", None))
+    if not rules:
+      reason = "no active logical_axis_rules"
+    elif input_shape is not None and len(input_shape) < 2:
+      reason = f"activation rank < 2 (got shape={tuple(input_shape)})"
     else:
-      axes = _flatten_active_mesh_axes(tuple(act_axes[:2]), mesh)
-      if axes:
-        return axes
-      reason = "no batch or sequence mesh axis spans more than one device"
+      norm_axes, parts = _resolve_deferred_norm_specs(mesh, rules)
+      if (norm_axes and norm_axes[0] is not None) or parts[2] is not None:
+        reason = "the norm scale or the embedding activations are sharded"
+      else:
+        if input_shape is not None:
+          batch_seq_pspec = jax.sharding.PartitionSpec(parts[0], parts[1])
+          batch_seq_shape = tuple(input_shape[:2])
+          if (
+              maxtext_sharding.adjust_pspec_for_indivisible_shapes(batch_seq_pspec, batch_seq_shape, mesh)
+              != batch_seq_pspec
+          ):
+            reason = f"microbatch (batch, seq)={batch_seq_shape} is not divisible by {batch_seq_pspec}"
+        if reason is None:
+          axes = _flatten_active_mesh_axes(parts[:2], mesh)
+          if axes:
+            return axes
+          reason = "no batch or sequence mesh axis spans more than one device"
   _warn_deferred_norm_unavailable(reason)
   return ()
 
@@ -313,16 +341,11 @@ class RMSNorm(nnx.Module):
             "defer_scale_grad_allreduce requires 3D inputs, ShardMode.AUTO, scale_offset==0.0, and out_sharding is None"
         )
       rules = maxtext_sharding.get_logical_axis_rules()
-      norm_axes = maxtext_sharding.logical_to_mesh_axes(("norm",), self.mesh, rules=rules) if rules else ()
-      act_axes = (
-          maxtext_sharding.logical_to_mesh_axes(
-              ("activation_batch", "activation_norm_length", "activation_embed"), self.mesh, rules=rules
-          )
-          if rules
-          else ()
-      )
-      parts = tuple(act_axes) + (None,) * max(0, 3 - len(act_axes))
-      y_pspec = jax.sharding.PartitionSpec(*parts[:3])
+      if rules:
+        norm_axes, parts = _resolve_deferred_norm_specs(self.mesh, rules)
+      else:
+        norm_axes, parts = (), (None, None, None)
+      y_pspec = jax.sharding.PartitionSpec(*parts)
       if (
           not rules
           or (norm_axes and norm_axes[0] is not None)

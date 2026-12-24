@@ -167,6 +167,7 @@ class DeepSeekGenericLayer(nnx.Module):
         weight_dtype=self.config.weight_dtype,
         kernel_axes=("norm",),
         epsilon=self.config.normalization_layer_epsilon,
+        mesh=self.mesh,
         rngs=rngs,
     )
 
@@ -176,6 +177,7 @@ class DeepSeekGenericLayer(nnx.Module):
         weight_dtype=self.config.weight_dtype,
         kernel_axes=("norm",),
         epsilon=self.config.normalization_layer_epsilon,
+        mesh=self.mesh,
         rngs=rngs,
     )
 
@@ -416,8 +418,9 @@ class DeepSeekGenericLayer(nnx.Module):
           layer_idx=layer_idx,
       )
       intermediate_inputs = inputs + attention_lnx
-    # Normalization
-    hidden_states = self.post_attention_norm_op(intermediate_inputs)
+    # When Manifold-Constrained Hyper-Connections (is_mhc_enabled) are active,
+    # mhc_mlp applies post_attention_norm_op after mixing the streams to 3D.
+    hidden_states = intermediate_inputs if self.is_mhc_enabled else self.post_attention_norm_op(intermediate_inputs)
     return hidden_states, intermediate_inputs, new_indexer_state
 
   def self_attention_with_norm_op(
