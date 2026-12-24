@@ -11806,10 +11806,6 @@ class MaxTextConfig(
               f"The number of decoder layers ({self.num_decoder_layers}) must be divisible by "
               f"(num_diloco_fragments - 1) ({num_transformer_fragments}) when enable_streaming_diloco is True."
           )
-      if self.diloco_bucketize_non_scanned and self.shard_optimizer_over_data:
-        # train_compile.py derives the outer param shardings after the Zero-1 overlay, the runtime path before it,
-        # so the bucket split axes could differ between AOT and training.
-        raise ValueError("diloco_bucketize_non_scanned does not support shard_optimizer_over_data (Zero-1).")
 
     # Gemma 4 small (E2B / E4B) uses per-layer KV sharing, which is incompatible with scanned layers.
     if self.model_name in ("gemma4-e2b", "gemma4-e4b") and self.scan_layers:

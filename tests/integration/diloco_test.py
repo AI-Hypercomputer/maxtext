@@ -490,20 +490,23 @@ class DiLoCoTest(unittest.TestCase):
           ]
       )
 
-  def test_bucketize_non_scanned_rejects_zero1(self):
-    with self.assertRaisesRegex(ValueError, "diloco_bucketize_non_scanned does not support shard_optimizer_over_data"):
-      initialize_pydantic(
-          [
-              "",
-              get_test_config_path(),
-              "enable_diloco=true",
-              "enable_streaming_diloco=true",
-              "num_diloco_fragments=3",
-              "base_num_decoder_layers=2",
-              "diloco_bucketize_non_scanned=true",
-              "shard_optimizer_over_data=true",
-          ]
-      )
+  def test_bucketize_non_scanned_allows_zero1(self):
+    config = initialize_pydantic(
+        [
+            "",
+            get_test_config_path(),
+            "enable_diloco=true",
+            "enable_streaming_diloco=true",
+            "num_diloco_fragments=3",
+            "base_num_decoder_layers=2",
+            "diloco_bucketize_non_scanned=true",
+            "shard_optimizer_over_data=true",
+            "ici_fsdp_parallelism=1",
+            "ici_data_parallelism=2",
+        ]
+    )
+    self.assertTrue(config.shard_optimizer_over_data)
+    self.assertTrue(config.diloco_bucketize_non_scanned)
 
   def test_streaming_diloco_logs_the_effective_sync_period(self):
     args = [
