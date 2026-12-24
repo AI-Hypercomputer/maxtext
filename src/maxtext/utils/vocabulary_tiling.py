@@ -157,19 +157,35 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
   # custom_vjp + lax.scan boundary, which fails for tied embeddings.
   graphdef, head_params, other_params, rest = nnx.split(model, _make_output_head_param_filter(model), nnx.Param, ...)
 
+  head_physical_spec = None
+  logits_dot_in_fp32 = bool(getattr(config, "logits_dot_in_fp32", False))
+  cfg_dt = getattr(config, "dtype", None)
+  compute_dt = None if logits_dot_in_fp32 else (jnp.dtype(cfg_dt) if cfg_dt is not None else hidden_states.dtype)
   if config.vocab_tiling_ag_once:
-    # all gather the output head over the embed-sharding axes; doing it before
-    # the custom_vjp lets the backward reuse the gathered table instead of
-    # re-gathering it for every chunk
+    # Target replicated physical spec over embed-sharding axes; applied inside the
+    # custom_vjp after casting 2D+ head kernels to compute dtype (unless
+    # logits_dot_in_fp32 is set), while 1D norm scales stay in their original dtype
+    # and grad_head accumulates in fp32 for lossless Reduce-Scatter.
     head_physical_spec = get_physical_spec_without_axes(
         nnx.get_partition_spec(head_params),
         model.mesh,
         FSDP_MESH_AXES + ("context", "context_usp_ulysses", "expert"),
         get_logical_axis_rules(),
     )
-    head_params = maybe_shard_with_name(head_params, head_physical_spec, shard_mode=config.shard_mode)
 
   head_dtypes = jax.tree_util.tree_map(lambda x: x.dtype, head_params)
+
+  def _cast_head_leaf(leaf):
+    if compute_dt is None or getattr(leaf, "ndim", 0) < 2:
+      return leaf
+    return leaf.astype(compute_dt)
+
+  def _gather_head_compute_dtype(raw_head_params):
+    """Casts 2D+ output-head kernels to compute dtype before all-gathering once."""
+    if head_physical_spec is None:
+      return raw_head_params
+    casted = jax.tree_util.tree_map(_cast_head_leaf, raw_head_params)
+    return maybe_shard_with_name(casted, head_physical_spec, shard_mode=config.shard_mode)
 
   def _logits_for_chunk(chunk_head_params, chunk_other_params, chunk_rest, hidden_chunk):
     local_model = nnx.merge(graphdef, chunk_head_params, chunk_other_params, chunk_rest, copy=True)
@@ -333,6 +349,7 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
       labels,
       segmentation,
   ):
+    eff_head_params = _gather_head_compute_dtype(chunk_head_params)
     reshaped_hidden_states, reshaped_labels, reshaped_segmentation, _, _, _ = _prepare_chunks(
         hidden_states, labels, segmentation
     )
@@ -345,7 +362,7 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
       segmentation_chunk = _maybe_shard_with_name(segmentation_chunk, chunked_data_spec)
 
       masked_xent, masked_z_loss = _single_chunk_loss_fn(
-          chunk_head_params,
+          eff_head_params,
           chunk_other_params,
           chunk_rest,
           hidden_chunk,
@@ -370,6 +387,7 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
       labels,
       segmentation,
   ):
+    eff_head_params = _gather_head_compute_dtype(chunk_head_params)
     (
         reshaped_hidden_states,
         reshaped_labels,
@@ -392,7 +410,7 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
       )
       (masked_xent, masked_z_loss), (grad_head_update, grad_hidden_chunk) = jax.value_and_grad(
           loss_fn_for_vg, argnums=(0, 1), has_aux=True
-      )(chunk_head_params, hidden_chunk)
+      )(eff_head_params, hidden_chunk)
       grad_hidden_chunk = _maybe_shard_with_name(grad_hidden_chunk, chunked_hidden_spec)
       grad_head_acc = jax.tree_util.tree_map(
           lambda acc, update: acc + update.astype(jnp.float32), grad_head_acc, grad_head_update
@@ -402,7 +420,7 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
 
     # Accumulate loss, z_loss, and unnormalized head gradients in fp32 across chunks before
     # scaling by loss_cotangent (1 / total_weights) in _chunked_cross_entropy_loss_bwd.
-    initial_grad_head = jax.tree_util.tree_map(lambda p: jnp.zeros_like(p, dtype=jnp.float32), chunk_head_params)
+    initial_grad_head = jax.tree_util.tree_map(lambda p: jnp.zeros_like(p, dtype=jnp.float32), eff_head_params)
     initial_acc = (jnp.zeros((), dtype=jnp.float32), jnp.zeros((), dtype=jnp.float32), initial_grad_head)
     (total_loss, total_z_loss, grad_head), grad_reshaped_hidden_states = jax.lax.scan(
         _fwd_and_bwd_scan_body,
