@@ -18,10 +18,19 @@ name: 'Close stale PRs'
 on:
   schedule:
     - cron: '0 16 * * *'
+  # Allow manual runs from the Actions tab, e.g. to drain the stale PR backlog without waiting for the schedule.
+  workflow_dispatch:
+
+# Queue a manual run behind an in-progress run (and vice versa) so two runs never comment on or close the same PR twice.
+concurrency:
+  group: stale-pr-cleanup
+  cancel-in-progress: false
 
 jobs:
   stale:
     runs-on: ubuntu-latest
+    # A run takes about 0.6 s per GitHub API call, so the full 1000-call budget needs about 10 minutes.
+    timeout-minutes: 15
     permissions:
       actions: write
       issues: write
@@ -40,6 +49,14 @@ jobs:
           stale-pr-label: 'stale'
           # This is true by default, adding just to be explicit
           remove-stale-when-updated: true
+          # The default budget of 30 GitHub API calls per run covers only the newest open PRs. Progress across runs
+          # is kept in the Actions cache, which can be evicted before the next run when the repo cache is full, so
+          # the oldest stale PRs were never reached. Allow enough calls to go through all open PRs in one run.
+          operations-per-run: 1000
+          # Process the least recently updated PRs first, so stale PRs that are due to close are handled first
+          # even if a run stops early.
+          sort-by: 'updated'
+          ascending: true
           # The comment to post when marking a PR as stale.
           stale-pr-message: >
             This PR has been automatically marked as stale because it has not had
