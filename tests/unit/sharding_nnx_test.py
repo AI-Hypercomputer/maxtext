@@ -526,6 +526,42 @@ class TruncateOutShardingTest(unittest.TestCase):
     self.assertEqual(truncated.partitions, ("model", None))
     self.assertEqual(truncated.reduced, frozenset({"data"}))
 
+  def test_apply_m3_default_named_sharding_keeps_stacked_1d_norm_replicated(self):
+    mesh = jax.sharding.AbstractMesh((4,), ("fsdp",))
+
+    def _make_var(shape, out_spec):
+      var = nnx.Param(jax.ShapeDtypeStruct(shape, jnp.float32))
+      var.set_metadata(out_sharding=out_spec)
+      return var
+
+    def _make_sharding(ndim):
+      return nnx.Param(NamedSharding(mesh, PartitionSpec(*([None] * ndim))))
+
+    abs_state = {
+        "decoder": {
+            "cycles": {"norm": _make_var((4, 16), PartitionSpec(None, None))},
+            "super_block": {"norm": _make_var((4, 16), PartitionSpec(None, None))},
+            "vmap_norm": _make_var((4, 16), PartitionSpec(None)),
+            "weight_2d": _make_var((16, 32), PartitionSpec(None, None)),
+            "vmap_3d": _make_var((8, 16, 32), PartitionSpec(None, None, None)),
+        }
+    }
+    sharding_state = {
+        "decoder": {
+            "cycles": {"norm": _make_sharding(2)},
+            "super_block": {"norm": _make_sharding(2)},
+            "vmap_norm": _make_sharding(2),
+            "weight_2d": _make_sharding(2),
+            "vmap_3d": _make_sharding(3),
+        }
+    }
+    out = sharding.apply_m3_default_named_sharding(abs_state, sharding_state, mesh)
+    self.assertEqual(out["decoder"]["cycles"]["norm"].get_value().spec, PartitionSpec(None, None))
+    self.assertEqual(out["decoder"]["super_block"]["norm"].get_value().spec, PartitionSpec(None, None))
+    self.assertEqual(out["decoder"]["vmap_norm"].get_value().spec, PartitionSpec(None, None))
+    self.assertEqual(out["decoder"]["weight_2d"].get_value().spec, PartitionSpec(None, "fsdp"))
+    self.assertEqual(out["decoder"]["vmap_3d"].get_value().spec, PartitionSpec(None, "fsdp", None))
+
 
 if __name__ == "__main__":
   unittest.main()
