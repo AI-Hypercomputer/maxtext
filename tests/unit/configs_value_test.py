@@ -2549,7 +2549,13 @@ class ConfigTest(absltest.TestCase):
       )
     # FP8 quantization asserts `gradient_accumulation_steps == 1` at train time, so a bound that may grow the steps on
     # a later resize is rejected up front, even with every device live.
-    for quantization in ("fp8", "nanoo_fp8", "fp8_gpu", "te_fp8_delayedscaling"):
+    for quantization in (
+        "fp8",
+        "nanoo_fp8",
+        "fp8_gpu",
+        "fp8_nanoo",
+        "te_fp8_delayedscaling",
+    ):
       with self.subTest(quantization=quantization):
         with self.assertRaisesRegex(
             (ValueError, pydantic.ValidationError), "may change `gradient_accumulation_steps`.*FP8 quantization"
@@ -2619,6 +2625,15 @@ class ConfigTest(absltest.TestCase):
         (ValueError, pydantic.ValidationError), "constant_grad_accum.*may change `gradient_accumulation_steps`"
     ):
       self._elastic_config(*keep, "per_device_batch_size=5", "use_tunix_gradient_accumulation=true", num_live_devices=20)
+    for quantization in ("fp8", "fp8_e4m3", "fp8_e5m2", "fp8_full"):
+      with self.subTest(quantization=quantization):
+        self._elastic_config(
+            *keep,
+            "per_device_batch_size=5",
+            f"quantization={quantization}",
+            "use_qwix_quantization=true",
+            num_live_devices=20,
+        )
     with self.assertRaisesRegex(
         (ValueError, pydantic.ValidationError), "may change `gradient_accumulation_steps`.*FP8 quantization"
     ):
