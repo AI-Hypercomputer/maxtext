@@ -753,6 +753,7 @@ function niceStep(max,target){
 }
 
 function renderTimeline(preserveScrollLeft,forcedYmax,prevYmax){
+  if(TL_SCROLL_TIMER){clearTimeout(TL_SCROLL_TIMER);TL_SCROLL_TIMER=null}
   const host=$('#timeline');
   const keepScroll=typeof preserveScrollLeft==='number'?preserveScrollLeft:null;
   const hostW=host.clientWidth||CHART_BOX;
@@ -773,7 +774,7 @@ function renderTimeline(preserveScrollLeft,forcedYmax,prevYmax){
   // The chart draws the merged PRs inside the selected date range (newest-first, like COMMITS).
   const win=getWindows(),LIST=win.current;
   if(TL_ZOOM&&(TL_ZOOM.b>LIST.length-1||TL_ZOOM.a>=TL_ZOOM.b))TL_ZOOM=null;
-  if(!LIST.length){host.innerHTML=`<div style="font-size:13px;color:var(--ink2);padding:8px 0">No merged pull requests fall inside this date range.</div>`;const zb0=$('#tl-zoombar');if(zb0)zb0.innerHTML='';return}
+  if(!LIST.length){host.onscroll=null;host.innerHTML=`<div style="font-size:13px;color:var(--ink2);padding:8px 0">No merged pull requests fall inside this date range.</div>`;const zb0=$('#tl-zoombar');if(zb0)zb0.innerHTML='';return}
   // Every wall clock once, for the whole store: the bars, the median line and the flags all read these.
   const pos=new Map(COMMITS.map((c,i)=>[c,i]));
   const allW=COMMITS.map(c=>wallClock(c,HW));
@@ -882,17 +883,18 @@ function renderTimeline(preserveScrollLeft,forcedYmax,prevYmax){
         const dTotal=dq+ds+dr;
         if(dTotal<=0&&wc.build<=0.5)return;  // nothing at all to draw for this lane
         let cy=0;
+        const drawSeg=(seg,attrs)=>{
+          const yTop=py(cy+seg),yBot=py(cy),h=yBot-yTop;
+          if(h>0)el('rect',{x:dx,y:yTop,width:subW,height:h,...attrs});
+          cy+=seg;
+        };
         // Build package segment at the base of every lane (the run starts with it)
         if(wc.build>0.5){
-          const h=wc.build/ymax*(H-B-TP);
-          el('rect',{x:dx,y:py(cy+wc.build),width:subW,height:h,fill:'var(--bld)',opacity:0.85,'data-pr':c.hash,'data-cat':cat,'data-seg':'build','data-mins':wc.build.toFixed(2)});
-          cy+=wc.build;
+          drawSeg(wc.build,{fill:'var(--bld)',opacity:0.85,'data-pr':c.hash,'data-cat':cat,'data-seg':'build','data-mins':wc.build.toFixed(2)});
         }
         // Queue segment (gray)
         if(dq>0){
-          const h=dq/ymax*(H-B-TP);
-          el('rect',{x:dx,y:py(cy+dq),width:subW,height:h,fill:'var(--q)',opacity:0.7,'data-pr':c.hash,'data-cat':cat,'data-seg':'queue','data-mins':dq.toFixed(2)});
-          cy+=dq;
+          drawSeg(dq,{fill:'var(--q)',opacity:0.7,'data-pr':c.hash,'data-cat':cat,'data-seg':'queue','data-mins':dq.toFixed(2)});
         }
         // Setup split: image pull first, then environment setup (two shades of the build purple)
         // One setup block unless a step template says how it divides. dEnv falls to zero and
@@ -900,20 +902,14 @@ function renderTimeline(preserveScrollLeft,forcedYmax,prevYmax){
         const dImg=stepsKnown()?ds*(DOCKER_FRAC[cat]||0.5):ds;
         const dEnv=ds-dImg;
         if(dImg>0.3){
-          const h=dImg/ymax*(H-B-TP);
-          el('rect',{x:dx,y:py(cy+dImg),width:subW,height:h,fill:'var(--bld)',opacity:0.55,'data-pr':c.hash,'data-cat':cat,'data-seg':'img','data-mins':dImg.toFixed(2)});
-          cy+=dImg;
+          drawSeg(dImg,{fill:'var(--bld)',opacity:0.55,'data-pr':c.hash,'data-cat':cat,'data-seg':'img','data-mins':dImg.toFixed(2)});
         }
         if(dEnv>0.3){
-          const h=dEnv/ymax*(H-B-TP);
-          el('rect',{x:dx,y:py(cy+dEnv),width:subW,height:h,fill:'var(--bld)',opacity:0.28,'data-pr':c.hash,'data-cat':cat,'data-seg':'env','data-mins':dEnv.toFixed(2)});
-          cy+=dEnv;
+          drawSeg(dEnv,{fill:'var(--bld)',opacity:0.28,'data-pr':c.hash,'data-cat':cat,'data-seg':'env','data-mins':dEnv.toFixed(2)});
         }
         // Test run segment (device color)
         if(dr>0.5){
-          const h=dr/ymax*(H-B-TP);
-          el('rect',{x:dx,y:py(cy+dr),width:subW,height:h,fill:CAT_COLORS[cat],opacity:0.85,rx:3,'data-pr':c.hash,'data-cat':cat,'data-seg':'run','data-mins':dr.toFixed(2)});
-          cy+=dr;
+          drawSeg(dr,{fill:CAT_COLORS[cat],opacity:0.85,rx:3,'data-pr':c.hash,'data-cat':cat,'data-seg':'run','data-mins':dr.toFixed(2)});
         }
         // The thresholds above drop slivers, so the tallest lane is measured from what was
         // actually painted. The outline box and the status marks hang off this, which is why
@@ -1034,7 +1030,7 @@ function renderTimeline(preserveScrollLeft,forcedYmax,prevYmax){
     const cur=fx(e);
     if(!dragging&&Math.abs(cur-dragX0)>8){
       dragging=true;window.__tlDragged=true;
-      selRect=el('rect',{x:Math.min(dragX0,cur),y:TP,width:Math.abs(cur-dragX0),height:H-B-TP,fill:'rgba(6,182,212,0.12)',stroke:'#06B6D4','stroke-width':1,'stroke-dasharray':'4,3',rx:3,'pointer-events':'none'});
+      selRect=el('rect',{x:Math.min(dragX0,cur),y:TP,width:Math.abs(cur-dragX0),height:H-B-TP,fill:'rgba(6,182,212,0.12)',stroke:'#06B6D4','stroke-width':1,'stroke-dasharray':'4,3',rx:3,'pointer-events':'none'},svg);
       $('#tip').style.display='none';
     }
     if(dragging&&selRect){
@@ -3264,7 +3260,7 @@ function renderInsights(){
       {key:'new',icon:'🆕',label:'New Heavy Tests',rows:ins.newTests,noData:false,tone:ins.newTests.length?'warn':'good'},
     ]:[]),
     {key:'shard',icon:'⚖️',label:'Worker Shard Imbalance',rows:ins.shardRows,noData:false,tone:ins.shardRows.length?'warn':'good'},
-    {key:'queue',icon:'⏳',label:'Runner Queue Watchdog',rows:ins.queueRows,badgeCount:ins.queueFlagCount,noData:false,tone:ins.queueRows.some(q=>q.maxQ>=15)?'crit':ins.queueFlagCount?'warn':'good'},
+    {key:'queue',icon:'⏳',label:'Runner Queue Watchdog',rows:ins.queueRows,badgeCount:ins.queueFlagCount,noData:false,tone:ins.queueRows.some(q=>!q.allCwqOnly&&q.maxQ>=15)?'crit':ins.queueFlagCount?'warn':'good'},
     {key:'suite',icon:'🚨',label:'Suite & Check Alerts',rows:ins.alertRows,noData:false,tone:ins.alertRows.some(a=>a.fails>=2)?'crit':ins.alertRows.length?'warn':'good'},
   ];
   const pillsH=cats.map(c=>{

@@ -1417,7 +1417,7 @@
           let cls = 'delta-flat';
           if (winStats && winStats.countChanged && winStats.countDeltaFromMed !== 0) {
             const cSign = winStats.countDeltaFromMed > 0 ? '+' : '';
-            txt += ' (' + cSign + winStats.countDeltaFromMed + ' tests)';
+            txt += ' (' + cSign + winStats.countDeltaFromMed + (Math.abs(winStats.countDeltaFromMed) === 1 ? ' test)' : ' tests)');
             title =
               'Test count shifted by ' +
               cSign +
