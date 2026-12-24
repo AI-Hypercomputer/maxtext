@@ -591,11 +591,16 @@ def _gather_repeat_activations_custom_bwd(
     residuals: jax.Array,
     grads: jax.Array,
 ) -> tuple[jax.Array, None]:
-  """Backward pass: unsort grads and sum across `num_experts_per_tok` (f32 accumulation for bf16)."""
+  """Backward pass: unsort gradients in [K, num_tokens, ...] order and sum across K."""
   sort_indices = residuals
-  unsorted = _sort_activations_custom_with_inv(grads, _invert_permutation(sort_indices), sort_indices)
   num_tokens = sort_indices.shape[0] // num_experts_per_tok
-  grad_inputs = jnp.sum(unsorted.reshape(num_tokens, num_experts_per_tok, *grads.shape[1:]), axis=1)
+  # Transpose the inverse permutation from [num_tokens, K] to [K, num_tokens] before gathering.
+  # Putting the token dimension next to the embedding dimension can let XLA use a bitcast when the
+  # token count is tile-aligned.
+  inv_kt = _invert_permutation(sort_indices).reshape(num_tokens, num_experts_per_tok).T.reshape(-1)
+  inv_of_inv_kt = (sort_indices % num_experts_per_tok) * num_tokens + (sort_indices // num_experts_per_tok)
+  unsorted = _sort_activations_custom_with_inv(grads, inv_kt, inv_of_inv_kt)
+  grad_inputs = jnp.sum(unsorted.reshape(num_experts_per_tok, num_tokens, *grads.shape[1:]), axis=0)
   return grad_inputs, None
 
 

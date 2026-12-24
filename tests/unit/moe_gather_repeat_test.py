@@ -101,6 +101,28 @@ class GatherRepeatActivationsTest(absltest.TestCase):
     self.assertFalse(inverse_prims & prims_with)
     self.assertTrue(inverse_prims & prims_without)
 
+  def test_gather_repeat_nonidentity_three_choice_matches_scatter_sum(self):
+    num_tokens, k, emb_dim = 5, 3, 4
+    perm = jnp.array([11, 2, 7, 0, 14, 5, 9, 3, 13, 1, 8, 4, 12, 6, 10], dtype=jnp.int32)
+    rng = np.random.default_rng(17)
+    inputs = jnp.asarray(rng.standard_normal((num_tokens, emb_dim)), dtype=jnp.float32)
+    upstream = jnp.asarray(rng.standard_normal((num_tokens * k, emb_dim)), dtype=jnp.float32)
+    tangent = jnp.asarray(rng.standard_normal((num_tokens, emb_dim)), dtype=jnp.float32)
+
+    def opt_fn(x, u):
+      y = moe._gather_repeat_activations(x, perm, k, use_custom_vjp=True)  # pylint: disable=protected-access
+      return jnp.sum(y * u)
+
+    opt_val, opt_grad = jax.jit(jax.value_and_grad(opt_fn))(inputs, upstream)
+    ref_val = jnp.sum(inputs[perm // k] * upstream)
+    ref_grad = jnp.zeros_like(inputs).at[perm // k].add(upstream)
+    np.testing.assert_allclose(np.array(opt_val), np.array(ref_val), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.array(opt_grad), np.array(ref_grad), rtol=1e-5, atol=1e-5)
+
+    # Differentiating the backward w.r.t. upstream cotangents exercises `inv_of_inv_kt`.
+    du = jax.jit(jax.grad(lambda u: jnp.sum(jax.grad(opt_fn)(inputs, u) * tangent)))(upstream)
+    np.testing.assert_allclose(np.array(du), np.array(tangent[perm // k]), rtol=1e-5, atol=1e-5)
+
   def test_transposed_revert_indices_inverse_identity(self):
     num_tokens, num_experts_per_tok = 16, 8
     sorted_selected_experts = jax.random.permutation(jax.random.PRNGKey(9), num_tokens * num_experts_per_tok)
