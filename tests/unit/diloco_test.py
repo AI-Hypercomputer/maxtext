@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for SPMD DiLoCo scheduling and state handling."""
+"""Unit tests for SPMD DiLoCo scheduling, state handling, and checkpointing."""
 
 from types import SimpleNamespace
 
@@ -27,9 +27,12 @@ import numpy as np
 import optax
 
 from maxtext.common.train_state_nnx import TrainStateNNX
+from maxtext.configs.pyconfig import initialize_pydantic
 from maxtext.trainers.diloco import diloco
+from maxtext.trainers.diloco.utils import spmd_diloco_checkpointing
 from maxtext.trainers.diloco.utils import spmd_diloco_sync
 from maxtext.utils import diloco_sharding
+from tests.utils.test_helpers import get_test_config_path
 
 # Shared replica and layer counts across DiLoCo unit test suites.
 _NUM_REPLICAS = 2
@@ -518,6 +521,180 @@ class SpmdDilocoStateTest(parameterized.TestCase):
           state_mesh_shardings=single_replica_shardings,
       )
       self.assertIs(unchanged.step, normalized.step)
+
+
+class SpmdDilocoCheckpointingTest(parameterized.TestCase):
+  """Tests SPMD DiLoCo checkpoint dict construction and restore replica handling."""
+
+  def _make_2d_mesh(self, *, num_replicas: int = _NUM_REPLICAS) -> Mesh:
+    """Returns a `(diloco, fsdp)` mesh sized for available CPU/TPU devices."""
+    devices = jax.devices()
+    if len(devices) < num_replicas:
+      raise absltest.SkipTest(f"Test requires >= {num_replicas} devices, got {len(devices)}.")
+    fsdp_size = max(1, len(devices) // num_replicas)
+    total = num_replicas * fsdp_size
+    return Mesh(np.array(devices[:total]).reshape(num_replicas, fsdp_size), ("diloco", "fsdp"))
+
+  def test_spmd_diloco_checkpointing_preserves_memory_kind_and_sharding(self):
+    """Abstract checkpoint targets and concrete broadcasts must preserve `memory_kind` and `diloco` sharding."""
+    mesh = self._make_2d_mesh()
+    fsdp_size = mesh.shape["fsdp"]
+    config = initialize_pydantic(
+        [
+            "",
+            get_test_config_path(),
+            "enable_diloco=true",
+            f"ici_diloco_parallelism={_NUM_REPLICAS}",
+            f"ici_fsdp_parallelism={fsdp_size}",
+            "ici_data_parallelism=1",
+            "dcn_diloco_parallelism=1",
+            "dcn_data_parallelism=1",
+            "diloco_sync_period=4",
+            "skip_jax_distributed_system=true",
+        ]
+    )
+    host_sharding = NamedSharding(mesh, P("fsdp"), memory_kind="pinned_host")
+    expected_diloco_host = NamedSharding(mesh, P("diloco", "fsdp"), memory_kind="pinned_host")
+    abstract_state = nnx.State(
+        {
+            "model": {"w": nnx.Param(jax.ShapeDtypeStruct((2, 2), jnp.float32, sharding=host_sharding))},
+            "optimizer": {
+                "step": nnx.OptState(jax.ShapeDtypeStruct((), jnp.uint32, sharding=NamedSharding(mesh, P()))),
+                "opt_state": {
+                    "mu": nnx.OptState(jax.ShapeDtypeStruct((2, 2), jnp.float32, sharding=host_sharding)),
+                },
+            },
+        }
+    )
+    ckpt_dict = spmd_diloco_checkpointing.to_diloco_checkpoint_dict(abstract_state, config=config)
+
+    self.assertEqual(
+        jax.tree.map(
+            lambda leaf: (type(leaf), leaf.shape, leaf.dtype, leaf.sharding),
+            {
+                "inner_params": ckpt_dict["inner_state"]["params"]["params"],
+                "inner_opt": ckpt_dict["inner_state"]["opt_state"],
+                "outer_trace": ckpt_dict["outer_opt_state"][0].trace,
+            },
+        ),
+        {
+            "inner_params": {"w": (jax.ShapeDtypeStruct, (_NUM_REPLICAS, 2, 2), jnp.float32, expected_diloco_host)},
+            "inner_opt": {"mu": (jax.ShapeDtypeStruct, (_NUM_REPLICAS, 2, 2), jnp.float32, expected_diloco_host)},
+            "outer_trace": {"w": (jax.ShapeDtypeStruct, (2, 2), jnp.float32, host_sharding)},
+        },
+    )
+
+    # Legacy concrete restore must preserve `memory_kind="pinned_host"` and leading `diloco`
+    # sharding on both broadcasted inner params and initialized `outer_opt_state`.
+    with jax.set_mesh(mesh):
+      concrete_w = jax.device_put(jnp.ones((2, 2), dtype=jnp.float32), host_sharding)
+      restored_legacy = spmd_diloco_checkpointing.from_diloco_checkpoint_dict(
+          {"params": {"params": {"w": concrete_w}}, "step": jnp.array(1, dtype=jnp.uint32)},
+          abstract_state,
+          config=config,
+      )
+    self.assertEqual(restored_legacy.inner_state["model"]["w"].get_value().sharding, expected_diloco_host)
+    self.assertEqual(restored_legacy.outer_opt_state[0].trace["w"].sharding, host_sharding)
+    self.assertEqual(
+        restored_legacy.inner_state["optimizer"]["opt_state"]["mu"].get_value().sharding, expected_diloco_host
+    )
+
+  @parameterized.named_parameters(
+      ("ici_diloco_2_dcn_1", 2, 1),
+      ("dcn_diloco_2_ici_1", 1, 2),
+      ("ici_diloco_2_dcn_2", 2, 2),
+  )
+  def test_spmd_diloco_checkpointing_uses_num_diloco_replicas_for_restore(self, ici_diloco, dcn_diloco):
+    """`to_diloco_checkpoint_dict` and `from_diloco_checkpoint_dict` must use `num_diloco_replicas`."""
+    expected_replicas = ici_diloco * dcn_diloco
+    mesh = self._make_2d_mesh(num_replicas=expected_replicas)
+    fsdp_size = mesh.shape["fsdp"]
+
+    config = initialize_pydantic(
+        [
+            "",
+            get_test_config_path(),
+            "enable_diloco=true",
+            f"ici_diloco_parallelism={ici_diloco}",
+            f"dcn_diloco_parallelism={dcn_diloco}",
+            f"ici_fsdp_parallelism={fsdp_size}",
+            "ici_data_parallelism=1",
+            "dcn_data_parallelism=1",
+            "diloco_sync_period=4",
+            "skip_jax_distributed_system=true",
+        ]
+    )
+    self.assertEqual(config.num_diloco_replicas, expected_replicas)
+
+    model = _TinyLinearModel(rngs=nnx.Rngs(params=jax.random.key(0)))
+    optimizer = nnx.Optimizer(model, optax.adamw(1e-2), wrt=nnx.Param)
+    train_state = TrainStateNNX(model, optimizer)
+    single_replica_state = nnx.state(train_state)
+    abstract_single_replica = nnx.eval_shape(lambda: nnx.state(train_state))
+
+    # 1. Abstract restore target construction from single-replica nnx.State.
+    restore_target = spmd_diloco_checkpointing.to_diloco_checkpoint_dict(abstract_single_replica, config=config)
+    self.assertEqual(
+        jax.tree.map(lambda leaf: leaf.shape, restore_target["inner_state"]["params"]["params"]),
+        {"dense": {"bias": (expected_replicas, 1), "kernel": (expected_replicas, 2, 1)}},
+    )
+
+    # 2. Full DiLoCo checkpoint restore into single-replica abstract nnx.State.
+    with jax.set_mesh(mesh):
+      replicated = NamedSharding(mesh, P())
+      device_state = jax.device_put(single_replica_state, replicated)
+      single_replica_shardings = jax.tree.map(lambda _: replicated, single_replica_state)
+      diloco_state = spmd_diloco_sync.setup_diloco_initial_state(
+          state=device_state,
+          config=config,
+          mesh=mesh,
+          state_mesh_shardings=single_replica_shardings,
+      )
+    saved_dict = spmd_diloco_checkpointing.to_diloco_checkpoint_dict(diloco_state, config=config)
+    restored_full = spmd_diloco_checkpointing.from_diloco_checkpoint_dict(
+        saved_dict, abstract_single_replica, config=config
+    )
+    expected_inner_params = {
+        "dense": {
+            "bias": np.zeros((expected_replicas, 1), dtype=np.float32),
+            "kernel": np.ones((expected_replicas, 2, 1), dtype=np.float32),
+        }
+    }
+    chex.assert_trees_all_close(
+        jax.device_get(nnx.State(restored_full.inner_state["model"]).to_pure_dict()),
+        expected_inner_params,
+    )
+
+    # 3. Legacy params-only checkpoint restore into single-replica nnx.State.
+    _, raw_params, _ = nnx.split(single_replica_state.model, nnx.Param, ...)
+    legacy_dict = {
+        "params": {"params": raw_params.to_pure_dict()},
+        "step": jnp.array(3, dtype=jnp.int32),
+    }
+    restored_legacy = spmd_diloco_checkpointing.from_diloco_checkpoint_dict(
+        legacy_dict, abstract_single_replica, config=config
+    )
+    chex.assert_trees_all_close(
+        jax.device_get(nnx.State(restored_legacy.inner_state["model"]).to_pure_dict()),
+        expected_inner_params,
+    )
+
+  @parameterized.named_parameters(
+      ("none_config", None),
+      ("missing_attr", SimpleNamespace()),
+      ("zero_replicas", SimpleNamespace(num_diloco_replicas=0)),
+      ("negative_replicas", SimpleNamespace(num_diloco_replicas=-2)),
+      ("bool_replicas", SimpleNamespace(num_diloco_replicas=True)),
+  )
+  def test_spmd_diloco_checkpointing_requires_num_diloco_replicas_for_single_replica_state(self, bad_config):
+    """Expanding a single-replica state without a positive int `num_diloco_replicas` must fail fast."""
+    abstract_state = nnx.State({"model": {"w": nnx.Param(jax.ShapeDtypeStruct((2, 2), jnp.float32))}})
+    with self.assertRaisesRegex(ValueError, "num_diloco_replicas"):
+      spmd_diloco_checkpointing.to_diloco_checkpoint_dict(abstract_state, config=bad_config)
+    with self.assertRaisesRegex(ValueError, "num_diloco_replicas"):
+      spmd_diloco_checkpointing.from_diloco_checkpoint_dict(
+          {"params": {"w": jnp.ones((2, 2))}}, abstract_state, config=bad_config
+      )
 
 
 if __name__ == "__main__":
