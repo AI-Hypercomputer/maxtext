@@ -41,6 +41,7 @@ pipeline:
   used_action_channel_ids: [0, 1, 2, 3, 4, 28]
   norm_stat: null
   noisy_cond_prob: 0.5
+  randomize_chunk_window: False
   input_img_path: ""
   save_actions_path: ""
 
@@ -98,6 +99,14 @@ device:
 data:
   cfg_prob: 0.1
   empty_emb_path: ""
+  pack_mode: "crop"
+  pack_seq_len: 0
+  max_clips_per_pack: 40
+  pack_block_size: 512
+  pack_max_sa_active: 2048
+  pack_max_sa_partial: 2048
+  pack_max_ca_active: 512
+  pack_max_ca_partial: 256
 
 trainer:
   seed: 0

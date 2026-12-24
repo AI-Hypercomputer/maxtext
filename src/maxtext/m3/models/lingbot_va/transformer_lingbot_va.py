@@ -221,6 +221,144 @@ def _splash_masked_attention(
   return out.reshape(out.shape[0], out.shape[1], -1)
 
 
+def _dense_dynamic_mask_attention(
+    query: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    fwd_mask_dict: dict[str, jax.Array],
+    *,
+    scale: float,
+    block_size: int,
+) -> jax.Array:
+  """Dense fallback for dynamic sparse `MaskInfo` dicts (CPU unit tests and `attention='dot_product'`)."""
+  batch, q_len, _, _ = query.shape
+  kv_len = key.shape[1]
+  q_blocks = q_len // block_size
+  kv_blocks = kv_len // block_size
+
+  def _reconstruct_one(m_dict):
+    ar = m_dict["active_rows"]
+    ac = m_dict["active_cols"]
+    bm = m_dict["block_mask"]
+    mn = m_dict["mask_next"]
+    pb = m_dict["partial_mask_blocks"]
+    n_act = m_dict["num_active_blocks"][0]
+    idx = jnp.arange(ar.shape[0], dtype=jnp.int32)
+    valid = idx < n_act
+    full_blk = jnp.ones((block_size, block_size), dtype=jnp.bool_)
+    zero_blk = jnp.zeros((block_size, block_size), dtype=jnp.bool_)
+
+    def _step(grid, i):
+      is_v = valid[i]
+      r = jnp.clip(ar[i], 0, q_blocks - 1)
+      c = jnp.clip(ac[i], 0, kv_blocks - 1)
+      b_val = bm[i]
+      p_idx = jnp.clip(mn[i].astype(jnp.int32), 0, pb.shape[0] - 1)
+      tile = jnp.where(
+          is_v & (b_val == 2),
+          full_blk,
+          jnp.where(is_v & (b_val == 1), pb[p_idx].astype(jnp.bool_), zero_blk),
+      )
+      grid = jnp.where(is_v & (b_val > 0), grid.at[r, c].set(tile), grid)
+      return grid, None
+
+    init_grid = jnp.zeros((q_blocks, kv_blocks, block_size, block_size), dtype=jnp.bool_)
+    grid, _ = jax.lax.scan(_step, init_grid, idx)
+    return jnp.transpose(grid, (0, 2, 1, 3)).reshape(q_len, kv_len)
+
+  dense_mask = jax.vmap(_reconstruct_one)(fwd_mask_dict)  # (B, Q, KV)
+  has_any = jnp.any(dense_mask, axis=-1)  # (B, Q)
+  safe_mask = jnp.where(has_any[:, :, None], dense_mask, jnp.zeros_like(dense_mask).at[:, :, 0].set(True))
+  out = jax.nn.dot_product_attention(
+      query,
+      key,
+      value,
+      mask=safe_mask[:, None, :, :],
+      scale=scale,
+  )
+  out = jnp.where(has_any[:, :, None, None], out, jnp.zeros_like(out))
+  return out.reshape(batch, q_len, -1).astype(query.dtype)
+
+
+def _splash_dynamic_mask_attention(
+    query: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    fwd_mask_dict: dict[str, jax.Array],
+    dkv_mask_dict: dict[str, jax.Array],
+    *,
+    scale: float,
+    dtype: jnp.dtype,
+    block_size: int,
+    q_spec: P,
+    residual_checkpoint_name: Optional[str] = "self_attn",
+) -> jax.Array:
+  """TPU SplashAttention with dynamic per-step compact sparse `MaskInfo` pytrees (zero recompilation)."""
+  mesh = jax.sharding.get_abstract_mesh()
+  q = jnp.transpose(query, (0, 2, 1, 3))
+  k = jnp.transpose(key, (0, 2, 1, 3)) * jnp.asarray(scale, dtype=key.dtype)
+  v = jnp.transpose(value, (0, 2, 1, 3))
+  block_sizes = BlockSizes(
+      block_q=block_size,
+      block_kv=block_size,
+      block_kv_compute=block_size,
+      block_q_dkv=block_size,
+      block_kv_dkv=block_size,
+      block_kv_dkv_compute=block_size,
+      use_fused_bwd_kernel=True,
+      use_base2_exp=(dtype == jnp.bfloat16),
+      dq_reduction_steps=3,
+      residual_checkpoint_name=residual_checkpoint_name,
+  )
+  spec = P(q_spec[0], q_spec[1], None, None)
+  mask_spec = jax.tree.map(lambda _: P(q_spec[0]), fwd_mask_dict)
+  default_mask_val = getattr(getattr(tokamax_splash, "base", None), "DEFAULT_MASK_VALUE", -2.381976426469702e38)
+
+  def _dict_to_mask_info(d):
+    return tokamax_splash.MaskInfo(
+        mask_next=d["mask_next"],
+        active_rows=d["active_rows"],
+        active_cols=d["active_cols"],
+        block_mask=d["block_mask"],
+        num_active_blocks=d["num_active_blocks"],
+        partial_mask_blocks=d["partial_mask_blocks"],
+        q_sequence=None,
+    )
+
+  def local_attention(lq, lk, lv, lfwd, ldkv):
+    head_dim = lq.shape[3]
+    lq = _pad_axis(lq, 3, 128)
+    lk = _pad_axis(lk, 3, 128)
+    lv = _pad_axis(lv, 3, 128)
+
+    def _run_one(q1, k1, v1, fwd1, dkv1):
+      kernel = tokamax_splash.SplashAttentionKernel(
+          _dict_to_mask_info(fwd1),
+          _dict_to_mask_info(dkv1),
+          config=block_sizes,
+          is_mqa=False,
+          save_residuals=False,
+          mask_value=default_mask_val,
+          mask_function=None,
+          fwd_mask_sparsity=1.0,
+          dkv_mask_sparsity=1.0,
+      )
+      return kernel(q1, k1, v1)
+
+    out = jax.vmap(_run_one, in_axes=(0, 0, 0, 0, 0))(lq, lk, lv, lfwd, ldkv)
+    return out[:, :, :, :head_dim].astype(lq.dtype)
+
+  out = jax.shard_map(
+      local_attention,
+      mesh=mesh,
+      in_specs=(spec, spec, spec, mask_spec, mask_spec),
+      out_specs=spec,
+      check_vma=False,
+  )(q, k, v, fwd_mask_dict, dkv_mask_dict)
+  out = jnp.transpose(out, (0, 2, 1, 3))
+  return out.reshape(out.shape[0], out.shape[1], -1)
+
+
 # =============================================================================
 # 2. RoPE & Conditioning Embedder
 # =============================================================================
@@ -459,6 +597,7 @@ class LingBotVAAttention(nnx.Module):
       attention_mask: Optional[jax.Array] = None,
       splash_mask_np: Optional[np.ndarray] = None,
       splash_segment_ids: Optional[jax.Array] = None,
+      dynamic_mask_pair: Optional[Tuple[dict[str, jax.Array], dict[str, jax.Array], int]] = None,
   ) -> Tuple[jax.Array, Optional[jax.Array], Optional[jax.Array]]:
     batch, q_len, _ = q_in.shape
     kv_len = k_in.shape[1]
@@ -474,6 +613,7 @@ class LingBotVAAttention(nnx.Module):
         and layer_k_cache is None
         and attention_mask is None
         and splash_mask_np is None
+        and dynamic_mask_pair is None
         and self.attention == "wan_flash"
         and kv_len <= 2048
         and q_len != kv_len
@@ -506,7 +646,31 @@ class LingBotVAAttention(nnx.Module):
       key_for_attn = key
       val_for_attn = value
 
-    if splash_mask_np is not None and self.attention in ("flash", "wan_flash") and q_len >= self.flash_min_seq_length:
+    if dynamic_mask_pair is not None:
+      fwd_m, dkv_m, dyn_blk = dynamic_mask_pair
+      if self.attention in ("flash", "wan_flash") and q_len >= self.flash_min_seq_length:
+        out = _splash_dynamic_mask_attention(
+            query,
+            key_for_attn,
+            val_for_attn,
+            fwd_m,
+            dkv_m,
+            scale=self.scale,
+            dtype=self.dtype,
+            block_size=dyn_blk,
+            q_spec=self.attention_op.q_spec,
+            residual_checkpoint_name="self_attn" if rotary_emb is not None else "cross_attn",
+        ).astype(query.dtype)
+      else:
+        out = _dense_dynamic_mask_attention(
+            query,
+            key_for_attn,
+            val_for_attn,
+            fwd_m,
+            scale=self.scale,
+            block_size=dyn_blk,
+        ).astype(query.dtype)
+    elif splash_mask_np is not None and self.attention in ("flash", "wan_flash") and q_len >= self.flash_min_seq_length:
       out = _splash_masked_attention(
           query,
           key_for_attn,
@@ -623,6 +787,8 @@ class LingBotVATransformerBlock(nnx.Module):
       cross_attn_mask: Optional[jax.Array] = None,
       splash_mask_np: Optional[np.ndarray] = None,
       splash_segment_ids: Optional[jax.Array] = None,
+      dynamic_sa_mask_pair: Optional[Tuple[dict[str, jax.Array], dict[str, jax.Array], int]] = None,
+      dynamic_ca_mask_pair: Optional[Tuple[dict[str, jax.Array], dict[str, jax.Array], int]] = None,
       frame_token_idx: Optional[jax.Array] = None,
   ) -> Tuple[jax.Array, Optional[jax.Array], Optional[jax.Array]]:
     hidden_states = constrain(
@@ -652,6 +818,7 @@ class LingBotVATransformerBlock(nnx.Module):
         attention_mask=self_attn_mask,
         splash_mask_np=splash_mask_np,
         splash_segment_ids=splash_segment_ids,
+        dynamic_mask_pair=dynamic_sa_mask_pair,
     )
     hidden_states = (hidden_states.astype(jnp.float32) + attn_out.astype(jnp.float32) * _mod(2)).astype(
         hidden_states.dtype
@@ -665,6 +832,7 @@ class LingBotVATransformerBlock(nnx.Module):
         encoder_hidden_states,
         rotary_emb=None,
         attention_mask=cross_attn_mask,
+        dynamic_mask_pair=dynamic_ca_mask_pair,
     )
     hidden_states = hidden_states + cross_out
 
@@ -1099,5 +1267,157 @@ class LingBotVATransformer(nnx.Module):
     vid_seq = self._project_outputs(hidden_states[:, :l_v, :], action_mode=False)
     vid_pred = data_seq_to_patch(self.patch_size, vid_seq, l_f, l_h, l_w, batch_size=b)
     act_seq = self._project_outputs(hidden_states[:, 2 * l_v : 2 * l_v + l_a, :], action_mode=True)
+    act_pred = jnp.transpose(act_seq.reshape(b, a_f, a_h, a_w, self.action_dim), (0, 4, 1, 2, 3))
+    return vid_pred, act_pred
+
+  def forward_train_packed(
+      self,
+      noisy_latents: jax.Array,
+      cond_latents: jax.Array,
+      video_timesteps: jax.Array,
+      video_cond_timesteps: jax.Array,
+      noisy_actions: jax.Array,
+      cond_actions: jax.Array,
+      action_timesteps: jax.Array,
+      action_cond_timesteps: jax.Array,
+      text_emb: jax.Array,
+      video_grid_id: jax.Array,
+      action_grid_id: jax.Array,
+      sa_fwd_mask: dict[str, jax.Array],
+      sa_dkv_mask: dict[str, jax.Array],
+      ca_fwd_mask: dict[str, jax.Array],
+      ca_dkv_mask: dict[str, jax.Array],
+      *,
+      s_pad: int,
+      block_size: int = 512,
+  ) -> Tuple[jax.Array, jax.Array]:
+    """Multi-episode packed Teacher-Forcing forward pass (B200 FlexAttention parity on TPU).
+
+    Uses the `CLEAN | NOISY` packed token ordering (100% permutation-equivariant to PyTorch's layout) with
+    compact dynamic SplashAttention `MaskInfo` dicts for both self-attention and per-episode cross-attention.
+    Does not affect the unpacked `forward_train` path.
+    """
+    b, _, l_f, l_h, l_w = noisy_latents.shape
+    _, _, a_f, a_h, a_w = noisy_actions.shape
+    if self.patch_size[0] != 1:
+      raise ValueError(f"forward_train_packed requires patch_size[0] == 1, got {self.patch_size[0]}")
+    if l_f != a_f:
+      raise ValueError(f"Latent frames ({l_f}) != action frames ({a_f})")
+
+    noisy_vid_h, noisy_vid_temb, noisy_vid_proj = self._prepare_inputs(
+        noisy_latents.astype(self.dtype), video_timesteps, action_mode=False, per_frame=True
+    )
+    cond_vid_h, cond_vid_temb, cond_vid_proj = self._prepare_inputs(
+        cond_latents.astype(self.dtype), video_cond_timesteps, action_mode=False, per_frame=True
+    )
+    noisy_act_h, noisy_act_temb, noisy_act_proj = self._prepare_inputs(
+        noisy_actions.astype(self.dtype), action_timesteps, action_mode=True, per_frame=True
+    )
+    cond_act_h, cond_act_temb, cond_act_proj = self._prepare_inputs(
+        cond_actions.astype(self.dtype), action_cond_timesteps, action_mode=True, per_frame=True
+    )
+
+    v_spatial = noisy_vid_h.shape[1] // l_f
+    a_spatial = noisy_act_h.shape[1] // a_f
+    hpf = v_spatial + a_spatial
+    half_len = l_f * hpf
+    tail_pad = s_pad - 2 * half_len
+    if tail_pad < 0:
+      raise ValueError(f"s_pad={s_pad} < 2 * half_len={2 * half_len}")
+
+    dim = noisy_vid_h.shape[-1]
+    clean_h = jnp.concatenate(
+        [cond_vid_h.reshape(b, l_f, v_spatial, dim), cond_act_h.reshape(b, l_f, a_spatial, dim)], axis=2
+    ).reshape(b, half_len, dim)
+    noisy_h = jnp.concatenate(
+        [noisy_vid_h.reshape(b, l_f, v_spatial, dim), noisy_act_h.reshape(b, l_f, a_spatial, dim)], axis=2
+    ).reshape(b, half_len, dim)
+    hidden_states = jnp.concatenate([clean_h, noisy_h], axis=1)
+    if tail_pad > 0:
+      hidden_states = jnp.pad(hidden_states, ((0, 0), (0, tail_pad), (0, 0)))
+    hidden_states = constrain(
+        self.sharding, hidden_states, "hidden_states", ("activation_batch", "activation_length", "activation_embed")
+    )
+
+    zero_temb = jnp.zeros((b, 1, dim), dtype=noisy_vid_temb.dtype)
+    zero_proj = jnp.zeros((b, 1, 6, dim), dtype=noisy_vid_proj.dtype)
+    temb = jnp.concatenate([cond_vid_temb, cond_act_temb, noisy_vid_temb, noisy_act_temb, zero_temb], axis=1)
+    temb = constrain(self.sharding, temb, "temb", ("activation_batch", None, "activation_embed"))
+    timestep_proj = jnp.concatenate([cond_vid_proj, cond_act_proj, noisy_vid_proj, noisy_act_proj, zero_proj], axis=1)
+    timestep_proj = constrain(
+        self.sharding, timestep_proj, "timestep_proj", ("activation_batch", None, None, "activation_embed")
+    )
+
+    clean_frame_idx = np.concatenate(
+        [
+            np.concatenate([np.full(v_spatial, f, dtype=np.int32), np.full(a_spatial, l_f + f, dtype=np.int32)])
+            for f in range(l_f)
+        ]
+    )
+    noisy_frame_idx = np.concatenate(
+        [
+            np.concatenate(
+                [np.full(v_spatial, 2 * l_f + f, dtype=np.int32), np.full(a_spatial, 3 * l_f + f, dtype=np.int32)]
+            )
+            for f in range(l_f)
+        ]
+    )
+    pad_idx = np.full(tail_pad, 4 * l_f, dtype=np.int32)
+    frame_token_idx = jnp.asarray(np.concatenate([clean_frame_idx, noisy_frame_idx, pad_idx]))
+
+    half_grid = jnp.concatenate(
+        [video_grid_id.reshape(b, 4, l_f, v_spatial), action_grid_id.reshape(b, 4, a_f, a_spatial)], axis=3
+    ).reshape(b, 4, half_len)
+    full_grid_id = jnp.concatenate([half_grid, half_grid], axis=2)
+    if tail_pad > 0:
+      full_grid_id = jnp.pad(full_grid_id, ((0, 0), (0, 0), (0, tail_pad)))
+    cos, sin = self.rope(full_grid_id)
+    rotary_emb = (
+        constrain(self.sharding, cos, "rope_cos", ("activation_batch", "activation_length", None, None)),
+        constrain(self.sharding, sin, "rope_sin", ("activation_batch", "activation_length", None, None)),
+    )
+
+    text_hidden_states = self.condition_embedder.text_embedder(text_emb.astype(self.dtype))
+    text_hidden_states = constrain(
+        self.sharding, text_hidden_states, "text_hidden_states", ("activation_batch", None, "activation_embed")
+    )
+
+    block_fn = self._maybe_remat(
+        lambda blk, h, e, t, r, saf, sad, calf, cad: blk(
+            h,
+            e,
+            t,
+            r,
+            dynamic_sa_mask_pair=(saf, sad, block_size),
+            dynamic_ca_mask_pair=(calf, cad, block_size),
+            frame_token_idx=frame_token_idx,
+        )[0]
+    )
+    for block in self.blocks:
+      hidden_states = block_fn(
+          block,
+          hidden_states,
+          text_hidden_states,
+          timestep_proj,
+          rotary_emb,
+          sa_fwd_mask,
+          sa_dkv_mask,
+          ca_fwd_mask,
+          ca_dkv_mask,
+      )
+
+    noisy_out = hidden_states[:, half_len : 2 * half_len, :]
+    table = self.scale_shift_table[...][None, :, :, :] + temb.astype(jnp.float32)[:, :, None, :]
+    noisy_idx = jnp.asarray(noisy_frame_idx)
+    shift = table[:, :, 0, :][:, noisy_idx, :]
+    scale = table[:, :, 1, :][:, noisy_idx, :]
+    noisy_out = (self.norm_out(noisy_out.astype(jnp.float32)) * (1.0 + scale) + shift).astype(noisy_out.dtype)
+    noisy_out = noisy_out.reshape(b, l_f, hpf, dim)
+
+    vid_h = noisy_out[:, :, :v_spatial, :].reshape(b, l_f * v_spatial, dim)
+    act_h = noisy_out[:, :, v_spatial:, :].reshape(b, a_f * a_spatial, dim)
+    vid_seq = self._project_outputs(vid_h, action_mode=False)
+    vid_pred = data_seq_to_patch(self.patch_size, vid_seq, l_f, l_h, l_w, batch_size=b)
+    act_seq = self._project_outputs(act_h, action_mode=True)
     act_pred = jnp.transpose(act_seq.reshape(b, a_f, a_h, a_w, self.action_dim), (0, 4, 1, 2, 3))
     return vid_pred, act_pred
