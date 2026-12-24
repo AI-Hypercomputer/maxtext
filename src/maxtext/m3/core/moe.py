@@ -792,10 +792,22 @@ def _require_sharded_gmm_for_ep_or_tp(
     sharding: Sharding | None = None,
 ) -> None:
   """Rejects unsharded `ragged_dot` when EP or TP exceeds 1, uses `-1` auto-fill, or shards in the active mesh."""
-  ep_cfg = _parallelism_product(config, *_EP_PARALLELISM_ATTRS)
-  tp_cfg = _parallelism_product(config, *_TP_PARALLELISM_ATTRS)
-  ep_auto = _has_auto_parallelism(config, *_EP_PARALLELISM_ATTRS)
-  tp_auto = _has_auto_parallelism(config, *_TP_PARALLELISM_ATTRS)
+  ep_attrs: list[str] = list(_EP_PARALLELISM_ATTRS)
+  tp_attrs: list[str] = list(_TP_PARALLELISM_ATTRS)
+  wi_spec = None
+  if sharding is not None:
+    try:
+      wi_spec = sharding("wi_0", ("experts", "expert_embed", "expert_mlp"), TensorType.WEIGHT)
+      for ax in kernels.mesh_axis_names(wi_spec[0]):
+        ep_attrs.extend((f"ici_{ax}_parallelism", f"dcn_{ax}_parallelism"))
+      for ax in kernels.mesh_axis_names(wi_spec[2]):
+        tp_attrs.extend((f"ici_{ax}_parallelism", f"dcn_{ax}_parallelism"))
+    except KeyError:
+      wi_spec = None
+  ep_cfg = _parallelism_product(config, *tuple(dict.fromkeys(ep_attrs)))
+  tp_cfg = _parallelism_product(config, *tuple(dict.fromkeys(tp_attrs)))
+  ep_auto = _has_auto_parallelism(config, *tuple(dict.fromkeys(ep_attrs)))
+  tp_auto = _has_auto_parallelism(config, *tuple(dict.fromkeys(tp_attrs)))
 
   mesh_ep = 1
   mesh_tp = 1
@@ -807,8 +819,7 @@ def _require_sharded_gmm_for_ep_or_tp(
         mesh_tp,
         int(shape.get("tensor", 1) or 1) * int(shape.get("tensor_sequence", 1) or 1),
     )
-    if sharding is not None:
-      wi_spec = sharding("wi_0", ("experts", "expert_embed", "expert_mlp"), TensorType.WEIGHT)
+    if wi_spec is not None:
       mesh_ep = max(mesh_ep, kernels.mesh_axis_size(active_mesh, wi_spec[0]))
       mesh_tp = max(mesh_tp, kernels.mesh_axis_size(active_mesh, wi_spec[2]))
 
@@ -824,6 +835,7 @@ def _validate_executor_backend_config(
     config: Any,
     *,
     mesh: Any = None,
+    sharding: Sharding | None = None,
     allow_sharded_ragged_dot: bool = False,
 ) -> ExecutorKind:
   """Validates resolved MoE backend flags against `use_ragged_sort` and EP/TP."""
@@ -835,7 +847,11 @@ def _validate_executor_backend_config(
   if bwd_wgrad_overlap and kind == "dense":
     raise ValueError("moe_bwd_wgrad_overlap=True requires sparse_matmul=True.")
   if kind == "ragged_dot" and not allow_sharded_ragged_dot:
-    _require_sharded_gmm_for_ep_or_tp(config, mesh=mesh)
+    _require_sharded_gmm_for_ep_or_tp(
+        config,
+        mesh=mesh,
+        sharding=sharding if sharding is not None else sharding_from_config(config),
+    )
   return kind
 
 
@@ -873,6 +889,7 @@ def validate_moe_config(
     check_executor_backend: bool = True,
     require_moe: bool = False,
     mesh: Any = None,
+    sharding: Sharding | None = None,
     allow_sharded_ragged_dot: bool = False,
 ) -> None:
   """Validates m3 MoE configuration fields, failing closed on unsupported modes."""
@@ -923,7 +940,9 @@ def validate_moe_config(
       )
     return
 
-  _validate_executor_backend_config(config, mesh=mesh, allow_sharded_ragged_dot=allow_sharded_ragged_dot)
+  _validate_executor_backend_config(
+      config, mesh=mesh, sharding=sharding, allow_sharded_ragged_dot=allow_sharded_ragged_dot
+  )
 
 
 # Legacy `getattr` defaults `validate_moe_config` assumes for partial test stubs (unlike `base.yml`, `megablox` is off).
@@ -957,8 +976,13 @@ def resolve_executor(
     return moe_from_config(config, sharding, allow_sharded_ragged_dot=allow_sharded_ragged_dot)
   if moe.kernel is None and default_kernel is not None:
     moe = moe.model_copy(update={"kernel": default_kernel})
+  resolved_sharding = sharding if sharding is not None else sharding_from_config(config)
+  if moe.kernel == "ragged_dot" and not allow_sharded_ragged_dot:
+    _require_sharded_gmm_for_ep_or_tp(config, mesh=_active_mesh_or_none(), sharding=resolved_sharding)
   return MoEExecutor.from_settings(
-      moe, sharding=sharding or sharding_from_config(config), allow_sharded_ragged_dot=allow_sharded_ragged_dot
+      moe,
+      sharding=resolved_sharding,
+      allow_sharded_ragged_dot=allow_sharded_ragged_dot,
   )
 
 
@@ -974,11 +998,18 @@ def moe_from_config(
   refuses), then reads them into an `MoEConfig`.
   """
   active_mesh = _active_mesh_or_none()
-  validate_moe_config(config, require_moe=True, mesh=active_mesh, allow_sharded_ragged_dot=allow_sharded_ragged_dot)
+  resolved_sharding = sharding if sharding is not None else sharding_from_config(config)
+  validate_moe_config(
+      config,
+      require_moe=True,
+      mesh=active_mesh,
+      sharding=resolved_sharding,
+      allow_sharded_ragged_dot=allow_sharded_ragged_dot,
+  )
   moe_ns = types.SimpleNamespace(**{k: getattr(config, k, default) for k, default in _LEGACY_MOE_DEFAULTS.items()})
   return MoEExecutor.from_settings(
       MoEConfig.from_pyconfig(moe_ns),
-      sharding=sharding or sharding_from_config(config),
+      sharding=resolved_sharding,
       allow_sharded_ragged_dot=allow_sharded_ragged_dot,
   )
 
@@ -2141,6 +2172,7 @@ def _sharded_grouped(
     safe_idx = jnp.where(slot_valid, flat_idx, 0)
 
     if executor.capacity_factor > 0.0:
+      # Truncate in global rank-major order `(ep_rank, local_token, k)` (unlike flat `(B, S)` order).
       expert_cap = max(1, int(math.ceil((num_slots / e_loc) * executor.capacity_factor)))
       prior_exp = None
       if ep_size > 1:

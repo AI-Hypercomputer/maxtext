@@ -36,6 +36,7 @@ from maxtext.common.common_types import (
     CustomRule,
     DEEPSEEK_V3_ROUTING_MODEL_PREFIXES,
     DecoderBlockType,
+    M3_SHARDING_PRESET_ALIASES,
     M3_SHARDING_PRESET_DEFAULT_ALIASES,
     validate_m3_sharding_preset_name,
     FP8_QUANTIZATIONS_WITHOUT_GRADIENT_ACCUMULATION,
@@ -3691,7 +3692,7 @@ class HardwareAndMesh(BaseModel):
   shard_mode: ShardMode = Field("auto", description="can be either auto or explicit")
   sharding_preset: str = Field(
       "",
-      description="Optional m3 sharding preset name (e.g. ep_as_dp, ep_as_cp, fsdp_x_ep).",
+      description="Optional m3 sharding preset name (e.g. ep_as_dp, ep_as_cp, cp_as_ep, tp_as_ep).",
   )
   compound_fsdp_ep: bool = Field(
       False,
@@ -7360,10 +7361,22 @@ def infer_ep_axes(logical_axis_rules: list) -> tuple[str, ...]:
   return ()
 
 
+def _m3_preset_ep_axes(config) -> tuple[str, ...]:
+  if not bool(getattr(config, "use_m3_model", False)):
+    return ()
+  raw = getattr(config, "sharding_preset", "")
+  preset = M3_SHARDING_PRESET_ALIASES.get("" if raw is None else str(raw).strip().lower().replace("-", "_"), "")
+  if preset == "cp_as_ep":
+    return ("context",)
+  if preset in ("tp_as_ep", "tp_x_ep"):
+    return ("tensor",)
+  return ()
+
+
 def ep_enabled(config):
   """Determine if Expert Parallelism (EP) is enabled based on the config."""
-  # Infer EP rank from logical_axis_rules and disable incompatible flags when EP rank > 1.
-  ep_axes = infer_ep_axes(config.logical_axis_rules)
+  # Infer EP rank from logical_axis_rules (plus m3 sharding presets) and disable incompatible flags when EP rank > 1.
+  ep_axes = tuple(dict.fromkeys((*infer_ep_axes(config.logical_axis_rules), *_m3_preset_ep_axes(config))))
   ep_rank = 1
   for axis_name in ep_axes:
     ici_val = getattr(config, f"ici_{axis_name}_parallelism", 1)
