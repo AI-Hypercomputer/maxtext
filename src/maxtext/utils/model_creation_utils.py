@@ -57,6 +57,7 @@ from maxtext.layers import nnx_wrappers
 from maxtext.layers import quantizations
 from maxtext.models import models
 from maxtext.m3.core import checkpoint as m3_checkpoint
+from maxtext.m3.core import sharding as m3_sharding
 from maxtext.utils import max_logging
 from maxtext.utils import maxtext_utils, maxtext_utils_nnx, sharding
 import numpy as np
@@ -881,7 +882,12 @@ def create_nnx_abstract_model(
       mesh = abs_model.mesh
     graphdef, abs_var_state = nnx.split(abs_model)
     named_sharding_state = sharding.nnx_construct_named_sharding(abs_var_state, mesh)
-    if getattr(config, "use_m3_model", False) and mesh is not None and getattr(mesh, "size", 1) > 1:
+    if (
+        getattr(config, "use_m3_model", False)
+        and mesh is not None
+        and getattr(mesh, "size", 1) > 1
+        and not m3_sharding.is_serving_config(config)
+    ):
       named_sharding_state = _apply_m3_default_named_sharding(abs_var_state, named_sharding_state, mesh)
     if bool(getattr(config, "selective_host_offload", False)):
       from maxtext.m3.infra import offload as m3_offload  # pylint: disable=import-outside-toplevel
