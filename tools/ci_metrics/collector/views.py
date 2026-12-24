@@ -824,10 +824,10 @@ def _is_submit_push_run(run: rows.RunRow, final_head: str, merged_at: str | None
   return created >= merged - timedelta(seconds=SUBMIT_PUSH_SECONDS)
 
 
-def _is_post_merge_zero_job_run(data: MonthData, run: rows.RunRow, merged_at: str | None) -> bool:
-  """True when a run was created at/after merge and executed zero jobs (e.g. auto-cancelled on merge)."""
+def _is_post_merge_untested_run(data: MonthData, run: rows.RunRow, merged_at: str | None) -> bool:
+  """True when a run was created at/after merge and ran no tests (e.g. cancelled or hosted-only shell)."""
   selected = data.selected_attempt(run.run_id)
-  if selected is None or selected.split.jobs_counted != 0:
+  if selected is None or _ran_tests(selected):
     return False
   created = parse_timestamp(run.created_at)
   merged = parse_timestamp(merged_at)
@@ -879,7 +879,7 @@ def _prefer_runs_that_tested(data: MonthData) -> None:
       earlier = [run for run in siblings if run.head_sha != final_head and _tested_with_result(data, run.run_id)]
       if earlier:
         chosen = _newest_run(earlier)
-    if _is_post_merge_zero_job_run(data, chosen, held.run.pr_merged_at):
+    if _is_post_merge_untested_run(data, chosen, held.run.pr_merged_at):
       tested_any = [run for run in siblings if run.run_id != chosen.run_id and _tested_with_result(data, run.run_id)]
       if tested_any:
         chosen = _newest_run(tested_any)
@@ -956,11 +956,8 @@ def _suite_record(entry: RunAttempt, suite: rows.SuiteRow, flavors: set[str]) ->
 def _attempt_window(entry: RunAttempt) -> tuple[datetime, datetime] | None:
   """Returns the active (start, end) window of a single attempt, excluding inter-attempt idle gaps."""
   if entry.attempt > 1:
-    start = (
-        parse_timestamp(entry.split.first_created_at)
-        or parse_timestamp(entry.run.run_started_at)
-        or parse_timestamp(entry.run.created_at)
-    )
+    # Never fall back to Attempt 1's created_at on a retry; doing so spans inter-attempt idle gaps.
+    start = parse_timestamp(entry.split.first_created_at) or parse_timestamp(entry.run.run_started_at)
   else:
     start = (
         parse_timestamp(entry.run.run_started_at)
