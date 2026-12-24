@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for SPMD DiLoCo scheduling and state handling."""
+"""Unit tests for SPMD DiLoCo scheduling, state handling, and sharding plumbing."""
 
 from types import SimpleNamespace
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -26,10 +27,17 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 import numpy as np
 import optax
 
+from maxtext.common.common_types import ShardMode
 from maxtext.common.train_state_nnx import TrainStateNNX
+from maxtext.configs.pyconfig import initialize_pydantic
 from maxtext.trainers.diloco import diloco
 from maxtext.trainers.diloco.utils import spmd_diloco_sync
+from maxtext.trainers.pre_train import train
+from maxtext.trainers.pre_train import train_compile
 from maxtext.utils import diloco_sharding
+from maxtext.utils import gradient_accumulation
+from maxtext.utils import train_utils
+from tests.utils.test_helpers import get_test_config_path
 
 # Shared replica and layer counts across DiLoCo unit test suites.
 _NUM_REPLICAS = 2
@@ -53,12 +61,16 @@ class _TinyLinearModel(nnx.Module):
     return self.dense(x)
 
 
-def _make_diloco_mesh(*, num_replicas: int = _NUM_REPLICAS) -> Mesh:
-  """Returns a `(diloco,)` mesh sized for available CPU/TPU devices."""
+def _make_diloco_mesh(*, num_replicas: int = _NUM_REPLICAS, with_fsdp: bool = False) -> Mesh:
+  """Returns a `(diloco,)` or `(diloco, fsdp)` mesh sized for available CPU/TPU devices."""
   devices = jax.devices()
   if len(devices) < num_replicas:
     raise absltest.SkipTest(f"Test requires >= {num_replicas} devices, got {len(devices)}.")
-  return Mesh(np.array(devices[:num_replicas]), ("diloco",))
+  if not with_fsdp:
+    return Mesh(np.array(devices[:num_replicas]), ("diloco",))
+  fsdp_size = 2 if len(devices) >= num_replicas * 2 else 1
+  mesh_devices = np.array(devices[: num_replicas * fsdp_size]).reshape(num_replicas, fsdp_size)
+  return Mesh(mesh_devices, ("diloco", "fsdp"))
 
 
 def _make_streaming_config(
@@ -518,6 +530,408 @@ class SpmdDilocoStateTest(parameterized.TestCase):
           state_mesh_shardings=single_replica_shardings,
       )
       self.assertIs(unchanged.step, normalized.step)
+
+
+def _make_plumbing_config(mesh: Mesh, *, ga_steps: int = 1):
+  """Initializes a tiny MaxText config matching `mesh` with DiLoCo enabled."""
+  fsdp_size = mesh.shape["fsdp"]
+  return initialize_pydantic(
+      [
+          "",
+          get_test_config_path(),
+          "enable_diloco=true",
+          f"ici_diloco_parallelism={_NUM_REPLICAS}",
+          f"ici_fsdp_parallelism={fsdp_size}",
+          "ici_data_parallelism=1",
+          "dcn_diloco_parallelism=1",
+          "dcn_data_parallelism=1",
+          "diloco_sync_period=4",
+          f"gradient_accumulation_steps={ga_steps}",
+          "skip_jax_distributed_system=true",
+      ]
+  )
+
+
+def _make_sharded_state(mesh: Mesh, *, memory_kind: str | None = None):
+  """Builds graphdef, concrete pure state, and single-replica + DiLoCo shardings."""
+  model = _TinyLinearModel(rngs=nnx.Rngs(params=jax.random.key(0)))
+  optimizer = nnx.Optimizer(model, optax.adamw(1e-2), wrt=nnx.Param)
+  train_state = TrainStateNNX(model, optimizer)
+  graphdef, pure_state = nnx.split(train_state)
+
+  replicated = NamedSharding(mesh, P())
+  param_sharding = NamedSharding(mesh, P("fsdp"), memory_kind=memory_kind)
+
+  def _assign_sharding(leaf):
+    if hasattr(leaf, "shape") and len(leaf.shape) >= 1 and leaf.shape[0] % mesh.shape["fsdp"] == 0:
+      return param_sharding
+    return NamedSharding(mesh, P(), memory_kind=memory_kind)
+
+  single_replica_shardings = jax.tree.map(_assign_sharding, pure_state)
+  device_pure_state = jax.device_put(pure_state, replicated)
+
+  _, outer_params_sharding, _ = nnx.split(single_replica_shardings.model, nnx.Param, ...)
+  outer_params_sharding_dict = outer_params_sharding.to_pure_dict()
+  diloco_shardings = diloco.DiLoCoTrainState(
+      inner_state=diloco_sharding.add_diloco_to_sharding(single_replica_shardings),
+      params=outer_params_sharding_dict,
+      outer_opt_state=(optax.TraceState(trace=outer_params_sharding_dict), optax.EmptyState()),
+      step=replicated,
+  )
+  return graphdef, device_pure_state, single_replica_shardings, diloco_shardings
+
+
+class DilocoShardingPlumbingTest(parameterized.TestCase):
+  """Tests DiLoCo inner train_step shardings and AOT sharding plumbing."""
+
+  def test_jit_train_and_eval_step_passes_single_replica_nnx_shardings_with_memory_kind(self):
+    """`jit_train_and_eval_step` must strip `diloco`, preserve `memory_kind`, and pass `nnx.State`."""
+    mesh = _make_diloco_mesh(with_fsdp=True)
+    config = _make_plumbing_config(mesh)
+    with jax.set_mesh(mesh):
+      graphdef, pure_state, single_replica_shardings, diloco_shardings = _make_sharded_state(
+          mesh, memory_kind="pinned_host"
+      )
+      diloco_state = spmd_diloco_sync.setup_diloco_initial_state(
+          state=pure_state,
+          config=config,
+          mesh=mesh,
+          state_mesh_shardings=jax.tree.map(lambda s: s.update(memory_kind=None), single_replica_shardings),
+      )
+
+      captured = {}
+
+      def inspect_inner_step(model, cfg, inner_state_shardings, inner_params_shardings, state, batch, prng_key):
+        del cfg, prng_key  # Unused.
+        captured["state_shardings"] = inner_state_shardings
+        captured["params_shardings"] = inner_params_shardings
+        train_state = nnx.merge(model, state)
+        _, next_state = nnx.split(train_state)
+        return next_state, jnp.sum(batch["inputs"])
+
+      with mock.patch.object(train_utils, "jit_train_step", side_effect=lambda *args, **kwargs: args[5]):
+        wrapped_step, _ = train_utils.jit_train_and_eval_step(
+            config,
+            graphdef,
+            mesh,
+            diloco_state,
+            diloco_shardings,
+            inspect_inner_step,
+            params_shardings=None,
+        )
+
+      batch = {
+          "inputs": jax.device_put(jnp.ones((_NUM_REPLICAS, 2, 2), dtype=jnp.float32), NamedSharding(mesh, P("diloco")))
+      }
+      wrapped_step(diloco_state, batch, None)
+
+      _, expected_params_shardings, _ = nnx.split(single_replica_shardings.model, nnx.Param, ...)
+      self.assertIsInstance(captured["state_shardings"], nnx.State)
+      self.assertTrue(hasattr(captured["state_shardings"], "optimizer"))
+      self.assertEqual(captured["state_shardings"], single_replica_shardings)
+      self.assertIsInstance(captured["params_shardings"], nnx.State)
+      self.assertEqual(captured["params_shardings"], expected_params_shardings)
+
+  def test_diloco_gradient_accumulation_runs_with_single_replica_nnx_params_shardings(self):
+    """Gradient accumulation inside DiLoCo must succeed without a PyTree structure mismatch."""
+    mesh = _make_diloco_mesh(with_fsdp=True)
+    config = _make_plumbing_config(mesh, ga_steps=2)
+    with jax.set_mesh(mesh):
+      graphdef, pure_state, single_replica_shardings, diloco_shardings = _make_sharded_state(mesh)
+      diloco_state = spmd_diloco_sync.setup_diloco_initial_state(
+          state=pure_state,
+          config=config,
+          mesh=mesh,
+          state_mesh_shardings=single_replica_shardings,
+      )
+      if isinstance(diloco_state.step, nnx.Variable):
+        diloco_state = diloco_state.replace(step=diloco_state.step.get_value())
+
+      ga_cfg = SimpleNamespace(
+          gradient_accumulation_steps=2,
+          shard_optimizer_over_data=False,
+          parameter_memory_host_offload=False,
+          shard_mode=ShardMode.AUTO,
+          debug_sharding=False,
+          use_tunix_gradient_accumulation=False,
+          global_batch_size_to_train_on=4,
+          max_target_length=2,
+          routed_bias=False,
+          routed_bias_update_rate=0.0,
+          scan_layers=False,
+          model_call_mode="train",
+          override_model_config=False,
+      )
+
+      def toy_loss_fn(model, cfg, data, dropout_rng, params, is_train=True):
+        del cfg, dropout_rng, params, is_train  # Unused.
+        preds = model(data["inputs"])
+        residual = preds - data["targets"]
+        xent_sum = jnp.sum(jnp.square(residual))
+        total_weights = jnp.asarray(residual.size, dtype=jnp.float32)
+        return xent_sum, {
+            "xent_sum": xent_sum,
+            "total_weights": total_weights,
+            "moe_lb_loss": jnp.asarray(0.0, dtype=jnp.float32),
+            "indexer_loss": jnp.asarray(0.0, dtype=jnp.float32),
+            "mtp_loss": jnp.asarray(0.0, dtype=jnp.float32),
+        }
+
+      def ga_inner_step(model, cfg, inner_state_shardings, inner_params_shardings, state, batch, prng_key):
+        del cfg, inner_state_shardings, prng_key  # Unused.
+        train_state = nnx.merge(model, state)
+        loss, _, raw_grads = gradient_accumulation.gradient_accumulation_loss_and_grad(
+            toy_loss_fn,
+            ga_cfg,
+            train_state.model,
+            None,
+            inner_params_shardings,
+            batch,
+            None,
+        )
+        train_state.optimizer.update(train_state.model, raw_grads)
+        _, next_state = nnx.split(train_state)
+        return next_state, {"scalar": {"learning/loss": loss}}
+
+      # Passing params_shardings=None matches train.py under enable_diloco=True.
+      with mock.patch.object(train_utils, "jit_train_step", side_effect=lambda *args, **kwargs: jax.jit(args[5])):
+        p_train_step, _ = train_utils.jit_train_and_eval_step(
+            config,
+            graphdef,
+            mesh,
+            diloco_state,
+            diloco_shardings,
+            ga_inner_step,
+            params_shardings=None,
+        )
+
+      batch_sharding = NamedSharding(mesh, P("diloco"))
+      batch = {
+          "inputs": jax.device_put(jnp.ones((_NUM_REPLICAS, 4, 2), dtype=jnp.float32), batch_sharding),
+          "targets": jax.device_put(jnp.zeros((_NUM_REPLICAS, 4, 1), dtype=jnp.float32), batch_sharding),
+      }
+      next_state, metrics = p_train_step(diloco_state, batch, None)
+      self.assertEqual(int(next_state.step), 1)
+      # Initial weights are [[1], [1]] and bias [0], so inputs=[1, 1] -> pred=2.0, squared residual=4.0.
+      self.assertAlmostEqual(float(metrics["scalar"]["learning/loss"]), 4.0, places=4)
+
+  def test_train_compile_passes_single_replica_shardings_to_inner_train_step(self):
+    """`train_compile.main` must pass single-replica shardings (no leading `diloco`) to inner `train_step`."""
+    mesh = _make_diloco_mesh(with_fsdp=True)
+    config = _make_plumbing_config(mesh)
+    with jax.set_mesh(mesh):
+      graphdef, pure_state, single_replica_shardings, _ = _make_sharded_state(mesh, memory_kind="pinned_host")
+      abstract_state = jax.tree.map(
+          lambda x, s: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=s),
+          pure_state,
+          single_replica_shardings,
+      )
+      shaped_batch = {"inputs": jax.ShapeDtypeStruct((_NUM_REPLICAS, 2, 2), jnp.int32)}
+      captured = {}
+
+      def fake_build_diloco_train_step(cfg, train_step_partial, outer_params_shardings=None):
+        del cfg, outer_params_shardings  # Unused.
+        captured["partial_args"] = train_step_partial.args
+        return lambda state, batch, prng: (state, {})
+
+      with (
+          mock.patch.object(train_compile.pyconfig, "initialize", return_value=config),
+          mock.patch.object(train_compile, "validate_config"),
+          mock.patch.object(train_compile, "get_topology_mesh", return_value=mesh),
+          mock.patch.object(train_compile.max_utils, "print_system_information"),
+          mock.patch.object(
+              train_compile,
+              "get_shaped_inputs",
+              return_value=((abstract_state, shaped_batch), {}, single_replica_shardings, None, graphdef),
+          ),
+          mock.patch.object(train_compile.diloco, "build_diloco_train_step", side_effect=fake_build_diloco_train_step),
+          mock.patch.object(
+              train_compile,
+              "jit_and_compile",
+              return_value=SimpleNamespace(cost_analysis=lambda: None, memory_analysis=lambda: None),
+          ),
+          mock.patch.object(train_compile, "save_compiled"),
+      ):
+        train_compile.main(["", get_test_config_path()])
+
+      _, expected_params_shardings, _ = nnx.split(single_replica_shardings.model, nnx.Param, ...)
+      # train.train_step partial args are (model, config, state_mesh_shardings, params_shardings).
+      inner_state_shd = captured["partial_args"][2]
+      inner_params_shd = captured["partial_args"][3]
+      self.assertIsInstance(inner_state_shd, nnx.State)
+      self.assertEqual(inner_state_shd, single_replica_shardings)
+      self.assertIsInstance(inner_params_shd, nnx.State)
+      self.assertEqual(inner_params_shd, expected_params_shardings)
+
+  def test_train_step_lowers_under_diloco_with_host_offload_and_ga(self):
+    """Real `train.train_step` must lower inside `drjax.map_fn` with host offload and GA=2."""
+    mesh = _make_diloco_mesh(with_fsdp=True)
+    fsdp_size = mesh.shape["fsdp"]
+    config = initialize_pydantic(
+        [
+            "",
+            get_test_config_path(),
+            "enable_diloco=true",
+            f"ici_diloco_parallelism={_NUM_REPLICAS}",
+            f"ici_fsdp_parallelism={fsdp_size}",
+            "ici_data_parallelism=1",
+            "dcn_diloco_parallelism=1",
+            "dcn_data_parallelism=1",
+            "diloco_sync_period=4",
+            "gradient_accumulation_steps=2",
+            "parameter_memory_host_offload=true",
+            "optimizer_memory_host_offload=true",
+            "skip_jax_distributed_system=true",
+        ]
+    )
+    with jax.set_mesh(mesh):
+      graphdef, pure_state, single_replica_shardings, _ = _make_sharded_state(mesh, memory_kind="pinned_host")
+      abstract_single_replica = jax.tree.map(
+          lambda x, s: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=s),
+          pure_state,
+          single_replica_shardings,
+      )
+      abstract_diloco_state, diloco_shardings, _ = diloco.build_abstract_diloco_state(
+          config, abstract_single_replica, single_replica_shardings, mesh
+      )
+
+      def toy_loss_fn(model, cfg, data, dropout_rng, params, is_train=True):
+        del cfg, dropout_rng, params, is_train  # Unused.
+        preds = model(data["inputs"])
+        residual = preds - data["targets"]
+        xent_sum = jnp.sum(jnp.square(residual))
+        total_weights = jnp.asarray(residual.size, dtype=jnp.float32)
+        return xent_sum, {
+            "intermediate_outputs": {},
+            "xent_sum": xent_sum,
+            "total_weights": total_weights,
+            "moe_lb_loss": jnp.asarray(0.0, dtype=jnp.float32),
+            "indexer_loss": jnp.asarray(0.0, dtype=jnp.float32),
+            "mtp_loss": jnp.asarray(0.0, dtype=jnp.float32),
+        }
+
+      with mock.patch.object(train, "loss_fn", new=toy_loss_fn):
+        p_train_step, _ = train_utils.jit_train_and_eval_step(
+            config,
+            graphdef,
+            mesh,
+            abstract_diloco_state,
+            diloco_shardings,
+            train.train_step,
+            params_shardings=None,
+        )
+        batch_sharding = NamedSharding(mesh, P("diloco", "fsdp", None))
+        shaped_batch = {
+            "inputs": jax.ShapeDtypeStruct((_NUM_REPLICAS, 4, 2), jnp.float32, sharding=batch_sharding),
+            "targets": jax.ShapeDtypeStruct((_NUM_REPLICAS, 4, 1), jnp.float32, sharding=batch_sharding),
+        }
+        shaped_rng = jax.ShapeDtypeStruct(
+            jax.random.key(0).shape, jax.random.key(0).dtype, sharding=NamedSharding(mesh, P())
+        )
+        lowered = p_train_step.lower(abstract_diloco_state, shaped_batch, shaped_rng)
+        self.assertIsNotNone(lowered)
+
+  def test_streaming_train_step_lowers_under_diloco_with_host_offload(self):
+    """Streaming DiLoCo with `parameter_memory_host_offload=True` and `alpha=0.5` must lower cleanly."""
+    mesh = _make_diloco_mesh(with_fsdp=True)
+    fsdp_size = mesh.shape["fsdp"]
+    config = initialize_pydantic(
+        [
+            "",
+            get_test_config_path(),
+            "enable_diloco=true",
+            "enable_streaming_diloco=true",
+            "scan_layers=true",
+            "base_num_decoder_layers=2",
+            "num_diloco_fragments=3",
+            "diloco_sync_period=3",
+            "num_communication_overlapping_steps=1",
+            "communication_overlapping_alpha=0.5",
+            f"ici_diloco_parallelism={_NUM_REPLICAS}",
+            f"ici_fsdp_parallelism={fsdp_size}",
+            "ici_data_parallelism=1",
+            "dcn_diloco_parallelism=1",
+            "dcn_data_parallelism=1",
+            "parameter_memory_host_offload=true",
+            "optimizer_memory_host_offload=true",
+            "skip_jax_distributed_system=true",
+        ]
+    )
+
+    class _TinyScannedDecoder(nnx.Module):
+
+      def __init__(self):
+        self.layers = nnx.Param(jnp.ones((_NUM_LAYERS, 2, 2), dtype=jnp.float32))
+
+    class _TinyStreamingModel(nnx.Module):
+
+      def __init__(self):
+        self.decoder = _TinyScannedDecoder()
+        self.token_embedder = nnx.Param(jnp.ones((2, 2), dtype=jnp.float32))
+
+      def __call__(self, inputs):
+        layer_proj = jnp.matmul(inputs, jnp.sum(self.decoder.layers[...], axis=0))
+        return jnp.sum(layer_proj, axis=-1, keepdims=True) + jnp.mean(self.token_embedder[...])
+
+    with jax.set_mesh(mesh):
+      model = _TinyStreamingModel()
+      optimizer = nnx.Optimizer(model, optax.adamw(1e-2), wrt=nnx.Param)
+      train_state = TrainStateNNX(model, optimizer)
+      graphdef, pure_state = nnx.split(train_state)
+
+      host_fsdp = NamedSharding(mesh, P("fsdp"), memory_kind="pinned_host")
+      host_replicated = NamedSharding(mesh, P(), memory_kind="pinned_host")
+
+      def _assign_host_sharding(leaf):
+        if hasattr(leaf, "shape") and len(leaf.shape) >= 1 and leaf.shape[0] % fsdp_size == 0:
+          return host_fsdp
+        return host_replicated
+
+      single_replica_shardings = jax.tree.map(_assign_host_sharding, pure_state)
+      abstract_single_replica = jax.tree.map(
+          lambda x, s: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=s),
+          pure_state,
+          single_replica_shardings,
+      )
+      abstract_diloco_state, diloco_shardings, _ = diloco.build_abstract_diloco_state(
+          config, abstract_single_replica, single_replica_shardings, mesh
+      )
+
+      def toy_loss_fn(inner_model, cfg, data, dropout_rng, params, is_train=True):
+        del cfg, dropout_rng, params, is_train  # Unused.
+        preds = inner_model(data["inputs"])
+        residual = preds - data["targets"]
+        xent_sum = jnp.sum(jnp.square(residual))
+        total_weights = jnp.asarray(residual.size, dtype=jnp.float32)
+        return xent_sum, {
+            "intermediate_outputs": {},
+            "xent_sum": xent_sum,
+            "total_weights": total_weights,
+            "moe_lb_loss": jnp.asarray(0.0, dtype=jnp.float32),
+            "indexer_loss": jnp.asarray(0.0, dtype=jnp.float32),
+            "mtp_loss": jnp.asarray(0.0, dtype=jnp.float32),
+        }
+
+      with mock.patch.object(train, "loss_fn", new=toy_loss_fn):
+        p_train_step, _ = train_utils.jit_train_and_eval_step(
+            config,
+            graphdef,
+            mesh,
+            abstract_diloco_state,
+            diloco_shardings,
+            train.train_step,
+            params_shardings=None,
+        )
+        batch_sharding = NamedSharding(mesh, P("diloco", "fsdp", None))
+        shaped_batch = {
+            "inputs": jax.ShapeDtypeStruct((_NUM_REPLICAS, 4, 2), jnp.float32, sharding=batch_sharding),
+            "targets": jax.ShapeDtypeStruct((_NUM_REPLICAS, 4, 1), jnp.float32, sharding=batch_sharding),
+        }
+        shaped_rng = jax.ShapeDtypeStruct(
+            jax.random.key(0).shape, jax.random.key(0).dtype, sharding=NamedSharding(mesh, P())
+        )
+        lowered = p_train_step.lower(abstract_diloco_state, shaped_batch, shaped_rng)
+        self.assertIsNotNone(lowered)
 
 
 if __name__ == "__main__":

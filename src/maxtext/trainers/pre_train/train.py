@@ -741,6 +741,26 @@ def _filter_shardings_for_tree(shardings_tree, target_tree):
   )
 
 
+def _move_host_offload_to_device(tree, device_shardings, config):
+  """Moves host-offloaded tensors to device memory safely under both standard and DiLoCo tracing."""
+  if getattr(config, "enable_diloco", False):
+    # `drjax.map_fn` traces `train_step` inside `jax.vmap(..., spmd_axis_name="diloco")`,
+    # where `jax.device_put` with a single-replica `NamedSharding` drops `axis_data` and
+    # applies the PartitionSpec starting at axis 0 (`diloco`). Move via `jax.memory.Space.Device`
+    # and apply sharding constraints separately so `vmap` lifts them over `diloco`.
+    moved = jax.device_put(tree, jax.memory.Space.Device)
+    return jax.tree_util.tree_map(
+        lambda x, s: (
+            x
+            if s is None or s is jax.memory.Space.Device
+            else sharding.maybe_shard_with_name(x, s, shard_mode=config.shard_mode, debug_sharding=config.debug_sharding)
+        ),
+        moved,
+        device_shardings,
+    )
+  return jax.device_put(tree, device_shardings)
+
+
 def train_step(model, config, state_mesh_shardings, params_shardings, state, data, dropout_rng=None):
   """Training step for the NNX model.
 
@@ -803,13 +823,13 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
       curr_param_shardings = (
           _filter_shardings_for_tree(ga_params_shardings, curr_params) if enable_lora else ga_params_shardings
       )
-      curr_params = jax.device_put(curr_params, curr_param_shardings)
+      curr_params = _move_host_offload_to_device(curr_params, curr_param_shardings, config)
       nnx.update(state.model, curr_params)
       if enable_lora:
         _, frozen_params, _ = nnx.split(frozen_and_rest, nnx.Param, ...)
         if jax.tree.leaves(frozen_params, is_leaf=lambda x: isinstance(x, nnx.Variable)):
           frozen_shardings = _filter_shardings_for_tree(ga_params_shardings, frozen_params)
-          nnx.update(state.model, jax.device_put(frozen_params, frozen_shardings))
+          nnx.update(state.model, _move_host_offload_to_device(frozen_params, frozen_shardings, config))
         ga_params_shardings = curr_param_shardings
       if pre_step_leaves_by_key is not None and "model" in pre_step_leaves_by_key:
         pre_step_leaves_by_key["model"] = jax.tree_util.tree_leaves(nnx.state(state.model, nnx.Not(nnx.Intermediate)))
@@ -851,13 +871,15 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
       curr_param_shardings = (
           _filter_shardings_for_tree(device_param_shardings, curr_params) if enable_lora else device_param_shardings
       )
-      curr_params = jax.device_put(curr_params, curr_param_shardings)
+      curr_params = _move_host_offload_to_device(curr_params, curr_param_shardings, config)
       nnx.update(state.model, curr_params)  # ensure state.model has device params for optimizer update
       if enable_lora:
         _, frozen_params, non_param_rest_init = nnx.split(rest, nnx.Param, ...)
         if jax.tree.leaves(frozen_params, is_leaf=lambda x: isinstance(x, nnx.Variable)):
           frozen_shardings = _filter_shardings_for_tree(device_param_shardings, frozen_params)
-          rest = nnx.State.merge(jax.device_put(frozen_params, frozen_shardings), non_param_rest_init)
+          rest = nnx.State.merge(
+              _move_host_offload_to_device(frozen_params, frozen_shardings, config), non_param_rest_init
+          )
     if config.shard_optimizer_over_data:
       param_sharding_lookup = {}
       for p, s in jax.tree_util.tree_leaves_with_path(
@@ -927,7 +949,7 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
     )
     if getattr(getattr(config, "lora", None), "enable_lora", False):
       grad_device_shardings = _filter_shardings_for_tree(grad_device_shardings, raw_grads)
-    raw_grads = jax.device_put(raw_grads, grad_device_shardings)
+    raw_grads = _move_host_offload_to_device(raw_grads, grad_device_shardings, config)
 
   # Extract aux fields into locals
   intermediate_outputs = aux["intermediate_outputs"]
@@ -964,7 +986,7 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
         is_leaf=lambda x: isinstance(x, NamedSharding),
     )
     opt_state = nnx.state(state.optimizer)
-    new_opt_state = jax.device_put(opt_state, device_opt_shardings)
+    new_opt_state = _move_host_offload_to_device(opt_state, device_opt_shardings, config)
     nnx.update(state.optimizer, new_opt_state)
     if pre_step_leaves_by_key is not None and "optimizer" in pre_step_leaves_by_key:
       pre_step_leaves_by_key["optimizer"] = jax.tree_util.tree_leaves(
@@ -1694,9 +1716,10 @@ def train_loop(config, recorder, state=None, elastic_retry_cache=None):
     jit_model_eval = build_eval_graphdef(config, jit_model, state)
 
   if config.enable_diloco:
-    # DiLoCoTrainState.params already holds the param shardings the inner step needs;
-    # the Zero-1 opt overlay doesn't apply through the diloco wrapper.
-    params_shardings = state_mesh_shardings.params
+    # jit_train_and_eval_step strips the leading 'diloco' axis from
+    # state_mesh_shardings.inner_state and derives single-replica nnx.State
+    # param shardings for the inner train_step.
+    params_shardings = None
   else:
     params_shardings, state_mesh_shardings = sharding.maybe_update_params_sharding_with_opt(config, state_mesh_shardings)
 
