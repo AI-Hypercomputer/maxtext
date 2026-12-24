@@ -15,11 +15,16 @@
 # limitations under the License.
 
 # Publishes versioned MaxText documentation on Read the Docs via API v3.
-# Waits for PyPI CDN propagation first so .readthedocs.yml pre_build checks pass.
+# In the release pipeline, publish_to_pypi already waits for OSS Exit Gate to
+# publish the package to PyPI; this script performs a final PyPI CDN visibility
+# check so .readthedocs.yml pre_build checks see HTTP 200.
 #
 # Required environment variables:
-#   READTHEDOCS_TOKEN - Read the Docs API v3 token
-#   PYPI_VERSION      - MaxText package version (e.g., 0.2.6)
+#   READTHEDOCS_TOKEN  - Read the Docs API v3 token
+#   PYPI_VERSION       - MaxText package version (e.g., 0.2.6)
+# Optional environment variables:
+#   PYPI_WAIT_ATTEMPTS - Max PyPI polling attempts (default: 36)
+#   PYPI_WAIT_INTERVAL - Seconds between PyPI polls (default: 5)
 
 set -euo pipefail
 
@@ -33,19 +38,22 @@ RTD_PROJECT="maxtext"
 RTD_VERSION="maxtext-v${PYPI_VERSION}"
 API_BASE="https://app.readthedocs.org/api/v3/projects/${RTD_PROJECT}"
 
-# Wait for PyPI CDN propagation so .readthedocs.yml pre_build check sees HTTP 200.
-echo "Waiting for maxtext ${PYPI_VERSION} to become visible on PyPI..."
-for i in {1..24}; do
-  PYPI_STATUS=$(curl -sS -o /dev/null -w "%{http_code}" "https://pypi.org/pypi/maxtext/${PYPI_VERSION}/json") || PYPI_STATUS="000"
+# Final PyPI CDN visibility check so .readthedocs.yml pre_build sees HTTP 200
+# (publish_to_pypi waits for OSS Exit Gate PyPI publication before this job runs).
+PYPI_WAIT_ATTEMPTS="${PYPI_WAIT_ATTEMPTS:-36}"
+PYPI_WAIT_INTERVAL="${PYPI_WAIT_INTERVAL:-5}"
+echo "Verifying maxtext ${PYPI_VERSION} is visible on PyPI..."
+for ((i = 1; i <= PYPI_WAIT_ATTEMPTS; i++)); do
+  PYPI_STATUS=$(curl -sS --max-time 15 -o /dev/null -w "%{http_code}" "https://pypi.org/pypi/maxtext/${PYPI_VERSION}/json") || PYPI_STATUS="000"
   if [[ "${PYPI_STATUS}" == "200" ]]; then
     echo "Confirmed maxtext ${PYPI_VERSION} is live on PyPI."
     break
   fi
-  if [[ "${i}" == "24" ]]; then
+  if [[ "${i}" -eq "${PYPI_WAIT_ATTEMPTS}" ]]; then
     echo "Error: Timed out waiting for maxtext ${PYPI_VERSION} on PyPI (HTTP ${PYPI_STATUS})."
     exit 1
   fi
-  sleep 5
+  sleep "${PYPI_WAIT_INTERVAL}"
 done
 
 echo "Syncing versions on Read the Docs..."
