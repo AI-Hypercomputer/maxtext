@@ -289,6 +289,55 @@ jobs:
               fail(f"refusing to empty {', '.join(emptied)}: the live data has rows there. If that is "
                    "expected, run this workflow by hand with allow_shrink.")
 
+          # Health check: warn (without blocking dashboard publish) if recent 14-day JUnit collection
+          # degrades due to missing token or inbox misses, or if uncollected_runs > 0.
+          warnings = []
+          uncollected = meta.get("uncollected_runs")
+          if isinstance(uncollected, int) and not isinstance(uncollected, bool) and uncollected > 0:
+            warnings.append(f"meta.json reports uncollected_runs={uncollected}")
+          suites_months = (groups.get("suites") or {}).get("months") or []
+          cutoff_14d = new_time - datetime.timedelta(days=14)
+          recent_suites = 0
+          missing_reasons = {}
+          for month in suites_months:
+            doc = read_json(new_dir / f"suites-{month}.json", f"suites-{month}.json")
+            tables = doc.get("tables")
+            table = tables.get("suites") if isinstance(tables, dict) else None
+            cols = table.get("columns") if isinstance(table, dict) else None
+            rows_list = table.get("rows") if isinstance(table, dict) else None
+            if not isinstance(cols, list) or not isinstance(rows_list, list):
+              continue
+            if "created_at" not in cols or "reason" not in cols:
+              continue
+            ci, ri = cols.index("created_at"), cols.index("reason")
+            for row in rows_list:
+              if not isinstance(row, list) or len(row) <= max(ci, ri):
+                continue
+              ts_val = row[ci]
+              if not isinstance(ts_val, str):
+                continue
+              try:
+                row_time = datetime.datetime.fromisoformat(ts_val)
+              except ValueError:
+                continue
+              if row_time.tzinfo is not None:
+                row_time = row_time.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+              if row_time >= cutoff_14d:
+                recent_suites += 1
+                reason = row[ri]
+                if reason in ("not_read_no_token", "not_in_inbox"):
+                  missing_reasons[reason] = missing_reasons.get(reason, 0) + 1
+          missing_total = sum(missing_reasons.values())
+          if recent_suites > 0 and missing_total / recent_suites > 0.10:
+            pct = missing_total / recent_suites * 100
+            breakdown = ", ".join(f"{k}={v:,}" for k, v in sorted(missing_reasons.items()))
+            warnings.append(
+                f"JUnit collection degraded over the last 14 days: {missing_total:,}/{recent_suites:,} "
+                f"suite rows ({pct:.1f}%) missing ({breakdown})"
+            )
+          for w in warnings:
+            print(f"::warning::{w}")
+
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
             out.write(f"publish={'true' if publish else 'false'}\n")
             out.write(f"generated_at={meta['generated_at']}\n")
@@ -305,6 +354,8 @@ jobs:
           if os.environ.get("GITHUB_STEP_SUMMARY"):
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
               summary.write(line + "\n")
+              for w in warnings:
+                summary.write(f"\n> [!WARNING]\n> {w}\n")
 
       - name: Publish to gh-pages
         if: steps.check.outputs.publish == 'true' && inputs.dry_run != true
