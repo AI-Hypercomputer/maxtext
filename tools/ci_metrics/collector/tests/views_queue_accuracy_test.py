@@ -858,6 +858,33 @@ class ViewsQueueAccuracyTest(unittest.TestCase):
     data = views.load_month(_FakeStore(records), MONTH)
     self.assertEqual(data.merged_pr_runs.get(6710), 710)
 
+  def test_prefer_runs_that_tested_skips_post_merge_hosted_only_run(self) -> None:
+    # Run 720 tested PR 6720 before merge; Run 721 ran 5 days after merge with only Hosted jobs (no tests).
+    merged = BASE + timedelta(hours=1)
+    later = merged + timedelta(days=5)
+    records: list[rows.Row] = [
+        _run(720, attempt=1, pr=6720, created_at=BASE, run_started_at=BASE, merged_at=merged, conclusion="success"),
+        _executed_job(720, 1, "TPU Pretrain / Execute Tests (1) / tpu-unit", TPU_LABEL, attempt=1, created=BASE),
+        _run(721, attempt=1, pr=6720, created_at=later, run_started_at=later, merged_at=merged, conclusion="success"),
+        _executed_job(721, 2, "Analyze", HOSTED_LABEL, attempt=1, created=later, setup_s=None, test_s=13),
+    ]
+    data = views.load_month(_FakeStore(records), MONTH)
+    self.assertEqual(data.merged_pr_runs.get(6720), 720)
+
+  def test_attempt2_without_timestamps_does_not_fall_back_to_attempt1_created_at(self) -> None:
+    day1 = BASE
+    day5 = BASE + timedelta(days=4)
+    records: list[rows.Row] = [
+        _run(730, attempt=1, pr=6730, created_at=day1, run_started_at=day1, conclusion="failure"),
+        _executed_job(730, 1, "Analyze", HOSTED_LABEL, attempt=1, created=day1, setup_s=None, test_s=60),
+        _run(730, attempt=2, pr=6730, created_at=day1, run_started_at=None, conclusion="cancelled"),
+    ]
+    data = views.load_month(_FakeStore(records), MONTH)
+    att2 = data.attempts.get((730, 2))
+    self.assertIsNotNone(att2)
+    assert att2 is not None
+    self.assertIsNone(views._attempt_window(att2))
+
 
 if __name__ == "__main__":
   unittest.main()
