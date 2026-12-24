@@ -1568,11 +1568,14 @@ def _prepare_host_embed_gathers(
     segment_ids: jax.Array | None,
     *,
     recorded_ids_map: dict[tuple[Any, ...], list[jax.Array]] | None = None,
+    include_paths: frozenset[tuple[Any, ...]] | None = None,
 ) -> tuple[dict[tuple[Any, ...], tuple[jax.Array, ...]], dict[tuple[Any, ...], dict[str, Any]]]:
   """Pre-gathers rows for every `HostOffloadedEmbed` call in `model`."""
   gathered_map: dict[tuple[Any, ...], tuple[jax.Array, ...]] = {}
   meta_map: dict[tuple[Any, ...], dict[str, Any]] = {}
   for param_path, embed_mod, parent_mod in _collect_host_embeds(model):
+    if include_paths is not None and param_path not in include_paths:
+      continue
     if isinstance(parent_mod, EmbedIdsFromTokensProvider):
       has_custom_ids_fn = True
       ids_list = [parent_mod.embed_ids_from_tokens(input_tokens, segment_ids=segment_ids)]
@@ -1831,7 +1834,8 @@ def pure_value_and_grad(
 ) -> tuple[Any, tuple[nnx.State, nnx.State]]:
   """Pure-state `value_and_grad` for `train.py` with row-sparse host-embed gradients."""
   probe_model = nnx.merge(model_graphdef, curr_params, custom_params, rest, copy=True)
-  if not _collect_host_embeds(probe_model):
+  curr_param_paths = frozenset(tuple(p) for p, _ in nnx.to_flat_state(curr_params))
+  if not any(p in curr_param_paths for p, _, _ in _collect_host_embeds(probe_model)):
     return jax.value_and_grad(diff_wrapper, argnums=(0, 1), has_aux=has_aux)(
         curr_params, custom_params, rest, config, data
     )
@@ -1840,7 +1844,9 @@ def pure_value_and_grad(
         "m3_offload.pure_value_and_grad requires explicit `input_tokens` "
         "when HostOffloadedEmbed modules are present; refusing dense HBM fallback."
     )
-  gathered_map, meta_map = _prepare_host_embed_gathers(probe_model, input_tokens, segment_ids)
+  gathered_map, meta_map = _prepare_host_embed_gathers(
+      probe_model, input_tokens, segment_ids, include_paths=curr_param_paths
+  )
   if not gathered_map:
     raise ValueError(
         "m3_offload.pure_value_and_grad found HostOffloadedEmbed modules but pre-gather produced no active gathers."
@@ -1882,9 +1888,13 @@ def pure_value_and_grad(
     custom_skip = frozenset(p for p, m in meta_map.items() if m["has_custom_ids_fn"])
     with _capture_embed_ids_context(skip_paths=custom_skip) as recorded_ids:
       diff_wrapper(curr_params, custom_params, nnx.clone(rest), config, data)
-    dense_paths = frozenset(recorded_ids.pop("__dense_paths__", set()))
+    dense_paths = frozenset(recorded_ids.pop("__dense_paths__", set())) & curr_param_paths
     gathered_map, meta_map = _prepare_host_embed_gathers(
-        probe_model, input_tokens, segment_ids, recorded_ids_map=recorded_ids
+        probe_model,
+        input_tokens,
+        segment_ids,
+        recorded_ids_map=recorded_ids,
+        include_paths=curr_param_paths,
     )
     val_out, (dev_grads, custom_grads, d_gathered_map, d_dense_map) = _run_grad(
         gathered_map, meta_map, check_identity=False, dense_paths=dense_paths

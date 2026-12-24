@@ -526,11 +526,10 @@ class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):  # pylint: disable=abst
     self._state_graphdef: Any = None
     self._replicated_batch_warned: bool = False
     self._fwd_only_replicated_batch_warned: bool = False
-    # Which parameters `trainable_parameters_mask` freezes, as a function of the parameter tree,
-    # or None when it freezes none. `_freeze_mask` caches its value for the compiled kernels.
-    self._freeze_mask_fn = optimizers.get_path_mask_fn(
-        training_config.trainable_parameters_mask, match_returns_true=False
-    )
+    # Which parameters `trainable_parameters_mask` / `frozen_parameters_mask` freeze, as a function
+    # of the parameter tree, or None when neither freezes anything. `_freeze_mask` caches its value
+    # for the compiled kernels.
+    self._freeze_mask_fn = optimizers.get_freeze_mask_fn(training_config)
     self._freeze_mask: Any = None
     if not training_config.model_name:
       raise ValueError("training_config.model_name must be specified")

@@ -2620,6 +2620,210 @@ class TrainableParametersMaskTest(parameterized.TestCase):
     # When no trainable mask is provided, nothing is frozen by this mechanism
     self.assertFalse(jax.numpy.all(updates["layer1"]["kernel"] == 0))
 
+  def test_get_optimizer_with_frozen_parameters_mask(self):
+    """Test get_optimizer with frozen_parameters_mask (blacklist) and AdamW weight decay."""
+    argv = [
+        "",
+        get_test_config_path(),
+        "run_name=test_with_frozen_mask",
+        "frozen_parameters_mask=['.*embed.*', 'layer3/.*']",
+        "adam_weight_decay=0.1",
+    ]
+    config = pyconfig.initialize(argv)
+
+    opt = optimizers.get_optimizer(config, lambda step: 1.0)
+    params = {
+        "embed": {"embedding": jax.numpy.ones((2, 2))},
+        "layer1": {"kernel": jax.numpy.ones((2, 2))},
+        "layer3": {"ln": {"scale": jax.numpy.ones((2, 2))}},
+    }
+    grads = jax.tree_util.tree_map(lambda x: jax.numpy.ones_like(x) * 0.5, params)
+
+    opt_state = opt.init(params)
+    updates, _ = opt.update(grads, opt_state, params)
+
+    self.assertTrue(jax.numpy.all(updates["embed"]["embedding"] == 0))
+    self.assertTrue(jax.numpy.all(updates["layer3"]["ln"]["scale"] == 0))
+    self.assertFalse(jax.numpy.all(updates["layer1"]["kernel"] == 0))
+
+  def test_get_optimizer_with_combined_trainable_and_frozen_masks(self):
+    """Test combining trainable_parameters_mask (whitelist) and frozen_parameters_mask (blacklist)."""
+    argv = [
+        "",
+        get_test_config_path(),
+        "run_name=test_combined_masks",
+        "trainable_parameters_mask=['layer1/.*', 'layer2/.*']",
+        "frozen_parameters_mask=['.*bias.*']",
+    ]
+    config = pyconfig.initialize(argv)
+    opt = optimizers.get_optimizer(config, lambda step: 1.0)
+
+    params = {
+        "layer1": {"kernel": jax.numpy.ones((2, 2)), "bias": jax.numpy.ones((2,))},
+        "layer2": {"kernel": jax.numpy.ones((2, 2))},
+        "layer3": {"kernel": jax.numpy.ones((2, 2))},
+    }
+    grads = jax.tree_util.tree_map(lambda x: jax.numpy.ones_like(x) * 0.5, params)
+    opt_state = opt.init(params)
+    updates, _ = opt.update(grads, opt_state, params)
+
+    # Whitelisted and not blacklisted -> trained
+    self.assertFalse(jax.numpy.all(updates["layer1"]["kernel"] == 0))
+    self.assertFalse(jax.numpy.all(updates["layer2"]["kernel"] == 0))
+    # Whitelisted by layer1/.* but overridden by frozen_parameters_mask -> frozen
+    self.assertTrue(jax.numpy.all(updates["layer1"]["bias"] == 0))
+    # Not in whitelist -> frozen
+    self.assertTrue(jax.numpy.all(updates["layer3"]["kernel"] == 0))
+
+  def test_nnx_optimizer_with_trainable_param_filter_avoids_partition_state(self):
+    """Pre-filtered `wrt` avoids PartitionState wrappers and emits no spurious freeze warning."""
+
+    class _TwoLayerModule(nnx.Module):
+
+      def __init__(self):
+        self.frozen_linear = nnx.Linear(2, 2, rngs=nnx.Rngs(0))
+        self.trainable_linear = nnx.Linear(2, 2, rngs=nnx.Rngs(1))
+
+    argv = [
+        "",
+        get_test_config_path(),
+        "run_name=test_nnx_wrt_filter",
+        "frozen_parameters_mask=['frozen_linear']",
+        "adam_weight_decay=0.1",
+    ]
+    config = pyconfig.initialize(argv)
+    model = _TwoLayerModule()
+    tx = optimizers.get_optimizer(config, lambda step: 0.1, model=model)
+    wrt = optimizers.get_trainable_param_filter(config)
+    with patch.object(optimizers.max_logging, "warning") as mock_warning:
+      nnx_opt = nnx.Optimizer(model, tx, wrt=wrt)
+      mock_warning.assert_not_called()
+
+    # Because wrt pre-filtered out frozen_linear, opt_state should be a direct AdamW tuple, not PartitionState.
+    self.assertNotIsInstance(nnx_opt.opt_state, optax.transforms.PartitionState)
+    opt_state_pure = nnx.as_pure(nnx_opt.opt_state)
+    self.assertIn("trainable_linear", opt_state_pure[0].mu)
+    self.assertNotIn("frozen_linear", opt_state_pure[0].mu)
+
+    frozen_before = model.frozen_linear.kernel.get_value().copy()
+    trainable_before = model.trainable_linear.kernel.get_value().copy()
+    grads = jax.tree_util.tree_map(lambda x: jnp.ones_like(x) * 0.5, nnx.state(model, wrt))
+    nnx_opt.update(model, grads)
+
+    np.testing.assert_array_equal(model.frozen_linear.kernel.get_value(), frozen_before)
+    self.assertFalse(jnp.allclose(model.trainable_linear.kernel.get_value(), trainable_before))
+
+  @parameterized.product(
+      muon_type=("optax_muon", "maxtext_muon", "split_muon"),
+      pre_filter=(True, False),
+  )
+  def test_muon_with_parameter_freezing(self, muon_type, pre_filter):
+    """All three Muon variants work with parameter freezing for both pre-filtered (`wrt`) and unfiltered callers."""
+
+    class _MuonFreezeModel(nnx.Module):
+
+      def __init__(self):
+        self.frozen_block = nnx.Dict(kernel=nnx.Param(jnp.ones((4, 4), dtype=jnp.float32)))
+        self.trainable_block = nnx.Dict(
+            kernel=nnx.Param(jnp.ones((4, 4), dtype=jnp.float32)),
+            scale=nnx.Param(jnp.ones((4,), dtype=jnp.float32)),
+        )
+
+    extra = [
+        f"muon_type={muon_type}",
+        "opt_type=muon",
+        "muon_weight_decay=0.1",
+        "adam_weight_decay=0.1",
+        "frozen_parameters_mask=['frozen_block']",
+    ]
+    if muon_type in ("optax_muon", "split_muon"):
+      extra.append("muon_use_all_to_all=False")
+    config = pyconfig.initialize(["", get_test_config_path(), "run_name=test_muon_freeze", *extra])
+    model = _MuonFreezeModel()
+    frozen_before = model.frozen_block.kernel[...].copy()
+    trainable_k_before = model.trainable_block.kernel[...].copy()
+    trainable_s_before = model.trainable_block.scale[...].copy()
+
+    tx = optimizers.get_optimizer(config, lambda step: 0.1, model=model)
+    wrt = optimizers.get_trainable_param_filter(config) if pre_filter else nnx.Param
+    nnx_opt = nnx.Optimizer(model, tx, wrt=wrt)
+
+    if pre_filter:
+      slots = [jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_leaves_with_path(nnx.state(nnx_opt))]
+      self.assertFalse([s for s in slots if "frozen_block" in s], slots)
+
+    grads = jax.tree_util.tree_map(lambda x: jnp.ones_like(x) * 0.5, nnx.state(model, wrt))
+    nnx_opt.update(model, grads)
+
+    np.testing.assert_array_equal(model.frozen_block.kernel[...], frozen_before)
+    self.assertFalse(jnp.allclose(model.trainable_block.kernel[...], trainable_k_before))
+    self.assertFalse(jnp.allclose(model.trainable_block.scale[...], trainable_s_before))
+
+  def test_untrainable_param_coexists_with_wrt_pre_filtered_freeze_mask(self):
+    """UntrainableParam (`freeze_params`) and `wrt`-filtered regex freeze masks compose without collision."""
+    model = _WeightDecayModel()
+    config = pyconfig.initialize(
+        [
+            "",
+            get_test_config_path(),
+            "run_name=test_untrainable_wrt_coexist",
+            "opt_type=adamw",
+            "adam_weight_decay=0.5",
+            "trainable_parameters_mask=['kernel','bound_scale']",
+        ]
+    )
+    tx = optimizers.get_optimizer(config, lambda step: 1.0, model=model)
+    wrt = optimizers.get_trainable_param_filter(config)
+    optimizer = nnx.Optimizer(model, tx, wrt=wrt)
+    optimizer.update(model, jax.tree_util.tree_map(jnp.zeros_like, nnx.state(model, wrt)))
+
+    self.assertFalse(jnp.array_equal(model.decoder.layer.kernel[...], jnp.ones((2, 2))))
+    self.assertTrue(jnp.array_equal(model.decoder.layer.frozen_kernel[...], jnp.ones((2, 2))))
+    self.assertEqual(float(model.bound_scale[...]), 3.0)
+
+  def test_partitioned_freeze_state_handles_sliced_trainable_only_updates(self):
+    """Sliced trainable-only updates (as in HostOffloadedOptimizer._update_selective) still match PartitionState."""
+    config = pyconfig.initialize(
+        [
+            "",
+            get_test_config_path(),
+            "run_name=test_sliced_partition_update",
+            "opt_type=adamw",
+            "adam_weight_decay=0.1",
+            "frozen_parameters_mask=['frozen_layer']",
+        ]
+    )
+    opt = optimizers.get_optimizer(config, lambda step: 0.1)
+    all_params = {
+        "frozen_layer": {"kernel": jnp.ones((2, 2))},
+        "trainable_layer": {"kernel": jnp.ones((2, 2))},
+    }
+    state = opt.init(all_params)
+    self.assertIsInstance(state, optax.transforms.PartitionState)
+
+    # Slice to a trainable-only subtree (zero frozen leaves), matching selective host offload updates.
+    sliced_params = {"trainable_layer": all_params["trainable_layer"]}
+    sliced_grads = {"trainable_layer": {"kernel": jnp.ones((2, 2)) * 0.5}}
+    sliced_trainable_inner = state.inner_states["trainable"].inner_state
+    sliced_state = optax.transforms.PartitionState(
+        inner_states={
+            "frozen": state.inner_states["frozen"],
+            "trainable": optax.MaskedState(
+                inner_state=(
+                    optax.ScaleByAdamState(
+                        count=sliced_trainable_inner[0].count,
+                        mu={"trainable_layer": sliced_trainable_inner[0].mu["trainable_layer"]},
+                        nu={"trainable_layer": sliced_trainable_inner[0].nu["trainable_layer"]},
+                    ),
+                    *sliced_trainable_inner[1:],
+                )
+            ),
+        }
+    )
+    updates, new_state = opt.update(sliced_grads, sliced_state, sliced_params)
+    self.assertIsInstance(new_state, optax.transforms.PartitionState)
+    self.assertFalse(jnp.all(updates["trainable_layer"]["kernel"] == 0))
+
   def test_get_optimizer_with_trainable_mask_and_skip_step_on_spikes(self):
     """get_optimizer keeps opt_state['is_skipped'] at top level when masking parameters."""
     argv = [

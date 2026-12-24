@@ -15,6 +15,7 @@
 # pylint: disable=bare-except, consider-using-generator, too-many-positional-arguments
 """Utils that are only interesting to MaxText."""
 
+import functools
 import math
 import re
 from typing import Any
@@ -58,6 +59,92 @@ def get_path_mask_fn(patterns, match_returns_true=True):
     return jax.tree_util.tree_map_with_path(_is_masked, params)
 
   return mask_fn
+
+
+def _get_effective_freeze_patterns(config) -> tuple[list[str], list[str]]:
+  """Returns `(trainable_patterns, frozen_patterns)` configured via regex masks."""
+  trainable_patterns = list(config.trainable_parameters_mask)
+  frozen_patterns = list(config.frozen_parameters_mask)
+  return trainable_patterns, frozen_patterns
+
+
+def _build_path_trainable_predicate(config):
+  """Returns `is_trainable_path(path_str: str) -> bool`, or None if no regex freeze masks are set."""
+  trainable_patterns, frozen_patterns = _get_effective_freeze_patterns(config)
+  if not trainable_patterns and not frozen_patterns:
+    return None
+
+  compiled_trainable = [re.compile(p) for p in trainable_patterns]
+  compiled_frozen = [re.compile(p) for p in frozen_patterns]
+
+  def is_trainable_path(path_str: str) -> bool:
+    is_trainable = True
+    if compiled_trainable:
+      is_trainable = any(p.search(path_str) for p in compiled_trainable)
+    if is_trainable and compiled_frozen:
+      if any(p.search(path_str) for p in compiled_frozen):
+        is_trainable = False
+    return is_trainable
+
+  return is_trainable_path
+
+
+def get_freeze_mask_fn(config):
+  """Creates a boolean mask function returning True for frozen leaves and False for trainable ones.
+
+  Supports `trainable_parameters_mask` (whitelist) and `frozen_parameters_mask` (blacklist, which takes
+  precedence when both are set). Returns None when neither mask is configured.
+  """
+  is_trainable_path = _build_path_trainable_predicate(config)
+  if is_trainable_path is None:
+    return None
+
+  def mask_fn(params):
+    def _is_path_frozen(path, _):
+      path_str = jax.tree_util.keystr(path, simple=True, separator="/")
+      return not is_trainable_path(path_str)
+
+    return jax.tree_util.tree_map_with_path(_is_path_frozen, params)
+
+  return mask_fn
+
+
+def get_trainable_param_filter(config) -> nnx.filterlib.Filter:
+  """Returns an NNX Filter matching only trainable parameters according to config."""
+  base_param_type = (
+      getattr(nnx, "LoRAParam", nnx.Param) if getattr(getattr(config, "lora", None), "enable_lora", False) else nnx.Param
+  )
+  is_trainable_path = _build_path_trainable_predicate(config)
+  if is_trainable_path is None:
+    return base_param_type
+
+  base_pred = nnx.filterlib.to_predicate(base_param_type)
+
+  def _trainable_predicate(path, x) -> bool:
+    if not base_pred(path, x):
+      return False
+    path_str = "/".join(str(p) for p in path)
+    return is_trainable_path(path_str)
+
+  return _trainable_predicate
+
+
+def _filter_tree_for_target(source_tree, target_tree):
+  """Extracts the subset of `source_tree` whose keys and container types (`nnx.State` vs `dict`) match `target_tree`."""
+  if source_tree is None:
+    return None
+
+  def _filter_node(s_node, t_node):
+    s_is_map = isinstance(s_node, (nnx.State, dict)) and not isinstance(s_node, nnx.Variable)
+    t_is_map = isinstance(t_node, (nnx.State, dict)) and not isinstance(t_node, nnx.Variable)
+    if s_is_map and t_is_map:
+      s_map = s_node.raw_mapping if isinstance(s_node, nnx.State) else s_node
+      t_map = t_node.raw_mapping if isinstance(t_node, nnx.State) else t_node
+      filtered = {k: _filter_node(s_map[k], v) for k, v in t_map.items() if k in s_map}
+      return nnx.State(filtered) if isinstance(t_node, nnx.State) else filtered
+    return s_node
+
+  return _filter_node(source_tree, target_tree)
 
 
 def get_adamw_mask(config):
@@ -109,6 +196,8 @@ def freeze_params(tx, frozen_paths):
         raise ValueError(f"UntrainableParam weights would be trained: {name}. Pass the model to get_optimizer.")
     return tx.init(params)
 
+  if frozen_paths:
+    init.has_freeze_partition = True
   return tx._replace(init=init)
 
 
@@ -241,7 +330,9 @@ def skip_step_on_spikes(
 
 
 def _resolve_mask_container(mask, tree):
-  """Matches `mask` container type (`nnx.State` vs `dict`) to `tree`."""
+  """Matches `mask` keys and container type (`nnx.State` vs `dict`) to `tree`."""
+  if isinstance(mask, (nnx.State, dict)) and isinstance(tree, (nnx.State, dict)):
+    return _filter_tree_for_target(mask, tree)
   if isinstance(mask, nnx.State) and not isinstance(tree, nnx.State):
     return nnx.to_pure_dict(mask)
   return mask
@@ -562,6 +653,7 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None, frozen_
         "adam_weight_decay": config.adam_weight_decay,
     }
 
+    has_freeze_masks = _build_path_trainable_predicate(config) is not None
     if muon_type == "split_muon":
       if model is None:
         raise ValueError("Please specify model to extract muon dimension number.")
@@ -571,7 +663,7 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None, frozen_
         raise ValueError(
             "split_muon does not yet support split_output_chunks (e.g. prefuse_moe_weights or muon_per_head_qkv)."
         )
-      muon_weight_dimension_numbers = get_muon_weight_dimension_numbers(model, config)
+      raw_muon_dim_nums = get_muon_weight_dimension_numbers(model, config)
       # Extract physical PartitionSpec per parameter so split_muon pins orthogonalized
       # updates back to each parameter's native sharding before casting back to master dtype.
       _, abs_params, _ = nnx.split(model, nnx.Param, ...)
@@ -580,7 +672,7 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None, frozen_
       if param_mesh is not None and logical_rules is not None:
         with logical_axis_rules(logical_rules):
           named_shardings = nnx.to_pure_dict(sharding_lib.nnx_construct_named_sharding(abs_params, param_mesh))
-        param_pspecs = nnx.State(
+        raw_param_pspecs = nnx.State(
             jax.tree.map(
                 lambda ns: ns.spec if isinstance(ns, jax.sharding.NamedSharding) else None,
                 named_shardings,
@@ -588,7 +680,15 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None, frozen_
             )
         )
       else:
-        param_pspecs = None
+        raw_param_pspecs = None
+      if has_freeze_masks:
+        muon_weight_dimension_numbers = functools.partial(_filter_tree_for_target, raw_muon_dim_nums)
+        param_pspecs = (
+            functools.partial(_filter_tree_for_target, raw_param_pspecs) if raw_param_pspecs is not None else None
+        )
+      else:
+        muon_weight_dimension_numbers = raw_muon_dim_nums
+        param_pspecs = raw_param_pspecs
       wd_mask = get_adamw_mask(config) if config.muon_use_adamw_mask else None
       base_opt = split_muon(
           learning_rate_schedule,
@@ -622,24 +722,31 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None, frozen_
           config, "muon_use_all_to_all", False
       ), "all-to-all communication in muon is only supported with maxtext_muon, not optax_muon."
       if model is not None:
-        muon_weight_dimension_numbers = get_muon_weight_dimension_numbers(model, config)
+        raw_muon_dim_nums = get_muon_weight_dimension_numbers(model, config)
       else:
         raise ValueError("Please specify model to extract muon dimension number.")
-      muon_kwargs = muon_kwargs | {"muon_weight_dimension_numbers": muon_weight_dimension_numbers}
       split_chunks_tree = get_split_output_chunks_tree(model, config)
       if split_chunks_tree is not None:
+        muon_kwargs = muon_kwargs | {"muon_weight_dimension_numbers": raw_muon_dim_nums}
         base_opt = _build_split_output_optax_muon(muon_kwargs, split_chunks_tree)
       else:
+        dim_nums_arg = (
+            functools.partial(_filter_tree_for_target, raw_muon_dim_nums) if has_freeze_masks else raw_muon_dim_nums
+        )
+        muon_kwargs = muon_kwargs | {"muon_weight_dimension_numbers": dim_nums_arg}
         base_opt = optax_muon(**muon_kwargs)  # pyrefly: ignore[bad-argument-type]
     elif muon_type in ("maxtext", "maxtext_muon"):
       if model is not None:
-        muon_weight_dimension_numbers = get_maxtext_muon_weight_dimension_numbers(model, config, mesh=mesh)
+        raw_muon_dim_nums = get_maxtext_muon_weight_dimension_numbers(model, config, mesh=mesh)
       else:
         raise ValueError("Please specify model to extract muon dimension number.")
 
       use_all_to_all = getattr(config, "muon_use_all_to_all", True)
+      dim_nums_arg = (
+          functools.partial(_filter_tree_for_target, raw_muon_dim_nums) if has_freeze_masks else raw_muon_dim_nums
+      )
       muon_kwargs = muon_kwargs | {
-          "muon_weight_dimension_numbers": muon_weight_dimension_numbers,
+          "muon_weight_dimension_numbers": dim_nums_arg,
           "use_all_to_all": use_all_to_all,
       }
       base_opt = maxtext_muon(**muon_kwargs)  # pyrefly: ignore[bad-argument-type]
@@ -659,7 +766,7 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None, frozen_
   # `PartitionState`), while `multi_transform` still forwards extra_args (`loss`, `grad_norm`)
   # and avoids allocating optimizer state for frozen parameters (`MaskedNode` placeholders in
   # the trainable branch's state and a single `EmptyState` for the frozen branch).
-  base_opt = apply_trainable_parameters_mask(base_opt, config)
+  base_opt = apply_trainable_parameters_mask(base_opt, config, model=model)
 
   if config.skip_step_on_spikes:
     base_opt = skip_step_on_spikes(
@@ -671,19 +778,18 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None, frozen_
   return base_opt
 
 
-def apply_trainable_parameters_mask(base_opt, config):
-  """Freeze every parameter not matched by `config.trainable_parameters_mask`.
+def apply_trainable_parameters_mask(base_opt, config, model=None):
+  """Freeze parameters excluded by `trainable_parameters_mask` / `frozen_parameters_mask`.
 
-  Returns `base_opt` unchanged when the mask is empty, so callers can apply this
-  unconditionally. Wrap only the optimizer itself, not a chain that includes
-  gradient clipping: in the `pre_train` loop, clipping sees the whole gradient
-  tree before updates are zeroed, whereas `MaxTextTrainingEngine` also stops
-  gradients on frozen parameters inside its forward-backward kernel so frozen
-  parameters are excluded from both gradient computation and `grad_norm`.
+  Returns `base_opt` unchanged when no freeze rules are active, so callers can apply this
+  unconditionally. When `nnx.Optimizer(..., wrt=get_trainable_param_filter(config))` has already
+  filtered frozen parameters out before `init`/`update`, this runs `base_opt` directly without
+  wrapping state in `optax.PartitionState`. Unfiltered callers (such as `MaxTextTrainingEngine`
+  or direct `tx.init(all_params)` callers) still fall back to `optax.multi_transform`.
   """
-  # Freeze non-matching leaves when trainable_parameters_mask is set.
   trainable_patterns = config.trainable_parameters_mask
-  freeze_mask_fn = get_path_mask_fn(trainable_patterns, match_returns_true=False)
+  frozen_patterns = config.frozen_parameters_mask
+  freeze_mask_fn = get_freeze_mask_fn(config)
   dec_block = config.decoder_block
   dec_block_val = getattr(dec_block, "value", dec_block)
   freeze_ds41_dspark = dec_block_val == DecoderBlockType.DEEPSEEK41.value and config.ds41_dspark_num_layers > 0
@@ -692,17 +798,18 @@ def apply_trainable_parameters_mask(base_opt, config):
 
   has_logged = False
 
-  def _label_params(params):
-    """Labels every parameter array, and reports what the mask actually did.
+  def _mask_desc() -> str:
+    reasons = []
+    if freeze_mask_fn is not None:
+      if trainable_patterns:
+        reasons.append(f"trainable_parameters_mask={trainable_patterns}")
+      if frozen_patterns:
+        reasons.append(f"frozen_parameters_mask={frozen_patterns}")
+    if freeze_ds41_dspark:
+      reasons.append("ds41_dspark_auto_freeze=True")
+    return " + ".join(reasons)
 
-    `trainable_parameters_mask` is a whitelist, so expressing "freeze only X"
-    needs a negative pattern -- and a pattern that matches nothing freezes the
-    whole model. In the `pre_train` loop that failure is otherwise silent
-    (gradients are still computed and `grad_norm` looks normal, only the updates
-    are zeroed), while `MaxTextTrainingEngine` stops gradients on frozen leaves
-    up front. Log the counts once so the intent is checkable against the run log.
-    """
-    nonlocal has_logged
+  def _compute_labels(params):
     if freeze_mask_fn is not None:
       mask_tree = freeze_mask_fn(params)
     else:
@@ -714,37 +821,93 @@ def apply_trainable_parameters_mask(base_opt, config):
         return bool(is_frozen or is_dspark)
 
       mask_tree = jax.tree_util.tree_map_with_path(_mark_ds41_dspark_frozen, mask_tree)
-    labels = jax.tree_util.tree_map(lambda x: "frozen" if x else "trainable", mask_tree)
-    if not has_logged:
+    return jax.tree_util.tree_map(lambda x: "frozen" if x else "trainable", mask_tree)
+
+  def _log_frozen_paths(frozen_paths):
+    max_display = 50
+    for path in frozen_paths[:max_display]:
+      max_logging.log(f"  frozen: {jax.tree_util.keystr(path, simple=True, separator='/')}")
+    if len(frozen_paths) > max_display:
+      max_logging.log(f"  ... and {len(frozen_paths) - max_display} more frozen parameter arrays")
+
+  def _label_params(params, *, log_once: bool = True):
+    """Labels every parameter array and logs once what the freeze masks matched."""
+    nonlocal has_logged
+    labels = _compute_labels(params)
+    if log_once and not has_logged:
       has_logged = True
       leaves = jax.tree_util.tree_flatten_with_path(labels)[0]
       frozen = [p for p, v in leaves if v == "frozen"]
-      reasons = []
-      if freeze_mask_fn is not None:
-        reasons.append(f"trainable_parameters_mask={trainable_patterns}")
-      if freeze_ds41_dspark:
-        reasons.append("ds41_dspark_auto_freeze=True")
-      mask_desc = " + ".join(reasons)
+      mask_desc = _mask_desc()
+      # If `nnx.Optimizer(..., wrt=get_trainable_param_filter(config))` pre-filtered `params`,
+      # `frozen` is empty even when parameters were frozen on `model`. Inspect `model` when
+      # available so logs report the true frozen count without a spurious warning.
+      if not frozen and isinstance(model, nnx.Module) and freeze_mask_fn is not None:
+        base_param_type = (
+            getattr(nnx, "LoRAParam", nnx.Param)
+            if getattr(getattr(config, "lora", None), "enable_lora", False)
+            else nnx.Param
+        )
+        model_params = nnx.state(model, base_param_type)
+        model_labels = _compute_labels(model_params)
+        model_leaves = jax.tree_util.tree_flatten_with_path(model_labels)[0]
+        model_frozen = [p for p, v in model_leaves if v == "frozen"]
+        if model_frozen:
+          max_logging.log(
+              f"{mask_desc}: pre-filtered {len(model_frozen)} of {len(model_leaves)} parameter arrays via wrt"
+              f" ({len(leaves)} trainable)"
+          )
+          if not leaves:
+            max_logging.warning(f"{mask_desc} froze EVERY parameter -- training is a no-op")
+          _log_frozen_paths(model_frozen)
+          return labels
       max_logging.log(f"{mask_desc}: freezing {len(frozen)} of {len(leaves)} parameter arrays")
       if not frozen:
-        max_logging.warning("trainable_parameters_mask froze nothing -- did the pattern match everything?")
+        max_logging.warning(f"{mask_desc} froze nothing -- did the pattern match everything?")
       elif len(frozen) == len(leaves):
-        max_logging.warning("trainable_parameters_mask froze EVERY parameter -- training is a no-op")
-      max_display = 50
-      for path in frozen[:max_display]:
-        max_logging.log(f"  frozen: {jax.tree_util.keystr(path, simple=True, separator='/')}")
-      if len(frozen) > max_display:
-        max_logging.log(f"  ... and {len(frozen) - max_display} more frozen parameter arrays")
+        max_logging.warning(f"{mask_desc} froze EVERY parameter -- training is a no-op")
+      _log_frozen_paths(frozen)
     return labels
 
-  # Use optax.multi_transform to explicitly map frozen parameters to a stateless set_to_zero() optimizer.
-  # If we simply wrapped base_opt in optax.masked() or chained it, Optax would still allocate
-  # massive states (momentum, variance) for the entire model before zeroing the updates.
-  # By using multi_transform, only the trainable parameters get states allocated.
-  return optax.multi_transform(
+  # Use optax.multi_transform to map frozen parameters to a stateless set_to_zero() optimizer when
+  # called with an unfiltered parameter tree. When `wrt=get_trainable_param_filter(config)` already
+  # removed frozen leaves, bypass multi_transform so opt_state stays free of PartitionState wrappers.
+  partitioned_opt = optax.multi_transform(
       {"trainable": base_opt, "frozen": optax.set_to_zero()},
-      _label_params,
+      lambda params: _label_params(params, log_once=False),
   )
+
+  def _freeze_partition_depth(state) -> int:
+    depth = 0
+    cur = state
+    while (
+        isinstance(cur, optax.transforms.PartitionState)
+        and set(cur.inner_states.keys()) == {"trainable", "frozen"}
+        and isinstance(cur.inner_states["trainable"], optax.MaskedState)
+    ):
+      depth += 1
+      cur = cur.inner_states["trainable"].inner_state
+    return depth
+
+  base_partition_depth = 1 if getattr(base_opt.init, "has_freeze_partition", False) else 0
+
+  def _init_fn(params):
+    nonlocal base_partition_depth
+    labels = _label_params(params, log_once=True)
+    if any(v == "frozen" for v in jax.tree_util.tree_leaves(labels)):
+      state = partitioned_opt.init(params)
+      base_partition_depth = _freeze_partition_depth(state) - 1
+      return state
+    state = base_opt.init(params)
+    base_partition_depth = _freeze_partition_depth(state)
+    return state
+
+  def _update_fn(updates, state, params=None, **extra_args):
+    if _freeze_partition_depth(state) > base_partition_depth:
+      return partitioned_opt.update(updates, state, params, **extra_args)
+    return base_opt.update(updates, state, params, **extra_args)
+
+  return optax.GradientTransformationExtraArgs(_init_fn, _update_fn)
 
 
 def _stochastic_round_update(u, p, step_size, key):

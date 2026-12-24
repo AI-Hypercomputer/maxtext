@@ -3934,6 +3934,77 @@ class SelectiveHostOffloadTest(parameterized.TestCase):
         np.testing.assert_array_equal(np.asarray(m.emb.embedding.get_raw_value()), np.full((8, 4), 1.5, np.float32))
         self.assertGreater(float(np.abs(np.asarray(m.lin.kernel.get_raw_value()) - orig_lin).max()), 0.0)
 
+  def test_frozen_mask_selective_offload_pure_value_and_grad_skips_frozen_embed(self):
+    """Verifies `pure_value_and_grad` omits gradients for `HostOffloadedEmbed` excluded by `frozen_parameters_mask`."""
+    from maxtext.optimizers import optimizers  # pylint: disable=import-outside-toplevel
+
+    class _TwoEmbedModel(nnx.Module):
+      """Minimal module with a frozen and a trainable host-offloaded embedding."""
+
+      def __init__(self, *, rngs: nnx.Rngs):
+        self.frozen_emb = nnx.Embed(8, 4, dtype=jnp.float32, param_dtype=jnp.float32, rngs=rngs)
+        self.train_emb = nnx.Embed(8, 4, dtype=jnp.float32, param_dtype=jnp.float32, rngs=rngs)
+        self.lin = nnx.Linear(4, 2, dtype=jnp.float32, param_dtype=jnp.float32, rngs=rngs)
+
+      def __call__(self, x: jax.Array, *, read_dense: bool = False) -> jax.Array:
+        h = self.frozen_emb(x) + self.train_emb(x)
+        if read_dense:
+          h = h + self.frozen_emb.embedding[...][x]
+        return self.lin(h)
+
+    class _SelCfg:
+      """Minimal selective-offload config with `frozen_parameters_mask`."""
+
+      selective_host_offload = True
+      host_offload_param_patterns = ["^(frozen_emb|train_emb)/embedding$"]
+      parameter_memory_host_offload = False
+      optimizer_memory_host_offload = False
+      selective_host_offload_num_chunks = 2
+      selective_host_offload_optimizer_mode = "host_compute"
+      grad_dtype = jnp.float32
+      trainable_parameters_mask = []
+      frozen_parameters_mask = ["^frozen_emb/"]
+
+    toks = jnp.array([[1, 3], [5, 7]], dtype=jnp.int32)
+    cfg = _SelCfg()
+    wrt = optimizers.get_trainable_param_filter(cfg)
+    for read_dense in (False, True):
+      with self.subTest(read_dense=read_dense):
+        m = m3_offload.maybe_offload_parameters(_TwoEmbedModel(rngs=nnx.Rngs(0)), cfg)
+        orig_frozen = np.asarray(m.frozen_emb.embedding.get_raw_value()).copy()
+        orig_train = np.asarray(m.train_emb.embedding.get_raw_value()).copy()
+        orig_lin = np.asarray(m.lin.kernel.get_raw_value()).copy()
+
+        gdef, curr_params, rest = nnx.split(m, wrt, ...)
+        self.assertNotIn("frozen_emb", curr_params)
+        self.assertIn("train_emb", curr_params)
+
+        def _diff_fn(p, cp, r, c, d, gd=gdef, rd=read_dense):
+          del cp, c
+          mod = nnx.merge(gd, p, r, copy=True)
+          return jnp.mean(mod(d["inputs"], read_dense=rd) ** 2), (None, r)
+
+        (_, _), (g_pure, _) = m3_offload.pure_value_and_grad(
+            _diff_fn,
+            gdef,
+            curr_params,
+            custom_params=nnx.State({}),
+            rest=rest,
+            config=cfg,
+            data={"inputs": toks},
+            input_tokens=toks,
+        )
+        self.assertNotIn("frozen_emb", g_pure)
+        self.assertIsInstance(g_pure["train_emb"]["embedding"], m3_offload.SparseHostGrad)
+        self.assertGreater(float(jnp.abs(g_pure["lin"]["kernel"].get_raw_value()).max()), 0.0)
+
+        tx = optax.adamw(1e-2, weight_decay=0.5)
+        opt = m3_offload.make_optimizer(m, tx, cfg, wrt=wrt)
+        opt.update(m, g_pure)
+        np.testing.assert_array_equal(np.asarray(m.frozen_emb.embedding.get_raw_value()), orig_frozen)
+        self.assertGreater(float(np.abs(np.asarray(m.train_emb.embedding.get_raw_value()) - orig_train).max()), 0.0)
+        self.assertGreater(float(np.abs(np.asarray(m.lin.kernel.get_raw_value()) - orig_lin).max()), 0.0)
+
   def test_adam_pax_low_memory_bf16_update_rounding_fails_closed(self):
     """Verifies `selective_host_offload=True` rejects `bf16_update_rounding` in {kahan, stochastic} and allows nearest."""
 

@@ -23,6 +23,7 @@ from flax import nnx
 
 from maxtext.common.common_types import ShardMode
 from maxtext.layers.moe import load_balance_updates_from_counts, resolve_vl_bias_update_rate
+from maxtext.optimizers import optimizers
 from maxtext.utils import max_utils
 from maxtext.utils.sharding import maybe_shard_with_name
 
@@ -74,8 +75,8 @@ def gradient_accumulation_loss_and_grad(
     return maybe_shard_with_name(inputs, sharding_names, config.shard_mode, debug_sharding=config.debug_sharding)
 
   is_nnx = isinstance(model, nnx.Module)
-  enable_lora = bool(getattr(getattr(config, "lora", None), "enable_lora", False))  # jmp-waiver: SILENT_CONFIG_FALLBACK
-  train_param_type = getattr(nnx, "LoRAParam", nnx.Param) if enable_lora else nnx.Param
+  train_param_type = optimizers.get_trainable_param_filter(config)
+  is_partial_params = train_param_type is not nnx.Param
 
   if is_nnx:
     graphdef, params, rest = nnx.split(model, train_param_type, ...)
@@ -84,7 +85,7 @@ def gradient_accumulation_loss_and_grad(
         lambda x: x if x is jax.memory.Space.Device else x.with_memory_kind(kind="device"),
         params_shardings,
     )
-  if is_nnx and enable_lora and params_shardings is not None:
+  if is_nnx and is_partial_params and params_shardings is not None:
     sh_lookup = {
         p: (s.get_raw_value() if isinstance(s, nnx.Variable) else s)
         for p, s in jax.tree_util.tree_leaves_with_path(

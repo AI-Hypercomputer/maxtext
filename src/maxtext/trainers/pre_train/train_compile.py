@@ -169,11 +169,7 @@ def get_shaped_inputs(topology_mesh, config):
 
   def create_train_state_fn():
     nnx_model = _create_model_partial()
-    wrt = (
-        getattr(nnx, "LoRAParam", nnx.Param)
-        if getattr(getattr(config, "lora", None), "enable_lora", False)
-        else nnx.Param
-    )
+    wrt = optimizers.get_trainable_param_filter(config)
     if bool(getattr(config, "selective_host_offload", False)):
       from maxtext.m3.infra import offload as m3_offload  # pylint: disable=import-outside-toplevel
 
