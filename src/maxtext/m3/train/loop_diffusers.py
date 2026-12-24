@@ -1269,7 +1269,15 @@ def train_loop(config) -> float:
     if pending is not None:
       prev_s, prev_t = last
       pending_m = jax.device_get(pending[1])
-      loss, last = _log_step(pending[0], pending_m, last, latent_shape[0], step_tflops_per_chip, peak_tflops_per_chip)
+      loss, last = _log_step(
+          pending[0],
+          pending_m,
+          last,
+          latent_shape[0],
+          step_tflops_per_chip,
+          peak_tflops_per_chip,
+          packed_flops_cfg=packed_flops_cfg,
+      )
       _record_opt_timing(pending[0], last[1], prev_s, prev_t, pending_m)
     if bench_opt_step_times:
       sorted_dt = sorted(bench_opt_step_times)
