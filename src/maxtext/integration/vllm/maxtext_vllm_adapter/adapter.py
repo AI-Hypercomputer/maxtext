@@ -539,6 +539,7 @@ class MaxTextForCausalLM(nnx.Module):
             kv_caches=layer_kv_caches,
             attention_metadata=attention_metadata,
             decoder_input_embeddings=decoder_input_embeddings,
+            **deepstack_kwargs,
         )
       else:
         res = self.model(

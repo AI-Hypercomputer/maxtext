@@ -43,6 +43,7 @@ from maxtext.integration.vllm.maxtext_vllm_adapter.multimodal import get_multimo
 from maxtext.m3.core import kernels as m3_kernels
 from maxtext.m3.infra import scan as m3_scan
 from maxtext.m3.models.qwen3.modeling_qwen3 import Qwen3Model
+from maxtext.m3.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLModel
 from maxtext.utils import model_creation_utils
 from tests.utils import m3_test_utils
 
@@ -312,6 +313,46 @@ class M3ServingAdapterTest(unittest.TestCase):
     )
     with self.assertRaisesRegex(ValueError, "use_m3_model=True does not support padding num_kv_heads"):
       adapter_lib.generate_maxtext_config(vllm_config)
+
+  def test_qwen3_vl_multimodal_forwards_deepstack_and_mrope(self):
+    import torch  # pylint: disable=import-outside-toplevel
+
+    config = m3_test_utils.serving_config("qwen3-vl-2b", use_multimodal=True)
+    wrapper = self._wrapper(config)
+    self.assertIs(type(wrapper.model), Qwen3VLModel)
+    handler = get_multimodal_handler("qwen3-vl-2b")
+    object.__setattr__(wrapper, "multimodal_handler", handler)
+    object.__setattr__(wrapper, "num_deepstack_layers", handler.num_deepstack_layers(config))
+
+    patch_dim = config.num_channels_for_vit * config.temporal_patch_size_for_vit * config.patch_size_for_vit**2
+    pixel_values = torch.randn(4, patch_dim, dtype=torch.float32)
+    mm_embeds = wrapper.embed_multimodal(pixel_values=pixel_values, image_grid_thw=np.array([[1, 2, 2]], dtype=np.int32))
+    self.assertEqual(len(mm_embeds), 1)
+    self.assertEqual(mm_embeds[0].shape, (1, config.emb_dim * 2))
+
+    input_ids = jnp.array([5, 151655, 7], dtype=jnp.int32)
+    packed_embeds = wrapper.embed_input_ids(input_ids).at[1].set(mm_embeds[0][0])
+    # Boost the deepstack slice so forwarding vs dropping it cannot be hidden by small random weights.
+    packed_embeds = packed_embeds.at[1, config.emb_dim :].add(5.0)
+    zero_ds_embeds = packed_embeds.at[:, config.emb_dim :].set(0.0)
+    positions_3d = jnp.array([[0, 1, 2], [0, 1, 2], [0, 2, 2]], dtype=jnp.int32)
+    metadata = types.SimpleNamespace(
+        input_positions=positions_3d,
+        seq_lens=jnp.array([3], jnp.int32),
+        block_tables=None,
+        query_start_loc=None,
+        request_distribution=None,
+    )
+    _, hidden_with_ds, aux, expert_indices = wrapper(
+        m3_test_utils.reference_kv_caches(config), None, metadata, inputs_embeds=packed_embeds
+    )
+    _, hidden_no_ds, _, _ = wrapper(
+        m3_test_utils.reference_kv_caches(config), None, metadata, inputs_embeds=zero_ds_embeds
+    )
+    self.assertEqual(aux, [])
+    self.assertIsNone(expert_indices)
+    self.assertEqual(wrapper.compute_logits(hidden_with_ds).shape, (3, config.vocab_size))
+    self.assertFalse(np.allclose(hidden_with_ds, hidden_no_ds))
 
 
 class CreateVllmLlmTest(unittest.TestCase):

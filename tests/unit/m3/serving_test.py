@@ -35,6 +35,7 @@ from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.core.sharding import ServingSharding, TensorType
 from maxtext.m3.infra import scan as m3_scan
 from maxtext.m3.models.qwen3.modeling_qwen3 import Qwen3DecoderLayer, Qwen3Model
+from maxtext.m3.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLDecoderLayer, Qwen3VLModel
 from tests.utils import m3_test_utils
 
 _LAYERS = 3
@@ -261,7 +262,7 @@ class Qwen3ServingModelTest(parameterized.TestCase):
       m3_models.create_model(serving_config(), training_mesh(), rngs=nnx.Rngs(0))
 
   def test_unsupported_serving_models_are_refused(self):
-    config = SimpleNamespace(model_name="qwen3-vl-2b", attention="vllm_rpa")
+    config = SimpleNamespace(model_name="qwen3-30b-a3b", attention="vllm_rpa")
     with self.assertRaisesRegex(ValueError, "does not support m3 vLLM serving"):
       m3_models.create_model(config, serving_mesh(), rngs=nnx.Rngs(0))
 
@@ -354,6 +355,192 @@ class Qwen3ServingModelTest(parameterized.TestCase):
     serve(model, jnp.arange(3), (2, 1))
     after = nnx.to_pure_dict(nnx.state(model))
     jax.tree.map(np.testing.assert_array_equal, before, after)
+
+
+class Qwen3VLServingModelTest(parameterized.TestCase):
+  """Tests Qwen3-VL paged-cache serving construction, parity, and DeepStack validation."""
+
+  def setUp(self):
+    super().setUp()
+    self.enter_context(
+        mock.patch.object(kernels, "_import_ragged_paged_attention", return_value=reference_paged_attention)
+    )
+
+  def _serving_config(self, **overrides):
+    return m3_test_utils.serving_config("qwen3-vl-2b", **{"base_num_decoder_layers": _LAYERS, **overrides})
+
+  def _training_config(self, **overrides):
+    return m3_test_utils.tiny_config(
+        "qwen3-vl-2b",
+        attention="dot_product",
+        dtype="float32",
+        weight_dtype="float32",
+        **{"base_num_decoder_layers": _LAYERS, **overrides},
+    )
+
+  def test_create_model_builds_qwen3_vl_on_the_serving_mesh(self):
+    model = m3_models.create_model(self._serving_config(use_multimodal=True), serving_mesh(), rngs=nnx.Rngs(0))
+    self.assertIs(type(model), Qwen3VLModel)
+    self.assertIsInstance(model.sharding, ServingSharding)
+    layer = model.decoder.layers.layers[0]
+    self.assertIs(type(layer), Qwen3VLDecoderLayer)
+    self.assertIsInstance(layer.self_attention.attention_kernel, kernels.PagedAttentionKernel)
+    attn = layer.self_attention
+    for var, spec in (
+        (attn.query.kernel, P(None, ("model", "expert", "dcp"), None)),
+        (attn.key.kernel, P(None, ("model", "expert"), None)),
+        (attn.value.kernel, P(None, ("model", "expert"), None)),
+        (attn.out.kernel, P(("model", "expert", "dcp"), None, None)),
+        (attn.query_norm.scale, P(None)),
+        (attn.key_norm.scale, P(None)),
+    ):
+      self.assertEqual(var.get_metadata()["out_sharding"], spec)
+      self.assertFalse(var.get_metadata().get("eager_sharding"))
+
+  def test_serving_and_training_have_identical_parameters(self):
+    serving = m3_models.create_model(self._serving_config(use_multimodal=True), serving_mesh(), rngs=nnx.Rngs(0))
+    training = m3_models.create_model(self._training_config(use_multimodal=True), training_mesh(), rngs=nnx.Rngs(0))
+    serving_params, training_params = m3_test_utils.flat_params(serving), m3_test_utils.flat_params(training)
+    self.assertEqual(
+        {path: (v.shape, v.dtype) for path, v in serving_params.items()},
+        {path: (v.shape, v.dtype) for path, v in training_params.items()},
+    )
+
+  def test_serving_mesh_is_required(self):
+    with self.assertRaisesRegex(ValueError, r"lacks mesh axes \['model'\]"):
+      m3_models.create_model(self._serving_config(), training_mesh(), rngs=nnx.Rngs(0))
+
+  @parameterized.named_parameters(
+      ("prefill_only", (9,)),
+      ("prefill_then_decode", (5, 1, 1, 1, 1)),
+      ("chunked_prefill", (4, 3, 2)),
+  )
+  def test_text_logits_match_the_training_model(self, chunks):
+    training = m3_models.create_model(self._training_config(), training_mesh(), rngs=nnx.Rngs(0))
+    serving = m3_models.create_model(self._serving_config(), serving_mesh(), rngs=nnx.Rngs(1))
+    copy_params(training, serving)
+    tokens = jax.random.randint(jax.random.key(0), (sum(chunks),), 0, _VOCAB)
+
+    expected = training(tokens[None], jnp.arange(tokens.shape[0], dtype=jnp.int32)[None])[0]
+    actual = serve(serving, tokens, chunks)
+
+    self.assertFalse(np.allclose(expected[0], expected[-1]))
+    np.testing.assert_allclose(actual, expected, rtol=2e-4, atol=2e-4)
+
+  @parameterized.named_parameters(
+      ("prefill_only", (6,)),
+      ("prefill_then_decode", (4, 1, 1)),
+      ("chunked_prefill", (2, 2, 2)),
+  )
+  def test_multimodal_logits_match_training_with_mrope_and_deepstack(self, chunks):
+    training = m3_models.create_model(self._training_config(use_multimodal=True), training_mesh(), rngs=nnx.Rngs(0))
+    serving = m3_models.create_model(self._serving_config(use_multimodal=True), serving_mesh(), rngs=nnx.Rngs(1))
+    copy_params(training, serving)
+
+    # 32x64 with patch_size=16 and spatial_merge_size=2 produces 2 merged visual tokens, split across chunks (2, 2, 2).
+    images = jax.random.normal(jax.random.key(2), (1, 3, 2, 32, 64), dtype=jnp.float32)
+    tokens = jnp.array([5, 151655, 151655, 12, 7, 3], dtype=jnp.int32)
+    positions_3d = jnp.array(
+        [[[0, 0, 0], [1, 1, 1], [1, 1, 2], [2, 2, 2], [3, 3, 3], [4, 4, 4]]],
+        dtype=jnp.int32,
+    )
+    expected = training(tokens[None], positions_3d, encoder_images=images)[0]
+
+    image_embeds, deep_feats = serving.vision_encoder(input_images=images, deterministic=True)
+    self.assertEqual(image_embeds.shape[:2], (1, 2))
+    self.assertLen(deep_feats, 1)
+    embeds = serving.token_embedder(tokens[:, None])
+    embeds = embeds.at[1:3, 0].set(image_embeds[0].astype(embeds.dtype))
+    ds_mask = jnp.array([False, True, True, False, False, False])[:, None]
+    # Fill masked-out rows with a non-zero sentinel so ignoring `deepstack_visual_mask` corrupts outputs.
+    ds_layer = jnp.full_like(embeds, 5.0).at[1:3, 0].set(deep_feats[0][0].astype(embeds.dtype))
+
+    caches = new_caches(serving.config)
+    logits = []
+    start = 0
+    for size in chunks:
+      stop = start + size
+      metadata = SimpleNamespace(
+          seq_lens=jnp.array([stop], jnp.int32), block_tables=None, query_start_loc=None, request_distribution=None
+      )
+      hidden, caches = serving(
+          jnp.zeros((size, 1), dtype=jnp.int32),
+          positions_3d[0, start:stop, None, :],
+          kv_caches=caches,
+          attention_metadata=metadata,
+          decoder_input_embeddings=embeds[start:stop],
+          deepstack_visual_embeds=[ds_layer[start:stop]],
+          deepstack_visual_mask=ds_mask[start:stop],
+      )
+      logits.append(serving.decoder.apply_output_head(serving.token_embedder, hidden, deterministic=True)[:, 0])
+      start = stop
+    actual = jnp.concatenate(logits)
+    np.testing.assert_allclose(actual, expected, rtol=2e-4, atol=2e-4)
+    if len(chunks) == 1:
+      full_meta = SimpleNamespace(
+          seq_lens=jnp.array([tokens.shape[0]], jnp.int32),
+          block_tables=None,
+          query_start_loc=None,
+          request_distribution=None,
+      )
+      no_ds_hidden, _ = serving(
+          jnp.zeros((tokens.shape[0], 1), dtype=jnp.int32),
+          positions_3d[0, :, None, :],
+          kv_caches=new_caches(serving.config),
+          attention_metadata=full_meta,
+          decoder_input_embeddings=embeds,
+      )
+      no_ds = serving.decoder.apply_output_head(serving.token_embedder, no_ds_hidden, deterministic=True)[:, 0]
+      np.testing.assert_allclose(no_ds[0], actual[0], rtol=1e-5, atol=1e-5)
+      self.assertFalse(np.allclose(no_ds[1:], actual[1:]))
+
+  def test_deepstack_validation_errors(self):
+    model = m3_models.create_model(self._serving_config(use_multimodal=True), serving_mesh(), rngs=nnx.Rngs(0))
+    tokens = jnp.zeros((2, 1), dtype=jnp.int32)
+    ds = [jnp.zeros((2, 1, model.config.emb_dim), dtype=jnp.float32)]
+    mask = jnp.ones((2, 1), dtype=bool)
+    with self.assertRaisesRegex(ValueError, "deepstack_visual_mask is required"):
+      model(tokens, deepstack_visual_embeds=ds)
+    with self.assertRaisesRegex(ValueError, "Cannot pass both precomputed deepstack_visual_embeds"):
+      model(
+          tokens,
+          encoder_images=jnp.zeros((1, 3, 2, 32, 32), dtype=jnp.float32),
+          deepstack_visual_embeds=ds,
+          deepstack_visual_mask=mask,
+      )
+    with self.assertRaisesRegex(ValueError, "Cannot pass both precomputed deepstack_visual_embeds"):
+      model(
+          tokens,
+          encoder_videos=jnp.zeros((1, 3, 2, 32, 32), dtype=jnp.float32),
+          deepstack_visual_embeds=ds,
+          deepstack_visual_mask=mask,
+      )
+    with self.assertRaisesRegex(ValueError, "Cannot pass both precomputed decoder_input_embeddings"):
+      model(
+          tokens,
+          encoder_images=jnp.zeros((1, 3, 2, 32, 32), dtype=jnp.float32),
+          decoder_input_embeddings=jnp.zeros((2, 1, model.config.emb_dim), dtype=jnp.float32),
+      )
+
+  def test_kv_cache_and_config_mismatch_errors(self):
+    serving = m3_models.create_model(self._serving_config(), serving_mesh(), rngs=nnx.Rngs(0))
+    training = m3_models.create_model(self._training_config(), training_mesh(), rngs=nnx.Rngs(1))
+    tokens = jnp.zeros((1, 1), jnp.int32)
+    positions = jnp.zeros((1, 1), jnp.int32)
+    with self.assertRaisesRegex(ValueError, "paged-attention serving config requires kv_cache"):
+      serving(tokens, positions)
+    with self.assertRaisesRegex(ValueError, "kv_cache requires a paged-attention serving config"):
+      training(tokens, positions, kv_caches=new_caches(serving.config), attention_metadata=None)
+
+  def test_cache_count_must_match_the_layers(self):
+    model = m3_models.create_model(self._serving_config(), serving_mesh(), rngs=nnx.Rngs(0))
+    with self.assertRaisesRegex(ValueError, "Got 1 KV caches for 3 decoder layers"):
+      model(
+          jnp.zeros((1, 1), jnp.int32),
+          jnp.zeros((1, 1), jnp.int32),
+          kv_caches=new_caches(model.config)[:1],
+          attention_metadata=None,
+      )
 
 
 class UnscanTest(parameterized.TestCase):

@@ -229,7 +229,8 @@ class ModelConfigTest(parameterized.TestCase):
     self.assertIn("llama3.1-8b", m3_models.MODEL_EXPLICIT_SHARDING_SUPPORT)
     self.assertNotIn("qwen3-vl-2b", m3_models.MODEL_EXPLICIT_SHARDING_SUPPORT)
     self.assertIn("qwen3-0.6b", m3_models.MODEL_VLLM_SERVING_SUPPORT)
-    self.assertNotIn("qwen3-vl-2b", m3_models.MODEL_VLLM_SERVING_SUPPORT)
+    self.assertIn("qwen3-vl-2b", m3_models.MODEL_VLLM_SERVING_SUPPORT)
+    self.assertNotIn("qwen3-30b-a3b", m3_models.MODEL_VLLM_SERVING_SUPPORT)
     self.assertIn("granitemoe", m3_models.MODEL_SHARDED_RAGGED_DOT_SUPPORT)
     self.assertNotIn("glm5.3-flash", m3_models.MODEL_SHARDED_RAGGED_DOT_SUPPORT)
     for name in ("deepseek3-tiny", "glm5.3-flash", "granitemoe", "qwen3-30b-a3b", "qwen3.8-flash-next"):
