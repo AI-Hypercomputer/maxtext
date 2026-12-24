@@ -899,8 +899,8 @@ class FailureTest(Loopback):
 
     real = transfer._relay_socket
 
-    def listener(sockbuf):
-      s = real(sockbuf)
+    def listener(sockbuf, family=socket.AF_INET):
+      s = real(sockbuf, family)
       return Flaky(s.family, s.type, s.proto, fileno=s.detach())
 
     with warnings.catch_warnings(record=True) as w:
@@ -1027,11 +1027,11 @@ class FailureTest(Loopback):
     s, r = self.pair(kw0={"streams": 4})
     real, calls = transfer._relay_connect, []
 
-    def connect(*a):
+    def connect(*a, **kw):
       calls.append(a)
       if len(calls) == 3:
         raise ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused (by the test)")
-      return real(*a)
+      return real(*a, **kw)
 
     f = r.send_flat([None])[0]
     x = jax.device_put(np.ones(AVAL.shape, np.float32), self.src)
@@ -1574,9 +1574,9 @@ class ContextTest(Contexts):
     c0, _ = self.context(0, streams=3), self.context(1)
     real, calls = transfer._relay_connect, []
 
-    def connect(*a):
+    def connect(*a, **kw):
       calls.append(a)
-      s = real(*a)
+      s = real(*a, **kw)
       if len(calls) == 2:  # as close() at its deadline would: the second stream is open, not yet listed
         wait_until(self, lambda: 1 in c0._peers, what="the peer")
         c0._peers[1].abort(RelayError("given up on (by the test)"))
