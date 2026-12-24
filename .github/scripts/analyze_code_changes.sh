@@ -425,6 +425,7 @@ EXCLUDED_FILES=(
   '^\.github/ISSUE_TEMPLATE/'
   '\.github/workflows/update_changelog.yml$'
   '^\.github/workflows/ci_pulse_publish\.yml$'
+  '^\.github/workflows/ci_pulse_test_results\.yml$'
   '^\.github/workflows/check_docs_build\.yml$'
   '^\.github/workflows/docs_link_check\.yml$'
   '^\.github/workflows/gemini_.*\.yml$'
