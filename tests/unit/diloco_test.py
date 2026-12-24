@@ -15,6 +15,7 @@
 """Unit tests for SPMD DiLoCo scheduling and state handling."""
 
 from types import SimpleNamespace
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -27,9 +28,14 @@ import numpy as np
 import optax
 
 from maxtext.common.train_state_nnx import TrainStateNNX
+from maxtext.configs.pyconfig import initialize_pydantic
 from maxtext.trainers.diloco import diloco
 from maxtext.trainers.diloco.utils import spmd_diloco_sync
 from maxtext.utils import diloco_sharding
+from maxtext.utils import maxtext_utils
+from maxtext.utils import sharding
+from maxtext.utils import train_utils
+from tests.utils.test_helpers import get_test_config_path
 
 # Shared replica and layer counts across DiLoCo unit test suites.
 _NUM_REPLICAS = 2
@@ -518,6 +524,168 @@ class SpmdDilocoStateTest(parameterized.TestCase):
           state_mesh_shardings=single_replica_shardings,
       )
       self.assertIs(unchanged.step, normalized.step)
+
+
+class DilocoEvalTest(parameterized.TestCase):
+  """Tests periodic evaluation (`eval_interval > 0`) under SPMD DiLoCo."""
+
+  def _make_eval_mesh_and_state(self):
+    """Builds a 4-device `(diloco=2, fsdp=2)` mesh, eval config, and sharded DiLoCo state."""
+    devices = jax.devices()
+    if len(devices) < 4:
+      raise absltest.SkipTest(f"Test requires >= 4 devices, got {len(devices)}.")
+    mesh = Mesh(np.array(devices[:4]).reshape(_NUM_REPLICAS, 2), ("diloco", "fsdp"))
+    config = initialize_pydantic(
+        [
+            "",
+            get_test_config_path(),
+            "enable_diloco=true",
+            f"ici_diloco_parallelism={_NUM_REPLICAS}",
+            "ici_fsdp_parallelism=2",
+            "ici_data_parallelism=1",
+            "dcn_diloco_parallelism=1",
+            "dcn_data_parallelism=1",
+            "diloco_sync_period=4",
+            "skip_jax_distributed_system=true",
+        ]
+    )
+    model = _TinyLinearModel(rngs=nnx.Rngs(params=jax.random.key(0)))
+    optimizer = nnx.Optimizer(model, optax.adamw(1e-2), wrt=nnx.Param)
+    train_state = TrainStateNNX(model, optimizer)
+    graphdef, pure_state = nnx.split(train_state)
+
+    replicated = NamedSharding(mesh, P())
+    param_sharding = NamedSharding(mesh, P("fsdp"))
+
+    def _assign_sharding(leaf):
+      if hasattr(leaf, "shape") and len(leaf.shape) >= 1 and leaf.shape[0] % mesh.shape["fsdp"] == 0:
+        return param_sharding
+      return replicated
+
+    single_replica_shardings = jax.tree.map(_assign_sharding, pure_state)
+    device_pure_state = jax.device_put(pure_state, replicated)
+
+    _, outer_params_sharding, _ = nnx.split(single_replica_shardings.model, nnx.Param, ...)
+    outer_params_sharding_dict = outer_params_sharding.to_pure_dict()
+    diloco_shardings = diloco.DiLoCoTrainState(
+        inner_state=diloco_sharding.add_diloco_to_sharding(single_replica_shardings),
+        params=outer_params_sharding_dict,
+        outer_opt_state=(optax.TraceState(trace=outer_params_sharding_dict), optax.EmptyState()),
+        step=replicated,
+    )
+    return mesh, config, graphdef, device_pure_state, single_replica_shardings, diloco_shardings
+
+  def test_diloco_eval_step_evaluates_outer_params_and_aggregates_metrics(self):
+    """`jit_eval_step` must evaluate outer `state.params` across all replicas and aggregate metrics."""
+    mesh, config, graphdef, pure_state, single_replica_shardings, diloco_shardings = self._make_eval_mesh_and_state()
+    with jax.set_mesh(mesh):
+      diloco_state = spmd_diloco_sync.setup_diloco_initial_state(
+          state=pure_state,
+          config=config,
+          mesh=mesh,
+          state_mesh_shardings=single_replica_shardings,
+      )
+      diloco_state = sharding.reshard_train_state(diloco_state, diloco_shardings, enable_single_controller=False)
+      # Diverge inner_state weights (10.0) from outer state.params (1.0) to prove eval uses outer params.
+      # Shallow-copy via tree_map rather than nnx.State({...}) so nested dicts keep their PyTree type.
+      diverged_inner = jax.tree_util.tree_map(
+          lambda x: x, diloco_state.inner_state, is_leaf=lambda x: isinstance(x, nnx.Variable)
+      )
+      diverged_inner.model = jax.tree.map(lambda x: x * 10.0, diloco_state.inner_state.model)
+      diloco_state = diloco_state.replace(inner_state=diverged_inner)
+
+      def toy_eval_step(model, cfg, state, data):
+        del cfg  # Unused.
+        train_state = nnx.merge(model, state)
+        preds = train_state.model(data["inputs"])
+        per_elem_loss = jnp.square(preds - data["targets"]) * data["weights"]
+        total_loss = jnp.sum(per_elem_loss)
+        total_weights = jnp.sum(data["weights"])
+        return {
+            "scalar": {
+                "evaluation/loss": total_loss / jnp.maximum(total_weights, 1e-9),
+                "evaluation/total_loss": total_loss,
+                "evaluation/total_weights": total_weights,
+                "evaluation/moe_lb_loss": jnp.mean(data["lb_loss"]),
+                "evaluation/moe_dropless_fallback_layers": jnp.sum(data["fallback_layers"]).astype(jnp.int32),
+                "evaluation/z_loss": 0.0,
+            },
+            "has_moe_overflow": jnp.any(data["overflow"]),
+        }
+
+      with mock.patch.object(train_utils, "jit_train_step", return_value=None):
+        _, p_eval_step = train_utils.jit_train_and_eval_step(
+            config,
+            graphdef,
+            mesh,
+            diloco_state,
+            diloco_shardings,
+            lambda *args: args,
+            eval_step=toy_eval_step,
+            eval_data_iterator=[1],
+        )
+
+      # Asymmetric eval batch across the 2 replicas (outer kernel=[[1],[1]], bias=[0], inputs=[1,1] -> pred=2.0):
+      # Replica 0: 1 active example, target=0.0 -> total_loss=4.0, total_weights=1.0, lb=1.0, overflow=False.
+      # Replica 1: 3 active examples, target=1.0 -> total_loss=3.0, total_weights=3.0, lb=3.0, overflow=True.
+      # Combined: total_loss=7.0, total_weights=4.0, weighted loss=1.75, mean lb=2.0, overflow=True.
+      batch_sharding = NamedSharding(mesh, P("diloco", "fsdp"))
+      eval_batch = {
+          "inputs": jax.device_put(jnp.ones((2, 4, 2), dtype=jnp.float32), batch_sharding),
+          "targets": jax.device_put(
+              jnp.array([[[0.0], [0.0], [0.0], [0.0]], [[1.0], [1.0], [1.0], [1.0]]], dtype=jnp.float32),
+              batch_sharding,
+          ),
+          "weights": jax.device_put(
+              jnp.array([[[1.0], [0.0], [0.0], [0.0]], [[1.0], [1.0], [1.0], [0.0]]], dtype=jnp.float32),
+              batch_sharding,
+          ),
+          "lb_loss": jax.device_put(jnp.array([[[1.0], [1.0]], [[3.0], [3.0]]], dtype=jnp.float32), batch_sharding),
+          "fallback_layers": jax.device_put(jnp.array([[[1], [0]], [[1], [1]]], dtype=jnp.int32), batch_sharding),
+          "overflow": jax.device_put(jnp.array([[[False], [False]], [[False], [True]]], dtype=jnp.bool_), batch_sharding),
+      }
+      eval_metrics = p_eval_step(diloco_state, eval_batch)
+      chex.assert_trees_all_close(
+          jax.device_get(eval_metrics["scalar"]),
+          {
+              "evaluation/loss": 1.75,
+              "evaluation/total_loss": 7.0,
+              "evaluation/total_weights": 4.0,
+              "evaluation/moe_lb_loss": 2.0,
+              "evaluation/moe_dropless_fallback_layers": 3,
+              "evaluation/z_loss": 0.0,
+          },
+          atol=1e-5,
+      )
+      self.assertTrue(bool(jax.device_get(eval_metrics["has_moe_overflow"])))
+
+      # Verify 2-arg AOT lowering with shaped_eval_batch matches train.py.
+      data_sharding_eval = sharding.get_input_data_sharding(config, mesh, rules=config.logical_axis_rules_for_eval)
+      shaped_eval_batch = maxtext_utils.get_shaped_batch(config, batch_sharding=data_sharding_eval, is_eval=True)
+
+      # Build a matching 2-arg eval step for standard token batch keys.
+      def _token_eval_step(model, cfg, state, data):
+        del model, cfg, state  # Unused.
+        return {
+            "scalar": {
+                "evaluation/total_loss": jnp.sum(data["inputs"].astype(jnp.float32)),
+                "evaluation/total_weights": jnp.asarray(1.0),
+            }
+        }
+
+      with mock.patch.object(train_utils, "jit_train_step", return_value=None):
+        _, p_token_eval = train_utils.jit_train_and_eval_step(
+            config,
+            graphdef,
+            mesh,
+            diloco_state,
+            diloco_shardings,
+            lambda *args: args,
+            eval_step=_token_eval_step,
+            eval_data_iterator=[1],
+        )
+      lowered = p_token_eval.lower(diloco_state, shaped_eval_batch)
+      self.assertIsNotNone(lowered)
 
 
 if __name__ == "__main__":

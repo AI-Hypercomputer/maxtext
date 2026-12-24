@@ -326,6 +326,32 @@ def build_diloco_train_step(
   return build_vanilla_diloco_train_step(config, train_step, mesh=mesh)
 
 
+def build_diloco_eval_step(
+    config: pyconfig.HyperParameters,
+    eval_step: Callable[[Any, Batch], Metrics],
+    mesh: jax.sharding.Mesh | None = None,
+) -> Callable[[DiLoCoTrainState, Batch], Metrics]:
+  """Wraps a single-replica `eval_step` to evaluate outer `state.params` across DiLoCo replicas.
+
+  Broadcasts `state.params` (the global synchronized weights) across all `num_diloco_replicas`
+  replicas so each replica evaluates its shard of the eval batch with identical model weights,
+  then aggregates metrics across replicas.
+  """
+
+  @drjax.program(placements={"diloco": config.num_diloco_replicas})
+  def diloco_eval_step(state: DiLoCoTrainState, batch: Batch) -> Metrics:
+    broadcast_outer_params = drjax.broadcast(state.params, mesh=mesh)
+    eval_inner_state = drjax.map_fn(
+        diloco_utils.replace_nnx_model_params,
+        (state.inner_state, broadcast_outer_params),
+        mesh=mesh,
+    )
+    per_replica_metrics = drjax.map_fn(eval_step, (eval_inner_state, batch), mesh=mesh)
+    return diloco_sharding.aggregate_eval_metrics(per_replica_metrics)
+
+  return diloco_eval_step
+
+
 # Re-exports for backward compatibility
 reshape_first_axis_with_diloco = diloco_sharding.reshape_first_axis_with_diloco
 add_diloco_to_sharding = diloco_sharding.add_diloco_to_sharding

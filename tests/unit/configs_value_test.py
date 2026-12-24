@@ -3091,6 +3091,40 @@ class DilocoConfigValidationTest(parameterized.TestCase):
     )
     self.assertEqual(config.num_communication_overlapping_steps, 7)
 
+  def test_config_allows_eval_interval_when_eval_batch_divisible_by_replicas(self):
+    config = pyconfig.initialize_pydantic(
+        [
+            "",
+            get_test_config_path(),
+            "enable_diloco=true",
+            "ici_diloco_parallelism=2",
+            "eval_interval=5",
+            "eval_per_device_batch_size=1",
+            "internal_compile=true",
+            "internal_compile_num_devices=4",
+            "skip_jax_distributed_system=true",
+        ]
+    )
+    self.assertEqual(config.eval_interval, 5)
+    self.assertEqual(config.num_diloco_replicas, 2)
+    self.assertEqual(config.global_batch_size_to_load_eval % config.num_diloco_replicas, 0)
+
+  def test_config_rejects_eval_interval_when_eval_batch_not_divisible_by_replicas(self):
+    with self.assertRaisesRegex(ValueError, "global_batch_size_to_load_eval"):
+      pyconfig.initialize_pydantic(
+          [
+              "",
+              get_test_config_path(),
+              "enable_diloco=true",
+              "ici_diloco_parallelism=2",
+              "eval_interval=5",
+              "eval_per_device_batch_size=1",
+              "internal_compile=true",
+              "internal_compile_num_devices=3",
+              "skip_jax_distributed_system=true",
+          ]
+      )
+
 
 class DeepSeek4PackingGuardTest(absltest.TestCase):
   """Tests that DeepSeek-V4 rejects packed sequences on the XLA path."""
