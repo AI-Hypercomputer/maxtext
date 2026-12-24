@@ -5024,6 +5024,62 @@ for mod in (
     np.testing.assert_array_equal(np.asarray(t.get_metrics(clear_cache=True).scalar_metrics["step_skipped"]), [1.0])
     np.testing.assert_array_equal(np.asarray(t.state.model.weights[...]), weights_before_spike)
 
+  def test_flops_spec(self):
+    engine = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
+    spec = engine.flops_spec()
+    self.assertIsInstance(spec, maxtext_utils.ModelFlopsSpec)
+    self.assertEqual(
+        tuple(f.name for f in dataclasses.fields(spec)),
+        (
+            "fwd_bwd_tflops_per_token",
+            "fwd_only_tflops_per_token",
+            "attn_fwd_tflops_per_token_sq",
+            "local_attn_fwd_tflops_per_token_sq",
+            "sliding_window_size",
+        ),
+    )
+    batch_grad = float(self.mock_config.per_device_batch_size) * float(self.mock_config.gradient_accumulation_steps)
+    seq_len = self.mock_config.max_target_length
+    _, weight_tflops, attn_tflops = maxtext_utils.calculate_tflops_training_per_device(self.mock_config, log=False)
+    self.assertAlmostEqual(spec.fwd_bwd_tflops_per_token, weight_tflops / (batch_grad * seq_len), places=12)
+    self.assertAlmostEqual(spec.fwd_only_tflops_per_token, spec.fwd_bwd_tflops_per_token / 3.0, places=12)
+    self.assertAlmostEqual(spec.attn_fwd_tflops_per_token_sq, attn_tflops / (3.0 * batch_grad * seq_len**2), places=12)
+    self.assertEqual(spec.local_attn_fwd_tflops_per_token_sq, 0.0)
+    self.assertIsNone(spec.sliding_window_size)
+
+    sw, w_tok, c_lin, c_glob, c_loc = 128, 1.5e-2, 2.0e-5, 3.0e-7, 4.0e-7
+    seen_flags: list[tuple[bool, bool, int]] = []
+
+    def _fake_calc(cfg, log=True):
+      del log
+      seen_flags.append((cfg.use_multimodal, cfg.use_dpo, cfg.max_target_length))
+      s = float(cfg.max_target_length)
+      bg = float(cfg.per_device_batch_size) * float(cfg.gradient_accumulation_steps)
+      eff_w = s if s <= sw else 2.0 * sw - (sw * sw) / s
+      w_total, a_total = bg * s * w_tok, 3.0 * bg * s * (c_lin + c_glob * s + c_loc * eff_w)
+      return w_total + a_total, w_total, a_total
+
+    sw_engine = maxtext_engine.MaxTextTrainingEngine(
+        self.setup_config(sliding_window_size=sw, use_dpo=True, packing=False, gradient_accumulation_steps=3)
+    )
+    with mock.patch.object(maxtext_utils, "calculate_tflops_training_per_device", side_effect=_fake_calc):
+      sw_spec = sw_engine.flops_spec()
+      self.assertTrue(all(not mm and not dpo for mm, dpo, _ in seen_flags))
+      self.assertEqual([s for _, _, s in seen_flags[1:]], [sw, 2 * sw, 4 * sw])
+      self.assertAlmostEqual(sw_spec.fwd_bwd_tflops_per_token, w_tok + 3.0 * c_lin, places=12)
+      self.assertAlmostEqual(sw_spec.fwd_only_tflops_per_token, w_tok / 3.0 + c_lin, places=12)
+      self.assertAlmostEqual(sw_spec.attn_fwd_tflops_per_token_sq, c_glob, places=12)
+      self.assertAlmostEqual(sw_spec.local_attn_fwd_tflops_per_token_sq, c_loc, places=12)
+      self.assertEqual(sw_spec.sliding_window_size, sw)
+      c_loc = 0.0
+      self.assertIsNone(sw_engine.flops_spec().sliding_window_size)
+
+    with mock.patch.object(
+        maxtext_utils, "calculate_tflops_training_per_device", side_effect=[(2.0, 1.0, 100.0), (2.0, 1.0, 1.0)]
+    ):
+      with self.assertRaisesRegex(ValueError, "Invalid attention FLOPs probe"):
+        engine.flops_spec()
+
 
 class MaxTextMoeRoutedExpertsPrecompileE2ETest(parameterized.TestCase):
   """End-to-end MoE router-replay AOT precompilation tests for MaxTextTrainingEngine."""
