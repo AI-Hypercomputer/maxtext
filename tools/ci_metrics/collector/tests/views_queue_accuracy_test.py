@@ -778,6 +778,113 @@ class ViewsQueueAccuracyTest(unittest.TestCase):
     self.assertTrue(pr_jobs[1]["cancelled_while_queued"])
     self.assertEqual(pr_jobs[1]["queued_seconds"], 5516.0)
 
+  def test_overlap_counts_uses_selected_attempt_window_not_attempt1_created(self) -> None:
+    # Run 700 had Attempt 1 on Day 1 and Attempt 2 (selected, 1h long) on Day 5.
+    # Run 701 ran on Day 3 (inside the idle gap between attempts) and must NOT count as overlapping Run 700.
+    # Run 702 ran during Attempt 2 on Day 5 and MUST count as overlapping Run 700.
+    day1 = BASE
+    day3 = BASE + timedelta(days=2)
+    day5 = BASE + timedelta(days=4)
+    records: list[rows.Row] = [
+        _run(700, attempt=1, pr=6700, created_at=day1, run_started_at=day1, conclusion="failure"),
+        _executed_job(700, 1, "Analyze", HOSTED_LABEL, attempt=1, created=day1, setup_s=None, test_s=60),
+        _run(700, attempt=2, pr=6700, created_at=day1, run_started_at=day5, conclusion="success"),
+        _executed_job(
+            700,
+            2,
+            "TPU Pretrain / Execute Tests (1) / tpu-unit",
+            TPU_LABEL,
+            attempt=2,
+            created=day5,
+            wait_s=60,
+            setup_s=60,
+            test_s=1800,
+        ),
+        _run(701, attempt=1, pr=6701, created_at=day3, run_started_at=day3, conclusion="success"),
+        _executed_job(
+            701,
+            3,
+            "TPU Pretrain / Execute Tests (1) / tpu-unit",
+            TPU_LABEL,
+            attempt=1,
+            created=day3,
+            wait_s=60,
+            setup_s=60,
+            test_s=1800,
+        ),
+        _run(
+            702,
+            attempt=1,
+            pr=6702,
+            created_at=day5 + timedelta(minutes=10),
+            run_started_at=day5 + timedelta(minutes=10),
+            conclusion="success",
+        ),
+        _executed_job(
+            702,
+            4,
+            "TPU Pretrain / Execute Tests (1) / tpu-unit",
+            TPU_LABEL,
+            attempt=1,
+            created=day5 + timedelta(minutes=10),
+            wait_s=60,
+            setup_s=60,
+            test_s=1800,
+        ),
+    ]
+    data = views.load_month(_FakeStore(records), MONTH)
+    by_pr = {r["pr"]: r for r in views.from_columnar(views.build_runs_view(data)["tables"]["runs"])}
+    self.assertEqual(by_pr[6700]["selected_attempt"], 2)
+    self.assertEqual(by_pr[6700]["overlapping_runs"], 1)
+    self.assertEqual(by_pr[6701]["overlapping_runs"], 0)
+    self.assertEqual(by_pr[6702]["overlapping_runs"], 1)
+
+  def test_prefer_runs_that_tested_skips_post_merge_zero_job_cancelled_run(self) -> None:
+    # Run 710 tested PR 6710 before merge; Run 711 was created 2s after merge and cancelled with 0 jobs.
+    merged = BASE + timedelta(hours=1)
+    records: list[rows.Row] = [
+        _run(710, attempt=1, pr=6710, created_at=BASE, run_started_at=BASE, merged_at=merged, conclusion="success"),
+        _executed_job(710, 1, "TPU Pretrain / Execute Tests (1) / tpu-unit", TPU_LABEL, attempt=1, created=BASE),
+        _run(
+            711,
+            attempt=1,
+            pr=6710,
+            created_at=merged + timedelta(seconds=2),
+            run_started_at=merged + timedelta(seconds=2),
+            merged_at=merged,
+            conclusion="cancelled",
+        ),
+    ]
+    data = views.load_month(_FakeStore(records), MONTH)
+    self.assertEqual(data.merged_pr_runs.get(6710), 710)
+
+  def test_prefer_runs_that_tested_skips_post_merge_hosted_only_run(self) -> None:
+    # Run 720 tested PR 6720 before merge; Run 721 ran 5 days after merge with only Hosted jobs (no tests).
+    merged = BASE + timedelta(hours=1)
+    later = merged + timedelta(days=5)
+    records: list[rows.Row] = [
+        _run(720, attempt=1, pr=6720, created_at=BASE, run_started_at=BASE, merged_at=merged, conclusion="success"),
+        _executed_job(720, 1, "TPU Pretrain / Execute Tests (1) / tpu-unit", TPU_LABEL, attempt=1, created=BASE),
+        _run(721, attempt=1, pr=6720, created_at=later, run_started_at=later, merged_at=merged, conclusion="success"),
+        _executed_job(721, 2, "Analyze", HOSTED_LABEL, attempt=1, created=later, setup_s=None, test_s=13),
+    ]
+    data = views.load_month(_FakeStore(records), MONTH)
+    self.assertEqual(data.merged_pr_runs.get(6720), 720)
+
+  def test_attempt2_without_timestamps_does_not_fall_back_to_attempt1_created_at(self) -> None:
+    day1 = BASE
+    day5 = BASE + timedelta(days=4)
+    records: list[rows.Row] = [
+        _run(730, attempt=1, pr=6730, created_at=day1, run_started_at=day1, conclusion="failure"),
+        _executed_job(730, 1, "Analyze", HOSTED_LABEL, attempt=1, created=day1, setup_s=None, test_s=60),
+        _run(730, attempt=2, pr=6730, created_at=day1, run_started_at=None, conclusion="cancelled"),
+    ]
+    data = views.load_month(_FakeStore(records), MONTH)
+    att2 = data.attempts.get((730, 2))
+    self.assertIsNotNone(att2)
+    assert att2 is not None
+    self.assertIsNone(views._attempt_window(att2))
+
 
 if __name__ == "__main__":
   unittest.main()
