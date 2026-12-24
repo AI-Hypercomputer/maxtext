@@ -4740,8 +4740,31 @@ def MING_TALKER_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=
 # {maxtext model name: {maxtext weight name: hf weight name}}
 
 
-def DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers=False):
-  """Maps MaxText parameter keys to HuggingFace parameter keys for DeepSeek V4."""
+def dequantize_deepseek_v4_block_scaled(pair, target_shape=None):
+  """Dequantizes a DeepSeek-V4 `(weight, scale)` pair, decoding `uint8` scales as biased UE8M0 exponents.
+
+  DeepSeek-V4 checkpoints can store UE8M0 exponents as raw `uint8` (`2**(s - 127)`, `0xFF` -> `NaN`), whereas
+  `dequantize_block_scaled` casts `uint8` numerically for DeepSeek-V4.1 compatibility.
+  """
+  weight, scale = pair
+  if scale.dtype == np.uint8:
+    if isinstance(scale, jax.Array):
+      scale = jax.lax.bitcast_convert_type(scale, jnp.float8_e8m0fnu)
+    else:
+      scale = np.ascontiguousarray(scale).view(np.dtype(jnp.float8_e8m0fnu))
+  return dequantize_block_scaled((weight, scale), target_shape)
+
+
+def DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_MAPPING(
+    config, maxtext_config, scan_layers=False, saving_to_hf=False, include_block_scales: bool = False
+):
+  """Maps MaxText parameter keys to HuggingFace parameter keys for DeepSeek V4.
+
+  When `include_block_scales=True` on a quantized load (`quantization_config` present, `saving_to_hf=False`),
+  each block-quantized weight is paired with its sibling `.scale` tensor for
+  `DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN` to dequantize. Defaults to `False` so existing BF16 callers such as
+  `safetensors_dynamic` and LoRA adapters stay unpaired even when stock HF configs carry `quantization_config`.
+  """
 
   def _get(cfg, key, default=None):
     if isinstance(cfg, dict):
@@ -4925,10 +4948,30 @@ def DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers=
         compressor_type=None,
     )
 
-  return mapping
+  if saving_to_hf or not include_block_scales or not _deepseek41_is_quantized(config):
+    return mapping
+
+  mtp_proj_suffixes = (".e_proj.weight", ".h_proj.weight")
+
+  def with_scales(source):
+    if isinstance(source, list):
+      return [with_scales(item) for item in source]
+    if isinstance(source, tuple) and source and all(isinstance(x, str) and x.endswith(mtp_proj_suffixes) for x in source):
+      # Flatten to `(e_w, e_s, h_w, h_s)` because to_maxtext/tensor_handling unpack only one tuple level.
+      paired = []
+      for item in source:
+        paired.extend((item, item[: -len("weight")] + "scale"))
+      return tuple(paired)
+    if isinstance(source, str) and source.endswith(_DEEPSEEK_V41_QUANTIZED):
+      return (source, source[: -len("weight")] + "scale")
+    return source
+
+  return {key: with_scales(source) for key, source in mapping.items()}
 
 
-def DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=False, saving_to_hf=False):
+def DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN(
+    config, maxtext_config, scan_layers=False, saving_to_hf=False, include_block_scales: bool = False
+):
   """Returns hook functions for transforming weights between MaxText and HuggingFace for DeepSeek V4."""
 
   def _get(cfg, key, default=None):
@@ -5029,6 +5072,11 @@ def DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=
       e_proj = weights[:half, :].T
       h_proj = weights[half:, :].T
       return e_proj, h_proj
+    elif len(weights) == 4:
+      e_w, e_s, h_w, h_s = weights
+      e_proj = dequantize_deepseek_v4_block_scaled((e_w, e_s))
+      h_proj = dequantize_deepseek_v4_block_scaled((h_w, h_s))
+      return np.concatenate([e_proj.T, h_proj.T], axis=0)
     else:
       e_proj, h_proj = weights
       return np.concatenate([e_proj.T, h_proj.T], axis=0)
@@ -5095,6 +5143,16 @@ def DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=
     mapping[f"{mtp_prefix}-mtp_{j + 1}_projection-kernel"] = reshape_mtp_projection
     mapping[f"{mtp_prefix}-hc_head-hc_fn"] = reshape_kernel
     _attach_layer_hooks(f"{mtp_prefix}-mtp_{j + 1}_transformer_layer")
+
+  if include_block_scales and _deepseek41_is_quantized(config) and not saving_to_hf:
+    q_map = DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers, include_block_scales=True)
+    for key, source in q_map.items():
+      leaf = source
+      while isinstance(leaf, list) and leaf:
+        leaf = leaf[0]
+      if isinstance(leaf, tuple) and len(leaf) == 2 and isinstance(leaf[1], str) and leaf[1].endswith(".scale"):
+        hook = mapping.get(key)
+        mapping[key] = [dequantize_deepseek_v4_block_scaled] + ([hook] if hook is not None else [])
 
   return mapping
 

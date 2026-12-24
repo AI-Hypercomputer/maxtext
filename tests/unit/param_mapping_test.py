@@ -1784,5 +1784,149 @@ class ParamMappingTest(unittest.TestCase):
           np.testing.assert_allclose(restored[k], orig, rtol=1e-6, atol=1e-6)
 
 
+class DeepSeekV4QuantizedMappingTest(unittest.TestCase):
+  """Tests DeepSeek-V4 block-scale pairing when loading quantized vs unquantized checkpoints."""
+
+  def _cfg(self, *, quantized: bool, mtp_num_layers: int = 0):
+    """Builds a minimal 5-layer DeepSeek-V4 HF/MaxText config pair covering both HCA and CSA scanned layers."""
+    cfg = dict(hf_model_configs.HF_MODEL_CONFIGS["deepseek4-284b"].to_dict())
+    if not quantized:
+      cfg.pop("quantization_config", None)
+    cfg["num_hidden_layers"] = 5
+    cfg["n_routed_experts"] = 2
+    cfg["num_hash_layers"] = 3
+    cfg["compress_ratios"] = [0, 0, 4, 128, 4]
+    cfg["num_nextn_predict_layers"] = mtp_num_layers
+    mt_cfg = mock.Mock()
+    mt_cfg.base_num_decoder_layers = 5
+    mt_cfg.num_experts = 2
+    mt_cfg.first_num_hash_layers = 3
+    mt_cfg.compress_ratios = [0, 0, 4, 128, 4]
+    mt_cfg.mtp_num_layers = mtp_num_layers
+    mt_cfg.mhc_split_axis_contraction = False
+    mt_cfg.emb_dim = 64
+    mt_cfg.mhc_expansion_rate = 4
+    mt_cfg.base_num_query_heads = 4
+    mt_cfg.head_dim = 16
+    mt_cfg.q_lora_rank = 16
+    mt_cfg.o_groups = 2
+    mt_cfg.o_lora_rank = 16
+    mt_cfg.indexer_n_heads = 2
+    mt_cfg.indexer_head_dim = 16
+    mt_cfg.use_indexer = True
+    return cfg, mt_cfg
+
+  def _extract_weight_keys_strict(self, mapping):
+    """Collects mapped weight keys while rejecting unpaired `.scale` strings or malformed scale tuples."""
+    keys = []
+
+    def visit(v):
+      if v is None:
+        return
+      if isinstance(v, str):
+        self.assertFalse(v.endswith(".scale"), f"Unexpected unpaired scale key: {v}")
+        keys.append(v)
+      elif isinstance(v, tuple) and any(isinstance(x, str) and x.endswith(".scale") for x in v):
+        self.assertIn(len(v), (2, 4), f"Unexpected scale tuple length: {v}")
+        for i in range(0, len(v), 2):
+          w_key, s_key = v[i], v[i + 1]
+          self.assertTrue(isinstance(w_key, str) and w_key.endswith(".weight"), f"Bad scale pair: {v}")
+          self.assertEqual(s_key, w_key[: -len("weight")] + "scale")
+          keys.append(w_key)
+      elif isinstance(v, (list, tuple)):
+        for item in v:
+          visit(item)
+
+    for hf_v in mapping.values():
+      visit(hf_v)
+    return keys
+
+  def test_quantized_mapping_opt_in_pairs_scales_and_executes_hooks(self):
+    q_cfg, mt_cfg = self._cfg(quantized=True, mtp_num_layers=1)
+    bf16_cfg, _ = self._cfg(quantized=False, mtp_num_layers=1)
+    wq_key = "params-decoder-layers_0-self_attention-wq_a-kernel"
+    comp_key = "params-decoder-layers_2-self_attention-csa_compressor-kv_proj-kernel"
+    mtp_key = "params-mtp_block-mtp_layer_1-mtp_1_projection-kernel"
+    deq_fn = param_mapping.dequantize_deepseek_v4_block_scaled
+
+    # Default (include_block_scales=False) stays unpaired so safetensors_dynamic/LoRA are unaffected.
+    default_mapping = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_MAPPING(q_cfg, mt_cfg, scan_layers=False)
+    default_hooks = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN(q_cfg, mt_cfg, scan_layers=False)
+    self.assertEqual(default_mapping[wq_key], "layers.0.attn.wq_a.weight")
+    self.assertTrue(callable(default_hooks[wq_key]) and default_hooks[wq_key] is not deq_fn)
+    self.assertEqual(default_mapping[mtp_key], ("mtp.0.e_proj.weight", "mtp.0.h_proj.weight"))
+
+    # saving_to_hf=True stays unpaired even when include_block_scales=True.
+    save_mapping = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_MAPPING(
+        q_cfg, mt_cfg, scan_layers=False, saving_to_hf=True, include_block_scales=True
+    )
+    save_hooks = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN(
+        q_cfg, mt_cfg, scan_layers=False, saving_to_hf=True, include_block_scales=True
+    )
+    self.assertEqual(save_mapping[wq_key], "layers.0.attn.wq_a.weight")
+    self.assertTrue(callable(save_hooks[wq_key]) and save_hooks[wq_key] is not deq_fn)
+
+    for scan in (False, True):
+      with self.subTest(scan_layers=scan):
+        mapping = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_MAPPING(
+            q_cfg, mt_cfg, scan_layers=scan, include_block_scales=True
+        )
+        hooks = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN(
+            q_cfg, mt_cfg, scan_layers=scan, include_block_scales=True
+        )
+        base_mapping = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_MAPPING(bf16_cfg, mt_cfg, scan_layers=scan)
+        self.assertEqual(self._extract_weight_keys_strict(mapping), self._extract_weight_keys_strict(base_mapping))
+        self.assertEqual(mapping[wq_key], ("layers.0.attn.wq_a.weight", "layers.0.attn.wq_a.scale"))
+        self.assertIs(hooks[wq_key][0], deq_fn)
+        self.assertIsInstance(mapping[comp_key], str)
+        self.assertTrue(callable(hooks[comp_key]) and hooks[comp_key] is not deq_fn)
+        self.assertEqual(
+            mapping[mtp_key],
+            ("mtp.0.e_proj.weight", "mtp.0.e_proj.scale", "mtp.0.h_proj.weight", "mtp.0.h_proj.scale"),
+        )
+        self.assertNotIsInstance(hooks[mtp_key], list)
+
+    # Scanned nested-list experts get paired leaves and prepended dequantize hook.
+    s_mapping = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_MAPPING(
+        q_cfg, mt_cfg, scan_layers=True, include_block_scales=True
+    )
+    s_hooks = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN(
+        q_cfg, mt_cfg, scan_layers=True, include_block_scales=True
+    )
+    wi0_key = "params-decoder-scanned_blocks-layers_0-mlp-MoeBlock_0-wi_0"
+    self.assertEqual(s_mapping[wi0_key][0][0], ("layers.3.ffn.experts.0.w1.weight", "layers.3.ffn.experts.0.w1.scale"))
+    self.assertIs(s_hooks[wi0_key][0], deq_fn)
+
+    # End-to-end hook execution with uint8 biased UE8M0 scales (127 -> 1.0, 128 -> 2.0, 255 -> NaN).
+    w_fp8 = np.full((16, 64), 1.5, dtype=jnp.float8_e4m3fn)
+    s_u8_1 = np.array([[127]], dtype=np.uint8)
+    out = tensor_handling.apply_hook_fns((w_fp8, s_u8_1), (64, 16), s_hooks[wq_key])
+    self.assertEqual(out.shape, (64, 16))
+    np.testing.assert_allclose(np.asarray(out, dtype=np.float32), 1.5)
+
+    e_w = np.full((4, 4), 1.0, dtype=jnp.float8_e4m3fn)
+    h_w = np.full((4, 4), 1.5, dtype=jnp.float8_e4m3fn)
+    s_u8_2 = np.array([[128]], dtype=np.uint8)
+    mtp_out = s_hooks[mtp_key]((e_w, s_u8_1, h_w, s_u8_2), (8, 4))
+    self.assertEqual(mtp_out.shape, (8, 4))
+    np.testing.assert_allclose(np.asarray(mtp_out[:4], dtype=np.float32), 1.0)
+    np.testing.assert_allclose(np.asarray(mtp_out[4:], dtype=np.float32), 3.0)
+
+    nan_out = deq_fn((e_w, np.array([[255]], dtype=np.uint8)))
+    self.assertTrue(np.isnan(np.asarray(nan_out, dtype=np.float32)).all())
+
+  def test_unquantized_mapping_has_no_scale_pairs(self):
+    bf16_cfg, mt_cfg = self._cfg(quantized=False)
+    mapping = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_MAPPING(
+        bf16_cfg, mt_cfg, scan_layers=False, include_block_scales=True
+    )
+    hooks = param_mapping.DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN(
+        bf16_cfg, mt_cfg, scan_layers=False, include_block_scales=True
+    )
+    wq_key = "params-decoder-layers_0-self_attention-wq_a-kernel"
+    self.assertEqual(mapping[wq_key], "layers.0.attn.wq_a.weight")
+    self.assertTrue(callable(hooks[wq_key]) and hooks[wq_key] is not param_mapping.dequantize_deepseek_v4_block_scaled)
+
+
 if __name__ == "__main__":
   unittest.main()
