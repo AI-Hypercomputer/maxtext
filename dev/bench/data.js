@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798058816807,
+  "lastUpdate": 1798073257969,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -96642,6 +96642,133 @@ window.BENCHMARK_DATA = {
           {
             "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
             "value": 0.138051,
+            "unit": "sec"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Thomas Tang",
+            "username": "zhengtang-google",
+            "email": "zhengtang@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "1b344a7caa9c59f0f12a64f857e431a9814b0e53",
+          "message": "Fix TPU splash dispatch and window clamp for bidirectional_mask.\n\nTPU splash/flash attention in `AttentionOp` does not support `bidirectional_mask` and silently ignored bidirectional image-token masks. In addition, local sliding-window layers OR-ed the full image block mask after applying the sliding-window mask, allowing image tokens to bypass the window lower bound instead of matching Hugging Face's `AND(sliding_window, OR(causal, image_block))` semantics used by Gemma 3 and Gemma 4.\n\nWhen `attention_type` is not `AttentionType.FULL` (where `bidirectional_mask` is a no-op), TPU `autoselected` attention now falls back to `apply_attention_dot` with a `RuntimeWarning` when `bidirectional_mask` is provided (matching `cudnn_flash_jax`, while keeping active halo context parallelism routed to its existing fail-fast error), and explicit `tpu_flash_attention` raises `ValueError`. In `generate_attention_mask`, `bidirectional_mask` is now skipped when `output_mask` is `None` (unmasked `FULL` attention), rejected under load-balanced context parallelism (`use_segment_positions`), clamped by the `LOCAL_SLIDING` window lower bound, and intersected with `decoder_segment_ids` (`mask`) before OR-ing into `output_mask`.\n\nPiperOrigin-RevId: 1051901950",
+          "timestamp": "2026-12-24T00:03:28Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/1b344a7caa9c59f0f12a64f857e431a9814b0e53"
+        },
+        "date": 1798073256765,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 228.63399999999996,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 42,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 266.17799999999994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 81,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1719.9779999999996,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 153,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 148.73799999999991,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 15,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 283.763,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 189,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 2074.2559999999994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 667,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1472.17,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 153,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 408.689,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 189,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 2185.549999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 714,
+            "unit": "count"
+          },
+          {
+            "name": "TPU-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.199609,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU-POST-TRAINING-INTEGRATION TrainSFTFullSizeModelTest.test_qwen3_4b_sft_trains Step Time",
+            "value": 0.20355988648952916,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.084839,
             "unit": "sec"
           }
         ]
