@@ -105,17 +105,28 @@ MODEL_VLLM_SERVING_SUPPORT: frozenset[str] = frozenset(
 MODEL_SHARDING_PRESET_SUPPORT: frozenset[str] = frozenset(
     name for name, cfg in _PRESETS.items() if cfg.supports_sharding_presets()
 )
+# Admitted models that declare weights matched by `FSDPasDPForAttn` (MoE router `"router"` today).
+MODEL_FSDP_AS_DP_FOR_ATTN_SUPPORT: frozenset[str] = frozenset(
+    name for name, cfg in _PRESETS.items() if cfg.supports_fsdp_as_dp_for_attn()
+)
 
 
 def _unsupported_preset_fields(config, *, model_name: str) -> dict[str, object]:
-  if model_name in MODEL_SHARDING_PRESET_SUPPORT or m3_sharding.is_serving_config(config):
+  """Flags sharding_preset and compound_fsdp_ep settings not wired for `model_name`."""
+  if m3_sharding.is_serving_config(config):
     return {}
   raw_preset, preset_key, compound_fsdp_ep = m3_sharding.sharding_preset_settings(config)
   bad: dict[str, object] = {}
-  if preset_key not in m3_sharding.M3_SHARDING_PRESET_DEFAULT_ALIASES:
+  if model_name not in MODEL_SHARDING_PRESET_SUPPORT:
+    if preset_key not in m3_sharding.M3_SHARDING_PRESET_DEFAULT_ALIASES:
+      bad["sharding_preset"] = raw_preset
+    if compound_fsdp_ep:
+      bad["compound_fsdp_ep"] = True
+  elif (
+      m3_sharding.M3_SHARDING_PRESET_ALIASES.get(preset_key) in ("fsdp_as_dp_for_attn", "fsdp_as_dp_for_attn_no_rf")
+      and model_name not in MODEL_FSDP_AS_DP_FOR_ATTN_SUPPORT
+  ):
     bad["sharding_preset"] = raw_preset
-  if compound_fsdp_ep:
-    bad["compound_fsdp_ep"] = True
   return bad
 
 
@@ -123,6 +134,11 @@ def _validate_model_sharding_preset(config, *, model_name: str | None = None) ->
   resolved_name = config.model_name if model_name is None else model_name
   if _unsupported_preset_fields(config, model_name=resolved_name):
     raw_preset, _, compound_fsdp_ep = m3_sharding.sharding_preset_settings(config)
+    if resolved_name in MODEL_SHARDING_PRESET_SUPPORT:
+      raise ValueError(
+          f"Model {resolved_name!r} has no MLA or router weights matched by sharding_preset={raw_preset!r} "
+          f"(currently active only for {sorted(MODEL_FSDP_AS_DP_FOR_ATTN_SUPPORT)})."
+      )
     raise ValueError(
         f"Model {resolved_name!r} uses a custom or default-only sharding strategy and does not yet "
         f"support sharding_preset={raw_preset!r} (compound_fsdp_ep={compound_fsdp_ep!r})."
