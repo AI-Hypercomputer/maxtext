@@ -1,0 +1,285 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# =============================================================================
+# Review Metrics - collect and publish Gemini PR review telemetry
+# =============================================================================
+#
+# Collects non-skipped `gemini_dispatch.yml` workflow runs and their
+# `gemini-review-telemetry-*` artifacts into columnar monthly JSON files and
+# publishes them to `gh-pages` under `dev/bench/ci-pulse/reviews/`.
+#
+# Two-job security split (mirroring `ci_pulse_publish.yml`):
+#   1. collect - runs on `ubuntu-latest` with read-only `actions: read` and
+#      `contents: read` permissions. Reads existing `reviews-*.json` from
+#      `gh-pages` for incremental merging (retaining history past GitHub's
+#      90-day artifact expiry), fetches only new runs, and hands the generated
+#      JSON files to `publish` as an artifact. Never writes to the repository.
+#   2. publish - runs on `ubuntu-latest` with `contents: write` only. Validates
+#      every JSON file (strict allowlist, valid JSON, non-shrinking row counts)
+#      and pushes `dev/bench/ci-pulse/reviews/` to `gh-pages`.
+#
+# Settings - repository variable (Settings > Secrets and variables > Actions):
+#   REVIEW_METRICS_PUBLISH  set to "off" to pause the schedule. Manual runs
+#                           still work (use `dry_run` to validate without
+#                           publishing).
+# =============================================================================
+
+name: Review Metrics publish
+
+on:
+  schedule:
+    # Every 4 hours at :45 (5 min after ci_pulse_publish.yml to avoid gh-pages push contention).
+    - cron: '45 1-23/4 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Collect and validate the files, but do not publish them.'
+        type: boolean
+        required: false
+        default: false
+      days:
+        description: 'Lookback window in days (default 90; existing rows in gh-pages are always kept).'
+        type: string
+        required: false
+        default: '90'
+      allow_shrink:
+        description: 'Publish even if the new data has fewer than half the rows of the live data.'
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: review-metrics-publish
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  collect:
+    name: Collect review metrics
+    if: >-
+      github.repository == 'AI-Hypercomputer/maxtext' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || vars.REVIEW_METRICS_PUBLISH != 'off')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    permissions:
+      actions: read
+      contents: read
+
+    steps:
+      - name: Check out collector script from main
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          path: repo
+          fetch-depth: 1
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Check out existing review views from gh-pages
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: gh-pages
+          path: pages
+          fetch-depth: 1
+          sparse-checkout: dev/bench/ci-pulse/reviews
+          persist-credentials: false
+
+      - name: Collect Gemini review telemetry
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          LOOKBACK_DAYS: ${{ inputs.days || '90' }}
+        run: |
+          set -euo pipefail
+          python3 repo/.github/scripts/collect_review_metrics.py \
+            --repo "${REPOSITORY}" \
+            --days "${LOOKBACK_DAYS}" \
+            --existing-dir pages/dev/bench/ci-pulse/reviews \
+            --out-dir "${RUNNER_TEMP}/review-views"
+
+      - name: Hand the files to the publish job
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: review-metrics-views
+          path: ${{ runner.temp }}/review-views
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  publish:
+    name: Publish review metrics
+    needs: collect
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    permissions:
+      contents: write
+
+    env:
+      PAGES_BRANCH: gh-pages
+      PAGES_REVIEWS_DIR: dev/bench/ci-pulse/reviews
+
+    steps:
+      - name: Check out gh-pages
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: gh-pages
+          path: pages
+          fetch-depth: 1
+          sparse-checkout: dev/bench/ci-pulse/reviews
+          persist-credentials: false
+
+      - name: Download collected files
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: review-metrics-views
+          path: ${{ runner.temp }}/review-views
+
+      - name: Validate files
+        id: check
+        shell: python
+        env:
+          NEW_DIR: ${{ runner.temp }}/review-views
+          OLD_DIR: pages/dev/bench/ci-pulse/reviews
+          ALLOW_SHRINK: ${{ inputs.allow_shrink }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          import datetime
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          ALLOWED_NAME = re.compile(r"^(meta|reviews-\d{4}-(0[1-9]|1[0-2]))\.json$")
+          MAX_FILE_BYTES = 10 * 1024 * 1024
+          MAX_TOTAL_BYTES = 50 * 1024 * 1024
+
+          new_dir = Path(os.environ["NEW_DIR"])
+          old_dir = Path(os.environ["OLD_DIR"])
+          allow_shrink = os.environ.get("ALLOW_SHRINK", "").lower() == "true"
+          dry_run = os.environ.get("DRY_RUN", "").lower() == "true"
+
+
+          def fail(message):
+            print(f"::error::{message}")
+            sys.exit(1)
+
+
+          def read_json(path, label):
+            def refuse_constant(name):
+              raise ValueError(f"{name} is not valid JSON")
+            try:
+              doc = json.loads(path.read_text(encoding="utf-8"), parse_constant=refuse_constant)
+            except (OSError, UnicodeDecodeError, ValueError) as error:
+              fail(f"{label} is not valid JSON: {error}")
+            if not isinstance(doc, dict):
+              fail(f"{label} must hold a JSON object")
+            return doc
+
+
+          if not (new_dir / "meta.json").is_file():
+            fail(f"no meta.json in {new_dir}")
+
+          files, total_bytes = [], 0
+          for path in sorted(new_dir.rglob("*")):
+            rel = path.relative_to(new_dir)
+            if path.is_symlink() or path.is_dir():
+              fail(f"unexpected entry {str(rel)!r}")
+            if len(rel.parts) != 1 or not ALLOWED_NAME.match(rel.name):
+              fail(f"unexpected file {str(rel)!r}")
+            size = path.stat().st_size
+            if size > MAX_FILE_BYTES:
+              fail(f"{rel} is {size:,} bytes; limit is {MAX_FILE_BYTES:,}")
+            total_bytes += size
+            files.append(path)
+          if total_bytes > MAX_TOTAL_BYTES:
+            fail(f"{total_bytes:,} bytes total; limit is {MAX_TOTAL_BYTES:,}")
+          for path in files:
+            read_json(path, path.name)
+
+          meta = read_json(new_dir / "meta.json", "meta.json")
+          gen = str(meta.get("generated_at"))
+          try:
+            datetime.datetime.strptime(gen, "%Y-%m-%dT%H:%M:%SZ")
+          except ValueError:
+            fail(f"meta.json: invalid generated_at {gen!r}")
+
+          months = ((meta.get("groups") or {}).get("reviews") or {}).get("months")
+          if not isinstance(months, list):
+            fail("meta.json: groups.reviews.months must be a list")
+          for month in months:
+            if not (new_dir / f"reviews-{month}.json").is_file():
+              fail(f"meta.json lists reviews-{month}.json, but it is missing")
+
+          new_rows = int((meta.get("totals") or {}).get("reviews") or 0)
+          try:
+            live = json.loads((old_dir / "meta.json").read_text(encoding="utf-8"))
+            live_rows = int((live.get("totals") or {}).get("reviews") or 0)
+          except (OSError, ValueError, TypeError):
+            live_rows = 0
+
+          if live_rows and new_rows < live_rows / 2 and not allow_shrink:
+            fail(
+                f"refusing to shrink reviews from {live_rows:,} to {new_rows:,} rows. "
+                "Re-run manually with allow_shrink if expected."
+            )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+            out.write(f"generated_at={gen}\n")
+          action = "Would publish (dry run)." if dry_run else "Publishing."
+          line = f"Review metrics generated at {gen}: {len(files)} files, {total_bytes:,} bytes, {new_rows:,} rows. {action}"
+          print(line)
+          if os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(line + "\n")
+
+      - name: Publish to gh-pages
+        if: inputs.dry_run != true
+        shell: bash
+        working-directory: pages
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          NEW_DIR: ${{ runner.temp }}/review-views
+          GENERATED_AT: ${{ steps.check.outputs.generated_at }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote set-url origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+
+          for attempt in 1 2 3; do
+            git fetch --quiet --depth=1 origin "${PAGES_BRANCH}"
+            git reset --quiet --hard FETCH_HEAD
+            rm -rf "${PAGES_REVIEWS_DIR}"
+            mkdir -p "$(dirname "${PAGES_REVIEWS_DIR}")"
+            cp -R "${NEW_DIR}" "${PAGES_REVIEWS_DIR}"
+            git add --all -- "${PAGES_REVIEWS_DIR}"
+            if git diff --cached --quiet; then
+              echo "Review metrics are already up to date."
+              exit 0
+            fi
+            git commit --quiet -m "review-metrics: publish dashboard data (${GENERATED_AT}) [skip ci]"
+            if git push --quiet origin "HEAD:${PAGES_BRANCH}"; then
+              echo "Published review metrics (${GENERATED_AT}) on attempt ${attempt}."
+              exit 0
+            fi
+            echo "Push rejected on attempt ${attempt}; retrying on top of newest ${PAGES_BRANCH}."
+          done
+          echo "Could not push to ${PAGES_BRANCH} after 3 attempts." >&2
+          exit 1
