@@ -3753,10 +3753,29 @@ function adaptViews(v){
   const rescueTests=(v.flaky&&v.flaky.rescue_tests)||[];
   const workflows=(v.workflows&&v.workflows.workflows)||[];
 
+  // Deduplicate merged PR runs across monthly files FIRST so superseded cross-month runs
+  // never pollute job baselines, runner labels, suite health, or flaky rescue counts.
+  const runStartTs=r=>r.run_started_at||r.created_at||r.merged_at;
+  // Treat 0-job runs (pre- or post-merge) and post-merge runs with 0 test jobs as empty shell runs.
+  const isEmptyRun=r=>r.jobs_counted===0||(r.jobs_with_tests===0&&Boolean(r.merged_at&&r.created_at&&new Date(r.created_at)>=new Date(r.merged_at)));
+  const newestPerPr=new Map();
+  runs.forEach(run=>{
+    if(run.pr==null)return;
+    const key=String(run.pr);
+    const prev=newestPerPr.get(key);
+    if(!prev){newestPerPr.set(key,run);return}
+    // Never let an empty/post-merge no-test shell run overwrite a run that executed tests/jobs.
+    if(isEmptyRun(run)&&!isEmptyRun(prev))return;
+    if(!isEmptyRun(run)&&isEmptyRun(prev)){newestPerPr.set(key,run);return}
+    if(new Date(runStartTs(run))>new Date(runStartTs(prev)))newestPerPr.set(key,run);
+  });
+  const winningRunIds=new Set([...newestPerPr.values()].map(r=>r.run_id));
+
   // ---- the job catalogue, discovered from the data rather than hard-coded ----
   const seen=new Map();
-  const runAt=new Map(runs.map(x=>[x.run_id,String(x.created_at||x.merged_at||'')]));
+  const runAt=new Map(runs.map(x=>[x.run_id,String(runStartTs(x)||'')]));
   jobRows.forEach(r=>{
+    if(!winningRunIds.has(r.run_id))return;
     const lane=resolveLane(r);
     const id=jobSlug(r);
     if(!seen.has(id))seen.set(id,{id,name:jobTitle(r),cat:LANE_CAT[lane]||'infra',
@@ -3780,7 +3799,7 @@ function adaptViews(v){
   {
     const newest=dict();
     jobRows.forEach(r=>{
-      if(!r.runner_label)return;
+      if(!winningRunIds.has(r.run_id)||!r.runner_label)return;
       const cat=LANE_CAT[resolveLane(r)]||'infra',at=runAt.get(r.run_id)||'';
       const cur=newest[cat];
       if(!cur||at>cur.at)newest[cat]={at,n:new Map([[r.runner_label,1]])};
@@ -3794,6 +3813,7 @@ function adaptViews(v){
   // ---- one entry per merged pull request, oldest first ----
   const byRun=new Map();
   jobRows.forEach(r=>{
+    if(!winningRunIds.has(r.run_id))return;
     if(!byRun.has(r.run_id))byRun.set(r.run_id,[]);
     byRun.get(r.run_id).push(r);
   });
@@ -3806,23 +3826,6 @@ function adaptViews(v){
     const k=String(run.pr);
     mergedPrs.add(k);
     if(run.author)prAuthors[k]=run.author;
-  });
-
-  // One bar per merged pull request, which means one RUN per pull request. A
-  // pull request that was pushed to again has several runs, and only the last
-  // one is the state it merged in; the earlier ones were superseded. Keeping
-  // them all would draw two bars under one number and, worse, silently
-  // overwrite that number's timestamp, run id and queue figures.
-  // Use the displayed attempt's start time (run_started_at) when available so retried or fork-approved
-  // runs are ordered and bucketed by when the shown attempt actually ran, not when attempt 1 was created.
-  const runStartTs=r=>r.run_started_at||r.created_at||r.merged_at;
-
-  const newestPerPr=new Map();
-  runs.forEach(run=>{
-    const key=String(run.pr);
-    const seen=newestPerPr.get(key);
-    const when=new Date(runStartTs(run));
-    if(!seen||when>new Date(runStartTs(seen)))newestPerPr.set(key,run);
   });
 
   // NEWEST FIRST. This is the order the charts expect: they reverse the list to
@@ -3873,6 +3876,7 @@ function adaptViews(v){
   const firstSuiteAtt=new Map();
   suites.forEach(s=>{
     if(!s.flavor||s.nested_in!=null||s.collected==null||!(s.collected>0))return;
+    if(s.pr!=null&&(runIds[String(s.pr)]==null||Number(s.run_id)!==Number(runIds[String(s.pr)])))return;
     const k=`${s.run_id}|${s.suite_id||s.flavor}`;
     const prev=firstSuiteAtt.get(k);
     if(!prev||(s.attempt||1)<(prev.attempt||1))firstSuiteAtt.set(k,s);
@@ -3937,6 +3941,7 @@ function adaptViews(v){
   const byFlavor=dict();
   suites.forEach(s=>{
     if(!s.flavor||!(String(s.pr) in prIndex))return;
+    if(runIds[String(s.pr)]!=null&&Number(s.run_id)!==Number(runIds[String(s.pr)]))return;
     (byFlavor[s.flavor]=byFlavor[s.flavor]||[]).push(s);
   });
   const thCategories=Object.entries(byFlavor).map(([flavor,list])=>{
@@ -3964,6 +3969,7 @@ function adaptViews(v){
   const rescueByJob=dict();
   const rescueState=new Map();
   rescues.forEach(r=>{
+    if(r.pr!=null&&(runIds[String(r.pr)]==null||Number(r.run_id)!==Number(runIds[String(r.pr)])))return;
     const rk=`${r.run_id}|${r.job_name}|${r.failed_attempt}`;
     rescueState.set(rk,Boolean(rescueState.get(rk)||r.rescued));
     if(r.pr==null)return;
@@ -3984,6 +3990,7 @@ function adaptViews(v){
   const flakyByTest=dict();
   rescueTests.forEach(x=>{
     if(x.pr==null)return;
+    if(runIds[String(x.pr)]==null||Number(x.run_id)!==Number(runIds[String(x.pr)]))return;
     const rk=`${x.run_id}|${x.job_name}|${x.failed_attempt}`;
     if(!rescueState.has(rk))return;
     const isRescued=rescueState.get(rk);
