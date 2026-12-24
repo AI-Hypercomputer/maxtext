@@ -1,0 +1,159 @@
+{
+ "comment": "Property catalog for model translations (MaxText vs reference). Every inventory unit gets one cell per applicable property; input_path expands into one cell per input path the inventory detected in the unit's code. req = must be decided (PROVED / DIFFERS / BOUNDARY); opt = may be OUT_OF_SCOPE with a reason. The report gate rejects TODO cells.",
+ "properties": [
+  {
+   "id": "functional",
+   "title": "functional equivalence: translation(copy(W), x) = reference(W, x) for all scalar types, primitives, configurations satisfying the constraints, weights and inputs"
+  },
+  {
+   "id": "input_path",
+   "title": "every behaviour-changing input path the inventory found in the unit (images, video, several media in one sample, packed rows, decode, chunked prefill, scan settings, dtype configurations) is covered by the statement"
+  },
+  {
+   "id": "switch",
+   "title": "every behaviour switch the inventory parsed from the unit's unresolved branch conditions (a run-selectable config field such as scan_layers / attention kernel / dtype / packing, or an argument tested for presence such as video vs image inputs, segment ids, cache state) is covered by the statement on both values"
+  },
+  {
+   "id": "weight_copy",
+   "title": "weight-copy completeness: every reference parameter of the unit reaches the translation through the converter path that loads the checkpoint, in the right layout, and nothing is left at an initial value"
+  },
+  {
+   "id": "config_fit",
+   "title": "config fit: the translation's configuration of each released checkpoint matches the reference config the hub ships (field by field, including defaults the code relies on)"
+  },
+  {
+   "id": "kernel_dispatch",
+   "title": "kernel-dispatch equivalence: every kernel / code path a shipped configuration selects computes the proved function with the same mask, offset and position arguments"
+  },
+  {
+   "id": "engine_state",
+   "title": "engine state relations: every observable decode / engine state field (tokens, positions, cache rows per layer, logits) relates to the reference after prefill, insert and each generate step, for every slot and scan setting"
+  }
+ ],
+ "applicability": {
+  "layer": {
+   "functional": "req",
+   "input_path": "req",
+   "weight_copy": "req",
+   "kernel_dispatch": "opt"
+  },
+  "attention": {
+   "functional": "req",
+   "input_path": "req",
+   "weight_copy": "req",
+   "kernel_dispatch": "req"
+  },
+  "rope": {
+   "functional": "req",
+   "input_path": "req"
+  },
+  "mask_packing": {
+   "functional": "req",
+   "input_path": "req"
+  },
+  "cache_engine": {
+   "functional": "req",
+   "input_path": "req",
+   "engine_state": "req",
+   "kernel_dispatch": "opt"
+  },
+  "processor": {
+   "functional": "req",
+   "input_path": "req"
+  },
+  "converter": {
+   "functional": "opt",
+   "input_path": "req",
+   "weight_copy": "req"
+  },
+  "config": {
+   "config_fit": "req"
+  }
+ },
+ "input_path_applicability": {
+  "layer": {
+   "images": "req",
+   "video": "req",
+   "several_media": "req",
+   "packed_rows": "req",
+   "decode": "req",
+   "scan_layers": "req",
+   "dtype": "req"
+  },
+  "attention": {
+   "images": "opt",
+   "video": "opt",
+   "several_media": "req",
+   "packed_rows": "req",
+   "decode": "req",
+   "chunked_prefill": "req",
+   "dtype": "req"
+  },
+  "rope": {
+   "images": "req",
+   "video": "req",
+   "several_media": "req",
+   "packed_rows": "req",
+   "decode": "req",
+   "chunked_prefill": "opt"
+  },
+  "mask_packing": {
+   "images": "req",
+   "video": "req",
+   "several_media": "req",
+   "packed_rows": "req",
+   "decode": "req",
+   "chunked_prefill": "req"
+  },
+  "cache_engine": {
+   "decode": "req",
+   "chunked_prefill": "req",
+   "scan_layers": "req",
+   "dtype": "opt",
+   "packed_rows": "opt",
+   "images": "opt",
+   "video": "opt"
+  },
+  "processor": {
+   "images": "req",
+   "video": "req",
+   "several_media": "req",
+   "packed_rows": "opt"
+  },
+  "converter": {
+   "scan_layers": "req",
+   "dtype": "req"
+  }
+ },
+ "switch_applicability": {
+  "layer": {
+   "cfg": "req",
+   "arg": "req"
+  },
+  "attention": {
+   "cfg": "req",
+   "arg": "req"
+  },
+  "rope": {
+   "cfg": "req",
+   "arg": "req"
+  },
+  "mask_packing": {
+   "cfg": "req",
+   "arg": "req"
+  },
+  "cache_engine": {
+   "cfg": "req",
+   "arg": "req"
+  },
+  "processor": {
+   "cfg": "req",
+   "arg": "req"
+  },
+  "converter": {
+   "cfg": "req",
+   "arg": "opt"
+  },
+  "config": {}
+ }
+}
