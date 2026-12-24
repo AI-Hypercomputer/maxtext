@@ -22,9 +22,11 @@ Legs of the ragged all-to-all expert-parallel path (use_ring_of_experts=False):
 """
 
 import contextlib
+import dataclasses
 import functools
 import math
 import re
+import types
 from unittest import mock
 
 from absl.testing import absltest
@@ -489,15 +491,97 @@ class QuantizedA2aWireTest(parameterized.TestCase):
           bwd_method,
       )
 
+  @staticmethod
+  def _fake_pltpu(sublanes, lanes, *, is_tpu=True):
+    # Access pltpu via moe to satisfy Bazel strict_deps without adding a pallas test dep.
+    base = moe.pltpu.get_tpu_info_for_chip(moe.pltpu.ChipVersion.TPU_V6E, 1)
+    info = dataclasses.replace(base, num_sublanes=sublanes, num_lanes=lanes)
+    return types.SimpleNamespace(get_tpu_info=lambda: info, is_tpu_device=lambda: is_tpu)
+
   def test_can_tile_ra2a_3d(self):
     can_tile = moe._can_tile_ra2a_3d  # pylint: disable=protected-access
-    for dim, want_2b in ((512, False), (640, False), (768, False), (1024, True), (2048, True)):
-      self.assertEqual(can_tile(jnp.zeros((8, dim), jnp.bfloat16)), want_2b, f"bf16 dim={dim}")
-      self.assertEqual(can_tile(jnp.zeros((8, dim), jnp.float32)), want_2b, f"f32 dim={dim}")
-      self.assertFalse(can_tile(jnp.zeros((8, dim), _E4M3), quantized=False), f"raw fp8 dim={dim}")
-      self.assertEqual(can_tile(jnp.zeros((8, dim), _E4M3), quantized=True), want_2b, f"quantized fp8 dim={dim}")
+    for sublanes, lanes, cases in (
+        (8, 128, ((512, False), (640, False), (768, False), (1024, True), (2048, True), (7168, True))),
+        (16, 128, ((1024, False), (2048, True), (7168, False), (8192, True))),
+    ):
+      with mock.patch.object(moe, "pltpu", self._fake_pltpu(sublanes, lanes)):
+        for dim, want_2b in cases:
+          self.assertEqual(can_tile(jnp.zeros((8, dim), jnp.bfloat16)), want_2b, f"{sublanes}x{lanes} bf16 {dim}")
+          self.assertEqual(can_tile(jnp.zeros((8, dim), jnp.float32)), want_2b, f"{sublanes}x{lanes} f32 {dim}")
+          self.assertFalse(can_tile(jnp.zeros((8, dim), _E4M3), quantized=False), f"{sublanes}x{lanes} raw fp8 {dim}")
+          self.assertEqual(
+              can_tile(jnp.zeros((8, dim), _E4M3), quantized=True), want_2b, f"{sublanes}x{lanes} qfp8 {dim}"
+          )
     self.assertFalse(can_tile(jnp.zeros((8,), jnp.bfloat16)))
     self.assertFalse(can_tile(jnp.zeros((8, 8, 128), jnp.bfloat16)))
+
+  def test_ra2a_3d_tile_shape_fallback(self):
+    real_pltpu = moe.pltpu
+    prior_warned = set(moe._RA2A_3D_TILE_WARNED)  # pylint: disable=protected-access
+    moe._RA2A_3D_TILE_WARNED.clear()  # pylint: disable=protected-access
+    try:
+      # Off-TPU ValueError/RuntimeError falls back silently without warning.
+      with mock.patch.object(moe.max_logging, "warning") as warn_spy:
+        for err in (ValueError("cpu"), RuntimeError("no tpu")):
+          fake = types.SimpleNamespace(get_tpu_info=mock.Mock(side_effect=err), is_tpu_device=lambda: False)
+          with mock.patch.object(moe, "pltpu", fake):
+            self.assertEqual(moe._ra2a_3d_tile_shape(), (8, 128))  # pylint: disable=protected-access
+        warn_spy.assert_not_called()
+
+      # On live TPU, fallback logs one warning across repeated failures and non-positive shapes.
+      with mock.patch.object(moe.max_logging, "warning") as warn_spy:
+        failing_tpu = types.SimpleNamespace(
+            get_tpu_info=mock.Mock(side_effect=ValueError("unavailable")), is_tpu_device=lambda: True
+        )
+        with mock.patch.object(moe, "pltpu", failing_tpu):
+          self.assertEqual(moe._ra2a_3d_tile_shape(), (8, 128))  # pylint: disable=protected-access
+          self.assertEqual(moe._ra2a_3d_tile_shape(), (8, 128))  # pylint: disable=protected-access
+        for fake in (self._fake_pltpu(0, 128), self._fake_pltpu(16, 0), self._fake_pltpu(-8, 128)):
+          with mock.patch.object(moe, "pltpu", fake):
+            self.assertEqual(moe._ra2a_3d_tile_shape(), (8, 128))  # pylint: disable=protected-access
+        self.assertEqual(warn_spy.call_count, 1)
+
+      # Unexpected API errors propagate instead of silently falling back.
+      for err in (AttributeError("missing"), TypeError("bad")):
+        fake = types.SimpleNamespace(get_tpu_info=mock.Mock(side_effect=err), is_tpu_device=lambda: True)
+        with mock.patch.object(moe, "pltpu", fake):
+          with self.assertRaises(type(err)):
+            moe._ra2a_3d_tile_shape()  # pylint: disable=protected-access
+
+      for chip in (real_pltpu.ChipVersion.TPU_V6E, real_pltpu.ChipVersion.TPU_7X):
+        real_info = real_pltpu.get_tpu_info_for_chip(chip, 1)
+        fake = types.SimpleNamespace(get_tpu_info=lambda i=real_info: i, is_tpu_device=lambda: True)
+        with mock.patch.object(moe, "pltpu", fake):
+          self.assertEqual(moe._ra2a_3d_tile_shape(), (8, 128))  # pylint: disable=protected-access
+    finally:
+      moe._RA2A_3D_TILE_WARNED.clear()  # pylint: disable=protected-access
+      moe._RA2A_3D_TILE_WARNED.update(prior_warned)  # pylint: disable=protected-access
+
+  def test_ra2a_maybe_quantized_tiling_shape(self):
+    routing = (jnp.zeros((_NUM_SHARDS,), jnp.int32),) * 4
+    rowwise = moe._parse_a2a_quant_method("rowwise", _E4M3)  # pylint: disable=protected-access
+    block128 = moe._parse_a2a_quant_method("block,128", _E4M3)  # pylint: disable=protected-access
+    block256 = moe._parse_a2a_quant_method("block,256", _E4M3)  # pylint: disable=protected-access
+    for tile, dim, spec, out_3d, want_wire, want_out in (
+        ((8, 128), 7168, None, False, [(8, 56, 128)], (8, 7168)),
+        ((16, 128), 7168, None, False, [(8, 7168)], (8, 7168)),
+        ((16, 128), 7168, None, True, [(8, 7168)], (8, 7168)),
+        ((16, 128), 8192, None, True, [(8, 64, 128)], (8, 64, 128)),
+        ((16, 128), 7168, rowwise, False, [(8, 7168), (8,)], (8, 7168)),
+        ((16, 128), 8192, rowwise, False, [(8, 64, 128), (8,)], (8, 8192)),
+        ((8, 256), 4096, block128, False, [(8, 16, 256), (8, 32)], (8, 4096)),
+        ((8, 256), 4096, block256, False, [(8, 16, 256), (8, 16)], (8, 4096)),
+    ):
+      x = jnp.zeros((8, dim), jnp.bfloat16)
+      with mock.patch.object(moe, "pltpu", self._fake_pltpu(*tile)):
+        jaxpr = jax.make_jaxpr(
+            lambda u, s=spec, o3d=out_3d: moe._ra2a_maybe_quantized(  # pylint: disable=protected-access
+                u, jnp.zeros_like(u), *routing, "expert", s, out_3d=o3d
+            ),
+            axis_env=[("expert", _NUM_SHARDS)],
+        )(x).jaxpr
+      self.assertEqual([e.invars[0].aval.shape for e in jaxpr.eqns if e.primitive.name == "ragged_all_to_all"], want_wire)
+      self.assertEqual(jaxpr.outvars[0].aval.shape, want_out)
 
   @parameterized.named_parameters(
       ("normal", [3, 4, 2, 5], [2, 4, 1, 3]),
@@ -1058,7 +1142,7 @@ class QuantizedA2aRank3TpuTest(_QuantizedA2aTpuBase):
       methods=(("", ""), ("rowwise", "rowwise"), ("fixed,8", "fixed,1"), *((m, m) for m in ("block,128", "block,512"))),
   )
   def test_rank3_eligibility_and_bit_exactness(self, dim, dtype, methods):
-    """Rank-3 `[M, D//128, 128]` tiling activates iff `D % 1024 == 0` and is bit-exact with rank-2."""
+    """Rank-3 `[M, D//lanes, lanes]` tiling activates iff `D % (sublanes * lanes) == 0` and is bit-exact with rank-2."""
     fwd_method, bwd_method = methods
     block_size = _block_size(fwd_method)
     if block_size is not None and dim % block_size != 0:
@@ -1099,7 +1183,10 @@ class QuantizedA2aRank3TpuTest(_QuantizedA2aTpuBase):
     payload_shapes = [shape for shape in _ragged_all_to_all_shapes(jaxpr) if math.prod(shape) == self.ROWS * dim]
     msg = f"dim={dim}, dtype={dtype}, methods={methods}, shapes={payload_shapes}"
     self.assertEqual(len(payload_shapes), 2, msg)
-    expected_shape = (self.ROWS, dim // 128, 128) if dim % 1024 == 0 else (self.ROWS, dim)
+    # Access pltpu via moe to satisfy Bazel strict_deps without adding a pallas test dep.
+    info = moe.pltpu.get_tpu_info()
+    sublanes, lanes = info.num_sublanes, info.num_lanes
+    expected_shape = (self.ROWS, dim // lanes, lanes) if dim % (sublanes * lanes) == 0 else (self.ROWS, dim)
     self.assertEqual(set(payload_shapes), {expected_shape}, msg)
 
     y, dx = fn(x, ct, *routing)
