@@ -124,6 +124,26 @@ class ParamSaveDtypeTest(unittest.TestCase):
       self.assertEqual(_param_save_dtype(key, "bfloat16", "qwen3-30b-a3b"), "bfloat16")
       self.assertEqual(_param_save_dtype(key, "bfloat16"), "bfloat16")
 
+    ds4_models = ("deepseek4-tiny", "deepseek4-284b", "deepseek4-1600b")
+    ds4_fp32_keys = tuple(
+        f"params-decoder-layers_0-{module}-{part}_{kind}"
+        for module in ("mhc_attention", "mhc_mlp")
+        for part in ("pre", "post", "res")
+        for kind in ("alpha", "beta", "alpha_scale")
+    ) + (
+        "params-decoder-layers_2-self_attention-csa_compressor-position_bias",
+        "params-decoder-layers_2-self_attention-csa_compressor-indexer-position_bias",
+        "params-decoder-layers_3-self_attention-hca_compressor-position_bias",
+    )
+    for key in ds4_fp32_keys:
+      for model_name in ds4_models:
+        self.assertEqual(_param_save_dtype(key, "bfloat16", model_name), "float32", (model_name, key))
+      self.assertEqual(_param_save_dtype(key, "bfloat16", "qwen3-30b-a3b"), "bfloat16", key)
+      self.assertEqual(_param_save_dtype(key, "bfloat16"), "bfloat16", key)
+    regular_key = "params-decoder-layers_0-self_attention-wq_a-kernel"
+    for model_name in ds4_models:
+      self.assertEqual(_param_save_dtype(regular_key, "bfloat16", model_name), "bfloat16", model_name)
+
   def test_process_maxtext_param_preserves_full_precision_keys(self):
     arr = np.array([1.1234567, -0.9876543], dtype=np.float32)
     gate_key = "params-decoder-layers_0-post_attention_residual_gate-gate"
