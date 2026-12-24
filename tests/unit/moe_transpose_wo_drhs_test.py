@@ -698,6 +698,281 @@ class MoeTransposeWoDrhsDispatchTest(parameterized.TestCase):
     else:
       anchor_mock.assert_not_called()
 
+  @parameterized.product(
+      shard_mode=(ShardMode.AUTO, ShardMode.EXPLICIT),
+      mesh_shape=((1, 4), (2, 2)),
+  )
+  def test_sc_transposed_wo_drhs_cpu_parity_and_reduce_scatter(self, shard_mode: ShardMode, mesh_shape: tuple[int, int]):
+    """Compares sharded SC transposed dW_o reduce-scatter against unsharded dW_o with unequal dims."""
+    if jax.device_count() < 4:
+      self.skipTest("requires 4 devices")
+    ep, fsdp = mesh_shape
+    axis_types = (
+        (AxisType.Explicit, AxisType.Explicit) if shard_mode == ShardMode.EXPLICIT else (AxisType.Auto, AxisType.Auto)
+    )
+    mesh = Mesh(np.array(jax.devices()[:4]).reshape(ep, fsdp), ("expert", "fsdp"), axis_types=axis_types)
+
+    e, k, n, m = 4, 32, 64, 16
+    k0, k1, k2 = jax.random.split(jax.random.key(41), 3)
+    x_raw = jax.random.normal(k0, (m, k), jnp.float32)
+    wo_raw = jax.random.normal(k1, (e, k, n), jnp.float32)
+    dy_raw = jax.random.normal(k2, (m, n), jnp.float32)
+
+    wo_param_pspec = P("expert", None, "fsdp")
+    wo_gathered_pspec = P("expert", None, None)
+    transposed_param_pspec = P("expert", "fsdp", None)
+    x_pspec = P("fsdp", None)
+
+    @jax.custom_vjp
+    def _mock_wo_transposed(h, w, anchor):
+      del anchor
+      return jnp.einsum("mk,ekn->mn", h, w)
+
+    _mock_wo_transposed.defvjp(
+        lambda h, w, anchor: (_mock_wo_transposed(h, w, anchor), (h, w)),
+        lambda res, g: (
+            jnp.einsum("mn,ekn->mk", g, res[1]),
+            None,
+            jnp.broadcast_to(
+                jnp.einsum("mn,mk->nk", g, res[0])[None], (res[1].shape[0], res[1].shape[2], res[1].shape[1])
+            ),
+        ),
+    )
+
+    unsharded_mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("expert", "fsdp"))
+    with jax.set_mesh(unsharded_mesh):
+      x_u = jax.device_put(x_raw, NamedSharding(unsharded_mesh, P()))
+      wo_u = jax.device_put(wo_raw, NamedSharding(unsharded_mesh, P()))
+      dy_u = jax.device_put(dy_raw, NamedSharding(unsharded_mesh, P()))
+      loss_unsharded, (dx_unsharded, dwo_unsharded) = jax.jit(
+          jax.value_and_grad(lambda x_, w_: jnp.sum(jnp.einsum("mk,ekn->mn", x_, w_) * dy_u), argnums=(0, 1))
+      )(x_u, wo_u)
+
+    def _collect_shard_map_prims(jaxpr, in_sm: bool = False):
+      inner = jaxpr.jaxpr if hasattr(jaxpr, "jaxpr") else jaxpr
+      found = []
+      for eqn in inner.eqns:
+        if in_sm:
+          found.append((eqn.primitive.name, dict(eqn.params)))
+        next_in_sm = in_sm or (eqn.primitive.name == "shard_map")
+        for val in eqn.params.values():
+          for item in val if isinstance(val, (tuple, list)) else (val,):
+            if hasattr(item, "eqns") or hasattr(item, "jaxpr"):
+              found.extend(_collect_shard_map_prims(item, next_in_sm))
+      return found
+
+    with jax.set_mesh(mesh):
+      x = jax.device_put(x_raw, NamedSharding(mesh, x_pspec))
+      wo = jax.device_put(wo_raw, NamedSharding(mesh, wo_param_pspec))
+      dy = jax.device_put(dy_raw, NamedSharding(mesh, x_pspec))
+
+      def run_sc_transposed(x_in, wo_in):
+        wo_anchor = moe._make_transposed_grad_anchor_sharded(  # pylint: disable=protected-access
+            wo_in, transposed_param_pspec, mesh, shard_mode
+        )
+        wo_ag = sharding.maybe_shard_with_pspec(wo_in, wo_gathered_pspec, mesh=mesh, shard_mode=shard_mode)
+
+        @functools.partial(
+            jax.shard_map,
+            mesh=mesh,
+            in_specs=(x_pspec, wo_gathered_pspec, transposed_param_pspec),
+            out_specs=x_pspec,
+            check_vma=False,
+        )
+        def body(h, w, anchor):
+          expanded = moe._expand_wo_anchor_sc_rs(anchor, "fsdp", fsdp, 0)  # pylint: disable=protected-access
+          return jax.lax.psum(_mock_wo_transposed(h, jax.lax.stop_gradient(w), expanded), "expert")
+
+        return jnp.sum(body(x_in, wo_ag, wo_anchor) * dy)
+
+      step = jax.jit(jax.value_and_grad(run_sc_transposed, argnums=(0, 1)))
+      traced = step.trace(x, wo)
+      prims = _collect_shard_map_prims(traced.jaxpr.jaxpr)
+      rs_prims = [params for name, params in prims if name == "reduce_scatter"]
+      ar_prims = [params for name, params in prims if name == "all_reduce"]
+      ds_prims = [params for name, params in prims if name == "dynamic_slice"]
+      loss_sc, (dx_sc, dwo_sc) = traced.lower().compile()(x, wo)
+
+    self.assertEqual(dwo_sc.shape, (e, k, n))
+    expected_spec = P("expert" if (ep > 1 or shard_mode == ShardMode.EXPLICIT) else None, None, "fsdp")
+    self.assertEqual(dwo_sc.sharding.spec, expected_spec)
+    self.assertTrue(any(p.get("scatter_dimension") == 1 for p in rs_prims), f"Expected dim-1 RS, got {rs_prims}")
+    self.assertEqual(ar_prims, [])
+    self.assertEqual(ds_prims, [])
+    np.testing.assert_allclose(np.asarray(loss_sc), np.asarray(loss_unsharded), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(dx_sc), np.asarray(dx_unsharded), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(dwo_sc), np.asarray(dwo_unsharded), rtol=1e-5, atol=1e-5)
+
+  def _make_sc_transposed_wo_fake_moe(
+      self,
+      mesh,
+      axis_map: dict[str, str | tuple[str, ...] | None],
+      *,
+      fwd_only: bool = False,
+      wi_kernel_axes: tuple[str, ...] = ("exp", "embed", "mlp"),
+      wo_kernel_axes: tuple[str, ...] = ("exp", "mlp", "embed"),
+  ):
+    """Builds a minimal fake RoutedMoE namespace for SC transposed wo dispatch tests."""
+    fake_moe = types.SimpleNamespace(
+        config=types.SimpleNamespace(
+            shard_exp_on_fsdp=False,
+            use_2d_fsdp_sharding=False,
+            shard_embed_moe_on_fsdp=False,
+            model_name="qwen3.5-35b-a3b",
+            decoder_block=None,
+            check_vma=False,
+            moe_fsdp_use_two_stage_all_gather=False,
+            moe_fsdp_grad_reduce_scatter=True,
+            hardware="tpu",
+            megablox=False,
+            use_tokamax_gmm=True,
+            num_moe_token_chunks=1,
+            shard_mode=ShardMode.AUTO,
+            moe_pin_sparse_core_all_gathers=False,
+            moe_pin_sparse_core_fsdp_all_gathers=True,
+            moe_pin_sparse_core_fsdp_all_gathers_fwd_only=fwd_only,
+            moe_pin_sparse_core_ep_all_gathers=False,
+            moe_fsdp_all_gather_sparse_core_id=0,
+            moe_flat_fsdp_weights=False,
+            moe_dropless_fallback=None,
+            load_balance_loss_weight=0.0,
+            moe_transpose_wo_drhs=True,
+            moe_gmm_fusion_mode="none",
+            scan_layers=False,
+        ),
+        mesh=mesh,
+        rngs=object(),
+        get_expert_parallelism_size=lambda: 1,
+        _expert_parallelism_name="expert",
+        wi_kernel_axes=wi_kernel_axes,
+        wo_kernel_axes=wo_kernel_axes,
+        per_expert_scale=None,
+        weight_dtype=jnp.bfloat16,
+        dtype=jnp.bfloat16,
+    )
+    fake_moe._logical_to_mesh_axes = lambda logical_axes: P(  # pylint: disable=protected-access
+        *(axis_map.get(ax) for ax in logical_axes)
+    )
+    fake_moe._maybe_shard_with_pspec = lambda value, _pspec, **_kwargs: value  # pylint: disable=protected-access
+    fake_moe.sow = lambda *_args, **_kwargs: None
+    return fake_moe
+
+  @parameterized.named_parameters(
+      ("sc_rs_active", False, False, True),
+      ("fwd_only_fallback", True, False, False),
+      ("tp_fsdp_shared_dim2_fallback", False, True, False),
+  )
+  def test_sparse_matmul_wires_sc_transposed_wo_anchor_and_exclusions(
+      self, fwd_only: bool, share_fsdp_with_tp: bool, expect_sc_anchor: bool
+  ):
+    """Verifies sparse_matmul uses _make_transposed_grad_anchor_sharded + _expand_wo_anchor_sc_rs only when eligible."""
+    embed_axis = ("tensor", "fsdp") if share_fsdp_with_tp else "fsdp"
+    mesh = types.SimpleNamespace(
+        axis_names=("fsdp", "expert", "tensor"),
+        shape={"fsdp": 2 if share_fsdp_with_tp else 4, "expert": 1, "tensor": 2 if share_fsdp_with_tp else 1},
+    )
+    fake_moe = self._make_sc_transposed_wo_fake_moe(
+        mesh, {"exp": "expert", "embed": embed_axis, "mlp": None}, fwd_only=fwd_only
+    )
+    inputs = types.SimpleNamespace(shape=(4, 16, 256))
+    gate_logits = types.SimpleNamespace(shape=(4, 16, 8))
+    w0 = jnp.zeros((8, 256, 64), jnp.bfloat16)
+    w1 = jnp.zeros((8, 256, 64), jnp.bfloat16)
+    wo = jnp.zeros((8, 64, 256), jnp.bfloat16)
+    seen_in_specs = []
+
+    def fake_shard_map(function, *, mesh, in_specs, out_specs, check_vma):
+      del function, mesh, out_specs, check_vma
+      seen_in_specs.append(in_specs)
+      return lambda x, *_args: (x, None, None, jnp.bool_(False), jnp.bool_(False), None)
+
+    with (
+        mock.patch.object(jax, "shard_map", side_effect=fake_shard_map),
+        mock.patch.object(moe, "_make_transposed_grad_anchor_sharded", return_value=wo) as sc_anchor_mock,
+        mock.patch.object(moe, "_make_transposed_grad_anchor", return_value=wo) as base_anchor_mock,
+    ):
+      moe.RoutedMoE.sparse_matmul(fake_moe, inputs, gate_logits, None, w0, w1, wo, None, None, None)
+
+    captured_in_specs = moe.SparseMatmulArgs(*seen_in_specs[0])
+    if expect_sc_anchor:
+      sc_anchor_mock.assert_called_once()
+      base_anchor_mock.assert_not_called()
+      self.assertEqual(captured_in_specs.wo_anchor, P("expert", "fsdp", None))
+    else:
+      sc_anchor_mock.assert_not_called()
+      base_anchor_mock.assert_called_once()
+      self.assertEqual(captured_in_specs.wo_anchor, P("expert", None, None))
+
+  @parameterized.named_parameters(
+      ("4x1_matched_k", 4, 1, True),
+      ("2x2_split_k_fallback", 2, 2, False),
+  )
+  def test_sparse_matmul_sc_transposed_wo_requires_matching_dim0_dim1_axes(
+      self, fsdp: int, fsdp_transpose: int, expect_sc_anchor: bool
+  ):
+    """Falls back when gathered wo drops param dim-1 sharding (e.g. 2x2 fsdp x fsdp_transpose)."""
+    if jax.device_count() < 4:
+      self.skipTest("requires 4 devices")
+    mesh = Mesh(
+        np.array(jax.devices()[:4]).reshape((1, fsdp, fsdp_transpose)),
+        ("expert", "fsdp", "fsdp_transpose"),
+    )
+    fake_moe = self._make_sc_transposed_wo_fake_moe(
+        mesh,
+        {"exp": "expert", "mlp_moe": "fsdp_transpose", "embed_moe": "fsdp", "mlp_no_fsdp": None},
+        wi_kernel_axes=("exp", "embed_moe", "mlp_moe"),
+        wo_kernel_axes=("exp", "mlp_moe", "embed_moe"),
+    )
+    inputs = types.SimpleNamespace(shape=(4, 16, 1024))
+    gate_logits = types.SimpleNamespace(shape=(4, 16, 8))
+    w0 = jnp.zeros((8, 1024, 512), jnp.bfloat16)
+    w1 = jnp.zeros((8, 1024, 512), jnp.bfloat16)
+    wo = jnp.zeros((8, 512, 1024), jnp.bfloat16)
+    seen_in_specs = []
+    seen_anchors = []
+
+    def fake_shard_map(function, *, mesh, in_specs, out_specs, check_vma):
+      del function, mesh, out_specs, check_vma
+      seen_in_specs.append(in_specs)
+
+      def _runner(*call_args):
+        seen_anchors.append(moe.SparseMatmulArgs(*call_args).wo_anchor)
+        return (call_args[0], None, None, jnp.bool_(False), jnp.bool_(False), None)
+
+      return _runner
+
+    with (
+        mock.patch.object(jax, "shard_map", side_effect=fake_shard_map),
+        mock.patch.object(
+            moe,
+            "_make_transposed_grad_anchor_sharded",
+            wraps=moe._make_transposed_grad_anchor_sharded,  # pylint: disable=protected-access
+        ) as sc_anchor_mock,
+        mock.patch.object(
+            moe,
+            "_make_transposed_grad_anchor",
+            wraps=moe._make_transposed_grad_anchor,  # pylint: disable=protected-access
+        ) as base_anchor_mock,
+    ):
+      moe.RoutedMoE.sparse_matmul(fake_moe, inputs, gate_logits, None, w0, w1, wo, None, None, None)
+
+    captured_in_specs = moe.SparseMatmulArgs(*seen_in_specs[0])
+    wo_local_shape = NamedSharding(mesh, captured_in_specs.wo).shard_shape(wo.shape)
+    expected_local_anchor_shape = (wo_local_shape[0], wo_local_shape[2], wo_local_shape[1])
+    self.assertEqual(expected_local_anchor_shape, (8, 1024, 512))
+    local_anchor_shape = NamedSharding(mesh, captured_in_specs.wo_anchor).shard_shape(seen_anchors[0].shape)
+    if expect_sc_anchor:
+      sc_anchor_mock.assert_called_once()
+      base_anchor_mock.assert_not_called()
+      self.assertEqual(captured_in_specs.wo_anchor, P("expert", "fsdp", "fsdp_transpose"))
+      expanded_shape = (local_anchor_shape[0], local_anchor_shape[1] * fsdp, local_anchor_shape[2])
+      self.assertEqual(expanded_shape, expected_local_anchor_shape)
+    else:
+      sc_anchor_mock.assert_not_called()
+      base_anchor_mock.assert_called_once()
+      self.assertEqual(captured_in_specs.wo_anchor, P("expert", None, None))
+      self.assertEqual(local_anchor_shape, expected_local_anchor_shape)
+
 
 @pytest.mark.tpu_only
 class MoeTransposeWoDrhsTpuTest(parameterized.TestCase):

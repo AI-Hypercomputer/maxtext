@@ -220,6 +220,109 @@ def _fsdp_all_gather_sc_rs_bwd(
 _fsdp_all_gather_sc_rs.defvjp(_fsdp_all_gather_sc_rs_fwd, _fsdp_all_gather_sc_rs_bwd)
 
 
+def _broadcast_transposed_zero_anchor(
+    w_param: jax.Array,
+    pspec: P,
+    mesh: Mesh,
+    shard_mode: ShardMode,
+) -> jax.Array:
+  """Broadcasts a zero-cost `(E, N, K)` tensor for transposed `wo` gradient anchors."""
+  out = jax.lax.broadcast(
+      jnp.zeros((), dtype=w_param.dtype),
+      (w_param.shape[0], w_param.shape[2], w_param.shape[1]),
+  )
+  return maybe_shard_with_pspec(out, pspec, mesh=mesh, shard_mode=shard_mode)
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(1, 2, 3))
+def _expand_wo_anchor_sc_rs(
+    anchor_sharded: jax.Array,
+    fsdp_axes: str | tuple[str, ...],
+    gather_size: int,
+    sparse_core_id: int,
+) -> jax.Array:
+  """Expands a sharded zero `wo_anchor` in forward and reduce-scatters `dW_o^T` on SparseCore in backward."""
+  del fsdp_axes, sparse_core_id
+  e_local, n_local, k_local = anchor_sharded.shape
+  return jax.lax.broadcast(
+      jnp.zeros((), dtype=anchor_sharded.dtype),
+      (e_local, n_local * gather_size, k_local),
+  )
+
+
+def _expand_wo_anchor_sc_rs_fwd(
+    anchor_sharded: jax.Array,
+    fsdp_axes: str | tuple[str, ...],
+    gather_size: int,
+    sparse_core_id: int,
+) -> tuple[jax.Array, None]:
+  """Forward pass for `_expand_wo_anchor_sc_rs`."""
+  del fsdp_axes, sparse_core_id
+  e_local, n_local, k_local = anchor_sharded.shape
+  out = jax.lax.broadcast(
+      jnp.zeros((), dtype=anchor_sharded.dtype),
+      (e_local, n_local * gather_size, k_local),
+  )
+  return out, None
+
+
+def _expand_wo_anchor_sc_rs_bwd(
+    fsdp_axes: str | tuple[str, ...],
+    gather_size: int,
+    sparse_core_id: int,
+    _: None,
+    g_t: jax.Array,
+) -> tuple[jax.Array]:  # pylint: disable=g-one-element-tuple
+  """Backward pass for `_expand_wo_anchor_sc_rs`: pinned SparseCore `psum_scatter` on dim 1."""
+  del gather_size
+  return (
+      _sc_compute_on(sparse_core_id)(lambda x: jax.lax.psum_scatter(x, fsdp_axes, scatter_dimension=1, tiled=True))(g_t),
+  )
+
+
+_expand_wo_anchor_sc_rs.defvjp(_expand_wo_anchor_sc_rs_fwd, _expand_wo_anchor_sc_rs_bwd)
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(1, 2, 3))
+def _make_transposed_grad_anchor_sharded(
+    w_param: jax.Array,
+    transposed_param_pspec: P,
+    mesh: Mesh,
+    shard_mode: ShardMode,
+) -> jax.Array:
+  """Zero-cost `[E, N, K]` anchor sharded on `transposed_param_pspec` for in-`shard_map` SparseCore RS."""
+  return _broadcast_transposed_zero_anchor(w_param, transposed_param_pspec, mesh, shard_mode)
+
+
+def _make_transposed_grad_anchor_sharded_fwd(
+    w_param: jax.Array,
+    transposed_param_pspec: P,
+    mesh: Mesh,
+    shard_mode: ShardMode,
+) -> tuple[jax.Array, None]:
+  """Forward pass for `_make_transposed_grad_anchor_sharded`."""
+  return _broadcast_transposed_zero_anchor(w_param, transposed_param_pspec, mesh, shard_mode), None
+
+
+def _make_transposed_grad_anchor_sharded_bwd(
+    transposed_param_pspec: P,
+    mesh: Mesh,
+    shard_mode: ShardMode,
+    _: None,
+    g_t: jax.Array,
+) -> tuple[jax.Array]:  # pylint: disable=g-one-element-tuple
+  """Backward pass: fence and transpose the already reduce-scattered `[E, N/FSDP, K]` shard."""
+  g_t = maybe_shard_with_pspec(g_t, transposed_param_pspec, mesh=mesh, shard_mode=shard_mode)
+  g_t = jax.lax.optimization_barrier(g_t)
+  return (jnp.swapaxes(g_t, 1, 2),)
+
+
+_make_transposed_grad_anchor_sharded.defvjp(
+    _make_transposed_grad_anchor_sharded_fwd,
+    _make_transposed_grad_anchor_sharded_bwd,
+)
+
+
 @functools.partial(jax.custom_vjp, nondiff_argnums=(1, 2, 3, 4))
 def _make_transposed_grad_anchor(
     w_param: jax.Array,
@@ -238,11 +341,7 @@ def _make_transposed_grad_anchor(
   1/FSDP-sized shard.
   """
   del transposed_param_pspec  # Only consumed in the backward pass.
-  out = jax.lax.broadcast(
-      jnp.zeros((), dtype=w_param.dtype),
-      (w_param.shape[0], w_param.shape[2], w_param.shape[1]),
-  )
-  return maybe_shard_with_pspec(out, anchor_pspec, mesh=mesh, shard_mode=shard_mode)
+  return _broadcast_transposed_zero_anchor(w_param, anchor_pspec, mesh, shard_mode)
 
 
 def _make_transposed_grad_anchor_fwd(
@@ -8656,6 +8755,7 @@ class RoutedMoE(nnx.Module):
     use_transpose_wo_drhs = self.config.moe_transpose_wo_drhs and self.config.hardware != "cpu"
     wo_anchor_pspec = None
     wo_transposed_param_pspec = None
+    wo_anchor_sc_rs = None
     if use_transpose_wo_drhs:
       if weight_gather or _reduced_axes(wo_kernel) or not isinstance(wo_kernel, jax.Array) or wo_kernel.ndim != 3:
         raise NotImplementedError(
@@ -8689,6 +8789,21 @@ class RoutedMoE(nnx.Module):
         pspec_parts = pspec_parts + (None,) * (3 - len(pspec_parts))
         wo_anchor_pspec = P(pspec_parts[0], pspec_parts[2], pspec_parts[1])
         wo_transposed_param_pspec = P(param_parts[0], param_parts[2], param_parts[1])
+        if (
+            use_sc_in_shard_map_fsdp
+            and fsdp_dim2_axes == dim2_axes
+            and not _active_mesh_axes(pspec_parts[2])
+            and all(_active_mesh_axes(param_parts[d]) == _active_mesh_axes(pspec_parts[d]) for d in (0, 1))
+            and not set(fsdp_dim2_axes).intersection(
+                set(_active_mesh_axes(pspec_parts[0])) | set(_active_mesh_axes(pspec_parts[1]))
+            )
+        ):
+          wo_anchor_entry = fsdp_dim2_axes[0] if len(fsdp_dim2_axes) == 1 else fsdp_dim2_axes
+          wo_anchor_sc_rs = (
+              wo_anchor_entry,
+              dim2_shards,
+              getattr(self.config, "moe_fsdp_all_gather_sparse_core_id", 0),
+          )
 
     w0_sc_fsdp_ag = None
     w1_sc_fsdp_ag = None
@@ -8742,7 +8857,8 @@ class RoutedMoE(nnx.Module):
         for axis in mesh_axes_for_dim(dim)
     }
     overflow_mesh_axes = tuple(axis for axis in self.mesh.axis_names if axis in input_mesh_axes)
-    in_specs = in_specs._replace(moe_qwag_weight_amax=qwag_amax_pspecs, wo_anchor=wo_anchor_pspec)
+    wo_anchor_in_pspec = wo_transposed_param_pspec if wo_anchor_sc_rs is not None else wo_anchor_pspec
+    in_specs = in_specs._replace(moe_qwag_weight_amax=qwag_amax_pspecs, wo_anchor=wo_anchor_in_pspec)
     # The CPU path (jax.lax.ragged_dot) takes dense weights, and `gather8` is bit-identical.
     use_in_vmem_fp8_dequant = (
         fp8_fake_quant_hoist_mode(self.config) == "gather8_vmem"
@@ -8843,6 +8959,8 @@ class RoutedMoE(nnx.Module):
         wo = _fsdp_all_gather_major_rs(wo, *wo_fsdp_ag)
       elif wo_sc_fsdp_ag is not None:
         wo = _fsdp_all_gather_sc_rs(wo, *wo_sc_fsdp_ag)
+      if wo_anchor is not None and wo_anchor_sc_rs is not None:
+        wo_anchor = _expand_wo_anchor_sc_rs(wo_anchor, *wo_anchor_sc_rs)
       override_chunks = getattr(self, "num_moe_token_chunks", None)
       n_chunks = override_chunks if override_chunks is not None else self.config.num_moe_token_chunks
       if x.shape[1] == 1:
@@ -9371,20 +9489,15 @@ class RoutedMoE(nnx.Module):
     if self.config.moe_pin_sparse_core_all_gathers or getattr(self.config, "moe_pin_sparse_core_fsdp_all_gathers", False):
       fwd_only = getattr(self.config, "moe_pin_sparse_core_fsdp_all_gathers_fwd_only", False)
 
-      def _fsdp_all_gather(w, pspec):
+      def _fsdp_all_gather(w, pspec, *, force_fwd_only: bool = False):
         if w is None or pspec is None:
           return w
 
-        @functools.partial(
-            compute_on,
-            compute_type="tpu_sparsecore",
-            out_memory_spaces=jax.memory.Space.Device,
-            compiler_options={"sparse_core_config": {"core_ids": [self.config.moe_fsdp_all_gather_sparse_core_id]}},
-        )
+        @_sc_compute_on(getattr(self.config, "moe_fsdp_all_gather_sparse_core_id", 0))
         def _reshard_fn(x):
           return self._maybe_shard_with_pspec(x, pspec)
 
-        if not fwd_only:
+        if not (fwd_only or force_fwd_only):
           return _reshard_fn(w)
 
         # Forward: the pinned SparseCore all-gather. Backward: the transpose of the unpinned reshard (a sharding
@@ -9405,7 +9518,8 @@ class RoutedMoE(nnx.Module):
 
     else:
 
-      def _fsdp_all_gather(w, pspec):
+      def _fsdp_all_gather(w, pspec, *, force_fwd_only: bool = False):
+        del force_fwd_only
         if w is None or pspec is None:
           return w
         return self._maybe_shard_with_pspec(w, pspec)
@@ -9423,28 +9537,36 @@ class RoutedMoE(nnx.Module):
       w0_kernel, w1_kernel, wo_kernel = _forward_optimization_barrier((w0_kernel, w1_kernel, wo_kernel))
 
     if use_transpose_wo_drhs:
-      wo_anchor = _make_transposed_grad_anchor(
-          wo_kernel,
-          wo_anchor_pspec,
-          wo_transposed_param_pspec,
-          self.mesh,
-          self.config.shard_mode,
-      )
+      if wo_anchor_sc_rs is not None:
+        wo_anchor = _make_transposed_grad_anchor_sharded(
+            wo_kernel,
+            wo_transposed_param_pspec,
+            self.mesh,
+            self.config.shard_mode,
+        )
+      else:
+        wo_anchor = _make_transposed_grad_anchor(
+            wo_kernel,
+            wo_anchor_pspec,
+            wo_transposed_param_pspec,
+            self.mesh,
+            self.config.shard_mode,
+        )
     else:
       wo_anchor = None
     # Weights already all-gathered (typed `reduced`) by fsdp_prefetch skip the reshard, which would drop the type.
     if fp8_fake_quant_at_gather is None:
 
-      def _prepare_kernel(w, in_pspec, sc_ag):
+      def _prepare_kernel(w, in_pspec, sc_ag, *, force_fwd_only: bool = False):
         if _reduced_axes(w):
           return w
         if sc_ag is not None:
           return self._maybe_shard_with_pspec(w, in_pspec)
-        return _fsdp_all_gather(w, in_pspec)
+        return _fsdp_all_gather(w, in_pspec, force_fwd_only=force_fwd_only)
 
       w0_kernel = _prepare_kernel(w0_kernel, w0_in_pspec, w0_sc_fsdp_ag)
       w1_kernel = _prepare_kernel(w1_kernel, w1_in_pspec, w1_sc_fsdp_ag)
-      wo_kernel = _prepare_kernel(wo_kernel, wo_in_pspec, wo_sc_fsdp_ag)
+      wo_kernel = _prepare_kernel(wo_kernel, wo_in_pspec, wo_sc_fsdp_ag, force_fwd_only=wo_anchor_sc_rs is not None)
       fp8_dequantize_after_gather = None
     else:
       # moe_fp8_fake_quant_hoist='gather8*': quantize on each FSDP shard with the hoisted absmax, all-gather 1-byte
