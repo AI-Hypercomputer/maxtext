@@ -49,14 +49,17 @@ from maxtext.configs.types import (
 from maxtext.kernels import megablox as mblx
 from maxtext.kernels import moe_combine_tc
 from maxtext.kernels import sort_activations
+from maxtext.kernels.ragged.ragged_gather import ragged_gather_1d
 from maxtext.kernels.ragged.ragged_sort import a2a_ragged_sort
 from maxtext.kernels.ragged.ragged_sort import a2a_ragged_unsort
 from maxtext.kernels.ragged.ragged_sort import ring_ragged_sort
 from maxtext.kernels.ragged.ragged_sort import ring_ragged_unsort
 from maxtext.kernels.ragged.ragged_sort import ring_ragged_unsort_down_projection
+from maxtext.kernels.ragged.ragged_sort_tc import local_ep_ragged_sort_tc
 from maxtext.kernels.ragged.ragged_sort_tc import ring_ragged_sort_tc
 from maxtext.kernels.ragged.ragged_sort_tc import ring_ragged_unsort_tc
 from maxtext.kernels.ragged.ragged_sort_tc import tc_buffer_row_weights
+from maxtext.kernels.ragged.ragged_sort_tc import tc_unsort_reduce
 from maxtext.layers import deepseek41_quant, linears, nnx_wrappers, quantizations
 from maxtext.layers import batch_split_auto
 from maxtext.layers import batch_split_ragged
@@ -300,6 +303,8 @@ class RouteMetadata:
   dispatch_a2a_params: tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None = None
   combine_a2a_params: tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None = None
   dispatch_buffer_size: int | None = None
+  # TcRouting produced by local_permute_tc so unsort_output_and_ra2a reuses dispatch-side routing.
+  local_tc_routing: Any = None
 
 
 class BatchSplitExpertsAux(NamedTuple):
@@ -656,6 +661,9 @@ def _window_token_scale(
     count: jax.Array,
     cap: int,
     start: jax.Array | None = None,
+    *,
+    use_single_sparsecore: bool = False,
+    enforce_fallback: bool = False,
 ) -> jax.Array:
   """Gathers per-token scales into a truncated ragged buffer of `cap` rows.
 
@@ -669,15 +677,23 @@ def _window_token_scale(
     count: number of valid rows in the buffer.
     cap: buffer size (rows).
     start: offset of this shard's window in `token_ids_sorted`, or None if already windowed.
+    use_single_sparsecore: If True, launch `ragged_gather_1d` on a single SparseCore.
+    enforce_fallback: If True, force the pure-JAX fallback in `ragged_gather_1d`.
 
   Returns:
     (cap,) scale per buffer row.
   """
-  if start is not None:
-    token_ids_sorted = jax.lax.dynamic_slice_in_dim(jnp.pad(token_ids_sorted, (0, cap)), start, cap, axis=0)
-  valid = jnp.arange(cap, dtype=jnp.int32) < count
-  safe_ids = jnp.where(valid, jnp.clip(token_ids_sorted, 0, scale_1d.shape[0] - 1), 0)
-  return jnp.where(valid, scale_1d[safe_ids], jnp.zeros((), scale_1d.dtype))
+  return ragged_gather_1d(
+      scale_1d,
+      token_ids_sorted,
+      cap,
+      valid_start=jnp.int32(0),
+      valid_end=count,
+      src_offset=start,
+      fill_value=0.0,
+      use_single_sparsecore=use_single_sparsecore,
+      enforce_fallback=enforce_fallback,
+  )
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(2,))
@@ -1783,7 +1799,9 @@ def _all_gather_quantized_payload(
   """
   spec = _parse_a2a_quant_method(method, qtype)
   if spec is None or spec.scaling not in ("rowwise", "fixed"):
-    raise ValueError(f"Unsupported method: {method!r}. Supported: {A2A_QUANT_SUPPORTED}.")
+    raise ValueError(
+        f"Unsupported method: {method!r}. Supported: '', 'rowwise[@e4m3|@e5m2]', 'fixed,<bound>[@e4m3|@e5m2]'."
+    )
   static = spec.scaling == "fixed"
   token_axes = tuple(range(x.ndim - num_feature_axes))
   axis_norm = axis % x.ndim
@@ -2070,25 +2088,28 @@ _A2A_QUANT_FORMATS = dict(zip(A2A_QUANT_FORMATS, (jnp.float8_e4m3fn, jnp.float8_
 
 
 class A2aQuantSpec(NamedTuple):
-  """A parsed EP ragged all-to-all quantization method `<scaling>[@<format>]`.
+  """A parsed EP ragged all-to-all quantization method `<scaling>[,<arg>][@<format>]`.
 
   Attributes:
-    scaling: 'rowwise' (dynamic absmax scale per row) or 'fixed' (static per-tensor scale `bound / qmax`).
+    scaling: 'rowwise' (dynamic absmax scale per row), 'block' (dynamic absmax scale per row and run of `block_size`
+      contiguous features), or 'fixed' (static per-tensor scale `bound / qmax`).
     qtype: FP8 wire dtype of the values.
     bound: 'fixed' only: values are clipped to [-bound, bound].
+    block_size: 'block' only: positive integer number of contiguous features sharing one f32 scale.
   """
 
   scaling: str
   qtype: jnp.dtype
   bound: float | None = None
+  block_size: int | None = None
 
 
 def _parse_a2a_quant_method(method: str, default_qtype: jnp.dtype) -> A2aQuantSpec | None:
   """Parses a ragged all-to-all quantization method; returns None for '' (unquantized).
 
   Args:
-    method: '' or `<scaling>[@<format>]`, with scaling 'rowwise' or 'fixed,<bound>' (bound > 0) and format 'e4m3'
-      or 'e5m2'.
+    method: '' or `<scaling>[,<arg>][@<format>]`, with scaling 'rowwise', 'block,<size>' (positive integer block size),
+      or 'fixed,<bound>' (bound > 0) and format 'e4m3' or 'e5m2'.
     default_qtype: Wire dtype when the '@<format>' suffix is omitted.
 
   Returns:
@@ -2100,26 +2121,50 @@ def _parse_a2a_quant_method(method: str, default_qtype: jnp.dtype) -> A2aQuantSp
   if not method:
     return None
   try:
-    scaling, bound, fmt = parse_a2a_quant_method(method)
+    scaling, param, fmt = parse_a2a_quant_method(method)
   except ValueError as e:
     raise ValueError(
         f"Unsupported ragged all-to-all quantization method: {method!r}. Supported: {A2A_QUANT_SUPPORTED}."
     ) from e
-  return A2aQuantSpec(scaling, _A2A_QUANT_FORMATS[fmt] if fmt else default_qtype, bound)
+  qtype = _A2A_QUANT_FORMATS[fmt] if fmt else default_qtype
+  if scaling == "block":
+    assert isinstance(param, int)
+    return A2aQuantSpec(scaling, qtype, block_size=param)
+  return A2aQuantSpec(scaling, qtype, bound=param)
 
 
 def _a2a_quantize_rows(x: jax.Array, spec: A2aQuantSpec) -> tuple[jax.Array, jax.Array]:
   """Quantizes [rows, features] `x` in f32 math.
 
   Returns:
-    (qvalue, scale): `spec.qtype` values of `x`'s shape and the f32 scale: [rows, 1] ('rowwise') or the static
-    [1, 1] scale ('fixed').
+    (qvalue, scale): `spec.qtype` values of `x`'s shape and the f32 scale: [rows, 1] ('rowwise'),
+    [rows, features // block_size] ('block'), or the static [1, 1] scale ('fixed').
   """
   x_f32 = x.astype(jnp.float32)
   if spec.scaling == "fixed":
     # Same quantizer as the 'fixed' branch of `_all_gather_quantized_payload`: values beyond the bound saturate.
     x_q = qpl.quantize(x_f32, qtype=spec.qtype, channelwise_axes=(), calibration_method=f"fixed,{spec.bound}")
     return x_q.qvalue, x_q.scale
+  if spec.scaling == "block":
+    rows, features = x.shape
+    block = spec.block_size
+    if block is None or block <= 0:
+      raise ValueError(f"'block' ragged all-to-all quantization requires a positive block_size, got {block!r}.")
+    if features % block:
+      raise ValueError(
+          f"'block,{block}' ragged all-to-all quantization needs features ({features}) divisible by {block}."
+      )
+    num_blocks = features // block
+    # All-zero blocks get scale 1 (qwix guards tiny scales), so they stay 0 and never produce NaN.
+    x_q = qpl.quantize(
+        x_f32.reshape(rows, num_blocks, block),
+        qtype=spec.qtype,
+        channelwise_axes=(0, 1),
+        calibration_method="absmax",
+    )
+    return x_q.qvalue.reshape(rows, features), x_q.scale.reshape(rows, num_blocks)
+  if spec.scaling != "rowwise":
+    raise ValueError(f"Unsupported ragged all-to-all scaling: {spec.scaling!r}.")
   # All-zero rows get scale 1 (qwix guards tiny scales), so they stay 0 and never produce NaN.
   x_q = qpl.quantize(x_f32, qtype=spec.qtype, channelwise_axes=(0,), calibration_method="absmax")
   return x_q.qvalue, x_q.scale
@@ -2130,26 +2175,31 @@ _RA2A_3D_MIN_ALIGN = 1024  # 8 sublanes * 128 lanes -> full (8, 128) tiles witho
 _RA2A_UNWRITTEN_MODES = ("caller", "none", "prefix", "segments")
 
 
+def _match_vma(arr: jax.Array, prototype: jax.Array) -> jax.Array:
+  """Promotes `arr`'s manual axis types to match `prototype` under `shard_map(check_vma=True)`."""
+  want = getattr(jax.typeof(prototype), "mat", None)
+  have = getattr(jax.typeof(arr), "mat", None)
+  if want is None or have is None:
+    return arr
+  missing_varying = tuple(sorted(want.varying - have.varying))
+  if missing_varying:
+    arr = jax.lax.pcast(arr, missing_varying, to="varying")
+  for ax in sorted(want.reduced - have.reduced):
+    arr = jax.lax.pcast(arr, ax, to="reduced")
+  for ax in sorted(want.unreduced - have.unreduced):
+    if ax not in jax.typeof(arr).mat.varying:
+      arr = jax.lax.pcast(arr, ax, to="varying")
+    arr = jax.lax.pcast(arr, ax, to="unreduced")
+  return arr
+
+
 def _empty_like(prototype: jax.Array, *, shape=None, dtype=None) -> jax.Array:
   """Returns `jax.lax.empty` matching `prototype`'s manual axis types under `shard_map(check_vma=True)`."""
   out = jax.lax.empty(
       prototype.shape if shape is None else shape,
       prototype.dtype if dtype is None else dtype,
   )
-  want = getattr(jax.typeof(prototype), "mat", None)
-  have = getattr(jax.typeof(out), "mat", None)
-  if want is None or have is None:
-    return out
-  missing_varying = tuple(sorted(want.varying - have.varying))
-  if missing_varying:
-    out = jax.lax.pcast(out, missing_varying, to="varying")
-  for ax in sorted(want.reduced - have.reduced):
-    out = jax.lax.pcast(out, ax, to="reduced")
-  for ax in sorted(want.unreduced - have.unreduced):
-    if ax not in jax.typeof(out).mat.varying:
-      out = jax.lax.pcast(out, ax, to="varying")
-    out = jax.lax.pcast(out, ax, to="unreduced")
-  return out
+  return _match_vma(out, prototype)
 
 
 def _can_tile_ra2a_3d(x: jax.Array, *, quantized: bool = False) -> bool:
@@ -2190,7 +2240,30 @@ def _apply_unwritten_mask(
 
 def _a2a_dequantize_rows(qvalue: jax.Array, scale: jax.Array, dtype: jnp.dtype) -> jax.Array:
   """Inverse of `_a2a_quantize_rows`: values times their f32 scale, cast to `dtype`."""
-  return (qvalue.astype(jnp.float32) * scale).astype(dtype)
+  if scale.ndim == 0 or scale.shape[-1] == 1:
+    return (qvalue.astype(jnp.float32) * scale).astype(dtype)
+  rows, features = qvalue.shape
+  num_blocks = scale.shape[-1]
+  if features % num_blocks:
+    raise ValueError(f"Features ({features}) must be divisible by num_blocks ({num_blocks}).")
+  values = qvalue.astype(jnp.float32).reshape(rows, num_blocks, features // num_blocks)
+  return (values * scale[..., None]).reshape(rows, features).astype(dtype)
+
+
+def _a2a_pack_rows(qvalue: jax.Array, scale: jax.Array) -> jax.Array:
+  """Packs FP8 values [rows, H] and f32 scales [rows, nb] into one uint8 [rows, H + 4 * nb] wire row (bit exact)."""
+  rows = qvalue.shape[0]
+  value_bytes = jax.lax.bitcast_convert_type(qvalue, jnp.uint8)
+  scale_bytes = jax.lax.bitcast_convert_type(scale.astype(jnp.float32), jnp.uint8).reshape(rows, -1)
+  return jnp.concatenate([value_bytes, scale_bytes], axis=1)
+
+
+def _a2a_unpack_rows(packed: jax.Array, features: int, qtype: jnp.dtype) -> tuple[jax.Array, jax.Array]:
+  """Inverse of `_a2a_pack_rows`; returns (values [rows, features] in `qtype`, f32 scales [rows, nb])."""
+  rows = packed.shape[0]
+  qvalue = jax.lax.bitcast_convert_type(packed[:, :features], qtype)
+  scale = jax.lax.bitcast_convert_type(packed[:, features:].reshape(rows, -1, 4), jnp.float32)
+  return qvalue, scale
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(3,))
@@ -2252,6 +2325,25 @@ def _a2a_quantize_fixed_ste_bwd(spec: A2aQuantSpec, in_dtype: jnp.dtype, res: tu
 _a2a_quantize_fixed_ste.defvjp(_a2a_quantize_fixed_ste_fwd, _a2a_quantize_fixed_ste_bwd)
 
 
+_R2A_TC_SORT_WARNED: set[tuple[Any, ...]] = set()
+
+
+def _warn_r2a_tc_sort_fallback(key: tuple[Any, ...], message: str) -> None:
+  """Logs a one-time fallback warning when moe_r2a_tc_sort=True cannot apply."""
+  if key not in _R2A_TC_SORT_WARNED:
+    _R2A_TC_SORT_WARNED.add(key)
+    max_logging.warning(message)
+
+
+def _is_local_tpu_mesh(mesh) -> bool:
+  """Returns True when `mesh` targets TPU (ConcreteMesh or AoT AbstractMesh)."""
+  if isinstance(mesh, jax.sharding.AbstractMesh):
+    return fsdp_prefetch.is_tpu_mesh(mesh)
+  devices = getattr(mesh, "devices", None)
+  dev = devices.flat[0] if devices is not None and getattr(devices, "size", 0) > 0 else None
+  return dev is not None and getattr(dev, "platform", None) == "tpu"
+
+
 def _ra2a_maybe_quantized(
     x: jax.Array,
     output: jax.Array,
@@ -2265,8 +2357,10 @@ def _ra2a_maybe_quantized(
     unwritten_mode: Literal["caller", "none", "prefix", "segments"] = "caller",
     local_out_offsets: jax.Array | None = None,
     out_vma_proto: jax.Array | None = None,
+    pack_scales: bool = False,
+    out_3d: bool = False,
 ) -> jax.Array:
-  """One ragged all-to-all wire of [rows, features] `x`: plain if `spec` is None, else FP8 values and f32 scales.
+  """One ragged all-to-all wire of `x`: plain if `spec` is None, else FP8 values and f32 scales.
 
   Reshapes `[rows, D]` to `[rows, D // 128, 128]` when `D % 1024 == 0` (for `>= 2`-byte plain dtypes or quantized FP8
   wires) so rows map to whole `(8, 128)` tiles instead of 2-row tiles. On quantized wires, dequantizes in 3D before
@@ -2274,7 +2368,10 @@ def _ra2a_maybe_quantized(
 
   The quantized wire sends `x` as `spec.qtype` values and dequantizes them to `x.dtype` on the receiver:
     'fixed': one ragged all-to-all of the values; the static scale is known on both sides.
-    'rowwise': a second ragged all-to-all of the f32 scales on the same offsets.
+    'rowwise' / 'block', `pack_scales` False (default): a second ragged all-to-all of the f32 scales on the same
+      offsets (`[rows]` for one scale/row, `[rows, num_blocks]` otherwise).
+    'rowwise' / 'block', `pack_scales` True: the f32 scale bytes are appended to each row's value bytes, and one
+      uint8 ragged all-to-all (`[rows, H + 4 * num_blocks]`) moves both.
 
   `unwritten_mode` controls rows that receive no data:
     'caller': plain wire keeps `output` as-is; quantized wire zero-initializes its receive buffers.
@@ -2290,11 +2387,16 @@ def _ra2a_maybe_quantized(
     local_out_offsets: Per-source write offsets on this receiver, required when `unwritten_mode='segments'`.
     out_vma_proto: Optional array whose manual axis types the receiver buffer should match when
       `unwritten_mode != 'caller'` (defaults to `x`; used in backward to preserve the primal operand's VMA).
+    pack_scales: Whether to pack the f32 scales into the value rows as a single uint8 collective.
+    out_3d: When True on an unquantized 3D-eligible wire (`spec is None`), return `[out_rows, D // 128, 128]`
+      instead of reshaping back to 2D so downstream consumers read the `(rows, emb // 128, 128)` layout directly.
   """
   if unwritten_mode not in _RA2A_UNWRITTEN_MODES:
     raise ValueError(f"Unsupported unwritten_mode: {unwritten_mode!r}.")
   if unwritten_mode == "segments" and local_out_offsets is None:
     raise ValueError("unwritten_mode='segments' requires local_out_offsets.")
+  if spec is not None and (x.ndim == 3 or out_3d):
+    raise ValueError("out_3d and 3D operands in _ra2a_maybe_quantized require an unquantized wire (spec=None).")
 
   ra2a = functools.partial(
       jax.lax.ragged_all_to_all,
@@ -2306,26 +2408,52 @@ def _ra2a_maybe_quantized(
   )
   out_rows = output.shape[0]
   vma_proto = x if out_vma_proto is None else out_vma_proto
+
+  def ra2a_into(operand: jax.Array, buf: jax.Array) -> jax.Array:
+    # JAX <= 0.12.0.1 drops `operand`'s VMA in ragged_all_to_all abstract eval; match `vma_proto` on the receive
+    # buffer so an unvarying caller buffer under check_vma=True does not insert pvary/psum_invariant in backward.
+    return ra2a(operand, _match_vma(buf, vma_proto))
+
   if spec is None:
-    if _can_tile_ra2a_3d(x, quantized=False):
+    if x.ndim == 3:
+      d = x.shape[1] * x.shape[2]
+      x_wire = x
+      out_shape = (out_rows, *x.shape[1:])
+    elif _can_tile_ra2a_3d(x, quantized=False):
       d = x.shape[1]
-      in_shape = (x.shape[0], d // _RA2A_3D_TILE_LANES, _RA2A_3D_TILE_LANES)
+      x_wire = x.reshape((x.shape[0], d // _RA2A_3D_TILE_LANES, _RA2A_3D_TILE_LANES))
       out_shape = (out_rows, d // _RA2A_3D_TILE_LANES, _RA2A_3D_TILE_LANES)
-      buf = (
-          output.reshape(out_shape)
-          if unwritten_mode == "caller"
-          else _empty_like(vma_proto, shape=out_shape, dtype=x.dtype)
-      )
-      y = ra2a(x.reshape(in_shape), buf).reshape((out_rows, d))
     else:
-      buf = output if unwritten_mode == "caller" else _empty_like(vma_proto, shape=output.shape, dtype=x.dtype)
-      y = ra2a(x, buf)
+      d = None
+      x_wire = x
+      out_shape = output.shape
+    buf = (
+        output.reshape(out_shape)
+        if unwritten_mode == "caller"
+        else _empty_like(vma_proto, shape=out_shape, dtype=x.dtype)
+    )
+    y = ra2a_into(x_wire, buf)
+    if d is not None and not out_3d:
+      y = y.reshape((out_rows, d))
     return _apply_unwritten_mask(y, recv_sizes, unwritten_mode, local_out_offsets)
 
   if x.ndim != 2:
     raise ValueError(f"Quantized ragged all-to-all expects [rows, features] operands, got {x.shape}.")
   d = x.shape[1]
   qvalue, scale = _a2a_quantize_rows(x, spec)
+  if pack_scales and spec.scaling != "fixed":
+    packed = _a2a_pack_rows(qvalue, scale)
+    packed_shape = (out_rows, packed.shape[1])
+    packed_buf = (
+        jnp.zeros_like(output, dtype=jnp.uint8, shape=packed_shape)
+        if unwritten_mode == "caller"
+        else _empty_like(vma_proto, shape=packed_shape, dtype=jnp.uint8)
+    )
+    received = ra2a_into(packed, packed_buf)
+    recv_qvalue, recv_scale = _a2a_unpack_rows(received, d, spec.qtype)
+    y = _a2a_dequantize_rows(recv_qvalue, recv_scale, x.dtype)
+    return _apply_unwritten_mask(y, recv_sizes, unwritten_mode, local_out_offsets)
+
   use_3d = _can_tile_ra2a_3d(x, quantized=True)
   if use_3d:
     qvalue_wire = qvalue.reshape((x.shape[0], d // _RA2A_3D_TILE_LANES, _RA2A_3D_TILE_LANES))
@@ -2334,31 +2462,41 @@ def _ra2a_maybe_quantized(
     qvalue_wire = qvalue
     q_out_shape = (out_rows, d)
 
-  # zeros_like keeps the VMA of `output` for 'caller'; non-'caller' modes use _empty_like and mask in 2D.
+  # zeros_like preserves `output`'s VMA before ra2a_into promotes it; non-'caller' modes use _empty_like and mask in 2D.
   q_buf = (
       jnp.zeros_like(output, dtype=spec.qtype, shape=q_out_shape)
       if unwritten_mode == "caller"
       else _empty_like(vma_proto, shape=q_out_shape, dtype=spec.qtype)
   )
-  recv_qvalue = ra2a(qvalue_wire, q_buf)
+  recv_qvalue = ra2a_into(qvalue_wire, q_buf)
   if spec.scaling == "fixed":
     y = _a2a_dequantize_rows(recv_qvalue, scale, x.dtype)
   else:
+    num_blocks = scale.shape[1]
+    # A single f32 scale per row is sent as [rows], multi-block scales as [rows, num_blocks]. XLA:TPU pads each row
+    # to a (1, 128) f32 tile (512 B/row) for any num_blocks <= 128, matching rowwise's 512 B/row scale tile without
+    # bitcast/pad.
+    scale_shape = (out_rows,) if num_blocks == 1 else (out_rows, num_blocks)
     scale_buf = (
-        jnp.zeros_like(output, dtype=jnp.float32, shape=(out_rows,))
+        jnp.zeros_like(output, dtype=jnp.float32, shape=scale_shape)
         if unwritten_mode == "caller"
-        else _empty_like(vma_proto, shape=(out_rows,), dtype=jnp.float32)
+        else _empty_like(vma_proto, shape=scale_shape, dtype=jnp.float32)
     )
-    # One f32 scale per row, sent as [rows].
-    recv_scale = ra2a(scale.reshape(-1), scale_buf)
-    scale_bcast = recv_scale[:, None, None] if use_3d else recv_scale[:, None]
-    y = _a2a_dequantize_rows(recv_qvalue, scale_bcast, x.dtype)
+    recv_scale = ra2a_into(scale.reshape((scale.shape[0], *scale_shape[1:])), scale_buf)
+    if use_3d and num_blocks == 1:
+      y = _a2a_dequantize_rows(recv_qvalue, recv_scale[:, None, None], x.dtype)
+    elif use_3d and num_blocks == d // _RA2A_3D_TILE_LANES:
+      y = _a2a_dequantize_rows(recv_qvalue, recv_scale[:, :, None], x.dtype)
+    else:
+      recv_qvalue_2d = recv_qvalue.reshape((out_rows, d)) if use_3d else recv_qvalue
+      y = _a2a_dequantize_rows(recv_qvalue_2d, recv_scale.reshape((out_rows, num_blocks)), x.dtype)
+      use_3d = False
   if use_3d:
     y = y.reshape((out_rows, d))
   return _apply_unwritten_mask(y, recv_sizes, unwritten_mode, local_out_offsets)
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(6, 7, 8, 9, 10, 11, 12))
+@functools.partial(jax.custom_vjp, nondiff_argnums=(6, 7, 8, 9, 10, 11, 12, 13, 14, 15))
 def _ragged_all_to_all_vjp(
     x: jax.Array,
     output: jax.Array,
@@ -2373,9 +2511,12 @@ def _ragged_all_to_all_vjp(
     has_rev_routing: bool,
     fwd_unwritten: str,
     bwd_unwritten: str,
+    pack_scales: bool = False,
+    out_3d: bool = False,
+    x_tail_shape: tuple[int, ...] = (),
 ) -> jax.Array:
   """custom_vjp core of `_quantized_ragged_all_to_all`; `operand_rows` is `x.shape[0]`."""
-  del rev_routing, bwd_local_out_offsets, bwd_method, operand_rows, has_rev_routing, bwd_unwritten
+  del rev_routing, bwd_local_out_offsets, bwd_method, operand_rows, has_rev_routing, bwd_unwritten, x_tail_shape
   input_offsets, send_sizes, output_offsets, recv_sizes = routing
   return _ra2a_maybe_quantized(
       x,
@@ -2388,6 +2529,8 @@ def _ragged_all_to_all_vjp(
       _parse_a2a_quant_method(fwd_method, jnp.float8_e4m3fn),
       unwritten_mode=fwd_unwritten,
       local_out_offsets=fwd_local_out_offsets if fwd_unwritten == "segments" else None,
+      pack_scales=pack_scales,
+      out_3d=out_3d,
   )
 
 
@@ -2405,6 +2548,9 @@ def _ragged_all_to_all_vjp_fwd(
     has_rev_routing,
     fwd_unwritten,
     bwd_unwritten,
+    pack_scales,
+    out_3d,
+    x_tail_shape,
 ):
   """Custom VJP forward pass: keeps only the integer routing as residuals."""
   y = _ragged_all_to_all_vjp(
@@ -2421,6 +2567,9 @@ def _ragged_all_to_all_vjp_fwd(
       has_rev_routing,
       fwd_unwritten,
       bwd_unwritten,
+      pack_scales,
+      out_3d,
+      x_tail_shape,
   )
   # Carry a 0-element prototype so backward matches x's manual axis types even when `output` differs (e.g. replicated batch).
   x_vma_proto = _empty_like(x, shape=(0,), dtype=x.dtype)
@@ -2435,6 +2584,9 @@ def _ragged_all_to_all_vjp_bwd(
     has_rev_routing,
     fwd_unwritten,
     bwd_unwritten,
+    pack_scales,
+    out_3d,
+    x_tail_shape,
     res,
     g,
 ):
@@ -2443,7 +2595,7 @@ def _ragged_all_to_all_vjp_bwd(
   `output` is a fresh (zero or uninitialized) receive buffer at every call site: it gets a symbolic `None` cotangent
   so backward avoids materializing a full-buffer zero broadcast.
   """
-  del fwd_method, fwd_unwritten
+  del fwd_method, fwd_unwritten, out_3d
   res_routing, bwd_local_out_offsets, x_vma_proto = res
   if has_rev_routing:
     rev_in_off, rev_send_sz, rev_out_off, rev_recv_sz = res_routing
@@ -2459,6 +2611,7 @@ def _ragged_all_to_all_vjp_bwd(
       if bwd_unwritten == "caller"
       else _empty_like(x_vma_proto, shape=bwd_out_shape, dtype=g.dtype)
   )
+  bwd_out_3d = len(x_tail_shape) == 2
   dx = _ra2a_maybe_quantized(
       g,
       bwd_out,
@@ -2471,7 +2624,11 @@ def _ragged_all_to_all_vjp_bwd(
       unwritten_mode=bwd_unwritten,
       local_out_offsets=bwd_local_out_offsets if bwd_unwritten == "segments" else None,
       out_vma_proto=x_vma_proto,
+      pack_scales=pack_scales,
+      out_3d=bwd_out_3d,
   )
+  if x_tail_shape and dx.shape[1:] != x_tail_shape:
+    dx = dx.reshape((operand_rows, *x_tail_shape))
   return dx, None, None, None, None, None
 
 
@@ -2489,6 +2646,7 @@ def _quantized_ragged_all_to_all_vjp(
     fwd_method: str,
     bwd_method: str,
     operand_rows: int,
+    pack_scales: bool = False,
 ) -> jax.Array:
   """Backward-compatible 10-arg `custom_vjp` wrapper around `_ragged_all_to_all_vjp`."""
   routing = (input_offsets, send_sizes, output_offsets, recv_sizes)
@@ -2506,6 +2664,9 @@ def _quantized_ragged_all_to_all_vjp(
       False,
       "caller",
       "caller",
+      pack_scales,
+      False,
+      tuple(x.shape[1:]),
   )
 
 
@@ -2525,18 +2686,20 @@ def _quantized_ragged_all_to_all(
     bwd_unwritten: Literal["caller", "none", "prefix", "segments"] = "caller",
     fwd_local_out_offsets: jax.Array | None = None,
     bwd_local_out_offsets: jax.Array | None = None,
+    pack_scales: bool = False,
+    out_3d: bool = False,
 ) -> jax.Array:
   """`jax.lax.ragged_all_to_all` with optional FP8 wire quantization, 3D tiling, and unwritten-row masking.
 
   Args:
     x, output, input_offsets, send_sizes, output_offsets, recv_sizes, axis_name: As in `jax.lax.ragged_all_to_all`.
       `output` gets no cotangent under the custom VJP.
-    fwd_method: Quantization of the forward wire (`x`): '' or `<scaling>[@<format>]` (see `_parse_a2a_quant_method`);
-      the format defaults to E4M3. With 'fixed,<bound>' the backward passes the cotangent through unmasked (a plain
-      straight-through estimator): unlike qwix's `clip_gradient_to_calibration`, it does not zero the gradient of
-      forward-saturated elements.
+    fwd_method: Quantization of the forward wire (`x`): '' or `<scaling>[,<arg>][@<format>]` (see
+      `_parse_a2a_quant_method`); the format defaults to E4M3. With 'fixed,<bound>' the backward passes the cotangent
+      through unmasked (a plain straight-through estimator): unlike qwix's `clip_gradient_to_calibration`, it does not
+      zero the gradient of forward-saturated elements.
     bwd_method: Quantization of the backward wire (the cotangent of the result, sent back along the reversed routes):
-      '' or `<scaling>[@<format>]` as for `fwd_method`; the format defaults to E5M2. With 'fixed,<bound>' the
+      '' or `<scaling>[,<arg>][@<format>]` as for `fwd_method`; the format defaults to E5M2. With 'fixed,<bound>' the
       cotangent is clipped to [-bound, bound] (values beyond it saturate) and sent with the static scale bound / qmax.
     rev_routing: Optional precomputed `(input_offsets, send_sizes, output_offsets, recv_sizes)` for the reverse
       backward collective, avoiding backward `all_to_all` offset exchanges.
@@ -2545,6 +2708,10 @@ def _quantized_ragged_all_to_all(
     bwd_unwritten: Same as `fwd_unwritten`, applied to the backward receive buffer.
     fwd_local_out_offsets: Per-source write offsets on this receiver, required when `fwd_unwritten='segments'`.
     bwd_local_out_offsets: Per-source write offsets on the backward receiver, required when `bwd_unwritten='segments'`.
+    pack_scales: Whether to pack dynamic f32 scales with FP8 values into a single uint8 collective (see
+      `_ra2a_maybe_quantized`).
+    out_3d: When True on unquantized 3D-eligible wires, return the `(rows, emb // 128, 128)` collective buffer
+      directly (preserved in backward if `x` is already rank-3).
 
   Returns:
     The received rows in `x.dtype`.
@@ -2558,6 +2725,10 @@ def _quantized_ragged_all_to_all(
   if bwd_unwritten == "segments" and bwd_local_out_offsets is None:
     raise ValueError("bwd_unwritten='segments' requires bwd_local_out_offsets.")
 
+  if (out_3d or x.ndim == 3) and (fwd_method or bwd_method):
+    raise ValueError(
+        "out_3d and 3D operands in _quantized_ragged_all_to_all require " "unquantized forward and backward wires."
+    )
   if (
       not fwd_method
       and not bwd_method
@@ -2575,6 +2746,7 @@ def _quantized_ragged_all_to_all(
         axis_name,
         spec=None,
         unwritten_mode="caller",
+        out_3d=out_3d,
     )
   # Validate both methods at trace time, before the backward is ever traced.
   _parse_a2a_quant_method(fwd_method, jnp.float8_e4m3fn)
@@ -2595,6 +2767,9 @@ def _quantized_ragged_all_to_all(
       has_rev_routing,
       fwd_unwritten,
       bwd_unwritten,
+      pack_scales,
+      out_3d,
+      tuple(x.shape[1:]),
   )
 
 
@@ -2987,7 +3162,9 @@ def _ep_combine_bwd_all_gather_sc(
   if spec is None:
     return _ep_all_gather_sc(g, axis_name, mesh=mesh, core_id=core_id, axis=scatter_dimension, tiled=tiled)
   if spec.scaling not in ("rowwise", "fixed"):
-    raise ValueError(f"Unsupported method: {bwd_method!r}. Supported: {A2A_QUANT_SUPPORTED}.")
+    raise ValueError(
+        f"Unsupported method: {bwd_method!r}. Supported: '', 'rowwise[@e4m3|@e5m2]', 'fixed,<bound>[@e4m3|@e5m2]'."
+    )
   num_feature_axes = g.ndim - 2
   static = spec.scaling == "fixed"
   token_axes = tuple(range(g.ndim - num_feature_axes))
@@ -4504,6 +4681,8 @@ class RoutedMoE(nnx.Module):
             tc_routing.count,
             sorted_inputs.shape[0],
             start=None if tc_routing.windowed else tc_routing.start,
+            use_single_sparsecore=self.config.ragged_sort_use_single_sparsecore,
+            enforce_fallback=self.config.ragged_gather_fallback,
         )
     elif use_ragged_in_permute:
       if skip_token_gather:
@@ -4540,12 +4719,26 @@ class RoutedMoE(nnx.Module):
         start = group_offsets[shard_idx * local_num_experts]
         end = group_offsets[(shard_idx + 1) * local_num_experts]
         if cap >= total_slots:
-          iota = jnp.arange(cap, dtype=jnp.int32)
-          valid = (iota >= start) & (iota < end)
-          sorted_scale_1d = jnp.where(valid, scale_1d[token_ids_sorted], jnp.ones((), scale_1d.dtype))
+          sorted_scale_1d = ragged_gather_1d(
+              scale_1d,
+              token_ids_sorted,
+              cap,
+              valid_start=start,
+              valid_end=end,
+              src_offset=None if token_ids_sorted.shape[0] == cap else jnp.int32(0),
+              fill_value=1.0,
+              use_single_sparsecore=self.config.ragged_sort_use_single_sparsecore,
+              enforce_fallback=self.config.ragged_gather_fallback,
+          )
         else:
           sorted_scale_1d = _window_token_scale(
-              scale_1d, token_ids_sorted, jnp.minimum(end - start, cap), cap, start=start
+              scale_1d,
+              token_ids_sorted,
+              jnp.minimum(end - start, cap),
+              cap,
+              start=start,
+              use_single_sparsecore=self.config.ragged_sort_use_single_sparsecore,
+              enforce_fallback=self.config.ragged_gather_fallback,
           )
       if tag_routing_fn is None and self.config.moe_routing_index_math == "sort":
         # moe_routing_maps=remat: unpermute re-derives the permutation in its backward (existing behavior).
@@ -4655,7 +4848,13 @@ class RoutedMoE(nnx.Module):
             use_custom_sort_vjp,
         )
       if has_per_token_scale:
-        sorted_scale_1d = scale_1d[sorted_selected_experts // self.num_experts_per_tok]
+        sorted_scale_1d = ragged_gather_1d(
+            scale_1d,
+            sorted_selected_experts // self.num_experts_per_tok,
+            sorted_selected_experts.shape[0],
+            use_single_sparsecore=self.config.ragged_sort_use_single_sparsecore,
+            enforce_fallback=self.config.ragged_gather_fallback,
+        )
 
       # Preserve integer/FP8 payload when inputs are QArray; avoid premature cast to self.dtype.
       if not is_qarray and sorted_inputs is not None:
@@ -4872,15 +5071,22 @@ class RoutedMoE(nnx.Module):
           reshaped_intermediate = reshaped_intermediate.astype(jnp.float32)
           reshaped_weights = reshaped_weights.astype(jnp.float32)
         if use_transposed_combine:
-          if 2 <= self.num_experts_per_tok <= 4:
-            # For narrow sublane extents (K in {2, 3, 4}), lower the transposed
-            # (K, B, E) top-k weighted sum directly as broadcast-multiply and a
-            # sum over K rather than a no-free-RHS-dim dot_general
-            # ("KBE,KB -> BE"). Emitting multiply + reduce directly avoids a
-            # post-layout dot strength-reduction and narrow-sublane reduce
-            # relayout tiling mismatch on TPU7x, while keeping K = 1 and K >= 5
-            # (including K = 8 under EP > 1 or FSDP prefetch) on einsum with
-            # config.matmul_precision.
+          mesh = getattr(self, "mesh", None)
+          if isinstance(mesh, jax.sharding.AbstractMesh):
+            mesh_platform = getattr(mesh.abstract_device, "platform", getattr(self.config, "hardware", "tpu"))
+          elif mesh is not None and getattr(mesh, "devices", None) is not None and mesh.devices.size > 0:
+            mesh_platform = mesh.devices.flat[0].platform
+          else:
+            mesh_platform = getattr(self.config, "hardware", "tpu")
+          if mesh_platform == "tpu" and 2 <= self.num_experts_per_tok <= 4:
+            # For narrow sublane extents (K in {2, 3, 4}) on TPU, lower the
+            # transposed (K, B, E) top-k weighted sum directly as
+            # broadcast-multiply and a sum over K rather than a no-free-RHS-dim
+            # dot_general ("KBE,KB -> BE"). Emitting multiply + reduce directly
+            # avoids a post-layout dot strength-reduction and narrow-sublane
+            # reduce relayout tiling mismatch on TPU7x, while keeping CPU/GPU
+            # (where dot_general accumulates in fp32 and matches "BKE,BK -> BE")
+            # and TPU K = 1 / K >= 5 on einsum with config.matmul_precision.
             output = jnp.sum(reshaped_intermediate * reshaped_weights[:, :, None], axis=0)
           else:
             matmul_precision = jax.lax.Precision(self.config.matmul_precision)
@@ -4926,6 +5132,37 @@ class RoutedMoE(nnx.Module):
       return jnp.sum(all_shard_local_sizes, axis=0)
 
   @staticmethod
+  def _local_expert_routing_inputs(
+      inputs_rows: int,
+      global_group_sizes: jax.Array,
+      local_expert_size: int,
+      shard_index: jax.Array | int,
+      ragged_buffer_factor: float,
+  ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Computes truncated `local_group_size`, per-row `expert_indices`, and `valid_count` for an EP shard."""
+    all_shard_local_sizes = jax.lax.dynamic_slice_in_dim(
+        global_group_sizes,
+        shard_index * local_expert_size,
+        local_expert_size,
+        axis=1,
+    )
+    local_sizes = all_shard_local_sizes.reshape(-1)
+    local_group_size = RoutedMoE._maybe_truncate_local_group_size(
+        all_shard_local_sizes, inputs_rows, ragged_buffer_factor
+    )
+    exclusive_repeats = jnp.roll(local_sizes, shift=1).at[0].set(0)
+    scatter_indices = jnp.cumsum(exclusive_repeats)
+    block_split_indicators = jnp.zeros((inputs_rows,), dtype=jnp.int32).at[scatter_indices].add(1, mode="drop")
+    chunk_idx = jnp.cumsum(block_split_indicators) - 1
+    valid_count = jnp.sum(local_group_size)
+    expert_indices = jnp.where(
+        jnp.arange(inputs_rows, dtype=jnp.int32) < valid_count,
+        jnp.mod(chunk_idx, local_expert_size),
+        local_expert_size,
+    )
+    return local_group_size, expert_indices, valid_count
+
+  @staticmethod
   def local_permute(
       inputs,
       global_group_sizes,
@@ -4937,6 +5174,7 @@ class RoutedMoE(nnx.Module):
       use_ragged_sort=False,
       ragged_buffer_factor=-1.0,
       use_single_sparsecore=False,
+      zero_tail=True,
   ):
     """Permutes tokens locally within an expert shard.
 
@@ -4976,61 +5214,47 @@ class RoutedMoE(nnx.Module):
         inputs.
     """
 
-    # Slice the count of local expert IDs in each batch shard.
-    # all_shard_local_sizes.shape: [expert_shard, local_expert_size]
-    all_shard_local_sizes = jax.lax.dynamic_slice_in_dim(
-        global_group_sizes,
-        shard_index * local_expert_size,
-        local_expert_size,
-        axis=1,
-    )
-    local_sizes = all_shard_local_sizes.reshape(-1)
-
-    # Total count of the local expert IDs is the sum of the counts across all
-    # batch shards, since all batch shards will send their contributions to the
-    # current expert shard.
-    local_group_size = RoutedMoE._maybe_truncate_local_group_size(
-        all_shard_local_sizes, inputs.shape[0], ragged_buffer_factor
-    )
-
-    # In this case, the data that needs to be processed by the local shard
-    # does not start from row 0 but actually starts at
-    # (jnp.concatenate((jnp.array([0]),
-    #  jnp.cumsum(local_group_sizes[:-1]))[shard_id]).
-    # This happens if batches (`inputs`) are replicated across expert shards and
-    # pre-sorted by global Expert ID (via permute()).
     if is_offset:
+      all_shard_local_sizes = jax.lax.dynamic_slice_in_dim(
+          global_group_sizes,
+          shard_index * local_expert_size,
+          local_expert_size,
+          axis=1,
+      )
+      local_group_size = RoutedMoE._maybe_truncate_local_group_size(
+          all_shard_local_sizes, inputs.shape[0], ragged_buffer_factor
+      )
       divided_assignments = jnp.floor_divide(global_sorted_experts, local_expert_size)
       expert_indices = jnp.where(
           divided_assignments == shard_index,
           jnp.mod(global_sorted_experts, local_expert_size),
           local_expert_size,
       )
-
-    # In this case the `input` data has been received from the batch shards and
-    # needs to be reorganized in order of local Expert IDs.
     else:
-      base_indices = jnp.mod(jnp.arange(local_sizes.shape[0]), local_expert_size)
-      expert_indices = jnp.repeat(base_indices, local_sizes, total_repeat_length=inputs.shape[0])
-      valid_count = jnp.sum(local_group_size)
-      expert_indices = jnp.where(
-          jnp.arange(inputs.shape[0]) < valid_count,
-          expert_indices,
+      local_group_size, expert_indices, _ = RoutedMoE._local_expert_routing_inputs(
+          inputs.shape[0],
+          global_group_sizes,
           local_expert_size,
+          shard_index,
+          ragged_buffer_factor,
       )
 
     sorted_indices = jnp.argsort(expert_indices)
     if use_ragged_sort:
-      # Only the first `valid_end` rows of `inputs` carry actual tokens for
-      # this shard (`local_group_size.sum()`), the remainder is padding from
-      # the worst-case ragged buffer. Restricting the gather to that prefix
-      # makes both forward and backward proportional to the routed token count.
+      # `sorted_indices[:valid_end]` packs this shard's `local_group_size.sum()`
+      # valid rows into the output prefix (the remainder is padding). For
+      # `is_offset=False`, valid input rows also occupy `[0, valid_end)`, so
+      # `prefix_only=True` restricts both forward and backward gathers to
+      # `[0, valid_end)`. For `is_offset=True`, valid input rows can be
+      # non-prefix, so `prefix_only=False` gathers over `[0, n)` in backward.
       valid_end = jnp.sum(local_group_size).astype(jnp.int32)
       sorted_inputs = a2a_ragged_sort(
           inputs,
           sorted_indices,
           valid_end,
           use_single_sparsecore=use_single_sparsecore,
+          prefix_only=not is_offset,
+          zero_tail=zero_tail,
       )
     else:
       sorted_inputs = _sort_activations(inputs, sorted_indices, use_custom_sort_vjp)
@@ -5040,6 +5264,56 @@ class RoutedMoE(nnx.Module):
         sorted_indices,
         local_group_size,
         sorted_experts_ids,
+    )
+
+  @staticmethod
+  def local_permute_tc(
+      inputs,
+      global_group_sizes,
+      local_expert_size,
+      shard_index,
+      *,
+      ragged_buffer_factor=-1.0,
+      mask_padding=True,
+      keep_3d=False,
+      gather_block_size=1024,
+      reduce_block_size=896,
+      flatten_block_size=0,
+      is_tpu=True,
+      tag_routing_fn=None,
+  ):
+    """TensorCore local permutation that reads the all-to-all output in `(rows, emb // 128, 128)` layout."""
+    local_group_size, expert_indices, valid_count = RoutedMoE._local_expert_routing_inputs(
+        inputs.shape[0],
+        global_group_sizes,
+        local_expert_size,
+        shard_index,
+        ragged_buffer_factor,
+    )
+    sorted_inputs, local_routing, _ = local_ep_ragged_sort_tc(
+        inputs,
+        expert_indices[:, None],
+        num_local_experts=local_expert_size,
+        expert_start=0,
+        topk=1,
+        buffer_size=None,
+        ep_valid=jnp.arange(inputs.shape[0]) < valid_count,
+        gather_block_size=gather_block_size,
+        reduce_block_size=reduce_block_size,
+        mask_padding=mask_padding,
+        flatten_block_size=0 if keep_3d else flatten_block_size,
+        keep_3d=keep_3d,
+        is_tpu=is_tpu,
+        tag_routing_fn=tag_routing_fn,
+    )
+    sorted_indices = local_routing.tc_routing.slot_order
+    sorted_experts_ids = expert_indices[sorted_indices]
+    return (
+        sorted_inputs,
+        sorted_indices,
+        local_group_size,
+        sorted_experts_ids,
+        local_routing.tc_routing,
     )
 
   @staticmethod
@@ -5390,7 +5664,7 @@ class RoutedMoE(nnx.Module):
         )
       if isinstance(kernel, aqt.QTensor):
         # Multiply outputs by the kernely scale
-        scales = jnp.take(kernel.scale[0].squeeze(), indices=expert_assignments, axis=0)
+        scales = jnp.take(kernel.scale[0].squeeze(), indices=expert_assignments, axis=0, mode="clip")
         if padding_amount > 0:
           scales = jax.lax.pad(
               scales,
@@ -6113,6 +6387,79 @@ class RoutedMoE(nnx.Module):
     # axes the per-layer psum would have used) and loss_fn reduces the stacked arrays once after the layer loop.
     defer_small_ars = bool(getattr(self.config, "defer_small_all_reduces", False)) and self.config.use_ring_of_experts
 
+    def has_gmm_quantization() -> bool:
+      """Returns True when expert GMMs or activations use quantization (absmax/Qwix/AQT)."""
+      return (
+          bool(self.config.quantization)
+          or get_quantization_dtypes()[0] is not None
+          or qpl.get_current_rule("gmm") is not None
+          or qpl.get_current_rule("ragged_dot") is not None
+      )
+
+    def is_local_tpu_mesh() -> bool:
+      """Returns True when the mesh targets TPU (ConcreteMesh or AoT AbstractMesh)."""
+      return _is_local_tpu_mesh(self.mesh)
+
+    def resolve_tc_flatten_block_size() -> int:
+      """Returns a nonzero Pallas flatten/unflatten block size so 2D R2A+TC avoids full-buffer relayouts."""
+      return self.config.moe_tc_ragged_flatten_block_size or 256
+
+    def resolve_r2a_tc_sort(num_ep: int, is_batch_sharded: bool, x_dtype: Any) -> tuple[bool, bool]:
+      """Returns `(use_r2a_tc_sort, tc_is_tpu)`, logging a one-time warning when falling back."""
+      if not getattr(self.config, "moe_r2a_tc_sort", False):
+        return False, False
+      fallback_reason = None
+      fallback_msg = ""
+      if num_ep <= 1:
+        fallback_reason = ("ep1", num_ep)
+        fallback_msg = (
+            "moe_r2a_tc_sort=True requires expert parallelism > 1 (got num_ep=1); "
+            "falling back to SparseCore/regular sort."
+        )
+      elif self.get_tensor_parallelism_size() > 1:
+        fallback_reason = ("tp", self.get_tensor_parallelism_size())
+        fallback_msg = (
+            f"moe_r2a_tc_sort=True requires tensor parallelism == 1 (got tp={self.get_tensor_parallelism_size()}); "
+            "falling back to SparseCore sort."
+        )
+      elif not is_batch_sharded:
+        fallback_reason = ("replicated_batch",)
+        fallback_msg = (
+            "moe_r2a_tc_sort=True requires batch sharded across expert; " "falling back to SparseCore/regular sort."
+        )
+      elif not fsdp_prefetch.is_tpu_mesh(self.mesh):
+        fallback_reason = ("non_tpu_mesh",)
+        fallback_msg = "moe_r2a_tc_sort=True requires a TPU mesh; falling back to SparseCore/regular sort."
+      elif self.moe_expert_input_dim % _RA2A_3D_MIN_ALIGN != 0:
+        fallback_reason = ("unaligned_dim", self.moe_expert_input_dim)
+        fallback_msg = (
+            f"moe_r2a_tc_sort=True requires moe_expert_input_dim ({self.moe_expert_input_dim}) % "
+            f"{_RA2A_3D_MIN_ALIGN} == 0; falling back to SparseCore sort."
+        )
+      elif x_dtype is not None and jnp.dtype(x_dtype).itemsize < 2:
+        fallback_reason = ("itemsize", str(jnp.dtype(x_dtype)))
+        fallback_msg = (
+            f"moe_r2a_tc_sort=True requires a >=2-byte operand dtype (got {jnp.dtype(x_dtype)}); "
+            "falling back to SparseCore sort."
+        )
+      elif any(
+          (
+              self.config.moe_quantize_dispatch_fwd_method,
+              self.config.moe_quantize_dispatch_bwd_method,
+              self.config.moe_quantize_combine_fwd_method,
+              self.config.moe_quantize_combine_bwd_method,
+          )
+      ):
+        fallback_reason = ("quantized_wire",)
+        fallback_msg = (
+            "moe_r2a_tc_sort=True keeps FP8 R2A dispatch/combine wires on the 2D path; "
+            "falling back to SparseCore sort."
+        )
+      if fallback_reason is not None:
+        _warn_r2a_tc_sort_fallback(fallback_reason, fallback_msg)
+        return False, False
+      return True, is_local_tpu_mesh()
+
     def use_tc_3d_dispatch():
       """moe_tc_ragged_3d_dispatch: tokens are all-gathered, TC-sorted and combined in (emb // 128, 128) layout.
 
@@ -6481,6 +6828,7 @@ class RoutedMoE(nnx.Module):
       dispatch_a2a_params = None
       combine_a2a_params = None
       dispatch_buffer_size = None
+      local_tc_routing = None
       local_tokens = math.prod(x.shape[:-1])
       num_replicas = self.config.expert_replicas_per_device
       use_replication = num_replicas > 0
@@ -6618,24 +6966,19 @@ class RoutedMoE(nnx.Module):
 
           # Even in dropless mode (ragged_buffer_factor <= 0.0), the worst-case dispatch buffer
           # leaves ~(1 - 1/num_ep) tail rows unwritten by ragged_all_to_all. With
-          # use_ragged_sort=True, a2a_ragged_sort only reads [0, valid_end) and zeros the tail;
-          # otherwise XLA _sort_activations forwards uninitialized tail rows to GMM, where
-          # dynamic absmax quantization over all rows turns NaN/Inf HBM garbage into NaN
-          # wi_0/wi_1 weight gradients.
-          has_quantization = (
-              bool(self.config.quantization)
-              or get_quantization_dtypes()[0] is not None
-              or qpl.get_current_rule("gmm") is not None
-              or qpl.get_current_rule("ragged_dot") is not None
-          )
+          # use_ragged_sort=True, the sort only reads [0, valid_end) and zeros the tail only when
+          # ragged_buffer_factor > 0.0 or expert GMMs/activations are quantized; otherwise XLA
+          # _sort_activations forwards uninitialized tail rows to GMM.
+          use_r2a_tc_sort, tc_is_tpu = resolve_r2a_tc_sort(num_ep, True, x.dtype)
+          zero_tail = ragged_buffer_factor > 0.0 or has_gmm_quantization()
           output_shape = _empty_like(x, shape=(buffer_size, self.moe_expert_input_dim))
-          needs_dispatch_zero_tail = (not self.config.use_ragged_sort) and (
-              ragged_buffer_factor > 0.0 or has_quantization
-          )
+          needs_dispatch_zero_tail = (not self.config.use_ragged_sort) and zero_tail
           fwd_unwritten = "prefix" if needs_dispatch_zero_tail else "none"
           bwd_unwritten = "segments" if ragged_buffer_factor > 0.0 else "none"
 
           # Token Dispatch: leg 1 (forward) and leg 4 (backward) of the EP ragged all-to-all.
+          # When use_r2a_tc_sort=True, reads the all-to-all output in the (rows, emb // 128, 128)
+          # layout to avoid a full-buffer relayout copy.
           x = _quantized_ragged_all_to_all(
               x,
               output_shape,
@@ -6650,6 +6993,8 @@ class RoutedMoE(nnx.Module):
               fwd_unwritten=fwd_unwritten,
               bwd_unwritten=bwd_unwritten,
               bwd_local_out_offsets=input_offsets if ragged_buffer_factor > 0.0 else None,
+              pack_scales=self.config.moe_quantize_a2a_pack_scales,
+              out_3d=use_r2a_tc_sort,
           )
           if getattr(self.config, "log_required_ragged_buffer_factor", False):
             required_rbf = self.required_ragged_buffer_factor(
@@ -6659,17 +7004,37 @@ class RoutedMoE(nnx.Module):
                 expert_shard_id,
                 local_num_experts=local_expert_size,
             )
-          x, local_sorted_indices, group_sizes, selected_experts = RoutedMoE.local_permute(
-              x,
-              global_group_sizes,
-              local_expert_size,
-              shard_index=expert_shard_id,
-              use_custom_sort_vjp=self.config.use_custom_sort_vjp,
-              use_ragged_sort=self.config.use_ragged_sort,
-              ragged_buffer_factor=ragged_buffer_factor,
-              use_single_sparsecore=self.config.ragged_sort_use_single_sparsecore,
-          )
+          if use_r2a_tc_sort:
+            keep_3d = bool(self.config.moe_tc_ragged_3d_gmm) and self.config.num_moe_emb_chunks <= 0
+            x, local_sorted_indices, group_sizes, selected_experts, local_tc_routing = RoutedMoE.local_permute_tc(
+                x,
+                global_group_sizes,
+                local_expert_size,
+                shard_index=expert_shard_id,
+                ragged_buffer_factor=ragged_buffer_factor,
+                mask_padding=zero_tail,
+                keep_3d=keep_3d,
+                gather_block_size=self.config.moe_tc_ragged_gather_block_size,
+                reduce_block_size=self.config.moe_tc_ragged_reduce_block_size,
+                flatten_block_size=resolve_tc_flatten_block_size(),
+                is_tpu=tc_is_tpu,
+                tag_routing_fn=routing_tag_fn(self.config),
+            )
+          else:
+            x, local_sorted_indices, group_sizes, selected_experts = RoutedMoE.local_permute(
+                x,
+                global_group_sizes,
+                local_expert_size,
+                shard_index=expert_shard_id,
+                use_custom_sort_vjp=self.config.use_custom_sort_vjp,
+                use_ragged_sort=self.config.use_ragged_sort,
+                ragged_buffer_factor=ragged_buffer_factor,
+                use_single_sparsecore=self.config.ragged_sort_use_single_sparsecore,
+                zero_tail=zero_tail,
+            )
         else:
+          resolve_r2a_tc_sort(num_ep, False, x.dtype)
+          zero_tail = ragged_buffer_factor > 0.0 or has_gmm_quantization()
           # Batch is replicated across `expert`, so no `ragged_all_to_all` receive buffer is allocated;
           # `required_rbf` stays `None` (same as `num_ep == 1` below).
           x, local_sorted_indices, group_sizes, selected_experts = RoutedMoE.local_permute(
@@ -6683,6 +7048,7 @@ class RoutedMoE(nnx.Module):
               use_ragged_sort=self.config.use_ragged_sort,
               ragged_buffer_factor=ragged_buffer_factor,
               use_single_sparsecore=self.config.ragged_sort_use_single_sparsecore,
+              zero_tail=zero_tail,
           )
           if log_dropped_frac and not force_dropless and self.get_ragged_buffer_factor() > 0.0:
             kept_on_shard = jnp.sum(group_sizes).astype(jnp.float32)
@@ -6690,14 +7056,16 @@ class RoutedMoE(nnx.Module):
             routed_in_slice = jnp.sum(global_group_sizes).astype(jnp.float32)
             dropped_in_slice = jnp.maximum(routed_in_slice - kept_in_slice, 0.0)
             dropped_frac = global_dropped_frac(dropped_in_slice, routed_in_slice)
-      elif log_dropped_frac and not force_dropless and self.get_ragged_buffer_factor() > 0.0:
-        routed_in_slice = jnp.sum(group_sizes).astype(jnp.float32)
-        if local_group_sizes is not None:
-          kept_in_slice = jnp.sum(local_group_sizes).astype(jnp.float32)
-        else:
-          kept_in_slice = routed_in_slice
-        dropped_in_slice = jnp.maximum(routed_in_slice - kept_in_slice, 0.0)
-        dropped_frac = global_dropped_frac(dropped_in_slice, routed_in_slice)
+      else:
+        resolve_r2a_tc_sort(num_ep, is_batch_sharded_by_expert, None if x is None else x.dtype)
+        if log_dropped_frac and not force_dropless and self.get_ragged_buffer_factor() > 0.0:
+          routed_in_slice = jnp.sum(group_sizes).astype(jnp.float32)
+          if local_group_sizes is not None:
+            kept_in_slice = jnp.sum(local_group_sizes).astype(jnp.float32)
+          else:
+            kept_in_slice = routed_in_slice
+          dropped_in_slice = jnp.maximum(routed_in_slice - kept_in_slice, 0.0)
+          dropped_frac = global_dropped_frac(dropped_in_slice, routed_in_slice)
 
       return (
           x,
@@ -6723,6 +7091,7 @@ class RoutedMoE(nnx.Module):
               dispatch_a2a_params=dispatch_a2a_params,
               combine_a2a_params=combine_a2a_params,
               dispatch_buffer_size=dispatch_buffer_size,
+              local_tc_routing=local_tc_routing,
           ),
       )
 
@@ -7029,10 +7398,32 @@ class RoutedMoE(nnx.Module):
           axis_name=self._expert_parallelism_name,
           fwd_method=self.config.moe_quantize_combine_fwd_method,
           bwd_method="" if self.config.use_ring_of_experts else self.config.moe_quantize_combine_bwd_method,
+          pack_scales=self.config.moe_quantize_a2a_pack_scales,
       )
       if is_batch_sharded_by_expert:
+        buffer_size = intermediate_output.shape[0]
+        ragged_buffer_factor = -1.0 if force_dropless else self.get_ragged_buffer_factor()
+        zero_tail = ragged_buffer_factor > 0.0 or has_gmm_quantization()
         # locally unpermute back to the original order
-        if self.config.use_ragged_sort:
+        if route_metadata.local_tc_routing is not None:
+          tc_is_tpu = is_local_tpu_mesh()
+          keep_3d_in = intermediate_output.ndim == 3
+          tc_blocks = (
+              self.config.moe_tc_ragged_gather_block_size,
+              resolve_tc_flatten_block_size(),
+              keep_3d_in,
+              True,
+              tc_is_tpu,
+          )
+          local_output = tc_unsort_reduce(
+              intermediate_output,
+              route_metadata.local_tc_routing,
+              buffer_size,
+              1,
+              tc_blocks,
+              zero_tail,
+          )
+        elif self.config.use_ragged_sort:
           # Mirror the ragged-prefix gather used in `local_permute`. The
           # un-permute can use the same valid-prefix length because the
           # routed token count is identical for forward and backward.
@@ -7042,6 +7433,7 @@ class RoutedMoE(nnx.Module):
               jnp.argsort(route_metadata.local_sorted_indices),  # pylint: disable=undefined-variable
               valid_end,
               use_single_sparsecore=self.config.ragged_sort_use_single_sparsecore,
+              zero_tail=zero_tail,
           )
         else:
           local_output = _sort_activations(
@@ -7050,9 +7442,6 @@ class RoutedMoE(nnx.Module):
               self.config.use_custom_sort_vjp,
               inv_sort_indices=route_metadata.local_sorted_indices,
           )
-
-        buffer_size = intermediate_output.shape[0]
-        ragged_buffer_factor = -1.0 if force_dropless else self.get_ragged_buffer_factor()
         if route_metadata.combine_a2a_params is not None and route_metadata.dispatch_a2a_params is not None:
           if intermediate_output.shape[0] != route_metadata.dispatch_buffer_size:
             raise ValueError(

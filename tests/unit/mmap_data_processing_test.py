@@ -1944,6 +1944,8 @@ class GrainMmapNpyEvalConfigTest(TestCase):
         blend_cache_dir="",
         blend_index_dir="",
         grain_eval_files="unused",
+        grain_eval_file_manifest_path="",
+        grain_write_file_manifest=False,
         grain_shuffle_buffer_size=0,
         grain_worker_count_eval=0,
         grain_num_threads_eval=1,

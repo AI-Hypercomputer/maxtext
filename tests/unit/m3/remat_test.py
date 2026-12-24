@@ -749,8 +749,8 @@ class CheckTagsModeGateAndLoopSetupTest(parameterized.TestCase):
       self.assertFalse(m38_eval.decoder.remat)
       gd38_tr, st38_tr = nnx.split(m38_train)
       gd38_ev, st38_ev = nnx.split(m38_eval)
-      j38_tr = jax.make_jaxpr(lambda s, t: nnx.merge(gd38_tr, s)(t)[0])(st38_tr, toks38).jaxpr
-      j38_ev = jax.make_jaxpr(lambda s, t: nnx.merge(gd38_ev, s)(t)[0])(st38_ev, toks38).jaxpr
+      j38_tr = jax.make_jaxpr(lambda s, t: nnx.merge(gd38_tr, s)(t).logits)(st38_tr, toks38).jaxpr
+      j38_ev = jax.make_jaxpr(lambda s, t: nnx.merge(gd38_ev, s)(t).logits)(st38_ev, toks38).jaxpr
       self.assertGreater(_count_primitives(j38_tr, {"remat2"}), 0)
       self.assertEqual(_count_primitives(j38_ev, {"remat2"}), 0)
 
@@ -1122,7 +1122,7 @@ class HybridCycleAndMoESavepointTest(parameterized.TestCase):
           m = nnx.merge(gdef, p, r)
           m.decoder.set_remat(m3_remat.Remat(policy=r_pol))
           out = m(toks)
-          logits = out[0] if isinstance(out, tuple) else out
+          logits = out.logits
           return jnp.sum(logits.astype(jnp.float32) ** 2)
 
         mlir = jax.jit(jax.grad(loss_fn)).lower(params, rest).as_text()
@@ -1326,7 +1326,7 @@ class HybridCycleAndMoESavepointTest(parameterized.TestCase):
         self.assertFalse(eqn.params.get("prevent_cse", True))
 
       def _loss(m, x):
-        logits = m(x)
+        logits = m(x).logits
         return jnp.mean(logits.astype(jnp.float32) ** 2)
 
       l_none, g_none = nnx.jit(nnx.value_and_grad(_loss))(m_none, toks)
@@ -1352,7 +1352,7 @@ class HybridCycleAndMoESavepointTest(parameterized.TestCase):
 
       def _loss_from_params(p):
         m = nnx.merge(gdef, p, rest)
-        logits = m(toks)
+        logits = m(toks).logits
         return jnp.mean(logits.astype(jnp.float32) ** 2)
 
       fwd_jaxpr = jax.make_jaxpr(_loss_from_params)(params).jaxpr
@@ -1390,7 +1390,7 @@ class HybridCycleAndMoESavepointTest(parameterized.TestCase):
       self.assertEqual(grad_ple_gathers, 1)
 
       def _loss(m, x):
-        logits = m(x)
+        logits = m(x).logits
         return jnp.mean(logits.astype(jnp.float32) ** 2)
 
       l_none, g_none = nnx.jit(nnx.value_and_grad(_loss))(m_none, toks)

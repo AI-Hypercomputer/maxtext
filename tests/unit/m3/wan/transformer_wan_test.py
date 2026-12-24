@@ -135,6 +135,18 @@ class WanModelTest(parameterized.TestCase):
     np.testing.assert_allclose(np.asarray(remat_loss), np.asarray(loss(model(None), 3)), rtol=1e-6)
     self.assertNotEqual(float(remat_loss), float(loss(rematted, 4)))  # dropout is active
 
+  def test_per_token_timestep_preserves_image_embeddings(self):
+    """2D per-token timestep must preserve `encoder_hidden_states_image` and match 1D when constant."""
+    model = WanModel(rngs=nnx.Rngs(0), image_dim=8, scan_layers=False, **_CONFIG)
+    latents, t_1d, text = _inputs()
+    t_2d = jnp.broadcast_to(t_1d[:, None], (_BATCH, _FRAMES * (_HEIGHT // 2) * (_WIDTH // 2)))
+    img = jax.random.normal(jax.random.key(10), (_BATCH, 4, 8))
+    out_2d = np.asarray(model(latents, t_2d, text, encoder_hidden_states_image=img))
+    np.testing.assert_allclose(
+        out_2d, np.asarray(model(latents, t_1d, text, encoder_hidden_states_image=img)), rtol=1e-5, atol=1e-5
+    )
+    self.assertFalse(np.allclose(out_2d, np.asarray(model(latents, t_2d, text, encoder_hidden_states_image=img + 1.0))))
+
 
 class EmbeddingTest(unittest.TestCase):
 
@@ -224,6 +236,73 @@ class RopeLayoutTest(unittest.TestCase):
     q_out, k_out = attn._apply_rope(jnp.asarray(xq), jnp.asarray(xk), jnp.asarray(freqs, jnp.complex64))  # pylint: disable=protected-access
     np.testing.assert_allclose(np.asarray(q_out), _reference_apply_rotary_emb(xq, freqs), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(np.asarray(k_out), _reference_apply_rotary_emb(xk, freqs), rtol=1e-5, atol=1e-5)
+
+  def test_host_float64_tables_and_start_frame_offset(self):
+    # Opt-ins used by LingBot-World (causal chunks): defaults keep the float32 tables and frame 0.
+    rope_32 = WanRotaryPosEmbed(attention_head_dim=self._HEAD_DIM, patch_size=(1, 2, 2), max_seq_len=self._MAX_SEQ_LEN)
+    rope_64 = WanRotaryPosEmbed(
+        attention_head_dim=self._HEAD_DIM, patch_size=(1, 2, 2), max_seq_len=self._MAX_SEQ_LEN, host_float64=True
+    )
+    grid = jnp.zeros((1, self._FRAMES, self._HEIGHT, self._WIDTH, 4))
+    expected = _reference_wan_rope(self._HEAD_DIM, self._MAX_SEQ_LEN, self._FRAMES, self._HEIGHT // 2, self._WIDTH // 2)
+    np.testing.assert_array_equal(np.asarray(rope_32(grid, start_frame=0)), np.asarray(rope_32(grid)))
+    np.testing.assert_allclose(np.asarray(rope_64(grid)), expected.astype(np.complex64), rtol=0, atol=1e-7)
+    # A chunk starting at frame 2 gets frames 2..4 of a 5-frame grid (traced offset, as inside `jit`).
+    tokens_per_frame = (self._HEIGHT // 2) * (self._WIDTH // 2)
+    offset = jax.jit(lambda s: rope_64(grid, start_frame=s))(jnp.int32(2))
+    longer = rope_64(jnp.zeros((1, self._FRAMES + 2, self._HEIGHT, self._WIDTH, 4)))
+    np.testing.assert_array_equal(np.asarray(offset), np.asarray(longer[:, :, 2 * tokens_per_frame :]))
+
+  def test_fp32_layer_norm_two_pass_variance(self):
+    x = jnp.asarray(30.0 + 3.0 * np.random.default_rng(0).standard_normal((2, 5, 64)), jnp.float32)
+    x64 = np.asarray(x, np.float64)
+    centered = x64 - x64.mean(-1, keepdims=True)
+    expected = centered / np.sqrt((centered**2).mean(-1, keepdims=True) + 1e-6)
+    two_pass = transformer_wan.FP32LayerNorm(nnx.Rngs(0), 64, 1e-6, False, use_fast_variance=False)
+    np.testing.assert_allclose(np.asarray(two_pass(x)), expected, rtol=0, atol=2e-6)
+
+  def test_time_text_embedding_text_embedder_dtype_overrides(self):
+    emb = transformer_wan.WanTimeTextImageEmbedding(
+        rngs=nnx.Rngs(0),
+        dim=32,
+        time_freq_dim=16,
+        time_proj_dim=192,
+        text_embed_dim=24,
+        dtype=jnp.float32,
+        weights_dtype=jnp.float32,
+        precision=jax.lax.Precision.HIGHEST,
+        text_embedder_dtype=jnp.bfloat16,
+        text_embedder_weights_dtype=jnp.bfloat16,
+        text_embedder_precision=jax.lax.Precision.DEFAULT,
+    )
+    self.assertEqual(emb.time_embedder.linear_1.kernel.value.dtype, jnp.float32)
+    self.assertEqual(emb.time_proj.kernel.value.dtype, jnp.float32)
+    self.assertEqual(emb.text_embedder.linear_1.kernel.value.dtype, jnp.bfloat16)
+    self.assertEqual(emb.text_embedder.linear_2.kernel.value.dtype, jnp.bfloat16)
+    temb, tproj, text_out, img_out, attn_mask = emb(
+        timestep=jnp.array([500.0], dtype=jnp.float32),
+        encoder_hidden_states=jnp.ones((1, 4, 24), dtype=jnp.bfloat16),
+    )
+    self.assertEqual(temb.dtype, jnp.float32)
+    self.assertEqual(tproj.dtype, jnp.float32)
+    self.assertEqual(text_out.dtype, jnp.bfloat16)
+    self.assertIsNone(img_out)
+    self.assertIsNone(attn_mask)
+
+  def test_attention_rope_bfloat16_uses_float32_precision(self):
+    attn = WanAttention(rngs=nnx.Rngs(0), query_dim=48, heads=2, dim_head=self._HEAD_DIM, attention_kernel="dot_product")
+    num_tokens = self._FRAMES * (self._HEIGHT // 2) * (self._WIDTH // 2)
+    freqs = _reference_wan_rope(self._HEAD_DIM, self._MAX_SEQ_LEN, self._FRAMES, self._HEIGHT // 2, self._WIDTH // 2)
+    xq = jnp.asarray(np.random.default_rng(7).standard_normal((2, 2, num_tokens, self._HEAD_DIM)), dtype=jnp.bfloat16)
+    q_out, _ = attn._apply_rope(xq, xq, jnp.asarray(freqs, jnp.complex64))  # pylint: disable=protected-access
+    ref_q = _reference_apply_rotary_emb(np.asarray(xq, np.float32), freqs)
+    self.assertEqual(q_out.dtype, jnp.bfloat16)
+    # 1 bf16 ULP (~8e-3 at max |x| ~ 3); naive bf16-cast rotation exceeds 2e-2.
+    self.assertLess(float(np.max(np.abs(np.asarray(q_out, np.float32) - ref_q))), 1.5e-2)
+
+  def test_attention_norm_k_uses_eps(self):
+    attn = WanAttention(rngs=nnx.Rngs(0), query_dim=16, heads=2, dim_head=8, eps=1e-2, attention_kernel="dot_product")
+    self.assertEqual(attn.norm_k.epsilon, 1e-2)
 
 
 class _Identity(nnx.Module):
@@ -357,25 +436,31 @@ class SplashHelpersTest(unittest.TestCase):
   """Splash block-size selection, padding and the segment ids that mask it."""
 
   def test_self_attention_returns_configured_blocks(self):
-    blocks = transformer_wan._splash_block_sizes(_BLOCK_SIZES_128, 256, 256, jnp.float32)  # pylint: disable=protected-access
+    # pylint: disable-next=protected-access
+    blocks = transformer_wan._splash_block_sizes(_BLOCK_SIZES_128, 256, 256, jnp.float32)
     self.assertIs(blocks, _BLOCK_SIZES_128)
 
   def test_cross_attention_kv_blocks_span_the_text(self):
-    blocks = transformer_wan._splash_block_sizes(_BLOCK_SIZES_128, 512, 77, jnp.float32)  # pylint: disable=protected-access
+    # pylint: disable-next=protected-access
+    blocks = transformer_wan._splash_block_sizes(_BLOCK_SIZES_128, 512, 77, jnp.float32)
     self.assertEqual((blocks.block_q, blocks.block_kv, blocks.block_kv_compute), (128, 128, 128))
     self.assertTrue(blocks.use_fused_bwd_kernel)
 
   def test_pad_axis(self):
     x = jnp.ones((1, 2, 100, 64))
-    self.assertEqual(transformer_wan._pad_axis(x, 2, 128).shape, (1, 2, 128, 64))  # pylint: disable=protected-access
-    self.assertIs(transformer_wan._pad_axis(x, 3, 64), x)  # pylint: disable=protected-access
+    # pylint: disable=protected-access
+    self.assertEqual(transformer_wan._pad_axis(x, 2, 128).shape, (1, 2, 128, 64))
+    self.assertIs(transformer_wan._pad_axis(x, 3, 64), x)
+    # pylint: enable=protected-access
 
   def test_padding_segment_ids(self):
-    segment_ids = transformer_wan._padding_segment_ids(3, 4, 2, 4, attention_mask=None)  # pylint: disable=protected-access
+    # pylint: disable=protected-access
+    segment_ids = transformer_wan._padding_segment_ids(3, 4, 2, 4, attention_mask=None)
     np.testing.assert_array_equal(segment_ids.q, [1, 1, 1, 0])
     np.testing.assert_array_equal(segment_ids.kv, [1, 1, 0, 0])
     keep = jnp.asarray([[True, False], [True, True]])
-    segment_ids = transformer_wan._padding_segment_ids(3, 4, 2, 4, attention_mask=keep)  # pylint: disable=protected-access
+    segment_ids = transformer_wan._padding_segment_ids(3, 4, 2, 4, attention_mask=keep)
+    # pylint: enable=protected-access
     np.testing.assert_array_equal(segment_ids.q, [[1, 1, 1, 0]] * 2)
     np.testing.assert_array_equal(segment_ids.kv, [[1, 0, 0, 0], [1, 1, 0, 0]])
 

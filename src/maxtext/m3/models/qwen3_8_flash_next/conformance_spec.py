@@ -246,9 +246,9 @@ def _forward_qwen3_8(
   tokens, segment_ids = batch["input_ids"], batch["segment_ids"]
   if model.decoder.dtype == jnp.float32:
     with jax.default_matmul_precision("highest"):
-      logits, aux = model(tokens, None, segment_ids, return_aux=True, return_mtp=True)
+      logits, aux = model.forward_with_details(tokens, None, segment_ids, return_aux=True, return_mtp=True)
   else:
-    logits, aux = model(tokens, None, segment_ids, return_aux=True, return_mtp=True)
+    logits, aux = model.forward_with_details(tokens, None, segment_ids, return_aux=True, return_mtp=True)
   targets = jnp.roll(tokens, shift=-1, axis=-1)
   # The draft head at position `t` predicts token `t + 2`, within the same document.
   mtp_mask = ((segment_ids[:, :-1] == segment_ids[:, 1:]) & (segment_ids[:, :-1] != 0)).astype(jnp.float32)

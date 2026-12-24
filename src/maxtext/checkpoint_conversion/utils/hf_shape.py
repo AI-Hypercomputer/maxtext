@@ -2316,6 +2316,7 @@ HF_SHAPE = {
     "qwen3-next-80b-a3b": QWEN3_NEXT_HF_WEIGHTS_TO_SHAPE,
     "qwen3.8-flash-next": QWEN3_8_FLASH_NEXT_HF_WEIGHTS_TO_SHAPE,
     "qwen3.8-flash-next-mini": QWEN3_8_FLASH_NEXT_HF_WEIGHTS_TO_SHAPE,
+    "qwen4-35b-a3b": QWEN3_8_FLASH_NEXT_HF_WEIGHTS_TO_SHAPE,
     "granite-3.0-1b-a400m": checkpoint_mappings_granitemoe.GRANITEMOE_HF_WEIGHTS_TO_SHAPE,
     "muse-spark-816b-a42b": MUSE_SPARK_HF_WEIGHTS_TO_SHAPE,
 }

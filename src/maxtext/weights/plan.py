@@ -18,10 +18,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import dataclasses
+import json
 import math
 import types
 from typing import Any, Literal, TypeAlias
 
+import jax
+import jax.numpy as jnp
+import ml_dtypes
 import numpy as np
 
 from maxtext.weights import ops
@@ -42,6 +46,22 @@ _EMPTY_MAP: Mapping[str, Any] = types.MappingProxyType({})
 _TMP = ops.TMP_KEY_PREFIX
 _RANK_PRESERVING_OPS = frozenset({"cast", "scale", "add"})
 _MAX_DEVICE_2D_EXPERT_OUTPUTS = 4096
+_STD_FLOATS = frozenset({np.dtype(np.float32), np.dtype(ml_dtypes.bfloat16), np.dtype(np.float16)})
+_FP8_E4M3 = np.dtype(ml_dtypes.float8_e4m3fn)
+_DTYPE_TO_WIRE: Mapping[np.dtype[Any], str] = {
+    np.dtype(np.float32): "float32",
+    np.dtype(ml_dtypes.bfloat16): "bfloat16",
+    np.dtype(np.float16): "float16",
+    np.dtype(np.float64): "float64",
+    np.dtype(ml_dtypes.float8_e4m3fn): "float8_e4m3fn",
+    np.dtype(ml_dtypes.float8_e5m2): "float8_e5m2",
+    np.dtype(np.int32): "int32",
+    np.dtype(np.int64): "int64",
+    np.dtype(np.int8): "int8",
+    np.dtype(np.uint8): "uint8",
+    np.dtype(np.bool_): "bool",
+}
+_OP_EVAL_CACHE: dict[tuple[str, tuple[tuple[tuple[int, ...], str], ...]], tuple[tuple[tuple[int, ...], str], ...]] = {}
 
 
 def _freeze_map(mapping: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -584,6 +604,22 @@ def _collect_source_slices(
   return (triples, out_rows) if len(used_rest) == len(rest) else None
 
 
+def _check_scanned_source_shapes(
+    roots: Sequence[str],
+    axes_per_src: Sequence[tuple[int, ...]],
+    extents: tuple[int, ...],
+    src_leaves: Mapping[str, LeafSpec],
+) -> None:
+  """Checks each scanned source leaf has the unstack axes and sizes its coalesced `src` rules name."""
+  for root, axes in zip(roots, axes_per_src, strict=True):
+    dims = list(src_leaves[root].shape)
+    for ax, want in zip(axes, extents, strict=True):
+      if not -len(dims) <= ax < len(dims) or dims.pop(ax) != want:
+        raise PlanError(
+            "shape_mismatch", [f"Scanned source {root!r} shape {src_leaves[root].shape} lacks {want} slices on axis {ax}"]
+        )
+
+
 def _try_coalesce_scanned_source(
     comp: Sequence[_Edge],
     src_leaves: Mapping[str, LeafSpec],
@@ -600,6 +636,7 @@ def _try_coalesce_scanned_source(
     return None
   if (norm := _check_uniform_slices(collected[0])) is None:
     return None
+  _check_scanned_source_shapes(roots, axes_per_src, extents, src_leaves)
   template, slot_names = norm
   out_rows = collected[1]
   sharded = any(src_leaves[r].sharding is not None for r in roots)
@@ -641,6 +678,85 @@ def _try_coalesce_scanned_source(
   return groups
 
 
+def _extract_target_stack_tree(
+    tgt: str, prod_by_tgt: Mapping[str, _Edge]
+) -> tuple[tuple[int, ...], list[tuple[str, tuple[int, ...]]], set[int]] | None:
+  """Extracts 1- or 2-axis `dst` stack axes and `(canon_slice_key, write_coord)` list for one target."""
+  e_top = prod_by_tgt.get(tgt)
+  if e_top is None or e_top.stage != "dst" or (a_top := _op_axis(e_top, "stack", single_src=False)) is None:
+    return None
+  one_axis = (a_top,), [(k, (i,)) for i, k in enumerate(e_top.source_keys)], {id(e_top)}
+  if not all(s.startswith(_TMP) for s in e_top.source_keys):
+    return one_axis
+  sub = [prod_by_tgt[s] for s in e_top.source_keys if s in prod_by_tgt and prod_by_tgt[s].stage == "dst"]
+  a_inners = {_op_axis(e, "stack", single_src=False) for e in sub}
+  if len(sub) != len(e_top.source_keys) or len(a_inners) != 1 or None in a_inners:
+    return one_axis  # Inputs are not inner stacks (e.g. per-layer `dst` ops), so they stay in the per-slice body.
+  inner_a = int(next(iter(a_inners)))
+  final_block_a = inner_a + (1 if a_top <= inner_a else 0)
+  entries = [(k, (slot_i, blk_i)) for slot_i, e in enumerate(sub) for blk_i, k in enumerate(e.source_keys)]
+  return (a_top, final_block_a), entries, {id(e_top), *(id(e) for e in sub)}
+
+
+def _collect_target_slices(
+    trees: Sequence[tuple[tuple[int, ...], list[tuple[str, tuple[int, ...]]], set[int]]],
+    body: Sequence[_Edge],
+    src_leaves: Mapping[str, LeafSpec],
+) -> tuple[list[tuple[tuple[str, ...], list[_Edge], list[str]]], list[tuple[str, ...]]] | None:
+  """Partitions upstream host edges per stacked target slice, returning None on overlap or sharding."""
+  triples: list[tuple[tuple[str, ...], list[_Edge], list[str]]] = []
+  source_slices: list[tuple[str, ...]] = []
+  used_body: set[int] = set()
+  for i in range(len(trees[0][1])):
+    slice_outs = [tr[1][i][0] for tr in trees]
+    s_edges = list({id(e): e for k in slice_outs for e in _subgraph_from(k, body, reverse=True)}.values())
+    seen_e = {id(e) for e in s_edges}
+    srcs = _component_sources(s_edges, src_leaves) or tuple(dict.fromkeys(k for k in slice_outs if k in src_leaves))
+    if (used_body & seen_e) or not srcs or any(src_leaves[s].sharding is not None for s in srcs):
+      return None
+    used_body.update(seen_e)
+    triples.append((srcs, s_edges, slice_outs))
+    source_slices.append(srcs)
+  return (triples, source_slices) if len(used_body) == len(body) else None
+
+
+def _try_coalesce_scanned_target(
+    comp: Sequence[_Edge],
+    src_leaves: Mapping[str, LeafSpec],
+    live_targets: set[str],
+    shardings: Mapping[str, tuple[ShardingAxisSpec, ...]],
+) -> PlanGroup | None:
+  """Coalesces uniform slices feeding 1+ stacked host target leaves into `scanned_target_host`."""
+  comp_targets = [t for e in comp for t in e.target_keys if t in live_targets]
+  if not comp_targets or any(e.stage == "src" for e in comp):
+    return None
+  prod_by_tgt = {t: e for e in comp for t in e.target_keys}
+  raw_trees = [_extract_target_stack_tree(t, prod_by_tgt) for t in comp_targets]
+  trees = [tr for tr in raw_trees if tr is not None]
+  if len(trees) != len(comp_targets) or len({len(tr[1]) for tr in trees}) != 1:
+    return None
+  stack_ids = {eid for tr in trees for eid in tr[2]}
+  body = [e for e in comp if id(e) not in stack_ids]
+  collected = _collect_target_slices(trees, body, src_leaves)
+  if collected is None or (norm := _check_uniform_slices(collected[0])) is None:
+    return None
+  template, slot_names = norm
+  source_slices = collected[1]
+  all_srcs = tuple(dict.fromkeys(s for row in source_slices for s in row))
+  return PlanGroup(
+      sources=all_srcs,
+      targets={t: src_leaves[all_srcs[0]] for t in comp_targets},
+      mode="scanned_target_host",
+      stages=template,
+      source_slices=tuple(source_slices),
+      target_slice_key=dict(zip(comp_targets, slot_names, strict=True)),
+      target_write_axes={t: tr[0] for t, tr in zip(comp_targets, trees, strict=True)},
+      target_write_indices={t: tuple(c for _, c in tr[1]) for t, tr in zip(comp_targets, trees, strict=True)},
+      target_shardings={t: shardings[t] for t in comp_targets if t in shardings},
+      rank_preserving=False,
+  )
+
+
 def _group_from_edges(
     comp: Sequence[_Edge],
     src_leaves: Mapping[str, LeafSpec],
@@ -654,6 +770,8 @@ def _group_from_edges(
       scanned_src := _try_coalesce_scanned_source(fused, src_leaves, live_targets, shardings, dst, layers_per_chunk)
   ) is not None:
     return scanned_src
+  if (scanned_tgt := _try_coalesce_scanned_target(fused, src_leaves, live_targets, shardings)) is not None:
+    return [scanned_tgt]
   sources = _component_sources(fused, src_leaves)
   targets = list(dict.fromkeys(t for e in fused for t in e.target_keys if t in live_targets))
   if not targets:
@@ -762,7 +880,321 @@ def _validate_layouts(rules: Sequence[Rule], src: Layout, dst: Layout) -> Mappin
     raise PlanError("invalid_rule", ["dst.expert_axis_grouped=False requires a Names.HF destination"])
   if src.leaves is None and (src.rules or any(not isinstance(r, Synthesize) for r in rules)):
     raise PlanError("invalid_rule", ["src.leaves is required unless all rules are Synthesize"])
+  untyped = sorted(k for k, leaf in (src.leaves or {}).items() if leaf.dtype is None)
+  if untyped:
+    raise PlanError("invalid_rule", [f"src.leaves entry {k!r} needs a dtype" for k in untyped])
   return src.leaves or {}
+
+
+def _wire_name(dt: np.dtype[Any]) -> str:
+  name = _DTYPE_TO_WIRE.get(np.dtype(dt))
+  if name is None:
+    raise PlanError("dtype_mismatch", [f"Unsupported leaf dtype: {dt!r}"])
+  return name
+
+
+def check_cast_allowed(src_dt: np.dtype[Any], dst_dt: np.dtype[Any], *, allow_fp8_upcast: bool = False) -> None:
+  """Raises `dtype_mismatch` unless the cast stays within float32/bfloat16/float16 (shared with `execute_manifest`)."""
+  if src_dt == dst_dt:
+    return
+  if allow_fp8_upcast and src_dt == _FP8_E4M3 and dst_dt == np.dtype(np.float32):
+    return
+  if src_dt in _STD_FLOATS and dst_dt in _STD_FLOATS:
+    return
+  raise PlanError("dtype_mismatch", [f"Disallowed cast crossing FP8/int/bool/float64 boundary: {src_dt} -> {dst_dt}"])
+
+
+def _eval_op_abstract(
+    op: ops.Op, in_specs: Sequence[tuple[tuple[int, ...], np.dtype[Any]]]
+) -> tuple[tuple[tuple[int, ...], np.dtype[Any]], ...]:
+  """Traces one wire op via cached `jax.eval_shape`, wrapping shape errors as `shape_mismatch`."""
+  cache_key = (json.dumps(op, sort_keys=True), tuple((sh, _wire_name(dt)) for sh, dt in in_specs))
+  if (cached := _OP_EVAL_CACHE.get(cache_key)) is not None:
+    return tuple((sh, ops.np_dtype(dt_name)) for sh, dt_name in cached)
+  sds = tuple(jax.ShapeDtypeStruct(sh, ops.np_dtype(_wire_name(dt))) for sh, dt in in_specs)
+  try:
+    out_sds = jax.eval_shape(lambda *xs: ops.execute((op,), jnp, xs), *sds)
+  except (ValueError, IndexError, TypeError, ZeroDivisionError) as exc:
+    raise PlanError("shape_mismatch", [str(exc)]) from exc
+  res = tuple((tuple(int(d) for d in s.shape), np.dtype(s.dtype)) for s in out_sds)
+  _OP_EVAL_CACHE[cache_key] = tuple((sh, _wire_name(dt)) for sh, dt in res)
+  return res
+
+
+def _dst_explicit_cast_targets(dst_edges: Sequence[_Edge]) -> set[str]:
+  """Records target keys whose fused `dst.rules` ancestry contains an explicit `cast` or `quantize_fp8`."""
+  marked: set[str] = set()
+  for edge in dst_edges:
+    has_op = any(("cast" in op or "quantize_fp8" in op) for op in edge.ops)
+    from_anc = any(s in marked for s in edge.source_keys)
+    if has_op or from_anc:
+      marked.update(edge.target_keys)
+  return marked
+
+
+def _src_precast_ops(
+    leaf: LeafSpec, s_key: str, dst_keys: tuple[str, ...], src: Layout
+) -> tuple[tuple[ops.Op, ...], bool]:
+  """Returns `(cast_ops, did_fp8_upcast)` for one stored source leaf in Step 5a."""
+  cur_dt = np.dtype(leaf.dtype)
+  cast_ops: list[ops.Op] = []
+  did_fp8 = False
+  if src.fp8_source_upcast and cur_dt == _FP8_E4M3:
+    cast_ops.append({"cast": {"src_dtype": "float8_e4m3fn", "dst_dtype": "float32"}})
+    cur_dt, did_fp8 = np.dtype(np.float32), True
+  if src.dtype_policy is not None and (want := src.dtype_policy((s_key,), dst_keys, cur_dt)) is not None:
+    want_dt = np.dtype(want)
+    check_cast_allowed(cur_dt, want_dt)
+    if want_dt != cur_dt:
+      cast_ops.append(_cast_op(cur_dt, want_dt))
+  return tuple(cast_ops), did_fp8
+
+
+def _prepend_src_casts(grp: PlanGroup, src: Layout, src_leaves: Mapping[str, LeafSpec]) -> tuple[PlanGroup, set[int]]:
+  """Step 5a: prepends `fp8_source_upcast` and `src.dtype_policy` casts (with M-to-1 `__tmp__:` pre-casts)."""
+  if not grp.sources or (not src.fp8_source_upcast and src.dtype_policy is None):
+    return grp, set()
+  rep_keys = grp.source_slices[0] if grp.mode == "scanned_target_host" else grp.sources
+  in_slots = grp.sources if grp.mode == "unscanned" else tuple(f"in_{i}" for i in range(len(rep_keys)))
+  pre_stages, remap, fp8_ids, dst_keys = [], {}, set(), tuple(grp.targets)
+  casts = [_src_precast_ops(src_leaves[k], k, dst_keys, src) for k in rep_keys]
+  # The per-slice template holds one cast per input, so every slice must resolve to the same casts.
+  other_rows = grp.source_slices[1:] if grp.mode == "scanned_target_host" else ()
+  if any([_src_precast_ops(src_leaves[k], k, dst_keys, src) for k in row] != casts for row in other_rows):
+    raise PlanError("dtype_mismatch", [f"Non-uniform src.dtype_policy across slices of {tuple(grp.targets)!r}"])
+  for idx, (slot, (cast_ops, did_fp8)) in enumerate(zip(in_slots, casts, strict=True)):
+    if not cast_ops:
+      continue
+    tmp_k = f"{_TMP}pre_{idx}"
+    pre_stages.append(PlanStage((slot,), (tmp_k,), cast_ops))
+    if did_fp8:
+      fp8_ids.add(len(pre_stages) - 1)
+    remap[slot] = tmp_k
+  if not pre_stages:
+    return grp, set()
+  if not grp.stages and grp.mode == "unscanned" and len(pre_stages) == 1:
+    return (
+        dataclasses.replace(grp, stages=(PlanStage((grp.sources[0],), (next(iter(grp.targets)),), pre_stages[0].ops),)),
+        fp8_ids,
+    )
+  new_stages = tuple(pre_stages) + tuple(
+      PlanStage(tuple(remap.get(k, k) for k in st.source_keys), st.target_keys, st.ops) for st in grp.stages
+  )
+  new_order = {remap.get(k, k): v for k, v in grp.target_order.items()} if grp.target_order else grp.target_order
+  new_sk = {t: remap.get(v, v) for t, v in grp.target_slice_key.items()} if grp.target_slice_key else grp.target_slice_key
+  return dataclasses.replace(grp, stages=new_stages, target_order=new_order, target_slice_key=new_sk), fp8_ids
+
+
+def _normalize_stage_ops(
+    stage: PlanStage,
+    in_specs: list[tuple[tuple[int, ...], np.dtype[Any]]],
+    *,
+    allow_fp8_upcast: bool,
+) -> tuple[tuple[ops.Op, ...], list[tuple[tuple[int, ...], np.dtype[Any]]], int]:
+  """Normalizes/elides casts, checks FP8/quant boundaries, and returns `(ops, out_specs, peak_bytes)`."""
+  cur = list(in_specs)
+  kept: list[ops.Op] = []
+  peak = sum(math.prod(sh) * dt.itemsize for sh, dt in cur)
+  for op in stage.ops:
+    op_name, kw = next(iter(op.items()))
+    if op_name == "cast":
+      src_dt, dst_dt = ops.np_dtype(str(kw["src_dtype"])), ops.np_dtype(str(kw["dst_dtype"]))
+      cur_dts = {dt for _, dt in cur}
+      if len(cur_dts) != 1:
+        raise PlanError("dtype_mismatch", [f"Heterogeneous dtypes entering cast: {sorted(str(d) for d in cur_dts)}"])
+      cur_dt = next(iter(cur_dts))
+      if cur_dt == src_dt == dst_dt:
+        continue
+      check_cast_allowed(src_dt, dst_dt, allow_fp8_upcast=allow_fp8_upcast)
+      check_cast_allowed(cur_dt, dst_dt, allow_fp8_upcast=allow_fp8_upcast)
+      if cur_dt == dst_dt:
+        continue
+      op = {"cast": {"src_dtype": _wire_name(cur_dt), "dst_dtype": _wire_name(dst_dt)}}
+    elif op_name == "quantize_fp8":
+      bad = [dt for _, dt in cur if dt not in _STD_FLOATS]
+      if bad:
+        raise PlanError("dtype_mismatch", [f"quantize_fp8 requires float32/bfloat16/float16 input, got {bad!r}"])
+    cur = list(_eval_op_abstract(op, cur))
+    kept.append(op)
+    peak = max(peak, sum(math.prod(sh) * dt.itemsize for sh, dt in cur))
+  return tuple(kept), cur, peak
+
+
+def _rep_slice_inputs(
+    grp: PlanGroup, src_leaves: Mapping[str, LeafSpec]
+) -> dict[str, tuple[tuple[int, ...], np.dtype[Any]]]:
+  """Builds representative 1-slice `(shape, dtype)` inputs and checks scanned slice uniformity."""
+  if grp.mode == "scanned_target_host":
+    first_slice = [(src_leaves[s].shape, np.dtype(src_leaves[s].dtype)) for s in grp.source_slices[0]]
+    for row in grp.source_slices[1:]:
+      if [(src_leaves[s].shape, np.dtype(src_leaves[s].dtype)) for s in row] != first_slice:
+        raise PlanError("shape_mismatch", [f"Non-uniform source slices feeding scanned targets {tuple(grp.targets)!r}"])
+    return {f"in_{i}": spec for i, spec in enumerate(first_slice)}
+  if grp.mode in ("scanned_source_vmap", "scanned_source_host"):
+    out: dict[str, tuple[tuple[int, ...], np.dtype[Any]]] = {}
+    for i, (s_key, axes) in enumerate(zip(grp.sources, grp.stacked_axes, strict=True)):
+      leaf = src_leaves[s_key]
+      dims = list(leaf.shape)
+      for ax in axes:
+        del dims[ax % len(dims)]
+      out[f"in_{i}"] = (tuple(dims), np.dtype(leaf.dtype))
+    return out
+  return {s: (src_leaves[s].shape, np.dtype(src_leaves[s].dtype)) for s in grp.sources}
+
+
+def _cast_op(src_dt: np.dtype[Any], dst_dt: np.dtype[Any]) -> ops.Op:
+  return {"cast": {"src_dtype": _wire_name(src_dt), "dst_dtype": _wire_name(dst_dt)}}
+
+
+def _append_dst_tail_casts(
+    grp: PlanGroup,
+    env: dict[str, tuple[tuple[int, ...], np.dtype[Any]]],
+    dst: Layout,
+    dst_explicit: set[str],
+    slot_to_targets: Mapping[str, Sequence[str]],
+) -> tuple[PlanGroup, int]:
+  """Step 5b post-hook: applies `dst.dtype_policy` per output leaf via 1-output tail stages."""
+  if dst.dtype_policy is None:
+    return grp, 0
+  needed: dict[str, tuple[np.dtype[Any], np.dtype[Any]]] = {}
+  for slot, concrete_tgts in slot_to_targets.items():
+    if any(t in dst_explicit for t in concrete_tgts):
+      continue
+    cur_dt = env[slot][1]
+    resolved = {
+        np.dtype(w) if (w := dst.dtype_policy(grp.sources, (t,), cur_dt)) is not None else cur_dt for t in concrete_tgts
+    }
+    if len(resolved) != 1:
+      raise PlanError("dtype_mismatch", [f"Non-uniform dst.dtype_policy across scanned targets {concrete_tgts!r}"])
+    want_dt = next(iter(resolved))
+    check_cast_allowed(cur_dt, want_dt)
+    if want_dt != cur_dt:
+      needed[slot] = (cur_dt, want_dt)
+  if not needed:
+    return grp, 0
+
+  if not grp.stages:
+    # A group without stages is one stored leaf or one stacked target, so it has exactly one slot.
+    only_slot, (cur_dt, want_dt) = next(iter(needed.items()))
+    out_k = next(iter(grp.targets)) if grp.mode == "unscanned" else f"{_TMP}tail_0"
+    env[out_k] = (env[only_slot][0], want_dt)
+    new_order = {out_k if k == only_slot else k: v for k, v in grp.target_order.items()}
+    new_sk = {t: out_k if v == only_slot else v for t, v in grp.target_slice_key.items()}
+    return (
+        dataclasses.replace(
+            grp,
+            stages=(PlanStage((only_slot,), (out_k,), (_cast_op(cur_dt, want_dt),)),),
+            target_order=new_order,
+            target_slice_key=new_sk,
+        ),
+        math.prod(env[only_slot][0]) * want_dt.itemsize,
+    )
+
+  # Only the last writer of a key is cast, so an in-place rewrite is never cast twice.
+  last_writer = {k: i for i, st in enumerate(grp.stages) for k in st.target_keys}
+  new_stages, extra_peak = [], 0
+  for idx, st in enumerate(grp.stages):
+    hits = {k for k in st.target_keys if k in needed and last_writer[k] == idx}
+    if not hits:
+      new_stages.append(st)
+      continue
+    if len(st.target_keys) == 1:
+      slot = st.target_keys[0]
+      cur_dt, want_dt = needed[slot]
+      new_stages.append(PlanStage(st.source_keys, st.target_keys, (*st.ops, _cast_op(cur_dt, want_dt))))
+      env[slot] = (env[slot][0], want_dt)
+      extra_peak = max(extra_peak, math.prod(env[slot][0]) * want_dt.itemsize)
+      continue
+    tmp_outs = tuple(f"{_TMP}tail:{t}" for t in st.target_keys)
+    new_stages.append(PlanStage(st.source_keys, tmp_outs, st.ops))
+    # Tail stages follow their producer directly so later readers of a sibling output still find it.
+    for tmp_t, real_t in zip(tmp_outs, st.target_keys, strict=True):
+      cast_pair = needed[real_t] if real_t in hits else None
+      new_stages.append(PlanStage((tmp_t,), (real_t,), (_cast_op(*cast_pair),) if cast_pair else ()))
+      if cast_pair:
+        env[real_t] = (env[real_t][0], cast_pair[1])
+        extra_peak = max(extra_peak, math.prod(env[real_t][0]) * cast_pair[1].itemsize)
+  return dataclasses.replace(grp, stages=tuple(new_stages)), extra_peak
+
+
+def _lift_target_specs(grp: PlanGroup, env: Mapping[str, tuple[tuple[int, ...], np.dtype[Any]]]) -> dict[str, LeafSpec]:
+  """Computes final `LeafSpec`s for all targets of `grp` via analytic axis lifting."""
+  if grp.mode in ("scanned_source_vmap", "scanned_source_host"):
+    return {t: LeafSpec(env[slot][0], env[slot][1]) for slot, tgts in grp.target_order.items() for t in tgts}
+  if grp.mode == "scanned_target_host":
+    out: dict[str, LeafSpec] = {}
+    for tgt, slot in grp.target_slice_key.items():
+      sh, dt = list(env[slot][0]), env[slot][1]
+      axes, coords = grp.target_write_axes[tgt], grp.target_write_indices[tgt]
+      rank = len(sh) + len(axes)
+      # A two-axis block axis is derived from non-negative stack axes, so only a single axis is normalized.
+      axes = (axes[0] % rank,) if len(axes) == 1 and -rank <= axes[0] < 0 else axes
+      if not all(0 <= ax < rank for ax in axes):
+        raise PlanError("shape_mismatch", [f"Stack axes {axes} do not fit rank-{rank} target {tgt!r}"])
+      extents_by_axis = {ax: max(c[pos] for c in coords) + 1 for pos, ax in enumerate(axes)}
+      for ax in sorted(extents_by_axis):
+        sh.insert(ax, extents_by_axis[ax])
+      out[tgt] = LeafSpec(tuple(sh), dt)
+    return out
+  if not grp.stages and len(grp.sources) == 1:
+    only_t = next(iter(grp.targets))
+    return {only_t: LeafSpec(*env[grp.sources[0]])}
+  return {t: LeafSpec(*env[t]) for t in grp.targets if t in env}
+
+
+def _trace_group(
+    grp: PlanGroup,
+    src: Layout,
+    dst: Layout,
+    src_leaves: Mapping[str, LeafSpec],
+    dst_explicit: set[str],
+) -> tuple[PlanGroup, int]:
+  """Runs Steps 5a & 5b on one non-`Synthesize` `PlanGroup`; returns `(updated_group, peak_bytes)`."""
+  if grp.synthesize_fill is not None:
+    return grp, 0
+  grp, fp8_upcast_ids = _prepend_src_casts(grp, src, src_leaves)
+  env = _rep_slice_inputs(grp, src_leaves)
+  live = {k: math.prod(sh) * dt.itemsize for k, (sh, dt) in env.items()}
+  peak = sum(live.values())
+  new_stages: list[PlanStage] = []
+  for st_idx, st in enumerate(grp.stages):
+    in_specs = [env[k] for k in st.source_keys]
+    norm_ops, out_specs, st_peak = _normalize_stage_ops(st, in_specs, allow_fp8_upcast=st_idx in fp8_upcast_ids)
+    # Tensors the stage does not read stay allocated while it runs.
+    peak = max(peak, st_peak + sum(b for k, b in live.items() if k not in st.source_keys))
+    if len(out_specs) != len(st.target_keys):
+      raise PlanError("shape_mismatch", [f"Ops yield {len(out_specs)} tensors for target keys {st.target_keys!r}"])
+    # Like `convert`, a stage frees the temporaries it reads; a stage without ops only renames its inputs.
+    for k in st.source_keys:
+      if k.startswith(_TMP) or not norm_ops:
+        live.pop(k, None)
+    for k, spec in zip(st.target_keys, out_specs, strict=True):
+      env[k] = spec
+      live[k] = math.prod(spec[0]) * spec[1].itemsize
+    peak = max(peak, sum(live.values()))
+    new_stages.append(PlanStage(st.source_keys, st.target_keys, norm_ops))
+  grp = dataclasses.replace(grp, stages=tuple(new_stages))
+
+  if grp.mode in ("scanned_source_vmap", "scanned_source_host"):
+    slot_to_tgts: dict[str, Sequence[str]] = dict(grp.target_order)
+  elif grp.mode == "scanned_target_host":
+    slots = dict.fromkeys(grp.target_slice_key.values())
+    slot_to_tgts = {s: tuple(t for t, slot in grp.target_slice_key.items() if slot == s) for s in slots}
+  elif not grp.stages and len(grp.sources) == 1:
+    slot_to_tgts = {grp.sources[0]: (next(iter(grp.targets)),)}
+  else:
+    slot_to_tgts = {t: (t,) for t in grp.targets if t in env}
+
+  grp, tail_peak = _append_dst_tail_casts(grp, env, dst, dst_explicit, slot_to_tgts)
+  # A tail cast writes its output while the tensors left by the stages are still allocated.
+  peak = max(peak, sum(live.values()) + tail_peak)
+  if grp.mode == "scanned_source_vmap":
+    peak *= math.prod(grp.axis_extents)
+  new_targets = _lift_target_specs(grp, env)
+  for src_t, dst_t in grp.tie_aliases:
+    new_targets[dst_t] = new_targets[src_t]
+  rank_pres = _is_rank_preserving(grp.sources, grp.mode, grp.stages)
+  return dataclasses.replace(grp, targets=new_targets, rank_preserving=rank_pres), peak
 
 
 def _finalize_plan(groups: Sequence[PlanGroup]) -> Plan:
@@ -843,4 +1275,6 @@ def build_plan(
       for s in dst_synths
       if s.name not in dst_dropped
   )
-  return _finalize_plan(_attach_ties(groups, [*fam_ties, *dst.tied_keys], dst_dropped))
+  groups = _attach_ties(groups, [*fam_ties, *dst.tied_keys], dst_dropped)
+  dst_explicit = _dst_explicit_cast_targets(dst_edges)
+  return _finalize_plan([_trace_group(grp, src, dst, src_leaves, dst_explicit)[0] for grp in groups])

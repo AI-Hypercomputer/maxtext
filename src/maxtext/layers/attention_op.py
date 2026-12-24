@@ -1366,9 +1366,12 @@ class AttentionOp(nnx.Module):
       * Chunk Attention: Divides sequences into chunks and applies
           masking at the chunk level.
     4.  **Bidirectional Attention for Sub-sequences:** If `bidirectional_mask`
-      is provided (e.g., for image tokens in a multimodal model),
-      those parts of the sequence can attend bidirectionally, and this
-      mask is OR-ed with other generated masks.
+      is provided (e.g., for image tokens in a multimodal model) and an
+      `output_mask` exists, those blocks attend bidirectionally within the same
+      `decoder_segment_ids` (clamped by the `LOCAL_SLIDING` window lower bound
+      when present) and are OR-ed into `output_mask`. Passing
+      `bidirectional_mask` with load-balanced context parallelism raises
+      `ValueError`.
 
     The overall approach and specific masking techniques are influenced by
     efficient attention mechanisms like those found in the Pallas MHA
@@ -1502,6 +1505,7 @@ class AttentionOp(nnx.Module):
     elif causal_mask is not None:
       output_mask = causal_mask
 
+    window_lower_bound = None
     if attention_type == AttentionType.LOCAL_SLIDING and output_mask is not None:
       if self.sliding_window_size is None:
         raise ValueError("Sliding_window_size must be set if Local Sliding attention type")
@@ -1512,9 +1516,8 @@ class AttentionOp(nnx.Module):
       else:
         row_ids_sliding = jax.lax.broadcasted_iota(jnp.int32, (q_seq_len, 1), 0) + next_pos
         col_ids_sliding = jax.lax.broadcasted_iota(jnp.int32, (1, kv_seq_len), 1)
-      sliding_mask = (col_ids_sliding > (row_ids_sliding - self.sliding_window_size)) & (
-          col_ids_sliding <= row_ids_sliding
-      )
+      window_lower_bound = col_ids_sliding > (row_ids_sliding - self.sliding_window_size)
+      sliding_mask = window_lower_bound & (col_ids_sliding <= row_ids_sliding)
       if use_segment_positions:
         sliding_mask = sliding_mask[:, None, None, :, :]
       if model_mode == MODEL_MODE_AUTOREGRESSIVE and q_seq_len == 1:
@@ -1706,9 +1709,18 @@ class AttentionOp(nnx.Module):
         )[None, None, None, :, :]
       output_mask = block_mask if output_mask is None else jnp.logical_and(output_mask, block_mask)
 
-    if bidirectional_mask is not None:
-      image_mask = _make_bidirectional_block_mask(bidirectional_mask)
-      output_mask = output_mask | image_mask[:, None, None, ...]
+    if bidirectional_mask is not None and output_mask is not None:
+      if use_segment_positions:
+        raise ValueError("`bidirectional_mask` is not supported with load-balanced context parallelism.")
+      image_mask = _make_bidirectional_block_mask(bidirectional_mask)[:, None, None, ...]
+      if window_lower_bound is not None:
+        # Local sliding-window layers compute AND(sliding_window, OR(causal,
+        # image_block)), so the lower bound applies to image tokens too instead
+        # of letting an image block bypass the sliding window.
+        image_mask = image_mask & window_lower_bound
+      if mask is not None:
+        image_mask = image_mask & mask
+      output_mask = output_mask | image_mask
 
     return jnp.where(output_mask, 0.0, DEFAULT_MASK_VALUE) if output_mask is not None else None
 
@@ -2153,6 +2165,15 @@ class AttentionOp(nnx.Module):
       if self.attention_kernel not in ("flash", "autoselected"):
         raise ValueError("Halo context parallelism (local_context_parallel_strategy='halo') requires flash attention.")
 
+    tpu_bidirectional_fallback = (
+        self.attention_kernel == "autoselected"
+        and target_hardware == "tpu"
+        and bidirectional_mask is not None
+        and self.attention_type != AttentionType.FULL
+        and model_mode != MODEL_MODE_AUTOREGRESSIVE
+        and length >= 128
+        and not (self.context_parallel_strategy == "halo" and cp_size > 1)
+    )
     if use_ragged_attention and model_mode == MODEL_MODE_AUTOREGRESSIVE:
       if lengths is None:
         lengths = jnp.sum(decoder_segment_ids, axis=-1)
@@ -2176,9 +2197,17 @@ class AttentionOp(nnx.Module):
         or (self.attention_kernel == "autoselected" and model_mode == MODEL_MODE_AUTOREGRESSIVE)
         or (self.attention_kernel == "autoselected" and length < 128)
         or (self.attention_kernel == "autoselected" and target_hardware == "cpu")
+        or tpu_bidirectional_fallback
         or (self.attention_kernel == "paged")
         or (self.attention_kernel in ("vllm_rpa", "vllm_batched_rpa"))
     ):
+      if tpu_bidirectional_fallback:
+        warnings.warn(
+            "TPU autoselected attention does not support bidirectional_mask in splash/flash attention; "
+            "falling back to dense dot_product attention.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
       return self.apply_attention_dot(
           query,
           key,
@@ -2551,6 +2580,12 @@ class AttentionOp(nnx.Module):
           indexer_mask=indexer_mask,
           use_ragged_attention=use_ragged_attention,
           record_max_logits=record_max_logits,
+      )
+
+    if bidirectional_mask is not None and self.attention_type != AttentionType.FULL:
+      raise ValueError(
+          "TPU splash/flash attention does not support `bidirectional_mask` (bidirectional image-token blocks) and "
+          "would silently ignore it. Use attention=dot_product or attention=autoselected."
       )
 
     # Transpose to ('batch', 'heads', 'length', 'kv')

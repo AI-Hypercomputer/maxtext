@@ -731,15 +731,27 @@ def _require_native_fp8_matmul_support(op_name: str, *, k_dim: int | None = None
     )
 
 
-def _require_upstream_row_lhs_scale(up_gmm: Any, fuser: Any) -> None:
-  """Raises NotImplementedError unless upstream Tokamax `gmm_v2` / `gmm_fuser` supports per-row `lhs_scale`."""
+def _upstream_supports_row_lhs_scale(up_gmm: Any, fuser: Any = None) -> bool:
+  """Returns whether upstream Tokamax `gmm_v2` (and optional `gmm_fuser`) supports per-row `lhs_scale`."""
   input_cfgs_cls = getattr(up_gmm, "InputConfigs", None)
   has_row_scale = (
-      input_cfgs_cls is not None
+      isinstance(input_cfgs_cls, type)
       and dataclasses.is_dataclass(input_cfgs_cls)
       and any(f.name == "is_row_scale" for f in dataclasses.fields(input_cfgs_cls))
   )
-  if not has_row_scale or not _fn_accepts_kwarg(getattr(fuser, "gmm_v2_fusible", None), "lhs_scale"):
+  if not has_row_scale:
+    return False
+  return fuser is None or _fn_accepts_kwarg(getattr(fuser, "gmm_v2_fusible", None), "lhs_scale")
+
+
+def _is_row_scale(scale: jnp.ndarray, size_m: int) -> bool:
+  """Returns whether `scale` is a per-row scale matching `size_m` (`(M,)`, `(M, 1)`, or `(M, 1, ...)`)."""
+  return size_m > 0 and scale.ndim >= 1 and scale.shape == (size_m,) + (1,) * (scale.ndim - 1)
+
+
+def _require_upstream_row_lhs_scale(up_gmm: Any, fuser: Any) -> None:
+  """Raises NotImplementedError unless upstream Tokamax `gmm_v2` / `gmm_fuser` supports per-row `lhs_scale`."""
+  if fuser is None or not _upstream_supports_row_lhs_scale(up_gmm, fuser):
     raise NotImplementedError(
         "Pre-quantized Fp8SteTokens in gmm_silu requires upstream Tokamax `gmm_v2` and `gmm_fuser` with "
         "per-row `lhs_scale` (`InputConfigs.is_row_scale`, tokamax > 0.0.18)."
@@ -1714,32 +1726,54 @@ def _dlhs_run_tokamax_v2(
   else:
     dlhs_tiling = gmm_v2.TileSizes(tile_m=tiling[3], tile_k=tiling[4], tile_n=tiling[5])
 
-  # The kernel adds partial_sum after applying its lhs_scale, so partial_sum can only go into the kernel
-  # when every scale on dlhs (dlhs_dout.scale and, with partial_sum, the pre-quantized lhs scale) is
-  # folded into that per-tensor lhs_scale. Otherwise scale and accumulate after the kernel.
-  scales = [s for s in (dlhs_dout.scale if is_qarray_dout else None, lhs_scale) if s is not None]
-  can_fuse_scale = (fuse_dlhs_scale or partial_sum is not None) and all(s.size == 1 for s in scales)
-  kernel_lhs_scale = None
-  kernel_partial_sum = None
-  lhs_scale_applied = False
-  if can_fuse_scale:
-    for scale in scales:
-      scale = scale.astype(jnp.float32).reshape(1, 1)
-      kernel_lhs_scale = scale if kernel_lhs_scale is None else kernel_lhs_scale * scale
-    lhs_scale_applied = lhs_scale is not None
-    kernel_partial_sum = partial_sum
-
-  rhs_contract_scale = None
-  if (
+  can_use_vmem_dlhs = (
       isinstance(rhs, quantizations.Fp8SteWeight)
       and rhs.vmem_dlhs
       and not out_is_3d
       and dlhs_lhs.ndim == 2
       and not is_qarray_dout
-      and kernel_lhs_scale is None
       and not tail_chunks
       and _can_use_rhs_contract_scale(use_dlhs_transpose_rhs, use_gmm_v2_heuristic_tiling, tiling, rhs.codes.shape)
-  ):
+  )
+
+  # The kernel adds partial_sum after applying its lhs_scale, so partial_sum can only go into the kernel
+  # when every scale on dlhs (dlhs_dout.scale and, with partial_sum, the pre-quantized lhs scale) is
+  # folded into that lhs_scale. Per-tensor scales always fold; per-row scales (e.g. from dynamic
+  # absmax calibration) fold into upstream Tokamax gmm_v2 when supported (older Tokamax builds fall
+  # back to external scaling and addition below).
+  scales = [s for s in (dlhs_dout.scale if is_qarray_dout else None, lhs_scale) if s is not None]
+  want_fuse_scale = fuse_dlhs_scale or partial_sum is not None
+  all_scalar_scales = all(s.size == 1 for s in scales)
+  size_m = dlhs_lhs.shape[0]
+  can_fuse_row_scale = (
+      want_fuse_scale
+      and not all_scalar_scales
+      and size_m > 0
+      and not tail_chunks
+      # Keep VMEM rhs_contract_scale for eligible Fp8SteWeight; upstream gmm_v2 rejects combining it with lhs_scale,
+      # so fusing either scalar (including M == 1 per-row) or per-row lhs_scale would silently demote rhs to dense
+      # rhs.dequantize(). Still allow partial_sum fusion below when scales is empty.
+      and not can_use_vmem_dlhs
+      and gmm_fuser is not None
+      and tokamax_gmm_v2 is not None
+      and op_fusion is not None
+      and _upstream_supports_row_lhs_scale(tokamax_gmm_v2, gmm_fuser)
+      and all(s.size == 1 or _is_row_scale(s, size_m) for s in scales)
+  )
+  can_fuse_scale = (want_fuse_scale and all_scalar_scales and not (can_use_vmem_dlhs and scales)) or can_fuse_row_scale
+  kernel_lhs_scale = None
+  kernel_partial_sum = None
+  lhs_scale_applied = False
+  if can_fuse_scale:
+    for scale in scales:
+      scale_f32 = scale.astype(jnp.float32)
+      scale_f32 = scale_f32.reshape(1, 1) if scale.size == 1 else scale_f32.reshape(size_m, 1)
+      kernel_lhs_scale = scale_f32 if kernel_lhs_scale is None else kernel_lhs_scale * scale_f32
+    lhs_scale_applied = lhs_scale is not None
+    kernel_partial_sum = partial_sum
+
+  rhs_contract_scale = None
+  if isinstance(rhs, quantizations.Fp8SteWeight) and can_use_vmem_dlhs and kernel_lhs_scale is None:
     # Upstream Tokamax dequantizes each [tile_n, tile_k] block of the [G, N, K] codes in VMEM.
     kernel_transpose_rhs, dlhs_rhs, rhs_contract_scale = True, rhs.codes, rhs.scale
   else:

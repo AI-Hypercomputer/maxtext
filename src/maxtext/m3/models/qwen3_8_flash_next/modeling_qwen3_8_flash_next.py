@@ -32,7 +32,10 @@ Sections (in dependency order):
 """
 
 from collections.abc import Callable
+from collections.abc import Mapping
 from collections.abc import Sequence
+import contextlib
+import contextvars
 import dataclasses
 import functools
 import math
@@ -48,6 +51,7 @@ from maxtext.m3.configs.moe_config import MoEConfig
 from maxtext.m3.core import kernels as m3_kernels
 from maxtext.m3.core import moe as m3_moe
 from maxtext.m3.core import remat as m3_core_remat
+from maxtext.m3.core.interfaces import CausalLM, CausalLMOutput
 from maxtext.m3.core.sharding import (
     DefaultSharding,
     Sharding,
@@ -73,6 +77,24 @@ pack_qsa_block_mask_32bit = _qsa_bsa.pack_qsa_block_mask_32bit
 # Sharding helpers
 # =================================================================================================
 
+_ALIGN_EMBED_32: contextvars.ContextVar[bool] = contextvars.ContextVar("_ALIGN_EMBED_32", default=False)
+_ALIGN_ROUTER_EMBED_32: contextvars.ContextVar[bool] = contextvars.ContextVar("_ALIGN_ROUTER_EMBED_32", default=False)
+
+
+@contextlib.contextmanager
+def _align_embed_32_scope(config: Any):
+  """Enables 32-row TPU FP8 tile alignment on quantized 2D `embed` projections when quantization is active."""
+  quant = getattr(config, "quantization", None)
+  active = bool(quant and str(quant).strip().lower() not in ("", "none"))
+  router_active = active and bool(getattr(config, "quantize_router_proj", True))
+  tok = _ALIGN_EMBED_32.set(active)
+  rtok = _ALIGN_ROUTER_EMBED_32.set(router_active)
+  try:
+    yield
+  finally:
+    _ALIGN_ROUTER_EMBED_32.reset(rtok)
+    _ALIGN_EMBED_32.reset(tok)
+
 
 def _mesh_axis_names(entry: Any) -> tuple[str, ...]:
   """Mesh axis names carried by one `PartitionSpec` entry."""
@@ -81,16 +103,53 @@ def _mesh_axis_names(entry: Any) -> tuple[str, ...]:
   return (entry,) if isinstance(entry, str) else tuple(entry)
 
 
+def _fp8_param_metadata(
+    sharding: Sharding | None,
+    tensor_name: str,
+    axes: tuple[str | None, str | None],
+    shape: tuple[int, int],
+) -> dict[str, Any]:
+  """Returns `param_metadata`, trimming `'expert'` on quantized 2D TPU FP8 `embed` weights unless 32-aligned."""
+  meta = param_metadata(sharding or DefaultSharding(), tensor_name, axes)
+  mesh = jax.sharding.get_abstract_mesh()
+  if mesh.empty or not _ALIGN_EMBED_32.get() or not m3_kernels.is_tpu_mesh(mesh):
+    return meta
+  entries = []
+  for ax_name, dim, entry in zip(axes, shape, meta["out_sharding"]):
+    names = _mesh_axis_names(entry)
+    shards = math.prod(int(mesh.shape.get(name, 1)) for name in names)
+    if (
+        ax_name == "embed"
+        and "expert" in names
+        and len(names) > 1
+        and shards > 0
+        and dim % shards == 0
+        and (dim // shards) % 32 != 0
+    ):
+      trimmed = tuple(n for n in names if n != "expert")
+      trim_shards = math.prod(int(mesh.shape.get(n, 1)) for n in trimmed)
+      if trim_shards > 0 and dim % trim_shards == 0 and (dim // trim_shards) % 32 == 0:
+        entry = trimmed[0] if len(trimmed) == 1 else trimmed
+    entries.append(entry)
+  meta["out_sharding"] = jax.sharding.PartitionSpec(*entries)
+  return meta
+
+
 def _linear(
     in_features: int,
     out_features: int,
     sharding: Sharding | None,
     tensor_name: str,
     axes: tuple[str | None, str | None],
+    *,
+    align_fp8_embed: bool = True,
     **kwargs: Any,
 ) -> nnx.Linear:
   """Builds a bias-free `nnx.Linear` whose `(in_features, out_features)` kernel carries logical `axes`."""
-  meta = param_metadata(sharding or DefaultSharding(), tensor_name, axes)
+  if align_fp8_embed:
+    meta = _fp8_param_metadata(sharding, tensor_name, axes, (in_features, out_features))
+  else:
+    meta = param_metadata(sharding or DefaultSharding(), tensor_name, axes)
   return nnx.Linear(in_features, out_features, use_bias=False, kernel_metadata=meta, **kwargs)
 
 
@@ -282,10 +341,16 @@ class Qwen3_8GatedResidual(nnx.Module):
     hc_dim = hc_count * emb_dim
     self.hc_norm = Qwen3_8RMSNorm(hc_dim, group_size=emb_dim, eps=eps, sharding=sharding, rngs=rngs)
     kw = {"dtype": dtype, "param_dtype": weight_dtype, "rngs": rngs}
-    self.input_mix_weight_down = _linear(hc_dim, hc_lowrank, sharding, "input_mix_weight_down", ("embed", None), **kw)
-    self.input_mix_weight_up = _linear(hc_lowrank, hc_dim, sharding, "input_mix_weight_up", (None, "embed"), **kw)
+    self.input_mix_weight_down = _linear(
+        hc_dim, hc_lowrank, sharding, "input_mix_weight_down", ("embed", None), align_fp8_embed=False, **kw
+    )
+    self.input_mix_weight_up = _linear(
+        hc_lowrank, hc_dim, sharding, "input_mix_weight_up", (None, "embed"), align_fp8_embed=False, **kw
+    )
     self.block_inject_weight = (
-        _linear(hc_dim, hc_count, sharding, "block_inject_weight", ("embed", None), **kw) if use_combine else None
+        _linear(hc_dim, hc_count, sharding, "block_inject_weight", ("embed", None), align_fp8_embed=False, **kw)
+        if use_combine
+        else None
     )
 
   def _mix_from_down(self, normed: jax.Array, raw_down: jax.Array, out_dtype: Any) -> jax.Array:
@@ -450,13 +515,12 @@ def jax_recurrent_gated_delta_rule(
     seg_reset = jnp.moveaxis(m3_kernels.compute_segment_resets(segment_ids), 1, 0)
   else:
     seg_reset = None
-  if use_qk_l2norm_in_kernel:
-    query, key = l2norm(query, dim=-1, eps=1e-6), l2norm(key, dim=-1, eps=1e-6)
-
   b, _, h, d_k = key.shape
   d_v = value.shape[-1]
-  query = jnp.swapaxes(query.astype(jnp.float32), 1, 2) * (1.0 / jnp.sqrt(d_k))
-  key, value, beta, g = (jnp.swapaxes(x.astype(jnp.float32), 1, 2) for x in (key, value, beta, g))
+  query, key, value, beta, g = (jnp.swapaxes(x.astype(jnp.float32), 1, 2) for x in (query, key, value, beta, g))
+  if use_qk_l2norm_in_kernel:
+    query, key = l2norm(query, dim=-1, eps=1e-6), l2norm(key, dim=-1, eps=1e-6)
+  query = query * (1.0 / jnp.sqrt(d_k))
 
   init_state = _init_state((b, h, d_k, d_v), initial_state)
 
@@ -531,8 +595,8 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
     kw = {"dtype": dtype, "param_dtype": weight_dtype, "rngs": rngs}
     self.in_proj_qkv = _linear(emb_dim, conv_dim, sharding, "in_proj_qkv", ("embed", None), **kw)
     self.in_proj_z = _linear(emb_dim, self.value_dim, sharding, "in_proj_z", ("embed", None), **kw)
-    self.in_proj_b = _linear(emb_dim, num_v_heads, sharding, "in_proj_b", ("embed", None), **kw)
-    self.in_proj_a = _linear(emb_dim, num_v_heads, sharding, "in_proj_a", ("embed", None), **kw)
+    self.in_proj_b = _linear(emb_dim, num_v_heads, sharding, "in_proj_b", ("embed", None), align_fp8_embed=False, **kw)
+    self.in_proj_a = _linear(emb_dim, num_v_heads, sharding, "in_proj_a", ("embed", None), align_fp8_embed=False, **kw)
 
     self.conv1d = _depthwise_conv1d(
         conv_dim,
@@ -842,7 +906,9 @@ class Qwen3_8QSAIndexer(nnx.Module):
     # Query heads and the single key head share the output dimension, so only the model dimension is sharded.
     kw = {"dtype": dtype, "param_dtype": weight_dtype, "rngs": rngs}
     index_dim = (index_n_heads + index_kv_heads) * index_head_dim
-    self.index_qk_proj = _linear(emb_dim, index_dim, sharding, "index_qk_proj", ("embed", None), **kw)
+    self.index_qk_proj = _linear(
+        emb_dim, index_dim, sharding, "index_qk_proj", ("embed", None), align_fp8_embed=False, **kw
+    )
     self.q_layernorm = Qwen3_8RMSNorm(index_head_dim, eps=eps, sharding=sharding, rngs=rngs)
     self.k_layernorm = Qwen3_8RMSNorm(index_head_dim, eps=eps, sharding=sharding, rngs=rngs)
 
@@ -1683,7 +1749,15 @@ class Qwen3_8TopKRouter(nnx.Module):
     self.dtype = dtype
     # The expert dimension stays replicated: `embed` and `experts` both land on the `expert` mesh axis.
     self.linear = _linear(
-        emb_dim, num_experts, sharding, "router", ("embed", None), dtype=dtype, param_dtype=weight_dtype, rngs=rngs
+        emb_dim,
+        num_experts,
+        sharding,
+        "router",
+        ("embed", None),
+        align_fp8_embed=_ALIGN_ROUTER_EMBED_32.get(),
+        dtype=dtype,
+        param_dtype=weight_dtype,
+        rngs=rngs,
     )
 
   def __call__(self, hidden_states: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -1760,7 +1834,9 @@ class Qwen3_8SparseMoeBlock(nnx.Module):
         rngs=rngs,
     )
     kw = {"dtype": dtype, "param_dtype": weight_dtype, "rngs": rngs}
-    self.shared_expert_gate = _linear(emb_dim, 1, sharding, "shared_expert_gate", ("embed", None), **kw)
+    self.shared_expert_gate = _linear(
+        emb_dim, 1, sharding, "shared_expert_gate", ("embed", None), align_fp8_embed=_ALIGN_ROUTER_EMBED_32.get(), **kw
+    )
 
   def __call__(
       self,
@@ -2827,51 +2903,29 @@ def router_load_balancing_loss(
   return (num_experts * jnp.sum(tokens_per_expert * router_prob_per_expert)).astype(jnp.float32)
 
 
-def compute_total_loss(
-    model: Any,
-    input_tokens: jax.Array,
-    target_tokens: jax.Array,
+def _compute_loss_masks(
+    target_tokens: jax.Array | None,
+    target_mask: jax.Array | None,
+    router_mask: jax.Array | None,
+    segment_ids: jax.Array | None,
     *,
-    target_mask: jax.Array | None = None,
-    router_mask: jax.Array | None = None,
-    positions: jax.Array | None = None,
-    segment_ids: jax.Array | None = None,
-    router_aux_coeff: float | None = None,
-    mtp_loss_coeff: float | None = None,
-    use_mtp: bool = True,
-    train_cfg: Any = None,
-    **kwargs: Any,
-) -> tuple[jax.Array, dict[str, jax.Array]]:
-  """Computes primary CE loss, router load balancing loss, and optional MTP loss."""
-  cfg = Qwen3_8FlashNextConfig.from_config(model.config)
-  if router_aux_coeff is None:
-    if (
-        not isinstance(model.config, Qwen3_8FlashNextConfig)
-        and getattr(model.config, "load_balance_loss_weight", None) is None
-    ):
-      raise ValueError("router_aux_coeff must be specified or present in model.config.load_balance_loss_weight.")
-    router_aux_coeff = cfg.router_aux_loss_coef
-  router_aux_coeff = float(router_aux_coeff)
-
-  run_mtp, need_aux = use_mtp and (model.mtp is not None), router_aux_coeff > 0.0
-  use_fused_ce = m3_kernels.model_supports_tokamax_linear_ce(
-      model, model.config, train_cfg=train_cfg, mesh=getattr(model, "mesh", None)
-  )
-
+    run_mtp: bool,
+    fallback_router_to_target: bool = True,
+) -> tuple[jax.Array | None, jax.Array | None, jax.Array | None, jax.Array | None]:
+  """Computes `(eff_target_mask, eff_router_mask, mtp_m, mtp_router_mask)` for CE, router, and MTP losses."""
   eff_target_mask = target_mask
-  eff_router_mask = router_mask if router_mask is not None else target_mask
+  eff_router_mask = router_mask if (router_mask is not None or not fallback_router_to_target) else target_mask
   if segment_ids is not None:
     seg_valid = (segment_ids != 0).astype(jnp.float32)
     eff_target_mask = seg_valid if eff_target_mask is None else (eff_target_mask.astype(jnp.float32) * seg_valid)
     eff_router_mask = seg_valid if eff_router_mask is None else (eff_router_mask.astype(jnp.float32) * seg_valid)
 
   mtp_m: jax.Array | None = None
-  mtp_aux_mask: jax.Array | None = None
   mtp_router_mask: jax.Array | None = None
   if run_mtp:
+    assert target_tokens is not None
     if target_tokens.shape[1] <= 1:
-      mtp_aux_mask = jnp.zeros_like(target_tokens, dtype=jnp.float32)
-      mtp_router_mask = mtp_aux_mask
+      mtp_router_mask = jnp.zeros_like(target_tokens, dtype=jnp.float32)
     else:
       same_seg = (
           ((segment_ids[:, :-1] == segment_ids[:, 1:]) & (segment_ids[:, :-1] != 0)).astype(jnp.float32)
@@ -2891,33 +2945,83 @@ def compute_total_loss(
         if same_seg is not None:
           mr = mr * same_seg
         mtp_router_mask = jnp.pad(mr, ((0, 0), (0, 1)))
-      else:
+      elif fallback_router_to_target:
         mtp_router_mask = mtp_aux_mask
+      else:
+        mr = same_seg if same_seg is not None else jnp.ones_like(target_tokens[:, 1:], dtype=jnp.float32)
+        mtp_router_mask = jnp.pad(mr, ((0, 0), (0, 1)))
+  return eff_target_mask, eff_router_mask, mtp_m, mtp_router_mask
 
-  compact_kw: dict[str, Any] = {}
-  if need_aux and isinstance(model, Qwen3_8FlashNextModel):
-    compact_kw = {
-        "compact_router_aux": True,
-        "router_aux_mask": eff_router_mask,
-        "mtp_router_aux_mask": mtp_router_mask,
-    }
-  call_kwargs = {**compact_kw, **kwargs}
+
+def compute_total_loss(
+    model: nnx.Module,
+    input_tokens: jax.Array,
+    target_tokens: jax.Array,
+    *,
+    target_mask: jax.Array | None = None,
+    router_mask: jax.Array | None = None,
+    positions: jax.Array | None = None,
+    segment_ids: jax.Array | None = None,
+    router_aux_coeff: float | None = None,
+    mtp_loss_coeff: float | None = None,
+    use_mtp: bool = True,
+    train_cfg: Any = None,
+    **kwargs: Any,
+) -> tuple[jax.Array, dict[str, jax.Array]]:
+  """Computes primary CE loss, router load balancing loss, and optional MTP loss."""
+  if not isinstance(model, Qwen3_8FlashNextModel):
+    raise TypeError(f"Expected Qwen3_8FlashNextModel, got {type(model).__name__}.")
+  cfg = Qwen3_8FlashNextConfig.from_config(model.config)
+  if router_aux_coeff is None:
+    if (
+        not isinstance(model.config, Qwen3_8FlashNextConfig)
+        and getattr(model.config, "load_balance_loss_weight", None) is None
+    ):
+      raise ValueError("router_aux_coeff must be specified or present in model.config.load_balance_loss_weight.")
+    router_aux_coeff = cfg.router_aux_loss_coef
+  router_aux_coeff = float(router_aux_coeff)
+
+  run_mtp = use_mtp and (model.mtp is not None)
+  mtp_loss_coeff_val: float | None = None
+  if run_mtp:
+    if mtp_loss_coeff is None:
+      if (
+          not isinstance(model.config, Qwen3_8FlashNextConfig)
+          and getattr(model.config, "mtp_loss_scaling_factor", None) is None
+      ):
+        raise ValueError(
+            "mtp_loss_coeff must be specified or present in model.config.mtp_loss_scaling_factor when MTP is enabled."
+        )
+      raw_mtp_coeff = cfg.mtp_loss_scaling_factor
+    else:
+      raw_mtp_coeff = mtp_loss_coeff
+    mtp_loss_coeff_val = float(raw_mtp_coeff)
+
+  eff_target_mask, eff_router_mask, _, _ = _compute_loss_masks(
+      target_tokens, target_mask, router_mask, segment_ids, run_mtp=False
+  )
+  use_fused_ce = m3_kernels.model_supports_tokamax_linear_ce(
+      model, model.config, train_cfg=train_cfg, mesh=getattr(model, "mesh", None)
+  )
+
+  # Route through `__call__` so Qwix top-level quantization wrappers stay active.
+  call_kwargs = {**({"train_cfg": train_cfg} if train_cfg is not None else {}), **kwargs}
   out = model(
       input_tokens,
       positions,
       segment_ids,
-      return_aux=need_aux,
-      return_mtp=run_mtp,
-      compute_logits=not use_fused_ce,
+      targets=target_tokens if run_mtp else None,
+      weights=target_mask,
+      router_mask=eff_router_mask,
+      router_aux_coeff=router_aux_coeff,
+      mtp_loss_coeff=mtp_loss_coeff_val,
+      return_logits=not use_fused_ce,
       **call_kwargs,
   )
-  primary_out = out[0] if (run_mtp or need_aux) else out
-  aux = out[1] if (run_mtp or need_aux) else None
-  mtp_out = aux["mtp_logits"] if (run_mtp and need_aux) else (out[1] if run_mtp else None)
-
   if use_fused_ce:
+    assert out.hidden_states is not None
     primary_loss = m3_kernels.linear_cross_entropy(
-        primary_out,
+        out.hidden_states,
         target_tokens,
         model.lm_head.kernel[...],
         mask=eff_target_mask,
@@ -2926,54 +3030,13 @@ def compute_total_loss(
         reduction="mean",
     )
   else:
-    primary_loss = cross_entropy_loss(primary_out, target_tokens, mask=eff_target_mask)
-
-  mtp_loss = None
-  if run_mtp and mtp_out is not None:
-    if mtp_out.shape[1] <= 1:
-      mtp_loss = jnp.array(0.0, dtype=jnp.float32)
-    else:
-      assert mtp_m is not None and mtp_aux_mask is not None
-      if use_fused_ce:
-        mtp_targets = jnp.pad(target_tokens[:, 1:], ((0, 0), (0, 1)))
-        mtp_loss = m3_kernels.linear_cross_entropy(
-            mtp_out,
-            mtp_targets,
-            model.lm_head.kernel[...],
-            mask=mtp_aux_mask,
-            sharding=getattr(model, "sharding", None),
-            mesh=getattr(model, "mesh", None),
-            reduction="mean",
-        )
-      else:
-        mtp_loss = cross_entropy_loss(mtp_out[:, :-1, :], target_tokens[:, 1:], mask=mtp_m)
-
-  if need_aux:
-    router_loss = router_load_balancing_loss(
-        aux,
-        int(cfg.n_routed_experts),
-        mask=router_mask if router_mask is not None else target_mask,
-        mtp_mask=mtp_router_mask,
-        segment_ids=segment_ids,
-    )
-  else:
-    router_loss = jnp.array(0.0, dtype=jnp.float32)
-  total_loss = primary_loss + router_aux_coeff * router_loss
+    assert out.logits is not None
+    primary_loss = cross_entropy_loss(out.logits, target_tokens, mask=eff_target_mask)
+  router_loss = out.aux_metrics.get("moe_lb_loss", jnp.array(0.0, dtype=jnp.float32))
+  total_loss = primary_loss + (out.aux_loss if out.aux_loss is not None else jnp.array(0.0, dtype=jnp.float32))
   metrics = {"total_loss": total_loss, "primary_loss": primary_loss, "router_loss": router_loss}
-
-  if mtp_loss is not None:
-    if mtp_loss_coeff is None:
-      mtp_loss_coeff_val = getattr(model.config, "mtp_loss_scaling_factor", None)
-    else:
-      mtp_loss_coeff_val = mtp_loss_coeff
-    if mtp_loss_coeff_val is None:
-      raise ValueError(
-          "mtp_loss_coeff must be specified or present in model.config.mtp_loss_scaling_factor when MTP is enabled."
-      )
-    alpha = float(mtp_loss_coeff_val)
-    total_loss = total_loss + alpha * mtp_loss
-    metrics["total_loss"], metrics["mtp_loss"] = total_loss, mtp_loss
-
+  if "mtp_loss" in out.aux_metrics:
+    metrics["mtp_loss"] = out.aux_metrics["mtp_loss"]
   return total_loss, metrics
 
 
@@ -3035,12 +3098,13 @@ class Qwen3_8Decoder(nnx.Module):
       raise ValueError(f"Scanned cycles only support ple_layer_id == 1, got {cfg.ple_layer_id}.")
     self.num_cycles = self.num_layers // 4
     self.num_stacked_cycles = self.num_cycles - 1
-    self.first_cycle = Qwen3_8CycleBlock(config, include_ple=True, sharding=self.sharding, rngs=rngs, moe=moe)
-    self.cycles = (
-        create_scanned_cycles(config, self.num_stacked_cycles, sharding=self.sharding, rngs=rngs, moe=moe)
-        if self.num_stacked_cycles > 0
-        else None
-    )
+    with _align_embed_32_scope(config):
+      self.first_cycle = Qwen3_8CycleBlock(config, include_ple=True, sharding=self.sharding, rngs=rngs, moe=moe)
+      self.cycles = (
+          create_scanned_cycles(config, self.num_stacked_cycles, sharding=self.sharding, rngs=rngs, moe=moe)
+          if self.num_stacked_cycles > 0
+          else None
+      )
     self.hyper_connection_mixer = Qwen3_8GatedResidual(
         emb_dim=self.emb_dim,
         hc_count=self.hc_count,
@@ -3136,7 +3200,7 @@ class Qwen3_8Decoder(nnx.Module):
         getattr(cycle, sub_name).linear_attn.remat_chunks = self.remat
 
 
-class Qwen3_8FlashNextModel(nnx.Module):
+class Qwen3_8FlashNextModel(CausalLM):
   """Top-level Qwen3.8-Flash-Next model with decoder and lm_head."""
 
   SUPPORTS_DEFER_LM_HEAD_TO_LOSS: bool = True
@@ -3150,6 +3214,8 @@ class Qwen3_8FlashNextModel(nnx.Module):
           "ple_embedding",
           "conv1d",
           "experts",
+          "in_proj_a",
+          "in_proj_b",
       }
   )
 
@@ -3198,45 +3264,63 @@ class Qwen3_8FlashNextModel(nnx.Module):
       self.train_cfg = train_cfg
       self.sharding = sharding or sharding_from_config(config)
       self.decoder = Qwen3_8Decoder(config, sharding=self.sharding, rngs=rngs, moe=moe, scan_layers=scan_layers)
-      self.lm_head = _linear(
-          self.decoder.emb_dim,
-          self.decoder.vocab_size,
-          self.sharding,
-          "lm_head",
-          ("embed", "vocab"),
-          dtype=self.decoder.dtype,
-          param_dtype=self.decoder.weight_dtype,
-          rngs=rngs,
+      lm_head_ctx = (
+          _align_embed_32_scope(config) if getattr(config, "quantize_logits_proj", False) else contextlib.nullcontext()
       )
+      with lm_head_ctx:
+        self.lm_head = _linear(
+            self.decoder.emb_dim,
+            self.decoder.vocab_size,
+            self.sharding,
+            "lm_head",
+            ("embed", "vocab"),
+            align_fp8_embed=bool(getattr(config, "quantize_logits_proj", False)),
+            dtype=self.decoder.dtype,
+            param_dtype=self.decoder.weight_dtype,
+            rngs=rngs,
+        )
       mtp_layers = cfg.num_nextn_predict_layers
       if mtp_layers not in (0, 1):
         raise ValueError(f"num_nextn_predict_layers must be 0 or 1, got {mtp_layers}.")
-      self.mtp = Qwen3_8MTPBlock(config, sharding=self.sharding, rngs=rngs, moe=moe) if mtp_layers > 0 else None
+      mtp_ctx = _align_embed_32_scope(config) if getattr(config, "quantize_mtp", False) else contextlib.nullcontext()
+      with mtp_ctx:
+        self.mtp = Qwen3_8MTPBlock(config, sharding=self.sharding, rngs=rngs, moe=moe) if mtp_layers > 0 else None
     if entered_mesh:
       end_eager_placement(self)
 
-  def __call__(
+  def apply_output_head(self, hidden_states: jax.Array) -> jax.Array:
+    """Projects post-mixer hidden states to vocabulary logits."""
+    logits = self.lm_head(hidden_states)
+    if logits.ndim == 3:
+      logits = shard_batch(logits, self.sharding, "logits")
+    return logits
+
+  def trainable_mask(self, params: Any) -> Any:
+    """Marks stop-gradient QSA indexer parameters (`*.self_attn.indexer.*`) as frozen (`False`)."""
+
+    def _is_trainable(path: tuple[Any, ...], unused_leaf: Any) -> bool:
+      del unused_leaf
+      path_str = jax.tree_util.keystr(path, simple=True, separator=".")
+      return ".self_attn.indexer." not in f".{path_str}"
+
+    return jax.tree_util.tree_map_with_path(_is_trainable, params)
+
+  def _forward_impl(
       self,
       decoder_input_tokens: jax.Array,
       decoder_positions: jax.Array | None = None,
       decoder_segment_ids: jax.Array | None = None,
       *,
-      enable_dropout: bool = False,
       return_hidden_states: bool = False,
       return_aux: bool = False,
       return_mtp: bool = False,
+      return_logits: bool = True,
       next_tokens: jax.Array | None = None,
-      compute_logits: bool = True,
-      defer_lm_head_to_loss: bool = False,
       compact_router_aux: bool = False,
       router_aux_mask: jax.Array | None = None,
       mtp_router_aux_mask: jax.Array | None = None,
-      **kwargs: Any,
-  ) -> Any:
-    """Forward pass computing language model logits and optional aux outputs."""
-    del enable_dropout
-    del kwargs
-    run_lm_head = compute_logits and not defer_lm_head_to_loss
+  ) -> tuple[jax.Array | None, jax.Array, jax.Array | None, Any, jax.Array | None]:
+    """Runs decoder (+ optional MTP) and returns `(logits, h_mixed, h_4stream, aux_payload, mtp_hidden_states)`."""
     if return_mtp and return_hidden_states:
       raise ValueError("Simultaneous return_mtp=True and return_hidden_states=True is not supported.")
     if return_mtp:
@@ -3281,12 +3365,9 @@ class Qwen3_8FlashNextModel(nnx.Module):
           router_aux_mask=mtp_router_aux_mask if mtp_router_aux_mask is not None else router_aux_mask,
       )
       mtp_h, mtp_aux = mtp_out if return_aux else (mtp_out, None)
-      mtp_logits = shard_batch(self.lm_head(mtp_h), self.sharding, "mtp_logits") if run_lm_head else mtp_h
-      logits = shard_batch(self.lm_head(h_mixed), self.sharding, "logits") if run_lm_head else h_mixed
-      if return_aux:
-        aux_dict = {"layer_aux": aux_list, "mtp_aux": mtp_aux, "mtp_logits": mtp_logits}
-        return (logits, aux_dict)
-      return (logits, mtp_logits)
+      logits = self.apply_output_head(h_mixed) if return_logits else None
+      aux_payload = {"layer_aux": aux_list, "mtp_aux": mtp_aux} if return_aux else None
+      return logits, h_mixed, h_4stream, aux_payload, mtp_h
 
     out = self.decoder(
         decoder_input_tokens,
@@ -3297,10 +3378,177 @@ class Qwen3_8FlashNextModel(nnx.Module):
         compact_router_aux=compact_router_aux,
         router_aux_mask=router_aux_mask,
     )
-    if return_hidden_states or return_aux:
-      first = shard_batch(self.lm_head(out[0]), self.sharding, "logits") if run_lm_head else out[0]
-      return (first, *out[1:])
-    return shard_batch(self.lm_head(out), self.sharding, "logits") if run_lm_head else out
+    if return_hidden_states and return_aux:
+      h_mixed, h_4stream, aux_payload = out
+    elif return_hidden_states:
+      h_mixed, h_4stream = out
+      aux_payload = None
+    elif return_aux:
+      h_mixed, aux_payload = out
+      h_4stream = None
+    else:
+      h_mixed = out
+      h_4stream = None
+      aux_payload = None
+    logits = self.apply_output_head(h_mixed) if return_logits else None
+    return logits, h_mixed, h_4stream, aux_payload, None
+
+  def forward_with_details(
+      self,
+      decoder_input_tokens: jax.Array,
+      decoder_positions: jax.Array | None = None,
+      decoder_segment_ids: jax.Array | None = None,
+      *,
+      enable_dropout: bool = False,
+      return_hidden_states: bool = False,
+      return_aux: bool = False,
+      return_mtp: bool = False,
+      return_logits: bool = True,
+      next_tokens: jax.Array | None = None,
+      compact_router_aux: bool = False,
+      router_aux_mask: jax.Array | None = None,
+      mtp_router_aux_mask: jax.Array | None = None,
+  ) -> Any:
+    """Multi-mode forward pass exposing raw router aux, MTP outputs, or pre-mixer streams."""
+    del enable_dropout
+    logits, h_mixed, h_4stream, aux_payload, mtp_h = self._forward_impl(
+        decoder_input_tokens,
+        decoder_positions,
+        decoder_segment_ids,
+        return_hidden_states=return_hidden_states,
+        return_aux=return_aux,
+        return_mtp=return_mtp,
+        return_logits=return_logits,
+        next_tokens=next_tokens,
+        compact_router_aux=compact_router_aux,
+        router_aux_mask=router_aux_mask,
+        mtp_router_aux_mask=mtp_router_aux_mask,
+    )
+    first = logits if return_logits else h_mixed
+    if return_mtp:
+      mtp_out = (
+          shard_batch(self.lm_head(mtp_h), self.sharding, "mtp_logits")
+          if (return_logits and mtp_h is not None)
+          else mtp_h
+      )
+      if return_aux:
+        assert aux_payload is not None
+        aux_payload["mtp_logits"] = mtp_out
+        return (first, aux_payload)
+      return (first, mtp_out)
+    if return_hidden_states and return_aux:
+      return (first, h_4stream, aux_payload)
+    if return_hidden_states:
+      return (first, h_4stream)
+    if return_aux:
+      return (first, aux_payload)
+    return first
+
+  def __call__(
+      self,
+      inputs: jax.Array,
+      positions: jax.Array | None = None,
+      segment_ids: jax.Array | None = None,
+      *,
+      targets: jax.Array | None = None,
+      weights: jax.Array | None = None,
+      extras: Mapping[str, jax.Array] | None = None,
+      return_logits: bool = True,
+      deterministic: bool = True,
+      router_mask: jax.Array | None = None,
+      router_aux_coeff: float | None = None,
+      mtp_loss_coeff: float | None = None,
+      next_tokens: jax.Array | None = None,
+      compact_router_aux: bool = True,
+      train_cfg: Any = None,
+  ) -> CausalLMOutput:
+    """Runs the Qwen3.8-Flash-Next forward pass and returns `CausalLMOutput`."""
+    del deterministic
+    if extras:
+      raise ValueError(f"Qwen3_8FlashNextModel does not support multimodal extras: {sorted(extras)}")
+
+    cfg = Qwen3_8FlashNextConfig.from_config(self.config)
+    resolved_router_aux_coeff = float(
+        router_aux_coeff if router_aux_coeff is not None else (cfg.router_aux_loss_coef or 0.0)
+    )
+    need_aux = resolved_router_aux_coeff > 0.0
+    run_mtp = (targets is not None) and (self.mtp is not None)
+
+    # Standard `CausalLM` callers pass `weights` for CE/MTP target masking (e.g. SFT prompt masking),
+    # never for router load-balancing; keep router masks derived from `router_mask` and `segment_ids` only.
+    _, eff_router_mask, mtp_m, mtp_router_mask = _compute_loss_masks(
+        targets, weights, router_mask, segment_ids, run_mtp=run_mtp, fallback_router_to_target=False
+    )
+    logits, h_mixed, _, aux_payload, mtp_h = self._forward_impl(
+        inputs,
+        positions,
+        segment_ids,
+        return_aux=need_aux,
+        return_mtp=run_mtp,
+        return_logits=return_logits,
+        next_tokens=next_tokens,
+        compact_router_aux=compact_router_aux if need_aux else False,
+        router_aux_mask=eff_router_mask,
+        mtp_router_aux_mask=mtp_router_mask,
+    )
+
+    aux_metrics: dict[str, jax.Array] = {}
+    aux_loss: jax.Array | None = None
+    if need_aux:
+      router_loss = router_load_balancing_loss(
+          aux_payload,
+          int(cfg.n_routed_experts),
+          mask=eff_router_mask,
+          mtp_mask=mtp_router_mask,
+          segment_ids=segment_ids,
+      )
+      aux_metrics["moe_lb_loss"] = router_loss
+      aux_loss = (jnp.float32(resolved_router_aux_coeff) * router_loss).astype(jnp.float32)
+
+    if run_mtp and mtp_h is not None:
+      assert targets is not None
+      if mtp_h.shape[1] <= 1:
+        mtp_loss = jnp.array(0.0, dtype=jnp.float32)
+      else:
+        assert mtp_m is not None
+        use_fused_ce = m3_kernels.model_supports_tokamax_linear_ce(self, self.config, train_cfg=train_cfg, mesh=self.mesh)
+        num_vocab_tiling = max(
+            int(self.config.num_vocab_tiling) if hasattr(self.config, "num_vocab_tiling") else 1,
+            int(train_cfg.num_vocab_tiling) if train_cfg is not None else 1,
+        )
+        if use_fused_ce:
+          mtp_targets = jnp.pad(targets[:, 1:], ((0, 0), (0, 1)))
+          mtp_mask = jnp.pad(mtp_m, ((0, 0), (0, 1)))
+          mtp_loss = m3_kernels.linear_cross_entropy(
+              mtp_h,
+              mtp_targets,
+              self.lm_head.kernel[...],
+              mask=mtp_mask,
+              sharding=self.sharding,
+              mesh=self.mesh,
+              reduction="mean",
+          )
+        elif num_vocab_tiling > 1:
+          raise NotImplementedError(
+              "Qwen3_8FlashNextModel MTP cross-entropy with num_vocab_tiling > 1 is not implemented yet; "
+              "use use_tokamax_linear_ce=True or set num_vocab_tiling=1."
+          )
+        else:
+          mtp_logits = shard_batch(self.lm_head(mtp_h), self.sharding, "mtp_logits")
+          mtp_loss = cross_entropy_loss(mtp_logits[:, :-1, :], targets[:, 1:], mask=mtp_m)
+      resolved_mtp_loss_coeff = float(
+          mtp_loss_coeff if mtp_loss_coeff is not None else (cfg.mtp_loss_scaling_factor or 0.0)
+      )
+      aux_metrics["mtp_loss"] = mtp_loss
+      mtp_term = (jnp.float32(resolved_mtp_loss_coeff) * mtp_loss).astype(jnp.float32)
+      aux_loss = mtp_term if aux_loss is None else (aux_loss + mtp_term).astype(jnp.float32)
+
+    return CausalLMOutput(
+        logits=logits,
+        hidden_states=h_mixed,
+        aux_loss=aux_loss,
+        aux_metrics=aux_metrics,
+    )
 
 
 def create_qwen3_8_flash_next_model(

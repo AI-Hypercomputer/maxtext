@@ -90,6 +90,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from maxtext.common.common_types import DECODING_ACTIVE_SEQUENCE_INDICATOR, MODEL_MODE_TRAIN
 from maxtext.configs import pyconfig
+from maxtext.m3.core.interfaces import CausalLM
 from maxtext.utils import lora_utils, max_logging, maxtext_utils, model_creation_utils
 from maxtext.utils.globals import HF_IDS, MAXTEXT_TEST_ASSETS_ROOT
 
@@ -521,6 +522,25 @@ def make_eval_step_nnx(
     # Mesh and logical axis rules must be active at trace time so PartitionSpecs resolve properly.
     with mesh, nn_partitioning.axis_rules(rules_tuple):
       nnx_model = nnx.merge(nnx_graphdef, step_state)
+      if isinstance(nnx_model, CausalLM):
+        extras = {}
+        if images is not None:
+          extras["images"] = images
+        if image_masks is not None:
+          extras["image_masks"] = image_masks
+        if audios is not None:
+          extras["audios"] = audios
+        out = nnx_model(
+            ids,
+            decoder_positions,
+            decoder_segment_ids,
+            extras=extras or None,
+            return_logits=True,
+            deterministic=True,
+        )
+        if out.logits is None:
+          raise ValueError(f"{type(nnx_model).__name__} returned None logits in make_eval_step_nnx.")
+        return out.logits
       return nnx_model(
           decoder_input_tokens=ids,
           decoder_positions=decoder_positions,

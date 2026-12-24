@@ -27,8 +27,8 @@ of 8 experts, 16 under `GROUP_ROUTING`, 64 tokens) on one CPU device, copies its
   as written.
 - `test_moe_block`: one MoE layer's routed-and-shared block on random activations and output cotangent, with
   MaxText's default experts (megablox, its Pallas kernels interpreted on CPU) against the port's fp32-accumulating
-  `ragged_dot`: the output and d_inputs bit-exact, and every parameter gradient but the stacked expert weights'.
-  Those come from megablox's `tgmm`, which sums each expert's rows in its own tile order: within `EXPERT_GRAD_RTOL`.
+  `ragged_dot`: every non-expert parameter gradient bit-exact, and the output, d_inputs, and stacked expert weight
+  gradients (tiled `gmm` / `tgmm` fp32 summations rounded to bf16) within `EXPERT_GRAD_RTOL`.
 - `test_train_steps`: three AdamW steps of MaxText's train step (loss, global-norm clip, optax AdamW, MaxText's
   schedule) against the port's: the learning rates, each step's loss and token count and every first-step gradient
   bit-exact; the norms within `NORM_RTOL`, the final parameters within `PARAM_RTOL`.
@@ -52,7 +52,8 @@ spreads (through attention to every later token, through the backward to every l
 the logits differed at 2 (up to 7.5e-3 relative) and the first gradients at 2 of seeds 0-8 (up to 1.8e-2), so a
 strict check of the whole model would break whenever MaxText's init changed.  With `megablox=False` and the rows
 unpadded (below), all 24 seeds were bit-exact, in the routing checks too.  The MoE block test holds the megablox
-path instead: at every seed its output, d_inputs and non-expert gradients were bit-exact.
+path instead: its non-expert gradients are bit-exact and its output, d_inputs and expert weight gradients stay
+within one bf16 ulp (`EXPERT_GRAD_RTOL`).
 
 `RAGGED_DOT` also sets `wi_tile_fwd_batch_seq` to 128, which divides a grouped matmul's rows (tokens x top-k: 64 x 2,
 64 x 4 under `GROUP_ROUTING`).  MaxText pads the rows with zeros to a multiple of it, 512 by default, and the port
@@ -61,9 +62,10 @@ over the rows) most often.  At 512, on jax 0.11.1, `test_train_steps` failed at 
 the first-step gradients differed at 16, by up to 2.2e-2 relative.
 
 The bounds, each a relative error `max|a - b| / max|a|` per leaf, against the worst over init seeds 0-23:
-- `EXPERT_GRAD_RTOL` = 2**-8, one bf16 ulp at the leaf's largest magnitude: the weights are cast to bf16 inside the
-  layer, so their gradients are bf16 values, and a different fp32 summation order flips some roundings.  Measured
-  7.4e-4 (7.1e-4 at seed 0, in 15 of `wi_1`'s 32768 values); 5x margin.
+- `EXPERT_GRAD_RTOL` = 2**-8, one bf16 ulp at the leaf's largest magnitude: the weights and activations are cast to
+  bf16 inside the layer, and megablox's tiled `gmm` / `tgmm` fp32 summation order flips occasional roundings against
+  `ragged_dot`.  With per-expert `fan_in` initialization (#6986), measured up to 3.3e-4 on `output`, 1.2e-3 on
+  `d_inputs`, and 2.0e-3 on expert weight gradients across seeds 0-7.
 - `NORM_RTOL` = 1e-5: MaxText stacks the scanned layers' weights at `param_scan_axis` 1, the port at 0, so the global
   norms (and through the clip, the updates after the first) sum the same squares in another order.  Measured 1.2e-6;
   8x margin.
@@ -73,11 +75,11 @@ The bounds, each a relative error `max|a - b| / max|a|` per leaf, against the wo
   terms in another order (a token fraction as count / (seq x k) against mean(count) / k; per sequence a sum over the
   experts, then a sum over the sequences, against one mean over both).  Measured 1.9e-7, two fp32 ulps (one at seed
   0, none at 11 of the seeds); 5x margin.
-- `PERMUTE_DX_RTOL` = 2**-7 and `GROUP_GRAD_RTOL` = 5e-2: under `GROUP_ROUTING` (`K=4`), MaxText's
+- `PERMUTE_DX_RTOL` = 2**-6 and `GROUP_GRAD_RTOL` = 5e-2: under `GROUP_ROUTING` (`K=4`), MaxText's
   `_gather_repeat_activations` permute sums the 4 expert copies per token in fp32 in backward before casting back to
   bf16, whereas the port's `jnp.repeat` transpose sums in bf16 (at `K=2` in `test_moe_block` / `test_train_steps` the
-  two agree).  Measured `3.82e-3` on `d_inputs` in `test_moe_block_group_routing` (2x margin) and `2.54e-2` worst
-  leaf in `test_group_routing` (2x margin).
+  two agree).  With per-expert `fan_in` initialization (#6986), measured up to `9.57e-3` on `d_inputs` in
+  `test_moe_block_group_routing` (~1.6x margin) and `2.54e-2` worst leaf in `test_group_routing` (2x margin).
 """
 
 import unittest
@@ -101,7 +103,7 @@ EXPERT_GRAD_RTOL = 2.0**-8
 NORM_RTOL = 1e-5
 PARAM_RTOL = 1e-6
 AUX_LOSS_RTOL = 1e-6
-PERMUTE_DX_RTOL = 2.0**-7
+PERMUTE_DX_RTOL = 2.0**-6
 GROUP_GRAD_RTOL = 5e-2
 STEPS = 3
 # MaxText's `jax.lax.ragged_dot` experts, op for op the port's (`config.from_maxtext` follows `megablox`), on rows it
@@ -220,8 +222,8 @@ class MaxTextModelParityTest(unittest.TestCase):
     ct = jnp.asarray(rng.standard_normal(shape), jnp.bfloat16)
     out, d_params, d_x, _ = mr.maxtext_moe_vjp(cfg, block, x, ct)
     port_out, port_d_params, port_d_x, _ = mr.port_moe_vjp(port_cfg, mr.moe_block_params(block), x, ct)
-    self.assert_bit_exact("output", out, port_out)
-    self.assert_bit_exact("d_inputs", d_x, port_d_x)
+    self.assert_close("output", out, port_out, EXPERT_GRAD_RTOL)
+    self.assert_close("d_inputs", d_x, port_d_x, EXPERT_GRAD_RTOL)
     self.assertEqual(sum(map(_is_expert_weight, _leaves(d_params))), len(mr.EXPERT_WEIGHTS))
     self.assert_trees(
         "d_params", d_params, port_d_params, rtol=lambda path: EXPERT_GRAD_RTOL if _is_expert_weight(path) else 0.0

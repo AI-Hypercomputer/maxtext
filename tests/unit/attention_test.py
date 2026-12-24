@@ -44,6 +44,7 @@ from maxtext.common.gcloud_stub import is_decoupled
 from maxtext.common.common_types import (
     AttentionType,
     DECODING_ACTIVE_SEQUENCE_INDICATOR,
+    DecoderBlockType,
     LENGTH,
     MODEL_MODE_AUTOREGRESSIVE,
     MODEL_MODE_PREFILL,
@@ -10824,6 +10825,156 @@ class Fp8KvFakeQuantAttentionTest(parameterized.TestCase):
     with mock.patch.object(attentions, "fp8_kv_fake_quant", wraps=fp8_kv_fake_quant) as spy:
       run_prefill()
     spy.assert_not_called()
+
+
+class BidirectionalMaskDispatchAndWindowTest(unittest.TestCase):
+  """Tests TPU splash and local sliding-window handling for `bidirectional_mask`."""
+
+  def _make_op(
+      self,
+      attention_kernel,
+      *,
+      decoder_block="gemma4",
+      attention_type=AttentionType.LOCAL_SLIDING,
+      sliding_window_size=2,
+      max_target_length=128,
+  ):
+    """Builds an `AttentionOp` for bidirectional-mask dispatch and mask tests."""
+    cfg = pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        run_name="bidir_test",
+        enable_checkpointing=False,
+        decoder_block=decoder_block,
+        attention=attention_kernel,
+        max_target_length=max_target_length,
+    )
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    op = AttentionOp(
+        config=cfg,
+        mesh=mesh,
+        attention_kernel=attention_kernel,
+        max_target_length=max_target_length,
+        num_query_heads=2,
+        num_kv_heads=2,
+        attention_type=attention_type,
+        sliding_window_size=sliding_window_size,
+    )
+    return op
+
+  def _attach_fake_tpu_mesh(self, op):
+    fake_tpu_device = types.SimpleNamespace(platform="tpu")
+    op.mesh = types.SimpleNamespace(
+        devices=np.array([fake_tpu_device]), shape=op.mesh.shape, axis_names=op.mesh.axis_names
+    )
+
+  def test_tpu_autoselected_falls_back_to_dot_product_with_bidirectional_mask(self):
+    op = self._make_op("autoselected", max_target_length=128)
+    self._attach_fake_tpu_mesh(op)
+    q = jnp.zeros((1, 128, 2, 8), dtype=jnp.float32)
+    bidir = jnp.ones((1, 128), dtype=bool)
+    sentinel = (jnp.zeros_like(q), None, None)
+    with (
+        mock.patch.object(op, "apply_attention_dot", return_value=sentinel) as dot_mock,
+        mock.patch.object(op, "tpu_flash_attention", side_effect=AssertionError("must not call splash")),
+        self.assertWarns(RuntimeWarning),
+    ):
+      out = op.apply_attention(q, q, q, None, None, None, MODEL_MODE_TRAIN, bidirectional_mask=bidir)
+    self.assertIs(out, sentinel)
+    dot_mock.assert_called_once()
+    self.assertIs(dot_mock.call_args.kwargs["bidirectional_mask"], bidir)
+
+    with (
+        mock.patch.object(op, "apply_attention_dot", side_effect=AssertionError("must not fall back")),
+        mock.patch.object(op, "tpu_flash_attention", return_value=(sentinel[0], None)) as flash_mock,
+    ):
+      out_none = op.apply_attention(q, q, q, None, None, None, MODEL_MODE_TRAIN, bidirectional_mask=None)
+    self.assertIs(out_none[0], sentinel[0])
+    flash_mock.assert_called_once()
+
+    with (
+        mock.patch.object(AttentionOp, "context_parallel_strategy", new_callable=mock.PropertyMock, return_value="halo"),
+        mock.patch.object(op, "_context_parallel_size", return_value=2),
+        mock.patch.object(op, "apply_attention_dot", side_effect=AssertionError("halo CP must not fall back")),
+        mock.patch.object(op, "tpu_flash_attention", return_value=(sentinel[0], None)) as halo_flash_mock,
+    ):
+      op.apply_attention(q, q, q, None, None, None, MODEL_MODE_TRAIN, bidirectional_mask=bidir)
+    halo_flash_mock.assert_called_once()
+
+    full_op = self._make_op("autoselected", attention_type=AttentionType.FULL, sliding_window_size=None)
+    self._attach_fake_tpu_mesh(full_op)
+    with (
+        mock.patch.object(full_op, "apply_attention_dot", side_effect=AssertionError("FULL must not fall back")),
+        mock.patch.object(full_op, "tpu_flash_attention", return_value=(sentinel[0], None)) as full_flash_mock,
+    ):
+      full_op.apply_attention(q, q, q, None, None, None, MODEL_MODE_TRAIN, bidirectional_mask=bidir)
+    full_flash_mock.assert_called_once()
+
+  def test_tpu_flash_attention_rejects_bidirectional_mask(self):
+    op = self._make_op("flash", max_target_length=128)
+    self._attach_fake_tpu_mesh(op)
+    q = jnp.zeros((1, 128, 2, 8), dtype=jnp.float32)
+    bidir = jnp.ones((1, 128), dtype=bool)
+    with (
+        mock.patch.object(op, "apply_attention_dot", side_effect=AssertionError("flash must not fall back")),
+        self.assertRaisesRegex(ValueError, "bidirectional_mask"),
+    ):
+      op.apply_attention(q, q, q, None, None, None, MODEL_MODE_TRAIN, bidirectional_mask=bidir)
+
+    full_op = self._make_op("flash", attention_type=AttentionType.FULL, sliding_window_size=None)
+    self._attach_fake_tpu_mesh(full_op)
+    with (
+        mock.patch.object(full_op, "_splash_blocks", side_effect=RuntimeError("reached_splash")),
+        self.assertRaisesRegex(RuntimeError, "reached_splash"),
+    ):
+      full_op.apply_attention(q, q, q, None, None, None, MODEL_MODE_TRAIN, bidirectional_mask=bidir)
+
+  def test_local_sliding_clamps_bidirectional_image_block_lower_bound(self):
+    q = jnp.zeros((1, 5, 2, 8), dtype=jnp.float32)
+    # Image block spans [1, 2, 3, 4]; with window=2, clamped q=4 sees {3, 4}.
+    bidir = jnp.array([[False, True, True, True, True]])
+    for decoder_block in (DecoderBlockType.GEMMA4, DecoderBlockType.GEMMA3):
+      with self.subTest(decoder_block=decoder_block.value):
+        op = self._make_op("dot_product", decoder_block=decoder_block.value, sliding_window_size=2, max_target_length=6)
+        mask = op.generate_attention_mask(q, q, None, MODEL_MODE_TRAIN, bidirectional_mask=bidir)
+        allowed = np.asarray(mask[0, 0, 0] == 0.0)
+        self.assertFalse(allowed[4, 1])
+        self.assertFalse(allowed[4, 2])
+        self.assertTrue(allowed[4, 3])
+        self.assertTrue(allowed[4, 4])
+        # Bidirectional forward edge within the image block remains allowed.
+        self.assertTrue(allowed[1, 4])
+
+    gemma_op = self._make_op(
+        "dot_product", decoder_block=DecoderBlockType.GEMMA4.value, sliding_window_size=4, max_target_length=6
+    )
+    seg_ids = jnp.asarray([[1, 1, 2, 2, 0]], dtype=jnp.int32)
+    seg_mask = gemma_op.generate_attention_mask(q, q, seg_ids, MODEL_MODE_TRAIN, bidirectional_mask=bidir)
+    seg_allowed = np.asarray(seg_mask[0, 0, 0] == 0.0)
+    self.assertFalse(seg_allowed[1, 2])
+    self.assertFalse(seg_allowed[2, 1])
+    self.assertFalse(seg_allowed[3, 4])
+    self.assertTrue(seg_allowed[2, 3])
+    self.assertTrue(seg_allowed[3, 2])
+
+    positions = jnp.arange(5, dtype=jnp.int32)[None, :]
+    with (
+        mock.patch.object(gemma_op, "_load_balanced_context_parallel", return_value=True),
+        self.assertRaisesRegex(ValueError, "load-balanced context parallelism"),
+    ):
+      gemma_op.generate_attention_mask(
+          q,
+          q,
+          None,
+          MODEL_MODE_TRAIN,
+          segment_positions=positions,
+          bidirectional_mask=bidir,
+          sequence_load_balanced=True,
+      )
+
+    full_op = self._make_op(
+        "dot_product", attention_type=AttentionType.FULL, sliding_window_size=None, max_target_length=6
+    )
+    self.assertIsNone(full_op.generate_attention_mask(q, q, None, MODEL_MODE_TRAIN, bidirectional_mask=bidir))
 
 
 if __name__ == "__main__":

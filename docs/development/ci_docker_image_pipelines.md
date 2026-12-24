@@ -48,6 +48,11 @@ run, then runs the CI test suite against that tag and, on success, adds the tag
 **Re-run failed jobs** reuses the already-built `<image>:<run_id>` without
 rebuilding.
 
+The TPU pipeline also dispatches `run_smoke_tests.yml` for
+`maxtext_jax_nightly:<run_id>` as a separate workflow run, so a JAX nightly
+failure doesn't fail the pipeline. It runs the full-size Qwen3-4B pre-training
+test and tags the image `verified-smoke-<run_id>` or `failed-smoke-<run_id>`.
+
 ## Cached dependencies-only images
 
 For **stable** TPU and GPU builds, `build_and_push_docker_image.yml` separates

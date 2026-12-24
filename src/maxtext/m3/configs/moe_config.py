@@ -50,6 +50,7 @@ _UNSUPPORTED_BOOL_OFF_MOE_FIELDS: tuple[str, ...] = (
     "moe_pin_sparse_core_fsdp_all_gathers",
     "moe_pin_sparse_core_fsdp_all_gathers_fwd_only",
     "moe_quantize_token_all_gather",
+    "moe_quantize_a2a_pack_scales",
     "moe_accumulate_chunk_wgrad",
     "moe_accumulate_wi_dlhs",
     "moe_gmm_v2_dlhs_transpose_rhs",
@@ -281,6 +282,7 @@ class MoEConfig(BaseModel):
       "ragged_buffer_factor",
       "moe_dropless_buffer_factor",
       "use_ragged_sort",
+      "moe_bwd_wgrad_overlap",
   )
 
   kernel: MoEKernel | None = Field(
@@ -315,6 +317,10 @@ class MoEConfig(BaseModel):
       ),
   )
   use_ragged_sort: bool = Field(False, description="SparseCore ragged sort in the permute path (sharded kernels only).")
+  bwd_wgrad_overlap: bool = Field(
+      False,
+      description="Tie routed-expert dx and dw cotangents in backward so FSDP wgrad reduce-scatter overlaps earlier.",
+  )
 
   @field_validator("capacity_factor", "ragged_buffer_factor", "dropless_buffer_factor", mode="before")
   @classmethod
@@ -325,6 +331,7 @@ class MoEConfig(BaseModel):
 
   @model_validator(mode="after")
   def _validate_combinations(self) -> "MoEConfig":
+    """Validates cross-field MoE configuration invariants."""
     if self.dropless_buffer_factor:
       if self.capacity_factor is not None:
         raise ValueError("capacity_factor and a positive dropless_buffer_factor cannot both be set.")
@@ -332,13 +339,17 @@ class MoEConfig(BaseModel):
         raise ValueError("ragged_buffer_factor and a positive dropless_buffer_factor cannot both be set.")
     if self.use_ragged_sort and self.kernel in ("ragged_dot", "dense"):
       raise ValueError(f"use_ragged_sort=True requires a sharded kernel (gmm_v2 or tokamax); got kernel={self.kernel!r}.")
+    if self.bwd_wgrad_overlap and self.kernel == "dense":
+      raise ValueError("bwd_wgrad_overlap=True requires a non-dense kernel (sparse_matmul=True).")
     return self
 
   @classmethod
   def from_pyconfig(cls, config: Any) -> "MoEConfig":
     """Reads the legacy `base.yml` MoE settings off a `MaxTextConfig` / `HyperParameters` (or a legacy family config).
 
-    `config` must carry all eight fields in `PYCONFIG_FIELDS`; none has a fallback here.
+    `config` must carry the eight core kernel/buffer/sort fields (`sparse_matmul`, `megablox`, `use_tokamax_gmm`,
+    `use_gmm_v2`, `capacity_factor`, `ragged_buffer_factor`, `moe_dropless_buffer_factor`, `use_ragged_sort`); optional
+    m3 optimization flags default to their inactive values when omitted on partial legacy stubs.
 
     The four kernel booleans map to `kernel` through `resolve_moe_kernel`; legacy Megablox (None) is refused by the
     callers that must refuse it (the `from_pyconfig` bridge, the `moe_from_config` validation) before calling this.
@@ -365,4 +376,5 @@ class MoEConfig(BaseModel):
         ragged_buffer_factor=_factor(config.ragged_buffer_factor, off_below_zero=True),
         dropless_buffer_factor=_factor(config.moe_dropless_buffer_factor, off_below_zero=False),
         use_ragged_sort=bool(config.use_ragged_sort),
+        bwd_wgrad_overlap=bool(getattr(config, "moe_bwd_wgrad_overlap", False)),
     )

@@ -654,6 +654,7 @@ def test_analyze_code_changes_opened_gates_until_skip_label_removed(
         ".github/workflows/gemini_investigate.yml",
         ".github/workflows/gemini_review.yml",
         ".github/workflows/require_checklist.yml",
+        ".github/workflows/rerun_ci_on_infra_failure.yml",
         ".github/workflows/stale_pr_cleanup.yml",
     ],
 )

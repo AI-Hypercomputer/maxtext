@@ -655,10 +655,10 @@ class Quantization(BaseModel):
       False,
       description="fp8_full only: quantize GMM activations and backward cotangents with one per-tensor scale instead"
       " of one scale per token row (Qwix QtRule.disable_channelwise_axes). With a dynamic"
-      " bwd_quantization_calibration_method (e.g. absmax), per-row cotangent scales keep the wi_0/wi_1 DLHS"
-      " gradients from being accumulated inside gmm_v2 (moe_accumulate_wi_dlhs) and add a per-row rescale of"
-      " the weight-gradient cotangent; per-tensor scales remove both. Numerics change (coarser cotangent"
-      " scaling): gate on a real-data loss comparison.",
+      " bwd_quantization_calibration_method (e.g. absmax), per-row cotangent scales add a per-row rescale of"
+      " the weight-gradient cotangent (and fall back to unfused DLHS wi_0/wi_1 scaling/addition when upstream"
+      " Tokamax gmm_v2 lacks per-row lhs_scale support); per-tensor scales remove that rescale. Numerics change"
+      " (coarser cotangent scaling): gate on a real-data loss comparison.",
   )
   use_manual_quantization: bool = Field(
       False,
@@ -1968,8 +1968,8 @@ class MoEGeneral(BaseModel):
       description=(
           "Route the routed-MoE wi_1 GMM input through the wi_0 GMM so that in the backward pass the wi_1 DLHS"
           " is accumulated in place into the wi_0 DLHS (gmm_v2 partial_sum) instead of summed by a separate add."
-          " Also folds per-tensor DLHS scales into the gmm_v2 kernel for all MoE GMMs. Requires"
-          " use_tokamax_gmm=True, use_gmm_v2=True and prefuse_moe_weights=False."
+          " Also folds per-tensor (and, when upstream Tokamax supports it, per-row) DLHS scales into the gmm_v2"
+          " kernel for all MoE GMMs. Requires use_tokamax_gmm=True, use_gmm_v2=True and prefuse_moe_weights=False."
       ),
   )
   moe_flat_fsdp_weights: bool = Field(
@@ -2236,10 +2236,11 @@ class MoEGeneral(BaseModel):
           "Quantization method for the Token Combine backward collective (leg 3): the EP all-gather with"
           " use_ring_of_experts=True, the EP ragged all-to-all otherwise. '' = unquantized BF16; 'rowwise' = dynamic"
           " FP8 scale per token; 'fixed,<bound>' = static per-tensor scale bound/qmax, values beyond +-bound saturate"
-          " (e.g. 'fixed,1.0', 'fixed,57344'). Each takes an optional '@e4m3' / '@e5m2' suffix (default E5M2)."
-          " With enable_batch_split=True and use_ring_of_experts=False, the ragged wire carries unweighted output"
-          " cotangents (g_out) rather than w * g_out, so a static 'fixed,<bound>' tuned on the regular path clips"
-          " different values."
+          " (e.g. 'fixed,1.0', 'fixed,57344'); with use_ring_of_experts=False also 'block,<size>' (dynamic f32 absmax"
+          " scale per token and run of <size> contiguous features). Each takes an optional '@e4m3' / '@e5m2' suffix"
+          " (default E5M2). With enable_batch_split=True and use_ring_of_experts=False, the ragged wire carries"
+          " unweighted output cotangents (g_out) rather than w * g_out, so a static 'fixed,<bound>' tuned on the"
+          " regular path clips different values."
       ),
   )
   moe_quantize_dispatch_fwd_method: str = Field(
@@ -2248,8 +2249,9 @@ class MoEGeneral(BaseModel):
           "Quantization of the Token Dispatch forward EP collective (leg 1, dequantized after the collective on"
           " EP ragged all-to-all or ring EP all-gather; kept deferred as Fp8SteTokens through 1-byte SparseCore"
           " ragged_gather into fused wi GMM when moe_fp8_native_fwd=True on ring): '' = unquantized;"
-          " '<scaling>[@e4m3|@e5m2]' (default E4M3) with scaling 'rowwise' or 'fixed,<bound>' (ring supports"
-          " 'rowwise' and 'rowwise@e4m3' only)."
+          " '<scaling>[@e4m3|@e5m2]' (default E4M3) with scaling 'rowwise', 'block,<size>' (ragged all-to-all only;"
+          " dynamic f32 absmax scale per token and run of <size> contiguous features; requires feature dim divisible"
+          " by <size>), or 'fixed,<bound>' (ring supports 'rowwise' and 'rowwise@e4m3' only)."
       ),
   )
   moe_quantize_combine_fwd_method: str = Field(
@@ -2257,18 +2259,30 @@ class MoEGeneral(BaseModel):
       description=(
           "Quantization of the Token Combine forward EP collective (leg 2: dequantized EP ragged all-to-all when"
           " use_ring_of_experts=False, or FP8 all-to-all + f32 sum replacing reduce-scatter when"
-          " use_ring_of_experts=True): '' = unquantized; '<scaling>[@e4m3|@e5m2]' (default E4M3; ring supports"
-          " 'rowwise' and 'rowwise@e4m3' only). With enable_batch_split=True and use_ring_of_experts=False, the"
-          " ragged wire carries router-weighted tokens (w * h) rather than unweighted h, so a static 'fixed,<bound>'"
-          " tuned on the regular path clips different values."
+          " use_ring_of_experts=True): '' = unquantized; '<scaling>[@e4m3|@e5m2]' (default E4M3) with scaling"
+          " 'rowwise', 'block,<size>' (ragged all-to-all only; dynamic f32 absmax scale per token and run of"
+          " <size> contiguous features; requires feature shard dim divisible by <size>), or 'fixed,<bound>' (ring"
+          " supports 'rowwise' and 'rowwise@e4m3' only). With enable_batch_split=True and"
+          " use_ring_of_experts=False, the ragged wire carries router-weighted tokens (w * h) rather than unweighted"
+          " h, so a static 'fixed,<bound>' tuned on the regular path clips different values."
       ),
   )
   moe_quantize_dispatch_bwd_method: str = Field(
       "",
       description=(
           "Quantization of the Token Dispatch backward EP ragged all-to-all (leg 4, use_ring_of_experts=False):"
-          " '', 'rowwise' or 'fixed,<bound>' (static scale bound/qmax, values beyond +-bound saturate), with an"
-          " optional '@e4m3' / '@e5m2' suffix (default E5M2)."
+          " '', 'rowwise', 'block,<size>' (dynamic f32 absmax scale per token and run of <size> contiguous features),"
+          " or 'fixed,<bound>' (static scale bound/qmax, values beyond +-bound saturate), each with an optional"
+          " '@e4m3' / '@e5m2' suffix (default E5M2)."
+      ),
+  )
+  moe_quantize_a2a_pack_scales: bool = Field(
+      False,
+      description=(
+          "When True, packs FP8 values and f32 scales for quantized EP ragged all-to-all legs into a single uint8"
+          " collective [rows, H + 4 * nb] instead of sending a separate f32 scale collective. Defaults to False because"
+          " a separate f32 [rows, nb] collective avoids bitcast/pad HBM round-trips on TPU while keeping the same"
+          " 512 B lane-tile width per row for nb <= 128."
       ),
   )
   ragged_sort_use_single_sparsecore: bool = Field(
@@ -2347,6 +2361,20 @@ class MoEGeneral(BaseModel):
           "With moe_tc_ragged_sort: keep only this shard's [start, start + cap) window of the sorted slots (so the "
           "combine metadata sorts cap instead of N * topk slots), skip the unused inverse permutation, use uint32 "
           "bit-packed sorts, and gather buffer row weights with unique_indices=True (no backward scatter-sort)."
+      ),
+  )
+  moe_bwd_wgrad_overlap: bool = Field(
+      False,
+      description="Fence m3 MoE dx with expert wgrads in backward to overlap FSDP weight-gradient reduce-scatter.",
+  )
+  moe_r2a_tc_sort: bool = Field(
+      False,
+      description=(
+          "With use_ragged_sort and expert parallelism over ragged all-to-all (not ring of experts): sort and unsort"
+          " the received rows with the TensorCore ragged kernels, reading/writing the all-to-all operands in the"
+          " (rows, emb // 128, 128) layout so the full-capacity relayout copies and the capacity-sized tail select"
+          " are skipped. Uses moe_tc_ragged_flatten_block_size (defaulting 0 to 256) on the 2D GMM path."
+          " Requires emb % 1024 == 0 and tensor parallelism == 1 on TPU; otherwise falls back to SparseCore sort."
       ),
   )
   moe_use_direct_token_gather: bool = Field(
@@ -4690,7 +4718,51 @@ class GrainDataset(BaseModel):
           "filesystem with metadata caching, such as GCSFUSE."
       ),
   )
+  grain_train_file_manifest_path: PathStr = Field(
+      "",
+      description=(
+          "Optional JSON manifest mapping training ArrayRecord shard paths to record counts; startup resolves "
+          "patterns against it without listing or opening shards."
+      ),
+  )
+  grain_eval_file_manifest_path: PathStr = Field(
+      "", description="Optional JSON manifest mapping eval ArrayRecord shard paths to record counts."
+  )
+  grain_write_file_manifest: bool = Field(
+      False,
+      description=(
+          "If True and grain_train_file_manifest_path or grain_eval_file_manifest_path does not exist yet, count "
+          "shards normally and write the resolved {shard_path: num_records} JSON manifest from loading host 0 for "
+          "reuse in subsequent runs. Existing manifest files are kept unchanged and never overwritten."
+      ),
+  )
   grain_shuffle_buffer_size: int = Field(100, description="Shuffle buffer size when using Parquet or TFRecord.")
+
+  @model_validator(mode="after")
+  def validate_grain_file_manifest(self) -> "GrainDataset":
+    """Validates ArrayRecord file manifest config fields."""
+    has_manifest_path = bool(self.grain_train_file_manifest_path or self.grain_eval_file_manifest_path)
+    if has_manifest_path and self.grain_file_type != "arrayrecord":
+      raise ValueError(
+          "grain_train_file_manifest_path and grain_eval_file_manifest_path only support "
+          f"grain_file_type='arrayrecord', got {self.grain_file_type!r}."
+      )
+    if self.grain_write_file_manifest:
+      if not has_manifest_path:
+        raise ValueError(
+            "grain_write_file_manifest=True requires grain_train_file_manifest_path or "
+            "grain_eval_file_manifest_path to be set."
+        )
+      if (
+          self.grain_train_file_manifest_path
+          and self.grain_eval_file_manifest_path
+          and self.grain_train_file_manifest_path == self.grain_eval_file_manifest_path
+      ):
+        raise ValueError(
+            "grain_write_file_manifest=True requires distinct grain_train_file_manifest_path and "
+            "grain_eval_file_manifest_path when both are configured."
+        )
+    return self
 
 
 class MMapDataset(BaseModel):
@@ -7022,6 +7094,49 @@ def validate_te_dsa(cfg) -> None:
     raise ValueError(f"`te_dsa_sparse_kl=True` requires `indexer_topk=512` (TE's sparse KL), got {cfg.indexer_topk}.")
 
 
+def validate_deepseek4_packing(cfg) -> None:
+  """Rejects unsupported packed configurations for DeepSeek-V4."""
+  if cfg.decoder_block != DecoderBlockType.DEEPSEEK4:
+    return
+  # RLConfig omits MMapDataset; MaxTextConfig omits RLDataset.
+  is_mmap_packed = (
+      cfg.dataset_type == DatasetType.GRAIN
+      and cfg.grain_file_type in ("mmap", "mmap_npy")
+      and bool(getattr(cfg, "reset_attention_mask", False))
+  )
+  is_rl_packed = getattr(cfg, "max_seq_tokens_per_device", 0) > 0
+  # `create_data_iterator` asserts `config.packing` for all `c4_mlperf` configs (even when stream-chunked).
+  is_c4_mlperf = cfg.dataset_type == DatasetType.C4MLPERF
+  reasons = []
+  disable = []
+  if cfg.packing:
+    reasons.append("packing=True")
+    disable.append("packing=False")
+  if is_mmap_packed:
+    reasons.append("grain_file_type in ('mmap', 'mmap_npy') with reset_attention_mask=True")
+    disable.append("reset_attention_mask=False")
+  if is_rl_packed:
+    reasons.append("max_seq_tokens_per_device > 0")
+    disable.append("max_seq_tokens_per_device=0")
+  if is_c4_mlperf:
+    reasons.append("dataset_type='c4_mlperf'")
+    disable.append("dataset_type='tfds'")
+  if not reasons:
+    return
+  if cfg.use_te_dsa:
+    if not cfg.packing:
+      raise ValueError(
+          f"deepseek4 with use_te_dsa=True and {', '.join(reasons)} requires "
+          "packing=True (with override_model_config=True)."
+      )
+    return
+  # Unaligned packed document offsets shift CSA/HCA compression blocks and
+  # RoPE positions on the XLA path.
+  raise ValueError(
+      f"deepseek4 does not support packed sequences yet: set {', '.join(disable)} (or enable use_te_dsa=True on GPU)."
+  )
+
+
 def validate_deepseek41(cfg) -> None:
   """Checks the DeepSeek-V4.1 layer layout the decoder relies on (see `maxtext.models.deepseek41`).
 
@@ -7789,39 +7904,45 @@ def plan_constant_global_batch(
 # FP8 quantization methods of the MoE EP ragged all-to-all (`moe_quantize_*_method`), parsed once for the config
 # validation below and for layers/moe.py.
 A2A_QUANT_FORMATS = ("e4m3", "e5m2")
-A2A_QUANT_SUPPORTED = "'', 'rowwise[@e4m3|@e5m2]', 'fixed,<bound>[@e4m3|@e5m2]'"
+A2A_QUANT_SUPPORTED = "'', 'rowwise[@e4m3|@e5m2]', 'block,<size>[@e4m3|@e5m2]', 'fixed,<bound>[@e4m3|@e5m2]'"
+_ROE_COMBINE_BWD_SUPPORTED = "'', 'rowwise[@e4m3|@e5m2]', 'fixed,<bound>[@e4m3|@e5m2]'"
 
 
 class A2aQuantMethodNotImplementedError(ValueError):
   """A scaling the EP ragged all-to-all does not implement."""
 
 
-def parse_a2a_quant_method(method: str) -> tuple[str, float | None, str | None]:
-  """Parses a non-empty method `<scaling>[,<bound>][@<format>]`.
+def parse_a2a_quant_method(method: str) -> tuple[str, float | int | None, str | None]:
+  """Parses a non-empty method `<scaling>[,<arg>][@<format>]`.
 
   Args:
-    method: 'rowwise' or 'fixed,<bound>' (a positive finite bound), with an optional '@e4m3' / '@e5m2' suffix.
+    method: 'rowwise', 'block,<size>' (a positive base-10 integer block size), or 'fixed,<bound>' (a positive finite
+      bound), each with an optional '@e4m3' / '@e5m2' suffix.
 
   Returns:
-    (scaling, bound, fmt): 'rowwise' or 'fixed'; the 'fixed' bound, else None; and 'e4m3' / 'e5m2', or None when
-    '@<format>' is omitted.
+    (scaling, param, fmt): 'rowwise', 'block', or 'fixed'; the integer block size for 'block', the float bound for
+    'fixed', else None; and 'e4m3' / 'e5m2', or None when '@<format>' is omitted.
 
   Raises:
-    A2aQuantMethodNotImplementedError: For 'tensor' and 'block<n>' scalings.
+    A2aQuantMethodNotImplementedError: For 'tensor' scaling.
     ValueError: For any other method.
   """
   name, sep, fmt = method.partition("@")
-  scaling, comma, bound = name.partition(",")
-  if scaling == "tensor" or scaling.startswith("block"):
+  scaling, comma, arg = name.partition(",")
+  if scaling == "tensor":
     raise A2aQuantMethodNotImplementedError(
         f"{method!r}: scaling {scaling!r} is not implemented. Supported: {A2A_QUANT_SUPPORTED}."
     )
   if not sep or fmt in A2A_QUANT_FORMATS:
     if name == "rowwise":
       return name, None, fmt or None
+    if scaling == "block" and comma and arg.isascii() and arg.isdigit():
+      block_size = int(arg)
+      if block_size > 0:
+        return scaling, block_size, fmt or None
     if scaling == "fixed" and comma:
       try:
-        value = float(bound)
+        value = float(arg)
       except ValueError:
         value = None
       if value is not None and math.isfinite(value) and value > 0:
@@ -8898,15 +9019,32 @@ class MaxTextConfig(
     if self.ragged_buffer_factor <= 0:
       raise ValueError("moe_tc_ragged_sort=True requires ragged_buffer_factor > 0.0.")
     if self.moe_tc_ragged_3d_gmm:
-      if not (self.use_tokamax_gmm and self.use_gmm_v2):
-        raise ValueError("moe_tc_ragged_3d_gmm=True requires use_tokamax_gmm=True and use_gmm_v2=True.")
-      unsupported = ["mlp_bias"] if self.mlp_bias else []
-      if self.ici_tensor_parallelism > 1 or self.dcn_tensor_parallelism > 1:
-        unsupported.append("tensor parallelism")
-      if self.num_moe_emb_chunks > 0:
-        unsupported.append("num_moe_emb_chunks > 0")
-      if unsupported:
-        raise ValueError(f"moe_tc_ragged_3d_gmm=True does not support: {', '.join(unsupported)}.")
+      self._validate_moe_tc_ragged_3d_gmm()
+
+  def _validate_moe_tc_ragged_3d_gmm(self):
+    """Validates common prerequisites for keeping the TC-sorted token buffer in 3D for gmm_v2."""
+    if not (self.use_tokamax_gmm and self.use_gmm_v2):
+      raise ValueError("moe_tc_ragged_3d_gmm=True requires use_tokamax_gmm=True and use_gmm_v2=True.")
+    unsupported = ["mlp_bias"] if self.mlp_bias else []
+    if self.ici_tensor_parallelism > 1 or self.dcn_tensor_parallelism > 1:
+      unsupported.append("tensor parallelism")
+    if self.num_moe_emb_chunks > 0:
+      unsupported.append("num_moe_emb_chunks > 0")
+    if unsupported:
+      raise ValueError(f"moe_tc_ragged_3d_gmm=True does not support: {', '.join(unsupported)}.")
+
+  def validate_moe_r2a_tc_sort(self):
+    """Validates that moe_r2a_tc_sort is paired with ragged all-to-all and ragged sort."""
+    if not self.moe_r2a_tc_sort:
+      return
+    if not self.use_ragged_sort:
+      raise ValueError("moe_r2a_tc_sort=True requires use_ragged_sort=True.")
+    if self.use_ring_of_experts:
+      raise ValueError("moe_r2a_tc_sort=True requires use_ring_of_experts=False.")
+    if self.use_te_grouped_gemm:
+      raise ValueError("moe_r2a_tc_sort=True is not supported with use_te_grouped_gemm=True.")
+    if self.moe_tc_ragged_3d_gmm:
+      self._validate_moe_tc_ragged_3d_gmm()
 
   def validate_moe_tc_routing_offload_free(self):
     """Validates that moe_tc_routing_offload_free is used where `RoutedMoE.permute` applies it."""
@@ -9501,7 +9639,7 @@ class MaxTextConfig(
       except ValueError as e:
         raise ValueError(
             f"Unsupported moe_quantize_combine_bwd_method: '{method}' with use_ring_of_experts=True. "
-            f"Supported options: {A2A_QUANT_SUPPORTED}."
+            f"Supported options: {_ROE_COMBINE_BWD_SUPPORTED}."
         ) from e
       MaxTextConfig._warn_fixed_bwd_with_manual_gradient_accumulation(  # pylint: disable=protected-access
           self, {"moe_quantize_combine_bwd_method": method}
@@ -9521,10 +9659,15 @@ class MaxTextConfig(
       )
 
   @staticmethod
-  def _validate_a2a_quant_method(knob: str, method: str):
-    """Validates one EP ragged all-to-all quantization method, on any leg, with the parser layers/moe.py uses."""
+  def _validate_a2a_quant_method(knob: str, method: str) -> tuple[str, float | int | None]:
+    """Validates one EP ragged all-to-all quantization method, on any leg, with the parser layers/moe.py uses.
+
+    Returns:
+      (scaling, param): ('rowwise', None), ('block', block_size), or ('fixed', bound).
+    """
     try:
-      parse_a2a_quant_method(method)
+      scaling, param, _ = parse_a2a_quant_method(method)
+      return scaling, param
     except A2aQuantMethodNotImplementedError as e:
       raise ValueError(
           f"{knob}={method!r} is not implemented on the EP ragged all-to-all. Supported: {A2A_QUANT_SUPPORTED}."
@@ -9536,6 +9679,11 @@ class MaxTextConfig(
 
   def validate_moe_quantize_a2a_methods(self):
     """Validates per-leg FP8 collective quantization knobs on EP ragged all-to-all and ring-of-experts."""
+    if self.moe_quantize_a2a_pack_scales and self.use_ring_of_experts:
+      raise ValueError(
+          "moe_quantize_a2a_pack_scales=True applies only to the EP ragged all-to-all and requires"
+          " use_ring_of_experts=False."
+      )
     if self.use_ring_of_experts:
       if self.moe_quantize_dispatch_bwd_method:
         raise ValueError(
@@ -9576,6 +9724,11 @@ class MaxTextConfig(
       MoEGeneral._reject_unless(", ".join(f"{k}={v!r}" for k, v in ring_fwd_knobs.items()), reqs)
       return
 
+    if self.moe_quantize_a2a_pack_scales and (self.enable_batch_split or self.use_batch_split_schedule):
+      raise ValueError(
+          "moe_quantize_a2a_pack_scales=True is not supported with enable_batch_split=True or"
+          " use_batch_split_schedule=True."
+      )
     a2a_knobs = {
         name: getattr(self, name)
         for name in (
@@ -9588,8 +9741,35 @@ class MaxTextConfig(
     }
     if not a2a_knobs:
       return
+    # Feature dim of each wire: dispatch sends full expert-input rows, combine sends the tensor-parallel shard of them.
+    expert_input_dim = self.moe_expert_input_dim if self.moe_expert_input_dim > 0 else self.emb_dim
+    if self.custom_mesh_and_rule is CustomRule.TP_AS_EP:
+      tp = 1
+    elif self.ici_tensor_parallelism == 0 or self.dcn_tensor_parallelism == 0:
+      tp = 0
+    else:
+      tp = _resolve_mesh_axes_size(self, ("tensor",))
     for knob, method in a2a_knobs.items():
-      MaxTextConfig._validate_a2a_quant_method(knob, method)
+      scaling, param = MaxTextConfig._validate_a2a_quant_method(knob, method)
+      if scaling == "block":
+        if self.enable_batch_split or self.use_batch_split_schedule:
+          raise ValueError(
+              f"{knob}={method!r} is not supported with enable_batch_split=True or use_batch_split_schedule=True."
+          )
+        assert isinstance(param, int)
+        block_size = param
+        if "dispatch" in knob:
+          features = expert_input_dim
+        elif expert_input_dim is None or tp <= 0 or expert_input_dim % tp != 0:
+          features = None
+        else:
+          features = expert_input_dim // tp
+        if features is None or features % block_size != 0:
+          raise ValueError(
+              f"{knob}={method!r} needs the ragged all-to-all feature dim divisible by {block_size}, got {features}"
+              f" (expert input dim {expert_input_dim}"
+              f"{'' if 'dispatch' in knob else f' / tensor parallelism {tp}'})."
+          )
     # The wire is dequantized right after the collective, so any gmm backend consumes it; te_moe_block has its own EP
     # path that never reaches these collectives.
     requirements = {
@@ -11212,6 +11392,7 @@ class MaxTextConfig(
       validate_te_dsa(self)
     elif self.te_dsa_sparse_kl:
       raise ValueError("`te_dsa_sparse_kl=True` requires `use_te_dsa=True`.")
+    validate_deepseek4_packing(self)
     if self.te_mhc and self.hardware not in ("gpu", "gpu_multiprocess"):
       raise ValueError("`te_mhc=True` requires NVIDIA GPU hardware.")
     if self.mla_qk_head_chunk_size > 0:
@@ -11635,6 +11816,7 @@ class MaxTextConfig(
       self.validate_moe_dropless_fallback()
       self.validate_moe_log_max_load_ratio()
       self.validate_moe_tc_ragged_sort()
+      self.validate_moe_r2a_tc_sort()
     self.validate_moe_exclude_padding_from_routing()
     _validate_moe_unsliced_prefused_wi(self)
     self.validate_num_moe_emb_chunks()
@@ -13289,6 +13471,11 @@ class RLConfig(
     _validate_distill_remat_and_features(self)
     _validate_offline_grpo(self)
     _validate_distill_fused_lm_head(self)
+    if self.use_te_dsa:
+      validate_te_dsa(self)
+    elif self.te_dsa_sparse_kl:
+      raise ValueError("`te_dsa_sparse_kl=True` requires `use_te_dsa=True`.")
+    validate_deepseek4_packing(self)
     MaxTextConfig._apply_dense_grad_reduce(self, require_rule=False)  # pylint: disable=protected-access
     MaxTextConfig._validate_moe_wo_fsdp_on_mlp(self, require_rule=False)  # pylint: disable=protected-access
     _resolve_prune_shared_indexers(self)

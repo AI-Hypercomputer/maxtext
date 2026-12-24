@@ -425,10 +425,12 @@ EXCLUDED_FILES=(
   '^\.github/ISSUE_TEMPLATE/'
   '\.github/workflows/update_changelog.yml$'
   '^\.github/workflows/ci_pulse_publish\.yml$'
+  '^\.github/workflows/ci_pulse_test_results\.yml$'
   '^\.github/workflows/check_docs_build\.yml$'
   '^\.github/workflows/docs_link_check\.yml$'
   '^\.github/workflows/gemini_.*\.yml$'
   '^\.github/workflows/require_checklist\.yml$'
+  '^\.github/workflows/rerun_ci_on_infra_failure\.yml$'
   '^\.github/workflows/stale_pr_cleanup\.yml$'
   '^\.github/scripts/'
   '^tools/'
@@ -451,7 +453,7 @@ while IFS= read -r file; do
   fi
 
   # Pathways workflow changes
-  if matches_pattern "$file" "\.github/workflows/run_pathways_tests.yml$"; then
+  if matches_pattern "$file" "^\.github/workflows/run_pathways_tests\.yml$|^\.github/scripts/(extract_pathways\.py|start_pathways_daemons\.sh)$"; then
     echo "Pathways workflow changed, enabling all pathways tests."
     enable_flags run_tests run_pathways_tests
     matched=true

@@ -936,6 +936,7 @@ class Qwen3VLDecoder(Qwen3Decoder):
       sharding: Optional[Sharding] = None,
   ):
     cfg = Qwen3VLConfig.from_config(config)
+    self.vl_config = cfg
     super().__init__(cfg, mesh, rngs=rngs, layer_cls=Qwen3VLDecoderLayer, sharding=sharding)
 
   def __call__(
@@ -947,21 +948,43 @@ class Qwen3VLDecoder(Qwen3Decoder):
       deepstack_visual_embeds: Optional[Sequence[jax.Array]] = None,
       multimodal_input: Optional[MultimodalInput] = None,
       deterministic: bool = False,
+      deepstack_video_embeds: Optional[Sequence[jax.Array]] = None,
   ) -> tuple[jax.Array, jax.Array]:
     y = shared_embedding(decoder_input_tokens)
-    visual_mask = None
+    image_mask = None
+    video_mask = None
     if multimodal_input is not None and multimodal_input.image_embeddings is not None:
-      image_pad_token_id = 151655
-      visual_mask = decoder_input_tokens == image_pad_token_id
+      if multimodal_input.video_embeddings is None:
+        image_mask = (decoder_input_tokens == self.vl_config.image_token_id) | (
+            decoder_input_tokens == self.vl_config.video_token_id
+        )
+      else:
+        image_mask = decoder_input_tokens == self.vl_config.image_token_id
       if multimodal_input.image_masks is not None:
         valid_count = multimodal_input.image_masks.sum(axis=1, keepdims=True)
-        visual_mask = visual_mask & (jnp.cumsum(visual_mask, axis=1) <= valid_count)
+        image_mask = image_mask & (jnp.cumsum(image_mask, axis=1) <= valid_count)
       y = merge_multimodal_embeddings(
           text_embeddings=y,
           multimodal_embeddings=multimodal_input.image_embeddings,
-          mask=visual_mask,
+          mask=image_mask,
           feature_mask=multimodal_input.image_masks,
       )
+    if multimodal_input is not None and multimodal_input.video_embeddings is not None:
+      video_mask = decoder_input_tokens == self.vl_config.video_token_id
+      if multimodal_input.video_masks is not None:
+        valid_count = multimodal_input.video_masks.sum(axis=1, keepdims=True)
+        video_mask = video_mask & (jnp.cumsum(video_mask, axis=1) <= valid_count)
+      y = merge_multimodal_embeddings(
+          text_embeddings=y,
+          multimodal_embeddings=multimodal_input.video_embeddings,
+          mask=video_mask,
+          feature_mask=multimodal_input.video_masks,
+      )
+
+    image_deepstack = deepstack_visual_embeds if image_mask is not None else None
+    video_deepstack = deepstack_video_embeds
+    if video_deepstack is None and image_mask is None and video_mask is not None:
+      video_deepstack = deepstack_visual_embeds
 
     call_layer = getattr(self.layers, "call_layer", None)
     layers_iter = self.layers if hasattr(self.layers, "__iter__") else self.layers.layers
@@ -981,12 +1004,18 @@ class Qwen3VLDecoder(Qwen3Decoder):
             decoder_positions=decoder_positions,
             deterministic=deterministic,
         )
-      if deepstack_visual_embeds is not None and lyr < len(deepstack_visual_embeds):
-        feat = deepstack_visual_embeds[lyr]
+      if image_deepstack is not None and lyr < len(image_deepstack):
+        feat = image_deepstack[lyr]
         if feat is not None and multimodal_input is not None and multimodal_input.image_masks is not None:
           feat = _compact_visual_features(feat, multimodal_input.image_masks)
-        if visual_mask is not None and feat is not None:
-          y = deepstack_process(y, visual_mask, feat)
+        if image_mask is not None and feat is not None:
+          y = deepstack_process(y, image_mask, feat)
+      if video_deepstack is not None and lyr < len(video_deepstack):
+        feat = video_deepstack[lyr]
+        if feat is not None and multimodal_input is not None and multimodal_input.video_masks is not None:
+          feat = _compact_visual_features(feat, multimodal_input.video_masks)
+        if video_mask is not None and feat is not None:
+          y = deepstack_process(y, video_mask, feat)
 
     logits = self.apply_output_head(shared_embedding, y, deterministic=deterministic)
     return logits, y
@@ -1091,6 +1120,13 @@ class Qwen3VLModel(nnx.Module):
         deterministic=deterministic,
     )
 
+  def _downsample_visual_mask(self, mask: Optional[jax.Array], batch_size: int) -> Optional[jax.Array]:
+    if mask is None:
+      return None
+    patch_elements = self.vl_config.vision_temporal_patch_size * self.vl_config.vision_patch_size**2
+    patch_mask = mask.reshape(batch_size, -1, patch_elements).any(axis=-1)
+    return patch_mask.reshape(batch_size, -1, self.vl_config.vision_spatial_merge_size**2).any(axis=-1)
+
   def __call__(
       self,
       decoder_input_tokens: jax.Array,
@@ -1098,6 +1134,8 @@ class Qwen3VLModel(nnx.Module):
       decoder_segment_ids: Optional[jax.Array] = None,
       encoder_images: Optional[jax.Array] = None,
       encoder_image_masks: Optional[jax.Array] = None,
+      encoder_videos: Optional[jax.Array] = None,
+      encoder_video_masks: Optional[jax.Array] = None,
       encoder_video_grid_thw: Optional[jax.Array] = None,
       enable_dropout: bool = False,
       **kwargs,
@@ -1106,14 +1144,23 @@ class Qwen3VLModel(nnx.Module):
 
     # Process vision inputs if provided
     image_embeddings = None
-    deepstack_feats = None
+    image_deepstack = None
+    video_embeddings = None
+    video_deepstack = None
 
-    if self.vl_config.use_multimodal and encoder_images is not None and self.vision_encoder is not None:
-      image_embeddings, deepstack_feats = self.vision_encoder(
-          input_images=encoder_images,
-          input_masks=encoder_image_masks,
-          video_grid_thw=encoder_video_grid_thw,
-      )
+    if self.vl_config.use_multimodal and self.vision_encoder is not None:
+      if encoder_images is not None:
+        image_embeddings, image_deepstack = self.vision_encoder(
+            input_images=encoder_images,
+            input_masks=encoder_image_masks,
+            video_grid_thw=encoder_video_grid_thw if encoder_videos is None else None,
+        )
+      if encoder_videos is not None:
+        video_embeddings, video_deepstack = self.vision_encoder(
+            input_images=encoder_videos,
+            input_masks=encoder_video_masks,
+            video_grid_thw=encoder_video_grid_thw,
+        )
 
     if decoder_positions is None:
       decoder_positions = jnp.broadcast_to(
@@ -1123,17 +1170,22 @@ class Qwen3VLModel(nnx.Module):
 
     # Keep encoded modality features together at the decoder fusion boundary.
     multimodal_input = None
-    if image_embeddings is not None:
-      feature_mask = None
-      if encoder_image_masks is not None:
-        patch_elements = self.vl_config.vision_temporal_patch_size * self.vl_config.vision_patch_size**2
-        patch_mask = encoder_image_masks.reshape(image_embeddings.shape[0], -1, patch_elements).any(axis=-1)
-        feature_mask = patch_mask.reshape(
-            image_embeddings.shape[0], -1, self.vl_config.vision_spatial_merge_size**2
-        ).any(axis=-1)
+    if image_embeddings is not None or video_embeddings is not None:
+      image_feature_mask = (
+          self._downsample_visual_mask(encoder_image_masks, image_embeddings.shape[0])
+          if image_embeddings is not None
+          else None
+      )
+      video_feature_mask = (
+          self._downsample_visual_mask(encoder_video_masks, video_embeddings.shape[0])
+          if video_embeddings is not None
+          else None
+      )
       multimodal_input = MultimodalInput(
           image_embeddings=image_embeddings,
-          image_masks=feature_mask,
+          image_masks=image_feature_mask,
+          video_embeddings=video_embeddings,
+          video_masks=video_feature_mask,
       )
 
     # Decoder forward pass
@@ -1143,7 +1195,8 @@ class Qwen3VLModel(nnx.Module):
         decoder_positions=decoder_positions,
         decoder_segment_ids=decoder_segment_ids,
         deterministic=deterministic,
-        deepstack_visual_embeds=deepstack_feats,
+        deepstack_visual_embeds=image_deepstack,
+        deepstack_video_embeds=video_deepstack,
         multimodal_input=multimodal_input,
     )
     return logits

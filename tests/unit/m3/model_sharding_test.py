@@ -1317,7 +1317,7 @@ class SequenceParallelismTest(parameterized.TestCase):
     with jax.set_mesh(mesh_2d_fsdp):
       q38_model = m3_models.create_model(q38_cfg, mesh_2d_fsdp, rngs=nnx.Rngs(0))
       tokens = jnp.ones((n, 8), dtype=jnp.int32)
-      logits = nnx.jit(lambda m, t: m(t))(q38_model, tokens)
+      logits = nnx.jit(lambda m, t: m(t).logits)(q38_model, tokens)
     self.assertEqual(logits.shape[:2], (n, 8))
     self.assertTrue(np.all(np.isfinite(np.asarray(logits))))
 
@@ -1328,7 +1328,7 @@ class SequenceParallelismTest(parameterized.TestCase):
     )
     q38_model_4ax = m3_models.create_model(q38_cfg, mesh_4ax, rngs=nnx.Rngs(0))
     with jax.set_mesh(mesh_4ax):
-      logits_4ax = nnx.jit(lambda m, t: m(t))(q38_model_4ax, jnp.ones((n, 8), dtype=jnp.int32))
+      logits_4ax = nnx.jit(lambda m, t: m(t).logits)(q38_model_4ax, jnp.ones((n, 8), dtype=jnp.int32))
     self.assertEqual(logits_4ax.shape[:2], (n, 8))
     self.assertTrue(np.all(np.isfinite(np.asarray(logits_4ax))))
 

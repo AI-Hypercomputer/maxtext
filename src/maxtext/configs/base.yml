@@ -385,7 +385,7 @@ sparse_matmul: true
 capacity_factor: -1.0 # a factor to decide expert capacity for token dropping, and no dropping by default
 num_moe_token_chunks: 1 # split routed-MoE tokens (sparse_matmul) into N chunks so each chunk's EP communication (ring of experts: all-gather / reduce-scatter; use_ring_of_experts=false: ragged all-to-all) overlaps another chunk's GMM compute. 1 = disabled (identical to baseline).
 moe_accumulate_chunk_wgrad: false # with num_moe_token_chunks>1, gather/quantize MoE weights once and accumulate their gradients in place across chunks via tgmm_v2 partial_sum. requires use_tokamax_gmm=true, use_gmm_v2=true, num_moe_emb_chunks=0, prefuse_moe_weights=false.
-moe_accumulate_wi_dlhs: false # accumulate the MoE wi_1 backward DLHS into the wi_0 DLHS in place (gmm_v2 partial_sum) and fold per-tensor DLHS scales into the kernel. Requires use_tokamax_gmm=True, use_gmm_v2=True, prefuse_moe_weights=False.
+moe_accumulate_wi_dlhs: false # accumulate the MoE wi_1 backward DLHS into the wi_0 DLHS in place (gmm_v2 partial_sum) and fold per-tensor (or per-row with upstream Tokamax support) DLHS scales into the kernel. Requires use_tokamax_gmm=True, use_gmm_v2=True, prefuse_moe_weights=False.
 moe_gmm_v2_dlhs_transpose_rhs: false # use native transpose_rhs in GMM v2 backward DLHS; false keeps the explicit RHS transpose
 moe_gmm_v2_tail_chunks: false # TPU7x: GMM v2 forward and DLHS compute partly filled tiles in 128/256-row chunks (bit-identical; bf16, single K step, tile_m 256/512/1024, tile_n >= 512). Requires use_tokamax_gmm=True, use_gmm_v2=True.
 moe_flat_fsdp_weights: false # store routed-expert weights as 2D [num_experts * rows, cols] sharded (expert, fsdp) on dim 0 to eliminate FSDP all-gather / reduce-scatter relayout copies.
@@ -441,14 +441,20 @@ moe_quantize_token_all_gather: false
 # Quantization method for output gradients before the All-Gather across EP shards in Ring-of-Experts backward pass (Token Combine)
 # Value: "" = unquantized BF16; "rowwise" = dynamic token-wise FP8; "fixed,<bound>" = static per-tensor FP8
 # With use_ring_of_experts=false it quantizes the Token Combine backward EP ragged all-to-all (leg 3) instead.
-# Accepted (both modes): "", "rowwise" or "fixed,<bound>", each with an optional "@e4m3|@e5m2" suffix (default e5m2).
+# Accepted: "", "rowwise", or "fixed,<bound>" (both modes), and "block,<size>" (ragged all-to-all only, dynamic f32
+# absmax scale per token and run of <size> contiguous features), each with an optional "@e4m3|@e5m2" suffix (default e5m2).
 moe_quantize_combine_bwd_method: ""
 # FP8 quantization of the EP ragged all-to-all legs (and ring fwd dispatch/combine for "rowwise" / "rowwise@e4m3"):
-# "" = unquantized; "<scaling>[@e4m3|@e5m2]" with scaling "rowwise" (one f32 absmax scale per token)
-# or "fixed,<bound>" (static scale bound / qmax; values beyond +-bound saturate).
+# "" = unquantized; "<scaling>[@e4m3|@e5m2]" with scaling "rowwise" (one f32 absmax scale per token),
+# "block,<size>" (ragged all-to-all only; one f32 absmax scale per token and run of <size> contiguous features; wire
+# width must be divisible by <size>), or "fixed,<bound>" (static scale bound / qmax; values beyond +-bound saturate).
 moe_quantize_dispatch_fwd_method: "" # Token Dispatch fwd (leg 1; ring EP AG & deferred FP8 supported); default e4m3
 moe_quantize_combine_fwd_method: "" # Token Combine fwd (leg 2; ring FP8 A2A + f32 sum supported); default e4m3
 moe_quantize_dispatch_bwd_method: "" # Token Dispatch backward (leg 4); default format e5m2
+# When true, packs FP8 values and f32 scales into one uint8 ragged all-to-all [rows, H + 4 * nb] instead of sending a
+# separate f32 scale collective. Defaults to false because a separate f32 [rows, nb] collective avoids bitcast/pad HBM
+# round-trips on TPU while fitting in the same 512 B lane-tile width per row whenever nb <= 128.
+moe_quantize_a2a_pack_scales: false
 num_moe_emb_chunks: 0 # number of chunks for overlapping token all-gather and GMM computation along embedding dimension
 # If true, peel the 'expert' mesh axis off the MoE dispatch/MLP batch dim so the expert GEMM
 # stays expert-parallel (AllToAll); false keeps 'expert' on the batch dim (activation_batch_moe).
@@ -473,6 +479,8 @@ moe_tc_ragged_flatten_block_size: 0 # moe_tc_ragged_sort: if > 0, Pallas (N, D/1
 moe_tc_ragged_3d_gmm: false # moe_tc_ragged_sort with tokamax gmm_v2: keep the sorted buffer in the (buffer, emb // 128, 128) layout through the GMMs.
 moe_tc_ragged_3d_dispatch: false # moe_tc_ragged_sort + moe_tc_ragged_3d_gmm: keep tokens in the (batch, seq, emb // 128, 128) layout through the EP all-gather and combine.
 moe_tc_window_routing: false # moe_tc_ragged_sort: keep only the shard's [start, start + cap) routing window, packed uint32 sorts.
+moe_bwd_wgrad_overlap: false # fence m3 MoE dx with expert wgrads in backward to overlap FSDP reduce-scatter.
+moe_r2a_tc_sort: false # with use_ragged_sort and use_ring_of_experts=false: sort/unsort EP ragged all-to-all rows on TensorCore in (rows, emb // 128, 128) layout (requires emb % 1024 == 0 on TPU).
 moe_use_direct_token_gather: false # whether to gather tokens directly in expert order instead of materializing Top-K copies
 moe_use_fused_gmm3d: false # EP=1 only: Lineage fused 3D-layout GMMv2 expert kernels (in-kernel token gather, SwiGLU + fp8 quantization,
                            # top-k combine); the gate weight becomes one flat fused param wi [E * emb, 2 * mlp]. See configs/types.py.
@@ -1401,6 +1409,13 @@ grain_data_source_max_workers: 16  # Max workers for ThreadPoolExecutor when mix
 # Do not use 'offloaded' with direct gs:// paths because it can significantly degrade input performance.
 # For Cloud Storage, use a filesystem with metadata caching, such as GCSFUSE.
 grain_index_storage_option: null
+# Optional JSON manifests '{"<shard path>": <num_records>, ...}' listing ArrayRecord shards and record counts, so
+# startup resolves patterns without listing or opening shards to count records.
+grain_train_file_manifest_path: ''
+grain_eval_file_manifest_path: ''
+# When true and a configured manifest path does not exist yet, count shards normally and write the manifest from
+# loading host 0 for subsequent runs. If the manifest file already exists, it is kept as-is and not overwritten.
+grain_write_file_manifest: false
 grain_shuffle_buffer_size: 100 # shuffle buffer when using sequential access formats such as Parquet, TFRecord.
 # Grain's ElasticIterator (ArrayRecord only): the data iterator checkpoint restores with another number of data-loading
 # hosts. With packing or a dataset mixture it is checkpointed per virtual data shard (grain_elastic_num_shards) and needs

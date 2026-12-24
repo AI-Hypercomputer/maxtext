@@ -84,6 +84,7 @@ class DeepSeekV4IndexerLossTest(unittest.TestCase):
         "src/maxtext/configs/base.yml",
         "run_name=test_dsv4_indexer",
         "decoder_block=deepseek4",
+        "packing=false",
         "attention_type=compressed",
         "attention=dot_product",
         f"use_indexer={use_indexer}",

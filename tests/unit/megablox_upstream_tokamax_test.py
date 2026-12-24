@@ -15,9 +15,11 @@
 """CPU dispatch and TPU parity tests for routing GMM/TGMM v2 paths through upstream Tokamax."""
 
 import contextlib
+import dataclasses
 import functools
 import inspect
 import logging
+import types
 from unittest import mock
 
 from absl.testing import absltest
@@ -37,6 +39,17 @@ _TILES = forked_gmm_v2.TileSizes(256, 1024, 256)
 _W1792 = forked_gmm_v2.TileSizes(256, 1792, 256)
 _FULL_3584 = forked_gmm_v2.TileSizes(256, 3584, 256)
 _HEUR = forked_gmm_v2.calculate_tiling
+
+
+@dataclasses.dataclass(frozen=True)
+class _LegacyInputConfigs:
+  has_scale: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class _RowScaleInputConfigs:
+  has_scale: bool = False
+  is_row_scale: bool = False
 
 
 def _to3d(x: jax.Array) -> jax.Array:
@@ -717,6 +730,278 @@ class UpstreamTokamaxDispatchTest(parameterized.TestCase):
           tile_info=explicit_tile,
       )
 
+  @staticmethod
+  @contextlib.contextmanager
+  def _patch_tokamax(up_gmm, fuser, fusion, *, fork_return=None):
+    """Patches Tokamax modules, TPU info, and the forked gmm_v2 entrypoint."""
+    fork_kw = (
+        {"side_effect": AssertionError("unexpected fork call")}
+        if fork_return is None
+        else {"autospec": True, "return_value": fork_return}
+    )
+    with (
+        mock.patch.object(ops.pltpu, "get_tpu_info", autospec=True, return_value=mock.Mock(vmem_capacity_bytes=64)),
+        mock.patch.object(ops, "gmm_fuser", fuser),
+        mock.patch.object(ops, "tokamax_gmm_v2", up_gmm),
+        mock.patch.object(ops, "op_fusion", fusion),
+        mock.patch.object(ops.gmm_v2, "gmm_v2", **fork_kw) as fork,
+    ):
+      yield fork
+
+  def test_upstream_supports_row_lhs_scale(self):
+    check = ops._upstream_supports_row_lhs_scale  # pylint: disable=protected-access
+    require = ops._require_upstream_row_lhs_scale  # pylint: disable=protected-access
+    is_row = ops._is_row_scale  # pylint: disable=protected-access
+    legacy_up = mock.Mock(InputConfigs=_LegacyInputConfigs)
+    row_up = mock.Mock(InputConfigs=_RowScaleInputConfigs)
+    legacy_fuser = types.SimpleNamespace(gmm_v2_fusible=lambda lhs, rhs: (lhs, rhs))
+    row_fuser = types.SimpleNamespace(gmm_v2_fusible=lambda lhs, rhs, lhs_scale=None: (lhs, rhs, lhs_scale))
+
+    for up, fuser, want in (
+        (None, None, False),
+        (mock.Mock(), None, False),
+        (legacy_up, None, False),
+        (mock.Mock(InputConfigs=_RowScaleInputConfigs()), None, False),
+        (row_up, None, True),
+        (row_up, object(), False),
+        (row_up, legacy_fuser, False),
+        (row_up, row_fuser, True),
+    ):
+      self.assertEqual(check(up, fuser), want)
+
+    for bad_up, bad_fuser in ((row_up, None), (legacy_up, row_fuser), (row_up, legacy_fuser)):
+      with self.assertRaisesRegex(NotImplementedError, "is_row_scale"):
+        require(bad_up, bad_fuser)
+    require(row_up, row_fuser)
+
+    for shape, size_m, want in (
+        ((0, 1), 0, False),
+        ((), 1, False),
+        ((8,), 8, True),
+        ((8, 1), 8, True),
+        ((8, 1, 1), 8, True),
+        ((8, 2), 8, False),
+        ((4, 1), 8, False),
+    ):
+      self.assertEqual(is_row(jnp.ones(shape), size_m), want)
+
+  @parameterized.named_parameters(
+      {"testcase_name": "1d_ps", "ds": (8,), "ls": None, "has_ps": True},
+      {"testcase_name": "scalar_plus_row", "ds": (1, 1), "ls": (8, 1, 1), "has_ps": True},
+      {"testcase_name": "row_plus_row_no_ps", "ds": (8, 1), "ls": (8, 1), "has_ps": False, "fuse": True},
+      {"testcase_name": "heuristic", "ds": (8, 1), "ls": (8, 1), "has_ps": True, "heuristic": True},
+      {"testcase_name": "bf16_dout_row_lhs", "ds": None, "ls": (8, 1), "has_ps": True},
+      {"testcase_name": "3d_lhs_fuser", "ds": (8, 1, 1), "ls": None, "has_ps": False, "fuse": True, "lhs_3d": True},
+      {"testcase_name": "3d_ps", "ds": (8, 1, 1), "ls": (8, 1, 1), "has_ps": True, "lhs_3d": True, "out_3d": True},
+      {"testcase_name": "scalar_m1_legacy", "ds": (1,), "ls": (1, 1), "has_ps": True, "m": 1, "legacy": True},
+  )
+  def test_dlhs_row_scale_fuses_into_upstream(
+      self,
+      ds,
+      ls,
+      has_ps: bool,
+      fuse: bool = False,
+      heuristic: bool = False,
+      lhs_3d: bool = False,
+      out_3d: bool = False,
+      m: int = 8,
+      legacy: bool = False,
+  ):
+    k, n = (128, 128) if (lhs_3d or out_3d) else (16, 32)
+    tiling = (128, 128, 128) * 3
+    gs = jnp.array([m // 2, m - m // 2], jnp.int32)
+    rhs = jnp.ones((2, k, n), jnp.float8_e4m3fn if ds is not None else jnp.bfloat16)
+    base_out = (jnp.arange(m * k, dtype=jnp.float32).reshape(m, k) * 0.05).astype(jnp.bfloat16)
+    ps_2d = jnp.full((m, k), 1.5, jnp.bfloat16)
+    ps = (_to3d(ps_2d) if out_3d else ps_2d) if has_ps else None
+    dout_shape = (m, n // 128, 128) if lhs_3d else (m, n)
+
+    def _make_scale(shape, scalar_val: float, lo: float, hi: float):
+      if shape is None:
+        return None, None
+      vals = jnp.array(scalar_val, jnp.bfloat16) if np.prod(shape) == 1 else jnp.linspace(lo, hi, m, dtype=jnp.bfloat16)
+      arr = vals.reshape(shape)
+      return arr, arr.astype(jnp.float32).reshape((1, 1) if arr.size == 1 else (m, 1))
+
+    ds_arr, want_ds = _make_scale(ds, 1.3, 0.5, 2.0)
+    ls_arr, want_ls = _make_scale(ls, 3.0, 1.0, 4.0)
+    if ds_arr is None:
+      dout = jnp.ones(dout_shape, jnp.bfloat16)
+    else:
+      dout = qpl.QArray(
+          qvalue=jnp.ones(dout_shape, jnp.float8_e4m3fn), scale=ds_arr, zero_point=None, qtype=jnp.float8_e4m3fn
+      )
+    want_scale = (
+        want_ds * want_ls
+        if (want_ds is not None and want_ls is not None)
+        else (want_ds if want_ds is not None else want_ls)
+    )
+
+    def _fake_gmm(**kw):
+      acc = base_out.astype(jnp.float32) * kw["lhs_scale"]
+      return (acc if kw.get("partial_sum") is None else acc + kw["partial_sum"].astype(jnp.float32)).astype(jnp.bfloat16)
+
+    expect_fuser = lhs_3d and not has_ps and not heuristic
+    up_gmm = mock.Mock(
+        InputConfigs=_LegacyInputConfigs if legacy else _RowScaleInputConfigs,
+        gmm_v2=mock.Mock(side_effect=AssertionError("unexpected upstream call") if expect_fuser else _fake_gmm),
+    )
+    fuser = mock.Mock(
+        gmm_v2_fusible=mock.Mock(side_effect=_fake_gmm if expect_fuser else AssertionError("unexpected fuser call"))
+    )
+    with self._patch_tokamax(up_gmm, fuser, mock.Mock(fuse=lambda f: f)):
+      out, applied = ops._dlhs_run_tokamax_v2(  # pylint: disable=protected-access
+          dout,
+          rhs,
+          gs,
+          None,
+          jnp.bfloat16,
+          tiling,
+          heuristic,
+          partial_sum=ps,
+          lhs_scale=ls_arr,
+          fuse_dlhs_scale=fuse,
+          out_is_3d=out_3d,
+          fuse_3d_dlhs_ps=out_3d,
+      )
+    target = fuser.gmm_v2_fusible if expect_fuser else up_gmm.gmm_v2
+    target.assert_called_once()
+    kw = target.call_args.kwargs
+    self.assertEqual(kw["lhs"].shape, (m, n))
+    self.assertEqual((kw["lhs_scale"].shape, kw["lhs_scale"].dtype), ((m, 1), jnp.float32))
+    self.assertFalse(kw["maybe_quantize_lhs"])
+    self.assertEqual(kw["zero_initialize"], not (out_3d and has_ps))
+    if heuristic:
+      self.assertNotIn("tile_info", kw)
+    if not expect_fuser:
+      np.testing.assert_allclose(np.asarray(kw["lhs_scale"]), np.asarray(want_scale), rtol=0, atol=0)
+      self.assertEqual(kw["partial_sum"].shape if kw["partial_sum"] is not None else None, (m, k) if has_ps else None)
+    self.assertEqual(applied, ls is not None)
+    want_out = (base_out.astype(jnp.float32) * want_scale + (ps_2d.astype(jnp.float32) if has_ps else 0.0)).astype(
+        jnp.bfloat16
+    )
+    np.testing.assert_array_equal(np.asarray(out), np.asarray(_to3d(want_out) if out_3d else want_out))
+
+  @parameterized.named_parameters(
+      {"testcase_name": "legacy_ic", "mode": "legacy_ic", "want_backend": "upstream"},
+      {"testcase_name": "legacy_fuser", "mode": "legacy_fuser", "want_backend": "upstream"},
+      {"testcase_name": "none_mod", "mode": "none_mod", "want_backend": "fork"},
+      {"testcase_name": "tail_chunks", "mode": "tail_chunks", "want_backend": "fork"},
+      {"testcase_name": "blockwise", "mode": "blockwise", "want_backend": "upstream"},
+      {"testcase_name": "no_fuse", "mode": "no_fuse", "want_backend": "upstream"},
+      {"testcase_name": "zero_m", "mode": "zero_m", "want_backend": "upstream"},
+  )
+  def test_dlhs_row_scale_graceful_fallback(self, mode: str, want_backend: str):
+    m, k, n = (0 if mode == "zero_m" else 8), 16, 32
+    gs = jnp.array([m // 2, m - m // 2], jnp.int32)
+    base_out = jnp.full((m, k), 2.0, jnp.bfloat16)
+    row_scale = jnp.linspace(0.5, 2.0, m, dtype=jnp.float32).reshape(m, 1)
+    dout_scale = jnp.ones((m, 16), jnp.float32) if mode == "blockwise" else row_scale
+    lhs_scale = jnp.linspace(1.0, 2.0, m, dtype=jnp.float32).reshape(m, 1)
+    ps = None if mode == "no_fuse" else jnp.full((m, k), 1.5, jnp.bfloat16)
+    dout = qpl.QArray(
+        qvalue=jnp.ones((m, n), jnp.float8_e4m3fn), scale=dout_scale, zero_point=None, qtype=jnp.float8_e4m3fn
+    )
+    if mode == "none_mod":
+      up_gmm = fuser = fusion = None
+    else:
+      ic_cls = _LegacyInputConfigs if mode == "legacy_ic" else _RowScaleInputConfigs
+      up_gmm = mock.Mock(InputConfigs=ic_cls, gmm_v2=mock.Mock(return_value=base_out))
+      fuser = types.SimpleNamespace(gmm_v2_fusible=lambda lhs, rhs: (lhs, rhs)) if mode == "legacy_fuser" else mock.Mock()
+      fusion = mock.Mock()
+
+    with self._patch_tokamax(up_gmm, fuser, fusion, fork_return=base_out) as fork:
+      out, applied = ops._dlhs_run_tokamax_v2(  # pylint: disable=protected-access
+          dout,
+          jnp.ones((2, k, n), jnp.float8_e4m3fn),
+          gs,
+          None,
+          jnp.bfloat16,
+          (128, 128, 128) * 3,
+          False,
+          partial_sum=ps,
+          lhs_scale=lhs_scale,
+          fuse_dlhs_scale=(mode != "no_fuse"),
+          tail_chunks=(mode == "tail_chunks"),
+      )
+    if want_backend == "upstream":
+      assert up_gmm is not None
+      active = up_gmm.gmm_v2
+      fork.assert_not_called()
+    else:
+      active = fork
+      if up_gmm is not None:
+        up_gmm.gmm_v2.assert_not_called()
+    active.assert_called_once()
+    self.assertIsNone(active.call_args.kwargs["lhs_scale"])
+    self.assertIsNone(active.call_args.kwargs["partial_sum"])
+    self.assertEqual(applied, mode != "no_fuse")
+    want = base_out * dout_scale.astype(jnp.bfloat16)
+    if ps is not None:
+      want = want * lhs_scale.astype(jnp.bfloat16) + ps
+    np.testing.assert_array_equal(np.asarray(out), np.asarray(want))
+
+  @parameterized.named_parameters(
+      {"testcase_name": "vmem_dlhs_kept", "vmem_dlhs": True},
+      {"testcase_name": "vmem_dlhs_disabled_fuses", "vmem_dlhs": False},
+      {"testcase_name": "vmem_dlhs_scalar_kept", "vmem_dlhs": True, "scale_kind": "scalar"},
+      {"testcase_name": "vmem_dlhs_m1_kept", "vmem_dlhs": True, "m": 1, "gs": (0, 1)},
+      {"testcase_name": "vmem_dlhs_no_scale_fuses_ps", "vmem_dlhs": True, "scale_kind": "none"},
+  )
+  def test_dlhs_row_scale_fp8_ste_weight_vmem_dlhs(
+      self, vmem_dlhs: bool, m: int = 8, gs: tuple[int, int] = (4, 4), scale_kind: str = "row"
+  ):
+    """Non-empty lhs_scale keeps Fp8SteWeight(vmem_dlhs=True) in VMEM; empty scale still fuses partial_sum."""
+    k, n = 128, 128
+    codes = jnp.ones((2, k, n), jnp.float8_e4m3fn)
+    w_scale = jnp.full((2, 1, n), 0.5, jnp.float32)
+    rhs = ops.quantizations.Fp8SteWeight(
+        ste=None, codes=codes, scale=w_scale, dtype=jnp.dtype(jnp.bfloat16), native=False, vmem_dlhs=vmem_dlhs
+    )
+    if scale_kind == "row":
+      lhs_scale = jnp.linspace(0.5, 2.0, m, dtype=jnp.bfloat16).reshape(m, 1)
+    elif scale_kind == "scalar":
+      lhs_scale = jnp.full((1, 1), 0.5, jnp.bfloat16)
+    else:
+      lhs_scale = None
+    ps = jnp.full((m, k), 1.5, jnp.bfloat16)
+    base_out = jnp.full((m, k), 2.0, jnp.bfloat16)
+    up_gmm = mock.Mock(InputConfigs=_RowScaleInputConfigs, gmm_v2=mock.Mock(return_value=base_out))
+
+    with self._patch_tokamax(up_gmm, mock.Mock(), mock.Mock()):
+      out, applied = ops._dlhs_run_tokamax_v2(  # pylint: disable=protected-access
+          jnp.ones((m, n), jnp.bfloat16),
+          rhs,
+          jnp.array(gs, jnp.int32),
+          None,
+          jnp.bfloat16,
+          (128, 128, 128) * 3,
+          False,
+          partial_sum=ps,
+          lhs_scale=lhs_scale,
+          fuse_dlhs_scale=True,
+          use_dlhs_transpose_rhs=True,
+      )
+    self.assertIs(applied, lhs_scale is not None)
+    kw = up_gmm.gmm_v2.call_args.kwargs
+    self.assertFalse(kw["maybe_quantize_lhs"])
+    if vmem_dlhs:
+      self.assertIs(kw["rhs"], codes)
+      self.assertIs(kw["rhs_contract_scale"], w_scale)
+      self.assertIsNone(kw["lhs_scale"])
+      if lhs_scale is None:
+        self.assertIs(kw["partial_sum"], ps)
+        self.assertIs(out, base_out)
+      else:
+        self.assertIsNone(kw["partial_sum"])
+        np.testing.assert_array_equal(np.asarray(out), np.asarray(base_out * lhs_scale + ps))
+    else:
+      self.assertEqual(kw["rhs"].dtype, jnp.bfloat16)
+      self.assertNotIn("rhs_contract_scale", kw)
+      self.assertEqual((kw["lhs_scale"].shape, kw["lhs_scale"].dtype), ((m, 1), jnp.float32))
+      self.assertIs(kw["partial_sum"], ps)
+      self.assertIs(out, base_out)
+
 
 @pytest.mark.tpu_only
 class UpstreamTokamaxTpuParityTest(parameterized.TestCase):
@@ -1381,6 +1666,197 @@ class UpstreamTokamaxTpuParityTest(parameterized.TestCase):
     np.testing.assert_allclose(
         np.asarray(out_tgmm_def, jnp.float32), np.asarray(out_tgmm_fork, jnp.float32), rtol=1e-2, atol=1e-2
     )
+
+  def _assert_row_parity(self, got: np.ndarray, want: np.ndarray, active: np.ndarray, rel_tol: float = 3e-2):
+    row_rel_l2 = np.linalg.norm(got[active] - want[active], axis=1) / np.maximum(
+        np.linalg.norm(want[active], axis=1), 1e-6
+    )
+    self.assertLessEqual(float(np.max(row_rel_l2)), rel_tol)
+    max_val = max(float(np.max(np.abs(want))), 1e-6)
+    np.testing.assert_allclose(got, want, rtol=rel_tol, atol=2e-2 * max_val)
+
+  @parameterized.named_parameters(
+      {"testcase_name": "2d_fp8_ps", "dout_dtype": jnp.float8_e4m3fn, "has_ls": True, "has_ps": True},
+      {
+          "testcase_name": "2d_fp8_heuristic_ps",
+          "dout_dtype": jnp.float8_e5m2,
+          "has_ls": True,
+          "has_ps": True,
+          "heuristic": True,
+      },
+      {"testcase_name": "3d_lhs_fuser", "dout_dtype": jnp.float8_e5m2, "has_ls": False, "has_ps": False, "lhs_3d": True},
+      {
+          "testcase_name": "3d_lhs_3d_out_ps",
+          "dout_dtype": jnp.float8_e5m2,
+          "has_ls": True,
+          "has_ps": True,
+          "lhs_3d": True,
+          "out_3d": True,
+      },
+      {"testcase_name": "2d_bf16_dout_ps", "dout_dtype": jnp.bfloat16, "has_ls": True, "has_ps": True},
+  )
+  def test_dlhs_row_lhs_scale_parity(
+      self, dout_dtype, has_ls: bool, has_ps: bool, heuristic: bool = False, lhs_3d: bool = False, out_3d: bool = False
+  ):
+    if pltpu.get_tpu_info().generation <= 5:
+      self.skipTest("FP8 tests require TPU gen 6+.")
+    if not ops._upstream_supports_row_lhs_scale(ops.tokamax_gmm_v2, ops.gmm_fuser):  # pylint: disable=protected-access
+      self.skipTest("needs upstream tokamax per-row lhs_scale support")
+
+    m, k, n = 512, 512, 1024
+    gs = jnp.array((0, 89, 137, 211), jnp.int32)
+    active_mask = jnp.arange(m) < int(jnp.sum(gs))
+    k0, k1, k2, k3, k4 = jax.random.split(jax.random.key(701), 5)
+    row_gain = jnp.exp(1.5 * jax.random.normal(k3, (m, 1), jnp.float32))
+    grad_raw = (jax.random.normal(k0, (m, n), jnp.float32) * 0.2 * row_gain).astype(jnp.bfloat16).at[1].set(0)
+    grad_in = _to3d(grad_raw) if lhs_3d else grad_raw
+    dout = (
+        grad_in
+        if dout_dtype == jnp.bfloat16
+        else qpl.quantize(grad_in, dout_dtype, channelwise_axes=[0], calibration_method="absmax")
+    )
+    rhs_dtype = (
+        jnp.float8_e4m3fn
+        if dout_dtype == jnp.bfloat16 or pltpu.get_tpu_info().is_matmul_supported(dout_dtype, jnp.float8_e4m3fn)
+        else dout_dtype
+    )
+    rhs_q = qpl.quantize(
+        _rand(k1, (gs.shape[0], k, n), jnp.bfloat16, 0.1), rhs_dtype, channelwise_axes=[], calibration_method="absmax"
+    ).qvalue
+    lhs_scale = jax.random.uniform(k4, (m, 1, 1) if out_3d else (m, 1), jnp.float32, 0.15, 2.5) if has_ls else None
+    ps_2d = jnp.where(active_mask[:, None], _rand(k2, (m, k), jnp.bfloat16, 0.25), jnp.zeros((m, k), jnp.bfloat16))
+    ps_in = (_to3d(ps_2d) if out_3d else ps_2d) if has_ps else None
+
+    @functools.partial(jax.jit, static_argnames=("allow_row_scale",))
+    def runner(allow_row_scale: bool, dout_in, rhs_in, ps_arr, ls_arr):
+      ctx = (
+          contextlib.nullcontext()
+          if allow_row_scale
+          else mock.patch.object(ops, "_upstream_supports_row_lhs_scale", return_value=False)
+      )
+      with ctx:
+        return ops._dlhs_run_tokamax_v2(  # pylint: disable=protected-access
+            dout_in,
+            rhs_in,
+            gs,
+            None,
+            jnp.bfloat16,
+            (256, 1024, 512) * 3,
+            heuristic,
+            partial_sum=ps_arr,
+            lhs_scale=ls_arr,
+            fuse_dlhs_scale=True,
+            use_dlhs_transpose_rhs=True,
+            out_is_3d=out_3d,
+            fuse_3d_dlhs_ps=out_3d,
+        )
+
+    comp_fused = runner.lower(True, dout, rhs_q, ps_in, lhs_scale).compile()
+    comp_legacy = runner.lower(False, dout, rhs_q, ps_in, lhs_scale).compile()
+    hlo_fused = comp_fused.as_text()
+    self.assertIn("is_row_scale", hlo_fused)
+    self.assertNotIn("is_row_scale", comp_legacy.as_text())
+    if has_ps:
+      self.assertIn('"has_partial_sum":true', hlo_fused.replace(" ", ""))
+
+    y_fused, applied_fused = comp_fused(dout, rhs_q, ps_in, lhs_scale)
+    y_ref, applied_ref = comp_legacy(dout, rhs_q, ps_in, lhs_scale)
+    self.assertEqual((applied_fused, applied_ref), (has_ls, has_ls))
+    self.assertEqual((y_fused.shape, y_fused.dtype), (y_ref.shape, jnp.bfloat16))
+    got_2d = np.asarray(y_fused.astype(jnp.float32)).reshape(m, k)
+    want_2d = np.asarray(y_ref.astype(jnp.float32)).reshape(m, k)
+    active_np = np.asarray(active_mask)
+    self.assertFalse(bool(np.any(np.isnan(got_2d))))
+    np.testing.assert_array_equal(got_2d[~active_np], 0.0)
+    np.testing.assert_allclose(got_2d[1], want_2d[1], atol=1e-3, rtol=1e-2)
+    self._assert_row_parity(got_2d, want_2d, active_np)
+
+  @parameterized.named_parameters(
+      {"testcase_name": "2d", "is_3d": False, "prequant_lhs": False},
+      {"testcase_name": "3d_prequant", "is_3d": True, "prequant_lhs": True},
+  )
+  def test_ops_gmm_absmax_return_lhs_row_scale_vjp(self, is_3d: bool, prequant_lhs: bool):
+    """End-to-end wi_0/wi_1 backward under fp8_full absmax fuses per-row scale + partial_sum in HLO."""
+    if pltpu.get_tpu_info().generation <= 5:
+      self.skipTest("FP8 tests require TPU gen 6+.")
+    if not ops._upstream_supports_row_lhs_scale(ops.tokamax_gmm_v2, ops.gmm_fuser):  # pylint: disable=protected-access
+      self.skipTest("needs upstream tokamax per-row lhs_scale support")
+
+    m, d, f, g = 512, 1024, 512, 4
+    gs = jnp.array([103, 0, 141, 180], jnp.int32)
+    tiling = (256, 512, 512) * 3
+    k0, k1, k2, k3, k4 = jax.random.split(jax.random.key(731), 5)
+    row_gain = jnp.exp(1.5 * jax.random.normal(k4, (m, 1), jnp.float32))
+    x = (jax.random.normal(k0, (m, d), jnp.float32) * 0.25 * row_gain).astype(jnp.bfloat16)
+    x_lay = _to3d(x) if is_3d else x
+    xq_in = (
+        qpl.quantize(x_lay, jnp.float8_e4m3fn, channelwise_axes=[0], calibration_method="absmax")
+        if prequant_lhs
+        else x_lay
+    )
+    w0, w1, d_out = (
+        _rand(k1, (g, d, f), jnp.bfloat16, 0.08),
+        _rand(k2, (g, d, f), jnp.bfloat16, 0.08),
+        _rand(k3, (m, f), jnp.bfloat16, 0.05),
+    )
+    bwd_qtype = (
+        jnp.float8_e5m2
+        if pltpu.get_tpu_info().is_matmul_supported(jnp.float8_e5m2, jnp.float8_e4m3fn)
+        else jnp.float8_e4m3fn
+    )
+    rule = qwix.QtRule(
+        weight_qtype=jnp.float8_e4m3fn,
+        act_qtype=jnp.float8_e4m3fn,
+        bwd_qtype=bwd_qtype,
+        weight_calibration_method="absmax",
+        act_calibration_method="absmax",
+        bwd_calibration_method="absmax",
+        disable_channelwise_axes=False,
+    )
+    common = {
+        "preferred_element_type": jnp.bfloat16,
+        "use_qwix_quantization": True,
+        "qwix_rule": rule,
+        "use_gmm_v2": True,
+        "use_tokamax_backend": True,
+        "use_dlhs_transpose_rhs": True,
+        "tiling": tiling,
+    }
+
+    @functools.partial(jax.jit, static_argnames=("fuse_accum",))
+    def run_vjp(fuse_accum: bool, a, b0, b1):
+      def fwd(x_arg, w0_arg, w1_arg):
+        if fuse_accum:
+          h0, x1 = ops.gmm(x_arg, w0_arg, gs, return_lhs=True, fuse_dlhs_scale=True, fuse_3d_dlhs_ps=is_3d, **common)
+          h1 = ops.gmm(x1, w1_arg, gs, fuse_dlhs_scale=True, **common)
+        else:
+          h0 = ops.gmm(x_arg, w0_arg, gs, **common)
+          h1 = ops.gmm(x_arg, w1_arg, gs, **common)
+        return (jax.nn.silu(h0.astype(jnp.float32)) * h1.astype(jnp.float32)).astype(jnp.bfloat16)
+
+      y, vjp = jax.vjp(fwd, a, b0, b1)
+      return y, vjp(d_out)
+
+    comp_fused = run_vjp.lower(True, xq_in, w0, w1).compile()
+    comp_unfused = run_vjp.lower(False, xq_in, w0, w1).compile()
+    hlo_fused_compact = comp_fused.as_text().replace(" ", "").replace("\n", "")
+    hlo_unfused_compact = comp_unfused.as_text().replace(" ", "").replace("\n", "")
+    self.assertGreaterEqual(hlo_fused_compact.count('lhs_cfgs.is_row_scale":true'), 2)
+    self.assertEqual(hlo_fused_compact.count('"has_partial_sum":true'), 1)
+    self.assertRegex(hlo_fused_compact, r"output_to_operand_aliasing=\{\{\}:\(\d+,\{\}\)\}")
+    self.assertNotIn("is_row_scale", hlo_unfused_compact)
+    self.assertNotIn('"has_partial_sum":true', hlo_unfused_compact)
+
+    y_fused, (dx_fused, dw0_fused, dw1_fused) = comp_fused(xq_in, w0, w1)
+    y_ref, (dx_ref, dw0_ref, dw1_ref) = comp_unfused(xq_in, w0, w1)
+    np.testing.assert_array_equal(np.asarray(y_fused.astype(jnp.float32)), np.asarray(y_ref.astype(jnp.float32)))
+    dx_f = np.asarray((dx_fused.qvalue if prequant_lhs else dx_fused).astype(jnp.float32)).reshape(m, d)
+    dx_r = np.asarray((dx_ref.qvalue if prequant_lhs else dx_ref).astype(jnp.float32)).reshape(m, d)
+    self.assertGreater(float(np.max(np.abs(dx_r))), 0.0)
+    self._assert_row_parity(dx_f, dx_r, np.arange(m) < int(jnp.sum(gs)))
+    for got_w, want_w in ((dw0_fused, dw0_ref), (dw1_fused, dw1_ref)):
+      got_np, want_np = np.asarray(got_w.astype(jnp.float32)), np.asarray(want_w.astype(jnp.float32))
+      np.testing.assert_allclose(got_np, want_np, rtol=2e-2, atol=1e-2 * max(float(np.max(np.abs(want_np))), 1e-6))
 
 
 if __name__ == "__main__":

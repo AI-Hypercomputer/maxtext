@@ -764,7 +764,12 @@ class ModelConfigTest(parameterized.TestCase):
     tokens = jnp.ones((batch, 8), dtype=jnp.int32)
     positions = jnp.broadcast_to(jnp.arange(8)[None, :], (batch, 8))
     with jax.set_mesh(mesh):
-      self.assertEqual(nnx.jit(lambda m, t, p: m(t, p))(model, tokens, positions).shape, (batch, 8, cfg.vocab_size))
+
+      def _logits(m, t, p):
+        out = m(t, p)
+        return out.logits if hasattr(out, "logits") else out
+
+      self.assertEqual(nnx.jit(_logits)(model, tokens, positions).shape, (batch, 8, cfg.vocab_size))
       if model_name == "qwen3.8-flash-next":
         # Exercise the `Qwen3_8FlashNextConfig` loss adapter (`router_aux_loss_coef` / `n_routed_experts`).
         _, aux = nnx.jit(

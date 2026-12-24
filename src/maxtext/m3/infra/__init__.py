@@ -28,9 +28,12 @@ Modules:
     dumps read `decoder/layers/3/mlp/wi_0`.
   * `offload.py` — `to_memory`, `HostOffloadedOptimizer`, and
     `maybe_offload_parameters` for pinned-host optimizer/parameter offloading.
+  * `transforms.py` — `apply_model_transforms` applying the canonical
+    post-construction transform sequence.
 
-Composition order is fixed, and `maxtext.m3.train.loop.setup_model` is the
-reference for it:
+Composition order is fixed (`maxtext.m3.infra.transforms.apply_model_transforms`
+for model transforms; `maxtext.m3.train.setup.setup_model_only` for training
+setup):
 `construct -> pipeline -> scan -> remat -> quantize -> named scopes -> host offload -> optimizer`.
 
 None of these wrap the model in another module, and quantization leaves the
