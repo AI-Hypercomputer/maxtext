@@ -408,6 +408,9 @@ class Attention(nnx.Module):
       self.sinks = None
 
     is_llama4_decoder_block = self.config.decoder_block == DecoderBlockType.LLAMA4
+    # Vision attention runs in the module dtype (`dtype_mm` for vision towers); building its q/k/v norms with
+    # `config.dtype` (bf16 by default) would round q, k, and v--and the attention core--to bf16.
+    norm_dtype = self.dtype if self.is_vision else self.config.dtype
 
     if self.use_qk_norm and not is_llama4_decoder_block:
       # Check if this is Olmo3, which uses a unique "Global" QK Norm strategy.
@@ -423,7 +426,7 @@ class Attention(nnx.Module):
 
       self.query_norm = qk_norm_cls(
           num_features=q_features,
-          dtype=self.config.dtype,
+          dtype=norm_dtype,
           weight_dtype=self.config.weight_dtype,
           shard_mode=self.config.shard_mode,
           epsilon=self.config.normalization_layer_epsilon,
@@ -436,7 +439,7 @@ class Attention(nnx.Module):
       else:
         self.key_norm = qk_norm_cls(
             num_features=k_features,
-            dtype=self.config.dtype,
+            dtype=norm_dtype,
             weight_dtype=self.config.weight_dtype,
             shard_mode=self.config.shard_mode,
             epsilon=self.config.normalization_layer_epsilon,
@@ -469,7 +472,7 @@ class Attention(nnx.Module):
       with_scale = self.config.v_norm_with_scale
       self.value_norm = RMSNorm(
           num_features=self.head_dim,
-          dtype=self.config.dtype,
+          dtype=norm_dtype,
           weight_dtype=self.config.weight_dtype,
           shard_mode=self.config.shard_mode,
           epsilon=self.config.normalization_layer_epsilon,
