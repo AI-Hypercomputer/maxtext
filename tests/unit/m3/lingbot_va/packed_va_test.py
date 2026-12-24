@@ -38,7 +38,7 @@ from maxtext.m3.configs import config as config_lib
 from maxtext.m3.models.lingbot_va import LingBotVATransformer
 from maxtext.m3.models.wan.utils_wan import WAN_MESH_AXES, WanSharding
 from maxtext.m3.train import loop_diffusers
-from maxtext.m3.train.packed_va_dataset import pack_episode_list
+from maxtext.m3.train.packed_va_dataset import build_packed_clean_noisy_masks, pack_episode_list
 
 # pylint: enable=wrong-import-position
 
@@ -76,6 +76,49 @@ def _make_model(seed=0):
       sharding=sharding,
       scan_layers=False,
   )
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2, 3, 4])
+def test_robotwin_clean_chunk_spanning_three_blocks(chunk_size):
+  """A 4-frame chunk at frame 15 starts 8 tokens before the 2048 boundary."""
+  # Video (120) and action (16) tokens are interleaved per frame. The last
+  # video token of the chunk can be 527 tokens after the first one.
+  blk = 512
+  sa, dkv, _, _, _ = build_packed_clean_noisy_masks(
+      [15, 4],
+      v_spatial=120,
+      a_spatial=16,
+      max_frames=19,
+      s_pad=11 * blk,
+      max_clips=2,
+      text_len=blk,
+      chunk_size=chunk_size,
+      window_size=16,
+      block_size=blk,
+      max_sa_active=121,
+      max_sa_partial=121,
+      max_ca_active=24,
+      max_ca_partial=24,
+  )
+
+  def tile(mask, row, col):
+    idx = np.flatnonzero((mask["active_rows"] == row) & (mask["active_cols"] == col) & (mask["block_mask"] > 0))
+    if idx.size == 0:
+      return np.zeros((blk, blk), dtype=np.bool_)
+    assert idx.size == 1
+    i = idx[0]
+    if mask["block_mask"][i] == 2:
+      return np.ones((blk, blk), dtype=np.bool_)
+    return mask["partial_mask_blocks"][mask["mask_next"][i]].astype(np.bool_)
+
+  # Only the last 8 rows of clean block 3 and the first 8 columns of
+  # block 5 can be video tokens of the same chunk. The other positions
+  # are another episode, a future action, or the start of the noisy half.
+  expected = np.zeros((blk, blk), dtype=np.bool_)
+  if chunk_size == 4:
+    expected[-8:, :8] = True
+  np.testing.assert_array_equal(tile(sa, 3, 5), expected)
+  np.testing.assert_array_equal(tile(dkv, 5, 3), expected.T)
 
 
 def test_packed_forward_matches_individual_unpacked_episodes():

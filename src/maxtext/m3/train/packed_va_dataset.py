@@ -167,8 +167,10 @@ def build_packed_clean_noisy_masks(
     c_k0, c_k1 = cs // bkv, (ce - 1) // bkv
     n_q0, n_q1 = ns // bq, (ne - 1) // bq
     n_k0, n_k1 = ns // bkv, (ne - 1) // bkv
+    # Same-chunk clean keys can fall more than one block ahead (e.g.
+    # 4 RoboTwin frames span 544 tokens at arbitrary block alignment).
     for qb in range(c_q0, c_q1 + 1):
-      for kvb in range(c_k0, min(c_k1, qb + 1) + 1):
+      for kvb in range(c_k0, min(c_k1, qb + band) + 1):
         cand_sa.add((qb, kvb))
     for qb in range(n_q0, n_q1 + 1):
       for kvb in range(c_k0, c_k1 + 1):
