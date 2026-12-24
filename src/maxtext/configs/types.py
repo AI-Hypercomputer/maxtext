@@ -5428,7 +5428,8 @@ class DilocoParams(BaseModel):
       description=(
           "Run streaming DiLoCo with one host thread per learner and an outer optimizer on colocated CPU devices"
           " (trainers/diloco/threaded_diloco.py) instead of one SPMD program. Requires a single controller."
-          " Does not checkpoint or export the outer parameters, and eval uses each learner's inner parameters."
+          " Can optionally checkpoint outer state when `diloco_outer_checkpoint_dir` is configured; eval uses each"
+          " learner's inner parameters."
       ),
   )
   threaded_diloco_replicate_outer_step: bool = Field(
@@ -5448,6 +5449,52 @@ class DilocoParams(BaseModel):
           " `steps_between_syncs * step_time` plus any inline eval or profiler queue drain)."
       ),
   )
+  diloco_min_ready_learners: int = Field(
+      0,
+      ge=0,
+      description=(
+          "Minimum number of ready learners required for an outer sync quorum in threaded DiLoCo. 0 (default)"
+          " requires all learners with legacy fail-all semantics; > 0 enables MinimumReadyPolicy quorum syncing and"
+          " per-learner fault isolation."
+      ),
+  )
+  diloco_weight_strategy: Literal["uniform", "tokens", "fragment_effective_tokens"] = Field(
+      "uniform",
+      description=(
+          "Per-learner merge weighting strategy for threaded DiLoCo outer steps: 'uniform', 'tokens', or"
+          " 'fragment_effective_tokens'."
+      ),
+  )
+  diloco_use_decoupled_lerp: bool = Field(
+      False,
+      description="Use decoupled direction/norm interpolation (decoupled_lerp) for threaded DiLoCo outer merging.",
+  )
+  diloco_decoupled_lerp_eps: float = Field(
+      1e-8,
+      gt=0.0,
+      description="Strictly positive lower L2-norm clamp used by decoupled_lerp during threaded DiLoCo outer merging.",
+  )
+  diloco_outer_checkpoint_dir: str = Field(
+      "",
+      description=(
+          "Optional directory for Orbax outer-state checkpointing in threaded DiLoCo. Empty string (default) disables"
+          " outer checkpointing."
+      ),
+  )
+  diloco_outer_checkpoint_period: int = Field(
+      0,
+      ge=0,
+      description=(
+          "Save an outer checkpoint every N outer sync rounds when `diloco_outer_checkpoint_dir` is non-empty. 0"
+          " (default) disables periodic outer checkpoint saves."
+      ),
+  )
+
+  @model_validator(mode="after")
+  def validate_decoupled_diloco_params(self) -> "DilocoParams":
+    if self.diloco_outer_checkpoint_period > 0 and not self.diloco_outer_checkpoint_dir:
+      raise ValueError("diloco_outer_checkpoint_period > 0 requires a non-empty diloco_outer_checkpoint_dir.")
+    return self
 
 
 class Optimizer(BaseModel):
@@ -12842,6 +12889,11 @@ class MaxTextConfig(
       if self.num_diloco_replicas < 2:
         raise ValueError(
             f"enable_threaded_diloco=True requires at least 2 DiLoCo replicas, got {self.num_diloco_replicas}."
+        )
+      if self.diloco_min_ready_learners > self.num_diloco_replicas:
+        raise ValueError(
+            f"diloco_min_ready_learners ({self.diloco_min_ready_learners}) must be <= num_diloco_replicas"
+            f" ({self.num_diloco_replicas})."
         )
       if self.enable_checkpointing or self.enable_multi_tier_checkpointing or self.enable_emergency_checkpoint:
         raise ValueError(
