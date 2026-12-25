@@ -64,6 +64,7 @@ from maxtext.common import common_types
 from maxtext.common import train_state_nnx
 from maxtext.configs import maxtext_engine_types
 from maxtext.configs import pyconfig
+from maxtext.integration.tunix import tunix_model_creation_utils
 from maxtext.m3.infra import offload as m3_offload
 from maxtext.trainers.pre_train import train_compile as pre_train_compile
 from maxtext.training_engine import engine_sharding
@@ -183,7 +184,7 @@ class AbstractMaxTextEngine(maxtext_engine.MaxTextTrainingEngine):  # pylint: di
         rng_key=self._init_rng,
     )
     if wrap_with_tunix_adapter:
-      abstract_model = model_creation_utils.apply_tunix_adapter(abstract_model, self._config, tokenizer_pad_id)
+      abstract_model = tunix_model_creation_utils.apply_tunix_adapter(abstract_model, self._config, tokenizer_pad_id)
     return abstract_model
 
   def _build_optimizer(self, tx: Any) -> Any:

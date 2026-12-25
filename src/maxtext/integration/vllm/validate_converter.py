@@ -153,6 +153,7 @@ from maxtext.integration.vllm.torchax_converter.gemma4_moe import Gemma4MaxTextT
 from maxtext.integration.vllm.torchax_converter.qwen3_moe import Qwen3MaxTextToVLLMConverter
 from maxtext.integration.vllm.torchax_converter.qwen35_moe import Qwen35MaxTextToVLLMConverter
 from maxtext.configs import types
+from maxtext.integration.tunix import tunix_model_creation_utils
 from maxtext.utils import model_creation_utils
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
@@ -738,7 +739,7 @@ def validate_converter(argv) -> None:
   # production's rollout_actor looks like) *and* a to_hf_mappings() method,
   # so the same model_state and the same mapping_config feed every sync path
   # below -- legacy direct, legacy HF-mapping, and both WeightConverter modes.
-  model, mesh = model_creation_utils.from_pretrained(
+  model, mesh = tunix_model_creation_utils.from_pretrained(
       trainer_config,
       devices=trainer_devices,
       model_mode=MODEL_MODE_AUTOREGRESSIVE,
