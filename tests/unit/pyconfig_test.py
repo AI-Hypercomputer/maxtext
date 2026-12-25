@@ -221,6 +221,87 @@ class PyconfigTest(unittest.TestCase):
       with self.subTest(**overrides), self.assertRaisesRegex(ValueError, message):
         initialize(**overrides)
 
+  def test_a2a_step_fallback_max_load_ratio_and_retry_token_chunks(self):
+    """Validates A2A step fallback, moe_log_max_load_ratio, and retry_num_moe_token_chunks."""
+
+    def initialize(**kwargs):
+      return pyconfig.initialize(
+          [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+          skip_jax_distributed_system=True,
+          model_name="qwen3-30b-a3b",
+          megablox=True,
+          sparse_matmul=True,
+          use_ring_of_experts=False,
+          ici_expert_parallelism=2,
+          ragged_buffer_factor=1.5,
+          **kwargs,
+      )
+
+    cfg_default = initialize(moe_dropless_fallback="step", use_ragged_sort=False, moe_log_max_load_ratio=True)
+    self.assertEqual(cfg_default.moe_dropless_fallback, "step")
+    self.assertTrue(cfg_default.moe_log_max_load_ratio)
+    self.assertEqual(cfg_default.retry_num_moe_token_chunks, 2)
+
+    cfg_override = initialize(
+        moe_dropless_fallback="step",
+        use_ragged_sort=True,
+        moe_log_max_load_ratio=True,
+        retry_num_moe_token_chunks=4,
+    )
+    self.assertEqual(cfg_override.retry_num_moe_token_chunks, 4)
+
+    with self.assertRaisesRegex(ValueError, "greater than 0"):
+      initialize(retry_num_moe_token_chunks=0)
+    with self.assertRaisesRegex(ValueError, "use_ragged_sort=True"):
+      initialize(moe_dropless_fallback="layer", use_ragged_sort=False)
+    with self.assertRaisesRegex(ValueError, "retry_num_moe_token_chunks=3 must evenly divide"):
+      initialize(moe_dropless_fallback="step", max_target_length=32, retry_num_moe_token_chunks=3)
+    with self.assertRaisesRegex(ValueError, "must evenly divide the per-shard sequence length"):
+      initialize(
+          moe_dropless_fallback="step",
+          max_target_length=12,
+          ici_context_parallelism=2,
+          compile_topology="tpu7x-8",
+          compile_topology_num_slices=1,
+          retry_num_moe_token_chunks=4,
+      )
+    cfg_ignored = initialize(moe_dropless_fallback=None, max_target_length=32, retry_num_moe_token_chunks=3)
+    self.assertEqual(cfg_ignored.retry_num_moe_token_chunks, 3)
+
+    eval_rule_kwargs = {
+        "moe_dropless_fallback": "step",
+        "max_target_length": 12,
+        "retry_num_moe_token_chunks": 4,
+        "custom_mesh_and_rule": "",
+        "custom_mesh_and_rule_for_eval": "ep-as-cp",
+        "compile_topology": "tpu7x-8",
+        "compile_topology_num_slices": 1,
+    }
+    with self.subTest(eval_interval=1):
+      with self.assertRaisesRegex(ValueError, "under logical_axis_rules_for_eval"):
+        initialize(**eval_rule_kwargs, eval_interval=1)
+    with self.subTest(eval_interval=0):
+      cfg_no_eval = initialize(**eval_rule_kwargs, eval_interval=0)
+      self.assertEqual(cfg_no_eval.retry_num_moe_token_chunks, 4)
+
+    for dense_kwargs, pattern in (
+        (
+            {"override_logical_axis_rules": True, "moe_dropless_fallback": "step"},
+            "requires num_experts > 1",
+        ),
+        (
+            {"moe_log_max_load_ratio": True, "sparse_matmul": False},
+            "requires sparse_matmul=True and te_moe_block=False",
+        ),
+    ):
+      with self.subTest(num_experts=1, **dense_kwargs), self.assertRaisesRegex(ValueError, pattern):
+        pyconfig.initialize(
+            [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()],
+            skip_jax_distributed_system=True,
+            num_experts=1,
+            **dense_kwargs,
+        )
+
   def test_replace_returns_updated_copy(self):
     config = pyconfig.initialize(
         [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path()], skip_jax_distributed_system=True

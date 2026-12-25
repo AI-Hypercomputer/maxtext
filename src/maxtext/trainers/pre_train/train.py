@@ -1481,7 +1481,7 @@ def build_dropless_graphdef(config, jit_model, state):
   for _, module in nnx.iter_graph(reconstructed):
     if type(module).__name__ == "RoutedMoE":
       module.force_dropless = True
-      module.num_moe_token_chunks = getattr(config, "retry_num_moe_token_chunks", 2)
+      module.num_moe_token_chunks = config.retry_num_moe_token_chunks
       module.moe_chunk_barrier = True
     elif hasattr(module, "get_remat_policy"):  # NNXDecoder; the old "Decoder" name matched nothing
       module.remat_policy_override = "full"

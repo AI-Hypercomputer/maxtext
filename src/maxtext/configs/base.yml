@@ -381,6 +381,7 @@ megablox: true
 sparse_matmul: true
 capacity_factor: -1.0 # a factor to decide expert capacity for token dropping, and no dropping by default
 num_moe_token_chunks: 1 # split routed-MoE tokens (sparse_matmul) into N chunks so each chunk's EP communication (ring of experts: all-gather / reduce-scatter; use_ring_of_experts=false: ragged all-to-all) overlaps another chunk's GMM compute. 1 = disabled (identical to baseline).
+retry_num_moe_token_chunks: 2 # token chunks used by train.build_dropless_graphdef for moe_dropless_fallback=step dropless retry.
 moe_accumulate_chunk_wgrad: false # with num_moe_token_chunks>1, gather/quantize MoE weights once and accumulate their gradients in place across chunks via tgmm_v2 partial_sum. requires use_tokamax_gmm=true, use_gmm_v2=true, num_moe_emb_chunks=0, prefuse_moe_weights=false.
 moe_accumulate_wi_dlhs: false # accumulate the MoE wi_1 backward DLHS into the wi_0 DLHS in place (gmm_v2 partial_sum) and fold per-tensor (or per-row with upstream Tokamax support) DLHS scales into the kernel. Requires use_tokamax_gmm=True, use_gmm_v2=True, prefuse_moe_weights=False.
 moe_gmm_v2_dlhs_transpose_rhs: false # use native transpose_rhs in GMM v2 backward DLHS; false keeps the explicit RHS transpose
@@ -391,7 +392,7 @@ moe_bwd_prequant_before_unsort: false # fuse TC unsort-reduce into the wo GMM cu
 moe_combine_bwd_direct_qarray: false # with moe_bwd_prequant_before_unsort, fuse the EP combine psum_scatter into the wo GMM custom VJP so backward quantizes the local cotangent once before the EP all-gather and TC unsort-gather. Incompatible with moe_quantize_combine_bwd_method.
 moe_3d_dlhs_partial_sum: false # skip redundant zero-init in 3D DLHS gmm_v2 when accumulating onto an existing 3D partial_sum (e.g. wi_0 DLHS accumulating onto wi_1 DLHS).
 moe_chunk_barrier: false # wraps its iteration with optimization_barrier to chain the chunked MoE loop so each chunk's input is fenced on the previous chunk's output, forcing sequential (no-interleave) chunk execution. Math unchanged (barrier is identity), loss bit-exact. Needs num_moe_token_chunks>1 to matter.
-moe_log_max_load_ratio: false # debug: log learning/moe_max_load_ratio{,_mean} (expert-shard load / balanced load) on the ring-of-experts ragged path; overflow iff max > ragged_buffer_factor.
+moe_log_max_load_ratio: false # debug: log learning/moe_max_load_ratio{,_mean} (expert-shard load / balanced load) on sparse_matmul MoE (ring-of-experts ragged or ragged all-to-all); overflow iff max > ragged_buffer_factor.
 # Online hot-expert replication on the ragged all-to-all MoE path (off by default).
 expert_replicas_per_device: 0 # replica slots per expert-parallel device; 0 disables replication.
 expert_replica_max_send: 4 # max replicas a single home device sends per layer.
@@ -404,7 +405,8 @@ eval_ragged_buffer_factor: -1.0 # evaluation override for ragged_buffer_factor.
 moe_exclude_padding_from_routing: false # train only: padding tokens (decoder_segment_ids == 0) take no part in MoE routing, capacity, the load-balance loss or the routed-bias update.
 # When the ragged buffer would drop tokens: None = drop them; step = replay the whole train step with a
 # dropless buffer; layer = per MoE layer, lax.cond into a chunked dropless branch (no step replay).
-# step requires use_ring_of_experts=True; layer works with ring of experts and with the ragged all-to-all path.
+# Requires sparse_matmul=True and te_moe_block=False. Both step and layer work with ring of experts
+# (use_ragged_sort=True) and with the ragged all-to-all path (layer requires use_ragged_sort=True).
 # Valid values: None, step, layer
 moe_dropless_fallback: None
 retry_dropless_first_steps: 0 # with moe_dropless_fallback=step, run steps with step - start_step < N directly with the dropless program (no normal attempt). 0 = off.

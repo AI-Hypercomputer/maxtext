@@ -988,6 +988,28 @@ class TestMoeOverflowLoggingNNX(unittest.TestCase):
             "train_step left the state untouched with has_overflow=False -- the rollback test proves nothing.",
         )
 
+  def test_build_dropless_graphdef_sets_retry_chunks(self):
+    class RoutedMoE(nnx.Module):
+
+      def __init__(self):
+        self.force_dropless = False
+        self.num_moe_token_chunks = 1
+        self.moe_chunk_barrier = False
+
+    class _Wrapper(nnx.Module):
+
+      def __init__(self):
+        self.moe = RoutedMoE()
+
+    graphdef, state = nnx.split(_Wrapper())
+    dropless_graphdef = pre_train.build_dropless_graphdef(
+        pytypes.SimpleNamespace(retry_num_moe_token_chunks=4), graphdef, state
+    )
+    rebuilt = nnx.merge(dropless_graphdef, state)
+    self.assertTrue(rebuilt.moe.force_dropless)
+    self.assertEqual(rebuilt.moe.num_moe_token_chunks, 4)
+    self.assertTrue(rebuilt.moe.moe_chunk_barrier)
+
 
 class TestMoeDroppedFracLoggingNNX(unittest.TestCase):
   """Covers loss_fn and train_step forwarding of sowed `moe_dropped_frac` intermediates."""

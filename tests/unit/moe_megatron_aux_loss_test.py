@@ -243,10 +243,82 @@ class MaxLoadRatioTest(unittest.TestCase):
     self.assertAlmostEqual(float(small_ratio), 2.0)
 
   def test_max_load_ratio_validation(self):
-    with self.assertRaisesRegex(ValueError, "use_ring_of_experts"):
-      _tiny_deepseek_config("ratio_no_roe", moe_log_max_load_ratio=True)
+    cfg_a2a = _tiny_deepseek_config("ratio_a2a", moe_log_max_load_ratio=True)
+    self.assertTrue(cfg_a2a.moe_log_max_load_ratio)
     cfg = _tiny_deepseek_config("ratio_roe", moe_log_max_load_ratio=True, **_RAGGED_ROE)
     self.assertTrue(cfg.moe_log_max_load_ratio)
+    with self.assertRaisesRegex(ValueError, "use_ragged_sort=True"):
+      _tiny_deepseek_config(
+          "ratio_roe_no_rs",
+          moe_log_max_load_ratio=True,
+          ici_expert_parallelism=2,
+          use_ring_of_experts=True,
+          use_ragged_sort=False,
+      )
+    with self.assertRaisesRegex(ValueError, "sparse_matmul=True"):
+      _tiny_deepseek_config("ratio_no_sparse", moe_log_max_load_ratio=True, sparse_matmul=False)
+    with self.assertRaisesRegex(ValueError, "sparse_matmul=True and te_moe_block=False"):
+      _tiny_deepseek_config(
+          "ratio_te_moe",
+          moe_log_max_load_ratio=True,
+          prefuse_moe_weights=True,
+          te_moe_block=True,
+          te_gmm_quantization="te_no_quant",
+      )
+
+  def test_a2a_ep1_max_load_ratio_is_one(self):
+    cfg = _tiny_deepseek_config(
+        "ratio_a2a_ep1",
+        megablox=False,
+        use_ring_of_experts=False,
+        ici_expert_parallelism=1,
+        moe_log_max_load_ratio=True,
+    )
+    (_, _, _, mutated), _, _, _ = _run_routed_moe(cfg, forward_only=True)
+    ratios = maxtext_utils.collect_intermediates_by_suffix(mutated, "moe_max_load_ratio")
+    self.assertTrue(ratios, "Expected a moe_max_load_ratio intermediate to be sown.")
+    self.assertAlmostEqual(float(jnp.max(jnp.concatenate(ratios))), 1.0)
+
+  def test_a2a_replicated_batch_max_load_ratio_is_none(self):
+    if jax.device_count() < 2 or jax.device_count() % 2:
+      self.skipTest("Needs an even number (>= 2) of devices for expert parallelism 2.")
+    cfg = _tiny_deepseek_config(
+        "ratio_a2a_repl_batch",
+        megablox=False,
+        use_ring_of_experts=False,
+        ici_expert_parallelism=2,
+        moe_log_max_load_ratio=True,
+        max_target_length=4,
+        base_emb_dim=16,
+        base_mlp_dim=16,
+        base_moe_mlp_dim=16,
+        num_experts=4,
+        num_experts_per_tok=2,
+        base_num_decoder_layers=4,
+    )
+    mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+    model = linen_wrappers.to_linen(
+        moe.RoutedMoE,
+        name="MoeBlock",
+        config=cfg,
+        num_experts=cfg.num_experts,
+        num_experts_per_tok=cfg.num_experts_per_tok,
+        mesh=mesh,
+        kernel_init=nd_dense_init(1.0, "fan_in", "truncated_normal"),
+        kernel_axes=("embed", "mlp"),
+        intermediate_dim=cfg.moe_mlp_dim,
+        dtype=cfg.dtype,
+    )
+    rng_model, rng_inputs = jax.random.split(jax.random.PRNGKey(13))
+    inputs = jax.random.normal(rng_inputs, (1, cfg.max_target_length, cfg.base_emb_dim))
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      params = jax.eval_shape(
+          lambda: linen_wrappers.init_variables(model, {"params": rng_model, "dropout": rng_model})["params"]
+      )
+      # Trace with eval_shape: XLA:CPU does not implement ragged-all-to-all in combine, while whether
+      # moe_max_load_ratio is None (unsown) is decided statically during tracing.
+      _, mutated = jax.eval_shape(lambda p, x: model.apply({"params": p}, x, mutable=["intermediates"]), params, inputs)
+    self.assertEqual(maxtext_utils.collect_intermediates_by_suffix(mutated, "moe_max_load_ratio"), [])
 
 
 def _run_routed_moe(cfg, params=None, forward_only=False):

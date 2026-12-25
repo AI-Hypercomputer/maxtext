@@ -586,12 +586,43 @@ class ConfigTest(absltest.TestCase):
     with self.assertRaises(pydantic.ValidationError):
       types.MaxTextConfig(**common_config, moe_dropless_fallback="both")
 
-    # The ragged all-to-all path (no ring of experts) supports the in-layer fallback, not the step replay.
+    # The ragged all-to-all path (no ring of experts) supports both step and layer fallback.
     a2a_config = {**common_config, "use_ring_of_experts": False}
     self.assertEqual(types.MaxTextConfig(**a2a_config, moe_dropless_fallback="layer").moe_dropless_fallback, "layer")
+    self.assertEqual(types.MaxTextConfig(**a2a_config, moe_dropless_fallback="step").moe_dropless_fallback, "step")
+    a2a_no_rs = {**a2a_config, "use_ragged_sort": False}
+    self.assertEqual(types.MaxTextConfig(**a2a_no_rs, moe_dropless_fallback="step").moe_dropless_fallback, "step")
     with self.assertRaises(pydantic.ValidationError) as context:
-      types.MaxTextConfig(**a2a_config, moe_dropless_fallback="step")
-    self.assertIn("only supported with use_ring_of_experts=True", str(context.exception))
+      types.MaxTextConfig(**a2a_no_rs, moe_dropless_fallback="layer")
+    self.assertIn("use_ragged_sort=True", str(context.exception))
+
+    with self.assertRaisesRegex(pydantic.ValidationError, "use_ragged_sort=True"):
+      types.MaxTextConfig(**{**common_config, "use_ragged_sort": False}, moe_dropless_fallback="step")
+    for mode in ("step", "layer"):
+      with self.subTest(unsupported_backend="te_moe_block", mode=mode):
+        with self.assertRaisesRegex(pydantic.ValidationError, "sparse_matmul=True and te_moe_block=False"):
+          types.MaxTextConfig(
+              **a2a_config,
+              prefuse_moe_weights=True,
+              te_moe_block=True,
+              te_gmm_quantization="te_no_quant",
+              moe_dropless_fallback=mode,
+          )
+      with self.subTest(unsupported_backend="dense", mode=mode):
+        with self.assertRaisesRegex(pydantic.ValidationError, "sparse_matmul=True and te_moe_block=False"):
+          types.MaxTextConfig(**a2a_config, sparse_matmul=False, moe_dropless_fallback=mode)
+    with self.assertRaisesRegex(pydantic.ValidationError, "moe_dropless_fallback=None"):
+      types.MaxTextConfig(
+          **{**a2a_config, "use_ragged_sort": False},
+          ici_expert_parallelism=1,
+          ici_tensor_parallelism=1,
+          sparse_matmul=True,
+          use_tokamax_gmm=True,
+          moe_flat_fsdp_weights=True,
+          moe_use_fused_gmm3d=True,
+          mlp_activations=["silu", "linear"],
+          moe_dropless_fallback="step",
+      )
 
   def test_tpu_tokamax_ring_config_validation_accepts_initial_config(self):
     argv = [

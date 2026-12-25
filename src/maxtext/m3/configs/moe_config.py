@@ -132,6 +132,7 @@ _UNSUPPORTED_FLOAT_MOE_FIELDS: dict[str, float] = {
 _UNSUPPORTED_INT_MOE_FIELDS: dict[str, int] = {
     "te_ep_overflow_check_every_n_steps": 20,
     "num_moe_token_chunks": 1,
+    "retry_num_moe_token_chunks": 2,
     "num_moe_emb_chunks": 0,
     "moe_fp8_native_fwd_lhs_block_size": 0,
     "expert_replicas_per_device": 0,

@@ -1879,8 +1879,9 @@ class MoEGeneral(BaseModel):
           "What to do when the ragged buffer (ragged_buffer_factor > 0) would drop tokens. None: drop them."
           " 'step': roll the step's update back in-graph and replay the whole train step with a dropless buffer."
           " 'layer': per MoE layer, calculate the overflow from the router's top-k and take a chunked dropless"
-          " branch (lax.cond) for that layer only; no step replay. 'step' requires use_ring_of_experts=True;"
-          " 'layer' also supports the ragged all-to-all path."
+          " branch (lax.cond) for that layer only; no step replay. Requires sparse_matmul=True and"
+          " te_moe_block=False. Both 'step' and 'layer' support ring of experts (requires use_ragged_sort=True)"
+          " and the ragged all-to-all path ('layer' requires use_ragged_sort=True)."
       ),
   )
   retry_dropless_first_steps: int = Field(
@@ -1939,6 +1940,14 @@ class MoEGeneral(BaseModel):
           " tokens along the sequence dimension so each chunk's EP communication"
           " (ring of experts: all-gather / reduce-scatter; use_ring_of_experts=False:"
           " ragged all-to-all) can overlap another chunk's GMM compute."
+      ),
+  )
+  retry_num_moe_token_chunks: PositiveInt = Field(
+      2,
+      description=(
+          "Number of token chunks used by train.build_dropless_graphdef for the"
+          " moe_dropless_fallback='step' dropless retry program. Increase (e.g. 4)"
+          " when larger per_device_batch_size exceeds the 16 GiB SparseCore tensor limit."
       ),
   )
   moe_accumulate_chunk_wgrad: bool = Field(
@@ -2038,8 +2047,8 @@ class MoEGeneral(BaseModel):
           "Debug only. Log learning/moe_max_load_ratio{,_mean}: the max (mean) over MoE layers of"
           " the largest (tokens routed to an expert shard) / (perfectly balanced load) over token"
           " chunks and expert shards. A step overflows the ragged buffer iff the max exceeds"
-          " ragged_buffer_factor (up to buffer rounding). Requires sparse_matmul=True,"
-          " te_moe_block=False, use_ring_of_experts=True and use_ragged_sort=True."
+          " ragged_buffer_factor (up to buffer rounding). Requires sparse_matmul=True and"
+          " te_moe_block=False (plus use_ragged_sort=True when use_ring_of_experts=True)."
       ),
   )
 
@@ -8802,11 +8811,11 @@ class MaxTextConfig(
     prefix = f"moe_dropless_fallback='{mode}'"
     if self.num_experts <= 1:
       raise ValueError(f"{prefix} requires num_experts > 1.")
+    if self.te_moe_block or not self.sparse_matmul:
+      raise ValueError(f"{prefix} requires sparse_matmul=True and te_moe_block=False.")
     if self.ragged_buffer_factor <= 0:
       raise ValueError(f"{prefix} requires ragged_buffer_factor > 0.0.")
-    if mode == "step" and not self.use_ring_of_experts:
-      raise ValueError(f"{prefix} is currently only supported with use_ring_of_experts=True.")
-    if not self.use_ragged_sort:
+    if (mode == "layer" or self.use_ring_of_experts) and not self.use_ragged_sort:
       raise ValueError(f"{prefix} requires use_ragged_sort=True.")
     if self.num_moe_emb_chunks > 0:
       raise ValueError(f"{prefix} does not support num_moe_emb_chunks > 0.")
@@ -8946,14 +8955,13 @@ class MaxTextConfig(
         raise ValueError(f"moe_exclude_padding_from_routing=True is not supported with {setting}.")
 
   def validate_moe_log_max_load_ratio(self):
-    """Validates that moe_log_max_load_ratio is used with the ring-of-experts ragged path."""
-    if self.moe_log_max_load_ratio and not (
-        self.sparse_matmul and not self.te_moe_block and self.use_ring_of_experts and self.use_ragged_sort
-    ):
-      raise ValueError(
-          "moe_log_max_load_ratio=True requires sparse_matmul=True, te_moe_block=False,"
-          " use_ring_of_experts=True and use_ragged_sort=True."
-      )
+    """Validates that moe_log_max_load_ratio is used with sparse_matmul MoE (RoE ragged or A2A)."""
+    if not self.moe_log_max_load_ratio:
+      return
+    if self.te_moe_block or not self.sparse_matmul:
+      raise ValueError("moe_log_max_load_ratio=True requires sparse_matmul=True and te_moe_block=False.")
+    if self.use_ring_of_experts and not self.use_ragged_sort:
+      raise ValueError("moe_log_max_load_ratio=True with use_ring_of_experts=True requires use_ragged_sort=True.")
 
   def validate_moe_tc_ragged_sort(self):
     """Validates that moe_tc_ragged_sort is used with the truncated-buffer ring-of-experts ragged sort."""
@@ -11666,6 +11674,7 @@ class MaxTextConfig(
           "prefuse_moe_weights=False": not self.prefuse_moe_weights,
           "num_moe_emb_chunks <= 0": self.num_moe_emb_chunks <= 0,
           "num_moe_token_chunks <= 1": self.num_moe_token_chunks <= 1,
+          "moe_dropless_fallback=None": self.moe_dropless_fallback is None,
           "use_te_grouped_gemm=False": not self.use_te_grouped_gemm,
           "mlp_activations=['silu','linear']": list(self.mlp_activations) == ["silu", "linear"],
           "shard_exp_on_fsdp=False": not self.shard_exp_on_fsdp,
@@ -11682,7 +11691,6 @@ class MaxTextConfig(
                 "moe_tc_ragged_sort=True": self.moe_tc_ragged_sort,
                 "moe_tc_window_routing=True": self.moe_tc_window_routing,
                 "moe_fused_gmm3d_gmm_combine=True": self.moe_fused_gmm3d_gmm_combine,
-                "moe_dropless_fallback=None": self.moe_dropless_fallback is None,
                 "0 < ragged_buffer_factor < ep_size": 0 < self.ragged_buffer_factor < ep_size,
             }
         )
@@ -11776,10 +11784,10 @@ class MaxTextConfig(
       if self.model_name.startswith("deepseek4") and self.first_num_hash_layers > 0 and self.use_ring_of_experts:
         raise ValueError("DeepSeek V4 hash routing is currently not supported with ring of experts.")
       self.validate_ragged_buffer_factor()
-      self.validate_moe_dropless_fallback()
-      self.validate_moe_log_max_load_ratio()
       self.validate_moe_tc_ragged_sort()
       self.validate_moe_r2a_tc_sort()
+    self.validate_moe_dropless_fallback()
+    self.validate_moe_log_max_load_ratio()
     self.validate_moe_exclude_padding_from_routing()
     _validate_moe_unsliced_prefused_wi(self)
     self.validate_num_moe_emb_chunks()
@@ -12642,6 +12650,13 @@ class MaxTextConfig(
             f"max_target_length={self.max_target_length}."
         )
 
+    if self.moe_dropless_fallback == "step" and self.retry_num_moe_token_chunks > 1:
+      if self.max_target_length % self.retry_num_moe_token_chunks != 0:
+        raise ValueError(
+            f"retry_num_moe_token_chunks={self.retry_num_moe_token_chunks} must evenly divide "
+            f"max_target_length={self.max_target_length}."
+        )
+
     if self.moe_accumulate_chunk_wgrad and not (
         self.use_tokamax_gmm and self.use_gmm_v2 and self.num_moe_emb_chunks == 0 and not self.prefuse_moe_weights
     ):
@@ -12817,6 +12832,26 @@ class MaxTextConfig(
             f"num_moe_token_chunks={self.num_moe_token_chunks} must evenly divide the per-shard sequence length "
             f"(max_target_length={self.max_target_length}, activation_norm_length_routed sharding={routed_seq_shards})."
         )
+
+    if self.moe_dropless_fallback == "step" and self.retry_num_moe_token_chunks > 1:
+      rules_to_check = [("logical_axis_rules", self.logical_axis_rules)]
+      if (
+          self.eval_interval > 0
+          and self.logical_axis_rules_for_eval
+          and self.logical_axis_rules_for_eval != self.logical_axis_rules
+      ):
+        rules_to_check.append(("logical_axis_rules_for_eval", self.logical_axis_rules_for_eval))
+      for rules_name, rules in rules_to_check:
+        routed_seq_axes = axes_for_logical(rules, "activation_norm_length_routed")
+        routed_seq_shards = _resolved_axis_product(
+            self.mesh_axes, self.ici_parallelism, self.num_target_devices // max(self.num_slices, 1), routed_seq_axes
+        ) * _resolved_axis_product(self.mesh_axes, self.dcn_parallelism, self.num_slices, routed_seq_axes)
+        if self.max_target_length % (routed_seq_shards * self.retry_num_moe_token_chunks) != 0:
+          raise ValueError(
+              f"retry_num_moe_token_chunks={self.retry_num_moe_token_chunks} must evenly divide the per-shard "
+              f"sequence length under {rules_name} (max_target_length={self.max_target_length}, "
+              f"activation_norm_length_routed sharding={routed_seq_shards})."
+          )
 
     if self.quantization in JAX_MX_QUANTIZATIONS:
       self._validate_jax_mx_quantization()

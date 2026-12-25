@@ -356,7 +356,7 @@ class RouteOutput:
   required_rbf: Optional[jax.Array] = None
   # Scalar max over expert shards (and, after the mesh reduction, over EP groups) of the
   # tokens routed to a shard divided by the perfectly balanced load. Only set when
-  # moe_log_max_load_ratio=True on the ring-of-experts ragged path.
+  # moe_log_max_load_ratio=True on sparse_matmul MoE (ring-of-experts ragged or ragged all-to-all).
   max_load_ratio: Optional[jax.Array] = None
   # Inverse of sorted_selected_experts on the ring-of-experts ragged path, so the unsort backward does not re-sort to
   # get it. Set when moe_routing_maps is not "remat", and always with moe_routing_index_math="count".
@@ -6800,6 +6800,7 @@ class RoutedMoE(nnx.Module):
       all_shards_group_sizes = None
       reshaped_group_sizes = None
       required_rbf = None
+      max_load_ratio = None
       replica_plan = None
       has_overflow = False
       dispatch_a2a_params = None
@@ -6973,14 +6974,19 @@ class RoutedMoE(nnx.Module):
               pack_scales=self.config.moe_quantize_a2a_pack_scales,
               out_3d=use_r2a_tc_sort,
           )
-          if getattr(self.config, "log_required_ragged_buffer_factor", False):
-            required_rbf = self.required_ragged_buffer_factor(
+          log_required_rbf = getattr(self.config, "log_required_ragged_buffer_factor", False)
+          if log_required_rbf or log_max_load_ratio:
+            load_ratio = self.required_ragged_buffer_factor(
                 jnp.sum(global_group_sizes, axis=0),
                 local_tokens * num_ep,
                 num_ep,
                 expert_shard_id,
                 local_num_experts=local_expert_size,
             )
+            if log_required_rbf:
+              required_rbf = load_ratio
+            if log_max_load_ratio:
+              max_load_ratio = load_ratio
           if use_r2a_tc_sort:
             keep_3d = bool(self.config.moe_tc_ragged_3d_gmm) and self.config.num_moe_emb_chunks <= 0
             x, local_sorted_indices, group_sizes, selected_experts, local_tc_routing = RoutedMoE.local_permute_tc(
@@ -7044,6 +7050,9 @@ class RoutedMoE(nnx.Module):
           dropped_in_slice = jnp.maximum(routed_in_slice - kept_in_slice, 0.0)
           dropped_frac = global_dropped_frac(dropped_in_slice, routed_in_slice)
 
+      if log_max_load_ratio and max_load_ratio is None and num_ep == 1:
+        max_load_ratio = jnp.float32(1.0)
+
       return (
           x,
           RouteOutput(
@@ -7056,6 +7065,7 @@ class RoutedMoE(nnx.Module):
               local_group_sizes=local_group_sizes,
               has_overflow=has_overflow,
               required_rbf=required_rbf,
+              max_load_ratio=max_load_ratio,
               sorted_weights=sorted_weights,
               dropped_frac=dropped_frac,
           ),
