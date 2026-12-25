@@ -2024,6 +2024,8 @@ class AttentionOp(nnx.Module):
             "sv_diag_skip": self.sv_diag_skip,
             "qk_diag_grid": config.sa_qk_diag_grid,
         }
+        if self.qk_diag_skip and config.sa_diag_band_skip:
+          diag_skip_kwargs["diag_band_skip"] = True
       quant_kwargs = {}
       prescale_log2e = self.use_base2_exp and bool(getattr(config, "sa_q_prescaled_log2e", False))
       if _has_sa_quant_modes(config):
