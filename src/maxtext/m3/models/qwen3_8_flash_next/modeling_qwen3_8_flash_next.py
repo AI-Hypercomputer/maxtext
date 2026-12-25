@@ -1619,13 +1619,17 @@ class Qwen3_8Experts(nnx.Module):
       top_k_index = top_k_index.reshape(-1, top_k_index.shape[-1])
       top_k_weights = top_k_weights.reshape(-1, top_k_weights.shape[-1])
 
-    w_gate_up = jnp.asarray(self.gate_up_proj[...], dtype=self.dtype)[top_k_index]
+    valid = (top_k_index >= 0) & (top_k_index < self.num_experts)
+    safe_index = jnp.where(valid, top_k_index, 0)
+    safe_weights = jnp.where(valid, top_k_weights, jnp.zeros_like(top_k_weights))
+
+    w_gate_up = jnp.asarray(self.gate_up_proj[...], dtype=self.dtype)[safe_index]
     gate = jnp.einsum("td,tkdm->tkm", hidden_states.astype(self.dtype), w_gate_up[:, :, :, 0, :])
     up = jnp.einsum("td,tkdm->tkm", hidden_states.astype(self.dtype), w_gate_up[:, :, :, 1, :])
     act = jax.nn.silu(gate) * up
-    w_down = jnp.asarray(self.down_proj[...], dtype=self.dtype)[top_k_index]
+    w_down = jnp.asarray(self.down_proj[...], dtype=self.dtype)[safe_index]
     expert_out = jnp.einsum("tkm,tkmd->tkd", act, w_down)
-    out = jnp.einsum("tkd,tk->td", expert_out, top_k_weights.astype(expert_out.dtype))
+    out = jnp.einsum("tkd,tk->td", expert_out, safe_weights.astype(expert_out.dtype))
     out = out.astype(hidden_states.dtype)
 
     if len(orig_shape) == 3:
