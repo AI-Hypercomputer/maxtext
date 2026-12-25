@@ -658,6 +658,7 @@ class MoeTransposeWoDrhsDispatchTest(parameterized.TestCase):
             load_balance_loss_weight=0.0,
             moe_transpose_wo_drhs=True,
             moe_gmm_fusion_mode="none",
+            moe_ep_prescaled_weights=False,
             scan_layers=False,
         ),
         mesh=types.SimpleNamespace(axis_names=("fsdp", "expert"), shape={"fsdp": fsdp, "expert": ep}),
