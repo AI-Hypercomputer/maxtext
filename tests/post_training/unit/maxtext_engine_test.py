@@ -339,9 +339,29 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.assertTrue(issubclass(pretrain_engine.PreTrainingEngine, base_engine.BaseTrainingEngine))
     self.assertTrue(issubclass(maxtext_engine.MaxTextTrainingEngine, rl_engine.RLTrainingEngine))
     unimplemented_stubs = {"from_configs"}
+    implemented_on_base = {
+        "model",
+        "optimizer",
+        "state",
+        "train_step",
+        "micro_step_count",
+        "total_micro_steps",
+        "has_accumulated_grads",
+        "reset_accumulation",
+    }
+    writable_base_props = {"model", "optimizer", "state", "train_step"}
     for parent_cls in (base_engine.BaseTrainingEngine, rl_engine.RLTrainingEngine):
       for name, member in parent_cls.__dict__.items():
         if name.startswith("_") or name in unimplemented_stubs:
+          continue
+        if parent_cls is base_engine.BaseTrainingEngine and name in implemented_on_base:
+          self.assertNotIn(
+              name,
+              maxtext_engine.MaxTextTrainingEngine.__dict__,
+              msg=f"MaxTextTrainingEngine should inherit BaseTrainingEngine.{name}",
+          )
+          if isinstance(member, property):
+            self.assertEqual(member.fset is not None, name in writable_base_props, msg=name)
           continue
         self.assertIn(
             name,
