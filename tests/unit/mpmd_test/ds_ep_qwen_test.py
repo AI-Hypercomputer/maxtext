@@ -56,10 +56,12 @@ import collections
 import contextlib
 import dataclasses
 import functools
+import gc
 import io
 import math
 import os
 import pathlib
+import re
 import tempfile
 import types
 import unittest
@@ -87,6 +89,7 @@ from tests.unit.mpmd_test.ds_ep_test import (
     TILE,
     XLA_KERNELS,
     _count_eqns,
+    _count_eqns_outside_checkpoints,
     _program_jaxpr,
     assert_bitwise,
     assert_same_run,
@@ -98,7 +101,9 @@ from tests.unit.mpmd_test.ds_ep_test import (
     mode_run,
     pipe,
     reference,
+    run_pipe,
     tiny,
+    tiny_xla,
     zb_ep,
     zb_pipe,
 )
@@ -208,6 +213,20 @@ def qtiny_xla(layers=4, **kw):
       scfg,
       model=scfg.model.replace(dtype=jnp.float32, attention_kernel="tokamax_splash" if HAVE_TOKAMAX else "reference"),
   )
+
+
+# Q_TINY for context parallelism: 8 query and 4 kv heads (each a multiple of cp 4, which Ulysses' head exchange
+# wants), Gated DeltaNet chunks of 32 and Qwen3.8's partial RoPE, at seq 512: rows of 128 at cp 4 (4 GDN chunks, a
+# whole splash block, which kv_gather's backward with key segment ids takes), 256 at cp 2 (8 chunks).
+Q_CP = dict(num_query_heads=8, num_kv_heads=4, gdn_chunk_size=32, max_target_length=512, use_mrope=False)
+CP_SEQ = 512
+
+
+def qcp_xla(layers=8, **kw):
+  """qtiny_xla() at the context-parallel shape Q_CP (fp32, ragged_dot experts, the argsort dispatch, tokamax splash
+  where tokamax is installed)."""
+  scfg = qtiny_xla(layers, **kw)
+  return dataclasses.replace(scfg, model=scfg.model.replace(**Q_CP))
 
 
 def all_experts(scfg):
@@ -693,7 +712,6 @@ class QwenRefusals(unittest.TestCase):
     ep1 = dict(use_ragged_sort=True, fsdp=4, ep=1, fsdp_collectives="xla")
     ep1_argsort = dict(ep1, use_ragged_sort=False)
     cases = [
-        (dict(cp=2), "context parallelism is not implemented for the Qwen3.5 family"),
         (dict(model=m.replace(shared_experts=0)), "shared_experts=0: .*sigmoid-gated shared expert"),
         (dict(model=m.replace(moe_impl="dense")), "moe_impl='dense': .*no dense MoE"),
         (
@@ -729,8 +747,13 @@ class QwenRefusals(unittest.TestCase):
       with self.subTest(**{k: str(v)[:40] for k, v in kw.items()}), self.assertRaisesRegex(ValueError, msg):
         dataclasses.replace(base, **kw)
     # what they do take: the flags the ring + ragged-sort path ignores (as MaxText's does), the direct gather the
-    # ragged sort computes at ep 1, megablox's own dW, fp32 router logits, the manual GDN core
+    # ragged sort computes at ep 1, megablox's own dW, fp32 router logits, the manual GDN core; context parallelism,
+    # batch-split or not (the layers refuse it: test_context_parallel_reaches_the_layers)
     for kw in (
+        dict(cp=2),
+        dict(cp=2, batch_split=True),
+        dict(cp=2, cp_collectives="xla"),
+        dict(cp=2, cp_attn="kv_gather"),
         dict(model=m.replace(float32_weight_sum=False), **ring),
         dict(model=m.replace(moe_use_direct_token_gather=True), **ring),
         dict(model=m.replace(moe_use_direct_token_gather=True), **ep1),
@@ -743,6 +766,233 @@ class QwenRefusals(unittest.TestCase):
     # and one tpu7x-4x4x4 slice a stage at Qwen3.8's dims
     for fsdp, ep in ((16, 8), (4, 32), (1, 128)):
       ds_ep.StageConfig(model=Qwen35Config(**QWEN38), fsdp=fsdp, ep=ep, fsdp_collectives="xla")
+
+  @testing.needs_devices(8, "two stages of qtiny's fsdp 2 x ep 2")
+  def test_context_parallel_reaches_the_layers(self):
+    """--cp on a Qwen3.5-family model, batch-split or not, passes the stage config (cp_collectives 'xla' and cp_attn
+    'kv_gather' too) and the pipeline's rows -- refused by message where R = cp x mbs / (fsdp x ep) rows a device is
+    no whole number, odd under batch split, a row no whole number of Gated DeltaNet chunks ((seq / cp) %
+    gdn_chunk_size) or shorter than the conv's halo (gdn_conv_kernel_dim - 1 tokens) -- and every layer runs it,
+    unsplit and batch-split: the Gated DeltaNet (qwen35.gdn_cp) and the gated attention (qwen35.attention_cp), so a
+    pipeline of both builds, and an attention layer's mixer traces as a stage program traces it; from the command line
+    as from Python.  The stage config refuses the Gated DeltaNet settings the context-parallel layer leaves out, and
+    the gated attention settings its own does (num_kv_heads a multiple of cp, no cuDNN kernel).  Nothing compiles
+    here."""
+    base = qtiny(layers=4)  # fsdp 2 x ep 2, gdn_chunk_size 64
+    split = dataclasses.replace(base, batch_split=True)
+    short = dataclasses.replace(base, model=base.model.replace(gdn_chunk_size=2))  # rows of 2 tokens pass that check
+    for scfg, kw, msg in (  # the rows, before the layers
+        (base, dict(n_micro=8), "a microbatch of 1 sequences is 2 rows; context parallelism lays them out"),
+        (base, dict(seq=192), "rows of seq / cp = 96 tokens, want a multiple of gdn_chunk_size=64"),
+        (split, dict(n_micro=4), "is 1 a device, want an even number \\(cp=2: a row a chunk of seq / cp tokens"),
+        (short, dict(seq=4), "rows of seq / cp = 2 tokens, want gdn_conv_kernel_dim - 1 = 3 or more: a row's conv"),
+    ):
+      with self.subTest(msg=msg), self.assertRaisesRegex(ValueError, msg):
+        pipe(scfg, cp=2, **kw)
+    # chunks 0-2 one Gated DeltaNet layer each, chunk 3 the attention layer: unsplit they all build
+    for kw in (dict(), dict(cp_attn="kv_gather"), dict(cp_collectives="xla")):
+      with self.subTest(**kw):
+        p = pipe(dataclasses.replace(base, **kw), cp=2, n_micro=4)
+        self.assertEqual(([ch.kinds for ch in p.chunks][-1], p.cp), (("attn",), 2))
+        self.assertEqual(p.scfg.cp_attn, kw.get("cp_attn", "ulysses"))
+    for kw in (dict(), dict(cp_attn="kv_gather")):  # and batch-split: a row a half
+      with self.subTest(batch_split=True, **kw):
+        p = pipe(dataclasses.replace(split, **kw), cp=2, n_micro=2)
+        want = (2, 2, True, kw.get("cp_attn", "ulysses"))
+        self.assertEqual((p.cp, p.rows // 4, p.scfg.batch_split, p.scfg.cp_attn), want)
+    ch, _, progs = stage_chunk(dataclasses.replace(base, cp=2), (2, 3), mbs=8, seq=128)  # a GDN and the attention layer
+    self.assertEqual((ch.kinds, progs.n), (("gdn", "attn"), 2))
+
+    # an attention layer's mixer, traced as a stage program traces it: the scheme's collectives, scoped
+    def eqns(jaxpr):  # every equation, its sub-jaxprs' too
+      for e in jaxpr.eqns:
+        yield e
+        for v in e.params.values():
+          for sub in v if isinstance(v, (tuple, list)) else (v,):
+            if hasattr(getattr(sub, "jaxpr", sub), "eqns"):
+              yield from eqns(getattr(sub, "jaxpr", sub))
+
+    shapes = ds_ep.qwen_layer_shapes(base.model)
+    layer = {k: shapes["common"][k] for k in ("input_layernorm", "post_attention_layernorm")} | {"attn": shapes["attn"]}
+    layer = jax.tree.map(lambda s: jax.ShapeDtypeStruct(s, jnp.float32), layer, is_leaf=lambda t: isinstance(t, tuple))
+    for scheme, scopes in (("ulysses", {"cp_ulysses_qkv", "cp_ulysses_out"}), ("kv_gather", {"cp_kv_gather"})):
+      with self.subTest(scheme=scheme):
+        cp2 = dataclasses.replace(base, model=base.model.replace(attention_kernel="reference"), cp=2, cp_attn=scheme)
+        mixer = jax.shard_map(
+            lambda w, x, cp2=cp2: ds_ep.qwen_mixer_part(w, x, cp2),
+            mesh=dsp.stage_meshes(1, cp2.fsdp, cp2.ep)[0],
+            in_specs=(P(), P(ds_ep.FE)),
+            out_specs=P(ds_ep.FE),
+            check_vma=False,
+        )
+        jaxpr = jax.make_jaxpr(mixer)(layer, jax.ShapeDtypeStruct((8, 128, cp2.model.emb_dim), jnp.float32))
+        names = {str(e.source_info.name_stack) for e in eqns(jaxpr.jaxpr) if e.primitive.name == "ppermute"}
+        self.assertEqual(names, scopes)
+    m = base.model
+    for model, msg in (
+        (m.replace(gdn_scan_impl="triton"), "gdn_scan_impl='triton': its Triton kernels start the recurrent state"),
+    ):
+      with self.subTest(msg=msg):
+        with self.assertRaisesRegex(ValueError, f"^context parallelism \\(cp=2\\) and the Gated DeltaNet: {msg}"):
+          dataclasses.replace(base, model=model, cp=2)
+        dataclasses.replace(base, model=model)  # cp 1 takes them
+    dataclasses.replace(base, model=m.replace(gdn_conv_impl="shift"), cp=2)
+    # and the gated attention settings its context-parallel layer leaves out (qwen35.attention_cp), either scheme
+    ring4 = dict(fsdp=1, ep=4, fsdp_collectives="xla")
+    for kw, cp, msg in (
+        (ring4, 4, "num_kv_heads=2 is not a multiple of cp=4: Ulysses' exchange hands each rank of a CP group"),
+        (dict(ring4, cp_attn="kv_gather"), 4, "num_kv_heads=2 is not a multiple of cp=4"),
+        (dict(model=m.replace(attention_kernel="cudnn")), 2, "attention_kernel 'cudnn': cuDNN's fused attention takes"),
+    ):
+      with self.subTest(msg=msg, **{k: str(v)[:20] for k, v in kw.items()}):
+        with self.assertRaisesRegex(ValueError, f"^context parallelism \\(cp={cp}\\) and the gated attention: {msg}"):
+          dataclasses.replace(base, cp=cp, **kw)
+        dataclasses.replace(base, **{k: v for k, v in kw.items() if k != "cp_attn"})  # cp 1 takes them
+    ap = dsp.make_parser()
+    args = list(Q_TINY_ARGS) + ["--cp", "2"]  # fsdp 1 x ep 2, a microbatch of 2 sequences: 4 rows, 2 a device
+    for extra in ([], ["--cp-collectives", "xla"], ["--cp-attn", "kv_gather"]):
+      with self.subTest(extra=extra):  # chunk 0 layer 0, chunk 1 layers 1-3 (--layer-split 1,3): the attention layer 3
+        p = dsp.build(ap.parse_args(args + extra))
+        want = (2, "xla" if "xla" in extra else "auto", "kv_gather" if "kv_gather" in extra else "ulysses")
+        self.assertEqual((p.cp, p.scfg.cp_collectives, p.scfg.cp_attn), want)
+        self.assertEqual([ch.kinds for ch in p.chunks], [("gdn",), ("gdn", "gdn", "attn")])
+    p = dsp.build(ap.parse_args(args + ["--batch-split"]))
+    self.assertEqual((p.cp, p.scfg.batch_split), (2, True))
+    self.assertEqual([ch.kinds for ch in p.chunks], [("gdn",), ("gdn", "gdn", "attn")])
+    with self.assertRaisesRegex(ValueError, "^context parallelism \\(cp=2\\) and the Gated DeltaNet: gdn_scan_impl"):
+      dsp.build(ap.parse_args(args + ["--gdn-scan", "triton"]))
+
+  def test_context_parallel_schedules(self):
+    """At cp > 1 a Qwen3.5-family pipeline runs its plain forward and backward programs under any order of them --
+    breadth, 1f1b, the interleaved order -- and refuses, by message and before anything is built, the schedules that
+    build other programs: a split backward (zbh1, zbh2, a custom order's I and W ops), F&B pairs (the interleaved
+    order's pairs, a custom order's fuse), the stash scheduler's remat search, saved residuals -- batch-split or not;
+    the interleaved order's empty list of paired stages pairs none, as no list.  (DeepSeek-V3's MLA runs F&B pairs and
+    the stash schedule under cp: cp_test.CPPipeline.)"""
+    unsplit = qtiny(layers=4, fsdp=1, ep=2)  # cp 2: 4 rows a microbatch, 2 a device (a row a half)
+    head = (
+        "^cp=2 on a Qwen3.5-family model: its context-parallel layers run in the plain forward and backward programs, "
+        "under any order of them, not in "
+    )
+    custom = [(0, "F", 0), (1, "F", 0), (1, "B", 0), (0, "B", 0)]
+    cases = (
+        (dict(schedule="zbh1", chunks_per_stage=1), "a split backward \\(I / W ops: zbh1, zbh2 or a custom order's\\)$"),
+        (dict(schedule="zbh2", chunks_per_stage=1), "a split backward"),
+        (dict(schedule=custom[:2] + [(1, "I", 0), (1, "W", 0), (0, "B", 0)], chunks_per_stage=1), "a split backward"),
+        (dict(schedule="interleaved", pair_stages="all"), "F&B pairs \\(a forward and a backward in one program\\)$"),
+        (dict(schedule=custom, fuse={1}, chunks_per_stage=1), "F&B pairs"),
+        (dict(schedule="stash"), "schedule 'stash' \\(its search of remat orders\\)$"),
+        (dict(save_residuals=True), "save_residuals \\(the forward keeps its VJP's residuals\\)$"),
+    )
+    for scfg in (unsplit, dataclasses.replace(unsplit, batch_split=True)):
+      for kw, msg in cases:
+        kw = dict(kw)
+        save = kw.pop("save_residuals", False)
+        sub = {k: str(v)[:30] for k, v in kw.items()}
+        with self.subTest(batch_split=scfg.batch_split, save_residuals=save, **sub):
+          with self.assertRaisesRegex(ValueError, head + msg):
+            pipe(dataclasses.replace(scfg, save_residuals=save), cp=2, **kw)
+      for schedule in ("breadth", "1f1b", "interleaved"):
+        with self.subTest(batch_split=scfg.batch_split, schedule=schedule):
+          p = pipe(scfg, cp=2, schedule=schedule)
+          self.assertEqual((p.cp, p.scfg.batch_split), (2, scfg.batch_split))
+      for no_pairs in ((), []):  # the interleaved order with an empty list of paired stages: no pairs, as with none
+        with self.subTest(batch_split=scfg.batch_split, pair_stages=no_pairs):
+          p = pipe(scfg, cp=2, schedule="interleaved", pair_stages=no_pairs)
+          self.assertEqual((p.cp, p.fuse), (2, frozenset()))
+
+  def test_context_parallel_refusals(self):
+    """Every refusal context parallelism meets, by message, in one place: from the command line wherever a flag asks
+    for it -- `build` (which main calls before anything runs) -- and from Python where no flag does (packed documents
+    into the context-parallel Gated DeltaNet, the cuDNN kernel).  The Qwen3.5 family's: num_kv_heads not a multiple of
+    cp (either --cp-attn), rows of seq / cp tokens no whole number of Gated DeltaNet chunks, the Triton scan, packed
+    documents, the cuDNN kernel, an odd number of rows a device under --batch-split, and the schedules nothing holds
+    against its context-parallel layers -- a split backward, F&B pairs, the stash scheduler, saved residuals.
+    DeepSeek-V3's: --cp-attn, --cp-collectives xla, --batch-split (native or Lineage's
+    layers), MTP and the sequence-wise aux loss.  And what context parallelism takes: --gdn-conv shift, and either
+    fold form, --gdn-cp-fold tree (the default) or scan.  Nothing compiles here."""
+    from tests.unit.mpmd_test.ds_ep_test import TINY_ARGS  # pylint: disable=import-outside-toplevel
+
+    ap = dsp.make_parser()
+    qwen = list(Q_TINY_ARGS) + ["--cp", "2"]  # fsdp 1 x ep 2, R = 2 rows a device
+    ring4 = qwen + ["--ep", "4"]  # fsdp 1 x ep 4 (a flag given twice: the last wins)
+    ds = list(TINY_ARGS) + ["--cp", "2"]
+    gdn = "^context parallelism \\(cp=2\\) and the Gated DeltaNet: "
+    attn = "^context parallelism \\(cp=4\\) and the gated attention: num_kv_heads=2 is not a multiple of cp=4"
+    sched = (
+        "^cp=2 on a Qwen3.5-family model: its context-parallel layers run in the plain forward and backward programs, "
+        "under any order of them, not in "
+    )
+    for args, error, msg in (
+        (ring4 + ["--cp", "4"], ValueError, attn),
+        (ring4 + ["--cp", "4", "--cp-attn", "kv_gather"], ValueError, attn),
+        (
+            ring4 + ["--cp", "4", "--heads", "8", "--kv-heads", "4", "--seq", "384"],
+            ValueError,
+            "rows of seq / cp = 96 tokens, want a multiple of gdn_chunk_size=64",
+        ),
+        (qwen + ["--gdn-scan", "triton"], ValueError, gdn + "gdn_scan_impl='triton'"),
+        (qwen + ["--batch-split", "--gbs", "2", "--mb", "2"], ValueError, "is 1 a device, want an even number"),
+        (qwen + ["--schedule", "zbh1"], ValueError, sched + "a split backward"),
+        (qwen + ["--schedule", "zbh2"], ValueError, sched + "a split backward"),
+        (
+            qwen + ["--schedule", "interleaved", "--vv", "2", "--layer-split", "1,1,1,1", "--pair-stages", "all"],
+            ValueError,
+            sched + "F&B pairs",
+        ),
+        (qwen + ["--schedule", "stash"], ValueError, sched + "schedule 'stash'"),
+        (qwen + ["--save-residuals", "on"], ValueError, sched + "save_residuals"),
+        (ds + ["--cp-attn", "ulysses"], ValueError, "^cp_attn 'ulysses': how a Qwen3.5-family model's gated attention"),
+        (ds + ["--cp-collectives", "xla"], ValueError, "^cp_collectives 'xla' \\(cp=2\\): DeepSeek-V3's MLA gathers"),
+        (
+            ds + ["--batch-split", "--batch-split-impl", "native", "--gbs", "8"],
+            ValueError,
+            "^batch_split on DeepSeek-V3 runs without context parallelism \\(cp=2\\): use cp 1",
+        ),
+        (
+            ds + ["--batch-split", "--batch-split-impl", "lineage", "--gbs", "8"],
+            ValueError,
+            "cp 2: Lineage's layers run without context parallelism",
+        ),
+        (ds + ["--mtp", "1"], ValueError, "^MTP shifts tokens along the sequence: not under context parallelism"),
+        (
+            ds + ["--lb-loss-weight", "0.01"],
+            ValueError,
+            "the pipeline runs Megatron-LM's sequence-wise aux loss .*, without context parallelism",
+        ),
+    ):
+      with self.subTest(args=" ".join(args[-8:])):
+        with self.assertRaisesRegex(error, msg):
+          dsp.build(ap.parse_args(args))
+    # from Python: the settings no flag gives
+    base = qtiny(layers=4)
+    m = base.model
+    with self.assertRaisesRegex(ValueError, "^context parallelism \\(cp=2\\) and the gated attention: attention_kernel"):
+      dataclasses.replace(base, model=m.replace(attention_kernel="cudnn"), cp=2)
+    from maxtext.experimental.mpmd.jax.qwen35 import gdn_cp as q_gdn_cp  # pylint: disable=import-outside-toplevel
+
+    group = types.SimpleNamespace(cp=2, ep=2, cp_collectives="auto")  # the pipeline passes no segment ids: by hand
+    w = jax.tree.map(
+        lambda s: jax.ShapeDtypeStruct(s, jnp.float32),
+        ds_ep.qwen_layer_shapes(m)["gdn"],
+        is_leaf=lambda t: isinstance(t, tuple),
+    )
+    pre = jax.shard_map(
+        lambda w, x, seg: q_gdn_cp.gdn_pre(w, x, m, group, segment_ids=seg)[0],
+        mesh=dsp.stage_meshes(1, 1, 2)[0],
+        in_specs=(P(), P(ds_ep.FE), P(ds_ep.FE)),
+        out_specs=P(ds_ep.FE),
+        check_vma=False,
+    )
+    rows = jax.ShapeDtypeStruct((4, 128, m.emb_dim), jnp.float32), jax.ShapeDtypeStruct((4, 128), jnp.int32)
+    with self.assertRaisesRegex(ValueError, gdn + "packed documents \\(segment ids\\)"):
+      jax.make_jaxpr(pre)(w, *rows)
+    p = dsp.build(ap.parse_args(qwen + ["--gdn-conv", "shift"]))  # what it takes
+    self.assertEqual((p.cp, p.scfg.model.gdn_conv_impl, p.scfg.model.gdn_cp_fold), (2, "shift", "tree"))
+    p = dsp.build(ap.parse_args(qwen + ["--gdn-cp-fold", "scan"]))
+    self.assertEqual((p.cp, p.scfg.model.gdn_cp_fold), (2, "scan"))
+    with self.assertRaisesRegex(ValueError, "^gdn_cp_fold must be one of \\('tree', 'scan'\\), got 'pairs'$"):
+      m.replace(gdn_cp_fold="pairs")
 
   def test_pipeline(self):
     """No stash modes (STASH_POLICIES name MLA's residuals) -- no stash policy, under any schedule -- and no 'auto'
@@ -1246,6 +1496,25 @@ class QwenFlops(unittest.TestCase):
     devices = 2 * axes["fsdp"] * axes["ep"]
     self.assertAlmostEqual(dsp.maxtext_tflops_per_device(p), (w + a) / devices / 1e12, places=15)
     self.assertGreater(a, 0)
+
+  @testing.needs_devices(8, "two stages of fsdp 1 x ep 4: cp 4 on an expert axis of 4")
+  def test_context_parallelism_counts_the_whole_sequences(self):
+    """Under --cp a device's rows are seq / cp tokens, but a step trains gbs whole sequences, each token's attention
+    over every token before it in its sequence: the per-device TFLOP a step at cp 2 and 4 is cp 1's, MaxText's for
+    gbs x seq tokens of seq-long sequences over S x fsdp x ep devices -- not the count for sequences of seq / cp,
+    whose causal attention term is 1 / cp of it, which the rows' length would give.  (The fold, the state chain and
+    kv_gather's masked kernel work are no model FLOPs, uncounted, as remat's recompute is.)"""
+    scfg = qcp_xla(layers=8, fsdp=1, ep=4, fsdp_collectives="xla")
+    p = {cp: pipe(scfg, cp=cp, n_micro=2, seq=CP_SEQ) for cp in (1, 2, 4)}
+    self.assertEqual([p[cp].row_len for cp in (1, 2, 4)], [CP_SEQ, CP_SEQ // 2, CP_SEQ // 4])
+    w, a = dsp.qwen_training_flops(p[1].scfg.model, 8 * CP_SEQ, CP_SEQ)
+    for cp in (1, 2, 4):
+      with self.subTest(cp=cp):
+        self.assertEqual(dsp.maxtext_tflops_per_device(p[cp]), (w + a) / 8 / 1e12)
+    for cp in (2, 4):
+      w_row, a_row = dsp.qwen_training_flops(p[1].scfg.model, 8 * CP_SEQ, CP_SEQ // cp)
+      self.assertEqual(w_row, w)
+      self.assertLess(a_row, a)  # the causal attention term grows with the sequence the tokens attend over
 
   def test_against_maxtexts_function(self):
     """Bit-identical (to 1e-12) to MaxText's calculate_tflops_training_per_device itself, given the qwen3_5 fields
@@ -1996,6 +2265,112 @@ class QwenBatchSplit(unittest.TestCase):
       self.assertIn(scope, text)
 
 
+def four_phase_split_layers(ws, xa, xb, keys, scfg, stacked=None):
+  """ds_ep.split_layers' phases without context parallelism as a loop of four phases a layer, the form it had before
+  its segment zipper (BatchSplitZipper holds the zipper's programs to this one's at cp 1).  A frozen copy, test-only:
+  a deliberate change of split_layers' cp 1 phases moves it along."""
+  bar = jax.lax.optimization_barrier
+  half = lambda i: contextlib.nullcontext() if i == 0 else ds_ep._untied()  # noqa: E731
+  acc = scfg.split_dw == "acc"
+
+  def attn(i, w, x):
+    with half(i):
+      h, hn = ds_ep.attention_part(w, x, scfg)
+      return h, hn, ds_ep.moe_scores(ds_ep.routed_tree(w, scfg), hn, scfg)
+
+  def dispatch(i, hn, scores):
+    return ds_ep.moe_dispatch(hn, scores, scfg, f"mb{i}")
+
+  def experts(i, l, xg, sg, key, hn, passed=None):
+    w = ws[l]
+    st = None if stacked is None else (stacked, l)
+    with half(i):
+      wr = ds_ep.routed_tree(w, scfg)
+      d0 = ds_ep._dw0_for(l)
+      own = d0 is not None and any(jnp.dtype(d0[k].dtype) != jnp.dtype(wr[k].dtype) for k in d0)
+      wm = {**wr, **passed} if passed and not own else wr
+      if acc and i == 0:
+        routed, out = ds_ep.moe_experts(wm, xg, sg, key, scfg, pass_weights=True, stacked=st, dw0=d0 if own else None)
+      else:
+        start = passed if own and acc and passed else (d0 if i == 1 else None)
+        routed, out = ds_ep.moe_experts(wm, xg, sg, key, scfg, stacked=st, dw0=start), {}
+      return (routed, ds_ep.shared_part(w, hn, scfg)), out
+
+  def combine(i, y):
+    return ds_ep.moe_combine(y, scfg, f"mb{i}")
+
+  n = len(ws)
+  if not n:
+    return xa, xb
+  ha, hna, sa = attn(0, ws[0], xa)
+  for l in range(n):
+    w, (ka, kb) = ws[l], keys[l]
+    (ga, gsa), (hb, hnb, sb) = bar((dispatch(0, hna, sa), attn(1, w, xb)))
+    ea_sha, passed = experts(0, l, ga, gsa, ka, hna)
+    (ea, sha), (gb, gsb) = bar((ea_sha, dispatch(1, hnb, sb)))
+    ca, (eb, shb) = bar((combine(0, ea), experts(1, l, gb, gsb, kb, hnb, passed)[0]))
+    xa = (ca + sha) + ha
+    if l + 1 < n:
+      (ha, hna, sa), cb = bar((attn(0, ws[l + 1], xa), combine(1, eb)))
+    else:
+      cb = bar(combine(1, eb))
+    xb = (cb + shb) + hb
+  return xa, xb
+
+
+@testing.needs_devices(4)
+class BatchSplitZipper(unittest.TestCase):
+  """ds_ep.split_layers runs the batch split's phases as a zipper of segments (mb1 one segment behind mb0, one
+  barrier a slot); without context parallelism a layer's segments are the four phases, and the zipper traces them op
+  for op as the four-phase loop did (`four_phase_split_layers`): every dispatched program's jaxpr the same, under
+  either mixer and the DeepSeek-V3 layers, with prefetch pins, split_dw 'sum' and a rematerialized fused last chunk.
+  Nothing compiles."""
+
+  CASES = {
+      "two-layer chunks, both mixers": lambda: pipe(
+          qtiny_xla(layers=8, batch_split=True), n_micro=2, global_batch=16, fsdp_scope="step"
+      ),
+      "split_dw sum, fused last chunk rematerialized": lambda: pipe(
+          qtiny_xla(layers=8, batch_split=True, remat_fused_last=True, split_dw="sum"),
+          n_micro=2,
+          global_batch=16,
+      ),
+      "prefetch pins": lambda: pipe(
+          qtiny_xla(layers=8, batch_split=True, fsdp_collectives="xla"),
+          n_micro=2,
+          global_batch=16,
+          prefetch_pin="hn=00.mlp.routed_experts.wi_0,00.mlp.routed_experts.wo",
+      ),
+      "DeepSeek-V3 layers, prefetch pins": lambda: pipe(
+          tiny_xla(fsdp_collectives="xla", batch_split=True, batch_split_impl="native"),
+          n_micro=2,
+          global_batch=16,
+          fsdp_scope="step",
+          prefetch_pin="hn=moe.wi_0;xs=moe.wo",
+      ),
+  }
+
+  @staticmethod
+  def jaxprs(p):
+    out = {}
+    for key in dict.fromkeys(p.dispatched()):
+      f = p.progs[key[0]].program(key[1])
+      out[f"{f.__name__} (chunk {key[0]})"] = str(f.trace(*p._desc_avals(*key)).jaxpr)
+    return out
+
+  @testing.slow
+  def test_cp1_programs_are_the_four_phase_order(self):
+    for case, build in self.CASES.items():
+      with self.subTest(case):
+        with mock.patch.object(ds_ep, "split_layers", four_phase_split_layers):
+          want = self.jaxprs(build())
+        got = self.jaxprs(build())
+        self.assertEqual(set(got), set(want))
+        self.assertGreater(sum("optimization_barrier" in t for t in got.values()), 0)
+        for name in want:
+          self.assertEqual(got[name], want[name], name)
+
+
 # ------------------------------------------------------------ the split backward (I and W)
 @testing.needs_devices(4)
 class QwenSplitBackward(unittest.TestCase):
@@ -2204,6 +2579,832 @@ class QwenAgainstPort(unittest.TestCase):
     for e, path in rows:
       self.assertLess(e, leaf_bound(path), path)
     self.assertGreater(cos, 0.999999)
+
+
+# ------------------------------------------------------------ context parallelism, unsplit
+def check_against_whole_sequences(
+    t, cp, fsdp, ep, cp_attn, gbs=8, batch_split=False, layer_split=(2, 2, 2, 2), stage=None, **plan
+):
+  """The pipeline of Qwen3.5-family chunks under --cp (`cp_attn`; with `batch_split` each device's rows as two
+  halves, a row each; `stage` StageConfig fields of its own, e.g. its shard mode) at R = 2 rows a device, `plan` its
+  schedule's keywords, against the UNSPLIT pipeline at cp 1 on the whole sequences (the StageConfig defaults): the same
+  tokens and weights (init_by_chunk), top-k routing (random routing draws over the EP group's tokens, which context
+  parallelism lays out otherwise), fp32 without MaxText.  V = 2 chunks a stage of the layers cut `layer_split` ((2, 2,
+  2, 2): two stages of [GDN, GDN] and [GDN, attention] chunks; (2, 2): one stage).  The loss within 1e-5 and every
+  gradient leaf within 1e-4, max |a - b| / max |b| (cp_test's metric; L2-rel printed beside it) -> the CP pipeline."""
+  per_stage = fsdp * ep
+  scfg = qcp_xla(
+      layers=sum(layer_split),
+      fsdp=fsdp,
+      ep=ep,
+      random_routing=False,
+      fsdp_collectives="xla" if max(fsdp, ep) > 2 else "ppermute",
+      cp_attn=cp_attn,
+  )
+  mk = lambda s, c, m, **kw: dsp.Pipeline(
+      s,
+      n_stages=len(layer_split) // 2,
+      chunks_per_stage=2,
+      n_micro=m,
+      global_batch=gbs,
+      seq=CP_SEQ,
+      layer_split=layer_split,
+      cp=c,
+      init_by_chunk=True,
+      **kw,
+  )
+  # R = 2 rows a device; whole sequences, unsplit
+  p = mk(dataclasses.replace(scfg, batch_split=batch_split, **(stage or {})), cp, gbs * cp // (per_stage * 2), **plan)
+  q = mk(scfg, 1, gbs // per_stage)
+  got = (p.rows // per_stage, p.row_len, p.scfg.cp_attn, p.scfg.batch_split)
+  t.assertEqual(got, (2, CP_SEQ // cp, cp_attn, batch_split))
+  t.assertEqual([ch.kinds for ch in p.chunks], [("gdn", "gdn"), ("gdn", "attn")] * (len(layer_split) // 2))
+  params, _, wc0 = p.init(jax.random.key(1))
+  params_q, _, wc0_q = q.init(jax.random.key(1))
+  for a, b in zip(jax.tree.leaves(p.chunk_trees(params)), jax.tree.leaves(q.chunk_trees(params_q)), strict=True):
+    np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+  rng = np.random.default_rng(0)
+  toks = rng.integers(0, scfg.model.vocab_size, size=(gbs, CP_SEQ), dtype=np.int32)
+  tgts = np.roll(toks, -1, axis=1)
+  runs = []
+  for r, w, wc in ((p, params, wc0), (q, params_q, wc0_q)):
+    grads, _, lacc = r.loss_and_grads_overlap(w, wc, r.put_batch(toks, tgts))
+    runs.append((float(jnp.sum(lacc)), [jax.tree.map(np.asarray, tree) for tree in r.chunk_trees(list(grads))]))
+  (loss, g), (loss_q, g_q) = runs
+  errs = []
+  for c, (a, b) in enumerate(zip(g, g_q, strict=True)):
+    for (path, x), y in zip(jax.tree_util.tree_flatten_with_path(a)[0], jax.tree.leaves(b), strict=True):
+      errs.append((max_rel(x, y), l2_rel(x, y), f"chunk {c} {jax.tree_util.keystr(path)}"))
+  worst = max(errs)
+  print(
+      f"cp={cp} fsdp={fsdp} ep={ep} {cp_attn}{' batch split' if batch_split else ''}{f' {stage}' if stage else ''} "
+      f"(M={p.M}, {p.schedule_name}, {p.fsdp_scope}) vs whole sequences (M={q.M}): loss {loss:.7f} vs {loss_q:.7f}, "
+      f"worst grad max-rel {worst[0]:.2e} (L2-rel {worst[1]:.2e}) at {worst[2]}; worst L2-rel "
+      f"{max(e[1] for e in errs):.2e}"
+  )
+  t.assertLess(abs(loss - loss_q) / abs(loss_q), 1e-5)
+  for e, _, at in errs:
+    t.assertLess(e, 1e-4, at)
+  gc.collect()
+  return p
+
+
+@testing.needs_devices(8, "two stages of fsdp 1 x ep 4 (cp 4 on an expert axis of 4) or fsdp 2 x ep 2")
+class QwenContextParallel(unittest.TestCase):
+  """The unsplit pipeline of Qwen3.5-family chunks under --cp -- each sequence cut into cp rows on a CP group of
+  'expert' devices, R = 2 rows a device: the Gated DeltaNet's halo and state chain (qwen35.gdn_cp), the gated
+  attention's Ulysses head exchange or kv gather (qwen35.attention_cp), the positions of the rows' tokens -- against
+  the same pipeline at cp 1 on the whole sequences: the same tokens and weights (init_by_chunk), top-k routing (random
+  routing draws over the EP group's tokens, which context parallelism lays out otherwise), fp32 without MaxText.  Two
+  stages, V = 2, 8 layers cut (2, 2, 2, 2): chunks of [GDN, GDN] and [GDN, attention], so a chunk holds both mixers and
+  every cut but the stages' is inside a 4-layer block.  The loss within 1e-5 and every gradient leaf within 1e-4,
+  max |a - b| / max |b| (cp_test's metric; L2-rel printed beside it); and once against the qwen35 port."""
+
+  def check(self, cp, fsdp, ep, cp_attn, gbs=8):
+    check_against_whole_sequences(self, cp, fsdp, ep, cp_attn, gbs)
+
+  @pytest.mark.scheduled_only
+  def test_cp2_ulysses_a_cp_group_an_fsdp_row(self):
+    """cp 2 on fsdp 2 x ep 2: a CP group an 'fsdp' row, its ring the whole 'expert' axis."""
+    self.check(2, fsdp=2, ep=2, cp_attn="ulysses")
+
+  @pytest.mark.scheduled_only
+  def test_cp2_ulysses_two_cp_groups_a_ring(self):
+    """cp 2 on fsdp 1 x ep 4: two CP groups on one 'expert' ring."""
+    self.check(2, fsdp=1, ep=4, cp_attn="ulysses")
+
+  @pytest.mark.scheduled_only
+  def test_cp4_ulysses(self):
+    """cp 4 on fsdp 1 x ep 4, a CP group the ring: two query heads and the kv head they read a rank (H / cp = 2,
+    Hkv / cp = 1)."""
+    self.check(4, fsdp=1, ep=4, cp_attn="ulysses")
+
+  @pytest.mark.scheduled_only
+  def test_cp2_kv_gather(self):
+    """kv_gather at cp 2 on fsdp 1 x ep 4: two CP groups on one 'expert' ring."""
+    self.check(2, fsdp=1, ep=4, cp_attn="kv_gather")
+
+  @pytest.mark.scheduled_only
+  def test_cp4_kv_gather(self):
+    """kv_gather at cp 4 on fsdp 1 x ep 4: three earlier chunks' keys and values at most, rank 0's none."""
+    self.check(4, fsdp=1, ep=4, cp_attn="kv_gather")
+
+  @pytest.mark.scheduled_only
+  def test_cp2_against_the_qwen35_port(self):
+    """The cp 2 pipeline (fsdp 1 x ep 4, two CP groups a ring, ulysses) against the qwen35 port on the whole
+    sequences, as QwenAgainstPort holds the cp 1 pipeline: every token on every expert, the norm scales off their
+    init, two chunks cut inside the block (1, 3) -- the head's chunk holds two GDN layers and the attention one --
+    the loss to 1e-5, every gradient leaf to 1e-4 L2-rel (A_log and dt_bias, `leaf_bound`, to 5e-4), whole-model
+    cosine 0.999999."""
+    scfg = all_experts(qcp_xla(layers=4, fsdp=1, ep=4, fsdp_collectives="xla"))
+    p = dsp.Pipeline(
+        scfg, n_stages=2, chunks_per_stage=1, n_micro=2, global_batch=8, seq=CP_SEQ, layer_split=(1, 3), cp=2
+    )
+    self.assertEqual((p.cp, p.rows // 4, p.scfg.cp_attn), (2, 2, "ulysses"))
+    params, _, _ = p.init(jax.random.key(0))
+    params = perturb_norms(params, seed=7)
+    wc0 = [st.gather_first(w) for st, w in zip(p.stages, params)]
+    rng = np.random.default_rng(0)
+    tokens = rng.integers(0, scfg.model.vocab_size, size=(p.gbs, p.seq), dtype=np.int32)
+    targets = np.roll(tokens, -1, axis=1)
+    grads, _, lacc = p.loss_and_grads_overlap(params, wc0, p.put_batch(tokens, targets))
+    loss = float(jnp.sum(lacc))
+    host = lambda trees: [jax.tree.map(np.asarray, t) for t in trees]
+    cfg = port_cfg(scfg.model)
+    ref_loss, ref = port_loss_and_grads(cfg, port_tree(p, host(p.chunk_trees(params))), tokens, targets)
+    rows, cos, ratio = tree_errors(port_tree(p, host(p.chunk_trees(grads))), ref)
+    rest = [r for r in rows if not r[1].endswith(DECAY_LEAVES)]
+    print(
+        f"cp=2 port: loss {loss:.7f} ref {ref_loss:.7f} cosine {cos:.10f} norm ratio {ratio:.7f} worst leaf "
+        f"{rows[0][0]:.3g} at {rows[0][1]}, of the rest {rest[0][0]:.3g} at {rest[0][1]}"
+    )
+    self.assertLess(abs(loss - ref_loss) / abs(ref_loss), 1e-5)
+    for e, path in rows:
+      self.assertLess(e, leaf_bound(path), path)
+    self.assertGreater(cos, 0.999999)
+
+
+# ------------------------------------------------------------ context parallelism under batch split
+# A batch-split forward's slots, followed through its jaxpr by data flow from the halves' inputs
+_HALF_MARKS = {"batch_split_half_mb0": "mb0", "batch_split_half_mb1": "mb1"}
+_COLLECTIVES = {"all_gather", "reduce_scatter", "psum_scatter", "ppermute", "all_to_all", "psum", "all_reduce"}
+_COMPUTE = {"dot_general", "ragged_dot_general", "pallas_call", "conv_general_dilated"}
+_CALL_BODIES = {
+    "pjit": "jaxpr",
+    "closed_call": "call_jaxpr",
+    "core_call": "call_jaxpr",
+    "custom_jvp_call": "call_jaxpr",
+    "custom_vjp_call": "call_jaxpr",
+    "checkpoint": "jaxpr",
+    "remat": "jaxpr",
+}
+_SCOPE_TAG = re.compile(r"\b((?:ep|cp)_[a-z_]+)\)*(?:/(mb[01])\b)?")
+
+
+def marking_halves(split_layers):
+  """`split_layers` with its halves' inputs named batch_split_half_mb0 / _mb1 (checkpoint_name: an identity, no op
+  of its own), the marks `split_slots` follows."""
+
+  def marked(ws, xa, xb, keys, scfg, stacked=None):
+    xa = jax.ad_checkpoint.checkpoint_name(xa, "batch_split_half_mb0")
+    xb = jax.ad_checkpoint.checkpoint_name(xb, "batch_split_half_mb1")
+    return split_layers(ws, xa, xb, keys, scfg, stacked)
+
+  return marked
+
+
+def _halves(jaxpr, ins, visit, stack="", top=None, env=None):
+  """Which batch-split halves each value of `jaxpr` derives from (frozensets of 'mb0' / 'mb1'), given its inputs'
+  `ins`: from the halves' marks (`marking_halves`), position by position through optimization barriers, into a
+  call's body so that each output gets what it reads (mb0's handed-on expert weights come out of a custom VJP beside
+  its product); any other body (a scan's) gets its inputs' union.  visit(eqn, its name stack, its inputs' halves,
+  the index of its top-level equation) for every equation, nested ones too; `env`, a dict if given, is left holding
+  the halves of each of `jaxpr`'s own values -> the outputs' halves."""
+  env = {} if env is None else env
+  env.update(zip(jaxpr.invars, ins))
+  get = lambda v: frozenset() if type(v).__name__ == "Literal" else env.get(v, frozenset())  # noqa: E731
+  for i, eqn in enumerate(jaxpr.eqns):
+    got = [get(v) for v in eqn.invars]
+    union = frozenset().union(*got)
+    at = i if top is None else top
+    name_stack = "/".join(x for x in (stack, str(eqn.source_info.name_stack)) if x)
+    visit(eqn, name_stack, union, at)
+    prim = eqn.primitive.name
+    body = eqn.params.get(_CALL_BODIES.get(prim, ""))
+    body = getattr(body, "jaxpr", body)
+    if prim == "name" and eqn.params.get("name") in _HALF_MARKS:
+      outs = [frozenset({_HALF_MARKS[eqn.params["name"]]})]
+    elif prim == "optimization_barrier":
+      outs = got
+    elif body is not None and len(body.invars) == len(eqn.invars) and len(body.outvars) == len(eqn.outvars):
+      outs = _halves(body, got, visit, name_stack, at)
+    else:
+      for v in eqn.params.values():
+        for sub in v if isinstance(v, (tuple, list)) else (v,):
+          sub = getattr(sub, "jaxpr", sub)
+          if hasattr(sub, "eqns"):
+            _halves(sub, [union] * len(sub.invars), visit, name_stack, at)
+      outs = [union] * len(eqn.outvars)
+    env.update(zip(eqn.outvars, outs))
+  return [get(v) for v in jaxpr.outvars]
+
+
+def split_slots(closed):
+  """A batch-split forward's jaxpr (its halves marked: `marking_halves`), the stage program's shard_map body cut at
+  its optimization barriers -> [region]: region 0 up to the first barrier (the chunk's first slot and the one the
+  first barrier closes), region r the slot the (r + 1)th closes, and one after the last.  Each region {'collectives':
+  [(scope, tag, halves)] of every collective that derives from a half or names an ep_* / cp_* scope (scope and tag
+  None where it names none), 'compute': [halves] of every matmul, grouped matmul, kernel and conv that derives from a
+  half -- but the state chain's affine applies: the top-level equations between its hops, which read what one
+  cp_gdn_state collective received and feed what another sends}."""
+  body = next(e for e in closed.jaxpr.eqns if e.primitive.name == "shard_map").params["jaxpr"]
+  eqns = body.eqns
+  bars = [i for i, e in enumerate(eqns) if e.primitive.name == "optimization_barrier"]
+  region = lambda i: sum(b < i for b in bars)  # noqa: E731
+  var = lambda v: type(v).__name__ != "Literal"  # noqa: E731
+  made_by = {v: i for i, e in enumerate(eqns) for v in e.outvars}
+  read_by = collections.defaultdict(list)
+  for i, e in enumerate(eqns):
+    for v in filter(var, e.invars):
+      read_by[v].append(i)
+  hops = [
+      i
+      for i, e in enumerate(eqns)
+      if e.primitive.name in _COLLECTIVES and "cp_gdn_state" in str(e.source_info.name_stack)
+  ]
+
+  def reach(starts, step):  # top-level equations of the starts' regions, step by step, barriers left out
+    seen, todo = set(), [(j, region(i)) for i in starts for j in step(i)]
+    while todo:
+      j, r = todo.pop()
+      if j in seen or region(j) != r or eqns[j].primitive.name == "optimization_barrier":
+        continue
+      seen.add(j)
+      todo.extend((k, r) for k in step(j))
+    return seen
+
+  before = reach(hops, lambda i: [made_by[v] for v in filter(var, eqns[i].invars) if v in made_by])
+  after = reach(hops, lambda i: [k for v in eqns[i].outvars for k in read_by[v]])
+  chain = before & after
+  regions = [{"collectives": [], "compute": []} for _ in range(len(bars) + 1)]
+
+  def visit(eqn, name_stack, halves, top):
+    prim = eqn.primitive.name
+    if prim in _COLLECTIVES:
+      m = _SCOPE_TAG.search(name_stack)
+      if halves or m:
+        regions[region(top)]["collectives"].append((m and m.group(1), m and m.group(2), halves))
+    elif prim in _COMPUTE and halves and top not in chain:
+      regions[region(top)]["compute"].append(halves)
+
+  _halves(body, [frozenset()] * len(body.invars), visit)
+  return regions
+
+
+SEGMENTS_A_LAYER = {"gdn": 6, "ulysses": 8, "kv_gather": 6}  # a layer's segments (barriers) under the batch split
+
+
+@testing.needs_devices(8, "two stages of fsdp 1 x ep 4 (cp 4) or fsdp 2 x ep 2, one of fsdp 1 x ep 8")
+class QwenContextParallelBatchSplit(unittest.TestCase):
+  """--batch-split with --cp on Qwen3.5-family chunks: each device's R = 2 rows of a microbatch run as two halves,
+  a row each, through split_layers' zipper -- a Gated DeltaNet layer's 6 segments (mix_pre | cp_state | mix_post |
+  dispatch | experts | combine), a gated attention layer's 8 under ulysses (mix_pre | cp_qkv | attn | cp_out |
+  mix_post | ...) or 6 under kv_gather, mb1 one segment behind mb0 -- every CP exchange inside its half.  Under breadth
+  and weights a visit (fsdp_scope 'repeat'), against the UNSPLIT pipeline at cp 1 on the whole sequences
+  (`check_against_whole_sequences`): the loss within 1e-5, every gradient leaf within 1e-4, A_log and dt_bias too
+  (the bound that catches a Gated DeltaNet's CP errors the loss hides); the repeat plan walked op by op
+  (check_repeat_plan) -- also with the fused last chunk rematerialized, under --cp-collectives xla, under XLA's FSDP
+  and EP collectives and on V placement.  And the forward's segments (test_phases), what each of its slot barriers
+  holds (test_slot_barriers_hold_both_halves), and the fused last chunk's barriers, rematerialized or not
+  (test_fused_last_chunk)."""
+
+  def check(self, cp, cp_attn, fsdp=1, ep=4, **kw):
+    p = check_against_whole_sequences(
+        self, cp, fsdp, ep, cp_attn, batch_split=True, schedule="breadth", fsdp_scope="repeat", **kw
+    )
+    self.assertEqual((p.schedule_name, p.fsdp_scope), ("breadth", "repeat"))
+    check_repeat_plan(self, p)
+    return p
+
+  @pytest.mark.scheduled_only
+  def test_cp2_ulysses(self):
+    """cp 2 on fsdp 1 x ep 4: two CP groups a ring."""
+    self.check(2, "ulysses")
+
+  @pytest.mark.scheduled_only
+  def test_cp2_kv_gather(self):
+    self.check(2, "kv_gather")
+
+  @pytest.mark.scheduled_only
+  def test_cp4_ulysses(self):
+    """cp 4 on fsdp 1 x ep 4, a CP group the ring: three hops of the state chain a half."""
+    self.check(4, "ulysses")
+
+  @pytest.mark.scheduled_only
+  def test_cp4_kv_gather(self):
+    self.check(4, "kv_gather")
+
+  @pytest.mark.scheduled_only
+  def test_cp2_ulysses_a_cp_group_an_fsdp_row(self):
+    """cp 2 on fsdp 2 x ep 2: a CP group an 'fsdp' row."""
+    self.check(2, "ulysses", fsdp=2, ep=2)
+
+  @pytest.mark.scheduled_only
+  def test_cp2_explicit_shard_mode(self):
+    """shard_mode explicit (typed stage programs) at cp 2 on fsdp 1 x ep 4, against the whole sequences' unsplit
+    pipeline at cp 1 in shard_mode auto (and explicit runs as auto bit for bit: QwenContextParallelFsdp)."""
+    self.check(2, "ulysses", stage=dict(shard_mode="explicit"))
+
+  @pytest.mark.scheduled_only
+  def test_cp2_split_dw_sum(self):
+    """split_dw 'sum' -- the halves' routed-expert weight gradients summed after their kernels, where 'acc' (every other
+    case here) hands mb0's weights on to mb1's dW kernels -- at cp 2 on fsdp 1 x ep 4, against the whole sequences."""
+    self.check(2, "kv_gather", stage=dict(split_dw="sum"))
+
+  @pytest.mark.scheduled_only
+  def test_cp2_ulysses_remat_fused_last(self):
+    """remat_fused_last (--remat-last): the fused last chunk recomputes its layers in its backward, the whole split_run
+    under one jax.checkpoint, so the zipper's segments, the halves' kept values and the 'acc' hand-off trace inside
+    it (test_fused_last_chunk) -- at cp 2 on fsdp 1 x ep 4, against the whole sequences."""
+    p = self.check(2, "ulysses", stage=dict(remat_fused_last=True))
+    self.assertTrue(p.scfg.remat_fused_last)
+
+  @pytest.mark.scheduled_only
+  def test_cp4_kv_gather_remat_fused_last(self):
+    """remat_fused_last at cp 4 under kv_gather, a CP group the ring."""
+    p = self.check(4, "kv_gather", stage=dict(remat_fused_last=True))
+    self.assertTrue(p.scfg.remat_fused_last)
+
+  @pytest.mark.scheduled_only
+  def test_cp4_ulysses_xla_cp_collectives(self):
+    """--cp-collectives xla at cp 4, a CP group the ring: the head exchanges as all_to_all and the halo's shift as an
+    all-gather, where every other case here runs them as permutes (the state chain's hops are permutes under
+    either), against the whole sequences."""
+    p = self.check(4, "ulysses", stage=dict(cp_collectives="xla"))
+    self.assertEqual(p.scfg.cp_collectives, "xla")
+
+  @pytest.mark.scheduled_only
+  def test_cp2_ulysses_a_cp_group_an_fsdp_row_xla_fsdp_and_ep_collectives(self):
+    """cp 2 on fsdp 2 x ep 2 under XLA's FSDP and EP collectives (--fsdp-collectives xla --ep-collectives xla), where
+    test_cp2_ulysses_a_cp_group_an_fsdp_row runs them as permutes."""
+    p = self.check(2, "ulysses", fsdp=2, ep=2, stage=dict(fsdp_collectives="xla", ep_collectives="xla"))
+    self.assertEqual((p.scfg.fsdp_collectives, p.scfg.ep_collectives), ("xla", "xla"))
+
+  @pytest.mark.scheduled_only
+  def test_cp2_ulysses_v_placement(self):
+    """V placement (chunks 0 and 3 on stage 0, 1 and 2 on stage 1: the fused last chunk on the first stage) at cp 2 on
+    fsdp 1 x ep 4, against the whole sequences."""
+    p = self.check(2, "ulysses", placement="v")
+    self.assertEqual(list(p.place), [0, 1, 1, 0])
+
+  def test_split_dw(self):
+    """split_dw acts under --cp as without it (ds_ep_test.BatchSplit.test_split_dw): under 'acc' a batch-split backward
+    at cp 2 sums no routed-expert weight gradient [E / EP, D, F] itself (mb0's grouped matmuls hand their weights on
+    to mb1's), under 'sum' each of a layer's three; every other leaf's halves are summed either way, and the forward is
+    the same program.  Nothing compiles."""
+    from tests.unit.mpmd_test.ds_ep_test import _eqn_out_shapes  # pylint: disable=import-outside-toplevel
+
+    counts = {}
+    for split_dw in ds_ep.SPLIT_DW:
+      scfg = qcp_xla(layers=8, fsdp=1, ep=4, random_routing=False, fsdp_collectives="xla", batch_split=True)
+      scfg = dataclasses.replace(scfg, split_dw=split_dw, model=scfg.model.replace(moe_mlp_dim=128))  # F != D
+      p = dsp.Pipeline(
+          scfg, n_stages=2, chunks_per_stage=2, n_micro=2, global_batch=8, seq=CP_SEQ, layer_split=(2, 2, 2, 2), cp=2
+      )
+      cfg = scfg.model
+      expert = {
+          (cfg.num_experts // scfg.ep, cfg.emb_dim, cfg.moe_mlp_dim),
+          (cfg.num_experts // scfg.ep, cfg.moe_mlp_dim, cfg.emb_dim),
+      }
+      for kind, c, op_kind in (("F", 1, "F"), ("B", 1, "B"), ("A", 3, "F")):  # A: the fused last chunk
+        op = next(o for o in p.ops() if (o.c, o.kind) == (c, op_kind))
+        shapes = _eqn_out_shapes(_program_jaxpr(p, op), "add_any")
+        counts[split_dw, kind] = (sum(s in expert for s in shapes), sum(s not in expert for s in shapes))
+    self.assertEqual((p.cp, p.rows // 4), (2, 2))
+    n = len(p.chunks[1].layers)
+    self.assertEqual([counts["acc", k][0] for k in "FBA"], [0, 0, 0])
+    self.assertEqual([counts["sum", k][0] for k in "FBA"], [0, 3 * n, 3 * n])
+    for k in "FBA":
+      self.assertEqual(counts["acc", k][1], counts["sum", k][1], k)
+    self.assertGreater(counts["acc", "B"][1], 0)
+
+  @pytest.mark.scheduled_only
+  def test_cp4_one_stage_of_two_cp_groups_a_ring(self):
+    """cp 4 on one stage of fsdp 1 x ep 8 (V = 2 chunks of [GDN, GDN] and [GDN, attention]): two CP groups a ring at
+    cp 4, so a state hop or an exchange that left its group would mix two sequences."""
+    self.check(4, "ulysses", ep=8, layer_split=(2, 2))
+
+  def test_phases(self):
+    """A split forward under --cp closes 6 slots a Gated DeltaNet layer and 8 a gated attention layer under ulysses
+    (6 under kv_gather) with an optimization barrier each, and its backward twice as many; every CP and EP collective
+    carries the scope of its exchange and the tag of the half it moves (cp_gdn_state/mb0, cp_ulysses_qkv/mb1, ...).
+    Slot by slot, followed by data flow from the halves' inputs (`split_slots`): every EP collective and CP exchange
+    of a slot -- ep_*, cp_gdn_state, cp_ulysses_*, cp_kv_gather -- is one half's, and every matmul, grouped matmul,
+    kernel and conv of it the other's, mb0's collectives in the even regions and mb1's in the odd ones (mb1 one
+    segment behind); the conv's halo (cp_gdn_halo) runs in its own half's compute, and the chain's affine applies
+    beside its hops.  A backward reads x and, in chunk 0, the embedding only.  (The regions are cut at the barriers'
+    places in the trace; what each barrier holds is test_slot_barriers_hold_both_halves'.)  Nothing compiles."""
+    for cp, cp_attn in ((2, "ulysses"), (4, "ulysses"), (2, "kv_gather")):
+      with self.subTest(cp=cp, cp_attn=cp_attn):
+        scfg = qcp_xla(
+            layers=8, fsdp=1, ep=4, random_routing=False, fsdp_collectives="xla", cp_attn=cp_attn, batch_split=True
+        )
+        with mock.patch.object(ds_ep, "split_layers", marking_halves(ds_ep.split_layers)):
+          p = dsp.Pipeline(
+              scfg,
+              n_stages=2,
+              chunks_per_stage=2,
+              n_micro=cp,
+              global_batch=8,
+              seq=CP_SEQ,
+              layer_split=(2, 2, 2, 2),
+              cp=cp,
+              schedule="breadth",
+              fsdp_scope="repeat",
+          )
+          self.assertEqual((p.rows // 4, [pr.n_res for pr in p.progs]), (2, [1, 0, 0, 0]))
+          for c in (1, 2):  # the middle chunks: [GDN, attention] on stage 1, [GDN, GDN] on stage 0
+            kinds = p.chunks[c].kinds
+            T = sum(SEGMENTS_A_LAYER[cp_attn if k == "attn" else k] for k in kinds)
+            fwd = _program_jaxpr(p, next(o for o in p.ops() if (o.c, o.kind) == (c, "F")))
+            bwd = _program_jaxpr(p, next(o for o in p.ops() if (o.c, o.kind) == (c, "B")))
+            self.assertEqual(_count_eqns(fwd, "optimization_barrier"), T, kinds)
+            self.assertEqual(_count_eqns(bwd, "optimization_barrier"), 2 * T, kinds)
+            regions = split_slots(fwd)
+            self.assertEqual(len(regions), T + 1, kinds)
+            self.check_slots(regions, kinds, cp_attn)
+          if (cp, cp_attn) == (2, "ulysses"):  # the names the profiler reads, in the lowered text
+            op = next(o for o in p.ops() if (o.c, o.kind) == (1, "F"))
+            text = p.progs[1].program(op.desc).trace(*p._desc_avals(1, op.desc)).lower().as_text(debug_info=True)
+            for scope in ("cp_gdn_halo", "cp_gdn_state", "cp_ulysses_qkv", "cp_ulysses_out", "ep_all_gather"):
+              for tag in ("mb0", "mb1"):
+                self.assertIn(f"{scope}/{tag}", text)
+
+  def test_slot_barriers_hold_both_halves(self):
+    """What each slot's optimization barrier in a split forward under --cp holds, operand by operand, followed by data
+    flow from the halves' inputs (`_halves`), on test_phases' pipelines -- whose regions are cut at the barriers'
+    places in the trace, which a barrier that one half's outputs bypassed would keep: every slot of two segments (mb0's
+    segment k beside mb1's segment k - 1) closes over both halves' outputs, none of its operands from both halves, and
+    the chunk's last slot (mb1's last combine alone) over mb1's alone; mb0's segment k hands as many values through its
+    barrier as mb1's segment k through the next one; and nothing after a barrier reads its operands: the halves go on
+    with what it returns.  Nothing compiles."""
+    mb0, mb1 = frozenset({"mb0"}), frozenset({"mb1"})
+    var = lambda v: type(v).__name__ != "Literal"  # noqa: E731
+    for cp, cp_attn in ((2, "ulysses"), (4, "ulysses"), (2, "kv_gather")):
+      with self.subTest(cp=cp, cp_attn=cp_attn):
+        scfg = qcp_xla(
+            layers=8, fsdp=1, ep=4, random_routing=False, fsdp_collectives="xla", cp_attn=cp_attn, batch_split=True
+        )
+        with mock.patch.object(ds_ep, "split_layers", marking_halves(ds_ep.split_layers)):
+          p = dsp.Pipeline(
+              scfg,
+              n_stages=2,
+              chunks_per_stage=2,
+              n_micro=cp,
+              global_batch=8,
+              seq=CP_SEQ,
+              layer_split=(2, 2, 2, 2),
+              cp=cp,
+              schedule="breadth",
+              fsdp_scope="repeat",
+          )
+          for c in (1, 2):  # the middle chunks: [GDN, attention] on stage 1, [GDN, GDN] on stage 0
+            at = (cp, cp_attn, p.chunks[c].kinds)
+            T = sum(SEGMENTS_A_LAYER[cp_attn if k == "attn" else k] for k in p.chunks[c].kinds)
+            fwd = _program_jaxpr(p, next(o for o in p.ops() if (o.c, o.kind) == (c, "F")))
+            body = next(e for e in fwd.jaxpr.eqns if e.primitive.name == "shard_map").params["jaxpr"]
+            halves = {}
+            _halves(body, [frozenset()] * len(body.invars), lambda *a: None, env=halves)
+            bars = [i for i, e in enumerate(body.eqns) if e.primitive.name == "optimization_barrier"]
+            ops = [[v for v in body.eqns[i].invars if var(v)] for i in bars]
+            held = [[halves[v] for v in vs] for vs in ops]
+            self.assertEqual(len(held), T, at)
+            self.assertEqual([{h for h in hs if h} for hs in held], [{mb0, mb1}] * (T - 1) + [{mb1}], at)
+            n0, n1 = ([hs.count(h) for hs in held] for h in (mb0, mb1))
+            self.assertEqual(n0[: T - 1], n1[1:], (at, "mb0's segment k's values at barrier k, mb1's at barrier k + 1"))
+            last = {v: i for i, e in enumerate(body.eqns) for v in e.invars if var(v)}  # each value's last reader
+            last.update((v, len(body.eqns)) for v in body.outvars if var(v))
+            read = [[v for v in vs if last[v] > i] for i, vs in zip(bars, ops)]
+            self.assertEqual(read, [[]] * T, (at, "a barrier's operands read after it"))
+
+  def test_fused_last_chunk(self):
+    """The fused last chunk -- its layers' forward, the head and the layers' backward in one program -- of [GDN,
+    attention] under --batch-split holds 2T optimization barriers, its split forward's T slot barriers and their T
+    transposes, none inside a checkpoint.  Under remat_fused_last (--remat-last, which the TPU7x runs and the 8-slice
+    ahead-of-time plan take: the whole split_run under one jax.checkpoint, so the zipper's segments, the halves' kept
+    values and the 'acc' hand-off trace inside it) it holds 3T - 2: the forward's T outside the checkpoint (the values
+    the head reads), and inside it the T transposes and the recomputed forward but for its last two slots -- mb0's
+    last combine beside mb1's last experts, then mb1's last combine alone -- whose barriers' outputs nothing in the
+    backward reads (a combine and the residual add are linear, and the experts' backward reads their inputs, not their
+    outputs), so partial evaluation drops those two barriers.  Measured on the cp 1 twin (4 segments a layer, T = 8:
+    16 and 22, as before the zipper, whose cp 1 programs BatchSplitZipper holds to the four-phase loop's), and the
+    same under --cp with its segments (6 a Gated DeltaNet layer, 8 a gated attention layer under ulysses, 6 under
+    kv_gather).  Nothing compiles."""
+    for cp, cp_attn in ((1, None), (2, "ulysses"), (4, "ulysses"), (2, "kv_gather")):
+      for remat in (False, True):
+        with self.subTest(cp=cp, cp_attn=cp_attn, remat_fused_last=remat):
+          scfg = qcp_xla(
+              layers=8,
+              fsdp=1,
+              ep=4,
+              random_routing=False,
+              fsdp_collectives="xla",
+              cp_attn=cp_attn,
+              batch_split=True,
+              remat_fused_last=remat,
+          )
+          m = max(cp, 2)  # R = 2 rows a device: 8 rows a microbatch, 8 // cp sequences of cp rows each
+          p = dsp.Pipeline(
+              scfg,
+              n_stages=2,
+              chunks_per_stage=2,
+              n_micro=m,
+              global_batch=8 * m // cp,
+              seq=CP_SEQ,
+              layer_split=(2, 2, 2, 2),
+              cp=cp,
+              schedule="breadth",
+              fsdp_scope="repeat",
+          )
+          c = p.C - 1
+          kinds = p.chunks[c].kinds
+          op = next(o for o in p.ops() if (o.c, o.kind) == (c, "F"))
+          self.assertEqual((p.rows // 4, kinds, op.desc[0][0]), (2, ("gdn", "attn"), "A"))
+          T = sum(4 if cp == 1 else SEGMENTS_A_LAYER[cp_attn if k == "attn" else k] for k in kinds)
+          jaxpr = _program_jaxpr(p, op)
+          got = (
+              _count_eqns(jaxpr, "optimization_barrier"),
+              _count_eqns_outside_checkpoints(jaxpr, "optimization_barrier"),
+          )
+          self.assertEqual(got, (3 * T - 2, T) if remat else (2 * T, 2 * T), T)
+
+  def check_slots(self, regions, kinds, cp_attn):
+    want = {"ep_all_gather", "ep_reduce_scatter"}
+    if "gdn" in kinds:
+      want |= {"cp_gdn_halo", "cp_gdn_state"}
+    if "attn" in kinds:
+      want |= {"cp_ulysses_qkv", "cp_ulysses_out"} if cp_attn == "ulysses" else {"cp_kv_gather"}
+    named = set()
+    T = len(regions) - 1
+    for r, reg in enumerate(regions):
+      for scope, tag, halves in reg["collectives"]:
+        at = (kinds, r, scope, tag)
+        self.assertIsNotNone(scope, (at, "a collective of a half outside the ep_* / cp_* scopes"))
+        self.assertIn(tag, ("mb0", "mb1"), (at, "a collective without its half's tag"))
+        self.assertEqual(halves, {tag}, (at, "a collective tagged with a half it does not move"))
+        named.add((scope, tag))
+      paired = {tag for scope, tag, _ in reg["collectives"] if scope != "cp_gdn_halo"}
+      compute = set().union(*reg["compute"]) if reg["compute"] else set()
+      halo = {tag for scope, tag, _ in reg["collectives"] if scope == "cp_gdn_halo"}
+      self.assertLessEqual(halo, compute, (kinds, r, "a halo outside its half's compute"))
+      if r == T:  # after the last barrier: mb1's last residual add
+        self.assertEqual((paired, compute), (set(), set()), (kinds, r))
+        continue
+      self.assertEqual(paired, {"mb0" if r % 2 == 0 else "mb1"}, (kinds, r, "whose collectives"))
+      if r == T - 1:  # the chunk's last slot: mb1's combine alone
+        self.assertEqual(compute, set(), (kinds, r))
+      elif r == 0:  # the chunk's first slot (mb0's mix_pre) and the next (mb0's collective, mb1's mix_pre)
+        self.assertEqual(compute, {"mb0", "mb1"}, (kinds, r))
+      else:
+        self.assertEqual(compute, {"mb1" if r % 2 == 0 else "mb0"}, (kinds, r, "whose compute"))
+        self.assertTrue(all(len(h) == 1 for h in reg["compute"]), (kinds, r, "compute of both halves"))
+    self.assertEqual(named, {(s, t) for s in want for t in ("mb0", "mb1")}, kinds)
+
+
+# ------------------------------------------------------------ the prefetch pins and the plain orders under --cp
+@testing.needs_devices(8, "two stages of fsdp 2 x ep 2 (cp 2: a CP group an 'fsdp' row)")
+class QwenContextParallelFsdp(unittest.TestCase):
+  """The prefetch pins, the shard modes and the plain orders under --cp 2 on Qwen3.5-family chunks, each taken there
+  because it runs the context-parallel layers as the plan without it does, bit for bit: tiny Qwen at the
+  context-parallel test shape (qcp_xla: 8 query / 4 kv heads, Gated DeltaNet chunks of 32) at seq 256, so a row
+  of 128 tokens holds 4 delta-rule chunks, at fsdp 2 x ep 2 (a CP group an 'fsdp' row; the routed experts gathered)
+  under XLA's collectives, V=2, M=4, breadth with weights per visit, R = 2 rows a device (a row a half under
+  --batch-split), unsplit and batch-split: the prefetch pins by SPEC; shard_mode explicit against auto; --fsdp-scope
+  repeat against step, and the plain orders (gpipe, 1f1b, interleaved) against breadth's under the step scope.
+  Without them, layers of this shape -- at seq 512, in two-layer chunks -- are held against the whole sequences by
+  QwenContextParallel and QwenContextParallelBatchSplit."""
+
+  KW = dict(n_micro=4, global_batch=16, schedule="breadth", fsdp_scope="repeat")
+  PINS = "hn=00.mlp.routed_experts.wi_0,00.mlp.routed_experts.wo"
+
+  def tearDown(self):
+    gc.collect()  # (ds_ep_test.RepeatScope.tearDown's reason)
+
+  @staticmethod
+  def scfg(batch_split, **kw):
+    base = dict(layers=4, fsdp=2, ep=2, fsdp_collectives="xla", iota_embed=False, cp=2, batch_split=batch_split)
+    return qcp_xla(**{**base, **kw})
+
+  def test_pins_plan(self):
+    """Traced only, unsplit and under batch split at cp 2 (R = 2 rows a device, each of 4 delta-rule chunks; 4 kv
+    heads): the pins by SPEC pin the forwards that host the gathers, each with one barrier more than unpinned
+    (qwen_cp_mixer's mix_post ties mb0's post-attention norm; mb1's segments run untied)."""
+    for split in (False, True):
+      with self.subTest(batch_split=split):
+        tag = ("batch split" if split else "unsplit", "cp 2")
+        pinned, plain = pipe(self.scfg(split), prefetch_pin=self.PINS, **self.KW), pipe(self.scfg(split), **self.KW)
+        self.assertEqual((plain.cp, plain.rows // 4, plain.scfg.batch_split), (2, 2, split))
+        cfg = plain.scfg.model
+        self.assertEqual((plain.row_len // cfg.gdn_chunk_size, cfg.num_kv_heads, cfg.num_query_heads), (4, 4, 8), tag)
+        self.assertTrue(pinned.pins, tag)
+        self.assertLessEqual(set(pinned.pins), set(pinned.gathering_forwards()), tag)
+        for j in pinned.pins:  # the pin's one barrier, at mb0's post-attention norm (mb1's segments run untied)
+          tied, real = [], ds_ep._tie
+
+          def spy(point, v, real=real, tied=tied):  # the points traced while the pins are registered
+            if ds_ep._PINS.regs is not None:
+              tied.append(point)
+            return real(point, v)
+
+          with mock.patch.object(ds_ep, "_tie", spy):
+            got = _count_eqns(_program_jaxpr(pinned, pinned.ops()[j]), "optimization_barrier")
+          want = _count_eqns(_program_jaxpr(plain, plain.ops()[j]), "optimization_barrier")
+          self.assertEqual(got, want + 1, (tag, pinned.op_name(j)))
+          n = len(pinned.chunks[pinned.order[j][0]].layers)
+          self.assertEqual(tied.count("hn"), n, (tag, pinned.op_name(j), "hn tied once a layer: mb0's, mb1 untied"))
+        pinned = plain = None
+
+  @testing.slow
+  def test_prefetch_pins_run_bitwise(self):
+    """One microbatch loop and two steps under batch split with the prefetch pins by SPEC, bit for bit
+    (assert_same_run), against the same plan without them."""
+    p, q = pipe(self.scfg(True), prefetch_pin=self.PINS, **self.KW), pipe(self.scfg(True), **self.KW)
+    assert_same_run(self, mode_run(p, 1, 2), mode_run(q, 1, 2), "cp 2: prefetch pins vs without")
+
+  @testing.slow
+  def test_explicit_runs_as_auto(self):
+    """shard_mode explicit (typed stage programs) runs one microbatch loop and two steps as auto, bit for bit, at cp 2,
+    unsplit and under batch split, as ds_ep_test.CPPipeline.test_cp2_explicit_vs_auto holds DeepSeek-V3's MLA."""
+    for split in (False, True):
+      with self.subTest(batch_split=split):
+        p = pipe(self.scfg(split, shard_mode="explicit"), **self.KW)
+        q = pipe(self.scfg(split), **self.KW)
+        self.assertEqual((p.scfg.shard_mode, q.scfg.shard_mode), ("explicit", "auto"))
+        assert_same_run(self, mode_run(p, 1, 2), mode_run(q, 1, 2), f"cp 2, batch split {split}: explicit vs auto")
+
+  @testing.slow
+  def test_repeat_scope_and_plain_orders_run_bitwise(self):
+    """At cp 2 on two stages of fsdp 1 x ep 2 (a CP group the ring; V=2, M=2, R = 2; the class's layers), unsplit and
+    under batch split: --fsdp-scope repeat runs one microbatch loop and two steps as step (check_repeat_plan); and under
+    the step scope the plain orders -- gpipe, 1f1b, the interleaved order -- run as breadth: the same programs, every
+    chunk's gradient writes in microbatch order, bit for bit."""
+    for split in (False, True):
+      scfg = qcp_xla(layers=4, fsdp=1, ep=2, cp=2, batch_split=split)
+      k = dict(n_micro=2, global_batch=4)
+      step = mode_run(pipe(scfg, schedule="breadth", fsdp_scope="step", **k), 1, 2)
+      with self.subTest(batch_split=split, fsdp_scope="repeat"):
+        p = pipe(scfg, schedule="breadth", fsdp_scope="repeat", **k)
+        self.assertEqual((p.rows // 2, max(check_repeat_plan(self, p))), (2, 2))
+        assert_same_run(self, mode_run(p, 1, 2), step, f"cp 2, batch split {split}: repeat vs step")
+      for schedule in ("gpipe", "1f1b", "interleaved"):
+        with self.subTest(batch_split=split, schedule=schedule):
+          p = pipe(scfg, schedule=schedule, fsdp_scope="step", **k)
+          self.assertTrue(p.schedule_name.startswith(schedule), p.schedule_name)
+          assert_same_run(self, mode_run(p, 1, 2), step, f"cp 2, batch split {split}: {schedule} vs breadth")
+      p = None
+
+
+# ------------------------------------------------------------ megablox's dW accumulated in place
+def megablox_cp(cp=2, layers=4, **kw):
+  """qtiny()'s megablox experts (interpret mode off TPU) at the context-parallel shape Q_CP, fp32 compute and
+  accumulators, top-k routing, the argsort dispatch (MaxText's ring_ragged_sort moves bf16 rows), fsdp 1 x ep 2."""
+  scfg = qtiny(layers=layers, fsdp=1, ep=2, cp=cp, random_routing=False, use_ragged_sort=False, **kw)
+  return dataclasses.replace(scfg, model=scfg.model.replace(**Q_CP, dtype=jnp.float32))
+
+
+@pytest.mark.scheduled_only
+@testing.needs_devices(8, "two stages of fsdp 2 x ep 2, where 'auto' takes it")
+class QwenMegabloxInplaceDw(unittest.TestCase):
+  """--megablox-inplace-dw (StageConfig.megablox_inplace_dw): megablox's dW kernels add the routed experts' weight
+  gradients into the step's accumulator in place (tgmm existing_out from the accumulator's block, `_DW0`) instead of
+  writing each to a buffer and adding it after.  'auto' takes it at cp > 1 on a Qwen3.5-family model only, so cp 1
+  programs are as they were.  On Qwen3.5-family chunks at the context-parallel shape (megablox_cp: Q_CP, fp32, top-k,
+  cp 2), against the same pipeline with it off, one microbatch loop's loss, stage sumsqs and every reduced gradient
+  leaf: unsplit bit for bit (one dW a layer, acc + dW either way, one fp32 rounding); under batch split -- where the
+  halves' dWs associate as (acc + dW_mb1) + dW_mb0, not acc + (dW_mb1 + dW_mb0) -- the routed experts' leaves to 8
+  fp32 ulps of their largest magnitude (as gpu_port_test.TokamaxPipeline's in-place leaves), every other leaf, the loss
+  and the sumsqs bit for bit.  In one-layer chunks (4 layers on 2 stages x V 2) and in two-layer ones (8 layers:
+  [GDN, GDN] and [GDN, attention], the 8 x tpu7x-4x4x4 plans' chunk size), where each MoE layer must take its own
+  layer's accumulator blocks."""
+
+  def run_pair(self, layers=4, **kw):
+    """-> {mode: (inplace_dw a program, loss, stage sumsqs, [(path, gradient leaf)])} for megablox_inplace_dw off
+    and on (megablox_cp(layers=layers, **kw)), M = 2."""
+    out = {}
+    for mode in ("off", "on"):
+      scfg = megablox_cp(layers=layers, megablox_inplace_dw=mode, **kw)
+      p = pipe(scfg, n_micro=2, global_batch=2 * scfg.cp, seq=CP_SEQ)
+      self.assertEqual([len(ch.layers) for ch in p.chunks], [layers // 4] * 4)
+      grads, sqs, lacc = run_pipe(p, 1, 3)
+      flat = jax.tree_util.tree_flatten_with_path(p.chunk_trees(grads))[0]
+      out[mode] = (
+          [pr.inplace_dw for pr in p.progs],
+          float(jnp.sum(lacc)),
+          [float(x) for x in sqs],
+          [(jax.tree_util.keystr(k), np.asarray(v, np.float32)) for k, v in flat],
+      )
+      p = None
+    self.assertEqual(out["off"][0], [False] * 4)
+    self.assertEqual(out["on"][0], [True] * 4)
+    self.assertEqual(out["on"][1:3], out["off"][1:3], "loss and stage sumsqs")
+    return out
+
+  def test_where_it_applies(self):
+    """'auto' is on for a Qwen3.5-family model at cp > 1 under megablox on a mesh with fsdp > 1, off at fsdp 1 (where
+    it raised the run-ahead HBM high-water on TPU7x), off at cp 1, off on DeepSeek-V3's MLA at cp 2 and on the other
+    kernels; 'on' and 'off' as given; and only where the programs take it: the accumulator in the compute dtype (not
+    the CLI's default fp32 one beside bf16 compute), auto sharding, the step cadence.  Where it is on, wi's dW tile tm
+    is capped at 256 (split_acc_wi_tiling) unsplit as under batch split's 'acc' -- from Python and through the CLI's
+    resolve_tilings; a value outside MEGABLOX_INPLACE_DW is refused.  And through the CLI's build (nothing compiles):
+    the programs' inplace_dw, the run record's "dW in place" and wi's dW tm say the same, 'off' and 'auto' reaching
+    every program."""
+    bf16 = dict(acc_dtype=jnp.bfloat16)  # Q_TINY computes in bf16
+    for kw, want in (
+        (dict(cp=2, **bf16), True),
+        (dict(cp=2, fsdp=1, **bf16), False),  # auto leaves fsdp 1 alone
+        (dict(cp=2, fsdp=1, megablox_inplace_dw="on", **bf16), True),
+        (dict(cp=1, **bf16), False),
+        (dict(cp=2, gmm_impl="ragged_dot", **bf16), False),
+        (dict(cp=1, megablox_inplace_dw="on", **bf16), True),
+        (dict(cp=2, megablox_inplace_dw="off", **bf16), False),
+        (dict(cp=2), False),  # an fp32 accumulator beside bf16 compute
+        (dict(cp=2, megablox_inplace_dw="on"), False),
+        (dict(cp=2, shard_mode="explicit", **bf16), False),
+        (dict(cp=2, grad_reduce="microbatch", **bf16), False),
+    ):
+      with self.subTest(**kw):
+        cfg = qtiny(layers=4, **{"fsdp": 2, "ep": 2, **kw})
+        self.assertEqual(cfg.megablox_inplace, want and cfg.gmm_impl == "megablox")
+    self.assertFalse(tiny(cp=2, fsdp=2).megablox_inplace)
+    tiles = ((dict(cp=2, fsdp=2, **bf16), 256), (dict(cp=2, fsdp=1, **bf16), 512), (dict(cp=1, fsdp=2, **bf16), 512))
+    for kw, tm in tiles:
+      with self.subTest(tile=kw):
+        self.assertEqual(ds_ep.StageConfig(model=Qwen35Config(**Q_TINY), ep=2, **kw).wi_tiling[6], tm)
+    with self.assertRaisesRegex(ValueError, "^megablox_inplace_dw must be one of \\('auto', 'on', 'off'\\), got 'yes'$"):
+      qtiny(cp=2, megablox_inplace_dw="yes")
+    ap = dsp.make_parser()
+    bf = ["--cp", "2", "--acc-dtype", "bfloat16"]
+    f2 = ["--fsdp", "2"]
+    for args, want in (
+        ([], 512),
+        (bf + f2, 256),
+        (bf, 512),  # fsdp 1
+        (bf + ["--megablox-inplace-dw", "on"], 256),
+        (["--cp", "2"] + f2, 512),  # the CLI's default fp32 accumulator
+        (bf + f2 + ["--megablox-inplace-dw", "off"], 512),
+        (bf + f2 + ["--shard-mode", "explicit"], 512),
+    ):
+      with self.subTest(args=args):
+        a = ap.parse_args(list(Q_TINY_ARGS) + ["--gmm-impl", "megablox"] + args)
+        self.assertEqual(dsp.resolve_tilings(a, dsp.qwen_model_config(a))[0][6], want)
+    pv = dsp.provenance(megablox_cp(megablox_inplace_dw="on"))  # the run record and its provenance line name it
+    self.assertTrue(pv["megablox_inplace_dw"])
+    self.assertNotIn("megablox_inplace_dw", dsp.provenance(megablox_cp()))  # auto at fsdp 1
+    self.assertNotIn("megablox_inplace_dw", dsp.provenance(megablox_cp(cp=1)))
+    self.assertNotIn("megablox_inplace_dw", dsp.provenance(qtiny(cp=2, fsdp=2)))  # bf16 compute, the fp32 accumulator
+
+    def built(args):
+      a = ap.parse_args(list(Q_TINY_ARGS) + ["--gmm-impl", "megablox"] + args)
+      with mock.patch.dict(os.environ, {"MPMD_FAKE_SLICES": "2"}):
+        p = dsp.build(a)
+      line = dsp.provenance_line(dsp.provenance(p.scfg))
+      return [bool(pr.inplace_dw) for pr in p.progs], "dW in place" in line, p.scfg.wi_tiling[6]
+
+    split = ["--batch-split", "--gbs", "8"]  # two rows a device at fsdp 2 x ep 2
+    for args, want in (
+        (bf + f2, ([True, True], True, 256)),
+        (bf + f2 + ["--megablox-inplace-dw", "auto"], ([True, True], True, 256)),
+        (bf + f2 + ["--megablox-inplace-dw", "off"], ([False, False], False, 512)),
+        (bf + f2 + split, ([True, True], True, 256)),
+        (bf + f2 + split + ["--megablox-inplace-dw", "off"], ([False, False], False, 256)),
+        (bf, ([False, False], False, 512)),  # fsdp 1
+        (bf + ["--megablox-inplace-dw", "on"], ([True, True], True, 256)),
+        (["--cp", "2"] + f2, ([False, False], False, 512)),
+        (["--cp", "2"] + f2 + split, ([False, False], False, 256)),
+        (bf + f2 + ["--shard-mode", "explicit"], ([False, False], False, 512)),
+        (["--acc-dtype", "bfloat16", "--gbs", "8"] + f2, ([False, False], False, 512)),  # cp 1
+    ):
+      with self.subTest(build=args):
+        self.assertEqual(built(args), want)
+
+  def check_unsplit(self, layers):
+    out = self.run_pair(layers=layers)
+    for (path, a), (_, b) in zip(out["on"][3], out["off"][3], strict=True):
+      np.testing.assert_array_equal(a, b, err_msg=path)
+
+  def check_batch_split(self, layers):
+    out = self.run_pair(layers=layers, batch_split=True)
+    routed = 0
+    for (path, a), (_, b) in zip(out["on"][3], out["off"][3], strict=True):
+      if ROUTED_EXPERT_LEAF.search(path):
+        routed += 1
+        self.assertLessEqual(float(np.max(np.abs(a - b))), 2.0**-20 * float(np.max(np.abs(b))), path)
+      else:
+        np.testing.assert_array_equal(a, b, err_msg=path)
+    self.assertEqual(routed, 3 * layers)
+
+  def test_unsplit_runs_bitwise(self):
+    """cp 2, unsplit, one-layer chunks: every gradient leaf, the loss and the stage sumsqs bit for bit."""
+    self.check_unsplit(4)
+
+  def test_batch_split_within_ulps(self):
+    """cp 2 under batch split (split_dw 'acc'), one-layer chunks: the routed experts' leaves within 8 fp32 ulps of
+    their largest magnitude (measured 1.1e-7 of it at most, 2026-12-09; the reassociated sums are not bit for bit: 12
+    of 12 differ), every other leaf bit for bit."""
+    self.check_batch_split(4)
+
+  def test_two_layer_chunks_run_bitwise(self):
+    """cp 2, unsplit, two-layer chunks: every gradient leaf (24 routed-expert leaves among them), the loss and the
+    stage sumsqs bit for bit -- each MoE layer's dW kernels start from its own layer's accumulator blocks."""
+    self.check_unsplit(8)
+
+  def test_two_layer_chunks_batch_split_within_ulps(self):
+    """cp 2 under batch split, two-layer chunks: the 24 routed experts' leaves within 8 fp32 ulps of their largest
+    magnitude (measured 1.16e-7 of it at most, 2026-12-09), every other leaf bit for bit."""
+    self.check_batch_split(8)
+
+
+ROUTED_EXPERT_LEAF = re.compile(r"\['routed_experts'\]\['(wi_0|wi_1|wo)'\]$")
 
 
 # ------------------------------------------------------------ the repeat scope, bit for bit

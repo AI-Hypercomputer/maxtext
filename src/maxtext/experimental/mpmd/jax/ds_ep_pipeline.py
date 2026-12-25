@@ -149,7 +149,10 @@ import numpy as np  # noqa: E402
 from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P  # noqa: E402
 
 from maxtext.experimental.mpmd.jax.deepseek.config import DeepSeekConfig  # noqa: E402
-from maxtext.experimental.mpmd.jax.qwen35.config import GDN_CONV_IMPLS, GDN_SCAN_IMPLS, Qwen35Config  # noqa: E402
+from maxtext.experimental.mpmd.jax.qwen35.config import GDN_CONV_IMPLS, GDN_CP_FOLDS, GDN_SCAN_IMPLS  # noqa: E402
+from maxtext.experimental.mpmd.jax.qwen35.config import Qwen35Config  # noqa: E402
+from maxtext.experimental.mpmd.jax.qwen35 import attention_cp as q_attention_cp  # noqa: E402
+from maxtext.experimental.mpmd.jax import cp_group  # noqa: E402
 from maxtext.experimental.mpmd.jax import ds_ep  # noqa: E402
 from maxtext.experimental.mpmd.jax import ds_ep_lineage  # noqa: E402  (Lineage itself loads when a program traces)
 from maxtext.experimental.mpmd.jax import profiling  # noqa: E402
@@ -696,6 +699,43 @@ def describe_mesh(mesh):
   return f"{dict(mesh.shape)} " + " ".join(rows)
 
 
+# ------------------------------------------------------- context parallelism
+def cp_rows(a, cp, n_dev):
+  """A microbatch's sequences, [mbs, seq, ...], as context parallelism's rows on a stage of n_dev = fsdp x ep
+  devices: [cp x mbs, seq / cp, ...], R = cp x mbs / n_dev rows a device (the rows shard over ('fsdp', 'expert')).
+  The stage's n_dev / cp CP groups -- cp consecutive devices of an 'expert' ring -- take the sequences in order, R
+  each, and each device holds its rank's chunk of every one of its group's: row d x R + j, device d's j-th, is chunk
+  d % cp of sequence (d // cp) x R + j (reshape [G, R, cp, seq / cp, ...], swap axes 1 and 2, reshape; G = n_dev /
+  cp).  So row j of every device of a group is one sequence's, and so is any block of rows a device cuts out alike
+  (a batch-split half).  At R = 1, row cp x i + r is chunk r of sequence i (a plain reshape); at cp 1, `a` itself.
+  `cp_unrows` inverts it."""
+  if cp == 1:
+    return a
+  mbs, seq = a.shape[:2]
+  if seq % cp or n_dev % cp or (cp * mbs) % n_dev:
+    raise ValueError(
+        f"cp_rows: [{mbs}, {seq}, ...] at cp={cp} over {n_dev} devices -- want seq a multiple of cp, cp dividing "
+        "the devices and cp x mbs a multiple of them"
+    )
+  G, R, L = n_dev // cp, cp * mbs // n_dev, seq // cp
+  return a.reshape(G, R, cp, L, *a.shape[2:]).swapaxes(1, 2).reshape(G * cp * R, L, *a.shape[2:])
+
+
+def cp_unrows(rows, cp, n_dev):
+  """`cp_rows` inverted: context parallelism's rows on a stage of n_dev devices, [cp x mbs, seq / cp, ...] -> the
+  microbatch's sequences [mbs, seq, ...]."""
+  if cp == 1:
+    return rows
+  n, L = rows.shape[:2]
+  if n_dev % cp or n % n_dev:
+    raise ValueError(
+        f"cp_unrows: {n} rows at cp={cp} over {n_dev} devices -- want cp dividing the devices, a whole number of "
+        "rows a device"
+    )
+  G, R = n_dev // cp, n // n_dev
+  return rows.reshape(G, cp, R, L, *rows.shape[2:]).swapaxes(1, 2).reshape(G * R, cp * L, *rows.shape[2:])
+
+
 # ----------------------------------------------------------------- schedule
 # The named schedules (--schedule).  build_schedule makes ORDER_SCHEDULES from
 # the placement alone; Pipeline makes the rest itself: stash sizes its stash
@@ -1236,6 +1276,32 @@ class Pipeline:
         raise ValueError(
             "batch_split on Lineage's layers (batch_split_impl 'lineage') cannot run this: " + "; ".join(bad)
         )
+    if scfg.cp > 1 and ds_ep.is_qwen(cfg):
+      # A Qwen3.5-family model's context-parallel layers run in the plain forward and backward programs, under any
+      # order of them; the schedules that build other programs -- a split backward, F&B pairs, the stash scheduler's
+      # remat search, saved residuals -- are not held against them: refused here, before anything is built.
+      named = schedule if isinstance(schedule, str) else None
+      custom = [op[1] for op in schedule] if isinstance(schedule, (list, tuple)) else []
+      pairs = pair_stages == "all" if isinstance(pair_stages, str) else bool(pair_stages)  # None, (), []: no pairs
+      paired = bool(fuse) or (named == "interleaved" and pairs)
+      bad = [
+          what
+          for what, on in (
+              (
+                  "a split backward (I / W ops: zbh1, zbh2 or a custom order's)",
+                  named in ZB_SCHEDULES or any(k in ("I", "W") for k in custom),
+              ),
+              ("F&B pairs (a forward and a backward in one program)", paired),
+              ("schedule 'stash' (its search of remat orders)", named == "stash"),
+              ("save_residuals (the forward keeps its VJP's residuals)", scfg.save_residuals),
+          )
+          if on
+      ]
+      if bad:
+        raise ValueError(
+            f"cp={scfg.cp} on a Qwen3.5-family model: its context-parallel layers run in the plain forward and "
+            "backward programs, under any order of them, not in " + "; nor in ".join(bad)
+        )
     # The zero-bubble schedules: one chunk a stage, and what no split backward runs under, refused before anything
     # is built (a custom order of I and W ops once it is normalized, below).
     if isinstance(schedule, str) and schedule in ZB_SCHEDULES:
@@ -1325,21 +1391,35 @@ class Pipeline:
       raise ValueError("global_batch must divide into n_micro microbatches")
     self.mbs, self.seq, self.gbs = global_batch // n_micro, seq, global_batch
     # Context parallelism (scfg.cp): a microbatch of mbs sequences runs as
-    # rows = cp x mbs rows of seq / cp tokens, chunk-major per sequence (row
-    # cp x i + r is chunk r of sequence i), exactly one row a stage device;
+    # rows = cp x mbs rows of seq / cp tokens, R = rows / (fsdp x ep) a stage
+    # device (`cp_rows`): device d's row j is chunk d % cp of sequence
+    # (d // cp) x R + j, so a sequence's cp chunks sit on cp consecutive
+    # devices of one 'expert' ring (a CP group), at the same row of each;
     # every activation and boundary copy is [rows, row_len, emb].
     self.cp = scfg.cp
     if seq % self.cp:
       raise ValueError(f"cp={self.cp} does not split seq={seq} into whole chunks")
     self.rows, self.row_len = self.mbs * self.cp, seq // self.cp
-    if self.cp > 1 and self.rows != scfg.fsdp * scfg.ep:
+    if self.cp > 1 and self.rows % (scfg.fsdp * scfg.ep):
+      n_dev = scfg.fsdp * scfg.ep
       raise ValueError(
-          f"cp={self.cp}: a microbatch of {self.mbs} sequences is {self.rows} rows; context "
-          f"parallelism wants exactly one a stage device (fsdp*ep={scfg.fsdp * scfg.ep}), so "
-          f"{scfg.fsdp * scfg.ep // self.cp} sequences a microbatch"
+          f"cp={self.cp}: a microbatch of {self.mbs} sequences is {self.rows} rows; context parallelism lays "
+          f"them out R = cp x mbs / (fsdp*ep={n_dev}) whole rows a stage device, so a microbatch of a multiple "
+          f"of {n_dev // self.cp} sequences"
       )
     if self.mbs % (scfg.fsdp * scfg.ep) and self.cp == 1:
       raise ValueError(f"microbatch {self.mbs} must divide by fsdp*ep={scfg.fsdp * scfg.ep}")
+    if self.cp > 1 and ds_ep.is_qwen(cfg) and self.row_len % cfg.gdn_chunk_size:
+      raise ValueError(
+          f"cp={self.cp}: rows of seq / cp = {self.row_len} tokens, want a multiple of gdn_chunk_size="
+          f"{cfg.gdn_chunk_size}: a row runs whole Gated DeltaNet chunks, those of the whole sequence's scan"
+      )
+    if self.cp > 1 and ds_ep.is_qwen(cfg) and self.row_len < cfg.gdn_conv_kernel_dim - 1:
+      raise ValueError(
+          f"cp={self.cp}: rows of seq / cp = {self.row_len} tokens, want gdn_conv_kernel_dim - 1 = "
+          f"{cfg.gdn_conv_kernel_dim - 1} or more: a row's conv reads that many tokens before its first, all from the "
+          "row before it (qwen35.gdn_cp)"
+      )
     self.C = C
     self.placement = placement
     self.place = sched.placement(n_stages, chunks_per_stage, placement)
@@ -2981,9 +3061,10 @@ class Pipeline:
   def put_batch(self, tokens, targets):
     """tokens/targets: int32 [gbs, seq] host arrays -> per-microbatch device
     arrays, [rows, row_len] each: under context parallelism every sequence
-    cut into its cp chunks, one row each (`cp_rows`).  -> (tokens on chunk
-    0's stage, targets on the last chunk's), and with MTP the tokens on the
-    last chunk's stage third (its loss embeds the next token)."""
+    cut into its cp chunks, one row each, R rows a device (`cp_rows`).  ->
+    (tokens on chunk 0's stage, targets on the last chunk's), and with MTP
+    the tokens on the last chunk's stage third (its loss embeds the next
+    token)."""
     tok = P(ds_ep.FE, None)
     first, last = self.chunks[0].stage, self.chunks[-1].stage
     put = lambda a, s: [
@@ -2995,10 +3076,12 @@ class Pipeline:
     return (put(tokens, first), put(targets, last)) + ((put(tokens, last),) if self.mtp else ())
 
   def cp_rows(self, a):
-    """[n, seq, ...] -> [n x cp, seq / cp, ...]: row cp x i + r is chunk r of
-    sequence i (the identity without context parallelism)."""
+    """A microbatch's sequences [mbs, seq, ...] -> its rows [rows, row_len,
+    ...] on a stage device set (module `cp_rows`: R rows a device, row j of
+    device d chunk d % cp of sequence (d // cp) x R + j; the identity without
+    context parallelism)."""
     a = np.asarray(a) if not isinstance(a, jax.Array) else a
-    return a if self.cp == 1 else a.reshape(a.shape[0] * self.cp, self.row_len, *a.shape[2:])
+    return cp_rows(a, self.cp, self.scfg.fsdp * self.scfg.ep)
 
   def synthetic_batch(self, seed=0):
     rng = np.random.default_rng(seed)
@@ -3740,6 +3823,12 @@ class Pipeline:
     code."""
     return {} if self.lineage_sc is None else dict(enumerate(self.lineage_sc))
 
+  def _cp_attn_note(self):
+    """The summary's word on context parallelism's rows a device and, for a Qwen3.5-family model, its gated attention's
+    scheme (StageConfig.cp_attn)."""
+    note = f", {self.rows // (self.scfg.fsdp * self.scfg.ep)} a device"
+    return note + (f", gated attention by {self.scfg.cp_attn}" if self.scfg.cp_attn else "")
+
   def summary(self):
     cfg = self.scfg.model
     sync = (
@@ -3788,7 +3877,7 @@ class Pipeline:
         f'(V={self.V}{"" if len(set(self.layer_split)) == 1 else f", layers {list(self.layer_split)}"}), '
         f"{self.S} stages x (fsdp={self.scfg.fsdp}, ep={self.scfg.ep}), "
         f"M={self.M} x mbs={self.mbs} x seq={self.seq}"
-        f'{f" (cp={self.cp}: {self.rows} rows of {self.row_len})" if self.cp > 1 else ""}, '
+        f'{f" (cp={self.cp}: {self.rows} rows of {self.row_len}{self._cp_attn_note()})" if self.cp > 1 else ""}, '
         f"schedule={self.schedule_name}"
         + (
             ", fsdp_scope=repeat (a chunk's weights gathered per visit, released after it)"
@@ -4243,6 +4332,7 @@ def qwen_model_config(a) -> Qwen35Config:
       sa_use_base2_exp=base2 != "off",
       gdn_conv_impl=getattr(a, "gdn_conv", "conv"),
       gdn_scan_impl=getattr(a, "gdn_scan", "scan"),
+      gdn_cp_fold=getattr(a, "gdn_cp_fold", "tree"),
       max_target_length=a.seq,
       dtype=jnp.dtype(getattr(a, "dtype", "bfloat16")),
       weight_dtype=jnp.dtype(getattr(a, "weight_dtype", "float32")),
@@ -4351,16 +4441,38 @@ def default_costs(device_kind, scfg):
   return sched.V6E_COSTS
 
 
+def megablox_inplace(a, cfg: DeepSeekConfig | Qwen35Config):
+  """Do megablox's dW kernels accumulate in place (ds_ep.StageConfig.megablox_inplace) for the pipeline `a` builds:
+  --megablox-inplace-dw on, or auto on a Qwen3.5-family model at --cp > 1 with --fsdp > 1, under --gmm-impl megablox,
+  not on Lineage's layers, and only with --acc-dtype the compute dtype (--dtype), --shard-mode auto and --grad-reduce
+  step, where the programs take it.  Attributes a hand-built namespace lacks fall back to the defaults."""
+  if getattr(a, "gmm_impl", "megablox") != "megablox":
+    return False
+  if getattr(a, "batch_split", False) and batch_split_impl(a) == "lineage":
+    return False
+  if jnp.dtype(getattr(a, "acc_dtype", "float32")) != jnp.dtype(cfg.dtype):
+    return False
+  # (--shard-mode left out is auto here: split_defaults' explicit is Lineage's, refused above)
+  if (getattr(a, "shard_mode", None) or "auto") != "auto" or getattr(a, "grad_reduce", "step") != "step":
+    return False
+  v = getattr(a, "megablox_inplace_dw", "auto")
+  return v == "on" or v == "auto" and ds_ep.is_qwen(cfg) and getattr(a, "cp", 1) > 1 and getattr(a, "fsdp", 1) > 1
+
+
 def resolve_tilings(a, cfg: DeepSeekConfig | Qwen35Config):
   """(wi_tiling, wo_tiling): the --tiles preset (ds_ep.TILES; wi's dW tm
   capped at 256 under --batch-split on ds_ep.split_layers -- --batch-split-impl
-  native, a Qwen3.5-family model's default -- with --split-dw acc,
+  native, a Qwen3.5-family model's default -- with --split-dw acc, and where
+  megablox's dW kernels accumulate in place (`megablox_inplace`),
   ds_ep.split_acc_wi_tiling), then --wi-tiling / --wo-tiling.
 
   Attributes a hand-built namespace lacks fall back to the defaults.
   """
   wi, wo = ds_ep.TILES[getattr(a, "tiles", None) or "clamped"](cfg)
-  if getattr(a, "batch_split", False) and batch_split_impl(a) == "native" and getattr(a, "split_dw", "acc") == "acc":
+  split_acc = (
+      getattr(a, "batch_split", False) and batch_split_impl(a) == "native" and getattr(a, "split_dw", "acc") == "acc"
+  )
+  if split_acc or megablox_inplace(a, cfg):
     wi = ds_ep.split_acc_wi_tiling(wi)
   if getattr(a, "wi_tiling", None):
     wi = tuple(a.wi_tiling)
@@ -4576,8 +4688,8 @@ def lineage_problems(a, cfg: DeepSeekConfig | Qwen35Config):
     )
   if getattr(a, "cp", 1) > 1:
     bad.append(
-        f"--cp {a.cp}: the batch split halves the rows a device holds, context parallelism holds one (and "
-        "Lineage's splash attention shards heads, never the sequence)"
+        f"--cp {a.cp}: Lineage's layers run without context parallelism (their splash attention shards heads, "
+        "never the sequence)"
     )
   stash = [f"--stash {a.stash}"] if getattr(a, "stash", "none") != "none" else []
   if a.schedule == "stash":
@@ -4706,8 +4818,11 @@ def resolved_config(a, p):
   """Write what pipeline `p` resolved back into its arguments `a`, so a
   run's recorded config (run.json, ds_ep_aot's --json) names what ran: the
   placement --placement defaulted to, the schedule --schedule did, the
-  scope --fsdp-scope did."""
+  scope --fsdp-scope did, the CP group's collectives --cp-collectives did, the
+  gated attention's scheme --cp-attn did (None where nothing runs one)."""
   a.placement, a.schedule, a.fsdp_scope = p.placement, p.schedule, p.fsdp_scope
+  a.cp_collectives = cp_group.resolve(p.scfg.cp_collectives)
+  a.cp_attn = p.scfg.cp_attn
 
 
 def build(a, meshes=None, aot=False, stage_lineage_sparsecore=None, proxy=None, **scfg_overrides):
@@ -4751,6 +4866,7 @@ def build(a, meshes=None, aot=False, stage_lineage_sparsecore=None, proxy=None, 
       tokamax_gmm=getattr(a, "tokamax_gmm", "mosaic"),
       inplace_dw=inplace_dw in ("on", "all"),
       inplace_dw_any_dtype=inplace_dw == "all",
+      megablox_inplace_dw=getattr(a, "megablox_inplace_dw", "auto"),
       buffer_masks=getattr(a, "buffer_masks", "on") == "on",
       combine_impl=getattr(a, "combine_impl", "xla"),
       route_weights=getattr(a, "route_weights", "combine"),
@@ -4781,6 +4897,8 @@ def build(a, meshes=None, aot=False, stage_lineage_sparsecore=None, proxy=None, 
       grad_clip=getattr(a, "grad_clip", 1.0),
       ragged_buffer_factor=getattr(a, "ragged_buffer_factor", -1.0),
       cp=getattr(a, "cp", 1),
+      cp_collectives=getattr(a, "cp_collectives", "auto"),
+      cp_attn=getattr(a, "cp_attn", None),
       shard_mode=getattr(a, "shard_mode", "auto"),
       rs_axes=getattr(a, "rs_axes", "joint"),
       gather_axes=getattr(a, "gather_axes", "joint"),
@@ -4951,6 +5069,8 @@ def provenance(scfg: ds_ep.StageConfig | None = None, tiles: str | None = None):
     out["XLA_FLAGS"] = os.environ.get("XLA_FLAGS")
   if scfg is not None:
     out.update(gmm_impl=scfg.gmm_impl, tiles=tiles, wi_tiling=scfg.wi_tiling, wo_tiling=scfg.wo_tiling)
+    if scfg.megablox_inplace:
+      out["megablox_inplace_dw"] = True
     if scfg.batch_split:
       out["batch_split_impl"] = scfg.batch_split_impl
     if scfg.lineage_split:
@@ -4983,6 +5103,7 @@ def provenance_line(pv):
     line += (
         f" | gmm {pv['gmm_impl']} tiles {pv['tiles']} wi={','.join(map(str, pv['wi_tiling']))} "
         f"wo={','.join(map(str, pv['wo_tiling']))}"
+        + (" dW in place" if pv.get("megablox_inplace_dw") else "")
         + (f" | batch split {pv['batch_split_impl']}" if "batch_split_impl" in pv else "")
     )
   if "XLA_FLAGS" in pv:
@@ -5362,6 +5483,17 @@ def make_parser():
       "ignores it",
   )
   ap.add_argument(
+      "--gdn-cp-fold",
+      default="tree",
+      choices=list(GDN_CP_FOLDS),
+      help="Qwen at --cp > 1: how a row's delta-rule chunks fold into the one affine map of the state they "
+      "apply (qwen35.gdn_cp.fold) -- tree: every chunk's map at once, then adjacent pairs composed level by "
+      "level (log2 N levels of batched matmuls); scan: one chunk a step of a lax.scan (MaxText's "
+      "compose_local, bit for bit).  The same maps, their products associated otherwise; on TPU7x at Qwen3.8's "
+      "widths under --batch-split, tree's steps measured 2.6%% / 1.7%% shorter than scan's at --cp 4 / 2.  Moot "
+      "at --cp 1 and on DeepSeek",
+  )
+  ap.add_argument(
       "--layer-tree",
       default="stacked",
       choices=list(ds_ep.LAYER_TREES),
@@ -5380,6 +5512,18 @@ def make_parser():
       "tokamax's dW plus an add on an A100), and under --tokamax-gmm xla lax's form), or write each "
       "to a buffer and add it after (off).  auto: all where the tcgen05 kernel takes an fp32 "
       "accumulator (sm_100 under --tokamax-gmm mosaic), else on",
+  )
+  ap.add_argument(
+      "--megablox-inplace-dw",
+      default="auto",
+      choices=list(ds_ep.MEGABLOX_INPLACE_DW),
+      help="--gmm-impl megablox: add the routed experts' weight gradients into the step accumulator inside megablox's "
+      "dW kernel (tgmm existing_out; on, where --acc-dtype is the compute dtype under --shard-mode auto and "
+      "--grad-reduce step, with wi's dW tile tm capped at 256 there; the run record says 'dW in place' only "
+      "there), or write each to a buffer and add it after (off).  auto: on for a Qwen3.5-family model at "
+      "--cp > 1 with --fsdp > 1, else off.  On TPU7x at Qwen3.8's widths on fsdp 1 x ep 4 under --batch-split it "
+      "shortened the steps 2.8%% / 1.5%% at --cp 4 / 2, but raised multi-controller JAX's run-ahead HBM high-water "
+      "at --cp 4 beyond its band without it, so auto leaves it off at --fsdp 1",
   )
   ap.add_argument(
       "--buffer-masks",
@@ -5621,9 +5765,35 @@ def make_parser():
       type=int,
       default=1,
       choices=[1, 2, 4],
-      help="context parallelism: each microbatch sequence cut into this many chunks, one row of seq / cp "
-      "tokens a stage device (cp x mbs = fsdp x ep); attention gathers the other chunks' kv "
-      "latents over the expert axis",
+      help="context parallelism: each microbatch sequence cut into this many chunks, a row of seq / cp tokens "
+      "each, on cp consecutive devices of an expert ring (a CP group), R = cp x (gbs / mb) / (fsdp x ep) rows a "
+      "stage device, a whole number; DeepSeek-V3's attention gathers the other chunks' kv latents over the expert "
+      "axis, a Qwen3.5-family --model's Gated DeltaNet layers the conv window and recurrent state of the earlier "
+      "chunks and its gated attention layers the query, key and value heads or the earlier chunks' keys and "
+      "values (--cp-attn); under --batch-split a Qwen3.5-family model runs each half's CP collectives beside the "
+      "other half's compute (ds_ep.split_layers), DeepSeek-V3 refuses it",
+  )
+  ap.add_argument(
+      "--cp-collectives",
+      default="auto",
+      choices=list(cp_group.CP_COLLECTIVES),
+      help="how the collectives inside a CP group run (cp_group): ppermute, collective-permutes over the expert "
+      "axis; xla, all-to-all / all-gather over it, a replica group a CP group where --cp < --ep; auto, ppermute, "
+      "the faster as measured on TPU7x at Qwen3.8's widths under --cp 4 --batch-split (xla: 1.4-1.6%% longer "
+      "steps under --cp-attn ulysses, 0.4%% under kv_gather).  DeepSeek-V3's attention "
+      "gathers its kv latents with collective-permutes of its own and refuses xla.  Moot at --cp 1",
+  )
+  ap.add_argument(
+      "--cp-attn",
+      default=None,
+      choices=list(q_attention_cp.SCHEMES),
+      help="how a Qwen3.5-family --model's gated attention layers run under --cp (qwen35.attention_cp): ulysses (the "
+      "default), the query, key and value heads exchanged within the CP group and the kernel run on a rank's "
+      "heads of the whole sequences; kv_gather, the earlier chunks' keys and values gathered in front of a row's "
+      "own (fewer bytes, uneven kernel work).  On TPU7x at Qwen3.8's widths under --cp 4 --batch-split kv_gather "
+      "measured the shorter step, by 1.1-1.2%% (35.4 / 32.3 of 2861 ms under multi-controller JAX / Pathways); "
+      "ulysses stays the default.  Either wants --kv-heads a multiple of --cp.  "
+      "DeepSeek-V3's attention refuses it.  Moot at --cp 1",
   )
   ap.add_argument(
       "--layer-split",
@@ -5660,8 +5830,8 @@ def make_parser():
       "by default on MaxText's Lineage layers for DeepSeek-V3 (TPU only), on ds_ep.split_layers for "
       "a Qwen3.5-family --model, whose layers Lineage does not build, and on GPU "
       "(--batch-split-impl).  A microbatch is two of the unsplit pipeline's, so it wants an even "
-      "number of rows a device (gbs / mb / (fsdp x ep)), and --cp 1 and no --stash; and, as neither "
-      "implementation keeps expert counts or an aux loss, no --bias-update-rate, --lb-loss-weight or "
+      "number of rows a device (gbs / mb / (fsdp x ep), times --cp), --cp 1 on DeepSeek-V3 and no --stash; and, "
+      "as neither implementation keeps expert counts or an aux loss, no --bias-update-rate, --lb-loss-weight or "
       "--mtp.  A chunk without a MoE layer (the embedding's or the head's alone, or dense layers "
       "only) has nothing to split: split_layers runs it unsplit, Lineage's layers refuse it.  On "
       "Lineage's layers --routing defaults to topk and --shard-mode to explicit",
@@ -5984,6 +6154,16 @@ def make_parser():
       "one a slice under --layout slices; a process holding several stages (the one process of a "
       "run, say) shows its first chip's stage only, unless this covers the others' chips.  Under "
       "Pathways (JAX_PLATFORMS=proxy) the default is all: every chip of each traced worker host",
+  )
+  ap.add_argument(
+      "--profile-sparsecores",
+      type=profiling.sparsecore_count,
+      default=None,
+      help="--profile: how many SparseCores of each traced chip libtpu traces (tpu_num_sparse_cores_to_trace), or "
+      "'all', one tile each.  Default 1 (profiling.SPARSECORE_TRIM): one a chip, so the offloads libtpu runs on a "
+      "TensorCore's other SparseCore have no ops in the trace; all traces both of each TensorCore on TPU7x, so that "
+      "the trace's collective times cover every offload.  Programs and steps are the same; a wider trace fills the "
+      "device trace buffer sooner (profile fewer steps)",
   )
   ap.add_argument(
       "--profile-hosts",
@@ -6792,7 +6972,7 @@ def main(argv=None):
     # Under Pathways no process is a stage's, so each traced worker host traces every chip unless told otherwise,
     # under a session name known here (the line naming where the profile went gives it).
     chips = profiling.EVERY_CHIP if proxy and a.profile_chips is None else a.profile_chips
-    popts = profiling.profile_options(chips, platform=jax.devices()[0].platform)
+    popts = profiling.profile_options(chips, platform=jax.devices()[0].platform, sparsecores=a.profile_sparsecores)
     if proxy:
       popts.session_id = pathways.session_id()
   last = p.chunks[-1].stage
@@ -7119,7 +7299,8 @@ def main(argv=None):
       where = f'{a.profile.rstrip("/")}/plugins/profile/{popts.session_id}'
       out["profile_session"] = where
       chips = popts.advanced_configuration.get("tpu_num_chips_to_profile_per_task", "all")
-      where += f" ({profile_hosts} Pathways worker host(s), {chips} chip(s) each)"
+      cores = popts.advanced_configuration.get("tpu_num_sparse_cores_to_trace", "all")
+      where += f" ({profile_hosts} Pathways worker host(s), {chips} chip(s) each, {cores} SparseCore(s) a chip)"
     elif proxy:
       out["profile_error"] = trace_error
       where = f"no profile: --profile {a.profile}: {trace_error}"
