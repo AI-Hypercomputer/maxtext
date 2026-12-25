@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798202873229,
+  "lastUpdate": 1798216976800,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -97912,6 +97912,133 @@ window.BENCHMARK_DATA = {
           {
             "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
             "value": 0.096858,
+            "unit": "sec"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Shuning Jin",
+            "username": "shuningjin",
+            "email": "shuningjin@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "4a5c716209cf3b0b1b7be25cf259a961fe58a13a",
+          "message": "MoE EP ragged all-to-all: Add max load ratio log and step fallback\n\n# Description\n\nThis change enables `moe_dropless_fallback=\"step\"` and `moe_log_max_load_ratio=True` on the ragged all-to-all expert-parallel MoE path (`use_ring_of_experts=False`, `sparse_matmul=True`, `te_moe_block=False`), and exposes `retry_num_moe_token_chunks` in config (default 2, already read by `train.build_dropless_graphdef` from PR #5380). PR #6962 already added `has_overflow` computation to `ra2a_and_route`, so this change wires `max_load_ratio` telemetry and updates validation without changing default behavior when both flags are off.\n\n## Changes\n\n- **Load ratio routing (`layers/moe.py`):** Compute `required_ragged_buffer_factor` (PR #6299) once when either `log_required_ragged_buffer_factor` or `moe_log_max_load_ratio` is enabled, reusing the shared result for both fields on `RouteOutput`. Default `max_load_ratio` to 1.0 when `num_ep == 1` (leaving replicated-batch `num_ep > 1` as `None`, matching `required_rbf`).\n- **Config (`configs/base.yml`, `configs/types.py`):** Declare `retry_num_moe_token_chunks` (positive int, default 2) and require it to divide global and per-shard routed sequence lengths under step fallback, including `logical_axis_rules_for_eval` when `eval_interval > 0` and it differs from `logical_axis_rules`.\n- **Validation (`configs/types.py`):** Allow step fallback (with or without ragged sort) and max load ratio logging (PR #5401) on ragged all-to-all, require `sparse_matmul=True` and `te_moe_block=False` for both, run `validate_moe_dropless_fallback` and `validate_moe_log_max_load_ratio` outside `num_experts > 1`, and disallow dropless fallback unconditionally with `moe_use_fused_gmm3d`.\n- **Retry reader and M3 config (`trainers/pre_train/train.py`, `m3/configs/moe_config.py`):** Read `config.retry_num_moe_token_chunks` directly in `build_dropless_graphdef` instead of calling `getattr`. Register `retry_num_moe_token_chunks` with default 2 in the M3 unsupported integer MoE field table so non-default overrides fail closed.\n- **Docs (`docs/reference/core_concepts/moe_configuration.md`):** Document `sparse_matmul`, `te_moe_block`, and ragged-sort requirements for `moe_dropless_fallback` and `moe_log_max_load_ratio`, plus `retry_num_moe_token_chunks` for `step` replay.\n- **Tests (`tests/unit/`):** Add TPU parity suite `moe_a2a_probes_tpu_test.py` (`tpu_only`, 4+ devices divisible by EP=4, hidden size 2048 for v6e) and extend unit tests for dense, eval-rule, EP=1, and replicated-batch cases.\n\n# Tests\n\n- `tests/unit/moe_a2a_probes_tpu_test.py` (4-chip / 8-device TPU v7x): 9 passed / 0 skipped / 0 failed (96.7s).\n- `tests/unit/moe_a2a_probes_tpu_test.py` (8-chip / 8-device TPU v6e): 9 passed / 0 skipped / 0 failed (63.8s).\n- `tests/unit/moe_prefuse_and_fallback_test.py` (CPU, 4 shards): 17 passed / 0 skipped / 0 failed.\n- `tests/unit/moe_fused_gmm3d_test.py` (CPU, 8 shards): 38 passed / 0 skipped / 0 failed.\n- `tests/unit/moe_a2a_ragged_sort_tpu_test.py` (CPU, filtered): 25 passed / 0 skipped / 0 failed (20.5s).\n- `tests/unit/moe_megatron_aux_loss_test.py` (CPU): `MaxLoadRatioTest` 4/4 passed in 45.1s (EP=1 33.0s with `megablox=False`, replicated-batch `None` trace check 3.6s; full 20/20 passed).\n- `tests/unit/pyconfig_test.py` (CPU, filtered): 2 tests + 10 subtests passed in 59.1s (global, per-shard, and eval-rule divisibility; dense `num_experts=1` and fallback validation; 1282-field `base.yml` default parity passed).\n- `tests/unit/configs_value_test.py` (CPU, filtered `dropless or fused_gmm3d or load_ratio or r2a_tc`): 3 passed / 0 skipped / 0 failed (14 subtests, 8.1s; full 112/112 passed).\n- `tests/unit/train_nnx_test.py` (CPU, 4 shards): 84 passed / 0 skipped / 0 failed.\n- `tests/unit/m3/moe_test.py` (`ValidateAndResolveMoETest`, CPU): 100 passed / 0 skipped / 0 failed.\n- Lint (`lint.sh` on full tree, pinned `pre-commit` on conflict-resolved and edited files, `buildifier`): 0 formatting diffs and 0 actionable findings on changed files.\n\n# Checklist\n\nBefore submitting this PR, please make sure (put X in square brackets):\n- [x] I have performed a self-review of my code. For an optional AI review, add the `gemini-review` label.\n- [x] I have necessary comments in my code, particularly in hard-to-understand areas.\n- [x] I have run end-to-end tests and provided workload links above if applicable.\n- [x] I have made or will make corresponding changes to the doc if needed, including adding new documentation pages to the relevant Table of Contents (toctree directive) as explained in [our documentation](https://maxtext.readthedocs.io/en/latest/development.html#adding-new-documentation-files).\n\nPiperOrigin-RevId: 1052462122",
+          "timestamp": "2026-12-25T00:52:50Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/4a5c716209cf3b0b1b7be25cf259a961fe58a13a"
+        },
+        "date": 1798216975431,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 229.85899999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 42,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 261.489,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 81,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1696.3180000000002,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 153,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 150.7009999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 15,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 283.681,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 189,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 2114.744999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 676,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1475.016,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 153,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 408.88300000000004,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 189,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 2229.5769999999993,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 723,
+            "unit": "count"
+          },
+          {
+            "name": "TPU-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.199318,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU-POST-TRAINING-INTEGRATION TrainSFTFullSizeModelTest.test_qwen3_4b_sft_trains Step Time",
+            "value": 0.2035148319992004,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.102958,
             "unit": "sec"
           }
         ]
