@@ -171,6 +171,7 @@ def unsupported_config_reasons(config) -> list[str]:
       "record_internal_nn_metrics=False": not getattr(config, "record_internal_nn_metrics", False),
       "dropout_rate=0": getattr(config, "dropout_rate", 0.0) == 0.0,
       "use_random_routing=False": not getattr(config, "use_random_routing", False),
+      "moe_ep_prescaled_weights=False": not getattr(config, "moe_ep_prescaled_weights", False),
       # The batch-split experts path sows `moe_has_overflow` (so 'step' replay works) but has no per-layer dropless
       # branch and does not sow the probe metrics below.
       "moe_dropless_fallback!='layer'": getattr(config, "moe_dropless_fallback", None) != "layer",
