@@ -406,6 +406,10 @@ class TrainLoopTest(absltest.TestCase):
     self.assertIs(pipe_m.call_args.kwargs["sharding"], custom_sharding)
     self.assertIs(check_tags_m.call_args.kwargs["sharding"], custom_sharding)
 
+  def test_rejects_dp_sft(self):
+    with self.assertRaisesRegex(ValueError, "use_dp_sft=True is not supported in m3/train/loop.py"):
+      loop.train_loop(SimpleNamespace(use_dp_sft=True))
+
 
 if __name__ == "__main__":
   absltest.main()

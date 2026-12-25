@@ -127,6 +127,10 @@ class RLProfilingConfigTest(parameterized.TestCase):
     with self.assertRaises(pydantic.ValidationError):
       types.RLConfig(model_name="llama3.1-8b", tokenizer_path="meta-llama/Llama-3.1-8B", **bad)
 
+  def test_rl_config_rejects_dp_sft(self):
+    with self.assertRaisesRegex(pydantic.ValidationError, "use_dp_sft=True is not supported with RLConfig"):
+      types.RLConfig(model_name="llama3.1-8b", tokenizer_path="meta-llama/Llama-3.1-8B", use_dp_sft=True)
+
   @parameterized.parameters(*_LEGACY_PROFILING_FLAGS)
   def test_legacy_step_profiling_flags_are_accepted_by_rl_config(self, flag):
     cfg = _rl_config(flag, run_name="rl_profiling_test")
