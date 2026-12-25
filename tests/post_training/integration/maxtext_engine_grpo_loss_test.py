@@ -39,6 +39,7 @@ from maxtext.configs import pyconfig
 from maxtext.training_engine import maxtext_engine
 from maxtext.training_engine import metrics as metrics_module
 from maxtext.utils import maxtext_utils
+from maxtext.utils import model_creation_utils
 from tests.utils.test_helpers import get_test_config_path
 
 from tunix.rl import common as tunix_common
@@ -208,29 +209,110 @@ def _mean(metric) -> float:
   return float(np.mean(np.asarray(metric.compute())))
 
 
+@dataclasses.dataclass(frozen=True)
+class _HostArraySnapshot:
+  """Host-side copy of a JAX array and its target sharding."""
+
+  value: np.ndarray
+  sharding: jax.sharding.Sharding
+
+
+def _snapshot_to_host(state):
+  """Copies non-PRNG JAX arrays to host RAM so donated updates cannot alias the cached state."""
+
+  def _capture_leaf(x):
+    if not isinstance(x, jax.Array):
+      return x
+    if jax.dtypes.issubdtype(x.dtype, jax.dtypes.prng_key):
+      return jax.random.clone(x)
+    return _HostArraySnapshot(np.array(jax.device_get(x), copy=True), x.sharding)
+
+  return jax.tree.map(_capture_leaf, state)
+
+
+def _restore_from_host(snapshot):
+  """Restores fresh sharded JAX arrays and cloned PRNG keys from a host snapshot."""
+
+  def _restore_leaf(x):
+    if isinstance(x, _HostArraySnapshot):
+      return jax.device_put(x.value, x.sharding)
+    if isinstance(x, jax.Array) and jax.dtypes.issubdtype(x.dtype, jax.dtypes.prng_key):
+      return jax.random.clone(x)
+    return x
+
+  return jax.tree.map(_restore_leaf, snapshot)
+
+
 class MaxTextEngineGrpoLossTest(absltest.TestCase):
   """The engine driven by Tunix's own GRPO loss, not a stand-in."""
 
-  def test_grpo_loss_drives_a_training_step(self):
-    cfg = _config()
-    mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
-    # The batch must divide data x fsdp, which only the mesh knows. A batch those devices
-    # cannot split is padded by XLA into all-zero sequences that mask themselves out of
-    # attention, returning NaN on the pad token's embedding row under a finite loss. Splash
-    # asserts on this ratio ("Batch dimension should be shardable"); dot_product does not.
-    batch = int(mesh.shape["data"] * mesh.shape["fsdp"])
-    if cfg.micro_batch_size_to_train_on != batch:
-      cfg = _config(micro_batch_size_to_train_on=batch)
-    algo_config = _GrpoConfig()
+  _fixture_cache = {}
 
-    engine = maxtext_engine.MaxTextTrainingEngine(
-        cfg,
-        mesh=mesh,
-        # grpo_loss_fn calls the model with Tunix's signature, so the adapter wrap is
-        # needed for the loss itself, not only for weight sync.
-        wrap_with_tunix_adapter=True,
-        tokenizer_pad_id=_PAD_ID,
-    )
+  @classmethod
+  def tearDownClass(cls):
+    cls._fixture_cache.clear()
+    super().tearDownClass()
+
+  @classmethod
+  def _get_engine_and_payload(cls):
+    """Returns a fresh engine from the once-restored Qwen3-0.6B checkpoint and its GRPO payload.
+
+    Caches a host-RAM snapshot of the restored model state and reference log-probs per class so
+    the 2.4 GB GCS checkpoint is downloaded once and both tests share the same mesh-aligned batch
+    shape without duplicating HBM. Each subsequent test restores fresh sharded device buffers via
+    `jax.device_put`, freshly cloned PRNG keys, fresh `nnx.Variable` wrappers (`copy=True`), and
+    a fresh engine/optimizer so `engine.update()`'s `donate_argnums=(0,)` buffer donation cannot
+    invalidate cached weights regardless of test execution order.
+
+    `MaxTextEngineGrpoLossTest` runs in `tpu-post-training-integration`, which falls back to
+    per-test `pytest-split` instead of `tests/utils/class_split.py` whenever `total_workers > 1`
+    in `.github/workflows/run_tests_against_package.yml` (`*-unit` guard around line 441;
+    `MAX_TPU_WORKERS=3`). This cache avoids duplicate work while `tpu-post-training-integration`
+    stays at 1 worker, but if it ever grows to 2+ workers (or falls back to `MAX_TPU_WORKERS=3`),
+    the two tests can land on separate shards and each will download the checkpoint and compile
+    `fwd_bwd`. If that happens, switch TPU integration flavors to `class_split.py` so cached
+    classes stay together on one shard.
+    """
+    key = jax.device_count()
+    if key not in cls._fixture_cache:
+      cfg = _config()
+      mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+      # The batch must divide data x fsdp, which only the mesh knows. A batch those devices
+      # cannot split is padded by XLA into all-zero sequences that mask themselves out of
+      # attention, returning NaN on the pad token's embedding row under a finite loss. Splash
+      # asserts on this ratio ("Batch dimension should be shardable"); dot_product does not.
+      batch = int(mesh.shape["data"] * mesh.shape["fsdp"])
+      if cfg.micro_batch_size_to_train_on != batch:
+        cfg = _config(micro_batch_size_to_train_on=batch)
+      algo_config = _GrpoConfig()
+
+      engine = maxtext_engine.MaxTextTrainingEngine(
+          cfg,
+          mesh=mesh,
+          # grpo_loss_fn calls the model with Tunix's signature, so the adapter wrap is
+          # needed for the loss itself, not only for weight sync.
+          wrap_with_tunix_adapter=True,
+          tokenizer_pad_id=_PAD_ID,
+      )
+      graphdef, initial_state = nnx.split(engine.model)
+      snapshot_state = _snapshot_to_host(initial_state)
+      payload = _train_example(engine.model, algo_config, batch=batch)
+      cls._fixture_cache[key] = (cfg, mesh, algo_config, graphdef, snapshot_state, payload)
+      return engine, algo_config, payload
+
+    cfg, mesh, algo_config, graphdef, snapshot_state, payload = cls._fixture_cache[key]
+    cloned_model = nnx.merge(graphdef, _restore_from_host(snapshot_state), copy=True)
+    with mock.patch.object(model_creation_utils, "from_pretrained", return_value=cloned_model):
+      engine = maxtext_engine.MaxTextTrainingEngine(
+          cfg,
+          mesh=mesh,
+          wrap_with_tunix_adapter=True,
+          tokenizer_pad_id=_PAD_ID,
+      )
+    return engine, algo_config, payload
+
+  def test_grpo_loss_drives_a_training_step(self):
+    engine, algo_config, payload = self._get_engine_and_payload()
     self.assertEqual(type(engine.model).__name__, "TunixMaxTextAdapter")
 
     returned = engine.with_loss_fn(algo_core.grpo_loss_fn, has_aux=True).with_gen_model_input_fn(
@@ -238,7 +320,6 @@ class MaxTextEngineGrpoLossTest(absltest.TestCase):
     )
     self.assertIs(returned, engine)
 
-    payload = _train_example(engine.model, algo_config, batch=batch)
     before = _param_leaves(engine.model)
 
     engine.fwd_bwd(payload)
@@ -276,22 +357,8 @@ class MaxTextEngineGrpoLossTest(absltest.TestCase):
 
   def test_eval_step_matches_fwd_bwd_and_leaves_training_untouched(self):
     """`eval_step` against the real GRPO loss."""
-    cfg = _config()
-    mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
-    engine = maxtext_engine.MaxTextTrainingEngine(
-        cfg,
-        mesh=mesh,
-        # grpo_loss_fn calls the model with Tunix's signature, so the adapter wrap is needed
-        # for the loss itself, not only for weight sync.
-        wrap_with_tunix_adapter=True,
-        tokenizer_pad_id=_PAD_ID,
-    )
-
-    algo_config = _GrpoConfig()
-
+    engine, algo_config, payload = self._get_engine_and_payload()
     engine.with_loss_fn(algo_core.grpo_loss_fn, has_aux=True).with_gen_model_input_fn(_grpo_model_input(algo_config))
-
-    payload = _train_example(engine.model, algo_config)
 
     # Open a training step. This is also the reference forward pass eval is compared against.
     engine.fwd_bwd(payload)
