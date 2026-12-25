@@ -1448,6 +1448,7 @@ olmo_apply_ngram_filter: true # mask instances with repetitive n-grams (OLMo-cor
 # Training loop
 steps: 150_001 # If set to -1 then will inherit value from learning_rate_schedule_steps
 log_period: 100 # The frequency of Tensorboard flush, gcs metrics writing, and managed profiler metrics updating.
+skip_param_norm_logging: false # Skip per-step full-model learning/param_norm L2 scan in train_step when log_step_diagnostics is false.
 max_inflight_computations: 2 # Maximum number of inflight computations on device.
 training_objective: 'causal_lm' # Supported objectives: causal_lm, block_diffusion
 block_diffusion_mask_id: -1 # Tokenizer mask-token id; required for training_objective='block_diffusion'
