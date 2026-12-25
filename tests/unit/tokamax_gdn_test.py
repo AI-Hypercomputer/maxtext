@@ -520,6 +520,13 @@ class TokamaxGdnConfigValidationTest(unittest.TestCase):
         cfg_2p = _gdn_pyconfig(decoder_block=decoder_block, use_tokamax_gdn=True, gdn_two_pass_bf16=True)
         self.assertTrue(cfg_2p.gdn_two_pass_bf16)
 
+  def test_cp_bounded_hops_requires_tokamax_gdn(self):
+    self.assertEqual(_gdn_pyconfig().gdn_cp_bounded_hops, 0)
+    with self.assertRaisesRegex(ValueError, "gdn_cp_bounded_hops > 0 requires use_tokamax_gdn=True"):
+      _gdn_pyconfig(decoder_block="qwen3_next", use_tokamax_gdn=False, gdn_cp_bounded_hops=2)
+    cfg = _gdn_pyconfig(decoder_block="qwen3_next", use_tokamax_gdn=True, gdn_cp_bounded_hops=2, gdn_cp_exact_heads=4)
+    self.assertEqual((cfg.gdn_cp_bounded_hops, cfg.gdn_cp_exact_heads), (2, 4))
+
   def test_chunk_size_and_sequence_packing_validations(self):
     # Unpacked scalar-gate GDN accepts powers of two in [16, 512].
     for valid_unpacked_cs in (16, 32, 64, 128, 256, 512):
@@ -1208,6 +1215,34 @@ class TokamaxGdnAdapterGuardTest(unittest.TestCase):
           self.assertIs(cp_meta.mesh, mesh_cp2)
           self.assertEqual(cp_meta.axis_name, "context")
           self.assertEqual(cp_meta.cp_residual_checkpoint_name, "gdn_cp_s_in")
+          self.assertFalse(hasattr(cp_meta, "bounded_hop_carry"))
+
+        @dataclasses.dataclass(frozen=True)
+        class _FakeCpMetaWithCarry(_FakeCpMeta):
+          bounded_hop_carry: Any = None
+
+        with (
+            mock.patch.object(tokamax_gdn, "_tokamax_cp_metadata_cls", return_value=_FakeCpMetaWithCarry),
+            mock.patch.object(tokamax_gdn, "_tokamax_bounded_hop_carry", side_effect=lambda h, e: (h, e)),
+        ):
+          _ = jax.jit(
+              lambda qi, vi, gi, bi: tokamax_gdn.tokamax_chunk_gated_delta_rule(
+                  qi,
+                  qi,
+                  vi,
+                  gi,
+                  bi,
+                  chunk_size=128,
+                  mesh=mesh_cp2,
+                  cp_axis="context",
+                  cp_bounded_hops=2,
+                  cp_exact_heads=1,
+              )
+          )(q128, v128, g128, b128)
+          cp_meta_carry = captured_kwargs["context_parallel_metadata"]
+          self.assertIsInstance(cp_meta_carry, _FakeCpMetaWithCarry)
+          assert isinstance(cp_meta_carry, _FakeCpMetaWithCarry)
+          self.assertEqual(cp_meta_carry.bounded_hop_carry, (2, 1))
 
       # `two_pass_bf16=True` on Mosaic invokes `tokamax.ops.tpu.GatedDeltaNet(config=GatedDeltaNetConfig(...))`.
       captured_tpu_cfg: dict[str, Any] = {}
