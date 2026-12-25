@@ -2681,7 +2681,16 @@ class NNXDecoder(nnx.Module):
       norm_out_sharding = None
     return self.decoder_norm(y, out_sharding=norm_out_sharding)
 
-  def apply_output_head(self, shared_embedding, y, deterministic, model_mode, normalize_y=True, reduce_mhc=True):
+  def apply_output_head(
+      self,
+      shared_embedding,
+      y,
+      deterministic,
+      model_mode,
+      normalize_y=True,
+      reduce_mhc=True,
+      stop_gradient_weights: bool = False,
+  ):
     """Applies final normalization and projects hidden states to logits.
 
     Args:
@@ -2718,6 +2727,8 @@ class NNXDecoder(nnx.Module):
     if cfg.logits_via_embedding:
       # Use the transpose of embedding matrix for logit transform.
       embedding_table = shared_embedding.embedding[...]
+      if stop_gradient_weights:
+        embedding_table = jax.lax.stop_gradient(embedding_table)
       if cfg.distill_fused_lm_head and model_mode == MODEL_MODE_TRAIN:
         # Distillation computes the logits from (hidden states, embedding table) in sequence chunks.
         return (y, embedding_table)
@@ -2748,7 +2759,13 @@ class NNXDecoder(nnx.Module):
         kernel_all_gather_fn = functools.partial(fsdp_prefetch.explicit_fsdp_weight, mesh=self.mesh)
       # Release the head's input and weight cotangents together, so the backward pass does not keep
       # the [batch, length, vocab] dlogits alive until the weight-gradient matmul (see max_utils.tie_cotangents).
-      if cfg.tie_lm_head_cotangents:
+      if stop_gradient_weights:
+        head_graphdef, head_state = nnx.split(self.logits_dense)
+        head_state = jax.tree.map(jax.lax.stop_gradient, head_state)
+        logits = nnx.merge(head_graphdef, head_state)(
+            y, out_sharding=out_sharding, kernel_all_gather_fn=kernel_all_gather_fn
+        )
+      elif cfg.tie_lm_head_cotangents:
         head_graphdef, head_state = nnx.split(self.logits_dense)
         y_head, head_state = max_utils.tie_cotangents(y, head_state)
         logits = nnx.merge(head_graphdef, head_state)(

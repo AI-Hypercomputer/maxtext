@@ -35,9 +35,29 @@ from maxtext.common.common_types import MODEL_MODE_AUTOREGRESSIVE
 from maxtext.integration.vllm.hybrid_cache_utils import normalize_vllm_input_positions
 from maxtext.utils import max_logging
 from maxtext.utils import model_creation_utils
-from vllm.config import VllmConfig
+try:
+  from vllm.config import VllmConfig
+  from .adapter import AttentionMetadata, generate_maxtext_config
+except ImportError:  # Trainer environments without vllm only use load_mtp_block_from_hf.
+  VllmConfig = Any  # type: ignore[misc,assignment]
+  AttentionMetadata = Any  # type: ignore[misc,assignment]
+  generate_maxtext_config = None  # type: ignore[assignment]
 
-from .adapter import AttentionMetadata, generate_maxtext_config
+
+def _dequantize_fp8_blockwise(weight: np.ndarray, scale_inv: np.ndarray) -> np.ndarray:
+  """Dequantizes a 2D FP8 weight matrix using its blockwise weight_scale_inv tensor."""
+  w = np.asarray(weight, dtype=np.float32)
+  s = np.asarray(scale_inv, dtype=np.float32)
+  if w.ndim == 2 and s.ndim == 2:
+    if w.shape[0] % s.shape[0] == 0 and w.shape[1] % s.shape[1] == 0:
+      bm = w.shape[0] // s.shape[0]
+      bn = w.shape[1] // s.shape[1]
+      return (w.reshape(s.shape[0], bm, s.shape[1], bn) * s[:, None, :, None]).reshape(w.shape)
+    bm = (w.shape[0] + s.shape[0] - 1) // s.shape[0]
+    bn = (w.shape[1] + s.shape[1] - 1) // s.shape[1]
+    s_exp = np.repeat(np.repeat(s, bm, axis=0), bn, axis=1)[: w.shape[0], : w.shape[1]]
+    return w * s_exp
+  return w * s
 
 
 def _atomic_copy(remote_path: epath.Path, local_path: str) -> None:
@@ -389,12 +409,24 @@ def load_mtp_block_from_hf(
         lambda idx, a=raw_np, dt=target_arr.dtype: jnp.asarray(a[idx], dtype=dt),
     )
 
+  def _get_hf_tensor_maybe_dequant(hf_key: str, target_dtype) -> np.ndarray:
+    scale_key = f"{hf_key}_scale_inv"
+    is_fp8_target = "float8" in str(target_dtype)
+    if not is_fp8_target and scale_key in available_hf_keys:
+      w_f32 = loader.get_tensor(hf_key, dtype="float32")
+      s_f32 = loader.get_tensor(scale_key, dtype="float32")
+      return _dequantize_fp8_blockwise(w_f32, s_f32).astype(np.dtype(target_dtype))
+    return loader.get_tensor(hf_key)
+
   def _load_expert_list(hf_list: list[str], unpadded_shape: tuple[int, ...], target_arr, hook):
     sharding = target_arr.sharding if evenly_shardable(target_arr, unpadded_shape) else replicated_sharding
     addr_map = sharding.addressable_devices_indices_map(unpadded_shape)
     slice_shape = unpadded_shape[1:]
     needed_experts = sorted({e for idx in addr_map.values() for e in range(*idx[0].indices(len(hf_list)))})
-    expert_cache = {e: apply_hook_fns(loader.get_tensor(hf_list[e]), slice_shape, hook) for e in needed_experts}
+    expert_cache = {
+        e: apply_hook_fns(_get_hf_tensor_maybe_dequant(hf_list[e], target_arr.dtype), slice_shape, hook)
+        for e in needed_experts
+    }
     actual_shape = (len(hf_list),) + expert_cache[needed_experts[0]].shape
     sharding = target_arr.sharding if evenly_shardable(target_arr, actual_shape) else replicated_sharding
     addr_map = sharding.addressable_devices_indices_map(actual_shape)
@@ -403,7 +435,7 @@ def load_mtp_block_from_hf(
         {e for idx in addr_map.values() for e in range(*idx[0].indices(len(hf_list))) if e not in expert_cache}
     )
     for e in missing_experts:
-      expert_cache[e] = apply_hook_fns(loader.get_tensor(hf_list[e]), slice_shape, hook)
+      expert_cache[e] = apply_hook_fns(_get_hf_tensor_maybe_dequant(hf_list[e], target_arr.dtype), slice_shape, hook)
     device_buffers = []
     for dev, idx in addr_map.items():
       exp_indices = range(*idx[0].indices(len(hf_list)))
@@ -484,7 +516,7 @@ def load_mtp_block_from_hf(
         raise KeyError(f"Neither '{hf_source}' nor '{hf_list[0]}' found in {hf_checkpoint_path} for '{mt_key}'.")
       sharded_arr = _load_expert_list(hf_list, unpadded_shape, target_arr, lambda t, _s=None: t.T)
     else:
-      raw_np = apply_hook_fns(loader.get_tensor(hf_source), unpadded_shape, hook)
+      raw_np = apply_hook_fns(_get_hf_tensor_maybe_dequant(hf_source, target_arr.dtype), unpadded_shape, hook)
       sharded_arr = _shard_numpy(raw_np, target_arr)
 
     _store_leaf(parts, leaf_name, sharded_arr)
