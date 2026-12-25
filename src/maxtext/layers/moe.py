@@ -368,6 +368,8 @@ class RouteOutput:
   dropped_frac: Optional[jax.Array] = None
   # Optional [num_slots, 1] float32 routing weights already permuted by TensorCore sort.
   sorted_weights: Optional[jax.Array] = None
+  # Optional [buffer_size] float32 routing weights sorted by local expert for EP>1 pre-wo scaling.
+  ep_prescaled_weights: Optional[jax.Array] = None
 
 
 class SparseMatmulArgs(NamedTuple):
@@ -2180,6 +2182,58 @@ def _empty_like(prototype: jax.Array, *, shape=None, dtype=None) -> jax.Array:
       prototype.dtype if dtype is None else dtype,
   )
   return _match_vma(out, prototype)
+
+
+@jax.custom_vjp
+def _permute_1d_prefix(x_1d: jax.Array, perm: jax.Array, valid_end: jax.Array) -> jax.Array:
+  """Permutes a 1D prefix `[0, valid_end)` via a prefix-closed permutation, zeroing the tail."""
+  mask = jnp.arange(x_1d.shape[0], dtype=jnp.int32) < valid_end
+  return jnp.where(mask, x_1d[perm], jnp.zeros((), dtype=x_1d.dtype))
+
+
+def _permute_1d_prefix_fwd(x_1d: jax.Array, perm: jax.Array, valid_end: jax.Array):
+  """Forward pass saving permutation and valid prefix length."""
+  return _permute_1d_prefix(x_1d, perm, valid_end), (perm, valid_end)
+
+
+def _permute_1d_prefix_bwd(res: tuple[jax.Array, jax.Array], g: jax.Array):
+  """Backward pass scattering gradients strictly inside `[0, valid_end)`."""
+  perm, valid_end = res
+  mask = jnp.arange(g.shape[0], dtype=jnp.int32) < valid_end
+  g_clean = jnp.where(mask, g, jnp.zeros((), dtype=g.dtype))
+  return jnp.where(mask, g_clean[_invert_permutation(perm)], jnp.zeros((), dtype=g.dtype)), None, None
+
+
+_permute_1d_prefix.defvjp(_permute_1d_prefix_fwd, _permute_1d_prefix_bwd)
+
+
+def _ra2a_1d(x: jax.Array, proto: jax.Array, params: tuple[jax.Array, ...], out_size: int, axis_name: str) -> jax.Array:
+  """Runs 1D ragged_all_to_all using a zero-initialized output buffer."""
+  buf = jnp.zeros_like(proto, shape=(out_size,), dtype=x.dtype)
+  return jax.lax.ragged_all_to_all(x, buf, *params, axis_name=axis_name)
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5))
+def _ep_ra2a_1d_weights(w_in: jax.Array, dispatch_params, combine_params, in_size: int, out_size: int, axis_name: str):
+  """Dispatches 1D float32 routing weights across EP with precomputed reverse routing in backward."""
+  del combine_params, in_size
+  return _ra2a_1d(w_in, w_in, dispatch_params, out_size, axis_name)
+
+
+def _ep_ra2a_1d_weights_fwd(w_in, disp, comb, in_sz: int, out_sz: int, axis_name: str):
+  """Forward pass returning dispatched weights and reverse routing params."""
+  y = _ep_ra2a_1d_weights(w_in, disp, comb, in_sz, out_sz, axis_name)
+  return y, (comb, _empty_like(w_in, shape=(0,), dtype=w_in.dtype))
+
+
+def _ep_ra2a_1d_weights_bwd(in_size: int, out_size: int, axis_name: str, res, g: jax.Array):
+  """Backward pass returning 1D weight gradients via precomputed combine params."""
+  del out_size
+  combine_params, w_vma_proto = res
+  return _ra2a_1d(g, w_vma_proto, combine_params, in_size, axis_name), None, None
+
+
+_ep_ra2a_1d_weights.defvjp(_ep_ra2a_1d_weights_fwd, _ep_ra2a_1d_weights_bwd)
 
 
 def _can_tile_ra2a_3d(x: jax.Array, *, quantized: bool = False) -> bool:
@@ -4921,6 +4975,7 @@ class RoutedMoE(nnx.Module):
       tc_prescaled=False,
       tc_out_3d=False,
       sc_prescaled=False,
+      ep_prescaled=False,
   ):
     """Unpermute tokens to original order and combine weights.
 
@@ -5044,6 +5099,15 @@ class RoutedMoE(nnx.Module):
             (reshaped_weights.shape[0], self.num_experts_per_tok, -1),
         )
       with jax.named_scope("weight_sum"):
+        if ep_prescaled:
+          # Routing weights were multiplied before wo, so combine without referencing `weights`.
+          if use_transposed_combine and self.num_experts_per_tok <= 8:
+            output = reshaped_intermediate[0].astype(jnp.float32)
+            for k_idx in range(1, self.num_experts_per_tok):
+              output = output + reshaped_intermediate[k_idx].astype(jnp.float32)
+          else:
+            output = jnp.sum(reshaped_intermediate.astype(jnp.float32), axis=0 if use_transposed_combine else 1)
+          return output.reshape(batch_size, sequence_length, -1).astype(self.dtype)
         if self.config.decoder_block == ctypes.DecoderBlockType.LLAMA4:
           # For Llama4, combine using weights of 1 for selected experts
           reshaped_weights = jnp.ones_like(reshaped_weights)
@@ -6807,6 +6871,7 @@ class RoutedMoE(nnx.Module):
       combine_a2a_params = None
       dispatch_buffer_size = None
       local_tc_routing = None
+      ep_prescaled_weights = None
       local_tokens = math.prod(x.shape[:-1])
       num_replicas = self.config.expert_replicas_per_device
       use_replication = num_replicas > 0
@@ -6905,6 +6970,7 @@ class RoutedMoE(nnx.Module):
         local_expert_size = self.num_experts // num_ep + (num_replicas if use_replication else 0)
         reshaped_group_sizes = jnp.sum(group_sizes.reshape(-1, local_expert_size), axis=1)
         global_group_sizes = group_sizes
+        use_ep_prescaled = self.config.moe_ep_prescaled_weights
 
         if is_batch_sharded_by_expert:
           global_group_sizes = jax.lax.all_gather(group_sizes, axis_name=batch_axis)
@@ -7015,7 +7081,29 @@ class RoutedMoE(nnx.Module):
                 use_single_sparsecore=self.config.ragged_sort_use_single_sparsecore,
                 zero_tail=zero_tail,
             )
+            if use_ep_prescaled:
+              if has_gmm_quantization():
+                raise ValueError("moe_ep_prescaled_weights=True does not support quantized expert matmuls.")
+              # Dispatch 1D float32 routing weights separately so scaling happens before wo,
+              # allowing moe_routed_output=device to skip replaying wo + combine RA2A.
+              w_flat = jnp.ravel(weights).astype(jnp.float32)
+              w_sorted = _sort_activations(w_flat, sorted_selected_experts, self.config.use_custom_sort_vjp)
+              w_recv = _ep_ra2a_1d_weights(
+                  w_sorted,
+                  dispatch_a2a_params,
+                  combine_a2a_params,
+                  w_sorted.shape[0],
+                  buffer_size,
+                  self._expert_parallelism_name,
+              )
+              valid_end = jnp.sum(group_sizes).astype(jnp.int32)
+              ep_prescaled_weights = _permute_1d_prefix(w_recv, local_sorted_indices, valid_end)
+              tag_fn = routing_tag_fn(self.config)
+              if tag_fn is not None:
+                ep_prescaled_weights = tag_fn(ep_prescaled_weights)
         else:
+          if use_ep_prescaled:
+            raise ValueError("moe_ep_prescaled_weights=True requires batch sharded across expert parallelism.")
           resolve_r2a_tc_sort(num_ep, False, x.dtype)
           zero_tail = ragged_buffer_factor > 0.0 or has_gmm_quantization()
           # Batch is replicated across `expert`, so no `ragged_all_to_all` receive buffer is allocated;
@@ -7040,6 +7128,8 @@ class RoutedMoE(nnx.Module):
             dropped_in_slice = jnp.maximum(routed_in_slice - kept_in_slice, 0.0)
             dropped_frac = global_dropped_frac(dropped_in_slice, routed_in_slice)
       else:
+        if self.config.moe_ep_prescaled_weights:
+          raise ValueError("moe_ep_prescaled_weights=True requires batch sharded across EP axes.")
         resolve_r2a_tc_sort(num_ep, is_batch_sharded_by_expert, None if x is None else x.dtype)
         if log_dropped_frac and not force_dropless and self.get_ragged_buffer_factor() > 0.0:
           routed_in_slice = jnp.sum(group_sizes).astype(jnp.float32)
@@ -7067,6 +7157,7 @@ class RoutedMoE(nnx.Module):
               required_rbf=required_rbf,
               max_load_ratio=max_load_ratio,
               sorted_weights=sorted_weights,
+              ep_prescaled_weights=ep_prescaled_weights,
               dropped_frac=dropped_frac,
           ),
           RouteMetadata(
@@ -7885,11 +7976,14 @@ class RoutedMoE(nnx.Module):
       if sc_prescaled:
         flat_weights = jnp.ravel(routing.weights).astype(jnp.float32)
         w_rows = _sort_activations(flat_weights, routing.sorted_selected_experts, self.config.use_custom_sort_vjp)
+      ep_prescaled = routing.ep_prescaled_weights is not None
+      if ep_prescaled:
+        w_rows = routing.ep_prescaled_weights
       if use_wi_fused_swiglu:
         intermediate_layer = output0
       else:
         intermediate_layer = self.apply_ffn_activation(output0, output1)
-      if tc_prescaled or sc_prescaled:
+      if tc_prescaled or sc_prescaled or ep_prescaled:
         intermediate_layer = (intermediate_layer * w_rows[:, None]).astype(intermediate_layer.dtype)
       wo_gather_axes, wo_tile_size = get_wo_gmm_params()
       # Native TE bias is baked into the GEMM, which runs *before* the TP
@@ -7938,10 +8032,10 @@ class RoutedMoE(nnx.Module):
       wo_rhs = jax.lax.stop_gradient(wo) if wo_anchor is not None else wo
       if use_wo_fused_dswiglu:
         assert not return_weights
-        if tc_prescaled or sc_prescaled:
+        if tc_prescaled or sc_prescaled or ep_prescaled:
           raise ValueError(
               f"moe_gmm_fusion_mode={fusion_mode!r} cannot be combined with prescaled activations "
-              "(moe_tc_ragged_weights_on_activation or moe_sc_gather_reduce)."
+              "(moe_tc_ragged_weights_on_activation, moe_sc_gather_reduce, or moe_ep_prescaled_weights)."
           )
         gate_pre, up_pre = output1
         wo_gs, wo_go = local_gmm_groups(x, routing, route_metadata)
@@ -7980,7 +8074,7 @@ class RoutedMoE(nnx.Module):
       if self.config.mlp_bias:
         mask = local_rows_mask(intermediate_output, routing, route_metadata)
         if not use_te_wo_bias:
-          if tc_prescaled or sc_prescaled:
+          if tc_prescaled or sc_prescaled or ep_prescaled:
             # The unsort skips the routing weights, so weight the bias too: w * (h @ wo + b) = (w * h) @ wo + w * b.
             wo_bias = (wo_bias * w_rows[:, None]).astype(wo_bias.dtype)
           intermediate_output = intermediate_output + wo_bias
@@ -8208,6 +8302,7 @@ class RoutedMoE(nnx.Module):
         weights = adc.checkpoint_name(_order_after(routing.weights, combine_after), "moe_combine_order")
         return intermediate_output, routing.replace(weights=weights)
 
+      RoutedMoE._validate_ep_prescaled_runtime(self)
       batch_size, sequence_length, embed_dim = x.shape
       use_fused_gmm3d = getattr(self.config, "moe_use_fused_gmm3d", False)
       if use_fused_gmm3d and (forced_routed_experts is not None or force_dropless or return_weights):
@@ -8458,6 +8553,7 @@ class RoutedMoE(nnx.Module):
           use_custom_sort_vjp=self.config.use_custom_sort_vjp,
           group_sizes=routing.group_sizes,
           sc_prescaled=sc_prescaled,
+          ep_prescaled=routing.ep_prescaled_weights is not None,
       )
 
       return (
@@ -11105,6 +11201,16 @@ class RoutedMoE(nnx.Module):
     pspec = quantizations.pspec3(remove_fsdp_from_partition_spec(self._logical_to_mesh_axes(logical)))
     return P(pspec[0], None, pspec[2])
 
+  def _validate_ep_prescaled_runtime(self) -> None:
+    """Rejects moe_ep_prescaled_weights=True before path selection when prerequisites are unmet."""
+    if self.config.moe_ep_prescaled_weights:
+      maxtext_types.MaxTextConfig.validate_moe_ep_prescaled_weights(
+          self.config,
+          num_experts=self.num_experts,
+          ep_ok=self.get_expert_parallelism_size() > 1,
+          no_tp=self.get_tensor_parallelism_size() <= 1,
+      )
+
   def __call__(
       self,
       inputs: jax.Array,
@@ -11175,6 +11281,7 @@ class RoutedMoE(nnx.Module):
       raise ValueError("te_moe_block=True does not support serve-mode quantized weights.")
     if cfg.te_moe_block and token_mask is not None:
       raise ValueError("te_moe_block=True does not support token_mask (TransformerEngine routes every token).")
+    self._validate_ep_prescaled_runtime()
 
     gate_dtype = _resolve_gate_logit_dtype(self.dtype, cfg.float32_gate_logits)
     routing_inputs = (inputs if gate_inputs is None else gate_inputs).astype(gate_dtype)
@@ -11501,8 +11608,8 @@ class RoutedMoE(nnx.Module):
           image_mask=image_mask,
       )
     # Remat tag for the routed output after unpermute and the top-k combine (custom policy, moe_routed_output).
-    # Saving it skips replaying the combine; with moe_sc_gather_reduce (weights applied before wo) also the wo matmul
-    # and unpermute, which the weighted combine still needs for the routing-weight gradient. te_moe_block returns
+    # Saving it skips replaying the combine; with moe_sc_gather_reduce or moe_ep_prescaled_weights (weights applied
+    # before wo) also wo and unpermute, which the weighted combine still needs for the gradient. te_moe_block returns
     # above without it; config validation rejects moe_routed_output != remat there.
     output = adc.checkpoint_name(output, "moe_routed_output")
     return output, lb_loss, bias_updates

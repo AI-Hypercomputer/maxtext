@@ -2580,6 +2580,15 @@ class MoEGeneral(BaseModel):
       False,
       description="Whether to use a custom mosaic kernel for token gather ops.",
   )
+  moe_ep_prescaled_weights: bool = Field(
+      False,
+      description=(
+          "Opt-in for sparse_matmul=True, effective expert parallelism > 1 with batch sharded across EP axes"
+          " (e.g. ici_expert_parallelism > 1 or cp-as-ep), and moe_routed_output=device on the 2D"
+          " unquantized path: dispatch 1D float32 routing weights across EP and multiply into the routed activation"
+          " before wo so backward saving moe_routed_output skips replaying wo and the combine ragged_all_to_all."
+      ),
+  )
   moe_sc_gather_reduce: bool = Field(
       False,
       description=(
@@ -4277,10 +4286,10 @@ class RematAndOffload(BaseModel):
       description=(
           "Remat policy for the routed MoE output after unpermute and the top-k combine (RoutedMoE sparse and"
           " dense training paths). 'device' saves it where a consumer's backward needs it (e.g. Gemma4's"
-          " post-feedforward norm), so the backward does not replay the combine; with moe_sc_gather_reduce (weights"
-          " applied before wo) it also skips the wo matmul and unpermute, which the weighted combine still replays"
-          " for the routing-weight gradient. Default 'remat' recomputes (existing behavior). Not supported with"
-          " te_moe_block."
+          " post-feedforward norm), so the backward does not replay the combine; with moe_sc_gather_reduce or"
+          " moe_ep_prescaled_weights (weights before wo) it skips wo and unpermute, which the weighted combine"
+          " still replays for the routing-weight gradient. Default 'remat' recomputes (existing behavior). Not"
+          " supported with te_moe_block."
       ),
   )
   moe_routing_maps: RematLocation = Field(
@@ -9539,6 +9548,53 @@ class MaxTextConfig(
             "use moe_x_sorted=remat."
         )
 
+  def validate_moe_ep_prescaled_weights(self, *, num_experts=None, ep_ok=None, no_tp=None):
+    """Rejects moe_ep_prescaled_weights when its 2D EP>1 pre-wo scaling prerequisites are unmet."""
+    if not self.moe_ep_prescaled_weights:
+      return
+    if ep_ok is None:
+      cp_ep = ("cp-as-ep", "cp-as-ep-dualcore", "cp-as-ep-dense-no-cp", "cp-as-ep-dense-fsdp")
+      cp_on = getattr(self.custom_mesh_and_rule, "value", self.custom_mesh_and_rule) in cp_ep
+      ep_axes = ("context", "expert") if cp_on else ("expert",)
+      m_axes = getattr(self, "mesh_axes", None) or ()
+      p_modes = ("ici", "dcn") if (getattr(self, "num_slices", 1) or 1) > 1 else ("ici",)
+      auto_f = any(getattr(self, f"{p}_{a}_parallelism", 1) == -1 for p in p_modes for a in ep_axes)
+      auto_p = any(
+          a in ep_axes and v == -1 for p in p_modes for a, v in zip(m_axes, getattr(self, f"{p}_parallelism", None) or ())
+      )
+      ep_auto = getattr(self, "num_target_devices", None) is None and (auto_f or auto_p)
+      ep_ok = _resolve_mesh_axes_size(self, ep_axes) > 1 or ep_auto
+    if no_tp is None:
+      no_tp = (
+          max(_resolve_mesh_axes_size(self, ("tensor",)), self.ici_tensor_parallelism, self.dcn_tensor_parallelism) <= 1
+      )
+    dis = (
+        "enable_batch_split use_batch_split_schedule use_ring_of_experts mlp_bias fp8_moe fp8_moe_fake_quant "
+        "moe_use_fused_gmm3d te_moe_block moe_tc_combine moe_tc_permute moe_r2a_tc_sort moe_quantize_dispatch_fwd_method "
+        "moe_quantize_dispatch_bwd_method moe_quantize_combine_fwd_method moe_quantize_combine_bwd_method"
+    ).split()
+    bad = [k for k in dis if getattr(self, k)]
+    n_exp = self.num_experts if num_experts is None else num_experts
+    bf = (MoEQuantDtype.BF16, "bf16")
+    vllm = ("vllm_rpa", "vllm_batched_rpa", "vllm_batched_rpa_long_ctx")
+    sp = bool(self.quantization) or (bool(self.weight_sparsity_n) and bool(self.weight_sparsity_m))
+    ok_2d = (
+        self.sparse_matmul
+        and self.remat_policy == "custom"
+        and self.moe_routed_output in (RematLocation.DEVICE, "device")
+    )
+    ok_q = self.moe_quant_dtype in bf and self.moe_fake_quant_dtype in bf and no_tp
+    ok_b = self.decoder_block not in (DecoderBlockType.LLAMA4, DecoderBlockType.MUSE_SPARK)
+    ok_path = self.moe_gmm_fusion_mode == "none" and self.attention not in vllm and ok_b and not bad
+    checks = [
+        (n_exp > 1 and ep_ok, "num_experts > 1 and expert parallelism > 1"),
+        (ok_2d, "sparse_matmul=True, remat_policy='custom', moe_routed_output='device'"),
+        (self.expert_replicas_per_device == 0 and self.num_moe_emb_chunks <= 0 and not sp, "no replicas/chunks/quant"),
+        (ok_q, "bf16 moe quant and tensor parallelism == 1"),
+        (ok_path, f"supported path ({', '.join(bad) or 'ok'})"),
+    ]
+    MoEGeneral._reject_unless("moe_ep_prescaled_weights=True", checks)  # pylint: disable=protected-access
+
   def validate_moe_sc_gather_reduce(self):
     """Rejects moe_sc_gather_reduce on the MoE paths where it would have no effect."""
     if self.moe_sc_gather_reduce:
@@ -11703,6 +11759,7 @@ class MaxTextConfig(
         raise ValueError(f"moe_use_fused_gmm3d=True requires: {', '.join(unmet)}.")
     if self.te_moe_disable_cudnn_gmm_fusion and not self.te_moe_block:
       raise ValueError("te_moe_disable_cudnn_gmm_fusion=True requires te_moe_block=True.")
+    self.validate_moe_ep_prescaled_weights()
     if self.num_experts > 1:
       if self.moe_mlp_dim <= 0:
         raise ValueError("moe_mlp_dim must be positive for MoE models (num_experts > 1)")
@@ -13599,4 +13656,5 @@ class RLConfig(
     _validate_fp8_fake_quant_hoist(self)
     _validate_fp8_moe_native_fwd(self)
     _validate_moe_gmm_fusion_mode(self)
+    MaxTextConfig.validate_moe_ep_prescaled_weights(self)
     return self

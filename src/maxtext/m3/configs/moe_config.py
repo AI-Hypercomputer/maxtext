@@ -57,6 +57,7 @@ _UNSUPPORTED_BOOL_OFF_MOE_FIELDS: tuple[str, ...] = (
     "moe_gmm_v2_tail_chunks",
     "moe_bwd_prequant_before_unsort",
     "moe_combine_bwd_direct_qarray",
+    "moe_ep_prescaled_weights",
     "moe_3d_dlhs_partial_sum",
     "moe_chunk_barrier",
     "moe_log_max_load_ratio",
