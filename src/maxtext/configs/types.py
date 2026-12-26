@@ -6330,10 +6330,20 @@ class VLLM(BaseModel):
       MoEQuantDtype.BF16,
       description=(
           "Dtype the WeightConverter quantizes the routed-MoE expert weights to for the rollout: 'bf16' (none), 'fp8' or "
-          "'fp4' (see moe_quant_dtype)."
+          "'fp4' (see moe_quant_dtype). With rollout_backend='vllm_torch', rollout_moe_weight_block_size (else "
+          "moe_weight_block_size) must equal the sampler's MOE_REQUANTIZE_BLOCK_SIZE."
       ),
   )
   rollout_fp8_moe: bool = Field(False, description="Alias of rollout_moe_dtype='fp8'.")
+  rollout_moe_weight_block_size: None | PositiveInt = Field(
+      None,
+      description=(
+          "K-dimension block size of the rollout's FP4 routed-MoE expert scales written during weight sync; must "
+          "match the sampler's FP4 block size. None uses moe_weight_block_size. Lets the trainer keep per-channel "
+          "MoE quantization (e.g. moe_fake_quant_dtype='fp8' / moe_fp8_native_fwd, which require "
+          "moe_weight_block_size=None) while feeding a K-blocked FP4 rollout. Only valid with rollout_moe_dtype='fp4'."
+      ),
+  )
   rollout_fused_mlp: bool = Field(
       False,
       description=(
@@ -6422,9 +6432,19 @@ class VLLM(BaseModel):
       -1,
       description="Tensor parallelism per replica for rollout. If not specified, it will be auto-determined.",
   )
-  rollout_backend: Literal["maxtext", "vllm_torchax"] = Field(
+  rollout_backend: Literal["maxtext", "vllm_torchax", "vllm_torch"] = Field(
       "maxtext",
-      description="Rollout backend for trainer-side weight converter ('maxtext' or 'vllm_torchax').",
+      description=(
+          "Rollout backend for trainer-side weight converter ('maxtext', 'vllm_torchax', or 'vllm_torch' for a "
+          "PyTorch vLLM sampler on vllm-torchtpu fed through Raiden weight sync)."
+      ),
+  )
+  vllm_torch_param_prefix: str = Field(
+      "",
+      description=(
+          "rollout_backend=vllm_torch only: prefix prepended to every published vLLM parameter name, e.g. "
+          "'language_model.' for a Qwen3_5MoeForConditionalGeneration sampler ('' for Qwen3_5MoeForCausalLM)."
+      ),
   )
   rollout_weight_dtype: str = Field(
       "",
@@ -7972,6 +7992,11 @@ def _validate_moe_quant_dtypes(config: Any) -> None:
     raise ValueError(
         "fp8_moe / rollout_fp8_moe requires weight_block_size=None and moe_weight_block_size=None "
         "(per-channel scaling)."
+    )
+  if config.rollout_moe_weight_block_size is not None and config.rollout_moe_dtype != MoEQuantDtype.FP4:
+    raise ValueError(
+        "rollout_moe_weight_block_size only sets the K-block size of FP4 rollout expert scales; it requires "
+        f"rollout_moe_dtype='fp4' (got {MoEQuantDtype(config.rollout_moe_dtype).value!r})."
     )
 
 

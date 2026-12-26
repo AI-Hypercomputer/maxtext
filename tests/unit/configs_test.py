@@ -395,12 +395,22 @@ def test_moe_dtype_alias_conflicts_rejected(make_config, overrides):
         ({"moe_fake_quant_dtype": "fp4", "moe_quant_dtype": "fp4"}, "moe_fake_quant_dtype='fp4'"),
         ({"moe_fake_quant_dtype": "fp8", "moe_weight_block_size": 128}, "moe_fake_quant_dtype='fp8'"),
         ({"rollout_moe_dtype": "fp8", "moe_weight_block_size": 128}, "rollout_fp8_moe requires"),
+        ({"rollout_moe_dtype": "fp8", "rollout_moe_weight_block_size": 128}, "rollout_moe_weight_block_size"),
+        ({"rollout_moe_weight_block_size": 128}, "rollout_moe_weight_block_size"),
     ],
 )
 def test_rl_config_moe_quant_cross_field_checks(overrides, match):
   _rl_config_with(num_experts=8)
   with pytest.raises(ValidationError, match=match):
     _rl_config_with(num_experts=8, **overrides)
+
+
+@pytest.mark.parametrize("make_config", [_base_config_with, _rl_config_with])
+def test_rollout_moe_weight_block_size_decouples_fp8_trainer_from_fp4_rollout(make_config):
+  # The FP8 fake-quant trainer needs moe_weight_block_size=None; the FP4 rollout block size is set on its own.
+  config = make_config(moe_fake_quant_dtype="fp8", rollout_moe_dtype="fp4", rollout_moe_weight_block_size=128)
+  assert config.moe_weight_block_size is None
+  assert config.rollout_moe_weight_block_size == 128
 
 
 @pytest.mark.parametrize("make_config", [_base_config_with, _rl_config_with])
