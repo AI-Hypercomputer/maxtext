@@ -15,6 +15,7 @@
 """Tests for the minimal m3 training loop."""
 
 import glob
+import inspect
 import math
 import os
 import re
@@ -34,11 +35,13 @@ from maxtext.m3.configs.pyconfig_bridge import from_pyconfig, to_pyconfig
 from maxtext.m3.configs.training_config import MeshConfig, TrainingConfig, TransformConfig
 from maxtext.m3.core.interfaces import CausalLMOutput
 from maxtext.m3.core.sharding import DefaultSharding, create_mesh
+from maxtext.m3.infra import offload as m3_offload
 from maxtext.m3.infra import quantization
 from maxtext.m3.infra import transforms as m3_transforms
 from maxtext.m3.models.granitemoe import modeling_granitemoe
 from maxtext.m3.models.qwen3.qwen3_config import Qwen3Config
 from maxtext.m3.train import loop
+from maxtext.m3.train import setup as m3_setup
 from tests.utils import m3_test_utils
 from tests.utils.test_helpers import get_test_config_path
 
@@ -105,6 +108,10 @@ class TrainLoopTest(absltest.TestCase):
         model, _ = loop.setup_model(config, mesh)
 
     get_optimizer.assert_called_once_with(config, config.learning_rate, model, mesh=mesh)
+
+  def test_setup_model_muon_two_device_submesh(self):
+    if jax.device_count() < 2:
+      self.skipTest("Requires >= 2 JAX devices for 2-way FSDP sub-mesh.")
     sub_args = {"ici_fsdp_parallelism": 2, "ici_tensor_parallelism": 1, "opt_type": "muon", "muon_type": "maxtext_muon"}
     sub_cfg = _tiny_config(self.output_dir, **sub_args)
     sub_mesh = create_mesh(ici={"fsdp": 2}, devices=jax.devices()[:2])
@@ -375,6 +382,9 @@ class TrainLoopTest(absltest.TestCase):
       config = SimpleNamespace(num_experts=4, load_balance_loss_weight=0.5)
       causal = True
 
+      def __init__(self):
+        self.w = nnx.Param(jnp.zeros((1,), jnp.float32))
+
       def __call__(self, inputs, _pos):
         logits = jnp.zeros(inputs.shape + (4,), jnp.float32)
         return CausalLMOutput(logits=logits, aux_loss=jnp.float32(0.25)) if self.causal else logits
@@ -386,6 +396,28 @@ class TrainLoopTest(absltest.TestCase):
 
     for moe_mod in (_TwoArgMoE(), _KwargsMoE()):
       np.testing.assert_allclose(float(loop.loss_fn(moe_mod, seq_b)), np.log(4.0) + 0.25, rtol=1e-6)
+    offload_cfg = SimpleNamespace(parameter_memory_host_offload=True)
+    offloaded_two_arg = m3_offload.maybe_offload_parameters(_TwoArgMoE(), offload_cfg)
+    self.assertTrue(getattr(type(offloaded_two_arg), "_is_host_offloaded_params", False))
+    self.assertEqual(inspect.signature(offloaded_two_arg), inspect.signature(_TwoArgMoE()))
+    np.testing.assert_allclose(float(loop.loss_fn(offloaded_two_arg, seq_b)), np.log(4.0) + 0.25, rtol=1e-6)
+    offloaded_seq_m = m3_offload.maybe_offload_parameters(_RouterSeqModel(), offload_cfg)
+    self.assertTrue(getattr(type(offloaded_seq_m), "_is_host_offloaded_params", False))
+    np.testing.assert_allclose(
+        float(loop.loss_fn(offloaded_seq_m, seq_b)),
+        np.log(4.0) + 0.5 * 2.0 / (1.0 + np.exp(-2.0)),
+        rtol=1e-6,
+    )
+
+    class _NonCallableMod(nnx.Module):
+      pass
+
+    self.assertFalse(m3_setup._accepts_return_aux(_NonCallableMod()))  # pylint: disable=protected-access
+    self.assertFalse(
+        m3_setup._accepts_return_aux(  # pylint: disable=protected-access
+            m3_offload.maybe_offload_parameters(_NonCallableMod(), offload_cfg)
+        )
+    )
     raw_m = _TwoArgMoE()
     raw_m.causal = False
     with self.assertRaisesRegex(ValueError, "return_aux=True.*CausalLMOutput"):

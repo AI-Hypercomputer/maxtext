@@ -1216,7 +1216,9 @@ def _offloaded_model_class(cls: type[nnx.Module]) -> type[nnx.Module]:
     return cls
   subcls = _OFFLOADED_MODEL_CLASSES.get(cls)
   if subcls is None:
-    parent_call = cls.__call__
+    # Avoid inheriting metaclass `__call__` (e.g. `PytreeMeta.__call__`) on non-callable modules.
+    has_instance_call = any("__call__" in vars(c) for c in cls.__mro__)
+    parent_call = cls.__call__ if has_instance_call else None
     parent_apply_output_head = getattr(cls, "apply_output_head", None)
     parent_vocab_tiling = getattr(cls, "logits_from_hidden_states_for_vocab_tiling", None)
 
@@ -1246,26 +1248,27 @@ def _offloaded_model_class(cls: type[nnx.Module]) -> type[nnx.Module]:
           v.set_metadata("memory_kind", kind)
           v.set_raw_value(raw)
 
-    def _call(self: Any, *args: Any, **kwargs: Any) -> Any:
-      return _with_device_params(self, parent_call, *args, **kwargs)
+    def _wrap_method(parent_fn: Any) -> Any:
+      # Preserve `__wrapped__` and signature metadata for callers using `inspect.signature`.
+      @functools.wraps(parent_fn)
+      def _wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
+        return _with_device_params(self, parent_fn, *args, **kwargs)
 
-    def _apply_output_head(self: Any, *args: Any, **kwargs: Any) -> Any:
-      return _with_device_params(self, parent_apply_output_head, *args, **kwargs)
-
-    def _vocab_tiling(self: Any, *args: Any, **kwargs: Any) -> Any:
-      return _with_device_params(self, parent_vocab_tiling, *args, **kwargs)
+      return _wrapped
 
     namespace: dict[str, Any] = {
         "__slots__": (),
         "__module__": cls.__module__,
         "__qualname__": cls.__qualname__,
         "_is_host_offloaded_params": True,
-        "__call__": _call,
     }
-    if parent_apply_output_head is not None:
-      namespace["apply_output_head"] = _apply_output_head
-    if parent_vocab_tiling is not None:
-      namespace["logits_from_hidden_states_for_vocab_tiling"] = _vocab_tiling
+    for attr_name, parent_fn in (
+        ("__call__", parent_call),
+        ("apply_output_head", parent_apply_output_head),
+        ("logits_from_hidden_states_for_vocab_tiling", parent_vocab_tiling),
+    ):
+      if parent_fn is not None:
+        namespace[attr_name] = _wrap_method(parent_fn)
 
     subcls = type(cls)(
         cls.__name__,
