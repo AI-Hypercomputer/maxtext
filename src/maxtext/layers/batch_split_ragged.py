@@ -14,6 +14,27 @@
 
 """Ragged all-to-all dispatch and combine primitives for generalized batch-split.
 
+Wire layout by target platform:
+  - TPU meshes (`_use_tpu_wire`): Token payloads keep width `D` without co-packed weights on
+    dispatch/combine forward, `combine_bwd`, and plain/`fixed` `dispatch_bwd` so
+    `moe._quantized_ragged_all_to_all` / `moe._ra2a_maybe_quantized` can tile `[rows, D]` as
+    `[rows, D // 128, 128]` when `D % 1024 == 0`, while row-wise FP8 `dispatch_bwd` keeps the
+    co-packed weight wire and separate-weight legs use a 1D `float32` `ragged_all_to_all`.
+    Receive buffers use three strategies by leg:
+      (1) uninitialized (`_empty_like`), no mask: unquantized `dispatch` when tail rows need not be
+      zero, plus deferred-dequant `dispatch` and `combine_bwd`;
+      (2) uninitialized + post-collective `"prefix"` or `"segments"` zero mask: eager-quantized
+      `dispatch`, `fixed` `dispatch_bwd`, row-wise `combine` forward, eager-quantized `combine_bwd`,
+      1D weight collectives, and rank-3 unquantized `dispatch_bwd` and `combine` forward;
+      (3) zero-initialized (`"caller"` mode, avoiding unfused post-collective `select` masks):
+      unquantized `dispatch` that must return zero tail rows, `fixed`-scale `combine` forward
+      (eager and pre-quantized), unquantized `combine_bwd` and `combine` VJP backward, row-wise FP8
+      `dispatch_bwd`, and untiled (`D % 1024 != 0`) unquantized token legs.
+    Precomputed reverse routing avoids extra offset `all_to_all` collectives in custom-VJP
+    backward passes.
+  - Non-TPU meshes (GPU): Co-packs per-row `float32` routing weights into the token row when
+    unquantized or eagerly quantized and keeps existing receive-buffer initialization unchanged.
+
 Known performance and scheduling gaps (deferred to follow-up PRs):
   - Backward dispatch_remat -> combine_bwd serialization: In ragged mode, `combine_bwd`
     currently consumes `route_ag` recomputed by `dispatch_remat` (including the full token
@@ -205,6 +226,119 @@ def _has_expert_quantization(m) -> bool:
       elif getattr(quant, "quantize_dtype", None) is not None:
         return True
   return qpl.get_current_rule("gmm") is not None or qpl.get_current_rule("ragged_dot") is not None
+
+
+def _use_tpu_wire(m) -> bool:
+  """Whether ragged all-to-all legs use the TPU wire (separate weights collective, uninitialized receive buffers)."""
+  from maxtext.layers import fsdp_prefetch_common  # pylint: disable=import-outside-toplevel
+
+  return fsdp_prefetch_common.is_tpu_mesh(m.mesh)
+
+
+def _tpu_combine_unwritten(
+    m,
+    ash: jax.Array,
+    shard_id: jax.Array,
+    num_ep: int,
+    *,
+    rbf: float,
+    buffer_size: int,
+    dispatch_offsets: jax.Array | None = None,
+) -> tuple[str, jax.Array | None]:
+  """Returns `(unwritten_mode, local_out_offsets)` for a combine-direction receive buffer on the TPU wire."""
+  if rbf <= 0.0:
+    return "prefix", None
+  if dispatch_offsets is None:
+    dispatch_offsets = m.get_all_to_all_params(
+        ash,
+        shard_id,
+        num_ep,
+        ragged_buffer_factor=rbf,
+        buffer_size=buffer_size,
+        is_dispatch=True,
+    )[0]
+  return "segments", dispatch_offsets
+
+
+def _tpu_token_unwritten(
+    x: jax.Array,
+    *,
+    quantized: bool,
+    mode: str,
+    offsets: jax.Array | None = None,
+) -> tuple[str, jax.Array | None]:
+  """Returns `('caller', None)` on untiled unquantized token legs that would otherwise mask."""
+  from maxtext.layers import moe  # pylint: disable=import-outside-toplevel
+
+  if not quantized and mode in ("prefix", "segments") and not moe._can_tile_ra2a_3d(x, quantized=False):  # pylint: disable=protected-access
+    return "caller", None
+  return mode, offsets
+
+
+def _tpu_ra2a(  # pylint: disable=too-many-positional-arguments
+    x: jax.Array,
+    out_rows: int,
+    params: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+    rev_params: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+    axis_name: str | tuple[str, ...],
+    *,
+    fwd_method: str = "",
+    bwd_method: str = "",
+    fwd_unwritten: str,
+    bwd_unwritten: str,
+    fwd_offsets: jax.Array | None = None,
+    bwd_offsets: jax.Array | None = None,
+) -> jax.Array:
+  """Differentiable ragged all-to-all leg for differentiable dispatch and combine paths on the TPU wire."""
+  from maxtext.layers import moe  # pylint: disable=import-outside-toplevel
+
+  out = (
+      jnp.zeros_like(x, shape=(out_rows, *x.shape[1:]))
+      if fwd_unwritten == "caller"
+      else moe._empty_like(x, shape=(out_rows, *x.shape[1:]))  # pylint: disable=protected-access
+  )
+  return moe._quantized_ragged_all_to_all(  # pylint: disable=protected-access
+      x,
+      out,
+      *params,
+      axis_name=axis_name,
+      fwd_method=fwd_method,
+      bwd_method=bwd_method,
+      rev_routing=rev_params,
+      fwd_unwritten=fwd_unwritten,
+      bwd_unwritten=bwd_unwritten,
+      fwd_local_out_offsets=fwd_offsets,
+      bwd_local_out_offsets=bwd_offsets,
+  )
+
+
+def _tpu_ra2a_linear(  # pylint: disable=too-many-positional-arguments
+    x: jax.Array,
+    out_rows: int,
+    params: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+    axis_name: str | tuple[str, ...],
+    spec,
+    *,
+    unwritten: str,
+    offsets: jax.Array | None = None,
+) -> jax.Array:
+  """Non-differentiated ragged all-to-all leg for explicit backward paths on the TPU wire."""
+  from maxtext.layers import moe  # pylint: disable=import-outside-toplevel
+
+  out = (
+      jnp.zeros_like(x, shape=(out_rows, *x.shape[1:]))
+      if unwritten == "caller"
+      else moe._empty_like(x, shape=(out_rows, *x.shape[1:]))  # pylint: disable=protected-access
+  )
+  return moe._ra2a_maybe_quantized(  # pylint: disable=protected-access
+      x,
+      out,
+      *params,
+      axis_name,
+      spec,
+      unwritten_mode=unwritten,
+      local_out_offsets=offsets,
+  )
 
 
 def _ragged_wire_a2a(
@@ -826,6 +960,7 @@ def dispatch(
   fwd_spec = moe._parse_a2a_quant_method(fwd_method, jnp.float8_e4m3fn)  # pylint: disable=protected-access
   moe._parse_a2a_quant_method(bwd_method, jnp.float8_e5m2)  # pylint: disable=protected-access
   use_deferred = defer_dequant and num_ep > 1 and fwd_spec is not None and fwd_spec.scaling == "fixed"
+  tpu_wire = _use_tpu_wire(m)
   x_scale_pspec = P(specs.x_recv_pspec[0], None, None) if use_deferred else None
   check_vma = bool(getattr(m.config, "check_vma", False))
 
@@ -869,6 +1004,35 @@ def dispatch(
           q_buf = jax.lax.empty((buffer_size, emb), dtype=fwd_spec.qtype)
           x_recv = jax.lax.ragged_all_to_all(qvalue, q_buf, *params, axis_name=ep_axis)
           x_scale = jnp.asarray(scale, dtype=jnp.float32).reshape(1, 1, 1)
+        elif tpu_wire:
+          rev_params = m.get_all_to_all_params(
+              ash,
+              shard_id,
+              num_ep,
+              ragged_buffer_factor=rbf,
+              buffer_size=buffer_size,
+              is_dispatch=False,
+          )
+          fwd_unwritten = "prefix" if fwd_spec is not None else ("caller" if zero_init_dispatch else "none")
+          bwd_unwritten, bwd_offsets = _tpu_combine_unwritten(
+              m, ash, shard_id, num_ep, rbf=rbf, buffer_size=buffer_size, dispatch_offsets=params[0]
+          )
+          bwd_unwritten, bwd_offsets = _tpu_token_unwritten(
+              x_sorted, quantized=bool(bwd_method), mode=bwd_unwritten, offsets=bwd_offsets
+          )
+          x_recv = _tpu_ra2a(
+              x_sorted,
+              buffer_size,
+              params,
+              rev_params,
+              ep_axis,
+              fwd_method=fwd_method,
+              bwd_method=bwd_method,
+              fwd_unwritten=fwd_unwritten,
+              bwd_unwritten=bwd_unwritten,
+              bwd_offsets=bwd_offsets,
+          )
+          x_scale = None
         elif fwd_spec is not None:
           x_recv = _ra2a_dispatch_quantized_vjp(
               x_sorted, *params, ep_axis, fwd_method, bwd_method, buffer_size, x_sorted.shape[0]
@@ -920,7 +1084,54 @@ def dispatch(
           buffer_size=buffer_size,
           is_dispatch=True,
       )
-      if use_deferred:
+      if tpu_wire:
+        rev_params = m.get_all_to_all_params(
+            ash,
+            shard_id,
+            num_ep,
+            ragged_buffer_factor=rbf,
+            buffer_size=buffer_size,
+            is_dispatch=False,
+        )
+        bwd_unwritten, bwd_offsets = _tpu_combine_unwritten(
+            m, ash, shard_id, num_ep, rbf=rbf, buffer_size=buffer_size, dispatch_offsets=params[0]
+        )
+        if use_deferred:
+          qvalue, scale = moe._a2a_quantize_rows(x_sorted, fwd_spec)  # pylint: disable=protected-access
+          q_buf = moe._empty_like(qvalue, shape=(buffer_size, emb), dtype=fwd_spec.qtype)  # pylint: disable=protected-access
+          x_recv = jax.lax.ragged_all_to_all(qvalue, q_buf, *params, axis_name=ep_axis)
+          x_scale = jnp.asarray(scale, dtype=jnp.float32).reshape(1, 1, 1)
+        else:
+          fwd_unwritten = "prefix" if fwd_spec is not None else ("caller" if zero_init_dispatch else "none")
+          tok_bwd_unwritten, tok_bwd_offsets = _tpu_token_unwritten(
+              x_sorted, quantized=bool(bwd_method), mode=bwd_unwritten, offsets=bwd_offsets
+          )
+          x_recv = _tpu_ra2a(
+              x_sorted,
+              buffer_size,
+              params,
+              rev_params,
+              ep_axis,
+              fwd_method=fwd_method,
+              bwd_method=bwd_method,
+              fwd_unwritten=fwd_unwritten,
+              bwd_unwritten=tok_bwd_unwritten,
+              bwd_offsets=tok_bwd_offsets,
+          )
+          x_scale = None
+        w_recv = _tpu_ra2a(
+            w_sorted,
+            buffer_size,
+            params,
+            rev_params,
+            ep_axis,
+            fwd_method="",
+            bwd_method="",
+            fwd_unwritten="prefix",
+            bwd_unwritten=bwd_unwritten,
+            bwd_offsets=bwd_offsets,
+        )
+      elif use_deferred:
         (x_recv, scale), w_recv = _ra2a_with_aux_impl(
             x_sorted,
             w_sorted,
@@ -978,6 +1189,8 @@ def dispatch_bwd(  # pylint: disable=too-many-positional-arguments
     route_ag: tuple,
 ) -> tuple[jax.Array, tuple]:
   """Explicit linear backward of `dispatch` using closed-form reversed all-to-all params."""
+  from maxtext.layers import moe  # pylint: disable=import-outside-toplevel
+
   w_in, _, dens_in, mask_in = route_in
   has_dens = dens_in is not None
   has_mask = mask_in is not None
@@ -1003,6 +1216,10 @@ def dispatch_bwd(  # pylint: disable=too-many-positional-arguments
   x_dtype = moe_inputs.dtype
   w_dtype = w_in.dtype
   bwd_method = getattr(m.config, "moe_quantize_dispatch_bwd_method", "")
+  bwd_spec = (
+      moe._parse_a2a_quant_method(bwd_method, jnp.float8_e5m2) if bwd_method else None  # pylint: disable=protected-access
+  )
+  tpu_wire = _use_tpu_wire(m)
   check_vma = bool(getattr(m.config, "check_vma", False))
 
   @functools.partial(
@@ -1029,16 +1246,40 @@ def dispatch_bwd(  # pylint: disable=too-many-positional-arguments
           buffer_size=buffer_size,
           is_dispatch=False,
       )
-      g_xs, g_ws = _ragged_wire_a2a_with_aux(
-          g_x_buf_in,
-          g_w_buf_in,
-          n_slots,
-          params,
-          ep_axis,
-          bwd_method=bwd_method,
-          is_bwd=True,
-          zero_init=True,
-      )
+      if tpu_wire and (bwd_spec is None or bwd_spec.scaling == "fixed"):
+        comb_unwritten, comb_offsets = _tpu_combine_unwritten(m, ash, shard_id, num_ep, rbf=rbf, buffer_size=buffer_size)
+        tok_unwritten, tok_offsets = _tpu_token_unwritten(
+            g_x_buf_in, quantized=bwd_spec is not None, mode=comb_unwritten, offsets=comb_offsets
+        )
+        g_xs = _tpu_ra2a_linear(
+            g_x_buf_in,
+            n_slots,
+            params,
+            ep_axis,
+            bwd_spec,
+            unwritten=tok_unwritten,
+            offsets=tok_offsets,
+        )
+        g_ws = _tpu_ra2a_linear(
+            g_w_buf_in,
+            n_slots,
+            params,
+            ep_axis,
+            None,
+            unwritten=comb_unwritten,
+            offsets=comb_offsets,
+        )
+      else:
+        g_xs, g_ws = _ragged_wire_a2a_with_aux(
+            g_x_buf_in,
+            g_w_buf_in,
+            n_slots,
+            params,
+            ep_axis,
+            bwd_method=bwd_method,
+            is_bwd=True,
+            zero_init=True,
+        )
     else:
       kept = ash[0, 0]
       g_xs = jnp.where(
@@ -1105,6 +1346,7 @@ def combine(
     moe._parse_a2a_quant_method(bwd_method, jnp.float8_e5m2)  # pylint: disable=protected-access
     if jnp.dtype(y_recv.dtype) != jnp.dtype(fwd_spec.qtype):
       raise ValueError(f"combine(prequantized=True) expects y_recv dtype {fwd_spec.qtype}, got {y_recv.dtype}.")
+  tpu_wire = _use_tpu_wire(m)
   check_vma = bool(getattr(m.config, "check_vma", False))
 
   @functools.partial(
@@ -1122,7 +1364,6 @@ def combine(
     emb_out = y_buf.shape[-1]
 
     if num_ep > 1:
-      out_buf = jnp.zeros_like(y_buf, shape=(n_slots, emb_out))
       shard_id = jax.lax.axis_index(ep_axis)
       params = m.get_all_to_all_params(
           ash,
@@ -1132,17 +1373,50 @@ def combine(
           buffer_size=buffer_size,
           is_dispatch=False,
       )
-      if use_prequant:
-        y_back = _ra2a_prequant_vjp(y_buf, out_buf, *params, ep_axis, fwd_method, bwd_method, y_buf.shape[0], out_dtype)
-      else:
-        y_back = _ragged_wire_a2a(
+      if tpu_wire and not use_prequant:
+        rev_params = m.get_all_to_all_params(
+            ash,
+            shard_id,
+            num_ep,
+            ragged_buffer_factor=rbf,
+            buffer_size=buffer_size,
+            is_dispatch=True,
+        )
+        comb_unwritten, comb_offsets = _tpu_combine_unwritten(
+            m, ash, shard_id, num_ep, rbf=rbf, buffer_size=buffer_size, dispatch_offsets=rev_params[0]
+        )
+        if _fixed_a2a_spec(fwd_method, jnp.float8_e4m3fn, num_ep) is not None:
+          tok_fwd_unwritten, tok_fwd_offsets = "caller", None
+        else:
+          tok_fwd_unwritten, tok_fwd_offsets = _tpu_token_unwritten(
+              y_buf, quantized=bool(fwd_method), mode=comb_unwritten, offsets=comb_offsets
+          )
+        tok_bwd_unwritten = "prefix" if bwd_method else "caller"
+        y_back = _tpu_ra2a(
             y_buf,
-            out_buf,
+            n_slots,
             params,
+            rev_params,
             ep_axis,
             fwd_method=fwd_method,
             bwd_method=bwd_method,
+            fwd_unwritten=tok_fwd_unwritten,
+            bwd_unwritten=tok_bwd_unwritten,
+            fwd_offsets=tok_fwd_offsets,
         )
+      else:
+        out_buf = jnp.zeros_like(y_buf, shape=(n_slots, emb_out))
+        if use_prequant:
+          y_back = _ra2a_prequant_vjp(y_buf, out_buf, *params, ep_axis, fwd_method, bwd_method, y_buf.shape[0], out_dtype)
+        else:
+          y_back = _ragged_wire_a2a(
+              y_buf,
+              out_buf,
+              params,
+              ep_axis,
+              fwd_method=fwd_method,
+              bwd_method=bwd_method,
+          )
     else:
       kept = ash[0, 0]
       y_back = jnp.where((jnp.arange(buffer_size) < kept)[:, None], y_buf, jnp.zeros((), y_buf.dtype))
@@ -1192,6 +1466,7 @@ def combine_bwd(
       moe._parse_a2a_quant_method(bwd_method, jnp.float8_e5m2) if bwd_method else None  # pylint: disable=protected-access
   )
   use_deferred = defer_dequant and num_ep > 1 and bwd_spec is not None and bwd_spec.scaling == "fixed"
+  tpu_wire = _use_tpu_wire(m)
   out_specs = (specs.y_recv_pspec, P(specs.y_recv_pspec[0], None, None)) if use_deferred else specs.y_recv_pspec
 
   @functools.partial(
@@ -1222,7 +1497,16 @@ def combine_bwd(
         q_buf = jax.lax.empty((buffer_size, emb_out), dtype=bwd_spec.qtype)
         q_recv = jax.lax.ragged_all_to_all(qvalue, q_buf, *params, axis_name=ep_axis)
         return q_recv[None], jnp.asarray(scale, dtype=jnp.float32).reshape(1, 1, 1)
-      if bwd_spec is not None:
+      if tpu_wire:
+        g_y_recv = _tpu_ra2a_linear(
+            g_s,
+            buffer_size,
+            params,
+            ep_axis,
+            bwd_spec,
+            unwritten="prefix" if bwd_spec is not None else "caller",
+        )
+      elif bwd_spec is not None:
         g_y_recv = _ra2a_dispatch_quantized_impl(g_s, *params, ep_axis, bwd_spec, buffer_size)
       else:
         g_buf = jnp.zeros_like(g_s, shape=(buffer_size, emb_out))
