@@ -32,6 +32,7 @@ failure that caused the abort is the one re-raised. A run does not checkpoint or
 All learners and the syncer live in one process, i.e. this needs a single controller such as Pathways.
 """
 
+from collections.abc import Sequence
 import collections
 import concurrent.futures
 import contextlib
@@ -57,7 +58,11 @@ from maxtext.common.goodput import GoodputEvent, RECORD_JOB_END_TIME, maybe_reco
 from maxtext.configs.types import ProfilerType
 from maxtext.trainers.diloco.threaded_transport import ThreadedTransport, TransportAborted
 from maxtext.trainers.diloco.utils import fragment_transfer
+from maxtext.trainers.diloco.utils import merging
 from maxtext.trainers.diloco.utils.fragmenter import FragmentedTreeManipulator, get_streaming_schedule
+from maxtext.trainers.diloco.utils.streaming_policy import StreamingLearnerPolicy
+from maxtext.trainers.diloco.utils.timestamps import CompositeTimestamp
+from maxtext.trainers.diloco.utils.weighted_metrics import TokenCounters, WeightStrategy
 from maxtext.utils import diloco_sharding
 from maxtext.utils import exceptions
 from maxtext.utils import max_logging
@@ -245,6 +250,131 @@ def _stacked_nesterov_outer_step(
   return _jit_stacked_outer_step(shardings, learning_rate, momentum)(outer, trace, stacked_learners)
 
 
+def _weighted_outer_step_body(
+    outer: fragment_transfer.TransferFragment,
+    trace: fragment_transfer.TransferFragment,
+    learner_fragments: Sequence[fragment_transfer.TransferFragment],
+    weights: jax.Array,
+    *,
+    learning_rate: float,
+    momentum: float,
+    use_decoupled_lerp: bool,
+    eps: float,
+) -> tuple[fragment_transfer.TransferFragment, fragment_transfer.TransferFragment]:
+  """Traced body of `weighted_nesterov_outer_step` using `merging.lerp` or `merging.decoupled_lerp`."""
+  merged = (
+      merging.decoupled_lerp(learner_fragments, weights, eps=eps)
+      if use_decoupled_lerp
+      else merging.lerp(learner_fragments, weights)
+  )
+  new_outer, new_trace = {}, {}
+  for key, outer_value in outer.items():
+    outer_f32 = outer_value.astype(jnp.float32)
+    pseudo_grad = outer_f32 - merged[key].astype(jnp.float32)
+    trace_value = momentum * trace[key].astype(jnp.float32) + pseudo_grad
+    update = learning_rate * (pseudo_grad + momentum * trace_value)
+    new_outer[key] = (outer_f32 - update).astype(outer_value.dtype)
+    new_trace[key] = trace_value.astype(trace[key].dtype)
+  return new_outer, new_trace
+
+
+@functools.lru_cache(maxsize=None)
+def _jit_weighted_outer_step(
+    shardings: tuple[tuple[str, Any, Any], ...],
+    learning_rate: float,
+    momentum: float,
+    use_decoupled_lerp: bool,
+    eps: float,
+):
+  out_shardings = ({key: o for key, o, _ in shardings}, {key: t for key, _, t in shardings})
+  return jax.jit(
+      functools.partial(
+          _weighted_outer_step_body,
+          learning_rate=learning_rate,
+          momentum=momentum,
+          use_decoupled_lerp=use_decoupled_lerp,
+          eps=eps,
+      ),
+      out_shardings=out_shardings,
+      donate_argnums=1,
+  )
+
+
+def weighted_nesterov_outer_step(
+    outer: fragment_transfer.TransferFragment,
+    trace: fragment_transfer.TransferFragment,
+    learner_fragments: Sequence[fragment_transfer.TransferFragment],
+    weights: Sequence[float],
+    *,
+    learning_rate: float,
+    momentum: float,
+    use_decoupled_lerp: bool = False,
+    eps: float = 1e-8,
+) -> tuple[fragment_transfer.TransferFragment, fragment_transfer.TransferFragment]:
+  """One Nesterov outer step using weighted `merging.lerp` or `merging.decoupled_lerp`.
+
+  Args:
+    outer: Outer parameters of the fragment.
+    trace: Momentum trace of the fragment (donated).
+    learner_fragments: Per-learner transfer fragments on the same mesh as `outer`.
+    weights: Strictly positive merge weights aligned with `learner_fragments`.
+    learning_rate: Outer learning rate.
+    momentum: Outer Nesterov momentum.
+    use_decoupled_lerp: If True, merge using `merging.decoupled_lerp`; otherwise `merging.lerp`.
+    eps: Lower L2-norm clamp for `merging.decoupled_lerp`.
+
+  Returns:
+    `(new_outer, new_trace)` with the shardings of `outer` and `trace`.
+  """
+  if not learner_fragments:
+    raise ValueError("weighted_nesterov_outer_step needs at least one learner fragment.")
+  if len(weights) != len(learner_fragments):
+    raise ValueError(
+        f"weighted_nesterov_outer_step received {len(weights)} weights for {len(learner_fragments)} learner fragments."
+    )
+  weights_np = np.asarray(weights, dtype=np.float32)
+  if weights_np.ndim != 1 or not np.all(np.isfinite(weights_np)) or not np.all(weights_np > 0.0):
+    raise ValueError(f"weighted_nesterov_outer_step requires 1-D finite strictly positive weights, got {weights!r}.")
+  if not outer:
+    return {}, dict(trace)
+  shardings = tuple((key, outer[key].sharding, trace[key].sharding) for key in sorted(outer))
+  first_sharding = _named_sharding(next(iter(outer.values())))
+  weights_sharding = jax.sharding.NamedSharding(
+      first_sharding.mesh, jax.sharding.PartitionSpec(), memory_kind=first_sharding.memory_kind
+  )
+  weights_arr = jax.device_put(weights_np, weights_sharding)
+  return _jit_weighted_outer_step(shardings, learning_rate, momentum, use_decoupled_lerp, eps)(
+      outer, trace, learner_fragments, weights_arr
+  )
+
+
+def apply_interpolated_fragment(
+    transfer: fragment_transfer.FragmentTransfer,
+    params: Any,
+    opt_state: Any,
+    fragment_idx: int,
+    synced_fragment: fragment_transfer.TransferFragment,
+    alpha: float,
+) -> tuple[Any, Any]:
+  """Blends `synced_fragment` into `params` via `merging.interpolate_to_learner` without mutating `opt_state`.
+
+  `alpha * inner + (1 - alpha) * synced` is computed on the 1-D transfer
+  fragment before writing it into `params` (donated), leaving `opt_state`
+  untouched.
+  """
+  if not 0.0 <= alpha <= 1.0:
+    raise ValueError(f"alpha_interpolation must be in [0.0, 1.0], got {alpha}.")
+  if getattr(transfer, "_alpha", 0.0) != 0.0:
+    raise ValueError(
+        "apply_interpolated_fragment requires transfer with alpha=0.0 to avoid double-blending, "
+        f"got transfer._alpha={getattr(transfer, '_alpha', None)}."
+    )
+  inner_fragment = transfer.extract(params, fragment_idx)
+  blended_fragment, updated_opt_state = merging.interpolate_to_learner(inner_fragment, opt_state, synced_fragment, alpha)
+  updated_params = transfer.apply(params, fragment_idx, blended_fragment)
+  return updated_params, updated_opt_state
+
+
 def _broadcast_to_syncer_mesh(
     fragment: fragment_transfer.TransferFragment,
     cpu_meshes: list[jax.sharding.Mesh],
@@ -291,14 +421,29 @@ class OuterSyncer:
   in.
   """
 
-  def __init__(self, config, cpu_meshes: list[jax.sharding.Mesh], transport: ThreadedTransport):
+  def __init__(
+      self,
+      config,
+      cpu_meshes: list[jax.sharding.Mesh],
+      transport: ThreadedTransport,
+      *,
+      weight_strategy: WeightStrategy = WeightStrategy.UNIFORM,
+      use_decoupled_lerp: bool = False,
+      token_counters: TokenCounters | None = None,
+      decoupled_lerp_eps: float = 1e-8,
+  ):
     self.config = config
     self.cpu_meshes = cpu_meshes
     self.transport = transport
     self.num_learners = len(cpu_meshes)
+    self.weight_strategy = weight_strategy
+    self.use_decoupled_lerp = use_decoupled_lerp
+    self.token_counters = token_counters
+    self.decoupled_lerp_eps = decoupled_lerp_eps
+    self._use_weighted_merge = (weight_strategy != WeightStrategy.UNIFORM) or use_decoupled_lerp
     self.targets = outer_step_targets(config)
     self.expected_syncs = len(sync_steps(config))
-    if config.threaded_diloco_replicate_outer_step and _meshes_are_disjoint(cpu_meshes):
+    if not self._use_weighted_merge and config.threaded_diloco_replicate_outer_step and _meshes_are_disjoint(cpu_meshes):
       self._expanded_cpu_meshes = [_expand_mesh_with_diloco(mesh) for mesh in cpu_meshes]
       self.syncer_mesh: jax.sharding.Mesh | None = jax.sharding.Mesh(
           np.concatenate([m.devices for m in self._expanded_cpu_meshes], axis=0),
@@ -429,6 +574,33 @@ class OuterSyncer:
     if not self._outer[fragment_idx]:
       for learner in range(self.num_learners):
         self.transport.to_learner[learner].put((step, fragment_idx), {})
+    elif self._use_weighted_merge:
+      mesh = self.cpu_meshes[0]
+      aligned = [
+          f if all(_named_sharding(v).mesh == mesh for v in f.values()) else fragment_transfer.move_fragment(f, mesh)
+          for f in learner_fragments
+      ]
+      learner_ids = list(range(self.num_learners))
+      if self.token_counters is not None:
+        weights = self.token_counters.compute_and_reset_weight_list(
+            learner_ids,
+            strategy=self.weight_strategy,
+            fragment_idx=fragment_idx,
+        )
+      else:
+        weights = [1.0] * self.num_learners
+      self._outer[fragment_idx], self._trace[fragment_idx] = weighted_nesterov_outer_step(
+          self._outer[fragment_idx],
+          self._trace[fragment_idx],
+          aligned,
+          weights,
+          learning_rate=self.config.diloco_outer_lr,
+          momentum=self.config.diloco_outer_momentum,
+          use_decoupled_lerp=self.use_decoupled_lerp,
+          eps=self.decoupled_lerp_eps,
+      )
+      for learner in range(self.num_learners):
+        self.transport.to_learner[learner].put((step, fragment_idx), self._outer[fragment_idx])
     elif self.syncer_mesh is not None:
       expanded = [
           _prepend_diloco_dim(f, mesh) for f, mesh in zip(learner_fragments, self._expanded_cpu_meshes, strict=True)
@@ -508,7 +680,13 @@ class Learner:
       eval_step: Callable[..., Any],
       init_lock: threading.Lock,
       layout_check: TransferLayoutCheck,
+      *,
+      alpha_interpolation: float | None = None,
+      token_counters: TokenCounters | None = None,
+      streaming_policy: StreamingLearnerPolicy | None = None,
   ):
+    if alpha_interpolation is not None and not 0.0 <= alpha_interpolation <= 1.0:
+      raise ValueError(f"alpha_interpolation must be in [0.0, 1.0], got {alpha_interpolation}.")
     self.learner_idx = learner_idx
     self.global_config = config
     self.config = make_learner_config(config, learner_idx)
@@ -523,6 +701,9 @@ class Learner:
     self.layout_check = layout_check
     self.tau = config.num_communication_overlapping_steps
     self.mailbox = transport.to_syncer[learner_idx]
+    self.alpha_interpolation = alpha_interpolation
+    self.token_counters = token_counters
+    self.streaming_policy = streaming_policy
 
   @contextlib.contextmanager
   def on_mesh(self, rules=None):
@@ -573,7 +754,10 @@ class Learner:
         state = sharding.reshard_train_state(state, state_mesh_shardings, config.enable_single_controller)
       params = nnx.state(state.model, nnx.Param)
       manipulator = FragmentedTreeManipulator.create(params, config)
-      transfer = fragment_transfer.FragmentTransfer(manipulator, params, alpha=config.communication_overlapping_alpha)
+      transfer_alpha = (
+          self.alpha_interpolation if self.alpha_interpolation is not None else config.communication_overlapping_alpha
+      )
+      transfer = fragment_transfer.FragmentTransfer(manipulator, params, alpha=transfer_alpha)
       self.layout_check.check(self.learner_idx, transfer)  # Before any fragment is sent.
       if self.learner_idx == 0:
         for f in range(manipulator.num_fragments):  # Seed the outer state with the initial parameters.
@@ -627,6 +811,11 @@ class _TrainLoop:
     name = f"diloco_learner_{learner.learner_idx}"
     self.log_pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix=f"{name}_log")
     self.prefetch_pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix=f"{name}_prefetch")
+    self._timestamp: CompositeTimestamp | None = (
+        CompositeTimestamp.initial(learner.global_config.num_diloco_replicas)
+        if getattr(learner, "streaming_policy", None) is not None
+        else None
+    )
 
   def run(self, prof: profiler.Profiler) -> None:
     """Trains for `config.steps` steps; any failure aborts the transport so that the other threads stop too."""
@@ -687,6 +876,27 @@ class _TrainLoop:
   def _params(self):
     return nnx.state(self.state.model, nnx.Param)
 
+  def _extract_fragment(self, completed: int) -> None:
+    """Extracts the scheduled fragment at `completed` and sends it to the syncer."""
+    learner = self.learner
+    f = fragment_for_sync_step(learner.global_config, completed)
+    streaming_policy = getattr(learner, "streaming_policy", None)
+    if streaming_policy is not None and self._timestamp is not None:
+      self._timestamp = streaming_policy.on_sync_start(completed, self._timestamp, fragment_idx=f)
+    fragment = self.transfer.extract(self._params(), f)
+    learner.mailbox.put((completed, f), fragment_transfer.move_fragment(fragment, learner.cpu_mesh))
+
+  def _apply_fragment(self, completed: int, prefetch_future: concurrent.futures.Future) -> None:
+    """Applies the prefetched synced fragment due at `completed`."""
+    learner = self.learner
+    (sync_step, f), fragment = self._next_prefetched(prefetch_future)
+    if sync_step != completed - learner.tau:
+      raise RuntimeError(f"Expected the fragment synced at step {completed - learner.tau}, got {sync_step}.")
+    nnx.update(self.state.model, self.transfer.apply(self._params(), f, fragment))
+    streaming_policy = getattr(learner, "streaming_policy", None)
+    if streaming_policy is not None and self._timestamp is not None:
+      self._timestamp = streaming_policy.on_sync_complete(completed, self._timestamp, fragment_idx=f)
+
   def _train(self, prof: profiler.Profiler, prefetch_future: concurrent.futures.Future) -> None:
     """Train steps interleaved with fragment extraction at sync steps and application `tau` steps later.
 
@@ -694,6 +904,7 @@ class _TrainLoop:
     two agree because every train step advances the optimizer by one.
     """
     config, learner = self.config, self.learner
+    token_counters = getattr(learner, "token_counters", None)
     self._log(self._reset_step_timer, True)
     for step in range(config.steps):
       learner.transport.raise_if_aborted(f"before step {step}")
@@ -703,17 +914,26 @@ class _TrainLoop:
         with maybe_record_goodput(learner.recorder, GoodputEvent.STEP, step), learner.on_mesh():
           self.state, metrics = self.p_train_step(self.state, batch)
       completed = step + 1
+      if token_counters is not None:
+        if isinstance(batch, dict) and "inputs" in batch and hasattr(batch["inputs"], "size"):
+          step_tokens = int(batch["inputs"].size)
+        else:
+          step_tokens = int(config.global_batch_size_to_train_on * config.max_target_length)
+        token_counters.record_step(learner.learner_idx, step_tokens, steps=1)
 
       with learner.on_mesh():
-        if completed % self.steps_between_syncs == 0:
-          f = fragment_for_sync_step(learner.global_config, completed)
-          fragment = self.transfer.extract(self._params(), f)
-          learner.mailbox.put((completed, f), fragment_transfer.move_fragment(fragment, learner.cpu_mesh))
-        if completed - learner.tau > 0 and (completed - learner.tau) % self.steps_between_syncs == 0:
-          (sync_step, f), fragment = self._next_prefetched(prefetch_future)
-          if sync_step != completed - learner.tau:
-            raise RuntimeError(f"Expected the fragment synced at step {completed - learner.tau}, got {sync_step}.")
-          nnx.update(self.state.model, self.transfer.apply(self._params(), f, fragment))
+        should_extract = completed % self.steps_between_syncs == 0
+        should_apply = completed - learner.tau > 0 and (completed - learner.tau) % self.steps_between_syncs == 0
+        if learner.tau > 0:
+          if should_apply:
+            self._apply_fragment(completed, prefetch_future)
+          if should_extract:
+            self._extract_fragment(completed)
+        else:
+          if should_extract:
+            self._extract_fragment(completed)
+          if should_apply:
+            self._apply_fragment(completed, prefetch_future)
 
       # Same order as train_loop: run eval before writing the step's train metrics so `buffer_and_write_metrics`
       # finalizes this step's eval summary and checks `target_eval_loss` on the same step (including the final step).
@@ -784,7 +1004,17 @@ def _root_cause(transport: ThreadedTransport, errors: list[tuple[str, BaseExcept
   return next((e for _, e in errors if not isinstance(e, TransportAborted)), errors[0][1])
 
 
-def run_threaded_diloco(config, recorder: Any, train_step: Callable[..., Any], eval_step: Callable[..., Any]) -> None:
+def run_threaded_diloco(
+    config,
+    recorder: Any,
+    train_step: Callable[..., Any],
+    eval_step: Callable[..., Any],
+    *,
+    weight_strategy: WeightStrategy = WeightStrategy.UNIFORM,
+    use_decoupled_lerp: bool = False,
+    alpha_interpolation: float | None = None,
+    token_counters: TokenCounters | None = None,
+) -> None:
   """Runs threaded streaming DiLoCo: one learner thread per `diloco` slice plus the outer syncer.
 
   Raises:
@@ -796,12 +1026,34 @@ def run_threaded_diloco(config, recorder: Any, train_step: Callable[..., Any], e
   tpu_meshes = diloco_sharding.split_mesh_along_axis(maxtext_utils.get_mesh_from_config(config), "diloco")
   cpu_meshes = [colocated_python.colocated_cpu_devices(mesh) for mesh in tpu_meshes]
   transport = ThreadedTransport(len(tpu_meshes), config.threaded_diloco_transport_timeout_seconds, wait_for_ready=True)
-  syncer = OuterSyncer(config, cpu_meshes, transport)
+  if token_counters is None and weight_strategy != WeightStrategy.UNIFORM:
+    token_counters = TokenCounters(len(tpu_meshes), config.num_diloco_fragments)
+  syncer = OuterSyncer(
+      config,
+      cpu_meshes,
+      transport,
+      weight_strategy=weight_strategy,
+      use_decoupled_lerp=use_decoupled_lerp,
+      token_counters=token_counters,
+  )
   init_lock = threading.Lock()
   layout_check = TransferLayoutCheck()
   # Built before any thread starts, so that an invalid learner config fails without starting the others.
   learners = [
-      Learner(i, config, mesh, cpu_meshes[i], transport, recorder, train_step, eval_step, init_lock, layout_check)
+      Learner(
+          i,
+          config,
+          mesh,
+          cpu_meshes[i],
+          transport,
+          recorder,
+          train_step,
+          eval_step,
+          init_lock,
+          layout_check,
+          alpha_interpolation=alpha_interpolation,
+          token_counters=token_counters,
+      )
       for i, mesh in enumerate(tpu_meshes)
   ]
   max_logging.log(f"Threaded DiLoCo: {len(tpu_meshes)} learners, outer step on learners {syncer.targets}.")
