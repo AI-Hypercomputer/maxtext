@@ -1147,6 +1147,7 @@ class Timesteps(nnx.Module):
         embedding_dim=self.dim,
         flip_sin_to_cos=self.flip_sin_to_cos,
         freq_shift=self.freq_shift,
+        scale=self.scale,
     )
 
 
