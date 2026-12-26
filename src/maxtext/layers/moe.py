@@ -11116,6 +11116,7 @@ class RoutedMoE(nnx.Module):
       moe_qwag_weight_amax: tuple[jax.Array, jax.Array, jax.Array] | None = None,
       model_mode: str | None = None,
       image_mask: jax.Array | None = None,
+      checkpoint_routed_output: bool = True,
   ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
     """Executes the routed MoE block.
 
@@ -11135,6 +11136,7 @@ class RoutedMoE(nnx.Module):
       model_mode: One of the `common_types.MODEL_MODE_*` values, if the caller knows it. Only
         `moe_fold_expert_scale_into_wo` reads it: the fold applies only for MODEL_MODE_TRAIN.
       image_mask: Optional boolean mask selecting `bias_vl` instead of `bias` on image tokens.
+      checkpoint_routed_output: Whether to tag the returned routed output with `"moe_routed_output"`.
 
     Returns:
       A tuple containing the MoE output, the load balance loss (if applicable),
@@ -11504,7 +11506,8 @@ class RoutedMoE(nnx.Module):
     # Saving it skips replaying the combine; with moe_sc_gather_reduce (weights applied before wo) also the wo matmul
     # and unpermute, which the weighted combine still needs for the routing-weight gradient. te_moe_block returns
     # above without it; config validation rejects moe_routed_output != remat there.
-    output = adc.checkpoint_name(output, "moe_routed_output")
+    if checkpoint_routed_output:
+      output = adc.checkpoint_name(output, "moe_routed_output")
     return output, lb_loss, bias_updates
 
   # ---------------------------------------------------------------------------
@@ -12491,13 +12494,15 @@ class RoutedAndSharedMoE(nnx.Module):
         token_mask=token_mask,
         moe_qwag_weight_amax=moe_qwag_weight_amax,
         image_mask=image_mask,
+        checkpoint_routed_output=False,
     )
     shared_experts = self.shared_experts(
         inputs,
         intermediate_sharding=intermediate_sharding,
         out_sharding=out_sharding,
     )
-    return routed_experts + shared_experts, load_balance_loss, moe_bias_updates
+    combined = adc.checkpoint_name(routed_experts + shared_experts, "moe_routed_output")
+    return combined, load_balance_loss, moe_bias_updates
 
 
 def _fp8_hoistable_weight_names(module: "RoutedMoE") -> tuple[str, ...]:
