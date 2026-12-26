@@ -1337,11 +1337,9 @@ class Qwen3_8GDNNumericsTest(_SingleDeviceMeshTestCase):
             (0, 1, 2, 3, 4),
             *inputs_g,
         )
-        out_g_leak = jax.jit(
-            lambda *a, l=la: cp_gdn(*a, batch_axes=(), length_axes=l, chunk_size=cs_g, segment_ids=None)
-        )(
+        out_g_leak = jax.jit(functools.partial(cp_gdn, batch_axes=(), length_axes=la, chunk_size=cs_g, segment_ids=None))(
             *inputs_g
-        )  # pyrefly: ignore[bad-argument-type]
+        )
       np.testing.assert_allclose(np.array(out_c), np.array(out_c_ref), rtol=1e-5, atol=1e-5, err_msg=str(ici))
       np.testing.assert_allclose(np.array(dx_c), np.array(dx_c_ref), rtol=1e-5, atol=1e-5, err_msg=str(ici))
       np.testing.assert_allclose(np.array(dk_c), np.array(dk_c_ref), rtol=1e-5, atol=1e-5, err_msg=str(ici))
