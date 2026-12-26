@@ -2044,6 +2044,10 @@ class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):  # pylint: disable=abst
         mode=mode,
     )
 
+  def flops_spec(self) -> maxtext_utils.ModelFlopsSpec:
+    """Returns per-token text FLOPs coefficients derived from `self._config`."""
+    return maxtext_utils.calculate_flops_spec(self._config)
+
   def _get_trainable_params_state(self) -> Any:
     """Extracts pure parameter weights from the model, excluding optimizer and RNG state."""
     model = self._state.model if self._state is not None else self._model

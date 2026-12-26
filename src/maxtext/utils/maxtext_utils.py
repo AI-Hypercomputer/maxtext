@@ -15,7 +15,9 @@
 # pylint: disable=line-too-long, disable=bare-except, consider-using-generator
 """Utils that are only interesting to MaxText."""
 
+import dataclasses
 import functools
+import math
 import os
 from typing import Any, Sequence
 
@@ -1954,6 +1956,81 @@ def calculate_tflops_training_per_device(config, log=True):
         f"and {100 * attention_tflops/total_tflops:.2f}% attention flops",
     )
   return total_tflops, learnable_weight_tflops, attention_tflops
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ModelFlopsSpec:
+  """Per-token text FLOPs coefficients (in TFLOPs/token) for a trainer model."""
+
+  fwd_bwd_tflops_per_token: float
+  fwd_only_tflops_per_token: float
+  attn_fwd_tflops_per_token_sq: float = 0.0
+  local_attn_fwd_tflops_per_token_sq: float = 0.0
+  sliding_window_size: int | None = None
+
+
+class _SeqLenProxy:
+  """Read-only config proxy isolating text-only FLOPs at a chosen sequence length."""
+
+  def __init__(self, cfg: pyconfig.HyperParameters, max_target_length: int) -> None:
+    self._cfg = cfg
+    self.max_target_length = max_target_length
+    self.use_multimodal = False
+    self.use_dpo = False
+
+  def __getattr__(self, name: str) -> Any:
+    return getattr(self._cfg, name)
+
+
+def calculate_flops_spec(config: pyconfig.HyperParameters) -> ModelFlopsSpec:
+  """Returns per-token text FLOPs coefficients derived from `config`.
+
+  Args:
+    config: MaxText training configuration.
+
+  Returns:
+    A frozen `ModelFlopsSpec` in TFLOPs/token (and TFLOPs/token^2 for forward
+    attention terms).
+
+  Raises:
+    ValueError: If the attention probe returns non-finite or non-monotonic values.
+  """
+  # Probe `calculate_tflops_training_per_device` at 2 or 3 sequence lengths rather than
+  # duplicating the `DecoderBlockType` branches above.
+  max_len = config.max_target_length
+  batch_grad = float(config.per_device_batch_size) * float(config.gradient_accumulation_steps)
+  _, weight_tflops, attn_tflops = calculate_tflops_training_per_device(_SeqLenProxy(config, max_len), log=False)
+  w_tok = float(weight_tflops) / (batch_grad * float(max_len))
+  a_base = float(attn_tflops) / (3.0 * batch_grad * float(max_len))
+
+  def _attn_tok(seq_len: int) -> float:
+    attn = float(calculate_tflops_training_per_device(_SeqLenProxy(config, seq_len), log=False)[2])
+    return attn / (3.0 * batch_grad * float(seq_len))
+
+  sw = config.sliding_window_size or None
+  if sw is not None:
+    a1, a2, a4 = _attn_tok(sw), _attn_tok(2 * sw), _attn_tok(4 * sw)
+    if not (math.isfinite(a1) and math.isfinite(a2) and math.isfinite(a4)) or a4 < a2 - 1e-12 or a2 < a1 - 1e-12:
+      raise ValueError(f"Invalid attention FLOPs probe at window {sw}: {(a1, a2, a4)!r}.")
+    m1, m2 = (a2 - a1) / float(sw), (a4 - a2) / (2.0 * float(sw))
+    c_loc = max(0.0, (8.0 / 3.0) * (m1 - m2))
+    c_glob = max(0.0, m1 - 0.5 * c_loc)
+    c_lin = max(0.0, a1 - (c_glob + c_loc) * float(sw))
+    if c_loc <= 1e-9 * max(c_glob, 1e-12):
+      c_loc, sw = 0.0, None
+  else:
+    a2 = _attn_tok(2 * max_len)
+    if not (math.isfinite(a_base) and math.isfinite(a2)) or a2 < a_base - 1e-12:
+      raise ValueError(f"Invalid attention FLOPs probe at seq_len={2 * max_len}: {a_base!r} -> {a2!r}.")
+    c_glob = max(0.0, (a2 - a_base) / float(max_len))
+    c_lin, c_loc = max(0.0, a_base - c_glob * float(max_len)), 0.0
+  return ModelFlopsSpec(
+      fwd_bwd_tflops_per_token=w_tok + 3.0 * c_lin,
+      fwd_only_tflops_per_token=w_tok / 3.0 + c_lin,
+      attn_fwd_tflops_per_token_sq=c_glob,
+      local_attn_fwd_tflops_per_token_sq=c_loc,
+      sliding_window_size=sw,
+  )
 
 
 # https://arxiv.org/pdf/2204.02311.pdf Appendix B
