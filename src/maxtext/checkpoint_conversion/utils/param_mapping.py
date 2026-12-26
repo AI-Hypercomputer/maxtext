@@ -5258,6 +5258,54 @@ def _check_engram_rows(maxtext_config, layer_id, hook):
   return checked
 
 
+# GLM-5.1 / GLM-5.2 FP8 checkpoints (`weight_block_size = [128, 128]`): FP8 E4M3 weights with a float32
+# `weight_scale_inv` per 128 x 128 block; trailing blocks may be partial (e.g. `[576, 6144]` -> `[5, 48]`).
+FP8_SCALE_INV_BLOCK_SIZE = (128, 128)
+_FP8_SCALE_INV_DTYPES = (
+    np.dtype(np.float16),
+    np.dtype(jnp.bfloat16),
+    np.dtype(np.float32),
+    np.dtype(np.float64),
+)
+
+
+def dequantize_fp8_scale_inv(weight, scale_inv, block_size=FP8_SCALE_INV_BLOCK_SIZE) -> np.ndarray:
+  """Multiplies FP8 `weight` [..., out, in] by float `scale_inv` [..., ceil(out/bh), ceil(in/bw)] in float32."""
+  w_raw, s_raw = np.asarray(weight), np.asarray(scale_inv)
+  if w_raw.dtype != np.dtype(jnp.float8_e4m3fn):
+    raise ValueError(f"Expected float8_e4m3fn weight, got {w_raw.dtype}.")
+  if s_raw.dtype not in _FP8_SCALE_INV_DTYPES:
+    raise ValueError(f"Expected floating-point weight_scale_inv, got {s_raw.dtype}.")
+  if w_raw.ndim < 2:
+    raise ValueError(f"Expected weight with at least 2 dimensions, got shape {tuple(w_raw.shape)}.")
+  if not isinstance(block_size, (tuple, list)) or len(block_size) != 2:
+    raise ValueError(f"block_size must be a 2-tuple of positive integers, got {block_size!r}.")
+  block_rows, block_cols = block_size
+  if any(isinstance(b, bool) or not isinstance(b, (int, np.integer)) or b <= 0 for b in (block_rows, block_cols)):
+    raise ValueError(f"block_size must contain positive integers, got {block_size!r}.")
+  block_rows, block_cols = int(block_rows), int(block_cols)
+  rows, cols = w_raw.shape[-2:]
+  n_block_rows, n_block_cols = -(-rows // block_rows), -(-cols // block_cols)
+  expected = tuple(w_raw.shape[:-2]) + (n_block_rows, n_block_cols)
+  if tuple(s_raw.shape) != expected:
+    raise ValueError(
+        f"weight_scale_inv shape {tuple(s_raw.shape)} does not match weight shape {tuple(w_raw.shape)} with "
+        f"{block_rows}x{block_cols} blocks (expected {expected})."
+    )
+  w = np.ascontiguousarray(w_raw, dtype=np.float32)
+  s = np.ascontiguousarray(s_raw, dtype=np.float32)
+  if rows % block_rows == 0 and cols % block_cols == 0:
+    leading = w.shape[:-2]
+    blocks = w.reshape(*leading, n_block_rows, block_rows, n_block_cols, block_cols)
+    blocks *= s.reshape(*leading, n_block_rows, 1, n_block_cols, 1)
+    return w
+  # Use `np.take` instead of `np.repeat` + slice so partial trailing blocks never allocate padded rows/cols.
+  s_exp = np.take(s, np.arange(rows) // block_rows, axis=-2)
+  s_exp = np.take(s_exp, np.arange(cols) // block_cols, axis=-1)
+  w *= s_exp
+  return w
+
+
 def dequantize_block_scaled(pair, target_shape=None):
   """(weight, scale) -> bf16 weight, for block-scaled FP8 / packed FP4 checkpoints (DeepSeek-V4.1 format).
 
