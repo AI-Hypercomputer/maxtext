@@ -15,7 +15,6 @@
 """Conformance spec for GraniteMoE (`m3/README.md` Invariants (1)-(7))."""
 
 from collections.abc import Mapping
-import dataclasses
 
 from flax import nnx
 import jax
@@ -43,25 +42,19 @@ assert isinstance(_GRANITEMOE_MINI_MODEL_CFG, granitemoe_config.GraniteMoeModelC
 _VOCAB_SIZE = _GRANITEMOE_MINI_MODEL_CFG.vocab_size
 _NUM_LAYERS = _GRANITEMOE_MINI_MODEL_CFG.num_hidden_layers
 
-_GRANITEMOE_MINI_CFG = dataclasses.replace(
-    _GRANITEMOE_MINI_MODEL_CFG.to_granitemoe_config(),
-    matmul_precision="highest",
-)
-
-_GRANITEMOE_MINI_BF16_CFG = dataclasses.replace(
-    _GRANITEMOE_MINI_MODEL_CFG.model_copy(update={"compute_dtype": DType.BFLOAT16}).to_granitemoe_config(),
-    matmul_precision="default",
-)
-
-_GRANITEMOE_FULL_SCALE_CFG = granitemoe_config.GraniteMoeModelConfig.granite_3_0_1b_a400m().to_granitemoe_config()
+_GRANITEMOE_MINI_CFG = _GRANITEMOE_MINI_MODEL_CFG
+_GRANITEMOE_MINI_BF16_CFG = _GRANITEMOE_MINI_MODEL_CFG.model_copy(update={"compute_dtype": DType.BFLOAT16})
+_GRANITEMOE_FULL_SCALE_CFG = granitemoe_config.GraniteMoeModelConfig.granite_3_0_1b_a400m()
 
 
 def _build_granitemoe_with_cfg(
-    base_cfg: modeling_granitemoe.GraniteMoeConfig,
+    base_cfg: granitemoe_config.GraniteMoeModelConfig,
     mesh: jax.sharding.Mesh,
     rngs: nnx.Rngs,
     scan_layers: bool,
     remat_policy: str,
+    *,
+    matmul_precision: str,
 ) -> nnx.Module:
   """Builds a mini `GraniteMoeModel` on `mesh` (`m3/README.md` Invariants (1)-(7))."""
   if rngs is None:
@@ -70,9 +63,15 @@ def _build_granitemoe_with_cfg(
     raise TypeError(f"scan_layers must be bool, got {type(scan_layers).__name__}.")
   if remat_policy not in ("none", "full"):
     raise ValueError(f"remat_policy must be 'none' or 'full', got {remat_policy!r}.")
-  cfg = dataclasses.replace(base_cfg, scan_layers=scan_layers, remat_policy=remat_policy)
   with jax.sharding.set_mesh(mesh):
-    model = modeling_granitemoe.GraniteMoeModel(cfg, mesh=mesh, rngs=rngs)
+    model = modeling_granitemoe.GraniteMoeModel(
+        base_cfg,
+        mesh=mesh,
+        rngs=rngs,
+        scan_layers=scan_layers,
+        remat_policy=remat_policy,
+        matmul_precision=matmul_precision,
+    )
     if remat_policy == "full":
       model.set_remat(jax.checkpoint_policies.nothing_saveable)
     return m3_sharding.end_eager_placement(model)
@@ -85,7 +84,9 @@ def _build_granitemoe_model(
     remat_policy: str,
 ) -> nnx.Module:
   """Builds a mini `fp32` `GraniteMoeModel` on `mesh` (`m3/README.md` Invariants (1)-(7))."""
-  return _build_granitemoe_with_cfg(_GRANITEMOE_MINI_CFG, mesh, rngs, scan_layers, remat_policy)
+  return _build_granitemoe_with_cfg(
+      _GRANITEMOE_MINI_CFG, mesh, rngs, scan_layers, remat_policy, matmul_precision="highest"
+  )
 
 
 def _build_granitemoe_bf16_model(
@@ -95,7 +96,9 @@ def _build_granitemoe_bf16_model(
     remat_policy: str,
 ) -> nnx.Module:
   """Builds a mini `bfloat16` `GraniteMoeModel` on `mesh` for Check 9a."""
-  return _build_granitemoe_with_cfg(_GRANITEMOE_MINI_BF16_CFG, mesh, rngs, scan_layers, remat_policy)
+  return _build_granitemoe_with_cfg(
+      _GRANITEMOE_MINI_BF16_CFG, mesh, rngs, scan_layers, remat_policy, matmul_precision="default"
+  )
 
 
 def _build_granitemoe_full_scale_abstract_model(
@@ -104,7 +107,7 @@ def _build_granitemoe_full_scale_abstract_model(
     remat_policy: str,
 ) -> nnx.Module:
   """Evaluates abstract shapes and `PartitionSpec`s for full-scale `granite-3.0-1b-a400m` (0 HBM)."""
-  cfg = dataclasses.replace(_GRANITEMOE_FULL_SCALE_CFG, scan_layers=scan_layers, remat_policy=remat_policy)
+  cfg = _GRANITEMOE_FULL_SCALE_CFG
   core_axes = {"data", "fsdp", "tensor", "expert"}
   for ax in mesh.axis_names:
     if ax not in core_axes and int(mesh.shape[ax]) > 1:
@@ -119,7 +122,14 @@ def _build_granitemoe_full_scale_abstract_model(
   )
 
   def _construct() -> nnx.Module:
-    model = modeling_granitemoe.GraniteMoeModel(cfg, mesh=None, sharding=sharding, rngs=nnx.Rngs(0))
+    model = modeling_granitemoe.GraniteMoeModel(
+        cfg,
+        mesh=None,
+        sharding=sharding,
+        rngs=nnx.Rngs(0),
+        scan_layers=scan_layers,
+        remat_policy=remat_policy,
+    )
     if remat_policy == "full":
       model.set_remat(jax.checkpoint_policies.nothing_saveable)
     return model
