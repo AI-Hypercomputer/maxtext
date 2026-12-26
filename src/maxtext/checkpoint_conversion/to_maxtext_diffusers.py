@@ -26,7 +26,6 @@ Usage:
 """
 
 import concurrent.futures
-import importlib
 import inspect
 import json
 import os
@@ -39,7 +38,10 @@ from flax.traverse_util import flatten_dict
 from huggingface_hub import snapshot_download
 import jax
 import jax.numpy as jnp
-from maxtext.checkpoint_conversion.utils.param_mapping import DIFFUSERS_PARAM_MAPPING
+from maxtext.checkpoint_conversion.utils.param_mapping import (
+    DIFFUSERS_PARAM_MAPPING,
+    DIFFUSERS_SAFETENSORS_PREFIXES,
+)
 from maxtext.checkpoint_conversion.utils.utils import (
     PthReader,
     apply_hook_fns,
@@ -54,12 +56,15 @@ from maxtext.m3.configs import config as config_lib
 from maxtext.utils import max_logging
 import numpy as np
 import orbax.checkpoint as ocp
-from safetensors import safe_open
+import safetensors
 
 try:
   import torch
 except ImportError:
-  torch = None
+  torch = None  # type: ignore[assignment]
+
+# Also imported by the diffusers training loop.
+_import_class = config_lib.import_maxtext_class
 
 # ==============================================================================
 # 1. Orbax checkpoint layout, save and restore
@@ -212,6 +217,7 @@ def download_diffusers_components(
     cache_dir: Optional[str] = None,
     revision: Optional[str] = None,
     allow_patterns: Optional[Sequence[str]] = None,
+    extra_download_patterns: Sequence[str] = (),
 ) -> str:
   """Downloads the converted components plus the auxiliary pipeline components; returns the local repo dir."""
   if os.path.isdir(repo_id):
@@ -219,6 +225,7 @@ def download_diffusers_components(
     return repo_id
   if allow_patterns is None:
     allow_patterns = [f"{c}*/*" for c in (*components, *_AUXILIARY_COMPONENTS)] + ["model_index.json"]
+    allow_patterns.extend(extra_download_patterns)
   else:
     allow_patterns = list(allow_patterns)
   max_logging.log(f"Downloading/verifying Diffusers components for '{repo_id}' (patterns: {allow_patterns})...")
@@ -246,12 +253,12 @@ class _SafetensorsReader:
   `model*.safetensors`.
   """
 
-  _PREFIXES = ("diffusion_pytorch_model", "model")
-
   def __init__(self, component_dir: str):
-    if torch is None:
-      raise ImportError("Reading diffusers safetensors needs torch (bfloat16 tensors load via framework='pt').")
-    for prefix in self._PREFIXES:
+    # Both backends read bfloat16 directly. Prefer PyTorch's host buffers when available;
+    # otherwise keep Flax reads on CPU even in worker threads with an accelerator default.
+    self._framework = "pt" if torch is not None else "flax"
+    self._cpu = jax.devices("cpu")[0] if self._framework == "flax" else None
+    for prefix in DIFFUSERS_SAFETENSORS_PREFIXES:
       index_path = os.path.join(component_dir, f"{prefix}.safetensors.index.json")
       path = os.path.join(component_dir, f"{prefix}.safetensors")
       if os.path.isfile(index_path):
@@ -260,23 +267,27 @@ class _SafetensorsReader:
         self.key_to_file = {k: os.path.join(component_dir, v) for k, v in weight_map.items()}
         return
       if os.path.isfile(path):
-        with safe_open(path, framework="pt") as f:
+        with safetensors.safe_open(path, framework=self._framework) as f:
           self.key_to_file = {k: path for k in f.keys()}
         return
-    raise FileNotFoundError(f"No {' or '.join(self._PREFIXES)} safetensors found in {component_dir}.")
+    raise FileNotFoundError(f"No {' or '.join(DIFFUSERS_SAFETENSORS_PREFIXES)} safetensors found in {component_dir}.")
 
   def get(self, key: str) -> np.ndarray:
     resolved = resolve_weight_norm_alias(key, self.key_to_file)
     if resolved not in self.key_to_file:
       raise KeyError(f"Hugging Face key '{key}' not found in checkpoint.")
-    with safe_open(self.key_to_file[resolved], framework="pt") as f:
-      tensor = f.get_tensor(resolved)
-    return torch_tensor_to_numpy(tensor)
+    shard_path = self.key_to_file[resolved]
+    with safetensors.safe_open(shard_path, framework=self._framework) as f:
+      if self._framework == "pt":
+        return torch_tensor_to_numpy(f.get_tensor(resolved))
+      with jax.default_device(self._cpu):
+        return np.asarray(f.get_tensor(resolved))
 
-
-def _import_class(path: str):
-  module_name, class_name = path.rsplit(".", 1)
-  return getattr(importlib.import_module(module_name), class_name)
+  def peek_shape(self, key: str) -> Tuple[int, ...]:
+    if key not in self.key_to_file:
+      raise KeyError(f"Hugging Face key '{key}' not found in checkpoint.")
+    with safetensors.safe_open(self.key_to_file[key], framework=self._framework) as f:
+      return tuple(int(d) for d in f.get_slice(key).get_shape())
 
 
 def model_init_config(model_cls, hf_config: dict) -> dict:
@@ -323,24 +334,31 @@ def convert_diffusers_component(
     (state, model_config): the param tree (string keys, numpy leaves) and the model config to store.
   """
   start = time.perf_counter()
-  subfolder = layout["subfolder"] if layout is not None else component
-  component_dir = os.path.join(repo_dir, subfolder) if subfolder else repo_dir
+  if layout is not None:
+    subfolder = layout["subfolder"]
+    component_dir = os.path.join(repo_dir, subfolder) if subfolder else repo_dir
+  else:
+    resolve_dir = getattr(mapping_cls, "resolve_component_dir", os.path.join)
+    component_dir = resolve_dir(repo_dir, component)
   model_cls = _import_class(mapping_cls.COMPONENTS[component])
   raw_config = dict(layout["default_config"]) if (layout is not None and "default_config" in layout) else {}
   if layout is None or "config_file" in layout or "default_config" not in layout:
     config_file = layout.get("config_file", "config.json") if layout is not None else "config.json"
     with open(os.path.join(component_dir, config_file), "r", encoding="utf-8") as f:
       raw_config.update(json.load(f))
+  if layout is not None and "weights_file" in layout:
+    reader = PthReader(os.path.join(component_dir, layout["weights_file"]))
+  else:
+    reader = _SafetensorsReader(component_dir)
+  prepare_config = getattr(mapping_cls, "prepare_hf_config", None)
+  if prepare_config is not None:
+    raw_config = prepare_config(component, raw_config, reader)
   model_config = model_init_config(model_cls, raw_config)
   target_shapes = _abstract_param_shapes(model_cls, model_config, scan_layers)
 
   param_map = mapping_cls.param_mapping(component, model_config, scan_layers)
   hook_fns = mapping_cls.hook_fns(component, model_config, scan_layers)
   maxtext_keys = validate_and_filter_param_map_keys(param_map.keys(), set(target_shapes))
-  if layout is not None and "weights_file" in layout:
-    reader = PthReader(os.path.join(component_dir, layout["weights_file"]))
-  else:
-    reader = _SafetensorsReader(component_dir)
 
   def convert(maxtext_key):
     hf_keys, shape = param_map[maxtext_key], target_shapes[maxtext_key]
@@ -461,36 +479,31 @@ def convert_diffusers_states(config) -> dict:
       token=token,
       cache_dir=_hf_cache_dir(),
       allow_patterns=allow_patterns,
+      extra_download_patterns=getattr(mapping_cls, "EXTRA_DOWNLOAD_PATTERNS", ()),
   )
   weights_dtype = np.dtype(jnp.dtype(config.transformer.weights_dtype))
   scan_layers = bool(config.transformer.scan_layers)
   outputs = {}
-  if os.path.isfile(os.path.join(repo_dir, "model_index.json")):
-    # The mapping covers the whole model family (e.g. `image_encoder` for Wan 2.1 I2V only); convert what this
-    # checkpoint's model_index.json lists. A listed component with missing files still fails in the conversion.
-    listed = model_index_components(repo_dir)
-    for component in mapping_cls.COMPONENTS:
-      if component not in listed:
-        continue
-      state, model_config = convert_diffusers_component(repo_dir, component, mapping_cls, scan_layers, weights_dtype)
-      outputs[f"{component}_state"], outputs[f"{component}_config"] = state, model_config
-  elif native_layout is not None:
-    for component, comp_layout in native_layout.items():
-      if "config_section" in comp_layout and "default_config" not in comp_layout:
-        comp_layout = {**comp_layout, "default_config": _native_section_config(config, comp_layout["config_section"])}
-      state, model_config = convert_diffusers_component(
-          repo_dir, component, mapping_cls, scan_layers, weights_dtype, layout=comp_layout
-      )
-      outputs[f"{component}_state"], outputs[f"{component}_config"] = state, model_config
+  discover = getattr(mapping_cls, "discover_components", None)
+  has_index = os.path.isfile(os.path.join(repo_dir, "model_index.json"))
+  if discover is None and native_layout is not None and not has_index:
+    layouts = native_layout
   else:
-    listed = model_index_components(repo_dir, known_components=mapping_cls.COMPONENTS)
-    if not listed:
-      raise FileNotFoundError(f"No model_index.json found in {repo_dir} and no NATIVE_COMPONENT_LAYOUT defined.")
-    for component in mapping_cls.COMPONENTS:
-      if component not in listed:
-        continue
-      state, model_config = convert_diffusers_component(repo_dir, component, mapping_cls, scan_layers, weights_dtype)
-      outputs[f"{component}_state"], outputs[f"{component}_config"] = state, model_config
+    if discover is not None:
+      listed = discover(repo_dir)
+    else:
+      listed = model_index_components(repo_dir, known_components=mapping_cls.COMPONENTS)
+      if not listed and not has_index:
+        raise FileNotFoundError(f"No model_index.json found in {repo_dir} and no NATIVE_COMPONENT_LAYOUT defined.")
+    # A mapping covers a model family; only convert components shipped by this checkpoint.
+    layouts = {name: None for name in mapping_cls.COMPONENTS if name in listed}
+  for component, layout in layouts.items():
+    if layout is not None and "config_section" in layout and "default_config" not in layout:
+      layout = {**layout, "default_config": _native_section_config(config, layout["config_section"])}
+    state, model_config = convert_diffusers_component(
+        repo_dir, component, mapping_cls, scan_layers, weights_dtype, layout=layout
+    )
+    outputs[f"{component}_state"], outputs[f"{component}_config"] = state, model_config
   for component, config_file in _CONFIG_ONLY_COMPONENTS.items():
     config_path = os.path.join(repo_dir, component, config_file)
     if os.path.isfile(config_path):

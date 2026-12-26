@@ -14,7 +14,6 @@
 
 """Canonical diffusion sampling and generation CLI entrypoint."""
 
-import importlib
 import os
 import time
 from typing import Sequence
@@ -41,22 +40,11 @@ def _upload_video(gcs_output_path: str, video_path: str):
 
 
 def call_pipeline(config, scheduler_config, pipeline, prompt, negative_prompt, num_inference_steps=None):
+  """Run the configured schedule unless the caller requests a shorter warmup."""
   if num_inference_steps is None:
     num_inference_steps = scheduler_config.num_inference_steps
-  return pipeline(
-      prompt=prompt,
-      negative_prompt=negative_prompt,
-      height=config.height,
-      width=config.width,
-      num_frames=config.num_frames,
-      num_inference_steps=num_inference_steps,
-      guidance_scale=scheduler_config.guidance_scale,
-      use_cfg_cache=config.use_cfg_cache,
-      use_magcache=config.use_magcache,
-      magcache_thresh=config.magcache_thresh,
-      magcache_K=config.magcache_K,
-      retention_ratio=config.retention_ratio,
-      use_kv_cache=config.use_kv_cache,
+  return pipeline.run_from_config(
+      config, scheduler_config, prompt, negative_prompt, num_inference_steps=num_inference_steps
   )
 
 
@@ -82,11 +70,7 @@ def get_pipeline_class(config):
     raise NotImplementedError(
         f"model_name '{config.model_name}' supports model_type {list(supported_types)} only, got '{model_type}'."
     )
-  pkg_root = aot_cache.__name__.removesuffix(".inference.aot_cache")
-  if pkg_root and module_name.startswith("maxtext.") and not module_name.startswith(f"{pkg_root}."):
-    module_name = f"{pkg_root}.{module_name.removeprefix('maxtext.')}"
-  module = importlib.import_module(module_name)
-  return getattr(module, class_name)
+  return config_lib.import_maxtext_class(pipeline_class)
 
 
 def inference_generate_video(config, pipeline, filename_prefix=""):
@@ -156,31 +140,32 @@ def run(config, pipeline=None, filename_prefix=""):
   else:
     load_time = 0.0
 
-  # Per-shape AOT executable cache: deserialization starts on background
-  # threads now and overlaps the remaining setup; unknown shapes silently
-  # fall back to jit and are serialized by save_pending() after warmup.
-  aot_cache.install(
-      config.checkpoint.aot_cache_dir,
-      meta={
-          "model": config.pipeline.pretrained_model_name_or_path,
-          "attention": config.transformer.attention,
-          # Kernel block sizes change the lowered graph, not the input
-          # shapes — they must key the executable or a re-tuned config
-          # would silently hit stale binaries.
-          "flash_block_sizes": str(config.transformer.flash_block_sizes),
-          "mesh_shape": str(pipeline.mesh.shape),
-          "vae_spatial": str(config.autoencoder.vae_spatial),
-          "vae_decode_chunk": str(config.autoencoder.vae_decode_chunk),
-          "weights_dtype": str(config.transformer.weights_dtype),
-          "activations_dtype": str(config.transformer.activations_dtype),
-          "scan_layers": str(config.transformer.scan_layers),
-          "jax": jax.__version__,
-      },
-      mesh=pipeline.mesh,
-  )
-  # Deserialization is seconds and warmup must see the loaded executables
-  # to hit them; without this the first call races the loader threads.
-  aot_cache.wait_for_loads()
+  if pipeline.supports_aot_warmup:
+    # Per-shape AOT executable cache: deserialization starts on background
+    # threads now and overlaps the remaining setup; unknown shapes silently
+    # fall back to jit and are serialized by save_pending() after warmup.
+    aot_cache.install(
+        config.checkpoint.aot_cache_dir,
+        meta={
+            "model": config.pipeline.pretrained_model_name_or_path,
+            "attention": config.transformer.attention,
+            # Kernel block sizes change the lowered graph, not the input
+            # shapes — they must key the executable or a re-tuned config
+            # would silently hit stale binaries.
+            "flash_block_sizes": str(config.transformer.flash_block_sizes),
+            "mesh_shape": str(pipeline.mesh.shape),
+            "vae_spatial": str(config.autoencoder.vae_spatial),
+            "vae_decode_chunk": str(config.autoencoder.vae_decode_chunk),
+            "weights_dtype": str(config.transformer.weights_dtype),
+            "activations_dtype": str(config.transformer.activations_dtype),
+            "scan_layers": str(config.transformer.scan_layers),
+            "jax": jax.__version__,
+        },
+        mesh=pipeline.mesh,
+    )
+    # Deserialization is seconds and warmup must see the loaded executables
+    # to hit them; without this the first call races the loader threads.
+    aot_cache.wait_for_loads()
 
   s0 = time.perf_counter()
 
@@ -192,43 +177,44 @@ def run(config, pipeline=None, filename_prefix=""):
   batch_size = config.trainer.global_batch_size_to_train_on
   is_multi_prompt = len(prompts) > 1 or bool(prompt_file)
 
-  # Using global_batch_size_to_train_on so not to create more config variables
-  warmup_prompt = [prompts[0]] * batch_size
-  warmup_negative_prompt = [config.pipeline.negative_prompt] * batch_size
-
   max_logging.log(
       f"Num steps: {config.scheduler.num_inference_steps}, height: {config.pipeline.height},"
       f" width: {config.pipeline.width}, frames: {config.pipeline.num_frames}, total prompts:"
       f" {len(prompts)}"
   )
-  # Warmup with 2 denoising steps instead of a full run, so every executable
-  # of the full run (transformer, text encoder, VAE decode) gets compiled at
-  # a fraction of the cost. The step count only changes the Python loop trip
-  # count, not traced shapes.
-  warmup_steps = min(2, config.scheduler.num_inference_steps)
-  max_logging.log(f"Compile warmup: {warmup_steps} denoising steps")
-  # Zero-execution warmup: wrapped transformer passes lower+compile (or
-  # reuse the deserialized AOT executable) and return sharded zeros, so
-  # the warmup pays compile time only, never real denoise compute. The
-  # returned videos are garbage by design and are discarded below.
-  with aot_cache.warmup_mode():
-    videos = call_pipeline(
-        config.pipeline,
-        config.scheduler,
-        pipeline,
-        warmup_prompt,
-        warmup_negative_prompt,
-        num_inference_steps=warmup_steps,
-    )
-  if isinstance(videos, tuple):
-    videos, warmup_trace = videos
-    warmup_str = ", ".join(f"{stage}={seconds:.1f}s" for stage, seconds in warmup_trace.items())
-    max_logging.log(f"Warmup breakdown: {warmup_str}")
+  if pipeline.supports_aot_warmup:
+    # Using global_batch_size_to_train_on so not to create more config variables
+    warmup_prompt = [prompts[0]] * batch_size
+    warmup_negative_prompt = [config.pipeline.negative_prompt] * batch_size
 
-  # Serialize any newly-compiled shapes synchronously while still inside
-  # warmup-accounted time; a background save would compete with the first
-  # real generation (DiffusionServing PR#39 first-generation-stall lesson).
-  aot_cache.save_pending()
+    # Warmup with 2 denoising steps instead of a full run, so every executable
+    # of the full run (transformer, text encoder, VAE decode) gets compiled at
+    # a fraction of the cost. The step count only changes the Python loop trip
+    # count, not traced shapes.
+    warmup_steps = min(2, config.scheduler.num_inference_steps)
+    max_logging.log(f"Compile warmup: {warmup_steps} denoising steps")
+    # Zero-execution warmup: wrapped transformer passes lower+compile (or
+    # reuse the deserialized AOT executable) and return sharded zeros, so
+    # the warmup pays compile time only, never real denoise compute. The
+    # returned videos are garbage by design and are discarded below.
+    with aot_cache.warmup_mode():
+      videos = call_pipeline(
+          config.pipeline,
+          config.scheduler,
+          pipeline,
+          warmup_prompt,
+          warmup_negative_prompt,
+          num_inference_steps=warmup_steps,
+      )
+    if isinstance(videos, tuple):
+      videos, warmup_trace = videos
+      warmup_str = ", ".join(f"{stage}={seconds:.1f}s" for stage, seconds in warmup_trace.items())
+      max_logging.log(f"Warmup breakdown: {warmup_str}")
+
+    # Serialize any newly-compiled shapes synchronously while still inside
+    # warmup-accounted time; a background save would compete with the first
+    # real generation (DiffusionServing PR#39 first-generation-stall lesson).
+    aot_cache.save_pending()
 
   max_logging.log("===================== Model details =======================")
   max_logging.log(f"model name: {config.pipeline.model_name}")
