@@ -1,0 +1,144 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# LingBot-World-Fast (14B Causal Action/Camera-Conditioned I2V DiT) Configuration
+# (nested schema matching `DiffusionConfig`, inheriting shared Wan defaults).
+
+defaults:
+  - ../../wan/configs/wan
+  - _self_
+
+pipeline:
+  pretrained_model_name_or_path: "robbyant/lingbot-world-fast"
+  model_name: "lingbot-world-fast"
+  model_type: "I2V"
+  supported_types: ["I2V"]
+  pipeline_class: maxtext.m3.diffuser_pipelines.lingbot_pipeline.LingBotPipeline
+  control_type: "cam"
+  prompt_file: ""
+  prompt: ""
+  negative_prompt: ""
+  image_path: ""
+  poses_path: ""
+  intrinsics_path: ""
+  action_path: ""
+  wasd_action_path: ""
+  height: 480
+  width: 832
+  max_area: 399360
+  num_frames: 81
+  chunk_size: 3
+  boundary_timestep: 947.0
+  fps: 16
+  do_classifier_free_guidance: False
+
+transformer:
+  transformer_class: maxtext.m3.models.lingbot.transformer_lingbot.LingBotModel
+  model_type: "i2v"
+  control_type: "cam"
+  patch_size: [1, 2, 2]
+  text_len: 512
+  in_dim: 36
+  in_channels: 36
+  dim: 5120
+  ffn_dim: 13824
+  freq_dim: 256
+  text_dim: 4096
+  out_dim: 16
+  out_channels: 16
+  num_heads: 40
+  num_attention_heads: 40
+  num_layers: 40
+  local_attn_size: null
+  sink_size: null
+  cross_attn_norm: True
+  eps: 1.0e-6
+  rope_max_seq_len: 1024
+  weights_dtype: "bfloat16"
+  activations_dtype: "bfloat16"
+  precision: "DEFAULT"
+  scan_layers: True
+  attention: "dot_product"
+
+autoencoder:
+  vae_class: maxtext.m3.models.wan.autoencoder_kl_wan.AutoencoderKLWan
+  z_dim: 16
+  temperal_downsample: [False, True, True]
+  vae_weights_dtype: "float32"
+  vae_dtype: "float32"
+  replicate_vae: False
+  vae_decode_chunk: 1
+  vae_encode_chunk: 4
+  vae_spatial: -1
+
+text_encoder:
+  text_encoder_dtype: "bfloat16"
+  max_sequence_length: 512
+  tokenizer_path: ""
+
+scheduler:
+  scheduler_type: "flow_match_lingbot"
+  flow_shift: 10.0
+  num_train_timesteps: 1000
+  timesteps_index: [0, 179, 358, 679]
+  num_inference_steps: 4
+
+device:
+  hardware: "tpu"
+  skip_jax_distributed_system: False
+  jax_cache_dir: ""
+  mesh_axes: ["data", "fsdp", "context", "tensor"]
+  logical_axis_rules: [
+    ["batch", "data"],
+    ["activation_batch", "data"],
+    ["activation_self_attn_heads", ["context", "tensor"]],
+    ["activation_self_attn_q_length", null],
+    ["activation_self_attn_kv_length", null],
+    ["activation_cross_attn_heads", ["context", "tensor"]],
+    ["activation_cross_attn_q_length", null],
+    ["activation_cross_attn_kv_length", null],
+    ["activation_length", "context"],
+    ["activation_kv_length", null],
+    ["activation_heads", ["context", "tensor", "fsdp"]],
+    ["activation_kv", null],
+    ["activation_embed", null],
+    ["activation_mlp", "tensor"],
+    ["embed", ["context", "fsdp"]],
+    ["mlp", "tensor"],
+    ["heads", "tensor"],
+    ["kv", "tensor"],
+    ["norm", null],
+    ["conv_batch", "data"],
+    ["out_channels", "tensor"],
+    ["conv_out", "context"],
+    ["conv_in", null],
+  ]
+  dcn_data_parallelism: 1
+  dcn_fsdp_parallelism: 1
+  dcn_context_parallelism: 1
+  dcn_tensor_parallelism: 1
+  ici_data_parallelism: 1
+  ici_fsdp_parallelism: -1
+  ici_context_parallelism: 1
+  ici_tensor_parallelism: 1
+  allow_split_physical_axes: False
+  num_slices: 1
+
+trainer:
+  seed: 42
+  per_device_batch_size: 1.0
+
+checkpoint:
+  checkpoint_directory: ""
+  output_dir: ""

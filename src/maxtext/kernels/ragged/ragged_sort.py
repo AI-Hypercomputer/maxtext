@@ -19,6 +19,7 @@ import jax.numpy as jnp
 from maxtext.kernels.ragged.ragged_gather import ragged_gather
 from maxtext.kernels.ragged.ragged_gather_reduce_v2 import ragged_gather_reduce
 from maxtext.kernels.ragged.ragged_gather_tc import packed_stable_sort
+from maxtext.layers import quantizations
 
 _INDEX_MATH_MODES = ("sort", "count")
 
@@ -219,6 +220,19 @@ def ring_ragged_sort(
         for t in (topk_argsort_indices, token_indices_sorted, group_sizes_local, topk_argsort_revert_indices)
     )
 
+  outer_is_ste_tokens = isinstance(hidden_states_local, quantizations.Fp8SteTokens)
+  outer_ste_meta = (
+      (
+          hidden_states_local.codes.shape,
+          hidden_states_local.codes.dtype,
+          hidden_states_local.scale.shape,
+          hidden_states_local.scale.dtype,
+          hidden_states_local.dtype,
+      )
+      if outer_is_ste_tokens
+      else None
+  )
+
   @jax.custom_vjp
   def _ring_ragged_sort(hidden_states_local, token_indices_sorted, group_sizes_local, topk_argsort_revert_indices):
     """Gather activations to different EP shards."""
@@ -229,8 +243,10 @@ def ring_ragged_sort(
   @jax.named_scope("ragged-sort-fwd")
   def _ring_ragged_sort_fwd(hidden_states_local, token_indices_sorted, group_sizes_local, topk_argsort_revert_indices):
     """Gather activations forward pass."""
+    is_ste_tokens = isinstance(hidden_states_local, quantizations.Fp8SteTokens)
+    payload_local = hidden_states_local.codes if is_ste_tokens else hidden_states_local
 
-    num_tokens_local = hidden_states_local.shape[0]
+    num_tokens_local = payload_local.shape[0]
     shard_idx = jax.lax.axis_index(ep_name)
 
     local_num_experts = num_experts // ep_size
@@ -242,53 +258,56 @@ def ring_ragged_sort(
 
     if buffer_size is None or buffer_size >= num_tokens_local * topk:
       local_buffer_size = num_tokens_local * topk
-      x = ragged_gather(
-          hidden_states_local,
-          token_indices_sorted,
-          shard_output_start[None],
-          shard_output_end[None],
-          enforce_fallback=enforce_gather_fallback,
-          flops_override=gather_flops_override,
-          bytes_accessed_override=gather_bytes_accessed_override,
-          use_single_sparsecore=use_single_sparsecore,
-      )
-      valid_mask = (jnp.arange(local_buffer_size) >= shard_output_start) & (
-          jnp.arange(local_buffer_size) < shard_output_end
-      )
-      x = jnp.where(valid_mask[:, None], x, jnp.zeros((), x.dtype))
+      gather_indices = token_indices_sorted
+      gather_start = shard_output_start[None]
+      gather_end = shard_output_end[None]
+      idx_range = jnp.arange(local_buffer_size, dtype=jnp.int32)
+      valid_mask = (idx_range >= shard_output_start) & (idx_range < shard_output_end)
     else:
       local_buffer_size = buffer_size
       # We only gather up to the available buffer size or the actual number of
       # tokens destined for this shard's experts, whichever is smaller.
-      gather_end = jnp.minimum(shard_output_end - shard_output_start, local_buffer_size)
+      gather_limit = jnp.minimum(shard_output_end - shard_output_start, local_buffer_size)
       # Pad the indices to ensure we can safely slice a block of size `local_buffer_size`
       # starting at `shard_output_start` without going out-of-bounds during compilation.
       padded_token_indices_sorted = jnp.pad(token_indices_sorted, (0, local_buffer_size))
-      sliced_indices = jax.lax.dynamic_slice_in_dim(
+      gather_indices = jax.lax.dynamic_slice_in_dim(
           padded_token_indices_sorted,
           shard_output_start,
           local_buffer_size,
           axis=0,
       )
-      x = ragged_gather(
-          hidden_states_local,
-          sliced_indices,
-          jnp.int32(0)[None],
-          gather_end[None],
-          enforce_fallback=enforce_gather_fallback,
-          flops_override=gather_flops_override,
-          bytes_accessed_override=gather_bytes_accessed_override,
-          use_single_sparsecore=use_single_sparsecore,
+      gather_start = jnp.int32(0)[None]
+      gather_end = gather_limit[None]
+      valid_mask = jnp.arange(local_buffer_size, dtype=jnp.int32) < gather_limit
+
+    x_payload = ragged_gather(
+        payload_local,
+        gather_indices,
+        gather_start,
+        gather_end,
+        enforce_fallback=enforce_gather_fallback,
+        flops_override=gather_flops_override,
+        bytes_accessed_override=gather_bytes_accessed_override,
+        use_single_sparsecore=use_single_sparsecore,
+    )
+    # Zero invalid slots unconditionally so out-of-range garbage or NaNs in padded lanes cannot pollute GMM outputs.
+    x_payload = jnp.where(valid_mask[:, None], x_payload, jnp.zeros((), x_payload.dtype))
+    if is_ste_tokens:
+      safe_tok = jnp.where(valid_mask, gather_indices, 0)
+      scale_1d = jax.lax.optimization_barrier(jnp.where(valid_mask, hidden_states_local.scale.reshape(-1)[safe_tok], 0))
+      ste_out = jax.lax.broadcast(jnp.zeros((), dtype=hidden_states_local.dtype), x_payload.shape)
+      x = quantizations.Fp8SteTokens(
+          ste=ste_out, codes=x_payload, scale=scale_1d[:, None], dtype=hidden_states_local.dtype
       )
-      valid_mask = jnp.arange(local_buffer_size) < gather_end
-      x = jnp.where(valid_mask[:, None], x, jnp.zeros((), x.dtype))
+    else:
+      x = x_payload
 
     res = (
         topk_argsort_revert_indices,
         shard_output_start,
         shard_output_end,
         local_buffer_size,
-        hidden_states_local.shape,
     )
 
     return x, res
@@ -307,9 +326,8 @@ def ring_ragged_sort(
         shard_output_start,
         shard_output_end,
         local_buffer_size,
-        _,
     ) = res
-    g_x = g_out
+    g_x = g_out.ste if isinstance(g_out, quantizations.Fp8SteTokens) else g_out
     # Restrict to the [start, end) source range via a validity bitmask. The
     # ragged kernel packs valid rows to the front of each row-partition and
     # only iterates over the populated prefix, so we hand it the mask directly
@@ -362,6 +380,14 @@ def ring_ragged_sort(
           bytes_accessed_override=gather_reduce_bytes_accessed_override,
           use_single_sparsecore=use_single_sparsecore,
           packed_preprocess=packed_preprocess,
+      )
+    if outer_ste_meta is not None:
+      codes_shape, codes_dtype, scale_shape, scale_dtype, ste_dtype = outer_ste_meta
+      grad_hidden_states = quantizations.Fp8SteTokens(
+          ste=grad_hidden_states,
+          codes=jnp.zeros(codes_shape, dtype=codes_dtype),
+          scale=jnp.zeros(scale_shape, dtype=scale_dtype),
+          dtype=ste_dtype,
       )
     return grad_hidden_states, None, None, None
 
@@ -769,6 +795,292 @@ def ring_ragged_unsort(
   )
 
 
+def ring_ragged_unsort_down_projection(
+    intermediate_local,
+    wo_local,
+    down_projection,
+    down_projection_operands,
+    group_sizes_local,
+    topk_argsort_revert_indices,
+    topk,
+    local_num_experts,
+    ep_name,
+    topk_weights,
+    *,
+    dact_inputs=None,
+    down_projection_bwd=None,
+    forward_tie=None,
+    wo_anchor=None,
+    enforce_gather_fallback=False,
+    enforce_gather_reduce_fallback=False,
+    gather_flops_override=-1,
+    gather_reduce_flops_override=-1,
+    gather_bytes_accessed_override=-1,
+    gather_reduce_bytes_accessed_override=-1,
+    use_single_sparsecore=False,
+    topk_argsort_indices=None,
+    index_math="sort",
+    spread_masked_indices=False,
+):
+  """Fuses down-projection and :func:`ring_ragged_unsort` so router gradients use `wo`'s input, not its output.
+
+  Forward computes ``y = down_projection(intermediate_local, wo_local, *down_projection_operands)`` and combines
+  ``y`` with :func:`_ring_unsort_combine` without saving ``y`` as a VJP residual.
+
+  Backward fans out the unweighted token cotangents ``gathered`` via :func:`_ring_unsort_fan_out` with
+  ``mask_rows=False``, zeroes ``weight_for_sorted`` outside this shard's window, and computes both the
+  down-projection gradients and the router-weight gradient ``<gathered, h @ wo> = <gathered @ wo^T, h>`` from
+  ``intermediate_local`` (eliminating the rematerialized forward ``wo`` GEMM in backward).
+
+  Args:
+    intermediate_local: Routed activation input ``h`` of shape ``[buffer_size, mlp]``.
+    wo_local: Local expert down-projection weights ``[G_local, mlp, emb]``.
+    down_projection: Callable ``(h, wo, *operands) -> y`` running the forward down-projection.
+    down_projection_operands: Sequence of non-differentiable auxiliary operands passed to ``down_projection``.
+    group_sizes_local: Per-expert token counts across all experts.
+    topk_argsort_revert_indices: Revert permutation indices from :func:`ring_ragged_sort`.
+    topk: Number of experts selected per token.
+    local_num_experts: Number of experts hosted on each EP shard.
+    ep_name: Expert-parallel mesh axis name (or tuple of names).
+    topk_weights: Flat routing weights ``[N]`` in token-slot order.
+    dact_inputs: Optional pre-activation pytree (e.g. ``(gate, up)``) differentiated by ``down_projection_bwd``.
+    down_projection_bwd: Optional fused backward callable
+      ``(gathered, h, dact_inputs, wo, weight_for_sorted, *operands) -> (d_h, d_dact_inputs, dot_sorted, grad_wo)``.
+    forward_tie: Optional pytree tied to ``y`` via a forward-only ``optimization_barrier`` for pipelining.
+    wo_anchor: Optional ``[G_local, emb, mlp]`` anchor receiving transposed ``dwo^T`` instead of ``wo_local``.
+    enforce_gather_fallback: If True, forces the non-SparseCore gather fallback.
+    enforce_gather_reduce_fallback: If True, forces the non-SparseCore gather-reduce fallback.
+    gather_flops_override: Optional SparseCore gather cost-estimate FLOPs override.
+    gather_reduce_flops_override: Optional SparseCore gather-reduce cost-estimate FLOPs override.
+    gather_bytes_accessed_override: Optional SparseCore gather bytes-accessed override.
+    gather_reduce_bytes_accessed_override: Optional SparseCore gather-reduce bytes-accessed override.
+    use_single_sparsecore: If True, runs SparseCore ops on a single core.
+    topk_argsort_indices: Optional forward permutation indices from :func:`ring_ragged_sort`.
+    index_math: Routing index math mode (``"sort"`` or ``"count"``).
+    spread_masked_indices: If True, spreads masked indices across dummy slots to avoid bank conflicts.
+
+  Returns:
+    Combined token-order output ``out`` (or ``(out, forward_tie)`` when ``forward_tie`` is not None).
+  """
+  if dact_inputs is not None and down_projection_bwd is None:
+    raise ValueError("ring_ragged_unsort_down_projection: dact_inputs requires down_projection_bwd.")
+  if wo_anchor is not None and down_projection_bwd is None:
+    raise ValueError("ring_ragged_unsort_down_projection: wo_anchor requires down_projection_bwd.")
+
+  gather_kwargs, gather_reduce_kwargs = _unsort_kwargs(
+      enforce_gather_fallback,
+      enforce_gather_reduce_fallback,
+      gather_flops_override,
+      gather_reduce_flops_override,
+      gather_bytes_accessed_override,
+      gather_reduce_bytes_accessed_override,
+      use_single_sparsecore,
+      index_math,
+  )
+  has_tie = forward_tie is not None
+  has_wo_anchor = wo_anchor is not None
+  operands_tuple = tuple(down_projection_operands)
+
+  @jax.custom_vjp
+  def _fused_unsort_down_proj(
+      h,
+      wo,
+      wo_anchor_arg,
+      dact_arg,
+      operands,
+      group_sizes_arg,
+      revert_indices_arg,
+      topk_weights_flat_arg,
+      argsort_indices_arg,
+      tie_arg,
+  ):
+    """Fused down-projection + ring ragged unsort primal."""
+    del wo_anchor_arg, dact_arg, argsort_indices_arg
+    shard_output_start, shard_output_end = _ring_unsort_window(group_sizes_arg, local_num_experts, ep_name)
+    y = down_projection(h, wo, *operands)
+    if has_tie:
+      y, tie_arg = jax.lax.optimization_barrier((y, tie_arg))
+    out = _ring_unsort_combine(
+        y,
+        revert_indices_arg,
+        topk_weights_flat_arg,
+        shard_output_start,
+        shard_output_end,
+        topk,
+        gather_reduce_kwargs,
+    )
+    return (out, tie_arg) if has_tie else out
+
+  @jax.named_scope("ragged-unsort-down-proj-fwd")
+  def _fused_unsort_down_proj_fwd(
+      h,
+      wo,
+      wo_anchor_arg,
+      dact_arg,
+      operands,
+      group_sizes_arg,
+      revert_indices_arg,
+      topk_weights_flat_arg,
+      argsort_indices_arg,
+      tie_arg,
+  ):
+    """Forward pass: runs down-projection + unsort combine without saving `y`."""
+    del wo_anchor_arg
+    (
+        h,
+        wo,
+        dact_arg,
+        operands,
+        group_sizes_arg,
+        revert_indices_arg,
+        topk_weights_flat_arg,
+        argsort_indices_arg,
+        tie_arg,
+    ) = jax.tree.map(
+        lambda p: p.value if isinstance(p, jax.custom_derivatives.CustomVJPPrimal) else p,
+        (
+            h,
+            wo,
+            dact_arg,
+            operands,
+            group_sizes_arg,
+            revert_indices_arg,
+            topk_weights_flat_arg,
+            argsort_indices_arg,
+            tie_arg,
+        ),
+    )
+    shard_output_start, shard_output_end = _ring_unsort_window(group_sizes_arg, local_num_experts, ep_name)
+    buffer_size = h.shape[0]
+    y = down_projection(h, wo, *operands)
+    if has_tie:
+      y, tie_arg = jax.lax.optimization_barrier((y, tie_arg))
+    out = _ring_unsort_combine(
+        y,
+        revert_indices_arg,
+        topk_weights_flat_arg,
+        shard_output_start,
+        shard_output_end,
+        topk,
+        gather_reduce_kwargs,
+    )
+    wo_res = wo.without_ste() if isinstance(wo, quantizations.Fp8SteWeight) else wo
+    res = (
+        h,
+        wo_res,
+        dact_arg,
+        operands,
+        revert_indices_arg,
+        topk_weights_flat_arg,
+        shard_output_start,
+        shard_output_end,
+        buffer_size,
+        argsort_indices_arg,
+    )
+    return ((out, tie_arg) if has_tie else out), res
+
+  @jax.named_scope("ragged-unsort-down-proj-bwd")
+  def _fused_unsort_down_proj_bwd(res, g):
+    """Backward pass: computes down-projection grads and router-weight grad from `h`."""
+    (
+        h,
+        wo,
+        dact_arg,
+        operands,
+        revert_indices_arg,
+        topk_weights_flat_arg,
+        shard_output_start,
+        shard_output_end,
+        buffer_size,
+        argsort_indices_arg,
+    ) = res
+    if has_tie:
+      g_out, g_tie_raw = g
+      g_tie = jax.tree.map(lambda a: None if isinstance(a, jax.custom_derivatives.SymbolicZero) else a, g_tie_raw)
+    else:
+      g_out = g
+      g_tie = None
+
+    if isinstance(g_out, jax.custom_derivatives.SymbolicZero):
+      return None, None, None, None, None, None, None, None, None, g_tie
+
+    n = revert_indices_arg.shape[0]
+    gathered, weight_for_sorted, mask, to_slot_order = _ring_unsort_fan_out(
+        g_out,
+        revert_indices_arg,
+        topk_weights_flat_arg,
+        shard_output_start,
+        shard_output_end,
+        buffer_size,
+        topk,
+        argsort_indices_arg,
+        gather_kwargs,
+        mask_rows=False,
+        index_math=index_math,
+        spread_masked_indices=spread_masked_indices,
+    )
+    weight_for_sorted = jnp.where(mask, weight_for_sorted, jnp.zeros((), dtype=weight_for_sorted.dtype))
+    if buffer_size > n:
+      extra = buffer_size - n
+      gathered = jnp.pad(gathered, ((0, extra), (0, 0)))
+      weight_for_sorted = jnp.pad(weight_for_sorted, (0, extra))
+
+    if down_projection_bwd is not None:
+      d_h, d_dact, dot_sorted, grad_wo = down_projection_bwd(gathered, h, dact_arg, wo, weight_for_sorted, *operands)
+    else:
+      wo_dense = wo.dequantize() if isinstance(wo, quantizations.Fp8SteWeight) else wo
+      # Linear down_projection path (e.g. CPU jax.lax.ragged_dot): use jax.linear_transpose directly
+      # so no forward down-projection primal is traced in backward.
+      (u_unweighted,) = jax.linear_transpose(
+          lambda h_: down_projection(h_, wo_dense, *operands), jax.ShapeDtypeStruct(h.shape, h.dtype)
+      )(gathered)
+      dot_sorted = jnp.sum(u_unweighted.astype(jnp.float32) * h.astype(jnp.float32), axis=-1)
+      d_h = (u_unweighted.astype(jnp.float32) * weight_for_sorted[:, None]).astype(h.dtype)
+      h_scaled = (h.astype(jnp.float32) * weight_for_sorted[:, None]).astype(h.dtype)
+      (grad_wo,) = jax.linear_transpose(
+          lambda wo_: down_projection(h_scaled, wo_, *operands), jax.ShapeDtypeStruct(wo_dense.shape, wo_dense.dtype)
+      )(gathered)
+      if isinstance(wo, quantizations.Fp8SteWeight) and not has_wo_anchor:
+        grad_wo = wo.cotangent(grad_wo)
+      d_dact = None
+
+    if buffer_size > n:
+      dot_sorted = dot_sorted[:n]
+    grad_topk_weights = to_slot_order(jnp.where(mask, dot_sorted.astype(jnp.float32), 0.0))
+    if has_wo_anchor:
+      out_grad_wo, out_grad_wo_anchor = None, grad_wo
+    else:
+      out_grad_wo, out_grad_wo_anchor = grad_wo, None
+    return (
+        d_h,
+        out_grad_wo,
+        out_grad_wo_anchor,
+        d_dact,
+        None,
+        None,
+        None,
+        grad_topk_weights,
+        None,
+        g_tie,
+    )
+
+  _fused_unsort_down_proj.defvjp(_fused_unsort_down_proj_fwd, _fused_unsort_down_proj_bwd, symbolic_zeros=True)
+
+  topk_weights_flat = topk_weights.astype(jnp.float32)
+  return _fused_unsort_down_proj(
+      intermediate_local,
+      wo_local,
+      wo_anchor,
+      dact_inputs,
+      operands_tuple,
+      group_sizes_local,
+      topk_argsort_revert_indices,
+      topk_weights_flat,
+      topk_argsort_indices,
+      forward_tie,
+  )
+
+
 def a2a_ragged_sort(
     inputs,
     sort_indices,
@@ -776,6 +1088,8 @@ def a2a_ragged_sort(
     enforce_gather_fallback=False,
     enforce_gather_reduce_fallback=False,
     use_single_sparsecore=False,
+    prefix_only=False,
+    zero_tail=True,
 ):
   """Ragged-gather variant for ``local_permute``.
 
@@ -789,11 +1103,11 @@ def a2a_ragged_sort(
     ``out[i] = inputs[sort_indices[i]]`` for ``i in [0, valid_end)``;
     other rows are zero.
 
-  Backward (gather-reduce):
-    ``g_inputs[sort_indices[i]] += g_out[i]`` for ``i in [0, valid_end)``.
-    Because ``sort_indices`` is a permutation, each input row receives exactly
-    one contribution; we model this as a ``ragged_gather_reduce`` with
-    ``reduce_group_size=1`` along the inverse permutation.
+  Backward:
+    ``g_inputs[sort_indices[i]] = g_out[i]`` for ``i in [0, valid_end)``;
+    other rows are zero. Because ``sort_indices`` is a permutation, each input
+    row receives exactly one contribution, so we use ``ragged_gather`` along
+    the inverse permutation (bf16-native and balanced across SparseCores).
 
   Args:
     inputs: 2D ``[num_tokens, hidden]`` tensor whose valid rows live in the
@@ -802,11 +1116,21 @@ def a2a_ragged_sort(
       ordering. Values at positions ``>= valid_end`` are ignored.
     valid_end: scalar ``int32`` indicating the exclusive end of the valid
       prefix.
+    prefix_only: static bool. When ``True``, caller guarantees that
+      ``sort_indices[:valid_end]`` is a permutation of ``[0, valid_end)``, so
+      backward only gathers ``[0, valid_end)``. When ``False``, backward
+      gathers over ``[0, num_tokens)`` and masks rows where
+      ``idx_inv >= valid_end`` so non-prefix valid rows receive exact
+      gradients.
+    zero_tail: When True (default), zero-mask padded rows in forward (and
+      when ``prefix_only=True``, in backward). When False, skip trailing tail
+      masks when callers only consume ``[0, valid_end)``.
 
   Returns:
     A 2D ``[num_tokens, hidden]`` tensor sorted by ``sort_indices`` over the
-    valid prefix, with padded rows zeroed.
+    valid prefix, with padded rows zeroed when ``zero_tail`` is True.
   """
+  del enforce_gather_reduce_fallback
 
   @jax.custom_vjp
   def _a2a_ragged_sort(inputs, sort_indices, valid_end):
@@ -821,33 +1145,36 @@ def a2a_ragged_sort(
         sort_indices,
         start[None],
         end[None],
+        enforce_fallback=enforce_gather_fallback,
         use_single_sparsecore=use_single_sparsecore,
     )
-    n = sort_indices.shape[0]
-    valid_mask = jnp.arange(n) < end
-    out = jnp.where(valid_mask[:, None], out, 0.0)
+    if zero_tail:
+      n = sort_indices.shape[0]
+      valid_mask = jnp.arange(n) < end
+      out = jnp.where(valid_mask[:, None], out, jnp.zeros_like(out))
     res = (sort_indices, end, inputs.shape)
     return out, res
 
   @jax.named_scope("local-ragged-sort-bwd")
   def _a2a_ragged_sort_bwd(res, g_out):
     sort_indices, end, _ = res
+    start = jnp.int32(0)
     n = sort_indices.shape[0]
-    valid_rows_mask = jnp.arange(n) < end
-    # g_inputs[sort_indices[i]] += g_out[i], for i in [0, end). This is a
-    # ragged scatter-add, which we express as a gather-reduce along the inverse
-    # permutation: each input row j receives exactly one contribution from
-    # output row i where sort_indices[i] == j.
+    # g_inputs[sort_indices[i]] = g_out[i], for i in [0, end). Because
+    # sort_indices is a permutation, gather along the inverse permutation.
     idx_inv = jnp.argsort(sort_indices)
-    grad_inputs = ragged_gather_reduce(
+    gather_end = end if prefix_only else jnp.int32(n)
+    grad_inputs = ragged_gather(
         g_out,
         idx_inv,
-        topk_weights=jnp.ones((n,), dtype=jnp.float32),
-        valid_rows_mask=valid_rows_mask[idx_inv],
-        reduce_group_size=1,
-        enforce_fallback=enforce_gather_reduce_fallback,
+        start[None],
+        gather_end[None],
+        enforce_fallback=enforce_gather_fallback,
         use_single_sparsecore=use_single_sparsecore,
     )
+    if zero_tail or not prefix_only:
+      valid_mask = (jnp.arange(n) < end) if prefix_only else (idx_inv < end)
+      grad_inputs = jnp.where(valid_mask[:, None], grad_inputs, jnp.zeros_like(grad_inputs))
     # custom_vjp must return one gradient per primal arg; valid_end is integer
     # and non-differentiable, so we return None for it.
     return grad_inputs, None, None
@@ -863,6 +1190,7 @@ def a2a_ragged_unsort(
     enforce_gather_fallback=False,
     enforce_gather_reduce_fallback=False,
     use_single_sparsecore=False,
+    zero_tail=True,
 ):
   """Dual of :func:`a2a_ragged_sort`.
 
@@ -882,11 +1210,16 @@ def a2a_ragged_unsort(
     revert_indices: 1D permutation of ``[0, num_tokens)``.
     valid_end: scalar ``int32`` indicating the exclusive end of the valid
       prefix.
+    zero_tail: When True (default), zero-mask padded rows ``[valid_end, n)``
+      in forward and ``grad_sorted`` rows ``[valid_end, num_rows)`` in
+      backward. When False, skip tail masks when callers only consume
+      ``[0, valid_end)``.
 
   Returns:
     A 2D ``[num_tokens, hidden]`` tensor with rows reordered by
     ``revert_indices`` over the valid prefix and zero elsewhere.
   """
+  del enforce_gather_reduce_fallback
 
   @jax.custom_vjp
   def _a2a_ragged_unsort(sorted_tokens, revert_indices, valid_end):
@@ -897,16 +1230,17 @@ def a2a_ragged_unsort(
     start = jnp.int32(0)
     end = valid_end.astype(jnp.int32) if hasattr(valid_end, "astype") else jnp.int32(valid_end)
     n = revert_indices.shape[0]
-    valid_rows_mask = jnp.arange(n) < end
-    out = ragged_gather_reduce(
+    out = ragged_gather(
         sorted_tokens,
         revert_indices,
-        topk_weights=jnp.ones((n,), dtype=jnp.float32),
-        valid_rows_mask=valid_rows_mask,
-        reduce_group_size=1,
-        enforce_fallback=enforce_gather_reduce_fallback,
+        start[None],
+        end[None],
+        enforce_fallback=enforce_gather_fallback,
         use_single_sparsecore=use_single_sparsecore,
     )
+    if zero_tail:
+      valid_mask = jnp.arange(n) < end
+      out = jnp.where(valid_mask[:, None], out, jnp.zeros_like(out))
     res = (revert_indices, end, sorted_tokens.shape, start)
     return out, res
 
@@ -922,12 +1256,14 @@ def a2a_ragged_unsort(
         idx_inv,
         start[None],
         end[None],
+        enforce_fallback=enforce_gather_fallback,
         use_single_sparsecore=use_single_sparsecore,
     )
-    num_rows = sorted_tokens_shape[0]
-    pos = jnp.arange(num_rows)
-    valid = pos < end
-    grad_sorted = jnp.where(valid[:, None], grad_sorted, jnp.zeros_like(grad_sorted))
+    if zero_tail:
+      num_rows = sorted_tokens_shape[0]
+      pos = jnp.arange(num_rows)
+      valid = pos < end
+      grad_sorted = jnp.where(valid[:, None], grad_sorted, jnp.zeros_like(grad_sorted))
 
     return grad_sorted, None, None
 

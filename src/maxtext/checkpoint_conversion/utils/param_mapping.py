@@ -51,6 +51,7 @@ The main conversion script uses these mappings to systematically transform each
 parameter from the source checkpoint and build the target checkpoint.
 """
 
+import functools
 import re
 from typing import Optional
 import warnings
@@ -61,6 +62,7 @@ import jax.numpy as jnp
 from maxtext.m3.models.granitemoe import checkpoint_mappings_granitemoe
 
 from maxtext.checkpoint_conversion.utils import hf_shape
+from maxtext.common.common_types import is_module_unquantized
 from maxtext.models.kimi_k3_layout import KimiScanLayout, kimi_scan_layout_from_spec
 from maxtext.utils import index_share_utils
 
@@ -501,7 +503,7 @@ def GEMMA2_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=False
         MaxText embedding weights shape = [256128, d_model]
         MaxText pads Gemma2 embedding to 256128 for better performance.
     """
-    # TODO(wenxindongwork), Perhaps, this dtype should be the activation dtype
+    # TODO: Perhaps, this dtype should be the activation dtype
     normalizer = np.dtype("float32").type(config["hidden_size"] ** 0.5)
 
     if saving_to_hf:
@@ -1226,6 +1228,104 @@ def QWEN3_5_MAXTEXT_TO_HF_PARAM_MAPPING(
     )
     mapping["params-vision_encoder-Qwen3_5MoeVisionProjector_0-merger-mlp_2-bias"] = "model.visual.merger.linear_fc2.bias"
 
+  # Multi-Token Prediction (MTP) layers for Qwen3.5
+  raw_mtp_layers = getattr(maxtext_config, "mtp_num_layers", 0)
+  mtp_num_layers = raw_mtp_layers if isinstance(raw_mtp_layers, int) and not isinstance(raw_mtp_layers, bool) else 0
+  for j in range(mtp_num_layers):
+    k = j + 1
+    mtp_prefix = f"params-mtp_block-mtp_layer_{k}"
+    tl_prefix = f"{mtp_prefix}-mtp_{k}_transformer_layer"
+    hf_mtp_layer = f"mtp.layers.{j}"
+
+    mapping.update(
+        {
+            f"{mtp_prefix}-mtp_{k}_embedding_norm-scale": "mtp.pre_fc_norm_embedding.weight",
+            f"{mtp_prefix}-mtp_{k}_hidden_state_norm-scale": "mtp.pre_fc_norm_hidden.weight",
+            f"{mtp_prefix}-mtp_{k}_projection-kernel": "mtp.fc.weight",
+            f"{mtp_prefix}-mtp_{k}_final_norm-scale": "mtp.norm.weight",
+            f"{tl_prefix}-input_layernorm-scale": f"{hf_mtp_layer}.input_layernorm.weight",
+            f"{tl_prefix}-post_attention_layernorm-scale": f"{hf_mtp_layer}.post_attention_layernorm.weight",
+            f"{tl_prefix}-attention-attention-query-kernel": f"{hf_mtp_layer}.self_attn.q_proj.weight",
+            f"{tl_prefix}-attention-attention-key-kernel": f"{hf_mtp_layer}.self_attn.k_proj.weight",
+            f"{tl_prefix}-attention-attention-value-kernel": f"{hf_mtp_layer}.self_attn.v_proj.weight",
+            f"{tl_prefix}-attention-attention-out-kernel": f"{hf_mtp_layer}.self_attn.o_proj.weight",
+            f"{tl_prefix}-attention-attention-query_norm-scale": f"{hf_mtp_layer}.self_attn.q_norm.weight",
+            f"{tl_prefix}-attention-attention-key_norm-scale": f"{hf_mtp_layer}.self_attn.k_norm.weight",
+        }
+    )
+    if is_quantized:
+      if not is_module_unquantized(maxtext_config, "mtp_projection"):
+        mapping[f"{mtp_prefix}-mtp_{k}_projection-kernel_scale"] = "mtp.fc.weight_scale_inv"
+      mapping.update(
+          {
+              f"{tl_prefix}-attention-attention-query-kernel_scale": f"{hf_mtp_layer}.self_attn.q_proj.weight_scale_inv",
+              f"{tl_prefix}-attention-attention-key-kernel_scale": f"{hf_mtp_layer}.self_attn.k_proj.weight_scale_inv",
+              f"{tl_prefix}-attention-attention-value-kernel_scale": f"{hf_mtp_layer}.self_attn.v_proj.weight_scale_inv",
+              f"{tl_prefix}-attention-attention-out-kernel_scale": f"{hf_mtp_layer}.self_attn.o_proj.weight_scale_inv",
+          }
+      )
+
+    if num_experts > 1:
+      mapping.update(
+          {
+              f"{tl_prefix}-mlp-routed_experts-gate-kernel": f"{hf_mtp_layer}.mlp.gate.weight",
+              f"{tl_prefix}-mlp-shared_expert-wi_0-kernel": f"{hf_mtp_layer}.mlp.shared_expert.gate_proj.weight",
+              f"{tl_prefix}-mlp-shared_expert-wi_1-kernel": f"{hf_mtp_layer}.mlp.shared_expert.up_proj.weight",
+              f"{tl_prefix}-mlp-shared_expert-wo-kernel": f"{hf_mtp_layer}.mlp.shared_expert.down_proj.weight",
+              f"{tl_prefix}-mlp-shared_expert_gate-kernel": f"{hf_mtp_layer}.mlp.shared_expert_gate.weight",
+          }
+      )
+      if is_quantized:
+        mapping.update(
+            {
+                f"{tl_prefix}-mlp-shared_expert-wi_0-kernel_scale": (
+                    f"{hf_mtp_layer}.mlp.shared_expert.gate_proj.weight_scale_inv"
+                ),
+                f"{tl_prefix}-mlp-shared_expert-wi_1-kernel_scale": (
+                    f"{hf_mtp_layer}.mlp.shared_expert.up_proj.weight_scale_inv"
+                ),
+                f"{tl_prefix}-mlp-shared_expert-wo-kernel_scale": (
+                    f"{hf_mtp_layer}.mlp.shared_expert.down_proj.weight_scale_inv"
+                ),
+                f"{tl_prefix}-mlp-routed_experts-wi_0": [
+                    f"{hf_mtp_layer}.mlp.experts.{e}.gate_proj.weight" for e in range(num_experts)
+                ],
+                f"{tl_prefix}-mlp-routed_experts-wi_0_scale": [
+                    f"{hf_mtp_layer}.mlp.experts.{e}.gate_proj.weight_scale_inv" for e in range(num_experts)
+                ],
+                f"{tl_prefix}-mlp-routed_experts-wi_1": [
+                    f"{hf_mtp_layer}.mlp.experts.{e}.up_proj.weight" for e in range(num_experts)
+                ],
+                f"{tl_prefix}-mlp-routed_experts-wi_1_scale": [
+                    f"{hf_mtp_layer}.mlp.experts.{e}.up_proj.weight_scale_inv" for e in range(num_experts)
+                ],
+                f"{tl_prefix}-mlp-routed_experts-wo": [
+                    f"{hf_mtp_layer}.mlp.experts.{e}.down_proj.weight" for e in range(num_experts)
+                ],
+                f"{tl_prefix}-mlp-routed_experts-wo_scale": [
+                    f"{hf_mtp_layer}.mlp.experts.{e}.down_proj.weight_scale_inv" for e in range(num_experts)
+                ],
+            }
+        )
+      else:
+        mapping.update(  # pyrefly: ignore[no-matching-overload]
+            {
+                f"{tl_prefix}-mlp-routed_experts-wo": f"{hf_mtp_layer}.mlp.experts.down_proj",
+                (
+                    f"{tl_prefix}-mlp-routed_experts-wi_0",
+                    f"{tl_prefix}-mlp-routed_experts-wi_1",
+                ): f"{hf_mtp_layer}.mlp.experts.gate_up_proj",
+            }
+        )
+    else:
+      mapping.update(
+          {
+              f"{tl_prefix}-mlp-wi_0-kernel": f"{hf_mtp_layer}.mlp.gate_proj.weight",
+              f"{tl_prefix}-mlp-wi_1-kernel": f"{hf_mtp_layer}.mlp.up_proj.weight",
+              f"{tl_prefix}-mlp-wo-kernel": f"{hf_mtp_layer}.mlp.down_proj.weight",
+          }
+      )
+
   return mapping
 
 
@@ -1448,6 +1548,50 @@ def QWEN3_5_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=Fals
         hooks[f"{prefix}-attention-out_proj-kernel_scale"] = transpose
 
     mlp_prefix = f"{prefix}-mlp"
+    if num_experts > 1:
+      hooks[f"{mlp_prefix}-routed_experts-gate-kernel"] = transpose
+      hooks[f"{mlp_prefix}-shared_expert-wi_0-kernel"] = transpose
+      hooks[f"{mlp_prefix}-shared_expert-wi_1-kernel"] = transpose
+      hooks[f"{mlp_prefix}-shared_expert-wo-kernel"] = transpose
+      hooks[f"{mlp_prefix}-shared_expert_gate-kernel"] = transpose
+      if is_quantized:
+        hooks[f"{mlp_prefix}-shared_expert-wi_0-kernel_scale"] = transpose
+        hooks[f"{mlp_prefix}-shared_expert-wi_1-kernel_scale"] = transpose
+        hooks[f"{mlp_prefix}-shared_expert-wo-kernel_scale"] = transpose
+        hooks[f"{mlp_prefix}-routed_experts-wi_0"] = transpose
+        hooks[f"{mlp_prefix}-routed_experts-wi_0_scale"] = transpose
+        hooks[f"{mlp_prefix}-routed_experts-wi_1"] = transpose
+        hooks[f"{mlp_prefix}-routed_experts-wi_1_scale"] = transpose
+        hooks[f"{mlp_prefix}-routed_experts-wo"] = transpose
+        hooks[f"{mlp_prefix}-routed_experts-wo_scale"] = transpose
+      else:
+        # pyrefly: ignore[unsupported-operation]
+        hooks[(f"{mlp_prefix}-routed_experts-wi_0", f"{mlp_prefix}-routed_experts-wi_1")] = (
+            process_wi_0_wi_1  # pyrefly: ignore[unsupported-operation]
+        )
+        hooks[f"{mlp_prefix}-routed_experts-wo"] = transpose_expert
+    else:
+      hooks[f"{mlp_prefix}-wi_0-kernel"] = reshape_kernel
+      hooks[f"{mlp_prefix}-wi_1-kernel"] = reshape_kernel
+      hooks[f"{mlp_prefix}-wo-kernel"] = reshape_kernel
+
+  # Multi-Token Prediction (MTP) hooks for Qwen3.5
+  raw_mtp_layers = getattr(maxtext_config, "mtp_num_layers", 0)
+  mtp_num_layers = raw_mtp_layers if isinstance(raw_mtp_layers, int) and not isinstance(raw_mtp_layers, bool) else 0
+  for j in range(mtp_num_layers):
+    k = j + 1
+    mtp_prefix = f"params-mtp_block-mtp_layer_{k}"
+    tl_prefix = f"{mtp_prefix}-mtp_{k}_transformer_layer"
+    mlp_prefix = f"{tl_prefix}-mlp"
+
+    hooks[f"{mtp_prefix}-mtp_{k}_projection-kernel"] = transpose
+    if is_quantized and not is_module_unquantized(maxtext_config, "mtp_projection"):
+      hooks[f"{mtp_prefix}-mtp_{k}_projection-kernel_scale"] = transpose
+    for key in ["query", "key", "value", "out"]:
+      hooks[f"{tl_prefix}-attention-attention-{key}-kernel"] = reshape_kernel
+      if is_quantized:
+        hooks[f"{tl_prefix}-attention-attention-{key}-kernel_scale"] = reshape_kernel
+
     if num_experts > 1:
       hooks[f"{mlp_prefix}-routed_experts-gate-kernel"] = transpose
       hooks[f"{mlp_prefix}-shared_expert-wi_0-kernel"] = transpose
@@ -3187,7 +3331,7 @@ def GEMMA4_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers=False
       "params-token_embedder-embedding": f"{text_base}.embed_tokens.weight",
       "params-decoder-decoder_norm-scale": f"{text_base}.norm.weight",
   }
-  if vcfg:
+  if vcfg and vcfg.get("num_hidden_layers", 0) > 0:
     nvis = vcfg.get("num_hidden_layers", 0)
     mapping.update(
         {
@@ -3439,7 +3583,7 @@ def GEMMA4_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers=False
   return mapping
 
 
-def GEMMA4_SMALL_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers=False):
+def GEMMA4_SMALL_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers=False, saving_to_hf=False):
   """MaxText↔HF weight-path map for Gemma 4 small (E2B / E4B).
 
   The small variants thread per-layer state (PLE input + donor K/V) through
@@ -3494,16 +3638,15 @@ def GEMMA4_SMALL_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers
         }
     )
     if not is_shared:
-      mapping.update(  # pyrefly: ignore[no-matching-overload]
+      mapping.update(
           {
               f"{prefix}-self_attention-key-kernel": f"{hf_prefix}.self_attn.k_proj.weight",
               f"{prefix}-self_attention-value-kernel": f"{hf_prefix}.self_attn.v_proj.weight",
               f"{prefix}-self_attention-key_norm-scale": f"{hf_prefix}.self_attn.k_norm.weight",
-              f"{prefix}-self_attention-value_norm-scale": f"{hf_prefix}.self_attn.v_norm.weight"
-              if maxtext_config.v_norm_with_scale
-              else None,
           }
       )
+      if maxtext_config.v_norm_with_scale:
+        mapping[f"{prefix}-self_attention-value_norm-scale"] = f"{hf_prefix}.self_attn.v_norm.weight"
     if ple_dim > 0:
       mapping.update(
           {
@@ -3513,7 +3656,6 @@ def GEMMA4_SMALL_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers
           }
       )
 
-  # TODO: gemma4-small multimodal not yet supported — vision-encoder mappings below are dead.
   if maxtext_config.use_multimodal and vcfg:
     nvis = vcfg.get("num_hidden_layers", 0)
     mapping.update(
@@ -3534,6 +3676,14 @@ def GEMMA4_SMALL_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers
           {
               "params-vision_encoder-Gemma4VisionEncoderLayer_0-std_scale": "model.vision_tower.std_scale",
               "params-vision_encoder-Gemma4VisionEncoderLayer_0-std_bias": "model.vision_tower.std_bias",
+          }
+      )
+    elif saving_to_hf:
+      # E2B / E4B checkpoints have no std_scale / std_bias; None keeps them out of the export.
+      mapping.update(  # pyrefly: ignore[no-matching-overload]
+          {
+              "params-vision_encoder-Gemma4VisionEncoderLayer_0-std_scale": None,
+              "params-vision_encoder-Gemma4VisionEncoderLayer_0-std_bias": None,
           }
       )
     else:
@@ -3570,7 +3720,21 @@ def GEMMA4_SMALL_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers
           }
       )
 
-  return {k: v for k, v in mapping.items() if v is not None}
+      if maxtext_config.use_clipped_linears_for_vit:
+        _clip_proj = {
+            "attention-q_clip": f"{hf_prefix}.self_attn.q_proj",
+            "attention-k_clip": f"{hf_prefix}.self_attn.k_proj",
+            "attention-v_clip": f"{hf_prefix}.self_attn.v_proj",
+            "attention-o_clip": f"{hf_prefix}.self_attn.o_proj",
+            "mlp-gate_clip": f"{hf_prefix}.mlp.gate_proj",
+            "mlp-up_clip": f"{hf_prefix}.mlp.up_proj",
+            "mlp-down_clip": f"{hf_prefix}.mlp.down_proj",
+        }
+        for mt_sub, hf_proj in _clip_proj.items():
+          for bound in ("input_min", "input_max", "output_min", "output_max"):
+            mapping[f"{prefix}-{mt_sub}-{bound}"] = f"{hf_proj}.{bound}"
+
+  return mapping
 
 
 def GEMMA4_SMALL_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=False, saving_to_hf=False):
@@ -3646,9 +3810,7 @@ def GEMMA4_SMALL_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers
         hooks[f"{prefix}-{k}"] = reshape_kernel
       hooks[f"{prefix}-post_per_layer_input_norm-scale"] = scale_rmsnorm_layer
 
-  # TODO: gemma4-small multimodal not yet supported — vision-encoder hooks below are dead.
-  # When it lands: standardize=false branch synthesizes ones/zeros so the standardize op is
-  # a no-op (E2B / E4B don't ship std_scale / std_bias in their safetensors).
+  # E2B / E4B don't ship std_scale / std_bias: the standardize=false branch synthesizes ones/zeros for them.
   if maxtext_config.use_multimodal and vcfg:
     big_hooks = GEMMA4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=False, saving_to_hf=saving_to_hf)
     for key, fn in big_hooks.items():
@@ -3780,7 +3942,7 @@ def GEMMA4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=False
   # of norm_keys means they perfectly default to the identity mapping.
 
   vcfg = config.get("vision_config", {})
-  if vcfg:
+  if vcfg and vcfg.get("num_hidden_layers", 0) > 0:
     nvis = vcfg.get("num_hidden_layers", 0)
 
     def reshape_vision_patch(x, target_shape):
@@ -4802,8 +4964,19 @@ def DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=
         return input_tensor.reshape(heads, in_dim, head_dim).transpose(0, 2, 1)
 
   # --- MHC Hook Functions ---
+  # With mhc_split_axis_contraction the alphas are stored as (k, dim, n) instead of
+  # (k * dim, n). The split values are the flat ones reshaped, so converting a single layer
+  # either way is a plain reshape; every other mHC parameter keeps its layout.
+  mhc_split = maxtext_config.mhc_split_axis_contraction
+
+  def mhc_alpha_to_hf(w, *args, **kwargs):
+    parts = [np.asarray(t) for t in w]
+    if mhc_split:
+      parts = [t.reshape((-1, t.shape[-1])) for t in parts]
+    return np.concatenate(parts, axis=-1).T
+
   mhc_composite_fns = {
-      "alpha": lambda w, *args, **kwargs: np.concatenate(w, axis=-1).T,
+      "alpha": mhc_alpha_to_hf,
       "beta": lambda w, *args, **kwargs: np.concatenate([w[0], w[1], w[2].flatten()], axis=-1),
       "scale": lambda w, *args, **kwargs: np.concatenate(w, axis=-1),
   }
@@ -4812,18 +4985,21 @@ def DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=
     """Unified slicer for MHC parameters across alpha (0), beta (1), and scale (2)."""
 
     def hook(tensor: np.ndarray, target_shape=None):
-      del target_shape
       if mode == "scale":
         return tensor[part_idx : part_idx + 1]
       t = tensor.T if mode == "alpha" else tensor
       k = int(np.sqrt(1 + t.shape[-1]) - 1)
       if part_idx == 0:
-        return t[..., :k]
+        out = t[..., :k]
       elif part_idx == 1:
-        return t[..., k : 2 * k]
+        out = t[..., k : 2 * k]
       else:
-        res = t[..., 2 * k :]
-        return res.reshape(k, k) if mode == "beta" else res
+        out = t[..., 2 * k :]
+        if mode == "beta":
+          out = out.reshape(k, k)
+      if mode == "alpha" and mhc_split and target_shape is not None:
+        out = out.reshape(target_shape)
+      return out
 
     return hook
 
@@ -4923,6 +5099,524 @@ def DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=
   return mapping
 
 
+# FP4 E2M1 code -> value (sign bit is the high bit of each nibble).
+_FP4_E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+
+
+def _unpack_to_bf16(xp, weight):
+  """FP8 E4M3 weight, or int8 holding two FP4 E2M1 codes per byte (low nibble first) -> bf16 (`xp`: np / jnp)."""
+  if weight.dtype != np.int8:
+    return weight.astype(jnp.bfloat16)
+  packed = jax.lax.bitcast_convert_type(weight, jnp.uint8) if xp is jnp else weight.view(np.uint8)
+  codes = xp.stack([packed & 0xF, packed >> 4], axis=-1).reshape(weight.shape[0], -1)
+  return xp.take(xp.asarray(_FP4_E2M1_VALUES, dtype=jnp.bfloat16), codes.astype(xp.int32))
+
+
+def _dequantize_block_scaled(xp, weight, scale, broadcast_scales=True):
+  """See `dequantize_block_scaled`; `xp` is `np` or `jnp`."""
+  w = _unpack_to_bf16(xp, weight)
+  s = scale.astype(jnp.float32).astype(jnp.bfloat16)
+  rows, cols = w.shape
+  block_rows, block_cols = -(-rows // s.shape[0]), -(-cols // s.shape[1])
+  if broadcast_scales and rows == block_rows * s.shape[0] and cols == block_cols * s.shape[1]:
+    # Broadcast the scales instead of materializing them at full size (the engram tables are ~100 GB).
+    blocks = w.reshape(s.shape[0], block_rows, s.shape[1], block_cols)
+    return (blocks * s[:, None, :, None]).reshape(rows, cols)
+  s = xp.repeat(s, block_rows, axis=0)[:rows]
+  s = xp.repeat(s, block_cols, axis=1)[:, :cols]
+  return w * s
+
+
+# On device the dequantization runs per shard (`shard_map`): each chip expands the scales for its own rows of the
+# (row-split) weight, so XLA never partitions the block arithmetic. Letting XLA partition a jitted version silently
+# zeroed 3/4 of some tensors on a 64-chip v5p slice (DeepSeek-V4.1-Flash `wq_b` / `wo_a`, whose 512 / 128 rows per
+# chip line up with the 32-row scale blocks), and moving E8M0 scales between chips has produced NaNs. Every element
+# format times a power of two is exact in bf16, so the result is bit-identical to the numpy path.
+
+
+def _local_dequantize(weight, scale, rows, row_offset, local_scale):
+  """Dequantizes local rows [row_offset, row_offset + weight.shape[0]) of a weight with `rows` rows in total.
+
+  `local_scale`: `scale` holds exactly these rows' scales (one scale row per weight row). Otherwise it is the full
+  scale tensor, and each local row picks its block's row. This must come from the global shapes: comparing the
+  local row count with the scale's would misread e.g. 32x32 blocks split over 32 chips (rows / 32 of each).
+  """
+  w = _unpack_to_bf16(jnp, weight)
+  s = scale.astype(jnp.float32).astype(jnp.bfloat16)
+  local_rows, cols = w.shape
+  if not local_scale:  # Full scale tensor: pick each local row's block.
+    block_rows = -(-rows // s.shape[0])
+    s = jnp.take(s, (row_offset + jnp.arange(local_rows)) // block_rows, axis=0)
+  block_cols = -(-cols // s.shape[1])
+  s = jnp.repeat(s, block_cols, axis=1)[:, :cols]
+  return w * s
+
+
+def _row_axis(sharding):
+  """The mesh axis a load sharding splits dim 0 over, or None (see `hf_streaming_load.choose_load_sharding`)."""
+  spec = sharding.spec if isinstance(sharding, jax.sharding.NamedSharding) else ()
+  return spec[0] if len(spec) and spec[0] is not None else None
+
+
+@functools.lru_cache(maxsize=64)
+def _dequantize_shard_map_fn(mesh, weight_spec, scale_spec, rows, scale_rows):
+  """A jitted per-shard dequantization for one layout (weight / scale specs and global row counts)."""
+  row_axis = weight_spec[0] if len(weight_spec) else None
+  scale_split = len(scale_spec) > 0 and scale_spec[0] is not None
+
+  one_scale_per_row = scale_rows == rows
+
+  def local(weight, scale):
+    offset = jax.lax.axis_index(row_axis) * weight.shape[0] if row_axis is not None else 0
+    if one_scale_per_row and not scale_split:
+      # One scale row per weight row, held in full: slice out this shard's rows.
+      scale = jax.lax.dynamic_slice_in_dim(scale, offset, weight.shape[0], axis=0)
+    return _local_dequantize(weight, scale, rows, offset, local_scale=one_scale_per_row)
+
+  return jax.jit(
+      jax.shard_map(local, mesh=mesh, in_specs=(weight_spec, scale_spec), out_specs=weight_spec, check_vma=False)
+  )
+
+
+def _dequantize_on_device(weight, scale):
+  """Dequantizes a row-split (or replicated) weight in place, each chip on its own rows; keeps its sharding."""
+  mesh = weight.sharding.mesh
+  if any(axis is not None for axis in tuple(weight.sharding.spec)[1:]):
+    # The per-shard function only splits dim 0: any other split would be all-gathered into a full copy per chip.
+    raise ValueError(f"Per-shard dequantization expects a weight split along dim 0 only, got {weight.sharding.spec}.")
+  weight_spec = jax.sharding.PartitionSpec(_row_axis(weight.sharding))
+  scale_spec = jax.sharding.PartitionSpec()
+  if (
+      isinstance(scale.sharding, jax.sharding.NamedSharding)
+      and scale.sharding.mesh == mesh
+      and _row_axis(scale.sharding) is not None
+  ):
+    if scale.shape[0] != weight.shape[0]:
+      raise ValueError(
+          f"Row-split scales {scale.shape} must have one row per weight row {weight.shape} to dequantize per shard."
+      )
+    scale_spec = jax.sharding.PartitionSpec(_row_axis(scale.sharding))
+  elif scale.sharding != jax.sharding.NamedSharding(mesh, scale_spec):
+    if not scale.is_fully_replicated:
+      raise ValueError(f"Scales with sharding {scale.sharding} cannot be dequantized per shard of {weight.sharding}.")
+    # A full copy on every chip already: rebuild it on the weight's mesh from the local copies (no collective;
+    # at most a device-to-device copy for chips whose copy lives on another device object).
+    scale = jax.make_array_from_single_device_arrays(
+        scale.shape,
+        jax.sharding.NamedSharding(mesh, scale_spec),
+        [jax.device_put(scale.addressable_shards[0].data, d) for d in mesh.local_devices],
+    )
+  fn = _dequantize_shard_map_fn(mesh, weight_spec, scale_spec, weight.shape[0], scale.shape[0])
+  return fn(weight, scale)
+
+
+def pad_rows_to_target(x, target_shape):
+  """Pads dim 0 with zeros up to `target_shape[0]` (e.g. the row-padded DeepSeek-V4.1 engram tables)."""
+  if target_shape is None or x.shape[0] == target_shape[0]:
+    return x
+  if x.shape[0] > target_shape[0]:
+    raise ValueError(
+        f"The checkpoint tensor has {x.shape[0]} rows, more than the {target_shape[0]} (padded) rows of its MaxText"
+        " target: the checkpoint does not match the model config."
+    )
+  xp = _array_module(x)
+  return xp.pad(x, ((0, target_shape[0] - x.shape[0]),) + ((0, 0),) * (x.ndim - 1))
+
+
+# The streaming loader may then read the HF tensor(s) already zero-padded to the target's rows (see
+# `hf_streaming_load._load_request`), which this and the dequantize hook pass through unchanged.
+pad_rows_to_target.pads_rows_to_target = True
+
+
+def truncate_rows_to_target(x, target_shape):
+  """Drops trailing (padding) rows beyond `target_shape[0]`: the inverse of `pad_rows_to_target`, for saving."""
+  return x if target_shape is None else x[: target_shape[0]]
+
+
+def _check_engram_rows(maxtext_config, layer_id, hook):
+  """Wraps an engram-table loading hook to check the checkpoint's row count against the table the model hashes into.
+
+  The streaming loader may read the table already zero-padded to the target rows (then only an oversized table can
+  be detected here); every other path hands over the stored rows, which must match the hash bucket total exactly.
+  """
+  from maxtext.layers import engram_deepseek41  # pylint: disable=import-outside-toplevel
+
+  expected = engram_deepseek41.engram_num_embeddings(maxtext_config)[
+      list(maxtext_config.ds41_engram_layers).index(layer_id)
+  ]
+
+  def checked(x, target_shape):
+    rows = (x[0] if isinstance(x, tuple) else x).shape[0]
+    if rows not in (expected, None if target_shape is None else target_shape[0]):
+      raise ValueError(
+          f"The layer {layer_id} engram table in the checkpoint has {rows} rows, but the model config hashes into"
+          f" {expected} (the engram_* settings do not match the checkpoint)."
+      )
+    return hook(x, target_shape)
+
+  checked.pads_rows_to_target = getattr(hook, "pads_rows_to_target", False)
+  return checked
+
+
+def dequantize_block_scaled(pair, target_shape=None):
+  """(weight, scale) -> bf16 weight, for block-scaled FP8 / packed FP4 checkpoints (DeepSeek-V4.1 format).
+
+  `weight` is FP8 E4M3 [out, in], or int8 [out, in / 2] holding two FP4 E2M1 codes per byte (low nibble first).
+  `scale` holds one power-of-two (E8M0) scale per block; the block size follows from the two shapes, e.g.
+  32 x 32 blocks for FP8 linears and 1 x 32 for FP4 experts and the FP8 engram table rows. Both element formats
+  times a power of two are exact in bf16.
+  """
+  weight, scale = pair
+  del target_shape  # Row padding, if any, is done by the reader or a later hook.
+  if isinstance(weight, jax.Array):
+    if not isinstance(weight.sharding, jax.sharding.NamedSharding):
+      weight = jax.device_put(
+          weight,
+          jax.sharding.NamedSharding(
+              jax.sharding.Mesh(np.array(sorted(weight.sharding.device_set, key=lambda d: d.id)), ("copies",)),
+              jax.sharding.PartitionSpec(),
+          ),
+      )
+    return _dequantize_on_device(weight, scale)
+  return _dequantize_block_scaled(np, weight, scale)
+
+
+# DeepSeek-V4.1 tensors stored block-quantized (with a sibling `.scale`) in the released checkpoint. Matched as
+# suffixes of the full `layers.{i}.` key, so each entry must include enough of the module path to be unambiguous
+# (e.g. `attn.wkv.weight` must not match `attn.compressor.wkv.weight`).
+_DEEPSEEK_V41_QUANTIZED = (
+    "main_proj.weight",
+    "attn.wq_a.weight",
+    "attn.wq_b.weight",
+    "attn.wkv.weight",
+    "attn.wo_a.weight",
+    "attn.wo_b.weight",
+    "attn.indexer.wq_b.weight",
+    "w1.weight",
+    "w2.weight",
+    "w3.weight",
+    "engram.wkv.weight",
+    "engram.embed.weight",
+)
+
+
+def _deepseek41_is_quantized(config) -> bool:
+  quant = config.get("quantization_config") if isinstance(config, dict) else getattr(config, "quantization_config", None)
+  return bool(quant)
+
+
+def _deepseek41_layer_prefixes(maxtext_config, scan_layers):
+  """(MaxText key prefix, HF layer ids, layer spec) for every DeepSeek-V4.1 layer slot.
+
+  Unscanned: one `layers_{i}` per layer. Scanned: one stack `segments_{k}` per segment of structurally identical
+  layer groups; block layer `j` of segment `k` stacks the j-th layer of each of the segment's groups.
+  """
+  from maxtext.models import deepseek41  # pylint: disable=import-outside-toplevel
+
+  specs = deepseek41.build_layer_specs(maxtext_config)
+  if not scan_layers:
+    return [(f"params-decoder-layers_{i}", i, specs[i]) for i in range(len(specs))]
+  out = []
+  for k, segment in enumerate(deepseek41.build_segments(maxtext_config)):
+    for j, layer_id in enumerate(segment.groups[0]):
+      out.append((f"params-decoder-segments_{k}-layers_{j}", [g[j] for g in segment.groups], specs[layer_id]))
+  return out
+
+
+def DEEPSEEK_V41_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers=False):
+  """Maps MaxText parameter keys to DeepSeek-V4.1 checkpoint keys (upstream `inference/` names).
+
+  The layer structure (compressor / indexer / engram placement, number of experts) comes from `maxtext_config`.
+  Scanned stacks map to a list of HF keys (one per stacked layer); routed experts to a list per expert.
+  """
+  quantized = _deepseek41_is_quantized(config)
+  num_experts = maxtext_config.num_experts
+
+  def with_scales(source):
+    """In a quantized checkpoint, a quantized weight is read together with its scale."""
+    if isinstance(source, list):
+      return [with_scales(x) for x in source]
+    if quantized and source.endswith(_DEEPSEEK_V41_QUANTIZED):
+      return (source, source[: -len("weight")] + "scale")
+    return source
+
+  mapping = {
+      "params-token_embedder-embedding": "embed.weight",
+      "params-decoder-decoder_norm-scale": "norm.weight",
+      "params-decoder-logits_dense-kernel": "head.weight",
+  }
+
+  for prefix, layer_ids, spec in _deepseek41_layer_prefixes(maxtext_config, scan_layers):
+    if isinstance(layer_ids, list):
+
+      def hf(target, layer_ids=layer_ids):
+        return [f"layers.{i}.{target}" for i in layer_ids]
+
+      def hf_experts(target, layer_ids=layer_ids):
+        return [[f"layers.{i}.{target.format(e=e)}" for i in layer_ids] for e in range(num_experts)]
+
+    else:
+
+      def hf(target, layer_ids=layer_ids):
+        return f"layers.{layer_ids}.{target}"
+
+      def hf_experts(target, layer_ids=layer_ids):
+        return [f"layers.{layer_ids}.{target.format(e=e)}" for e in range(num_experts)]
+
+    mapping[f"{prefix}-pre_self_attention_layer_norm-scale"] = hf("attn_norm.weight")
+    mapping[f"{prefix}-post_self_attention_layer_norm-scale"] = hf("ffn_norm.weight")
+    for name in ("hc_attn", "hc_ffn"):
+      for part in ("fn", "base", "scale"):
+        mapping[f"{prefix}-{name}_{part}"] = hf(f"{name}_{part}")
+
+    attn = f"{prefix}-self_attention"
+    mapping[f"{attn}-wq_a-kernel"] = hf("attn.wq_a.weight")
+    mapping[f"{attn}-q_norm-scale"] = hf("attn.q_norm.weight")
+    mapping[f"{attn}-wq_b-kernel"] = hf("attn.wq_b.weight")
+    mapping[f"{attn}-wkv-kernel"] = hf("attn.wkv.weight")
+    mapping[f"{attn}-kv_norm-scale"] = hf("attn.kv_norm.weight")
+    mapping[f"{attn}-o_a_proj-kernel"] = hf("attn.wo_a.weight")
+    mapping[f"{attn}-o_b_proj-kernel"] = hf("attn.wo_b.weight")
+    mapping[f"{attn}-sinks"] = hf("attn.attn_sink")
+    if spec.is_kv_source:
+      mapping[f"{attn}-compressor-wkv-kernel"] = hf("attn.compressor.wkv.weight")
+      if spec.compress_ratio > 1:
+        mapping[f"{attn}-compressor-wgate-kernel"] = hf("attn.compressor.wgate.weight")
+      mapping[f"{attn}-compressor-norm-scale"] = hf("attn.compressor.norm.weight")
+    if spec.is_index_source:
+      mapping[f"{attn}-indexer-wq_b-kernel"] = hf("attn.indexer.wq_b.weight")
+      mapping[f"{attn}-indexer-weights_proj-kernel"] = hf("attn.indexer.weights_proj.weight")
+      if spec.is_kv_source:
+        mapping[f"{attn}-indexer-wk-kernel"] = hf("attn.indexer.wk.weight")
+        mapping[f"{attn}-indexer-k_norm-scale"] = hf("attn.indexer.k_norm.weight")
+
+    mapping[f"{prefix}-mlp-MoeBlock_0-gate-kernel"] = hf("ffn.gate.weight")
+    mapping[f"{prefix.replace('params-', 'MoEBiasVar-')}-mlp-MoeBlock_0-gate-bias"] = hf("ffn.gate.bias")
+    mapping[f"{prefix}-mlp-MoeBlock_0-wi_0"] = hf_experts("ffn.experts.{e}.w1.weight")
+    mapping[f"{prefix}-mlp-MoeBlock_0-wi_1"] = hf_experts("ffn.experts.{e}.w3.weight")
+    mapping[f"{prefix}-mlp-MoeBlock_0-wo"] = hf_experts("ffn.experts.{e}.w2.weight")
+    mapping[f"{prefix}-mlp-shared_experts-wi_0-kernel"] = hf("ffn.shared_experts.w1.weight")
+    mapping[f"{prefix}-mlp-shared_experts-wi_1-kernel"] = hf("ffn.shared_experts.w3.weight")
+    mapping[f"{prefix}-mlp-shared_experts-wo-kernel"] = hf("ffn.shared_experts.w2.weight")
+
+    if spec.has_engram:
+      mapping[f"{prefix}-engram-embed"] = hf("engram.embed.weight")
+      mapping[f"{prefix}-engram-wkv-kernel"] = hf("engram.wkv.weight")
+      mapping[f"{prefix}-engram-q_weight"] = hf("engram.q_weight")
+      mapping[f"{prefix}-engram-k_weight"] = hf("engram.k_weight")
+
+  dspark_layers = maxtext_config.ds41_dspark_num_layers
+  if dspark_layers > 0:
+    dspark_experts = maxtext_config.ds41_dspark_n_routed_experts or num_experts
+    for s in range(dspark_layers):
+      prefix = f"params-dspark_block-stages_{s}"
+      attn = f"{prefix}-self_attention"
+      if s == 0:
+        mapping[f"{prefix}-main_proj-kernel"] = "mtp.0.main_proj.weight"
+        mapping[f"{prefix}-main_norm-scale"] = "mtp.0.main_norm.weight"
+      mapping[f"{prefix}-pre_self_attention_layer_norm-scale"] = f"mtp.{s}.attn_norm.weight"
+      mapping[f"{prefix}-post_self_attention_layer_norm-scale"] = f"mtp.{s}.ffn_norm.weight"
+      for name in ("hc_attn", "hc_ffn"):
+        for part in ("fn", "base", "scale"):
+          mapping[f"{prefix}-{name}_{part}"] = f"mtp.{s}.{name}_{part}"
+      mapping[f"{attn}-wq_a-kernel"] = f"mtp.{s}.attn.wq_a.weight"
+      mapping[f"{attn}-q_norm-scale"] = f"mtp.{s}.attn.q_norm.weight"
+      mapping[f"{attn}-wq_b-kernel"] = f"mtp.{s}.attn.wq_b.weight"
+      mapping[f"{attn}-wkv-kernel"] = f"mtp.{s}.attn.wkv.weight"
+      mapping[f"{attn}-kv_norm-scale"] = f"mtp.{s}.attn.kv_norm.weight"
+      mapping[f"{attn}-o_a_proj-kernel"] = f"mtp.{s}.attn.wo_a.weight"
+      mapping[f"{attn}-o_b_proj-kernel"] = f"mtp.{s}.attn.wo_b.weight"
+      mapping[f"{attn}-sinks"] = f"mtp.{s}.attn.attn_sink"
+      mapping[f"{prefix}-mlp-MoeBlock_0-gate-kernel"] = f"mtp.{s}.ffn.gate.weight"
+      mapping[f"MoEBiasVar-dspark_block-stages_{s}-mlp-MoeBlock_0-gate-bias"] = f"mtp.{s}.ffn.gate.bias"
+      mapping[f"{prefix}-mlp-MoeBlock_0-wi_0"] = [f"mtp.{s}.ffn.experts.{e}.w1.weight" for e in range(dspark_experts)]
+      mapping[f"{prefix}-mlp-MoeBlock_0-wi_1"] = [f"mtp.{s}.ffn.experts.{e}.w3.weight" for e in range(dspark_experts)]
+      mapping[f"{prefix}-mlp-MoeBlock_0-wo"] = [f"mtp.{s}.ffn.experts.{e}.w2.weight" for e in range(dspark_experts)]
+      mapping[f"{prefix}-mlp-shared_experts-wi_0-kernel"] = f"mtp.{s}.ffn.shared_experts.w1.weight"
+      mapping[f"{prefix}-mlp-shared_experts-wi_1-kernel"] = f"mtp.{s}.ffn.shared_experts.w3.weight"
+      mapping[f"{prefix}-mlp-shared_experts-wo-kernel"] = f"mtp.{s}.ffn.shared_experts.w2.weight"
+      if s == dspark_layers - 1:
+        mapping[f"{prefix}-norm-scale"] = f"mtp.{s}.norm.weight"
+        mapping[f"{prefix}-markov_head-embed"] = f"mtp.{s}.markov_head.embed.weight"
+        mapping[f"{prefix}-markov_head-head-kernel"] = f"mtp.{s}.markov_head.head.weight"
+        mapping[f"{prefix}-confidence_head-proj-kernel"] = f"mtp.{s}.confidence_head.proj.weight"
+
+  out = {key: with_scales(source) for key, source in mapping.items()}
+  if maxtext_config.use_multimodal:
+    # Multimodal release tensors (vision.*, aligner.*, image_*, bias_vl) are stored unquantized without .scale pairs.
+    enc = "params-vision_encoder-DeepSeek41VisionEncoder_0"
+    proj = "params-vision_encoder-DeepSeek41VisionProjector_0"
+    out[f"{enc}-patch_embed-kernel"] = "vision.patch_embed.proj.weight"
+    out[f"{enc}-patch_embed-bias"] = "vision.patch_embed.proj.bias"
+    for i in range(maxtext_config.num_hidden_layers_for_vit):
+      blk = f"{enc}-blocks_{i}"
+      vblk = f"vision.blocks.{i}"
+      out[f"{blk}-norm1-scale"] = f"{vblk}.norm1.weight"
+      out[f"{blk}-norm2-scale"] = f"{vblk}.norm2.weight"
+      out[f"{blk}-attn-wqkv-kernel"] = f"{vblk}.attn.wqkv.weight"
+      out[f"{blk}-attn-wqkv-bias"] = f"{vblk}.attn.wqkv.bias"
+      out[f"{blk}-attn-wo-kernel"] = f"{vblk}.attn.wo.weight"
+      out[f"{blk}-attn-wo-bias"] = f"{vblk}.attn.wo.bias"
+      out[f"{blk}-mlp-w1-kernel"] = f"{vblk}.mlp.w1.weight"
+      out[f"{blk}-mlp-w2-kernel"] = f"{vblk}.mlp.w2.weight"
+    out[f"{enc}-norm-scale"] = "vision.norm.weight"
+    out[f"{proj}-w1-kernel"] = "aligner.w1.weight"
+    out[f"{proj}-w1-bias"] = "aligner.w1.bias"
+    out[f"{proj}-w2-kernel"] = "aligner.w2.weight"
+    out[f"{proj}-w2-bias"] = "aligner.w2.bias"
+    out[f"{proj}-image_start"] = "image_start"
+    out[f"{proj}-image_end"] = "image_end"
+    out[f"{proj}-image_newline"] = "image_newline"
+    for prefix, layer_ids, _ in _deepseek41_layer_prefixes(maxtext_config, scan_layers):
+      moe_prefix = prefix.replace("params-", "MoEBiasVar-")
+      out[f"{moe_prefix}-mlp-MoeBlock_0-gate-bias_vl"] = (
+          [f"layers.{i}.ffn.gate.bias_vl" for i in layer_ids]
+          if isinstance(layer_ids, list)
+          else f"layers.{layer_ids}.ffn.gate.bias_vl"
+      )
+    if dspark_layers > 0:
+      for s in range(dspark_layers):
+        out[f"MoEBiasVar-dspark_block-stages_{s}-mlp-MoeBlock_0-gate-bias_vl"] = f"mtp.{s}.ffn.gate.bias_vl"
+  return out
+
+
+def DEEPSEEK_V41_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=False, saving_to_hf=False):
+  """Hooks converting single (per layer / per expert) tensors between DeepSeek-V4.1 and MaxText layouts.
+
+  torch Linear weights [out, in] become kernels [in, *out]; `wo_a` [groups * o_lora_rank, d] becomes the grouped
+  kernel [groups, d, o_lora_rank]; the hyper-connection projections [mix, hc * dim] become [hc * dim, mix].
+  """
+  quantized = _deepseek41_is_quantized(config)
+  if quantized and saving_to_hf:
+    raise ValueError(
+        "Saving DeepSeek-V4.1 to the quantized (FP8 / FP4) checkpoint format is not supported: save a bf16 checkpoint"
+        " (an HF config without `quantization_config`)."
+    )
+
+  def to_mt_kernel(x, target_shape):
+    """torch [out, in] -> MaxText [in, *out]; saving: MaxText [in, *out] -> torch [out, in] (target_shape)."""
+    if saving_to_hf:
+      return x.reshape(x.shape[0], -1).T.reshape(target_shape)
+    return x.T.reshape(target_shape)
+
+  def o_a_proj(x, target_shape):
+    if saving_to_hf:  # [g, d, r] -> [g * r, d]
+      return x.transpose(0, 2, 1).reshape(target_shape)
+    groups, _, rank = target_shape
+    return x.reshape(groups, rank, -1).transpose(0, 2, 1)
+
+  def embedding(x, target_shape):
+    return x[: target_shape[0]]
+
+  def logits(x, target_shape):
+    if saving_to_hf:  # [d, vocab] -> [vocab, d]
+      return x.T[: target_shape[0]]
+    return x[: target_shape[1]].T
+
+  mapping = {
+      "params-token_embedder-embedding": embedding,
+      "params-decoder-logits_dense-kernel": logits,
+  }
+  for prefix, _, spec in _deepseek41_layer_prefixes(maxtext_config, scan_layers):
+    attn = f"{prefix}-self_attention"
+    kernels = [
+        f"{prefix}-hc_attn_fn",
+        f"{prefix}-hc_ffn_fn",
+        f"{attn}-wq_a-kernel",
+        f"{attn}-wq_b-kernel",
+        f"{attn}-wkv-kernel",
+        f"{attn}-o_b_proj-kernel",
+        f"{prefix}-mlp-MoeBlock_0-gate-kernel",
+        f"{prefix}-mlp-MoeBlock_0-wi_0",
+        f"{prefix}-mlp-MoeBlock_0-wi_1",
+        f"{prefix}-mlp-MoeBlock_0-wo",
+        f"{prefix}-mlp-shared_experts-wi_0-kernel",
+        f"{prefix}-mlp-shared_experts-wi_1-kernel",
+        f"{prefix}-mlp-shared_experts-wo-kernel",
+    ]
+    if spec.is_kv_source:
+      kernels += [f"{attn}-compressor-wkv-kernel"]
+      if spec.compress_ratio > 1:
+        kernels += [f"{attn}-compressor-wgate-kernel"]
+    if spec.is_index_source:
+      kernels += [f"{attn}-indexer-wq_b-kernel", f"{attn}-indexer-weights_proj-kernel"]
+      if spec.is_kv_source:
+        kernels += [f"{attn}-indexer-wk-kernel"]
+    if spec.has_engram:
+      kernels += [f"{prefix}-engram-wkv-kernel"]
+    for key in kernels:
+      mapping[key] = to_mt_kernel
+    mapping[f"{attn}-o_a_proj-kernel"] = o_a_proj
+    if spec.has_engram:
+      mapping[f"{prefix}-engram-embed"] = (
+          truncate_rows_to_target
+          if saving_to_hf
+          else _check_engram_rows(maxtext_config, spec.layer_id, pad_rows_to_target)
+      )
+
+  if maxtext_config.use_multimodal:
+    enc = "params-vision_encoder-DeepSeek41VisionEncoder_0"
+    proj = "params-vision_encoder-DeepSeek41VisionProjector_0"
+    mm_kernels = [
+        f"{enc}-patch_embed-kernel",
+        f"{proj}-w1-kernel",
+        f"{proj}-w2-kernel",
+    ]
+    for i in range(maxtext_config.num_hidden_layers_for_vit):
+      blk = f"{enc}-blocks_{i}"
+      mm_kernels += [
+          f"{blk}-attn-wqkv-kernel",
+          f"{blk}-attn-wo-kernel",
+          f"{blk}-mlp-w1-kernel",
+          f"{blk}-mlp-w2-kernel",
+      ]
+    for key in mm_kernels:
+      mapping[key] = to_mt_kernel
+
+  dspark_layers = maxtext_config.ds41_dspark_num_layers
+  if dspark_layers > 0:
+    for s in range(dspark_layers):
+      prefix = f"params-dspark_block-stages_{s}"
+      attn = f"{prefix}-self_attention"
+      dspark_kernels = [
+          f"{prefix}-hc_attn_fn",
+          f"{prefix}-hc_ffn_fn",
+          f"{attn}-wq_a-kernel",
+          f"{attn}-wq_b-kernel",
+          f"{attn}-wkv-kernel",
+          f"{attn}-o_b_proj-kernel",
+          f"{prefix}-mlp-MoeBlock_0-gate-kernel",
+          f"{prefix}-mlp-MoeBlock_0-wi_0",
+          f"{prefix}-mlp-MoeBlock_0-wi_1",
+          f"{prefix}-mlp-MoeBlock_0-wo",
+          f"{prefix}-mlp-shared_experts-wi_0-kernel",
+          f"{prefix}-mlp-shared_experts-wi_1-kernel",
+          f"{prefix}-mlp-shared_experts-wo-kernel",
+      ]
+      if s == 0:
+        dspark_kernels.append(f"{prefix}-main_proj-kernel")
+      if s == dspark_layers - 1:
+        dspark_kernels.append(f"{prefix}-confidence_head-proj-kernel")
+      for key in dspark_kernels:
+        mapping[key] = to_mt_kernel
+      mapping[f"{attn}-o_a_proj-kernel"] = o_a_proj
+      if s == dspark_layers - 1:
+        mapping[f"{prefix}-markov_head-embed"] = embedding
+        mapping[f"{prefix}-markov_head-head-kernel"] = logits
+
+  if quantized and not saving_to_hf:
+    # Dequantize first; the sources of these weights are (weight, scale) pairs (see the param mapping).
+    param_map = DEEPSEEK_V41_MAXTEXT_TO_HF_PARAM_MAPPING({"quantization_config": True}, maxtext_config, scan_layers)
+    for key, source in param_map.items():
+      leaf = source
+      while isinstance(leaf, list):
+        leaf = leaf[0]
+      if isinstance(leaf, tuple):
+        hook = mapping.get(key)
+        mapping[key] = [dequantize_block_scaled] + ([hook] if hook is not None else [])
+  return {k: v for k, v in mapping.items() if v is not None}
+
+
 DEEPSEEKV4_MAXTEXT_TO_HF_PARAM_MAPPING = DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_MAPPING
 DEEPSEEKV4_MAXTEXT_TO_HF_PARAM_HOOK_FN = DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN
 
@@ -4954,6 +5648,7 @@ class WAN2_1_HF_TO_MAXTEXT:
       "transformer": "maxtext.m3.models.wan.transformer_wan.WanModel",
       "vae": "maxtext.m3.models.wan.autoencoder_kl_wan.AutoencoderKLWan",
       "text_encoder": "maxtext.m3.models.wan.text_encoder_wan.UMT5EncoderModel",
+      "image_encoder": "maxtext.m3.models.wan.image_encoder_wan.CLIPVisionModel",
   }
   # Transformer params kept in float32 when the rest is cast to `weights_dtype`.
   FP32_PARAM_KEYWORDS = ("norm", "condition_embedder", "scale_shift_table")
@@ -5054,6 +5749,7 @@ class WAN2_1_HF_TO_MAXTEXT:
             f"condition_embedder.image_embedder.{norm}.weight",
         )
         add(f"condition_embedder-image_embedder-{norm}-layer_norm-bias", f"condition_embedder.image_embedder.{norm}.bias")
+      add("condition_embedder-image_embedder-pos_embed", "condition_embedder.image_embedder.pos_embed")  # I2V FLF2V
       add("patch_embedding-kernel", "patch_embedding.weight", conv)
       add("patch_embedding-bias", "patch_embedding.bias")
       add("scale_shift_table", "scale_shift_table")
@@ -5131,8 +5827,549 @@ class WAN2_1_HF_TO_MAXTEXT:
         add(f"{mt}-ffn_norm-scale", f"{hf}.1.layer_norm.weight")
       add("final_norm-scale", "encoder.final_layer_norm.weight")
 
+    elif component == "image_encoder":
+      # HF `CLIPVisionModelWithProjection` (ViT-H/14 in Wan 2.1 I2V).
+      add("embeddings-class_embedding", "vision_model.embeddings.class_embedding")
+      add("embeddings-patch_embedding-kernel", "vision_model.embeddings.patch_embedding.weight", conv)
+      add("embeddings-position_embedding-embedding", "vision_model.embeddings.position_embedding.weight")
+      add("pre_layrnorm-scale", "vision_model.pre_layrnorm.weight")
+      add("pre_layrnorm-bias", "vision_model.pre_layrnorm.bias")
+      for i in range(hf_config["num_hidden_layers"]):
+        mt, hf = f"encoder-layers-{i}", f"vision_model.encoder.layers.{i}"
+        for norm in ("layer_norm1", "layer_norm2"):
+          add(f"{mt}-{norm}-scale", f"{hf}.{norm}.weight")
+          add(f"{mt}-{norm}-bias", f"{hf}.{norm}.bias")
+        for proj in ("q_proj", "k_proj", "v_proj", "out_proj"):
+          add(f"{mt}-self_attn-{proj}-kernel", f"{hf}.self_attn.{proj}.weight", transpose)
+          add(f"{mt}-self_attn-{proj}-bias", f"{hf}.self_attn.{proj}.bias")
+        for fc in ("fc1", "fc2"):
+          add(f"{mt}-mlp-{fc}-kernel", f"{hf}.mlp.{fc}.weight", transpose)
+          add(f"{mt}-mlp-{fc}-bias", f"{hf}.mlp.{fc}.bias")
+      add("post_layernorm-scale", "vision_model.post_layernorm.weight")
+      add("post_layernorm-bias", "vision_model.post_layernorm.bias")
+      add("visual_projection-kernel", "visual_projection.weight", transpose)
+
     else:
       raise ValueError(f"Unknown Wan component: {component}")
+    return mapping, hooks
+
+
+class WAN2_2_S2V_HF_TO_MAXTEXT:
+  """Parameter mapping and hooks for converting `Wan-AI/Wan2.2-S2V-14B` native checkpoints to MaxText.
+
+  `Wan-AI/Wan2.2-S2V-14B` ships native Wan weights rather than a diffusers `model_index.json` layout:
+  root `config.json` + `diffusion_pytorch_model*.safetensors` (`WanModel_S2V`), `Wan2.1_VAE.pth`,
+  `models_t5_umt5-xxl-enc-bf16.pth`, and `wav2vec2-large-xlsr-53-english/model.safetensors`.
+  """
+
+  COMPONENTS = {
+      "transformer": "maxtext.m3.models.wan.transformer_wan_s2v.WanS2VModel",
+      "vae": "maxtext.m3.models.wan.autoencoder_kl_wan.AutoencoderKLWan",
+      "text_encoder": "maxtext.m3.models.wan.text_encoder_wan.UMT5EncoderModel",
+      "audio_encoder": "maxtext.m3.models.wan.audio_encoder_wan.Wav2Vec2Model",
+  }
+  # Layout of each component inside the native `Wan-AI/Wan2.2-S2V-14B` repo (used when `model_index.json` is absent).
+  # Raw `.pth` components pull their architecture config from the corresponding `DiffusionConfig` section in `wan.yml`.
+  NATIVE_COMPONENT_LAYOUT = {
+      "transformer": {"subfolder": "", "config_file": "config.json", "config_section": "transformer"},
+      "vae": {"subfolder": "", "weights_file": "Wan2.1_VAE.pth", "config_section": "autoencoder"},
+      "text_encoder": {
+          "subfolder": "",
+          "weights_file": "models_t5_umt5-xxl-enc-bf16.pth",
+          "config_section": "text_encoder",
+      },
+      "audio_encoder": {"subfolder": "wav2vec2-large-xlsr-53-english", "config_file": "config.json"},
+  }
+  NATIVE_DOWNLOAD_PATTERNS = (
+      "config.json",
+      "diffusion_pytorch_model*.safetensors*",
+      "Wan2.1_VAE.pth",
+      "models_t5_umt5-xxl-enc-bf16.pth",
+      "google/umt5-xxl/*",
+      "wav2vec2-large-xlsr-53-english/config.json",
+      "wav2vec2-large-xlsr-53-english/preprocessor_config.json",
+      "wav2vec2-large-xlsr-53-english/vocab.json",
+      "wav2vec2-large-xlsr-53-english/special_tokens_map.json",
+      "wav2vec2-large-xlsr-53-english/model.safetensors",
+  )
+  FP32_PARAM_KEYWORDS = (
+      "norm",
+      "time_embedder",
+      "time_proj",
+      "scale_shift_table",
+      "causal_audio_encoder",
+  )
+
+  @staticmethod
+  def param_mapping(component, hf_config, scan_layers=False):
+    return WAN2_2_S2V_HF_TO_MAXTEXT._build(component, hf_config, scan_layers)[0]
+
+  @staticmethod
+  def hook_fns(component, hf_config, scan_layers=False):
+    return WAN2_2_S2V_HF_TO_MAXTEXT._build(component, hf_config, scan_layers)[1]
+
+  @staticmethod
+  def param_dtype(component, maxtext_key, weights_dtype):
+    if component != "transformer":
+      return None
+    keep_fp32 = any(k in maxtext_key.lower() for k in WAN2_2_S2V_HF_TO_MAXTEXT.FP32_PARAM_KEYWORDS)
+    return np.dtype(np.float32) if keep_fp32 else np.dtype(weights_dtype)
+
+  @staticmethod
+  def _build(component, hf_config, scan_layers):
+    """Builds `(param_mapping, hook_fns)` for a Wan 2.2 S2V component."""
+    if scan_layers:
+      raise ValueError(
+          "WAN2_2_S2V_HF_TO_MAXTEXT does not support scan_layers=True "
+          "(WanS2VModel uses unscanned blocks because audio injection runs on a subset of layers)."
+      )
+    mapping, hooks = {}, {}
+
+    def transpose(x, target_shape):
+      del target_shape
+      return x.T
+
+    def conv(x, target_shape):
+      del target_shape
+      return np.transpose(x, (*range(2, x.ndim), 1, 0))
+
+    def reshape(x, target_shape):
+      return x.reshape(target_shape)
+
+    def wav2vec2_weight_norm_conv(tensors, target_shape):
+      """Folds PyTorch weight_norm `(weight_g, weight_v)` (dim=2) into a Flax 1D conv kernel `(K, in_c/g, out_c)`."""
+      del target_shape
+      g, v = tensors
+      v_f32 = v.astype(np.float32)
+      norm = np.sqrt(np.sum(v_f32 * v_f32, axis=(0, 1), keepdims=True))
+      w = (g.astype(np.float32) * (v_f32 / np.maximum(norm, 1e-12))).astype(v.dtype)
+      return np.transpose(w, (2, 1, 0))
+
+    def add(maxtext_key, hf_key, hook=None):
+      mapping[maxtext_key] = hf_key
+      if hook is not None:
+        hooks[maxtext_key] = hook
+
+    if component == "transformer":
+      num_layers = hf_config["num_layers"]
+      for i in range(num_layers):
+        for mt_attn, hf_attn in (("attn1", "self_attn"), ("attn2", "cross_attn")):
+          for mt_p, hf_p in (("query", "q"), ("key", "k"), ("value", "v"), ("proj_attn", "o")):
+            add(f"blocks-{i}-{mt_attn}-{mt_p}-kernel", f"blocks.{i}.{hf_attn}.{hf_p}.weight", transpose)
+            add(f"blocks-{i}-{mt_attn}-{mt_p}-bias", f"blocks.{i}.{hf_attn}.{hf_p}.bias")
+          for norm in ("norm_q", "norm_k"):
+            add(f"blocks-{i}-{mt_attn}-{norm}-scale", f"blocks.{i}.{hf_attn}.{norm}.weight")
+        add(f"blocks-{i}-norm2-layer_norm-scale", f"blocks.{i}.norm3.weight")
+        add(f"blocks-{i}-norm2-layer_norm-bias", f"blocks.{i}.norm3.bias")
+        add(f"blocks-{i}-ffn-act_fn-proj-kernel", f"blocks.{i}.ffn.0.weight", transpose)
+        add(f"blocks-{i}-ffn-act_fn-proj-bias", f"blocks.{i}.ffn.0.bias")
+        add(f"blocks-{i}-ffn-proj_out-kernel", f"blocks.{i}.ffn.2.weight", transpose)
+        add(f"blocks-{i}-ffn-proj_out-bias", f"blocks.{i}.ffn.2.bias")
+        add(f"blocks-{i}-adaln_scale_shift_table", f"blocks.{i}.modulation")
+
+      # Patch, pose-condition, time, text, modality mask, and output head.
+      add("patch_embedding-kernel", "patch_embedding.weight", conv)
+      add("patch_embedding-bias", "patch_embedding.bias")
+      add("cond_encoder-kernel", "cond_encoder.weight", conv)
+      add("cond_encoder-bias", "cond_encoder.bias")
+      for mt, hf in (
+          ("time_embedder-linear_1", "time_embedding.0"),
+          ("time_embedder-linear_2", "time_embedding.2"),
+          ("time_proj", "time_projection.1"),
+          ("text_embedder-linear_1", "text_embedding.0"),
+          ("text_embedder-linear_2", "text_embedding.2"),
+          ("proj_out", "head.head"),
+      ):
+        add(f"{mt}-kernel", f"{hf}.weight", transpose)
+        add(f"{mt}-bias", f"{hf}.bias")
+      add("trainable_cond_mask-embedding", "trainable_cond_mask.weight")
+      add("scale_shift_table", "head.modulation")
+
+      # CausalAudioEncoder (note HF checkpoint spelling `casual_audio_encoder`).
+      add("causal_audio_encoder-weights", "casual_audio_encoder.weights")
+      add("causal_audio_encoder-encoder-padding_tokens", "casual_audio_encoder.encoder.padding_tokens")
+      for conv_name in ("conv1_local", "conv1_global", "conv2", "conv3"):
+        add(
+            f"causal_audio_encoder-encoder-{conv_name}-conv-kernel",
+            f"casual_audio_encoder.encoder.{conv_name}.conv.weight",
+            conv,
+        )
+        add(
+            f"causal_audio_encoder-encoder-{conv_name}-conv-bias",
+            f"casual_audio_encoder.encoder.{conv_name}.conv.bias",
+        )
+      add(
+          "causal_audio_encoder-encoder-final_linear-kernel",
+          "casual_audio_encoder.encoder.final_linear.weight",
+          transpose,
+      )
+      add(
+          "causal_audio_encoder-encoder-final_linear-bias",
+          "casual_audio_encoder.encoder.final_linear.bias",
+      )
+
+      # AudioInjector_WAN.
+      num_inject = len(hf_config.get("audio_inject_layers", (0, 4, 8, 12, 16, 20, 24, 27, 30, 33, 36, 39)))
+      for j in range(num_inject):
+        for mt_p, hf_p in (("query", "q"), ("key", "k"), ("value", "v"), ("proj_attn", "o")):
+          add(f"audio_injector-injector-{j}-{mt_p}-kernel", f"audio_injector.injector.{j}.{hf_p}.weight", transpose)
+          add(f"audio_injector-injector-{j}-{mt_p}-bias", f"audio_injector.injector.{j}.{hf_p}.bias")
+        for norm in ("norm_q", "norm_k"):
+          add(f"audio_injector-injector-{j}-{norm}-scale", f"audio_injector.injector.{j}.{norm}.weight")
+        add(
+            f"audio_injector-injector_adain_layers-{j}-linear-kernel",
+            f"audio_injector.injector_adain_layers.{j}.linear.weight",
+            transpose,
+        )
+        add(
+            f"audio_injector-injector_adain_layers-{j}-linear-bias",
+            f"audio_injector.injector_adain_layers.{j}.linear.bias",
+        )
+
+      # FramePackMotioner.
+      for proj_name in ("proj", "proj_2x", "proj_4x"):
+        add(f"frame_packer-{proj_name}-kernel", f"frame_packer.{proj_name}.weight", conv)
+        add(f"frame_packer-{proj_name}-bias", f"frame_packer.{proj_name}.bias")
+
+    elif component == "vae":
+      # Native `Wan2.1_VAE.pth` keys -> `AutoencoderKLWan`.
+      def conv_layer(mt, hf):
+        add(f"{mt}-kernel", f"{hf}.weight", conv)
+        add(f"{mt}-bias", f"{hf}.bias")
+
+      def resnet(mt, hf):
+        add(f"{mt}-norm1-gamma", f"{hf}.residual.0.gamma", reshape)
+        conv_layer(f"{mt}-conv1-conv", f"{hf}.residual.2")
+        add(f"{mt}-norm2-gamma", f"{hf}.residual.3.gamma", reshape)
+        conv_layer(f"{mt}-conv2-conv", f"{hf}.residual.6")
+        conv_layer(f"{mt}-conv_shortcut-conv", f"{hf}.shortcut")
+
+      levels, num_res_blocks = len(hf_config["dim_mult"]), hf_config["num_res_blocks"]
+      idx = 0
+      for level in range(levels):
+        for _ in range(num_res_blocks):
+          resnet(f"encoder-down_blocks-{idx}", f"encoder.downsamples.{idx}")
+          idx += 1
+        if level < levels - 1:
+          conv_layer(f"encoder-down_blocks-{idx}-resample-conv", f"encoder.downsamples.{idx}.resample.1")
+          conv_layer(f"encoder-down_blocks-{idx}-time_conv-conv", f"encoder.downsamples.{idx}.time_conv")
+          idx += 1
+
+      up_idx = 0
+      for level in range(levels):
+        for j in range(num_res_blocks + 1):
+          resnet(f"decoder-up_blocks-{level}-resnets-{j}", f"decoder.upsamples.{up_idx}")
+          up_idx += 1
+        if level < levels - 1:
+          conv_layer(
+              f"decoder-up_blocks-{level}-upsamplers-0-resample-layers-1", f"decoder.upsamples.{up_idx}.resample.1"
+          )
+          conv_layer(f"decoder-up_blocks-{level}-upsamplers-0-time_conv-conv", f"decoder.upsamples.{up_idx}.time_conv")
+          up_idx += 1
+
+      for coder in ("encoder", "decoder"):
+        resnet(f"{coder}-mid_block-resnets-0", f"{coder}.middle.0")
+        resnet(f"{coder}-mid_block-resnets-1", f"{coder}.middle.2")
+        attn_mt, attn_hf = f"{coder}-mid_block-attentions-0", f"{coder}.middle.1"
+        add(f"{attn_mt}-norm-gamma", f"{attn_hf}.norm.gamma", reshape)
+        conv_layer(f"{attn_mt}-to_qkv", f"{attn_hf}.to_qkv")
+        conv_layer(f"{attn_mt}-proj", f"{attn_hf}.proj")
+        conv_layer(f"{coder}-conv_in-conv", f"{coder}.conv1")
+        add(f"{coder}-norm_out-gamma", f"{coder}.head.0.gamma", reshape)
+        conv_layer(f"{coder}-conv_out-conv", f"{coder}.head.2")
+      conv_layer("quant_conv-conv", "conv1")
+      conv_layer("post_quant_conv-conv", "conv2")
+
+    elif component == "text_encoder":
+      # Native `models_t5_umt5-xxl-enc-bf16.pth` keys -> `UMT5EncoderModel`.
+      add("token_embedding-embedding", "token_embedding.weight")
+      for i in range(hf_config["num_layers"]):
+        mt, hf = f"blocks-{i}", f"blocks.{i}"
+        for name, hf_name in (("query", "q"), ("key", "k"), ("value", "v"), ("proj_attn", "o")):
+          add(f"{mt}-attn-{name}-kernel", f"{hf}.attn.{hf_name}.weight", transpose)
+        add(f"{mt}-attn-relative_attention_bias-embedding", f"{hf}.pos_embedding.embedding.weight")
+        add(f"{mt}-attn_norm-scale", f"{hf}.norm1.weight")
+        add(f"{mt}-ffn-wi_0-kernel", f"{hf}.ffn.gate.0.weight", transpose)
+        add(f"{mt}-ffn-wi_1-kernel", f"{hf}.ffn.fc1.weight", transpose)
+        add(f"{mt}-ffn-wo-kernel", f"{hf}.ffn.fc2.weight", transpose)
+        add(f"{mt}-ffn_norm-scale", f"{hf}.norm2.weight")
+      add("final_norm-scale", "norm.weight")
+
+    elif component == "audio_encoder":
+      # HF `Wav2Vec2ForCTC` (`wav2vec2-large-xlsr-53-english/model.safetensors`) -> `Wav2Vec2Model`.
+      num_conv = len(hf_config.get("conv_dim", (512,) * 7))
+      for i in range(num_conv):
+        mt = f"feature_extractor-conv_layers-{i}"
+        hf = f"wav2vec2.feature_extractor.conv_layers.{i}"
+        add(f"{mt}-conv-kernel", f"{hf}.conv.weight", conv)
+        add(f"{mt}-conv-bias", f"{hf}.conv.bias")
+        add(f"{mt}-layer_norm-scale", f"{hf}.layer_norm.weight")
+        add(f"{mt}-layer_norm-bias", f"{hf}.layer_norm.bias")
+      add("feature_projection-layer_norm-scale", "wav2vec2.feature_projection.layer_norm.weight")
+      add("feature_projection-layer_norm-bias", "wav2vec2.feature_projection.layer_norm.bias")
+      add("feature_projection-projection-kernel", "wav2vec2.feature_projection.projection.weight", transpose)
+      add("feature_projection-projection-bias", "wav2vec2.feature_projection.projection.bias")
+      add(
+          "encoder-pos_conv_embed-conv-kernel",
+          (
+              "wav2vec2.encoder.pos_conv_embed.conv.weight_g",
+              "wav2vec2.encoder.pos_conv_embed.conv.weight_v",
+          ),
+          wav2vec2_weight_norm_conv,
+      )
+      add("encoder-pos_conv_embed-conv-bias", "wav2vec2.encoder.pos_conv_embed.conv.bias")
+      add("encoder-layer_norm-scale", "wav2vec2.encoder.layer_norm.weight")
+      add("encoder-layer_norm-bias", "wav2vec2.encoder.layer_norm.bias")
+      for i in range(hf_config["num_hidden_layers"]):
+        mt, hf = f"encoder-layers-{i}", f"wav2vec2.encoder.layers.{i}"
+        for proj in ("q_proj", "k_proj", "v_proj", "out_proj"):
+          add(f"{mt}-attention-{proj}-kernel", f"{hf}.attention.{proj}.weight", transpose)
+          add(f"{mt}-attention-{proj}-bias", f"{hf}.attention.{proj}.bias")
+        add(f"{mt}-layer_norm-scale", f"{hf}.layer_norm.weight")
+        add(f"{mt}-layer_norm-bias", f"{hf}.layer_norm.bias")
+        for fc in ("intermediate_dense", "output_dense"):
+          add(f"{mt}-feed_forward-{fc}-kernel", f"{hf}.feed_forward.{fc}.weight", transpose)
+          add(f"{mt}-feed_forward-{fc}-bias", f"{hf}.feed_forward.{fc}.bias")
+        add(f"{mt}-final_layer_norm-scale", f"{hf}.final_layer_norm.weight")
+        add(f"{mt}-final_layer_norm-bias", f"{hf}.final_layer_norm.bias")
+
+    else:
+      raise ValueError(f"Unknown Wan S2V component: {component}")
+    return mapping, hooks
+
+
+class LINGBOT_VA_HF_TO_MAXTEXT:
+  """Parameter mapping and hooks for converting LingBot-VA (`robbyant/lingbot-va-base`) checkpoints to MaxText."""
+
+  COMPONENTS = {
+      "transformer": "maxtext.m3.models.lingbot_va.transformer_lingbot_va.LingBotVATransformer",
+      "vae": "maxtext.m3.models.wan.autoencoder_kl_wan.AutoencoderKLWan",
+      "text_encoder": "maxtext.m3.models.wan.text_encoder_wan.UMT5EncoderModel",
+  }
+  FP32_PARAM_KEYWORDS = ("norm", "condition_embedder", "scale_shift_table")
+
+  @staticmethod
+  def param_mapping(component, hf_config, scan_layers=False):
+    """Returns `{maxtext_key: hf_key}` for one component."""
+    return LINGBOT_VA_HF_TO_MAXTEXT._build(component, hf_config, scan_layers)[0]
+
+  @staticmethod
+  def hook_fns(component, hf_config, scan_layers=False):
+    """Returns `{maxtext_key: hook(weight, target_shape)}` for one component."""
+    return LINGBOT_VA_HF_TO_MAXTEXT._build(component, hf_config, scan_layers)[1]
+
+  @staticmethod
+  def param_dtype(component, maxtext_key, weights_dtype):
+    """Storage dtype of a converted param: transformer -> `weights_dtype` except FP32_PARAM_KEYWORDS."""
+    if component != "transformer":
+      return None
+    keep_fp32 = any(k in maxtext_key.lower() for k in LINGBOT_VA_HF_TO_MAXTEXT.FP32_PARAM_KEYWORDS)
+    return np.dtype(np.float32) if keep_fp32 else np.dtype(weights_dtype)
+
+  @staticmethod
+  def _build(component, hf_config, scan_layers):
+    """Builds `(param_mapping, hook_fns)` for `component`."""
+    if component in ("vae", "text_encoder"):
+      return (
+          WAN2_1_HF_TO_MAXTEXT.param_mapping(component, hf_config, scan_layers),
+          WAN2_1_HF_TO_MAXTEXT.hook_fns(component, hf_config, scan_layers),
+      )
+    if component != "transformer":
+      raise ValueError(f"Unknown LingBot-VA component: {component}")
+    if scan_layers:
+      raise ValueError("LingBot-VA transformer does not support scan_layers=True.")
+
+    mapping, hooks = {}, {}
+
+    def transpose(x, target_shape):
+      del target_shape
+      return x.T
+
+    def add(maxtext_key, hf_key, hook=None):
+      mapping[maxtext_key] = hf_key
+      if hook is not None:
+        hooks[maxtext_key] = hook
+
+    block = []
+    for attn in ("attn1", "attn2"):
+      for mt, hf in (
+          ("query", "to_q"),
+          ("key", "to_k"),
+          ("value", "to_v"),
+          ("proj_attn", "to_out.0"),
+      ):
+        block += [
+            (f"{attn}-{mt}-kernel", f"{attn}.{hf}.weight", transpose),
+            (f"{attn}-{mt}-bias", f"{attn}.{hf}.bias", None),
+        ]
+      for norm in ("norm_q", "norm_k"):
+        block.append((f"{attn}-{norm}-scale", f"{attn}.{norm}.weight", None))
+    for mt, hf in (("ffn-act_fn-proj", "ffn.net.0.proj"), ("ffn-proj_out", "ffn.net.2")):
+      block += [(f"{mt}-kernel", f"{hf}.weight", transpose), (f"{mt}-bias", f"{hf}.bias", None)]
+    block += [
+        ("norm2-layer_norm-scale", "norm2.weight", None),
+        ("norm2-layer_norm-bias", "norm2.bias", None),
+        ("adaln_scale_shift_table", "scale_shift_table", None),
+    ]
+    num_layers = hf_config["num_layers"]
+    for i in range(num_layers):
+      for mt, hf, hook in block:
+        add(f"blocks-{i}-{mt}", f"blocks.{i}.{hf}", hook)
+
+    linears = [
+        ("patch_embedding_mlp", "patch_embedding_mlp"),
+        ("action_embedder", "action_embedder"),
+        ("proj_out", "proj_out"),
+        ("action_proj_out", "action_proj_out"),
+    ]
+    for prefix in ("condition_embedder", "condition_embedder_action"):
+      linears += [
+          (f"{prefix}-time_embedder-linear_1", f"{prefix}.time_embedder.linear_1"),
+          (f"{prefix}-time_embedder-linear_2", f"{prefix}.time_embedder.linear_2"),
+          (f"{prefix}-time_proj", f"{prefix}.time_proj"),
+      ]
+    # Upstream never calls `condition_embedder_action.text_embedder`, so only map `condition_embedder.text_embedder`.
+    linears += [
+        ("condition_embedder-text_embedder-linear_1", "condition_embedder.text_embedder.linear_1"),
+        ("condition_embedder-text_embedder-linear_2", "condition_embedder.text_embedder.linear_2"),
+    ]
+    for mt, hf in linears:
+      add(f"{mt}-kernel", f"{hf}.weight", transpose)
+      add(f"{mt}-bias", f"{hf}.bias")
+    add("scale_shift_table", "scale_shift_table")
+    return mapping, hooks
+
+
+class LINGBOT_HF_TO_MAXTEXT:  # pylint: disable=invalid-name
+  """Parameter mappings and transform hooks for LingBot-World (`lingbot-world-fast`, `lingbot-world-base-cam`).
+
+  `transformer` / `transformer_2` map native `WanModelFast` safetensors weights to `LingBotModel`;
+  `vae` and `text_encoder` delegate directly to `WAN2_1_HF_TO_MAXTEXT`.
+  """
+
+  COMPONENTS = {
+      "transformer": "maxtext.m3.models.lingbot.transformer_lingbot.LingBotModel",
+      "transformer_2": "maxtext.m3.models.lingbot.transformer_lingbot.LingBotModel",
+      "vae": "maxtext.m3.models.wan.autoencoder_kl_wan.AutoencoderKLWan",
+      "text_encoder": "maxtext.m3.models.wan.text_encoder_wan.UMT5EncoderModel",
+  }
+  FP32_PARAM_KEYWORDS = (
+      "norm",
+      "time_embedder",
+      "time_proj",
+      "modulation",
+      "head-head",
+  )
+
+  @staticmethod
+  def param_mapping(component, hf_config, scan_layers=False):
+    """Returns `{maxtext_key: hf_key | [hf_key per layer]}` for one component."""
+    return LINGBOT_HF_TO_MAXTEXT._build(component, hf_config, scan_layers)[0]
+
+  @staticmethod
+  def hook_fns(component, hf_config, scan_layers=False):
+    """Returns `{maxtext_key: hook(weight, target_shape)}` for one component."""
+    return LINGBOT_HF_TO_MAXTEXT._build(component, hf_config, scan_layers)[1]
+
+  @staticmethod
+  def param_dtype(component, maxtext_key, weights_dtype):
+    """Storage dtype of a converted param: transformer experts -> `weights_dtype` except FP32_PARAM_KEYWORDS."""
+    if component not in ("transformer", "transformer_2"):
+      return None
+    keep_fp32 = any(k in maxtext_key.lower() for k in LINGBOT_HF_TO_MAXTEXT.FP32_PARAM_KEYWORDS)
+    return np.dtype(np.float32) if keep_fp32 else np.dtype(jnp.dtype(weights_dtype))
+
+  @staticmethod
+  def _build(component, hf_config, scan_layers):
+    """Builds `(param_mapping, hook_fns)` for `component`."""
+    cfg = hf_config.to_dict() if hasattr(hf_config, "to_dict") else hf_config
+    if component in ("vae", "text_encoder"):
+      return (
+          WAN2_1_HF_TO_MAXTEXT.param_mapping(component, cfg, scan_layers),
+          WAN2_1_HF_TO_MAXTEXT.hook_fns(component, cfg, scan_layers),
+      )
+    if component not in ("transformer", "transformer_2"):
+      raise ValueError(f"Unsupported LingBot component: {component!r}")
+
+    mapping, hooks = {}, {}
+
+    def transpose(x, target_shape):
+      del target_shape
+      return np.swapaxes(x, 0, 1)
+
+    def conv(x, target_shape):
+      del target_shape
+      if x.ndim < 3:
+        raise ValueError(f"conv hook expects at least 3D kernel, got shape {x.shape}")
+      return np.transpose(x, (*range(2, x.ndim), 1, 0))
+
+    def add(mt_key, hf_key, hook=None):
+      mapping[mt_key] = hf_key
+      if hook is not None:
+        hooks[mt_key] = hook
+
+    # 1. Top-level patch / camera / text / time stems & final head (21 keys).
+    add("patch_embedding-kernel", "patch_embedding.weight", conv)
+    add("patch_embedding-bias", "patch_embedding.bias")
+    add("patch_embedding_wancamctrl-kernel", "patch_embedding_wancamctrl.weight", transpose)
+    add("patch_embedding_wancamctrl-bias", "patch_embedding_wancamctrl.bias")
+    add("c2ws_hidden_states_layer1-kernel", "c2ws_hidden_states_layer1.weight", transpose)
+    add("c2ws_hidden_states_layer1-bias", "c2ws_hidden_states_layer1.bias")
+    add("c2ws_hidden_states_layer2-kernel", "c2ws_hidden_states_layer2.weight", transpose)
+    add("c2ws_hidden_states_layer2-bias", "c2ws_hidden_states_layer2.bias")
+    for mt, hf in (
+        ("condition_embedder-text_embedder-linear_1", "text_embedding.0"),
+        ("condition_embedder-text_embedder-linear_2", "text_embedding.2"),
+        ("condition_embedder-time_embedder-linear_1", "time_embedding.0"),
+        ("condition_embedder-time_embedder-linear_2", "time_embedding.2"),
+        ("condition_embedder-time_proj", "time_projection.1"),
+    ):
+      add(f"{mt}-kernel", f"{hf}.weight", transpose)
+      add(f"{mt}-bias", f"{hf}.bias")
+    add("head-head-kernel", "head.head.weight", transpose)
+    add("head-head-bias", "head.head.bias")
+    add("head-modulation", "head.modulation")
+
+    # 2. Transformer blocks (35 keys per layer -> 1,400 keys for 40 layers, 1,421 total).
+    num_layers = int(cfg.get("num_layers", 40))
+
+    def add_block_linear(mt_prefix, hf_tmpl):
+      if scan_layers:
+        add(f"{mt_prefix}-kernel", [hf_tmpl.format(i=i) + ".weight" for i in range(num_layers)], transpose)
+        add(f"{mt_prefix}-bias", [hf_tmpl.format(i=i) + ".bias" for i in range(num_layers)])
+      else:
+        for i in range(num_layers):
+          add(f"blocks-{i}-{mt_prefix[7:]}-kernel", hf_tmpl.format(i=i) + ".weight", transpose)
+          add(f"blocks-{i}-{mt_prefix[7:]}-bias", hf_tmpl.format(i=i) + ".bias")
+
+    def add_block_param(mt_suffix, hf_tmpl, hook=None):
+      if scan_layers:
+        add(f"blocks-{mt_suffix}", [hf_tmpl.format(i=i) for i in range(num_layers)], hook)
+      else:
+        for i in range(num_layers):
+          add(f"blocks-{i}-{mt_suffix}", hf_tmpl.format(i=i), hook)
+
+    for proj in ("q", "k", "v", "o"):
+      add_block_linear(f"blocks-self_attn-{proj}", f"blocks.{{i}}.self_attn.{proj}")
+      add_block_linear(f"blocks-cross_attn-{proj}", f"blocks.{{i}}.cross_attn.{proj}")
+
+    add_block_param("self_attn-norm_q-scale", "blocks.{i}.self_attn.norm_q.weight")
+    add_block_param("self_attn-norm_k-scale", "blocks.{i}.self_attn.norm_k.weight")
+    add_block_param("cross_attn-norm_q-scale", "blocks.{i}.cross_attn.norm_q.weight")
+    add_block_param("cross_attn-norm_k-scale", "blocks.{i}.cross_attn.norm_k.weight")
+
+    add_block_param("norm3-layer_norm-scale", "blocks.{i}.norm3.weight")
+    add_block_param("norm3-layer_norm-bias", "blocks.{i}.norm3.bias")
+
+    add_block_linear("blocks-ffn-act_fn-proj", "blocks.{i}.ffn.0")
+    add_block_linear("blocks-ffn-proj_out", "blocks.{i}.ffn.2")
+
+    add_block_linear("blocks-cam_injector_layer1", "blocks.{i}.cam_injector_layer1")
+    add_block_linear("blocks-cam_injector_layer2", "blocks.{i}.cam_injector_layer2")
+    add_block_linear("blocks-cam_scale_layer", "blocks.{i}.cam_scale_layer")
+    add_block_linear("blocks-cam_shift_layer", "blocks.{i}.cam_shift_layer")
+
+    add_block_param("modulation", "blocks.{i}.modulation")
     return mapping, hooks
 
 
@@ -5167,7 +6404,7 @@ def _qwen3_8_flash_next_layer_sub_specs(is_qsa: bool):
   """Returns (mt_suffix, hf_suffix, transform_kind) tuples for one Qwen3.8-Flash-Next layer."""
   specs = [
       ("mlp-gate-linear-kernel", "mlp.gate.weight", "transpose"),
-      ("mlp-experts-gate_up_proj", "mlp.experts.gate_up_proj", "experts"),
+      ("mlp-experts-gate_up_proj", "mlp.experts.gate_up_proj", "experts_gate_up"),
       ("mlp-experts-down_proj", "mlp.experts.down_proj", "experts"),
       ("mlp-shared_expert_gate-kernel", "mlp.shared_expert_gate.weight", "transpose"),
   ]
@@ -5252,24 +6489,23 @@ def QWEN3_8_FLASH_NEXT_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_
       ),
   }
 
-  if not scan_layers:
-    for i in range(n_layers):
-      is_qsa = (i % cycle_interval) == (cycle_interval - 1)
-      prefix = f"params-decoder-layers_{i}"
-      for mt_sub, hf_sub, _ in _qwen3_8_flash_next_layer_sub_specs(is_qsa):
-        mapping[f"{prefix}-{mt_sub}"] = f"{text_base}.layers.{i}.{hf_sub}"
-  else:
-    num_cycles = n_layers // cycle_interval
-    for p in range(cycle_interval):
-      is_qsa = p == (cycle_interval - 1)
-      blk = f"qsa_{p}" if is_qsa else f"gdn_{p}"
+  del scan_layers
+  num_cycles = n_layers // cycle_interval
+  for p in range(cycle_interval):
+    is_qsa = p == (cycle_interval - 1)
+    blk = f"qsa_{p}" if is_qsa else f"gdn_{p}"
+    first_prefix = f"params-decoder-first_cycle-{blk}"
+    for mt_sub, hf_sub, _ in _qwen3_8_flash_next_layer_sub_specs(is_qsa):
+      mapping[f"{first_prefix}-{mt_sub}"] = f"{text_base}.layers.{p}.{hf_sub}"
+    if num_cycles > 1:
       prefix = f"params-decoder-cycles-{blk}"
-      layer_indices = [c * cycle_interval + p for c in range(num_cycles)]
+      layer_indices = [c * cycle_interval + p for c in range(1, num_cycles)]
       for mt_sub, hf_sub, _ in _qwen3_8_flash_next_layer_sub_specs(is_qsa):
         mapping[f"{prefix}-{mt_sub}"] = [f"{text_base}.layers.{idx}.{hf_sub}" for idx in layer_indices]
 
   if use_ple_layer:
-    ple_prefix = "params-decoder-ple" if scan_layers else f"params-decoder-layers_{pid}-ple"
+    ple_slot = f"qsa_{pid}" if pid == (cycle_interval - 1) else f"gdn_{pid}"
+    ple_prefix = f"params-decoder-first_cycle-{ple_slot}-ple"
     hf_ple_prefix = f"{text_base}.layers.{pid}.ple"
     mapping[f"{ple_prefix}-conv1d-kernel"] = f"{hf_ple_prefix}.conv1d.weight"
     mapping[f"{ple_prefix}-key_proj-kernel"] = f"{hf_ple_prefix}.key_proj.weight"
@@ -5651,6 +6887,14 @@ def QWEN3_8_FLASH_NEXT_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_
     del target_shape
     return input_tensor.transpose(0, 2, 1)
 
+  def reshape_experts_gate_up(input_tensor, target_shape=None):
+    del target_shape
+    if saving_to_hf:
+      n_exp, h_dim, two, i_dim = input_tensor.shape
+      return input_tensor.reshape(n_exp, h_dim, two * i_dim).transpose(0, 2, 1)
+    n_exp, two_i, h_dim = input_tensor.shape
+    return input_tensor.transpose(0, 2, 1).reshape(n_exp, h_dim, 2, two_i // 2)
+
   def reshape_ple_ngram_shards(weights, target_shape=None):
     del target_shape
     if saving_to_hf:
@@ -5664,6 +6908,7 @@ def QWEN3_8_FLASH_NEXT_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_
       "transpose": reshape_kernel,
       "conv1d": reshape_conv1d,
       "experts": reshape_experts,
+      "experts_gate_up": reshape_experts_gate_up,
   }
 
   hooks = {
@@ -5677,18 +6922,18 @@ def QWEN3_8_FLASH_NEXT_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_
       if kind in kind_to_hook:
         hooks[f"{prefix}-{mt_sub}"] = kind_to_hook[kind]
 
-  if not scan_layers:
-    for i in range(n_layers):
-      is_qsa = (i % cycle_interval) == (cycle_interval - 1)
-      _attach_layer_hooks(f"params-decoder-layers_{i}", is_qsa)
-  else:
-    for p in range(cycle_interval):
-      is_qsa = p == (cycle_interval - 1)
-      blk = f"qsa_{p}" if is_qsa else f"gdn_{p}"
+  del scan_layers
+  num_cycles = n_layers // cycle_interval
+  for p in range(cycle_interval):
+    is_qsa = p == (cycle_interval - 1)
+    blk = f"qsa_{p}" if is_qsa else f"gdn_{p}"
+    _attach_layer_hooks(f"params-decoder-first_cycle-{blk}", is_qsa)
+    if num_cycles > 1:
       _attach_layer_hooks(f"params-decoder-cycles-{blk}", is_qsa)
 
   if use_ple_layer:
-    ple_prefix = "params-decoder-ple" if scan_layers else f"params-decoder-layers_{pid}-ple"
+    ple_slot = f"qsa_{pid}" if pid == (cycle_interval - 1) else f"gdn_{pid}"
+    ple_prefix = f"params-decoder-first_cycle-{ple_slot}-ple"
     hooks[f"{ple_prefix}-conv1d-kernel"] = reshape_conv1d
     hooks[f"{ple_prefix}-key_proj-kernel"] = reshape_kernel
     hooks[f"{ple_prefix}-value_proj-kernel"] = reshape_kernel
@@ -6086,6 +7331,188 @@ def KIMI_K3_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=Fals
   return _kimi_k3_restack_scanned(hooks, layout, _kimi_k3_same_hook)
 
 
+def _muse_spark_scan_layout(n_layers: int, cycle: int, first_num_dense: int, num_experts: int, scan_layers: bool):
+  """Computes `(num_prefix, num_blocks)` matching `muse_spark.scan_layout`."""
+  if not scan_layers or num_experts <= 1 or cycle <= 0:
+    return n_layers, 0
+  align = n_layers % cycle
+  if first_num_dense <= align:
+    num_prefix = align
+  else:
+    extra = first_num_dense - align
+    num_prefix = align + ((extra + cycle - 1) // cycle) * cycle
+  num_prefix = min(n_layers, num_prefix)
+  num_blocks = (n_layers - num_prefix) // cycle
+  return num_prefix, num_blocks
+
+
+def MUSE_SPARK_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers=False):
+  """Maps MaxText parameter keys to HuggingFace safetensors keys for meta-models/Muse-Spark-Open-816B-A42B."""
+
+  def _get(cfg, key, default=None):
+    if isinstance(cfg, dict):
+      return cfg.get(key, default)
+    return getattr(cfg, key, default)
+
+  tcfg = _get(config, "text_config", config)
+  n_layers = int(
+      getattr(maxtext_config, "num_decoder_layers", None)
+      or getattr(maxtext_config, "base_num_decoder_layers", None)
+      or _get(tcfg, "num_hidden_layers", 62)
+  )
+  first_num_dense = int(getattr(maxtext_config, "first_num_dense_layers", 0) or 0)
+  cycle = int(getattr(maxtext_config, "inhomogeneous_layer_cycle_interval", 4) or 4)
+  num_experts = int(getattr(maxtext_config, "num_experts", _get(tcfg, "num_local_experts", 256)))
+
+  mapping = {
+      "params-token_embedder-embedding": "model.language_model.embed_tokens.weight",
+      "params-decoder-decoder_norm-scale": "model.language_model.norm.weight",
+      "params-decoder-logits_dense-kernel": "lm_head.weight",
+  }
+
+  def _add_layer(prefix: str, get_hf_key, is_moe: bool):
+    mapping[f"{prefix}-input_layernorm-scale"] = get_hf_key("input_layernorm.weight")
+    mapping[f"{prefix}-self_attention-query-kernel"] = get_hf_key("self_attn.q_proj.weight")
+    mapping[f"{prefix}-self_attention-key-kernel"] = get_hf_key("self_attn.k_proj.weight")
+    mapping[f"{prefix}-self_attention-value-kernel"] = get_hf_key("self_attn.v_proj.weight")
+    mapping[f"{prefix}-self_attention-gate_proj-kernel"] = get_hf_key("self_attn.gate_proj.weight")
+    mapping[f"{prefix}-self_attention-out-kernel"] = get_hf_key("self_attn.o_proj.weight")
+    mapping[f"{prefix}-post_attention_residual_gate-gate"] = get_hf_key("post_attention_residual_gate.gate")
+    mapping[f"{prefix}-pre_feedforward_layernorm-scale"] = get_hf_key("pre_feedforward_layernorm.weight")
+    mapping[f"{prefix}-post_feedforward_layernorm-scale"] = get_hf_key("post_feedforward_layernorm.weight")
+    mapping[f"{prefix}-post_feedforward_residual_gate-gate"] = get_hf_key("post_feedforward_residual_gate.gate")
+
+    if is_moe:
+      mapping[f"{prefix}-moe_block-gate-kernel"] = get_hf_key("mlp.gate.weight")
+      mapping[f"{prefix.replace('params-', 'MoEBiasVar-')}-moe_block-gate-bias"] = get_hf_key(
+          "mlp.gate.e_score_correction_bias"
+      )
+      mapping[f"{prefix}-moe_block-pre_expert_proj-kernel"] = get_hf_key("mlp.pre_expert_proj.weight")
+      mapping[f"{prefix}-moe_block-pre_expert_norm-scale"] = get_hf_key("mlp.pre_expert_norm.weight")
+      mapping[(f"{prefix}-moe_block-wi_0", f"{prefix}-moe_block-wi_1")] = get_hf_key("mlp.experts.gate_up_proj")
+      mapping[f"{prefix}-moe_block-wo"] = get_hf_key("mlp.experts.down_proj")
+      mapping[f"{prefix}-moe_block-post_expert_norm-scale"] = get_hf_key("mlp.experts.post_expert_norm.weight")
+      mapping[f"{prefix}-moe_block-post_expert_proj-kernel"] = get_hf_key("mlp.post_expert_proj.weight")
+    else:
+      mapping[f"{prefix}-mlp-wi_0-kernel"] = get_hf_key("mlp.gate_proj.weight")
+      mapping[f"{prefix}-mlp-wi_1-kernel"] = get_hf_key("mlp.up_proj.weight")
+      mapping[f"{prefix}-mlp-wo-kernel"] = get_hf_key("mlp.down_proj.weight")
+
+  def _make_unrolled_hf_key_fn(layer_idx: int):
+    return lambda target: f"model.language_model.layers.{layer_idx}.{target}"
+
+  def _make_scanned_hf_key_fn(layer_indices):
+    return lambda target: [f"model.language_model.layers.{idx}.{target}" for idx in layer_indices]
+
+  num_prefix, num_blocks = _muse_spark_scan_layout(n_layers, cycle, first_num_dense, num_experts, scan_layers)
+
+  if not scan_layers or num_blocks == 0:
+    for i in range(n_layers):
+      _add_layer(
+          f"params-decoder-layers_{i}",
+          _make_unrolled_hf_key_fn(i),
+          is_moe=(num_experts > 1 and i >= first_num_dense),
+      )
+  else:
+    for i in range(num_prefix):
+      _add_layer(
+          f"params-decoder-layers_{i}",
+          _make_unrolled_hf_key_fn(i),
+          is_moe=(num_experts > 1 and i >= first_num_dense),
+      )
+    for j in range(cycle):
+      block_indices = [num_prefix + b * cycle + j for b in range(num_blocks)]
+      _add_layer(
+          f"params-decoder-scanned_blocks-layers_{j}",
+          _make_scanned_hf_key_fn(block_indices),
+          is_moe=True,
+      )
+
+  return mapping
+
+
+def MUSE_SPARK_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=False, saving_to_hf=False):
+  """Parameter transformation hooks for meta-models/Muse-Spark-Open-816B-A42B."""
+
+  def _get(cfg, key, default=None):
+    if isinstance(cfg, dict):
+      return cfg.get(key, default)
+    return getattr(cfg, key, default)
+
+  tcfg = _get(config, "text_config", config)
+  n_layers = int(
+      getattr(maxtext_config, "num_decoder_layers", None)
+      or getattr(maxtext_config, "base_num_decoder_layers", None)
+      or _get(tcfg, "num_hidden_layers", 62)
+  )
+  first_num_dense = int(getattr(maxtext_config, "first_num_dense_layers", 0) or 0)
+  cycle = int(getattr(maxtext_config, "inhomogeneous_layer_cycle_interval", 4) or 4)
+  num_experts = int(getattr(maxtext_config, "num_experts", _get(tcfg, "num_local_experts", 256)))
+
+  def reshape_kernel(input_tensor, target_shape=None):
+    if saving_to_hf:
+      if target_shape is not None:
+        return input_tensor.reshape(tuple(reversed(target_shape))).T
+      return input_tensor.T
+    return input_tensor.T.reshape(target_shape) if target_shape is not None else input_tensor.T
+
+  def transpose_expert(input_tensor, target_shape=None):
+    del target_shape
+    return jnp.swapaxes(input_tensor, -1, -2) if isinstance(input_tensor, jax.Array) else input_tensor.swapaxes(-1, -2)
+
+  def process_wi_0_wi_1(input_tensor, target_shape=None):
+    del target_shape
+    if saving_to_hf:
+      wi_0, wi_1 = (jnp.asarray(t) for t in input_tensor)
+      gate_up = jnp.concatenate([wi_0, wi_1], axis=-1)
+      return jnp.swapaxes(gate_up, -1, -2)
+    leading = input_tensor.shape[:-2]
+    half_m = input_tensor.shape[-2] // 2
+    k = input_tensor.shape[-1]
+    reshaped = input_tensor.reshape(*leading, 2, half_m, k)
+    perm = tuple(range(len(leading))) + (len(leading) + 2, len(leading) + 1, len(leading))
+    return reshaped.transpose(perm)
+
+  hooks = {
+      "params-decoder-logits_dense-kernel": reshape_kernel,
+  }
+
+  def _attach_layer_hooks(prefix: str, is_moe: bool):
+    for k in ("query", "key", "value", "gate_proj", "out"):
+      hooks[f"{prefix}-self_attention-{k}-kernel"] = reshape_kernel
+    if is_moe:
+      hooks[f"{prefix}-moe_block-gate-kernel"] = reshape_kernel
+      hooks[f"{prefix}-moe_block-pre_expert_proj-kernel"] = reshape_kernel
+      hooks[(f"{prefix}-moe_block-wi_0", f"{prefix}-moe_block-wi_1")] = process_wi_0_wi_1
+      hooks[f"{prefix}-moe_block-wo"] = transpose_expert
+      hooks[f"{prefix}-moe_block-post_expert_proj-kernel"] = reshape_kernel
+    else:
+      for k in ("wi_0", "wi_1", "wo"):
+        hooks[f"{prefix}-mlp-{k}-kernel"] = reshape_kernel
+
+  num_prefix, num_blocks = _muse_spark_scan_layout(n_layers, cycle, first_num_dense, num_experts, scan_layers)
+
+  if not scan_layers or num_blocks == 0:
+    for i in range(n_layers):
+      _attach_layer_hooks(
+          f"params-decoder-layers_{i}",
+          is_moe=(num_experts > 1 and i >= first_num_dense),
+      )
+  else:
+    for i in range(num_prefix):
+      _attach_layer_hooks(
+          f"params-decoder-layers_{i}",
+          is_moe=(num_experts > 1 and i >= first_num_dense),
+      )
+    for j in range(cycle):
+      _attach_layer_hooks(
+          f"params-decoder-scanned_blocks-layers_{j}",
+          is_moe=True,
+      )
+
+  return hooks
+
+
 PARAM_MAPPING = {
     "kimi-k3": KIMI_K3_MAXTEXT_TO_HF_PARAM_MAPPING,
     "gemma2-2b": GEMMA2_MAXTEXT_TO_HF_PARAM_MAPPING,
@@ -6094,6 +7521,7 @@ PARAM_MAPPING = {
     "gemma3-4b": GEMMA3_MAXTEXT_TO_HF_PARAM_MAPPING,
     "gemma3-12b": GEMMA3_MAXTEXT_TO_HF_PARAM_MAPPING,
     "gemma3-27b": GEMMA3_MAXTEXT_TO_HF_PARAM_MAPPING,
+    "gemma4-12b": GEMMA4_MAXTEXT_TO_HF_PARAM_MAPPING,
     "gemma4-26b": GEMMA4_MAXTEXT_TO_HF_PARAM_MAPPING,
     "gemma4-31b": GEMMA4_MAXTEXT_TO_HF_PARAM_MAPPING,
     "gemma4-e2b": GEMMA4_SMALL_MAXTEXT_TO_HF_PARAM_MAPPING,
@@ -6132,12 +7560,15 @@ PARAM_MAPPING = {
     "deepseek4-1600b": DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_MAPPING,
     "glm5.1-744b": GLM_MAXTEXT_TO_HF_PARAM_MAPPING,
     "glm5.2-744b": GLM_MAXTEXT_TO_HF_PARAM_MAPPING,
+    "deepseek4.1-flash": DEEPSEEK_V41_MAXTEXT_TO_HF_PARAM_MAPPING,
+    "deepseek4.1-flash-mini": DEEPSEEK_V41_MAXTEXT_TO_HF_PARAM_MAPPING,
     "gpt-oss-20b": GPT_OSS_MAXTEXT_TO_HF_PARAM_MAPPING,
     "gpt-oss-120b": GPT_OSS_MAXTEXT_TO_HF_PARAM_MAPPING,
     "qwen3-omni-30b-a3b": QWEN3_OMNI_MOE_MAXTEXT_TO_HF_PARAM_MAPPING,
     "qwen3-next-80b-a3b": QWEN3_NEXT_MAXTEXT_TO_HF_PARAM_MAPPING,
     "qwen3.8-flash-next": QWEN3_8_FLASH_NEXT_MAXTEXT_TO_HF_PARAM_MAPPING,
     "qwen3.8-flash-next-mini": QWEN3_8_FLASH_NEXT_MAXTEXT_TO_HF_PARAM_MAPPING,
+    "qwen4-35b-a3b": QWEN3_8_FLASH_NEXT_MAXTEXT_TO_HF_PARAM_MAPPING,
     "qwen3.5-397b-a17b": QWEN3_5_MAXTEXT_TO_HF_PARAM_MAPPING,
     "qwen3.5-397b-a17b-fp8": QWEN3_5_MAXTEXT_TO_HF_PARAM_MAPPING,
     "qwen3.5-35b-a3b": QWEN3_5_MAXTEXT_TO_HF_PARAM_MAPPING,
@@ -6154,6 +7585,7 @@ PARAM_MAPPING = {
     "ming-3.0-audio-tiny": MING_MAXTEXT_TO_HF_PARAM_MAPPING,
     "ming-3.0-audio-tiny-talker": MING_TALKER_MAXTEXT_TO_HF_PARAM_MAPPING,
     "granite-3.0-1b-a400m": checkpoint_mappings_granitemoe.GRANITEMOE_MAXTEXT_TO_HF_PARAM_MAPPING,
+    "muse-spark-816b-a42b": MUSE_SPARK_MAXTEXT_TO_HF_PARAM_MAPPING,
 }
 
 # {maxtext model name: {maxtext weight name: bi-directional transform}}
@@ -6165,6 +7597,7 @@ HOOK_FNS = {
     "gemma3-4b": GEMMA3_MAXTEXT_TO_HF_PARAM_HOOK_FN,
     "gemma3-12b": GEMMA3_MAXTEXT_TO_HF_PARAM_HOOK_FN,
     "gemma3-27b": GEMMA3_MAXTEXT_TO_HF_PARAM_HOOK_FN,
+    "gemma4-12b": GEMMA4_MAXTEXT_TO_HF_PARAM_HOOK_FN,
     "gemma4-26b": GEMMA4_MAXTEXT_TO_HF_PARAM_HOOK_FN,
     "gemma4-31b": GEMMA4_MAXTEXT_TO_HF_PARAM_HOOK_FN,
     "gemma4-e2b": GEMMA4_SMALL_MAXTEXT_TO_HF_PARAM_HOOK_FN,
@@ -6204,6 +7637,8 @@ HOOK_FNS = {
     "deepseek4-1600b": DEEPSEEK_V4_MAXTEXT_TO_HF_PARAM_HOOK_FN,
     "glm5.1-744b": GLM_MAXTEXT_TO_HF_PARAM_HOOK_FN,
     "glm5.2-744b": GLM_MAXTEXT_TO_HF_PARAM_HOOK_FN,
+    "deepseek4.1-flash": DEEPSEEK_V41_MAXTEXT_TO_HF_PARAM_HOOK_FN,
+    "deepseek4.1-flash-mini": DEEPSEEK_V41_MAXTEXT_TO_HF_PARAM_HOOK_FN,
     "gpt-oss-20b": GPT_OSS_TO_HF_PARAM_HOOK_FN,
     "gpt-oss-120b": GPT_OSS_TO_HF_PARAM_HOOK_FN,
     "qwen3-omni-30b-a3b": QWEN3_OMNI_MOE_MAXTEXT_TO_HF_PARAM_HOOK_FN,
@@ -6217,6 +7652,7 @@ HOOK_FNS = {
     "qwen3.8-2.4t-a95b": QWEN3_8_MAXTEXT_TO_HF_PARAM_HOOK_FN,
     "qwen3.8-flash-next": QWEN3_8_FLASH_NEXT_MAXTEXT_TO_HF_PARAM_HOOK_FN,
     "qwen3.8-flash-next-mini": QWEN3_8_FLASH_NEXT_MAXTEXT_TO_HF_PARAM_HOOK_FN,
+    "qwen4-35b-a3b": QWEN3_8_FLASH_NEXT_MAXTEXT_TO_HF_PARAM_HOOK_FN,
     "mixtral-8x7b": MIXTRAL_MAXTEXT_TO_HF_PARAM_HOOK_FN,
     "mixtral-8x22b": MIXTRAL_MAXTEXT_TO_HF_PARAM_HOOK_FN,
     "olmo3-7b": OLMO3_MAXTEXT_TO_HF_PARAM_HOOK_FN,
@@ -6226,6 +7662,7 @@ HOOK_FNS = {
     "ming-3.0-audio-tiny": MING_MAXTEXT_TO_HF_PARAM_HOOK_FN,
     "ming-3.0-audio-tiny-talker": MING_TALKER_MAXTEXT_TO_HF_PARAM_HOOK_FN,
     "granite-3.0-1b-a400m": checkpoint_mappings_granitemoe.GRANITEMOE_MAXTEXT_TO_HF_PARAM_HOOK_FN,
+    "muse-spark-816b-a42b": MUSE_SPARK_MAXTEXT_TO_HF_PARAM_HOOK_FN,
 }
 
 VLLM_HOOK_FNS = {
@@ -6239,4 +7676,6 @@ VLLM_HOOK_FNS = {
 DIFFUSERS_PARAM_MAPPING = {
     "wan2.1": WAN2_1_HF_TO_MAXTEXT,
     "wan2.2": WAN2_1_HF_TO_MAXTEXT,
+    "wan2.2-s2v": WAN2_2_S2V_HF_TO_MAXTEXT,
+    "lingbot-va": LINGBOT_VA_HF_TO_MAXTEXT,
 }

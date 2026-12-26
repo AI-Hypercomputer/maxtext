@@ -31,6 +31,10 @@ normalization_layer_epsilon: 1.0e-6
 
 # --- V4 Specific Architectural Keys ---
 decoder_block: "deepseek4"
+# Packed sequences are not supported on the XLA path (unaligned document offsets
+# shift compression blocks and RoPE positions); GPU use_te_dsa=true runs must
+# pass override_model_config=true packing=true to enable packing.
+packing: false
 mhc_expansion_rate: 4
 first_num_hash_layers: 3
 indexer_head_dim: 128

@@ -20,7 +20,7 @@
 #   [COMPILE_TOPOLOGY=tpu7x-512] [EXTRA_MAXTEXT_FLAGS=... REPLACE_MAXTEXT_FLAGS=... LIBTPU_EXTRA=... LIBTPU_DROP=...
 #   COMPUTE_LOGPS_CHUNK_SIZE=...] [LOG=<file>] bash run_trainer_compile.sh [extra MaxText key=value ...]
 #
-# LAUNCH_RENDER is the `--dry-run` output of a Tunix dist_rl launch; TUNIX_ROOT (default: the installed tunix
+# LAUNCH_RENDER is the `--dry-run` output of a Tunix distributed RL launch; TUNIX_ROOT (default: the installed tunix
 # package's checkout) holds its relative override_config_file= paths.
 
 set -euo pipefail
@@ -80,7 +80,7 @@ fi
   float32_gate_logits=True float32_logits=True ${_extra_flags[@]+"${_extra_flags[@]}"} \
   "compile_topology=$COMPILE_TOPOLOGY" compile_topology_num_slices=1 loss=grpo \
   "grpo_config=$_grpo" "logps_chunk_size=${LOGPS_CHUNK_SIZE:-512}" \
-  "max_seq_token_per_tpu=$MAX_SEQ_TOKEN_PER_TPU" \
+  "max_seq_tokens_per_device=$MAX_SEQ_TOKENS_PER_DEVICE" \
   "max_segments_per_packed_row=$MAX_SEGMENTS_PER_PACKED_ROW" \
   "router_replay=$ROUTER_REPLAY" \
   "max_prefill_predict_length=$MAX_PREFILL_PREDICT_LENGTH" \

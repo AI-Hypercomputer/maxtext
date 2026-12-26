@@ -140,7 +140,7 @@ jobs:
         id: 'mint_identity_token'
         if: |-
           ${{ vars.APP_ID }}
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: '${{ vars.APP_ID }}'
           private-key: '${{ secrets.APP_PRIVATE_KEY }}'
@@ -188,6 +188,8 @@ jobs:
       - name: 'Acknowledge request'
         # Reviews on push are silent until they post a review: most pushes are
         # debounced or skipped, so an acknowledgement would only add noise.
+        # Best effort: if the comment fails (e.g., a transient GitHub API
+        # error), the request still runs instead of being skipped.
         if: |-
           ${{ github.event.action != 'synchronize' }}
         env:
@@ -203,9 +205,11 @@ jobs:
           if [[ "${AUTOMATIC}" == "true" ]]; then
             MESSAGE="${AUTOMATIC_MESSAGE}"
           fi
-          gh issue comment "${ISSUE_NUMBER}" \
+          if ! gh issue comment "${ISSUE_NUMBER}" \
             --body "${MESSAGE}" \
-            --repo "${REPOSITORY}"
+            --repo "${REPOSITORY}"; then
+            echo "::warning::Could not post the acknowledgement comment; the request still runs."
+          fi
 
   debounce:
     # Debounces reviews on push: each push restarts the wait and cancels the
@@ -311,7 +315,7 @@ jobs:
         id: 'mint_identity_token'
         if: |-
           ${{ vars.APP_ID }}
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: '${{ vars.APP_ID }}'
           private-key: '${{ secrets.APP_PRIVATE_KEY }}'

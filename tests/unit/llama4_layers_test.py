@@ -656,7 +656,7 @@ class Llama4VisionAttentionTest(unittest.TestCase):
         num_kv_heads=self.cfg.num_attention_heads_for_vit,
         head_dim=self.cfg.hidden_size_for_vit // self.cfg.num_attention_heads_for_vit,
         max_target_length=self.seq_len_for_vit,
-        attention_kernel="dot_product",  # TODO aireenmei: support flash attention
+        attention_kernel="dot_product",  # TODO: support flash attention
         inputs_q_shape=lnx.shape,
         inputs_kv_shape=lnx.shape,
         float32_qk_product=self.cfg.float32_qk_product,

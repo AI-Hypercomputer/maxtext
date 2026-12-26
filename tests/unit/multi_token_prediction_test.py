@@ -23,9 +23,9 @@ from absl import logging as absl_logging
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
-from jax.sharding import Mesh
+from jax.sharding import Mesh, NamedSharding
 from flax import nnx
+from flax.linen import partitioning as nn_partitioning
 
 from maxtext.configs import pyconfig
 from maxtext.layers import multi_token_prediction  # The class under test
@@ -34,6 +34,7 @@ from maxtext.layers import mhc
 from maxtext.layers import quantizations
 from maxtext.common.common_types import MODEL_MODE_TRAIN
 from maxtext.common.common_types import Config
+from maxtext.common.common_types import ShardMode
 from maxtext.layers.nnx_decoders import NNXDecoderLayer
 from maxtext.models import models
 from maxtext.trainers.pre_train import train as pre_train
@@ -41,6 +42,7 @@ from maxtext.utils import max_logging
 from maxtext.utils import max_utils
 from maxtext.utils import maxtext_utils
 from maxtext.utils import model_creation_utils
+from maxtext.utils import sharding
 
 from tests.utils.test_helpers import get_test_config_path
 
@@ -116,7 +118,7 @@ class MultiTokenPredictionLayerTest(unittest.TestCase):
         expected_output_shape,
         f"Expected output shape {expected_output_shape}, but got {output_hidden_state.shape}",
     )
-    # TODO(@parambole) to check the fixed inputs in the unit test with expected values
+    # TODO: to check the fixed inputs in the unit test with expected values
     # Check dtype
     self.assertEqual(
         output_hidden_state.dtype,
@@ -688,7 +690,7 @@ class MaybeQuantizeModelMTPTest(unittest.TestCase):
   """Qwix must forward dummy decoder targets so the MTP block's roll does not see None."""
 
   def _build(self, mtp_num_layers):
-    """Builds a tiny pure-NNX model with qwix int8 quantization configured."""
+    """Builds a tiny pure-NNX model with eager-init qwix quantization configured."""
     cfg = pyconfig.initialize(
         [None, get_test_config_path()],
         run_name="maybe_quantize_model_mtp_test",
@@ -703,7 +705,7 @@ class MaybeQuantizeModelMTPTest(unittest.TestCase):
         max_target_length=16,
         vocab_size=32,
         use_qwix_quantization=True,
-        quantization="int8",
+        quantization="fp8_full",
         enable_dropout=False,
     )
     mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
@@ -718,16 +720,27 @@ class MaybeQuantizeModelMTPTest(unittest.TestCase):
     TypeError during tracing.
     """
     cfg, mesh, model = self._build(mtp_num_layers=1)
-    with mesh:
+    with (
+        mesh,
+        mock.patch.object(_TransformerWithMTP, "__call__", autospec=True, wraps=_TransformerWithMTP.__call__) as spy,
+    ):
       quantized = quantizations.maybe_quantize_model(model, cfg)
     self.assertIsNotNone(quantized)
+    self.assertEqual(spy.call_count, 1)
+    self.assertIsNotNone(spy.call_args.kwargs.get("decoder_target_tokens"))
+    self.assertIsNotNone(spy.call_args.kwargs.get("decoder_target_mask"))
 
   def test_quantize_without_mtp_still_works(self):
     """The mtp_num_layers=0 path (no dummy targets needed) must remain unaffected."""
     cfg, mesh, model = self._build(mtp_num_layers=0)
-    with mesh:
+    with (
+        mesh,
+        mock.patch.object(_TransformerWithMTP, "__call__", autospec=True, wraps=_TransformerWithMTP.__call__) as spy,
+    ):
       quantized = quantizations.maybe_quantize_model(model, cfg)
     self.assertIsNotNone(quantized)
+    self.assertEqual(spy.call_count, 1)
+    self.assertNotIn("decoder_target_tokens", spy.call_args.kwargs)
 
 
 class MTPNormMainHiddenStateTest(unittest.TestCase):
@@ -1204,7 +1217,6 @@ class CrossEntropyWithIntegerLabelsTest(unittest.TestCase):
     np.testing.assert_allclose(actual_grad, expected_grad, rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.tpu_only
 class MTPReuseInputEmbeddingTest(unittest.TestCase):
   """mtp_reuse_input_embedding on the full Transformer.
 
@@ -1234,37 +1246,47 @@ class MTPReuseInputEmbeddingTest(unittest.TestCase):
         dtype="float32",
         **flags,
     )
-    mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
-    model = models.Transformer(cfg, mesh, quant=None, rngs=nnx.Rngs(params=0, dropout=0))
-    batch, seq = jax.device_count(), cfg.max_target_length
-    k1, k2 = jax.random.split(jax.random.PRNGKey(7))
-    # Token 0 in the inputs too, so a rolled-in id 0 is not the only use of row 0.
-    inputs = jax.random.randint(k1, (batch, seq), 0, cfg.vocab_size)
-    segments = jnp.ones((batch, seq), dtype=jnp.int32)
-    positions = jnp.broadcast_to(jnp.arange(seq, dtype=jnp.int32), (batch, seq))
-    data = {
-        "inputs": inputs,
-        "inputs_position": positions,
-        "inputs_segmentation": segments,
-        "targets": jax.random.randint(k2, (batch, seq), 0, cfg.vocab_size),
-        "targets_segmentation": segments,
-    }
-    graphdef, params, rest = nnx.split(model, nnx.Param, ...)
+    mesh = maxtext_utils.get_mesh_from_config(cfg)
+    with nn_partitioning.axis_rules(cfg.logical_axis_rules), jax.set_mesh(mesh):
+      model = models.Transformer(cfg, mesh, quant=None, rngs=nnx.Rngs(params=0, dropout=0))
+      batch, seq = jax.device_count(), cfg.max_target_length
+      k1, k2 = jax.random.split(jax.random.PRNGKey(7))
+      # Token 0 in the inputs too, so a rolled-in id 0 is not the only use of row 0.
+      inputs = jax.random.randint(k1, (batch, seq), 0, cfg.vocab_size)
+      segments = jnp.ones((batch, seq), dtype=jnp.int32)
+      positions = jnp.broadcast_to(jnp.arange(seq, dtype=jnp.int32), (batch, seq))
+      data = {
+          "inputs": inputs,
+          "inputs_position": positions,
+          "inputs_segmentation": segments,
+          "targets": jax.random.randint(k2, (batch, seq), 0, cfg.vocab_size),
+          "targets_segmentation": segments,
+      }
+      if cfg.shard_mode == ShardMode.EXPLICIT:
+        batch_pspec = sharding.logical_to_mesh_axes(
+            ("activation_batch", "activation_length"), mesh, rules=cfg.logical_axis_rules
+        )
+        data_sharding = NamedSharding(mesh, batch_pspec)
+        data = {k: jax.device_put(v, data_sharding) for k, v in data.items()}
+        graphdef_all, state_all = nnx.split(model)
+        state_all = jax.tree.map(jax.device_put, state_all, sharding.nnx_construct_named_sharding(state_all, mesh))
+        model = nnx.merge(graphdef_all, state_all)
+      graphdef, params, rest = nnx.split(model, nnx.Param, ...)
 
-    def loss(p):
-      loss_value, aux = pre_train.loss_fn(nnx.merge(graphdef, p, rest), cfg, data, None, None, is_train=True)
-      return loss_value, aux["mtp_loss"]
+      def loss(p):
+        loss_value, aux = pre_train.loss_fn(nnx.merge(graphdef, p, rest), cfg, data, None, None, is_train=True)
+        return loss_value, aux["mtp_loss"]
 
-    embed_calls = 0
-    real_embed = embeddings.Embed.__call__
+      embed_calls = 0
+      real_embed = embeddings.Embed.__call__
 
-    def count_embed(*args, **kwargs):
-      nonlocal embed_calls
-      embed_calls += 1
-      return real_embed(*args, **kwargs)
+      def count_embed(*args, **kwargs):
+        nonlocal embed_calls
+        embed_calls += 1
+        return real_embed(*args, **kwargs)
 
-    with mock.patch.object(embeddings.Embed, "__call__", count_embed):
-      (loss_value, mtp_loss), grads = jax.value_and_grad(loss, has_aux=True)(params)
+      with mock.patch.object(embeddings.Embed, "__call__", count_embed):
+        (loss_value, mtp_loss), grads = jax.value_and_grad(loss, has_aux=True)(params)
     self.assertGreater(float(mtp_loss), 0.0)
     flat = {jax.tree_util.keystr(k): np.asarray(v) for k, v in jax.tree_util.tree_leaves_with_path(grads)}
     return np.asarray(loss_value), np.asarray(mtp_loss), flat, embed_calls
@@ -1291,6 +1313,26 @@ class MTPReuseInputEmbeddingTest(unittest.TestCase):
 
   def test_reuse_input_embedding(self):
     self.assertEqual(self._check(), (2, 1))
+
+  def test_reuse_input_embedding_explicit_sharding(self):
+    sharding_kwargs = {
+        "shard_mode": "explicit",
+        "ici_data_parallelism": 1,
+        "ici_fsdp_parallelism": -1,
+        "override_logical_axis_rules": True,
+        "logical_axis_rules": [
+            ["activation_batch", ["fsdp"]],
+            ["activation_embed_and_logits_batch", ["fsdp"]],
+            ["embed_vocab", ["fsdp"]],
+            ["embed", ["fsdp"]],
+        ],
+    }
+    ref_loss, ref_mtp, ref_grads, ref_embeds = self._run(**sharding_kwargs)
+    loss, mtp, grads, embeds = self._run(mtp_reuse_input_embedding=True, **sharding_kwargs)
+    self.assertEqual((ref_embeds, embeds), (2, 1))
+    np.testing.assert_allclose(loss, ref_loss, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(mtp, ref_mtp, rtol=1e-5, atol=1e-6)
+    self.assertEqual(grads.keys(), ref_grads.keys())
 
 
 class DeepSeekV4MTPForwardTest(unittest.TestCase):

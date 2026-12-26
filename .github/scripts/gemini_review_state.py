@@ -29,8 +29,9 @@ Used by `.github/workflows/gemini_review.yml`, with these subcommands:
 * `before-retry` runs before that retry. It reports whether the failed attempt already posted its review (then the
   retry is skipped, so the review is never posted twice), and otherwise deletes the attempt's pending review.
 * `telemetry` runs last, whatever happened. It writes one record of the run (trigger, mode, delta size, outcome,
-  failure type, inline comments posted, verdicts on earlier findings, durations, and the token counts of the last model
-  attempt from Gemini CLI's JSON output) to the job summary and to a JSON
+  failure type, inline comments posted, verdicts on earlier findings, durations, the token counts of the last model
+  attempt from Gemini CLI's JSON output, and per-attempt API and tool counts from Gemini CLI's telemetry file, which
+  survives a timed-out attempt) to the job summary and to a JSON
   file that the workflow uploads as an artifact. The record holds only counts and status values, no code or comment
   text, because the repository is public.
 
@@ -108,6 +109,7 @@ RETRYABLE_FAILURES = frozenset({FAILURE_RATE_LIMITED, FAILURE_UNAVAILABLE})
 # Status codes only count next to an HTTP/status/code label (or their reason phrase), so that a stray number in a long
 # debug log (a line number, a token count) does not make a failure retryable. Status names are case-sensitive.
 _FAILURE_PATTERNS = (
+    (FAILURE_TURN_LIMIT, re.compile(r"(?i:FatalTurnLimitedError|max(imum)?[ _]?session[ _]?turns|turn limit)")),
     (
         FAILURE_RATE_LIMITED,
         re.compile(
@@ -118,10 +120,10 @@ _FAILURE_PATTERNS = (
     (
         FAILURE_UNAVAILABLE,
         re.compile(
-            r"(?i:\b(?:HTTP|code|status)\b[\"':\s=]*503\b|service unavailable|model is overloaded)|\bUNAVAILABLE\b"
+            r"(?i:\b(?:HTTP|code|status)\b[\"':\s=]*503\b|service unavailable|model is overloaded"
+            r"|currently experiencing high demand)|\bUNAVAILABLE\b"
         ),
     ),
-    (FAILURE_TURN_LIMIT, re.compile(r"(?i:max(imum)?[ _]?session[ _]?turns|turn limit)")),
 )
 
 THREADS_QUERY = """
@@ -534,15 +536,66 @@ def extract_verdicts(text):
   return [v for v in verdicts if isinstance(v, dict)]
 
 
-def classify_failure(error_text):
-  """Classifies the model step's error output.
+def extract_terminal_error(text):
+  """Extracts the trailing Gemini CLI JSON `error` object from `text`, if present.
+
+  Gemini CLI logs intermediate retried API errors before emitting a final JSON
+  summary object containing `"error": {...}` at the end of stderr or stdout.
 
   Args:
-    error_text: The `error` output of the run-gemini-cli step (possibly empty).
+    text: Stderr or stdout log text.
 
   Returns:
-    One of `rate_limited`, `unavailable`, `turn_limit`, or `other`; the first matching pattern wins.
+    The decoded `error` dict if a trailing JSON object contains one, else None.
   """
+  if not text or not text.rstrip().endswith("}"):
+    return None
+  decoder = json.JSONDecoder()
+  idx = len(text)
+  while True:
+    idx = text.rfind("{", 0, idx)
+    if idx < 0:
+      return None
+    try:
+      obj, end = decoder.raw_decode(text, idx)
+    except ValueError:
+      continue
+    if text[end:].strip():
+      continue
+    if isinstance(obj, dict) and isinstance(obj.get("error"), dict):
+      return obj["error"]
+
+
+def classify_failure(error_text, stdout_text=""):
+  """Classifies the model step's failure from stderr/stdout output.
+
+  Checks the terminal JSON `error` payload first (when present) so intermediate
+  retried HTTP 429/503 stack traces do not mask a final `FatalTurnLimitedError`
+  or non-retryable failure.
+
+  Args:
+    error_text: Tail of `stderr.log` from `run-gemini-cli` (possibly empty).
+    stdout_text: Tail of `stdout.log` from `run-gemini-cli` (possibly empty).
+
+  Returns:
+    One of `rate_limited`, `unavailable`, `turn_limit`, or `other`.
+  """
+  err = extract_terminal_error(error_text or "") or extract_terminal_error(stdout_text or "")
+  if err is not None:
+    err_type = str(err.get("type") or "")
+    err_code = err.get("code")
+    err_msg = f"{err.get('message') or ''} {err.get('status') or ''}"
+    turn_re = _FAILURE_PATTERNS[0][1]
+    rate_re = _FAILURE_PATTERNS[1][1]
+    unavail_re = _FAILURE_PATTERNS[2][1]
+    if err_type == "FatalTurnLimitedError" or err_code == 53 or turn_re.search(err_msg):
+      return FAILURE_TURN_LIMIT
+    if err_code == 429 or rate_re.search(err_msg):
+      return FAILURE_RATE_LIMITED
+    if err_code == 503 or unavail_re.search(err_msg):
+      return FAILURE_UNAVAILABLE
+    return FAILURE_OTHER
+
   for failure_type, pattern in _FAILURE_PATTERNS:
     if pattern.search(error_text or ""):
       return failure_type
@@ -584,7 +637,10 @@ def _epoch(timestamp):
     return 0
 
 
-def build_telemetry(env, review_mode, apply_result, posted_review, inline_comments, now, tokens=None):
+parse_epoch = _epoch
+
+
+def build_telemetry(env, review_mode, apply_result, posted_review, inline_comments, now, tokens=None, cli_attempts=None):
   """Builds the telemetry record of one review run.
 
   Args:
@@ -595,6 +651,7 @@ def build_telemetry(env, review_mode, apply_result, posted_review, inline_commen
     inline_comments: Number of inline comments in `posted_review`, or None if unknown.
     now: Current time, in seconds since the epoch.
     tokens: Token counts of the last model attempt (from `gemini_token_stats`), or None.
+    cli_attempts: Per-attempt API and tool counts (from `cli_telemetry_attempts`), or None.
 
   Returns:
     A dict of counts and status values only (no code or comment text).
@@ -620,7 +677,7 @@ def build_telemetry(env, review_mode, apply_result, posted_review, inline_commen
     outcome = "not_posted"
   started, prepared = as_int(env.get("STARTED_AT")), as_int(env.get("PREPARED_AT"))
   return {
-      "schema_version": 1,
+      "schema_version": 2,
       "repository": env.get("REPOSITORY"),
       "pull_request": as_int(env.get("PULL_REQUEST_NUMBER")),
       "run_id": as_int(env.get("RUN_ID")),
@@ -649,6 +706,7 @@ def build_telemetry(env, review_mode, apply_result, posted_review, inline_commen
       "job_seconds": now - started if started else None,
       "review_seconds": now - prepared if prepared else None,
       "tokens": tokens or {},
+      "cli_attempts": cli_attempts or [],
   }
 
 
@@ -681,12 +739,98 @@ def gemini_token_stats(stdout_text):
   return totals
 
 
+# Gemini CLI's telemetry file can be large (it also holds spans and metrics); only its last this-many characters are read,
+# which keeps the newest (for example, the timed-out) attempt.
+MAX_CLI_TELEMETRY_CHARS = 100_000_000
+# The CLI pretty-prints each record with a 2-space indent, so only a top-level record starts with this.
+_CLI_RECORD_START = '{\n  "'
+
+
+def cli_telemetry_attempts(text):
+  """Summarizes Gemini CLI's local telemetry file per CLI run, as counts and durations only.
+
+  With `GEMINI_TELEMETRY_OUTFILE` set, Gemini CLI appends its log events, spans, and metrics to the file as
+  pretty-printed JSON while it runs, so the file survives a step timeout that loses stdout and stderr. Only
+  `gemini_cli.*` log events are read, and none of their text (the system prompt, error messages, or host details) is
+  kept.
+
+  Args:
+    text: The file contents, possibly starting or ending mid-record.
+
+  Returns:
+    One dict per CLI run (`session.id`), oldest first:
+    - `api_requests` and `api_calls`: model requests sent and finished, including the CLI's own routing and loop-check
+      calls. More requests than calls means a request was still waiting when the run ended.
+    - `api_errors` and `api_429`: failed calls (each retry counts), and how many of them were rate limited.
+    - `api_seconds`, `max_api_seconds`, `tool_calls`, `tool_errors`, `tool_seconds`, and `max_tool_seconds`.
+    - `span_seconds` (first to last event; compared with the step timeout, it shows how long a killed run was silent),
+      `longest_gap_seconds` (between consecutive events), and `last_event` (its name, e.g., `api_request`).
+  """
+
+  def ms(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+
+  decoder, idx, runs = json.JSONDecoder(), 0, {}
+  while (start := text.find(_CLI_RECORD_START, idx)) >= 0:
+    try:
+      record, idx = decoder.raw_decode(text, start)
+    except ValueError:
+      idx = start + 1  # A record cut off when the step was killed: skip to the next record.
+      continue
+    attrs = record.get("attributes") if isinstance(record, dict) else None
+    name = attrs.get("event.name") if isinstance(attrs, dict) else None
+    if not isinstance(name, str) or not name.startswith("gemini_cli."):
+      continue
+    at = _epoch(re.sub(r"\.\d+Z$", "Z", str(attrs.get("event.timestamp"))))
+    if not at:
+      continue
+    run = runs.setdefault(
+        str(attrs.get("session.id") or ""),
+        {"events": [], "api_ms": [], "tool_ms": [], "api_requests": 0, "api_errors": 0, "api_429": 0, "tool_errors": 0},
+    )
+    run["events"].append((at, name.removeprefix("gemini_cli.")))
+    if name == "gemini_cli.api_request":
+      run["api_requests"] += 1
+    elif name in ("gemini_cli.api_response", "gemini_cli.api_error"):
+      run["api_ms"].append(ms(attrs.get("duration_ms")))
+      if name == "gemini_cli.api_error":
+        run["api_errors"] += 1
+        run["api_429"] += str(attrs.get("status_code")) == "429"
+    elif name == "gemini_cli.tool_call":
+      run["tool_ms"].append(ms(attrs.get("duration_ms")))
+      run["tool_errors"] += attrs.get("success") is False
+  attempts = []
+  for run in sorted(runs.values(), key=lambda r: min(at for at, _ in r["events"])):
+    events = sorted(run["events"], key=lambda e: e[0])  # Stable: ties keep the file order.
+    times = [at for at, _ in events]
+    attempts.append(
+        {
+            "api_requests": run["api_requests"],
+            "api_calls": len(run["api_ms"]),
+            "api_errors": run["api_errors"],
+            "api_429": run["api_429"],
+            "api_seconds": round(sum(run["api_ms"]) / 1000),
+            "max_api_seconds": round(max(run["api_ms"], default=0) / 1000),
+            "tool_calls": len(run["tool_ms"]),
+            "tool_errors": run["tool_errors"],
+            "tool_seconds": round(sum(run["tool_ms"]) / 1000),
+            "max_tool_seconds": round(max(run["tool_ms"], default=0) / 1000),
+            "span_seconds": times[-1] - times[0],
+            "longest_gap_seconds": max((b - a for a, b in zip(times, times[1:])), default=0),
+            "last_event": events[-1][1],
+        }
+    )
+  return attempts
+
+
 def render_telemetry_summary(record):
   """Renders the telemetry record as a Markdown table for the job summary."""
   lines = ["### MaxText Gemini review run", "", "| Field | Value |", "| --- | --- |"]
   for key, value in record.items():
     if isinstance(value, dict):
       value = ", ".join(f"{k}: {v}" for k, v in sorted(value.items())) or "none"
+    elif isinstance(value, list):
+      value = " / ".join(", ".join(f"{k}: {v}" for k, v in item.items()) for item in value) or "none"
     text = "" if value is None else str(value)
     lines.append(f"| {key} | {text.replace('|', '/')} |")
   return "\n".join(lines) + "\n"
@@ -1075,10 +1219,13 @@ def _read_tail(path, max_chars):
 def classify(_args):
   """Classifies the model step's failure and writes the `failure_type` and `retryable` step outputs.
 
-  The error text comes from the stderr log that run-gemini-cli saves, which can be large; it is read from the file
-  rather than passed in an environment variable.
+  The error text comes from the stderr/stdout logs that run-gemini-cli saves,
+  which can be large; tails are read from the files rather than passed in env.
   """
-  failure_type = classify_failure(_read_tail(GEMINI_STDERR_LOG, MAX_ERROR_CHARS))
+  failure_type = classify_failure(
+      _read_tail(GEMINI_STDERR_LOG, MAX_ERROR_CHARS),
+      _read_tail(GEMINI_STDOUT_LOG, MAX_ERROR_CHARS),
+  )
   write_output("failure_type", failure_type)
   write_output("retryable", str(failure_type in RETRYABLE_FAILURES).lower())
 
@@ -1139,8 +1286,17 @@ def telemetry(args):
     except (GitHubError, KeyError, TypeError, ValueError) as error:
       print(f"::warning::Could not read the posted review for telemetry: {error}")
   tokens = gemini_token_stats(_read_tail(GEMINI_STDOUT_LOG, 10_000_000)) if review_mode.get("mode") != MODE_SKIP else {}
+  cli_log = os.environ.get("GEMINI_TELEMETRY_OUTFILE") or ""
+  cli_attempts = cli_telemetry_attempts(_read_tail(cli_log, MAX_CLI_TELEMETRY_CHARS)) if cli_log else []
   record = build_telemetry(
-      os.environ, review_mode, apply_result, posted_review, inline_comments, int(time.time()), tokens=tokens
+      os.environ,
+      review_mode,
+      apply_result,
+      posted_review,
+      inline_comments,
+      int(time.time()),
+      tokens=tokens,
+      cli_attempts=cli_attempts,
   )
   with open(args.output, "w", encoding="utf-8") as f:
     json.dump(record, f, indent=2)

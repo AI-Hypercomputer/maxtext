@@ -158,7 +158,7 @@ def _attention_reference_custom_bwd(
   dsinks = None
   if sinks is not None:
     sinks_exp = -jnp.exp(sinks[..., None, None].astype(jnp.float32) - logsumexp[..., None].astype(jnp.float32))
-    dsinks = jnp.sum(sinks_exp.astype(o.dtype) * o * do, axis=(-1, -2))
+    dsinks = jnp.sum(sinks_exp * o.astype(jnp.float32) * do, axis=(-1, -2)).astype(sinks.dtype)
   return dq, dk, dv, None, None, dsinks
 
 

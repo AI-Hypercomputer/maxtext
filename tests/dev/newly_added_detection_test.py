@@ -18,6 +18,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import textwrap
@@ -289,6 +290,8 @@ _INI = (("tests",), ("tests/dev", "tests/unit/ignored_test.py"))
     "path, markers, expected",
     [
         pytest.param("tests/unit/a_test.py", {"tpu_only"}, ["tpu7x-unit"], id="unit"),
+        pytest.param("tests/unit/a_test.py", {"tpu7x_only"}, ["tpu7x-unit"], id="tpu7x-only"),
+        pytest.param("tests/unit/a_test.py", {"tpu_only", "tpu7x_only"}, ["tpu7x-unit"], id="tpu-and-tpu7x-only"),
         pytest.param(
             "tests/integration/a_test.py", {"tpu_only", "integration_test"}, ["tpu7x-integration"], id="integration"
         ),
@@ -485,7 +488,8 @@ def _run_analyze_script(
   )
   fake.chmod(0o755)
   if gh_pr is not None or gh_rc != 0:
-    (tmp_path / "pr.json").write_text(json.dumps(gh_pr or {}), encoding="utf-8")
+    pr_payload = {"state": "open", **gh_pr} if gh_pr is not None else {}
+    (tmp_path / "pr.json").write_text(json.dumps(pr_payload), encoding="utf-8")
     (tmp_path / "events.json").write_text(json.dumps(gh_events or []), encoding="utf-8")
     fake_gh = fake.parent / "gh"
     fake_gh.write_text(
@@ -571,10 +575,10 @@ def test_analyze_code_changes_run_tpu7x_selects_every_flavor_and_waits_for_skip_
 
 
 def test_analyze_code_changes_live_pr_metadata_overrides_stale_env_and_fails_closed(tmp_path):
-  """Re-runs reuse the original webhook payload, so live PR draft/labels must win and API failures must fail closed."""
-  ok_dir, fail_dir = tmp_path / "ok", tmp_path / "fail"
-  ok_dir.mkdir()
-  fail_dir.mkdir()
+  """Re-runs reuse the original webhook payload, so live PR draft/labels must win and API/schema errors fail closed."""
+  ok_dir, fail_dir, bad_json_dir = tmp_path / "ok", tmp_path / "fail", tmp_path / "bad_json"
+  for d in (ok_dir, fail_dir, bad_json_dir):
+    d.mkdir()
   pr_env = {"GITHUB_REPOSITORY": "AI-Hypercomputer/maxtext", "PR_NUMBER": "42", "IS_DRAFT": "true"}
   writes, _ = _run_analyze_script(
       ok_dir,
@@ -587,6 +591,18 @@ def test_analyze_code_changes_live_pr_metadata_overrides_stale_env_and_fails_clo
 
   failed_writes, _ = _run_analyze_script(fail_dir, env=pr_env, gh_rc=1, expect_rc=1)
   assert "run_heavy_tests" not in failed_writes and "heavy_tests_gated" not in failed_writes
+
+  # Partial/malformed API JSON must fail closed, including payloads with valid `labels` missing `draft` or `state`.
+  for name, payload in (
+      ("error", {"state": None, "message": "API rate limit exceeded"}),
+      ("missing_state", {"draft": False, "labels": [], "state": None}),
+      ("missing_draft", {"labels": []}),
+      ("bad_merged_type", {"draft": False, "state": "open", "merged": "yes", "labels": []}),
+  ):
+    case_dir = bad_json_dir / name
+    case_dir.mkdir()
+    bad_writes, _ = _run_analyze_script(case_dir, env=pr_env, gh_pr=payload, expect_rc=1)
+    assert "run_heavy_tests" not in bad_writes and "heavy_tests_gated" not in bad_writes
 
 
 @pytest.mark.parametrize(
@@ -626,3 +642,315 @@ def test_analyze_code_changes_opened_gates_until_skip_label_removed(
       change={"src/maxtext/train.py": "# changed\n"},
   )
   assert writes["run_heavy_tests"] == run_heavy and writes["heavy_tests_gated"] == gated
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".github/CODEOWNERS",
+        ".github/ISSUE_TEMPLATE/bug_report.yml",
+        ".github/workflows/check_docs_build.yml",
+        ".github/workflows/docs_link_check.yml",
+        ".github/workflows/gemini_investigate.yml",
+        ".github/workflows/gemini_review.yml",
+        ".github/workflows/require_checklist.yml",
+        ".github/workflows/rerun_ci_on_infra_failure.yml",
+        ".github/workflows/stale_pr_cleanup.yml",
+    ],
+)
+def test_analyze_code_changes_excludes_non_ci_github_files(tmp_path, path):
+  """Non-CI .github files must not trigger package test suites."""
+  writes, _ = _run_analyze_script(tmp_path, detector_stdout="[]\n", change={path: "# edit\n"})
+  assert writes["run_tests"] == "false"
+  assert writes["run_posttrain_tests"] == "false"
+  assert writes["run_cpu_posttrain_tests"] == "false"
+  assert writes["heavy_tests_gated"] == "false"
+
+
+def test_analyze_code_changes_mpmd_skips_posttrain_and_excludes_readme(tmp_path):
+  """MPMD code runs pre-training, pathways, and GPU suites without post-training; MPMD READMEs trigger nothing."""
+  code_dir, readme_dir = tmp_path / "code", tmp_path / "readme"
+  code_dir.mkdir()
+  readme_dir.mkdir()
+  writes, _ = _run_analyze_script(
+      code_dir,
+      env={"EVENT_ACTION": "synchronize"},
+      change={
+          "src/maxtext/experimental/mpmd/jax/ds_ep.py": "# edit\n",
+          "tests/unit/mpmd_test/gpu_port_test.py": "# edit\n",
+      },
+  )
+  assert writes["run_tests"] == "true"
+  assert writes["run_pretrain_tests"] == "true"
+  assert writes["run_pathways_tests"] == "true"
+  assert writes["run_gpu_tests"] == "true"
+  assert writes["run_posttrain_tests"] == "false"
+  assert writes["run_cpu_posttrain_tests"] == "false"
+
+  readme_writes, _ = _run_analyze_script(
+      readme_dir,
+      detector_stdout="[]\n",
+      change={"src/maxtext/experimental/mpmd/jax/README.md": "# docs\n"},
+  )
+  assert readme_writes["run_tests"] == "false"
+  assert readme_writes["run_pretrain_tests"] == "false"
+  assert readme_writes["run_posttrain_tests"] == "false"
+  assert readme_writes["run_cpu_posttrain_tests"] == "false"
+  assert readme_writes["heavy_tests_gated"] == "false"
+
+
+@pytest.mark.parametrize(
+    "change, env, expected",
+    [
+        pytest.param(
+            {"src/maxtext/layers/moe.py": "# edit\n"},
+            {"HAS_SKIP_CI_TESTS_LABEL": "true"},
+            {
+                "run_posttrain_tests": "true",
+                "run_heavy_tests": "false",
+                "heavy_tests_gated": "true",
+                "run_cpu_posttrain_tests": "false",
+            },
+            id="fallback-skip-ci-tests",
+        ),
+        pytest.param(
+            {"src/maxtext/layers/moe.py": "# edit\n"},
+            {"IS_DRAFT": "true"},
+            {
+                "run_posttrain_tests": "true",
+                "run_heavy_tests": "false",
+                "heavy_tests_gated": "true",
+                "run_cpu_posttrain_tests": "false",
+            },
+            id="fallback-draft",
+        ),
+        pytest.param(
+            {"src/maxtext/layers/moe.py": "# edit\n"},
+            {"EVENT_ACTION": "synchronize"},
+            {
+                "run_posttrain_tests": "true",
+                "run_heavy_tests": "true",
+                "heavy_tests_gated": "false",
+                "run_cpu_posttrain_tests": "true",
+            },
+            id="fallback-ready",
+        ),
+        pytest.param(
+            {"src/maxtext/layers/moe.py": "# edit\n"},
+            {"EVENT_ACTION": "opened", "IS_COPYBARA_PR": "true"},
+            {
+                "run_posttrain_tests": "true",
+                "run_heavy_tests": "true",
+                "heavy_tests_gated": "false",
+                "run_cpu_posttrain_tests": "true",
+            },
+            id="fallback-copybara",
+        ),
+        pytest.param(
+            {"src/maxtext/trainers/post_train/sft/train_sft.py": "# edit\n"},
+            {"HAS_SKIP_CI_TESTS_LABEL": "true"},
+            {
+                "run_posttrain_tests": "true",
+                "run_pretrain_tests": "false",
+                "run_heavy_tests": "false",
+                "heavy_tests_gated": "true",
+                "run_cpu_posttrain_tests": "true",
+            },
+            id="direct-posttrain-source",
+        ),
+        pytest.param(
+            {"src/dependencies/requirements/generated_requirements/tpu-post-train-requirements.txt": "# edit\n"},
+            {"HAS_SKIP_CI_TESTS_LABEL": "true"},
+            {
+                "run_posttrain_tests": "true",
+                "run_heavy_tests": "false",
+                "heavy_tests_gated": "true",
+                "run_cpu_posttrain_tests": "true",
+            },
+            id="direct-posttrain-deps",
+        ),
+        pytest.param(
+            {
+                "src/maxtext/layers/moe.py": "# edit\n",
+                "tests/post_training/unit/train_sft_test.py": "# edit\n",
+            },
+            {"HAS_SKIP_CI_TESTS_LABEL": "true"},
+            {
+                "run_posttrain_tests": "true",
+                "run_pretrain_tests": "true",
+                "run_heavy_tests": "false",
+                "heavy_tests_gated": "true",
+                "run_cpu_posttrain_tests": "true",
+            },
+            id="mixed-fallback-and-direct-posttrain",
+        ),
+        pytest.param(
+            {"src/maxtext/layers/moe.py": "# edit\n"},
+            {"EVENT_NAME": "schedule"},
+            {
+                "run_posttrain_tests": "true",
+                "run_heavy_tests": "true",
+                "heavy_tests_gated": "false",
+                "run_cpu_posttrain_tests": "true",
+            },
+            id="scheduled-run",
+        ),
+    ],
+)
+def test_analyze_code_changes_gates_fallback_cpu_posttrain_tests(tmp_path, change, env, expected):
+  """Fallback-only PRs defer CPU post-training tests until run_heavy_tests is true; direct edits run them."""
+  writes, _ = _run_analyze_script(tmp_path, env=env, change=change)
+  for key, val in expected.items():
+    assert writes[key] == val, f"{key}: expected {val}, got {writes.get(key)}"
+
+
+def test_ci_pipeline_wires_run_cpu_posttrain_tests():
+  """ci_pipeline.yml must expose run_cpu_posttrain_tests and wire cpu-posttrain-tests and post-train deps to it."""
+  workflow_text = (REPO_ROOT / ".github/workflows/ci_pipeline.yml").read_text(encoding="utf-8")
+
+  def job_block(job_name):
+    match = re.search(rf"^  {re.escape(job_name)}:\n(.*?)(?=\n  [A-Za-z0-9_-]+:|\Z)", workflow_text, re.M | re.S)
+    assert match is not None, f"Missing job {job_name}"
+    return match.group(1)
+
+  analyze_block = job_block("analyze_code_changes")
+  deps_block = job_block("build_deps_tpu_post_train")
+  cpu_posttrain_block = job_block("cpu-posttrain-tests")
+
+  assert "run_cpu_posttrain_tests: ${{ steps.check.outputs.run_cpu_posttrain_tests }}" in analyze_block
+  for block in (deps_block, cpu_posttrain_block):
+    assert "needs.analyze_code_changes.outputs.run_cpu_posttrain_tests == 'true'" in block
+    assert "needs.analyze_code_changes.outputs.run_posttrain_tests == 'true'" not in block
+
+
+@pytest.mark.parametrize(
+    "copybara, gh_pr, expect_closed_state, expect_run_tests",
+    [
+        pytest.param(
+            "true",
+            {"draft": False, "state": "closed", "merged": True, "labels": [{"name": "scheduled-only"}]},
+            "merged",
+            "false",
+            id="copybara-merged-skips-all",
+        ),
+        pytest.param(
+            "true",
+            {"draft": False, "state": "closed", "merged": False, "labels": []},
+            "closed",
+            "false",
+            id="copybara-closed-skips-all",
+        ),
+        pytest.param(
+            "true",
+            {"draft": False, "state": "open", "merged": False, "labels": []},
+            "",
+            "true",
+            id="copybara-open-runs-tests",
+        ),
+        pytest.param(
+            "true",
+            {"draft": False, "state": "open", "merged": True, "labels": []},
+            "",
+            "true",
+            id="copybara-open-inconsistent-merged-runs-tests",
+        ),
+        pytest.param(
+            "false",
+            {"draft": False, "state": "closed", "merged": True, "labels": []},
+            "",
+            "true",
+            id="human-merged-not-skipped",
+        ),
+    ],
+)
+def test_analyze_code_changes_skips_tests_for_merged_or_closed_copybara_pr(
+    tmp_path, copybara, gh_pr, expect_closed_state, expect_run_tests
+):
+  """Merged or closed Copybara PRs short-circuit all test and notebook jobs before diff/detector work."""
+  writes, calls = _run_analyze_script(
+      tmp_path,
+      env={
+          "GITHUB_REPOSITORY": "AI-Hypercomputer/maxtext",
+          "PR_NUMBER": "42",
+          "EVENT_ACTION": "synchronize",
+          "IS_COPYBARA_PR": copybara,
+      },
+      gh_pr=gh_pr,
+      change={"src/maxtext/train.py": "# changed\n"},
+  )
+  assert writes["copybara_pr_closed_state"] == expect_closed_state
+  assert writes["run_tests"] == expect_run_tests
+  if expect_closed_state:
+    assert writes["run_notebooks"] == "false"
+    assert writes["run_tpu7x_tests"] == "false"
+    assert writes["run_cpu_posttrain_tests"] == "false"
+    assert writes["run_heavy_tests"] == "false"
+    assert writes["heavy_tests_gated"] == "false"
+    assert not calls
+  else:
+    assert writes["run_heavy_tests"] == "true" and writes["heavy_tests_gated"] == "false"
+
+
+def test_precomputed_changed_tests_file_avoids_git_diff(tmp_path, monkeypatch, capsys):
+  """`--write-json` + `MAXTEXT_CHANGED_TESTS_FILE` serves `get_changed_tests()` and `--flavor` without git."""
+  out_json = tmp_path / "changed_tests.json"
+  touched = {
+      ("tests/unit/a_test.py", "test_tpu"): frozenset({"tpu_only", "scheduled_only"}),
+      ("tests/unit/b_test.py", "test_cpu"): frozenset({"cpu_only"}),
+  }
+  newly_added_detection.write_touched_tests_json(str(out_json), touched)
+
+  monkeypatch.setenv(newly_added_detection.CHANGED_TESTS_FILE_ENV, str(out_json))
+  monkeypatch.setattr(
+      newly_added_detection,
+      "_diff_against_base",
+      lambda base: (_ for _ in ()).throw(AssertionError(f"unexpected git diff against {base}")),
+  )
+
+  assert newly_added_detection.get_changed_tests() == {
+      ("tests/unit/a_test.py", "test_tpu"),
+      ("tests/unit/b_test.py", "test_cpu"),
+  }
+  monkeypatch.chdir(REPO_ROOT)
+  assert newly_added_detection.main(["--flavor", "tpu7x-unit"]) == 0
+  assert capsys.readouterr().out.strip().splitlines() == ["tests/unit/a_test.py::test_tpu"]
+
+
+def test_precomputed_changed_tests_file_empty_list_skips_git_diff(tmp_path, monkeypatch):
+  """An empty precomputed `{"tests": []}` file still short-circuits git diff cleanly."""
+  out_json = tmp_path / "empty.json"
+  newly_added_detection.write_touched_tests_json(str(out_json), {})
+  monkeypatch.setenv(newly_added_detection.CHANGED_TESTS_FILE_ENV, str(out_json))
+  monkeypatch.setattr(
+      newly_added_detection,
+      "_diff_against_base",
+      lambda base: (_ for _ in ()).throw(AssertionError(f"unexpected git diff against {base}")),
+  )
+  assert newly_added_detection.get_changed_tests() == set()
+
+
+def test_precomputed_changed_tests_file_falls_back_on_missing_or_corrupt_json(tmp_path, monkeypatch):
+  """Missing or corrupt MAXTEXT_CHANGED_TESTS_FILE falls back cleanly to local git diff."""
+  diff_calls = []
+  monkeypatch.setattr(newly_added_detection, "_diff_against_base", lambda base: diff_calls.append(base) or "")
+  for bad_path in (tmp_path / "does_not_exist.json", tmp_path / "corrupt.json"):
+    if bad_path.name == "corrupt.json":
+      bad_path.write_text("{not valid json", encoding="utf-8")
+    diff_calls.clear()
+    monkeypatch.setenv(newly_added_detection.CHANGED_TESTS_FILE_ENV, str(bad_path))
+    assert newly_added_detection.get_changed_tests() == set()
+    assert len(diff_calls) == 1
+
+
+def test_cli_write_json_bypasses_existing_env_var(tmp_path, monkeypatch):
+  """`main(['--write-json', ...])` computes a fresh git diff even if MAXTEXT_CHANGED_TESTS_FILE is set."""
+  stale_json = tmp_path / "stale.json"
+  newly_added_detection.write_touched_tests_json(str(stale_json), {("tests/unit/stale_test.py", "test_stale"): set()})
+  fresh_json = tmp_path / "fresh.json"
+
+  monkeypatch.setenv(newly_added_detection.CHANGED_TESTS_FILE_ENV, str(stale_json))
+  monkeypatch.setattr(newly_added_detection, "_diff_against_base", lambda base: "")
+  monkeypatch.chdir(REPO_ROOT)
+
+  assert newly_added_detection.main(["--write-json", str(fresh_json)]) == 0
+  assert json.loads(fresh_json.read_text(encoding="utf-8")) == {"tests": []}

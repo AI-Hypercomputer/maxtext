@@ -1632,7 +1632,7 @@ def calculate_tiling(
   # When using bf16 for lhs and rhs, 128 is the largest tile_m value that is
   # safe to use for most scenarios. But if lower bitwidth is used, we need
   # to tweak tile_m to account for using faster hardware unit.
-  # TODO(kyuyeunk): Account for different TPU hardware specs.
+  # TODO: Account for different TPU hardware specs.
   bf16_bf16_tile_m = 256 if rhs_cfgs.is_transposed else 128
   rhs_mod = min(pl.cdiv(16, rhs_bits), 2)
   tile_m = bf16_bf16_tile_m // rhs_mod
@@ -1779,7 +1779,7 @@ def calculate_tiling(
         f"Could not find valid tile sizes for {dims=} and" f" {final_estimate=} (limit: {vmem_limit_bytes})."
     )
 
-  # TODO(alynie, kyuyeunk): max number of bucket was chosen empirically.
+  # TODO: max number of bucket was chosen empirically.
   # Revisit the value to be based on number of instruction memory size.
   max_num_buckets = 4
   bucket_base = tile_m
@@ -1928,7 +1928,7 @@ def get_cost_estimate(cfgs: GmmConfigs):
   rhs_bits = jax.dtypes.itemsize_bits(rhs_dtype)
   fp32_bytes = jnp.dtype(jnp.float32).itemsize
 
-  # TODO(kyuyeunk): Add compute flops for quant, dequant, and bias.
+  # TODO: Add compute flops for quant, dequant, and bias.
   flops = 2 * dims.size_m * dims.size_k * dims.size_n
 
   lhs_bytes = dims.size_m * dims.size_k * jnp.dtype(lhs_dtype).itemsize
@@ -2503,7 +2503,7 @@ def gmm_v2(
   ]
 
   if cfgs.zero_init:
-    # TODO(kyuyeunk): Create better heuristics for determining this value.
+    # TODO: Create better heuristics for determining this value.
     target_zero_ref_bytes = 2 * 1024 * 1024
     out_bytes = jnp.dtype(cfgs.out_dtype).itemsize
 

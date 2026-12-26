@@ -183,7 +183,7 @@ def _fallback_implementation(
   out = x[indices] * topk_weights[:, None].astype(jnp.float32)
   out = jnp.where(valid_rows_mask[:, None], out, 0)
   out = out.reshape(-1, reduce_group_size, out.shape[-1])
-  out = jnp.sum(out, axis=1).astype(jnp.bfloat16)
+  out = jnp.sum(out, axis=1).astype(x.dtype)
   return out
 
 

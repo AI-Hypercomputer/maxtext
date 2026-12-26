@@ -20,6 +20,7 @@ These paths index in (k, tokens) order so the combine sums over a major axis ins
 reshaping the [tokens * k, emb] activations to [tokens, k, emb].
 """
 
+import collections
 import types
 import unittest
 
@@ -50,6 +51,8 @@ def _fake_moe(
     decoder_block=ctypes.DecoderBlockType.DEEPSEEK,
     prefetch_fsdp_weights=False,
     ep_size=1,
+    hardware="tpu",
+    mesh=None,
 ):
   """The attributes `RoutedMoE.unpermute` reads on its generic (no ragged sort / TC routing) branch."""
   config = types.SimpleNamespace(
@@ -60,9 +63,11 @@ def _fake_moe(
       matmul_precision="highest",
       decoder_block=decoder_block,
       float32_weight_sum=float32_weight_sum,
+      hardware=hardware,
   )
   return types.SimpleNamespace(
       config=config,
+      mesh=mesh,
       num_experts_per_tok=k,
       dtype=jnp.float32,
       get_expert_parallelism_size=lambda: ep_size,
@@ -124,32 +129,62 @@ class UnpermuteReferenceTest(unittest.TestCase):
       np.testing.assert_allclose(np.asarray(g), np.asarray(w), rtol=1e-5, atol=1e-5)
 
   def test_custom_sort_vjp(self):
-    for prefetch, ep_size in ((False, 1), (True, 1), (False, 4)):
-      with self.subTest(prefetch_fsdp_weights=prefetch, ep_size=ep_size):
-        self._check(
-            batch=2,
-            seq=8,
-            k=4,
-            num_experts=16,
-            emb=8,
-            use_custom_sort_vjp=True,
-            prefetch_fsdp_weights=prefetch,
-            ep_size=ep_size,
-        )
+    for k in (4, 8):
+      for prefetch, ep_size in ((False, 1), (True, 1), (False, 4)):
+        with self.subTest(k=k, prefetch_fsdp_weights=prefetch, ep_size=ep_size):
+          self._check(
+              batch=2,
+              seq=8,
+              k=k,
+              num_experts=16,
+              emb=8,
+              use_custom_sort_vjp=True,
+              prefetch_fsdp_weights=prefetch,
+              ep_size=ep_size,
+          )
 
   def test_default_vjp(self):
-    for prefetch, ep_size in ((False, 1), (True, 1), (False, 4)):
-      with self.subTest(prefetch_fsdp_weights=prefetch, ep_size=ep_size):
-        self._check(
-            batch=2,
-            seq=8,
-            k=4,
-            num_experts=16,
-            emb=8,
-            use_custom_sort_vjp=False,
-            prefetch_fsdp_weights=prefetch,
-            ep_size=ep_size,
+    for k in (4, 8):
+      for prefetch, ep_size in ((False, 1), (True, 1), (False, 4)):
+        with self.subTest(k=k, prefetch_fsdp_weights=prefetch, ep_size=ep_size):
+          self._check(
+              batch=2,
+              seq=8,
+              k=k,
+              num_experts=16,
+              emb=8,
+              use_custom_sort_vjp=False,
+              prefetch_fsdp_weights=prefetch,
+              ep_size=ep_size,
+          )
+
+  def test_unpermute_combine_layout_by_k(self):
+    """EP=1 without prefetch uses (K, B, E) if k % 8 != 0, else (B, K, E)."""
+    rng = np.random.default_rng(7)
+    cases = (
+        (4, "tensor<4x16x32xbf16>"),
+        (8, "tensor<16x8x32xbf16>"),
+    )
+    for k, want_lhs_type in cases:
+      with self.subTest(k=k):
+        selected = _routing(rng, 16, k, 16)
+        order = np.argsort(selected.reshape(-1), kind="stable")
+        sort_idx = jnp.asarray(order.astype(np.int32))
+        inter = jnp.zeros((16 * k, 32), dtype=jnp.bfloat16)
+        w = jnp.ones((2, 8, k), dtype=jnp.bfloat16)
+        fake = _fake_moe(
+            k,
+            float32_weight_sum=False,
+            prefetch_fsdp_weights=False,
+            ep_size=1,
         )
+        fake.dtype = jnp.bfloat16
+
+        def unpermute_fn(i, wt, fk=fake, si=sort_idx):
+          return moe.RoutedMoE.unpermute(fk, i, si, wt, 2, 8)
+
+        stablehlo = jax.jit(unpermute_fn).lower(inter, w).as_text()
+        self.assertIn(want_lhs_type, stablehlo)
 
   def test_k1_and_k8(self):
     for k in (1, 8):
@@ -158,6 +193,120 @@ class UnpermuteReferenceTest(unittest.TestCase):
 
   def test_float32_weight_sum(self):
     self._check(batch=2, seq=4, k=2, num_experts=8, emb=8, use_custom_sort_vjp=True, float32_weight_sum=True)
+
+  def test_transposed_combine_avoids_dot_general_and_matches_reference(self):
+    """Narrow transposed (K in 2..4) combine avoids dot_general and matches einsum; K=1 and K=8 keep dot_general."""
+    rng = np.random.default_rng(11)
+    batch, seq, emb, num_experts = 2, 16, 64, 16
+    num_tokens = batch * seq
+    for k, ep_size, float32_weight_sum in ((2, 1, True), (2, 2, True), (3, 1, True), (4, 1, False)):
+      with self.subTest(k=k, ep_size=ep_size, float32_weight_sum=float32_weight_sum):
+        selected = _routing(rng, num_tokens, k, num_experts)
+        sort_idx = jnp.asarray(np.argsort(selected.reshape(-1), kind="stable").astype(np.int32))
+        inter_np = rng.standard_normal((num_tokens * k, emb)).astype(np.float32)
+        weights_np = rng.standard_normal((batch, seq, k)).astype(np.float32)
+        inter = jnp.asarray(inter_np, dtype=jnp.bfloat16)
+        weights = jnp.asarray(weights_np, dtype=jnp.bfloat16)
+        fake = _fake_moe(
+            k,
+            float32_weight_sum=float32_weight_sum,
+            prefetch_fsdp_weights=False,
+            ep_size=ep_size,
+        )
+        fake.dtype = jnp.bfloat16
+
+        def unpermute_fn(i, wt, fk=fake, si=sort_idx):
+          return moe.RoutedMoE.unpermute(fk, i, si, wt, batch, seq)
+
+        stablehlo = jax.jit(unpermute_fn).lower(inter, weights).as_text()
+        self.assertNotIn("stablehlo.dot_general", stablehlo)
+        want_mul_dtype = "f32" if float32_weight_sum else "bf16"
+        self.assertRegex(stablehlo, rf"stablehlo\.multiply .* : tensor<{k}x{num_tokens}x{emb}x{want_mul_dtype}>")
+
+        inv = jnp.asarray(np.argsort(np.asarray(sort_idx)))
+
+        def mul_sum_ref_fn(i, wt, idx=inv, top_k=k, f32_ws=float32_weight_sum):
+          gathered = i[idx].reshape(num_tokens, top_k, emb)
+          w_2d = wt.reshape(num_tokens, top_k)
+          if f32_ws:
+            gathered = gathered.astype(jnp.float32)
+            w_2d = w_2d.astype(jnp.float32)
+          return jnp.sum(gathered * w_2d[:, :, None], axis=1).reshape(batch, seq, emb).astype(jnp.bfloat16)
+
+        def einsum_ref_fn(i, wt, idx=inv, top_k=k, f32_ws=float32_weight_sum):
+          gathered = jnp.transpose(i[idx].reshape(num_tokens, top_k, emb), (1, 0, 2))
+          w_t = wt.reshape(num_tokens, top_k).T
+          if f32_ws:
+            gathered = gathered.astype(jnp.float32)
+            w_t = w_t.astype(jnp.float32)
+          out = jnp.einsum("KBE,KB -> BE", gathered, w_t, precision=jax.lax.Precision.HIGHEST)
+          return out.reshape(batch, seq, emb).astype(jnp.bfloat16)
+
+        got, vjp_got = jax.vjp(unpermute_fn, inter, weights)
+        want_ms, vjp_ms = jax.vjp(mul_sum_ref_fn, inter, weights)
+        want_es, vjp_es = jax.vjp(einsum_ref_fn, inter, weights)
+        es_fwd_tol = 1e-2 if float32_weight_sum else 3e-2
+        # When float32_weight_sum=False, d_weights sums `emb` (64) bf16-rounded products vs CPU f32 dot_general.
+        es_bwd_atol = 1e-2 if float32_weight_sum else 2.5e-1
+        np.testing.assert_allclose(
+            np.asarray(got, dtype=np.float32), np.asarray(want_ms, dtype=np.float32), rtol=0, atol=0
+        )
+        np.testing.assert_allclose(
+            np.asarray(got, dtype=np.float32), np.asarray(want_es, dtype=np.float32), rtol=es_fwd_tol, atol=es_fwd_tol
+        )
+        cot = jnp.asarray(rng.standard_normal((batch, seq, emb)).astype(np.float32), dtype=jnp.bfloat16)
+        for g, w_grad in zip(vjp_got(cot), vjp_ms(cot)):
+          np.testing.assert_allclose(
+              np.asarray(g, dtype=np.float32), np.asarray(w_grad, dtype=np.float32), rtol=1e-2, atol=1e-2
+          )
+        for g, e_grad in zip(vjp_got(cot), vjp_es(cot)):
+          np.testing.assert_allclose(
+              np.asarray(g, dtype=np.float32), np.asarray(e_grad, dtype=np.float32), rtol=5e-2, atol=es_bwd_atol
+          )
+
+    for k, ep_size in ((1, 1), (8, 2)):
+      with self.subTest(preserved_dot_general_k=k, ep_size=ep_size):
+        selected = _routing(rng, num_tokens, k, num_experts)
+        sort_idx = jnp.asarray(np.argsort(selected.reshape(-1), kind="stable").astype(np.int32))
+        inter = jnp.ones((num_tokens * k, emb), dtype=jnp.bfloat16)
+        weights = jnp.ones((batch, seq, k), dtype=jnp.bfloat16)
+        fake = _fake_moe(k, float32_weight_sum=True, prefetch_fsdp_weights=False, ep_size=ep_size)
+        fake.dtype = jnp.bfloat16
+
+        def unpermute_preserved_fn(i, wt, fk=fake, si=sort_idx):
+          return moe.RoutedMoE.unpermute(fk, i, si, wt, batch, seq)
+
+        stablehlo = jax.jit(unpermute_preserved_fn).lower(inter, weights).as_text()
+        self.assertIn("stablehlo.dot_general", stablehlo)
+
+    host_mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",))
+    host_is_non_tpu = jax.devices()[0].platform != "tpu"
+    fake_abstract_dev = collections.namedtuple("_FakeAbstractDevice", ("platform",))
+    abstract_tpu_mesh = jax.sharding.AbstractMesh((1,), ("data",), abstract_device=fake_abstract_dev("tpu"))
+    abstract_cpu_mesh = jax.sharding.AbstractMesh((1,), ("data",), abstract_device=fake_abstract_dev("cpu"))
+    platform_cases = (
+        ("config_cpu", 2, {"hardware": "cpu"}, True),
+        ("concrete_host_mesh", 4, {"hardware": "tpu", "mesh": host_mesh}, host_is_non_tpu),
+        ("abstract_tpu_mesh", 3, {"hardware": "cpu", "mesh": abstract_tpu_mesh}, False),
+        ("abstract_cpu_mesh", 3, {"hardware": "tpu", "mesh": abstract_cpu_mesh}, True),
+    )
+    for label, k, kwargs, expect_dot_general in platform_cases:
+      with self.subTest(platform_case=label, k=k):
+        selected = _routing(rng, num_tokens, k, num_experts)
+        sort_idx = jnp.asarray(np.argsort(selected.reshape(-1), kind="stable").astype(np.int32))
+        inter = jnp.ones((num_tokens * k, emb), dtype=jnp.bfloat16)
+        weights = jnp.ones((batch, seq, k), dtype=jnp.bfloat16)
+        fake = _fake_moe(k, float32_weight_sum=False, prefetch_fsdp_weights=False, ep_size=1, **kwargs)
+        fake.dtype = jnp.bfloat16
+
+        def unpermute_platform_fn(i, wt, fk=fake, si=sort_idx):
+          return moe.RoutedMoE.unpermute(fk, i, si, wt, batch, seq)
+
+        stablehlo = jax.jit(unpermute_platform_fn).lower(inter, weights).as_text()
+        if expect_dot_general:
+          self.assertIn("stablehlo.dot_general", stablehlo)
+        else:
+          self.assertNotIn("stablehlo.dot_general", stablehlo)
 
 
 class UnrouteReferenceTest(unittest.TestCase):

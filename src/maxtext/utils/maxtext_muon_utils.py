@@ -56,14 +56,8 @@ def get_maxtext_muon_weight_dimension_numbers(model, config=None, mesh=None, ver
       raise ValueError("Either mesh or config must be provided to get_maxtext_muon_weight_dimension_numbers.")
     mesh = maxtext_utils.get_mesh_from_config(config)
 
-  if config is not None:
-    logical_rules = getattr(config, "logical_axis_rules", ())
-    include_routers = getattr(config, "muon_include_routers", True)
-    prefuse_moe_weights = muon_utils.is_prefuse_moe_weights_enabled(config)
-  else:
-    logical_rules = ()
-    include_routers = True
-    prefuse_moe_weights = False
+  logical_rules = getattr(config, "logical_axis_rules", ()) if config is not None else ()
+  transform_kwargs = muon_utils.get_transform_kwargs(config)
 
   with jax.set_mesh(mesh), logical_axis_rules(logical_rules):
     # Extract abstract parameters from the NNX model hierarchy
@@ -74,19 +68,15 @@ def get_maxtext_muon_weight_dimension_numbers(model, config=None, mesh=None, ver
     named_sharding_state = sharding_lib.nnx_construct_named_sharding(abstract_param, mesh)
 
     def apply_transform_nnx(path: Tuple[jax.tree_util.KeyEntry, ...], leaf, abs_leaf):
-      path_strings = tuple(p.key for p in path if isinstance(p, jax.tree_util.DictKey))
+      path_strings = tuple(str(p.key) for p in path if isinstance(p, jax.tree_util.DictKey))
       abs_val = _get_leaf_value(abs_leaf)
       val_shape = getattr(abs_val, "shape", None)
-      dim_num = muon_utils.to_stacked_layout(
-          muon_utils.transform_logic(path_strings, shape=val_shape, include_routers=include_routers),
-          len(val_shape or ()),
-          muon_utils.get_scan_axes(abs_leaf),
+      dim_num = muon_utils.get_stacked_dimension_numbers(
+          path_strings, val_shape, muon_utils.get_scan_axes(abs_leaf), **transform_kwargs
       )
       if dim_num is not None:
         sharding = _extract_sharding(leaf)
-        split_chunks = (
-            2 if prefuse_moe_weights and muon_utils.is_prefused_moe_wi_path(path_strings, shape=val_shape) else 1
-        )
+        split_chunks = muon_utils.get_split_output_chunks(path_strings, shape=val_shape, config=config)
         return smdn(
             reduction_axis=dim_num.reduction_axis,
             output_axis=dim_num.output_axis,

@@ -22,10 +22,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from maxtext.m3 import models as m3_models
 from maxtext.m3.core.sharding import create_mesh
 from maxtext.m3.infra import scan
 from maxtext.m3.models.qwen3.modeling_qwen3 import create_qwen3_model
-from maxtext.m3.models.qwen3_vl.modeling_qwen3_vl import create_qwen3_vl_model
+from tests.utils import m3_test_utils
 
 
 def tiny_config(scan_layers=False, param_scan_axis=1):
@@ -60,8 +61,16 @@ def flat_params(model):
 class ScanTest(parameterized.TestCase):
 
   def test_qwen3_vl_rejects_scan(self):
-    with self.assertRaisesRegex(ValueError, "Qwen3-VL.*scan_layers=false"):
-      create_qwen3_vl_model(tiny_config(scan_layers=True), rngs=nnx.Rngs(0))
+    # DeepStack injects visual features between individual decoder layers, so the scan transform refuses Qwen3-VL.
+    # `MaxTextConfig` already rejects `scan_layers=true` for it; a typed `TrainingConfig` reaches the transform.
+    mesh = create_mesh(devices=jax.devices()[:1])
+    with jax.set_mesh(mesh):
+      model = m3_models.create_model(m3_test_utils.tiny_config("qwen3-vl-2b"), mesh, rngs=nnx.Rngs(0))
+      with self.assertRaisesRegex(ValueError, "Qwen3VLModel.*scan_layers=false"):
+        scan.maybe_apply_scan(model, SimpleNamespace(scan_layers=True, param_scan_axis=1))
+      # Callers that scan directly hit the same check.
+      with self.assertRaisesRegex(ValueError, "Qwen3VLModel.*scan_layers=false"):
+        scan.apply_scan(model, param_scan_axis=1)
 
   @parameterized.parameters(0, 1, 2)
   def test_qwen3_scan_forward_gradients_and_checkpoint_layout(self, axis):

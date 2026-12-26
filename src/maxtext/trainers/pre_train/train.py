@@ -81,6 +81,8 @@ from maxtext.common.gcloud_stub import vertex_tensorboard_modules
 from maxtext.common import metric_logger
 from maxtext.common.metric_logger import record_activation_metrics
 from maxtext.experimental.lineage import lineage_adapter
+from maxtext.input_pipeline import multihost_dataloading
+from maxtext.trainers.diloco import threaded_diloco
 from maxtext.utils import exceptions
 from maxtext.utils import gcs_utils
 from maxtext.utils import max_logging
@@ -92,6 +94,8 @@ from maxtext.utils import maxtext_utils_nnx
 from maxtext.utils import train_utils
 from maxtext.utils import mllog_utils
 from maxtext.utils import gpu_collective_overlap_pass
+from maxtext.m3.core.interfaces import CausalLM
+from maxtext.m3.infra import offload as m3_offload
 from maxtext.utils.gradient_accumulation import gradient_accumulation_loss_and_grad
 from maxtext.utils.vocabulary_tiling import vocab_tiling_nnx_loss
 
@@ -101,9 +105,12 @@ class EncoderKwargs(TypedDict, total=False):
 
   encoder_images: Any
   encoder_image_masks: Any
+  encoder_image_grids: Any
+  encoder_image_position_ids: Any
   encoder_videos: Any
   encoder_video_masks: Any
   encoder_video_grid_thw: Any
+  encoder_audios: Any
 
 
 VertexTensorboardManager, _vertex_tb_is_stub = vertex_tensorboard_modules()
@@ -111,10 +118,7 @@ VertexTensorboardManager, _vertex_tb_is_stub = vertex_tensorboard_modules()
 
 def get_first_step(model, state):
   del model  # NNX-only; kept for call-site signature parity
-  if hasattr(state, "inner_state"):  # DiLoCoTrainState (NNX DiLoCo)
-    step_val = state.step.get_value() if hasattr(state.step, "get_value") else state.step
-    return int(step_val)
-  return int(state.optimizer.step.get_value())
+  return train_utils.get_first_step_from_state(state)
 
 
 def _one_hot_targets(targets, config, mesh):
@@ -226,20 +230,77 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
         "encoder_images": encoder_images,
         "encoder_image_masks": encoder_image_masks,
     }
+    if config.use_multimodal and data.get("image_grids") is not None:
+      encoder_kwargs["encoder_image_grids"] = data["image_grids"]
+    # Only Gemma 4 takes image positions, so they are passed only when the batch has them.
+    if config.use_multimodal and "image_position_ids" in data:
+      encoder_kwargs["encoder_image_position_ids"] = data["image_position_ids"]
+  # Audio SFT batches carry static-shape mel features under "audios" (see `grain_data_processing`).
+  if "audios" in data and config.use_audio:
+    encoder_kwargs["encoder_audios"] = data["audios"]
+  is_dense_warmup = config.use_indexer and config.indexer_loss_scaling_factor > 0.0 and not config.indexer_sparse_training
+  m3_kernels_mod = None
+  use_m3_tokamax_ce = False
+  if (
+      bool(getattr(config, "use_m3_model", False))
+      and not is_block_diffusion
+      and not (is_dense_warmup and is_train)
+      and not (not is_train and config.mtp_eval_target_module > 0)
+      and config.num_vocab_tiling <= 1
+  ):
+    from maxtext.m3.core import kernels as m3_kernels_mod  # pylint: disable=import-outside-toplevel
+
+    use_m3_tokamax_ce = m3_kernels_mod.model_supports_tokamax_linear_ce(
+        model, config, require_defer_lm_head=True, mesh=getattr(model, "mesh", None)
+    )
   # Flax NNX model: forward pass, then pop Intermediates sown during it.
-  logits = model(
-      decoder_input_tokens=data["inputs"],
-      decoder_positions=data["inputs_position"],
-      decoder_segment_ids=data["inputs_segmentation"],
-      **encoder_kwargs,
-      enable_dropout=config.enable_dropout if is_train else False,
-      decoder_target_tokens=data["targets"],
-      decoder_target_mask=data["targets_segmentation"],
-      **forced_routing_kwargs,
-  )
-  # mtp_losses and mtp_acceptance subclass nnx.Intermediate, and nnx type filters match
-  # subclasses. Pop them before the generic Intermediate pop below, which would otherwise
-  # take them too and leave the MTP loss silently reading as 0.
+  # TODO(m3): Remove this CausalLM bridge once use_m3_model=true migrates off legacy `train.py`
+  # onto the m3 training engine (`M3Trainer` / `PreTrainingEngine`).
+  if isinstance(model, CausalLM):
+    if forced_routing_kwargs:
+      raise NotImplementedError(f"forced_routed_experts is not supported by CausalLM model {type(model).__name__}.")
+    if "audios" in data and config.use_audio:
+      raise NotImplementedError(f"encoder_audios is not supported by CausalLM model {type(model).__name__}.")
+    if config.use_multimodal and not is_video and data.get("image_grids") is not None:
+      raise NotImplementedError(f"encoder_image_grids is not supported by CausalLM model {type(model).__name__}.")
+    if config.use_multimodal and not is_video and "image_position_ids" in data:
+      raise NotImplementedError(f"encoder_image_position_ids is not supported by CausalLM model {type(model).__name__}.")
+    extras: dict[str, jax.Array] = {}
+    if config.use_multimodal:
+      if encoder_images is not None:
+        extras["images"] = encoder_images
+      if encoder_image_masks is not None:
+        extras["image_masks"] = encoder_image_masks
+      if is_video and data.get("video_grid_thw") is not None:
+        extras["video_grid_thw"] = data["video_grid_thw"]
+    m3_out = model(
+        data["inputs"],
+        data["inputs_position"],
+        data["inputs_segmentation"],
+        targets=data["targets"] if is_train else None,
+        weights=(data["targets_segmentation"] != 0).astype(jnp.float32) if is_train else None,
+        extras=extras or None,
+        return_logits=config.num_vocab_tiling <= 1 and not use_m3_tokamax_ce and not (is_dense_warmup and is_train),
+        deterministic=not (config.enable_dropout and is_train),
+    )
+    logits = m3_out.logits
+  else:
+    defer_lm_head_kwargs = {"defer_lm_head_to_loss": True} if use_m3_tokamax_ce else {}
+    m3_out = None
+    logits = model(
+        decoder_input_tokens=data["inputs"],
+        decoder_positions=data["inputs_position"],
+        decoder_segment_ids=data["inputs_segmentation"],
+        **encoder_kwargs,
+        enable_dropout=config.enable_dropout if is_train else False,
+        decoder_target_tokens=data["targets"],
+        decoder_target_mask=data["targets_segmentation"],
+        **forced_routing_kwargs,
+        **defer_lm_head_kwargs,
+    )
+  # mtp_losses, mtp_acceptance, and indexer_losses subclass nnx.Intermediate,
+  # and nnx type filters match subclasses. Pop them before the generic
+  # Intermediate pop below so they are harvested under their own collections.
   mtp_losses_state, mtp_acceptance_state = None, None
   if config.mtp_num_layers > 0:
     mtp_losses_state = nnx.pop(model, mtp_losses)
@@ -247,7 +308,6 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
 
   indexer_losses_state = None
   if config.use_indexer:
-    # Pop dedicated indexer_losses to harvest auxiliary KL loss and prevent model state PyTree mismatches.
     indexer_losses_state = nnx.pop(model, indexer_losses)
 
   intermediates = nnx.pop(model, nnx.Intermediate)
@@ -265,7 +325,6 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
   if indexer_losses_state is not None:
     intermediate_outputs["indexer_losses"] = indexer_losses_state.to_pure_dict()
 
-  is_dense_warmup = config.use_indexer and config.indexer_loss_scaling_factor > 0.0 and not config.indexer_sparse_training
   if is_dense_warmup and is_train:
     # In Dense Warm-up stage, we skip main model loss calculation for efficiency.
     # The main model parameters are frozen and only the indexer is trained via KL divergence.
@@ -274,10 +333,27 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
     xent_sum = 0.0
     total_z_loss = 0.0
   elif config.num_vocab_tiling > 1:
-    hidden_state_key = ("decoder", "hidden_states")
-    hidden_states = maxtext_utils.get_nested_value(intermediate_outputs, hidden_state_key)[0]
+    if m3_out is not None:
+      hidden_states = m3_out.hidden_states
+    else:
+      hidden_state_key = ("decoder", "hidden_states")
+      hidden_states = maxtext_utils.get_nested_value(intermediate_outputs, hidden_state_key)[0]
     xent_sum, total_z_loss = vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train)
+  elif use_m3_tokamax_ce and m3_kernels_mod is not None:
+    ce_hidden_states = m3_out.hidden_states if m3_out is not None else logits
+    assert ce_hidden_states is not None
+    xent_sum = m3_kernels_mod.linear_cross_entropy(
+        ce_hidden_states,
+        data["targets"],
+        model.lm_head.kernel[...],
+        mask=(data["targets_segmentation"] != 0),
+        sharding=getattr(model, "sharding", None),
+        mesh=getattr(model, "mesh", None),
+        reduction="sum",
+    )
+    total_z_loss = jnp.array(0.0, dtype=jnp.float32)
   else:
+    assert logits is not None
     if is_block_diffusion:
       logits = block_diffusion_target_alignment.align_logits_to_targets(
           logits,
@@ -286,7 +362,12 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
           data["targets_segmentation"] != 0,
       )
     one_hot_targets = _one_hot_targets(data["targets"], config, model.mesh)
-    xent, z_loss = max_utils.cross_entropy_with_logits(logits, one_hot_targets, z_loss=config.z_loss_multiplier)
+    xent, z_loss = max_utils.cross_entropy_with_logits(
+        logits,
+        one_hot_targets,
+        z_loss=config.z_loss_multiplier,
+        residual_dtype=jnp.dtype(config.dtype) if config.ce_bf16_logits_residual else None,
+    )
 
     xent = sharding.maybe_shard_with_logical(
         xent,
@@ -363,36 +444,46 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
       return total + aux_loss * jnp.asarray(total_weights, jnp.float32)
     return total + aux_loss
 
-  # Calculate and Add MTP Loss
   mtp_loss = 0.0
-  if config.mtp_num_layers > 0 and is_train:
-    mtp_loss = calculate_mtp_loss(intermediate_outputs, config)
-    loss = _add_aux_loss(loss, mtp_loss)
-
-  # Calculate and add auxiliary Indexer loss
   indexer_loss = 0.0
-  if config.use_indexer and config.indexer_loss_scaling_factor > 0.0:
-    # Recursively collect per-layer indexer losses across all scanned transformer layers.
-    indexer_losses_list = maxtext_utils.collect_intermediates_by_suffix(intermediate_outputs, "indexer_loss")
-    if indexer_losses_list:
-      indexer_loss = jnp.mean(jnp.concatenate([jnp.atleast_1d(x) for x in indexer_losses_list]))
-      # Injects loss into scalar objective to drive backward gradients for indexer weights.
-      loss = _add_aux_loss(loss, indexer_loss)
-    else:
-      max_logging.debug("No Indexer loss found. Defaulting to 0.0.")
-
-  # get MoE load balance loss
   moe_lb_loss = 0.0
-  if config.num_experts > 1:
-    moe_lb_losses = maxtext_utils.collect_intermediates_by_suffix(intermediate_outputs, "moe_lb_loss")
-    if moe_lb_losses:
-      lb_losses = jnp.concatenate(moe_lb_losses)
-      # Megatron-LM (MoEAuxLossAutoScaler) adds every MoE layer's aux loss to the objective, so routers
-      # that use its seq_aux_loss sum over layers (decoder + MTP); other routers keep the average.
-      moe_lb_loss = jnp.sum(lb_losses) if moe.uses_megatron_seq_aux_loss(config) else jnp.mean(lb_losses)
-      loss = _add_aux_loss(loss, moe_lb_loss)
-    else:
-      max_logging.debug("\nNo MoE load balance loss found. Defaulting to 0.0.")
+  if m3_out is not None:
+    if m3_out.aux_loss is not None:
+      loss = _add_aux_loss(loss, m3_out.aux_loss)
+    if "mtp_loss" in m3_out.aux_metrics:
+      mtp_loss = m3_out.aux_metrics["mtp_loss"]
+    if "moe_lb_loss" in m3_out.aux_metrics:
+      moe_lb_loss = m3_out.aux_metrics["moe_lb_loss"]
+    if "indexer_loss" in m3_out.aux_metrics:
+      indexer_loss = m3_out.aux_metrics["indexer_loss"]
+  else:
+    # Calculate and Add MTP Loss
+    if config.mtp_num_layers > 0 and is_train:
+      mtp_loss = calculate_mtp_loss(intermediate_outputs, config)
+      loss = _add_aux_loss(loss, mtp_loss)
+
+    # Calculate and add auxiliary Indexer loss
+    if config.use_indexer and config.indexer_loss_scaling_factor > 0.0:
+      # Recursively collect per-layer indexer losses across all scanned transformer layers.
+      indexer_losses_list = maxtext_utils.collect_intermediates_by_suffix(intermediate_outputs, "indexer_loss")
+      if indexer_losses_list:
+        indexer_loss = jnp.mean(jnp.concatenate([jnp.atleast_1d(x) for x in indexer_losses_list]))
+        # Injects loss into scalar objective to drive backward gradients for indexer weights.
+        loss = _add_aux_loss(loss, indexer_loss)
+      else:
+        max_logging.debug("No Indexer loss found. Defaulting to 0.0.")
+
+    # get MoE load balance loss
+    if config.num_experts > 1:
+      moe_lb_losses = maxtext_utils.collect_intermediates_by_suffix(intermediate_outputs, "moe_lb_loss")
+      if moe_lb_losses:
+        lb_losses = jnp.concatenate(moe_lb_losses)
+        # Megatron-LM (MoEAuxLossAutoScaler) adds every MoE layer's aux loss to the objective, so routers
+        # that use its seq_aux_loss sum over layers (decoder + MTP); other routers keep the average.
+        moe_lb_loss = jnp.sum(lb_losses) if moe.uses_megatron_seq_aux_loss(config) else jnp.mean(lb_losses)
+        loss = _add_aux_loss(loss, moe_lb_loss)
+      else:
+        max_logging.debug("\nNo MoE load balance loss found. Defaulting to 0.0.")
 
   # get MoE routed bias term updates
   moe_bias_updates = None
@@ -430,6 +521,10 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
       "mtp_loss": mtp_loss,
       "batch_stats": (intermediate_outputs.get("batch_stats", None) if hasattr(intermediate_outputs, "get") else None),
   }
+  if m3_out is not None:
+    # Carry the weighted `aux_loss` explicitly so `gradient_accumulation_loss_and_grad` and
+    # `MaxTextTrainingEngine._normalize_loss_output` do not sum unweighted `aux_metrics` with weight 1.0.
+    aux["aux_loss"] = m3_out.aux_loss if m3_out.aux_loss is not None else jnp.array(0.0, dtype=jnp.float32)
   te_moe_block = getattr(config, "te_moe_block", False)
   if te_moe_block:
     overflow_values = maxtext_utils.collect_intermediates_by_suffix(intermediate_outputs, "te_moe_capacity_overflow")
@@ -472,6 +567,10 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
       load_ratios = jnp.concatenate(load_ratios)
       aux["moe_max_load_ratio"] = jnp.max(load_ratios)
       aux["moe_max_load_ratio_mean"] = jnp.mean(load_ratios)
+  if bool(getattr(config, "log_moe_dropped_frac", False)):
+    dropped_frac_values = maxtext_utils.collect_intermediates_by_suffix(intermediate_outputs, "moe_dropped_frac")
+    if dropped_frac_values:
+      aux["moe_dropped_frac"] = jnp.concatenate([x.astype(jnp.float32) for x in dropped_frac_values])
   return loss, aux
 
 
@@ -481,6 +580,8 @@ def _rollback_on_overflow(new_state, old_leaves, has_moe_overflow):
     return new_state
 
   def _select(new, old):
+    if new is old:
+      return new
     dtype = getattr(new, "dtype", None)
     if dtype is not None and jnp.issubdtype(dtype, jax.dtypes.extended):
       # NNX never updates typed PRNG keys in place; their stream counts are rolled back.
@@ -496,7 +597,7 @@ def _rollback_on_overflow(new_state, old_leaves, has_moe_overflow):
   return jax.tree_util.tree_unflatten(treedef, [_select(n, o) for n, o in zip(new_leaves, old_leaves)])
 
 
-def step_diagnostics(raw_grads, has_moe_overflow, bias_values, bias_updates):
+def step_diagnostics(raw_grads, has_moe_overflow, bias_values, bias_updates, *, shardings=None):
   """log_step_diagnostics scalars that are not already in the step metrics.
 
   Returns max |raw gradient| over all parameters (pre-clip), the routed-bias checksum (sum over MoE layers of the sum
@@ -504,10 +605,13 @@ def step_diagnostics(raw_grads, has_moe_overflow, bias_values, bias_updates):
   overflow flag, each as a float32 scalar. The gradient and parameter L2 norms are logged from the existing
   learning/raw_grad_norm, learning/grad_norm and learning/param_norm.
   """
-  leaves = [
-      g for g in jax.tree_util.tree_leaves(raw_grads) if hasattr(g, "dtype") and jnp.issubdtype(g.dtype, jnp.inexact)
-  ]
-  max_abs = jnp.max(jnp.stack([jnp.max(jnp.abs(g)).astype(jnp.float32) for g in leaves])) if leaves else jnp.float32(0)
+  if m3_offload.has_host_or_sparse_grad_leaves(raw_grads):
+    max_abs = m3_offload.max_abs_grad_pytree(raw_grads, shardings=shardings)
+  else:
+    leaves = [
+        g for g in jax.tree_util.tree_leaves(raw_grads) if hasattr(g, "dtype") and jnp.issubdtype(g.dtype, jnp.inexact)
+    ]
+    max_abs = jnp.max(jnp.stack([jnp.max(jnp.abs(g)).astype(jnp.float32) for g in leaves])) if leaves else jnp.float32(0)
   checksum = jnp.float32(0)
   for b in bias_values:
     checksum = checksum + jnp.sum(jnp.asarray(b, jnp.float32))
@@ -533,7 +637,7 @@ def _find_gate_bias(module: nnx.Module | None) -> nnx.Variable | None:
   return None
 
 
-def _decode_moe_bias_update(update, config):
+def _decode_moe_bias_update(update, config, rate: float | None = None):
   """Returns the value to add to a routed gate bias from a sown `moe_bias_updates`.
 
   Under pipeline parallelism or gradient accumulation, MoE layers sow per-expert token counts instead of the
@@ -544,7 +648,8 @@ def _decode_moe_bias_update(update, config):
   if not getattr(config, "using_pipeline_parallelism", False) and not jnp.issubdtype(update.dtype, jnp.integer):
     return update
   counts = update.astype(jnp.float32)
-  return jnp.sign(jnp.mean(counts, axis=-1, keepdims=True) - counts) * config.routed_bias_update_rate
+  effective_rate = config.routed_bias_update_rate if rate is None else rate
+  return jnp.sign(jnp.mean(counts, axis=-1, keepdims=True) - counts) * effective_rate
 
 
 def _apply_moe_bias_updates_by_path(
@@ -556,14 +661,19 @@ def _apply_moe_bias_updates_by_path(
     diag_bias_updates: list | None = None,
     bias_metrics: dict | None = None,
 ) -> None:
-  """Adds every sown `moe_bias_updates` to the gate bias of the module that sowed it.
+  """Adds every sown `moe_bias_updates` / `moe_bias_vl_updates` to the gate bias of the module that sowed it.
 
   Needed under pipeline parallelism, where the decoder's MoE layers live in two stacks with different
   gate-bias layouts (`moe_layers_outside_pipeline` and `pipeline_module.layers`), and when `scan_layers=False`,
   where the decoder holds unscanned per-layer modules (`moe_layers_0`, `moe_layers_1`, ...).
   """
+  vl_rate = moe.resolve_vl_bias_update_rate(config)
   for path, update in traverse_util.flatten_dict(intermediates).items():
-    if path[-1] != "moe_bias_updates":
+    if path[-1] not in ("moe_bias_updates", "moe_bias_vl_updates"):
+      continue
+    is_vl = path[-1] == "moe_bias_vl_updates"
+    step_rate = vl_rate if is_vl else config.routed_bias_update_rate
+    if step_rate <= 0.0:
       continue
     target = root
     for key in path[:-1]:
@@ -574,14 +684,24 @@ def _apply_moe_bias_updates_by_path(
       else:
         target = None
         break
-    bias = _find_gate_bias(target)
+    if target is None:
+      continue
+    bias = None
+    if is_vl:
+      for _, node in nnx.iter_graph(target):
+        if type(node).__name__ == "GateLogit":
+          bias = getattr(node, "bias_vl", None)
+          if bias is not None:
+            break
+    else:
+      bias = _find_gate_bias(target)
     if bias is None:
       continue
-    update = _decode_moe_bias_update(update, config)
+    update = _decode_moe_bias_update(update, config, rate=step_rate)
     bias_val = bias.get_value()
     if update.shape != bias_val.shape:
       raise ValueError(
-          f"moe_bias_updates at {'/'.join(map(str, path))} has shape {update.shape}, "
+          f"{path[-1]} at {'/'.join(map(str, path))} has shape {update.shape}, "
           f"but the gate bias it updates has shape {bias_val.shape}."
       )
     name_prefix = "-".join(("decoder", *map(str, path[:-1])))
@@ -595,6 +715,30 @@ def _apply_moe_bias_updates_by_path(
       diag_bias_updates.append(update)
     if bias_metrics is not None and getattr(config, "log_moe_bias_norms", False):
       bias_metrics[f"learning/moe_bias_update_norm_{name_prefix}"] = jnp.linalg.norm(update)
+
+
+def _filter_shardings_for_tree(shardings_tree, target_tree):
+  """Filters `shardings_tree` to match the keys and Variable types of `target_tree`."""
+
+  def _is_sharding_leaf(x):
+    return isinstance(x, (nnx.Variable, NamedSharding, jax.sharding.Sharding))
+
+  lookup = {
+      path: (s.get_raw_value() if isinstance(s, nnx.Variable) else s)
+      for path, s in jax.tree_util.tree_leaves_with_path(shardings_tree, is_leaf=_is_sharding_leaf)
+  }
+
+  def _match(path, leaf):
+    ns = lookup.get(path, jax.memory.Space.Device)
+    if isinstance(leaf, nnx.Variable):
+      return leaf.replace(ns)
+    return ns
+
+  return jax.tree_util.tree_map_with_path(
+      _match,
+      target_tree,
+      is_leaf=lambda x: isinstance(x, nnx.Variable),
+  )
 
 
 def train_step(model, config, state_mesh_shardings, params_shardings, state, data, dropout_rng=None):
@@ -616,18 +760,65 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
   del dropout_rng  # unused for NNX (kept for jit signature parity)
   # pylint: disable=too-many-nested-blocks
   # --- Per-path initialization ---
-  input_state_leaves = jax.tree_util.tree_leaves(state) if config.moe_dropless_fallback == "step" else None
+  pre_step_leaves_by_key = (
+      {k: jax.tree_util.tree_leaves(v) for k, v in state.items()} if config.moe_dropless_fallback == "step" else None
+  )
   state = nnx.merge(model, state)  # reconstruct TrainStateNNX
   loss_model, loss_params, loss_rng = state.model, None, None
+  selective_offload = m3_offload.has_selective_host_offload(state.model)
+  if selective_offload and getattr(getattr(config, "lora", None), "enable_lora", False):
+    raise ValueError("selective_host_offload=True is not supported with lora.enable_lora=True.")
+  if params_shardings is None and (
+      config.parameter_memory_host_offload
+      or selective_offload
+      or config.gradient_accumulation_steps > 1
+      or config.shard_optimizer_over_data
+  ):
+    if state_mesh_shardings is None:
+      raise ValueError(
+          "train_step requires `params_shardings` or `state_mesh_shardings` when"
+          " `parameter_memory_host_offload`, `gradient_accumulation_steps > 1`, or"
+          " `shard_optimizer_over_data` is enabled."
+      )
+    params_shardings, _ = sharding.maybe_update_params_sharding_with_opt(config, state_mesh_shardings)
 
   # --- Gradient computation ---
   if config.gradient_accumulation_steps > 1:
+    if selective_offload:
+      raise ValueError(
+          "selective_host_offload=True with gradient_accumulation_steps > 1 is not supported in "
+          "train.py fused train_step; use MaxTextTrainingEngine for multi-microbatch accumulation."
+      )
+    ga_params_shardings = params_shardings
+    if config.parameter_memory_host_offload:
+      enable_lora = getattr(getattr(config, "lora", None), "enable_lora", False)
+      train_param_type = getattr(nnx, "LoRAParam", nnx.Param) if enable_lora else nnx.Param
+      nnx.pop(state.model, nnx.Intermediate)
+      _, curr_params, frozen_and_rest = nnx.split(state.model, train_param_type, ...)
+      ga_params_shardings = jax.tree_util.tree_map_with_path(
+          maxtext_utils_nnx.move_memory_to_device,
+          params_shardings,
+          is_leaf=lambda x: isinstance(x, NamedSharding),
+      )
+      curr_param_shardings = (
+          _filter_shardings_for_tree(ga_params_shardings, curr_params) if enable_lora else ga_params_shardings
+      )
+      curr_params = jax.device_put(curr_params, curr_param_shardings)
+      nnx.update(state.model, curr_params)
+      if enable_lora:
+        _, frozen_params, _ = nnx.split(frozen_and_rest, nnx.Param, ...)
+        if jax.tree.leaves(frozen_params, is_leaf=lambda x: isinstance(x, nnx.Variable)):
+          frozen_shardings = _filter_shardings_for_tree(ga_params_shardings, frozen_params)
+          nnx.update(state.model, jax.device_put(frozen_params, frozen_shardings))
+        ga_params_shardings = curr_param_shardings
+      if pre_step_leaves_by_key is not None and "model" in pre_step_leaves_by_key:
+        pre_step_leaves_by_key["model"] = jax.tree_util.tree_leaves(nnx.state(state.model, nnx.Not(nnx.Intermediate)))
     loss, aux, raw_grads = gradient_accumulation_loss_and_grad(
         loss_fn,
         config,
         loss_model,
         loss_params,
-        params_shardings,
+        ga_params_shardings,
         data,
         loss_rng,
     )
@@ -651,13 +842,22 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
       # operands share the same memory space (XLA on GPU requires this).
       # Using params_shardings (Param-only) avoids Shardy rank mismatches that
       # occur when applying PartitionSpec() (rank-0 in SDY) to rank-1 RNG key tensors.
+      enable_lora = getattr(getattr(config, "lora", None), "enable_lora", False)
       device_param_shardings = jax.tree_util.tree_map_with_path(
           maxtext_utils_nnx.move_memory_to_device,
           params_shardings,
           is_leaf=lambda x: isinstance(x, NamedSharding),
       )
-      curr_params = jax.device_put(curr_params, device_param_shardings)
+      curr_param_shardings = (
+          _filter_shardings_for_tree(device_param_shardings, curr_params) if enable_lora else device_param_shardings
+      )
+      curr_params = jax.device_put(curr_params, curr_param_shardings)
       nnx.update(state.model, curr_params)  # ensure state.model has device params for optimizer update
+      if enable_lora:
+        _, frozen_params, non_param_rest_init = nnx.split(rest, nnx.Param, ...)
+        if jax.tree.leaves(frozen_params, is_leaf=lambda x: isinstance(x, nnx.Variable)):
+          frozen_shardings = _filter_shardings_for_tree(device_param_shardings, frozen_params)
+          rest = nnx.State.merge(jax.device_put(frozen_params, frozen_shardings), non_param_rest_init)
     if config.shard_optimizer_over_data:
       param_sharding_lookup = {}
       for p, s in jax.tree_util.tree_leaves_with_path(
@@ -676,6 +876,8 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
           is_leaf=lambda x: isinstance(x, nnx.Variable),
       )
       nnx.update(state.model, curr_params)
+    if pre_step_leaves_by_key is not None and config.parameter_memory_host_offload and "model" in pre_step_leaves_by_key:
+      pre_step_leaves_by_key["model"] = jax.tree_util.tree_leaves(nnx.state(state.model, nnx.Not(nnx.Intermediate)))
 
     def diff_wrapper(curr_params, custom_params, rest, config, data):
       local_model = nnx.merge(model_graphdef, curr_params, custom_params, rest, copy=True)
@@ -689,21 +891,43 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
       )
       return loss, (aux, non_param_rest)
 
-    grad_func = jax.value_and_grad(diff_wrapper, argnums=(0, 1), has_aux=True)
-    # Potentially mark model's loops for double buffering on GPUs.
-    with max_utils.model_loop_unroll_context(config):
-      (loss, (aux, non_param_rest)), (raw_grads, custom_grads) = grad_func(curr_params, custom_params, rest, config, data)
+    if selective_offload:
+      with m3_offload.active_param_shardings(params_shardings), max_utils.model_loop_unroll_context(config):
+        (loss, (aux, non_param_rest)), (raw_grads, custom_grads) = m3_offload.pure_value_and_grad(
+            diff_wrapper,
+            model_graphdef,
+            curr_params,
+            custom_params=custom_params,
+            rest=rest,
+            config=config,
+            data=data,
+            input_tokens=data.get("inputs"),
+            segment_ids=data.get("inputs_segmentation"),
+        )
+    else:
+      grad_func = jax.value_and_grad(diff_wrapper, argnums=(0, 1), has_aux=True)
+      # Potentially mark model's loops for double buffering on GPUs.
+      with max_utils.model_loop_unroll_context(config):
+        (loss, (aux, non_param_rest)), (raw_grads, custom_grads) = grad_func(
+            curr_params, custom_params, rest, config, data
+        )
     nnx.update(state.model, nnx.State.merge(custom_grads, non_param_rest))
 
-  raw_grads = jax.tree_util.tree_map(
-      lambda x: x.astype(config.grad_dtype) if x.dtype == jnp.float32 else x,
-      raw_grads,
-  )
-  if config.parameter_memory_host_offload:
-    raw_grads = jax.device_put(
+  if selective_offload:
+    raw_grads = m3_offload.cast_grad_tree(raw_grads, config.grad_dtype)
+  else:
+    raw_grads = jax.tree_util.tree_map(
+        lambda x: x.astype(config.grad_dtype) if x.dtype == jnp.float32 else x,
         raw_grads,
-        max_utils.with_memory_kind(params_shardings, "device"),
     )
+  if config.parameter_memory_host_offload:
+    grad_device_shardings = jax.tree_util.tree_map(
+        lambda x: x if x is jax.memory.Space.Device else x.with_memory_kind(kind="device"),
+        params_shardings,
+    )
+    if getattr(getattr(config, "lora", None), "enable_lora", False):
+      grad_device_shardings = _filter_shardings_for_tree(grad_device_shardings, raw_grads)
+    raw_grads = jax.device_put(raw_grads, grad_device_shardings)
 
   # Extract aux fields into locals
   intermediate_outputs = aux["intermediate_outputs"]
@@ -721,11 +945,17 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
   # log_step_diagnostics: the updated router biases and this step's bias updates (see step_diagnostics).
   diag_bias_values, diag_bias_updates = [], []
 
-  if config.gradient_clipping_threshold > 0:
+  pre_raw_grad_norm = None
+  pre_grad_norm = None
+  if selective_offload:
+    grads, pre_raw_grad_norm, pre_grad_norm = m3_offload.clip_grads_and_norms(
+        raw_grads, config.gradient_clipping_threshold, shardings=params_shardings
+    )
+  elif config.gradient_clipping_threshold > 0:
     grads = maxtext_utils.apply_gradient_clipping(raw_grads, None, config.gradient_clipping_threshold)
   else:
     grads = raw_grads
-  if config.optimizer_memory_host_offload:
+  if bool(getattr(config, "optimizer_memory_host_offload", False)) and not selective_offload:
     # state.optimizer is an NNX Optimizer module; state_mesh_shardings.optimizer
     # is an NNX State. Use nnx.state() to get a compatible State for device_put.
     device_opt_shardings = jax.tree_util.tree_map_with_path(
@@ -736,14 +966,38 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
     opt_state = nnx.state(state.optimizer)
     new_opt_state = jax.device_put(opt_state, device_opt_shardings)
     nnx.update(state.optimizer, new_opt_state)
-  if config.skip_step_on_spikes:
+    if pre_step_leaves_by_key is not None and "optimizer" in pre_step_leaves_by_key:
+      pre_step_leaves_by_key["optimizer"] = jax.tree_util.tree_leaves(
+          nnx.state(state.optimizer, nnx.Not(nnx.Intermediate))
+      )
+  sr_seed = config.init_weights_seed if config.param_update_stochastic_rounding else None
+  is_lazy_sparse = selective_offload and config.selective_host_offload_optimizer_mode == "lazy_sparse"
+  compute_param_norm = (not config.optimizer_memory_host_offload and not is_lazy_sparse) or bool(
+      getattr(config, "log_step_diagnostics", False)  # jmp-waiver: SILENT_CONFIG_FALLBACK
+  )
+  host_param_sqnorms: dict[tuple, jax.Array] = {}
+  if selective_offload:
+    if sr_seed is not None:
+      raise ValueError("selective_host_offload=True is not supported with param_update_stochastic_rounding=True.")
+    with m3_offload.active_param_shardings(params_shardings):
+      if compute_param_norm:
+        with m3_offload.capture_host_param_sqnorms() as host_param_sqnorms:
+          if bool(getattr(config, "skip_step_on_spikes", False)):  # jmp-waiver: SILENT_CONFIG_FALLBACK
+            state.apply_gradients(grads, loss=loss, grad_norm=pre_grad_norm)
+          else:
+            state.apply_gradients(grads)
+      elif bool(getattr(config, "skip_step_on_spikes", False)):  # jmp-waiver: SILENT_CONFIG_FALLBACK
+        state.apply_gradients(grads, loss=loss, grad_norm=pre_grad_norm)
+      else:
+        state.apply_gradients(grads)
+  elif config.skip_step_on_spikes:
     # The skip-step optimizer is a GradientTransformationExtraArgs that reads
     # loss/grad_norm to decide whether to zero the update on a spike. nnx
     # Optimizer.update forwards these kwargs to tx.update.
     grad_norm = max_utils.l2norm_pytree(grads)
-    state.apply_gradients(grads, loss=loss, grad_norm=grad_norm)
+    state.apply_gradients(grads, loss=loss, grad_norm=grad_norm, stochastic_rounding_seed=sr_seed)
   else:
-    state.apply_gradients(grads)
+    state.apply_gradients(grads, stochastic_rounding_seed=sr_seed)
   new_state = state
 
   # Apply updates for Auxiliary-Loss-Free load balancing for DeepSeek family
@@ -751,12 +1005,20 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
   if lineage_adapter.is_native(config):
     diag_bias_values = list(aux.get("diag_bias_values", ()))
     diag_bias_updates = list(aux.get("diag_bias_updates", ()))
-  elif config.routed_bias and config.routed_bias_update_rate > 0.0:
-    if getattr(config, "model_name", "").startswith("deepseek4"):
+  elif config.routed_bias and (config.routed_bias_update_rate > 0.0 or moe.resolve_vl_bias_update_rate(config) > 0.0):
+    has_ds41_decoder = any(
+        type(n).__name__ == "DeepSeek41DecoderLayer" for _, n in nnx.iter_graph(new_state.model.decoder)
+    )
+    if has_ds41_decoder or getattr(config, "model_name", "").startswith("deepseek4"):
       max_logging.log("DeepSeek V4: Applying auxiliary-loss-free routing bias via pure NNX MoEBiasVar.")
+      vl_rate = moe.resolve_vl_bias_update_rate(config)
       flat_intermediates = traverse_util.flatten_dict(aux.get("intermediate_outputs", {}))
       for path, update in flat_intermediates.items():
-        if path[-1] != "moe_bias_updates":
+        if path[-1] not in ("moe_bias_updates", "moe_bias_vl_updates"):
+          continue
+        is_vl_update = path[-1] == "moe_bias_vl_updates"
+        step_rate = vl_rate if is_vl_update else config.routed_bias_update_rate
+        if step_rate <= 0.0:
           continue
         target = new_state.model
         prefix = path[1:-1] if path[0] == "intermediates" else path[:-1]
@@ -771,16 +1033,22 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
         if target is None:
           continue
         for _, node in nnx.iter_graph(target):
-          if type(node).__name__ == "GateLogit" and hasattr(node, "bias") and node.bias is not None:
-            update_val = _decode_moe_bias_update(update, config)
+          if type(node).__name__ == "GateLogit":
+            bias_var = getattr(node, "bias_vl" if is_vl_update else "bias", None)
+            if bias_var is None:
+              continue
+            update_val = _decode_moe_bias_update(update, config, rate=step_rate)
             name_prefix = "-".join(map(str, prefix))
+            metric_tag = "moe_bias_vl" if is_vl_update else "moe_bias"
             if getattr(config, "log_moe_bias_norms", False):
-              bias_metrics[f"learning/moe_bias_before_norm_{name_prefix}"] = jnp.linalg.norm(node.bias.value)
-            node.bias.value = node.bias.value + jnp.array(update_val)
-            diag_bias_values.append(node.bias.value)
+              bias_metrics[f"learning/{metric_tag}_before_norm_{name_prefix}"] = jnp.linalg.norm(bias_var.value)
+            # Match the generic bias update path: dtype promotion would change the
+            # train state's input types and trigger recompilation on the next step.
+            bias_var.value = bias_var.value + update_val.astype(bias_var.value.dtype)
+            diag_bias_values.append(bias_var.value)
             diag_bias_updates.append(update_val)
             if getattr(config, "log_moe_bias_norms", False):
-              bias_metrics[f"learning/moe_bias_update_norm_{name_prefix}"] = jnp.linalg.norm(jnp.array(update_val))
+              bias_metrics[f"learning/{metric_tag}_update_norm_{name_prefix}"] = jnp.linalg.norm(jnp.array(update_val))
     else:
       if getattr(config, "using_pipeline_parallelism", False) or not getattr(config, "scan_layers", True):
         # 1. Update the decoder MoE layers by path (pipeline-parallel stacks or unscanned moe_layers_0..N).
@@ -848,18 +1116,37 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
     if global_max_logit is not None:
       scalar_metrics["learning/max_logits"] = global_max_logit
 
-  if not config.optimizer_memory_host_offload:
-    scalar_metrics["learning/grad_norm"] = max_utils.l2norm_pytree(grads)
-    scalar_metrics["learning/raw_grad_norm"] = max_utils.l2norm_pytree(raw_grads)
-    model_params = nnx.state(new_state.model, nnx.Param)
-    scalar_metrics["learning/param_norm"] = max_utils.l2norm_pytree(model_params)
+  def _param_norm(params_tree):
+    if selective_offload:
+      return m3_offload.l2norm_pytree_with_overrides(params_tree, host_param_sqnorms, shardings=params_shardings)
+    return max_utils.l2norm_pytree(params_tree)
 
-  if getattr(config, "log_step_diagnostics", False):
-    scalar_metrics.update(step_diagnostics(raw_grads, has_moe_overflow, diag_bias_values, diag_bias_updates))
+  if not config.optimizer_memory_host_offload:
+    scalar_metrics["learning/grad_norm"] = pre_grad_norm if selective_offload else max_utils.l2norm_pytree(grads)
+    scalar_metrics["learning/raw_grad_norm"] = (
+        pre_raw_grad_norm if selective_offload else max_utils.l2norm_pytree(raw_grads)
+    )
+    if compute_param_norm:
+      model_params = nnx.state(new_state.model, nnx.Param)
+      scalar_metrics["learning/param_norm"] = _param_norm(model_params)
+
+  if getattr(config, "log_step_diagnostics", False):  # jmp-waiver: SILENT_CONFIG_FALLBACK
+    scalar_metrics.update(
+        step_diagnostics(
+            raw_grads,
+            has_moe_overflow,
+            diag_bias_values,
+            diag_bias_updates,
+            shardings=params_shardings if selective_offload else None,
+        )
+    )
     if "learning/raw_grad_norm" not in scalar_metrics:  # optimizer_memory_host_offload skips the norms above
-      scalar_metrics["learning/raw_grad_norm"] = max_utils.l2norm_pytree(raw_grads)
-      scalar_metrics["learning/grad_norm"] = max_utils.l2norm_pytree(grads)
-      scalar_metrics["learning/param_norm"] = max_utils.l2norm_pytree(nnx.state(new_state.model, nnx.Param))
+      scalar_metrics["learning/raw_grad_norm"] = (
+          pre_raw_grad_norm if selective_offload else max_utils.l2norm_pytree(raw_grads)
+      )
+      scalar_metrics["learning/grad_norm"] = pre_grad_norm if selective_offload else max_utils.l2norm_pytree(grads)
+    if "learning/param_norm" not in scalar_metrics:
+      scalar_metrics["learning/param_norm"] = _param_norm(nnx.state(new_state.model, nnx.Param))
 
   # Surface skip-step rejections as a TB metric. The skip-step optimizer stores
   # is_skipped in its opt_state; read it back off the optimizer just updated in place.
@@ -879,15 +1166,28 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
   if getattr(config, "log_required_ragged_buffer_factor", False) and "moe_required_rbf" in aux:
     # Top-level (not "scalar"): a per-layer vector, read by training_loop_iteration for the REQUIRED_RBF line.
     metrics["moe_required_rbf"] = aux["moe_required_rbf"]
+  if "moe_dropped_frac" in aux:
+    metrics["moe_dropped_frac"] = aux["moe_dropped_frac"]
   if getattr(config, "record_internal_nn_metrics", False):
     record_activation_metrics(metrics, intermediate_outputs, config)
 
-  # Drop Intermediates (e.g. sowed max_logits for QK-Clip) and the MTP sown
-  # vars (mtp_losses/mtp_acceptance) before returning. They're absent from
-  # state_mesh_shardings and would cause a leaf-count / structure mismatch.
+  # Drop Intermediates (e.g. sowed max_logits for QK-Clip) and subclassed loss
+  # vars (mtp_losses/mtp_acceptance/indexer_losses) before returning. They are
+  # absent from state_mesh_shardings and would cause a structure mismatch.
   out_state = nnx.state(new_state, nnx.Not(nnx.Intermediate))
-  if input_state_leaves is not None and has_moe_overflow is not None:
-    out_state = _rollback_on_overflow(out_state, input_state_leaves, has_moe_overflow)
+  if pre_step_leaves_by_key is not None and has_moe_overflow is not None:
+    if set(out_state.keys()) != set(pre_step_leaves_by_key.keys()):
+      raise ValueError(
+          "moe_dropless_fallback='step': cannot roll back the step -- state top-level keys "
+          f"changed from {sorted(pre_step_leaves_by_key.keys())} to {sorted(out_state.keys())}."
+      )
+    if isinstance(out_state, nnx.State):
+      rolled = type(out_state)({})
+      for k, v in out_state.items():
+        rolled[k] = _rollback_on_overflow(v, pre_step_leaves_by_key[k], has_moe_overflow)
+      out_state = rolled
+    else:
+      out_state = {k: _rollback_on_overflow(v, pre_step_leaves_by_key[k], has_moe_overflow) for k, v in out_state.items()}
   return out_state, metrics
 
 
@@ -937,6 +1237,35 @@ def _maybe_log_required_rbf(config, step, metrics, program):
     return
   per_layer_str = ",".join(f"{v:.4f}" for v in per_layer)
   max_logging.log(f"REQUIRED_RBF step={step} max={per_layer.max():.4f} per_layer=[{per_layer_str}] program={program}")
+
+
+def _maybe_log_step0_moe_dropped_frac(
+    config: Any,
+    step: int,
+    start_step: int,
+    metrics: dict[str, Any],
+    ragged_buffer_factor: float | None = None,
+    program: str = "normal",
+) -> str | None:
+  """Logs per-layer routed MoE dropped-token fraction on step 0 (`step == start_step`) only."""
+  if int(step) != int(start_step):
+    return None
+  if "moe_dropped_frac" not in metrics or metrics["moe_dropped_frac"] is None:
+    return None
+  per_layer = np.asarray(jax.device_get(metrics["moe_dropped_frac"]), dtype=np.float32).reshape(-1)
+  if per_layer.size == 0:
+    return None
+  raw_rbf = getattr(config, "ragged_buffer_factor", -1.0) if ragged_buffer_factor is None else ragged_buffer_factor
+  rbf = float(raw_rbf)
+  mean_val = float(np.mean(per_layer))
+  max_val = float(np.max(per_layer))
+  per_layer_str = ",".join(f"{float(v):.6f}" for v in per_layer)
+  line = (
+      f"MOE_DROPPED_FRAC step={int(step)} ragged_buffer_factor={rbf} "
+      f"mean={mean_val:.6f} max={max_val:.6f} per_layer=[{per_layer_str}] program={program}"
+  )
+  max_logging.log(line)
+  return line
 
 
 def training_loop_iteration(
@@ -1017,6 +1346,9 @@ def training_loop_iteration(
           max_logging.log(f"Step {step}: dropless first-phase program")
           state, metrics = p_train_step_dropless(state, example_batch, *step_rng_args)
           _maybe_log_required_rbf(config, step, metrics, "dropless")
+          _maybe_log_step0_moe_dropped_frac(
+              config, step, start_step, metrics, ragged_buffer_factor=-1.0, program="dropless"
+          )
         else:
           # With first_phase_ragged_buffer_factor > 0, first-phase steps attempt the first-phase program (larger
           # finite ragged buffer) instead of the normal one; an overflow still replays with the dropless program.
@@ -1025,10 +1357,15 @@ def training_loop_iteration(
                 f"Step {step}: first-phase program (ragged_buffer_factor={config.first_phase_ragged_buffer_factor})"
             )
             p_attempt, attempt_name = p_train_step_first_phase, "first_phase"
+            attempt_rbf = float(config.first_phase_ragged_buffer_factor)
           else:
             p_attempt, attempt_name = p_train_step, "normal"
+            attempt_rbf = float(getattr(config, "ragged_buffer_factor", -1.0))
           state, metrics = p_attempt(state, example_batch, *step_rng_args)
           _maybe_log_required_rbf(config, step, metrics, attempt_name)
+          _maybe_log_step0_moe_dropped_frac(
+              config, step, start_step, metrics, ragged_buffer_factor=attempt_rbf, program=attempt_name
+          )
           if (
               config.moe_dropless_fallback == "step"
               and p_train_step_dropless is not None
@@ -1038,6 +1375,9 @@ def training_loop_iteration(
             # The attempt rolled its update back, so `state` is still the pre-step state.
             state, metrics = p_train_step_dropless(state, example_batch, *step_rng_args)
             _maybe_log_required_rbf(config, step, metrics, "dropless")
+            _maybe_log_step0_moe_dropped_frac(
+                config, step, start_step, metrics, ragged_buffer_factor=-1.0, program="dropless"
+            )
 
   step_time_delta = datetime.datetime.now() - last_step_completion
   last_step_completion = datetime.datetime.now()
@@ -1086,9 +1426,12 @@ def training_loop_iteration(
     # pylint: disable=not-callable
     for eval_batch in eval_data_iterator:
       # Shard input eval data
-      eval_batch = jax.device_put(
-          eval_batch, sharding.get_input_data_sharding(config, mesh, rules=config.logical_axis_rules_for_eval)
+      eval_batch_sharding = sharding.get_batch_sharding_for_batch(
+          config,
+          sharding.get_input_data_sharding(config, mesh, rules=config.logical_axis_rules_for_eval),
+          eval_batch,
       )
+      eval_batch = sharding.device_put_batch(eval_batch, eval_batch_sharding)
       with jax.set_mesh(mesh), logical_axis_rules(logical_axis_rules_for_eval):
         eval_metrics = p_eval_step(state, eval_batch, *step_rng_args)
         if (
@@ -1138,7 +1481,7 @@ def build_dropless_graphdef(config, jit_model, state):
   for _, module in nnx.iter_graph(reconstructed):
     if type(module).__name__ == "RoutedMoE":
       module.force_dropless = True
-      module.num_moe_token_chunks = getattr(config, "retry_num_moe_token_chunks", 2)
+      module.num_moe_token_chunks = config.retry_num_moe_token_chunks
       module.moe_chunk_barrier = True
     elif hasattr(module, "get_remat_policy"):  # NNXDecoder; the old "Decoder" name matched nothing
       module.remat_policy_override = "full"
@@ -1485,7 +1828,7 @@ def train_loop(config, recorder, state=None, elastic_retry_cache=None):
       precompiled_eval = True
       if p_eval_step_dropless is not None:
         aot_compile_step(p_eval_step_dropless, eval_lower_args, compiler_options, prefix="eval_dropless")
-  prof = profiler.Profiler(config, offset_step=start_step)
+  prof = profiler.Profiler(config, offset_step=start_step, mesh=mesh)
   metric_logger_instance = metric_logger.MetricLogger(
       config=config, learning_rate_schedule=learning_rate_schedule, start_step=start_step
   )
@@ -1566,9 +1909,15 @@ def train_loop(config, recorder, state=None, elastic_retry_cache=None):
       if precompiled_eval:
         warmup_list += [("eval", "eval", p_eval_step), ("eval_dropless", "eval", p_eval_step_dropless)]
       # Same shardings as the loop's batches: the loader's device_put sharding for train, the eval rules for eval.
-      train_batch_sharding = getattr(data_loader, "input_data_shardings", None) or data_sharding
+      base_train_sharding = getattr(data_loader, "input_data_shardings", None) or data_sharding
+      train_batch_sharding = sharding.get_input_batch_sharding(config, base_train_sharding, shaped_batch.keys())
       train_shaped = {
-          k: jax.ShapeDtypeStruct(v.shape, v.dtype, sharding=train_batch_sharding) for k, v in shaped_batch.items()
+          k: jax.ShapeDtypeStruct(
+              v.shape,
+              v.dtype,
+              sharding=train_batch_sharding[k] if isinstance(train_batch_sharding, dict) else train_batch_sharding,
+          )
+          for k, v in shaped_batch.items()
       }
       warmup_train_batch = make_synthetic_batch(config, train_shaped, seed=0) if precompiled_train else None
       warmup_eval_batch = make_synthetic_batch(config, shaped_eval_batch, seed=1) if precompiled_eval else None
@@ -1673,21 +2022,49 @@ def train_loop(config, recorder, state=None, elastic_retry_cache=None):
   except exceptions.StopTraining as e:
     prof.deactivate()
     max_logging.log(f"Training stopped: {str(e)}")
+    if checkpoint_manager is not None:
+      checkpointing.wait_until_finished(checkpoint_manager)
     _job_completed_gracefully = True
   finally:
-    # Flush before run_stop: the last buffered step still owes a tracked_stats event, and the
-    # reference log ends at run_stop. Not enforced by the 6.0 compliance checker.
-    metric_logger_instance.flush_metrics_and_cleanup()
-    if _job_completed_gracefully:
-      record_goodput(recorder, RECORD_JOB_END_TIME)
-      train_batch_size = config.logical_global_batch_size_to_train_on or config.global_batch_size_to_train_on
-      samples_count = (python_vars["step"] - immutable_data["start_step"]) * train_batch_size
-      # Only reached when eval never hit target_eval_loss; a converged run already
-      # logged RUN_STOP with status "success" from eval_stop.
-      mllog_utils.run_stop(status="aborted", current_epoch_num=samples_count, step=python_vars["step"])
-    train_utils.maybe_cleanup_dcn_throttling(config)
+    try:
+      # Flush before run_stop: the last buffered step still owes a tracked_stats event, and the
+      # reference log ends at run_stop. Not enforced by the 6.0 compliance checker.
+      metric_logger_instance.flush_metrics_and_cleanup()
+      if _job_completed_gracefully:
+        record_goodput(recorder, RECORD_JOB_END_TIME)
+        train_batch_size = config.logical_global_batch_size_to_train_on or config.global_batch_size_to_train_on
+        samples_count = (python_vars["step"] - immutable_data["start_step"]) * train_batch_size
+        # Only reached when eval never hit target_eval_loss; a converged run already
+        # logged RUN_STOP with status "success" from eval_stop.
+        mllog_utils.run_stop(status="aborted", current_epoch_num=samples_count, step=python_vars["step"])
+      train_utils.maybe_cleanup_dcn_throttling(config)
+    finally:
+      _cleanup_train_loop_resources(python_vars, wait_for_checkpoints=_job_completed_gracefully)
 
   return state
+
+
+def _close_checkpoint_manager_gracefully(active_checkpoint_manager: checkpointing.CheckpointManager) -> None:
+  """Waits for pending saves and closes the checkpoint manager, logging any cleanup errors."""
+  try:
+    checkpointing.wait_until_finished(active_checkpoint_manager)
+  except Exception as e:  # pylint: disable=broad-exception-caught
+    max_logging.log(f"CLEANUP: error waiting for checkpoint manager: {e}")
+  finally:
+    try:
+      active_checkpoint_manager.close()
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      max_logging.log(f"CLEANUP: error closing checkpoint manager: {e}")
+
+
+def _cleanup_train_loop_resources(python_vars: dict[str, Any], wait_for_checkpoints: bool) -> None:
+  """Waits for/closes the checkpoint manager on graceful exit and closes train_loop iterators."""
+  try:
+    active_checkpoint_manager = python_vars["checkpoint_manager"] if wait_for_checkpoints else None
+    if active_checkpoint_manager is not None:
+      _close_checkpoint_manager_gracefully(active_checkpoint_manager)
+  finally:
+    multihost_dataloading.close_iterators((python_vars["data_iterator"], python_vars["eval_data_iterator"]))
 
 
 def initialize(argv: Sequence[str]) -> tuple[pyconfig.HyperParameters, Any]:
@@ -1702,7 +2079,7 @@ def initialize(argv: Sequence[str]) -> tuple[pyconfig.HyperParameters, Any]:
     os.environ["LIBTPU_INIT_ARGS"] = (
         os.environ.get("LIBTPU_INIT_ARGS", "") + " --xla_tpu_spmd_rng_bit_generator_unsafe=true"
     )
-  # TODO: mazumdera@ : ensure missing mandatory fields in base.yml are filled in in argv,
+  # TODO: ensure missing mandatory fields in base.yml are filled in in argv,
   # or fill in here
   config = pyconfig.initialize(argv)
   max_utils.print_system_information()
@@ -1732,7 +2109,10 @@ def run(config, recorder, elastic_retry_cache=None):
       max_utils.maybe_get_transformer_engine_context(config),
       profiler.nnx_named_scope_context(),
   ):
-    train_loop(config, recorder, elastic_retry_cache=elastic_retry_cache)
+    if config.enable_threaded_diloco:
+      threaded_diloco.run_threaded_diloco(config, recorder, train_step, eval_step)
+    else:
+      train_loop(config, recorder, elastic_retry_cache=elastic_retry_cache)
 
 
 def get_train_func(config, recorder, argv):

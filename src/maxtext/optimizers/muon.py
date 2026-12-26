@@ -16,7 +16,7 @@
 
 import functools
 import math
-from typing import Callable, Literal, NamedTuple, Sequence
+from typing import Any, Callable, Literal, NamedTuple, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -360,7 +360,7 @@ def scale_by_muon(
 
     return MuonState(
         count=jnp.int32(0),
-        mu=optax.tree.zeros_like(params),
+        mu=optax.tree.zeros_like(params, dtype=mu_dtype),
         ns_coeffs=ns_coeffs_,
     )
 
@@ -384,25 +384,6 @@ def scale_by_muon(
     else:
       mu_hat = optax.tree.bias_correction(mu, beta, count_inc)
 
-    def orthogonalize_leaf(
-        leaf: jax.Array | optax.MaskedNode,
-        dim_nums: ShardedMuonDimensionNumbers | optax.MaskedNode | None,
-    ) -> jax.Array | optax.MaskedNode:
-      """Orthogonalize a single leaf tensor."""
-      if isinstance(leaf, optax.MaskedNode) or isinstance(dim_nums, optax.MaskedNode):
-        return optax.MaskedNode()
-      if dim_nums is None:
-        dim_nums = ShardedMuonDimensionNumbers()
-      return orthogonalize(
-          x=leaf,
-          ns_coeffs=state.ns_coeffs,
-          ns_steps=ns_steps,
-          precond_fn=precond_fn,
-          ns_step_fn=ns_step_fn,
-          dim_nums=dim_nums,
-          use_all_to_all=use_all_to_all,
-      )
-
     if callable(weight_dimension_numbers):
       resolved_dim_nums = weight_dimension_numbers(updates)
     elif weight_dimension_numbers is None:
@@ -410,15 +391,20 @@ def scale_by_muon(
     else:
       resolved_dim_nums = weight_dimension_numbers
 
-    def is_leaf(x):
-      return x is None or isinstance(x, (ShardedMuonDimensionNumbers, optax.MaskedNode))
-
-    updates = jax.tree.map(
-        orthogonalize_leaf,
-        mu_hat,
-        resolved_dim_nums,
-        is_leaf=is_leaf,
-    )
+    packed_items, unpack_fn = _pack_leaves(mu_hat, resolved_dim_nums, use_all_to_all=use_all_to_all)
+    orthogonalized = [
+        orthogonalize(
+            x=x,
+            ns_coeffs=state.ns_coeffs,
+            ns_steps=ns_steps,
+            precond_fn=precond_fn,
+            ns_step_fn=ns_step_fn,
+            dim_nums=dim_nums,
+            use_all_to_all=use_all_to_all,
+        )
+        for x, dim_nums in packed_items
+    ]
+    updates = unpack_fn(orthogonalized)
 
     if adaptive:
       # Scale the orthogonalized updates by the dual norm of the original
@@ -429,23 +415,52 @@ def scale_by_muon(
         if dim_nums is not None and dim_nums.split_output_chunks > 1:
           _, output_axes = _validate_split_output_chunks(x, dim_nums)
           out_ax = output_axes[0]
+          k = dim_nums.split_output_chunks
           sharding = dim_nums.sharding
-          if (
-              sharding is not None
-              and reshape_utils.is_explicit_axes(sharding)
-              and reshape_utils.get_dim_mesh_axes(sharding, out_ax)
-          ):
-            unsharded_out = _drop_axes_sharding(sharding, x.ndim, (out_ax,))
-            x = jax.reshard(x, unsharded_out)
-            y = jax.reshard(y, unsharded_out)
-          x_chunks = jnp.split(x, dim_nums.split_output_chunks, axis=out_ax)
-          y_chunks = jnp.split(y, dim_nums.split_output_chunks, axis=out_ax)
-          scaled = [jnp.sum(xc * yc) * yc for xc, yc in zip(x_chunks, y_chunks)]
-          res = jnp.concatenate(scaled, axis=out_ax)
+          out_mesh_axes = reshape_utils.get_dim_mesh_axes(sharding, out_ax)
+          out_shards = (
+              math.prod(sharding.mesh.shape.get(axis, 1) for axis in out_mesh_axes) if sharding is not None else 1
+          )
+          explicit_axes = reshape_utils.is_explicit_axes(sharding)
+          work_sharding = sharding
+          split_sharding = None
+          if sharding is not None:
+            if out_shards > 1 and k % out_shards == 0:
+              # Each output shard owns an exact integer number of chunks: reshape locally with zero communication.
+              work_sharding = _drop_axes_sharding(sharding, x.ndim, ())
+              work_spec = list(work_sharding.spec)
+              split_spec = jax.sharding.PartitionSpec(
+                  *(work_spec[:out_ax] + [work_spec[out_ax], None] + work_spec[out_ax + 1 :])
+              )
+            else:
+              if out_mesh_axes:
+                work_sharding = _drop_axes_sharding(sharding, x.ndim, (out_ax,))
+                if explicit_axes:
+                  x = jax.reshard(x, work_sharding)
+                  y = jax.reshard(y, work_sharding)
+              else:
+                work_sharding = _drop_axes_sharding(sharding, x.ndim, ())
+              work_spec = list(work_sharding.spec)
+              split_spec = jax.sharding.PartitionSpec(*(work_spec[:out_ax] + [None, None] + work_spec[out_ax + 1 :]))
+            split_sharding = jax.sharding.NamedSharding(sharding.mesh, split_spec)
+          split_shape = (*x.shape[:out_ax], k, x.shape[out_ax] // k, *x.shape[out_ax + 1 :])
+          if explicit_axes and split_sharding is not None:
+            x_r = jnp.reshape(x, split_shape, out_sharding=split_sharding)
+            y_r = jnp.reshape(y, split_shape, out_sharding=split_sharding)
+          else:
+            x_r = jnp.reshape(x, split_shape)
+            y_r = jnp.reshape(y, split_shape)
+          sum_axes = tuple(i for i in range(len(split_shape)) if i != out_ax)
+          scaled_r = jnp.sum(x_r * y_r, axis=sum_axes, keepdims=True) * y_r
+          res = (
+              jnp.reshape(scaled_r, x.shape, out_sharding=work_sharding)
+              if explicit_axes and work_sharding is not None
+              else jnp.reshape(scaled_r, x.shape)
+          )
           return reshape_utils.reshard_or_constrain(res, sharding) if sharding is not None else res
         return jnp.sum(x * y) * y
 
-      updates = jax.tree.map(scale_by_dual_norm, mu_hat, updates, resolved_dim_nums, is_leaf=is_leaf)
+      updates = jax.tree.map(scale_by_dual_norm, mu_hat, updates, resolved_dim_nums, is_leaf=_is_muon_leaf)
 
     # Downcast mu to the desired dtype
     mu = jax.tree.map(lambda x: x.astype(mu_dtype), mu)
@@ -456,6 +471,59 @@ def scale_by_muon(
     )
 
   return optax.GradientTransformation(init_fn, update_fn)
+
+
+def _is_muon_leaf(x: Any) -> bool:
+  return x is None or isinstance(x, (ShardedMuonDimensionNumbers, optax.MaskedNode))
+
+
+def _pack_leaves(
+    tree: optax.Updates,
+    resolved_dim_nums: Any,
+    use_all_to_all: bool = True,
+) -> tuple[
+    list[tuple[jax.Array, ShardedMuonDimensionNumbers]],
+    Callable[[Sequence[jax.Array]], optax.Updates],
+]:
+  """Flattens `tree` and delegates padded-leaf packing to `reshape_utils`."""
+  leaves, treedef = jax.tree.flatten(tree, is_leaf=_is_muon_leaf)
+  dim_nums_list = treedef.flatten_up_to(resolved_dim_nums)
+
+  out_template: list[jax.Array | optax.MaskedNode | None] = [None] * len(leaves)
+  packable_indices: list[int] = []
+  packable_raw: list[reshape_utils.TensorWithAxes] = []
+  passthrough_indices: list[int] = []
+  passthrough_items: list[tuple[jax.Array, ShardedMuonDimensionNumbers]] = []
+
+  for idx, (leaf, dim_nums) in enumerate(zip(leaves, dim_nums_list)):
+    if isinstance(leaf, optax.MaskedNode) or isinstance(dim_nums, optax.MaskedNode):
+      out_template[idx] = optax.MaskedNode()
+      continue
+    if dim_nums is None:
+      dim_nums = ShardedMuonDimensionNumbers()
+    if use_all_to_all and not isinstance(dim_nums.split_output_chunks, bool) and dim_nums.split_output_chunks == 1:
+      packable_indices.append(idx)
+      packable_raw.append((leaf, *_normalize_axes(leaf, dim_nums), dim_nums.sharding))
+    else:
+      passthrough_indices.append(idx)
+      passthrough_items.append((leaf, dim_nums))
+
+  packed_raw, unpack_packable = reshape_utils.pack_compatible_tensors(packable_raw)
+  packed_items = [
+      (x, ShardedMuonDimensionNumbers(reduction_axis=red_ax, output_axis=out_ax, sharding=sharding))
+      for x, red_ax, out_ax, sharding in packed_raw
+  ] + passthrough_items
+  num_packed = len(packed_raw)
+
+  def unpack_fn(orthogonalized: Sequence[jax.Array]) -> optax.Updates:
+    out_leaves = list(out_template)
+    for idx, leaf_out in zip(packable_indices, unpack_packable(orthogonalized[:num_packed])):
+      out_leaves[idx] = leaf_out
+    for idx, leaf_out in zip(passthrough_indices, orthogonalized[num_packed:]):
+      out_leaves[idx] = leaf_out
+    return jax.tree.unflatten(treedef, out_leaves)
+
+  return packed_items, unpack_fn
 
 
 def get_reshape_fns(
@@ -494,106 +562,90 @@ def orthogonalize(
     k = dim_nums.split_output_chunks
     sharding = dim_nums.sharding
     out_mesh_axes = reshape_utils.get_dim_mesh_axes(sharding, out_ax)
-    is_out_actively_sharded = bool(
-        sharding is not None and any(sharding.mesh.shape.get(axis, 1) > 1 for axis in out_mesh_axes)
-    )
-    if not is_out_actively_sharded:
-      # Fast batched path (TP=1 or unsharded): fold the `k` concatenated output matrices into an
-      # unsharded batch axis and run a single batched Newton-Schulz orthogonalization.
-      # Under 3D flattening in reshape_utils, local_batch_size == 1 replicates instead of padding to
-      # matrix_shards. Folding k chunks raises local_batch_size from 1 to k; when k < matrix_shards,
-      # replicate reduction_axes once up front to mirror that path (zero pad, 1 all-gather instead of
-      # repeated all-reduces across NS steps, and spectral preconditioning SVD under Explicit sharding).
-      # When orig_local_batch_size > 1, ceil(k * b / M) <= k * ceil(b / M), so all-to-all never increases padding.
-      replicate_matrix = False
-      if use_all_to_all and sharding is not None:
-        orig_batch_axes = tuple(ax for ax in range(x.ndim) if ax not in reduction_axes and ax != out_ax)
-        orig_batch_size = math.prod(x.shape[ax] for ax in orig_batch_axes)
-        orig_batch_mesh = reshape_utils.get_flat_mesh_axes(sharding, orig_batch_axes)
-        orig_batch_shards = math.prod(sharding.mesh.shape.get(ax, 1) for ax in orig_batch_mesh)
-        orig_local_batch_size = orig_batch_size // orig_batch_shards
-        matrix_mesh_axes = reshape_utils.get_flat_mesh_axes(sharding, reduction_axes)
-        matrix_shards = math.prod(sharding.mesh.shape.get(ax, 1) for ax in matrix_mesh_axes)
-        replicate_matrix = matrix_shards > 1 and orig_local_batch_size == 1 and k < matrix_shards
-      x_work = x
-      work_sharding = sharding
-      split_sharding = None
-      if sharding is not None:
+    out_shards = math.prod(sharding.mesh.shape.get(axis, 1) for axis in out_mesh_axes) if sharding is not None else 1
+    is_out_actively_sharded = out_shards > 1
+    keep_out_sharding = is_out_actively_sharded and k % out_shards == 0
+    # Always fold the `k` concatenated output matrices into a batch axis and run a single batched
+    # Newton-Schulz orthogonalization (never unrolling `k` separate graphs in Python, e.g. k=96 heads):
+    # - When `out_ax` is actively sharded and `k % out_shards == 0`: each TP rank already owns
+    #   `k // out_shards` complete chunks, so reshaping `(..., k * d, ...) -> (..., k, d, ...)` keeps
+    #   `out_mesh_axes` on the chunk batch axis with zero TP communication.
+    # - Otherwise (`out_ax` unsharded, or `k % out_shards != 0`): drop `out_ax` sharding (a single
+    #   all-gather when actively sharded) and run one batched orthogonalization over all `k` chunks.
+    # Under 3D flattening in reshape_utils, local_batch_size == 1 replicates instead of padding to
+    # matrix_shards. Folding `local_k` chunks raises local_batch_size from 1 to `local_k`; when
+    # `local_k < matrix_shards`, replicate `reduction_axes` once up front to mirror that path (zero
+    # pad, 1 all-gather instead of repeated all-reduces across NS steps, and spectral preconditioning
+    # SVD under Explicit sharding).
+    replicate_matrix = False
+    local_k = k // out_shards if keep_out_sharding else k
+    if use_all_to_all and sharding is not None:
+      orig_batch_axes = tuple(ax for ax in range(x.ndim) if ax not in reduction_axes and ax != out_ax)
+      orig_batch_size = math.prod(x.shape[ax] for ax in orig_batch_axes)
+      orig_batch_mesh = reshape_utils.get_flat_mesh_axes(sharding, orig_batch_axes)
+      orig_batch_shards = math.prod(sharding.mesh.shape.get(ax, 1) for ax in orig_batch_mesh)
+      orig_local_batch_size = orig_batch_size // orig_batch_shards
+      matrix_mesh_axes = reshape_utils.get_flat_mesh_axes(sharding, reduction_axes)
+      matrix_shards = math.prod(sharding.mesh.shape.get(ax, 1) for ax in matrix_mesh_axes)
+      replicate_matrix = matrix_shards > 1 and orig_local_batch_size == 1 and local_k < matrix_shards
+    x_work = x
+    work_sharding = sharding
+    split_sharding = None
+    if sharding is not None:
+      if keep_out_sharding:
+        if replicate_matrix:
+          work_sharding = _drop_axes_sharding(sharding, x.ndim, reduction_axes)
+          x_work = reshape_utils.reshard_or_constrain(x_work, work_sharding)
+        else:
+          work_sharding = _drop_axes_sharding(sharding, x.ndim, ())
+        work_spec = list(work_sharding.spec)
+        split_spec = jax.sharding.PartitionSpec(
+            *(work_spec[:out_ax] + [work_spec[out_ax], None] + work_spec[out_ax + 1 :])
+        )
+      else:
         if replicate_matrix:
           work_sharding = _drop_axes_sharding(sharding, x.ndim, (out_ax, *reduction_axes))
           x_work = reshape_utils.reshard_or_constrain(x_work, work_sharding)
         elif out_mesh_axes:
-          # Strip size-1 mesh axes on `out_ax` before reshaping (metadata-only under Explicit sharding).
+          # Drop `out_ax` sharding (metadata-only when size-1, or one all-gather when `k % out_shards != 0`).
           work_sharding = _drop_axes_sharding(sharding, x.ndim, (out_ax,))
           x_work = reshape_utils.reshard_or_constrain(x_work, work_sharding)
         else:
           work_sharding = _drop_axes_sharding(sharding, x.ndim, ())
         work_spec = list(work_sharding.spec)
         split_spec = jax.sharding.PartitionSpec(*(work_spec[:out_ax] + [None, None] + work_spec[out_ax + 1 :]))
-        split_sharding = jax.sharding.NamedSharding(sharding.mesh, split_spec)
-      explicit_axes = reshape_utils.is_explicit_axes(sharding)
-      split_shape = (*x.shape[:out_ax], k, x.shape[out_ax] // k, *x.shape[out_ax + 1 :])
-      shifted_red = tuple(ax + 1 if ax >= out_ax else ax for ax in reduction_axes)
-      split_dim_nums = ShardedMuonDimensionNumbers(
-          reduction_axis=shifted_red,
-          output_axis=(out_ax + 1,),
-          sharding=split_sharding,
-          split_output_chunks=1,
-      )
-      x_split = (
-          jnp.reshape(x_work, split_shape, out_sharding=split_sharding)
-          if explicit_axes and split_sharding is not None
-          else jnp.reshape(x_work, split_shape)
-      )
-      y_split = orthogonalize(
-          x_split,
-          ns_coeffs=ns_coeffs,
-          ns_steps=ns_steps,
-          precond_fn=precond_fn,
-          ns_step_fn=ns_step_fn,
-          dim_nums=split_dim_nums,
-          use_all_to_all=use_all_to_all and not replicate_matrix,
-      )
-      y = (
-          jnp.reshape(y_split, x.shape, out_sharding=work_sharding)
-          if explicit_axes and work_sharding is not None
-          else jnp.reshape(y_split, x.shape)
-      )
-      if sharding is not None:
-        y = reshape_utils.reshard_or_constrain(y, sharding)
-      return y
-
-    # Actively sharded output axis (e.g. TP > 1): split into `k` independent matrices along `out_ax`,
-    # reshard each chunk across the full output mesh axis, orthogonalize independently, and re-concatenate.
-    assert sharding is not None
-    explicit_mesh = reshape_utils.is_explicit_axes(sharding)
-    unsharded_out = None
-    x_to_split = x
-    if explicit_mesh:
-      unsharded_out = _drop_axes_sharding(sharding, x.ndim, (out_ax,))
-      x_to_split = jax.reshard(x, unsharded_out)
-    sub_dim_nums = ShardedMuonDimensionNumbers(
-        reduction_axis=reduction_axes,
-        output_axis=(out_ax,),
-        sharding=sharding,
+      split_sharding = jax.sharding.NamedSharding(sharding.mesh, split_spec)
+    explicit_axes = reshape_utils.is_explicit_axes(sharding)
+    split_shape = (*x.shape[:out_ax], k, x.shape[out_ax] // k, *x.shape[out_ax + 1 :])
+    shifted_red = tuple(ax + 1 if ax >= out_ax else ax for ax in reduction_axes)
+    split_dim_nums = ShardedMuonDimensionNumbers(
+        reduction_axis=shifted_red,
+        output_axis=(out_ax + 1,),
+        sharding=split_sharding,
         split_output_chunks=1,
     )
-    orth_chunks = []
-    for chunk in jnp.split(x_to_split, k, axis=out_ax):
-      chunk = reshape_utils.reshard_or_constrain(chunk, sharding)
-      orth_chunk = orthogonalize(
-          chunk,
-          ns_coeffs=ns_coeffs,
-          ns_steps=ns_steps,
-          precond_fn=precond_fn,
-          ns_step_fn=ns_step_fn,
-          dim_nums=sub_dim_nums,
-          use_all_to_all=use_all_to_all,
-      )
-      if explicit_mesh and unsharded_out is not None:
-        orth_chunk = jax.reshard(orth_chunk, unsharded_out)
-      orth_chunks.append(orth_chunk)
-    return reshape_utils.reshard_or_constrain(jnp.concatenate(orth_chunks, axis=out_ax), sharding)
+    x_split = (
+        jnp.reshape(x_work, split_shape, out_sharding=split_sharding)
+        if explicit_axes and split_sharding is not None
+        else jnp.reshape(x_work, split_shape)
+    )
+    y_split = orthogonalize(
+        x_split,
+        ns_coeffs=ns_coeffs,
+        ns_steps=ns_steps,
+        precond_fn=precond_fn,
+        ns_step_fn=ns_step_fn,
+        dim_nums=split_dim_nums,
+        use_all_to_all=use_all_to_all and not replicate_matrix,
+    )
+    y = (
+        jnp.reshape(y_split, x.shape, out_sharding=work_sharding)
+        if explicit_axes and work_sharding is not None
+        else jnp.reshape(y_split, x.shape)
+    )
+    if sharding is not None:
+      y = reshape_utils.reshard_or_constrain(y, sharding)
+    return y
 
   # We apply the following strategy:
   # 1. We reshape and reshard the input tensor.

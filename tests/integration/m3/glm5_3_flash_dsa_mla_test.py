@@ -27,11 +27,13 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
-from maxtext.m3.configs.glm5_3_flash_config import Glm5Config
-from maxtext.m3.configs.glm5_3_flash_config import Glm5Sharding
-from maxtext.m3.configs.glm5_3_flash_config import validate_no_packing
+from maxtext.m3.configs.training_config import TrainingConfig
 from maxtext.m3.core import sharding as m3_sharding
+from maxtext.m3.models.glm5_3_flash.glm5_config import Glm5ModelConfig
 from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5DsaMlaAttention
+from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5Model
+from maxtext.m3.models.glm5_3_flash.modeling_glm5_3_flash import Glm5Sharding
+from tests.utils import m3_test_utils
 import numpy as np
 import pytest
 
@@ -70,25 +72,25 @@ class Glm5DsaMlaTest(parameterized.TestCase):
     self.assertTrue(np.all(np.isfinite(b_np)), "Non-finite values in reference")
     np.testing.assert_allclose(a_np, b_np, atol=atol, rtol=rtol)
 
-  def _mini_cfg(self, **kwargs) -> Glm5Config:
-    """Constructs a mini Glm5Config for NoPE-DSA-MLA tests."""
-    d = {
-        "hidden_size": 64,
+  def _mini_cfg(self, **kwargs) -> Glm5ModelConfig:
+    """Constructs a mini Glm5ModelConfig for NoPE-DSA-MLA tests."""
+    d: dict[str, object] = {
         "q_lora_rank": 32,
-        "kv_lora_rank": 16,
-        "num_attention_heads": 4,
-        "num_key_value_heads": 4,
-        "qk_nope_head_dim": 16,
-        "v_head_dim": 16,
         "index_n_heads": 8,
-        "index_head_dim": 16,
         "index_topk": 16,
-        "dtype": "float32",
+        "index_kpool": 4,
+        "compute_dtype": "float32",
     }
+    if "dtype" in kwargs:
+      kwargs["compute_dtype"] = kwargs.pop("dtype")
+    if "weight_dtype" in kwargs:
+      kwargs["param_dtype"] = kwargs.pop("weight_dtype")
     d.update(kwargs)
-    return Glm5Config.mini_config(**d)
+    cfg = m3_test_utils.tiny_model_config("glm5.3-flash", **d)
+    assert isinstance(cfg, Glm5ModelConfig)
+    return cfg
 
-  def _hf_layer(self, c: Glm5Config) -> Glm5NextTextAttention:
+  def _hf_layer(self, c: Glm5ModelConfig) -> Glm5NextTextAttention:
     """Constructs a matching HF Glm5NextTextAttention reference layer."""
     cfg = Glm5NextTextConfig(
         hidden_size=c.hidden_size,
@@ -456,12 +458,11 @@ class Glm5DsaMlaTest(parameterized.TestCase):
     ):
       bad = self._mini_cfg()
       object.__setattr__(bad, attr, val)
-      assert bad.indexer_types is not None
       with self.assertRaisesRegex(ValueError, pat):
         Glm5DsaMlaAttention(
             bad,
             layer_idx=0,
-            indexer_type=bad.indexer_types[0],
+            indexer_type=bad.resolved_indexer_types[0],
             rngs=nnx.Rngs(0),
         )
 
@@ -475,12 +476,14 @@ class Glm5DsaMlaTest(parameterized.TestCase):
     self.assertGreater(float(jnp.max(jnp.abs(out_val))), 1e-4)
     self.assertTrue(jnp.all(out_jit[:, 6:, :] == 0.0))
 
-    # Packing rejection via decoder_segment_ids
-    packed_ids = jnp.array([[1, 2, 1, 1, 1, 1, 0, 0]], dtype=jnp.int32)
-    with self.assertRaisesRegex(ValueError, "FU-D5"):
-      validate_no_packing(packed_ids)
+    # Packing is rejected at model construction.
     with self.assertRaisesRegex(ValueError, "packing=True"):
-      self._mini_cfg(packing=True)
+      Glm5Model(
+          self._mini_cfg(),
+          rngs=nnx.Rngs(0),
+          place_on_devices=False,
+          train_cfg=TrainingConfig(data={"packing": True}),
+      )
 
   def test_bfloat16_mixed_precision(self):
     """Verifies bfloat16 mixed precision execution, indexer int32 mask, and float32 gradients."""
@@ -488,7 +491,7 @@ class Glm5DsaMlaTest(parameterized.TestCase):
     layer = Glm5DsaMlaAttention(
         cfg,
         layer_idx=0,
-        indexer_type=cfg.indexer_types[0],
+        indexer_type=cfg.resolved_indexer_types[0],
         rngs=nnx.Rngs(0),
     )
     b, s, h = 2, 8, cfg.hidden_size
@@ -541,7 +544,7 @@ class Glm5DsaMlaTest(parameterized.TestCase):
         None,
     ):
       object.__setattr__(layer.config, "dsa_attention_implementation", bad_mode)
-      with self.assertRaisesRegex(ValueError, "Unsupported Glm5Config.dsa_attention_implementation"):
+      with self.assertRaisesRegex(ValueError, "Unsupported Glm5ModelConfig.dsa_attention_implementation"):
         layer(x_dummy)
     object.__setattr__(layer.config, "dsa_attention_implementation", "dense_mask")
 

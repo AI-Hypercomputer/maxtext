@@ -16,11 +16,13 @@
 # Source from https://github.com/vllm-project/tpu-inference/blob/main/tpu_inference/kernels/sparse_core/ragged_gather.py
 
 import functools
+import numbers
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
+import numpy as np
 
 
 def main_kernel(
@@ -153,7 +155,33 @@ def main_kernel(
 
       # If multiple elements are packed in single 32-bits, extract the desired
       # elements and reorder them.
-      if packing > 1:
+      # NOMUTANTS(LCR): Shift-hoisted specialization equivalent to `elif packing > 1` below; keeps bf16 HLO unchanged.
+      if packing == 4:
+        # 8-bit payloads (e.g. float8_e4m3fn bitcast as uint8): precompute shifts/mask outside the col loop
+        # while leaving the default bf16 (packing == 2) Mosaic body untouched for HLO neutrality.
+        # NOMUTANTS(AOR): Executed inside the TPU SparseCore Mosaic kernel; verified bit-for-bit on TPU7x.
+        rshifts = [(indices[r] % packing) * dtype_bits for r in range(num_simd_lanes)]
+        mask_u32 = jnp.uint32((1 << dtype_bits) - 1)
+        for col_compute_offset in range(0, num_lanes, num_simd_lanes):
+          col_slice = pl.ds(col_vmem_start + col_compute_offset, num_simd_lanes)
+
+          out = None
+          # NOMUTANTS(SBR): Executed inside the TPU SparseCore Mosaic kernel; verified bit-for-bit on TPU7x.
+          for row_src in range(num_simd_lanes):
+            row_dst_pack = row_src % packing
+            data = out_vmem_ref[row_src, col_slice]
+            data = jnp.bitwise_and(jnp.bitwise_right_shift(data, rshifts[row_src]), mask_u32)
+
+            if row_dst_pack == 0:
+              out = data
+            else:
+              assert out is not None
+              out = jnp.bitwise_or(out, jnp.bitwise_left_shift(data, row_dst_pack * dtype_bits))
+
+            if row_dst_pack == packing - 1:
+              row_dst = row_src // packing
+              out_vmem_ref[row_dst, col_slice] = out
+      elif packing > 1:
         for col_compute_offset in range(0, num_lanes, num_simd_lanes):
           col_slice = pl.ds(col_vmem_start + col_compute_offset, num_simd_lanes)
 
@@ -406,6 +434,9 @@ def ragged_gather(
     end = jnp.pad(end, (0, 1))
 
   dtype = x.dtype
+  dtype_bits = jax.dtypes.itemsize_bits(dtype)
+  if dtype_bits == 8 and has_weights:
+    raise NotImplementedError("8-bit ragged_gather with weights is not supported.")
 
   # Guard against eager initialization on non-TPU hardware (e.g. during CPU tests).
   # pltpu.get_tpu_info() expects TPU hardware and will crash if executed on CPU.
@@ -438,20 +469,30 @@ def ragged_gather(
 
   aligned_hidden_size = pl.cdiv(hidden_size, col_size) * col_size
 
+  # SparseCore TC-tiled bitcast to uint32 supports 8-bit payloads cleanly via uint8 reinterpretation.
+  use_u8_bitcast = dtype_bits == 8 and not has_weights and dtype != jnp.uint8
+  kernel_dtype = jnp.uint8 if use_u8_bitcast else dtype
+  x_in = jax.lax.bitcast_convert_type(x, jnp.uint8) if use_u8_bitcast else x
+  if dtype_bits == 8:
+    # Ensure input leading dim is a multiple of 32 (4-way packing * 8 sublanes) for 32-bit memref bitcast.
+    in_pad = (-x_in.shape[0]) % 32
+    if in_pad:
+      x_in = jnp.pad(x_in, ((0, in_pad), (0, 0)))
+
   vector_mesh = plsc.VectorSubcoreMesh(
       num_cores=num_sc_cores,
       num_subcores=sc_info.num_subcores,
       core_axis_name="core",
       subcore_axis_name="subcore",
   )
-  return pl.kernel(
+  out = pl.kernel(
       functools.partial(
           main_kernel,
           core_axis_name=vector_mesh.core_axis_name,
           subcore_axis_name=vector_mesh.subcore_axis_name,
           has_weights=has_weights,
       ),
-      out_type=jax.ShapeDtypeStruct((out_size + out_pad_size, aligned_hidden_size), dtype),
+      out_type=jax.ShapeDtypeStruct((out_size + out_pad_size, aligned_hidden_size), kernel_dtype),
       compiler_params=pltpu.CompilerParams(
           use_tc_tiling_on_sc=True,
           disable_bounds_checks=True,
@@ -459,7 +500,7 @@ def ragged_gather(
       cost_estimate=get_cost_estimate(
           out_size=out_size + out_pad_size,
           hidden_size=aligned_hidden_size,
-          dtype_bytes=jax.dtypes.itemsize_bits(dtype) // 8,
+          dtype_bytes=dtype_bits // 8,
           has_weights=has_weights,
           flops_override=flops_override,
           bytes_accessed_override=bytes_accessed_override,
@@ -474,4 +515,428 @@ def ragged_gather(
       ],
       mesh=vector_mesh,
       name="sc_ragged_gather",
-  )(start, end, x, indices, weights)[:out_size, :hidden_size]
+  )(start, end, x_in, indices, weights)[:out_size, :hidden_size]
+  if use_u8_bitcast:
+    out = jax.lax.bitcast_convert_type(out, dtype)
+  return out
+
+
+_MAX_I32 = (1 << 31) - 1
+_SC_GATHER_1D_TILE_ELEMS = 1024
+_SC_GATHER_1D_VMEM_FRACTION = 0.85
+
+
+def _as_scalar_i32(x: jax.Array | int | np.integer, upper: int) -> jax.Array:
+  """Coerces a scalar or size-1 integer to a stopped scalar int32 clamped to ``[0, upper]`` without wraparound."""
+  if not isinstance(x, jax.Array) and isinstance(x, numbers.Integral):
+    return jax.lax.stop_gradient(jnp.int32(max(0, min(int(x), upper))))
+  arr = jax.lax.stop_gradient(jnp.asarray(x))
+  if arr.size != 1:
+    raise ValueError(f"Expected a scalar or size-1 integer array, got shape {arr.shape}.")
+  arr = jnp.reshape(arr, ())
+  if arr.dtype.itemsize < 4:
+    # Cast narrow integers to int32 before clipping so `upper` never wraps mod 2**8 or 2**16.
+    arr = arr.astype(jnp.int32)
+  return jnp.clip(arr, 0, upper).astype(jnp.int32)
+
+
+def _merge_manual_axis_type(*xs: jax.Array | None):
+  """Returns a ManualAxisType covering the union of varying manual axes across ``xs``."""
+  mats = []
+  for x in xs:
+    if x is not None:
+      mat = getattr(jax.typeof(x), "manual_axis_type", None)
+      if mat is not None:
+        mats.append(mat)
+  if not mats:
+    return None
+  unreduced = frozenset().union(*(getattr(m, "unreduced", frozenset()) for m in mats))
+  reduced = frozenset().union(*(getattr(m, "reduced", frozenset()) for m in mats))
+  if unreduced or reduced:
+    raise NotImplementedError(
+        f"ragged_gather_1d does not support unreduced={sorted(unreduced)} or reduced={sorted(reduced)} manual axes."
+    )
+  varying = frozenset().union(*(getattr(m, "varying", frozenset()) for m in mats))
+  return jax.sharding.ManualAxisType(varying=varying)
+
+
+def _normalize_indices_i32(indices: jax.Array, num_tokens: int) -> jax.Array:
+  """Converts integer ``indices`` to stopped ``int32`` without narrow-dtype wraparound."""
+  if indices.dtype == jnp.int32:
+    return jax.lax.stop_gradient(indices)
+  if indices.dtype.itemsize < 4:
+    # Narrow integer types (int8/uint8/int16/uint16) fit losslessly in int32;
+    # cast before clipping so `num_tokens - 1` never wraps modulo 2**8 or 2**16.
+    return jax.lax.stop_gradient(indices.astype(jnp.int32))
+  # Wide or unsigned 32+ bit types (uint32/int64/uint64) can exceed int32 max;
+  # clip in the source dtype (where `num_tokens - 1` fits without wrapping)
+  # before casting to int32.
+  return jax.lax.stop_gradient(jnp.clip(indices, 0, num_tokens - 1).astype(jnp.int32))
+
+
+def _gather_1d_fallback(
+    table: jax.Array,
+    indices: jax.Array,
+    cap: int,
+    valid_start: jax.Array | None,
+    valid_end: jax.Array | None,
+    src_offset: jax.Array | None,
+    fill_value: float,
+) -> jax.Array:
+  """Pure-JAX reference implementation of ``ragged_gather_1d``."""
+  table_sg = jax.lax.stop_gradient(table)
+  fill = jax.lax.stop_gradient(jnp.asarray(fill_value, dtype=table_sg.dtype))
+  if cap == 0:
+    return jax.lax.stop_gradient(jnp.empty((0,), dtype=table_sg.dtype))
+  if table_sg.shape[0] == 0:
+    return jax.lax.stop_gradient(jnp.broadcast_to(fill, (cap,)))
+  num_tokens = table_sg.shape[0]
+  indices_i32 = _normalize_indices_i32(indices, num_tokens)
+  if src_offset is not None:
+    src_off = _as_scalar_i32(src_offset, indices_i32.shape[0])
+    window_indices = jax.lax.dynamic_slice_in_dim(
+        jnp.pad(indices_i32, (0, cap)),
+        src_off,
+        cap,
+        axis=0,
+    )
+  else:
+    window_indices = indices_i32
+  if valid_start is None and valid_end is None:
+    safe_ids = jnp.clip(window_indices, 0, num_tokens - 1)
+    return jax.lax.stop_gradient(table_sg[safe_ids])
+  iota = jnp.arange(cap, dtype=jnp.int32)
+  v_start = jnp.int32(0) if valid_start is None else _as_scalar_i32(valid_start, cap)
+  v_end = jnp.int32(cap) if valid_end is None else _as_scalar_i32(valid_end, cap)
+  valid = (iota >= v_start) & (iota < v_end)
+  safe_ids = jnp.where(valid, jnp.clip(window_indices, 0, num_tokens - 1), 0)
+  return jax.lax.stop_gradient(jnp.where(valid, table_sg[safe_ids], fill))
+
+
+def ragged_gather_1d(
+    table: jax.Array,
+    indices: jax.Array,
+    cap: int,
+    *,
+    valid_start: jax.Array | None = None,
+    valid_end: jax.Array | None = None,
+    src_offset: jax.Array | None = None,
+    fill_value: float = 0.0,
+    use_single_sparsecore: bool = False,
+    enforce_fallback: bool = False,
+) -> jax.Array:
+  """Gathers a 1D slice/table on SparseCore via VMEM-staged ``plsc.load_gather``.
+
+  For output position ``i`` in ``[0, cap)``:
+  - When ``valid_start <= i < valid_end`` (defaults ``0`` and ``cap``), returns
+    ``table[clip(windowed_indices[i], 0, num_tokens - 1)]``.
+  - Otherwise, returns ``fill_value`` cast to ``table.dtype``.
+
+  When ``src_offset`` is provided, ``windowed_indices`` matches
+  ``jax.lax.dynamic_slice_in_dim(jnp.pad(indices, (0, cap)), offset, cap, axis=0)``
+  with ``offset`` clamped to ``[0, indices.shape[0]]``. When ``src_offset`` is
+  ``None``, ``indices`` must have shape ``(cap,)``.
+
+  For ``bfloat16`` inputs, the table is packed 2 values per ``int32`` word in
+  SparseCore VMEM (little-endian low=even, high=odd) to halve VMEM footprint,
+  unpacked to IEEE-754 ``float32`` bit patterns in ``int32`` output, and cast
+  back via ``.astype(jnp.bfloat16)``. Note the TPU ``float32 -> bfloat16``
+  subnormal flush-to-zero (FTZ) caveat: every normal ``bfloat16`` value
+  (``|x| >= 2**-126 ~= 1.175e-38``), ``+/-0.0``, ``+/-inf``, and ``+qNaN`` is
+  bit-exact, while subnormal ``bfloat16`` inputs flush to ``+/-0.0`` (quantization
+  scale generators clamp zero/subnormal scales away from this regime).
+  For ``float32`` inputs, raw 32-bit patterns are preserved bit-exactly.
+
+  All outputs are wrapped in ``jax.lax.stop_gradient`` so differentiation/remat
+  never attempts to differentiate through the SparseCore kernel. Falls back to
+  a pure-JAX implementation on non-TPU hosts, chips without SparseCore,
+  unsupported dtypes, empty inputs, tables exceeding the SparseCore VMEM
+  budget, or padded/windowed lengths exceeding signed ``int32`` range. Raises
+  ``ValueError`` if ``cap`` or ``indices.shape[0]`` exceeds signed ``int32``,
+  and ``NotImplementedError`` for ``unreduced`` or ``reduced`` manual axes.
+
+  Args:
+    table: 1D input table of shape ``(num_tokens,)`` (``bfloat16`` or ``float32``
+      for the SparseCore kernel; other dtypes use the fallback).
+    indices: 1D integer index array of shape ``(total_slots,)`` (or ``(cap,)``
+      when ``src_offset`` is ``None``).
+    cap: Static non-negative output length.
+    valid_start: Optional scalar start of the valid output range (inclusive).
+    valid_end: Optional scalar end of the valid output range (exclusive).
+    src_offset: Optional scalar starting offset into zero-padded ``indices``.
+    fill_value: Fill value for output positions outside ``[valid_start, valid_end)``.
+    use_single_sparsecore: If True, launch on 1 SparseCore instead of all cores.
+    enforce_fallback: If True, unconditionally use the pure-JAX fallback.
+
+  Returns:
+    Non-differentiable 1D array of shape ``(cap,)`` and dtype ``table.dtype``.
+  """
+  if cap < 0:
+    raise ValueError(f"cap must be non-negative, got {cap}.")
+  if table.ndim != 1:
+    raise ValueError(f"ragged_gather_1d expects a 1D table, got shape {table.shape}.")
+  if indices.ndim != 1:
+    raise ValueError(f"ragged_gather_1d expects 1D indices, got shape {indices.shape}.")
+  if src_offset is None and indices.shape != (cap,):
+    raise ValueError(f"Expected indices.shape == ({cap},) when src_offset is None, got {indices.shape}.")
+  if cap > _MAX_I32 or indices.shape[0] > _MAX_I32:
+    raise ValueError(f"cap ({cap}) and indices.shape[0] ({indices.shape[0]}) must fit in int32 (<= {_MAX_I32}).")
+
+  num_tokens = table.shape[0]
+  if (
+      enforce_fallback
+      or table.dtype not in (jnp.bfloat16, jnp.float32)
+      or num_tokens == 0
+      or indices.shape[0] == 0
+      or cap == 0
+      or not pltpu.is_tpu_device()
+  ):
+    return _gather_1d_fallback(table, indices, cap, valid_start, valid_end, src_offset, fill_value)
+
+  is_bf16 = table.dtype == jnp.bfloat16
+  packing = 2 if is_bf16 else 1
+  # Tables of at most one packed 32-bit word (`num_tokens <= 2` for bf16, `<= 1`
+  # for f32) collapse `plsc.load_gather`'s index expression to a static splat of
+  # 0 (triggering a SparseCore backend bug on some builds); the pure-JAX path is
+  # also simpler and avoids kernel launch overhead for tiny tables.
+  if num_tokens <= packing:
+    return _gather_1d_fallback(table, indices, cap, valid_start, valid_end, src_offset, fill_value)
+
+  sc_info = pltpu.get_tpu_info().sparse_core
+  if sc_info is None:
+    return _gather_1d_fallback(table, indices, cap, valid_start, valid_end, src_offset, fill_value)
+
+  num_lanes = sc_info.num_lanes
+  num_subcores = sc_info.num_subcores
+  # Keep DMA slices aligned to both the SC SIMD width and the DMA granule size.
+  dma_align = pl.cdiv(sc_info.dma_granule_size_bytes, 4 * num_lanes) * num_lanes
+  table_align = packing * dma_align
+  table_pad_len = pl.cdiv(num_tokens, table_align) * table_align
+  table_packed_len = table_pad_len // packing
+
+  tile_elems = _SC_GATHER_1D_TILE_ELEMS if cap >= _SC_GATHER_1D_TILE_ELEMS else pl.cdiv(cap, dma_align) * dma_align
+  has_src_offset = src_offset is not None
+  ids_vmem_len = (tile_elems + dma_align) if has_src_offset else tile_elems
+
+  table_vmem_bytes = table_packed_len * 4
+  scratch_overhead_bytes = (dma_align + ids_vmem_len + 2 * tile_elems) * 4
+  if table_vmem_bytes + scratch_overhead_bytes > int(sc_info.vmem_capacity_bytes * _SC_GATHER_1D_VMEM_FRACTION):
+    return _gather_1d_fallback(table, indices, cap, valid_start, valid_end, src_offset, fill_value)
+
+  orig_total_slots = indices.shape[0]
+  cap_pad = pl.cdiv(cap, tile_elems) * tile_elems
+  if has_src_offset:
+    ids_pad_len = max(ids_vmem_len, pl.cdiv(orig_total_slots, dma_align) * dma_align)
+  else:
+    ids_pad_len = cap_pad
+  if cap_pad > _MAX_I32 or ids_pad_len > _MAX_I32 or (has_src_offset and orig_total_slots + cap_pad > _MAX_I32):
+    return _gather_1d_fallback(table, indices, cap, valid_start, valid_end, src_offset, fill_value)
+
+  # Stop gradients on inputs before entering pl.kernel so autodiff / remat sees
+  # no tangent tracers through the non-differentiable SparseCore custom call.
+  table_sg = jax.lax.stop_gradient(table)
+  table_pad = jnp.pad(table_sg, (0, table_pad_len - num_tokens)) if table_pad_len > num_tokens else table_sg
+  if is_bf16:
+    table_i32 = jax.lax.bitcast_convert_type(table_pad.reshape((table_packed_len, 2)), jnp.int32)
+  else:
+    table_i32 = jax.lax.bitcast_convert_type(table_pad, jnp.int32)
+
+  num_tiles = cap_pad // tile_elems
+  ids_base = _normalize_indices_i32(indices, num_tokens)
+  ids_i32 = jnp.pad(ids_base, (0, ids_pad_len - orig_total_slots)) if ids_pad_len > orig_total_slots else ids_base
+
+  v_start_clamped = jnp.int32(0) if valid_start is None else _as_scalar_i32(valid_start, cap)
+  v_end_clamped = jnp.int32(cap) if valid_end is None else _as_scalar_i32(valid_end, cap)
+  src_off_clamped = _as_scalar_i32(src_offset, orig_total_slots) if src_offset is not None else jnp.int32(0)
+  if is_bf16:
+    fill_bf16 = jax.lax.stop_gradient(jnp.asarray(fill_value, dtype=jnp.bfloat16))
+    fill_u16 = jax.lax.bitcast_convert_type(fill_bf16, jnp.uint16)
+    fill_bits = jax.lax.bitcast_convert_type(
+        jax.lax.shift_left(fill_u16.astype(jnp.uint32), jnp.uint32(16)),
+        jnp.int32,
+    )
+  else:
+    fill_f32 = jax.lax.stop_gradient(jnp.asarray(fill_value, dtype=jnp.float32))
+    fill_bits = jax.lax.bitcast_convert_type(fill_f32, jnp.int32)
+
+  meta = (
+      jnp.zeros((dma_align,), dtype=jnp.int32)
+      .at[0]
+      .set(v_start_clamped)
+      .at[1]
+      .set(v_end_clamped)
+      .at[2]
+      .set(src_off_clamped)
+      .at[3]
+      .set(fill_bits)
+  )
+
+  num_sc_cores = 1 if use_single_sparsecore else sc_info.num_cores
+  total_subcores = num_sc_cores * num_subcores
+  max_dma_start_val = ids_pad_len - ids_vmem_len
+
+  mesh = plsc.VectorSubcoreMesh(
+      num_cores=num_sc_cores,
+      num_subcores=num_subcores,
+      core_axis_name="core",
+      subcore_axis_name="subcore",
+  )
+
+  def _kernel(
+      meta_hbm_ref,
+      table_hbm_ref,
+      ids_hbm_ref,
+      out_hbm_ref,
+      meta_vmem_ref,
+      table_vmem_ref,
+      ids_vmem_ref,
+      out_vmem_ref,
+      fill_vmem_ref,
+      sem_ref,
+  ):
+    subcore_id = jax.lax.axis_index("subcore") if num_subcores > 1 else jnp.int32(0)
+    core_id = jax.lax.axis_index("core") if num_sc_cores > 1 else jnp.int32(0)
+    gid = core_id * num_subcores + subcore_id
+
+    dma_meta = pltpu.make_async_copy(meta_hbm_ref, meta_vmem_ref, sem_ref.at[0])
+    dma_table = pltpu.make_async_copy(table_hbm_ref, table_vmem_ref, sem_ref.at[1])
+    dma_meta.start()
+    dma_table.start()
+    dma_meta.wait()
+
+    meta_vec = meta_vmem_ref[...]
+    v_start = meta_vec[0]
+    v_end = meta_vec[1]
+    src_off = meta_vec[2]
+    fill_b = meta_vec[3]
+
+    # Populate fill_vmem_ref while the larger table DMA completes in the background.
+    fill_v = jnp.broadcast_to(fill_b, (num_lanes,))
+
+    @pl.loop(0, tile_elems, step=num_lanes)
+    def _init_fill(off):
+      fill_vmem_ref[pl.ds(off, num_lanes)] = fill_v
+
+    dma_table.wait()
+
+    iota = jax.lax.iota(jnp.int32, num_lanes)
+    zero_v = jnp.zeros((num_lanes,), dtype=jnp.int32)
+    one_v = jnp.ones((num_lanes,), dtype=jnp.int32)
+    shift16_v = jnp.full((num_lanes,), 16, dtype=jnp.int32)
+    mask_hi16_v = jnp.full((num_lanes,), -65536, dtype=jnp.int32)  # 0xFFFF0000
+    max_tok_v = jnp.full((num_lanes,), num_tokens - 1, dtype=jnp.int32)
+    v_start_v = jnp.broadcast_to(v_start, (num_lanes,))
+    v_end_v = jnp.broadcast_to(v_end, (num_lanes,))
+    orig_total_slots_v = jnp.full((num_lanes,), orig_total_slots, dtype=jnp.int32)
+    max_ids_vmem_idx_v = jnp.full((num_lanes,), ids_vmem_len - 1, dtype=jnp.int32)
+    max_dma_start = jnp.int32(max_dma_start_val)
+    empty_range = v_start >= v_end
+
+    def _decode_table_bits(safe_ids: jax.Array) -> jax.Array:
+      if is_bf16:
+        word = plsc.load_gather(table_vmem_ref, [jax.lax.shift_right_arithmetic(safe_ids, one_v)])
+        is_even = (safe_ids & one_v) == zero_v
+        return jnp.where(
+            is_even,
+            jax.lax.shift_left(word, shift16_v),
+            word & mask_hi16_v,
+        )
+      return plsc.load_gather(table_vmem_ref, [safe_ids])
+
+    @pl.loop(0, pl.cdiv(num_tiles, total_subcores))
+    def _tile_loop(step):
+      tile_idx = step * total_subcores + gid
+
+      @pl.when(tile_idx < num_tiles)
+      def _process_tile():
+        tile_start = tile_idx * tile_elems
+        tile_end = tile_start + tile_elems
+        is_empty = empty_range | (tile_end <= v_start) | (tile_start >= v_end)
+
+        @pl.when(is_empty)
+        def _write_fill():
+          pltpu.sync_copy(fill_vmem_ref, out_hbm_ref.at[pl.ds(tile_start, tile_elems)])
+
+        @pl.when(~is_empty)
+        def _gather_tile():
+          if has_src_offset:
+            src_pos = src_off + tile_start
+            raw_aligned = (src_pos // dma_align) * dma_align
+            dma_start = jnp.minimum(raw_aligned, max_dma_start)
+            pltpu.sync_copy(ids_hbm_ref.at[pl.ds(dma_start, ids_vmem_len)], ids_vmem_ref)
+            skew = src_pos - dma_start
+            full_valid = (tile_start >= v_start) & (tile_end <= v_end) & (src_pos + tile_elems <= orig_total_slots)
+          else:
+            pltpu.sync_copy(ids_hbm_ref.at[pl.ds(tile_start, tile_elems)], ids_vmem_ref)
+            src_pos = tile_start
+            skew = jnp.int32(0)
+            full_valid = (tile_start >= v_start) & (tile_end <= v_end)
+
+          @pl.when(full_valid)
+          def _fast_tile():
+            @pl.loop(0, tile_elems, step=num_lanes)
+            def _fast_chunk(off):
+              if has_src_offset:
+                tid = plsc.load_gather(ids_vmem_ref, [(skew + off) + iota])
+              else:
+                tid = ids_vmem_ref[pl.ds(off, num_lanes)]
+              safe_ids = jnp.minimum(jnp.maximum(tid, zero_v), max_tok_v)
+              out_vmem_ref[pl.ds(off, num_lanes)] = _decode_table_bits(safe_ids)
+
+          @pl.when(~full_valid)
+          def _masked_tile():
+            @pl.loop(0, tile_elems, step=num_lanes)
+            def _masked_chunk(off):
+              pos = (tile_start + off) + iota
+              valid = (pos >= v_start_v) & (pos < v_end_v)
+              if has_src_offset:
+                g = (src_pos + off) + iota
+                in_bounds = g < orig_total_slots_v
+                v_idx = jnp.minimum(jnp.maximum((skew + off) + iota, zero_v), max_ids_vmem_idx_v)
+                tid = jnp.where(
+                    in_bounds,
+                    plsc.load_gather(ids_vmem_ref, [v_idx]),
+                    zero_v,
+                )
+              else:
+                tid = ids_vmem_ref[pl.ds(off, num_lanes)]
+              safe_ids = jnp.where(
+                  valid,
+                  jnp.minimum(jnp.maximum(tid, zero_v), max_tok_v),
+                  zero_v,
+              )
+              bits = _decode_table_bits(safe_ids)
+              out_vmem_ref[pl.ds(off, num_lanes)] = jnp.where(valid, bits, fill_v)
+
+          pltpu.sync_copy(out_vmem_ref, out_hbm_ref.at[pl.ds(tile_start, tile_elems)])
+
+  out_mat = _merge_manual_axis_type(table, indices, valid_start, valid_end, src_offset)
+  out_type_kwargs = {"manual_axis_type": out_mat} if out_mat is not None else {}
+  bytes_accessed = total_subcores * table_packed_len * 4 + cap_pad * 8
+  out_i32 = pl.kernel(
+      _kernel,
+      out_type=jax.ShapeDtypeStruct((cap_pad,), jnp.int32, **out_type_kwargs),
+      scratch_types=[
+          pltpu.VMEM((dma_align,), jnp.int32),
+          pltpu.VMEM((table_packed_len,), jnp.int32),
+          pltpu.VMEM((ids_vmem_len,), jnp.int32),
+          pltpu.VMEM((tile_elems,), jnp.int32),
+          pltpu.VMEM((tile_elems,), jnp.int32),
+          pltpu.SemaphoreType.DMA((2,)),
+      ],
+      mesh=mesh,
+      compiler_params=pltpu.CompilerParams(
+          use_tc_tiling_on_sc=False,
+          disable_bounds_checks=True,
+      ),
+      cost_estimate=pl.CostEstimate(
+          flops=0,
+          bytes_accessed=bytes_accessed,
+          transcendentals=0,
+      ),
+      name="sc_ragged_gather_1d",
+  )(meta, table_i32, ids_i32)
+
+  out_f32 = jax.lax.bitcast_convert_type(out_i32[:cap], jnp.float32)
+  out = out_f32.astype(jnp.bfloat16) if is_bf16 else out_f32
+  return jax.lax.stop_gradient(out)

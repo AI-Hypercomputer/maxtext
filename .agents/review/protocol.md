@@ -28,7 +28,7 @@ never be sarcastic or condescending.
 **Baseline standards:** Evaluate all changed code and tests against root
 `AGENTS.md` (read it first if it is not already in context) and every matching
 domain guide in `.agents/review/` (`workflows.md`, `config-checkpoint.md`,
-`kernels.md`, `performance.md`). Do **not** comment on CI-enforced style nits
+`kernels.md`, `m3.md`, `performance.md`, `testing.md`). Do **not** comment on CI-enforced style nits
 (`pyink` indentation/line length) or license headers from `AGENTS.md`.
 
 ## Review Constraints
@@ -156,7 +156,10 @@ are worth posting.
        reads as "done".
      - **Security:** shell or command injection, unsafe deserialization (e.g.,
        `pickle`, or `yaml.load` without a safe loader), secrets in code or logs,
-       and, in GitHub workflows, untrusted `${{ github.event.* }}` values
+       internal-only links, changelist IDs (suggest replacing with the
+       corresponding GitHub PR number when one exists), or local developer home
+       paths in public diffs (files exported outside internal-only paths), and,
+       in GitHub workflows, untrusted `${{ github.event.* }}` values
        interpolated into `run:` steps, `pull_request_target` jobs that check out
        PR code, or overly broad `permissions`.
    - Keep a defect only if you can name the input, config, or code path that

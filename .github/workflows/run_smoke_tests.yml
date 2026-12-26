@@ -1,0 +1,94 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# This workflow runs the smoke test on a MaxText TPU Docker image, the full-size Qwen3-4B pre-training for a few
+# steps, and tags the image verified-smoke-<tag> or failed-smoke-<tag>. The TPU Docker Images Pipeline dispatches it
+# for the nightly image, so a failure doesn't fail the pipeline.
+
+name: MaxText Smoke Tests on Docker Images
+run-name: Smoke tests on ${{ inputs.image_name }}:${{ inputs.image_tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      repository_name:
+        description: 'The repository of the image, e.g. maxtext-images'
+        required: true
+        type: string
+      image_name:
+        description: 'The image to test, e.g. maxtext_jax_nightly'
+        required: true
+        type: string
+      image_tag:
+        description: 'The tag of the image, e.g. the run ID of the TPU Docker Images Pipeline'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Smoke Tests
+    if: github.repository == 'AI-Hypercomputer/maxtext'
+    uses: ./.github/workflows/run_tests_against_package.yml
+    with:
+      flavor: tpu-smoke-pre-training
+      device_type: tpu
+      device_name: v6e-4
+      cloud_runner: linux-x86-ct6e-180-4tpu
+      repository_name: ${{ inputs.repository_name }}
+      base_image: ${{ inputs.image_name }}:${{ inputs.image_tag }}
+      pytest_addopts: tests/integration/train_full_size_model_test.py::TrainFullSizeModelTest::test_qwen3_4b_trains
+      # The node ID picks the test, so the marker only has to keep it, and every TPU test is tpu_only.
+      pytest_marker: tpu_only
+      # The smoke test is scheduled_only.
+      is_scheduled_run: true
+      maxtext_installed: true
+      xla_python_client_mem_fraction: '0.75'
+      # An expression, because actionlint reads a literal 'false' as a boolean, and this input is a string.
+      tf_force_gpu_allow_growth: "${{ 'false' }}"
+      container_resource_option: '--init --privileged'
+
+  tag_docker_image:
+    name: Tag Docker Image
+    needs: test
+    # Tags a passed or a failed test, but not a skipped one. !cancelled() keeps the implicit success() from skipping
+    # this job after a failed test.
+    if: >-
+      ${{ !cancelled() &&
+      github.repository == 'AI-Hypercomputer/maxtext' &&
+      (needs.test.result == 'success' || needs.test.result == 'failure') }}
+    runs-on: linux-x86-n4-16-buildkit
+    container: us-docker.pkg.dev/artifact-foundry-prod/docker-3p-trusted/google/cloud-sdk:528.0.0
+    steps:
+      - name: Configure Docker
+        run: gcloud auth configure-docker us-docker.pkg.dev -q
+      - name: Add the result tag
+        shell: bash
+        env:
+          PROJECT_NAME: ${{ vars.PROJECT_NAME }}
+          REPOSITORY_NAME: ${{ inputs.repository_name }}
+          IMAGE_NAME: ${{ inputs.image_name }}
+          IMAGE_TAG: ${{ inputs.image_tag }}
+          TEST_RESULT: ${{ needs.test.result }}
+        run: |
+          SOURCE_IMAGE="us-docker.pkg.dev/${PROJECT_NAME}/${REPOSITORY_NAME}/${IMAGE_NAME}"
+          if [[ "${TEST_RESULT}" == "success" ]]; then
+            gcloud container images add-tag "${SOURCE_IMAGE}:${IMAGE_TAG}" "${SOURCE_IMAGE}:verified-smoke-${IMAGE_TAG}" --quiet
+            # A passing re-run drops the tag of the failed attempt, as promote_docker_image.yml does for E2E.
+            gcloud container images untag "${SOURCE_IMAGE}:failed-smoke-${IMAGE_TAG}" --quiet 2>/dev/null || true
+          else
+            gcloud container images add-tag "${SOURCE_IMAGE}:${IMAGE_TAG}" "${SOURCE_IMAGE}:failed-smoke-${IMAGE_TAG}" --quiet
+          fi

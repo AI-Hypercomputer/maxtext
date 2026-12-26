@@ -13,4 +13,8 @@
 # limitations under the License.
 """Megablox kernel"""
 
-from maxtext.kernels.megablox.ops import TcUnsortCfg, gmm
+from maxtext.kernels.megablox.ops import gmm
+from maxtext.kernels.megablox.ops import gmm_dswiglu
+from maxtext.kernels.megablox.ops import gmm_dswiglu_bwd
+from maxtext.kernels.megablox.ops import gmm_silu
+from maxtext.kernels.megablox.ops import TcUnsortCfg

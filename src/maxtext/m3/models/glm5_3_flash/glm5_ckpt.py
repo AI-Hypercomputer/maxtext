@@ -31,8 +31,8 @@ from etils import epath
 from flax import nnx
 import jax
 import jax.numpy as jnp
-from maxtext.m3.configs import glm5_3_flash_config as glm5_config
 from maxtext.m3.models.glm5_3_flash import create_mini_slice
+from maxtext.m3.models.glm5_3_flash import glm5_config
 from maxtext.m3.models.glm5_3_flash import modeling_glm5_3_flash
 import ml_dtypes
 import numpy as np
@@ -111,12 +111,11 @@ _CLI_OWNED_CONFIG_KEYS: frozenset[str] = frozenset(
     {
         "num_hidden_layers",
         "num_nextn_predict_layers",
+        "param_dtype",
         "weight_dtype",
     }
 )
-_ALLOWED_CONFIG_JSON_KEYS: frozenset[str] = (
-    frozenset(f.name for f in dataclasses.fields(glm5_config.Glm5Config)) - _CLI_OWNED_CONFIG_KEYS
-)
+_ALLOWED_CONFIG_JSON_KEYS: frozenset[str] = frozenset(glm5_config.Glm5ModelConfig.model_fields) - _CLI_OWNED_CONFIG_KEYS
 _TUPLE_CONFIG_KEYS: frozenset[str] = frozenset(
     {
         "layer_types",
@@ -402,17 +401,17 @@ class _ConversionWorkUnit:
 
 
 def iter_conversion_specs(
-    config: glm5_config.Glm5Config,
+    config: glm5_config.Glm5ModelConfig,
     *,
     include_mtp: bool,
 ) -> list[ConversionSpec]:
-  """Generates all HuggingFace-to-MaxText conversion specs for a Glm5Config.
+  """Generates all HuggingFace-to-MaxText conversion specs for a Glm5ModelConfig.
 
   Single owner of the HuggingFace safetensors key mapping.
   Target paths correspond to attribute paths on Glm5Model.
 
   Args:
-    config: Glm5Config defining the model architecture.
+    config: Glm5ModelConfig defining the model architecture.
     include_mtp: Whether to include MTP layer specifications.
 
   Returns:
@@ -421,8 +420,8 @@ def iter_conversion_specs(
   if include_mtp and config.num_nextn_predict_layers == 0:
     raise ValueError("include_mtp=True requires config.num_nextn_predict_layers > 0.")
   specs: list[ConversionSpec] = []
-  p_dt = getattr(jnp, config.weight_dtype)
-  r_dt = getattr(jnp, config.router_param_dtype)
+  p_dt = getattr(jnp, getattr(config.param_dtype, "value", config.param_dtype))
+  r_dt = jnp.float32
 
   def _add(
       hf_keys: tuple[str, ...],
@@ -626,9 +625,7 @@ def iter_conversion_specs(
 
   num_prefix = min(config.num_hidden_layers, config.first_k_dense_replace)
   num_sb = (config.num_hidden_layers - num_prefix) // 4
-  layer_types = config.layer_types
-  if layer_types is None:
-    raise ValueError("config.layer_types must not be None.")
+  layer_types = config.resolved_layer_types
 
   for l in range(config.num_hidden_layers):
     sec, b_idx, s_idx = modeling_glm5_3_flash.layer_to_block_slot(
@@ -1008,7 +1005,7 @@ def restore_orbax_checkpoint(
 
 def _discover_and_validate_checkpoint(
     hf_checkpoint_dir: str,
-    config: glm5_config.Glm5Config,
+    config: glm5_config.Glm5ModelConfig,
     *,
     slice_to_config_layers: bool,
     ignore_mtp_layer: bool,
@@ -1118,7 +1115,7 @@ def _fill_moe_expert_chunk(
 def _convert_hf_checkpoint_to_orbax_in_memory(
     hf_checkpoint_dir: str,
     orbax_output_dir: str,
-    config: glm5_config.Glm5Config,
+    config: glm5_config.Glm5ModelConfig,
     *,
     ignore_mtp_layer: bool,
     slice_to_config_layers: bool,
@@ -1187,7 +1184,7 @@ def _convert_hf_checkpoint_to_orbax_in_memory(
 def convert_hf_checkpoint_to_orbax(
     hf_checkpoint_dir: str,
     orbax_output_dir: str,
-    config: glm5_config.Glm5Config,
+    config: glm5_config.Glm5ModelConfig,
     *,
     ignore_mtp_layer: bool,
     slice_to_config_layers: bool,
@@ -1203,7 +1200,7 @@ def convert_hf_checkpoint_to_orbax(
   Args:
     hf_checkpoint_dir: Directory containing HuggingFace safetensors checkpoint.
     orbax_output_dir: Destination directory for the saved Orbax checkpoint.
-    config: Glm5Config model configuration.
+    config: Glm5ModelConfig model configuration.
     ignore_mtp_layer: Whether to omit MTP layer 46 weights.
     slice_to_config_layers: Whether to slice checkpoint keys to config layers.
     num_workers: Number of concurrent worker threads (must be >= 1).
@@ -1649,8 +1646,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
       type=str,
       required=True,
       help=(
-          "Path to JSON file containing Glm5Config field overrides (rather than"
-          " an HF config.json), or 'none' to use default config fields."
+          "Path to JSON file containing Glm5ModelConfig field overrides (rather"
+          " than an HF config.json), or 'none' to use default config fields."
       ),
   )
   parser.add_argument(
@@ -1670,8 +1667,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def create_glm5_config_from_cli_args(
     args: argparse.Namespace,
-) -> glm5_config.Glm5Config:
-  """Validates parsed CLI arguments and constructs a Glm5Config instance."""
+) -> glm5_config.Glm5ModelConfig:
+  """Validates parsed CLI arguments and constructs a Glm5ModelConfig instance."""
   if args.num_hidden_layers < 1:
     raise ValueError(f"--num_hidden_layers must be >= 1, got {args.num_hidden_layers}")
   if args.num_nextn_predict_layers not in (0, 1):
@@ -1682,10 +1679,11 @@ def create_glm5_config_from_cli_args(
     )
 
   if args.config_json == "none":
-    return glm5_config.Glm5Config(
+    return glm5_config.Glm5ModelConfig.glm5_3_flash(
         num_hidden_layers=args.num_hidden_layers,
+        first_k_dense_replace=min(3, args.num_hidden_layers),
         num_nextn_predict_layers=args.num_nextn_predict_layers,
-        weight_dtype=args.weight_dtype,
+        param_dtype=args.weight_dtype,
     )
 
   if "://" in args.config_json:
@@ -1706,20 +1704,21 @@ def create_glm5_config_from_cli_args(
     raise ValueError(f"config_json must not specify CLI-owned keys {sorted(overlap)};" " pass them via CLI flags only.")
   unknown = set(raw_overrides.keys()) - _ALLOWED_CONFIG_JSON_KEYS
   if unknown:
-    raise ValueError(f"Unknown Glm5Config keys in config_json: {sorted(unknown)}")
+    raise ValueError(f"Unknown Glm5ModelConfig keys in config_json: {sorted(unknown)}")
 
   overrides = dict(raw_overrides)
+  overrides.setdefault("first_k_dense_replace", min(3, args.num_hidden_layers))
   for tk in _TUPLE_CONFIG_KEYS:
     if tk in overrides:
       if not isinstance(overrides[tk], list):
         raise TypeError(f"Expected JSON list for {tk!r}, got {type(overrides[tk])}")
       overrides[tk] = tuple(overrides[tk])
 
-  return glm5_config.Glm5Config(
+  return glm5_config.Glm5ModelConfig.glm5_3_flash(
       **overrides,
       num_hidden_layers=args.num_hidden_layers,
       num_nextn_predict_layers=args.num_nextn_predict_layers,
-      weight_dtype=args.weight_dtype,
+      param_dtype=args.weight_dtype,
   )
 
 

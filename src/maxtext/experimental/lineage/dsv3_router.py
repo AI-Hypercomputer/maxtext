@@ -97,7 +97,7 @@ def _should_tc_fallback(
   `_psum_scatter_routing_metadata`) consult this. Token dispatch and combine
   always run as aggregated SparseCore 0 `compute_on` blocks: emitting them as
   plain collectives splits them into separately scheduled SparseCore offloads
-  (cl/999064204 applied the fallback to them too; pdb=2 8x16x16 profiles showed
+  (PR #5749 applied the fallback to them too; pdb=2 8x16x16 profiles showed
   the dispatch all-gathers landing on SparseCore 0 un-aggregated).
 
   On small per-device token counts (< MULTI_AXIS_TC_FALLBACK_TOKEN_THRESHOLD,

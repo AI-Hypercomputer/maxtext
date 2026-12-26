@@ -33,9 +33,10 @@ from absl.testing import parameterized
 from flax import nnx
 import jax
 import jax.numpy as jnp
-from maxtext.m3.configs import glm5_3_flash_config as glm5_config
+from maxtext.m3.models.glm5_3_flash import glm5_config
 from maxtext.m3.models.glm5_3_flash import modeling_glm5_3_flash
 from tests.utils import glm5_test_utils
+from tests.utils import m3_test_utils
 from tests.utils import zero_gen_logits_checker
 import numpy as np
 import pytest
@@ -394,12 +395,10 @@ def _load_1layer_into_hf(
 
 def _construct_mini_configs(
     num_hidden_layers: int = 5,
-    scan_layers: bool = False,
     dtype: str = "float32",
     weight_dtype: str = "float32",
     index_topk: int = 16,
-    enable_debug_stats: bool = False,
-) -> tuple[glm5_config.Glm5Config, hf_cfg.Glm5NextTextConfig]:
+) -> tuple[glm5_config.Glm5ModelConfig, hf_cfg.Glm5NextTextConfig]:
   """Constructs aligned JAX and HuggingFace model configurations with mini dimensions."""
   kws = (
       "hidden_size=64 intermediate_size=128 moe_intermediate_size=32"
@@ -409,27 +408,33 @@ def _construct_mini_configs(
       " linear_num_key_heads=4 linear_num_value_heads=4"
       " linear_key_head_dim=16 linear_value_head_dim=16"
   )
-  args = {k: int(v) for k, v in (s.split("=") for s in kws.split())}
+  args: dict[str, Any] = {k: int(v) for k, v in (s.split("=") for s in kws.split())}
   args.update(
       num_hidden_layers=num_hidden_layers,
-      scan_layers=scan_layers,
       index_topk=index_topk,
       kda_implementation="xla",
       vocab_size=256,
-      dtype=dtype,
-      weight_dtype=weight_dtype,
-      enable_debug_stats=enable_debug_stats,
+      compute_dtype=dtype,
+      param_dtype=weight_dtype,
   )
-  c = glm5_config.Glm5Config.mini_config(**args)
-  hf_args = {x: args[x] for x in args if not x.startswith("linear_") and x not in ("qk_head_dim", "enable_debug_stats")}
+  c = m3_test_utils.tiny_model_config(
+      "glm5.3-flash",
+      first_k_dense_replace=min(3, num_hidden_layers),
+      index_kpool=4,
+      **args,
+  )
+  assert isinstance(c, glm5_config.Glm5ModelConfig)
+  hf_args = {
+      x: args[x] for x in args if not x.startswith("linear_") and x not in ("qk_head_dim", "compute_dtype", "param_dtype")
+  }
   hf_k = (
       "vocab_size pad_token_id num_hidden_layers _attn_implementation "
       "index_kpool linear_num_heads linear_head_dim linear_conv_kernel_dim"
   ).split()
   hf_args.update(zip(hf_k, (256, 0, num_hidden_layers, "eager", 4, 4, 16, 4)))
-  hf_args["mlp_layer_types"] = ["dense"] * 3 + ["sparse"] * (num_hidden_layers - 3)
-  hf_args["layer_types"] = list(c.layer_types)
-  hf_args["indexer_types"] = list(c.indexer_types)
+  hf_args["mlp_layer_types"] = ["dense"] * min(3, num_hidden_layers) + ["sparse"] * max(0, num_hidden_layers - 3)
+  hf_args["layer_types"] = list(c.resolved_layer_types)
+  hf_args["indexer_types"] = list(c.resolved_indexer_types)
   return c, hf_cfg.Glm5NextTextConfig(**hf_args)
 
 
@@ -606,7 +611,7 @@ def _run_single_layer_grad_pass(
   gc.collect()
 
   # Stage 2: Build and evaluate JAX model
-  jax_c = glm5_config.Glm5Config(
+  jax_c = glm5_config.Glm5ModelConfig.glm5_3_flash(
       num_hidden_layers=1,
       first_k_dense_replace=1 if case == "l0_kda_dense" else 0,
       layer_types=("linear_attention",) if case != "l3_mla_moe" else ("full_attention",),
@@ -614,9 +619,8 @@ def _run_single_layer_grad_pass(
       n_routed_experts=32 if case != "l0_kda_dense" else hf_c.n_routed_experts,
       num_experts_per_tok=hf_c.num_experts_per_tok,
       num_nextn_predict_layers=0,
-      scan_layers=False,
-      dtype=jnp_dt_str,
-      weight_dtype=jnp_dt_str,
+      compute_dtype=jnp_dt_str,
+      param_dtype=jnp_dt_str,
       kda_implementation="xla",
       hidden_size=hf_c.hidden_size,
       intermediate_size=hf_c.intermediate_size,
@@ -637,18 +641,18 @@ def _run_single_layer_grad_pass(
       index_head_dim=hf_c.index_head_dim,
       index_topk=hf_c.index_topk,
       index_kpool=hf_c.index_kpool,
-      mhc_expansion_rate=hf_c.hc_mult,
-      mhc_sinkhorn_iters=hf_c.hc_sinkhorn_iters,
-      mhc_eps=hf_c.hc_eps,
+      hc_mult=hf_c.hc_mult,
+      hc_sinkhorn_iters=hf_c.hc_sinkhorn_iters,
+      hc_eps=hf_c.hc_eps,
       rms_norm_eps=hf_c.rms_norm_eps,
       routed_scaling_factor=hf_c.routed_scaling_factor,
       norm_topk_prob=hf_c.norm_topk_prob,
-      mlp_clamp_limit=hf_c.swiglu_limit,
+      swiglu_limit=hf_c.swiglu_limit,
   )
 
   try:
     with _fp64_mode() if is_fp64 else contextlib.nullcontext():
-      jax_m = modeling_glm5_3_flash.Glm5Model(jax_c, rngs=nnx.Rngs(0), place_on_devices=False)
+      jax_m = modeling_glm5_3_flash.Glm5Model(jax_c, rngs=nnx.Rngs(0), place_on_devices=False, scan_layers=False)
       lazy_st = _LazySafetensorsMapping(st_path)
       lazy_hub_tensors = _build_1layer_tensors(lazy_st, case, torch_dt, n_routed_experts=32, hub_prefix=True)
       glm5_ckpt.load_hf_state_into_model(jax_m, lazy_hub_tensors, ignore_mtp_layer=True)

@@ -24,9 +24,10 @@ from absl.testing import parameterized
 from flax import nnx
 import jax
 import jax.numpy as jnp
-from maxtext.m3.configs import glm5_3_flash_config as glm5_config
+from maxtext.m3.models.glm5_3_flash import glm5_config
 from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.models.glm5_3_flash import modeling_glm5_3_flash
+from tests.utils import m3_test_utils
 import numpy as np
 import pytest
 
@@ -60,8 +61,8 @@ def _t(x):
   return _w(x).T
 
 
-def _make_cfg() -> tuple[glm5_config.Glm5Config, hf_cfg.Glm5NextTextConfig]:
-  """Constructs matching mini Glm5Config and HF Glm5NextTextConfig."""
+def _make_cfg() -> tuple[glm5_config.Glm5ModelConfig, hf_cfg.Glm5NextTextConfig]:
+  """Constructs matching mini Glm5ModelConfig and HF Glm5NextTextConfig."""
   f = (
       "hidden_size:64 intermediate_size:128 moe_intermediate_size:32"
       " n_routed_experts:8 num_experts_per_tok:2 q_lora_rank:32 kv_lora_rank:16"
@@ -71,13 +72,20 @@ def _make_cfg() -> tuple[glm5_config.Glm5Config, hf_cfg.Glm5NextTextConfig]:
       " linear_key_head_dim:16 linear_value_head_dim:16"
   )
   k = {x.split(":")[0]: int(x.split(":")[1]) for x in f.split()}
-  c = glm5_config.Glm5Config.mini_config(kda_implementation="xla", dtype="float32", **k)
+  c = m3_test_utils.tiny_model_config(
+      "glm5.3-flash",
+      first_k_dense_replace=3,
+      index_kpool=4,
+      compute_dtype="float32",
+      **k,
+  )
+  assert isinstance(c, glm5_config.Glm5ModelConfig)
   k_hf = {x: k[x] for x in k if not x.startswith("linear_") and x != "qk_head_dim"}
   k_hf.update(
       num_hidden_layers=5,
       mlp_layer_types=["dense"] * 3 + ["sparse"] * 2,
-      layer_types=list(c.layer_types),
-      indexer_types=list(c.indexer_types),
+      layer_types=list(c.resolved_layer_types),
+      indexer_types=list(c.resolved_indexer_types),
       _attn_implementation="eager",
       index_kpool=4,
       linear_num_heads=4,
@@ -166,7 +174,7 @@ class Glm5MhcTest(parameterized.TestCase):
     jax_hc = modeling_glm5_3_flash.Glm5HyperConnection(cfg, rngs=nnx.Rngs(0))
     self._copy_mhc(hf_hc, jax_hc)
 
-    b, s, h, d = 2, 4, cfg.mhc_expansion_rate, cfg.hidden_size
+    b, s, h, d = 2, 4, cfg.hc_mult, cfg.hidden_size
     x_np = np.random.randn(b, s, h, d).astype(np.float32)
 
     res_pt = hf_hc(torch.from_numpy(x_np))
@@ -253,7 +261,7 @@ class Glm5MhcTest(parameterized.TestCase):
     jax_l = modeling_glm5_3_flash.Glm5DecoderLayer(self.cfg, layer_idx=layer_idx, rngs=nnx.Rngs(0))
     self._copy_decoder(hf_l, jax_l)
 
-    b, s, h, d = 2, 4, self.cfg.mhc_expansion_rate, self.cfg.hidden_size
+    b, s, h, d = 2, 4, self.cfg.hc_mult, self.cfg.hidden_size
     x_np = np.random.randn(b, s, h, d).astype(np.float32)
     mask_pt = torch.ones((b, s), dtype=torch.bool)
     out_pt, _ = hf_l(torch.from_numpy(x_np), attention_mask=mask_pt)
@@ -338,7 +346,7 @@ class Glm5MhcTest(parameterized.TestCase):
   def test_mhc_sharding_and_guards(self):
     """Verifies sharding specs under mesh and negative out-of-bounds guards."""
     mesh = m3_sharding.create_mesh(devices=jax.devices()[:1])
-    sh = glm5_config.Glm5Sharding(use_tp=True)
+    sh = modeling_glm5_3_flash.Glm5Sharding(use_tp=True)
     with jax.sharding.set_mesh(mesh):
       hc = modeling_glm5_3_flash.Glm5HyperConnection(self.cfg, rngs=nnx.Rngs(0), sharding=sh)
     self.assertIsNotNone(hc.fn.sharding)
@@ -357,7 +365,7 @@ class Glm5MhcTest(parameterized.TestCase):
     self._assert_allclose(hc.base.value, jnp.zeros_like(hc.base.value))
     self._assert_allclose(hc.scale.value, jnp.ones_like(hc.scale.value))
 
-    b, s, h, d = 2, 4, self.cfg.mhc_expansion_rate, self.cfg.hidden_size
+    b, s, h, d = 2, 4, self.cfg.hc_mult, self.cfg.hidden_size
     x = jax.random.normal(jax.random.PRNGKey(7), (b, s, h, d), dtype=jnp.float32)
 
     def loss(m, x_in):

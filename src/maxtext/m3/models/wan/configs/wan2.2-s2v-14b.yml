@@ -1,0 +1,90 @@
+# Copyright 2023–2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Wan 2.2 Speech-to-Video (S2V) 14B Configuration (nested schema matching `DiffusionConfig`).
+
+defaults:
+  - wan
+  - _self_
+
+pipeline:
+  pretrained_model_name_or_path: 'Wan-AI/Wan2.2-S2V-14B'
+  model_name: wan2.2-s2v
+  model_type: 'S2V'
+  supported_types: ['S2V']
+  pipeline_class: maxtext.m3.diffuser_pipelines.wan_s2v_pipeline.WanS2VPipeline
+  # Conditioning reference image and audio (local path or URL), required for S2V.
+  # Defaults match the official Wan-AI/Wan2.2-S2V-14B example; for an offline run pass
+  # pipeline.image_path=tests/assets/test_image.jpg pipeline.audio_path=tests/assets/test_audio.wav
+  image_path: 'https://raw.githubusercontent.com/Wan-Video/Wan2.2/main/examples/i2v_input.JPG'
+  audio_path: 'https://raw.githubusercontent.com/Wan-Video/Wan2.2/main/examples/talk.wav'
+  prompt: "Summer beach vacation style, a white cat wearing sunglasses sits on a surfboard."
+  negative_prompt: "画面模糊，最差质量，画面模糊，细节模糊不清，情绪激动剧烈，手快速抖动，字幕，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走"
+  # FramePackMotioner requires height and width divisible by 64 (e.g. 1024x704 portrait, 512x832 landscape).
+  height: 1024
+  width: 704
+  num_frames: 80
+  # S2V multi-clip generation settings (extra fields on `DiffusionPipelineConfig`).
+  infer_frames: 80
+  motion_frames: 73
+  # 0 = auto-adjust number of clips to cover the full input audio length.
+  num_repeat: 0
+  drop_first_motion: True
+  init_first_frame: False
+
+text_encoder:
+  tokenizer_subfolder: 'google/umt5-xxl'
+
+audio_encoder:
+  audio_encoder_class: maxtext.m3.models.wan.audio_encoder_wan.Wav2Vec2Model
+  audio_encoder_dtype: 'float32'
+  audio_processor_subfolder: 'wav2vec2-large-xlsr-53-english'
+
+transformer:
+  transformer_class: maxtext.m3.models.wan.transformer_wan_s2v.WanS2VModel
+  # Unscanned blocks: audio injection applies to a subset of transformer layers.
+  scan_layers: False
+  flash_min_seq_length: 4096
+  flash_block_sizes:
+    block_q: 512
+    block_kv_compute: 512
+    block_kv: 512
+    block_q_dkv: 512
+    block_kv_dkv: 512
+    block_kv_dkv_compute: 512
+    block_q_dq: 512
+    block_kv_dq: 512
+  # Architecture used when training from scratch (no checkpoint_directory). Values: Wan2.2-S2V-14B.
+  dim: 5120
+  ffn_dim: 13824
+  num_heads: 40
+  num_layers: 40
+  in_dim: 16
+  out_dim: 16
+  cond_dim: 16
+  audio_dim: 1024
+  num_audio_token: 4
+  num_audio_layers: 25
+  enable_adain: True
+  adain_mode: 'attn_norm'
+  audio_inject_layers: [0, 4, 8, 12, 16, 20, 24, 27, 30, 33, 36, 39]
+  zero_timestep: True
+  enable_framepack: True
+  framepack_drop_mode: 'padd'
+  add_last_motion: True
+
+scheduler:
+  flow_shift: 3.0
+  guidance_scale: 4.5
+  num_inference_steps: 40

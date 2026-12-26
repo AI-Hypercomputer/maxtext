@@ -34,7 +34,7 @@ For example: `model-00020-of-00055.safetensors`.
 
 This script requires a large memory VM (a CPU instance with >= 500GB of memory for Scout and >= 1TB for Maverick).
 
-NOTE @jacobplatin: eventually, we'll want to merge this into the regular `llama_or_mistral` script
+NOTE: eventually, we'll want to merge this into the regular `llama_or_mistral` script
 since the logic is effectively the same.
 """
 # pylint: disable=g-line-too-long

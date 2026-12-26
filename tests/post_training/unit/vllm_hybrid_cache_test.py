@@ -26,6 +26,7 @@ from maxtext.integration.vllm.hybrid_cache_utils import (
     build_qwen_gdn_cache_layout,
     call_with_supported_kwargs,
     gather_layer_kv_caches,
+    get_hybrid_state_layout,
     normalize_vllm_input_positions,
     resolve_layer_kv_cache_indices,
     scatter_layer_kv_caches,
@@ -131,6 +132,21 @@ class QwenGdnCacheLayoutTest(unittest.TestCase):
     self.assertEqual(shapes, ((3, 8192), (32, 128, 128)))
     self.assertEqual(dtypes, (torch.bfloat16, torch.float32))
     self.assertEqual(page_size_bytes, 2_146_304)
+
+  @pytest.mark.cpu_only
+  def test_hybrid_state_layout_dispatches_on_decoder_block(self):
+    # This is what MaxTextForCausalLM.get_mamba_state_{shape,dtype}_from_config
+    # report to tpu-inference: (conv state, recurrent state), in that order.
+    cfg = SimpleNamespace(
+        decoder_block="qwen3_5",
+        gdn_num_value_heads=32,
+        gdn_num_key_heads=16,
+        gdn_key_head_dim=128,
+        gdn_value_head_dim=128,
+        gdn_conv_kernel_dim=4,
+    )
+
+    self.assertEqual(get_hybrid_state_layout(cfg, torch), build_qwen_gdn_cache_layout(cfg, torch))
 
 
 class VllmInputPositionsTest(unittest.TestCase):

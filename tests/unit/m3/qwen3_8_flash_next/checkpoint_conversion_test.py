@@ -38,12 +38,15 @@ from maxtext.checkpoint_conversion.utils import tensor_handling  # pylint: disab
 from maxtext.checkpoint_conversion.utils import utils as conversion_utils  # pylint: disable=no-name-in-module
 from maxtext.configs import pyconfig  # pylint: disable=no-name-in-module
 from maxtext.m3 import models as m3_models  # pylint: disable=no-name-in-module
+from maxtext.m3.core.sharding import create_mesh  # pylint: disable=no-name-in-module
 from maxtext.utils import globals as maxtext_globals  # pylint: disable=no-name-in-module
+from tests.utils import m3_test_utils
 import numpy as np
 import pytest
 
 _FULL = "qwen3.8-flash-next"
 _MINI = "qwen3.8-flash-next-mini"
+_QWEN4 = "qwen4-35b-a3b"
 _EMBED_KEY = "params-decoder-token_embedder-embedding"
 
 
@@ -87,7 +90,9 @@ def _model_param_shapes(config) -> dict[str, tuple[int, ...]]:
       mock.patch.object(nnx.Rngs, "__call__", lambda self: None),
       mock.patch.object(nnx.Rngs, "__getattr__", lambda self, _name: (lambda: None)),
   ):
-    model = nnx.eval_shape(lambda: m3_models.create_model(config, mesh=None))
+    mesh = create_mesh(devices=jax.devices()[:1])
+    with jax.set_mesh(mesh):
+      model = nnx.eval_shape(lambda: m3_models.create_model(config, mesh=mesh))
   shapes = {}
   for path, variable in nnx.to_flat_state(nnx.state(model)):
     if isinstance(variable, nnx.RngState):
@@ -169,7 +174,7 @@ class Qwen3_8FlashNextCheckpointConversionTest(parameterized.TestCase):
     _HOOK_SHAPE_CACHE.clear()
     super().tearDownClass()
 
-  @parameterized.product(model_name=(_FULL, _MINI), scan_layers=(False, True))
+  @parameterized.product(model_name=(_FULL, _MINI, _QWEN4), scan_layers=(False, True))
   def test_mapping_matches_model_params(self, model_name, scan_layers):
     """Mapping keys equal the model's params, and every HF target converts to the model's shape."""
     config = _get_config(model_name, scan_layers)
@@ -218,18 +223,120 @@ class Qwen3_8FlashNextCheckpointConversionTest(parameterized.TestCase):
     for hf_key in hf_keys:
       np.testing.assert_array_equal(exported[hf_key], hf_tensors[hf_key], err_msg=hf_key)
 
-  @parameterized.named_parameters(("unscanned", False), ("scanned", True))
-  def test_accepts_pretrained_config(self, scan_layers):
+  @parameterized.product(model_name=(_FULL, _QWEN4), scan_layers=(False, True))
+  def test_accepts_pretrained_config(self, model_name, scan_layers):
     """`HF_MODEL_CONFIGS[...]` passed without `.to_dict()` gives the same tables as the dict."""
-    config = _get_config(_FULL, scan_layers)
-    hf_config_obj = hf_model_configs.HF_MODEL_CONFIGS[_FULL]
-    mapping, hooks, hf_shapes = _conversion_tables(_FULL, hf_config_obj, config)
-    dict_mapping, dict_hooks, dict_hf_shapes = _conversion_tables(_FULL, hf_config_obj.to_dict(), config)
+    config = _get_config(model_name, scan_layers)
+    hf_config_obj = hf_model_configs.HF_MODEL_CONFIGS[model_name]
+    mapping, hooks, hf_shapes = _conversion_tables(model_name, hf_config_obj, config)
+    dict_mapping, dict_hooks, dict_hf_shapes = _conversion_tables(model_name, hf_config_obj.to_dict(), config)
 
     self.assertEqual(mapping, dict_mapping)
     self.assertEqual(set(hooks), set(dict_hooks))
     self.assertEqual(hf_shapes, dict_hf_shapes)
     self.assertEqual(mapping[_EMBED_KEY], "model.language_model.embed_tokens.weight")
+    if model_name == _QWEN4:
+      self.assertIsInstance(hf_config_obj, hf_model_configs.Qwen4MoeConfig)
+      self.assertIsInstance(hf_config_obj.text_config, hf_model_configs.Qwen4MoeTextConfig)
+      self.assertEqual(hf_config_obj.to_dict()["model_type"], "qwen4_moe")
+      diff_dict = hf_config_obj.to_diff_dict()
+      self.assertEqual(diff_dict["model_type"], "qwen4_moe")
+      self.assertEqual(diff_dict["text_config"]["model_type"], "qwen4_moe_text")
+      self.assertNotIn("id2label", diff_dict["text_config"])
+      self.assertNotIn("return_dict", diff_dict["text_config"])
+      self.assertTrue(getattr(hf_config_obj.text_config, "use_cache"))
+      self.assertEqual(getattr(hf_config_obj.text_config, "hidden_size"), 2048)
+      self.assertEqual(getattr(hf_config_obj.text_config, "num_hidden_layers"), 40)
+
+  @parameterized.named_parameters(("unscanned", False), ("scanned", True))
+  def test_qwen4_no_mtp_hf_weights_round_trip(self, scan_layers):
+    """Mini `qwen4-35b-a3b` (`mtp_num_layers=0`) HF -> MaxText -> HF round trip is lossless."""
+    config = m3_test_utils.tiny_config(
+        _QWEN4,
+        scan_layers=scan_layers,
+        base_num_decoder_layers=12,
+        dtype="float32",
+        weight_dtype="float32",
+        run_name="qwen4_round_trip_test",
+    )
+    self.assertEqual(config.mtp_num_layers, 0)
+    hf_config = {
+        **hf_model_configs.qwen4_35b_a3b_dict,
+        "text_config": {
+            **hf_model_configs.qwen4_35b_a3b_text_dict,
+            "eos_token_id": config.ple_eos_token_id,
+            "hc_lowrank": config.hc_lowrank,
+            "head_dim": config.head_dim,
+            "heads_per_ngram": config.heads_per_ngram,
+            "hidden_size": config.emb_dim,
+            "indexer_budget": config.index_select_budget,
+            "indexer_head_dim": config.index_head_dim,
+            "indexer_n_heads": config.index_n_heads,
+            "layer_types": [
+                "linear_attention",
+                "linear_attention",
+                "linear_attention",
+                "full_attention",
+            ]
+            * 3,
+            "linear_key_head_dim": config.gdn_key_head_dim,
+            "linear_num_key_heads": config.gdn_num_key_heads,
+            "linear_num_value_heads": config.gdn_num_value_heads,
+            "linear_value_head_dim": config.gdn_value_head_dim,
+            "make_ngram_vocab_size_divisible_by": config.make_ngram_vocab_size_divisible_by,
+            "moe_intermediate_size": config.moe_mlp_dim,
+            "ngram_vocab_size_base": config.ngram_vocab_size_base,
+            "num_attention_heads": config.num_query_heads,
+            "num_experts": config.num_experts,
+            "num_experts_per_tok": config.num_experts_per_tok,
+            "num_hidden_layers": config.num_decoder_layers,
+            "ple_embed_dim": config.ple_embed_dim,
+            "shared_expert_intermediate_size": config.mlp_dim,
+            "split_ngram_parts": config.split_ngram_parts,
+            "vocab_size": config.vocab_size,
+        },
+    }
+    mapping, to_mt_hooks, hf_shapes = _conversion_tables(_QWEN4, hf_config, config)
+    _, to_hf_hooks, _ = _conversion_tables(_QWEN4, hf_config, config, saving_to_hf=True)
+    with (
+        mock.patch.object(nnx.initializers, "lecun_normal", _fast_empty_init),
+        mock.patch.object(nnx.initializers, "normal", _fast_empty_init),
+        mock.patch.object(jax.random, "uniform", lambda _key, shape, dtype=jnp.float32, **_kw: jnp.empty(shape, dtype)),
+        mock.patch.object(nnx.Rngs, "__call__", lambda self: None),
+        mock.patch.object(nnx.Rngs, "__getattr__", lambda self, _name: (lambda: None)),
+    ):
+      mesh = create_mesh(devices=jax.devices()[:1])
+      with jax.set_mesh(mesh):
+        model = nnx.eval_shape(lambda: m3_models.create_model(config, mesh=mesh))
+    mt_shapes = {}
+    for path, variable in nnx.to_flat_state(nnx.state(model)):
+      if isinstance(variable, nnx.RngState):
+        continue
+      collection = variablelib.variable_name_from_type(type(variable), allow_register=True)
+      key = "-".join([collection, *conversion_utils.param_key_parts_from_path(path)])
+      mt_shapes[key] = tuple(variable.get_value().shape)
+
+    self.assertEqual(sorted(set(mt_shapes) - set(mapping)), [])
+    self.assertEqual(sorted(set(mapping) - set(mt_shapes)), [])
+    self.assertFalse(any("mtp" in k for k in mapping))
+    if scan_layers:
+      self.assertTrue(any("cycles" in k for k in mapping))
+
+    rng = np.random.default_rng(1)
+    hf_keys = sorted({k for v in mapping.values() for k in _hf_targets(v)})
+    hf_tensors = {k: rng.standard_normal(hf_shapes[k]).astype(np.float32) for k in hf_keys}
+
+    exported = {}
+    for mt_key, hf_value in mapping.items():
+      mt_weight = _to_maxtext(hf_value, hf_tensors, to_mt_hooks.get(mt_key), mt_shapes[mt_key])
+      self.assertEqual(mt_weight.shape, mt_shapes[mt_key], mt_key)
+      exported.update(
+          conversion_utils.process_maxtext_param(mt_key, jnp.asarray(mt_weight), mapping, to_hf_hooks, hf_shapes, config)
+      )
+
+    self.assertEqual(sorted(exported), hf_keys)
+    for hf_key in hf_keys:
+      np.testing.assert_array_equal(exported[hf_key], hf_tensors[hf_key], err_msg=hf_key)
 
 
 if __name__ == "__main__":

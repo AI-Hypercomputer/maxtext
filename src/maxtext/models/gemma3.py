@@ -535,7 +535,7 @@ class Encoder(nnx.Module):
     )
 
   def __call__(self, x: jax.Array, deterministic: bool = True) -> jax.Array:
-    # TODO(aireenmei, hengtaoguo): add if-scan branch to enable scan support for vision encoder
+    # TODO: add if-scan branch to enable scan support for vision encoder
     for lyr in range(self.config.num_hidden_layers_for_vit):
       x = getattr(self, f"encoderblock_{lyr}")(x, deterministic=deterministic)
     x = self.encoder_norm(x)

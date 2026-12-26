@@ -38,9 +38,9 @@ on:
         default: none
         options:
           - none
-          - all
-          - pre-training
-          - post-training
+          - tpu
+          - tpu-pre-training
+          - tpu-post-training
 
 permissions:
   contents: read
@@ -114,6 +114,28 @@ jobs:
       device: tpu
       workflow: ${{ matrix.workflow }}
 
+  # JAX nightly can break MaxText, so the smoke test of the nightly image runs as its own workflow run, and a failure
+  # doesn't fail this pipeline or open the build-failure issue in notify_failure.
+  dispatch_nightly_smoke_tests:
+    name: Dispatch Nightly Smoke Tests
+    needs: build_and_push_docker_images
+    if: >-
+      ${{ !cancelled() &&
+      github.repository == 'AI-Hypercomputer/maxtext' &&
+      needs.build_and_push_docker_images.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch run_smoke_tests.yml
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REPOSITORY_NAME: ${{ inputs.repository_name || 'maxtext-images' }}
+        run: |
+          gh workflow run run_smoke_tests.yml --ref "${GITHUB_REF_NAME}" -f repository_name="${REPOSITORY_NAME}" \
+            -f image_name=maxtext_jax_nightly -f image_tag="${GITHUB_RUN_ID}"
+
   run_e2e_tests:
     name: Run E2E tests
     needs: build_and_push_docker_images
@@ -124,8 +146,9 @@ jobs:
     uses: ./.github/workflows/run_e2e_tests.yml
     with:
       mode: stable
-      # Scheduled runs always exercise the full suite; manual runs pick a scope.
-      test_scope: ${{ github.event_name == 'schedule' && 'all' || inputs.e2e_test_scope }}
+      # Scheduled runs exercise both TPU suites; manual runs pick a scope. The
+      # GPU Docker Images Pipeline triggers the GPU suite.
+      test_scope: ${{ github.event_name == 'schedule' && 'tpu' || inputs.e2e_test_scope }}
       run_id: ${{ github.run_id }}
       maxtext_sha: ${{ github.sha }}
     secrets:

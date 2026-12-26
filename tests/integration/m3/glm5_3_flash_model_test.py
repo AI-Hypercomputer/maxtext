@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import dataclasses
 import importlib.util
 import os
 from typing import Any
@@ -33,9 +32,10 @@ import jax
 import jax.numpy as jnp
 from maxtext.configs import pyconfig
 from maxtext.m3 import models as m3_models
-from maxtext.m3.configs import glm5_3_flash_config as glm5_config
+from maxtext.m3.models.glm5_3_flash import glm5_config
 from maxtext.m3.models.glm5_3_flash import modeling_glm5_3_flash
 from maxtext.utils import model_creation_utils
+from tests.utils import m3_test_utils
 import numpy as np
 import pytest
 
@@ -65,11 +65,10 @@ pytestmark = [
 
 def _make_cfg(
     num_hidden_layers: int = 7,
-    scan_layers: bool = True,
     dtype: str = "float32",
     weight_dtype: str = "float32",
 ):
-  """Constructs matching mini Glm5Config and HF Glm5NextTextConfig."""
+  """Constructs matching mini Glm5ModelConfig and HF Glm5NextTextConfig."""
   kws = (
       "hidden_size=64 intermediate_size=128 moe_intermediate_size=32"
       " n_routed_experts=8 num_experts_per_tok=2 q_lora_rank=32 kv_lora_rank=16"
@@ -78,22 +77,29 @@ def _make_cfg(
       " linear_num_key_heads=4 linear_num_value_heads=4"
       " linear_key_head_dim=16 linear_value_head_dim=16"
   )
-  args = {k: int(v) for k, v in (s.split("=") for s in kws.split())}
+  args: dict[str, Any] = {k: int(v) for k, v in (s.split("=") for s in kws.split())}
   args.update(
       num_hidden_layers=num_hidden_layers,
-      scan_layers=scan_layers,
       kda_implementation="xla",
   )
-  args.update(dtype=dtype, weight_dtype=weight_dtype, vocab_size=256)
-  c = glm5_config.Glm5Config.mini_config(**args)
-  hf_args = {x: args[x] for x in args if not x.startswith("linear_") and x != "qk_head_dim"}
+  args.update(compute_dtype=dtype, param_dtype=weight_dtype, vocab_size=256)
+  c = m3_test_utils.tiny_model_config(
+      "glm5.3-flash",
+      first_k_dense_replace=min(3, num_hidden_layers),
+      index_kpool=4,
+      **args,
+  )
+  assert isinstance(c, glm5_config.Glm5ModelConfig)
+  hf_args = {
+      x: args[x] for x in args if not x.startswith("linear_") and x not in ("qk_head_dim", "compute_dtype", "param_dtype")
+  }
   hf_k = (
       "vocab_size pad_token_id num_hidden_layers _attn_implementation"
       " index_kpool linear_num_heads linear_head_dim linear_conv_kernel_dim"
   ).split()
   hf_args.update(zip(hf_k, (256, 0, num_hidden_layers, "eager", 4, 4, 16, 4)))
-  hf_args["mlp_layer_types"] = ["dense"] * 3 + ["sparse"] * (num_hidden_layers - 3)
-  hf_args["layer_types"], hf_args["indexer_types"] = list(c.layer_types), list(c.indexer_types)
+  hf_args["mlp_layer_types"] = ["dense"] * min(3, num_hidden_layers) + ["sparse"] * max(0, num_hidden_layers - 3)
+  hf_args["layer_types"], hf_args["indexer_types"] = list(c.resolved_layer_types), list(c.resolved_indexer_types)
   return c, (hf_cfg.Glm5NextTextConfig(**hf_args) if HAS_TORCH else None)
 
 
@@ -200,7 +206,11 @@ def _copy_hf_to_jax(hf_m, hf_head, jax_m, cfg):
 
 @unittest.skipUnless(HAS_TORCH, "Torch or transformers not available")
 class Glm5ModelTest(parameterized.TestCase):
-  """Parity, scan/remat equivalence, and registry dispatch tests for Glm5Model."""
+  """HF parity, padding, and MoE load-balancing loss tests for Glm5Model.
+
+  Full-model scan/remat equivalence (logits, moe_lb_loss, all-param grads) is covered by the m3 conformance
+  check_scan_remat_equivalence (tests/unit/m3/conformance) via src/maxtext/m3/models/glm5_3_flash/conformance_spec.py.
+  """
 
   def setUp(self):
     super().setUp()
@@ -253,7 +263,7 @@ class Glm5ModelTest(parameterized.TestCase):
   def _run_parity_pass(
       self,
       num_layers: int,
-      cfg: glm5_config.Glm5Config,
+      cfg: glm5_config.Glm5ModelConfig,
       hf_m: torch.nn.Module,
       hf_head: torch.nn.Module,
       ids: torch.Tensor,
@@ -360,22 +370,20 @@ class Glm5ModelTest(parameterized.TestCase):
   @parameterized.named_parameters(
       ("layers5_fp64", 5, True),
       ("layers5_fp32", 5, False),
-      ("layers7_fp64", 7, True),
-      ("layers7_fp32", 7, False),
-      ("layers13_fp64", 13, True),
-      ("layers13_fp32", 13, False),
   )
   def test_hf_parity_and_backward(self, num_layers, is_fp64):
-    """Verifies forward and backward parity between HF and JAX Glm5Model."""
+    """Verifies forward and backward parity between HF and JAX Glm5Model.
+
+    Scanned super-block (13-layer) HF forward + all-param backward parity under fp32 and fp64 is covered by
+    glm5_3_flash_ckpt_parity_test.py::test_golden_batch_ce_loss_and_all_param_gradient_parity.
+    """
     cfg_f32, hf_c = _make_cfg(
         num_hidden_layers=num_layers,
-        scan_layers=True,
         dtype="float32",
         weight_dtype="float32",
     )
     cfg_f64, _ = _make_cfg(
         num_hidden_layers=num_layers,
-        scan_layers=True,
         dtype="float64",
         weight_dtype="float64",
     )
@@ -399,7 +407,7 @@ class Glm5ModelTest(parameterized.TestCase):
             p.normal_(0.0, 0.02)
       hf_head_f32.weight.normal_(0.0, 0.02)
 
-    seq_len = 32 if num_layers == 5 else 20
+    seq_len = 32
     ids = torch.randint(1, 200, (1, seq_len), dtype=torch.long)
     cot_f32 = torch.randn(1, seq_len, hf_c.vocab_size, dtype=torch.float32)
 
@@ -425,12 +433,11 @@ class Glm5ModelTest(parameterized.TestCase):
         num_layers, cfg_f32, hf_m_f32, hf_head_f32, ids, cot_f32, is_fp64=False
     )
     self._assert_e3(aux_logits, np_hf, "forward_aux_logits")
-    if num_layers == 5:
-      self._assert_e3(
-          np.asarray(jax_m(tokens), dtype=np.float32),
-          np_hf,
-          "forward_call_logits",
-      )
+    self._assert_e3(
+        np.asarray(jax_m(tokens), dtype=np.float32),
+        np_hf,
+        "forward_call_logits",
+    )
     for path_str, val_jax, val_hf in leaf_data:
       self._assert_e3(val_jax, val_hf, path_str)
     bias_leaves = jax.tree.leaves(nnx.state(grads, modeling_glm5_3_flash.Glm5RouterBias))
@@ -438,63 +445,10 @@ class Glm5ModelTest(parameterized.TestCase):
     for b_grad in bias_leaves:
       np.testing.assert_allclose(np.array(b_grad), 0.0, atol=0.0, rtol=0.0)
 
-  @parameterized.named_parameters(
-      ("unscanned", "unscanned"),
-      ("remat", "remat"),
-  )
-  def test_scanned_unscanned_and_remat_parity(self, variant):
-    """Verifies bit-level forward and per-param gradient parity on 13-layer model."""
-    cfg_s, _ = _make_cfg(num_hidden_layers=13, scan_layers=True)
-    m_scan = modeling_glm5_3_flash.Glm5Model(cfg_s, rngs=nnx.Rngs(42), place_on_devices=False)
-    target_rngs = nnx.Rngs(42)
-    if variant == "unscanned":
-      cfg_u, _ = _make_cfg(num_hidden_layers=13, scan_layers=False)
-      m_target = modeling_glm5_3_flash.Glm5Model(cfg_u, rngs=target_rngs, place_on_devices=False)
-    elif variant == "remat":
-      pol = jax.checkpoint_policies.nothing_saveable
-      m_target = modeling_glm5_3_flash.apply_glm5_remat(
-          modeling_glm5_3_flash.Glm5Model(cfg_s, rngs=target_rngs, place_on_devices=False),
-          policy=pol,
-      )
-    else:
-      raise ValueError(f"Unknown variant: {variant!r}")
-
-    for lyr in (
-        [getattr(m_scan.super_block, f"slot_{s}") for s in range(4)]
-        + list(m_scan.prefix_layers)
-        + list(m_scan.suffix_layers)
-    ):
-      if lyr and lyr.is_moe:
-        b = lyr.mlp.gate.e_score_correction_bias
-        b.value = jnp.array(np.random.randn(*b.value.shape).astype(np.float32))
-
-    nnx.update(m_target, nnx.state(m_scan))
-
-    ids = torch.randint(1, 200, (1, 20), dtype=torch.long)
-    tokens = jnp.array(ids.numpy())
-
-    def loss_fn(m):
-      o = m.forward_with_aux(tokens)
-      return o.logits.mean() + o.aux["moe_lb_loss"], (
-          o.logits,
-          o.aux["moe_lb_loss"],
-      )
-
-    (_, (logits_s, lb_loss_s)), grads_s = nnx.value_and_grad(loss_fn, has_aux=True)(m_scan)
-    leaves_s = jax.tree.leaves(nnx.state(grads_s, nnx.Param))
-
-    (_, (logits_m, lb_loss_m)), grads_m = nnx.value_and_grad(loss_fn, has_aux=True)(m_target)
-    self._assert_allclose(logits_s, logits_m, atol=1e-5, rtol=1e-5)
-    self._assert_allclose(lb_loss_s, lb_loss_m, atol=1e-5, rtol=1e-5)
-    self.assertGreater(float(lb_loss_s), 0.0)
-    leaves_m = jax.tree.leaves(nnx.state(grads_m, nnx.Param))
-    for ps, pm in zip(leaves_s, leaves_m, strict=True):
-      self._assert_allclose(ps, pm, atol=1e-5, rtol=1e-5)
-
   def test_right_padded_parity(self):
     """Verifies parity on right-padded sequences using decoder_segment_ids."""
     num_layers = 5
-    cfg, hf_c = _make_cfg(num_hidden_layers=num_layers, scan_layers=True)
+    cfg, hf_c = _make_cfg(num_hidden_layers=num_layers)
     jax_m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=nnx.Rngs(0), place_on_devices=False)
     hf_m = hf_model.Glm5NextTextModel(hf_c).to(torch.float32)
     hf_head = torch.nn.Linear(hf_c.hidden_size, hf_c.vocab_size, bias=False).to(torch.float32)
@@ -568,8 +522,8 @@ class Glm5ModelTest(parameterized.TestCase):
     Tests with output_router_logits=True for padded and unpadded inputs.
     """
     num_layers = 7
-    cfg_s, hf_c = _make_cfg(num_hidden_layers=num_layers, scan_layers=True)
-    cfg_u, _ = _make_cfg(num_hidden_layers=num_layers, scan_layers=False)
+    cfg_s, hf_c = _make_cfg(num_hidden_layers=num_layers)
+    cfg_u = cfg_s
     hf_c.output_router_logits = True
     torch.manual_seed(123)
     hf_m = hf_model.Glm5NextTextModel(hf_c).to(torch.float32)
@@ -589,8 +543,8 @@ class Glm5ModelTest(parameterized.TestCase):
           else:
             p.normal_(0.0, 0.02)
 
-    m_scan = modeling_glm5_3_flash.Glm5Model(cfg_s, rngs=nnx.Rngs(0), place_on_devices=False)
-    m_unscan = modeling_glm5_3_flash.Glm5Model(cfg_u, rngs=nnx.Rngs(0), place_on_devices=False)
+    m_scan = modeling_glm5_3_flash.Glm5Model(cfg_s, rngs=nnx.Rngs(0), place_on_devices=False, scan_layers=True)
+    m_unscan = modeling_glm5_3_flash.Glm5Model(cfg_u, rngs=nnx.Rngs(0), place_on_devices=False, scan_layers=False)
     _copy_hf_to_jax(hf_m, hf_head, m_scan, cfg_s)
     _copy_hf_to_jax(hf_m, hf_head, m_unscan, cfg_u)
 
@@ -648,8 +602,8 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
         m3_models.create_glm5_3_flash_model.__module__,
         m3_models.__name__,
     )
-    cfg = dataclasses.replace(_make_cfg(num_hidden_layers=5)[0], enable_debug_stats=True)
-    m = m3_models.create_model(cfg, None, rngs=nnx.Rngs(0))
+    cfg = _make_cfg(num_hidden_layers=5)[0]
+    m = m3_models.create_model(cfg, None, rngs=nnx.Rngs(0), enable_debug_stats=True)
     self.assertIsInstance(m, modeling_glm5_3_flash.Glm5Model)
     stats = m.forward_with_aux(jnp.array([[5, 6, 7]])).aux["debug_stats"]
     self.assertTrue({"hidden_norm_mean", "logits_max", "logits_min"}.issubset(stats))
@@ -666,7 +620,7 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
         m3_models.create_model(cfg, None, **kwargs)
 
     m3 = modeling_glm5_3_flash.Glm5Model(
-        dataclasses.replace(_make_cfg(num_hidden_layers=3)[0]),
+        _make_cfg(num_hidden_layers=3)[0],
         rngs=nnx.Rngs(0),
         place_on_devices=False,
     )
@@ -679,7 +633,7 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
     mesh = jax.sharding.Mesh(devices, axis_names=("data", "fsdp", "tensor", "expert"))
     with jax.sharding.set_mesh(mesh):
       m_mesh = modeling_glm5_3_flash.Glm5Model(cfg, mesh=mesh, rngs=nnx.Rngs(0), place_on_devices=True)
-      self.assertIsInstance(m_mesh.sharding, glm5_config.Glm5Sharding)
+      self.assertIsInstance(m_mesh.sharding, modeling_glm5_3_flash.Glm5Sharding)
       self.assertFalse(m_mesh.sharding.use_tp)
       self.assertEqual(
           m_mesh.embed_tokens.embedding.out_sharding,
@@ -689,7 +643,7 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
       out_mesh = m_mesh.forward_with_aux(jnp.array([[5, 6, 7]]))
       self.assertEqual(out_mesh.logits.shape, (1, 3, cfg.vocab_size))
 
-    sh_tp = glm5_config.Glm5Sharding(use_tp=True)
+    sh_tp = modeling_glm5_3_flash.Glm5Sharding(use_tp=True)
     with jax.sharding.set_mesh(mesh):
       m_tp = modeling_glm5_3_flash.Glm5Model(cfg, sharding=sh_tp, rngs=nnx.Rngs(0), place_on_devices=True)
       self.assertTrue(m_tp.sharding.use_tp)
@@ -741,10 +695,9 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
       modeling_glm5_3_flash.create_glm5_3_flash_model(cfg, rngs=nnx.Rngs(0), place_on_devices=False)
 
   def test_bfloat16_precision(self):
-    """Verifies model execution with dtype=bfloat16 and weight_dtype=float32 on 13-layer model."""
+    """Verifies model execution with dtype=bfloat16 and weight_dtype=float32 on 7-layer model (1 super_block)."""
     cfg, _ = _make_cfg(
-        num_hidden_layers=13,
-        scan_layers=True,
+        num_hidden_layers=7,
         dtype="bfloat16",
         weight_dtype="float32",
     )
@@ -759,7 +712,7 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
     self.assertTrue(bool(jnp.all(jnp.isfinite(out.hidden_states))))
 
     # Assert lax.scan carry dtypes on m.super_block
-    init_streams = jnp.zeros((1, 4, cfg.mhc_expansion_rate, cfg.hidden_size), dtype=jnp.bfloat16)
+    init_streams = jnp.zeros((1, 4, cfg.hc_mult, cfg.hidden_size), dtype=jnp.bfloat16)
     final_streams, _, (tokens_sum, prob_sum, total_rows), _, _, _, _ = modeling_glm5_3_flash.scan_super_blocks(
         m.super_block,
         init_streams,
@@ -783,7 +736,7 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
   def test_model_on_single_device_mesh(self):
     """Verifies Glm5Model instantiation and execution on 1-device MaxText mesh."""
     devices = np.array(jax.devices()[:1]).reshape((1, 1, 1, 1))
-    cfg = _make_cfg(num_hidden_layers=7, scan_layers=True)[0]
+    cfg = _make_cfg(num_hidden_layers=7)[0]
     tokens = jnp.array([[5, 6, 7]], dtype=jnp.int32)
 
     # 1-device MaxText mesh ("data", "fsdp", "tensor", "expert")
@@ -791,7 +744,7 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
     with jax.sharding.set_mesh(mesh_mt):
       m_mt = modeling_glm5_3_flash.Glm5Model(cfg, mesh=mesh_mt, rngs=nnx.Rngs(0), place_on_devices=True)
       self.assertIsNotNone(m_mt.super_block)
-      self.assertIsInstance(m_mt.sharding, glm5_config.Glm5Sharding)
+      self.assertIsInstance(m_mt.sharding, modeling_glm5_3_flash.Glm5Sharding)
       self.assertFalse(m_mt.sharding.use_tp)
       self.assertEqual(m_mt.sharding.tp_axis, "tensor")
       self.assertEqual(m_mt.sharding.ep_axis, "expert")
@@ -836,7 +789,7 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
 
     bad_mesh = jax.sharding.Mesh(devices.reshape((1,)), axis_names=("bogus",))
     with self.assertRaises(ValueError):
-      glm5_config.Glm5Sharding.from_mesh(bad_mesh)
+      modeling_glm5_3_flash.Glm5Sharding.from_mesh(bad_mesh)
 
   def test_moe_lb_loss_all_padding_zeros(self):
     """Verifies all-padding decoder_segment_ids produces moe_lb_loss == 0.0 (not NaN) (T31)."""
@@ -844,8 +797,8 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
     tokens = jnp.ones((b, s), dtype=jnp.int32)
     segment_ids = jnp.zeros((b, s), dtype=jnp.int32)
     for scan_layers in (True, False):
-      cfg, _ = _make_cfg(num_hidden_layers=7, scan_layers=scan_layers)
-      model = modeling_glm5_3_flash.Glm5Model(cfg, rngs=nnx.Rngs(0), place_on_devices=False)
+      cfg, _ = _make_cfg(num_hidden_layers=7)
+      model = modeling_glm5_3_flash.Glm5Model(cfg, rngs=nnx.Rngs(0), place_on_devices=False, scan_layers=scan_layers)
       out = model.forward_with_aux(tokens, decoder_segment_ids=segment_ids)
       moe_lb = out.aux["moe_lb_loss"]
       self.assertTrue(
@@ -856,7 +809,7 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
 
   def test_jit_forward_with_aux(self):
     """Verifies jax.jit compilation of forward_with_aux returning Glm5Output."""
-    cfg, _ = _make_cfg(num_hidden_layers=5, scan_layers=True)
+    cfg, _ = _make_cfg(num_hidden_layers=5)
     m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=nnx.Rngs(0), place_on_devices=False)
     tokens = jnp.array([[5, 10, 15, 20]], dtype=jnp.int32)
     out_eager = m.forward_with_aux(tokens)
@@ -868,9 +821,9 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
 
   def test_return_aux_harness_contract(self):
     for scan_layers in (True, False):
-      cfg, _ = _make_cfg(num_hidden_layers=11, scan_layers=scan_layers)
+      cfg, _ = _make_cfg(num_hidden_layers=11)
       r = nnx.Rngs(0)
-      m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=r, place_on_devices=False)
+      m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=r, place_on_devices=False, scan_layers=scan_layers)
       tokens = jax.random.randint(jax.random.key(1), (1, 4), 0, cfg.vocab_size)
       logits_only = m(tokens, return_aux=False)
       logits_pair, aux = m(tokens, return_aux=True)
@@ -909,9 +862,9 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
         np.testing.assert_array_equal(stacked, np.asarray(aux[key]))
 
   def test_generic_maxtext_kwargs_validation(self):
-    cfg, _ = _make_cfg(num_hidden_layers=11, scan_layers=False)
+    cfg, _ = _make_cfg(num_hidden_layers=11)
     r = nnx.Rngs(0)
-    m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=r, place_on_devices=False)
+    m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=r, place_on_devices=False, scan_layers=False)
     tokens = jax.random.randint(jax.random.key(1), (1, 4), 0, cfg.vocab_size)
 
     # Accepted kwargs (None or False)
@@ -944,9 +897,9 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
 
   def test_f49_heterogeneous_slot_alignment(self):
     for scan_layers in (False, True):
-      cfg, _ = _make_cfg(num_hidden_layers=11, scan_layers=scan_layers)
+      cfg, _ = _make_cfg(num_hidden_layers=11)
       r = nnx.Rngs(0)
-      m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=r, place_on_devices=False)
+      m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=r, place_on_devices=False, scan_layers=scan_layers)
       tokens = jax.random.randint(jax.random.key(1), (1, 4), 0, cfg.vocab_size)
       _, aux = m(tokens, return_aux=True)
 
@@ -964,26 +917,26 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
         self.assertNotIn("selected_block_indices", aux["layer_aux"][i])
 
     # Binding Condition 2: Non-periodic layer_types raises ValueError at super-block init time
-    bad_lt = list(cfg.layer_types)
+    bad_lt = list(cfg.resolved_layer_types)
     bad_lt[7] = "linear_attention"
-    bad_cfg = dataclasses.replace(cfg, layer_types=tuple(bad_lt))
+    bad_cfg = cfg.model_copy(update={"layer_types": tuple(bad_lt)})
     with self.assertRaisesRegex(ValueError, "Non-periodic schedule at layer"):
       modeling_glm5_3_flash.create_stacked_super_block(bad_cfg, 2, rngs=nnx.Rngs(0), place_on_devices=False)
 
   def test_zero_mla_layers_none_selected_block_indices(self):
-    cfg, _ = _make_cfg(num_hidden_layers=11, scan_layers=False)
-    cfg = dataclasses.replace(cfg, layer_types=tuple("linear_attention" for _ in range(11)))
+    cfg, _ = _make_cfg(num_hidden_layers=11)
+    cfg = cfg.model_copy(update={"layer_types": tuple("linear_attention" for _ in range(11))})
     r = nnx.Rngs(0)
-    m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=r, place_on_devices=False)
+    m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=r, place_on_devices=False, scan_layers=False)
     tokens = jax.random.randint(jax.random.key(1), (1, 4), 0, cfg.vocab_size)
     _, aux = m(tokens, return_aux=True)
     self.assertIsNone(aux["selected_block_indices"])
 
   def test_use_indexer_false_none_selected_block_indices(self):
-    cfg, _ = _make_cfg(num_hidden_layers=11, scan_layers=False)
-    cfg = dataclasses.replace(cfg, use_indexer=False)
+    cfg, _ = _make_cfg(num_hidden_layers=11)
+    cfg = cfg.model_copy(update={"use_indexer": False})
     r = nnx.Rngs(0)
-    m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=r, place_on_devices=False)
+    m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=r, place_on_devices=False, scan_layers=False)
     tokens = jax.random.randint(jax.random.key(1), (1, 4), 0, cfg.vocab_size)
     _, aux = m(tokens, return_aux=True)
     self.assertIsNone(aux["selected_block_indices"])
@@ -1007,10 +960,10 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
               "full_attention",
           )
       )
-      cfg, _ = _make_cfg(num_hidden_layers=11, scan_layers=scan_layers)
-      cfg = dataclasses.replace(cfg, layer_types=layer_types)
+      cfg, _ = _make_cfg(num_hidden_layers=11)
+      cfg = cfg.model_copy(update={"layer_types": layer_types})
       r = nnx.Rngs(0)
-      m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=r, place_on_devices=False)
+      m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=r, place_on_devices=False, scan_layers=scan_layers)
       tokens = jax.random.randint(jax.random.key(1), (1, 4), 0, cfg.vocab_size)
       _, aux = m(tokens, return_aux=True)
       self.assertIsNotNone(aux["selected_block_indices"])
@@ -1033,8 +986,8 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
 
     with _fp64_mode():
       for scan_layers in (True, False):
-        cfg = _make_cfg(num_hidden_layers=11, scan_layers=scan_layers)[0]
-        m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=nnx.Rngs(123), place_on_devices=False)
+        cfg = _make_cfg(num_hidden_layers=11)[0]
+        m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=nnx.Rngs(123), place_on_devices=False, scan_layers=scan_layers)
         out, aux = m(tokens, return_aux=True)
 
         hidden = jnp.broadcast_to(
@@ -1042,7 +995,7 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
             (
                 tokens.shape[0],
                 tokens.shape[1],
-                cfg.mhc_expansion_rate,
+                cfg.hc_mult,
                 cfg.hidden_size,
             ),
         )
@@ -1055,7 +1008,7 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
             layer_dict["router_indices"] = r_idx
             layer_dict["routing_weights"] = r_w
             layer_dict["router_probs"] = r_p
-          if cfg.layer_types[lyr_idx] == "full_attention":
+          if cfg.resolved_layer_types[lyr_idx] == "full_attention":
             layer_dict["selected_block_indices"] = idx_topk
           ref_layer_aux.append(layer_dict)
 
@@ -1116,9 +1069,9 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
 
   def test_return_aux_use_indexer_false_and_forced_none_guard(self):
     for num_layers, scan_layers in ((5, False), (11, False), (11, True)):
-      cfg, _ = _make_cfg(num_hidden_layers=num_layers, scan_layers=scan_layers)
-      cfg = dataclasses.replace(cfg, use_indexer=False)
-      m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=nnx.Rngs(0), place_on_devices=False)
+      cfg, _ = _make_cfg(num_hidden_layers=num_layers)
+      cfg = cfg.model_copy(update={"use_indexer": False})
+      m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=nnx.Rngs(0), place_on_devices=False, scan_layers=scan_layers)
       tokens = jax.random.randint(jax.random.key(1), (1, 4), 0, cfg.vocab_size)
       logits, aux = m(tokens, return_aux=True)
       self.assertEqual(logits.shape, (1, 4, cfg.vocab_size))
@@ -1127,9 +1080,9 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
         self.assertNotIn("selected_block_indices", layer_dict)
 
     # Positive control 1: use_indexer=True with forced-None idx (unscanned)
-    cfg, _ = _make_cfg(num_hidden_layers=5, scan_layers=False)
-    cfg = dataclasses.replace(cfg, use_indexer=True)
-    m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=nnx.Rngs(0), place_on_devices=False)
+    cfg, _ = _make_cfg(num_hidden_layers=5)
+    cfg = cfg.model_copy(update={"use_indexer": True})
+    m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=nnx.Rngs(0), place_on_devices=False, scan_layers=False)
     tokens = jax.random.randint(jax.random.key(1), (1, 4), 0, cfg.vocab_size)
     # Mock Glm5Indexer.__call__ around single call to force idx=None when use_indexer=True per crew_coder_standards.md
     with mock.patch.object(modeling_glm5_3_flash.Glm5Indexer, "__call__", return_value=None):
@@ -1137,9 +1090,9 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
         m(tokens, return_aux=True)
 
     # Positive control 2: use_indexer=True with forced-None idx (scanned)
-    cfg, _ = _make_cfg(num_hidden_layers=11, scan_layers=True)
-    cfg = dataclasses.replace(cfg, use_indexer=True)
-    m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=nnx.Rngs(0), place_on_devices=False)
+    cfg, _ = _make_cfg(num_hidden_layers=11)
+    cfg = cfg.model_copy(update={"use_indexer": True})
+    m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=nnx.Rngs(0), place_on_devices=False, scan_layers=True)
     tokens = jax.random.randint(jax.random.key(1), (1, 4), 0, cfg.vocab_size)
     with mock.patch.object(modeling_glm5_3_flash.Glm5Indexer, "__call__", return_value=None):
       with self.assertRaisesRegex(

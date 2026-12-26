@@ -17,15 +17,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-import dataclasses
-from typing import Any, TYPE_CHECKING
+from typing import Any
 
 import jax
 import jax.numpy as jnp
 from maxtext.m3.models.granitemoe import modeling_granitemoe
-
-if TYPE_CHECKING:
-  from maxtext.training_engine import abstract_engine
+from maxtext.training_engine import engine_types
 
 _GRANITEMOE_LOSS_BATCH_KEYS = (
     "inputs",
@@ -36,25 +33,6 @@ _GRANITEMOE_LOSS_BATCH_KEYS = (
     "inputs_position",
     "attention_mask",
 )
-
-
-@dataclasses.dataclass(frozen=True)
-class _FallbackWeightedMetric:
-  """Fallback WeightedMetric container used when the post-training engine bundle is absent."""
-
-  unreduced_sum: jax.Array
-  denominator: jax.Array
-
-
-def _resolve_weighted_metric_cls() -> Any:
-  """Resolves canonical Tunix/MaxText `WeightedMetric` class (falling back cleanly in base-only installs)."""
-  # pylint: disable=g-import-not-at-top,import-outside-toplevel
-  try:
-    from maxtext.training_engine import abstract_engine
-
-    return abstract_engine.WeightedMetric
-  except ImportError:
-    return _FallbackWeightedMetric
 
 
 def calculate_granitemoe_tflops_per_device(
@@ -137,10 +115,8 @@ def granitemoe_engine_loss_fn(
     params: Any = None,
     *,
     is_train: bool,
-) -> tuple[abstract_engine.WeightedMetric, dict[str, jax.Array]]:
+) -> tuple[engine_types.WeightedMetric, dict[str, jax.Array]]:
   """`MaxTextTrainingEngine` loss adapter folding Switch `moe_lb_loss` into primary scalar loss."""
-  metric_cls = _resolve_weighted_metric_cls()
-
   del params
   filtered_batch = {k: data[k] for k in _GRANITEMOE_LOSS_BATCH_KEYS if k in data}
   coef_override: float | None = None
@@ -163,7 +139,7 @@ def granitemoe_engine_loss_fn(
       dropout_rng=dropout_rng,
   )
   return (
-      metric_cls(
+      engine_types.WeightedMetric(
           unreduced_sum=(total_loss * aux["total_weights"]).astype(jnp.float32),
           denominator=aux["total_weights"],
       ),

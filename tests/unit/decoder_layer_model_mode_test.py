@@ -143,6 +143,8 @@ _QWEN3_NEXT_TP = {
     "gdn_num_value_heads": 4,
     "gdn_key_head_dim": 16,
     "gdn_value_head_dim": 16,
+    # Smaller than the default 64, which would pad the 16-token sequence to a whole chunk.
+    "gdn_chunk_size": 8,
     "sparse_matmul": True,
     "megablox": False,
     "use_tokamax_gmm": False,
@@ -298,6 +300,9 @@ class DecoderLayerShardModeTest(parameterized.TestCase):
         [sys.argv[0], get_test_config_path()],
         **(_COMMON | extra_config | {"shard_mode": shard_mode}),
     )
+    # The config must keep the requested mode: every onboarded decoder has to be on the
+    # explicit-sharding allowlist in configs/types.py.
+    self.assertEqual(cfg.shard_mode, ShardMode(shard_mode))
     # Not _mesh(): explicit sharding needs the mesh axes typed Explicit rather than Auto,
     # which only the config-driven constructor does.
     mesh = maxtext_utils.get_mesh_from_config(cfg)
@@ -326,7 +331,11 @@ class DecoderLayerShardModeTest(parameterized.TestCase):
       segment_ids = jnp.ones((batch, length), dtype=jnp.int32)
       # Gemma3ScannableBlock returns the bare activations outside the scan path, while
       # the single-layer classes always return an (output, kv_cache) pair.
-      output = layer(inputs, segment_ids, positions, True, MODEL_MODE_TRAIN)
+      # Jitted so the layer is not dispatched op by op across the mesh; explicit-mode
+      # sharding type errors are raised while tracing, so they still surface here.
+      output = nnx.jit(lambda lyr, x, seg, pos: lyr(x, seg, pos, True, MODEL_MODE_TRAIN))(
+          layer, inputs, segment_ids, positions
+      )
       if isinstance(output, tuple):
         output = output[0]
 
@@ -346,16 +355,6 @@ class DecoderLayerShardModeTest(parameterized.TestCase):
         atol=1e-5,
         err_msg="explicit shard mode changed the layer output; an out_sharding is wrong, not just missing",
     )
-
-  @parameterized.named_parameters(*_SHARD_MODE_LAYERS)
-  def test_explicit_shard_mode_is_accepted_by_config(self, layer_cls, extra_config, ctor_kwargs):
-    """Every onboarded decoder must be on the explicit-sharding allowlist in configs/types.py."""
-    del layer_cls, ctor_kwargs
-    cfg = pyconfig.initialize(
-        [sys.argv[0], get_test_config_path()],
-        **(_COMMON | extra_config | {"shard_mode": "explicit"}),
-    )
-    self.assertEqual(cfg.shard_mode, ShardMode.EXPLICIT)
 
 
 class DecoderLayerScannedKvCacheTest(parameterized.TestCase):

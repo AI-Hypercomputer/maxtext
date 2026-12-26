@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Renders the RL trainer benchmark JobSet from a dry-run render of a Tunix dist_rl e2e run.
+"""Renders the RL trainer benchmark JobSet from a dry-run render of a Tunix distributed RL e2e run.
 
-Every process of a Tunix dist_rl run (`tunix/dist_rl/launch/common/launch.sh`)
+Every process of a Tunix distributed RL run (`tunix/deployment/launch/launch.sh`)
 gets the same config arguments (`override_config_file=...` and
 `section.key=value`). The trainer JobSet is kept as is (Pathways resource
 manager, proxy and worker containers and their args, env, images, node
@@ -34,7 +34,11 @@ selectors, tolerations, reservations, Kueue labels and annotations) except:
   * optional knobs for A/B variants: --libtpu-extra / --libtpu-drop (written to
     every place the e2e render carries libtpu flags: the client's
     LIBTPU_INIT_ARGS, the pathways-proxy --xla_* args and the pw-node workers'
-    LIBTPU_INIT_ARGS), --extra-maxtext-flags (set
+    LIBTPU_INIT_ARGS, and to the config keys they come from:
+    `cluster_config.roles.trainer.env`,
+    `cluster_config.pathways.proxy_extra_args` and
+    `cluster_config.pathways.worker_env`, so CONFIG_ARGV describes the
+    rendered JobSet), --extra-maxtext-flags (set
     `dist_training_config.maxtext_extra_config` keys), --replace-maxtext-flags
     (replace a key the resolved `maxtext_extra_config` already has),
     --set-config (set any config key), --compute-logps-chunk-size,
@@ -68,18 +72,26 @@ import shlex
 import sys
 from typing import Any
 
-from tunix.dist_rl.launch.common import resolve_config
-from tunix.dist_rl.launch.nodes import trainer as trainer_node
+from tunix.deployment.launch import resolve_config
+from tunix.deployment.nodes import trainer as trainer_node
 import yaml
 
-RUNTIME_MAIN = "python -m tunix.dist_rl.distributed.runtime.main"
-TRAINER_MAIN = "tunix.dist_rl.launch.nodes.trainer.main"
+RUNTIME_MAIN = "python -m tunix.deployment.runtime.main"
+TRAINER_MAIN = "tunix.deployment.nodes.trainer.main"
+# Node main module prefixes, upstream Tunix -> the MLPerf branch of Tunix, which keeps
+# the node mains under `tunix.experimental`. A `--process_main` of either name selects the
+# same JobSet.
+MLPERF_BRANCH_MAIN_PREFIXES = {
+    "tunix.deployment.nodes.": "tunix.experimental.launch.nodes.",
+}
 # pod hostnames <name>-pw-node-0-<idx>-<5 chars> must stay <= 63 chars.
 MAX_NAME_LEN = 30
 TOPOLOGY_ANNOTATION = "cloud.google.com/gke-tpu-slice-topology"
 NODE_SELECTOR_TOPOLOGY = "cloud.google.com/gke-tpu-topology"
 MAXTEXT_EXTRA_CONFIG_KEY = "dist_training_config.maxtext_extra_config"
 TRAINER_LIBTPU_KEY = "cluster_config.roles.trainer.env.LIBTPU_INIT_ARGS"
+PROXY_EXTRA_ARGS_KEY = "cluster_config.pathways.proxy_extra_args"
+WORKER_LIBTPU_KEY = "cluster_config.pathways.worker_env.LIBTPU_INIT_ARGS"
 
 
 class _LiteralDumper(yaml.SafeDumper):
@@ -148,12 +160,14 @@ def process_main_of(js) -> str | None:
 
 
 def _main_aliases(name: str) -> set[str]:
-  """Returns both `tunix.dist_rl.*` and `tunix.experimental.*` module names."""
-  return {
-      name,
-      name.replace("tunix.dist_rl.", "tunix.experimental."),
-      name.replace("tunix.experimental.", "tunix.dist_rl."),
-  }
+  """Returns `name` and its upstream or MLPerf-branch (`MLPERF_BRANCH_MAIN_PREFIXES`) equivalent."""
+  aliases = {name}
+  for upstream, mlperf in MLPERF_BRANCH_MAIN_PREFIXES.items():
+    if name.startswith(upstream):
+      aliases.add(mlperf + name.removeprefix(upstream))
+    elif name.startswith(mlperf):
+      aliases.add(upstream + name.removeprefix(mlperf))
+  return aliases
 
 
 def select_jobset(docs: list[dict[str, Any]], trainer_main: str = TRAINER_MAIN) -> dict[str, Any]:
@@ -257,6 +271,54 @@ def rewrite_env_prefix(prefix: str, libtpu: list[str]) -> str:
   elif n > 1:
     raise ValueError(f"expected at most one LIBTPU_INIT_ARGS in the env prefix, found {n}")
   return prefix
+
+
+def rewrite_pathways_libtpu(
+    js: dict[str, Any],
+    hp: resolve_config.DistHyperParameters,
+    config_args: list[str],
+    base_libtpu: str,
+    libtpu: list[str],
+) -> list[str]:
+  """Writes `libtpu` into the pathways-proxy and pw-node worker flags of `js`.
+
+  The proxy keeps its other args and takes the `--xla_*` flags of `libtpu`. If
+  the render gives the workers a LIBTPU_INIT_ARGS (from
+  `cluster_config.pathways.worker_env`, empty by default), it becomes `libtpu`
+  plus the worker-only flags (those not in `base_libtpu`); otherwise the
+  workers keep none. The returned config arguments set the keys these come
+  from (`cluster_config.pathways.proxy_extra_args` and
+  `.worker_env.LIBTPU_INIT_ARGS`) to the rewritten values.
+
+  Args:
+    js: The trainer JobSet, updated in place.
+    hp: The resolved config of `config_args`.
+    config_args: The run's config arguments.
+    base_libtpu: The client's LIBTPU_INIT_ARGS in the e2e render.
+    libtpu: The bench's libtpu flags.
+
+  Returns:
+    `config_args` with the rewritten Pathways keys set.
+  """
+  xla = [f for f in libtpu if f.startswith("--xla_")]
+  proc, _ = _proc_main(js)
+  proxy = find(proc["initContainers"], "pathways-proxy")
+  head = [x for x in proxy["args"] if not x.startswith("--xla_") and not x.startswith("--sidecar_name")]
+  tail = [x for x in proxy["args"] if x.startswith("--sidecar_name")]
+  proxy["args"] = head + xla + tail
+  pathways = hp.config_mapping("cluster_config")["pathways"]
+  proxy_extra = [x for x in pathways["proxy_extra_args"].split() if not x.startswith("--xla_")]
+  config_args = set_config(config_args, PROXY_EXTRA_ARGS_KEY, " ".join(proxy_extra + xla))
+  pw_node = find(js["spec"]["replicatedJobs"], "pw-node")
+  worker_pod = pw_node["template"]["spec"]["template"]["spec"]
+  worker = find(worker_pod["containers"], "pathways-worker")
+  if not any(e["name"] == "LIBTPU_INIT_ARGS" for e in worker["env"]):
+    return config_args
+  env = find(worker["env"], "LIBTPU_INIT_ARGS")
+  base_keys = {x.split("=", 1)[0] for x in base_libtpu.split()}
+  extras = [f for f in env["value"].split() if f.split("=", 1)[0] not in base_keys]
+  env["value"] = " ".join(libtpu + extras)
+  return set_config(config_args, WORKER_LIBTPU_KEY, env["value"])
 
 
 def _mesh_context(hp: resolve_config.DistHyperParameters) -> int:
@@ -427,9 +489,9 @@ def aot_env(
   prompt_len = int(rollout["max_prompt_length"])
   resp_len = int(rollout["total_generation_steps"])
   budget = rl_train["max_seq_tokens_per_device"]
-  seq_tpu = int(budget) if budget else 0
-  target_len = max(prompt_len + resp_len, seq_tpu)
-  seq_token_per_tpu = seq_tpu if seq_tpu > 0 else target_len
+  seq_tokens = int(budget) if budget else 0
+  target_len = max(prompt_len + resp_len, seq_tokens)
+  seq_tokens_per_device = seq_tokens if seq_tokens > 0 else target_len
   segments = rl_train["max_segments_per_packed_row"]
   # 16: the AOT check's segment cap when the config sets none, as before.
   max_segments = 16 if segments is None else int(segments)
@@ -446,7 +508,7 @@ def aot_env(
       f"export MODEL_NAME=${{MODEL_NAME:-{shlex.quote(model_name)}}}",
       f"export MAX_PREFILL_PREDICT_LENGTH=${{MAX_PREFILL_PREDICT_LENGTH:-{prompt_len}}}",
       f"export MAX_TARGET_LENGTH=${{MAX_TARGET_LENGTH:-{target_len}}}",
-      f"export MAX_SEQ_TOKEN_PER_TPU=${{MAX_SEQ_TOKEN_PER_TPU:-{seq_token_per_tpu}}}",
+      f"export MAX_SEQ_TOKENS_PER_DEVICE=${{MAX_SEQ_TOKENS_PER_DEVICE:-{seq_tokens_per_device}}}",
       f"export MAX_SEGMENTS_PER_PACKED_ROW=${{MAX_SEGMENTS_PER_PACKED_ROW:-{max_segments}}}",
       f"export GLOBAL_BATCH=${{GLOBAL_BATCH:-{global_batch}}}",
       f"export TRAIN_MICRO_BATCH_SIZE=${{TRAIN_MICRO_BATCH_SIZE:-{micro_batch}}}",
@@ -583,7 +645,7 @@ def main(argv=None):
       a.out = f"rendered/{a.name}.yaml"
 
   js = copy.deepcopy(train)
-  proc, main_c = _proc_main(js)
+  _, main_c = _proc_main(js)
   env_prefix, config_args = split_command(main_c["command"][-1])
   base_libtpu = libtpu_init_args(env_prefix)
   libtpu = compose_libtpu(base_libtpu, a.libtpu_drop, a.libtpu_extra)
@@ -603,6 +665,9 @@ def main(argv=None):
     if kv.split("=", 1)[0] not in extra:
       raise ValueError(f"--replace-maxtext-flags {kv!r}: key not in the resolved {MAXTEXT_EXTRA_CONFIG_KEY}")
     config_args = set_raw_configs(config_args, [f"{MAXTEXT_EXTRA_CONFIG_KEY}.{kv}"])
+  # The AOT exports read no Pathways container or key.
+  if (a.libtpu_drop or a.libtpu_extra) and not a.print_aot_env:
+    config_args = rewrite_pathways_libtpu(js, hp, config_args, base_libtpu, libtpu)
   if a.trainer_slice and a.trainer_slice != current_slice(js)[1]:
     config_args, summary = apply_trainer_slice(js, hp, config_args, a.trainer_slice, a.devices_per_chip)
     print(summary, file=sys.stderr)
@@ -640,21 +705,6 @@ def main(argv=None):
   main_c.pop("ports", None)
   if a.image:
     main_c["image"] = a.image
-
-  if a.libtpu_drop or a.libtpu_extra:
-    proxy = find(proc["initContainers"], "pathways-proxy")
-    orig = proxy["args"]
-    head = [x for x in orig if not x.startswith("--xla_") and not x.startswith("--sidecar_name")]
-    tail = [x for x in orig if x.startswith("--sidecar_name")]
-    proxy["args"] = head + [f for f in libtpu if f.startswith("--xla_")] + tail
-    worker_pod = find(js["spec"]["replicatedJobs"], "pw-node")["template"]["spec"]["template"]["spec"]
-    env = find(
-        find(worker_pod["containers"], "pathways-worker")["env"],
-        "LIBTPU_INIT_ARGS",
-    )
-    base_keys = {x.split("=", 1)[0] for x in base_libtpu.split()}
-    extras = [f for f in env["value"].split() if f.split("=", 1)[0] not in base_keys]
-    env["value"] = " ".join(libtpu + extras)
 
   if os.path.dirname(a.out):
     os.makedirs(os.path.dirname(a.out), exist_ok=True)
