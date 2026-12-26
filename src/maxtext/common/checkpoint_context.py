@@ -52,17 +52,23 @@ def build_save_decision_policy(
     save_interval_steps: int | None = None,
     enable_continuous_checkpointing: bool = False,
     enable_autocheckpoint: bool = False,
+    save_checkpoint_on_start: bool = False,
 ) -> ocp.training.save_decision_policies.SaveDecisionPolicy:
   """Builds the v1 SaveDecisionPolicy.
 
-  - continuous: save as often as possible (async-friendly).
+  - continuous: save as often as possible (async-friendly; takes precedence over
+    the other flags).
   - autocheckpoint: save on preemption OR at the fixed interval (if provided).
   - otherwise: save at the fixed interval.
+  - save_checkpoint_on_start: also save on the first step via
+    ``InitialSavePolicy``.
 
   Args:
     save_interval_steps: Save every N steps. Optional.
     enable_continuous_checkpointing: If true, save as often as possible.
     enable_autocheckpoint: If true, save on preemption OR at the fixed interval.
+    save_checkpoint_on_start: If true, also save on the initial step when a run
+      starts without an existing checkpoint.
 
   Returns:
     A configured ``ocp.training.save_decision_policies.SaveDecisionPolicy``.
@@ -70,18 +76,18 @@ def build_save_decision_policy(
   policies = ocp.training.save_decision_policies
   if enable_continuous_checkpointing:
     return policies.ContinuousCheckpointingPolicy()  # pyrefly: ignore[bad-return]
+  save_policies: list[Any] = []
+  if save_interval_steps is not None:
+    save_policies.append(policies.FixedIntervalPolicy(interval=save_interval_steps))
   if enable_autocheckpoint:
-    if save_interval_steps is not None:
-      return policies.AnySavePolicy(  # pyrefly: ignore[bad-return]
-          [
-              policies.PreemptionCheckpointingPolicy(),
-              policies.FixedIntervalPolicy(save_interval_steps),
-          ]
-      )
-    return policies.PreemptionCheckpointingPolicy()  # pyrefly: ignore[bad-return]
-  if save_interval_steps is None:
+    save_policies.append(policies.PreemptionCheckpointingPolicy())
+  if not save_policies:
     raise ValueError("save_interval_steps must be provided for fixed interval checkpointing.")
-  return policies.FixedIntervalPolicy(interval=save_interval_steps)  # pyrefly: ignore[bad-return]
+  if save_checkpoint_on_start:
+    save_policies.append(policies.InitialSavePolicy())
+  if len(save_policies) == 1:
+    return save_policies[0]
+  return policies.AnySavePolicy(save_policies)  # pyrefly: ignore[bad-return]
 
 
 def build_preservation_policy(*, max_to_keep: int | None) -> ocp.training.preservation_policies.PreservationPolicy:

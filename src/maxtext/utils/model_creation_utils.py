@@ -48,6 +48,7 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh
 from maxtext.common import checkpointing
+from maxtext.common import train_state_nnx
 from maxtext.common.common_types import MODEL_MODE_AUTOREGRESSIVE, MODEL_MODE_TRAIN
 from maxtext.configs import pyconfig
 from maxtext.experimental.lineage import lineage_adapter
@@ -56,7 +57,6 @@ from maxtext.integration.vllm.convert_utils import _partition_size
 from maxtext.layers import nnx_wrappers
 from maxtext.layers import quantizations
 from maxtext.models import models
-from maxtext.m3.core import checkpoint as m3_checkpoint
 from maxtext.utils import max_logging
 from maxtext.utils import maxtext_utils, maxtext_utils_nnx, sharding
 import numpy as np
@@ -1644,7 +1644,7 @@ def from_pretrained(
         target_for_restore = nnx.to_pure_dict(param_state)
 
         if config.use_m3_model:
-          target_for_restore = m3_checkpoint.match_checkpoint_layer_names(
+          target_for_restore = train_state_nnx.match_checkpoint_layer_names(
               target_for_restore, metadata.item_metadata.tree["params"]["params"]
           )
         target_for_restore = _adjust_target_for_moe_fusion(
@@ -1760,7 +1760,7 @@ def from_pretrained(
             is_leaf=lambda n: isinstance(n, nnx.Variable),
         )
         if config.use_m3_model:
-          target_for_restore = m3_checkpoint.match_checkpoint_layer_names(target_for_restore, meta_tree_for_params)
+          target_for_restore = train_state_nnx.match_checkpoint_layer_names(target_for_restore, meta_tree_for_params)
         target_for_restore = _adjust_target_for_moe_fusion(
             target_for_restore,
             meta_tree_for_params,
@@ -1817,7 +1817,7 @@ def from_pretrained(
 
       if checkpoint:
         if config.use_m3_model:
-          checkpoint = m3_checkpoint.from_legacy_layer_names(checkpoint, sharded_state)
+          checkpoint = train_state_nnx.from_legacy_layer_names(checkpoint, sharded_state)
 
         # Same QTensor caveat as `_build_value_target` / `_free_device_memory`:
         # `v[...]` fails on Variables wrapping QTensors. Use `get_value()` to
@@ -1948,7 +1948,7 @@ def setup_decode_state_from_nnx(model, config, rng, mesh):
   nnx_param_state = nnx.state(nnx_model, nnx.Param)
   raw_params = _state_to_dict(nnx_param_state)
   if config.use_m3_model:
-    raw_params = m3_checkpoint.to_legacy_layer_names(raw_params)  # The linen decode model uses `layers_<i>`.
+    raw_params = train_state_nnx.to_legacy_layer_names(raw_params)  # The linen decode model uses `layers_<i>`.
   del nnx_model, nnx_param_state  # free memory
 
   params = {"params": raw_params}

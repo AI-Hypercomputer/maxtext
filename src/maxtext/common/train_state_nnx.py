@@ -15,8 +15,9 @@
 """The NNX Unified TrainState."""
 
 import collections
+from collections.abc import Mapping
 import math
-from typing import Any
+from typing import Any, Literal
 
 from flax import nnx
 from flax.nnx import variablelib
@@ -197,7 +198,10 @@ def _opt_state_to_linen(opt_state):
   """Reshapes the NNX opt_state to Linen's on-disk layout.
 
   A chain (optax.adamw) is an int-keyed dict -> list-with-None. An un-chained
-  optimizer (adam_pax) is flat (count/mu/nu) and stays a dict.
+  optimizer (adam_pax) is flat (count/mu/nu) and stays a dict. Existing train.py
+  checkpoints keep `inner_states` (PartitionState) and `inner_state` (wrappers)
+  in NNX's dict layout, without a `params` wrapper on nested moments. Only the
+  decoder layer names change inside those subtrees.
   """
   if not isinstance(opt_state, dict):
     return opt_state
@@ -327,7 +331,7 @@ def to_checkpoint_dict(state: nnx.State | nnx.Module):
   return linen_dict
 
 
-def to_checkpoint_dict_for_save(state: nnx.State | nnx.Module):
+def to_checkpoint_dict_for_save(state: nnx.State | nnx.Module, *, normalize_decoder_layers: bool = True):
   """Like `to_checkpoint_dict`, plus `params/<col>` copies of custom model variables for params-only loaders.
 
   Full-state training resume already restores persistent custom non-Param model variables (e.g.
@@ -354,7 +358,186 @@ def to_checkpoint_dict_for_save(state: nnx.State | nnx.Module):
   if custom_collections and isinstance(linen_dict.get("params"), dict):
     for col, col_flat in custom_collections.items():
       linen_dict["params"][col] = nnx.traversals.unflatten_mapping(col_flat)
-  return linen_dict
+  # Normalize unscanned decoder layers to canonical `decoder/layers_<i>` on save
+  # across `params`, `opt_state`, and `nnx_aux` (no-op for scanned and legacy trees).
+  return to_legacy_layer_names(linen_dict) if normalize_decoder_layers else linen_dict
+
+
+_DecoderLayout = Literal["legacy", "sequential", "list"]
+
+
+def _is_layer_index(key: Any) -> bool:
+  return (isinstance(key, int) and not isinstance(key, bool)) or (isinstance(key, str) and key.isdecimal())
+
+
+def _is_legacy_layer_name(name: Any) -> bool:
+  return isinstance(name, str) and name.startswith("layers_") and name[7:].isdecimal()
+
+
+def _indexed_layers(subtree: Any) -> tuple[Mapping[Any, Any] | None, _DecoderLayout | None]:
+  """Returns `(index_map, layout)` for an unscanned layer container, else `(None, None)`."""
+  if not isinstance(subtree, Mapping):
+    return None, None
+  if set(subtree) == {"layers"}:
+    inner = subtree["layers"]  # `nnx.Sequential` keeps its children under `.layers`.
+    if isinstance(inner, Mapping) and inner and all(_is_layer_index(index) for index in inner):
+      return inner, "sequential"
+  if subtree and all(_is_layer_index(index) for index in subtree):
+    return subtree, "list"
+  return None, None
+
+
+def _decoder_layout(decoder: Any) -> _DecoderLayout | None:
+  """Returns the unscanned layer layout of a `decoder` mapping, or `None` if scanned/absent."""
+  if not isinstance(decoder, Mapping):
+    return None
+  if "layers" in decoder:
+    _, layout = _indexed_layers(decoder["layers"])
+    if layout is not None:
+      return layout
+  if any(_is_legacy_layer_name(name) for name in decoder.keys()):
+    return "legacy"
+  return None
+
+
+def _find_decoder_layout(tree: Any) -> _DecoderLayout | None:
+  """Returns the first unscanned decoder layout found recursively inside `tree`, else `None`."""
+  if isinstance(tree, Mapping):
+    for key, value in tree.items():
+      if key == "decoder":
+        layout = _decoder_layout(value)
+        if layout is not None:
+          return layout
+      nested = _find_decoder_layout(value)
+      if nested is not None:
+        return nested
+    return None
+  if isinstance(tree, (list, tuple)):
+    for value in tree:
+      nested = _find_decoder_layout(value)
+      if nested is not None:
+        return nested
+  return None
+
+
+def has_indexed_decoder_layers(tree: Any) -> bool:
+  """Returns whether `tree` contains unscanned `decoder/layers/layers/<i>` or `decoder/layers/<i>`."""
+  return _find_decoder_layout(tree) in ("sequential", "list")
+
+
+def _lookup_ref_child(reference: Any, key: Any) -> Any:
+  """Looks up `key` in a reference mapping or sequence, tolerating Orbax stringified int keys."""
+  if isinstance(reference, Mapping):
+    if key in reference:
+      return reference[key]
+    if isinstance(key, int) and not isinstance(key, bool) and str(key) in reference:
+      return reference[str(key)]
+    if isinstance(key, str) and key.isdecimal() and int(key) in reference:
+      return reference[int(key)]
+    return None
+  if isinstance(reference, (list, tuple)) and isinstance(key, int) and not isinstance(key, bool):
+    return reference[key] if 0 <= key < len(reference) else None
+  return None
+
+
+def _rewrite_decoder(
+    decoder: Mapping[Any, Any],
+    current_layout: _DecoderLayout,
+    target_layout: _DecoderLayout,
+) -> dict[Any, Any]:
+  """Rewrites an unscanned `decoder` mapping between `legacy`, `sequential`, and `list` zero-copy."""
+  result: dict[Any, Any] = {}
+  indexed: dict[int, Any] = {}
+  for name, subtree in decoder.items():
+    if current_layout in ("sequential", "list") and name == "layers":
+      layers_map, _ = _indexed_layers(subtree)
+      if layers_map is not None:
+        for index, layer in layers_map.items():
+          indexed[int(index)] = layer
+        continue
+    elif current_layout == "legacy" and _is_legacy_layer_name(name):
+      indexed[int(name[7:])] = subtree
+      continue
+    result[name] = subtree
+  if target_layout == "legacy":
+    for index, layer in indexed.items():
+      result[f"layers_{index}"] = layer
+  elif target_layout == "sequential":
+    result["layers"] = {"layers": indexed}
+  else:
+    result["layers"] = indexed
+  return result
+
+
+def _translate_layer_names(
+    tree: Any,
+    reference: Any,
+    fallback_layout: _DecoderLayout | None,
+) -> tuple[Any, bool]:
+  """Recursively renames unscanned decoder layer keys, reusing leaves and unchanged subtrees."""
+  if isinstance(tree, Mapping):
+    result: dict[Any, Any] = {}
+    changed = False
+    for key, value in tree.items():
+      ref_val = _lookup_ref_child(reference, key) if reference is not None else None
+      if key == "decoder" and isinstance(value, Mapping):
+        current_layout = _decoder_layout(value)
+        desired_layout = _decoder_layout(ref_val) if ref_val is not None else None
+        if desired_layout is None:
+          desired_layout = fallback_layout
+        new_value, child_changed = _translate_layer_names(value, ref_val, desired_layout)
+        if current_layout is not None and desired_layout is not None and current_layout != desired_layout:
+          new_value = _rewrite_decoder(new_value, current_layout, desired_layout)
+          child_changed = True
+      else:
+        new_value, child_changed = _translate_layer_names(value, ref_val, fallback_layout)
+      result[key] = new_value
+      changed = changed or child_changed
+    return (result, True) if changed else (tree, False)
+  if isinstance(tree, (list, tuple)):
+    items = []
+    changed = False
+    for idx, value in enumerate(tree):
+      ref_val = _lookup_ref_child(reference, idx) if reference is not None else None
+      new_value, child_changed = _translate_layer_names(value, ref_val, fallback_layout)
+      items.append(new_value)
+      changed = changed or child_changed
+    if not changed:
+      return tree, False
+    if isinstance(tree, list):
+      return items, True
+    return (type(tree)(*items) if hasattr(tree, "_fields") else tuple(items)), True
+  return tree, False
+
+
+def to_legacy_layer_names(tree: Any) -> Any:
+  """Maps `decoder/layers/[layers/]<index>` to `decoder/layers_<index>` without copying leaves."""
+  return _translate_layer_names(tree, reference=None, fallback_layout="legacy")[0]
+
+
+def match_checkpoint_layer_names(target: Any, checkpoint_tree: Any) -> Any:
+  """Renames unscanned decoder layer keys in `target` to match `checkpoint_tree` zero-copy.
+
+  Recognizes all three unscanned shapes (`decoder/layers_<i>`,
+  `decoder/layers/layers/<i>`, and `decoder/layers/<i>`) recursively across
+  `params`, `opt_state` (including `PartitionState.inner_states`), and
+  `nnx_aux`. Scanned layers and already-matching subtrees are returned as-is.
+  """
+  fallback_layout = _find_decoder_layout(checkpoint_tree)
+  if fallback_layout is None:
+    return target
+  return _translate_layer_names(target, reference=checkpoint_tree, fallback_layout=fallback_layout)[0]
+
+
+def from_legacy_layer_names(tree: Any, model_state: Any = None) -> Any:
+  """Restores unscanned decoder layer names to match `model_state` (default: `nnx.Sequential`).
+
+  Accepts a model state, a train state wrapping `model`, or a full checkpoint
+  dictionary. Scanned targets retain their existing checkpoint names untouched.
+  """
+  if model_state is None:
+    return _translate_layer_names(tree, reference=None, fallback_layout="sequential")[0]
+  return match_checkpoint_layer_names(tree, model_state)
 
 
 def apply_checkpoint_aux(aux_state: nnx.State, nnx_aux: dict[str, Any]) -> None:

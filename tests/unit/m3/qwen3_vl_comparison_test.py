@@ -28,8 +28,8 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh
+from maxtext.common import train_state_nnx
 from maxtext.configs import pyconfig
-from maxtext.m3.core import checkpoint as m3_checkpoint
 from maxtext.m3.core.sharding import create_mesh
 from maxtext.m3.models.qwen3_vl.modeling_qwen3_vl import create_qwen3_vl_model
 from maxtext.m3.models.qwen3_vl.qwen3_vl_config import Qwen3VLConfig
@@ -100,7 +100,7 @@ class Qwen3VLComparisonTest(absltest.TestCase):
     p_new = nnx.state(abs_new, nnx.Param)
 
     flat_old = dict(p_old.flat_state())
-    flat_new = dict(nnx.to_flat_state(nnx.State(m3_checkpoint.to_legacy_layer_names(p_new))))
+    flat_new = dict(nnx.to_flat_state(nnx.State(train_state_nnx.to_legacy_layer_names(p_new))))
 
     self.assertEqual(
         len(flat_old), len(flat_new), f"Parameter counts differ: old has {len(flat_old)}, new has {len(flat_new)}"

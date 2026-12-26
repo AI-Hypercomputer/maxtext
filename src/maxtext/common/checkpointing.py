@@ -413,6 +413,9 @@ def _load_linen_checkpoint_into_nnx(
   root = epath.Path(_normalize_checkpoint_root(path))
   with context:
     checkpointable_name = "items" if (root / "items").exists() else None
+    if train_state_nnx.has_indexed_decoder_layers(linen_abstract):
+      items_meta = ocp.pytree_metadata(root, checkpointable_name=checkpointable_name).metadata
+      linen_abstract = train_state_nnx.match_checkpoint_layer_names(linen_abstract, items_meta)
     restored = ocp.load(
         root, linen_abstract, checkpointable_name=checkpointable_name
     )  # pyrefly: ignore[bad-argument-type]
@@ -434,6 +437,8 @@ def restored_linen_to_nnx(restored_linen, abstract_nnx_state, config=None):
   Returns:
     The NNX state. Leaves the checkpoint doesn't hold, e.g. caches, stay `jax.ShapeDtypeStruct`s.
   """
+  if train_state_nnx.has_indexed_decoder_layers(abstract_nnx_state):
+    restored_linen = train_state_nnx.from_legacy_layer_names(restored_linen, abstract_nnx_state)
   _raise_on_weight_mismatch(*_expected_and_restored_params(abstract_nnx_state, restored_linen), config=config)
   return _linen_items_to_nnx(restored_linen, abstract_nnx_state)
 
@@ -817,6 +822,10 @@ def load_state_if_possible(
       # Case 2: standard v1 Checkpointer, restoring the grain iterator in place when
       # a "grain" dataset iterator was checkpointed alongside the state.
       assert isinstance(checkpoint_manager, ocp.training.Checkpointer)
+      if is_nnx and not is_diloco and train_state_nnx.has_indexed_decoder_layers(restore_target):
+        items_meta = (checkpoint_manager.checkpointables_metadata(step).metadata or {}).get("items")
+        if items_meta is not None:
+          restore_target = train_state_nnx.match_checkpoint_layer_names(restore_target, items_meta)
       abstract_checkpointables = {"items": restore_target}
       if (
           dataset_type == "grain"
@@ -1201,6 +1210,13 @@ def load_params_from_path(
     max_logging.log(f"Skipping pre-load shape check, checkpoint metadata unreadable: {e}")
     stored = None
 
+  # Plan collection aliases, scales and shape checks in model coordinates. Only the Orbax request and
+  # response use the on-disk decoder keys, including those under custom collections and nnx_aux.
+  disk_metadata = stored
+  align_decoder = is_nnx and stored is not None and train_state_nnx.has_indexed_decoder_layers(want)
+  if align_decoder:
+    stored = train_state_nnx.from_legacy_layer_names(stored, want)
+
   # Flat routed-expert weights (moe_flat_fsdp_weights): restore the checkpoint's 3D/4D arrays, convert after the load.
   flat_moe_plan = {}
   if convert_flat_moe_weights and isinstance(stored, dict):
@@ -1324,11 +1340,15 @@ def load_params_from_path(
             merged_stored = _deep_merge_dicts(merged_stored, stored_collection[col_name])
         stored_collection = merged_stored
       _raise_weight_problems(_weight_mismatches(want, stored_collection, check_missing=False))
+    if align_decoder:
+      load_request = train_state_nnx.match_checkpoint_layer_names(load_request, disk_metadata)
     restored = ocp.load(
         path,
         load_request,
         checkpointable_name=checkpointable_name,  # pyrefly: ignore[bad-argument-type]
     )
+  if align_decoder:
+    restored = train_state_nnx.from_legacy_layer_names(restored, want)
   restored_collection = restored[restore_key]  # pyrefly: ignore[bad-index]
   # Weights rescued out of a newer collection came back inside `params`; put them back
   # where the model expects them. The NNX branch below merges every collection by path,
@@ -1595,6 +1615,7 @@ def save_checkpoint(checkpoint_manager, step, state, config=None, data_iterator=
     elif not isinstance(state, (dict, nnx.State)):
       state = {}
 
+  is_emergency = isinstance(checkpoint_manager, (EmergencyCheckpointManager, EmergencyReplicatorCheckpointManager))
   if config and getattr(config, "enable_diloco", False):
     state = diloco_checkpoint_utils.to_diloco_checkpoint_dict(state, config)
   elif config:
@@ -1602,7 +1623,8 @@ def save_checkpoint(checkpoint_manager, step, state, config=None, data_iterator=
     if isinstance(state, nnx.State):
       # Full-state resume already restores custom non-Param model variables (e.g. `MoEBiasVar`) from
       # `nnx_aux`; `to_checkpoint_dict_for_save` also mirrors them under `params/<col>` for params-only loaders.
-      state = train_state_nnx.to_checkpoint_dict_for_save(state)
+      # v0 emergency managers restore against the original model layout without a metadata lookup.
+      state = train_state_nnx.to_checkpoint_dict_for_save(state, normalize_decoder_layers=not is_emergency)
 
   if config and getattr(config, "enable_checkpointing", False):
     if (
@@ -1628,7 +1650,7 @@ def save_checkpoint(checkpoint_manager, step, state, config=None, data_iterator=
       state = filtered
 
   # Emergency / replicator managers keep the v0 save path.
-  if isinstance(checkpoint_manager, (EmergencyCheckpointManager, EmergencyReplicatorCheckpointManager)):
+  if is_emergency:
     return emergency_checkpointing.save(checkpoint_manager, step, state, config, force, backup=backup)
 
   # Record config properties needed to validate compatibility at load time
