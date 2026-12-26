@@ -724,11 +724,8 @@ class MultiTokenPredictionBlock(nnx.Module):
           reduce_mhc=False,
       )
 
-      logits_logical_axes = (
-          "activation_embed_and_logits_batch",
-          "activation_length",
-          "activation_vocab",
-      )
+      vocab_parallel = cfg.lm_head_fsdp_as_vocab_tp and model_mode == MODEL_MODE_TRAIN
+      logits_logical_axes = sharding.lm_head_logical_axes(vocab_parallel)[2]
       mtp_logits = sharding.maybe_shard_with_logical(
           mtp_logits,
           logits_logical_axes,
@@ -737,7 +734,22 @@ class MultiTokenPredictionBlock(nnx.Module):
           debug_sharding=cfg.debug_sharding,
       )
 
-      mtp_xent = _cross_entropy_with_integer_labels(mtp_logits, rolled_target_ids)
+      if vocab_parallel:
+        one_hot_targets = sharding.vocab_parallel_one_hot(
+            rolled_target_ids,
+            cfg.vocab_size,
+            self.mesh,
+            logits_logical_axes,
+            cfg.shard_mode,
+        )
+        mtp_xent, _ = max_utils.cross_entropy_with_logits(
+            mtp_logits,
+            one_hot_targets,
+            z_loss=0.0,
+            residual_dtype=jnp.dtype(cfg.dtype) if cfg.ce_bf16_logits_residual else None,
+        )
+      else:
+        mtp_xent = _cross_entropy_with_integer_labels(mtp_logits, rolled_target_ids)
       mtp_xent = sharding.maybe_shard_with_logical(
           mtp_xent,
           ("activation_embed_and_logits_batch", "activation_length"),
@@ -753,7 +765,14 @@ class MultiTokenPredictionBlock(nnx.Module):
 
       if cfg.mtp_eval_target_module == k:
         # Float32 to avoid gradient errors; converted back to int32 in acceptance calculation.
-        mtp_preds_list.append(jnp.argmax(mtp_logits, axis=-1).astype(jnp.float32))
+        mtp_preds = sharding.maybe_shard_with_logical(
+            jnp.argmax(mtp_logits, axis=-1).astype(jnp.float32),
+            ("activation_embed_and_logits_batch", "activation_length"),
+            self.mesh,
+            cfg.shard_mode,
+            debug_sharding=cfg.debug_sharding,
+        )
+        mtp_preds_list.append(mtp_preds)
         mtp_masks_list.append(rolled_target_mask)
 
     if mtp_losses_list:
@@ -818,6 +837,16 @@ def calculate_mtp_acceptance_rate(intermediate_outputs, config):
   rolled_main_preds = main_model_preds
   for _ in range(config.mtp_eval_target_module):
     rolled_main_preds = roll_and_mask(rolled_main_preds)
+
+  if config.shard_mode in (ShardMode.EXPLICIT, ShardMode.EXPLICIT.value):
+    valid_sharding = getattr(jax.typeof(valid_mask), "sharding", None)
+    if isinstance(valid_sharding, jax.sharding.NamedSharding) and valid_mask.ndim >= rolled_main_preds.ndim:
+      spec = tuple(valid_sharding.spec) + (None,) * (valid_mask.ndim - len(valid_sharding.spec))
+      pred_sharding = jax.sharding.NamedSharding(
+          valid_sharding.mesh, jax.sharding.PartitionSpec(*spec[-rolled_main_preds.ndim :])
+      )
+      rolled_main_preds = jax.reshard(rolled_main_preds, pred_sharding)
+      mtp_preds = jax.reshard(mtp_preds, valid_sharding)
 
   correct_predictions = jnp.sum((mtp_preds == rolled_main_preds) * valid_mask)
   total_valid_tokens = jnp.sum(valid_mask)
