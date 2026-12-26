@@ -136,7 +136,7 @@ profiler=xplane \
 skip_first_n_steps_for_profiler=5 \
 profiler_steps=2 \
 vllm_hf_overrides='{architectures: [\"MaxTextForCausalLM\"]}' \
-vllm_additional_config='{\"maxtext_config\": {\"model_name\": \"qwen3-30b-a3b\", \"model_call_mode\": \"inference\", \"enable_dp_attention\": false, \"allow_split_physical_axes\": true, \"log_config\": false, \"weight_dtype\": \"bfloat16\", \"prefuse_moe_weights\": true}}'"
+vllm_additional_config='{\"maxtext_config\": {\"model_name\": \"qwen3-30b-a3b-base\", \"model_call_mode\": \"inference\", \"enable_dp_attention\": false, \"allow_split_physical_axes\": true, \"log_config\": false, \"weight_dtype\": \"bfloat16\", \"prefuse_moe_weights\": true}}'"
 
 # Workload Creation
 # Configure target cluster in gcluster job config (gcluster job submit reads project/cluster/location from job config)
