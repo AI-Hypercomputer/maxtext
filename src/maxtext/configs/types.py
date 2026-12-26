@@ -310,6 +310,8 @@ ModelName = Literal[
     "hy4-preview",
     "muse-spark-816b-a42b",
     "muir-1.3b",
+    "flint-40b",
+    "flint-v1.1",
 ]
 
 
@@ -6925,16 +6927,19 @@ def resolve_tokenizer_path(tokenizer_path: str) -> str:
   return next(filter(os.path.exists, candidates), tokenizer_path)
 
 
-# Decoder blocks that support router replay (`forced_routed_experts`). All are
-# homogeneous-MoE, so a 4D layer axis is just the decoder layer index;
-# interleaved architectures (Llama4/Envy) would need a MoE-only counter.
-# Requires the pure-NNX decoder. GEMMA4 is unscanned-only (see nnx_decoders.py).
+# Decoder blocks that support router replay (`forced_routed_experts`). Most are
+# homogeneous-MoE, and decoders with a dense prefix (e.g. `FLINT`) still index
+# the 4D layer axis by decoder layer index (with `-1` / ignored slices on dense
+# prefix layers); interleaved architectures (Llama4/Envy) would need a MoE-only
+# counter. Requires the pure-NNX decoder. GEMMA4 is unscanned-only (see
+# nnx_decoders.py).
 FORCED_ROUTING_SUPPORTED_DECODER_BLOCKS = (
     DecoderBlockType.QWEN3_5,
     DecoderBlockType.MIXTRAL,
     DecoderBlockType.GEMMA4,
     DecoderBlockType.MUSE_SPARK,
     DecoderBlockType.DEEPSEEK41,
+    DecoderBlockType.FLINT,
 )
 
 
@@ -10969,9 +10974,16 @@ class MaxTextConfig(
     _validate_batch_split(self)
     _validate_serve_fp8_dense(self)
     _validate_fp8_fake_quant(self)
+    if self.decoder_block == DecoderBlockType.FLINT:
+      if self.mtp_num_layers > 0:
+        raise ValueError("flint does not support multi-token prediction (mtp_num_layers > 0).")
+      if self.parameter_memory_host_offload:
+        raise ValueError("flint does not support parameter_memory_host_offload yet.")
     if self.using_pipeline_parallelism:
       if self.decoder_block == DecoderBlockType.MUSE_SPARK:
         raise ValueError("muse_spark does not support pipeline parallelism; do not enable pipeline parallelism.")
+      if self.decoder_block == DecoderBlockType.FLINT:
+        raise ValueError("flint does not support pipeline parallelism; do not enable pipeline parallelism.")
       num_stages = int(self.ici_pipeline_parallelism * self.dcn_pipeline_parallelism)
       if self.num_pipeline_repeats == -1:
         num_pipeline_repeats, remainder = divmod(
@@ -11905,6 +11917,7 @@ class MaxTextConfig(
           "gemma4_small",
           "hy4",
           "muir",
+          "flint",
       }
       if self.decoder_block.value not in supported_decoders:
         raise ValueError(
@@ -11916,18 +11929,27 @@ class MaxTextConfig(
             "'explicit' sharding is not supported with `use_multimodal`; the vision and audio encoders "
             "have not been onboarded to explicit sharding yet."
         )
+      if (
+          self.decoder_block
+          in (
+              DecoderBlockType.QWEN3_5,
+              DecoderBlockType.QWEN3_NEXT,
+              DecoderBlockType.FLINT,
+          )
+          and self.num_experts > 1
+          and not self.sparse_matmul
+      ):
+        raise ValueError(
+            f"'explicit' sharding with the '{self.decoder_block.value}' decoder requires"
+            " `sparse_matmul=True`; the dense matmul MoE path has not been"
+            " onboarded to explicit sharding yet."
+        )
       # Both hybrid decoders share the same GatedDeltaNet sublayers, so the same gaps.
       if self.decoder_block in (
           DecoderBlockType.QWEN3_5,
           DecoderBlockType.QWEN3_NEXT,
       ):
         decoder_name = self.decoder_block.value
-        if self.num_experts > 1 and not self.sparse_matmul:
-          raise ValueError(
-              f"'explicit' sharding with the '{decoder_name}' decoder requires"
-              " `sparse_matmul=True`; the dense matmul MoE path has not been"
-              " onboarded to explicit sharding yet."
-          )
         gdn_context_parallel_size = (
             self.ici_context_parallelism
             * self.dcn_context_parallelism
@@ -13327,6 +13349,20 @@ class RLConfig(
       rl_shard_mode = ShardMode(self.shard_mode.lower()) if isinstance(self.shard_mode, str) else self.shard_mode
       if rl_shard_mode == ShardMode.EXPLICIT:
         raise ValueError("Decoder 'muse_spark' is not supported with 'explicit' sharding.")
+
+    if self.decoder_block == DecoderBlockType.FLINT:
+      if self.ici_pipeline_parallelism > 1 or self.dcn_pipeline_parallelism > 1:
+        raise ValueError("flint does not support pipeline parallelism; do not enable pipeline parallelism.")
+      if self.mtp_num_layers > 0:
+        raise ValueError("flint does not support multi-token prediction (mtp_num_layers > 0).")
+      if self.parameter_memory_host_offload:
+        raise ValueError("flint does not support parameter_memory_host_offload yet.")
+      rl_shard_mode = ShardMode(self.shard_mode.lower()) if isinstance(self.shard_mode, str) else self.shard_mode
+      if rl_shard_mode == ShardMode.EXPLICIT and self.num_experts > 1 and not self.sparse_matmul:
+        raise ValueError(
+            "'explicit' sharding with the 'flint' decoder requires `sparse_matmul=True`;"
+            " the dense matmul MoE path has not been onboarded to explicit sharding yet."
+        )
 
     # Set tokenizer_path based on model_name if not explicitly provided.
     tokenizer_path = getattr(self, "tokenizer_path", None)

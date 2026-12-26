@@ -40,6 +40,7 @@ from maxtext.common.common_types import (
 from maxtext.configs import pyconfig
 from maxtext.configs import types
 from maxtext.experimental.lineage import lineage_adapter
+from maxtext.models import flint_layout
 from maxtext.multimodal import processor as mm_processor
 from maxtext.trainers.diloco import diloco
 from maxtext.trainers.diloco import utils as diloco_utils
@@ -458,15 +459,22 @@ def calculate_gemma2_tflops_training_per_device(config, total_ffn_flops, qkv_flo
 
 
 def calculate_mixed_attention_model_tflops_training_per_device(
-    config, total_ffn_flops_all_layers, qkv_flops, projection_flops, embedding_flops, attention_pattern_length
+    config,
+    total_ffn_flops_all_layers,
+    qkv_flops,
+    projection_flops,
+    embedding_flops,
+    attention_pattern_length,
+    num_global_layers: int | None = None,
 ):
   """
   Calculate training TFLOPs for models with a mixed attention pattern of local
-  and global attention layers, like Gemma3 and GPT-OSS.
+  and global attention layers, like Gemma3, GPT-OSS, and Flint.
   """
   num_layers = config.num_decoder_layers
 
-  num_global_layers = num_layers // attention_pattern_length
+  if num_global_layers is None:
+    num_global_layers = num_layers // attention_pattern_length
   num_local_layers = num_layers - num_global_layers
 
   # Global causal attention uses a multiplier of 2 (lower-triangular half);
@@ -913,9 +921,10 @@ def get_dense_moe_layers(config):
       DecoderBlockType.HY4,
       DecoderBlockType.GLM5,
       DecoderBlockType.MUSE_SPARK,
+      DecoderBlockType.FLINT,
   ):
-    num_dense_layers = config.first_num_dense_layers
-    num_moe_layers = config.num_decoder_layers - config.first_num_dense_layers
+    num_dense_layers = min(config.num_decoder_layers, config.first_num_dense_layers)
+    num_moe_layers = config.num_decoder_layers - num_dense_layers
     return num_dense_layers, num_moe_layers
   elif config.decoder_block == DecoderBlockType.LLAMA4:
     num_moe_layers = config.num_decoder_layers // config.interleave_moe_layer_step
@@ -1684,6 +1693,7 @@ def calculate_tflops_training_per_device(config, log=True):
         DecoderBlockType.DEEPSEEK4,
         DecoderBlockType.HY4,
         DecoderBlockType.DEEPSEEK41,
+        DecoderBlockType.FLINT,
     ):
       total_ffn_flops = calculate_routed_and_shared_ffn_tflops_per_device(config)
       is_ffn_flops_already_total = True
@@ -1781,6 +1791,17 @@ def calculate_tflops_training_per_device(config, log=True):
   elif config.decoder_block == DecoderBlockType.HY4:
     attention_tflops, learnable_weight_tflops = calculate_hy4_tflops_training_per_device(
         config, total_ffn_flops_all_layers, embedding_flops
+    )
+  elif config.decoder_block == DecoderBlockType.FLINT:
+    num_global = sum(flint_layout.is_full_attention_layer(i, config) for i in range(config.num_decoder_layers))
+    attention_tflops, learnable_weight_tflops = calculate_mixed_attention_model_tflops_training_per_device(
+        config,
+        total_ffn_flops_all_layers,
+        qkv_flops,
+        projection_flops,
+        embedding_flops,
+        attention_pattern_length=config.inhomogeneous_layer_cycle_interval,
+        num_global_layers=num_global,
     )
   elif config.decoder_block in (DecoderBlockType.DEEPSEEK, DecoderBlockType.GLM5):
     learnable_weight_tflops = (
