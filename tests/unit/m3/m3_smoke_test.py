@@ -69,7 +69,7 @@ class M3SmokeTest(absltest.TestCase):
       batch_size, seq_len = 2, 8
       tokens = jnp.ones((batch_size, seq_len), dtype=jnp.int32)
       positions = jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32)[None, :], (batch_size, seq_len))
-      logits = model(tokens, positions, model_mode=MODEL_MODE_TRAIN)
+      logits = model(tokens, positions).logits
       self.assertEqual(logits.shape, (batch_size, seq_len, cfg.vocab_size))
 
   def test_qwen3_vl_routing_and_forward_pass(self):
@@ -88,10 +88,9 @@ class M3SmokeTest(absltest.TestCase):
       images = jnp.zeros((batch_size, 3, 2, 32, 32), dtype=jnp.float32)
       grid_thw = jnp.array([[1, 2, 2]], dtype=jnp.int32)
       logits = model(
-          decoder_input_tokens=tokens,
-          encoder_images=images,
-          encoder_video_grid_thw=grid_thw,
-      )
+          tokens,
+          extras={"images": images, "video_grid_thw": grid_thw},
+      ).logits
       self.assertEqual(logits.shape, (batch_size, seq_len, cfg.vocab_size))
       self.assertTrue(bool(jnp.all(jnp.isfinite(logits))))
 

@@ -31,6 +31,7 @@ non-zero dropout (`dropout_rate`), unnormalized top-k routing
 tiling (`num_vocab_tiling > 1`), and non-default RoPE (`rope_type != "default"`).
 """
 
+from collections.abc import Mapping
 from typing import Any, Optional
 
 from flax import nnx
@@ -43,6 +44,7 @@ from maxtext.common.common_types import Config
 from maxtext.m3.configs.moe_config import MoEConfig
 from maxtext.m3.core import kernels
 from maxtext.m3.core import moe as m3_moe
+from maxtext.m3.core.interfaces import CausalLM, CausalLMOutput
 from maxtext.m3.core.rope import apply_rope
 from maxtext.m3.core.sharding import DefaultSharding, Sharding, check_mesh, ordered_mesh_axes, param_metadata
 from maxtext.m3.models.qwen3_moe.qwen3_moe_config import Qwen3MoeConfig
@@ -338,9 +340,11 @@ class Qwen3MoeDecoder(nnx.Module):
   def apply_output_head(self, y: jax.Array) -> jax.Array:
     """Applies final decoder norm and untied output projection."""
     s = self.sharding
-    y = s.constrain(y, "pre_logits", ("batch", "length", "embed"))
+    pre_axes = ("batch", "length", "embed") if y.ndim == 3 else ("batch", "embed")
+    logits_axes = ("batch", "length", "vocab") if y.ndim == 3 else ("batch", "vocab")
+    y = s.constrain(y, "pre_logits", pre_axes)
     logits = self.logits_dense(self.decoder_norm(y))
-    logits = s.constrain(logits, "logits", ("batch", "length", "vocab"))
+    logits = s.constrain(logits, "logits", logits_axes)
     if self.config.cast_logits_to_fp32:
       logits = logits.astype(jnp.float32)
     return logits
@@ -350,12 +354,15 @@ class Qwen3MoeDecoder(nnx.Module):
       y: jax.Array,
       decoder_positions: Optional[jax.Array] = None,
       decoder_segment_ids: Optional[jax.Array] = None,
-  ) -> jax.Array:
+      *,
+      return_logits: bool = True,
+  ) -> tuple[jax.Array | None, jax.Array]:
     y = self.layers(y, decoder_segment_ids=decoder_segment_ids, decoder_positions=decoder_positions)
-    return self.apply_output_head(y)
+    logits = self.apply_output_head(y) if return_logits else None
+    return logits, y
 
 
-class Qwen3MoeModel(nnx.Module):
+class Qwen3MoeModel(CausalLM):
   """Qwen3 sparse MoE language model."""
 
   def __init__(
@@ -423,22 +430,33 @@ class Qwen3MoeModel(nnx.Module):
     )
     self.decoder = Qwen3MoeDecoder(config, mesh, rngs=rngs, sharding=self.sharding, moe=moe)
 
+  def apply_output_head(self, hidden_states: jax.Array) -> jax.Array:
+    """Projects pre-head hidden states to vocabulary logits."""
+    return self.decoder.apply_output_head(hidden_states)
+
   def __call__(
       self,
-      decoder_input_tokens: jax.Array,
-      decoder_positions: Optional[jax.Array] = None,
-      decoder_segment_ids: Optional[jax.Array] = None,
-      **kwargs,
-  ) -> jax.Array:
-    """Returns logits of shape `(batch, length, vocab_size)`. Other keyword arguments are ignored."""
-    del kwargs
+      inputs: jax.Array,
+      positions: Optional[jax.Array] = None,
+      segment_ids: Optional[jax.Array] = None,
+      *,
+      targets: Optional[jax.Array] = None,
+      weights: Optional[jax.Array] = None,
+      extras: Optional[Mapping[str, jax.Array]] = None,
+      return_logits: bool = True,
+      deterministic: bool = True,
+  ) -> CausalLMOutput:
+    """Runs the Qwen3-MoE forward pass and returns `CausalLMOutput`."""
+    del targets, weights, extras, deterministic
     s = self.sharding
-    decoder_input_tokens = s.constrain(decoder_input_tokens, "decoder_input_tokens", ("batch", "length"))
-    return self.decoder(
-        self.token_embedder(decoder_input_tokens),
-        decoder_positions=decoder_positions,
-        decoder_segment_ids=decoder_segment_ids,
+    inputs = s.constrain(inputs, "decoder_input_tokens", ("batch", "length"))
+    logits, hidden_states = self.decoder(
+        self.token_embedder(inputs),
+        decoder_positions=positions,
+        decoder_segment_ids=segment_ids,
+        return_logits=return_logits,
     )
+    return CausalLMOutput(logits=logits, hidden_states=hidden_states)
 
 
 def create_qwen3_moe_model(

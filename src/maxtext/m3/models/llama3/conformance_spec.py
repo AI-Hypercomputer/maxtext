@@ -144,12 +144,13 @@ def _forward_llama3(
   """Executes `Llama3Model` forward pass (`m3/README.md` Invariants (2), (7))."""
   if not isinstance(model, modeling_llama3.Llama3Model):
     raise TypeError(f"Expected Llama3Model, got {type(model).__name__}.")
-  logits = model(
+  out = model(
       batch["input_ids"],
       batch["positions"],
-      decoder_segment_ids=batch["segment_ids"],
+      batch["segment_ids"],
   )
-  return spec.ForwardOutput(primary=logits)
+  assert isinstance(out.logits, jax.Array)
+  return spec.ForwardOutput(primary=out.logits)
 
 
 def _loss_llama3(

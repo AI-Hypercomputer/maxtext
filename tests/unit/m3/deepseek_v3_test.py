@@ -120,7 +120,7 @@ def _legacy_logits(model: nnx.Module, batch: dict[str, jax.Array]) -> jax.Array:
 
 
 def _m3_logits(model: nnx.Module, batch: dict[str, jax.Array]) -> jax.Array:
-  return model(batch["inputs"], batch["positions"], batch["segment_ids"])
+  return model(batch["inputs"], batch["positions"], batch["segment_ids"]).logits
 
 
 def _cross_entropy(logits: jax.Array, batch: dict[str, jax.Array], config) -> jax.Array:
