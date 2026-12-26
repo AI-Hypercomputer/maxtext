@@ -2110,7 +2110,18 @@ def run(config, recorder, elastic_retry_cache=None):
       profiler.nnx_named_scope_context(),
   ):
     if config.enable_threaded_diloco:
-      threaded_diloco.run_threaded_diloco(config, recorder, train_step, eval_step)
+      threaded_diloco.run_threaded_diloco(
+          config,
+          recorder,
+          train_step,
+          eval_step,
+          weight_strategy=threaded_diloco.WeightStrategy(config.diloco_weight_strategy),
+          use_decoupled_lerp=config.diloco_use_decoupled_lerp,
+          decoupled_lerp_eps=config.diloco_decoupled_lerp_eps,
+          min_ready_learners=config.diloco_min_ready_learners,
+          outer_checkpoint_dir=config.diloco_outer_checkpoint_dir,
+          outer_checkpoint_period=config.diloco_outer_checkpoint_period,
+      )
     else:
       train_loop(config, recorder, elastic_retry_cache=elastic_retry_cache)
 
