@@ -47,6 +47,7 @@ from absl.testing import absltest
 from flax import nnx
 from maxtext import weights
 from maxtext.configs import pyconfig
+from maxtext.integration.vllm import weight_converter
 from maxtext.training_engine import maxtext_engine
 from maxtext.training_engine.maxtext_engine import MaxTextTrainingEngine
 from tests.utils.test_helpers import get_test_config_path
@@ -824,6 +825,43 @@ class PrepareWeightSyncTest(unittest.TestCase):
       self.engine.set_rollout_mesh_shapes({"token_embedder.embedding": [1, 8]})
     with self.assertRaisesRegex(RuntimeError, "before the first prepare_weight_sync"):
       self.engine.set_rollout_mesh_shapes(raw_shapes, replicate_max_bytes=8 * 1024 * 1024)
+
+  def test_torchax_rule_mode_rollout_alignment_keeps_moe_layers_in_delta(self):
+    """Qwen3.8 512c trainer + rollout EP=32: torchax alignment keeps w13/w2 in delta_layers."""
+    trainer_mesh = jax.sharding.AbstractMesh((32, 1, 2), ("fsdp", "tp", "expert"))
+    init_sharding = jax.sharding.NamedSharding(trainer_mesh, jax.sharding.PartitionSpec("expert", "fsdp", None))
+    rollout_mesh_shapes = {
+        "layers.0.mlp.experts.w13_weight": [32, 1, 1],
+        "layers.0.mlp.experts.w2_weight": [32, 1, 1],
+    }
+    rules = [
+        weight_converter.Rule(["w13"], "model.layers.0.mlp.experts.w13_weight"),
+        weight_converter.Rule(["w2"], "model.layers.0.mlp.experts.w2_weight"),
+    ]
+    src = {
+        "w13": jax.ShapeDtypeStruct((512, 6144, 2048), jnp.uint8, sharding=init_sharding),
+        "w2": jax.ShapeDtypeStruct((512, 1024, 6144), jnp.uint8, sharding=init_sharding),
+    }
+
+    normalized = weight_converter.normalize_rollout_mesh_shapes(rollout_mesh_shapes)
+    guarded = maxtext_engine._filter_aligned_patch_capacity_fn(lambda name, arr: 16, normalized)
+
+    # Without alignment: expert=2 (shard_extent=256) < EP=32 (ldim=16) -> filtered out (0).
+    conv_off = weight_converter.WeightConverter(rules=rules, tp=1, rollout_backend="torchax")
+    out_off = conv_off.convert(src, target_state=None)
+    for name in ("w13_weight", "w2_weight"):
+      self.assertEqual(
+          guarded(f"model.layers.0.mlp.experts.{name}", out_off["model"]["layers"]["0"]["mlp"]["experts"][name]),
+          0,
+      )
+
+    # With alignment: axis-0 resharded to 64 (shard_extent=8 divides 16) -> kept in delta_layers (16).
+    conv_on = weight_converter.WeightConverter(rules=rules, tp=1, rollout_backend="torchax")
+    conv_on.set_rollout_mesh_shapes(rollout_mesh_shapes)
+    out_on = conv_on.convert(src, target_state=None)
+    for name in ("w13_weight", "w2_weight"):
+      arr = out_on["model"]["layers"]["0"]["mlp"]["experts"][name]
+      self.assertEqual(guarded(f"model.layers.0.mlp.experts.{name}", arr), 16)
 
   def test_prepare_weight_sync_attaches_d2h_s_and_excludes_convert_s(self):
     @dataclasses.dataclass(frozen=True)
