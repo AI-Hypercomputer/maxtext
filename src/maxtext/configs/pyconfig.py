@@ -322,6 +322,7 @@ def _prepare_for_pydantic(raw_keys: dict[str, Any], config_class: type[Any] = ty
         "train_data_columns",
         "eval_data_columns",
         "trainable_parameters_mask",
+        "frozen_parameters_mask",
         "adamw_mask",
         "student_params_to_update",
     ):

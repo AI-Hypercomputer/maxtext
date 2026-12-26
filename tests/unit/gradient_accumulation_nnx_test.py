@@ -34,6 +34,8 @@ from maxtext.utils import gradient_accumulation
 
 @dataclass
 class _Cfg:
+  """Minimal config subset for NNX gradient accumulation tests."""
+
   gradient_accumulation_steps: int = 2
   use_tunix_gradient_accumulation: bool = False
   shard_optimizer_over_data: bool = False
@@ -43,6 +45,8 @@ class _Cfg:
   debug_sharding: bool = False
   training_objective: str = "causal_lm"
   use_tunix_gradient_accumulation: bool = False
+  trainable_parameters_mask: tuple[str, ...] = ()
+  frozen_parameters_mask: tuple[str, ...] = ()
 
 
 class _TinyNNX(nnx.Module):
@@ -544,6 +548,32 @@ class TestGradientAccumulationNNX(unittest.TestCase):
           np.testing.assert_array_equal(zero_slice, np.zeros_like(zero_slice))
         scale = float(ref_aux["total_weights"]) / float(4 * cfg_ga2.max_target_length)
         np.testing.assert_allclose(seen_ga2[0][: len(real_mb0)], seen_ref[0][real_mb0] * scale, rtol=1e-6, atol=1e-6)
+
+  def test_frozen_parameters_excluded_from_backward_and_ga_buffer(self):
+    """When frozen_parameters_mask is set, frozen params are not differentiated or accumulated in raw_grads."""
+    self.cfg.frozen_parameters_mask = ["bias"]
+    kernel = self.model.linear.kernel.get_value()
+    bias = self.model.linear.bias.get_value()
+
+    def direct_loss(kernel_val):
+      predictions = self.data["inputs"] @ kernel_val + bias
+      return jnp.mean((predictions - self.data["targets"]) ** 2)
+
+    expected_loss, expected_kernel_grad = jax.value_and_grad(direct_loss)(kernel)
+    loss, _, raw_grads = gradient_accumulation.gradient_accumulation_loss_and_grad(
+        _fake_loss_fn,
+        self.cfg,
+        self.model,
+        params=None,
+        params_shardings=self._params_shardings(),
+        data=self.data,
+        dropout_rng=None,
+    )
+
+    np.testing.assert_allclose(loss, expected_loss, rtol=1e-6)
+    self.assertIn("kernel", raw_grads["linear"])
+    self.assertNotIn("bias", raw_grads["linear"])
+    np.testing.assert_allclose(raw_grads["linear"]["kernel"].get_value(), expected_kernel_grad, rtol=1e-6)
 
 
 if __name__ == "__main__":

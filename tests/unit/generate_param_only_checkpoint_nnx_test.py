@@ -191,6 +191,8 @@ class PossiblyUnrollParamsNNXTest(unittest.TestCase):
         decoder_block=DecoderBlockType.LLAMA2,
         checkpoint_dir="",
         lora=SimpleNamespace(enable_lora=False),
+        trainable_parameters_mask=[],
+        frozen_parameters_mask=[],
     )
 
     def _fake_setup_training_state(_model, _cfg, _mesh, _mgr, init_state_fn):

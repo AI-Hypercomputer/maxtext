@@ -82,6 +82,7 @@ from maxtext.common import metric_logger
 from maxtext.common.metric_logger import record_activation_metrics
 from maxtext.experimental.lineage import lineage_adapter
 from maxtext.input_pipeline import multihost_dataloading
+from maxtext.optimizers import optimizers
 from maxtext.trainers.diloco import threaded_diloco
 from maxtext.utils import exceptions
 from maxtext.utils import gcs_utils
@@ -783,6 +784,8 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
     params_shardings, _ = sharding.maybe_update_params_sharding_with_opt(config, state_mesh_shardings)
 
   # --- Gradient computation ---
+  train_param_type = optimizers.get_trainable_param_filter(config)
+  is_partial_params = train_param_type is not nnx.Param
   if config.gradient_accumulation_steps > 1:
     if selective_offload:
       raise ValueError(
@@ -791,8 +794,6 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
       )
     ga_params_shardings = params_shardings
     if config.parameter_memory_host_offload:
-      enable_lora = getattr(getattr(config, "lora", None), "enable_lora", False)
-      train_param_type = getattr(nnx, "LoRAParam", nnx.Param) if enable_lora else nnx.Param
       nnx.pop(state.model, nnx.Intermediate)
       _, curr_params, frozen_and_rest = nnx.split(state.model, train_param_type, ...)
       ga_params_shardings = jax.tree_util.tree_map_with_path(
@@ -801,11 +802,11 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
           is_leaf=lambda x: isinstance(x, NamedSharding),
       )
       curr_param_shardings = (
-          _filter_shardings_for_tree(ga_params_shardings, curr_params) if enable_lora else ga_params_shardings
+          _filter_shardings_for_tree(ga_params_shardings, curr_params) if is_partial_params else ga_params_shardings
       )
       curr_params = jax.device_put(curr_params, curr_param_shardings)
       nnx.update(state.model, curr_params)
-      if enable_lora:
+      if is_partial_params:
         _, frozen_params, _ = nnx.split(frozen_and_rest, nnx.Param, ...)
         if jax.tree.leaves(frozen_params, is_leaf=lambda x: isinstance(x, nnx.Variable)):
           frozen_shardings = _filter_shardings_for_tree(ga_params_shardings, frozen_params)
@@ -829,11 +830,6 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
   else:
     owg_type = variablelib.variable_type_from_name("_overwrite_with_gradient", allow_register=True)
     custom_param_filter = nnx.Any(owg_type)
-    train_param_type = (
-        getattr(nnx, "LoRAParam", nnx.Param)
-        if getattr(getattr(config, "lora", None), "enable_lora", False)
-        else nnx.Param
-    )
     nnx.pop(state.model, nnx.Intermediate)
     model_graphdef, curr_params, custom_params, rest = nnx.split(state.model, train_param_type, custom_param_filter, ...)
     if config.parameter_memory_host_offload:
@@ -842,22 +838,23 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
       # operands share the same memory space (XLA on GPU requires this).
       # Using params_shardings (Param-only) avoids Shardy rank mismatches that
       # occur when applying PartitionSpec() (rank-0 in SDY) to rank-1 RNG key tensors.
-      enable_lora = getattr(getattr(config, "lora", None), "enable_lora", False)
       device_param_shardings = jax.tree_util.tree_map_with_path(
           maxtext_utils_nnx.move_memory_to_device,
           params_shardings,
           is_leaf=lambda x: isinstance(x, NamedSharding),
       )
       curr_param_shardings = (
-          _filter_shardings_for_tree(device_param_shardings, curr_params) if enable_lora else device_param_shardings
+          _filter_shardings_for_tree(device_param_shardings, curr_params) if is_partial_params else device_param_shardings
       )
       curr_params = jax.device_put(curr_params, curr_param_shardings)
       nnx.update(state.model, curr_params)  # ensure state.model has device params for optimizer update
-      if enable_lora:
+      if is_partial_params:
         _, frozen_params, non_param_rest_init = nnx.split(rest, nnx.Param, ...)
         if jax.tree.leaves(frozen_params, is_leaf=lambda x: isinstance(x, nnx.Variable)):
           frozen_shardings = _filter_shardings_for_tree(device_param_shardings, frozen_params)
-          rest = nnx.State.merge(jax.device_put(frozen_params, frozen_shardings), non_param_rest_init)
+          frozen_params = jax.device_put(frozen_params, frozen_shardings)
+          nnx.update(state.model, frozen_params)
+          rest = nnx.State.merge(frozen_params, non_param_rest_init)
     if config.shard_optimizer_over_data:
       param_sharding_lookup = {}
       for p, s in jax.tree_util.tree_leaves_with_path(
@@ -925,7 +922,7 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
         lambda x: x if x is jax.memory.Space.Device else x.with_memory_kind(kind="device"),
         params_shardings,
     )
-    if getattr(getattr(config, "lora", None), "enable_lora", False):
+    if is_partial_params:
       grad_device_shardings = _filter_shardings_for_tree(grad_device_shardings, raw_grads)
     raw_grads = jax.device_put(raw_grads, grad_device_shardings)
 
@@ -947,9 +944,14 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
 
   pre_raw_grad_norm = None
   pre_grad_norm = None
+  selective_grad_shardings = (
+      _filter_shardings_for_tree(params_shardings, raw_grads)
+      if selective_offload and is_partial_params and params_shardings is not None
+      else params_shardings
+  )
   if selective_offload:
     grads, pre_raw_grad_norm, pre_grad_norm = m3_offload.clip_grads_and_norms(
-        raw_grads, config.gradient_clipping_threshold, shardings=params_shardings
+        raw_grads, config.gradient_clipping_threshold, shardings=selective_grad_shardings
     )
   elif config.gradient_clipping_threshold > 0:
     grads = maxtext_utils.apply_gradient_clipping(raw_grads, None, config.gradient_clipping_threshold)
@@ -1137,7 +1139,7 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
             has_moe_overflow,
             diag_bias_values,
             diag_bias_updates,
-            shardings=params_shardings if selective_offload else None,
+            shardings=selective_grad_shardings if selective_offload else None,
         )
     )
     if "learning/raw_grad_norm" not in scalar_metrics:  # optimizer_memory_host_offload skips the norms above

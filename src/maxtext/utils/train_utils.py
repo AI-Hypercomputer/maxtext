@@ -512,11 +512,7 @@ def setup_train_loop(config, recorder, devices=None, elastic_retry_cache=None, m
     # The train state is wrapped in the TrainStateNNX module.
     def create_train_state_fn():
       model = _create_model_partial()
-      wrt = (
-          getattr(nnx, "LoRAParam", nnx.Param)
-          if getattr(getattr(config, "lora", None), "enable_lora", False)
-          else nnx.Param
-      )
+      wrt = optimizers.get_trainable_param_filter(config)
       if bool(getattr(config, "selective_host_offload", False)):
         from maxtext.m3.infra import offload as m3_offload  # pylint: disable=import-outside-toplevel
 

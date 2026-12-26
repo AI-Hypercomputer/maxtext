@@ -747,19 +747,21 @@ def split_muon(
     raise ValueError(f"adam_eps_placement must be 'optax' or 'megatron', got {adam_eps_placement!r}.")
 
   def param_labels(params):
+    resolved_specs = specs(params) if callable(specs) else specs
     return jax.tree.map(
         lambda spec, x: jax.tree.map(lambda _: "adam" if spec is None else "muon", x),
-        specs,
+        resolved_specs,
         params,
         is_leaf=is_muon_spec,
     )
 
   def muon_specs(params):
     # The Muon branch sees MaskedNode() at the Adam leaves (see `optax.partition`).
+    resolved_specs = specs(params) if callable(specs) else specs
     mask = jax.tree.map(lambda label: label == "muon", param_labels(params))
     return jax.tree.map(
         lambda spec, submask: jax.tree.map(lambda m: spec if m else optax.MaskedNode(), submask),
-        specs,
+        resolved_specs,
         mask,
         is_leaf=lambda x: is_muon_spec(x) or isinstance(x, optax.MaskedNode),
     )
