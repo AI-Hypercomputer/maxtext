@@ -451,16 +451,17 @@ class ParamMappingLingBotSmokeTest(absltest.TestCase):
     expanded_40 = sum(len(v) if isinstance(v, list) else 1 for v in map_40.values())
     self.assertEqual(expanded_40, 1421)
 
-    # `vae` and `text_encoder` delegate directly to `WAN2_1_HF_TO_MAXTEXT`.
+    # `vae` and `text_encoder` delegate directly to `DIFFUSER_TO_MAXTEXT`.
+    default_mapper = param_mapping.DIFFUSER_TO_MAXTEXT()
     vae_cfg = {"dim_mult": [1, 2, 4, 4], "num_res_blocks": 2}
     self.assertEqual(
         param_mapping.LINGBOT_HF_TO_MAXTEXT.param_mapping("vae", vae_cfg),
-        param_mapping.WAN2_1_HF_TO_MAXTEXT.param_mapping("vae", vae_cfg),
+        default_mapper.param_mapping("vae", vae_cfg),
     )
     te_cfg = {"num_layers": 2}
     self.assertEqual(
         param_mapping.LINGBOT_HF_TO_MAXTEXT.param_mapping("text_encoder", te_cfg),
-        param_mapping.WAN2_1_HF_TO_MAXTEXT.param_mapping("text_encoder", te_cfg),
+        default_mapper.param_mapping("text_encoder", te_cfg),
     )
     self.assertEqual(
         param_mapping.LINGBOT_HF_TO_MAXTEXT.param_dtype("transformer", "blocks-modulation", "bfloat16"),

@@ -26,7 +26,8 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 from maxtext.checkpoint_conversion.to_maxtext_diffusers import convert_diffusers_component
-from maxtext.checkpoint_conversion.utils.param_mapping import WAN2_2_S2V_HF_TO_MAXTEXT
+from maxtext.checkpoint_conversion.utils.param_mapping import DIFFUSER_TO_MAXTEXT
+from maxtext.m3.configs import config as config_lib
 from maxtext.m3.diffuser_pipelines.pipeline_utils import _to_int_path
 from maxtext.m3.models.wan.audio_encoder_wan import (
     Wav2Vec2Model,
@@ -94,8 +95,10 @@ def test_wav2vec2_torch_parity(tmp_path):
     json.dump(TINY_WAV2VEC2_CONFIG, f)
   safetensors_torch.save_file(pt_model.state_dict(), os.path.join(comp_dir, "model.safetensors"))
 
+  s2v_cfg = config_lib.initialize(["x", "src/maxtext/m3/models/wan/configs/wan2.2-s2v-14b.yml"], unittest=True)
+  mapper = DIFFUSER_TO_MAXTEXT.from_config(s2v_cfg)
   state_dict, model_cfg = convert_diffusers_component(
-      str(tmp_path), "audio_encoder", WAN2_2_S2V_HF_TO_MAXTEXT, scan_layers=False, weights_dtype=np.float32
+      str(tmp_path), "audio_encoder", mapper, scan_layers=False, weights_dtype=np.float32
   )
   nnx_model = Wav2Vec2Model(**model_cfg, dtype=jnp.float32, weights_dtype=jnp.float32, rngs=nnx.Rngs(0))
   nnx_model = _load_state_into_nnx(nnx_model, state_dict)

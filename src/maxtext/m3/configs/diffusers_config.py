@@ -75,6 +75,7 @@ class TextEncoderConfig(BaseModel):
   model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
 
   text_encoder_type: str = "umt5"
+  text_encoder_class: str = ""
   text_encoder_dtype: Any = "float32"
   tokenizer_subfolder: str = "tokenizer"
   max_sequence_length: int = 512
@@ -197,6 +198,26 @@ class DiffusionPipelineConfig(BaseModel):
   bwd_quantization_calibration_method: str = "absmax"
 
 
+class ParamMappingConfig(BaseModel):
+  """Checkpoint conversion parameter mapping configuration for Diffusers models."""
+
+  model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
+
+  # Diffusers subfolder -> MaxText NNX model class import path (empty entries are ignored).
+  components: dict[str, str] = Field(default_factory=dict)
+  # Transformer param name substrings kept in float32 regardless of weights_dtype.
+  fp32_param_keywords: list[str] = Field(default_factory=list)
+  # Whether the transformer supports scan_layers=True during checkpoint conversion.
+  supports_scan_layers: bool = True
+  # Per-component preset and/or declarative mapping rules:
+  # {component: {"preset": str, "extra_linears": {...}, "extra_convs": {...},
+  #              "extra_params": {...}, "extra_indexed_groups": [...]}}
+  component_mappings: dict[str, dict[str, Any]] = Field(default_factory=dict)
+  # Optional native (non-diffusers, no model_index.json) checkpoint layout and download globs.
+  native_component_layout: Optional[dict[str, dict[str, Any]]] = None
+  native_download_patterns: Optional[list[str]] = None
+
+
 class DiffusionConfig(BaseConfig):
   """Top-level diffusion model configuration orchestrating core and modular diffusers components."""
 
@@ -209,3 +230,4 @@ class DiffusionConfig(BaseConfig):
   audio_encoder: AudioEncoderConfig = Field(default_factory=AudioEncoderConfig)
   transformer: DiffusionTransformerConfig = Field(default_factory=DiffusionTransformerConfig)
   pipeline: DiffusionPipelineConfig = Field(default_factory=DiffusionPipelineConfig)
+  param_mapping: ParamMappingConfig = Field(default_factory=ParamMappingConfig)
