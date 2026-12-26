@@ -43,6 +43,7 @@ from tpu_inference.layers.common.moe import MoEBackend
 from tpu_inference.layers.common.process_weights.moe_weights import FusedMoEWeights
 from tpu_inference.layers.common.process_weights.moe_weights import process_moe_weights
 
+from maxtext.common.common_types import resolve_gemma4_query_pre_attn_scalar
 from maxtext.integration.vllm.torchax_converter.base import BaseMaxTextToVLLMConverter
 from maxtext.integration.vllm.torchax_converter.base import timer
 from maxtext.integration.vllm.torchax_converter.base import GREEN
@@ -226,6 +227,14 @@ class Gemma4MaxTextToVLLMConverter(BaseMaxTextToVLLMConverter):
           attn["key_norm"]["scale"],
       )
 
+    query_scalar_mode = self.config.gemma4_query_pre_attn_scalar_mode
+    resolve_gemma4_query_pre_attn_scalar(self.config, 1)
+    if query_scalar_mode != "unscaled" and not self.config.qk_norm_with_scale:
+      raise ValueError(
+          f"Cannot convert gemma4_query_pre_attn_scalar_mode={query_scalar_mode!r} to vLLM "
+          "when qk_norm_with_scale=False because query_norm has no scale weight to fold into."
+      )
+
     for slot in range(self.NUM_SLOTS):
       is_global = slot == self.NUM_SLOTS - 1
       attn = blocks[f"layers_{slot}"]["self_attention"]
@@ -248,9 +257,13 @@ class Gemma4MaxTextToVLLMConverter(BaseMaxTextToVLLMConverter):
             ],
             axis=1,
         ).reshape(-1, q.shape[1])
+        qnorm = qnorm_layers[rep]
+        q_scalar = resolve_gemma4_query_pre_attn_scalar(self.config, int(qnorm.shape[-1]))
+        if q_scalar != 1.0:
+          qnorm = (qnorm.astype(jnp.float32) * q_scalar).astype(qnorm.dtype)
         self.vllm_state[f"{prefix}.{i}.self_attn.qkv_proj.weight"] = qkv
         self.vllm_state[f"{prefix}.{i}.self_attn.o_proj.weight"] = o_layers[rep]
-        self.vllm_state[f"{prefix}.{i}.self_attn.q_norm.weight"] = qnorm_layers[rep]
+        self.vllm_state[f"{prefix}.{i}.self_attn.q_norm.weight"] = qnorm
         self.vllm_state[f"{prefix}.{i}.self_attn.k_norm.weight"] = knorm_layers[rep]
       del q_layers, k_layers, v_layers, o_layers, qnorm_layers, knorm_layers
     gc.collect()

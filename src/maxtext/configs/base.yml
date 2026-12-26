@@ -872,6 +872,11 @@ num_kv_shared_layers: 0
 # When True, KV-shared layers double their MLP intermediate size to compensate
 # for the lost K/V parameters.
 use_double_wide_mlp: False
+# Opt-in query pre-attention scaling mode for Gemma 4 decoder layers:
+#   "unscaled" (default): 1.0, matching released HuggingFace checkpoints whose norm weights absorb scaling.
+#   "rescale_32": 32 / head_dim (0.125 for local head_dim=256, 0.0625 for global head_dim=512) for from-scratch training.
+#   "inv_sqrt_d": head_dim**-0.5.
+gemma4_query_pre_attn_scalar_mode: "unscaled"
 
 
 # Adding Mixture of Block Attention Support (MoBA): https://github.com/MoonshotAI/MoBA/blob/master/MoBA_Tech_Report.pdf

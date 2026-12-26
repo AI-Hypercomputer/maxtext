@@ -25,7 +25,14 @@ import jax.numpy as jnp
 from flax import nnx
 from typing import Optional, Any
 
-from maxtext.common.common_types import Config, AttentionType, MODEL_MODE_PREFILL, ShardMode, UntrainableParam
+from maxtext.common.common_types import (
+    AttentionType,
+    Config,
+    MODEL_MODE_PREFILL,
+    ShardMode,
+    UntrainableParam,
+    resolve_gemma4_query_pre_attn_scalar,
+)
 from maxtext.layers import initializers
 from maxtext.layers import moe
 from maxtext.layers import nnx_scan
@@ -293,7 +300,6 @@ class Gemma4DecoderLayer(nnx.Module):
         rngs=self.rngs,
     )
 
-    query_pre_attn_scalar = 1.0
     num_kv_heads = config.num_kv_heads
     head_dim = config.head_dim
     share_kv_projections = False
@@ -305,6 +311,8 @@ class Gemma4DecoderLayer(nnx.Module):
         head_dim = config.global_head_dim
       if getattr(config, "share_kv_projections", False):
         share_kv_projections = True
+
+    query_pre_attn_scalar = resolve_gemma4_query_pre_attn_scalar(config, head_dim)
 
     if attention_type == AttentionType.GLOBAL:
       partial_rotary_factor = config.global_rope_proportion if hasattr(config, "global_rope_proportion") else 0.25

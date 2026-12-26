@@ -62,7 +62,7 @@ import jax.numpy as jnp
 from maxtext.m3.models.granitemoe import checkpoint_mappings_granitemoe
 
 from maxtext.checkpoint_conversion.utils import hf_shape
-from maxtext.common.common_types import is_module_unquantized
+from maxtext.common.common_types import is_module_unquantized, resolve_gemma4_query_pre_attn_scalar
 from maxtext.models.kimi_k3_layout import KimiScanLayout, kimi_scan_layout_from_spec
 from maxtext.utils import index_share_utils
 
@@ -3737,6 +3737,33 @@ def GEMMA4_SMALL_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers
   return mapping
 
 
+def _make_gemma4_query_norm_hook(maxtext_config, saving_to_hf: bool):
+  """Returns the Gemma 4 ``query_norm.scale`` conversion hook.
+
+  HuggingFace Gemma 4 hardcodes ``self.scaling = 1.0`` and expects query scaling
+  to be folded into ``q_norm.weight``. For non-``unscaled`` modes, multiply
+  ``query_norm.scale`` by the layer's scalar on export to HF and divide on
+  import from HF.
+  """
+  mode = maxtext_config.gemma4_query_pre_attn_scalar_mode
+  resolve_gemma4_query_pre_attn_scalar(maxtext_config, 1)
+  if mode != "unscaled" and not maxtext_config.qk_norm_with_scale:
+    raise ValueError(
+        f"Cannot convert gemma4_query_pre_attn_scalar_mode={mode!r} with HuggingFace checkpoints "
+        "when qk_norm_with_scale=False because query_norm has no scale weight to fold into."
+    )
+
+  def scale_query_norm_layer(input_tensor, target_shape):
+    reshaped = input_tensor.reshape(target_shape)
+    if mode == "unscaled":
+      return reshaped
+    scalar = resolve_gemma4_query_pre_attn_scalar(maxtext_config, int(target_shape[-1]))
+    factor = np.float32(scalar if saving_to_hf else 1.0 / scalar)
+    return (reshaped.astype(np.float32) * factor).astype(reshaped.dtype)
+
+  return scale_query_norm_layer
+
+
 def GEMMA4_SMALL_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=False, saving_to_hf=False):
   """Param-transformation hooks for Gemma 4 small (E2B / E4B)."""
   if scan_layers:
@@ -3771,6 +3798,8 @@ def GEMMA4_SMALL_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers
     # Gemma 4 folds the +1 shift into the checkpoint scale, so no offset.
     return input_tensor.reshape(target_shape)
 
+  scale_query_norm_layer = _make_gemma4_query_norm_hook(maxtext_config, saving_to_hf)
+
   hooks["params-token_embedder-embedding"] = pad_hf_embedding_layer
   hooks["params-decoder-decoder_norm-scale"] = scale_rmsnorm_layer
 
@@ -3795,7 +3824,7 @@ def GEMMA4_SMALL_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers
       hooks[f"{prefix}-{n}-scale"] = scale_rmsnorm_layer
     for k in ("query-kernel", "out-kernel"):
       hooks[f"{prefix}-self_attention-{k}"] = reshape_kernel
-    hooks[f"{prefix}-self_attention-query_norm-scale"] = scale_rmsnorm_layer
+    hooks[f"{prefix}-self_attention-query_norm-scale"] = scale_query_norm_layer
     if not is_shared:
       for k in ("key-kernel", "value-kernel"):
         hooks[f"{prefix}-self_attention-{k}"] = reshape_kernel
@@ -3860,6 +3889,8 @@ def GEMMA4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=False
   def scale_rmsnorm_layer(input_tensor, target_shape):
     # Shift of 1.0 is now folded into Gemma 4 text and vision checkpoint weights
     return input_tensor.reshape(target_shape)
+
+  scale_query_norm_layer = _make_gemma4_query_norm_hook(maxtext_config, saving_to_hf)
 
   def split_moe_wi0(input_tensor, target_shape):
     if saving_to_hf:
@@ -3988,7 +4019,9 @@ def GEMMA4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=False
       for key in moe_kernel_keys:
         hooks[f"{prefix}-{key}"] = reshape_kernel
       for key in norm_keys:
-        hooks[f"{prefix}-{key}"] = scale_rmsnorm_layer
+        hooks[f"{prefix}-{key}"] = (
+            scale_query_norm_layer if key == "self_attention-query_norm-scale" else scale_rmsnorm_layer
+        )
       if saving_to_hf and num_experts > 1:
         wi0_key = f"{prefix}-mlp-moe_block-MoeBlock_0-wi_0"
         wi1_key = f"{prefix}-mlp-moe_block-MoeBlock_0-wi_1"
@@ -4014,7 +4047,9 @@ def GEMMA4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=False
         for key in moe_kernel_keys:
           hooks[f"{prefix}-{key}"] = reshape_kernel
         for key in norm_keys:
-          hooks[f"{prefix}-{key}"] = scale_rmsnorm_layer
+          hooks[f"{prefix}-{key}"] = (
+              scale_query_norm_layer if key == "self_attention-query_norm-scale" else scale_rmsnorm_layer
+          )
 
         # Add these specialized 3D tensor hooks inside the loop
         if saving_to_hf and num_experts > 1:
@@ -4036,7 +4071,9 @@ def GEMMA4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=False
       for key in moe_kernel_keys:
         hooks[f"{prefix}-{key}"] = reshape_kernel
       for key in norm_keys:
-        hooks[f"{prefix}-{key}"] = scale_rmsnorm_layer
+        hooks[f"{prefix}-{key}"] = (
+            scale_query_norm_layer if key == "self_attention-query_norm-scale" else scale_rmsnorm_layer
+        )
 
       # Add these specialized 3D tensor hooks inside the loop
       if saving_to_hf and num_experts > 1:
