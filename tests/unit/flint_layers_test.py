@@ -22,6 +22,8 @@ from __future__ import annotations
 import ast
 import importlib.resources
 import os
+import re
+import tempfile
 import types
 import typing
 import unittest
@@ -31,9 +33,10 @@ from flax import nnx
 from flax.linen import partitioning as nn_partitioning
 import jax
 import jax.numpy as jnp
-from jax.sharding import Mesh
+from jax.sharding import Mesh, NamedSharding, PartitionSpec
 import numpy as np
 import optax
+import orbax.checkpoint as ocp
 import pytest
 import yaml
 
@@ -50,7 +53,8 @@ from maxtext.layers import moe, nnx_decoders
 from maxtext.layers.attentions import Attention
 from maxtext.layers.normalizations import RMSNorm
 from maxtext.models import flint, flint_layout
-from maxtext.utils import maxtext_utils, model_creation_utils, sharding
+from maxtext.trainers.pre_train import train as train_lib
+from maxtext.utils import gradient_accumulation, maxtext_utils, model_creation_utils, sharding
 from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
 
 BASE_CONFIG = os.path.join(MAXTEXT_CONFIGS_DIR, "base.yml")
@@ -241,6 +245,12 @@ def make_jit_value_and_grad(model, cfg, mesh: Mesh, *, return_logits: bool = Fal
           decoder_segment_ids=seg,
           enable_dropout=False,
       )
+      if cfg.shard_mode == ShardMode.EXPLICIT:
+        # optax.softmax_cross_entropy_with_integer_labels gathers along the vocab axis, which cannot stay sharded
+        # under explicit mode; replicate only the vocab dimension here while keeping the model itself explicit.
+        logits = sharding.maybe_shard_with_logical(
+            logits, ("activation_batch", "activation_length", None), mesh, ShardMode.EXPLICIT
+        )
       loss = optax.softmax_cross_entropy_with_integer_labels(logits, targets).mean()
       return (loss, logits) if return_logits else loss
 
@@ -995,6 +1005,130 @@ class FlintScanAndInvariantsTest(unittest.TestCase):
     np.testing.assert_allclose(np.asarray(alt_s), np.asarray(alt_u), atol=1e-5, rtol=1e-5)
     self.assertGreater(float(jnp.max(jnp.abs(alt_s - replayed_s))), 1e-3)
 
+  # Scheduled-only: exercises bare `optax.adamw` + `ocp.StandardCheckpointer` rather than Flint-specific logic.
+  # PR runs cover scanned grads in `test_scanned_vs_unscanned_and_remat_all_leaf_grads_with_tail` and weight
+  # serialization round-trips in `flint_checkpoint_conversion_test.py`.
+  @pytest.mark.scheduled_only
+  def test_optax_adamw_midrun_standard_checkpointer_restore_and_no_retrace(self):
+    """Verifies scanned mid-run `ocp.StandardCheckpointer` restore reproduces step-3 params & `opt_state` bit-exactly.
+
+    Note: exercises bare `optax.adamw` and `ocp.StandardCheckpointer` directly with MaxText's own gradients
+    (not MaxText's optimizer builder or `checkpointing.py` manager).
+    """
+    seq = 4
+    rng = np.random.RandomState(83)
+    ids = jnp.asarray(rng.randint(0, VOCAB, (1, seq)), jnp.int32)
+    targets = jnp.asarray(rng.randint(0, VOCAB, (1, seq)), jnp.int32)
+    pos = jnp.arange(seq, dtype=jnp.int32)[None]
+    seg = jnp.ones((1, seq), dtype=jnp.int32)
+
+    tx = optax.adamw(learning_rate=1e-3, b1=0.9, b2=0.999, eps=1e-8, weight_decay=0.1)
+    view = nnx.merge(*nnx.split(self.ms), copy=True)
+    nnx.pop(view, nnx.RngState, nnx.RngCount)
+    graphdef, params, rest = nnx.split(view, nnx.Param, ...)
+    rep = NamedSharding(self.mesh, PartitionSpec())
+    params = jax.tree.map(lambda x: jax.device_put(x, rep), params)
+    rest = jax.tree.map(lambda x: jax.device_put(x, rep), rest)
+    opt_state = jax.tree.map(lambda x: jax.device_put(x, rep), tx.init(params))
+    traces = []
+
+    @jax.jit
+    def train_step(p, r, o_state):
+      traces.append(1)
+
+      def loss_fn(q):
+        logits = nnx.merge(graphdef, q, r, copy=True)(
+            decoder_input_tokens=ids, decoder_positions=pos, decoder_segment_ids=seg, enable_dropout=False
+        )
+        return optax.softmax_cross_entropy_with_integer_labels(logits, targets).mean()
+
+      loss, grads = jax.value_and_grad(loss_fn)(p)
+      updates, new_o_state = tx.update(grads, o_state, p)
+      return optax.apply_updates(p, updates), new_o_state, loss
+
+    with tempfile.TemporaryDirectory() as tmpdir, ocp.StandardCheckpointer() as ckptr:
+      ckpt_dir = os.path.join(tmpdir, "step_2")
+      opt_leaves, opt_treedef, payload, loss = [], None, {}, jnp.array(0.0)
+      with jax.set_mesh(self.mesh), nn_partitioning.axis_rules(self.cfg_s.logical_axis_rules):
+        for step in range(1, 4):
+          params, opt_state, loss = train_step(params, rest, opt_state)
+          if step == 2:
+            opt_leaves, opt_treedef = jax.tree_util.tree_flatten(opt_state)
+            payload = {"params": nnx.to_pure_dict(params), "opt": {str(i): leaf for i, leaf in enumerate(opt_leaves)}}
+            ckptr.save(ckpt_dir, payload)
+            ckptr.wait_until_finished()
+
+        restored = ckptr.restore(ckpt_dir, payload)
+        params_r = nnx.state(nnx.merge(*nnx.split(self.ms), copy=True), nnx.Param)
+        nnx.replace_by_pure_dict(params_r, restored["params"])
+        params_r = jax.tree.map(lambda x: jax.device_put(x, rep), params_r)
+        opt_leaves_r = [jax.device_put(restored["opt"][str(i)], rep) for i in range(len(opt_leaves))]
+        opt_state_r = jax.tree_util.tree_unflatten(opt_treedef, opt_leaves_r)
+        params_r3, opt_state_r3, loss_r3 = train_step(params_r, rest, opt_state_r)
+
+    self.assertEqual(len(traces), 1, f"train_step retraced {len(traces)} times across steps and restore")
+    np.testing.assert_array_equal(np.asarray(loss_r3), np.asarray(loss))
+    for (k, v_ref), (_, v_res) in zip(nnx.to_flat_state(params), nnx.to_flat_state(params_r3), strict=True):
+      np.testing.assert_array_equal(np.asarray(v_res.get_value()), np.asarray(v_ref.get_value()), err_msg=str(k))
+    for idx, (o_ref, o_res) in enumerate(
+        zip(jax.tree_util.tree_leaves(opt_state), jax.tree_util.tree_leaves(opt_state_r3), strict=True)
+    ):
+      np.testing.assert_array_equal(np.asarray(o_res), np.asarray(o_ref), err_msg=f"opt_state_r3 leaf {idx}")
+
+  def test_boundary_token_ids_left_padding_and_mutation_sensitivity(self):
+    # Shapes `(2, 10)` and `(2, 4)` match `test_padded_batch_invariance_and_packed_documents` (zero extra compiles).
+    seq, valid = 10, 4  # valid > SWA_WINDOW=3
+    body = np.random.RandomState(61).randint(1, VOCAB - 1, (valid,)).astype(np.int32)
+    body[0], body[1], body[-1] = 0, VOCAB - 1, VOCAB - 1
+
+    run_pad = self._get_pad_runner()
+    pos4 = jnp.broadcast_to(jnp.arange(valid, dtype=jnp.int32)[None], (2, valid))
+    ref = run_pad(
+        decoder_input_tokens=jnp.asarray(np.stack([body, body])),
+        decoder_positions=pos4,
+        decoder_segment_ids=jnp.ones((2, valid), dtype=jnp.int32),
+    )[0]
+
+    ids = np.zeros((2, seq), dtype=np.int32)
+    seg = np.zeros((2, seq), dtype=np.int32)
+    pos = np.zeros((2, seq), dtype=np.int32)
+    ids[0, :valid], seg[0, :valid], pos[0, :valid] = body, 1, np.arange(valid)
+    ids[1, seq - valid :], seg[1, seq - valid :], pos[1, seq - valid :] = body, 1, np.arange(valid)
+    ids[1, : seq - valid] = VOCAB - 1
+    out = run_pad(
+        decoder_input_tokens=jnp.asarray(ids), decoder_positions=jnp.asarray(pos), decoder_segment_ids=jnp.asarray(seg)
+    )
+    np.testing.assert_allclose(np.asarray(out[0, :valid]), np.asarray(ref), atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(np.asarray(out[1, seq - valid :]), np.asarray(ref), atol=1e-4, rtol=1e-4)
+
+    # Mutation sensitivity: reuse `self.run_u` at `(1, 6)` (shared with `test_small_n` and `test_kv_cache`).
+    m_seq = 6
+    m_kw = {
+        "decoder_input_tokens": jnp.asarray(np.random.RandomState(63).randint(0, VOCAB, (1, m_seq)), jnp.int32),
+        "decoder_positions": jnp.arange(m_seq, dtype=jnp.int32)[None],
+        "decoder_segment_ids": jnp.ones((1, m_seq), jnp.int32),
+    }
+    params_u, rest_u = self.params_u, self.rest_u
+    baseline = np.asarray(self.run_u(**m_kw))
+    swa = params_u["decoder"]["layers_1"]
+    full = params_u["decoder"]["layers_2"]
+    targets_to_perturb = (
+        ("sinks", swa["self_attention"]["sinks"]),
+        ("query_norm.scale", full["self_attention"]["query_norm"]["scale"]),
+        ("router gate.kernel", swa["moe_block"]["MoeBlock_0"]["gate"]["kernel"]),
+        ("shared_experts.wo", full["moe_block"]["shared_experts"]["wo"]["kernel"]),
+        ("decoder_norm.scale", params_u["decoder"]["decoder_norm"]["scale"]),
+    )
+    for name, var in targets_to_perturb:
+      orig = var.get_value()
+      try:
+        var.set_value(orig + 0.5 * jnp.sign(orig + 1e-3))
+        diff = float(np.max(np.abs(np.asarray(self.run_u(params_u, rest_u, **m_kw)) - baseline)))
+      finally:
+        var.set_value(orig)
+      self.assertGreater(diff, 1e-2, f"Perturbing {name} did not change logits significantly")
+    np.testing.assert_array_equal(np.asarray(self.run_u(params_u, rest_u, **m_kw)), baseline)
+
 
 class FlintGradAndShardingTest(unittest.TestCase):
   """Tests all-leaf scanned-vs-unscanned & remat grads with an unrolled tail, plus 4-device sharding."""
@@ -1062,18 +1196,519 @@ class FlintGradAndShardingTest(unittest.TestCase):
       )
       mesh_4 = maxtext_utils.get_mesh_from_config(cfg_sharded)
       m_sharded = build_scanned_from_unscanned(self.mu, cfg_sharded, mesh_4)
-      run_sharded, _, _ = make_jit_forward(m_sharded, cfg_sharded, mesh_4)
-      ids_in, pos_in, seg_in = self.ids, self.pos, self.seg
+      vg_sharded, _, _ = make_jit_value_and_grad(m_sharded, cfg_sharded, mesh_4, return_logits=True)
+      ids_in, pos_in, seg_in, tgt_in = self.ids, self.pos, self.seg, self.targets
       if shard_mode_str == ShardMode.EXPLICIT.value:
         with jax.set_mesh(mesh_4), nn_partitioning.axis_rules(cfg_sharded.logical_axis_rules):
           tok_sharding = sharding.create_sharding(mesh_4, ("activation_batch", "activation_length"))
         ids_in = jax.device_put(ids_in, tok_sharding)
         pos_in = jax.device_put(pos_in, tok_sharding)
         seg_in = jax.device_put(seg_in, tok_sharding)
-      out = jax.device_get(run_sharded(decoder_input_tokens=ids_in, decoder_positions=pos_in, decoder_segment_ids=seg_in))
+        tgt_in = jax.device_put(tgt_in, tok_sharding)
+      (loss_s, out), grads_s = vg_sharded(ids_in, pos_in, seg_in, tgt_in)
       np.testing.assert_allclose(
-          np.asarray(out), np.asarray(self.ref_logits), atol=2e-4, rtol=1e-4, err_msg=shard_mode_str
+          np.asarray(jax.device_get(out)), np.asarray(self.ref_logits), atol=2e-4, rtol=1e-4, err_msg=shard_mode_str
       )
+      np.testing.assert_allclose(
+          float(jax.device_get(loss_s)), float(jax.device_get(self.ref_loss)), atol=1e-4, rtol=1e-4
+      )
+      s_flat = list(nnx.to_flat_state(grads_s))
+      expected_s = stack_unscanned_to_scanned_map(self.ref_grad_map, s_flat, cfg_sharded)
+      for path, var in s_flat:
+        key = tuple(map(str, path))
+        np.testing.assert_allclose(
+            np.asarray(jax.device_get(var.get_value())),
+            expected_s[key],
+            atol=5e-4,
+            rtol=5e-4,
+            err_msg=f"Sharded grad mismatch ({shard_mode_str}) at {key}",
+        )
+
+
+def _assert_no_expert_axis_all_gather(
+    test_case: unittest.TestCase,
+    hlo_text: str,
+    mesh_name: str,
+    *,
+    num_experts: int,
+    bsz: int,
+    seq: int,
+    scan_layers: bool,
+    param_scan_axis: int,
+):
+  """Verifies HLO emits collectives and never all-gathers any MoE expert tensor along its expert axis."""
+  test_case.assertRegex(hlo_text, r"\b(all-gather|all-reduce|all-to-all)(?:-start)?\(")
+  scanned_expert_axis = 1 if param_scan_axis == 0 else 0
+  # Check 4D scanned expert tensors (if scan_layers) and 3D unrolled expert tensors (e.g. tail layers).
+  checks = [(4, scanned_expert_axis), (3, 0)] if scan_layers else [(3, 0)]
+  for line in hlo_text.splitlines():
+    match = re.search(r"=\s*(.*?)\s+all-gather(-start)?\(", line)
+    if not match:
+      continue
+    shapes = [tuple(int(d) for d in s.split(",") if d) for s in re.findall(r"\w+\[([\d,]*)\]", match.group(1))]
+    out_shapes = shapes[len(shapes) // 2 :] if match.group(2) else shapes
+    dm = re.search(r"dimensions=\{([\d,]+)\}", line)
+    dims = {int(d) for d in dm.group(1).split(",")} if dm else set()
+    is_expert_meta = "MoeBlock_0" in line and any(f"'{k}'" in line for k in ("wi_0", "wi_1", "wo"))
+    for expected_ndim, expert_axis in checks:
+      if expert_axis not in dims:
+        continue
+      is_expert_shape = any(
+          len(s) == expected_ndim and s[expert_axis] == num_experts and s != (bsz, seq, EMB) for s in out_shapes
+      )
+      if is_expert_meta or is_expert_shape:
+        test_case.fail(f"Expert axis {expert_axis} all-gathered under {mesh_name}: {line.strip()}")
+
+
+def _assert_expert_entry_sharded(
+    test_case: unittest.TestCase, params, *, ep: int, num_experts: int, scan_layers: bool, param_scan_axis: int
+):
+  """Asserts every `wi_0`/`wi_1`/`wo` leaf enters sharded along its expert axis."""
+  checked = 0
+  for path, var in nnx.to_flat_state(params):
+    key = tuple(map(str, path))
+    if key[-1] in ("wi_0", "wi_1", "wo") and "MoeBlock_0" in key:
+      ax = 1 if (scan_layers and "scanned_blocks" in key and param_scan_axis == 0) else 0
+      shard_shape = var.get_value().addressable_shards[0].data.shape
+      test_case.assertEqual(shard_shape[ax], num_experts // ep, f"Entry shard mismatch at {key}: {shard_shape}")
+      checked += 1
+  test_case.assertGreater(checked, 0)
+
+
+class FlintEpShardingTest(unittest.TestCase):
+  """Tests EP×TP and FSDP×EP CPU sharding (HLO no-expert-all-gather + forward/grad parity)."""
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    # num_experts=6 is distinct from bsz=2, seq=4, Q_HEADS=4, KV_HEADS=2, HEAD_DIM=8, EMB=32, and divisible by EP=2.
+    cls.num_experts = 6
+    cls.bsz = 2
+    cls.seq = 4  # > SWA_WINDOW=3
+    cls.cfg_u = make_config(
+        base_num_decoder_layers=COMPACT_LAYERS, scan_layers=False, num_experts=cls.num_experts, sparse_matmul=False
+    )
+    cls.mesh = make_single_mesh(cls.cfg_u)
+    cls.mu = build_random_unscanned(cls.cfg_u, cls.mesh, seed=84)
+    rng = np.random.RandomState(85)
+    cls.ids = jnp.asarray(rng.randint(0, VOCAB, (cls.bsz, cls.seq)), jnp.int32)
+    cls.targets = jnp.asarray(rng.randint(0, VOCAB, (cls.bsz, cls.seq)), jnp.int32)
+    cls.pos = jnp.broadcast_to(jnp.arange(cls.seq, dtype=jnp.int32)[None], (cls.bsz, cls.seq))
+    cls.seg = jnp.ones((cls.bsz, cls.seq), jnp.int32)
+    vg_u, _, _ = make_jit_value_and_grad(cls.mu, cls.cfg_u, cls.mesh, return_logits=True)
+    (cls.ref_loss, cls.ref_logits), ref_grads = vg_u(cls.ids, cls.pos, cls.seg, cls.targets)
+    cls.ref_grad_map = {
+        tuple(map(str, k)): np.asarray(jax.device_get(v.get_value())) for k, v in nnx.to_flat_state(ref_grads)
+    }
+
+  @classmethod
+  def tearDownClass(cls):
+    cls.mu = cls.ref_loss = cls.ref_logits = cls.ref_grad_map = None
+    super().tearDownClass()
+
+  def _check_ep_case(self, mesh_name: str, *, scan_layers: bool, param_scan_axis: int, check_grads: bool, **mesh_kw):
+    """Verifies entry sharding, no expert-axis all-gather, forward logits, and optional grads in one compile."""
+    cfg = make_config(
+        base_num_decoder_layers=COMPACT_LAYERS,
+        scan_layers=scan_layers,
+        param_scan_axis=param_scan_axis,
+        num_experts=self.num_experts,
+        per_device_batch_size=0.5,
+        sparse_matmul=False,
+        **mesh_kw,
+    )
+    mesh = maxtext_utils.get_mesh_from_config(cfg)
+    model = build_scanned_from_unscanned(self.mu, cfg, mesh)
+    view = nnx.merge(*nnx.split(model), copy=True)
+    nnx.pop(view, nnx.RngState, nnx.RngCount)
+    graphdef, params, rest = nnx.split(view, nnx.Param, ...)
+    _assert_expert_entry_sharded(
+        self, params, ep=2, num_experts=self.num_experts, scan_layers=scan_layers, param_scan_axis=param_scan_axis
+    )
+
+    if check_grads:
+
+      @jax.jit
+      def step(p, r, ids, pos, seg, targets):
+        def loss_fn(pi):
+          logits = nnx.merge(graphdef, pi, r, copy=True)(
+              decoder_input_tokens=ids, decoder_positions=pos, decoder_segment_ids=seg, enable_dropout=False
+          )
+          return optax.softmax_cross_entropy_with_integer_labels(logits, targets).mean(), logits
+
+        return jax.value_and_grad(loss_fn, has_aux=True)(p)
+
+      args = (params, rest, self.ids, self.pos, self.seg, self.targets)
+      with (
+          jax.set_mesh(mesh),
+          nn_partitioning.axis_rules(cfg.logical_axis_rules),
+          jax.default_matmul_precision("highest"),
+      ):
+        compiled = step.lower(*args).compile()
+        hlo_text = compiled.as_text()
+        (loss, out), grads = compiled(*args)
+      out = jax.device_get(out)
+    else:
+
+      @jax.jit
+      def forward(p, r, ids, pos, seg):
+        return nnx.merge(graphdef, p, r, copy=True)(
+            decoder_input_tokens=ids, decoder_positions=pos, decoder_segment_ids=seg, enable_dropout=False
+        )
+
+      args = (params, rest, self.ids, self.pos, self.seg)
+      with (
+          jax.set_mesh(mesh),
+          nn_partitioning.axis_rules(cfg.logical_axis_rules),
+          jax.default_matmul_precision("highest"),
+      ):
+        compiled = forward.lower(*args).compile()
+        hlo_text = compiled.as_text()
+        out = jax.device_get(compiled(*args))
+      loss = grads = None
+
+    np.testing.assert_allclose(np.asarray(out), np.asarray(self.ref_logits), atol=2e-4, rtol=1e-4, err_msg=mesh_name)
+    _assert_no_expert_axis_all_gather(
+        self,
+        hlo_text,
+        mesh_name,
+        num_experts=self.num_experts,
+        bsz=self.bsz,
+        seq=self.seq,
+        scan_layers=scan_layers,
+        param_scan_axis=param_scan_axis,
+    )
+
+    if check_grads:
+      np.testing.assert_allclose(float(jax.device_get(loss)), float(jax.device_get(self.ref_loss)), atol=1e-4, rtol=1e-4)
+      g_flat = list(nnx.to_flat_state(grads))
+      expected = stack_unscanned_to_scanned_map(self.ref_grad_map, g_flat, cfg) if scan_layers else self.ref_grad_map
+      for path, var in g_flat:
+        key = tuple(map(str, path))
+        np.testing.assert_allclose(
+            np.asarray(jax.device_get(var.get_value())),
+            expected[key],
+            atol=5e-4,
+            rtol=5e-4,
+            err_msg=f"EP grad mismatch ({mesh_name}) at {key}",
+        )
+
+  # Scanned `EP×TP` (`axis=1`, covering both 4D scanned and 3D unrolled tail MoE tensors) runs on every PR in
+  # `test_ep_sharding_hlo_and_grads_scanned`; extended unscanned `EP×TP` and `FSDP×EP` meshes run on schedule.
+  @pytest.mark.scheduled_only
+  def test_ep_sharding_hlo_and_grads_unscanned(self):
+    if jax.device_count() < 4:
+      self.skipTest(f"Requires >= 4 JAX devices for 2x2 EP sharding test; found {jax.device_count()}")
+    self._check_ep_case(
+        "unscanned expertx2 tensorx2",
+        scan_layers=False,
+        param_scan_axis=1,
+        check_grads=True,
+        ici_expert_parallelism=2,
+        ici_tensor_parallelism=2,
+    )
+    self._check_ep_case(
+        "unscanned fsdpx2 expertx2",
+        scan_layers=False,
+        param_scan_axis=1,
+        check_grads=True,
+        ici_fsdp_parallelism=2,
+        ici_expert_parallelism=2,
+    )
+
+  def test_ep_sharding_hlo_and_grads_scanned(self):
+    if jax.device_count() < 4:
+      self.skipTest(f"Requires >= 4 JAX devices for 2x2 EP sharding test; found {jax.device_count()}")
+    self._check_ep_case(
+        "scanned(axis=1) expertx2 tensorx2",
+        scan_layers=True,
+        param_scan_axis=1,
+        check_grads=True,
+        ici_expert_parallelism=2,
+        ici_tensor_parallelism=2,
+    )
+
+  # Scheduled-only `param_scan_axis=0` variant of scanned `EP×TP` HLO parity; PR runs cover `axis=1` with grads in
+  # `test_ep_sharding_hlo_and_grads_scanned` and `axis=0` forward parity in
+  # `test_small_n_zero_block_and_param_scan_axis_parity`.
+  @pytest.mark.scheduled_only
+  def test_ep_sharding_hlo_scanned_axis0(self):
+    if jax.device_count() < 4:
+      self.skipTest(f"Requires >= 4 JAX devices for 2x2 EP sharding test; found {jax.device_count()}")
+    self._check_ep_case(
+        "scanned(axis=0) expertx2 tensorx2",
+        scan_layers=True,
+        param_scan_axis=0,
+        check_grads=False,
+        ici_expert_parallelism=2,
+        ici_tensor_parallelism=2,
+    )
+
+
+@pytest.mark.tpu_only
+class FlintTpuSparseEpTest(unittest.TestCase):
+  """Pure-JAX TPU sparse `ragged_all_to_all` EP forward and gradient parity against replicated baseline."""
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    if jax.device_count() < 4:
+      raise unittest.SkipTest(f"Requires >= 4 TPU devices for 2x2 sparse EP test; found {jax.device_count()}")
+    # 4 layers with FIRST_DENSE=1, CYCLE=2 gives scan_layout=(1, 1, 3): dense prefix, 1 scanned [MoE SWA, MoE Full]
+    # block, and an unrolled MoE Full tail; num_experts=4 is divisible by EP=2.
+    cls.num_layers, cls.num_experts, cls.bsz, cls.seq = COMPACT_LAYERS, 4, 4, 4
+    cls.cfg_ref = make_config(
+        hardware="tpu",
+        base_num_decoder_layers=cls.num_layers,
+        num_experts=cls.num_experts,
+        scan_layers=False,
+        per_device_batch_size=1,
+        sparse_matmul=True,
+    )
+    mesh_ref = make_single_mesh(cls.cfg_ref)
+    cls.m_ref = build_random_unscanned(cls.cfg_ref, mesh_ref, seed=88)
+    rng = np.random.RandomState(89)
+    cls.ids = jnp.asarray(rng.randint(0, VOCAB, (cls.bsz, cls.seq)), jnp.int32)
+    cls.targets = jnp.asarray(rng.randint(0, VOCAB, (cls.bsz, cls.seq)), jnp.int32)
+    cls.pos = jnp.broadcast_to(jnp.arange(cls.seq, dtype=jnp.int32)[None], (cls.bsz, cls.seq))
+    cls.seg = jnp.ones((cls.bsz, cls.seq), jnp.int32)
+    with jax.default_matmul_precision("highest"):
+      vg_ref, _, _ = make_jit_value_and_grad(cls.m_ref, cls.cfg_ref, mesh_ref, return_logits=True)
+      (cls.ref_loss, cls.ref_logits), grads_ref = vg_ref(cls.ids, cls.pos, cls.seg, cls.targets)
+    cls.ref_grad_map = {
+        tuple(map(str, k)): np.asarray(jax.device_get(v.get_value())) for k, v in nnx.to_flat_state(grads_ref)
+    }
+
+  @classmethod
+  def tearDownClass(cls):
+    cls.m_ref = cls.ref_loss = cls.ref_logits = cls.ref_grad_map = None
+    super().tearDownClass()
+
+  def _assert_sparse_ep_parity(self, *, scan_layers: bool):
+    """Checks 2x2 FSDP×EP sparse `ragged_all_to_all` forward and all-leaf grads against the replicated baseline."""
+    cfg_ep = make_config(
+        hardware="tpu",
+        base_num_decoder_layers=self.num_layers,
+        num_experts=self.num_experts,
+        scan_layers=scan_layers,
+        per_device_batch_size=1,
+        ici_fsdp_parallelism=2,
+        ici_expert_parallelism=2,
+        sparse_matmul=True,
+    )
+    mesh_ep = maxtext_utils.get_mesh_from_config(cfg_ep)
+    m_ep = build_scanned_from_unscanned(self.m_ref, cfg_ep, mesh_ep)
+    _assert_expert_entry_sharded(
+        self, nnx.state(m_ep, nnx.Param), ep=2, num_experts=self.num_experts, scan_layers=scan_layers, param_scan_axis=1
+    )
+    with jax.default_matmul_precision("highest"):
+      vg_ep, _, _ = make_jit_value_and_grad(m_ep, cfg_ep, mesh_ep, return_logits=True)
+      (loss_ep, out_ep), grads_ep = vg_ep(self.ids, self.pos, self.seg, self.targets)
+    np.testing.assert_allclose(
+        np.asarray(jax.device_get(out_ep)), np.asarray(jax.device_get(self.ref_logits)), atol=1e-3, rtol=1e-3
+    )
+    np.testing.assert_allclose(float(jax.device_get(loss_ep)), float(jax.device_get(self.ref_loss)), atol=1e-3, rtol=1e-3)
+    g_flat = list(nnx.to_flat_state(grads_ep))
+    expected = stack_unscanned_to_scanned_map(self.ref_grad_map, g_flat, cfg_ep) if scan_layers else self.ref_grad_map
+    for path, g_e in g_flat:
+      key = tuple(map(str, path))
+      np.testing.assert_allclose(
+          np.asarray(jax.device_get(g_e.get_value())),
+          expected[key],
+          atol=2e-3,
+          rtol=2e-3,
+          err_msg=f"TPU sparse EP (scan={scan_layers}) grad mismatch at {key}",
+      )
+
+  def test_sparse_ep_matches_replicated_forward_and_grads(self):
+    self._assert_sparse_ep_parity(scan_layers=False)
+
+  def test_sparse_ep_scanned_matches_replicated_forward_and_grads(self):
+    self._assert_sparse_ep_parity(scan_layers=True)
+
+
+def _make_lm_batch(ids: np.ndarray, seg: np.ndarray, pos: np.ndarray, target_mask: np.ndarray | None = None) -> dict:
+  seq = seg.shape[1]
+  return {
+      "inputs": jnp.asarray(ids[:, :seq], jnp.int32),
+      "targets": jnp.asarray(ids[:, 1 : seq + 1], jnp.int32),
+      "inputs_position": jnp.asarray(pos, jnp.int32),
+      "inputs_segmentation": jnp.asarray(seg, jnp.int32),
+      "targets_segmentation": jnp.asarray(seg if target_mask is None else target_mask, jnp.int32),
+  }
+
+
+class FlintLossAndGaTest(unittest.TestCase):
+  """Tests scanned `train.loss_fn` decomposition/masking and `gradient_accumulation` with `moe_lb_loss`."""
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    cls.cfg_base = make_config(base_num_decoder_layers=COMPACT_LAYERS, scan_layers=False)
+    cls.mesh = make_single_mesh(cls.cfg_base)
+    cls.mu = build_random_unscanned(cls.cfg_base, cls.mesh, seed=76)
+
+  @classmethod
+  def tearDownClass(cls):
+    cls.mu = None
+    super().tearDownClass()
+
+  def _make_loss_runner(self, cfg, model):
+    """Returns a jitted `(data) -> (loss, xent_sum, total_weights, moe_lb_loss)` helper."""
+    view = nnx.merge(*nnx.split(model), copy=True)
+    nnx.pop(view, nnx.RngState, nnx.RngCount)
+    gd, params, rest = nnx.split(view, nnx.Param, ...)
+
+    @jax.jit
+    def _run(p, r, data):
+      mod = nnx.merge(gd, p, r, copy=True)
+      loss, aux = train_lib.loss_fn(mod, cfg, data, None, None, is_train=True)
+      return loss, aux["xent_sum"], aux["total_weights"], aux["moe_lb_loss"]
+
+    def run(data):
+      with jax.set_mesh(self.mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+        vals = _run(params, rest, dict(data))
+      return tuple(float(v) for v in vals)
+
+    return run
+
+  def test_scanned_train_loss_fn_decomposition_and_lb_loss_masking(self):
+    bsz, seq, lb_weight = 2, 8, 0.01
+    rng = np.random.RandomState(77)
+    ids = rng.randint(1, VOCAB, (bsz, seq + 1)).astype(np.int32)
+    # Row 0: two packed docs + padding. Row 1: SFT prompt (3) + completion (3) + padding.
+    seg = np.array([[1] * 3 + [2] * 3 + [0] * 2, [1] * 6 + [0] * 2], dtype=np.int32)
+    pos = np.array([list(range(3)) * 2 + [0, 0], list(range(6)) + [0, 0]], dtype=np.int32)
+    completion_mask = seg.copy()
+    completion_mask[1, :3] = 0
+    batch = _make_lm_batch(ids, seg, pos, completion_mask)
+    batch_full_mask = _make_lm_batch(ids, seg, pos)
+    batch_alt_pad = dict(batch)
+    batch_alt_pad["inputs"] = jnp.where(seg != 0, batch["inputs"], (batch["inputs"] + 17) % VOCAB)
+
+    def runner(scan_layers: bool, lb: float, exclude_pad: bool):
+      cfg = self.cfg_base.replace(
+          scan_layers=scan_layers,
+          per_device_batch_size=bsz,
+          load_balance_loss_weight=lb,
+          moe_exclude_padding_from_routing=exclude_pad,
+      )
+      return self._make_loss_runner(cfg, build_scanned_from_unscanned(self.mu, cfg, self.mesh))
+
+    # Reuse each of the 3 scanned (lb, exclude_pad) configs across multiple batches.
+    r_no_lb = runner(True, 0.0, False)
+    r_excl = runner(True, lb_weight, True)
+    r_incl = runner(True, lb_weight, False)
+
+    loss, xent, weights, lb = r_no_lb(batch)
+    self.assertEqual(weights, float(np.sum(completion_mask != 0)))
+    np.testing.assert_allclose(loss, xent / weights, rtol=1e-6)
+    self.assertEqual(lb, 0.0)
+    loss_with_prompt, *_ = r_no_lb(batch_full_mask)
+    self.assertGreater(abs(loss_with_prompt - loss), 1e-4)
+
+    loss_m, xent_m, weights_m, lb_m = r_excl(batch)
+    self.assertGreater(lb_m, 0.0)
+    np.testing.assert_allclose(loss_m, xent_m / weights_m + lb_m, rtol=1e-6)
+    _, xent_alt, _, lb_alt = r_excl(batch_alt_pad)
+    np.testing.assert_allclose(xent_alt, xent_m, rtol=1e-6)
+    np.testing.assert_allclose(lb_alt, lb_m, rtol=1e-6)
+
+    # Scanned matches unscanned on both xent_sum and moe_lb_loss (incl. tail layer); `param_scan_axis=0`
+    # does not alter `nnx.Intermediate` `moe_lb_loss` axes and is forward-tested in `FlintScanAndInvariantsTest`.
+    l_cmp, x_cmp, w_cmp, lb_cmp = runner(False, lb_weight, True)(batch)
+    self.assertEqual(w_cmp, weights_m)
+    np.testing.assert_allclose(x_cmp, xent_m, rtol=1e-5)
+    np.testing.assert_allclose(lb_cmp, lb_m, rtol=1e-5)
+    np.testing.assert_allclose(l_cmp, loss_m, rtol=1e-5)
+
+    # Default moe_exclude_padding_from_routing=False counts padding tokens in moe_lb_loss.
+    _, _, _, lb_u = r_incl(batch)
+    _, _, _, lb_u_alt = r_incl(batch_alt_pad)
+    self.assertGreater(abs(lb_u - lb_u_alt), 1e-9)
+
+  def _assert_ga_parity(self, lengths: list[int], lb_weight: float):
+    """Checks that 2-step manual GA matches full-batch loss, aux loss, and all-leaf gradients."""
+    seq = 6  # > SWA_WINDOW=3
+    ids = np.random.RandomState(79).randint(1, VOCAB, (4, seq + 1)).astype(np.int32)
+    seg = np.zeros((4, seq), dtype=np.int32)
+    pos = np.zeros((4, seq), dtype=np.int32)
+    for b, length in enumerate(lengths):
+      seg[b, :length] = 1
+      pos[b, :length] = np.arange(length)
+    batch = _make_lm_batch(ids, seg, pos)
+    common = {
+        "scan_layers": True,
+        "load_balance_loss_weight": lb_weight,
+        "moe_exclude_padding_from_routing": True,
+    }
+    cfg_full = self.cfg_base.replace(per_device_batch_size=4, **common)
+    cfg_ga = make_config(per_device_batch_size=2, gradient_accumulation_steps=2, **common)
+    m_full = build_scanned_from_unscanned(self.mu, cfg_full, self.mesh)
+    m_ga = build_scanned_from_unscanned(self.mu, cfg_ga, self.mesh)
+
+    v_full = nnx.merge(*nnx.split(m_full), copy=True)
+    nnx.pop(v_full, nnx.RngState, nnx.RngCount)
+    gd_full, p_full, r_full = nnx.split(v_full, nnx.Param, ...)
+
+    @jax.jit
+    def full_vg(p, r, data):
+      return jax.value_and_grad(
+          lambda pi: train_lib.loss_fn(nnx.merge(gd_full, pi, r, copy=True), cfg_full, data, None, None, is_train=True),
+          has_aux=True,
+      )(p)
+
+    v_ga = nnx.merge(*nnx.split(m_ga), copy=True)
+    nnx.pop(v_ga, nnx.RngState, nnx.RngCount)
+    gd_ga, p_ga, r_ga = nnx.split(v_ga, nnx.Param, ...)
+    params_shardings = sharding.nnx_construct_named_sharding(p_ga, self.mesh)
+
+    @jax.jit
+    def ga_vg(p, r, data):
+      mod = nnx.merge(gd_ga, p, r, copy=True)
+      return gradient_accumulation.gradient_accumulation_loss_and_grad(
+          train_lib.loss_fn, cfg_ga, mod, None, params_shardings, data, None
+      )
+
+    with jax.set_mesh(self.mesh), nn_partitioning.axis_rules(cfg_full.logical_axis_rules):
+      (loss_full, aux_full), grads_full = full_vg(p_full, r_full, dict(batch))
+      loss_ga, aux_ga, grads_ga = ga_vg(p_ga, r_ga, dict(batch))
+
+    self.assertEqual(int(aux_ga["total_weights"]), int(aux_full["total_weights"]))
+    if lb_weight > 0.0:
+      self.assertGreater(float(aux_full["moe_lb_loss"]), 0.0)
+    np.testing.assert_allclose(float(aux_ga["moe_lb_loss"]), float(aux_full["moe_lb_loss"]), rtol=1e-5)
+    np.testing.assert_allclose(float(loss_ga), float(loss_full), rtol=1e-5)
+    full_map = {tuple(map(str, k)): np.asarray(v.get_value()) for k, v in nnx.to_flat_state(grads_full)}
+    ga_map = {tuple(map(str, k)): np.asarray(v.get_value()) for k, v in nnx.to_flat_state(grads_ga)}
+    self.assertEqual(set(full_map), set(ga_map))
+    for key, grad in full_map.items():
+      np.testing.assert_allclose(
+          ga_map[key], grad, atol=1e-5, rtol=1e-4, err_msg=f"GA grad mismatch (lb={lb_weight}) at {key}"
+      )
+    return cfg_ga, m_ga, batch, aux_full
+
+  def test_scanned_gradient_accumulation_matches_full_batch(self):
+    # Under manual GA, train.loss_fn weights each microbatch's moe_lb_loss by its token count, giving exact 1/GA
+    # aux-loss gradient weight when interleaved microbatches hold equal valid token counts (rows [0, 2]=8, [1, 3]=8).
+    self._assert_ga_parity([6, 2, 2, 6], lb_weight=0.01)
+
+  # Flint scanned GA + `train.loss_fn` runs on every PR in `test_scanned_gradient_accumulation_matches_full_batch`,
+  # and model-agnostic uneven padded-row GA (`lb=0`) is covered in
+  # `gradient_accumulation_nnx_test.py::test_zero_segmentation_padded_rows_preserve_loss_and_grads`.
+  @pytest.mark.scheduled_only
+  def test_scanned_gradient_accumulation_uneven_tokens_no_lb(self):
+    # Uneven valid token counts across interleaved microbatches (rows [0, 2]=11 vs [1, 3]=4): exact xent GA parity.
+    cfg_ga, m_ga, batch_uneven, aux_uneven = self._assert_ga_parity([6, 1, 5, 3], lb_weight=0.0)
+    # Negative control: global token mean differs from the unweighted mean of microbatch cross-entropy means.
+    r_mb = self._make_loss_runner(cfg_ga, m_ga)
+    mb_xent_means = []
+    for offset in (0, 1):
+      mb = {k: v[offset::2] for k, v in batch_uneven.items()}
+      _, x_mb, w_mb, _ = r_mb(mb)
+      mb_xent_means.append(x_mb / w_mb)
+    global_xent_mean = float(aux_uneven["xent_sum"]) / float(aux_uneven["total_weights"])
+    self.assertGreater(abs(np.mean(mb_xent_means) - global_xent_mean), 1e-4)
 
 
 if __name__ == "__main__":
