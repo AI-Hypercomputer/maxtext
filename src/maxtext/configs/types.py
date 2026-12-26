@@ -6620,6 +6620,16 @@ class RLDataset(BaseModel):
       exclude=True,
       description="Deprecated alias for `max_seq_tokens_per_device`.",
   )
+  compute_logps_chunk_size: int = Field(
+      0,
+      ge=0,
+      description=(
+          "Sequence chunk size for the actor/reference per-token log-probs (Tunix `compute_logps_chunk_size`). 0"
+          " computes full-vocabulary logits for the whole sequence; > 0 projects the final hidden states to the vocab"
+          " chunk by chunk under remat (`TunixMaxTextAdapter.compute_final_logits`), so the [rows, seq, vocab] float32"
+          " logits are never materialized. An older tunix without the option drops it."
+      ),
+  )
   dataset_processor_path: str = Field(
       "",
       description=(
