@@ -38,6 +38,15 @@ FULL_PRECISION_SUBSTRINGS: tuple[str, ...] = (
     "-self_attention-indexer-weights_proj-",
 )
 
+# DeepSeek-V4: hub checkpoints store hyper-connection (`hc_{attn,ffn}_{fn,base,scale}`) and compressor positional bias
+# (`*.compressor.ape`) tensors in float32. MaxText splits each mHC tensor into pre/post/res alpha, beta, alpha_scale.
+_DEEPSEEK_V4_FULL_PRECISION_SUFFIXES: tuple[str, ...] = tuple(
+    f"-{module}-{part}_{kind}"
+    for module in ("mhc_attention", "mhc_mlp")
+    for part in ("pre", "post", "res")
+    for kind in ("alpha", "beta", "alpha_scale")
+) + ("-position_bias",)
+
 # Per-model MaxText key suffixes kept in float32: tensors the HF release itself stores in F32.
 # Kimi-K3: the KDA decay/conv/norm parameters (`self_attn.{A_log,dt_bias,{q,k,v}_conv1d.weight,
 # o_norm.weight}`, F32 in the moonshotai/Kimi-K3 safetensors); bf16 would shift exp(A_log).
@@ -50,6 +59,9 @@ FULL_PRECISION_SUFFIXES_BY_MODEL: dict[str, tuple[str, ...]] = {
         "-self_attention-v_conv1d-kernel",
         "-self_attention-o_norm-scale",
     ),
+    "deepseek4-tiny": _DEEPSEEK_V4_FULL_PRECISION_SUFFIXES,
+    "deepseek4-284b": _DEEPSEEK_V4_FULL_PRECISION_SUFFIXES,
+    "deepseek4-1600b": _DEEPSEEK_V4_FULL_PRECISION_SUFFIXES,
     # `MuseSparkPreTrainedModel._keep_in_fp32_modules_strict` keeps router kernels/biases and residual gates in fp32.
     "muse-spark-816b-a42b": (
         "-moe_block-gate-kernel",
