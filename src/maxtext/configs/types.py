@@ -2531,7 +2531,7 @@ class MoEGeneral(BaseModel):
       False,
       description="Defer per-layer RMSNorm and QK-norm scale gradient all-reduces across FSDP/data axes until after"
       " the decoder layer scan loop. Takes effect in the scanned layers of decoder blocks that support it"
-      " (currently qwen3 / qwen3_moe); elsewhere it is a no-op with a warning.",
+      " (currently qwen3 / qwen3_moe / deepseek4); elsewhere it is a no-op with a warning.",
   )
   moe_tc_combine: bool = Field(
       False,
@@ -9995,14 +9995,14 @@ class MaxTextConfig(
     all-reduce, so this only warns instead of leaving it silent. Sharding-dependent checks (tensor parallelism
     on heads/embed) stay at trace time because they depend on the logical axis rules.
     """
-    deferred_norm_blocks = (DecoderBlockType.QWEN3, DecoderBlockType.QWEN3_MOE)
+    deferred_norm_blocks = (DecoderBlockType.QWEN3, DecoderBlockType.QWEN3_MOE, DecoderBlockType.DEEPSEEK4)
     # The fused kernels are model-agnostic: they take every model-dependent value (heads, head_dim, QK-norm eps,
     # RoPE timescales, query_pre_attn_scalar) from the `Attention` layer, which rejects unsupported structure
     # (non-RMSNorm QK norm, non-standard RoPE, projection bias, mRoPE / NoPE / vision, TP > 1) at trace time.
     # Only the statically known requirements are checked here.
     for flag in ("use_fused_qkv_kernel", "use_fused_out_kernel"):
-      if getattr(self, flag) and self.attention_type == "mla":
-        raise ValueError(f"{flag}=True does not support attention_type='mla'.")
+      if getattr(self, flag) and self.attention_type in ("mla", "compressed"):
+        raise ValueError(f"{flag}=True does not support attention_type={self.attention_type!r}.")
     if self.use_fused_qkv_kernel:
       if not self.use_qk_norm:
         raise ValueError("use_fused_qkv_kernel=True requires use_qk_norm=True (per-head QK RMSNorm).")
@@ -10026,7 +10026,7 @@ class MaxTextConfig(
             "defer_norm_grad_allreduce=True has no effect with "
             + ", ".join(unsupported)
             + "; the norm scale gradients keep the regular per-layer all-reduce (the deferred all-reduce only runs"
-            " in the scanned layers of the supported decoder blocks: qwen3, qwen3_moe)."
+            " in the scanned layers of the supported decoder blocks: qwen3, qwen3_moe, deepseek4)."
         )
     return self
 
@@ -13596,6 +13596,7 @@ class RLConfig(
     MaxTextConfig.validate_query_proj_kernel_gather_once(self)
     MaxTextConfig.validate_gather_scanned_kernels_once(self)
     MaxTextConfig.validate_scan_remat_prevent_cse(self)
+    MaxTextConfig.validate_fused_attention_kernels(self)
     _validate_fp8_fake_quant_hoist(self)
     _validate_fp8_moe_native_fwd(self)
     _validate_moe_gmm_fusion_mode(self)
