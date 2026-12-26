@@ -562,11 +562,16 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None, frozen_
         "adam_weight_decay": config.adam_weight_decay,
     }
 
+    ns_fp8_steps = config.muon_ns_fp8_steps
+    if isinstance(ns_fp8_steps, bool) or not isinstance(ns_fp8_steps, int) or ns_fp8_steps < 0:
+      raise ValueError(f"muon_ns_fp8_steps must be an int >= 0, got {ns_fp8_steps!r}.")
     if muon_type == "split_muon":
       if model is None:
         raise ValueError("Please specify model to extract muon dimension number.")
       if config.muon_use_all_to_all:
         raise ValueError("split_muon does not support muon_use_all_to_all.")
+      if ns_fp8_steps > 0:
+        raise ValueError("split_muon does not support muon_ns_fp8_steps > 0.")
       if get_split_output_chunks_tree(model, config) is not None:
         raise ValueError(
             "split_muon does not yet support split_output_chunks (e.g. prefuse_moe_weights or muon_per_head_qkv)."
@@ -621,6 +626,8 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None, frozen_
       assert not getattr(
           config, "muon_use_all_to_all", False
       ), "all-to-all communication in muon is only supported with maxtext_muon, not optax_muon."
+      if ns_fp8_steps > 0:
+        raise ValueError("muon_ns_fp8_steps > 0 is only supported with maxtext_muon, not optax_muon.")
       if model is not None:
         muon_weight_dimension_numbers = get_muon_weight_dimension_numbers(model, config)
       else:
@@ -637,10 +644,13 @@ def get_optimizer(config, learning_rate_schedule, model=None, mesh=None, frozen_
       else:
         raise ValueError("Please specify model to extract muon dimension number.")
 
+      if ns_fp8_steps > ns_steps:
+        raise ValueError(f"muon_ns_fp8_steps ({ns_fp8_steps}) exceeds total Newton-Schulz steps ({ns_steps}).")
       use_all_to_all = getattr(config, "muon_use_all_to_all", True)
       muon_kwargs = muon_kwargs | {
           "muon_weight_dimension_numbers": muon_weight_dimension_numbers,
           "use_all_to_all": use_all_to_all,
+          "ns_fp8_steps": ns_fp8_steps,
       }
       base_opt = maxtext_muon(**muon_kwargs)  # pyrefly: ignore[bad-argument-type]
     else:
