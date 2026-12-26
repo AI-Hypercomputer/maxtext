@@ -52,8 +52,10 @@ Example Usage:
 import argparse
 from functools import partial
 import json
+import ntpath
 import os
 import re
+import stat
 import sys
 import threading
 import time
@@ -116,6 +118,8 @@ def _convert_tensor_to_numpy(tensor, save_dtype: str = "bfloat16", is_ds41: bool
         return tensor.numpy()
       if tensor.dtype == torch.float8_e4m3fn:
         return tensor.view(torch.uint8).numpy().view(ml_dtypes.float8_e4m3fn)
+      if hasattr(torch, "float8_e5m2") and tensor.dtype == torch.float8_e5m2:
+        return tensor.view(torch.uint8).numpy().view(ml_dtypes.float8_e5m2)
       if hasattr(torch, "float8_e8m0fnu") and tensor.dtype == torch.float8_e8m0fnu:
         return tensor.view(torch.uint8).numpy().view(ml_dtypes.float8_e8m0fnu)
     # If target is float32, convert all tensors to float32
@@ -150,7 +154,7 @@ def _convert_tensor_to_numpy(tensor, save_dtype: str = "bfloat16", is_ds41: bool
 
   if is_ds41:
     arr = np.asarray(tensor)
-    if arr.dtype in (np.int8, np.uint8, ml_dtypes.float8_e4m3fn, ml_dtypes.float8_e8m0fnu):
+    if arr.dtype in (np.int8, np.uint8, ml_dtypes.float8_e4m3fn, ml_dtypes.float8_e5m2, ml_dtypes.float8_e8m0fnu):
       return arr
     if save_dtype in ("float32", DType.FLOAT32) and arr.dtype != np.float32:
       return arr.astype(np.float32)
@@ -242,6 +246,7 @@ class LazyHFLoader:
     self.current_shard_content = {}
     # Cache for resolved local shard paths
     self._local_shard_paths = {}
+    self._single_file_keys = None
     # Use a lock to serialize heavy RAM operations, but NOT downloads
     self._ram_lock = threading.Lock()
     self._initialize_index()
@@ -289,6 +294,19 @@ class LazyHFLoader:
       index_data = json.load(f)
     self.shard_map = index_data["weight_map"]
 
+  def _resolve_shard_path(self, shard_name: str) -> str:
+    """Resolves, validates (if local), downloads (if remote), and caches a shard's local path."""
+    with self._ram_lock:
+      local_path = self._local_shard_paths.get(shard_name)
+    if local_path is not None:
+      return local_path
+    if self.is_local:
+      local_path = _validate_local_shard_path(shard_name, self.model_id)
+    else:
+      local_path = hf_hub_download(repo_id=self.model_id, filename=shard_name, token=self.token, revision=self.revision)
+    with self._ram_lock:
+      return self._local_shard_paths.setdefault(shard_name, local_path)
+
   def get_tensor(self, key: str, dtype: str | None = None) -> np.ndarray:
     """
     Retrieves a specific tensor by name, lazily loading its shard if necessary.
@@ -311,21 +329,8 @@ class LazyHFLoader:
       # You might need advanced fuzzy matching here if you encounter errors.
       raise ValueError(f"Key {key} not found in HF checkpoint index.")
 
-    if shard_name in self._local_shard_paths:
-      local_path = self._local_shard_paths[shard_name]
-    else:
-      if self.is_local:
-        local_path = os.path.join(self.model_id, shard_name)
-      else:
-        # STEP 1: Download outside the lock.
-        # multiple threads can download different shards at the same time.
-        local_path = hf_hub_download(
-            repo_id=self.model_id,
-            filename=shard_name,
-            token=self.token,
-            revision=self.revision,
-        )
-      self._local_shard_paths[shard_name] = local_path
+    # STEP 1: Resolve/download outside `_ram_lock` so threads can fetch different shards concurrently.
+    local_path = self._resolve_shard_path(shard_name)
 
     # STEP 2: Lock ONLY the reading into RAM.
     # This prevents multiple threads from simultaneously allocating large chunks of RAM.
@@ -339,6 +344,74 @@ class LazyHFLoader:
             raise
           t = read_safetensor_slice(local_path, resolved_key)
         return _convert_tensor_to_numpy(t, dtype or self.save_dtype, is_ds41=self.is_ds41)
+
+  def get_keys(self) -> list[str]:
+    """Returns all tensor keys in the checkpoint, caching the single-file shard path and header keys."""
+    if None not in self.shard_map:
+      return list(self.shard_map.keys())
+    with self._ram_lock:
+      if self._single_file_keys is not None:
+        return list(self._single_file_keys)
+    path = self._resolve_shard_path(self.shard_map[None])
+    with self._ram_lock:
+      if self._single_file_keys is None:
+        with safe_open(path, framework="pt" if torch is not None else "np", device="cpu") as f:
+          self._single_file_keys = list(f.keys())
+      return list(self._single_file_keys)
+
+
+_UNPAIRED_FP8_DTYPES = (
+    np.dtype(ml_dtypes.float8_e4m3fn),
+    np.dtype(ml_dtypes.float8_e5m2),
+    np.dtype(ml_dtypes.float8_e8m0fnu),
+)
+
+
+def _validate_local_shard_path(shard: Any, local_dir: str) -> str:
+  """Validates that a local checkpoint shard path is a regular file contained within `local_dir`."""
+  if not isinstance(shard, str) or not shard or shard.startswith("/") or "\\" in shard or ntpath.splitdrive(shard)[0]:
+    raise ValueError(f"Invalid checkpoint shard path {shard!r}: must be a non-empty relative path.")
+  if any(part in ("", ".", "..") for part in shard.split("/")):
+    raise ValueError(f"Invalid checkpoint shard path {shard!r}: '.', '..', and empty segments are not allowed.")
+  real_local_dir = os.path.realpath(local_dir)
+  real_shard = os.path.realpath(os.path.join(local_dir, shard))
+  if os.path.commonpath([real_local_dir, real_shard]) != real_local_dir or real_shard == real_local_dir:
+    raise ValueError(f"Invalid checkpoint shard path {shard!r}: resolved path escapes {real_local_dir!r}.")
+  if not stat.S_ISREG(os.stat(real_shard).st_mode):
+    raise ValueError(f"Invalid checkpoint shard path {shard!r}: must be a regular file.")
+  return real_shard
+
+
+def _checkpoint_keys(hf_loader, hf_state_dict) -> list[Any]:
+  """Returns tensor keys from either an eagerly loaded state dict or a `LazyHFLoader`."""
+  if hf_state_dict is not None:
+    return list(hf_state_dict.keys())
+  return hf_loader.get_keys()
+
+
+def _has_block_scales(hf_loader, hf_state_dict) -> bool:
+  """Whether the HF checkpoint stores block-quantized weights with `.scale` tensors (DeepSeek-V4 FP8/FP4)."""
+  return any(isinstance(k, str) and k.endswith(".scale") for k in _checkpoint_keys(hf_loader, hf_state_dict))
+
+
+def _source_has_block_scale(source: Any) -> bool:
+  """Whether the leaf entry of a mapped HF source is a tuple carrying `.scale` tensors."""
+  leaf = source
+  while isinstance(leaf, list) and leaf:
+    leaf = leaf[0]
+  return isinstance(leaf, tuple) and any(isinstance(item, str) and item.endswith(".scale") for item in leaf)
+
+
+def _reject_unpaired_fp8_getter(getter: Callable, target_dtype: Any) -> Callable:
+  """Wraps a tensor getter to fail closed if an unpaired leaf is raw FP8/E8M0 when saving wider dtypes."""
+
+  def checked(key):
+    arr = getter(key)
+    if isinstance(arr, np.ndarray) and arr.dtype in _UNPAIRED_FP8_DTYPES:
+      raise ValueError(f"{key}: unpaired {arr.dtype} tensor cannot be saved as {target_dtype} without scales.")
+    return arr
+
+  return checked
 
 
 class LazyTensor:
@@ -1100,12 +1173,16 @@ def main(
     hf_state_dict_numpy = None
     hf_loader = None
 
+    is_ds4 = config.model_name.startswith("deepseek4-")
     is_ds41 = config.model_name.startswith("deepseek4.1")
+    preserve_block_scaled = is_ds4 or is_ds41
 
     # Define the appropriate tensor getter based on mode
     if lazy_load_tensors:
       max_logging.log(f"Lazy loading ENABLED. Initializing LazyHFLoader for: {model_id}...")
-      hf_loader = LazyHFLoader(model_id, hf_token, revision=revision, save_dtype=save_dtype, is_ds41=is_ds41)
+      hf_loader = LazyHFLoader(
+          model_id, hf_token, revision=revision, save_dtype=save_dtype, is_ds41=preserve_block_scaled
+      )
 
       print_ram_usage("After LazyLoader init")
       tensor_getter = hf_loader.get_tensor
@@ -1138,7 +1215,7 @@ def main(
         # e.g., https://huggingface.co/deepseek-ai/DeepSeek-V2-Lite/blob/main/config.json#L54
         hf_state_dict_numpy = load_hf_dict_from_transformers(model_id, token=hf_token, revision=revision, dtype="auto")
       elif eager_load_method == "safetensors":
-        st_framework = "flax" if (is_ds41 and torch is None) else "pt"
+        st_framework = "flax" if (preserve_block_scaled and torch is None) else "pt"
         max_logging.log(f"Eager load with Safetensors backend, safe_open with {st_framework} framework")
         # For safe_open, loaded dtype is the same as original safetensor
         # e.g., https://huggingface.co/deepseek-ai/DeepSeek-V2-Lite/blob/main/model.safetensors.index.json
@@ -1175,7 +1252,7 @@ def main(
           raise ValueError(f"HuggingFace key {key} not found in state_dict.")
 
         v = hf_state_dict_numpy[resolved_key]
-        return _convert_tensor_to_numpy(v, dtype or save_dtype, is_ds41=is_ds41)
+        return _convert_tensor_to_numpy(v, dtype or save_dtype, is_ds41=preserve_block_scaled)
 
       tensor_getter = _eager_getter
 
@@ -1194,6 +1271,17 @@ def main(
 
       tensor_getter = _index_share_tensor_getter
 
+    ds4_has_block_scales = False
+    if is_ds4:
+      ds4_keys = _checkpoint_keys(hf_loader, hf_state_dict_numpy)
+      ds4_has_block_scales = any(isinstance(k, str) and k.endswith(".scale") for k in ds4_keys)
+      if not ds4_has_block_scales and any(isinstance(k, str) and k.endswith("_scale_inv") for k in ds4_keys):
+        raise ValueError(
+            "DeepSeek-V4 `*_scale_inv` FP8 checkpoints must be dequantized with deepseek_dequantize.py first."
+        )
+
+    if is_merge_mode and ds4_has_block_scales:
+      raise ValueError("Merging LoRA into a quantized DeepSeek-V4 checkpoint is not supported; dequantize first.")
     if is_merge_mode:
       tensor_getter = _setup_merge_mode_getter(tensor_getter, config, hf_lora_adapter_path, revision)
 
@@ -1202,6 +1290,11 @@ def main(
     # load config
     hf_config_obj = HF_MODEL_CONFIGS[model_key]
     hf_config_dict = hf_config_obj.to_dict()
+    if is_ds4 and not ds4_has_block_scales:
+      # A pre-dequantized bf16 checkpoint has no `.scale` tensors; drop stock `quantization_config`.
+      hf_config_dict.pop("quantization_config", None)
+      if isinstance(hf_config_dict.get("text_config"), dict):
+        hf_config_dict["text_config"].pop("quantization_config", None)
     if is_ds41:
       ckpt_config_path = os.path.join(model_id, "config.json") if model_id else ""
       if ckpt_config_path and os.path.isfile(ckpt_config_path):
@@ -1216,10 +1309,14 @@ def main(
     # example of param mapping (gemma2, maxtext:huggingface):
     # "params-decoder-layers_{maxtext_layer_idx}-pre_self_attention_norm_global-scale":
     #   f"model.layers.{global_layer_idx}.input_layernorm.weight",
-    param_map_mt_to_hf = PARAM_MAPPING[model_key](hf_config_dict, config, config.scan_layers)
-    # Example of Hook FN mapping, to perform reshape:
-    # f"params-decoder-layers_{maxtext_layer_idx}-self_attention_global-key-kernel": reshape_kernel,
-    hook_fn_map_mt = HOOK_FNS[model_key](hf_config_dict, config, config.scan_layers, saving_to_hf=False)
+    if ds4_has_block_scales:
+      param_map_mt_to_hf = PARAM_MAPPING[model_key](hf_config_dict, config, config.scan_layers, include_block_scales=True)
+      hook_fn_map_mt = HOOK_FNS[model_key](
+          hf_config_dict, config, config.scan_layers, saving_to_hf=False, include_block_scales=True
+      )
+    else:
+      param_map_mt_to_hf = PARAM_MAPPING[model_key](hf_config_dict, config, config.scan_layers)
+      hook_fn_map_mt = HOOK_FNS[model_key](hf_config_dict, config, config.scan_layers, saving_to_hf=False)
     max_logging.log("Parameter mappings and hooks obtained.")
 
     maxtext_abstract_dict, abstract_params_treedef = get_maxtext_model_info(config)
@@ -1259,6 +1356,9 @@ def main(
       # based on hf_key form (unscanned, scanned, unscanned with expert stacking, or scanned with expert stacking)
       param_save_dtype = _param_save_dtype(mt_param_key_or_keys, save_dtype, model_key)
       getter = tensor_getter if param_save_dtype == save_dtype else partial(tensor_getter, dtype=param_save_dtype)
+      if is_ds4 and param_save_dtype not in ("float8_e4m3fn", DType.FLOAT8_E4M3FN):
+        if not _source_has_block_scale(hf_source_keys_or_key):
+          getter = _reject_unpaired_fp8_getter(getter, param_save_dtype)
       load_fn = _get_hf_loading_function(
           hf_source_keys_or_key,
           getter,
