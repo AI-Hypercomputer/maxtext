@@ -166,6 +166,60 @@ def _fsdp_all_gather_major_rs_bwd(fsdp_axes: str | tuple[str, ...], dim: int, _,
 _fsdp_all_gather_major_rs.defvjp(_fsdp_all_gather_major_rs_fwd, _fsdp_all_gather_major_rs_bwd)
 
 
+def _sc_compute_on(sparse_core_id: int):
+  """Returns a `compute_on` decorator pinning execution to a specific SparseCore."""
+  return functools.partial(
+      compute_on,
+      compute_type="tpu_sparsecore",
+      out_memory_spaces=jax.memory.Space.Device,
+      compiler_options={"sparse_core_config": {"core_ids": [sparse_core_id]}},
+  )
+
+
+def _sc_all_gather(w: jax.Array, fsdp_axes: str | tuple[str, ...], dim: int, sparse_core_id: int) -> jax.Array:
+  """All-gathers `w` along `dim` over `fsdp_axes` on a pinned SparseCore."""
+  kw = _fsdp_all_gather_to_reduced_kw(w, fsdp_axes)
+  return _sc_compute_on(sparse_core_id)(lambda x: jax.lax.all_gather(x, fsdp_axes, axis=dim, tiled=True, **kw))(w)
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(1, 2, 3))
+def _fsdp_all_gather_sc_rs(
+    w: jax.Array,
+    fsdp_axes: str | tuple[str, ...],
+    dim: int,
+    sparse_core_id: int,
+) -> jax.Array:
+  """All-gathers `w` on `dim` in forward and reduce-scatters `dw` in backward on a pinned SparseCore."""
+  return _sc_all_gather(w, fsdp_axes, dim, sparse_core_id)
+
+
+def _fsdp_all_gather_sc_rs_fwd(
+    w: jax.Array,
+    fsdp_axes: str | tuple[str, ...],
+    dim: int,
+    sparse_core_id: int,
+):
+  """Forward pass for `_fsdp_all_gather_sc_rs`."""
+  return _sc_all_gather(w, fsdp_axes, dim, sparse_core_id), None
+
+
+def _fsdp_all_gather_sc_rs_bwd(
+    fsdp_axes: str | tuple[str, ...],
+    dim: int,
+    sparse_core_id: int,
+    _,
+    g: jax.Array,
+):
+  """Backward pass for `_fsdp_all_gather_sc_rs`: pinned SparseCore `psum_scatter`."""
+  dim = dim % g.ndim
+  return (
+      _sc_compute_on(sparse_core_id)(lambda x: jax.lax.psum_scatter(x, fsdp_axes, scatter_dimension=dim, tiled=True))(g),
+  )
+
+
+_fsdp_all_gather_sc_rs.defvjp(_fsdp_all_gather_sc_rs_fwd, _fsdp_all_gather_sc_rs_bwd)
+
+
 @functools.partial(jax.custom_vjp, nondiff_argnums=(1, 2, 3, 4))
 def _make_transposed_grad_anchor(
     w_param: jax.Array,
@@ -8501,20 +8555,29 @@ class RoutedMoE(nnx.Module):
         and not self.config.moe_pin_sparse_core_fsdp_all_gathers
         and not (self.config.check_vma and (self.config.megablox or self.config.use_tokamax_gmm))
     )
+    use_sc_in_shard_map_fsdp = (
+        (self.config.moe_pin_sparse_core_all_gathers or self.config.moe_pin_sparse_core_fsdp_all_gathers)
+        and not self.config.moe_pin_sparse_core_fsdp_all_gathers_fwd_only
+        and self.config.hardware == "tpu"
+        and not weight_gather
+        and not self.config.moe_fsdp_use_two_stage_all_gather
+        and not (self.config.check_vma and (self.config.megablox or self.config.use_tokamax_gmm))
+    )
 
     def _active_mesh_axes(entry):
       return tuple(a for a in mesh_axes_for_dim(entry) if self.mesh.shape.get(a, 1) > 1)
 
-    def _maybe_in_shard_map_fsdp_spec(w, pspec, kernel_axes):
-      """Returns `(in_spec, (gather_axes, fsdp_dim))` to all-gather `w` inside the shard_map, else `(pspec, None)`."""
-      if (
-          not use_fsdp_grad_reduce_scatter
-          or not isinstance(w, jax.Array)
-          or w.ndim != 3
-          or _reduced_axes(w)
-          or not isinstance(pspec, P)
-      ):
-        return pspec, None
+    def _resolve_in_shard_map_fsdp_spec(
+        w,
+        pspec,
+        kernel_axes,
+        *,
+        require_tile_aligned: bool,
+        check_min_tile_dims: bool,
+    ):
+      """Resolves `(in_spec, gather_entry, fsdp_dim)` for an in-`shard_map` FSDP gather, or `None`."""
+      if not isinstance(w, jax.Array) or w.ndim != 3 or _reduced_axes(w) or not isinstance(pspec, P):
+        return None
       init_pspec = self._logical_to_mesh_axes(kernel_axes)
       init_parts = tuple(init_pspec.partitions) if isinstance(init_pspec, P) else tuple(init_pspec)
       padded_init = init_parts + (None,) * (3 - len(init_parts))
@@ -8524,51 +8587,81 @@ class RoutedMoE(nnx.Module):
       # more than one dimension keep the boundary all-gather.
       fsdp_dims = [d for d in range(3) if fsdp_axes_for_dim(_active_mesh_axes(padded_init[d]))]
       if len(fsdp_dims) != 1 or fsdp_dims[0] == 0:
-        return pspec, None
+        return None
       fsdp_dim = fsdp_dims[0]
       if _active_mesh_axes(padded_pspec[fsdp_dim]):
-        return pspec, None
+        return None
       init_dim_axes = _active_mesh_axes(padded_init[fsdp_dim])
       gather_axes = fsdp_axes_for_dim(init_dim_axes)
       if gather_axes != init_dim_axes:
-        return pspec, None
+        return None
       if set(gather_axes).intersection(pspec.unreduced | pspec.reduced) or any(
           set(gather_axes).intersection(_active_mesh_axes(padded_pspec[d])) for d in range(3) if d != fsdp_dim
       ):
-        return pspec, None
+        return None
       if self.config.shard_mode == ShardMode.EXPLICIT:
         w_type_spec = getattr(getattr(jax.typeof(w), "sharding", None), "spec", None)
         if w_type_spec is None:
-          return pspec, None
+          return None
         w_type_parts = tuple(w_type_spec.partitions) if isinstance(w_type_spec, P) else tuple(w_type_spec)
         padded_type = w_type_parts + (None,) * (3 - len(w_type_parts))
         if _active_mesh_axes(padded_type[fsdp_dim]) != gather_axes:
-          return pspec, None
+          return None
       gather_size = math.prod(self.mesh.shape[a] for a in gather_axes)
       if w.shape[fsdp_dim] % gather_size != 0:
-        return pspec, None
-      # `Layout((fsdp_dim, 0, 3 - fsdp_dim))` places dim 0 in the 8-sublane slot and `3 - fsdp_dim` in the 128-lane
-      # slot; smaller local dimensions cannot form a full (8, 128) TPU tile and XLA rewrites the reduce-scatter back
-      # into an all-reduce + slice.
-      sublane_shards = math.prod(self.mesh.shape[a] for a in _active_mesh_axes(padded_pspec[0]))
-      minor_dim = 3 - fsdp_dim
-      minor_shards = math.prod(self.mesh.shape[a] for a in _active_mesh_axes(padded_pspec[minor_dim]))
-      if w.shape[0] // sublane_shards < 8 or w.shape[minor_dim] // minor_shards < 128:
-        return pspec, None
+        return None
+      if check_min_tile_dims:
+        # `Layout((fsdp_dim, 0, 3 - fsdp_dim))` places dim 0 in the 8-sublane slot and `3 - fsdp_dim` in the 128-lane
+        # slot; smaller local dimensions cannot form a full (8, 128) TPU tile and XLA rewrites the reduce-scatter back
+        # into an all-reduce + slice.
+        sublane_shards = math.prod(self.mesh.shape[a] for a in _active_mesh_axes(padded_pspec[0]))
+        minor_dim = 3 - fsdp_dim
+        minor_shards = math.prod(self.mesh.shape[a] for a in _active_mesh_axes(padded_pspec[minor_dim]))
+        if w.shape[0] // sublane_shards < 8 or w.shape[minor_dim] // minor_shards < 128:
+          return None
       # In the default `{2, 1, 0:T(8, 128)(2, 1)}` layout, dim 1 is sublane-tiled (`8 * (4 // itemsize)` alignment from
       # `(packing, 1)` sublane packing: 8 for float32, 16 for bfloat16/float16, 32 for 8-bit) and dim 2 is lane-tiled
       # (128-element alignment). When the per-shard slice already divides that tile, XLA's `AllReduceFolder` folds the
       # boundary `all-reduce` + `dynamic-slice` natively without a major-most relayout.
       sublane_align = 8 * max(1, 4 // jnp.dtype(w.dtype).itemsize)
       tile_align = 128 if fsdp_dim == 2 else sublane_align
-      if (w.shape[fsdp_dim] // gather_size) % tile_align == 0:
-        return pspec, None
+      is_tile_aligned = (w.shape[fsdp_dim] // gather_size) % tile_align == 0
+      if is_tile_aligned != require_tile_aligned:
+        return None
       gather_entry = gather_axes[0] if len(gather_axes) == 1 else gather_axes
       sharded_parts = tuple(
           gather_entry if d == fsdp_dim else (None if not _active_mesh_axes(padded_pspec[d]) else padded_pspec[d])
           for d in range(3)
       )
-      return pspec.update(partitions=sharded_parts), (gather_entry, fsdp_dim)
+      return pspec.update(partitions=sharded_parts), gather_entry, fsdp_dim
+
+    def _maybe_in_shard_map_fsdp_spec(w, pspec, kernel_axes):
+      """Returns `(in_spec, (gather_axes, fsdp_dim))` to all-gather `w` inside the shard_map, else `(pspec, None)`."""
+      if not use_fsdp_grad_reduce_scatter:
+        return pspec, None
+      resolved = _resolve_in_shard_map_fsdp_spec(
+          w, pspec, kernel_axes, require_tile_aligned=False, check_min_tile_dims=True
+      )
+      if resolved is None:
+        return pspec, None
+      in_spec, gather_entry, fsdp_dim = resolved
+      return in_spec, (gather_entry, fsdp_dim)
+
+    def _maybe_in_shard_map_sc_fsdp_spec(w, pspec, kernel_axes):
+      """Returns `(sharded_pspec, (gather_entry, fsdp_dim, sc_id))` for pinned SC AG+RS inside `shard_map`."""
+      if not use_sc_in_shard_map_fsdp:
+        return pspec, None
+      resolved = _resolve_in_shard_map_fsdp_spec(
+          w, pspec, kernel_axes, require_tile_aligned=True, check_min_tile_dims=False
+      )
+      if resolved is None:
+        return pspec, None
+      in_spec, gather_entry, fsdp_dim = resolved
+      return in_spec, (
+          gather_entry,
+          fsdp_dim,
+          self.config.moe_fsdp_all_gather_sparse_core_id,
+      )
 
     use_transpose_wo_drhs = self.config.moe_transpose_wo_drhs and self.config.hardware != "cpu"
     wo_anchor_pspec = None
@@ -8607,6 +8700,9 @@ class RoutedMoE(nnx.Module):
         wo_anchor_pspec = P(pspec_parts[0], pspec_parts[2], pspec_parts[1])
         wo_transposed_param_pspec = P(param_parts[0], param_parts[2], param_parts[1])
 
+    w0_sc_fsdp_ag = None
+    w1_sc_fsdp_ag = None
+    wo_sc_fsdp_ag = None
     if fp8_fake_quant_at_gather is not None:
       w0_in_pspec, w0_fsdp_ag = w0_pspec, None
       w1_in_pspec, w1_fsdp_ag = w1_pspec, None
@@ -8614,10 +8710,16 @@ class RoutedMoE(nnx.Module):
     else:
       w0_in_pspec, w0_fsdp_ag = _maybe_in_shard_map_fsdp_spec(w0_kernel, w0_pspec, self.wi_kernel_axes)
       w1_in_pspec, w1_fsdp_ag = _maybe_in_shard_map_fsdp_spec(w1_kernel, w1_pspec, self.wi_kernel_axes)
+      if w0_fsdp_ag is None:
+        w0_in_pspec, w0_sc_fsdp_ag = _maybe_in_shard_map_sc_fsdp_spec(w0_kernel, w0_in_pspec, self.wi_kernel_axes)
+      if w1_fsdp_ag is None:
+        w1_in_pspec, w1_sc_fsdp_ag = _maybe_in_shard_map_sc_fsdp_spec(w1_kernel, w1_in_pspec, self.wi_kernel_axes)
       if use_transpose_wo_drhs:
         wo_in_pspec, wo_fsdp_ag = wo_pspec, None
       else:
         wo_in_pspec, wo_fsdp_ag = _maybe_in_shard_map_fsdp_spec(wo_kernel, wo_pspec, self.wo_kernel_axes)
+        if wo_fsdp_ag is None:
+          wo_in_pspec, wo_sc_fsdp_ag = _maybe_in_shard_map_sc_fsdp_spec(wo_kernel, wo_in_pspec, self.wo_kernel_axes)
 
     in_specs = SparseMatmulArgs(
         inputs=input_partition_pspec,
@@ -8741,10 +8843,16 @@ class RoutedMoE(nnx.Module):
       # pspec) and reused across all chunks of the token-chunk pipeline below.
       if w0_fsdp_ag is not None:
         w0 = _fsdp_all_gather_major_rs(w0, *w0_fsdp_ag)
+      elif w0_sc_fsdp_ag is not None:
+        w0 = _fsdp_all_gather_sc_rs(w0, *w0_sc_fsdp_ag)
       if w1_fsdp_ag is not None:
         w1 = _fsdp_all_gather_major_rs(w1, *w1_fsdp_ag)
+      elif w1_sc_fsdp_ag is not None:
+        w1 = _fsdp_all_gather_sc_rs(w1, *w1_sc_fsdp_ag)
       if wo_fsdp_ag is not None:
         wo = _fsdp_all_gather_major_rs(wo, *wo_fsdp_ag)
+      elif wo_sc_fsdp_ag is not None:
+        wo = _fsdp_all_gather_sc_rs(wo, *wo_sc_fsdp_ag)
       override_chunks = getattr(self, "num_moe_token_chunks", None)
       n_chunks = override_chunks if override_chunks is not None else self.config.num_moe_token_chunks
       if x.shape[1] == 1:
@@ -9336,9 +9444,17 @@ class RoutedMoE(nnx.Module):
       wo_anchor = None
     # Weights already all-gathered (typed `reduced`) by fsdp_prefetch skip the reshard, which would drop the type.
     if fp8_fake_quant_at_gather is None:
-      w0_kernel = w0_kernel if _reduced_axes(w0_kernel) else _fsdp_all_gather(w0_kernel, w0_in_pspec)
-      w1_kernel = w1_kernel if _reduced_axes(w1_kernel) else _fsdp_all_gather(w1_kernel, w1_in_pspec)
-      wo_kernel = wo_kernel if _reduced_axes(wo_kernel) else _fsdp_all_gather(wo_kernel, wo_in_pspec)
+
+      def _prepare_kernel(w, in_pspec, sc_ag):
+        if _reduced_axes(w):
+          return w
+        if sc_ag is not None:
+          return self._maybe_shard_with_pspec(w, in_pspec)
+        return _fsdp_all_gather(w, in_pspec)
+
+      w0_kernel = _prepare_kernel(w0_kernel, w0_in_pspec, w0_sc_fsdp_ag)
+      w1_kernel = _prepare_kernel(w1_kernel, w1_in_pspec, w1_sc_fsdp_ag)
+      wo_kernel = _prepare_kernel(wo_kernel, wo_in_pspec, wo_sc_fsdp_ag)
       fp8_dequantize_after_gather = None
     else:
       # moe_fp8_fake_quant_hoist='gather8*': quantize on each FSDP shard with the hoisted absmax, all-gather 1-byte
@@ -9422,6 +9538,9 @@ class RoutedMoE(nnx.Module):
           w0_fsdp_ag is not None
           or w1_fsdp_ag is not None
           or wo_fsdp_ag is not None
+          or w0_sc_fsdp_ag is not None
+          or w1_sc_fsdp_ag is not None
+          or wo_sc_fsdp_ag is not None
           or (weight_gather and (bool(get_wi_gmm_params()[0]) or bool(get_wo_gmm_params()[0])))
       ):
         emit_wgrad_hooks = False
@@ -9499,10 +9618,16 @@ class RoutedMoE(nnx.Module):
       ):
         if w0_fsdp_ag is not None:
           w0 = _fsdp_all_gather_major_rs(w0, *w0_fsdp_ag)
+        elif w0_sc_fsdp_ag is not None:
+          w0 = _fsdp_all_gather_sc_rs(w0, *w0_sc_fsdp_ag)
         if w1_fsdp_ag is not None:
           w1 = _fsdp_all_gather_major_rs(w1, *w1_fsdp_ag)
+        elif w1_sc_fsdp_ag is not None:
+          w1 = _fsdp_all_gather_sc_rs(w1, *w1_sc_fsdp_ag)
         if wo_fsdp_ag is not None:
           wo = _fsdp_all_gather_major_rs(wo, *wo_fsdp_ag)
+        elif wo_sc_fsdp_ag is not None:
+          wo = _fsdp_all_gather_sc_rs(wo, *wo_sc_fsdp_ag)
         num_ep = self.get_expert_parallelism_size()
         expert_shard_id = jax.lax.axis_index(self._expert_parallelism_name) if num_ep > 1 else 0
         x_v = x_val_local[0]
