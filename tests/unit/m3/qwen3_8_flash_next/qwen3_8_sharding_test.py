@@ -469,6 +469,67 @@ class SequenceShardingTest(absltest.TestCase):
       for got, ref in zip(grads, ref_grads):
         np.testing.assert_allclose(got, ref, atol=1e-5, rtol=1e-4, err_msg=str(ici))
 
+  def test_multi_axis_context_parallel_delta_rule_uses_point_to_point_collectives(self):
+    """Multi-axis CP composes shard states with `ppermute` (no all-gather/reduce-scatter), even if axes are reordered."""
+    b, s, h, d_k, d_v, chunk = 1, 32, 2, 8, 8, 8
+    specs = (
+        jax.ShapeDtypeStruct((b, s, h, d_k), jnp.float32),
+        jax.ShapeDtypeStruct((b, s, h, d_k), jnp.float32),
+        jax.ShapeDtypeStruct((b, s, h, d_v), jnp.float32),
+        jax.ShapeDtypeStruct((b, s, h), jnp.float32),
+        jax.ShapeDtypeStruct((b, s, h), jnp.float32),
+        jax.ShapeDtypeStruct((b, s), jnp.int32),
+    )
+
+    for length_axes in (("context", "expert"), ("expert", "context")):
+
+      def loss(q, k, v, g, beta, seg, la=length_axes):
+        out = m3_kernels.context_parallel_chunk_gated_delta_rule(
+            q, k, v, g, beta, batch_axes=(), length_axes=la, chunk_size=chunk, segment_ids=seg
+        )
+        return jnp.sum(out**2)
+
+      mesh = create_mesh(ici={"context": 2, "expert": 2}, devices=self.devices)
+      with jax.set_mesh(mesh):
+        hlo = jax.jit(jax.grad(loss, argnums=(0, 1, 2, 3, 4))).lower(*specs).compile().as_text()
+      self.assertNotRegex(hlo, r"\b(all-gather|reduce-scatter)(?:-start)?\(", str(length_axes))
+      self.assertRegex(hlo, r"\bcollective-permute(?:-start)?\(", str(length_axes))
+
+  def test_context_parallel_reordered_length_axes_parity(self):
+    """GDN and causal conv1d match unsharded references when `length_axes` is not in `mesh.axis_names` order."""
+    b, s, h, d_k, d_v, chunk = 1, 32, 2, 8, 8, 8
+    keys = jax.random.split(jax.random.key(7), 7)
+    inputs = (
+        jax.random.normal(keys[0], (b, s, h, d_k)),
+        jax.random.normal(keys[1], (b, s, h, d_k)),
+        jax.random.normal(keys[2], (b, s, h, d_v)),
+        -jax.nn.softplus(jax.random.normal(keys[3], (b, s, h))),
+        jax.nn.sigmoid(jax.random.normal(keys[4], (b, s, h))),
+    )
+    seg = jnp.ones((b, s), jnp.int32).at[:, 13:].set(2)
+    cot = jax.random.normal(keys[5], (b, s, h, d_v))
+
+    def ref_gdn(*args):
+      out, _ = modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule(*args, chunk_size=chunk, segment_ids=seg)
+      return jnp.sum(out * cot), out
+
+    (_, ref_out), ref_grads = jax.jit(jax.value_and_grad(ref_gdn, argnums=(0, 1, 2, 3, 4), has_aux=True))(*inputs)
+
+    # Mesh declares ("context", "expert"), while length_axes reverses them to ("expert", "context").
+    mesh = create_mesh(ici={"context": 2, "expert": 2}, devices=self.devices)
+    with jax.set_mesh(mesh):
+
+      def sharded_gdn(*args):
+        out = m3_kernels.context_parallel_chunk_gated_delta_rule(
+            *args, batch_axes=(), length_axes=("expert", "context"), chunk_size=chunk, segment_ids=seg
+        )
+        return jnp.sum(out * cot), out
+
+      (_, out), grads = jax.jit(jax.value_and_grad(sharded_gdn, argnums=(0, 1, 2, 3, 4), has_aux=True))(*inputs)
+    np.testing.assert_allclose(out, ref_out, atol=1e-5, rtol=1e-4)
+    for got, ref in zip(grads, ref_grads):
+      np.testing.assert_allclose(got, ref, atol=1e-5, rtol=1e-4)
+
   def _compare_with_single_device(self, ici, tokens, *, devices=None, atol=1e-4, rtol=1e-4, **overrides):
     """Loss and gradients of a model built on `ici` against the same weights on one device."""
     targets = jnp.roll(tokens, -1, axis=-1)

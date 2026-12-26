@@ -2844,16 +2844,46 @@ def _length_shard_id(mesh: Any, length_axes: tuple[str, ...]) -> Any:
   return shard_id
 
 
-def _shift_right_array(arr: jax.Array, mesh: Any, length_axes: tuple[str, ...]) -> tuple[jax.Array, Any]:
-  """Shifts `arr` from shard `i - 1` to shard `i` across `length_axes`, zeroing shard `0`."""
-  num_shards = math.prod(int(mesh.shape[ax]) for ax in length_axes)
+def _length_ppermute_mapping(mesh: Any, length_axes: tuple[str, ...]) -> tuple[str | tuple[str, ...], tuple[int, ...]]:
+  """Returns `(ppermute_axis_name, logical_to_phys)` for `jax.lax.ppermute` over `length_axes`.
+
+  `jax.lax.ppermute` requires a tuple `axis_name` to appear in `mesh.axis_names` order. When `length_axes` is
+  declared in a different order (for example `("context", "expert")` on a mesh with `expert` before `context`),
+  this remaps each row-major index in `length_axes` (matching `_length_shard_id`) to its row-major index in
+  `mesh.axis_names` order at trace time with zero runtime overhead.
+  """
   if len(length_axes) == 1:
-    cp_ax = length_axes[0]
-    perm = [(i, (i + 1) % num_shards) for i in range(num_shards)]
-    recv, shard_id = jax.lax.ppermute(arr, cp_ax, perm), jax.lax.axis_index(cp_ax)
-  else:
-    gathered, shard_id = jax.lax.all_gather(arr, length_axes, axis=0, tiled=False), _length_shard_id(mesh, length_axes)
-    recv = gathered[jnp.maximum(shard_id - 1, 0)]
+    return length_axes[0], tuple(range(int(mesh.shape[length_axes[0]])))
+  ppermute_axes = tuple(ax for ax in mesh.axis_names if ax in length_axes)
+  num_shards = math.prod(int(mesh.shape[ax]) for ax in length_axes)
+  if ppermute_axes == length_axes:
+    return ppermute_axes, tuple(range(num_shards))
+  logical_to_phys = []
+  for idx in range(num_shards):
+    rem = idx
+    coords = {}
+    for ax in reversed(length_axes):
+      size = int(mesh.shape[ax])
+      coords[ax] = rem % size
+      rem //= size
+    phys = 0
+    for ax in ppermute_axes:
+      phys = phys * int(mesh.shape[ax]) + coords[ax]
+    logical_to_phys.append(phys)
+  return ppermute_axes, tuple(logical_to_phys)
+
+
+def _shift_right_array(arr: jax.Array, mesh: Any, length_axes: tuple[str, ...]) -> tuple[jax.Array, Any]:
+  """Shifts `arr` from shard `i - 1` to shard `i` across `length_axes`, zeroing shard `0`.
+
+  Uses one point-to-point `ppermute` over the (possibly multi-axis) sequence shards, so each shard sends and
+  receives exactly one copy of `arr` regardless of the number of length axes.
+  """
+  num_shards = math.prod(int(mesh.shape[ax]) for ax in length_axes)
+  shard_id = _length_shard_id(mesh, length_axes)
+  cp_ax, to_phys = _length_ppermute_mapping(mesh, length_axes)
+  perm = [(to_phys[i], to_phys[i + 1]) for i in range(num_shards - 1)]
+  recv = jax.lax.ppermute(arr, cp_ax, perm)
   return jnp.where(shard_id == 0, jnp.zeros_like(recv), recv), shard_id
 
 
@@ -2903,33 +2933,25 @@ def context_parallel_chunk_gated_delta_rule(
         prev_last_seg=prev_last,
     )
     a_loc, b_loc = _gdn_chunk_transfer(xs, state_shape, chunk_inverse, remat_chunks)
-    if len(length_axes) == 1:
-      cp_ax = length_axes[0]
-      shard_id = jax.lax.axis_index(cp_ax)
-      a_run, b_run = a_loc, b_loc
-      step = 1
-      while step < num_shards:
-        fwd = [(i, (i + step) % num_shards) for i in range(num_shards)]
+    # Inclusive prefix composition of the per-shard affine maps `S -> A S + B` (Hillis-Steele, log2(num_shards - 1)
+    # point-to-point rounds over the linearized sequence-shard index). Because `_shift_right_array` discards
+    # `b_run[num_shards - 1]`, only indices `< num_shards - 1` need to be populated (no sends into the last shard,
+    # and zero rounds when `num_shards <= 2`). The last round also skips `A`, whose composition is no longer needed.
+    cp_ax, to_phys = _length_ppermute_mapping(mesh, length_axes)
+    shard_id = _length_shard_id(mesh, length_axes)
+    a_run, b_run = a_loc, b_loc
+    step = 1
+    while step < num_shards - 1:
+      fwd = [(to_phys[i], to_phys[i + step]) for i in range(num_shards - 1 - step)]
+      last_round = 2 * step >= num_shards - 1
+      b_recv = jax.lax.ppermute(b_run, cp_ax, fwd)
+      live = (shard_id >= step) & (shard_id < num_shards - 1)
+      b_run = jnp.where(live, jnp.matmul(a_run, b_recv, precision=prec) + b_run, b_run)
+      if not last_round:
         a_recv = jax.lax.ppermute(a_run, cp_ax, fwd)
-        b_recv = jax.lax.ppermute(b_run, cp_ax, fwd)
-        a_cmp = jnp.matmul(a_run, a_recv, precision=prec)
-        b_cmp = jnp.matmul(a_run, b_recv, precision=prec) + b_run
-        live = shard_id >= step
-        a_run = jnp.where(live, a_cmp, a_run)
-        b_run = jnp.where(live, b_cmp, b_run)
-        step *= 2
-      state_in, _ = _shift_right_array(b_run, mesh, length_axes)
-    else:
-      a_all = jax.lax.all_gather(a_loc, length_axes, axis=0, tiled=False)
-      b_all = jax.lax.all_gather(b_loc, length_axes, axis=0, tiled=False)
-      shard_id = _length_shard_id(mesh, length_axes)
-
-      def _fold(state, step_xs):
-        a_i, b_i, i = step_xs
-        nxt = jnp.matmul(a_i, state, precision=prec) + b_i
-        return jnp.where(i < shard_id, nxt, state), None
-
-      state_in, _ = jax.lax.scan(_fold, jnp.zeros(state_shape, jnp.float32), (a_all, b_all, jnp.arange(num_shards)))
+        a_run = jnp.where(live, jnp.matmul(a_run, a_recv, precision=prec), a_run)
+      step *= 2
+    state_in, _ = _shift_right_array(b_run, mesh, length_axes)
     state_in = checkpoint_name(state_in, "context")
     _, core_out = gdn_chunk_scan(xs, state_in, chunk_inverse=chunk_inverse, remat_chunks=remat_chunks)
     return jnp.swapaxes(core_out, 1, 2).astype(init_dtype)
