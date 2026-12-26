@@ -1416,6 +1416,10 @@ ENTRY %main.2 (x: f32[]) -> f32[] {
       up_gmm = mock.Mock(gmm_v2=mock.Mock(side_effect=_fake_gmm), TileSizes=_FakeUpstreamTileSizes)
       up_tgmm = mock.Mock(tgmm_v2=mock.Mock(side_effect=_fake_tgmm))
       fusion = mock.Mock(fuse=lambda f: f)
+      fake_tpu_info = mock.create_autospec(muse_spark.megablox_ops.pltpu.TpuInfo, instance=True)
+      fake_tpu_info.vmem_capacity_bytes = 64 * 1024 * 1024
+      fake_tpu_info.num_sublanes = 8
+      fake_tpu_info.get_sublane_tiling.return_value = 16
 
       with (
           jax.set_mesh(mesh),
@@ -1425,7 +1429,7 @@ ENTRY %main.2 (x: f32[]) -> f32[] {
               muse_spark.megablox_ops.pltpu,
               "get_tpu_info",
               autospec=True,
-              return_value=mock.Mock(vmem_capacity_bytes=64 * 1024 * 1024),
+              return_value=fake_tpu_info,
           ),
       ):
         mod = muse_spark.MuseSparkMoE(cfg, mesh, rngs=nnx.Rngs(params=401 + ep + int(heuristic)))

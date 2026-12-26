@@ -95,6 +95,31 @@ def _tpu_vmem_capacity_bytes(default_bytes: int = _DEFAULT_TPU_VMEM_BYTES) -> in
     return default_bytes
 
 
+def _sublane_step_rows(*dtypes: jax.typing.DTypeLike) -> int:
+  """Returns the 2D row-loop step (a multiple of 8) aligned to TPU sublane tiling for `dtypes`."""
+  try:
+    tpu_info = pltpu.get_tpu_info()
+  except (ValueError, RuntimeError):
+    tpu_info = None
+
+  step_rows = _NUM_SUBLANES
+  for dtype in dtypes:
+    dt = jnp.dtype(dtype)
+    # Keep a 16-row floor for 16-bit dtypes so behavior is unchanged off-TPU and on chips whose default
+    # query reports 8 while large second-minor tiling is enabled.
+    min_step = 2 * _NUM_SUBLANES if dt.itemsize == 2 else _NUM_SUBLANES
+    if tpu_info is None:
+      tiling = min_step
+    else:
+      try:
+        tiling = max(min_step, int(tpu_info.get_sublane_tiling(dt)))
+      except (NotImplementedError, AttributeError):
+        num_sublanes = max(_NUM_SUBLANES, int(tpu_info.num_sublanes))
+        tiling = max(min_step, num_sublanes * max(1, 4 // dt.itemsize))
+    step_rows = math.lcm(step_rows, tiling)
+  return step_rows
+
+
 def _vmem_footprint_bytes(
     block_m: int,
     *,
@@ -133,18 +158,22 @@ def _select_block_m_and_vmem_limit(
     is_3d: bool,
     has_weights: bool,
     is_bwd: bool,
+    block_m_align: int = _NUM_LANES,
 ) -> tuple[int, int]:
-  """Clamps `block_m` (in multiples of 128) to fit TPU VMEM capacity and returns `(eff_block_m, vmem_limit_bytes)`."""
+  """Clamps `block_m` (in multiples of `lcm(128, block_m_align)`) to fit TPU VMEM capacity."""
+  if block_m_align <= 0:
+    raise ValueError(f"block_m_align must be positive, got {block_m_align}.")
   vmem_limit = int(_tpu_vmem_capacity_bytes() * _VMEM_BUDGET_FRACTION)
-  eff_block_m = max(_NUM_LANES, (requested_block_m // _NUM_LANES) * _NUM_LANES)
+  align = math.lcm(_NUM_LANES, block_m_align)
+  eff_block_m = max(align, (requested_block_m // align) * align)
   while (
-      eff_block_m > _NUM_LANES
+      eff_block_m > align
       and _vmem_footprint_bytes(
           eff_block_m, dim=dim, x_itemsize=x_itemsize, is_3d=is_3d, has_weights=has_weights, is_bwd=is_bwd
       )
       > vmem_limit
   ):
-    eff_block_m -= _NUM_LANES
+    eff_block_m -= align
   footprint = _vmem_footprint_bytes(
       eff_block_m, dim=dim, x_itemsize=x_itemsize, is_3d=is_3d, has_weights=has_weights, is_bwd=is_bwd
   )
@@ -245,11 +274,11 @@ def _tile_2d_cols(arr: jax.Array, col_chunk_tiles: int) -> jax.Array:
   return arr if col_chunk_tiles == 1 else jnp.tile(arr, (1, col_chunk_tiles))
 
 
-def _split_2d_halves(buf: jax.Array, num_halves: int) -> tuple[jax.Array, ...]:
-  """Splits a `(step_rows, col_chunk)` VMEM slice into 1 or 2 `(8, col_chunk)` sublane halves."""
-  if num_halves == 1:
+def _split_2d_slices(buf: jax.Array, num_slices: int) -> tuple[jax.Array, ...]:
+  """Splits a `(num_slices * 8, col_chunk)` VMEM slice into `num_slices` `(8, col_chunk)` slices."""
+  if num_slices == 1:
     return (buf,)
-  return (buf[:_NUM_SUBLANES, :], buf[_NUM_SUBLANES:, :])
+  return tuple(buf[h * _NUM_SUBLANES : (h + 1) * _NUM_SUBLANES, :] for h in range(num_slices))
 
 
 def _round_to_dtype_f32(val_f32: jax.Array, target_dtype) -> jax.Array:
@@ -304,6 +333,7 @@ def _pallas_fwd(
 
   num_col_tiles = dim // _NUM_LANES
   has_weights = sorted_weights is not None
+  step_rows = _NUM_SUBLANES if is_3d else _sublane_step_rows(expert_out.dtype)
   eff_block_m, vmem_limit = _select_block_m_and_vmem_limit(
       block_m,
       dim=dim,
@@ -311,6 +341,7 @@ def _pallas_fwd(
       is_3d=is_3d,
       has_weights=has_weights,
       is_bwd=False,
+      block_m_align=step_rows,
   )
   aligned_cap = max(eff_block_m, pl.cdiv(max(orig_cap, 1), eff_block_m) * eff_block_m)
   pad_m = aligned_cap - orig_cap
@@ -411,11 +442,10 @@ def _pallas_fwd(
     return out_padded[:orig_cap] if pad_m > 0 else out_padded
 
   # 2D `[cap, dim]` path with register-tiled inner loop (`0` VMEM spills).
-  # On TPU v7x, internal 2D bf16 HLO tensors get `(16, 128)` tiling; step by 16 rows (splitting two 8-row halves
-  # in registers with half-width column chunks to keep identical VREG pressure) so every load/store is 16-row aligned.
-  use_16_row_step = jnp.dtype(x_in.dtype).itemsize == 2 and eff_block_m % (2 * _NUM_SUBLANES) == 0
-  step_rows = 2 * _NUM_SUBLANES if use_16_row_step else _NUM_SUBLANES
-  max_chunk_tiles = _NUM_SUBLANES // 2 if use_16_row_step else _NUM_SUBLANES
+  # Step by the active TPU's sublane tiling (e.g. 16 or 32 rows for 16-bit dtypes) and split into 8-row slices in
+  # registers with scaled column chunks so dynamic loads/stores stay aligned without raising VREG pressure.
+  num_slices = step_rows // _NUM_SUBLANES
+  max_chunk_tiles = max(1, _NUM_SUBLANES // num_slices)
   col_chunk_tiles = math.gcd(num_col_tiles, max_chunk_tiles)
   col_chunk = col_chunk_tiles * _NUM_LANES
   num_col_chunks = num_col_tiles // col_chunk_tiles
@@ -437,26 +467,24 @@ def _pallas_fwd(
     inv_dim_f32 = jnp.asarray(inv_dim, jnp.float32)
     sub_iota = lax.broadcasted_iota(jnp.int32, (_NUM_SUBLANES, _NUM_LANES), 0)
 
-    num_halves = 2 if use_16_row_step else 1
-
     @pl.loop(0, eff_block_m // step_rows)
     def _sub_step(sub_idx):
       r0 = pl.multiple_of(sub_idx * step_rows, step_rows)
-      valids = tuple((pid * eff_block_m + r0 + h * _NUM_SUBLANES + sub_iota) < n_valid for h in range(num_halves))
+      valids = tuple((pid * eff_block_m + r0 + h * _NUM_SUBLANES + sub_iota) < n_valid for h in range(num_slices))
       valids_c = tuple(_tile_2d_cols(v, col_chunk_tiles) for v in valids)
 
-      sq_accs = [jnp.zeros((_NUM_SUBLANES, col_chunk), jnp.float32) for _ in range(num_halves)]
+      sq_accs = [jnp.zeros((_NUM_SUBLANES, col_chunk), jnp.float32) for _ in range(num_slices)]
       for c in range(num_col_chunks):
         c0 = c * col_chunk
-        x_halves = _split_2d_halves(x_ref[pl.ds(r0, step_rows), c0 : c0 + col_chunk], num_halves)
+        x_slices = _split_2d_slices(x_ref[pl.ds(r0, step_rows), c0 : c0 + col_chunk], num_slices)
         s_c = s_ref[:, c0 : c0 + col_chunk]
-        for h in range(num_halves):
-          x_h = jnp.where(valids_c[h], x_halves[h], jnp.zeros((), x_ref.dtype))
+        for h in range(num_slices):
+          x_h = jnp.where(valids_c[h], x_slices[h], jnp.zeros((), x_ref.dtype))
           sf_h = _round_to_dtype_f32(x_h.astype(jnp.float32) * s_c, x_ref.dtype)
           sq_accs[h] = sq_accs[h] + lax.square(sf_h)
 
       rstds_c = []
-      for h in range(num_halves):
+      for h in range(num_slices):
         sq_128 = _sum_2d_col_tiles(sq_accs[h], col_chunk_tiles)
         row_sq = jnp.broadcast_to(jnp.sum(sq_128, axis=-1, keepdims=True), (_NUM_SUBLANES, _NUM_LANES))
         rstds_c.append(_tile_2d_cols(lax.rsqrt(row_sq * inv_dim_f32 + epsilon), col_chunk_tiles))
@@ -467,7 +495,7 @@ def _pallas_fwd(
                   jnp.where(valids[h], w_scratch_ref[pl.ds(r0 + h * _NUM_SUBLANES, _NUM_SUBLANES), :], 0.0),
                   col_chunk_tiles,
               )
-              for h in range(num_halves)
+              for h in range(num_slices)
           )
           if w_scratch_ref is not None
           else None
@@ -475,17 +503,17 @@ def _pallas_fwd(
 
       for c in range(num_col_chunks):
         c0 = c * col_chunk
-        x_halves = _split_2d_halves(x_ref[pl.ds(r0, step_rows), c0 : c0 + col_chunk], num_halves)
+        x_slices = _split_2d_slices(x_ref[pl.ds(r0, step_rows), c0 : c0 + col_chunk], num_slices)
         s_c = s_ref[:, c0 : c0 + col_chunk]
-        out_halves = []
-        for h in range(num_halves):
-          x_h = jnp.where(valids_c[h], x_halves[h], jnp.zeros((), x_ref.dtype))
+        out_slices = []
+        for h in range(num_slices):
+          x_h = jnp.where(valids_c[h], x_slices[h], jnp.zeros((), x_ref.dtype))
           sf_h = _round_to_dtype_f32(x_h.astype(jnp.float32) * s_c, x_ref.dtype)
           norm_h = (sf_h * rstds_c[h]).astype(x_ref.dtype)
           out_h = (norm_h.astype(jnp.float32) * ws_c[h]).astype(x_ref.dtype) if ws_c is not None else norm_h
-          out_halves.append(jnp.where(valids_c[h], out_h, jnp.zeros((), x_ref.dtype)))
+          out_slices.append(jnp.where(valids_c[h], out_h, jnp.zeros((), x_ref.dtype)))
         o_ref[pl.ds(r0, step_rows), c0 : c0 + col_chunk] = (
-            out_halves[0] if num_halves == 1 else jnp.concatenate(out_halves, axis=0)
+            out_slices[0] if num_slices == 1 else jnp.concatenate(out_slices, axis=0)
         )
 
   in_specs = [
@@ -534,6 +562,7 @@ def _pallas_bwd(
   dim = expert_out.shape[1] * (expert_out.shape[2] if is_3d else 1)
   num_col_tiles = dim // _NUM_LANES
   has_weights = sorted_weights is not None
+  step_rows = _NUM_SUBLANES if is_3d else _sublane_step_rows(expert_out.dtype, g.dtype)
   eff_block_m, vmem_limit = _select_block_m_and_vmem_limit(
       block_m,
       dim=dim,
@@ -541,6 +570,7 @@ def _pallas_bwd(
       is_3d=is_3d,
       has_weights=has_weights,
       is_bwd=True,
+      block_m_align=step_rows,
   )
   aligned_cap = max(eff_block_m, pl.cdiv(max(orig_cap, 1), eff_block_m) * eff_block_m)
   pad_m = aligned_cap - orig_cap
@@ -714,10 +744,9 @@ def _pallas_bwd(
     return dx, dscale, dw
 
   # 2D `[cap, dim]` backward path with 2-sweep register-tiled loop (`0` VMEM spills).
-  # Step by 16 rows for 16-bit dtypes so dynamic loads/stores stay aligned with TPU v7x `(16, 128)` bf16 tiling.
-  use_16_row_step = jnp.dtype(x_in.dtype).itemsize == 2 and eff_block_m % (2 * _NUM_SUBLANES) == 0
-  step_rows = 2 * _NUM_SUBLANES if use_16_row_step else _NUM_SUBLANES
-  max_chunk_tiles = _NUM_SUBLANES // 2 if use_16_row_step else _NUM_SUBLANES
+  # Step by the active TPU's sublane tiling so dynamic loads/stores stay aligned across tiling widths.
+  num_slices = step_rows // _NUM_SUBLANES
+  max_chunk_tiles = max(1, _NUM_SUBLANES // num_slices)
   col_chunk_tiles = math.gcd(num_col_tiles, max_chunk_tiles)
   col_chunk = col_chunk_tiles * _NUM_LANES
   num_col_chunks = num_col_tiles // col_chunk_tiles
@@ -745,8 +774,6 @@ def _pallas_bwd(
         c0 = c * col_chunk
         ds_acc_ref[:, c0 : c0 + col_chunk] = jnp.zeros((_NUM_SUBLANES, col_chunk), jnp.float32)
 
-    num_halves = 2 if use_16_row_step else 1
-
     def _row_stats(sq_acc_h, drstd_acc_h):
       sq_s = jnp.broadcast_to(
           jnp.sum(_sum_2d_col_tiles(sq_acc_h, col_chunk_tiles), axis=-1, keepdims=True),
@@ -764,7 +791,7 @@ def _pallas_bwd(
     @pl.loop(0, eff_block_m // step_rows)
     def _sub_step(sub_idx):
       r0 = pl.multiple_of(sub_idx * step_rows, step_rows)
-      valids = tuple((pid * eff_block_m + r0 + h * _NUM_SUBLANES + sub_iota) < n_valid for h in range(num_halves))
+      valids = tuple((pid * eff_block_m + r0 + h * _NUM_SUBLANES + sub_iota) < n_valid for h in range(num_slices))
       valids_c = tuple(_tile_2d_cols(v, col_chunk_tiles) for v in valids)
 
       ws_c = (
@@ -773,60 +800,60 @@ def _pallas_bwd(
                   jnp.where(valids[h], w_scratch_ref[pl.ds(r0 + h * _NUM_SUBLANES, _NUM_SUBLANES), :], 0.0),
                   col_chunk_tiles,
               )
-              for h in range(num_halves)
+              for h in range(num_slices)
           )
           if w_scratch_ref is not None
           else None
       )
 
-      sq_accs = [jnp.zeros((_NUM_SUBLANES, col_chunk), jnp.float32) for _ in range(num_halves)]
-      drstd_accs = [jnp.zeros((_NUM_SUBLANES, col_chunk), jnp.float32) for _ in range(num_halves)]
+      sq_accs = [jnp.zeros((_NUM_SUBLANES, col_chunk), jnp.float32) for _ in range(num_slices)]
+      drstd_accs = [jnp.zeros((_NUM_SUBLANES, col_chunk), jnp.float32) for _ in range(num_slices)]
       for c in range(num_col_chunks):
         c0 = c * col_chunk
-        x_halves = _split_2d_halves(x_ref[pl.ds(r0, step_rows), c0 : c0 + col_chunk], num_halves)
-        g_halves = _split_2d_halves(g_ref[pl.ds(r0, step_rows), c0 : c0 + col_chunk], num_halves)
+        x_slices = _split_2d_slices(x_ref[pl.ds(r0, step_rows), c0 : c0 + col_chunk], num_slices)
+        g_slices = _split_2d_slices(g_ref[pl.ds(r0, step_rows), c0 : c0 + col_chunk], num_slices)
         s_c = s_ref[:, c0 : c0 + col_chunk]
-        for h in range(num_halves):
-          x_h = jnp.where(valids_c[h], x_halves[h], jnp.zeros((), x_ref.dtype))
-          g_h = jnp.where(valids_c[h], g_halves[h], jnp.zeros((), g_ref.dtype)).astype(jnp.float32)
+        for h in range(num_slices):
+          x_h = jnp.where(valids_c[h], x_slices[h], jnp.zeros((), x_ref.dtype))
+          g_h = jnp.where(valids_c[h], g_slices[h], jnp.zeros((), g_ref.dtype)).astype(jnp.float32)
           sf_h = _round_to_dtype_f32(x_h.astype(jnp.float32) * s_c, x_ref.dtype)
           dn_h = _round_to_dtype_f32(g_h * ws_c[h], x_ref.dtype) if ws_c is not None else g_h
           sq_accs[h] = sq_accs[h] + lax.square(sf_h)
           drstd_accs[h] = drstd_accs[h] + dn_h * sf_h
 
-      stats = [_row_stats(sq_accs[h], drstd_accs[h]) for h in range(num_halves)]
+      stats = [_row_stats(sq_accs[h], drstd_accs[h]) for h in range(num_slices)]
       rstds_c = [st[0] for st in stats]
       c_means_c = [st[1] for st in stats]
 
       dw_accs = (
-          [jnp.zeros((_NUM_SUBLANES, col_chunk), jnp.float32) for _ in range(num_halves)]
+          [jnp.zeros((_NUM_SUBLANES, col_chunk), jnp.float32) for _ in range(num_slices)]
           if dw_scratch_ref is not None
           else None
       )
       for c in range(num_col_chunks):
         c0 = c * col_chunk
-        x_halves = _split_2d_halves(x_ref[pl.ds(r0, step_rows), c0 : c0 + col_chunk], num_halves)
-        g_halves = _split_2d_halves(g_ref[pl.ds(r0, step_rows), c0 : c0 + col_chunk], num_halves)
+        x_slices = _split_2d_slices(x_ref[pl.ds(r0, step_rows), c0 : c0 + col_chunk], num_slices)
+        g_slices = _split_2d_slices(g_ref[pl.ds(r0, step_rows), c0 : c0 + col_chunk], num_slices)
         s_c = s_ref[:, c0 : c0 + col_chunk]
-        dx_halves = []
+        dx_slices = []
         ds_delta = ds_acc_ref[:, c0 : c0 + col_chunk]
-        for h in range(num_halves):
-          x_h_f32 = jnp.where(valids_c[h], x_halves[h], jnp.zeros((), x_ref.dtype)).astype(jnp.float32)
-          g_h = jnp.where(valids_c[h], g_halves[h], jnp.zeros((), g_ref.dtype)).astype(jnp.float32)
+        for h in range(num_slices):
+          x_h_f32 = jnp.where(valids_c[h], x_slices[h], jnp.zeros((), x_ref.dtype)).astype(jnp.float32)
+          g_h = jnp.where(valids_c[h], g_slices[h], jnp.zeros((), g_ref.dtype)).astype(jnp.float32)
           sf_h = _round_to_dtype_f32(x_h_f32 * s_c, x_ref.dtype)
           if dw_accs is not None:
             dw_accs[h] = dw_accs[h] + g_h * _round_to_dtype_f32(sf_h * rstds_c[h], x_ref.dtype)
           dn_h = _round_to_dtype_f32(g_h * ws_c[h], x_ref.dtype) if ws_c is not None else g_h
           du_h = jnp.where(valids_c[h], _round_to_dtype_f32(dn_h * rstds_c[h] + c_means_c[h] * sf_h, x_ref.dtype), 0.0)
-          dx_halves.append(jnp.where(valids_c[h], (du_h * s_c).astype(x_ref.dtype), jnp.zeros((), x_ref.dtype)))
+          dx_slices.append(jnp.where(valids_c[h], (du_h * s_c).astype(x_ref.dtype), jnp.zeros((), x_ref.dtype)))
           ds_delta = ds_delta + du_h * x_h_f32
         dx_ref[pl.ds(r0, step_rows), c0 : c0 + col_chunk] = (
-            dx_halves[0] if num_halves == 1 else jnp.concatenate(dx_halves, axis=0)
+            dx_slices[0] if num_slices == 1 else jnp.concatenate(dx_slices, axis=0)
         )
         ds_acc_ref[:, c0 : c0 + col_chunk] = ds_delta
 
       if dw_scratch_ref is not None and dw_accs is not None:
-        for h in range(num_halves):
+        for h in range(num_slices):
           dw_sum = jnp.broadcast_to(
               jnp.sum(_sum_2d_col_tiles(dw_accs[h], col_chunk_tiles), axis=-1, keepdims=True),
               (_NUM_SUBLANES, _NUM_LANES),
