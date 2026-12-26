@@ -231,7 +231,8 @@ replicated across the stages; giving them `stage` as data parallelism without cl
 per-stage `vmap` is future work.
 
 Today `qwen3` and `qwen3_8_flash_next` are fully annotated; Qwen3-VL inherits the decoder, MLP and
-embedding annotations but its hand-rolled attention and vision tower are not yet sharded;
+embedding annotations, and annotates its hand-rolled attention under `ServingSharding` when serving
+(training attention and the vision tower remain unsharded);
 GLM-5.3-Flash and Wan carry their own `Sharding` subclasses and mesh construction, which should
 converge on `DefaultSharding` and `mesh_from_config`.
 
@@ -349,9 +350,10 @@ sampled tokens). Each concern has one place:
 
 `configs/inference/vllm.yml` sets `attention: vllm_rpa`, which is the single switch
 (`core.sharding.is_serving_config`) that selects `PagedAttentionKernel` and `ServingSharding`.
-`qwen3-0.6b` is supported today; models not in [`MODEL_VLLM_SERVING_SUPPORT`](models/__init__.py) are refused by name.
-Not yet supported (each fails fast): Qwen3-VL, MoE models, quantization, LoRA, padding `num_kv_heads` up to tensor
-parallelism, decode context parallelism (`dcp`), and `--use_tunix`.
+`qwen3-0.6b` and `qwen3-vl-2b` (pass `scan_layers=false`, since Qwen3-VL does not support layer scanning) are supported
+today; models not in [`MODEL_VLLM_SERVING_SUPPORT`](models/__init__.py) are refused by name. Not yet supported (each
+fails fast): MoE models, quantization, LoRA, padding `num_kv_heads` up to tensor parallelism, decode context parallelism
+(`dcp`), and `--use_tunix`.
 
 The adapter is installed into the environment as its own package
 (`maxtext_vllm_adapter`, from `src/maxtext/integration/vllm`), so vLLM runs the installed copy:
