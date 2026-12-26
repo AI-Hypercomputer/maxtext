@@ -2170,6 +2170,41 @@ class TargetFreeConversionTest(unittest.TestCase):
         self.assertEqual(wi_scale.shape, (EXPERTS, expected_wi_k, MOE_DIM * 2))
         self.assertEqual(wo_scale.shape, (EXPERTS, expected_wo_k, EMB))
 
+  def test_case_34_rollout_moe_weight_block_size_overrides_moe_weight_block_size(self):
+    """rollout_moe_weight_block_size sets the FP4 rollout K-block while the trainer stays per-channel."""
+    for extra in ({}, {"moe_fake_quant_dtype": "fp8"}):
+      with self.subTest(**extra):
+        cfg = _config(
+            inhomogeneous_layer_cycle_interval=CYCLE,
+            num_decoder_layers=NUM_LAYERS,
+            prefuse_moe_weights=True,
+            rollout_moe_dtype="fp4",
+            rollout_moe_weight_block_size=2,
+            **extra,
+        )
+        self.assertIsNone(getattr(cfg, "moe_weight_block_size", None))
+        self.assertEqual(weight_converter.rollout_moe_weight_block_size(cfg), 2)
+        converter = weight_converter.WeightConverter(config=cfg, rollout_backend="maxtext")
+        self.assertTrue(converter.fp4_moe)
+        out = converter.convert(_source_tree(True), target_state=None)
+        out_root = out["base"] if "base" in out else out
+        moe_0 = out_root["decoder"]["layers_0"]["moe_block"]
+        wi_scale = getattr(moe_0["wi_scale"], "value", moe_0["wi_scale"])
+        wo_scale = getattr(moe_0["wo_scale"], "value", moe_0["wo_scale"])
+        self.assertEqual(wi_scale.shape, (EXPERTS, EMB // 2, MOE_DIM * 2))
+        self.assertEqual(wo_scale.shape, (EXPERTS, MOE_DIM // 2, EMB))
+
+  def test_rollout_moe_weight_block_size_helper(self):
+    """The helper prefers rollout_moe_weight_block_size and falls back to moe_weight_block_size."""
+    ns = pytypes.SimpleNamespace
+    self.assertIsNone(weight_converter.rollout_moe_weight_block_size(None))
+    self.assertIsNone(weight_converter.rollout_moe_weight_block_size(ns(moe_weight_block_size=None)))
+    self.assertEqual(weight_converter.rollout_moe_weight_block_size(ns(moe_weight_block_size=256)), 256)
+    self.assertEqual(
+        weight_converter.rollout_moe_weight_block_size(ns(moe_weight_block_size=None, rollout_moe_weight_block_size=512)),
+        512,
+    )
+
 
 if __name__ == "__main__":
   unittest.main()
