@@ -1013,6 +1013,10 @@ class _FakeSplashKernel:
     self.calls = []
     self._return_q = return_q
 
+  def manual_sharding_spec(self, named_sharding):
+    del named_sharding
+    return self
+
   def __call__(self, q, k, v, d, sinks=None, **kwargs):
     del d, sinks
     self.calls.append(

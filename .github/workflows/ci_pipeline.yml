@@ -763,7 +763,9 @@ jobs:
           set -euo pipefail
           uv venv --python 3.12 --seed .venv_decoupled
           source .venv_decoupled/bin/activate
-          uv pip install --resolution=lowest \
+          # --no-deps: decoupled-requirements.txt is a complete filtered lock; this keeps tokamax>=0.0.19
+          # from pulling xprof>=2.23.1 (and transitively google-cloud-storage / fsspec[gcs]).
+          uv pip install --no-deps --resolution=lowest \
             -r src/dependencies/requirements/generated_requirements/decoupled-requirements.txt
           # --no-deps: the maxtext wheel requires the Google Cloud packages this environment must not have.
           wheels=(maxtext-*-py3-none-any.whl)
