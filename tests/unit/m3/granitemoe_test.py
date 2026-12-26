@@ -50,13 +50,16 @@ from maxtext.checkpoint_conversion.utils import hf_shape
 from maxtext.checkpoint_conversion.utils import param_mapping
 from maxtext.configs import pyconfig
 from maxtext.m3 import models as m3_models
+from maxtext.m3.configs.moe_config import MoEConfig
 from maxtext.m3.core import kernels as m3_kernels
 from maxtext.m3.core import moe as m3_moe
 from maxtext.m3.core import sharding as m3_sharding
+from maxtext.m3.core.interfaces import CausalLM, CausalLMOutput
 from maxtext.m3.models.granitemoe import checkpoint_mappings_granitemoe
 from maxtext.m3.models.granitemoe import granitemoe_config
 from maxtext.m3.models.granitemoe import modeling_granitemoe
 from maxtext.m3.models.granitemoe import utils_granitemoe
+from maxtext.utils.vocabulary_tiling import vocab_tiling_nnx_loss
 from tests.utils import m3_test_utils
 import numpy as np
 import optax
@@ -363,13 +366,14 @@ class GraniteMoeConformanceTest(absltest.TestCase):
     tokens = jax.random.randint(jax.random.PRNGKey(7), (2, 12), 0, cfg_scan.vocab_size)
     # Jitted forwards: eager dispatch of the unrolled layers is much slower than one compile per variant.
     fwd = nnx.jit(lambda m, t: m(t))
-    fwd_aux = nnx.jit(lambda m, t: m(t, return_aux=True))
-    fwd_train = nnx.jit(lambda m, t, r: m(t, deterministic=False, dropout_rng=r))
+    fwd_train = nnx.jit(lambda m, t, r: m(t, deterministic=False, dropout_rng=r).logits)
     with jax.sharding.set_mesh(mesh):
-      default_logits = fwd(model_scan, tokens)
+      out_scan = fwd(model_scan, tokens)
+      out_unroll = fwd(model_unroll, tokens)
+      default_logits = out_scan.logits
       self.assertIsInstance(default_logits, jax.Array)
-      logits_scan, aux_scan = fwd_aux(model_scan, tokens)
-      logits_unroll, aux_unroll = fwd_aux(model_unroll, tokens)
+      logits_scan, aux_scan = out_scan.logits, out_scan.aux_metrics
+      logits_unroll, aux_unroll = out_unroll.logits, out_unroll.aux_metrics
 
     np.testing.assert_allclose(np.asarray(logits_scan), np.asarray(logits_unroll), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(
@@ -386,7 +390,7 @@ class GraniteMoeConformanceTest(absltest.TestCase):
     nnx.update(drop_scan, nnx.clone(nnx.state(model_scan)))
     nnx.update(drop_unroll, nnx.clone(nnx.state(model_scan)))
     with jax.sharding.set_mesh(mesh):
-      det_out = fwd(drop_scan, tokens)
+      det_out = fwd(drop_scan, tokens).logits
       train_scan = fwd_train(drop_scan, tokens, jax.random.PRNGKey(77))
       train_unroll = fwd_train(drop_unroll, tokens, jax.random.PRNGKey(77))
     np.testing.assert_allclose(np.asarray(det_out), np.asarray(logits_scan), rtol=1e-6, atol=1e-6)
@@ -502,12 +506,12 @@ class GraniteMoeConformanceTest(absltest.TestCase):
     pad_mask = jnp.array([[1, 1, 1, 1, 0, 0, 0, 0]], dtype=jnp.int32)
 
     # Jitted forwards/losses: eager op-by-op dispatch dominated this test's runtime.
-    fwd_aux = nnx.jit(lambda m, t, am: m(t, attention_mask=am, return_aux=True))
+    fwd_aux = nnx.jit(lambda m, t, am: m(t, attention_mask=am))
     with jax.sharding.set_mesh(mesh):
-      _, aux_a = fwd_aux(model, tokens_a, pad_mask)
-      _, aux_b = fwd_aux(model, tokens_b, pad_mask)
-      _, aux_unmasked_a = fwd_aux(model, tokens_a, None)
-      _, aux_unmasked = fwd_aux(model, tokens_b, None)
+      aux_a = fwd_aux(model, tokens_a, pad_mask).aux_metrics
+      aux_b = fwd_aux(model, tokens_b, pad_mask).aux_metrics
+      aux_unmasked_a = fwd_aux(model, tokens_a, None).aux_metrics
+      aux_unmasked = fwd_aux(model, tokens_b, None).aux_metrics
 
     self.assertEqual(set(aux_a.keys()), {"moe_lb_loss"})
     self.assertGreater(float(aux_a["moe_lb_loss"]), 0.0)
@@ -654,7 +658,7 @@ class GraniteMoeConformanceTest(absltest.TestCase):
 
       def _pure_fwd(p_dict, toks):
         mod = nnx.merge(graphdef, p_dict, rest_st)
-        return mod(toks, return_aux=True)
+        return mod(toks)
 
       closed = jax.make_jaxpr(_pure_fwd)(params_pure, tokens)
       in_taints: list[str | None] = [None] * len(closed.jaxpr.invars)
@@ -708,7 +712,7 @@ class GraniteMoeConformanceTest(absltest.TestCase):
     # `cache_position` is a traced int32 scalar, so all decode steps (same (1, 1) token shape) share one compile.
     @nnx.jit
     def _forward(mdl, toks, segment_ids):
-      return mdl(toks, segment_ids=segment_ids)
+      return mdl(toks, segment_ids=segment_ids).logits
 
     @nnx.jit
     def _forward_cached(mdl, toks, kv, cache_position, attention_mask, segment_ids):
@@ -1320,13 +1324,15 @@ class GraniteMoeGoldenParityAndPerturbTest(absltest.TestCase):
       checkpoint_mappings_granitemoe.load_hf_weights_into_model(m3_model, np_sd)
 
       with jax.sharding.set_mesh(mesh):
-        m3_masked_logits, m3_masked_aux = m3_model(tokens_jax, attention_mask=mask_jax, return_aux=True)
+        m3_masked_out = m3_model(tokens_jax, attention_mask=mask_jax)
+        m3_masked_logits, m3_masked_aux = m3_masked_out.logits, m3_masked_out.aux_metrics
         m3_ce_masked, _, _ = modeling_granitemoe.compute_granitemoe_cross_entropy_loss(
             m3_masked_logits[:, :-1, :], tokens_jax[:, 1:], mask_jax[:, 1:]
         )
 
         def _unpadded_loss(mod: modeling_granitemoe.GraniteMoeModel, aux_coef: float = cfg.router_aux_loss_coef):
-          logits_u, aux_u = mod(tokens_jax, return_aux=True)
+          out_u = mod(tokens_jax)
+          logits_u, aux_u = out_u.logits, out_u.aux_metrics
           ce_u, _, _ = modeling_granitemoe.compute_granitemoe_cross_entropy_loss(logits_u[:, :-1, :], tokens_jax[:, 1:])
           return ce_u + jnp.float32(aux_coef) * aux_u["moe_lb_loss"], logits_u
 
@@ -1384,7 +1390,7 @@ class GraniteMoeGoldenParityAndPerturbTest(absltest.TestCase):
 
     def _assert_parity(mod: modeling_granitemoe.GraniteMoeModel) -> None:
       with jax.sharding.set_mesh(mesh):
-        got_logits = mod(tokens_jax)
+        got_logits = mod(tokens_jax).logits
       err = _rel_l2_error(np.asarray(got_logits), ref_logits)
       if err > 1e-5:
         raise AssertionError(f"Parity failed as expected: rel_l2={err:.4e}")
@@ -2291,7 +2297,8 @@ class GraniteMoePyTorchParityAndPerturbTest(absltest.TestCase):
       mask_jax = jnp.asarray(attn_mask_np, dtype=jnp.int32)
 
       with jax.sharding.set_mesh(mesh):
-        m3_logits, m3_aux = m3_model(tokens_jax, attention_mask=mask_jax, return_aux=True)
+        m3_out = m3_model(tokens_jax, attention_mask=mask_jax)
+        m3_logits, m3_aux = m3_out.logits, m3_out.aux_metrics
         # Compare valid non-padding token logits:
         valid_bool = attn_mask_np.astype(bool)
         self.assertLessEqual(_rel_l2_error(np.asarray(m3_logits)[valid_bool], hf_logits[valid_bool]), 1e-5)
@@ -2330,7 +2337,8 @@ class GraniteMoePyTorchParityAndPerturbTest(absltest.TestCase):
             toks_in: jax.Array = tokens_jax,
             aux_coef: float = cfg.router_aux_loss_coef,
         ) -> jax.Array:
-          logits_full, aux_full = mod(toks_in, return_aux=True)
+          out_full = mod(toks_in)
+          logits_full, aux_full = out_full.logits, out_full.aux_metrics
           ce, _, _ = modeling_granitemoe.compute_granitemoe_cross_entropy_loss(logits_full[:, :-1, :], toks_in[:, 1:])
           return ce + jnp.float32(aux_coef) * aux_full["moe_lb_loss"]
 
@@ -2380,7 +2388,7 @@ class GraniteMoePyTorchParityAndPerturbTest(absltest.TestCase):
 
     def _assert_parity(mod: modeling_granitemoe.GraniteMoeModel) -> None:
       with jax.sharding.set_mesh(mesh):
-        got_logits = mod(tokens_jax)
+        got_logits = mod(tokens_jax).logits
       err = _rel_l2_error(np.asarray(got_logits), ref_logits)
       if err > 1e-5:
         raise AssertionError(f"Parity failed as expected: rel_l2={err:.4e}")
@@ -2463,6 +2471,108 @@ class GraniteMoePyTorchParityAndPerturbTest(absltest.TestCase):
           1e-6,
       )
       np.testing.assert_allclose(float(masked_out.loss.item()), float(case["masked_ce_loss"]), rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.cpu_only
+class GraniteMoeCausalLMContractTest(absltest.TestCase):
+  """Verifies `GraniteMoeModel` conforms to `m3.core.interfaces.CausalLM`."""
+
+  def test_causal_lm_contract_and_tied_vocab_tiling_head_grads(self):
+    mesh = m3_sharding.create_mesh(devices=_get_devices(1))
+    cfg = m3_test_utils.tiny_model_config(
+        "granite-3.0-1b-a400m",
+        compute_dtype="float32",
+        param_dtype="float32",
+        router_aux_loss_coef=0.01,
+    )
+    moe = MoEConfig(kernel="ragged_dot") if cfg.uses_moe_executor() else None
+    model = m3_models.create_model(cfg, mesh, moe=moe, rngs=nnx.Rngs(0))
+    vocab_size = int(cfg.vocab_size)
+    self.assertIsInstance(model, CausalLM)
+
+    batch_size, seq_len = 2, 8
+    inputs = jax.random.randint(jax.random.key(0), (batch_size, seq_len), 1, vocab_size, dtype=jnp.int32)
+    targets = jnp.roll(inputs, shift=-1, axis=-1)
+    positions = jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32), (batch_size, seq_len))
+    segment_ids = jnp.ones((batch_size, seq_len), dtype=jnp.int32)
+    weights = jnp.ones((batch_size, seq_len), dtype=jnp.float32)
+
+    @nnx.jit
+    def _run_full(m: CausalLM) -> CausalLMOutput:
+      return m(inputs, positions, segment_ids, targets=targets, weights=weights, return_logits=True, deterministic=True)
+
+    @nnx.jit
+    def _run_hidden(m: CausalLM) -> tuple[CausalLMOutput, jax.Array, jax.Array]:
+      out = m(inputs, positions, segment_ids, targets=targets, weights=weights, return_logits=False, deterministic=True)
+      assert out.hidden_states is not None
+      head_3d = m.apply_output_head(out.hidden_states)
+      flat_h = out.hidden_states.reshape(-1, out.hidden_states.shape[-1])
+      head_2d = m.apply_output_head(flat_h).reshape(batch_size, seq_len, vocab_size)
+      return out, head_3d, head_2d
+
+    with jax.set_mesh(mesh):
+      out_full = _run_full(model)
+      out_hidden, head_3d, head_2d = _run_hidden(model)
+
+    self.assertIsInstance(out_full, CausalLMOutput)
+    self.assertIsInstance(out_hidden, CausalLMOutput)
+    assert out_full.logits is not None
+    self.assertIsNone(out_hidden.logits)
+    self.assertIsNotNone(out_hidden.hidden_states)
+    self.assertEqual(out_full.logits.shape, (batch_size, seq_len, vocab_size))
+    self.assertTrue(bool(jnp.all(jnp.isfinite(out_full.logits))))
+    np.testing.assert_allclose(np.asarray(head_3d), np.asarray(out_full.logits), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(head_2d), np.asarray(out_full.logits), rtol=1e-5, atol=1e-5)
+
+    assert out_full.aux_loss is not None
+    self.assertTrue(bool(jnp.isfinite(out_full.aux_loss)))
+    self.assertIn("moe_lb_loss", out_full.aux_metrics)
+    self.assertGreater(float(out_full.aux_loss), 0.0)
+    np.testing.assert_allclose(
+        float(out_full.aux_loss),
+        float(cfg.router_aux_loss_coef) * float(out_full.aux_metrics["moe_lb_loss"]),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+
+    params = nnx.state(model, nnx.Param)
+    mask = model.trainable_mask(params)
+    self.assertEqual(jax.tree.structure(mask), jax.tree.structure(params))
+    mask_leaves = jax.tree.leaves(mask)
+    self.assertTrue(all(isinstance(v, bool) for v in mask_leaves))
+    self.assertTrue(all(mask_leaves))
+
+    # Real tied-embedding GraniteMoE (`embed_tokens`) gets exact non-zero head grads under vocab tiling.
+    with jax.set_mesh(mesh):
+      model.mesh = mesh
+      tiling_cfg = m3_test_utils.tiny_config("qwen3-0.6b", vocab_size=vocab_size, num_vocab_tiling=2)
+      r_inputs = jax.random.randint(jax.random.key(3), (1, seq_len), 1, vocab_size, dtype=jnp.int32)
+      r_targets = jnp.roll(r_inputs, shift=-1, axis=-1)
+      r_pos = jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32), (1, seq_len))
+      r_seg = jnp.array([[1, 1, 1, 1, 1, 1, 1, 0]], dtype=jnp.int32)
+      r_data = {"targets": r_targets, "targets_segmentation": r_seg}
+      r_gd, r_params, r_rest = nnx.split(model, nnx.Param, ...)
+
+      def _untiled_ce(p):
+        m = nnx.merge(r_gd, p, r_rest)
+        logits = m(r_inputs, r_pos, r_seg, return_logits=True).logits
+        assert logits is not None
+        ce = optax.softmax_cross_entropy_with_integer_labels(logits.astype(jnp.float32), r_targets)
+        return jnp.sum(ce * (r_seg != 0).astype(jnp.float32))
+
+      def _tiled_ce(p):
+        m = nnx.merge(r_gd, p, r_rest)
+        hidden = m(r_inputs, r_pos, r_seg, return_logits=False).hidden_states
+        total_loss, _ = vocab_tiling_nnx_loss(m, hidden, r_data, tiling_cfg, is_train=True)
+        return total_loss
+
+      val_u, grad_u = jax.jit(jax.value_and_grad(_untiled_ce))(r_params)
+      val_t, grad_t = jax.jit(jax.value_and_grad(_tiled_ce))(r_params)
+      np.testing.assert_allclose(float(val_t), float(val_u), rtol=1e-4, atol=1e-4)
+      head_u = nnx.to_pure_dict(grad_u)["embed_tokens"]["embedding"]
+      head_t = nnx.to_pure_dict(grad_t)["embed_tokens"]["embedding"]
+      self.assertGreater(float(jnp.max(jnp.abs(head_t))), 0.0)
+      np.testing.assert_allclose(np.asarray(head_t), np.asarray(head_u), rtol=1e-4, atol=1e-4)
 
 
 if __name__ == "__main__":
