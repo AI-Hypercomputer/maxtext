@@ -230,6 +230,10 @@ class DeepSeek4VllmTorchLayoutTest(unittest.TestCase):
             flat_out[pfx + "attn.indexer.compressor.norm.weight"].shape,
             (dims["indexer_head_dim"],),
         )
+        self.assertEqual(
+            flat_out[pfx + "attn.indexer.weights_proj.weight"].shape,
+            (dims["indexer_n_heads"], h),
+        )
 
       w13 = flat_out[pfx + "ffn.experts.routed_experts.w13_weight"]
       w2 = flat_out[pfx + "ffn.experts.routed_experts.w2_weight"]
@@ -241,6 +245,22 @@ class DeepSeek4VllmTorchLayoutTest(unittest.TestCase):
       deq_w2 = np.asarray(w2.astype(jnp.float32)) * np.asarray(w2_s)[:, 0, 0, :][:, None, :]
       ref_w2 = np.asarray(ref["mlp"]["MoeBlock_0"]["wo"])
       self.assertLess(np.linalg.norm(deq_w2 - ref_w2) / np.linalg.norm(ref_w2), 0.25)
+
+    # Verify FP8 routed experts emit per-channel [E, 1, 1, N] scales even when block_size < K.
+    cfg_fp8 = types.SimpleNamespace(**{**vars(cfg), "fp8_moe": True, "moe_weight_block_size": 64})
+    out_fp8 = DeepSeek4VllmTorchLayout(cfg_fp8, mesh=None, sampler_tp=1).convert(src_tree)
+    flat_fp8 = {
+        ".".join(k): (v.get_value() if isinstance(v, nnx.Variable) else v)
+        for k, v in traverse_util.flatten_dict(out_fp8).items()
+    }
+    self.assertEqual(
+        flat_fp8["layers.0.ffn.experts.routed_experts.w13_weight_scale_inv"].shape,
+        (dims["num_experts"], 1, 1, 2 * dims["moe_mlp_dim"]),
+    )
+    self.assertEqual(
+        flat_fp8["layers.0.ffn.experts.routed_experts.w2_weight_scale_inv"].shape,
+        (dims["num_experts"], 1, 1, h),
+    )
 
 
 if __name__ == "__main__":

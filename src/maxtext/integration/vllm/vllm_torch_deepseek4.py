@@ -166,17 +166,20 @@ def _quantize_moe_kmajor(
 ) -> tuple[jax.Array, jax.Array]:
   """Quantizes K-major `[E, K, N]` routed expert weights to FP4 or FP8 + 4-D FP32 scales."""
   num_experts, k_dim, n_dim = weight_e_k_n.shape
-  eff_block = min(block_size, k_dim)
-  if k_dim % eff_block != 0:
-    raise ValueError(f"MoE contracting dim K={k_dim} is not divisible by block_size={eff_block}.")
-  num_k_blocks = k_dim // eff_block
   if use_fp4:
+    eff_block = min(block_size, k_dim)
+    if k_dim % eff_block != 0:
+      raise ValueError(f"MoE contracting dim K={k_dim} is not divisible by block_size={eff_block}.")
+    num_k_blocks = k_dim // eff_block
     w_bf16 = jax.lax.optimization_barrier(weight_e_k_n.astype(jnp.bfloat16))
     w_f32 = w_bf16.astype(jnp.float32)
     q_max = jnp.float32(jnp.finfo(jnp.float4_e2m1fn).max)
     q_min = -q_max
     q_dtype = _FP4_E2M1_DTYPE
   else:
+    # DeepSeek-V4 FP8 routed experts on vllm-torchtpu use per-channel scales [E, 1, 1, N].
+    eff_block = k_dim
+    num_k_blocks = 1
     w_f32 = weight_e_k_n.astype(jnp.float32)
     fp8_finfo = jnp.finfo(jnp.float8_e4m3fn)
     q_max = jnp.float32(fp8_finfo.max)
@@ -351,7 +354,7 @@ class DeepSeek4VllmTorchLayout:
       out["attn.indexer.wq_b.weight"], out["attn.indexer.wq_b.weight_scale"] = _quantize_fp8_linear(
           idx_q.reshape(idx_q.shape[0], -1).T
       )
-      out["attn.indexer.weights_proj.weight"] = p["self_attn.csa_compressor.indexer.weights_proj.kernel"].astype(
+      out["attn.indexer.weights_proj.weight"] = p["self_attn.csa_compressor.indexer.weights_proj.kernel"].T.astype(
           self.default_dtype
       )
     elif "self_attn.hca_compressor.kv_proj.kernel" in p:
