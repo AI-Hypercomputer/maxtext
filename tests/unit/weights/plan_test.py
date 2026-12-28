@@ -842,6 +842,98 @@ class BuildPlanTracingAndGuardsTest(unittest.TestCase):
       )
     self.assertEqual(ctx.exception.kind, "shape_mismatch")
 
+  def test_peak_intermediate_bytes_over_multiplier_raise_output_size_exceeded(self):
+    # The 10x intermediate breaks the limit although the final output is as small as the source.
+    dst_big_mid = Layout(
+        names=Names.HF,
+        rules=(
+            LayoutRule(("hf.w",), (f"{ops.TMP_KEY_PREFIX}big",), ({"repeat": {"axis": 0, "times": 10}},)),
+            LayoutRule((f"{ops.TMP_KEY_PREFIX}big",), ("vllm.w",), ({"unrepeat": {"axis": 0, "times": 10}},)),
+        ),
+    )
+    with self.assertRaises(PlanError) as ctx:
+      w_plan.build_plan(
+          [WeightRenaming("mt.w", "hf.w")],
+          Layout(names=Names.MAXTEXT, leaves={"mt.w": _leaf((4, 4))}),
+          dst_big_mid,
+          max_output_bytes_multiplier=6.0,
+      )
+    self.assertEqual(ctx.exception.kind, "output_size_exceeded")
+
+  def test_total_output_bytes_over_multiplier_raise_output_size_exceeded(self):
+    # Two 64-byte leaves each double: 256 output bytes in total, while each group peaks at only 192 bytes.
+    fam = [WeightRenaming("mt.a", "hf.a"), WeightRenaming("mt.b", "hf.b")]
+    src = Layout(names=Names.MAXTEXT, leaves={"mt.a": _leaf((4, 4)), "mt.b": _leaf((4, 4))})
+    doubled = tuple(LayoutRule((f"hf.{k}",), (f"out.{k}",), ({"repeat": {"axis": 0, "times": 2}},)) for k in "ab")
+    dst = Layout(names=Names.HF, rules=doubled)
+    # A 224-byte limit sits between the per-group peak and the summed output.
+    with self.assertRaises(PlanError) as ctx:
+      w_plan.build_plan(fam, src, dst, max_output_bytes_multiplier=1.75)
+    self.assertEqual(ctx.exception.kind, "output_size_exceeded")
+    # Output equal to the limit is allowed.
+    self.assertEqual(set(w_plan.build_plan(fam, src, dst, max_output_bytes_multiplier=2.0).targets), {"out.a", "out.b"})
+
+  def test_non_uniform_group_count_over_ceiling_raises_invalid_rule(self):
+    with mock.patch.object(w_plan, "_MAX_NON_UNIFORM_TRACED_GROUPS", 1):
+      with self.assertRaises(PlanError) as ctx:
+        w_plan.build_plan(
+            [WeightRenaming("mt.a", "hf.a"), WeightRenaming("mt.b", "hf.b")],
+            Layout(names=Names.MAXTEXT, leaves={"mt.a": _leaf((2,)), "mt.b": _leaf((2,))}),
+            Layout(names=Names.HF),
+        )
+    self.assertEqual(ctx.exception.kind, "invalid_rule")
+
+  def _plan_onto_dst_leaves(self, dst_leaves):
+    """Renames `mt.a` and `mt.b` (both float32 `(3, 4)`) to `hf.a` and `hf.b` against known `dst_leaves`."""
+    fam = [WeightRenaming("mt.a", "hf.a"), WeightRenaming("mt.b", "hf.b")]
+    src = Layout(names=Names.MAXTEXT, leaves={"mt.a": _leaf((3, 4)), "mt.b": _leaf((3, 4))})
+    return w_plan.build_plan(fam, src, Layout(names=Names.HF, leaves=dst_leaves))
+
+  def test_dst_leaves_coverage_shape_and_dtype_mismatches_raise(self):
+    ok = _leaf((3, 4))
+    bad_calls = [
+        ("unmapped_target", {"hf.a": ok, "hf.b": ok, "hf.extra": _leaf((2,))}, ("missing: 'hf.extra'",)),
+        ("unmapped_target", {"hf.a": ok}, ("unexpected: 'hf.b'",)),
+        # Problems come out in sorted key order, not in `dst.leaves` insertion order.
+        (
+            "shape_mismatch",
+            {"hf.b": _leaf((4, 3)), "hf.a": _leaf((4, 3))},
+            ("'hf.a': (3, 4) != (4, 3)", "'hf.b': (3, 4) != (4, 3)"),
+        ),
+        ("dtype_mismatch", {"hf.a": ok, "hf.b": _leaf((3, 4), np.dtype(np.float16))}, ("'hf.b': float32 != float16",)),
+    ]
+    for kind, dst_leaves, problems in bad_calls:
+      with self.subTest(kind=kind, problems=problems), self.assertRaises(PlanError) as ctx:
+        self._plan_onto_dst_leaves(dst_leaves)
+      self.assertEqual((ctx.exception.kind, ctx.exception.problems), (kind, problems))
+    # A destination leaf without a dtype accepts whatever dtype the plan produces.
+    untyped = self._plan_onto_dst_leaves({"hf.a": LeafSpec((3, 4), None), "hf.b": ok})
+    self.assertEqual(untyped.targets["hf.a"].dtype, np.dtype(np.float32))
+
+  def test_dst_leaves_named_sharding_must_fit_rank_and_divide_shape(self):
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]).reshape(1), ("tp",))
+    spec = jax.sharding.PartitionSpec
+    # Force an indivisible 2-way axis on a 1-device mesh by mocking mesh.shape.
+    fake_mesh = mock.MagicMock()
+    fake_mesh.shape = {"tp": 2}
+    bad_ns = mock.MagicMock(spec=jax.sharding.NamedSharding)
+    bad_ns.mesh = fake_mesh
+    bad_ns.spec = spec("tp", None)
+    # JAX rejects a spec longer than the tensor rank even when the extra entries are None.
+    long_ns = jax.sharding.NamedSharding(mesh, spec("tp", None, None))
+    bad_calls = [
+        (bad_ns, "'hf.a': shape (3, 4) dim 0 not divisible by ('tp',) (2)"),
+        (long_ns, "'hf.a': sharding spec rank 3 exceeds tensor rank 2"),
+    ]
+    for sharding, problem in bad_calls:
+      with self.subTest(problem=problem), self.assertRaises(PlanError) as ctx:
+        self._plan_onto_dst_leaves({"hf.a": _leaf((3, 4), sharding=sharding), "hf.b": _leaf((3, 4))})
+      self.assertEqual((ctx.exception.kind, ctx.exception.problems), ("sharding_indivisible", (problem,)))
+    # A real NamedSharding that fits passes and propagates onto Plan.targets.
+    ok_ns = jax.sharding.NamedSharding(mesh, spec("tp", None))
+    plan = self._plan_onto_dst_leaves({"hf.a": _leaf((3, 4), sharding=ok_ns), "hf.b": _leaf((3, 4))})
+    self.assertEqual(plan.targets["hf.a"].sharding, ok_ns)
+
   def _stacked_plan(self, axis, *, extra_targets=(), src_policy=None, dst_policy=None):
     """Plans three (4, 6) HF layers stacked into `mt.s` (and `extra_targets`) as one `scanned_target_host` group."""
     keys = ("mt.l0", "mt.l1", "mt.l2")
