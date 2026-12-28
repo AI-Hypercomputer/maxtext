@@ -1363,6 +1363,118 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.assertIsNone(t._compiled_fwd_only_signature)
     self.assertEmpty(t._metrics_recorder.get_metrics_history(clear_cache=False))
 
+  def test_restore_checkpoint_drains_pending_save_and_throttler_in_order(self):
+    t = maxtext_engine.MaxTextTrainingEngine(self.setup_config(enable_checkpointing=True))
+    mock_orbax_mgr = self._mock_orbax_manager(t, latest_step=10)
+    self._mock_saved_checkpoint(mock_orbax_mgr)
+    dummy_model = DummyNNXModel()
+    dummy_opt = nnx.Optimizer(dummy_model, optax.sgd(0.01), wrt=nnx.Param)
+    load_return = {
+        "model_params": nnx.state(dummy_model),
+        "optimizer_state": nnx.state(dummy_opt, nnx.optimizer.OptState),
+    }
+
+    events: list[str] = []
+    mock_orbax_mgr.wait.side_effect = lambda: events.append("wait")
+    orig_get_latest = t._checkpoint_manager.get_latest_step
+    orig_throttler_wait = t._throttler.wait_for_all
+    orig_settle = t._settle_state
+
+    def _get_latest():
+      events.append("get_latest_step")
+      return orig_get_latest()
+
+    def _throttler_wait():
+      events.append("throttler_wait")
+      return orig_throttler_wait()
+
+    def _settle():
+      events.append("settle_state")
+      return orig_settle()
+
+    def _load(*args, **kwargs):
+      del args, kwargs
+      events.append("load_checkpointables")
+      return load_return
+
+    mock_orbax_mgr.load_checkpointables.side_effect = _load
+    t._throttler.add_computation(computation=jnp.array(1.0), metrics=None)
+
+    with (
+        mock.patch.object(t._checkpoint_manager, "get_latest_step", side_effect=_get_latest),
+        mock.patch.object(t._throttler, "wait_for_all", side_effect=_throttler_wait),
+        mock.patch.object(t, "_settle_state", side_effect=_settle),
+    ):
+      t.restore_checkpoint()
+
+    self.assertEqual(mock_orbax_mgr.wait.call_count, 1)
+    self.assertEqual(
+        events[:5],
+        ["wait", "get_latest_step", "throttler_wait", "settle_state", "load_checkpointables"],
+    )
+    self.assertTrue(t._throttler._inflight_queue.empty())
+
+    # Direct CheckpointManager.restore_checkpoint drains any pending async save once before resolving.
+    events.clear()
+    mock_orbax_mgr.wait.reset_mock()
+    with mock.patch.object(t._checkpoint_manager, "get_latest_step", side_effect=_get_latest):
+      restored_step, _ = t._checkpoint_manager.restore_checkpoint(
+          checkpointing.CheckpointState(model=t.model, optimizer=t.optimizer)
+      )
+    self.assertEqual(restored_step, 10)
+    self.assertEqual(mock_orbax_mgr.wait.call_count, 1)
+    self.assertEqual(events, ["wait", "get_latest_step", "load_checkpointables"])
+
+  def test_restore_checkpoint_clears_staged_state_only_on_success(self):
+    sentinel_meta = [mock.MagicMock()]
+
+    def _prime(engine):
+      engine._last_staged_step = 5
+      engine._last_staged_delta_key = (11, 10)
+      engine._staged_metadata = sentinel_meta
+      engine._throttler.add_computation(computation=jnp.array(1.0), metrics=None)
+
+    # Disabled checkpointing: no-op preserves staged state and skips throttler drain.
+    disabled = maxtext_engine.MaxTextTrainingEngine(self.mock_config)
+    _prime(disabled)
+    self.assertIsNone(disabled.restore_checkpoint())
+    self.assertEqual(disabled._last_staged_step, 5)
+    self.assertEqual(disabled._last_staged_delta_key, (11, 10))
+    self.assertIs(disabled._staged_metadata, sentinel_meta)
+    self.assertEqual(disabled._throttler._inflight_queue.qsize(), 1)
+
+    # Enabled with no checkpoint on disk: no-op preserves staged state and skips throttler drain.
+    empty = maxtext_engine.MaxTextTrainingEngine(self.setup_config(enable_checkpointing=True))
+    _ = self._mock_orbax_manager(empty, latest_step=None)
+    _prime(empty)
+    self.assertIsNone(empty.restore_checkpoint())
+    self.assertEqual(empty._last_staged_step, 5)
+    self.assertEqual(empty._last_staged_delta_key, (11, 10))
+    self.assertIs(empty._staged_metadata, sentinel_meta)
+    self.assertEqual(empty._throttler._inflight_queue.qsize(), 1)
+
+    # Restore failure preserves staged state; subsequent success clears it.
+    t = maxtext_engine.MaxTextTrainingEngine(self.setup_config(enable_checkpointing=True))
+    mock_orbax_mgr = self._mock_orbax_manager(t, latest_step=5)
+    self._mock_saved_checkpoint(mock_orbax_mgr)
+    mock_orbax_mgr.load_checkpointables.side_effect = OSError("corrupt shard")
+    _prime(t)
+    with self.assertRaisesRegex(checkpointing.CheckpointRestoreError, "corrupt shard"):
+      t.restore_checkpoint(step=5)
+    self.assertEqual(t._last_staged_step, 5)
+    self.assertEqual(t._last_staged_delta_key, (11, 10))
+    self.assertIs(t._staged_metadata, sentinel_meta)
+
+    mock_orbax_mgr.load_checkpointables.side_effect = None
+    mock_orbax_mgr.load_checkpointables.return_value = {
+        "model_params": nnx.state(t.model),
+        "optimizer_state": nnx.state(t.optimizer, nnx.optimizer.OptState),
+    }
+    t.restore_checkpoint(step=5)
+    self.assertIsNone(t._last_staged_step)
+    self.assertIsNone(t._last_staged_delta_key)
+    self.assertIsNone(t._staged_metadata)
+
   def test_save_restore_metadata_is_a_black_box(self):
     """Falsy orchestrator metadata (`{}`, `0`) round-trips as given instead of becoming None."""
     for metadata in ({}, 0, {"step": 3, "nested": {"k": [1, 2]}}):

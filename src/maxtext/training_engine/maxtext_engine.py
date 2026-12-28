@@ -1556,16 +1556,21 @@ class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):  # pylint: disable=abst
     """
     if not self._checkpoint_dir():
       return None
+    # Finalize any in-flight async save before resolving latest step or reading disk.
+    self._checkpoint_manager.wait_until_finished()
     if step is None:
       step = self._checkpoint_manager.get_latest_step()
     if step is None:
       return None
 
+    # Drain in-flight device computations before mutating model and optimizer in place.
+    self._throttler.wait_for_all()
     # Settle the state before restoring so Orbax sees target mesh/Zero-1/host-offload shardings.
     self._settle_state()
     restored_step, restored_metadata = self._checkpoint_manager.restore_checkpoint(
         checkpoint_state=checkpointing.CheckpointState(model=self.model, optimizer=self.optimizer),
         step=step,
+        wait_for_pending_save=False,
     )
     if restored_step is None:
       return None
@@ -1583,6 +1588,8 @@ class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):  # pylint: disable=abst
     # checkpoint is at a step boundary, so the restored step starts with nothing accumulated.
     self._metrics_recorder.cleanup()
     self.reset_accumulation()
+    # Invalidate cached staging so prepare_weight_sync() re-stages the restored weights.
+    self._clear_staged_state()
     if restored_metadata and "additional_metadata" in restored_metadata:
       return restored_metadata["additional_metadata"]
     return {"step": restored_step}

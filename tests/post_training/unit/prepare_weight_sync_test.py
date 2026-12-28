@@ -872,6 +872,49 @@ class PrepareWeightSyncTest(unittest.TestCase):
     self.assertEqual(reused_meta[0].d2h_s, 0.0)
     self.assertAlmostEqual(first_meta[0].d2h_s, 0.025, places=9)
 
+  def test_restore_checkpoint_invalidates_reused_staging_at_same_step(self):
+    self.engine._config = pyconfig.initialize(
+        [None, get_test_config_path()],
+        run_name="test_prepare_weight_sync_restore",
+        scan_layers=False,
+        num_decoder_layers=2,
+        param_scan_axis=1,
+        inhomogeneous_layer_cycle_interval=1,
+        weight_sync_debug=False,
+        enable_checkpointing=True,
+        checkpoint_dir="/tmp/ckpt",
+    )
+    self.engine._train_step = 1
+    self.engine._model = mock.MagicMock()
+    self.engine._optimizer = mock.MagicMock()
+    self.engine._compiled = False
+    self.engine._compiled_fwd_only = None
+    self.engine._compiled_fwd_only_signature = None
+    self.engine._metrics_recorder = mock.MagicMock()
+    self.engine._settle_state = mock.MagicMock()
+    self.engine._invalidate_pure_state = mock.MagicMock()
+    self.engine.reset_accumulation = mock.MagicMock()
+    self.engine._checkpoint_manager.restore_checkpoint.return_value = (1, {"additional_metadata": {"step": 1}})
+
+    mock_sync = self._make_mock_sync()
+    self.engine._weight_converter.convert.return_value = {"p0": 0}
+
+    with _patch_raiden_synchronizer(side_effect=lambda **kwargs: mock_sync):
+      self.engine.prepare_weight_sync()
+      # Second call at step 1 without restore hits reuse_staged.
+      self.engine.prepare_weight_sync()
+      self.assertEqual(mock_sync.bind.call_count, 1)
+      self.assertEqual(mock_sync.d2h.call_count, 1)
+
+      restored = self.engine.restore_checkpoint(step=1)
+      self.assertEqual(restored, {"step": 1})
+
+      # After restore at the same step, prepare_weight_sync must re-stage instead of reusing.
+      self.engine.prepare_weight_sync()
+      self.assertEqual(mock_sync.bind.call_count, 2)
+      self.assertEqual(mock_sync.d2h.call_count, 2)
+      self.assertEqual(mock_sync.release_buffers.call_count, 1)
+
 
 if __name__ == "__main__":
   absltest.main()

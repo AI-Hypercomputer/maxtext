@@ -393,12 +393,15 @@ class CheckpointManager:
       self,
       checkpoint_state: CheckpointState,
       step: int | None = None,
+      *,
+      wait_for_pending_save: bool = True,
   ) -> tuple[int | None, Any]:
     """Restores items from the checkpoint at the given step into `checkpoint_state`.
 
     Args:
       checkpoint_state: CheckpointState object containing model and optimizer, mutated in place.
       step: Optional step index to restore from.
+      wait_for_pending_save: Whether to drain any in-flight async save before resolving or loading.
 
     Returns:
       A tuple of (step, custom metadata), or (None, None) when checkpointing is disabled or no
@@ -411,6 +414,10 @@ class CheckpointManager:
     if self._checkpoint_manager is None:
       logging.info("Checkpointing is disabled, skipping restore.")
       return None, None
+
+    if wait_for_pending_save:
+      # Finalize any in-flight async save before querying latest step or reading disk.
+      self.wait_until_finished()
 
     if step is None:
       step = self.get_latest_step()

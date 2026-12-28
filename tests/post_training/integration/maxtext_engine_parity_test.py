@@ -39,6 +39,7 @@ the time pytest imports this module, so pytest collects `TrainSubprocessTest`, w
 file once per suite in a child process with the flag set.
 """
 
+import asyncio
 import collections
 import contextlib
 import dataclasses
@@ -735,15 +736,33 @@ class TunixPathTest(_MULTI_DEVICE_BASE):
   orchestrator's `payload_builder.create_trainer_payloads` -> `PaddedBatchAssembler.feed`.
   """
 
-  def _worker(self):
+  def _worker(
+      self,
+      *,
+      base_output_directory: str | None = None,
+      checkpoint_save_interval_steps: int | None = None,
+      extra_flags: tuple[str, ...] = (),
+  ):
     """A `TrainerWorker` around the engine, built exactly as `run_trainer_node.py` builds it."""
     # pylint: disable=import-outside-toplevel
     from tunix.rl.infra.worker import trainer_worker
     from tunix.utils import maxtext_utils as tunix_maxtext_utils
 
-    supports_extra_flags = "extra_flags" in inspect.signature(tunix_maxtext_utils.build_maxtext_config).parameters
-    extra_kwargs = {"extra_flags": tuple(_TUNIX_EXTRA_FLAGS.split())} if supports_extra_flags else {}
-    env_patch = {} if supports_extra_flags else {"MAXTEXT_EXTRA_FLAGS": _TUNIX_EXTRA_FLAGS}
+    sig_params = inspect.signature(tunix_maxtext_utils.build_maxtext_config).parameters
+    all_extra_flags = list(_TUNIX_EXTRA_FLAGS.split()) + list(extra_flags)
+    build_kwargs: dict[str, Any] = {}
+    if checkpoint_save_interval_steps is not None:
+      if "checkpoint_save_interval_steps" in sig_params:
+        build_kwargs["checkpoint_save_interval_steps"] = checkpoint_save_interval_steps
+      elif checkpoint_save_interval_steps > 0:
+        all_extra_flags.extend(["enable_checkpointing=True", f"checkpoint_period={checkpoint_save_interval_steps}"])
+      else:
+        all_extra_flags.append("enable_checkpointing=False")
+    if "extra_flags" in sig_params:
+      build_kwargs["extra_flags"] = tuple(all_extra_flags)
+      env_patch = {}
+    else:
+      env_patch = {"MAXTEXT_EXTRA_FLAGS": " ".join(all_extra_flags)}
     with mock.patch.dict(os.environ, env_patch):
       config = tunix_maxtext_utils.build_maxtext_config(
           model_name="qwen3-0.6b",
@@ -756,9 +775,9 @@ class TunixPathTest(_MULTI_DEVICE_BASE):
           # Large enough to move bf16 weights, which the live-weights check below relies on: at
           # Tunix's 1e-5 default an Adam step on bf16 weights mostly rounds back to the same value.
           learning_rate=1e-2,
-          base_output_directory=self.create_tempdir().full_path,
+          base_output_directory=base_output_directory or self.create_tempdir().full_path,
           gradient_accumulation_steps=_MINI_BATCH * _NUM_GENERATIONS // _MICRO_BATCH,
-          **extra_kwargs,
+          **build_kwargs,
       )
     self.assertEqual(config.vocab_size, 32, "Tunix extra-flag overrides did not apply to build_maxtext_config")
     mesh = tunix_maxtext_utils.create_maxtext_mesh(config)
@@ -825,7 +844,7 @@ class TunixPathTest(_MULTI_DEVICE_BASE):
 
   def _logps(self, worker, payload):
     """Scores `payload`'s tokens through `TrainerWorker.per_token_logps`, as the orchestrator does."""
-    # pylint: disable-next=import-outside-toplevel
+    # pylint: disable-next=g-import-not-at-top,import-outside-toplevel
     from tunix.rl.common import datatypes
 
     response = worker.per_token_logps(
@@ -840,14 +859,24 @@ class TunixPathTest(_MULTI_DEVICE_BASE):
     )
     return np.asarray(response.per_token_logps)
 
-  def _configured_worker(self):
+  def _configured_worker(
+      self,
+      *,
+      base_output_directory: str | None = None,
+      checkpoint_save_interval_steps: int | None = None,
+      extra_flags: tuple[str, ...] = (),
+  ):
     """A worker configured as `DistributedRLEngine.configure_worker` leaves it, plus its batches."""
     # pylint: disable=import-outside-toplevel
     from tunix.rl.algo import algo_core
     from tunix.rl.algo import function_registry
 
     self.assertEqual(flax_spmd.get_logical_axis_rules(), (), "the test itself must not bind rules")
-    worker, config = self._worker()
+    worker, config = self._worker(
+        base_output_directory=base_output_directory,
+        checkpoint_save_interval_steps=checkpoint_save_interval_steps,
+        extra_flags=extra_flags,
+    )
     self.addCleanup(worker.stop)
     # `initialize` is what runs the trainer factory.
     worker.initialize()
@@ -891,7 +920,7 @@ class TunixPathTest(_MULTI_DEVICE_BASE):
     return unbound.total(), bound.total()
 
   def test_grpo_train_and_score_logps(self):
-    # pylint: disable-next=import-outside-toplevel
+    # pylint: disable-next=g-import-not-at-top,import-outside-toplevel
     from tunix.rl.common import datatypes
 
     worker, engine, batches = self._configured_worker()
@@ -948,6 +977,174 @@ class TunixPathTest(_MULTI_DEVICE_BASE):
         unbound_reads_without_rules=unbound_reads_without_rules,
         unbound_reads_with_rules=unbound_reads_with_rules,
     )
+
+  def _run_train_step(self, worker, engine, batches):
+    """Runs one gradient-accumulated update step on `worker` and returns `(train_step, metrics)`."""
+    # pylint: disable-next=g-import-not-at-top,import-outside-toplevel
+    from tunix.rl.common import datatypes
+
+    for batch in batches:
+      worker.fwd_bwd(datatypes.TrainRequest(payload=batch.payload))
+    update_out = worker.update()
+    if isinstance(update_out, tuple):
+      return update_out
+    return update_out, engine.get_metrics()
+
+  def _assert_dispatch_window_restores(self, metadata, *, expected_committed, expected_skipped, next_batch):
+    """Verifies `DispatchWindow.restore_checkpoint_metadata` when available in installed Tunix."""
+    try:
+      # pylint: disable-next=g-import-not-at-top,import-outside-toplevel
+      from tunix.rl.common import dispatch_window
+    except ImportError:
+      return
+    window = dispatch_window.DispatchWindow(
+        max_staleness=1,
+        next_batch_fn=lambda: next_batch,
+        full_batch_size=_MINI_BATCH,
+        out_of_order_resume=True,
+    )
+    self.assertTrue(window.restore_checkpoint_metadata(metadata))
+    self.assertEqual(window.committed_prompt_ids, expected_committed)
+    self.assertEqual(window.skipped_prompt_ids, expected_skipped)
+
+  def _resume_latest_on_worker(self, worker_c, expected_meta):
+    """Restores the latest checkpoint via `DistributedRLEngine`, or directly on older Tunix pins."""
+    try:
+      # pylint: disable=g-import-not-at-top,import-outside-toplevel
+      from tunix.rl.common import datatypes
+      from tunix.rl.infra.orchestrator import distributed_rl_engine
+      from tunix.rl.infra.orchestrator import worker_registry
+      from tunix.rl.infra.worker import remote_execution
+      # pylint: enable=g-import-not-at-top,import-outside-toplevel
+    except ImportError:
+      datatypes = None
+
+    if datatypes is None:
+      restored_meta = worker_c.restore_checkpoint()
+      self.assertEqual(restored_meta, expected_meta)
+      return
+
+    registry = worker_registry.WorkerRegistry()
+    handle = remote_execution.InProcessActorHandle(remote_execution.InProcessRemoteExecutionServer(worker_c))
+    registry.register_handle("trainer-c", [datatypes.Role.ACTOR], handle)
+    self.assertTrue(
+        registry.set_status(
+            "trainer-c",
+            worker_registry.AdmissionStatus.ACTIVE,
+            expected_handle=handle,
+            expected_status=worker_registry.AdmissionStatus.REGISTERED,
+        )
+    )
+
+    async def _run_resume():
+      rl_engine = distributed_rl_engine.DistributedRLEngine(registry=registry)
+      try:
+        restored_step = await rl_engine.resume_from_checkpoint(role=datatypes.Role.ACTOR)
+        return restored_step, rl_engine._policy_version, rl_engine.restored_checkpoint_metadata  # pylint: disable=protected-access
+      finally:
+        await rl_engine.close()
+        await handle.close()
+
+    restored_step, policy_version, restored_meta = asyncio.run(_run_resume())
+    self.assertEqual(restored_step, expected_meta["global_step"])
+    self.assertEqual(policy_version, expected_meta["policy_version"])
+    self.assertEqual(restored_meta, expected_meta)
+    self._assert_dispatch_window_restores(
+        restored_meta,
+        expected_committed=set(expected_meta["committed_prompt_ids"]),
+        expected_skipped=set(expected_meta["skipped_prompt_ids"]),
+        next_batch=restored_step,
+    )
+
+  def test_grpo_checkpoint_save_and_resume(self):
+    """Verifies explicit-step and latest-step checkpoint resume across Tunix TrainerWorker restarts."""
+    output_dir = self.create_tempdir().full_path
+    ckpt_flags = ("async_checkpointing=false", "save_checkpoint_on_completion=false")
+
+    # Worker A: uninterrupted 2-step reference run saving RLProgram-shaped metadata at steps 1 and 2.
+    worker_a, engine_a, batches = self._configured_worker(
+        base_output_directory=output_dir,
+        checkpoint_save_interval_steps=1,
+        extra_flags=ckpt_flags,
+    )
+    payload = batches[0].payload
+    step1_meta = {
+        "step": 1,
+        "global_step": 1,
+        "policy_version": 1,
+        "num_rollouts": _MINI_BATCH * _NUM_GENERATIONS,
+        "num_microbatches": len(batches),
+        "committed_prompt_ids": ["p0", "p1"],
+        "skipped_prompt_ids": ["p_drop"],
+        "resume_skip_count": 0,
+    }
+    # Distinct policy_version != step verifies the off-policy resume branch rather than fallback.
+    step2_meta = {
+        "step": 2,
+        "global_step": 2,
+        "policy_version": 5,
+        "num_rollouts": _MINI_BATCH * _NUM_GENERATIONS,
+        "num_microbatches": len(batches),
+        "committed_prompt_ids": ["p0", "p1", "p2", "p3"],
+        "skipped_prompt_ids": ["p_drop"],
+        "resume_skip_count": 0,
+    }
+    try:
+      step1, _ = self._run_train_step(worker_a, engine_a, batches)
+      self.assertEqual(step1, 1)
+      step1_params = _flat_params(engine_a.model)
+      worker_a.save_checkpoint(metadata=step1_meta)
+
+      step2, _ = self._run_train_step(worker_a, engine_a, batches)
+      self.assertEqual(step2, 2)
+      step2_params = _flat_params(engine_a.model)
+      self.assertGreater(_max_diff(step2_params, step1_params)[0], 0.0)
+      step2_logps = self._logps(worker_a, payload)
+      worker_a.save_checkpoint(metadata=step2_meta)
+    finally:
+      worker_a.stop()
+
+    # Worker B: fresh init must not auto-restore; explicit step=1 restore must match uninterrupted step 2.
+    worker_b, engine_b, _ = self._configured_worker(
+        base_output_directory=output_dir,
+        checkpoint_save_interval_steps=1,
+        extra_flags=ckpt_flags,
+    )
+    try:
+      self.assertEqual(engine_b.train_step, 0)
+      self.assertGreater(_max_diff(_flat_params(engine_b.model), step1_params)[0], 0.0)
+
+      restored_step1_meta = worker_b.restore_checkpoint(step=1)
+      self.assertEqual(restored_step1_meta, step1_meta)
+      self.assertEqual(engine_b.train_step, 1)
+      self.assertEqual(_max_diff(_flat_params(engine_b.model), step1_params)[0], 0.0)
+      self._assert_dispatch_window_restores(
+          restored_step1_meta,
+          expected_committed={"p0", "p1"},
+          expected_skipped={"p_drop"},
+          next_batch=1,
+      )
+
+      resumed_step2, _ = self._run_train_step(worker_b, engine_b, batches)
+      self.assertEqual(resumed_step2, 2)
+      self.assertLessEqual(_max_diff(_flat_params(engine_b.model), step2_params)[0], 1e-5)
+      np.testing.assert_allclose(self._logps(worker_b, payload), step2_logps, rtol=1e-5, atol=1e-5)
+    finally:
+      worker_b.stop()
+
+    # Worker C: latest restore (step=None) through DistributedRLEngine.resume_from_checkpoint().
+    worker_c, engine_c, _ = self._configured_worker(
+        base_output_directory=output_dir,
+        checkpoint_save_interval_steps=1,
+        extra_flags=ckpt_flags,
+    )
+    try:
+      self.assertEqual(engine_c.train_step, 0)
+      self._resume_latest_on_worker(worker_c, step2_meta)
+      self.assertEqual(engine_c.train_step, 2)
+      self.assertEqual(_max_diff(_flat_params(engine_c.model), step2_params)[0], 0.0)
+    finally:
+      worker_c.stop()
 
 
 # ---------------------------------------------------------------------------------------
