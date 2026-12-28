@@ -129,11 +129,12 @@ suite_id_for_file(file_name, flavor) -> tuple[str, str | None]
 parse_junit_xml(data, file_name="<junit xml>") -> SuiteResult
 merge_suite_results(results) -> SuiteResult | None
 parse_artifact_zip(data, flavor, artifact_name="<artifact>") -> dict[str, SuiteResult]
+parse_merged_artifact_zip(data, artifact_name="<merged artifact>") -> dict[tuple[str, int], dict[str, SuiteResult]]
 
 # Through the client
 list_test_artifacts(client, run_id) -> list[ArtifactRef]
 read_artifact_suites(client, ref) -> dict[str, SuiteResult]
-read_run_tests(client, run_id, flavors=None, source=None) -> RunTests
+read_run_tests(client, run_id, flavors=None, source=None) -> RunTests  # prefers merged-test-results-<run_id> when present
 
 # Where read_run_tests gets each zip: source.fetch(run_id, ref, max_bytes, run_bound) -> bytes | None
 class ArtifactSource(Protocol)

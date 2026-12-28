@@ -356,5 +356,161 @@ class MissingReasonTest(InboxTestCase):
     self.assertEqual(junit.REASON_NOT_IN_INBOX, "not_in_inbox")
 
 
+def merged_listing_entry(
+    data: bytes,
+    artifact_id: int = 999,
+    digest: str | None = "auto",
+    size: int | None = None,
+    expired: bool = False,
+) -> dict[str, Any]:
+  """Builds one artifacts-endpoint entry for `merged-test-results-<RUN_ID>`."""
+  entry: dict[str, Any] = {
+      "name": f"merged-test-results-{RUN_ID}",
+      "id": artifact_id,
+      "expired": expired,
+      "size_in_bytes": len(data) if size is None else size,
+      "archive_download_url": f"https://api.github.com/repos/o/r/actions/artifacts/{artifact_id}/zip",
+  }
+  if digest == "auto":
+    entry["digest"] = f"sha256:{sha256(data)}"
+  elif digest is not None:
+    entry["digest"] = digest
+  return entry
+
+
+class MergedZipInboxTest(InboxTestCase):
+  """Reads one `merged-test-results-<run_id>` zip when present, falling back to per-worker zips otherwise."""
+
+  def test_reads_all_flavors_workers_and_nested_suites_from_one_merged_zip(self):
+    merged = zip_of(
+        {
+            "test-results-tpu-unit-1of2.xml": junit_xml(1.5, 2.5),
+            "test-results-tpu-unit-2of2.xml": junit_xml(4.0, failed=True),
+            "test-results-cpu-unit-1of1.xml": junit_xml(0.5),
+            "test-results-decoupled-1of1.xml": junit_xml(0.25),
+            "notes.xml": junit_xml(99.0),  # Unknown XML filename is ignored.
+        }
+    )
+    self.put(merged)
+
+    run = self.read(
+        merged_listing_entry(merged),
+        listing_entry(1, b"w1", flavor="tpu-unit"),
+        listing_entry(2, b"w2", flavor="tpu-unit"),
+        listing_entry(1, b"c1", flavor="cpu-unit"),
+        flavors=["tpu-unit", "cpu-unit"],
+    )
+
+    tpu = run.result_for("tpu-unit")
+    self.assertIsNotNone(tpu)
+    assert tpu is not None
+    self.assertEqual((tpu.collected, tpu.failed), (3, 1))
+    self.assertEqual(sorted(run.suites["tpu-unit"].per_worker), [1, 2])
+    self.assertEqual([t.worker for t in tpu.tests], [1, 1, 2])
+    self.assertFalse(run.suites["tpu-unit"].is_partial)
+
+    cpu = run.result_for("cpu-unit")
+    dec = run.result_for("decoupled")
+    self.assertIsNotNone(cpu)
+    self.assertIsNotNone(dec)
+    assert cpu is not None and dec is not None
+    self.assertEqual(cpu.collected, 1)
+    self.assertEqual(dec.collected, 1)
+    self.assertEqual((self.inbox.zips_read, self.inbox.zips_missing, self.inbox.files_unmatched), (1, 0, 0))
+
+  def test_worker_absent_from_merged_zip_is_marked_empty_or_expired(self):
+    merged = zip_of({"test-results-tpu-unit-1of3.xml": junit_xml(1.0)})
+    self.put(merged)
+    expired_w3 = dict(listing_entry(3, b"old"), expired=True)
+
+    run = self.read(
+        merged_listing_entry(merged),
+        listing_entry(1, b"w1"),
+        listing_entry(2, b"w2"),
+        expired_w3,
+    )
+
+    self.assertTrue(run.suites[FLAVOR].is_partial)
+    self.assertEqual(
+        run.suites[FLAVOR].missing_workers,
+        {2: junit.REASON_UPLOAD_EMPTY, 3: junit.REASON_ARTIFACT_EXPIRED},
+    )
+
+  def test_forged_merged_zip_is_rejected_and_falls_back_to_missing(self):
+    real = zip_of({"test-results-tpu-unit-1of1.xml": junit_xml(1.0)})
+    forged = zip_of({"test-results-tpu-unit-1of1.xml": junit_xml(999.0)})
+    self.put(forged, name=f"{sha256(real)}.zip")
+
+    run = self.read(merged_listing_entry(real), listing_entry(1, b"w1"))
+
+    self.assertIsNone(run.result_for(FLAVOR))
+    self.assertEqual(run.reason_for(FLAVOR), junit.REASON_NOT_IN_INBOX)
+    self.assertEqual((self.inbox.zips_read, self.inbox.zips_missing, self.inbox.files_unmatched), (0, 1, 1))
+
+  def test_falls_back_to_per_worker_zips_without_false_missing_count(self):
+    w1 = zip_of({"results.xml": junit_xml(2.0)})
+    w2 = zip_of({"results.xml": junit_xml(3.0)})
+    self.put(w1)
+    self.put(w2)
+
+    run = self.read(
+        merged_listing_entry(b"merged-not-in-inbox"),
+        listing_entry(1, w1),
+        listing_entry(2, w2),
+    )
+
+    result = run.result_for(FLAVOR)
+    self.assertIsNotNone(result)
+    assert result is not None
+    self.assertEqual(result.collected, 2)
+    self.assertEqual((self.inbox.zips_read, self.inbox.zips_missing, self.inbox.files_unmatched), (2, 0, 0))
+
+  def test_only_merged_listed_and_missing_marks_not_in_inbox(self):
+    run = self.read(merged_listing_entry(b"absent"))
+
+    self.assertIsNone(run.result_for(FLAVOR))
+    self.assertEqual(run.reason_for(FLAVOR), junit.REASON_NOT_IN_INBOX)
+    self.assertEqual((self.inbox.zips_read, self.inbox.zips_missing), (0, 1))
+
+  def test_merged_zip_enforces_size_and_xml_limits(self):
+    merged = zip_of({"test-results-tpu-unit-1of1.xml": junit_xml(*([1.0] * 50))})
+    self.put(merged)
+
+    self.set_limits(MAX_ARTIFACT_BYTES=len(merged) - 1)
+    with self.assertRaisesRegex(junit.JUnitError, r"merged-test-results-\d+: the zip is .* so it was not read"):
+      self.read(merged_listing_entry(merged))
+
+    self.set_limits(MAX_ARTIFACT_BYTES=len(merged) + 100, MAX_XML_BYTES=1000)
+    with self.assertRaisesRegex(junit.JUnitError, r"unpacks to .* the limit for one XML file is 1,000"):
+      self.read(merged_listing_entry(merged))
+
+  def test_github_downloads_prefers_single_merged_zip(self):
+    merged = zip_of({"test-results-tpu-unit-1of2.xml": junit_xml(1.0), "test-results-tpu-unit-2of2.xml": junit_xml(2.0)})
+    downloaded: list[str] = []
+
+    class FakeClient:
+      """Fake GitHub client recording which artifact URLs are downloaded."""
+
+      def paginate(self, path: str, key: str, *, max_items: int | None = None, **params: object) -> list:
+        del path, key, max_items, params
+        return [
+            merged_listing_entry(merged, artifact_id=999),
+            listing_entry(1, b"w1"),
+            listing_entry(2, b"w2"),
+        ]
+
+      def get_bytes(self, url: str, *, max_bytes: int | None = None) -> bytes:
+        del max_bytes
+        downloaded.append(url)
+        return merged
+
+    run = junit.read_run_tests(FakeClient(), RUN_ID, flavors=[FLAVOR])
+    result = run.result_for(FLAVOR)
+    self.assertIsNotNone(result)
+    assert result is not None
+    self.assertEqual(result.collected, 2)
+    self.assertEqual(downloaded, ["https://api.github.com/repos/o/r/actions/artifacts/999/zip"])
+
+
 if __name__ == "__main__":
   unittest.main()

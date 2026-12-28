@@ -28,6 +28,10 @@ from xml.etree import ElementTree
 
 # Artifact naming, e.g. test-results-cpu-post-training-unit-3-33468578834
 ARTIFACT_PREFIX = "test-results-"
+# Single merged artifact uploaded by track_performance.yml, e.g. merged-test-results-33468578834
+MERGED_ARTIFACT_PREFIX = "merged-test-results-"
+# Per-worker XML filename inside a merged artifact, e.g. test-results-cpu-unit-1of4.xml or test-results-cpu-unit-1.xml
+_SHARD_XML = re.compile(r"^test-results-(.+)-(\d+)(?:of\d+)?\.xml$", re.IGNORECASE)
 
 # The flavors ci_pipeline.yml can run on a pull request. tpu7x flavors only run when the
 # trigger is not pull_request, so they are not in the default ask list; read_run_tests still
@@ -148,6 +152,43 @@ class ArtifactRef:
         expires_at=payload.get("expires_at"),
         digest=_sha256_hex(payload.get("digest")),
     )
+
+
+@dataclass
+class MergedArtifactRef:
+  """One `merged-test-results-<run_id>` artifact containing all shard XMLs of a workflow run."""
+
+  name: str
+  artifact_id: int
+  expired: bool
+  size_in_bytes: int
+  download_url: str
+  run_id: int
+  created_at: str | None = None
+  expires_at: str | None = None
+  # The SHA-256 of the zip as lowercase hex, from the listing's `sha256:<hex>`; None when absent or malformed.
+  digest: str | None = None
+
+  @classmethod
+  def from_api(cls, payload: dict, run_id: int) -> MergedArtifactRef | None:
+    """Builds a merged-artifact reference when `payload` names `merged-test-results-<run_id>`."""
+    name = str(payload.get("name", ""))
+    if name != f"{MERGED_ARTIFACT_PREFIX}{run_id}":
+      return None
+    return cls(
+        name=name,
+        artifact_id=int(payload.get("id", 0)),
+        expired=bool(payload.get("expired", False)),
+        size_in_bytes=int(payload.get("size_in_bytes", 0)),
+        download_url=str(payload.get("archive_download_url", "")),
+        run_id=run_id,
+        created_at=payload.get("created_at"),
+        expires_at=payload.get("expires_at"),
+        digest=_sha256_hex(payload.get("digest")),
+    )
+
+
+ZipRef = ArtifactRef | MergedArtifactRef
 
 
 @dataclass
@@ -537,8 +578,68 @@ def parse_artifact_zip(data: bytes, flavor: str, artifact_name: str = "<artifact
   return _parse_zip(data, flavor, artifact_name, None)[0]
 
 
-def list_test_artifacts(client: GitHubClientLike, run_id: int) -> list[ArtifactRef]:
-  """Lists the `test-results-*` artifacts of a workflow run."""
+def _shard_for_merged_file(file_name: str) -> tuple[str, int, str] | None:
+  """Extracts `(parent_flavor, worker, suite_id)` from one XML path inside a merged test-results zip."""
+  base = file_name.rsplit("/", 1)[-1]
+  match = _SHARD_XML.fullmatch(base)
+  if match:
+    flavor = match.group(1)
+    worker = int(match.group(2))
+    if not flavor or worker <= 0:
+      return None
+    suite_id, parent = suite_id_for_file(file_name, flavor)
+    return parent or flavor, worker, suite_id
+  # Nested suites uploaded without a shard suffix (e.g. `decoupled.xml` from cpu-unit worker 1).
+  suite_id, parent = suite_id_for_file(file_name, "")
+  if parent is not None:
+    return parent, 1, suite_id
+  return None
+
+
+def _parse_merged_zip(
+    data: bytes, artifact_name: str, run_xml_left: int | None
+) -> tuple[dict[tuple[str, int], dict[str, SuiteResult]], int]:
+  """Reads a `merged-test-results-<run_id>` zip, grouping JUnit files by `(parent_flavor, worker)` and `suite_id`."""
+  try:
+    archive = zipfile.ZipFile(io.BytesIO(data))
+  except Exception as exc:
+    raise JUnitError(f"{artifact_name}: not a readable zip ({_error_label(exc)}: {exc})") from exc
+
+  by_shard: dict[tuple[str, int], dict[str, list[SuiteResult]]] = {}
+  with archive:
+    members = sorted(n for n in archive.namelist() if n.lower().endswith(".xml") and not n.endswith("/"))
+    declared_bytes = _check_xml_sizes(archive, members, artifact_name, run_xml_left)
+    for member in members:
+      shard = _shard_for_merged_file(member)
+      if shard is None:
+        continue
+      parent_flavor, worker, suite_id = shard
+      raw = _read_member(archive, member, artifact_name)
+      by_shard.setdefault((parent_flavor, worker), {}).setdefault(suite_id, []).append(
+          parse_junit_xml(raw, file_name=member)
+      )
+
+  merged: dict[tuple[str, int], dict[str, SuiteResult]] = {}
+  for key, suite_parts in by_shard.items():
+    suite_results: dict[str, SuiteResult] = {}
+    for suite_id, parts in suite_parts.items():
+      result = merge_suite_results(parts)
+      if result is not None:
+        suite_results[suite_id] = result
+    if suite_results:
+      merged[key] = suite_results
+  return merged, declared_bytes
+
+
+def parse_merged_artifact_zip(
+    data: bytes, artifact_name: str = "<merged artifact>"
+) -> dict[tuple[str, int], dict[str, SuiteResult]]:
+  """Reads every shard JUnit file inside a `merged-test-results-<run_id>` zip."""
+  return _parse_merged_zip(data, artifact_name, None)[0]
+
+
+def _list_artifact_payloads(client: GitHubClientLike, run_id: int) -> list[dict]:
+  """Lists every artifact payload of a workflow run, capped at `MAX_RUN_ARTIFACTS`."""
   payloads = client.paginate(
       f"actions/runs/{run_id}/artifacts", "artifacts", per_page=100, max_items=MAX_RUN_ARTIFACTS + 1
   )
@@ -547,10 +648,32 @@ def list_test_artifacts(client: GitHubClientLike, run_id: int) -> list[ArtifactR
         f"run {run_id}: it lists more than {MAX_RUN_ARTIFACTS} artifacts, so none were downloaded "
         "(each download costs a request from the hourly budget that the whole repository shares)"
     )
-  refs: list[ArtifactRef] = []
+  validated: list[dict] = []
   for payload in payloads:
     if not isinstance(payload, dict):
       raise JUnitError(f"run {run_id}: artifacts endpoint returned a {type(payload).__name__}, expected an object")
+    validated.append(payload)
+  return validated
+
+
+def _find_merged_artifact(payloads: Iterable[dict], run_id: int) -> MergedArtifactRef | None:
+  """Picks the best `merged-test-results-<run_id>` entry (preferring non-expired entries with a digest)."""
+  candidates = [ref for payload in payloads if (ref := MergedArtifactRef.from_api(payload, run_id)) is not None]
+  if not candidates:
+    return None
+  for candidate in candidates:
+    if not candidate.expired and candidate.digest:
+      return candidate
+  for candidate in candidates:
+    if not candidate.expired:
+      return candidate
+  return candidates[0]
+
+
+def list_test_artifacts(client: GitHubClientLike, run_id: int) -> list[ArtifactRef]:
+  """Lists the `test-results-*` artifacts of a workflow run."""
+  refs: list[ArtifactRef] = []
+  for payload in _list_artifact_payloads(client, run_id):
     ref = ArtifactRef.from_api(payload)
     if ref is not None:
       refs.append(ref)
@@ -564,7 +687,7 @@ def _limit_text(max_bytes: int, run_bound: bool) -> str:
   return f"{max_bytes:,} bytes"
 
 
-def _refuse_listed_size(ref: ArtifactRef, max_bytes: int, limit: str, not_done: str) -> None:
+def _refuse_listed_size(ref: ZipRef, max_bytes: int, limit: str, not_done: str) -> None:
   """Refuses a zip that GitHub lists as bigger than `max_bytes`, before any of it is fetched."""
   if ref.size_in_bytes > max_bytes:
     raise JUnitError(
@@ -572,7 +695,7 @@ def _refuse_listed_size(ref: ArtifactRef, max_bytes: int, limit: str, not_done: 
     )
 
 
-def _download_artifact(client: GitHubClientLike, ref: ArtifactRef, max_bytes: int, run_bound: bool = False) -> bytes:
+def _download_artifact(client: GitHubClientLike, ref: ZipRef, max_bytes: int, run_bound: bool = False) -> bytes:
   """Downloads the zip of one artifact, and refuses a zip that is bigger than `max_bytes`."""
   limit = _limit_text(max_bytes, run_bound)
   _refuse_listed_size(ref, max_bytes, limit, "downloaded")
@@ -608,7 +731,7 @@ def _sha256_file(path: Path) -> str:
 class ArtifactSource(Protocol):
   """Where `read_run_tests` gets the zip of each artifact from."""
 
-  def fetch(self, run_id: int, ref: ArtifactRef, max_bytes: int, run_bound: bool) -> bytes | None:
+  def fetch(self, run_id: int, ref: ZipRef, max_bytes: int, run_bound: bool) -> bytes | None:
     """Returns the zip of one artifact of the run, or None when this source holds no copy of it.
 
     Raises `JUnitError` for a zip bigger than `max_bytes`; `run_bound` says that limit is what is left of the
@@ -623,7 +746,7 @@ class GitHubDownloads:
     """Keeps the client the downloads go through."""
     self.client = client
 
-  def fetch(self, run_id: int, ref: ArtifactRef, max_bytes: int, run_bound: bool) -> bytes:
+  def fetch(self, run_id: int, ref: ZipRef, max_bytes: int, run_bound: bool) -> bytes:
     """Downloads one zip. Never None: a zip that cannot be downloaded raises `JUnitError`."""
     del run_id
     return _download_artifact(self.client, ref, max_bytes, run_bound)
@@ -650,6 +773,10 @@ class InboxDirectory:
     """True when the writer has left `attempt-<n>.done`, which it writes after the zips of that attempt."""
     return (self.root / str(run_id) / f"attempt-{attempt}.done").is_file()
 
+  def has_digest(self, run_id: int, digest: str | None) -> bool:
+    """True when the run's inbox folder holds a file whose SHA-256 equals `digest`."""
+    return bool(digest and self._by_digest(run_id).get(digest))
+
   @property
   def files_unmatched(self) -> int:
     """How many files of the runs read so far hold the content of no artifact of their run."""
@@ -675,7 +802,7 @@ class InboxDirectory:
       self._matched[run_id] = set()
     return files
 
-  def fetch(self, run_id: int, ref: ArtifactRef, max_bytes: int, run_bound: bool) -> bytes | None:
+  def fetch(self, run_id: int, ref: ZipRef, max_bytes: int, run_bound: bool) -> bytes | None:
     """Returns the file whose SHA-256 is the artifact's digest, or None when no file of the run has it."""
     limit = _limit_text(max_bytes, run_bound)
     _refuse_listed_size(ref, max_bytes, limit, "read")
@@ -744,6 +871,54 @@ def _finish_entry(entry: SuiteEntry, missing: dict[tuple[str, int], str], publis
     entry.reason = REASON_NO_FILE
 
 
+def _try_read_merged(
+    zips: ArtifactSource,
+    run_id: int,
+    merged: MergedArtifactRef,
+    refs: list[ArtifactRef],
+    suites: dict[str, SuiteEntry],
+) -> RunTests | None:
+  """Reads `merged-test-results-<run_id>` if available from `zips`; returns None to fall back to per-worker zips."""
+  if merged.expired:
+    return None
+  max_bytes = min(MAX_ARTIFACT_BYTES, MAX_RUN_ARTIFACT_BYTES)
+  run_bound = MAX_RUN_ARTIFACT_BYTES < MAX_ARTIFACT_BYTES
+  if isinstance(zips, InboxDirectory):
+    # Skip without bumping `zips_missing` when the inbox holds per-worker zips instead (or nothing at all,
+    # in which case the per-worker fallback records the missing workers).
+    if not zips.has_digest(run_id, merged.digest):
+      return None
+  elif merged.size_in_bytes > max_bytes and refs:
+    return None
+
+  data = zips.fetch(run_id, merged, max_bytes, run_bound)
+  if data is None:
+    return None
+
+  shards, _ = _parse_merged_zip(data, merged.name, MAX_RUN_XML_BYTES)
+  missing: dict[tuple[str, int], str] = {}
+  published: dict[str, set[int]] = {}
+
+  for (parent_flavor, worker), found in sorted(shards.items()):
+    _ensure_entry(suites, parent_flavor)
+    published.setdefault(parent_flavor, set()).add(worker)
+    for suite_id, result in found.items():
+      for row in result.tests:
+        row.worker = worker
+      entry = _ensure_entry(suites, suite_id)
+      entry.per_worker[worker] = merge_suite_results([p for p in (entry.per_worker.get(worker), result) if p is not None])
+
+  for ref in sorted(refs, key=lambda r: (r.flavor, r.worker)):
+    _ensure_entry(suites, ref.flavor)
+    if ref.worker not in published.get(ref.flavor, ()):
+      missing[(ref.flavor, ref.worker)] = REASON_ARTIFACT_EXPIRED if ref.expired else REASON_UPLOAD_EMPTY
+
+  for entry in suites.values():
+    _finish_entry(entry, missing, published)
+
+  return RunTests(run_id=run_id, suites=suites, artifacts=refs)
+
+
 def read_run_tests(
     client: GitHubClientLike,
     run_id: int,
@@ -751,8 +926,19 @@ def read_run_tests(
     source: ArtifactSource | None = None,
 ) -> RunTests:
   """Reads every test result of one workflow run, the zips from `source` (default: downloads from GitHub)."""
-  refs = list_test_artifacts(client, run_id)
+  payloads = _list_artifact_payloads(client, run_id)
+  refs = [ref for payload in payloads if (ref := ArtifactRef.from_api(payload)) is not None]
+  merged = _find_merged_artifact(payloads, run_id)
   zips = source if source is not None else GitHubDownloads(client)
+
+  suites: dict[str, SuiteEntry] = {}
+  for suite_id in _suites_asked_about(flavors):
+    _ensure_entry(suites, suite_id)
+
+  if merged is not None:
+    from_merged = _try_read_merged(zips, run_id, merged, refs, suites)
+    if from_merged is not None:
+      return from_merged
 
   # One run can have many artifacts, each under the per-artifact limit. The listed sizes are only
   # a note, but a run that lists too much is not worth starting.
@@ -767,10 +953,6 @@ def read_run_tests(
   # What the run may still unpack. The parsed results of every zip stay in memory until the run is
   # done, so the XML is counted too, by the size each zip declares, before any of it is read.
   xml_left = MAX_RUN_XML_BYTES
-
-  suites: dict[str, SuiteEntry] = {}
-  for suite_id in _suites_asked_about(flavors):
-    _ensure_entry(suites, suite_id)
 
   missing: dict[tuple[str, int], str] = {}
   published: dict[str, set[int]] = {}
@@ -799,6 +981,16 @@ def read_run_tests(
       entry.per_worker[ref.worker] = merge_suite_results(
           [p for p in (entry.per_worker.get(ref.worker), result) if p is not None]
       )
+
+  if not refs and merged is not None:
+    # Only the merged artifact was listed, and it was expired or missing from the inbox.
+    reason = REASON_ARTIFACT_EXPIRED if merged.expired else REASON_NOT_IN_INBOX
+    if not merged.expired and isinstance(zips, InboxDirectory):
+      zips.fetch(run_id, merged, min(MAX_ARTIFACT_BYTES, left), left < MAX_ARTIFACT_BYTES)
+    for entry in suites.values():
+      entry.result = None
+      entry.reason = reason
+    return RunTests(run_id=run_id, suites=suites, artifacts=refs)
 
   for entry in suites.values():
     _finish_entry(entry, missing, published)

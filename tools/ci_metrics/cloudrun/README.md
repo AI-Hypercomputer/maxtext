@@ -77,8 +77,9 @@ GitHub answers 401 to an artifact download without a token, so from 2026-11-09 t
 with `--skip-tests` and stored no test counts. Now a workflow on `main` copies the test-result zips
 into the bucket, and the tick reads them from there:
 
-- **What is in it.** Once an hour at :05, looking back 3 hours, the workflow copies every
-  `test-results-*` zip of each finished `ci_pipeline.yml` run to
+- **What is in it.** Once an hour at :05, looking back 3 hours, the workflow copies each finished
+  `ci_pipeline.yml` run's `merged-test-results-<run_id>` zip (falling back to the per-worker
+  `test-results-*` zips when `track_performance` was skipped or the merged zip is unusable) to
   `gs://<bucket>/inbox/<run_id>/<sha256>.zip`: the bytes GitHub serves, named by their SHA-256,
   which is also the `digest` GitHub's artifact listing gives (`sha256:<hex>`). After a run's zips
   it writes an empty `inbox/<run_id>/attempt-<run_attempt>.done`, even for a run with no zips.
