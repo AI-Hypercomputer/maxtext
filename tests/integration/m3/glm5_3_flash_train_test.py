@@ -676,7 +676,7 @@ class Glm5TrainTest(absltest.TestCase):
 
     def eval_ce_and_prob(m, b):
       _, aux = modeling_glm5_3_flash.compute_glm5_loss(m, is_train=False, **b)
-      logits = m(b["tokens"])
+      logits = m(b["tokens"]).logits
       probs = jax.nn.softmax(logits, axis=-1)
       target_probs = jnp.take_along_axis(probs, b["decoder_target_tokens"][..., None], axis=-1).squeeze(-1)
       return float(aux["ce_loss"]), float(jnp.mean(target_probs))

@@ -339,13 +339,6 @@ class TrainLoopTest(absltest.TestCase):
       loss, grads = nnx.jit(nnx.value_and_grad(loop.loss_fn))(model, batch)
     np.testing.assert_allclose(float(loss), float(ref_loss), rtol=1e-5, atol=1e-5)
     self.assertGreater(float(jnp.linalg.norm(grads.layers.block_sparse_moe.router.weight[...])), 0.0)
-    with (
-        mock.patch.object(
-            type(model), "__call__", return_value=jnp.zeros(batch["inputs"].shape + (cfg.vocab_size,), jnp.float32)
-        ),
-        self.assertRaisesRegex(ValueError, "return.*logits, aux"),
-    ):
-      loop.loss_fn(model, batch)
 
     class _RouterSeqModel(nnx.Module):
       """Toy router sequence module returning `(logits, [router_aux])` on `return_aux=True`."""
@@ -366,6 +359,11 @@ class TrainLoopTest(absltest.TestCase):
     seq_b = {"inputs": batch["inputs"][:, :2], "targets": zeros_t, "positions": batch["positions"][:, :2]}
     seq_loss, seq_g = nnx.jit(nnx.value_and_grad(loop.loss_fn))(seq_m, seq_b)
     np.testing.assert_allclose(float(seq_loss), np.log(4.0) + 0.5 * 2.0 / (1.0 + np.exp(-2.0)), rtol=1e-6)
+    with (
+        mock.patch.object(type(seq_m), "__call__", return_value=jnp.zeros(seq_b["inputs"].shape + (4,), jnp.float32)),
+        self.assertRaisesRegex(ValueError, "return.*logits, aux"),
+    ):
+      loop.loss_fn(seq_m, seq_b)
     seq_m.config = SimpleNamespace(num_experts=2, router_aux_loss_coef=0.0, load_balance_loss_weight=-0.1)
     with self.assertRaisesRegex(ValueError, "Negative MoE"):
       loop.loss_fn(seq_m, seq_b)

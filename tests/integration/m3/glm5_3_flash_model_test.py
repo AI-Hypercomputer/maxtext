@@ -434,7 +434,7 @@ class Glm5ModelTest(parameterized.TestCase):
     )
     self._assert_e3(aux_logits, np_hf, "forward_aux_logits")
     self._assert_e3(
-        np.asarray(jax_m(tokens), dtype=np.float32),
+        np.asarray(jax_m(tokens).logits, dtype=np.float32),
         np_hf,
         "forward_call_logits",
     )
@@ -726,7 +726,7 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
     self.assertEqual(total_rows.dtype, jnp.float32)
 
     wrt = nnx.DiffState(0, nnx.Param)
-    loss_val, grads = nnx.value_and_grad(lambda model: jnp.sum(model(tokens).astype(jnp.float32)), argnums=wrt)(m)
+    loss_val, grads = nnx.value_and_grad(lambda model: jnp.sum(model(tokens).logits.astype(jnp.float32)), argnums=wrt)(m)
     self.assertTrue(bool(jnp.isfinite(loss_val)))
     leaves = jax.tree.leaves(nnx.state(grads, nnx.Param))
     self.assertNotEmpty(leaves)
@@ -751,7 +751,7 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
       out_mt = m_mt.forward_with_aux(tokens)
       self.assertEqual(out_mt.logits.shape, (1, 3, cfg.vocab_size))
       wrt = nnx.DiffState(0, nnx.Param)
-      loss_val, grads = nnx.value_and_grad(lambda model: jnp.sum(model(tokens)), argnums=wrt)(m_mt)
+      loss_val, grads = nnx.value_and_grad(lambda model: jnp.sum(model(tokens).logits), argnums=wrt)(m_mt)
       self.assertTrue(bool(jnp.isfinite(loss_val)))
       grad_leaves = jax.tree.leaves(nnx.state(grads, nnx.Param))
       self.assertNotEmpty(grad_leaves)
@@ -825,8 +825,10 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
       r = nnx.Rngs(0)
       m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=r, place_on_devices=False, scan_layers=scan_layers)
       tokens = jax.random.randint(jax.random.key(1), (1, 4), 0, cfg.vocab_size)
-      logits_only = m(tokens, return_aux=False)
-      logits_pair, aux = m(tokens, return_aux=True)
+      out_only = m(tokens)
+      out_aux = m.forward_with_aux(tokens, return_aux=True)
+      logits_only = out_only.logits
+      logits_pair, aux = out_aux.logits, out_aux.aux
 
       self.assertIsInstance(logits_only, jax.Array)
       self.assertNotIsInstance(logits_only, tuple)
@@ -875,7 +877,7 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
         decoder_target_mask=None,
         encoder_input_tokens=None,
     )
-    self.assertIsInstance(out, jax.Array)
+    self.assertIsInstance(out.logits, jax.Array)
 
     # Unsupported active kwargs raise ValueError
     with self.assertRaisesRegex(ValueError, "Dropout is not supported"):
@@ -901,7 +903,7 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
       r = nnx.Rngs(0)
       m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=r, place_on_devices=False, scan_layers=scan_layers)
       tokens = jax.random.randint(jax.random.key(1), (1, 4), 0, cfg.vocab_size)
-      _, aux = m(tokens, return_aux=True)
+      aux = m.forward_with_aux(tokens, return_aux=True).aux
 
       self.assertEqual(len(aux["layer_aux"]), 11)
       self.assertNotIn("router_indices", aux["layer_aux"][0])
@@ -929,7 +931,7 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
     r = nnx.Rngs(0)
     m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=r, place_on_devices=False, scan_layers=False)
     tokens = jax.random.randint(jax.random.key(1), (1, 4), 0, cfg.vocab_size)
-    _, aux = m(tokens, return_aux=True)
+    aux = m.forward_with_aux(tokens, return_aux=True).aux
     self.assertIsNone(aux["selected_block_indices"])
 
   def test_use_indexer_false_none_selected_block_indices(self):
@@ -938,7 +940,7 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
     r = nnx.Rngs(0)
     m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=r, place_on_devices=False, scan_layers=False)
     tokens = jax.random.randint(jax.random.key(1), (1, 4), 0, cfg.vocab_size)
-    _, aux = m(tokens, return_aux=True)
+    aux = m.forward_with_aux(tokens, return_aux=True).aux
     self.assertIsNone(aux["selected_block_indices"])
     for layer_aux in aux["layer_aux"]:
       self.assertNotIn("selected_block_indices", layer_aux)
@@ -965,7 +967,7 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
       r = nnx.Rngs(0)
       m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=r, place_on_devices=False, scan_layers=scan_layers)
       tokens = jax.random.randint(jax.random.key(1), (1, 4), 0, cfg.vocab_size)
-      _, aux = m(tokens, return_aux=True)
+      aux = m.forward_with_aux(tokens, return_aux=True).aux
       self.assertIsNotNone(aux["selected_block_indices"])
       # 2 super-blocks * 2 full_attention slots = 4 full_attention layers in super blocks
       self.assertEqual(aux["selected_block_indices"].shape[0], 4)
@@ -988,7 +990,8 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
       for scan_layers in (True, False):
         cfg = _make_cfg(num_hidden_layers=11)[0]
         m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=nnx.Rngs(123), place_on_devices=False, scan_layers=scan_layers)
-        out, aux = m(tokens, return_aux=True)
+        res = m.forward_with_aux(tokens, return_aux=True)
+        out, aux = res.logits, res.aux
 
         hidden = jnp.broadcast_to(
             m.embed_tokens(tokens.astype(jnp.int32))[:, :, None, :],
@@ -1073,7 +1076,8 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
       cfg = cfg.model_copy(update={"use_indexer": False})
       m = modeling_glm5_3_flash.Glm5Model(cfg, rngs=nnx.Rngs(0), place_on_devices=False, scan_layers=scan_layers)
       tokens = jax.random.randint(jax.random.key(1), (1, 4), 0, cfg.vocab_size)
-      logits, aux = m(tokens, return_aux=True)
+      res = m.forward_with_aux(tokens, return_aux=True)
+      logits, aux = res.logits, res.aux
       self.assertEqual(logits.shape, (1, 4, cfg.vocab_size))
       self.assertIsNone(aux["selected_block_indices"])
       for layer_dict in aux["layer_aux"]:
@@ -1087,7 +1091,7 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
     # Mock Glm5Indexer.__call__ around single call to force idx=None when use_indexer=True per crew_coder_standards.md
     with mock.patch.object(modeling_glm5_3_flash.Glm5Indexer, "__call__", return_value=None):
       with self.assertRaisesRegex(RuntimeError, "has full_attention but idx is None"):
-        m(tokens, return_aux=True)
+        m.forward_with_aux(tokens, return_aux=True)
 
     # Positive control 2: use_indexer=True with forced-None idx (scanned)
     cfg, _ = _make_cfg(num_hidden_layers=11)
@@ -1099,7 +1103,7 @@ class Glm5ModelPureJaxTest(parameterized.TestCase):
           RuntimeError,
           "has full_attention with use_indexer=True but sb_idx.*is None",
       ):
-        m(tokens, return_aux=True)
+        m.forward_with_aux(tokens, return_aux=True)
 
 
 if __name__ == "__main__":

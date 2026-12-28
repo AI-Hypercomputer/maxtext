@@ -153,14 +153,13 @@ def _forward_granitemoe(
   """Executes `GraniteMoeModel` forward pass returning logits and `moe_lb_loss`."""
   if not isinstance(model, modeling_granitemoe.GraniteMoeModel):
     raise TypeError(f"Expected GraniteMoeModel, got {type(model).__name__}.")
-  logits, aux = model(
+  out = model(
       batch["input_ids"],
       positions=batch["positions"],
       segment_ids=batch["segment_ids"],
-      return_aux=True,
   )
-  assert isinstance(logits, jax.Array)
-  return spec.ForwardOutput(primary=logits, aux_losses={"moe_lb_loss": aux["moe_lb_loss"]})
+  assert isinstance(out.logits, jax.Array)
+  return spec.ForwardOutput(primary=out.logits, aux_losses={"moe_lb_loss": out.aux_metrics["moe_lb_loss"]})
 
 
 def _loss_granitemoe(

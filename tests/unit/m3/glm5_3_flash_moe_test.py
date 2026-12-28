@@ -30,6 +30,7 @@ import jax
 import jax.numpy as jnp
 from maxtext.m3.configs.moe_config import MoEConfig
 from maxtext.m3.core import sharding as m3_sharding
+from maxtext.m3.core.interfaces import CausalLM, CausalLMOutput
 from maxtext.m3.models.glm5_3_flash import glm5_config
 from maxtext.m3.models.glm5_3_flash import modeling_glm5_3_flash
 from tests.utils import m3_test_utils
@@ -1024,7 +1025,7 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
     @nnx.jit
     def _model_step(m, t, p, s, c):
       def _l(mod):
-        logits = mod(t, p, s)
+        logits = mod(t, p, s).logits
         return jnp.mean(logits * c), logits
 
       (loss_v, logits_v), gmod_v = nnx.value_and_grad(_l, has_aux=True)(m)
@@ -1147,6 +1148,184 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
       _ = exp_1d(x3d, idx_3d, w_3d)
       self.assertNotEmpty(pos_perm_spy.call_args_list)
       self.assertNotEmpty(pos_unperm_spy.call_args_list)
+
+
+@pytest.mark.cpu_only
+class Glm5CausalLMContractTest(absltest.TestCase):
+  """Verifies `Glm5Model` conforms to `m3.core.interfaces.CausalLM`."""
+
+  def test_causal_lm_contract(self):
+    mesh = m3_sharding.create_mesh(devices=jax.devices()[:1])
+    cfg = _tiny_glm5_cfg(
+        num_hidden_layers=2,
+        layer_types=("linear_attention", "full_attention"),
+        compute_dtype="float32",
+        param_dtype="float32",
+        num_nextn_predict_layers=1,
+        router_aux_loss_coef=0.01,
+        mtp_loss_scaling_factor=0.3,
+    )
+    moe = MoEConfig(kernel="ragged_dot") if cfg.uses_moe_executor() else None
+    with jax.set_mesh(mesh):
+      model = modeling_glm5_3_flash.create_glm5_3_flash_model(cfg, mesh, moe=moe, rngs=nnx.Rngs(0))
+    vocab_size = int(cfg.vocab_size)
+    self.assertIsInstance(model, CausalLM)
+
+    batch_size, seq_len = 1, 4
+    inputs = jax.random.randint(jax.random.key(0), (batch_size, seq_len), 1, vocab_size, dtype=jnp.int32)
+    targets = jnp.roll(inputs, shift=-1, axis=-1)
+    positions = jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32), (batch_size, seq_len))
+    segment_ids = jnp.ones((batch_size, seq_len), dtype=jnp.int32)
+    weights = jnp.ones((batch_size, seq_len), dtype=jnp.float32)
+
+    @nnx.jit
+    def _run_with_weights(m: CausalLM, seg: jax.Array, w: jax.Array) -> CausalLMOutput:
+      return m(inputs, positions, seg, targets=targets, weights=w, return_logits=True, deterministic=True)
+
+    @nnx.jit
+    def _run_hidden(m: CausalLM) -> tuple[CausalLMOutput, jax.Array, jax.Array]:
+      out = m(inputs, positions, segment_ids, targets=targets, weights=weights, return_logits=False, deterministic=True)
+      assert out.hidden_states is not None
+      head_3d = m.apply_output_head(out.hidden_states)
+      flat_h = out.hidden_states.reshape(-1, out.hidden_states.shape[-1])
+      head_2d = m.apply_output_head(flat_h).reshape(batch_size, seq_len, vocab_size)
+      return out, head_3d, head_2d
+
+    @nnx.jit
+    def _run_eval_no_targets(m: CausalLM) -> CausalLMOutput:
+      return m(inputs, positions, segment_ids, targets=None, return_logits=False, deterministic=True)
+
+    @nnx.jit
+    def _run_weights_none(m: CausalLM, seg: jax.Array) -> CausalLMOutput:
+      return m(inputs, positions, seg, targets=targets, weights=None, return_logits=False, deterministic=True)
+
+    prompt_masked_weights = jnp.array([[0, 0, 1, 1]], dtype=jnp.float32)
+    padded_seg = jnp.array([[1, 1, 1, 0]], dtype=jnp.int32)
+    padded_weights = (padded_seg != 0).astype(jnp.float32)
+
+    with jax.set_mesh(mesh):
+      out_full = _run_with_weights(model, segment_ids, weights)
+      out_hidden, head_3d, head_2d = _run_hidden(model)
+      out_eval = _run_eval_no_targets(model)
+      out_masked = _run_with_weights(model, segment_ids, prompt_masked_weights)
+      out_none = _run_weights_none(model, padded_seg)
+      out_explicit = _run_with_weights(model, padded_seg, padded_weights)
+
+    self.assertIsInstance(out_full, CausalLMOutput)
+    self.assertIsInstance(out_hidden, CausalLMOutput)
+    assert out_full.logits is not None
+    self.assertIsNone(out_hidden.logits)
+    self.assertIsNotNone(out_hidden.hidden_states)
+    self.assertEqual(out_full.logits.shape, (batch_size, seq_len, vocab_size))
+    self.assertTrue(bool(jnp.all(jnp.isfinite(out_full.logits))))
+    np.testing.assert_allclose(np.asarray(head_3d), np.asarray(out_full.logits), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(head_2d), np.asarray(out_full.logits), rtol=1e-5, atol=1e-5)
+
+    assert out_full.aux_loss is not None
+    self.assertTrue(bool(jnp.isfinite(out_full.aux_loss)))
+    self.assertIn("moe_lb_loss", out_full.aux_metrics)
+    self.assertIn("mtp_loss", out_full.aux_metrics)
+    self.assertIn("mtp_moe_lb_loss", out_full.aux_metrics)
+    self.assertGreater(float(out_full.aux_loss), 0.0)
+    self.assertGreater(float(out_full.aux_metrics["moe_lb_loss"]), 0.0)
+    self.assertGreater(float(out_full.aux_metrics["mtp_loss"]), 0.0)
+    expected_aux = float(cfg.router_aux_loss_coef) * float(out_full.aux_metrics["moe_lb_loss"]) + float(
+        cfg.mtp_loss_scaling_factor
+    ) * float(out_full.aux_metrics["mtp_loss"])
+    np.testing.assert_allclose(float(out_full.aux_loss), expected_aux, rtol=1e-5, atol=1e-5)
+
+    # `targets=None` skips MTP and keeps only weighted `moe_lb_loss`; prompt-masked `weights` affects `mtp_loss` only.
+    self.assertNotIn("mtp_loss", out_eval.aux_metrics)
+    self.assertNotIn("mtp_moe_lb_loss", out_eval.aux_metrics)
+    assert out_eval.aux_loss is not None
+    np.testing.assert_allclose(
+        float(out_eval.aux_loss),
+        float(cfg.router_aux_loss_coef) * float(out_eval.aux_metrics["moe_lb_loss"]),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    self.assertNotAlmostEqual(
+        float(out_masked.aux_metrics["mtp_loss"]),
+        float(out_full.aux_metrics["mtp_loss"]),
+        places=4,
+    )
+    np.testing.assert_allclose(
+        np.asarray(out_masked.aux_metrics["moe_lb_loss"]),
+        np.asarray(out_full.aux_metrics["moe_lb_loss"]),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+
+    # `weights=None` falls back to `(segment_ids != 0)` for MTP (used by `m3/train/loop.py`),
+    # and unsupported `extras` / legacy `return_aux` fail fast.
+    assert out_none.aux_loss is not None and out_explicit.aux_loss is not None
+    np.testing.assert_allclose(
+        np.asarray(out_none.aux_metrics["mtp_loss"]),
+        np.asarray(out_explicit.aux_metrics["mtp_loss"]),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(float(out_none.aux_loss), float(out_explicit.aux_loss), rtol=1e-6, atol=1e-6)
+    with self.assertRaisesRegex(ValueError, "Extras are not supported"):
+      model(inputs, positions, segment_ids, extras={"images": jnp.zeros((1,), dtype=jnp.float32)})
+    with self.assertRaisesRegex(TypeError, "return_aux"):
+      model(inputs, positions, segment_ids, return_aux=True)
+
+    params = nnx.state(model, nnx.Param)
+    mask = model.trainable_mask(params)
+    self.assertEqual(jax.tree.structure(mask), jax.tree.structure(params))
+    indexer_flags, trainable_flags = [], []
+    for path, is_trainable in jax.tree_util.tree_leaves_with_path(mask):
+      self.assertIsInstance(is_trainable, bool)
+      key = jax.tree_util.keystr(path)
+      if "indexer" in key or "e_score_correction_bias" in key:
+        indexer_flags.append(is_trainable)
+      else:
+        trainable_flags.append(is_trainable)
+    self.assertNotEmpty(indexer_flags)
+    self.assertNotEmpty(trainable_flags)
+    self.assertFalse(any(indexer_flags))
+    self.assertTrue(all(trainable_flags))
+
+    all_vars = nnx.state(model, (nnx.Param, modeling_glm5_3_flash.Glm5RouterBias))
+    bias_flags = [
+        flag
+        for path, flag in jax.tree_util.tree_leaves_with_path(model.trainable_mask(all_vars))
+        if "e_score_correction_bias" in jax.tree_util.keystr(path)
+    ]
+    self.assertNotEmpty(bias_flags)
+    self.assertFalse(any(bias_flags))
+
+    # Backward `value_and_grad` parity between `return_logits=True` and `return_logits=False` + `apply_output_head`.
+    gd, p_init, rest = nnx.split(model, nnx.Param, ...)
+
+    def _loss_full(p):
+      m = nnx.merge(gd, p, rest)
+      out = m(inputs, positions, segment_ids, targets=targets, weights=weights, return_logits=True, deterministic=True)
+      assert out.logits is not None and out.aux_loss is not None
+      ce, _, _ = modeling_glm5_3_flash.compute_glm5_cross_entropy_loss(out.logits, targets, weights)
+      return ce + out.aux_loss
+
+    def _loss_deferred(p):
+      m = nnx.merge(gd, p, rest)
+      out = m(inputs, positions, segment_ids, targets=targets, weights=weights, return_logits=False, deterministic=True)
+      assert out.hidden_states is not None and out.aux_loss is not None
+      logits = m.apply_output_head(out.hidden_states)
+      ce, _, _ = modeling_glm5_3_flash.compute_glm5_cross_entropy_loss(logits, targets, weights)
+      return ce + out.aux_loss
+
+    with jax.set_mesh(mesh):
+      val_full, grad_full = jax.jit(jax.value_and_grad(_loss_full))(p_init)
+      val_def, grad_def = jax.jit(jax.value_and_grad(_loss_deferred))(p_init)
+    np.testing.assert_allclose(float(val_def), float(val_full), rtol=1e-4, atol=1e-4)
+    lm_head_grad = nnx.to_pure_dict(grad_def)["lm_head"]["kernel"]
+    self.assertGreater(float(jnp.max(jnp.abs(lm_head_grad))), 0.0)
+    for g_full, g_def in zip(
+        jax.tree.leaves(nnx.to_pure_dict(grad_full)),
+        jax.tree.leaves(nnx.to_pure_dict(grad_def)),
+        strict=True,
+    ):
+      np.testing.assert_allclose(np.asarray(g_def), np.asarray(g_full), rtol=1e-4, atol=1e-4)
 
 
 if __name__ == "__main__":

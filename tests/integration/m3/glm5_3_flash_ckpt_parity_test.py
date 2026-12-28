@@ -480,7 +480,7 @@ class Glm5CkptParityTest(parameterized.TestCase):
 
     # Single-row runs for each row in batch per Row 81
     single_logits = [
-        jax_m(tokens_jax[b : b + 1], decoder_segment_ids=seg_ids_jax[b : b + 1]) for b in range(tokens_jax.shape[0])
+        jax_m(tokens_jax[b : b + 1], segment_ids=seg_ids_jax[b : b + 1]).logits for b in range(tokens_jax.shape[0])
     ]
 
     ref_max = max(1.0, float(np.max(np.abs(hf_logits.detach().cpu().numpy()))))
@@ -550,9 +550,9 @@ class Glm5CkptParityTest(parameterized.TestCase):
     tokens_jax = jnp.array(tokens_np)
     seg_ids_jax = jnp.array(seg_ids_np)
 
-    batched_logits = jax_m(tokens_jax, decoder_segment_ids=seg_ids_jax)
+    batched_logits = jax_m(tokens_jax, segment_ids=seg_ids_jax).logits
     for b in range(tokens_jax.shape[0]):
-      single_logits = jax_m(tokens_jax[b : b + 1], decoder_segment_ids=seg_ids_jax[b : b + 1])
+      single_logits = jax_m(tokens_jax[b : b + 1], segment_ids=seg_ids_jax[b : b + 1]).logits
       valid_b = seg_ids_np[b] > 0
       diff = float(np.mean(np.abs(np.array(batched_logits[b][valid_b]) - np.array(single_logits[0][valid_b]))))
       self.assertLessEqual(
@@ -660,7 +660,7 @@ class Glm5CkptParityTest(parameterized.TestCase):
     loss_mask_jax = jnp.array(loss_mask_np)
 
     def _jax_ce(m):
-      logits = m(tokens_jax, decoder_segment_ids=seg_ids_jax)
+      logits = m(tokens_jax, segment_ids=seg_ids_jax).logits
       pred_logits = logits[:, :-1, :]
       target_tokens = tokens_jax[:, 1:]
       log_probs = jax.nn.log_softmax(pred_logits, axis=-1)
@@ -1352,7 +1352,7 @@ class Glm5CkptParityTest(parameterized.TestCase):
       )
 
       tokens = np.array([[1, 2, 3, 4, 5, 6, 7, 8]], dtype=np.int32)
-      jax_logits = np.array(jax_loaded(jnp.array(tokens)))
+      jax_logits = np.array(jax_loaded(jnp.array(tokens)).logits)
       with torch.no_grad():
         with mock.patch.object(hf_moe_integ, "_can_use_grouped_mm", return_value=False):
           hf_out = hf_loaded(input_ids=torch.from_numpy(tokens).long())
@@ -2205,8 +2205,8 @@ class Glm5RealSliceParityTest(absltest.TestCase):
       single = [
           jax_m(
               jnp.array(tokens[b : b + 1]),
-              decoder_segment_ids=jnp.array(seg_ids[b : b + 1]),
-          )
+              segment_ids=jnp.array(seg_ids[b : b + 1]),
+          ).logits
           for b in range(tokens.shape[0])
       ]
       jax_exp = list(out.aux["debug_stats"]["router_topk_indices"])
