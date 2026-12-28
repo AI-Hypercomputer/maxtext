@@ -14,8 +14,12 @@
 
 """Multi-device CPU unit tests for `maxtext.layers.batch_split_ragged` primitives."""
 
+import contextlib
 import functools
+import math
 import os
+import re
+import types
 from unittest import mock
 
 os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=8")
@@ -26,7 +30,7 @@ from flax import nnx
 from flax.linen import partitioning as nn_partitioning
 import jax
 import jax.numpy as jnp
-from jax.sharding import NamedSharding
+from jax.sharding import AbstractDevice, AbstractMesh, AxisType, NamedSharding
 from jax.sharding import PartitionSpec as P
 from maxtext.configs import pyconfig
 from maxtext.kernels import sort_activations
@@ -85,6 +89,124 @@ def _find_r2a_buf_producers(jaxpr, rows: int, min_cols: int) -> list[str]:
         for item in val:
           if hasattr(item, "jaxpr") or hasattr(item, "eqns"):
             out.extend(_find_r2a_buf_producers(item, rows, min_cols))
+  return out
+
+
+_POST_R2A_PASSTHROUGH_OPS = frozenset(
+    {"reshape", "pcast", "pvary", "convert_element_type", "mul", "div", "slice", "bitcast_convert_type"}
+)
+
+
+def _jaxpr_var_feeds_select(jp_inner, target_var) -> bool:
+  """Returns True when `target_var` flows to a `select_n` op (directly or inside `jit`/`pjit`)."""
+  consumers: dict = {}
+  for e in jp_inner.eqns:
+    for iv in e.invars:
+      if isinstance(iv, jax.extend.core.Var):
+        consumers.setdefault(iv, []).append(e)
+  seen = set()
+  stack = [target_var]
+  while stack:
+    cur = stack.pop()
+    if cur in seen:
+      continue
+    seen.add(cur)
+    for ceqn in consumers.get(cur, ()):
+      pname = ceqn.primitive.name
+      if pname == "select_n":
+        return True
+      if pname in ("jit", "pjit"):
+        sub_jp = ceqn.params.get("jaxpr")
+        sub_inner = sub_jp.jaxpr if hasattr(sub_jp, "jaxpr") else sub_jp
+        if sub_inner is not None and any(
+            ov is cur and _jaxpr_var_feeds_select(sub_inner, sv) for sv, ov in zip(sub_inner.invars, ceqn.invars)
+        ):
+          return True
+      elif pname in _POST_R2A_PASSTHROUGH_OPS:
+        stack.extend(ov for ov in ceqn.outvars if isinstance(ov, jax.extend.core.Var))
+  return False
+
+
+def _find_all_r2a_info(
+    jaxpr,
+    outer_prods: dict | None = None,
+    outer_concats: dict | None = None,
+) -> list[tuple[tuple[int, ...], jnp.dtype, str, bool, bool]]:
+  """Returns `(operand_shape, operand_dtype, buf_producer, data_uses_concat, has_post_select)` per `ragged_all_to_all`."""
+  inner = jaxpr.jaxpr if hasattr(jaxpr, "jaxpr") else jaxpr
+  defs = {v: eqn for eqn in inner.eqns for v in eqn.outvars}
+  outer_prods = outer_prods or {}
+  outer_concats = outer_concats or {}
+
+  def _resolve_prod(var) -> str:
+    while (
+        isinstance(var, jax.extend.core.Var) and var in defs and defs[var].primitive.name in {"pvary", "pcast", "reshape"}
+    ):
+      var = defs[var].invars[0]
+    if isinstance(var, jax.extend.core.Var):
+      if var in defs:
+        return defs[var].primitive.name
+      if var in outer_prods:
+        return outer_prods[var]
+    return "<arg>"
+
+  def _data_uses_concat(var) -> bool:
+    seen = set()
+    stack = [var]
+    while stack:
+      cur = stack.pop()
+      if isinstance(cur, jax.extend.core.Literal) or cur in seen:
+        continue
+      seen.add(cur)
+      if cur in outer_concats and outer_concats[cur]:
+        return True
+      if cur not in defs:
+        continue
+      src_eqn = defs[cur]
+      if src_eqn.primitive.name == "concatenate":
+        return True
+      for iv in src_eqn.invars:
+        aval = getattr(iv, "aval", None)
+        if aval is None:
+          continue
+        # Ignore boolean masks (`_apply_unwritten_mask`) and 1D integer offset/index tensors
+        # (`get_all_to_all_params`), while still catching widened uint8/uint16/f32 packed payloads.
+        if jnp.issubdtype(aval.dtype, jnp.bool_):
+          continue
+        if jnp.issubdtype(aval.dtype, jnp.signedinteger) and len(aval.shape) <= 1:
+          continue
+        stack.append(iv)
+    return False
+
+  out = []
+  for eqn in inner.eqns:
+    if eqn.primitive is jax.lax.ragged_all_to_all_p:
+      op_var = eqn.invars[0]
+      out.append(
+          (
+              tuple(op_var.aval.shape),
+              op_var.aval.dtype,
+              _resolve_prod(eqn.invars[1]),
+              _data_uses_concat(eqn.invars[0]) or _data_uses_concat(eqn.invars[1]),
+              _jaxpr_var_feeds_select(inner, eqn.outvars[0]),
+          )
+      )
+    sub_jaxprs = []
+    for val in eqn.params.values():
+      if hasattr(val, "jaxpr") or hasattr(val, "eqns"):
+        sub_jaxprs.append(val)
+      elif isinstance(val, (tuple, list)):
+        for item in val:
+          if hasattr(item, "jaxpr") or hasattr(item, "eqns"):
+            sub_jaxprs.append(item)
+    for sub in sub_jaxprs:
+      sub_inner = sub.jaxpr if hasattr(sub, "jaxpr") else sub
+      if len(sub_inner.invars) == len(eqn.invars):
+        sub_prods = {sv: _resolve_prod(ov) for sv, ov in zip(sub_inner.invars, eqn.invars)}
+        sub_concats = {sv: _data_uses_concat(ov) for sv, ov in zip(sub_inner.invars, eqn.invars)}
+      else:
+        sub_prods, sub_concats = None, None
+      out.extend(_find_all_r2a_info(sub, sub_prods, sub_concats))
   return out
 
 
@@ -244,15 +366,23 @@ def _dense_identity_reference(
   return out_ref, ash_ref, ggs_ref
 
 
-class BatchSplitRaggedTest(parameterized.TestCase):
-  """Tests `batch_split_ragged` primitives on simulated multi-device CPU meshes."""
+class _BatchSplitRaggedHelpers:
+  """Shared `RoutedMoE` and input builders for CPU and TPU `batch_split_ragged` tests."""
 
   _MOE_CACHE: dict[tuple, tuple] = {}
 
-  @classmethod
-  def setUpClass(cls):
-    super().setUpClass()
-    register_cpu_ragged_all_to_all()
+  @staticmethod
+  def _ep_by_t(specs: batch_split_ragged.RaggedSpecs, mesh: jax.sharding.Mesh) -> list[int]:
+    """Returns the EP shard index for each token shard `0..t_size - 1`."""
+    ep_axes = batch_split_ragged._dim_axes(specs.ep_axis) if specs.num_ep > 1 else ()  # pylint: disable=protected-access
+    tok_shape = tuple(mesh.shape[a] for a in specs.tok_axes)
+    ep_by_t = []
+    for t_coord in np.ndindex(*tok_shape):
+      ep_idx = 0
+      for ax in ep_axes:
+        ep_idx = ep_idx * mesh.shape[ax] + t_coord[specs.tok_axes.index(ax)]
+      ep_by_t.append(ep_idx)
+    return ep_by_t
 
   def _build_moe(
       self,
@@ -421,6 +551,15 @@ class BatchSplitRaggedTest(parameterized.TestCase):
         if mask is not None:
           mask = jax.device_put(mask, NamedSharding(mesh, specs.mask_pspec))
     return x, (w, sel, dens, mask), specs
+
+
+class BatchSplitRaggedTest(_BatchSplitRaggedHelpers, parameterized.TestCase):
+  """Tests `batch_split_ragged` primitives on simulated multi-device CPU meshes."""
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    register_cpu_ragged_all_to_all()
 
   def test_no_module_level_moe_import(self):
     """`batch_split_ragged` must not hold a module-level import of `moe`."""
@@ -2078,6 +2217,933 @@ class BatchSplitRaggedTest(parameterized.TestCase):
       np.testing.assert_allclose(
           np.asarray(gy_vjp, np.float32), np.asarray(gy_ref, np.float32), rtol=0.0, atol=0.0, equal_nan=False
       )
+
+  def test_use_tpu_wire_predicate(self):
+    """`_use_tpu_wire` returns True only when the mesh first device reports platform `tpu`."""
+    _, cpu_mesh, m = self._build_moe(ep=2, fsdp=2)
+    self.assertEqual(
+        batch_split_ragged._use_tpu_wire(m),  # pylint: disable=protected-access
+        cpu_mesh.devices.flat[0].platform == "tpu",
+    )
+    tpu_dev = types.SimpleNamespace(platform="tpu", device_kind="TPU v6e")
+    gpu_dev = types.SimpleNamespace(platform="gpu", device_kind="NVIDIA B200")
+    self.assertTrue(
+        batch_split_ragged._use_tpu_wire(  # pylint: disable=protected-access
+            types.SimpleNamespace(mesh=types.SimpleNamespace(devices=np.array([tpu_dev], dtype=object)))
+        )
+    )
+    self.assertFalse(
+        batch_split_ragged._use_tpu_wire(  # pylint: disable=protected-access
+            types.SimpleNamespace(mesh=types.SimpleNamespace(devices=np.array([gpu_dev], dtype=object)))
+        )
+    )
+    tpu_abs = AbstractMesh(
+        (4,), ("expert",), axis_types=(AxisType.Explicit,), abstract_device=AbstractDevice("TPU7x", 2, "tpu")
+    )
+    gpu_abs = AbstractMesh(
+        (4,), ("expert",), axis_types=(AxisType.Explicit,), abstract_device=AbstractDevice("NVIDIA B200", 1, "gpu")
+    )
+    self.assertTrue(batch_split_ragged._use_tpu_wire(types.SimpleNamespace(mesh=tpu_abs)))  # pylint: disable=protected-access
+    self.assertFalse(batch_split_ragged._use_tpu_wire(types.SimpleNamespace(mesh=gpu_abs)))  # pylint: disable=protected-access
+
+  def _assert_tpu_wire_jaxpr_for(self, emb_dim: int, expect_3d: bool, method: str, has_scale: bool, rbf: float = 0.75):
+    """Traces TPU-wire jaxprs for one `(emb_dim, method, rbf)` combination without XLA compilation."""
+    cfg, mesh, m = self._build_moe(
+        ep=4,
+        fsdp=1,
+        emb_dim=emb_dim,
+        dtype="bfloat16",
+        shard_mode="explicit",
+        ragged_buffer_factor=rbf,
+        dispatch_fwd_method=method,
+        dispatch_bwd_method=method,
+        combine_fwd_method=method,
+        combine_bwd_method=method,
+    )
+    x, route_in, specs = self._make_inputs(cfg, mesh, m, seed=211, has_dens=True, has_mask=True)
+    w, sel, dens, mask = route_in
+    buf = specs.buffer_size
+    t_size = int(np.prod([mesh.shape[a] for a in specs.tok_axes]))
+    rng = np.random.default_rng(212)
+    g_x_recv = jax.device_put(
+        jnp.asarray(rng.normal(size=(t_size, buf, emb_dim)), dtype=x.dtype),
+        NamedSharding(mesh, specs.x_recv_pspec),
+    )
+    g_w_recv = jax.device_put(
+        jnp.asarray(rng.normal(size=(t_size, buf)), dtype=jnp.float32),
+        NamedSharding(mesh, specs.w_recv_pspec),
+    )
+    g_dens = jax.device_put(jnp.zeros_like(dens), NamedSharding(mesh, specs.dens_pspec))
+    g_out = jax.device_put(jnp.asarray(rng.normal(size=x.shape), dtype=x.dtype), NamedSharding(mesh, specs.output_pspec))
+
+    with (
+        jax.set_mesh(mesh),
+        nn_partitioning.axis_rules(cfg.logical_axis_rules),
+        mock.patch.object(batch_split_ragged, "_use_tpu_wire", return_value=True),
+    ):
+
+      def _disp_fresh(xi, wi, si, di, mi):
+        return batch_split_ragged.dispatch(m, xi, (wi, si, di, mi))
+
+      disp_jp = jax.make_jaxpr(_disp_fresh)(x, w, sel, dens, mask)
+      _, _, (w_recv_abs, _, _, _, meta_abs) = jax.eval_shape(_disp_fresh, x, w, sel, dens, mask)
+
+      w_recv_sh = jax.device_put(jnp.zeros(w_recv_abs.shape, w_recv_abs.dtype), NamedSharding(mesh, specs.w_recv_pspec))
+      meta_sh = jax.tree.map(
+          lambda a, ps: jax.device_put(jnp.zeros(a.shape, a.dtype), NamedSharding(mesh, ps)),
+          meta_abs,
+          specs.meta_pspecs,
+      )
+      rag_dummy = (w_recv_sh, dens, sel, mask, meta_sh)
+      y_recv_sh = jax.device_put(jnp.zeros((t_size, buf, emb_dim), x.dtype), NamedSharding(mesh, specs.y_recv_pspec))
+
+      cases = [
+          ("disp_fresh", disp_jp, False),
+          (
+              "disp_remat",
+              jax.make_jaxpr(
+                  lambda xi, wi, si, di, mi, mt, wr: batch_split_ragged.dispatch(
+                      m, xi, (wi, si, di, mi), precomputed_meta=mt, precomputed_w_recv=wr
+                  )
+              )(x, w, sel, dens, mask, meta_sh, w_recv_sh),
+              False,
+          ),
+          (
+              "dispatch_bwd",
+              jax.make_jaxpr(
+                  lambda xi, wi, si, di, mi, gxr, gwr, gd, r: batch_split_ragged.dispatch_bwd(
+                      m, xi, (wi, si, di, mi), gxr, (gwr, gd), r
+                  )
+              )(x, w, sel, dens, mask, g_x_recv, g_w_recv, g_dens, rag_dummy),
+              True,
+          ),
+          (
+              "combine_eager",
+              jax.make_jaxpr(lambda yr, xi, r: batch_split_ragged.combine(m, yr, xi, r))(y_recv_sh, x, rag_dummy),
+              False,
+          ),
+          (
+              "combine_bwd_eager",
+              jax.make_jaxpr(lambda go, xi, r: batch_split_ragged.combine_bwd(m, go, xi, r, defer_dequant=False))(
+                  g_out, x, rag_dummy
+              ),
+              True,
+          ),
+      ]
+      if method == "fixed,16.0":
+        y_q_sh = jax.device_put(
+            jnp.zeros((t_size, buf, emb_dim), jnp.float8_e4m3fn), NamedSharding(mesh, specs.y_recv_pspec)
+        )
+        cases.extend(
+            [
+                (
+                    "disp_deferred",
+                    jax.make_jaxpr(
+                        lambda xi, wi, si, di, mi: batch_split_ragged.dispatch(
+                            m, xi, (wi, si, di, mi), defer_dequant=True
+                        )
+                    )(x, w, sel, dens, mask),
+                    False,
+                ),
+                (
+                    "combine_prequant",
+                    jax.make_jaxpr(lambda yq, xi, r: batch_split_ragged.combine(m, yq, xi, r, prequantized=True))(
+                        y_q_sh, x, rag_dummy
+                    ),
+                    False,
+                ),
+                (
+                    "combine_bwd_deferred",
+                    jax.make_jaxpr(lambda go, xi, r: batch_split_ragged.combine_bwd(m, go, xi, r, defer_dequant=True))(
+                        g_out, x, rag_dummy
+                    ),
+                    True,
+                ),
+            ]
+        )
+      if not method and emb_dim == 1024 and rbf > 0.0:
+
+        def _disp_vjp_single(xi, wi, si, di, mi, gxr, gwr, gd):
+          def _fn(a, b_):
+            xv, _, rag = batch_split_ragged.dispatch(m, a, (b_, si, di, mi))
+            return xv, rag[0], rag[1]
+
+          _, vjp_fn = jax.vjp(_fn, xi, wi)
+          return vjp_fn((gxr, gwr, gd))
+
+        def _comb_vjp(yr, go, xi, r):
+          _, vjp_fn = jax.vjp(lambda z: batch_split_ragged.combine(m, z, xi, r), yr)
+          return vjp_fn(go)[0]
+
+        cases.extend(
+            [
+                (
+                    "dispatch_vjp",
+                    jax.make_jaxpr(_disp_vjp_single)(x, w, sel, dens, mask, g_x_recv, g_w_recv, g_dens),
+                    True,
+                ),
+                ("combine_vjp", jax.make_jaxpr(_comb_vjp)(y_recv_sh, g_out, x, rag_dummy), True),
+            ]
+        )
+
+    for cname, jp, expect_zero_a2a in cases:
+      infos = _find_all_r2a_info(jp)
+      self.assertNotEmpty(infos, cname)
+      is_deferred = cname in ("disp_deferred", "combine_bwd_deferred", "combine_prequant")
+      is_packed_rowwise_disp_bwd = cname == "dispatch_bwd" and method == "rowwise"
+      # Expected per-leg receive-buffer producer and post-collective `select_n` on the TPU wire:
+      tok_empty_map = {
+          "disp_fresh": bool(method) or rbf <= 0.0,
+          "disp_remat": bool(method) or rbf <= 0.0,
+          "dispatch_bwd": (not is_packed_rowwise_disp_bwd) and (expect_3d or bool(method)),
+          "combine_eager": method == "rowwise" or (not method and expect_3d),
+          "combine_bwd_eager": bool(method),
+          "disp_deferred": True,
+          "combine_prequant": False,
+          "combine_bwd_deferred": True,
+      }
+      tok_select_map = {
+          "disp_fresh": bool(method),
+          "disp_remat": bool(method),
+          "dispatch_bwd": (not is_packed_rowwise_disp_bwd) and (expect_3d or bool(method)),
+          "combine_eager": method == "rowwise" or (not method and expect_3d),
+          "combine_bwd_eager": bool(method),
+          "disp_deferred": False,
+          "combine_prequant": False,
+          "combine_bwd_deferred": False,
+      }
+      for op_shape, op_dt, prod, uses_concat, has_select in infos:
+        if len(op_shape) > 1:
+          if is_packed_rowwise_disp_bwd:
+            self.assertTrue(
+                len(op_shape) == 2 and op_shape[1] >= emb_dim + 4, f"{cname}: expected 2D packed width, got {op_shape}"
+            )
+            self.assertTrue(uses_concat, f"{cname}: expected packed concatenate for rowwise dispatch_bwd")
+            self.assertEqual(prod, "broadcast_in_dim", f"{cname}: expected zeros buf, got {prod}")
+            self.assertFalse(has_select, f"{cname}: unexpected post-collective select_n")
+          else:
+            self.assertFalse(uses_concat, f"{cname}: unexpected concatenate feeding R2A {op_shape} {op_dt}")
+            if expect_3d and not is_deferred:
+              self.assertEqual(
+                  op_shape[1:], (emb_dim // 128, 128), f"{cname}: expected rank-3 token wire, got {op_shape}"
+              )
+            else:
+              self.assertEqual(op_shape[1:], (emb_dim,), f"{cname}: expected rank-2 token wire, got {op_shape}")
+            if cname in tok_empty_map:
+              want_empty = tok_empty_map[cname]
+              self.assertEqual(prod, "empty" if want_empty else "broadcast_in_dim", f"{cname}: token buf {op_shape}")
+              self.assertEqual(has_select, tok_select_map[cname], f"{cname}: token post-select {op_shape}")
+        else:
+          self.assertEqual(op_dt, jnp.float32, f"{cname}: expected f32 1D weight/scale, got {op_dt}")
+          self.assertFalse(uses_concat, f"{cname}: unexpected concatenate on 1D R2A")
+          want_1d_empty = not is_packed_rowwise_disp_bwd
+          self.assertEqual(prod, "empty" if want_1d_empty else "broadcast_in_dim", f"{cname}: 1D buf")
+      if cname == "dispatch_vjp":
+        tok_infos = [i for i in infos if len(i[0]) > 1]
+        self.assertEqual([(i[2], i[4]) for i in tok_infos], [("broadcast_in_dim", False), ("empty", True)], cname)
+      elif cname == "combine_vjp":
+        tok_infos = [i for i in infos if len(i[0]) > 1]
+        self.assertEqual([(i[2], i[4]) for i in tok_infos], [("empty", True), ("broadcast_in_dim", False)], cname)
+      if has_scale and cname in ("disp_fresh", "dispatch_bwd", "combine_eager", "combine_bwd_eager", "disp_remat"):
+        self.assertGreaterEqual(sum(1 for shp, *_ in infos if len(shp) == 1), 1, cname)
+      if expect_zero_a2a:
+        a2as = [e for e in _collect_jaxpr_eqns(jp) if e.primitive is jax.lax.all_to_all_p]
+        self.assertEmpty(a2as, f"{cname}: unexpected all_to_all ops: {a2as}")
+
+  def test_tpu_wire_jaxpr_contract(self):
+    """On TPU wire, buffer producers, post-collective masks, 3D/2D shapes, and 0 `all_to_all` match expectations."""
+    for emb_dim, expect_3d in ((1024, True), (16, False)):
+      for method, has_scale in (("", False), ("fixed,16.0", False), ("rowwise", True)):
+        self._assert_tpu_wire_jaxpr_for(emb_dim, expect_3d, method, has_scale)
+    self._assert_tpu_wire_jaxpr_for(1024, True, "", False, rbf=-1.0)
+
+  def _run_tpu_wire_parity_and_poison(  # pylint: disable=too-many-positional-arguments
+      self,
+      *,
+      ep: int,
+      fsdp: int,
+      tp: int,
+      emb_dim: int,
+      dtype: str,
+      fwd_m: str,
+      bwd_m: str,
+      rbf: float,
+      force_overflow: bool,
+      has_mask: bool,
+      use_ragged_sort: bool,
+      check_vma: bool,
+      shard_mode: str,
+      poison_byte: int,
+      seed: int,
+      include_deferred_prequant: bool = True,
+  ):
+    """Verifies exact `tpu_wire=True` vs `False` parity and NaN-poison safety across all 4 public primitives."""
+    cfg, mesh, m = self._build_moe(
+        ep=ep,
+        fsdp=fsdp,
+        tp=tp,
+        emb_dim=emb_dim,
+        dtype=dtype,
+        float32_gate_logits=False,
+        shard_mode=shard_mode,
+        check_vma=check_vma,
+        ragged_buffer_factor=rbf,
+        use_ragged_sort=use_ragged_sort,
+        dispatch_fwd_method=fwd_m,
+        dispatch_bwd_method=bwd_m,
+        combine_fwd_method=fwd_m,
+        combine_bwd_method=bwd_m,
+    )
+    b, s, k = cfg.global_batch_size_to_train_on, cfg.max_target_length, cfg.num_experts_per_tok
+    forced_sel = None
+    if force_overflow or has_mask:
+      rng_sel = np.random.default_rng(seed + 5)
+      if force_overflow:
+        forced_sel = np.broadcast_to(np.arange(k, dtype=np.int32)[None, None, :], (b, s, k)).copy()
+      else:
+        forced_sel = (
+            np.stack([rng_sel.choice(cfg.num_experts, size=k, replace=False) for _ in range(b * s)], axis=0)
+            .reshape(b, s, k)
+            .astype(np.int32)
+        )
+      forced_sel[0, 0, -1] = -1
+
+    x, route_in, specs = self._make_inputs(
+        cfg,
+        mesh,
+        m,
+        seed=seed,
+        has_dens=True,
+        has_mask=has_mask,
+        forced_sel=forced_sel,
+        spread_rows=("rowwise" in (fwd_m, bwd_m)),
+    )
+    w, sel, dens, mask = route_in
+    rng = np.random.default_rng(seed + 1)
+    t_size = int(np.prod([mesh.shape[a] for a in specs.tok_axes]))
+    g_x_recv = jnp.asarray(rng.normal(size=(t_size, specs.buffer_size, emb_dim)), dtype=x.dtype)
+    g_w_recv = jnp.asarray(rng.normal(size=(t_size, specs.buffer_size)), dtype=jnp.float32)
+    g_dens = jnp.asarray(rng.normal(size=dens.shape), dtype=dens.dtype)
+    y_recv = jnp.asarray(rng.normal(size=(t_size, specs.buffer_size, emb_dim // tp)), dtype=x.dtype)
+    g_out = jnp.asarray(rng.normal(size=(b, s, emb_dim // tp)), dtype=x.dtype)
+    if shard_mode == "explicit":
+      g_x_recv = jax.device_put(g_x_recv, NamedSharding(mesh, specs.x_recv_pspec))
+      g_w_recv = jax.device_put(g_w_recv, NamedSharding(mesh, specs.w_recv_pspec))
+      g_dens = jax.device_put(g_dens, NamedSharding(mesh, specs.dens_pspec))
+      y_recv = jax.device_put(y_recv, NamedSharding(mesh, specs.y_recv_pspec))
+      g_out = jax.device_put(g_out, NamedSharding(mesh, specs.output_pspec))
+
+    zero_init_disp = rbf > 0.0 or (not use_ragged_sort and batch_split_ragged._has_expert_quantization(m))  # pylint: disable=protected-access
+    disp_tail_zero = zero_init_disp or bool(fwd_m)
+    do_def_preq = include_deferred_prequant and ep > 1 and fwd_m.startswith("fixed,") and bwd_m.startswith("fixed,")
+
+    def _run_bundle(tpu_wire: bool, poison_fn=None):
+      def _bundle(xi, wi, si, di, mi, gxr, gwr, gd, yr, go):  # pylint: disable=too-many-positional-arguments
+        x_fwd, xs_fwd, rag_fwd = batch_split_ragged.dispatch(m, xi, (wi, si, di, mi))
+        w_fwd, _, _, _, meta = rag_fwd
+
+        def _disp_differentiable(a, b_):
+          xv, _, rag = batch_split_ragged.dispatch(m, a, (b_, si, di, mi))
+          if not disp_tail_zero:
+
+            @functools.partial(
+                jax.shard_map,
+                mesh=mesh,
+                in_specs=(specs.x_recv_pspec, specs.meta_pspecs),
+                out_specs=specs.x_recv_pspec,
+                check_vma=check_vma,
+            )
+            def _zero_tail(al, ml):
+              kept = jnp.sum(ml.all_shards_group_sizes[0, :, jax.lax.axis_index(specs.ep_axis)])
+              valid = (jnp.arange(specs.buffer_size, dtype=kept.dtype) < kept)[:, None]
+              return jnp.where(valid, al[0], jnp.zeros((), al.dtype))[None]
+
+            xv = _zero_tail(xv, rag[4])
+          return xv, rag[0], rag[1]
+
+        (_, _, _), vjp_d = jax.vjp(_disp_differentiable, xi, wi)
+        gx_vjp, gw_vjp = vjp_d((gxr, gwr, gd))
+
+        rag_full = (w_fwd, di, si, mi, meta)
+        x_rem, xs_rem, _ = batch_split_ragged.dispatch(
+            m, xi, (wi, si, di, mi), precomputed_meta=meta, precomputed_w_recv=w_fwd
+        )
+        gx_exp, (gw_exp, gd_exp) = batch_split_ragged.dispatch_bwd(m, xi, (wi, si, di, mi), gxr, (gwr, gd), rag_full)
+
+        # Combine (eager + autodiff VJP) and combine_bwd (eager).
+        c_eager, vjp_c = jax.vjp(lambda y_: batch_split_ragged.combine(m, y_, xi, rag_full), yr)
+        (gy_vjp,) = vjp_c(go)
+        cb_eager = batch_split_ragged.combine_bwd(m, go, xi, rag_full, defer_dequant=False)
+
+        extra = ()
+        if do_def_preq:
+          x_df, xs_df, rag_df = batch_split_ragged.dispatch(m, xi, (wi, si, di, mi), defer_dequant=True)
+          x_dr, xs_dr, _ = batch_split_ragged.dispatch(
+              m, xi, (wi, si, di, mi), precomputed_meta=meta, precomputed_w_recv=w_fwd, defer_dequant=True
+          )
+          yq = batch_split_ragged.quantize_combine_input(m, yr, xi)
+          c_pre, vjp_cp = jax.vjp(lambda z: batch_split_ragged.combine(m, z, xi, rag_full, prequantized=True), yq)
+          (gy_pre_vjp,) = vjp_cp(go)
+          cb_df, cb_dfs = batch_split_ragged.combine_bwd(m, go, xi, rag_full, defer_dequant=True)
+          extra = (x_df, xs_df, rag_df[0], x_dr, xs_dr, c_pre, gy_pre_vjp, cb_df, cb_dfs)
+
+        return (
+            x_fwd,
+            xs_fwd,
+            w_fwd,
+            meta,
+            x_rem,
+            xs_rem,
+            gx_vjp,
+            gw_vjp,
+            gx_exp,
+            gw_exp,
+            gd_exp,
+            c_eager,
+            gy_vjp,
+            cb_eager,
+            extra,
+        )
+
+      with mock.patch.object(batch_split_ragged, "_use_tpu_wire", return_value=tpu_wire):
+        if poison_fn is None:
+          return jax.jit(_bundle)(x, w, sel, dens, mask, g_x_recv, g_w_recv, g_dens, y_recv, g_out)
+
+        def _poison_bundle(*args):
+          return _bundle(*args)
+
+        with mock.patch("jax.lax.empty", side_effect=poison_fn) as empty_spy:
+          res = jax.jit(_poison_bundle)(x, w, sel, dens, mask, g_x_recv, g_w_recv, g_dens, y_recv, g_out)
+        self.assertGreater(empty_spy.call_count, 0)
+        return res
+
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      ref = _run_bundle(False)
+      tpu = _run_bundle(True)
+      tpu_poison = _run_bundle(True, poison_fn=_make_poison_empty(poison_byte))
+
+    meta_ref = ref[3]
+    ash_np = np.asarray(meta_ref.all_shards_group_sizes)
+    ep_by_t = self._ep_by_t(specs, mesh)
+
+    # Compare whole arrays wherever tail is zero today, and `[t, :kept]` where uninitialized by design.
+    for cand_idx, (cand, label) in enumerate(((tpu, "tpu_vs_ref"), (tpu_poison, "poison_vs_ref"))):
+      del cand_idx
+      # Whole zero-tailed arrays: w_fwd, gx/gw VJP & explicit, gd_exp, c_eager, gy_vjp, cb_eager.
+      for idx, name in (
+          (2, "w_fwd"),
+          (6, "gx_vjp"),
+          (7, "gw_vjp"),
+          (8, "gx_exp"),
+          (9, "gw_exp"),
+          (10, "gd_exp"),
+          (11, "c_eager"),
+          (12, "gy_vjp"),
+          (13, "cb_eager"),
+      ):
+        a = np.asarray(cand[idx], np.float32)
+        b_arr = np.asarray(ref[idx], np.float32)
+        self.assertTrue(np.all(np.isfinite(a)), f"{label}:{name}")
+        np.testing.assert_allclose(a, b_arr, rtol=0.0, atol=0.0, equal_nan=False, err_msg=f"{label}:{name}")
+
+      for idx, name in ((0, "x_fwd"), (4, "x_rem")):
+        a = np.asarray(cand[idx], np.float32)
+        b_arr = np.asarray(ref[idx], np.float32)
+        if disp_tail_zero:
+          self.assertTrue(np.all(np.isfinite(a)), f"{label}:{name}")
+          np.testing.assert_allclose(a, b_arr, rtol=0.0, atol=0.0, equal_nan=False, err_msg=f"{label}:{name}")
+        else:
+          for t_idx, ep_idx in enumerate(ep_by_t):
+            kept = min(int(ash_np[t_idx, :, ep_idx].sum()), specs.buffer_size)
+            self.assertTrue(np.all(np.isfinite(a[t_idx, :kept])), f"{label}:{name}")
+            np.testing.assert_allclose(
+                a[t_idx, :kept], b_arr[t_idx, :kept], rtol=0.0, atol=0.0, equal_nan=False, err_msg=f"{label}:{name}"
+            )
+
+      if do_def_preq:
+        # extra = (x_df, xs_df, rag_df[0], x_dr, xs_dr, c_pre, gy_pre_vjp, cb_df, cb_dfs)
+        c_ex, r_ex = cand[14], ref[14]
+        for idx, name in ((1, "xs_df"), (2, "w_df"), (4, "xs_dr"), (5, "c_pre"), (6, "gy_pre_vjp"), (8, "cb_dfs")):
+          a = np.asarray(c_ex[idx], np.float32)
+          b_arr = np.asarray(r_ex[idx], np.float32)
+          self.assertTrue(np.all(np.isfinite(a)), f"{label}:{name}")
+          np.testing.assert_allclose(a, b_arr, rtol=0.0, atol=0.0, equal_nan=False, err_msg=f"{label}:{name}")
+        for idx, name in ((0, "x_df"), (3, "x_dr"), (7, "cb_df")):
+          a = np.asarray(c_ex[idx], np.float32)
+          b_arr = np.asarray(r_ex[idx], np.float32)
+          for t_idx, ep_idx in enumerate(ep_by_t):
+            kept = min(int(ash_np[t_idx, :, ep_idx].sum()), specs.buffer_size)
+            self.assertTrue(np.all(np.isfinite(a[t_idx, :kept])), f"{label}:{name}")
+            np.testing.assert_allclose(
+                a[t_idx, :kept], b_arr[t_idx, :kept], rtol=0.0, atol=0.0, equal_nan=False, err_msg=f"{label}:{name}"
+            )
+
+    if force_overflow:
+      self.assertGreater(int(ash_np[0, :, 0].sum()), specs.buffer_size)
+
+  def test_tpu_wire_parity_and_poison_pr(self):
+    """Fast PR coverage: TPU wire matches packed wire and stays NaN-safe across overflow and dropless+masked."""
+    self._run_tpu_wire_parity_and_poison(
+        ep=4,
+        fsdp=1,
+        tp=1,
+        emb_dim=16,
+        dtype="bfloat16",
+        fwd_m="fixed,16.0",
+        bwd_m="fixed,1024.0",
+        rbf=0.75,
+        force_overflow=True,
+        has_mask=True,
+        use_ragged_sort=False,
+        check_vma=False,
+        shard_mode="explicit",
+        poison_byte=0xFF,
+        seed=301,
+        include_deferred_prequant=True,
+    )
+    self._run_tpu_wire_parity_and_poison(
+        ep=4,
+        fsdp=1,
+        tp=1,
+        emb_dim=1024,
+        dtype="bfloat16",
+        fwd_m="",
+        bwd_m="",
+        rbf=-1.0,
+        force_overflow=False,
+        has_mask=True,
+        use_ragged_sort=True,
+        check_vma=False,
+        shard_mode="explicit",
+        poison_byte=0x7F,
+        seed=305,
+        include_deferred_prequant=False,
+    )
+    self._run_tpu_wire_parity_and_poison(
+        ep=2,
+        fsdp=2,
+        tp=1,
+        emb_dim=16,
+        dtype="bfloat16",
+        fwd_m="fixed,16.0@e5m2",
+        bwd_m="fixed,1024.0@e4m3",
+        rbf=1.5,
+        force_overflow=False,
+        has_mask=True,
+        use_ragged_sort=False,
+        check_vma=True,
+        shard_mode="auto",
+        poison_byte=0xFF,
+        seed=315,
+        include_deferred_prequant=False,
+    )
+
+  # PR coverage: `test_tpu_wire_parity_and_poison_pr` and `test_tpu_wire_jaxpr_contract`.
+  @parameterized.named_parameters(
+      (
+          "ep4_plain_dropless_masked",
+          4,
+          1,
+          1,
+          16,
+          "bfloat16",
+          "",
+          "",
+          -1.0,
+          False,
+          True,
+          False,
+          False,
+          "explicit",
+          0xFF,
+          311,
+      ),
+      ("ep4_plain_overflow", 4, 1, 1, 16, "bfloat16", "", "", 0.75, True, True, False, False, "explicit", 0xFF, 312),
+      (
+          "ep4_rowwise_dropless",
+          4,
+          1,
+          1,
+          16,
+          "bfloat16",
+          "rowwise",
+          "rowwise",
+          -1.0,
+          False,
+          True,
+          False,
+          False,
+          "explicit",
+          0x7F,
+          313,
+      ),
+      (
+          "ep4_rowwise_overflow",
+          4,
+          1,
+          1,
+          16,
+          "bfloat16",
+          "rowwise",
+          "rowwise",
+          0.75,
+          True,
+          True,
+          False,
+          False,
+          "explicit",
+          0xFF,
+          314,
+      ),
+      (
+          "ep2_tp2_fixed",
+          2,
+          1,
+          2,
+          16,
+          "bfloat16",
+          "fixed,16.0",
+          "fixed,1024.0",
+          0.75,
+          True,
+          True,
+          False,
+          False,
+          "explicit",
+          0x7F,
+          316,
+      ),
+      (
+          "ep4_d1024_plain_overflow",
+          4,
+          1,
+          1,
+          1024,
+          "bfloat16",
+          "",
+          "",
+          0.75,
+          True,
+          True,
+          False,
+          False,
+          "explicit",
+          0xFF,
+          317,
+      ),
+      (
+          "ep4_d640_plain_overflow",
+          4,
+          1,
+          1,
+          640,
+          "bfloat16",
+          "",
+          "",
+          0.75,
+          True,
+          True,
+          False,
+          False,
+          "explicit",
+          0xFF,
+          318,
+      ),
+      (
+          "ep4_d1024_rowwise_overflow",
+          4,
+          1,
+          1,
+          1024,
+          "bfloat16",
+          "rowwise",
+          "rowwise",
+          0.75,
+          True,
+          True,
+          False,
+          False,
+          "explicit",
+          0xFF,
+          319,
+      ),
+  )
+  @pytest.mark.scheduled_only
+  def test_tpu_wire_parity_and_poison_matrix(  # pylint: disable=too-many-positional-arguments
+      self,
+      ep,
+      fsdp,
+      tp,
+      emb_dim,
+      dtype,
+      fwd_m,
+      bwd_m,
+      rbf,
+      force_overflow,
+      has_mask,
+      use_ragged_sort,
+      check_vma,
+      shard_mode,
+      poison_byte,
+      seed,
+  ):
+    """Scheduled sweep across plain/rowwise/fixed, dropless+masked, capped overflow, check_vma, TP, and D=1024."""
+    self._run_tpu_wire_parity_and_poison(
+        ep=ep,
+        fsdp=fsdp,
+        tp=tp,
+        emb_dim=emb_dim,
+        dtype=dtype,
+        fwd_m=fwd_m,
+        bwd_m=bwd_m,
+        rbf=rbf,
+        force_overflow=force_overflow,
+        has_mask=has_mask,
+        use_ragged_sort=use_ragged_sort,
+        check_vma=check_vma,
+        shard_mode=shard_mode,
+        poison_byte=poison_byte,
+        seed=seed,
+    )
+
+
+class BatchSplitRaggedTPUTest(_BatchSplitRaggedHelpers, parameterized.TestCase):
+  """Real-TPU parity and HLO contract tests for `batch_split_ragged`."""
+
+  @staticmethod
+  def _assert_no_entry_buffer_broadcast(hlo_text: str, min_buf_elems: int, label: str):
+    """Asserts the HLO ENTRY computation contains no standalone buffer-sized broadcast."""
+    entry_lines = []
+    in_entry = False
+    for line in hlo_text.splitlines():
+      if line.startswith("ENTRY "):
+        in_entry = True
+      if in_entry:
+        entry_lines.append(line)
+        if line.strip() == "}":
+          break
+    if not entry_lines:
+      raise AssertionError(f"{label}: could not locate ENTRY computation in HLO.")
+    bad = []
+    for line in entry_lines:
+      if "=" not in line:
+        continue
+      lhs, rhs = line.split("=", 1)
+      if re.search(r"\bbroadcast\(", rhs):
+        m = re.search(r"\[([\d,]+)\]", lhs)
+        if m and math.prod(int(d) for d in m.group(1).split(",")) >= min_buf_elems:
+          bad.append(line.strip())
+    if bad:
+      raise AssertionError(f"{label}: unexpected ENTRY buffer-sized broadcast(s): {bad}")
+
+  @parameterized.named_parameters(
+      ("d1024", 1024, 0.75, "", "", True, False),
+      ("d640", 640, 0.75, "", "", True, False),
+      ("d1024_rowwise", 1024, 0.75, "rowwise", "rowwise", True, True),
+      ("d1024_dropless_masked", 1024, -1.0, "", "", False, False),
+  )
+  @pytest.mark.tpu_only
+  def test_tpu_wire_parity_and_no_entry_broadcast(  # pylint: disable=too-many-positional-arguments
+      self,
+      emb_dim: int,
+      rbf: float,
+      fwd_m: str,
+      bwd_m: str,
+      force_overflow: bool,
+      spread_rows: bool,
+  ):
+    """4-chip TPU wire matches packed wire across capped/dropless/rowwise FP8 and emits 0 ENTRY buffer broadcasts."""
+    if jax.device_count() < 4:
+      self.skipTest(f"Requires >= 4 TPU devices, got {jax.device_count()}.")
+    cfg, mesh, m = self._build_moe(
+        ep=4,
+        fsdp=1,
+        tp=1,
+        emb_dim=emb_dim,
+        dtype="bfloat16",
+        float32_gate_logits=True,
+        shard_mode="explicit",
+        check_vma=False,
+        ragged_buffer_factor=rbf,
+        dispatch_fwd_method=fwd_m,
+        dispatch_bwd_method=bwd_m,
+        combine_fwd_method=fwd_m,
+        combine_bwd_method=bwd_m,
+    )
+    self.assertTrue(batch_split_ragged._use_tpu_wire(m))  # pylint: disable=protected-access
+    b, s, k = cfg.global_batch_size_to_train_on, cfg.max_target_length, cfg.num_experts_per_tok
+    seed_base = 401 + emb_dim + (100 if fwd_m else 0) + (200 if rbf < 0 else 0)
+    rng_sel = np.random.default_rng(seed_base + 5)
+    if force_overflow:
+      forced_sel = np.broadcast_to(np.arange(k, dtype=np.int32)[None, None, :], (b, s, k)).copy()
+    else:
+      forced_sel = (
+          np.stack([rng_sel.choice(cfg.num_experts, size=k, replace=False) for _ in range(b * s)], axis=0)
+          .reshape(b, s, k)
+          .astype(np.int32)
+      )
+    forced_sel[0, 0, -1] = -1
+    x, route_in, specs = self._make_inputs(
+        cfg,
+        mesh,
+        m,
+        seed=seed_base,
+        has_dens=True,
+        has_mask=True,
+        forced_sel=forced_sel,
+        spread_rows=spread_rows,
+    )
+    w, sel, dens, mask = route_in
+    rng = np.random.default_rng(seed_base + 1)
+    t_size = int(np.prod([mesh.shape[a] for a in specs.tok_axes]))
+    n_slots = (b // t_size) * s * k
+    g_x_recv = jax.device_put(
+        jnp.asarray(rng.normal(size=(t_size, specs.buffer_size, emb_dim)), dtype=x.dtype),
+        NamedSharding(mesh, specs.x_recv_pspec),
+    )
+    g_w_recv = jax.device_put(
+        jnp.asarray(rng.normal(size=(t_size, specs.buffer_size)), dtype=jnp.float32),
+        NamedSharding(mesh, specs.w_recv_pspec),
+    )
+    g_dens = jax.device_put(
+        jnp.asarray(rng.normal(size=dens.shape), dtype=dens.dtype), NamedSharding(mesh, specs.dens_pspec)
+    )
+    y_recv = jax.device_put(
+        jnp.asarray(rng.normal(size=(t_size, specs.buffer_size, emb_dim)), dtype=x.dtype),
+        NamedSharding(mesh, specs.y_recv_pspec),
+    )
+    g_out = jax.device_put(
+        jnp.asarray(rng.normal(size=(b, s, emb_dim)), dtype=x.dtype),
+        NamedSharding(mesh, specs.output_pspec),
+    )
+
+    def _compile_and_run(tpu_wire: bool):
+      @jax.jit
+      def _disp_fn(xi, wi, si, di, mi):
+        return batch_split_ragged.dispatch(m, xi, (wi, si, di, mi))
+
+      @jax.jit
+      def _disp_bwd_fn(xi, wi, si, di, mi, gxr, gwr, gd, r):
+        return batch_split_ragged.dispatch_bwd(m, xi, (wi, si, di, mi), gxr, (gwr, gd), r)
+
+      @jax.jit
+      def _comb_fn(yr, xi, r):
+        return batch_split_ragged.combine(m, yr, xi, r)
+
+      @jax.jit
+      def _comb_bwd_fn(go, xi, r):
+        return batch_split_ragged.combine_bwd(m, go, xi, r, defer_dequant=False)
+
+      ctx = (
+          contextlib.nullcontext()
+          if tpu_wire
+          else mock.patch.object(batch_split_ragged, "_use_tpu_wire", return_value=False)
+      )
+      with ctx:
+        c_disp = _disp_fn.lower(x, w, sel, dens, mask).compile()
+        x_fwd, xs_fwd, rag = c_disp(x, w, sel, dens, mask)
+        c_dbwd = _disp_bwd_fn.lower(x, w, sel, dens, mask, g_x_recv, g_w_recv, g_dens, rag).compile()
+        gx_db, (gw_db, gd_db) = c_dbwd(x, w, sel, dens, mask, g_x_recv, g_w_recv, g_dens, rag)
+        c_comb = _comb_fn.lower(y_recv, x, rag).compile()
+        c_out = c_comb(y_recv, x, rag)
+        c_cbwd = _comb_bwd_fn.lower(g_out, x, rag).compile()
+        cb_out = c_cbwd(g_out, x, rag)
+
+      hlos = {
+          "dispatch": c_disp.as_text(),
+          "dispatch_bwd": c_dbwd.as_text(),
+          "combine": c_comb.as_text(),
+          "combine_bwd": c_cbwd.as_text(),
+      }
+      vals = (x_fwd, xs_fwd, rag[0], rag[4].all_shards_group_sizes, gx_db, gw_db, gd_db, c_out, cb_out)
+      return vals, hlos
+
+    with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+      tpu_vals, tpu_hlos = _compile_and_run(True)
+      packed_vals, _ = _compile_and_run(False)
+
+    tag = f"d{emb_dim}_{fwd_m or 'bf16'}_{'overflow' if force_overflow else 'dropless'}"
+    min_buf_elems = min(n_slots, specs.buffer_size) * emb_dim
+    a2a_re = re.compile(r"(?<!ragged-)all-to-all(?:-start)?\(")
+    ra2a_re = re.compile(r"\bragged-all-to-all(?:-start)?\(")
+    empty_ops = {
+        "dispatch": rbf <= 0.0 or bool(fwd_m),
+        "dispatch_bwd": emb_dim % 1024 == 0 and fwd_m != "rowwise",
+        "combine": (not fwd_m.startswith("fixed")) and (bool(fwd_m) or emb_dim % 1024 == 0),
+        "combine_bwd": bool(bwd_m),
+    }
+    for op_name, hlo in tpu_hlos.items():
+      if empty_ops[op_name]:
+        self._assert_no_entry_buffer_broadcast(hlo, min_buf_elems, f"{tag}:{op_name}")
+      ra2a_lines = [ln.strip() for ln in hlo.splitlines() if "=" in ln and ra2a_re.search(ln.split("=", 1)[1])]
+      self.assertNotEmpty(ra2a_lines, f"{tag}:{op_name}")
+      if emb_dim % 1024 == 0:
+        expected_lanes = f",{emb_dim // 128},128]"
+        if fwd_m == "rowwise" and op_name == "dispatch_bwd":
+          self.assertLen(ra2a_lines, 2, f"{tag}:{op_name} expected 2 packed+scale R2As, got {ra2a_lines}")
+          self.assertFalse(
+              any(expected_lanes in ln for ln in ra2a_lines),
+              f"{tag}:{op_name} unexpected rank-3 {expected_lanes} on packed rowwise path: {ra2a_lines}",
+          )
+          self.assertTrue(
+              any(("u8[" in ln or "f8e5m2[" in ln) for ln in ra2a_lines),
+              f"{tag}:{op_name} expected packed byte/FP8 ragged-all-to-all in {ra2a_lines}",
+          )
+        else:
+          self.assertTrue(
+              any(expected_lanes in ln for ln in ra2a_lines),
+              f"{tag}:{op_name} expected rank-3 token ragged-all-to-all in {ra2a_lines}",
+          )
+          if fwd_m == "rowwise":
+            fp8_tok = "f8e5m2[" if op_name == "combine_bwd" else "f8e4m3fn["
+            self.assertTrue(
+                any(fp8_tok in ln and expected_lanes in ln for ln in ra2a_lines),
+                f"{tag}:{op_name} expected rank-3 {fp8_tok} ragged-all-to-all in {ra2a_lines}",
+            )
+      if op_name in ("dispatch_bwd", "combine_bwd"):
+        a2a_lines = [ln.strip() for ln in hlo.splitlines() if "=" in ln and a2a_re.search(ln.split("=", 1)[1])]
+        self.assertEmpty(a2a_lines, f"{tag}:{op_name} unexpected all-to-all: {a2a_lines}")
+
+    self.assertIsNone(tpu_vals[1])
+    self.assertIsNone(packed_vals[1])
+    ash_np = np.asarray(tpu_vals[3])
+    ep_by_t = self._ep_by_t(specs, mesh)
+    if rbf <= 0.0:
+      # Masked tokens leave combine receive prefixes strictly shorter than `n_slots`.
+      self.assertTrue(
+          any(int(ash_np[t_idx, ep_idx, :].sum()) < n_slots for t_idx, ep_idx in enumerate(ep_by_t)),
+          f"{tag}: expected combine prefix strictly shorter than n_slots={n_slots}",
+      )
+
+    disp_tail_zero = rbf > 0.0 or bool(fwd_m) or batch_split_ragged._has_expert_quantization(m)  # pylint: disable=protected-access
+    x_got = np.asarray(tpu_vals[0], np.float32)
+    x_want = np.asarray(packed_vals[0], np.float32)
+    if disp_tail_zero:
+      self.assertTrue(np.all(np.isfinite(x_got)), f"{tag}:x_fwd")
+      np.testing.assert_allclose(x_got, x_want, rtol=0.0, atol=0.0, equal_nan=False, err_msg=f"{tag}:x_fwd")
+    else:
+      for t_idx, ep_idx in enumerate(ep_by_t):
+        kept = min(int(ash_np[t_idx, :, ep_idx].sum()), specs.buffer_size)
+        self.assertTrue(np.all(np.isfinite(x_got[t_idx, :kept])), f"{tag}:x_fwd[{t_idx}]")
+        np.testing.assert_allclose(
+            x_got[t_idx, :kept],
+            x_want[t_idx, :kept],
+            rtol=0.0,
+            atol=0.0,
+            equal_nan=False,
+            err_msg=f"{tag}:x_fwd[{t_idx}]",
+        )
+
+    for name, got, want in zip(
+        ("w_fwd", "gx_db", "gw_db", "gd_db", "c_out", "cb_out"),
+        (tpu_vals[2], *tpu_vals[4:]),
+        (packed_vals[2], *packed_vals[4:]),
+        strict=True,
+    ):
+      got_np = np.asarray(got, np.float32)
+      want_np = np.asarray(want, np.float32)
+      self.assertTrue(np.all(np.isfinite(got_np)), f"{tag}:{name}")
+      np.testing.assert_allclose(got_np, want_np, rtol=0.0, atol=0.0, equal_nan=False, err_msg=f"{tag}:{name}")
 
 
 if __name__ == "__main__":
