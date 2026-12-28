@@ -19,6 +19,7 @@ nnx_decoders_test.py (TestNNXDecoderPrefetchGradParity).
 """
 
 import collections
+import importlib.metadata
 import re
 import types
 import unittest
@@ -3345,6 +3346,70 @@ class FsdpPrefetchCommonTest(unittest.TestCase):
       g_ref, g_reb = _grads(carry, w, consts)
     for got, exp in zip(jax.tree.leaves(g_reb), jax.tree.leaves(g_ref)):
       np.testing.assert_allclose(np.asarray(got), np.asarray(exp), rtol=1e-6, atol=1e-6)
+
+  def test_common_host_stack_pytree_round_trip_and_explicit_scalar_memory_kind(self):
+    if jax.device_count() < 4:
+      self.skipTest("Needs 4 devices.")
+    mesh = jax.make_mesh((2, 2), ("data", "fsdp"), axis_types=(AxisType.Explicit,) * 2, devices=jax.devices()[:4])
+    dp_shd, rep_shd = NamedSharding(mesh, PartitionSpec("data", None)), NamedSharding(mesh, PartitionSpec())
+    with jax.set_mesh(mesh):
+      c0 = (
+          jax.device_put(np.ones((2, 4), np.float32), dp_shd),
+          jax.device_put(jnp.asarray(1.5, jnp.bfloat16), rep_shd),
+      )
+      c1 = (
+          jax.device_put(np.full((2, 4), 3.0, np.float32), dp_shd),
+          jax.device_put(jnp.asarray(-2.0, jnp.bfloat16), rep_shd),
+      )
+
+      @jax.jit
+      def _round_trip(a0, a1):
+        buf = fsdp_prefetch_common.host_stack_write(fsdp_prefetch_common.host_stack_buffer(a0, 2), a0, 0)
+        buf = fsdp_prefetch_common.host_stack_write(buf, a1, 1)
+        return fsdp_prefetch_common.host_stack_read(buf, 0), fsdp_prefetch_common.host_stack_read(buf, 1)
+
+      out0, out1 = _round_trip(c0, c1)
+      scalar_jaxpr = str(
+          jax.make_jaxpr(lambda: fsdp_prefetch_common.with_memory_kind(jnp.asarray(1.25), "pinned_host"))()
+      )
+    self.assertIn("memory_kind=pinned_host", scalar_jaxpr)
+    self.assertIn("AbstractMesh('data': 2, 'fsdp': 2", scalar_jaxpr)
+    for got, exp in zip((*out0, *out1), (*c0, *c1)):
+      np.testing.assert_allclose(np.asarray(got, np.float32), np.asarray(exp, np.float32), rtol=0, atol=0)
+
+  def test_host_stack_buffer_v7x_libtpu_0054_guard(self):
+    v7x_mesh = _tpu_abstract_mesh((4,), ("fsdp",), device_kind="TPU7x")
+    v6e_mesh = _tpu_abstract_mesh((4,), ("fsdp",), device_kind="TPU v6e")
+    bf16_v7x = jax.ShapeDtypeStruct((4, 8), jnp.bfloat16, sharding=NamedSharding(v7x_mesh, PartitionSpec("fsdp", None)))
+    fp16_v7x = jax.ShapeDtypeStruct((4, 8), jnp.float16, sharding=NamedSharding(v7x_mesh, PartitionSpec("fsdp", None)))
+    f32_v7x = jax.ShapeDtypeStruct((4, 8), jnp.float32, sharding=NamedSharding(v7x_mesh, PartitionSpec("fsdp", None)))
+    bf16_v6e = jax.ShapeDtypeStruct((4, 8), jnp.bfloat16, sharding=NamedSharding(v6e_mesh, PartitionSpec("fsdp", None)))
+    with (
+        jax.sharding.use_abstract_mesh(v7x_mesh),
+        mock.patch.object(importlib.metadata, "version", return_value="0.0.54"),
+    ):
+      for bad in (bf16_v7x, fp16_v7x):
+        with self.assertRaisesRegex(RuntimeError, "0.0.54"):
+          jax.eval_shape(lambda x: fsdp_prefetch_common.host_stack_buffer(x, 2), bad)
+      self.assertEqual(jax.eval_shape(lambda x: fsdp_prefetch_common.host_stack_buffer(x, 2), f32_v7x).shape, (2, 4, 8))
+    for ver in ("0.0.53.2", "0.0.55"):
+      with (
+          jax.sharding.use_abstract_mesh(v7x_mesh),
+          mock.patch.object(importlib.metadata, "version", return_value=ver),
+      ):
+        self.assertEqual(
+            jax.eval_shape(lambda x: fsdp_prefetch_common.host_stack_buffer(x, 2), bf16_v7x).shape, (2, 4, 8)
+        )
+    with (
+        jax.sharding.use_abstract_mesh(v7x_mesh),
+        mock.patch.object(importlib.metadata, "version", side_effect=importlib.metadata.PackageNotFoundError),
+    ):
+      self.assertEqual(jax.eval_shape(lambda x: fsdp_prefetch_common.host_stack_buffer(x, 2), bf16_v7x).shape, (2, 4, 8))
+    with (
+        jax.sharding.use_abstract_mesh(v6e_mesh),
+        mock.patch.object(importlib.metadata, "version", return_value="0.0.54"),
+    ):
+      self.assertEqual(jax.eval_shape(lambda x: fsdp_prefetch_common.host_stack_buffer(x, 2), bf16_v6e).shape, (2, 4, 8))
 
 
 if __name__ == "__main__":

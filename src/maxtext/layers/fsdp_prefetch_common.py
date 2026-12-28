@@ -15,6 +15,7 @@
 """Shared FSDP weight-prefetch collective, SparseCore, mesh, and offload helpers."""
 
 import collections
+import importlib.metadata
 import math
 
 import jax
@@ -567,3 +568,93 @@ def keep_layer_inputs_on_device(remat_policy):
     return decision
 
   return policy
+
+
+_MEMORY_SPACES = {
+    "pinned_host": jax.memory.Space.Host,
+    "device": jax.memory.Space.Device,
+}
+
+
+def with_memory_kind(x, kind: str):
+  """`jax.device_put`s `x` to memory `kind` (`"pinned_host"` or `"device"`), keeping its sharding."""
+  if kind not in _MEMORY_SPACES:
+    raise ValueError(f"Unsupported memory kind {kind!r}; expected one of {sorted(_MEMORY_SPACES)}.")
+  s = jax.typeof(x).sharding
+  if not isinstance(s, NamedSharding):
+    return x
+  mesh = jax.sharding.get_abstract_mesh() if s.mesh.empty else s.mesh
+  if mesh.empty or not mesh.are_all_axes_explicit:
+    # Empty meshes (e.g. SingleDeviceSharding inside jit) and auto/mixed meshes cannot take a closed
+    # NamedSharding memory-kind constraint without breaking lowering or forcing replication.
+    return jax.device_put(x, _MEMORY_SPACES[kind])
+  target = s.with_memory_kind(kind) if mesh is s.mesh else NamedSharding(mesh, s.spec, memory_kind=kind)
+  return jax.device_put(x, target)
+
+
+def _leaf_targets_tpu7x(y) -> bool:
+  """Whether leaf `y` is placed on or traced under a TPU v7x mesh/device."""
+  s = getattr(jax.typeof(y), "sharding", None)
+  mesh = s.mesh if isinstance(s, NamedSharding) and not s.mesh.empty else jax.sharding.get_abstract_mesh()
+  dev = first_mesh_device(mesh)
+  if dev is None and isinstance(s, jax.sharding.SingleDeviceSharding):
+    dev = next(iter(s.device_set), None)
+  return (
+      dev is not None
+      and getattr(dev, "platform", None) == "tpu"
+      and any(tag in getattr(dev, "device_kind", "").lower() for tag in ("7x", "tpu7", "v7"))
+  )
+
+
+def _check_v7x_libtpu_host_stack_bug(carry) -> None:
+  """Fails closed when 16-bit host-stack offloading hits the broken libtpu 0.0.54 TPU v7x DMA tiling."""
+  if not any(
+      getattr(y, "dtype", None) in (jnp.bfloat16, jnp.float16) and _leaf_targets_tpu7x(y) for y in jax.tree.leaves(carry)
+  ):
+    return
+  try:
+    libtpu_ver = importlib.metadata.version("libtpu")
+  except importlib.metadata.PackageNotFoundError:
+    return
+  if libtpu_ver == "0.0.54":
+    raise RuntimeError(
+        "libtpu 0.0.54 has a TPU v7x 16-bit pinned-host dynamic-update-slice tiling bug that corrupts "
+        "offloaded activations; upgrade to libtpu>=0.0.55 or pin libtpu==0.0.53.2."
+    )
+
+
+def host_stack_buffer(carry, n: int):
+  """Uninitialized `[n, *shape]` buffer(s) in host memory matching `carry`'s pytree structure."""
+  _check_v7x_libtpu_host_stack_bug(carry)
+
+  def _alloc(y):
+    s = jax.typeof(y).sharding
+    out_sharding = (
+        NamedSharding(s.mesh, jax.sharding.PartitionSpec(None, *s.spec))
+        if isinstance(s, NamedSharding) and not s.mesh.empty and not s.mesh.are_all_axes_auto
+        else None
+    )
+    buf = jax.lax.broadcast_in_dim(jax.lax.empty((), y.dtype), (n,) + y.shape, (), out_sharding=out_sharding)
+    return with_memory_kind(buf, "pinned_host")
+
+  return jax.tree.map(_alloc, carry)
+
+
+def host_stack_write(buf, carry, idx):
+  """Writes `carry` into slot `idx` of host buffer `buf`, expanding axis 0 before the host copy."""
+  return jax.tree.map(
+      lambda b, y: jax.lax.dynamic_update_slice(b, with_memory_kind(y[None], "pinned_host"), (idx,) + (0,) * y.ndim),
+      buf,
+      carry,
+  )
+
+
+def host_stack_read(buf, idx):
+  """Reads slot `idx` from host buffer `buf` to device, squeezing axis 0 after the host copy."""
+  return jax.tree.map(
+      lambda b: jnp.squeeze(
+          with_memory_kind(jax.lax.dynamic_slice(b, (idx,) + (0,) * (b.ndim - 1), (1,) + b.shape[1:]), "device"),
+          axis=0,
+      ),
+      buf,
+  )
