@@ -732,6 +732,24 @@ def _maybe_reshard(x: jax.Array, spec: P, mesh: Any | None) -> jax.Array:
   return x
 
 
+def _apply_out_sharding(x: jax.Array, out_sharding: Any, mesh: Any | None) -> jax.Array:
+  """Applies `out_sharding` using `reshard` on `Explicit` meshes and `with_sharding_constraint` otherwise."""
+  if out_sharding is None:
+    return x
+  amb = jax.sharding.get_abstract_mesh()
+  effective_mesh = (
+      amb if (amb is not None and not amb.empty) else (mesh if mesh is not None else getattr(out_sharding, "mesh", None))
+  )
+  if _is_explicit_mesh(effective_mesh):
+    target = (
+        jax.sharding.NamedSharding(effective_mesh, out_sharding)
+        if isinstance(out_sharding, P) and (amb is None or amb.empty)
+        else out_sharding
+    )
+    return jax.sharding.reshard(x, target)
+  return jax.lax.with_sharding_constraint(x, out_sharding)
+
+
 def _can_move_vars(vars_list: Sequence[nnx.Variable]) -> bool:
   raw_leaves = [v.get_raw_value() for v in vars_list]
   return bool(raw_leaves) and not any(
@@ -1153,8 +1171,7 @@ class HostOffloadedEmbed(nnx.Embed):
           out = jnp.zeros(out_shape, dtype=target_dtype, out_sharding=sh_arg)
         else:
           out = jnp.zeros(out_shape, dtype=target_dtype)
-        if out_sharding is not None:
-          out = jax.lax.with_sharding_constraint(out, out_sharding)
+        out = _apply_out_sharding(out, out_sharding, mesh)
         return out
       active_map = getattr(_PREGATHERED_STATE, "mapping", None)
       if param_path is not None and active_map is not None and param_path in active_map:
@@ -1179,8 +1196,7 @@ class HostOffloadedEmbed(nnx.Embed):
           )
         entry["idx"] = idx + 1
         out = jax.lax.stop_gradient(pre_gathered) if isinstance(self.embedding, UntrainableParam) else pre_gathered
-        if out_sharding is not None:
-          out = jax.lax.with_sharding_constraint(out, out_sharding)
+        out = _apply_out_sharding(out, out_sharding, _active_mesh(self.embedding, pre_gathered, inputs))
         return out
       if _is_host_leaf(self.embedding):
         table = self.embedding.get_raw_value()
@@ -1190,8 +1206,7 @@ class HostOffloadedEmbed(nnx.Embed):
         out = _host_embed_lookup_vjp(table, inputs, target_dtype, row_axes, col_axes)
         if isinstance(self.embedding, UntrainableParam):
           out = jax.lax.stop_gradient(out)
-        if out_sharding is not None:
-          out = jax.lax.with_sharding_constraint(out, out_sharding)
+        out = _apply_out_sharding(out, out_sharding, mesh)
         return out
       return super().__call__(inputs, out_sharding=out_sharding)
 

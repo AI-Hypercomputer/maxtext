@@ -14,16 +14,23 @@
 
 """Unit tests for model_creation_utils.py."""
 
+import contextlib
 import dataclasses
+import os
+import subprocess
 import sys
 import tempfile
+import textwrap
 import types
+from typing import Any
 import unittest
 from unittest.mock import MagicMock, patch
+import warnings
 
 from absl.testing import absltest
 from etils import epath
 from flax import nnx
+from flax.core.spmd import logical_axis_rules
 import flax.linen as nn
 from flax.training import train_state
 import jax
@@ -33,7 +40,9 @@ from maxtext.common.common_types import MODEL_MODE_AUTOREGRESSIVE, MODEL_MODE_PR
 from maxtext.configs import pyconfig
 from maxtext.models import models
 from maxtext.utils import maxtext_utils
+from maxtext.utils import maxtext_utils_nnx
 from maxtext.utils import model_creation_utils
+from maxtext.utils import sharding as maxtext_sharding
 from maxtext.utils.model_creation_utils import (
     _align_checkpoint_to_model_shapes,
     _fix_restore_args_for_shape_mismatch,
@@ -484,6 +493,30 @@ class TestFuseMoeWeightsFusedKernelLayout(unittest.TestCase):
     sliced = _fuse_moe_halves_concatenated(wi_0, wi_1, wi_model, n_shards=2, num_slices=2)  # 3 + 2 rows
     self.assertTrue(sliced.sharding.is_equivalent_to(sharding, sliced.ndim))
     np.testing.assert_array_equal(np.asarray(sliced), np.asarray(single_pass))
+
+  def test_expert_parallel_embed_slices_explicit_mesh(self):
+    """`_fuse_moe_halves_concatenated` and `_sharded_zeros` work on Explicit meshes without monkey-patching."""
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 devices.")
+    devices = np.array(jax.devices()[:4]).reshape(2, 2)
+    mesh = Mesh(
+        devices,
+        ("expert", "model"),
+        axis_types=(jax.sharding.AxisType.Explicit, jax.sharding.AxisType.Explicit),
+    )
+    target_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("expert", None, "model"))
+    wi_0 = np.arange(2 * 5 * 8, dtype=np.float32).reshape(2, 5, 8)
+    wi_1 = -wi_0
+    wi_model = jax.device_put(jnp.zeros((2, 5, 32), dtype=np.float32), target_sharding)
+
+    for use_ambient_mesh in (False, True):
+      with self.subTest(use_ambient_mesh=use_ambient_mesh):
+        ctx = jax.set_mesh(mesh) if use_ambient_mesh else contextlib.nullcontext()
+        with ctx:
+          single_pass = _fuse_moe_halves_concatenated(wi_0, wi_1, wi_model, n_shards=2, num_slices=1)
+          sliced = _fuse_moe_halves_concatenated(wi_0, wi_1, wi_model, n_shards=2, num_slices=2)
+        self.assertTrue(sliced.sharding.is_equivalent_to(target_sharding, sliced.ndim))
+        np.testing.assert_array_equal(np.asarray(sliced), np.asarray(single_pass))
 
 
 class TestShardedZeroPad(unittest.TestCase):
@@ -2681,6 +2714,252 @@ class TestPretrainedPartialRestore(absltest.TestCase):
       np.testing.assert_array_equal(np.asarray(restored), np.asarray(stored))
     with self.subTest(name="expands_kv_heads_by_repeat"):
       np.testing.assert_array_equal(np.asarray(aligned), np.repeat(np.asarray(stored), 2, axis=1))
+
+
+class TestModelCreationUtilsIsolation(absltest.TestCase):
+  """Verifies `model_creation_utils` stays Tunix/vLLM-free on import."""
+
+  _BLOCKED_PREFIXES = (
+      "tunix",
+      "vllm",
+      "tpu_raiden",
+      "tpu_sync",
+      "maxtext.integration.tunix",
+      "maxtext.src.maxtext.integration.tunix",
+      "maxtext.integration.vllm",
+      "maxtext.src.maxtext.integration.vllm",
+  )
+
+  def test_imports_without_tunix_or_vllm_and_does_not_patch_jax(self):
+    if sys.executable:
+      script = textwrap.dedent(
+          f"""
+          import importlib
+          import importlib.abc
+          import sys
+          import jax
+
+          BLOCKED = {self._BLOCKED_PREFIXES!r}
+
+          class _Blocker(importlib.abc.MetaPathFinder):
+            def find_spec(self, fullname, path, target=None):
+              if any(fullname == p or fullname.startswith(p + ".") for p in BLOCKED):
+                raise ImportError(f"Blocked import: {{fullname}}")
+              return None
+
+          sys.meta_path.insert(0, _Blocker())
+          orig_wsc = jax.lax.with_sharding_constraint
+          orig_top_k = jax.lax.top_k
+          importlib.import_module({model_creation_utils.__name__!r})
+          assert jax.lax.with_sharding_constraint is orig_wsc, "jax.lax.with_sharding_constraint was monkey-patched"
+          assert jax.lax.top_k is orig_top_k, "jax.lax.top_k was monkey-patched"
+          leaked = [m for m in sys.modules if any(m == p or m.startswith(p + ".") for p in BLOCKED)]
+          assert not leaked, f"Unexpected blocked imports: {{leaked}}"
+          """
+      )
+      child_env = os.environ.copy()
+      pp_entries = [os.path.abspath(p) for p in sys.path]
+      existing_pp = child_env.get("PYTHONPATH", "")
+      if existing_pp:
+        pp_entries.extend(os.path.abspath(p) for p in existing_pp.split(os.pathsep) if p)
+      child_env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(pp_entries))
+      result = subprocess.run(
+          [sys.executable, "-c", script],
+          capture_output=True,
+          text=True,
+          cwd=tempfile.gettempdir(),
+          env=child_env,
+          check=False,
+      )
+      self.assertEqual(result.returncode, 0, msg=f"stderr:\n{result.stderr}\nstdout:\n{result.stdout}")
+      return
+
+    leaked = [m for m in sys.modules if any(m == p or m.startswith(p + ".") for p in self._BLOCKED_PREFIXES)]
+    self.assertEmpty(leaked)
+    self.assertFalse(getattr(jax.lax.with_sharding_constraint, "__module__", "").endswith("tunix_adapter"))
+
+
+class TestModelCreationUtilsDeprecationShims(absltest.TestCase):
+  """Verifies deprecated lazy Tunix shims on `model_creation_utils` remain functional."""
+
+  def _patch_tunix_adapter_module(self, fake_from_config):
+    """Installs a fake `tunix_adapter` module without importing real Tunix deps."""
+    pkg_prefix = model_creation_utils.__name__.rsplit(".utils.", 1)[0]
+    root_pkg = sys.modules[pkg_prefix]
+    integration_name = f"{pkg_prefix}.integration"
+    tunix_pkg_name = f"{integration_name}.tunix"
+    tunix_adapter_name = f"{tunix_pkg_name}.tunix_adapter"
+
+    fake_tunix_adapter: Any = types.ModuleType(tunix_adapter_name)
+    fake_tunix_adapter.TunixMaxTextAdapter = types.SimpleNamespace(from_config=fake_from_config)
+    fake_tunix_pkg: Any = types.ModuleType(tunix_pkg_name)
+    fake_tunix_pkg.__path__ = []
+    fake_tunix_pkg.tunix_adapter = fake_tunix_adapter
+    fake_integration_pkg: Any = types.ModuleType(integration_name)
+    fake_integration_pkg.__path__ = []
+    fake_integration_pkg.tunix = fake_tunix_pkg
+    return (
+        patch.object(root_pkg, "integration", fake_integration_pkg, create=True),
+        patch.dict(
+            sys.modules,
+            {
+                integration_name: fake_integration_pkg,
+                tunix_pkg_name: fake_tunix_pkg,
+                tunix_adapter_name: fake_tunix_adapter,
+            },
+        ),
+    )
+
+  def test_from_pretrained_wrap_shim_preserves_mesh_and_return_contract(self):
+    wrapped_model = MagicMock(name="wrapped_model")
+    derived_mesh = MagicMock(name="derived_mesh")
+    fake_model = MagicMock(name="raw_model", mesh=derived_mesh)
+    observed_in_ctx = []
+
+    def _fake_apply(model, cfg, pad_id):
+      observed_in_ctx.append((model, cfg, pad_id))
+      return wrapped_model
+
+    cfg = MagicMock(
+        source_checkpoint_layout="orbax",
+        convert_checkpoint_if_possible=False,
+        load_parameters_path="",
+        logical_axis_rules=(),
+    )
+    ctx_attr, ctx_modules = self._patch_tunix_adapter_module(_fake_apply)
+
+    def _run_from_pretrained(**extra_kwargs):
+      with (
+          ctx_attr,
+          ctx_modules,
+          patch.object(model_creation_utils, "verify_and_sync_scan_layers", return_value=cfg),
+          patch.object(model_creation_utils, "create_nnx_abstract_model", return_value=(MagicMock(), MagicMock())),
+          patch.object(model_creation_utils.nnx, "split", return_value=(MagicMock(), nnx.State({}))),
+          patch.object(model_creation_utils.maxtext_utils_nnx, "create_nnx_sharded_model", return_value=fake_model),
+          patch.object(model_creation_utils.nnx, "state", return_value=MagicMock()),
+          warnings.catch_warnings(record=True) as caught,
+      ):
+        warnings.simplefilter("always")
+        result = model_creation_utils.from_pretrained(cfg, **extra_kwargs)
+      return result, caught
+
+    out_derived, caught_derived = _run_from_pretrained(wrap_with_tunix_adapter=True, tokenizer_pad_id=7)
+    self.assertEqual(out_derived, (wrapped_model, derived_mesh))
+    derived_mesh.__enter__.assert_called()
+    self.assertTrue(any(issubclass(w.category, DeprecationWarning) for w in caught_derived))
+
+    explicit_mesh = MagicMock(name="explicit_mesh")
+    observed_in_ctx.clear()
+    out_explicit, caught_explicit = _run_from_pretrained(
+        mesh=explicit_mesh, wrap_with_tunix_adapter=True, tokenizer_pad_id=9
+    )
+    self.assertIs(out_explicit, wrapped_model)
+    explicit_mesh.__enter__.assert_called()
+    self.assertEqual(observed_in_ctx, [(fake_model, cfg, 9)])
+    self.assertTrue(any(issubclass(w.category, DeprecationWarning) for w in caught_explicit))
+
+  def test_create_models_and_meshes_shim_emits_deprecation(self):
+    ref_base = MagicMock(name="ref_base")
+    ref_mesh = MagicMock(name="ref_mesh")
+    ref_wrapped = MagicMock(name="ref_wrapped", base=ref_base)
+    actor_base = MagicMock(name="actor_base")
+    actor_wrapped = MagicMock(name="actor_wrapped")
+    rollout_mesh = MagicMock(name="rollout_mesh")
+    fake_apply = MagicMock(side_effect=[ref_wrapped, actor_wrapped])
+    trainer_cfg = MagicMock(load_checkpoint_only_once=True)
+    sampler_cfg = MagicMock(mesh_axes=("data",))
+    ctx_attr, ctx_modules = self._patch_tunix_adapter_module(fake_apply)
+
+    with (
+        ctx_attr,
+        ctx_modules,
+        patch.object(model_creation_utils, "from_pretrained", return_value=(ref_base, ref_mesh)) as mock_fp,
+        patch.object(model_creation_utils.maxtext_utils, "create_device_mesh", return_value=np.array([])),
+        patch.object(model_creation_utils, "Mesh", return_value=rollout_mesh),
+        patch.object(model_creation_utils.nnx, "clone", return_value=actor_base) as mock_clone,
+        warnings.catch_warnings(record=True) as caught,
+    ):
+      warnings.simplefilter("always")
+      res = model_creation_utils.create_models_and_meshes(trainer_cfg, sampler_cfg, ["t0"], ["s0"], tokenizer_pad_id=3)
+
+    self.assertEqual(res, (ref_wrapped, ref_mesh, actor_wrapped, ref_mesh, rollout_mesh))
+    mock_fp.assert_called_once_with(trainer_cfg, devices=["t0"], wrap_with_tunix_adapter=False)
+    mock_clone.assert_called_once_with(ref_base)
+    self.assertEqual(fake_apply.call_args_list[0].args, (ref_base, trainer_cfg, 3))
+    self.assertEqual(fake_apply.call_args_list[1].args, (actor_base, trainer_cfg, 3))
+    self.assertTrue(any(issubclass(w.category, DeprecationWarning) for w in caught))
+
+
+class TestCreateNnxShardedModelExplicitMesh(absltest.TestCase):
+  """Verifies `create_nnx_sharded_model` works on Explicit meshes when leaf specs change."""
+
+  def test_reshards_leaf_when_named_sharding_differs_on_explicit_mesh(self):
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 devices.")
+    devices = np.array(jax.devices()[:4]).reshape(2, 2)
+    mesh = Mesh(
+        devices,
+        ("fsdp", "model"),
+        axis_types=(jax.sharding.AxisType.Explicit, jax.sharding.AxisType.Explicit),
+    )
+
+    class _DummyModule(nnx.Module):
+
+      def __init__(self, value: jax.Array):
+        self.weight = nnx.Param(value)
+
+    expected_values = np.arange(8, dtype=np.float32).reshape(4, 2)
+    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None, None))
+    partitioned = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("fsdp", None))
+
+    def _init_fn():
+      return _DummyModule(jax.device_put(jnp.asarray(expected_values), replicated))
+
+    with jax.set_mesh(mesh):
+      abstract_model = nnx.eval_shape(_init_fn)
+    graphdef, abstract_state = nnx.split(abstract_model)
+    target_state = jax.tree.map(
+        lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=partitioned),
+        abstract_state,
+    )
+    abstract_override = nnx.merge(graphdef, target_state)
+    named_sharding = maxtext_utils_nnx.nnx_extract_named_sharding(nnx.state(abstract_override))
+
+    model: Any = maxtext_utils_nnx.create_nnx_sharded_model(
+        abstract_override,
+        _init_fn,
+        mesh=mesh,
+        named_sharding=named_sharding,
+    )
+    weight = model.weight.get_value()
+    self.assertTrue(weight.sharding.is_equivalent_to(partitioned, weight.ndim))
+    np.testing.assert_array_equal(np.asarray(weight), expected_values)
+
+  def test_with_logical_constraint_reshards_on_explicit_mesh(self):
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 devices.")
+    devices = np.array(jax.devices()[:4]).reshape((1, 2, 2))
+    mesh = Mesh(
+        devices,
+        ("data", "fsdp", "model"),
+        axis_types=(jax.sharding.AxisType.Explicit,) * 3,
+    )
+    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None, None))
+    x = jax.device_put(jnp.arange(16, dtype=jnp.float32).reshape(4, 4), replicated)
+
+    for rules, expected_spec in (
+        ([("batch", "fsdp"), ("embed", "model")], jax.sharding.PartitionSpec("fsdp", "model")),
+        (
+            [("batch", ("data", "fsdp")), ("embed", "model")],
+            jax.sharding.PartitionSpec(("data", "fsdp"), "model"),
+        ),
+    ):
+      with self.subTest(expected_spec=expected_spec):
+        expected_sharding = jax.sharding.NamedSharding(mesh, expected_spec)
+        with jax.set_mesh(mesh), logical_axis_rules(rules):
+          out = maxtext_sharding.with_logical_constraint(x, ("batch", "embed"))
+        self.assertTrue(out.sharding.is_equivalent_to(expected_sharding, out.ndim))
+        np.testing.assert_array_equal(np.asarray(out), np.asarray(x))
 
 
 if __name__ == "__main__":

@@ -369,7 +369,7 @@ def with_logical_constraint(x, logical_axes):
   rules = get_logical_axis_rules()
   if not rules or logical_axes is None or jax.sharding.get_abstract_mesh().empty:
     return x
-  return jax.lax.with_sharding_constraint(x, logical_to_spec(logical_axes, rules))
+  return constrain_or_reshard(x, logical_to_spec(logical_axes, rules))
 
 
 def _get_sharding_desc(inputs, extra_stack_level):
@@ -567,6 +567,45 @@ def mesh_axes_size(mesh, axes, *, label):
       raise ValueError(f"{label} requires mesh axis {axis!r} to exist.")
     size *= mesh.shape[axis]
   return size
+
+
+def partition_size(
+    partition: str | tuple[str, ...] | None,
+    mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh,
+) -> int:
+  """Returns the total mesh-axis size used to shard a single tensor axis."""
+  size = 1
+  for axis in mesh_axes_for_dim(partition):
+    size *= mesh.shape[axis]
+  return size
+
+
+def _mesh_is_explicit(mesh) -> bool:
+  axis_types = getattr(mesh, "axis_types", ())
+  return bool(axis_types) and all(t == jax.sharding.AxisType.Explicit for t in axis_types)
+
+
+def _sharding_uses_explicit_axes(out_sharding, mesh=None) -> bool:
+  """Returns whether applying `out_sharding` must use `reshard` instead of `with_sharding_constraint`."""
+  amb = jax.sharding.get_abstract_mesh()
+  if amb is not None and not amb.empty and _mesh_is_explicit(amb):
+    return True
+  if mesh is not None and _mesh_is_explicit(mesh):
+    return True
+  for leaf in jax.tree.leaves(out_sharding):
+    if isinstance(leaf, NamedSharding) and _mesh_is_explicit(leaf.mesh):
+      return True
+  return False
+
+
+def constrain_or_reshard(x, out_sharding, mesh=None):
+  """Applies `out_sharding` via `reshard` on `Explicit` meshes and `with_sharding_constraint` otherwise."""
+  if _sharding_uses_explicit_axes(out_sharding, mesh=mesh):
+    amb = jax.sharding.get_abstract_mesh()
+    if isinstance(out_sharding, jax.sharding.PartitionSpec) and (amb is None or amb.empty) and mesh is not None:
+      out_sharding = NamedSharding(mesh, out_sharding)
+    return reshard(x, out_sharding)
+  return jax.lax.with_sharding_constraint(x, out_sharding)
 
 
 def with_axis_on_dim(axis_names, axis, dim):

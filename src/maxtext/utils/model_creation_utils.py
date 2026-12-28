@@ -31,6 +31,7 @@
 
 import collections
 from collections.abc import Sequence
+import contextlib
 import dataclasses
 from functools import partial
 import math
@@ -39,6 +40,7 @@ import subprocess
 import sys
 import threading
 from typing import Any, Callable, overload
+import warnings
 from etils import epath
 from flax import nnx
 from flax.core.meta import Partitioned
@@ -51,8 +53,6 @@ from maxtext.common import checkpointing
 from maxtext.common.common_types import MODEL_MODE_AUTOREGRESSIVE, MODEL_MODE_TRAIN
 from maxtext.configs import pyconfig
 from maxtext.experimental.lineage import lineage_adapter
-from maxtext.integration.tunix.tunix_adapter import TunixMaxTextAdapter
-from maxtext.integration.vllm.convert_utils import _partition_size
 from maxtext.layers import nnx_wrappers
 from maxtext.layers import quantizations
 from maxtext.models import models
@@ -216,7 +216,7 @@ def _zero_pad_axis(arr, axis, extra, target_sharding=None):
   if isinstance(arr_sharding, jax.sharding.NamedSharding):
     spec = arr_sharding.spec
     partition = spec[axis] if axis < len(spec) else None
-    shards_along_axis = _partition_size(partition, arr_sharding.mesh)
+    shards_along_axis = sharding.partition_size(partition, arr_sharding.mesh)
     if shards_along_axis > 1:
       if extra % shards_along_axis != 0:
         raise ValueError(
@@ -240,7 +240,7 @@ def _zero_pad_axis(arr, axis, extra, target_sharding=None):
   if isinstance(target_sharding, jax.sharding.NamedSharding):
     target_spec = target_sharding.spec
     target_partition = target_spec[axis] if axis < len(target_spec) else None
-    target_shards = _partition_size(target_partition, target_sharding.mesh)
+    target_shards = sharding.partition_size(target_partition, target_sharding.mesh)
     if target_shards > 1:
       ckpt_dim = arr.shape[axis]
       target_dim = ckpt_dim + extra
@@ -394,7 +394,7 @@ _FUSE_MOE_NUM_EMBED_SLICES = 8
 
 @partial(jax.jit, static_argnames=("shape", "dtype", "out_sharding"))
 def _sharded_zeros(shape, dtype, out_sharding):
-  return jax.lax.with_sharding_constraint(jnp.zeros(shape, dtype), out_sharding)
+  return sharding.constrain_or_reshard(jnp.zeros(shape, dtype), out_sharding)
 
 
 @partial(jax.jit, donate_argnums=0)
@@ -440,7 +440,7 @@ def _concat_halves_padded_per_shard(wi_0, wi_1, n_shards, half_dim, out_sharding
   def _pad(arr):
     return _pad_moe_half_per_shard(arr, half_dim, n_shards).reshape(*arr.shape[:-1], half_dim)
 
-  return jax.lax.with_sharding_constraint(jnp.concatenate([_pad(wi_0), _pad(wi_1)], axis=-1), out_sharding)
+  return sharding.constrain_or_reshard(jnp.concatenate([_pad(wi_0), _pad(wi_1)], axis=-1), out_sharding)
 
 
 def _fuse_moe_halves_concatenated(wi_0, wi_1, wi_model, n_shards, num_slices=_FUSE_MOE_NUM_EMBED_SLICES):
@@ -455,18 +455,24 @@ def _fuse_moe_halves_concatenated(wi_0, wi_1, wi_model, n_shards, num_slices=_FU
   embed_dim = wi_model.shape[embed_axis]
   if embed_axis < len(wi_sharding.spec) and wi_sharding.spec[embed_axis] is not None:
     num_slices = 1  # Slices of a sharded embed axis would not match `wi_sharding`.
-  fused = _sharded_zeros(wi_model.shape, jnp.dtype(wi_0.dtype), wi_sharding)
-  step = -(-embed_dim // num_slices)
-  for start in range(0, embed_dim, step):
-    stop = min(start + step, embed_dim)
-    part = _concat_halves_padded_per_shard(
-        jax.lax.slice_in_dim(wi_0, start, stop, axis=embed_axis),
-        jax.lax.slice_in_dim(wi_1, start, stop, axis=embed_axis),
-        n_shards=n_shards,
-        half_dim=wi_model.shape[-1] // 2,
-        out_sharding=wi_sharding,
-    )
-    fused = _write_embed_slice(fused, part, start)
+  mesh_ctx = (
+      jax.set_mesh(wi_sharding.mesh)
+      if isinstance(wi_sharding, jax.sharding.NamedSharding) and isinstance(wi_sharding.mesh, Mesh)
+      else contextlib.nullcontext()
+  )
+  with mesh_ctx:
+    fused = _sharded_zeros(wi_model.shape, jnp.dtype(wi_0.dtype), wi_sharding)
+    step = -(-embed_dim // num_slices)
+    for start in range(0, embed_dim, step):
+      stop = min(start + step, embed_dim)
+      part = _concat_halves_padded_per_shard(
+          jax.lax.slice_in_dim(wi_0, start, stop, axis=embed_axis),
+          jax.lax.slice_in_dim(wi_1, start, stop, axis=embed_axis),
+          n_shards=n_shards,
+          half_dim=wi_model.shape[-1] // 2,
+          out_sharding=wi_sharding,
+      )
+      fused = _write_embed_slice(fused, part, start)
   return fused
 
 
@@ -537,7 +543,7 @@ def _fuse_moe_weights(ckpt_tree, model_arrays_tree, config=None):
     if is_vllm_rpa and isinstance(target_sharding, jax.sharding.NamedSharding):
       spec = target_sharding.spec
       partition = spec[axis] if axis < len(spec) else None
-      n_shards = _partition_size(partition, target_sharding.mesh)
+      n_shards = sharding.partition_size(partition, target_sharding.mesh)
       use_ep = _fused_moe_kernel_uses_ep(config, target_sharding.mesh)
 
     # Target size for a single half (wi_0/wi_1 or wi_0_scale/wi_1_scale) AFTER padding
@@ -593,7 +599,7 @@ def _stored_shape_evenly_shardable(restore_arg, stored_shape):
   spec = restore_sharding.spec
   for axis_idx, dim in enumerate(stored_shape):
     partition = spec[axis_idx] if axis_idx < len(spec) else None
-    if dim % _partition_size(partition, restore_sharding.mesh) != 0:
+    if dim % sharding.partition_size(partition, restore_sharding.mesh) != 0:
       return False
   return True
 
@@ -1049,23 +1055,29 @@ def get_rollout_kwargs_for_parallelism(sampler_config, num_sampler_devices):
   return rollout_kwargs
 
 
-def create_models_and_meshes(trainer_config, sampler_config, trainer_devices, sampler_devices, tokenizer_pad_id=None):
-  """Create reference and actor models and their respective meshes.
-  This API is particularly useful for Reinforcement Learning (RL) where we need 2 models (wrapped in TunixMaxTextAdapter
-  so that they are compatible with default Tunix APIs) and meshes for reference, actor and rollout (which can be disjoint
-  in case of disaggreggated RL training).
+def _apply_tunix_adapter_lazy(model, config, pad_id):
+  """Lazily imports `tunix_adapter` so importing this module stays Tunix-free."""
+  from maxtext.integration.tunix import tunix_adapter  # pylint: disable=import-outside-toplevel
 
-  `tokenizer_pad_id`: optional pad token id. When provided, plumbs through to
-  TunixMaxTextAdapter so it can synthesize segment_ids that mask pad positions
-  from attention (otherwise trainer attends to pad tokens, corrupting log-probs).
-  """
+  return tunix_adapter.TunixMaxTextAdapter.from_config(model, config, pad_id)
+
+
+def create_models_and_meshes(trainer_config, sampler_config, trainer_devices, sampler_devices, tokenizer_pad_id=None):
+  """Deprecated alias for `maxtext.integration.tunix.model_creation.create_models_and_meshes`."""
+  warnings.warn(
+      "maxtext.utils.model_creation_utils.create_models_and_meshes is deprecated; "
+      "use maxtext.integration.tunix.model_creation.create_models_and_meshes instead.",
+      DeprecationWarning,
+      stacklevel=2,
+  )
   max_logging.log("Creating reference model and also meshes for reference and rollout")
-  reference_model, reference_mesh = from_pretrained(
+  ref_base_model, reference_mesh = from_pretrained(
       trainer_config,
       devices=trainer_devices,
-      wrap_with_tunix_adapter=True,
-      tokenizer_pad_id=tokenizer_pad_id,
+      wrap_with_tunix_adapter=False,
   )
+  with reference_mesh:
+    reference_model = _apply_tunix_adapter_lazy(ref_base_model, trainer_config, tokenizer_pad_id)
   devices_array = maxtext_utils.create_device_mesh(sampler_config, sampler_devices)
   rollout_mesh = Mesh(devices_array, sampler_config.mesh_axes)
 
@@ -1073,25 +1085,17 @@ def create_models_and_meshes(trainer_config, sampler_config, trainer_devices, sa
     max_logging.log("Creating policy model by copying reference model instead of restoring from checkpoint again.")
     with reference_mesh:
       actor_base_model = nnx.clone(reference_model.base)
-      use_no_op_mappings = "maxtext_config" in trainer_config.vllm_additional_config
-      # TunixMaxTextAdapter wraps MaxText models to be compatible with Tunix's default APIs
-      # The weight mappings for vllm (which is interfaced to from MaxText via Tunix) are model specific.
-      # The mappings are defined inside src/maxtext/integration/tunix/weight_mapping
-      actor_model = TunixMaxTextAdapter(
-          base_model=actor_base_model,
-          use_no_op_mappings=use_no_op_mappings,
-          pad_id=tokenizer_pad_id,
-      )
-      actor_model.config = None  # pyrefly: ignore[missing-attribute]
+      actor_model = _apply_tunix_adapter_lazy(actor_base_model, trainer_config, tokenizer_pad_id)
     actor_mesh = reference_mesh
   else:
     max_logging.log("Creating policy model with same config as reference model on trainer mesh")
-    actor_model, actor_mesh = from_pretrained(
+    actor_base_model, actor_mesh = from_pretrained(
         trainer_config,
         devices=trainer_devices,
-        wrap_with_tunix_adapter=True,
-        tokenizer_pad_id=tokenizer_pad_id,
+        wrap_with_tunix_adapter=False,
     )
+    with actor_mesh:
+      actor_model = _apply_tunix_adapter_lazy(actor_base_model, trainer_config, tokenizer_pad_id)
 
   return reference_model, reference_mesh, actor_model, actor_mesh, rollout_mesh
 
@@ -1894,24 +1898,18 @@ def from_pretrained(
       validate_loaded_weights(model)
 
     if wrap_with_tunix_adapter:
-      model = apply_tunix_adapter(model, config, tokenizer_pad_id)
+      warnings.warn(
+          "Passing wrap_with_tunix_adapter=True to maxtext.utils.model_creation_utils.from_pretrained is "
+          "deprecated; use maxtext.integration.tunix.model_creation.from_pretrained instead.",
+          DeprecationWarning,
+          stacklevel=2,
+      )
+      model = _apply_tunix_adapter_lazy(model, config, tokenizer_pad_id)
 
     if original_mesh:
       return model
     else:
       return model, mesh
-
-
-def apply_tunix_adapter(model, config, pad_id):
-  """Wraps `model` in `TunixMaxTextAdapter`."""
-  use_no_op_mappings = "maxtext_config" in config.vllm_additional_config
-  wrapped = TunixMaxTextAdapter(
-      base_model=model,  # pyrefly: ignore[bad-argument-type]
-      use_no_op_mappings=use_no_op_mappings,
-      pad_id=pad_id,
-  )
-  wrapped.config = None  # pyrefly: ignore[missing-attribute]
-  return wrapped
 
 
 def setup_decode_state_from_nnx(model, config, rng, mesh):
