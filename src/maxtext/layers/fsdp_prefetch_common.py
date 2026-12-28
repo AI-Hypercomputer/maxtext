@@ -624,7 +624,16 @@ def _check_v7x_libtpu_host_stack_bug(carry) -> None:
 
 
 def host_stack_buffer(carry, n: int):
-  """Uninitialized `[n, *shape]` buffer(s) in host memory matching `carry`'s pytree structure."""
+  """Uninitialized `[n, *shape]` host-memory buffer(s) matching `carry`'s pytree structure.
+
+  The construction is deliberate:
+  - Callers fill one slot at a time with `host_stack_write` instead of stacking scan outputs. XLA's
+    host offloader lowers that write to an async device-to-host copy rather than host compute.
+  - Each buffer gets its own `jax.lax.empty` rather than a zero constant. Otherwise XLA's CSE merges
+    same-shape buffers into one allocation and has to add synchronous host-to-host copies.
+  - The `empty` is a scalar that is then broadcast. GPU SPMD cannot partition a sharded full-shape
+    `AllocateBuffer`.
+  """
   _check_v7x_libtpu_host_stack_bug(carry)
 
   def _alloc(y):
