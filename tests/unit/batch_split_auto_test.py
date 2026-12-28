@@ -35,6 +35,7 @@ from absl.testing import parameterized
 from flax import nnx
 from flax.linen import partitioning as nn_partitioning
 import jax
+from jax.experimental import xla_metadata
 import jax.extend.core as jex
 import jax.numpy as jnp
 import numpy as np
@@ -532,6 +533,98 @@ class AutoBoundaryToyTest(parameterized.TestCase):
 
     with self.assertRaises(bsa.AutoFallback) as cm:
       bsa.check_composition(with_glue, chain, x, w0, w1)
+    self.assertEqual(cm.exception.code, "block_glue")
+
+  def test_composition_guard_canonicalizes_cached_jit_ctx_mesh_inside_shard_map(self):
+    """`check_composition` ignores cached inner-`jit` `ctx_mesh` differences inside `shard_map`."""
+    if jax.device_count() < 2:
+      self.skipTest("Needs at least 2 CPU devices.")
+    devices = np.array(jax.devices()[:2])
+    explicit_mesh = jax.sharding.Mesh(devices, ("expert",), axis_types=(jax.sharding.AxisType.Explicit,))
+    auto_mesh = jax.sharding.Mesh(devices, ("expert",), axis_types=(jax.sharding.AxisType.Auto,))
+    spec = jax.sharding.PartitionSpec("expert")
+    skip_meta = {"skip-simplify-while-loops_trip-count-one": "true"}
+
+    def shmapped_mod(z, modulus=2):
+      return jax.shard_map(
+          lambda u: jnp.remainder(u, jnp.int32(modulus)),
+          mesh=auto_mesh,
+          in_specs=spec,
+          out_specs=spec,
+          check_vma=False,
+      )(z)
+
+    # Warm JAX's internal `@jit` trace cache (`jnp.remainder` -> `_where`) inside an Explicit-mesh `shard_map`
+    # under `skip_meta` (matching an earlier Explicit batch-split trace in the same worker process).
+    with jax.set_mesh(explicit_mesh), xla_metadata.set_xla_metadata(**skip_meta):
+      _ = jax.make_jaxpr(
+          jax.shard_map(
+              lambda u: jnp.remainder(u, jnp.int32(2)),
+              mesh=explicit_mesh,
+              in_specs=spec,
+              out_specs=spec,
+              check_vma=False,
+          )
+      )(jax.ShapeDtypeStruct((64,), jnp.int32, sharding=jax.sharding.NamedSharding(explicit_mesh, spec)))
+
+    def block_fn(z, dummy_w):
+      with xla_metadata.set_xla_metadata(**skip_meta):
+        z, _ = jax.lax.scan(jax.checkpoint(lambda c, xs: (shmapped_mod(c, 2), xs)), z, dummy_w[None], length=1)
+        z, _ = jax.lax.scan(jax.checkpoint(lambda c, xs: (shmapped_mod(c, 2), xs)), z, dummy_w[None], length=1)
+      return z
+
+    def chain_fn(z, dummy_w):
+      del dummy_w
+      return shmapped_mod(shmapped_mod(z, 2), 2)
+
+    def mismatched_block_fn(z, dummy_w):
+      with xla_metadata.set_xla_metadata(**skip_meta):
+        z, _ = jax.lax.scan(jax.checkpoint(lambda c, xs: (shmapped_mod(c, 2), xs)), z, dummy_w[None], length=1)
+        z, _ = jax.lax.scan(jax.checkpoint(lambda c, xs: (shmapped_mod(c, 3), xs)), z, dummy_w[None], length=1)
+      return z
+
+    x = jnp.arange(64, dtype=jnp.int32)
+    w = jnp.zeros((4,), dtype=jnp.float32)
+    with jax.set_mesh(auto_mesh):
+      bsa.check_composition(block_fn, chain_fn, x, w)
+      with self.assertRaises(bsa.AutoFallback) as cm:
+        bsa.check_composition(mismatched_block_fn, chain_fn, x, w)
+      self.assertEqual(cm.exception.code, "block_glue")
+
+      # Multi-output primitives with identical output avals (e.g. sort keys vs sorted values) must not alias slots.
+      def sort_slot_fn(slot):
+        return jax.shard_map(
+            lambda u, v: jax.lax.sort_key_val(u, v)[slot],
+            mesh=auto_mesh,
+            in_specs=(spec, spec),
+            out_specs=spec,
+            check_vma=False,
+        )
+
+      with self.assertRaises(bsa.AutoFallback) as cm:
+        bsa.check_composition(sort_slot_fn(0), sort_slot_fn(1), x, x[::-1])
+      self.assertEqual(cm.exception.code, "block_glue")
+
+      # Nested effect-only callbacks inside `shard_map` must not be dropped by DCE.
+      def with_nested_effect(z, dummy_w):
+        del dummy_w
+
+        def body(u):
+          jax.debug.callback(lambda _: None, u)
+          return jnp.remainder(u, jnp.int32(2))
+
+        first = jax.shard_map(body, mesh=auto_mesh, in_specs=spec, out_specs=spec, check_vma=False)(z)
+        return shmapped_mod(first, 2)
+
+      with self.assertRaises(bsa.AutoFallback) as cm:
+        bsa.check_composition(with_nested_effect, chain_fn, x, w)
+      self.assertEqual(cm.exception.code, "block_glue")
+
+    # Large (>32-element) constants with identical shape, dtype, and sum must still be distinguished.
+    const_a = jnp.arange(64, dtype=jnp.float32)
+    const_b = const_a[::-1]
+    with self.assertRaises(bsa.AutoFallback) as cm:
+      bsa.check_composition(lambda z: z + const_a, lambda z: z + const_b, jnp.ones((64,), dtype=jnp.float32))
     self.assertEqual(cm.exception.code, "block_glue")
 
   def test_carry_split_reason_pytree_validation(self):

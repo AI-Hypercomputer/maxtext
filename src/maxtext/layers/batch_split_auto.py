@@ -34,6 +34,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import dataclasses
+import hashlib
 import importlib
 import inspect
 import math
@@ -293,10 +294,12 @@ def group_sublayers(block, names):
 
 
 def _const_key(aval, val):
-  arr = np.asarray(val)
-  if arr.size <= 32:
-    return ("const", str(aval), tuple(arr.ravel().tolist()))
-  return ("const", str(aval), arr.shape, str(arr.dtype), float(arr.astype(np.float64).sum()))
+  arr = np.ascontiguousarray(np.asarray(val))
+  if arr.dtype.hasobject:
+    return ("const", str(aval), _ADDR_RE.sub("", repr(val)))
+  raw = arr.tobytes()
+  digest = raw if len(raw) <= 128 else hashlib.sha256(raw).hexdigest()
+  return ("const", str(aval), arr.shape, str(arr.dtype), digest)
 
 
 def _is_noop_slice(e) -> bool:
@@ -362,15 +365,35 @@ def _scan1_body_and_counts(e):
   return None
 
 
+def _canonical_param_value(v: Any) -> Any:
+  """Canonicalizes equation param values, recursively canonicalizing nested `Jaxpr`/`ClosedJaxpr` bodies."""
+  if isinstance(v, (jex.ClosedJaxpr, jex.Jaxpr)):
+    return canonical_program(v)
+  if isinstance(v, tuple):
+    return tuple(_canonical_param_value(u) for u in v)
+  if isinstance(v, list):
+    return [_canonical_param_value(u) for u in v]
+  if isinstance(v, dict):
+    return sorted((str(k), _canonical_param_value(u)) for k, u in v.items())
+  return _ADDR_RE.sub("", str(v))
+
+
 def canonical_program(closed) -> tuple:
-  """Order-canonical, DCE'd form of a ClosedJaxpr for structural equivalence of block vs sub-layer chain.
+  """Order-canonical, DCE'd form of a ClosedJaxpr (or Jaxpr) for structural equivalence of block vs sub-layer chain.
 
   Transparently inlines call wrappers (`jit`/`pjit`/`closed_call`), remat wrappers (`remat2`/`checkpoint`),
-  and length-1 `scan` wrappers whose `xs` are `x[None]` expansions (as used by per-layer remat helpers), and
-  ignores value-preserving passthrough primitives (`name`, `sharding_constraint`, `reshard`, `copy`).
+  and length-1 `scan` wrappers whose `xs` are `x[None]` expansions (as used by per-layer remat helpers),
+  recursively canonicalizes nested sub-jaxprs (such as `shard_map` bodies, so cached inner `jit` wrapper
+  metadata like `ctx_mesh` cannot cause order-dependent mismatches), and ignores value-preserving passthrough
+  primitives (`name`, `sharding_constraint`, `reshard`, `copy`).
   """
+  jaxpr, consts = (
+      (closed.jaxpr, closed.consts)
+      if isinstance(closed, jex.ClosedJaxpr)
+      else (closed, list(getattr(closed, "consts", None) or []))
+  )
   counter = [0]
-  raw_rows: list = []  # (out_tokens, (name, params_str, in_tokens, out_avals_str))
+  raw_rows: list = []  # (out_tokens, eqn_effects, (name, params_str, in_tokens, out_avals_str))
   expand0: dict[int, Any] = {}  # token -> token before prepending size-1 axis 0
 
   def fresh():
@@ -385,7 +408,7 @@ def canonical_program(closed) -> tuple:
         yt = fresh()
         scope[id(ov)] = yt
         expand0[yt] = t
-        raw_rows.append(((yt,), ("expand0", "", (t,), (str(ov.aval),))))
+        raw_rows.append(((yt,), (), ("expand0", "", (t,), (str(ov.aval),))))
       else:
         scope[id(ov)] = t
 
@@ -439,24 +462,28 @@ def canonical_program(closed) -> tuple:
           scope[id(o)] = out_tok
       if _is_expand0(e) and out_toks[0] is not None:
         expand0[out_toks[0]] = ins[0]
-      params = _ADDR_RE.sub("", repr(sorted((k, str(v)) for k, v in e.params.items())))
-      raw_rows.append((tuple(out_toks), (name, params, ins, tuple(str(o.aval) for o in e.outvars))))
+      params = _ADDR_RE.sub("", repr(sorted((k, _canonical_param_value(v)) for k, v in e.params.items())))
+      eqn_effects = tuple(sorted(_ADDR_RE.sub("", str(ef)) for ef in e.effects))
+      raw_rows.append((tuple(out_toks), eqn_effects, (name, params, ins, tuple(str(o.aval) for o in e.outvars))))
     return [ref(a) for a in jaxpr.outvars]
 
-  in_toks = [fresh() for _ in closed.jaxpr.invars]
-  top = dict(zip((id(v) for v in closed.jaxpr.invars), in_toks))
-  out_toks = walk(closed.jaxpr, closed.consts, top)
+  in_vars = list(jaxpr.constvars)[len(consts) :] + list(jaxpr.invars)
+  in_toks = [fresh() for _ in in_vars]
+  top = dict(zip((id(v) for v in in_vars), in_toks))
+  out_toks = walk(jaxpr, consts, top)
 
-  # Backward DCE from outputs so wrapper-only setup (e.g. x[None] feeding an inlined length-1 scan) vanishes.
+  # Backward DCE from outputs (preserving effectful equations) so wrapper-only setup (e.g. x[None] feeding an inlined
+  # length-1 scan) vanishes without dropping side-effecting callbacks.
   live = {t for t in out_toks if isinstance(t, int)}
   kept = []
-  for r_outs, row in reversed(raw_rows):
-    if any(t in live for t in r_outs if isinstance(t, int)):
-      kept.append((r_outs, row))
+  for r_outs, eqn_effects, row in reversed(raw_rows):
+    if eqn_effects or any(t in live for t in r_outs if isinstance(t, int)):
+      kept.append((r_outs, eqn_effects, row))
       live.update(t for t in row[2] if isinstance(t, int))
   kept.reverse()
 
-  # Renumber surviving tokens canonically so dead tokens never shift numbering.
+  # Renumber surviving live tokens canonically and record per-slot live outputs so dead tokens never shift numbering
+  # and distinct output slots of multi-output primitives (e.g. sort keys vs values) never alias.
   renum = {t: i + 1 for i, t in enumerate(in_toks)}
   nxt = len(in_toks) + 1
 
@@ -464,13 +491,19 @@ def canonical_program(closed) -> tuple:
     return renum[t] if isinstance(t, int) else t
 
   rows = []
-  for r_outs, (name, params, ins, out_avals) in kept:
+  for r_outs, eqn_effects, (name, params, ins, out_avals) in kept:
     new_ins = tuple(rn(t) for t in ins)
+    out_slots = []
     for out_tok in r_outs:
-      if isinstance(out_tok, int):
+      if isinstance(out_tok, int) and out_tok in live:
         renum[out_tok] = nxt
+        out_slots.append(nxt)
         nxt += 1
-    rows.append((name, params, new_ins, out_avals))
+      else:
+        out_slots.append(None)
+    rows.append((name, params, new_ins, tuple(out_slots), out_avals, eqn_effects))
+  if jaxpr.effects:
+    rows.append(("effects", tuple(sorted(_ADDR_RE.sub("", str(ef)) for ef in jaxpr.effects))))
   rows.append(("outvars", tuple(rn(t) for t in out_toks)))
   return tuple(rows)
 
@@ -494,10 +527,13 @@ def check_composition(block_fn: Callable, chain_fn: Callable, *samples) -> None:
         (i for i, (a, b) in enumerate(zip(block_prog, chain_prog)) if a != b),
         min(len(block_prog), len(chain_prog)),
     )
+    prim_a = block_prog[n_same][0] if n_same < len(block_prog) else "<eof>"
+    prim_b = chain_prog[n_same][0] if n_same < len(chain_prog) else "<eof>"
     raise AutoFallback(
         "block_glue",
         "the block's __call__ is not the plain sequence of its layers_<i> calls"
-        f" (first difference at equation {n_same} of {len(block_prog) - 1} vs {len(chain_prog) - 1})",
+        f" (first difference at equation {n_same} of {len(block_prog) - 1} vs {len(chain_prog) - 1},"
+        f" {prim_a} vs {prim_b})",
     )
 
 

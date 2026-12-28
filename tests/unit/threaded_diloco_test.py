@@ -30,6 +30,7 @@ import types
 import unittest
 from unittest import mock
 
+from absl.testing import absltest
 from absl.testing import parameterized
 from flax import nnx
 import jax
@@ -773,8 +774,10 @@ def _train_argv(output_dir, *extra):
 
 # Transport timeout of the failure tests. Without the abort paths under test, a failing run waits this long for a
 # message and then ends with TimeoutError/TransportAborted, which fails the test instead of hanging it.
-_FAILURE_TIMEOUT_SECONDS = 60
-_PROMPT_SECONDS = 30  # A healthy abort ends the whole run, setup and compilation included, well within this.
+# `_PROMPT_SECONDS < _FAILURE_TIMEOUT_SECONDS` catches a broken steady-state abort path while leaving headroom for
+# sequential two-learner setup and cold XLA CPU compilation under parallel pytest-xdist load (~30.5 s observed).
+_FAILURE_TIMEOUT_SECONDS = 120
+_PROMPT_SECONDS = 90  # A healthy abort ends the whole run, setup and compilation included, well within this.
 
 
 def _disjoint_colocated_cpu_devices(mesh: Mesh) -> Mesh:
@@ -1074,4 +1077,4 @@ class OracleTest(parameterized.TestCase):
 
 
 if __name__ == "__main__":
-  unittest.main()
+  absltest.main()
