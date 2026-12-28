@@ -62,7 +62,7 @@ from maxtext.m3.configs.moe_config import (
     unsupported_moe_settings,
 )
 from maxtext.m3.core import kernels
-from maxtext.m3.core.sharding import MeshAxes, Sharding, TensorType, sharding_from_config
+from maxtext.m3.core.sharding import MeshAxes, Sharding, TensorType, ambient_mesh_is_explicit, sharding_from_config
 
 ExecutorKind = MoEKernel
 SHARDED_EXECUTOR_KINDS: tuple[str, ...] = ("gmm_v2", "tokamax")
@@ -1243,6 +1243,9 @@ class MoEExecutor:
   row_scale_placement: str = "tc"
   tc_3d_gmm: bool = False
   tc_ragged_flatten_block_size: int = 0
+  # Three-state contract (do not normalize () -> None): None = same as experts,
+  # () = explicitly unsharded weights distinct from experts, non-empty = explicit axes.
+  weight_experts: MeshAxes = None
 
   def __post_init__(self) -> None:
     _validate_dropless_buffer_factor(self.dropless_buffer_factor)
@@ -1315,10 +1318,25 @@ class MoEExecutor:
       raise ValueError(f"ep_allgather_tc / fp8 requires kernel='gmm_v2'; got {moe.kernel!r}.")
     tokens_spec = sharding("moe_tokens", ("batch", "length", "embed"), TensorType.ACTIVATION)
     wi_spec = sharding("wi_0", ("experts", "expert_embed", "expert_mlp"), TensorType.WEIGHT)
+    weight_experts: MeshAxes = None
+    try:
+      act_experts = sharding("moe_act", ("experts",), TensorType.ACTIVATION)[0]
+      raw_act_experts = sharding.map_axis("experts", "moe_act", TensorType.ACTIVATION)
+      if act_experts is None and wi_spec[0] is not None and raw_act_experts is None:
+        # Strategies leaving activation "experts" unmapped (e.g. Glm5Sharding) dispatch on wi_spec[0].
+        act_experts = wi_spec[0]
+      elif wi_spec[0] != act_experts and (
+          kernels.mesh_axis_names(sharding.map_axis("experts", "wi_0", TensorType.WEIGHT))
+          != kernels.mesh_axis_names(raw_act_experts)
+      ):
+        weight_experts = () if wi_spec[0] is None else wi_spec[0]
+    except KeyError:
+      # Model-specific Sharding strategies (e.g. GraniteMoeSharding) only map "experts" on WEIGHT.
+      act_experts = wi_spec[0]
     return cls(
         kind=moe.kernel,
         batch=tokens_spec[0],
-        experts=wi_spec[0],
+        experts=act_experts,
         mlp=wi_spec[2],
         use_ragged_sort=moe.use_ragged_sort,
         length=tokens_spec[1],
@@ -1329,6 +1347,7 @@ class MoEExecutor:
         row_scale_placement=moe.row_scale_placement,
         tc_3d_gmm=moe.tc_ragged_3d_gmm,
         tc_ragged_flatten_block_size=moe.tc_ragged_flatten_block_size,
+        weight_experts=weight_experts,
         **common,
     )
 
@@ -2031,7 +2050,7 @@ def _ep_ragged_exchange_tpu_op(
     send_sz: jax.Array,
     out_off: jax.Array,
     recv_sz: jax.Array,
-    ep_axis: str,
+    ep_axis: str | tuple[str, ...],
     *,
     zero_unwritten: bool,
 ) -> jax.Array:
@@ -2077,7 +2096,7 @@ def _ep_ragged_exchange_tpu_vjp(
     rev_routing: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
     in_len: int,
     out_len: int,
-    ep_axis: str,
+    ep_axis: str | tuple[str, ...],
     zero_unwritten_fwd: bool,
     zero_unwritten_bwd: bool,
 ) -> jax.Array:
@@ -2098,7 +2117,7 @@ def _ep_ragged_exchange_tpu_vjp_fwd(
     rev_routing: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
     in_len: int,
     out_len: int,
-    ep_axis: str,
+    ep_axis: str | tuple[str, ...],
     zero_unwritten_fwd: bool,
     zero_unwritten_bwd: bool,
 ) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array, jax.Array]]:
@@ -2117,7 +2136,7 @@ def _ep_ragged_exchange_tpu_vjp_fwd(
 def _ep_ragged_exchange_tpu_vjp_bwd(
     in_len: int,
     out_len: int,
-    ep_axis: str,
+    ep_axis: str | tuple[str, ...],
     zero_unwritten_fwd: bool,
     zero_unwritten_bwd: bool,
     rev_routing: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
@@ -2143,7 +2162,7 @@ def _ep_ragged_exchange(
     out_len: int,
     counts_matrix: jax.Array,
     ep_id: jax.Array,
-    ep_axis: str,
+    ep_axis: str | tuple[str, ...],
     *,
     is_tpu: bool,
     zero_unwritten_fwd: bool = True,
@@ -2765,13 +2784,67 @@ def _sharded_grouped(
   batch_shards = kernels.mesh_axis_size(mesh, batch_ax)
   ep_size = kernels.mesh_axis_size(mesh, experts_ax)
   tp_size = kernels.mesh_axis_size(mesh, mlp_ax)
-  ep_axes = kernels.mesh_axis_names(experts_ax)
-  tp_axes = kernels.mesh_axis_names(mlp_ax)
+  batch_names = kernels.mesh_axis_names(batch_ax)
 
-  if len(ep_axes) > 1:
-    raise NotImplementedError(f"Expert sharding supports at most one mesh axis; got {ep_axes}.")
+  def _active(axes: MeshAxes) -> tuple[str, ...]:
+    return tuple(ax for ax in kernels.mesh_axis_names(axes) if int(mesh.shape[ax]) > 1)
+
+  def _pack(axes: list[str] | tuple[str, ...]) -> MeshAxes:
+    return axes[0] if len(axes) == 1 else (tuple(axes) if axes else None)
+
+  active_ep_axes = _active(experts_ax)
+  experts_ax = _pack(active_ep_axes)
+  ep_axis: str | tuple[str, ...] = experts_ax or ()
+  tp_axes = _active(mlp_ax)
+  mlp_ax = _pack(tp_axes)
+  if ep_tp_overlap := tuple(ax for ax in active_ep_axes if ax in tp_axes):
+    raise ValueError(f"Expert {active_ep_axes!r} and MLP {tp_axes!r} axes must be disjoint: {ep_tp_overlap!r}.")
+  if executor.weight_experts is not None:
+    active_w_ep = _active(kernels.resolve_mesh_axes(mesh, executor.weight_experts))
+    if missing_w := tuple(ax for ax in active_ep_axes if ax not in active_w_ep):
+      raise ValueError(f"weight_experts {active_w_ep!r} must include all active {active_ep_axes!r}: {missing_w!r}.")
+    if weight_only := tuple(ax for ax in active_w_ep if ax not in active_ep_axes):
+      raise NotImplementedError(
+          f"Expert sharding supports at most one mesh axis set; weight-only {weight_only!r} requires hoisted weight gather."
+      )
+  extra_ep = tuple(ax for ax in active_ep_axes if ax not in batch_names)
+  extra_ep_size = kernels.mesh_axis_size(mesh, extra_ep) if extra_ep else 1
+  raw_length_ax = kernels.resolve_mesh_axes(mesh, executor.length)
+
+  def _resolve_length_axes(excluded_axes: set[str]) -> tuple[list[str], int, MeshAxes]:
+    axes = [ax for ax in kernels.mesh_axis_names(raw_length_ax) if ax not in excluded_axes and int(mesh.shape[ax]) > 1]
+    cand_ax = _pack(axes)
+    shards = kernels.mesh_axis_size(mesh, cand_ax)
+    return axes, shards, cand_ax if (shards > 1 and x.shape[1] > 1 and x.shape[1] % shards == 0) else None
+
+  non_ep_claimed_axes = set(batch_names) | set(tp_axes)
+  _, _, expected_length_ax = _resolve_length_axes(non_ep_claimed_axes)
+  # Tokens stay on sequence shards under EP=CP/CP=EP when divisible, else fold extra_ep onto batch;
+  # must remain replicated over `tp_axes` because `per_device` reduces via `jax.lax.psum(combined, tp_axes)`.
+  cand_length_axes, length_shards, length_ax = _resolve_length_axes(non_ep_claimed_axes | set(active_ep_axes))
+
   if x.shape[0] % batch_shards != 0:
     raise ValueError(f"Batch {x.shape[0]} does not divide over the {batch_shards} token shards of {batch_ax!r}.")
+  if executor.ep_allgather_tc or not extra_ep:
+    tokens_spec = P(batch_ax, expected_length_ax, None)
+  else:
+    extra_ax = _pack(extra_ep)
+    if cand_length_axes and x.shape[1] > 1 and x.shape[1] % (length_shards * extra_ep_size) == 0:
+      tokens_spec = P(batch_ax, (*cand_length_axes, *extra_ep), None)
+    # Put extra_ax on sequence if length_ax is None; else try batch-fold to keep length_ax before replacing it.
+    elif length_ax is None and x.shape[1] > 1 and x.shape[1] % extra_ep_size == 0:
+      tokens_spec = P(batch_ax, extra_ax, None)
+    elif x.shape[0] % (batch_shards * extra_ep_size) == 0:
+      tokens_spec = P(_pack((*batch_names, *extra_ep)), length_ax, None)
+    elif x.shape[1] > 1 and x.shape[1] % extra_ep_size == 0:
+      tokens_spec = P(batch_ax, extra_ax, None)
+    else:
+      # Executors whose `batch` excludes an expert axis now partition tokens across `extra_ep` or fail
+      # closed here instead of duplicating tokens across expert shards when shapes do not divide evenly.
+      raise ValueError(
+          f"Token shape {x.shape[:2]} cannot partition disjointly across batch={batch_ax!r} ({batch_shards}) "
+          f"and extra expert axes {extra_ep!r} ({extra_ep_size})."
+      )
   if num_experts % ep_size != 0:
     raise ValueError(
         f"num_experts ({num_experts}) must be divisible by expert parallelism size ({ep_size}) on {experts_ax!r}."
@@ -2850,19 +2923,6 @@ def _sharded_grouped(
     projections = (*projections, post_norm_weight)
     proj_specs = (*proj_specs, P(experts_ax, None))
 
-  raw_length_ax = kernels.resolve_mesh_axes(mesh, executor.length)
-  # Tokens stay on the sequence shard under EP=CP, but must remain replicated over `tp_axes`
-  # because `per_device` reduces partial sums via `jax.lax.psum(combined, tp_axes)`.
-  claimed_axes = set(kernels.mesh_axis_names(batch_ax)) | set(tp_axes)
-  cand_length_axes = [
-      ax for ax in kernels.mesh_axis_names(raw_length_ax) if ax not in claimed_axes and int(mesh.shape[ax]) > 1
-  ]
-  cand_length_ax: MeshAxes = (
-      cand_length_axes[0] if len(cand_length_axes) == 1 else (tuple(cand_length_axes) if cand_length_axes else None)
-  )
-  length_shards = kernels.mesh_axis_size(mesh, cand_length_ax)
-  length_ax = cand_length_ax if (length_shards > 1 and x.shape[1] > 1 and x.shape[1] % length_shards == 0) else None
-  tokens_spec = P(batch_ax, length_ax, None)
   d_embed = x.shape[2]
   e_loc = num_experts // ep_size
   m_tp = mlp_dim // tp_size
@@ -2954,7 +3014,8 @@ def _sharded_grouped(
     slot_valid = (flat_idx >= 0) & (flat_idx < num_experts)
     safe_idx = jnp.where(slot_valid, flat_idx, 0)
 
-    ep_on_tokens = ep_size > 1 and ep_axes[0] in (kernels.mesh_axis_names(batch_ax) + kernels.mesh_axis_names(length_ax))
+    token_axes = set(kernels.mesh_axis_names(tokens_spec[0])) | set(kernels.mesh_axis_names(tokens_spec[1]))
+    ep_on_tokens = bool(active_ep_axes) and set(active_ep_axes).issubset(token_axes)
     if executor.capacity_factor > 0.0:
       if executor.ep_allgather_tc and ep_size > 1 and not ep_on_tokens:
         expert_cap = max(1, int(math.ceil((num_slots / num_experts) * executor.capacity_factor)))
@@ -2966,8 +3027,8 @@ def _sharded_grouped(
           local_counts_pre = jnp.bincount(safe_idx, weights=slot_valid.astype(jnp.int32), length=num_experts).astype(
               jnp.int32
           )
-          all_counts_pre = jax.lax.all_gather(local_counts_pre, ep_axes[0], axis=0, tiled=False)
-          ep_id_pre = jax.lax.axis_index(ep_axes[0])
+          all_counts_pre = jax.lax.all_gather(local_counts_pre, ep_axis, axis=0, tiled=False)
+          ep_id_pre = jax.lax.axis_index(ep_axis)
           prior_exp = (jnp.cumsum(all_counts_pre, axis=0) - all_counts_pre)[ep_id_pre]
       slot_valid = _truncate_slots_by_capacity(
           safe_idx,
@@ -2982,13 +3043,17 @@ def _sharded_grouped(
         raise NotImplementedError("moe_ep_allgather_tc / moe_fp8 currently requires expert tensor parallelism == 1.")
       if not gated or has_norm:
         raise NotImplementedError("moe_ep_allgather_tc currently requires gated experts without post_expert_norm_weight.")
+      if len(active_ep_axes) > 1:
+        raise NotImplementedError(
+            f"moe_ep_allgather_tc currently supports at most one active expert axis; got {active_ep_axes}."
+        )
       w_gu_use, w_dn_use = local_projs
       if executor.moe_fp8:
         w_gu_use = w_gu_use if isinstance(w_gu_use, qpl.QArray) else _ste_quantize_routed_weight(w_gu_use)
         w_dn_use = w_dn_use if isinstance(w_dn_use, qpl.QArray) else _ste_quantize_routed_weight(w_dn_use)
       use_tc_kernels = is_tpu and (d_dim % 128 == 0) and (m_tp % 128 == 0)
       gather_ep = ep_size > 1 and ep_on_tokens
-      ep_axis_tc = ep_axes[0] if ep_size > 1 else ""
+      ep_axis_tc = active_ep_axes[0] if ep_size > 1 else ""
       total_ag_tokens = (ep_size * num_tokens) if gather_ep else num_tokens
       total_ag_slots = total_ag_tokens * top_k
       cap = total_ag_slots
@@ -3310,7 +3375,6 @@ def _sharded_grouped(
       return jnp.reshape(combined, (b_loc, seq_len, d_dim))
 
     # Multi-device Expert Parallelism (EP > 1) via ragged_all_to_all.
-    ep_axis = ep_axes[0]
     ep_id = jax.lax.axis_index(ep_axis)
 
     def _ep_dispatch_round(
@@ -3457,7 +3521,6 @@ def _sharded_grouped(
     if executor.moe_fp8 and is_tpu and recv_buf_len < ep_size * num_slots:
       recv_buf_len = min(ep_size * num_slots, _align_up(recv_buf_len, _TOKAMAX_M_ALIGN))
 
-    ep_on_tokens = ep_axis in (kernels.mesh_axis_names(batch_ax) + kernels.mesh_axis_names(length_ax))
     need_recv_clamp = (recv_buf_len < ep_size * num_slots) and not (
         ep_on_tokens and executor.ragged_buffer_factor <= 0.0 < executor.capacity_factor and eff_dbf <= 0.0
     )
@@ -3564,6 +3627,14 @@ def _sharded_grouped(
       for p, spec in zip(projections, proj_specs)
   )
 
+  def _restore_out_spec(out: jax.Array) -> jax.Array:
+    if ambient_mesh_is_explicit():
+      if (orig_x_spec := getattr(jax.typeof(x).sharding, "spec", None)) is not None:
+        return kernels.ensure_explicit_spec(out, orig_x_spec, mesh)
+    elif extra_ep and tokens_spec != (exp_spec := P(batch_ax, expected_length_ax, None)):
+      return jax.lax.with_sharding_constraint(out, jax.sharding.NamedSharding(mesh, exp_spec))
+    return out
+
   if forced_routed_experts is None:
     sharded_fn = jax.shard_map(
         per_device,
@@ -3573,7 +3644,7 @@ def _sharded_grouped(
         check_vma=False,
     )
     indices_in = kernels.ensure_explicit_spec(indices, tokens_spec, mesh)
-    return sharded_fn(x_in, weights_in, indices_in, *proj_in)
+    return _restore_out_spec(sharded_fn(x_in, weights_in, indices_in, *proj_in))
 
   def per_device_forced(
       x_sh: jax.Array,
@@ -3599,7 +3670,7 @@ def _sharded_grouped(
       check_vma=False,
   )
   forced_in = kernels.ensure_explicit_spec(forced_routed_experts, tokens_spec, mesh)
-  return sharded_forced_fn(x_in, weights_in, forced_in, *proj_in)
+  return _restore_out_spec(sharded_forced_fn(x_in, weights_in, forced_in, *proj_in))
 
 
 # ==============================================================================
