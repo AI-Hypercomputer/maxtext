@@ -22,7 +22,8 @@ Used by `.github/workflows/gemini_investigate.yml`, with these subcommands:
   checkout's `.gitignore`, writes `context.json`, `failed_run.json`, and
   `failed_logs.txt`, and records the run start timestamp.
 * `classify` delegates to `gemini_review_state.classify` to classify the model
-  step failure (`rate_limited`, `unavailable`, `turn_limit`, or `other`).
+  step failure (`rate_limited`, `unavailable`, `network_error`, `turn_limit`,
+  or `other`).
 * `before-retry` checks whether the failed attempt already posted a bot comment
   on the target issue or pull request, skipping the retry if so or if comments
   cannot be read.
@@ -374,6 +375,7 @@ def main(argv=None):
   except ValueError:
     default_delay = DEFAULT_RETRY_DELAY_SECONDS
   retry_sub.add_argument("--retry-delay", type=int, default=default_delay)
+  review_state.add_classify_arguments(subparsers.choices["classify"])
 
   args = parser.parse_args(argv)
   commands = {
