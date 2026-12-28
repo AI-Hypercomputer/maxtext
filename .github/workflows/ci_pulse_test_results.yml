@@ -111,7 +111,7 @@ jobs:
     name: Copy to the bucket
     needs: fetch
     if: needs.fetch.outputs.count != '0' && inputs.dry_run != true
-    runs-on: linux-x86-n4-16-buildkit
+    runs-on: linux-x86-n4-16
     container: us-docker.pkg.dev/artifact-foundry-prod/docker-3p-trusted/google/cloud-sdk:528.0.0
     timeout-minutes: 15
     permissions: {}
