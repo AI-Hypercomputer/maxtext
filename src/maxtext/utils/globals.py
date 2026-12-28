@@ -129,7 +129,7 @@ HF_IDS = {
 }
 
 # Config keys holding secrets; excluded from logs, TensorBoard, and config.yml.
-KEYS_NO_LOGGING = ("hf_access_token",)
+KEYS_NO_LOGGING = ("hf_access_token", "dp_noise_seed")
 
 __all__ = [
     "DEFAULT_OCDBT_TARGET_DATA_FILE_SIZE",
