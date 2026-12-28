@@ -190,14 +190,14 @@ def _find_arrayrecord_files(pattern: str, hf_access_token: str | None = None) ->
   return tuple(sorted(grain_data_processing.find_data_files(pattern, hf_access_token=hf_access_token)))
 
 
-def _count_arrayrecord_file(filename: str) -> int:
+def _count_arrayrecord_file(filename: str, reader_options: dict[str, str] | None = None) -> int:
   """Counts records in a single ArrayRecord shard (or `[start:end]` slice without opening it) once per process."""
   arrayrecord_slice = parse_arrayrecord_slice(filename)
   if arrayrecord_slice is not None:
     return arrayrecord_slice[2] - arrayrecord_slice[1]
   count = _ARRAYRECORD_RECORD_COUNTS.get(filename)
   if count is None:
-    count = len(grain.ArrayRecordDataSource(filename))
+    count = len(grain.ArrayRecordDataSource(filename, reader_options=reader_options))
     _ARRAYRECORD_RECORD_COUNTS[filename] = count
   return count
 
@@ -222,6 +222,7 @@ class ColocatedArrayRecordDatasetLoader:
       max_workers: int = 1,
       manifest_path: str | None = None,
       write_manifest: bool = False,
+      reader_options: dict[str, str] | None = None,
   ):
     self._get_ds_fn = get_ds_fn
     self._data_file_pattern = data_file_pattern
@@ -230,6 +231,7 @@ class ColocatedArrayRecordDatasetLoader:
     self._max_workers = max_workers
     self._manifest_path = manifest_path or None
     self._write_manifest = bool(write_manifest)
+    self._reader_options = reader_options
     self._shard_index = -1
     self._needs_manifest_write = False
     self._files_per_pattern: dict[str, tuple[str, ...]] | None = None
@@ -249,7 +251,7 @@ class ColocatedArrayRecordDatasetLoader:
   def _count_file(self, filename: str, manifest: dict[str, int] | None) -> int:
     if manifest is not None and filename in manifest:
       return manifest[filename]
-    return _count_arrayrecord_file(filename)
+    return _count_arrayrecord_file(filename, reader_options=self._reader_options)
 
   def count_local_shards(self, shard_index: int, shard_count: int) -> tuple[int, int, int, list[int]]:
     """Lists pattern files locally and counts this host's shard slice."""
@@ -327,6 +329,7 @@ def resolve_local_manifest_instructions(
     hf_access_token: str | None = None,
     max_workers: int = 1,
     write_manifest: bool = False,
+    reader_options: dict[str, str] | None = None,
 ) -> dict[str, tuple[FileInstruction, ...]] | None:
   """Resolves `FileInstruction`s locally using `manifest_path` for single-host / direct iterator calls."""
   loader = ColocatedArrayRecordDatasetLoader(
@@ -336,6 +339,7 @@ def resolve_local_manifest_instructions(
       max_workers=max_workers,
       manifest_path=manifest_path,
       write_manifest=write_manifest,
+      reader_options=reader_options,
   )
   _, _, _, counts = loader.count_local_shards(0, 1)
   return loader.set_shard_counts(counts)
@@ -360,6 +364,7 @@ def resolve_arrayrecord_file_instructions(
     max_workers: int = 1,
     manifest_path: str | None = None,
     write_manifest: bool = False,
+    reader_options: dict[str, str] | None = None,
 ) -> dict[str, tuple[FileInstruction, ...]] | None:
   """Counts ArrayRecord records once across the data-loading processes and shares the counts.
 
@@ -381,6 +386,7 @@ def resolve_arrayrecord_file_instructions(
     manifest_path: Optional JSON `{shard_path: num_records}` manifest to avoid listing/opening shards.
     write_manifest: If True and `manifest_path` does not exist yet, write the resolved manifest JSON from loading
       host 0 after counting. Existing manifest files are kept unchanged.
+    reader_options: Optional `ArrayRecordDataSource` reader options dict.
 
   Returns:
     Per-pattern `FileInstruction`s on loading processes, for `get_datasets(file_instructions=...)`; `None` on
@@ -407,6 +413,7 @@ def resolve_arrayrecord_file_instructions(
       max_workers=max_workers,
       manifest_path=manifest_path,
       write_manifest=write_manifest,
+      reader_options=reader_options,
   )
 
   error = None

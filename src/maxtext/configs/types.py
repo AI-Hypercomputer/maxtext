@@ -4678,6 +4678,35 @@ def is_grain_train_mixture(config: Any) -> bool:
   return bool(config.grain_train_mixture_config_path) or ";" in (config.grain_train_files or "")
 
 
+_VALID_INDEX_STORAGE_OPTIONS = ("in_memory", "offloaded")
+
+
+def parse_grain_reader_options(reader_options: str | None = None) -> dict[str, str] | None:
+  """Parses `grain_reader_options` (`key:value[,key:value]`) into an `ArrayRecordDataSource` dict."""
+  options: dict[str, str] = {}
+  for item in (reader_options or "").split(","):
+    item = item.strip()
+    if not item:
+      continue
+    key, sep, value = (part.strip() for part in item.partition(":"))
+    if not sep or not key or not value:
+      raise ValueError(
+          "grain_reader_options must be 'key:value[,key:value]' (e.g. 'footer_prefetch_bytes:4M'), "
+          f"got {reader_options!r}."
+      )
+    if key == "readahead_buffer_size":
+      raise ValueError(
+          "grain_reader_options cannot set 'readahead_buffer_size'; ArrayRecordDataSource always sets "
+          "readahead_buffer_size:0 for random access."
+      )
+    if key in options:
+      raise ValueError(f"grain_reader_options has duplicate key {key!r}: {reader_options!r}.")
+    if key == "index_storage_option" and value not in _VALID_INDEX_STORAGE_OPTIONS:
+      raise ValueError(f"grain_reader_options index_storage_option must be 'in_memory' or 'offloaded', got {value!r}.")
+    options[key] = value
+  return options or None
+
+
 class GrainDataset(BaseModel):
   """Configuration specific to Grain datasets."""
 
@@ -4729,12 +4758,12 @@ class GrainDataset(BaseModel):
       16,
       description="Max workers for ThreadPoolExecutor when mixing multiple Grain data sources.",
   )
-  grain_index_storage_option: None | Literal["in_memory", "offloaded"] = Field(
-      None,
+  grain_reader_options: str | None = Field(
+      "footer_prefetch_bytes:4M",
       description=(
-          "ArrayRecord reader index storage. None uses the ArrayRecord reader default. Do not use 'offloaded' with "
-          "direct gs:// paths because it can significantly degrade input performance. For Cloud Storage, use a "
-          "filesystem with metadata caching, such as GCSFUSE."
+          "Comma-separated 'key:value' ArrayRecord reader options forwarded to ArrayRecordDataSource. "
+          "Defaults to 'footer_prefetch_bytes:4M' (optimized for C4-sized shards; set '' for ArrayRecord's 1M "
+          "default). See docs/guides/data_input_pipeline/data_input_grain.md for option details and sizing."
       ),
   )
   grain_train_file_manifest_path: PathStr = Field(
@@ -4756,6 +4785,12 @@ class GrainDataset(BaseModel):
       ),
   )
   grain_shuffle_buffer_size: int = Field(100, description="Shuffle buffer size when using Parquet or TFRecord.")
+
+  @model_validator(mode="after")
+  def validate_grain_reader_options(self) -> "GrainDataset":
+    """Validates ArrayRecord reader options syntax."""
+    parse_grain_reader_options(self.grain_reader_options)
+    return self
 
   @model_validator(mode="after")
   def validate_grain_file_manifest(self) -> "GrainDataset":

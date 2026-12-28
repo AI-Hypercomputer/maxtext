@@ -42,6 +42,7 @@ def _config(**overrides):
       "grain_write_file_manifest": True,
       "hf_access_token": "token",
       "grain_data_source_max_workers": 16,
+      "grain_reader_options": "footer_prefetch_bytes:4M",
       "eval_interval": 10,
       "data_sharding": ("data",),
       "global_batch_size_to_load": 8,
@@ -96,6 +97,7 @@ class CreateDataIteratorShardCountingTest(parameterized.TestCase):
                 max_workers=16,
                 manifest_path="train_manifest.json",
                 write_manifest=True,
+                reader_options={"footer_prefetch_bytes": "4M"},
             ),
             mock.call(
                 "eval*",
@@ -104,6 +106,7 @@ class CreateDataIteratorShardCountingTest(parameterized.TestCase):
                 max_workers=16,
                 manifest_path="eval_manifest.json",
                 write_manifest=True,
+                reader_options={"footer_prefetch_bytes": "4M"},
             ),
         ],
     )

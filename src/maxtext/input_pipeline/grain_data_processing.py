@@ -317,7 +317,7 @@ def get_datasets(
     hf_access_token=None,
     dataset_config=None,
     split="train",
-    grain_index_storage_option=None,
+    grain_reader_options="",
     file_instructions=None,
     elastic_num_shards=0,
     elastic_auto_slice_counts=None,
@@ -355,6 +355,8 @@ def get_datasets(
       dataset = grain.experimental.WindowShuffleIterDataset(dataset, window_size=shuffle_buffer_size, seed=shuffle_seed)
     return dataset
   if data_file_type == "arrayrecord":
+    reader_options = types.parse_grain_reader_options(grain_reader_options)
+
     # Helper function to find files, create data source, and wrap in MapDataset
     def create_dataset_from_pattern(pattern):
       if file_instructions is not None:
@@ -363,9 +365,6 @@ def get_datasets(
         files = [pattern]  # `ArrayRecordDataSource` reads `filename[start:end]` without opening the file.
       else:
         files = find_data_files(pattern, hf_access_token=hf_access_token)
-      reader_options = (
-          {"index_storage_option": grain_index_storage_option} if grain_index_storage_option is not None else None
-      )
       source = grain.ArrayRecordDataSource(files, reader_options=reader_options)
       return grain.MapDataset.source(source)
 
@@ -1350,6 +1349,9 @@ def make_grain_train_iterator(
   if uses_elastic_iter_dataset(config):
     elastic_num_shards, elastic_auto_slice_counts = _resolve_elastic_num_shards(config, global_mesh, process_indices)
 
+  reader_options_str = config.grain_reader_options
+  reader_options = types.parse_grain_reader_options(reader_options_str)
+
   get_ds_fn = functools.partial(
       get_datasets,
       grain_train_files,
@@ -1362,7 +1364,7 @@ def make_grain_train_iterator(
       grain_num_threads=config.grain_num_threads,
       grain_prefetch_buffer_size=config.grain_prefetch_buffer_size,
       grain_data_source_max_workers=config.grain_data_source_max_workers,
-      grain_index_storage_option=getattr(config, "grain_index_storage_option", None),
+      grain_reader_options=reader_options_str,
       mixture_config_path=config.grain_train_mixture_config_path,
       elastic=config.grain_use_elastic_iterator,
       hf_access_token=config.hf_access_token,
@@ -1387,6 +1389,7 @@ def make_grain_train_iterator(
         hf_access_token=config.hf_access_token,
         max_workers=config.grain_data_source_max_workers,
         write_manifest=write_manifest,
+        reader_options=reader_options,
     )
   if file_instructions is not None:
     get_ds_fn = functools.partial(get_ds_fn, file_instructions=file_instructions)
@@ -1426,6 +1429,7 @@ def make_grain_train_iterator(
           max_workers=config.grain_data_source_max_workers,
           manifest_path=train_manifest_path,
           write_manifest=write_manifest,
+          reader_options=reader_options,
       )
     if config.grain_use_elastic_iterator:
       preprocessing_fn = functools.partial(_make_elastic_iterator, config=config, preprocessing_fn=preprocessing_fn)
@@ -1545,6 +1549,9 @@ def make_grain_eval_iterator(
   ):
     grain_eval_files = construct_tfds_tfrecord_path(config.dataset_path, config.eval_dataset_name, config.eval_split)
 
+  reader_options_str = config.grain_reader_options
+  reader_options = types.parse_grain_reader_options(reader_options_str)
+
   get_ds_fn = functools.partial(
       get_datasets,
       grain_eval_files,
@@ -1557,7 +1564,7 @@ def make_grain_eval_iterator(
       grain_num_threads=config.grain_num_threads_eval,
       grain_prefetch_buffer_size=config.grain_prefetch_buffer_size_eval,
       grain_data_source_max_workers=config.grain_data_source_max_workers,
-      grain_index_storage_option=getattr(config, "grain_index_storage_option", None),
+      grain_reader_options=reader_options_str,
       hf_access_token=config.hf_access_token,
       dataset_config=dataset_config,
       split="eval",
@@ -1577,6 +1584,7 @@ def make_grain_eval_iterator(
         hf_access_token=config.hf_access_token,
         max_workers=config.grain_data_source_max_workers,
         write_manifest=write_manifest,
+        reader_options=reader_options,
     )
   if file_instructions is not None:
     get_ds_fn = functools.partial(get_ds_fn, file_instructions=file_instructions)
@@ -1622,6 +1630,7 @@ def make_grain_eval_iterator(
           max_workers=config.grain_data_source_max_workers,
           manifest_path=eval_manifest_path,
           write_manifest=write_manifest,
+          reader_options=reader_options,
       )
     global_shape = (config.global_batch_size_to_load_eval, config.max_target_length)
     return multihost_dataloading.RemoteIteratorWrapper(

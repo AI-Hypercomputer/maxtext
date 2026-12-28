@@ -393,21 +393,27 @@ class _GrainArrayRecordSetup:
 
 
 class TestGrainArrayRecordDataSource:
-  """Tests ArrayRecord data source construction."""
+  """Tests ArrayRecord data source construction and `grain_reader_options` handling."""
 
   @pytest.mark.parametrize(
-      ("grain_index_storage_option", "expected_reader_options"),
+      ("grain_reader_options", "expected_reader_options"),
       [
-          (None, None),
-          ("in_memory", {"index_storage_option": "in_memory"}),
-          ("offloaded", {"index_storage_option": "offloaded"}),
+          ("", None),
+          (
+              "footer_prefetch_bytes:4M, index_storage_option:in_memory",
+              {"footer_prefetch_bytes": "4M", "index_storage_option": "in_memory"},
+          ),
+          ("index_storage_option:offloaded", {"index_storage_option": "offloaded"}),
       ],
   )
-  def test_index_storage_option_passed_to_arrayrecord_reader(self, grain_index_storage_option, expected_reader_options):
+  def test_reader_options_passed_to_arrayrecord_reader(self, grain_reader_options, expected_reader_options):
+    arrayrecord_utils.clear_arrayrecord_metadata_cache()
     map_dataset = mock.MagicMock()
+    fake_source = mock.MagicMock()
+    fake_source.__len__.return_value = 3
     with (
         mock.patch.object(grain_data_processing, "find_data_files", return_value=["data.arrayrecord"]),
-        mock.patch.object(grain_data_processing.grain, "ArrayRecordDataSource") as data_source,
+        mock.patch.object(grain_data_processing.grain, "ArrayRecordDataSource", return_value=fake_source) as data_source,
         mock.patch.object(grain_data_processing.grain.MapDataset, "source", return_value=map_dataset),
     ):
       grain_data_processing.get_datasets(
@@ -423,11 +429,38 @@ class TestGrainArrayRecordDataSource:
           grain_num_threads=1,
           grain_prefetch_buffer_size=1,
           grain_data_source_max_workers=1,
-          grain_index_storage_option=grain_index_storage_option,
+          grain_reader_options=grain_reader_options,
           elastic=True,
       )
+      loader = arrayrecord_utils.ColocatedArrayRecordDatasetLoader(
+          data_file_pattern="data.arrayrecord", reader_options=expected_reader_options
+      )
+      loader.count_local_shards(0, 1)
 
-    data_source.assert_called_once_with(["data.arrayrecord"], reader_options=expected_reader_options)
+    assert data_source.call_args_list == [
+        mock.call(["data.arrayrecord"], reader_options=expected_reader_options),
+        mock.call("data.arrayrecord", reader_options=expected_reader_options),
+    ]
+
+  def test_grain_reader_options_default_and_validation(self):
+    parse = pyconfig.types.parse_grain_reader_options
+    assert parse() is None
+    assert parse("footer_prefetch_bytes:4M, max_parallelism:0") == {
+        "footer_prefetch_bytes": "4M",
+        "max_parallelism": "0",
+    }
+    for bad in ("missing_colon", "empty_val:", ":empty_key", "a:1,a:2", "index_storage_option:bad"):
+      with pytest.raises(ValueError):
+        parse(bad)
+    with pytest.raises(ValueError, match="readahead_buffer_size"):
+      parse("readahead_buffer_size:0")
+
+    cfg = pyconfig.types.GrainDataset()
+    assert cfg.grain_reader_options == "footer_prefetch_bytes:4M"
+    assert pyconfig.types.GrainDataset(grain_reader_options=None).grain_reader_options is None
+    assert pyconfig.types.GrainDataset(grain_file_type="parquet").grain_reader_options == "footer_prefetch_bytes:4M"
+    with pytest.raises(ValueError, match="readahead_buffer_size"):
+      pyconfig.types.GrainDataset(grain_reader_options="readahead_buffer_size:16M")
 
 
 def _extract_file_instructions(**kwargs):
@@ -621,6 +654,7 @@ class ArrayRecordFileInstructionsTest(parameterized.TestCase):
         "grain_per_worker_buffer_size": 1,
         "grain_per_worker_buffer_size_eval": 1,
         "grain_data_source_max_workers": 6,
+        "grain_reader_options": "footer_prefetch_bytes:4M",
         "grain_use_elastic_iterator": False,
         "hf_access_token": "hf_tok",
         "mmap_npy_split": "",
@@ -659,11 +693,15 @@ class ArrayRecordFileInstructionsTest(parameterized.TestCase):
     self.assertIsInstance(train_loader, arrayrecord_utils.ColocatedArrayRecordDatasetLoader)
     self.assertEqual(train_loader._manifest_path, "/worker/only/train_manifest.json")
     self.assertTrue(train_loader._write_manifest)
+    self.assertEqual(train_loader._reader_options, {"footer_prefetch_bytes": "4M"})
+    self.assertEqual(train_loader._get_ds_fn.keywords["grain_reader_options"], "footer_prefetch_bytes:4M")
     self.assertTrue(train_call.kwargs["count_shards"])
     eval_loader = pickle.loads(pickle.dumps(eval_call.args[0]))
     self.assertIsInstance(eval_loader, arrayrecord_utils.ColocatedArrayRecordDatasetLoader)
     self.assertEqual(eval_loader._manifest_path, "/worker/only/eval_manifest.json")
     self.assertTrue(eval_loader._write_manifest)
+    self.assertEqual(eval_loader._reader_options, {"footer_prefetch_bytes": "4M"})
+    self.assertEqual(eval_loader._get_ds_fn.keywords["grain_reader_options"], "footer_prefetch_bytes:4M")
     self.assertTrue(eval_call.kwargs["count_shards"])
     self.assertNotIsInstance(parquet_call.args[0], arrayrecord_utils.ColocatedArrayRecordDatasetLoader)
     self.assertFalse(parquet_call.kwargs["count_shards"])
@@ -2672,7 +2710,7 @@ class GrainElasticNumShardsAutoTest(parameterized.TestCase):
         grain_num_threads=2,
         grain_prefetch_buffer_size=4,
         grain_data_source_max_workers=2,
-        grain_index_storage_option=None,
+        grain_reader_options="",
         grain_use_elastic_iterator=True,
         grain_elastic_num_shards=0,
         packing=False,
