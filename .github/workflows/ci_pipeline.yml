@@ -237,7 +237,8 @@ jobs:
         run: |
           uv venv --python 3.12 .venv
           # absl-py: tests/dev/newly_added_detection_test.py checks how absl parameterized tests are matched.
-          uv pip install --python .venv/bin/python pytest absl-py
+          # pyyaml: tests/dev/assign_reviewers_test.py validates .github/reviewers.yml.
+          uv pip install --python .venv/bin/python pytest absl-py pyyaml
           PYTHONPATH=. .venv/bin/python -m pytest -v --noconftest -o addopts="--import-mode=importlib --strict-markers" tests/dev
 
   resolve_deps_images:

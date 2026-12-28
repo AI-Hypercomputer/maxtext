@@ -1,0 +1,118 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Reviewer pools for assigning PR reviewers by changed path (see .github/scripts/assign_reviewers.py).
+#
+# Each pool lists path prefixes, relative to the repository root, and the GitHub logins that review changes
+# under them. A changed file belongs to the pool with the longest matching path, so a narrower pool (e.g.
+# `m3_diffuser_pipelines`) takes precedence over a broader one (`m3`). The broader pool and then `fallback`
+# fill in when a pool doesn't have enough available reviewers.
+#
+# Use GitHub logins, not Google usernames: CODEOWNERS lists `shuwenf`, which is not a GitHub account, so its
+# requests never reach Shuwen Fang (`Shuwen-Fang`).
+
+# Number of reviewers to request on each PR.
+reviewers_per_pr: 2
+
+# Reviewers for files that no pool covers, and the last resort when a pool runs out of available reviewers.
+fallback: [abhinavclemson, gobbleturk, khatwanimohit, RissyRan, gagika, shralex, SurbhiJainUSC, hengtaoguo, A9isha,
+           aireenmei, NuojCheng, jiangjy1982, jesselu-google, dipannita08, igorts-git, darisoy, xibinliu, liyinn,
+           shuningjin]
+
+pools:
+  # Model bring-up
+  model_assets:
+    paths: [src/maxtext/assets]
+    reviewers: [parambole, shuningjin, RissyRan, jiangjy1982, gobbleturk, gagika, shralex, aireenmei, igorts-git]
+  model_configs:
+    paths: [src/maxtext/configs/models]
+    reviewers: [parambole, shuningjin, RissyRan, jiangjy1982, gobbleturk, gagika, shralex, jesselu-google, NuojCheng,
+                aireenmei, igorts-git]
+  checkpoint_conversion:
+    paths: [src/maxtext/checkpoint_conversion]
+    reviewers: [parambole, shuningjin, RissyRan, jiangjy1982, gobbleturk, hengtaoguo, gagika, shralex, aireenmei,
+                igorts-git]
+  layers_and_models:
+    paths: [src/maxtext/layers, src/maxtext/models]
+    reviewers: [parambole, shuningjin, RissyRan, jiangjy1982, gobbleturk, gagika, shralex, jesselu-google, NuojCheng,
+                xibinliu, aireenmei, igorts-git, darisoy]
+
+  # m3
+  m3:
+    paths: [src/maxtext/m3]
+    reviewers: [hengtaoguo, SurbhiJainUSC]
+  m3_diffuser_pipelines:
+    paths: [src/maxtext/m3/diffuser_pipelines]
+    reviewers: [liyinn]
+
+  # Features
+  rl:
+    paths: [src/maxtext/experimental/rl]
+    reviewers: [A9isha, khatwanimohit, gagika, shralex, darisoy, Shuwen-Fang, igorts-git]
+  input_pipeline:
+    paths: [src/maxtext/input_pipeline]
+    reviewers: [aireenmei, SurbhiJainUSC, shralex, darisoy, Shuwen-Fang, igorts-git]
+  megablox:
+    paths: [src/maxtext/kernels/megablox]
+    reviewers: [RissyRan, michelle-yooh, gagika, shralex, jesselu-google, darisoy, Shuwen-Fang, igorts-git, shuningjin,
+                zxhe-sean]
+  ragged_attention:
+    # CODEOWNERS still lists the file's old location, src/maxtext/kernels/ragged_attention.py.
+    paths: [src/maxtext/kernels/attention/ragged_attention.py]
+    reviewers: [patemotter, shralex, darisoy, Shuwen-Fang, igorts-git]
+  pipeline:
+    paths: [src/maxtext/layers/pipeline.py]
+    reviewers: [gobbleturk, shralex, NuojCheng, darisoy, Shuwen-Fang, igorts-git]
+  moe:
+    paths: [src/maxtext/layers/moe.py]
+    reviewers: [RissyRan, michelle-yooh, gagika, shralex, jesselu-google, darisoy, Shuwen-Fang, igorts-git, shuningjin,
+                zxhe-sean, NuojCheng, gobbleturk]
+  multi_token_prediction:
+    paths: [src/maxtext/layers/multi_token_prediction.py]
+    reviewers: [parambole, RissyRan, gagika, shralex, darisoy, Shuwen-Fang, igorts-git, shuningjin, zxhe-sean]
+  quantizations:
+    paths: [src/maxtext/layers/quantizations.py]
+    reviewers: [khatwanimohit, shuningjin, jshin1394, liudangyi, shralex, darisoy, Shuwen-Fang, igorts-git, zxhe-sean]
+
+  # vLLM eval framework
+  eval:
+    paths: [src/maxtext/eval, tests/unit/eval]
+    reviewers: [dipannita08, hengtaoguo, igorts-git]
+
+  # Inference
+  inference:
+    paths: [src/maxtext/inference, tests/inference]
+    reviewers: [mitalisi, jrplatin, patemotter, lumosis, igorts-git]
+
+  # Dockerfiles and dependencies
+  dependencies:
+    paths: [src/dependencies]
+    reviewers: [SurbhiJainUSC, parambole, shralex, darisoy, igorts-git]
+
+  # Docs
+  docs:
+    paths: [docs]
+    reviewers: [jacoguzo, SurbhiJainUSC, shralex, gobbleturk, RissyRan, gagika, A9isha, jiangjy1982, darisoy,
+                aireenmei, Shuwen-Fang, igorts-git, shuningjin]
+
+  # Workflow files
+  workflows:
+    paths: [.github/workflows]
+    reviewers: [gobbleturk, khatwanimohit, shralex, parambole, darisoy, xibinliu, igorts-git]
+
+  # Benchmarking/Recipes
+  benchmarks:
+    paths: [benchmarks]
+    reviewers: [SujeethJinesh, shralex, mitalisi, RissyRan, shauryagup, NuojCheng, gobbleturk, khatwanimohit, Obliviour,
+                darisoy, aireenmei, igorts-git, shuningjin]
