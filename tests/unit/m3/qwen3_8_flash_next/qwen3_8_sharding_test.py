@@ -808,7 +808,7 @@ class SequenceShardingTest(absltest.TestCase):
     mesh = create_mesh(ici={"fsdp": 2}, devices=self.devices[:2])
     model = modeling_qwen3_8_flash_next.create_qwen3_8_flash_next_model(cfg, mesh=mesh, rngs=nnx.Rngs(params=0))
 
-    stub = self._make_engine_stub(model, "qwen3.8-flash-next-mini")
+    stub = self._make_engine_stub(model, "qwen3.8-flash-next")
     m3_models.configure_engine(stub)
     self.assertIsNotNone(stub.loss_fn)
     self.assertTrue(stub.has_aux)
@@ -999,7 +999,7 @@ class SequenceShardingTest(absltest.TestCase):
     from maxtext.configs import types as config_types  # pylint: disable=import-outside-toplevel
 
     cfg = config_types.RLConfig(
-        model_name="qwen3.8-flash-next-mini",
+        model_name="qwen3.8-flash-next",
         tokenizer_path="dummy",
         use_m3_model=True,
         sharding_preset="ep_as_cp",

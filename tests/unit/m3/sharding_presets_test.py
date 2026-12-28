@@ -113,7 +113,7 @@ class ShardingStrategyPresetsTest(parameterized.TestCase):
       base_kw = {"enable_single_controller": True, "enable_checkpointing": False, "skip_jax_distributed_system": True}
       return pyconfig.initialize(["train.py", base_yml], **base_kw, **kw)
 
-    q38_kw = {"use_m3_model": True, "model_name": "qwen3.8-flash-next-mini", "override_model_config": True}
+    q38_kw = {"use_m3_model": True, "model_name": "qwen3.8-flash-next", "override_model_config": True}
     cfg = _init_cfg(
         **q38_kw,
         sharding_preset="ep_as_dp",
@@ -212,15 +212,14 @@ class ShardingStrategyPresetsTest(parameterized.TestCase):
       with self.assertRaisesRegex(ValueError, "does not implement"):
         mesh_from_config(bad_cfg, devices=jax.devices()[:1])
     expected_supported = (
-        "llama3.1-8b llama3.1-70b llama3.1-405b llama3.3-70b "
-        "qwen3-0.6b qwen3.8-flash-next qwen3.8-flash-next-mini qwen4-35b-a3b"
+        "llama3.1-8b llama3.1-70b llama3.1-405b llama3.3-70b qwen3-0.6b qwen3.8-flash-next qwen4-35b-a3b"
     ).split()
     self.assertEqual(m3_models.MODEL_SHARDING_PRESET_SUPPORT, frozenset(expected_supported))
 
     q3_tiny = m3_test_utils.tiny_model_config("qwen3-0.6b")
     self.assertIsInstance(m3_models.create_model(q3_tiny, mesh_1, rngs=nnx.Rngs(0)).sharding, DefaultSharding)
     q38_cfg = m3_test_utils.tiny_config(
-        "qwen3.8-flash-next-mini", sharding_preset="fsdp_x_ep", base_output_directory="/tmp/m3_preset_q38_part1"
+        "qwen3.8-flash-next", sharding_preset="fsdp_x_ep", base_output_directory="/tmp/m3_preset_q38_part1"
     )
     self.assertEqual(m3_models.create_model(q38_cfg, mesh_1, rngs=nnx.Rngs(0)).sharding, EPasDP(compound_fsdp_ep=True))
 

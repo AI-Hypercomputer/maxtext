@@ -733,7 +733,7 @@ class ValidateAndResolveMoETest(parameterized.TestCase):
     ):
       cfg_kw = {
           "use_m3_model": True,
-          "model_name": "qwen3.8-flash-next-mini",
+          "model_name": "qwen3.8-flash-next",
           "num_experts": 8,
           "sparse_matmul": True,
           "use_tokamax_gmm": True,
@@ -757,9 +757,9 @@ class ValidateAndResolveMoETest(parameterized.TestCase):
 
   @parameterized.named_parameters(("tpu", "tpu"), ("cpu", "cpu"))
   def test_pyconfig_default_backend_resolution(self, hw):
-    """Verifies the default mini pyconfig resolves to sharded gmm_v2 (with optional ragged_sort) on TPU and CPU."""
+    """Verifies the default qwen3.8-flash-next pyconfig resolves to sharded gmm_v2 (with optional ragged_sort)."""
     base_yml = os.path.join(MAXTEXT_CONFIGS_DIR, "base.yml")
-    # The qwen3.8-flash-next-mini preset sets megablox=False, use_tokamax_gmm=True, use_gmm_v2=True
+    # The qwen3.8-flash-next preset sets megablox=False, use_tokamax_gmm=True, use_gmm_v2=True
     # on both TPU and CPU, enabling sharded EP/TP and ragged_sort.
     for overrides, expect_rsort in (
         (["ici_expert_parallelism=2"], False),
@@ -770,7 +770,7 @@ class ValidateAndResolveMoETest(parameterized.TestCase):
           [
               "",
               base_yml,
-              "model_name=qwen3.8-flash-next-mini",
+              "model_name=qwen3.8-flash-next",
               f"hardware={hw}",
               "per_device_batch_size=1",
               "skip_jax_distributed_system=true",
@@ -792,7 +792,7 @@ class ValidateAndResolveMoETest(parameterized.TestCase):
         [
             "",
             base_yml,
-            "model_name=qwen3.8-flash-next-mini",
+            "model_name=qwen3.8-flash-next",
             "override_model_config=true",
             "use_tokamax_gmm=true",
             "use_gmm_v2=false",
@@ -807,7 +807,7 @@ class ValidateAndResolveMoETest(parameterized.TestCase):
           [
               "",
               base_yml,
-              "model_name=qwen3.8-flash-next-mini",
+              "model_name=qwen3.8-flash-next",
               "override_model_config=true",
               f"hardware={hw}",
               "megablox=false",
@@ -822,7 +822,7 @@ class ValidateAndResolveMoETest(parameterized.TestCase):
           [
               "",
               base_yml,
-              "model_name=qwen3.8-flash-next-mini",
+              "model_name=qwen3.8-flash-next",
               "override_model_config=true",
               f"hardware={hw}",
               "megablox=false",
@@ -842,7 +842,7 @@ class ValidateAndResolveMoETest(parameterized.TestCase):
         [
             "",
             base_yml,
-            "model_name=qwen3.8-flash-next-mini",
+            "model_name=qwen3.8-flash-next",
             "override_model_config=true",
             "hardware=tpu",
             "megablox=true",
@@ -856,17 +856,17 @@ class ValidateAndResolveMoETest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "megablox"):
       m3_moe.moe_from_config(cfg_mblx, DefaultSharding())
 
-    # Stock qwen3.8-flash-next-mini pyconfig has zero unsupported MoE settings.
-    cfg_default_mini = pyconfig.initialize(
+    # Stock qwen3.8-flash-next pyconfig has zero unsupported MoE settings.
+    cfg_default = pyconfig.initialize(
         [
             "",
             base_yml,
-            "model_name=qwen3.8-flash-next-mini",
+            "model_name=qwen3.8-flash-next",
             "hardware=tpu",
             "skip_jax_distributed_system=true",
         ]
     )
-    self.assertEqual(m3_moe.unsupported_moe_settings(cfg_default_mini), {})
+    self.assertEqual(m3_moe.unsupported_moe_settings(cfg_default), {})
 
   # Each refusal needs its own pyconfig.initialize, so the cases run as separate (parallelizable) tests.
   @parameterized.named_parameters(
@@ -949,7 +949,7 @@ class ValidateAndResolveMoETest(parameterized.TestCase):
         [
             "",
             base_yml,
-            "model_name=qwen3.8-flash-next-mini",
+            "model_name=qwen3.8-flash-next",
             "hardware=tpu",
             "skip_jax_distributed_system=true",
         ]
@@ -967,7 +967,7 @@ class ValidateAndResolveMoETest(parameterized.TestCase):
         [
             "",
             base_yml,
-            "model_name=qwen3.8-flash-next-mini",
+            "model_name=qwen3.8-flash-next",
             "hardware=cpu",
             "per_device_batch_size=1",
             "ici_expert_parallelism=2",

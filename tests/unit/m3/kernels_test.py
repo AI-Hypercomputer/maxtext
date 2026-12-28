@@ -1227,11 +1227,9 @@ def test_linear_cross_entropy_fsdp_shard_map_grad_parity_and_guards():
         TrainingConfig,
         TransformConfig,
     )
-    from maxtext.m3.models.qwen3_8_flash_next.qwen3_8_config import (  # pylint: disable=import-outside-toplevel
-        Qwen3_8FlashNextConfig,
-    )
+    from tests.utils import m3_test_utils  # pylint: disable=import-outside-toplevel
 
-    typed_model_cfg = Qwen3_8FlashNextConfig.qwen3_8_flash_next_mini()
+    typed_model_cfg = m3_test_utils.tiny_model_config("qwen3.8-flash-next")
     typed_model = types.SimpleNamespace(
         config=typed_model_cfg,
         train_cfg=TrainingConfig(use_tokamax_linear_ce=True),

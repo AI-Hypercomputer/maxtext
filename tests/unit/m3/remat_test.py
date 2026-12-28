@@ -193,27 +193,41 @@ def _make_glm5_mini_cfg(
   return pytypes.SimpleNamespace(**cfg_dict)
 
 
-# Qwen3.8 mini settings for virtual `tpu7x-8` AOT host-offload tests (`fsdp=2 x expert=4`). 512 tokens per device keep
-# activations well above the sharded weights and optimizer state.
-_Q38_TPU7X_COMMON = (
-    "model_name=qwen3.8-flash-next-mini",
-    "override_model_config=true",
-    "max_target_length=512",
-    "per_device_batch_size=1",
-    "ici_fsdp_parallelism=2",
-    "ici_expert_parallelism=4",
+# Qwen3.8 settings for virtual `tpu7x-8` AOT host-offload tests (`fsdp=2 x expert=4`, 2 experts/shard). Keeps the
+# 256-dim / 8-expert shape with 512 tokens per device so activations stay well above sharded weights and optimizer state.
+_Q38_TPU7X_COMMON = m3_test_utils.tiny_pyconfig_args(
+    "qwen3.8-flash-next",
+    vocab_size=1024,
+    base_emb_dim=256,
+    ple_embed_dim=256,
+    head_dim=64,
+    mrope_section=(3, 3, 2),
+    hc_lowrank=32,
+    base_mlp_dim=64,
+    base_moe_mlp_dim=64,
+    num_experts=8,
+    gdn_key_head_dim=64,
+    gdn_value_head_dim=64,
+    gdn_num_value_heads=4,
+    gdn_chunk_size=16,
+    index_head_dim=32,
+    index_select_budget=16,
+    ngram_vocab_size_base=1000,
+    max_target_length=512,
+    per_device_batch_size=1,
+    ici_fsdp_parallelism=2,
+    ici_expert_parallelism=4,
 )
 
 # The same Qwen3.8 settings compiled for the local CPU devices. Remat and CSE decisions are made before backend code
 # generation, so the compiled train step's temp memory shows the remat savings without a virtual TPU compile.
-_Q38_CPU_MEMORY_COMMON = (
-    "model_name=qwen3.8-flash-next-mini",
-    "max_target_length=512",
-    "per_device_batch_size=1",
-    "ici_fsdp_parallelism=-1",
-    "ici_expert_parallelism=1",
-    "mtp_num_layers=0",
-    "num_experts=4",
+_Q38_CPU_MEMORY_COMMON = m3_test_utils.tiny_pyconfig_args(
+    "qwen3.8-flash-next",
+    max_target_length=512,
+    per_device_batch_size=1,
+    ici_fsdp_parallelism=-1,
+    ici_expert_parallelism=1,
+    mtp_num_layers=0,
 )
 
 

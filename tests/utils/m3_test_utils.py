@@ -197,10 +197,22 @@ def tiny_model_config(model_name: str, **overrides: Any) -> ModelConfig:
   return ModelConfig.from_model_name(model_name, **{**_TINY[model_name], **overrides})
 
 
+def _tiny_pyconfig_argv(model_name: str, defaults: dict[str, Any], overrides: dict[str, Any]) -> tuple[str, ...]:
+  """Formats `defaults`, `_TINY` shape overrides, `_TINY_PYCONFIG`, and `overrides` as `key=value` CLI args."""
+  args = {
+      **defaults,
+      "model_name": model_name,
+      "override_model_config": True,
+      **_tiny_pyconfig_shapes(model_name),
+      **_TINY_PYCONFIG.get(model_name, {}),
+      **overrides,
+  }
+  return tuple(f"{k}={_fmt(v)}" for k, v in args.items())
+
+
 def tiny_config(model_name: str, use_m3: bool = True, **overrides) -> pyconfig.HyperParameters:
   """A reduced `model_name` config. `overrides` are applied last, as `key=value` strings."""
-  args = {
-      "model_name": model_name,
+  defaults = {
       "use_m3_model": use_m3,
       "scan_layers": False,
       "weight_dtype": "bfloat16",
@@ -209,12 +221,13 @@ def tiny_config(model_name: str, use_m3: bool = True, **overrides) -> pyconfig.H
       "max_prefill_predict_length": 16,
       "enable_checkpointing": False,
       "skip_jax_distributed_system": True,
-      "override_model_config": True,
-      **_tiny_pyconfig_shapes(model_name),
-      **_TINY_PYCONFIG.get(model_name, {}),
-      **overrides,
   }
-  return pyconfig.initialize(["", get_test_config_path()] + [f"{k}={_fmt(v)}" for k, v in args.items()])
+  return pyconfig.initialize(["", get_test_config_path(), *_tiny_pyconfig_argv(model_name, defaults, overrides)])
+
+
+def tiny_pyconfig_args(model_name: str, **overrides: Any) -> tuple[str, ...]:
+  """`key=value` CLI overrides that shrink `model_name` to its `_TINY` shape, with `overrides` applied last."""
+  return _tiny_pyconfig_argv(model_name, {}, overrides)
 
 
 def _tiny_pyconfig_shapes(model_name: str) -> dict[str, Any]:

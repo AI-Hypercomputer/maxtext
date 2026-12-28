@@ -16,7 +16,7 @@
 
 Registered in `maxtext.m3.models.MODEL_FLOPS_REGISTRY`, so
 `maxtext_utils.calculate_tflops_training_per_device` dispatches here for
-`use_m3_model=true` runs of `qwen3.8-flash-next` and `qwen3.8-flash-next-mini`
+`use_m3_model=true` runs of `qwen3.8-flash-next` and `qwen4-35b-a3b`
 (mirroring `glm5_3_flash/glm5_flops.py`).
 
 Self-contained on purpose: `utils:maxtext_utils` already depends on `m3/models`,

@@ -277,7 +277,6 @@ ModelName = Literal[
     "weaver-mini-diffuser",
     "qwen3-next-80b-a3b",
     "qwen3.8-flash-next",
-    "qwen3.8-flash-next-mini",
     "qwen4-35b-a3b",
     "qwen3-omni-30b-a3b",
     "qwen3-custom-30b-a3b",
