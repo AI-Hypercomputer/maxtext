@@ -2150,8 +2150,9 @@ def _a2a_quantize_rows(x: jax.Array, spec: A2aQuantSpec) -> tuple[jax.Array, jax
   return x_q.qvalue, x_q.scale
 
 
+_RA2A_3D_TILE_SUBLANES = 8
 _RA2A_3D_TILE_LANES = 128
-_RA2A_3D_MIN_ALIGN = 1024  # 8 sublanes * 128 lanes -> full (8, 128) tiles without dim-1 padding.
+_RA2A_3D_TILE_WARNED: set[str] = set()
 _RA2A_UNWRITTEN_MODES = ("caller", "none", "prefix", "segments")
 
 
@@ -2182,9 +2183,29 @@ def _empty_like(prototype: jax.Array, *, shape=None, dtype=None) -> jax.Array:
   return _match_vma(out, prototype)
 
 
-def _can_tile_ra2a_3d(x: jax.Array, *, quantized: bool = False) -> bool:
-  """Returns True when `[rows, D]` `x` maps onto `[rows, D // 128, 128]` whole `(8, 128)` tiles."""
-  if x.ndim != 2 or x.shape[1] <= 0 or x.shape[1] % _RA2A_3D_MIN_ALIGN != 0:
+def _ra2a_3d_tile_shape() -> tuple[int, int]:
+  """Returns the target TPU `(sublanes, lanes)` tile shape, falling back to `(8, 128)` off-TPU."""
+  try:
+    info = pltpu.get_tpu_info()
+    sublanes, lanes = int(info.num_sublanes), int(info.num_lanes)
+    if sublanes > 0 and lanes > 0:
+      return sublanes, lanes
+    reason = f"non-positive tile shape ({sublanes}, {lanes})"
+  except (ValueError, RuntimeError) as exc:
+    reason = str(exc)
+  if pltpu.is_tpu_device() and not _RA2A_3D_TILE_WARNED:
+    _RA2A_3D_TILE_WARNED.add("fallback")
+    max_logging.warning(
+        f"Failed to query TPU tile shape via pltpu.get_tpu_info() ({reason}); "
+        f"falling back to ({_RA2A_3D_TILE_SUBLANES}, {_RA2A_3D_TILE_LANES})."
+    )
+  return _RA2A_3D_TILE_SUBLANES, _RA2A_3D_TILE_LANES
+
+
+def _can_tile_ra2a_3d(x: jax.Array, *, quantized: bool = False, tile_shape: tuple[int, int] | None = None) -> bool:
+  """Returns True when `[rows, D]` `x` maps onto `[rows, D // lanes, lanes]` whole `(sublanes, lanes)` tiles."""
+  sublanes, lanes = _ra2a_3d_tile_shape() if tile_shape is None else tile_shape
+  if x.ndim != 2 or x.shape[1] <= 0 or x.shape[1] % (sublanes * lanes) != 0:
     return False
   return quantized or jnp.dtype(x.dtype).itemsize >= 2
 
@@ -2342,9 +2363,10 @@ def _ra2a_maybe_quantized(
 ) -> jax.Array:
   """One ragged all-to-all wire of `x`: plain if `spec` is None, else FP8 values and f32 scales.
 
-  Reshapes `[rows, D]` to `[rows, D // 128, 128]` when `D % 1024 == 0` (for `>= 2`-byte plain dtypes or quantized FP8
-  wires) so rows map to whole `(8, 128)` tiles instead of 2-row tiles. On quantized wires, dequantizes in 3D before
-  reshaping to 2D so the compiler fuses FP8->F32->dtype without materializing an F32 copy.
+  Reshapes `[rows, D]` to `[rows, D // lanes, lanes]` when `D % (sublanes * lanes) == 0` (for `>= 2`-byte plain
+  dtypes or quantized FP8 wires) so rows map to whole `(sublanes, lanes)` TPU tiles instead of 2-row tiles. On
+  quantized wires, dequantizes in 3D before reshaping to 2D so the compiler fuses FP8->F32->dtype without
+  materializing an F32 copy.
 
   The quantized wire sends `x` as `spec.qtype` values and dequantizes them to `x.dtype` on the receiver:
     'fixed': one ragged all-to-all of the values; the static scale is known on both sides.
@@ -2368,8 +2390,8 @@ def _ra2a_maybe_quantized(
     out_vma_proto: Optional array whose manual axis types the receiver buffer should match when
       `unwritten_mode != 'caller'` (defaults to `x`; used in backward to preserve the primal operand's VMA).
     pack_scales: Whether to pack the f32 scales into the value rows as a single uint8 collective.
-    out_3d: When True on an unquantized 3D-eligible wire (`spec is None`), return `[out_rows, D // 128, 128]`
-      instead of reshaping back to 2D so downstream consumers read the `(rows, emb // 128, 128)` layout directly.
+    out_3d: When True on an unquantized 3D-eligible wire (`spec is None`), return `[out_rows, D // lanes, lanes]`
+      instead of reshaping back to 2D so downstream consumers read the 3D tiled layout directly.
   """
   if unwritten_mode not in _RA2A_UNWRITTEN_MODES:
     raise ValueError(f"Unsupported unwritten_mode: {unwritten_mode!r}.")
@@ -2399,14 +2421,17 @@ def _ra2a_maybe_quantized(
       d = x.shape[1] * x.shape[2]
       x_wire = x
       out_shape = (out_rows, *x.shape[1:])
-    elif _can_tile_ra2a_3d(x, quantized=False):
-      d = x.shape[1]
-      x_wire = x.reshape((x.shape[0], d // _RA2A_3D_TILE_LANES, _RA2A_3D_TILE_LANES))
-      out_shape = (out_rows, d // _RA2A_3D_TILE_LANES, _RA2A_3D_TILE_LANES)
     else:
-      d = None
-      x_wire = x
-      out_shape = output.shape
+      tile_shape = _ra2a_3d_tile_shape()
+      if _can_tile_ra2a_3d(x, quantized=False, tile_shape=tile_shape):
+        d = x.shape[1]
+        _, tile_lanes = tile_shape
+        x_wire = x.reshape((x.shape[0], d // tile_lanes, tile_lanes))
+        out_shape = (out_rows, d // tile_lanes, tile_lanes)
+      else:
+        d = None
+        x_wire = x
+        out_shape = output.shape
     buf = (
         output.reshape(out_shape)
         if unwritten_mode == "caller"
@@ -2434,10 +2459,12 @@ def _ra2a_maybe_quantized(
     y = _a2a_dequantize_rows(recv_qvalue, recv_scale, x.dtype)
     return _apply_unwritten_mask(y, recv_sizes, unwritten_mode, local_out_offsets)
 
-  use_3d = _can_tile_ra2a_3d(x, quantized=True)
+  tile_shape = _ra2a_3d_tile_shape()
+  _, tile_lanes = tile_shape
+  use_3d = _can_tile_ra2a_3d(x, quantized=True, tile_shape=tile_shape)
   if use_3d:
-    qvalue_wire = qvalue.reshape((x.shape[0], d // _RA2A_3D_TILE_LANES, _RA2A_3D_TILE_LANES))
-    q_out_shape = (out_rows, d // _RA2A_3D_TILE_LANES, _RA2A_3D_TILE_LANES)
+    qvalue_wire = qvalue.reshape((x.shape[0], d // tile_lanes, tile_lanes))
+    q_out_shape = (out_rows, d // tile_lanes, tile_lanes)
   else:
     qvalue_wire = qvalue
     q_out_shape = (out_rows, d)
@@ -2465,7 +2492,7 @@ def _ra2a_maybe_quantized(
     recv_scale = ra2a_into(scale.reshape((scale.shape[0], *scale_shape[1:])), scale_buf)
     if use_3d and num_blocks == 1:
       y = _a2a_dequantize_rows(recv_qvalue, recv_scale[:, None, None], x.dtype)
-    elif use_3d and num_blocks == d // _RA2A_3D_TILE_LANES:
+    elif use_3d and num_blocks == d // tile_lanes:
       y = _a2a_dequantize_rows(recv_qvalue, recv_scale[:, :, None], x.dtype)
     else:
       recv_qvalue_2d = recv_qvalue.reshape((out_rows, d)) if use_3d else recv_qvalue
@@ -2690,7 +2717,7 @@ def _quantized_ragged_all_to_all(
     bwd_local_out_offsets: Per-source write offsets on the backward receiver, required when `bwd_unwritten='segments'`.
     pack_scales: Whether to pack dynamic f32 scales with FP8 values into a single uint8 collective (see
       `_ra2a_maybe_quantized`).
-    out_3d: When True on unquantized 3D-eligible wires, return the `(rows, emb // 128, 128)` collective buffer
+    out_3d: When True on unquantized 3D-eligible wires, return the `(rows, emb // lanes, lanes)` collective buffer
       directly (preserved in backward if `x` is already rank-3).
 
   Returns:
@@ -6407,31 +6434,40 @@ class RoutedMoE(nnx.Module):
       elif not fsdp_prefetch.is_tpu_mesh(self.mesh):
         fallback_reason = ("non_tpu_mesh",)
         fallback_msg = "moe_r2a_tc_sort=True requires a TPU mesh; falling back to SparseCore/regular sort."
-      elif self.moe_expert_input_dim % _RA2A_3D_MIN_ALIGN != 0:
-        fallback_reason = ("unaligned_dim", self.moe_expert_input_dim)
-        fallback_msg = (
-            f"moe_r2a_tc_sort=True requires moe_expert_input_dim ({self.moe_expert_input_dim}) % "
-            f"{_RA2A_3D_MIN_ALIGN} == 0; falling back to SparseCore sort."
-        )
-      elif x_dtype is not None and jnp.dtype(x_dtype).itemsize < 2:
-        fallback_reason = ("itemsize", str(jnp.dtype(x_dtype)))
-        fallback_msg = (
-            f"moe_r2a_tc_sort=True requires a >=2-byte operand dtype (got {jnp.dtype(x_dtype)}); "
-            "falling back to SparseCore sort."
-        )
-      elif any(
-          (
-              self.config.moe_quantize_dispatch_fwd_method,
-              self.config.moe_quantize_dispatch_bwd_method,
-              self.config.moe_quantize_combine_fwd_method,
-              self.config.moe_quantize_combine_bwd_method,
+      else:
+        tile_sublanes, tile_lanes = _ra2a_3d_tile_shape()
+        min_align = tile_sublanes * tile_lanes
+        if tile_lanes != _RA2A_3D_TILE_LANES:
+          fallback_reason = ("unsupported_tile_lanes", tile_lanes)
+          fallback_msg = (
+              f"moe_r2a_tc_sort=True requires TPU tile lanes == {_RA2A_3D_TILE_LANES} (got {tile_lanes}); "
+              "falling back to SparseCore sort."
           )
-      ):
-        fallback_reason = ("quantized_wire",)
-        fallback_msg = (
-            "moe_r2a_tc_sort=True keeps FP8 R2A dispatch/combine wires on the 2D path; "
-            "falling back to SparseCore sort."
-        )
+        elif self.moe_expert_input_dim % min_align != 0:
+          fallback_reason = ("unaligned_dim", self.moe_expert_input_dim, min_align)
+          fallback_msg = (
+              f"moe_r2a_tc_sort=True requires moe_expert_input_dim ({self.moe_expert_input_dim}) % "
+              f"{min_align} == 0; falling back to SparseCore sort."
+          )
+        elif x_dtype is not None and jnp.dtype(x_dtype).itemsize < 2:
+          fallback_reason = ("itemsize", str(jnp.dtype(x_dtype)))
+          fallback_msg = (
+              f"moe_r2a_tc_sort=True requires a >=2-byte operand dtype (got {jnp.dtype(x_dtype)}); "
+              "falling back to SparseCore sort."
+          )
+        elif any(
+            (
+                self.config.moe_quantize_dispatch_fwd_method,
+                self.config.moe_quantize_dispatch_bwd_method,
+                self.config.moe_quantize_combine_fwd_method,
+                self.config.moe_quantize_combine_bwd_method,
+            )
+        ):
+          fallback_reason = ("quantized_wire",)
+          fallback_msg = (
+              "moe_r2a_tc_sort=True keeps FP8 R2A dispatch/combine wires on the 2D path; "
+              "falling back to SparseCore sort."
+          )
       if fallback_reason is not None:
         _warn_r2a_tc_sort_fallback(fallback_reason, fallback_msg)
         return False, False

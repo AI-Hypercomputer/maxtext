@@ -16,7 +16,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import re
+import types
 from unittest import mock
 
 from absl.testing import absltest
@@ -453,9 +456,21 @@ class MoER2aTcSortCpuTest(parameterized.TestCase):
     self.assertTrue(all(m is None for m in captured_meta))
     np.testing.assert_allclose(np.asarray(out_tc), np.asarray(out_ref), atol=1e-5)
     np.testing.assert_allclose(np.asarray(out_tc_2), np.asarray(out_ref), atol=1e-5)
+    return warn_spy.call_args.args[0]
 
   def test_fallback_warnings_and_routing_metadata_pr(self):
     self._run_fallback_check({"base_emb_dim": 512}, True)
+    # Access pltpu via moe to satisfy Bazel strict_deps without adding a pallas test dep.
+    base_info = moe.pltpu.get_tpu_info_for_chip(moe.pltpu.ChipVersion.TPU_V6E, 1)
+    for sublanes, lanes, emb_dim, expected_msg in (
+        (16, 128, 1024, "% 2048 == 0"),
+        (8, 256, 2048, "tile lanes == 128"),
+    ):
+      fake_info = dataclasses.replace(base_info, num_sublanes=sublanes, num_lanes=lanes)
+      fake_pltpu = types.SimpleNamespace(get_tpu_info=lambda info=fake_info: info, is_tpu_device=lambda: True)
+      with mock.patch.object(moe, "pltpu", fake_pltpu):
+        msg = self._run_fallback_check({"base_emb_dim": emb_dim}, True)
+      self.assertIn(expected_msg, msg)
 
   def test_ep1_skip_token_gather_no_crash_and_fallback_pr(self):
     """Covers `num_ep == 1` + `skip_token_gather=True` (`x=None`) and `ep=1` fallback warning."""
@@ -873,28 +888,60 @@ class MoER2aTcSortTpuTest(parameterized.TestCase):
   """Real 4-chip TPU tests for `moe_r2a_tc_sort` (2D & 3D GMM, parity, and HLO inspection)."""
 
   def setUp(self):
+    """Skips off-TPU and caches the live TPU tile alignment."""
     super().setUp()
     if jax.devices()[0].platform != "tpu":
       self.skipTest("TPU-only test.")
     if jax.device_count() < _NUM_SHARDS:
       self.skipTest(f"Needs {_NUM_SHARDS} TPU chips.")
+    info = moe.pltpu.get_tpu_info()
+    self._tile_sublanes = int(info.num_sublanes)
+    self._tile_lanes = int(info.num_lanes)
+    self._tile_align = self._tile_sublanes * self._tile_lanes
+    self._aligned_emb_dim = max(1024, self._tile_align)
+
+  @contextlib.contextmanager
+  def _assert_tc_routing_used(self, expected_enabled: bool = True):
+    """Spies on `RouteMetadata.local_tc_routing` during tracing to confirm TC sort activation."""
+    captured = []
+    orig_meta = moe.RouteMetadata
+
+    def _spy_meta(*args, **kwargs):
+      meta = orig_meta(*args, **kwargs)
+      captured.append(meta.local_tc_routing)
+      return meta
+
+    with mock.patch.object(moe, "RouteMetadata", side_effect=_spy_meta):
+      yield
+    self.assertNotEmpty(captured)
+    if expected_enabled:
+      self.assertTrue(all(m is not None for m in captured), "Expected TC sort routing to stay active.")
+    else:
+      self.assertTrue(all(m is None for m in captured), "Expected TC sort routing to fall back.")
 
   def _run_tpu_parity(
       self, ragged_buffer_factor: float, common_overrides: dict, tc_overrides: dict, ref_overrides: dict | None = None
   ):
     """Runs `RoutedMoE` forward + backward on TPU for `moe_r2a_tc_sort` vs False."""
+    if self._tile_lanes != 128:
+      self.skipTest(f"moe_r2a_tc_sort requires 128-lane TPU tiles; got {(self._tile_sublanes, self._tile_lanes)}.")
+    common = dict(common_overrides)
+    emb = common.get("base_emb_dim", self._aligned_emb_dim)
+    if emb % self._tile_align != 0:
+      emb = self._aligned_emb_dim
+    common["base_emb_dim"] = emb
     cfg_ref = _tpu_config(
         "r2a_tc_tpu_ref",
         ragged_buffer_factor=ragged_buffer_factor,
         moe_r2a_tc_sort=False,
-        **common_overrides,
+        **common,
         **(ref_overrides or {}),
     )
     cfg_tc = _tpu_config(
         "r2a_tc_tpu_tc",
         ragged_buffer_factor=ragged_buffer_factor,
         moe_r2a_tc_sort=True,
-        **common_overrides,
+        **common,
         **tc_overrides,
     )
     mesh = Mesh(maxtext_utils.create_device_mesh(cfg_ref), cfg_ref.mesh_axes)
@@ -926,7 +973,8 @@ class MoER2aTcSortTpuTest(parameterized.TestCase):
     with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_ref.logical_axis_rules):
       variables = jax.jit(lambda: linen_wrappers.init_variables(model_ref, {"params": rng_model, "dropout": rng_model}))()
       ref = _loss_and_grad(model_ref, variables["params"], hidden)
-      tc = _loss_and_grad(model_tc, variables["params"], hidden)
+      with self._assert_tc_routing_used(expected_enabled=True):
+        tc = _loss_and_grad(model_tc, variables["params"], hidden)
 
     _assert_loss_and_grads_close(self, ref, tc, rtol=1e-2, scale=8e-2)
 
@@ -960,8 +1008,11 @@ class MoER2aTcSortTpuTest(parameterized.TestCase):
 
   def test_tpu_nan_empty_contract(self):
     """On TPU, poisoned `jax.lax.empty` in Pallas kernels must not affect dropless outputs or grads."""
+    if self._tile_lanes != 128:
+      self.skipTest(f"moe_r2a_tc_sort requires 128-lane TPU tiles; got {(self._tile_sublanes, self._tile_lanes)}.")
     cfg_tc = _tpu_config(
         "r2a_tc_tpu_nan",
+        base_emb_dim=self._aligned_emb_dim,
         ragged_buffer_factor=-1.0,
         moe_r2a_tc_sort=True,
         moe_tc_ragged_3d_gmm=True,
@@ -972,6 +1023,7 @@ class MoER2aTcSortTpuTest(parameterized.TestCase):
     )
     cfg_ref = _tpu_config(
         "r2a_tc_tpu_nan_ref",
+        base_emb_dim=self._aligned_emb_dim,
         ragged_buffer_factor=-1.0,
         moe_r2a_tc_sort=False,
         ragged_sort_use_single_sparsecore=True,
@@ -993,7 +1045,10 @@ class MoER2aTcSortTpuTest(parameterized.TestCase):
     with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg_tc.logical_axis_rules):
       variables = jax.jit(lambda: linen_wrappers.init_variables(model_ref, {"params": rng_m, "dropout": rng_m}))()
 
-      with mock.patch("jax.lax.empty", side_effect=_nan_empty) as empty_spy:
+      with (
+          mock.patch("jax.lax.empty", side_effect=_nan_empty) as empty_spy,
+          self._assert_tc_routing_used(expected_enabled=True),
+      ):
 
         @jax.jit
         def _tc_step(params, x):
@@ -1038,8 +1093,10 @@ class MoER2aTcSortTpuTest(parameterized.TestCase):
   )
   def test_tpu_hlo_rank3_ra2a_and_no_tail_select(self, gmm_overrides):
     """Compiled TPU HLO uses rank-3 `ragged-all-to-all` with trailing 128 and avoids tail select/relayout."""
+    emb_dim = self._aligned_emb_dim
     cfg = _tpu_config(
         "r2a_tc_tpu_hlo",
+        base_emb_dim=emb_dim,
         ragged_buffer_factor=-1.0,
         moe_r2a_tc_sort=True,
         **gmm_overrides,
@@ -1064,15 +1121,45 @@ class MoER2aTcSortTpuTest(parameterized.TestCase):
 
         return jax.value_and_grad(_l, argnums=(0, 1))(params, x)
 
-      lowered = _step.lower(variables["params"], hidden)
+      if self._tile_lanes != 128:
+        with self._assert_tc_routing_used(expected_enabled=False):
+          _step.lower(variables["params"], hidden)
+        return
+
+      with self._assert_tc_routing_used(expected_enabled=True):
+        lowered = _step.lower(variables["params"], hidden)
       stablehlo_text = lowered.as_text()
       compiled_hlo_text = lowered.compile().as_text()
 
+      if self._tile_align > 1024:
+        cfg_unaligned = _tpu_config(
+            "r2a_tc_tpu_unaligned",
+            base_emb_dim=1024,
+            ragged_buffer_factor=-1.0,
+            moe_r2a_tc_sort=True,
+            **gmm_overrides,
+        )
+        model_unaligned = _build_moe_model(cfg_unaligned, mesh)
+        vars_unaligned = jax.jit(
+            lambda: linen_wrappers.init_variables(model_unaligned, {"params": rng, "dropout": rng})
+        )()
+        hidden_unaligned = jax.random.uniform(
+            rng,
+            (int(cfg_unaligned.per_device_batch_size) * jax.device_count(), cfg_unaligned.max_target_length, 1024),
+            dtype=cfg_unaligned.dtype,
+        )
+        with self._assert_tc_routing_used(expected_enabled=False):
+          jax.jit(lambda p, x: model_unaligned.apply({"params": p}, x)[0]).lower(
+              vars_unaligned["params"], hidden_unaligned
+          )
+
+    num_blocks = emb_dim // 128
+    half_blocks = emb_dim // 256
     # Check StableHLO `ragged_all_to_all` operands/results are rank-3 (rows, emb // 128, 128).
-    rank3_tensor_pattern = re.compile(r"ragged_all_to_all[^\n]*tensor<\d+x8x128xbf16>")
+    rank3_tensor_pattern = re.compile(rf"ragged_all_to_all[^\n]*tensor<\d+x{num_blocks}x128xbf16>")
     self.assertRegex(stablehlo_text, rank3_tensor_pattern)
 
-    # Check compiled HLO `ragged-all-to-all` results use rank-3 (rows, 8, 128), never 2D-tiled (rows, 4, 256).
+    # Check compiled HLO `ragged-all-to-all` results use rank-3 (rows, emb // 128, 128), never 2D-tiled.
     ra2a_shapes = []
     for line in compiled_hlo_text.splitlines():
       match = re.search(r"= (\w+)\[([\d,]*)\]\S* ragged-all-to-all(?:-start)?\(", line)
@@ -1083,15 +1170,16 @@ class MoER2aTcSortTpuTest(parameterized.TestCase):
     for dtype_str, dims in ra2a_shapes:
       self.assertEqual(dtype_str, "bf16")
       self.assertLen(dims, 3)
-      self.assertEqual(dims[1:], (8, 128))
+      self.assertEqual(dims[1:], (num_blocks, 128))
 
     # Dropless unquantized path must not emit a full-buffer `select` tail mask or 2D<->3D relayout `copy`.
+    rank3_pat = rf"bf16\[\d+,{num_blocks},128\]"
+    flat_pat = rf"bf16\[\d+,(?:{half_blocks},256|{emb_dim})\]"
     for line in compiled_hlo_text.splitlines():
       if " select(" in line:
-        self.assertIsNone(re.search(r"= bf16\[\d+,8,128\]", line), f"Unexpected tail select: {line}")
+        self.assertIsNone(re.search(rf"= {rank3_pat}", line), f"Unexpected tail select: {line}")
       if " copy(" in line and "bf16[" in line:
-        # Standalone full-buffer relayout between (rows, 8, 128) and (rows, 4, 256) / (rows, 1024) must not appear.
-        if re.search(r"bf16\[\d+,8,128\]", line) and re.search(r"bf16\[\d+,(?:4,256|1024)\]", line):
+        if re.search(rank3_pat, line) and re.search(flat_pat, line):
           self.fail(f"Unexpected 3D<->2D relayout copy: {line}")
 
 
