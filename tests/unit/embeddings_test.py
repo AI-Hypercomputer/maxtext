@@ -14,11 +14,13 @@
 
 """Tests for embeddings.py."""
 
+import math
 import sys
 import unittest
 from flax import nnx
 import jax
 import jax.numpy as jnp
+from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
 import numpy as np
 
 from maxtext.layers import embeddings
@@ -515,6 +517,330 @@ class YarnRotaryEmbeddingTest(unittest.TestCase):
         default_outputs.shape
     )
     np.testing.assert_allclose(outputs, expected_interleaved, atol=1e-5)
+
+  @staticmethod
+  def _reference_complex_yarn_rope(layer, inputs, position):
+    """Reference complex RoPE matching pre-rewrite YarnRotaryEmbedding semantics."""
+    b, s, n, h = inputs.shape
+    half_dim = h // 2
+    if layer.direct_position_freqs:
+      angles = position.astype(jnp.float32)[:, :, None, None] * layer.inv_freqs[None, None, None, :]
+      freqs = jax.lax.complex(jnp.cos(angles), jnp.sin(angles))
+    else:
+      freqs = layer.freqs_cis.at[position].get()[:, :, None, :]
+
+    if layer.interleave:
+      inputs_reshaped = inputs.reshape(b, s, n, half_dim, 2)
+      first_half, second_half = inputs_reshaped[..., 0], inputs_reshaped[..., 1]
+    else:
+      first_half, second_half = jnp.split(inputs, 2, axis=-1)
+
+    rotated = jnp.multiply(first_half + 1j * second_half, freqs)
+    if layer.pairwise:
+      output = jnp.stack([jnp.real(rotated), jnp.imag(rotated)], axis=-1).reshape(b, s, n, h)
+    else:
+      output = jnp.concatenate([jnp.real(rotated), jnp.imag(rotated)], axis=-1)
+
+    if layer.attention_scaling:
+      scaling = 1.0 if layer.rope_factor <= 1 else (0.1 * math.log(layer.rope_factor) + 1.0)
+      output = output * scaling
+    if layer.cast_as_fprop_dtype:
+      output = output.astype(layer.fprop_dtype)
+    return output
+
+  def test_interleave_non_pairwise_bfloat16_fwd_and_vjp_parity(self):
+    inputs_bf16 = jax.random.normal(jax.random.PRNGKey(11), (2, 8, 4, 64), dtype=jnp.bfloat16)
+    cotangent_bf16 = jax.random.normal(jax.random.PRNGKey(29), inputs_bf16.shape, dtype=jnp.bfloat16)
+    position = jnp.array(
+        [[0, 1, 5, 17, 100, 3, 42, 7], [10, 2, 0, 99, 8, 63, 4, 1]],
+        dtype=jnp.int32,
+    )
+
+    for dtype, direct_freqs, attention_scaling, cast_as_fprop in (
+        (jnp.bfloat16, False, False, True),
+        (jnp.bfloat16, True, False, True),
+        (jnp.bfloat16, False, True, True),
+        (jnp.bfloat16, False, False, False),
+        (jnp.float32, False, False, True),
+        (jnp.float32, True, True, True),
+    ):
+      inputs = inputs_bf16.astype(dtype)
+      out_dtype = dtype if cast_as_fprop else jnp.float32
+      cotangent = cotangent_bf16.astype(out_dtype)
+      with self.subTest(
+          dtype=dtype,
+          direct_position_freqs=direct_freqs,
+          attention_scaling=attention_scaling,
+          cast_as_fprop_dtype=cast_as_fprop,
+      ):
+        layer = embeddings.YarnRotaryEmbedding(
+            embedding_dims=64,
+            mesh=self.mesh,
+            max_position_embeddings=256,
+            original_max_position_embeddings=64,
+            interleave=True,
+            pairwise=False,
+            attention_scaling=attention_scaling,
+            direct_position_freqs=direct_freqs,
+            cast_as_fprop_dtype=cast_as_fprop,
+            fprop_dtype=dtype,
+            rngs=self.rngs,
+        )
+
+        @jax.jit
+        def _run(x, ct, l=layer):
+          out, vjp_fn = jax.vjp(lambda inp: l(inp, position=position), x)
+          (grad,) = vjp_fn(ct)
+          ref_out, ref_vjp = jax.vjp(lambda inp: self._reference_complex_yarn_rope(l, inp, position), x)
+          (ref_grad,) = ref_vjp(ct)
+          return out, grad, ref_out, ref_grad
+
+        out, grad, ref_out, ref_grad = _run(inputs, cotangent)
+        np.testing.assert_allclose(
+            np.asarray(out, dtype=np.float32),
+            np.asarray(ref_out, dtype=np.float32),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        np.testing.assert_allclose(
+            np.asarray(grad, dtype=np.float32),
+            np.asarray(ref_grad, dtype=np.float32),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+
+    # Regression for bfloat16 backward double-rounding: choose large near-cancelling cotangents
+    # (g_real * cos ~= -g_imag * sin) where rounding each rotated term to bf16 before summing
+    # introduces ~0.5 error, whereas float32 accumulation before a single cast matches exact RoPE.
+    cancel_layer = embeddings.YarnRotaryEmbedding(
+        embedding_dims=64,
+        mesh=self.mesh,
+        max_position_embeddings=256,
+        original_max_position_embeddings=64,
+        interleave=True,
+        pairwise=False,
+        fprop_dtype=jnp.bfloat16,
+        rngs=self.rngs,
+    )
+    angles = position.astype(jnp.float32)[:, :, None, None] * cancel_layer.inv_freqs[None, None, None, :]
+    g_real = (128.0 * jnp.sin(angles) + 0.5).astype(jnp.bfloat16)
+    g_imag = (-128.0 * jnp.cos(angles)).astype(jnp.bfloat16)
+    cancel_ct = jnp.broadcast_to(jnp.concatenate([g_real, g_imag], axis=-1), inputs_bf16.shape)
+
+    @jax.jit
+    def _run_cancel(x, ct):
+      _, vjp_fn = jax.vjp(lambda inp: cancel_layer(inp, position=position), x)
+      (grad,) = vjp_fn(ct)
+      _, ref_vjp = jax.vjp(lambda inp: self._reference_complex_yarn_rope(cancel_layer, inp, position), x)
+      (ref_grad,) = ref_vjp(ct)
+      return grad, ref_grad
+
+    cancel_grad, ref_cancel_grad = _run_cancel(inputs_bf16, cancel_ct)
+    np.testing.assert_allclose(
+        np.asarray(cancel_grad, dtype=np.float32),
+        np.asarray(ref_cancel_grad, dtype=np.float32),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+    # Verify forward and VJP compose cleanly under jax.vmap (as in pipeline stages).
+    vmap_inputs = jnp.stack([inputs_bf16, -inputs_bf16], axis=0)
+    vmap_pos = jnp.stack([position, position + 1], axis=0)
+    vmap_ct = jnp.stack([cotangent_bf16, cotangent_bf16], axis=0)
+
+    @jax.jit
+    def _run_vmap(xs, ps, cts):
+      def _stage(x, p):
+        return cancel_layer(x, position=p)
+
+      def _ref_stage(x, p):
+        return self._reference_complex_yarn_rope(cancel_layer, x, p)
+
+      out, vjp_fn = jax.vjp(jax.vmap(_stage), xs, ps)
+      grad_x, _ = vjp_fn(cts)
+      ref_out, ref_vjp = jax.vjp(jax.vmap(_ref_stage), xs, ps)
+      ref_grad_x, _ = ref_vjp(cts)
+      return out, grad_x, ref_out, ref_grad_x
+
+    vmap_out, vmap_grad, ref_vmap_out, ref_vmap_grad = _run_vmap(vmap_inputs, vmap_pos, vmap_ct)
+    np.testing.assert_allclose(
+        np.asarray(vmap_out, dtype=np.float32),
+        np.asarray(ref_vmap_out, dtype=np.float32),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(
+        np.asarray(vmap_grad, dtype=np.float32),
+        np.asarray(ref_vmap_grad, dtype=np.float32),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+  def test_position_clamping_parity_with_freqs_cis_gather(self):
+    inputs = jax.random.normal(jax.random.PRNGKey(13), (2, 10, 2, 8), dtype=jnp.float32)
+    position = jnp.array(
+        [
+            [-100, -17, -16, -5, -1, 0, 1, 15, 16, 1000],
+            [-32, -16, -8, -1, 0, 7, 15, 16, 17, 500],
+        ],
+        dtype=jnp.int32,
+    )
+
+    for interleave, pairwise, dot_pairwise in (
+        (True, False, False),
+        (False, False, False),
+        (True, True, False),
+        (True, True, True),
+    ):
+      with self.subTest(interleave=interleave, pairwise=pairwise, dot_pairwise=dot_pairwise):
+        layer = embeddings.YarnRotaryEmbedding(
+            embedding_dims=8,
+            mesh=self.mesh,
+            max_position_embeddings=16,
+            original_max_position_embeddings=8,
+            interleave=interleave,
+            pairwise=pairwise,
+            dot_pairwise=dot_pairwise,
+            direct_position_freqs=False,
+            fprop_dtype=jnp.float32,
+            rngs=self.rngs,
+        )
+        got = jax.jit(lambda x, pos, l=layer: l(x, position=pos))(inputs, position)
+        want = jax.jit(lambda x, pos, l=layer: self._reference_complex_yarn_rope(l, x, pos))(inputs, position)
+        np.testing.assert_allclose(np.asarray(got), np.asarray(want), rtol=1e-5, atol=1e-5)
+
+    # Negative control: direct_position_freqs=True does not clamp out-of-range positions.
+    direct_layer = embeddings.YarnRotaryEmbedding(
+        embedding_dims=8,
+        mesh=self.mesh,
+        max_position_embeddings=16,
+        original_max_position_embeddings=8,
+        interleave=True,
+        pairwise=False,
+        direct_position_freqs=True,
+        fprop_dtype=jnp.float32,
+        rngs=self.rngs,
+    )
+    clamped_layer = embeddings.YarnRotaryEmbedding(
+        embedding_dims=8,
+        mesh=self.mesh,
+        max_position_embeddings=16,
+        original_max_position_embeddings=8,
+        interleave=True,
+        pairwise=False,
+        direct_position_freqs=False,
+        fprop_dtype=jnp.float32,
+        rngs=self.rngs,
+    )
+    oob_pos = jnp.array([[16, 100, -1, -20], [17, 25, 0, 15]], dtype=jnp.int32)
+    oob_inputs = inputs[:, :4, :, :]
+    self.assertFalse(
+        np.allclose(
+            np.asarray(direct_layer(oob_inputs, position=oob_pos)),
+            np.asarray(clamped_layer(oob_inputs, position=oob_pos)),
+            atol=1e-3,
+        )
+    )
+
+  def test_explicit_mesh_mismatched_position_sharding(self):
+    if len(jax.devices()) < 4:
+      self.skipTest("Requires at least 4 JAX devices for 2D explicit mesh.")
+
+    explicit_mesh = Mesh(
+        np.array(jax.devices()[:4]).reshape(2, 2),
+        ("data", "tensor"),
+        axis_types=(AxisType.Explicit, AxisType.Explicit),
+    )
+    raw_inputs = jax.random.normal(jax.random.PRNGKey(31), (4, 8, 4, 16), dtype=jnp.bfloat16)
+    raw_cotangent = jax.random.normal(jax.random.PRNGKey(37), raw_inputs.shape, dtype=jnp.bfloat16)
+    raw_pos_full = jnp.broadcast_to(jnp.arange(8, dtype=jnp.int32)[None, :], (4, 8))
+    raw_pos_bcast = jnp.arange(8, dtype=jnp.int32)[None, :]
+
+    # Cover activation_norm_length vs activation_length mismatch (axis 1) across all rotation paths,
+    # plus reverse mismatch, broadcast batch dim, and position=None on the rewritten path.
+    in_head = P("data", None, "tensor", None)
+    in_seq = P("data", "tensor", None, None)
+    pos_seq = P("data", "tensor")
+    test_cases = (
+        ("pos_seq_sharded_interleave", in_head, pos_seq, raw_pos_full, True, False, False, False),
+        ("pos_seq_sharded_interleave_direct", in_head, pos_seq, raw_pos_full, True, False, False, True),
+        ("pos_seq_sharded_non_interleave", in_head, pos_seq, raw_pos_full, False, False, False, False),
+        ("pos_seq_sharded_pairwise", in_head, pos_seq, raw_pos_full, True, True, False, False),
+        ("pos_seq_sharded_dot_pairwise", in_head, pos_seq, raw_pos_full, True, True, True, False),
+        ("pos_seq_unsharded_inputs_seq_sharded", in_seq, P("data", None), raw_pos_full, True, False, False, False),
+        ("pos_broadcast_batch_dim", in_seq, P(None, None), raw_pos_bcast, True, False, False, False),
+        ("pos_none_inputs_seq_sharded", in_seq, None, None, True, False, False, False),
+    )
+
+    ref_cache = {}
+    for case_name, in_spec, pos_spec, raw_pos, interleave, pairwise, dot_pairwise, direct_freqs in test_cases:
+      with self.subTest(case=case_name):
+        ref_key = (interleave, pairwise, dot_pairwise, direct_freqs)
+        if ref_key not in ref_cache:
+          auto_layer = embeddings.YarnRotaryEmbedding(
+              embedding_dims=16,
+              mesh=self.mesh,
+              max_position_embeddings=64,
+              original_max_position_embeddings=32,
+              interleave=interleave,
+              pairwise=pairwise,
+              dot_pairwise=dot_pairwise,
+              direct_position_freqs=direct_freqs,
+              fprop_dtype=jnp.bfloat16,
+              shard_mode=maxtext_utils.ShardMode.AUTO,
+              rngs=self.rngs,
+          )
+
+          @jax.jit
+          def _run_auto(x, pos, ct, l=auto_layer):
+            out, vjp_fn = jax.vjp(lambda inp: l(inp, position=pos), x)
+            (grad,) = vjp_fn(ct)
+            return out, grad
+
+          ref_cache[ref_key] = _run_auto(raw_inputs, raw_pos_full, raw_cotangent)
+        ref_out, ref_grad = ref_cache[ref_key]
+
+        explicit_layer = embeddings.YarnRotaryEmbedding(
+            embedding_dims=16,
+            mesh=explicit_mesh,
+            max_position_embeddings=64,
+            original_max_position_embeddings=32,
+            interleave=interleave,
+            pairwise=pairwise,
+            dot_pairwise=dot_pairwise,
+            direct_position_freqs=direct_freqs,
+            fprop_dtype=jnp.bfloat16,
+            shard_mode=maxtext_utils.ShardMode.EXPLICIT,
+            rngs=self.rngs,
+        )
+        in_sharding = NamedSharding(explicit_mesh, in_spec)
+        sharded_inputs = jax.device_put(raw_inputs, in_sharding)
+        sharded_cotangent = jax.device_put(raw_cotangent, in_sharding)
+        sharded_pos = None if raw_pos is None else jax.device_put(raw_pos, NamedSharding(explicit_mesh, pos_spec))
+
+        @jax.jit
+        def _run_explicit(x, pos, ct, l=explicit_layer):
+          out, vjp_fn = jax.vjp(lambda inp: l(inp, position=pos), x)
+          (grad,) = vjp_fn(ct)
+          return out, grad
+
+        with jax.set_mesh(explicit_mesh):
+          out, grad = _run_explicit(sharded_inputs, sharded_pos, sharded_cotangent)
+
+        self.assertEqual(out.sharding.spec, in_spec)
+        self.assertEqual(grad.sharding.spec, in_spec)
+        np.testing.assert_allclose(
+            np.asarray(out, dtype=np.float32),
+            np.asarray(ref_out, dtype=np.float32),
+            rtol=1e-2,
+            atol=1e-2,
+        )
+        np.testing.assert_allclose(
+            np.asarray(grad, dtype=np.float32),
+            np.asarray(ref_grad, dtype=np.float32),
+            rtol=1e-2,
+            atol=1e-2,
+        )
 
 
 if __name__ == "__main__":
