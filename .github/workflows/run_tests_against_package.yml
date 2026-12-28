@@ -219,7 +219,15 @@ jobs:
           else
             python3 -m uv venv --seed
             source .venv/bin/activate
-            uv pip install "${maxtext_wheel}[${MAXTEXT_PACKAGE_EXTRA}]" --resolution=lowest
+            build_constraint_args=()
+            constraints_file=""
+            if [ "${MAXTEXT_PACKAGE_EXTRA}" == "cuda12" ]; then
+              constraints_file=$(mktemp /tmp/gpu-build-constraints.XXXXXX.txt)
+              grep -E '^jax(lib|-cuda12-pjrt|-cuda12-plugin)?>=' src/dependencies/requirements/generated_requirements/cuda12-requirements.txt | sed 's/>=/==/' > "${constraints_file}"
+              build_constraint_args=(--build-constraints "${constraints_file}")
+            fi
+            uv pip install "${maxtext_wheel}[${MAXTEXT_PACKAGE_EXTRA}]" --resolution=lowest "${build_constraint_args[@]}"
+            rm -f "${constraints_file}"
 
             if [ "${MAXTEXT_PACKAGE_EXTRA}" == "tpu-post-train" ]; then
               if ! command -v gcc-12 &> /dev/null && command -v apt-get &> /dev/null; then
@@ -232,6 +240,7 @@ jobs:
                 fi
               fi
               install_tpu_post_train_extra_deps
+              uv pip install --no-deps "setuptools>=84.0.0"
             else
               install_tpu_pre_train_extra_deps
             fi

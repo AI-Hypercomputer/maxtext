@@ -18,7 +18,8 @@
 #    - Tags the tested Docker image with the result of the Airflow DAG (E2E tests):
 #      verified-e2e-<tag>, failed-e2e-<tag>, or unknown-e2e-<tag>.
 #    - If E2E passed on an image from the daily build that also passed CI (verified-ci-<tag>),
-#      it promotes the image (and its nightly counterpart) by tagging it with the latest tag.
+#      it promotes the image (and its nightly counterpart; for maxtext_jax_nightly, only if
+#      verified-smoke-<tag> is present) by tagging it with latest.
 #    - After a post-training run, it also tags the image with pw_<first 12 characters of the digest>_<build date>
 #      for each Pathways server image the run used, whether the E2E tests passed or not.
 # 2. Manual workflow dispatch (workflow_dispatch):
@@ -120,15 +121,26 @@ jobs:
 
           # Promotes a daily stable image to latest once it has also passed CI. Nightly images are
           # built alongside stable ones but are not E2E tested, so they are promoted together with
-          # their stable counterpart.
+          # their stable counterpart (for maxtext_jax_nightly, only if smoke tests verified it).
           promote_to_latest() {
             if gcloud container images describe "${IMAGE}:verified-ci-${IMAGE_TAG}" >/dev/null 2>&1; then
               tag_image "${IMAGE}" "latest"
               local nightly_image="${IMAGE%_stable}_nightly"
-              if gcloud container images describe "${nightly_image}:${IMAGE_TAG}" >/dev/null 2>&1; then
-                tag_image "${nightly_image}" "latest"
-              else
+              local nightly_digest
+              nightly_digest=$(gcloud container images describe "${nightly_image}:${IMAGE_TAG}" --format='value(image_summary.digest)' 2>/dev/null || true)
+              if [[ -z "${nightly_digest}" ]]; then
                 echo "Nightly image ${nightly_image}:${IMAGE_TAG} does not exist. Skipping nightly image tagging."
+              elif [[ "${nightly_image}" == */maxtext_jax_nightly ]]; then
+                local verified_digest
+                verified_digest=$(gcloud container images describe "${nightly_image}:verified-smoke-${IMAGE_TAG}" --format='value(image_summary.digest)' 2>/dev/null || true)
+                if [[ "${nightly_digest}" != "${verified_digest}" ]]; then
+                  echo "Nightly image ${nightly_image}:${IMAGE_TAG} does not match verified-smoke-${IMAGE_TAG}. Skipping latest tag."
+                else
+                  echo "Tagging ${nightly_image}@${verified_digest} as latest..."
+                  gcloud container images add-tag "${nightly_image}@${verified_digest}" "${nightly_image}:latest" --quiet
+                fi
+              else
+                tag_image "${nightly_image}" "latest"
               fi
             else
               echo "${IMAGE}:verified-ci-${IMAGE_TAG} does not exist. Skipping latest tag."
