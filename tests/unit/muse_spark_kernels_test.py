@@ -17,10 +17,13 @@
 from __future__ import annotations
 
 import dataclasses
+import os
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+from jax.experimental import topologies
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -89,6 +92,17 @@ def _reference_local_moe_shard(
       .add(weighted.astype(jnp.float32))[:ep_tokens]
   )
   return x_sorted, group_sizes, raw_group_sizes, out_f32.astype(ep_x.dtype)
+
+
+def _fake_tpu_info(sublane_tiling: int | Exception, *, num_sublanes: int = 8, vmem_mib: int = 128):
+  info = mock.create_autospec(muse_spark_post_expert_norm.pltpu.TpuInfo, instance=True)
+  info.num_sublanes = num_sublanes
+  info.vmem_capacity_bytes = vmem_mib * 1024 * 1024
+  if isinstance(sublane_tiling, Exception):
+    info.get_sublane_tiling.side_effect = sublane_tiling
+  else:
+    info.get_sublane_tiling.return_value = sublane_tiling
+  return info
 
 
 def _assert_close(actual, expected, *, rel: float, name: str):
@@ -389,8 +403,6 @@ class MuseSparkKernelsTest(parameterized.TestCase):
     np.testing.assert_array_equal(np.asarray(dw_ss), np.asarray(dw_dir))
 
   def test_vmem_block_m_clamping_and_oom_guard(self):
-    from unittest import mock  # pylint: disable=import-outside-toplevel
-
     mib = 1024 * 1024
     with mock.patch.object(muse_spark_post_expert_norm, "_tpu_vmem_capacity_bytes", return_value=16 * mib):
       # D=8192 bf16 bwd at block_m=256 needs ~24.5 MiB > 13.6 MiB budget -> clamps to 128 (~12.4 MiB).
@@ -409,6 +421,227 @@ class MuseSparkKernelsTest(parameterized.TestCase):
         muse_spark_post_expert_norm._select_block_m_and_vmem_limit(  # pylint: disable=protected-access
             256, dim=16384, x_itemsize=2, is_3d=True, has_weights=True, is_bwd=True
         )
+      # Custom block_m_align enforces lcm(128, block_m_align) for small requested block_m.
+      eff_m_aligned, _ = muse_spark_post_expert_norm._select_block_m_and_vmem_limit(  # pylint: disable=protected-access
+          128, dim=512, x_itemsize=2, is_3d=False, has_weights=True, is_bwd=True, block_m_align=256
+      )
+      self.assertEqual(eff_m_aligned, 256)
+      with self.assertRaisesRegex(ValueError, "block_m_align must be positive"):
+        muse_spark_post_expert_norm._select_block_m_and_vmem_limit(  # pylint: disable=protected-access
+            128, dim=512, x_itemsize=2, is_3d=False, has_weights=False, is_bwd=False, block_m_align=0
+        )
+
+  @parameterized.named_parameters(
+      {"testcase_name": "bf16_tiling_8_keeps_16", "dtype": jnp.bfloat16, "tiling": 8, "num_sublanes": 8, "expected": 16},
+      {"testcase_name": "bf16_tiling_16", "dtype": jnp.bfloat16, "tiling": 16, "num_sublanes": 8, "expected": 16},
+      {"testcase_name": "bf16_tiling_32", "dtype": jnp.bfloat16, "tiling": 32, "num_sublanes": 16, "expected": 32},
+      {"testcase_name": "f32_tiling_8", "dtype": jnp.float32, "tiling": 8, "num_sublanes": 8, "expected": 8},
+      {"testcase_name": "f32_tiling_16", "dtype": jnp.float32, "tiling": 16, "num_sublanes": 16, "expected": 16},
+      {"testcase_name": "f32_tiling_32", "dtype": jnp.float32, "tiling": 32, "num_sublanes": 16, "expected": 32},
+      {
+          "testcase_name": "bf16_not_implemented_16_sublanes",
+          "dtype": jnp.bfloat16,
+          "tiling": NotImplementedError("unsupported gen"),
+          "num_sublanes": 16,
+          "expected": 32,
+      },
+      {
+          "testcase_name": "f32_not_implemented_16_sublanes",
+          "dtype": jnp.float32,
+          "tiling": NotImplementedError("unsupported gen"),
+          "num_sublanes": 16,
+          "expected": 16,
+      },
+  )
+  def test_sublane_step_rows_matches_tpu_tiling(self, dtype, tiling, num_sublanes, expected):
+    fake_info = _fake_tpu_info(tiling, num_sublanes=num_sublanes)
+    with mock.patch.object(muse_spark_post_expert_norm.pltpu, "get_tpu_info", autospec=True, return_value=fake_info):
+      actual = muse_spark_post_expert_norm._sublane_step_rows(dtype)  # pylint: disable=protected-access
+    self.assertEqual(actual, expected)
+
+  def test_sublane_step_rows_off_tpu_and_split_2d_slices(self):
+    step_fn = muse_spark_post_expert_norm._sublane_step_rows  # pylint: disable=protected-access
+    with mock.patch.object(
+        muse_spark_post_expert_norm.pltpu, "get_tpu_info", autospec=True, side_effect=ValueError("cpu")
+    ):
+      self.assertEqual(step_fn(jnp.bfloat16), 16)
+      self.assertEqual(step_fn(jnp.float32), 8)
+      self.assertEqual(step_fn(jnp.bfloat16, jnp.float32), 16)
+    buf = jnp.arange(32 * 128, dtype=jnp.bfloat16).reshape(32, 128)
+    slices = muse_spark_post_expert_norm._split_2d_slices(buf, 4)  # pylint: disable=protected-access
+    self.assertLen(slices, 4)
+    for idx, sl in enumerate(slices):
+      self.assertEqual(sl.shape, (8, 128))
+      np.testing.assert_array_equal(np.asarray(sl, np.float32), np.asarray(buf[idx * 8 : (idx + 1) * 8], np.float32))
+    head = buf[:8]
+    single = muse_spark_post_expert_norm._split_2d_slices(head, 1)  # pylint: disable=protected-access
+    self.assertLen(single, 1)
+    self.assertIs(single[0], head)
+
+  @parameterized.named_parameters(
+      {"testcase_name": "f32_step_8", "dtype": jnp.float32, "tiling": 8, "expected_step": 8},
+      {"testcase_name": "bf16_tiling_8_step_16", "dtype": jnp.bfloat16, "tiling": 8, "expected_step": 16},
+      {"testcase_name": "bf16_step_16", "dtype": jnp.bfloat16, "tiling": 16, "expected_step": 16},
+      {"testcase_name": "bf16_step_32", "dtype": jnp.bfloat16, "tiling": 32, "expected_step": 32},
+      {
+          "testcase_name": "bf16_step_32_small_cap",
+          "dtype": jnp.bfloat16,
+          "tiling": 32,
+          "expected_step": 32,
+          "cap": 17,
+          "block_m": 16,
+          "expected_block_m": 128,
+          "expected_padded_cap": 128,
+      },
+      {"testcase_name": "f32_step_16", "dtype": jnp.float32, "tiling": 16, "expected_step": 16},
+  )
+  def test_2d_pallas_lowering_emits_aligned_step_and_specs(
+      self,
+      dtype,
+      tiling,
+      expected_step,
+      cap=300,
+      block_m=256,
+      expected_block_m=256,
+      expected_padded_cap=512,
+  ):
+    dim = 384  # Non-power-of-two col tiles (3); unaligned cap pads up to a multiple of eff_block_m.
+    fake_info = _fake_tpu_info(tiling, num_sublanes=16 if tiling >= 32 else 8)
+    captured_calls = []
+    captured_multiples = []
+    orig_pallas_call = muse_spark_post_expert_norm.pl.pallas_call
+    orig_multiple_of = muse_spark_post_expert_norm.pl.multiple_of
+
+    def record_pallas_call(*args, **kwargs):
+      fn = orig_pallas_call(*args, **kwargs)
+
+      def wrapped(*call_args, **call_kwargs):
+        captured_calls.append((kwargs["grid_spec"], call_args[1].shape))
+        return fn(*call_args, **call_kwargs)
+
+      return wrapped
+
+    def record_multiple_of(x, multiple):
+      captured_multiples.append(multiple)
+      return orig_multiple_of(x, multiple)
+
+    def fwd_bwd(x_in, s_in, w_in, g_in, cnt):
+      out, vjp_fn = jax.vjp(
+          lambda xa, sa, wa: muse_spark_post_expert_norm.fused_ragged_post_expert_norm(
+              xa, sa, cnt, sorted_weights=wa, epsilon=1e-8, block_m=block_m, is_tpu=True
+          ),
+          x_in,
+          s_in,
+          w_in,
+      )
+      return out, vjp_fn(g_in)
+
+    with (
+        mock.patch.object(muse_spark_post_expert_norm.pltpu, "get_tpu_info", autospec=True, return_value=fake_info),
+        mock.patch.object(muse_spark_post_expert_norm.pl, "pallas_call", autospec=True, side_effect=record_pallas_call),
+        mock.patch.object(muse_spark_post_expert_norm.pl, "multiple_of", autospec=True, side_effect=record_multiple_of),
+    ):
+      hlo_text = (
+          jax.jit(fwd_bwd)
+          .trace(
+              jax.ShapeDtypeStruct((cap, dim), dtype),
+              jax.ShapeDtypeStruct((dim,), dtype),
+              jax.ShapeDtypeStruct((cap,), jnp.float32),
+              jax.ShapeDtypeStruct((cap, dim), dtype),
+              jax.ShapeDtypeStruct((), jnp.int32),
+          )
+          .lower(lowering_platforms=("tpu",))
+          .as_text()
+      )
+    self.assertIn("tpu_custom_call", hlo_text)
+    self.assertIn("fused_ragged_post_expert_norm_fwd", hlo_text)
+    self.assertIn("fused_ragged_post_expert_norm_bwd", hlo_text)
+    self.assertLen(captured_calls, 2)
+    for grid_spec, padded_x_shape in captured_calls:
+      self.assertEqual(padded_x_shape, (expected_padded_cap, dim))
+      self.assertEqual(padded_x_shape[0] % expected_step, 0)
+      x_block_shape = grid_spec.in_specs[0].block_shape
+      self.assertEqual(x_block_shape, (expected_block_m, dim))
+      self.assertEqual(x_block_shape[0] % expected_step, 0)
+      out_specs = grid_spec.out_specs
+      dx_or_o_spec = out_specs[0] if isinstance(out_specs, (list, tuple)) else out_specs
+      self.assertEqual(dx_or_o_spec.block_shape, (expected_block_m, dim))
+    self.assertEqual(captured_multiples, [expected_step, expected_step])
+
+  @parameterized.named_parameters(
+      {"testcase_name": "f32_step8_weighted", "dtype": jnp.float32, "tiling": 8, "has_weights": True, "count": 193},
+      {"testcase_name": "bf16_step16_weighted", "dtype": jnp.bfloat16, "tiling": 16, "has_weights": True, "count": 193},
+      {"testcase_name": "bf16_step32_weighted", "dtype": jnp.bfloat16, "tiling": 32, "has_weights": True, "count": 193},
+      {
+          "testcase_name": "bf16_step32_unweighted",
+          "dtype": jnp.bfloat16,
+          "tiling": 32,
+          "has_weights": False,
+          "count": 193,
+      },
+      {
+          "testcase_name": "bf16_step32_odd_tiles",
+          "dtype": jnp.bfloat16,
+          "tiling": 32,
+          "has_weights": True,
+          "count": 193,
+          "dim": 384,
+      },
+      {"testcase_name": "bf16_step32_empty", "dtype": jnp.bfloat16, "tiling": 32, "has_weights": True, "count": 0},
+      {"testcase_name": "f32_step16_weighted", "dtype": jnp.float32, "tiling": 16, "has_weights": True, "count": 193},
+  )
+  def test_2d_pallas_interpret_matches_reference(self, dtype, tiling, has_weights, count, dim=512):
+    cap = 300
+    kx, ks, kw, kg = jax.random.split(jax.random.PRNGKey(700 + tiling + count + dim), 4)
+    x_2d = jax.random.normal(kx, (cap, dim), jnp.float32).astype(dtype)
+    x_2d = x_2d.at[count:].set(jnp.nan)
+    scale = (0.1 * jax.random.normal(ks, (dim,), jnp.float32)).astype(dtype)
+    w_rows = jax.random.uniform(kw, (cap,), jnp.float32, minval=0.1, maxval=0.9)
+    w_rows = w_rows.at[count:].set(jnp.nan)
+    cot = jax.random.normal(kg, (cap, dim), jnp.float32).astype(dtype)
+    cot = cot.at[count:].set(jnp.nan)
+    fake_info = _fake_tpu_info(tiling, num_sublanes=16 if tiling >= 32 else 8)
+    orig_pallas_call = muse_spark_post_expert_norm.pl.pallas_call
+
+    def interpret_pallas_call(*args, **kwargs):
+      kwargs = dict(kwargs, interpret=muse_spark_post_expert_norm.pltpu.InterpretParams())
+      return orig_pallas_call(*args, **kwargs)
+
+    def run_vjp(x_in, s_in, w_in, g_in, *, is_tpu: bool):
+      out, vjp_fn = jax.vjp(
+          lambda xa, sa, wa: muse_spark_post_expert_norm.fused_ragged_post_expert_norm(
+              xa,
+              sa,
+              jnp.int32(count),
+              sorted_weights=wa if has_weights else None,
+              epsilon=1e-8,
+              block_m=128,
+              is_tpu=is_tpu,
+          ),
+          x_in,
+          s_in,
+          w_in,
+      )
+      return out, vjp_fn(g_in)
+
+    with (
+        mock.patch.object(muse_spark_post_expert_norm.pltpu, "get_tpu_info", autospec=True, return_value=fake_info),
+        mock.patch.object(
+            muse_spark_post_expert_norm.pl, "pallas_call", autospec=True, side_effect=interpret_pallas_call
+        ),
+    ):
+      out_p, (dx_p, ds_p, dw_p) = jax.jit(lambda x, s, w, g: run_vjp(x, s, w, g, is_tpu=True))(x_2d, scale, w_rows, cot)
+    out_r, (dx_r, ds_r, dw_r) = jax.jit(lambda x, s, w, g: run_vjp(x, s, w, g, is_tpu=False))(x_2d, scale, w_rows, cot)
+    if count == 0:
+      np.testing.assert_array_equal(np.asarray(ds_p, np.float32), 0.0)
+      if has_weights:
+        np.testing.assert_array_equal(np.asarray(dw_p, np.float32), 0.0)
+    else:
+      _assert_close(out_p[:count], out_r[:count], rel=2e-4, name="out")
+      _assert_close(dx_p[:count], dx_r[:count], rel=2e-2 if dtype == jnp.bfloat16 else 5e-4, name="dx")
+      _assert_close(ds_p, ds_r, rel=2e-2 if dtype == jnp.bfloat16 else 1e-3, name="dscale")
+      if has_weights:
+        _assert_close(dw_p, dw_r, rel=2e-2 if dtype == jnp.bfloat16 else 5e-4, name="dw")
 
   def test_union_manual_axis_type_and_cotangent_vma_multi_device(self):
     union_fn = muse_spark_post_expert_norm._union_manual_axis_type  # pylint: disable=protected-access
@@ -697,6 +930,115 @@ class MuseSparkKernelsTpuTest(parameterized.TestCase):
     _assert_close(g_tpu[0][:count], g_ref[0][:count], rel=1e-3, name="dx_2d_dot")
     _assert_close(g_tpu[1], g_ref[1], rel=2e-3, name="ds_2d_dot")
     _assert_close(g_tpu[2], g_ref[2], rel=1e-3, name="dw_2d_dot")
+
+
+@pytest.mark.tpu_backend
+class MuseSparkKernelsTpuAotTest(parameterized.TestCase):
+  """AOT-compiles `fused_ragged_post_expert_norm` fwd+bwd against compile-only TPU topologies."""
+
+  _DEFAULT_TOPOLOGIES = ("v6e:1x1", "tpu7x=1x1x1")
+
+  def _assert_post_expert_norm_aot_compiles(self, *, is_3d, dim, dtype, has_weights, cap=256, block_m=256):
+    """AOT-compiles `fused_ragged_post_expert_norm` fwd+bwd across target TPU topologies."""
+    raw_topos = os.environ.get("MAXTEXT_MUSE_SPARK_AOT_TOPOLOGIES", "").strip()
+    explicit = bool(raw_topos)
+    topology_names = (
+        [name.strip() for name in raw_topos.split(",") if name.strip()] if explicit else list(self._DEFAULT_TOPOLOGIES)
+    )
+    pspec = jax.sharding.PartitionSpec()
+
+    def local_loss(xa, sa, wa, proj, cnt):
+      h = jnp.dot(xa, jnp.eye(dim, dtype=dtype))
+      buf = h.reshape(cap, dim // 128, 128) if is_3d else h
+      y = muse_spark_post_expert_norm.fused_ragged_post_expert_norm(
+          buf,
+          sa,
+          cnt,
+          sorted_weights=wa if has_weights else None,
+          epsilon=1e-8,
+          block_m=block_m,
+          is_tpu=True,
+      ).reshape(cap, dim)
+      valid = jnp.arange(cap, dtype=jnp.int32)[:, None] < cnt
+      z = jnp.dot(jnp.where(valid, y, jnp.zeros((), dtype)), proj)
+      return jnp.sum(z.astype(jnp.float32))
+
+    def compile_for_topology(topology_name: str):
+      try:
+        topo = topologies.get_topology_desc(topology_name, platform="tpu")
+      except RuntimeError as exc:
+        if not explicit and "not installed" in str(exc).lower():
+          self.skipTest(f"Requires TPU-enabled JAX (libtpu) for compile-only TPU AOT tests: {exc}")
+        raise
+      mesh = jax.sharding.Mesh(np.array(topo.devices), ("x",))
+      replicated = jax.sharding.NamedSharding(mesh, pspec)
+      x_spec = jax.ShapeDtypeStruct((cap, dim), dtype, sharding=replicated)
+      s_spec = jax.ShapeDtypeStruct((dim,), dtype, sharding=replicated)
+      w_spec = jax.ShapeDtypeStruct((cap,), jnp.float32, sharding=replicated)
+      p_spec = jax.ShapeDtypeStruct((dim, 128), dtype, sharding=replicated)
+      c_spec = jax.ShapeDtypeStruct((), jnp.int32, sharding=replicated)
+      mapped_loss = jax.shard_map(
+          local_loss,
+          mesh=mesh,
+          in_specs=(pspec, pspec, pspec, pspec, pspec),
+          out_specs=pspec,
+          check_vma=False,
+      )
+      with jax.set_mesh(mesh):
+        return (
+            jax.jit(jax.value_and_grad(mapped_loss, argnums=(0, 1, 2)))
+            .lower(x_spec, s_spec, w_spec, p_spec, c_spec)
+            .compile()
+        )
+
+    for topology_name in topology_names:
+      with self.subTest(topology=topology_name):
+        self.assertIn("tpu_custom_call", compile_for_topology(topology_name).as_text())
+
+  @parameterized.named_parameters(
+      {"testcase_name": "2d_bf16_d512_weighted", "is_3d": False, "dim": 512, "dtype": jnp.bfloat16, "has_weights": True},
+      {"testcase_name": "2d_f32_d512_weighted", "is_3d": False, "dim": 512, "dtype": jnp.float32, "has_weights": True},
+      {"testcase_name": "3d_bf16_d512_weighted", "is_3d": True, "dim": 512, "dtype": jnp.bfloat16, "has_weights": True},
+  )
+  def test_post_expert_norm_aot_compiles(self, is_3d, dim, dtype, has_weights):
+    self._assert_post_expert_norm_aot_compiles(is_3d=is_3d, dim=dim, dtype=dtype, has_weights=has_weights)
+
+  @parameterized.named_parameters(
+      {"testcase_name": "2d_bf16_d128_weighted", "is_3d": False, "dim": 128, "dtype": jnp.bfloat16, "has_weights": True},
+      {"testcase_name": "2d_bf16_d384_weighted", "is_3d": False, "dim": 384, "dtype": jnp.bfloat16, "has_weights": True},
+      {
+          "testcase_name": "2d_bf16_d512_unweighted",
+          "is_3d": False,
+          "dim": 512,
+          "dtype": jnp.bfloat16,
+          "has_weights": False,
+      },
+      {"testcase_name": "2d_f32_d128_weighted", "is_3d": False, "dim": 128, "dtype": jnp.float32, "has_weights": True},
+      {
+          "testcase_name": "2d_bf16_d2816_unaligned_cap_bm128",
+          "is_3d": False,
+          "dim": 2816,
+          "dtype": jnp.bfloat16,
+          "has_weights": True,
+          "cap": 300,
+          "block_m": 128,
+      },
+      {
+          "testcase_name": "2d_bf16_d4096_weighted",
+          "is_3d": False,
+          "dim": 4096,
+          "dtype": jnp.bfloat16,
+          "has_weights": True,
+      },
+      {"testcase_name": "3d_bf16_d2816_weighted", "is_3d": True, "dim": 2816, "dtype": jnp.bfloat16, "has_weights": True},
+      {"testcase_name": "3d_bf16_d4096_weighted", "is_3d": True, "dim": 4096, "dtype": jnp.bfloat16, "has_weights": True},
+      {"testcase_name": "3d_f32_d512_weighted", "is_3d": True, "dim": 512, "dtype": jnp.float32, "has_weights": True},
+  )
+  @pytest.mark.scheduled_only
+  def test_post_expert_norm_aot_compiles_extended(self, is_3d, dim, dtype, has_weights, cap=256, block_m=256):
+    self._assert_post_expert_norm_aot_compiles(
+        is_3d=is_3d, dim=dim, dtype=dtype, has_weights=has_weights, cap=cap, block_m=block_m
+    )
 
 
 if __name__ == "__main__":
