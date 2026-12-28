@@ -129,10 +129,9 @@ class Qwen3VLComparisonTest(absltest.TestCase):
       @nnx.jit
       def _forward(m, dec_tokens, enc_images, enc_grid_thw):
         return m(
-            decoder_input_tokens=dec_tokens,
-            encoder_images=enc_images,
-            encoder_video_grid_thw=enc_grid_thw,
-        )
+            dec_tokens,
+            extras={"images": enc_images, "video_grid_thw": enc_grid_thw},
+        ).logits
 
       logits = _forward(model, tokens, images, grid_thw)
       self.assertEqual(logits.shape, (1, tokens.shape[1], cfg.vocab_size))
@@ -160,24 +159,20 @@ class Qwen3VLComparisonTest(absltest.TestCase):
       @nnx.jit
       def _forward_video(m, dec_tokens, enc_videos, enc_video_masks, enc_grid_thw):
         return m(
-            decoder_input_tokens=dec_tokens,
-            encoder_videos=enc_videos,
-            encoder_video_masks=enc_video_masks,
-            encoder_video_grid_thw=enc_grid_thw,
-        )
+            dec_tokens,
+            extras={"videos": enc_videos, "video_masks": enc_video_masks, "video_grid_thw": enc_grid_thw},
+        ).logits
 
       @nnx.jit
       def _forward_image(m, dec_tokens, enc_images, enc_image_masks, enc_grid_thw):
         return m(
-            decoder_input_tokens=dec_tokens,
-            encoder_images=enc_images,
-            encoder_image_masks=enc_image_masks,
-            encoder_video_grid_thw=enc_grid_thw,
-        )
+            dec_tokens,
+            extras={"images": enc_images, "image_masks": enc_image_masks, "video_grid_thw": enc_grid_thw},
+        ).logits
 
       @nnx.jit
       def _forward_text(m, dec_tokens):
-        return m(decoder_input_tokens=dec_tokens)
+        return m(dec_tokens).logits
 
       logits_video_a = _forward_video(model, tokens_video, frames_a, mask_all, grid_thw)
       logits_video_b = _forward_video(model, tokens_video, frames_b, mask_all, grid_thw)
@@ -226,11 +221,9 @@ class Qwen3VLComparisonTest(absltest.TestCase):
       @nnx.jit
       def _forward_mixed(m, dec_tokens, enc_images, enc_videos, enc_grid_thw):
         return m(
-            decoder_input_tokens=dec_tokens,
-            encoder_images=enc_images,
-            encoder_videos=enc_videos,
-            encoder_video_grid_thw=enc_grid_thw,
-        )
+            dec_tokens,
+            extras={"images": enc_images, "videos": enc_videos, "video_grid_thw": enc_grid_thw},
+        ).logits
 
       # Non-default token IDs receive separate image and video streams in the same forward pass.
       logits_base = _forward_mixed(model, tokens_custom_mixed, frames_zero, frames_zero, grid_thw)

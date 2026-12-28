@@ -31,8 +31,8 @@ it is created; a few activations carry `constrain` calls at block boundaries.
 Nothing here names a mesh axis.
 """
 
-from collections.abc import Sequence
-from typing import Any, Optional
+from collections.abc import Mapping, Sequence
+from typing import Any, Optional, overload
 from flax import nnx
 import jax
 from jax.ad_checkpoint import checkpoint_name
@@ -41,6 +41,7 @@ from jax.sharding import Mesh
 
 from maxtext.common.common_types import Config
 from maxtext.m3.core import kernels
+from maxtext.m3.core.interfaces import CausalLM, CausalLMOutput
 from maxtext.m3.core.rope import apply_rope
 from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.core.sharding import (
@@ -407,14 +408,24 @@ class Qwen3Decoder(nnx.Module):
   ) -> jax.Array:
     """Applies final decoder norm and projects hidden states to logits via tied embedding."""
     s = self.sharding
-    norm_axes = ("batch", "norm_length", "embed") if y.ndim == 3 else ("batch", "embed")
-    pre_logits_axes = ("batch", "length", "embed") if y.ndim == 3 else ("batch", "embed")
+    if y.ndim == 3:
+      norm_axes: tuple[str, ...] = ("batch", "norm_length", "embed")
+      pre_logits_axes: tuple[str, ...] = ("batch", "length", "embed")
+      logits_axes: tuple[str, ...] = ("batch", "length", "vocab")
+    elif y.ndim == 2:
+      norm_axes = ("batch", "embed")
+      pre_logits_axes = ("batch", "embed")
+      logits_axes = ("batch", "vocab")
+    elif y.ndim == 1:
+      norm_axes = ("embed",)
+      pre_logits_axes = ("embed",)
+      logits_axes = ("vocab",)
+    else:
+      raise ValueError(f"Expected 1D, 2D, or 3D hidden_states, got shape {y.shape}.")
     y = s.constrain(y, "pre_logits_norm", norm_axes)
     y = self.decoder_norm(y)
     y = s.constrain(y, "pre_logits", pre_logits_axes)
     attend_dtype = jnp.float32 if self.config.logits_dot_in_fp32 else self.dtype
-    # Vocab tiling (`logits_from_hidden_states_for_vocab_tiling`) passes `(tile, emb)` chunks.
-    logits_axes = ("batch", "length", "vocab") if y.ndim == 3 else ("batch", "vocab")
     logits = jnp.dot(
         y.astype(attend_dtype),
         shared_embedding.embedding[...].astype(attend_dtype).T,
@@ -442,8 +453,9 @@ class Qwen3Decoder(nnx.Module):
       decoder_input_embeddings: Optional[jax.Array] = None,
       kv_caches: Optional[Sequence[jax.Array]] = None,
       attention_metadata: Any = None,
+      return_logits: bool = True,
       **kwargs,
-  ) -> tuple[jax.Array, Any]:
+  ) -> tuple[jax.Array | None, Any]:
     """Iterates through all decoder layers.
 
     When `kv_caches` is provided (vLLM serving), runs layers one by one against per-layer
@@ -489,7 +501,7 @@ class Qwen3Decoder(nnx.Module):
         deterministic=deterministic,
     )
 
-    logits = self.apply_output_head(shared_embedding, y, deterministic=deterministic)
+    logits = self.apply_output_head(shared_embedding, y, deterministic=deterministic) if return_logits else None
     return logits, y
 
 
@@ -507,7 +519,7 @@ def check_construction_mesh(sharding: Optional[Sharding] = None) -> None:
       check_mesh(mesh, sharding.mesh_axis_names, required=sharding.required_mesh_axes)
 
 
-class Qwen3Model(nnx.Module):
+class Qwen3Model(CausalLM):
   """Top-level Qwen3 autoregressive language model in m3 format."""
 
   def __init__(
@@ -552,46 +564,82 @@ class Qwen3Model(nnx.Module):
         sharding=self.sharding,
     )
 
-  def logits_from_hidden_states_for_vocab_tiling(
-      self, hidden_states: jax.Array, deterministic: bool, **kwargs
-  ) -> jax.Array:
-    """Projects hidden states to logits for vocab-tiled computation."""
+  def apply_output_head(self, hidden_states: jax.Array) -> jax.Array:
+    """Projects pre-head hidden states to vocabulary logits."""
     return self.decoder.apply_output_head(
         shared_embedding=self.token_embedder,
         y=hidden_states,
-        deterministic=deterministic,
+        deterministic=True,
     )
+
+  @overload
+  def __call__(
+      self,
+      inputs: jax.Array,
+      positions: Optional[jax.Array] = None,
+      segment_ids: Optional[jax.Array] = None,
+      *,
+      targets: Optional[jax.Array] = None,
+      weights: Optional[jax.Array] = None,
+      extras: Optional[Mapping[str, jax.Array]] = None,
+      return_logits: bool = True,
+      deterministic: bool = True,
+      decoder_input_embeddings: Optional[jax.Array] = None,
+      kv_caches: None = None,
+      attention_metadata: Any = None,
+  ) -> CausalLMOutput:
+    ...
+
+  @overload
+  def __call__(
+      self,
+      inputs: jax.Array,
+      positions: Optional[jax.Array] = None,
+      segment_ids: Optional[jax.Array] = None,
+      *,
+      targets: Optional[jax.Array] = None,
+      weights: Optional[jax.Array] = None,
+      extras: Optional[Mapping[str, jax.Array]] = None,
+      return_logits: bool = True,
+      deterministic: bool = True,
+      decoder_input_embeddings: Optional[jax.Array] = None,
+      kv_caches: Sequence[jax.Array],
+      attention_metadata: Any = None,
+  ) -> tuple[jax.Array, list[jax.Array]]:
+    ...
 
   def __call__(
       self,
-      decoder_input_tokens: jnp.ndarray,
-      decoder_positions: Optional[jnp.ndarray] = None,
-      decoder_segment_ids: Optional[jnp.ndarray] = None,
-      cache: Any = None,
-      enable_dropout: bool = False,
-      true_length: Optional[int] = None,
+      inputs: jax.Array,
+      positions: Optional[jax.Array] = None,
+      segment_ids: Optional[jax.Array] = None,
       *,
+      targets: Optional[jax.Array] = None,
+      weights: Optional[jax.Array] = None,
+      extras: Optional[Mapping[str, jax.Array]] = None,
+      return_logits: bool = True,
+      deterministic: bool = True,
       decoder_input_embeddings: Optional[jax.Array] = None,
       kv_caches: Optional[Sequence[jax.Array]] = None,
       attention_metadata: Any = None,
-      **kwargs,
-  ) -> jax.Array | tuple[jax.Array, list[jax.Array]]:
-    """Executes Qwen3 forward pass; returns `(hidden_states, kv_caches)` when serving with paged caches, else logits."""
-    deterministic = kwargs.get("deterministic", not enable_dropout)
+  ) -> CausalLMOutput | tuple[jax.Array, list[jax.Array]]:
+    """Executes Qwen3 forward pass; returns `(hidden_states, kv_caches)` when serving, else `CausalLMOutput`."""
+    del targets, weights, extras
     out = self.decoder(
         shared_embedding=self.token_embedder,
-        decoder_input_tokens=decoder_input_tokens,
-        decoder_positions=decoder_positions,
-        decoder_segment_ids=decoder_segment_ids,
+        decoder_input_tokens=inputs,
+        decoder_positions=positions,
+        decoder_segment_ids=segment_ids,
         deterministic=deterministic,
         decoder_input_embeddings=decoder_input_embeddings,
         kv_caches=kv_caches,
         attention_metadata=attention_metadata,
+        return_logits=return_logits,
     )
     if kv_caches is not None:
       return out
-    logits, _ = out
-    return logits
+    logits, hidden_states = out
+    return CausalLMOutput(logits=logits, hidden_states=hidden_states)
 
 
 def create_qwen3_model(

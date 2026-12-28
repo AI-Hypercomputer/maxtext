@@ -149,9 +149,10 @@ class Qwen3ComparisonTest(unittest.TestCase):
       tokens = jax.random.randint(jax.random.PRNGKey(0), (batch_size, seq_len), 0, cfg_old.vocab_size)
       positions = jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32)[None, :], (batch_size, seq_len))
 
-      forward = nnx.jit(lambda m, t, p: m(t, p, enable_dropout=False, model_mode=MODEL_MODE_TRAIN))
-      logits_old = forward(model_old, tokens, positions)
-      logits_new = forward(model_new, tokens, positions)
+      forward_old = nnx.jit(lambda m, t, p: m(t, p, enable_dropout=False, model_mode=MODEL_MODE_TRAIN))
+      forward_new = nnx.jit(lambda m, t, p: m(t, p, deterministic=True).logits)
+      logits_old = forward_old(model_old, tokens, positions)
+      logits_new = forward_new(model_new, tokens, positions)
 
       max_diff = float(jnp.max(jnp.abs(logits_old - logits_new)))
       self.assertLess(max_diff, 1e-4, f"Max logits diff too high: {max_diff}")
@@ -167,17 +168,23 @@ class Qwen3ComparisonTest(unittest.TestCase):
       positions = jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32)[None, :], (batch_size, seq_len))
       segment_ids = jnp.ones((batch_size, seq_len), dtype=jnp.int32)
 
-      def loss_fn(m):
+      def loss_fn_old(m):
         """Calculates mean cross-entropy loss over random tokens."""
         logits = m(tokens, positions, decoder_segment_ids=segment_ids, enable_dropout=False, model_mode=MODEL_MODE_TRAIN)
         one_hot = jax.nn.one_hot(targets, cfg_old.vocab_size)
         xent, _ = max_utils.cross_entropy_with_logits(logits, one_hot)
         return jnp.mean(xent)
 
+      def loss_fn_new(m):
+        """Calculates mean cross-entropy loss over random tokens."""
+        logits = m(tokens, positions, segment_ids, deterministic=True).logits
+        one_hot = jax.nn.one_hot(targets, cfg_old.vocab_size)
+        xent, _ = max_utils.cross_entropy_with_logits(logits, one_hot)
+        return jnp.mean(xent)
+
       # Test loss and backward pass gradients parity in a single jitted value_and_grad per model
-      loss_and_grad = nnx.jit(nnx.value_and_grad(loss_fn))
-      loss_old, grads_old = loss_and_grad(model_old)
-      loss_new, grads_new = loss_and_grad(model_new)
+      loss_old, grads_old = nnx.jit(nnx.value_and_grad(loss_fn_old))(model_old)
+      loss_new, grads_new = nnx.jit(nnx.value_and_grad(loss_fn_new))(model_new)
 
       self.assertAlmostEqual(
           float(loss_old), float(loss_new), places=3, msg=f"Loss mismatch: {float(loss_old)} vs {float(loss_new)}"

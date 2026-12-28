@@ -57,7 +57,7 @@ def tiny_config(scan_layers=False):
 def forward(model):
   tokens = jnp.array([[1, 2, 3, 4], [4, 3, 2, 1]])
   positions = jnp.array([[0, 1, 2, 3], [0, 1, 2, 3]])
-  return model(tokens, positions)
+  return model(tokens, positions).logits
 
 
 def loss(model):

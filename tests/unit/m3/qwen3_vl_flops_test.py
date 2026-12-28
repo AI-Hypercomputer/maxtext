@@ -205,9 +205,10 @@ class Qwen3VlFlopsTest(absltest.TestCase):
         def _loss(m):
           logits = m(
               tokens,
-              decoder_positions=positions,
-              encoder_images=images,
-          )
+              positions,
+              extras={"images": images},
+          ).logits
+          assert logits is not None
           return jnp.sum(logits * jnp.arange(logits.size, dtype=jnp.float32).reshape(logits.shape))
 
         grads = nnx.grad(_loss)(model)

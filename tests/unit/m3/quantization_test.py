@@ -290,10 +290,10 @@ class QuantizationTest(parameterized.TestCase):
     config, model = self._model(quantization="int8")
     tokens = jax.random.randint(jax.random.key(0), (2, 9), 0, config.vocab_size)
     batch = {"inputs": tokens[:, :-1], "targets": tokens[:, 1:], "positions": jnp.broadcast_to(jnp.arange(8), (2, 8))}
-    reference = model(batch["inputs"], batch["positions"])
+    reference = model(batch["inputs"], batch["positions"]).logits
 
     quantized = quantization.maybe_quantize(model, config, *quantization.example_inputs(config))
-    logits = quantized(batch["inputs"], batch["positions"])
+    logits = quantized(batch["inputs"], batch["positions"]).logits
     self.assertFalse(np.array_equal(np.asarray(logits), np.asarray(reference)), "int8 had no effect")
     np.testing.assert_allclose(logits, reference, rtol=0.2, atol=0.5)
 
@@ -321,7 +321,7 @@ class QuantizationTest(parameterized.TestCase):
     graphdef, state = nnx.split(quantized)
 
     def loss(state, tokens, positions):
-      return jnp.sum(nnx.merge(graphdef, state)(tokens, positions).astype(jnp.float32))
+      return jnp.sum(nnx.merge(graphdef, state)(tokens, positions).logits.astype(jnp.float32))
 
     pairs = quantization.matmul_dtypes(jax.grad(loss), state, *example)
     # The grad trace repeats the forward matmuls; each projection then adds two with the gradient dtype.
@@ -496,7 +496,7 @@ class QuantizationTest(parameterized.TestCase):
     graphdef, state = nnx.split(quantized)
 
     def loss(s, tokens, positions):
-      return jnp.sum(nnx.merge(graphdef, s)(tokens, positions).astype(jnp.float32))
+      return jnp.sum(nnx.merge(graphdef, s)(tokens, positions).logits.astype(jnp.float32))
 
     pairs = quantization.matmul_dtypes(jax.grad(loss), state, *example)
     with_gradient = sum(n for pair, n in pairs.items() if gradient in pair)

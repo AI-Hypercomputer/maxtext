@@ -98,7 +98,7 @@ class ScanTest(parameterized.TestCase):
     segments = jnp.array([[1, 1, 2, 2], [1, 1, 1, 1]])
 
     def logits(m):
-      return m(tokens, positions, decoder_segment_ids=segments)
+      return m(tokens, positions, segments).logits
 
     np.testing.assert_allclose(logits(scanned), logits(plain), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(nnx.jit(logits)(scanned), logits(plain), rtol=1e-5, atol=1e-5)

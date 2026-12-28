@@ -144,13 +144,13 @@ def _forward_qwen3(
   """Executes `Qwen3Model` forward pass (`m3/README.md` Invariants (2), (7))."""
   if not isinstance(model, modeling_qwen3.Qwen3Model):
     raise TypeError(f"Expected Qwen3Model, got {type(model).__name__}.")
-  logits = model(
+  out = model(
       batch["input_ids"],
       batch["positions"],
-      decoder_segment_ids=batch["segment_ids"],
+      batch["segment_ids"],
   )
-  assert isinstance(logits, jax.Array)
-  return spec.ForwardOutput(primary=logits)
+  assert isinstance(out.logits, jax.Array)
+  return spec.ForwardOutput(primary=out.logits)
 
 
 def _loss_qwen3(

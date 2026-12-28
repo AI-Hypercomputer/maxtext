@@ -534,8 +534,8 @@ class MaxTextForCausalLM(nnx.Module):
         # m3 models (`m3.models.MODEL_VLLM_SERVING_SUPPORT`) take external paged `kv_caches` and
         # `attention_metadata` directly without `model_mode` or runner-only kwargs.
         res = self.model(
-            decoder_input_tokens=input_ids,
-            decoder_positions=input_positions,
+            input_ids,
+            input_positions,
             kv_caches=layer_kv_caches,
             attention_metadata=attention_metadata,
             decoder_input_embeddings=decoder_input_embeddings,
@@ -681,7 +681,7 @@ class MaxTextForCausalLM(nnx.Module):
 
       # Compute logits using the MaxText decoder's output head
       if self.maxtext_config.use_m3_model:
-        logits = self.model.decoder.apply_output_head(self.model.token_embedder, y, deterministic=True)
+        logits = self.model.apply_output_head(y)
       elif _should_normalize_hidden_in_call(self.model, self.maxtext_config, getattr(self, "vllm_config", None)):
         logits = self.model.decoder.apply_output_head(
             self.model.token_embedder, y, True, self.model_mode, normalize_y=False

@@ -379,7 +379,7 @@ class HostOffloadParityTest(parameterized.TestCase):
       batch_size = max(2, mesh.shape["fsdp"])
       tokens = jnp.ones((batch_size, 8), dtype=jnp.int32)
       positions = jnp.broadcast_to(jnp.arange(8, dtype=jnp.int32)[None, :], (batch_size, 8))
-      logits = train_model(tokens, decoder_positions=positions)
+      logits = train_model(tokens, positions).logits
       self.assertEqual(logits.shape, (batch_size, 8, cfg.vocab_size))
       hidden = jnp.ones((batch_size, 8, cfg.emb_dim), dtype=jnp.float32)
       tiled_logits = train_model.logits_from_hidden_states_for_vocab_tiling(hidden, deterministic=True)
@@ -1011,7 +1011,7 @@ class RuntimeHbmTelemetryTest(parameterized.TestCase):
       }
       self.assertEqual(param_kinds, {"pinned_host"})
       self.assertGreater(m3_quant.quantized_matmuls(model, jnp.int8, toks, pos), 0)
-      out = model(toks, pos)
+      out = model(toks, pos).logits
       self.assertEqual(out.shape, (2, 16, 256))
 
   @pytest.mark.tpu_backend
@@ -2861,8 +2861,8 @@ class SelectiveHostOffloadTest(parameterized.TestCase):
       self.assertEqual(m_on.token_embedder.embedding[...].sharding.memory_kind, "device")
       batch = loop.make_synthetic_batch(cfg_tied_off, t_mesh, t_sharding, jax.random.key(9))
       np.testing.assert_allclose(
-          np.asarray(m_on(batch["inputs"], batch["positions"])),
-          np.asarray(m_off(batch["inputs"], batch["positions"])),
+          np.asarray(m_on(batch["inputs"], batch["positions"]).logits),
+          np.asarray(m_off(batch["inputs"], batch["positions"]).logits),
           rtol=1e-5,
           atol=1e-5,
       )

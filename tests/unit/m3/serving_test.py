@@ -276,7 +276,7 @@ class Qwen3ServingModelTest(parameterized.TestCase):
     copy_params(training, serving)
     tokens = jax.random.randint(jax.random.key(0), (sum(chunks),), 0, _VOCAB)
 
-    expected = training(tokens[None], jnp.arange(tokens.shape[0], dtype=jnp.int32)[None])[0]
+    expected = training(tokens[None], jnp.arange(tokens.shape[0], dtype=jnp.int32)[None]).logits[0]
     actual = serve(serving, tokens, chunks)
 
     self.assertFalse(np.allclose(expected[0], expected[-1]))  # Positions and history matter.

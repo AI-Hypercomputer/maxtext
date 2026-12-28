@@ -226,7 +226,7 @@ class PipelinedQwen3Test(parameterized.TestCase):
     return plain, pipelined
 
   def _logits(self, model):
-    return model(self.tokens, self.positions, decoder_segment_ids=self.segments)
+    return model(self.tokens, self.positions, self.segments).logits
 
   def _loss(self, model):
     return -jnp.mean(jax.nn.log_softmax(self._logits(model))[..., 0])
@@ -288,7 +288,7 @@ class PipelinedQwen3Test(parameterized.TestCase):
       tokens, positions, segments = self.tokens, self.positions, self.segments
 
     def loss_and_logits(model):
-      logits = model(tokens, positions, decoder_segment_ids=segments)
+      logits = model(tokens, positions, segments).logits
       return -jnp.mean(jax.nn.log_softmax(logits)[..., 0]), logits
 
     (loss_plain, expected_logits), grad_plain = nnx.jit(nnx.value_and_grad(loss_and_logits, has_aux=True))(plain)
@@ -400,7 +400,7 @@ class PipelinedQwen3Test(parameterized.TestCase):
     gd_plain, st_plain = nnx.split(plain_pipeline)
 
     def loss_from_state(gd, st):
-      return -jnp.mean(jax.nn.log_softmax(nnx.merge(gd, st)(self.tokens, self.positions))[..., 0])
+      return -jnp.mean(jax.nn.log_softmax(nnx.merge(gd, st)(self.tokens, self.positions).logits)[..., 0])
 
     hlo_hoisted = (
         jax.jit(jax.value_and_grad(lambda s: loss_from_state(gd_hoisted, s))).lower(st_hoisted).compile().as_text()

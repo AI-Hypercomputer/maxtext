@@ -99,7 +99,7 @@ def _legacy_logits(model: nnx.Module, batch: dict[str, jax.Array]) -> jax.Array:
 
 
 def _m3_logits(model: nnx.Module, batch: dict[str, jax.Array]) -> jax.Array:
-  return model(batch["inputs"], batch["positions"], batch["segment_ids"])
+  return model(batch["inputs"], batch["positions"], batch["segment_ids"]).logits
 
 
 def _cross_entropy(logits: jax.Array, batch: dict[str, jax.Array], config) -> jax.Array:
@@ -333,7 +333,7 @@ class Llama3Test(parameterized.TestCase):
       model = m3_models.create_model(cfg, mesh)
       hidden = jnp.ones((4, cfg.emb_dim), cfg.dtype)
       logits = nnx.jit(lambda m, h: m.logits_from_hidden_states_for_vocab_tiling(h, True, "train"))(model, hidden)
-      default_pos_logits = nnx.jit(lambda m, x: m(x))(model, _random_batch(cfg)["inputs"])
+      default_pos_logits = nnx.jit(lambda m, x: m(x).logits)(model, _random_batch(cfg)["inputs"])
     self.assertEqual(logits.shape, (4, cfg.vocab_size))
     self.assertEqual(default_pos_logits.shape, (2, 8, cfg.vocab_size))
 

@@ -503,8 +503,8 @@ class RematPolicyAndContainerTest(parameterized.TestCase):
       self.assertEqual(_count_primitives(j_none, {"remat2"}), 0)
       self.assertEqual(_count_primitives(j_full, {"remat2"}), 2)
 
-      loss_none, grad_none = nnx.jit(nnx.value_and_grad(lambda m: jnp.mean(m(toks, pos) ** 2)))(m_none)
-      loss_full, grad_full = nnx.jit(nnx.value_and_grad(lambda m: jnp.mean(m(toks, pos) ** 2)))(m_full)
+      loss_none, grad_none = nnx.jit(nnx.value_and_grad(lambda m: jnp.mean(m(toks, pos).logits ** 2)))(m_none)
+      loss_full, grad_full = nnx.jit(nnx.value_and_grad(lambda m: jnp.mean(m(toks, pos).logits ** 2)))(m_full)
       np.testing.assert_allclose(loss_full, loss_none, atol=1e-5, rtol=1e-5)
       _assert_grad_trees_close(grad_full, grad_none, atol=1e-5, rtol=1e-5)
 
@@ -1006,7 +1006,7 @@ class HybridCycleAndMoESavepointTest(parameterized.TestCase):
     @nnx.jit
     def loss_and_grad(model, t_in, t_tgt, p_in):
       def loss_fn(m):
-        logits = m(t_in, p_in)
+        logits = m(t_in, p_in).logits
         log_probs = jax.nn.log_softmax(logits.astype(jnp.float32), axis=-1)
         return -jnp.mean(jnp.take_along_axis(log_probs, t_tgt[..., None], axis=-1))
 

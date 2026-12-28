@@ -160,13 +160,13 @@ def _forward_deepseek_v3(
   """Executes `DeepSeekV3Model` forward pass (`m3/README.md` Invariants (2), (7))."""
   if not isinstance(model, modeling_deepseek_v3.DeepSeekV3Model):
     raise TypeError(f"Expected DeepSeekV3Model, got {type(model).__name__}.")
-  logits = model(
+  out = model(
       batch["input_ids"],
-      batch["positions"],
-      decoder_segment_ids=batch["segment_ids"],
+      positions=batch["positions"],
+      segment_ids=batch["segment_ids"],
   )
-  assert isinstance(logits, jax.Array)
-  return spec.ForwardOutput(primary=logits)
+  assert isinstance(out.logits, jax.Array)
+  return spec.ForwardOutput(primary=out.logits)
 
 
 def _loss_deepseek_v3(
