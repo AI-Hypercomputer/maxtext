@@ -21,6 +21,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+from maxtext.m3.models.granitemoe import granitemoe_config
 from maxtext.m3.models.granitemoe import modeling_granitemoe
 from maxtext.training_engine import engine_types
 
@@ -49,7 +50,7 @@ def calculate_granitemoe_tflops_per_device(
   - Output vocabulary unembedding projection (`hidden_size -> vocab_size`)
   - `3x` forward + backward multiplier and `gradient_accumulation_steps` (plus `use_dpo` reference forward if set)
   """
-  gm_cfg = modeling_granitemoe.GraniteMoeConfig.from_config(config)
+  gm_cfg = granitemoe_config.GraniteMoeModelConfig.from_config(config)
 
   b_dim = float(getattr(config, "per_device_batch_size", 1.0))
   s_dim = int(getattr(config, "max_target_length", 2048))

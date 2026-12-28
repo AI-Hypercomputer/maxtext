@@ -23,6 +23,7 @@ from typing import Any
 from flax import nnx
 import jax
 import jax.numpy as jnp
+from maxtext.m3.models.granitemoe import granitemoe_config
 from maxtext.m3.models.granitemoe import modeling_granitemoe
 import ml_dtypes
 import numpy as np
@@ -36,11 +37,13 @@ _V5_TO_HUB_SUFFIXES: tuple[tuple[str, str], ...] = (
 
 
 def _as_hf_config_dict(config: Any) -> dict[str, Any]:
-  """Normalizes an HF `PreTrainedConfig`, `GraniteMoeConfig`, or mapping into a plain dict."""
+  """Normalizes an HF `PreTrainedConfig`, `GraniteMoeModelConfig`, or mapping into a plain dict."""
   if config is None:
     return {}
   if isinstance(config, Mapping):
     raw = dict(config)
+  elif hasattr(config, "model_dump") and callable(config.model_dump):
+    raw = config.model_dump()
   elif dataclasses.is_dataclass(config) and not isinstance(config, type):
     raw = dataclasses.asdict(config)
   elif hasattr(config, "to_dict") and callable(config.to_dict):
@@ -291,7 +294,7 @@ def hf_weights_to_m3_pure_dict(
     target_dtype: Any = None,
 ) -> dict[str, Any]:
   """Applies `GRANITEMOE_MAXTEXT_TO_HF_PARAM_MAPPING` and hooks in memory to build an M3 pure param dict."""
-  gm_cfg = modeling_granitemoe.GraniteMoeConfig.from_config(config)
+  gm_cfg = granitemoe_config.GraniteMoeModelConfig.from_config(config)
   tgt_dt = (
       np.dtype(modeling_granitemoe._resolve_jnp_dtype(target_dtype))  # pylint: disable=protected-access
       if target_dtype is not None
@@ -300,9 +303,9 @@ def hf_weights_to_m3_pure_dict(
   normalized_hf = normalize_granitemoe_hf_keys(hf_tensors)
   pool: dict[str, np.ndarray] = {k: _tensor_to_numpy(v, tgt_dt) for k, v in normalized_hf.items()}
 
-  hf_cfg_dict = dataclasses.asdict(gm_cfg)
-  mapping = GRANITEMOE_MAXTEXT_TO_HF_PARAM_MAPPING(hf_cfg_dict, gm_cfg, scan_layers=gm_cfg.scan_layers)
-  hooks = GRANITEMOE_MAXTEXT_TO_HF_PARAM_HOOK_FN(hf_cfg_dict, gm_cfg, scan_layers=gm_cfg.scan_layers, saving_to_hf=False)
+  hf_cfg_dict = gm_cfg.model_dump()
+  mapping = GRANITEMOE_MAXTEXT_TO_HF_PARAM_MAPPING(hf_cfg_dict, gm_cfg)
+  hooks = GRANITEMOE_MAXTEXT_TO_HF_PARAM_HOOK_FN(hf_cfg_dict, gm_cfg, saving_to_hf=False)
   hf_shapes = GRANITEMOE_HF_WEIGHTS_TO_SHAPE(hf_cfg_dict)
 
   if gm_cfg.tie_word_embeddings and "lm_head.weight" in pool and "model.embed_tokens.weight" in pool:
@@ -349,10 +352,10 @@ def m3_pure_dict_to_hf_weights(
   """Applies `GRANITEMOE_MAXTEXT_TO_HF_PARAM_MAPPING` and `saving_to_hf=True` hooks in memory."""
   if naming not in ("hub", "v5"):
     raise ValueError(f"naming must be 'hub' or 'v5', got {naming!r}.")
-  gm_cfg = modeling_granitemoe.GraniteMoeConfig.from_config(config)
-  hf_cfg_dict = dataclasses.asdict(gm_cfg)
-  mapping = GRANITEMOE_MAXTEXT_TO_HF_PARAM_MAPPING(hf_cfg_dict, gm_cfg, scan_layers=gm_cfg.scan_layers)
-  hooks = GRANITEMOE_MAXTEXT_TO_HF_PARAM_HOOK_FN(hf_cfg_dict, gm_cfg, scan_layers=gm_cfg.scan_layers, saving_to_hf=True)
+  gm_cfg = granitemoe_config.GraniteMoeModelConfig.from_config(config)
+  hf_cfg_dict = gm_cfg.model_dump()
+  mapping = GRANITEMOE_MAXTEXT_TO_HF_PARAM_MAPPING(hf_cfg_dict, gm_cfg)
+  hooks = GRANITEMOE_MAXTEXT_TO_HF_PARAM_HOOK_FN(hf_cfg_dict, gm_cfg, saving_to_hf=True)
   hf_shapes = GRANITEMOE_HF_WEIGHTS_TO_SHAPE(hf_cfg_dict)
   hub_to_v5 = {hub_sfx: v5_sfx for v5_sfx, hub_sfx in _V5_TO_HUB_SUFFIXES}
 
@@ -422,7 +425,7 @@ def load_hf_weights_into_model(
     hf_tensors: Mapping[str, Any],
 ) -> int:
   """Loads an in-memory HF `state_dict` into `model` via the centralized GraniteMoe conversion tables."""
-  pure_dict = hf_weights_to_m3_pure_dict(hf_tensors, model.config, target_dtype=model.config.weight_dtype)
+  pure_dict = hf_weights_to_m3_pure_dict(hf_tensors, model.config, target_dtype=model.config.param_dtype)
   load_pure_dict_into_model(model, pure_dict)
   return len(hf_tensors)
 
