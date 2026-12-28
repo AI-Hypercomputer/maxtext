@@ -454,6 +454,10 @@ moe_quantize_dispatch_bwd_method: "" # Token Dispatch backward (leg 4); default 
 # separate f32 scale collective. Defaults to false because a separate f32 [rows, nb] collective avoids bitcast/pad HBM
 # round-trips on TPU while fitting in the same 512 B lane-tile width per row whenever nb <= 128.
 moe_quantize_a2a_pack_scales: false
+# When true, bypasses the auto-selected fused Pallas TPU quantize/dequantize kernels for quantized EP ragged all-to-all
+# legs and forces the pure-JAX reference. When false (default), uses the Pallas kernels on TPU whenever alignment and
+# VMEM budget allow.
+moe_quantize_a2a_pallas_fallback: false
 num_moe_emb_chunks: 0 # number of chunks for overlapping token all-gather and GMM computation along embedding dimension
 # If true, peel the 'expert' mesh axis off the MoE dispatch/MLP batch dim so the expert GEMM
 # stays expert-parallel (AllToAll); false keeps 'expert' on the batch dim (activation_batch_moe).

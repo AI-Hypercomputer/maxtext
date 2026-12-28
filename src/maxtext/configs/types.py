@@ -2282,6 +2282,14 @@ class MoEGeneral(BaseModel):
           " 512 B lane-tile width per row for nb <= 128."
       ),
   )
+  moe_quantize_a2a_pallas_fallback: bool = Field(
+      False,
+      description=(
+          "When True, bypasses the auto-selected fused Pallas TPU quantize/dequantize kernels for quantized EP ragged"
+          " all-to-all legs and forces the pure-JAX reference. When False (default), uses the Pallas kernels on TPU"
+          " whenever alignment and VMEM budget allow."
+      ),
+  )
   ragged_sort_use_single_sparsecore: bool = Field(
       False,
       description="Whether to run ragged sort kernels on 1 SparseCore instead of all SparseCores.",
