@@ -109,12 +109,18 @@ def get_moe_intermediate_size(hf_config: Any) -> Optional[int]:
   Most MoE configs store it as `moe_intermediate_size`. Models whose MLPs are all MoE (e.g. GPT-OSS,
   Mixtral) have no such field; their per-expert MLP dimension is `intermediate_size`.
   """
-  moe_intermediate_size = getattr(hf_config, "moe_intermediate_size", None)
-  if moe_intermediate_size is not None:
-    return moe_intermediate_size
-  num_experts = getattr(hf_config, "num_local_experts", None) or getattr(hf_config, "num_experts", None)
-  if num_experts is not None and num_experts > 1:
-    return getattr(hf_config, "intermediate_size", None)
+  configs = (
+      (getattr(hf_config, "per_layer_config", None) or ())
+      if getattr(hf_config, "is_heterogeneous", False) is True
+      else (hf_config,)
+  )
+  for cfg in configs:
+    moe_intermediate_size = getattr(cfg, "moe_intermediate_size", None)
+    if moe_intermediate_size is not None:
+      return moe_intermediate_size
+    num_experts = getattr(cfg, "num_local_experts", None) or getattr(cfg, "num_experts", None)
+    if num_experts is not None and num_experts > 1:
+      return getattr(cfg, "intermediate_size", None)
   return None
 
 

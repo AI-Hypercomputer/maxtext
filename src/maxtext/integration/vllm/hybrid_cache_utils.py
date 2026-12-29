@@ -118,6 +118,78 @@ def get_hf_text_config(model_config: Any) -> Any:
   return getattr(hf_config, "text_config", None) or hf_config
 
 
+def get_hf_layer_kv_params(
+    hf_text_config: Any,
+    layer_type: str,
+) -> tuple[int | None, int | None]:
+  """Returns ``(head_dim, num_kv_heads)`` for ``layer_type`` from an HF text config.
+
+  Mirrors ``tpu_inference.utils.get_layer_kv_params`` without importing
+  ``tpu_inference``. In ``transformers >= 5.15``, heterogeneous configs (such as
+  Gemma 4) remove flat ``global_head_dim`` / ``num_global_key_value_heads``
+  aliases and raise ``AmbiguousGlobalPerLayerAttributeError`` (a
+  ``RuntimeError``, not swallowed by ``getattr``) when reading ``head_dim`` or
+  ``num_key_value_heads`` on the top-level config.
+  """
+  if hf_text_config is None:
+    return None, None
+  # Use `is True` so MagicMock configs in tests take the flat-attribute path.
+  if getattr(hf_text_config, "is_heterogeneous", False) is True:
+    layer_types = list(getattr(hf_text_config, "layer_types", None) or ())
+    per_layer_config = getattr(hf_text_config, "per_layer_config", None)
+    if not per_layer_config:
+      return None, None
+    if layer_type in layer_types:
+      layer_config = per_layer_config[layer_types.index(layer_type)]
+    elif not layer_types:
+      layer_config = per_layer_config[0]
+    else:
+      return None, None
+    return getattr(layer_config, "head_dim", None), getattr(layer_config, "num_key_value_heads", None)
+  if layer_type == "sliding_attention":
+    return getattr(hf_text_config, "head_dim", None), getattr(hf_text_config, "num_key_value_heads", None)
+  head_dim = getattr(hf_text_config, "global_head_dim", None) or getattr(hf_text_config, "head_dim", None)
+  num_kv_heads = getattr(hf_text_config, "num_global_key_value_heads", None) or getattr(
+      hf_text_config, "num_key_value_heads", None
+  )
+  return head_dim, num_kv_heads
+
+
+def get_hf_kv_head_counts(hf_text_config: Any) -> tuple[int, int | None]:
+  """Returns ``(num_kv_heads, num_global_kv_heads)`` from an HF text config.
+
+  Supports both homogeneous / pre-5.15 configs (flat ``num_key_value_heads`` and
+  optional ``num_global_key_value_heads``) and ``transformers >= 5.15``
+  heterogeneous configs (``is_heterogeneous is True`` with ``per_layer_config``).
+  ``num_global_kv_heads`` is ``None`` when the model does not distinguish a
+  separate global-attention KV head count.
+  """
+  if getattr(hf_text_config, "is_heterogeneous", False) is True:
+    layer_types = list(getattr(hf_text_config, "layer_types", None) or ())
+    if "sliding_attention" in layer_types:
+      _, num_kv_heads = get_hf_layer_kv_params(hf_text_config, "sliding_attention")
+    elif "full_attention" in layer_types:
+      _, num_kv_heads = get_hf_layer_kv_params(hf_text_config, "full_attention")
+    else:
+      num_kv_heads = next(
+          (
+              kv
+              for layer_cfg in (getattr(hf_text_config, "per_layer_config", None) or ())
+              if (kv := getattr(layer_cfg, "num_key_value_heads", None)) is not None
+          ),
+          None,
+      )
+    if num_kv_heads is None:
+      raise AttributeError(f"{type(hf_text_config).__name__} does not define num_key_value_heads in per_layer_config.")
+    num_global_kv_heads = None
+    if "sliding_attention" in layer_types and "full_attention" in layer_types:
+      _, full_kv_heads = get_hf_layer_kv_params(hf_text_config, "full_attention")
+      if full_kv_heads is not None and full_kv_heads != num_kv_heads:
+        num_global_kv_heads = full_kv_heads
+    return num_kv_heads, num_global_kv_heads
+  return hf_text_config.num_key_value_heads, getattr(hf_text_config, "num_global_key_value_heads", None)
+
+
 _LAYER_NAME_PREFIX = "layer."
 
 
@@ -503,12 +575,13 @@ def make_patched_get_kv_cache_spec(
         model_cnt = common_utils.get_mesh_shape_product(self.runner.mesh, tp_axis_name)
 
         model_config = self.runner.model_config
-        text_config = getattr(model_config, "hf_text_config", getattr(model_config, "hf_config", None))
+        text_config = get_hf_text_config(model_config)
         base_num_kv_heads = model_config.get_total_num_kv_heads()
         base_head_size = model_config.get_head_size()
 
-        num_kv_heads = getattr(text_config, "num_global_key_value_heads", None) or base_num_kv_heads
-        head_size = getattr(text_config, "global_head_dim", None) or base_head_size
+        layer_head_size, layer_num_kv_heads = get_hf_layer_kv_params(text_config, "full_attention")
+        num_kv_heads = layer_num_kv_heads or base_num_kv_heads
+        head_size = layer_head_size or base_head_size
 
         num_kv_heads = common_utils.get_padded_num_heads(num_kv_heads, model_cnt)
         head_size = common_utils.get_padded_head_dim(head_size)

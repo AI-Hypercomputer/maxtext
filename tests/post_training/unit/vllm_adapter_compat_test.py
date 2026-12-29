@@ -330,6 +330,125 @@ class MaxTextConfigCachingAndWiringTest(unittest.TestCase):
         },
     )
 
+  def test_generate_maxtext_config_heterogeneous_gemma4_configs(self):
+    """generate_maxtext_config resolves KV heads from real Gemma4Config objects."""
+    try:
+      from transformers import Gemma4Config, Gemma4TextConfig  # pylint: disable=import-outside-toplevel
+    except ImportError:
+      self.skipTest("Gemma4Config unavailable in installed transformers")
+
+    gemma4_26b = Gemma4Config(
+        text_config=Gemma4TextConfig(
+            num_hidden_layers=6,
+            num_attention_heads=16,
+            num_key_value_heads=8,
+            num_global_key_value_heads=2,
+            head_dim=256,
+            global_head_dim=512,
+            attention_k_eq_v=True,
+            enable_moe_block=True,
+            num_experts=128,
+            moe_intermediate_size=704,
+            intermediate_size=2112,
+            layer_types=["sliding_attention"] * 5 + ["full_attention"],
+        )
+    )
+    gemma4_e2b = Gemma4Config(
+        text_config=Gemma4TextConfig(
+            num_hidden_layers=5,
+            num_attention_heads=8,
+            num_key_value_heads=1,
+            num_global_key_value_heads=None,
+            head_dim=256,
+            global_head_dim=512,
+            attention_k_eq_v=False,
+            layer_types=["sliding_attention"] * 4 + ["full_attention"],
+        )
+    )
+
+    def make_vllm_config(hf_config, *, tp_size: int):
+      return SimpleNamespace(
+          additional_config={"maxtext_config": {"log_config": False}},
+          load_config=SimpleNamespace(load_format="auto"),
+          sharding_config=SimpleNamespace(tp_size=tp_size, expert_size=1, attn_dp_size=1, attn_dp_expert_size=1),
+          parallel_config=SimpleNamespace(enable_expert_parallel=False),
+          model_config=SimpleNamespace(is_hybrid=False, hf_config=hf_config),
+          cache_config=SimpleNamespace(enable_prefix_caching=False, block_size=16, mamba_block_size=None),
+      )
+
+    sentinel = object()
+    with (
+        mock.patch.object(adapter.pltpu, "get_tpu_info", side_effect=RuntimeError("no tpu")),
+        mock.patch.object(adapter.pyconfig, "initialize", return_value=sentinel) as mock_init,
+    ):
+      out_26b = adapter.generate_maxtext_config(make_vllm_config(gemma4_26b, tp_size=4))
+      self.assertIs(out_26b, sentinel)
+      self.assertEqual(
+          mock_init.call_args.kwargs,
+          {
+              "log_config": False,
+              "global_num_kv_heads": 4,
+              "padded_base_moe_mlp_dim": 1024,
+          },
+      )
+
+      out_e2b = adapter.generate_maxtext_config(make_vllm_config(gemma4_e2b, tp_size=4))
+      self.assertIs(out_e2b, sentinel)
+      self.assertEqual(
+          mock_init.call_args.kwargs,
+          {
+              "log_config": False,
+              "base_num_kv_heads": 4,
+          },
+      )
+
+  def test_generate_maxtext_config_heterogeneous_stub(self):
+    """generate_maxtext_config exercises the heterogeneous per_layer_config path regardless of transformers version."""
+
+    class _HeterogeneousGemma4TextConfig:
+      """Minimal stub mirroring transformers >= 5.15 heterogeneous Gemma4TextConfig."""
+
+      is_heterogeneous = True
+      layer_types = ["sliding_attention"] * 5 + ["full_attention"]
+      per_layer_config = [
+          SimpleNamespace(head_dim=256, num_key_value_heads=8, moe_intermediate_size=704) for _ in range(5)
+      ] + [SimpleNamespace(head_dim=512, num_key_value_heads=2, moe_intermediate_size=704)]
+
+      @property
+      def num_key_value_heads(self):
+        raise RuntimeError("ambiguous per-layer attribute 'num_key_value_heads'")
+
+      @property
+      def head_dim(self):
+        raise RuntimeError("ambiguous per-layer attribute 'head_dim'")
+
+    vllm_config = SimpleNamespace(
+        additional_config={"maxtext_config": {"log_config": False}},
+        load_config=SimpleNamespace(load_format="auto"),
+        sharding_config=SimpleNamespace(tp_size=4, expert_size=1, attn_dp_size=1, attn_dp_expert_size=1),
+        parallel_config=SimpleNamespace(enable_expert_parallel=False),
+        model_config=SimpleNamespace(
+            is_hybrid=False, hf_config=SimpleNamespace(text_config=_HeterogeneousGemma4TextConfig())
+        ),
+        cache_config=SimpleNamespace(enable_prefix_caching=False, block_size=16, mamba_block_size=None),
+    )
+
+    sentinel = object()
+    with (
+        mock.patch.object(adapter.pltpu, "get_tpu_info", side_effect=RuntimeError("no tpu")),
+        mock.patch.object(adapter.pyconfig, "initialize", return_value=sentinel) as mock_init,
+    ):
+      out = adapter.generate_maxtext_config(vllm_config)
+    self.assertIs(out, sentinel)
+    self.assertEqual(
+        mock_init.call_args.kwargs,
+        {
+            "log_config": False,
+            "global_num_kv_heads": 4,
+            "padded_base_moe_mlp_dim": 1024,
+        },
+    )
+
   def test_generate_maxtext_config_dummy_load_format_load_parameters_path(self):
     cases = (
         ("dummy_non_empty", "dummy", "gs://bucket/ckpt", "", True),

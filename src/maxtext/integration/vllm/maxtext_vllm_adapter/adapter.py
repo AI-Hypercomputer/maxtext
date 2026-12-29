@@ -36,6 +36,7 @@ from maxtext.integration.vllm.convert_utils import (
 )
 from maxtext.integration.vllm.hybrid_cache_utils import (
     gather_layer_kv_caches,
+    get_hf_kv_head_counts,
     get_hf_text_config,
     get_hybrid_layer_kinds,
     get_hybrid_state_layout,
@@ -137,20 +138,13 @@ def generate_maxtext_config(vllm_config: VllmConfig, *, is_draft_model: bool = F
 
   # Gather information on the hidden size of MoE models to determine if padding is needed
   # to meet MLP MoE requirements for tpu-inference GMM_v2 kernel.
-  hf_config = (
-      vllm_config.model_config.hf_config.text_config
-      if hasattr(vllm_config.model_config.hf_config, "text_config")
-      else vllm_config.model_config.hf_config
-  )
+  hf_config = get_hf_text_config(vllm_config.model_config)
   hidden_size = get_moe_intermediate_size(hf_config)
   try:
     num_lanes = pltpu.get_tpu_info().num_lanes
   except Exception:  # pylint: disable=broad-exception-caught
     num_lanes = DEFAULT_TPU_NUM_LANES
-  num_kv_heads = hf_config.num_key_value_heads
-
-  # Number of KV heads in global attention layers (None if the field is absent or unset).
-  num_global_kv_heads = getattr(hf_config, "num_global_key_value_heads", None)
+  num_kv_heads, num_global_kv_heads = get_hf_kv_head_counts(hf_config)
   use_global_kv_heads = num_global_kv_heads is not None
 
   max_logging.log(
