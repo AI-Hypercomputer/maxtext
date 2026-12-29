@@ -931,7 +931,7 @@ class LingBotPipeline(DiffusionPipeline):
                 local_attn_size=eff_local_attn,
                 sink_size=eff_sink,
             )
-          x0 = self.scheduler.convert_flow_pred_to_x0(flow_pred, cur_latent, t_cur)
+          x0 = self.scheduler.convert_flow_pred_to_x0(flow_pred, cur_latent, t_cur)  # pyrefly: ignore[bad-argument-type]
           if step_i < len(step_ts) - 1:
             if step_noises is not None:
               step_n = step_noises[chunk_id, step_i]
@@ -942,7 +942,7 @@ class LingBotPipeline(DiffusionPipeline):
             else:
               rng_key, k_step = jax.random.split(rng_key)
               eps = jax.device_put(_sample_normal_replicated(k_step, x0.shape), x0.sharding)
-            cur_latent = self.scheduler.add_noise(x0, eps, step_ts[step_i + 1]).astype(jnp.float32)
+            cur_latent = self.scheduler.add_noise(x0, eps, step_ts[step_i + 1]).astype(jnp.float32)  # pyrefly: ignore[bad-argument-type]
 
         pred_chunks.append(x0.astype(jnp.float32))
 

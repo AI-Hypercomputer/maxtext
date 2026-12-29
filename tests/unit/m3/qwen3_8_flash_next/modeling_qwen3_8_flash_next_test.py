@@ -3204,7 +3204,7 @@ class Qwen3_8MoETest(_SingleDeviceMeshTestCase):
     out = mod(x)
     self.assertIsInstance(out, jax.Array)
     self.assertEqual(out.shape, (b, s, d))
-    self.assertTrue(np.all(np.isfinite(out)))
+    self.assertTrue(np.all(np.isfinite(out)))  # pyrefly: ignore[no-matching-overload]
 
     res = mod(x, return_router_topk=True)
     self.assertIsInstance(res, tuple)
