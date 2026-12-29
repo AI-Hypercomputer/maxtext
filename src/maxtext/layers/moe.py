@@ -139,32 +139,56 @@ def _fsdp_all_gather_to_reduced_kw(w: jax.Array, fsdp_axes: str | tuple[str, ...
   return {"to": "reduced"} if axes and set(axes).issubset(varying) else {}
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(1, 2))
-def _fsdp_all_gather_major_rs(w: jax.Array, fsdp_axes: str | tuple[str, ...], dim: int) -> jax.Array:
-  """All-gathers `w` on `dim` over `fsdp_axes` and pins `dim` major-most before backward `psum_scatter`.
+def _on_sparse_core(fn, sparse_core_id: int | None):
+  """Pins `fn` to SparseCore `sparse_core_id` with `compute_on`; returns `fn` unchanged when it is None."""
+  if sparse_core_id is None:
+    return fn
+  return compute_on(
+      compute_type="tpu_sparsecore",
+      out_memory_spaces=jax.memory.Space.Device,
+      compiler_options={"sparse_core_config": {"core_ids": [sparse_core_id]}},
+  )(fn)
 
-  When `w_gathered.shape[dim] // gather_size` does not divide the TPU sublane/lane tile along `dim`
-  (e.g. GPT-OSS 2880 / 8 = 360), XLA's `AllReduceFolder` cannot fold a `shard_map`-boundary `all-reduce` +
-  `dynamic-slice` into a `reduce-scatter`, and SparseCore offloading rewrites a minor/sublane-dimension
-  `reduce-scatter` back into `all-reduce` + `dynamic-slice`. Laying out the cotangent with `dim` major-most
-  makes each FSDP shard a contiguous untiled slice so XLA emits a direct `reduce-scatter`.
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(1, 2, 3))
+def _fsdp_all_gather_rs(
+    w: jax.Array, fsdp_axes: str | tuple[str, ...], dim: int, sparse_core_id: int | None
+) -> jax.Array:
+  """All-gathers `w` on `dim` over `fsdp_axes` inside a `shard_map` and `psum_scatter`s its gradient in backward.
+
+  This replaces the `shard_map`-boundary all-gather, whose transpose reduces the gradient with a boundary
+  `all-reduce` + `dynamic-slice`, in two cases:
+  - Unpinned (`sparse_core_id=None`), for weights whose `w_gathered.shape[dim] // gather_size` does not divide the TPU
+    sublane/lane tile along `dim` (e.g. 2880 / 8 = 360). XLA's `AllReduceFolder` cannot fold the boundary
+    `all-reduce` + `dynamic-slice` into a `reduce-scatter`, and SparseCore offloading rewrites a minor/sublane-dimension
+    `reduce-scatter` back into `all-reduce` + `dynamic-slice`. Laying out the cotangent with `dim` major-most makes
+    each FSDP shard a contiguous untiled slice so XLA emits a direct `reduce-scatter`.
+  - Pinned to SparseCore `sparse_core_id` (`moe_pin_sparse_core_*` FSDP all-gathers), for tile-aligned weights. Both
+    collectives run on that SparseCore; pinning only the boundary reshard would leave the gradient reduction outside
+    the SparseCore region.
   """
-  return jax.lax.all_gather(w, fsdp_axes, axis=dim, tiled=True, **_fsdp_all_gather_to_reduced_kw(w, fsdp_axes))
+  return _fsdp_all_gather_rs_fwd(w, fsdp_axes, dim, sparse_core_id)[0]
 
 
-def _fsdp_all_gather_major_rs_fwd(w: jax.Array, fsdp_axes: str | tuple[str, ...], dim: int):
-  """Forward pass for `_fsdp_all_gather_major_rs`."""
-  return jax.lax.all_gather(w, fsdp_axes, axis=dim, tiled=True, **_fsdp_all_gather_to_reduced_kw(w, fsdp_axes)), None
+def _fsdp_all_gather_rs_fwd(w: jax.Array, fsdp_axes: str | tuple[str, ...], dim: int, sparse_core_id: int | None):
+  """Forward pass for `_fsdp_all_gather_rs`."""
+  kw = _fsdp_all_gather_to_reduced_kw(w, fsdp_axes)
+  gather = _on_sparse_core(lambda x: jax.lax.all_gather(x, fsdp_axes, axis=dim, tiled=True, **kw), sparse_core_id)
+  return gather(w), None
 
 
-def _fsdp_all_gather_major_rs_bwd(fsdp_axes: str | tuple[str, ...], dim: int, _, g: jax.Array):
-  """Backward pass for `_fsdp_all_gather_major_rs`: major-most layout constraint + `psum_scatter`."""
+def _fsdp_all_gather_rs_bwd(fsdp_axes: str | tuple[str, ...], dim: int, sparse_core_id: int | None, _, g: jax.Array):
+  """Backward pass for `_fsdp_all_gather_rs`: `psum_scatter`, with `dim` laid out major-most when unpinned."""
   dim = dim % g.ndim
-  g = with_layout_constraint(g, Layout((dim,) + tuple(i for i in range(g.ndim) if i != dim)))
-  return (jax.lax.psum_scatter(g, fsdp_axes, scatter_dimension=dim, tiled=True),)
+  if sparse_core_id is None:
+    g = with_layout_constraint(g, Layout((dim,) + tuple(i for i in range(g.ndim) if i != dim)))
+  scatter = _on_sparse_core(
+      lambda x: jax.lax.psum_scatter(x, fsdp_axes, scatter_dimension=dim, tiled=True), sparse_core_id
+  )
+  return (scatter(g),)
 
 
-_fsdp_all_gather_major_rs.defvjp(_fsdp_all_gather_major_rs_fwd, _fsdp_all_gather_major_rs_bwd)
+_fsdp_all_gather_rs.defvjp(_fsdp_all_gather_rs_fwd, _fsdp_all_gather_rs_bwd)
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(1, 2, 3, 4))
@@ -8855,19 +8879,21 @@ class RoutedMoE(nnx.Module):
         return pspec
       return P(*pspec, unreduced=pspec.unreduced, reduced=reduced, unreduced_kind=pspec.unreduced_kind)
 
-    # FSDP all-gather inside the shard_map with a major-most backward reduce-scatter (`_fsdp_all_gather_major_rs`).
-    # The (8, 128) tile reasoning below is TPU-specific, so other backends keep the boundary all-gather. The other
-    # exclusions are paths that already own the expert-weight FSDP all-gather (QWAG, the two-stage and the
-    # SparseCore-pinned gathers) or whose `check_vma` kernels take their varying type from the boundary gather.
-    # Weight layouts (`shard_exp_on_fsdp`, `use_2d_fsdp_sharding`, `moe_flat_fsdp_weights`, `moe_wo_fsdp_on_mlp`) are
-    # not listed: the FSDP dimension is derived from `wi_kernel_axes` / `wo_kernel_axes` below.
+    # FSDP all-gather inside the shard_map with an explicit backward reduce-scatter (`_fsdp_all_gather_rs`): unpinned, for
+    # weights whose per-shard FSDP slice is not TPU-tile aligned; pinned to a SparseCore with the FSDP all-gathers, for
+    # tile-aligned weights. The (8, 128) tile reasoning below is TPU-specific, so other backends keep the boundary
+    # all-gather. The other exclusions are paths that already own the expert-weight FSDP all-gather (quantized weight
+    # all-gather, the two-stage, and the forward-only SparseCore-pinned gathers) or whose `shard_map` varying-manual-axes
+    # kernels take their varying type from the boundary gather. Weight layouts (`shard_exp_on_fsdp`, `use_2d_fsdp_sharding`,
+    # `moe_flat_fsdp_weights`, `moe_wo_fsdp_on_mlp`) are not listed: the FSDP dimension is derived from
+    # `wi_kernel_axes` / `wo_kernel_axes` below.
+    pin_fsdp_sparse_core = self.config.moe_pin_sparse_core_all_gathers or self.config.moe_pin_sparse_core_fsdp_all_gathers
     use_fsdp_grad_reduce_scatter = (
         self.config.moe_fsdp_grad_reduce_scatter
         and self.config.hardware == "tpu"
         and not weight_gather
         and not self.config.moe_fsdp_use_two_stage_all_gather
-        and not self.config.moe_pin_sparse_core_all_gathers
-        and not self.config.moe_pin_sparse_core_fsdp_all_gathers
+        and not (pin_fsdp_sparse_core and self.config.moe_pin_sparse_core_fsdp_all_gathers_fwd_only)
         and not (self.config.check_vma and (self.config.megablox or self.config.use_tokamax_gmm))
     )
 
@@ -8875,7 +8901,7 @@ class RoutedMoE(nnx.Module):
       return tuple(a for a in mesh_axes_for_dim(entry) if self.mesh.shape.get(a, 1) > 1)
 
     def _maybe_in_shard_map_fsdp_spec(w, pspec, kernel_axes):
-      """Returns `(in_spec, (gather_axes, fsdp_dim))` to all-gather `w` inside the shard_map, else `(pspec, None)`."""
+      """Returns `(in_spec, args)` for `_fsdp_all_gather_rs(w, *args)` inside the shard_map, else `(pspec, None)`."""
       if (
           not use_fsdp_grad_reduce_scatter
           or not isinstance(w, jax.Array)
@@ -8916,28 +8942,31 @@ class RoutedMoE(nnx.Module):
       gather_size = math.prod(self.mesh.shape[a] for a in gather_axes)
       if w.shape[fsdp_dim] % gather_size != 0:
         return pspec, None
-      # `Layout((fsdp_dim, 0, 3 - fsdp_dim))` places dim 0 in the 8-sublane slot and `3 - fsdp_dim` in the 128-lane
-      # slot; smaller local dimensions cannot form a full (8, 128) TPU tile and XLA rewrites the reduce-scatter back
-      # into an all-reduce + slice.
+      # The unpinned backward's `Layout((fsdp_dim, 0, 3 - fsdp_dim))` places dim 0 in the 8-sublane slot and
+      # `3 - fsdp_dim` in the 128-lane slot; smaller local dimensions cannot form a full (8, 128) TPU tile and XLA
+      # rewrites the reduce-scatter back into an all-reduce + slice.
       sublane_shards = math.prod(self.mesh.shape[a] for a in _active_mesh_axes(padded_pspec[0]))
       minor_dim = 3 - fsdp_dim
       minor_shards = math.prod(self.mesh.shape[a] for a in _active_mesh_axes(padded_pspec[minor_dim]))
-      if w.shape[0] // sublane_shards < 8 or w.shape[minor_dim] // minor_shards < 128:
+      if not pin_fsdp_sparse_core and (w.shape[0] // sublane_shards < 8 or w.shape[minor_dim] // minor_shards < 128):
         return pspec, None
       # In the default `{2, 1, 0:T(8, 128)(2, 1)}` layout, dim 1 is sublane-tiled (`8 * (4 // itemsize)` alignment from
       # `(packing, 1)` sublane packing: 8 for float32, 16 for bfloat16/float16, 32 for 8-bit) and dim 2 is lane-tiled
       # (128-element alignment). When the per-shard slice already divides that tile, XLA's `AllReduceFolder` folds the
-      # boundary `all-reduce` + `dynamic-slice` natively without a major-most relayout.
+      # boundary `all-reduce` + `dynamic-slice` natively without a major-most relayout, so the unpinned path skips
+      # aligned weights. The SparseCore-pinned path takes only aligned weights, which need no relayout.
       sublane_align = 8 * max(1, 4 // jnp.dtype(w.dtype).itemsize)
       tile_align = 128 if fsdp_dim == 2 else sublane_align
-      if (w.shape[fsdp_dim] // gather_size) % tile_align == 0:
+      is_tile_aligned = (w.shape[fsdp_dim] // gather_size) % tile_align == 0
+      if is_tile_aligned != pin_fsdp_sparse_core:
         return pspec, None
       gather_entry = gather_axes[0] if len(gather_axes) == 1 else gather_axes
       sharded_parts = tuple(
           gather_entry if d == fsdp_dim else (None if not _active_mesh_axes(padded_pspec[d]) else padded_pspec[d])
           for d in range(3)
       )
-      return pspec.update(partitions=sharded_parts), (gather_entry, fsdp_dim)
+      sparse_core_id = self.config.moe_fsdp_all_gather_sparse_core_id if pin_fsdp_sparse_core else None
+      return pspec.update(partitions=sharded_parts), (gather_entry, fsdp_dim, sparse_core_id)
 
     use_transpose_wo_drhs = self.config.moe_transpose_wo_drhs and self.config.hardware != "cpu"
     wo_anchor_pspec = None
@@ -9105,15 +9134,15 @@ class RoutedMoE(nnx.Module):
       moe_qwag_weight_amax = args.moe_qwag_weight_amax
       wo_anchor = args.wo_anchor
       # The expert weights (w0/w1/wo) are all-gathered over FSDP once at this
-      # shard_map entry (either via the explicit `_fsdp_all_gather_major_rs` below
+      # shard_map entry (either via the explicit `_fsdp_all_gather_rs` below
       # when needed for backward reduce-scatter, or implicitly via the boundary
       # pspec) and reused across all chunks of the token-chunk pipeline below.
       if w0_fsdp_ag is not None:
-        w0 = _fsdp_all_gather_major_rs(w0, *w0_fsdp_ag)
+        w0 = _fsdp_all_gather_rs(w0, *w0_fsdp_ag)
       if w1_fsdp_ag is not None:
-        w1 = _fsdp_all_gather_major_rs(w1, *w1_fsdp_ag)
+        w1 = _fsdp_all_gather_rs(w1, *w1_fsdp_ag)
       if wo_fsdp_ag is not None:
-        wo = _fsdp_all_gather_major_rs(wo, *wo_fsdp_ag)
+        wo = _fsdp_all_gather_rs(wo, *wo_fsdp_ag)
       override_chunks = getattr(self, "num_moe_token_chunks", None)
       n_chunks = override_chunks if override_chunks is not None else self.config.num_moe_token_chunks
       if x.shape[1] == 1:
@@ -9705,9 +9734,18 @@ class RoutedMoE(nnx.Module):
       wo_anchor = None
     # Weights already all-gathered (typed `reduced`) by fsdp_prefetch skip the reshard, which would drop the type.
     if fp8_fake_quant_at_gather is None:
-      w0_kernel = w0_kernel if _reduced_axes(w0_kernel) else _fsdp_all_gather(w0_kernel, w0_in_pspec)
-      w1_kernel = w1_kernel if _reduced_axes(w1_kernel) else _fsdp_all_gather(w1_kernel, w1_in_pspec)
-      wo_kernel = wo_kernel if _reduced_axes(wo_kernel) else _fsdp_all_gather(wo_kernel, wo_in_pspec)
+
+      def _prepare_kernel(w, in_pspec, fsdp_ag):
+        if _reduced_axes(w):
+          return w
+        # Gathered inside the shard_map: keep the FSDP-sharded in_spec, outside any SparseCore-pinned reshard.
+        if fsdp_ag is not None:
+          return self._maybe_shard_with_pspec(w, in_pspec)
+        return _fsdp_all_gather(w, in_pspec)
+
+      w0_kernel = _prepare_kernel(w0_kernel, w0_in_pspec, w0_fsdp_ag)
+      w1_kernel = _prepare_kernel(w1_kernel, w1_in_pspec, w1_fsdp_ag)
+      wo_kernel = _prepare_kernel(wo_kernel, wo_in_pspec, wo_fsdp_ag)
       fp8_dequantize_after_gather = None
     else:
       # moe_fp8_fake_quant_hoist='gather8*': quantize on each FSDP shard with the hoisted absmax, all-gather 1-byte
@@ -9867,11 +9905,11 @@ class RoutedMoE(nnx.Module):
           moe_qwag_weight_amax_local,
       ):
         if w0_fsdp_ag is not None:
-          w0 = _fsdp_all_gather_major_rs(w0, *w0_fsdp_ag)
+          w0 = _fsdp_all_gather_rs(w0, *w0_fsdp_ag)
         if w1_fsdp_ag is not None:
-          w1 = _fsdp_all_gather_major_rs(w1, *w1_fsdp_ag)
+          w1 = _fsdp_all_gather_rs(w1, *w1_fsdp_ag)
         if wo_fsdp_ag is not None:
-          wo = _fsdp_all_gather_major_rs(wo, *wo_fsdp_ag)
+          wo = _fsdp_all_gather_rs(wo, *wo_fsdp_ag)
         num_ep = self.get_expert_parallelism_size()
         expert_shard_id = jax.lax.axis_index(self._expert_parallelism_name) if num_ep > 1 else 0
         x_v = x_val_local[0]

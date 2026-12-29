@@ -2737,10 +2737,12 @@ class MoEGeneral(BaseModel):
           " the TPU tile (dtype-scaled on dimension 1: 8 for float32, 16 for bfloat16/float16, 32 for 8-bit; 128 on"
           " dimension 2), all-gather the weight over FSDP inside the sparse_matmul shard_map and reduce-scatter its"
           " gradient with the FSDP dimension laid out major-most, instead of an all-reduce plus dynamic-slice of the"
-          " full gathered gradient. No effect on tile-aligned weights, on GPU/CPU, or when QWAG,"
-          " moe_fsdp_use_two_stage_all_gather, moe_pin_sparse_core_all_gathers or"
-          " moe_pin_sparse_core_fsdp_all_gathers own the FSDP all-gather. Set False to restore the all-gather at the"
-          " shard_map boundary."
+          " full gathered gradient. When moe_pin_sparse_core_all_gathers or moe_pin_sparse_core_fsdp_all_gathers pins"
+          " the FSDP all-gathers to a SparseCore (without moe_pin_sparse_core_fsdp_all_gathers_fwd_only), do this for"
+          " tile-aligned weights instead, with both the all-gather and the gradient reduce-scatter on that SparseCore."
+          " No effect on GPU/CPU, or when quantized weight all-gather, moe_fsdp_use_two_stage_all_gather or"
+          " forward-only SparseCore pinning"
+          " owns the FSDP all-gather. Set False to restore the all-gather at the shard_map boundary."
       ),
   )
   use_2d_fsdp_sharding: bool = Field(
