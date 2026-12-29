@@ -24,8 +24,8 @@ import jax
 import jax.numpy as jnp
 from maxtext.configs import pyconfig
 from maxtext.configs import types
-from maxtext.training_engine import maxtext_engine
 from maxtext.training_engine import micro_step_profiler
+from maxtext.training_engine import rl_engine
 from maxtext.utils import maxtext_utils
 import pytest
 from tests.utils.test_helpers import get_test_config_path
@@ -38,7 +38,7 @@ pytestmark = [pytest.mark.post_training]
 def _tiny_config(**overrides) -> pyconfig.HyperParameters:
   """MaxText config with a tiny model for testing."""
   argv = [
-      "maxtext_engine_profiling_test.py",
+      "rl_engine_profiling_test.py",
       get_test_config_path("base.yml"),
       "model_name=default",
       "run_name=engine_profiling_test",
@@ -71,9 +71,9 @@ class DummyPayload(datatypes.TrainerPayload):
   token_mask: Any = dataclasses.field(default_factory=lambda: jnp.ones((2, 2)))
 
 
-def _engine(cfg: pyconfig.HyperParameters, mesh: jax.sharding.Mesh) -> maxtext_engine.MaxTextTrainingEngine:
-  """Creates a `MaxTextTrainingEngine` with a dummy loss function for testing."""
-  engine = maxtext_engine.MaxTextTrainingEngine(cfg, mesh=mesh)
+def _engine(cfg: pyconfig.HyperParameters, mesh: jax.sharding.Mesh) -> rl_engine.RLTrainingEngine:
+  """Creates an `RLTrainingEngine` with a dummy loss function for testing."""
+  engine = rl_engine.RLTrainingEngine(cfg, mesh=mesh)
   return engine.with_loss_fn(
       lambda *args, **kwargs: (
           sft_utils.WeightedMetric(unreduced_sum=jnp.array(0.25), denominator=jnp.array(1.0)),
@@ -82,7 +82,7 @@ def _engine(cfg: pyconfig.HyperParameters, mesh: jax.sharding.Mesh) -> maxtext_e
   )
 
 
-class MaxTextTrainingEngineProfilingTest(absltest.TestCase):
+class RLTrainingEngineProfilingTest(absltest.TestCase):
   """Tests that the engine drives its profiler and labels its trace regions."""
 
   def setUp(self):

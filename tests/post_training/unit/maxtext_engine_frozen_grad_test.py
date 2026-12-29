@@ -57,6 +57,7 @@ from maxtext.configs import pyconfig
 from maxtext.models import models
 from maxtext.training_engine import maxtext_engine
 from maxtext.utils import maxtext_utils
+from maxtext.utils import model_creation_utils
 from tests.utils.test_helpers import get_test_config_path
 import numpy as np
 import pytest
@@ -381,7 +382,7 @@ def _train_moe_rig(stop=None) -> dict[str, Any]:
     )
     mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
     model = models.Transformer(config=cfg, mesh=mesh, quant=None, model_mode="train", rngs=nnx.Rngs(0))
-    with mock.patch.object(maxtext_engine.model_creation_utils, "from_pretrained", return_value=model):
+    with mock.patch.object(model_creation_utils, "from_pretrained", return_value=model):
       engine = maxtext_engine.MaxTextTrainingEngine(cfg, mesh=mesh)
     engine.compile(None)
     return _run(

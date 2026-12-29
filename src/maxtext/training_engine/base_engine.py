@@ -21,7 +21,7 @@ Defines the three-class training engine hierarchy:
   optimizer host offload, and a thin checkpointing seam.
 - `PreTrainingEngine` (`pretrain_engine.py`): pre-training specialization built on
   `BaseTrainingEngine`.
-- `RLTrainingEngine` (`rl_engine.py`, subclassed by `MaxTextTrainingEngine` in
+- `RLTrainingEngine` (`rl_engine.py`, aliased as `MaxTextTrainingEngine` in
   `maxtext_engine.py`): RL specialization conforming to
   `tunix.rl.train.AbstractTrainer`, owning `TunixMaxTextAdapter`,
   `with_gen_model_input_fn`, `MicroStepProfiler`,

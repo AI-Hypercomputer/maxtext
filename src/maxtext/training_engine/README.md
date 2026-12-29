@@ -71,7 +71,9 @@ python3 -m maxtext.training_engine.maxtext_engine_compile src/maxtext/configs/ba
 
 ```bash
 JAX_PLATFORMS=cpu python3 -m pytest tests/post_training/unit/maxtext_engine_*test.py \
+  tests/post_training/unit/rl_engine_*test.py \
   tests/post_training/integration/maxtext_engine_parity_test.py \
+  tests/post_training/integration/rl_engine_e2e_test.py \
   tests/post_training/unit/prepare_weight_sync_test.py \
   tests/post_training/unit/router_replay_engine_test.py
 ```
@@ -239,4 +241,4 @@ The engine's unit tests are in `tests/post_training/unit/` and run on CPU (integ
 | `tests/post_training/integration/maxtext_engine_parity_test.py` | numeric parity between `MaxTextTrainingEngine` and `pre_train/train.py`, including MoE load-balancing loss under gradient accumulation; the standalone script end to end; the Tunix path through Tunix's own builders and `TrainerWorker.per_token_logps` |
 | `maxtext_engine_frozen_grad_test.py` | `trainable_parameters_mask`: `fwd_bwd` has no weight-gradient matmul for a frozen kernel and returns zero for it, while the other gradients, the gradient norms and the trained weights stay bitwise those of computing it, under fsdp and under the deferred all-reduce; a stop on a trainable kernel is caught |
 | `prepare_weight_sync_test.py` | Raiden weight sync buffer purging and step metadata |
-| `maxtext_engine_{constructor,data_parallel,xaot,packing,profiling}_test.py`, `router_replay_engine_test.py` | construction, data parallelism and `cast_grads_after_all_reduce` (deferred cast leaving all-reduced gradients uncast until accumulation), ahead-of-time compilation (including Qwen3.5 compile parity with the live engine), memory report against real XLA compiles (including optimizer offload), sequence packing, profiling, router replay |
+| `maxtext_engine_{data_parallel,xaot}_test.py`, `rl_engine_{packing,profiling}_test.py`, `router_replay_engine_test.py` | data parallelism and `cast_grads_after_all_reduce` (deferred cast leaving all-reduced gradients uncast until accumulation), ahead-of-time compilation (including Qwen3.5 compile parity with the live engine), memory report against real XLA compiles (including optimizer offload), sequence packing, profiling, router replay |

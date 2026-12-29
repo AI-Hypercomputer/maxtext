@@ -33,6 +33,7 @@ from maxtext.configs import pyconfig
 from maxtext.models import models
 from maxtext.training_engine import maxtext_engine
 from maxtext.utils import maxtext_utils
+from maxtext.utils import model_creation_utils
 from tests.utils.test_helpers import get_test_config_path
 import pytest
 
@@ -130,7 +131,7 @@ class RouterReplayEngineTest(unittest.TestCase):
     """
     real_model = models.Transformer(config=cfg, mesh=mesh, quant=None, model_mode="train", rngs=nnx.Rngs(42))
     with mock.patch.object(
-        maxtext_engine.model_creation_utils,
+        model_creation_utils,
         "from_pretrained",
         return_value=real_model,
     ):

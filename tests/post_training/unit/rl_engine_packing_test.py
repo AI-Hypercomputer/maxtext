@@ -30,7 +30,7 @@ These tests pin that contract layer by layer, innermost first:
 * ``PackedVersusUnpackedLogpsTest`` -- the numerical consequence, through a real
   (tiny, randomly initialized) MaxText Transformer.
 * ``PackedVersusUnpackedGradientsTest`` -- the same property one layer out,
-  through ``MaxTextTrainingEngine.fwd_bwd`` driving tunix's real
+  through ``RLTrainingEngine.fwd_bwd`` driving tunix's real
   ``grpo_loss_fn``. The forward test above cannot see anything the loss
   aggregation, the accumulator denominator or the static/dynamic batch split get
   wrong, and those are the parts a packed batch reaches only via the engine.
@@ -75,7 +75,7 @@ from maxtext.integration.tunix import tunix_adapter as tunix_adapter_module
 from maxtext.integration.tunix.tunix_adapter import TunixMaxTextAdapter
 from maxtext.models import models
 from maxtext.training_engine import engine_kernels
-from maxtext.training_engine import maxtext_engine
+from maxtext.training_engine import rl_engine
 from maxtext.utils import maxtext_utils
 from tests.utils.test_helpers import get_test_config_path
 
@@ -239,7 +239,7 @@ class PackedVersusUnpackedLogpsTest(unittest.TestCase):
     os.environ["NEW_MODEL_DESIGN"] = "1"
     os.environ["SKIP_JAX_PRECOMPILE"] = "1"
 
-    cfg = _tiny_cfg(_PACKED_LEN, "maxtext_engine_packing_test")
+    cfg = _tiny_cfg(_PACKED_LEN, "rl_engine_packing_test")
     mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
     base = models.Transformer(config=cfg, mesh=mesh, quant=None, model_mode="train", rngs=nnx.Rngs(0))
 
@@ -512,7 +512,7 @@ def _grpo_model_input(algo_config):
 
 
 def _engine(cfg, mesh, algo_config):
-  engine = maxtext_engine.MaxTextTrainingEngine(
+  engine = rl_engine.RLTrainingEngine(
       cfg,
       mesh=mesh,
       # grpo_loss_fn calls the model with tunix's signature, so the adapter is

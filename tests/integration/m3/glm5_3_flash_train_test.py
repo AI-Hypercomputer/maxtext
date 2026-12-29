@@ -37,6 +37,7 @@ from maxtext.m3.models.glm5_3_flash import glm5_config
 from maxtext.m3.models.glm5_3_flash import glm5_flops
 from maxtext.m3.models.glm5_3_flash import glm5_train
 from maxtext.m3.models.glm5_3_flash import modeling_glm5_3_flash
+from maxtext.training_engine import engine_kernels
 from maxtext.utils import maxtext_utils
 from tests.utils import glm5_test_utils
 import numpy as np
@@ -556,14 +557,11 @@ class Glm5TrainTest(absltest.TestCase):
         "decoder_segment_ids": jnp.ones((1, seq_len), dtype=jnp.int32),
     }
 
-    # Verify maxtext_engine normalization integration
-    if HAS_TUNIX:
-      initial_loss, initial_aux = modeling_glm5_3_flash.compute_glm5_loss(model, is_train=True, **batch)
-      normalized = maxtext_engine._normalize_loss_output(  # pylint: disable=protected-access
-          (initial_loss, initial_aux), has_aux=True
-      )
-      self.assertIn("ce_loss", normalized.aux_metrics)
-      self.assertIn("moe_lb_loss", normalized.aux_metrics)
+    # Verify training_engine loss normalization integration
+    initial_loss, initial_aux = modeling_glm5_3_flash.compute_glm5_loss(model, is_train=True, **batch)
+    normalized = engine_kernels.normalize_loss_output((initial_loss, initial_aux), has_aux=True)
+    self.assertIn("ce_loss", normalized.aux_metrics)
+    self.assertIn("moe_lb_loss", normalized.aux_metrics)
 
     @nnx.jit
     def step_fn(m: Any, opt: Any, b: dict[str, Any]):
@@ -801,8 +799,6 @@ class Glm5TrainTest(absltest.TestCase):
     # Ensure no residual tensor saved has last dimension equal to vocab_size
     self.assertNotIn(f", {cfg.vocab_size})", out_str)
 
-  @pytest.mark.post_training
-  @unittest.skipUnless(HAS_TUNIX, "tunix not available")
   def test_configure_glm5_engine_integration(self):
     """Verifies configure_glm5_engine attaches glm5_engine_loss_fn with has_aux=True and no gen_input_fn."""
 
@@ -857,9 +853,7 @@ class Glm5TrainTest(absltest.TestCase):
 
     # is_train=True
     primary_loss, aux = dummy_engine.loss_fn(model, cfg, sample_batch, None, None, is_train=True)
-    normalized = maxtext_engine._normalize_loss_output(  # pylint: disable=protected-access
-        (primary_loss, aux), has_aux=True
-    )
+    normalized = engine_kernels.normalize_loss_output((primary_loss, aux), has_aux=True)
     expected_total_loss, _ = modeling_glm5_3_flash.glm5_loss_fn(
         model,
         inputs=sample_batch["inputs"],
@@ -879,9 +873,7 @@ class Glm5TrainTest(absltest.TestCase):
 
     # is_train=False
     primary_loss_eval, aux_eval = dummy_engine.loss_fn(model, cfg, sample_batch, None, None, is_train=False)
-    normalized_eval = maxtext_engine._normalize_loss_output(  # pylint: disable=protected-access
-        (primary_loss_eval, aux_eval), has_aux=True
-    )
+    normalized_eval = engine_kernels.normalize_loss_output((primary_loss_eval, aux_eval), has_aux=True)
     expected_eval_loss, expected_eval_aux = modeling_glm5_3_flash.glm5_loss_fn(
         model,
         inputs=sample_batch["inputs"],

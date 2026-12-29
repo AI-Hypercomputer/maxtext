@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Drives MaxTextTrainingEngine with Tunix's real GRPO loss, end to end.
+"""Drives RLTrainingEngine with Tunix's real GRPO loss, end to end.
 
 Every other engine test uses a hand-written loss. This one uses
 `tunix.rl.algo.algo_core.grpo_loss_fn` itself, on a real `TrainExample`, against real Qwen3-0.6B
@@ -36,8 +36,8 @@ import numpy as np
 import pytest
 
 from maxtext.configs import pyconfig
-from maxtext.training_engine import maxtext_engine
 from maxtext.training_engine import metrics as metrics_module
+from maxtext.training_engine import rl_engine
 from maxtext.utils import maxtext_utils
 from tests.utils.test_helpers import get_test_config_path
 
@@ -67,10 +67,10 @@ def _config(**overrides) -> pyconfig.HyperParameters:
   the model up in HF_MODEL_CONFIGS, which has no 'default' entry.
   """
   argv = [
-      "maxtext_engine_grpo_loss_test.py",
+      "rl_engine_grpo_loss_test.py",
       get_test_config_path("base.yml"),
       "model_name=qwen3-0.6b",
-      "run_name=maxtext_engine_grpo_loss_test",
+      "run_name=rl_engine_grpo_loss_test",
       # load_parameters_path requires enable_checkpointing=True; the config validator
       # rejects the combination outright otherwise.
       "enable_checkpointing=True",
@@ -208,7 +208,7 @@ def _mean(metric) -> float:
   return float(np.mean(np.asarray(metric.compute())))
 
 
-class MaxTextEngineGrpoLossTest(absltest.TestCase):
+class RLEngineGrpoLossTest(absltest.TestCase):
   """The engine driven by Tunix's own GRPO loss, not a stand-in."""
 
   def test_grpo_loss_drives_a_training_step(self):
@@ -223,7 +223,7 @@ class MaxTextEngineGrpoLossTest(absltest.TestCase):
       cfg = _config(micro_batch_size_to_train_on=batch)
     algo_config = _GrpoConfig()
 
-    engine = maxtext_engine.MaxTextTrainingEngine(
+    engine = rl_engine.RLTrainingEngine(
         cfg,
         mesh=mesh,
         # grpo_loss_fn calls the model with Tunix's signature, so the adapter wrap is
@@ -255,7 +255,7 @@ class MaxTextEngineGrpoLossTest(absltest.TestCase):
 
     # Half two, asserted separately: the step is only meaningful if its metrics survived.
     buf = engine.get_metrics(clear_cache=True)
-    self.assertNotEqual(buf.id, maxtext_engine.EMPTY_METRICS_BUFFER_ID)
+    self.assertNotEqual(buf.id, rl_engine.EMPTY_METRICS_BUFFER_ID)
     self.assertIn("loss", buf.weighted_metrics)
 
     loss = float(jnp.asarray(buf.weighted_metrics["loss"].compute()).reshape(-1)[0])
@@ -278,7 +278,7 @@ class MaxTextEngineGrpoLossTest(absltest.TestCase):
     """`eval_step` against the real GRPO loss."""
     cfg = _config()
     mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
-    engine = maxtext_engine.MaxTextTrainingEngine(
+    engine = rl_engine.RLTrainingEngine(
         cfg,
         mesh=mesh,
         # grpo_loss_fn calls the model with Tunix's signature, so the adapter wrap is needed

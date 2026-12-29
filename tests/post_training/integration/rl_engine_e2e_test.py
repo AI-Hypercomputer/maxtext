@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""End-to-end MaxText training engine test."""
+"""End-to-end RLTrainingEngine test."""
 
 from collections.abc import Iterator
 import dataclasses
@@ -26,16 +26,19 @@ from flax import struct
 import jax
 import jax.numpy as jnp
 from maxtext.configs import pyconfig
+from maxtext.training_engine import checkpointing
 from maxtext.training_engine import engine_types
-from maxtext.training_engine import maxtext_engine
+from maxtext.training_engine import rl_engine
 from maxtext.utils import maxtext_utils
+from maxtext.utils import model_creation_utils
+from maxtext.utils import train_utils
 from tests.utils.test_helpers import get_test_config_path
 import optax
 import pytest
 from tunix.rl.common import datatypes
 from tunix.sft import utils as sft_utils
 
-# training_engine imports tunix, so these tests need the post-training dependency bundle.
+# rl_engine imports tunix, so these tests need the post-training dependency bundle.
 # The engine's default staging transport is Raiden, whose synchronizer ships with the
 # RL tunix build and not with stock tunix. Probe once, the same way the engine does, so
 # this loop exercises the real staging path where Raiden exists and the documented
@@ -66,11 +69,11 @@ class DummyPayload(datatypes.TrainerPayload):
 
 
 class TrainingLoopRunner:
-  """Drives an end-to-end training loop across MaxTextTrainingEngine APIs."""
+  """Drives an end-to-end training loop across RLTrainingEngine APIs."""
 
   def __init__(
       self,
-      trainer_instance: maxtext_engine.MaxTextTrainingEngine,
+      trainer_instance: rl_engine.RLTrainingEngine,
       microbatches_per_minibatch: int = 2,
       checkpoint_interval: int = 2,
       eval_interval: int = 2,
@@ -123,8 +126,8 @@ class TrainingLoopRunner:
     return history
 
 
-class MaxTextTrainingEngineE2ETest(absltest.TestCase):
-  """End-to-end MaxText training engine test."""
+class RLTrainingEngineE2ETest(absltest.TestCase):
+  """End-to-end RLTrainingEngine test."""
 
   def setup_config(self):
     """Sets up a MaxText config via pyconfig.initialize."""
@@ -153,9 +156,9 @@ class MaxTextTrainingEngineE2ETest(absltest.TestCase):
     }
     return pyconfig.initialize([None, get_test_config_path()], **overrides)
 
-  @mock.patch.object(maxtext_engine.train_utils, "create_training_optimizer")
-  @mock.patch.object(maxtext_engine.checkpointing, "CheckpointManager")
-  @mock.patch.object(maxtext_engine.model_creation_utils, "from_pretrained")
+  @mock.patch.object(train_utils, "create_training_optimizer")
+  @mock.patch.object(checkpointing, "CheckpointManager")
+  @mock.patch.object(model_creation_utils, "from_pretrained")
   def test_e2e_training_loop_exercises_all_trainer_apis(self, mock_from_pretrained, mock_ckpt_mgr, mock_create_opt):
     mock_config = self.setup_config()
     dummy_mesh = jax.sharding.Mesh(maxtext_utils.create_device_mesh(mock_config), mock_config.mesh_axes)
@@ -174,7 +177,7 @@ class MaxTextTrainingEngineE2ETest(absltest.TestCase):
     mock_ckpt_mgr_inst.restore_checkpoint.return_value = (None, None)
     mock_ckpt_mgr.return_value = mock_ckpt_mgr_inst
 
-    trainer_instance = maxtext_engine.MaxTextTrainingEngine(mock_config)
+    trainer_instance = rl_engine.RLTrainingEngine(mock_config)
 
     trainer_instance.with_loss_fn(
         lambda *args, **kwargs: (

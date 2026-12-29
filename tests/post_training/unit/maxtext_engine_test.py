@@ -53,6 +53,8 @@ from maxtext.training_engine import pretrain_engine
 from maxtext.training_engine import rl_engine
 from maxtext.utils import max_utils
 from maxtext.utils import maxtext_utils
+from maxtext.utils import model_creation_utils
+from maxtext.utils import train_utils
 from tests.utils.test_helpers import get_test_config_path
 import numpy as np
 import optax
@@ -251,7 +253,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     # GradientTransformation; the engine wraps it in an nnx.Optimizer itself. Returning
     # an already-wrapped nnx.Optimizer here would make the engine wrap it twice.
     patcher = mock.patch.object(
-        maxtext_engine.train_utils,
+        train_utils,
         "create_training_optimizer",
         return_value=(lambda step: jnp.array(0.001), optax.sgd(0.01)),
     )
@@ -263,7 +265,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     # returning, so the mesh it hands back is never None. (It returns a bare model
     # only when the caller supplies a mesh, which no test here does.)
     from_pretrained_patcher = mock.patch.object(
-        maxtext_engine.model_creation_utils,
+        model_creation_utils,
         "from_pretrained",
         return_value=(dummy_model, dummy_mesh),
     )
@@ -335,10 +337,21 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, r"Model builder must provide or derive a device mesh\."):
       maxtext_engine.MaxTextTrainingEngine(self.mock_config)
 
+  def test_adapter_wrap_requires_pad_id_and_mesh(self):
+    """Without a pad id the adapter silently corrupts log-probs, so it must be enforced."""
+    mesh = jax.sharding.Mesh(
+        maxtext_utils.create_device_mesh(self.mock_config),
+        self.mock_config.mesh_axes,
+    )
+    with self.assertRaisesRegex(ValueError, "tokenizer_pad_id"):
+      rl_engine.RLTrainingEngine(self.mock_config, mesh=mesh, wrap_with_tunix_adapter=True)
+    with self.assertRaisesRegex(ValueError, "mesh"):
+      rl_engine.RLTrainingEngine(self.mock_config, mesh=None, wrap_with_tunix_adapter=True, tokenizer_pad_id=0)
+
   def test_max_text_trainer_instantiation_with_pyconfig(self):
     self.assertTrue(issubclass(rl_engine.RLTrainingEngine, base_engine.BaseTrainingEngine))
     self.assertTrue(issubclass(pretrain_engine.PreTrainingEngine, base_engine.BaseTrainingEngine))
-    self.assertTrue(issubclass(maxtext_engine.MaxTextTrainingEngine, rl_engine.RLTrainingEngine))
+    self.assertIs(maxtext_engine.MaxTextTrainingEngine, rl_engine.RLTrainingEngine)
     unimplemented_stubs = {"from_configs"}
     implemented_on_base = {
         "model",
@@ -362,36 +375,46 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
         "restore_checkpoint",
     }
     writable_base_props = {"model", "optimizer", "state", "train_step"}
-    for parent_cls in (base_engine.BaseTrainingEngine, rl_engine.RLTrainingEngine):
-      for name, member in parent_cls.__dict__.items():
-        if name.startswith("_") or name in unimplemented_stubs:
-          continue
-        if parent_cls is base_engine.BaseTrainingEngine and name in implemented_on_base:
-          self.assertNotIn(
-              name,
-              maxtext_engine.MaxTextTrainingEngine.__dict__,
-              msg=f"MaxTextTrainingEngine should inherit BaseTrainingEngine.{name}",
-          )
-          if isinstance(member, property):
-            self.assertEqual(member.fset is not None, name in writable_base_props, msg=name)
-          continue
-        self.assertIn(
+    for name, member in base_engine.BaseTrainingEngine.__dict__.items():
+      if name.startswith("_") or name in unimplemented_stubs:
+        continue
+      if name in implemented_on_base:
+        self.assertNotIn(
             name,
-            maxtext_engine.MaxTextTrainingEngine.__dict__,
-            msg=f"MaxTextTrainingEngine must override {parent_cls.__name__}.{name}",
+            rl_engine.RLTrainingEngine.__dict__,
+            msg=f"RLTrainingEngine should inherit BaseTrainingEngine.{name}",
         )
-        child_member = maxtext_engine.MaxTextTrainingEngine.__dict__[name]
         if isinstance(member, property):
-          self.assertIsInstance(child_member, property, msg=name)
-          self.assertEqual(member.fset is not None, child_member.fset is not None, msg=name)
-        elif callable(getattr(parent_cls, name)):
-          parent_sig = inspect.signature(getattr(parent_cls, name))
-          child_sig = inspect.signature(getattr(maxtext_engine.MaxTextTrainingEngine, name))
-          self.assertEqual(
-              [(p.name, p.kind, p.default) for p in parent_sig.parameters.values()],
-              [(p.name, p.kind, p.default) for p in child_sig.parameters.values()],
-              msg=f"Signature drift for {parent_cls.__name__}.{name}",
-          )
+          self.assertEqual(member.fset is not None, name in writable_base_props, msg=name)
+        continue
+      self.assertIn(
+          name,
+          rl_engine.RLTrainingEngine.__dict__,
+          msg=f"RLTrainingEngine must override BaseTrainingEngine.{name}",
+      )
+      child_member = rl_engine.RLTrainingEngine.__dict__[name]
+      if isinstance(member, property):
+        self.assertIsInstance(child_member, property, msg=name)
+        self.assertEqual(member.fset is not None, child_member.fset is not None, msg=name)
+      elif callable(getattr(base_engine.BaseTrainingEngine, name)):
+        parent_sig = inspect.signature(getattr(base_engine.BaseTrainingEngine, name))
+        child_sig = inspect.signature(getattr(rl_engine.RLTrainingEngine, name))
+        self.assertEqual(
+            [(p.name, p.kind, p.default) for p in parent_sig.parameters.values()],
+            [(p.name, p.kind, p.default) for p in child_sig.parameters.values()],
+            msg=f"Signature drift for BaseTrainingEngine.{name}",
+        )
+    for name in (
+        "with_gen_model_input_fn",
+        "record_metrics",
+        "get_metrics",
+        "set_target_state",
+        "set_target_metadata",
+        "set_rollout_mesh_shapes",
+        "prepare_weight_sync",
+        "release_weight_sync",
+    ):
+      self.assertIn(name, rl_engine.RLTrainingEngine.__dict__, msg=f"RLTrainingEngine must define {name}")
     for name in maxtext_engine_compile.AbstractMaxTextEngine.__dict__:
       if name.startswith("_") or not hasattr(base_engine.BaseTrainingEngine, name):
         continue
@@ -524,7 +547,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     base_opt = optax.sgd(0.1)
     tx = optimizers.apply_trainable_parameters_mask(base_opt, config)
 
-    with mock.patch.object(maxtext_engine.train_utils, "create_training_optimizer", return_value=(lambda s: 0.1, tx)):
+    with mock.patch.object(train_utils, "create_training_optimizer", return_value=(lambda s: 0.1, tx)):
       t = maxtext_engine.MaxTextTrainingEngine(config)
 
       t.with_loss_fn(
@@ -3104,7 +3127,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
       self.assertFalse(engine_types.is_plain_weighted_metric(non_instance))
 
     with self.assertRaisesRegex(TypeError, "Unsupported return type"):
-      maxtext_engine._normalize_loss_output(named_tuple_metric, has_aux=False)
+      rl_engine._normalize_loss_output(named_tuple_metric, has_aux=False)
 
     # Standalone custom dataclasses (not inheriting from WeightedMetric) are
     # valid weighted metrics but must NOT be classified as plain (they stack along axis 0).
@@ -3219,7 +3242,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
             "scalar": jnp.array(1.25),
         },
     )
-    normalized = maxtext_engine._normalize_loss_output(loss_out, has_aux=False)
+    normalized = rl_engine._normalize_loss_output(loss_out, has_aux=False)
     self.assertIsInstance(normalized, sft_utils.LossOutput)
     self.assertIs(type(normalized.primary_loss), sft_utils.WeightedMetric)
     self.assertEqual(normalized.primary_loss.eps, 1e-4)
@@ -3234,12 +3257,12 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     np.testing.assert_allclose(normalized.aux_metrics["scalar"], 1.25)
 
     # Bare and 2-tuple returns preserve subclasses and convert plain engine_types.WeightedMetric.
-    bare_sub = maxtext_engine._normalize_loss_output(sub_mt, has_aux=False)
+    bare_sub = rl_engine._normalize_loss_output(sub_mt, has_aux=False)
     self.assertIs(bare_sub.primary_loss, sub_mt)
-    tuple_out = maxtext_engine._normalize_loss_output((plain_mt, {"aux_mt": plain_mt}), has_aux=True)
+    tuple_out = rl_engine._normalize_loss_output((plain_mt, {"aux_mt": plain_mt}), has_aux=True)
     self.assertIs(type(tuple_out.primary_loss), sft_utils.WeightedMetric)
     self.assertIs(type(tuple_out.aux_metrics["aux_mt"]), sft_utils.WeightedMetric)
-    tuple_no_aux = maxtext_engine._normalize_loss_output((plain_mt, {"aux_mt": plain_mt}), has_aux=False)
+    tuple_no_aux = rl_engine._normalize_loss_output((plain_mt, {"aux_mt": plain_mt}), has_aux=False)
     self.assertEqual(tuple_no_aux.aux_metrics, {})
 
   def test_engine_step_and_eval_with_engine_types_weighted_metric(self):
@@ -3256,9 +3279,9 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
             skip_step_interval=6,
             skip_step_scaling_factor=6.0,
         )
-        real_tx = maxtext_engine.optimizers.get_optimizer(cfg, lambda step: jnp.array(0.01))
+        real_tx = optimizers.get_optimizer(cfg, lambda step: jnp.array(0.01))
         with mock.patch.object(
-            maxtext_engine.train_utils,
+            train_utils,
             "create_training_optimizer",
             return_value=(lambda step: jnp.array(0.01), real_tx),
         ):
@@ -4226,7 +4249,7 @@ for mod in (
         "indexer_loss": jnp.array(0.25),
         "mtp_loss": None,
     }
-    loss = maxtext_engine._normalize_loss_output((jnp.array(0.0), aux), has_aux=False).primary_loss
+    loss = rl_engine._normalize_loss_output((jnp.array(0.0), aux), has_aux=False).primary_loss
     np.testing.assert_allclose(np.asarray(loss.unreduced_sum), 10.0 + (0.5 + 0.25) * 4.0)
     np.testing.assert_allclose(np.asarray(loss.denominator), 4.0)
 
@@ -4240,21 +4263,21 @@ for mod in (
         "mtp_loss": jnp.array(0.1, jnp.bfloat16),
     }
     expected_aux = sum(float(jnp.asarray(bf16_aux[k], jnp.float32)) for k in ("moe_lb_loss", "indexer_loss", "mtp_loss"))
-    bf16_loss = maxtext_engine._normalize_loss_output((jnp.array(0.0), bf16_aux), has_aux=False).primary_loss
+    bf16_loss = rl_engine._normalize_loss_output((jnp.array(0.0), bf16_aux), has_aux=False).primary_loss
     self.assertEqual(bf16_loss.unreduced_sum.dtype, jnp.float32)
     np.testing.assert_allclose(np.asarray(bf16_loss.unreduced_sum), 10.0 + expected_aux * 65537.0, rtol=1e-6)
     self.assertEqual(bf16_loss.denominator.dtype, jnp.int32)
     self.assertEqual(int(bf16_loss.denominator), 65537)
 
     # Without aux losses the numerator is the cross-entropy sum alone.
-    plain = maxtext_engine._normalize_loss_output(
+    plain = rl_engine._normalize_loss_output(
         (jnp.array(0.0), {"xent_sum": jnp.array(10.0), "total_weights": jnp.array(4.0)}), has_aux=False
     ).primary_loss
     np.testing.assert_allclose(np.asarray(plain.unreduced_sum), 10.0)
 
     # CausalLM models emit an already-weighted `aux["aux_loss"]`; use it instead of summing
     # unweighted `moe_lb_loss` / `mtp_loss` / `indexer_loss` metrics with weight 1.0.
-    weighted_causal = maxtext_engine._normalize_loss_output(
+    weighted_causal = rl_engine._normalize_loss_output(
         (
             jnp.array(0.0, jnp.float32),
             {
@@ -4269,7 +4292,7 @@ for mod in (
         has_aux=True,
     ).primary_loss
     np.testing.assert_allclose(np.asarray(weighted_causal.unreduced_sum), 12.0 + 0.25 * 4.0, rtol=1e-6)
-    zero_causal = maxtext_engine._normalize_loss_output(
+    zero_causal = rl_engine._normalize_loss_output(
         (
             jnp.array(0.0, jnp.float32),
             {
@@ -4511,7 +4534,7 @@ for mod in (
       seen_shardings.append(result)
       return result
 
-    orig_jit = maxtext_engine.jax.jit
+    orig_jit = jax.jit
     jit_kwargs_seen: list[dict[str, Any]] = []
 
     def recording_jit(jit_fn, **jit_kwargs):
@@ -4529,7 +4552,7 @@ for mod in (
             "_fwd_only_data_shardings",
             side_effect=recording_fwd_only_shardings,
         ),
-        mock.patch.object(maxtext_engine.jax, "jit", side_effect=recording_jit),
+        mock.patch.object(jax, "jit", side_effect=recording_jit),
     ):
       tokens, prompt, mask, scaled = t.fwd_only(
           ScoringPayload(
@@ -4622,7 +4645,7 @@ for mod in (
 
     t.with_fwd_only_fn(scorer)
 
-    orig_jit = maxtext_engine.jax.jit
+    orig_jit = jax.jit
     jit_kwargs_seen: list[dict[str, Any]] = []
     jit_fn_names: list[str] = []
 
@@ -4631,7 +4654,7 @@ for mod in (
       jit_fn_names.append(getattr(fn, "__name__", ""))
       return orig_jit(fn, **jit_kwargs)
 
-    with mock.patch.object(maxtext_engine.jax, "jit", side_effect=recording_jit):
+    with mock.patch.object(jax, "jit", side_effect=recording_jit):
       out1 = t.fwd_only(DummyPayload(temperature=1.0, metadata={"req": 1}))
       # Varying metadata or values with matching shapes/static fields hits the compiled executable.
       out2 = t.fwd_only(
@@ -4707,7 +4730,7 @@ for mod in (
     with (
         mock.patch.object(engine_sharding, "zero1_active", return_value=None),
         mock.patch.object(
-            maxtext_engine.train_utils,
+            train_utils,
             "create_training_optimizer",
             return_value=(lambda step: jnp.array(0.1), optax.adam(0.1)),
         ),
@@ -4886,7 +4909,7 @@ for mod in (
     with (
         mock.patch.object(engine_sharding, "zero1_active", return_value=None),
         mock.patch.object(
-            maxtext_engine.train_utils,
+            train_utils,
             "create_training_optimizer",
             return_value=(lambda step: jnp.array(0.001), optax.adam(0.01)),
         ),
@@ -4914,7 +4937,7 @@ for mod in (
     self.mock_from_pretrained.return_value = (DummyNNXModel(), mesh)
     cfg = self.setup_config(gradient_clipping_threshold=0.0, **config_overrides)
     with mock.patch.object(
-        maxtext_engine.train_utils,
+        train_utils,
         "create_training_optimizer",
         return_value=(lambda step: jnp.array(0.1), optax.adam(0.1)),
     ):
@@ -4937,7 +4960,7 @@ for mod in (
     self.mock_from_pretrained.return_value = (MultiLeafDummyModel(), target_mesh)
     chosen_tx = optax.adamw(0.05, weight_decay=0.01) if tx is None else tx
     with mock.patch.object(
-        maxtext_engine.train_utils,
+        train_utils,
         "create_training_optimizer",
         return_value=(lambda step: jnp.array(0.05), chosen_tx),
     ):
@@ -5027,7 +5050,7 @@ for mod in (
         "skip_step_scaling_factor": 6.0,
     }
     cfg_spikes = self.setup_config(gradient_clipping_threshold=0.0, **spike_overrides)
-    real_tx = maxtext_engine.optimizers.get_optimizer(cfg_spikes, lambda step: jnp.array(0.05))
+    real_tx = optimizers.get_optimizer(cfg_spikes, lambda step: jnp.array(0.05))
     t_spikes = self._multi_leaf_adamw_engine(tx=real_tx, **spike_overrides)
     t_spikes.with_loss_fn(
         lambda model, _cfg, data, *_a, **_k: sft_utils.WeightedMetric(
@@ -5306,9 +5329,9 @@ for mod in (
         skip_step_scaling_factor=6.0,
         trainable_parameters_mask=["^(?!.*router_gate).*"],
     )
-    real_tx = maxtext_engine.optimizers.get_optimizer(cfg, lambda step: jnp.array(0.01))
+    real_tx = optimizers.get_optimizer(cfg, lambda step: jnp.array(0.01))
     with mock.patch.object(
-        maxtext_engine.train_utils,
+        train_utils,
         "create_training_optimizer",
         return_value=(lambda step: jnp.array(0.01), real_tx),
     ):
@@ -5646,6 +5669,44 @@ class MaxTextMoeRoutedExpertsPrecompileE2ETest(parameterized.TestCase):
         atol=1e-5,
     )
     self.assertFalse(np.allclose(np.asarray(logps_before), np.asarray(logps_after)))
+
+
+class EngineConstructorTest(absltest.TestCase):
+  """Unmocked constructor checks on a tiny real model."""
+
+  def test_construction_without_a_mesh(self):
+    """`from_pretrained` returns (model, mesh) when it derives the mesh itself."""
+    cfg = pyconfig.initialize(
+        [
+            "maxtext_engine_test.py",
+            get_test_config_path("base.yml"),
+            "model_name=default",
+            "run_name=engine_constructor_test",
+            "enable_checkpointing=False",
+            "convert_checkpoint_if_possible=False",
+            "init_weights_seed=42",
+            "dtype=float32",
+            "weight_dtype=float32",
+            "grad_dtype=float32",
+            "enable_tensorboard=False",
+            "record_internal_nn_metrics=False",
+            "skip_jax_distributed_system=True",
+            "gradient_accumulation_steps=1",
+            "vocab_size=8",
+            "base_emb_dim=8",
+            "base_mlp_dim=16",
+            "base_num_decoder_layers=2",
+            "base_num_query_heads=2",
+            "base_num_kv_heads=2",
+            "head_dim=4",
+            "per_device_batch_size=1",
+            "max_target_length=4",
+        ]
+    )
+    engine = rl_engine.RLTrainingEngine(cfg, mesh=None)
+
+    self.assertIsInstance(engine.model, nnx.Module)
+    self.assertIsNotNone(engine._mesh, "engine did not adopt the derived mesh")  # pylint: disable=protected-access
 
 
 if __name__ == "__main__":

@@ -47,8 +47,10 @@ from absl.testing import absltest
 from flax import nnx
 from maxtext import weights
 from maxtext.configs import pyconfig
-from maxtext.training_engine import maxtext_engine
+from maxtext.training_engine import checkpointing
+from maxtext.training_engine import metrics as metrics_module
 from maxtext.training_engine.maxtext_engine import MaxTextTrainingEngine
+from maxtext.utils import train_utils
 from tests.utils.test_helpers import get_test_config_path
 
 pytestmark = [pytest.mark.post_training]
@@ -409,12 +411,12 @@ class PrepareWeightSyncTest(unittest.TestCase):
         mock.patch.object(MaxTextTrainingEngine, "_build_model", return_value=mock.MagicMock()),
         mock.patch.object(MaxTextTrainingEngine, "_build_optimizer", return_value=mock.MagicMock()),
         mock.patch.object(
-            maxtext_engine.train_utils,
+            train_utils,
             "create_training_optimizer",
             return_value=(mock.MagicMock(), mock.MagicMock()),
         ),
-        mock.patch.object(maxtext_engine.checkpointing, "CheckpointManager"),
-        mock.patch.object(maxtext_engine.metrics_module, "MetricsLogger"),
+        mock.patch.object(checkpointing, "CheckpointManager"),
+        mock.patch.object(metrics_module, "MetricsLogger"),
     ):
       engine = MaxTextTrainingEngine(
           training_config=cfg,
