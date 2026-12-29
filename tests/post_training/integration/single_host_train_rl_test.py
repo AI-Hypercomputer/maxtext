@@ -28,10 +28,12 @@ from flax import nnx
 from transformers import AutoTokenizer
 
 from maxtext.configs import types
+from maxtext.integration.tunix import model_creation
 from maxtext.trainers.post_train.rl import train_rl
 from maxtext.trainers.post_train.rl import evaluate_rl
 from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
 from maxtext.utils import max_logging
+from maxtext.utils import model_creation_utils
 
 pytestmark = [pytest.mark.post_training]
 
@@ -80,7 +82,7 @@ class RLTrainerIntegrationTests(unittest.TestCase):
     """Helper method to run the full RL training workflow and verify parameter updates."""
     argv = self.base_argv + extra_argv
 
-    trainer_config, sampler_config, trainer_devices, sampler_devices = train_rl.setup_configs_and_devices(
+    trainer_config, sampler_config, trainer_devices, sampler_devices = model_creation_utils.setup_configs_and_devices(
         argv, config_class=types.RLConfig
     )
 
@@ -91,7 +93,7 @@ class RLTrainerIntegrationTests(unittest.TestCase):
     model_tokenizer = AutoTokenizer.from_pretrained(trainer_config.tokenizer_path)
     train_dataset, test_dataset = train_rl.prepare_datasets(trainer_config, model_tokenizer)
 
-    reference_model, reference_mesh, actor_model, actor_mesh, rollout_mesh = train_rl.create_models_and_meshes(
+    reference_model, reference_mesh, actor_model, actor_mesh, rollout_mesh = model_creation.create_models_and_meshes(
         trainer_config, sampler_config, trainer_devices, sampler_devices
     )
 
