@@ -32,8 +32,7 @@ Self-contained implementation of LLaMA 3.1 and 3.3 dense models (`llama3.1-8b`,
 Not implemented, and refused by name when a config asks for it: non-zero
 dropout (`dropout_rate`), fused QKV (`fused_qkv`), QK-norm (`use_qk_norm`),
 attention/final logits soft-capping, unsupported `rope_type` (only `default`
-and `llama3.1`), vocab tiling (`num_vocab_tiling > 1`), and tied embeddings
-(`logits_via_embedding`).
+and `llama3.1`), and tied embeddings (`logits_via_embedding`).
 """
 
 from collections.abc import Mapping
@@ -85,8 +84,6 @@ def unsupported_settings(config: Config) -> dict[str, Any]:
   rope_type = getattr(config.rope_type, "value", config.rope_type).lower()
   if rope_type not in ("default", "llama3.1"):
     unsupported["rope_type"] = config.rope_type
-  if config.num_vocab_tiling > 1:
-    unsupported["num_vocab_tiling"] = config.num_vocab_tiling
   return unsupported
 
 
@@ -354,9 +351,9 @@ class Llama3Decoder(nnx.Module):
       pre_axes: tuple[str, ...] = ("batch", "length", "embed")
       logits_axes: tuple[str, ...] = ("batch", "length", "vocab")
     elif y.ndim == 2:
-      norm_axes = ("batch", "embed")
-      pre_axes = ("batch", "embed")
-      logits_axes = ("batch", "vocab")
+      norm_axes = ("batch_sequence", "embed")
+      pre_axes = ("batch_sequence", "embed")
+      logits_axes = ("batch_sequence", "vocab")
     elif y.ndim == 1:
       norm_axes = ("embed",)
       pre_axes = ("embed",)

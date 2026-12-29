@@ -318,7 +318,6 @@ class Qwen3MoeTest(parameterized.TestCase):
       ("no_qk_norm", {"use_qk_norm": False}, "use_qk_norm"),
       ("fused_qkv", {"fused_qkv": True}, "fused_qkv"),
       ("final_logits_soft_cap", {"final_logits_soft_cap": 30.0}, "final_logits_soft_cap"),
-      ("vocab_tiling", {"num_vocab_tiling": 2}, "num_vocab_tiling"),
       ("non_default_rope", {"rope_type": "yarn"}, "rope_type"),
   )
   def test_unsupported_settings_refused(self, overrides, expected_field):

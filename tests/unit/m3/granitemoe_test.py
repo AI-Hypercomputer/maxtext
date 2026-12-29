@@ -1574,6 +1574,33 @@ class GraniteMoeTokamaxExecutionTest(absltest.TestCase):
         shd("input_linear", ("experts", "expert_embed", "expert_mlp")),
         jax.sharding.PartitionSpec(("fsdp", "expert"), None, "tensor"),
     )
+    self.assertEqual(
+        shd("logits", ("batch_sequence", "vocab"), m3_sharding.TensorType.ACTIVATION),
+        jax.sharding.PartitionSpec(("data", "fsdp", "expert"), None),
+    )
+    with self.assertRaises(KeyError):
+      shd("bad_w", ("batch_sequence",), m3_sharding.TensorType.WEIGHT)
+    shd_4 = modeling_granitemoe.GraniteMoeSharding(fsdp_size=2, ep_size=2)
+    abs_mesh = jax.sharding.AbstractMesh(
+        (1, 2, 1, 2),
+        ("data", "fsdp", "tensor", "expert"),
+        axis_types=(jax.sharding.AxisType.Auto,) * 4,
+    )
+    with jax.sharding.use_abstract_mesh(abs_mesh):
+      # pylint: disable=protected-access
+      div_jaxpr = str(
+          jax.make_jaxpr(
+              lambda x: modeling_granitemoe._constrain_activation(shd_4, x, "logits", ("batch_sequence", "vocab"))
+          )(jax.ShapeDtypeStruct((4, 8), jnp.float32))
+      )
+      indiv_jaxpr = str(
+          jax.make_jaxpr(
+              lambda x: modeling_granitemoe._constrain_activation(shd_4, x, "logits", ("batch_sequence", "vocab"))
+          )(jax.ShapeDtypeStruct((3, 8), jnp.float32))
+      )
+      # pylint: enable=protected-access
+      self.assertIn("('data', 'fsdp', 'expert')", div_jaxpr)
+      self.assertNotIn("('data', 'fsdp', 'expert')", indiv_jaxpr)
 
   def test_from_config_legacy_and_untyped_fallbacks(self):
     # 1. `base_mlp_dim` is preserved when `base_moe_mlp_dim` is omitted (MaxTextConfig default -1).

@@ -637,8 +637,8 @@ class DeepSeekV3Decoder(nnx.Module):
       pre_axes: tuple[str, ...] = ("batch", "length", "embed")
       logits_axes: tuple[str, ...] = ("batch", "length", "vocab")
     elif y.ndim == 2:
-      pre_axes = ("batch", "embed")
-      logits_axes = ("batch", "vocab")
+      pre_axes = ("batch_sequence", "embed")
+      logits_axes = ("batch_sequence", "vocab")
     elif y.ndim == 1:
       pre_axes = ("embed",)
       logits_axes = ("vocab",)
@@ -695,8 +695,6 @@ class DeepSeekV3Model(CausalLM):
     if train_cfg is not None:
       if moe is None:
         moe = train_cfg.moe
-      if train_cfg.num_vocab_tiling > 1:
-        raise ValueError(f"m3 DeepSeek-V3 does not implement {{'num_vocab_tiling': {train_cfg.num_vocab_tiling}}} yet.")
       if train_cfg.routed_bias_update_rate > 0:
         raise ValueError(
             f"m3 DeepSeek-V3 does not implement {{'routed_bias_update_rate': {train_cfg.routed_bias_update_rate}}} yet."

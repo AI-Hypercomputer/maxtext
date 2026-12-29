@@ -289,6 +289,10 @@ class Glm5ConfigTest(absltest.TestCase):
     self.assertEqual(s_tp("kv_lora_w", ("kv_lora",)), P("fsdp"))
     self.assertEqual(s_ep("b", ("batch",), act), P(("data", "fsdp", "expert")))
     self.assertEqual(s_ep("h", ("batch", "embed"), act), P(("data", "fsdp", "expert"), None))
+    self.assertEqual(s("logits", ("batch_sequence", "vocab"), act), P(("data", "fsdp"), None))
+    self.assertEqual(s_tp("logits", ("batch_sequence", "vocab"), act), P(("data", "fsdp"), "tensor"))
+    self.assertEqual(s_ep("logits", ("batch_sequence", "vocab"), act), P(("data", "fsdp", "expert"), None))
+    self.assertEqual(s("w", ("batch_sequence",)), P(None))
     with self.assertRaises(KeyError):
       s("bad", ("unknown_axis",))
 

@@ -523,6 +523,12 @@ class DefaultShardingTest(parameterized.TestCase):
           ("batch", "length", "vocab"),
           P(("data", "fsdp", "fsdp_transpose", "expert"), "context", ("tensor", "tensor_sequence")),
       ),
+      (
+          "batch_sequence_logits",
+          "logits",
+          ("batch_sequence", "vocab"),
+          P(("data", "fsdp", "fsdp_transpose", "context", "expert"), ("tensor", "tensor_sequence")),
+      ),
   )
   def test_activation_specs(self, tensor_name, axes, expected):
     self.assertEqual(self.sharding(tensor_name, axes, TensorType.ACTIVATION), expected)
@@ -584,6 +590,14 @@ class DefaultShardingTest(parameterized.TestCase):
         ecp("attn_in", ("batch", "length", "heads", "head_dim"), TensorType.ACTIVATION),
         P(("data", "fsdp", "fsdp_transpose"), ("context", "expert"), ("tensor", "tensor_sequence"), None),
     )
+    self.assertEqual(
+        ecp("logits", ("batch_sequence", "vocab"), TensorType.ACTIVATION),
+        P(("data", "fsdp", "fsdp_transpose", "context", "expert"), ("tensor", "tensor_sequence")),
+    )
+    self.assertEqual(
+        ServingSharding()("logits", ("batch_sequence", "vocab"), TensorType.ACTIVATION),
+        P(("data", "attn_dp", "attn_dp_expert"), ("model", "expert", "dcp")),
+    )
     # Depthwise conv kernels leave `expert` so they do not compete with the sequence.
     self.assertEqual(
         ecp("conv", ("conv_channels",), TensorType.WEIGHT),
@@ -635,9 +649,11 @@ class DefaultShardingTest(parameterized.TestCase):
       self.sharding("tok_embed", ("embedding", "embed"))
 
   def test_batch_is_not_a_weight_axis(self):
-    """A weight annotated with `batch` is a model bug, not a replicated dimension."""
+    """A weight annotated with `batch` or `batch_sequence` is a model bug, not a replicated dimension."""
     with self.assertRaises(KeyError):
       self.sharding("w", ("batch", "embed"))
+    with self.assertRaises(KeyError):
+      self.sharding("w", ("batch_sequence", "embed"))
 
   def test_no_doc_tensor_conflicts(self):
     """The conflict check in `__call__` must stay silent for every tensor the doc's Llama declares."""

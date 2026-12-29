@@ -413,9 +413,9 @@ class Qwen3Decoder(nnx.Module):
       pre_logits_axes: tuple[str, ...] = ("batch", "length", "embed")
       logits_axes: tuple[str, ...] = ("batch", "length", "vocab")
     elif y.ndim == 2:
-      norm_axes = ("batch", "embed")
-      pre_logits_axes = ("batch", "embed")
-      logits_axes = ("batch", "vocab")
+      norm_axes = ("batch_sequence", "embed")
+      pre_logits_axes = ("batch_sequence", "embed")
+      logits_axes = ("batch_sequence", "vocab")
     elif y.ndim == 1:
       norm_axes = ("embed",)
       pre_logits_axes = ("embed",)

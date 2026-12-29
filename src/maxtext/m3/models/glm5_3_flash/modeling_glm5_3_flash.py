@@ -87,7 +87,7 @@ class Glm5Sharding(m3_sharding.Sharding):
   ) -> m3_sharding.MeshAxes:
     """Maps a logical axis name to mesh axis names for parameters or activations."""
     act = tensor_type == m3_sharding.TensorType.ACTIVATION
-    if axis == "batch":
+    if axis in {"batch", "batch_sequence"}:
       if act:
         if self.ep_in_batch or self.ep_size > 1:
           return (self.dp_axis, self.fsdp_axis, self.ep_axis)

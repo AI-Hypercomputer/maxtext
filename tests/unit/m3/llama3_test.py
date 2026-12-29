@@ -317,7 +317,6 @@ class Llama3Test(parameterized.TestCase):
       ("attn_soft_cap", {"attn_logits_soft_cap": 30.0}, "attn_logits_soft_cap"),
       ("final_soft_cap", {"final_logits_soft_cap": 30.0}, "final_logits_soft_cap"),
       ("yarn_rope", {"rope_type": "yarn"}, "rope_type"),
-      ("vocab_tiling", {"num_vocab_tiling": 2}, "num_vocab_tiling"),
       ("tied_embeddings", {"logits_via_embedding": True}, "logits_via_embedding"),
   )
   def test_unsupported_settings_refused(self, overrides, expected_field):
