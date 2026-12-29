@@ -695,8 +695,8 @@ class TestFailClosedValidation:
     assert "pred[2,128,128]" not in hlo_qwen
     assert "pred[2,1,128,128]" not in hlo_qwen
 
-    # Unpacked training (`train.py` / `m3/train/loop.py`) passes explicit `(B, S)` `decoder_positions` with
-    # `decoder_segment_ids=None` and must also stay on the `is_causal=True` fast path without 3D/4D masks.
+    # Unpacked callers passing explicit `(B, S)` `decoder_positions` with `decoder_segment_ids=None`
+    # must also stay on the `is_causal=True` fast path without 3D/4D masks.
     pos_unpacked = jnp.broadcast_to(jnp.arange(128, dtype=jnp.int32)[None, :], (2, 128))
     hlo_unpacked_pos = (
         nnx.jit(lambda m, inp, p: m(inp, decoder_positions=p, decoder_segment_ids=None))

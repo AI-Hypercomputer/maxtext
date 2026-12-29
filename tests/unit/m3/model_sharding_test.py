@@ -42,6 +42,7 @@ import pytest
 
 from maxtext.m3 import models as m3_models
 from maxtext.m3.core import sharding as m3_sharding
+from maxtext.m3.core.data import Batch
 from maxtext.m3.core.sharding import DefaultSharding, create_mesh, mesh_from_config, sharding_from_config
 from maxtext.m3.infra import scan as m3_scan
 from maxtext.m3.train import loop
@@ -527,7 +528,7 @@ class PlacementTest(parameterized.TestCase):
     eager_model = create_fn()
     batch = loop.make_synthetic_batch(cfg_exp, mesh_exp, DefaultSharding(), jax.random.key(0))
     with jax.set_mesh(mesh_exp):
-      logits = nnx.jit(lambda m, t, p: m(t, p).logits)(eager_model, batch["inputs"], batch["positions"])
+      logits = nnx.jit(lambda m, t, p: m(t, p).logits)(eager_model, batch.inputs, batch.positions)
     self.assertEqual(logits.shape, (cfg_exp.global_batch_size_to_train_on, cfg_exp.max_target_length, cfg_exp.vocab_size))
 
   def test_model_creation_utils_propagates_value_error_without_rerunning_rngs(self):
@@ -1178,35 +1179,35 @@ class SequenceParallelismTest(parameterized.TestCase):
     def _maybe_pack_batch(batch_in, mesh_cur, shd_cur):
       if not packed_segments:
         return batch_in
-      bsz = batch_in["inputs"].shape[0]
+      bsz = batch_in.inputs.shape[0]
       pos_row = jnp.array([0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 0, 0, 0, 0], dtype=jnp.int32)
       seg_row = jnp.array([1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0], dtype=jnp.int32)
       shd_2d = NamedSharding(mesh_cur, m3_sharding.project_spec_to_mesh(loop.batch_spec(shd_cur), mesh_cur))
-      return {
-          "inputs": jax.device_put(np.asarray(batch_in["inputs"]), shd_2d),
-          "targets": jax.device_put(np.asarray(batch_in["targets"]), shd_2d),
-          "positions": jax.device_put(np.broadcast_to(np.asarray(pos_row), (bsz, 16)), shd_2d),
-          "segment_ids": jax.device_put(np.broadcast_to(np.asarray(seg_row), (bsz, 16)), shd_2d),
-      }
+      seg = np.broadcast_to(np.asarray(seg_row), (bsz, 16))
+      return Batch(
+          inputs=jax.device_put(np.asarray(batch_in.inputs), shd_2d),
+          targets=jax.device_put(np.asarray(batch_in.targets), shd_2d),
+          positions=jax.device_put(np.broadcast_to(np.asarray(pos_row), (bsz, 16)), shd_2d),
+          segment_ids=jax.device_put(seg, shd_2d),
+          weights=jax.device_put((seg != 0).astype(np.float32), shd_2d),
+      )
 
     def _eval_loss(model, b):
-      seg = b.get("segment_ids")
-      if seg is None:
+      if not packed_segments:
         return loop.loss_fn(model, b)
-      logits_f32 = model(b["inputs"], b["positions"], seg).logits.astype(jnp.float32)
+      logits_f32 = model(b.inputs, b.positions, b.segment_ids).logits.astype(jnp.float32)
       if m3_sharding.ambient_mesh_is_explicit():
-        t_spec = jax.typeof(b["targets"]).sharding.spec
+        t_spec = jax.typeof(b.targets).sharding.spec
         per_tok = jax.sharding.auto_axes(optax.softmax_cross_entropy_with_integer_labels, out_sharding=t_spec)(
-            logits_f32, b["targets"]
+            logits_f32, b.targets
         )
       else:
-        per_tok = optax.softmax_cross_entropy_with_integer_labels(logits_f32, b["targets"])
-      mask = (seg != 0).astype(jnp.float32)
-      return jnp.sum(per_tok * mask) / jnp.maximum(jnp.sum(mask), 1.0)
+        per_tok = optax.softmax_cross_entropy_with_integer_labels(logits_f32, b.targets)
+      return jnp.sum(per_tok * b.weights) / jnp.maximum(jnp.sum(b.weights), 1.0)
 
     @nnx.jit
     def fwd_bwd(model, b):
-      logits = model(b["inputs"], b["positions"], b.get("segment_ids")).logits
+      logits = model(b.inputs, b.positions, b.segment_ids if packed_segments else None).logits
       loss, grads = nnx.value_and_grad(_eval_loss)(model, b)
       return logits, loss, grads
 
@@ -1222,7 +1223,7 @@ class SequenceParallelismTest(parameterized.TestCase):
         batch_sp = _maybe_pack_batch(raw_batch, mesh_sp, s_sp)
       else:
         shd_sp = NamedSharding(mesh_sp, m3_sharding.project_spec_to_mesh(loop.batch_spec(s_sp), mesh_sp))
-        batch_sp = {k: jax.device_put(np.asarray(v), shd_sp) for k, v in raw_batch.items()}
+        batch_sp = jax.tree.map(lambda v: jax.device_put(np.asarray(v), shd_sp), raw_batch)
       logits_sp, loss_sp, grads_sp = fwd_bwd(m_sp, batch_sp)
 
     np.testing.assert_allclose(np.asarray(logits_sp), np.asarray(logits_no), rtol=1e-5, atol=1e-5)
@@ -1279,9 +1280,9 @@ class SequenceParallelismTest(parameterized.TestCase):
 
       model = m3_models.create_model(cfg, mesh, rngs=nnx.Rngs(0))
       batch = loop.make_synthetic_batch(cfg, mesh, model.sharding, jax.random.key(11))
-      logits_explicit_pos = nnx.jit(lambda m, t, p: m(t, p).logits)(model, batch["inputs"], batch["positions"])
-      logits_default_pos = nnx.jit(lambda m, t: m(t).logits)(model, batch["inputs"])
-      logits_none_pos = nnx.jit(lambda m, t: m(t, None).logits)(model, batch["inputs"])
+      logits_explicit_pos = nnx.jit(lambda m, t, p: m(t, p).logits)(model, batch.inputs, batch.positions)
+      logits_default_pos = nnx.jit(lambda m, t: m(t).logits)(model, batch.inputs)
+      logits_none_pos = nnx.jit(lambda m, t: m(t, None).logits)(model, batch.inputs)
 
     np.testing.assert_allclose(np.asarray(logits_default_pos), np.asarray(logits_explicit_pos), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(np.asarray(logits_none_pos), np.asarray(logits_explicit_pos), rtol=1e-5, atol=1e-5)

@@ -32,8 +32,9 @@ from maxtext.common.common_types import UntrainableParam
 from maxtext.configs import pyconfig
 from maxtext.m3.configs.pyconfig_bridge import from_pyconfig, to_pyconfig
 from maxtext.m3.configs.training_config import MeshConfig, TrainingConfig, TransformConfig
+from maxtext.m3.core.data import Batch
 from maxtext.m3.core.interfaces import CausalLMOutput
-from maxtext.m3.core.sharding import DefaultSharding, create_mesh
+from maxtext.m3.core.sharding import DefaultSharding, create_mesh, project_spec_to_mesh
 from maxtext.m3.infra import quantization
 from maxtext.m3.infra import transforms as m3_transforms
 from maxtext.m3.models.granitemoe import modeling_granitemoe
@@ -88,9 +89,31 @@ class TrainLoopTest(absltest.TestCase):
   def test_synthetic_batch_targets_are_shifted_inputs(self):
     config = _tiny_config(self.output_dir)
     batch = loop.make_synthetic_batch(config, create_mesh(), loop.batch_spec(DefaultSharding()), jax.random.key(0))
-    inputs, targets = np.asarray(batch["inputs"]), np.asarray(batch["targets"])
-    self.assertEqual(inputs.shape, (config.global_batch_size_to_train_on, config.max_target_length))
+    self.assertIsInstance(batch, Batch)
+    expected_shape = (config.global_batch_size_to_train_on, config.max_target_length)
+    inputs, targets = np.asarray(batch.inputs), np.asarray(batch.targets)
+    self.assertEqual(inputs.shape, expected_shape)
     np.testing.assert_array_equal(inputs[:, 1:], targets[:, :-1])
+    self.assertEqual(batch.segment_ids.dtype, jnp.int32)
+    self.assertEqual(batch.weights.dtype, jnp.float32)
+    np.testing.assert_array_equal(np.asarray(batch.segment_ids), np.ones(expected_shape, dtype=jnp.int32))
+    np.testing.assert_array_equal(np.asarray(batch.weights), np.ones(expected_shape, dtype=jnp.float32))
+    self.assertIsNone(batch.extras)
+
+  def test_synthetic_batch_preserves_auto_and_explicit_sharding(self):
+    if jax.device_count() < 4:
+      self.skipTest(f"needs at least 4 devices, found {jax.device_count()}")
+    config = _tiny_config(self.output_dir, per_device_batch_size=1, max_target_length=8)
+    spec = loop.batch_spec(DefaultSharding())
+    for explicit in (False, True):
+      with self.subTest(explicit=explicit):
+        mesh = create_mesh(ici={"fsdp": 2, "context": 2}, devices=jax.devices()[:4], explicit=explicit)
+        expected = jax.sharding.NamedSharding(mesh, project_spec_to_mesh(spec, mesh))
+        batch = loop.make_synthetic_batch(config, mesh, spec, jax.random.key(0))
+        self.assertIsNone(batch.extras)
+        for field in ("inputs", "targets", "positions", "segment_ids", "weights"):
+          arr = getattr(batch, field)
+          self.assertTrue(arr.sharding.is_equivalent_to(expected, arr.ndim), (field, arr.sharding, expected))
 
   def test_train_loop_returns_finite_loss(self):
     loss = loop.train_loop(_tiny_config(self.output_dir))
@@ -333,7 +356,7 @@ class TrainLoopTest(absltest.TestCase):
       batch = loop.make_synthetic_batch(cfg, mesh, loop.batch_spec(DefaultSharding()), jax.random.key(1))
       ref_loss, _ = nnx.jit(
           lambda m, b: modeling_granitemoe.compute_granitemoe_loss(
-              model=m, tokens=b["inputs"], decoder_target_tokens=b["targets"], decoder_positions=b["positions"]
+              model=m, tokens=b.inputs, decoder_target_tokens=b.targets, decoder_positions=b.positions
           )
       )(model, batch)
       loss, grads = nnx.jit(nnx.value_and_grad(loop.loss_fn))(model, batch)
@@ -355,12 +378,18 @@ class TrainLoopTest(absltest.TestCase):
         return (logits, aux) if return_aux else logits
 
     seq_m = _RouterSeqModel()
-    zeros_t = jnp.zeros((batch["inputs"].shape[0], 2), jnp.int32)
-    seq_b = {"inputs": batch["inputs"][:, :2], "targets": zeros_t, "positions": batch["positions"][:, :2]}
+    zeros_t = jnp.zeros((batch.inputs.shape[0], 2), jnp.int32)
+    seq_b = Batch(
+        inputs=batch.inputs[:, :2],
+        targets=zeros_t,
+        positions=batch.positions[:, :2],
+        segment_ids=jnp.ones_like(zeros_t),
+        weights=jnp.ones(zeros_t.shape, jnp.float32),
+    )
     seq_loss, seq_g = nnx.jit(nnx.value_and_grad(loop.loss_fn))(seq_m, seq_b)
     np.testing.assert_allclose(float(seq_loss), np.log(4.0) + 0.5 * 2.0 / (1.0 + np.exp(-2.0)), rtol=1e-6)
     with (
-        mock.patch.object(type(seq_m), "__call__", return_value=jnp.zeros(seq_b["inputs"].shape + (4,), jnp.float32)),
+        mock.patch.object(type(seq_m), "__call__", return_value=jnp.zeros(seq_b.inputs.shape + (4,), jnp.float32)),
         self.assertRaisesRegex(ValueError, "return.*logits, aux"),
     ):
       loop.loss_fn(seq_m, seq_b)
@@ -388,6 +417,24 @@ class TrainLoopTest(absltest.TestCase):
     raw_m.causal = False
     with self.assertRaisesRegex(ValueError, "return_aux=True.*CausalLMOutput"):
       loop.loss_fn(raw_m, seq_b)
+
+  def test_loss_fn_rejects_extras_for_non_causal_lm(self):
+    class _PlainModel(nnx.Module):
+
+      def __call__(self, inputs, _positions):
+        return jnp.zeros(inputs.shape + (4,), dtype=jnp.float32)
+
+    tokens = jnp.ones((1, 4), dtype=jnp.int32)
+    batch = Batch(
+        inputs=tokens,
+        targets=tokens,
+        positions=jnp.arange(4, dtype=jnp.int32)[None, :],
+        segment_ids=jnp.ones((1, 4), dtype=jnp.int32),
+        weights=jnp.ones((1, 4), dtype=jnp.float32),
+        extras={"images": jnp.zeros((1, 2, 4), dtype=jnp.float32)},
+    )
+    with self.assertRaisesRegex(NotImplementedError, r"Batch\.extras"):
+      loop.loss_fn(_PlainModel(), batch)
 
   def test_apply_model_transforms_uses_model_sharding_for_remat_tag_check(self):
     config = _tiny_config(self.output_dir, remat_policy="none")

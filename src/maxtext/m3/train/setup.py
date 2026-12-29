@@ -26,6 +26,7 @@ from jax.sharding import PartitionSpec as P
 import optax
 
 from maxtext.m3 import models as m3_models
+from maxtext.m3.core.data import Batch
 from maxtext.m3.core.interfaces import CausalLM, CausalLMOutput
 from maxtext.m3.core.sharding import Sharding, TensorType, ambient_mesh_is_explicit
 from maxtext.m3.infra import offload as m3_offload
@@ -137,17 +138,30 @@ def _accepts_return_aux(model: Any) -> bool:
   return any(p.name == "return_aux" or p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
 
 
-def loss_fn(model: nnx.Module, batch: dict[str, jax.Array]) -> jax.Array:
-  """Mean next-token cross entropy plus scaled MoE/auxiliary loss when active, in float32."""
+def loss_fn(model: nnx.Module, batch: Batch) -> jax.Array:
+  """Unweighted mean next-token cross entropy over `batch.targets` plus scaled aux loss, in float32.
+
+  `batch.weights` is not applied yet. `batch.extras` is forwarded to `CausalLM`
+  models only and raises `NotImplementedError` for non-`CausalLM` models when
+  not `None`.
+  """
   if isinstance(model, CausalLM):
-    seg = batch.get("segment_ids") if batch.get("segment_ids") is not None else batch.get("inputs_segmentation")
-    out = model(batch["inputs"], batch["positions"], seg, targets=batch.get("targets"), deterministic=False)
+    out = model(
+        batch.inputs,
+        batch.positions,
+        batch.segment_ids,
+        targets=batch.targets,
+        extras=batch.extras,
+        deterministic=False,
+    )
     need_moe_aux = can_return_aux = False
   else:
+    if batch.extras is not None:
+      raise NotImplementedError("loss_fn does not support Batch.extras for non-CausalLM models.")
     aux_weight, num_experts = _moe_aux_config(model)
     need_moe_aux = aux_weight > 0.0 and num_experts > 1
     can_return_aux = need_moe_aux and _accepts_return_aux(model)
-    args = (batch["inputs"], batch["positions"])
+    args = (batch.inputs, batch.positions)
     out = model(*args, return_aux=True) if can_return_aux else model(*args)
   if isinstance(model, CausalLM) or isinstance(out, CausalLMOutput):
     logits = out.logits
@@ -167,14 +181,14 @@ def loss_fn(model: nnx.Module, batch: dict[str, jax.Array]) -> jax.Array:
   with jax.named_scope("cross_entropy"):
     logits_fp32 = logits.astype(jnp.float32)
     if not jax.sharding.get_abstract_mesh().empty and ambient_mesh_is_explicit():
-      target_sharding = jax.typeof(batch["targets"]).sharding
+      target_sharding = jax.typeof(batch.targets).sharding
       target_spec = target_sharding.spec if hasattr(target_sharding, "spec") else P()
       losses = jax.sharding.auto_axes(
           optax.softmax_cross_entropy_with_integer_labels,
           out_sharding=target_spec,
-      )(logits_fp32, batch["targets"])
+      )(logits_fp32, batch.targets)
     else:
-      losses = optax.softmax_cross_entropy_with_integer_labels(logits_fp32, batch["targets"])
+      losses = optax.softmax_cross_entropy_with_integer_labels(logits_fp32, batch.targets)
     loss = jnp.mean(losses)
   if aux_loss is not None:
     loss = loss + aux_loss
@@ -182,15 +196,15 @@ def loss_fn(model: nnx.Module, batch: dict[str, jax.Array]) -> jax.Array:
 
 
 @nnx.jit(donate_argnums=(0, 1))
-def train_step(model: nnx.Module, optimizer: nnx.Optimizer, batch: dict[str, jax.Array]) -> jax.Array:
+def train_step(model: nnx.Module, optimizer: nnx.Optimizer, batch: Batch) -> jax.Array:
   """One forward/backward/update. Mutates `model` and `optimizer` in place."""
   if m3_offload.has_selective_host_offload(model):
     loss, grads = m3_offload.value_and_grad(
         loss_fn,
         model,
         batch,
-        input_tokens=batch.get("inputs"),
-        segment_ids=batch.get("inputs_segmentation"),
+        input_tokens=batch.inputs,
+        segment_ids=batch.segment_ids,
     )
   else:
     loss, grads = nnx.value_and_grad(loss_fn)(model, batch)

@@ -36,6 +36,7 @@ from maxtext.checkpoint_conversion.utils import hf_shape
 from maxtext.checkpoint_conversion.utils import param_mapping
 from maxtext.configs import pyconfig
 from maxtext.m3.core import sharding as m3_sharding
+from maxtext.m3.core.data import Batch
 from maxtext.m3.models.granitemoe import granitemoe_config
 from maxtext.m3.models.granitemoe import modeling_granitemoe
 from maxtext.m3.models.granitemoe import utils_granitemoe
@@ -673,7 +674,13 @@ class GraniteMoeRealWeightTpuParityTest(absltest.TestCase):
         # 2. Run 5 sharded AdamW steps directly through M3's dedicated `maxtext.m3.train.loop.train_step`!
         tx = optax.chain(optax.clip_by_global_norm(1.0), optax.adamw(learning_rate=2e-5, weight_decay=0.01))
         optimizer = nnx.Optimizer(model, tx, wrt=nnx.Param)
-        loop_batch = {"inputs": inputs_jax, "positions": pos_jax, "targets": targets_jax}
+        loop_batch = Batch(
+            inputs=inputs_jax,
+            positions=pos_jax,
+            targets=targets_jax,
+            segment_ids=ones_mask_jax,
+            weights=ones_mask_jax.astype(jnp.float32),
+        )
 
         step_losses: list[float] = []
         for step in range(5):
