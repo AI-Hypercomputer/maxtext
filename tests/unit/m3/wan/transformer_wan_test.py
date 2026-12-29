@@ -88,6 +88,21 @@ class WanModelTest(parameterized.TestCase):
     self.assertEqual(out.shape, latents.shape)
     self.assertTrue(np.all(np.isfinite(np.asarray(out))))
 
+  def test_out_channels_attribute_and_default(self):
+    latents = jax.ShapeDtypeStruct((_BATCH, 6, _FRAMES, _HEIGHT, _WIDTH), jnp.float32)
+    timestep = jax.ShapeDtypeStruct((_BATCH,), jnp.float32)
+    text = jax.ShapeDtypeStruct((_BATCH, _TEXT_LEN, _CONFIG["text_dim"]), jnp.float32)
+
+    def _explicit_init_and_call(x, t, txt):
+      model = WanModel(rngs=nnx.Rngs(0), **{**_CONFIG, "in_channels": 6, "out_channels": 4})
+      return model, model(x, t, txt)
+
+    explicit, out = nnx.eval_shape(_explicit_init_and_call, latents, timestep, text)
+    self.assertEqual(explicit.out_channels, 4)
+    self.assertEqual(out.shape, (_BATCH, 4, _FRAMES, _HEIGHT, _WIDTH))
+    default = nnx.eval_shape(lambda: WanModel(rngs=nnx.Rngs(0), **{**_CONFIG, "in_channels": 6, "out_channels": None}))
+    self.assertEqual(default.out_channels, 6)
+
   def test_output_depends_on_timestep_and_text(self):
     model = WanModel(rngs=nnx.Rngs(0), **_CONFIG)
     latents, timestep, text = _inputs()
