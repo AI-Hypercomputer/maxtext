@@ -16,6 +16,7 @@
 
 import functools
 import unittest
+from unittest import mock
 
 import pytest
 
@@ -138,6 +139,42 @@ class AutoencoderKLWanTest(unittest.TestCase):
     decoded = _decode_sample(self.residual_vae, latents)
     self.assertEqual(decoded.shape, (_BATCH, _FRAMES, height, width, 3))
     self.assertTrue(np.all(np.isfinite(np.asarray(decoded))))
+
+  def test_encode_truncates_trailing_incomplete_frames(self):
+    # t=2 covers the chunk_1-only crash (t in 2..4); t=10 exercises the lax.scan (iter_ == 3) path.
+    video = jax.random.uniform(jax.random.key(3), (_BATCH, 3, 10, _HEIGHT, _WIDTH), minval=-1.0, maxval=1.0)
+    expected_5 = np.asarray(_encode_mode(self.vae, video[:, :, :5]))
+    for num_frames in (2, 6, 10):
+      with self.subTest(vae="wan21", num_frames=num_frames):
+        clip = video[:, :, :num_frames]
+        got = np.asarray(_encode_mode(self.vae, clip))
+        # Reuse the cached t=5 executable for t=6; for t=2 and t=10, perturb the dropped trailing
+        # frame at the same shape to avoid compiling separate t=1 and t=9 graphs.
+        if num_frames == 6:
+          expected = expected_5
+        else:
+          expected = np.asarray(_encode_mode(self.vae, clip.at[:, :, -1].add(10.0)))
+        b, z, f, h, w = AutoencoderKLWan.latent_shape(_CONFIG, _BATCH, num_frames, _HEIGHT, _WIDTH)
+        self.assertEqual(got.shape, (b, f, h, w, z))
+        self.assertTrue(np.all(np.isfinite(got)))
+        np.testing.assert_allclose(got, expected, rtol=0, atol=1e-6)
+
+    # Wan 2.2 residual VAE with vae_encode_chunk=-1 used to fail on AvgDown3D vs WanResample when t % 4 != 1.
+    res_video = jax.random.uniform(jax.random.key(4), (_BATCH, 3, 6, 32, 32), minval=-1.0, maxval=1.0)
+    expected_res_5 = np.asarray(_encode_mode(self.residual_vae, res_video[:, :, :5]))
+    with mock.patch.object(self.residual_vae, "vae_encode_chunk", -1):
+      for num_frames in (2, 6):
+        with self.subTest(vae="wan22_residual_unchunked", num_frames=num_frames):
+          clip = res_video[:, :, :num_frames]
+          got = np.asarray(_encode_mode(self.residual_vae, clip))
+          if num_frames == 6:
+            expected = expected_res_5
+          else:
+            expected = np.asarray(_encode_mode(self.residual_vae, clip.at[:, :, -1].add(10.0)))
+          b, z, f, h, w = AutoencoderKLWan.latent_shape(_RESIDUAL_CONFIG, _BATCH, num_frames, 32, 32)
+          self.assertEqual(got.shape, (b, f, h, w, z))
+          self.assertTrue(np.all(np.isfinite(got)))
+          np.testing.assert_allclose(got, expected, rtol=0, atol=1e-6)
 
   def test_latents_stats_must_match_z_dim(self):
     # No stats -> the 16-entry Wan 2.1 defaults, which don't fit z_dim=12.
