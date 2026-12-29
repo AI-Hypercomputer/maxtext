@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798548463649,
+  "lastUpdate": 1798562708995,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -100960,6 +100960,133 @@ window.BENCHMARK_DATA = {
           {
             "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
             "value": 0.119523,
+            "unit": "sec"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "gagika",
+            "username": "gagika",
+            "email": "agagik@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "511771f084d3f8b72a699473e9f985b3c67fb98e",
+          "message": "[MaxText] Fix SFT whole-conversation chat-template masking and BOS==EOS loss masking\n\n`apply_chat_template` previously cleared `round_msgs` after every assistant turn and rendered each turn in isolation. On multi-turn conversations, this injects duplicate `<bos>` tokens (Gemma 4), emits spurious `<think>\\n\\n</think>\\n\\n` blocks on non-final turns (Qwen 3), duplicates default system prompts and inserts mid-conversation EOS tokens (OLMo-3), drops non-user/assistant roles such as `tool` as well as trailing `user` turns, and ignores `{% generation %}` blocks. Separately, `hf_data_processing` passed `bos_token_id` unconditionally to `ShiftData(ignored_ids=...)`, zeroing loss weight on every EOS target whenever `bos_token_id == eos_token_id` with a distinct pad token (such as OLMo-2/3). Tokenizers without a distinct pad token (such as GPT-2, where `pad_token_id` falls back to `unk_token_id == eos_token_id`) still mask `pad_id == eos_token_id` and now log an explicit SFT warning during HF and Grain pipeline setup.\n\nRender each conversation once as a whole in `input_pipeline_utils` and cut prompt/completion spans directly from that rendering, controlled by `FineTuning.sft_label_mode` (`\"generation_blocks\"` default or `\"prefix\"`, replacing the `MAXTEXT_SFT_LABELS` env var and forwarded from `hf_data_processing` and `grain_data_processing` with validation). When `{% generation %}` blocks leave an assistant turn terminator (`eos_token` or `<|im_end|>`) immediately outside the block, fall back to whole-conversation prefix/LCP masking instead of zero-masking the conversation. Prefix localization reuses a single offset-mapped tokenization of the whole rendering (`_char_offset_to_token_end` with `offsets`/`bisect`), a single marked render (`_locate_turns_single_render`) when safe, cached prefix boundary probes, and binary-search string `_lcp_len`; `_assistant_span_is_clean` verifies exact character bounds (`span_char_end <= next_char_start` / `safe_end`) before text fallback so short later turns cannot false-positive on turn closers.\n\n`tool` and trailing `user` turns are kept as masked context; multi-turn whole-conversation rendering follows the chat template's inference context (so templates like Qwen 3 and Gemma 4 omit prior-turn reasoning from both input and loss targets while DeepSeek-V4 keeps stripped historical turns masked, documented in `docs/tutorials/posttraining/sft.md`); and single-message `document` rows pass through as raw text plus `eos_token_id` without BOS (raising `ValueError` if `eos_token_id is None`). If a checked span cannot be isolated cleanly, the conversation is fully masked and recorded via rate-limited warnings and per-reason fallback counters (`get_sft_masking_fallback_counts_for_test`). In `hf_data_processing`, `_get_training_objective_transform(..., eos_token_id=...)` omits `bos_token_id` from `ShiftData.ignored_ids` when it is `None` or equals `eos_token_id`. Existing DeepSeek-V4 encoding and pad-token remapping behavior is unchanged.\n\n# Checklist\n\nBefore submitting this PR, please make sure (put X in square brackets):\n- [X] I have performed a self-review of my code. For an optional AI review, add the `gemini-review` label.\n- [X] I have necessary comments in my code, particularly in hard-to-understand areas.\n- [X] I have run end-to-end tests and provided workload links above if applicable.\n- [X] I have made or will make corresponding changes to the doc if needed, including adding new documentation pages to the relevant Table of Contents (toctree directive) as explained in [our documentation](https://maxtext.readthedocs.io/en/latest/development.html#adding-new-documentation-files).\n\nPiperOrigin-RevId: 1054551918",
+          "timestamp": "2026-12-29T13:57:39Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/511771f084d3f8b72a699473e9f985b3c67fb98e"
+        },
+        "date": 1798562707446,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 228.31599999999995,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 42,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 277.16800000000006,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 81,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1694.1800000000003,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 153,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 157.21699999999993,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 15,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 282.21899999999994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 190,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 2221.525,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 748,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1496.9279999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 153,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 408.77900000000005,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 190,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 2315.8859999999986,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 796,
+            "unit": "count"
+          },
+          {
+            "name": "TPU-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.198159,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU-POST-TRAINING-INTEGRATION TrainSFTFullSizeModelTest.test_qwen3_4b_sft_trains Step Time",
+            "value": 0.2040669334528502,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.055209,
             "unit": "sec"
           }
         ]
