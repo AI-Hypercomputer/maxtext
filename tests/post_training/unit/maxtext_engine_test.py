@@ -43,6 +43,7 @@ from maxtext.integration.tunix import tunix_adapter
 from maxtext.optimizers import optimizers
 from maxtext.training_engine import base_engine
 from maxtext.training_engine import checkpointing
+from maxtext.training_engine import engine_kernels
 from maxtext.training_engine import engine_sharding
 from maxtext.training_engine import engine_types
 from maxtext.training_engine import maxtext_engine
@@ -348,6 +349,10 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
         "total_micro_steps",
         "has_accumulated_grads",
         "reset_accumulation",
+        "with_loss_fn",
+        "with_fwd_only_fn",
+        "compile",
+        "compile_kernels",
     }
     writable_base_props = {"model", "optimizer", "state", "train_step"}
     for parent_cls in (base_engine.BaseTrainingEngine, rl_engine.RLTrainingEngine):
@@ -3390,6 +3395,7 @@ class BlockFinder(MetaPathFinder):
 sys.meta_path.insert(0, BlockFinder())
 for mod in (
     "engine_types",
+    "engine_kernels",
     "base_engine",
     "pretrain_engine",
     "engine_sharding",
@@ -3421,6 +3427,85 @@ for mod in (
         0,
         msg=f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
     )
+
+  def test_base_training_engine_standalone_compile_and_default_hooks(self):
+    """BaseTrainingEngine compiles kernels standalone using its unoverridden default hooks."""
+    mesh = jax.sharding.Mesh(
+        maxtext_utils.create_device_mesh(self.mock_config),
+        self.mock_config.mesh_axes,
+    )
+
+    class _StandaloneBaseEngine(base_engine.BaseTrainingEngine):
+      """Minimal concrete BaseTrainingEngine subclass without RL overrides."""
+
+      def __init__(self, config, engine_mesh):
+        super().__init__(config, mesh=engine_mesh)
+        self._model = DummyNNXModel()
+        self._optimizer = self._build_optimizer(optax.sgd(0.01))
+
+    engine = _StandaloneBaseEngine(self.mock_config, mesh)
+    batch = {"inputs": jnp.ones((2, 2)), "targets": jnp.ones((2, 2))}
+
+    # Without with_loss_fn(), BaseTrainingEngine raises ValueError instead of importing train.py.
+    with self.assertRaisesRegex(ValueError, r"has no default loss function; call with_loss_fn\(\) first\."):
+      engine.compile_kernels(batch)
+
+    # Default _resolve_dummy_data is identity and _normalize_loss_output returns engine_types.
+    self.assertIs(engine._resolve_dummy_data(batch), batch)
+    normalized = engine._normalize_loss_output(
+        (
+            engine_types.WeightedMetric(unreduced_sum=jnp.array(3.0), denominator=jnp.array(1.0)),
+            {"metric": jnp.array(2.0)},
+        ),
+        has_aux=True,
+    )
+    self.assertIs(type(normalized), engine_types.LossOutput)
+    self.assertIs(type(normalized.primary_loss), engine_types.WeightedMetric)
+
+    # Registering a MaxText-signature loss compiles all 3 kernels standalone via _*_kernel hooks.
+    seen_args = []
+
+    def _loss_fn(model, config, data, dropout_rng, params, is_train=True):
+      seen_args.append((config is self.mock_config, dropout_rng, params, is_train))
+      return (
+          engine_types.WeightedMetric(
+              unreduced_sum=jnp.sum(model.weights[...] * data["inputs"]),
+              denominator=jnp.array(4.0),
+          ),
+          {"aux_val": jnp.array(1.0)},
+      )
+
+    engine.with_loss_fn(_loss_fn)
+    kernels = engine.compile_kernels(batch)
+    self.assertEqual(tuple(kernels.keys()), engine_types.KERNEL_NAMES)
+    self.assertEqual(seen_args, [(True, None, None, True)])
+
+    engine.compile(batch)
+    self.assertTrue(engine._compiled)
+    self.assertIsNotNone(engine._compiled_fwd_bwd)
+    self.assertIsNotNone(engine._compiled_accumulate)
+    self.assertIsNotNone(engine._compiled_update)
+
+  def test_engine_kernels_apply_gradient_clipping_skips_fp8_overwrite_with_gradient(self):
+    """engine_kernels.apply_gradient_clipping leaves _overwrite_with_gradient FP8 stats unclipped."""
+    raw_grads = {
+        "params": {
+            "wi_0": jnp.array([5.0, -6.0]),
+            "wi_1": jnp.array([7.0, -8.0]),
+        }
+    }
+    expected = engine_kernels.apply_gradient_clipping(raw_grads, 1.0)
+    raw_grads["_overwrite_with_gradient"] = {
+        "amax_history_wi_0": jnp.array([3.0, -4.0]),
+        "scale_wi_0": jnp.array([13.2, -4.4]),
+    }
+    clipped = engine_kernels.apply_gradient_clipping(raw_grads, 1.0)
+
+    for name in raw_grads["params"]:
+      self.assertFalse(jnp.array_equal(raw_grads["params"][name], clipped["params"][name]))
+      self.assertTrue(jnp.array_equal(expected["params"][name], clipped["params"][name]))
+    for name, val in raw_grads["_overwrite_with_gradient"].items():
+      self.assertTrue(jnp.array_equal(val, clipped["_overwrite_with_gradient"][name]))
 
   def test_unsupported_loss_return_raises_naming_the_type(self):
     """An unrecognised return fails loudly and says what it received."""

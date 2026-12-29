@@ -68,6 +68,7 @@ from maxtext.configs import maxtext_engine_types
 from maxtext.configs import pyconfig
 from maxtext.integration.tunix.tunix_adapter import TunixMaxTextAdapter
 from maxtext.trainers.pre_train import train_compile as pre_train_compile
+from maxtext.training_engine import engine_kernels
 from maxtext.training_engine import grpo_engine_compile
 from maxtext.training_engine import maxtext_engine
 from maxtext.training_engine import maxtext_engine_compile
@@ -651,9 +652,9 @@ class CompileHelpersTest(absltest.TestCase):
       self.assertEqual(shaped[key].dtype, array.dtype, key)
 
   def test_an_abstract_batch_is_traced_rather_than_closed_over(self):
-    """`_is_jax_dynamic` decides this, and a batch it classifies static is not passed at all."""
+    """`is_jax_dynamic` decides this, and a batch it classifies static is not passed at all."""
     batch = _batch(_config(), 0)
-    dynamic, static = maxtext_engine._split_static_and_dynamic(_abstract(batch))
+    dynamic, static = engine_kernels.split_static_and_dynamic(_abstract(batch))
 
     self.assertEmpty(static)
     self.assertEqual(sorted(dynamic), sorted(batch))

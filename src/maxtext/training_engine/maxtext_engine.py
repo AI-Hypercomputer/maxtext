@@ -43,18 +43,16 @@ from maxtext.integration.vllm.convert_utils import (
     resolve_prefuse_moe_weights,
     resolve_rollout_tp,
 )
-from maxtext.m3.infra import offload as m3_offload
 from maxtext.optimizers import optimizers
 from maxtext.trainers.pre_train import train as maxtext_train
 from maxtext.training_engine import checkpointing
+from maxtext.training_engine import engine_kernels
 from maxtext.training_engine import engine_sharding
 from maxtext.training_engine import engine_types
 from maxtext.training_engine import inflight_throttler
 from maxtext.training_engine import metrics as metrics_module
 from maxtext.training_engine import micro_step_profiler as profiler_module
 from maxtext.training_engine import rl_engine
-from maxtext.utils import max_utils
-from maxtext.utils import maxtext_utils
 from maxtext.utils import model_creation_utils
 from maxtext.utils import train_utils
 import numpy as np
@@ -71,78 +69,8 @@ EMPTY_METRICS_BUFFER_ID = engine_types.EMPTY_METRICS_BUFFER_ID
 # keyed by these, and so is the ahead-of-time entry point in `maxtext_engine_compile`.
 KERNEL_NAMES = engine_types.KERNEL_NAMES
 
-
-def _is_jax_dynamic(value: Any) -> bool:
-  """Returns True if `value` can cross a `jax.jit` boundary as a traced argument.
-
-  A `gen_model_input_fn` returns the loss function's keyword arguments, and only some of
-  them are arrays. Tunix's GRPO adapter, for instance, returns a `TrainExample` alongside
-  an `algo_config` object and integer `pad_id`/`eos_id`. The arrays must be traced; the
-  rest must be closed over, or `jax.jit` rejects the call outright. `jax.ShapeDtypeStruct`
-  counts too: `compile_kernels()` drives the whole path on shapes alone, and an aval closed over as a
-  constant cannot be traced at all.
-  """
-  leaves = jax.tree.leaves(value)
-  if not leaves:
-    # An all-`None` subtree (e.g. an unset `ref_per_token_logps`) flattens to nothing. It
-    # carries no data either way, so tracing it is harmless and keeps the treedef intact.
-    return True
-  return any(isinstance(leaf, (jax.Array, jax.ShapeDtypeStruct, np.ndarray, np.generic)) for leaf in leaves)
-
-
-def _split_static_and_dynamic(batch: Any) -> tuple[Any, dict[str, Any]]:
-  """Splits a loss-input batch into traced arrays and closed-over constants.
-
-  Only dict batches can be split -- those are the ones produced by a `gen_model_input_fn`,
-  whose entries are named keyword arguments. Anything else is MaxText's positional `data`
-  and is passed through untouched.
-
-  The split has a consequence worth stating plainly: whatever lands in `static` is
-  **closed over** by the compiled kernel, not passed to it. If a `gen_model_input_fn`
-  returns a different static value on a later call -- a swapped `algo_config`, a pad id
-  that varies by step -- the kernel keeps using the one captured at compile time. That
-  would be a wrong answer with no error and no log line, so `_batch_signature` includes
-  the static half by value and a change forces a recompile. Do not drop it from the
-  signature as a cost saving; the comparison is over a handful of small objects, while the
-  failure it prevents is silent.
-
-  Returns:
-    `(dynamic, static)`. `static` is empty for non-dict batches.
-  """
-  if not isinstance(batch, dict):
-    return batch, {}
-  dynamic: dict[str, Any] = {}
-  static: dict[str, Any] = {}
-  for key, value in batch.items():
-    # Python scalars are constants in practice (`pad_id`, `eos_id`) and are better baked
-    # into the executable than traced, which would defeat constant folding in the masks
-    # they build.
-    if isinstance(value, (int, float, bool)) or not _is_jax_dynamic(value):
-      static[key] = value
-    else:
-      dynamic[key] = value
-  return dynamic, static
-
-
-def _batch_signature(dynamic_batch: Any, static_batch: dict[str, Any]) -> Any:
-  """Returns a key identifying everything a compiled kernel was built against.
-
-  Two halves, for two different reasons:
-
-  - the traced half by treedef/shape/dtype, because `in_shardings` is baked into the
-    compiled callable, so a batch whose structure differs needs a fresh one. Without this
-    the second structure raises a confusing `in_shardings` prefix-mismatch instead of
-    simply recompiling.
-  - the static half by value, because those are *closed over* by the compiled kernel. A
-    caller that changes one -- a different `algo_config`, a scheduled `pad_id` -- would
-    otherwise keep silently computing against the value captured at compile time.
-
-  Compared with `!=` rather than hashed: the static half holds arbitrary caller objects,
-  and common ones (`types.SimpleNamespace`) define `__eq__` and are therefore unhashable.
-  """
-  leaves, treedef = jax.tree.flatten(dynamic_batch)
-  shapes = tuple((jnp.shape(leaf), jnp.result_type(leaf)) for leaf in leaves)
-  return (treedef, shapes, static_batch)
+# Compatibility alias for external callers still importing from `maxtext_engine`.
+_split_static_and_dynamic = engine_kernels.split_static_and_dynamic
 
 
 def _strip_metadata(payload: Any) -> Any:
@@ -152,97 +80,13 @@ def _strip_metadata(payload: Any) -> Any:
   return payload
 
 
-def _to_tunix_weighted_metric(value: Any) -> Any:
-  """Converts plain `engine_types.WeightedMetric` to `tunix.sft.utils.WeightedMetric`.
-
-  Preserves `tunix.sft.utils.WeightedMetric` and all `WeightedMetric` subclasses
-  (both Tunix and MaxText) untouched. Inspects Python types only so it is safe
-  during `jax.jit` tracing.
-  """
-  if type(value) is engine_types.WeightedMetric:  # pylint: disable=unidiomatic-typecheck
-    return sft_utils.WeightedMetric(
-        unreduced_sum=value.unreduced_sum,
-        denominator=value.denominator,
-        eps=value.eps,
-        min_denom=value.min_denom,
-    )
-  return value
-
-
-def _normalize_aux_metrics(aux: Mapping[str, Any]) -> dict[str, Any]:
-  """Normalizes plain `engine_types.WeightedMetric` entries in an aux dict."""
-  return {
-      key: (_normalize_aux_metrics(value) if isinstance(value, dict) else _to_tunix_weighted_metric(value))
-      for key, value in aux.items()
-  }
-
-
 def _normalize_loss_output(out: Any, has_aux: bool) -> sft_utils.LossOutput:
-  """Normalizes whatever a loss function returned into `tunix.sft.utils.LossOutput`.
-
-  Shared by the training and evaluation kernels. Accepts both `tunix.sft.utils`
-  (Tunix) and `engine_types` (MaxText) `LossOutput`/`WeightedMetric` instances
-  as well as 2-element `(loss, aux)` tuples.
-
-  Args:
-    out: The loss function's return value.
-    has_aux: Whether the caller considers a 2-tuple's second element to be
-      auxiliary output worth recording.
-
-  Returns:
-    The equivalent `tunix.sft.utils.LossOutput`.
-
-  Raises:
-    TypeError: If `out` matches none of the accepted shapes.
-  """
-  if isinstance(out, (sft_utils.LossOutput, engine_types.LossOutput)):
-    aux_metrics = _normalize_aux_metrics(out.aux_metrics) if isinstance(out.aux_metrics, Mapping) else out.aux_metrics
-    return sft_utils.LossOutput(
-        primary_loss=_to_tunix_weighted_metric(out.primary_loss),
-        aux_metrics=aux_metrics,
-    )
-  if isinstance(out, sft_utils.WeightedMetric) or engine_types.is_weighted_metric(out):
-    return sft_utils.LossOutput(primary_loss=_to_tunix_weighted_metric(out), aux_metrics={})
-  if isinstance(out, (tuple, list)) and len(out) == 2:
-    loss_val, aux = out
-    if isinstance(loss_val, sft_utils.WeightedMetric) or engine_types.is_weighted_metric(loss_val):
-      primary_loss = _to_tunix_weighted_metric(loss_val)
-    elif isinstance(aux, dict) and "xent_sum" in aux and "total_weights" in aux:
-      # `maxtext_train.loss_fn` (`src/maxtext/trainers/pre_train/train.py`) is shared with the
-      # `pre_train` loop, where `aux["moe_lb_loss"]`, `aux["indexer_loss"]`, and
-      # `aux["mtp_loss"]` must remain per-microbatch normalized means for metric logging. Scale
-      # them by `total_weights` here to reconstruct the token-weighted sum for `WeightedMetric`
-      # aggregation across variable-token micro-batches.
-      if "aux_loss" in aux and aux["aux_loss"] is not None:
-        # `CausalLM` models emit their weighted auxiliary objective in `aux["aux_loss"]` while keeping
-        # `aux["moe_lb_loss"]` / `aux["mtp_loss"]` / `aux["indexer_loss"]` unweighted for logging.
-        aux_loss = jnp.asarray(aux["aux_loss"], jnp.float32)
-      else:
-        aux_loss = sum(
-            jnp.asarray(aux[key], jnp.float32)
-            for key in ("moe_lb_loss", "indexer_loss", "mtp_loss")
-            if aux.get(key) is not None
-        )
-      primary_loss = sft_utils.WeightedMetric(
-          unreduced_sum=aux["xent_sum"] + aux_loss * jnp.asarray(aux["total_weights"], jnp.float32),
-          denominator=aux["total_weights"],
-      )
-    else:
-      raise TypeError(
-          f"Cannot construct WeightedMetric from 2-tuple loss return with elements "
-          f"of type ({type(loss_val).__name__}, {type(aux).__name__}). Expected first element to be a "
-          "WeightedMetric, or second element to be a dict containing 'xent_sum' and 'total_weights'."
-      )
-
-    aux_metrics = _normalize_aux_metrics(aux) if (has_aux and isinstance(aux, dict)) else {}
-    return sft_utils.LossOutput(
-        primary_loss=primary_loss,
-        aux_metrics=aux_metrics,
-    )
-  raise TypeError(
-      f"Unsupported return type from loss function: {type(out)}. "
-      "Expected LossOutput, WeightedMetric, "
-      "or a 2-element tuple/list: (loss, aux_metrics)."
+  """Normalizes whatever a loss function returned into `tunix.sft.utils.LossOutput`."""
+  return engine_kernels.normalize_loss_output(
+      out,
+      has_aux,
+      loss_output_cls=sft_utils.LossOutput,
+      weighted_metric_cls=sft_utils.WeightedMetric,
   )
 
 
@@ -510,31 +354,12 @@ class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):  # pylint: disable=abst
     )
     self._checkpoint_multiprocessing_options = checkpoint_multiprocessing_options
     self._init_rng = jax.random.PRNGKey(training_config.init_weights_seed)
-    self._loss_fn: Callable[..., Any] | None = None
-    self._fwd_only_fn: Callable[..., Any] | None = None
-    # Defaults to True so the built-in `maxtext_train.loss_fn` -- which returns
-    # `(loss, aux)` with real aux and is used whenever `with_loss_fn` is never called --
-    # keeps recording its aux metrics. `with_loss_fn` overrides this per its own default.
-    self._has_aux: bool = True
     self._gen_model_input_fn: Callable[[Any], dict[str, Any]] | None = None
     if not training_config.model_name:
       raise ValueError("training_config.model_name must be specified")
     self._model = self._build_model(wrap_with_tunix_adapter, tokenizer_pad_id)
     if self._mesh is None:
       raise ValueError("Model builder must provide or derive a device mesh.")
-    # Set together by `_compile_for_batch` when the data-parallel all-reduce can be deferred
-    # to the optimizer step; all three `None` selects the untagged path. The parameters as
-    # `_fwd_bwd_kernel` differentiates them, the gradients as they cross every kernel
-    # boundary, and the gradients once reduced. See `_deferred_all_reduce_shardings`.
-    self._reduced_params_shardings: Any = None
-    self._unreduced_grad_shardings: Any = None
-    self._plain_grad_shardings: Any = None
-    # Set together by `_compile_for_batch` when Zero-1 is on: the parameters as
-    # `_update_kernel` shards them to meet the optimizer state, and as it hands them back.
-    # `None` keeps the whole update on the replicated layout. See `_zero1_active`.
-    self._zero1_params_shardings: Any = None
-    self._gathered_params_shardings: Any = None
-    self._zero1_warned = False
     # `create_training_optimizer` returns a raw optax GradientTransformation. `TrainStateNNX.apply_gradients`
     # calls `optimizer.update(model, grads)`, which is the nnx.Optimizer signature, and
     # `checkpointing.CheckpointState` expects an nnx.Optimizer too, so wrap it here. `wrt=nnx.Param`
@@ -623,59 +448,6 @@ class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):  # pylint: disable=abst
     model, self._mesh = model_or_model_mesh_pair
     return model
 
-  def with_loss_fn(self, customized_fn: Callable[..., Any], has_aux: bool = False) -> "MaxTextTrainingEngine":
-    """Overrides the default autoregressive loss function with a custom RL loss.
-
-    Args:
-      customized_fn: Custom loss callable matching the MaxText loss signature.
-      has_aux: Whether `customized_fn` returns auxiliary output alongside the loss, i.e.
-        the `(loss, aux)` tuple form. When False, an aux returned that way is not recorded
-        as metrics -- though it is still read when the primary loss must be derived from
-        its `xent_sum`/`total_weights`. Structured returns (`LossOutput`, `WeightedMetric`)
-        carry their aux intrinsically rather than alongside, so they are unaffected.
-
-    Returns:
-      self, for chaining.
-    """
-    self._loss_fn = customized_fn
-    self._has_aux = has_aux
-    self._compiled = False
-    self._compiled_eval = None
-    self._compiled_eval_signature = None
-    return self
-
-  def with_fwd_only_fn(self, fn: Callable[..., Any]) -> "MaxTextTrainingEngine":
-    """Sets the read-only callback `fwd_only` runs; the forward-only counterpart of `with_loss_fn`.
-
-    Invalidates any cached forward-only JIT executable.
-
-    Args:
-      fn: Called as `fn(model, payload)` under `jax.jit`, where `model` is a
-        read-only copy of the trainer model (`nnx.merge(..., copy=True)` and
-        `mdl.eval()`; note `TunixMaxTextAdapter` does not forward
-        `config.enable_dropout`, so `Transformer`'s default `enable_dropout=True`
-        overrides `mdl.eval()` and dropout stays active iff `dropout_rate > 0`)
-        and `payload` is the sharded input payload. Must return a pytree of arrays.
-
-    Returns:
-      self, for chaining.
-    """
-
-    def fwd_only(
-        graphdef: Any,
-        params: Any,
-        rest: Any,
-        payload: datatypes.TrainerPayload,
-    ) -> Any:
-      mdl = nnx.merge(graphdef, params, rest, copy=True)
-      mdl.eval()
-      return fn(mdl, payload)
-
-    self._fwd_only_fn = fwd_only
-    self._compiled_fwd_only = None
-    self._compiled_fwd_only_signature = None
-    return self
-
   def with_gen_model_input_fn(self, gen_model_input_fn: Callable[[Any], dict[str, Any]]) -> "MaxTextTrainingEngine":
     """Sets the last-mile adapter mapping a payload to the loss fn's kwargs.
 
@@ -699,549 +471,49 @@ class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):  # pylint: disable=abst
     self._compiled_eval_signature = None
     return self
 
-  def _fwd_bwd_kernel(self, params, rest, batch):
-    """Executes a single forward and backward pass.
+  def _default_loss_fn(self) -> Callable[..., Any]:
+    """Returns MaxText's autoregressive pre-train loss as the default loss callable."""
+    return maxtext_train.loss_fn
 
-    Args:
-      params: Pure `nnx.Param` state to differentiate against.
-      rest: The model's remaining (non-parameter) pure state.
-      batch: Loss-function inputs for this micro-batch.
-
-    Returns:
-      `(primary_loss, aux_metrics, new_rest, grads, denominator)`: this micro-batch's gradients,
-      not yet normalized, in `grad_dtype` except the leaves in `_uncast_grad_mask`, which keep the
-      parameters' dtype, and exactly zero for the parameters `trainable_parameters_mask` freezes;
-      and the loss denominator to normalize them by.
-    """
-    loss_callable = self._loss_fn if self._loss_fn is not None else maxtext_train.loss_fn
-
-    def diff_wrapper(p, r, b):
-      # Stop gradients on frozen parameters before tracing the backward pass so XLA omits
-      # their weight-gradient ops and returns exact zeros; `_update_kernel` then computes
-      # `grad_norm`, clipping, and optimizer updates over trainable parameters alone.
-      p = self._stop_frozen_gradients(p)
-      mdl = nnx.merge(self._model_graphdef, p, r, copy=True)
-      if self._gen_model_input_fn is not None:
-        # A gen_model_input_fn maps a payload to the loss fn's *keyword arguments* -- see
-        # `with_gen_model_input_fn` -- so its output is unpacked rather than passed as the
-        # positional `data`. This is how Tunix invokes losses
-        # (`loss_fn(model, **gen_model_input_fn(payload))`), which lets a Tunix loss such
-        # as `algo_core.grpo_loss_fn` be used with no adapter.
-        if not isinstance(b, dict):
-          raise TypeError(
-              "gen_model_input_fn must return a dict of loss-fn keyword arguments, got " f"{type(b).__name__}."
-          )
-        out = loss_callable(mdl, **b)
-      else:
-        # No adapter set: the loss is a MaxText one, called MaxText's way.
-        out = loss_callable(mdl, self._config, b, None, None, is_train=True)
-      # Strip ephemeral `sow` intermediates so custom losses never widen `new_r` relative to `rest`.
-      nnx.pop(mdl, nnx.Intermediate)
-      _, _, new_r = nnx.split(mdl, nnx.Param, ...)
-
-      loss_out = _normalize_loss_output(out, self._has_aux)
-      return loss_out.primary_loss.unreduced_sum, (loss_out, new_r)
-
-    if self._reduced_params_shardings is not None:
-      # Tag the differentiated parameters `reduced` over the data axis, so their cotangents
-      # come out `unreduced` and their accumulation stays replica-local -- the
-      # cross-replica all-reduce then runs once, in `_update_kernel`. Deliberately outside
-      # `diff_wrapper`: autodiff transposes a reshard, so the same call one line further in
-      # would put an all-reduce back into every micro-batch.
-      params = jax.tree.map(jax.sharding.reshard, params, self._reduced_params_shardings)
-
-    # Every non-raising branch of `diff_wrapper` builds a LossOutput, so `loss_out` is always
-    # one. The value returned by `value_and_grad` is the unreduced sum that was
-    # differentiated, which `loss_out.primary_loss` already carries, so it is discarded here.
-    selective_offload = m3_offload.is_selective_host_offload_enabled(self._config)
-    if selective_offload:
-      if isinstance(batch, dict):
-        engine_input_tokens = batch.get("inputs")
-        if engine_input_tokens is None and self._gen_model_input_fn is not None:
-          engine_input_tokens = batch.get("input_tokens")
-        engine_segment_ids = batch.get("inputs_segmentation")
-        if engine_segment_ids is None and self._gen_model_input_fn is not None:
-          engine_segment_ids = batch.get("segment_ids")
-      else:
-        engine_input_tokens = None
-        engine_segment_ids = None
-      (_, (loss_out, new_rest)), micro_grads = m3_offload.engine_value_and_grad(
-          diff_wrapper,
-          self._model_graphdef,
-          params,
-          rest,
-          batch,
-          input_tokens=engine_input_tokens,
-          segment_ids=engine_segment_ids,
-          param_shardings=self._selective_grad_shardings,
-          freeze_mask=self._freeze_mask_for(params),
-      )
-    else:
-      grad_func = jax.value_and_grad(diff_wrapper, argnums=0, has_aux=True)
-      (_, (loss_out, new_rest)), micro_grads = grad_func(params, rest, batch)
-
-    # Summed in `grad_dtype` by `_accumulate_kernel`. A float32 `grad_dtype` holds a float32
-    # accumulator tree across kernel calls, and a second one while `fwd_bwd` runs, since these
-    # gradients are returned in that dtype.
-    to_grad_dtype = functools.partial(engine_sharding.to_grad_dtype, self._config)
-    if self._uncast_grad_mask is None:
-      if selective_offload and self._selective_grad_shardings is not None:
-        micro_grads = jax.tree.map(to_grad_dtype, micro_grads, self._selective_grad_shardings)
-      else:
-        micro_grads = jax.tree.map(to_grad_dtype, micro_grads)
-    else:
-      # Leaves whose gradients are summed across devices by an all-reduce alone are cast as they
-      # join the running sum instead: `_start_running_sum` for the first micro-batch of an update,
-      # `_accumulate_kernel` for the others. See `_all_reduced_grad_mask`.
-      if selective_offload and self._selective_grad_shardings is not None:
-        micro_grads = jax.tree.map(
-            lambda g, uncast, sh: g if uncast else to_grad_dtype(g, sh),
-            micro_grads,
-            self._uncast_grad_mask,
-            self._selective_grad_shardings,
-        )
-      else:
-        micro_grads = jax.tree.map(
-            lambda g, uncast: g if uncast else to_grad_dtype(g), micro_grads, self._uncast_grad_mask
-        )
-
-    # Accumulated UNREDUCED, with no `1/denominator` applied: `_update_kernel` divides once
-    # by the total, so the optimizer sees `sum(grads)/sum(denom)` rather than a mean of
-    # per-micro-batch means, which overweights short micro-batches. Same as
-    # `gradient_accumulation.py` in the pre-train path.
-    denominator = loss_out.primary_loss.denominator.astype(jnp.float32)
-    return loss_out.primary_loss, loss_out.aux_metrics, new_rest, micro_grads, denominator
-
-  @staticmethod
-  def _accumulate_kernel(acc_grads, acc_denom, grads, denominator, grad_shardings=None):
-    """Adds one micro-batch's gradients and loss denominator to the running sums.
-
-    Each micro-batch runs the same forward/backward program without receiving the running sum.
-    Keeping accumulation separate avoids XLA folding the addition into large backward ops such as
-    the token embedding's gradient scatter-add, which would gather an unsharded copy of that leaf
-    and raise peak memory. Every leaf is summed here by an elementwise addition in `grad_dtype`,
-    after casting any leaf `_fwd_bwd_kernel` returned in the parameters' dtype
-    (`_uncast_grad_mask`).
-
-    Because `_fwd_bwd_kernel` returns each micro-batch's gradients as its own tree, one extra
-    gradient tree in `grad_dtype` is live alongside the running sum between `fwd_bwd` and
-    `accumulate`.
-
-    Args:
-      acc_grads: Gradients summed over the earlier micro-batches of this update.
-      acc_denom: Loss denominators summed alongside `acc_grads`.
-      grads: This micro-batch's gradients, as `_fwd_bwd_kernel` returns them.
-      denominator: This micro-batch's loss denominator.
-
-    Returns:
-      `(acc_grads + grads, acc_denom + denominator)`.
-    """
-    if m3_offload.has_host_leaves(acc_grads) or m3_offload.has_host_leaves(grads):
-      if grad_shardings is not None:
-        return (
-            jax.tree.map(m3_offload.accumulate_grad_leaves, acc_grads, grads, grad_shardings),
-            acc_denom + denominator,
-        )
-      return jax.tree.map(m3_offload.accumulate_grad_leaves, acc_grads, grads), acc_denom + denominator
-    return jax.tree.map(lambda acc, g: acc + g.astype(acc.dtype), acc_grads, grads), acc_denom + denominator
-
-  def _update_kernel(
-      self, state_pure, accumulated_grads, accumulated_denominator, mean_loss, optimizer_device_shardings=None
-  ):
-    """Applies accumulated gradients to update the NNX model state.
-
-    A step whose gradient norm is not finite (`skip_step_on_nan`) leaves the state unchanged.
-
-    Args:
-      state_pure: The train state's pure form.
-      accumulated_grads: Gradients summed over this step's micro-batches, not yet normalized.
-      accumulated_denominator: The summed loss denominators to normalize them by.
-      mean_loss: Mean micro-batch loss, read only under `skip_step_on_spikes`.
-      optimizer_device_shardings: Device shardings to move a pinned-host optimizer state onto
-        under `optimizer_memory_host_offload`, or None when offload is disabled.
-
-    Returns:
-      `(new_state_pure, grad_norm, is_skipped)`. `grad_norm` doubles as the throttler's
-      handle on this update; see the `add_computation` call in `update()`. `is_skipped` is None
-      when no skip rule is on.
-    """
-    is_skipped_val = (
-        jnp.array(0.0, dtype=jnp.float32) if self._config.skip_step_on_nan or self._config.skip_step_on_spikes else None
-    )
-    if optimizer_device_shardings is not None:
-      # Move optimizer state onto device shardings before the update so optimizer arithmetic
-      # runs on device arrays (`jax.device_put` is a no-op for leaves already on device);
-      # `out_shardings` returns offloaded leaves to pinned host while resident leaves stay on device.
-      state_pure = engine_sharding.with_optimizer_state(
-          state_pure,
-          jax.device_put(state_pure[engine_sharding.OPTIMIZER_STATE_KEY], optimizer_device_shardings),
-      )
-    # Where the gradients have to land before the optimizer can use them. Under Zero-1
-    # that is the sharded layout the moments live on; otherwise the plain parameter one.
-    grad_target = self._zero1_params_shardings
-    if grad_target is None:
-      grad_target = self._plain_grad_shardings
-    if grad_target is not None:
-      # Resharding away from `unreduced` -- a per-replica partial sum over this step's
-      # micro-batches -- emits the single cross-replica reduction before division,
-      # norm, clipping, and the optimizer run. When deferral is off and Zero-1 is on,
-      # this slices onto the optimizer's layout locally.
-      accumulated_grads = jax.tree.map(jax.sharding.reshard, accumulated_grads, grad_target)
-    if self._zero1_params_shardings is not None:
-      # Meet the gradients and the moments on the sharded layout. Free -- slicing a
-      # replicated array is local -- and it is what makes the optimizer's arithmetic,
-      # and the memory traffic under it, run on 1/N of every parameter.
-      state_pure = engine_sharding.reshard_model_params(state_pure, self._zero1_params_shardings)
-    # A zero total denominator means every micro-batch was empty; yield zeros rather than a NaN.
-    has_weights = accumulated_denominator > 0
-    safe_denominator = jnp.where(has_weights, accumulated_denominator, 1.0)
-
-    def normalize(g):
-      # Divide in at least float32, then cast back: bf16 holds integers exactly only up to 256,
-      # so a bf16 denominator would round the token count. Elementwise, so under `jax.jit` the
-      # casts fuse and no float32 copy of the tree is kept.
-      wide = jnp.promote_types(g.dtype, jnp.float32)
-      return jnp.where(has_weights, (g.astype(wide) / safe_denominator).astype(g.dtype), jnp.zeros_like(g))
-
-    selective_offload = m3_offload.is_selective_host_offload_enabled(self._config)
-    active_grad_sh = (
-        self._zero1_params_shardings if self._zero1_params_shardings is not None else self._selective_grad_shardings
-    )
-    if selective_offload:
-      inv_denom = jnp.where(has_weights, 1.0 / safe_denominator, jnp.float32(0.0))
-      if active_grad_sh is not None:
-        grads = jax.tree.map(
-            lambda g, sh: m3_offload.scale_grad_leaf(g, inv_denom, sharding=sh), accumulated_grads, active_grad_sh
-        )
-      else:
-        grads = jax.tree.map(lambda g: m3_offload.scale_grad_leaf(g, inv_denom), accumulated_grads)
-    else:
-      grads = jax.tree.map(normalize, accumulated_grads)
-    # Compute global grad_norm in float32 before clipping so a sum of squares over bf16
-    # does not overflow. Frozen parameters already have exact zero gradients from
-    # `_stop_frozen_gradients` in `_fwd_bwd_kernel`, so they do not contribute to `grad_norm`.
-    if selective_offload:
-      grad_norm = m3_offload.l2norm_pytree(grads, shardings=active_grad_sh)
-    else:
-      grad_norm = max_utils.l2norm_pytree(jax.tree.map(lambda g: g.astype(jnp.float32), grads))
-    if self._config.skip_step_on_nan:
-      should_skip = jnp.logical_not(jnp.isfinite(grad_norm))
-      # Zeroed, so a non-finite gradient cannot reach the optimizer's arithmetic either.
-      if selective_offload:
-        grads = m3_offload.zero_tree_if(should_skip, grads, shardings=active_grad_sh)
-      else:
-        grads = jax.tree.map(lambda g: jnp.where(should_skip, jnp.zeros_like(g), g), grads)
-
-    if self._config.gradient_clipping_threshold > 0:
-      if selective_offload:
-        grads = m3_offload.clip_grads_by_global_norm(
-            grads, self._config.gradient_clipping_threshold, shardings=active_grad_sh
-        )
-      else:
-        grads = maxtext_utils.apply_gradient_clipping(grads, None, self._config.gradient_clipping_threshold)
-    local_state = nnx.merge(self._state_graphdef, state_pure, copy=True)
-    sr_seed = self._config.init_weights_seed if self._config.param_update_stochastic_rounding else None
-    if selective_offload and sr_seed is not None:
-      raise ValueError("selective_host_offload=True is not supported with param_update_stochastic_rounding=True.")
-    with m3_offload.active_param_shardings(active_grad_sh if selective_offload else None):
-      if self._config.skip_step_on_spikes:
-        local_state.apply_gradients(grads, loss=mean_loss, grad_norm=grad_norm, stochastic_rounding_seed=sr_seed)
-      else:
-        local_state.apply_gradients(grads, stochastic_rounding_seed=sr_seed)
-    _, new_state_pure = nnx.split(local_state)
-    if self._config.skip_step_on_spikes and engine_sharding.OPTIMIZER_STATE_KEY in new_state_pure:
-      opt_state = nnx.to_pure_dict(new_state_pure[engine_sharding.OPTIMIZER_STATE_KEY])["opt_state"]
-      if isinstance(opt_state, dict) and "is_skipped" in opt_state:
-        is_skipped_val = opt_state["is_skipped"].astype(jnp.float32)
-    if self._config.skip_step_on_nan:
-      if selective_offload:
-        new_state_pure = m3_offload.select_tree_if(
-            should_skip, state_pure, new_state_pure, shardings=self._selective_state_shardings
-        )
-      else:
-        new_state_pure = jax.tree.map(lambda new, old: jnp.where(should_skip, old, new), new_state_pure, state_pure)
-      is_skipped_val = jnp.where(should_skip, 1.0, is_skipped_val)
-
-    if self._zero1_params_shardings is not None:
-      # The one all-gather Zero-1 costs: each replica updated its own slice of every
-      # parameter, and the forward pass needs all of them. The moments stay behind,
-      # sharded, which is the whole point.
-      new_state_pure = engine_sharding.reshard_model_params(new_state_pure, self._gathered_params_shardings)
-    return new_state_pure, grad_norm, is_skipped_val
-
-  def _eval_kernel(self, params, rest, batch):
-    """Executes a single forward pass, returning the loss and its aux metrics.
-
-    Returns:
-      `(primary_loss, aux_metrics)` -- a `WeightedMetric` and a dict.
-    """
-    loss_callable = self._loss_fn if self._loss_fn is not None else maxtext_train.loss_fn
-    mdl = nnx.merge(self._model_graphdef, params, rest, copy=True)
+  def _invoke_loss(self, model: Any, batch: Any, *, is_train: bool) -> Any:
+    """Invokes the active loss callable, unpacking kwargs when `gen_model_input_fn` is set."""
     if self._gen_model_input_fn is not None:
       if not isinstance(batch, dict):
         raise TypeError(
             "gen_model_input_fn must return a dict of loss-fn keyword arguments, got " f"{type(batch).__name__}."
         )
-      out = loss_callable(mdl, **batch)
-    else:
-      out = loss_callable(mdl, self._config, batch, None, None, is_train=False)
+      loss_callable = self._loss_fn if self._loss_fn is not None else self._default_loss_fn()
+      return loss_callable(model, **batch)
+    return super()._invoke_loss(model, batch, is_train=is_train)
 
-    loss_out = _normalize_loss_output(out, self._has_aux)
-    return loss_out.primary_loss, loss_out.aux_metrics
+  def _normalize_loss_output(self, out: Any, has_aux: bool) -> sft_utils.LossOutput:
+    """Normalizes loss outputs into `tunix.sft.utils.LossOutput` for Tunix RL callers."""
+    return _normalize_loss_output(out, has_aux)
 
-  def _needs_recompile(self, signature: Any, previous: Any) -> bool:
-    """Returns whether the compiled kernel is stale for `signature`."""
-    if previous is None:
-      return True
-    if previous[:2] != signature[:2]:
-      return True
-    try:
-      return bool(previous[2] != signature[2])
-    except (TypeError, ValueError) as exc:
-      raise TypeError(
-          "Static loss arguments could not be compared for equality "
-          "(for example, a fresh container holding a JAX/NumPy array was returned as a static "
-          "argument). Pass arrays as top-level batch entries so they are traced, or reuse the "
-          "same config instance across steps."
-      ) from exc
+  def _extract_offload_tokens(self, batch: Any) -> tuple[Any, Any]:
+    """Extracts offload tokens, falling back to Tunix's `input_tokens`/`segment_ids` keys."""
+    input_tokens, segment_ids = super()._extract_offload_tokens(batch)
+    if isinstance(batch, dict) and self._gen_model_input_fn is not None:
+      if input_tokens is None:
+        input_tokens = batch.get("input_tokens")
+      if segment_ids is None:
+        segment_ids = batch.get("segment_ids")
+    return input_tokens, segment_ids
+
+  def _resolve_dummy_data(self, dummy_data: Any) -> Any:
+    """Populates routed experts on Tunix `RLTrainerPayload` before ahead-of-time compile."""
+    if isinstance(dummy_data, datatypes.RLTrainerPayload):
+      # Keep lazy: Tunix-free unit tests (e.g. model_sharding_test) import this module without tunix.rl.train.
+      from tunix.rl.train import abstract_trainer  # pylint: disable=import-outside-toplevel
+
+      return abstract_trainer.resolve_dummy_routed_experts(self, dummy_data)
+    return dummy_data
 
   def _prepare_batch(self, payload: Any) -> Any:
     """Maps a payload to the inputs the loss function is called with."""
     if self._gen_model_input_fn is not None:
       return self._gen_model_input_fn(_strip_metadata(payload))
     return super()._prepare_batch(payload)
-
-  def _build_jitted_kernels(self, dynamic_batch: Any, static_batch: dict[str, Any]) -> dict[str, Any]:
-    """Builds the sharded `jax.jit` wrappers for one batch structure and populates dispatch shardings."""
-    self._settle_state()
-    self._refresh_pure_state()
-    state_pure = self._read_state_pure()
-    params_pure, rest_pure = self._read_model_pure(self._live_model())
-    self._freeze_mask_for(params_pure)
-
-    def fwd_bwd(params, rest, dynamic):
-      batch = {**dynamic, **static_batch} if isinstance(dynamic, dict) else dynamic
-      return self._fwd_bwd_kernel(params, rest, batch)
-
-    def accumulate(acc_grads, acc_denom, grads, denominator):
-      return self._accumulate_kernel(acc_grads, acc_denom, grads, denominator, self._selective_grad_shardings)
-
-    def update(state_pure, accumulated_grads, accumulated_denominator, mean_loss):
-      return self._update_kernel(
-          state_pure, accumulated_grads, accumulated_denominator, mean_loss, self._optimizer_device_shardings
-      )
-
-    replicated = jax.sharding.NamedSharding(self._mesh, jax.sharding.PartitionSpec())
-    state_mesh_shardings = jax.tree.map(self._mesh_sharding, state_pure)
-    params_shardings = jax.tree.map(self._mesh_sharding, params_pure)
-    rest_shardings = jax.tree.map(self._mesh_sharding, rest_pure)
-    batch_shardings = self._batch_data_shardings(dynamic_batch)
-    # Defer cross-replica gradient reduction to `_update_kernel` under pure data parallelism.
-    self._reduced_params_shardings, self._unreduced_grad_shardings = engine_sharding.deferred_all_reduce_shardings(
-        self._config, self._mesh, params_shardings
-    )
-    self._zero1_params_shardings, declined = engine_sharding.zero1_shardings_for(
-        self._config, self._mesh, params_pure, params_shardings
-    )
-    if declined is not None and self._config.shard_optimizer_over_data and not self._zero1_warned:
-      self._zero1_warned = True
-      logging.warning(engine_sharding.ZERO1_DECLINED_WARNING, declined)
-    self._gathered_params_shardings = params_shardings if self._zero1_params_shardings is not None else None
-    grad_shardings = self._unreduced_grad_shardings
-    if grad_shardings is None:
-      grad_shardings = params_shardings
-      self._plain_grad_shardings = None
-    else:
-      self._plain_grad_shardings = params_shardings
-    self._selective_grad_shardings = grad_shardings
-    if self._zero1_params_shardings is not None and engine_sharding.MODEL_STATE_KEY in state_mesh_shardings:
-      _, rest_model_sh = nnx.split_state(state_mesh_shardings[engine_sharding.MODEL_STATE_KEY], nnx.Param, ...)
-      self._selective_state_shardings = engine_sharding.with_model_state(
-          state_mesh_shardings, nnx.merge_state(self._zero1_params_shardings, rest_model_sh)
-      )
-    else:
-      self._selective_state_shardings = state_mesh_shardings
-    self._uncast_grad_mask = engine_sharding.all_reduced_grad_mask(self._config, self._mesh, grad_shardings, params_pure)
-    self._cast_uncast_grads = None
-    if self._uncast_grad_mask is not None:
-      uncast_shardings = [
-          leaf_sharding
-          for leaf_sharding, uncast in zip(jax.tree.leaves(grad_shardings), jax.tree.leaves(self._uncast_grad_mask))
-          if uncast
-      ]
-      to_grad_dtype = functools.partial(engine_sharding.to_grad_dtype, self._config)
-      self._cast_uncast_grads = jax.jit(
-          lambda leaves: [to_grad_dtype(g, sh) for g, sh in zip(leaves, uncast_shardings)],
-          in_shardings=(uncast_shardings,),
-          out_shardings=uncast_shardings,
-      )
-    self._optimizer_device_shardings = None
-    if self._config.optimizer_memory_host_offload and not m3_offload.is_selective_host_offload_enabled(self._config):
-      self._optimizer_device_shardings = jax.tree.map(
-          lambda s: s.with_memory_kind(engine_sharding.DEVICE_MEMORY_KIND),
-          state_mesh_shardings[engine_sharding.OPTIMIZER_STATE_KEY],
-      )
-
-    # `fwd_bwd` keeps `params` non-donated (same shard-shape would alias weights into gradients);
-    # `accumulate` donates running sums; `update` donates `state_pure` (rebound from output).
-    accumulate_out_shardings = (grad_shardings, replicated)
-    return {
-        "fwd_bwd": jax.jit(
-            fwd_bwd,
-            in_shardings=(params_shardings, rest_shardings, batch_shardings),
-            out_shardings=(None, None, rest_shardings, grad_shardings, replicated),
-        ),
-        "accumulate": jax.jit(
-            accumulate,
-            in_shardings=accumulate_out_shardings * 2,
-            out_shardings=accumulate_out_shardings,
-            donate_argnums=(0, 1),
-        ),
-        "update": jax.jit(
-            update,
-            in_shardings=(state_mesh_shardings, grad_shardings, replicated, None),
-            out_shardings=(state_mesh_shardings, None, None),
-            donate_argnums=(0,),
-        ),
-    }
-
-  def _lower_kernels_for_batch(self, dynamic_batch: Any, static_batch: dict[str, Any]) -> dict[str, jax.stages.Lowered]:
-    """Builds and lowers `fwd_bwd`, `accumulate`, and `update` from input avals."""
-    jitted = self._build_jitted_kernels(dynamic_batch, static_batch)
-    state_aval = self._mesh_avals(self._read_state_pure())
-    params_pure, rest_pure = self._read_model_pure(self._live_model())
-    params_aval = self._mesh_avals(params_pure)
-    rest_aval = self._mesh_avals(rest_pure)
-    batch_aval = self._batch_avals(dynamic_batch)
-    mean_loss_aval = jax.ShapeDtypeStruct((), jnp.float32) if self._config.skip_step_on_spikes else None
-
-    with self._sharding_ctx():
-      fwd_bwd_traced = jitted["fwd_bwd"].trace(params_aval, rest_aval, batch_aval)
-      # Read gradient avals from `Traced.out_info` so `unreduced` specs survive lowering.
-      _, _, _, grads_aval, denominator_aval = fwd_bwd_traced.out_info
-      fwd_bwd = fwd_bwd_traced.lower()
-      acc_grads_aval = jax.tree.map(functools.partial(engine_sharding.to_grad_dtype, self._config), grads_aval)
-      return {
-          "fwd_bwd": fwd_bwd,
-          "accumulate": jitted["accumulate"].lower(acc_grads_aval, denominator_aval, grads_aval, denominator_aval),
-          "update": jitted["update"].lower(state_aval, acc_grads_aval, denominator_aval, mean_loss_aval),
-      }
-
-  def _compile_for_batch(
-      self,
-      dynamic_batch: Any,
-      static_batch: dict[str, Any],
-      compiler_options: dict[str, Any] | None = None,
-  ) -> None:
-    """Lowers and compiles `fwd_bwd`, `accumulate`, and `update` for one batch structure."""
-    options = self._xla_options(compiler_options)
-    lowered = self._lower_kernels_for_batch(dynamic_batch, static_batch)
-    with self._sharding_ctx():
-      compiled = {name: lowered[name].compile(compiler_options=options) for name in KERNEL_NAMES}
-    self._compiled_fwd_bwd = compiled["fwd_bwd"]
-    self._compiled_accumulate = compiled["accumulate"]
-    self._compiled_update = compiled["update"]
-    self._compiled_signature = _batch_signature(dynamic_batch, static_batch)
-    self._compiled = True
-
-  def _compile_eval_for_batch(
-      self,
-      dynamic_batch: Any,
-      static_batch: dict[str, Any],
-      compiler_options: dict[str, Any] | None = None,
-  ) -> None:
-    """Lowers and compiles the forward-only eval kernel for one batch structure."""
-    self._settle_state()
-    params_pure, rest_pure = self._read_model_pure(self._live_model())
-    selective_offload = m3_offload.is_selective_host_offload_enabled(self._config)
-
-    params_shardings = jax.tree.map(self._mesh_sharding, params_pure)
-    rest_shardings = jax.tree.map(self._mesh_sharding, rest_pure)
-
-    def kernel(params, rest, dynamic):
-      batch = {**dynamic, **static_batch} if isinstance(dynamic, dict) else dynamic
-      with m3_offload.active_param_shardings(params_shardings if selective_offload else None):
-        return self._eval_kernel(params, rest, batch)
-
-    jitted = jax.jit(
-        kernel,
-        in_shardings=(params_shardings, rest_shardings, self._batch_data_shardings(dynamic_batch)),
-        out_shardings=(None, None),
-    )
-    with self._sharding_ctx():
-      self._compiled_eval = jitted.lower(
-          self._mesh_avals(params_pure),
-          self._mesh_avals(rest_pure),
-          self._batch_avals(dynamic_batch),
-      ).compile(compiler_options=self._xla_options(compiler_options))
-    self._compiled_eval_signature = _batch_signature(dynamic_batch, static_batch)
-
-  def compile(
-      self,
-      dummy_data: datatypes.TrainerPayload | None = None,
-      compiler_options: dict[str, Any] | None = None,
-  ) -> None:
-    """Precompiles `fwd_bwd`, `accumulate`, `update`, and `eval` ahead of time when `dummy_data` is given.
-
-    When `dummy_data` is `None`, compilation is deferred until the first `fwd_bwd` / `eval_step`
-    provides real batch shapes and types.
-    """
-    if self._compiled:
-      return
-    if dummy_data is None:
-      logging.info(
-          "MaxTextTrainingEngine.compile() was called without dummy_data; compiling "
-          "against the first fwd_bwd payload instead."
-      )
-      return
-
-    if isinstance(dummy_data, datatypes.RLTrainerPayload):
-      # Keep lazy: Tunix-free unit tests (e.g. model_sharding_test) import this module without tunix.rl.train.
-      from tunix.rl.train import abstract_trainer  # pylint: disable=import-outside-toplevel
-
-      dummy_data = abstract_trainer.resolve_dummy_routed_experts(self, dummy_data)
-    dynamic_batch, static_batch = _split_static_and_dynamic(self._prepare_batch(dummy_data))
-    self._compile_for_batch(dynamic_batch, static_batch, compiler_options)
-    self._compile_eval_for_batch(dynamic_batch, static_batch, compiler_options)
-
-  def compile_kernels(
-      self,
-      dummy_data: datatypes.TrainerPayload,
-      compiler_options: dict[str, Any] | None = None,
-  ) -> dict[str, jax.stages.Compiled]:
-    """Lowers and compiles every kernel, returning the executables without installing them."""
-    options = self._xla_options(compiler_options)
-    lowered = self._lower_kernels(dummy_data)
-    with self._sharding_ctx():
-      return {name: lowered[name].compile(compiler_options=options) for name in KERNEL_NAMES}
-
-  def _xla_options(self, compiler_options: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Returns the XLA options to compile with: the caller's, or `config.compile_xla_flags`."""
-    if compiler_options is None and self._config.compile_xla_flags:
-      return max_utils.parse_libtpu_flags_to_dict(self._config.compile_xla_flags)
-    return compiler_options
-
-  def _lower_kernels(self, dummy_data: datatypes.TrainerPayload) -> dict[str, jax.stages.Lowered]:
-    """Lowers `fwd_bwd`, `accumulate`, and `update` from a sample payload without running XLA."""
-    if dummy_data is None:
-      raise ValueError(
-          "compile_kernels() needs a dummy payload -- unlike compile(), it cannot defer to the first real batch."
-      )
-    dynamic_batch, static_batch = _split_static_and_dynamic(self._prepare_batch(dummy_data))
-    return self._lower_kernels_for_batch(dynamic_batch, static_batch)
-
-  def _start_running_sum(self, grads: Any) -> Any:
-    """Returns the first micro-batch's gradients as the running sum, every leaf in `grad_dtype`.
-
-    Only the leaves `fwd_bwd` returned uncast (`_uncast_grad_mask`) need converting, and they go
-    through one jitted call rather than one dispatch each; the rest pass through untouched.
-    """
-    if self._uncast_grad_mask is None:
-      return grads
-    leaves, treedef = jax.tree.flatten(grads)
-    uncast = jax.tree.leaves(self._uncast_grad_mask)
-    cast = iter(self._cast_uncast_grads([g for g, is_uncast in zip(leaves, uncast) if is_uncast]))
-    return treedef.unflatten([next(cast) if is_uncast else g for g, is_uncast in zip(leaves, uncast)])
 
   @_profiled_step("fwd_bwd", control_profile=True)
   def fwd_bwd(self, payload: datatypes.TrainerPayload) -> jax.Array:
@@ -1255,13 +527,13 @@ class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):  # pylint: disable=abst
     """
     model = self._live_model()
     batch = self._prepare_batch(payload)
-    dynamic_batch, static_batch = _split_static_and_dynamic(batch)
+    dynamic_batch, static_batch = engine_kernels.split_static_and_dynamic(batch)
 
     # Wait for previous computations to finish before dispatching the next one to TPU.
     self._throttler.wait_for_next()
 
-    signature = _batch_signature(dynamic_batch, static_batch)
-    if not self._compiled or self._needs_recompile(signature, self._compiled_signature):
+    signature = engine_kernels.batch_signature(dynamic_batch, static_batch)
+    if not self._compiled or engine_kernels.needs_recompile(signature, self._compiled_signature):
       self._compile_for_batch(dynamic_batch, static_batch)
 
     # Read cached pure state after any compile so it reflects the settled/split graph.
@@ -1387,13 +659,15 @@ class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):  # pylint: disable=abst
     self._throttler.wait_for_next()
 
     batch = self._prepare_batch(payload)
-    dynamic_batch, static_batch = _split_static_and_dynamic(batch)
-    signature = _batch_signature(dynamic_batch, static_batch)
-    if self._compiled_eval is None or self._needs_recompile(signature, self._compiled_eval_signature):
+    dynamic_batch, static_batch = engine_kernels.split_static_and_dynamic(batch)
+    signature = engine_kernels.batch_signature(dynamic_batch, static_batch)
+    if self._compiled_eval is None or engine_kernels.needs_recompile(signature, self._compiled_eval_signature):
       self._compile_eval_for_batch(dynamic_batch, static_batch)
     params, rest = self._read_model_pure(model)
     with self._sharding_ctx():
-      loss, aux = self._compiled_eval(params, rest, self._align_batch_inputs(dynamic_batch))
+      loss, aux = self._compiled_eval(  # pylint: disable=not-callable
+          params, rest, self._align_batch_inputs(dynamic_batch)
+      )
 
     self._throttler.add_computation(computation=loss, metrics=None)
 
@@ -1406,43 +680,6 @@ class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):  # pylint: disable=abst
       for key, value in aux.items():
         if value is not None:
           self.record_metrics(key, value, mode=metrics_module.Mode.EVAL)
-
-  def _compile_fwd_only_for_batch(
-      self,
-      model: nnx.Module,
-      payload: datatypes.TrainerPayload,
-      signature: Any,
-  ) -> None:
-    """JIT-compiles the forward-only kernel for a single payload signature."""
-    assert self._fwd_only_fn is not None
-    self._settle_state()
-    params_pure, rest_pure = self._read_model_pure(model)
-    params_shardings = jax.tree.map(self._mesh_sharding, params_pure)
-    rest_shardings = jax.tree.map(self._mesh_sharding, rest_pure)
-    selective_offload = m3_offload.is_selective_host_offload_enabled(self._config)
-    if selective_offload:
-      raw_fwd_only_fn = self._fwd_only_fn
-
-      @functools.wraps(raw_fwd_only_fn)
-      def fwd_only(graphdef, params, rest, pld):
-        with m3_offload.active_param_shardings(params_shardings):
-          return raw_fwd_only_fn(graphdef, params, rest, pld)
-
-      fn_to_jit = fwd_only
-    else:
-      fn_to_jit = self._fwd_only_fn
-
-    self._compiled_fwd_only = jax.jit(
-        fn_to_jit,
-        in_shardings=(
-            None,
-            params_shardings,
-            rest_shardings,
-            self._fwd_only_data_shardings(payload),
-        ),
-        donate_argnums=(),
-    )
-    self._compiled_fwd_only_signature = signature
 
   def fwd_only(self, payload: datatypes.TrainerPayload) -> Any:
     """Read-only: runs the registered `with_fwd_only_fn` callback on `payload`.
@@ -1472,16 +709,16 @@ class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):  # pylint: disable=abst
       raise ValueError("MaxTextTrainingEngine.fwd_only needs a callback: call with_fwd_only_fn() first.")
     model = self._live_model()
     payload = _strip_metadata(payload)
-    signature = _batch_signature(payload, {})
+    signature = engine_kernels.batch_signature(payload, {})
 
     self._throttler.wait_for_next()
 
     with self._sharding_ctx():
-      if self._compiled_fwd_only is None or self._needs_recompile(signature, self._compiled_fwd_only_signature):
+      if self._compiled_fwd_only is None or engine_kernels.needs_recompile(signature, self._compiled_fwd_only_signature):
         self._compile_fwd_only_for_batch(model, payload, signature)
       assert self._compiled_fwd_only is not None
       params, rest = self._read_model_pure(model)
-      out = self._compiled_fwd_only(self._model_graphdef, params, rest, payload)
+      out = self._compiled_fwd_only(self._model_graphdef, params, rest, payload)  # pylint: disable=not-callable
 
     self._throttler.add_computation(
         computation=[leaf for leaf in jax.tree.leaves(out) if isinstance(leaf, jax.Array)],
@@ -1624,7 +861,7 @@ class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):  # pylint: disable=abst
               mode=mode,
           )
     else:
-      metric = _to_tunix_weighted_metric(metric)
+      metric = engine_kernels.convert_weighted_metric(metric, sft_utils.WeightedMetric)
       if mode == metrics_module.Mode.TRAIN:
         self._metrics_recorder.buffer_metrics(
             train_step=self.train_step,

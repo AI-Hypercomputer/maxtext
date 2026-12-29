@@ -74,13 +74,13 @@ from maxtext.configs import pyconfig
 from maxtext.integration.tunix import tunix_adapter as tunix_adapter_module
 from maxtext.integration.tunix.tunix_adapter import TunixMaxTextAdapter
 from maxtext.models import models
+from maxtext.training_engine import engine_kernels
 from maxtext.training_engine import maxtext_engine
 from maxtext.utils import maxtext_utils
 from tests.utils.test_helpers import get_test_config_path
 
 from tunix.rl import common as rl_common
 from tunix.rl.algo import algo_core
-
 
 # Without this the file is deselected by every CI job: tests/conftest.py
 # auto-marks it cpu_only, and the cpu/tpu post-training jobs additionally
@@ -657,7 +657,7 @@ class PackedBatchStaticsTest(unittest.TestCase):
     self.batch = _grpo_model_input(_GrpoConfig())(_packed_example(tokens, advantages))
 
   def test_num_segments_is_not_a_traced_leaf(self):
-    dynamic, static = maxtext_engine._split_static_and_dynamic(self.batch)  # pylint: disable=protected-access
+    dynamic, static = engine_kernels.split_static_and_dynamic(self.batch)
 
     # The example itself is traced: it is mostly arrays.
     self.assertIn("train_example", dynamic)
@@ -670,12 +670,12 @@ class PackedBatchStaticsTest(unittest.TestCase):
     self.assertEqual(static["eos_id"], _EOS_ID)
 
   def test_changing_num_segments_changes_the_batch_signature(self):
-    dynamic, static = maxtext_engine._split_static_and_dynamic(self.batch)  # pylint: disable=protected-access
-    signature = maxtext_engine._batch_signature(dynamic, static)  # pylint: disable=protected-access
+    dynamic, static = engine_kernels.split_static_and_dynamic(self.batch)
+    signature = engine_kernels.batch_signature(dynamic, static)
 
     other = dataclasses.replace(dynamic["train_example"], num_segments=_NUM_SEQ + 2)
     other_dynamic = dict(dynamic, train_example=other)
-    other_signature = maxtext_engine._batch_signature(other_dynamic, static)  # pylint: disable=protected-access
+    other_signature = engine_kernels.batch_signature(other_dynamic, static)
 
     self.assertNotEqual(signature, other_signature)
 

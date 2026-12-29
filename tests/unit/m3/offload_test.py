@@ -49,6 +49,7 @@ import pytest
 
 from maxtext.trainers.pre_train import train as legacy_train
 from maxtext.trainers.pre_train import train_compile
+from maxtext.training_engine import engine_kernels
 from maxtext.training_engine import memory_report as te_memory_report
 from maxtext.utils import accelerator_to_spec_map
 from maxtext.utils import max_logging
@@ -3283,7 +3284,7 @@ class SelectiveHostOffloadTest(parameterized.TestCase):
         params_pure, rest_pure = eng._read_model_pure(model_live)  # pylint: disable=protected-access
         p_sh = jax.tree.map(eng._mesh_sharding, params_pure)  # pylint: disable=protected-access
         r_sh = jax.tree.map(eng._mesh_sharding, rest_pure)  # pylint: disable=protected-access
-        dyn_b, stat_b = maxtext_engine._split_static_and_dynamic(  # pylint: disable=protected-access
+        dyn_b, stat_b = engine_kernels.split_static_and_dynamic(
             eng._prepare_batch(batch)  # pylint: disable=protected-access
         )
         with eng._sharding_ctx():  # pylint: disable=protected-access
