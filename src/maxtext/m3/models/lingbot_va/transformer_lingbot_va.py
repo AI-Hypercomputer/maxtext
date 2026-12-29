@@ -791,6 +791,7 @@ class LingBotVATransformerBlock(nnx.Module):
       dynamic_ca_mask_pair: Optional[Tuple[dict[str, jax.Array], dict[str, jax.Array], int]] = None,
       frame_token_idx: Optional[jax.Array] = None,
       packed_layout: Optional[Tuple[int, int, int, int]] = None,
+      unpacked_layout: Optional[Tuple[int, int, int, int]] = None,
   ) -> Tuple[jax.Array, Optional[jax.Array], Optional[jax.Array]]:
     hidden_states = constrain(
         self.sharding, hidden_states, "hidden_states", ("activation_batch", "activation_length", "activation_embed")
@@ -798,10 +799,9 @@ class LingBotVATransformerBlock(nnx.Module):
     hidden_states = checkpoint_name(hidden_states, "hidden_states")
     # temb: (B, L_or_F, 6, C); adaln_scale_shift_table: (1, 6, C) -> (B, L_or_F, 6, C).
     # Computing the fp32 AdaLN table per frame (F << L) avoids materializing a giant (B, L, 6, C) fp32 tensor
-    # in every layer. In packed mode (`packed_layout = (l_f, v_spatial, a_spatial, tail_pad)`), apply per-frame
-    # modulation directly on `(B, l_f, spatial, C)` slices via pure `(B, l_f, 1, C)` broadcast so XLA neither
-    # lowers `lax.gather`/`scatter_add` nor hoists materialized `(B, l_f, v_sp + a_sp, C)` fp32 modulation
-    # buffers across all 30 unrolled layers.
+    # in every layer. When `packed_layout` or `unpacked_layout` is supplied, apply per-frame modulation directly
+    # on `(B, F, spatial, C)` slices via pure `(B, F, 1, C)` broadcast so XLA neither lowers
+    # `lax.gather`/`scatter_add` nor hoists materialized `(B, S, C)` fp32 modulation buffers across layers.
     table = self.adaln_scale_shift_table[...][None, :, :, :] + temb.astype(jnp.float32)
 
     def _mod(i: int) -> jax.Array:
@@ -809,6 +809,17 @@ class LingBotVATransformerBlock(nnx.Module):
       return t[:, frame_token_idx, :] if frame_token_idx is not None else t
 
     def _apply_shift_scale(x: jax.Array, shift_i: int, scale_i: int) -> jax.Array:
+      if unpacked_layout is not None:
+        f_v, v_sp, f_a, a_sp = unpacked_layout
+        b, _, c = x.shape
+        v2 = 2 * f_v * v_sp
+        xv = x[:, :v2, :].reshape(b, 2 * f_v, v_sp, c)
+        xa = x[:, v2:, :].reshape(b, 2 * f_a, a_sp, c)
+        sh_v, sh_a = table[:, : 2 * f_v, shift_i, :], table[:, 2 * f_v :, shift_i, :]
+        sc_v, sc_a = table[:, : 2 * f_v, scale_i, :], table[:, 2 * f_v :, scale_i, :]
+        ov = (xv * (1.0 + sc_v[:, :, None, :]) + sh_v[:, :, None, :]).reshape(b, v2, c)
+        oa = (xa * (1.0 + sc_a[:, :, None, :]) + sh_a[:, :, None, :]).reshape(b, 2 * f_a * a_sp, c)
+        return jnp.concatenate([ov, oa], axis=1)
       if packed_layout is None:
         return x * (1.0 + _mod(scale_i)) + _mod(shift_i)
       l_f, v_sp, a_sp, tail_pad = packed_layout
@@ -839,6 +850,18 @@ class LingBotVATransformerBlock(nnx.Module):
       return out
 
     def _apply_gate_residual(residual: jax.Array, x: jax.Array, gate_i: int) -> jax.Array:
+      if unpacked_layout is not None:
+        f_v, v_sp, f_a, a_sp = unpacked_layout
+        b, _, c = x.shape
+        v2 = 2 * f_v * v_sp
+        rv = residual[:, :v2, :].reshape(b, 2 * f_v, v_sp, c)
+        ra = residual[:, v2:, :].reshape(b, 2 * f_a, a_sp, c)
+        xv = x[:, :v2, :].reshape(b, 2 * f_v, v_sp, c)
+        xa = x[:, v2:, :].reshape(b, 2 * f_a, a_sp, c)
+        g_v, g_a = table[:, : 2 * f_v, gate_i, :], table[:, 2 * f_v :, gate_i, :]
+        ov = (rv + xv * g_v[:, :, None, :]).reshape(b, v2, c)
+        oa = (ra + xa * g_a[:, :, None, :]).reshape(b, 2 * f_a * a_sp, c)
+        return jnp.concatenate([ov, oa], axis=1)
       if packed_layout is None:
         return residual + x * _mod(gate_i)
       l_f, v_sp, a_sp, tail_pad = packed_layout
@@ -1244,13 +1267,13 @@ class LingBotVATransformer(nnx.Module):
     noisy_vid_h, noisy_vid_temb, noisy_vid_proj = self._prepare_inputs(
         noisy_latents.astype(self.dtype), video_timesteps, action_mode=False, per_frame=True
     )
-    cond_vid_h, cond_vid_temb, cond_vid_proj = self._prepare_inputs(
+    cond_vid_h, _, cond_vid_proj = self._prepare_inputs(
         cond_latents.astype(self.dtype), video_cond_timesteps, action_mode=False, per_frame=True
     )
     noisy_act_h, noisy_act_temb, noisy_act_proj = self._prepare_inputs(
         noisy_actions.astype(self.dtype), action_timesteps, action_mode=True, per_frame=True
     )
-    cond_act_h, cond_act_temb, cond_act_proj = self._prepare_inputs(
+    cond_act_h, _, cond_act_proj = self._prepare_inputs(
         cond_actions.astype(self.dtype), action_cond_timesteps, action_mode=True, per_frame=True
     )
 
@@ -1260,22 +1283,11 @@ class LingBotVATransformer(nnx.Module):
     f_a = noisy_act_temb.shape[1]
     v_spatial = l_v // f_v
     a_spatial = l_a // f_a
-    frame_token_idx = jnp.asarray(
-        np.concatenate(
-            [
-                np.repeat(np.arange(0, f_v, dtype=np.int32), v_spatial),
-                np.repeat(np.arange(f_v, 2 * f_v, dtype=np.int32), v_spatial),
-                np.repeat(np.arange(2 * f_v, 2 * f_v + f_a, dtype=np.int32), a_spatial),
-                np.repeat(np.arange(2 * f_v + f_a, 2 * f_v + 2 * f_a, dtype=np.int32), a_spatial),
-            ]
-        )
-    )
+    unpacked_layout = (f_v, v_spatial, f_a, a_spatial)
     hidden_states = jnp.concatenate([noisy_vid_h, cond_vid_h, noisy_act_h, cond_act_h], axis=1)
     hidden_states = constrain(
         self.sharding, hidden_states, "hidden_states", ("activation_batch", "activation_length", "activation_embed")
     )
-    temb = jnp.concatenate([noisy_vid_temb, cond_vid_temb, noisy_act_temb, cond_act_temb], axis=1)
-    temb = constrain(self.sharding, temb, "temb", ("activation_batch", None, "activation_embed"))
     timestep_proj = jnp.concatenate([noisy_vid_proj, cond_vid_proj, noisy_act_proj, cond_act_proj], axis=1)
     timestep_proj = constrain(
         self.sharding, timestep_proj, "timestep_proj", ("activation_batch", None, None, "activation_embed")
@@ -1294,6 +1306,10 @@ class LingBotVATransformer(nnx.Module):
     splash_mask_np = _build_teacher_forcing_mask_np(
         noisy_latents.shape, noisy_actions.shape, chunk_size, window_size, self.patch_size
     )
+    use_splash = (
+        self.blocks[0].attn1.attention in ("flash", "wan_flash")
+        and (2 * l_v + 2 * l_a) >= self.blocks[0].attn1.flash_min_seq_length
+    )
     splash_segment_ids = None
     if latent_mask is not None:
       # Isolate valid frames (seg=1) from zero-padded short-episode tail frames (seg=0).
@@ -1304,10 +1320,13 @@ class LingBotVATransformer(nnx.Module):
       splash_segment_ids = constrain(
           self.sharding, splash_segment_ids, "splash_segment_ids", ("activation_batch", "activation_length")
       )
-      same_seg = splash_segment_ids[:, None, :, None] == splash_segment_ids[:, None, None, :]
-      self_attn_mask = jnp.asarray(splash_mask_np)[None, None, :, :] & same_seg
+      if use_splash:
+        self_attn_mask = None
+      else:
+        same_seg = splash_segment_ids[:, None, :, None] == splash_segment_ids[:, None, None, :]
+        self_attn_mask = jnp.asarray(splash_mask_np)[None, None, :, :] & same_seg
     else:
-      self_attn_mask = jnp.asarray(splash_mask_np)[None, None, :, :]
+      self_attn_mask = None if use_splash else jnp.asarray(splash_mask_np)[None, None, :, :]
 
     block_fn = self._maybe_remat(
         lambda blk, h, e, t, r, m, seg: blk(
@@ -1318,7 +1337,7 @@ class LingBotVATransformer(nnx.Module):
             self_attn_mask=m,
             splash_mask_np=splash_mask_np,
             splash_segment_ids=seg,
-            frame_token_idx=frame_token_idx,
+            unpacked_layout=unpacked_layout,
         )[0]
     )
     for block in self.blocks:
@@ -1326,14 +1345,22 @@ class LingBotVATransformer(nnx.Module):
           block, hidden_states, text_hidden_states, timestep_proj, rotary_emb, self_attn_mask, splash_segment_ids
       )
 
-    table = self.scale_shift_table[...][None, :, :, :] + temb.astype(jnp.float32)[:, :, None, :]
-    shift = table[:, :, 0, :][:, frame_token_idx, :]
-    scale = table[:, :, 1, :][:, frame_token_idx, :]
-    hidden_states = (self.norm_out(hidden_states.astype(jnp.float32)) * (1.0 + scale) + shift).astype(hidden_states.dtype)
+    # Apply output LayerNorm + AdaLN modulation only to noisy video & action slices via pure per-frame broadcast.
+    sst = self.scale_shift_table[...][None, :, :, :]  # (1, 1, 2, C)
+    vid_table = sst + noisy_vid_temb.astype(jnp.float32)[:, :, None, :]
+    act_table = sst + noisy_act_temb.astype(jnp.float32)[:, :, None, :]
+    vid_h = hidden_states[:, :l_v, :].reshape(b, f_v, v_spatial, -1)
+    act_h = hidden_states[:, 2 * l_v : 2 * l_v + l_a, :].reshape(b, f_a, a_spatial, -1)
+    vid_h = (self.norm_out(vid_h.astype(jnp.float32)) * (1.0 + vid_table[:, :, 1:2, :]) + vid_table[:, :, 0:1, :]).astype(
+        hidden_states.dtype
+    )
+    act_h = (self.norm_out(act_h.astype(jnp.float32)) * (1.0 + act_table[:, :, 1:2, :]) + act_table[:, :, 0:1, :]).astype(
+        hidden_states.dtype
+    )
 
-    vid_seq = self._project_outputs(hidden_states[:, :l_v, :], action_mode=False)
+    vid_seq = self._project_outputs(vid_h.reshape(b, l_v, -1), action_mode=False)
     vid_pred = data_seq_to_patch(self.patch_size, vid_seq, l_f, l_h, l_w, batch_size=b)
-    act_seq = self._project_outputs(hidden_states[:, 2 * l_v : 2 * l_v + l_a, :], action_mode=True)
+    act_seq = self._project_outputs(act_h.reshape(b, l_a, -1), action_mode=True)
     act_pred = jnp.transpose(act_seq.reshape(b, a_f, a_h, a_w, self.action_dim), (0, 4, 1, 2, 3))
     return vid_pred, act_pred
 
