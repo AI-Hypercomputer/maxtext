@@ -348,8 +348,6 @@ def _validate_or_update_architecture(hf_config, max_config, override: bool):
         mismatches.append(f"{hf_attr} (HF={hf_value} vs MaxText={mt_value})")
 
   if hasattr(target_hf_cfg, "model_type") and target_hf_cfg.model_type == "deepseek_v41_text":
-    if hasattr(target_hf_cfg, "quantization_config"):
-      delattr(target_hf_cfg, "quantization_config")
     primes = engram_deepseek41.engram_primes(
         max_config.ds41_engram_layers,
         max_config.ds41_engram_max_ngram_size,
@@ -483,6 +481,52 @@ def _apply_yarn_rope_config(hf_config, max_config) -> None:
   hf_config.rope_theta = getattr(max_config, "rope_max_timescale")
   hf_config.rope_scaling = rope_scaling
   hf_config.rope_parameters = rope_scaling
+
+
+_QUANTIZATION_CONFIG_ATTRS = ("quantization_config", "expert_dtype")
+
+
+def _has_quantization_attr(cfg) -> bool:
+  """Whether `cfg` (object or dict) carries any quantization metadata field, including explicit `None`."""
+  if isinstance(cfg, dict):
+    return any(attr in cfg for attr in _QUANTIZATION_CONFIG_ATTRS)
+  return any(hasattr(cfg, attr) for attr in _QUANTIZATION_CONFIG_ATTRS)
+
+
+def _strip_quantization_attrs(cfg) -> None:
+  """Deletes quantization metadata fields in place from a config object or dict."""
+  if isinstance(cfg, dict):
+    for attr in _QUANTIZATION_CONFIG_ATTRS:
+      cfg.pop(attr, None)
+    return
+  for attr in _QUANTIZATION_CONFIG_ATTRS:
+    if hasattr(cfg, attr):
+      delattr(cfg, attr)
+
+
+def _unquantized_export_config(hf_config):
+  """Returns the HF config for unquantized export, omitting quantization metadata (including `text_config`).
+
+  `to_huggingface` writes unquantized weights without scale tensors. Template HF configs for quantized releases (e.g.
+  DeepSeek-V4) keep `quantization_config` and `expert_dtype` for `to_maxtext`; saving them verbatim causes
+  `transformers` to load the export as a pre-quantized checkpoint.
+
+  Args:
+    hf_config: Hugging Face config object selected for export.
+
+  Returns:
+    A deep copy of `hf_config` with `quantization_config` and `expert_dtype` removed from both root and nested
+    `text_config` when any such field is present, or `hf_config` unchanged otherwise.
+  """
+  text_cfg = getattr(hf_config, "text_config", None)
+  if not _has_quantization_attr(hf_config) and (text_cfg is None or not _has_quantization_attr(text_cfg)):
+    return hf_config
+  export_config = copy.deepcopy(hf_config)
+  _strip_quantization_attrs(export_config)
+  export_text_cfg = getattr(export_config, "text_config", None)
+  if export_text_cfg is not None:
+    _strip_quantization_attrs(export_text_cfg)
+  return export_config
 
 
 def _transform_weights_to_adapter(param_map, state_dict):
@@ -751,6 +795,9 @@ def main(argv: Sequence[str]) -> None:
   if model_key not in HF_IDS:
     raise ValueError(f"Unsupported model name: {config.model_name}. Supported models are: {list(HF_IDS.keys())}")
   hf_config_obj = copy.deepcopy(HF_MODEL_CONFIGS[model_key]) if is_ds41 else HF_MODEL_CONFIGS[model_key]
+  # Strip quantization metadata before architecture/YaRN updates, mapping, and saving so shared templates are not
+  # mutated in place and exports never claim to be quantized.
+  hf_config_obj = _unquantized_export_config(hf_config_obj)
 
   # Validate architecture consistency (raising ValueError on mismatch) or override HF config if specified.
   _validate_or_update_architecture(hf_config_obj, config, override=override_arch)
