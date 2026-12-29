@@ -32,6 +32,11 @@ tornado>=6.6.1
 # and triggers a fatal protobuf descriptor collision in post-training.
 # tpu-info>=0.14.2 removes that import.
 tpu-info>=0.14.2
+# base_requirements/requirements.txt caps transformers<5.26 because 5.26+ breaks
+# m3 torch-parity tests, but Tunix and tpu-inference re-specify transformers
+# without that cap during post-training lock generation. Pin to 5.25.1 to align
+# with tpu-requirements.txt, cuda12-requirements.txt, and decoupled-requirements.txt.
+transformers==5.25.1
 # triton>=3.7 segfaults when libtriton.so is loaded after TensorFlow (LLVM symbol
 # clash), which crashes train_sft_native in the multimodal SFT E2E tests. torch's
 # PyPI (CUDA) wheel pins triton==3.7.0, but TPU images use the CPU torch wheel.
