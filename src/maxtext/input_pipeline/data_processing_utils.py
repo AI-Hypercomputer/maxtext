@@ -47,6 +47,7 @@ def get_training_objective_transform(
     packing: bool,
     pad_id: int,
     bos_token_id: int | None,
+    eos_token_id: int | None = None,
 ) -> input_pipeline_utils.ShiftData | input_pipeline_utils.BlockDiffusionCorruption | None:
   """Selects target preparation for causal or block-diffusion training.
 
@@ -58,6 +59,7 @@ def get_training_objective_transform(
     packing: Whether multiple examples are packed into each sequence.
     pad_id: Token ID used to pad causal language-model examples.
     bos_token_id: Beginning-of-sequence token ID, or None when unavailable.
+    eos_token_id: End-of-sequence token ID, used to avoid ignoring EOS when BOS == EOS.
 
   Returns:
     The objective-specific Grain transform, or None when target shifting is disabled.
@@ -85,7 +87,11 @@ def get_training_objective_transform(
   if objective != "causal_lm":
     raise ValueError(f"Unsupported training objective: {objective}")
   if shift and not use_dpo:
-    return input_pipeline_utils.ShiftData(ignored_ids=[pad_id, bos_token_id], axis=1)
+    # A BOS target only marks the next packed document, so it carries no loss. When BOS == EOS
+    # (e.g. OLMo-2/3), ignoring BOS would also drop every EOS target, so the model never learns to stop.
+    effective_bos_id = None if bos_token_id is None or bos_token_id == eos_token_id else bos_token_id
+    ignored = [pad_id] if effective_bos_id is None else [pad_id, effective_bos_id]
+    return input_pipeline_utils.ShiftData(ignored_ids=ignored, axis=1)
   return None
 
 

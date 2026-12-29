@@ -32,6 +32,7 @@ from maxtext.input_pipeline import instruction_data_processing
 from maxtext.input_pipeline import multihost_dataloading
 from maxtext.multimodal import processor as mm_processor
 from maxtext.utils import elastic_utils
+from maxtext.utils import max_logging
 
 
 def _get_pad_id(tokenizer):
@@ -349,10 +350,18 @@ def preprocessing_pipeline(
             "tokenizer_model": tokenizer,
             "data_column_name": data_column_names[0],
             "model_name": getattr(config, "model_name", None),
+            "label_mode": getattr(config, "sft_label_mode", "generation_blocks"),
         },
     )
 
   pad_id = _get_pad_id(tokenizer)
+  eos_id = getattr(tokenizer, "eos_token_id", None)
+  if use_sft and pad_id is not None and pad_id == eos_id:
+    max_logging.warning(
+        f"SFT pad_id ({pad_id}) equals eos_token_id; prompt masking and ShiftData will drop completion EOS "
+        "targets from loss (for example GPT-2 style tokenizers without a distinct pad token). "
+        "Configure a distinct pad_token if available."
+    )
 
   if tokenize:
     dataset = dataset.map(
@@ -421,6 +430,7 @@ def preprocessing_pipeline(
       packing=packing,
       pad_id=pad_id,
       bos_token_id=tokenizer.bos_token_id,
+      eos_token_id=getattr(tokenizer, "eos_token_id", None),
   )
   if target_transform is not None:
     operations.append(target_transform)
