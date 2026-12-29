@@ -408,3 +408,17 @@ def validate_m3_sharding_preset_name(sharding_preset: Any, *, compound_fsdp_ep: 
         "use sharding_preset='' or 'ep_as_dp' / 'fsdp_x_ep'."
     )
   return key
+
+
+def resolve_gemma4_query_pre_attn_scalar(config: Config, head_dim: int) -> float:
+  """Returns the Gemma 4 query pre-attention scaling factor for ``head_dim``."""
+  mode = config.gemma4_query_pre_attn_scalar_mode
+  if mode == "unscaled":
+    return 1.0
+  if mode == "rescale_32":
+    return 32.0 / float(head_dim)
+  if mode == "inv_sqrt_d":
+    return float(head_dim) ** -0.5
+  raise ValueError(
+      f"gemma4_query_pre_attn_scalar_mode must be one of 'unscaled', 'rescale_32', 'inv_sqrt_d'; got {mode!r}."
+  )

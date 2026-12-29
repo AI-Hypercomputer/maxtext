@@ -375,6 +375,74 @@ class CreateModelConverterTest(unittest.TestCase):
     conv = _create_model_converter("gemma4-4b", config=config, mesh=None, use_standalone_converter=True)
     self.assertIsInstance(conv, Gemma4MaxTextToVLLMConverter)
 
+  def test_standalone_gemma4_folds_query_pre_attn_scalar(self):
+    local_head_dim, global_head_dim = 64, 128
+    blocks = {}
+    for slot in range(Gemma4MaxTextToVLLMConverter.NUM_SLOTS):
+      is_global = slot == Gemma4MaxTextToVLLMConverter.NUM_SLOTS - 1
+      hd = global_head_dim if is_global else local_head_dim
+      attn = {
+          "query": {"kernel": jnp.ones((D, 1, 2, hd), dtype=jnp.float32)},
+          "key": {"kernel": jnp.ones((D, 1, 1, hd), dtype=jnp.float32)},
+          "out": {"kernel": jnp.ones((2, 1, hd, D), dtype=jnp.float32)},
+          "query_norm": {"scale": jnp.full((hd, 1), 2.0, dtype=jnp.float32)},
+          "key_norm": {"scale": jnp.full((hd, 1), 3.0, dtype=jnp.float32)},
+      }
+      if not is_global:
+        attn["value"] = {"kernel": jnp.ones((D, 1, 1, hd), dtype=jnp.float32)}
+      blocks[f"layers_{slot}"] = {"self_attention": attn}
+
+    prefix = "vllm_model.language_model.model.layers"
+    for mode, expected_local, expected_global in (
+        ("unscaled", 1.0, 1.0),
+        ("rescale_32", 32.0 / local_head_dim, 32.0 / global_head_dim),
+        ("inv_sqrt_d", local_head_dim**-0.5, global_head_dim**-0.5),
+    ):
+      config = SimpleNamespace(
+          base_num_decoder_layers=6,
+          rollout_tensor_parallelism=1,
+          model_name="gemma4-31b",
+          base_emb_dim=D,
+          base_num_kv_heads=1,
+          global_num_kv_heads=1,
+          gemma4_query_pre_attn_scalar_mode=mode,
+          qk_norm_with_scale=True,
+      )
+      conv = Gemma4MaxTextToVLLMConverter(config=config, mesh=None)
+      conv.vllm_state = {}
+      conv._convert_attn_weights(blocks, prefix)  # pylint: disable=protected-access
+      np.testing.assert_allclose(
+          np.asarray(conv.vllm_state[f"{prefix}.0.self_attn.q_norm.weight"]),
+          np.full((local_head_dim,), 2.0 * expected_local, dtype=np.float32),
+          rtol=1e-6,
+          atol=1e-6,
+      )
+      np.testing.assert_allclose(
+          np.asarray(conv.vllm_state[f"{prefix}.5.self_attn.q_norm.weight"]),
+          np.full((global_head_dim,), 2.0 * expected_global, dtype=np.float32),
+          rtol=1e-6,
+          atol=1e-6,
+      )
+      np.testing.assert_array_equal(
+          np.asarray(conv.vllm_state[f"{prefix}.0.self_attn.k_norm.weight"]),
+          np.full((local_head_dim,), 3.0, dtype=np.float32),
+      )
+
+    no_scale_cfg = SimpleNamespace(
+        base_num_decoder_layers=6,
+        rollout_tensor_parallelism=1,
+        model_name="gemma4-31b",
+        base_emb_dim=D,
+        base_num_kv_heads=1,
+        global_num_kv_heads=1,
+        gemma4_query_pre_attn_scalar_mode="rescale_32",
+        qk_norm_with_scale=False,
+    )
+    conv = Gemma4MaxTextToVLLMConverter(config=no_scale_cfg, mesh=None)
+    conv.vllm_state = {}
+    with self.assertRaisesRegex(ValueError, "qk_norm_with_scale"):
+      conv._convert_attn_weights(blocks, prefix)  # pylint: disable=protected-access
+
   def test_standalone_unknown_model_rejected(self):
     with self.assertRaises(NotImplementedError):
       _create_model_converter("llama3.1-8b", config=_make_config(tp=1), mesh=None, use_standalone_converter=True)
