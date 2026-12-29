@@ -180,6 +180,48 @@ class ConvertUtilsTest(unittest.TestCase):
     self.assertIsNone(get_moe_intermediate_size(SimpleNamespace(intermediate_size=14336)))
     self.assertIsNone(get_moe_intermediate_size(SimpleNamespace(intermediate_size=14336, num_local_experts=1)))
 
+  def test_get_moe_intermediate_size_heterogeneous_config(self):
+    class HeterogeneousMoEConfig:
+      """Stub mirroring transformers >= 5.15 heterogeneous config behavior."""
+
+      is_heterogeneous = True
+
+      def __init__(self, layers):
+        self.per_layer_config = layers
+
+      @property
+      def moe_intermediate_size(self):
+        raise RuntimeError("ambiguous per-layer attribute 'moe_intermediate_size'")
+
+      @property
+      def intermediate_size(self):
+        raise RuntimeError("ambiguous per-layer attribute 'intermediate_size'")
+
+      @property
+      def num_experts(self):
+        raise RuntimeError("ambiguous per-layer attribute 'num_experts'")
+
+    # Hybrid dense + MoE heterogeneous config finds the MoE layer without reading top-level attrs.
+    mixed = HeterogeneousMoEConfig(
+        [
+            SimpleNamespace(intermediate_size=4096, num_experts=1),
+            SimpleNamespace(moe_intermediate_size=704, intermediate_size=2112, num_experts=128),
+        ]
+    )
+    self.assertEqual(get_moe_intermediate_size(mixed), 704)
+
+    # All-MoE heterogeneous config without `moe_intermediate_size` falls back to layer `intermediate_size`.
+    all_moe = HeterogeneousMoEConfig([SimpleNamespace(intermediate_size=2880, num_local_experts=32)])
+    self.assertEqual(get_moe_intermediate_size(all_moe), 2880)
+
+    # Dense heterogeneous config returns None.
+    dense = HeterogeneousMoEConfig([SimpleNamespace(intermediate_size=6144), SimpleNamespace(intermediate_size=12288)])
+    self.assertIsNone(get_moe_intermediate_size(dense))
+
+    # Heterogeneous config with missing or None per_layer_config returns None cleanly.
+    self.assertIsNone(get_moe_intermediate_size(SimpleNamespace(is_heterogeneous=True)))
+    self.assertIsNone(get_moe_intermediate_size(SimpleNamespace(is_heterogeneous=True, per_layer_config=None)))
+
   def test_gpt_oss_moe_mlp_dim_is_padded_for_gmm_v2(self):
     # 2880 / tp is not a multiple of 2 * lanes for any tp, so GPT-OSS always needs padding.
     lanes = DEFAULT_TPU_NUM_LANES

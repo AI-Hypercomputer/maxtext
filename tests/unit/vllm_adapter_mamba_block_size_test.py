@@ -588,6 +588,144 @@ class PatchedGetKvCacheSpecTest(unittest.TestCase):
     no_cfg_spec = patched(no_cfg_manager)
     self.assertEqual(no_cfg_spec["layer.1"].block_size, 16)
 
+  def test_heterogeneous_text_config_uses_full_attention_per_layer_kv_params(self):
+    """Patched get_kv_cache_spec reads full_attention KV params from heterogeneous per_layer_config."""
+
+    class HeterogeneousTextConfig:
+      """Mimics transformers >= 5.15 heterogeneous config raising RuntimeError on ambiguous attrs."""
+
+      is_heterogeneous = True
+      layer_types = ["linear_attention", "linear_attention", "linear_attention", "full_attention"]
+      per_layer_config = [
+          SimpleNamespace(head_dim=256, num_key_value_heads=8),
+          SimpleNamespace(head_dim=256, num_key_value_heads=8),
+          SimpleNamespace(head_dim=256, num_key_value_heads=8),
+          SimpleNamespace(head_dim=512, num_key_value_heads=2),
+      ]
+
+      @property
+      def head_dim(self):
+        raise RuntimeError("ambiguous per-layer attribute 'head_dim'")
+
+      @property
+      def num_key_value_heads(self):
+        raise RuntimeError("ambiguous per-layer attribute 'num_key_value_heads'")
+
+    manager, patched, _, _, attn_page_calls, _, _, _ = self._make_stub_manager(num_layers=4, interval=4)
+    manager.runner.model_config = SimpleNamespace(
+        hf_text_config=HeterogeneousTextConfig(),
+        get_total_num_kv_heads=lambda: 8,
+        get_head_size=lambda: 256,
+    )
+
+    spec = patched(manager)
+
+    # Full-attention layer uses per_layer_config[3]: num_kv_heads=2, head_size=512 (not base 8 / 256).
+    self.assertEqual(len(attn_page_calls), 1)
+    self.assertEqual(attn_page_calls[0][2], 2)
+    self.assertEqual(attn_page_calls[0][3], 512)
+    self.assertEqual(spec["layer.3"], ("attn_spec", 16, 2, 512, None))
+
+
+class HeterogeneousHfKvParamsTest(unittest.TestCase):
+  """Tests `get_hf_layer_kv_params` and `get_hf_kv_head_counts` across config formats."""
+
+  def _make_heterogeneous_cfg(self, layer_types, per_layer_specs):
+    """Builds a minimal heterogeneous config stub raising RuntimeError on ambiguous attrs."""
+
+    class _HeterogeneousConfig:
+      """Stub mirroring transformers >= 5.15 heterogeneous config behavior."""
+
+      is_heterogeneous = True
+
+      def __init__(self):
+        self.layer_types = list(layer_types)
+        self.per_layer_config = [SimpleNamespace(**spec) for spec in per_layer_specs]
+
+      @property
+      def head_dim(self):
+        raise RuntimeError("ambiguous per-layer attribute 'head_dim'")
+
+      @property
+      def num_key_value_heads(self):
+        raise RuntimeError("ambiguous per-layer attribute 'num_key_value_heads'")
+
+    return _HeterogeneousConfig()
+
+  def test_heterogeneous_distinct_global_kv_heads(self):
+    cfg = self._make_heterogeneous_cfg(
+        ["sliding_attention", "sliding_attention", "full_attention"],
+        [
+            {"head_dim": 256, "num_key_value_heads": 8},
+            {"head_dim": 256, "num_key_value_heads": 8},
+            {"head_dim": 512, "num_key_value_heads": 2},
+        ],
+    )
+    self.assertEqual(hybrid_cache_utils.get_hf_layer_kv_params(cfg, "sliding_attention"), (256, 8))
+    self.assertEqual(hybrid_cache_utils.get_hf_layer_kv_params(cfg, "full_attention"), (512, 2))
+    self.assertEqual(hybrid_cache_utils.get_hf_kv_head_counts(cfg), (8, 2))
+
+  def test_heterogeneous_uniform_kv_heads_returns_none_for_global(self):
+    cfg = self._make_heterogeneous_cfg(
+        ["sliding_attention", "full_attention"],
+        [
+            {"head_dim": 256, "num_key_value_heads": 1},
+            {"head_dim": 512, "num_key_value_heads": 1},
+        ],
+    )
+    self.assertEqual(hybrid_cache_utils.get_hf_layer_kv_params(cfg, "full_attention"), (512, 1))
+    self.assertEqual(hybrid_cache_utils.get_hf_kv_head_counts(cfg), (1, None))
+
+  def test_heterogeneous_linear_plus_full_without_sliding(self):
+    cfg = self._make_heterogeneous_cfg(
+        ["linear_attention", "full_attention"],
+        [
+            {"head_dim": None, "num_key_value_heads": None},
+            {"head_dim": 256, "num_key_value_heads": 4},
+        ],
+    )
+    self.assertEqual(hybrid_cache_utils.get_hf_layer_kv_params(cfg, "full_attention"), (256, 4))
+    self.assertEqual(hybrid_cache_utils.get_hf_layer_kv_params(cfg, "sliding_attention"), (None, None))
+    self.assertEqual(hybrid_cache_utils.get_hf_kv_head_counts(cfg), (4, None))
+
+  def test_heterogeneous_missing_layer_type_or_per_layer_config(self):
+    # When layer_types is defined but omits the requested type, do not fall back to layer 0.
+    recurrent_only = self._make_heterogeneous_cfg(
+        ["linear_attention", "linear_attention"],
+        [
+            {"head_dim": 128, "num_key_value_heads": 8},
+            {"head_dim": 128, "num_key_value_heads": 8},
+        ],
+    )
+    self.assertEqual(hybrid_cache_utils.get_hf_layer_kv_params(recurrent_only, "full_attention"), (None, None))
+
+    # Without layer_types, fall back to layer 0.
+    no_types = self._make_heterogeneous_cfg([], [{"head_dim": 256, "num_key_value_heads": 4}])
+    self.assertEqual(hybrid_cache_utils.get_hf_layer_kv_params(no_types, "full_attention"), (256, 4))
+    self.assertEqual(hybrid_cache_utils.get_hf_kv_head_counts(no_types), (4, None))
+
+    # Missing or None per_layer_config does not crash get_hf_layer_kv_params and raises AttributeError on head counts.
+    missing_plc = SimpleNamespace(is_heterogeneous=True)
+    self.assertEqual(hybrid_cache_utils.get_hf_layer_kv_params(missing_plc, "full_attention"), (None, None))
+    with self.assertRaises(AttributeError):
+      hybrid_cache_utils.get_hf_kv_head_counts(missing_plc)
+
+  def test_flat_and_magicmock_configs_take_flat_path(self):
+    flat = SimpleNamespace(head_dim=256, global_head_dim=512, num_key_value_heads=8, num_global_key_value_heads=2)
+    self.assertEqual(hybrid_cache_utils.get_hf_layer_kv_params(flat, "sliding_attention"), (256, 8))
+    self.assertEqual(hybrid_cache_utils.get_hf_layer_kv_params(flat, "full_attention"), (512, 2))
+    self.assertEqual(hybrid_cache_utils.get_hf_kv_head_counts(flat), (8, 2))
+
+    # MagicMock.is_heterogeneous is truthy, not `True`, so it must take the flat-attribute path.
+    mock_cfg = mock.MagicMock(
+        head_dim=128,
+        global_head_dim=None,
+        num_key_value_heads=4,
+        num_global_key_value_heads=None,
+    )
+    self.assertEqual(hybrid_cache_utils.get_hf_layer_kv_params(mock_cfg, "full_attention"), (128, 4))
+    self.assertEqual(hybrid_cache_utils.get_hf_kv_head_counts(mock_cfg), (4, None))
+
 
 if __name__ == "__main__":
   unittest.main()
