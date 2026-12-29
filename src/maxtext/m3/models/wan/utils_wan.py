@@ -201,10 +201,10 @@ class TpuType(Enum):
 def get_tpu_type() -> TpuType:
   """Detects the current TPU hardware generation."""
   try:
-    device_kind = jax.devices()[0].device_kind
+    device_kind = jax.devices()[0].device_kind.lower()
     if "7x" in device_kind:
       return TpuType.TPU_7X
-    elif "v6 lite" in device_kind:
+    elif "v6 lite" in device_kind or "v6e" in device_kind:
       return TpuType.TPU_V6_LITE
     else:
       return TpuType.UNKNOWN
@@ -240,12 +240,23 @@ def device_put_replicated(x, sharding):
 
 
 def create_wan_mesh(config) -> jax.sharding.Mesh:
-  """The device mesh over `config.mesh_axes`, sized by `config.{ici,dcn}_<axis>_parallelism` (`create_mesh`)."""
-  if config.allow_split_physical_axes:
-    raise NotImplementedError("allow_split_physical_axes=True is not supported by m3's create_mesh.")
+  """Builds the mesh over `config.mesh_axes` from `config` parallelism and placement settings (`create_mesh`)."""
   ici = {axis: getattr(config, f"ici_{axis}_parallelism", 1) for axis in config.mesh_axes}
   dcn = {axis: getattr(config, f"dcn_{axis}_parallelism", 1) for axis in config.mesh_axes}
-  return create_mesh(axis_names=tuple(config.mesh_axes), ici=ici, dcn=dcn)
+  shard_mode = m3_sharding.parse_enum(config.shard_mode, m3_sharding.ShardMode.AUTO)
+  if shard_mode != m3_sharding.ShardMode.AUTO:
+    raise ValueError(
+        f"Wan/LingBot pipelines do not implement shard_mode={shard_mode.value!r} yet. Use shard_mode='auto'."
+    )
+  return create_mesh(
+      axis_names=tuple(config.mesh_axes),
+      ici=ici,
+      dcn=dcn,
+      explicit=False,
+      custom_mesh=config.custom_mesh,
+      allow_split_physical_axes=bool(config.allow_split_physical_axes),
+      optimize_mesh_for_tpu_v6e=bool(config.optimize_mesh_for_tpu_v6e),
+  )
 
 
 # --- File, GCS, and Prompt Utilities ---

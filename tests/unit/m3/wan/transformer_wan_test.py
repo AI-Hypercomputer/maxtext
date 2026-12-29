@@ -15,7 +15,9 @@
 """Tests for the Wan 2.1 DiT transformer (`transformer_wan.py`)."""
 
 import functools
+import types
 import unittest
+from unittest import mock
 
 import pytest
 
@@ -29,6 +31,7 @@ import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 import numpy as np
 
+from maxtext.m3.configs.config import DeviceConfig
 from maxtext.m3.models.wan import transformer_wan
 from maxtext.m3.models.wan import utils_wan
 from maxtext.m3.models.wan.transformer_wan import (
@@ -523,6 +526,57 @@ class TpuFlashAttentionTest(parameterized.TestCase):
     with jax.set_mesh(mesh), jax.default_matmul_precision("float32"):
       out = jax.jit(run)(q, k, v, attention_mask=jnp.asarray(keep))
     np.testing.assert_allclose(np.asarray(out), _attn_reference(q, k, v, keep), rtol=2e-3, atol=2e-3)
+
+
+class UtilsWanTest(parameterized.TestCase):
+  """Tests TPU generation detection and mesh-option forwarding in `utils_wan.py`."""
+
+  @parameterized.named_parameters(
+      ("v6_lite", "TPU v6 lite", utils_wan.TpuType.TPU_V6_LITE),
+      ("v6e_upper", "TPU v6e", utils_wan.TpuType.TPU_V6_LITE),
+      ("v6e_mixed", "TPU V6E", utils_wan.TpuType.TPU_V6_LITE),
+      ("tpu7x", "TPU7x", utils_wan.TpuType.TPU_7X),
+      ("tpu7x_upper", "TPU 7X", utils_wan.TpuType.TPU_7X),
+      ("v5p_unknown", "TPU v5p", utils_wan.TpuType.UNKNOWN),
+      ("cpu_unknown", "cpu", utils_wan.TpuType.UNKNOWN),
+  )
+  def test_get_tpu_type(self, device_kind, expected):
+    with mock.patch.object(jax, "devices", return_value=[types.SimpleNamespace(device_kind=device_kind)]):
+      self.assertEqual(utils_wan.get_tpu_type(), expected)
+
+  def test_create_wan_mesh_forwards_options(self):
+    cfg = DeviceConfig(
+        mesh_axes=list(utils_wan.WAN_MESH_AXES),
+        ici_fsdp_parallelism=-1,
+        dcn_data_parallelism=1,
+        dcn_context_parallelism=-1,
+        shard_mode="auto",
+        allow_split_physical_axes=True,
+        optimize_mesh_for_tpu_v6e=True,
+    )
+    with mock.patch.object(utils_wan, "create_mesh", wraps=utils_wan.create_mesh) as spy:
+      mesh = utils_wan.create_wan_mesh(cfg)
+    self.assertEqual(mesh.axis_names, utils_wan.WAN_MESH_AXES)
+    self.assertEqual(mesh.axis_types, (jax.sharding.AxisType.Auto,) * len(utils_wan.WAN_MESH_AXES))
+    _, kwargs = spy.call_args
+    self.assertFalse(kwargs["explicit"])
+    self.assertEqual(kwargs["custom_mesh"], "")
+    self.assertTrue(kwargs["allow_split_physical_axes"])
+    self.assertTrue(kwargs["optimize_mesh_for_tpu_v6e"])
+
+  def test_create_wan_mesh_forwards_custom_mesh_and_rejects_unsupported_shard_mode(self):
+    base = {
+        "mesh_axes": list(utils_wan.WAN_MESH_AXES),
+        "ici_fsdp_parallelism": -1,
+        "dcn_data_parallelism": 1,
+        "dcn_context_parallelism": -1,
+    }
+    with self.assertRaisesRegex(ValueError, "Invalid custom_mesh='hybrid_ring_64x4'"):
+      utils_wan.create_wan_mesh(DeviceConfig(custom_mesh="hybrid_ring_64x4", **base))
+    with self.assertRaisesRegex(ValueError, "do not implement shard_mode='explicit'"):
+      utils_wan.create_wan_mesh(DeviceConfig(shard_mode="explicit", **base))
+    with self.assertRaisesRegex(ValueError, "not a valid ShardMode"):
+      utils_wan.create_wan_mesh(DeviceConfig(shard_mode="bogus", **base))
 
 
 if __name__ == "__main__":
