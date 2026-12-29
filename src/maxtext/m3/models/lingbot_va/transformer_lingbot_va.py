@@ -33,6 +33,7 @@ from jax.ad_checkpoint import checkpoint_name
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 from maxtext.m3.core.sharding import Sharding
+from maxtext.m3.models.wan import short_kv_cross_attention
 from maxtext.m3.models.wan.transformer_wan import (
     AttentionOp,
     FP32LayerNorm,
@@ -202,6 +203,32 @@ def _splash_masked_attention(
   return out.reshape(out.shape[0], out.shape[1], -1)
 
 
+def _short_kv_cross_attention(
+    query: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    *,
+    heads: int,
+    scale: float,
+    q_spec: P,
+    kv_spec: P,
+    residual_checkpoint_name: Optional[str] = None,
+) -> jax.Array:
+  """Unmasked cross-attention to short key sequences (<= 2048) via Pallas `short_kv_cross_attention`."""
+  mesh = jax.sharding.get_abstract_mesh()
+  q_spec3 = P(q_spec[0], q_spec[2], None)
+  kv_spec3 = P(kv_spec[0], kv_spec[2], None)
+
+  def local_attention(lq, lk, lv):
+    return short_kv_cross_attention.short_kv_cross_attention(
+        lq, lk, lv, scale=scale, heads=heads, residual_checkpoint_name=residual_checkpoint_name
+    ).astype(lq.dtype)
+
+  return jax.shard_map(
+      local_attention, mesh=mesh, in_specs=(q_spec3, kv_spec3, kv_spec3), out_specs=q_spec3, check_vma=False
+  )(query, key, value)
+
+
 # =============================================================================
 # 2. RoPE & Conditioning Embedder
 # =============================================================================
@@ -346,7 +373,7 @@ class LingBotVAAttention(nnx.Module):
     self.sharding = sharding
     self.attention_op = AttentionOp(
         sharding=sharding,
-        attention_kernel=attention,
+        attention_kernel="flash" if attention == "wan_flash" else attention,
         scale=self.scale,
         heads=heads,
         dim_head=dim_head,
@@ -449,6 +476,7 @@ class LingBotVAAttention(nnx.Module):
 
     # Under `wan_flash`, unmasked cross-attention to short text sequences (<= 2048) dispatches directly to
     # Pallas `short_kv_cross_attention` in 3D `[B, S, H*D]` layout (avoiding [B, H, S, D] transposes).
+    kv_spec = self.attention_op.kv_spec
     if (
         rotary_emb is None
         and layer_k_cache is None
@@ -458,8 +486,17 @@ class LingBotVAAttention(nnx.Module):
         and kv_len <= 2048
         and q_len != kv_len
         and self.dim_head == 128
+        and kv_spec[2] is None
     ):
-      out = self.attention_op.apply_attention(query, key, value, attention_mask=None).astype(query.dtype)
+      out = _short_kv_cross_attention(
+          query,
+          key,
+          value,
+          heads=self.heads,
+          scale=self.scale,
+          q_spec=self.attention_op.q_spec,
+          kv_spec=kv_spec,
+      ).astype(query.dtype)
       out = checkpoint_name(self.proj_attn(out), "attn_output")
       return out, None, None
 
