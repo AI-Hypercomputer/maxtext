@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798562708995,
+  "lastUpdate": 1798577190868,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -101087,6 +101087,133 @@ window.BENCHMARK_DATA = {
           {
             "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
             "value": 0.055209,
+            "unit": "sec"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "cc4aa8fa6af610e2786da7dde5f4634c629479a7",
+          "message": "Merge pull request #6452 from AI-Hypercomputer:zhijingli/m3-qwen3-8-index-routed-ple\n\nPiperOrigin-RevId: 1054711424",
+          "timestamp": "2026-12-29T19:45:11Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/cc4aa8fa6af610e2786da7dde5f4634c629479a7"
+        },
+        "date": 1798577190028,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 230.8779999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 42,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 277.037,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 81,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1703.5229999999997,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 153,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 153.18699999999993,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 15,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 282.10499999999996,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 190,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 2227.0389999999998,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 749,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1483.831,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 153,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 407.98500000000007,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 190,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 2346.495,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 798,
+            "unit": "count"
+          },
+          {
+            "name": "TPU-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.199425,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU-POST-TRAINING-INTEGRATION TrainSFTFullSizeModelTest.test_qwen3_4b_sft_trains Step Time",
+            "value": 0.20392987388186157,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.114061,
             "unit": "sec"
           }
         ]
