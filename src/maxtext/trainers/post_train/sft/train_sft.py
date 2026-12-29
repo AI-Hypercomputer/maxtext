@@ -41,17 +41,19 @@ from absl import app
 import os
 import jax
 import jax.numpy as jnp
+import numpy as np
 import optax
 import pathwaysutils
 
 from flax import nnx
+from flax import struct as flax_struct
 from flax.nnx import tracers
 from flax.core.spmd import logical_axis_rules
 
 from orbax import checkpoint as ocp
 
 from tunix.sft import diffusion as tunix_diffusion_sft
-from tunix.sft import metrics_logger, peft_trainer, profiler
+from tunix.sft import metrics_logger, peft_trainer, profiler, utils as tunix_sft_utils
 
 from maxtext.optimizers import optimizers
 from maxtext.configs import pyconfig
@@ -76,6 +78,43 @@ from maxtext.utils import model_creation_utils
 from maxtext.utils import sharding
 
 
+def _unreduced_loss_from_aux(aux: dict[str, Any], total_weights: jax.Array) -> jax.Array:
+  """Reconstructs the token-summed objective from MaxText `loss_fn` aux."""
+  unreduced_loss = jnp.asarray(aux["xent_sum"], dtype=jnp.float32)
+  if aux.get("aux_loss") is not None:
+    aux_loss = jnp.asarray(aux["aux_loss"], dtype=jnp.float32)
+  else:
+    aux_terms = [
+        jnp.asarray(aux[key], dtype=jnp.float32)
+        for key in ("moe_lb_loss", "indexer_loss", "mtp_loss")
+        if aux.get(key) is not None
+    ]
+    aux_loss = sum(aux_terms[1:], aux_terms[0]) if aux_terms else None
+  if aux_loss is not None:
+    unreduced_loss = unreduced_loss + aux_loss * total_weights
+  return unreduced_loss
+
+
+@flax_struct.dataclass
+class _MultiHostWeightedMetric(tunix_sft_utils.WeightedMetric):
+  """WeightedMetric whose host reduction handles non-addressable replicated scalars."""
+
+  @classmethod
+  def reduce(cls, values) -> float:
+    """Reduces per-microbatch weighted metrics across multi-host shards."""
+
+    def _to_float(val: Any) -> float:
+      if isinstance(val, jax.Array) and not getattr(val, "is_fully_addressable", True):
+        shards = val.addressable_shards
+        if shards and shards[0].data.shape == val.shape:
+          val = shards[0].data
+      return float(np.asarray(val))
+
+    numerator = sum(_to_float(v.unreduced_sum) for v in values)
+    denominator = sum(_to_float(v.denominator) for v in values)
+    return numerator / denominator if denominator else 0.0
+
+
 class MaxTextPeftTrainer(peft_trainer.PeftTrainer):
   """MaxText-specific PeftTrainer that avoids nested NNX transformations.
 
@@ -90,6 +129,18 @@ class MaxTextPeftTrainer(peft_trainer.PeftTrainer):
   train_step), which avoids the nested NNX transformation issue entirely.
   """
 
+  def __init__(
+      self,
+      model: nnx.Module,
+      optimizer: optax.GradientTransformation,
+      training_config: peft_trainer.TrainingConfig,
+      *args: Any,
+      token_capacity: int | None = None,
+      **kwargs: Any,
+  ):
+    super().__init__(model, optimizer, training_config, *args, **kwargs)
+    self._token_capacity = token_capacity
+
   def create_train_step_fn(self):
     """Creates a train step using jax.value_and_grad with explicit NNX split/merge."""
     loss_fn_ref = self.loss_fn
@@ -102,10 +153,20 @@ class MaxTextPeftTrainer(peft_trainer.PeftTrainer):
     # jax.value_and_grad can use a stable (non-traced) structural descriptor.
     nnx.pop(self.model, nnx.Intermediate)
     graphdef, _, _ = nnx.split(self.model, wrt, ...)
-    _uses_gradient_accumulation = not (
-        self.config.get_with_default("gradient_accumulation_steps", 1) == 1
-        and self.config.max_seq_tokens_per_device is None
-    )
+    ga_steps = self.config.get_with_default("gradient_accumulation_steps", 1)
+    max_seq_tokens_per_device = self.config.max_seq_tokens_per_device
+    has_seq_packing = max_seq_tokens_per_device is not None and max_seq_tokens_per_device > 0
+    _uses_gradient_accumulation = ga_steps != 1 or has_seq_packing
+    # Scale the unreduced sum by a step-invariant 1 / global_token_capacity before AD so backward cotangents stay at
+    # GA=1 scale without dividing by per-microbatch `total_weights` or `EPS` (which causes 1/EPS spikes or 0/0 NaNs on
+    # zero-token microbatches). Keeping `loss_scale` constant across microbatches ensures it cancels in `get()` when
+    # `total_weights * loss_scale` is passed as `denom`.
+    if has_seq_packing:
+      loss_scale = 1.0 / float(int(max_seq_tokens_per_device) * jax.device_count())
+    elif self._token_capacity is not None and self._token_capacity > 0:
+      loss_scale = 1.0 / float(self._token_capacity)
+    else:
+      loss_scale = 1.0
 
     def train_step(
         model: nnx.Module,
@@ -145,12 +206,16 @@ class MaxTextPeftTrainer(peft_trainer.PeftTrainer):
         _, _, new_rest = nnx.split(local_model, wrt, ...)
         if has_aux:
           loss, aux = out
-          return loss, (aux, new_rest)
+          if _uses_gradient_accumulation and isinstance(aux, dict) and "xent_sum" in aux and "total_weights" in aux:
+            total_weights = jnp.asarray(aux["total_weights"], dtype=jnp.float32)
+            unreduced_loss = _unreduced_loss_from_aux(aux, total_weights)
+            return unreduced_loss * loss_scale, (unreduced_loss, aux, new_rest, total_weights)
+          return loss, (loss, aux, new_rest, None)
         else:
-          return out, (None, new_rest)
+          return out, (out, None, new_rest, None)
 
       grad_fn = jax.value_and_grad(loss_wrapper, argnums=0, has_aux=True)
-      (out_val, (aux, new_rest)), grads = grad_fn(diff_params, rest, **inputs)
+      (_, (logged_loss, aux, new_rest, total_weights)), grads = grad_fn(diff_params, rest, **inputs)
 
       # Propagate updated non-param state (RNG counters, etc.) back to model.
       # Fix flax.errors.TraceContextError when returning from jax.value_and_grad
@@ -161,6 +226,13 @@ class MaxTextPeftTrainer(peft_trainer.PeftTrainer):
             object.__setattr__(v, "_trace_state", tracers.TraceState())  # pylint: disable=protected-access
 
       nnx.update(model, new_rest)
+      if total_weights is not None:
+        # Double-where avoids 0/0 NaNs when a microbatch has zero target tokens.
+        has_weights = total_weights > 0
+        safe_weights = jnp.where(has_weights, total_weights, 1.0)
+        out_val = jnp.where(has_weights, logged_loss / safe_weights, 0.0)
+      else:
+        out_val = logged_loss
 
       # Handle gradient accumulation and conditional/direct optimizer update
       if not _uses_gradient_accumulation:
@@ -169,7 +241,10 @@ class MaxTextPeftTrainer(peft_trainer.PeftTrainer):
         optimizer.update(model, grads)
         grad_norm = optax.global_norm(jax.tree_util.tree_map(lambda x: x.astype(jnp.float32), grads))
       else:
-        grad_accumulator.add(grads)
+        if total_weights is not None:
+          grad_accumulator.add(grads, denom=total_weights * loss_scale)
+        else:
+          grad_accumulator.add(grads)
 
         def apply_updates(model, optimizer, grad_accumulator):
           acc_grads = grad_accumulator.get()
@@ -192,7 +267,16 @@ class MaxTextPeftTrainer(peft_trainer.PeftTrainer):
             grad_accumulator,
         )
 
-      aux_out = aux if has_aux else None
+      if total_weights is not None:
+        aux_out = tunix_sft_utils.LossOutput(
+            primary_loss=_MultiHostWeightedMetric(  # pylint: disable=unexpected-keyword-arg
+                unreduced_sum=logged_loss,
+                denominator=total_weights,
+            ),
+            aux_metrics={},
+        )
+      else:
+        aux_out = aux if has_aux else None
       return out_val, aux_out, grad_norm
 
     return train_step
@@ -322,7 +406,19 @@ def _create_trainer(model, optimizer, tunix_config, mt_config):
   """
   if getattr(mt_config, "training_objective", "causal_lm") == "block_diffusion":
     return peft_trainer.PeftTrainer(model, optimizer, tunix_config)
-  return MaxTextPeftTrainer(model, optimizer, tunix_config)
+  logical_batch = getattr(mt_config, "logical_global_batch_size_to_train_on", None)
+  batch_size = (
+      logical_batch
+      if isinstance(logical_batch, int) and not isinstance(logical_batch, bool)
+      else (mt_config.global_batch_size_to_train_on or 0)
+  )
+  token_capacity = int(batch_size) * int(mt_config.max_target_length)
+  return MaxTextPeftTrainer(
+      model,
+      optimizer,
+      tunix_config,
+      token_capacity=token_capacity if token_capacity > 0 else None,
+  )
 
 
 def validate_config(config):
