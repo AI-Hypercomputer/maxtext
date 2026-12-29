@@ -1555,10 +1555,13 @@ class QuantizedA2aWireTest(parameterized.TestCase):
     """Interpret-mode SR varies across tiles, row tiles, blocks, seeds, and all 6 `fingerprint_input` points."""
     qmax, qfn = float(jnp.finfo(qtype).max), a2a_quant_pallas.pallas_a2a_quantize
     kw = {"sr": 32, "stochastic_rounding": True, "fingerprint_input": True, "interpret": True}
-    # Cross-tile (br=64), cross-row-tile (sr=32), and cross-seed independence (eager avoids XLA:CPU loop-compile cliff).
+    # Cross-tile (br=64), cross-row-tile (sr=32), and cross-seed independence.
+    # Eager + fingerprint_input=False avoids XLA:CPU compile cliffs (including
+    # aarch64 >260s f32/e5m2 hang); fingerprint_input=True is tested below.
+    nofp = {**kw, "fingerprint_input": False}
     x_grid = jnp.full((128, 128), 1.3125, dtype=dtype)
-    b_s7 = _bits(qfn(x_grid, qtype, bound=qmax, br=64, sr_seed=7, **kw)[0])
-    b_s8 = _bits(qfn(x_grid, qtype, bound=qmax, br=64, sr_seed=8, **kw)[0])
+    b_s7 = _bits(qfn(x_grid, qtype, bound=qmax, br=64, sr_seed=7, **nofp)[0])
+    b_s8 = _bits(qfn(x_grid, qtype, bound=qmax, br=64, sr_seed=8, **nofp)[0])
     for a, b in ((b_s7[:64], b_s7[64:]), (b_s7[:32], b_s7[32:64]), (b_s7, b_s8)):
       self.assertFalse(np.array_equal(a, b))
     # Jitted 6-point `fingerprint_input=True` determinism & mutation sensitivity across all 6 sampled coordinates.
