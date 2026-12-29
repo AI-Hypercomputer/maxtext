@@ -215,6 +215,7 @@ class DummyConfig:
     self.moe_fallback_topk_capacity = 0
     self.moe_routing_index_math = "sort"
     self.router_topk_matmul_vjp = False
+    self.moe_router_pairwise_topk = False
 
 
 class DummyRoutedMoE:

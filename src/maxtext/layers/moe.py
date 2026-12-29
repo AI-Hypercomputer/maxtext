@@ -915,6 +915,20 @@ def topk_indices_by_argmax(scores: jax.Array, k: int) -> jax.Array:
   return jnp.stack(picks, axis=-1)
 
 
+def _topk_rank(x: jax.Array, k: int, mask: bool = False, vals: bool = False):
+  """Sort-free pairwise-rank top-k for small last dim (< 256) with jax.lax.top_k tie-breaking."""
+  n = x.shape[-1]
+  if n >= 256:
+    idx = jax.lax.top_k(x, k=k)[1]
+    return jax.nn.one_hot(idx, n, dtype=jnp.float32).sum(-2) if mask else idx
+  e = jnp.arange(n, dtype=jnp.int32)
+  rank = jnp.sum(jnp.where(e[:, None] < e, x[..., :, None] >= x[..., None, :], x[..., :, None] > x[..., None, :]), -2)
+  if mask:
+    return (rank < k).astype(jnp.float32)
+  idx = jnp.sum(jnp.where(rank[..., None, :] == e[:k, None], e, 0), -1)
+  return (take_along_last_axis_dense_vjp(x, idx, n), idx) if vals else idx
+
+
 def calculate_load_balance_updates(
     top_k_indices, num_experts, rate, axis_names=None, return_counts=False, token_mask=None
 ):
@@ -4549,6 +4563,8 @@ class RoutedMoE(nnx.Module):
               gate_logits.shape[-1],
               _save_packed_routing_maps(self.config),
           )
+        elif self.config.moe_router_pairwise_topk and gate_logits.shape[-1] < 256 and gate_logits.size >= 8192:
+          top_k_weights, top_k_indices = _topk_rank(gate_logits, self.num_experts_per_tok, vals=True)
         else:
           top_k_weights, top_k_indices = jax.lax.top_k(gate_logits, self.num_experts_per_tok)
 
@@ -4639,11 +4655,13 @@ class RoutedMoE(nnx.Module):
         gate_logits.shape[:-1] + (self.config.n_routing_groups, -1),
     )
     group_scores = _top_2_in_group_sum(scores_grouped)
-    _, group_idx = jax.lax.top_k(group_scores, k=self.config.topk_routing_group)
-
     # Mask selected groups so that only those experts are considered.
-    group_mask = jax.nn.one_hot(group_idx, num_classes=self.config.n_routing_groups, dtype=jnp.float32)
-    group_mask = jnp.sum(group_mask, axis=-2)
+    if self.config.moe_router_pairwise_topk:
+      group_mask = _topk_rank(group_scores, self.config.topk_routing_group, mask=True)
+    else:
+      _, group_idx = jax.lax.top_k(group_scores, k=self.config.topk_routing_group)
+      group_mask = jax.nn.one_hot(group_idx, num_classes=self.config.n_routing_groups, dtype=jnp.float32)
+      group_mask = jnp.sum(group_mask, axis=-2)
 
     # Apply masks and get top-k indices.
     score_mask_expanded = jnp.broadcast_to(
@@ -4676,15 +4694,18 @@ class RoutedMoE(nnx.Module):
         identifying the selected experts for each token.
     """
     expert_mask = 1 if self.config.n_routing_groups == -1 else self.expert_group_mask(gate_logits)
-    _, top_k_indices = jax.lax.top_k(
-        jnp.where(expert_mask > 0, gate_logits, -jnp.inf),
-        k=self.num_experts_per_tok,
-    )
+    masked_logits = jnp.where(expert_mask > 0, gate_logits, -jnp.inf)
+    if self.config.moe_router_pairwise_topk:
+      top_k_indices = _topk_rank(masked_logits, k=self.num_experts_per_tok)
+    else:
+      _, top_k_indices = jax.lax.top_k(masked_logits, k=self.num_experts_per_tok)
     # Tag before the weight gather, so the gather's backward reads the saved ids instead of re-running top-k.
     tag_routing_fn = routing_tag_fn(self.config)
     if tag_routing_fn is not None:
       top_k_indices = tag_routing_fn(top_k_indices)
-    if getattr(self.config, "router_topk_matmul_vjp", False):
+    if getattr(self.config, "router_topk_matmul_vjp", False) or (
+        self.config.moe_router_pairwise_topk and pre_bias_logits.shape[-1] < 256
+    ):
       top_k_weights = take_along_last_axis_dense_vjp(pre_bias_logits, top_k_indices, pre_bias_logits.shape[-1])
     else:
       top_k_weights = jnp.take_along_axis(pre_bias_logits, top_k_indices, axis=-1)

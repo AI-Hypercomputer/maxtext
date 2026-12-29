@@ -2092,6 +2092,14 @@ class MoEGeneral(BaseModel):
           " that jnp.take_along_axis transposes to. Forward and gradient values are unchanged."
       ),
   )
+  moe_router_pairwise_topk: bool = Field(
+      False,
+      description=(
+          "Use sort-free pairwise-rank top-k (and dense compare-select VJP for top-k weight gather) in RoutedMoE"
+          " routing when the expert/group dimension is < 256, avoiding TPU BitonicSortEmitter overhead. Matches"
+          " jax.lax.top_k indices and tie-breaking bit-for-bit."
+      ),
+  )
   moe_fallback_topk_capacity: int = Field(
       0,
       description=(
@@ -9598,6 +9606,11 @@ class MaxTextConfig(
             "use moe_x_sorted=remat."
         )
 
+  def validate_moe_router_pairwise_topk(self):
+    """Rejects moe_router_pairwise_topk when moe_routing_index_math='count' overrides router top-k."""
+    if self.moe_router_pairwise_topk and self.moe_routing_index_math == "count":
+      raise ValueError("moe_router_pairwise_topk=True cannot be combined with moe_routing_index_math='count'.")
+
   def validate_moe_sc_gather_reduce(self):
     """Rejects moe_sc_gather_reduce on the MoE paths where it would have no effect."""
     if self.moe_sc_gather_reduce:
@@ -11959,6 +11972,7 @@ class MaxTextConfig(
     _validate_moe_unsliced_prefused_wi(self)
     self.validate_num_moe_emb_chunks()
     self.validate_moe_quantize_token_all_gather()
+    self.validate_moe_router_pairwise_topk()
     self.validate_moe_sc_gather_reduce()
     self.validate_moe_topk_before_ep_all_gather()
     self.validate_moe_tc_routing_offload_free()
