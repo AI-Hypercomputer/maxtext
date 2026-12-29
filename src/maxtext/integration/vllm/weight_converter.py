@@ -301,6 +301,10 @@ class WeightConverter:
     self.rollout_backend = rollout_backend
 
     self._direct: Optional["MaxTextToMaxTextConverter"] = None
+    self._rollout_mesh_shapes: Optional[Dict[str, Tuple[int, ...]]] = None
+    self._align_replicate_max_bytes: int = DEFAULT_ALIGN_REPLICATE_MAX_BYTES
+    self._jit_reshard_fns: Dict[jax.sharding.NamedSharding, Callable[..., Any]] = {}
+    self._alignment_summary_logged: bool = False
     if rollout_backend == "maxtext" and rules is None:
       if config is None:
         raise ValueError(
@@ -374,6 +378,11 @@ class WeightConverter:
     # HuggingFace-shaped target: rename and restructure per the rule table.
     result = {}
     unfired = []
+    align_outputs = target_state is None and bool(self._rollout_mesh_shapes)
+
+    def _store(key: str, tensor: Any) -> None:
+      result[key] = self._maybe_reshard_rule_output(key, tensor) if align_outputs else tensor
+
     for rule in self.rules:
       tensors = [flat_src.pop(src_pat) for src_pat in rule.source_patterns if src_pat in flat_src]
       if not tensors:
@@ -389,11 +398,11 @@ class WeightConverter:
 
       if isinstance(out, list) and len(out) > 1 and "{}" in rule.target_pattern:
         for i, tensor in enumerate(out):
-          result[rule.target_pattern.format(i)] = tensor
+          _store(rule.target_pattern.format(i), tensor)
       elif isinstance(out, list) and len(out) == 1:
-        result[rule.target_pattern] = out[0]
+        _store(rule.target_pattern, out[0])
       else:
-        result[rule.target_pattern] = out
+        _store(rule.target_pattern, out)
 
       del out, tensors
       gc.collect()
@@ -405,8 +414,53 @@ class WeightConverter:
       )
     if unfired:
       logging.info("Conversion rules that did not fire: %s", unfired)
+    if align_outputs and not self._alignment_summary_logged:
+      self._alignment_summary_logged = True
+      logging.info(
+          "TRAINER_ICI_RESHARD_ALIGNMENT: completed torchax rule conversion with %d cached reshard program(s)"
+          " (replicate_max_bytes=%d).",
+          len(self._jit_reshard_fns),
+          self._align_replicate_max_bytes,
+      )
 
     return _rekey_to_target(result, target_state)
+
+  def _lookup_dst_mesh_shape(self, key: str) -> Optional[Tuple[int, ...]]:
+    """Looks up the rollout mesh shape for a torchax output key, stripping `vllm_model.` if needed."""
+    if not self._rollout_mesh_shapes:
+      return None
+    canon = canonical_param_key(key)
+    dst = self._rollout_mesh_shapes.get(canon)
+    if dst is None and canon.startswith("vllm_model."):
+      dst = self._rollout_mesh_shapes.get(canonical_param_key(canon[len("vllm_model.") :]))
+    return dst
+
+  def _maybe_reshard_rule_output(self, key: str, arr: Any) -> Any:
+    """Reshards a torchax-rule output array over trainer ICI to align with rollout sharding."""
+    if not self._rollout_mesh_shapes:
+      return arr
+    sharding = getattr(arr, "sharding", None)
+    if not isinstance(sharding, jax.sharding.NamedSharding):
+      return arr
+    dst_mesh_shape = self._lookup_dst_mesh_shape(key)
+    if dst_mesh_shape is None:
+      return arr
+    shape = tuple(int(d) for d in arr.shape)
+    is_abstract = isinstance(arr, jax.ShapeDtypeStruct)
+    current_mesh_shape = None if is_abstract else _current_mesh_shape(shape, sharding)
+    if not is_abstract and current_mesh_shape is None:
+      return arr
+    aligned = _resolve_aligned_sharding_for_dst(
+        shape,
+        int(jnp.dtype(arr.dtype).itemsize),
+        dst_mesh_shape,
+        sharding,
+        replicate_max_bytes=self._align_replicate_max_bytes,
+        current_unrolled_mesh_shape=current_mesh_shape,
+    )
+    if aligned is None:
+      return arr
+    return _jit_reshard_with_cache(arr, aligned, self._jit_reshard_fns)
 
   def convert_streaming(
       self,
@@ -430,9 +484,8 @@ class WeightConverter:
   ) -> None:
     """Configures rollout per-weight mesh shapes for target-free ICI alignment.
 
-    Applies only in direct MaxText-to-MaxText mode (`rules=None`) during
-    target-free conversion (`target_state=None`); torchax rule mode validates
-    the arguments and logs before ignoring them.
+    Applies during target-free conversion (`target_state=None`) in both direct
+    MaxText-to-MaxText mode (`rules=None`) and torchax rule mode (`rules` set).
 
     Args:
       mesh_shapes: Mapping from parameter key to positive per-axis rollout shard
@@ -443,9 +496,21 @@ class WeightConverter:
     validated_max_bytes = validate_replicate_max_bytes(replicate_max_bytes)
     if self._direct is not None:
       self._direct.set_rollout_mesh_shapes(mesh_shapes, replicate_max_bytes=validated_max_bytes)
-    elif mesh_shapes is not None:
-      normalize_rollout_mesh_shapes(mesh_shapes)
-      logging.info("WeightConverter: ignoring rollout mesh shapes in torchax rule mode.")
+      return
+    normalized = normalize_rollout_mesh_shapes(mesh_shapes)
+    if (normalized, validated_max_bytes) == (self._rollout_mesh_shapes, self._align_replicate_max_bytes):
+      return
+    self._align_replicate_max_bytes = validated_max_bytes
+    self._rollout_mesh_shapes = normalized
+    self._jit_reshard_fns.clear()
+    self._alignment_summary_logged = False
+    if normalized is not None:
+      logging.info(
+          "WeightConverter: configured rollout mesh shapes for %d parameter(s) in torchax rule mode"
+          " (replicate_max_bytes=%d).",
+          len(normalized),
+          self._align_replicate_max_bytes,
+      )
 
 
 # ==========================================
@@ -829,14 +894,17 @@ def _compute_aligned_pspec(
     if nbytes < replicate_max_bytes or shard_bytes <= max_replicated_shard_bytes:
       return _format_pspec(dim_axes, axis_order)
 
+    unabsorbed = False
     for name, sz in sorted(leftover, key=lambda item: (-item[1], axis_order[item[0]])):
       for d in range(d_outer + 1, rank):
         if shape[d] % (current_ways[d] * sz) == 0:
           dim_axes[d].append(name)
           current_ways[d] *= sz
           break
+      else:
+        unabsorbed = True
 
-    if (nbytes // math.prod(current_ways)) > max_replicated_shard_bytes:
+    if unabsorbed and (nbytes // math.prod(current_ways)) > max_replicated_shard_bytes:
       return None
     return _format_pspec(dim_axes, axis_order)
 
@@ -857,6 +925,52 @@ def _compute_aligned_pspec(
         return relaxed
 
   return None
+
+
+def _resolve_aligned_sharding_for_dst(
+    unrolled_shape: Tuple[int, ...],
+    itemsize: int,
+    dst_mesh_shape: Optional[Sequence[int]],
+    sharding: Any,
+    *,
+    replicate_max_bytes: int,
+    current_unrolled_mesh_shape: Optional[Tuple[int, ...]] = None,
+    scan_axis_sharded: bool = False,
+) -> Optional[jax.sharding.NamedSharding]:
+  """Returns a target `NamedSharding` aligned to `dst_mesh_shape` if resharding is needed, else None."""
+  if dst_mesh_shape is None or not isinstance(sharding, jax.sharding.NamedSharding):
+    return None
+  aligned_pspec = _compute_aligned_pspec(
+      unrolled_shape,
+      itemsize,
+      dst_mesh_shape,
+      sharding.mesh,
+      replicate_max_bytes=replicate_max_bytes,
+  )
+  if aligned_pspec is None:
+    return None
+  target_mesh_shape = _pspec_mesh_shape(aligned_pspec, sharding.mesh, len(unrolled_shape))
+  if not scan_axis_sharded and current_unrolled_mesh_shape == target_mesh_shape:
+    return None
+  return jax.sharding.NamedSharding(sharding.mesh, aligned_pspec, memory_kind=sharding.memory_kind)
+
+
+def _jit_reshard_with_cache(
+    arr: Any,
+    out_sharding: jax.sharding.NamedSharding,
+    cache: Dict[jax.sharding.NamedSharding, Callable[..., Any]],
+) -> Any:
+  """Reshards `arr` to `out_sharding` using a cached JIT executable (or updates `ShapeDtypeStruct`)."""
+  if isinstance(arr, jax.ShapeDtypeStruct):
+    return jax.ShapeDtypeStruct(arr.shape, arr.dtype, sharding=out_sharding)
+  fn = cache.get(out_sharding)
+  if fn is None:
+    if _has_explicit_mesh_axes(out_sharding):
+      fn = jax.jit(lambda x: jax.sharding.reshard(x, out_sharding))
+    else:
+      fn = jax.jit(lambda x: x, out_shardings=out_sharding)
+    cache[out_sharding] = fn
+  return fn(arr)
 
 
 def _cast_target_free_floating_leaf(val: Any, target_dtype: Any, path: str) -> Any:
@@ -1312,37 +1426,21 @@ class MaxTextToMaxTextConverter:
       scan_axis_sharded: bool = False,
   ) -> Optional[jax.sharding.NamedSharding]:
     """Returns a target `NamedSharding` if resharding is needed, else None."""
-    if not self._rollout_mesh_shapes or not isinstance(sharding, jax.sharding.NamedSharding):
+    if not self._rollout_mesh_shapes:
       return None
-    dst_mesh_shape = self._lookup_dst_mesh_shape(tgt_key)
-    if dst_mesh_shape is None:
-      return None
-    aligned_pspec = _compute_aligned_pspec(
+    return _resolve_aligned_sharding_for_dst(
         unrolled_shape,
         itemsize,
-        dst_mesh_shape,
-        sharding.mesh,
+        self._lookup_dst_mesh_shape(tgt_key),
+        sharding,
         replicate_max_bytes=self._align_replicate_max_bytes,
+        current_unrolled_mesh_shape=current_unrolled_mesh_shape,
+        scan_axis_sharded=scan_axis_sharded,
     )
-    if aligned_pspec is None:
-      return None
-    target_mesh_shape = _pspec_mesh_shape(aligned_pspec, sharding.mesh, len(unrolled_shape))
-    if not scan_axis_sharded and current_unrolled_mesh_shape == target_mesh_shape:
-      return None
-    return jax.sharding.NamedSharding(sharding.mesh, aligned_pspec, memory_kind=sharding.memory_kind)
 
   def _jit_reshard(self, arr: Any, out_sharding: jax.sharding.NamedSharding) -> Any:
     """Reshards `arr` to `out_sharding` using a cached JIT executable."""
-    if isinstance(arr, jax.ShapeDtypeStruct):
-      return jax.ShapeDtypeStruct(arr.shape, arr.dtype, sharding=out_sharding)
-    fn = self._jit_reshard_fns.get(out_sharding)
-    if fn is None:
-      if _has_explicit_mesh_axes(out_sharding):
-        fn = jax.jit(lambda x: jax.sharding.reshard(x, out_sharding))
-      else:
-        fn = jax.jit(lambda x: x, out_shardings=out_sharding)
-      self._jit_reshard_fns[out_sharding] = fn
-    return fn(arr)
+    return _jit_reshard_with_cache(arr, out_sharding, self._jit_reshard_fns)
 
   def _jit_unstack_aligned(
       self,

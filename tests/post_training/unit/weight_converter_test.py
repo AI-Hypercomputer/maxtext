@@ -2170,6 +2170,176 @@ class TargetFreeConversionTest(unittest.TestCase):
         self.assertEqual(wi_scale.shape, (EXPERTS, expected_wi_k, MOE_DIM * 2))
         self.assertEqual(wo_scale.shape, (EXPERTS, expected_wo_k, EMB))
 
+  def test_case_34_torchax_rule_mode_rollout_mesh_alignment(self):
+    """Torchax rule mode aligns converted outputs over trainer ICI, caches JITs, and supports ShapeDtypeStruct."""
+    if jax.device_count() < 4:
+      self.skipTest("needs 4 devices; set XLA_FLAGS=--xla_force_host_platform_device_count=8")
+    devices = np.array(jax.devices()[:4]).reshape(2, 2)
+    mesh = jax.sharding.Mesh(devices, ("fsdp", "expert"))
+    pspec = jax.sharding.PartitionSpec
+
+    def _put(arr, spec):
+      return jax.device_put(arr, jax.sharding.NamedSharding(mesh, spec))
+
+    def _mesh_shape(leaf):
+      arr = getattr(leaf, "value", leaf)
+      local = arr.sharding.shard_shape(arr.shape)
+      return tuple(int(g // s) for g, s in zip(arr.shape, local))
+
+    rules = [
+        weight_converter.Rule(
+            ["base.token_embedder.embedding"],
+            "vllm_model.model.embed_tokens.weight",
+        ),
+        weight_converter.Rule(
+            ["base.decoder.layers.moe_block.wo"],
+            "vllm_model.model.layers.{}.mlp.experts.w2_weight",
+            [weight_converter.MoEExpertDown()],
+        ),
+        weight_converter.Rule(
+            ["base.decoder.layers.moe_block.wi_0", "base.decoder.layers.moe_block.wi_1"],
+            "vllm_model.model.layers.{}.mlp.experts.w13_weight",
+            [weight_converter.MoEFuseGateUp()],
+        ),
+    ]
+    src_tree = {
+        "base": {
+            "token_embedder": {
+                "embedding": _put(
+                    jnp.arange(64 * 32, dtype=jnp.bfloat16).reshape(64, 32),
+                    pspec(None, ("fsdp", "expert")),
+                ),
+            },
+            "decoder": {
+                "layers": {
+                    "moe_block": {
+                        # [experts=8, layers=2, d_inner=128, d_model=16] sharded by expert=2 on axis 0.
+                        "wo": _put(
+                            jnp.arange(8 * 2 * 128 * 16, dtype=jnp.bfloat16).reshape(8, 2, 128, 16),
+                            pspec("expert", None, None, "fsdp"),
+                        ),
+                        "wi_0": _put(
+                            jnp.arange(8 * 2 * 16 * 128, dtype=jnp.bfloat16).reshape(8, 2, 16, 128),
+                            pspec("expert", None, "fsdp", None),
+                        ),
+                        "wi_1": _put(
+                            jnp.arange(8 * 2 * 16 * 128, dtype=jnp.bfloat16).reshape(8, 2, 16, 128),
+                            pspec("expert", None, "fsdp", None),
+                        ),
+                    },
+                },
+            },
+        },
+    }
+
+    # 1. Default-off keeps original sharding.
+    conv_off = weight_converter.WeightConverter(rules=rules, tp=1, rollout_backend="torchax")
+    out_off = conv_off.convert(src_tree, target_state=None)
+    off_model = out_off["vllm_model"]["model"]
+    self.assertEqual(_mesh_shape(off_model["embed_tokens"]["weight"]), (1, 4))
+    self.assertEqual(_mesh_shape(off_model["layers"]["0"]["mlp"]["experts"]["w2_weight"]), (2, 1, 2))
+
+    # 2. Enabled alignment reshards bit-identically and matches keys even when `vllm_model.` is omitted.
+    rollout_mesh_shapes = {
+        "model.embed_tokens.weight": [2, 1],
+        "model.layers.0.mlp.experts.w13_weight": [4, 1, 1],
+        "model.layers.1.mlp.experts.w13_weight": [4, 1, 1],
+        "layers.0.mlp.experts.w2_weight": [4, 1, 1],
+        "layers.1.mlp.experts.w2_weight": [4, 1, 1],
+    }
+    conv_on = weight_converter.WeightConverter(rules=rules, tp=1, rollout_backend="torchax")
+    conv_on.set_rollout_mesh_shapes(rollout_mesh_shapes, replicate_max_bytes=2048)
+    out_on = conv_on.convert(src_tree, target_state=None)
+    on_model = out_on["vllm_model"]["model"]
+    self.assertEqual(_mesh_shape(on_model["embed_tokens"]["weight"]), (4, 1))
+    for layer_idx in ("0", "1"):
+      experts = on_model["layers"][layer_idx]["mlp"]["experts"]
+      self.assertEqual(_mesh_shape(experts["w13_weight"]), (4, 1, 1))
+      self.assertEqual(_mesh_shape(experts["w2_weight"]), (4, 1, 1))
+
+    flat_off = traverse_util.flatten_dict(weight_converter._to_pure_dict(out_off))
+    flat_on = traverse_util.flatten_dict(weight_converter._to_pure_dict(out_on))
+    self.assertEqual(set(flat_off.keys()), set(flat_on.keys()))
+    for k in flat_off:
+      np.testing.assert_array_equal(np.asarray(flat_off[k]), np.asarray(flat_on[k]))
+
+    # 3. Repeated identical set_rollout_mesh_shapes + convert reuses cached JITs.
+    cached_count = len(conv_on._jit_reshard_fns)  # pylint: disable=protected-access
+    self.assertGreater(cached_count, 0)
+    conv_on.set_rollout_mesh_shapes(rollout_mesh_shapes, replicate_max_bytes=2048)
+    self.assertEqual(len(conv_on._jit_reshard_fns), cached_count)  # pylint: disable=protected-access
+    conv_on.convert(src_tree, target_state=None)
+    self.assertEqual(len(conv_on._jit_reshard_fns), cached_count)  # pylint: disable=protected-access
+
+    # 4. Disabling clears caches and restores original sharding.
+    conv_on.set_rollout_mesh_shapes(None)
+    self.assertEqual(conv_on._jit_reshard_fns, {})  # pylint: disable=protected-access
+    out_reset = conv_on.convert(src_tree, target_state=None)
+    self.assertEqual(_mesh_shape(out_reset["vllm_model"]["model"]["embed_tokens"]["weight"]), (1, 4))
+
+    # 5. Abstract ShapeDtypeStruct conversion aligns NamedSharding without executing JIT.
+    abs_rules = [
+        weight_converter.Rule(["base.token_embedder.embedding"], "vllm_model.model.embed_tokens.weight"),
+    ]
+    abs_src = {
+        "base": {
+            "token_embedder": {
+                "embedding": jax.ShapeDtypeStruct(
+                    (64, 32), jnp.bfloat16, sharding=jax.sharding.NamedSharding(mesh, pspec(None, ("fsdp", "expert")))
+                ),
+            },
+        },
+    }
+    conv_abs = weight_converter.WeightConverter(rules=abs_rules, tp=1, rollout_backend="torchax")
+    conv_abs.set_rollout_mesh_shapes({"model.embed_tokens.weight": [2, 1]}, replicate_max_bytes=2048)
+    out_abs = conv_abs.convert(abs_src, target_state=None)
+    self.assertIsInstance(out_abs["vllm_model"]["model"]["embed_tokens"]["weight"], jax.ShapeDtypeStruct)
+    self.assertEqual(_mesh_shape(out_abs["vllm_model"]["model"]["embed_tokens"]["weight"]), (4, 1))
+    self.assertEqual(conv_abs._jit_reshard_fns, {})  # pylint: disable=protected-access
+
+  def test_case_35_qwen38_torchax_moe_rollout_mesh_alignment(self):
+    """Simulates Qwen3.8 512c trainer meshes with rollout EP=32 aligning w13_weight/w2_weight."""
+    pspec = jax.sharding.PartitionSpec
+    rules = [
+        weight_converter.Rule(["w13"], "model.layers.0.mlp.experts.w13_weight"),
+        weight_converter.Rule(["w2"], "model.layers.0.mlp.experts.w2_weight"),
+    ]
+    rollout_mesh_shapes = {
+        "layers.0.mlp.experts.w13_weight": [32, 1, 1],
+        "layers.0.mlp.experts.w2_weight": [32, 1, 1],
+    }
+    mesh_cases = [
+        (
+            "fsdp32_tp1_expert2",
+            jax.sharding.AbstractMesh((32, 1, 2), ("fsdp", "tp", "expert")),
+            64,
+        ),
+        (
+            "data1_stage16_fsdp32_context1_expert2",
+            jax.sharding.AbstractMesh((1, 16, 32, 1, 2), ("data", "stage", "fsdp", "context", "expert")),
+            512,
+        ),
+    ]
+    for label, trainer_mesh, expected_axis0_shards in mesh_cases:
+      with self.subTest(mesh=label):
+        init_sharding = jax.sharding.NamedSharding(trainer_mesh, pspec("expert", "fsdp", None))
+        src = {
+            "w13": jax.ShapeDtypeStruct((512, 6144, 2048), jnp.uint8, sharding=init_sharding),
+            "w2": jax.ShapeDtypeStruct((512, 1024, 6144), jnp.uint8, sharding=init_sharding),
+        }
+        conv = weight_converter.WeightConverter(rules=rules, tp=1, rollout_backend="torchax")
+        conv.set_rollout_mesh_shapes(rollout_mesh_shapes)
+        out = conv.convert(src, target_state=None)
+        experts = out["model"]["layers"]["0"]["mlp"]["experts"]
+        for name in ("w13_weight", "w2_weight"):
+          arr = experts[name]
+          local = arr.sharding.shard_shape(arr.shape)
+          trainer_shards = tuple(int(g // s) for g, s in zip(arr.shape, local))
+          self.assertEqual(trainer_shards[0], expected_axis0_shards)
+          self.assertGreaterEqual(trainer_shards[0], 32)
+          self.assertEqual(trainer_shards[0] % 32, 0)
+          self.assertEqual(16 % (512 // trainer_shards[0]), 0)
+
 
 if __name__ == "__main__":
   unittest.main()
