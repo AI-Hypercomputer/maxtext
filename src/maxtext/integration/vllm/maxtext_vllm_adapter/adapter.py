@@ -55,8 +55,12 @@ from maxtext.utils import max_logging
 from maxtext.utils import model_creation_utils
 from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
 from maxtext.layers import linears
-from tpu_inference.models.jax.utils.multi_modal_utils import merge_multimodal_embeddings
-from .multimodal import get_multimodal_handler, pad_embeddings_for_deepstack, split_deepstack_embeddings
+from .multimodal import (
+    get_multimodal_handler,
+    merge_masked_multimodal_embeddings,
+    pad_embeddings_for_deepstack,
+    split_deepstack_embeddings,
+)
 
 try:
   from tpu_inference.layers.common.attention_metadata import AttentionMetadata
@@ -637,7 +641,8 @@ class MaxTextForCausalLM(nnx.Module):
     Args:
       input_ids: A JAX array of input token IDs.
       multimodal_embeddings: Optional modality embeddings to merge.
-      is_multimodal: Optional mask identifying multimodal inputs.
+      is_multimodal: Boolean mask aligned with ``input_ids`` identifying multimodal tokens; required when
+        ``multimodal_embeddings`` is provided.
 
     Returns:
       A JAX array of embedded input tokens.
@@ -653,14 +658,9 @@ class MaxTextForCausalLM(nnx.Module):
       if multimodal_embeddings is not None:
         if self.multimodal_handler is None:
           raise ValueError(f"No vLLM multimodal handler is registered for {self.maxtext_config.model_name!r}.")
-        placeholder_ids = self.multimodal_handler.placeholder_token_ids(self.cfg.hf_config)
-
-        inputs_embeds = merge_multimodal_embeddings(
-            input_ids,
-            inputs_embeds,
-            multimodal_embeddings,
-            placeholder_ids,
-        )
+        if is_multimodal is None:
+          raise ValueError("is_multimodal is required when multimodal_embeddings is provided.")
+        inputs_embeds = merge_masked_multimodal_embeddings(inputs_embeds, multimodal_embeddings, is_multimodal)
       return inputs_embeds
 
   def compute_logits(self, hidden_states: jax.Array) -> jax.Array:
