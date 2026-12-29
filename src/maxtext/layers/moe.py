@@ -594,9 +594,19 @@ def _gather_repeat_activations_custom_bwd(
 ) -> tuple[jax.Array, None]:
   """Backward pass: unsort grads and sum across `num_experts_per_tok` (f32 accumulation for bf16)."""
   sort_indices = residuals
-  unsorted = _sort_activations_custom_with_inv(grads, _invert_permutation(sort_indices), sort_indices)
   num_tokens = sort_indices.shape[0] // num_experts_per_tok
-  grad_inputs = jnp.sum(unsorted.reshape(num_tokens, num_experts_per_tok, *grads.shape[1:]), axis=1)
+  # Reshaping [tokens * k, emb] to [tokens, k, emb] splits TPU 8-sublane tiles
+  # into a materialized HBM relayout when k % 8 != 0, whereas gathering in
+  # [k, tokens, emb] order keeps `tokens` sublane-aligned as a zero-copy bitcast.
+  tpu_sublane_size = 8
+  if num_experts_per_tok % tpu_sublane_size != 0:
+    revert_indices = jnp.reshape(_invert_permutation(sort_indices), (num_tokens, num_experts_per_tok)).T.reshape(-1)
+    inv_revert_indices = (sort_indices % num_experts_per_tok) * num_tokens + (sort_indices // num_experts_per_tok)
+    unsorted = _sort_activations_custom_with_inv(grads, revert_indices, inv_revert_indices)
+    grad_inputs = jnp.sum(unsorted.reshape(num_experts_per_tok, num_tokens, *grads.shape[1:]), axis=0)
+  else:
+    unsorted = _sort_activations_custom_with_inv(grads, _invert_permutation(sort_indices), sort_indices)
+    grad_inputs = jnp.sum(unsorted.reshape(num_tokens, num_experts_per_tok, *grads.shape[1:]), axis=1)
   return grad_inputs, None
 
 

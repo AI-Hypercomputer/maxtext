@@ -102,21 +102,86 @@ class GatherRepeatActivationsTest(absltest.TestCase):
     self.assertTrue(inverse_prims & prims_without)
 
   def test_transposed_revert_indices_inverse_identity(self):
-    num_tokens, num_experts_per_tok = 16, 8
-    sorted_selected_experts = jax.random.permutation(jax.random.PRNGKey(9), num_tokens * num_experts_per_tok)
-    revert_indices = jnp.reshape(
-        jnp.argsort(sorted_selected_experts),
-        (num_tokens, num_experts_per_tok),
-    ).T.reshape(-1)
-    inv_revert_indices = (sorted_selected_experts % num_experts_per_tok) * num_tokens + (
-        sorted_selected_experts // num_experts_per_tok
+    key = jax.random.PRNGKey(9)
+    for num_tokens in (7, 16):
+      for num_experts_per_tok in (1, 2, 3, 4, 6, 8):
+        with self.subTest(num_tokens=num_tokens, num_experts_per_tok=num_experts_per_tok):
+          key, subkey = jax.random.split(key)
+          sorted_selected_experts = jax.random.permutation(subkey, num_tokens * num_experts_per_tok)
+          revert_indices = jnp.reshape(
+              jnp.argsort(sorted_selected_experts),
+              (num_tokens, num_experts_per_tok),
+          ).T.reshape(-1)
+          inv_revert_indices = (sorted_selected_experts % num_experts_per_tok) * num_tokens + (
+              sorted_selected_experts // num_experts_per_tok
+          )
+          expected = np.arange(num_tokens * num_experts_per_tok)
+          np.testing.assert_array_equal(np.array(revert_indices[inv_revert_indices]), expected)
+          np.testing.assert_array_equal(np.array(inv_revert_indices[revert_indices]), expected)
+
+  def test_gather_repeat_bwd_layout_by_k(self):
+    """Custom backward uses (k, num_tokens, emb) when k % 8 != 0, else (num_tokens, k, emb)."""
+    num_tokens, emb = 16, 32
+    cases = (
+        (2, "tensor<2x16x32xbf16>", "tensor<16x2x32xbf16>"),
+        (4, "tensor<4x16x32xbf16>", "tensor<16x4x32xbf16>"),
+        (8, "tensor<16x8x32xbf16>", "tensor<8x16x32xbf16>"),
     )
-    np.testing.assert_array_equal(
-        np.array(revert_indices[inv_revert_indices]), np.arange(num_tokens * num_experts_per_tok)
-    )
-    np.testing.assert_array_equal(
-        np.array(inv_revert_indices[revert_indices]), np.arange(num_tokens * num_experts_per_tok)
-    )
+    for k, want_type, unwanted_type in cases:
+      with self.subTest(k=k):
+        x_spec = jax.ShapeDtypeStruct((num_tokens, emb), jnp.bfloat16)
+        idx_spec = jax.ShapeDtypeStruct((num_tokens * k,), jnp.int32)
+        g_spec = jax.ShapeDtypeStruct((num_tokens * k, emb), jnp.bfloat16)
+
+        def bwd_fn(x, idx, g, kk=k):
+          def fwd(inp):
+            return moe._gather_repeat_activations(inp, idx, kk, use_custom_vjp=True)  # pylint: disable=protected-access
+
+          _, vjp_fn = jax.vjp(fwd, x)
+          return vjp_fn(g)[0]
+
+        stablehlo = jax.jit(bwd_fn).lower(x_spec, idx_spec, g_spec).as_text()
+        self.assertIn(want_type, stablehlo)
+        self.assertNotIn(unwanted_type, stablehlo)
+
+  def test_gather_repeat_second_order_ad_inv_revert_indices(self):
+    """Differentiating through custom backward exercises `inv_revert_indices` in `_sort_activations_custom_with_inv`."""
+    key = jax.random.PRNGKey(17)
+    num_tokens, emb_dim = 16, 32
+    for dtype, rtol, atol in ((jnp.float32, 1e-5, 1e-5), (jnp.bfloat16, 2e-2, 1e-1)):
+      for k in (2, 4, 8):
+        with self.subTest(dtype=dtype, k=k):
+          key, k1, k2, k3, k4 = jax.random.split(key, 5)
+          inputs = jax.random.normal(k1, (num_tokens, emb_dim), dtype=dtype)
+          sort_indices = jax.random.permutation(k2, num_tokens * k)
+          grads = jax.random.normal(k3, (num_tokens * k, emb_dim), dtype=dtype)
+          tangent = jax.random.normal(k4, (num_tokens, emb_dim), dtype=dtype)
+
+          def bwd_ref_loss(g, inp=inputs, idx=sort_indices, kk=k, v=tangent):
+            def fwd(x):
+              rep = jnp.repeat(x, kk, axis=0)
+              return moe._sort_activations(rep, idx, use_custom_vjp=True)  # pylint: disable=protected-access
+
+            _, vjp_fn = jax.vjp(fwd, inp)
+            (dx,) = vjp_fn(g)
+            return jnp.sum((dx * v).astype(jnp.float32))
+
+          def bwd_opt_loss(g, inp=inputs, idx=sort_indices, kk=k, v=tangent):
+            def fwd(x):
+              return moe._gather_repeat_activations(x, idx, kk, use_custom_vjp=True)  # pylint: disable=protected-access
+
+            _, vjp_fn = jax.vjp(fwd, inp)
+            (dx,) = vjp_fn(g)
+            return jnp.sum((dx * v).astype(jnp.float32))
+
+          ref_dg = jax.jit(jax.grad(bwd_ref_loss))(grads)
+          opt_dg = jax.jit(jax.grad(bwd_opt_loss))(grads)
+          np.testing.assert_allclose(
+              np.array(opt_dg, dtype=np.float32),
+              np.array(ref_dg, dtype=np.float32),
+              rtol=rtol,
+              atol=atol,
+          )
 
 
 class PermuteUnpermuteWiringTest(absltest.TestCase):
