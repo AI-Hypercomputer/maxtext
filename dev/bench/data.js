@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798534033076,
+  "lastUpdate": 1798548463649,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -100833,6 +100833,133 @@ window.BENCHMARK_DATA = {
           {
             "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
             "value": 0.123076,
+            "unit": "sec"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Shuning Jin",
+            "username": "shuningjin",
+            "email": "shuningjin@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "10a1887177f045bc8b88b2e18d545ae66129e136",
+          "message": "MoE EP ragged all-to-all: Add fused FP8 hardware stochastic rounding\n\n# Description\n\n> **Stack:** Builds on PR #7259 (fused Pallas TPU quantization kernels, stacked on PR #7230 `block,<size>` scaling).\n\nExtend the MoE expert-parallel ragged all-to-all FP8 quantization suffix grammar (`moe_quantize_*_method`, legs 1-4, `use_ring_of_experts=False`) with `@e4m3_sr` and `@e5m2_sr` for unbiased stochastic rounding via fused TPU hardware `pltpu.stochastic_round` and on-chip PRNG (`v5e`/`v5p` and newer), with a deterministic pure-JAX fallback off TPU and on TPU v4.\n\n## Motivation\n\n- **Unbiased FP8 rounding:** Round-to-nearest-even (RTNE) quantization flushes small values such as outlier-dominated backward cotangents to zero, biasing accumulated gradients. Unbiased stochastic rounding preserves expected values without sacrificing dynamic range.\n- **Zero HBM PRNG or relayout overhead:** Seeding TPU hardware PRNG inside the fused quantization kernel avoids HBM RNG buffers, and hashing 6 strided/early tile elements directly in VMEM (`fingerprint_input=True`) avoids external scalar slices that trigger XLA layout-mismatch copy relayouts.\n\n## Changes\n\n- **Fused Pallas TPU kernel (`src/maxtext/kernels/ragged/a2a_quant_pallas.py`):** Add `stochastic_rounding`, `sr_seed`, and `fingerprint_input` to `pallas_a2a_quantize` across fixed, block, and rowwise scaling (packed/unpacked, reciprocal/divide), rejecting SR kwargs when off, non-integer/bool seeds, and non-uint32 random bits. Pass seeds via SMEM, guard TPU gen below 5 in `can_use_pallas_a2a_quant`, keep RTNE bit-exact, merge manual axis types for `check_vma=True`, and export `software_stochastic_round`, `lowbias32`, and `hash_random_bits_u32`.\n- **Config & validation (`src/maxtext/configs/types.py`, `base.yml`):** Extend `A2A_QUANT_FORMATS` with `e4m3_sr` and `e5m2_sr` while keeping the 3-tuple return of `parse_a2a_quant_method`, reject `_sr` under Ring of Experts or batch split, and note software SR fallback under `moe_quantize_a2a_pallas_fallback`.\n- **MoE wiring (`src/maxtext/layers/moe.py`):** Add `stochastic_rounding` to `A2aQuantSpec`, forward mesh TPU generation (`pallas_tpu_generation`) for CPU-hosted AOT compiles, route `_sr` legs through `pallas_a2a_quantize` with an axis-only base seed, `fingerprint_input=True`, and distinct per-leg salts (0/1 dispatch, 2/3 combine), fall back to software SR off TPU or on TPU v4, and reject `_sr` in Ring-of-Experts helpers.\n- **Docs (`docs/reference/core_concepts/quantization.md`):** Document `@e4m3_sr` / `@e5m2_sr`, mode requirements, and software SR fallback under `moe_quantize_a2a_pallas_fallback`.\n- **Tests (`tests/unit/moe_quantized_a2a_test.py`):** Add CPU config, guard, pure-JAX, and interpret SR tests plus `tpu_only` v7x classes `StochasticRoundingKernelTpuTest`, `StochasticRoundingMonteCarloTpuTest`, and `StochasticRoundingRa2aTpuTest` (31 cases) and `RoutedMoE` smoke coverage.\n\n# Tests\n\n- `moe_quantized_a2a_test.py` (CPU, 2 shards): 184 passed, 187 TPU-only skipped, 0 failed (`130.8 s` / `100.0 s`).\n- `moe_quantized_a2a_test.py` (4-chip v7x, 8 shards, unfiltered): 283 passed, 88 skipped, 0 failed (max shard `188.1 s`; includes 31 SR cases across `StochasticRoundingKernelTpuTest`, `StochasticRoundingMonteCarloTpuTest`, and `StochasticRoundingRa2aTpuTest`, plus `RoutedMoE` `block128_sr_all_check_vma_xla_sort` (`out rel err 6.46e-2`, `loss 575.00 -> 585.77`, `max grad rel err 0.109`) and `block128_sr_all_dropless_fallback_layer_ragged_sort` (`out rel err 5.46e-2`, `loss 753.29 -> 756.63`, `max grad rel err 0.099`)).\n- `moe_ring_quantized_collectives_test.py` (CPU): 26 passed, 0 failed (`179.4 s`).\n- Pre-commit hooks (`pyink`, `codespell`, `pylint`, `mdformat`, `yamllint` on changed files): passed (0 non-import issues).\n- End-to-end multi-host training and standalone microbench sweeps are pending (tracked for a follow-up benchmark note).\n\n# Checklist\n\nBefore submitting this PR, please make sure (put X in square brackets):\n- [x] I have performed a self-review of my code. For an optional AI review, add the `gemini-review` label.\n- [x] I have necessary comments in my code, particularly in hard-to-understand areas.\n- [x] I have run end-to-end tests and provided workload links above if applicable. (N/A yet: unit + 4-chip v7x `RoutedMoE` smoke complete above; full multi-host training and microbench sweep pending.)\n- [x] I have made or will make corresponding changes to the doc if needed, including adding new documentation pages to the relevant Table of Contents (toctree directive) as explained in [our documentation](https://maxtext.readthedocs.io/en/latest/development.html#adding-new-documentation-files).\n\nPiperOrigin-RevId: 1054405546",
+          "timestamp": "2026-12-29T08:07:02Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/10a1887177f045bc8b88b2e18d545ae66129e136"
+        },
+        "date": 1798548462820,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 231.61499999999995,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 42,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 277.07999999999987,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 81,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1723.1750000000002,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 153,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 150.58599999999993,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 15,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 283.952,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 190,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 2218.8330000000005,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 748,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1493.928,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 153,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 412.0950000000002,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 190,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 2319.1150000000007,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 796,
+            "unit": "count"
+          },
+          {
+            "name": "TPU-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.198553,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU-POST-TRAINING-INTEGRATION TrainSFTFullSizeModelTest.test_qwen3_4b_sft_trains Step Time",
+            "value": 0.20398716151248664,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.119523,
             "unit": "sec"
           }
         ]
