@@ -253,6 +253,8 @@ class TrainerConfig(BaseModel):
   remat_policy: str = "NONE"
   names_which_can_be_saved: list[str] = Field(default_factory=list)
   names_which_can_be_offloaded: list[str] = Field(default_factory=list)
+  peak_tflops_per_chip: float = 918.0
+  export_after_training: bool = True
   parameter_memory_host_offload: bool = False
   optimizer_memory_host_offload: bool = False
   selective_host_offload: bool = False
