@@ -90,7 +90,7 @@ from maxtext.m3.diffuser_pipelines.pipeline_utils import (
 from maxtext.m3.diffuser_pipelines.wan_pipeline import state_shardings
 from maxtext.m3.models.diffuser_schedulers.scheduling_flow_match import FlaxFlowMatchScheduler
 from maxtext.m3.models.wan.utils_wan import WAN_MESH_AXES, WanSharding
-from maxtext.m3.train.lerobot_dataset import lerobot_batches
+from maxtext.m3.models.lingbot_va.lerobot_dataset import lerobot_batches
 from maxtext.utils import max_logging
 
 # Mesh axes the batch dimension is split over (the `activation_batch` rule of the diffusion ymls).
