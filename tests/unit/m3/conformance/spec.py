@@ -58,6 +58,7 @@ class CheckId(enum.Enum):
   OPTIMIZER_STEP_AND_FROZEN_WEIGHT_DECAY = "check_10_optimizer_step_and_frozen_weight_decay"
   SHARDED_CHECKPOINT_SLICE_LOAD = "check_11_sharded_checkpoint_slice_load"
   FULL_SCALE_TOPOLOGY_AOT_AND_REMAT_HBM = "check_12_full_scale_topology_aot_and_remat_hbm"
+  CAUSAL_LM_CONTRACT = "check_13_causal_lm_contract"
 
 
 class OutputKind(enum.Enum):

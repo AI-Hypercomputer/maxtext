@@ -31,6 +31,7 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 from maxtext.m3 import models as m3_models
+from maxtext.m3.core import interfaces as m3_interfaces
 from maxtext.m3.core import sharding as m3_sharding
 from tests.unit.m3.conformance import checks
 from tests.unit.m3.conformance import spec
@@ -252,7 +253,7 @@ class _ShardedExpertSubmodule(nnx.Module):
     self.down = nnx.Param(jax.random.normal(k_dn, dn_shape) * 0.1, out_sharding=dn_spec)
 
 
-class _ShardedToyModule(nnx.Module):
+class _ShardedToyModule(m3_interfaces.CausalLM):
   """Synthetic multi-device sharded scanned MoE module (`prefix + 2 scanned blocks + suffix MoE`)."""
 
   def __init__(
@@ -346,11 +347,58 @@ class _ShardedToyModule(nnx.Module):
         out_sharding=jax.sharding.PartitionSpec(*h_axes),
     )
 
+  def _project_logits(self, hidden_states: jax.Array) -> jax.Array:
+    """Projects pre-head hidden states to logits."""
+    compute_dt = jnp.float32 if self.mode == "no_bf16_ops" else self.dtype
+    logits = hidden_states.astype(compute_dt) @ self.head[...].astype(compute_dt)
+    if self.mode == "bf16_drift" and compute_dt == jnp.bfloat16:
+      logits = logits + jnp.asarray(5.0, dtype=logits.dtype)
+    if self.mode == "ep_drift" and self.mesh.shape.get("expert", 1) > 1:
+      logits = logits + jnp.asarray(1.0, dtype=logits.dtype)
+    return logits
+
+  def apply_output_head(self, hidden_states: jax.Array) -> jax.Array:
+    """Projects pre-head hidden states to logits, with optional test fault injection."""
+    logits = self._project_logits(hidden_states)
+    if self.mode == "head_2d_bad_rank" and hidden_states.ndim == 2:
+      return logits.reshape(1, hidden_states.shape[0], logits.shape[-1])
+    if (
+        (self.mode == "head_3d_drift" and hidden_states.ndim == 3)
+        or (self.mode == "head_2d_drift" and hidden_states.ndim == 2)
+        or (self.mode == "head_1d_drift" and hidden_states.ndim == 1)
+    ):
+      logits = logits + jnp.asarray(1.0, dtype=logits.dtype)
+    return logits
+
+  def trainable_mask(self, params: Any) -> Any:
+    """Returns a boolean trainable mask matching `params`, with optional test fault injection."""
+    if self.mode == "non_bool_trainable_mask":
+      return jax.tree.map(lambda _: 1, params)
+    if self.mode == "frozen_mask_mismatch":
+      return jax.tree.map(lambda _: False, params)
+    if self.mode == "bad_trainable_mask_structure":
+      return jax.tree.map(lambda _: True, params, is_leaf=lambda x: isinstance(x, nnx.Variable))
+    if self.mode == "selective_freeze_router":
+      return jax.tree_util.tree_map_with_path(
+          lambda p, _: not any(getattr(k, "key", None) == "router" for k in p),
+          params,
+      )
+    return super().trainable_mask(params)
+
   def __call__(
       self,
-      x: jax.Array,
+      inputs: jax.Array,
+      positions: jax.Array | None = None,
       segment_ids: jax.Array | None = None,
-  ) -> spec.ForwardOutput:
+      *,
+      targets: jax.Array | None = None,
+      weights: jax.Array | None = None,
+      extras: Mapping[str, jax.Array] | None = None,
+      return_logits: bool = True,
+      deterministic: bool = True,
+  ) -> m3_interfaces.CausalLMOutput:
+    del positions, targets, weights, extras, deterministic
+    x = inputs
     col_ax = getattr(self, "col_axis", "tensor")
     ft_spec = jax.sharding.PartitionSpec("fsdp", col_ax)
     act_spec = jax.sharding.PartitionSpec("fsdp", None, None)
@@ -548,16 +596,42 @@ class _ShardedToyModule(nnx.Module):
       mid = jax.nn.silu(jnp.einsum("bsh,ehm->bsem", h, gu_3d))
       mid = jax.lax.with_sharding_constraint(mid, jax.sharding.PartitionSpec("fsdp", None, exp_ax, tp_ax))
       moe_out = jax.lax.with_sharding_constraint(jnp.einsum("bsem,bse,emh->bsh", mid, probs_dt, dn), act_spec)
-    logits = (h + moe_out) @ self.head[...].astype(compute_dt)
+    pre_head = h + moe_out
     if segment_ids is not None and self.mode != "zero_eq_zero_pad_leak":
-      logits = jnp.where((segment_ids != 0)[..., None], logits, jnp.zeros_like(logits))
-    if self.mode == "bf16_drift" and compute_dt == jnp.bfloat16:
-      logits = logits + jnp.asarray(5.0, dtype=logits.dtype)
-    if self.mode == "ep_drift" and self.mesh.shape.get("expert", 1) > 1:
-      logits = logits + jnp.asarray(1.0, dtype=logits.dtype)
+      pre_head = jnp.where((segment_ids != 0)[..., None], pre_head, jnp.zeros_like(pre_head))
     if self.mode == "rng_and_str_state":
-      logits = logits + 1e-3 * jax.random.normal(self.rngs(), ())
-    return spec.ForwardOutput(primary=logits, aux_losses={"moe_lb": aux_lb})
+      pre_head = pre_head + 1e-3 * jax.random.normal(self.rngs(), ())
+    if self.mode == "raw_array_output":
+      return cast(Any, self._project_logits(pre_head))
+    if self.mode == "missing_logits" and return_logits:
+      logits: jax.Array | None = None
+    elif self.mode == "unexpected_logits" and not return_logits:
+      logits = self._project_logits(pre_head)
+    else:
+      logits = self._project_logits(pre_head) if return_logits else None
+    hidden_out: jax.Array | None = None if self.mode == "missing_hidden_states" else pre_head
+    if self.mode == "bad_aux_loss":
+      aux_loss: jax.Array | None = jnp.ones((2,), jnp.float32)
+    elif self.mode == "hidden_missing_aux_loss" and not return_logits:
+      aux_loss = None
+    elif self.mode == "hidden_aux_loss_drift" and not return_logits:
+      aux_loss = aux_lb + jnp.asarray(1.0, dtype=jnp.float32)
+    else:
+      aux_loss = aux_lb
+    if self.mode == "hidden_aux_metrics_mismatch" and not return_logits:
+      aux_metrics: dict[str, jax.Array] = {}
+    elif self.mode == "bad_aux_metric_shape":
+      aux_metrics = {"moe_lb": jnp.ones((2,), jnp.float32)}
+    elif self.mode == "hidden_aux_metric_drift" and not return_logits:
+      aux_metrics = {"moe_lb": aux_lb + jnp.asarray(1.0, dtype=jnp.float32)}
+    else:
+      aux_metrics = {"moe_lb": aux_lb}
+    return m3_interfaces.CausalLMOutput(
+        logits=logits,
+        hidden_states=hidden_out,
+        aux_loss=aux_loss,
+        aux_metrics=aux_metrics,
+    )
 
 
 def _sharded_toy_spec(
@@ -619,7 +693,9 @@ def _sharded_toy_spec(
 
   def _forward(mod: Any, batch: Mapping[str, jax.Array]) -> spec.ForwardOutput:
     inp = batch["input_ids"] if "input_ids" in batch else batch["x"]
-    out = mod(inp, segment_ids=batch.get("segment_ids"))
+    lm_out = mod(inp, segment_ids=batch.get("segment_ids"))
+    assert isinstance(lm_out.logits, jax.Array)
+    out = spec.ForwardOutput(primary=lm_out.logits, aux_losses=lm_out.aux_metrics)
     if mode == "corrupt_reload_drift":
       fwd_calls[0] += 1
       if fwd_calls[0] >= 2:
@@ -672,6 +748,7 @@ _SINGLE_DEVICE_CHECK_IDS = (
     spec.CheckId.BF16_FORWARD_PARITY,
     spec.CheckId.PACKING_AND_PADDING_ISOLATION,
     spec.CheckId.OPTIMIZER_STEP_AND_FROZEN_WEIGHT_DECAY,
+    spec.CheckId.CAUSAL_LM_CONTRACT,
 )
 _SHARDING_SENSITIVE_CHECK_IDS = tuple(c for c in spec.CheckId if c not in _SINGLE_DEVICE_CHECK_IDS)
 # Checks 1, 2, 3, 4, and 10 share `checks._cached_pure_value_and_grad` / `checks._cached_pure_forward`
@@ -1263,6 +1340,99 @@ class ConformanceTest(parameterized.TestCase):
     ):
       with self.assertRaisesRegex(AssertionError, pattern):
         checks.check_full_scale_topology_aot_and_remat_hbm(bad_spec)
+
+  def test_check_13_causal_lm_contract_negative_detection(self):
+    """Verifies Check 13 enforces the `CausalLM` contract and catches every regression mode."""
+    checks.check_causal_lm_contract(_sharded_toy_spec(), self.mesh)
+    checks.check_causal_lm_contract(_sharded_toy_spec(use_input_ids=True), self.mesh)
+    checks.check_causal_lm_contract(
+        _sharded_toy_spec("selective_freeze_router", frozen_param_patterns=(r"^router$",)),
+        self.mesh,
+    )
+    for bad_spec, pattern in (
+        (
+            _sharded_toy_spec(output_kind=spec.OutputKind.DIFFUSION),
+            r"Check 13 applies to OutputKind\.LOGITS",
+        ),
+        (
+            _toy_spec(),
+            r"must inherit from CausalLM",
+        ),
+        (
+            _sharded_toy_spec("raw_array_output"),
+            r"must return CausalLMOutput",
+        ),
+        (
+            _sharded_toy_spec("missing_logits"),
+            r"logits must be a 3-D jax\.Array when return_logits=True",
+        ),
+        (
+            _sharded_toy_spec("unexpected_logits"),
+            r"logits must be None when return_logits=False",
+        ),
+        (
+            _sharded_toy_spec("missing_hidden_states"),
+            r"hidden_states must be a 3-D jax\.Array when return_logits=False",
+        ),
+        (
+            _sharded_toy_spec("head_3d_drift"),
+            r"apply_output_head_3d",
+        ),
+        (
+            _sharded_toy_spec("head_2d_drift"),
+            r"apply_output_head_2d",
+        ),
+        (
+            _sharded_toy_spec("head_2d_bad_rank"),
+            r"apply_output_head\(2D\) expected shape",
+        ),
+        (
+            _sharded_toy_spec("head_1d_drift"),
+            r"apply_output_head_1d",
+        ),
+        (
+            _sharded_toy_spec("bad_aux_loss"),
+            r"aux_loss \(return_logits=True\) must be scalar inexact jax\.Array or None",
+        ),
+        (
+            _sharded_toy_spec("hidden_missing_aux_loss"),
+            r"aux_loss presence differs between return_logits=True and return_logits=False",
+        ),
+        (
+            _sharded_toy_spec("hidden_aux_loss_drift"),
+            r"return_logits_false_aux_loss",
+        ),
+        (
+            _sharded_toy_spec("hidden_aux_metrics_mismatch"),
+            r"aux_metrics keys differ between return_logits=True",
+        ),
+        (
+            _sharded_toy_spec("bad_aux_metric_shape"),
+            r"aux_metrics\['moe_lb'\] \(return_logits=True\) must be a scalar jax\.Array",
+        ),
+        (
+            _sharded_toy_spec("hidden_aux_metric_drift"),
+            r"return_logits_false_aux_metrics\.moe_lb",
+        ),
+        (
+            _sharded_toy_spec("non_bool_trainable_mask"),
+            r"trainable_mask leaf .* must be bool",
+        ),
+        (
+            _sharded_toy_spec("bad_trainable_mask_structure"),
+            r"trainable_mask PyTree structure differs from nnx\.Param state",
+        ),
+        (
+            _sharded_toy_spec("frozen_mask_mismatch"),
+            r"trainable_mask disagrees with frozen_param_patterns",
+        ),
+        (
+            _sharded_toy_spec(frozen_param_patterns=(r"^router$",)),
+            r"trainable_mask disagrees with frozen_param_patterns",
+        ),
+    ):
+      with self.assertRaisesRegex(AssertionError, pattern):
+        checks.check_causal_lm_contract(bad_spec, self.mesh)
 
   def test_extract_param_partition_spec_branches(self):
     """Verifies `_extract_param_partition_spec` resolves attr, metadata, and raw."""

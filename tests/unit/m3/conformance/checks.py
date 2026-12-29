@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Model-agnostic implementations of MaxText m3 conformance Checks 1-12."""
+"""Model-agnostic implementations of MaxText m3 conformance Checks 1-13."""
 
 from collections.abc import Callable, Mapping, Sequence
 import copy
@@ -28,6 +28,7 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 from maxtext.m3 import models as m3_models
+from maxtext.m3.core import interfaces as m3_interfaces
 from maxtext.m3.core import sharding as m3_sharding
 from tests.unit.m3.conformance import spec
 import numpy as np
@@ -1832,6 +1833,201 @@ def check_full_scale_topology_aot_and_remat_hbm(
       )
 
 
+def check_causal_lm_contract(
+    spec_obj: spec.ConformanceSpec,
+    mesh: jax.sharding.Mesh,
+) -> None:
+  """Check 13: Enforces the shared `m3.core.interfaces.CausalLM` contract for causal LMs."""
+  name = spec_obj.model_name
+  if spec_obj.output_kind != spec.OutputKind.LOGITS:
+    raise AssertionError(
+        f"{name}: Check 13 applies to OutputKind.LOGITS models; got {spec_obj.output_kind!r} "
+        "(declare SkipStatus.NOT_APPLICABLE for non-causal-LM models)"
+    )
+  with jax.sharding.set_mesh(mesh), nnx.use_eager_sharding(True):
+    model = spec_obj.build_model(mesh, nnx.Rngs(0), True, "none")
+    if not isinstance(model, m3_interfaces.CausalLM):
+      raise AssertionError(f"{name}: model {type(model).__name__} must inherit from CausalLM")
+    batch = spec_obj.build_batch(jax.random.PRNGKey(0), mesh)
+    if "input_ids" in batch:
+      inputs = batch["input_ids"]
+      targets: jax.Array | None = jnp.roll(inputs, shift=-1, axis=-1)
+    elif "x" in batch:
+      inputs = batch["x"]
+      targets = None
+    else:
+      raise AssertionError(f"{name}: Check 13 expected 'input_ids' or 'x' in batch, got {sorted(batch)}")
+    positions = batch.get("positions")
+    segment_ids = batch.get("segment_ids")
+    extras = batch.get("extras")
+    weights: jax.Array | None = None
+    if targets is not None:
+      weights = (
+          (segment_ids != 0).astype(jnp.float32)
+          if segment_ids is not None
+          else jnp.ones(inputs.shape[:2], dtype=jnp.float32)
+      )
+
+    gdef, inexact_state, other_arr, static_rest = nnx.split(model, _is_inexact_leaf, _is_jax_array_leaf, ...)
+    inexact_pure = _to_pure_state(inexact_state)
+    other_arr_pure = _to_pure_state(other_arr)
+
+    def _validate_aux(out: m3_interfaces.CausalLMOutput, flag_str: str) -> None:
+      if out.aux_loss is not None and (
+          not isinstance(out.aux_loss, jax.Array) or out.aux_loss.ndim != 0 or not _is_inexact(out.aux_loss)
+      ):
+        raise AssertionError(f"{name}: CausalLMOutput.aux_loss ({flag_str}) must be scalar inexact jax.Array or None")
+      if not isinstance(out.aux_metrics, Mapping):
+        raise AssertionError(f"{name}: CausalLMOutput.aux_metrics ({flag_str}) must be a Mapping")
+      for metric_k, metric_v in out.aux_metrics.items():
+        if not isinstance(metric_v, jax.Array) or metric_v.ndim != 0:
+          raise AssertionError(
+              f"{name}: CausalLMOutput.aux_metrics[{metric_k!r}] ({flag_str}) must be a scalar jax.Array, "
+              f"got {type(metric_v).__name__} shape={getattr(metric_v, 'shape', None)}"
+          )
+
+    @jax.jit
+    def _eval_contract(
+        inexact_in: Any,
+        other_in: Any,
+        inp: jax.Array,
+        pos: jax.Array | None,
+        seg: jax.Array | None,
+        tgt: jax.Array | None,
+        wts: jax.Array | None,
+        ext: Any,
+    ) -> tuple[m3_interfaces.CausalLMOutput, m3_interfaces.CausalLMOutput, jax.Array, jax.Array, jax.Array]:
+      # Merge fresh copies so RNG/mutable state cannot drift between `return_logits=True` and `False`.
+      mod_full = cast(m3_interfaces.CausalLM, nnx.merge(gdef, inexact_in, other_in, static_rest, copy=True))
+      out_full = mod_full(
+          inp,
+          pos,
+          seg,
+          targets=tgt,
+          weights=wts,
+          extras=ext,
+          return_logits=True,
+          deterministic=True,
+      )
+      if not isinstance(out_full, m3_interfaces.CausalLMOutput):
+        raise AssertionError(
+            f"{name}: CausalLM.__call__(return_logits=True) must return CausalLMOutput, " f"got {type(out_full).__name__}"
+        )
+      if not isinstance(out_full.logits, jax.Array) or out_full.logits.ndim != 3:
+        raise AssertionError(
+            f"{name}: CausalLMOutput.logits must be a 3-D jax.Array when return_logits=True, "
+            f"got {type(out_full.logits).__name__} shape={getattr(out_full.logits, 'shape', None)}"
+        )
+      if out_full.logits.shape[:2] != inp.shape[:2]:
+        raise AssertionError(
+            f"{name}: CausalLMOutput.logits leading shape {out_full.logits.shape[:2]} != inputs {inp.shape[:2]}"
+        )
+      _validate_aux(out_full, "return_logits=True")
+
+      mod_hidden = cast(m3_interfaces.CausalLM, nnx.merge(gdef, inexact_in, other_in, static_rest, copy=True))
+      out_hidden = mod_hidden(
+          inp,
+          pos,
+          seg,
+          targets=tgt,
+          weights=wts,
+          extras=ext,
+          return_logits=False,
+          deterministic=True,
+      )
+      if not isinstance(out_hidden, m3_interfaces.CausalLMOutput):
+        raise AssertionError(
+            f"{name}: CausalLM.__call__(return_logits=False) must return CausalLMOutput, "
+            f"got {type(out_hidden).__name__}"
+        )
+      if out_hidden.logits is not None:
+        raise AssertionError(f"{name}: CausalLMOutput.logits must be None when return_logits=False")
+      if not isinstance(out_hidden.hidden_states, jax.Array) or out_hidden.hidden_states.ndim != 3:
+        raise AssertionError(
+            f"{name}: CausalLMOutput.hidden_states must be a 3-D jax.Array when return_logits=False, "
+            f"got {type(out_hidden.hidden_states).__name__} shape={getattr(out_hidden.hidden_states, 'shape', None)}"
+        )
+      if out_hidden.hidden_states.shape[:2] != inp.shape[:2]:
+        raise AssertionError(
+            f"{name}: CausalLMOutput.hidden_states leading shape {out_hidden.hidden_states.shape[:2]} "
+            f"!= inputs {inp.shape[:2]}"
+        )
+      _validate_aux(out_hidden, "return_logits=False")
+      if (out_hidden.aux_loss is None) != (out_full.aux_loss is None):
+        raise AssertionError(
+            f"{name}: CausalLMOutput.aux_loss presence differs between return_logits=True and return_logits=False"
+        )
+      if set(out_hidden.aux_metrics.keys()) != set(out_full.aux_metrics.keys()):
+        raise AssertionError(
+            f"{name}: CausalLMOutput.aux_metrics keys differ between return_logits=True "
+            f"({sorted(out_full.aux_metrics.keys())}) and return_logits=False ({sorted(out_hidden.aux_metrics.keys())})"
+        )
+
+      vocab_size = out_full.logits.shape[-1]
+      head_3d = mod_hidden.apply_output_head(out_hidden.hidden_states)
+      if not isinstance(head_3d, jax.Array) or head_3d.shape != out_full.logits.shape:
+        raise AssertionError(
+            f"{name}: apply_output_head(3D) expected shape {out_full.logits.shape}, "
+            f"got {getattr(head_3d, 'shape', type(head_3d).__name__)}"
+        )
+      flat_h = out_hidden.hidden_states.reshape(-1, out_hidden.hidden_states.shape[-1])
+      head_2d_raw = mod_hidden.apply_output_head(flat_h)
+      expected_2d_shape = (flat_h.shape[0], vocab_size)
+      if not isinstance(head_2d_raw, jax.Array) or head_2d_raw.shape != expected_2d_shape:
+        raise AssertionError(
+            f"{name}: apply_output_head(2D) expected shape {expected_2d_shape}, "
+            f"got {getattr(head_2d_raw, 'shape', type(head_2d_raw).__name__)}"
+        )
+      head_2d = head_2d_raw.reshape(out_full.logits.shape)
+      head_1d = mod_hidden.apply_output_head(out_hidden.hidden_states[0, 0])
+      if not isinstance(head_1d, jax.Array) or head_1d.shape != (vocab_size,):
+        raise AssertionError(
+            f"{name}: apply_output_head(1D) expected shape {(vocab_size,)}, "
+            f"got {getattr(head_1d, 'shape', type(head_1d).__name__)}"
+        )
+      return out_full, out_hidden, head_3d, head_2d, head_1d
+
+    out_full, out_hidden, head_3d, head_2d, head_1d = _eval_contract(
+        inexact_pure, other_arr_pure, inputs, positions, segment_ids, targets, weights, extras
+    )
+    assert out_full.logits is not None
+    if not bool(np.all(np.isfinite(np.asarray(out_full.logits, dtype=np.float32)))):
+      raise AssertionError(f"{name}: non-finite CausalLMOutput.logits")
+    if out_full.aux_loss is not None:
+      assert out_hidden.aux_loss is not None
+      if not bool(np.isfinite(np.asarray(out_full.aux_loss, dtype=np.float32))):
+        raise AssertionError(f"{name}: non-finite CausalLMOutput.aux_loss (return_logits=True)")
+      if not bool(np.isfinite(np.asarray(out_hidden.aux_loss, dtype=np.float32))):
+        raise AssertionError(f"{name}: non-finite CausalLMOutput.aux_loss (return_logits=False)")
+      _assert_fp32_parity(out_hidden.aux_loss, out_full.aux_loss, f"{name}.return_logits_false_aux_loss")
+    for metric_k, full_v in out_full.aux_metrics.items():
+      hidden_v = out_hidden.aux_metrics[metric_k]
+      if not bool(np.isfinite(np.asarray(full_v, dtype=np.float32))):
+        raise AssertionError(f"{name}: non-finite CausalLMOutput.aux_metrics[{metric_k!r}] (return_logits=True)")
+      if not bool(np.isfinite(np.asarray(hidden_v, dtype=np.float32))):
+        raise AssertionError(f"{name}: non-finite CausalLMOutput.aux_metrics[{metric_k!r}] (return_logits=False)")
+      _assert_fp32_parity(hidden_v, full_v, f"{name}.return_logits_false_aux_metrics.{metric_k}")
+    _assert_fp32_parity(head_3d, out_full.logits, f"{name}.apply_output_head_3d")
+    _assert_fp32_parity(head_2d, out_full.logits, f"{name}.apply_output_head_2d")
+    _assert_fp32_parity(head_1d, out_full.logits[0, 0], f"{name}.apply_output_head_1d")
+
+    params = nnx.state(model, nnx.Param)
+    mask = model.trainable_mask(params)
+    if jax.tree.structure(mask) != jax.tree.structure(params):
+      raise AssertionError(f"{name}: trainable_mask PyTree structure differs from nnx.Param state")
+    flat_mask, _ = jax.tree_util.tree_flatten_with_path(mask)
+    mismatches: list[str] = []
+    for key_path, is_trainable in flat_mask:
+      path_str = _key_str(key_path).removesuffix(".value").removesuffix(".raw_value")
+      if not isinstance(is_trainable, bool):
+        raise AssertionError(f"{name}: trainable_mask leaf {path_str} must be bool, got {type(is_trainable).__name__}")
+      expected_frozen = any(re.search(pat, path_str) for pat in spec_obj.frozen_param_patterns)
+      if is_trainable == expected_frozen:
+        mismatches.append(f"{path_str}(mask={is_trainable},frozen={expected_frozen})")
+    if mismatches:
+      raise AssertionError(f"{name}: trainable_mask disagrees with frozen_param_patterns: {mismatches}")
+
+
 def _bind_single_device(
     check_fn: Callable[[spec.ConformanceSpec, jax.sharding.Mesh], None],
 ) -> Callable[[spec.ConformanceSpec], None]:
@@ -1860,11 +2056,12 @@ _CHECK_RUNNERS: Mapping[spec.CheckId, Callable[[spec.ConformanceSpec], None]] = 
     ),
     spec.CheckId.SHARDED_CHECKPOINT_SLICE_LOAD: (check_sharded_checkpoint_slice_load),
     spec.CheckId.FULL_SCALE_TOPOLOGY_AOT_AND_REMAT_HBM: (check_full_scale_topology_aot_and_remat_hbm),
+    spec.CheckId.CAUSAL_LM_CONTRACT: _bind_single_device(check_causal_lm_contract),
 }
 
 
 def run_conformance_check(spec_obj: spec.ConformanceSpec, check_id: spec.CheckId) -> bool:
-  """Dispatches `check_id` across Checks 1-12 (`m3/README.md` Invariants (1)-(7)), respecting `skips`."""
+  """Dispatches `check_id` across Checks 1-13 (`m3/README.md` Invariants (1)-(7)), respecting `skips`."""
   if not isinstance(check_id, spec.CheckId) or check_id not in _CHECK_RUNNERS:
     raise ValueError(f"{spec_obj.model_name}: unsupported check_id {check_id!r}")
   if _should_skip(spec_obj, check_id):
