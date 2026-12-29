@@ -1779,7 +1779,7 @@ def _all_gather_quantized_payload(
     The gathered, dequantized array in `x.dtype`.
   """
   spec = _parse_a2a_quant_method(method, qtype)
-  if spec is None or spec.scaling not in ("rowwise", "fixed"):
+  if spec is None or spec.scaling not in ("rowwise", "fixed") or spec.stochastic_rounding:
     raise ValueError(
         f"Unsupported method: {method!r}. Supported: '', 'rowwise[@e4m3|@e5m2]', 'fixed,<bound>[@e4m3|@e5m2]'."
     )
@@ -1957,7 +1957,7 @@ def _moe_combine_psum_scatter(
         f"{tiled}, shape={x.shape}."
     )
   spec = _parse_a2a_quant_method(fwd_method, jnp.float8_e4m3fn)
-  if spec is None or spec.scaling != "rowwise" or spec.qtype != jnp.float8_e4m3fn:
+  if spec is None or spec.scaling != "rowwise" or spec.qtype != jnp.float8_e4m3fn or spec.stochastic_rounding:
     raise ValueError(f"Unsupported ring forward combine method: {fwd_method!r}; expected 'rowwise' or 'rowwise@e4m3'.")
   n = jax.lax.axis_size(axis_name)
   feat = math.prod(x.shape[2:])
@@ -2020,7 +2020,7 @@ def _ep_quantized_token_all_gather(
 ) -> jax.Array | quantizations.Fp8SteTokens:
   """Ring-of-experts dispatch: EP token all-gather with rowwise e4m3 payload & squeezed f32 scale."""
   spec = _parse_a2a_quant_method(method, jnp.float8_e4m3fn)
-  if spec is None or spec.scaling != "rowwise" or spec.qtype != jnp.float8_e4m3fn:
+  if spec is None or spec.scaling != "rowwise" or spec.qtype != jnp.float8_e4m3fn or spec.stochastic_rounding:
     raise ValueError(f"Unsupported ring dispatch method: {method!r}; expected 'rowwise' or 'rowwise@e4m3'.")
 
   if x.ndim not in (3, 4):
@@ -2065,7 +2065,112 @@ def _ep_quantized_token_all_gather(
   return _gather_deferred(x) if defer_dequant else _gather(x)
 
 
-_A2A_QUANT_FORMATS = dict(zip(A2A_QUANT_FORMATS, (jnp.float8_e4m3fn, jnp.float8_e5m2)))
+def _fold_axis_seed(mix: jax.Array, axis_name: str | tuple[str, ...] | None) -> jax.Array:
+  """Mixes mapped `axis_name` index(es) into `mix` (`uint32` scalar) for independent per-shard streams."""
+  if axis_name is None:
+    return mix
+  axes = (axis_name,) if isinstance(axis_name, str) else tuple(axis_name)
+  for i, ax in enumerate(axes):
+    ax_idx = jax.lax.axis_index(ax).astype(jnp.uint32)
+    mix = a2a_quant_pallas.lowbias32(mix ^ ((ax_idx + jnp.uint32(i + 1)) * jnp.uint32(0x9E3779B9)))
+  return mix
+
+
+def _sr_axis_seed(
+    salt: int = 0,
+    axis_name: str | tuple[str, ...] | None = None,
+) -> jax.Array:
+  """Derives a deterministic `uint32[1]` stochastic-rounding base seed from `salt` and mapped `axis_name` index(es).
+
+  Unlike `_fingerprint_sr_seed`, this never slices `x` outside `pallas_call`, avoiding XLA TPU layout-mismatch relayout
+  copies when `pallas_a2a_quantize(..., fingerprint_input=True)` hashes `x` directly from `VMEM`.
+  """
+  mix = jnp.uint32(salt & 0xFFFFFFFF) ^ jnp.uint32(0x9E3779B9)
+  return a2a_quant_pallas.lowbias32(_fold_axis_seed(mix, axis_name)).reshape((1,))
+
+
+def _fingerprint_sr_seed(
+    x: jax.Array,
+    salt: int = 0,
+    axis_name: str | tuple[str, ...] | None = None,
+) -> jax.Array:
+  """Derives a deterministic `uint32[1]` stochastic-rounding seed from `x` and shard index.
+
+  Reads 4 strided scalar elements of `x` (plus early `(0, 64)` and `(4, 64)` coordinates for rank-2 tensors with
+  `rows >= 5` and `cols >= 65`, zero full-tensor reduction, no extra RNG state) and folds the optional mapped
+  `axis_name` index(es) so distinct steps/activations and EP shards get independent rounding streams without
+  triggering recompilation.
+  """
+  mix = jnp.uint32(salt & 0xFFFFFFFF) ^ jnp.uint32(0x9E3779B9)
+  n = x.size
+  if n > 0:
+    # Index directly with multi-dim scalar coordinates instead of `reshape(-1)`
+    # so XLA TPU does not insert a tiled-layout relayout copy on large 2D/3D tensors.
+    x_sg = jax.lax.stop_gradient(x)
+    shape = x_sg.shape
+    samples = [
+        (0, 0x9E3779B9),
+        (n // 3, 0x85EBCA6B),
+        ((2 * n) // 3, 0xC2B2AE35),
+        (n - 1, 0x27D4EB2F),
+    ]
+    if x_sg.ndim == 2 and shape[0] >= 5 and shape[1] >= 65:
+      samples.extend(((64, 0x165667B1), (4 * shape[1] + 64, 0xD3A2646D)))
+    for flat_idx, coeff in samples:
+      coords = []
+      rem = flat_idx
+      for dim in reversed(shape):
+        rem, c = divmod(rem, dim)
+        coords.append(c)
+      elem = x_sg[tuple(reversed(coords))] if coords else x_sg
+      bits = jax.lax.bitcast_convert_type(elem.astype(jnp.float32), jnp.uint32)
+      mix = a2a_quant_pallas.lowbias32(mix ^ (bits * jnp.uint32(coeff)))
+  return a2a_quant_pallas.lowbias32(_fold_axis_seed(mix, axis_name)).reshape((1,))
+
+
+def _quantize_dynamic_sr_jax(
+    x_f32: jax.Array,
+    qtype: jnp.dtype,
+    reduce_axes: tuple[int, ...],
+    sr_seed: jax.Array | int,
+) -> tuple[jax.Array, jax.Array]:
+  """Pure-JAX dynamic absmax quantization with software stochastic rounding (`float32` scale)."""
+  qmax = float(jnp.finfo(qtype).max)
+  amax = jnp.max(jnp.abs(x_f32), axis=reduce_axes, keepdims=True)
+  raw_scale = amax / jnp.float32(qmax)
+  is_tiny = raw_scale <= jnp.float32(a2a_quant_pallas.SCALE_FLOOR_F32)
+  safe_scale = jnp.where(is_tiny, jnp.float32(1.0), raw_scale)
+  scaled = jnp.where(
+      is_tiny,
+      jnp.float32(0.0),
+      jnp.clip(x_f32 / safe_scale, jnp.float32(-qmax), jnp.float32(qmax)),
+  )
+  bits_u32 = a2a_quant_pallas.hash_random_bits_u32(scaled.shape, sr_seed)
+  qvalue = a2a_quant_pallas.software_stochastic_round(scaled, bits_u32, qtype)
+  return qvalue, safe_scale
+
+
+def _quantize_fixed_sr_jax(
+    x_f32: jax.Array,
+    qtype: jnp.dtype,
+    bound: float,
+    sr_seed: jax.Array | int,
+) -> tuple[jax.Array, jax.Array]:
+  """Pure-JAX static fixed-bound quantization with software stochastic rounding."""
+  qmax = float(jnp.finfo(qtype).max)
+  scale_val = a2a_quant_pallas.fixed_scale_f32(bound, qmax)
+  scaled = jnp.clip(x_f32 / jnp.float32(scale_val), jnp.float32(-qmax), jnp.float32(qmax))
+  bits_u32 = a2a_quant_pallas.hash_random_bits_u32(scaled.shape, sr_seed)
+  qvalue = a2a_quant_pallas.software_stochastic_round(scaled, bits_u32, qtype)
+  return qvalue, jnp.full((1,) * x_f32.ndim, np.float32(scale_val), jnp.float32)
+
+
+_A2A_QUANT_FORMATS = dict(
+    zip(
+        A2A_QUANT_FORMATS,
+        (jnp.float8_e4m3fn, jnp.float8_e5m2, jnp.float8_e4m3fn, jnp.float8_e5m2),
+    )
+)
 
 
 class A2aQuantSpec(NamedTuple):
@@ -2077,12 +2182,14 @@ class A2aQuantSpec(NamedTuple):
     qtype: FP8 wire dtype of the values.
     bound: 'fixed' only: values are clipped to [-bound, bound].
     block_size: 'block' only: positive integer number of contiguous features sharing one f32 scale.
+    stochastic_rounding: Whether `@e4m3_sr` / `@e5m2_sr` stochastic rounding is enabled (False = round-to-nearest-even).
   """
 
   scaling: str
   qtype: jnp.dtype
   bound: float | None = None
   block_size: int | None = None
+  stochastic_rounding: bool = False
 
 
 def _parse_a2a_quant_method(method: str, default_qtype: jnp.dtype) -> A2aQuantSpec | None:
@@ -2090,7 +2197,7 @@ def _parse_a2a_quant_method(method: str, default_qtype: jnp.dtype) -> A2aQuantSp
 
   Args:
     method: '' or `<scaling>[,<arg>][@<format>]`, with scaling 'rowwise', 'block,<size>' (positive integer block size),
-      or 'fixed,<bound>' (bound > 0) and format 'e4m3' or 'e5m2'.
+      or 'fixed,<bound>' (bound > 0) and format 'e4m3', 'e5m2', 'e4m3_sr', or 'e5m2_sr'.
     default_qtype: Wire dtype when the '@<format>' suffix is omitted.
 
   Returns:
@@ -2108,13 +2215,19 @@ def _parse_a2a_quant_method(method: str, default_qtype: jnp.dtype) -> A2aQuantSp
         f"Unsupported ragged all-to-all quantization method: {method!r}. Supported: {A2A_QUANT_SUPPORTED}."
     ) from e
   qtype = _A2A_QUANT_FORMATS[fmt] if fmt else default_qtype
+  stochastic_rounding = bool(fmt and fmt.endswith("_sr"))
   if scaling == "block":
     assert isinstance(param, int)
-    return A2aQuantSpec(scaling, qtype, block_size=param)
-  return A2aQuantSpec(scaling, qtype, bound=param)
+    return A2aQuantSpec(scaling, qtype, block_size=param, stochastic_rounding=stochastic_rounding)
+  return A2aQuantSpec(scaling, qtype, bound=param, stochastic_rounding=stochastic_rounding)
 
 
-def _a2a_quantize_rows(x: jax.Array, spec: A2aQuantSpec) -> tuple[jax.Array, jax.Array]:
+def _a2a_quantize_rows(
+    x: jax.Array,
+    spec: A2aQuantSpec,
+    *,
+    sr_seed: jax.Array | int | None = None,
+) -> tuple[jax.Array, jax.Array]:
   """Quantizes [rows, features] `x` in f32 math.
 
   Returns:
@@ -2122,6 +2235,28 @@ def _a2a_quantize_rows(x: jax.Array, spec: A2aQuantSpec) -> tuple[jax.Array, jax
     [rows, features // block_size] ('block'), or the static [1, 1] scale ('fixed').
   """
   x_f32 = x.astype(jnp.float32)
+  if spec.stochastic_rounding:
+    eff_seed = _fingerprint_sr_seed(x) if sr_seed is None else sr_seed
+    if spec.scaling == "fixed":
+      assert spec.bound is not None
+      return _quantize_fixed_sr_jax(x_f32, spec.qtype, spec.bound, eff_seed)
+    if spec.scaling == "block":
+      rows, features = x.shape
+      block = spec.block_size
+      if block is None or block <= 0:
+        raise ValueError(f"'block' ragged all-to-all quantization requires a positive block_size, got {block!r}.")
+      if features % block:
+        raise ValueError(
+            f"'block,{block}' ragged all-to-all quantization needs features ({features}) divisible by {block}."
+        )
+      num_blocks = features // block
+      q_blk, s_blk = _quantize_dynamic_sr_jax(
+          x_f32.reshape(rows, num_blocks, block), spec.qtype, reduce_axes=(-1,), sr_seed=eff_seed
+      )
+      return q_blk.reshape(rows, features), s_blk.reshape(rows, num_blocks)
+    if spec.scaling != "rowwise":
+      raise ValueError(f"Unsupported ragged all-to-all scaling: {spec.scaling!r}.")
+    return _quantize_dynamic_sr_jax(x_f32, spec.qtype, reduce_axes=(-1,), sr_seed=eff_seed)
   if spec.scaling == "fixed":
     # Same quantizer as the 'fixed' branch of `_all_gather_quantized_payload`: values beyond the bound saturate.
     x_q = qpl.quantize(x_f32, qtype=spec.qtype, channelwise_axes=(), calibration_method=f"fixed,{spec.bound}")
@@ -2363,6 +2498,8 @@ def _ra2a_maybe_quantized(
     out_3d: bool = False,
     use_pallas: bool | None = None,
     pallas_vmem_budget_bytes: int | None = None,
+    pallas_tpu_generation: int | None = None,
+    sr_salt: int = 0,
 ) -> jax.Array:
   """One ragged all-to-all wire of `x`: plain if `spec` is None, else FP8 values and f32 scales.
 
@@ -2400,6 +2537,10 @@ def _ra2a_maybe_quantized(
       `None` auto-detects TPU from `jax.devices()`; `False` forces the pure-JAX fallback.
     pallas_vmem_budget_bytes: Optional double-buffered scoped VMEM tile budget forwarded to the Pallas kernel
       (used on cross-generation AOT / `AbstractMesh` compiles for all recognized TPU generations).
+    pallas_tpu_generation: Optional integer TPU generation forwarded to `can_use_pallas_a2a_quant` so CPU-hosted AOT
+      compiles targeting TPU v4 and earlier fall back to pure-JAX `software_stochastic_round` for `_sr` legs.
+    sr_salt: Integer salt mixed into the stochastic-rounding seed (e.g. `0`/`1` for dispatch fwd/bwd, `2`/`3` for
+      combine fwd/bwd) so collectives use independent rounding streams.
   """
   if unwritten_mode not in _RA2A_UNWRITTEN_MODES:
     raise ValueError(f"Unsupported unwritten_mode: {unwritten_mode!r}.")
@@ -2420,9 +2561,10 @@ def _ra2a_maybe_quantized(
   vma_proto = x if out_vma_proto is None else out_vma_proto
 
   def ra2a_into(operand: jax.Array, buf: jax.Array) -> jax.Array:
-    # JAX <= 0.12.0.1 drops `operand`'s VMA in ragged_all_to_all abstract eval; match `vma_proto` on the receive
-    # buffer so an unvarying caller buffer under check_vma=True does not insert pvary/psum_invariant in backward.
-    return ra2a(operand, _match_vma(buf, vma_proto))
+    # JAX <= 0.12.0.1 drops `operand`'s VMA in ragged_all_to_all abstract eval; promote `buf` to the union of
+    # `vma_proto` (preserving backward `out_vma_proto`) and `operand` (so SR's `axis_name` on `qvalue`/`packed`
+    # is not silently dropped under check_vma=True).
+    return ra2a(operand, _match_vma(_match_vma(buf, vma_proto), operand))
 
   def _alloc_recv_buf(shape: tuple[int, ...], dtype) -> jax.Array:
     # zeros_like preserves `output`'s VMA before ra2a_into promotes it; non-'caller' modes use _empty_like and mask in 2D.
@@ -2472,6 +2614,8 @@ def _ra2a_maybe_quantized(
           bound=spec.bound,
           is_tpu=use_pallas,
           vmem_budget_bytes=pallas_vmem_budget_bytes,
+          tpu_generation=pallas_tpu_generation,
+          stochastic_rounding=spec.stochastic_rounding,
       )
       and a2a_quant_pallas.can_use_pallas_a2a_quant(
           output,
@@ -2481,9 +2625,12 @@ def _ra2a_maybe_quantized(
           bound=spec.bound,
           is_tpu=use_pallas,
           vmem_budget_bytes=pallas_vmem_budget_bytes,
+          tpu_generation=pallas_tpu_generation,
+          stochastic_rounding=spec.stochastic_rounding,
       )
   )
   if run_pallas:
+    pallas_seed = _sr_axis_seed(salt=sr_salt, axis_name=axis_name) if spec.stochastic_rounding else None
     if pack_scales and spec.scaling != "fixed":
       packed = a2a_quant_pallas.pallas_a2a_quantize(
           x,
@@ -2491,6 +2638,9 @@ def _ra2a_maybe_quantized(
           block_size=spec.block_size,
           pack_scales=True,
           vmem_budget_bytes=pallas_vmem_budget_bytes,
+          stochastic_rounding=spec.stochastic_rounding,
+          sr_seed=pallas_seed,
+          fingerprint_input=spec.stochastic_rounding,
       )
       packed_buf = _alloc_recv_buf((out_rows, packed.shape[1]), jnp.uint8)
       received = ra2a_into(packed, packed_buf)
@@ -2508,7 +2658,13 @@ def _ra2a_maybe_quantized(
 
     if spec.scaling == "fixed":
       qvalue, _ = a2a_quant_pallas.pallas_a2a_quantize(
-          x, spec.qtype, bound=spec.bound, vmem_budget_bytes=pallas_vmem_budget_bytes
+          x,
+          spec.qtype,
+          bound=spec.bound,
+          vmem_budget_bytes=pallas_vmem_budget_bytes,
+          stochastic_rounding=spec.stochastic_rounding,
+          sr_seed=pallas_seed,
+          fingerprint_input=spec.stochastic_rounding,
       )
       scale_pad = None
     else:
@@ -2518,6 +2674,9 @@ def _ra2a_maybe_quantized(
           block_size=spec.block_size,
           pack_scales=False,
           vmem_budget_bytes=pallas_vmem_budget_bytes,
+          stochastic_rounding=spec.stochastic_rounding,
+          sr_seed=pallas_seed,
+          fingerprint_input=spec.stochastic_rounding,
       )
     tile_shape = _ra2a_3d_tile_shape()
     _, tile_lanes = tile_shape
@@ -2549,7 +2708,8 @@ def _ra2a_maybe_quantized(
       )
     return _apply_unwritten_mask(y, recv_sizes, unwritten_mode, local_out_offsets)
 
-  qvalue, scale = _a2a_quantize_rows(x, spec)
+  sr_seed = _fingerprint_sr_seed(x, salt=sr_salt, axis_name=axis_name) if spec.stochastic_rounding else None
+  qvalue, scale = _a2a_quantize_rows(x, spec, sr_seed=sr_seed)
   if pack_scales and spec.scaling != "fixed":
     packed = _a2a_pack_rows(qvalue, scale)
     packed_buf = _alloc_recv_buf((out_rows, packed.shape[1]), jnp.uint8)
@@ -2593,7 +2753,7 @@ def _ra2a_maybe_quantized(
   return _apply_unwritten_mask(y, recv_sizes, unwritten_mode, local_out_offsets)
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17))
+@functools.partial(jax.custom_vjp, nondiff_argnums=(6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19))
 def _ragged_all_to_all_vjp(
     x: jax.Array,
     output: jax.Array,
@@ -2613,6 +2773,8 @@ def _ragged_all_to_all_vjp(
     x_tail_shape: tuple[int, ...] = (),
     use_pallas: bool | None = None,
     pallas_vmem_budget_bytes: int | None = None,
+    sr_salt: int = 0,
+    pallas_tpu_generation: int | None = None,
 ) -> jax.Array:
   """custom_vjp core of `_quantized_ragged_all_to_all`; `operand_rows` is `x.shape[0]`."""
   del rev_routing, bwd_local_out_offsets, bwd_method, operand_rows, has_rev_routing, bwd_unwritten, x_tail_shape
@@ -2632,6 +2794,8 @@ def _ragged_all_to_all_vjp(
       out_3d=out_3d,
       use_pallas=use_pallas,
       pallas_vmem_budget_bytes=pallas_vmem_budget_bytes,
+      pallas_tpu_generation=pallas_tpu_generation,
+      sr_salt=sr_salt,
   )
 
 
@@ -2654,6 +2818,8 @@ def _ragged_all_to_all_vjp_fwd(
     x_tail_shape,
     use_pallas,
     pallas_vmem_budget_bytes,
+    sr_salt,
+    pallas_tpu_generation,
 ):
   """Custom VJP forward pass: keeps only the integer routing as residuals."""
   y = _ragged_all_to_all_vjp(
@@ -2675,6 +2841,8 @@ def _ragged_all_to_all_vjp_fwd(
       x_tail_shape,
       use_pallas,
       pallas_vmem_budget_bytes,
+      sr_salt,
+      pallas_tpu_generation,
   )
   # Carry a 0-element prototype so backward matches x's manual axis types even when `output` differs (e.g. replicated batch).
   x_vma_proto = _empty_like(x, shape=(0,), dtype=x.dtype)
@@ -2694,6 +2862,8 @@ def _ragged_all_to_all_vjp_bwd(
     x_tail_shape,
     use_pallas,
     pallas_vmem_budget_bytes,
+    sr_salt,
+    pallas_tpu_generation,
     res,
     g,
 ):
@@ -2735,6 +2905,8 @@ def _ragged_all_to_all_vjp_bwd(
       out_3d=bwd_out_3d,
       use_pallas=use_pallas,
       pallas_vmem_budget_bytes=pallas_vmem_budget_bytes,
+      pallas_tpu_generation=pallas_tpu_generation,
+      sr_salt=sr_salt + 1,
   )
   if x_tail_shape and dx.shape[1:] != x_tail_shape:
     dx = dx.reshape((operand_rows, *x_tail_shape))
@@ -2744,18 +2916,18 @@ def _ragged_all_to_all_vjp_bwd(
 _ragged_all_to_all_vjp.defvjp(_ragged_all_to_all_vjp_fwd, _ragged_all_to_all_vjp_bwd)
 
 
-def _mesh_pallas_tpu_opts(mesh: Mesh | jax.sharding.AbstractMesh) -> tuple[bool, int | None]:
-  """Returns `(use_pallas, vmem_budget_bytes)` inferred from `mesh` (supports `Mesh` and `AbstractMesh`)."""
+def _mesh_pallas_tpu_opts(mesh: Mesh | jax.sharding.AbstractMesh) -> tuple[bool, int | None, int | None]:
+  """Returns `(use_pallas, vmem_budget_bytes, tpu_generation)` inferred from `mesh` (`Mesh` or `AbstractMesh`)."""
   if isinstance(mesh, jax.sharding.AbstractMesh):
     dev = getattr(mesh, "abstract_device", None)
   else:
     devices = getattr(mesh, "devices", None)
     dev = devices.flat[0] if devices is not None and getattr(devices, "size", 0) > 0 else None
   if dev is None or getattr(dev, "platform", None) != "tpu":
-    return False, None
+    return False, None, None
   gen = a2a_quant_pallas.tpu_generation_from_device_kind(str(getattr(dev, "device_kind", "") or ""))
   budget = a2a_quant_pallas.default_vmem_budget_bytes(gen) if gen is not None else None
-  return True, budget
+  return True, budget, gen
 
 
 def _quantized_ragged_all_to_all_vjp(
@@ -2772,6 +2944,8 @@ def _quantized_ragged_all_to_all_vjp(
     pack_scales: bool = False,
     use_pallas: bool | None = None,
     pallas_vmem_budget_bytes: int | None = None,
+    sr_salt: int = 0,
+    pallas_tpu_generation: int | None = None,
 ) -> jax.Array:
   """Backward-compatible 10-arg `custom_vjp` wrapper around `_ragged_all_to_all_vjp`."""
   routing = (input_offsets, send_sizes, output_offsets, recv_sizes)
@@ -2794,6 +2968,8 @@ def _quantized_ragged_all_to_all_vjp(
       tuple(x.shape[1:]),
       use_pallas,
       pallas_vmem_budget_bytes,
+      sr_salt,
+      pallas_tpu_generation,
   )
 
 
@@ -2817,6 +2993,8 @@ def _quantized_ragged_all_to_all(
     out_3d: bool = False,
     use_pallas: bool | None = None,
     pallas_vmem_budget_bytes: int | None = None,
+    sr_salt: int = 0,
+    pallas_tpu_generation: int | None = None,
 ) -> jax.Array:
   """`jax.lax.ragged_all_to_all` with optional FP8 wire quantization, 3D tiling, and unwritten-row masking.
 
@@ -2844,6 +3022,8 @@ def _quantized_ragged_all_to_all(
     use_pallas: Optional override forwarded to `_ra2a_maybe_quantized`.
     pallas_vmem_budget_bytes: Optional double-buffered scoped VMEM tile budget override forwarded to
       `_ra2a_maybe_quantized`.
+    sr_salt: Base integer salt forwarded to `_ra2a_maybe_quantized` (`sr_salt` forward, `sr_salt + 1` backward).
+    pallas_tpu_generation: Optional integer TPU generation forwarded to `_ra2a_maybe_quantized`.
 
   Returns:
     The received rows in `x.dtype`.
@@ -2904,6 +3084,8 @@ def _quantized_ragged_all_to_all(
       tuple(x.shape[1:]),
       use_pallas,
       pallas_vmem_budget_bytes,
+      sr_salt,
+      pallas_tpu_generation,
   )
 
 
@@ -3295,7 +3477,7 @@ def _ep_combine_bwd_all_gather_sc(
   spec = _parse_a2a_quant_method(bwd_method, jnp.float8_e5m2)
   if spec is None:
     return _ep_all_gather_sc(g, axis_name, mesh=mesh, core_id=core_id, axis=scatter_dimension, tiled=tiled)
-  if spec.scaling not in ("rowwise", "fixed"):
+  if spec.scaling not in ("rowwise", "fixed") or spec.stochastic_rounding:
     raise ValueError(
         f"Unsupported method: {bwd_method!r}. Supported: '', 'rowwise[@e4m3|@e5m2]', 'fixed,<bound>[@e4m3|@e5m2]'."
     )
@@ -7120,7 +7302,7 @@ class RoutedMoE(nnx.Module):
           # Token Dispatch: leg 1 (forward) and leg 4 (backward) of the EP ragged all-to-all.
           # When use_r2a_tc_sort=True, reads the all-to-all output in the (rows, emb // 128, 128)
           # layout to avoid a full-buffer relayout copy.
-          use_pallas, pallas_vmem_budget = _mesh_pallas_tpu_opts(self.mesh)
+          use_pallas, pallas_vmem_budget, pallas_tpu_gen = _mesh_pallas_tpu_opts(self.mesh)
           if self.config.moe_quantize_a2a_pallas_fallback:
             use_pallas = False
           x = _quantized_ragged_all_to_all(
@@ -7141,6 +7323,8 @@ class RoutedMoE(nnx.Module):
               out_3d=use_r2a_tc_sort,
               use_pallas=use_pallas,
               pallas_vmem_budget_bytes=pallas_vmem_budget,
+              sr_salt=0,
+              pallas_tpu_generation=pallas_tpu_gen,
           )
           log_required_rbf = getattr(self.config, "log_required_ragged_buffer_factor", False)
           if log_required_rbf or log_max_load_ratio:
@@ -7548,7 +7732,7 @@ class RoutedMoE(nnx.Module):
       """Unsort tokens and return them to original shards using ragged all-to-all."""
       # Token Combine: leg 2 (forward) and leg 3 (backward) of the EP ragged all-to-all. With ring of experts,
       # moe_quantize_combine_bwd_method applies to the ring's all-gather instead.
-      use_pallas, pallas_vmem_budget = _mesh_pallas_tpu_opts(self.mesh)
+      use_pallas, pallas_vmem_budget, pallas_tpu_gen = _mesh_pallas_tpu_opts(self.mesh)
       if self.config.moe_quantize_a2a_pallas_fallback:
         use_pallas = False
       combine_ra2a = functools.partial(
@@ -7559,6 +7743,8 @@ class RoutedMoE(nnx.Module):
           pack_scales=self.config.moe_quantize_a2a_pack_scales,
           use_pallas=use_pallas,
           pallas_vmem_budget_bytes=pallas_vmem_budget,
+          sr_salt=2,
+          pallas_tpu_generation=pallas_tpu_gen,
       )
       if is_batch_sharded_by_expert:
         buffer_size = intermediate_output.shape[0]

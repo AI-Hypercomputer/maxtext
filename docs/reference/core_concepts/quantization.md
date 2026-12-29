@@ -292,7 +292,7 @@ All four flags default to `""` (unquantized BF16):
 
 ### Scaling Modes
 
-Each flag accepts `"<scaling>[@e4m3|@e5m2]"`:
+Each flag accepts `"<scaling>[@e4m3|@e5m2|@e4m3_sr|@e5m2_sr]"` (where `@e4m3_sr` and `@e5m2_sr` enable unbiased stochastic rounding on `use_ring_of_experts=False` using fused TPU hardware `pltpu.stochastic_round` and on-chip PRNG when eligible, with a deterministic pure-JAX fallback otherwise):
 
 - `rowwise`: Dynamic per-token f32 `absmax` scaling. Sends two `ragged_all_to_all` collectives on the same routing offsets: FP8 values (`[rows, H]`) and per-token f32 scales (`[rows]` on the pure-JAX fallback; `[rows, 128]` lane-aligned tile with trailing lanes zeroed on the auto-selected fused Pallas TPU path, matching the 512 B/row XLA tile padding).
 - `block,<size>`: Dynamic per-token, per-block f32 `absmax` scaling over contiguous runs of `<size>` features (`use_ring_of_experts=False` only; `<size>` must be a positive integer dividing the wire width—`expert_input_dim` for dispatch legs 1/4, `expert_input_dim // tp` for combine legs 2/3). Setting `nb = H // <size>`, unpacked mode (`moe_quantize_a2a_pack_scales=false`, default) sends FP8 values (`[rows, H]`) and per-block f32 scales (`[rows, nb]`, or `[rows]` when `H == <size>`, on the pure-JAX fallback; `[rows, align_to(nb, 128)]` with trailing lanes zeroed on the fused Pallas TPU path). Setting `moe_quantize_a2a_pack_scales=true` packs the dynamic `rowwise` / `block,<size>` scales into a single `uint8` `ragged_all_to_all` (`[rows, H + 4 * nb]` on the pure-JAX fallback; `[rows, H + 4 * align_to(nb, 128)]` appending 4 lane-aligned byte-planes on the fused Pallas TPU path).
@@ -300,7 +300,7 @@ Each flag accepts `"<scaling>[@e4m3|@e5m2]"`:
 
 ### Requirements
 
-- `use_ring_of_experts=False` for `moe_quantize_dispatch_bwd_method` (under `use_ring_of_experts=True`, `moe_quantize_dispatch_fwd_method` and `moe_quantize_combine_fwd_method` support `rowwise` / `rowwise@e4m3`, and `moe_quantize_combine_bwd_method` supports `rowwise` and `fixed,<bound>` with the same optional `@<format>`).
-- `use_ring_of_experts=False`, `enable_batch_split=False`, and `use_batch_split_schedule=False` for `block,<size>` and `moe_quantize_a2a_pack_scales=true`.
-- `moe_quantize_a2a_pallas_fallback` (default: `false`): When `false`, auto-selects the fused Pallas TPU quantize/dequantize kernels whenever alignment and VMEM budget allow. Set to `true` to force the pure-JAX reference, mirroring `ragged_gather_fallback`. Acts as a no-op off TPU or under `use_ring_of_experts=True`, `enable_batch_split=True`, or `use_batch_split_schedule=True`.
+- `use_ring_of_experts=False` for `moe_quantize_dispatch_bwd_method` (under `use_ring_of_experts=True`, `moe_quantize_dispatch_fwd_method` and `moe_quantize_combine_fwd_method` support `rowwise` / `rowwise@e4m3`, and `moe_quantize_combine_bwd_method` supports `rowwise` and `fixed,<bound>` with optional `@e4m3` / `@e5m2` only—not `_sr`).
+- `use_ring_of_experts=False`, `enable_batch_split=False`, and `use_batch_split_schedule=False` for `block,<size>`, `@e4m3_sr` / `@e5m2_sr`, and `moe_quantize_a2a_pack_scales=true`.
+- `moe_quantize_a2a_pallas_fallback` (default: `false`): When `false`, auto-selects the fused Pallas TPU quantize/dequantize kernels whenever alignment and VMEM budget allow. Set to `true` to force the pure-JAX reference (also uses deterministic software stochastic rounding for `_sr` suffixes), mirroring `ragged_gather_fallback`. Acts as a no-op off TPU or under `use_ring_of_experts=True`, `enable_batch_split=True`, or `use_batch_split_schedule=True`.
 - `sparse_matmul=True` and `te_moe_block=False`.

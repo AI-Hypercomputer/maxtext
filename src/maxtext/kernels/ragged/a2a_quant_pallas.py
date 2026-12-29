@@ -42,6 +42,7 @@ import numpy as np
 
 _LANES = 128
 _SUBLANE_ALIGN = 32
+_FP_TILE_ROWS = 8
 # 4 * tiny TPU FTZ margin vs Qwix's `tiny` floor so subnormal scales flush to zero under TPU FTZ (avoiding 1/0 -> inf/NaN).
 SCALE_FLOOR_F32 = 4.0 * float(np.finfo(np.float32).tiny)
 _SUPPORTED_IN_DTYPES = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32))
@@ -117,14 +118,174 @@ def _merge_manual_axis_type(a, b):
   return a.update(varying=varying, reduced=reduced, unreduced=unreduced)
 
 
+def _resolve_tpu_generation(tpu_generation: int | None = None) -> int | None:
+  if tpu_generation is not None:
+    return tpu_generation
+  try:
+    return int(pltpu.get_tpu_info().generation)
+  except (RuntimeError, ValueError, AttributeError):
+    return None
+
+
 def default_vmem_budget_bytes(tpu_generation: int | None = None) -> int:
   """Returns the default scoped VMEM tile budget for `tpu_generation` (auto-detected if `None`)."""
-  if tpu_generation is None:
-    try:
-      tpu_generation = int(pltpu.get_tpu_info().generation)
-    except (RuntimeError, ValueError, AttributeError):
-      return _DEFAULT_VMEM_BUDGET_BYTES
-  return _V5_VMEM_BUDGET_BYTES if tpu_generation <= 5 else _DEFAULT_VMEM_BUDGET_BYTES
+  gen = _resolve_tpu_generation(tpu_generation)
+  return _V5_VMEM_BUDGET_BYTES if (gen is not None and gen <= 5) else _DEFAULT_VMEM_BUDGET_BYTES
+
+
+def lowbias32(x: jax.Array) -> jax.Array:
+  """Chris Wellons `lowbias32` exact uint32->uint32 hash bijection (only `^`, `*`, `>>`)."""
+  x = x.astype(jnp.uint32)
+  x = x ^ (x >> jnp.uint32(16))
+  x = x * jnp.uint32(0x7FEB352D)
+  x = x ^ (x >> jnp.uint32(15))
+  x = x * jnp.uint32(0x846CA68B)
+  x = x ^ (x >> jnp.uint32(16))
+  return x
+
+
+def _as_u32_scalar(value: jax.Array | int) -> jax.Array:
+  """Converts a non-bool integer scalar or size-1 array to a `uint32` scalar array."""
+  if isinstance(value, (bool, np.bool_)):
+    raise ValueError(f"Expected int or integer array, got bool {value!r}.")
+  if isinstance(value, (int, np.integer)):
+    return jnp.asarray(np.uint32(int(value) & 0xFFFFFFFF), dtype=jnp.uint32)
+  arr = jnp.asarray(value)
+  if not jnp.issubdtype(arr.dtype, jnp.integer):
+    raise ValueError(f"Expected integer dtype, got {arr.dtype}.")
+  if arr.size != 1:
+    raise ValueError(f"Expected scalar or size-1 array, got shape {arr.shape}.")
+  return arr.astype(jnp.uint32).reshape(())
+
+
+def hash_random_bits_u32(
+    shape: tuple[int, ...],
+    seed_u32: jax.Array | int,
+    salt_u32: jax.Array | int = 0,
+) -> jax.Array:
+  """Generates deterministic `uint32` pseudo-random bits via pure-JAX `lowbias32` hashing.
+
+  Works on CPU, GPU, TPU, and inside `pl.pallas_call(..., interpret=True)` where Mosaic's
+  `pltpu.prng_random_bits` interpreter stub returns all zeros.
+  """
+  size = math.prod(shape)
+  if size == 0:
+    return jnp.zeros(shape, dtype=jnp.uint32)
+  seed = _as_u32_scalar(seed_u32)
+  salt = _as_u32_scalar(salt_u32)
+  idx = jnp.arange(size, dtype=jnp.uint32).reshape(shape)
+  mixed_seed = lowbias32(seed + jnp.uint32(0x9E3779B9)) ^ lowbias32(salt * jnp.uint32(0x85EBCA6B))
+  return lowbias32(lowbias32(idx + mixed_seed) ^ (seed * jnp.uint32(0xC2B2AE35) + salt))
+
+
+def software_stochastic_round(
+    x_f32: jax.Array,
+    random_bits_u32: jax.Array,
+    qtype: jax.typing.DTypeLike,
+) -> jax.Array:
+  """Stochastically rounds finite `float32` values to FP8 `qtype` using `uint32` `random_bits_u32`.
+
+  Clamps inputs to `[min(qtype), max(qtype)]` to avoid NaN/overflow (note `float8_e4m3fn` has no `+-Inf`).
+  Uses the top 24 bits of `random_bits_u32` scaled by `2**-24` so `u` is strictly in `[0, 1)`.
+  """
+  qt = jnp.dtype(qtype)
+  if qt not in _SUPPORTED_QTYPES:
+    raise ValueError(f"Unsupported qtype {qt}; expected one of {_SUPPORTED_QTYPES}.")
+  if random_bits_u32.shape != x_f32.shape:
+    raise ValueError(f"random_bits_u32 shape {random_bits_u32.shape} must match x_f32 shape {x_f32.shape}.")
+  if jnp.dtype(random_bits_u32.dtype) != jnp.dtype(jnp.uint32):
+    raise ValueError(f"random_bits_u32 must have dtype uint32, got {random_bits_u32.dtype}.")
+  finfo = jnp.finfo(qt)
+  qmin_f32 = jnp.float32(finfo.min)
+  qmax_f32 = jnp.float32(finfo.max)
+  qmin = jnp.asarray(finfo.min, dtype=qt)
+  qmax = jnp.asarray(finfo.max, dtype=qt)
+  x_clamped = jnp.clip(x_f32.astype(jnp.float32), qmin_f32, qmax_f32)
+  x_cast = x_clamped.astype(qt)
+  x_cast_f32 = x_cast.astype(jnp.float32)
+  lower = jnp.where(x_cast_f32 > x_clamped, jnp.nextafter(x_cast, qmin), x_cast)
+  upper = jnp.where(x_cast_f32 < x_clamped, jnp.nextafter(x_cast, qmax), x_cast)
+  lower_f32 = lower.astype(jnp.float32)
+  upper_f32 = upper.astype(jnp.float32)
+  span = upper_f32 - lower_f32
+  safe_span = jnp.where(span > jnp.float32(0.0), span, jnp.float32(1.0))
+  prob_up = jnp.where(span > jnp.float32(0.0), (x_clamped - lower_f32) / safe_span, jnp.float32(0.0))
+  u = (random_bits_u32 >> jnp.uint32(8)).astype(jnp.float32) * jnp.float32(2.0**-24)
+  return jnp.where(u < prob_up, upper, lower)
+
+
+def _normalize_sr_seed_i32(sr_seed: jax.Array | int | None) -> jax.Array:
+  """Converts `sr_seed` to a shape-`(1,)` `int32` SMEM buffer, preserving all 32 raw bits."""
+  if sr_seed is None:
+    return jnp.zeros((1,), dtype=jnp.int32)
+  if isinstance(sr_seed, (bool, np.bool_)):
+    raise ValueError(f"sr_seed must be an int or integer array, got bool {sr_seed!r}.")
+  if isinstance(sr_seed, (int, np.integer)):
+    bits = np.uint32(int(sr_seed) & 0xFFFFFFFF).view(np.int32)
+    return jnp.asarray([bits], dtype=jnp.int32)
+  arr = jnp.asarray(sr_seed)
+  if not jnp.issubdtype(arr.dtype, jnp.integer):
+    raise ValueError(f"sr_seed must have an integer dtype, got {arr.dtype}.")
+  if arr.size != 1:
+    raise ValueError(f"sr_seed must be a scalar or size-1 array, got shape {arr.shape}.")
+  flat = arr.reshape((1,))
+  if flat.dtype == jnp.dtype(jnp.int32):
+    return flat
+  if flat.dtype == jnp.dtype(jnp.uint32):
+    return lax.bitcast_convert_type(flat, jnp.int32)
+  return lax.bitcast_convert_type(flat.astype(jnp.uint32), jnp.int32)
+
+
+def _tile_fingerprint_u32(x_ref, br: int, features: int) -> jax.Array:
+  """Hashes 6 strided/early elements of `x_ref` (`br x features` in VMEM) into a scalar `uint32`.
+
+  Includes `(0, 64)` and `(4, 64)` inside the already-loaded `(0:8, 0:128)` sub-tile (cached so zero extra VMEM
+  loads are emitted) to keep heavily zero-padded ragged tiles distinct even when `(0, 0) == 0`. Reads aligned
+  `(_FP_TILE_ROWS, _LANES)` vector sub-tiles and widens to `float32` before scalar indexing so Mosaic's
+  `vector.extract` always lowers a 32-bit `vtos` transfer (16-bit `bf16` scalar extract is unsupported).
+  """
+  coords = (
+      (0, 0, 0x9E3779B9),
+      (0, 64, 0x165667B1),
+      (4, 64, 0xD3A2646D),
+      (br // 3, features // 3, 0x85EBCA6B),
+      ((2 * br) // 3, (2 * features) // 3, 0xC2B2AE35),
+      (br - 1, features - 1, 0x27D4EB2F),
+  )
+  tiles_u32: dict[tuple[int, int], jax.Array] = {}
+  mix = jnp.uint32(0x9E3779B9)
+  for row, col, coeff in coords:
+    r0 = (row // _FP_TILE_ROWS) * _FP_TILE_ROWS
+    c0 = (col // _LANES) * _LANES
+    key = (r0, c0)
+    tile_u32 = tiles_u32.get(key)
+    if tile_u32 is None:
+      tile_f32 = x_ref[pl.ds(r0, _FP_TILE_ROWS), pl.ds(c0, _LANES)].astype(jnp.float32)
+      tile_u32 = lax.bitcast_convert_type(tile_f32, jnp.uint32)
+      tiles_u32[key] = tile_u32
+    bits = tile_u32[row - r0, col - c0]
+    mix = lowbias32(mix ^ (bits * jnp.uint32(coeff)))
+  return lowbias32(mix)
+
+
+def _round_fp8(
+    scaled_f32: jax.Array,
+    qtype: jnp.dtype,
+    *,
+    stochastic_rounding: bool,
+    interpret: bool,
+    seed_u32: jax.Array | None = None,
+    salt_u32: jax.Array | int = 0,
+) -> jax.Array:
+  """Rounds clipped `float32` values to `qtype` via RTNE, TPU hardware SR, or interpret software SR."""
+  if not stochastic_rounding:
+    return scaled_f32.astype(qtype)
+  if interpret:
+    assert seed_u32 is not None
+    bits_u32 = hash_random_bits_u32(scaled_f32.shape, seed_u32, salt_u32=salt_u32)
+    return software_stochastic_round(scaled_f32, bits_u32, qtype)
+  bits_u32 = lax.bitcast_convert_type(pltpu.prng_random_bits(scaled_f32.shape), jnp.uint32)
+  return pltpu.stochastic_round(scaled_f32, bits_u32, target_dtype=jnp.dtype(qtype).type)
 
 
 def _validate_scale_dtype(scale_dtype: jax.typing.DTypeLike) -> None:
@@ -155,12 +316,18 @@ def can_use_pallas_a2a_quant(
     is_tpu: bool | None = None,
     vmem_budget_bytes: int | None = None,
     tpu_generation: int | None = None,
+    stochastic_rounding: bool = False,
 ) -> bool:
   """Returns whether `x` and the requested quantization mode satisfy the Pallas kernel contract."""
   if is_tpu is None:
     is_tpu = bool(jax.devices() and jax.devices()[0].platform == "tpu")
   if not is_tpu:
     return False
+  if stochastic_rounding:
+    # TPU v4 and earlier lack hardware pltpu.stochastic_round support.
+    gen = _resolve_tpu_generation(tpu_generation)
+    if gen is not None and gen < 5:
+      return False
   if x.ndim != 2:
     return False
   vma = _manual_axis_type(x)
@@ -320,11 +487,24 @@ def _quantize_block_f32(
     qmax: float,
     qtype: jnp.dtype,
     use_recip: bool = True,
+    *,
+    stochastic_rounding: bool = False,
+    interpret: bool = False,
+    seed_u32: jax.Array | None = None,
+    salt_u32: jax.Array | int = 0,
 ) -> tuple[jax.Array, jax.Array]:
   """Dynamically quantizes an `f32` block along its last axis with zero/tiny-row scale clamping."""
   amax = jnp.max(jnp.abs(v), axis=-1, keepdims=True)
   is_tiny, safe_scale, inv_scale = _compute_safe_scale(amax, qmax, use_recip=use_recip)
-  q = _scale_block_f32(v, qmax, is_tiny, safe_scale, inv_scale).astype(qtype)
+  scaled = _scale_block_f32(v, qmax, is_tiny, safe_scale, inv_scale)
+  q = _round_fp8(
+      scaled,
+      qtype,
+      stochastic_rounding=stochastic_rounding,
+      interpret=interpret,
+      seed_u32=seed_u32,
+      salt_u32=salt_u32,
+  )
   return q, safe_scale
 
 
@@ -348,7 +528,7 @@ def _load_scale_tile_packed(packed_ref, r_sl, base_col: int) -> jax.Array:
 
 def _quantize_kernel(
     x_ref,
-    *out_refs,
+    *refs,
     features: int,
     block_size: int,
     qtype: jnp.dtype,
@@ -358,8 +538,40 @@ def _quantize_kernel(
     pack_scales: bool,
     fixed_scale: float | None,
     use_recip: bool,
+    stochastic_rounding: bool = False,
+    fingerprint_input: bool = False,
+    interpret: bool = False,
 ) -> None:
   """Pallas kernel body for fused rank-2 FP8 quantization and optional uint8 scale packing."""
+  if stochastic_rounding:
+    seed_ref, *out_refs = refs
+    base_seed_i32 = seed_ref[0]
+    tile_id_i32 = pl.program_id(0).astype(jnp.int32)
+    base_u32 = lax.bitcast_convert_type(base_seed_i32, jnp.uint32)
+    if fingerprint_input:
+      eff_seed_u32 = lowbias32(base_u32 ^ _tile_fingerprint_u32(x_ref, br, features))
+    else:
+      eff_seed_u32 = base_u32
+    if interpret:
+      seed_u32 = eff_seed_u32
+      tile_salt_u32 = lax.bitcast_convert_type(tile_id_i32, jnp.uint32) * jnp.uint32(0x9E3779B9)
+    else:
+      seed_u32 = None
+      tile_salt_u32 = None
+      eff_seed_i32 = lax.bitcast_convert_type(eff_seed_u32, jnp.int32) if fingerprint_input else base_seed_i32
+      pltpu.prng_seed(eff_seed_i32, tile_id_i32)
+  else:
+    out_refs = list(refs)
+    seed_u32 = None
+    tile_salt_u32 = None
+
+  def _interpret_salt(r_sl: pl.Slice, col_start: int) -> jax.Array | int:
+    if not (stochastic_rounding and interpret):
+      return 0
+    assert tile_salt_u32 is not None
+    row_start = jnp.asarray(r_sl.start, dtype=jnp.uint32)
+    return tile_salt_u32 ^ (row_start * jnp.uint32(0x85EBCA6B)) ^ (jnp.uint32(col_start) * jnp.uint32(0xC2B2AE35))
+
   qmin_f32 = jnp.float32(-qmax)
   qmax_f32 = jnp.float32(qmax)
 
@@ -372,7 +584,15 @@ def _quantize_kernel(
       for c0 in range(0, features, cw):
         c_sl = pl.ds(c0, cw)
         v = x_ref[r_sl, c_sl].astype(jnp.float32)
-        q_ref[r_sl, c_sl] = jnp.clip(v / scale_f32, qmin_f32, qmax_f32).astype(qtype)
+        scaled = jnp.clip(v / scale_f32, qmin_f32, qmax_f32)
+        q_ref[r_sl, c_sl] = _round_fp8(
+            scaled,
+            qtype,
+            stochastic_rounding=stochastic_rounding,
+            interpret=interpret,
+            seed_u32=seed_u32,
+            salt_u32=_interpret_salt(r_sl, c0),
+        )
 
     _for_row_tiles(br, sr, _fixed_row_body)
     return
@@ -404,7 +624,16 @@ def _quantize_kernel(
         if block_size <= 512:
           c_sl = pl.ds(col0, block_size)
           v = x_ref[r_sl, c_sl].astype(jnp.float32)
-          q, safe_scale = _quantize_block_f32(v, qmax, qtype, use_recip=use_recip)
+          q, safe_scale = _quantize_block_f32(
+              v,
+              qmax,
+              qtype,
+              use_recip=use_recip,
+              stochastic_rounding=stochastic_rounding,
+              interpret=interpret,
+              seed_u32=seed_u32,
+              salt_u32=_interpret_salt(r_sl, col0),
+          )
           _store_q(r_sl, c_sl, q)
         else:
           amax = jnp.zeros((sr, 1), jnp.float32)
@@ -416,7 +645,15 @@ def _quantize_kernel(
           for c0 in range(0, block_size, cw):
             c_sl = pl.ds(col0 + c0, cw)
             v = x_ref[r_sl, c_sl].astype(jnp.float32)
-            q = _scale_block_f32(v, qmax, is_tiny, safe_scale, inv_scale).astype(qtype)
+            scaled = _scale_block_f32(v, qmax, is_tiny, safe_scale, inv_scale)
+            q = _round_fp8(
+                scaled,
+                qtype,
+                stochastic_rounding=stochastic_rounding,
+                interpret=interpret,
+                seed_u32=seed_u32,
+                salt_u32=_interpret_salt(r_sl, col0 + c0),
+            )
             _store_q(r_sl, c_sl, q)
         scales_list.append(safe_scale)
       if g_count < _LANES:
@@ -507,6 +744,9 @@ def pallas_a2a_quantize(
     sr: int = 128,
     use_recip: bool = True,
     vmem_budget_bytes: int | None = None,
+    stochastic_rounding: bool = False,
+    sr_seed: jax.Array | int | None = None,
+    fingerprint_input: bool = False,
     interpret: bool = False,
 ) -> jax.Array:
   ...
@@ -525,6 +765,9 @@ def pallas_a2a_quantize(
     sr: int = 128,
     use_recip: bool = True,
     vmem_budget_bytes: int | None = None,
+    stochastic_rounding: bool = False,
+    sr_seed: jax.Array | int | None = None,
+    fingerprint_input: bool = False,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
   ...
@@ -543,6 +786,9 @@ def pallas_a2a_quantize(
     sr: int = 128,
     use_recip: bool = True,
     vmem_budget_bytes: int | None = None,
+    stochastic_rounding: bool = False,
+    sr_seed: jax.Array | int | None = None,
+    fingerprint_input: bool = False,
     interpret: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
   ...
@@ -560,6 +806,9 @@ def pallas_a2a_quantize(
     sr: int = 128,
     use_recip: bool = True,
     vmem_budget_bytes: int | None = None,
+    stochastic_rounding: bool = False,
+    sr_seed: jax.Array | int | None = None,
+    fingerprint_input: bool = False,
     interpret: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
   """Quantizes rank-2 `[rows, features]` `x` to FP8 in a single HBM pass via Mosaic TPU Pallas.
@@ -576,8 +825,17 @@ def pallas_a2a_quantize(
       `NotImplementedError`.
     - `vmem_budget_bytes`: Optional override for the auto-detected double-buffered scoped VMEM tile budget (must be
       positive; ignored for tile sizing when `br` is explicitly provided).
+    - `stochastic_rounding`: When `True`, uses fused TPU hardware `pltpu.stochastic_round` and on-chip PRNG
+      (or pure-JAX software stochastic rounding under `interpret=True`) instead of round-to-nearest-even.
+    - `sr_seed`: Optional scalar or size-1 integer base seed passed via SMEM when `stochastic_rounding=True`.
+    - `fingerprint_input`: When `True` with `stochastic_rounding=True`, mixes 6 strided/early elements from each
+      `(br, features)` `VMEM` tile into the per-tile PRNG seed inside the kernel (`base_seed ^ fp`), avoiding
+      host/HLO scalar slices of `x` outside `pallas_call`. Default `False` seeds strictly from `sr_seed` and
+      `program_id(0)`.
   """
   _validate_scale_dtype(scale_dtype)
+  if not stochastic_rounding and (sr_seed is not None or fingerprint_input):
+    raise ValueError("sr_seed and fingerprint_input require stochastic_rounding=True.")
   if x.ndim != 2:
     raise ValueError(f"Expected rank-2 input, got shape {x.shape}.")
   rows, features = x.shape
@@ -599,6 +857,15 @@ def pallas_a2a_quantize(
         f"pallas_a2a_quantize does not support unreduced manual axes {sorted(vma.unreduced, key=repr)}; "
         "reduce them before quantization."
     )
+  seed_i32 = _normalize_sr_seed_i32(sr_seed) if stochastic_rounding else None
+  seed_vma = _manual_axis_type(seed_i32) if seed_i32 is not None else None
+  if seed_vma is not None and getattr(seed_vma, "unreduced", None):
+    raise ValueError(
+        f"pallas_a2a_quantize does not support unreduced manual axes on sr_seed {sorted(seed_vma.unreduced, key=repr)}."
+    )
+  q_vma = _merge_manual_axis_type(vma, seed_vma) if seed_i32 is not None else vma
+  seed_spec = pl.BlockSpec(memory_space=pltpu.SMEM)
+  name_suffix = "_sr" if stochastic_rounding else ""
   # Bounds checks are safe to disable because rows % br_eff == 0, br_eff % sr_eff == 0,
   # features % 128 == 0, block_size % 128 == 0, and chunk width divides block_size/features.
   compiler_params = pltpu.CompilerParams(dimension_semantics=("parallel",), disable_bounds_checks=True)
@@ -613,6 +880,12 @@ def pallas_a2a_quantize(
     br_eff = _select_block_rows(rows, features, in_dtype.itemsize, 0, requested_br=br, budget_bytes=vmem_budget_bytes)
     sr_eff = _select_sublane_rows(sr, br_eff)
     assert rows % br_eff == 0 and br_eff % sr_eff == 0
+    in_specs: list[pl.BlockSpec] = [pl.BlockSpec((br_eff, features), lambda i: (i, 0))]
+    call_args: tuple[jax.Array, ...] = (x,)
+    if stochastic_rounding:
+      assert seed_i32 is not None
+      in_specs.append(seed_spec)
+      call_args = (x, seed_i32)
     q_out = pl.pallas_call(
         functools.partial(
             _quantize_kernel,
@@ -625,20 +898,23 @@ def pallas_a2a_quantize(
             pack_scales=False,
             fixed_scale=fixed_scale,
             use_recip=False,
+            stochastic_rounding=stochastic_rounding,
+            fingerprint_input=bool(fingerprint_input),
+            interpret=bool(interpret),
         ),
-        out_shape=jax.ShapeDtypeStruct((rows, features), qt, manual_axis_type=vma),
+        out_shape=jax.ShapeDtypeStruct((rows, features), qt, manual_axis_type=q_vma),
         grid=(rows // br_eff,),
-        in_specs=[pl.BlockSpec((br_eff, features), lambda i: (i, 0))],
+        in_specs=in_specs,
         out_specs=pl.BlockSpec((br_eff, features), lambda i: (i, 0)),
         compiler_params=compiler_params,
         cost_estimate=pl.CostEstimate(
-            flops=rows * features * 3,
+            flops=rows * features * (5 if stochastic_rounding else 3),
             bytes_accessed=rows * features * (in_dtype.itemsize + 1),
             transcendentals=0,
         ),
         interpret=interpret,
-        name="pallas_a2a_quantize_fixed",
-    )(x)
+        name=f"pallas_a2a_quantize_fixed{name_suffix}",
+    )(*call_args)
     return q_out, scale_arr
 
   eff_block = features if block_size is None else block_size
@@ -663,47 +939,57 @@ def pallas_a2a_quantize(
       pack_scales=pack_scales,
       fixed_scale=None,
       use_recip=use_recip,
+      stochastic_rounding=stochastic_rounding,
+      fingerprint_input=bool(fingerprint_input),
+      interpret=bool(interpret),
   )
+  in_specs = [pl.BlockSpec((br_eff, features), lambda i: (i, 0))]
+  call_args = (x,)
+  if stochastic_rounding:
+    assert seed_i32 is not None
+    in_specs.append(seed_spec)
+    call_args = (x, seed_i32)
   bytes_accessed = rows * (features * (in_dtype.itemsize + 1) + s_pad * 4)
+  flops_per_elem = 7 if stochastic_rounding else 5
   if pack_scales:
     w_pad = packed_row_width(features, num_blocks)
     return pl.pallas_call(
         fn,
-        out_shape=jax.ShapeDtypeStruct((rows, w_pad), jnp.uint8, manual_axis_type=vma),
+        out_shape=jax.ShapeDtypeStruct((rows, w_pad), jnp.uint8, manual_axis_type=q_vma),
         grid=(rows // br_eff,),
-        in_specs=[pl.BlockSpec((br_eff, features), lambda i: (i, 0))],
+        in_specs=in_specs,
         out_specs=pl.BlockSpec((br_eff, w_pad), lambda i: (i, 0)),
         compiler_params=compiler_params,
         cost_estimate=pl.CostEstimate(
-            flops=rows * features * 5,
+            flops=rows * features * flops_per_elem,
             bytes_accessed=bytes_accessed,
             transcendentals=0,
         ),
         interpret=interpret,
-        name=f"pallas_a2a_quantize_packed_b{eff_block}",
-    )(x)
+        name=f"pallas_a2a_quantize_packed_b{eff_block}{name_suffix}",
+    )(*call_args)
 
   return pl.pallas_call(
       fn,
       out_shape=(
-          jax.ShapeDtypeStruct((rows, features), qt, manual_axis_type=vma),
+          jax.ShapeDtypeStruct((rows, features), qt, manual_axis_type=q_vma),
           jax.ShapeDtypeStruct((rows, s_pad), jnp.float32, manual_axis_type=vma),
       ),
       grid=(rows // br_eff,),
-      in_specs=[pl.BlockSpec((br_eff, features), lambda i: (i, 0))],
+      in_specs=in_specs,
       out_specs=(
           pl.BlockSpec((br_eff, features), lambda i: (i, 0)),
           pl.BlockSpec((br_eff, s_pad), lambda i: (i, 0)),
       ),
       compiler_params=compiler_params,
       cost_estimate=pl.CostEstimate(
-          flops=rows * features * 5,
+          flops=rows * features * flops_per_elem,
           bytes_accessed=bytes_accessed,
           transcendentals=0,
       ),
       interpret=interpret,
-      name=f"pallas_a2a_quantize_b{eff_block}",
-  )(x)
+      name=f"pallas_a2a_quantize_b{eff_block}{name_suffix}",
+  )(*call_args)
 
 
 def pallas_a2a_dequantize(
