@@ -4766,6 +4766,13 @@ class GrainDataset(BaseModel):
           "reuse in subsequent runs. Existing manifest files are kept unchanged and never overwritten."
       ),
   )
+  grain_startup_jitter_max_seconds: NonNegativeFloat = Field(
+      0.0,
+      description=(
+          "Max seconds of deterministic per-host delay before reading data shards, spreading multi-host startup "
+          "requests. 0 disables it; record order is unchanged."
+      ),
+  )
   grain_shuffle_buffer_size: int = Field(100, description="Shuffle buffer size when using Parquet or TFRecord.")
 
   @model_validator(mode="after")

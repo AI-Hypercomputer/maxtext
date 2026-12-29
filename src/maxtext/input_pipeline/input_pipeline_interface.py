@@ -123,6 +123,13 @@ def create_data_iterator(config: pyconfig.HyperParameters, mesh):
         mesh,
     )
   if _shards_arrayrecord_counting(config):
+    # Stagger loading hosts before shard counting starts; non-loading hosts do not touch storage.
+    if jax.process_index() in process_indices_train:
+      arrayrecord_utils.sleep_startup_jitter(
+          getattr(config, "grain_startup_jitter_max_seconds", 0.0),
+          getattr(config, "data_shuffle_seed", 0),
+          jax.process_index(),
+      )
     # Collectives: every process takes part, also the ones that get a PlaceHolderDataIterator. Both run before any
     # iterator is built, so that a loading process that fails to build one leaves no process waiting in them.
     write_manifest = config.grain_write_file_manifest

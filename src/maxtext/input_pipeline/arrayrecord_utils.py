@@ -19,6 +19,7 @@ from concurrent import futures
 import dataclasses
 import fnmatch
 import functools
+import hashlib
 import itertools
 import json
 import os
@@ -210,6 +211,22 @@ def clear_arrayrecord_metadata_cache() -> None:
   _ARRAYRECORD_RECORD_COUNTS.clear()
 
 
+def startup_jitter_seconds(max_seconds: float, seed: int, host_index: int) -> float:
+  """Returns a deterministic per-host delay in `[0, max_seconds)` derived from `seed` and `host_index`."""
+  if not max_seconds or max_seconds <= 0:
+    return 0.0
+  digest = hashlib.sha256(f"maxtext_grain_startup_jitter:{seed}:{host_index}".encode("utf-8")).digest()
+  return float(max_seconds) * int.from_bytes(digest[:8], "big") / 2**64
+
+
+def sleep_startup_jitter(max_seconds: float, seed: int, host_index: int) -> None:
+  """Sleeps a deterministic per-host delay to spread multi-host startup shard reads over time."""
+  delay = startup_jitter_seconds(max_seconds, seed, host_index)
+  if delay > 0:
+    max_logging.log(f"Grain startup jitter: host {host_index} sleeps {delay:.3f}s before reading data shards")
+    time.sleep(delay)
+
+
 class ColocatedArrayRecordDatasetLoader:
   """Resolves ArrayRecord `FileInstruction`s across colocated hosts."""
 
@@ -222,6 +239,8 @@ class ColocatedArrayRecordDatasetLoader:
       max_workers: int = 1,
       manifest_path: str | None = None,
       write_manifest: bool = False,
+      startup_jitter_max_seconds: float = 0.0,
+      startup_jitter_seed: int = 0,
   ):
     self._get_ds_fn = get_ds_fn
     self._data_file_pattern = data_file_pattern
@@ -230,6 +249,8 @@ class ColocatedArrayRecordDatasetLoader:
     self._max_workers = max_workers
     self._manifest_path = manifest_path or None
     self._write_manifest = bool(write_manifest)
+    self._startup_jitter_max_seconds = startup_jitter_max_seconds
+    self._startup_jitter_seed = startup_jitter_seed
     self._shard_index = -1
     self._needs_manifest_write = False
     self._files_per_pattern: dict[str, tuple[str, ...]] | None = None
@@ -253,6 +274,7 @@ class ColocatedArrayRecordDatasetLoader:
 
   def count_local_shards(self, shard_index: int, shard_count: int) -> tuple[int, int, int, list[int]]:
     """Lists pattern files locally and counts this host's shard slice."""
+    sleep_startup_jitter(self._startup_jitter_max_seconds, self._startup_jitter_seed, shard_index)
     self._shard_index = shard_index
     self._needs_manifest_write = False
     _, patterns, _ = parse_arrayrecord_patterns(self._data_file_pattern, self._mixture_config_path)

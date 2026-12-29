@@ -1428,6 +1428,9 @@ grain_eval_file_manifest_path: ''
 # When true and a configured manifest path does not exist yet, count shards normally and write the manifest from
 # loading host 0 for subsequent runs. If the manifest file already exists, it is kept as-is and not overwritten.
 grain_write_file_manifest: false
+# Max seconds of deterministic per-host delay (from data_shuffle_seed and host index) before reading data shards,
+# spreading simultaneous multi-host (re)starts. 0 disables it. Record order is unchanged.
+grain_startup_jitter_max_seconds: 0.0
 grain_shuffle_buffer_size: 100 # shuffle buffer when using sequential access formats such as Parquet, TFRecord.
 # Grain's ElasticIterator (ArrayRecord only): the data iterator checkpoint restores with another number of data-loading
 # hosts. With packing or a dataset mixture it is checkpointed per virtual data shard (grain_elastic_num_shards) and needs
