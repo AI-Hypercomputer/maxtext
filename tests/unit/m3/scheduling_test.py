@@ -122,6 +122,126 @@ class UniPCParityTest(unittest.TestCase):
               np.asarray(ours), theirs.numpy(), rtol=0, atol=2e-5, err_msg=f"solver_order={solver_order} step {i}"
           )
 
+  def test_sampling_loop_duplicate_int_timesteps(self):
+    """High shift/step counts repeat truncated int32 timesteps; history lookup must use `step_index`."""
+    num_steps = 101
+    for solver_order in (2, 3):
+      with self.subTest(solver_order=solver_order):
+        scheduler, state = FlaxUniPCMultistepScheduler.from_config(
+            WAN21_UNIPC_CONFIG, flow_shift=10.0, solver_order=solver_order
+        )
+        state = scheduler.set_timesteps(state, num_inference_steps=num_steps, shape=_SHAPE)
+        state = scheduler.set_begin_index(state, 0)
+        ref = _ref_unipc(flow_shift=10.0, solver_order=solver_order)
+        ref.set_timesteps(num_steps)
+        ref.set_begin_index(0)
+        self.assertEqual(int(state.timesteps[0]), int(state.timesteps[1]))
+
+        x0 = np.random.default_rng(7).standard_normal(_SHAPE).astype(np.float32)
+        ours, theirs = jnp.asarray(x0), torch.from_numpy(x0.copy())
+        for i in range(6):
+          t = np.asarray(state.timesteps)[i]
+          # Vary the model output by O(1) each step so `m_i - m_0` is not masked by `1 - sigma_t ~ 1e-3`.
+          step_offset = np.float32((-1) ** i)
+          ours_out = _fake_model(np.asarray(ours), float(t)) + step_offset
+          theirs_out = _fake_model(theirs.numpy(), float(t)) + step_offset
+          ours, state = scheduler.step(state, jnp.asarray(ours_out), t, ours).to_tuple()
+          theirs = ref.step(torch.from_numpy(theirs_out), ref.timesteps[i], theirs).prev_sample
+          self.assertTrue(np.all(np.isfinite(np.asarray(ours))), msg=f"solver_order={solver_order} step {i}")
+          np.testing.assert_allclose(
+              np.asarray(ours), theirs.numpy(), rtol=0, atol=2e-5, err_msg=f"solver_order={solver_order} step {i}"
+          )
+
+
+class UniPCScheduleTest(unittest.TestCase):
+  """Schedule invariants of `FlaxUniPCMultistepScheduler` that do not require torch."""
+
+  def test_duplicate_timesteps_index_distinct_sigmas(self):
+    shape = (1, 2, 1, 2, 2)
+    x0 = jnp.asarray(np.random.default_rng(4).standard_normal(shape).astype(np.float32))
+    scheduler, state = FlaxUniPCMultistepScheduler.from_config(WAN21_UNIPC_CONFIG, flow_shift=10.0, solver_order=3)
+    state = scheduler.set_timesteps(state, num_inference_steps=101, shape=shape)
+    self.assertEqual(int(state.timesteps[0]), int(state.timesteps[1]))
+    x = x0
+    for i in range(6):
+      t = state.timesteps[i]
+      x, state = scheduler.step(state, jnp.ones_like(x) * (0.2 * (i + 1)), t, x).to_tuple()
+      self.assertTrue(np.all(np.isfinite(np.asarray(x))), msg=f"step {i}")
+
+    # Perturbing only history sigma[1] (with timestep[0] == timestep[1]) right before step 2 tests predictor lookup,
+    # and right before step 3 tests corrector lookup (at step 3 predictor reads sigma[2], corrector reads sigma[1]).
+    for perturb_step, disable_corrector in ((2, [0, 1, 2]), (3, [])):
+      with self.subTest(perturb_step=perturb_step):
+        sched, st_a = FlaxUniPCMultistepScheduler.from_config(
+            WAN21_UNIPC_CONFIG, flow_shift=10.0, solver_order=2, disable_corrector=disable_corrector
+        )
+        st_a = sched.set_timesteps(st_a, num_inference_steps=101, shape=shape)
+        xa = x0
+        for i in range(perturb_step):
+          xa, st_a = sched.step(st_a, jnp.ones_like(x0) * (0.2 * (i + 1)), st_a.timesteps[i], xa).to_tuple()
+        st_b = st_a.replace(sigmas=st_a.sigmas.at[1].set(st_a.sigmas[1] - 0.0005))
+        out = jnp.ones_like(x0) * (0.2 * (perturb_step + 1))
+        ya, _ = sched.step(st_a, out, st_a.timesteps[perturb_step], xa).to_tuple()
+        yb, _ = sched.step(st_b, out, st_b.timesteps[perturb_step], xa).to_tuple()
+        self.assertFalse(np.allclose(np.asarray(ya), np.asarray(yb), atol=1e-7))
+
+  def test_repeated_set_timesteps_without_flow_sigmas(self):
+    scheduler = FlaxUniPCMultistepScheduler(use_flow_sigmas=False)
+    reused = scheduler.set_timesteps(scheduler.create_state(), num_inference_steps=20, shape=_SHAPE)
+    reused = scheduler.set_timesteps(reused, num_inference_steps=50, shape=_SHAPE)
+    fresh = scheduler.set_timesteps(scheduler.create_state(), num_inference_steps=50, shape=_SHAPE)
+    np.testing.assert_array_equal(np.asarray(reused.timesteps), np.asarray(fresh.timesteps))
+    np.testing.assert_array_equal(np.asarray(reused.sigmas), np.asarray(fresh.sigmas))
+
+  def test_add_noise_flow_and_vp_modes(self):
+    shape = (2, 2, 1, 2, 2)
+    rng = np.random.default_rng(5)
+    sample = jnp.asarray(rng.standard_normal(shape).astype(np.float32))
+    noise = jnp.asarray(rng.standard_normal(shape).astype(np.float32))
+
+    flow_sched, flow_state = FlaxUniPCMultistepScheduler.from_config(WAN21_UNIPC_CONFIG, flow_shift=3.0)
+    with self.assertRaisesRegex(ValueError, "set_timesteps"):
+      flow_sched.add_noise(flow_state, sample, noise, jnp.array([500, 200]))
+    flow_state = flow_sched.set_timesteps(flow_state, num_inference_steps=20, shape=shape)
+
+    jit_add_noise = jax.jit(flow_sched.add_noise)
+    ts = flow_state.timesteps[jnp.array([2, 10])]
+    expected_sigma = flow_state.sigmas[jnp.array([2, 10])].reshape((2, 1, 1, 1, 1))
+    expected_flow = np.asarray((1 - expected_sigma) * sample + expected_sigma * noise)
+    for fn in (flow_sched.add_noise, jit_add_noise):
+      np.testing.assert_allclose(np.asarray(fn(flow_state, sample, noise, ts)), expected_flow, rtol=0, atol=1e-6)
+    # begin_index / step_index override timestep lookup, matching diffusers.
+    with_begin = flow_sched.set_begin_index(flow_state, 5)
+    expected_begin = np.asarray((1 - flow_state.sigmas[5]) * sample + flow_state.sigmas[5] * noise)
+    for fn in (flow_sched.add_noise, jit_add_noise):
+      np.testing.assert_allclose(np.asarray(fn(with_begin, sample, noise, ts)), expected_begin, rtol=0, atol=1e-6)
+    with_step = with_begin.replace(step_index=7)
+    t0 = flow_state.timesteps[0]
+    expected_step = np.asarray((1 - flow_state.sigmas[7]) * sample + flow_state.sigmas[7] * noise)
+    for fn in (flow_sched.add_noise, jit_add_noise):
+      np.testing.assert_allclose(np.asarray(fn(with_step, sample, noise, t0)), expected_step, rtol=0, atol=1e-6)
+
+    # Preserves `original_samples.dtype` when `noise` has a wider dtype.
+    bf16_sample = sample.astype(jnp.bfloat16)
+    bf16_sigma = expected_sigma.astype(jnp.bfloat16)
+    bf16_ref = (1 - bf16_sigma) * bf16_sample + bf16_sigma * noise.astype(jnp.bfloat16)
+    bf16_expected = np.asarray(bf16_ref, dtype=np.float32)
+    for fn in (flow_sched.add_noise, jit_add_noise):
+      bf16_out = fn(flow_state, bf16_sample, noise, ts)
+      self.assertEqual(bf16_out.dtype, jnp.bfloat16)
+      np.testing.assert_allclose(np.asarray(bf16_out, dtype=np.float32), bf16_expected, rtol=1e-2, atol=1e-2)
+
+    vp_sched = FlaxUniPCMultistepScheduler(use_flow_sigmas=False)
+    vp_state = vp_sched.create_state()
+    vp_ts = jnp.array([10, 500])
+    ab = vp_state.common.alphas_cumprod[vp_ts].reshape((2, 1, 1, 1, 1))
+    np.testing.assert_allclose(
+        np.asarray(vp_sched.add_noise(vp_state, sample, noise, vp_ts)),
+        np.asarray(jnp.sqrt(ab) * sample + jnp.sqrt(1 - ab) * noise),
+        rtol=0,
+        atol=1e-6,
+    )
+
 
 @unittest.skipIf(torch is None, "needs torch (diffusers reference schedulers)")
 class FlowMatchParityTest(unittest.TestCase):
