@@ -124,6 +124,39 @@ class ParamSaveDtypeTest(unittest.TestCase):
       self.assertEqual(_param_save_dtype(key, "bfloat16", "qwen3-30b-a3b"), "bfloat16")
       self.assertEqual(_param_save_dtype(key, "bfloat16"), "bfloat16")
 
+    ds4_models = ("deepseek4-tiny", "deepseek4-284b", "deepseek4-1600b")
+    ds4_fp32_keys = (
+        "params-decoder-layers_0-mhc_attention-pre_alpha",
+        "params-decoder-layers_0-mhc_attention-pre_beta",
+        "params-decoder-layers_0-mhc_attention-pre_alpha_scale",
+        "params-decoder-layers_0-mhc_attention-post_alpha",
+        "params-decoder-layers_0-mhc_attention-post_beta",
+        "params-decoder-layers_0-mhc_attention-post_alpha_scale",
+        "params-decoder-layers_0-mhc_attention-res_alpha",
+        "params-decoder-layers_0-mhc_attention-res_beta",
+        "params-decoder-layers_0-mhc_attention-res_alpha_scale",
+        "params-decoder-layers_0-mhc_mlp-pre_alpha",
+        "params-decoder-layers_0-mhc_mlp-pre_beta",
+        "params-decoder-layers_0-mhc_mlp-pre_alpha_scale",
+        "params-decoder-layers_0-mhc_mlp-post_alpha",
+        "params-decoder-layers_0-mhc_mlp-post_beta",
+        "params-decoder-layers_0-mhc_mlp-post_alpha_scale",
+        "params-decoder-layers_0-mhc_mlp-res_alpha",
+        "params-decoder-layers_0-mhc_mlp-res_beta",
+        "params-decoder-layers_0-mhc_mlp-res_alpha_scale",
+        "params-decoder-layers_2-self_attention-csa_compressor-position_bias",
+        "params-decoder-layers_2-self_attention-csa_compressor-indexer-position_bias",
+        "params-decoder-layers_3-self_attention-hca_compressor-position_bias",
+    )
+    for key in ds4_fp32_keys:
+      for model_name in ds4_models:
+        self.assertEqual(_param_save_dtype(key, "bfloat16", model_name), "float32", (model_name, key))
+      self.assertEqual(_param_save_dtype(key, "bfloat16", "qwen3-30b-a3b"), "bfloat16", key)
+      self.assertEqual(_param_save_dtype(key, "bfloat16"), "bfloat16", key)
+    regular_key = "params-decoder-layers_0-self_attention-wq_a-kernel"
+    for model_name in ds4_models:
+      self.assertEqual(_param_save_dtype(regular_key, "bfloat16", model_name), "bfloat16", model_name)
+
   def test_process_maxtext_param_preserves_full_precision_keys(self):
     arr = np.array([1.1234567, -0.9876543], dtype=np.float32)
     gate_key = "params-decoder-layers_0-post_attention_residual_gate-gate"
@@ -230,6 +263,25 @@ class DeepSeekDequantizeTest(unittest.TestCase):
         "layers.3.ffn.gate.bias": torch.tensor([47.3456789, 16.06], dtype=torch.float32),
         "layers.0.ffn.gate.tid2eid": torch.tensor([[255, 257], [259, 383]], dtype=torch.int64),
     }
+    ds4_fp32_hf_keys = (
+        "layers.0.hc_attn_fn",
+        "layers.0.hc_attn_base",
+        "layers.0.hc_attn_scale",
+        "layers.0.hc_ffn_fn",
+        "layers.0.hc_ffn_base",
+        "layers.0.hc_ffn_scale",
+        "hc_head_fn",
+        "hc_head_base",
+        "hc_head_scale",
+        "mtp.0.hc_head_fn",
+        "mtp.0.hc_head_base",
+        "mtp.0.hc_head_scale",
+        "layers.0.attn.attn_sink",
+        "layers.2.attn.compressor.ape",
+        "layers.2.attn.indexer.compressor.ape",
+    )
+    for key in ds4_fp32_hf_keys:
+      tensors[key] = torch.tensor([1.1234567, -0.9876543], dtype=torch.float32)
     with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
       save_file(tensors, os.path.join(src, "model-00001.safetensors"))
       with open(os.path.join(src, "model.safetensors.index.json"), "w", encoding="utf8") as f:
@@ -244,6 +296,9 @@ class DeepSeekDequantizeTest(unittest.TestCase):
     self.assertEqual(out["layers.0.attention_norm.weight"].dtype, torch.bfloat16)
     self.assertTrue(torch.equal(out["layers.3.ffn.gate.bias"], tensors["layers.3.ffn.gate.bias"]))
     self.assertTrue(torch.equal(out["layers.0.ffn.gate.tid2eid"], tensors["layers.0.ffn.gate.tid2eid"]))
+    for key in ds4_fp32_hf_keys:
+      self.assertEqual(out[key].dtype, torch.float32, key)
+      self.assertTrue(torch.equal(out[key], tensors[key]), key)
 
 
 class ExtractConversionArgsTest(unittest.TestCase):
