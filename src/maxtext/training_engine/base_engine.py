@@ -31,7 +31,7 @@ Defines the three-class training engine hierarchy:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 import contextlib
 import dataclasses
 import functools
@@ -44,6 +44,7 @@ import jax
 import jax.numpy as jnp
 from maxtext.common import train_state_nnx
 from maxtext.m3.infra import offload as m3_offload
+from maxtext.training_engine import checkpointing
 from maxtext.training_engine import engine_kernels
 from maxtext.training_engine import engine_sharding
 from maxtext.training_engine import engine_types
@@ -72,6 +73,7 @@ class BaseTrainingEngine:
     self._model: Any = None
     self._optimizer: Any = None
     self._state: train_state_nnx.TrainStateNNX | None = None
+    self._checkpoint_manager: Any = None
     self._train_step: int = 0
     self._total_micro_steps: int = 0
     self._micro_step_count: int = 0
@@ -818,34 +820,203 @@ class BaseTrainingEngine:
     return treedef.unflatten([next(cast) if is_uncast else g for g, is_uncast in zip(leaves, uncast)])
 
   # ---------------------------------------------------------------------------
+  # Step lifecycle hooks (overridden by subclasses for throttling/metrics/profiling)
+  # ---------------------------------------------------------------------------
+
+  @contextlib.contextmanager
+  def _step_trace(self, name: str, *, control_profile: bool = False) -> Iterator[None]:
+    """Scopes a step in a JAX profiler trace annotation (subclasses may add profiler controls)."""
+    del control_profile
+    with jax.profiler.StepTraceAnnotation(name, step_num=self.train_step):
+      yield
+
+  def _wait_for_next(self) -> None:
+    """Hook called before dispatching a compiled computation to bound inflight work."""
+
+  def _wait_for_all(self) -> None:
+    """Hook called before eval/checkpoint boundaries to drain inflight work."""
+
+  def _on_step_result(self, loss: Any, aux: Any, *, is_eval: bool = False) -> None:
+    """Hook called after `fwd_bwd` or `eval_step` with its normalized loss and aux outputs."""
+    del loss, aux, is_eval
+
+  def _on_update_result(self, state: Any, grad_norm: Any, is_skipped: Any) -> None:
+    """Hook called after `update()` publishes the new state, before `train_step` increments."""
+    del state, grad_norm, is_skipped
+
+  def _on_eval_exit(self) -> None:
+    """Hook called on `eval_context()` exit to flush any buffered eval metrics."""
+
+  def _on_fwd_only_result(self, out: Any) -> None:
+    """Hook called after `fwd_only()` dispatches its computation."""
+    del out
+
+  def _on_checkpoint_restored(self) -> None:
+    """Hook called after `restore_checkpoint()` restores a step boundary."""
+
+  # ---------------------------------------------------------------------------
   # Step execution
   # ---------------------------------------------------------------------------
 
   def fwd_bwd(self, payload: Any) -> jax.Array:
-    """Executes one forward/backward micro-step and accumulates gradients without applying an update."""
-    raise NotImplementedError
+    """Executes a micro-batch forward-backward pass and accumulates gradients.
+
+    Args:
+      payload: Packed micro-batch training input.
+
+    Returns:
+      An un-donated scalar on-device array tracking completion of this pass.
+    """
+    with self._step_trace("fwd_bwd", control_profile=True):
+      model = self._live_model()
+      batch = self._prepare_batch(payload)
+      dynamic_batch, static_batch = engine_kernels.split_static_and_dynamic(batch)
+
+      # Wait for previous computations to finish before dispatching the next one to TPU.
+      self._wait_for_next()
+
+      signature = engine_kernels.batch_signature(dynamic_batch, static_batch)
+      if not self._compiled or engine_kernels.needs_recompile(signature, self._compiled_signature):
+        self._compile_for_batch(dynamic_batch, static_batch)
+
+      # Read cached pure state after any compile so it reflects the settled/split graph.
+      params, rest = self._read_model_pure(model)
+      with self._sharding_ctx():
+        inputs = self._align_batch_inputs(dynamic_batch)
+        loss, aux, new_rest, grads, denominator = self._compiled_fwd_bwd(params, rest, inputs)
+        if self._accumulated_grads is None:
+          acc_grads, acc_denom = self._start_running_sum(grads), denominator
+        else:
+          acc_grads, acc_denom = self._compiled_accumulate(
+              self._accumulated_grads, self._accumulated_denominator, grads, denominator
+          )
+      nnx.update(model, new_rest)
+      self._publish_model_rest(new_rest)
+
+      self._on_step_result(loss, aux)
+
+      self._cached_losses.append(loss)
+      self._accumulated_grads = acc_grads
+      self._accumulated_denominator = acc_denom
+      self._micro_step_count += 1
+      self._total_micro_steps += 1
+      return loss.unreduced_sum if engine_types.is_weighted_metric(loss) else loss
 
   def update(self) -> int:
-    """Applies the accumulated gradients as a single optimizer step and returns the new `train_step`."""
-    raise NotImplementedError
+    """Applies accumulated gradients to update NNX model weights in HBM.
+
+    Returns:
+      The train step count after this update. Unchanged when there is nothing to apply.
+    """
+    with self._step_trace("update"):
+      if self._accumulated_grads is None:
+        return self.train_step
+
+      # Wait for previous computations to finish before dispatching the update step to TPU.
+      self._wait_for_next()
+
+      state = self.state
+      state_pure = self._read_state_pure()
+
+      # `_update_kernel` reads `mean_loss` only under `skip_step_on_spikes`, so skip reducing
+      # cached losses otherwise to avoid host-device syncs.
+      if not self._config.skip_step_on_spikes:
+        mean_loss = None
+      elif self._cached_losses:
+        loss_values = [l.compute() if engine_types.is_weighted_metric(l) else l for l in self._cached_losses]
+        mean_loss = jnp.mean(jnp.stack(loss_values)) if len(loss_values) > 1 else loss_values[0]
+      else:
+        mean_loss = jnp.array(0.0)
+      # `state_pure` is donated, so keep this call and `nnx.update(state, ...)` adjacent.
+      with self._sharding_ctx():
+        new_state_pure, grad_norm, is_skipped = self._compiled_update(
+            state_pure, self._accumulated_grads, self._accumulated_denominator, mean_loss
+        )
+      nnx.update(state, new_state_pure)
+      self._publish_state(new_state_pure)
+
+      self._on_update_result(state, grad_norm, is_skipped)
+
+      self.reset_accumulation()
+      self._train_step += 1
+
+      return self.train_step
 
   @contextlib.contextmanager
   def eval_context(self) -> Iterator[None]:
-    """Context manager scoping evaluation steps without mutating training accumulation state."""
-    raise NotImplementedError
-    yield  # pylint: disable=unreachable  # pragma: no cover
+    """Brackets a sequence of `eval_step` calls and flushes eval metrics on exit."""
+    logging.info("Running evaluation on train step %d.", self.train_step)
+    # Drain the training queue so that eval metrics are logged after all training metrics for this step.
+    self._wait_for_all()
+    try:
+      yield
+    finally:
+      self._on_eval_exit()
 
   def eval_step(self, payload: Any) -> None:
-    """Runs one evaluation forward pass on `payload` without mutating parameters or gradient buffers."""
-    raise NotImplementedError
+    """Prepares inputs, runs one evaluation forward pass, and forwards eval outputs."""
+    model = self._live_model()
+    self._wait_for_next()
+
+    batch = self._prepare_batch(payload)
+    dynamic_batch, static_batch = engine_kernels.split_static_and_dynamic(batch)
+    signature = engine_kernels.batch_signature(dynamic_batch, static_batch)
+    if self._compiled_eval is None or engine_kernels.needs_recompile(signature, self._compiled_eval_signature):
+      self._compile_eval_for_batch(dynamic_batch, static_batch)
+    params, rest = self._read_model_pure(model)
+    with self._sharding_ctx():
+      loss, aux = self._compiled_eval(params, rest, self._align_batch_inputs(dynamic_batch))
+
+    self._on_step_result(loss, aux, is_eval=True)
 
   def fwd_only(self, payload: Any) -> Any:
-    """Runs the callback registered via `with_fwd_only_fn` on a read-only eval-mode model copy."""
-    raise NotImplementedError
+    """Read-only: runs the registered `with_fwd_only_fn` callback on `payload`.
+
+    Strips host `metadata` from `payload`, shards array leaves onto the engine's data
+    axis (replicating rank-0 and empty arrays), and executes the callback inside
+    `jax.jit(..., donate_argnums=())` on a read-only `eval()`-mode model copy without
+    touching gradients, accumulators, or metrics.
+
+    Args:
+      payload: Input payload to prepare and shard.
+
+    Returns:
+      The pytree of arrays returned by the callback.
+
+    Raises:
+      ValueError: If `with_fwd_only_fn` has not been called.
+      TypeError: If the engine's model is not an NNX module.
+    """
+    if self._fwd_only_fn is None:
+      raise ValueError(f"{type(self).__name__}.fwd_only needs a callback: call with_fwd_only_fn() first.")
+    model = self._live_model()
+    payload = engine_kernels.strip_metadata(payload)
+    signature = engine_kernels.batch_signature(payload, {})
+
+    self._wait_for_next()
+
+    with self._sharding_ctx():
+      if self._compiled_fwd_only is None or engine_kernels.needs_recompile(signature, self._compiled_fwd_only_signature):
+        self._compile_fwd_only_for_batch(model, payload, signature)
+      assert self._compiled_fwd_only is not None
+      params, rest = self._read_model_pure(model)
+      out = self._compiled_fwd_only(self._model_graphdef, params, rest, payload)
+
+    self._on_fwd_only_result(out)
+    return out
 
   # ---------------------------------------------------------------------------
   # Checkpointing & lifecycle
   # ---------------------------------------------------------------------------
+
+  def _require_checkpoint_manager(self) -> Any:
+    """Returns `_checkpoint_manager`, raising if checkpointing is enabled without one."""
+    if self._checkpoint_manager is None:
+      raise RuntimeError(
+          f"{type(self).__name__} has checkpointing enabled ({self._checkpoint_dir()!r}) "
+          "but no CheckpointManager is configured."
+      )
+    return self._checkpoint_manager
 
   def save_checkpoint(
       self,
@@ -854,13 +1025,122 @@ class BaseTrainingEngine:
       step: int | None = None,
       force: bool = False,
   ) -> None:
-    """Saves a checkpoint at a step boundary (`micro_step_count == 0`)."""
-    raise NotImplementedError
+    """Saves a checkpoint at a step boundary via Orbax.
+
+    Args:
+      metadata: Optional checkpoint metadata payload.
+      step: Step to save under. Defaults to `metadata["step"]`, then to the current step.
+      force: Save even if Orbax's save-interval policy would skip this step.
+
+    Raises:
+      ValueError: If called mid-step, with micro-batches accumulated that `update()` has not
+        applied yet. Checkpoints are taken between optimizer steps only.
+      RuntimeError: If checkpointing is enabled in config without a configured checkpoint manager.
+    """
+    with jax.profiler.TraceAnnotation("save_checkpoint"):
+      if self._micro_step_count > 0:
+        raise ValueError(
+            f"Mid-step checkpointing is not supported; micro_step_count must be 0, got {self._micro_step_count}."
+        )
+      if not self._checkpoint_dir():
+        logging.info("Checkpointing is disabled in config; skipping save_checkpoint.")
+        return
+      checkpoint_manager = self._require_checkpoint_manager()
+
+      if step is None and isinstance(metadata, Mapping):
+        step = metadata.get("step")
+      if step is None:
+        step = self.train_step
+      if not checkpoint_manager.should_save(step, force=force):
+        return
+
+      # Drain all inflight computations and log pending metrics before checkpointing.
+      self._wait_for_all()
+      if not self._compiled:
+        self._settle_state()
+
+      logging.info("Saving checkpoint at step %d.", step)
+
+      custom_metadata = {}
+      # Metadata from the caller is a black box: stored as given, so falsy values such as
+      # `{}` or `0` round-trip too.
+      if metadata is not None:
+        custom_metadata["additional_metadata"] = metadata
+
+      ckpt_saved = checkpoint_manager.save_checkpoint(
+          step=step,
+          checkpoint_state=checkpointing.CheckpointState(model=self.model, optimizer=self.optimizer),
+          custom_metadata=custom_metadata,
+          force=True,
+      )
+      if ckpt_saved:
+        logging.info("Checkpoint saved at step %d.", step)
 
   def restore_checkpoint(self, *, step: int | None = None) -> Any:
-    """Restores a checkpoint and returns its stored metadata, or None if unavailable."""
-    raise NotImplementedError
+    """Restores a checkpoint via Orbax and returns its metadata.
+
+    Args:
+      step: Checkpoint step to restore. If None, restores the latest checkpoint.
+
+    Returns:
+      The metadata PyTree of the restored checkpoint, or `{"step": restored_step}` if saved
+      without custom metadata, or None if checkpointing is disabled or there is no checkpoint
+      to restore.
+
+    Raises:
+      RuntimeError: If checkpointing is enabled in config without a configured checkpoint manager.
+    """
+    if not self._checkpoint_dir():
+      return None
+    checkpoint_manager = self._require_checkpoint_manager()
+    # Finalize any in-flight async save before resolving latest step or reading disk.
+    checkpoint_manager.wait_until_finished()
+    if step is None:
+      step = checkpoint_manager.get_latest_step()
+    if step is None:
+      return None
+
+    # Drain in-flight device computations before mutating model and optimizer in place.
+    self._wait_for_all()
+    # Settle the state before restoring so Orbax sees target mesh/Zero-1/host-offload shardings.
+    self._settle_state()
+    restored_step, restored_metadata = checkpoint_manager.restore_checkpoint(
+        checkpoint_state=checkpointing.CheckpointState(model=self.model, optimizer=self.optimizer),
+        step=step,
+        wait_for_pending_save=False,
+    )
+    if restored_step is None:
+      return None
+
+    logging.info("Checkpoint restored from step %d.", restored_step)
+    # Re-settle restored arrays and refresh the pure-state cache if compiled.
+    self._invalidate_pure_state()
+    self._compiled_fwd_only = None
+    self._compiled_fwd_only_signature = None
+    self._settle_state()
+    if self._compiled:
+      self._refresh_pure_state()
+    self._train_step = restored_step
+    # Whatever this engine accumulated before the restore belongs to a different run: the
+    # checkpoint is at a step boundary, so the restored step starts with nothing accumulated.
+    self._on_checkpoint_restored()
+    self.reset_accumulation()
+    if restored_metadata and "additional_metadata" in restored_metadata:
+      return restored_metadata["additional_metadata"]
+    return {"step": restored_step}
 
   def close(self) -> None:
-    """Flushes pending work and releases resources owned by this engine."""
-    raise NotImplementedError
+    """Writes a final checkpoint if configured and closes the checkpoint manager."""
+    if self._checkpoint_dir():
+      checkpoint_manager = self._require_checkpoint_manager()
+      try:
+        if self._config.save_checkpoint_on_completion:
+          if self._micro_step_count > 0:
+            # Checkpoints are taken between optimizer steps only; the partial step is lost.
+            logging.warning(
+                "Closing mid-step (micro_step_count=%d); skipping the final checkpoint.", self._micro_step_count
+            )
+          else:
+            self.save_checkpoint(metadata={"step": self.train_step}, force=True)
+      finally:
+        checkpoint_manager.close()

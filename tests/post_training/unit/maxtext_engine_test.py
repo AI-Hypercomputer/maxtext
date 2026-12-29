@@ -353,6 +353,13 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
         "with_fwd_only_fn",
         "compile",
         "compile_kernels",
+        "fwd_bwd",
+        "update",
+        "eval_context",
+        "eval_step",
+        "fwd_only",
+        "save_checkpoint",
+        "restore_checkpoint",
     }
     writable_base_props = {"model", "optimizer", "state", "train_step"}
     for parent_cls in (base_engine.BaseTrainingEngine, rl_engine.RLTrainingEngine):
@@ -2646,10 +2653,10 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     np.testing.assert_allclose(t._accumulated_grads["weights"], jnp.array([8.0, 8.0]), rtol=1e-5)
 
   def test_strip_metadata(self):
-    """`_strip_metadata` clears dataclass `metadata` fields and leaves plain dicts untouched."""
+    """`strip_metadata` clears dataclass `metadata` fields and leaves plain dicts untouched."""
     plain_batch = {"inputs": np.zeros((2, 4), dtype=np.int32)}
-    self.assertIs(maxtext_engine._strip_metadata(plain_batch), plain_batch)
-    self.assertEqual(maxtext_engine._strip_metadata(DummyPayload(metadata={"tag": object()})).metadata, {})
+    self.assertIs(engine_kernels.strip_metadata(plain_batch), plain_batch)
+    self.assertEqual(engine_kernels.strip_metadata(DummyPayload(metadata={"tag": object()})).metadata, {})
 
   def test_compile_expands_routed_experts_placeholder_from_config(self):
     """`compile()` expands and encodes `(B, S, 0, 0)` `routed_experts` placeholders.
@@ -3435,7 +3442,7 @@ for mod in (
         self.mock_config.mesh_axes,
     )
 
-    class _StandaloneBaseEngine(base_engine.BaseTrainingEngine):
+    class _StandaloneBaseEngine(base_engine.BaseTrainingEngine):  # pylint: disable=abstract-method
       """Minimal concrete BaseTrainingEngine subclass without RL overrides."""
 
       def __init__(self, config, engine_mesh):
@@ -3485,6 +3492,98 @@ for mod in (
     self.assertIsNotNone(engine._compiled_fwd_bwd)
     self.assertIsNotNone(engine._compiled_accumulate)
     self.assertIsNotNone(engine._compiled_update)
+
+  def test_base_training_engine_standalone_execution_and_checkpointing(self):
+    """BaseTrainingEngine executes steps, eval, fwd_only, checkpointing, and close standalone."""
+    mesh = jax.sharding.Mesh(
+        maxtext_utils.create_device_mesh(self.mock_config),
+        self.mock_config.mesh_axes,
+    )
+
+    class _StandaloneBaseEngine(base_engine.BaseTrainingEngine):  # pylint: disable=abstract-method
+      """Minimal concrete BaseTrainingEngine subclass using all default hooks."""
+
+      def __init__(self, config, engine_mesh, checkpoint_manager=None):
+        super().__init__(config, mesh=engine_mesh)
+        self._model = DummyNNXModel()
+        self._optimizer = self._build_optimizer(optax.sgd(0.1))
+        self._checkpoint_manager = checkpoint_manager
+
+    def _loss_fn(model, config, data, dropout_rng, params, is_train=True):
+      del config, dropout_rng, params, is_train
+      return (
+          engine_types.WeightedMetric(
+              unreduced_sum=jnp.sum(model.weights[...] * data["inputs"]),
+              denominator=jnp.array(2.0),
+          ),
+          {"aux_val": jnp.array(1.0)},
+      )
+
+    engine = _StandaloneBaseEngine(self.mock_config, mesh)
+    engine.with_loss_fn(_loss_fn)
+    engine.with_fwd_only_fn(lambda model, data: jnp.sum(model.weights[...] * data["inputs"]))
+
+    batch = {"inputs": jnp.ones((2, 2)), "targets": jnp.ones((2, 2))}
+    initial_weights = np.array(engine.model.weights[...])
+
+    # Training step updates weights and advances train_step.
+    loss_sum = engine.fwd_bwd(batch)
+    self.assertEqual(engine.micro_step_count, 1)
+    self.assertTrue(np.isfinite(float(loss_sum)))
+    new_step = engine.update()
+    self.assertEqual(new_step, 1)
+    self.assertEqual(engine.train_step, 1)
+    self.assertEqual(engine.micro_step_count, 0)
+    updated_weights = np.array(engine.model.weights[...])
+    self.assertFalse(np.allclose(updated_weights, initial_weights))
+
+    # Eval and fwd_only execute cleanly without mutating weights or train_step.
+    with engine.eval_context():
+      engine.eval_step(batch)
+    np.testing.assert_allclose(np.array(engine.model.weights[...]), updated_weights)
+    self.assertEqual(engine.train_step, 1)
+
+    fwd_out = engine.fwd_only(batch)
+    np.testing.assert_allclose(float(fwd_out), float(np.sum(updated_weights * np.ones((2, 2)))), rtol=1e-5)
+    np.testing.assert_allclose(np.array(engine.model.weights[...]), updated_weights)
+
+    # Checkpointing disabled in config: save/restore/close are safe no-ops.
+    engine.save_checkpoint(metadata={"tag": "noop"})
+    self.assertIsNone(engine.restore_checkpoint())
+    engine.close()
+
+    # Checkpointing enabled in config without a CheckpointManager fails fast with RuntimeError.
+    ckpt_cfg = self.setup_config(enable_checkpointing=True, save_checkpoint_on_completion=True)
+    unconfigured = _StandaloneBaseEngine(ckpt_cfg, mesh, checkpoint_manager=None)
+    with self.assertRaisesRegex(RuntimeError, "no CheckpointManager is configured"):
+      unconfigured.save_checkpoint()
+    with self.assertRaisesRegex(RuntimeError, "no CheckpointManager is configured"):
+      unconfigured.restore_checkpoint()
+    with self.assertRaisesRegex(RuntimeError, "no CheckpointManager is configured"):
+      unconfigured.close()
+
+    # Checkpointing enabled with a manager: save, restore, and close delegate cleanly.
+    mock_mgr = mock.MagicMock()
+    mock_mgr.should_save.return_value = True
+    mock_mgr.save_checkpoint.return_value = True
+    mock_mgr.get_latest_step.return_value = 7
+    mock_mgr.restore_checkpoint.return_value = (7, {"additional_metadata": {"tag": "restored"}})
+    ckpt_engine = _StandaloneBaseEngine(ckpt_cfg, mesh, checkpoint_manager=mock_mgr)
+    ckpt_engine.save_checkpoint(metadata={"tag": "saved"})
+    mock_mgr.save_checkpoint.assert_called_once()
+    save_kwargs = mock_mgr.save_checkpoint.call_args.kwargs
+    self.assertEqual(save_kwargs["step"], 0)
+    self.assertEqual(save_kwargs["custom_metadata"], {"additional_metadata": {"tag": "saved"}})
+
+    restored_meta = ckpt_engine.restore_checkpoint()
+    self.assertEqual(restored_meta, {"tag": "restored"})
+    self.assertEqual(ckpt_engine.train_step, 7)
+    mock_mgr.wait_until_finished.assert_called_once()
+    self.assertFalse(mock_mgr.restore_checkpoint.call_args.kwargs["wait_for_pending_save"])
+
+    ckpt_engine.close()
+    self.assertEqual(mock_mgr.save_checkpoint.call_count, 2)
+    mock_mgr.close.assert_called_once()
 
   def test_engine_kernels_apply_gradient_clipping_skips_fp8_overwrite_with_gradient(self):
     """engine_kernels.apply_gradient_clipping leaves _overwrite_with_gradient FP8 stats unclipped."""

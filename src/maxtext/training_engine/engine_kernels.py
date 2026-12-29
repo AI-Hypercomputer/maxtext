@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+import dataclasses
 import functools
 from typing import Any
 
@@ -31,6 +32,13 @@ import numpy as np
 import optax
 
 _OVERWRITE_WITH_GRADIENT = "_overwrite_with_gradient"
+
+
+def strip_metadata(payload: Any) -> Any:
+  """Returns `payload` with any dataclass `metadata` field cleared to `{}`."""
+  if dataclasses.is_dataclass(payload) and "metadata" in payload.__dataclass_fields__:
+    return dataclasses.replace(payload, metadata={})
+  return payload
 
 
 def is_jax_dynamic(value: Any) -> bool:

@@ -20,11 +20,10 @@ the MaxRL AbstractTrainer interface without running an outer loop.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 import contextlib
 import dataclasses
 import enum
-import functools
 import time
 from typing import Any, Optional
 
@@ -73,13 +72,6 @@ KERNEL_NAMES = engine_types.KERNEL_NAMES
 _split_static_and_dynamic = engine_kernels.split_static_and_dynamic
 
 
-def _strip_metadata(payload: Any) -> Any:
-  """Returns `payload` with any dataclass `metadata` field cleared to `{}`."""
-  if dataclasses.is_dataclass(payload) and "metadata" in payload.__dataclass_fields__:
-    return dataclasses.replace(payload, metadata={})
-  return payload
-
-
 def _normalize_loss_output(out: Any, has_aux: bool) -> sft_utils.LossOutput:
   """Normalizes whatever a loss function returned into `tunix.sft.utils.LossOutput`."""
   return engine_kernels.normalize_loss_output(
@@ -88,61 +80,6 @@ def _normalize_loss_output(out: Any, has_aux: bool) -> sft_utils.LossOutput:
       loss_output_cls=sft_utils.LossOutput,
       weighted_metric_cls=sft_utils.WeightedMetric,
   )
-
-
-def _profiled_step(name: str, control_profile: bool = False) -> Callable[..., Any]:
-  """Decorator factory to instrument an instance method with a trace and profiler controls.
-
-  Args:
-      name: The label used for the `jax.profiler.StepTraceAnnotation`.
-      control_profile: If True, calls `self._profiler.maybe_activate` and `self._profiler.maybe_deactivate`
-          to activate and deactivate the profiling.
-
-  Returns:
-      A decorator that wraps an instance method to inject profiling and trace annotations.
-  """
-
-  # pylint: disable=protected-access
-  def decorator(method: Callable[..., Any]) -> Callable[..., Any]:
-    @functools.wraps(method)
-    def wrapper(self, *args: Any, **kwargs: Any) -> Any:
-      step_to_profile = self.total_micro_steps
-      current_micro_step_count = self.micro_step_count
-      if control_profile:
-        self._profiler.maybe_activate(
-            step_to_profile,
-            current_micro_step_count,
-            self.train_step,
-            blocking_object=self.state,
-        )
-      with jax.profiler.StepTraceAnnotation(name, step_num=self.train_step):
-        result = method(self, *args, **kwargs)
-      if control_profile:
-        self._profiler.maybe_deactivate(
-            step_to_profile,
-            current_micro_step_count,
-            self.train_step,
-            blocking_object=self.state,
-        )
-      return result
-
-    return wrapper
-
-  return decorator
-
-
-def _traced(name: str) -> Callable[..., Any]:
-  """Decorator factory that wraps an instance method in `jax.profiler.TraceAnnotation(name)`."""
-
-  def decorator(method: Callable[..., Any]) -> Callable[..., Any]:
-    @functools.wraps(method)
-    def wrapper(self, *args: Any, **kwargs: Any) -> Any:
-      with jax.profiler.TraceAnnotation(name):
-        return method(self, *args, **kwargs)
-
-    return wrapper
-
-  return decorator
 
 
 class _StepTimer:
@@ -512,107 +449,60 @@ class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):  # pylint: disable=abst
   def _prepare_batch(self, payload: Any) -> Any:
     """Maps a payload to the inputs the loss function is called with."""
     if self._gen_model_input_fn is not None:
-      return self._gen_model_input_fn(_strip_metadata(payload))
+      return self._gen_model_input_fn(engine_kernels.strip_metadata(payload))
     return super()._prepare_batch(payload)
 
-  @_profiled_step("fwd_bwd", control_profile=True)
-  def fwd_bwd(self, payload: datatypes.TrainerPayload) -> jax.Array:
-    """Executes a micro-batch forward-backward pass and accumulates gradients.
+  @contextlib.contextmanager
+  def _step_trace(self, name: str, *, control_profile: bool = False) -> Iterator[None]:
+    """Activates `MicroStepProfiler` around traced steps when `control_profile` is True."""
+    step_to_profile = self.total_micro_steps
+    current_micro_step_count = self.micro_step_count
+    if control_profile:
+      self._profiler.maybe_activate(
+          step_to_profile,
+          current_micro_step_count,
+          self.train_step,
+          blocking_object=self.state,
+      )
+    with super()._step_trace(name):
+      yield
+    if control_profile:
+      self._profiler.maybe_deactivate(
+          step_to_profile,
+          current_micro_step_count,
+          self.train_step,
+          blocking_object=self.state,
+      )
 
-    Args:
-      payload: Packed micro-batch training input.
-
-    Returns:
-      An un-donated scalar on-device array tracking completion of this pass.
-    """
-    model = self._live_model()
-    batch = self._prepare_batch(payload)
-    dynamic_batch, static_batch = engine_kernels.split_static_and_dynamic(batch)
-
-    # Wait for previous computations to finish before dispatching the next one to TPU.
+  def _wait_for_next(self) -> None:
+    """Blocks until the inflight throttler allows the next step dispatch."""
     self._throttler.wait_for_next()
 
-    signature = engine_kernels.batch_signature(dynamic_batch, static_batch)
-    if not self._compiled or engine_kernels.needs_recompile(signature, self._compiled_signature):
-      self._compile_for_batch(dynamic_batch, static_batch)
+  def _wait_for_all(self) -> None:
+    """Drains all inflight computations on the throttler."""
+    self._throttler.wait_for_all()
 
-    # Read cached pure state after any compile so it reflects the settled/split graph.
-    params, rest = self._read_model_pure(model)
-    with self._sharding_ctx():
-      inputs = self._align_batch_inputs(dynamic_batch)
-      loss, aux, new_rest, grads, denominator = self._compiled_fwd_bwd(params, rest, inputs)
-      # `_accumulated_grads` and `_accumulated_denominator` are initialized in `BaseTrainingEngine.__init__`.
-      # pylint: disable=access-member-before-definition
-      if self._accumulated_grads is None:
-        acc_grads, acc_denom = self._start_running_sum(grads), denominator
-      else:
-        acc_grads, acc_denom = self._compiled_accumulate(
-            self._accumulated_grads, self._accumulated_denominator, grads, denominator
-        )
-      # pylint: enable=access-member-before-definition
-    nnx.update(model, new_rest)
-    self._publish_model_rest(new_rest)
-
-    # Metrics are buffered locally and emitted after the corresponding `update()`.
+  def _on_step_result(self, loss: Any, aux: Any, *, is_eval: bool = False) -> None:
+    """Tracks step completion on the throttler and buffers loss and auxiliary metrics."""
+    mode = metrics_module.Mode.EVAL if is_eval else metrics_module.Mode.TRAIN
     self._throttler.add_computation(computation=loss, metrics=None)
-
     if engine_types.is_weighted_metric(loss):
-      self.record_metrics("loss", loss)
-
+      self.record_metrics("loss", loss, mode=mode)
+    elif is_eval:
+      logging.warning("Eval loss is not a WeightedMetric, so it will not be logged. Got %s.", type(loss).__name__)
     if isinstance(aux, dict):
       for key, value in aux.items():
         if value is not None:
-          self.record_metrics(key, value)
+          self.record_metrics(key, value, mode=mode)
 
-    self._cached_losses.append(loss)
-    self._accumulated_grads = acc_grads
-    self._accumulated_denominator = acc_denom
-    self._micro_step_count += 1
-    self._total_micro_steps += 1
-    return loss.unreduced_sum if engine_types.is_weighted_metric(loss) else loss
-
-  @_profiled_step("update")
-  def update(self) -> int:
-    """Applies accumulated gradients to update NNX model weights in HBM.
-
-    Returns:
-      The train step count after this update. Unchanged when there is nothing to apply.
-    """
-    if self._accumulated_grads is None:
-      return self.train_step
-
+  def _on_update_result(self, state: Any, grad_norm: Any, is_skipped: Any) -> None:
+    """Records update metrics and attaches step metrics to the throttler."""
     if self._learning_rate_schedule is not None:
-      lr = self._learning_rate_schedule(self.train_step)
-      self.record_metrics("learning_rate", lr)
-
-    # Wait for previous computations to finish before dispatching the update step to TPU.
-    self._throttler.wait_for_next()
-
-    state = self.state
-    state_pure = self._read_state_pure()
-
-    # `_update_kernel` reads `mean_loss` only under `skip_step_on_spikes`, so skip reducing
-    # cached losses otherwise to avoid host-device syncs.
-    if not self._config.skip_step_on_spikes:
-      mean_loss = None
-    elif self._cached_losses:
-      loss_values = [l.compute() if engine_types.is_weighted_metric(l) else l for l in self._cached_losses]
-      mean_loss = jnp.mean(jnp.stack(loss_values)) if len(loss_values) > 1 else loss_values[0]
-    else:
-      mean_loss = jnp.array(0.0)
-    # `state_pure` is donated, so keep this call and `nnx.update(state, ...)` adjacent.
-    with self._sharding_ctx():
-      new_state_pure, grad_norm, is_skipped = self._compiled_update(
-          state_pure, self._accumulated_grads, self._accumulated_denominator, mean_loss
-      )
-    nnx.update(state, new_state_pure)
-    self._publish_state(new_state_pure)
-
+      self.record_metrics("learning_rate", self._learning_rate_schedule(self.train_step))
     if grad_norm is not None:
       self.record_metrics("gradient_norm", grad_norm)
     if is_skipped is not None:
       self.record_metrics("step_skipped", is_skipped)
-
     # Wait on `grad_norm` (same update executable) so the throttler never pins three donated
     # parameter trees until pop time.
     self._throttler.add_computation(
@@ -620,216 +510,25 @@ class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):  # pylint: disable=abst
         self._metrics_recorder.get_step_metrics(self.train_step),
     )
 
-    self.reset_accumulation()
-    self._train_step += 1
+  def _on_eval_exit(self) -> None:
+    """Flushes buffered evaluation metrics and clears the eval recorder."""
+    for buffer in self._eval_metrics_recorder.get_metrics_history(clear_cache=True):
+      logging.info("Writing buffered eval metrics for train step %d.", buffer.id)
+      self._metrics_logger.write_metrics(buffer, mode=metrics_module.Mode.EVAL)
+    self._eval_metrics_recorder.cleanup()
 
-    return self.train_step
-
-  @contextlib.contextmanager
-  def eval_context(self):
-    """Brackets a sequence of `eval_step` calls and writes their metrics on exit.
-
-    Usage:
-
-        with trainer.eval_context():
-            for micro_batch in eval_ds:
-                trainer.eval_step(micro_batch)
-    """
-    logging.info("Running evaluation on train step %d.", self.train_step)
-    # Drain the training queue so that the eval metrics are logged after all training metrics for this step.
-    self._throttler.wait_for_all()
-    try:
-      yield
-    finally:
-      for buffer in self._eval_metrics_recorder.get_metrics_history(clear_cache=True):
-        logging.info("Writing buffered eval metrics for train step %d.", buffer.id)
-        self._metrics_logger.write_metrics(buffer, mode=metrics_module.Mode.EVAL)
-      self._eval_metrics_recorder.cleanup()
-
-  def eval_step(self, payload: datatypes.TrainerPayload) -> None:
-    """Prepares inputs, runs the evaluation, and logs eval metrics.
-
-    Callers should bracket a sequence of eval_step calls with eval_context() so that the metrics
-    mode is set to EVAL and buffered metrics are written on exit.
-
-    Args:
-      payload: Packed micro-batch evaluation input.
-    """
-    model = self._live_model()
-    self._throttler.wait_for_next()
-
-    batch = self._prepare_batch(payload)
-    dynamic_batch, static_batch = engine_kernels.split_static_and_dynamic(batch)
-    signature = engine_kernels.batch_signature(dynamic_batch, static_batch)
-    if self._compiled_eval is None or engine_kernels.needs_recompile(signature, self._compiled_eval_signature):
-      self._compile_eval_for_batch(dynamic_batch, static_batch)
-    params, rest = self._read_model_pure(model)
-    with self._sharding_ctx():
-      loss, aux = self._compiled_eval(  # pylint: disable=not-callable
-          params, rest, self._align_batch_inputs(dynamic_batch)
-      )
-
-    self._throttler.add_computation(computation=loss, metrics=None)
-
-    if engine_types.is_weighted_metric(loss):
-      self.record_metrics("loss", loss, mode=metrics_module.Mode.EVAL)
-    else:
-      logging.warning("Eval loss is not a WeightedMetric, so it will not be logged. Got %s.", type(loss).__name__)
-
-    if isinstance(aux, dict):
-      for key, value in aux.items():
-        if value is not None:
-          self.record_metrics(key, value, mode=metrics_module.Mode.EVAL)
-
-  def fwd_only(self, payload: datatypes.TrainerPayload) -> Any:
-    """Read-only: runs the registered `with_fwd_only_fn` callback on `payload`.
-
-    Strips host `metadata` from `payload`, shards array leaves onto the
-    engine's data axis (replicating rank-0 and empty arrays, and raising
-    `ValueError` in `jax.jit` if a committed `jax.Array` leaf has a mismatched
-    sharding), and executes the callback inside `jax.jit(..., donate_argnums=())`
-    on a read-only `eval()`-mode model copy (`nnx.merge(..., copy=True)` and
-    `mdl.eval()`; note `TunixMaxTextAdapter` does not forward
-    `config.enable_dropout`, so `Transformer`'s default `enable_dropout=True`
-    overrides `mdl.eval()` and dropout stays active iff `dropout_rate > 0`),
-    caching the compiled executable for the current payload signature without
-    touching gradients, accumulators, or metrics.
-
-    Args:
-      payload: Input payload to prepare and shard.
-
-    Returns:
-      The pytree of arrays returned by the callback.
-
-    Raises:
-      ValueError: If `with_fwd_only_fn` has not been called.
-      TypeError: If the engine's model is not an NNX module.
-    """
-    if self._fwd_only_fn is None:
-      raise ValueError("MaxTextTrainingEngine.fwd_only needs a callback: call with_fwd_only_fn() first.")
-    model = self._live_model()
-    payload = _strip_metadata(payload)
-    signature = engine_kernels.batch_signature(payload, {})
-
-    self._throttler.wait_for_next()
-
-    with self._sharding_ctx():
-      if self._compiled_fwd_only is None or engine_kernels.needs_recompile(signature, self._compiled_fwd_only_signature):
-        self._compile_fwd_only_for_batch(model, payload, signature)
-      assert self._compiled_fwd_only is not None
-      params, rest = self._read_model_pure(model)
-      out = self._compiled_fwd_only(self._model_graphdef, params, rest, payload)  # pylint: disable=not-callable
-
+  def _on_fwd_only_result(self, out: Any) -> None:
+    """Registers array outputs of `fwd_only` with the inflight throttler."""
     self._throttler.add_computation(
         computation=[leaf for leaf in jax.tree.leaves(out) if isinstance(leaf, jax.Array)],
         metrics=None,
     )
-    return out
 
-  @_traced("save_checkpoint")
-  def save_checkpoint(self, metadata: Any = None, *, step: int | None = None, force: bool = False) -> None:
-    """Saves a checkpoint at a step boundary via Orbax.
-
-    Args:
-      metadata: Checkpoint metadata payload from Orchestrator.
-      step: Step to save under. Defaults to `metadata["step"]`, then to the current step.
-      force: Save even if Orbax's save-interval policy would skip this step.
-
-    Raises:
-      ValueError: If called mid-step, with micro-batches accumulated that `update()` has not
-        applied yet. Checkpoints are taken between optimizer steps only.
-    """
-    if self._micro_step_count > 0:
-      raise ValueError(
-          f"Mid-step checkpointing is not supported; micro_step_count must be 0, got {self._micro_step_count}."
-      )
-    if not self._checkpoint_dir():
-      logging.info("Checkpointing is disabled in config; skipping save_checkpoint.")
-      return
-
-    if step is None and isinstance(metadata, Mapping):
-      step = metadata.get("step")
-    if step is None:
-      step = self.train_step
-    if not self._checkpoint_manager.should_save(step, force=force):
-      return
-
-    # Drain all inflight computations and log pending metrics before checkpointing.
-    self._throttler.wait_for_all()
-    if not self._compiled:
-      self._settle_state()
-
-    logging.info("Saving checkpoint at step %d.", step)
-
-    custom_metadata = {}
-    # Metadata from the orchestrator is a black box: stored as given, so falsy values such as
-    # `{}` or `0` round-trip too.
-    if metadata is not None:
-      custom_metadata["additional_metadata"] = metadata
-
-    ckpt_saved = self._checkpoint_manager.save_checkpoint(
-        step=step,
-        checkpoint_state=checkpointing.CheckpointState(model=self.model, optimizer=self.optimizer),
-        custom_metadata=custom_metadata,
-        force=True,
-    )
-    if ckpt_saved:
-      logging.info("Checkpoint saved at step %d.", step)
-
-  def restore_checkpoint(self, *, step: int | None = None) -> Any:
-    """Restores a checkpoint via Orbax and returns its metadata.
-
-    Args:
-      step: Checkpoint step to restore. If None, restores the latest checkpoint.
-
-    Returns:
-      The metadata PyTree of the restored checkpoint, or `{"step": restored_step}` if saved
-      without custom metadata, or None if checkpointing is disabled or there is no checkpoint
-      to restore.
-
-    Raises:
-      checkpointing.CheckpointRestoreError: If a checkpoint exists at `step` but cannot be
-        restored.
-    """
-    if not self._checkpoint_dir():
-      return None
-    # Finalize any in-flight async save before resolving latest step or reading disk.
-    self._checkpoint_manager.wait_until_finished()
-    if step is None:
-      step = self._checkpoint_manager.get_latest_step()
-    if step is None:
-      return None
-
-    # Drain in-flight device computations before mutating model and optimizer in place.
-    self._throttler.wait_for_all()
-    # Settle the state before restoring so Orbax sees target mesh/Zero-1/host-offload shardings.
-    self._settle_state()
-    restored_step, restored_metadata = self._checkpoint_manager.restore_checkpoint(
-        checkpoint_state=checkpointing.CheckpointState(model=self.model, optimizer=self.optimizer),
-        step=step,
-        wait_for_pending_save=False,
-    )
-    if restored_step is None:
-      return None
-
-    logging.info("Checkpoint restored from step %d.", restored_step)
-    # Re-settle restored arrays and refresh the pure-state cache if compiled.
-    self._invalidate_pure_state()
-    self._compiled_fwd_only = None
-    self._compiled_fwd_only_signature = None
-    self._settle_state()
-    if self._compiled:
-      self._refresh_pure_state()
-    self._train_step = restored_step
-    # Whatever this engine accumulated before the restore belongs to a different run: the
-    # checkpoint is at a step boundary, so the restored step starts with nothing accumulated.
+  def _on_checkpoint_restored(self) -> None:
+    """Clears buffered metrics and cached weight-sync staging after a checkpoint restore."""
     self._metrics_recorder.cleanup()
-    self.reset_accumulation()
     # Invalidate cached staging so prepare_weight_sync() re-stages the restored weights.
     self._clear_staged_state()
-    if restored_metadata and "additional_metadata" in restored_metadata:
-      return restored_metadata["additional_metadata"]
-    return {"step": restored_step}
 
   def record_metrics(
       self,
@@ -1262,18 +961,7 @@ class MaxTextTrainingEngine(rl_engine.RLTrainingEngine):  # pylint: disable=abst
     self._clear_staged_state()
 
     try:
-      if self._checkpoint_dir():
-        try:
-          if self._config.save_checkpoint_on_completion:
-            if self._micro_step_count > 0:
-              # Checkpoints are taken between optimizer steps only; the partial step is lost.
-              logging.warning(
-                  "Closing mid-step (micro_step_count=%d); skipping the final checkpoint.", self._micro_step_count
-              )
-            else:
-              self.save_checkpoint(metadata={"step": self.train_step}, force=True)
-        finally:
-          self._checkpoint_manager.close()
+      super().close()
     finally:
       try:
         self._throttler.cleanup()
