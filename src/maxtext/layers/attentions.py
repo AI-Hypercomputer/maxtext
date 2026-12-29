@@ -423,7 +423,7 @@ class Attention(nnx.Module):
 
       self.query_norm = qk_norm_cls(
           num_features=q_features,
-          dtype=self.config.dtype,
+          dtype=self.dtype,
           weight_dtype=self.config.weight_dtype,
           shard_mode=self.config.shard_mode,
           epsilon=self.config.normalization_layer_epsilon,
@@ -436,7 +436,7 @@ class Attention(nnx.Module):
       else:
         self.key_norm = qk_norm_cls(
             num_features=k_features,
-            dtype=self.config.dtype,
+            dtype=self.dtype,
             weight_dtype=self.config.weight_dtype,
             shard_mode=self.config.shard_mode,
             epsilon=self.config.normalization_layer_epsilon,
@@ -469,7 +469,7 @@ class Attention(nnx.Module):
       with_scale = self.config.v_norm_with_scale
       self.value_norm = RMSNorm(
           num_features=self.head_dim,
-          dtype=self.config.dtype,
+          dtype=self.dtype,
           weight_dtype=self.config.weight_dtype,
           shard_mode=self.config.shard_mode,
           epsilon=self.config.normalization_layer_epsilon,

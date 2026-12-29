@@ -10977,5 +10977,73 @@ class BidirectionalMaskDispatchAndWindowTest(unittest.TestCase):
     self.assertIsNone(full_op.generate_attention_mask(q, q, None, MODEL_MODE_TRAIN, bidirectional_mask=bidir))
 
 
+class AttentionNormDtypeTest(unittest.TestCase):
+  """Tests that `Attention` Q/K/V norms inherit the module `dtype` rather than `config.dtype`."""
+
+  def _make_attention_abstract(self, cfg, mesh, *, dtype, is_vision: bool):
+    """Builds an abstract `Attention` module with the given module `dtype` and `is_vision` flag."""
+    shape = (1, 8, 16)
+    return nnx.eval_shape(
+        lambda: Attention(
+            config=cfg,
+            num_query_heads=2,
+            num_kv_heads=2,
+            head_dim=8,
+            max_target_length=8,
+            mesh=mesh,
+            attention_kernel="dot_product",
+            inputs_q_shape=shape,
+            inputs_kv_shape=shape,
+            dtype=dtype,
+            weight_dtype=jnp.float32,
+            dropout_rate=0.0,
+            attention_type=AttentionType.FULL,
+            use_qk_norm=True,
+            use_v_norm=True,
+            is_vision=is_vision,
+            rngs=nnx.Rngs(0),
+        )
+    )
+
+  def test_norms_follow_module_dtype(self):
+    for cfg_dtype, mm_dtype in (("bfloat16", "float32"), ("float32", "bfloat16")):
+      cfg = pyconfig.initialize(
+          [sys.argv[0], get_test_config_path()],
+          run_name="attention_norm_dtype_test",
+          model_name="qwen3-vl-2b",
+          override_model_config=True,
+          scan_layers=False,
+          enable_checkpointing=False,
+          dtype=cfg_dtype,
+          dtype_mm=mm_dtype,
+          weight_dtype="float32",
+          v_norm_with_scale=False,
+          hidden_size_for_vit=16,
+          num_attention_heads_for_vit=2,
+          max_target_length=8,
+      )
+      mesh = Mesh(maxtext_utils.create_device_mesh(cfg), cfg.mesh_axes)
+      x_spec = jax.ShapeDtypeStruct((1, 8, 2, 8), jnp.dtype(cfg_dtype))
+      cases = (
+          (True, cfg.dtype_mm),
+          (False, cfg.dtype_mm),
+          (False, cfg.dtype),
+      )
+      with jax.set_mesh(mesh), nn_partitioning.axis_rules(cfg.logical_axis_rules):
+        for is_vision, module_dtype in cases:
+          expected = jnp.dtype(module_dtype)
+          with self.subTest(cfg_dtype=cfg_dtype, module_dtype=module_dtype, is_vision=is_vision):
+            attn = self._make_attention_abstract(cfg, mesh, dtype=module_dtype, is_vision=is_vision)
+            self.assertEqual(jnp.dtype(attn.query_norm.dtype), expected)
+            self.assertEqual(jnp.dtype(attn.key_norm.dtype), expected)
+            self.assertEqual(jnp.dtype(attn.value_norm.dtype), expected)
+            q_out, k_out, v_out = nnx.eval_shape(
+                lambda m, x: (m.query_norm(x), m.key_norm(x), m.value_norm(x)), attn, x_spec
+            )
+            self.assertEqual(q_out.dtype, expected)
+            self.assertEqual(k_out.dtype, expected)
+            self.assertEqual(v_out.dtype, expected)
+
+
 if __name__ == "__main__":
   absltest.main()
