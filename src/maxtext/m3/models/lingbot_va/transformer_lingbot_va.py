@@ -447,6 +447,22 @@ class LingBotVAAttention(nnx.Module):
     key = checkpoint_name(self.norm_k(self.key(k_in).astype(jnp.float32)).astype(k_in.dtype), "key_proj")
     value = checkpoint_name(self.value(v_in), "value_proj")
 
+    # Under `wan_flash`, unmasked cross-attention to short text sequences (<= 2048) dispatches directly to
+    # Pallas `short_kv_cross_attention` in 3D `[B, S, H*D]` layout (avoiding [B, H, S, D] transposes).
+    if (
+        rotary_emb is None
+        and layer_k_cache is None
+        and attention_mask is None
+        and splash_mask_np is None
+        and self.attention == "wan_flash"
+        and kv_len <= 2048
+        and q_len != kv_len
+        and self.dim_head == 128
+    ):
+      out = self.attention_op.apply_attention(query, key, value, attention_mask=None).astype(query.dtype)
+      out = checkpoint_name(self.proj_attn(out), "attn_output")
+      return out, None, None
+
     query = query.reshape(batch, q_len, self.heads, self.dim_head)
     key = key.reshape(batch, kv_len, self.heads, self.dim_head)
     value = value.reshape(batch, kv_len, self.heads, self.dim_head)
@@ -590,21 +606,56 @@ class LingBotVATransformerBlock(nnx.Module):
       cross_attn_mask: Optional[jax.Array] = None,
       splash_mask_np: Optional[np.ndarray] = None,
       frame_token_idx: Optional[jax.Array] = None,
+      frame_layout: Optional[Tuple[int, int, int, int]] = None,
   ) -> Tuple[jax.Array, Optional[jax.Array], Optional[jax.Array]]:
     hidden_states = constrain(
         self.sharding, hidden_states, "hidden_states", ("activation_batch", "activation_length", "activation_embed")
     )
     hidden_states = checkpoint_name(hidden_states, "hidden_states")
     # temb: (B, L_or_F, 6, C); adaln_scale_shift_table: (1, 6, C) -> (B, L_or_F, 6, C).
-    # Computing the fp32 AdaLN table per frame (F << L) and indexing by `frame_token_idx` avoids materializing
-    # a giant (B, L, 6, C) fp32 tensor in every layer (~512x smaller at 512x512x2 cams).
+    # When `frame_layout = (f_v, v_sp, f_a, a_sp)` is provided, apply per-frame modulation directly on
+    # `(B, 2*f_v, v_sp, C)` and `(B, 2*f_a, a_sp, C)` slices via pure `(B, 2*f, 1, C)` broadcast
+    # (bit-exact arithmetic, zero `lax.gather`/`scatter_add`, zero hoisted fp32 modulation buffers).
     table = self.adaln_scale_shift_table[...][None, :, :, :] + temb.astype(jnp.float32)
+
     def _mod(i: int) -> jax.Array:
       t = table[:, :, i, :]
       return t[:, frame_token_idx, :] if frame_token_idx is not None else t
 
+    def _apply_shift_scale(x: jax.Array, shift_i: int, scale_i: int) -> jax.Array:
+      if frame_layout is None:
+        return x * (1.0 + _mod(scale_i)) + _mod(shift_i)
+      f_v, v_sp, f_a, a_sp = frame_layout
+      b, _, c = x.shape
+      two_lv = 2 * f_v * v_sp
+      xv = x[:, :two_lv, :].reshape(b, 2 * f_v, v_sp, c)
+      xa = x[:, two_lv:, :].reshape(b, 2 * f_a, a_sp, c)
+      sh_v = table[:, : 2 * f_v, shift_i, :][:, :, None, :]
+      sh_a = table[:, 2 * f_v :, shift_i, :][:, :, None, :]
+      sc_v = table[:, : 2 * f_v, scale_i, :][:, :, None, :]
+      sc_a = table[:, 2 * f_v :, scale_i, :][:, :, None, :]
+      ov = (xv * (1.0 + sc_v) + sh_v).reshape(b, two_lv, c)
+      oa = (xa * (1.0 + sc_a) + sh_a).reshape(b, 2 * f_a * a_sp, c)
+      return jnp.concatenate([ov, oa], axis=1)
+
+    def _apply_gate_residual(residual: jax.Array, x: jax.Array, gate_i: int) -> jax.Array:
+      if frame_layout is None:
+        return residual + x * _mod(gate_i)
+      f_v, v_sp, f_a, a_sp = frame_layout
+      b, _, c = x.shape
+      two_lv = 2 * f_v * v_sp
+      rv = residual[:, :two_lv, :].reshape(b, 2 * f_v, v_sp, c)
+      ra = residual[:, two_lv:, :].reshape(b, 2 * f_a, a_sp, c)
+      xv = x[:, :two_lv, :].reshape(b, 2 * f_v, v_sp, c)
+      xa = x[:, two_lv:, :].reshape(b, 2 * f_a, a_sp, c)
+      gv = table[:, : 2 * f_v, gate_i, :][:, :, None, :]
+      ga = table[:, 2 * f_v :, gate_i, :][:, :, None, :]
+      ov = (rv + xv * gv).reshape(b, two_lv, c)
+      oa = (ra + xa * ga).reshape(b, 2 * f_a * a_sp, c)
+      return jnp.concatenate([ov, oa], axis=1)
+
     # 1. Self-attention
-    norm_h = (self.norm1(hidden_states.astype(jnp.float32)) * (1.0 + _mod(1)) + _mod(0)).astype(hidden_states.dtype)
+    norm_h = _apply_shift_scale(self.norm1(hidden_states.astype(jnp.float32)), 0, 1).astype(hidden_states.dtype)
     attn_out, new_k_cache, new_v_cache = self.attn1(
         norm_h,
         norm_h,
@@ -617,7 +668,7 @@ class LingBotVATransformerBlock(nnx.Module):
         attention_mask=self_attn_mask,
         splash_mask_np=splash_mask_np,
     )
-    hidden_states = (hidden_states.astype(jnp.float32) + attn_out.astype(jnp.float32) * _mod(2)).astype(
+    hidden_states = _apply_gate_residual(hidden_states.astype(jnp.float32), attn_out.astype(jnp.float32), 2).astype(
         hidden_states.dtype
     )
 
@@ -633,11 +684,9 @@ class LingBotVATransformerBlock(nnx.Module):
     hidden_states = hidden_states + cross_out
 
     # 3. Feed-forward
-    norm_h = (self.norm3(hidden_states.astype(jnp.float32)) * (1.0 + _mod(4)) + _mod(3)).astype(
-        hidden_states.dtype
-    )
+    norm_h = _apply_shift_scale(self.norm3(hidden_states.astype(jnp.float32)), 3, 4).astype(hidden_states.dtype)
     ff_out = checkpoint_name(self.ffn(norm_h, deterministic=True), "ffn_activation")
-    hidden_states = (hidden_states.astype(jnp.float32) + ff_out.astype(jnp.float32) * _mod(5)).astype(
+    hidden_states = _apply_gate_residual(hidden_states.astype(jnp.float32), ff_out.astype(jnp.float32), 5).astype(
         hidden_states.dtype
     )
     return hidden_states, new_k_cache, new_v_cache
@@ -992,16 +1041,7 @@ class LingBotVATransformer(nnx.Module):
     f_a = noisy_act_temb.shape[1]
     v_spatial = l_v // f_v
     a_spatial = l_a // f_a
-    frame_token_idx = jnp.asarray(
-        np.concatenate(
-            [
-                np.repeat(np.arange(0, f_v, dtype=np.int32), v_spatial),
-                np.repeat(np.arange(f_v, 2 * f_v, dtype=np.int32), v_spatial),
-                np.repeat(np.arange(2 * f_v, 2 * f_v + f_a, dtype=np.int32), a_spatial),
-                np.repeat(np.arange(2 * f_v + f_a, 2 * f_v + 2 * f_a, dtype=np.int32), a_spatial),
-            ]
-        )
-    )
+    frame_layout = (f_v, v_spatial, f_a, a_spatial)
     hidden_states = jnp.concatenate([noisy_vid_h, cond_vid_h, noisy_act_h, cond_act_h], axis=1)
     hidden_states = constrain(
         self.sharding, hidden_states, "hidden_states", ("activation_batch", "activation_length", "activation_embed")
@@ -1030,19 +1070,28 @@ class LingBotVATransformer(nnx.Module):
 
     block_fn = self._maybe_remat(
         lambda blk, h, e, t, r, m: blk(
-            h, e, t, r, self_attn_mask=m, splash_mask_np=splash_mask_np, frame_token_idx=frame_token_idx
+            h, e, t, r, self_attn_mask=m, splash_mask_np=splash_mask_np, frame_layout=frame_layout
         )[0]
     )
     for block in self.blocks:
       hidden_states = block_fn(block, hidden_states, text_hidden_states, timestep_proj, rotary_emb, self_attn_mask)
 
     table = self.scale_shift_table[...][None, :, :, :] + temb.astype(jnp.float32)[:, :, None, :]
-    shift = table[:, :, 0, :][:, frame_token_idx, :]
-    scale = table[:, :, 1, :][:, frame_token_idx, :]
-    hidden_states = (self.norm_out(hidden_states.astype(jnp.float32)) * (1.0 + scale) + shift).astype(hidden_states.dtype)
+    c_dim = hidden_states.shape[-1]
+    vid_norm = self.norm_out(hidden_states[:, :l_v, :].astype(jnp.float32)).reshape(b, f_v, v_spatial, c_dim)
+    vid_h = (
+        vid_norm * (1.0 + table[:, :f_v, 1, :][:, :, None, :]) + table[:, :f_v, 0, :][:, :, None, :]
+    ).reshape(b, l_v, c_dim).astype(hidden_states.dtype)
+    act_norm = self.norm_out(hidden_states[:, 2 * l_v : 2 * l_v + l_a, :].astype(jnp.float32)).reshape(
+        b, f_a, a_spatial, c_dim
+    )
+    act_h = (
+        act_norm * (1.0 + table[:, 2 * f_v : 2 * f_v + f_a, 1, :][:, :, None, :])
+        + table[:, 2 * f_v : 2 * f_v + f_a, 0, :][:, :, None, :]
+    ).reshape(b, l_a, c_dim).astype(hidden_states.dtype)
 
-    vid_seq = self._project_outputs(hidden_states[:, :l_v, :], action_mode=False)
+    vid_seq = self._project_outputs(vid_h, action_mode=False)
     vid_pred = data_seq_to_patch(self.patch_size, vid_seq, l_f, l_h, l_w, batch_size=b)
-    act_seq = self._project_outputs(hidden_states[:, 2 * l_v : 2 * l_v + l_a, :], action_mode=True)
+    act_seq = self._project_outputs(act_h, action_mode=True)
     act_pred = jnp.transpose(act_seq.reshape(b, a_f, a_h, a_w, self.action_dim), (0, 4, 1, 2, 3))
     return vid_pred, act_pred
