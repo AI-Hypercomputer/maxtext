@@ -12,16 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MaxText data loader iterators for m3 trainers, built from `TrainingConfig.data`.
+"""Shared decoder-only `Batch` contract and MaxText data-loader iterators for m3.
 
-m3 has no input pipeline of its own: this builds the loader (Grain, TFDS, HuggingFace or synthetic) that `train.py`
-builds from the same settings in `base.yml`.
+m3 has no input pipeline of its own: `create_data_iterators` builds the loader (Grain, TFDS, HuggingFace or synthetic)
+that `train.py` builds from the same settings in `base.yml`. `Batch` stays free of top-level `tensorflow`, `grain`, and
+`input_pipeline` imports so `M3Trainer`, offline CPU AOT compilation, and `m3.train.loop` can share it directly.
 """
 
 from collections.abc import Iterator
+import dataclasses
 import os
 from typing import Any
 
+import jax
 from jax.sharding import Mesh
 
 from maxtext.configs import pyconfig
@@ -31,6 +34,35 @@ from maxtext.m3.configs.pyconfig_bridge import to_pyconfig
 from maxtext.m3.configs.training_config import TrainingConfig
 from maxtext.m3.models.model_config import ModelConfig
 from maxtext.utils.globals import HF_IDS
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class Batch:
+  """Decoder-only batch PyTree shared across training, eval, and AOT compilation.
+
+  Use `extras=None` (rather than `{}`) when no auxiliary arrays are present so
+  compiled JAX treedefs stay consistent across callers.
+
+  Attributes:
+    inputs: `int32[batch, seq_len]` input token IDs for next-token prediction.
+    targets: `int32[batch, seq_len]` next-token target IDs.
+    positions: `int32[batch, seq_len]` (or `int32[batch, seq_len, 3]` for M-RoPE)
+      per-document token positions restarting at 0 for each packed document.
+    segment_ids: `int32[batch, seq_len]` packed document IDs (`0` = padding,
+      `1+` = document ID).
+    weights: `float32[batch, seq_len]` per-token loss weights (`0.0` = ignore,
+      `1.0` = include).
+    extras: Optional mapping of auxiliary arrays (for example `images`,
+      `image_masks`, `image_grid_thw`, `video_grid_thw`), or `None` when absent.
+  """
+
+  inputs: jax.Array
+  targets: jax.Array
+  positions: jax.Array
+  segment_ids: jax.Array
+  weights: jax.Array
+  extras: dict[str, jax.Array] | None = None
 
 
 def _infer_tokenizer_type(tokenizer_path: str) -> TokenizerType:
