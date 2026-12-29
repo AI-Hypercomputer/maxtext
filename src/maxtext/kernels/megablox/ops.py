@@ -811,11 +811,18 @@ def _upstream_tiles(
     tile_info: Any,
     up_gmm: Any,
     rhs_buffer_count: int | None = None,
+    clamp_tile_k: int | None = None,
 ):
   """Converts MaxText TileSizes into upstream Tokamax `gmm_v2.TileSizes`."""
+  tile_k = tile_info.tile_k
+  # Tokamax 0.0.19 sets num_quant_blocks_per_tile_k=1 for per-channel rhs_scale (quant_block_size == size_k),
+  # but still traces the unreachable is_last_k_step=False branch with tile_k_end=tile_k. When tile_k > size_k,
+  # rhs_scale[b_id] is OOB (b_id >= 1) and lowers to lax.dynamic_slice, which JAX <= 0.12.1 lacks on Pallas TPU.
+  if clamp_tile_k is not None and 0 < clamp_tile_k < tile_k and clamp_tile_k % 128 == 0:
+    tile_k = clamp_tile_k
   kwargs: dict[str, Any] = {
       "tile_m": tile_info.tile_m,
-      "tile_k": tile_info.tile_k,
+      "tile_k": tile_k,
       "tile_n": tile_info.tile_n,
       "bucket_base": getattr(tile_info, "bucket_base", tile_info.tile_m),
   }
@@ -1028,10 +1035,16 @@ def _call_gmm_v2(
       if upstream_names:
         assert not callable(tile_info)
       ps_2d = _to_2d(partial_sum) if partial_sum is not None else None
+      k_dim = lhs.shape[1] * lhs.shape[2] if lhs.ndim == 3 else lhs.shape[1]
+      clamp_tile_k = k_dim if (rhs_scale is not None and rhs_scale.ndim == 4 and rhs_scale.shape[1] == 1) else None
       tile_kwargs = (
           {}
           if callable(effective_tile_info)
-          else {"tile_info": _upstream_tiles(effective_tile_info, up_gmm, rhs_buffer_count=rhs_buffer_count)}
+          else {
+              "tile_info": _upstream_tiles(
+                  effective_tile_info, up_gmm, rhs_buffer_count=rhs_buffer_count, clamp_tile_k=clamp_tile_k
+              )
+          }
       )
       if has_rhs_contract_scale:
         static_kwargs["rhs_contract_scale"] = rhs_contract_scale
@@ -2377,10 +2390,15 @@ def _call_gmm_silu(
     extra_static = tuple(sorted(fp8_kwargs.items()))
   elif is_ste_lhs:
     raise NotImplementedError("gmm_silu with Fp8SteTokens lhs requires native FP8 rhs (Fp8SteWeight(native=True)).")
+  tile_k = int(tiling[1])
+  if isinstance(rhs, quantizations.Fp8SteWeight):
+    k_dim = int(rhs.shape[1])
+    if 0 < k_dim < tile_k and k_dim % 128 == 0:
+      tile_k = k_dim
   fn = _jitted_fused_gmm_silu(
       (id(fuser), id(up_gmm), id(fusion)),
       int(tiling[0]),
-      int(tiling[1]),
+      tile_k,
       int(rhs.shape[-1]),
       fwd_rhs_buffer_count,
       _tpu_vmem_limit_bytes(),

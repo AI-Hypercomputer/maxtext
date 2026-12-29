@@ -1299,7 +1299,8 @@ class InVmemDequantTpuTest(absltest.TestCase):
     n_dev = jax.device_count()
     ep = 2 if n_dev >= 2 else 1
     fsdp = n_dev // ep
-    moe_emb = 1024
+    # SparseCore ragged_gather_reduce_v2 requires hidden_size >= 2048 on TPU v6e (num_row_partitions <= 8).
+    moe_emb = 2048
     x_moe = jnp.asarray(rng.standard_normal((n_dev, _SEQ, moe_emb)) * 0.1, jnp.bfloat16)
     for fusion_mode, unsliced_prefuse in (("none", False), ("full", True)):
       with self.subTest(routed_moe_fusion=fusion_mode, unsliced_prefuse=unsliced_prefuse):

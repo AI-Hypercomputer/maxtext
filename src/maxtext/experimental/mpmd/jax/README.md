@@ -50,7 +50,7 @@ The same programs run on either TPU runtime; the environment picks it, not a fla
 | Python | 3.12 | |
 | jax / jaxlib | 0.12.0.1 | |
 | libtpu | 0.0.51 | MaxText's lowest; the benchmarks below ran on 0.0.50.1 (jax 0.12.0.1's own pin), and the TPU-topology (AOT) tests have the same outcomes on both |
-| tokamax | 0.0.18 | MaxText's lowest (its TPU requirements take `tokamax>=0.0.18`), pinned below; the benchmarks' version |
+| tokamax | 0.0.19 | MaxText's lowest (its TPU requirements take `tokamax>=0.0.19`); the benchmarks below ran on 0.0.18 |
 | pathwaysutils | 0.1.14 | Pathways only |
 | Pathways server, proxy | `20261124-jax_0.12.0.1` (GKE), `20261117-jax_0.12.0.1` (local) | the image's jax must be the client's; plain `jax.jit`, which this is, also runs on builds after 2026-11-17 (Shardy MPMD does not) |
 | typeguard | 2.13.3 | only for DeepSeek-V3's batch split on Lineage's layers (not in MaxText's TPU requirements, which `.[tpu]` installs; its CUDA ones take `typeguard>=2.13.3`; 4.6.1 fails to import Lineage) |
@@ -59,7 +59,7 @@ The same programs run on either TPU runtime; the environment picks it, not a fla
 ```bash
 git clone https://github.com/AI-Hypercomputer/maxtext.git && cd maxtext
 uv venv --python 3.12 --seed venv && source venv/bin/activate
-uv pip install -e .[tpu] tokamax==0.0.18 --resolution=lowest && install_tpu_pre_train_extra_deps
+uv pip install -e .[tpu] --resolution=lowest && install_tpu_pre_train_extra_deps
 uv pip install typeguard==2.13.3   # optional: DeepSeek-V3's batch split on Lineage's layers
 ```
 

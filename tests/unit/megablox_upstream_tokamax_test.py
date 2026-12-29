@@ -263,6 +263,120 @@ class UpstreamTokamaxDispatchTest(parameterized.TestCase):
       fork.assert_called_once()
 
   @parameterized.named_parameters(
+      ("per_channel_oversized_2d", (256, 512), (2, 1, 1, 256), 1024, 512),
+      ("per_channel_oversized_3d", (256, 4, 128), (2, 1, 1, 256), 1024, 512),
+      ("per_channel_fits", (256, 512), (2, 1, 1, 256), 256, 256),
+      ("subchannel_oversized", (256, 512), (2, 2, 1, 256), 1024, 1024),
+      ("unscaled_oversized", (256, 512), None, 1024, 1024),
+      ("unaligned_k", (256, 300), (2, 1, 1, 256), 1024, 1024),
+  )
+  def test_call_gmm_v2_clamps_oversized_tile_k_for_per_channel_rhs_scale(
+      self, lhs_shape, rhs_scale_shape, tile_k: int, expected_tile_k: int
+  ):
+    """Clamps oversized tile_k to size_k for per-channel rhs_scale to avoid OOB b_id dynamic_slice."""
+    k_dim = lhs_shape[1] * lhs_shape[2] if len(lhs_shape) == 3 else lhs_shape[1]
+    lhs = jnp.ones(lhs_shape, jnp.bfloat16)
+    rhs = jnp.ones((2, k_dim, 256), jnp.float8_e4m3fn)
+    rhs_scale = None if rhs_scale_shape is None else jnp.ones(rhs_scale_shape, jnp.float32)
+    gs = jnp.array([128, 128], jnp.int32)
+    zero_2d = jnp.zeros((256, 256), jnp.bfloat16)
+    fuser = mock.Mock(gmm_v2_fusible=mock.Mock(return_value=zero_2d))
+    up_gmm = mock.Mock(
+        gmm_v2=mock.Mock(return_value=zero_2d),
+        TileSizes=mock.Mock(side_effect=lambda **kw: kw),
+    )
+    fusion = mock.Mock(fuse=lambda f: f)
+    with (
+        mock.patch.object(
+            ops.pltpu,
+            "get_tpu_info",
+            autospec=True,
+            return_value=mock.Mock(vmem_capacity_bytes=64),
+        ),
+        mock.patch.object(ops, "gmm_fuser", fuser),
+        mock.patch.object(ops, "tokamax_gmm_v2", up_gmm),
+        mock.patch.object(ops, "op_fusion", fusion),
+    ):
+      ops._call_gmm_v2(  # pylint: disable=protected-access
+          lhs=lhs,
+          rhs=rhs,
+          group_sizes=gs,
+          rhs_scale=rhs_scale,
+          tile_info=forked_gmm_v2.TileSizes(256, tile_k, 256),
+          preferred_element_type=jnp.bfloat16,
+      )
+    up_gmm.gmm_v2.assert_called_once()
+    self.assertEqual(up_gmm.gmm_v2.call_args.kwargs["tile_info"]["tile_k"], expected_tile_k)
+
+  @parameterized.named_parameters(
+      ("fp8_aligned_oversized", True, 512, 1024, 512),
+      ("fp8_aligned_fits", True, 512, 256, 256),
+      ("fp8_unaligned_k", True, 300, 1024, 1024),
+      ("dense_oversized", False, 512, 1024, 1024),
+  )
+  def test_call_gmm_silu_clamps_oversized_tile_k_for_fp8_ste_weight(
+      self, use_fp8_rhs: bool, k_dim: int, tile_k: int, expected_tile_k: int
+  ):
+    """Clamps oversized tile_k to K for 128-aligned Fp8SteWeight in _call_gmm_silu."""
+    lhs = jnp.ones((256, k_dim), jnp.bfloat16)
+    if use_fp8_rhs:
+      rhs = ops.quantizations.Fp8SteWeight(
+          ste=None,
+          codes=jnp.ones((2, k_dim, 512), jnp.float8_e4m3fn),
+          scale=jnp.ones((2, 1, 512), jnp.float32),
+          dtype=jnp.dtype(jnp.bfloat16),
+          native=False,
+      )
+    else:
+      rhs = jnp.ones((2, k_dim, 512), jnp.bfloat16)
+    gs = jnp.array([128, 128], jnp.int32)
+    seen_tile_k: list[int] = []
+
+    def _fake_gmm_v2_fusible(**kwargs):
+      seen_tile_k.append(kwargs["tile_info"]["tile_k"])
+      return jnp.zeros((256, 512), jnp.float32)
+
+    def _fake_gmm_v2(**kwargs):
+      del kwargs
+      return jnp.zeros((256, 512), jnp.float32)
+
+    fuser = mock.Mock(gmm_v2_fusible=_fake_gmm_v2_fusible)
+    up_gmm = mock.Mock(
+        FusedOutRefs=object(),
+        gmm_v2=_fake_gmm_v2,
+        TileSizes=mock.Mock(side_effect=lambda **kw: kw),
+    )
+    fusion = mock.Mock(fuse=lambda f: f)
+    ops._jitted_fused_gmm_silu.cache_clear()  # pylint: disable=protected-access
+    try:
+      with (
+          mock.patch.object(
+              ops.pltpu,
+              "get_tpu_info",
+              autospec=True,
+              return_value=mock.Mock(vmem_capacity_bytes=64),
+          ),
+          mock.patch.object(ops, "gmm_fuser", fuser),
+          mock.patch.object(ops, "tokamax_gmm_v2", up_gmm),
+          mock.patch.object(ops, "tokamax_tgmm_v2", mock.Mock()),
+          mock.patch.object(ops, "op_fusion", fusion),
+      ):
+        out = ops._call_gmm_silu(  # pylint: disable=protected-access
+            lhs=lhs,
+            rhs=rhs,
+            group_sizes=gs,
+            group_offset=None,
+            preferred_element_type=jnp.bfloat16,
+            tiling=(256, tile_k, 512),
+            fwd_rhs_buffer_count=None,
+            multi_output=False,
+        )
+    finally:
+      ops._jitted_fused_gmm_silu.cache_clear()  # pylint: disable=protected-access
+    self.assertEqual(out.shape, (256, 256))
+    self.assertEqual(seen_tile_k, [expected_tile_k])
+
+  @parameterized.named_parameters(
       {"testcase_name": "3d_lhs_fuser", "args": (3, 2, False, _TILES), "want": "fuser"},
       {"testcase_name": "3d_rhs_fuser", "args": (2, 3, False, _TILES), "n_dim": 256, "want": "fuser"},
       {"testcase_name": "3d_rhs_window", "args": (2, 3, False, _TILES), "n_dim": 7168, "want": "upstream"},
