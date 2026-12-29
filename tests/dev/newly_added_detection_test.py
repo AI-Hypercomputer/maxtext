@@ -650,6 +650,7 @@ def test_analyze_code_changes_opened_gates_until_skip_label_removed(
         ".github/CODEOWNERS",
         ".github/ISSUE_TEMPLATE/bug_report.yml",
         ".github/reviewers.yml",
+        ".github/workflows/assign_reviewers.yml",
         ".github/workflows/check_docs_build.yml",
         ".github/workflows/docs_link_check.yml",
         ".github/workflows/gemini_investigate.yml",

@@ -24,15 +24,32 @@ Routing rules:
 3. An area draws from its pool first, then from the broader pools that also cover its files, then from the
    fallback pool. The PR author and unavailable users are never picked.
 4. Within a pool, the candidate with the fewest open review requests wins; ties go to the lower login.
+
+`.github/workflows/assign_reviewers.yml` runs this script for one PR. For now it is a dry run: it writes the picks to
+the job summary without requesting reviews, so the routing can be checked against the current CODEOWNERS requests.
 """
 
 import collections
 import dataclasses
+import json
+import os
+import re
+import subprocess
 from collections.abc import Iterable, Mapping
+from typing import Any
 
 TESTS_PREFIX = "tests/"
 CORE_AREA = "core"
 FALLBACK_POOL = "fallback"
+GH_TIMEOUT_SECONDS = 60
+# The CI pipeline's summary jobs also fail while the heavy suites (including notebooks) wait for approval
+# (`skip-ci-tests`), so the checks that run before approval are judged by the other jobs.
+CI_SUMMARY_JOBS = frozenset({"All Required Tests Passed", "All Notebooks Passed"})
+FAILED_JOB_CONCLUSIONS = frozenset({"failure", "cancelled", "timed_out"})
+COPYBARA_LOGIN = "copybara-service[bot]"
+# Only approvals from users with write access count. The REST `permission` field reports `maintain` as `write`.
+APPROVING_PERMISSIONS = frozenset({"admin", "write"})
+_HTTP_STATUS = re.compile(r"\(HTTP (\d{3})\)")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -163,3 +180,136 @@ def select_reviewers(
       if not pick_one(area):
         break
   return picks
+
+
+class ApiError(RuntimeError):
+  """A failed `gh api` call, with the HTTP status when `gh` reports one."""
+
+  def __init__(self, status: int | None, message: str):
+    super().__init__(message)
+    self.status = status
+
+
+def gh_api(endpoint: str, *, paginate: bool = False) -> Any:
+  """Calls the GitHub REST API through `gh api`. With `paginate`, returns the list of all pages."""
+  command = ["gh", "api", *(["--paginate", "--slurp"] if paginate else []), endpoint]
+  process = subprocess.run(command, capture_output=True, text=True, timeout=GH_TIMEOUT_SECONDS, check=False)
+  if process.returncode != 0:
+    message = process.stderr.strip() or process.stdout.strip()
+    status = _HTTP_STATUS.search(message)
+    raise ApiError(int(status.group(1)) if status else None, f"gh api {endpoint}: {message}")
+  return json.loads(process.stdout)
+
+
+def fetch_changed_files(repo: str, number: int) -> list[str]:
+  """Returns the paths that a PR changes, including the old paths of renamed files."""
+  paths = []
+  for page in gh_api(f"repos/{repo}/pulls/{number}/files?per_page=100", paginate=True):
+    for change in page:
+      paths.append(change["filename"])
+      if "previous_filename" in change:
+        paths.append(change["previous_filename"])
+  return paths
+
+
+def fetch_open_review_requests(repo: str) -> collections.Counter:
+  """Counts, for each login (lowercased), the open PRs that currently request a review from them."""
+  pulls = (pull for page in gh_api(f"repos/{repo}/pulls?state=open&per_page=100", paginate=True) for pull in page)
+  return collections.Counter(user["login"].lower() for pull in pulls for user in pull["requested_reviewers"])
+
+
+def fetch_logins_without_approval_rights(repo: str, logins: Iterable[str]) -> dict[str, str]:
+  """Returns the logins whose approval wouldn't count, with the reason: no write access, or no such user."""
+  reasons = {}
+  for login in sorted(set(logins), key=str.lower):
+    try:
+      permission = gh_api(f"repos/{repo}/collaborators/{login}/permission")["permission"]
+    except ApiError as error:
+      if error.status != 404:
+        raise
+      reasons[login] = "not a GitHub user"
+      continue
+    if permission not in APPROVING_PERMISSIONS:
+      reasons[login] = f"{permission} access"
+  return reasons
+
+
+def fetch_failed_ci_jobs(repo: str, run_id: int) -> list[str]:
+  """Returns the names of the jobs that failed in a CI run, other than the `CI_SUMMARY_JOBS`."""
+  pages = gh_api(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100", paginate=True)
+  jobs = (job for page in pages for job in page["jobs"])
+  return sorted(
+      job["name"] for job in jobs if job["name"] not in CI_SUMMARY_JOBS and job["conclusion"] in FAILED_JOB_CONCLUSIONS
+  )
+
+
+def skip_reason(pull: Mapping[str, Any]) -> str | None:
+  """Returns why the PR gets no reviewers from this workflow, or None."""
+  if pull["state"] != "open":
+    return "the PR is closed"
+  if pull["draft"]:
+    return "the PR is a draft"
+  if pull["user"]["login"] == COPYBARA_LOGIN:
+    return "Copybara PRs are already reviewed internally"
+  return None
+
+
+def summary(
+    pull: Mapping[str, Any],
+    config: Config,
+    picks: list[Pick],
+    load: collections.Counter,
+    without_rights: Mapping[str, str],
+) -> str:
+  """Formats the dry-run result as Markdown for the job summary."""
+  lines = [
+      f"### Reviewers for #{pull['number']} (dry run)",
+      "",
+      f"Author: {pull['user']['login']}. Reviewers requested now, by CODEOWNERS or the author: "
+      f"{len(pull['requested_reviewers'])}.",
+      "",
+      "| Reviewer | Area | Pool | Open review requests |",
+      "| --- | --- | --- | --- |",
+      *(f"| {pick.login} | {pick.area} | {pick.pool} | {load[pick.login.lower()]} |" for pick in picks),
+  ]
+  if len(picks) < config.reviewers_per_pr:
+    lines += ["", f"Only {len(picks)} of {config.reviewers_per_pr} reviewers are available in the pools."]
+  if without_rights:
+    left_out = ", ".join(f"{login} ({reason})" for login, reason in without_rights.items())
+    lines += ["", f"Left out of the pools because their approval wouldn't count: {left_out}."]
+  lines += ["", "Dry run: no reviews were requested."]
+  return "\n".join(lines) + "\n"
+
+
+def main() -> None:
+  repo = os.environ["GITHUB_REPOSITORY"]
+  number = int(os.environ["PR_NUMBER"])
+  # Empty for PRs from forks, which can't run CI until a maintainer approves it, and for manual runs.
+  ci_run_id = os.environ["CI_RUN_ID"]
+  with open(os.environ["REVIEWERS_JSON"], encoding="utf-8") as file:
+    config = parse_config(json.load(file))
+
+  pull = gh_api(f"repos/{repo}/pulls/{number}")
+  reason = skip_reason(pull)
+  if reason is None and ci_run_id:
+    failed = fetch_failed_ci_jobs(repo, int(ci_run_id))
+    if failed:
+      reason = f"CI jobs failed: {', '.join(failed)}"
+  if reason:
+    text = f"Skipped #{number}: {reason}.\n"
+  else:
+    load = fetch_open_review_requests(repo)
+    pool_members = {*config.fallback.reviewers, *(login for pool in config.pools for login in pool.reviewers)}
+    without_rights = fetch_logins_without_approval_rights(repo, pool_members)
+    picks = select_reviewers(fetch_changed_files(repo, number), config, pull["user"]["login"], load, without_rights)
+    text = summary(pull, config, picks, load, without_rights)
+  print(text, end="")
+  # Unset when the script runs outside GitHub Actions.
+  summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+  if summary_path:
+    with open(summary_path, "a", encoding="utf-8") as file:
+      file.write(text)
+
+
+if __name__ == "__main__":
+  main()

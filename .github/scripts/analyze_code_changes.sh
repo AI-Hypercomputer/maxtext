@@ -425,6 +425,7 @@ EXCLUDED_FILES=(
   '^\.github/reviewers\.yml$'
   '^\.github/ISSUE_TEMPLATE/'
   '\.github/workflows/update_changelog.yml$'
+  '^\.github/workflows/assign_reviewers\.yml$'
   '^\.github/workflows/ci_pulse_publish\.yml$'
   '^\.github/workflows/check_docs_build\.yml$'
   '^\.github/workflows/docs_link_check\.yml$'
