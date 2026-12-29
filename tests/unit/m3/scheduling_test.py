@@ -218,6 +218,42 @@ class FlowMatchTrainingTest(unittest.TestCase):
     self.assertEqual(timesteps.shape, (64,))
     self.assertTrue(bool(jnp.all((timesteps >= 0) & (timesteps <= 1000))))
 
+  def test_step_mixed_batched_final_timestep(self):
+    rng = np.random.default_rng(6)
+    sample = jnp.asarray(rng.standard_normal((2, 4, 1, 2, 2)).astype(np.float32))
+    model_output = jnp.asarray(rng.standard_normal((2, 4, 1, 2, 2)).astype(np.float32))
+    for reverse_sigmas in (False, True):
+      with self.subTest(reverse_sigmas=reverse_sigmas):
+        scheduler = FlaxFlowMatchScheduler(shift=3.0, sigma_min=0.05, reverse_sigmas=reverse_sigmas)
+        state = scheduler.set_timesteps(scheduler.create_state(), num_inference_steps=5)
+        ts = jnp.array([state.timesteps[1], state.timesteps[4]])
+        batched = np.asarray(scheduler.step(state, model_output, ts, sample).prev_sample)
+        mid = np.asarray(scheduler.step(state, model_output[:1], state.timesteps[1], sample[:1]).prev_sample)
+        end = np.asarray(scheduler.step(state, model_output[1:], state.timesteps[4], sample[1:]).prev_sample)
+        np.testing.assert_allclose(batched, np.concatenate([mid, end], axis=0), rtol=0, atol=1e-6)
+        forced = np.asarray(scheduler.step(state, model_output, ts, sample, to_final=True).prev_sample)
+        final_val = 1.0 if reverse_sigmas else 0.0
+        sigmas = np.asarray(state.sigmas)[np.array([1, 4])].reshape((2, 1, 1, 1, 1))
+        expected_forced = np.asarray(sample) + np.asarray(model_output) * (final_val - sigmas)
+        np.testing.assert_allclose(forced, expected_forced, rtol=0, atol=1e-6)
+
+  def test_training_weights_fewer_steps_and_single_step(self):
+    scheduler = FlaxFlowMatchScheduler(shift=3.0)
+    state_100 = scheduler.set_timesteps(scheduler.create_state(), num_inference_steps=100, training=True)
+    w_100 = np.asarray(state_100.linear_timesteps_weights)
+    self.assertTrue(np.all(np.isfinite(w_100)))
+    np.testing.assert_allclose(float(np.mean(w_100)), 1.0, rtol=1e-5)
+    ts_100 = np.asarray(state_100.timesteps)
+    mid_idx = int(np.argmin(np.abs(ts_100 - 500.0)))
+    low_idx = int(np.argmin(np.abs(ts_100 - 100.0)))
+    high_idx = int(np.argmin(np.abs(ts_100 - 900.0)))
+    self.assertGreater(w_100[mid_idx], w_100[low_idx])
+    self.assertGreater(w_100[mid_idx], w_100[high_idx])
+    self.assertGreater(w_100[high_idx], 0.0)
+
+    state_1 = scheduler.set_timesteps(scheduler.create_state(), num_inference_steps=1, training=True)
+    np.testing.assert_allclose(np.asarray(state_1.linear_timesteps_weights), [1.0], rtol=0, atol=1e-6)
+
 
 if __name__ == "__main__":
   unittest.main()
