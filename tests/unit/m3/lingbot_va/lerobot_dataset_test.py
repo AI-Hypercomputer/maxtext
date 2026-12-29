@@ -188,6 +188,28 @@ def test_robotwin_action_pad_lead_and_short_episode_mask_and_cfg(tmp_path):
   np.testing.assert_array_equal(batch["latent_mask"][0], [True, True, True, True, False, False])
   np.testing.assert_allclose(batch["encoder_hidden_states"][0], np.full((8, 32), 7.5, dtype=np.float32))
 
+  import ml_dtypes  # pylint: disable=import-outside-toplevel
+
+  gen_bf16 = lerobot_batches(
+      str(tmp_path),
+      batch_size=1,
+      seed=0,
+      obs_cam_keys=("observation.images.agentview_rgb", "observation.images.eye_in_hand_rgb"),
+      latent_frames=6,
+      text_len=8,
+      action_dim=6,
+      action_per_frame=3,
+      used_action_ids=(0, 1, 2, 3),
+      cfg_prob=1.0,
+      prefetch=0,
+      text_dtype=ml_dtypes.bfloat16,
+  )
+  batch_bf16 = next(gen_bf16)
+  assert batch_bf16["encoder_hidden_states"].dtype == np.dtype(ml_dtypes.bfloat16)
+  np.testing.assert_allclose(
+      batch_bf16["encoder_hidden_states"][0].astype(np.float32), np.full((8, 32), 7.5, dtype=np.float32)
+  )
+
 
 def test_train_loop_lingbot_va_lerobot_end_to_end(tmp_path):
   """End-to-end `loop_diffusers.train_loop` reading a LeRobot v2.1 dataset on CPU + export."""

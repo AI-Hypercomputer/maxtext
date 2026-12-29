@@ -348,5 +348,38 @@ def test_train_loop_lingbot_va_packed_end_to_end(tmp_path):
   )
   loss = loop_diffusers.train_loop(cfg)
   assert math.isfinite(loss), f"non-finite packed loss: {loss}"
+
+  # Verify bfloat16 text_dtype matches fp32->bf16 cast bit-for-bit in packed batches.
+  import ml_dtypes  # pylint: disable=import-outside-toplevel
+  from maxtext.m3.train.packed_va_dataset import lerobot_packed_batches  # pylint: disable=import-outside-toplevel
+
+  kw = {
+      "obs_cam_keys": cam_keys,
+      "max_frames": 6,
+      "max_clips": 4,
+      "text_len": 8,
+      "action_dim": 6,
+      "action_per_frame": 4,
+      "patch_size": (1, 2, 2),
+      "s_pad": 144,
+      "used_action_ids": (0, 1, 2, 3),
+      "chunk_size": 2,
+      "window_size": 4,
+      "randomize_chunk_window": False,
+      "block_size": 8,
+      "max_sa_active": 512,
+      "max_sa_partial": 512,
+      "max_ca_active": 128,
+      "max_ca_partial": 128,
+      "prefetch": 0,
+  }
+  b_f32 = next(lerobot_packed_batches(str(data_dir), 2, 0, text_dtype=np.float32, **kw))
+  b_bf16 = next(lerobot_packed_batches(str(data_dir), 2, 0, text_dtype=ml_dtypes.bfloat16, **kw))
+  assert b_bf16["encoder_hidden_states"].dtype == np.dtype(ml_dtypes.bfloat16)
+  np.testing.assert_array_equal(
+      b_bf16["encoder_hidden_states"], b_f32["encoder_hidden_states"].astype(ml_dtypes.bfloat16)
+  )
+  assert loop_diffusers._lerobot_text_dtype(jnp.bfloat16) is ml_dtypes.bfloat16  # pylint: disable=protected-access
+  assert loop_diffusers._lerobot_text_dtype(jnp.float32) is np.float32  # pylint: disable=protected-access
   exported_cfg = loop_diffusers.restore_config(os.path.join(str(out_dir), "export"), "transformer")
   assert exported_cfg["num_layers"] == _TINY_CONFIG["num_layers"]

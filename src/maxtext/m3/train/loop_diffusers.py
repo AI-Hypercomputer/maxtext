@@ -60,6 +60,7 @@ import os
 import statistics
 import time
 from collections.abc import Callable, Sequence
+from typing import Any
 
 from absl import app
 from etils import epath
@@ -69,6 +70,7 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
+import numpy as np
 import optax
 import orbax.checkpoint as ocp
 
@@ -231,6 +233,18 @@ def tfrecord_batches(data_dir: str, batch_size: int, seed: int):
   yield from ds.prefetch(tf.data.AUTOTUNE).as_numpy_iterator()
 
 
+def _lerobot_text_dtype(activations_dtype) -> Any:
+  """Returns `ml_dtypes.bfloat16` when activations are bf16 (matches `text_emb.astype(self.dtype)`), else `np.float32`."""
+  if activations_dtype is not None and jnp.dtype(activations_dtype) == jnp.bfloat16:
+    try:
+      import ml_dtypes  # pylint: disable=import-outside-toplevel
+
+      return ml_dtypes.bfloat16
+    except ImportError:
+      pass
+  return np.float32
+
+
 def make_batch_fn(
     config,
     seed: int,
@@ -243,6 +257,7 @@ def make_batch_fn(
     obs_cam_keys: tuple[str, ...] = (),
     norm_stat=None,
     env_type: str = "",
+    text_dtype: Any = np.float32,
 ) -> Callable[[int], dict]:
   """`step -> batch` of global arrays sharded along the batch dimension, for `config.dataset_type`."""
   key = jax.random.key(seed)
@@ -286,30 +301,15 @@ def make_batch_fn(
         env_type=env_type,
         cfg_prob=cfg_prob,
         empty_emb_path=empty_emb_path,
+        text_dtype=text_dtype,
     )
     if use_local_shards:
-      slice_offsets: dict[tuple[int, int], tuple[int, int]] = {}
-      cursor = 0
-      for start, stop in local_slices:
-        slice_offsets[(start, stop)] = (cursor, cursor + (stop - start))
-        cursor += stop - start
-
-      def to_global_local(_):
-        host = next(batches)
-
-        def _slice_local(idx, arr):
-          s = idx[0]
-          lo, hi = slice_offsets[(s.start or 0, s.stop or latent_shape[0])]
-          return arr[(slice(lo, hi),) + idx[1:]]
-
-        return {
-            k: jax.make_array_from_callback(
-                (latent_shape[0], *v.shape[1:]), sharding, lambda idx, v=v: _slice_local(idx, v)
-            )
-            for k, v in host.items()
-        }
-
-      return to_global_local
+      return lambda _: jax.tree.map(
+          lambda v: jax.make_array_from_process_local_data(sharding, v, global_shape=(latent_shape[0], *v.shape[1:])),
+          next(batches),
+      )
+    if jax.process_count() == 1:
+      return lambda _: jax.make_array_from_process_local_data(sharding, next(batches))
   else:
     batches = tfrecord_batches(config.train_data_dir, latent_shape[0], seed)
 
@@ -345,6 +345,7 @@ def make_packed_batch_fn(
     max_sa_partial: int = 2048,
     max_ca_active: int = 512,
     max_ca_partial: int = 256,
+    text_dtype: Any = np.float32,
 ) -> Callable[[int], dict]:
   """`step -> packed batch` of global arrays sharded along axis 0 (`_BATCH_AXES`), for `pack_mode='pack'`."""
   from maxtext.m3.train.packed_va_dataset import lerobot_packed_batches  # pylint: disable=import-outside-toplevel
@@ -394,24 +395,16 @@ def make_packed_batch_fn(
       max_sa_partial=max_sa_partial,
       max_ca_active=max_ca_active,
       max_ca_partial=max_ca_partial,
+      text_dtype=text_dtype,
   )
 
   if use_local_shards:
-    slice_offsets: dict[tuple[int, int], tuple[int, int]] = {}
-    cursor = 0
-    for start, stop in local_slices:
-      slice_offsets[(start, stop)] = (cursor, cursor + (stop - start))
-      cursor += stop - start
-
-    def _to_global_arr_local(arr):
-      def _slice_local(idx, v=arr):
-        s = idx[0]
-        lo, hi = slice_offsets[(s.start or 0, s.stop or global_b)]
-        return v[(slice(lo, hi),) + idx[1:]]
-
-      return jax.make_array_from_callback((global_b, *arr.shape[1:]), sharding, _slice_local)
-
-    return lambda _: jax.tree.map(_to_global_arr_local, next(batches))
+    return lambda _: jax.tree.map(
+        lambda v: jax.make_array_from_process_local_data(sharding, v, global_shape=(global_b, *v.shape[1:])),
+        next(batches),
+    )
+  if jax.process_count() == 1:
+    return lambda _: jax.make_array_from_process_local_data(sharding, next(batches))
 
   return lambda _: jax.tree.map(
       lambda v: jax.make_array_from_callback(v.shape, sharding, lambda idx, v=v: v[idx]), next(batches)
@@ -1137,6 +1130,7 @@ def train_loop(config) -> float:
       train_step = make_train_step(scheduler, schedule, param_shardings, opt_shardings, grad_accum=grad_accum)
     # Walk the model and optimizer graphs once, so `nnx.jit` does not split and merge them on every step.
     step_fn = nnx.cached_partial(train_step, model, optimizer)
+    text_dtype = _lerobot_text_dtype(config.transformer.activations_dtype)
     if is_packed:
       batch_fn = make_packed_batch_fn(
           config.data,
@@ -1161,6 +1155,7 @@ def train_loop(config) -> float:
           max_sa_partial=pack_cfg["max_sa_partial"],
           max_ca_active=pack_cfg["max_ca_active"],
           max_ca_partial=pack_cfg["max_ca_partial"],
+          text_dtype=text_dtype,
       )
     else:
       batch_fn = make_batch_fn(
@@ -1174,6 +1169,7 @@ def train_loop(config) -> float:
           obs_cam_keys=tuple(getattr(config.pipeline, "obs_cam_keys", ())),
           norm_stat=getattr(config.pipeline, "norm_stat", None),
           env_type=env_type,
+          text_dtype=text_dtype,
       )
     rng = jax.random.key(config.trainer.seed)
     # xprof window: skip the first steps (compilation), then trace `profiler_steps` steps.

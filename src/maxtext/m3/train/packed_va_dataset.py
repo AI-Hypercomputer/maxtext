@@ -318,6 +318,7 @@ def pack_episode_list(
     cfg_prob: float = 0.0,
     empty_emb: np.ndarray | None = None,
     rng: np.random.Generator | None = None,
+    text_dtype: Any | None = None,
 ) -> dict[str, Any]:
   """Packs a list of raw episodes into one fixed-shape packed sample dict (ready to stack along batch axis)."""
   if not episodes:
@@ -328,6 +329,7 @@ def pack_episode_list(
   c_v, _, l_h, l_w = episodes[0][0].shape
   c_a, _, a_h, a_w = episodes[0][1].shape
   text_dim = episodes[0][3].shape[1]
+  resolved_text_dtype = episodes[0][3].dtype if text_dtype is None else text_dtype
   p_t, p_h, p_w = patch_size
   if p_t != 1:
     raise ValueError(f"Expected patch_size[0] == 1 for temporal packing, got {p_t}")
@@ -339,7 +341,7 @@ def pack_episode_list(
   actions_mask = np.zeros((c_a, max_frames, a_h, a_w), dtype=np.bool_)
   latent_mask = np.zeros((max_frames,), dtype=np.bool_)
   clip_id_per_frame = np.full((max_frames,), -1, dtype=np.int32)
-  text_emb = np.zeros((max_clips * text_len, text_dim), dtype=np.float32)
+  text_emb = np.zeros((max_clips * text_len, text_dim), dtype=resolved_text_dtype)
   video_grid_id = np.zeros((4, max_frames * v_spatial), dtype=np.float32)
   action_grid_id = np.zeros((4, max_frames * a_spatial), dtype=np.float32)
 
@@ -447,10 +449,11 @@ def lerobot_packed_batches(
     cache_episodes: int = 512,
     prefetch: int = 4,
     num_pack_workers: int = 8,
+    text_dtype: Any = np.float32,
 ) -> Iterator[dict[str, Any]]:
   """Infinite seeded iterator of multi-episode packed NumPy batches with parallel mask building & prefetch."""
   entries = _discover_episode_entries(data_dir, obs_cam_keys)
-  empty_emb = _load_empty_emb(data_dir, text_len, empty_emb_path) if cfg_prob > 0.0 else None
+  empty_emb = _load_empty_emb(data_dir, text_len, empty_emb_path, text_dtype=text_dtype) if cfg_prob > 0.0 else None
   rng = np.random.default_rng(seed)
   order = np.arange(len(entries))
   cache: OrderedDict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = OrderedDict()
@@ -467,6 +470,7 @@ def lerobot_packed_batches(
         used_action_ids=used_action_ids,
         norm_stat=norm_stat,
         env_type=env_type,
+        text_dtype=text_dtype,
     )
     if cache_episodes > 0:
       cache[idx] = raw
@@ -528,6 +532,7 @@ def lerobot_packed_batches(
         cfg_prob=cfg_prob,
         empty_emb=empty_emb,
         rng=np.random.default_rng(pack_seed),
+        text_dtype=text_dtype,
     )
 
   workers = max(1, min(num_pack_workers, batch_size))

@@ -173,6 +173,7 @@ def _load_raw_episode(
     used_action_ids: Sequence[int],
     norm_stat: Mapping[str, Sequence[float]] | None,
     env_type: str = "",
+    text_dtype: Any = np.float32,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
   """Reads and aligns one full episode from disk (cacheable across steps)."""
   import pyarrow.parquet as pq  # pylint: disable=import-outside-toplevel
@@ -223,13 +224,14 @@ def _load_raw_episode(
     text_emb = text_emb[:target_text_len]
   else:
     text_emb = np.pad(text_emb, ((0, target_text_len - text_emb.shape[0]), (0, 0)), mode="constant")
-  return cat_latents, actions, actions_mask, text_emb.astype(np.float32)
+  return cat_latents, actions, actions_mask, text_emb.astype(text_dtype)
 
 
 def _load_empty_emb(
     data_dir: str,
     target_text_len: int,
     empty_emb_path: str = "",
+    text_dtype: Any = np.float32,
 ) -> np.ndarray | None:
   """Loads `<data_dir>/empty_emb.pt` (or explicit `empty_emb_path`) for CFG text dropout, if present."""
   path = empty_emb_path or os.path.join(data_dir, "empty_emb.pt")
@@ -248,7 +250,7 @@ def _load_empty_emb(
     emb = emb[:target_text_len]
   else:
     emb = np.pad(emb, ((0, target_text_len - emb.shape[0]), (0, 0)), mode="constant")
-  return emb.astype(np.float32)
+  return emb.astype(text_dtype)
 
 
 def _crop_or_pad_episode(
@@ -336,10 +338,11 @@ def lerobot_batches(
     empty_emb_path: str = "",
     cache_episodes: int = 256,
     prefetch: int = 4,
+    text_dtype: Any = np.float32,
 ) -> Iterator[dict[str, np.ndarray]]:
   """Infinite seeded iterator of stacked NumPy batches with LRU episode caching and background prefetch."""
   entries = _discover_episode_entries(data_dir, obs_cam_keys)
-  empty_emb = _load_empty_emb(data_dir, text_len, empty_emb_path) if cfg_prob > 0.0 else None
+  empty_emb = _load_empty_emb(data_dir, text_len, empty_emb_path, text_dtype=text_dtype) if cfg_prob > 0.0 else None
   rng = np.random.default_rng(seed)
   order = np.arange(len(entries))
   cache: OrderedDict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = OrderedDict()
@@ -356,6 +359,7 @@ def lerobot_batches(
         used_action_ids=used_action_ids,
         norm_stat=norm_stat,
         env_type=env_type,
+        text_dtype=text_dtype,
     )
     if cache_episodes > 0:
       cache[idx] = raw
