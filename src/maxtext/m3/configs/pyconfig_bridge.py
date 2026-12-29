@@ -284,6 +284,7 @@ def _check_moe_flags(preset: ModelConfig, pyd_cfg: Any, explicit_keys: set[str])
         ("moe_row_scale_placement", "tc"),
         ("moe_tc_ragged_3d_gmm", False),
         ("moe_tc_ragged_flatten_block_size", 0),
+        ("moe_fused_bwd_quant", False),
     ):
       if key in explicit_keys:
         continue
