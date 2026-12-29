@@ -376,11 +376,22 @@ class MaxTextForCausalLM(nnx.Module):
     self.cfg = vllm_config.model_config
     self.maxtext_config = _maxtext_config_for(vllm_config)
     validate_hybrid_detection(self.maxtext_config.decoder_block, get_hf_text_config(self.cfg))
-    self.multimodal_handler = get_multimodal_handler(self.maxtext_config.model_name)
+    if self.maxtext_config.use_multimodal:
+      self.multimodal_handler = get_multimodal_handler(self.maxtext_config.model_name)
+    else:
+      self.multimodal_handler = None
+      if self.cfg.is_multimodal_model:
+        mm_config = self.cfg.multimodal_config
+        mm_limits = mm_config.limit_per_prompt if mm_config is not None else {}
+        limits_zeroed = bool(mm_limits) and all(limit.count == 0 for limit in mm_limits.values())
+        if mm_config is None or mm_config.enable_mm_embeds or self.cfg.supports_multimodal_inputs or not limits_zeroed:
+          raise ValueError(
+              f"use_multimodal=False for {self.maxtext_config.model_name!r} is incompatible with an active "
+              "vLLM multimodal configuration; register the adapter with use_multimodal=False, or disable "
+              "enable_mm_embeds and set all supported limit_mm_per_prompt counts to 0."
+          )
     self.num_deepstack_layers = (
-        self.multimodal_handler.num_deepstack_layers(self.maxtext_config)
-        if self.multimodal_handler is not None and self.maxtext_config.use_multimodal
-        else 0
+        self.multimodal_handler.num_deepstack_layers(self.maxtext_config) if self.multimodal_handler is not None else 0
     )
 
     # Model configuration
