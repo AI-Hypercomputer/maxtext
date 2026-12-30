@@ -156,6 +156,8 @@ class Transformer(nnx.Module):
 
     # If MTP is enabled via config, set up the MTP block.
     if getattr(self.config, "mtp_num_layers", 0) > 0:
+      if self.config.decoder_block == DecoderBlockType.FLINT:
+        raise ValueError("flint does not support multi-token prediction (mtp_num_layers > 0).")
       # Get the list of layer blueprints for the current model.
       layer_types = self.decoder.get_decoder_layers()
       # For MTP, we use the DecoderLayer blueprint to ensure architectural consistency.
