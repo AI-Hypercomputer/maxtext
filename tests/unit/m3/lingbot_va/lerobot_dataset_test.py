@@ -33,7 +33,7 @@ import torch
 
 from maxtext.m3.configs import config as config_lib
 from maxtext.m3.train import loop_diffusers
-from maxtext.m3.train.lerobot_dataset import lerobot_batches
+from maxtext.m3.models.lingbot_va.lerobot_dataset import lerobot_batches
 
 # pylint: enable=wrong-import-position
 

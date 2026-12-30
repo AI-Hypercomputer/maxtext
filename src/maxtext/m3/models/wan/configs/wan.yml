@@ -308,6 +308,8 @@ trainer:
   snr_gamma: -1.0
   remat_policy: "NONE"
   names_which_can_be_saved: []
+  peak_tflops_per_chip: 918.0
+  export_after_training: True
   names_which_can_be_offloaded: []
   enable_tile_search: False
   tile_search_mode: "smart"

@@ -20,9 +20,12 @@ embeddings (`latents/chunk-*/<cam_key>/episode_*_<start>_<end>.pth`), as shipped
 `robbyant/libero-long-lerobot` and `robbyant/robotwin-clean-and-aug-lerobot`.
 """
 
+from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
 import json
 import os
+import queue
+import threading
 from typing import Any
 
 import numpy as np
@@ -133,18 +136,17 @@ def _align_and_normalize_actions(
   return aligned, mask
 
 
-def _load_episode_sample(
+def _load_raw_episode(
     entry: Mapping[str, Any],
     *,
-    target_latent_frames: int,
     target_text_len: int,
     action_dim: int,
     action_per_frame: int,
     used_action_ids: Sequence[int],
     norm_stat: Mapping[str, Sequence[float]] | None,
-    rng: np.random.Generator,
-) -> dict[str, np.ndarray]:
-  """Loads one LeRobot episode and crops/pads it to `(target_latent_frames, target_text_len)`."""
+    text_dtype: Any = np.float32,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+  """Reads and aligns one full episode from disk (cacheable across steps)."""
   import pyarrow.parquet as pq  # pylint: disable=import-outside-toplevel
   import torch  # pylint: disable=import-outside-toplevel
 
@@ -183,7 +185,25 @@ def _load_episode_sample(
       norm_stat=norm_stat,
   )
 
-  # Crop or pad temporally to `target_latent_frames` for static JAX shapes.
+  # Crop or pad text embeddings to `target_text_len`.
+  if text_emb.shape[0] >= target_text_len:
+    text_emb = text_emb[:target_text_len]
+  else:
+    text_emb = np.pad(text_emb, ((0, target_text_len - text_emb.shape[0]), (0, 0)), mode="constant")
+  return cat_latents, actions, actions_mask, text_emb.astype(text_dtype)
+
+
+def _crop_or_pad_episode(
+    cat_latents: np.ndarray,
+    actions: np.ndarray,
+    actions_mask: np.ndarray,
+    text_emb: np.ndarray,
+    *,
+    target_latent_frames: int,
+    rng: np.random.Generator,
+) -> dict[str, np.ndarray]:
+  """Randomly crops or pads a cached episode to `target_latent_frames`."""
+  latent_num_frames = cat_latents.shape[1]
   if latent_num_frames >= target_latent_frames:
     max_offset = latent_num_frames - target_latent_frames
     offset = int(rng.integers(0, max_offset + 1)) if max_offset > 0 else 0
@@ -196,18 +216,37 @@ def _load_episode_sample(
     actions = np.pad(actions, ((0, 0), (0, pad_f), (0, 0), (0, 0)), mode="constant")
     actions_mask = np.pad(actions_mask, ((0, 0), (0, pad_f), (0, 0), (0, 0)), mode="constant")
 
-  # Crop or pad text embeddings to `target_text_len`.
-  if text_emb.shape[0] >= target_text_len:
-    text_emb = text_emb[:target_text_len]
-  else:
-    text_emb = np.pad(text_emb, ((0, target_text_len - text_emb.shape[0]), (0, 0)), mode="constant")
-
   return {
       "latents": cat_latents,
       "actions": actions,
       "actions_mask": actions_mask,
-      "encoder_hidden_states": text_emb.astype(np.float32),
+      "encoder_hidden_states": text_emb,
   }
+
+
+def _load_episode_sample(
+    entry: Mapping[str, Any],
+    *,
+    target_latent_frames: int,
+    target_text_len: int,
+    action_dim: int,
+    action_per_frame: int,
+    used_action_ids: Sequence[int],
+    norm_stat: Mapping[str, Sequence[float]] | None,
+    rng: np.random.Generator,
+) -> dict[str, np.ndarray]:
+  """Loads one LeRobot episode and crops/pads it to `(target_latent_frames, target_text_len)`."""
+  cat_latents, actions, actions_mask, text_emb = _load_raw_episode(
+      entry,
+      target_text_len=target_text_len,
+      action_dim=action_dim,
+      action_per_frame=action_per_frame,
+      used_action_ids=used_action_ids,
+      norm_stat=norm_stat,
+  )
+  return _crop_or_pad_episode(
+      cat_latents, actions, actions_mask, text_emb, target_latent_frames=target_latent_frames, rng=rng
+  )
 
 
 def lerobot_batches(
@@ -222,29 +261,71 @@ def lerobot_batches(
     action_per_frame: int,
     used_action_ids: Sequence[int] = (),
     norm_stat: Mapping[str, Sequence[float]] | None = None,
+    cache_episodes: int = 256,
+    prefetch: int = 4,
+    text_dtype: Any = np.float32,
 ) -> Iterator[dict[str, np.ndarray]]:
-  """Infinite seeded iterator of stacked NumPy batches from a LeRobot v2.1 precomputed-latent dataset."""
+  """Infinite seeded iterator of stacked NumPy batches with LRU episode caching and background prefetch."""
   entries = _discover_episode_entries(data_dir, obs_cam_keys)
   rng = np.random.default_rng(seed)
   order = np.arange(len(entries))
-  cursor = len(order)
-  while True:
+  cache: OrderedDict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = OrderedDict()
+
+  def _get_episode(idx: int):
+    if idx in cache:
+      cache.move_to_end(idx)
+      return cache[idx]
+    raw = _load_raw_episode(
+        entries[idx],
+        target_text_len=text_len,
+        action_dim=action_dim,
+        action_per_frame=action_per_frame,
+        used_action_ids=used_action_ids,
+        norm_stat=norm_stat,
+        text_dtype=text_dtype,
+    )
+    if cache_episodes > 0:
+      cache[idx] = raw
+      if len(cache) > cache_episodes:
+        cache.popitem(last=False)
+    return raw
+
+  def _make_batch(cursor_ref: list[int]) -> dict[str, np.ndarray]:
     samples = []
     for _ in range(batch_size):
-      if cursor >= len(order):
+      if cursor_ref[0] >= len(order):
         rng.shuffle(order)
-        cursor = 0
-      samples.append(
-          _load_episode_sample(
-              entries[int(order[cursor])],
-              target_latent_frames=latent_frames,
-              target_text_len=text_len,
-              action_dim=action_dim,
-              action_per_frame=action_per_frame,
-              used_action_ids=used_action_ids,
-              norm_stat=norm_stat,
-              rng=rng,
-          )
-      )
-      cursor += 1
-    yield {k: np.stack([s[k] for s in samples], axis=0) for k in samples[0]}
+        cursor_ref[0] = 0
+      idx = int(order[cursor_ref[0]])
+      cursor_ref[0] += 1
+      raw = _get_episode(idx)
+      samples.append(_crop_or_pad_episode(*raw, target_latent_frames=latent_frames, rng=rng))
+    return {k: np.stack([s[k] for s in samples], axis=0) for k in samples[0]}
+
+  if prefetch <= 0:
+    cursor_ref = [len(order)]
+    while True:
+      yield _make_batch(cursor_ref)
+
+  q: queue.Queue[dict[str, np.ndarray] | BaseException] = queue.Queue(maxsize=prefetch)
+  stop = threading.Event()
+
+  def _producer():
+    cursor_ref = [len(order)]
+    try:
+      while not stop.is_set():
+        batch = _make_batch(cursor_ref)
+        q.put(batch)
+    except BaseException as exc:  # pylint: disable=broad-exception-caught
+      q.put(exc)
+
+  thread = threading.Thread(target=_producer, daemon=True)
+  thread.start()
+  try:
+    while True:
+      item = q.get()
+      if isinstance(item, BaseException):
+        raise item
+      yield item
+  finally:
+    stop.set()
