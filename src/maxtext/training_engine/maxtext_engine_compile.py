@@ -171,7 +171,7 @@ class AbstractMaxTextEngine(maxtext_engine.MaxTextTrainingEngine):  # pylint: di
     )
     self._kernels_compiled = False
 
-  def _build_model(self, wrap_with_tunix_adapter: bool, tokenizer_pad_id: int | None) -> Any:
+  def _build_model(self) -> Any:
     """Returns the model with `jax.ShapeDtypeStruct` weights on their real shardings.
 
     The same `create_nnx_abstract_model` call `from_pretrained` makes before it materializes
@@ -183,8 +183,8 @@ class AbstractMaxTextEngine(maxtext_engine.MaxTextTrainingEngine):  # pylint: di
         model_mode=common_types.MODEL_MODE_TRAIN,
         rng_key=self._init_rng,
     )
-    if wrap_with_tunix_adapter:
-      abstract_model = tunix_adapter.TunixMaxTextAdapter.from_config(abstract_model, self._config, tokenizer_pad_id)
+    if self._wrap_with_tunix_adapter:
+      abstract_model = tunix_adapter.TunixMaxTextAdapter.from_config(abstract_model, self._config, self._tokenizer_pad_id)
     return abstract_model
 
   def _build_optimizer(self, tx: Any) -> Any:

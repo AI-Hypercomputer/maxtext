@@ -374,7 +374,8 @@ def configure_qwen3_8_flash_next_engine(engine):
   import optax
 
   engine.with_loss_fn(qwen3_8_engine_loss_fn, has_aux=True)
-  engine.with_gen_model_input_fn(None)
+  if hasattr(engine, "with_gen_model_input_fn"):
+    engine.with_gen_model_input_fn(None)
   if getattr(engine._config, "skip_step_on_spikes", False) and hasattr(engine, "_learning_rate_schedule"):
     # Keep `skip_step_on_spikes` outermost so `opt_state["is_skipped"]` remains a top-level dict entry.
     from maxtext.optimizers import optimizers  # pylint: disable=no-name-in-module

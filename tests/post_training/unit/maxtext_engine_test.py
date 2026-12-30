@@ -352,8 +352,8 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.assertTrue(issubclass(rl_engine.RLTrainingEngine, base_engine.BaseTrainingEngine))
     self.assertTrue(issubclass(pretrain_engine.PreTrainingEngine, base_engine.BaseTrainingEngine))
     self.assertIs(maxtext_engine.MaxTextTrainingEngine, rl_engine.RLTrainingEngine)
-    unimplemented_stubs = {"from_configs"}
     implemented_on_base = {
+        "from_configs",
         "model",
         "optimizer",
         "state",
@@ -376,7 +376,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     }
     writable_base_props = {"model", "optimizer", "state", "train_step"}
     for name, member in base_engine.BaseTrainingEngine.__dict__.items():
-      if name.startswith("_") or name in unimplemented_stubs:
+      if name.startswith("_"):
         continue
       if name in implemented_on_base:
         self.assertNotIn(
@@ -3395,7 +3395,7 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
     self.assertEqual(buf.weighted_metrics["sub_mt"].tag, "preserved")
 
   def test_decoupled_training_engine_modules_import_without_tunix(self):
-    """All decoupled training_engine helper modules import cleanly when Tunix/vLLM/Raiden are blocked."""
+    """Decoupled helper and base/pretrain engine modules import cleanly without Tunix/vLLM/Raiden."""
     pkg = engine_types.__package__
     script = """
 import importlib
@@ -3405,7 +3405,7 @@ from importlib.abc import MetaPathFinder
 
 sys.path[:] = json.loads(sys.argv[1])
 pkg = sys.argv[2]
-blocked_segments = ("tunix", "vllm", "tpu_raiden", "tpu_sync", "maxtext_utils")
+blocked_segments = ["tunix", "vllm", "tpu_raiden", "tpu_sync", "maxtext_utils"]
 
 def _is_blocked(mod_name: str) -> bool:
   return any(
@@ -3426,14 +3426,21 @@ sys.meta_path.insert(0, BlockFinder())
 for mod in (
     "engine_types",
     "engine_kernels",
-    "base_engine",
-    "pretrain_engine",
     "engine_sharding",
     "metrics",
     "inflight_throttler",
     "checkpointing",
     "micro_step_profiler",
     "memory_report",
+):
+  importlib.import_module(f"{pkg}.{mod}")
+  leaked = [m for m in sys.modules if _is_blocked(m)]
+  assert not leaked, f"Blocked modules loaded when importing {pkg}.{mod}: {leaked}"
+
+blocked_segments[:] = ["tunix", "vllm", "tpu_raiden", "tpu_sync", "rl_engine"]
+for mod in (
+    "base_engine",
+    "pretrain_engine",
 ):
   importlib.import_module(f"{pkg}.{mod}")
   leaked = [m for m in sys.modules if _is_blocked(m)]
@@ -3460,25 +3467,13 @@ for mod in (
 
   def test_base_training_engine_standalone_compile_and_default_hooks(self):
     """BaseTrainingEngine compiles kernels standalone using its unoverridden default hooks."""
-    mesh = jax.sharding.Mesh(
-        maxtext_utils.create_device_mesh(self.mock_config),
-        self.mock_config.mesh_axes,
-    )
+    from maxtext.trainers.pre_train import train as maxtext_train  # pylint: disable=g-import-not-at-top,import-outside-toplevel
 
-    class _StandaloneBaseEngine(base_engine.BaseTrainingEngine):  # pylint: disable=abstract-method
-      """Minimal concrete BaseTrainingEngine subclass without RL overrides."""
-
-      def __init__(self, config, engine_mesh):
-        super().__init__(config, mesh=engine_mesh)
-        self._model = DummyNNXModel()
-        self._optimizer = self._build_optimizer(optax.sgd(0.01))
-
-    engine = _StandaloneBaseEngine(self.mock_config, mesh)
+    engine = base_engine.BaseTrainingEngine(self.mock_config)
     batch = {"inputs": jnp.ones((2, 2)), "targets": jnp.ones((2, 2))}
 
-    # Without with_loss_fn(), BaseTrainingEngine raises ValueError instead of importing train.py.
-    with self.assertRaisesRegex(ValueError, r"has no default loss function; call with_loss_fn\(\) first\."):
-      engine.compile_kernels(batch)
+    # Without with_loss_fn(), BaseTrainingEngine defaults lazily to MaxText's pre-train loss.
+    self.assertIs(engine._default_loss_fn(), maxtext_train.loss_fn)
 
     # Default _resolve_dummy_data is identity and _normalize_loss_output returns engine_types.
     self.assertIs(engine._resolve_dummy_data(batch), batch)
@@ -3515,22 +3510,10 @@ for mod in (
     self.assertIsNotNone(engine._compiled_fwd_bwd)
     self.assertIsNotNone(engine._compiled_accumulate)
     self.assertIsNotNone(engine._compiled_update)
+    engine.close()
 
   def test_base_training_engine_standalone_execution_and_checkpointing(self):
     """BaseTrainingEngine executes steps, eval, fwd_only, checkpointing, and close standalone."""
-    mesh = jax.sharding.Mesh(
-        maxtext_utils.create_device_mesh(self.mock_config),
-        self.mock_config.mesh_axes,
-    )
-
-    class _StandaloneBaseEngine(base_engine.BaseTrainingEngine):  # pylint: disable=abstract-method
-      """Minimal concrete BaseTrainingEngine subclass using all default hooks."""
-
-      def __init__(self, config, engine_mesh, checkpoint_manager=None):
-        super().__init__(config, mesh=engine_mesh)
-        self._model = DummyNNXModel()
-        self._optimizer = self._build_optimizer(optax.sgd(0.1))
-        self._checkpoint_manager = checkpoint_manager
 
     def _loss_fn(model, config, data, dropout_rng, params, is_train=True):
       del config, dropout_rng, params, is_train
@@ -3542,7 +3525,7 @@ for mod in (
           {"aux_val": jnp.array(1.0)},
       )
 
-    engine = _StandaloneBaseEngine(self.mock_config, mesh)
+    engine = base_engine.BaseTrainingEngine(self.mock_config)
     engine.with_loss_fn(_loss_fn)
     engine.with_fwd_only_fn(lambda model, data: jnp.sum(model.weights[...] * data["inputs"]))
 
@@ -3577,7 +3560,8 @@ for mod in (
 
     # Checkpointing enabled in config without a CheckpointManager fails fast with RuntimeError.
     ckpt_cfg = self.setup_config(enable_checkpointing=True, save_checkpoint_on_completion=True)
-    unconfigured = _StandaloneBaseEngine(ckpt_cfg, mesh, checkpoint_manager=None)
+    with mock.patch.object(checkpointing, "CheckpointManager", return_value=None):
+      unconfigured = base_engine.BaseTrainingEngine(ckpt_cfg)
     with self.assertRaisesRegex(RuntimeError, "no CheckpointManager is configured"):
       unconfigured.save_checkpoint()
     with self.assertRaisesRegex(RuntimeError, "no CheckpointManager is configured"):
@@ -3591,7 +3575,8 @@ for mod in (
     mock_mgr.save_checkpoint.return_value = True
     mock_mgr.get_latest_step.return_value = 7
     mock_mgr.restore_checkpoint.return_value = (7, {"additional_metadata": {"tag": "restored"}})
-    ckpt_engine = _StandaloneBaseEngine(ckpt_cfg, mesh, checkpoint_manager=mock_mgr)
+    with mock.patch.object(checkpointing, "CheckpointManager", return_value=mock_mgr):
+      ckpt_engine = base_engine.BaseTrainingEngine(ckpt_cfg)
     ckpt_engine.save_checkpoint(metadata={"tag": "saved"})
     mock_mgr.save_checkpoint.assert_called_once()
     save_kwargs = mock_mgr.save_checkpoint.call_args.kwargs

@@ -25,12 +25,11 @@ from typing import Any, Optional, TypeVar
 
 from absl import logging
 from flax import nnx
-from flax.core.spmd import logical_axis_rules
 import jax
 import jax.numpy as jnp
 from maxtext import weights
-from maxtext.common import common_types
 from maxtext.configs import pyconfig
+from maxtext.integration.tunix import tunix_adapter
 from maxtext.integration.tunix.weight_mapping import raiden_unscan
 from maxtext.integration.vllm import weight_converter
 from maxtext.integration.vllm.convert_utils import (
@@ -38,18 +37,12 @@ from maxtext.integration.vllm.convert_utils import (
     resolve_prefuse_moe_weights,
     resolve_rollout_tp,
 )
-from maxtext.optimizers import optimizers
-from maxtext.trainers.pre_train import train as maxtext_train
 from maxtext.training_engine import base_engine
-from maxtext.training_engine import checkpointing
 from maxtext.training_engine import engine_kernels
-from maxtext.training_engine import engine_sharding
 from maxtext.training_engine import engine_types
 from maxtext.training_engine import inflight_throttler
 from maxtext.training_engine import metrics as metrics_module
 from maxtext.training_engine import micro_step_profiler as profiler_module
-from maxtext.utils import model_creation_utils
-from maxtext.utils import train_utils
 import numpy as np
 from orbax.checkpoint import v1 as ocp
 from tunix.rl.common import datatypes
@@ -192,7 +185,7 @@ def _filter_aligned_patch_capacity_fn(
   return _guarded
 
 
-class RLTrainingEngine(base_engine.BaseTrainingEngine):  # pylint: disable=abstract-method
+class RLTrainingEngine(base_engine.BaseTrainingEngine):
   """RL engine conforming to `tunix.rl.train.AbstractTrainer`.
 
   Inherits core step compilation and execution (`compile`, `compile_kernels`, `fwd_bwd`,
@@ -211,7 +204,7 @@ class RLTrainingEngine(base_engine.BaseTrainingEngine):  # pylint: disable=abstr
   - Raw `"nnx"` checkpoint format compatibility for existing RL workflows.
   """
 
-  def __init__(
+  def __init__(  # pylint: disable=too-many-positional-arguments
       self,
       training_config: pyconfig.HyperParameters,
       mesh: jax.sharding.Mesh | None = None,
@@ -249,10 +242,6 @@ class RLTrainingEngine(base_engine.BaseTrainingEngine):  # pylint: disable=abstr
         if `parameter_memory_host_offload` is set, or if `logical_axis_rules_for_eval` differs from
         `logical_axis_rules`.
     """
-    if not isinstance(training_config, pyconfig.HyperParameters):
-      raise TypeError(
-          f"RLTrainingEngine requires a pyconfig.HyperParameters instance, got {type(training_config).__name__}"
-      )
     if raiden_patch_capacity_fn is not None and not callable(raiden_patch_capacity_fn):
       raise TypeError(f"raiden_patch_capacity_fn must be callable or None, got {type(raiden_patch_capacity_fn).__name__}")
     if wrap_with_tunix_adapter:
@@ -264,60 +253,15 @@ class RLTrainingEngine(base_engine.BaseTrainingEngine):  # pylint: disable=abstr
       if mesh is None:
         raise ValueError("wrap_with_tunix_adapter=True requires a mesh; the adapter is built under it.")
 
-    # This engine has no LoRA path
-    if training_config.lora.enable_lora:
-      raise NotImplementedError(
-          "RLTrainingEngine does not support LoRA, but lora.enable_lora=True was set. "
-          "This engine trains all parameters, set lora.enable_lora=False to train with this engine."
-      )
-    # This engine has no path that keeps the weights in host memory, so reject the flag rather
-    # than silently leave every weight in HBM.
-    if training_config.parameter_memory_host_offload:
-      raise NotImplementedError(
-          "RLTrainingEngine does not support parameter_memory_host_offload; set it to False. "
-          "optimizer_memory_host_offload is supported."
-      )
-    # `train.py` evaluates under `logical_axis_rules_for_eval`; this engine evaluates under the
-    # training rules, so reject a different eval rule set rather than silently ignore it.
-    eval_rules = engine_sharding.normalize_axis_rules(training_config.logical_axis_rules_for_eval or ())
-    if eval_rules and eval_rules != engine_sharding.normalize_axis_rules(training_config.logical_axis_rules):
-      raise NotImplementedError(
-          "RLTrainingEngine evaluates under the training logical_axis_rules and does not support separate "
-          "eval rules, but logical_axis_rules_for_eval differs from them (custom_mesh_and_rule_for_eval="
-          f"{training_config.custom_mesh_and_rule_for_eval.value!r}). Leave custom_mesh_and_rule_for_eval unset, "
-          "or set it to the same value as custom_mesh_and_rule."
-      )
-    # Which parameters `trainable_parameters_mask` freezes, as a function of the parameter tree,
-    # or None when it freezes none. `_freeze_mask` caches its value for the compiled kernels.
+    self._wrap_with_tunix_adapter = wrap_with_tunix_adapter
+    self._tokenizer_pad_id = tokenizer_pad_id
+    self._gen_model_input_fn: Callable[[Any], dict[str, Any]] | None = None
     super().__init__(
         training_config,
         mesh=mesh,
-        freeze_mask_fn=optimizers.get_path_mask_fn(training_config.trainable_parameters_mask, match_returns_true=False),
+        checkpoint_multiprocessing_options=checkpoint_multiprocessing_options,
     )
-    self._checkpoint_multiprocessing_options = checkpoint_multiprocessing_options
-    self._init_rng = jax.random.PRNGKey(training_config.init_weights_seed)
-    self._gen_model_input_fn: Callable[[Any], dict[str, Any]] | None = None
-    if not training_config.model_name:
-      raise ValueError("training_config.model_name must be specified")
-    self._model = self._build_model(wrap_with_tunix_adapter, tokenizer_pad_id)
-    if self._mesh is None:
-      raise ValueError("Model builder must provide or derive a device mesh.")
-    # `create_training_optimizer` returns a raw optax GradientTransformation. `TrainStateNNX.apply_gradients`
-    # calls `optimizer.update(model, grads)`, which is the nnx.Optimizer signature, and
-    # `checkpointing.CheckpointState` expects an nnx.Optimizer too, so wrap it here. `wrt=nnx.Param`
-    # covers every parameter, which is correct only because LoRA is rejected above.
-    self._learning_rate_schedule, tx = train_utils.create_training_optimizer(self._config, self._model, mesh=self._mesh)
-    self._optimizer = self._build_optimizer(tx)
-    if self._config.use_m3_model:
-      from maxtext.m3 import models as m3_models  # pylint: disable=g-import-not-at-top,import-outside-toplevel
 
-      m3_models.configure_engine(self)
-
-    self._checkpoint_manager = checkpointing.CheckpointManager(
-        checkpoint_dir=self._checkpoint_dir(),
-        config=self._config,
-        multiprocessing_options=self._checkpoint_multiprocessing_options,
-    )
     self._metrics_recorder = metrics_module.MetricsRecorder()
     self._eval_metrics_recorder = metrics_module.MetricsRecorder(mode=metrics_module.Mode.EVAL)
     self._metrics_logger = metrics_module.MetricsLogger(config=self._config)
@@ -355,39 +299,12 @@ class RLTrainingEngine(base_engine.BaseTrainingEngine):  # pylint: disable=abstr
     else:
       self._weight_converter = None
 
-    # Settle optimizer moments up front so step-0 eval, weight sync, or deferred `compile(None)`
-    # sees the final sharding and pinned-host offload layout.
-    if self._config.optimizer_memory_host_offload:
-      self._settle_state()
-
-  def _build_model(self, wrap_with_tunix_adapter: bool, tokenizer_pad_id: int | None) -> Any:
-    """Returns the model to train, adopting a mesh when this engine was given none."""
-    # `from_pretrained` restores through the Orbax v0 API, which takes the v0 options.
-    mp_options = self._checkpoint_multiprocessing_options
-    mp_options = None if mp_options is None else mp_options.v0()
-    # Built under the logical axis rules, which some layers check at `__init__` (Tokamax ring
-    # attention validates its sequence sharding there), and with any caller's `jax.set_mesh`
-    # cleared: under a set mesh, `nnx.eval_shape` in `create_nnx_abstract_model` re-derives each
-    # variable's sharding from its logical names and raises on names the rules leave unmapped.
-    # `from_pretrained` enters the mesh itself where it needs one.
-    # `_mesh` is initialized in `BaseTrainingEngine.__init__`.
-    # pylint: disable=access-member-before-definition
-    with jax.set_mesh(None), logical_axis_rules(self._config.logical_axis_rules):
-      model_or_model_mesh_pair = model_creation_utils.from_pretrained(
-          config=self._config,
-          mesh=self._mesh,
-          model_mode=common_types.MODEL_MODE_TRAIN,
-          rng_key=self._init_rng,
-          wrap_with_tunix_adapter=wrap_with_tunix_adapter,
-          tokenizer_pad_id=tokenizer_pad_id,
-          multiprocessing_options=mp_options,
-      )
-    # `from_pretrained` returns `(model, mesh)` only when it had to derive the mesh itself. Adopt the
-    # derived one so `self._model` is always a module and `compile()` can still build shardings.
-    if self._mesh is not None:
-      return model_or_model_mesh_pair
-    # pylint: enable=access-member-before-definition
-    model, self._mesh = model_or_model_mesh_pair
+  def _build_model(self) -> Any:
+    """Returns the model to train, optionally wrapping it in `TunixMaxTextAdapter`."""
+    model = super()._build_model()
+    if self._wrap_with_tunix_adapter:
+      with self._mesh:
+        return tunix_adapter.TunixMaxTextAdapter.from_config(model, self._config, self._tokenizer_pad_id)
     return model
 
   # ---------------------------------------------------------------------------
@@ -419,10 +336,6 @@ class RLTrainingEngine(base_engine.BaseTrainingEngine):  # pylint: disable=abstr
     self._compiled_eval = None
     self._compiled_eval_signature = None
     return self
-
-  def _default_loss_fn(self) -> Callable[..., Any]:
-    """Returns MaxText's autoregressive pre-train loss as the default loss callable."""
-    return maxtext_train.loss_fn
 
   def _invoke_loss(self, model: Any, batch: Any, *, is_train: bool) -> Any:
     """Invokes the active loss callable, unpacking kwargs when `gen_model_input_fn` is set."""
@@ -970,6 +883,23 @@ class RLTrainingEngine(base_engine.BaseTrainingEngine):  # pylint: disable=abstr
           raw.delete()
     return released
 
+  def _cleanup_rl_resources(self) -> None:
+    """Releases throttler, metrics recorder, and metrics logger resources."""
+    try:
+      self._throttler.cleanup()
+    finally:
+      try:
+        self._metrics_recorder.cleanup()
+      finally:
+        self._metrics_logger.cleanup()
+
+  def _close_resources(self) -> None:
+    """Releases checkpoint and RL runtime resources without writing a final checkpoint."""
+    try:
+      super()._close_resources()
+    finally:
+      self._cleanup_rl_resources()
+
   def close(self) -> None:
     """Closes the trainer, writes buffered metrics and final checkpoint."""
     if self._profiler is not None:
@@ -984,10 +914,4 @@ class RLTrainingEngine(base_engine.BaseTrainingEngine):  # pylint: disable=abstr
     try:
       super().close()
     finally:
-      try:
-        self._throttler.cleanup()
-      finally:
-        try:
-          self._metrics_recorder.cleanup()
-        finally:
-          self._metrics_logger.cleanup()
+      self._cleanup_rl_resources()

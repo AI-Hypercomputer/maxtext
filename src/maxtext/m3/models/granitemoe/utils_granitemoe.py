@@ -151,5 +151,6 @@ def granitemoe_engine_loss_fn(
 def configure_granitemoe_engine(engine: Any) -> Any:
   """Registers `granitemoe_engine_loss_fn` on `MaxTextTrainingEngine` via `with_loss_fn(..., has_aux=True)`."""
   engine.with_loss_fn(granitemoe_engine_loss_fn, has_aux=True)
-  engine.with_gen_model_input_fn(None)
+  if hasattr(engine, "with_gen_model_input_fn"):
+    engine.with_gen_model_input_fn(None)
   return engine

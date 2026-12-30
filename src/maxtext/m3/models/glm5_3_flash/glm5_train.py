@@ -133,7 +133,8 @@ def configure_glm5_engine(engine: Any) -> Any:
       glm5_engine_loss_fn,
       has_aux=True,
   )
-  engine.with_gen_model_input_fn(None)
+  if hasattr(engine, "with_gen_model_input_fn"):
+    engine.with_gen_model_input_fn(None)
 
   # pylint: disable=protected-access
   base_tx = engine._optimizer.tx

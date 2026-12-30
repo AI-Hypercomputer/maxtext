@@ -42,12 +42,18 @@ from flax import nnx
 from flax.core.spmd import logical_axis_rules
 import jax
 import jax.numpy as jnp
+from maxtext.common import common_types
 from maxtext.common import train_state_nnx
+from maxtext.configs import pyconfig
 from maxtext.m3.infra import offload as m3_offload
+from maxtext.optimizers import optimizers
 from maxtext.training_engine import checkpointing
 from maxtext.training_engine import engine_kernels
 from maxtext.training_engine import engine_sharding
 from maxtext.training_engine import engine_types
+from maxtext.utils import model_creation_utils
+from maxtext.utils import train_utils
+from orbax.checkpoint import v1 as ocp
 
 _EngineT = TypeVar("_EngineT", bound="BaseTrainingEngine")
 
@@ -62,14 +68,58 @@ class BaseTrainingEngine:
 
   def __init__(
       self,
-      config: Any,
+      training_config: pyconfig.HyperParameters,
       mesh: jax.sharding.Mesh | None = None,
       *,
-      freeze_mask_fn: Callable[[Any], Any] | None = None,
+      checkpoint_multiprocessing_options: ocp.options.MultiprocessingOptions | None = None,
   ) -> None:
-    """Initializes base engine state, accumulation buffers, and compilation caches."""
-    self._config = config
+    """Initializes the training engine state, sharded model, optimizer, and checkpointer.
+
+    Args:
+      training_config: MaxText HyperParameters configuration instance.
+      mesh: Optional SPMD device mesh.
+      checkpoint_multiprocessing_options: Orbax multiprocessing options for every checkpoint
+        this engine saves or restores (including `load_parameters_path`), e.g. to scope
+        barriers and the primary host to the processes of `mesh`. None keeps Orbax's
+        all-process defaults.
+
+    Raises:
+      TypeError: If `training_config` is not a `pyconfig.HyperParameters` instance.
+      ValueError: If `training_config.model_name` is not specified or empty, or if the model
+        builder neither receives nor derives a device mesh.
+      NotImplementedError: If `training_config.lora.enable_lora` is True, if
+        `parameter_memory_host_offload` is set, or if `logical_axis_rules_for_eval` differs
+        from `logical_axis_rules`.
+    """
+    if not isinstance(training_config, pyconfig.HyperParameters):
+      raise TypeError(
+          f"{type(self).__name__} requires a pyconfig.HyperParameters instance, got {type(training_config).__name__}"
+      )
+    if training_config.lora.enable_lora:
+      raise NotImplementedError(
+          f"{type(self).__name__} does not support LoRA, but lora.enable_lora=True was set. "
+          "This engine trains all parameters, set lora.enable_lora=False to train with this engine."
+      )
+    if training_config.parameter_memory_host_offload:
+      raise NotImplementedError(
+          f"{type(self).__name__} does not support parameter_memory_host_offload; set it to False. "
+          "optimizer_memory_host_offload is supported."
+      )
+    eval_rules = engine_sharding.normalize_axis_rules(training_config.logical_axis_rules_for_eval or ())
+    if eval_rules and eval_rules != engine_sharding.normalize_axis_rules(training_config.logical_axis_rules):
+      raise NotImplementedError(
+          f"{type(self).__name__} evaluates under the training logical_axis_rules and does not support separate "
+          "eval rules, but logical_axis_rules_for_eval differs from them (custom_mesh_and_rule_for_eval="
+          f"{training_config.custom_mesh_and_rule_for_eval.value!r}). Leave custom_mesh_and_rule_for_eval unset, "
+          "or set it to the same value as custom_mesh_and_rule."
+      )
+    if not training_config.model_name:
+      raise ValueError("training_config.model_name must be specified")
+
+    self._config = training_config
     self._mesh: jax.sharding.Mesh | None = mesh
+    self._checkpoint_multiprocessing_options = checkpoint_multiprocessing_options
+    self._init_rng = jax.random.PRNGKey(training_config.init_weights_seed)
     self._model: Any = None
     self._optimizer: Any = None
     self._state: train_state_nnx.TrainStateNNX | None = None
@@ -97,7 +147,11 @@ class BaseTrainingEngine:
     self._params_pure: Any = None
     self._rest_pure: Any = None
     self._state_pure: Any = None
-    self._freeze_mask_fn: Callable[[Any], Any] | None = freeze_mask_fn
+    # Which parameters `trainable_parameters_mask` freezes, as a function of the parameter tree,
+    # or None when it freezes none. `_freeze_mask` caches its value for the compiled kernels.
+    self._freeze_mask_fn: Callable[[Any], Any] | None = optimizers.get_path_mask_fn(
+        training_config.trainable_parameters_mask, match_returns_true=False
+    )
     self._freeze_mask: Any = None
     self._uncast_grad_mask: Any = None
     self._cast_uncast_grads: Any = None
@@ -116,6 +170,30 @@ class BaseTrainingEngine:
     self._replicated_batch_warned: bool = False
     self._fwd_only_replicated_batch_warned: bool = False
 
+    self._model = self._build_model()
+    if self._mesh is None:
+      raise ValueError("Model builder must provide or derive a device mesh.")
+    # `create_training_optimizer` returns a raw optax GradientTransformation. `TrainStateNNX.apply_gradients`
+    # calls `optimizer.update(model, grads)`, which is the nnx.Optimizer signature, and
+    # `checkpointing.CheckpointState` expects an nnx.Optimizer too, so wrap it here. `wrt=nnx.Param`
+    # covers every parameter, which is correct only because LoRA is rejected above.
+    self._learning_rate_schedule, tx = train_utils.create_training_optimizer(self._config, self._model, mesh=self._mesh)
+    self._optimizer = self._build_optimizer(tx)
+    if self._config.use_m3_model:
+      from maxtext.m3 import models as m3_models  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+
+      m3_models.configure_engine(self)
+
+    self._checkpoint_manager = checkpointing.CheckpointManager(
+        checkpoint_dir=self._checkpoint_dir(),
+        config=self._config,
+        multiprocessing_options=self._checkpoint_multiprocessing_options,
+    )
+    # Settle optimizer moments up front so step-0 eval, weight sync, or deferred `compile(None)`
+    # sees the final sharding and pinned-host offload layout.
+    if self._config.optimizer_memory_host_offload:
+      self._settle_state()
+
   @classmethod
   def from_configs(
       cls: type[_EngineT],
@@ -129,11 +207,59 @@ class BaseTrainingEngine:
     Validates config compatibility against the mesh shape, derives the mesh when omitted,
     and initializes the model and optimizer without requiring a YAML config file.
     """
-    raise NotImplementedError(f"{cls.__name__}.from_configs is not implemented yet.")
+    from maxtext.m3.configs import pyconfig_bridge  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+    from maxtext.m3.configs import training_config as m3_training_config  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+
+    pydantic_cfg = pyconfig_bridge.to_pyconfig(model_cfg, train_cfg)
+    m3_training_config.validate_training_config(
+        model_cfg,
+        train_cfg,
+        mesh_shape=dict(mesh.shape) if mesh is not None else None,
+    )
+    engine = cls(pyconfig.HyperParameters(pydantic_cfg), mesh=mesh)
+    if mesh is None:
+      validated = False
+      try:
+        m3_training_config.validate_training_config(
+            model_cfg,
+            train_cfg,
+            mesh_shape=dict(engine._mesh.shape),  # pylint: disable=protected-access
+        )
+        validated = True
+      finally:
+        if not validated:
+          engine._close_resources()  # pylint: disable=protected-access
+    return engine
 
   # ---------------------------------------------------------------------------
   # State & accumulation properties
   # ---------------------------------------------------------------------------
+
+  def _build_model(self) -> Any:
+    """Returns the model to train, adopting a mesh when this engine was given none."""
+    # `from_pretrained` restores through the Orbax v0 API, which takes the v0 options.
+    mp_options = self._checkpoint_multiprocessing_options
+    mp_options = None if mp_options is None else mp_options.v0()
+    # Built under the logical axis rules, which some layers check at `__init__` (Tokamax ring
+    # attention validates its sequence sharding there), and with any caller's `jax.set_mesh`
+    # cleared: under a set mesh, `nnx.eval_shape` in `create_nnx_abstract_model` re-derives each
+    # variable's sharding from its logical names and raises on names the rules leave unmapped.
+    # `from_pretrained` enters the mesh itself where it needs one.
+    with jax.set_mesh(None), logical_axis_rules(self._config.logical_axis_rules):
+      model_or_model_mesh_pair = model_creation_utils.from_pretrained(
+          config=self._config,
+          mesh=self._mesh,
+          model_mode=common_types.MODEL_MODE_TRAIN,
+          rng_key=self._init_rng,
+          wrap_with_tunix_adapter=False,
+          multiprocessing_options=mp_options,
+      )
+    # `from_pretrained` returns `(model, mesh)` only when it had to derive the mesh itself. Adopt the
+    # derived one so `self._model` is always a module and `compile()` can still build shardings.
+    if self._mesh is not None:
+      return model_or_model_mesh_pair
+    model, self._mesh = model_or_model_mesh_pair
+    return model
 
   def _build_optimizer(self, tx: Any) -> Any:
     """Returns the `nnx.Optimizer` for `self._model`.
@@ -487,8 +613,10 @@ class BaseTrainingEngine:
     return self
 
   def _default_loss_fn(self) -> Callable[..., Any]:
-    """Returns the fallback loss callable used when `with_loss_fn` was not called."""
-    raise ValueError(f"{type(self).__name__} has no default loss function; call with_loss_fn() first.")
+    """Returns MaxText's autoregressive pre-train loss as the default loss callable."""
+    from maxtext.trainers.pre_train import train as maxtext_train  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+
+    return maxtext_train.loss_fn
 
   def _invoke_loss(self, model: Any, batch: Any, *, is_train: bool) -> Any:
     """Invokes the active loss callable on `model` and `batch`."""
@@ -1128,6 +1256,11 @@ class BaseTrainingEngine:
     if restored_metadata and "additional_metadata" in restored_metadata:
       return restored_metadata["additional_metadata"]
     return {"step": restored_step}
+
+  def _close_resources(self) -> None:
+    """Releases owned runtime resources without writing a final checkpoint."""
+    if self._checkpoint_manager is not None:
+      self._checkpoint_manager.close()
 
   def close(self) -> None:
     """Writes a final checkpoint if configured and closes the checkpoint manager."""

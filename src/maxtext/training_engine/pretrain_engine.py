@@ -19,7 +19,7 @@ from __future__ import annotations
 from maxtext.training_engine import base_engine
 
 
-class PreTrainingEngine(base_engine.BaseTrainingEngine):  # pylint: disable=abstract-method
+class PreTrainingEngine(base_engine.BaseTrainingEngine):
   """Pre-training engine built on `BaseTrainingEngine`.
 
   Inherits the full step-level public API from `BaseTrainingEngine` (`from_configs`,
