@@ -58,12 +58,14 @@ def _make_result(
     compiled_total: int = 100 * 1024**2,
     compiled_peak: int | None = 120 * 1024**2,
     last_loss: float | None = 5.0,
+    model_class: str = "TestModel",
 ) -> perf_parity.BackendResult:
   """Constructs a synthetic BackendResult for unit-testing gate evaluation and formatting."""
   return perf_parity.BackendResult(
       label=label,
       driver="train",
       model_name="qwen3-0.6b",
+      model_class=model_class,
       num_devices=4,
       platform="cpu",
       num_params=num_params,
@@ -180,33 +182,32 @@ class PerfParityUnitTest(absltest.TestCase):
     self.assertFalse({o.name: o.passed for o in report.outcomes}["hbm"])
 
   def test_format_report_and_write_json_round_trip(self):
-    report = perf_parity.evaluate_parity(_make_result("legacy"), _make_result("m3"))
+    report = perf_parity.evaluate_parity(
+        _make_result("legacy", model_class="Transformer"), _make_result("m3", model_class="Qwen3Model")
+    )
     text = perf_parity.format_report(report)
     self.assertIn("Throughput (tok/s/dev)", text)
+    self.assertRegex(text, r"Model class\s+Transformer\s+Qwen3Model")
     self.assertIn("Gates overall: PASS", text)
     out_path = os.path.join(self.create_tempdir().full_path, "nested", "report.json")
     perf_parity.write_report_json(report, out_path)
     with open(out_path, encoding="utf-8") as f:
       payload = json.load(f)
     self.assertTrue(payload["passed"])
+    self.assertEqual(payload["legacy"]["model_class"], "Transformer")
+    self.assertEqual(payload["m3"]["model_class"], "Qwen3Model")
     self.assertIn("total_estimated_bytes", payload["m3"]["compiled_memory"])
 
   def test_rejects_invalid_driver_and_parameters(self):
     argv = _tiny_qwen3_argv(self.create_tempdir().full_path)
-    with self.assertRaisesRegex(ValueError, "m3_driver must be 'loop' or 'train'"):
-      perf_parity.run_parity_benchmark(argv, m3_driver="invalid")
+    with self.assertRaisesRegex(ValueError, "m3_driver must be 'train'"):
+      perf_parity.run_parity_benchmark(argv, m3_driver="loop")
     with self.assertRaisesRegex(ValueError, "warmup_steps must be >= 0"):
       perf_parity.run_parity_benchmark(argv, warmup_steps=-1)
     with self.assertRaisesRegex(ValueError, "measure_steps must be >= 1"):
       perf_parity.run_parity_benchmark(argv, measure_steps=0, compile_only=False)
     with self.assertRaisesRegex(ValueError, "peak_tflops must be > 0"):
       perf_parity.run_parity_benchmark(argv, peak_tflops=0.0)
-    with self.assertRaisesRegex(ValueError, "m3 loop driver does not support gradient accumulation"):
-      perf_parity.run_parity_benchmark(
-          _tiny_qwen3_argv(self.create_tempdir().full_path, gradient_accumulation_steps="2"),
-          m3_driver="loop",
-          compile_only=True,
-      )
 
 
 class PerfParityEndToEndTest(absltest.TestCase):
@@ -226,6 +227,8 @@ class PerfParityEndToEndTest(absltest.TestCase):
     )
     self.assertEqual(report.legacy.num_params, report.m3.num_params)
     self.assertGreater(report.m3.num_params, 0)
+    self.assertEqual(report.legacy.model_class, "Transformer")
+    self.assertEqual(report.m3.model_class, "Qwen3Model")
     self.assertTrue(math.isfinite(report.legacy.last_loss))
     self.assertTrue(math.isfinite(report.m3.last_loss))
     self.assertGreater(report.legacy.tokens_per_sec_per_device, 0.0)
@@ -238,26 +241,15 @@ class PerfParityEndToEndTest(absltest.TestCase):
       self.assertGreater(report.legacy.hlo_collectives.all_gather, 0)
       self.assertGreater(report.m3.hlo_collectives.all_gather, 0)
 
-  def test_default_loop_driver_end_to_end_fsdp(self):
-    report = perf_parity.run_parity_benchmark(
-        _tiny_qwen3_argv(self.output_dir),
-        warmup_steps=1,
-        measure_steps=2,
-    )
-    self.assertEqual(report.legacy.driver, "train")
-    self.assertEqual(report.m3.driver, "loop")
-    self.assertEqual(report.legacy.num_params, report.m3.num_params)
-    self.assertTrue(math.isfinite(report.m3.last_loss))
-    self.assertGreater(report.m3.tokens_per_sec_per_device, 0.0)
-    self.assertIsNotNone(report.m3.compiled_memory)
-
   def test_compile_only_skips_step_execution(self):
     report = perf_parity.run_parity_benchmark(
         _tiny_qwen3_argv(self.output_dir),
         compile_only=True,
     )
     self.assertEqual(report.legacy.driver, "train")
-    self.assertEqual(report.m3.driver, "loop")
+    self.assertEqual(report.m3.driver, "train")
+    self.assertEqual(report.legacy.model_class, "Transformer")
+    self.assertEqual(report.m3.model_class, "Qwen3Model")
     self.assertEqual(report.legacy.measure_steps, 0)
     self.assertEqual(report.m3.measure_steps, 0)
     self.assertIsNone(report.m3.mean_step_time_s)

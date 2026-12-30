@@ -24,11 +24,8 @@ Runs the same MaxText training configuration twice -- once with `use_m3_model=fa
 
 Evaluates the m3 cutover parity gates (`>= 98%` throughput and `<= 102%` peak HBM by default).
 
-Two m3 drivers are supported via `--m3_driver`:
-  * `loop` (default): compares the m3 training loop (`maxtext.m3.train.loop`: `setup_model` +
-    `train_step`) against legacy `maxtext.trainers.pre_train.train`.
-  * `train`: runs both legacy (`use_m3_model=false`) and m3 (`use_m3_model=true`) through
-    `maxtext.trainers.pre_train.train` to isolate model and sharding differences inside `train.py`.
+Both runs go through the production pre-training entry point, `maxtext.trainers.pre_train.train`
+(`--m3_driver=train`), so the comparison isolates model and sharding differences inside `train.py`.
 
 Example (CPU or TPU)::
 
@@ -64,9 +61,6 @@ import jax.numpy as jnp
 from maxtext.common.goodput import create_goodput_recorder
 from maxtext.configs import pyconfig
 from maxtext.m3 import models as m3_models
-from maxtext.m3.core import kernels as m3_kernels
-from maxtext.m3.core.sharding import mesh_from_config, sharding_from_config
-from maxtext.m3.train import loop as m3_loop
 from maxtext.trainers.pre_train import train as legacy_train
 from maxtext.utils import max_logging
 from maxtext.utils import max_utils
@@ -78,9 +72,9 @@ _WARMUP_STEPS = flags.DEFINE_integer("warmup_steps", 2, "Number of unmeasured wa
 _MEASURE_STEPS = flags.DEFINE_integer("measure_steps", 5, "Number of steady-state timed steps per backend.")
 _M3_DRIVER = flags.DEFINE_enum(
     "m3_driver",
-    "loop",
-    ["loop", "train"],
-    "Driver for the m3 run: 'loop' (m3/train/loop.py, default) or 'train' (legacy train.py with use_m3_model=true).",
+    "train",
+    ["train"],
+    "Driver for the m3 run: 'train' (legacy train.py with use_m3_model=true).",
 )
 _COMPILE_ONLY = flags.DEFINE_boolean(
     "compile_only",
@@ -170,6 +164,8 @@ class BackendResult:
   label: str
   driver: str
   model_name: str
+  # Class of the model the run built, which tells legacy and m3 runs apart now that both use train.py.
+  model_class: str
   num_devices: int
   platform: str
   num_params: int
@@ -456,6 +452,7 @@ def run_train_backend(
     _, setup_params, _ = nnx.split(state.model, nnx.Param, ...)
     num_params = int(max_utils.calculate_num_params_from_pytree(setup_params))
     del setup_params
+    model_class = type(state.model).__name__
 
     jit_model, state = nnx.split(state)
     params_shardings, state_mesh_shardings = legacy_sharding.maybe_update_params_sharding_with_opt(
@@ -513,6 +510,7 @@ def run_train_backend(
         label=label,
         driver="train",
         model_name=config.model_name,
+        model_class=model_class,
         num_devices=num_devices,
         platform=platform,
         num_params=num_params,
@@ -531,100 +529,6 @@ def run_train_backend(
     )
   finally:
     del state, compiled, p_train_step, model, data_iterator, data_loader, checkpoint_manager
-    gc.collect()
-
-
-def _validate_loop_config(config: Any) -> None:
-  """Rejects config options that `maxtext.m3.train.loop` does not implement."""
-  if config.gradient_accumulation_steps > 1:
-    raise ValueError(
-        "m3 loop driver does not support gradient accumulation; "
-        f"got gradient_accumulation_steps={config.gradient_accumulation_steps}."
-    )
-  if jnp.dtype(config.grad_dtype) != jnp.float32:
-    raise ValueError(f"m3 loop driver keeps gradients in float32; got grad_dtype={jnp.dtype(config.grad_dtype).name}.")
-
-
-def run_m3_loop_backend(
-    config: Any,
-    *,
-    label: str = "m3",
-    warmup_steps: int = 2,
-    measure_steps: int = 5,
-    compile_only: bool = False,
-    peak_tflops: float | None = None,
-) -> BackendResult:
-  """Compiles and benchmarks `maxtext.m3.train.loop` (`setup_model` + `train_step`) for `config`."""
-  _validate_run_params(warmup_steps, measure_steps, compile_only, peak_tflops)
-  _validate_loop_config(config)
-
-  model = None
-  optimizer = None
-  compiled = None
-  try:
-    mesh = mesh_from_config(config)
-    m3_kernels.validate_attention_config(config, mesh=mesh)
-    sharding = sharding_from_config(config)
-    spec = m3_loop.batch_spec(sharding)
-    matmul_precision = getattr(config.matmul_precision, "value", config.matmul_precision)
-    num_devices = len(jax.devices())
-    platform = jax.devices()[0].platform
-
-    with jax.set_mesh(mesh), jax.default_matmul_precision(matmul_precision):
-      model, optimizer = m3_loop.setup_model(config, mesh)
-      num_params = int(sum(x.size for x in jax.tree.leaves(nnx.state(model, nnx.Param))))
-      data_key = jax.random.key(config.init_weights_seed)
-      sample_batch = m3_loop.make_synthetic_batch(config, mesh, spec, data_key)
-      compiler_options = max_utils.parse_libtpu_flags_to_dict(config.compile_xla_flags)
-
-      t_compile_start = time.perf_counter()
-      compiled = m3_loop.train_step.lower(model, optimizer, sample_batch).compile(
-          compiler_options=compiler_options or None
-      )
-      compile_time_s = time.perf_counter() - t_compile_start
-
-      compiled_memory = extract_compiled_memory(compiled)
-      hlo_collectives = count_hlo_collectives(compiled.as_text())
-
-      mean_step_s = median_step_s = tokens_per_sec = tflops_per_sec = mfu = first_loss = last_loss = None
-
-      if not compile_only:
-        step_fn = nnx.cached_partial(compiled, model, optimizer)
-
-        def _dispatch(step_idx: int) -> jax.Array:
-          batch = m3_loop.make_synthetic_batch(config, mesh, spec, jax.random.fold_in(data_key, step_idx))
-          return step_fn(batch)
-
-        mean_step_s, median_step_s, first_loss, last_loss = _run_pipelined_steps(
-            _dispatch,
-            warmup_steps=warmup_steps,
-            measure_steps=measure_steps,
-            sync_state=lambda: jax.block_until_ready(nnx.state((model, optimizer))),
-        )
-        tokens_per_sec, tflops_per_sec, mfu = _compute_throughput_metrics(config, mean_step_s, num_devices, peak_tflops)
-
-    return BackendResult(
-        label=label,
-        driver="loop",
-        model_name=config.model_name,
-        num_devices=num_devices,
-        platform=platform,
-        num_params=num_params,
-        compile_time_s=compile_time_s,
-        compiled_memory=compiled_memory,
-        hlo_collectives=hlo_collectives,
-        warmup_steps=warmup_steps,
-        measure_steps=0 if compile_only else measure_steps,
-        mean_step_time_s=mean_step_s,
-        median_step_time_s=median_step_s,
-        tokens_per_sec_per_device=tokens_per_sec,
-        tflops_per_sec_per_device=tflops_per_sec,
-        mfu=mfu,
-        first_loss=first_loss,
-        last_loss=last_loss,
-    )
-  finally:
-    del model, optimizer, compiled
     gc.collect()
 
 
@@ -740,6 +644,7 @@ def format_report(report: ParityReport) -> str:
   m3 = report.m3
   rows: list[tuple[str, str, str, str]] = [
       ("Driver", leg.driver, m3.driver, "-"),
+      ("Model class", leg.model_class, m3.model_class, "-"),
       ("Parameters", f"{leg.num_params:,}", f"{m3.num_params:,}", _fmt_ratio(m3.num_params, leg.num_params)),
       (
           "Compile time",
@@ -855,7 +760,7 @@ def format_report(report: ParityReport) -> str:
 def run_parity_benchmark(
     base_argv: Sequence[str],
     *,
-    m3_driver: str = "loop",
+    m3_driver: str = "train",
     warmup_steps: int = 2,
     measure_steps: int = 5,
     compile_only: bool = False,
@@ -863,8 +768,8 @@ def run_parity_benchmark(
     peak_tflops: float | None = None,
 ) -> ParityReport:
   """Runs legacy (`train.py`, `use_m3_model=false`) and m3 (`use_m3_model=true`) back-to-back and compares them."""
-  if m3_driver not in ("loop", "train"):
-    raise ValueError(f"m3_driver must be 'loop' or 'train', got {m3_driver!r}.")
+  if m3_driver != "train":
+    raise ValueError(f"m3_driver must be 'train', got {m3_driver!r}.")
   _validate_run_params(warmup_steps, measure_steps, compile_only, peak_tflops)
 
   legacy_argv = override_argv(base_argv, {**_BENCHMARK_CONFIG_OVERRIDES, "use_m3_model": "false"})
@@ -876,8 +781,6 @@ def run_parity_benchmark(
         f"Model {m3_config.model_name!r} is not registered in maxtext.m3.models.MODEL_REGISTRY "
         f"(registered: {', '.join(sorted(m3_models.MODEL_REGISTRY))})."
     )
-  if m3_driver == "loop":
-    _validate_loop_config(m3_config)
   legacy_config = pyconfig.initialize(legacy_argv)
 
   max_logging.log(f"Running legacy baseline for {legacy_config.model_name} (driver=train)...")
@@ -894,24 +797,14 @@ def run_parity_benchmark(
   gc.collect()
 
   max_logging.log(f"Running m3 candidate for {m3_config.model_name} (driver={m3_driver})...")
-  if m3_driver == "train":
-    m3_result = run_train_backend(
-        m3_config,
-        label="m3",
-        warmup_steps=warmup_steps,
-        measure_steps=measure_steps,
-        compile_only=compile_only,
-        peak_tflops=peak_tflops,
-    )
-  else:
-    m3_result = run_m3_loop_backend(
-        m3_config,
-        label="m3",
-        warmup_steps=warmup_steps,
-        measure_steps=measure_steps,
-        compile_only=compile_only,
-        peak_tflops=peak_tflops,
-    )
+  m3_result = run_train_backend(
+      m3_config,
+      label="m3",
+      warmup_steps=warmup_steps,
+      measure_steps=measure_steps,
+      compile_only=compile_only,
+      peak_tflops=peak_tflops,
+  )
 
   return evaluate_parity(legacy_result, m3_result, gates=gates)
 
