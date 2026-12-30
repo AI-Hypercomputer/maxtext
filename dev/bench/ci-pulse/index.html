@@ -678,9 +678,12 @@ function wallClock(c,hwFilter){
     let bottleneck=testTime>0?'tpu':'';
     if(catMax.gpu>catMax.tpu&&catMax.gpu>catMax.cpu)bottleneck='gpu';
     if(catMax.cpu>catMax.tpu&&catMax.cpu>catMax.gpu)bottleneck='cpu';
+    const laneTotal=buildTime+testTime;
+    // Prefer collector's true end-to-end total_seconds when present so parallel Hosted gate waits are never double-counted.
+    const total=c.totalSec!=null?c.totalSec:(laneTotal+extraWait);
     return{build:buildTime,queue:maxQ,tests:Math.max(0,testTime-maxQ),
       wfQueue,hostedQueue,hostedRun,extraWait,
-      laneTotal:buildTime+testTime,total:buildTime+testTime+extraWait,
+      laneTotal,total,
       bottleneck,catMax,catQueue,catSetup,catRun,catLead,catCq,cqCount,cqMaxWait};
   }
   // Filtered: one device lane, but the run still starts with the package build, and a device
@@ -788,6 +791,7 @@ function renderTimeline(){
 
   // The median of the runs in range that ran something (a run with no job is left out, see ranSomething)
   const median=runMedian(wcs,HW);
+  const medAll=HW==='all'?median:runMedian(wcsAll,'all');
   const medRuns=wcs.filter(w=>ranSomething(w,HW)).length;
 
   // Filter label
@@ -820,8 +824,18 @@ function renderTimeline(){
     const ci=off+vi;
     const wc=wcs[ci];
     const x=slotX(vi);
-    // Trailing median: the runs merged BEFORE this one in the full store (not including self) that ran something.
-    const prior=allW.slice(pos.get(c)+1);
+    // Trailing median: runs merged BEFORE this one within a rolling 30-day window (not including self) that ran something.
+    const cIdx=pos.get(c);
+    const cMs=TIME_ISO[c.hash]?new Date(TIME_ISO[c.hash]).getTime():0;
+    const cutoff30d=cMs?cMs-30*24*3600*1000:0;
+    const prior=[];
+    for(let k=cIdx+1;k<COMMITS.length;k++){
+      if(cutoff30d&&TIME_ISO[COMMITS[k].hash]){
+        const kMs=new Date(TIME_ISO[COMMITS[k].hash]).getTime();
+        if(kMs<cutoff30d)break;
+      }
+      prior.push(allW[k]);
+    }
     const trailingMed=prior.filter(w=>ranSomething(w,HW)).length>=3?runMedian(prior,HW):null;
     const isReg=ranSomething(wc,HW)&&trailingMed!==null&&wc.total>trailingMed*1.15&&(wc.total-trailingMed)>3;
     const isFail=c.status==='fail';
@@ -969,12 +983,12 @@ function renderTimeline(){
     // X label
     prAxisLabelAuto(svg,ns,x+barW/2,H-B,c.hash,barW+barGap);
 
-    // Hit area — tooltip uses unfiltered data for full context
+    // Hit area — tooltip and modal use unfiltered all-lanes data and all-lanes median for full context
     const hit=el('rect',{x,y:TP,width:barW,height:H-B-TP,fill:'transparent',cursor:'pointer'});
-    hit.addEventListener('mouseenter',e=>showTip(c,ci,wcsAll,median,e));
+    hit.addEventListener('mouseenter',e=>showTip(c,ci,wcsAll,medAll,e));
     hit.addEventListener('mousemove',e=>moveTip(e));
     hit.addEventListener('mouseleave',()=>{$('#tip').style.display='none'});
-    hit.addEventListener('click',()=>{if(window.__tlDragged)return;openModal(c,ci,wcsAll,median)});
+    hit.addEventListener('click',()=>{if(window.__tlDragged)return;openModal(c,ci,wcsAll,medAll)});
   });
 
   // Wall-clock overlay line (white dashed, shows total wait time trend)
@@ -1071,8 +1085,11 @@ function showTip(c,ci,wcs,med,e){
   // A device with no job in this run did not run: it gets a dash, not a pass mark ([].every() is true).
   const laneMark=(label,list)=>{
     if(!list.length)return`<span style="font-size:13px;display:flex;align-items:center;gap:4px;color:var(--muted)" title="No ${label} job ran"><span class="sdot" style="background:var(--muted)"></span>${label} —</span>`;
-    const good=list.every(j=>j.status==='pass');
-    return`<span style="font-size:13px;display:flex;align-items:center;gap:4px"><span class="sdot" style="background:${good?'var(--good)':'var(--crit)'}"></span>${label} ${good?'✓':'✕'}</span>`;
+    const hasFail=list.some(j=>j.status==='fail');
+    const hasPass=list.some(j=>j.status==='pass'||j.status==='flaky');
+    if(hasFail)return`<span style="font-size:13px;display:flex;align-items:center;gap:4px"><span class="sdot" style="background:var(--crit)"></span>${label} ✕</span>`;
+    if(hasPass)return`<span style="font-size:13px;display:flex;align-items:center;gap:4px"><span class="sdot" style="background:var(--good)"></span>${label} ✓</span>`;
+    return`<span style="font-size:13px;display:flex;align-items:center;gap:4px;color:var(--muted)" title="All ${label} jobs skipped or cancelled"><span class="sdot" style="background:var(--muted)"></span>${label} —</span>`;
   };
 
   // Compute percentages for mini bar
@@ -1186,7 +1203,7 @@ function openModal(c,ci,wcs,med){
     tableRows+=catHeadHtml;
     catJobs.forEach(j=>{
       const t=j.total();
-      const sChp=j.status==='fail'?'fail':j.status==='flaky'?'flaky':j.status==='skip'?'skip':'pass';
+      const sChp=j.status==='fail'?'fail':j.status==='flaky'?'flaky':(j.status==='skip'||j.status==='cancelled')?'skip':'pass';
       const lc=LANE_COLORS[j.lane]||'var(--muted)';
       const sFrac=split?(DOCKER_FRAC[j.cat]!==undefined?DOCKER_FRAC[j.cat]:0.5):0;
       const sImg=split?+(j.s*sFrac).toFixed(1):0;
@@ -1288,7 +1305,7 @@ ${split?`<td class="mono" style="font-size:13px">${sImg}m</td><td class="mono" s
 <td class="mono" style="font-size:13px">${j.r}m</td>
 <td class="mono" style="font-size:13px;font-weight:700">${t.toFixed(1)}m</td>
 <td style="min-width:100px"><div class="wf-track">${wfSegs}</div></td>
-<td><span class="chip ${sChp}">${j.cq?'CANCELLED (QUEUED)':j.status.toUpperCase()}</span></td>
+<td><span class="chip ${sChp}">${j.cq?'CANCELLED (QUEUED)':j.status==='skip'?'SKIPPED':j.status.toUpperCase()}</span></td>
 </tr><tr style="opacity:${dim?0.25:1}"><td colspan="${split?10:9}" style="padding:0">${stepHtml}</td></tr>`;
       tableRows+=jobHtml;
       jobUnits.push({cat:cat,vals:{q:j.q,img:sImg,env:sEnv,setup:j.s,r:j.r,total:t},html:jobHtml});
@@ -2476,9 +2493,12 @@ function renderFlaky(){
   const cal=flakyCalc();
   const n=cal.n;
   if(!n){host.innerHTML='<div style="font-size:14px;color:var(--muted)">No merged pull requests fall inside this date range.</div>';return}
-  const totE=cal.rows.reduce((a,r)=>a+r.evIn.length,0);
-  const totW=Math.round(cal.rows.reduce((a,r)=>a+r.evIn.reduce((x,e)=>x+(e.wasted||0),0),0));
-  const listed=cal.rows.filter(r=>r.evIn.length>0||r.failIn.length>0).sort((a,b)=>b.rate-a.rate||(b.failIn.length-a.failIn.length));
+  const GATE_JOB_NAMES=new Set(['All Required Tests Passed','All Notebooks Passed']);
+  const totE=cal.rows.filter(r=>!GATE_JOB_NAMES.has(r.j.name)).reduce((a,r)=>a+r.evIn.length,0);
+  const totW=Math.round(cal.rows.filter(r=>!GATE_JOB_NAMES.has(r.j.name)).reduce((a,r)=>a+r.evIn.reduce((x,e)=>x+(e.wasted||0),0),0));
+  const listed=cal.rows.filter(r=>!GATE_JOB_NAMES.has(r.j.name)&&r.evIn.length>0).sort((a,b)=>b.rate-a.rate||(b.failIn.length-a.failIn.length));
+  const omittedGates=cal.rows.filter(r=>GATE_JOB_NAMES.has(r.j.name)&&(r.evIn.length>0||r.failIn.length>0)).length;
+  const omittedZeroRerun=cal.rows.filter(r=>!GATE_JOB_NAMES.has(r.j.name)&&r.evIn.length===0&&r.failIn.length>0).length;
   const catalogIds=new Set(JOBS.map(j=>j.id));
   const listedInCatalog=LIVE_DATA?listed.filter(r=>catalogIds.has(r.j.id)).length:listed.length;
   const others=Math.max(0,JOBS.length-listedInCatalog);
@@ -2589,7 +2609,9 @@ function renderFlaky(){
   h+='</div>';   // end of the scroller opened before the rows
   // Facts only under the strips; the rules (never-re-run cells, the 10-attempt gate, amber/red thresholds) live in the section's How to read panel.
   const footFacts=[];
-  if(listed.length&&others>0)footFacts.push(`The other ${others} of ${JOBS.length} jobs had no failures ${cal.inRange}.`);
+  if(listed.length&&others>0)footFacts.push(`The other ${others} of ${JOBS.length} jobs had no re-runs ${cal.inRange}.`);
+  if(omittedGates)footFacts.push(`${omittedGates} aggregate gate job${omittedGates===1?'':'s'} (e.g. All Required Tests Passed) excluded.`);
+  if(omittedZeroRerun)footFacts.push(`${omittedZeroRerun} job${omittedZeroRerun===1?'':'s'} with 0 re-runs (stayed-red only) hidden.`);
   if(gated)footFacts.push(`No rate is shown: this range has only ${n} merged pull requests, and a rate needs at least 10.`);
   const R=getRange();
   const sKeys=new Set(SCHED_COMMITS.filter(c=>{const d=c.iso?new Date(c.iso):thDateOf(c.date);return R.has(d)}).map(c=>c.key));
@@ -3058,24 +3080,35 @@ function computeInsights(){
       const jobsCounted=Number(q.jobs_counted||0);
       const cwqJobs=Number(q.cancelled_jobs_counted||0);
       const isAllCwq=jobsCounted>0&&cwqJobs>=jobsCounted;
+      // Treat 12h+ waits on runs with cancelled-in-queue jobs as queue expiries (e.g., 24h retired-pool expiries)
+      // rather than active runner-held waits.
+      const isCwqExpiry=isAllCwq||(cwqJobs>0&&wMin>=720);
       const g=byPool[pool]=byPool[pool]||{pool,lane,heldWaits:[],cwqWaits:[],runs:0,allCwqRuns:0,
-        mergedRuns:0,openRuns:0,schedRuns:0,cancelledJobs:0,maxQ:-1,maxHeld:-1,maxCwq:-1,
-        pr:null,runId:null,isMerged:false,event:''};
+        mergedRuns:0,openRuns:0,schedRuns:0,manualRuns:0,cancelledJobs:0,maxQ:-1,maxHeld:-1,maxCwq:-1,
+        pr:null,runId:null,isMerged:false,event:'',heldPr:null,heldRunId:null,heldIsMerged:false,heldEvent:''};
       g.runs++;
-      if(isAllCwq){
+      const isSched=q.event==='schedule';
+      const isManual=q.event==='workflow_dispatch'||(!isSched&&q.pr==null);
+      const isMerged=!isSched&&!isManual&&(q.is_merged_pr!=null?Boolean(q.is_merged_pr):MERGED_PRS.has(String(q.pr)));
+      if(isSched)g.schedRuns++;
+      else if(isManual)g.manualRuns++;
+      else if(isMerged)g.mergedRuns++;
+      else g.openRuns++;
+      g.cancelledJobs+=cwqJobs;
+      if(isCwqExpiry){
         g.allCwqRuns++;
         g.cwqWaits.push(wMin);
         if(wMin>g.maxCwq)g.maxCwq=wMin;
       }else{
         g.heldWaits.push(wMin);
-        if(wMin>g.maxHeld)g.maxHeld=wMin;
+        if(wMin>g.maxHeld){
+          g.maxHeld=wMin;
+          g.heldPr=q.pr!=null?String(q.pr):null;
+          g.heldRunId=q.run_id??null;
+          g.heldIsMerged=isMerged;
+          g.heldEvent=q.event||'';
+        }
       }
-      const isSched=q.event==='schedule'||q.pr==null;
-      const isMerged=!isSched&&(q.is_merged_pr!=null?Boolean(q.is_merged_pr):MERGED_PRS.has(String(q.pr)));
-      if(isSched)g.schedRuns++;
-      else if(isMerged)g.mergedRuns++;
-      else g.openRuns++;
-      g.cancelledJobs+=cwqJobs;
       if(wMin>g.maxQ){
         g.maxQ=wMin;
         g.pr=q.pr!=null?String(q.pr):null;
@@ -3089,18 +3122,20 @@ function computeInsights(){
       const hasHeld=g.heldWaits.length>0;
       const statWaits=hasHeld?g.heldWaits:g.cwqWaits;
       const over5=statWaits.filter(v=>v>=5).length;
+      const effMax=hasHeld?g.maxHeld:Math.max(0,g.maxQ);
       queueRows.push({
         pool:g.pool,lane:g.lane,machine:g.pool,
         runs:g.runs,heldRuns:g.heldWaits.length,allCwqRuns:g.allCwqRuns,allCwqOnly:!hasHeld&&g.cwqWaits.length>0,
-        mergedRuns:g.mergedRuns,openRuns:g.openRuns,schedRuns:g.schedRuns,
+        mergedRuns:g.mergedRuns,openRuns:g.openRuns,schedRuns:g.schedRuns,manualRuns:g.manualRuns,
         cancelledJobs:g.cancelledJobs,
         maxHeld:g.maxHeld>=0?+g.maxHeld.toFixed(1):null,
         maxCwq:g.maxCwq>=0?+g.maxCwq.toFixed(1):null,
         pct5:statWaits.length?(over5/statWaits.length)*100:0,
         medQ:+median(statWaits).toFixed(1),
         p90Q:+percentile(statWaits,0.9).toFixed(1),
-        maxQ:+Math.max(0,g.maxQ).toFixed(1),
-        pr:g.pr,runId:g.runId,isMerged:g.isMerged,event:g.event
+        maxQ:+Math.max(0,effMax).toFixed(1),
+        pr:hasHeld?g.heldPr:g.pr,runId:hasHeld?g.heldRunId:g.runId,
+        isMerged:hasHeld?g.heldIsMerged:g.isMerged,event:hasHeld?g.heldEvent:g.event
       });
     });
   }else{
@@ -3141,8 +3176,8 @@ function computeInsights(){
       }
     });
   }
-  queueRows.sort((a,b)=>b.maxQ-a.maxQ||b.p90Q-a.p90Q||a.pool.localeCompare(b.pool));
-  const queueFlagCount=queueRows.filter(q=>q.maxQ>=8).length;
+  queueRows.sort((a,b)=>(a.allCwqOnly?1:0)-(b.allCwqOnly?1:0)||b.maxQ-a.maxQ||b.p90Q-a.p90Q||a.pool.localeCompare(b.pool));
+  const queueFlagCount=queueRows.filter(q=>!q.allCwqOnly&&q.maxQ>=8).length;
 
   // 5. Suite & Check Alerts (cross-PR failing checks + rescue spikes in range)
   const cal=flakyCalc();
@@ -3249,11 +3284,12 @@ function renderInsights(){
       if(r.mergedRuns)bits.push(`${r.mergedRuns} merged`);
       if(r.openRuns)bits.push(`${r.openRuns} open`);
       if(r.schedRuns)bits.push(`${r.schedRuns} sched`);
+      if(r.manualRuns)bits.push(`${r.manualRuns} manual`);
       return bits.join(' · ');
     };
     const refTxt=r=>{
       if(r.pr)return `#${esc(r.pr)}${r.isMerged===false?' <span style="color:var(--warn)">(open)</span>':''}`;
-      if(r.runId)return `sched #${esc(r.runId)}`;
+      if(r.runId)return `${r.event==='workflow_dispatch'?'manual':'sched'} #${esc(r.runId)}`;
       return '—';
     };
     drawerH=sumBlock({key:'ins-queue',title:'Runner queue wait by pool',
@@ -3597,21 +3633,23 @@ function adaptViews(v){
   // one is the state it merged in; the earlier ones were superseded. Keeping
   // them all would draw two bars under one number and, worse, silently
   // overwrite that number's timestamp, run id and queue figures.
+  // Use the displayed attempt's start time (run_started_at) when available so retried or fork-approved
+  // runs are ordered and bucketed by when the shown attempt actually ran, not when attempt 1 was created.
+  const runStartTs=r=>r.run_started_at||r.created_at||r.merged_at;
+
   const newestPerPr=new Map();
   runs.forEach(run=>{
     const key=String(run.pr);
     const seen=newestPerPr.get(key);
-    const when=new Date(run.created_at||run.merged_at);
-    if(!seen||when>new Date(seen.created_at||seen.merged_at))newestPerPr.set(key,run);
+    const when=new Date(runStartTs(run));
+    if(!seen||when>new Date(runStartTs(seen)))newestPerPr.set(key,run);
   });
 
   // NEWEST FIRST. This is the order the charts expect: they reverse the list to
   // draw it, so the newest run ends up on the RIGHT of the x-axis and the
   // oldest on the left. Sorting the other way silently mirrors every chart.
-  // The key is created_at, not merged_at, because created_at is the clock
-  // prTime() reads; merged_at only decides whether a run belongs here at all.
   const ordered=[...newestPerPr.values()].sort((a,b)=>
-    new Date(b.created_at||b.merged_at)-new Date(a.created_at||a.merged_at));
+    new Date(runStartTs(b))-new Date(runStartTs(a)));
 
   const commits=[],times=dict(),timeIso=dict(),mergedTimes=dict(),runIds=dict(),triggers=dict();
   ordered.forEach(run=>{
@@ -3623,8 +3661,9 @@ function adaptViews(v){
       const cq=Boolean(r.cancelled_while_queued);
       const held=!cq&&r.queued_seconds!=null;
       const testSec=cq?0:(r.test_seconds!=null?r.test_seconds:(r.run_seconds!=null?Math.max(0,r.run_seconds-(r.setup_seconds||0)):0));
+      const st=r.conclusion==='success'?'pass':r.conclusion==='skipped'?'skip':r.conclusion==='cancelled'?'cancelled':'fail';
       o[jobSlug(r)]={q:mins(r.queued_seconds),s:cq?0:mins(r.setup_seconds),r:mins(testSec),
-                     st:r.conclusion==='success'?'pass':'fail',h:held,cq,lb:r.runner_label||''};
+                     st,h:held,cq,lb:r.runner_label||''};
     });
     const rescued=rescues.some(x=>x.run_id===run.run_id&&x.rescued);
     const wfQueueSec=run.workflow_queue_seconds!=null
@@ -3637,11 +3676,12 @@ function adaptViews(v){
     commits.push({hash,pr:'#'+run.pr,headSha:run.head_sha||'',title:run.title||'',author:run.author||'',
       status:run.conclusion==='success'?(rescued?'flaky':'pass'):'fail',
       attempts:run.attempts||1,selectedAttempt:run.selected_attempt??null,
+      totalSec:run.total_seconds!=null?mins(run.total_seconds):null,
       wfQueue:mins(wfQueueSec),
       hostedQueue:mins(run.hosted_queue_seconds),
       hostedRun:mins(run.hosted_run_seconds),
       concurrent:run.overlapping_runs||0,o,exact:true,counted:run.jobs_counted??null});
-    const when=run.created_at||run.merged_at;
+    const when=runStartTs(run);
     times[hash]=stamp(when);timeIso[hash]=when;
     if(run.merged_at)mergedTimes[hash]=stamp(run.merged_at);
     runIds[hash]=run.run_id;triggers[hash]=run.event||'';
