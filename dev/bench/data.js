@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798577190868,
+  "lastUpdate": 1798591827517,
   "repoUrl": "https://github.com/AI-Hypercomputer/maxtext",
   "entries": {
     "MaxText Test Execution Times": [
@@ -101214,6 +101214,133 @@ window.BENCHMARK_DATA = {
           {
             "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
             "value": 0.114061,
+            "unit": "sec"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Suraj Kolla",
+            "username": "CaptainO5",
+            "email": "surajkolla@google.com"
+          },
+          "committer": {
+            "name": "maxtext authors",
+            "username": "Google-ML-Automation",
+            "email": "google-ml-automation@google.com"
+          },
+          "id": "b1a53a725caeb317fee771fea1f257e631f7b185",
+          "message": "Fix moe_quantized_a2a_test ARM compile timeout in Pallas interpret SR test\n\nSetting `fingerprint_input=False` for the cross-tile / cross-seed check in\n`test_pallas_interpret_sr_independence_and_fingerprint` avoids an aarch64 XLA:CPU\ncompile hang (>300s -> 9.6s on `f32`/`e5m2`) while preserving full 6-coordinate\nand dynamic `block,128` `fingerprint_input=True` coverage in the checks below.\n\nPiperOrigin-RevId: 1054833746",
+          "timestamp": "2026-12-29T22:58:50Z",
+          "url": "https://github.com/AI-Hypercomputer/maxtext/commit/b1a53a725caeb317fee771fea1f257e631f7b185"
+        },
+        "date": 1798591826225,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Total GPU-INTEGRATION Tests Duration",
+            "value": 230.29799999999994,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-INTEGRATION Tests Count",
+            "value": 42,
+            "unit": "count"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Duration",
+            "value": 269.6059999999998,
+            "unit": "sec"
+          },
+          {
+            "name": "Total GPU-UNIT Tests Count",
+            "value": 81,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Duration",
+            "value": 1716.4689999999998,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-INTEGRATION Tests Count",
+            "value": 153,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Duration",
+            "value": 148.01999999999992,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-INTEGRATION Tests Count",
+            "value": 15,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Duration",
+            "value": 283.72499999999997,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-POST-TRAINING-UNIT Tests Count",
+            "value": 190,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Duration",
+            "value": 2234.787999999999,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU-UNIT Tests Count",
+            "value": 749,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Duration",
+            "value": 1494.4629999999997,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-INTEGRATION Tests Count",
+            "value": 153,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Duration",
+            "value": 406.9150000000001,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-POST-TRAINING-UNIT Tests Count",
+            "value": 190,
+            "unit": "count"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Duration",
+            "value": 2345.8469999999993,
+            "unit": "sec"
+          },
+          {
+            "name": "Total TPU7X-UNIT Tests Count",
+            "value": 798,
+            "unit": "count"
+          },
+          {
+            "name": "TPU-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.197412,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU-POST-TRAINING-INTEGRATION TrainSFTFullSizeModelTest.test_qwen3_4b_sft_trains Step Time",
+            "value": 0.20396922301733866,
+            "unit": "sec"
+          },
+          {
+            "name": "TPU7X-INTEGRATION TrainFullSizeModelTest.test_qwen3_4b_trains Step Time",
+            "value": 0.089508,
             "unit": "sec"
           }
         ]
