@@ -195,6 +195,14 @@ class BaseTrainingEngine:
       self._settle_state()
 
   @classmethod
+  def _derive_mesh_for_configs(
+      cls,
+      hyperparams: pyconfig.HyperParameters,
+  ) -> jax.sharding.Mesh | None:
+    """Optional hook for subclasses to derive a mesh upfront in `from_configs`."""
+    del hyperparams
+
+  @classmethod
   def from_configs(
       cls: type[_EngineT],
       model_cfg: Any,
@@ -211,12 +219,15 @@ class BaseTrainingEngine:
     from maxtext.m3.configs import training_config as m3_training_config  # pylint: disable=g-import-not-at-top,import-outside-toplevel
 
     pydantic_cfg = pyconfig_bridge.to_pyconfig(model_cfg, train_cfg)
+    hyperparams = pyconfig.HyperParameters(pydantic_cfg)
+    if mesh is None:
+      mesh = cls._derive_mesh_for_configs(hyperparams)
     m3_training_config.validate_training_config(
         model_cfg,
         train_cfg,
         mesh_shape=dict(mesh.shape) if mesh is not None else None,
     )
-    engine = cls(pyconfig.HyperParameters(pydantic_cfg), mesh=mesh)
+    engine = cls(hyperparams, mesh=mesh)
     if mesh is None:
       validated = False
       try:
@@ -349,6 +360,16 @@ class BaseTrainingEngine:
     self._model = new_state.model
     self._optimizer = new_state.optimizer
     self._reset_compiled_state(reset_model=True)
+
+  @property
+  def mesh(self) -> jax.sharding.Mesh:
+    """Returns the device mesh this engine executes on."""
+    return self._mesh
+
+  @property
+  def learning_rate_schedule(self) -> Callable[[Any], Any] | None:
+    """Returns the learning-rate schedule callable built with the optimizer."""
+    return self._learning_rate_schedule
 
   @property
   def train_step(self) -> int:

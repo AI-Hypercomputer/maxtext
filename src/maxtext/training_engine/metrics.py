@@ -12,7 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Metric utilities for MaxText training engine."""
+"""RL/Tunix `MetricsBuffer` recording and logging utilities for `RLTrainingEngine`.
+
+Pre-training uses `engine_types.StepMetrics` (accumulated on device by `PreTrainingEngine`)
+together with `maxtext.common.metric_logger.MetricLogger`.
+"""
 
 from __future__ import annotations
 

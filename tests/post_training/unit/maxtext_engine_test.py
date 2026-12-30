@@ -357,6 +357,8 @@ class MaxTextTrainingEngineTest(parameterized.TestCase):
         "model",
         "optimizer",
         "state",
+        "mesh",
+        "learning_rate_schedule",
         "train_step",
         "micro_step_count",
         "total_micro_steps",
