@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Eager weight conversion executor and Sink protocol."""
+"""Eager, lazy, and Protocol manifest weight conversion executors."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ from maxtext.weights import layout
 from maxtext.weights import ops
 from maxtext.weights.errors import PlanError
 from maxtext.weights.layout import LeafSpec, Names, ShardingAxisSpec
-from maxtext.weights.plan import Plan, PlanGroup, PlanStage
+from maxtext.weights.plan import Plan, PlanGroup, PlanStage, check_cast_allowed, dropped_rule_mask
 
 __all__ = [
     "DictSink",
@@ -44,13 +44,20 @@ __all__ = [
     "Thunk",
     "convert",
     "convert_lazy",
+    "execute_manifest",
+    "from_hf",
+    "from_hf_impl",
     "source_from_tree",
+    "to_hf",
+    "to_hf_impl",
 ]
 
 Source: TypeAlias = Mapping[str, ops.Array] | Callable[[str], ops.Array]
 Thunk: TypeAlias = Callable[[], np.ndarray]
 
 _TMP = ops.TMP_KEY_PREFIX
+_MAX_MANIFEST_BYTES = 64 * 1024 * 1024
+_MAX_MANIFEST_RULES = 50_000
 _JIT_CACHE: dict[Any, Any] = {}
 _VMAP_NEEDS_DEVICE = "Group 'scanned_source_vmap' {!r} needs jax.Array sources, got host NumPy"
 _SHARDED_TARGET = "non-None LeafSpec.sharding or a rule sharding bound by mesh"
@@ -140,18 +147,24 @@ def _fetch(
   return val
 
 
+def _exec_ops(stage_ops: Sequence[ops.Op], xp: Any, xs: tuple[Any, ...]) -> tuple[Any, ...]:
+  """Runs `stage_ops` on `xp`, aligning Explicit-mesh inputs and replicating indivisible split/unstack axes."""
+  if xp is jnp and len(xs) > 1:
+    xs = _align_typed_shardings(xs)
+  outs = xs
+  for op in stage_ops:
+    if xp is jnp:
+      outs = _unshard_indivisible_chunks(op, outs)
+    outs = ops.execute((op,), xp, outs)
+  return outs
+
+
 def _run_stages(stages: Sequence[PlanStage], init_env: Mapping[str, Any], xp: Any) -> dict[str, Any]:
   """Executes `PlanStage`s sequentially on `xp` (`np` or `jnp`), dropping consumed `__tmp__:*` keys."""
   env = dict(init_env)
   for st in stages:
     xs = tuple(env.pop(k) if k.startswith(_TMP) else env[k] for k in st.source_keys)
-    if xp is jnp and len(xs) > 1:
-      xs = _align_typed_shardings(xs)
-    outs = xs
-    for op in st.ops:
-      if xp is jnp:
-        outs = _unshard_indivisible_chunks(op, outs)
-      outs = ops.execute((op,), xp, outs)
+    outs = _exec_ops(st.ops, xp, xs)
     for k, arr in zip(st.target_keys, outs, strict=True):
       env[k] = arr
   return env
@@ -295,7 +308,9 @@ def _axis_type_part(sharding: jax.sharding.NamedSharding, *, explicit: bool) -> 
 
 
 def _constrain_or_reshard(arr: jax.Array, sharding: jax.sharding.NamedSharding) -> jax.Array:
-  """Applies `sharding` on any mesh: `reshard` takes only Explicit axes, `with_sharding_constraint` only Auto axes."""
+  """Applies `sharding` on any mesh: `device_put` eagerly, or `reshard`/`with_sharding_constraint` under `jit`."""
+  if not isinstance(arr, jax.core.Tracer):
+    return jax.device_put(arr, sharding)
   types = set(sharding.mesh.axis_types)
   if jax.sharding.AxisType.Explicit in types:
     arr = jax.sharding.reshard(arr, _axis_type_part(sharding, explicit=True))
@@ -352,7 +367,10 @@ def _align_typed_shardings(xs: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
     return xs
   # A dimension keeps its mesh axis only when every input agrees on it.
   joined = jax.sharding.PartitionSpec(*(dim[0] if len(set(dim)) == 1 else None for dim in zip(*specs, strict=True)))
-  return tuple(jax.sharding.reshard(x, jax.sharding.NamedSharding(mesh, joined)) for x, (mesh, _) in zip(xs, typed))
+  return tuple(
+      x if mesh.empty else jax.sharding.reshard(x, jax.sharding.NamedSharding(mesh, joined))
+      for x, (mesh, _) in zip(xs, typed)
+  )
 
 
 def _scanned_sharding_from_per_layer(per_layer: jax.sharding.NamedSharding, scan_axis: int) -> jax.sharding.NamedSharding:
@@ -732,3 +750,136 @@ def convert_lazy(plan: Plan, source: Source, sink: LazySink) -> Any:
   except Exception:
     _safe_abort(sink)
     raise
+
+
+def _cast_default_float(val: Any, default_dt: str | None, xp: Any) -> Any:
+  """Casts floating `val` to `default_dt` under the planner's cast guard, so FP8 and float64 raise `dtype_mismatch`."""
+  if default_dt is None:
+    return val
+  cur_dt, want_dt = np.dtype(val.dtype), ops.np_dtype(default_dt)
+  if not jnp.issubdtype(cur_dt, jnp.floating) or cur_dt == want_dt:
+    return val
+  check_cast_allowed(cur_dt, want_dt)
+  return ops.execute(({"cast": {"src_dtype": cur_dt.name, "dst_dtype": default_dt}},), xp, (val,))[0]
+
+
+def _apply_manifest_rule(
+    rule: Mapping[str, Any],
+    src_weights: Mapping[str, ops.Array],
+    tmp: dict[str, Any],
+    tmp_has_cast: dict[str, bool],
+    out: dict[str, ops.Array],
+    dropped: set[str],
+    default_dt: str | None,
+    xp: Any,
+    mesh: jax.sharding.Mesh | None,
+) -> None:
+  """Executes one active manifest rule and stores outputs into `tmp` or `out`."""
+  xs = tuple(tmp.pop(k) if k.startswith(_TMP) else xp.asarray(src_weights[k]) for k in rule["source_keys"])
+  anc_cast = any(tmp_has_cast.pop(k, False) for k in rule["source_keys"] if k.startswith(_TMP))
+  has_cast = anc_cast or any(("cast" in op or "quantize_fp8" in op) for op in rule["ops"])
+  ys = _exec_ops(rule["ops"], xp, xs)
+  if all(t.startswith(_TMP) for t in rule["target_keys"]):
+    for t, y in zip(rule["target_keys"], ys, strict=True):
+      tmp[t] = y
+      tmp_has_cast[t] = has_cast
+    return
+  raw_sh = rule.get("sharding")
+  sharding = (
+      jax.sharding.NamedSharding(mesh, _pspec_from_raw(tuple(raw_sh)))
+      if (xp is jnp and mesh is not None and raw_sh is not None)
+      else None
+  )
+  cast_dt = None if has_cast else default_dt
+  for t, y in zip(rule["target_keys"], ys, strict=True):
+    if t in dropped:
+      continue
+    val = _cast_default_float(y, cast_dt, xp)
+    out[t] = _constrain_or_reshard(val, sharding) if sharding is not None else val
+
+
+def _validate_bounded_manifest(manifest: str | Mapping[str, Any]) -> dict[str, Any]:
+  """Validates a manifest under the same byte and rule-count bounds as `Layout.from_rule`."""
+  if isinstance(manifest, str) and len(manifest.encode("utf-8")) > _MAX_MANIFEST_BYTES:
+    raise PlanError("invalid_rule", [f"Manifest exceeds max_manifest_bytes={_MAX_MANIFEST_BYTES}"])
+  spec = ops.validate_manifest(manifest)
+  if len(spec["rules"]) > _MAX_MANIFEST_RULES:
+    raise PlanError(
+        "invalid_rule", [f"Manifest has {len(spec['rules'])} rules, exceeding max_rules={_MAX_MANIFEST_RULES}"]
+    )
+  return spec
+
+
+def execute_manifest(
+    manifest: str | Mapping[str, Any],
+    src_weights: Mapping[str, ops.Array],
+    mesh: jax.sharding.Mesh | None = None,
+) -> dict[str, ops.Array]:
+  """Executes a Protocol `weight_mapping` manifest left-to-right (pure and outer-`jax.jit`-able)."""
+  spec = _validate_bounded_manifest(manifest)
+  bad_tmp = [k for k in src_weights if k.startswith(_TMP)]
+  if bad_tmp:
+    raise PlanError("invalid_rule", [f"src_weights must not contain {_TMP!r} keys: {bad_tmp!r}"])
+
+  rules, dropped = spec["rules"], set(spec["dropped_keys"])
+  tied_dst = {dst for _, dst in spec["tied_keys"]}
+  default_dt: str | None = spec.get("default_float_dtype")
+  xp = np if (mesh is None and src_weights and all(isinstance(v, np.ndarray) for v in src_weights.values())) else jnp
+
+  consumed = {k for r in rules for k in r["source_keys"] if not k.startswith(_TMP)} | dropped | tied_dst
+  out: dict[str, ops.Array] = {
+      k: _cast_default_float(xp.asarray(v), default_dt, xp) for k, v in src_weights.items() if k not in consumed
+  }
+  tmp: dict[str, Any] = {}
+  tmp_has_cast: dict[str, bool] = {}
+  rule_mask = dropped_rule_mask([(r["source_keys"], r["target_keys"]) for r in rules], dropped)
+  for rule, is_skipped in zip(rules, rule_mask, strict=True):
+    if is_skipped:
+      for k in rule["source_keys"]:
+        tmp.pop(k, None)
+        tmp_has_cast.pop(k, None)
+      continue
+    _apply_manifest_rule(rule, src_weights, tmp, tmp_has_cast, out, dropped, default_dt, xp, mesh)
+
+  for src_t, dst_t in spec["tied_keys"]:
+    if dst_t in dropped:
+      continue
+    if src_t not in out:
+      raise PlanError("unfired_rule", [f"Tied target source {src_t!r} was not produced"])
+    out[dst_t] = out[src_t]
+  return out
+
+
+def to_hf_impl(src_rule: str | Mapping[str, Any], src_weights: Mapping[str, ops.Array]) -> dict[str, ops.Array]:
+  """Pure outer-jittable kernel executing a source -> canonical HF manifest (`mesh=None`)."""
+  spec = _validate_bounded_manifest(src_rule)
+  tied_dst = [dst for _, dst in spec["tied_keys"]]
+  manifest = {**spec, "tied_keys": [], "dropped_keys": [*spec["dropped_keys"], *tied_dst]}
+  return execute_manifest(manifest, src_weights, mesh=None)
+
+
+def from_hf_impl(
+    dst_rule: str | Mapping[str, Any],
+    hf_weights: Mapping[str, ops.Array],
+    mesh: jax.sharding.Mesh | None = None,
+) -> dict[str, ops.Array]:
+  """Pure outer-jittable kernel executing a canonical HF -> target manifest."""
+  return execute_manifest(dst_rule, hf_weights, mesh=mesh)
+
+
+def to_hf(src_rule: str, src_weights: Mapping[str, ops.Array]) -> dict[str, ops.Array]:
+  """Protocol §2.1 / One-Pager §1 strict-`str` boundary wrapper for `to_hf_impl`."""
+  if not isinstance(src_rule, str):
+    raise TypeError(f"to_hf() requires a JSON str manifest, got {type(src_rule).__name__}")
+  return to_hf_impl(src_rule, src_weights)
+
+
+def from_hf(
+    dst_rule: str,
+    hf_weights: Mapping[str, ops.Array],
+    mesh: jax.sharding.Mesh | None = None,
+) -> dict[str, ops.Array]:
+  """Protocol §2.1 / One-Pager §1 strict-`str` boundary wrapper for `from_hf_impl`."""
+  if not isinstance(dst_rule, str):
+    raise TypeError(f"from_hf() requires a JSON str manifest, got {type(dst_rule).__name__}")
+  return from_hf_impl(dst_rule, hf_weights, mesh=mesh)
