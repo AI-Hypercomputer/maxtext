@@ -32,7 +32,6 @@ handles model parameter resharding between the two, and manages the
 entire training loop, including checkpointing and metric logging.
 """
 
-
 import pathwaysutils
 
 import datetime
@@ -254,6 +253,33 @@ def grpo_loss_fn_nnx(policy_model, config, data, dropout_rng, params, reference_
 # -----------------------------------------------------------------------------
 
 
+def reshape_to_grpo_microbatches(batch_arr, num_microbatches, rows_per_group):
+  """Splits the leading batch axis into `num_microbatches` microbatches made of whole prompt groups.
+
+  GRPO rows are prompt-major: the `num_generations` completions of a prompt are contiguous, and
+  `grpo_loss_fn_nnx` normalizes advantages over contiguous groups of `num_generations` rows, so a microbatch
+  must hold whole groups in their original order. Group `j` goes to microbatch `j % num_microbatches`. When
+  the batch axis is sharded and each shard holds a multiple of `num_microbatches` groups, every device builds
+  its microbatches from its own rows, so the scan over microbatches needs no all-gather. Contiguous
+  `(num_microbatches, B // num_microbatches)` slices would place each microbatch on a subset of the batch
+  shards instead. An interleave of single rows (as in `gradient_accumulation.py`) would split the groups.
+
+  Args:
+    batch_arr: Array whose leading axis holds `rows_per_group` consecutive rows per prompt, with
+      `batch_arr.shape[0] % (num_microbatches * rows_per_group) == 0`.
+    num_microbatches: Number of gradient accumulation microbatches.
+    rows_per_group: Rows per prompt: `num_generations` for completion-level fields, 1 for prompt-level ones.
+
+  Returns:
+    Array of shape `(num_microbatches, batch_arr.shape[0] // num_microbatches) + batch_arr.shape[1:]`.
+  """
+  num_rows, rest = batch_arr.shape[0], batch_arr.shape[1:]
+  groups_per_microbatch = num_rows // (num_microbatches * rows_per_group)
+  grouped = jnp.reshape(batch_arr, (groups_per_microbatch, num_microbatches, rows_per_group) + rest)
+  grouped = jnp.swapaxes(grouped, 0, 1)
+  return jnp.reshape(grouped, (num_microbatches, num_rows // num_microbatches) + rest)
+
+
 def _train_step_nnx(model_graphdef, config, state_mesh_shardings, state, data):
   """Run one GRPO training step on the NNX path.
 
@@ -299,12 +325,27 @@ def _train_step_nnx(model_graphdef, config, state_mesh_shardings, state, data):
     # params stay fixed across microbatches while the non-param state (rest, e.g.
     # RNGs) advances in the scan carry. Grads are accumulated weighted by each
     # microbatch's total_weights, then normalized once after the scan.
-    def reshape_to_microbatch_accumulations(batch_arr):
-      microbatches = config.gradient_accumulation_steps
-      microbatch_shape = (microbatches, batch_arr.shape[0] // microbatches) + batch_arr.shape[1:]
-      return jnp.reshape(batch_arr, microbatch_shape)
+    num_microbatches = config.gradient_accumulation_steps
+    num_groups = data[f"{config.train_data_columns}_completions"].shape[0] // config.num_generations
+    if num_groups % num_microbatches != 0:
+      raise ValueError(
+          f"GRPO requires the number of prompt groups ({num_groups}) to be a multiple of "
+          f"gradient_accumulation_steps ({num_microbatches})."
+      )
 
-    ga_data = jax.tree_util.tree_map(reshape_to_microbatch_accumulations, data)
+    def to_microbatches(batch_arr):
+      """Splits one batch leaf into microbatches, keeping every prompt's rows in one microbatch.
+
+      Completion-level leaves have `num_generations` rows per prompt. The loader's prompt-level leaves
+      (`{column}_segmentation`, `{column}_position`) have one row per prompt, or a buffer-dependent row count
+      that is not a multiple of the prompt count; the loss reads neither, and the latter keep the contiguous split.
+      """
+      num_rows = batch_arr.shape[0]
+      if num_groups > 0 and num_rows and num_rows % num_groups == 0:
+        return reshape_to_grpo_microbatches(batch_arr, num_microbatches, num_rows // num_groups)
+      return jnp.reshape(batch_arr, (num_microbatches, num_rows // num_microbatches) + batch_arr.shape[1:])
+
+    ga_data = jax.tree_util.tree_map(to_microbatches, data)
 
     def accumulate_gradient(carry, microbatch):
       (_, (aux, new_rest)), cur_grad = grad_func(curr_params, carry["rest"], ref_state, config, microbatch)
