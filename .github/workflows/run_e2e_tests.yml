@@ -62,6 +62,7 @@ jobs:
             --format "value(config.airflowUri)")
           echo "airflow_uri=${AIRFLOW_URI}" >> "$GITHUB_OUTPUT"
 
+      # promote_docker_image.yml only accepts the image URIs built below (IMAGE_RE there); keep the two in sync.
       - name: Trigger DAG
         env:
           AIRFLOW_URI: ${{ steps.info.outputs.airflow_uri }}

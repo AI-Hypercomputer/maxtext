@@ -33,7 +33,7 @@ on:
   workflow_dispatch:
     inputs:
       maxtext_sha:
-        description: 'Optional MaxText commit SHA to build and validate as a Release Candidate (defaults to HEAD of main).'
+        description: 'Optional MaxText commit SHA on main to build and validate as a Release Candidate (defaults to HEAD of main).'
         required: false
         type: string
       repository_name:
@@ -66,15 +66,27 @@ jobs:
       - name: Checkout MaxText
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          ref: ${{ inputs.maxtext_sha || github.ref }}
-          fetch-depth: 1
+          ref: ${{ inputs.maxtext_sha || 'refs/heads/main' }}
+          # All commits but no other trees or blobs, so that main's first-parent history can be checked below.
+          fetch-depth: 0
+          filter: tree:0
           persist-credentials: false
       - name: Resolve SHA
         id: vars
         shell: bash
         run: |
+          set -euo pipefail
           MAXTEXT_SHA=$(git rev-parse HEAD)
-          SHORT_SHA=$(git rev-parse --short=7 HEAD)
+          # A fixed-length prefix, like the RC tag that resolve_release_commit.sh expects (git rev-parse --short can
+          # return more characters now that all commits are fetched).
+          SHORT_SHA="${MAXTEXT_SHA:0:7}"
+          # Release Candidate images are built and pushed with the image builders' credentials, so only build commits
+          # that were main's HEAD. Merged pull requests add their own commits to main's ancestry as second parents, so
+          # check main's first-parent history instead.
+          if ! grep -Fxq "${MAXTEXT_SHA}" <<< "$(git rev-list --first-parent refs/remotes/origin/main)"; then
+            echo "::error::MaxText SHA ${MAXTEXT_SHA} is not on main's first-parent history. Release Candidates are only built from main."
+            exit 1
+          fi
           echo "Using MaxText SHA: ${MAXTEXT_SHA}"
           {
             echo "maxtext_sha=${MAXTEXT_SHA}"
