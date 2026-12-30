@@ -1783,6 +1783,99 @@ class ParamMappingTest(unittest.TestCase):
         for k, orig in hf_weights.items():
           np.testing.assert_allclose(restored[k], orig, rtol=1e-6, atol=1e-6)
 
+  def test_ming_qwen3_8_kimi_k3_hooks_keep_jax_arrays_as_jax_arrays(self):
+    """HF->MaxText hooks in Ming, Qwen3.8-Flash-Next, and Kimi-K3 stay on `jax.Array`s without host NumPy copies."""
+
+    def hook(hooks, name):
+      return next(fn for fn in hooks.values() if getattr(fn, "__name__", "") == name)
+
+    ming = param_mapping.MING_MAXTEXT_TO_HF_PARAM_HOOK_FN(
+        {},
+        mock.Mock(
+            num_decoder_layers=2,
+            num_experts=2,
+            inhomogeneous_layer_cycle_interval=2,
+            first_num_dense_layers=1,
+            use_audio=False,
+        ),
+        scan_layers=False,
+    )
+    qwen3_8 = param_mapping.QWEN3_8_FLASH_NEXT_MAXTEXT_TO_HF_PARAM_HOOK_FN(
+        {"num_hidden_layers": 2, "full_attention_interval": 2, "ple_layer_ids": [2], "split_ngram_parts": 2},
+        mock.Mock(
+            num_decoder_layers=2,
+            inhomogeneous_layer_cycle_interval=2,
+            use_ple_layer=True,
+            ple_layer_id=1,
+            split_ngram_parts=2,
+            mtp_num_layers=0,
+        ),
+        scan_layers=False,
+    )
+    kimi_k3 = param_mapping.KIMI_K3_MAXTEXT_TO_HF_PARAM_HOOK_FN(
+        {
+            "num_hidden_layers": 2,
+            "first_k_dense_replace": 1,
+            "linear_attn_config": {"full_attn_layers": [2], "num_heads": 4},
+        },
+        mock.Mock(num_decoder_layers=2, first_num_dense_layers=1, inhomogeneous_layer_cycle_interval=2, mtp_num_layers=0),
+        scan_layers=False,
+    )
+
+    rng = np.random.default_rng(0)
+
+    def randn(*shape):
+      return rng.standard_normal(shape).astype(np.float32)
+
+    a_log_padded = np.array([1.0, 2.0, 3.0, 4.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    a_log_bad = np.array([1.0, 2.0, 3.0, 4.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+    sharding = jax.sharding.NamedSharding(
+        jax.sharding.Mesh(np.array(jax.devices()), ("d",)), jax.sharding.PartitionSpec("d")
+    )
+
+    def to_sharded_jax(arr):
+      if arr.shape[0] % jax.device_count() == 0:
+        return jax.device_put(arr, sharding)
+      return jnp.asarray(arr)
+
+    cases = {
+        "ming_conv1d": (hook(ming, "conv1d"), randn(4, 2, 3), None),
+        "qwen3_8_ple_ngram_tuple": (hook(qwen3_8, "reshape_ple_ngram_shards"), (randn(4, 3), randn(4, 3)), None),
+        "qwen3_8_ple_ngram_single": (hook(qwen3_8, "reshape_ple_ngram_shards"), randn(4, 3), None),
+        "kimi_k3_transpose_3d": (hook(kimi_k3, "transpose"), randn(4, 3, 2), None),
+        "kimi_k3_slice_a_log": (hook(kimi_k3, "slice_a_log"), a_log_padded, (4,)),
+    }
+    orig_asarray = np.asarray
+
+    def forbid_jax_asarray(a, *args, **kwargs):
+      if isinstance(a, jax.Array):
+        raise AssertionError(f"np.asarray called on jax.Array with shape {a.shape}")
+      return orig_asarray(a, *args, **kwargs)
+
+    for name, (hook_fn, x, target_shape) in cases.items():
+      with self.subTest(name):
+        want = hook_fn(x, target_shape)
+        self.assertIsInstance(want, np.ndarray)
+        inputs = {
+            "all jax": jax.tree.map(jnp.asarray, x),
+            "sharded jax": jax.tree.map(to_sharded_jax, x),
+        }
+        if isinstance(x, tuple):
+          inputs["first jax"] = (jnp.asarray(x[0]), x[1])
+          inputs["second jax"] = (x[0], jnp.asarray(x[1]))
+        for kind, x_jax in inputs.items():
+          with mock.patch.object(np, "asarray", side_effect=forbid_jax_asarray):
+            got = hook_fn(x_jax, target_shape)
+          self.assertIsInstance(got, jax.Array, kind)
+          np.testing.assert_array_equal(np.asarray(got), want, err_msg=kind)
+
+    slice_a_log = hook(kimi_k3, "slice_a_log")
+    with (
+        mock.patch.object(np, "asarray", side_effect=forbid_jax_asarray),
+        self.assertRaisesRegex(ValueError, "not zero"),
+    ):
+      slice_a_log(to_sharded_jax(a_log_bad), (4,))
+
 
 if __name__ == "__main__":
   unittest.main()

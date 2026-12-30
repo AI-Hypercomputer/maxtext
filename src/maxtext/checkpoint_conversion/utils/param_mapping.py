@@ -4645,7 +4645,7 @@ def MING_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=False, 
   def conv1d(x, target_shape):
     """HF Conv1d [out, in/groups, k] <-> nnx.Conv [k, in/groups, out] (self-inverse)."""
     del target_shape
-    return np.transpose(x, (2, 1, 0))
+    return x.transpose(2, 1, 0)
 
   mapping = MING_MAXTEXT_TO_HF_PARAM_MAPPING(config, maxtext_config, scan_layers)
   hooks = {}
@@ -6901,8 +6901,9 @@ def QWEN3_8_FLASH_NEXT_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_
       shard_len = weights.shape[0] // num_shards
       return tuple(weights[s * shard_len : (s + 1) * shard_len] for s in range(num_shards))
     if isinstance(weights, (tuple, list)):
-      return np.concatenate([np.asarray(w) for w in weights], axis=0)
-    return np.asarray(weights)
+      xp = _array_module(*weights)
+      return xp.concatenate([xp.asarray(w) for w in weights], axis=0)
+    return weights if isinstance(weights, jax.Array) else np.asarray(weights)
 
   kind_to_hook = {
       "transpose": reshape_kernel,
@@ -7200,7 +7201,7 @@ def KIMI_K3_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=Fals
 
   def transpose(input_tensor, target_shape=None):
     if input_tensor.ndim == 3:
-      return np.transpose(input_tensor, (0, 2, 1))
+      return input_tensor.transpose(0, 2, 1)
     if target_shape is not None and input_tensor.T.shape != tuple(target_shape):
       if saving_to_hf:
         return input_tensor.reshape((input_tensor.shape[0] if len(input_tensor.shape) <= 2 else -1, -1)).T
@@ -7265,8 +7266,8 @@ def KIMI_K3_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=Fals
       return input_tensor
     if input_tensor.shape[0] < n:
       raise ValueError(f"A_log has {input_tensor.shape[0]} entries, fewer than num_heads={n}")
-    tail = np.asarray(input_tensor[n:])
-    if np.any(tail != 0):
+    xp = _array_module(input_tensor)
+    if bool(xp.any(input_tensor[n:] != 0)):
       raise ValueError(f"A_log has {input_tensor.shape[0]} entries but only {n} heads and the extra entries are not zero")
     return input_tensor[:n]
 
